@@ -43,6 +43,16 @@ uint64_t direct_base, last_fence;
 bool bundle_mode;
 std::shared_ptr<detail::Transport> transport;
 
+io_service_t get_matching_service(mach_port_t main_port, CFDictionaryRef matching)
+{
+    const auto provider = matching ? CFDictionaryGetValue(matching, CFSTR(kIOProviderClassKey)) : nullptr;
+    if (provider && CFEqual(provider, CFSTR("PianoHostFakeAdreno"))) {
+        CFRelease(matching);
+        return service_port;
+    }
+    return IOServiceGetMatchingService(main_port, matching);
+}
+
 kern_return_t open_service(io_service_t service, task_port_t owner, uint32_t type, io_connect_t *out)
 {
     if (service != service_port)
@@ -181,6 +191,7 @@ extern "C" FakeKernel *piano_host_fake_kernel(bool bundle)
         reinterpret_cast<const void *>(&replacement), reinterpret_cast<const void *>(&original) \
     };
 
+HOST_INTERPOSE(get_matching_service, IOServiceGetMatchingService)
 HOST_INTERPOSE(open_service, IOServiceOpen)
 HOST_INTERPOSE(close_service, IOServiceClose)
 HOST_INTERPOSE(retain_service, IOObjectRetain)
@@ -209,7 +220,81 @@ template<class Fn> Fn proc(PFN_vkGetInstanceProcAddr get, VkInstance instance, c
     require(function != nullptr, name);
     return function;
 }
-void verify_bundle(FakeKernel& test, const char *icd_path, const char *bundle, const char *cache, const char *fixture)
+void verify_cycles_constants(FakeKernel& test, id<MTLDevice> device, id<MTLLibrary> library, bool direct)
+{
+    auto *values = [MTLFunctionConstantValues new];
+    const int dummy = 0, use_sun_guiding = 2;
+    const std::array<float, 4> background_sun{1.0f, 2.0f, 3.0f, 4.0f};
+    [values setConstantValue:&dummy type:MTLDataTypeInt atIndex:0];
+    [values setConstantValue:background_sun.data() type:MTLDataTypeFloat4 atIndex:1];
+    [values setConstantValue:&use_sun_guiding type:MTLDataTypeInt atIndex:2];
+    [values setConstantValue:&dummy type:MTLDataTypeInt withName:@"undeclared_name"];
+
+    NSError *error = nil;
+    id<MTLFunction> function = [library newFunctionWithName:@"cycles_constant_probe"
+                                           constantValues:values error:&error];
+    if (!function || error)
+        throw std::runtime_error(error.localizedDescription.UTF8String ?: "specialize Cycles constants");
+    auto *descriptor = [MTLComputePipelineDescriptor new];
+    descriptor.computeFunction = function;
+    descriptor.maxCallStackDepth = 1;
+    id<MTLComputePipelineState> pipelines[2];
+    pipelines[0] = [device newComputePipelineStateWithFunction:function error:&error];
+    if (!pipelines[0] || error)
+        throw std::runtime_error(error.localizedDescription.UTF8String ?: "build function pipeline");
+    pipelines[1] = [device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone
+                                                      reflection:nil error:&error];
+    if (!pipelines[1] || error)
+        throw std::runtime_error(error.localizedDescription.UTF8String ?: "build descriptor pipeline");
+
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLBuffer> output = [device newBufferWithLength:64 * sizeof(uint32_t)
+                                             options:MTLResourceStorageModeShared];
+    require(queue && output, "allocate Cycles dispatch resources");
+    for (id<MTLComputePipelineState> pipeline : pipelines) {
+        id<MTLCommandBuffer> commands = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> compute = [commands computeCommandEncoder];
+        require(compute != nil, "create Cycles encoder");
+        [compute setComputePipelineState:pipeline];
+        [compute setBuffer:output offset:0 atIndex:0];
+        [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [compute endEncoding];
+        const unsigned legacy_before = test.legacy_submits;
+        const unsigned native_before = test.native_submits;
+        const unsigned dispatches_before = test.native_dispatches;
+        [commands commit];
+        [commands waitUntilCompleted];
+        if (commands.status != MTLCommandBufferStatusCompleted || commands.error)
+            throw std::runtime_error(commands.error.localizedDescription.UTF8String ?: "Cycles dispatch failed");
+        if (direct) {
+            require(test.native_submits == native_before + 1 && test.native_dispatches == dispatches_before + 1,
+                    "Cycles compute fell back from native PM4");
+        } else {
+            require(test.legacy_submits > legacy_before && test.native_submits == native_before &&
+                    test.native_dispatches == dispatches_before, "Cycles compute did not submit through Turnip");
+        }
+    }
+
+    // Use a float with the same width as the declared int to exercise the type check.
+    const float wrong_type = 2.0f;
+    [values setConstantValue:&wrong_type type:MTLDataTypeFloat atIndex:2];
+    function = [library newFunctionWithName:@"cycles_constant_probe" constantValues:values error:&error];
+    require(function && !error, "function should defer declared constant type validation to the pipeline");
+    auto refused = [device newComputePipelineStateWithFunction:function error:&error];
+    require(!refused && error && [error.localizedDescription containsString:@"FunctionConstantType"] &&
+            [error.localizedDescription containsString:@"index: 2"], "function pipeline did not refuse the wrong type at index 2");
+    descriptor.computeFunction = function;
+    error = nil;
+    refused = [device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone
+                                                reflection:nil error:&error];
+    require(!refused && error && [error.localizedDescription containsString:@"FunctionConstantType"] &&
+            [error.localizedDescription containsString:@"index: 2"], "descriptor pipeline did not refuse the wrong type at index 2");
+    std::cout << "Cycles " << (direct ? "Direct" : "Turnip")
+              << ": 2/2 pipeline entry points dispatched, 2/2 wrong-type pipelines refused\n";
+}
+
+void verify_bundle(FakeKernel& test, const char *icd_path, const char *bundle, const char *cache,
+                   const char *fixture, bool cycles)
 {
     @autoreleasepool {
         void *image = dlopen(bundle, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
@@ -222,23 +307,33 @@ void verify_bundle(FakeKernel& test, const char *icd_path, const char *bundle, c
         set_service(service_port);
         id<MTLDevice> device = open(icd_path, cache, 0, nullptr);
         require(device != nil, "open the installed c179 bundle over the fake kernel");
+        const char *compute_mode = getenv("PIANO_METAL_DIRECT_COMPUTE");
+        const bool direct = compute_mode && !strcmp(compute_mode, "1");
         NativeAdrenoDirectSession native{};
-        require(session(&native) && native.connection == connection_port &&
-                test.opens == 1 && test.closes == 0, "c179 bundle did not borrow Turnip's original connection");
+        if (direct) {
+            require(session(&native) && native.connection == connection_port &&
+                    test.opens == 1 && test.closes == 0, "c179 bundle did not borrow Turnip's original connection");
+        } else {
+            require(!session(&native) && test.opens == test.closes + 1, "Turnip-only bundle needs a live connection");
+        }
         for (NSString *name in @[@"maxThreadExecutionWidth", @"maxTotalThreadExecutionWidth"]) {
             SEL selector = NSSelectorFromString(name);
             const auto imp = reinterpret_cast<NSUInteger (*)(id, SEL)>([(NSObject *)device methodForSelector:selector]);
             require(imp && imp(device, selector) == 32, "c179 device width is not the G13 ABI");
         }
         NSData *data = [NSData dataWithContentsOfFile:@(fixture)];
-        require(data.length, "GB7.1 input metallib is missing");
+        require(data.length, "input metallib is missing");
         auto library_data = dispatch_data_create(data.bytes, data.length,
                                                  dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
                                                  DISPATCH_DATA_DESTRUCTOR_DEFAULT);
         NSError *error = nil;
         id<MTLLibrary> library = [device newLibraryWithData:library_data error:&error];
         if (!library)
-            throw std::runtime_error(error.localizedDescription.UTF8String ?: "load GB7.1 fixture");
+            throw std::runtime_error(error.localizedDescription.UTF8String ?: "load bundle fixture");
+        if (cycles) {
+            verify_cycles_constants(test, device, library, direct);
+            return;
+        }
         const char *names[] = {"background-blur", "fluid-simulation", "photo-filter", "face-tracking",
                                "horizon-detection", "super-resolution", "video-filter", "raw",
                                "feature-matching", "particle-physics", "path-tracer"};
@@ -369,10 +464,12 @@ void verify_bundle(FakeKernel& test, const char *icd_path, const char *bundle, c
 int main(int argc, char **argv)
 {
     try {
-        require(argc == 2 || argc == 5, "usage: direct-session-host TURNIP-ICD [BUNDLE-EXECUTABLE CACHE FIXTURE]");
-        auto *test = symbol<FakeKernel *(*)(bool)>(RTLD_DEFAULT, "piano_host_fake_kernel")(argc == 5);
-        if (argc == 5) {
-            verify_bundle(*test, argv[1], argv[2], argv[3], argv[4]);
+        const bool cycles = argc == 6 && !strcmp(argv[5], "--cycles-constants");
+        require(argc == 2 || argc == 5 || cycles,
+                "usage: direct-session-host TURNIP-ICD [BUNDLE-EXECUTABLE CACHE FIXTURE [--cycles-constants]]");
+        auto *test = symbol<FakeKernel *(*)(bool)>(RTLD_DEFAULT, "piano_host_fake_kernel")(argc >= 5);
+        if (argc >= 5) {
+            verify_bundle(*test, argv[1], argv[2], argv[3], argv[4], cycles);
             return 0;
         }
         const auto& opens = test->opens;

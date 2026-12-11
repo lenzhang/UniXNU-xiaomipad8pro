@@ -33,4 +33,13 @@ if [ "$#" = 5 ]; then
     env DYLD_INSERT_LIBRARIES="$out/fake-iokit.dylib" PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RT="$rt" \
       TU_DARWIN_VIRTGPU=0 NMB_DEVICE_BASE_NSOBJECT=1 "$out/direct-session-host" "$icd" "$executable" "$out/cache" "$fixture"
   done
+  cycles="$root/tooling/metal/turnip-a830/tests/cycles-function-constants.metal"
+  xcrun --sdk macosx metal -std=metal3.1 -mmacosx-version-min=14.0 -c "$cycles" -o "$out/cycles.air"
+  xcrun --sdk macosx metallib "$out/cycles.air" -o "$out/cycles.metallib"
+  for direct in 0 1; do
+    mkdir -p "$out/cache-cycles-$direct"
+    env DYLD_INSERT_LIBRARIES="$out/fake-iokit.dylib" PIANO_METAL_DIRECT_COMPUTE="$direct" PIANO_METAL_DIRECT_RT=0 \
+      TU_DARWIN_VIRTGPU=0 TU_DARWIN_SERVICE=PianoHostFakeAdreno NMB_DEVICE_BASE_NSOBJECT=1 \
+      "$out/direct-session-host" "$icd" "$executable" "$out/cache-cycles-$direct" "$out/cycles.metallib" --cycles-constants
+  done
 fi
