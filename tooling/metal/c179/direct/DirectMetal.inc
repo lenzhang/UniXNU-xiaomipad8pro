@@ -11,6 +11,7 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -166,6 +167,7 @@ static NSMethodSignature* protocolSignature(Protocol* protocol, SEL selector)
     bool lost; // Accessed only on worker.
 }
 @property(nonatomic) uint64_t registryID;
+@property(atomic) BOOL shouldMaximizeConcurrentCompilation;
 @end
 
 @interface NAMDirectResource : NAMDirectObject

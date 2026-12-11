@@ -83,7 +83,14 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
 }
 
 @implementation NAMDirectDevice
-- (NSString*)name { return @"Piano A830 Direct"; }
+@synthesize shouldMaximizeConcurrentCompilation = _shouldMaximizeConcurrentCompilation;
+
+- (NSString*)name
+{
+    // Cycles 5.3 admits Apple-named unified-memory devices.
+    const char* process = getprogname();
+    return process && strcmp(process, "Blender") == 0 ? @"Apple M4 (Piano A830 Direct)" : @"Piano A830 Direct";
+}
 - (id<MTLDevice>)device { return self; }
 - (BOOL)hasUnifiedMemory { return YES; }
 - (BOOL)isLowPower { return YES; }
@@ -91,6 +98,9 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
 - (BOOL)isRemovable { return NO; }
 - (BOOL)supports32BitFloatFiltering { return YES; }
 - (BOOL)supports32BitMSAA { return NO; }
+- (BOOL)supportsRaytracing { return NO; }
+- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; }
+- (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTierNone; }
 - (NSUInteger)maxThreadExecutionWidth { return 32; }
 - (NSUInteger)maxTotalThreadExecutionWidth { return 32; }
 - (BOOL)supportsTextureSampleCount:(NSUInteger)count { return count == 1 || count == 2 || count == 4; }
@@ -102,6 +112,20 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
 - (NSUInteger)maxBufferLength { return UINT64_C(1) << NativeAdrenoAbiMaxBoBytesShift; }
+- (uint64_t)recommendedMaxWorkingSetSize
+{
+    // Metal resources use the lower aperture. Keep a share of unified RAM for other clients.
+    static const uint64_t bytes = [self] {
+        NativeAdrenoAbiDeviceInfo info{};
+        native::IovaWindow upper{};
+        uint64_t aperture = self.maxBufferLength;
+        if (self->backend->transport->query(NativeAdrenoMethodGetDeviceInfo, info) == kIOReturnSuccess &&
+            native_adreno_direct_partition(info.va_start, info.va_size, 4096, &upper.base, &upper.bytes))
+            aperture = upper.base - info.va_start;
+        return std::min<uint64_t>(aperture, NSProcessInfo.processInfo.physicalMemory / 3 * 2);
+    }();
+    return bytes;
+}
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format { (void)format; return 64; }
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format { (void)format; return 64; }
 - (id<MTLCommandQueue>)newCommandQueue

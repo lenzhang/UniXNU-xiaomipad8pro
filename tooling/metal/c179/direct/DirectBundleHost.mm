@@ -10,6 +10,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
@@ -484,6 +485,39 @@ void sourceCase(id<MTLDevice> device)
     computeFixture(device, shaders, @"testSource", 4);
     puts("Metal source compiled to AIR and retired through Direct compute");
 }
+
+void cyclesCase(id<MTLDevice> device, bool hybrid, std::string_view process)
+{
+    const bool blender = process == "Blender";
+    NSString* expected = hybrid ? @"Adreno (TM) 830" : @"Piano A830 Direct";
+    if (blender)
+        expected = hybrid ? @"Apple M4 (Adreno (TM) 830)" : @"Apple M4 (Piano A830 Direct)";
+    NSString* name = device.name;
+    require([name isEqualToString:expected], "unexpected device name for client process");
+    const char* utf8 = name.UTF8String;
+    const bool admitted = strstr(utf8, "Apple") && !strstr(utf8, "Intel") && !strstr(utf8, "AMD") && device.hasUnifiedMemory;
+    require(admitted == blender, "Cycles Metal admission differs from the expected process scope");
+    printf("%s sees %s\n", getprogname(), utf8);
+    if (!blender)
+        return;
+
+    require(device.registryID == hostService + 1, "Cycles registry ID query failed");
+    require([device respondsToSelector:@selector(supportsRaytracing)] && !device.supportsRaytracing,
+            "Cycles unexpectedly has MetalRT on the non-RT route");
+    require([device respondsToSelector:@selector(setShouldMaximizeConcurrentCompilation:)],
+            "Cycles concurrent compilation setter is missing");
+    device.shouldMaximizeConcurrentCompilation = YES;
+    require(device.shouldMaximizeConcurrentCompilation, "Cycles concurrent compilation preference was not stored");
+    require(device.recommendedMaxWorkingSetSize >= 256 * 1024 * 1024 && device.maxBufferLength > 0 &&
+            device.maxThreadgroupMemoryLength > 0, "Cycles memory limits are missing");
+    require([device respondsToSelector:@selector(argumentBuffersSupport)] &&
+            device.argumentBuffersSupport <= MTLArgumentBuffersTier2, "invalid argument-buffer tier");
+    require([device respondsToSelector:@selector(readWriteTextureSupport)] &&
+            device.readWriteTextureSupport <= MTLReadWriteTextureTier2, "invalid read-write texture tier");
+    require([device supportsFamily:MTLGPUFamilyCommon1] && ![device supportsFamily:MTLGPUFamilyApple9],
+            "Cycles unexpectedly changed GPU family answers");
+    puts("Cycles device selectors answered after admission");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -493,7 +527,13 @@ int main(int argc, char** argv)
             require(argc == 6, "usage: direct-bundle-host BUNDLE RENDER-METALLIB COMPUTE-METALLIB GENERIC-METALLIB CASE");
             const std::string_view scenario = argv[5];
             const bool scanout = scenario == "bgra" || scenario == "hdr" || scenario == "msaa";
-            const bool legacy = scenario == "hybrid-master" || scenario == "hybrid-default";
+            constexpr std::string_view cyclesPrefix = "cycles-";
+            const bool cycles = scenario.starts_with(cyclesPrefix);
+            const bool hybrid = [NSFileManager.defaultManager fileExistsAtPath:
+                [@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/libvulkan_freedreno.dylib"]];
+            const bool legacy = scenario == "hybrid-master" || scenario == "hybrid-default" || (cycles && hybrid);
+            if (cycles)
+                setprogname(argv[5] + cyclesPrefix.size());
             auto setup = symbol<decltype(&piano_phase3_host_setup)>("piano_phase3_host_setup");
             hostStats = symbol<decltype(&piano_phase3_host_stats)>("piano_phase3_host_stats");
             offer = symbol<decltype(&piano_phase3_host_offer)>("piano_phase3_host_offer");
@@ -511,6 +551,8 @@ int main(int argc, char** argv)
                 return 0;
             }
             require(device != nil, "open c179 bundle over fake PianoA830");
+            if (cycles)
+                cyclesCase(device, hybrid, scenario.substr(cyclesPrefix.size()));
             if (legacy) {
                 const auto stats = readStats();
                 require(![device.name isEqualToString:@"Piano A830 Direct"] && stats.opens == stats.closes + 1 && icdMapped(),
@@ -518,11 +560,13 @@ int main(int argc, char** argv)
                 puts("Hybrid legacy device opened with a single live accelerator connection");
                 return 0;
             }
-            require([device.name isEqualToString:@"Piano A830 Direct"] && device.registryID == hostService + 1,
+            require((cycles || [device.name isEqualToString:@"Piano A830 Direct"]) && device.registryID == hostService + 1,
                     "bundle did not expose the native Metal device");
             auto second = symbol<decltype(&piano_phase3_host_second_open_refused)>("piano_phase3_host_second_open_refused");
             require(second() && readStats().openAttempts == 1, "second native GPU open reached IOKit");
-            if (scenario == "pure-default") {
+            if (cycles) {
+                finish([[device newCommandQueue] commandBuffer]);
+            } else if (scenario == "pure-default") {
                 finish([[device newCommandQueue] commandBuffer]);
                 puts("Pure Direct opened without opt-in environment variables");
             } else if (scenario == "source") {

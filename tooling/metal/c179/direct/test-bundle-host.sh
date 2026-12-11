@@ -40,21 +40,23 @@ case $# in
         set -- bgra hdr mesh msaa mixed source generic-private enqueue unsupported timeout hybrid-default hybrid-master
     else
         set -- bgra hdr mesh msaa mixed source generic-private enqueue unsupported timeout pure-default master
-    fi ;;
+    fi
+    set -- "$@" cycles-Blender cycles-geekbench_aarch64 cycles-WindowServer cycles-PianoGpuBench cycles-Blender-helper ;;
 esac
 passed=0
 for scenario; do
-    options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1)
+    options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1 NMB_DEVICE_BASE_NSOBJECT=1)
     case "$scenario" in
         master|hybrid-master) options+=(PIANO_METAL_DIRECT=0) ;;
-        pure-default|hybrid-default) options=() ;;
+        pure-default|hybrid-default) options=(NMB_DEVICE_BASE_NSOBJECT=1) ;;
+        cycles-*) options=() ;;
     esac
     echo "$arch ${PIANO_BUNDLE_SANITIZE:-none} $scenario"
-    env -u PIANO_METAL_DIRECT -u PIANO_METAL_DIRECT_COMPUTE -u PIANO_METAL_DIRECT_RENDER \
+    env -u PIANO_METAL_DIRECT -u PIANO_METAL_DIRECT_COMPUTE -u PIANO_METAL_DIRECT_RENDER -u NMB_DEVICE_BASE_NSOBJECT \
         DYLD_INSERT_LIBRARIES="$out/phase3-iokit.dylib" \
         PIANO_PHASE3_HOST_TMP="$out/tmp/" CFFIXED_USER_HOME="$out/home" TMPDIR="$out/tmp/" NATIVE_METAL_NO_SHADER_CACHE=1 \
         ${options[@]+"${options[@]}"} \
-        PIANO_METAL_DIRECT_RT=0 PIANO_DIRECT_RENDER_MODE=auto TU_DARWIN_VIRTGPU=0 NMB_DEVICE_BASE_NSOBJECT=1 \
+        PIANO_METAL_DIRECT_RT=0 PIANO_DIRECT_RENDER_MODE=auto TU_DARWIN_VIRTGPU=0 \
         "$out/direct-bundle-host" "$bundle" "$build/src/piano-direct-a830/render/DirectRenderTests.metallib" \
         "$build/src/piano-direct-a830/gb71_compute.metallib" \
         "$build/src/piano-direct-a830/generic_private.metallib" "$scenario"
