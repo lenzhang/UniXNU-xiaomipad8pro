@@ -77,8 +77,11 @@ def main():
     executables = [executable]
     flags = ['-DTEST_NATIVE_PURGEABLE'] if '\ntu_darwin_purgeable_available(' in backend else []
     async_cache = '\ndarwin_cache_evict_unlocked(' in backend
+    resident_cache = '\ndarwin_cache_get(struct darwin_retire_state *retire,' in backend and async_cache
     if async_cache:
         flags.append('-DTEST_NATIVE_ASYNC_CACHE')
+    if resident_cache:
+        flags.append('-DTEST_NATIVE_RESIDENT_CACHE')
     run(['xcrun', 'clang++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror', *flags,
          '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
          '-Wno-c99-designator', '-I', str(output), str(test), '-o', str(executable)])
@@ -106,6 +109,7 @@ def main():
         executables.append(executable)
         test = test.with_name('cache_retirement_host.cpp')
         run(['xcrun', 'clang++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+             *(['-DTEST_NATIVE_RESIDENT_CACHE'] if resident_cache else []),
              '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
              '-I', str(output), str(test), '-o', str(executable)])
     failed = False

@@ -93,7 +93,11 @@ static bool darwin_past_bo_limit(tu_device *,uint64_t,const char *){return false
 static bool purgeable_capable=false;
 static bool tu_darwin_purgeable_available(){return purgeable_capable && !dw.virtgpu;}
 #ifdef TEST_NATIVE_ASYNC_CACHE
+#ifdef TEST_NATIVE_RESIDENT_CACHE
+static bool darwin_cache_get(darwin_retire_state *,uint64_t,bool,bool,bool,darwin_cached_bo *){return false;}
+#else
 static bool darwin_cache_get(tu_device *,darwin_retire_state *,uint64_t,bool,bool,bool,darwin_cached_bo *){return false;}
+#endif
 constexpr VkMemoryPropertyFlags VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT=2;
 #else
 static bool darwin_cache_get(tu_device *,darwin_retire_state *,uint64_t,bool,bool,darwin_cached_bo *){return false;}
