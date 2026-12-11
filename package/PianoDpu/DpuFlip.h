@@ -30,9 +30,8 @@
 //
 // Safety (any one of them puts the boot framebuffer back and turns flips off for the boot; the caller copies from then on): a latch
 // that does not come within piano-dpu-latch ms, an SMMU fault (FSR) seen at a latch or by the watch, an underrun (TOP INTR 26/28)
-// seen at a latch or by the watch, or a UBWC decode error. The revert points the pipes at the boot framebuffer and waits for that latch; only once it
-// latched is the translation put back as found and the surfaces let go (with a pipe that may still fetch a window, the window and its
-// memory stay: translation off would turn its IOVA into a physical address).
+// seen at a latch or by the watch, or a UBWC decode error. The revert points the pipes at the boot framebuffer and waits for that
+// latch. The translation and surfaces stay held until it latches, so the DPU can safely finish fetching through the window.
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
@@ -100,6 +99,7 @@ struct PipeState {
     const auto origin = splashOrigin(addr[0], kSplashStride, srcXy, 4);
     return origin.y << 16 | origin.x;
   }
+  uint32_t ubwcFormat() const { return (format[0] & ~(kFormatFrameMask | kFormatAlphaEnable)) | kFormatUbwc; }
 };
 struct FlipPath {
   bool ok = false;
@@ -573,6 +573,17 @@ class Flipper {
   }
 
   // ------------------------------------------------------------------------------------------------- program and latch
+  // The scaler snapshot includes two words that also belong to the RGB fetch program.
+  scaler::Registers rgbScalerWords(unsigned side, scaler::Registers words, bool ubwc) const
+  {
+    const auto &p = path.pipe[side];
+    for (unsigned i = 0; i < scaler::kRegisterCount; ++i) {
+      if (scaler::kRegisters[i] == kOpMode) words.value[i] = (p.opMode & ~kOpBwcEnable) | (ubwc ? kOpBwcEnable : 0);
+      if (scaler::kRegisters[i] == kSrcXy) words.value[i] = ubwc ? p.ubwcSrcXy() : p.srcXy;
+    }
+    return words;
+  }
+
   // The fullscreen video's plan and the program of each base pipe for target t (false: no plan at the surveyed base stage).
   bool videoPrograms(const Target &t, overlay::Plan &plan, scaler::YuvProgram (&program)[2]) const
   {
@@ -644,7 +655,7 @@ class Flipper {
         hw.wr(b + kSrc2Addr, t.base1);
         hw.wr(b + kYStride0, t.stride);
         hw.wr(b + kYStride1, t.stride1);
-        hw.wr(b + kSrcFormat, (ps.format[0] & ~(kFormatFrameMask | kFormatAlphaEnable)) | kFormatUbwc);
+        hw.wr(b + kSrcFormat, ps.ubwcFormat());
         hw.wr(b + kOpMode, ps.opMode | kOpBwcEnable);
         hw.wr(b + kUbwcStatic, kUbwcStaticOpaque);
         continue;
@@ -802,9 +813,18 @@ class Flipper {
     const bool requireFrame = flush != 0;  // the direct lease retires only at a frame boundary
     if (!flush) flush = path.flushMask;
     Latch l = present(&t, flush, requireFrame, cursor, cursorResult);
+    if (l.ok && ubwcStaged && !t.ubwc) {
+      // Confirm the decoder is off before releasing a backing which it could still fetch.
+      for (unsigned i = 0; i < path.count; ++i) {
+        const uint64_t b = kMdp + kPipes[path.pipe[i].pipe].base;
+        l.ok &= !(hw.rd(b + kOpMode) & kOpBwcEnable) && !(hw.rd(b + kSrcFormat) & kFormatFrameMask);
+      }
+    }
     if (l.ok && (scalerStaged || videoStaged) && !t.scale.scaled() && !t.video.scaled()) {
-      for (unsigned side = 0; side < 2; ++side)
-        l.ok &= scaler::read(hw, side) == inheritedScaler[side];
+      for (unsigned side = 0; side < 2; ++side) {
+        const auto expected = t.ubwc ? rgbScalerWords(side, inheritedScaler[side], true) : inheritedScaler[side];
+        l.ok &= scaler::read(hw, side) == expected;
+      }
     }
     if (l.ok) {
       if (scalerStaged && !t.scale.scaled())
@@ -1828,16 +1848,16 @@ class Flipper {
       // The program the pipes hold: the staged video's words or the RGB fetch program.
       const auto &yuv = yuvBase.pipe[i];
       const uint32_t format = yuvBase.on ? yuv.format
-                            : current.ubwc ? (p.format[0] & ~(kFormatFrameMask | kFormatAlphaEnable)) | kFormatUbwc
+                            : current.ubwc ? p.ubwcFormat()
                             : p.format[0] & ~(current.surface && path.alpha ? kFormatAlphaEnable : 0);
       const uint32_t op = yuvBase.on ? scaler::value(yuv.scaler, kOpMode)
                                      : p.opMode | (current.scale.scaled() ? scaler::kPixelExtensionOverride : 0) |
                                        (current.ubwc ? kOpBwcEnable : 0);
+      if (p.pipe != i || p.multirect || p.offset[0] || read(b + kUnpack) != (yuvBase.on ? yuv.unpack : p.unpack)) return {};
       const uint32_t liveOp = read(b + kOpMode);
       // A timed-out direct flip out of UBWC may already have written the linear shadow program.
       const bool pendingLinearOp = current.ubwc && allowedPending && liveOp == (p.opMode & ~kOpBwcEnable);
-      if (p.pipe != i || p.multirect || p.offset[0] || read(b + kUnpack) != (yuvBase.on ? yuv.unpack : p.unpack) ||
-          (liveOp != op && !pendingLinearOp)) return {};
+      if (liveOp != op && !pendingLinearOp) return {};
       if (!allowedPending && (read(b + kSrc0Addr) != current.base || read(b + kSrcFormat) != format ||
                               (read(b + kYStride0) & 0xffffu) != current.stride)) return {};
     }
@@ -1923,7 +1943,10 @@ class Flipper {
       if (!scalerSaved) {
         for (unsigned side = 0; side < 2; ++side)
           if (hw.rd(kMdp + kPipes[side].base + scaler::kMode) & scaler::kEnabled) return refuseVideo(kPianoDpuFlipPlan);
-        for (unsigned side = 0; side < 2; ++side) inheritedScaler[side] = scaler::read(hw, side);
+        for (unsigned side = 0; side < 2; ++side) {
+          const auto words = scaler::read(hw, side);
+          inheritedScaler[side] = current.ubwc ? rgbScalerWords(side, words, false) : words;
+        }
         scalerSaved = true;
       }
       underruns();
@@ -1981,7 +2004,8 @@ class Flipper {
       for (unsigned side = 0; side < 2; ++side) {
         if (hw.rd(kMdp + kPipes[side].base + scaler::kMode) & scaler::kEnabled)
           return reject("firmware scaler already enabled");
-        inheritedScaler[side] = scaler::read(hw, side);
+        const auto words = scaler::read(hw, side);
+        inheritedScaler[side] = current.ubwc ? rgbScalerWords(side, words, false) : words;
       }
       scalerSaved = true;
     }

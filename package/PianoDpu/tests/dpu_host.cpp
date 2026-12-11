@@ -374,6 +374,9 @@ static void testFormat()
   CHECK(std::strcmp(rgba.order, "RGBA") == 0 && !flippableBgra(rgba));
   const Format ubwc = decodeFormat(0x800237ffu, 0x03020001);
   CHECK(ubwc.frameFormat == 2 && !flippableBgra(ubwc));
+  const Format opaqueUbwc = decodeFormat(0x800236ffu, 0x03020001);
+  CHECK(opaqueUbwc.frameFormat == 2 && !opaqueUbwc.alpha && !flippableBgra(opaqueUbwc));
+  CHECK(std::strcmp(opaqueUbwc.order, "BGRX") == 0);
   const Format rgb565 = decodeFormat(0x00022216, 0x00020001);   // RGB565: 2 bytes, 3 elements
   CHECK(rgb565.bpp == 2 && rgb565.unpackCount == 3 && rgb565.bits[0] == 6 && !flippableBgra(rgb565));
   CHECK(std::strcmp(frameFormatName(2), "UBWC") == 0);
