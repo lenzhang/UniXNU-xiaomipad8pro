@@ -347,6 +347,12 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.rig.rows["boot-same"], ("PASS", "the same boot session answered at the end"))
         self.assertIn("# uuid=6E074656-5B57-37ED-8892-1C08960E047B", (self.rig.out / "regress.tsv").read_text())
 
+    def test_video_arena_known_positive_uses_the_rebuilt_kc_view_count(self):
+        check = next(row for row in regress.load_checks(CHECKS) if row.id == "video-arena-kva")
+        self.assertIn("kernel-va-bytes 14155776 views 4", check.known_positive)
+        self.assertEqual(regress.grade(check, ARENA, 0)[0], "PASS")
+        self.assertEqual(regress.grade(check, ARENA.replace("views 4", "views 2"), 0)[0], "FAIL")
+
     def test_every_fix_read_back_in_its_broken_form_fails(self):
         entries = HEALTHY
         for key, out in BROKEN:
