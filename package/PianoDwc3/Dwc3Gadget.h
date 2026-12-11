@@ -1468,9 +1468,10 @@ private:
     // The OUT NTB buffers are CPU-read-only after the arena is initialized.
     // The other entries in this segment precede the publication of its head.
     const uint32_t normal = trbCtl(TRBCTL_NORMAL);
-    const uint32_t ctrl = normal | (zlp ? TRB_CHN : in ? TRB_IOC : TRB_IOC | TRB_CSP);
+    const uint32_t terminal = TRB_IOC | (in ? 0 : TRB_CSP);
+    const uint32_t ctrl = normal | (zlp ? TRB_CHN : terminal);
     writeTrb(t, base + buffer, len, ctrl);
-    if (zlp) writeTrb(t + 4, base + Layout::kZero, 0, TRB_HWO | TRB_IOC | normal);
+    if (zlp) writeTrb(t + 4, base + Layout::kZero, 0, TRB_HWO | terminal | normal);
     writeTrb(t + (zlp ? 8 : 4), base + Layout::netTrb(phys, next), 0, TRB_HWO | trbCtl(TRBCTL_LINK));
     h->dmaPublish(off, 3 * Layout::kTrbBytes);
     t[3] = ctrl | TRB_HWO;

@@ -6,6 +6,7 @@
 //     byte is already 0x00, or APID is not EE 0's
 //   - clear over every ours byte (0x50..0x5F) writes 0x00 to byte 0x4A only and verifies readback
 //   - denied write, dropped write, corrupt readback, and unreadable observer are reported
+// Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all bootguard_sdam_host.cpp -o /tmp/bootguard_sdam_host && /tmp/bootguard_sdam_host
 #include <cstdio>
 #include "../../include/PianoBootGuardSdam.h"
 

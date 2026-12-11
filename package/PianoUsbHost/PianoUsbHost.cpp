@@ -110,7 +110,7 @@ struct Args {
   uint32_t handoff, debounce, uor;                                    // levels 3 and 4
   uint32_t sinkHost;                                                  // the real path: host also while we sink (a PD hub)
   bool teardownV2, strictGate, repeater, testLoan, sourcePermit, nopan;
-  bool qmpInit;                                                       // the opt-in QMP USB3 (SuperSpeed) bring-up
+  bool qmpInit;                                                       // QMP USB3 (SuperSpeed) bring-up, default enabled
 };
 Args gArgs;
 
