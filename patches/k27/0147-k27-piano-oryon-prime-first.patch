@@ -87,7 +87,7 @@ index 61368d77c..af495c6c5 100644
 + * Check the requested cluster, then the other Oryon cluster. Skip a
 + * remote lock when the unlocked hint shows no eligible idle CPUs.
 + */
-+static processor_t
++static __attribute__((noinline)) processor_t
 +piano_oryon_choose_idle(processor_set_t *locked, processor_set_t preferred)
 +{
 +	processor_set_t probe = preferred;
