@@ -879,7 +879,7 @@ host_main() {
     local arg requirements=(--require-auto-boot)
     for arg in "${BOOT_ARGS[@]}"; do requirements+=(--require-boot-arg "$arg"); done
     python3 -I "$repo/tooling/bootimg/verify-ram-images.py" "${requirements[@]}" \
-        --fd "$kit/fd/fd-s36p13.fd" --dtb "$repo/out/inputs/piano-boot.dtb" \
+        --fd "$kit/fd/fd-s36p13.fd" --dtb "$out/ram-inputs/piano-boot.dtb" \
         --reference "$HOME/piano-build/inputs/ubuntu-boot-ram-maintenance.img" \
         --desktop-archive "$out/ul-s36p13/live/userland-update.tar" \
         "$(dirname "$image")/build-A-bundled.json" "$image" |
