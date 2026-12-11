@@ -31,3 +31,13 @@ diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
 +         info->uses_ray_intersection |= instr->opc == OPC_RAY_INTERSECTION;
        }
     }
+diff --git a/src/util/streaming-load-memcpy.c b/src/util/streaming-load-memcpy.c
+--- a/src/util/streaming-load-memcpy.c
++++ b/src/util/streaming-load-memcpy.c
+@@ -107 +107,2 @@
+-         "loop64:\n"
++         /* A local label preserves the function's CFI range on Darwin. */
++         "1:\n"
+@@ -115 +116 @@
+-         "  b.pl loop64\n"
++         "  b.pl 1b\n"

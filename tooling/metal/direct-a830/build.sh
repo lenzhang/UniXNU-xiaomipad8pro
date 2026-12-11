@@ -51,7 +51,7 @@ if [ "$(cat "$out/patch-id" 2>/dev/null || true)" != "$patch_id" ]; then
   # Restore the exact inputs before retrying a partial or changed patch.
   ensure_mesa_commit
   git --git-dir="$repo" archive "$revision" meson.build meson.options src/meson.build \
-    src/freedreno/ir3/ir3.c | tar -x -C "$mesa"
+    src/freedreno/ir3/ir3.c src/util/streaming-load-memcpy.c | tar -x -C "$mesa"
   patch -s -f -F 0 -d "$mesa" -p1 < "$here/mesa-build.patch"
   echo "$patch_id" > "$out/patch-id"
 fi
