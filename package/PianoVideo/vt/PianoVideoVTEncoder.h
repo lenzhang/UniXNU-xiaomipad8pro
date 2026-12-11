@@ -269,7 +269,9 @@ struct EncoderSession {
   __attribute__((noinline)) bool readMappedSource(const vtcontract::Surface &view, IOMemoryDescriptor *mem, uint64_t offset = 0) {
     if (!mem || offset > mem->getLength() || view.size > mem->getLength() - offset || mem->prepare()) return false;
     if (captureDirect(view, mem, offset)) return true; // The pin owns the outstanding prepare.
-    auto *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly, offset, view.size);
+    // kIOMapAnywhere alone, as copyFrameKernel and captureDirect map: 27.3 refuses a read-only mapping of a
+    // pool-backed surface's own descriptor (every frame of s36p20 was refused here). The copy only reads.
+    auto *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere, offset, view.size);
     const bool copied = map && map->getLength() >= view.size &&
                         stageSource(view, reinterpret_cast<const uint8_t *>(map->getVirtualAddress()));
     OSSafeReleaseNULL(map);

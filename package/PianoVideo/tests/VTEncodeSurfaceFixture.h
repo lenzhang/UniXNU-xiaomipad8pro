@@ -41,10 +41,12 @@ struct EncoderSurfaceFixture {
     return colors[(x / 2 + 3 * (row / 2)) % std::size(colors)];
   }
 
+  // packedOffset: where a packed picture starts inside its allocation (a planar picture's planes keep Page).
   EncoderSurfaceFixture(uint32_t w, uint32_t h, uint32_t f, size_t alignment, bool uvFirst = false,
-                        bool finalRowOnly = false, const pianovideo::enc::Geometry *direct = nullptr)
+                        bool finalRowOnly = false, const pianovideo::enc::Geometry *direct = nullptr,
+                        size_t packedOffset = Page)
     : width(w), height(h), format(f), planeCount(f == pianovideo::enc::kBgra ? 1 : f == pianovideo::enc::kf420 ? 3 : 2) {
-    size_t offset = Page;
+    size_t offset = planeCount == 1 ? packedOffset : Page;
     for (unsigned i = 0; i < planeCount; ++i) {
       const auto p = uvFirst ? (i + 1) % planeCount : i;
       planes[p] = {offset, roundUp(rowBytes(p) + p * alignment + 1, alignment)};

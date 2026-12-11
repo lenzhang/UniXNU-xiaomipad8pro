@@ -45,6 +45,8 @@ const size_t YOffset = 32, YPitch = 2048, UVPitch = 2112, UVOffset = YOffset + Y
 Bytes source(UVOffset + UVPitch * (geometry.height / 2), 0xca);
 constexpr size_t BgraPitch = geometry.width * 4 + 16;
 constexpr size_t BgraOffset = 128;
+constexpr size_t PackedOffset = 512;              // a packed picture this far into its allocation
+constexpr uint64_t PoolOffset = 16u << 20;        // a pool-backed allocation: this far into its descriptor
 Bytes bgraSource(BgraOffset + BgraPitch * (geometry.height - 1) + geometry.width * 4, 0xca);
 Bytes fullRangeSource(source.size(), 0xca);
 std::atomic<bool> foreign{false}, shortLayout{false}, changedLayout{false};
@@ -266,27 +268,31 @@ struct ForeignClient : IOUserClient {
 };
 
 // The surface's own descriptor. Its mapping is the one the kernel asked for: [offset, offset + bytes), so a wrong
-// offset or length would reach the copy. `mappings` counts what the kext mapped.
+// offset or length would reach the copy. `mappings` counts what the kext mapped. A read-only mapping is no map:
+// 27.3 refuses kIOMapReadOnly on a pool-backed surface descriptor (s36p20: the staged read asked for one, and
+// every frame was refused), so the model answers the same and counts the ask in `refusals`.
 struct SurfaceDescriptor : IOMemoryDescriptor {
-  unsigned mappings = 0;
+  unsigned mappings = 0, refusals = 0;
   SurfaceDescriptor(uintptr_t address, uint64_t bytes) { base = address; length = bytes; }
   IOMemoryMap *createMappingInTask(task_t task, uint64_t at, int options, uint64_t offset, uint64_t bytes) override {
-    assert(task == kernel_task && prepared && !at &&
-           (options == (kIOMapAnywhere | kIOMapReadOnly) || (allowDirectInputMap && options == kIOMapAnywhere)) &&
-           bytes && offset <= length &&
-           bytes <= length - offset);
+    assert(task == kernel_task && prepared && !at && bytes && offset <= length && bytes <= length - offset);
+    if (options != kIOMapAnywhere) {
+      ++refusals;
+      return nullptr;
+    }
     ++mappings;
     return new IOMemoryMap(base + offset, bytes);
   }
 };
 
 // An IOSurface object in the 27.3 layout the kext pins (kernelSurfaceFor and the kernel copy): id +0x10, its
-// descriptor +0x30, pixel format +0x80, alloc offset +0x88, alloc size +0x90, plane count +0x98 and the plane
-// records +0x180 (56 bytes each: width, height, .., offset +0x18, bytes per row +0x20, bytes per element +0x30).
-// a packed one leaves no plane record in this layout.
+// descriptor +0x30, width +0x58, height +0x60, bytes per row +0x68, bytes per element +0x70, the pixel offset
+// within the allocation +0x78, pixel format +0x80, alloc offset +0x88, alloc size +0x90, plane count +0x98, the
+// flags word +0x3e8 (bit 9: tiled) and the plane records +0x180 (56 bytes each: width, height, .., offset +0x18,
+// bytes per row +0x20, bytes per element +0x30). A packed surface has no record: plane count 0, nothing at +0x180.
 class KernelSurface {
   struct Object : OSObject {
-    alignas(8) uint8_t fields[0x198] = {};
+    alignas(8) uint8_t fields[0x400] = {};
     std::atomic<bool> *gone;
     explicit Object(std::atomic<bool> &flag) : gone(&flag) {}
     ~Object() { *gone = true; }
@@ -296,32 +302,51 @@ class KernelSurface {
   uint32_t id = 0;
   OSObject *table[Capacity] = {};
   uint64_t planes[21] = {};
+  Bytes pool;   // a pool-backed surface's whole descriptor: other members, then this allocation
   IOLock tableLock;
 public:
   SurfaceDescriptor *memory = nullptr;
   std::atomic<bool> released{false};
+  unsigned refusals = 0;   // read-only mappings asked of the surface's descriptor, this fixture's lifetime
   unsigned mappings() const { return memory ? memory->mappings : 0; }
-  // The fixture's pixels stand in the table under `surface`, backed by their own descriptor.
-  void publish(uint32_t surface, const EncoderSurfaceFixture &pixels) {
+  // The fixture's pixels stand in the table under `surface`, backed by their own descriptor. `allocOffset`: the
+  // allocation's place inside a larger pool descriptor (the pixels are copied there, into `pool`). Every plane
+  // offset, a packed picture's too, counts from the allocation, as it does on the object.
+  void publish(uint32_t surface, const EncoderSurfaceFixture &pixels, uint64_t allocOffset = 0) {
     assert(!object && surface < Capacity);
     id = surface;
     object = new Object(released);
-    memory = new SurfaceDescriptor(uintptr_t(pixels.bytes.data()), pixels.bytes.size());
+    const uint8_t *allocation = pixels.bytes.data();
+    if (allocOffset) {   // what lies before the allocation is another member's
+      pool.assign(size_t(allocOffset) + pixels.bytes.size(), 0x5a);
+      memcpy(pool.data() + allocOffset, pixels.bytes.data(), pixels.bytes.size());
+      allocation = pool.data();
+    }
+    memory = new SurfaceDescriptor(uintptr_t(allocation), allocOffset + pixels.bytes.size());
     put(0x10, surface);
     put(0x30, static_cast<IOMemoryDescriptor *>(memory));
     put(0x80, pixels.format);
-    put(0x88, uint64_t(0));
+    put(0x88, allocOffset);
     put(0x90, uint64_t(pixels.bytes.size()));
-    put(0x98, uint32_t(pixels.planeCount));
+    put(0x98, uint32_t(pixels.planeCount == 1 ? 0 : pixels.planeCount));
     for (unsigned p = 0; p < pixels.planeCount; ++p) {
       planes[7 * p] = p ? (pixels.width + 1) / 2 : pixels.width;
       planes[7 * p + 1] = pixels.rows(p);
       planes[7 * p + 3] = pixels.planes[p].offset;
       planes[7 * p + 4] = pixels.planes[p].stride;
-      planes[7 * p + 6] = pixels.bytesPerElement(p) | 0x01010000;
+      planes[7 * p + 6] = (pixels.planeCount == 1 ? 4 : pixels.bytesPerElement(p)) | 0x01010000;
     }
-    const uint64_t *records = planes;
-    put(0x180, records);
+    if (pixels.planeCount == 1) {   // packed: the main record is the picture, and +0x180 is never set
+      put(0x58, uint64_t(pixels.width));
+      put(0x60, uint64_t(pixels.height));
+      put(0x68, uint64_t(pixels.planes[0].stride));
+      put(0x70, uint16_t(4));
+      put(0x78, uint64_t(pixels.planes[0].offset));
+      put(0x3e8, uint32_t(0x00400000));   // another flag of the word (disableMapping): not tiling
+    } else {
+      const uint64_t *records = planes;
+      put(0x180, records);
+    }
     table[surface] = object;
     OSObject *const *entries = table;
     IOLock *lock = &tableLock;
@@ -340,6 +365,7 @@ public:
     root->pin(0x140, noLock);
     object->release();   // the registry's own reference
     object = nullptr;
+    refusals += memory->refusals;
     memory->release();
     memory = nullptr;
   }
@@ -347,6 +373,11 @@ public:
     memcpy(reinterpret_cast<uint8_t *>(object) + offset, &value, sizeof value);
   }
   void plane(unsigned p, unsigned field, uint64_t value) { planes[7 * p + field] = value; }
+  // The records array at +0x180 of an object published packed (setLayoutFromDescriptor sets it for 1 to 3 planes).
+  void withPlaneRecords() {
+    const uint64_t *records = planes;
+    put(0x180, records);
+  }
 };
 
 struct NativeScript {
@@ -1640,7 +1671,6 @@ void convertedInput() {
 }
 
 void directIOSurfaceInput() {
-  IOMemoryDescriptor::allowDirectInputMap = true;
   for (const bool tenBit : {false, true}) {
     iris.args = HevcEnabled;
     piano_video_enc_10bit = tenBit;
@@ -1725,13 +1755,11 @@ void directIOSurfaceInput() {
   paddedSource = nullptr;
   paddedRecord = nullptr;
   iris.directEnabled = true;
-  IOMemoryDescriptor::allowDirectInputMap = false;
   puts("VT direct IOSurface input PASS: 420v through EBD, x420 through CLOSE, eight staging fallbacks");
 }
 
 void planarFullRangeInput() {
   iris.args = HevcEnabled;
-  IOMemoryDescriptor::allowDirectInputMap = true;
   for (const bool hevc : {false, true}) {
     Harness h;
     h.create(hevc);
@@ -1775,7 +1803,6 @@ void planarFullRangeInput() {
     h.control(cc("einv"), 0);
     h.waitWorker();
   }
-  IOMemoryDescriptor::allowDirectInputMap = false;
   puts("VT f420 full-range PASS: AVC and HEVC samples, mixed-range input staged, direct RAW untouched");
 }
 
@@ -2069,7 +2096,8 @@ void borrowedSourceInput(bool kernelRung) {
         root->attach(&foreignProcess);
         root->attach(coreVideo);
         KernelSurface kernel;
-        EncoderSurfaceFixture input(width, height, format, alignment, alignment == 128 && !packed);
+        EncoderSurfaceFixture input(width, height, format, alignment, alignment == 128 && !packed, false, nullptr,
+                                    packed ? PackedOffset : EncoderSurfaceFixture::Page);
         auto record = input.record(SurfaceID);
         paddedSource = &input;
         paddedRecord = &record;
@@ -2151,12 +2179,56 @@ void borrowedSourceInput(bool kernelRung) {
             ++refused;
           }
         } else if (kernelRung) {
-          // A packed surface leaves no plane record in the object's layout: refused there, as everywhere else.
-          kernel.publish(SurfaceID, input);
-          assert(frame(vtencode::Parameter) == byNothing);
+          // Through the surface object, a packed one has no plane record (plane count 0, nothing at +0x180): its
+          // picture is the object's main record. Pool-backed, as the probe's surfaces are: the allocation 16 MiB
+          // into a larger descriptor, the pixels 512 bytes into the allocation. No client, so no lease and no lock;
+          // the object's own descriptor mapped once per frame from the allocation; the same pixels as through the
+          // client.
+          kernel.publish(SurfaceID, input, PoolOffset);
+          assert(frame(0) == byObject && frame(0) == byObject);
+          throughObjects += 2;
+          assert(coreVideo->lookups == 5 && coreVideo->locks == 2 && !coreVideo->closes);
+          const unsigned objectMaps = kernel.mappings();
           kernel.withdraw();
-          assert(kernel.released);
-          ++refused;
+          assert(kernel.released && objectMaps == 2 && !kernel.refusals);
+          // The object's main record takes the same rule. Each is refused before a pixel is read, the object
+          // released, nothing mapped.
+          using Damage = void (*)(KernelSurface &, const EncoderSurfaceFixture &);
+          const Damage damages[] = {
+              // the pixel offset at the allocation's end: not one row of the picture inside it
+              [](KernelSurface &k, const EncoderSurfaceFixture &f) { k.put(0x78, uint64_t(f.bytes.size())); },
+              // the picture's last row four bytes past the allocation's end
+              [](KernelSurface &k, const EncoderSurfaceFixture &f) {
+                k.put(0x78, uint64_t(f.bytes.size() - (f.activeEnd() - f.planes[0].offset) + 4));
+              },
+              // two bytes an element: no 'BGRA' row, so no picture record at all
+              [](KernelSurface &k, const EncoderSurfaceFixture &) { k.put(0x70, uint16_t(2)); },
+              // tiled: the flags word's bit 9, alone and beside another flag
+              [](KernelSurface &k, const EncoderSurfaceFixture &) { k.put(0x3e8, uint32_t(0x200)); },
+              [](KernelSurface &k, const EncoderSurfaceFixture &) { k.put(0x3e8, uint32_t(0x400200)); },
+              [](KernelSurface &k, const EncoderSurfaceFixture &f) { k.put(0x58, uint64_t(f.width + 2)); },     // not the session's picture
+              [](KernelSurface &k, const EncoderSurfaceFixture &f) { k.put(0x60, uint64_t(f.height - 2)); },
+              [](KernelSurface &k, const EncoderSurfaceFixture &f) { k.put(0x68, uint64_t(f.rowBytes(0) - 4)); }, // a row too narrow
+              [](KernelSurface &k, const EncoderSurfaceFixture &f) { k.put(0x68, uint64_t(f.rowBytes(0) + 2)); }, // not four bytes a row
+              // the allocation one byte past its descriptor
+              [](KernelSurface &k, const EncoderSurfaceFixture &) { k.put(0x88, PoolOffset + 1); },
+              // the allocation one byte short of the picture's last byte
+              [](KernelSurface &k, const EncoderSurfaceFixture &f) { k.put(0x90, uint64_t(f.activeEnd() - 1)); },
+              // a planar format on an object that has no plane record
+              [](KernelSurface &k, const EncoderSurfaceFixture &) { k.put(0x80, cc("420v")); },
+              // one plane, its record in the object: no packed record, and not one the rung reads
+              [](KernelSurface &k, const EncoderSurfaceFixture &) { k.put(0x98, uint32_t(1)); k.withPlaneRecords(); },
+              // two planes claimed, none recorded
+              [](KernelSurface &k, const EncoderSurfaceFixture &) { k.put(0x98, uint32_t(2)); },
+          };
+          for (const auto damage : damages) {
+            kernel.publish(SurfaceID, input, PoolOffset);
+            damage(kernel, input);
+            assert(frame(vtencode::Parameter) == byNothing);
+            kernel.withdraw();
+            assert(kernel.released && !kernel.mappings() && !kernel.refusals);
+            ++refused;
+          }
         } else {
           // piano-video-vt-borrow=1: the surface object is not a rung. Valid, in the table, never mapped.
           kernel.publish(SurfaceID, input);
@@ -2181,7 +2253,9 @@ void borrowedSourceInput(bool kernelRung) {
         paddedRecord = &record;
         ++refused;
         root->detach(coreVideo);
-        if (kernelRung && !packed) {
+        if (kernelRung) {
+          // Out of the registry, the object is still in the table: read through it (a packed allocation at its
+          // descriptor's start: the other place an allocation has).
           kernel.publish(SurfaceID, input);
           assert(frame(0) == byObject);
           kernel.withdraw();

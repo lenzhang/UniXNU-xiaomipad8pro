@@ -201,7 +201,7 @@ protected:
 public:
   inline static bool (*readSource)(uint64_t,uint64_t,task_t)=nullptr;
   inline static bool allowInOut=false;   // direct output: the destination's own memory, never read or mapped by the host model
-  inline static bool allowDirectInputMap=false, shortSourceSegment=false, unalignedSourceSegment=false;
+  inline static bool shortSourceSegment=false, unalignedSourceSegment=false;
   inline static std::atomic<unsigned> prepares{0}, completes{0};
   inline static unsigned inOut=0;
   unsigned prepared=0;
@@ -224,8 +224,11 @@ public:
   }
   int prepare(){assert(base);++prepared;++prepares;return 0;}
   int complete(){assert(base&&prepared);--prepared;++completes;return 0;}
+  // Every kernel map the tests model asks for kIOMapAnywhere alone: the decoder's copyFrame, the encoder's staged
+  // read and its direct-input map. A read-only mapping was the staged read's until s36p20 and is no map any more:
+  // 27.3 refuses it on a pool-backed surface descriptor.
   virtual IOMemoryMap *createMappingInTask(task_t task,uint64_t,int flags,uint64_t offset=0,uint64_t bytes=0){
-    assert(task==kernel_task&&(flags==(kIOMapAnywhere|kIOMapReadOnly)||((allowInOut||allowDirectInputMap)&&flags==kIOMapAnywhere))&&base);
+    assert(task==kernel_task&&flags==kIOMapAnywhere&&base);
     assert(offset <= length && bytes <= length - offset);
     return new IOMemoryMap(base+offset,bytes ? bytes : length-offset);
   }
