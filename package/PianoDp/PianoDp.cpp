@@ -727,7 +727,7 @@ void PianoDp::connectStream()
       if (reason == Result::busy || reason == Result::stale || (reason == Result::backend && fConnectTries >= kConnectTries)) break;
     }
   }
-  if (reason == Result::busy && fTicket.current()) {
+  if ((reason == Result::busy || reason == Result::resources) && fTicket.current()) {
     // The provider can still be running its boot diagnostics or waiting for
     // panel wake. The connector ticket bounds this retry, including unplug.
     fNextConnect = nowMs() + 500;
