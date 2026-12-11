@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: MIT
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void phase2_sobel(
+    texture2d<float, access::read> source [[texture(2)]],
+    texture2d<float, access::write> target [[texture(7)]],
+    uint2 xy [[thread_position_in_grid]])
+{
+    const uint2 size(target.get_width(), target.get_height());
+    if (any(xy >= size))
+        return;
+    const int2 end = int2(source.get_width(), source.get_height()) - 1;
+    float gx = 0.0f, gy = 0.0f;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            const uint2 p = uint2(clamp(int2(xy) + int2(x, y), int2(0), end));
+            const float v = source.read(p).r;
+            gx += v * float(x * (y == 0 ? 2 : 1));
+            gy += v * float(y * (x == 0 ? 2 : 1));
+        }
+    }
+    target.write(float4(abs(gx) + abs(gy), 0.0f, 0.0f, 1.0f), xy);
+}
+
+kernel void phase2_gaussian_sample(
+    texture2d<float, access::sample> source [[texture(2)]],
+    texture2d<float, access::write> target [[texture(7)]],
+    sampler filter [[sampler(3)]],
+    uint2 xy [[thread_position_in_grid]])
+{
+    const uint2 size(target.get_width(), target.get_height());
+    if (any(xy >= size))
+        return;
+    const float2 step = 1.0f / float2(source.get_width(), source.get_height());
+    const float2 uv = (float2(xy) + 0.75f) / float2(size);
+    float4 value = 4.0f * source.sample(filter, uv, level(0.0f));
+    value += source.sample(filter, uv + float2(step.x, 0.0f), level(0.0f));
+    value += source.sample(filter, uv - float2(step.x, 0.0f), level(0.0f));
+    value += source.sample(filter, uv + float2(0.0f, step.y), level(0.0f));
+    value += source.sample(filter, uv - float2(0.0f, step.y), level(0.0f));
+    target.write(value * 0.125f, xy);
+}
+
+kernel void phase2_feature_match(
+    texture2d<float, access::sample> first [[texture(2)]],
+    texture2d<float, access::sample> second [[texture(5)]],
+    texture2d<float, access::write> target [[texture(7)]],
+    uint2 xy [[thread_position_in_grid]])
+{
+    constexpr sampler filter(coord::pixel, address::clamp_to_edge, filter::nearest);
+    const uint2 size(target.get_width(), target.get_height());
+    if (any(xy >= size))
+        return;
+    const float2 p = float2(xy) + 0.5f;
+    const float4 difference = first.sample(filter, p, level(0.0f)) -
+                              second.sample(filter, p + float2(1.0f, 0.0f), level(0.0f));
+    target.write(float4(dot(difference, difference)), xy);
+}
+
+kernel void phase2_texture_uint(
+    texture2d<uint, access::read_write> data [[texture(11)]],
+    uint2 xy [[thread_position_in_grid]])
+{
+    if (xy.x < data.get_width() && xy.y < data.get_height())
+        data.write(data.read(xy) + uint4(17), xy);
+}
+
+kernel void phase2_texture_int(
+    texture2d<int, access::read_write> data [[texture(11)]],
+    uint2 xy [[thread_position_in_grid]])
+{
+    if (xy.x < data.get_width() && xy.y < data.get_height())
+        data.write(data.read(xy) - int4(9), xy);
+}

@@ -126,9 +126,12 @@ auto shader_registers(const Dispatch& d)
                             v.local[1] % 2 == 0 ? 9 : 17;
     return std::array{
         A6XX_SP_MODE_CNTL(.constant_demotion_enable = true, .isammode = ISAMMODE_GL),
-        SP_UPDATE_CNTL(A8XX, .cs_state = true, .cs_uav = true),
+        SP_UPDATE_CNTL(A8XX, .cs_state = true, .cs_uav = true,
+                       .cs_bindless = d.descriptors.address ? 0xffu : 0u),
         SP_CS_CONST_CONFIG(A8XX, .constlen = v.constlen, .enabled = true),
-        A6XX_SP_CS_CONFIG(.enabled = true),
+        A6XX_SP_CS_CONFIG(.bindless_tex = bool(v.bindless_textures),
+                          .bindless_samp = bool(v.bindless_samplers),
+                          .bindless_uav = bool(v.bindless_images), .enabled = true),
         A6XX_SP_CS_CNTL_0(.halfregfootprint = v.half_regs, .fullregfootprint = v.full_regs,
                         .branchstack = v.branchstack, .threadsize = wave,
                         .computerrmodeen = bool(v.round_robin), .earlypreamble = bool(v.early_preamble),
@@ -193,6 +196,9 @@ bool valid_layout(const Dispatch& d)
             return false;
     if (d.indirect.address && !d.indirect.contains(d.indirect.address, sizeof(Size), 4))
         return false;
+    if ((v.bindless_textures || v.bindless_samplers || v.bindless_images) &&
+        (d.descriptors.bytes % 64 || !d.descriptors.contains(d.descriptors.address, d.descriptors.bytes, 64)))
+        return false;
 
     const unsigned argument_dwords = v.uses_root_table ? 2 : 4 * std::bit_width(v.bindings);
     if (v.argument_dwords != argument_dwords ||
@@ -247,6 +253,12 @@ auto indirect_dispatch(const Dispatch& d)
                       A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEX(l[0] - 1u) |
                       A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEY(l[1] - 1u) |
                       A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEZ(l[2] - 1u)};
+}
+
+fd_reg_pair bindless_root(uint64_t heap)
+{
+    // Gen8 fetches bindless descriptors on demand.
+    return __SP_CS_BINDLESS_BASE_DESCRIPTOR<A8XX>(0, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = heap});
 }
 
 } // namespace
@@ -400,6 +412,8 @@ std::vector<uint32_t> build_dispatch(const Dispatch& d)
                                  A5XX_CP_INDIRECT_BUFFER_2_IB_SIZE(d.preamble.bytes / 4)});
     for (auto reg : shader_registers(d))
         out.reg(reg);
+    if (d.descriptors.address)
+        out.reg(bindless_root(d.descriptors.address));
 
     const auto& v = d.shader;
     if (v.constant_ubo >= 0)
@@ -461,6 +475,8 @@ bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d,
     for (auto reg : shader_registers(d))
         if (!in.reg(reg))
             return false;
+    if (d.descriptors.address && !in.reg(bindless_root(d.descriptors.address)))
+        return false;
 
     const auto& v = d.shader;
     if (v.constant_ubo >= 0 &&

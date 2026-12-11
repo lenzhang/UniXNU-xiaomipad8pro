@@ -29,17 +29,18 @@ def instructions(data):
         i += length
 
 
-def compile_fixture(runner, validator, source, entry, local, shared):
+def compile_fixture(runner, validator, source, entry, local, shared, addressing):
     with tempfile.TemporaryDirectory(dir=Path.cwd()) as work:
         output = Path(work) / "air.spv"
         env = dict(os.environ, TMPDIR=work)
         stdout = run([runner, "--compile", source, entry, *local, "--emit-spirv", output], env=env)
-        assert "addressing=physical64" in stdout
+        assert f"addressing={addressing}" in stdout
         assert f"local={'x'.join(local)}" in stdout
         assert f"shared_bytes={shared} " in stdout
         run([validator, "--target-env", "vulkan1.2", output])
         module = list(instructions(output.read_bytes()))
-        assert any(op == 14 and args[0] == 5348 for op, args in module)
+        address_model = {"logical": 0, "physical64": 5348}[addressing]
+        assert any(op == 14 and args[0] == address_model for op, args in module)
         if shared != "0":
             assert any(op == 224 for op, _ in module)
             assert any(op == 59 and args[2] == 4 for op, args in module)
@@ -74,8 +75,9 @@ def refused(runner, valid):
 if __name__ == "__main__":
     action, *args = sys.argv[1:]
     if action == "compile":
-        runner, validator, source, entry, x, y, z, shared = args
-        compile_fixture(runner, validator, source, entry, [x, y, z], shared)
+        runner, validator, source, entry, x, y, z, shared, *model = args
+        compile_fixture(runner, validator, source, entry, [x, y, z], shared,
+                        model[0] if model else "physical64")
     elif action == "bench":
         bench(*args)
     elif action == "refused":

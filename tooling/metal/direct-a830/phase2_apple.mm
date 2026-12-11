@@ -1,0 +1,234 @@
+/* SPDX-License-Identifier: MIT */
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <stdexcept>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+void require(bool condition, const char* message)
+{
+    if (!condition)
+        throw std::runtime_error(message);
+}
+
+id<MTLComputePipelineState> pipeline(id<MTLDevice> device, id<MTLLibrary> library, NSString* entry)
+{
+    NSError* error = nil;
+    const auto function = [library newFunctionWithName:entry];
+    require(function != nil, "Metal reference function unavailable");
+    auto state = [device newComputePipelineStateWithFunction:function error:&error];
+    if (!state)
+        throw std::runtime_error(error.localizedDescription.UTF8String);
+    return state;
+}
+
+void complete(id<MTLCommandBuffer> command, id<MTLComputeCommandEncoder> encoder)
+{
+    [encoder endEncoding];
+    [command commit];
+    [command waitUntilCompleted];
+    if (command.status != MTLCommandBufferStatusCompleted)
+        throw std::runtime_error(command.error.localizedDescription.UTF8String ?: "Metal reference dispatch failed");
+}
+
+void compute_reference(id<MTLDevice> device, id<MTLLibrary> library, id<MTLCommandQueue> queue)
+{
+    constexpr uint32_t count = 96;
+    std::array<uint32_t, count> values{};
+    for (uint32_t i = 0; i < count; ++i)
+        values[i] = i * 13 + i / 7;
+    const auto source = [device newBufferWithBytes:values.data() length:sizeof(values)
+                                           options:MTLResourceStorageModeShared];
+    const auto totals = [device newBufferWithLength:16 * sizeof(uint32_t)
+                                            options:MTLResourceStorageModeShared];
+    require(source && totals, "Metal reference histogram buffers unavailable");
+    std::memset(totals.contents, 0, totals.length);
+
+    const auto command = [queue commandBuffer];
+    const auto encoder = [command computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline(device, library, @"phase2_histogram")];
+    [encoder setBuffer:source offset:0 atIndex:0];
+    [encoder setBuffer:totals offset:0 atIndex:1];
+    const std::array<uint32_t, 2> params{count, 7};
+    [encoder setBytes:params.data() length:sizeof(params) atIndex:4];
+    [encoder setThreadgroupMemoryLength:64 atIndex:3];
+    [encoder dispatchThreadgroups:MTLSizeMake(3, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    complete(command, encoder);
+
+    constexpr std::array<uint32_t, 8> words{11, 7u << 16 | 1, 23, 6u << 16 | 2,
+                                           43, 5u << 16 | 3, 83, 4u << 16 | 4};
+    std::array<uint32_t, 16> reference{};
+    for (const auto value : values) {
+        const auto bin = (value + params[1]) & 15;
+        reference[bin] += words[bin & 7] & 7;
+    }
+    require(std::memcmp(reference.data(), totals.contents, sizeof(reference)) == 0,
+            "Metal histogram differs from the CPU reference");
+
+    std::array<uint32_t, 7> counters{UINT32_MAX, 0, 0, UINT32_MAX, 0, 0, 7};
+    const auto output = [device newBufferWithBytes:counters.data() length:sizeof(counters)
+                                           options:MTLResourceStorageModeShared];
+    const std::array<uint32_t, 4> counts{0, 3, 1, 1};
+    const auto indirect = [device newBufferWithBytes:counts.data() length:sizeof(counts)
+                                             options:MTLResourceStorageModeShared];
+    require(output && indirect, "Metal reference indirect buffers unavailable");
+    const auto indirect_command = [queue commandBuffer];
+    const auto indirect_encoder = [indirect_command computeCommandEncoder];
+    [indirect_encoder setComputePipelineState:pipeline(device, library, @"phase2_particle_atomics")];
+    [indirect_encoder setBuffer:output offset:0 atIndex:0];
+    [indirect_encoder dispatchThreadgroupsWithIndirectBuffer:indirect
+                                       indirectBufferOffset:sizeof(uint32_t)
+                                      threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    complete(indirect_command, indirect_encoder);
+    const std::array<uint32_t, 7> atomic_reference{0, 95, 255, ~255u, 0, 19, 29};
+    require(std::memcmp(atomic_reference.data(), output.contents, sizeof(atomic_reference)) == 0,
+            "Metal indirect atomics differ from the CPU reference");
+}
+
+void grid_reference(id<MTLDevice> device, id<MTLLibrary> library, id<MTLCommandQueue> queue)
+{
+    constexpr unsigned width = 11, height = 5, depth = 3;
+    using Pixel = std::array<uint32_t, 4>;
+    const auto output = [device newBufferWithLength:width * height * depth * sizeof(Pixel)
+                                            options:MTLResourceStorageModeShared];
+    require(output != nil, "Metal reference grid buffer unavailable");
+    std::memset(output.contents, 0, output.length);
+    const auto command = [queue commandBuffer];
+    const auto encoder = [command computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline(device, library, @"phase2_grid")];
+    [encoder setBuffer:output offset:0 atIndex:0];
+    [encoder dispatchThreads:MTLSizeMake(width, height, depth)
+        threadsPerThreadgroup:MTLSizeMake(8, 4, 2)];
+    complete(command, encoder);
+    const auto* values = static_cast<const Pixel*>(output.contents);
+    for (unsigned z = 0; z < depth; ++z)
+        for (unsigned y = 0; y < height; ++y)
+            for (unsigned x = 0; x < width; ++x) {
+                const unsigned group_size = (x < 8 ? 8 : 3) * (y < 4 ? 4 : 1) * (z < 2 ? 2 : 1);
+                const Pixel expected{width, height, group_size, x / 8 + 7 * (y / 4) + 31 * (z / 2)};
+                require(values[(z * height + y) * width + x] == expected,
+                        "Metal remainder grid differs from the CPU reference");
+            }
+}
+
+void texture_reference(id<MTLDevice> device, id<MTLLibrary> library, id<MTLCommandQueue> queue)
+{
+    constexpr int width = 19, height = 15;
+    const MTLRegion region = MTLRegionMake2D(0, 0, width, height);
+    const auto descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                               width:width height:height mipmapped:NO];
+    descriptor.storageMode = MTLStorageModeShared;
+    descriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    const auto source = [device newTextureWithDescriptor:descriptor];
+    const auto target = [device newTextureWithDescriptor:descriptor];
+    require(source && target, "Metal reference textures unavailable");
+
+    std::array<float, width * height> input{}, result{};
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+            input[y * width + x] = float((x * 67 + y * 29 + x * y * 14) & 255) / 256.0f;
+    [source replaceRegion:region mipmapLevel:0 withBytes:input.data() bytesPerRow:width * sizeof(float)];
+    auto at = [&](int x, int y) {
+        return input[std::clamp(y, 0, height - 1) * width + std::clamp(x, 0, width - 1)];
+    };
+    auto run = [&](NSString* name, id<MTLSamplerState> sampler, bool second) {
+        const auto command = [queue commandBuffer];
+        const auto encoder = [command computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline(device, library, name)];
+        [encoder setTexture:source atIndex:2];
+        if (second)
+            [encoder setTexture:source atIndex:5];
+        [encoder setTexture:target atIndex:7];
+        if (sampler)
+            [encoder setSamplerState:sampler atIndex:3];
+        [encoder dispatchThreads:MTLSizeMake(width, height, 1)
+            threadsPerThreadgroup:MTLSizeMake(8, 4, 1)];
+        complete(command, encoder);
+        [target getBytes:result.data() bytesPerRow:width * sizeof(float) fromRegion:region mipmapLevel:0];
+    };
+    auto compare = [&](auto expectation, float tolerance, const char* message) {
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x)
+                require(std::abs(result[y * width + x] - expectation(x, y)) <= tolerance, message);
+    };
+
+    run(@"phase2_sobel", nil, false);
+    compare([&](int x, int y) {
+        float gx = 0, gy = 0;
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx) {
+                const float sample = at(x + dx, y + dy);
+                gx += sample * dx * (dy == 0 ? 2 : 1);
+                gy += sample * dy * (dx == 0 ? 2 : 1);
+            }
+        return std::abs(gx) + std::abs(gy);
+    }, 0.0f, "Metal Sobel differs from the CPU reference");
+
+    for (const MTLSamplerMinMagFilter mode : {MTLSamplerMinMagFilterNearest, MTLSamplerMinMagFilterLinear}) {
+        const auto sampler_desc = [MTLSamplerDescriptor new];
+        sampler_desc.minFilter = sampler_desc.magFilter = mode;
+        const auto sampler = [device newSamplerStateWithDescriptor:sampler_desc];
+        require(sampler != nil, "Metal reference sampler unavailable");
+        run(@"phase2_gaussian_sample", sampler, false);
+        auto sample = [&](int x, int y) {
+            if (mode == MTLSamplerMinMagFilterNearest)
+                return at(x, y);
+            return 0.5625f * at(x, y) + 0.1875f * (at(x + 1, y) + at(x, y + 1)) +
+                   0.0625f * at(x + 1, y + 1);
+        };
+        compare([&](int x, int y) {
+            return 0.125f * (4 * sample(x, y) + sample(x - 1, y) + sample(x + 1, y) +
+                             sample(x, y - 1) + sample(x, y + 1));
+        }, 0.003f, "Metal Gaussian sampling differs from the CPU reference");
+    }
+
+    run(@"phase2_feature_match", nil, true);
+    compare([&](int x, int y) {
+        const float difference = at(x, y) - at(x + 1, y);
+        return difference * difference;
+    }, 0.00001f, "Metal feature matching differs from the CPU reference");
+}
+} // namespace
+
+int main(int argc, char** argv)
+{
+    if (argc != 3)
+        return 2;
+    @autoreleasepool {
+        try {
+            const auto device = MTLCreateSystemDefaultDevice();
+            if (!device)
+                return 77;
+            NSError* error = nil;
+            const auto path = [NSString stringWithUTF8String:argv[2]];
+            const auto library = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];
+            if (!library)
+                throw std::runtime_error(error.localizedDescription.UTF8String);
+            const auto queue = [device newCommandQueue];
+            require(queue != nil, "Metal reference command queue unavailable");
+            const std::string_view test(argv[1]);
+            if (test == "compute")
+                compute_reference(device, library, queue);
+            else if (test == "grid")
+                grid_reference(device, library, queue);
+            else if (test == "textures")
+                texture_reference(device, library, queue);
+            else
+                return 2;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
+    return 0;
+}

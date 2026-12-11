@@ -16,6 +16,8 @@ namespace piano::a830 {
 
 inline constexpr unsigned queue_depth = 4;
 inline constexpr unsigned buffer_slots = 31;
+inline constexpr unsigned texture_slots = 128;
+inline constexpr unsigned sampler_slots = 16;
 
 enum class Backend { mock, iokit, automatic };
 using Size = std::array<uint32_t, 3>;
@@ -63,6 +65,8 @@ struct Slice;
 struct Program;
 struct Completion;
 struct EngineState;
+struct ImageLayout;
+struct ResourceBindings;
 } // namespace detail
 
 class Buffer {
@@ -91,6 +95,53 @@ struct Binding {
 struct ThreadgroupMemory {
     unsigned index;
     size_t length;
+};
+
+enum class PixelFormat { rgba8_unorm, bgra8_unorm, r32_float, rgba16_float, rgba32_float, r32_uint, r32_sint };
+
+class Texture2D {
+public:
+    Texture2D() = default;
+    explicit operator bool() const { return bool(buffer_); }
+    std::span<std::byte> contents() const;
+    uint32_t width() const;
+    uint32_t height() const;
+    uint32_t row_bytes() const;
+    PixelFormat format() const;
+
+private:
+    Texture2D(Buffer buffer, std::shared_ptr<const detail::ImageLayout> layout);
+    Buffer buffer_;
+    std::shared_ptr<const detail::ImageLayout> layout_;
+    friend class Engine;
+    friend struct detail::EngineState;
+};
+
+enum class SamplerFilter { nearest, linear };
+enum class SamplerAddress { clamp_to_edge, repeat, mirror_repeat, clamp_to_zero };
+
+struct Sampler {
+    SamplerFilter min_filter = SamplerFilter::nearest;
+    SamplerFilter mag_filter = SamplerFilter::nearest;
+    SamplerAddress address_s = SamplerAddress::clamp_to_edge;
+    SamplerAddress address_t = SamplerAddress::clamp_to_edge;
+    bool normalized_coordinates = true;
+};
+
+struct TextureBinding {
+    unsigned index;
+    Texture2D texture;
+};
+
+struct SamplerBinding {
+    unsigned index;
+    Sampler sampler;
+};
+
+struct DispatchResources {
+    std::span<const ThreadgroupMemory> threadgroup{};
+    std::span<const TextureBinding> textures{};
+    std::span<const SamplerBinding> samplers{};
 };
 
 class Pipeline {
@@ -138,6 +189,10 @@ public:
     // alive until the buffer and all dispatches referencing it are released.
     // CPU access to the pages must be synchronized with GPU use.
     Buffer import_host_buffer(void* bytes, size_t length, bool read_only = false);
+    Texture2D allocate_texture_2d(PixelFormat format, uint32_t width, uint32_t height);
+    Texture2D import_texture_2d(PixelFormat format, uint32_t width, uint32_t height,
+                                void* bytes, size_t length, uint32_t row_bytes,
+                                bool read_only = false);
     // Accepts validated logical-addressing compute SPIR-V with set-0 storage
     // buffers. The frontend owns source-language compilation and validation.
     Pipeline compile(std::span<const uint32_t> spirv, std::string_view entry = "main");
@@ -146,13 +201,13 @@ public:
     Pipeline compile_air(std::span<const std::byte> air, std::string_view entry, Size threads,
                          std::vector<uint32_t>* translated_spirv = nullptr);
     Fence dispatch(const Pipeline& pipeline, std::span<const Binding> bindings, Size groups,
-                   std::span<const ThreadgroupMemory> threadgroup = {});
+                   DispatchResources resources = {});
     Fence dispatch_indirect(const Pipeline& pipeline, std::span<const Binding> bindings,
                             const Buffer& indirect_buffer, size_t indirect_offset,
-                            std::span<const ThreadgroupMemory> threadgroup = {});
+                            DispatchResources resources = {});
     // `accepted`, when supplied, tracks the submitted prefix of a region dispatch.
     Fence dispatch_threads(const Pipeline& pipeline, std::span<const Binding> bindings, Size grid,
-                           std::span<const ThreadgroupMemory> threadgroup = {}, Fence* accepted = nullptr);
+                           DispatchResources resources = {}, Fence* accepted = nullptr);
     bool wait(const Fence& fence, std::chrono::nanoseconds timeout = std::chrono::seconds(5));
 
     uint32_t chip_id() const;
@@ -166,7 +221,7 @@ private:
     explicit Engine(std::unique_ptr<detail::EngineState> state);
     Pipeline upload(std::shared_ptr<detail::Program> program);
     Pipeline variant(const Pipeline& pipeline, Size local, bool regional,
-                     std::span<const ThreadgroupMemory> threadgroup);
+                     const detail::ResourceBindings& resources);
     std::unique_ptr<detail::EngineState> state_;
     friend struct detail::EngineState;
 };

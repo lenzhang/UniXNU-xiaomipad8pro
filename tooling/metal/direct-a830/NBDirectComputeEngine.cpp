@@ -85,6 +85,18 @@ Buffer NBDirectComputeEngine::import_host_buffer(void* bytes, size_t length, boo
     return engine_->import_host_buffer(bytes, length, read_only);
 }
 
+Texture2D NBDirectComputeEngine::new_texture_2d(PixelFormat format, uint32_t width, uint32_t height)
+{
+    return engine_->allocate_texture_2d(format, width, height);
+}
+
+Texture2D NBDirectComputeEngine::import_texture_2d(PixelFormat format, uint32_t width, uint32_t height,
+                                                   void* bytes, size_t length, uint32_t row_bytes,
+                                                   bool read_only)
+{
+    return engine_->import_texture_2d(format, width, height, bytes, length, row_bytes, read_only);
+}
+
 Pipeline NBDirectComputeEngine::new_pipeline(std::span<const uint32_t> spirv, std::string_view entry)
 {
     return engine_->compile(spirv, entry);
@@ -163,6 +175,22 @@ void NBDirectComputeCommandEncoder::set_threadgroup_memory_length(unsigned index
     threadgroup_[index] = length;
 }
 
+void NBDirectComputeCommandEncoder::set_texture(unsigned index, Texture2D texture)
+{
+    check_open();
+    if (index >= textures_.size())
+        throw std::invalid_argument("compute texture slot is out of range");
+    textures_[index] = std::move(texture);
+}
+
+void NBDirectComputeCommandEncoder::set_sampler(unsigned index, std::optional<Sampler> sampler)
+{
+    check_open();
+    if (index >= samplers_.size())
+        throw std::invalid_argument("compute sampler slot is out of range");
+    samplers_[index] = sampler;
+}
+
 void NBDirectComputeCommandEncoder::dispatch_threads(Size grid, Size threads_per_threadgroup)
 {
     record(grid, threads_per_threadgroup, {}, 0, true);
@@ -185,13 +213,20 @@ void NBDirectComputeCommandEncoder::record(Size groups, Size threads_per_threadg
     if (!indirect && (!groups[0] || !groups[1] || !groups[2]))
         return;
 
-    RecordedDispatch dispatch{pipeline_, {}, groups, std::move(indirect), indirect_offset, threads, {}};
+    RecordedDispatch dispatch{.pipeline = pipeline_, .groups = groups, .indirect = std::move(indirect),
+                              .indirect_offset = indirect_offset, .threads = threads};
     for (const auto& binding : bindings_)
         if (binding)
             dispatch.bindings.push_back(*binding);
     for (unsigned index = 0; index < threadgroup_.size(); ++index)
         if (threadgroup_[index])
             dispatch.threadgroup.push_back({index, threadgroup_[index]});
+    for (unsigned index = 0; index < textures_.size(); ++index)
+        if (textures_[index])
+            dispatch.textures.push_back({index, textures_[index]});
+    for (unsigned index = 0; index < samplers_.size(); ++index)
+        if (samplers_[index])
+            dispatch.samplers.push_back({index, *samplers_[index]});
     recorded_.push_back(std::move(dispatch));
 }
 
@@ -201,16 +236,17 @@ Fence NBDirectComputeCommandEncoder::commit()
     committed_ = true;
     auto work = std::move(recorded_);
     for (const auto& dispatch : work) {
+        const DispatchResources resources{dispatch.threadgroup, dispatch.textures, dispatch.samplers};
         if (dispatch.indirect)
             last_fence_ = engine_->dispatch_indirect(dispatch.pipeline, dispatch.bindings,
                                                      *dispatch.indirect, dispatch.indirect_offset,
-                                                     dispatch.threadgroup);
+                                                     resources);
         else if (dispatch.threads)
             last_fence_ = engine_->dispatch_threads(dispatch.pipeline, dispatch.bindings,
-                                                    dispatch.groups, dispatch.threadgroup, &last_fence_);
+                                                    dispatch.groups, resources, &last_fence_);
         else
             last_fence_ = engine_->dispatch(dispatch.pipeline, dispatch.bindings, dispatch.groups,
-                                            dispatch.threadgroup);
+                                            resources);
     }
     return last_fence_;
 }
