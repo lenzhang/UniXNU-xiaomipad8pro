@@ -16,6 +16,7 @@ REQUIRE_LIVE_STAGE = GENERATOR['require_live_stage']
 LIVE_SUM = 'ddffb0e189ffc3f18673cb22081b3db2e5f52d6a161bc0d61155d0898b32551b'
 STEP18_SUM = 'b9c4b09f4833fe8b43d58cfaa73b3d38f303dc3c63e6891b29e33cd85b1cec74'
 STEP19_SUM = '226ff3cd101bd33e4a38305630fe7575c95eaa61677870371b727c321c66d40d'
+STEP20_SUM = '156f39e4acbc398919eef3ec9f6384280ea927089079361a2b6c7a0f87331a65'
 OLD_TEMPLATE_LIVE = 'a' * 64
 NEW_STAGE = b'new stage fixture\n'
 EXPECTED = hashlib.sha256(NEW_STAGE).hexdigest()
@@ -149,6 +150,19 @@ remote_command() {{
 
     def test_step20_live_predecessors(self):
         self.check_live_predecessors(19, STEP19_SUM, STEP18_SUM)
+
+    def test_step21_live_predecessors(self):
+        # Step 3.6.19 is no longer admissible: both units were installed on Step 3.6.20.
+        self.check_live_predecessors(20, STEP20_SUM, STEP19_SUM)
+
+    def test_step21_pins_the_installed_stage(self):
+        for pad in ('pad1', 'pad2'):
+            script = REQUIRE_LIVE_STAGE(BIND(wrapper_fixture(pad), LIVE_SUM, EXPECTED, (20, STEP20_SUM)),
+                                        pad, 15, 20)
+            self.assertIn(f'LIVE_SUMS={LIVE_SUM}\n', script)
+            self.assertIn(f'LIVE_SUMS_20={STEP20_SUM}\n', script)
+            self.assertIn('Boot Step 3.6.15 or Step 3.6.20 first', script)
+            self.assertIn('[[ $LIVE_SUM == "$LIVE_SUMS" || $LIVE_SUM == "$LIVE_SUMS_20" ]]', script)
 
 
 if __name__ == '__main__':
