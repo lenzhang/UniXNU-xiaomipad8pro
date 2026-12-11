@@ -10,6 +10,18 @@ extern "C" {
 
 enum { PIANO_DIRECT_BINDINGS = 16, PIANO_DIRECT_ARGUMENT_UBO = 1 };
 
+struct piano_direct_spec {
+   uint32_t id;
+   uint32_t value;
+};
+
+struct piano_direct_air_abi {
+   uint32_t bindings;
+   uint32_t root_offset; /* UINT32_MAX if unused */
+   const struct piano_direct_spec *specs;
+   size_t spec_count;
+};
+
 struct piano_direct_shader {
    void *binary;
    uint32_t binary_bytes;
@@ -37,6 +49,8 @@ struct piano_direct_shader {
    uint8_t early_preamble;
    uint8_t round_robin;
    uint8_t linear_dispatch;
+   uint8_t physical_spirv;
+   uint8_t uses_root_table;
 };
 
 struct piano_direct_driver_params {
@@ -46,6 +60,18 @@ struct piano_direct_driver_params {
 int piano_direct_compile(uint32_t chip_id, uint64_t uche_trap,
                          const uint32_t *words, size_t count, const char *entry,
                          struct piano_direct_shader *out, const char **error);
+int piano_direct_compile_air_spirv(uint32_t chip_id, uint64_t uche_trap,
+                                  const uint32_t *words, size_t count, const char *entry,
+                                  const struct piano_direct_air_abi *abi,
+                                  struct piano_direct_shader *out, const char **error);
+typedef int (*piano_direct_air_consumer)(void *context, const uint32_t *words,
+                                        size_t count, const char *entry,
+                                        uint32_t bindings, uint32_t root_offset,
+                                        const struct piano_direct_spec *specs,
+                                        size_t spec_count);
+int piano_direct_translate_air(const uint8_t *input, size_t bytes, const char *entry,
+                               const uint32_t local[3], piano_direct_air_consumer consume,
+                               void *context, char *error, size_t capacity);
 struct piano_direct_driver_params piano_direct_compute_params(const uint32_t groups[3],
                                                                uint32_t subgroup);
 

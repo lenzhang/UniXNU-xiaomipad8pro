@@ -58,6 +58,12 @@ Pipeline NBDirectComputeEngine::new_pipeline(std::span<const uint32_t> spirv, st
     return engine_->compile(spirv, entry);
 }
 
+Pipeline NBDirectComputeEngine::new_pipeline(std::span<const std::byte> air,
+                                            std::string_view entry, Size threads)
+{
+    return engine_->compile_air(air, entry, threads);
+}
+
 NBDirectComputeCommandEncoder NBDirectComputeEngine::new_encoder()
 {
     return NBDirectComputeCommandEncoder(engine_);

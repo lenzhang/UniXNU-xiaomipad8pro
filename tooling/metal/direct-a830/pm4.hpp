@@ -35,10 +35,19 @@ struct Dispatch {
     GpuRange writeback;
     std::array<GpuRange, PIANO_DIRECT_BINDINGS> arguments;
     uint32_t tag;
+    GpuRange root_table{};
 };
 
 using ArgumentTable = std::array<uint32_t, 4 * PIANO_DIRECT_BINDINGS>;
+// metal2vulkan RootTable: null, sink, Metal slots, then sorted resident ranges.
+struct RootTable {
+    using Entry = std::array<uint64_t, 4>;
+    static constexpr unsigned first_resident = 2 + PIANO_DIRECT_BINDINGS;
+    std::array<Entry, first_resident + PIANO_DIRECT_BINDINGS> entries{};
+    std::array<std::byte, 32> sink{};
+};
 ArgumentTable pack_arguments(const Dispatch& dispatch);
+RootTable pack_roots(const Dispatch& dispatch);
 std::vector<uint32_t> build_preamble();
 std::vector<uint32_t> build_dispatch(const Dispatch& dispatch);
 bool validate_preamble(std::span<const uint32_t> words);

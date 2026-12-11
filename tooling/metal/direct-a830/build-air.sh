@@ -1,0 +1,57 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+out=$1
+arch=$2
+archive=$3
+revision=624bab3918de5b978e1101517abca2b4fa426565
+toolchain=nightly-2026-11-15
+repo=${DIRECT_A830_TRANSLATOR_GIT:-"$out/translator.git"}
+if [ ! -f "$out/translator/Cargo.toml" ] ||
+   [ "$(cat "$out/translator-revision" 2>/dev/null || true)" != "$revision" ]; then
+  if [ -z "${DIRECT_A830_TRANSLATOR_GIT:-}" ]; then
+    if [ ! -d "$repo" ]; then git init --bare "$repo"; fi
+    if ! git -C "$repo" cat-file -e "$revision^{commit}"; then
+      git -C "$repo" fetch --depth=1 https://github.com/steelbrain/metal2vulkan.git "$revision"
+    fi
+  fi
+  stage=$(mktemp -d "$out/translator.XXXXXXXX")
+  git -C "$repo" archive "$revision" | tar -x -C "$stage"
+  if [ -d "$out/translator" ]; then rm -rf "$out/translator"; fi
+  mv "$stage" "$out/translator"
+  echo "$revision" > "$out/translator-revision"
+fi
+
+mkdir -p "$out/air" "$(dirname "$archive")"
+rsync -r --checksum --exclude=/target/ "$here/air/" "$out/air/"
+export PATH="$PATH:$HOME/.cargo/bin"
+export SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+export MACOSX_DEPLOYMENT_TARGET=14.0
+export CARGO_TARGET_DIR="$out/target-$arch"
+
+cargo_home=${CARGO_HOME:-"$HOME/.cargo"}
+rust_sysroot=$(rustc "+$toolchain" --print sysroot)
+rustflags=("--remap-path-prefix=$out=/piano-direct-air"
+           "--remap-path-prefix=$cargo_home=/cargo"
+           "--remap-path-prefix=$rust_sysroot=/rust")
+target=aarch64-apple-darwin
+args=()
+if [ "$arch" = arm64e ]; then
+  target=arm64e-apple-darwin
+  spec="$here/../c179/bridge-inputs/$target.json"
+  args=(-Zbuild-std=std,panic_unwind -Zjson-target-spec)
+  rustflags+=(-Zpointer-authentication=-init-fini)
+else
+  spec=$target
+fi
+CARGO_ENCODED_RUSTFLAGS=$(printf '%s\x1f' "${rustflags[@]}")
+export CARGO_ENCODED_RUSTFLAGS=${CARGO_ENCODED_RUSTFLAGS%$'\x1f'}
+cargo "+$toolchain" build --locked --release --manifest-path "$out/air/Cargo.toml" \
+  "${args[@]}" --target "$spec"
+built="$CARGO_TARGET_DIR/$target/release/libpiano_a830_air.a"
+if ! cmp -s "$built" "$archive"; then
+  cp "$built" "$archive.new"
+  mv "$archive.new" "$archive"
+fi

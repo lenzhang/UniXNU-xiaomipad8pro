@@ -190,8 +190,10 @@ bool valid_layout(const Dispatch& d)
             uint64_t(v.local[axis]) * d.groups[axis] > std::numeric_limits<uint32_t>::max())
             return false;
 
-    if (v.argument_dwords != 4 * std::bit_width(v.bindings) ||
-        v.argument_dwords > 4 * PIANO_DIRECT_BINDINGS ||
+    const unsigned argument_dwords = v.uses_root_table ? 2 : 4 * std::bit_width(v.bindings);
+    if (v.argument_dwords != argument_dwords ||
+        (v.uses_root_table &&
+         (!v.physical_spirv || !d.root_table.contains(d.root_table.address, sizeof(RootTable), 32))) ||
         (v.argument_dwords &&
          !upload_span(d.argument_table, d.argument_table.address, v.argument_dwords * 4)) ||
         (v.constant_ubo >= 0 &&
@@ -229,6 +231,11 @@ auto ubo_payload(uint32_t slot, uint64_t address, uint32_t bytes)
 ArgumentTable pack_arguments(const Dispatch& d)
 {
     ArgumentTable table{};
+    if (d.shader.uses_root_table) {
+        table[0] = low(d.root_table.address);
+        table[1] = high(d.root_table.address);
+        return table;
+    }
     for (unsigned i = 0; i < d.arguments.size(); ++i) {
         if (!(d.shader.bindings & (1u << i)))
             continue;
@@ -237,6 +244,40 @@ ArgumentTable pack_arguments(const Dispatch& d)
         table[4 * i + 1] = high(arg.address);
         table[4 * i + 2] = uint32_t(arg.bytes);
     }
+    return table;
+}
+
+RootTable pack_roots(const Dispatch& d)
+{
+    RootTable table{};
+    std::array<GpuRange, PIANO_DIRECT_BINDINGS> resident{};
+    unsigned count = 0;
+    for (unsigned i = 0; i < d.arguments.size(); ++i) {
+        if (!(d.shader.bindings & (1u << i)))
+            continue;
+        const auto range = d.arguments[i];
+        table.entries[2 + i] = {range.address, range.address, range.bytes, 0};
+        resident[count++] = range;
+    }
+    std::sort(resident.begin(), resident.begin() + count,
+              [](const GpuRange& a, const GpuRange& b) { return a.address < b.address; });
+
+    // The translator's dynamic lookup expects sorted, disjoint guest ranges.
+    // Host and guest share the same IOVA, so overlapping aliases can be merged.
+    unsigned end = RootTable::first_resident;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto range = resident[i];
+        if (end != RootTable::first_resident) {
+            auto& previous = table.entries[end - 1];
+            if (range.address < previous[1] + previous[2]) {
+                previous[2] = std::max(previous[2], range.address + range.bytes - previous[1]);
+                continue;
+            }
+        }
+        table.entries[end++] = {range.address, range.address, range.bytes, 0};
+    }
+    table.entries[1] = {d.root_table.address + offsetof(RootTable, sink),
+                        RootTable::first_resident, end - RootTable::first_resident, 0};
     return table;
 }
 

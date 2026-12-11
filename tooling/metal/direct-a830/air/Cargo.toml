@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "piano-a830-air"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+path = "air.rs"
+
+[dependencies]
+metal2vulkan = { path = "../translator/crates/metal2vulkan", default-features = false }

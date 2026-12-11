@@ -97,6 +97,8 @@ cpp_link_args = ['-target', '$arch-apple-macos14.0', '-isysroot', '$sdk']
 MESON
 
 build="$out/$arch"
+"$here/build-air.sh" "$out/air-input" "$arch" \
+  "$build/src/piano-direct-a830/libpiano_a830_air.a"
 if [ ! -f "$build/build.ninja" ]; then
   meson setup "$build" "$mesa" --native-file "$machine" --wrap-mode=nodownload \
     -Dpiano-direct-a830=true -Dgallium-drivers= -Dvulkan-drivers= -Dvulkan-layers= \

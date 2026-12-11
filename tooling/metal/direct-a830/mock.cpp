@@ -75,6 +75,8 @@ public:
             };
             return reply(device);
         }
+        case NativeAdrenoMethodGetStatus:
+            return reply(NativeAdrenoAbiStatus{});
         case NativeAdrenoMethodBoAlloc: {
             NativeAdrenoAbiBoAlloc req{};
             if (!read(req) || !req.bytes || req.bytes > object_limit || req.bytes % 4096 ||
@@ -333,11 +335,46 @@ private:
             return false;
 
         auto entries = words(*bo, iova, bytes);
+        const uint64_t first = entries[0] | (uint64_t(entries[1]) << 32);
+        if (entries.size() == 4 && first && !entries[2] && !entries[3])
+            return check_root_table(job, first);
         while (!entries.empty()) {
             const uint64_t arg = entries[0] | (uint64_t(entries[1]) << 32);
             if (entries[3] || ((arg || entries[2]) && !referenced(job, arg, entries[2], 4)))
                 return false;
             entries = entries.subspan(4);
+        }
+        return true;
+    }
+
+    bool check_root_table(const Job& job, uint64_t iova)
+    {
+        const auto* bo = referenced(job, iova, sizeof(RootTable), 32);
+        if (!bo)
+            return false;
+        RootTable table;
+        std::memcpy(&table, bo->data.data() + (iova - bo->address), sizeof(table));
+        const auto& sink = table.entries[1];
+        if (table.entries[0] != RootTable::Entry{} ||
+            sink[0] != iova + offsetof(RootTable, sink) ||
+            sink[1] != RootTable::first_resident || sink[2] > PIANO_DIRECT_BINDINGS || sink[3])
+            return false;
+
+        uint64_t end = 0;
+        for (unsigned i = 2; i < table.entries.size(); ++i) {
+            const auto& entry = table.entries[i];
+            const bool resident = i >= RootTable::first_resident;
+            if ((resident && i >= sink[1] + sink[2]) ||
+                (!resident && !entry[0])) {
+                if (entry != RootTable::Entry{})
+                    return false;
+                continue;
+            }
+            if (entry[0] != entry[1] || entry[3] || !referenced(job, entry[0], entry[2], 4) ||
+                (resident && entry[0] < end))
+                return false;
+            if (resident)
+                end = entry[0] + entry[2];
         }
         return true;
     }

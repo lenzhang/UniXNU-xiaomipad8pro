@@ -2,7 +2,11 @@
 #include "transport.hpp"
 
 #include <IOKit/IOKitLib.h>
+#include <sys/sysctl.h>
 
+#include <cerrno>
+#include <charconv>
+#include <sstream>
 #include <stdexcept>
 #include <system_error>
 
@@ -15,14 +19,9 @@ constexpr uint32_t plugin_open_type = 0x4147;
 
 class IOKitTransport final : public Transport {
 public:
-    IOKitTransport()
+    explicit IOKitTransport(io_service_t service)
     {
-        io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
-                                                           IOServiceNameMatching("NativeAdrenoGpu"));
-        if (!service)
-            throw std::runtime_error("PianoA830 NativeAdrenoGpu service is unavailable");
         IOReturn status = IOServiceOpen(service, mach_task_self(), plugin_open_type, &connection_);
-        IOObjectRelease(service);
         if (status != kIOReturnSuccess)
             throw std::system_error(status, std::system_category(), "PianoA830 IOServiceOpen");
     }
@@ -61,9 +60,49 @@ private:
 };
 } // namespace
 
-std::shared_ptr<Transport> make_iokit()
+std::shared_ptr<Transport> make_iokit(bool required)
 {
-    return std::make_shared<IOKitTransport>();
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
+                                                       IOServiceNameMatching("NativeAdrenoGpu"));
+    if (!service) {
+        if (required)
+            throw std::runtime_error("PianoA830 NativeAdrenoGpu service is unavailable");
+        return {};
+    }
+    struct ServiceLease {
+        io_service_t service;
+        ~ServiceLease() { IOObjectRelease(service); }
+    } lease{service};
+    return std::make_shared<IOKitTransport>(service);
+}
+
+uint64_t native_recovery_count()
+{
+    constexpr char key[] = "machdep.piano_gpu_recovery";
+    size_t length = 0;
+    if (sysctlbyname(key, nullptr, &length, nullptr, 0) < 0)
+        throw std::system_error(errno, std::generic_category(), key);
+    std::string snapshot(length, '\0');
+    if (sysctlbyname(key, snapshot.data(), &length, nullptr, 0) < 0)
+        throw std::system_error(errno, std::generic_category(), key);
+    snapshot.resize(length);
+    if (const auto end = snapshot.find_first_of(std::string_view("\n\0", 2));
+        end != std::string::npos)
+        snapshot.resize(end);
+
+    std::istringstream line(snapshot);
+    for (std::string field; line >> field;) {
+        if (field != "recoveries")
+            continue;
+        std::string value;
+        line >> value;
+        uint64_t count = 0;
+        auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), count);
+        if (error == std::errc{} && end == value.data() + value.size())
+            return count;
+        break;
+    }
+    throw std::runtime_error("PianoA830 recovery snapshot has no recovery count");
 }
 
 } // namespace piano::a830::detail

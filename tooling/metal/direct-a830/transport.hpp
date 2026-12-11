@@ -48,7 +48,8 @@ struct MockOptions {
     unsigned fail_on = 1;
 };
 
-std::shared_ptr<Transport> make_iokit();
+std::shared_ptr<Transport> make_iokit(bool required);
+uint64_t native_recovery_count();
 std::shared_ptr<Transport> make_mock(MockOptions options = {});
 
 } // namespace piano::a830::detail

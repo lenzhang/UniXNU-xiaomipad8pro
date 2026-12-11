@@ -15,30 +15,33 @@
 
 struct storage_lowering {
    uint32_t bindings;
+   uint32_t root_offset;
    struct ir3_driver_ubo arguments;
    bool unsupported;
 };
 
-static bool
-logical_spirv(const uint32_t *words, size_t count)
+static int
+spirv_addressing(const uint32_t *words, size_t count)
 {
    if (!words || count < 5 || words[0] != SpvMagicNumber)
-      return false;
+      return -1;
 
-   bool logical = false;
+   int addressing = -1;
    for (size_t i = 5; i < count;) {
       unsigned length = words[i] >> 16;
       unsigned op = words[i] & 0xffff;
       if (!length || length > count - i)
-         return false;
+         return -1;
       if (op == SpvOpMemoryModel) {
-         if (length != 3 || words[i + 1] != SpvAddressingModelLogical)
-            return false;
-         logical = true;
+         if (length != 3 || addressing != -1 ||
+             (words[i + 1] != SpvAddressingModelLogical &&
+              words[i + 1] != SpvAddressingModelPhysicalStorageBuffer64))
+            return -1;
+         addressing = words[i + 1];
       }
       i += length;
    }
-   return logical;
+   return addressing;
 }
 
 /* VTN calls these three intrinsics "Vulkan" because of the SPIR-V
@@ -149,14 +152,40 @@ shared_type_info(const struct glsl_type *type, unsigned *size, unsigned *align)
 }
 
 static bool
-supported_variables(const nir_shader *nir)
+lower_root_pointer(nir_builder *b, nir_intrinsic_instr *intr, void *state)
+{
+   if (intr->intrinsic != nir_intrinsic_load_push_constant)
+      return false;
+
+   struct storage_lowering *lowering = state;
+   nir_scalar offset = nir_scalar_resolved(intr->src[0].ssa, 0);
+   if (lowering->root_offset == UINT32_MAX || !nir_scalar_is_const(offset) ||
+       nir_scalar_as_uint(offset) + nir_intrinsic_base(intr) != lowering->root_offset ||
+       intr->def.num_components != 1 || intr->def.bit_size != 64) {
+      lowering->unsupported = true;
+      return false;
+   }
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *words = ir3_load_driver_ubo(b, 2, &lowering->arguments, 0);
+   nir_def_replace(&intr->def, nir_pack_64_2x32(b, words));
+   return true;
+}
+
+static bool
+supported_variables(const nir_shader *nir, bool air)
 {
    nir_foreach_variable_in_shader(var, nir) {
       switch (var->data.mode) {
       case nir_var_mem_ssbo:
          /* Arrays of buffers require dynamic binding resolution. An array
           * inside a buffer block is ordinary buffer data. */
-         if (glsl_type_is_array(var->type))
+         if (air || glsl_type_is_array(var->type))
+            return false;
+         break;
+      case nir_var_mem_global:
+      case nir_var_mem_push_const:
+         if (!air)
             return false;
          break;
       case nir_var_mem_shared:
@@ -171,14 +200,22 @@ supported_variables(const nir_shader *nir)
    return true;
 }
 
-int
-piano_direct_compile(uint32_t chip_id, uint64_t uche_trap,
-                     const uint32_t *words, size_t count, const char *entry,
-                     struct piano_direct_shader *out, const char **error)
+static int
+compile(uint32_t chip_id, uint64_t uche_trap,
+        const uint32_t *words, size_t count, const char *entry,
+        const struct piano_direct_air_abi *abi,
+        struct piano_direct_shader *out, const char **error)
 {
    *out = (struct piano_direct_shader){0};
-   *error = "expected a logical-addressing compute SPIR-V module";
-   if (!logical_spirv(words, count))
+   const int addressing = spirv_addressing(words, count);
+   const bool physical = addressing == SpvAddressingModelPhysicalStorageBuffer64;
+   *error = "expected logical compute SPIR-V or physical SPIR-V with the direct AIR ABI";
+   if (addressing < 0 || (physical && !abi))
+      return -1;
+   *error = "invalid direct AIR binding or specialization data";
+   if (abi && ((abi->bindings >> PIANO_DIRECT_BINDINGS) ||
+               (abi->bindings && (!physical || abi->root_offset == UINT32_MAX)) ||
+               abi->spec_count > UINT32_MAX || (abi->spec_count && !abi->specs)))
       return -1;
 
    const struct fd_dev_id id = { .chip_id = chip_id };
@@ -201,17 +238,32 @@ piano_direct_compile(uint32_t chip_id, uint64_t uche_trap,
    struct ir3_compiler *compiler = ir3_compiler_create(NULL, &id, &info, &compiler_options);
    const struct spirv_to_nir_options spirv_options = {
       .environment = NIR_SPIRV_VULKAN,
+      /* Mesa's implemented capability set includes PhysicalStorageBufferAddresses. */
       .ssbo_addr_format = nir_address_format_vec2_index_32bit_offset,
       .ubo_addr_format = nir_address_format_vec2_index_32bit_offset,
       .phys_ssbo_addr_format = nir_address_format_64bit_global,
+      .push_const_addr_format = nir_address_format_32bit_offset,
       .shared_addr_format = nir_address_format_32bit_offset,
       .min_ssbo_alignment = 4,
    };
-   nir_shader *nir = spirv_to_nir(words, count, NULL, MESA_SHADER_COMPUTE, entry,
-                                  &spirv_options, ir3_get_compiler_options(compiler));
+   nir_shader *nir = NULL;
    struct ir3_shader *shader = NULL;
    struct ir3_shader_variant *v = NULL;
+   struct nir_spirv_specialization *spec = NULL;
    int result = -1;
+   if (abi && abi->spec_count) {
+      *error = "SPIR-V specialization allocation failed";
+      spec = vtn_alloc_specialization(abi->spec_count);
+      if (!spec)
+         goto done;
+      for (size_t i = 0; i < abi->spec_count; ++i)
+         if (!vtn_add_specialization_entry(spec, i, abi->specs[i].id,
+                                           sizeof(abi->specs[i].value), &abi->specs[i].value, true))
+            goto done;
+   }
+
+   nir = spirv_to_nir(words, count, spec, MESA_SHADER_COMPUTE, entry,
+                      &spirv_options, ir3_get_compiler_options(compiler));
    *error = "SPIR-V import failed";
    if (!nir)
       goto done;
@@ -229,42 +281,62 @@ piano_direct_compile(uint32_t chip_id, uint64_t uche_trap,
    NIR_PASS(_, nir, nir_lower_var_copies);
    NIR_PASS(_, nir, nir_lower_system_values);
 
-   *error = "supported resources are set-0 scalar storage buffers and workgroup memory";
-   if (!supported_variables(nir))
+   *error = "unsupported resource declaration for direct compute";
+   if (!supported_variables(nir, abi != NULL))
       goto done;
 
    struct storage_lowering lowering = {
       .arguments = { .idx = PIANO_DIRECT_ARGUMENT_UBO },
+      .root_offset = abi ? abi->root_offset : UINT32_MAX,
    };
    /* IR3 reserves slot 0. Slot 1 is the native argument table and internal
     * driver-parameter/constant-data UBOs are allocated beyond it. */
    nir->info.num_ubos = PIANO_DIRECT_ARGUMENT_UBO + 1;
-   nir_shader_intrinsics_pass(nir, lower_resource, nir_metadata_control_flow, &lowering);
-   if (lowering.unsupported)
-      goto done;
+   if (abi) {
+      lowering.bindings = abi->bindings;
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
+               nir_address_format_32bit_offset);
+      NIR_PASS(_, nir, nir_convert_address_format, nir_var_mem_global,
+               nir_address_format_64bit_global, nir_address_format_64bit_global_32bit_offset);
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
+               nir_address_format_64bit_global_32bit_offset);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_algebraic);
+      NIR_PASS(_, nir, nir_opt_dead_cf);
+      NIR_PASS(_, nir, nir_opt_dce);
+      nir_shader_intrinsics_pass(nir, lower_root_pointer, nir_metadata_control_flow, &lowering);
+      *error = "AIR SPIR-V reads push data outside the direct root-table ABI";
+      if (lowering.unsupported)
+         goto done;
+      NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_mem_push_const, NULL);
+   } else {
+      nir_shader_intrinsics_pass(nir, lower_resource, nir_metadata_control_flow, &lowering);
+      if (lowering.unsupported)
+         goto done;
 
-   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
-            nir_address_format_vec2_index_32bit_offset);
-   NIR_PASS(_, nir, nir_opt_copy_prop);
-   NIR_PASS(_, nir, nir_opt_constant_folding);
-   nir_shader_intrinsics_pass(nir, lower_storage, nir_metadata_none, &lowering);
-   if (lowering.unsupported)
-      goto done;
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
+               nir_address_format_vec2_index_32bit_offset);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      nir_shader_intrinsics_pass(nir, lower_storage, nir_metadata_none, &lowering);
+      if (lowering.unsupported)
+         goto done;
 
-   /* The original bindings no longer back any NIR variable access.
-    * Remove their declarations before ir3 sizes its SSBO analysis tables. */
-   NIR_PASS(_, nir, nir_opt_dce);
-   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_mem_ssbo, NULL);
-   nir_foreach_variable_with_modes(var, nir, nir_var_mem_ssbo) {
-      lowering.unsupported = true;
-      break;
+      /* The original bindings no longer back any NIR variable access.
+       * Remove their declarations before ir3 sizes its SSBO analysis tables. */
+      NIR_PASS(_, nir, nir_opt_dce);
+      NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_mem_ssbo, NULL);
+      nir_foreach_variable_with_modes(var, nir, nir_var_mem_ssbo) {
+         *error = "SPIR-V retains an unsupported storage buffer dereference";
+         goto done;
+      }
    }
-   if (lowering.unsupported)
-      goto done;
    nir->info.num_ssbos = 0;
 
    NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared, shared_type_info);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
+   NIR_PASS(_, nir, nir_lower_memory_model);
    const struct nir_lower_compute_system_values_options sysvals = {0};
    NIR_PASS(_, nir, nir_lower_compute_system_values, &sysvals);
 
@@ -275,7 +347,7 @@ piano_direct_compile(uint32_t chip_id, uint64_t uche_trap,
        nir->info.shared_size > info.cs_shared_mem_size)
       goto done;
 
-   if (lowering.bindings)
+   if (lowering.arguments.size)
       ir3_update_driver_ubo(nir, &lowering.arguments, "piano_direct_arguments");
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
@@ -329,10 +401,14 @@ piano_direct_compile(uint32_t chip_id, uint64_t uche_trap,
    out->early_preamble = v->early_preamble;
    out->round_robin = v->cs.round_robin_mode;
    out->linear_dispatch = v->cs.force_linear_dispatch;
+   out->physical_spirv = physical;
+   out->uses_root_table = abi && lowering.arguments.size != 0;
    *error = NULL;
    result = 0;
 
 done:
+   if (spec)
+      vtn_free_specialization(spec);
    ralloc_free(v);
    if (shader)
       ir3_shader_destroy(shader);
@@ -340,6 +416,23 @@ done:
    ir3_compiler_destroy(compiler);
    glsl_type_singleton_decref();
    return result;
+}
+
+int
+piano_direct_compile(uint32_t chip_id, uint64_t uche_trap,
+                     const uint32_t *words, size_t count, const char *entry,
+                     struct piano_direct_shader *out, const char **error)
+{
+   return compile(chip_id, uche_trap, words, count, entry, NULL, out, error);
+}
+
+int
+piano_direct_compile_air_spirv(uint32_t chip_id, uint64_t uche_trap,
+                              const uint32_t *words, size_t count, const char *entry,
+                              const struct piano_direct_air_abi *abi,
+                              struct piano_direct_shader *out, const char **error)
+{
+   return compile(chip_id, uche_trap, words, count, entry, abi, out, error);
 }
 
 struct piano_direct_driver_params

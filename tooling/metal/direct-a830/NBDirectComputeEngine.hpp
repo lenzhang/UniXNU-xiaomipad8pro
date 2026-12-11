@@ -12,8 +12,8 @@ namespace piano::a830 {
 class NBDirectComputeCommandEncoder;
 
 // The compute-only route owns its Engine and buffers from device creation
-// through command-buffer completion. Supported functions supply SPIR-V after
-// frontend translation and keep Metal's buffer indices as set-0 bindings.
+// through command-buffer completion. Both AIR and logical SPIR-V keep Metal's
+// buffer indices through dispatch.
 class NBDirectComputeEngine {
 public:
     static bool enabled(std::optional<std::string_view> environment, std::string_view boot_args);
@@ -21,6 +21,7 @@ public:
 
     Buffer new_buffer(size_t length);
     Pipeline new_pipeline(std::span<const uint32_t> spirv, std::string_view entry = "main");
+    Pipeline new_pipeline(std::span<const std::byte> air, std::string_view entry, Size threads);
     NBDirectComputeCommandEncoder new_encoder();
     bool wait(const Fence& fence, std::chrono::nanoseconds timeout = std::chrono::seconds(5));
 

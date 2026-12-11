@@ -28,6 +28,8 @@ constexpr size_t small_slot_max = 16 * 1024;
 constexpr size_t anchor_space = slot_alignment;
 constexpr size_t idle_budget = 16 * 1024 * 1024;
 constexpr size_t command_bytes = 2048;
+constexpr size_t root_offset = sizeof(ArgumentTable) + sizeof(piano_direct_driver_params);
+static_assert(root_offset % 32 == 0);
 constexpr auto queue_timeout = 5s;
 
 // The CPU and GPU can sit in different shareability domains. Use
@@ -353,8 +355,8 @@ struct Submission {
 };
 
 struct EngineState {
-    explicit EngineState(std::shared_ptr<Transport> io)
-        : arena(std::make_shared<Arena>(std::move(io)))
+    explicit EngineState(std::shared_ptr<Transport> io, Backend backend = Backend::mock)
+        : arena(std::make_shared<Arena>(std::move(io))), backend(backend)
     {
         const auto words = build_preamble();
         if (!validate_preamble(words))
@@ -364,7 +366,7 @@ struct EngineState {
 
         for (auto& slot : slots) {
             slot.command = arena->allocate(command_bytes);
-            slot.parameters = arena->allocate(sizeof(ArgumentTable) + sizeof(piano_direct_driver_params));
+            slot.parameters = arena->allocate(root_offset + sizeof(RootTable));
             slot.writeback = arena->allocate(sizeof(uint32_t));
         }
     }
@@ -386,6 +388,15 @@ struct EngineState {
     static std::unique_ptr<Engine> with_transport(std::shared_ptr<Transport> io)
     {
         return std::unique_ptr<Engine>(new Engine(std::make_unique<EngineState>(std::move(io))));
+    }
+
+    static std::unique_ptr<EngineState> for_backend(Backend backend)
+    {
+        if (backend != Backend::mock) {
+            if (auto io = make_iokit(backend == Backend::iokit))
+                return std::make_unique<EngineState>(std::move(io), Backend::iokit);
+        }
+        return std::make_unique<EngineState>(make_mock());
     }
 
     Fence submit(const Pipeline& pipeline, std::span<const Binding> bindings, Size groups)
@@ -433,7 +444,7 @@ struct EngineState {
         Dispatch dispatch{program.shader, groups, preamble->range(), program.code->range(),
                           {base, sizeof(ArgumentTable)},
                           {base + sizeof(ArgumentTable), sizeof(piano_direct_driver_params)},
-                          slot.writeback->range(), args, tag};
+                          slot.writeback->range(), args, tag, {base + root_offset, sizeof(RootTable)}};
         const auto table = pack_arguments(dispatch);
         const auto words = build_dispatch(dispatch);
         if (!validate_dispatch(words, dispatch, table) || words.size() > slot.command->bytes / 4)
@@ -442,6 +453,10 @@ struct EngineState {
         const auto params = piano_direct_compute_params(groups.data(), program.shader.subgroup_size);
         std::memcpy(slot.parameters->data(), table.data(), sizeof(table));
         std::memcpy(slot.parameters->data() + sizeof(table), &params, sizeof(params));
+        if (program.shader.uses_root_table) {
+            const auto roots = pack_roots(dispatch);
+            std::memcpy(slot.parameters->data() + root_offset, &roots, sizeof(roots));
+        }
         std::memcpy(slot.command->data(), words.data(), words.size() * sizeof(uint32_t));
         std::memset(slot.writeback->data(), 0, sizeof(uint32_t));
 
@@ -589,6 +604,7 @@ struct EngineState {
     }
 
     std::shared_ptr<Arena> arena;
+    Backend backend;
     std::shared_ptr<Slice> preamble;
     std::array<Submission, queue_depth> slots;
     mutable std::mutex mutex;
@@ -634,12 +650,14 @@ unsigned Pipeline::thread_execution_width() const
 
 size_t Pipeline::binary_bytes() const { return program_ ? program_->shader.binary_bytes : 0; }
 
+size_t Pipeline::shared_memory_bytes() const { return program_ ? program_->shader.shared_bytes : 0; }
+
+bool Pipeline::uses_physical_addresses() const { return program_ && program_->shader.physical_spirv; }
+
 Fence::Fence(std::shared_ptr<detail::Completion> completion) : completion_(std::move(completion)) {}
 
 Engine::Engine(Backend backend)
-    : Engine(std::make_unique<detail::EngineState>(backend == Backend::mock
-                                                       ? detail::make_mock()
-                                                       : detail::make_iokit())) {}
+    : Engine(detail::EngineState::for_backend(backend)) {}
 
 Engine::Engine(std::unique_ptr<detail::EngineState> state) : state_(std::move(state)) {}
 Engine::~Engine() = default;
@@ -656,7 +674,57 @@ Pipeline Engine::compile(std::span<const uint32_t> spirv, std::string_view entry
     if (piano_direct_compile(chip_id(), state_->arena->device.uche_trap_base,
                              spirv.data(), spirv.size(), name.c_str(), &program->shader, &error))
         throw std::runtime_error(error);
+    return upload(std::move(program));
+}
 
+Pipeline Engine::compile_air(std::span<const std::byte> air, std::string_view entry, Size threads,
+                             std::vector<uint32_t>* translated_spirv)
+{
+    if (air.empty() || entry.empty() || entry.find('\0') != std::string_view::npos)
+        throw std::invalid_argument("AIR input and compute entry point are required");
+    const std::string name(entry);
+    auto program = std::make_shared<detail::Program>();
+    struct Translation {
+        uint32_t chip;
+        uint64_t uche_trap;
+        piano_direct_shader& result;
+        const char* error = nullptr;
+        std::exception_ptr exception;
+        std::vector<uint32_t>* spirv;
+    } translation{chip_id(), state_->arena->device.uche_trap_base, program->shader,
+                  nullptr, nullptr, translated_spirv};
+    auto consume = +[](void* context, const uint32_t* words, size_t count, const char* name,
+                       uint32_t bindings, uint32_t root_offset, const piano_direct_spec* specs,
+                       size_t spec_count) -> int {
+        auto& result = *static_cast<Translation*>(context);
+        if (result.spirv) {
+            try {
+                result.spirv->assign(words, words + count);
+            } catch (...) {
+                result.exception = std::current_exception();
+                return -1;
+            }
+        }
+        const piano_direct_air_abi abi{bindings, root_offset, specs, spec_count};
+        return piano_direct_compile_air_spirv(result.chip, result.uche_trap, words, count, name,
+                                             &abi, &result.result, &result.error);
+    };
+    char error[2048]{};
+    if (piano_direct_translate_air(reinterpret_cast<const uint8_t*>(air.data()), air.size(),
+                                   name.c_str(), threads.data(), consume, &translation,
+                                   error, sizeof(error))) {
+        if (translation.exception)
+            std::rethrow_exception(translation.exception);
+        throw std::runtime_error(translation.error ? translation.error : error);
+    }
+    Pipeline pipeline = upload(std::move(program));
+    if (pipeline.threads_per_threadgroup() != threads)
+        throw std::runtime_error("translated AIR workgroup shape differs from the requested shape");
+    return pipeline;
+}
+
+Pipeline Engine::upload(std::shared_ptr<detail::Program> program)
+{
     std::unique_ptr<void, decltype(&std::free)> binary(program->shader.binary, std::free);
     program->shader.binary = nullptr;
     const auto& shader = program->shader;
@@ -683,7 +751,18 @@ bool Engine::wait(const Fence& fence, std::chrono::nanoseconds timeout)
 }
 
 uint32_t Engine::chip_id() const { return state_->arena->device.chip_id; }
+Backend Engine::backend() const { return state_->backend; }
 CacheStats Engine::cache_stats() const { return state_->arena->stats(); }
+
+DeviceStatus Engine::device_status() const
+{
+    std::lock_guard lock(state_->mutex);
+    NativeAdrenoAbiStatus status{};
+    detail::check(state_->arena->io().query(NativeAdrenoMethodGetStatus, status),
+                  "PianoA830 GetStatus");
+    const uint64_t recoveries = backend() == Backend::iokit ? detail::native_recovery_count() : 0;
+    return {status.faults, status.suspends, recoveries};
+}
 
 QueueStats Engine::queue_stats() const
 {
