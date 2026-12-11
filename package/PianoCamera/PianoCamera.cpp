@@ -257,7 +257,7 @@ void readArgs()
   gArgs.rearFocus = bootArg("piano-camera-rear-focus", 0) == 1;
   gArgs.liveDiagnostics = bootArg("piano-camera-live-diagnostics", 0) != 0;
   gArgs.pix = bootArg("piano-camera-pix", 1) == 1;   // governed default: absent takes the pixel path; =0 still false
-  gArgs.directRing = bootArg("piano-camera-direct-ring", 1) == 1;
+  gArgs.directRing = bootArg("piano-camera-direct-ring", 1) != 0;
   gArgs.pixFlip = clampArg(bootArg("piano-camera-pix-flip", 3), 0, 3);
   // On the pixel path: continuous autofocus of the rear lens, and with it (unless piano-camera-awb-neutral=0) the white balance
   // from near-neutral samples.
@@ -976,7 +976,7 @@ class Ops {
       ::note("dma: dropped idle frame backing (%llu bytes)", (unsigned long long)expired.bytes);
     }
   }
-  bool dmaAllocBacking(uint64_t bytes, uint32_t windowBytes, Dma &backing)
+  bool dmaAllocBacking(uint64_t bytes, uint32_t windowBytes, Dma &out)
   {
     stackCheck("the frame buffer's allocation");
     const IOOptionBits options = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryMapperNone);
@@ -986,6 +986,7 @@ class Ops {
       buf->release();
       return false;
     }
+    Dma backing;
     backing.bytes = bytes;
     backing.cpu = static_cast<uint8_t *>(buf->getBytesNoCopy());
     backing.cookie = buf;
@@ -1011,6 +1012,7 @@ class Ops {
     }
     ::note("dma: leased %llu bytes on demand, first page %#llx, tables %#llx", (unsigned long long)bytes,
            (unsigned long long)backing.pa, (unsigned long long)backing.tablePa);
+    out = backing;
     return true;
   }
   bool dmaAlloc(uint64_t bytes, bool tables, Dma &d)
@@ -1028,7 +1030,9 @@ class Ops {
   bool dmaAllocDirect(uint32_t privateBytes, uint32_t windowBytes, Dma &d)
   {
     // The worker owns gLiveMemory until the stream finishes. Take an independent prepared reference for DMA quarantine.
-    if (dmaLease.busy() || !dmaAllocBacking(privateBytes, windowBytes, d)) return false;
+    if (dmaLease.busy()) return false;
+    reapDma(UINT64_MAX);   // Direct streams have their own backing and can keep the worker busy past the idle deadline.
+    if (!dmaAllocBacking(privateBytes, windowBytes, d)) return false;
     auto *ring = gLiveMemory;
     if (ring->prepare() != kIOReturnSuccess) {
       releaseDma(d);
@@ -2082,9 +2086,7 @@ IOReturn PianoCameraUserClient::startLive(const PianoCameraLiveStartArgs &args)
   IOOptionBits options = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared);
   if (gArgs.directRing) options |= IOOptionBits(kIOMemoryMapperNone);
   const uint64_t ringBytes = kLiveRingBytes;
-  // Sharing supplies runtime
-  // page alignment; an explicit alignment above page_size makes IOBMD physically
-  // contiguous (16 KiB alignment did so on our 4 KiB-page kernel).
+  // Sharing supplies runtime page alignment. An alignment above page_size makes IOBMD physically contiguous.
   auto *ring = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, options,
                                                           ringBytes, 1);
   if (!ring || !ring->getBytesNoCopy()) {

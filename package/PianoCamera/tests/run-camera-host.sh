@@ -19,35 +19,16 @@ check_camera_tables() {
 run_host_jobs "$build_dir" check_camera_tables parser_self_test manifest
 python3 tooling/camera/sensor-tables.py header data/camera "$build_dir/CameraTables.h"
 
-# Also run the allocation-free ISP/output boundaries when new files are still
-# untracked in a review worktree (the outer runner discovers tracked paths).
-"${CXX:-c++}" -std=c++20 -O1 -g -Wall -Wextra -Werror \
-  -fsanitize=address,undefined -fno-sanitize-recover=all \
-  package/PianoCamera/tests/camera_isp_contract_host.cpp -o "$build_dir/camera_isp_contract_host"
-"$build_dir/camera_isp_contract_host"
-
-# The Spectra pixel path's register plan (CameraPix.h): geometry, frame slots, fixed-point words.
-"${CXX:-c++}" -std=c++20 -O1 -g -Wall -Wextra -Werror \
-  -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -I package/PianoCamera package/PianoCamera/tests/camera_pix_host.cpp -o "$build_dir/camera_pix_host"
-"$build_dir/camera_pix_host"
-
-# Continuous autofocus (CameraAf.h): the sharpness measure and the search against a simulated lens.
-"${CXX:-c++}" -std=c++20 -O1 -g -Wall -Wextra -Werror \
-  -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -I package/PianoCamera package/PianoCamera/tests/camera_af_host.cpp -o "$build_dir/camera_af_host"
-"$build_dir/camera_af_host"
-
-# The model writes whole 16 MiB frames, so use the native build's -O1.
-"${CXX:-c++}" -std=c++20 -O1 -g -Wall -Wextra -Werror \
-  -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -I package/PianoCamera -I package/PianoPower -I package/PianoKeyboard -I package/include -I "$build_dir" \
-  package/PianoCamera/tests/camera_host.cpp -o "$build_dir/camera_host"
-PIANO_CAMERA_MANIFEST=data/camera/MANIFEST "$build_dir/camera_host"
-
-# The ABI 1 last frame's buffer as a lease (CameraLastFrame.h, memory policy C1): none before the first capture, released
-# after its idle time, kept while a connection maps it.
-"${CXX:-c++}" -std=c++20 -O1 -g -Wall -Wextra -Werror \
-  -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -I package/PianoCamera package/PianoCamera/tests/camera_lastframe_host.cpp -o "$build_dir/camera_lastframe_host"
-"$build_dir/camera_lastframe_host"
+# Run every camera host executable. Sanitizers are the default for CI.
+flags=(-std=c++20 -O1 -g -Wall -Wextra -Werror -pthread)
+case "${1:-sanitized}" in
+  sanitized) flags+=(-fsanitize=address,undefined -fno-sanitize-recover=all) ;;
+  plain) ;;
+  *) echo "usage: $0 [plain|sanitized]" >&2; exit 2 ;;
+esac
+for source in package/PianoCamera/tests/*_host.cpp; do
+  name=$(basename "$source" .cpp)
+  "${CXX:-c++}" "${flags[@]}" -I package/PianoCamera -I package/PianoPower -I package/PianoKeyboard \
+    -I package/include -I "$build_dir" "$source" -o "$build_dir/$name"
+  PIANO_CAMERA_MANIFEST=data/camera/MANIFEST "$build_dir/$name"
+done

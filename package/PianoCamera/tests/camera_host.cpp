@@ -860,9 +860,9 @@ struct Board {
   {
     if (pa >= memPa && pa + iova::kPageBytes <= memPa + mem.size())
       return mem.data() + (pa - memPa);
-    // Reverse the shared page order to exercise the per-page SMMU mappings.
-    if (pa >= sharedPa && pa + iova::kPageBytes <= sharedPa + sharedMem.size())
-      return sharedMem.data() + (sharedMem.size() - iova::kPageBytes - (pa - sharedPa));
+    // The shared pages are physically nonadjacent and in reverse order.
+    if (pa >= sharedPa && pa < sharedPa + 2 * sharedMem.size() && (pa - sharedPa) % (2 * iova::kPageBytes) == 0)
+      return sharedMem.data() + (sharedMem.size() - iova::kPageBytes - (pa - sharedPa) / 2);
     return nullptr;
   }
   void dmaFill(uint64_t bus, uint64_t bytes, uint8_t even, uint8_t odd)
@@ -1421,7 +1421,7 @@ struct TestOps {
   }
   uint64_t dmaSharedPage(const Dma &, uint32_t off) const
   {
-    return Board::sharedPa + kLiveRingBytes - iova::kPageBytes - off;
+    return Board::sharedPa + 2 * (kLiveRingBytes - iova::kPageBytes - off);
   }
   void dmaFree(Dma &d, bool reusable)
   {
@@ -4398,6 +4398,7 @@ static void testPixNotApplied()
   r.ops.liveLimit = 3;
   StreamOptions opt = pixOptions();
   opt.pix = false;
+  opt.directRing = true;
   const StreamResult raw = r.run(Sensor::front, opt);
   CHECK(raw.ok && !raw.pix && r.ops.pixFrames == 0 && r.ops.liveFrames == 3 && r.b.pixFramesWritten == 0 && r.b.violations.empty());
   CHECK(r.b.lastEvent("tfe gdsc off") < 0 && raw.csidFullVersion == 0);

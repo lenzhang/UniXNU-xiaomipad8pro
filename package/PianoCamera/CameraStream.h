@@ -54,7 +54,7 @@ namespace pianocamera {
 
 struct StreamOptions {
   unsigned frames = 2;            // BUF_DONEs to collect (piano-camera-frames, 1..8)
-  bool live = false;              // one private DMA address queued at a time, until the owner cancels
+  bool live = false;              // one DMA address queued at a time, until the owner cancels
   unsigned liveProbeFrames = 0;   // a bounded live run keeps its frames out of the client ring
   bool liveDiagnostics = false;
   bool pattern = true;            // the rear's colour bars (piano-camera-pattern; 0: the scene)
@@ -2248,7 +2248,7 @@ class Stream {
     return mainOff;
   }
 
-  // The arena: as many NV12 slots as fit (five wanted) before the same 256 KiB guard the RAW frame has.
+  // Both layouts keep a 256 KiB guard after the private targets. Unused pages in each shared stride are unmapped.
   bool pixLayout(FrameLayout &layout)
   {
     constexpr uint32_t limit = iova::kWindowEnd - kIovaWindowBase, guard = 256u << 10;
@@ -2278,6 +2278,14 @@ class Stream {
     if (!d_.sharedCpu) return slot * pix::frameSlotBytes(g_);
     if (slot < kPianoCameraSlots) return liveSlotOffset(slot);
     return kLiveRingBytes + (slot - kPianoCameraSlots) * pix::frameSlotBytes(g_);
+  }
+
+  const uint8_t *pixFrame(unsigned slot) const
+  {
+    const uint32_t offset = pixOffset(slot);
+    if (!d_.sharedCpu) return d_.cpu + offset;
+    if (slot < kPianoCameraSlots) return d_.sharedCpu + offset;
+    return d_.cpu + (offset - kLiveRingBytes);
   }
 
   void pixClear(uint32_t top, uint32_t buf, uint32_t rx, uint32_t ipp)
@@ -2557,16 +2565,16 @@ class Stream {
     const ShutterGrid *shutter = opt.ae50Hz ? &grid : nullptr;
     LiveAeMeter meter;
     unsigned nextControl = 3;
+    const bool direct = d_.sharedCpu != nullptr;
     ops.note("abi2 live %s pix %ux%u NV12 stride %u slots %u", f_->name, g_.outW, g_.outH, g_.stride, slots_.count());
     if (opt.frontPortrait && !rear_) ops.note("pix 3a sensor=2: portrait metering (exposure from the head-and-shoulders region alone)");
     afBegin();
     while (waitPix()) {
-      const bool direct = d_.sharedCpu != nullptr;
       if (direct) {
-        // Release can run on a client thread. Only the worker changes ISP slot ownership.
+        // Only Release can make a published slot free under the service lock. The worker alone changes ISP slot ownership.
         const unsigned free = ops.liveFreeSlots();
         for (unsigned slot = 0; slot < kPianoCameraSlots; ++slot)
-          if (free & (1u << slot)) slots_.release(slot);
+          if ((free & (1u << slot)) && slots_.held(slot)) slots_.release(slot);
       }
       // The completed slot is the armed one. Arm the next before reading this one: only register writes stand between this
       // BUF_DONE and the next frame's start.
@@ -2577,9 +2585,7 @@ class Stream {
         continue;
       }
       if (!checkLiveDma(kStepL3Stream) || ops.liveCancelled()) break;
-      const uint32_t offset = pixOffset(done);
-      const uint8_t *frame = offset < kLiveRingBytes && direct ? d_.sharedCpu + offset
-                                                              : d_.cpu + (offset - (direct ? kLiveRingBytes : 0));
+      const uint8_t *frame = pixFrame(done);
       ops.cacheInvalidate(frame, g_.frameBytes);
       if (r_.bufDone <= 3 || (opt.liveDiagnostics && r_.bufDone <= 20)) {
         const uint8_t *uv = frame + g_.yBytes, *mid = frame + size_t(g_.outH / 2) * g_.stride + g_.outW / 2;
