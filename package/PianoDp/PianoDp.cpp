@@ -718,8 +718,8 @@ void PianoDp::connectStream()
       resourceConflict |= reason == Result::resources;
       if (reason != Result::busy) ++fConnectTries;
       if (reason != Result::ok && reason != Result::busy && reason != Result::resources)
-        note("D5: %ux%u@%u refused (try %u of %u): %s", timing.horizontal.active, timing.vertical.active,
-             (timing.refresh16_16 + 32768) >> 16, fConnectTries, kConnectTries, scanoutResultName(reason));
+        note("D5: %ux%u@%u refused: %s", timing.horizontal.active, timing.vertical.active,
+             (timing.refresh16_16 + 32768) >> 16, scanoutResultName(reason));
       if (reason == Result::ok) {
         fStreamOnline = true;
         fLastFrameMs = nowMs();
