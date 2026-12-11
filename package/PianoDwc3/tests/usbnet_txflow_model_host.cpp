@@ -23,11 +23,11 @@ namespace {
 
 // Same sizes and zero padding as PianoUsbNet.cpp. Submitters pace admission to the
 // family queue capacity, and USB polling and async output service are separate steps.
-constexpr unsigned kRingBytes = 64 * 1024, kPendingPackets = 1024, kWireMin = 60;
+constexpr unsigned kRingBytes = kFrameQueueBytes, kPendingPackets = 1024, kWireMin = 60;
 
 struct FlowHal : FakeHal {
   using Result = TxGate::Result;
-  std::array<uint8_t, kRingBytes> txStorage{}, rxStorage{};
+  std::vector<uint8_t> txStorage = std::vector<uint8_t>(kRingBytes), rxStorage = std::vector<uint8_t>(kRingBytes);
   FrameRing toHost{txStorage.data(), kRingBytes}, fromHost{rxStorage.data(), kRingBytes};
   std::deque<std::string> pending;
   TxGate gate;
@@ -283,10 +283,12 @@ static void sustainedTx()
   for (unsigned pause = 0; pause < 16; ++pause) s.step();
   CHECK(h.cmds.size() == starts && h.toHost.used() == used && h.pending.front() == retained && !h.gate.needsService());
 
-  s.ack(sequence++, verify);
-  CHECK(h.toHost.space() < kRingBytes / 2 && !h.gate.needsService());
-  s.ack(sequence++, verify);
-  CHECK(h.toHost.space() >= kRingBytes / 2 && h.gate.needsService());
+  CHECK(h.count(CMD_UPDATETRANSFER, kNetInPhys) == Layout::kNetSlots - 1);
+  for (unsigned completed = 0; !h.gate.needsService(); ++completed) {
+    CHECK(completed < Layout::kNetSlots && h.toHost.space() < kRingBytes / 2);
+    s.ack(sequence++, verify);
+  }
+  CHECK(h.toHost.space() >= kRingBytes / 2);
   h.service();
   CHECK(h.restarts == 1 && !h.stalled && h.pending.front() == retained);
 
@@ -297,7 +299,7 @@ static void sustainedTx()
     h.service();
   }
   CHECK(received == total && offered == total && expected == next && h.pending.empty() && !h.toHost.used());
-  CHECK(!h.eps[kNetInPhys].active && h.stalls == h.restarts && h.stalls > 100 && !h.flushed && !h.gate.needsService());
+  CHECK(!h.eps[kNetInPhys].active && h.stalls == h.restarts && h.stalls > 10 && !h.flushed && !h.gate.needsService());
   CHECK(!s.g.stats.netInTimeouts);   // read as armed: the watchdog never meets a host that polls
   CHECK(s.g.netStats.txNtbs == sequence && s.g.netStats.txFrames == expected && s.g.netStats.txBytes == total);
   std::printf("TX flow: %u exact bytes in %u NTBs, %u stalls and restarts\n", received, unsigned(sequence), h.stalls);
@@ -402,7 +404,7 @@ static void framing()
   CHECK(s.readFrame() == fullFrame && s.readFrame().empty());
 }
 
-constexpr unsigned kChainedFrame = 484, kQueuedFrames = 64;
+constexpr unsigned kChainedFrame = 484, kQueuedFrames = kRingBytes / (kMaxFrame + 2) + 20;
 constexpr uint32_t kStaleId = 1000, kFreshId = 2000;
 constexpr std::array kNetEndpoints{kNetNotifyPhys, kNetOutPhys, kNetInPhys};
 
@@ -432,7 +434,7 @@ static void chainedCompletionAndInterruptedAlt()
   prime(s);
   const auto starts = s.h.count(CMD_STARTTRANSFER, kNetInPhys);
   s.h.trb(kNetInPhys)[3] &= ~TRB_HWO;   // payload retired, terminal ZLP still owned
-  s.h.epEvent(kNetInPhys, EPT_XFER_COMPLETE);
+  s.h.epEvent(kNetInPhys, EPT_XFER_IN_PROGRESS);
   s.step();
   CHECK(s.g.stats.stale == 1 && s.h.count(CMD_STARTTRANSFER, kNetInPhys) == starts);
   CHECK(s.h.trb(kNetInPhys, 1)[3] & TRB_HWO);
@@ -676,7 +678,7 @@ static void stuckAfterReset()
   const auto pulledId = [&] { return h.pulled - pulledBase; };   // the id of the frame pulled next
   sequence = 0;
   for (unsigned i = 0; i < 11; ++i) round();   // the log's 11 NTBs read after the re-select
-  CHECK(s.g.netStats.txNtbs == ntbsBefore + 12 && h.restarts > restartsBefore);   // and the 12th armed
+  CHECK(s.g.netStats.txNtbs == ntbsBefore + 11 + Layout::kNetSlots && h.restarts > restartsBefore);
   // The Mac's poller stops reading bulk IN: that NTB stays armed for good. It keeps sending.
   h.service();   // a restart the drain of this arm asked for is served, as ever
   CHECK(h.eps[kNetInPhys].active && !h.gate.needsService() && pulledId() > expected);
@@ -702,12 +704,12 @@ static void stuckAfterReset()
   h.epEvent(kNetInPhys, EPT_XFER_COMPLETE);   // a completion the core still owes for the ended transfer
   s.step();
   CHECK(s.g.stats.stale == staleAtStuck + 1 && h.eps[kNetInPhys].active);
-  // Half a minute of a silent poller (the log: TX frozen at 01:09:08, stall #121 at 01:18:43 and never a restart): every 2 s the
+  // A longer stretch with a silent poller (the log: TX frozen at 01:09:08, stall #121 at 01:18:43 and never a restart): every 2 s the
   // armed NTB is ended and the next armed, so the ring keeps draining. RX goes on throughout.
-  elapse(30000000);
+  elapse(40000000);
   s.receive(pack({packet(80, 1001)}, 1));
   CHECK(s.readFrame() == packet(80, 1001) && h.eps[kNetOutPhys].active);
-  CHECK(s.g.stats.netInTimeouts >= 3 && s.g.stats.netInTimeouts <= 20);
+  CHECK(s.g.stats.netInTimeouts >= 3 && s.g.stats.netInTimeouts <= 21);
   CHECK(h.count(CMD_ENDTRANSFER, kNetInPhys) == ends + s.g.stats.netInTimeouts);
   CHECK(h.restarts == restartsAtStuck && h.stalls == stallsAtStuck && h.stalled);
   // The drain reached half the ring: the restart of the log's #121 is pending, and it is served.
@@ -716,14 +718,22 @@ static void stuckAfterReset()
   CHECK(h.restarts == restartsAtStuck + 1 && !h.stalled);
   // The Mac reads bulk IN again: the NTBs climb and every frame after the lost ones arrives in order. The NTBs ended while it
   // was silent took their sequence numbers, as an NTB dropped anywhere would; the one in flight now (if any) is read as it is.
-  const auto armedFrames = [&] {   // the datagrams of the NTB in flight, by its NDP16
-    const uint8_t *b = h.dma() + Layout::kNetIn;
-    unsigned n = 0;
-    for (unsigned e = rd16(b + 10) + 8; rd16(b + e) && rd16(b + e + 2); e += 4) ++n;
-    return n;
-  };
-  expected = pulledId() - (h.eps[kNetInPhys].active ? armedFrames() : 0);
-  sequence = uint16_t(sequence + s.g.stats.netInTimeouts);
+  unsigned armedFrames = 0, armedNtbs = 0;
+  if (h.eps[kNetInPhys].active) {
+    const unsigned head = unsigned((h.eps[kNetInPhys].trb - h.base - Layout::kNetInRing) / kDmaIsolation);
+    for (unsigned i = 0; i < Layout::kNetSlots; ++i) {
+      const unsigned slot = (head + i) % Layout::kNetSegments;
+      const auto *t = reinterpret_cast<const uint32_t *>(h.dma() + Layout::netTrb(kNetInPhys, slot));
+      if (!(t[3] & TRB_HWO)) break;
+      const uint8_t *b = h.dma() + Layout::netBuffer(kNetInPhys, slot);
+      const auto parsed = parseNtb16(b, trbResidual(t[2]), [](auto...) {});
+      CHECK(!parsed.error);
+      armedFrames += parsed.datagrams;
+      ++armedNtbs;
+    }
+  }
+  expected = pulledId() - armedFrames;
+  sequence = uint16_t(s.g.netStats.txNtbs - ntbsBefore - armedNtbs);
   const uint32_t frozen = s.g.netStats.txNtbs;
   for (unsigned i = 0; i < 40; ++i) round();
   CHECK(s.g.netStats.txNtbs > frozen);

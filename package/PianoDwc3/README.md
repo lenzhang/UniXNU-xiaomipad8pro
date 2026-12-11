@@ -11,12 +11,18 @@ the UEFI in device mode, enumerates on the Mac as CDC-ACM serial ports.
 - only with `piano-usb-net=1`: a CDC-NCM network function after the ports, an Ethernet link to the Mac (the Mac's own NCM
   driver; on the tablet `PianoUsbNet`, an IOEthernetController, not built-in: en0 stays PianoNullEthernet's).
 
+Device enumeration uses High Speed by default, including the CDC console and NCM debug network. The NCM bulk endpoints
+queue up to four 64 KiB NTB slots in each direction on linked TRBs. With `piano-usb-smmu=2`, the CPU uses a cacheable DMA
+mapping by default and synchronizes the lines it publishes or consumes. `piano-usb-cached-dma=0` selects the write-combine
+mapping and retains the same NTB pipeline. The bypass SMMU path also uses write-combine.
+
 Design, hardware facts, boot arguments, test plan and the Mac-side commands: `docs/drivers/usb-device-debug.md`.
 
 | File | What |
 |---|---|
 | `PianoDwc3.cpp` | the IOService on IOPlatformExpertDevice; read-only probe, takeover, log tail, monitor, `/dev/pianousb`, the HID devices and their command thread |
 | `PianoUsbNet.cpp`, `UsbNet.h` | the network function's macOS side: the IOEthernetController, its frame queues and receive thread (`piano-usb-net=1`) |
+| `DmaCache.h` | cacheable mapping policy, line isolation and DMA synchronization ranges |
 | `Dwc3Gadget.h` | portable DWC3 gadget core: event buffer, EP0 (chapter 9, CDC-ACM and CDC-NCM requests), bulk transfers, NTBs, EP0 trace and watchdog, EP0 left with SET STALL and the controller recovery (soft reset) of a wedged core (`docs/drivers/usb-device-debug.md` §16.1) |
 | `UsbDescriptors.h` | composite device, two or three ACM functions (IAD) and optionally the NCM function, USB 2.0 high/full speed |
 | `Ncm.h` | NTB16 writer and parser, NTB parameters, NCM request codes, the frame queue, portable |
@@ -29,6 +35,8 @@ Design, hardware facts, boot arguments, test plan and the Mac-side commands: `do
 | `Dwc3Regs.h`, `PianoUsbHw.h` | register facts, with their sources |
 | `tests/` | host tests: the gadget core (2 and 3 ports, with and without NCM), ACM descriptor bytes, EP0 recovery, sleep and re-enumeration, NTB16 framing, TX flow control, HID reports and rings, SMMU setup, the log cursor, idle tiers, hand-off and cold start. `tests/run.sh` and the standalone C++ build lines use ASan, UBSan and warnings as errors. |
 
+`tests/dma_pipeline_host.cpp` models separate CPU and DMA views. It checks cache maintenance and ownership ordering, SMMU
+coverage for the full arena, 64 KiB NTB negotiation and turnover, and write-combine fallback.
 `tests/usbnet_txflow_model_host.cpp` exercises the daily `piano-usb-net-txflow=1` contract by moving 69 MiB through the portable
 frame rings and gadget with delayed host completions. It also checks NTB bounds and reassembly, stale completions, and reconnect
 after reset, unplug, sleep, and a controller loan. The offline receiver enforces disjoint datagrams and table ranges.

@@ -15,11 +15,12 @@ constexpr uint32_t kNth16 = 0x484d434eu;      // "NCMH"
 constexpr uint32_t kNdp16 = 0x304d434eu;      // "NCM0": datagrams without CRC (the only kind accepted)
 constexpr uint32_t kNdp16Crc = 0x314d434eu;   // "NCM1"
 constexpr uint32_t kNth16Bytes = 12, kNdp16Min = 16;
-constexpr uint32_t kNtbMax = 0x4000;   // dwNtbInMaxSize and dwNtbOutMaxSize: the 16 KiB DMA buffers (Dwc3Gadget.h Layout)
+constexpr uint32_t kNtbMax = 0x10000;   // dwNtbInMaxSize and dwNtbOutMaxSize: the 64 KiB DMA slots (Dwc3Gadget.h Layout)
+constexpr uint32_t kFrameQueueBytes = 8 * kNtbMax;  // software queue in each direction
 constexpr uint32_t kNtbMinIn = 2048;   // the smallest NTB input size a host may set (6.2.7)
 constexpr uint16_t kDivisor = 4, kRemainder = 0, kNdpAlign = 4;   // datagram and NDP alignment, both directions
 constexpr uint16_t kMaxFrame = 1514, kMinFrame = 14;              // an Ethernet frame without FCS; at least its header
-constexpr unsigned kMaxDatagrams = 32;                            // per NTB this side sends
+constexpr unsigned kMaxDatagrams = 64;                            // per NTB this side sends
 constexpr unsigned kMaxNdps = 8;                                  // per NTB this side parses
 
 // Class requests to the communications interface (CDC 1.2 / ECM 1.2 / NCM 1.0, bRequest)
@@ -59,6 +60,7 @@ public:
   void begin(uint8_t *buffer, uint32_t capacity)
   {
     buf_ = buffer;
+    // Block length and NDP offsets are 16-bit even when the DMA slot is 64 KiB.
     cap_ = (capacity > 0xffff ? 0xffff : capacity) & ~3u;
     end_ = kNth16Bytes;
     count_ = 0;

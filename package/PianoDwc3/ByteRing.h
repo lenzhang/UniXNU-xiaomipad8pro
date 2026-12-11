@@ -16,14 +16,20 @@ struct ByteRing {
   uint32_t put(const uint8_t *s, uint32_t n)
   {
     if (n > space()) { dropped += n - space(); n = space(); }
-    for (uint32_t i = 0; i < n; ++i) buf[(head + i) & (size - 1)] = s[i];
+    if (!n) return 0;
+    const uint32_t at = head & (size - 1), first = n < size - at ? n : size - at;
+    __builtin_memcpy(buf + at, s, first);
+    if (first < n) __builtin_memcpy(buf, s + first, n - first);
     head += n;
     return n;
   }
   uint32_t get(uint8_t *d, uint32_t n)
   {
     if (n > used()) n = used();
-    for (uint32_t i = 0; i < n; ++i) d[i] = buf[(tail + i) & (size - 1)];
+    if (!n) return 0;
+    const uint32_t at = tail & (size - 1), first = n < size - at ? n : size - at;
+    __builtin_memcpy(d, buf + at, first);
+    if (first < n) __builtin_memcpy(d + first, buf, n - first);
     tail += n;
     return n;
   }

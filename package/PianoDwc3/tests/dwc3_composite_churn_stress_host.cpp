@@ -68,14 +68,14 @@ struct CompositeHal : FakeHal {
     CHECK(roleOf(regs[GCTL]) == ROLE_DEVICE);
     const bool command = offset >= depcmdBase(0) && offset < depcmdBase(kPhys) && (offset & 15) == 12;
     const unsigned phys = command ? (offset - depcmdBase(0)) / 16 : 0;
-    const bool active = eps[phys].active;
+    const bool running = eps[phys].running;
     if (offset == DCTL && (value & DCTL_CSFTRST)) checkActive(0);
     FakeHal::wr(offset, value);
-    if (command && (value & 15) == CMD_STARTTRANSFER && eps[phys].active && !active) {
+    if (command && (value & 15) == CMD_STARTTRANSFER && eps[phys].running && !running) {
       ++transfers[phys].started;
       checkDma(phys);
     }
-    if (command && (value & 15) == CMD_ENDTRANSFER && active && !eps[phys].active) ++transfers[phys].ended;
+    if (command && (value & 15) == CMD_ENDTRANSFER && running && !eps[phys].running) ++transfers[phys].ended;
   }
 
   void checkActive(uint32_t mask)
@@ -83,19 +83,28 @@ struct CompositeHal : FakeHal {
     for (unsigned phys = 0; phys < kPhys; ++phys) {
       const auto &t = transfers[phys];
       const bool expected = (mask >> phys) & 1;
-      CHECK(eps[phys].active == expected);
+      CHECK(eps[phys].running == expected);
       CHECK(t.started == t.completed + t.ended + unsigned(expected));
       if (expected) checkDma(phys);
       else {
-        const auto *slot = reinterpret_cast<const uint32_t *>(mem.data() + Layout::kTrbs + 32 * phys);
-        CHECK(!(slot[3] & TRB_HWO) && !(slot[7] & TRB_HWO));
+        const bool net = phys == kNetInPhys || phys == kNetOutPhys;
+        const uint32_t off = net ? Layout::netTrb(phys) : Layout::epTrb(phys);
+        const unsigned count = net ? Layout::kNetRingBytes / Layout::kTrbBytes : 2;
+        const auto *descriptors = reinterpret_cast<const uint32_t *>(mem.data() + off);
+        for (unsigned i = 0; i < count; ++i) CHECK(!(descriptors[4 * i + 3] & TRB_HWO));
       }
     }
   }
 
   void checkDma(unsigned phys)
   {
-    CHECK(eps[phys].trb == base + Layout::kTrbs + 32 * phys);
+    const bool net = phys == kNetInPhys || phys == kNetOutPhys;
+    unsigned slot = 0;
+    if (net) {
+      const uint64_t delta = eps[phys].trb - base - Layout::netTrb(phys);
+      CHECK(delta < Layout::kNetRingBytes && delta % kDmaIsolation == 0);
+      slot = unsigned(delta / kDmaIsolation);
+    } else CHECK(eps[phys].trb == base + Layout::epTrb(phys));
     const uint32_t *t = trb(phys);
     CHECK(t[3] & TRB_HWO);
     uint32_t offset = Layout::kZero, capacity = 0;
@@ -104,8 +113,7 @@ struct CompositeHal : FakeHal {
       if (trbType(phys) == TRBCTL_CONTROL_DATA) { offset = Layout::kEp0; capacity = Layout::kEp0Bytes; }
     } else if (phys >= kNetNotifyPhys) {
       if (phys == kNetNotifyPhys) { offset = Layout::kNetNotify; capacity = 16; }
-      if (phys == kNetOutPhys) { offset = Layout::kNetOut; capacity = kNtbMax; }
-      if (phys == kNetInPhys) { offset = Layout::kNetIn; capacity = kNtbMax; }
+      if (net) { offset = Layout::netBuffer(phys, slot); capacity = kNtbMax; }
     } else {
       const unsigned port = (phys - 2) / 4;
       CHECK(phys == bulk(port, phys & 1));
@@ -116,7 +124,7 @@ struct CompositeHal : FakeHal {
     if (t[3] & TRB_CHN) {
       const uint32_t *zlp = trb(phys, 1);
       CHECK((uint64_t(zlp[1]) << 32 | zlp[0]) == base + Layout::kZero && trbResidual(zlp[2]) == 0);
-      CHECK((zlp[3] & (TRB_HWO | TRB_LST)) == (TRB_HWO | TRB_LST));
+      CHECK((zlp[3] & (TRB_HWO | TRB_LST)) == (net ? TRB_HWO : TRB_HWO | TRB_LST));
     }
   }
 
@@ -125,7 +133,7 @@ struct CompositeHal : FakeHal {
     CHECK(eps[phys].active);
     checkDma(phys);
     std::string result = FakeHal::complete(phys, data);
-    ++transfers[phys].completed;
+    if (!eps[phys].running) ++transfers[phys].completed;
     return result;
   }
 

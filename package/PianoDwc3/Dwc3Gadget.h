@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // A minimal DWC3 device-mode (gadget) core for the piano debug channel: one event buffer, EP0 control transfers (chapter 9 and
 // the CDC-ACM class requests), and one bulk IN + one bulk OUT transfer in flight per ACM port; optionally a CDC-NCM network
-// function (NCM class requests, its alternate setting, notifications, one NTB16 in flight each way). Polled, single-threaded:
+// function (NCM class requests, its alternate setting, notifications, multi-slot NTB16 rings). Polled, single-threaded:
 // every method runs on the caller's one USB thread. Written for UniXNU-piano from the DWC3 programming model (Dwc3Regs.h); the
 // takeover order and the piano-specific quirks follow Project-SunUEFI's piano driver (BSD-2-Clause-Patent, see UPSTREAM).
 //
@@ -11,7 +11,9 @@
 //   void barrier();                                                 complete DMA-memory stores/loads against MMIO (dsb sy)
 //   void udelay(unsigned us);
 //   uint64_t nowUs();                                               a monotonic clock (the EP0 and NTB IN watchdogs, snapshots)
-//   uint8_t *dma(); uint64_t dmaPhys();                             the non-cacheable region of Layout (CPU / device view)
+//   uint8_t *dma(); uint64_t dmaPhys();                             the DMA region of Layout (CPU / device view)
+//   void dmaPublish(uint32_t off, uint32_t len);                    clean CPU stores before device ownership
+//   void dmaAcquire(uint32_t off, uint32_t len);                    invalidate before CPU consumption (or before a device write)
 //   unsigned txFill(unsigned port, uint8_t *dst, unsigned cap);     bytes to send on the port's bulk IN (0: nothing)
 //   unsigned rxSpace(unsigned port);                                room for bulk OUT data
 //   void rxData(unsigned port, const uint8_t *src, unsigned len);
@@ -20,36 +22,18 @@
 // and for the network function (bind(..., net = true); never called without it):
 //   unsigned netTxNext(uint8_t *dst, unsigned room);                the next frame to the host into dst if it has at most room
 //                                                                   bytes (it stays queued otherwise); its length, 0 for none
-//   unsigned netRxSpace();                                          room for frames from the host (an NTB's worth is asked for)
+//   unsigned netRxSpace();                                          room for frames from the host (reserve one NTB per posted OUT)
 //   bool netRxFrame(const uint8_t *src, unsigned len);              one frame from the host (false: no room, dropped)
 //   void netRxDone();                                               after the frames of one NTB
 //   void netLink(bool up, uint32_t bitsPerSecond);                  the host selected the data interface's alternate 1 (or left it)
 #pragma once
+#include "DmaCache.h"
 #include "Dwc3Regs.h"
 #include "UsbDescriptors.h"
 #include "Ncm.h"
 #include "TxFifoPlan.h"
 
 namespace pianousb {
-
-// One physically contiguous, non-cacheable region (128 KiB: three ports and the network function).
-struct Layout {
-  static constexpr uint32_t kBytes = 0x20000;
-  static constexpr uint32_t kEvents = 0x0000, kEventBytes = 0x1000;     // event buffer 0
-  static constexpr uint32_t kTrbs = 0x1000;                             // physical endpoint n: two TRBs at kTrbs + 32 n
-  static constexpr uint32_t kSetup = 0x1800;                            // SETUP packet (8 bytes)
-  static constexpr uint32_t kZero = 0x1840;                             // target of zero-length TRBs
-  static constexpr uint32_t kEp0 = 0x2000, kEp0Bytes = 0x1000;          // EP0 data stage
-  static constexpr uint32_t kPortBase = 0x3000, kPortStride = 0x6000;   // per ACM port:
-  static constexpr uint32_t kInOff = 0x0000, kInBytes = 0x4000;         //   bulk IN (16 KiB)
-  static constexpr uint32_t kOutOff = 0x4000, kOutBytes = 0x1000;       //   bulk OUT (4 KiB, a multiple of 512 and 64)
-  static constexpr uint32_t portOff(unsigned p) { return kPortBase + p * kPortStride; }
-  static constexpr uint32_t kNetNotify = 0x15000;                       // network function: one notification (16 bytes),
-  static constexpr uint32_t kNetIn = 0x16000, kNetOut = 0x1a000;        //   NTB IN and NTB OUT (ncm::kNtbMax each)
-};
-static_assert(Layout::kPortBase + kPorts * Layout::kPortStride <= Layout::kNetNotify && Layout::kNetNotify + 64 <= Layout::kNetIn &&
-              Layout::kNetIn + ncm::kNtbMax <= Layout::kNetOut && Layout::kNetOut + ncm::kNtbMax <= Layout::kBytes, "DMA layout");
-static_assert(ncm::kNtbMax % 512 == 0 && Layout::kTrbs + 32 * (2 * kNetBulkEp + 2) <= Layout::kSetup, "NTB OUT size, TRB area");
 
 // EP0 OUT/IN, then per port and for the network function (the fifth slot): (unused OUT), notify IN, bulk OUT, bulk IN.
 constexpr unsigned kPhys = 2 + 4 * (kPorts + 1);
@@ -58,6 +42,49 @@ constexpr unsigned kNetNotifyPhys = physOf(kNetNotifyEp, true), kNetOutPhys = ph
 static_assert(kNetInPhys < kPhys, "physical endpoints");
 // The network function's IN endpoints (7, 8) are the highest: a core needs this many IN endpoints for it.
 constexpr unsigned kNetInEndpoints = kNetBulkEp + 1u;
+
+// One physically contiguous arena. A connected NCM ring has eight segments.
+// Each holds a data TRB, optional ZLP, and a Link TRB to the next segment.
+// Up to four 64 KiB NTBs can be queued per direction. The remaining segments
+// keep descriptor reuse away from the controller's current position.
+struct Layout {
+  static constexpr uint32_t kEvents = 0x0000, kEventBytes = 0x1000;
+  static constexpr uint32_t kTrbs = kEvents + kEventBytes, kTrbBytes = 16;
+  static constexpr uint32_t kEpTrbs = 16, kEpTrbBytes = kEpTrbs * kTrbBytes;
+  static constexpr unsigned kNetSlots = 4, kNetSegments = 8;
+  static constexpr uint32_t kNetRingBytes = kNetSegments * kDmaIsolation;
+  static constexpr uint32_t kNetOutRing = kTrbs + kPhys * kEpTrbBytes;
+  static constexpr uint32_t kNetInRing = kNetOutRing + kNetRingBytes;
+  static constexpr uint32_t kSetup = 0x3000, kZero = kSetup + kDmaIsolation;
+  static constexpr uint32_t kEp0 = 0x4000, kEp0Bytes = 0x1000;
+  static constexpr uint32_t kPortBase = kEp0 + kEp0Bytes, kPortStride = 0x6000;
+  static constexpr uint32_t kInOff = 0, kInBytes = 0x4000;
+  static constexpr uint32_t kOutOff = kInBytes, kOutBytes = 0x1000;
+  static constexpr uint32_t kNetNotify = kPortBase + kPorts * kPortStride;
+  static constexpr uint32_t kNetIn = kNetNotify + 0x1000, kNetOut = kNetIn + kNetSlots * ncm::kNtbMax;
+  static constexpr uint32_t kBytes = kNetOut + kNetSlots * ncm::kNtbMax;
+
+  static constexpr uint32_t portOff(unsigned p) { return kPortBase + p * kPortStride; }
+  static constexpr uint32_t epTrb(unsigned phys) { return kTrbs + kEpTrbBytes * phys; }
+  static constexpr uint32_t netTrb(unsigned phys, unsigned segment = 0)
+  {
+    return (phys == kNetInPhys ? kNetInRing : kNetOutRing) + segment * kDmaIsolation;
+  }
+  static constexpr uint32_t netBuffer(unsigned phys, unsigned segment)
+  {
+    return (phys == kNetInPhys ? kNetIn : kNetOut) + (segment % kNetSlots) * ncm::kNtbMax;
+  }
+};
+static_assert(Layout::kNetInRing + Layout::kNetRingBytes <= Layout::kSetup &&
+              Layout::kZero + kDmaIsolation <= Layout::kEp0 &&
+              Layout::kOutOff + Layout::kOutBytes <= Layout::kPortStride, "disjoint DMA regions");
+static_assert((Layout::kEventBytes | Layout::kEpTrbBytes | Layout::kSetup | Layout::kEp0 |
+               Layout::kPortStride | Layout::kInBytes | Layout::kOutBytes | Layout::kNetNotify |
+               Layout::kNetIn | ncm::kNtbMax) % kDmaIsolation == 0, "DMA cache line isolation");
+static_assert(ncm::kFrameQueueBytes >= Layout::kNetSlots * ncm::kNtbMax, "space to reserve every OUT slot");
+static_assert(ncm::kNtbMax % 1024 == 0 && Layout::kBytes % 4096 == 0, "NTB OUT and arena alignment");
+static_assert(Layout::kNetSegments >= 2 * Layout::kNetSlots && Layout::kNetSegments % Layout::kNetSlots == 0,
+              "descriptor and buffer ring alignment");
 
 struct GadgetStats {
   uint32_t events, deviceEvents, resets, connects, disconnects, linkChanges, erratic, overflows, unknown;
@@ -158,8 +185,9 @@ public:
     if (!deviceRole()) return false;
     wedged_ = false;   // after a core soft reset (the takeover, recover()): no command of before is active any more
     uint8_t *m = h->dma();
-    for (uint32_t i = 0; i < Layout::kEventBytes; ++i) m[Layout::kEvents + i] = 0;
-    for (uint32_t i = 0; i < 32 * kPhys; ++i) m[Layout::kTrbs + i] = 0;
+    __builtin_memset(m + Layout::kEvents, 0, Layout::kEventBytes);
+    __builtin_memset(m + Layout::kTrbs, 0, Layout::kSetup - Layout::kTrbs);
+    h->dmaPublish(Layout::kEvents, Layout::kSetup - Layout::kEvents);
     const uint64_t ring = h->dmaPhys() + Layout::kEvents;
     h->barrier();
     h->wr(GEVNTADRLO, uint32_t(ring));
@@ -186,6 +214,7 @@ public:
     h->wr(GCTL, gctl | GCTL_DSBLCLKGTNG);
     h->wr(DCFG, (h->rd(DCFG) & ~(DCFG_DEVSPD_MASK | DCFG_DEVADDR_MASK | DCFG_NUMP_MASK | DCFG_LPM_CAP)) | DCFG_SPEED_HS | dcfgNump(16));
     for (unsigned i = 0; i < kPhys; ++i) ep[i] = EpState{};
+    for (NetRing &ring : netRing) ring = {};
     netAlt = netAltNew = 0;
     netNotifyPending = 0;
     pendNetAlt = false;
@@ -392,11 +421,11 @@ public:
     suspNotConfiguredSince = after;   // and suspNotConfigured stays true: the threshold counts from the attempt
   }
 
-  // The NTB IN watchdog (netPump). An NTB IN transfer the host has not completed for kNetInStuckUs on a live link is ended and the
-  // next one armed in the same pass (pad2, REA-tx-after-busreset.md): after the Mac's port reset and its re-select of alternate 1
+  // The NTB IN watchdog (netPump). When the host completes no queued NTB for kNetInStuckUs on a live link, end the ring and arm
+  // fresh NTBs in the same pass (pad2, REA-tx-after-busreset.md): after the Mac's port reset and its re-select of alternate 1
   // its NCM poller stopped reading bulk IN, the armed transfer never completed, busy stayed set and netPump returned on it forever:
   // TX idle, and with it the stall/restart of the frame queue (a restart needs the ring drained, the drain needs a pass past that
-  // gate), while RX, gated on its own, went on. The frames of the ended NTB are lost. The watch starts over when the pump comes
+  // gate), while RX, gated on its own, went on. Frames in the ended ring are lost. The watch starts over when the pump comes
   // back from a pause of kNetInPauseUs or more (the link suspended, a system sleep: the host polls only on a live link; the USB
   // thread's passes are 20 ms apart on this link otherwise).
   static constexpr uint64_t kNetInStuckUs = 2000000, kNetInPauseUs = 1000000;
@@ -492,7 +521,7 @@ public:
   void snapshot(const char *why)
   {
     using namespace dwc3;
-    const volatile uint32_t *t0 = trb(0), *t1 = trb(1);
+    const volatile uint32_t *t0 = acquireTrb(0), *t1 = acquireTrb(1);
     h->note("%s: phase %s (%s, status on %u) busy %u/%u since %llu ms; trb0 %08x %08x %08x %08x trb1 %08x %08x %08x %08x;"
             " DEPCMD0 %08x DEPCMD1 %08x DSTS %08x DCFG %08x DALEPENA %08x GEVNTCOUNT %08x; events %u setups %u stalls %u stale %u;"
             " last events %08x %08x %08x %08x %08x %08x",
@@ -508,6 +537,13 @@ private:
   enum Kind : uint8_t { kStall, kNoData, kIn, kOut };
   struct Reply { Kind kind; uint16_t len; };
   struct EpState { bool busy, configured, zlp; uint8_t resource; uint16_t mps; uint32_t posted; };
+  struct NetSlot { uint32_t length; bool zlp; };
+  struct NetRing {
+    NetSlot slot[Layout::kNetSegments];
+    unsigned head, count;
+    bool running;
+    unsigned tail() const { return (head + count) % Layout::kNetSegments; }
+  };
 
   Hal *h;
   unsigned portCount;
@@ -550,6 +586,7 @@ private:
   uint8_t outRequest;
   // the network function
   bool netOn;
+  NetRing netRing[2] = {};
   TxFifoPlan fifoPlan;
   uint8_t netAlt, netAltNew;   // the data interface's alternate setting; the one SET_INTERFACE asked for (after its status stage)
   bool pendNetAlt;
@@ -566,7 +603,23 @@ private:
     h->wr(GUSB3PIPECTL, h->rd(GUSB3PIPECTL) & ~GUSB3PIPECTL_SUSPHY);
   }
 
-  volatile uint32_t *trb(unsigned phys) { return reinterpret_cast<volatile uint32_t *>(h->dma() + Layout::kTrbs + 32 * phys); }
+  static bool netBulk(unsigned phys) { return phys == kNetOutPhys || phys == kNetInPhys; }
+  NetRing &ringFor(unsigned phys) { return netRing[phys == kNetInPhys]; }
+  volatile uint32_t *trbAt(uint32_t off) { return reinterpret_cast<volatile uint32_t *>(h->dma() + off); }
+  volatile uint32_t *acquireTrb(unsigned phys)
+  {
+    const uint32_t off = Layout::epTrb(phys);
+    h->dmaAcquire(off, 2 * Layout::kTrbBytes);
+    return trbAt(off);
+  }
+
+  static void writeTrb(volatile uint32_t *trb, uint64_t buffer, uint32_t len, uint32_t ctrl)
+  {
+    trb[0] = uint32_t(buffer);
+    trb[1] = uint32_t(buffer >> 32);
+    trb[2] = len;
+    trb[3] = ctrl;
+  }
   uint64_t suspBackoffUs() const
   {
     const uint64_t b = kSuspBackoffBaseUs << (suspRetries < 3 ? suspRetries : 3);
@@ -655,6 +708,7 @@ private:
     if ((phys & 1) && type != EP_CONTROL) p0 |= depcfgFifo(phys >> 1);   // IN endpoint n uses TX FIFO n
     uint32_t p1 = DEPCFG_XFER_COMPLETE_EN | depcfgEpNumber(phys);
     if (type == EP_CONTROL) p1 |= DEPCFG_XFER_NOT_READY_EN;
+    if (netBulk(phys)) p1 |= DEPCFG_XFER_IN_PROGRESS_EN;
     if (type == EP_INTERRUPT) p1 |= depcfgInterval(intervalM1);
     if (!cmd(phys, CMD_SETEPCONFIG, p0, p1, 0, nullptr)) return false;
     ep[phys].mps = uint16_t(mps);
@@ -665,23 +719,17 @@ private:
   {
     using namespace dwc3;
     if (wedged_) { ++stats.cmdSkipped; return false; }
-    volatile uint32_t *t = trb(phys);
+    const uint32_t trbOff = Layout::epTrb(phys);
+    volatile uint32_t *t = trbAt(trbOff);
     const uint64_t buffer = h->dmaPhys() + off, zero = h->dmaPhys() + Layout::kZero;
-    t[0] = uint32_t(buffer);
-    t[1] = uint32_t(buffer >> 32);
-    t[2] = len;
-    if (zlp) {
-      t[4] = uint32_t(zero);
-      t[5] = uint32_t(zero >> 32);
-      t[6] = 0;
-      t[7] = TRB_HWO | TRB_LST | TRB_IOC | TRB_ISP_IMI | trbCtl(ctl);
-      t[3] = TRB_HWO | TRB_CHN | trbCtl(ctl);
-    } else {
-      t[7] = 0;
-      t[3] = TRB_HWO | TRB_LST | TRB_IOC | TRB_ISP_IMI | trbCtl(ctl);
-    }
-    h->barrier();
-    const uint64_t at = h->dmaPhys() + Layout::kTrbs + 32 * phys;
+    if (phys & 1) h->dmaPublish(off, len);
+    else h->dmaAcquire(off, len);   // EP0 can reuse a buffer the CPU previously wrote
+    const uint32_t terminal = TRB_HWO | TRB_LST | TRB_IOC | TRB_ISP_IMI | trbCtl(ctl);
+    if (zlp) writeTrb(t + 4, zero, 0, terminal);
+    else t[7] = 0;
+    writeTrb(t, buffer, len, zlp ? TRB_HWO | TRB_CHN | trbCtl(ctl) : terminal);
+    h->dmaPublish(trbOff, 2 * Layout::kTrbBytes);
+    const uint64_t at = h->dmaPhys() + trbOff;
     uint32_t v = 0;
     ep[phys].busy = true;
     ep[phys].posted = len;
@@ -703,18 +751,20 @@ private:
     for (unsigned p = 0; p < kPorts; ++p)   // a port's bulk IN ended unfinished: its bytes may not have reached the host
       if (phys == physOf(bulkEp(p), true)) inEnded[p] += ep[phys].posted;
     ep[phys].busy = false;
-    volatile uint32_t *t = trb(phys);
+    volatile uint32_t *t = acquireTrb(phys);
     t[3] = 0;
     t[7] = 0;
+    h->dmaPublish(Layout::epTrb(phys), 2 * Layout::kTrbBytes);
   }
 
   // END TRANSFER without the completion event: wait 1 ms before reusing the TRB.
   void endXfer(unsigned phys)
   {
     using namespace dwc3;
-    if (!ep[phys].busy || wedged_) return;
-    h->barrier();
-    const volatile uint32_t *t = trb(phys);
+    if (wedged_) return;
+    if (netBulk(phys)) { endNetRing(phys); return; }
+    if (!ep[phys].busy) return;
+    const volatile uint32_t *t = acquireTrb(phys);
     if (!(t[3] & TRB_HWO) && (!ep[phys].zlp || !(t[7] & TRB_HWO))) {
       // The terminal TRB has completed and only its event is outstanding.
       ep[phys].busy = false;
@@ -778,6 +828,7 @@ private:
       ep[phys].busy = false;
       ep[phys].configured = false;
     }
+    for (NetRing &ring : netRing) ring = {};
     stats.address = stats.configuration = 0;
     pendAddress = pendConfig = pendNetAlt = false;
     pendLinePort = outPort = -1;
@@ -809,8 +860,8 @@ private:
     static const char *const types[] = {"?", "xfer-complete", "in-progress", "not-ready", "?", "?", "stream", "command-complete",
                                         "?", "?", "?", "?", "?", "?", "?", "?"};
     const unsigned phys = epEventPhys(e), type = epEventType(e), status = epEventStatus(e);
-    if (phys < kPhys && (type == EPT_XFER_COMPLETE || type == EPT_CMD_COMPLETE)) {
-      const volatile uint32_t *t = trb(phys);
+    if (phys < kPhys && !netBulk(phys) && (type == EPT_XFER_COMPLETE || type == EPT_CMD_COMPLETE)) {
+      const volatile uint32_t *t = acquireTrb(phys);
       h->note("ev %08x ep %u %s status %x | phase %s busy %u/%u | trb %08x %08x (posted %u)", e, phys, types[type], status,
               phaseName(), ep[0].busy, ep[1].busy, t[2], t[3], ep[phys].posted);
     } else if (type == EPT_XFER_NOT_READY) {
@@ -830,7 +881,10 @@ private:
       markWedged("event count out of range; event ring lost synchronization", raw);
     if (!count) return 0;
     if (ringReady && !wedged_) {
-      h->barrier();
+      h->barrier();   // observe the MMIO event count before acquiring the DMA entries
+      const uint32_t first = count < Layout::kEventBytes - ringPos ? count : Layout::kEventBytes - ringPos;
+      h->dmaAcquire(Layout::kEvents + ringPos, first);
+      h->dmaAcquire(Layout::kEvents, count - first);
       const volatile uint32_t *ring = reinterpret_cast<const volatile uint32_t *>(h->dma() + Layout::kEvents);
       // Overflow invalidates the entire batch, including events before the overflow marker.
       for (uint32_t n = 0; n < count; n += 4) {
@@ -865,7 +919,12 @@ private:
     const unsigned phys = epEventPhys(e), type = epEventType(e), status = epEventStatus(e);
     if (phys >= kPhys) { ++stats.unknown; h->note("event %08x for endpoint %u ignored", e, phys); return; }
     if (phys < 2) { ep0Event(phys, type, status); return; }
-    if (type == EPT_XFER_COMPLETE) bulkComplete(phys);
+    if (netBulk(phys)) {
+      if (ringFor(phys).running && (type == EPT_XFER_IN_PROGRESS || type == EPT_XFER_COMPLETE) && (status & EP_EVENT_BUSERR))
+        markWedged("NCM transfer DMA bus error", e);
+      else if (type == EPT_XFER_IN_PROGRESS) netComplete(phys);
+      else if (type == EPT_XFER_COMPLETE) ++stats.stale;
+    } else if (type == EPT_XFER_COMPLETE) bulkComplete(phys);
   }
 
   void deviceEvent(uint32_t e)
@@ -954,15 +1013,19 @@ private:
   {
     using namespace dwc3;
     if (type == EPT_XFER_COMPLETE) {
-      volatile uint32_t *t = trb(phys);
-      if (!ep[phys].busy || (t[3] & TRB_HWO) || (ep[phys].zlp && (t[7] & TRB_HWO))) { ++stats.stale; return; }
+      if (!ep[phys].busy) { ++stats.stale; return; }
+      const volatile uint32_t *t = acquireTrb(phys);
+      if ((t[3] & TRB_HWO) || (ep[phys].zlp && (t[7] & TRB_HWO))) { ++stats.stale; return; }
       ep[phys].busy = false;
       ep0Since = h->nowUs();
       const uint32_t residual = trbResidual(t[2]), trbsts = trbStatus(t[2]);
       setupPending = false;
       switch (phase) {
       case kSetup:
-        if (phys == 0) setup();
+        if (phys == 0) {
+          h->dmaAcquire(Layout::kSetup, 8);
+          setup();
+        }
         else ++stats.stale;
         return;
       case kData:
@@ -975,7 +1038,11 @@ private:
           return;
         }
         if (phys != dataPhys) { ++stats.stale; return; }
-        if (phys == 0 && outPort >= 0) dataOut(residual <= ep[0].posted ? ep[0].posted - residual : 0);
+        if (phys == 0 && outPort >= 0) {
+          const uint32_t got = residual <= ep[0].posted ? ep[0].posted - residual : 0;
+          h->dmaAcquire(Layout::kEp0, got);
+          dataOut(got);
+        }
         phase = kWaitStatus;
         return;
       case kStatus:
@@ -1385,33 +1452,121 @@ private:
     }
   }
 
-  // While the host runs the link: the notifications, one NTB OUT queued whenever an NTB's worth of frames fits on this side, one
-  // NTB IN built from the queued frames whenever there are some; the NTB IN watchdog ends a transfer the host leaves uncompleted.
+  // A stream has one hardware transfer resource, kept across NTBs. IOC
+  // marks each NTB boundary; CSP lets a short OUT finish one NTB and keeps
+  // the following receive armed. LST would end the resource at each NTB.
+  bool queueNet(unsigned phys, uint32_t len, bool zlp)
+  {
+    using namespace dwc3;
+    NetRing &ring = ringFor(phys);
+    const unsigned slot = ring.tail(), next = (slot + 1) % Layout::kNetSegments;
+    const uint32_t off = Layout::netTrb(phys, slot), buffer = Layout::netBuffer(phys, slot);
+    const uint64_t base = h->dmaPhys(), at = base + off;
+    volatile uint32_t *t = trbAt(off);
+    const bool in = phys == kNetInPhys;
+    if (in) h->dmaPublish(buffer, len);
+    // The OUT NTB buffers are CPU-read-only after the arena is initialized.
+    // The other entries in this segment precede the publication of its head.
+    const uint32_t normal = trbCtl(TRBCTL_NORMAL);
+    const uint32_t ctrl = normal | (zlp ? TRB_CHN : in ? TRB_IOC : TRB_IOC | TRB_CSP);
+    writeTrb(t, base + buffer, len, ctrl);
+    if (zlp) writeTrb(t + 4, base + Layout::kZero, 0, TRB_HWO | TRB_IOC | normal);
+    writeTrb(t + (zlp ? 8 : 4), base + Layout::netTrb(phys, next), 0, TRB_HWO | trbCtl(TRBCTL_LINK));
+    h->dmaPublish(off, 3 * Layout::kTrbBytes);
+    t[3] = ctrl | TRB_HWO;
+    h->dmaPublish(off, Layout::kTrbBytes);
+
+    if (ring.running) {
+      // Non-isochronous No Response Update Transfer. The core can already
+      // see HWO, and UPDATE makes it resume fetches if it found HWO clear.
+      h->wr(depcmdBase(phys) + 12, CMD_UPDATETRANSFER | depcmdParam(ep[phys].resource));
+    } else {
+      uint32_t v = 0;
+      if (!cmd(phys, CMD_STARTTRANSFER, uint32_t(at >> 32), uint32_t(at), 0, &v)) {
+        ++stats.startErrors;
+        if (!wedged_) clearNetRing(phys);
+        return false;
+      }
+      ep[phys].resource = uint8_t(depcmdResource(v));
+      ring.running = true;
+    }
+    ring.slot[slot] = {len, zlp};
+    ++ring.count;
+    return true;
+  }
+
+  void clearNetRing(unsigned phys)
+  {
+    const uint32_t off = Layout::netTrb(phys);
+    __builtin_memset(h->dma() + off, 0, Layout::kNetRingBytes);
+    h->dmaPublish(off, Layout::kNetRingBytes);
+    ringFor(phys) = {};
+  }
+
+  void endNetRing(unsigned phys)
+  {
+    using namespace dwc3;
+    if (!ringFor(phys).running) return;
+    if (!cmd(phys, CMD_ENDTRANSFER | DEPCMD_FORCERM | depcmdParam(ep[phys].resource), 0, 0, 0, nullptr)) {
+      markWedged("NCM END TRANSFER refused", phys);
+      return;
+    }
+    h->udelay(1000);
+    clearNetRing(phys);
+  }
+
+  void netComplete(unsigned phys)
+  {
+    using namespace dwc3;
+    NetRing &ring = ringFor(phys);
+    if (!ring.count) { ++stats.stale; return; }
+    const unsigned slot = ring.head;
+    const NetSlot posted = ring.slot[slot];
+    const uint32_t trbOff = Layout::netTrb(phys, slot);
+    h->dmaAcquire(trbOff, (posted.zlp ? 2 : 1) * Layout::kTrbBytes);
+    const volatile uint32_t *t = trbAt(trbOff);
+    if ((t[3] & TRB_HWO) || (posted.zlp && (t[7] & TRB_HWO))) { ++stats.stale; return; }
+    ring.head = (slot + 1) % Layout::kNetSegments;
+    --ring.count;
+    if (phys == kNetInPhys) {
+      netInArmedUs = h->nowUs();   // progress on the oldest outstanding NTB
+    } else {
+      const uint32_t residual = trbResidual(t[2]);
+      const uint32_t got = residual <= posted.length ? posted.length - residual : 0;
+      const uint32_t off = Layout::netBuffer(phys, slot);
+      h->dmaAcquire(off, got);
+      netReceived(h->dma() + off, got);
+    }
+  }
+
   void netPump()
   {
-    if (!configured()) return;
     if (netNotifyPending && !ep[kNetNotifyPhys].busy && ep[kNetNotifyPhys].configured) netNotify();
     if (netAlt != 1 || wedged_) return;
-    EpState &out = ep[kNetOutPhys], &in = ep[kNetInPhys];
-    if (!out.busy && out.configured && h->netRxSpace() >= ncm::kNtbMax)
-      startXfer(kNetOutPhys, Layout::kNetOut, ncm::kNtbMax, dwc3::TRBCTL_NORMAL, false);
-    if (wedged_ || !in.configured) return;
+    NetRing &out = ringFor(kNetOutPhys), &in = ringFor(kNetInPhys);
+    const unsigned room = h->netRxSpace();
+    while (ep[kNetOutPhys].configured && out.count < Layout::kNetSlots &&
+           room >= (out.count + 1) * ncm::kNtbMax)
+      if (!queueNet(kNetOutPhys, ncm::kNtbMax, false)) break;
+    if (wedged_ || !ep[kNetInPhys].configured) return;
     const uint64_t now = h->nowUs();
-    // Back from a pause: the host could not poll, so the watch of the transfer in flight starts over.
+    // Pause the watchdog while the host cannot poll (sleep or suspend).
     if (now - netPumpUs >= kNetInPauseUs) netInArmedUs = now;
     netPumpUs = now;
-    if (in.busy) {
-      if (now - netInArmedUs < kNetInStuckUs) return;
-      // Stuck: ended as a bus reset ends it, and the next NTB is armed below, so the frame ring drains again.
+    if (in.count && now - netInArmedUs >= kNetInStuckUs) {
       ++stats.netInTimeouts;
-      // A host that never reads again would have a line every 2 s: the first 8, then one per 128 (about every 4 minutes).
       if (stats.netInTimeouts <= 8 || !(stats.netInTimeouts % 128))
-        h->note("net: the host has not completed the NTB IN armed %u s ago on a live link: ended so that TX goes on (%u so far)",
+        h->note("net: the host has not completed NTB IN for %u s on a live link: restarted TX (%u so far)",
                 unsigned((now - netInArmedUs) / 1000000), stats.netInTimeouts);
-      endXfer(kNetInPhys);
-      if (wedged_) return;   // END TRANSFER refused: the USB thread recovers the controller
+      endNetRing(kNetInPhys);
+      if (wedged_) return;
     }
-    uint8_t *const buffer = h->dma() + Layout::kNetIn;
+    while (in.count < Layout::kNetSlots && fillNetIn(in)) {}
+  }
+
+  bool fillNetIn(const NetRing &in)
+  {
+    uint8_t *const buffer = h->dma() + Layout::netBuffer(kNetInPhys, in.tail());
     ncm::NtbWriter w;
     w.begin(buffer, netStats.ntbInSize);
     uint32_t frames = 0, bytes = 0;
@@ -1423,30 +1578,30 @@ private:
       bytes += n;
     }
     const uint32_t total = w.finish(netSeq);
-    if (!total) return;
-    // A block ending on a packet boundary gets a zero-length packet, unless it is exactly the host's NTB input size (3.8).
-    const bool zlp = total % in.mps == 0 && total < netStats.ntbInSize;
-    if (!startXfer(kNetInPhys, Layout::kNetIn, total, dwc3::TRBCTL_NORMAL, zlp)) {
-      // Retry a completed rejection once with exactly the same bytes, before
-      // the next pass or session. A timeout leaves DMA ownership uncertain.
-      if (wedged_ || !startXfer(kNetInPhys, Layout::kNetIn, total, dwc3::TRBCTL_NORMAL, zlp)) {
+    if (!total) return false;
+    // A full-size NTB needs no ZLP. Shorter packet-aligned NTBs still do.
+    const bool zlp = total % ep[kNetInPhys].mps == 0 && total < netStats.ntbInSize;
+    const bool wasEmpty = in.count == 0;
+    if (!queueNet(kNetInPhys, total, zlp)) {
+      // Retry a completed START rejection once with exactly the same bytes.
+      if (wedged_ || !queueNet(kNetInPhys, total, zlp)) {
         netStats.txStartDrops += frames;
-        return;
+        return false;
       }
     }
+    if (wasEmpty) netInArmedUs = h->nowUs();
     ++netSeq;
     ++netStats.txNtbs;
     netStats.txFrames += frames;
     netStats.txBytes += bytes;
     netStats.zlps += zlp;
-    netInArmedUs = h->nowUs();   // the watch of this transfer starts here
+    return true;
   }
 
   // A bulk OUT completion may contain adjacent NTBs. Each block's offsets are relative to its own NTH16.
-  void netReceived(uint32_t got)
+  void netReceived(const uint8_t *b, uint32_t got)
   {
     if (!got) return;   // a zero-length packet after a block that ended on a packet boundary
-    const uint8_t *b = h->dma() + Layout::kNetOut;
     bool datagrams = false;
     do {
       ++netStats.rxNtbs;
@@ -1505,17 +1660,12 @@ private:
 
   void bulkComplete(unsigned phys)
   {
-    volatile uint32_t *t = trb(phys);
     EpState &e = ep[phys];
-    if (!e.busy || (t[3] & dwc3::TRB_HWO) || (e.zlp && (t[7] & dwc3::TRB_HWO))) { ++stats.stale; return; }
+    if (!e.busy) { ++stats.stale; return; }
+    const volatile uint32_t *t = acquireTrb(phys);
+    if ((t[3] & dwc3::TRB_HWO) || (e.zlp && (t[7] & dwc3::TRB_HWO))) { ++stats.stale; return; }
     e.busy = false;
-    if (phys >= kNetNotifyPhys) {   // the network function (notifications and the NTB IN need nothing more)
-      if (phys == kNetOutPhys) {
-        const uint32_t residual = dwc3::trbResidual(t[2]);
-        netReceived(residual <= e.posted ? e.posted - residual : 0);
-      }
-      return;
-    }
+    if (phys == kNetNotifyPhys) return;
     if (phys < 3) return;
     const unsigned port = (phys - 3) / 4;
     if (port >= portCount || phys == physOf(notifyEp(port), true)) return;
@@ -1527,7 +1677,11 @@ private:
     const uint32_t residual = dwc3::trbResidual(t[2]), got = residual <= e.posted ? e.posted - residual : 0;
     ++stats.outTransfers;
     stats.outBytes += got;
-    if (got) h->rxData(port, h->dma() + Layout::portOff(port) + Layout::kOutOff, got);
+    if (got) {
+      const uint32_t off = Layout::portOff(port) + Layout::kOutOff;
+      h->dmaAcquire(off, got);
+      h->rxData(port, h->dma() + off, got);
+    }
   }
 };
 

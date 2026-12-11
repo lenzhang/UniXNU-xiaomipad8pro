@@ -70,16 +70,16 @@ constexpr uint32_t depcfgType(unsigned t) { return (t & 3u) << 1; }
 constexpr uint32_t depcfgMps(unsigned m) { return (m & 0x7ffu) << 3; }
 constexpr uint32_t depcfgFifo(unsigned f) { return (f & 0x1fu) << 17; }
 constexpr uint32_t DEPCFG_ACTION_INIT = 0, DEPCFG_ACTION_MODIFY = 2u << 30;
-constexpr uint32_t DEPCFG_XFER_COMPLETE_EN = 1u << 8, DEPCFG_XFER_NOT_READY_EN = 1u << 10;
+constexpr uint32_t DEPCFG_XFER_COMPLETE_EN = 1u << 8, DEPCFG_XFER_IN_PROGRESS_EN = 1u << 9, DEPCFG_XFER_NOT_READY_EN = 1u << 10;
 constexpr uint32_t depcfgInterval(unsigned m1) { return (m1 & 0xffu) << 16; }
 constexpr uint32_t depcfgEpNumber(unsigned phys) { return (phys & 0x1fu) << 25; }
 enum : unsigned { EP_CONTROL = 0, EP_ISOC = 1, EP_BULK = 2, EP_INTERRUPT = 3 };
 
 // TRB (16 bytes: buffer low, buffer high, size/status, control)
-constexpr uint32_t TRB_HWO = 1u << 0, TRB_LST = 1u << 1, TRB_CHN = 1u << 2, TRB_ISP_IMI = 1u << 10, TRB_IOC = 1u << 11;
+constexpr uint32_t TRB_HWO = 1u << 0, TRB_LST = 1u << 1, TRB_CHN = 1u << 2, TRB_CSP = 1u << 3, TRB_ISP_IMI = 1u << 10, TRB_IOC = 1u << 11;
 constexpr uint32_t trbCtl(unsigned t) { return (t & 0x3fu) << 4; }
 enum : unsigned { TRBCTL_NORMAL = 1, TRBCTL_CONTROL_SETUP = 2, TRBCTL_CONTROL_STATUS2 = 3, TRBCTL_CONTROL_STATUS3 = 4,
-                  TRBCTL_CONTROL_DATA = 5 };
+                  TRBCTL_CONTROL_DATA = 5, TRBCTL_LINK = 8 };
 constexpr uint32_t trbResidual(uint32_t size) { return size & 0xffffffu; }
 constexpr uint32_t trbStatus(uint32_t size) { return size >> 28; }
 constexpr uint32_t TRBSTS_SETUP_PENDING = 2;
@@ -95,6 +95,7 @@ constexpr uint32_t epEventType(uint32_t e) { return (e >> 6) & 0xfu; }
 constexpr uint32_t epEventStatus(uint32_t e) { return (e >> 12) & 0xfu; }
 constexpr uint32_t epEventCommand(uint32_t e) { return (e >> 24) & 0xfu; }   // EPCMDCMPLT: the command type
 enum : uint32_t { EPT_XFER_COMPLETE = 1, EPT_XFER_IN_PROGRESS = 2, EPT_XFER_NOT_READY = 3, EPT_STREAM = 6, EPT_CMD_COMPLETE = 7 };
+constexpr uint32_t EP_EVENT_BUSERR = 1u << 0;   // XferComplete / XferInProgress status
 // XferNotReady on a control endpoint: status & 3 = 1 data stage, 2 status stage
 constexpr uint32_t EP0_NOTREADY_DATA = 1, EP0_NOTREADY_STATUS = 2;
 

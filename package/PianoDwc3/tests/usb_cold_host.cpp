@@ -455,6 +455,8 @@ struct TakeoverHal {
   uint32_t rd(uint32_t off) { return m.core(off); }
   void wr(uint32_t off, uint32_t v) { m.coreWrite(off, v); }
   void barrier() {}
+  void dmaPublish(uint32_t, uint32_t) {}
+  void dmaAcquire(uint32_t, uint32_t) {}
   void udelay(unsigned n) { m.us += n; }
   uint64_t nowUs() { return m.us; }
   uint8_t *dma() { return mem.data(); }

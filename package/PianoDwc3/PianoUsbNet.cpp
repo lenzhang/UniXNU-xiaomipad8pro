@@ -30,7 +30,9 @@
 using namespace pianousb;
 
 namespace {
-constexpr uint32_t kQueueBytes = 64 * 1024;   // each way: about 40 full frames
+// Reserve room for every posted OUT slot (including its frame length
+// prefixes) and keep several full IN slots worth of frames available.
+constexpr uint32_t kQueueBytes = ncm::kFrameQueueBytes;
 constexpr uint32_t kMinWireFrame = 60;        // shorter frames go out zero-padded, as a NIC sends them
 constexpr UInt32 kOutputPackets = 1024;      // pending mbufs in IONetworkingFamily
 

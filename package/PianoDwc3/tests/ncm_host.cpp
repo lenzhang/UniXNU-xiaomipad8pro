@@ -315,9 +315,9 @@ struct TxModel {
     }
   }
 
-  Frames drainNtb()
+  Frames drainNtb(unsigned capacity = kNtbMax)
   {
-    Bytes ntb(kNtbMax);
+    Bytes ntb(capacity);
     NtbWriter writer;
     writer.begin(ntb.data(), uint32_t(ntb.size()));
     while (const uint32_t length = ring.get(ntb.data() + writer.offset(), writer.room())) {
@@ -431,10 +431,12 @@ static void txRestartTests()
   for (unsigned n = 0; n < 50; ++n) tx.pending.push_back(numberedFrame(kMaxFrame, n));
   tx.output();
   CHECK(tx.stalled && tx.pending.size() == 7 && le32(tx.pending.front(), 0) == 43);
-  for (unsigned i = 0; i < 2; ++i) CHECK(tx.drainNtb().size() == 10);
+  // A host that negotiates 16 KiB crosses the restart threshold on the third completion.
+  constexpr unsigned negotiated = 16 * 1024;
+  for (unsigned i = 0; i < 2; ++i) CHECK(tx.drainNtb(negotiated).size() == 10);
   tx.service();
   CHECK(tx.stalled && tx.restarts == 0);
-  CHECK(tx.drainNtb().size() == 10 && tx.gate.needsService());
+  CHECK(tx.drainNtb(negotiated).size() == 10 && tx.gate.needsService());
   // A disconnect can race the already-pending restart, including a quick link-up before service runs.
   tx.disconnect();
   TxModel::Result blocked = tx.gate.offer(tx.ring, kMaxFrame, true, true,

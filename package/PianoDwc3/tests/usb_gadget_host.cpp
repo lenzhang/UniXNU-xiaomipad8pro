@@ -284,7 +284,7 @@ static void netScenario(FakeHal &h, G &g, unsigned P)
     CHECK(h.count(CMD_ENDTRANSFER, kNetOutPhys) == ends + 1 && lastIndex(CMD_ENDTRANSFER, kNetOutPhys) < lastIndex(CMD_CLEARSTALL, kNetOutPhys));
     CHECK(h.eps[kNetOutPhys].active);
   }
-  // From the host: an NTB of three frames; the OUT transfer is a whole NTB (16 KiB) and is queued again.
+  // From the host: an NTB of three frames; the OUT transfer is a whole NTB (64 KiB) and is queued again.
   CHECK(h.eps[kNetOutPhys].active && trbResidual(h.trb(kNetOutPhys)[2]) == ncm::kNtbMax);
   const std::vector<std::string> in = {bytes(98, 1), bytes(1514, 2), bytes(42, 3)};
   h.complete(kNetOutPhys, hostNtb(in, 0));
@@ -299,6 +299,10 @@ static void netScenario(FakeHal &h, G &g, unsigned P)
   h.netRoom = 1000;   // no room for a whole NTB: no transfer queued, then the frame that does not fit is dropped
   h.complete(kNetOutPhys, hostNtb({bytes(1200, 4)}, 1));
   step(g);
+  for (unsigned queued = 1; queued < Layout::kNetSlots && h.eps[kNetOutPhys].active; ++queued) {
+    h.complete(kNetOutPhys);
+    step(g);
+  }
   CHECK(!h.eps[kNetOutPhys].active && g.netStats.rxDrops == 1 && h.netRx.size() == 3);
   h.netRoom = 1u << 20;
   step(g);
@@ -485,7 +489,7 @@ static void scenario(unsigned P, bool net, bool quiet)
   CHECK(h.eps[1].active && trbResidual(h.trb(1)[2]) == total);
   h.trb(1)[2] = 0;
   h.trb(1)[3] &= ~TRB_HWO;
-  h.eps[1].active = false;
+  h.eps[1].active = h.eps[1].running = false;
   h.epEvent(0, EPT_XFER_NOT_READY, EP0_NOTREADY_STATUS);
   h.epEvent(1, EPT_XFER_COMPLETE);
   step(g);
@@ -881,7 +885,7 @@ static void wedgeScenarios(bool quiet)
     uint32_t *t = h.trb(1);
     t[2] = (TRBSTS_SETUP_PENDING << 28) | trbResidual(t[2]);
     t[3] &= ~TRB_HWO;
-    h.eps[1].active = false;
+    h.eps[1].active = h.eps[1].running = false;
     h.epEvent(1, EPT_XFER_COMPLETE);
     h.held = setupBytes(0x21, 0x22, 0, 0, 0);
     h.epEvent(0, EPT_XFER_NOT_READY, EP0_NOTREADY_STATUS);
@@ -1067,7 +1071,7 @@ static void busSuspend(unsigned state)
   }
   CHECK(h.cmds.size() == commands && g.ep0Active() && h.eps[1].active && !g.stats.ep0Timeouts);
   CHECK(h.eps[kNetInPhys].active && (h.trb(kNetInPhys, 1)[3] & TRB_HWO));
-  CHECK(!h.eps[kNetOutPhys].active && !h.eps[shellIn].active && !h.eps[hidIn].active);
+  CHECK(h.eps[kNetOutPhys].active && !h.eps[shellIn].active && !h.eps[hidIn].active);
   CHECK(h.netRx == std::vector<std::string>{bytes(64, 52)} && h.netTx.size() == 1);
   CHECK(h.linkEvents == links && g.configured() && g.netLinkUp());
 
@@ -1529,9 +1533,10 @@ static void stuckNtbIn()
     h.netTx.push_back(bytes(484, 60));   // a block ending on a packet boundary: a chained zero-length packet
     step(g);
     CHECK(h.eps[kNetInPhys].active && g.netStats.txNtbs == 1);
-    h.netTx.push_back(bytes(80, 61));   // the host stops reading bulk IN; frames keep coming
+    h.netTx.push_back(bytes(90, 59));   // a second NTB enters the stalled ring
     elapse(h, g, kStuck - 1);
     CHECK(h.eps[kNetInPhys].active && g.stats.netInTimeouts == 0 && h.count(CMD_ENDTRANSFER, kNetInPhys) == ends);
+    h.netTx.push_back(bytes(80, 61));   // first frame after the stalled ring is retired
     elapse(h, g, 1);
     CHECK(g.stats.netInTimeouts == 1 && h.count(CMD_ENDTRANSFER, kNetInPhys) == ends + 1 && !g.wedged());
     const FakeHal::Cmd *e = h.last(CMD_ENDTRANSFER, kNetInPhys);   // END TRANSFER with FORCERM, for the transfer's own resource
@@ -1548,12 +1553,12 @@ static void stuckNtbIn()
     step(g);
     CHECK(g.stats.stale == stale + 1 && h.eps[kNetInPhys].active);
     // The host reads again: the frames after the lost NTB, the sequence going on.
-    readIn(h, g, {bytes(80, 61)}, 1);
+    readIn(h, g, {bytes(80, 61)}, 2);
     h.netTx.push_back(bytes(70, 63));
     h.netTx.push_back(bytes(70, 64));
     step(g);
-    readIn(h, g, {bytes(70, 63), bytes(70, 64)}, 2);
-    CHECK(g.netStats.txNtbs == 3 && g.netStats.txFrames == 4 && g.netStats.txStartDrops == 0);   // the stuck NTB's frame is counted at its arm
+    readIn(h, g, {bytes(70, 63), bytes(70, 64)}, 3);
+    CHECK(g.netStats.txNtbs == 4 && g.netStats.txFrames == 5 && g.netStats.txStartDrops == 0);   // the stuck NTB's frame is counted at its arm
     CHECK(!g.wedged() && g.stats.cmdErrors == 0 && g.stats.cmdTimeouts == 0 && g.stats.startErrors == 0);
   }
   // (b) the watch begins at each arm: nothing to arm at the watchdog's fire, and the next NTB gets its own interval.

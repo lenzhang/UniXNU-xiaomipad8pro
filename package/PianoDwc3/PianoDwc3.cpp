@@ -124,7 +124,8 @@ namespace {
 struct Args {
   uint32_t level;     // piano-usb
   uint32_t phy;       // piano-usb-phy=1: rerun the M31 eUSB2 PHY init before the core reset
-  uint32_t smmu;      // piano-usb-smmu: 1 (default) stream 0x40 through a VA64 bypass bank, 0 leave the SMMU alone
+  uint32_t smmu;      // piano-usb-smmu: 2 identity bank, 1 bypass, 0 leave the SMMU alone
+  bool cachedDma;     // piano-usb-cached-dma=0 rolls back to the WC view
   uint32_t utmi;      // piano-usb-utmi: 1 (default) the UTMI clock as PIPE clock (high-speed-only operation)
   uint32_t delay;     // piano-usb-delay=<s> before the takeover
   uint32_t shell;     // piano-usb-shell=1: /dev/pianousb on port 1
@@ -167,6 +168,7 @@ void readArgs()
   gArgs.phy = bootArg("piano-usb-phy", 0);
   gArgs.smmu = bootArg("piano-usb-smmu",
       bootArg("piano-usb-handoff", 1) && bootArg("piano-usbhost-handoff", 6) == 6 ? 2 : 1);
+  gArgs.cachedDma = bootArg("piano-usb-cached-dma", gArgs.smmu == 2) != 0;
   gArgs.utmi = bootArg("piano-usb-utmi", 1);
   gArgs.delay = bootArg("piano-usb-delay", 0);
   gArgs.shell = bootArg("piano-usb-shell", 0);
@@ -255,6 +257,8 @@ IOBufferMemoryDescriptor *gDma;
 IOMemoryMap *gDmaMap;
 uint8_t *gDmaVa;
 uint64_t gDmaPa;
+uint32_t gDmaCacheLine;
+bool gDmaCached;
 IOLock *gLock;
 
 // The role rule at the lowest level (UsbCold.h; C6, docs/forensics-2026-11-11.md section 7.6): GCTL.PRTCAPDIR as this driver last
@@ -1198,6 +1202,23 @@ void shellThread(void *, wait_result_t)
        kq == 0 ? ", poll and kqueue" : " only (cdevsw_setkqueueok refused)");
 }
 
+struct DmaCacheOps {
+  void cacheLine(CacheOp op, uintptr_t at)
+  {
+    if (op == CacheOp::clean) __asm__ volatile("dc cvac, %0" :: "r"(at) : "memory");
+    else __asm__ volatile("dc civac, %0" :: "r"(at) : "memory");
+  }
+  void cacheBarrier() { __asm__ volatile("dsb ish" ::: "memory"); }
+  void uncachedBarrier() { dsb(); }
+};
+
+uint32_t dmaCacheLine()
+{
+  uint64_t ctr;
+  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  return 4u << ((ctr >> 16) & 15);
+}
+
 // ------------------------------------------------------------------------------------------------------- the gadget's Hal
 struct KernelHal {
   uint32_t rd(uint32_t off) { return coreRd(off); }
@@ -1211,15 +1232,29 @@ struct KernelHal {
   uint64_t nowUs() { return nowNs() / 1000; }
   uint8_t *dma() { return gDmaVa; }
   uint64_t dmaPhys() { return gDmaPa; }
+  void dmaPublish(uint32_t off, uint32_t len)
+  {
+    DmaCacheOps ops;
+    syncDma(ops, CacheOp::clean, uintptr_t(gDmaVa) + off, len, gDmaCacheLine, gDmaCached);
+  }
+  void dmaAcquire(uint32_t off, uint32_t len)
+  {
+    DmaCacheOps ops;
+    syncDma(ops, CacheOp::cleanInvalidate, uintptr_t(gDmaVa) + off, len, gDmaCacheLine, gDmaCached);
+  }
   unsigned txFill(unsigned port, uint8_t *dst, unsigned cap)
   {
-    uint8_t tmp[512];
     unsigned total = 0;
     IOLockLock(gLock);
-    while (total < cap && gTx[port].used()) {
-      const uint32_t n = gTx[port].get(tmp, cap - total < sizeof tmp ? cap - total : uint32_t(sizeof tmp));
-      for (uint32_t i = 0; i < n; ++i) dst[total + i] = tmp[i];
-      total += n;
+    if (gDmaCached) {
+      total = gTx[port].get(dst, cap);
+    } else {
+      uint8_t tmp[512];
+      while (total < cap && gTx[port].used()) {
+        const uint32_t n = gTx[port].get(tmp, cap - total < sizeof tmp ? cap - total : uint32_t(sizeof tmp));
+        for (uint32_t i = 0; i < n; ++i) dst[total + i] = tmp[i];
+        total += n;
+      }
     }
     IOLockUnlock(gLock);
     if (port == 1 && total) {
@@ -1238,25 +1273,33 @@ struct KernelHal {
   }
   void rxData(unsigned port, const uint8_t *src, unsigned len)
   {
-    for (unsigned at = 0; at < len;) {
-      uint8_t tmp[512];
-      const unsigned n = len - at < sizeof tmp ? len - at : unsigned(sizeof tmp);
-      for (unsigned i = 0; i < n; ++i) tmp[i] = src[at + i];   // out of the DMA buffer first
-      at += n;
-      if (port == kPortConsole) { consoleInput(tmp, n); continue; }
-      IOLockLock(gLock);
-      if (port == kPortInput && (gLines[port] & 1)) {   // commands for the HID thread; never logged
-        gRx2.put(tmp, n);
-        IOLockWakeup(gLock, &gRx2, false);
-      } else if (port == kPortPipe && gUserOpen && (gLines[port] & 1)) {
-        gRx1.put(tmp, n);
+    if (gDmaCached) {
+      deliverRx(port, src, len);
+    } else {
+      for (unsigned at = 0; at < len;) {
+        uint8_t tmp[512];
+        const unsigned n = len - at < sizeof tmp ? len - at : unsigned(sizeof tmp);
+        for (unsigned i = 0; i < n; ++i) tmp[i] = src[at + i];
+        at += n;
+        deliverRx(port, tmp, n);
       }
-      IOLockUnlock(gLock);
     }
     if (port == kPortPipe) {
       wakeup(&gRx1);
       selwakeup(&gSelRead);
     }
+  }
+  void deliverRx(unsigned port, const uint8_t *src, unsigned len)
+  {
+    if (port == kPortConsole) { consoleInput(src, len); return; }
+    IOLockLock(gLock);
+    if (port == kPortInput && (gLines[port] & 1)) {
+      gRx2.put(src, len);
+      IOLockWakeup(gLock, &gRx2, false);
+    } else if (port == kPortPipe && gUserOpen && (gLines[port] & 1)) {
+      gRx1.put(src, len);
+    }
+    IOLockUnlock(gLock);
   }
   void lineState(unsigned port, uint16_t state)
   {
@@ -1672,23 +1715,52 @@ bool sessionValid()
 bool dmaAlloc()
 {
   if (gDmaVa) return true;
-  gDma = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous) |
-                                                     IOOptionBits(kIOMemoryMapperNone), Layout::kBytes, 0x1000);
-  if (!gDma) return false;
+  auto *dma = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+      IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous) |
+      IOOptionBits(kIOMemoryMapperNone), Layout::kBytes, 0x1000);
+  if (!dma) return false;
   IOByteCount contiguous = 0;
-  gDmaPa = gDma->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
-  uint8_t *cached = static_cast<uint8_t *>(gDma->getBytesNoCopy());
-  if (!gDmaPa || (gDmaPa & 0xfff) || contiguous < Layout::kBytes || !cached) return false;
-  if (gArgs.smmu == 2 && (!identityVerify() || !pianousbhost::identityRange(gDmaPa, Layout::kBytes))) return false;
-  bzero(cached, Layout::kBytes);
-  // The core reaches this memory without cache coherence (SMMU bypass): the CPU uses a second, non-cacheable mapping only,
-  // after the cacheable one is cleaned and dropped from the caches.
-  for (uint32_t off = 0; off < Layout::kBytes; off += 64) __asm__ volatile("dc civac, %0" ::"r"(cached + off) : "memory");
-  dsb();
-  gDmaMap = gDma->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
-  gDmaVa = gDmaMap ? reinterpret_cast<uint8_t *>(gDmaMap->getVirtualAddress()) : nullptr;
-  note("DMA region %#llx (+%#x), non-cacheable CPU mapping %p", gDmaPa, Layout::kBytes, gDmaVa);
-  return gDmaVa != nullptr;
+  const uint64_t pa = dma->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
+  auto *initial = static_cast<uint8_t *>(dma->getBytesNoCopy());
+  if (!pa || (pa & 0xfff) || contiguous < Layout::kBytes || !initial ||
+      (gArgs.smmu == 2 && (!identityVerify() || !pianousbhost::identityRange(pa, Layout::kBytes)))) {
+    dma->release();
+    return false;
+  }
+
+  const uint32_t line = dmaCacheLine();
+  bool cached = useCachedDma(gArgs.smmu, gArgs.cachedDma, line);
+  IOMemoryMap *map = cached ? dma->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapDefaultCache) : nullptr;
+  if (map && (!map->getVirtualAddress() || (map->getVirtualAddress() & (kDmaIsolation - 1)))) {
+    map->release();
+    map = nullptr;
+  }
+  DmaCacheOps ops;
+  if (map) {
+    const uintptr_t va = map->getVirtualAddress();
+    bzero(reinterpret_cast<void *>(va), Layout::kBytes);
+    syncDma(ops, CacheOp::clean, va, Layout::kBytes, line, true);
+  } else {
+    cached = false;
+    // Drop the original cacheable alias before the WC mapping takes over.
+    bzero(initial, Layout::kBytes);
+    syncDma(ops, CacheOp::cleanInvalidate, uintptr_t(initial), Layout::kBytes, line, true);
+    map = dma->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+  }
+  if (!map || !map->getVirtualAddress()) {
+    if (map) map->release();
+    dma->release();
+    return false;
+  }
+  gDma = dma;   // the arena stays pinned across resets, sleep and host loans
+  gDmaMap = map;
+  gDmaPa = pa;
+  gDmaVa = reinterpret_cast<uint8_t *>(map->getVirtualAddress());
+  gDmaCacheLine = line;
+  gDmaCached = cached;
+  note("DMA region %#llx (+%#x), %s CPU mapping %p (cache line %u bytes)", pa, Layout::kBytes,
+       cached ? "cacheable" : "write-combine", gDmaVa, line);
+  return true;
 }
 
 // ------------------------------------------------------------------------------------ the cold start's kernel side (UsbCold.h)

@@ -20,7 +20,7 @@ struct FakeHal {
   const uint64_t base = 0x8c1230000ull;
   struct Cmd { unsigned phys; uint32_t command, p0, p1, p2; uint32_t word; };   // word: DEPCMD as written (command, flags, parameter)
   std::vector<Cmd> cmds;
-  struct EpModel { bool active, stalled; uint64_t trb; };
+  struct EpModel { bool active, stalled, running; uint64_t trb; };
   EpModel eps[32] = {};
   uint32_t evWrite = 0;
   std::string tx[kPorts], rx[kPorts];
@@ -91,14 +91,19 @@ struct FakeHal {
         result |= 1 << 12;
         break;
       }
-      assert(!eps[phys].active);
-      eps[phys].active = true;
+      assert(!eps[phys].running);
+      eps[phys].active = eps[phys].running = true;
       eps[phys].trb = uint64_t(c.p0) << 32 | c.p1;
       result = (result & 0xff80ffffu) | (phys + 1) << 16;
       break;
+    case CMD_UPDATETRANSFER:
+      assert(eps[phys].running && (phys == kNetInPhys || phys == kNetOutPhys));
+      assert(!(v & (DEPCMD_CMDACT | DEPCMD_CMDIOC)) && depcmdResource(v) == phys + 1);
+      eps[phys].active = trb(phys)[3] & TRB_HWO;
+      break;
     case CMD_ENDTRANSFER:
       if (phys == rejectEndPhys || (endBeforeHalt && !(regs[DCTL] & DCTL_RUN_STOP))) result |= 1 << 12;
-      else eps[phys].active = false;
+      else eps[phys].active = eps[phys].running = false;
       break;
     case CMD_SETSTALL:
       eps[phys].stalled = true;
@@ -140,6 +145,8 @@ struct FakeHal {
   }
   uint64_t now = 0;
   void barrier() {}
+  void dmaPublish(uint32_t, uint32_t) {}
+  void dmaAcquire(uint32_t, uint32_t) {}
   void udelay(unsigned us) { now += us; }
   uint64_t nowUs() { return now; }
   uint8_t *dma() { return mem.data(); }
@@ -221,15 +228,26 @@ struct FakeHal {
     }
     const bool chained = t[3] & TRB_CHN;
     if (zlp) *zlp = chained;
+    uint32_t *terminal = chained ? trb(phys, 1) : t;
     if (chained) {
-      uint32_t *z = trb(phys, 1);
-      assert((z[3] & TRB_HWO) && (z[3] & TRB_LST) && trbResidual(z[2]) == 0);
-      z[3] &= ~TRB_HWO;
+      assert((terminal[3] & TRB_HWO) && trbResidual(terminal[2]) == 0);
+      terminal[3] &= ~TRB_HWO;
     }
+    assert(terminal[3] & TRB_IOC);
     t[2] = (phys & 1) ? 0 : uint32_t(len - out.size());
     t[3] &= ~TRB_HWO;
-    eps[phys].active = false;
-    epEvent(phys, EPT_XFER_COMPLETE);
+    if (terminal[3] & TRB_LST) {
+      eps[phys].active = eps[phys].running = false;
+      epEvent(phys, EPT_XFER_COMPLETE);
+    } else {
+      assert(phys == kNetInPhys || phys == kNetOutPhys);
+      if (phys == kNetOutPhys) assert(t[3] & TRB_CSP);
+      const uint32_t *link = terminal + 4;
+      assert(link[3] == (TRB_HWO | trbCtl(TRBCTL_LINK)) && !link[2]);
+      eps[phys].trb = uint64_t(link[1]) << 32 | link[0];
+      eps[phys].active = trb(phys)[3] & TRB_HWO;
+      epEvent(phys, EPT_XFER_IN_PROGRESS);
+    }
     return data;
   }
   unsigned count(uint32_t command, unsigned phys) const
