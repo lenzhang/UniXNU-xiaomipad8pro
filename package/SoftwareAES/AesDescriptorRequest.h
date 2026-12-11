@@ -22,7 +22,8 @@ inline IOReturn validateDescriptorRanges(IOMemoryDescriptor *input, IOMemoryDesc
 inline unsigned char *mappedBytes(IOMemoryMap *map, uint64_t bytes)
 {
   if (!map || map->getLength() < bytes) return nullptr;
-  return reinterpret_cast<unsigned char *>(map->getVirtualAddress());
+  const auto address = map->getVirtualAddress();
+  return address ? reinterpret_cast<unsigned char *>(address) : nullptr;
 }
 
 template <class Cipher>
