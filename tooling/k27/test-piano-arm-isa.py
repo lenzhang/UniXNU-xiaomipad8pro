@@ -270,7 +270,7 @@ def check_equivalence(banks):
         raise ValueError('need eight unique MPIDRs')
     topology = Counter()
     for cpu, bank in banks.items():
-        # SM8750 joins MIDR's Oryon part with MPIDR Aff2 (cluster) and Aff1 (core).
+        # SM8750 joins the MIDR cluster variant with MPIDR Aff2 (cluster) and Aff1 (core).
         midr = bank['midr'] & 0xff0ffff0  # compare the cluster variant separately and allow later revisions
         cluster = (bank['mpidr'] >> 16) & 0xff
         core = (bank['mpidr'] >> 8) & 0xff
@@ -299,8 +299,15 @@ def report_fixture(banks, binary):
                     raise
             else:
                 raise ValueError(f'cpu{cpu}: accepted single-bit {name} mutation')
+    # Independently check that resetting gARM_* exposes a flag-only difference.
+    # I8MM has no dedicated bit in this commpage ABI.
+    synthetic = ['300000', '0', '10000000000000', '0', '0', '0', '0', '0', '0']
+    without_i8mm = synthetic[:2] + ['0'] + synthetic[3:]
+    decoded = subprocess.run([binary, *synthetic, *without_i8mm], capture_output=True, text=True)
+    if decoded.returncode != 1 or decoded.stderr.strip() != 'c0 and c1 differ on FEAT_I8MM':
+        raise ValueError(f'decoder did not reject an I8MM-only difference: {decoded.stderr.strip()}')
     print(f'piano-arm-isa: eight MPIDRs, 6+2 topology, {len(RAW)} equal raw registers, '
-          f'{2 * len(MUTATIONS)} rejected single-bit mutations', flush=True)
+          f'{2 * len(MUTATIONS)} rejected raw mutations and one decoded flag mutation', flush=True)
 
 
 def main():
