@@ -720,7 +720,18 @@ int main(int argc, char **argv)
             if (getenv("PIANO_METAL_DIRECT") || getenv("PIANO_METAL_DIRECT_COMPUTE")) {
                 require_slot_refusal([] { return Engine(Backend::iokit); });
                 require_slot_refusal([&] { return Engine(connection_port, aperture); });
-                require_slot_refusal([&] { return Engine(SharedTransport{}, aperture); });
+                const SharedTransport callbacks{
+                    .call = +[](void*, unsigned, const void*, size_t, void*, size_t*) -> kern_return_t {
+                        return kIOReturnUnsupported;
+                    },
+                    .map_cpu = +[](void*, unsigned, bool, uintptr_t*, size_t*) -> kern_return_t {
+                        return kIOReturnUnsupported;
+                    },
+                    .unmap_cpu = +[](void*, unsigned, uintptr_t) -> kern_return_t {
+                        return kIOReturnUnsupported;
+                    },
+                };
+                require_slot_refusal([&] { return Engine(callbacks, aperture); });
             }
             free_memory(device, replay, nullptr);
             vk_proc<PFN_vkDestroyDevice>(get, instance, "vkDestroyDevice")(device, nullptr);

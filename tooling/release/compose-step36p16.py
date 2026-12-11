@@ -127,9 +127,9 @@ def main():
     assert digest(prior_live / 'userland-update.tar') == pins['archive_sha256']
     assert digest(prior_live / 'staging/SHA256SUMS') == pins['stage_sums_sha256']
 
-    release = types.ModuleType('release')
-    release.sha = sha
-    sys.modules['release'] = release
+    release_helpers = types.ModuleType('release')
+    release_helpers.sha = sha
+    sys.modules['release'] = release_helpers
     replace = runpy.run_path(str(REPO / 'tooling/w49-ultimate-r5u9d/esp_payloads.py'))['replace_esp_payloads']
     del sys.modules['release']
     new_kernels = rebuilt_kernel_pins(out, release) if args.step == 17 else {}
