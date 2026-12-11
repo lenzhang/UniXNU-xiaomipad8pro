@@ -15,6 +15,7 @@
 #include <iostream>
 #include <map>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 namespace sysmem = piano::a830::sysmem;
@@ -246,7 +247,9 @@ private:
             const auto stride = flag_stride(*meta, cpp);
             require(reg64(first) == meta->range.iova + stride * layer, "UBWC flags address mismatch");
             const uint32_t encoded = reg(first + 2);
-            require((encoded & 0x7f) * 64 == meta->row_pitch &&
+            const uint32_t pitch_mask = id == depth_id && first != REG_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE
+                ? 0x7f : 0x7ff;
+            require((encoded & pitch_mask) * 64 == meta->row_pitch &&
                     (encoded >> 11) * 512 == stride, "UBWC pitch mismatch");
         } else {
             require(reg64(first) == 0 && !reg(first + 2), "stale UBWC state");
@@ -566,8 +569,7 @@ Fixture scanout()
     return fixture;
 }
 
-// The color/depth and flag views come from the merged texture layout code.
-// No staging copies or separate texture allocation conventions are needed.
+// The color/depth and flag views share one allocation from the texture layout.
 Attachment image_attachment(const Pass& pass, piano::a830::tiler::Format format, tex::Format layout_format,
                             tex::LayoutMode mode, uint64_t iova, std::optional<sysmem::FlagSurface>& flags,
                             Pixel clear)
@@ -726,7 +728,8 @@ void bounds()
     fail([](Pass&, auto& r) { r.color_flags[0] = *r.color_flags[3]; }, E::InvalidSurface, "flags on linear MRT");
     fail([](Pass&, auto& r) { r.color_flags[3]->row_pitch = 65; }, E::InvalidSurface, "flag pitch units");
     fail([](Pass&, auto& r) { r.color_flags[3]->row_pitch = 0; }, E::InvalidSurface, "short flag row");
-    fail([](Pass&, auto& r) { r.color_flags[3]->row_pitch = 8192; }, E::InvalidSurface, "flag pitch field");
+    fail([](Pass&, auto& r) { r.color_flags[3]->row_pitch = 131072; }, E::InvalidSurface, "color flag pitch field");
+    fail([](Pass&, auto& r) { r.depth_flags->row_pitch = 8192; }, E::InvalidSurface, "depth flag pitch field");
     fail([](Pass&, auto& r) { r.color_flags[3]->range.iova += 64; }, E::InvalidSurface, "flag base alignment");
     fail([](Pass&, auto& r) { r.color_flags[3]->range.iova = va_limit; }, E::InvalidSurface, "flag base above VA");
     fail([](Pass&, auto& r) { r.color_flags[3]->range.bytes = 4096; }, E::InvalidSurface, "missing later flag layers");
@@ -767,7 +770,9 @@ void bounds()
 
     input = scanout();
     input.pass.render_area = Rect{input.pass.width, 0, 0, input.pass.height};
-    accepted(input, "empty clear is a no-op");
+    const auto empty = sysmem::build(input.pass, input.resources);
+    check(empty.error == E::None && empty.words.empty(), "empty clear is a no-op");
+    (void)decode(empty.words, true);
     input = scanout();
     input.pass.colors[0]->load = LoadAction::Load;
     input.pass.height = 11;
@@ -784,6 +789,26 @@ void bounds()
     second.layer_stride = 0x10000;
     input.pass.colors[0]->backing.range.bytes = 0x30000;
     simulate(input);
+
+    input = good;
+    input.resources.draw_ib = {};
+    input.pass.colors[0]->load = LoadAction::Load;
+    input.pass.colors[0]->backing.range.iova = input.pass.colors[3]->backing.range.iova;
+    accepted(input, "idle attachment in a clear-only pass");
+
+    input = scanout();
+    input.pass.width = 1;
+    input.pass.height = 1;
+    input.pass.layers = 2048;
+    input.pass.colors[0]->backing = {{data_base, 256 * 2048}, 64, 256};
+    simulate(input);
+
+    input = scanout();
+    input.pass.width = max_extent;
+    input.pass.height = 1;
+    input.pass.render_area = Rect{max_extent - 1, 0, 1, 1};
+    input.pass.colors[0]->backing = {{data_base, 4 * max_extent * 4}, 4 * max_extent};
+    simulate(input);
 }
 
 void scanout_draw()
@@ -797,6 +822,22 @@ void scanout_draw()
     model.run(stream.words, true);
     check(model.pixel(0, 0, 0)[0] == 0x80506070, "draw writes BGRA bytes at the framebuffer origin");
     check(model.pixel(0, 1, 0)[0] == 0xff112233, "draw preserves the neighboring BGRA clear");
+}
+
+void all_mrts()
+{
+    using F = piano::a830::tiler::Format;
+    auto input = layered();
+    auto& [pass, resources] = input;
+    for (uint32_t id : {1, 2, 4, 5, 6}) {
+        const auto iova = data_base + (id + 8) * 0x100000;
+        pass.colors[id] = image_attachment(pass, F::RGBA32Float, tex::Format::rgba32_float, tex::LayoutMode::tiled,
+            iova, resources.color_flags[id], {0x3e800000, 0x3f000000, 0x3f400000, 0x3f800000});
+    }
+    // Import a color flag pitch using the high bits available to MRTs.
+    auto& meta = *resources.color_flags[3];
+    meta = {{data_base + 0x2000000, 131072 * pass.layers}, 8192, 131072};
+    simulate(input);
 }
 
 size_t reg_word(std::span<const AdrenoPM4Packet> packets, uint32_t reg)
@@ -900,6 +941,7 @@ int main()
         simulate(layered());
         simulate(layered(2, false));
         simulate(layered(4));
+        all_mrts();
         routes();
         bounds();
         mutate_stream();

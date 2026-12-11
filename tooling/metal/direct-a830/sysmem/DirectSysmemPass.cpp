@@ -187,7 +187,7 @@ std::optional<Access> surface_access(const Surface& surface, const Pass& pass,
                         surface.tiled ? page : 64, ((uint64_t{1} << stride_bits) - 1) * 64);
 }
 
-std::optional<Access> flag_access(const FlagSurface& flags, const Pass& pass, uint32_t cpp)
+std::optional<Access> flag_access(const FlagSurface& flags, const Pass& pass, uint32_t cpp, bool depth)
 {
     // FDL UBWC geometry for the supported color/depth formats. Metadata
     // pitch is in bytes and one flag covers a block of samples in the image.
@@ -195,13 +195,16 @@ std::optional<Access> flag_access(const FlagSurface& flags, const Pass& pass, ui
         return {};
     const uint32_t block_w = cpp <= 4 ? 16 : std::max(4u, 64 / cpp);
     const uint32_t block_h = cpp == 32 ? 2 : 4;
-    if (flags.row_pitch % 64 || flags.row_pitch / 64 >= (1u << 7) ||
+    const uint32_t pitch_bits = depth ? 7 : 11;
+    const uint32_t stride_bits = depth ? 17 : 18;
+    if (flags.row_pitch % 64 || flags.row_pitch / 64 >= (1u << pitch_bits) ||
         flags.row_pitch < div_up(pass.width, block_w))
         return {};
     const uint64_t bytes = align_up(flags.row_pitch * align_up(div_up(pass.height, block_h), 16), page);
     const uint64_t stride = pass.layers == 1 && !flags.layer_stride ? bytes : flags.layer_stride;
     // FDL supplies flag layer size / 4 to the RB array pitch (shift 7).
-    return layer_access(flags.range, bytes, stride, pass.layers, page, ((uint64_t{1} << 17) - 1) * 512);
+    return layer_access(flags.range, bytes, stride, pass.layers, page,
+                        ((uint64_t{1} << stride_bits) - 1) * 512);
 }
 
 using Flags = std::array<std::optional<Access>, depth_id + 1>;
@@ -218,10 +221,13 @@ BuildError validate_surfaces(const Pass& pass, const Resources& resources, Flags
         if (!att)
             continue;
         const uint32_t cpp = format_info(att->format).cpp;
-        const auto data = surface_access(att->backing, pass, id, cpp, att->load == LoadAction::Clear);
+        const bool clears = att->load == LoadAction::Clear;
+        const bool accessed = clears || resources.draw_ib.bytes;
+        const auto data = surface_access(att->backing, pass, id, cpp, clears);
         if (!data)
             return BuildError::InvalidSurface;
-        accesses[count++] = *data;
+        if (accessed)
+            accesses[count++] = *data;
         if (id == stencil_id)
             continue;
 
@@ -230,14 +236,15 @@ BuildError validate_surfaces(const Pass& pass, const Resources& resources, Flags
             continue;
         if (!att->backing.tiled)
             return BuildError::InvalidSurface;
-        flags[id] = flag_access(*meta, pass, cpp * pass.samples);
+        flags[id] = flag_access(*meta, pass, cpp * pass.samples, id == depth_id);
         if (!flags[id])
             return BuildError::InvalidSurface;
-        accesses[count++] = *flags[id];
+        if (accessed)
+            accesses[count++] = *flags[id];
     }
 
-    // All bound render surfaces can be written by draws, even with
-    // StoreAction::DontCare. The draw IB is the only read-only interval.
+    // Draws can write every bound surface, even with StoreAction::DontCare.
+    // With no draw IB, only load-op clears access the bound surfaces.
     for (size_t i = 0; i < count; ++i)
         for (size_t j = 0; j < i; ++j)
             if (overlaps(accesses[i], accesses[j]))
@@ -469,8 +476,8 @@ CommandStream build(const Pass& pass, const Resources& resources)
     if (!rect.width || !rect.height)
         return {resources.draw_ib.bytes ? BuildError::UnsupportedEmptyDraw : BuildError::None, {}};
 
-    // A resolve from a SYSMEM MSAA image is a separate blit pipeline, not a
-    // GMEM store event. Let the caller choose a GMEM plan or a separate blit.
+    // A resolve from a SYSMEM MSAA image needs a separate blit pipeline.
+    // Let the caller choose a GMEM plan or a separate blit.
     if (pass.multisampled_render_to_single_sampled)
         return {BuildError::UnsupportedResolve, {}};
     for (uint32_t id = 0; id <= stencil_id; ++id)
