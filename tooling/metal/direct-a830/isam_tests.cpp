@@ -121,15 +121,18 @@ void check_air(std::span<const uint8_t> air, const Fixture& fixture,
         throw std::runtime_error(result.error ? result.error : error);
 
     const auto& shader = result.cached.code;
+    REQUIRE(shader.isam_bindings == fixture.read_slots);
+    REQUIRE(shader.subgroup_size == 64);
+    REQUIRE(!(shader.isam_bindings & shader.writes));
+    REQUIRE(!result.global.code.isam_bindings);
+    if (std::getenv("PIANO_TEST_NO_DISASSEMBLY"))
+        return;
     const auto cached = inspect(shader);
     const auto global = inspect(result.global.code);
     std::cout << fixture.entry << " read_slots=0x" << std::hex << shader.isam_bindings << std::dec
               << " isam.v=" << cached.isam << " ldib=" << cached.ldib
               << " ldg=" << cached.ldg << " stg=" << cached.stg << " atomic.g=" << cached.global_atom
               << " global_variant_ldg=" << global.ldg << '\n';
-    REQUIRE(shader.isam_bindings == fixture.read_slots);
-    REQUIRE(shader.subgroup_size == 64);
-    REQUIRE(!(shader.isam_bindings & shader.writes));
     REQUIRE((cached.stg || cached.global_atom) && (global.stg || global.global_atom));
     REQUIRE(!global.isam && !global.ldib);
     if (fixture.read_slots) {
@@ -292,9 +295,12 @@ int main(int argc, char** argv)
         if (piano_direct_compile(PIANO_GPU_CHIP_ID, 0, spirv.data(), spirv.size(),
                                  "main", &logical.code, &error))
             throw std::runtime_error(error);
-        const auto op = inspect(logical.code);
         REQUIRE(logical.code.isam_bindings == 3 && logical.code.writes == 4);
-        REQUIRE(op.isam == 2 && op.stg == 1 && !op.ldg && !op.ldib);
+        const bool inspect_opcodes = !std::getenv("PIANO_TEST_NO_DISASSEMBLY");
+        if (inspect_opcodes) {
+            const auto op = inspect(logical.code);
+            REQUIRE(op.isam == 2 && op.stg == 1 && !op.ldg && !op.ldib);
+        }
         check_pm4(logical.code);
         check_batch(spirv);
         check_large_fallback(spirv);
@@ -304,10 +310,12 @@ int main(int argc, char** argv)
             if (piano_direct_compile(PIANO_GPU_CHIP_ID, 0, words.data(), words.size(),
                                      "main", &dynamic.code, &error))
                 throw std::runtime_error(error);
-            const auto ops = inspect(dynamic.code);
             REQUIRE(dynamic.code.bindings == 7 && dynamic.code.writes == 4 && !dynamic.code.isam_bindings);
-            REQUIRE(ops.ldg == 1 && ops.stg == 1 && !ops.isam && !ops.ldib);
-            std::cout << "dynamic scalar SSBO selection uses one global load and one global store\n";
+            if (inspect_opcodes) {
+                const auto ops = inspect(dynamic.code);
+                REQUIRE(ops.ldg == 1 && ops.stg == 1 && !ops.isam && !ops.ldib);
+                std::cout << "dynamic scalar SSBO selection uses one global load and one global store\n";
+            }
         }
 
         const auto vector_air = load(argv[2]);

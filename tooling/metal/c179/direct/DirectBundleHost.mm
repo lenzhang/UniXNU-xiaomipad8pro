@@ -458,7 +458,7 @@ void enqueueCase(id<MTLDevice> device)
     puts("Explicit queue order survived reverse commits");
 }
 
-void computeFixture(id<MTLDevice> device, id<MTLLibrary> shaders, NSString* entry)
+void computeFixture(id<MTLDevice> device, id<MTLLibrary> shaders, NSString* entry, NSUInteger threads)
 {
     NSError* error = nil;
     auto pipeline = [device newComputePipelineStateWithFunction:[shaders newFunctionWithName:entry] error:&error];
@@ -468,7 +468,7 @@ void computeFixture(id<MTLDevice> device, id<MTLLibrary> shaders, NSString* entr
     auto encoder = [command computeCommandEncoder];
     [encoder setComputePipelineState:pipeline];
     [encoder setBuffer:buffer offset:0 atIndex:0];
-    [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(4,1,1)];
+    [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
     [encoder endEncoding];
     finish(command);
     require(readStats().dispatches == 1, "compute fixture did not retire one dispatch");
@@ -481,7 +481,7 @@ void sourceCase(id<MTLDevice> device)
         "kernel void testSource(device uint* out [[buffer(0)]], uint i [[thread_position_in_grid]]) { out[i] = i; }"
         options:nil error:&error];
     require(shaders != nil, error.localizedDescription.UTF8String ?: "compile Metal source");
-    computeFixture(device, shaders, @"testSource");
+    computeFixture(device, shaders, @"testSource", 4);
     puts("Metal source compiled to AIR and retired through Direct compute");
 }
 } // namespace
@@ -528,7 +528,7 @@ int main(int argc, char** argv)
             } else if (scenario == "source") {
                 sourceCase(device);
             } else if (scenario == "generic-private") {
-                computeFixture(device, library(device, argv[4]), @"generic_private");
+                computeFixture(device, library(device, argv[4]), @"generic_private", 1);
                 puts("AIR address space 8 private-pointer dispatch retired through Direct compute");
             } else if (scenario == "enqueue") {
                 enqueueCase(device);

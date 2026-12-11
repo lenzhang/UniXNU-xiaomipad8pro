@@ -64,6 +64,11 @@ if [ "$#" = 5 ]; then
     "${host_env[@]}" PIANO_METAL_DIRECT_COMPUTE="$direct" PIANO_METAL_DIRECT_RT=0 \
       "$host" "$bundle_icd" "$executable" "$out/cache-cycles-$direct" "$out/cycles.metallib" --cycles-constants
   done
+  if [ -f "$(dirname "$library")/generic_private.metallib" ]; then
+    mkdir -p "$out/cache-generic"
+    "${host_env[@]}" PIANO_METAL_DIRECT_COMPUTE=0 PIANO_METAL_DIRECT_RT=0 +      "$host" "$bundle_icd" "$executable" "$out/cache-generic" \
+      "$(dirname "$library")/generic_private.metallib" --generic-private
+  fi
 fi
 run_disabled default
 run_disabled compute-off PIANO_METAL_DIRECT_COMPUTE=0
