@@ -1,0 +1,344 @@
+// SPDX-License-Identifier: MIT
+#include "DirectTextureDescriptors.hpp"
+#include "../pm4.hpp"
+
+#include "fd6_hw.h"
+#include "fdl/freedreno_layout.h"
+#include "a8xx_descriptors.xml.h"
+
+#include <algorithm>
+#include <array>
+#include <iostream>
+#include <stdexcept>
+#include <string_view>
+
+using namespace piano::a830;
+using namespace piano::a830::tex;
+
+namespace {
+
+constexpr uint64_t iova = 0x1234004000;
+unsigned checks = 0;
+
+void check(bool condition, std::string_view message)
+{
+    ++checks;
+    if (!condition)
+        throw std::runtime_error(std::string(message));
+}
+
+template <typename Function>
+void rejects(Function&& function)
+{
+    try {
+        function();
+    } catch (const std::invalid_argument&) {
+        ++checks;
+        return;
+    }
+    throw std::runtime_error("invalid descriptor input was accepted");
+}
+
+void check_words(std::span<const uint32_t> actual, std::span<const uint32_t> expected,
+                 std::string_view name)
+{
+    check(actual.size() == expected.size(), name);
+    for (size_t i = 0; i < expected.size(); ++i) {
+        if (actual[i] != expected[i]) {
+            std::cerr << name << " dword " << i << ": actual=0x" << std::hex << actual[i]
+                      << " expected=0x" << expected[i] << std::dec << '\n';
+        }
+        check(actual[i] == expected[i], name);
+    }
+}
+
+struct FormatPair {
+    Format direct;
+    pipe_format mesa;
+};
+
+constexpr FormatPair formats[] = {
+    {Format::r8_unorm, PIPE_FORMAT_R8_UNORM},
+    {Format::rg8_unorm, PIPE_FORMAT_R8G8_UNORM},
+    {Format::rgba8_unorm, PIPE_FORMAT_R8G8B8A8_UNORM},
+    {Format::rgba8_srgb, PIPE_FORMAT_R8G8B8A8_SRGB},
+    {Format::bgra8_unorm, PIPE_FORMAT_B8G8R8A8_UNORM},
+    {Format::bgra8_srgb, PIPE_FORMAT_B8G8R8A8_SRGB},
+    {Format::r16_float, PIPE_FORMAT_R16_FLOAT},
+    {Format::rg16_float, PIPE_FORMAT_R16G16_FLOAT},
+    {Format::rgba16_float, PIPE_FORMAT_R16G16B16A16_FLOAT},
+    {Format::r32_float, PIPE_FORMAT_R32_FLOAT},
+    {Format::rg32_float, PIPE_FORMAT_R32G32_FLOAT},
+    {Format::rgba32_float, PIPE_FORMAT_R32G32B32A32_FLOAT},
+    {Format::r32_uint, PIPE_FORMAT_R32_UINT},
+    {Format::r32_sint, PIPE_FORMAT_R32_SINT},
+    {Format::depth32_float, PIPE_FORMAT_Z32_FLOAT},
+    {Format::bgr10a2_unorm, PIPE_FORMAT_B10G10R10A2_UNORM},
+    {Format::r16_uint, PIPE_FORMAT_R16_UINT},
+    {Format::rgba8_uint, PIPE_FORMAT_R8G8B8A8_UINT},
+};
+
+fdl_view_type mesa_type(TextureType type)
+{
+    switch (type) {
+    case TextureType::d1: return FDL_VIEW_TYPE_1D;
+    case TextureType::d2:
+    case TextureType::d2_array: return FDL_VIEW_TYPE_2D;
+    case TextureType::d3: return FDL_VIEW_TYPE_3D;
+    case TextureType::cube:
+    case TextureType::cube_array: return FDL_VIEW_TYPE_CUBE;
+    }
+    throw std::runtime_error("unhandled texture type in FDL comparison");
+}
+
+void against_fdl(TextureSpec spec, pipe_format format, TextureView view = {})
+{
+    const auto direct = TextureLayout::create(spec);
+    const fd_dev_id id{.chip_id = 0x44050001};
+    const auto device = fd_dev_info(&id);
+    const bool depth = format == PIPE_FORMAT_Z32_FLOAT;
+    const bool tiled = depth || (spec.mode != LayoutMode::linear && spec.type != TextureType::d1);
+    const bool ubwc = tiled && spec.mode == LayoutMode::ubwc &&
+                      (format != PIPE_FORMAT_R8_UNORM || device.props.has_8bpp_ubwc);
+    const fdl_image_params params{
+        .format = format, .tile_mode = tiled ? TILE6_3 : TILE6_LINEAR,
+        .nr_samples = 1, .width0 = spec.width, .height0 = spec.height, .depth0 = spec.depth,
+        .mip_levels = spec.mip_levels, .array_size = spec.layers, .is_3d = spec.type == TextureType::d3,
+        .ubwc = ubwc, .is_mutable = spec.mutable_format,
+    };
+    fdl_explicit_layout explicit_layout{};
+    if (spec.linear_import) {
+        explicit_layout.offset = uint32_t(spec.linear_import->offset);
+        explicit_layout.pitch = spec.linear_import->row_pitch;
+    }
+    fdl_layout layout{};
+    check(fdl6_layout_image(&layout, &device, &params, spec.linear_import ? &explicit_layout : nullptr),
+          "Mesa FDL layout succeeded");
+    check(direct.size_bytes() == layout.size, "allocation size");
+    check(direct.base_alignment() == layout.base_align, "base alignment");
+    check(direct.row_alignment() == (1u << layout.pitchalign), "pitch alignment");
+    check(direct.tile_all() == layout.tile_all, "small mip tiling rule");
+    check(direct.flag_layer_stride() == layout.ubwc_layer_size, "UBWC layer stride");
+    for (uint32_t level = 0; level < spec.mip_levels; ++level) {
+        const auto& mip = direct.mips()[level];
+        check(mip.offset == fdl_surface_offset(&layout, level, 0), "color offset");
+        check(mip.row_pitch == fdl_pitch(&layout, level), "mip pitch");
+        check(mip.slice_bytes == layout.slices[level].size0, "color slice size");
+        check(direct.layer_stride(level) == fdl_layer_stride(&layout, level), "color layer stride");
+        const auto mode = fdl_tile_mode(&layout, level) == TILE6_LINEAR ? LayoutMode::linear :
+                          fdl_ubwc_enabled(&layout, level) ? LayoutMode::ubwc : LayoutMode::tiled;
+        check(mip.mode == mode, "mip layout mode");
+        if (mode == LayoutMode::ubwc) {
+            check(mip.flag_offset == fdl_ubwc_offset(&layout, level, 0), "UBWC metadata offset");
+            check(mip.flag_pitch == fdl_ubwc_pitch(&layout, level), "UBWC metadata pitch");
+            check(mip.flag_slice_bytes == layout.ubwc_slices[level].size0, "UBWC slice size");
+            check(mip.flag_offset < direct.mips()[0].offset, "UBWC metadata precedes color");
+        }
+    }
+
+    const auto mip_layers = spec.type == TextureType::d3 ? direct.mips()[view.base_mip].depth : spec.layers;
+    const auto layers = view.layer_count == remaining ? mip_layers - view.base_layer : view.layer_count;
+    const auto levels = view.mip_count == remaining ? spec.mip_levels - view.base_mip : view.mip_count;
+    fdl_view_args args{
+        .iova = iova, .base_miplevel = view.base_mip, .level_count = levels,
+        .base_array_layer = view.base_layer, .layer_count = layers,
+        .min_lod_clamp = std::clamp(view.min_lod_clamp, float(view.base_mip), float(view.base_mip) + 4095.0f / 256),
+        .format = format, .type = mesa_type(view.type.value_or(spec.type)),
+    };
+    std::ranges::transform(view.swizzle, args.swiz, [](Swizzle swizzle) { return uint8_t(swizzle); });
+    fdl6_view view_oracle{};
+    const fdl_layout* layout_ptr = &layout;
+    fdl6_view_init<A8XX>(&view_oracle, &layout_ptr, &args, true);
+    const auto desc = pack_texture(direct, view, {iova, direct.size_bytes()});
+    check_words(desc.sampled, view_oracle.descriptor, "sampled texture");
+    check_words(desc.storage, view_oracle.storage_descriptor, "storage IBO");
+}
+
+void layouts()
+{
+    for (auto [format, mesa] : formats) {
+        for (auto mode : {LayoutMode::linear, LayoutMode::tiled, LayoutMode::ubwc}) {
+            try {
+                against_fdl({.format = format, .type = TextureType::d2_array, .mode = mode,
+                             .width = 157, .height = 93, .layers = 5, .mip_levels = 8}, mesa);
+            } catch (...) {
+                std::cerr << "format " << int(format) << ", layout " << int(mode) << '\n';
+                throw;
+            }
+        }
+    }
+    against_fdl({.format = Format::depth32_float, .width = 9, .height = 7, .mip_levels = 4},
+                PIPE_FORMAT_Z32_FLOAT);
+    against_fdl({.format = Format::rgba8_unorm, .type = TextureType::d1, .width = 133, .mip_levels = 8},
+                PIPE_FORMAT_R8G8B8A8_UNORM);
+    against_fdl({.format = Format::rg8_unorm, .mode = LayoutMode::ubwc, .width = 200, .height = 97,
+                 .mip_levels = 8, .mutable_format = true}, PIPE_FORMAT_R8G8_UNORM);
+    against_fdl({.format = Format::bgra8_unorm, .width = 77, .height = 61,
+                 .linear_import = LinearImport{384, 4096}}, PIPE_FORMAT_B8G8R8A8_UNORM);
+}
+
+void views()
+{
+    TextureSpec cube{.format = Format::bgra8_srgb, .type = TextureType::cube_array,
+                     .mode = LayoutMode::ubwc, .width = 128, .height = 128,
+                     .layers = 18, .mip_levels = 8, .mutable_format = true};
+    against_fdl(cube, PIPE_FORMAT_B8G8R8A8_SRGB);
+    const ComponentMapping swizzle{Swizzle::blue, Swizzle::red, Swizzle::one, Swizzle::zero};
+    against_fdl(cube, PIPE_FORMAT_B8G8R8A8_SRGB,
+                {.type = TextureType::cube, .base_mip = 2, .mip_count = 3, .base_layer = 6,
+                 .layer_count = 6, .min_lod_clamp = 3.25f, .swizzle = swizzle});
+    against_fdl(cube, PIPE_FORMAT_B8G8R8A8_SRGB,
+                {.type = TextureType::d2, .base_mip = 5, .mip_count = 1, .base_layer = 17,
+                 .layer_count = 1, .swizzle = swizzle});
+
+    TextureSpec volume{.type = TextureType::d3, .mode = LayoutMode::ubwc, .width = 100,
+                       .height = 100, .depth = 8, .mip_levels = 7};
+    against_fdl(volume, PIPE_FORMAT_R8G8B8A8_UNORM);
+    against_fdl(volume, PIPE_FORMAT_R8G8B8A8_UNORM,
+                {.type = TextureType::d2_array, .base_mip = 1, .mip_count = 1,
+                 .base_layer = 1, .layer_count = 3});
+    volume.mip_levels = 1;
+    against_fdl(volume, PIPE_FORMAT_R8G8B8A8_UNORM);
+}
+
+void typed_buffer()
+{
+    constexpr uint8_t swiz[4]{PIPE_SWIZZLE_Z, PIPE_SWIZZLE_0, PIPE_SWIZZLE_X, PIPE_SWIZZLE_1};
+    for (const auto [format, mesa] : formats) {
+        for (uint32_t count : {1u, (1u << 15) + 9, (1u << 24) + 7}) {
+            TextureDescriptor oracle;
+            const uint32_t size = util_format_get_blocksize(mesa) * count;
+            fdl6_buffer_view_init<A8XX>(oracle.data(), mesa, swiz, iova + 12, size, 8,
+                                        FDL_SSBO_EMULATION_DISABLED);
+            const auto actual = pack_typed_buffer({
+                .format = format, .offset = 12, .element_count = count, .structure_texels = 8,
+                .swizzle = {Swizzle::blue, Swizzle::zero, Swizzle::red, Swizzle::one}}, {iova, size + 12});
+            check_words(actual, oracle, "typed buffer descriptor");
+        }
+    }
+}
+
+void samplers()
+{
+    const auto default_sampler = pack_sampler({});
+    check(default_sampler == SamplerDescriptor{
+              A8XX_TEX_SAMP_0_MIPMAPING_DIS | A8XX_TEX_SAMP_0_WRAP_S(A6XX_TEX_CLAMP_TO_EDGE) |
+              A8XX_TEX_SAMP_0_WRAP_T(A6XX_TEX_CLAMP_TO_EDGE) | A8XX_TEX_SAMP_0_WRAP_R(A6XX_TEX_CLAMP_TO_EDGE),
+              A8XX_TEX_SAMP_1_MAX_LOD(4095.0f / 256), 0, 0}, "default sampler");
+
+    SamplerSpec state{
+        .min_filter = Filter::linear, .mag_filter = Filter::linear, .mip_filter = MipFilter::linear,
+        .s = AddressMode::clamp_to_border, .t = AddressMode::mirror_repeat, .r = AddressMode::repeat,
+        .max_anisotropy = 16, .depth_compare = Compare::greater_equal,
+        .min_lod = 2.5f, .max_lod = 9.125f, .lod_bias = -2.25f,
+        .normalized_coordinates = false, .seamless_cube = false, .border_color = BorderColor::opaque_white,
+    };
+    const auto full = pack_sampler(state);
+    check(full == SamplerDescriptor{
+        A8XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR | A8XX_TEX_SAMP_0_XY_MIN(A6XX_TEX_ANISO) |
+        A8XX_TEX_SAMP_0_XY_MAG(A6XX_TEX_ANISO) | A8XX_TEX_SAMP_0_WRAP_S(A6XX_TEX_CLAMP_TO_BORDER) |
+        A8XX_TEX_SAMP_0_WRAP_T(A6XX_TEX_MIRROR_REPEAT) | A8XX_TEX_SAMP_0_WRAP_R(A6XX_TEX_REPEAT) |
+        A8XX_TEX_SAMP_0_LOD_BIAS(-2.25f) | A8XX_TEX_SAMP_0_ANISO(a6xx_tex_aniso(4)),
+        A8XX_TEX_SAMP_1_MIN_LOD(2.5f) | A8XX_TEX_SAMP_1_MAX_LOD(9.125f) |
+        A8XX_TEX_SAMP_1_COMPARE_FUNC(FUNC_GEQUAL) | A8XX_TEX_SAMP_1_UNNORM_COORDS |
+        A8XX_TEX_SAMP_1_CUBEMAPSEAMLESSFILTOFF,
+        A8XX_TEX_SAMP_2_FASTBORDERCOLOREN | A8XX_TEX_SAMP_2_FASTBORDERCOLOR(A6XX_BORDER_COLOR_1_1_1_1),
+        0}, "complete Gen8 sampler state");
+    state.border_table_index = 0x12345;
+    state.mip_filter = MipFilter::nearest;
+    state.max_anisotropy = 1;
+    const auto indexed = pack_sampler(state);
+    check(indexed[2] == A8XX_TEX_SAMP_2_BCOLOR(*state.border_table_index), "border table index");
+    check(!(indexed[0] & (A8XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR | A8XX_TEX_SAMP_0_MIPMAPING_DIS)),
+          "nearest mip filtering");
+}
+
+void bindless(BindPoint point)
+{
+    std::array<TextureDescriptor, 8> slots{};
+    DescriptorTable table(slots);
+    const auto layout = TextureLayout::create({.width = 32, .height = 32});
+    const auto tex = pack_texture(layout, {}, {iova + 0x10000, layout.size_bytes()});
+    const auto samp = pack_sampler({.s = AddressMode::repeat});
+    const auto ibo = pack_typed_buffer({.element_count = 4}, {iova + 0x20000, 16});
+    table.set(1, tex.sampled);
+    table.set(2, samp);
+    table.set(5, tex.storage);
+    table.set(7, ibo);
+
+    const uint32_t set = point == BindPoint::Compute ? 0 : 7;
+    std::vector<uint32_t> words;
+    detail::append_bindless_root(words, point, set, {iova, sizeof slots});
+    std::span<const uint32_t> stream(words);
+    detail::Packet packet;
+    check(detail::read_packet(stream, packet) && stream.empty(), "bindless root packet");
+    const uint32_t first = point == BindPoint::Compute ? 0xa9e8 : 0xab0a;
+    check(packet.register_write && packet.id == first + 2 * set && packet.payload.size() == 2,
+          "compute or graphics SP bindless root register");
+    const uint64_t root = uint64_t(packet.payload[0]) | (uint64_t(packet.payload[1]) << 32);
+    check((root & 3) == 3 && (root & ~uint64_t{3}) == iova, "64-byte descriptor root encoding");
+    const auto words_in_heap = std::as_bytes(std::span(slots));
+    check_words(slots[1], tex.sampled, "sampled slot");
+    check_words(std::span(slots[2]).first<4>(), samp, "sampler slot");
+    check(std::ranges::all_of(std::span(slots[2]).subspan<4>(), [](auto word) { return word == 0; }),
+          "sampler padding");
+    check_words(slots[5], tex.storage, "storage image slot");
+    check_words(slots[7], ibo, "typed buffer slot");
+    check(words_in_heap.size() == 8 * 64 && slots[0] == TextureDescriptor{} &&
+          slots[6] == TextureDescriptor{}, "64-byte slot stride and untouched slots");
+}
+
+void invalid()
+{
+    rejects([] { TextureLayout::create({.width = 0}); });
+    rejects([] { TextureLayout::create({.width = 16385}); });
+    rejects([] { TextureLayout::create({.width = 1, .mip_levels = 2}); });
+    rejects([] { TextureLayout::create({.type = TextureType::cube, .width = 32, .height = 32}); });
+    rejects([] { TextureLayout::create({.width = 64, .linear_import = LinearImport{192, 0}}); });
+    rejects([] { TextureLayout::create({.linear_import = LinearImport{64, 4}}); });
+    const auto layout = TextureLayout::create({.type = TextureType::d2_array,
+                                                .width = 32, .height = 16, .layers = 2, .mip_levels = 3});
+    const GpuAllocation allocation{iova, layout.size_bytes()};
+    rejects([&] { pack_texture(layout, {.base_mip = 3}, allocation); });
+    rejects([&] { pack_texture(layout, {.base_layer = 1, .layer_count = 2}, allocation); });
+    rejects([&] { pack_texture(layout, {.type = TextureType::d3}, allocation); });
+    rejects([&] { pack_texture(layout, {}, {iova + 4, layout.size_bytes()}); });
+    rejects([&] { pack_texture(layout, {}, {iova, layout.size_bytes() - 1}); });
+    rejects([&] { pack_texture(layout, {}, {(uint64_t{1} << 49) - 64, layout.size_bytes()}); });
+    rejects([] { pack_typed_buffer({.offset = 12, .element_count = 4}, {iova, 27}); });
+    rejects([] { pack_typed_buffer({.element_count = max_typed_buffer_elements + 1}, {iova, UINT64_MAX}); });
+    rejects([] { pack_sampler({.max_anisotropy = 32}); });
+    rejects([] { pack_sampler({.min_lod = 8, .max_lod = 2}); });
+    rejects([] { pack_sampler({.lod_bias = std::numeric_limits<float>::quiet_NaN()}); });
+    rejects([] { pack_sampler({.border_table_index = 1u << 25}); });
+    std::array<TextureDescriptor, 1> slots{};
+    DescriptorTable table(slots);
+    rejects([&] { table.set(1, TextureDescriptor{}); });
+    std::vector<uint32_t> words;
+    rejects([&] { detail::append_bindless_root(words, BindPoint::Graphics, 8, {iova, 64}); });
+    rejects([&] { detail::append_bindless_root(words, BindPoint::Compute, 0, {iova + 16, 64}); });
+    check(words.empty() && slots[0] == TextureDescriptor{}, "failures leave tables and streams untouched");
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    try {
+        if (argc != 2)
+            throw std::runtime_error("expected a texture test scenario");
+        const std::string_view name = argv[1];
+        if (name == "layouts") layouts();
+        else if (name == "views") views();
+        else if (name == "typed-buffer") typed_buffer();
+        else if (name == "samplers") samplers();
+        else if (name == "compute-bindless") bindless(BindPoint::Compute);
+        else if (name == "graphics-bindless") bindless(BindPoint::Graphics);
+        else if (name == "invalid") invalid();
+        else throw std::runtime_error("unknown texture test scenario");
+        std::cout << name << ": " << checks << " checks passed\n";
+    } catch (const std::exception& e) {
+        std::cerr << "FAIL: " << e.what() << '\n';
+        return 1;
+    }
+}

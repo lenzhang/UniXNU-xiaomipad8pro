@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: MIT
+#include "DirectGmemTiler.hpp"
+#include "../pm4.hpp"
+
+#include "fd6_hw.h"
+#include "freedreno_pm4.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <iostream>
+#include <map>
+#include <numeric>
+#include <random>
+#include <stdexcept>
+#include <string_view>
+
+using namespace piano::a830::tiler;
+using piano::a830::detail::Packet;
+using piano::a830::detail::read_packet;
+
+namespace {
+
+constexpr uint64_t base = 0x1234000000;
+unsigned checks = 0;
+
+void check(bool condition, std::string_view message)
+{
+    ++checks;
+    if (!condition)
+        throw std::runtime_error(std::string(message));
+}
+
+Resources resources()
+{
+    return {.binning_ib = {base + 0x1000, 64}, .draw_ib = {base + 0x2000, 128},
+            .vsc = {base + 0x10000, 0x200000}, .vsc_overflow = {base + 0x100, 8}};
+}
+
+Surface surface(uint32_t layer_count, uint32_t pitch, uint32_t rows, uint64_t iova, bool tiled = false)
+{
+    const uint64_t layer_bytes = uint64_t(pitch) * rows;
+    return {{iova, layer_bytes * layer_count}, pitch, layer_count > 1 ? layer_bytes : 0, tiled};
+}
+
+Pass fixture()
+{
+    Pass pass{.width = 240, .height = 96, .layers = 2, .samples = 4};
+    pass.binning = Binning::Enabled;
+    pass.max_tile_width = 96;
+    pass.max_tile_height = 64;
+    pass.render_area = Rect{16, 4, 224, 88};
+    pass.colors[1] = Attachment{
+        .format = Format::BGRA8, .load = LoadAction::Load,
+        .store = StoreAction::StoreAndMultisampleResolve,
+        .backing = surface(pass.layers, 3840, 96, base + 0x400000),
+        .resolve = surface(pass.layers, 960, 96, base + 0x500000),
+    };
+    pass.colors[6] = Attachment{
+        .format = Format::RGBA8, .load = LoadAction::Load, .store = StoreAction::Store,
+        .backing = surface(pass.layers, 3840, 96, base + 0x600000), .allow_visibility_skip = true,
+    };
+    pass.depth = Attachment{
+        .format = Format::Depth32Float, .load = LoadAction::Clear, .store = StoreAction::MultisampleResolve,
+        .resolve = surface(pass.layers, 1024, 96, base + 0x700000, true), .clear = {0x3f000000},
+    };
+    pass.stencil = Attachment{.format = Format::Stencil8, .load = LoadAction::Clear, .clear = {0x7f}};
+    return pass;
+}
+
+void check_plan(const Pass& pass, const Plan& p)
+{
+    check(p.tile_width && p.tile_width % 96 == 0 && p.tile_height && p.tile_height % 32 == 0,
+          "Gen8 tile alignment");
+    check(p.tile_width <= pass.max_tile_width && p.tile_height <= pass.max_tile_height, "tile maximum");
+    check((p.tiles_x - 1) * p.tile_width < pass.width && p.tiles_x * p.tile_width >= pass.width &&
+          (p.tiles_y - 1) * p.tile_height < pass.height && p.tiles_y * p.tile_height >= pass.height,
+          "grid covers the framebuffer");
+    check(p.tiles_x * p.tiles_y <= 1024, "total tile limit");
+    uint32_t end = 0;
+    for (const auto& plane : p.planes) {
+        if (!plane.bytes)
+            continue;
+        check(plane.offset >= end && plane.offset % 4096 == 0, "nonoverlapping raw GMEM planes");
+        check(plane.layer_stride == p.tile_width * p.tile_height * plane.bytes_per_pixel &&
+              uint64_t(plane.layer_stride) * pass.layers <= plane.bytes, "layer layout fits allocation");
+        check(pass.layers == 1 || plane.layer_stride % 4096 == 0, "layer offsets are page aligned");
+        end = plane.offset + plane.bytes;
+    }
+    check(end <= 835584, "attachments stay below the depth CCU carve");
+    if (!p.hw_binning)
+        return;
+
+    const auto pipes = p.pipes_x * p.pipes_y;
+    check(pipes > 0 && pipes <= 32 && p.pipe_w * p.pipe_h <= 32, "VSC pipe and mask limits");
+    std::vector<unsigned> seen(p.tiles_x * p.tiles_y);
+    for (uint32_t i = 0; i < pipes; ++i) {
+        const auto pipe = p.pipes[i];
+        check(pipe.width && pipe.height && pipe.width * pipe.height <= 32 &&
+              pipe.x + pipe.width <= p.tiles_x && pipe.y + pipe.height <= p.tiles_y, "VSC pipe fit");
+        for (uint32_t y = pipe.y; y < pipe.y + pipe.height; ++y)
+            for (uint32_t x = pipe.x; x < pipe.x + pipe.width; ++x)
+                ++seen[y * p.tiles_x + x];
+    }
+    check(std::ranges::all_of(seen, [](unsigned n) { return n == 1; }), "VSC covers each tile once");
+}
+
+void planner()
+{
+    constexpr auto g = carve(), s = carve(true);
+    static_assert(g.bytes == 3145728 && g.depth == 835584 && g.color == 2408448 &&
+                  g.pos == 2506752 && g.attr == 2654208 && g.bv_pos == 2949120);
+    static_assert(s.bytes == 3735552 && s.depth == 0 && s.color == 1572864 &&
+                  s.pos == 2359296 && s.attr == 2752512 && s.bv_pos == 3538944);
+    const auto vsc = vsc_layout();
+    check(vsc && vsc->prim_offset == 0 && vsc->draw_offset == 526336 &&
+          vsc->draw_size_offset == 659456 && vsc->visibility_offset == 659584 &&
+          vsc->bytes == 659712, "VSC stream and table carve");
+    const auto growth = grow_vsc(*vsc, 4160, 16448);
+    check(growth && growth->draw_pitch == 8256 && growth->prim_pitch == 32832, "VSC overflow doubles usable bytes");
+    check(!vsc_layout(64, 16448) && !vsc_layout(4160, UINT32_MAX), "VSC pitch validation");
+
+    const auto sample = fixture();
+    const auto expected = plan(sample);
+    check(expected && !expected->use_sysmem && expected->hw_binning, "MSAA GMEM plan");
+    check_plan(sample, *expected);
+
+    Pass exact{.width = 96 * 32, .height = 32 * 32, .binning = Binning::Enabled,
+               .max_tile_width = 96, .max_tile_height = 32};
+    const auto maximum = plan(exact);
+    check(maximum && !maximum->use_sysmem && maximum->tiles_x * maximum->tiles_y == 1024, "1024 tile boundary");
+    check_plan(exact, *maximum);
+    ++exact.width;
+    check(plan(exact)->fallback == Fallback::Visibility, "over 1024 tiles");
+    check(build(exact, resources()).words.empty(), "fallback emits no partial commands");
+
+    Pass stencil{.width = 137, .height = 91};
+    stencil.stencil = Attachment{.format = Format::Stencil8};
+    check(plan(stencil)->tile_width % 192 == 0, "single-byte stencil doubles tile width alignment");
+
+    std::mt19937 random(830);
+    size_t tiled = 0;
+    for (unsigned trial = 0; trial < 512; ++trial) {
+        const uint32_t extent = trial % 2 ? 640 : 8000;
+        Pass pass{.width = uint32_t(random() % extent + 1), .height = uint32_t(random() % extent + 1),
+                  .layers = uint32_t(random() % 8 + 1), .samples = 1u << (random() % 3)};
+        pass.tile_divisor = uint32_t(random() % 6 + 1);
+        const auto colors = random() % 8;
+        for (size_t i = 0; i < colors; ++i)
+            pass.colors[i] = Attachment{.format = Format(random() % 5)};
+        if (trial % 3 == 0)
+            pass.depth = Attachment{.format = Format::Depth32Float};
+        if (trial % 4 == 0)
+            pass.stencil = Attachment{.format = Format::Stencil8};
+        const auto layout = plan(pass);
+        check(layout.has_value(), "valid randomized pass");
+        if (!layout->use_sysmem) {
+            check_plan(pass, *layout);
+            ++tiled;
+        }
+    }
+    check(tiled > 200, "randomized test exercises feasible GMEM layouts");
+}
+
+struct Transfer {
+    uint32_t type, id, offset, gmem_samples, sys_samples, pitch, clear;
+    uint64_t address;
+    bool sample_zero;
+    bool operator==(const Transfer&) const = default;
+};
+
+struct Tile {
+    uint32_t x, y;
+    std::vector<Transfer> before_draw, after_draw;
+};
+
+// Interpret only the outer IB. The two indirect buffers are external shader
+// command streams and are represented by callbacks in the simulation.
+struct Execution {
+    std::vector<Tile> tiles;
+    uint32_t bin_selects = 0, conditional_blocks = 0;
+};
+
+// Decode the packet stream independently of the writer, validating all
+// address-bearing tiler packets and tracking tile / resolve-group state.
+Execution decode(std::span<const uint32_t> words, const Plan& plan,
+                 const Resources& r, bool visible = true)
+{
+    Execution result;
+    std::map<uint32_t, uint32_t> reg;
+    const auto vsc = *vsc_layout(r.draw_pitch, r.prim_pitch);
+    const uint64_t vsc_vis = r.vsc.iova + vsc.visibility_offset;
+    const auto qword = [](std::span<const uint32_t> data) { return uint64_t(data[0]) | (uint64_t(data[1]) << 32); };
+    bool in_tile = false, drew = false, resolve_pending = false, closed = false;
+    bool saw_binning_start = false, saw_binning_end = false, saw_bv = false, saw_wait = false;
+    bool scratch_ready = false;
+    uint32_t thread = 0, scratch_pipe = 0, scratch_slot = 0, condition = 0;
+    uint32_t pipe_count = 0, predicate_count = 0;
+    uint32_t expected_pipe = 0, expected_slot = 0;
+    while (!words.empty()) {
+        const auto size_before = words.size();
+        const bool inside_condition = condition != 0;
+        Packet p{};
+        check(read_packet(words, p) && !closed, "canonical Type4/7 packet in live stream");
+        const auto data = p.payload;
+        if (inside_condition) {
+            const auto count = size_before - words.size();
+            check(count <= condition, "conditional block ends on a packet boundary");
+            condition -= uint32_t(count);
+        }
+        if (p.register_write) {
+            for (uint32_t i = 0; i < data.size(); ++i)
+                reg[p.id + i] = data[i];
+            continue;
+        }
+
+        switch (p.id) {
+        case CP_THREAD_CONTROL:
+            check(data.size() == 1 && !(data[0] & ~0x08000003u), "engine uses only inner BR/BV controls");
+            thread = data[0] & 3;
+            break;
+        case CP_SET_MARKER:
+            check(data.size() == 1, "marker size");
+            switch (data[0]) {
+            case 2:
+                check(!in_tile && thread == 1 && !saw_binning_start, "binning marker on BR");
+                break;
+            case 15:
+                check(thread == 2 && saw_bv && !in_tile, "BV end marker follows count increment");
+                break;
+            case 0x84:
+                check(!in_tile && thread == 1 && (!plan.hw_binning || (saw_wait && scratch_ready)),
+                      "GMEM tile starts after the BR wait");
+                in_tile = true;
+                drew = false;
+                result.tiles.push_back({});
+                break;
+            case 0x85:
+                check(plan.hw_binning && in_tile && drew, "binned draw ends on the active tile");
+                break;
+            case 7:
+                check(in_tile && !resolve_pending, "tile ends after all groups close");
+                in_tile = false;
+                break;
+            default: throw std::runtime_error("unknown or kernel-owned marker");
+            }
+            break;
+        case CP_SET_PSEUDO_REG:
+            check(data.size() == 9 && thread == 1 &&
+                  data[0] == VSC_PIPE_DATA_DRAW_BASE && qword(data.subspan(1, 2)) == r.vsc.iova + vsc.draw_offset &&
+                  data[3] == VSC_SIZE_BASE && qword(data.subspan(4, 2)) == r.vsc.iova + vsc.draw_size_offset &&
+                  data[6] == VSC_PIPE_DATA_PRIM_BASE && qword(data.subspan(7, 2)) == r.vsc.iova, "VSC pseudo-register addresses");
+            break;
+        case CP_COND_WRITE5: {
+            check(data.size() == 8 && saw_binning_end && data[0] == (WRITE_GE | (1u << 8)),
+                  "overflow test order, operation and length");
+            const uint32_t pipe = pipe_count / 2;
+            const bool prim = pipe_count % 2 != 0;
+            const uint32_t stride = prim ? r.prim_pitch : r.draw_pitch;
+            check(pipe < plan.pipes_x * plan.pipes_y &&
+                  data[1] == (prim ? REG_A6XX_VSC_PIPE_DATA_PRIM_SIZE(pipe) : REG_A6XX_VSC_PIPE_DATA_DRAW_SIZE(pipe)) &&
+                  data[2] == 0 && data[3] == stride - 64 && data[4] == UINT32_MAX &&
+                  qword(data.subspan(5, 2)) == r.vsc_overflow.iova + (prim ? 4 : 0) && data[7] == stride,
+                  "bounded per-pipe overflow write");
+            ++pipe_count;
+            break;
+        }
+        case CP_REG_TO_MEM:
+            check(data.size() == 3 && qword(data.subspan(1, 2)) == vsc_vis &&
+                  data[0] == (REG_A6XX_VSC_CHANNEL_VISIBILITY(0) | (32u << 18)), "visibility capture address");
+            break;
+        case CP_MEM_TO_SCRATCH_MEM:
+            check(data.size() == 4 && saw_wait && data[0] == 32 && data[1] == 0 &&
+                  qword(data.subspan(2, 2)) == vsc_vis, "copy 32 visibility masks into scratch");
+            scratch_ready = true;
+            break;
+        case CP_BV_BR_COUNT_OPS:
+            check(data.size() == 1 && data[0] == PIPE_BR_WAIT_FOR_BV && saw_bv && thread == 1, "BR waits for BV");
+            saw_wait = true;
+            break;
+        case CP_SET_BIN_DATA5_OFFSET: {
+            check(data.size() == 5 && in_tile && scratch_ready, "Gen8 absolute-mask bin selection");
+            const uint32_t xy = reg.at(REG_A6XX_RB_WINDOW_OFFSET);
+            const uint32_t x = (xy & 0x7fff) / plan.tile_width, y = (xy >> 16) / plan.tile_height;
+            check(x < plan.tiles_x && y < plan.tiles_y, "selected tile inside the grid");
+            const auto index = std::ranges::find_if(plan.pipes, [x, y](Pipe pipe) {
+                return x >= pipe.x && x < pipe.x + pipe.width && y >= pipe.y && y < pipe.y + pipe.height;
+            });
+            check(index != plan.pipes.end(), "select a tile covered by a pipe");
+            expected_pipe = uint32_t(index - plan.pipes.begin());
+            expected_slot = (y - index->y) * index->width + x - index->x;
+            const uint32_t size = index->width * index->height;
+            check(data[0] == (0x10000001 | (size << 16) | (expected_slot << 22)) &&
+                  data[1] == (1u << expected_slot) && data[2] == expected_pipe * r.draw_pitch &&
+                  data[3] == expected_pipe * 4 && data[4] == expected_pipe * r.prim_pitch,
+                  "bin ID, mask and all three VSC offsets");
+            ++result.bin_selects;
+            break;
+        }
+        case CP_REG_TEST:
+            check(data.size() == 1 && in_tile && plan.hw_binning && scratch_ready, "visibility test uses populated scratch");
+            scratch_pipe = data[0] & 0x3f;
+            scratch_slot = (data[0] >> 20) & 31;
+            check(scratch_pipe == expected_pipe && scratch_slot == expected_slot &&
+                  (data[0] & A6XX_CP_REG_TEST_0_SKIP_WAIT_FOR_ME), "conditional test selects this tile's visibility");
+            ++predicate_count;
+            break;
+        case CP_COND_REG_EXEC: {
+            check(data.size() == 2 && !inside_condition && predicate_count != 0 &&
+                  data[0] == (1u << 28) && data[1] && data[1] < words.size(), "bounded load/store condition");
+            ++result.conditional_blocks;
+            --predicate_count;
+            if (visible)
+                condition = data[1];
+            else
+                words = words.subspan(data[1]);
+            break;
+        }
+        case CP_INDIRECT_BUFFER: {
+            check(data.size() == 3, "IB2 packet size");
+            const auto expected = in_tile ? r.draw_ib : r.binning_ib;
+            check(thread == 1 && qword(data) == expected.iova && data[2] * 4 == expected.bytes,
+                  "IB call stays within supplied BO");
+            if (in_tile) {
+                check(!drew && !resolve_pending, "draw consumes completed loads");
+                drew = true;
+            } else {
+                check(saw_binning_start && !saw_binning_end, "binning IB between VSC events");
+            }
+            break;
+        }
+        case CP_EVENT_WRITE7:
+            check(!data.empty(), "event has an opcode");
+            switch (data[0] & 255) {
+            case VSC_BINNING_START: {
+                const auto dims = reg.at(0x0c02);
+                check(plan.hw_binning && data.size() == 1 && !saw_binning_start &&
+                      ((dims & 1023) * 32 == plan.tile_width) && ((dims >> 16) * 16 == plan.tile_height) &&
+                      reg.at(0x0c06) == ((plan.tiles_x << 1) | (plan.tiles_y << 11)), "VSC grid programmed before binning");
+                for (uint32_t i = 0; i < 32; ++i) {
+                    const auto pipe = plan.pipes[i];
+                    check(reg.at(0x0c10 + i) ==
+                          (pipe.x | (pipe.y << 10) | (pipe.width << 20) | (pipe.height << 26)), "VSC pipe record");
+                }
+                saw_binning_start = true;
+                break;
+            }
+            case VSC_BINNING_END:
+                check(data.size() == 1 && saw_binning_start && !saw_binning_end, "VSC end after start");
+                saw_binning_end = true;
+                break;
+            case DUMMY_EVENT:
+                if (data.size() == 1) {
+                    check(data[0] == 0x10001 && thread == 2 && saw_binning_end && !saw_bv, "BV count event");
+                    saw_bv = true;
+                } else {
+                    check(data.size() == 4 && !in_tile && thread == 1 && data[1] == 5 &&
+                          data[2] == 0 && data[3] == 0 &&
+                          data[0] == (0x09040001 | (plan.hw_binning ? 0x20000 : 0)), "render resource cleanup");
+                }
+                break;
+            case CCU_RESOLVE: {
+                check(in_tile && data.size() == 1 && !resolve_pending, "one event per resolve group");
+                const uint32_t operation = reg.at(0x88e3), info = reg.at(0x88d7);
+                const uint32_t id = (operation >> 12) & 15, offset = reg.at(0x88d6);
+                const uint32_t type = operation & 3;
+                check(id < 10 && offset < 3u * 1024 * 1024 && offset % 4096 == 0 &&
+                      offset >= plan.planes[id].offset &&
+                      offset < plan.planes[id].offset + plan.planes[id].bytes, "raw GMEM transfer offset");
+                check(type == 0 || type == 2 || type == 3, "known event operation");
+                check(type != 2 || ((operation >> 4) & 15) == 15, "generic clear all components");
+                check(((operation & 8) != 0) == (id >= 8), "depth/stencil event selection");
+                auto& tile = result.tiles.back();
+                const uint32_t xy = reg.at(REG_A6XX_RB_WINDOW_OFFSET);
+                tile.x = xy & 0x7fff;
+                tile.y = xy >> 16;
+                const uint64_t address = reg.at(0x88d8) | (uint64_t(reg.at(0x88d9)) << 32);
+                check((type != 2 || !address) && reg.at(0x88dc) == 0 &&
+                      reg.at(0x88dd) == 0 && reg.at(0x88de) == 0, "memoryless clear and uncompressed flag state");
+                Transfer entry{type, id, offset, 1u << ((reg.at(0x88d5) >> 3) & 3),
+                               1u << ((info >> 3) & 3), reg.at(0x88da) * 64,
+                               type == 2 ? reg.at(0x88df) : 0, address, bool(operation & 4)};
+                check(!r.draw_ib.bytes || (drew ? type == 0 : type != 0), "load and clear before draw, stores after draw");
+                (type == 0 ? tile.after_draw : tile.before_draw).push_back(entry);
+                resolve_pending = true;
+                break;
+            }
+            case CCU_END_RESOLVE_GROUP:
+                check(resolve_pending && data.size() == 1, "close active resolve group");
+                resolve_pending = false;
+                break;
+            case CCU_RESOLVE_CLEAN:
+                check(!resolve_pending && data.size() == 1, "clean resolve cache after group close");
+                closed = words.empty();
+                break;
+            case CACHE_CLEAN: case CACHE_INVALIDATE7:
+            case CCU_CLEAN_COLOR: case CCU_CLEAN_DEPTH:
+            case CCU_INVALIDATE_COLOR: case CCU_INVALIDATE_DEPTH:
+                check(data.size() == 1, "Gen8 event uses no seqno payload");
+                break;
+            default: throw std::runtime_error("unexpected event");
+            }
+            break;
+        case CP_SET_DRAW_STATE:
+            check(data.size() == 3 && !in_tile && data[0] == ((1u << 17) | (10u << 24)) &&
+                  data[1] == 0 && data[2] == 0, "binning constant state cleared");
+            break;
+        case CP_SET_VISIBILITY_OVERRIDE: case CP_SET_MODE:
+        case CP_SKIP_IB2_ENABLE_GLOBAL: case CP_SKIP_IB2_ENABLE_LOCAL:
+            check(data.size() == 1 && data[0] <= 1, "mode packet");
+            break;
+        case CP_WAIT_FOR_IDLE: case CP_WAIT_FOR_ME: case CP_WAIT_MEM_WRITES:
+            check(data.empty(), "wait packet");
+            break;
+        default: throw std::runtime_error("unexpected tiler opcode");
+        }
+    }
+    check(closed && !in_tile && !resolve_pending && !condition, "closed GMEM stream");
+    check(!plan.hw_binning || (saw_bv && saw_wait && pipe_count == plan.pipes_x * plan.pipes_y * 2 &&
+                              result.bin_selects == result.tiles.size()), "complete binned lifecycle");
+    check(reg.at(0x88e5) == 0x00ccc24cu, "CCU raw-offset encoding");
+    check(reg.at(0x9315) == 2654208 && reg.at(0x9317) == 2506752 && reg.at(0x9319) == 2949120,
+          "raw VPC offsets inside 3 MiB GMEM");
+    for (uint32_t i = 0; i < 8; ++i)
+        check(reg.at(0x8827 + i * 8) == plan.planes[i].offset, "MRT raw offset");
+    check(reg.at(0x8877) == plan.planes[8].offset && reg.at(0x8886) == plan.planes[9].offset,
+          "depth and stencil raw offsets");
+    return result;
+}
+
+void verify_transfers(const Pass& pass, const Plan& plan, const Execution& execution, bool visible)
+{
+    check(execution.tiles.size() == 6 && execution.conditional_blocks == 12, "fixture exercises six clipped tiles");
+    for (const auto& tile : execution.tiles) {
+        std::vector<Transfer> before, after;
+        for (uint32_t id : {1u, 6u, 8u, 9u}) {
+            if (id == 6 && !visible)
+                continue;
+            const Attachment& att = id == 8 ? *pass.depth : id == 9 ? *pass.stencil : *pass.colors[id];
+            for (uint32_t layer = 0; layer < pass.layers; ++layer) {
+                const auto offset = plan.planes[id].offset + layer * plan.planes[id].layer_stride;
+                const auto add = [&](auto& transfers, uint32_t type, const Surface& surf, uint32_t samples, uint32_t value = 0) {
+                    transfers.push_back({type, id, offset, 4, samples, surf.row_pitch, value,
+                                         surf.range.iova + layer * surf.layer_stride, id >= 8});
+                };
+                if (att.load == LoadAction::Load)
+                    add(before, 3, att.backing, 4);
+                else
+                    add(before, 2, {}, 4, att.clear[0]);
+                if (id == 1 || id == 8)
+                    add(after, 0, att.resolve, 1);
+                if (id == 1 || id == 6)
+                    add(after, 0, att.backing, 4);
+            }
+        }
+        check(tile.before_draw == before && tile.after_draw == after, "exact per-layer load, clear, store and resolve contract");
+    }
+}
+
+void packets()
+{
+    const auto pass = fixture();
+    const auto bindings = resources();
+    const auto stream = build(pass, bindings);
+    check(stream.error == BuildError::None && !stream.words.empty(), "build a binned 4x MSAA pass");
+    for (bool visible : {true, false})
+        verify_transfers(pass, stream.layout, decode(stream.words, stream.layout, bindings, visible), visible);
+
+    Pass short_pass{.width = 12, .height = 7};
+    short_pass.colors[0] = Attachment{.load = LoadAction::Clear, .clear = {0xa1b2c3d4}};
+    const auto clear_only = build(short_pass, {});
+    check(!clear_only.words.empty() && !clear_only.layout.hw_binning, "unbinned clear without draw IBs or VSC scratch");
+    const auto execution = decode(clear_only.words, clear_only.layout, {});
+    check(execution.tiles.size() == 1 && execution.tiles[0].before_draw.size() == 1 &&
+          execution.tiles[0].before_draw[0].clear == 0xa1b2c3d4, "clear value reaches the native payload");
+}
+
+void simulation()
+{
+    const auto pass = fixture();
+    const auto bindings = resources();
+    const auto stream = build(pass, bindings);
+    const auto execution = decode(stream.words, stream.layout, bindings);
+    using Pixel = std::array<uint32_t, 4>;
+    using PixelAddress = std::array<uint64_t, 3>; // surface/layer address, tile X and tile Y
+    std::map<PixelAddress, Pixel> memory;
+    for (const auto& tile : execution.tiles) {
+        std::map<uint32_t, Pixel> gmem;
+        for (const auto& op : tile.before_draw) {
+            Pixel color{};
+            color.fill(op.type == 2 ? op.clear : 11u);
+            memory[{op.address, tile.x, tile.y}] = color;
+            gmem[op.offset] = color;
+        }
+        // The render IB is represented by four distinct sample values for
+        // MRT 1. The other planes retain the load or clear values.
+        for (uint32_t layer = 0; layer < pass.layers; ++layer)
+            gmem[stream.layout.planes[1].offset + layer * stream.layout.planes[1].layer_stride] =
+                {12u + layer, 20u + layer, 28u + layer, 36u + layer};
+        for (const auto& op : tile.after_draw) {
+            auto pixel = gmem.at(op.offset);
+            if (op.sys_samples == 1 && op.gmem_samples > 1) {
+                const uint32_t resolved = op.sample_zero ? pixel[0] :
+                    std::accumulate(pixel.begin(), pixel.end(), 0u) / op.gmem_samples;
+                pixel = {resolved, 0, 0, 0};
+            }
+            memory[{op.address, tile.x, tile.y}] = pixel;
+        }
+        for (uint32_t layer = 0; layer < pass.layers; ++layer) {
+            const auto read = [&](const Surface& s) {
+                return memory.at({s.range.iova + s.layer_stride * layer, tile.x, tile.y});
+            };
+            check(read(pass.colors[1]->resolve) == Pixel{24u + layer, 0, 0, 0}, "4x average color resolve");
+            check(read(pass.colors[1]->backing) == Pixel{12u + layer, 20u + layer, 28u + layer, 36u + layer},
+                  "store retains original samples after resolve");
+            check(read(pass.depth->resolve) == Pixel{0x3f000000, 0, 0, 0}, "depth selects sample zero");
+            check(read(pass.colors[6]->backing) == Pixel{11, 11, 11, 11}, "load/store preserves backing");
+        }
+    }
+}
+
+void invalid()
+{
+    const auto initial = fixture();
+    const auto bindings = resources();
+    auto pass = initial;
+    pass.samples = 8;
+    check(build(pass, bindings).error == BuildError::InvalidPass, "unsupported A830 sample count");
+    pass = initial;
+    pass.force_sysmem = true;
+    check(build(pass, {}).layout.fallback == Fallback::Requested, "explicit sysmem");
+    pass = initial;
+    pass.texture_feedback = true;
+    check(build(pass, {}).layout.fallback == Fallback::Feedback, "texture feedback fallback");
+    pass = initial;
+    pass.tessellation = true;
+    check(build(pass, {}).layout.fallback == Fallback::Tessellation, "tessellation fallback");
+    pass = initial;
+    pass.render_area = Rect{1, 1, 100, 92};
+    check(build(pass, {}).layout.fallback == Fallback::Transfer, "unsafe unaligned store uses fallback");
+    pass = initial;
+    pass.colors[1]->format = Format::RGBA16Float;
+    check(build(pass, {}).layout.fallback == Fallback::Transfer, "unsupported float resolve uses fallback");
+    pass = initial;
+    --pass.colors[1]->backing.range.bytes;
+    check(build(pass, bindings).error == BuildError::InvalidSurface, "truncated layer backing");
+    pass = initial;
+    pass.depth->resolve.tiled = false;
+    check(build(pass, bindings).error == BuildError::InvalidSurface, "depth needs tiled backing");
+    pass = initial;
+    pass.colors[1]->resolve.range.iova = pass.colors[1]->backing.range.iova;
+    check(build(pass, bindings).error == BuildError::Aliasing, "resolve cannot overwrite multisample source");
+    pass = initial;
+    pass.colors[1]->backing.layer_stride = UINT64_MAX - 63;
+    check(build(pass, bindings).error == BuildError::InvalidSurface, "layer address cannot wrap");
+    auto invalid_bindings = bindings;
+    invalid_bindings.vsc.bytes = 659711;
+    check(build(initial, invalid_bindings).error == BuildError::InvalidVsc, "short VSC scratch");
+    invalid_bindings = bindings;
+    invalid_bindings.vsc_overflow.iova = bindings.vsc.iova;
+    check(build(initial, invalid_bindings).error == BuildError::Aliasing, "overflow words cannot alias VSC data");
+    invalid_bindings = bindings;
+    invalid_bindings.binning_ib = {0x10fffffffc, 8};
+    check(build(initial, invalid_bindings).error == BuildError::InvalidIb, "IB fetch cannot cross a 4 GiB boundary");
+    invalid_bindings = bindings;
+    invalid_bindings.binning_ib = {};
+    check(build(initial, invalid_bindings).error == BuildError::InvalidIb, "matched binning and render IBs");
+}
+
+void mutations()
+{
+    const auto pass = fixture();
+    const auto bindings = resources();
+    const auto stream = build(pass, bindings);
+    verify_transfers(pass, stream.layout, decode(stream.words, stream.layout, bindings), true);
+    const auto mutate = [&](bool reg, uint32_t id, size_t index, uint32_t delta, auto matches) {
+        std::span<const uint32_t> words(stream.words);
+        Packet p;
+        while (!words.empty()) {
+            check(read_packet(words, p), "read fixture packet");
+            if (p.register_write != reg || p.id != id || !matches(p.payload))
+                continue;
+            auto changed = stream.words;
+            changed.at(size_t(p.payload.data() - stream.words.data()) + index) ^= delta;
+            try {
+                verify_transfers(pass, stream.layout, decode(changed, stream.layout, bindings), true);
+            } catch (const std::exception&) {
+                return;
+            }
+            throw std::runtime_error("verifier accepted mutated PM4");
+        }
+        throw std::runtime_error("mutation packet missing from fixture");
+    };
+    const auto any = [](auto) { return true; };
+    mutate(true, 0x88d6, 0, 0x10000000, any); // IOVA contamination of a raw GMEM offset
+    mutate(true, 0x88d6, 0, 0x1000, any); // wrong plane/layer even if inside 3 MiB
+    mutate(true, 0x9315, 0, 0x800000, any);
+    mutate(true, 0x88d7, 2, 1, any); // high word of sysmem base
+    mutate(true, 0x88d7, 0, 8, any); // destination sample count
+    mutate(false, CP_SET_BIN_DATA5_OFFSET, 1, 2, any);
+    mutate(false, CP_SET_BIN_DATA5_OFFSET, 2, 0x1000, any);
+    mutate(false, CP_COND_WRITE5, 5, 4, any);
+    mutate(false, CP_THREAD_CONTROL, 0, 0x80000000, any); // kernel's sync bit
+    mutate(false, CP_COND_REG_EXEC, 1, 1, any);
+    mutate(false, CP_EVENT_WRITE7, 0, 1u << 16, [](auto data) { return data[0] == 0x10001; });
+    mutate(false, CP_EVENT_WRITE7, 0, 1, [](auto data) { return data[0] == CCU_END_RESOLVE_GROUP; });
+    auto truncated = stream.words;
+    truncated.pop_back();
+    try {
+        decode(truncated, stream.layout, bindings);
+    } catch (const std::exception&) {
+        return;
+    }
+    throw std::runtime_error("verifier accepted truncated packet");
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    try {
+        if (argc != 2)
+            throw std::runtime_error("expected a GMEM test scenario");
+        const std::string_view name = argv[1];
+        if (name == "planner") planner();
+        else if (name == "packets") packets();
+        else if (name == "simulation") simulation();
+        else if (name == "invalid") invalid();
+        else if (name == "mutations") mutations();
+        else throw std::runtime_error("unknown GMEM test scenario");
+        std::cout << name << ": " << checks << " checks passed\n";
+    } catch (const std::exception& e) {
+        std::cerr << "FAIL: " << e.what() << '\n';
+        return 1;
+    }
+}

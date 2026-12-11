@@ -255,13 +255,26 @@ auto indirect_dispatch(const Dispatch& d)
                       A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEZ(l[2] - 1u)};
 }
 
-fd_reg_pair bindless_root(uint64_t heap)
+fd_reg_pair bindless_root(tex::BindPoint point, uint32_t set, uint64_t heap)
 {
-    // Gen8 fetches bindless descriptors on demand.
-    return __SP_CS_BINDLESS_BASE_DESCRIPTOR<A8XX>(0, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = heap});
+    // Gen8 fetches bindless descriptors on demand through SP.
+    if (point == tex::BindPoint::Graphics)
+        return __SP_GFX_BINDLESS_BASE_DESCRIPTOR<A8XX>(set, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = heap});
+    return __SP_CS_BINDLESS_BASE_DESCRIPTOR<A8XX>(set, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = heap});
 }
 
 } // namespace
+
+void append_bindless_root(std::vector<uint32_t>& words, tex::BindPoint point,
+                          uint32_t set, GpuRange table)
+{
+    constexpr uint64_t stride = sizeof(tex::TextureDescriptor);
+    if (set >= 8 || !table.address || table.address % stride || !table.bytes ||
+        table.bytes % stride || table.address >= address_limit ||
+        table.bytes > address_limit - table.address)
+        throw std::invalid_argument("invalid A830 bindless table range or set");
+    Writer{words}.reg(bindless_root(point, set, table.address));
+}
 
 ArgumentTable pack_arguments(const Dispatch& d)
 {
@@ -429,7 +442,7 @@ void append_dispatch(std::vector<uint32_t>& words, const Dispatch& d, DispatchFr
     for (auto reg : shader_registers(d))
         out.reg(reg);
     if (d.descriptors.address)
-        out.reg(bindless_root(d.descriptors.address));
+        append_bindless_root(words, tex::BindPoint::Compute, 0, d.descriptors);
 
     const auto& v = d.shader;
     if (v.constant_ubo >= 0)
@@ -501,7 +514,7 @@ bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d,
     for (auto reg : shader_registers(d))
         if (!in.reg(reg))
             return false;
-    if (d.descriptors.address && !in.reg(bindless_root(d.descriptors.address)))
+    if (d.descriptors.address && !in.reg(bindless_root(tex::BindPoint::Compute, 0, d.descriptors.address)))
         return false;
 
     const auto& v = d.shader;

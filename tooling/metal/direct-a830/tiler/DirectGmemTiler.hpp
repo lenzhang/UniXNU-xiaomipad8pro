@@ -48,11 +48,12 @@ struct GpuRange {
 };
 
 struct Surface {
-    // Linear, uncompressed, same format as the attachment. Multisample
-    // backing includes all samples in each row. A resolve view is single-sample.
+    // Uncompressed, same format as the attachment. Multisample backing
+    // includes all samples. A resolve view is single-sample.
     GpuRange range;
     uint32_t row_pitch = 0;
     uint64_t layer_stride = 0; // zero for a single layer, or an explicit byte stride
+    bool tiled = false;       // fdl6 TILE6_3, required for depth and stencil
 };
 
 struct Attachment {
@@ -158,7 +159,7 @@ struct Resources {
     uint32_t prim_pitch = initial_prim_pitch;
 };
 
-enum class BuildError : uint8_t { None, InvalidPass, InvalidSurface, InvalidIb, InvalidVsc, Aliasing };
+enum class BuildError : uint8_t { None, InvalidPass, InvalidSurface, InvalidIb, InvalidVsc, Aliasing, CommandTooLarge };
 
 struct CommandStream {
     Plan layout;
@@ -172,7 +173,8 @@ struct CommandStream {
 // window, mode, visibility and threads. A pair of empty IBs describes a clear-only
 // pass. With hardware binning, supply matching visibility and rendering variants.
 // Scratch and overflow ranges must be private to the in-flight pass. On overflow,
-// the caller grows the streams and retries before consuming the pass outputs.
+// the caller must grow the streams before consuming results from a replay.
+// The caller is responsible for replay safety if the draw IB has side effects.
 CommandStream build(const Pass& pass, const Resources& resources);
 
 } // namespace piano::a830::tiler

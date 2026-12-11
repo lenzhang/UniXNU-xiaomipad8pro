@@ -1,0 +1,539 @@
+// SPDX-License-Identifier: MIT
+#include "GmemPass.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <initializer_list>
+
+#include "fd6_hw.h"
+#include "freedreno_pm4.h"
+
+struct fd_reg_pair {
+    uint32_t reg;
+    uint64_t value;
+    bool is_address;
+};
+
+#define TU_CS_H // Pack raw addresses into the generated register fields.
+#include "a6xx-pack.xml.h"
+#undef TU_CS_H
+
+namespace piano::a830::tiler {
+namespace {
+
+using namespace pass_detail;
+constexpr uint64_t va_limit = uint64_t{1} << 48;
+constexpr uint32_t max_ib_words = 0xfffff;
+constexpr uint32_t draw_group_const = 10;
+constexpr uint32_t resource_overflow_register = 5;
+
+uint32_t lo(uint64_t value) { return uint32_t(value); }
+uint32_t hi(uint64_t value) { return uint32_t(value >> 32); }
+
+class Writer {
+public:
+    explicit Writer(std::vector<uint32_t>& words) : words(words) {}
+
+    void packet(uint32_t opcode, std::initializer_list<uint32_t> values = {})
+    {
+        words.push_back(pm4_pkt7_hdr(opcode, values.size()));
+        words.insert(words.end(), values);
+    }
+
+    void registers(uint32_t first, std::span<const uint32_t> values)
+    {
+        words.push_back(pm4_pkt4_hdr(first, values.size()));
+        words.insert(words.end(), values.begin(), values.end());
+    }
+
+    void registers(uint32_t first, std::initializer_list<uint32_t> values)
+    {
+        registers(first, std::span(values));
+    }
+
+    void reg(fd_reg_pair pair)
+    {
+        const std::array values{lo(pair.value), hi(pair.value)};
+        registers(pair.reg, std::span(values).first(pair.is_address ? 2 : 1));
+    }
+
+    void marker(a6xx_marker mode, bool gmem = false)
+    {
+        packet(CP_SET_MARKER, {A8XX_CP_SET_MARKER_0_MODE(mode) |
+                               (gmem ? A8XX_CP_SET_MARKER_0_USES_GMEM : 0u)});
+    }
+
+    void event(vgt_event_type event)
+    {
+        packet(CP_EVENT_WRITE7, {CP_EVENT_WRITE7_0_EVENT(event)});
+    }
+
+    void call(GpuRange ib)
+    {
+        if (ib.bytes)
+            packet(CP_INDIRECT_BUFFER, {lo(ib.iova), hi(ib.iova), uint32_t(ib.bytes / 4)});
+    }
+
+    size_t begin_visibility_test()
+    {
+        packet(CP_COND_REG_EXEC, {CP_COND_REG_EXEC_0_MODE(PRED_TEST), 0});
+        return words.size() - 1;
+    }
+
+    void end_visibility_test(size_t count_word)
+    {
+        words[count_word] = uint32_t(words.size() - count_word - 1);
+    }
+
+private:
+    std::vector<uint32_t>& words;
+};
+
+bool valid_range(GpuRange range, uint32_t alignment)
+{
+    return range.iova && range.iova < va_limit && !(range.iova % alignment) &&
+           range.bytes && range.bytes <= va_limit - range.iova;
+}
+
+bool valid_ib(GpuRange ib)
+{
+    if (!ib.iova && !ib.bytes)
+        return true;
+    return valid_range(ib, 4) && ib.bytes % 4 == 0 && ib.bytes / 4 <= max_ib_words &&
+           hi(ib.iova) == hi(ib.iova + ib.bytes - 1);
+}
+
+bool overlaps(GpuRange left, GpuRange right)
+{
+    return left.bytes && right.bytes && left.iova < right.iova + right.bytes &&
+           right.iova < left.iova + left.bytes;
+}
+
+uint32_t align_up(uint32_t value, uint32_t alignment)
+{
+    return (value + alignment - 1) / alignment * alignment;
+}
+
+std::optional<GpuRange> surface_access(const Surface& surface, const Pass& pass, uint32_t cpp,
+                                       uint32_t samples)
+{
+    const uint32_t pixel_bytes = cpp * samples;
+    // fdl6_layout_image and tu6_emit_blit_scissor. An event can touch
+    // padding up to the end of the last 16x4 block (or a depth tile).
+    const uint32_t tile_width = surface.tiled ? (pixel_bytes <= 2 ? 128 : 64) : 16;
+    const uint32_t tile_height = surface.tiled ? (pixel_bytes == 1 ? 32 : 16) : 4;
+    const uint32_t row_alignment = std::max(64u, tile_width * pixel_bytes);
+    if (!valid_range(surface.range, surface.tiled ? 4096 : 64) ||
+        surface.row_pitch % row_alignment || surface.row_pitch / 64 > 0xffff ||
+        surface.row_pitch < align_up(pass.width, tile_width) * pixel_bytes)
+        return {};
+    const uint64_t layer_bytes = uint64_t(surface.row_pitch) * align_up(pass.height, tile_height);
+    const uint64_t stride = surface.layer_stride;
+    const uint32_t stride_alignment = surface.tiled ? 4096 : 64;
+    if (layer_bytes > surface.range.bytes || stride % stride_alignment ||
+        (pass.layers > 1 && (stride < layer_bytes ||
+                            stride > (surface.range.bytes - layer_bytes) / (pass.layers - 1))))
+        return {};
+    return GpuRange{surface.range.iova, stride * (pass.layers - 1) + layer_bytes};
+}
+
+BuildError validate_resources(const Pass& pass, const Plan& plan, const Resources& resources,
+                              const std::optional<VscLayout>& vsc)
+{
+    const auto draw = resources.draw_ib;
+    const auto binning = resources.binning_ib;
+    if (!valid_ib(draw) || (plan.hw_binning && (!valid_ib(binning) ||
+        bool(draw.bytes) != bool(binning.bytes))))
+        return BuildError::InvalidIb;
+
+    struct Access { GpuRange range; bool write; };
+    std::vector<Access> accesses;
+    accesses.reserve(24);
+    accesses.push_back({draw, false});
+    if (plan.hw_binning) {
+        accesses.push_back({binning, false});
+        if (!vsc || !valid_range(resources.vsc, 64) || resources.vsc.bytes < vsc->bytes ||
+            !valid_range(resources.vsc_overflow, 4) || resources.vsc_overflow.bytes < vsc_overflow_bytes)
+            return BuildError::InvalidVsc;
+        accesses.push_back({{resources.vsc.iova, vsc->bytes}, true});
+        accesses.push_back({{resources.vsc_overflow.iova, vsc_overflow_bytes}, true});
+    }
+    for (uint32_t id = 0; id < plan.planes.size(); ++id) {
+        const auto& att = attachment(pass, id);
+        if (!att)
+            continue;
+        const auto cpp = format_info(att->format).cpp;
+        if (uses_backing(*att)) {
+            const auto range = surface_access(att->backing, pass, cpp, pass.samples);
+            if (!range || (id >= depth_id && !att->backing.tiled))
+                return BuildError::InvalidSurface;
+            accesses.push_back({*range, stores(att->store)});
+        }
+        if (resolves(att->store)) {
+            const auto range = surface_access(att->resolve, pass, cpp, 1);
+            if (!range || (id >= depth_id && !att->resolve.tiled))
+                return BuildError::InvalidSurface;
+            accesses.push_back({*range, true});
+        }
+    }
+    for (size_t i = 0; i < accesses.size(); ++i)
+        for (size_t j = 0; j < i; ++j)
+            if ((accesses[i].write || accesses[j].write) && overlaps(accesses[i].range, accesses[j].range))
+                return BuildError::Aliasing;
+    return BuildError::None;
+}
+
+// tu_emit_cache_flush_ccu and emit_vpc_attr_buf. These registers all use
+// offsets in the Gen8 GMEM window, including the byte-aligned BASE fields.
+void begin_pass(Writer& out)
+{
+    out.packet(CP_THREAD_CONTROL, {CP_SET_THREAD_BR | CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE});
+    out.event(CCU_CLEAN_DEPTH);
+    out.event(CCU_CLEAN_COLOR);
+    out.event(CCU_INVALIDATE_DEPTH);
+    out.event(CCU_INVALIDATE_COLOR);
+    out.event(CACHE_CLEAN);
+    out.event(CACHE_INVALIDATE7);
+    out.packet(CP_WAIT_FOR_IDLE);
+
+    constexpr auto c = carve();
+    out.reg(RB_CCU_CACHE_CNTL(A8XX, .depth_offset = c.depth,
+                              .color_cache_size = CCU_CACHE_SIZE_EIGHTH, .color_offset = c.color));
+    out.packet(CP_THREAD_CONTROL, {CP_SET_THREAD_BOTH});
+    out.reg(VPC_ATTR_BUF_GMEM_SIZE(A8XX, c.bytes_per_ccu[3]));
+    out.reg(VPC_ATTR_BUF_GMEM_BASE(A8XX, c.attr));
+    out.reg(PC_ATTR_BUF_GMEM_SIZE(A8XX, c.bytes_per_ccu[3]));
+    out.reg(VPC_POS_BUF_GMEM_SIZE(A8XX, c.bytes_per_ccu[2]));
+    out.reg(VPC_POS_BUF_GMEM_BASE(A8XX, c.pos));
+    out.reg(PC_POS_BUF_GMEM_SIZE(A8XX, c.bytes_per_ccu[2]));
+    out.reg(VPC_BV_POS_BUF_GMEM_BASE(A8XX, c.bv_pos));
+    out.reg(VPC_BV_POS_BUF_GMEM_SIZE(A8XX, c.bytes_per_ccu[4]));
+    out.reg(PC_BV_POS_BUF_GMEM_SIZE(A8XX, c.bytes_per_ccu[4]));
+    out.packet(CP_THREAD_CONTROL, {CP_SET_THREAD_BR});
+    out.reg(RB_BUFFER_CNTL(A8XX, 0));
+    out.reg(RB_CLEAR_TARGET(A8XX, .clear_mode = CLEAR_MODE_GMEM));
+    out.reg(RB_BIN_FOVEAT(A8XX, 0));
+    out.packet(CP_SKIP_IB2_ENABLE_GLOBAL, {0});
+    out.packet(CP_SKIP_IB2_ENABLE_LOCAL, {0});
+}
+
+// tu6_emit_bin_size, tu6_emit_zs and tu6_emit_mrt. The draw IB owns
+// shader, sample-mask and raster state, while these registers define GMEM.
+void set_bin_mode(Writer& out, const Plan& plan, a6xx_render_mode mode)
+{
+    const auto w = plan.tile_width, h = plan.tile_height;
+    out.reg(GRAS_SC_BIN_CNTL(A8XX, .binw = w, .binh = h, .render_mode = mode,
+                             .force_lrz_write_dis = true, .buffers_location = BUFFERS_IN_GMEM,
+                             .force_lrz_dis = true));
+    out.reg(RB_CNTL(A8XX, .binw = w, .binh = h, .render_mode = mode,
+                    .force_lrz_write_dis = true, .buffers_location = BUFFERS_IN_GMEM));
+    out.reg(TPL1_BIN_SIZE(A8XX, .binw = w, .binh = h));
+    out.reg(TPL1_A2D_BIN_SIZE(A8XX, .binw = w, .binh = h));
+    out.reg(SP_BIN_SIZE(A8XX, .binw = w, .binh = h));
+    out.reg(RB_RESOLVE_CNTL_3(A8XX, .binw = w, .binh = h));
+}
+
+void set_attachments(Writer& out, const Pass& pass, const Plan& plan)
+{
+    const auto w = plan.tile_width, h = plan.tile_height;
+    for (uint32_t i = 0; i < pass.colors.size(); ++i) {
+        const auto info = pass.colors[i] ? format_info(pass.colors[i]->format) : FormatInfo{0, FMT6_NONE, WZYX};
+        out.reg(RB_MRT_BUF_INFO(A8XX, i, .color_format = a6xx_format(info.rb),
+                                .color_tile_mode = TILE6_3, .color_swap = WZYX));
+        out.reg(A6XX_SP_PS_MRT_REG(i, .color_format = a6xx_format(info.rb)));
+        out.reg(A6XX_RB_MRT_BASE_GMEM(i, plan.planes[i].offset));
+        out.reg(RB_MRT_GMEM_DIMENSION_REG(A8XX, i, .width = w, .height = h));
+    }
+    const auto depth_format = pass.depth ? DEPTH6_32 : DEPTH6_NONE;
+    out.reg(RB_DEPTH_BUFFER_INFO(A8XX, .depth_format = depth_format, .tilemode = TILE6_3));
+    out.reg(GRAS_SU_DEPTH_BUFFER_INFO(A8XX, .depth_format = depth_format));
+    out.reg(A6XX_RB_DEPTH_GMEM_BASE(plan.planes[depth_id].offset));
+    out.reg(RB_DEPTH_GMEM_DIMENSION(A8XX, .width = w, .height = h));
+    out.reg(RB_STENCIL_BUFFER_INFO(A8XX, .separate_stencil = pass.stencil.has_value(), .tilemode = TILE6_3));
+    out.reg(A6XX_RB_STENCIL_GMEM_BASE(plan.planes[stencil_id].offset));
+    out.reg(RB_STENCIL_GMEM_DIMENSION(A8XX, .width = w, .height = h));
+    out.reg(RB_RESOLVE_GMEM_DIMENSION(A8XX, .width = w, .height = h));
+}
+
+void set_scissor(Writer& out, Rect rect)
+{
+    const auto x2 = rect.x + rect.width - 1, y2 = rect.y + rect.height - 1;
+    out.reg(GRAS_SC_WINDOW_SCISSOR_TL(A8XX, .x = rect.x, .y = rect.y));
+    out.reg(GRAS_SC_WINDOW_SCISSOR_BR(A8XX, .x = x2, .y = y2));
+    out.reg(GRAS_A2D_SCISSOR_TL(A8XX, .x = rect.x, .y = rect.y));
+    out.reg(GRAS_A2D_SCISSOR_BR(A8XX, .x = x2, .y = y2));
+}
+
+void set_window(Writer& out, uint32_t x, uint32_t y)
+{
+    out.reg(A6XX_RB_WINDOW_OFFSET(.x = x, .y = y));
+    out.reg(A6XX_RB_RESOLVE_WINDOW_OFFSET(.x = x, .y = y));
+    out.reg(SP_WINDOW_OFFSET(A8XX, .x = x, .y = y));
+    out.reg(A6XX_TPL1_WINDOW_OFFSET(.x = x, .y = y));
+    out.reg(TPL1_A2D_WINDOW_OFFSET(A8XX, .x = x, .y = y));
+}
+
+void vsc_bases(Writer& out, uint64_t base, const VscLayout& vsc)
+{
+    const uint64_t draw = base + vsc.draw_offset, size = base + vsc.draw_size_offset;
+    out.packet(CP_SET_PSEUDO_REG, {
+        A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_PIPE_DATA_DRAW_BASE), lo(draw), hi(draw),
+        A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_SIZE_BASE), lo(size), hi(size),
+        A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_PIPE_DATA_PRIM_BASE), lo(base), hi(base),
+    });
+}
+
+void overflow_test(Writer& out, uint32_t reg, uint32_t pitch, uint64_t address)
+{
+    out.packet(CP_COND_WRITE5, {CP_COND_WRITE5_0_FUNCTION(WRITE_GE) | CP_COND_WRITE5_0_WRITE_MEMORY,
+                               reg, 0, pitch - vsc_pad, UINT32_MAX, lo(address), hi(address), pitch});
+}
+
+// tu6_emit_binning_pass and tu6_tile_render_begin, with concurrent binning
+// disabled. BV still advances its count before BR reads visibility.
+void binning_pass(Writer& out, const Pass& pass, const Plan& plan,
+                  const Resources& resources, const VscLayout& vsc)
+{
+    vsc_bases(out, resources.vsc.iova, vsc);
+    set_bin_mode(out, plan, BINNING_PASS);
+    set_scissor(out, {0, 0, pass.width, pass.height});
+    out.marker(RM6_BIN_VISIBILITY);
+    out.packet(CP_SET_VISIBILITY_OVERRIDE, {1});
+    out.packet(CP_SET_MODE, {1});
+    out.packet(CP_WAIT_FOR_IDLE);
+    out.reg(A6XX_VFD_RENDER_MODE(.render_mode = BINNING_PASS));
+    out.reg(VSC_BIN_SIZE(A8XX, .binw = plan.tile_width, .binh = plan.tile_height));
+    out.reg(A6XX_VSC_EXPANDED_BIN_CNTL(.nx = plan.tiles_x, .ny = plan.tiles_y));
+
+    std::array<uint32_t, num_vsc_pipes> records{};
+    for (uint32_t i = 0; i < records.size(); ++i) {
+        const auto& pipe = plan.pipes[i];
+        records[i] = lo(A6XX_VSC_PIPE_CONFIG_REG(i, .x = pipe.x, .y = pipe.y,
+                                                .w = pipe.width, .h = pipe.height).value);
+    }
+    out.registers(REG_A6XX_VSC_PIPE_CONFIG_REG(0), records);
+    out.reg(A6XX_VSC_PIPE_DATA_PRIM_STRIDE(vsc.prim_pitch));
+    out.reg(A6XX_VSC_PIPE_DATA_PRIM_LENGTH(vsc.prim_pitch - vsc_pad));
+    out.reg(A6XX_VSC_PIPE_DATA_DRAW_STRIDE(vsc.draw_pitch));
+    out.reg(A6XX_VSC_PIPE_DATA_DRAW_LENGTH(vsc.draw_pitch - vsc_pad));
+    out.reg(VSC_UNKNOWN_0D08(A8XX, 0));
+    out.event(VSC_BINNING_START);
+    set_window(out, 0, 0);
+    out.call(resources.binning_ib);
+    out.packet(CP_SET_DRAW_STATE, {CP_SET_DRAW_STATE__0_DISABLE |
+                                   CP_SET_DRAW_STATE__0_GROUP_ID(draw_group_const), 0, 0});
+    out.event(VSC_BINNING_END);
+    out.event(CACHE_CLEAN);
+    out.packet(CP_WAIT_FOR_IDLE);
+    out.packet(CP_WAIT_FOR_ME);
+    const auto overflow = resources.vsc_overflow.iova;
+    for (uint32_t i = 0; i < plan.pipes_x * plan.pipes_y; ++i) {
+        overflow_test(out, REG_A6XX_VSC_PIPE_DATA_DRAW_SIZE(i), vsc.draw_pitch, overflow);
+        overflow_test(out, REG_A6XX_VSC_PIPE_DATA_PRIM_SIZE(i), vsc.prim_pitch, overflow + 4);
+    }
+    out.packet(CP_WAIT_MEM_WRITES);
+    out.packet(CP_SET_VISIBILITY_OVERRIDE, {0});
+    out.packet(CP_SET_MODE, {0});
+
+    const auto visibility = resources.vsc.iova + vsc.visibility_offset;
+    out.packet(CP_REG_TO_MEM, {CP_REG_TO_MEM_0_REG(REG_A6XX_VSC_CHANNEL_VISIBILITY(0)) |
+                               CP_REG_TO_MEM_0_CNT(num_vsc_pipes), lo(visibility), hi(visibility)});
+    out.packet(CP_WAIT_MEM_WRITES);
+    out.packet(CP_WAIT_FOR_ME);
+    out.packet(CP_THREAD_CONTROL, {CP_SET_THREAD_BV});
+    out.packet(CP_EVENT_WRITE7, {CP_EVENT_WRITE7_0_EVENT(DUMMY_EVENT) | CP_EVENT_WRITE7_0_INC_BV_COUNT});
+    out.marker(RM7_BIN_VISIBILITY_END);
+    out.packet(CP_THREAD_CONTROL, {CP_SET_THREAD_BR});
+    out.packet(CP_BV_BR_COUNT_OPS, {CP_BV_BR_COUNT_OPS_0_OP(PIPE_BR_WAIT_FOR_BV)});
+    vsc_bases(out, resources.vsc.iova, vsc);
+    out.packet(CP_MEM_TO_SCRATCH_MEM, {num_vsc_pipes, 0, lo(visibility), hi(visibility)});
+}
+
+void test_visibility(Writer& out, uint32_t pipe, uint32_t slot)
+{
+    out.packet(CP_REG_TEST, {A6XX_CP_REG_TEST_0_SCRATCH_MEM_OFFSET(pipe) |
+                             A6XX_CP_REG_TEST_0_SOURCE(SOURCE_SCRATCH_MEM) |
+                             A6XX_CP_REG_TEST_0_BIT(slot) | A6XX_CP_REG_TEST_0_SKIP_WAIT_FOR_ME});
+}
+
+// tu6_emit_tile_select. Edge-pipe rows use the edge pipe's actual width.
+void select_tile(Writer& out, const Plan& plan, Rect tile, uint32_t tile_x, uint32_t tile_y,
+                 const VscLayout* vsc, uint32_t& pipe, uint32_t& slot)
+{
+    out.marker(RM6_BIN_RENDER_START, true);
+    set_bin_mode(out, plan, RENDERING_PASS);
+    out.reg(A6XX_VFD_RENDER_MODE(.render_mode = RENDERING_PASS));
+    set_scissor(out, tile);
+    set_window(out, tile_x * plan.tile_width, tile_y * plan.tile_height);
+    if (vsc) {
+        pipe = tile_y / plan.pipe_h * plan.pipes_x + tile_x / plan.pipe_w;
+        const auto p = plan.pipes[pipe];
+        slot = (tile_y - p.y) * p.width + tile_x - p.x;
+        out.packet(CP_WAIT_FOR_ME);
+        out.packet(CP_SET_MODE, {0});
+        out.packet(CP_SET_BIN_DATA5_OFFSET, {
+            CP_SET_BIN_DATA5_0_VSC_SIZE(p.width * p.height) | CP_SET_BIN_DATA5_0_VSC_N(slot) |
+            CP_SET_BIN_DATA5_0_VSC_MASK(1) | CP_SET_BIN_DATA5_0_ABS_MASK(ABS_MASK),
+            uint32_t{1} << slot, pipe * vsc->draw_pitch, pipe * 4, pipe * vsc->prim_pitch,
+        });
+    }
+    out.packet(CP_SET_VISIBILITY_OVERRIDE, {uint32_t(!vsc)});
+    out.packet(CP_SET_MODE, {0});
+}
+
+void blit_window(Writer& out, Rect rect, bool align)
+{
+    const uint32_t x2 = rect.x + rect.width, y2 = rect.y + rect.height;
+    out.reg(A6XX_RB_RESOLVE_CNTL_1(.x = align ? rect.x / 16 * 16 : rect.x,
+                                 .y = align ? rect.y / 4 * 4 : rect.y));
+    out.reg(A6XX_RB_RESOLVE_CNTL_2(.x = (align ? align_up(x2, 16) : x2) - 1,
+                                 .y = (align ? align_up(y2, 4) : y2) - 1));
+}
+
+a3xx_msaa_samples msaa(uint32_t samples)
+{
+    return a3xx_msaa_samples(std::countr_zero(samples));
+}
+
+// event_blit_setup/run, tu7_generic_layer_clear and tu_emit_resolve_group.
+// Close each group before reusing BUFFER_ID (including on another layer).
+void transfer(Writer& out, const Attachment& att, uint32_t id, const Plane& plane,
+              uint32_t layer, uint32_t samples, a6xx_blit_event_type type,
+              const Surface& surface, uint32_t surface_samples)
+{
+    const auto info = format_info(att.format);
+    const bool depth_stencil = id >= depth_id;
+    const auto swap = surface.tiled ? WZYX : a3xx_color_swap(info.swap);
+    if (type == BLIT_EVENT_CLEAR)
+        out.registers(REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0, att.clear);
+    out.reg(A6XX_RB_RESOLVE_GMEM_BUFFER_INFO(msaa(samples)));
+    out.reg(A6XX_RB_RESOLVE_CNTL_0(0));
+    out.reg(A6XX_RB_RESOLVE_OPERATION(.type = type, .sample_0 = depth_stencil, .depth = depth_stencil,
+                                    .clear_mask = type == BLIT_EVENT_CLEAR ? 0xfu : 0u, .buffer_id = id));
+    // The event uses sysmem format metadata even for a GMEM-only clear.
+    const auto sys_info = A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO(
+        .tile_mode = surface.tiled ? TILE6_3 : TILE6_LINEAR, .samples = msaa(surface_samples),
+        .color_swap = swap, .color_format = a6xx_format(info.rb));
+    const uint64_t base = surface.range.iova + surface.layer_stride * layer;
+    out.registers(sys_info.reg, {lo(sys_info.value), lo(base), hi(base), surface.row_pitch / 64});
+    out.registers(REG_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE, {0, 0, 0});
+
+    // No ABI GMEM IOVA participates in this sum on CHIP.A8XX.
+    const uint32_t offset = plane.offset + layer * plane.layer_stride;
+    out.reg(A6XX_RB_RESOLVE_GMEM_BUFFER_BASE(offset));
+    out.event(CCU_RESOLVE);
+    out.event(CCU_END_RESOLVE_GROUP);
+}
+
+enum class TilePhase { Load, Store };
+
+void transfer_tile(Writer& out, const Pass& pass, const Plan& plan, Rect region, TilePhase phase,
+                   bool binned, uint32_t pipe, uint32_t slot)
+{
+    for (uint32_t id = 0; id < plan.planes.size(); ++id) {
+        const auto& att = attachment(pass, id);
+        const bool load = phase == TilePhase::Load;
+        if (!att || (load ? att->load == LoadAction::DontCare : att->store == StoreAction::DontCare))
+            continue;
+
+        const bool gated = binned && att->allow_visibility_skip && att->load == LoadAction::Load &&
+                           att->store == StoreAction::Store;
+        size_t condition = 0;
+        if (gated) {
+            test_visibility(out, pipe, slot);
+            condition = out.begin_visibility_test();
+        }
+        blit_window(out, region, !load || att->load == LoadAction::Load);
+        for (uint32_t layer = 0; layer < pass.layers; ++layer) {
+            const auto& plane = plan.planes[id];
+            if (load) {
+                const bool clear = att->load == LoadAction::Clear;
+                Surface clear_surface{};
+                clear_surface.tiled = id >= depth_id;
+                transfer(out, *att, id, plane, layer, pass.samples,
+                         clear ? BLIT_EVENT_CLEAR : BLIT_EVENT_LOAD,
+                         clear ? clear_surface : att->backing, pass.samples);
+            } else {
+                if (resolves(att->store))
+                    transfer(out, *att, id, plane, layer, pass.samples, BLIT_EVENT_STORE, att->resolve, 1);
+                if (stores(att->store))
+                    transfer(out, *att, id, plane, layer, pass.samples, BLIT_EVENT_STORE, att->backing, pass.samples);
+            }
+        }
+        if (gated)
+            out.end_visibility_test(condition);
+    }
+}
+
+Rect intersect(Rect x, Rect y)
+{
+    const auto left = std::max(x.x, y.x), top = std::max(x.y, y.y);
+    const auto right = std::min(x.x + x.width, y.x + y.width);
+    const auto bottom = std::min(x.y + x.height, y.y + y.height);
+    return {left, top, right > left ? right - left : 0, bottom > top ? bottom - top : 0};
+}
+
+} // namespace
+
+CommandStream build(const Pass& pass, const Resources& resources)
+{
+    CommandStream result;
+    const auto layout = plan(pass);
+    if (!layout) {
+        result.error = BuildError::InvalidPass;
+        return result;
+    }
+    result.layout = *layout;
+    if (layout->use_sysmem)
+        return result;
+
+    const auto vsc = vsc_layout(resources.draw_pitch, resources.prim_pitch);
+    result.error = validate_resources(pass, *layout, resources, vsc);
+    if (result.error != BuildError::None)
+        return result;
+
+    Writer out(result.words);
+    begin_pass(out);
+    const bool binned = layout->hw_binning;
+    if (binned)
+        binning_pass(out, pass, *layout, resources, *vsc);
+    set_attachments(out, pass, *layout);
+
+    for (uint32_t y = 0; y < layout->tiles_y; ++y) {
+        for (uint32_t x = 0; x < layout->tiles_x; ++x) {
+            const Rect tile{x * layout->tile_width, y * layout->tile_height,
+                            layout->tile_width, layout->tile_height};
+            const auto region = intersect(area(pass), tile);
+            if (!region.width || !region.height)
+                continue;
+            uint32_t pipe = 0, slot = 0;
+            select_tile(out, *layout, region, x, y, binned ? &*vsc : nullptr, pipe, slot);
+            transfer_tile(out, pass, *layout, region, TilePhase::Load, binned, pipe, slot);
+            out.event(CCU_RESOLVE_CLEAN);
+            out.packet(CP_WAIT_FOR_IDLE);
+            out.call(resources.draw_ib);
+            if (binned)
+                out.marker(RM6_BIN_END_OF_DRAWS, true);
+            out.packet(CP_WAIT_FOR_IDLE);
+            transfer_tile(out, pass, *layout, region, TilePhase::Store, binned, pipe, slot);
+            out.packet(CP_WAIT_FOR_IDLE);
+            out.marker(RM6_BIN_RENDER_END);
+            if (result.words.size() > max_ib_words - 7) {
+                result.words.clear();
+                result.error = BuildError::CommandTooLarge;
+                return result;
+            }
+        }
+    }
+    // tu6_tile_render_end. Ring framing and the fence remain the caller's.
+    out.packet(CP_EVENT_WRITE7, {CP_EVENT_WRITE7_0_EVENT(DUMMY_EVENT) |
+                                (binned ? CP_EVENT_WRITE7_0_INC_BR_COUNT : 0u) |
+                                CP_EVENT_WRITE7_0_CLEAR_RENDER_RESOURCE |
+                                CP_EVENT_WRITE7_0_WRITE_DST(EV_DST_ONCHIP) |
+                                CP_EVENT_WRITE7_0_WRITE_ENABLED,
+                                resource_overflow_register, 0, 0});
+    out.event(CCU_RESOLVE_CLEAN);
+    return result;
+}
+
+} // namespace piano::a830::tiler

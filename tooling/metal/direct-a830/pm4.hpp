@@ -3,6 +3,7 @@
 
 #include "compiler.h"
 #include "piano_a830_direct.hpp"
+#include "tex/DirectTextureDescriptors.hpp"
 
 #include <vector>
 
@@ -24,6 +25,11 @@ struct Packet {
 // Consumes one canonical Gen8 PKT4 or PKT7 header and payload.
 bool read_packet(std::span<const uint32_t>& words, Packet& packet);
 uint32_t anchor_header();
+
+// Appends one Gen8 SP base register pair. Set indices are shared by the
+// shader and the caller's descriptor tables.
+void append_bindless_root(std::vector<uint32_t>& words, tex::BindPoint point,
+                          uint32_t set, GpuRange table);
 
 struct Dispatch {
     const piano_direct_shader& shader;

@@ -43,13 +43,13 @@ uint32_t address_word(SamplerAddress mode)
     throw std::invalid_argument("unsupported compute sampler address mode");
 }
 
-a6xx_tex_clamp hardware_address(uint32_t state)
+tex::AddressMode hardware_address(uint32_t state)
 {
     switch (state & 7) {
-    case 0: return A6XX_TEX_CLAMP_TO_EDGE;
-    case 2: return A6XX_TEX_REPEAT;
-    case 3: return A6XX_TEX_MIRROR_REPEAT;
-    case 4: return A6XX_TEX_CLAMP_TO_BORDER;
+    case 0: return tex::AddressMode::clamp_to_edge;
+    case 2: return tex::AddressMode::repeat;
+    case 3: return tex::AddressMode::mirror_repeat;
+    case 4: return tex::AddressMode::clamp_to_border;
     }
     throw std::invalid_argument("unsupported compute sampler address mode");
 }
@@ -97,23 +97,16 @@ ImageDescriptor image_descriptor(const ImageLayout& image, uint64_t address, boo
     return result;
 }
 
-ImageDescriptor sampler_descriptor(uint32_t state, bool integer)
+tex::SamplerDescriptor sampler_descriptor(uint32_t state, bool integer)
 {
-    const auto address_s = hardware_address(state >> 5);
-    const auto address_t = hardware_address(state >> 8);
-    ImageDescriptor descriptor{};
-    descriptor[0] = A8XX_TEX_SAMP_0_MIPMAPING_DIS |
-                    A8XX_TEX_SAMP_0_XY_MIN(!integer && (state & 2) ? A6XX_TEX_LINEAR : A6XX_TEX_NEAREST) |
-                    A8XX_TEX_SAMP_0_XY_MAG(!integer && (state & 4) ? A6XX_TEX_LINEAR : A6XX_TEX_NEAREST) |
-                    A8XX_TEX_SAMP_0_WRAP_S(address_s) |
-                    A8XX_TEX_SAMP_0_WRAP_T(address_t) |
-                    A8XX_TEX_SAMP_0_WRAP_R(A6XX_TEX_CLAMP_TO_EDGE);
-    if (address_s == A6XX_TEX_CLAMP_TO_BORDER || address_t == A6XX_TEX_CLAMP_TO_BORDER)
-        descriptor[2] = A8XX_TEX_SAMP_2_FASTBORDERCOLOREN |
-                        A8XX_TEX_SAMP_2_FASTBORDERCOLOR(A6XX_BORDER_COLOR_0_0_0_0);
-    // AIR lowering converts Metal pixel coordinates before sampling, so the
-    // hardware descriptor always receives normalized coordinates.
-    return descriptor;
+    // AIR converts Metal pixel coordinates before sampling.
+    return tex::pack_sampler({
+        .min_filter = !integer && (state & 2) ? tex::Filter::linear : tex::Filter::nearest,
+        .mag_filter = !integer && (state & 4) ? tex::Filter::linear : tex::Filter::nearest,
+        .s = hardware_address(state >> 5),
+        .t = hardware_address(state >> 8),
+        .max_lod = 0,
+    });
 }
 
 uint32_t sampler_state(const Sampler& sampler)

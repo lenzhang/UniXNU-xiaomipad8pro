@@ -28,11 +28,11 @@ struct FormatInfo {
 };
 
 // fd6_format_table.c texture encodings, in Format order.
-constexpr std::array<FormatInfo, 16> formats{{
+constexpr std::array<FormatInfo, 18> formats{{
     {1, 0x03}, {2, 0x0f}, {4, 0x30}, {4, 0x30, true},
     {4, 0x30, false, true}, {4, 0x30, true, true},
     {2, 0x17}, {4, 0x45}, {8, 0x62}, {4, 0x4a}, {8, 0x67}, {16, 0x82},
-    {4, 0x4b}, {4, 0x4c}, {4, 0x4a}, {4, 0x36, false, true},
+    {4, 0x4b}, {4, 0x4c}, {4, 0x4a}, {4, 0x36, false, true}, {2, 0x18}, {4, 0x33},
 }};
 
 const FormatInfo& format_info(Format format)
@@ -379,6 +379,18 @@ TextureDescriptor sampler_slot(const SamplerDescriptor& sampler)
     TextureDescriptor slot{};
     std::ranges::copy(sampler, slot.begin());
     return slot;
+}
+
+void DescriptorTable::set(uint32_t index, const TextureDescriptor& descriptor)
+{
+    if (index >= slots_.size())
+        throw std::invalid_argument("descriptor index exceeds table capacity");
+    slots_[index] = descriptor;
+}
+
+void DescriptorTable::set(uint32_t index, const SamplerDescriptor& sampler)
+{
+    set(index, sampler_slot(sampler));
 }
 
 } // namespace piano::a830::tex

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include "DirectGmemTiler.hpp"
+#include "GmemPass.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -9,36 +9,10 @@
 namespace piano::a830::tiler {
 namespace {
 
+using namespace pass_detail;
+
 constexpr uint32_t grid_max_w = 16416, grid_max_h = 16384;
 constexpr uint32_t blit_align_w = 16, blit_align_h = 4;
-constexpr uint32_t depth_id = 8, stencil_id = 9;
-
-struct FormatInfo {
-    uint32_t cpp, rb, swap, shader;
-};
-
-constexpr FormatInfo format_info(Format format)
-{
-    // fd6_format_table.c, a6xx_enums.xml. The 10-bit RB destination
-    // uses DEST, while SP uses the native (non-DEST) format.
-    switch (format) {
-    case Format::RGBA8:       return {4, 0x30, 0, 0x30};
-    case Format::BGRA8:       return {4, 0x30, 1, 0x30};
-    case Format::BGR10A2:     return {4, 0x37, 1, 0x36};
-    case Format::RGBA16Float: return {8, 0x62, 0, 0x62};
-    case Format::RGBA32Float: return {16, 0x82, 0, 0x82};
-    case Format::Depth32Float:return {4, 0x4a, 0, 0x4a};
-    case Format::Stencil8:    return {1, 0x05, 0, 0x05};
-    }
-    return {};
-}
-
-const std::optional<Attachment>& attachment(const Pass& pass, uint32_t id)
-{
-    if (id < depth_id)
-        return pass.colors[id];
-    return id == depth_id ? pass.depth : pass.stencil;
-}
 
 constexpr uint32_t div_up(uint32_t value, uint32_t divisor)
 {
@@ -48,26 +22,6 @@ constexpr uint32_t div_up(uint32_t value, uint32_t divisor)
 constexpr uint32_t align_up(uint32_t value, uint32_t alignment)
 {
     return div_up(value, alignment) * alignment;
-}
-
-constexpr bool resolves(StoreAction action)
-{
-    return action == StoreAction::MultisampleResolve || action == StoreAction::StoreAndMultisampleResolve;
-}
-
-constexpr bool stores(StoreAction action)
-{
-    return action == StoreAction::Store || action == StoreAction::StoreAndMultisampleResolve;
-}
-
-constexpr bool uses_backing(const Attachment& att)
-{
-    return att.load == LoadAction::Load || stores(att.store);
-}
-
-Rect area(const Pass& pass)
-{
-    return pass.render_area.value_or(Rect{0, 0, pass.width, pass.height});
 }
 
 bool valid_pass(const Pass& pass)
@@ -176,20 +130,31 @@ void choose_tiles(const Pass& pass, Plan& p, uint32_t align_w, uint32_t align_h,
     }
 }
 
-// tu_tiling_config_update_pipe_layout grows the smaller pipe dimension by
-// one until the rectangular grid needs at most 32 hardware pipe records.
+// Gen8 has 32 VSC pipes and a 32-bit absolute visibility mask per pipe.
 bool choose_pipes(Plan& p)
 {
-    p.pipe_w = p.pipe_h = 1;
-    p.pipes_x = p.tiles_x;
-    p.pipes_y = p.tiles_y;
-    while (p.pipes_x * p.pipes_y > num_vsc_pipes) {
-        if (p.pipe_w < p.pipe_h)
-            p.pipes_x = div_up(p.tiles_x, ++p.pipe_w);
-        else
-            p.pipes_y = div_up(p.tiles_y, ++p.pipe_h);
+    constexpr uint32_t bins_per_pipe = 32;
+    if (p.tiles_x * p.tiles_y > num_vsc_pipes * bins_per_pipe)
+        return false;
+
+    uint32_t best_area = bins_per_pipe + 1;
+    uint32_t best_aspect = bins_per_pipe;
+    for (uint32_t w = 1; w <= std::min(bins_per_pipe, p.tiles_x); ++w) {
+        for (uint32_t h = 1; h <= std::min(bins_per_pipe / w, p.tiles_y); ++h) {
+            const uint32_t nx = div_up(p.tiles_x, w), ny = div_up(p.tiles_y, h);
+            const uint32_t aspect = std::max(w, h) - std::min(w, h);
+            if (nx * ny > num_vsc_pipes || w * h > best_area ||
+                (w * h == best_area && aspect >= best_aspect))
+                continue;
+            best_area = w * h;
+            best_aspect = aspect;
+            p.pipe_w = w;
+            p.pipe_h = h;
+            p.pipes_x = nx;
+            p.pipes_y = ny;
+        }
     }
-    if (p.pipe_w * p.pipe_h > 32)
+    if (!p.pipe_w)
         return false;
 
     for (uint32_t y = 0; y < p.pipes_y; ++y) {
@@ -306,6 +271,8 @@ std::optional<Plan> plan(const Pass& pass)
     choose_tiles(pass, p, align_w, align_h, pixels);
     if (!p.tile_width)
         return fallback(Fallback::Capacity);
+    if (p.tiles_x * p.tiles_y > num_vsc_pipes * 32)
+        return fallback(Fallback::Visibility);
 
     const bool requires_binning = pass.transform_feedback || pass.primitive_query;
     const auto configure_binning = [&](Plan& candidate) {
@@ -313,7 +280,7 @@ std::optional<Plan> plan(const Pass& pass)
         candidate.hw_binning = possible && pass.binning != Binning::Disabled &&
             (candidate.tiles_x * candidate.tiles_y > 2 || requires_binning || pass.binning == Binning::Enabled);
         return (possible || candidate.tiles_x * candidate.tiles_y <= 2 || pass.binning == Binning::Disabled) &&
-               (!requires_binning || candidate.hw_binning);
+               (!(requires_binning || pass.binning == Binning::Enabled) || candidate.hw_binning);
     };
     if (!configure_binning(p))
         return fallback(Fallback::Visibility);
@@ -324,6 +291,7 @@ std::optional<Plan> plan(const Pass& pass)
         divided.tile_height = std::max(align_h, p.tile_height / pass.tile_divisor / align_h * align_h);
         divided.tiles_x = div_up(pass.width, divided.tile_width);
         divided.tiles_y = div_up(pass.height, divided.tile_height);
+        divided.pipe_w = divided.pipe_h = divided.pipes_x = divided.pipes_y = 0;
         divided.pipes = {};
         if (divided.tiles_x * divided.tiles_y <= 100 && configure_binning(divided))
             p = divided;

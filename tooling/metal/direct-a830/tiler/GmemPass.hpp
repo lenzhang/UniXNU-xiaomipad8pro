@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include "DirectGmemTiler.hpp"
+
+namespace piano::a830::tiler::pass_detail {
+
+inline constexpr uint32_t depth_id = 8, stencil_id = 9;
+
+struct FormatInfo {
+    uint32_t cpp, rb, swap;
+};
+
+constexpr FormatInfo format_info(Format format)
+{
+    // fd6_format_table.c, a6xx_enums.xml.
+    switch (format) {
+    case Format::RGBA8:       return {4, 0x30, 0};
+    case Format::BGRA8:       return {4, 0x30, 1};
+    case Format::BGR10A2:     return {4, 0x37, 1};
+    case Format::RGBA16Float: return {8, 0x62, 0};
+    case Format::RGBA32Float: return {16, 0x82, 0};
+    case Format::Depth32Float: return {4, 0x4a, 0};
+    case Format::Stencil8:    return {1, 0x05, 0};
+    }
+    return {0, 0xff, 0};
+}
+
+inline const std::optional<Attachment>& attachment(const Pass& pass, uint32_t id)
+{
+    if (id < depth_id)
+        return pass.colors[id];
+    return id == depth_id ? pass.depth : pass.stencil;
+}
+
+constexpr bool resolves(StoreAction action)
+{
+    return action == StoreAction::MultisampleResolve || action == StoreAction::StoreAndMultisampleResolve;
+}
+
+constexpr bool stores(StoreAction action)
+{
+    return action == StoreAction::Store || action == StoreAction::StoreAndMultisampleResolve;
+}
+
+constexpr bool uses_backing(const Attachment& att)
+{
+    return att.load == LoadAction::Load || stores(att.store);
+}
+
+inline Rect area(const Pass& pass)
+{
+    return pass.render_area.value_or(Rect{0, 0, pass.width, pass.height});
+}
+
+} // namespace piano::a830::tiler::pass_detail

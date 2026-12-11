@@ -12,7 +12,7 @@ namespace piano::a830::tex {
 enum class Format {
     r8_unorm, rg8_unorm, rgba8_unorm, rgba8_srgb, bgra8_unorm, bgra8_srgb,
     r16_float, rg16_float, rgba16_float, r32_float, rg32_float, rgba32_float,
-    r32_uint, r32_sint, depth32_float, bgr10a2_unorm,
+    r32_uint, r32_sint, depth32_float, bgr10a2_unorm, r16_uint, rgba8_uint,
 };
 
 enum class TextureType { d1, d2, d2_array, d3, cube, cube_array };
@@ -146,5 +146,18 @@ TextureDescriptors pack_texture(const TextureLayout& layout, const TextureView& 
 TextureDescriptor pack_typed_buffer(const TypedBufferView& view, GpuAllocation allocation);
 SamplerDescriptor pack_sampler(const SamplerSpec& sampler);
 TextureDescriptor sampler_slot(const SamplerDescriptor& sampler);
+
+enum class BindPoint { Compute, Graphics };
+
+// Index the same 64-byte heap from texture, sampler and image instructions.
+// Keep buffer residency and cache synchronization with the caller.
+class DescriptorTable {
+public:
+    explicit DescriptorTable(std::span<TextureDescriptor> slots) : slots_(slots) {}
+    void set(uint32_t index, const TextureDescriptor& descriptor);
+    void set(uint32_t index, const SamplerDescriptor& sampler);
+private:
+    std::span<TextureDescriptor> slots_;
+};
 
 } // namespace piano::a830::tex
