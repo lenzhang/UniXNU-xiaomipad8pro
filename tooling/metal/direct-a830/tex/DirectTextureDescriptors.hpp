@@ -15,7 +15,7 @@ enum class Format {
     r32_uint, r32_sint, depth32_float, bgr10a2_unorm, r16_uint, rgba8_uint,
 };
 
-enum class TextureType { d1, d2, d2_array, d3, cube, cube_array };
+enum class TextureType { d1, d2, d2_array, d3, cube, cube_array, d1_array };
 enum class LayoutMode { linear, tiled, ubwc };
 enum class Swizzle { red, green, blue, alpha, zero, one };
 using ComponentMapping = std::array<Swizzle, 4>;
@@ -38,7 +38,8 @@ struct TextureSpec {
     uint32_t layers = 1; // Face count for cubes, 1 for a 3D texture.
     uint32_t mip_levels = 1;
     bool mutable_format = false;
-    std::optional<LinearImport> linear_import; // Single-level 2D IOSurface plane.
+    std::optional<LinearImport> linear_import; // Single-sample, single-level 2D IOSurface plane.
+    uint32_t samples = 1; // A830 supports 2x and 4x for 2D and 2D-array textures.
 };
 
 struct MipLayout {

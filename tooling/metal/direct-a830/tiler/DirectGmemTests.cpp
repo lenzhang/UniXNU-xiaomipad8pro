@@ -138,6 +138,14 @@ void planner()
     stencil.stencil = Attachment{.format = Format::Stencil8};
     check(plan(stencil)->tile_width % 192 == 0, "single-byte stencil doubles tile width alignment");
 
+    Pass tuned{.width = 128, .height = 64, .samples = 4, .tune_bandwidth = true, .draw_count = 2};
+    tuned.colors[0] = Attachment{.load = LoadAction::Clear, .store = StoreAction::MultisampleResolve};
+    check(!plan(tuned)->use_sysmem, "small pass with enough transfer savings uses GMEM");
+    tuned.draw_bytes = UINT64_MAX;
+    check(plan(tuned)->fallback == Fallback::Bandwidth, "small pass with expensive draws stays in sysmem");
+    tuned.reads_own_attachments = true;
+    check(!plan(tuned)->use_sysmem, "framebuffer-local reads retain GMEM");
+
     std::mt19937 random(830);
     size_t tiled = 0;
     for (unsigned trial = 0; trial < 512; ++trial) {
@@ -170,7 +178,7 @@ struct Transfer {
 };
 
 struct Tile {
-    uint32_t x, y;
+    uint32_t x, y, scissor_top_left, scissor_bottom_right;
     std::vector<Transfer> before_draw, after_draw;
 };
 
@@ -193,7 +201,7 @@ Execution decode(std::span<const uint32_t> words, const Plan& plan,
     const auto qword = [](std::span<const uint32_t> data) { return uint64_t(data[0]) | (uint64_t(data[1]) << 32); };
     bool in_tile = false, drew = false, resolve_pending = false, closed = false;
     bool saw_binning_start = false, saw_binning_end = false, saw_bv = false, saw_wait = false;
-    bool scratch_ready = false;
+    bool scratch_ready = false, cb_disabled = false, render_cleanup = false;
     uint32_t thread = 0, scratch_pipe = 0, scratch_slot = 0, condition = 0;
     uint32_t pipe_count = 0, predicate_count = 0;
     uint32_t expected_pipe = 0, expected_slot = 0;
@@ -223,13 +231,13 @@ Execution decode(std::span<const uint32_t> words, const Plan& plan,
             check(data.size() == 1, "marker size");
             switch (data[0]) {
             case 2:
-                check(!in_tile && thread == 1 && !saw_binning_start, "binning marker on BR");
+                check(!in_tile && thread == 1 && cb_disabled && !saw_binning_start, "binning marker on BR");
                 break;
             case 15:
                 check(thread == 2 && saw_bv && !in_tile, "BV end marker follows count increment");
                 break;
             case 0x84:
-                check(!in_tile && thread == 1 && (!plan.hw_binning || (saw_wait && scratch_ready)),
+                check(!in_tile && thread == 1 && cb_disabled && (!plan.hw_binning || (saw_wait && scratch_ready)),
                       "GMEM tile starts after the BR wait");
                 in_tile = true;
                 drew = false;
@@ -298,6 +306,12 @@ Execution decode(std::span<const uint32_t> words, const Plan& plan,
             break;
         }
         case CP_REG_TEST:
+            if (data.size() == 3) {
+                check(!in_tile && thread == 1 && data[0] == 0x80000000 && data[1] == 4 && data[2] == 0,
+                      "clear the concurrent-binning predicate");
+                cb_disabled = true;
+                break;
+            }
             check(data.size() == 1 && in_tile && plan.hw_binning && scratch_ready, "visibility test uses populated scratch");
             scratch_pipe = data[0] & 0x3f;
             scratch_slot = (data[0] >> 20) & 31;
@@ -357,6 +371,7 @@ Execution decode(std::span<const uint32_t> words, const Plan& plan,
                     check(data.size() == 4 && !in_tile && thread == 1 && data[1] == 5 &&
                           data[2] == 0 && data[3] == 0 &&
                           data[0] == (0x09040001 | (plan.hw_binning ? 0x20000 : 0)), "render resource cleanup");
+                    render_cleanup = true;
                 }
                 break;
             case CCU_RESOLVE: {
@@ -374,6 +389,8 @@ Execution decode(std::span<const uint32_t> words, const Plan& plan,
                 const uint32_t xy = reg.at(REG_A6XX_RB_WINDOW_OFFSET);
                 tile.x = xy & 0x7fff;
                 tile.y = xy >> 16;
+                tile.scissor_top_left = reg.at(0x8235);
+                tile.scissor_bottom_right = reg.at(0x8236);
                 const uint64_t address = reg.at(0x88d8) | (uint64_t(reg.at(0x88d9)) << 32);
                 check((type != 2 || !address) && reg.at(0x88dc) == 0 &&
                       reg.at(0x88dd) == 0 && reg.at(0x88de) == 0, "memoryless clear and uncompressed flag state");
@@ -391,7 +408,7 @@ Execution decode(std::span<const uint32_t> words, const Plan& plan,
                 break;
             case CCU_RESOLVE_CLEAN:
                 check(!resolve_pending && data.size() == 1, "clean resolve cache after group close");
-                closed = words.empty();
+                closed = words.empty() && render_cleanup;
                 break;
             case CACHE_CLEAN: case CACHE_INVALIDATE7:
             case CCU_CLEAN_COLOR: case CCU_CLEAN_DEPTH:
@@ -431,7 +448,13 @@ Execution decode(std::span<const uint32_t> words, const Plan& plan,
 void verify_transfers(const Pass& pass, const Plan& plan, const Execution& execution, bool visible)
 {
     check(execution.tiles.size() == 6 && execution.conditional_blocks == 12, "fixture exercises six clipped tiles");
-    for (const auto& tile : execution.tiles) {
+    for (size_t i = 0; i < execution.tiles.size(); ++i) {
+        const auto& tile = execution.tiles[i];
+        const uint32_t x = uint32_t(i % 3) * 96, y = uint32_t(i / 3) * 64;
+        check(tile.x == x && tile.y == y, "one execution per tile in raster order");
+        check(tile.scissor_top_left == (std::max(x, 16u) | (std::max(y, 4u) << 16)) &&
+              tile.scissor_bottom_right == ((std::min(x + 96, 240u) - 1) |
+                                            ((std::min(y + 64, 92u) - 1) << 16)), "edge scissor clips to the render area");
         std::vector<Transfer> before, after;
         for (uint32_t id : {1u, 6u, 8u, 9u}) {
             if (id == 6 && !visible)
@@ -470,6 +493,11 @@ void packets()
     short_pass.colors[0] = Attachment{.load = LoadAction::Clear, .clear = {0xa1b2c3d4}};
     const auto clear_only = build(short_pass, {});
     check(!clear_only.words.empty() && !clear_only.layout.hw_binning, "unbinned clear without draw IBs or VSC scratch");
+    Pass wide_clear = short_pass;
+    wide_clear.width = 4800;
+    wide_clear.height = 400;
+    check(plan(wide_clear)->hw_binning && !build(wide_clear, {}).layout.hw_binning,
+          "automatic clear-only passes need no visibility scratch");
     const auto execution = decode(clear_only.words, clear_only.layout, {});
     check(execution.tiles.size() == 1 && execution.tiles[0].before_draw.size() == 1 &&
           execution.tiles[0].before_draw[0].clear == 0xa1b2c3d4, "clear value reaches the native payload");
@@ -595,6 +623,7 @@ void mutations()
     mutate(true, 0x88d6, 0, 0x10000000, any); // IOVA contamination of a raw GMEM offset
     mutate(true, 0x88d6, 0, 0x1000, any); // wrong plane/layer even if inside 3 MiB
     mutate(true, 0x9315, 0, 0x800000, any);
+    mutate(true, 0x8235, 0, 1, [](auto data) { return data[0] != 0; });
     mutate(true, 0x88d7, 2, 1, any); // high word of sysmem base
     mutate(true, 0x88d7, 0, 8, any); // destination sample count
     mutate(false, CP_SET_BIN_DATA5_OFFSET, 1, 2, any);

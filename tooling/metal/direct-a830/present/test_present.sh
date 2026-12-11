@@ -104,19 +104,22 @@ for arch in $arches; do
 done
 
 # ---- 4. the sanitizers --------------------------------------------------------------------------------------------------------
-sanitized="$out/direct-scanout-tests-sanitized"
-build "$sanitized" "$planner" arm64 -O1 -g -fobjc-arc -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
-  ${define[@]+"${define[@]}"}
-"$sanitized" "$library"
-echo "sanitizers: no AddressSanitizer or UndefinedBehaviorSanitizer report"
+for arch in $arches; do
+  sanitized="$out/direct-scanout-tests-$arch-sanitized"
+  build "$sanitized" "$planner" "$arch" -O1 -g -fobjc-arc -fsanitize=address,undefined \
+    -fno-sanitize-recover=undefined -fno-omit-frame-pointer ${define[@]+"${define[@]}"}
+  "$sanitized" "$library"
+  echo "$arch sanitizers: no AddressSanitizer or UndefinedBehaviorSanitizer report"
+done
 
 # ---- 5. mutation checks -------------------------------------------------------------------------------------------------------
 # A mutation is one exact replacement of text in a copy of a source; the copy is built and run, and the tests must fail with the
 # tag named. A mutation the tests take, or one that fails for another reason, fails this script.
 #   mutate SOURCE NAME "old text" "new text" OCCURRENCES TAG --planner-only
 #   mutate KERNELS NAME "old text" "new text" OCCURRENCES TAG          (the kernels: compiled, run quick against the arm64 tests)
+mutation_arch=${arches%% *}
 mutant_tests=$out/direct-scanout-tests-mutants
-build "$mutant_tests" "$planner" arm64 -O2 -fobjc-arc
+build "$mutant_tests" "$planner" "$mutation_arch" -O2 -fobjc-arc
 mutate() {
   local source=$1 name=$2 old=$3 new=$4 count=$5 tag=$6
   shift 6
@@ -133,7 +136,7 @@ if found != int(count):
 open(target, "w").write(text.replace(old, new))
 PY
   if [ "${1:-}" = --planner-only ]; then
-    build "$dir/tests" "$copy" arm64 -O1 -fobjc-arc
+    build "$dir/tests" "$copy" "$mutation_arch" -O1 -fobjc-arc
     set +e
     "$dir/tests" --planner-only > "$dir/run.log" 2>&1
     status=$?

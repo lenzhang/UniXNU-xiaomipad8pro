@@ -63,20 +63,29 @@ constexpr bool is_cube(TextureType type)
     return type == TextureType::cube || type == TextureType::cube_array;
 }
 
+constexpr bool is_1d(TextureType type)
+{
+    return type == TextureType::d1 || type == TextureType::d1_array;
+}
+
 struct Block {
     uint32_t width, height;
 };
 
 constexpr Block flag_block(const TextureSpec& spec, uint32_t cpp)
 {
-    if (spec.format == Format::rg8_unorm && !spec.mutable_format)
+    if (spec.format == Format::rg8_unorm && spec.samples == 1 && !spec.mutable_format)
         return {16, 8};
+    if (spec.samples > 1 && cpp / spec.samples <= 2)
+        return {16 / spec.samples, 4};
+    if (cpp == 32)
+        return {4, 2};
     return {cpp > 4 ? 64 / cpp : 16, 4};
 }
 
 void validate_spec(const TextureSpec& spec)
 {
-    if (static_cast<unsigned>(spec.type) > static_cast<unsigned>(TextureType::cube_array) ||
+    if (static_cast<unsigned>(spec.type) > static_cast<unsigned>(TextureType::d1_array) ||
         static_cast<unsigned>(spec.mode) > static_cast<unsigned>(LayoutMode::ubwc))
         throw std::invalid_argument("unknown texture type or layout mode");
 
@@ -87,9 +96,14 @@ void validate_spec(const TextureSpec& spec)
         !spec.mip_levels || spec.mip_levels > uint32_t(std::bit_width(std::max({spec.width, spec.height, spec.depth}))))
         throw std::invalid_argument("texture dimensions or mip count are out of range");
 
+    if (spec.samples != 1 && ((spec.samples != 2 && spec.samples != 4) ||
+        (spec.type != TextureType::d2 && spec.type != TextureType::d2_array) ||
+        spec.mip_levels != 1 || spec.linear_import))
+        throw std::invalid_argument("texture type or layout does not support this sample count");
+
     if ((!volume && spec.depth != 1) ||
         ((volume || spec.type == TextureType::d1 || spec.type == TextureType::d2) && spec.layers != 1) ||
-        (spec.type == TextureType::d1 && (spec.height != 1 || spec.format == Format::depth32_float)) ||
+        (is_1d(spec.type) && (spec.height != 1 || spec.format == Format::depth32_float)) ||
         (is_cube(spec.type) && (spec.width != spec.height || spec.layers % 6)) ||
         (spec.type == TextureType::cube && spec.layers != 6))
         throw std::invalid_argument("texture extents do not match the texture type");
@@ -133,7 +147,8 @@ uint32_t lod_fixed(float lod)
 uint32_t texture_type(TextureType type)
 {
     switch (type) {
-    case TextureType::d1: return 0; // A6XX_TEX_1D
+    case TextureType::d1:
+    case TextureType::d1_array: return 0; // A6XX_TEX_1D
     case TextureType::d2:
     case TextureType::d2_array: return 1;
     case TextureType::cube:
@@ -148,14 +163,15 @@ uint32_t texture_type(TextureType type)
 TextureLayout TextureLayout::create(const TextureSpec& spec)
 {
     validate_spec(spec);
-    const auto cpp = format_info(spec.format).bytes;
+    const auto format_bytes = format_info(spec.format).bytes;
+    const auto cpp = format_bytes * spec.samples;
     const bool volume = spec.type == TextureType::d3;
     const bool depth = spec.format == Format::depth32_float;
-    const bool rg8 = spec.format == Format::rg8_unorm && !spec.mutable_format;
-    const bool tiled = depth || (spec.mode != LayoutMode::linear && spec.type != TextureType::d1 &&
+    const bool rg8 = spec.format == Format::rg8_unorm && spec.samples == 1 && !spec.mutable_format;
+    const bool tiled = depth || (spec.mode != LayoutMode::linear && !is_1d(spec.type) &&
                                  spec.width >= linear_mip_threshold);
     // A830 lacks 8-bpp UBWC. FDL also disables UBWC for mipmapped volumes with Z > 1.
-    const bool ubwc = tiled && spec.mode == LayoutMode::ubwc && cpp != 1 &&
+    const bool ubwc = tiled && spec.mode == LayoutMode::ubwc && format_bytes > 1 && cpp <= 32 &&
                       spec.width >= linear_mip_threshold && (spec.depth == 1 || spec.mip_levels == 1);
 
     TextureLayout layout;
@@ -264,8 +280,9 @@ TextureDescriptors pack_texture(const TextureLayout& layout, const TextureView& 
     const bool volume = spec.type == TextureType::d3;
     const auto layers = range_count(view.base_layer, view.layer_count, volume ? mip.depth : spec.layers);
     const bool cube = is_cube(type);
-    if ((type == TextureType::d1) != (spec.type == TextureType::d1) ||
-        (type == TextureType::d2 && layers != 1) ||
+    if (is_1d(type) != is_1d(spec.type) ||
+        ((type == TextureType::d1 || type == TextureType::d2) && layers != 1)
+        || (spec.samples > 1 && type != TextureType::d2 && type != TextureType::d2_array) ||
         (type == TextureType::d3 && (!volume || view.base_layer || layers != mip.depth)) ||
         (volume && type != TextureType::d3 && (levels != 1 || cube)) ||
         (cube && (spec.width != spec.height || layers % 6)) ||
@@ -286,7 +303,7 @@ TextureDescriptors pack_texture(const TextureLayout& layout, const TextureView& 
     auto& d = result.sampled;
     d[0] = uint32_t(base);
     d[1] = uint32_t(base >> 32) | (hw_type << 17) | ((cube ? layers / 6 : layers) << 20);
-    d[2] = mip.width | (mip.height << 15);
+    d[2] = mip.width | (mip.height << 15) | (uint32_t(std::countr_zero(spec.samples)) << 30);
     d[3] = format_word(format, !tiled_layout || spec.mutable_format, view.swizzle);
     d[4] = (tiled_mip ? 3u : 0u) | (uint32_t(layout.tile_all()) << 4) | (uint32_t(format.srgb) << 5);
     d[5] = uint32_t(spec.mutable_format && tiled_mip) << 31;
@@ -311,7 +328,7 @@ TextureDescriptors pack_texture(const TextureLayout& layout, const TextureView& 
         const uint64_t flag_stride = layout.flag_layer_stride();
         if (mip.flag_pitch / 64 >= (1u << 8) || flag_stride / page >= (1u << 15))
             throw std::invalid_argument("UBWC metadata pitch exceeds its descriptor field");
-        const auto [block_width, block_height] = flag_block(spec, format.bytes);
+        const auto [block_width, block_height] = flag_block(spec, format.bytes * spec.samples);
         const uint64_t flag = allocation.iova + mip.flag_offset + flag_stride * view.base_layer;
         const auto log_w = uint32_t(std::bit_width(round_up_blocks(mip.width, block_width) - 1));
         const auto log_h = uint32_t(std::bit_width(round_up_blocks(mip.height, block_height) - 1));

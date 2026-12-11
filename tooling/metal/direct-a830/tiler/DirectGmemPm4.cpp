@@ -26,6 +26,7 @@ constexpr uint64_t va_limit = uint64_t{1} << 48;
 constexpr uint32_t max_ib_words = 0xfffff;
 constexpr uint32_t draw_group_const = 10;
 constexpr uint32_t resource_overflow_register = 5;
+constexpr uint32_t concurrent_binning_predicate = 1u << 2;
 
 uint32_t lo(uint64_t value) { return uint32_t(value); }
 uint32_t hi(uint64_t value) { return uint32_t(value >> 32); }
@@ -209,9 +210,11 @@ void begin_pass(Writer& out)
     out.reg(VPC_BV_POS_BUF_GMEM_BASE(A8XX, c.bv_pos));
     out.reg(VPC_BV_POS_BUF_GMEM_SIZE(A8XX, c.bytes_per_ccu[4]));
     out.reg(PC_BV_POS_BUF_GMEM_SIZE(A8XX, c.bytes_per_ccu[4]));
-    out.packet(CP_THREAD_CONTROL, {CP_SET_THREAD_BR});
+    out.packet(CP_THREAD_CONTROL, {CP_SET_THREAD_BR | CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE});
+    out.packet(CP_REG_TEST, {A6XX_CP_REG_TEST_0_PRED_UPDATE, concurrent_binning_predicate, 0});
     out.reg(RB_BUFFER_CNTL(A8XX, 0));
     out.reg(RB_CLEAR_TARGET(A8XX, .clear_mode = CLEAR_MODE_GMEM));
+    out.reg(GRAS_BIN_FOVEAT(A8XX, 0));
     out.reg(RB_BIN_FOVEAT(A8XX, 0));
     out.packet(CP_SKIP_IB2_ENABLE_GLOBAL, {0});
     out.packet(CP_SKIP_IB2_ENABLE_LOCAL, {0});
@@ -240,17 +243,21 @@ void set_attachments(Writer& out, const Pass& pass, const Plan& plan)
         const auto info = pass.colors[i] ? format_info(pass.colors[i]->format) : FormatInfo{0, FMT6_NONE, WZYX};
         out.reg(RB_MRT_BUF_INFO(A8XX, i, .color_format = a6xx_format(info.rb),
                                 .color_tile_mode = TILE6_3, .color_swap = WZYX));
+        // Every draw is GMEM-backed. Transfers use the separate RESOLVE
+        // registers. Clear the sysmem bases and UBWC state from earlier passes.
+        out.registers(REG_A6XX_RB_MRT_PITCH(i), {0, 0, 0, 0, plan.planes[i].offset});
+        out.registers(REG_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(i), {0, 0, 0});
         out.reg(A6XX_SP_PS_MRT_REG(i, .color_format = a6xx_format(info.rb)));
-        out.reg(A6XX_RB_MRT_BASE_GMEM(i, plan.planes[i].offset));
         out.reg(RB_MRT_GMEM_DIMENSION_REG(A8XX, i, .width = w, .height = h));
     }
     const auto depth_format = pass.depth ? DEPTH6_32 : DEPTH6_NONE;
     out.reg(RB_DEPTH_BUFFER_INFO(A8XX, .depth_format = depth_format, .tilemode = TILE6_3));
     out.reg(GRAS_SU_DEPTH_BUFFER_INFO(A8XX, .depth_format = depth_format));
-    out.reg(A6XX_RB_DEPTH_GMEM_BASE(plan.planes[depth_id].offset));
+    out.registers(REG_A6XX_RB_DEPTH_BUFFER_PITCH, {0, 0, 0, 0, plan.planes[depth_id].offset});
+    out.registers(REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, {0, 0, 0});
     out.reg(RB_DEPTH_GMEM_DIMENSION(A8XX, .width = w, .height = h));
     out.reg(RB_STENCIL_BUFFER_INFO(A8XX, .separate_stencil = pass.stencil.has_value(), .tilemode = TILE6_3));
-    out.reg(A6XX_RB_STENCIL_GMEM_BASE(plan.planes[stencil_id].offset));
+    out.registers(REG_A6XX_RB_STENCIL_BUFFER_PITCH, {0, 0, 0, 0, plan.planes[stencil_id].offset});
     out.reg(RB_STENCIL_GMEM_DIMENSION(A8XX, .width = w, .height = h));
     out.reg(RB_RESOLVE_GMEM_DIMENSION(A8XX, .width = w, .height = h));
 }
@@ -478,11 +485,14 @@ Rect intersect(Rect x, Rect y)
 CommandStream build(const Pass& pass, const Resources& resources)
 {
     CommandStream result;
-    const auto layout = plan(pass);
+    auto layout = plan(pass);
     if (!layout) {
         result.error = BuildError::InvalidPass;
         return result;
     }
+    if (pass.binning == Binning::Automatic && !resources.draw_ib.bytes && !resources.draw_ib.iova &&
+        !pass.transform_feedback && !pass.primitive_query)
+        layout->hw_binning = false;
     result.layout = *layout;
     if (layout->use_sysmem)
         return result;

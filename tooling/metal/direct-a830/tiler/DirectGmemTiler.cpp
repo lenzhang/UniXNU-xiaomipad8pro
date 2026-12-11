@@ -218,7 +218,7 @@ bool bandwidth_prefers_sysmem(const Pass& pass, Rect r)
     if (pass.draw_count >= 5)
         return false;
     return pass.draw_count == 0 ||
-           pass.draw_bytes <= (sysmem * pixels * 10 - gmem * pixels * 11) / 9;
+           pass.draw_bytes >= (sysmem * pixels * 10 - gmem * pixels * 11 + 8) / 9;
 }
 
 } // namespace

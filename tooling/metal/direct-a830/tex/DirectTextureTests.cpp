@@ -81,7 +81,8 @@ constexpr FormatPair formats[] = {
 fdl_view_type mesa_type(TextureType type)
 {
     switch (type) {
-    case TextureType::d1: return FDL_VIEW_TYPE_1D;
+    case TextureType::d1:
+    case TextureType::d1_array: return FDL_VIEW_TYPE_1D;
     case TextureType::d2:
     case TextureType::d2_array: return FDL_VIEW_TYPE_2D;
     case TextureType::d3: return FDL_VIEW_TYPE_3D;
@@ -97,14 +98,15 @@ void against_fdl(TextureSpec spec, pipe_format format, TextureView view = {})
     const fd_dev_id id{.chip_id = 0x44050001};
     const auto device = fd_dev_info(&id);
     const bool depth = format == PIPE_FORMAT_Z32_FLOAT;
-    const bool tiled = depth || (spec.mode != LayoutMode::linear && spec.type != TextureType::d1);
+    const bool tiled = depth || (spec.mode != LayoutMode::linear &&
+                                 spec.type != TextureType::d1 && spec.type != TextureType::d1_array);
     const bool ubwc = tiled && spec.mode == LayoutMode::ubwc &&
                       (format != PIPE_FORMAT_R8_UNORM || device.props.has_8bpp_ubwc);
     const fdl_image_params params{
-        .format = format, .tile_mode = tiled ? TILE6_3 : TILE6_LINEAR,
-        .nr_samples = 1, .width0 = spec.width, .height0 = spec.height, .depth0 = spec.depth,
-        .mip_levels = spec.mip_levels, .array_size = spec.layers, .is_3d = spec.type == TextureType::d3,
-        .ubwc = ubwc, .is_mutable = spec.mutable_format,
+        .format = format, .nr_samples = spec.samples, .width0 = spec.width, .height0 = spec.height,
+        .depth0 = spec.depth, .mip_levels = spec.mip_levels, .array_size = spec.layers,
+        .tile_mode = tiled ? TILE6_3 : TILE6_LINEAR, .ubwc = ubwc,
+        .is_3d = spec.type == TextureType::d3, .is_mutable = spec.mutable_format,
     };
     fdl_explicit_layout explicit_layout{};
     if (spec.linear_import) {
@@ -171,6 +173,16 @@ void layouts()
                 PIPE_FORMAT_Z32_FLOAT);
     against_fdl({.format = Format::rgba8_unorm, .type = TextureType::d1, .width = 133, .mip_levels = 8},
                 PIPE_FORMAT_R8G8B8A8_UNORM);
+    against_fdl({.type = TextureType::d1_array, .width = 93, .layers = 4, .mip_levels = 7},
+                PIPE_FORMAT_R8G8B8A8_UNORM,
+                {.type = TextureType::d1, .base_mip = 1, .base_layer = 3, .layer_count = 1});
+    for (const auto [format, mesa] : formats) {
+        for (uint32_t samples : {2u, 4u}) {
+            against_fdl({.format = format, .type = TextureType::d2_array, .mode = LayoutMode::ubwc,
+                         .width = 175, .height = 61, .layers = 3, .samples = samples},
+                        mesa, {.base_layer = 1});
+        }
+    }
     against_fdl({.format = Format::rg8_unorm, .mode = LayoutMode::ubwc, .width = 200, .height = 97,
                  .mip_levels = 8, .mutable_format = true}, PIPE_FORMAT_R8G8_UNORM);
     against_fdl({.format = Format::bgra8_unorm, .width = 77, .height = 61,
@@ -293,6 +305,8 @@ void invalid()
     rejects([] { TextureLayout::create({.width = 0}); });
     rejects([] { TextureLayout::create({.width = 16385}); });
     rejects([] { TextureLayout::create({.width = 1, .mip_levels = 2}); });
+    rejects([] { TextureLayout::create({.width = 16, .samples = 8}); });
+    rejects([] { TextureLayout::create({.width = 16, .mip_levels = 2, .samples = 4}); });
     rejects([] { TextureLayout::create({.type = TextureType::cube, .width = 32, .height = 32}); });
     rejects([] { TextureLayout::create({.width = 64, .linear_import = LinearImport{192, 0}}); });
     rejects([] { TextureLayout::create({.linear_import = LinearImport{64, 4}}); });
