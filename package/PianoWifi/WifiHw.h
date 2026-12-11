@@ -796,7 +796,7 @@ constexpr uint32_t kRxBufEntryWords = 2, kRxDmaDstEntryWords = 8;
 constexpr uint32_t kRxBufRbmFw = 4, kRxBufRbmSw1 = 6;
 constexpr uint32_t kRxBufAddrHiMask = 0xffu, kRxBufRbmShift = 8, kRxBufCookieShift = 12, kRxBufCookieMask = 0xfffffu;
 // How many of each this host makes (the chip's own host uses 2048/4096/1024; the firmware takes the sizes from the messages).
-constexpr uint32_t kRxRefillEntries = 512, kRxMacBufEntries = 512, kRxErrDstEntries = 128, kRxMonStatusEntries = 64;
+constexpr uint32_t kRxRefillEntries = 2048, kRxMacBufEntries = 2048, kRxErrDstEntries = 128, kRxMonStatusEntries = 64;
 constexpr uint32_t kRxBufferBytes = 2048, kRxRadios = 2;
 // The scan's diagnostics: the firmware's channel-information event (one at the start and one at the end of every channel visit:
 // its counters of busy and receiving cycles and its noise floor say whether the radio hears anything at all), and its radio

@@ -37,7 +37,11 @@ static_assert(kBaWindowMax - 1 <= kReoQueueBaWindowMask && kReoQueueExtCount == 
 constexpr uint32_t kBaTids = 8;                     // the QoS user priorities an agreement can name
 constexpr uint32_t kBaRequestBody = 9, kBaResponseBody = 9, kBaDelbaBody = 6;
 constexpr uint32_t kBaFrameSlot = 128;              // one response frame per TID in the action frame buffer
-constexpr uint32_t kBaDescBase = 0x0ba00000;        // the management frames' completion ids of the responses (TID in the low bits)
+// The responses' completion ids: WCN7860 keeps its pending management frames below 512, so this namespace is 256..319 — a 6-bit
+// serial number in the low bits of a base of 0x100, disjoint from the join machine's 1..255 and from the connection probes
+// (320..383) and the SA Query answer (384..447) that PianoWifi.cpp holds. Eight TIDs, sixty-four responses in flight at most.
+constexpr uint32_t kBaDescBase = 0x100u, kBaDescMask = 0xffffffc0u;
+static_assert(kBaDescBase + ~kBaDescMask < 512u && kBaDescBase % 64u == 0, "the block-ack response ids stay below 512");
 // piano-wifi-rxba's values
 enum BaMode : uint32_t { kBaModeOff = 0, kBaModeAccept = 1, kBaModeDecline = 2, kBaModeAcceptAmsdu = 3 };
 // The default (2026-12-12): A-MSDUs as asked. With the receive decapsulation in Ethernet the chip hands each subframe of an

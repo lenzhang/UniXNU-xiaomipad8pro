@@ -16,8 +16,9 @@
 namespace pianowifi {
 
 // The family's driver queue length given to configureOutputPullModel. The classq retains packets a pull cannot reserve.
-constexpr uint32_t kTxPullQueueSlots = 256;
-constexpr uint32_t kTxPullBatch = 32;
+// The queue and the batch follow the frame queue's depth (WifiNet.h): 1024 slots, 64 taken per turn of the output thread.
+constexpr uint32_t kTxPullQueueSlots = 1024;
+constexpr uint32_t kTxPullBatch = 64;
 
 // What piano_wifi_net_send answers when the TX ring is full (ENOBUFS; with the boundary's room probe, piano_wifi_net_tx_room,
 // only a race with the ring's other writer still reaches it — and that one raced frame keeps the push path's drop accounting).

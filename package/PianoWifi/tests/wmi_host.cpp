@@ -36,7 +36,7 @@ static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
 static constexpr uint64_t kBusBase = 0x20000000;        // the window's bus address, as piano-wifi-iova=1 gives it
-static constexpr uint32_t kWindowBytes = 4u << 20;
+static constexpr uint32_t kWindowBytes = 8u << 20;   // the receive buffers at the HE160 depths (WifiHw.h kRxRefillEntries)
 
 static uint32_t get32(const uint8_t *at)
 {

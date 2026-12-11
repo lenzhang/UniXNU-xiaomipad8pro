@@ -5,6 +5,7 @@
 // an access point — the order of the commands, every field the firmware reads, the waits, the retries, the refusals, a
 // disconnect, a stop, and the teardown each time.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. sta_host.cpp -o /tmp/sta_host && /tmp/sta_host
+#include "WifiBa.h"
 #include "WifiProfile.h"
 #include "WifiSta.h"
 #include "WifiUserControl.h"
@@ -1787,8 +1788,77 @@ static void testWifi6HeWidthKeepsVht80()
   CHECK((m.startInfo & kWmiChanInfoAllowVht) == kWmiChanInfoAllowVht);
 }
 
+// WCN7860 keeps its pending management frames in identifiers below 512 — it cuts WMI_MGMT_TX_SEND_CMD's desc_id into 0..511 —
+// so the driver's four management namespaces must stay inside that range and never answer to more than one of them: the join's
+// 1..255 (WifiSta.h kStaDescMax), the block-ack responses' 256..319 (WifiBa.h kBaDescBase), the connection probes' 320..383
+// and the SA Query answers' 384..447 (PianoWifi.cpp holds those two at 5137 and 5141, mirrored here because a host test cannot
+// read the kext's source). After the firmware's cut a completion of a level-8 namespace still names its own namespace, and the
+// join machine never consumes one (staOnEvent answers false, wrapped counter or not).
+static void testDescNamespaces()
+{
+  constexpr uint32_t kProbeBase = 0x140u, kProbeMask = 0xffffffc0u;   // PianoWifi.cpp:5137, the connection probes
+  constexpr uint32_t kSaqBase = 0x180u, kSaqMask = 0xffffffc0u;       // PianoWifi.cpp:5141, the SA Query answers
+  CHECK(kStaDescMax == 0xffu && kBaDescBase == 0x100u && kBaDescMask == 0xffffffc0u);
+  CHECK(kBaDescBase + ~kBaDescMask == 0x13fu && kProbeBase + ~kProbeMask == 0x17fu && kSaqBase + ~kSaqMask == 0x1bfu);
+  CHECK(kStaDescMax < 512u && (kBaDescBase + ~kBaDescMask) < 512u && (kProbeBase + ~kProbeMask) < 512u &&
+        (kSaqBase + ~kSaqMask) < 512u);
+  unsigned claimed = 0;
+  for (uint32_t id = 0; id < 512u; ++id) {   // disjoint: no identifier answers to more than one namespace
+    unsigned owners = 0;
+    if (id >= 1u && id <= kStaDescMax) ++owners;
+    if ((id & kBaDescMask) == kBaDescBase) ++owners;
+    if ((id & kProbeMask) == kProbeBase) ++owners;
+    if ((id & kSaqMask) == kSaqBase) ++owners;
+    CHECK(owners <= 1u);
+    claimed += owners;
+  }
+  CHECK(claimed == kStaDescMax + 3u * 64u);   // 255 of the join's, 64 of each level-8 namespace
+
+  // the firmware's cut keeps nine bits: a level-8 identifier still names its own namespace, never the join's
+  for (uint32_t serial = 0; serial < 64u; ++serial) {
+    CHECK(((kBaDescBase | serial) & 0x1ffu & kBaDescMask) == kBaDescBase);
+    CHECK(((kProbeBase | serial) & 0x1ffu & kProbeMask) == kProbeBase);
+    CHECK(((kSaqBase | ((serial + 1u) & ~kSaqMask)) & 0x1ffu & kSaqMask) == kSaqBase);   // the answer's own serial, as staSaQueryTurn gives it
+    CHECK(((kBaDescBase | serial) & 0x1ffu) > kStaDescMax);
+    CHECK(((kProbeBase | serial) & 0x1ffu) > kStaDescMax);
+    CHECK(((kSaqBase | ((serial + 1u) & ~kSaqMask)) & 0x1ffu) > kStaDescMax);
+  }
+
+  // the join machine's own identifiers stay below 0x100 and postFrame turns around at 255 instead of walking into a level-8
+  // namespace; a completion of 256..511 is never consumed here, wrapped counter or not.
+  Model m;
+  m.networks();
+  m.deauthAfterUpMs = 1500;   // the access point ends it after the station is up: the join finishes with its own frames
+  m.begin(fastOptions());
+  CHECK(m.run() == kStaDone && m.sta.descId < 0x100u);
+  m.sta.step = kStaAuth;
+  m.sta.txCompletions = 0;
+  auto completion = [&](uint32_t id) {
+    return Model::fixed(kWmiTagMgmtTxComplEvent, {id, kWmiMgmtTxStatusOk, 0, 0, 0});
+  };
+  m.sta.descId = 5u;
+  m.sta.descWrapped = false;
+  for (uint32_t id = 1u; id <= 5u; ++id) CHECK(staOnEvent(m.sta, kWmiEvtMgmtTxCompletion, completion(id).data(), 24, m.now));
+  CHECK(m.sta.txCompletions == 5);
+  CHECK(!staOnEvent(m.sta, kWmiEvtMgmtTxCompletion, completion(6).data(), 24, m.now) && m.sta.txCompletions == 5);
+  m.sta.descWrapped = true;   // the counter turned around: the whole range it has used may still come back
+  for (uint32_t id = 1u; id <= kStaDescMax; ++id) CHECK(staOnEvent(m.sta, kWmiEvtMgmtTxCompletion, completion(id).data(), 24, m.now));
+  CHECK(m.sta.txCompletions == 5 + kStaDescMax);
+  for (uint32_t id = 256u; id < 512u; ++id) {
+    CHECK(!staOnEvent(m.sta, kWmiEvtMgmtTxCompletion, completion(id).data(), 24, m.now));
+    CHECK(!staOnEvent(m.sta, kWmiEvtMgmtTxCompletion, completion(id).data(), 24, m.now) && m.sta.descId == 5u);
+  }
+  CHECK(m.sta.txCompletions == 5 + kStaDescMax);   // none of 256..511 was consumed
+  m.sta.descId = kStaDescMax;
+  m.sta.descWrapped = false;
+  m.sta.outLength = 0;
+  CHECK(stadetail::postFrame(m.sta, kStaFrameAuth, 30, kDot11Auth) && m.sta.descId == 1u && m.sta.descWrapped);
+  CHECK(stadetail::postFrame(m.sta, kStaFrameAuth, 30, kDot11Auth) && m.sta.descId == 2u && m.sta.descWrapped);
+}
+
 int main()
 {
+  testDescNamespaces();
   testUserStopCycles();
   testDeauthDuringRejoin();
   testMidJoinDeauthRetry();

@@ -102,9 +102,11 @@ int main()
   assert(l4 < l5 && l5 < l6 && l6 < l7 && l7 <= l8 && l8 < (64u << 20));
   assert(exercise(c, 0x9ee00000, false, true) == l8);   // alternate alignment in the physical bypass path
   c.rx = c.dp = c.reoPool = false;
-  assert(exercise(c, kIovaWindowBase, false, false) < l8);
+  const uint32_t l8RingsOff = exercise(c, kIovaWindowBase, false, false);
+  assert(l8RingsOff < l8);   // the rings are the data path's and the receive side's own bytes (WifiDp.h, WifiHw.h)
   c.imageSegments = kMhiMaxSegments;
-  assert(exercise(c, kIovaWindowBase, false, false) > l8);
+  const uint32_t l8MaxSegments = exercise(c, kIovaWindowBase, false, false);
+  assert(l8MaxSegments > l8RingsOff && l8MaxSegments < (64u << 20));   // the firmware's own segments grow the window
   c.imageSegments = kMhiMaxSegments + 1;
   assert(!dmaWindowBytes(c));
   c.imageSegments = 1;
@@ -116,7 +118,9 @@ int main()
   // OS4.0.5 pinned AMSS, PHY and AUX sizes, including the modeled WLFW retry region, RDDM, and the REO pool.
   constexpr uint32_t imageSegments = (6930496 - kMhiSblBytes + kMhiSegBytes - 1) / kMhiSegBytes;
   const DmaConfig production{8, imageSegments, 290816, 61440, true, true, true, true, true, true};
-  for (uint32_t mib : {42u, 50u}) {
+  // The window the driver takes for this firmware: piano-wifi-dma's value, or the computed one (PianoWifi.cpp:2636) — 60 MiB
+  // with these ring depths, inside the 64 MiB the SMMU window is cut to. The two capacities are the ones the images boot with.
+  for (uint32_t mib : {50u, 58u}) {
     const uint32_t capacity = mib << 20;
     uint32_t mostUsed = 0;
     for (uint64_t base : {uint64_t(kIovaWindowBase), uint64_t(0x9ee00000)})
@@ -126,9 +130,8 @@ int main()
           exercise(production, base, dpFirst, calTail, capacity, &used);
           if (used > mostUsed) mostUsed = used;
         }
+    printf("probe %u MiB: uses at most %u bytes, %u spare\n", mib, mostUsed, capacity - mostUsed);
     assert(capacity - mostUsed >= (2u << 20));
-    printf("wifi DMA layout: %u MiB arena uses at most %u bytes in eight allocation orders, %u bytes spare\n",
-           mib, mostUsed, capacity - mostUsed);
   }
 
   printf("wifi DMA layout: levels 4-8 use %u/%u/%u/%u/%u MiB with the fixture firmware and enabled rings\n",

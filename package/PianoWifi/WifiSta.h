@@ -96,6 +96,12 @@ inline uint32_t staAssociationGeneration(uint32_t saeArmed, uint32_t current)
 enum StaClass : uint32_t { kStaClass5 = 0, kStaClassRadar = 1, kStaClass24 = 2, kStaClassWeak5 = 3 };
 constexpr unsigned kStaCandidatesMax = 6;
 
+// WCN7860 keeps its pending management frames in a small identifier space: the firmware takes WMI_MGMT_TX_SEND_CMD's desc_id
+// into 0..511, so every management namespace of this driver must stay below 512 and be disjoint from the others. The join
+// machine's own counters use 1..255 and wrap there (WifiSta.h postFrame); the block-ack responses, the connection probes and
+// the SA Query answers hold 256..447 (WifiBa.h, PianoWifi.cpp) — a completion above 255 is never one of the join's frames.
+constexpr uint32_t kStaDescMax = 0xffu;
+
 inline const char *staClassName(uint32_t c)
 {
   switch (c) {
@@ -335,6 +341,7 @@ struct Sta {
   uint32_t peerId = 0, hwPeerId = 0;
   VdevStartResp startResp;
   uint32_t tries = 0, descId = 0, lastFrameCheck = 0;
+  bool descWrapped = false;           // postFrame has wrapped the descriptor counter: completions may name any id of 1..255
   uint16_t seq = 0;
   bool frameOut = false;                // the current frame went out (its answer is waited for)
   bool authAnswered = false, assocAnswered = false, peerAssocConf = false;
@@ -695,7 +702,13 @@ inline bool postFrame(Sta &s, unsigned which, uint32_t length, uint8_t subtype)
   const StaDma &d = s.env.frame[which];
   MgmtTx tx;
   tx.vdevId = s.options.vdevId;
-  tx.descId = ++s.descId;
+  // the firmware's own pending-management-frame ids are below 512: the counter turns around at 255 instead of walking into
+  // the block-ack, connection-probe and SA Query namespaces (256..447), and once it has turned around every id of 1..255
+  // may still come back as a completion of ours.
+  const bool wrapped = s.descId >= kStaDescMax;
+  s.descId = wrapped ? 1u : s.descId + 1u;
+  s.descWrapped = s.descWrapped || wrapped;
+  tx.descId = s.descId;
   tx.freq = 0;   // the device's own channel
   tx.bus = d.bus;
   tx.frame = d.va;
@@ -1344,7 +1357,9 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
   case kWmiEvtMgmtTxCompletion: {
     MgmtTxComplete c;
     if (!assocParseMgmtTxComplete(c, payload, length)) return false;
-    if (!c.descId || c.descId > s.descId) return false;   // not one of ours
+    // the join's own ids are 1..255 (postFrame): anything from 256 up belongs to another namespace — a block-ack response, a
+    // connection probe, the SA Query answer — and is never consumed here, whether or not the counter has wrapped.
+    if (!c.descId || c.descId > (s.descWrapped ? kStaDescMax : s.descId)) return false;   // not one of ours
     ++s.txCompletions;
     if (c.status == kWmiMgmtTxStatusOk) ++s.txAcked;
     s.txLastStatus = c.status;

@@ -31,9 +31,12 @@
 
 namespace pianowifi {
 
-constexpr uint32_t kDpTclEntries = 256, kDpTxCompEntries = 512, kDpReoEntries = 256, kDpReoExcEntries = 128,
-                   kDpRelEntries = 512, kDpIdleEntries = 1024, kDpReoCmdEntries = 256, kDpReoStatusEntries = 2048;
-constexpr uint32_t kDpTxBuffers = 256, kDpTxBufferBytes = 2048;
+// The data path's depths for HE160: four of the access point's 256-MPDU block-ack windows stand in the transmit side at once
+// (the buffers and the TCL ring), and the receive side holds four windows of subframes before this host drains them. Before
+// 2026-12-12 one window filled the whole transmit pool, so level8Transmit found no buffer 35593 times in a bulk transfer.
+constexpr uint32_t kDpTclEntries = 1024, kDpTxCompEntries = 2048, kDpReoEntries = 2048, kDpReoExcEntries = 128,
+                   kDpRelEntries = 2048, kDpIdleEntries = 2048, kDpReoCmdEntries = 256, kDpReoStatusEntries = 2048;
+constexpr uint32_t kDpTxBuffers = 1024, kDpTxBufferBytes = 2048;
 static_assert(kDpTxBufferBytes % kDpPayloadAlign == 0);
 static_assert(kDpTxCompEntries > kDpTxBuffers && kDpRelEntries >= kRxRefillEntries);
 constexpr uint32_t kDpLinkReturnEntries = 64;   // ath12k DP_WBM_RELEASE_RING_SIZE

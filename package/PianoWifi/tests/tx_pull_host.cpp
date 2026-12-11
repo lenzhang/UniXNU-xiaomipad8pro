@@ -107,22 +107,24 @@ static void testFullStop(uint32_t mode)
 {
   TxPullModel pull;
   pull.configure(mode);
-  NetQueue ring;
+  static NetQueue ring;   // 1024 slots of the frame size (WifiNet.h): static so the model's stack stays small
   FakeFamily family{pull, ring, {}, 0};
-  for (unsigned i = 0; i < 300; ++i) family.classq.push_back(60);
+  netQueueClear(ring);   // the mode's two runs share this model's queue (both are called from main)
+  const unsigned queued = kNetQueueSlots + 44;   // more than the driver's queue can hold
+  for (unsigned i = 0; i < queued; ++i) family.classq.push_back(60);
   const uint32_t rc = family.outputStart(true);
   if (mode) {
     // The classq retains everything above the driver's capacity. One full stop is counted.
     CHECK(rc == kIOReturnNoResources);
     CHECK(pull.outputStartCalls == 1 && pull.dequeued == kNetQueueSlots - 1 && pull.fullStops == 1);
     CHECK(family.dropped == 0 && netQueueCount(ring) == kNetQueueSlots - 1);
-    CHECK(family.classq.size() == 300 - (kNetQueueSlots - 1));
+    CHECK(family.classq.size() == queued - (kNetQueueSlots - 1));
     CHECK(pull.signals == 0);
   } else {
     // mode 0: nothing pulled at all (the family stays push; outputPacket answers the errno per frame)
     CHECK(rc == kIOReturnSuccess);
     CHECK(pull.outputStartCalls == 1 && pull.dequeued == 0 && pull.fullStops == 0);
-    CHECK(family.classq.size() == 300 && netQueueCount(ring) == 0);
+    CHECK(family.classq.size() == queued && netQueueCount(ring) == 0);
   }
 }
 
@@ -131,7 +133,7 @@ static void testPushRefusal()
   TxPullModel pull;
   pull.configure(0);
   CHECK(!pull.active());
-  NetQueue ring;
+  static NetQueue ring;   // 1024 slots of the frame size (WifiNet.h): static so the model's stack stays small
   FakeFamily family{pull, ring, {}, 0};
   for (unsigned i = 0; i < kNetQueueSlots - 1; ++i) CHECK(family.send(true, 60) == 0);   // the ring fills
   CHECK(family.send(true, 60) == ENOBUFS);   // the push path's answer when the ring is full
@@ -148,7 +150,7 @@ static void testSustainedLoad()
   TxPullModel pull;
   pull.configure(1);
   CHECK(pull.active());
-  NetQueue ring;
+  static NetQueue ring;   // 1024 slots of the frame size (WifiNet.h): static so the model's stack stays small
   FakeFamily family{pull, ring, {}, 0};
   const unsigned total = 4000;
   for (unsigned i = 0; i < total; ++i) family.classq.push_back(60);
@@ -169,10 +171,10 @@ static void testSignalAndDrain()
   TxPullModel pull;
   pull.configure(1);
   CHECK(pull.active());
-  NetQueue ring;
+  static NetQueue ring;   // 1024 slots of the frame size (WifiNet.h): static so the model's stack stays small
   FakeFamily family{pull, ring, {}, 0};
-  // A transmit turn frees at most its budget of slots, and never more than the ring holds (the budget is a whole full queue
-  // since 2026-12-12; it was 64 frames).
+  // A transmit turn frees at most its budget of slots, and never more than the ring holds (the budget is half the queue since
+  // 2026-12-12; it was 64 frames).
   const unsigned turnFrees = kNetTxTurnBudget < kNetQueueSlots - 1 ? kNetTxTurnBudget : kNetQueueSlots - 1;
   const unsigned total = kNetQueueSlots + 2 * turnFrees;
   for (unsigned i = 0; i < total; ++i) family.classq.push_back(60);
@@ -208,7 +210,7 @@ static void testRoomRace()
   // else dequeued.
   TxPullModel pull;
   pull.configure(1);
-  NetQueue ring;
+  static NetQueue ring;   // 1024 slots of the frame size (WifiNet.h): static so the model's stack stays small
   FakeFamily family{pull, ring, {}, 0};
   for (unsigned i = 0; i < kNetQueueSlots - 1; ++i) CHECK(family.send(true, 60) == 0);   // the ring fills
   family.classq.push_back(60);
@@ -233,7 +235,7 @@ static void testReservedRoom()
   CHECK(strstr(state, " reserve=1"));
 
   const uint8_t frame[60] = {};
-  NetQueue ring;
+  static NetQueue ring;   // 1024 slots of the frame size (WifiNet.h): static so the model's stack stays small
   for (unsigned i = 0; i < kNetQueueSlots - 3; ++i) CHECK(netQueuePut(ring, frame, sizeof frame, false));
   CHECK(netQueueRoom(ring) == 2);
   CHECK(netQueueReserve(ring, 1));
@@ -260,46 +262,47 @@ static void testBatchDequeue()
 {
   TxPullModel pull;
   pull.configure(1, 1);
-  NetQueue ring;
+  static NetQueue ring;   // 1024 slots of the frame size (WifiNet.h): static so the model's stack stays small
   FakeFamily family{pull, ring, {}, 0};
-  CHECK(kTxPullBatch == 32 && kNetTxTurnBudget == 256 && kNetQueueSlots == 256);
+  CHECK(kTxPullBatch == 64 && kNetTxTurnBudget == 512 && kNetQueueSlots == 1024);
   const uint32_t fill = kNetQueueSlots - 1 - kTxPullBatch - 1;
   for (uint32_t i = 0; i < fill; ++i) CHECK(family.send(true, 60) == 0);
   for (uint32_t i = 0; i < 70; ++i) family.classq.push_back(14 + i);
   family.injectEapol = true;
   CHECK(family.outputStart(true) == kIOReturnNoResources);
-  CHECK(family.largestBatch == 32 && pull.dequeued == 32 && family.classq.size() == 38);
+  CHECK(family.largestBatch == kTxPullBatch && pull.dequeued == kTxPullBatch &&
+        family.classq.size() == 70 - kTxPullBatch);
   CHECK(netQueueRoom(ring) == 0 && ring.reserved == 0 && family.dropped == 0);
   for (uint32_t i = 0; i < fill; ++i) netQueuePop(ring, true);
   CHECK(netQueuePeek(ring)->eapol);
   netQueuePop(ring, true);
-  for (uint32_t i = 0; i < 32; ++i) {
+  for (uint32_t i = 0; i < kTxPullBatch; ++i) {
     CHECK(netQueuePeek(ring)->length == 14 + i);
     netQueuePop(ring, true);
   }
   family.classq.push_back(13);  // malformed packet leaves one unused credit in a short pull
   CHECK(family.outputStart(true) == kIOReturnSuccess);
-  CHECK(family.classq.empty() && netQueueCount(ring) == 38 && ring.reserved == 0 && ring.reservation == 0);
-  for (uint32_t i = 32; i < 70; ++i) {
+  CHECK(family.classq.empty() && netQueueCount(ring) == 70 - kTxPullBatch && ring.reserved == 0 && ring.reservation == 0);
+  for (uint32_t i = kTxPullBatch; i < 70; ++i) {
     CHECK(netQueuePeek(ring)->length == 14 + i);
     netQueuePop(ring, true);
   }
-  CHECK(!netQueueCount(ring) && netQueueRoom(ring) == 255 && pull.dequeued == 71);
+  CHECK(!netQueueCount(ring) && netQueueRoom(ring) == kNetQueueSlots - 1 && pull.dequeued == 71);
   CHECK(pull.fullStops == 1 && family.dropped == 0);
 
-  CHECK(netQueueReserveBatch(ring, 100, 32) == 32 && netQueueConsumeReservation(ring, 100));
-  CHECK(ring.reserved == 31);
+  CHECK(netQueueReserveBatch(ring, 100, kTxPullBatch) == kTxPullBatch && netQueueConsumeReservation(ring, 100));
+  CHECK(ring.reserved == kTxPullBatch - 1);
   netQueueClear(ring);  // a link change invalidates every unused credit
-  CHECK(netQueueReserveBatch(ring, 101, 32) == 32);
+  CHECK(netQueueReserveBatch(ring, 101, kTxPullBatch) == kTxPullBatch);
   CHECK(!netQueueConsumeReservation(ring, 100) && !netQueueRelease(ring, 100));
-  CHECK(ring.reserved == 32 && netQueueRelease(ring, 101) && netQueueRoom(ring) == 255);
+  CHECK(ring.reserved == kTxPullBatch && netQueueRelease(ring, 101) && netQueueRoom(ring) == kNetQueueSlots - 1);
 }
 
 static void testNonFullRefusalsKeepPulling()
 {
   TxPullModel pull;
   pull.configure(1);
-  NetQueue ring;
+  static NetQueue ring;   // 1024 slots of the frame size (WifiNet.h): static so the model's stack stays small
   FakeFamily family{pull, ring, {}, 0};
   // the link is down: the room probe says 0 and the pull stops before a dequeue — the classq keeps all three frames
   family.classq.push_back(13);   // EMSGSIZE (too short) once the link is up
@@ -322,7 +325,7 @@ static void testNotConfigured()
   pull.configure(1);
   pull.configured = false;   // the family refused configureOutputPullModel: outputPacket as before
   CHECK(!pull.active());
-  NetQueue ring;
+  static NetQueue ring;   // 1024 slots of the frame size (WifiNet.h): static so the model's stack stays small
   FakeFamily family{pull, ring, {}, 0};
   for (unsigned i = 0; i < 8; ++i) family.classq.push_back(60);
   CHECK(family.outputStart(true) == kIOReturnSuccess && pull.dequeued == 0);
@@ -333,25 +336,29 @@ static void testNotConfigured()
 
 static void testTurnBudget()
 {
-  // One transmit turn sends a whole full queue (kNetTxTurnBudget, a full queue's worth since 2026-12-12): at the 64 frames of
-  // before it took four turns — four of the ladder's control passes, about 1.2 ms each — for the same frames, which held the
-  // host's transmit at 79 MB/s on HE160. Each turn is still one signal, never one a frame.
-  CHECK(kNetTxTurnBudget == 256 && kNetQueueSlots == 256 && kNetTxTurnBudget >= kNetQueueSlots - 1);
+  // One transmit turn sends kNetTxTurnBudget frames (WifiNet.h): half the queue since 2026-12-12, so a full queue is two turns
+  // of the ladder's thread. At the 64 frames of before it took four turns — four of the ladder's control passes, about 1.2 ms
+  // each — for the same frames, which held the host's transmit at 79 MB/s on HE160. Each turn is still one signal, never one a
+  // frame.
+  CHECK(kNetTxTurnBudget == 512 && kNetQueueSlots == 1024 && kNetTxTurnBudget < kNetQueueSlots - 1);
   TxPullModel pull;
   pull.configure(1);
-  NetQueue ring;
+  static NetQueue ring;   // 1024 slots of the frame size (WifiNet.h): static so the model's stack stays small
   FakeFamily family{pull, ring, {}, 0};
   const uint8_t frame[60] = {};
   for (unsigned i = 0; i < kNetQueueSlots - 1; ++i) CHECK(netQueuePut(ring, frame, sizeof frame, false));
   family.transmitTurn(true, true);
-  CHECK(netQueueCount(ring) == 0 && ring.sent == kNetQueueSlots - 1 && ring.dropped == 0 && family.signals == 1);
+  CHECK(netQueueCount(ring) == kNetQueueSlots - 1 - kNetTxTurnBudget && ring.sent == kNetTxTurnBudget &&
+        ring.dropped == 0 && family.signals == 1);
+  family.transmitTurn(true, true);
+  CHECK(netQueueCount(ring) == 0 && ring.sent == kNetQueueSlots - 1 && family.signals == 2);
   for (unsigned i = 0; i < 100; ++i) CHECK(netQueuePut(ring, frame, sizeof frame, false));   // under the budget: ends with the queue
   family.transmitTurn(true, true);
-  CHECK(netQueueCount(ring) == 0 && ring.sent == kNetQueueSlots - 1 + 100 && family.signals == 2);
+  CHECK(netQueueCount(ring) == 0 && ring.sent == kNetQueueSlots - 1 + 100 && family.signals == 3);
   // frames the station cannot send yet are dropped by the turn and free their slots the same way
   for (unsigned i = 0; i < 5; ++i) CHECK(netQueuePut(ring, frame, sizeof frame, false));
   family.transmitTurn(true, false);
-  CHECK(netQueueCount(ring) == 0 && ring.sent == kNetQueueSlots - 1 + 100 && ring.dropped == 5 && family.signals == 3);
+  CHECK(netQueueCount(ring) == 0 && ring.sent == kNetQueueSlots - 1 + 100 && ring.dropped == 5 && family.signals == 4);
 }
 
 static void testFormat()

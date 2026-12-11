@@ -340,11 +340,12 @@ inline const char *netEapolMessageName(uint32_t message)
 // ---------------------------------------------------------------------------------------------- the frame queue
 // Frames handed in by other threads (en0's output, the 802.1X port's EAPOL_TX) for the ladder's thread to send; a fixed ring
 // of copies. EAPOL frames may go out before the port is open; the others only after.
-constexpr uint32_t kNetQueueSlots = 256;
-// The most frames one transmit turn of the ladder's thread sends (PianoWifi.cpp level8Transmit): a full queue. Behind it are
-// 256 transmit buffers and 256 TCL entries (WifiDp.h), so a turn hands the firmware all the queue holds. 64 until 2026-12-12:
-// at about 1.2 ms a turn that held the host's transmit at 79 MB/s (64 frames of 1502 B a turn), a quarter of HE160's wire.
-constexpr uint32_t kNetTxTurnBudget = 256;
+constexpr uint32_t kNetQueueSlots = 1024;
+// The most frames one transmit turn of the ladder's thread sends (PianoWifi.cpp level8Transmit): half the queue. Behind it are
+// 1024 transmit buffers and 1024 TCL entries (WifiDp.h), four of the access point's 256-MPDU block-ack windows, so a turn
+// hands the firmware what it can hold without waiting for an agreement's window to drain. 64 until 2026-12-12: at about
+// 1.2 ms a turn that held the host's transmit at 79 MB/s (64 frames of 1502 B a turn), a quarter of HE160's wire.
+constexpr uint32_t kNetTxTurnBudget = 512;
 struct NetFrame {
   uint16_t length = 0;
   bool eapol = false;

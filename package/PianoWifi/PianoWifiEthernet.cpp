@@ -66,7 +66,9 @@ IOReturn ifaceStartOutputThread(IONetworkInterface *, UInt32) __asm("__ZN18IONet
 IOReturn ifaceStopOutputThread(IONetworkInterface *, UInt32) __asm("__ZN18IONetworkInterface16stopOutputThreadEj");
 
 namespace {
-constexpr UInt64 kLinkSpeed = 150 * 1000000ULL;      // what a 2.4 GHz link of this chip reaches; macOS shows it, nothing more
+// The link speed en0 reports: this chip's 2x2 HE160 PHY rate. ifnet's baudrate, TCP's auto-tuning and the scheduler's queue
+// sizes are built from it, so a 2.4 GHz 150 Mbps figure left them sized for a tenth of the radio's real width; macOS shows it too.
+constexpr UInt64 kLinkSpeed = 2400ULL * 1000000ULL;
 constexpr uint64_t kWaitNs = 2ULL * 1000 * 1000 * 1000;
 
 static_assert(pianowifi::kTxPullRingFull == ENOBUFS, "kTxPullRingFull is the full ring's answer (ENOBUFS)");
@@ -289,7 +291,9 @@ void PianoWifiEthernet::receiveFrame(const uint8_t *frame, uint32_t length, bool
     note("in: frame %llu, %u bytes, type %#06x, %s", fRxFrames, length, unsigned(frame[12] << 8 | frame[13]),
          (frame[0] & 1) ? "group addressed" : "to us");
   }
-  if ((fRxFrames & 255) == 0) counters("every 256 frames in");
+  // every 256 frames while the transfer warms up (the first 1024), every 65536 after: on pad1 (2026-12-12) the 256-frame
+  // cadence put 3080 synchronous IOLog lines on the radio worker inside 70 s of bulk HE160 traffic.
+  if (fRxFrames <= 1024 ? (fRxFrames & 255) == 0 : (fRxFrames & 65535) == 0) counters("frames in");
 }
 
 void PianoWifiEthernet::flushRxBatch()
@@ -313,7 +317,8 @@ void PianoWifiEthernet::flushRxBatch()
   }
   fRxFrames += submitted;
   fRxDrops += dropped;
-  if ((fRxBatch.batches & 127) == 1 || (dropped && fRxBatch.drops == dropped)) {
+  if ((fRxBatch.batches <= 512 ? (fRxBatch.batches & 127) == 1 : (fRxBatch.batches & 16383) == 1) ||
+      (dropped && fRxBatch.drops == dropped)) {
     const auto &s = fRxBatch.sizes;
     note("WifiLink RX batches=%llu largest=%u drops=%llu sizes 1=%llu 2=%llu 4=%llu 8=%llu 16=%llu 32=%llu 64=%llu",
          fRxBatch.batches, fRxBatch.largest, fRxBatch.drops, s[0], s[1], s[2], s[3], s[4], s[5], s[6]);
@@ -415,7 +420,7 @@ int PianoWifiEthernet::sendOutput(mbuf_t packet, uint64_t ticket)
     return rc;
   }
   ++fTxFrames;
-  if ((fTxFrames & 255) == 0) counters("every 256 frames out");
+  if (fTxFrames <= 1024 ? (fTxFrames & 255) == 0 : (fTxFrames & 65535) == 0) counters("frames out");
   return 0;
 }
 

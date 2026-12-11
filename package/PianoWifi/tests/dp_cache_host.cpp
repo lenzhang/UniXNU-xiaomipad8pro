@@ -15,7 +15,7 @@ using namespace pianowifi;
 // The device and the WC alias use memory directly. The cached alias changes only on a simulated invalidate; the device
 // sees CPU writes to that alias only on a simulated clean. The same line walker runs in the arm64e maintenance routines.
 struct Model {
-  static constexpr uint32_t bytes = 4u << 20;
+  static constexpr uint32_t bytes = 8u << 20;   // the rings and the pools at the HE160 depths (WifiDp.h, WifiHw.h)
   static constexpr uint32_t bus = 0x20000000;
   static Model *active;
   uint8_t *memory = static_cast<uint8_t *>(std::aligned_alloc(64, bytes));
@@ -250,11 +250,12 @@ static void testPoolAndDrain()
   Model m(false);
   Dp &dp = m.dp;
   const uint8_t frame[64] = {};
-  CHECK(dp.tcl.entries == 256 && kDpTxBuffers == 256 && dp.txComp.entries == 512 && dp.rel3.entries == 512);
+  CHECK(dp.tcl.entries == kDpTclEntries && kDpTxBuffers == 1024 && dp.txComp.entries == kDpTxCompEntries &&
+        dp.rel3.entries == kDpRelEntries);
   for (unsigned round = 0; round != 3; ++round) {
     const uint32_t initialComp = dp.txComp.ours;
-    for (uint32_t i = 0; i < 256; ++i) {
-      if (i == 255) {
+    for (uint32_t i = 0; i < kDpTxBuffers; ++i) {
+      if (i == kDpTxBuffers - 1) {
         CHECK(!dpSend(dp, m.io, frame, sizeof frame));  // TCL keeps an empty slot
         *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;
       }
@@ -268,14 +269,14 @@ static void testPoolAndDrain()
     }
     *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;
     CHECK(!dpSend(dp, m.io, frame, sizeof frame) && dp.st.txNoBuffer == round + 1);
-    *dp.txComp.theirs = ((initialComp + 256) % dp.txComp.entries) * dp.txComp.words;
+    *dp.txComp.theirs = ((initialComp + kDpTxBuffers) % dp.txComp.entries) * dp.txComp.words;
     unsigned passes = 0;
     CHECK(!dpDrain([&] {
       ++passes;
       return dpPoll(dp, m.io, [](auto...) { CHECK(false); });
     }, [] { return false; }));
-    CHECK(passes == 2 && dp.st.txCompletions == (round + 1) * 256 && dp.st.txBadCookie == 0 && dp.txNext == 0);
-    CHECK(dp.activity(DpMsiRing::tcl).entries == (round + 1) * 256);
+    CHECK(passes == 2 && dp.st.txCompletions == (round + 1) * kDpTxBuffers && dp.st.txBadCookie == 0 && dp.txNext == 0);
+    CHECK(dp.activity(DpMsiRing::tcl).entries == (round + 1) * kDpTxBuffers);
     CHECK(std::none_of(std::begin(dp.tx), std::end(dp.tx), [](DpTxBuf b) { return b.busy; }));
   }
 

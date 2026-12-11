@@ -92,7 +92,7 @@ static std::vector<uint8_t> ethFrame(uint16_t type, uint32_t payload, uint8_t fi
 
 static void testTxOutcomes()
 {
-  constexpr uint32_t bytes = 2u << 20;
+  constexpr uint32_t bytes = 4u << 20;   // the data path's rings and pools at the HE160 depths (WifiDp.h)
   auto *window = static_cast<uint8_t *>(std::aligned_alloc(1u << 20, bytes));
   Arena arena;
   arenaInit(arena, window, 0x2000'0000ull, bytes);
@@ -142,7 +142,7 @@ static void testTxOutcomes()
 
 static void testAttribution()
 {
-  const uint32_t bytes = 2u << 20;
+  const uint32_t bytes = 4u << 20;   // the data path's rings and pools at the HE160 depths (WifiDp.h)
   auto *window = static_cast<uint8_t *>(std::aligned_alloc(1u << 20, bytes));
   Arena arena;
   arenaInit(arena, window, 0x2000'0000ull, bytes);
@@ -211,7 +211,7 @@ static void testAttribution()
 
 static void testSplitRingMsi()
 {
-  const uint32_t bytes = 2u << 20;
+  const uint32_t bytes = 4u << 20;   // the data path's rings and pools at the HE160 depths (WifiDp.h)
   auto *window = static_cast<uint8_t *>(std::aligned_alloc(1u << 20, bytes));
   Arena arena;
   arenaInit(arena, window, 0x2000'0000ull, bytes);
@@ -297,7 +297,7 @@ int main()
   testSplitRingMsi();
   testRxReportCadence();
   // ---- the window: one arena, as the kext's (bus addresses above 4 GiB, to see the high bits carried)
-  const uint32_t bytes = 8u << 20;
+  const uint32_t bytes = 16u << 20;   // the receive buffers and the data path's pools at the HE160 depths (WifiHw.h, WifiDp.h)
   uint8_t *window = static_cast<uint8_t *>(std::aligned_alloc(1u << 20, bytes));
   Arena arena;
   arenaInit(arena, window, 0x1'2340'0000ull, bytes);
@@ -918,8 +918,8 @@ int main()
   // ---- block by block (boot 10c's reset): the trace comes before each block's first access, and the owner may stop early
   {
     Arena a2;
-    uint8_t *w2 = static_cast<uint8_t *>(std::aligned_alloc(1u << 20, 4u << 20));
-    arenaInit(a2, w2, 0x2000'0000ull, 4u << 20);
+    uint8_t *w2 = static_cast<uint8_t *>(std::aligned_alloc(1u << 20, 12u << 20));
+    arenaInit(a2, w2, 0x2000'0000ull, 12u << 20);   // three data-path plans at the HE160 depths, one window each (WifiDp.h)
     Dp d2;
     CHECK(dpPlan(d2, a2, &rx));
     Chip c2;

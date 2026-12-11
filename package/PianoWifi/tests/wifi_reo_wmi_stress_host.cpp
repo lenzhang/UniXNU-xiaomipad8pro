@@ -101,7 +101,10 @@ void testReleaseAccounting()
     rings.post(dp.rel3, bus, rx.rbm, cookie, 0);
     wmiPut(entry, 2, release);
   };
-  for (uint32_t round = 0; round < 128; ++round) {
+  // One full lap of the release ring (four entries a round, kDpRelEntries deep since 2026-12-12): the wrap is what the
+  // accounting has to survive.
+  const uint32_t rounds = kDpRelEntries / 4;
+  for (uint32_t round = 0; round < rounds; ++round) {
     for (uint32_t kind = 0; kind < 3; ++kind) {
       const uint32_t cookie = rings.takeBuffer();
       uint8_t *buffer = rx.refillVa[cookie];
@@ -120,10 +123,11 @@ void testReleaseAccounting()
     rings.checkAllBuffersPosted();
   }
   const auto &st = dp.st;
-  CHECK(st.relEntries == 512 && st.relRecycled == 384 && st.relOther == 128);
-  CHECK(st.relDelivered == 128 && releasedFrames == 128 && st.relReoError[0] == 128);
-  CHECK(st.relBySource[kDpRelSrcReo] == 128 && st.relBySource[kDpRelSrcRxdma] == 256 && st.relBySource[kDpRelSrcFw] == 128);
-  CHECK(st.relRxdmaError[3] == 256 && st.relGroup == 256 && st.relUnicast == 128);
+  CHECK(st.relEntries == kDpRelEntries && st.relRecycled == 3 * rounds && st.relOther == rounds);
+  CHECK(st.relDelivered == rounds && releasedFrames == rounds && st.relReoError[0] == rounds);
+  CHECK(st.relBySource[kDpRelSrcReo] == rounds && st.relBySource[kDpRelSrcRxdma] == 2 * rounds &&
+        st.relBySource[kDpRelSrcFw] == rounds);
+  CHECK(st.relRxdmaError[3] == 2 * rounds && st.relGroup == 2 * rounds && st.relUnicast == rounds);
   CHECK(st.relRecorded == kDpRelRecords && st.rel[1].info13 == 0x20000004 && st.rel[2].info13 == 0x20000000);
   CHECK(!st.rel[3].descRead && dp.rel3.ours == 0 && *dp.rel3.theirs == 0);
   std::printf("Release: %u entries, %u recycled, %u delivered, %u RXDMA decrypt errors\n", st.relEntries, st.relRecycled,
@@ -156,11 +160,16 @@ struct SequenceWindow {
 
 void testRingExhaustion()
 {
-  constexpr uint32_t rounds = 64, rxBurst = kDpReoEntries - 1, excBurst = kDpReoExcEntries - 1;
+  constexpr uint32_t rounds = 64, excBurst = kDpReoExcEntries - 1;
   constexpr uint32_t linksPerBurst = 2, buffersPerLink = 3, poolSize = kRxRefillEntries - 1;
   constexpr uint32_t firstExceptions = excBurst + linksPerBurst * (buffersPerLink - 1);
-  constexpr uint32_t heldCount = poolSize - rxBurst - firstExceptions;
+  constexpr uint32_t heldCount = 125;   // the buffers the round holds back, inside the exception ring's burst
+  // The refill pool and the reorder ring are the same depth now (2048 each, WifiHw.h and WifiDp.h), so a burst that fills the
+  // ring would take every buffer of the pool and leave nothing held. The round posts what the pool can supply with the
+  // exception budget and the held set left over, and the reorder ring keeps the room the block-ack windows need.
+  constexpr uint32_t rxBurst = poolSize - firstExceptions - heldCount;
   static_assert(heldCount > 0 && heldCount + 1 <= excBurst && buffersPerLink <= kDpMsdusPerLink);
+  static_assert(rxBurst > 0 && rxBurst < kDpReoEntries - 1);
   static_assert(rounds * rxBurst > 10000 && rounds * (poolSize - rxBurst) > 10000);
 
   ReceiveRings rings;
@@ -201,7 +210,9 @@ void testRingExhaustion()
     CHECK(*refill.head == *refill.tail);
     const uint32_t excHead = *dp.reoExc.theirs, rxHead = *dp.reo.theirs;
     CHECK(!rings.tryPost(dp.reoExc, rx.refillBus[held[0]], rx.rbm, held[0], sequence.dropStatus(outside)));
-    CHECK(!rings.tryPost(dp.reo, rx.refillBus[held[0]], rx.rbm, held[0], 0));
+    // the reorder ring is four block-ack windows deep (WifiDp.h): the round's burst leaves it room, which is what a
+    // 256-MPDU window needed on pad1 (reo_exceptions=39 when the ring was one window's depth)
+    CHECK((dp.reo.ours + 1u) % dp.reo.entries != *dp.reo.theirs / dp.reo.words);
     CHECK(*dp.reoExc.theirs == excHead && *dp.reo.theirs == rxHead);
     for (uint32_t i = 0; i < 32; ++i) {
       uint32_t cookie = poolSize;

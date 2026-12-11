@@ -2315,7 +2315,8 @@ struct SaqRing {
 
 static int saqTurn(Model &m, StaSaQueryFlight &fl, std::vector<uint8_t> &slot, SaqRing &ring, uint64_t now)
 {
-  return staSaQueryTurn(m.sta, fl, slot.data(), uint32_t(slot.size()), now, 0x0bd00000u, 0xfff00000u,
+  // the SA Query namespace is 384..447 (PianoWifi.cpp kSaqDescBase): WCN7860 keeps its pending management frames below 512
+  return staSaQueryTurn(m.sta, fl, slot.data(), uint32_t(slot.size()), now, 0x180u, 0xffffffc0u,
                         [&](const uint8_t *f, uint32_t length, uint32_t id) { return ring.send(f, length, id); });
 }
 
@@ -2348,7 +2349,7 @@ static void testSaQueryResponse()
     CHECK(r[0] == 0xd0 && r[1] == 0x40 && dot11CcmpParse(r.data() + 24, c) && c.pn == 1 && c.keyId == 0);
     CHECK(r[32] == 8 && r[33] == 1 && r[34] == 0x12 && r[35] == 0x34);
     CHECK(std::memcmp(r.data() + 4, kAp5, 6) == 0 && std::memcmp(r.data() + 10, kOwn, 6) == 0 && std::memcmp(r.data() + 16, kAp5, 6) == 0);
-    CHECK(ring.ids[0] == 0x0bd00001u);
+    CHECK(ring.ids[0] == 0x181u && ring.ids[0] < 512u);   // inside the SA Query namespace, below the firmware's 512
   }
   CHECK(!m.sta.saq.pending && m.sta.saq.txPn == 1 && m.sta.seq == uint16_t(seq0 + 1) && m.sta.saq.sent == 1);
   CHECK(saqTurn(m, fl, slot, ring, now + 6) == kSaQueryIdle && ring.frames.size() == 1);   // never twice
@@ -2362,14 +2363,14 @@ static void testSaQueryResponse()
   CHECK(m.sta.saq.busy == 1 && m.sta.saq.txId[0] == 0x56 && m.sta.saq.txId[1] == 0x78);
   CHECK(saqTurn(m, fl, slot, ring, now + 200) == kSaQueryIdle && slot == slotInFlight);
   // an unrelated completion id and one with the wrong id do not free the slot; the right one does
-  CHECK(!staSaQueryComplete(fl, 0x0bd00063u, true) && fl.unmatched == 1 && fl.descId == 0x0bd00001u);
-  CHECK(staSaQueryComplete(fl, 0x0bd00001u, true) && fl.acked == 1 && fl.descId == 0);
-  CHECK(!staSaQueryComplete(fl, 0x0bd00001u, true) && fl.unmatched == 2);   // a second completion of it counts as unmatched
+  CHECK(!staSaQueryComplete(fl, 0x1bfu, true) && fl.unmatched == 1 && fl.descId == 0x181u);   // an id of the namespace, not this flight's
+  CHECK(staSaQueryComplete(fl, 0x181u, true) && fl.acked == 1 && fl.descId == 0);
+  CHECK(!staSaQueryComplete(fl, 0x181u, true) && fl.unmatched == 2);   // a second completion of it counts as unmatched
   CHECK(saqTurn(m, fl, slot, ring, now + 300) == kSaQuerySentNow && ring.frames.size() == 2);
   {
     Dot11Ccmp c;
     const std::vector<uint8_t> &r = ring.frames[1];
-    CHECK(dot11CcmpParse(r.data() + 24, c) && c.pn == 2 && r[34] == 0x56 && r[35] == 0x78 && ring.ids[1] == 0x0bd00002u);
+    CHECK(dot11CcmpParse(r.data() + 24, c) && c.pn == 2 && r[34] == 0x56 && r[35] == 0x78 && ring.ids[1] == 0x182u);
   }
   CHECK(!m.sta.saq.pending && m.sta.saq.txPn == 2);
   // a response whose completion never comes frees its slot after the hold
@@ -2391,7 +2392,7 @@ static void testSaQueryResponse()
   // no slot: dropped too, counted
   ring.answer = 1;
   m.deliver(saQueryRequestFrame(6, 0x05, 0x06), m.startFreq);
-  CHECK(staSaQueryTurn(m.sta, fl, nullptr, 0, now + 7000, 0x0bd00000u, 0xfff00000u, [&](const uint8_t *, uint32_t, uint32_t) { return 1; }) ==
+  CHECK(staSaQueryTurn(m.sta, fl, nullptr, 0, now + 7000, 0x180u, 0xffffffc0u, [&](const uint8_t *, uint32_t, uint32_t) { return 1; }) ==
         kSaQueryDropped);
   CHECK(fl.noSlot == 1 && !m.sta.saq.pending && ring.frames.size() == 3);
   // a request that waits when the association ends is dropped, not answered

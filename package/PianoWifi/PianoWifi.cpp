@@ -5134,11 +5134,15 @@ Sta gSta;
 StaDma gStaFrames[kAssocFrameBuffers];
 WifiConnMonitor gConnMonitor;
 StaDma gConnProbeDma;
-constexpr uint32_t kConnProbeDescBase = 0x0bc00000, kConnProbeDescMask = 0xfff00000;
-// wifi-sa-query: the SA Query response's own frame slot and completion namespace (0x0ba BA responses, 0x0bc connection probes,
-// 0x0bd this one; the join machine's own ids are small counters and never reach the 0x0b prefixes).
+// WCN7860 takes WMI_MGMT_TX_SEND_CMD's desc_id into its pending-management-frame ids below 512, so the three level-8
+// namespaces sit inside that range and never overlap: the block-ack responses hold 256..319 (WifiBa.h), the connection
+// probes 320..383 here, and the SA Query answer 384..447 below. The join machine's own ids are 1..255 (WifiSta.h postFrame).
+constexpr uint32_t kConnProbeDescBase = 0x140u, kConnProbeDescMask = 0xffffffc0u;
+static_assert(kConnProbeDescBase + ~kConnProbeDescMask < 512u, "the connection probe ids stay below 512");
+// wifi-sa-query: the SA Query response's own frame slot and completion namespace.
 StaDma gSaqDma;
-constexpr uint32_t kSaqDescBase = 0x0bd00000, kSaqDescMask = 0xfff00000;
+constexpr uint32_t kSaqDescBase = 0x180u, kSaqDescMask = 0xffffffc0u;
+static_assert(kSaqDescBase + ~kSaqDescMask < 512u, "the SA Query response ids stay below 512");
 StaSaQueryFlight gSaq;
 uint32_t gConnProbeIds[kConnProbeTries], gConnProbeSerial;
 StaDma gStaReoq, gStaReoq2;      // the second for the rejoin: the queues of two peers in a row never share memory
@@ -5374,7 +5378,7 @@ bool saqEvent(uint32_t id, const uint8_t *payload, uint32_t length)
   if (!assocParseMgmtTxComplete(c, payload, length) || (c.descId & kSaqDescMask) != kSaqDescBase) return false;
   const bool ok = c.status == kWmiMgmtTxStatusOk;
   if (staSaQueryComplete(gSaq, c.descId, ok) && (gSaq.acked + gSaq.notAcked <= 8 || !ok))
-    note("level 8: our SA Query response %u: %s (completion status %u)", c.descId & 0xfffffu,
+    note("level 8: our SA Query response %u: %s (completion status %u)", c.descId & ~kSaqDescMask,
          ok ? "acknowledged" : "not acknowledged", c.status);
   return true;
 }
@@ -5383,7 +5387,7 @@ bool baEvent(uint32_t id, const uint8_t *payload, uint32_t length)
 {
   if (id == uint32_t(kWmiEvtMgmtTxCompletion)) {
     MgmtTxComplete c;
-    if (!assocParseMgmtTxComplete(c, payload, length) || (c.descId & 0xfff00000u) != kBaDescBase) return false;
+    if (!assocParseMgmtTxComplete(c, payload, length) || (c.descId & kBaDescMask) != kBaDescBase) return false;
     const bool ok = c.status == kWmiMgmtTxStatusOk;
     ok ? ++gBa.acked : ++gBa.notAcked;
     for (uint32_t tid = 0; tid < kBaTids; ++tid) {
@@ -5391,7 +5395,7 @@ bool baEvent(uint32_t id, const uint8_t *payload, uint32_t length)
       if (t.descId != c.descId) continue;
       ok ? ++t.acked : ++t.notAcked;
       if (gBa.acked + gBa.notAcked <= 12 || !ok)
-        note("level 8: our ADDBA response %u (TID %u): %s (completion status %u)", c.descId & 0xfffffu, tid,
+        note("level 8: our ADDBA response %u (TID %u): %s (completion status %u)", c.descId & ~kBaDescMask, tid,
              ok ? "acknowledged" : "not acknowledged", c.status);
       t.descId = 0;
       return true;
@@ -8098,7 +8102,10 @@ __attribute__((noinline)) void baTurn(uint64_t now, bool stopping)
     const uint32_t length = baBuildResponse(f, kBaFrameSlot, gSta.env.ownMac, gSta.bssid, ++gSta.seq, t.req, t.ans);
     MgmtTx tx;
     tx.vdevId = gSta.options.vdevId;
-    tx.descId = kBaDescBase | ((++gBa.responses & 0xfffffu));
+    // the responses' ids are 256..319: a 6-bit serial number under the base, counted by the same counter the rollback
+    // below puts back when the command did not reach the ring (so an unsent response never consumes a serial).
+    ++gBa.responses;
+    tx.descId = kBaDescBase | ((gBa.responses - 1u) & ~kBaDescMask);
     tx.freq = 0;
     tx.bus = slots.bus + tid * kBaFrameSlot;
     tx.frame = f;
@@ -8129,13 +8136,13 @@ __attribute__((noinline)) void baTurn(uint64_t now, bool stopping)
         note("level 8: block-ack agreement on TID %u: window %u (asked %u), A-MSDU %u (asked %u), timeout %u TU, starting "
              "sequence %u; its queue updated, the firmware told, our response %u sent",
              tid, t.ans.window, t.req.window, t.ans.amsdu ? 1u : 0u, t.req.amsdu ? 1u : 0u, t.req.timeout, t.req.ssn,
-             tx.descId & 0xfffffu);
+             gBa.responses);
     } else {
       ++gBa.declined;
       ++gBa.totalDeclined;
       if (gBa.declined <= 4)
         note("level 8: block-ack request on TID %u declined (status %u, %s): our response %u sent", tid, t.ans.status, t.ans.why,
-             tx.descId & 0xfffffu);
+             gBa.responses);
     }
     return;
   }
@@ -8165,7 +8172,7 @@ __attribute__((noinline)) void saQueryTurn(uint64_t now, bool stopping)
   if (what == kSaQuerySentNow && gSta.saq.sent <= 8)
     note("level 8: the access point's SA Query request %u of this association answered: response %u sent (protected, packet "
          "number %llu)",
-         gSta.saq.queued, gSaq.descId & 0xfffffu, (unsigned long long)gSta.saq.txPn);
+         gSta.saq.queued, gSaq.descId & ~kSaqDescMask, (unsigned long long)gSta.saq.txPn);
   else if (what == kSaQueryDropped)
     note("level 8: the SA Query response was dropped (%u failed, %u without a slot, %u stale)", gSta.saq.failed, gSaq.noSlot,
          gSaq.stale);
