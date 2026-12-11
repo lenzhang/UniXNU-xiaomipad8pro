@@ -11,11 +11,11 @@ namespace fs = std::filesystem;
 
 struct DispatchSet {
     Pipeline pipeline;
-    std::array<Buffer, queue_depth> outputs;
-    std::array<std::vector<Binding>, queue_depth> bindings;
+    std::vector<Buffer> outputs;
+    std::vector<std::vector<Binding>> bindings;
 };
 
-DispatchSet prepare(Engine& engine, const fs::path& directory, const Workload& w, unsigned depth)
+DispatchSet prepare(Engine& engine, const fs::path& directory, const Workload& w, unsigned output_count)
 {
     DispatchSet set{};
     set.pipeline = compile_file(engine, directory / w.library, w.entry, w.threads);
@@ -31,12 +31,14 @@ DispatchSet prepare(Engine& engine, const fs::path& directory, const Workload& w
         inputs.push_back({i + (i >= w.output_slot), std::move(buffer), 0, bytes});
     }
     const auto output_size = w.expected.size() * sizeof(float);
-    for (unsigned i = 0; i < depth; ++i) {
+    set.outputs.reserve(output_count);
+    set.bindings.reserve(output_count);
+    for (unsigned i = 0; i < output_count; ++i) {
         auto binding = inputs;
-        set.outputs[i] = engine.allocate(output_size);
-        std::memset(set.outputs[i].contents().data(), 0xff, output_size);
-        binding.push_back({w.output_slot, set.outputs[i], 0, output_size});
-        set.bindings[i] = std::move(binding);
+        const auto& output = set.outputs.emplace_back(engine.allocate(output_size));
+        std::memset(output.contents().data(), 0xff, output_size);
+        binding.push_back({w.output_slot, output, 0, output_size});
+        set.bindings.push_back(std::move(binding));
     }
     return set;
 }
@@ -48,25 +50,34 @@ void wait_for(Engine& engine, const Fence& fence)
 }
 
 void bench(Engine& engine, const Workload& workload, const DispatchSet& set,
-           unsigned depth, unsigned iterations, std::string_view unit)
+           unsigned depth, unsigned iterations, std::string_view unit, unsigned batch_size = 1)
 {
+    std::array<Engine::Batch, queue_depth> batches;
+    if (batch_size > 1) {
+        for (unsigned slot = 0; slot < depth; ++slot)
+            for (unsigned i = 0; i < batch_size; ++i)
+                batches[slot].dispatches.push_back({.pipeline = set.pipeline,
+                    .bindings = set.bindings[slot * batch_size + i], .groups = workload.groups});
+    }
     auto submit = [&](unsigned slot) {
-        return engine.dispatch(set.pipeline, set.bindings[slot], workload.groups);
+        return batch_size == 1 ? engine.dispatch(set.pipeline, set.bindings[slot], workload.groups)
+                               : engine.submit(batches[slot]);
     };
     auto wait = [&](const Fence& fence) { wait_for(engine, fence); };
     auto outstanding = [&](unsigned) { return engine.queue_stats().in_flight; };
     const auto before = engine.queue_stats();
-    auto result = measure(depth, iterations, submit, wait, outstanding);
+    const unsigned submits = std::max(1u, iterations / batch_size);
+    auto result = measure(depth, submits, submit, wait, outstanding);
     const auto after = engine.queue_stats();
-    if (after.submitted - before.submitted != iterations + depth || after.in_flight)
+    if (after.submitted - before.submitted != submits + depth || after.in_flight)
         throw std::runtime_error("benchmark did not retire every submitted dispatch");
     const bool hardware = engine.backend() == Backend::iokit;
     if (hardware)
-        for (unsigned slot = 0; slot < depth; ++slot)
+        for (unsigned slot = 0; slot < depth * batch_size; ++slot)
             verify_workload(workload, set.outputs[slot].contents());
     report_benchmark(hardware ? "direct" : "direct-mock", workload.entry,
-                     depth, iterations, result, hardware ? workload.work : 0,
-                     unit, after.backpressure - before.backpressure);
+                     depth, submits * batch_size, result, hardware ? workload.work : 0,
+                     unit, after.backpressure - before.backpressure, batch_size);
 }
 
 void measure_cache(Engine& engine)
@@ -118,15 +129,23 @@ void verify_air(Engine& engine, const fs::path& fixtures)
 
 void benchmark_direct(Engine& engine, const fs::path& fixtures, unsigned iterations)
 {
+    constexpr unsigned batch_size = 8;
+    constexpr unsigned batch_depth = 2;
     const bool hardware = engine.backend() == Backend::iokit;
     const auto add = add_workload();
     const auto add_set = prepare(engine, fixtures, add, queue_depth);
     for (unsigned depth : {1u, 2u, 4u})
         bench(engine, add, add_set, depth, iterations, "");
+    bench(engine, add, prepare(engine, fixtures, add, batch_depth * batch_size),
+          batch_depth, iterations, "", batch_size);
     const auto matrix = matrix_workload(hardware);
     bench(engine, matrix, prepare(engine, fixtures, matrix, queue_depth), queue_depth, 64, "GFLOPS");
+    bench(engine, matrix, prepare(engine, fixtures, matrix, batch_depth * batch_size),
+          batch_depth, 64, "GFLOPS", batch_size);
     const auto triad = triad_workload();
     bench(engine, triad, prepare(engine, fixtures, triad, queue_depth), queue_depth, 128, "GB_per_sec");
+    bench(engine, triad, prepare(engine, fixtures, triad, batch_depth * batch_size),
+          batch_depth, 128, "GB_per_sec", batch_size);
     measure_cache(engine);
 }
 

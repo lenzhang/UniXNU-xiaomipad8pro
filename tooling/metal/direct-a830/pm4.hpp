@@ -41,6 +41,12 @@ struct Dispatch {
     GpuRange descriptors{};
 };
 
+struct DispatchFraming {
+    bool first = true;
+    bool last = true;
+    bool dependency = false;
+};
+
 using ArgumentTable = std::array<uint32_t, 4 * PIANO_DIRECT_BINDINGS>;
 using AirData = std::array<uint32_t, PIANO_DIRECT_AIR_DATA_DWORDS>;
 // metal2vulkan RootTable: null, sink, Metal slots, then sorted resident ranges.
@@ -54,8 +60,9 @@ ArgumentTable pack_arguments(const Dispatch& dispatch);
 RootTable pack_roots(const Dispatch& dispatch);
 std::vector<uint32_t> build_preamble();
 std::vector<uint32_t> build_dispatch(const Dispatch& dispatch);
+void append_dispatch(std::vector<uint32_t>& words, const Dispatch& dispatch, DispatchFraming framing);
 bool validate_preamble(std::span<const uint32_t> words);
 bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& dispatch,
-                       std::span<const uint32_t> argument_table);
+                       std::span<const uint32_t> argument_table, DispatchFraming framing = {});
 
 } // namespace piano::a830::detail

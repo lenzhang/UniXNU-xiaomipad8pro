@@ -63,7 +63,7 @@ public:
             words.push_back(high(pair.value));
     }
 
-    std::vector<uint32_t> words;
+    std::vector<uint32_t>& words;
 };
 
 class Reader {
@@ -372,25 +372,24 @@ uint32_t anchor_header()
 
 std::vector<uint32_t> build_preamble()
 {
-    Writer out;
+    std::vector<uint32_t> words;
+    Writer out{words};
     out.pkt7(CP_THREAD_CONTROL, {br_compute});
     out.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)});
-    out.pkt7(CP_WAIT_FOR_IDLE, {});
     for (auto reg : static_compute_registers())
         out.reg(reg);
     out.pkt7(CP_WAIT_FOR_IDLE, {});
     out.pkt7(CP_SET_DRAW_STATE, {CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0, 0});
     out.pkt7(CP_SET_AMBLE, {0, 0, CP_SET_AMBLE_2_TYPE(PREAMBLE_AMBLE_TYPE)});
     out.pkt7(CP_SET_AMBLE, {0, 0, CP_SET_AMBLE_2_TYPE(POSTAMBLE_AMBLE_TYPE)});
-    return std::move(out.words);
+    return words;
 }
 
 bool validate_preamble(std::span<const uint32_t> words)
 {
     Reader in(words);
     if (!in.pkt7(CP_THREAD_CONTROL, {br_compute}) ||
-        !in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)}) ||
-        !in.pkt7(CP_WAIT_FOR_IDLE, {}))
+        !in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)}))
         return false;
     for (auto reg : static_compute_registers())
         if (!in.reg(reg))
@@ -404,12 +403,29 @@ bool validate_preamble(std::span<const uint32_t> words)
 
 std::vector<uint32_t> build_dispatch(const Dispatch& d)
 {
+    std::vector<uint32_t> words;
+    append_dispatch(words, d, {});
+    return words;
+}
+
+void append_dispatch(std::vector<uint32_t>& words, const Dispatch& d, DispatchFraming framing)
+{
     if (!valid_layout(d))
         throw std::invalid_argument("A830 dispatch dimensions or GPU addresses are out of range");
 
-    Writer out;
-    out.pkt7(CP_INDIRECT_BUFFER, {low(d.preamble.address), high(d.preamble.address),
-                                 A5XX_CP_INDIRECT_BUFFER_2_IB_SIZE(d.preamble.bytes / 4)});
+    Writer out{words};
+    if (framing.first) {
+        out.pkt7(CP_INDIRECT_BUFFER, {low(d.preamble.address), high(d.preamble.address),
+                                     A5XX_CP_INDIRECT_BUFFER_2_IB_SIZE(d.preamble.bytes / 4)});
+    } else {
+        if (framing.dependency) {
+            // Gen8 UCHE clean/invalidate and execution ordering for aliased resources.
+            out.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_CLEAN)});
+            out.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)});
+            out.pkt7(CP_WAIT_FOR_IDLE, {});
+        }
+        out.pkt7(CP_WAIT_FOR_ME, {});
+    }
     for (auto reg : shader_registers(d))
         out.reg(reg);
     if (d.descriptors.address)
@@ -455,23 +471,33 @@ std::vector<uint32_t> build_dispatch(const Dispatch& d)
     if (long_shader)
         out.pkt7(CP_EVENT_WRITE7, {event_word(DEBUG_LABEL)});
 
-    out.pkt7(CP_WAIT_FOR_IDLE, {});
-    out.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_FLUSH7)});
-    out.pkt7(CP_EVENT_WRITE7, {cache_clean_timestamp, low(d.writeback.address),
-                              high(d.writeback.address), d.tag});
-    return std::move(out.words);
+    if (framing.last) {
+        out.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_FLUSH7)});
+        out.pkt7(CP_EVENT_WRITE7, {cache_clean_timestamp, low(d.writeback.address),
+                                  high(d.writeback.address), d.tag});
+    }
 }
 
 bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d,
-                       std::span<const uint32_t> argument_table)
+                       std::span<const uint32_t> argument_table, DispatchFraming framing)
 {
     if (!valid_layout(d) ||
         !std::ranges::equal(argument_table, pack_arguments(d)))
         return false;
     Reader in(words);
-    if (!in.pkt7(CP_INDIRECT_BUFFER, {low(d.preamble.address), high(d.preamble.address),
-                                     uint32_t(d.preamble.bytes / 4)}))
-        return false;
+    if (framing.first) {
+        if (!in.pkt7(CP_INDIRECT_BUFFER, {low(d.preamble.address), high(d.preamble.address),
+                                         uint32_t(d.preamble.bytes / 4)}))
+            return false;
+    } else {
+        if (framing.dependency &&
+            (!in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_CLEAN)}) ||
+             !in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)}) ||
+             !in.pkt7(CP_WAIT_FOR_IDLE, {})))
+            return false;
+        if (!in.pkt7(CP_WAIT_FOR_ME, {}))
+            return false;
+    }
     for (auto reg : shader_registers(d))
         if (!in.reg(reg))
             return false;
@@ -520,11 +546,12 @@ bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d,
         (long_shader && !in.pkt7(CP_EVENT_WRITE7, {event_word(DEBUG_LABEL)})))
         return false;
 
-    return in.pkt7(CP_WAIT_FOR_IDLE, {}) &&
-           in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_FLUSH7)}) &&
-           in.pkt7(CP_EVENT_WRITE7, {cache_clean_timestamp, low(d.writeback.address),
-                                     high(d.writeback.address), d.tag}) &&
-           in.empty();
+    if (framing.last &&
+        (!in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_FLUSH7)}) ||
+         !in.pkt7(CP_EVENT_WRITE7, {cache_clean_timestamp, low(d.writeback.address),
+                                   high(d.writeback.address), d.tag})))
+        return false;
+    return in.empty();
 }
 
 } // namespace piano::a830::detail

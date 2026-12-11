@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -68,6 +69,7 @@ struct Completion;
 struct EngineState;
 struct ImageLayout;
 struct ResourceBindings;
+struct DispatchWork;
 } // namespace detail
 
 class Buffer {
@@ -203,6 +205,21 @@ private:
 
 class Engine {
 public:
+    struct Batch {
+        struct Dispatch {
+            Pipeline pipeline;
+            std::vector<Binding> bindings;
+            Size groups;
+            std::optional<Buffer> indirect;
+            size_t indirect_offset = 0;
+            bool threads = false;
+            std::vector<ThreadgroupMemory> threadgroup;
+            std::vector<TextureBinding> textures;
+            std::vector<SamplerBinding> samplers;
+        };
+        std::vector<Dispatch> dispatches;
+    };
+
     explicit Engine(Backend backend);
     // The caller owns the open connection and keeps it open through teardown.
     Engine(mach_port_t connection, IovaWindow aperture);
@@ -239,6 +256,7 @@ public:
     // `accepted`, when supplied, tracks the submitted prefix of a region dispatch.
     Fence dispatch_threads(const Pipeline& pipeline, std::span<const Binding> bindings, Size grid,
                            DispatchResources resources = {}, Fence* accepted = nullptr);
+    Fence submit(const Batch& batch);
     bool wait(const Fence& fence, std::chrono::nanoseconds timeout = std::chrono::seconds(5));
 
     uint32_t chip_id() const;
@@ -253,6 +271,9 @@ private:
     Pipeline upload(std::shared_ptr<detail::Program> program);
     Pipeline variant(const Pipeline& pipeline, Size local, bool regional,
                      const detail::ResourceBindings& resources);
+    void prepare_regions(std::vector<detail::DispatchWork>& work, const Pipeline& pipeline,
+                         std::span<const Binding> bindings, Size grid,
+                         const detail::ResourceBindings& resources);
     std::unique_ptr<detail::EngineState> state_;
     friend struct detail::EngineState;
 };

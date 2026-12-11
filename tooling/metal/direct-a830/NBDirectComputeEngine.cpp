@@ -233,8 +233,9 @@ void NBDirectComputeCommandEncoder::record(Size groups, Size threads_per_threadg
     if (!indirect && (!groups[0] || !groups[1] || !groups[2]))
         return;
 
-    RecordedDispatch dispatch{.pipeline = pipeline_, .groups = groups, .indirect = std::move(indirect),
-                              .indirect_offset = indirect_offset, .threads = threads};
+    Engine::Batch::Dispatch dispatch{.pipeline = pipeline_, .groups = groups,
+                                     .indirect = std::move(indirect), .indirect_offset = indirect_offset,
+                                     .threads = threads};
     for (const auto& binding : bindings_)
         if (binding)
             dispatch.bindings.push_back(*binding);
@@ -247,27 +248,15 @@ void NBDirectComputeCommandEncoder::record(Size groups, Size threads_per_threadg
     for (unsigned index = 0; index < samplers_.size(); ++index)
         if (samplers_[index])
             dispatch.samplers.push_back({index, *samplers_[index]});
-    recorded_.push_back(std::move(dispatch));
+    batch_.dispatches.push_back(std::move(dispatch));
 }
 
 Fence NBDirectComputeCommandEncoder::commit()
 {
     check_open();
     committed_ = true;
-    auto work = std::move(recorded_);
-    for (const auto& dispatch : work) {
-        const DispatchResources resources{dispatch.threadgroup, dispatch.textures, dispatch.samplers};
-        if (dispatch.indirect)
-            last_fence_ = engine_->dispatch_indirect(dispatch.pipeline, dispatch.bindings,
-                                                     *dispatch.indirect, dispatch.indirect_offset,
-                                                     resources);
-        else if (dispatch.threads)
-            last_fence_ = engine_->dispatch_threads(dispatch.pipeline, dispatch.bindings,
-                                                    dispatch.groups, resources, &last_fence_);
-        else
-            last_fence_ = engine_->dispatch(dispatch.pipeline, dispatch.bindings, dispatch.groups,
-                                            resources);
-    }
+    const auto batch = std::move(batch_);
+    last_fence_ = engine_->submit(batch);
     return last_fence_;
 }
 

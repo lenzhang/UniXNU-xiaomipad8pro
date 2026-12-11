@@ -65,11 +65,14 @@ BenchmarkResult measure(unsigned depth, unsigned iterations, Submit submit, Wait
 
 inline void report_benchmark(std::string_view backend, std::string_view name, unsigned depth,
                              unsigned iterations, BenchmarkResult result, uint64_t work,
-                             std::string_view unit, uint64_t busy = 0)
+                             std::string_view unit, uint64_t busy = 0, unsigned batch_size = 1)
 {
     std::cout << std::fixed << std::setprecision(2) << "bench backend=" << backend
               << " kernel=" << name << " depth=" << depth << " peak=" << result.peak
-              << " dispatches=" << iterations << " busy=" << busy
+              << " dispatches=" << iterations;
+    if (batch_size > 1)
+        std::cout << " batch_size=" << batch_size << " submits=" << iterations / batch_size;
+    std::cout << " busy=" << busy
               << " dispatch_per_sec=" << iterations / result.seconds
               << " p50_us=" << result.latency_p50_us
               << " p95_us=" << result.latency_p95_us

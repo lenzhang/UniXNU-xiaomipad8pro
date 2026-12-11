@@ -56,6 +56,9 @@ def bench(runner, fixtures):
                 "dispatches=96 busy=0 dispatch_per_sec=") in stdout
     assert "kernel=matmul_tiled depth=4 peak=4 dispatches=64" in stdout
     assert "kernel=vector_triad depth=4 peak=4 dispatches=128" in stdout
+    for entry, dispatches in (("vector_add", 96), ("matmul_tiled", 64), ("vector_triad", 128)):
+        assert (f"kernel={entry} depth=2 peak=2 dispatches={dispatches} "
+                f"batch_size=8 submits={dispatches // 8} busy=0") in stdout
     assert "cache cycles=8192 hits=" in stdout
     assert "scope=mock client_fault_delta=0 client_suspend_delta=0 recovery_delta=0" in stdout
     assert "GFLOPS=" not in stdout and "GB_per_sec=" not in stdout

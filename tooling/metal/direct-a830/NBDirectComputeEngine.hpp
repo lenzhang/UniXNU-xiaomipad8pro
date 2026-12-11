@@ -64,26 +64,13 @@ public:
     void dispatch_threads(Size grid, Size threads_per_threadgroup);
     void dispatch_indirect(Buffer indirect_buffer, size_t indirect_offset, Size threads_per_threadgroup);
 
-    // Called by NBCommandBuffer commit. last_fence() also covers the accepted
-    // prefix if a later dispatch fails during commit.
+    // Called by NBCommandBuffer commit. One fence covers the entire batch.
     Fence commit();
     Fence last_fence() const { return last_fence_; }
 
 private:
     explicit NBDirectComputeCommandEncoder(std::shared_ptr<Engine> engine);
     friend class NBDirectComputeEngine;
-
-    struct RecordedDispatch {
-        Pipeline pipeline;
-        std::vector<Binding> bindings;
-        Size groups;
-        std::optional<Buffer> indirect;
-        size_t indirect_offset = 0;
-        bool threads = false;
-        std::vector<ThreadgroupMemory> threadgroup;
-        std::vector<TextureBinding> textures;
-        std::vector<SamplerBinding> samplers;
-    };
 
     void check_open() const;
     void record(Size groups, Size threads_per_threadgroup, std::optional<Buffer> indirect = {},
@@ -94,7 +81,7 @@ private:
     std::array<size_t, buffer_slots> threadgroup_{};
     std::array<Texture2D, texture_slots> textures_{};
     std::array<std::optional<Sampler>, sampler_slots> samplers_{};
-    std::vector<RecordedDispatch> recorded_;
+    Engine::Batch batch_;
     Fence last_fence_;
     bool committed_ = false;
 };
