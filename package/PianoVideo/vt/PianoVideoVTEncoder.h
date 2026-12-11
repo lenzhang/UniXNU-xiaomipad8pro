@@ -149,9 +149,9 @@ struct EncoderSession {
         };
         // The synchronized map stays held while the copy stages active rows
         // using the locked IOSurface's offsets and strides.
-        const enc::InputView input{reinterpret_cast<const uint8_t *>(map->getVirtualAddress()), size_t(view.size),
-                                   view.format, geometry.width, geometry.height, planes, biPlanar ? 2u : 1u};
-        copied = enc::copyEncoderInput(input, raw, geometry.rawBytes, geometry);
+        const enc::InputView source{reinterpret_cast<const uint8_t *>(map->getVirtualAddress()), size_t(view.size),
+                                    view.format, geometry.width, geometry.height, planes, biPlanar ? 2u : 1u};
+        copied = enc::copyEncoderInput(source, raw, geometry.rawBytes, geometry);
       }
       OSSafeReleaseNULL(map);
       if (mem->complete()) copied = false;
