@@ -33,7 +33,7 @@
 +   }
 +   return released;
  }
- 
+
  /* 0014: called under retire->lock with a command-stream BO whose fence completed. True: the reserve took it whole. */
 @@ -1048,8 +1065,19 @@
  darwin_cs_put(struct tu_device *dev, struct darwin_retire_state *retire, const struct darwin_retired_bo *bo)
@@ -79,7 +79,7 @@
 -   }
     return true;
  }
- 
+
 @@ -1086,10 +1097,11 @@
  static bool
  darwin_cs_get(struct darwin_retire_state *retire, uint64_t size, struct darwin_cached_bo *out)
@@ -96,7 +96,7 @@
 @@ -1103,21 +1115,19 @@
     return true;
  }
- 
+
 -/* 0014: switched off (or the process ends): what the reserve holds goes back to the kernel. Under retire->lock. */
 +/* Under retire->lock. A backward pass makes at most one release attempt per slot. */
  static void
@@ -123,11 +123,11 @@
 +         break;
     }
  }
- 
+
 @@ -1191,6 +1201,8 @@
     return best >= 0;
  }
- 
+
 +static void darwin_trim_arm(struct darwin_retire_state *retire);
 +
  /* Memory ran out (kernel pool or GPU range): everything cached goes back (PR #116: unlocked eviction). */
@@ -192,7 +192,7 @@
 +   dispatch_source_set_timer(retire->trim_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay), DISPATCH_TIME_FOREVER,
 +                             delay / 2 < 1000000000ull ? delay / 2 : 1000000000ull);
  }
- 
+
  /* 0009: the devices of this process, for the reclaim notification and the memory-pressure source (they wake each one's trim now). */
 @@ -1349,7 +1379,8 @@
        if (pressure != retire->pressure_seen)
