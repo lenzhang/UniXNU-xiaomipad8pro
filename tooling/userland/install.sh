@@ -446,14 +446,14 @@ walk_bundle_extras() {
     case "$relative" in
       *"$NL"*) ;; # Manifest paths cannot contain newlines.
       *)
-        case "$layout" in
-          *"$NL$relative$NL"*) continue ;;
-          *"$NL$relative/$NL"*)
-            if [ -d "$entry" ] && [ ! -L "$entry" ]; then
-              walk_bundle_extras "$entry" || return 1
-              continue
-            fi ;;
-        esac ;;
+        if [ -d "$entry" ] && [ ! -L "$entry" ]; then
+          case "$layout" in *"$NL$relative/$NL"*)
+            walk_bundle_extras "$entry" || return 1
+            continue ;;
+          esac
+        else
+          case "$layout" in *"$NL$relative$NL"*) continue ;; esac
+        fi ;;
     esac
     if ! move_bundle_extra "$entry"; then
       say "${entry#"$R"}: could not quarantine unmanifested bundle entry; prior receipt kept"

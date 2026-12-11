@@ -36,6 +36,8 @@ def signed_bundle(root, release):
     fixtures.write(bundle / 'Contents/Resources/staged.bak', b'a real staged resource')
     if release == 1:
         fixtures.write(bundle / RETIRING, b'old signed resource')
+    else:
+        fixtures.write(bundle / 'Contents/Resources/new.bin', b'new signed resource')
     subprocess.run([CODESIGN, '--force', '--sign', '-', bundle], check=True, timeout=60)
     return bundle
 
@@ -98,6 +100,7 @@ class BundleQuarantine(unittest.TestCase):
             'Contents/Resources/gpu.bin.orig': b'older resource',
             'Contents/Resources/gpu.bin~': b'editor backup',
             'Contents/Resources/.notes/space and\nnewline': b'unmanifested directory contents',
+            'Contents/Resources/new.bin/old-copy': b'directory at a new file path',
             'Contents/MacOS/NativeAdrenoMetal.piano-new': b'pre-existing temporary name',
         }
         fixtures.write(self.bundle / BACKUP, extras[BACKUP], 0o640)
@@ -205,6 +208,27 @@ exec /bin/mv "$@"
         self.assertEqual(saved.read_bytes(), b'first move')
         retried, = self.quarantine.glob(f'*/{second}')
         self.assertEqual(retried.read_bytes(), b'failed move')
+
+    def test_invalid_seal_keeps_prior_receipt_then_a_corrected_stage_retries(self):
+        invalid = self.rig.tmp / 'invalid' / self.new.name
+        shutil.copytree(self.new, invalid)
+        fixtures.write(invalid / 'Contents/Resources/gpu.bin', b'modified after signing')
+        stage_bundle(self.rig, invalid)
+        fixtures.write(self.bundle / BACKUP, b'keep through seal failure')
+        status, output = self.rig.run('--live')
+        self.assertEqual(status, 1, output)
+        self.assertIn('bundle seal verification failed; prior receipt kept', output)
+        self.assertEqual(self.receipt.read_bytes(), self.old_receipt)
+        self.assertTrue(self.rig.root(STATE + '/pending.tsv').is_file())
+        saved, = self.quarantine.glob(f'*/{BACKUP}')
+        self.assertEqual(saved.read_bytes(), b'keep through seal failure')
+
+        new_receipt = stage_bundle(self.rig, self.new)
+        self.install('--live')
+        self.assert_bundle(self.new)
+        self.assertEqual(self.receipt.read_bytes(), new_receipt)
+        self.assertFalse(self.rig.root(STATE + '/pending.tsv').exists())
+        self.assertEqual(list(self.quarantine.glob(f'*/{BACKUP}')), [saved])
 
 
 if __name__ == '__main__':
