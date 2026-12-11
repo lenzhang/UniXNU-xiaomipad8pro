@@ -76,6 +76,7 @@
 
 @interface NAMDirectQueue : NAMDirectObject <MTLCommandQueue>
 - (void)queueBuffer:(NAMDirectCommandBuffer*)buffer task:(dispatch_block_t)task;
+- (void)completedBuffer;
 @end
 
 @implementation NAMDirectQueue {
@@ -84,6 +85,31 @@
         dispatch_block_t task;
     };
     std::deque<Submission> _pending;
+    bool _running;
+}
+- (void)advance
+{
+    if (_running)
+        return;
+    while (!_pending.empty()) {
+        const auto& next = _pending.front();
+        if (next.task) {
+            _running = true;
+            dispatch_async(gDirectDeviceState->worker, next.task);
+        } else if (next.buffer) {
+            return;
+        }
+        _pending.pop_front();
+        if (_running)
+            return;
+    }
+}
+- (void)completedBuffer
+{
+    @synchronized(self) {
+        _running = false;
+        [self advance];
+    }
 }
 - (void)queueBuffer:(NAMDirectCommandBuffer*)buffer task:(dispatch_block_t)task
 {
@@ -93,14 +119,7 @@
             _pending.push_back({buffer, task});
         else
             entry->task = task;
-        while (!_pending.empty()) {
-            const auto& next = _pending.front();
-            if (next.task)
-                dispatch_async(gDirectDeviceState->worker, next.task);
-            else if (next.buffer)
-                break;
-            _pending.pop_front();
-        }
+        [self advance];
     }
 }
 - (id<MTLCommandBuffer>)commandBuffer
@@ -121,6 +140,11 @@
 @implementation NAMDirectCommandBuffer {
     native::Engine::Batch _compute;
     std::vector<render::Blit> _blits;
+    struct EventWait {
+        NAMDirectSharedEvent* event;
+        uint64_t value;
+    };
+    std::map<NSUInteger, EventWait> _waits;
     size_t _inlineBlitBytes;
     NSMutableArray<void (^)(void)>* _tasks;
     NSMutableSet* _residency;
@@ -361,6 +385,22 @@
         }
     }
 }
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value
+{
+    @synchronized(self) {
+        if (_active || _status >= MTLCommandBufferStatusCommitted ||
+            ![event isKindOfClass:NAMDirectSharedEvent.class] || event.device != self.device) {
+            [self fail:@"Invalid Direct shared event wait"];
+            return;
+        }
+        if (!_error) {
+            [self flushCompute];
+            [self flushBlits];
+            _waits.emplace(_tasks.count, EventWait{(NAMDirectSharedEvent*)event, value});
+            [_tasks addObject:[^{} copy]];
+        }
+    }
+}
 - (void)enqueue
 {
     @synchronized(self) {
@@ -384,6 +424,69 @@
 }
 - (void)addScheduledHandler:(MTLCommandBufferHandler)handler { [self addHandler:handler scheduled:YES]; }
 - (void)addCompletedHandler:(MTLCommandBufferHandler)handler { [self addHandler:handler scheduled:NO]; }
+- (void)runTasksFrom:(NSUInteger)first
+{
+    @autoreleasepool {
+        if (gDirectDeviceState->lost)
+            [self fail:@"PianoA830 connection has unretired work"];
+        if (!self.error) {
+            @try {
+                try {
+                    for (NSUInteger index = first; index < _tasks.count; ++index) {
+                        auto wait = _waits.find(index);
+                        if (wait != _waits.end() && wait->second.event.signaledValue < wait->second.value) {
+                            // Keep this Metal queue ordered without blocking the device
+                            // worker that must service signals from other queues.
+                            auto* listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:gDirectDeviceState->worker];
+                            [wait->second.event notifyListener:listener atValue:wait->second.value
+                                block:^(id<MTLSharedEvent>, uint64_t) { [self runTasksFrom:index + 1]; }];
+                            return;
+                        }
+                        _tasks[index]();
+                    }
+                    for (void (^present)(void) in _presents) {
+                        dispatch_async(gDirectDeviceState->presentation, ^{
+                            @try { present(); }
+                            @catch (NSException* exception) {
+                                fprintf(stderr, "native-metal direct: present: %s\n", exception.reason.UTF8String);
+                            }
+                        });
+                    }
+                } catch (const std::exception& error) {
+                    [self fail:@(error.what())];
+                }
+            } @catch (NSException* exception) {
+                [self fail:exception.reason];
+            }
+        }
+        _tasks = nil;
+        _presents = nil;
+        _waits.clear();
+        @synchronized(self) {
+            if (gDirectDeviceState->lost && _residency && !gDirectDeviceState->abandonedResidency)
+                gDirectDeviceState->abandonedResidency = _residency;
+            _residency = nil;
+            _status = _error ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
+            if (!_error) {
+                ++gDirectDeviceState->commandBuffers;
+                if (_didBatch)
+                    ++gDirectDeviceState->batchedCommandBuffers;
+            }
+            auto* handlers = _doneHandlers;
+            dispatch_async(gDirectDeviceState->callbacks, ^{
+                @try {
+                    for (MTLCommandBufferHandler handler in handlers)
+                        handler(self);
+                } @finally {
+                    dispatch_group_leave(self->_handlersDone);
+                }
+            });
+            _doneHandlers = nil;
+        }
+        dispatch_group_leave(_done);
+        [_queue completedBuffer];
+    }
+}
 - (void)commit
 {
     @synchronized(self) {
@@ -399,62 +502,14 @@
         _blits.clear();
         _status = MTLCommandBufferStatusCommitted;
         [self.queue queueBuffer:self task:^{
-            @autoreleasepool {
-                @synchronized(self) {
-                    self->_status = MTLCommandBufferStatusScheduled;
-                    for (MTLCommandBufferHandler handler in self->_scheduledHandlers)
-                        dispatch_async(gDirectDeviceState->callbacks, ^{ handler(self); });
-                    self->_scheduledHandlers = nil;
-                }
-                dispatch_group_leave(self->_scheduled);
-                if (gDirectDeviceState->lost)
-                    [self fail:@"PianoA830 connection has unretired work"];
-                if (!self.error) {
-                    @try {
-                        try {
-                            for (void (^task)(void) in self->_tasks)
-                                task();
-                            for (void (^present)(void) in self->_presents) {
-                                // The drawable can synchronously wait for the display handoff.
-                                dispatch_async(gDirectDeviceState->presentation, ^{
-                                    @try { present(); }
-                                    @catch (NSException* exception) {
-                                        fprintf(stderr, "native-metal direct: present: %s\n", exception.reason.UTF8String);
-                                    }
-                                });
-                            }
-                        } catch (const std::exception& error) {
-                            [self fail:@(error.what())];
-                        }
-                    } @catch (NSException* exception) {
-                        [self fail:exception.reason];
-                    }
-                }
-                self->_tasks = nil;
-                self->_presents = nil;
-                @synchronized(self) {
-                    if (gDirectDeviceState->lost && self->_residency && !gDirectDeviceState->abandonedResidency)
-                        gDirectDeviceState->abandonedResidency = self->_residency;
-                    self->_residency = nil;
-                    self->_status = self->_error ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
-                    if (!self->_error) {
-                        ++gDirectDeviceState->commandBuffers;
-                        if (self->_didBatch)
-                            ++gDirectDeviceState->batchedCommandBuffers;
-                    }
-                    auto* handlers = self->_doneHandlers;
-                    dispatch_async(gDirectDeviceState->callbacks, ^{
-                        @try {
-                            for (MTLCommandBufferHandler handler in handlers)
-                                handler(self);
-                        } @finally {
-                            dispatch_group_leave(self->_handlersDone);
-                        }
-                    });
-                    self->_doneHandlers = nil;
-                }
-                dispatch_group_leave(self->_done);
+            @synchronized(self) {
+                self->_status = MTLCommandBufferStatusScheduled;
+                for (MTLCommandBufferHandler handler in self->_scheduledHandlers)
+                    dispatch_async(gDirectDeviceState->callbacks, ^{ handler(self); });
+                self->_scheduledHandlers = nil;
             }
+            dispatch_group_leave(self->_scheduled);
+            [self runTasksFrom:0];
         }];
     }
 }

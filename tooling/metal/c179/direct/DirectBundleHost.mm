@@ -618,6 +618,24 @@ void batchedCase(id<MTLDevice> device, id<MTLLibrary> shaders)
             *static_cast<uint8_t*>(buffer.contents) == 0x4a,
             "capacity split did not preserve the blit and retire both chunks at the last fence");
     puts("300 compute passes and a boundary blit retired two submits through one fence wait");
+
+    id<MTLEvent> event = [device newEvent];
+    auto wait = [queue commandBuffer];
+    [wait encodeWaitForEvent:event value:4];
+    [wait commit];
+    [wait waitUntilScheduled];
+    auto follower = [queue commandBuffer];
+    [follower commit];
+    auto signal = [[device newCommandQueue] commandBuffer];
+    [signal encodeSignalEvent:event value:4];
+    require(wait.status == MTLCommandBufferStatusScheduled && follower.status == MTLCommandBufferStatusCommitted,
+            "a waiting command buffer did not hold its queue in order");
+    finish(signal);
+    [wait waitUntilCompleted];
+    [follower waitUntilCompleted];
+    require(wait.status == MTLCommandBufferStatusCompleted && follower.status == MTLCommandBufferStatusCompleted,
+            "a second queue could not release the waiting command queue");
+    puts("A Direct Metal event released a blocked queue from a second queue");
 }
 
 void vectorTriadCase(id<MTLDevice> device)

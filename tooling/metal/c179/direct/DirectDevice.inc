@@ -231,6 +231,13 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
            (reflection && (options & (MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo)));
 }
 
+static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUInteger options, NSError* error)
+{
+    if (error && gDirectDeviceState->statsEnabled)
+        fprintf(stderr, "native-metal direct: %s allocation %lu bytes (options 0x%lx): %s\n",
+                resource, (unsigned long)bytes, (unsigned long)options, error.localizedDescription.UTF8String);
+}
+
 @implementation NAMDirectDeviceMethods
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
 {
@@ -329,6 +336,12 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
     event.device = self;
     return event;
 }
+- (id<MTLEvent>)newEvent { return [self newSharedEvent]; }
+- (id<MTLSharedEvent>)newSharedEventWithOptions:(NSUInteger)options
+{
+    (void)options;
+    return [self newSharedEvent];
+}
 - (id<MTLCommandQueue>)newCommandQueue
 {
     auto* queue = [NAMDirectQueue new];
@@ -359,7 +372,8 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
 }
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor*)descriptor
 {
-    return makeMetal<id<MTLHeap>>(nullptr, MTLCommandBufferErrorDomain, [&] {
+    NSError* error = nil;
+    auto heap = makeMetal<id<MTLHeap>>(&error, MTLCommandBufferErrorDomain, [&] {
         if (!descriptor || (descriptor.type != MTLHeapTypeAutomatic && descriptor.type != MTLHeapTypePlacement) ||
             (descriptor.storageMode != MTLStorageModeShared && descriptor.storageMode != MTLStorageModePrivate) ||
             !descriptor.size || descriptor.size > self.maxBufferLength)
@@ -372,10 +386,13 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
         heap->backing = allocateMetal(heap.size);
         return heap;
     });
+    reportAllocationFailure("heap", descriptor.size, descriptor.resourceOptions, error);
+    return heap;
 }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
 {
-    return makeMetal<id<MTLBuffer>>(nullptr, MTLCommandBufferErrorDomain, [&] {
+    NSError* error = nil;
+    auto buffer = makeMetal<id<MTLBuffer>>(&error, MTLCommandBufferErrorDomain, [&] {
         if (((options >> MTLResourceStorageModeShift) & 0xf) == MTLStorageModeMemoryless)
             throw std::invalid_argument("Metal buffers cannot be memoryless");
         auto* buffer = [NAMDirectBuffer new];
@@ -385,6 +402,8 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
         buffer->backing = allocateMetal(std::max(NSUInteger(1), length));
         return buffer;
     });
+    reportAllocationFailure("buffer", length, options, error);
+    return buffer;
 }
 - (id<MTLBuffer>)newBufferWithBytes:(const void*)bytes length:(NSUInteger)length options:(MTLResourceOptions)options
 {
@@ -398,7 +417,8 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
 - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void*)address length:(NSUInteger)length options:(MTLResourceOptions)options
                            deallocator:(void (^)(void*, NSUInteger))deallocator
 {
-    return makeMetal<id<MTLBuffer>>(nullptr, MTLCommandBufferErrorDomain, [&] {
+    NSError* error = nil;
+    auto buffer = makeMetal<id<MTLBuffer>>(&error, MTLCommandBufferErrorDomain, [&] {
         const auto pointer = reinterpret_cast<uintptr_t>(address);
         const auto page = NSUInteger(getpagesize());
         if (!pointer || !length || length > UINTPTR_MAX - pointer || !std::has_single_bit(page))
@@ -423,6 +443,8 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
         *transferred = true;
         return buffer;
     });
+    reportAllocationFailure("no-copy buffer", length, options, error);
+    return buffer;
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor*)descriptor
 {
