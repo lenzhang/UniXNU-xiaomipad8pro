@@ -279,8 +279,8 @@ static int encode(int argc, char **argv)
   VTCompressionSessionRef s = NULL;
   const double t0 = now_ms();
   OSStatus st = VTCompressionSessionCreate(NULL, w, h, hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264, spec, NULL, NULL, encoded, &p, &s);
-  line("create", "status=%d codec=%s size=%dx%d fps=%d format=%s ms=%.1f", (int)st, hevc ? "hvc1" : "avc1", w, h, fps,
-       fmt == kCVPixelFormatType_32BGRA ? "BGRA" : "420v", now_ms() - t0);
+  line("create", "status=%d codec=%s size=%dx%d fps=%d format=%c%c%c%c ms=%.1f", (int)st, hevc ? "hvc1" : "avc1", w, h, fps,
+       (fmt >> 24) & 255, (fmt >> 16) & 255, (fmt >> 8) & 255, fmt & 255, now_ms() - t0);
   CFRelease(spec);
   if (st || !s) { line("result", "FAIL stage=create"); return 1; }
   char id[200], hw[32];
