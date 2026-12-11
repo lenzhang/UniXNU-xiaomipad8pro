@@ -206,9 +206,9 @@ class ScmiRetry {
 
   bool exceedsCeiling(unsigned current, unsigned ceiling) const { return current > ceiling || possibleLevel_ > ceiling; }
 
-  bool shouldRequest(unsigned current, unsigned target, unsigned ceiling, uint64_t nowNs) const
+  bool shouldRequest(unsigned current, unsigned target, unsigned ceiling, uint64_t nowNs, bool reassert = false) const
   {
-    return target <= ceiling && (current != target || uncertain_) && (exceedsCeiling(current, ceiling) ||
+    return target <= ceiling && (current != target || uncertain_ || reassert) && (exceedsCeiling(current, ceiling) ||
         consecutive_ < kRefusalLimit || (nowNs >= lastRefusalNs_ && nowNs - lastRefusalNs_ >= kBackoffNs));
   }
 
@@ -238,6 +238,114 @@ class ScmiRetry {
   uint64_t lastRefusalNs_ = 0;
   unsigned consecutive_ = 0, possibleLevel_ = 0;
   bool uncertain_ = false;
+};
+
+// The state word combines the lease deadline with independent admission bits. A write racing
+// with suspend or sensor invalidation cannot install a lease past that transition.
+class PerfMaxLease {
+ public:
+  enum Condition : uint64_t { awake = 1, lit = 2, guarded = 4 };
+  static constexpr unsigned kMaxSeconds = 1800;
+
+  void permit(Condition condition, bool allowed)
+  {
+    uint64_t old = load();
+    for (;;) {
+      const uint64_t next = allowed ? old | condition : old & (kReady & ~uint64_t(condition));
+      if (next == old || replace(old, next)) return;
+    }
+  }
+
+  bool set(unsigned seconds, uint64_t nowMs)
+  {
+    uint64_t old = load();
+    for (;;) {
+      if (seconds && (old & kReady) != kReady) return false;
+      const unsigned duration = seconds == 1 || seconds > kMaxSeconds ? kMaxSeconds : seconds;
+      const uint64_t deadline = duration ? nowMs + uint64_t(duration) * 1000 : 0;
+      if (replace(old, (deadline << 3) | (old & kReady))) return true;
+    }
+  }
+
+  bool active(uint64_t nowMs)
+  {
+    uint64_t old = load();
+    while (const uint64_t deadline = old >> 3) {
+      if (nowMs < deadline) return true;
+      if (replace(old, old & kReady)) break;
+    }
+    return false;
+  }
+
+ private:
+  static constexpr uint64_t kReady = awake | lit | guarded;
+  uint64_t state_ = 0;
+  uint64_t load() const { return __atomic_load_n(&state_, __ATOMIC_ACQUIRE); }
+  bool replace(uint64_t &old, uint64_t next)
+  {
+    return __atomic_compare_exchange_n(&state_, &old, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  }
+};
+
+inline bool validHispeedMhz(int value, uint32_t minKhz, uint32_t maxKhz)
+{
+  return value == 0 || (value >= int(minKhz / 1000) && value <= int(maxKhz / 1000));
+}
+
+inline uint32_t hispeedKhz(uint32_t overrideMhz, uint32_t bootMhz, bool highPowerDefault, uint32_t sustainedKhz)
+{
+  return overrideMhz ? overrideMhz * 1000 : highPowerDefault ? sustainedKhz : bootMhz * 1000;
+}
+
+// LEVEL_GET can lag an accepted command. Keep that command as the ramp base on
+// an under-read, but always treat a higher observed level as a possible violation.
+class ScmiReadback {
+ public:
+  enum class Direction { match, under, over };
+  static constexpr uint64_t kSettleNs = 100000000ull;
+
+  void accepted(unsigned level, uint64_t now)
+  {
+    if (level != requested_) reasserted_ = false;
+    requested_ = level;
+    issuedNs_ = now;
+    underSamples_ = 0;
+  }
+
+  void rebase(unsigned level, uint64_t now)
+  {
+    reasserted_ = false;
+    accepted(level, now);
+  }
+
+  unsigned controlLevel(unsigned observed) const { return requested_ > observed ? requested_ : observed; }
+  Direction direction(unsigned observed) const
+  {
+    return observed < requested_ ? Direction::under : observed > requested_ ? Direction::over : Direction::match;
+  }
+  unsigned requested() const { return requested_; }
+  void missed() { underSamples_ = 0; }
+
+  bool shouldReassert(unsigned observed, unsigned ceiling, uint64_t now, bool settledTransport)
+  {
+    if (!settledTransport || now < issuedNs_ || now - issuedNs_ < kSettleNs || controlLevel(observed) > ceiling) {
+      underSamples_ = 0;
+      return false;
+    }
+    if (observed >= requested_) {
+      underSamples_ = 0;
+      if (observed == requested_) reasserted_ = false;
+      return false;
+    }
+    if (reasserted_ || ++underSamples_ < 2) return false;
+    reasserted_ = true;
+    return true;
+  }
+
+ private:
+  uint64_t issuedNs_ = 0;
+  unsigned requested_ = 0, underSamples_ = 0;
+  bool reasserted_ = false;
 };
 
 class Governor {
@@ -331,11 +439,16 @@ class Governor {
 
   // Between load decisions: the level, lowered at once to a ceiling that dropped (a thermal step, the power source); fixed mode
   // also follows a ceiling that rose. Report mode never moves.
-  unsigned enforce(PowerSource power)
+  unsigned enforce(PowerSource power, bool maximum = false)
   {
     if (mode_ == CpuMode::fixed) return tick({0, power});
     if (mode_ != CpuMode::govern) return level_;
     const unsigned top = ceiling(power);
+    if (maximum) {
+      level_ = uint8_t(top);
+      clearDown();
+      return level_;
+    }
     if (level_ > top) level_ = uint8_t(top);
     if (boostFloorKhz_) {   // a boost floor applies at once, not at the next load decision (never above the ceiling)
       const unsigned b = floorLevel() < top ? floorLevel() : top;
@@ -375,6 +488,11 @@ class Governor {
     above_ = mode_ == CpuMode::govern && aboveSustained;
   }
   void setDownTicks(uint32_t n) { config_.downTicks = n ? n : 1; }
+  void setHispeedKhz(uint32_t khz) { config_.hispeedKhz = khz; }
+  void clampPerfKhz(uint32_t khz)
+  {
+    if (khz && (!perfKhz_ || khz < perfKhz_)) perfKhz_ = khz;
+  }
   // the thermal limit's release rate (one level up per riseMs under the release point; the full table's Android rule: faster)
   void setRiseMs(uint32_t ms) { config_.riseMs = ms ? ms : 1; }
   void resetCooling() { cooling_ = false; }

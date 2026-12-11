@@ -55,6 +55,14 @@ bool needsVote()
                        __atomic_load_n(&gStatus.appliedKBps, __ATOMIC_RELAXED);
 }
 
+[[clang::noinline]] int applyVote(const Sm8750RpmhIo &io, uint32_t peak)
+{
+  uint32_t maskVotes = 0;
+  const auto vote = gPath.request(peak, maskVotes);
+  Sm8750RpmhResult detail{};
+  return Sm8750RpmhCpuIcc(&io, peak ? &vote : nullptr, maskVotes, &detail);
+}
+
 void run(void *, wait_result_t)
 {
   thread_set_thread_name(current_thread(), "piano-cpu-icc");
@@ -67,10 +75,7 @@ void run(void *, wait_result_t)
     gInFlight = true;
     IOLockUnlock(gLock);
 
-    uint32_t maskVotes = 0;
-    const auto vote = gPath.request(peak, maskVotes);
-    Sm8750RpmhResult detail{};
-    const int rc = Sm8750RpmhCpuIcc(&io, peak ? &vote : nullptr, maskVotes, &detail);
+    const int rc = applyVote(io, peak);
 
     IOLockLock(gLock);
     gInFlight = false;

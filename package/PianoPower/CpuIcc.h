@@ -24,14 +24,16 @@ inline bool voteAllowed(bool critical, bool unresolved, bool batteryHot, bool th
 
 class Demand {
  public:
-  uint32_t peak() const { return kPeakKBps[tier_]; }
+  uint32_t peak() const { return kPeakKBps[maximum_ ? 2 : tier_]; }
 
-  uint32_t update(uint64_t now, bool allowed, bool sampled, int32_t busiest, uint32_t total, bool boost)
+  uint32_t update(uint64_t now, bool allowed, bool sampled, int32_t busiest, uint32_t total, bool boost, bool maximum = false)
   {
     if (!allowed || (sampled && busiest < 0)) {
       reset();
-      return 0;
+      maximum_ = allowed && maximum;
+      return peak();
     }
+    maximum_ = maximum;
     if (sampled)
       measured_ = busiest >= 500 || total >= 3000 ? 2 : busiest >= 200 || total >= 1500 ? 1 : 0;
     const unsigned next = boost ? 2 : measured_;
@@ -53,7 +55,7 @@ class Demand {
  private:
   unsigned tier_ = 0, measured_ = 0;
   uint64_t downSince_ = 0;
-  bool lowering_ = false;
+  bool lowering_ = false, maximum_ = false;
 };
 
 // Linux sm8750.c: chm_apps belongs to SH1, qns_llcc to SH0, and ebi to

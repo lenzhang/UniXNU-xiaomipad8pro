@@ -170,7 +170,7 @@ class Machine {
   const Config &config() const { return cfg_; }
 
   // The first poll: the proof on every controller, then the arming. False: off for the boot (logged; everything as found).
-  bool start(const Env &env, const Monitor &m, uint64_t nowMs)
+  [[gnu::noinline]] bool start(const Env &env, const Monitor &m, uint64_t nowMs)
   {
     if (phase_ != Phase::starting) return false;
     unsigned controllers = 0, sensors = 0, high = 0;
@@ -206,34 +206,7 @@ class Machine {
         wr(env, c, kTmIntEn, k.foundIntEn | kIntEnEnables);
         k.intEnWritten = true;
       }
-      // the proof: the upper threshold under the reading, then the lower one above it
-      k.written |= uint16_t(1u << s);
-      uint32_t ms[2] = {};
-      for (unsigned step = 0; step < 2; ++step) {
-        const bool upper = step == 0;
-        const int32_t thr = upper ? d - kCheckOffsetDeci : d + kCheckOffsetDeci;
-        wr(env, c, kTmUpLowThreshold + 4 * s,
-           thresholdWord(k.foundWord[s], upper ? kTripMinDeci : thr, upper ? thr : kTripMaxDeci));
-        const uint32_t bit = upper ? upperBit(s) : lowerBit(s);
-        t = env.lock(env.context);
-        wr(env, c, kTmUpLowIntMask, rd(env, c, kTmUpLowIntMask) & ~bit);
-        env.unlock(env.context, t);
-        const uint64_t t0 = env.nowMs(env.context);
-        const bool came = env.wait(env.context, c, bit, kCheckMs);
-        ms[step] = uint32_t(env.nowMs(env.context) - t0);
-        if (!env.lineLive(env.context, c))
-          return fail(env, nowMs, "storm: SPI %u stayed up during the proof with nothing to mask; disabled at the GIC", kSpiUplow[c]);
-        if (!came) {
-          // the registers as the interrupt did not come (bit 18/17: the hardware saw the crossing); fail() masks everything
-          const uint32_t st = rd(env, c, kTmStatus + 4 * s), is = rd(env, c, kTmUpLowIntStatus), mk = rd(env, c, kTmUpLowIntMask);
-          return fail(env, nowMs, "proof: tsens%u s%u %s at %s C: %s threshold %s C and no interrupt in %u ms (status %#x, int status %#x, "
-                      "mask %#x, SPI %u count %llu)", c, s, kMap[c].sensors[s].name, Deci1(d).s, upper ? "upper" : "lower",
-                      Deci1(clampTrip(thr)).s, kCheckMs, st, is, mk, kSpiUplow[c], (unsigned long long)env.count(env.context, c));
-        }
-      }
-      env.note(env.context, "uplow: tsens%u %s: proof on s%u %s at %s C: upper %s C -> interrupt in %u ms, lower %s C -> interrupt in %u ms "
-               "(found: mask %#x, int-en %#x%s)", c, kMap[c].name, s, kMap[c].sensors[s].name, Deci1(d).s, Deci1(clampTrip(d - kCheckOffsetDeci)).s,
-               ms[0], Deci1(clampTrip(d + kCheckOffsetDeci)).s, ms[1], k.foundMask, k.foundIntEn, k.intEnWritten ? ", int-en set to 7" : "");
+      if (!prove(env, c, s, d, nowMs)) return false;
       // the arming: every usable sensor's window, its state from the reading
       k.armed = usable;
       for (unsigned i = 0; i < n; ++i) {
@@ -255,23 +228,14 @@ class Machine {
     if (!controllers) return fail(env, nowMs, "no controller could be armed");
     phase_ = Phase::live;
     apply(env, true);
-    char line[160];
-    int at = 0;
-    line[0] = 0;
-    for (unsigned c = 0; c < kControllers; ++c)
-      if (ctl_[c].attached) at = cat(line, sizeof line, at, " tsens%u %#x", c, ctl_[c].lastMask);
-    char base[48];
-    baseText(base, sizeof base);
-    env.note(env.context, "uplow: live: %u sensors armed on %u controllers (upper %s C, lower %s C; %u above the upper threshold); masks%s; "
-             "at rest %s, an upper interrupt polls fast for %u ms", sensors, controllers, Deci1(cfg_.upperDeci).s, Deci1(cfg_.lowerDeci).s,
-             high, line, base, cfg_.holdMs);
+    logStart(env, controllers, sensors, high);
     if (cfg_.testDeci) startTest(env, m, nowMs);
     updateRest(m);
     return true;
   }
 
   // Every later poll: the handler's records, the state changes, misses, the test, the guards, the masks.
-  void step(const Env &env, const Monitor &m, uint64_t nowMs)
+  [[gnu::noinline]] void step(const Env &env, const Monitor &m, uint64_t nowMs)
   {
     if (phase_ != Phase::live) return;
     uintptr_t t = env.lock(env.context);
@@ -481,7 +445,69 @@ class Machine {
     env.unlock(env.context, t);
   }
 
-  bool events(const Env &env, unsigned c, uint32_t ev, const Monitor &m, uint64_t nowMs)
+  [[gnu::noinline]] bool prove(const Env &env, unsigned c, unsigned s, int32_t d, uint64_t nowMs)
+  {
+    auto &k = ctl_[c];
+    // the proof: the upper threshold under the reading, then the lower one above it
+    k.written |= uint16_t(1u << s);
+    uint32_t ms[2] = {};
+    for (unsigned step = 0; step < 2; ++step) {
+      const bool upper = step == 0;
+      const int32_t thr = upper ? d - kCheckOffsetDeci : d + kCheckOffsetDeci;
+      wr(env, c, kTmUpLowThreshold + 4 * s,
+         thresholdWord(k.foundWord[s], upper ? kTripMinDeci : thr, upper ? thr : kTripMaxDeci));
+      const uint32_t bit = upper ? upperBit(s) : lowerBit(s);
+      const uintptr_t t = env.lock(env.context);
+      wr(env, c, kTmUpLowIntMask, rd(env, c, kTmUpLowIntMask) & ~bit);
+      env.unlock(env.context, t);
+      const uint64_t t0 = env.nowMs(env.context);
+      const bool came = env.wait(env.context, c, bit, kCheckMs);
+      ms[step] = uint32_t(env.nowMs(env.context) - t0);
+      if (!env.lineLive(env.context, c))
+        return fail(env, nowMs, "storm: SPI %u stayed up during the proof with nothing to mask; disabled at the GIC", kSpiUplow[c]);
+      if (!came) {
+        // the registers as the interrupt did not come (bit 18/17: the hardware saw the crossing); fail() masks everything
+        const uint32_t st = rd(env, c, kTmStatus + 4 * s), is = rd(env, c, kTmUpLowIntStatus), mk = rd(env, c, kTmUpLowIntMask);
+        return fail(env, nowMs, "proof: tsens%u s%u %s at %s C: %s threshold %s C and no interrupt in %u ms (status %#x, int status %#x, "
+                    "mask %#x, SPI %u count %llu)", c, s, kMap[c].sensors[s].name, Deci1(d).s, upper ? "upper" : "lower",
+                    Deci1(clampTrip(thr)).s, kCheckMs, st, is, mk, kSpiUplow[c], (unsigned long long)env.count(env.context, c));
+      }
+    }
+    env.note(env.context, "uplow: tsens%u %s: proof on s%u %s at %s C: upper %s C -> interrupt in %u ms, lower %s C -> interrupt in %u ms "
+             "(found: mask %#x, int-en %#x%s)", c, kMap[c].name, s, kMap[c].sensors[s].name, Deci1(d).s, Deci1(clampTrip(d - kCheckOffsetDeci)).s,
+             ms[0], Deci1(clampTrip(d + kCheckOffsetDeci)).s, ms[1], k.foundMask, k.foundIntEn, k.intEnWritten ? ", int-en set to 7" : "");
+    return true;
+  }
+
+  [[gnu::noinline]] void logStart(const Env &env, unsigned controllers, unsigned sensors, unsigned high)
+  {
+    char line[96];
+    int at = 0;
+    line[0] = 0;
+    for (unsigned c = 0; c < kControllers; ++c)
+      if (ctl_[c].attached) at = cat(line, sizeof line, at, " tsens%u %#x", c, ctl_[c].lastMask);
+    char base[48];
+    baseText(base, sizeof base);
+    env.note(env.context, "uplow: live: %u sensors armed on %u controllers (upper %s C, lower %s C; %u above the upper threshold); masks%s; "
+             "at rest %s, an upper interrupt polls fast for %u ms", sensors, controllers, Deci1(cfg_.upperDeci).s, Deci1(cfg_.lowerDeci).s,
+             high, line, base, cfg_.holdMs);
+  }
+
+  [[gnu::noinline]] void logEvent(const Env &env, unsigned c, unsigned s, uint64_t nowMs, bool up, int32_t d, bool usable)
+  {
+    char at[16] = "no reading";
+    if (usable) deciText(d, at, sizeof at);
+    if (up)
+      env.note(env.context, "[%llus] uplow: tsens%u s%u %s upper interrupt at %s C (event %llu): polling every 10 ms for %u ms, then by "
+               "temperature until it is under %s C", (unsigned long long)(nowMs / 1000), c, s, kMap[c].sensors[s].name, at,
+               (unsigned long long)events_, cfg_.holdMs, Deci1(cfg_.lowerDeci).s);
+    else
+      env.note(env.context, "[%llus] uplow: tsens%u s%u %s lower interrupt at %s C (event %llu): back under %s C",
+               (unsigned long long)(nowMs / 1000), c, s, kMap[c].sensors[s].name, at, (unsigned long long)events_,
+               Deci1(cfg_.lowerDeci).s);
+  }
+
+  [[gnu::noinline]] bool events(const Env &env, unsigned c, uint32_t ev, const Monitor &m, uint64_t nowMs)
   {
     Ctl &k = ctl_[c];
     bool delivered = false;
@@ -523,24 +549,24 @@ class Machine {
         }
         if (logged_ < cfg_.logEvents || events_ % 100 == 0) {
           ++logged_;
-          char at[16] = "no reading";
-          if (usable) deciText(d, at, sizeof at);
-          if (up)
-            env.note(env.context, "[%llus] uplow: tsens%u s%u %s upper interrupt at %s C (event %llu): polling every 10 ms for %u ms, then by "
-                     "temperature until it is under %s C", (unsigned long long)(nowMs / 1000), c, s, kMap[c].sensors[s].name, at,
-                     (unsigned long long)events_, cfg_.holdMs, Deci1(cfg_.lowerDeci).s);
-          else
-            env.note(env.context, "[%llus] uplow: tsens%u s%u %s lower interrupt at %s C (event %llu): back under %s C",
-                     (unsigned long long)(nowMs / 1000), c, s, kMap[c].sensors[s].name, at, (unsigned long long)events_,
-                     Deci1(cfg_.lowerDeci).s);
+          logEvent(env, c, s, nowMs, up != 0, d, usable);
         }
       }
     }
     return delivered;
   }
 
+  [[gnu::noinline]] void logMiss(const Env &env, unsigned c, unsigned s, const Monitor &m, uint64_t nowMs,
+                                 bool high, bool test, int32_t thr)
+  {
+    env.note(env.context, "[%llus] uplow: %sMISSED: tsens%u s%u %s at %s C %s %s C and no interrupt within %u ms (status %#x, mask %#x, "
+             "SPI %u count %llu; miss %u of %u in a row)", (unsigned long long)(nowMs / 1000), test ? "test: " : "", c, s,
+             kMap[c].sensors[s].name, Deci1(m.deci(c, s)).s, high ? "<=" : ">=", Deci1(thr).s, cfg_.graceMs, m.raw(c, s), ctl_[c].lastMask, kSpiUplow[c],
+             (unsigned long long)env.count(env.context, c), miss_.run, cfg_.missLimit);
+  }
+
   // A reading past an armed threshold with no interrupt: suspect (fast polls), a miss after the grace; the poll changes the state.
-  void checkMisses(const Env &env, const Monitor &m, uint64_t nowMs)
+  [[gnu::noinline]] void checkMisses(const Env &env, const Monitor &m, uint64_t nowMs)
   {
     for (unsigned c = 0; c < kControllers; ++c) {
       Ctl &k = ctl_[c];
@@ -571,10 +597,7 @@ class Machine {
         if (nowMs - k.suspectMs[s] < cfg_.graceMs) continue;
         k.suspectMs[s] = 0;
         miss_.miss();
-        env.note(env.context, "[%llus] uplow: %sMISSED: tsens%u s%u %s at %s C %s %s C and no interrupt within %u ms (status %#x, mask %#x, "
-                 "SPI %u count %llu; miss %u of %u in a row)", (unsigned long long)(nowMs / 1000), test ? "test: " : "", c, s,
-                 kMap[c].sensors[s].name, Deci1(d).s, high ? "<=" : ">=", Deci1(thr).s, cfg_.graceMs, m.raw(c, s), k.lastMask, kSpiUplow[c],
-                 (unsigned long long)env.count(env.context, c), miss_.run, cfg_.missLimit);
+        logMiss(env, c, s, m, nowMs, high, test, thr);
         if (test) {
           endTest(env, c, nowMs, 2, d, true);
         } else if (high) {
@@ -586,7 +609,7 @@ class Machine {
     }
   }
 
-  void startTest(const Env &env, const Monitor &m, uint64_t nowMs)
+  [[gnu::noinline]] void startTest(const Env &env, const Monitor &m, uint64_t nowMs)
   {
     for (unsigned c = 0; c < kControllers; ++c) {
       Ctl &k = ctl_[c];
@@ -629,7 +652,7 @@ class Machine {
     }
   }
   // how: 1 the interrupt came, 2 missed, 0 no crossing in time. The sensor's window goes back to the armed one.
-  void endTest(const Env &env, unsigned c, uint64_t nowMs, unsigned how, int32_t d, bool usable)
+  [[gnu::noinline]] void endTest(const Env &env, unsigned c, uint64_t nowMs, unsigned how, int32_t d, bool usable)
   {
     Ctl &k = ctl_[c];
     const unsigned s = k.testSensor;
@@ -678,7 +701,7 @@ class Machine {
 
   // Off for the boot: logged once; every up/low interrupt masked, the thresholds and TM_INT_EN written back as found, the lines
   // disabled at the GIC. Always false (for `return fail(...)`).
-  bool fail(const Env &env, uint64_t nowMs, const char *fmt, ...) __attribute__((format(printf, 4, 5)))
+  [[gnu::noinline]] bool fail(const Env &env, uint64_t nowMs, const char *fmt, ...) __attribute__((format(printf, 4, 5)))
   {
     va_list ap;
     va_start(ap, fmt);

@@ -485,7 +485,11 @@ class BalanceGate {
               const BalanceConfig &c)
   {
     if (!external || sourceMw < c.minSourceMw) {
-      *this = BalanceGate();
+      // Discard the ring by its indices. Old samples are unreachable and will be overwritten.
+      head_ = count_ = 0;
+      active_ = released_ = dropped_ = holding_ = draining_ = false;
+      releasedAtMs_ = windowAtMs_ = droppedAtMs_ = holdingSinceMs_ = drainingSinceMs_ = 0;
+      returnHoldMs_ = 0;
       return false;
     }
     if (!active_) {

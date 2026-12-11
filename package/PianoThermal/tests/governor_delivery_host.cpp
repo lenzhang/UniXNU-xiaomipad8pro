@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "Envelope.h"
+#include "Governor.h"
+#include "../../PianoPower/CpuIcc.h"
+#include <cstdio>
+
+using namespace pianothermal;
+using namespace pianothermal::perf;
+
+static unsigned checks, failures;
+#define CHECK(c) do { ++checks; if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++failures; } } while (0)
+
+constexpr uint32_t kOpp[2][16] = {
+    {384000, 556800, 748800, 960000, 1152000, 1363200, 1555200, 1785600, 1996800, 2227200, 2400000, 2745600,
+     2918400, 3072000, 3321600, 3532800},
+    {1017600, 1209600, 1401600, 1689600, 1958400, 2246400, 2438400, 2649600, 2841600, 3072000, 3283200,
+     3513600, 3801600, 4089600, 4204800, 4320000},
+};
+
+[[gnu::noinline]] static void testHispeed()
+{
+  CHECK(validHispeedMhz(0, kOpp[0][0], kOpp[0][15]));
+  CHECK(validHispeedMhz(0, kOpp[1][0], kOpp[1][15]));
+  CHECK(!validHispeedMhz(-1, kOpp[0][0], kOpp[0][15]));
+  CHECK(!validHispeedMhz(383, kOpp[0][0], kOpp[0][15]));
+  CHECK(validHispeedMhz(384, kOpp[0][0], kOpp[0][15]));
+  CHECK(validHispeedMhz(3532, kOpp[0][0], kOpp[0][15]));
+  CHECK(!validHispeedMhz(3533, kOpp[0][0], kOpp[0][15]));
+  CHECK(!validHispeedMhz(1016, kOpp[1][0], kOpp[1][15]));
+  CHECK(validHispeedMhz(1017, kOpp[1][0], kOpp[1][15]));
+  CHECK(validHispeedMhz(4320, kOpp[1][0], kOpp[1][15]));
+  CHECK(!validHispeedMhz(4321, kOpp[1][0], kOpp[1][15]));
+  CHECK(hispeedKhz(0, 1500, true, kOpp[0][15]) == 3532800);
+  CHECK(hispeedKhz(0, 1500, false, kOpp[0][15]) == 1500000);
+  CHECK(hispeedKhz(0, 1400, false, kOpp[0][15]) == 1400000);   // explicit boot override
+  CHECK(hispeedKhz(0, 4320, false, kOpp[1][13]) == 4320000);
+  CHECK(hispeedKhz(1500, 1500, true, kOpp[0][15]) == 1500000); // root override in High Power
+  CHECK(hispeedKhz(3072, 4320, false, kOpp[1][13]) == 3072000);
+  static Governor g;
+  constexpr auto power = PowerSource::external;
+  g.init(CpuMode::govern, {}, kOpp[0], 16, 15, 0);
+  g.setHispeedKhz(hispeedKhz(1500, 1500, true, kOpp[0][15]));
+  CHECK(g.khz(g.tick({900, power})) == 1555200);
+  g.setHispeedKhz(hispeedKhz(0, 1500, true, kOpp[0][15]));
+  CHECK(g.khz(g.tick({900, power})) == 3532800);
+  g.setRuntimeCaps(true, 2400000, 0);
+  CHECK(g.khz(g.tick({900, power})) == 2400000);
+}
+
+[[gnu::noinline]] static void testLease()
+{
+  PerfMaxLease lease;
+  CHECK(!lease.active(0));
+  CHECK(!lease.set(1, 0));
+  lease.permit(PerfMaxLease::awake, true);
+  lease.permit(PerfMaxLease::lit, true);
+  CHECK(!lease.set(1, 0));
+  lease.permit(PerfMaxLease::guarded, true);
+  CHECK(lease.set(2, 100));
+  CHECK(lease.active(2099));
+  CHECK(!lease.active(2100));
+  CHECK(lease.set(9000, 2100));
+  CHECK(lease.active(1802099));
+  CHECK(!lease.active(1802100));
+  CHECK(lease.set(1, 1802100));
+  CHECK(lease.active(3602099));
+  CHECK(!lease.active(3602100));
+  constexpr PerfMaxLease::Condition conditions[] = {PerfMaxLease::awake, PerfMaxLease::lit, PerfMaxLease::guarded};
+  for (const auto condition : conditions) {
+    CHECK(lease.set(10, 3602100));
+    lease.permit(condition, false);
+    CHECK(!lease.active(3602101) && !lease.set(1, 3602101));
+    lease.permit(condition, true);
+    CHECK(!lease.active(3602102));  // wake, unblank or the next valid sample cannot resurrect a lease
+  }
+  CHECK(lease.set(1, 3602103) && lease.set(0, 3602104) && !lease.active(3602104));
+}
+
+[[gnu::noinline]] static void testCeilings(unsigned cluster)
+{
+  constexpr auto power = PowerSource::external;
+  GovernorConfig config;
+  config.stepMs = 5;
+  config.riseMs = 100;
+  config.batteryKhz = capKhz(cluster ? 1958 : 1785);
+  static Governor g;
+  const unsigned sustained = cluster ? 13 : 15;
+  g.init(CpuMode::govern, config, kOpp[cluster], 16, sustained, 0);
+  const uint32_t top = kOpp[cluster][15];
+  g.setRuntimeCaps(false, 0, top, true);
+  CHECK(g.khz(g.enforce(power, true)) == top);
+  CHECK(g.khz(g.enforce(PowerSource::battery, true)) == kOpp[cluster][cluster ? 4 : 7]);
+  CHECK(!g.thermal({true, -1, 79, false}, 95));  // just below the 95 C trip
+  CHECK(g.thermal({true, 0, 80, false}, 100));
+  CHECK(g.enforce(power, true) == 14);
+  CHECK(!g.thermal({true, 0, 80, false}, 104));  // one step per 5 ms
+  CHECK(g.thermal({true, 0, 80, false}, 105));
+  CHECK(g.enforce(power, true) == 13);
+  CHECK(!g.thermal({true, -40, 40, false}, 200)); // 91 C, no recovery with the ordinary 87 C release
+  CHECK(!g.thermal({true, -40, 40, false}, 300));
+  CHECK(g.enforce(power, true) == 13);
+  CHECK(!g.thermal({true, -40, -10, false}, 305)); // same sample with the cool High Power 92 C release
+  CHECK(!g.thermal({true, -40, -10, false}, 404));
+  CHECK(g.thermal({true, -40, -10, false}, 405) && g.enforce(power, true) == 14);
+  CHECK(g.thermal({true, -40, -10, false}, 505) && g.enforce(power, true) == 15);
+  CHECK(g.thermal({false, 0, 0, false}, 510) && g.enforce(power, true) == 0);
+}
+
+[[gnu::noinline]] static void testSkinAndBattery(unsigned cluster)
+{
+  constexpr auto power = PowerSource::external;
+  static Governor g;
+  g.init(CpuMode::govern, {}, kOpp[cluster], 16, cluster ? 13 : 15, 0);
+  const uint32_t top = kOpp[cluster][15];
+  EnvelopeCap cap;
+  for (unsigned rung = 0; rung < kEnvelopeSteps; ++rung) {
+    const Step &step = envelopeTable(cluster)[rung];
+    g.setRuntimeCaps(false, 0, top, true);
+    g.clampPerfKhz(cap.update(cluster, true, step.trigMilli));
+    CHECK(g.khz(g.enforce(power, true)) == step.khz);
+  }
+  BatteryGuard pack;
+  auto heat = pack.update(true, 48000);
+  CHECK(heat == BatteryHeat::hot);
+  g.setRuntimeCaps(false, 0, top, true);
+  g.clampPerfKhz(capKhz(batteryCapMhz(cluster, heat, 1958, 1555, 1958, 1785)));
+  CHECK(g.khz(g.enforce(power, true)) == kOpp[cluster][cluster ? 4 : 6]);
+  heat = pack.update(true, 55000);
+  g.clampPerfKhz(capKhz(batteryCapMhz(cluster, heat, 1958, 1555, 1958, 1785)));
+  CHECK(g.enforce(power, true) == 0);
+}
+
+static void testBus()
+{
+  cpuicc::Demand demand;
+  CHECK(demand.update(100, true, true, -1, 0, false, true) == 19046400);
+  CHECK(demand.update(105, true, true, 0, 0, false, true) == 19046400);
+  CHECK(demand.update(110, true, false, -1, 0, false) == 0);
+  CHECK(demand.update(115, true, false, -1, 0, false, true) == 19046400);
+  const bool hotAllowed = cpuicc::voteAllowed(false, false, true, true, true, false, false, true, true);
+  CHECK(!hotAllowed && demand.update(120, hotAllowed, false, -1, 0, false, true) == 0);
+  const bool faultAllowed = cpuicc::voteAllowed(false, false, false, true, false, false, false, true, true);
+  CHECK(!faultAllowed && demand.update(125, faultAllowed, false, -1, 0, false, true) == 0);
+  const bool unresolved = cpuicc::voteAllowed(false, true, false, true, true, false, false, true, true);
+  CHECK(!unresolved && demand.update(130, unresolved, false, -1, 0, false, true) == 0);
+}
+
+[[gnu::noinline]] static void testReadback()
+{
+  constexpr auto power = PowerSource::external;
+  static Governor g;
+  g.init(CpuMode::govern, {}, kOpp[0], 16, 15, 7);
+  ScmiReadback sample;
+  sample.accepted(7, 100);
+  CHECK(sample.direction(7) == ScmiReadback::Direction::match);
+  CHECK(sample.direction(1) == ScmiReadback::Direction::under);
+  CHECK(sample.direction(10) == ScmiReadback::Direction::over);
+  g.setLevel(sample.controlLevel(1));
+  CHECK(g.tick({850, power}) == 8);  // 1.7856 GHz ramps to 1.9968 GHz despite the 556.8 MHz observation.
+  constexpr uint64_t settle = ScmiReadback::kSettleNs;
+  CHECK(!sample.shouldReassert(1, 15, 100 + settle - 1, true));
+  CHECK(!sample.shouldReassert(1, 15, 100 + settle, true));
+  CHECK(!sample.shouldReassert(1, 15, 100 + 2 * settle, false));
+  CHECK(!sample.shouldReassert(1, 15, 100 + 3 * settle, true));
+  CHECK(sample.shouldReassert(1, 15, 100 + 4 * settle, true));
+  sample.accepted(7, 100 + 4 * settle);
+  CHECK(!sample.shouldReassert(1, 15, 100 + 5 * settle, true));
+  CHECK(!sample.shouldReassert(1, 15, 100 + 6 * settle, true));
+  CHECK(!sample.shouldReassert(7, 15, 100 + 7 * settle, true));
+  CHECK(!sample.shouldReassert(1, 15, 100 + 8 * settle, true));
+  CHECK(sample.shouldReassert(1, 15, 100 + 9 * settle, true));
+  const unsigned hotCeiling = 6;
+  g.setRuntimeCaps(true, kOpp[0][hotCeiling], 0);
+  ScmiRetry retry;
+  g.setLevel(sample.controlLevel(11));
+  CHECK(g.enforce(power) == hotCeiling);
+  CHECK(retry.shouldRequest(sample.controlLevel(11), hotCeiling, hotCeiling, 100));
+  CHECK(retry.shouldRequest(sample.controlLevel(1), hotCeiling, hotCeiling, 100));
+  CHECK(!sample.shouldReassert(1, hotCeiling, 100 + 10 * settle, true));
+  CHECK(!retry.shouldRequest(7, 7, 15, 100));
+  CHECK(retry.shouldRequest(7, 7, 15, 100, true));
+  retry.transportFailed(100, 7);
+  CHECK(!retry.shouldRequest(7, 7, 15, 101, true));
+  CHECK(retry.shouldRequest(7, hotCeiling, hotCeiling, 101));
+  sample.rebase(7, 50);
+  CHECK(!sample.shouldReassert(1, 15, 50 + settle, true));
+  CHECK(sample.shouldReassert(1, 15, 50 + 2 * settle, true));
+}
+
+int main()
+{
+  testHispeed();
+  testLease();
+  testCeilings(0);
+  testCeilings(1);
+  testSkinAndBattery(0);
+  testSkinAndBattery(1);
+  testBus();
+  testReadback();
+  std::printf("governor_delivery_host: %u of %u checks passed\n", checks - failures, checks);
+  return failures ? 1 : 0;
+}

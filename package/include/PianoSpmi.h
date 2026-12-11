@@ -235,20 +235,35 @@ static inline void piano_spmi_format_part(const PianoSpmiLock *l, char *out, siz
         return;
     }
     const PianoSpmiWords *w = l->words;
-    char other[5], waiter[5], holder[5], ours[200] = "", all[128] = "";
-    piano_spmi_tag_text(l->last_other, other);
-    piano_spmi_tag_text(w->last_waiter, waiter);
-    piano_spmi_tag_text(w->last_holder, holder);
-    if (part != PianoSpmiLineAll)
-        snprintf(ours, sizeof ours,
-                 "ours %u tx (err %u, timeout %u, retry %u, unstable %u), waited %u (max %u us, total %llu us, last behind %s), nested %u, "
-                 "taken over %u, lost %u, unbalanced %u, max hold %u us",
-                 l->takes, l->errors, l->timeouts, l->retries, l->unstable, l->contended, l->wait_max_us,
-                 (unsigned long long)l->wait_total_us, other, l->nested, l->taken_over, l->lost, l->unbalanced, l->hold_max_us);
-    if (part != PianoSpmiLineOurs)
-        snprintf(all, sizeof all, "all kexts %u tx, waited %u (max %u us, last %s behind %s), taken over %u, max hold %u us", w->takes,
+    int n = snprintf(out, size, "SPMI lock: ");
+    if (n < 0 || (size_t)n >= size) return;
+    size_t used = (size_t)n;
+    if (part != PianoSpmiLineAll) {
+        char other[5];
+        piano_spmi_tag_text(l->last_other, other);
+        const size_t room = size - used < 200 ? size - used : 200;
+        n = snprintf(out + used, room,
+                     "ours %u tx (err %u, timeout %u, retry %u, unstable %u), waited %u (max %u us, total %llu us, last behind %s), nested %u, "
+                     "taken over %u, lost %u, unbalanced %u, max hold %u us",
+                     l->takes, l->errors, l->timeouts, l->retries, l->unstable, l->contended, l->wait_max_us,
+                     (unsigned long long)l->wait_total_us, other, l->nested, l->taken_over, l->lost, l->unbalanced, l->hold_max_us);
+        if (n < 0) return;
+        used += (size_t)n < room ? (size_t)n : room - 1;
+    }
+    if (part == PianoSpmiLineBoth) {
+        n = snprintf(out + used, size - used, "; ");
+        if (n < 0 || (size_t)n >= size - used) return;
+        used += (size_t)n;
+    }
+    if (part != PianoSpmiLineOurs) {
+        char waiter[5], holder[5];
+        piano_spmi_tag_text(w->last_waiter, waiter);
+        piano_spmi_tag_text(w->last_holder, holder);
+        const size_t room = size - used < 128 ? size - used : 128;
+        snprintf(out + used, room,
+                 "all kexts %u tx, waited %u (max %u us, last %s behind %s), taken over %u, max hold %u us", w->takes,
                  w->contended, w->wait_max_us, waiter, holder, w->taken_over, w->hold_max_us);
-    snprintf(out, size, "SPMI lock: %s%s%s", ours, part == PianoSpmiLineBoth ? "; " : "", all);
+    }
 }
 static inline void piano_spmi_format(const PianoSpmiLock *l, char *out, size_t size)
 {

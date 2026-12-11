@@ -28,6 +28,7 @@
 #include <vector>
 
 using namespace pianothermal;
+static uint32_t describeReply[scmi::kPayloadWords - 1];
 static int failures, checks;
 #define CHECK(c) do { ++checks; if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
@@ -453,7 +454,7 @@ static void testScmiSleep()
     --fw.rings;  // firmware consumed the original doorbell
   };
   scmi::Domain domain;
-  CHECK(scmi::describeDomain(ch, firmware.version, 0, domain) == 0);
+  CHECK(scmi::describeDomain(ch, firmware.version, 0, domain, describeReply) == 0);
   CHECK(scmi::levelSet(ch, domain, 0, 1, true) == 0 && ch.levelSetSleeps == 0 && ch.levelSetSpinUs == 0);
 
   firmware.neverAnswer = true;
@@ -497,7 +498,7 @@ static void testScmi()
     CHECK(!scmi::queryProtocol(ch, p) && p.version == cp.version && p.domains == 2);
     for (unsigned d = 0; d < 2; ++d) {
       scmi::Domain dom;
-      CHECK(!scmi::describeDomain(ch, p.version, d, dom));
+      CHECK(!scmi::describeDomain(ch, p.version, d, dom, describeReply));
       CHECK(dom.count == 16 && dom.canSet && dom.indexing == (v == 0) && dom.rateLimitUs == 1000);
       CHECK(!strcmp(dom.name, d ? "NCC1" : "NCC0"));
       for (unsigned i = 0; i < dom.count; ++i) {
@@ -532,8 +533,8 @@ static void testScmi()
     scmi::Channel ch;
     ch.io = cp.io();
     scmi::Domain dom;
-    CHECK(scmi::describeDomain(ch, 0x40000, 2, dom) == -4 && !ch.lastError);
-    CHECK(!scmi::describeDomain(ch, 0x40000, 1, dom));
+    CHECK(scmi::describeDomain(ch, 0x40000, 2, dom, describeReply) == -4 && !ch.lastError);
+    CHECK(!scmi::describeDomain(ch, 0x40000, 1, dom, describeReply));
     cp.setStatus = -3;
     CHECK(scmi::levelSet(ch, dom, 1, 2) == -3 && !ch.lastError && ch.failures == 2);
   }
@@ -1227,7 +1228,7 @@ static void testScmiRetry()
   scmi::Channel channel;
   channel.io = firmware.io();
   scmi::Domain domain;
-  CHECK(scmi::describeDomain(channel, firmware.version, 1, domain) == 0);
+  CHECK(scmi::describeDomain(channel, firmware.version, 1, domain, describeReply) == 0);
   auto &current = firmware.current[1];
   current = domain.sustained;
   const unsigned high = current;
@@ -1892,7 +1893,7 @@ static void testAndroidCpuStep()
   for (unsigned d = 0; d < 2; ++d) {
     firmware.current[d] = 2;
     scmi::Domain domain;
-    CHECK(!scmi::describeDomain(channel, firmware.version, d, domain) && domain.indexing);
+    CHECK(!scmi::describeDomain(channel, firmware.version, d, domain, describeReply) && domain.indexing);
     uint32_t frequencies[scmi::kMaxLevels]{};
     for (unsigned i = 0; i < domain.count; ++i) frequencies[i] = domain.levels[i].khz;
     config.capKhz = capKhz(d ? 2438 : 2400);

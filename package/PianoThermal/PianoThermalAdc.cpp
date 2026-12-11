@@ -61,12 +61,10 @@ uint32_t upS() { return uint32_t((nowNs() - gStartNs) / 1000000000ull); }
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
 {
-  char line[480];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(line, sizeof line, fmt, ap);
+  thermalNoteV(fmt, ap, 480);
   va_end(ap);
-  IOLog("PianoThermal: %s\n", line);
 }
 
 int catf(char *line, size_t size, int at, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
@@ -152,6 +150,8 @@ struct Hook {
 };
 Hook gHook;
 Board gBoard;
+// Formatting scratch belongs to the ADC polling thread.
+char gAdcLogLine[480];
 const char *gOffWhy;   // why the ADC never started (before find(): the windows), else null
 
 // The snapshot piano_thermal_board_temps() reads: a sequence count, odd while the ADC thread rewrites it.
@@ -210,9 +210,9 @@ const char *stateName(uint32_t s)
 }
 
 // ------------------------------------------------------------------------------------------------------------- lines
-void rawLine()
+[[clang::noinline]] void rawLine()
 {
-  char line[480];
+  auto &line = gAdcLogLine;
   int at = snprintf(line, sizeof line, "[%us] adc raw (code, kOhm):", upS());
   for (unsigned i = 0; i < kChannelCount; ++i) {
     const ChannelState &c = gBoard.ch[i];
@@ -221,7 +221,7 @@ void rawLine()
                 (unsigned long long)(c.last.ohms % 1000 / 100), c.valid ? "" : "(pin)");
     else at = catf(line, sizeof line, at, " %s %#x(off)", kChannels[i].name, c.last.code);
   }
-  note("%s", line);
+  IOLog("PianoThermal: %s\n", line);
 }
 
 // A pin's state as "high-Z (type 0x10, mode 0, pull 0x5, en 0)" (or its read error).
@@ -232,24 +232,24 @@ int pinText(char *line, size_t size, int at, const PinState &p)
 }
 
 // The firmware's pin under a channel, when the round found it changed (the first round always): whether that channel counts now.
-void pinLines()
+[[clang::noinline]] void pinLines()
 {
   for (unsigned i = 0; i < kChannelCount; ++i) {
     const ChannelState &c = gBoard.ch[i];
     const int g = gatePin(i);
     if (g < 0 || !c.pinRead || !c.pinChanged) continue;
-    char line[480];
+    auto &line = gAdcLogLine;
     int at = snprintf(line, sizeof line, "[%us] adc: %s: %s gpio%u (the firmware's) ", upS(), kChannels[i].name, kThermPins[g].pmic,
                       kThermPins[g].gpio);
     at = pinText(line, sizeof line, at, c.pin);
     catf(line, sizeof line, at, "%s", c.pin.clear() ? ": its thermistor counts"
          : c.pin.err != Err::none ? ": its thermistor is not valid while the pin does not read"
          : ": its thermistor reads the pin's load, not the board: not valid (the DSP's charger firmware takes the pin)");
-    note("%s", line);
+    IOLog("PianoThermal: %s\n", line);
   }
 }
 
-void eventLines()
+[[clang::noinline]] void eventLines()
 {
   const Adc &a = gBoard.adc;
   for (unsigned k = 0; k < gBoard.eventCount; ++k) {
@@ -265,7 +265,7 @@ void eventLines()
   }
 }
 
-void statsLine()
+[[clang::noinline]] void statsLine()
 {
   const Adc &a = gBoard.adc;
   note("[%us] adc: round %u: %u conversions, %u failed, %llu us each on average, %u us at most; %u of %u channels on; %u stale "
@@ -273,12 +273,12 @@ void statsLine()
        upS(), gBoard.rounds, a.conversions, a.failures, (unsigned long long)(a.conversions ? a.totalUs / a.conversions : 0), a.maxUs,
        gBoard.enabledCount(), kChannelCount, a.staleClears, a.bus.reads, a.bus.writeCount);
   // The SPMI lock every kext shares (PianoSpmi.h): this kext's transactions and waits, and every kext's.
-  char line[360];
-  pianospmi::format(line, sizeof line);
+  auto &line = gAdcLogLine;
+  pianospmi::format(line, 360);
   note("[%us] adc: %s", upS(), line);
 }
 
-void publishProperties(uint32_t state)
+[[clang::noinline]] void publishProperties(uint32_t state)
 {
   IOService *svc = gHook.svc;
   OSDictionary *temps = OSDictionary::withCapacity(kChannelCount), *status = OSDictionary::withCapacity(kChannelCount);
@@ -315,7 +315,7 @@ void publishProperties(uint32_t state)
 // ------------------------------------------------------------------------------------------------------------- start
 // Reads only, up to enableWrites(): the windows, the arbiter, the APID and its owner; then the read/write channel page of that one
 // APID; then the SDAM's state, the pins and the channel list.
-bool attach()
+[[clang::noinline]] bool attach()
 {
   if (!mapWindow(gWin[unsigned(Win::core)], kSpmiCore, kCoreBytes) || !mapWindow(gWin[unsigned(Win::cnfg)], kSpmiCnfg, kCnfgBytes) ||
       !mapWindow(gWin[unsigned(Win::obsv)], kSpmiObsv, kObsvBytes)) {
@@ -353,7 +353,7 @@ bool attach()
        s.hs == kHsReady && !s.convReq ? " (idle)" : " (BUSY or not an ADC SDAM: the first conversion waits up to 20 ms)");
   // The DT's pins on one line, the firmware's on its own (the console cuts a line at 255 characters: before 2026-11-12 GPIO 12's
   // state never showed). The firmware's pin is read on each side of its conversion (pinLines).
-  char line[480];
+  auto &line = gAdcLogLine;
   int at = snprintf(line, sizeof line, "adc: thermistor pins (DT):");
   unsigned driven = 0;
   for (unsigned i = 0; i < kThermPinCount; ++i) {
@@ -367,21 +367,46 @@ bool attach()
     }
   }
   if (driven) catf(line, sizeof line, at, " %u not high-Z (not changed)", driven);
-  note("%s", line);
+  IOLog("PianoThermal: %s\n", line);
   for (unsigned i = 0; i < kThermPinCount; ++i) {
     if (kThermPins[i].inDt) continue;
     at = snprintf(line, sizeof line, "adc: thermistor pin (the firmware's): %s gpio%u ", kThermPins[i].pmic, kThermPins[i].gpio);
     at = pinText(line, sizeof line, at, a.readPin(kThermPins[i]));
     catf(line, sizeof line, at, "; a reading on it counts only while it reads high-Z");
-    note("%s", line);
+    IOLog("PianoThermal: %s\n", line);
   }
   at = snprintf(line, sizeof line, "adc: channels (DT reg, ADC):");
   for (unsigned i = 0; i < kChannelCount; ++i)
     at = catf(line, sizeof line, at, "%s %s %#x %s", i ? "," : "", kChannels[i].name, kChannels[i].reg,
               kChannels[i].gen == Gen::gen4 ? "g4" : "g3");
   catf(line, sizeof line, at, "; Gen3 decimation 1360, settle 200 us; Gen4 340, 15 us; ratiometric, 100 kOhm pull-up");
-  note("%s", line);
+  IOLog("PianoThermal: %s\n", line);
   return true;
+}
+
+[[clang::noinline]] void reportRound(const Snapshot &s, bool cool)
+{
+  pinLines();
+  static BoardLog boardLog;
+  auto &boardText = gAdcLogLine;
+  const unsigned held = BoardLog::format(boardText, upS(), gBoard);
+  thermalStatus(true, boardText, boardLog.changed(s, held, cool) || pianolog::piano_log_verbose());
+  if (gBoard.rounds == 1 || gHook.level >= 2) rawLine();
+  eventLines();
+  if (gBoard.rounds == 1 || gBoard.rounds % 10 == 0 || gBoard.eventCount) statsLine();
+  publishProperties(s.state);
+}
+
+[[clang::noinline]] void convertRound()
+{
+  gBoard.round();
+}
+
+[[clang::noinline]] void publishFirstSnapshot(uint32_t periodMs)
+{
+  Snapshot first = snapshotOf(gBoard, periodMs);
+  publishSnapshot(first);
+  publishProperties(first.state);
 }
 
 void adcThread(void *, wait_result_t)
@@ -390,9 +415,7 @@ void adcThread(void *, wait_result_t)
   if (gHook.delayS) IOSleep(gHook.delayS * 1000);
   const uint32_t periodMs = gHook.periodS * 1000;
   const bool ok = attach();
-  Snapshot first = snapshotOf(gBoard, periodMs);
-  publishSnapshot(first);
-  publishProperties(first.state);
+  publishFirstSnapshot(periodMs);
   if (ok) note("adc: running: a round every %u s", gHook.periodS);
   uint32_t previousPeriodMs = 0;
   for (;;) {
@@ -401,7 +424,7 @@ void adcThread(void *, wait_result_t)
       continue;
     }
     const uint64_t t0 = nowNs();
-    gBoard.round();
+    convertRound();
     Snapshot s = snapshotOf(gBoard, periodMs);
     const bool cool = coolRound(s, sampleUs());
     s.darkPeriodMs = pianodark::backoffMs(periodMs, cool, pianodark::kAdcRoundMs);
@@ -409,15 +432,7 @@ void adcThread(void *, wait_result_t)
     s.carriedPeriodMs = previousPeriodMs;
     previousPeriodMs = s.periodMs;
     publishSnapshot(s);
-    pinLines();
-    static BoardLog boardLog;
-    char boardText[480];
-    const unsigned held = BoardLog::format(boardText, upS(), gBoard);
-    thermalStatus(true, boardText, boardLog.changed(s, held, cool) || pianolog::piano_log_verbose());
-    if (gBoard.rounds == 1 || gHook.level >= 2) rawLine();
-    eventLines();
-    if (gBoard.rounds == 1 || gBoard.rounds % 10 == 0 || gBoard.eventCount) statsLine();
-    publishProperties(s.state);
+    reportRound(s, cool);
     // A slow or stuck conversion can use up the round. Keep the original
     // scheduler yield before beginning a second round in that case.
     if ((nowNs() - t0) / 1000000ull >= s.periodMs) {

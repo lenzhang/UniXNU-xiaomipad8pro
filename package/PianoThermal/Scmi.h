@@ -288,10 +288,10 @@ inline int parseLevels(Domain &d, uint32_t version, const uint32_t *out, unsigne
   return int(returned);
 }
 
-inline int32_t describeDomain(Channel &ch, uint32_t version, uint32_t domain, Domain &d)
+inline int32_t describeDomain(Channel &ch, uint32_t version, uint32_t domain, Domain &d,
+                              uint32_t (&out)[kPayloadWords - 1])
 {
-  d = {};
-  uint32_t out[kPayloadWords];
+  __builtin_memset(&d, 0, sizeof d);
   unsigned n = 8;
   int32_t r = ch.call(kDomainAttributes, &domain, 1, out, &n);
   if (r) return r;

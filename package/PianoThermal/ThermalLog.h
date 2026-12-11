@@ -6,11 +6,17 @@
 #include "Envelope.h"
 #ifdef KERNEL
 #include <libkern/libkern.h>
+#include <stdarg.h>
 #else
 #include <stdio.h>
 #endif
 
 namespace pianothermal {
+#ifdef KERNEL
+// Thread-context logging. A short stack buffer handles the common case.
+void thermalNoteV(const char *fmt, va_list ap, size_t limit) __attribute__((format(printf, 1, 0)));
+#endif
+
 struct ThermalLog {
   struct Sensor {
     uint64_t nextNs = 0;

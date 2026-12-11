@@ -26,6 +26,7 @@
 #include <stdarg.h>
 #include "PianoThermalIrq.h"
 #include "TsensIrq.h"
+#include "ThermalLog.h"
 
 using namespace pianothermal;
 
@@ -40,18 +41,12 @@ uint64_t nowMsBoot()
 uint64_t gStartMs;
 uint64_t rel(uint64_t bootMs) { return bootMs > gStartMs ? bootMs - gStartMs : 0; }
 
-__attribute__((format(printf, 1, 0))) void noteV(const char *fmt, va_list ap)
-{
-  char line[600];
-  vsnprintf(line, sizeof line, fmt, ap);
-  IOLog("PianoThermal: %s\n", line);
-}
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
 {
   va_list ap;
   va_start(ap, fmt);
-  noteV(fmt, ap);
+  thermalNoteV(fmt, ap, 600);
   va_end(ap);
 }
 
@@ -170,13 +165,13 @@ void envNote(void *, const char *fmt, ...)
 {
   va_list ap;
   va_start(ap, fmt);
-  noteV(fmt, ap);
+  thermalNoteV(fmt, ap, 600);
   va_end(ap);
 }
 const uplow::Env kEnv = {nullptr, kRegs, envMapped, envLock, envUnlock, envTake, envWait, envAttach, envLineLive, envDisable,
                          envCount, envNow, envNote};
 
-void publish()
+[[clang::noinline]] void publish()
 {
   const uplow::Phase p = gMachine.phase();
   if (!gSvc || p == gPublished) return;
