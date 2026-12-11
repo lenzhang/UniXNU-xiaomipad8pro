@@ -2065,7 +2065,7 @@ static void testEncoderPixelBank()
       CHECK(registered.emplace(v[0], v[1]).second);
       if (v[0] != enc::BufRaw) return Peer::send(bytes, why);
       // Model a RAW return without reading the sparse arena's pixel bytes.
-      reply({packet(enc::Buffers, 0, port, enc::PayloadStructure, {v, v + 16})});
+      reply({packet(enc::Buffers, kHfiFwSuccess, port, enc::PayloadStructure, {v, v + 16})});
       return 0;
     }
   };
@@ -2087,7 +2087,7 @@ static void testEncoderPixelBank()
       CHECK(encode.g.configure(3840, 2160, encode.set.codec, encode.set.rc));
       x.mem.encoding = &encode.g;
       CHECK(x.go() == kOk && layout.pixelBank && x.b->plan.bank != x.b->pixelPlan.bank);
-      CHECK(layout.base == session::kArenaBase && layout.base2 == session::kPixelIovaBase);
+      CHECK(layout.base == 0x80400000 && layout.base2 == 0x00200000);
       CHECK(layout.find(enc::BufBitstream, 0)->iova() == layout.base);
       CHECK(layout.find(enc::BufRaw, 0)->iova() == layout.base2);
       CHECK(bool(layout.find(enc::BufVpss, 0)) == !hevc);  // AVC's RAW height is padded past its coded height.

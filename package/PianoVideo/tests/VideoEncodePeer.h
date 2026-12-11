@@ -318,21 +318,27 @@ struct Peer {
       // STOP hands back what the port still holds (the output buffers), then acknowledges.
       std::vector<std::vector<uint32_t>> r;
       if (port == PortBitstream) {
-        if (stopReturn == StopReturn::Neutral) r.push_back(packet(Buffers, 0, port, 0));
         for (const auto &out : bitstreamQueue) {
           auto returned = out;
           returned[7] = 0;
           uint32_t responseFlags = stopReturn == StopReturn::Normal ? kHfiFwSuccess : 0;
           if (&out == &bitstreamQueue.front()) {
             switch (stopReturn) {
-            case StopReturn::Normal: break;
-            case StopReturn::Neutral: returned.push_back(0); break;
+            case StopReturn::Normal:
+            case StopReturn::Neutral: break;
             case StopReturn::WrongIova: returned[2] = layout->find(BufRaw, 0)->iova(); break;
             case StopReturn::Truncated: returned.resize(10); break;
             case StopReturn::SessionError: responseFlags = kHfiFwSessionError; break;
             }
           }
           r.push_back(packet(Buffers, responseFlags, PortBitstream, 5, returned));
+        }
+        if (stopReturn == StopReturn::Neutral) {
+          if (!r.empty()) {
+            r.back().push_back(0);   // A reserved extension word on the final descriptor.
+            r.back()[0] += 4;
+          }
+          r.push_back(packet(Buffers, 0, port, 0));
         }
         bitstreamQueue.clear();
       } else {
