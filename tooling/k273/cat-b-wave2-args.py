@@ -27,8 +27,9 @@ The Wave 2 Category B set (every reader verified in this checkout; exact spellin
                                     back to polling by itself)
   piano-video-enc=1                 the VT encoder opt-in chain - strict tokens, =1 only, duplicates
   piano-video-vt-enc=1                refused, order enforced (VideoEncode.h:22-47, PianoVideo.cpp:187-
-  piano-video-enc-hevc=1              190). machdep.piano_video_enc_10bit stays 0 (compiled default; the
-                                    10-bit lane is its own later run). E1 is suppressed with vt-enc=1.
+  piano-video-enc-hevc=1              190). machdep.piano_video_enc_10bit defaults to 1 and advertises
+                                    explicit Main10. Unspecified profiles use 8-bit Main. Main10
+                                    firmware qualification is pending. E1 is suppressed with vt-enc=1.
   piano-policy-powerkey-action=1    short power-key press = display sleep, not system sleep
                                     (PianoPolicy.cpp:135, ==1; the installed plist default, now pinned)
   piano-policy-lid-sleep-ac=1       clamshell close sleeps on AC too (PianoPolicy.cpp:133, 0/1; the

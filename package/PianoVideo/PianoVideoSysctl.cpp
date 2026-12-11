@@ -183,8 +183,8 @@ int vtStateHandler(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   piano_video_clock_report(text, sizeof text);   // appended (PianoVideo.cpp): the fields above keep their order
   return SYSCTL_OUT(req, text, strnlen(text, sizeof text) + 1);
 }
-// machdep.piano_video_enc_10bit: explicit HEVC Main10 / P010 capability.
-// New admissions only; until a tablet run proves the firmware accepts the 10-bit raw config, it stays closed.
+// machdep.piano_video_enc_10bit enables explicit HEVC Main10 / P010 capability for new sessions.
+// It defaults to 1. Device qualification of the firmware's 10-bit raw configuration is pending.
 int encTenBitHandler(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
 {
   int value = int(__atomic_load_n(&piano_video_enc_10bit, __ATOMIC_ACQUIRE));

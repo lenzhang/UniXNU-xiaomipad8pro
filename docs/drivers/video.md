@@ -1140,14 +1140,14 @@ of the three switches requires a single literal enable token.
   bit/s. HEVC, AVC and decode contend for the same Iris owner; sizes beyond
   1920×1080 need the RAM16G wide reservation (-12915 otherwise, so
   VideoToolbox degrades that session to software).
-- The 10-bit lane is opt-in and off by default:
-  `machdep.piano_video_enc_10bit=1` moves live HEVC sessions to P010 input
-  (`x420` at the `Epba` negotiation), `HFI_PROP_LUMA_CHROMA_BIT_DEPTH` 10,
-  and the Main10 profile (`HEVC_Main10_AutoLevel` joins the inventory
-  array; the firmware pairs 10-bit only with Main10). The sizing closure
-  carries the ten-bit variants of the Linux formulas. Until a tablet run
-  proves vpu35_p4 accepts the 10-bit raw config, the gate stays closed and
-  Main10 is refused as before. The HDR10 static SEI (mastering display +
+- With the HEVC encoder enabled, `machdep.piano_video_enc_10bit` defaults
+  to 1 and the inventory advertises `HEVC_Main10_AutoLevel`. A new session
+  requesting Main10 negotiates P010 input (`x420` at `Epba`) and sets
+  `HFI_PROP_LUMA_CHROMA_BIT_DEPTH` to 10. HEVC sessions with no explicit
+  ProfileLevel use 8-bit Main. Set the sysctl to 0 to disable Main10 for
+  new sessions. The sizing closure carries the ten-bit variants of the
+  Linux formulas. Device qualification of the vpu35_p4 10-bit raw
+  configuration is pending. The HDR10 static SEI (mastering display +
   content light), HEIC stills (grid enable + thumbnail mode) and MV-HEVC
   (per-frame VIEW_ID) remain refused: their vendor property IDs are not in
   the mainline HFI header (RE-10BIT-HEIC-MVHEVC.md; a follow-up RE reads
