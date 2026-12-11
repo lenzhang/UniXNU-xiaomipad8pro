@@ -25,7 +25,8 @@ if [ ! -f "$out/translator/Cargo.toml" ] ||
   echo "$revision" > "$out/translator-revision"
 fi
 
-mkdir -p "$out/air" "$(dirname "$archive")"
+mkdir -p "$out/air" "$out/rt" "$(dirname "$archive")"
+rsync --checksum "$here/rt/air.rs" "$out/rt/air.rs"
 rsync -r --checksum --exclude=/target/ "$here/air/" "$out/air/"
 export PATH="$PATH:$HOME/.cargo/bin"
 SDKROOT=$(xcrun --sdk macosx --show-sdk-path)

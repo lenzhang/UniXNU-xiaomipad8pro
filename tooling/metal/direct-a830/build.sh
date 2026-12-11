@@ -52,6 +52,12 @@ fi
 stage="$mesa/src/piano-direct-a830"
 mkdir -p "$stage/piano"
 rsync -r --checksum --delete --exclude=/piano/ "$here/" "$stage/"
+# Compile the pinned NIR traversal pass without Turnip's driver headers.
+traversal="$stage/piano/tu_nir_lower_ray_query.cc"
+sed -e 's|^#include "tu_shader.h"$|#include "rt/ray_query.h"|' \
+    -e 's/align_mul = 256, .align_offset = 0/align_mul = AS_RECORD_SIZE, .align_offset = offset/' \
+    "$mesa/src/freedreno/vulkan/tu_nir_lower_ray_query.cc" > "$traversal.new"
+if cmp -s "$traversal.new" "$traversal"; then rm "$traversal.new"; else mv "$traversal.new" "$traversal"; fi
 # Use the in-tree wire ABI, board identity and independent PM4 test decoder.
 sources=(
   package/PianoA830/adreno830/NativeAdrenoABI.h

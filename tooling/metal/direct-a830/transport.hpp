@@ -46,6 +46,7 @@ struct MockOptions {
     unsigned max_jobs = queue_depth;
     MockFault fault = MockFault::none;
     unsigned fail_on = 1;
+    bool raytracing = true;
 };
 
 std::shared_ptr<Transport> make_iokit(bool required);

@@ -56,6 +56,8 @@ struct DeviceStatus {
     uint64_t recoveries;
 };
 
+namespace rt { class AccelerationStructure; }
+
 namespace detail {
 struct Slice;
 struct Program;
@@ -83,6 +85,7 @@ struct Binding {
     Buffer buffer;
     size_t offset;
     size_t length;
+    std::shared_ptr<const rt::AccelerationStructure> acceleration_structure{};
 };
 
 class Pipeline {
@@ -94,6 +97,7 @@ public:
     size_t binary_bytes() const;
     size_t shared_memory_bytes() const;
     bool uses_physical_addresses() const;
+    bool uses_ray_intersection() const;
 
 private:
     explicit Pipeline(std::shared_ptr<detail::Program> program);
@@ -140,6 +144,7 @@ public:
     bool wait(const Fence& fence, std::chrono::nanoseconds timeout = std::chrono::seconds(5));
 
     uint32_t chip_id() const;
+    bool supports_raytracing() const;
     Backend backend() const;
     DeviceStatus device_status() const;
     CacheStats cache_stats() const;

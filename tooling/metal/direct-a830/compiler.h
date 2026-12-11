@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -15,12 +16,21 @@ struct piano_direct_spec {
    uint32_t value;
 };
 
+struct piano_direct_rt_slot {
+   uint32_t set;
+   uint32_t binding;
+   uint32_t slot;
+   uint32_t kind;
+};
+
 struct piano_direct_air_abi {
    uint32_t bindings;
    uint32_t writes;
    uint32_t root_offset; /* UINT32_MAX if unused */
    const struct piano_direct_spec *specs;
    size_t spec_count;
+   const struct piano_direct_rt_slot *rt_slots;
+   size_t rt_count;
 };
 
 struct piano_direct_shader {
@@ -53,6 +63,9 @@ struct piano_direct_shader {
    uint8_t linear_dispatch;
    uint8_t physical_spirv;
    uint8_t uses_root_table;
+   uint8_t uses_ray_intersection;
+   uint32_t blas_slots;
+   uint32_t tlas_slots;
 };
 
 struct piano_direct_driver_params {
@@ -70,9 +83,11 @@ typedef int (*piano_direct_air_consumer)(void *context, const uint32_t *words,
                                         size_t count, const char *entry,
                                         uint32_t bindings, uint32_t writes, uint32_t root_offset,
                                         const struct piano_direct_spec *specs,
-                                        size_t spec_count);
+                                        size_t spec_count,
+                                        const struct piano_direct_rt_slot *rt_slots,
+                                        size_t rt_count);
 int piano_direct_translate_air(const uint8_t *input, size_t bytes, const char *entry,
-                               const uint32_t local[3], piano_direct_air_consumer consume,
+                               const uint32_t local[3], bool raytracing, piano_direct_air_consumer consume,
                                void *context, char *error, size_t capacity);
 struct piano_direct_driver_params piano_direct_compute_params(const uint32_t groups[3],
                                                                uint32_t subgroup);

@@ -2,14 +2,16 @@
 # Included from the pinned Mesa source tree by mesa-build.patch.
 piano_headers = include_directories('piano')
 piano_inc = [piano_headers, inc_src, inc_include, inc_freedreno, inc_spirv]
+piano_rt_inc = include_directories('../freedreno/vulkan', '../vulkan/runtime/bvh')
 piano_iokit = dependency('appleframeworks', modules : ['IOKit', 'CoreFoundation'])
 piano_cpp = ['cpp_std=c++20']
 piano_air_lib = meson.current_build_dir() / 'libpiano_a830_air.a'
 
 piano_direct_library = shared_library('piano_a830_direct',
   ['compiler.c', 'pm4.cpp', 'engine.cpp', 'iokit.cpp', 'mock.cpp', 'NBDirectComputeEngine.cpp',
-   freedreno_xml_header_files],
-  include_directories : piano_inc,
+   'rt/ray_query.c', 'rt/bvh.cpp', 'rt/validate.cpp',
+   'piano/tu_nir_lower_ray_query.cc', freedreno_xml_header_files],
+  include_directories : piano_inc + [piano_rt_inc],
   dependencies : [idep_vtn, idep_nir, idep_mesautil, idep_libfreedreno_common, idep_libir3decode, piano_iokit],
   link_with : [libfreedreno_ir3, libfreedreno_layout],
   link_args : [piano_air_lib],

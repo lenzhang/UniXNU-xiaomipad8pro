@@ -3,6 +3,7 @@
  * Register packing is generated from the Mesa XML for the pinned revision.
  */
 #include "pm4.hpp"
+#include "rt/ray_query.h"
 
 #include <algorithm>
 #include <bit>
@@ -193,7 +194,8 @@ bool valid_layout(const Dispatch& d)
     const unsigned argument_dwords = v.uses_root_table ? 2 : 4 * std::bit_width(v.bindings);
     if (v.argument_dwords != argument_dwords ||
         (v.uses_root_table &&
-         (!v.physical_spirv || !d.root_table.contains(d.root_table.address, sizeof(RootTable), 32))) ||
+         (!d.root_table.contains(d.root_table.address, sizeof(RootTable), 32) ||
+          (!v.physical_spirv && !v.uses_ray_intersection))) ||
         (v.argument_dwords &&
          !upload_span(d.argument_table, d.argument_table.address, v.argument_dwords * 4)) ||
         (v.constant_ubo >= 0 &&
@@ -256,8 +258,12 @@ RootTable pack_roots(const Dispatch& d)
         if (!(d.shader.bindings & (1u << i)))
             continue;
         const auto range = d.arguments[i];
-        table.entries[2 + i] = {range.address, range.address, range.bytes, 0};
-        resident[count++] = range;
+        const uint32_t bit = 1u << i;
+        const unsigned kind = d.shader.blas_slots & bit ? PIANO_RT_BLAS :
+                              d.shader.tlas_slots & bit ? PIANO_RT_TLAS : 0;
+        table.entries[PIANO_ROOT_FIRST_SLOT + i] = {range.address, range.address, range.bytes, kind};
+        if (!kind)
+            resident[count++] = range;
     }
     std::sort(resident.begin(), resident.begin() + count,
               [](const GpuRange& a, const GpuRange& b) { return a.address < b.address; });

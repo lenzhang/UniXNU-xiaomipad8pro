@@ -23,6 +23,7 @@ public:
     static std::unique_ptr<NBDirectComputeEngine> create_if_enabled(SharedTransport transport,
                                                                    IovaWindow aperture);
 
+    bool supports_raytracing() const;
     Buffer new_buffer(size_t length);
     Buffer import_host_buffer(void* bytes, size_t length, bool read_only = false);
     Pipeline new_pipeline(std::span<const uint32_t> spirv, std::string_view entry = "main");

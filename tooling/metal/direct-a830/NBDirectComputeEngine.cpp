@@ -76,6 +76,8 @@ std::unique_ptr<NBDirectComputeEngine> NBDirectComputeEngine::create_if_enabled(
 NBDirectComputeEngine::NBDirectComputeEngine(std::shared_ptr<Engine> engine)
     : engine_(std::move(engine)) {}
 
+bool NBDirectComputeEngine::supports_raytracing() const { return engine_->supports_raytracing(); }
+
 Buffer NBDirectComputeEngine::new_buffer(size_t length) { return engine_->allocate(length); }
 
 Buffer NBDirectComputeEngine::import_host_buffer(void* bytes, size_t length, bool read_only)
