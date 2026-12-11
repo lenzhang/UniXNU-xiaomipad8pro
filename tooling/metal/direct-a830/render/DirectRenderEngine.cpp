@@ -1108,12 +1108,12 @@ Mode environment_mode() noexcept
 
 uint64_t RenderBuffer::size() const noexcept { return allocation_ ? allocation_->length : 0; }
 uint64_t RenderBuffer::gpu_address() const noexcept { return allocation_ ? allocation_->address : 0; }
-Buffer RenderBuffer::compute_binding(Engine& engine, bool read_only) const
+Buffer RenderBuffer::compute_binding(Engine& engine, bool read_only, bool cached_import) const
 {
     if (!allocation_)
         return {};
     return engine.borrow_mapped_buffer(allocation_->address, allocation_->length, allocation_,
-        allocation_->imported ? allocation_->cpu : nullptr, read_only || allocation_->read_only);
+        allocation_->imported && cached_import ? allocation_->cpu : nullptr, read_only || allocation_->read_only);
 }
 std::span<std::byte> RenderBuffer::contents() const noexcept
 {

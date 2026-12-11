@@ -35,7 +35,7 @@ public:
     uint64_t size() const noexcept;
     uint64_t gpu_address() const noexcept;
     std::span<std::byte> contents() const noexcept;
-    Buffer compute_binding(Engine& engine, bool read_only = false) const;
+    Buffer compute_binding(Engine& engine, bool read_only = false, bool cached_import = true) const;
 
 private:
     explicit RenderBuffer(std::shared_ptr<detail::Allocation> allocation)

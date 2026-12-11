@@ -41,11 +41,10 @@ void DirectScanoutPresenter::execute(const Plan& plan, const Surface& surface,
         pipeline = engine_.compile_air(kernels_,
             half ? "direct_scanout_rgba16f_to_bgrx8" : "direct_scanout_opaque_bgra8", dispatch.threads);
     }
-    auto source_owner = std::make_shared<render::RenderBuffer>(source.buffer);
-    auto gpu_source = engine_.borrow_buffer(start, size_t(bytes), std::move(source_owner), true);
+    auto gpu_source = source.buffer.compute_binding(engine_, true);
     auto uniform = engine_.allocate(sizeof(params));
     std::memcpy(uniform.contents().data(), &params, sizeof(params));
-    std::vector<Binding> bindings{{0, gpu_source, 0, gpu_source.size()},
+    std::vector<Binding> bindings{{0, gpu_source, size_t(source.offset + surface.offset), size_t(bytes)},
                                   {1, scanout, 0, scanout.size()},
                                   {3, uniform, 0, uniform.size()}};
     if (half) {

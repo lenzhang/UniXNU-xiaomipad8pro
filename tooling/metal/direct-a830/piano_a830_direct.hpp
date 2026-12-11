@@ -280,6 +280,7 @@ public:
     void validate(const Batch::Dispatch& dispatch);
     Fence submit(const Batch& batch);
     bool wait(const Fence& fence, std::chrono::nanoseconds timeout = std::chrono::seconds(5));
+    bool has_unretired_work() const;
 
     uint32_t chip_id() const;
     bool supports_raytracing() const;
