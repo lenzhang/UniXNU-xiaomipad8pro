@@ -27,12 +27,15 @@ case "$lane" in
         ;;
     *) printf 'Unknown qualification lane: %s\n' "$lane" >&2; exit 64 ;;
 esac
-BENCH_TUNABLES=(machdep.piano_cpufreq_fullopp=1 machdep.piano_cpufreq_perf=1
-               machdep.piano_cpufreq_perf_tick_ms=5 machdep.piano_cpufreq_launch_clamp=0
-               machdep.piano_cpufreq_ac_hold_pct=101 machdep.piano_cpufreq_ac_drop_pct=100
-               machdep.piano_cpufreq_ac_floor=3072 machdep.piano_gpu_input_floor=1100
-               machdep.piano_gpu_ac_floor=1100 machdep.piano_gpu_idle_votes=0
-               machdep.piano_gpu_sweep_ceiling=1100)
+CPU_TUNABLES=(machdep.piano_cpufreq_fullopp=1 machdep.piano_cpufreq_perf=1
+             machdep.piano_cpufreq_perf_tick_ms=5 machdep.piano_cpufreq_launch_clamp=0)
+METAL_TUNABLES=(machdep.piano_gpu_input_floor=1100 machdep.piano_gpu_ac_floor=1100
+               machdep.piano_gpu_idle_votes=0 machdep.piano_gpu_sweep_ceiling=1100)
+PERF_MAX=machdep.piano_cpufreq_perf_max
+PS=/bin/ps
+PGREP=/usr/bin/pgrep
+MDUTIL=/usr/bin/mdutil
+BENCH_KILL=/bin/kill
 AQUA_UID=501
 SERIAL=private:pad2
 
@@ -215,56 +218,141 @@ power_modes() {
     ' "$1"
 }
 
-save_settings() {
-    local setting key value
+set_bench_power() {
+    local source power
     "$PMSET" -g custom > "$evidence/pmset-before.txt" || return
     power_modes "$evidence/pmset-before.txt" > "$spool/power.saved" || return
     [[ -s $spool/power.saved ]] || return
-    for setting in "${BENCH_TUNABLES[@]}"; do
-        key=${setting%%=*}
-        value=$("$SYSCTL" -n "$key") || return
-        [[ $value =~ ^[0-9]+$ ]] || return
-        printf '%s %s\n' "$key" "$value"
-    done > "$spool/sysctl.saved"
-}
-
-quiesce() {
-    local volume value pid start state
-    local indexing=()
-    local process='/Visual Studio Code[^/]*[.]app/Contents/|/Notes[.]app/Contents/|(^|/)(Code Helper[^/]*|ShipIt|copilot-runtime|WallpaperAerialsExtension|VTDecoderXPCService)([[:space:]]|$)'
-    for volume in / /System/Volumes/Data; do
-        value=$(/usr/bin/mdutil -s "$volume") || return
-        printf '%s\n' "$value" >> "$evidence/spotlight-before.txt"
-        if [[ $value == *'Indexing enabled.'* ]]; then indexing+=("$volume"); fi
-    done
-    for volume in ${indexing[@]+"${indexing[@]}"}; do
-        printf '%s\n' "$volume" >> "$spool/spotlight.saved"
-        /usr/bin/mdutil -i off "$volume" || return
-    done
-    while read -r pid; do
-        [[ $pid =~ ^[1-9][0-9]*$ ]] || continue
-        start=$(/bin/ps -p "$pid" -o lstart=) || continue
-        state=$(/bin/ps -p "$pid" -o state=) || continue
-        [[ $state != T* ]] || continue
-        # Record the identity before stopping it so interrupted runs can resume it.
-        printf '%s %s\n' "$pid" "$start" >> "$spool/processes.saved"
-        /bin/kill -STOP "$pid" 2>/dev/null || :
-    done < <(/usr/bin/pgrep -f "$process" || :)
-}
-
-set_bench_conditions() {
-    local source setting power
-    save_settings || fail 'Could not record power and CPU/GPU settings.'
     while read -r source _; do
         "$PMSET" "$source" powermode 2 || return
     done < "$spool/power.saved"
     power=$("$PMSET" -g) || return
-    awk '$1 == "powermode" && $2 == 2 { found=1 } END { exit !found }' <<< "$power" || return
-    for setting in "${BENCH_TUNABLES[@]}"; do
-        "$SYSCTL" -w "$setting" || return
-        [[ $("$SYSCTL" -n "${setting%%=*}") == "${setting#*=}" ]] || return
+    awk '$1 == "powermode" && $2 == 2 { found=1 } END { exit !found }' <<< "$power"
+}
+
+write_tunable() {
+    "$SYSCTL" -w "$1=$2" || return
+    [[ $("$SYSCTL" -n "$1") == "$2" ]]
+}
+
+apply_tunables() {
+    local journal=$1 setting key value
+    shift
+    for setting in "$@"; do
+        key=${setting%%=*}
+        value=$("$SYSCTL" -n "$key") || return
+        [[ $value =~ ^[0-9]+$ ]] || return
+        printf '%s %s\n' "$key" "$value" >> "$journal" || return
+        write_tunable "$key" "${setting#*=}" || return
     done
-    quiesce
+}
+
+restore_tunables() {
+    local journal=$1 key value rc=0
+    [[ -f $journal ]] || return 0
+    while read -r key value; do
+        write_tunable "$key" "$value" || rc=1
+    done < "$journal"
+    if (( rc == 0 )); then rm -f "$journal" || rc=1; fi
+    return "$rc"
+}
+
+process_start() {
+    local start
+    start=$("$PS" -p "$1" -o lstart=) || return
+    start=${start#"${start%%[![:space:]]*}"}
+    [[ -n $start ]] || return 1
+    printf '%s\n' "$start"
+}
+
+quiesce() {
+    local volume value pid start state command
+    local indexing=()
+    local process='(^|/)(WallpaperAerialsExt(ension)?|VTDecoderXPCService|Siri AI|Siri|SiriAIAgent|siriactionsd|assistantd|assistant_service|Weather|WeatherWidget|weatherd|replayd)([[:space:]]|$)'
+    for volume in / /System/Volumes/Data; do
+        value=$("$MDUTIL" -s "$volume") || return
+        printf '%s\n' "$value" >> "$evidence/spotlight-before.txt"
+        if [[ $value == *'Indexing enabled.'* ]]; then indexing+=("$volume"); fi
+    done
+    for volume in ${indexing[@]+"${indexing[@]}"}; do
+        printf '%s\n' "$volume" >> "$spool/spotlight.saved" || return
+        "$MDUTIL" -i off "$volume" || return
+    done
+    while read -r pid; do
+        [[ $pid =~ ^[1-9][0-9]*$ ]] || continue
+        start=$(process_start "$pid") || continue
+        command=$("$PS" -p "$pid" -o comm=) || continue
+        command=${command#"${command%%[![:space:]]*}"}
+        [[ ${command##*/} != WindowServer && $command =~ $process ]] || continue
+        state=$("$PS" -p "$pid" -o state=) || continue
+        [[ ${state#"${state%%[![:space:]]*}"} != T* ]] || continue
+        # Journal before SIGSTOP so EXIT cleanup covers interruption at any point.
+        printf '%s %s\n' "$pid" "$start" >> "$spool/processes.saved" || return
+        if [[ $(process_start "$pid") == "$start" ]] && "$BENCH_KILL" -STOP "$pid" 2>/dev/null; then
+            printf 'Paused PID %s (%s) %s\n' "$pid" "$start" "$command"
+        else
+            printf 'Could not pause PID %s (%s) %s\n' "$pid" "$start" "$command"
+        fi
+    done < <("$PGREP" -f "$process" || :)
+}
+
+prepare_cpu_leg() {
+    apply_tunables "$spool/cpu.saved" "${CPU_TUNABLES[@]}" || return
+    quiesce || return
+    if "$SYSCTL" -n "$PERF_MAX" >/dev/null 2>&1; then
+        printf '%s 0\n' "$PERF_MAX" > "$spool/perf-max.saved" || return
+        write_tunable "$PERF_MAX" 1 || return
+    else
+        printf '%s unavailable. Running with the adaptive governor.\n' "$PERF_MAX"
+    fi
+}
+
+restore_cpu_leg() {
+    local rc=0 pid start current volume value
+    if [[ -f $spool/processes.saved ]]; then
+        while IFS=' ' read -r pid start; do
+            current=$(process_start "$pid") || current=
+            if [[ $current != "$start" ]]; then
+                printf 'Skipped SIGCONT for PID %s (%s). Process identity changed or exited.\n' "$pid" "$start"
+            elif "$BENCH_KILL" -CONT "$pid" 2>/dev/null; then
+                printf 'Resumed PID %s (%s)\n' "$pid" "$start"
+            elif [[ $(process_start "$pid") == "$start" ]]; then
+                printf 'Could not resume PID %s (%s)\n' "$pid" "$start"
+                rc=1
+            fi
+        done < "$spool/processes.saved"
+        if (( rc == 0 )); then rm -f "$spool/processes.saved" || rc=1; fi
+    fi
+    restore_tunables "$spool/perf-max.saved" || rc=1
+    restore_tunables "$spool/cpu.saved" || rc=1
+    if [[ -f $spool/spotlight.saved ]]; then
+        while read -r volume; do
+            "$MDUTIL" -i on "$volume" || rc=1
+            value=$("$MDUTIL" -s "$volume") || rc=1
+            [[ $value == *'Indexing enabled.'* ]] || rc=1
+        done < "$spool/spotlight.saved"
+        if (( rc == 0 )); then rm -f "$spool/spotlight.saved" || rc=1; fi
+    fi
+    return "$rc"
+}
+
+run_bench_legs() {
+    local phases=$1 pro=$2 rc=0
+    if [[ $phases != metal ]]; then
+        prepare_cpu_leg >> "$evidence/bench-conditions.txt" 2>&1 ||
+            fail 'Could not configure or verify CPU settings and workload quiescence.'
+        bench_phase cpu "$pro" --cpu || rc=1
+        restore_cpu_leg >> "$evidence/restore-settings.log" 2>&1 ||
+            fail 'Could not restore CPU-leg settings.'
+    fi
+    if [[ $phases != cpu ]]; then
+        apply_tunables "$spool/metal.saved" "${METAL_TUNABLES[@]}" >> "$evidence/bench-conditions.txt" 2>&1 ||
+            fail 'Could not configure or verify Metal GPU settings.'
+        bench_phase metal "$pro" --gpu Metal || rc=1
+        restore_tunables "$spool/metal.saved" >> "$evidence/restore-settings.log" 2>&1 ||
+            fail 'Could not restore Metal settings.'
+    fi
+    return "$rc"
 }
 
 proxy_state() {
@@ -316,36 +404,15 @@ restore_proxy() {
 }
 
 restore_settings() {
-    local rc=0 volume pid start current key value source
+    local rc=0 value source
+    restore_cpu_leg || rc=1
+    restore_tunables "$spool/metal.saved" || rc=1
     restore_proxy || rc=1
-    if [[ -f $spool/processes.saved ]]; then
-        while IFS=' ' read -r pid start; do
-            current=$(/bin/ps -p "$pid" -o lstart=) || continue
-            if [[ ${current#"${current%%[![:space:]]*}"} == "$start" ]]; then
-                /bin/kill -CONT "$pid" 2>/dev/null || rc=1
-            fi
-        done < "$spool/processes.saved"
-    fi
-    if [[ -f $spool/spotlight.saved ]]; then
-        while read -r volume; do
-            /usr/bin/mdutil -i on "$volume" || rc=1
-            value=$(/usr/bin/mdutil -s "$volume") || rc=1
-            [[ $value == *'Indexing enabled.'* ]] || rc=1
-        done < "$spool/spotlight.saved"
-    fi
-    if [[ -f $spool/sysctl.saved ]]; then
-        while read -r key value; do
-            "$SYSCTL" -w "$key=$value" || rc=1
-            [[ $("$SYSCTL" -n "$key") == "$value" ]] || rc=1
-        done < "$spool/sysctl.saved"
-    fi
     if [[ -f $spool/power.saved ]]; then
         while read -r source value; do "$PMSET" "$source" powermode "$value" || rc=1; done < "$spool/power.saved"
         "$PMSET" -g custom > "$evidence/pmset-restored.txt" || rc=1
         cmp -s <(power_modes "$evidence/pmset-restored.txt") "$spool/power.saved" || rc=1
-    fi
-    if (( rc == 0 )); then
-        rm -f "$spool/"{processes,spotlight,sysctl,power}.saved || rc=1
+        if (( rc == 0 )); then rm -f "$spool/power.saved" || rc=1; fi
     fi
     return "$rc"
 }
@@ -390,6 +457,7 @@ stop_child() {
 bench_cleanup() {
     local rc=$?
     trap - EXIT
+    trap '' INT TERM HUP
     stop_child "${cli_pid:+-$cli_pid}"
     stop_child "${sampler:-}"
     stop_child "${awake:-}"
@@ -513,8 +581,8 @@ bench() {
             grep -E '^(ip|colo|loc)=' "$evidence/sg-trace.txt" || :
         fi
     fi
-    set_bench_conditions > "$evidence/bench-conditions.txt" 2>&1 ||
-        fail 'Could not configure or verify High Power, CPU/GPU settings, and workload quiescence.'
+    set_bench_power > "$evidence/bench-conditions.txt" 2>&1 ||
+        fail 'Could not configure or verify High Power.'
     driver_evidence before
     /usr/bin/caffeinate -di -w $$ &
     awake=$!
@@ -522,8 +590,7 @@ bench() {
     printf 'utc\tphase\tuptime_ms\tc0_mhz\tc1_mhz\tc0_4320_ms\tc1_4320_ms\tc0_4320_delta_ms\tc1_4320_delta_ms\tprime_picks\tspill_picks\tprime_delta\tspill_delta\tskin_mC\tc0_hot_dC\tc1_hot_dC\tgpu_raw_dC\tgpu_filt_dC\n' > telemetry.tsv
     run_cli "$evidence/sysinfo.txt" 90 --sysinfo || rc=1
     run_cli "$evidence/gpu-list.txt" 90 --gpu-list || :
-    if [[ $phases != metal ]]; then bench_phase cpu "$pro" --cpu || rc=1; fi
-    if [[ $phases != cpu ]]; then bench_phase metal "$pro" --gpu Metal || rc=1; fi
+    run_bench_legs "$phases" "$pro" || rc=1
     if (( pro == 1 )) && [[ $upload == upload ]]; then
         if ! upload_results; then
             echo 'Upload through the Singapore Wi-Fi route was incomplete. Local results and upload logs are retained.'
