@@ -193,7 +193,7 @@ void copyBiPlanar(uint32_t width, uint32_t height, bool uvFirst, bool tenBit = f
   invalid([](auto &v, auto &) { v.data = nullptr; });
   invalid([](auto &v, auto &) { v.planes = nullptr; });
   invalid([](auto &v, auto &) { v.bytes = 0; });
-  invalid([](auto &v, auto &) { --v.bytes; });
+  invalid([&](auto &v, auto &p) { v.bytes -= p[uvFirst ? 0 : 1].stride - rowBytes + 1; });
   invalid([](auto &v, auto &p) { v.bytes = SIZE_MAX; p[0].offset = SIZE_MAX / 2; });
   invalid([](auto &v, auto &) { v.planeCount = 1; });
   invalid([](auto &v, auto &) { v.planeCount = SIZE_MAX; });

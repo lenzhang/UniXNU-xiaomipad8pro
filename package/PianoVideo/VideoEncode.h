@@ -33,6 +33,31 @@ constexpr bool planeFits(uint64_t offset, uint64_t stride, uint64_t rows, uint64
          rows - 1 <= (size - offset - rowBytes) / stride;
 }
 
+struct InputPlane {
+  uint64_t offset, stride;
+};
+
+constexpr uint32_t chromaSamples(uint32_t pixels) { return pixels / 2 + pixels % 2; }
+
+constexpr bool biPlanarInputFits(InputPlane y, InputPlane uv, uint32_t width, uint32_t height,
+                               unsigned sampleBytes, uint64_t size)
+{
+  const uint64_t yBytes = uint64_t(width) * sampleBytes;
+  const uint64_t uvBytes = uint64_t(chromaSamples(width)) * 2 * sampleBytes;
+  const uint64_t uvRows = chromaSamples(height);
+  if (!planeFits(y.offset, y.stride, height, yBytes, size) ||
+      !planeFits(uv.offset, uv.stride, uvRows, uvBytes, size)) return false;
+
+  // Both ends are bounded by size. Either plane can come first in the allocation.
+  return y.offset + (height - 1) * y.stride + yBytes <= uv.offset ||
+         uv.offset + (uvRows - 1) * uv.stride + uvBytes <= y.offset;
+}
+
+constexpr bool bgraInputFits(InputPlane plane, uint32_t width, uint32_t height, uint64_t size)
+{
+  return plane.stride % 4 == 0 && planeFits(plane.offset, plane.stride, height, uint64_t(width) * 4, size);
+}
+
 // Require one explicit enable token on the merged boot line. Bare or conflicting keys leave E1 off.
 template <unsigned N> inline bool bootEnabled(const char *args, const char (&key)[N])
 {

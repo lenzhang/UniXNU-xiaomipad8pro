@@ -5,6 +5,7 @@
 #define PIANO_VIDEO_VT_ENCODER_HOST_TEST
 #include "vt_cancel_kernel_shim.h"
 #include "VTEncodeE2Wire.h"
+#include "VTEncodeSurfaceFixture.h"
 #include "AvcEncodeFixture.h"
 #include "HEVCFixture.h"
 #include "../VideoOps.h"
@@ -21,6 +22,7 @@ namespace {
 using namespace pianovideo;
 using namespace vtwire;
 using e2host::Bytes;
+using e2host::EncoderSurfaceFixture;
 using e2host::Message;
 using e2host::Time;
 using e2host::Uuid;
@@ -39,7 +41,7 @@ static int task;
 constexpr auto &geometry = enc::kAvc1080p;
 const size_t YOffset = 32, YPitch = 2048, UVPitch = 2112, UVOffset = YOffset + YPitch * geometry.height + 16;
 Bytes source(UVOffset + UVPitch * (geometry.height / 2), 0xca);
-constexpr size_t BgraPitch = geometry.width * 4 + 13;
+constexpr size_t BgraPitch = geometry.width * 4 + 16;
 constexpr size_t BgraOffset = 128;
 Bytes bgraSource(BgraOffset + BgraPitch * (geometry.height - 1) + geometry.width * 4, 0xca);
 Bytes fullRangeSource(source.size(), 0xca);
@@ -48,8 +50,11 @@ std::atomic<bool> bgraPlaneRecord{false}, changedFormat{false}, changedPlaneCoun
 std::atomic<uint32_t> sourceFormat{cc("420v")};
 std::atomic<unsigned> maps{0}, locks{0}, unlocks{0}, leases{0}, releases{0}, surfaceCloses{0};
 bool sourceLocked = false;
+const EncoderSurfaceFixture *paddedSource = nullptr;
+const EncoderSurfaceFixture::Record *paddedRecord = nullptr;
 
 const Bytes &currentSource(uint32_t format) {
+  if (paddedSource) return paddedSource->bytes;
   if (format == enc::kBgra) return bgraSource;
   return format == enc::k420f ? fullRangeSource : source;
 }
@@ -59,6 +64,10 @@ class SurfaceClient : public IOUserClient {
   void layout(IOExternalMethodArguments *a) {
     assert(a->structureOutputSize == 0xc68);
     auto *p = static_cast<uint8_t *>(a->structureOutput);
+    if (paddedRecord) {
+      memcpy(p, paddedRecord->data(), paddedRecord->size());
+      return;
+    }
     memset(p, 0, a->structureOutputSize);
     auto put = [&](unsigned offset, uint64_t value, unsigned size = 8) { memcpy(p + offset, &value, size); };
     const uint32_t format = sourceFormat;
@@ -69,7 +78,7 @@ class SurfaceClient : public IOUserClient {
     put(0x48, sourceLocked && changedFormat ? enc::k420f : format, 4);
     if (format == enc::kBgra) {
       const bool planeRecord = bgraPlaneRecord != (sourceLocked && changedPlaneCount);
-      const size_t stride = BgraPitch - (sourceLocked && changedLayout ? 1 : 0);
+      const size_t stride = BgraPitch - (sourceLocked && changedLayout ? 4 : 0);
       put(0x58, planeRecord, 4);
       if (planeRecord) {
         put(0x88, geometry.width);
@@ -160,6 +169,7 @@ struct NativeScript {
   uint32_t bitrate = 0, gop = 0;
   uint32_t encoderCodec = 0;
   enc::Settings preparedSettings;
+  enc::Geometry preparedGeometry;
   bool wideHevc = false;
   unsigned outputCount = 0;
   bool paused = false;
@@ -195,7 +205,9 @@ Bytes accessUnit(bool first)
 const hevcfixture::Fixture hevcMain(8, false, 1920, 1088, 150, 8, 0);
 Bytes hevcAccessUnit(bool first)
 {
-  const auto fixture = iris.outputMain10 ? hevcfixture::Fixture(10, false, 1920, 1088, 150, 8, 0) : hevcMain;
+  static const hevcfixture::Fixture main10(10, false, 1920, 1088, 150, 8, 0);
+  static const hevcfixture::Fixture uhd(8, false, 3840, 2176, 150, 16, 0);
+  const auto &fixture = iris.outputMain10 ? main10 : iris.preparedGeometry.width == 3840 ? uhd : hevcMain;
   Bytes output;
   const auto append = [&](const Bytes &nal) {
     output.insert(output.end(), {0, 0, 1});
@@ -276,14 +288,17 @@ int piano_video_native_encoder_prepare(uint32_t sid,const enc::Settings *setting
   iris.bitrate = settings->bitrate;
   iris.gop = settings->gop;
   iris.preparedSettings = *settings;
+  assert(iris.preparedGeometry.configure(width, height, settings->codec, settings->rc, settings->tenBit));
   ++iris.prepares;
   return 0;
 }
 int piano_video_native_encoder_submit(uint32_t sid,const uint8_t *raw,uint32_t size,uint64_t timestamp,bool forceKeyFrame) {
   std::lock_guard guard(iris.lock);
   iris.check(sid);
-  assert(!sourceLocked && !iris.paused && timestamp && size == geometry.rawBytes);
-  if (sourceFormat == enc::kBgra || sourceFormat == enc::k420f) {
+  assert(!sourceLocked && !iris.paused && timestamp && size == iris.preparedGeometry.rawBytes);
+  if (paddedSource) {
+    paddedSource->checkRaw(raw, iris.preparedGeometry);
+  } else if (sourceFormat == enc::kBgra || sourceFormat == enc::k420f) {
     const uint8_t bgraY[2][2] = {{63,173},{32,235}};
     const uint8_t fullY[] = {16,235}, bgraUV[] = {128,128}, fullUV[] = {16,240};
     const bool bgra = sourceFormat == enc::kBgra;
@@ -300,7 +315,7 @@ int piano_video_native_encoder_submit(uint32_t sid,const uint8_t *raw,uint32_t s
     for (unsigned row = 0; row < geometry.height / 2; ++row)
       assert(!memcmp(raw + geometry.uvOffset + row * geometry.stride, source.data() + UVOffset + row * UVPitch, geometry.width));
   }
-  assert(raw[geometry.height * geometry.stride] == 0 && raw[size - 1] == 0);
+  assert(raw[iris.preparedGeometry.height * iris.preparedGeometry.stride] == 0 && raw[size - 1] == 0);
   iris.inputs.push_back({timestamp, forceKeyFrame});
   ++iris.submits;
   return 0;
@@ -1389,6 +1404,70 @@ void convertedInput() {
   }
 }
 
+void paddedIOSurfaceInput() {
+  iris.args = HevcEnabled;
+  iris.wideHevc = true;
+  unsigned accepted = 0, rejected = 0;
+  for (const auto [width, height] : {std::pair{1920u, 1080u}, std::pair{3840u, 2160u}}) {
+    Harness h;
+    const bool hevc = width > 1920;
+    h.create(hevc, nullptr, width, height);
+    if (hevc) h.control(cc("epfr"), 0);
+    h.anyFragments = true;
+
+    const auto submit = [&](const EncoderSurfaceFixture &input, bool faults) {
+      auto record = input.record(SurfaceID);
+      paddedSource = &input;
+      paddedRecord = &record;
+      const auto sendFrame = [&] {
+        assert(!h.send(h.frame(Pts, SessionID, Token, kEvery), SurfaceID));
+      };
+      const auto refuse = [&](size_t at, uint64_t value) {
+        EncoderSurfaceFixture::put(record, at, value);
+        const auto mappedBefore = maps.load(), submittedBefore = iris.submits.load(), reservedBefore = iris.reserves.load();
+        sendFrame();
+        h.expect(cc("efrm"), vtencode::Parameter);
+        assert(maps == mappedBefore && iris.submits == submittedBefore && iris.reserves == reservedBefore);
+        assert(locks == unlocks && leases == releases);
+        record = input.record(SurfaceID);
+        ++rejected;
+      };
+
+      if (faults) {
+        const bool bgra = input.planeCount == 1;
+        refuse(bgra ? 0x38 : 0xa8, input.rowBytes(0) - (bgra ? 4 : 1));
+        refuse(0x20, input.activeEnd() - 1);
+        if (bgra) {
+          refuse(0x38, input.planes[0].stride + 1);
+        } else {
+          refuse(0x140, input.rowBytes(1) - 1);
+          refuse(0x138, input.planes[0].offset);
+        }
+      }
+      sendFrame();
+      h.expect(cc("efrm"), 0);
+      const auto [id, sample] = h.emission(0);
+      assert(!sample.empty() && !h.ack(id));
+      paddedSource = nullptr;
+      paddedRecord = nullptr;
+      ++accepted;
+    };
+
+    for (const auto format : {enc::k420v, enc::k420f, enc::kBgra}) {
+      for (const unsigned alignment : {64u, 128u}) {
+        const bool uvFirst = alignment == 128 && format != enc::kBgra;
+        submit(EncoderSurfaceFixture(width, height, format, alignment, uvFirst), alignment == 64);
+      }
+      submit(EncoderSurfaceFixture(width, height, format, 128, false, true), false);
+    }
+    h.control(cc("einv"), 0);
+    h.waitWorker();
+    h.destroySession();
+  }
+  iris.wideHevc = false;
+  printf("VT IOSurface staging PASS: %u accepted frames, %u rejected with -12902\n", accepted, rejected);
+}
+
 // The guest's per-frame token (the VTVideoEncoderFrame token of the efrm) comes back unchanged on that frame's Eemt, in
 // submit order, including the failed frame's own error emission. Never a host counter: VideoToolbox claims the frame by it
 // (live pad2 15:52: "Unrecognised VTVideoEncoderFrame token 0x1" for a host-side count).
@@ -1636,6 +1715,7 @@ int main()
   invalidateBeforeEmission();
   concurrentDecodeAndEncode();
   convertedInput();
+  paddedIOSurfaceInput();
   abortAndQuarantine();
   assert(unlocks == locks && releases == leases && !sourceLocked);
   IOService::matchingService = nullptr;

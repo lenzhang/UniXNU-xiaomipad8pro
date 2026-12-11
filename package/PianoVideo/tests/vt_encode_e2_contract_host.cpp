@@ -7,6 +7,7 @@
 #include "../VideoStreamState.h"
 #include "../vt/PianoVideoVTEncodeWire.h"
 #include "VTEncodeE2Wire.h"
+#include "VTEncodeSurfaceFixture.h"
 
 #include <algorithm>
 #include <array>
@@ -1062,7 +1063,7 @@ void frameAndFlushCase() {
   rejected([](Surface &s) { s.planes[1].offset = SIZE_MAX; });
   rejected([](Surface &s) { s.planes[1].stride = SIZE_MAX; });
   rejected([](Surface &s) { s.planes[1].offset = s.planes[0].offset; });
-  rejected([](Surface &s) { s.bytes.pop_back(); });
+  rejected([](Surface &s) { s.bytes.resize(s.planes[1].offset + (s.height / 2 - 1) * s.planes[1].stride + s.width - 1); });
   rejected([](Surface &s) { s.readLocked = true; });
   for (const Time bad : {Time{1, 0, 1}, {1, 1, Time::valid | Time::positiveInfinity | Time::negativeInfinity}, {1, -1, 1}})
     assert(!e.admit(8, pixelUuid(8), input, bad, kDuration) && !e.flush(bad) && !input.pins);
@@ -1842,7 +1843,7 @@ void convertedInputContract() {
     assert(std::all_of(dst + g.uvOffset + height / 2 * g.stride, dst + g.rawBytes, [](uint8_t byte) { return !byte; }));
   };
 
-  enc::InputPlane packed{3, width * 4 + 5};
+  enc::InputPlane packed{3, width * 4 + 8};
   Bytes bgra(packed.offset + (height - 1) * packed.stride + width * 4, 0xcd);
   enc::InputView input{bgra.data(), bgra.size(), enc::kBgra, g.width, g.height, &packed, 1};
   struct Color { uint8_t blue, green, red, y, cb, cr; };
@@ -1883,15 +1884,6 @@ void convertedInputContract() {
   auto truncated = input;
   --truncated.bytes;
   assert(!enc::copyEncoderInput(truncated, dst, g.rawBytes, g));
-  auto odd = g;
-  assert(odd.configure(g.width - 1, g.height));
-  auto oddInput = input;
-  oddInput.width = odd.width;
-  assert(!enc::copyEncoderInput(oddInput, dst, g.rawBytes, odd));
-  assert(odd.configure(g.width, g.height - 1));
-  oddInput.width = odd.width;
-  oddInput.height = odd.height;
-  assert(!enc::copyEncoderInput(oddInput, dst, g.rawBytes, odd));
   auto tenBit = g;
   assert(tenBit.configure(g.width, g.height, enc::CodecEncodeHevc, enc::RcVbrCfr, true));
   assert(!enc::validEncoderInput(input, tenBit.tenBit));
@@ -1899,7 +1891,9 @@ void convertedInputContract() {
   assert(!enc::copyEncoderInput(input, dst, g.rawBytes, g));
   packed.stride = width * 4 - 1;
   assert(!enc::copyEncoderInput(input, dst, g.rawBytes, g));
-  packed.stride = width * 4 + 5;
+  packed.stride = width * 4 + 7;
+  assert(!enc::copyEncoderInput(input, dst, g.rawBytes, g));
+  packed.stride = width * 4 + 8;
   input.planeCount = 2;
   assert(!enc::copyEncoderInput(input, dst, g.rawBytes, g));
   input.planeCount = 1;
@@ -1931,6 +1925,63 @@ void convertedInputContract() {
   assert(!enc::copyEncoderInput(input, dst, g.rawBytes, g));
 }
 
+void iosurfaceGeometryContract() {
+  constexpr uint32_t id = 19;
+  unsigned accepted = 0, rejected = 0;
+  const auto check = [&](const EncoderSurfaceFixture &fixture) {
+    enc::Geometry g;
+    assert(g.configure(fixture.width, fixture.height));
+    vtcontract::Surface parsed;
+    auto record = fixture.record(id);
+    assert(vtcontract::encoderSurfaceResult(record.data(), record.size(), id, parsed, g.width, g.height, false));
+    const enc::InputPlane planes[] = {
+      {parsed.plane[0].offset, parsed.plane[0].stride}, {parsed.plane[1].offset, parsed.plane[1].stride}
+    };
+    const enc::InputView input{fixture.bytes.data(), size_t(parsed.size), parsed.format, g.width, g.height,
+                               planes, parsed.planes ? parsed.planes : 1u};
+    Bytes raw(g.rawBytes + 2, 0xa5);
+    assert(enc::copyEncoderInput(input, raw.data() + 1, g.rawBytes, g));
+    fixture.checkRaw(raw.data() + 1, g);
+    assert(raw.front() == 0xa5 && raw.back() == 0xa5);
+    ++accepted;
+
+    const auto reject = [&](size_t at, uint64_t value, size_t length = 8) {
+      EncoderSurfaceFixture::put(record, at, value, length);
+      assert(!vtcontract::encoderSurfaceResult(record.data(), record.size(), id, parsed, g.width, g.height, false));
+      record = fixture.record(id);
+      ++rejected;
+    };
+    const bool bgra = fixture.planeCount == 1;
+    reject(0x48, cc("RGBA"), 4);
+    reject(bgra ? 0x28 : 0x88, fixture.width - 1);
+    reject(bgra ? 0x38 : 0xa8, fixture.rowBytes(0) - 1);
+    reject(bgra ? 0x38 : 0xa8, UINT64_MAX - 3);
+    reject(0x20, fixture.activeEnd() - 1);
+    reject(0, UINT64_MAX - fixture.bytes.size() + 1);
+    if (bgra) {
+      reject(0x38, fixture.planes[0].stride - 1);
+    } else {
+      reject(0x128, fixture.rows(1) - 1);
+      reject(0x140, fixture.rowBytes(1) - 1);
+      reject(0x138, fixture.planes[0].offset);
+      reject(0x138, UINT64_MAX);
+      reject(0x120 + 0x6c, 1, 1);
+    }
+  };
+
+  for (const auto [width, height] : {std::pair{1920u, 1080u}, std::pair{3840u, 2160u}}) {
+    for (const auto format : {enc::k420v, enc::k420f, enc::kBgra}) {
+      check(EncoderSurfaceFixture(width, height, format, 64));
+      check(EncoderSurfaceFixture(width, height, format, 128, format != enc::kBgra));
+    }
+  }
+  for (const auto format : {enc::k420v, enc::k420f, enc::kBgra}) {
+    // Odd active dimensions and an allocation ending at the last active byte.
+    check(EncoderSurfaceFixture(1919, 1079, format, 128, false, true));
+  }
+  std::printf("VT IOSurface geometry PASS: %u staged records, %u rejected records\n", accepted, rejected);
+}
+
 } // namespace
 
 int main() {
@@ -1946,6 +1997,7 @@ int main() {
   allocationCases();
   frameAndFlushCase();
   convertedInputContract();
+  iosurfaceGeometryContract();
   teardownCase(Status::Cancelled, false);
   teardownCase(Status::Cancelled, true);
   teardownCase(Status::SessionError, false);

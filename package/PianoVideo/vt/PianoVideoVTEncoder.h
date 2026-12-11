@@ -142,15 +142,16 @@ struct EncoderSession {
     if (mem && !mem->prepare()) {
       IOMemoryMap *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
       if (map && map->getLength() >= view.size) {
+        const bool biPlanar = view.planes == 2;
         const enc::InputPlane planes[] = {
           {view.plane[0].offset, view.plane[0].stride},
-          view.planes == 2 ? enc::InputPlane{view.plane[1].offset, view.plane[1].stride} : enc::InputPlane{}
+          biPlanar ? enc::InputPlane{view.plane[1].offset, view.plane[1].stride} : enc::InputPlane{}
         };
-        // The read lock requests producer/cache synchronization. The map
-        // is held throughout the checked copy and never exported to Iris.
-        copied = enc::copyEncoderInput({reinterpret_cast<const uint8_t *>(map->getVirtualAddress()), size_t(view.size),
-                                       view.format, geometry.width, geometry.height, planes, view.planes ? view.planes : 1},
-                                      raw, geometry.rawBytes, geometry);
+        // The synchronized map stays held while the copy stages active rows
+        // using the locked IOSurface's offsets and strides.
+        const enc::InputView input{reinterpret_cast<const uint8_t *>(map->getVirtualAddress()), size_t(view.size),
+                                   view.format, geometry.width, geometry.height, planes, biPlanar ? 2u : 1u};
+        copied = enc::copyEncoderInput(input, raw, geometry.rawBytes, geometry);
       }
       OSSafeReleaseNULL(map);
       if (mem->complete()) copied = false;

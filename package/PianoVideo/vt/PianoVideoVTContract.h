@@ -540,9 +540,12 @@ struct Plane { uint64_t width = 0, height = 0, offset = 0, stride = 0; uint32_t 
 struct Surface {
   uint64_t base = 0, size = 0; uint32_t id = 0, format = 0, planes = 0; Plane plane[2];
 };
+inline bool mappedSurfaceBounds(const Surface &s) {
+  return s.base && s.size && s.size <= kMaxSurfaceBytes && s.base <= UINT64_MAX - s.size;
+}
 inline bool surfaceBounds(const Surface &s, uint32_t width, uint32_t height) {
   return width >= 96 && height >= 96 && width <= session::kWideHevcWidth && height <= session::kWideHevcHeight &&
-    enc::valid420Dimensions(width, height) && s.base && s.size && s.size <= kMaxSurfaceBytes && s.base <= UINT64_MAX-s.size;
+    enc::valid420Dimensions(width, height) && mappedSurfaceBounds(s);
 }
 inline bool biPlanarSurface(const Surface &s, uint32_t width, uint32_t height, bool ten) {
   const uint64_t rowBytes=uint64_t(width)*(ten?2:1);
@@ -580,13 +583,19 @@ inline bool surfaceResult(const uint8_t *b, uint32_t n, uint32_t id, Surface &v,
 }
 inline bool encoderSurfaceResult(const uint8_t *b, uint32_t n, uint32_t id, Surface &v,
                                  uint32_t width, uint32_t height, bool tenBit) {
-  if (!parseSurfaceResult(b,n,id,v)) return false;
-  if (tenBit || v.format == enc::k420v) return surface(v,width,height,tenBit ? enc::kX420 : enc::k420v);
-  if (v.format == enc::k420f) return biPlanarSurface(v,width,height,false);
-  const auto &plane = v.plane[0];
-  return v.format == enc::kBgra && v.planes <= 1 && surfaceBounds(v,width,height) &&
-    plane.width == width && plane.height == height && !plane.nonlinear &&
-    extent(plane.offset,plane.stride,height,uint64_t(width)*4,v.size);
+  if (!parseSurfaceResult(b,n,id,v) || !mappedSurfaceBounds(v)) return false;
+  const auto &y = v.plane[0];
+  if (y.width != width || y.height != height || y.nonlinear) return false;
+  if (!tenBit && v.format == enc::kBgra)
+    return v.planes <= 1 && enc::bgraInputFits({y.offset, y.stride}, width, height, v.size);
+
+  if (tenBit ? v.format != enc::kX420 || !enc::valid420Dimensions(width, height)
+             : v.format != enc::k420v && v.format != enc::k420f) return false;
+  const auto &uv = v.plane[1];
+  return v.planes == 2 && !uv.nonlinear &&
+    uv.width == enc::chromaSamples(width) && uv.height == enc::chromaSamples(height) &&
+    (!tenBit || !((y.offset | y.stride | uv.offset | uv.stride) & 1)) &&
+    enc::biPlanarInputFits({y.offset, y.stride}, {uv.offset, uv.stride}, width, height, tenBit ? 2 : 1, v.size);
 }
 // Geometry and linearity have already been checked in both records. Keep
 // only the mapping fields from lookup while reusing its storage for lock.
