@@ -3,6 +3,7 @@
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
+#import <QuartzCore/CAMetalLayer.h>
 #import <objc/runtime.h>
 
 #include "DirectBundleHost.hpp"
@@ -37,6 +38,8 @@ using namespace piano::a830;
 - (IOSurfaceRef)_aneIOSurface;
 - (BOOL)setGPUPriority:(NSUInteger)priority;
 - (NSUInteger)getGPUPriority;
+- (NSUInteger)maxTextureWidth2D;
+- (NSUInteger)maxTextureHeight2D;
 @end
 
 namespace {
@@ -98,6 +101,20 @@ void registrationCase(id<MTLDevice> device)
     require([object _deviceWrapper] == object, "Direct registration retained the weak Metal wrapper");
     printf("Real _MTLDevice registration selectors passed, base and Direct instance size both %zu bytes\n",
            class_getInstanceSize(base));
+}
+
+void drawableCase(id<MTLDevice> device)
+{
+    require([(id)device maxTextureWidth2D] == 16384 && [(id)device maxTextureHeight2D] == 16384,
+            "Direct device did not report its 2D texture limits");
+    CAMetalLayer* layer = [CAMetalLayer layer];
+    layer.device = device;
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    layer.drawableSize = CGSizeMake(2048, 1280);
+    id<CAMetalDrawable> drawable = [layer nextDrawable];
+    require(drawable != nil && drawable.texture.width == 2048 && drawable.texture.height == 1280,
+            "QuartzCore did not allocate a 2048x1280 Direct drawable");
+    puts("CAMetalLayer nil_drawable=0, texture=2048x1280, device limit=16384x16384");
 }
 
 template<class Fn> Fn symbol(const char* name)
@@ -989,6 +1006,7 @@ int main(int argc, char** argv)
             const bool hybrid = [NSFileManager.defaultManager fileExistsAtPath:
                 [@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/libvulkan_freedreno.dylib"]];
             const bool legacy = scenario == "hybrid-master" || scenario == "hybrid-default" ||
+                                scenario == "hybrid-render-disabled" ||
                                 scenario == "icb-shareable" || (cycles && hybrid);
             if (cycles)
                 setprogname(argv[5] + cyclesPrefix.size());
@@ -1032,6 +1050,8 @@ int main(int argc, char** argv)
             } else if (scenario == "real-mtldevice") {
                 registrationCase(device);
                 finish([[device newCommandQueue] commandBuffer]);
+            } else if (scenario == "drawable") {
+                drawableCase(device);
             } else if (scenario == "pure-default") {
                 finish([[device newCommandQueue] commandBuffer]);
                 puts("Pure Direct opened without opt-in environment variables");
@@ -1056,7 +1076,7 @@ int main(int argc, char** argv)
                 rejectedCase(device, scenario == "timeout");
             } else {
                 auto shaders = library(device, argv[2]);
-                if (scenario == "mixed")
+                if (scenario == "mixed" || scenario == "hybrid-single-switch")
                     mixedCase(device, shaders, library(device, argv[3]));
                 else
                     renderCase(device, shaders, scenario);

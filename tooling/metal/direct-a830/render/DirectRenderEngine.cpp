@@ -1092,7 +1092,9 @@ bool enabled() noexcept
 {
     const auto* setting = std::getenv("PIANO_METAL_DIRECT_RENDER");
     const auto* master = std::getenv("PIANO_METAL_DIRECT");
-    return setting && std::string_view(setting) == "1" && (!master || std::string_view(master) != "0");
+    const std::string_view render = setting ? setting : "";
+    const std::string_view direct = master ? master : "";
+    return direct != "0" && render != "0" && (direct == "1" || render == "1");
 }
 
 Mode environment_mode() noexcept

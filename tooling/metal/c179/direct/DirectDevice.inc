@@ -251,6 +251,23 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
 - (BOOL)shouldMaximizeConcurrentCompilation { return gDirectDeviceState->maximizeCompilation.load(); }
 - (void)setShouldMaximizeConcurrentCompilation:(BOOL)value { gDirectDeviceState->maximizeCompilation.store(value); }
 - (void)initLimits {}
+- (const void*)limits
+{
+    // _MTLDevice's accelerator initializer is bypassed for this device.
+    static const auto words = [] {
+        std::array<uint32_t, 1024> result{};
+        result[0x84 / 4] = 16384;
+        result[0x88 / 4] = 16384;
+        return result;
+    }();
+    return words.data();
+}
+- (NSUInteger)maxTextureWidth2D { return 16384; }
+- (NSUInteger)maxTextureHeight2D { return 16384; }
+- (NSUInteger)maxTextureWidth3D { return 2048; }
+- (NSUInteger)maxTextureHeight3D { return 2048; }
+- (NSUInteger)maxTextureDepth3D { return 2048; }
+- (NSUInteger)maxTextureLayers { return 2048; }
 - (void)initFeatureQueries {}
 - (void)initGPUFamilySupport {}
 - (void)initWorkarounds {}
