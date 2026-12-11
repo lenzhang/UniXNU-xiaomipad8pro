@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
-// On-disk layout of one DirectShaderCache entry: a fixed 232-byte header followed
+// On-disk layout of one DirectShaderCache entry: a fixed 244-byte header followed
 // by the ir3 binary. Integers are little-endian and every field is encoded
 // separately, so the layout never depends on the padding of struct
 // piano_direct_shader. Two SHA-256 digests cover the payload and the header.
@@ -11,12 +11,12 @@
 //        8      4   header_bytes, always sizeof(FileHeader)
 //       12      4   format_version
 //       16     32   SHA-256 cache key
-//       48    120   piano_direct_shader metadata, binary_bytes first
-//      168     32   payload_digest, SHA-256 of the ir3 binary
-//      200     32   header_digest, SHA-256 of the 200 bytes before it
-//      232   ...   ir3 binary, binary_bytes long
+//       48    132   piano_direct_shader metadata, binary_bytes first
+//      180     32   payload_digest, SHA-256 of the ir3 binary
+//      212     32   header_digest, SHA-256 of the 212 bytes before it
+//      244   ...   ir3 binary, binary_bytes long
 
-#include "../compiler.h"
+#include "../pm4.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
 
@@ -36,7 +36,7 @@
 namespace piano::a830::direct_cache_format {
 
 inline constexpr std::string_view magic = "PIR3CACH";
-inline constexpr uint32_t format_version = 1;
+inline constexpr uint32_t format_version = 2;
 inline constexpr uint32_t max_binary_bytes = 16u << 20;
 inline constexpr std::string_view entry_suffix = ".ir3cache";
 inline constexpr std::string_view temp_prefix = "tmp.";
@@ -89,12 +89,12 @@ struct takes<T, count, std::index_sequence<index...>>
 template<class T, size_t scalars, size_t bytes>
 concept unchanged = takes<T, scalars>::value && !takes<T, scalars + 1>::value && sizeof(T) == bytes;
 
-static_assert(unchanged<piano_direct_shader, 40, 128>, "piano_direct_shader changed");
+static_assert(unchanged<piano_direct_shader, 43, 136>, "piano_direct_shader changed");
 static_assert(unchanged<piano_direct_spec, 5, 20>, "piano_direct_spec changed");
 static_assert(unchanged<piano_direct_descriptor, 7, 28>, "piano_direct_descriptor changed");
 static_assert(unchanged<piano_direct_push_word, 4, 16>, "piano_direct_push_word changed");
 static_assert(unchanged<piano_direct_rt_slot, 4, 16>, "piano_direct_rt_slot changed");
-static_assert(unchanged<piano_direct_air_abi, 17, 112>, "piano_direct_air_abi changed");
+static_assert(unchanged<piano_direct_air_abi, 17 + PIANO_DIRECT_BINDINGS, 240>, "piano_direct_air_abi changed");
 
 #pragma pack(push, 1)
 struct FileHeader {
@@ -109,6 +109,9 @@ struct FileHeader {
     uint32_t local[3];
     uint32_t bindings;
     uint32_t writes;
+    uint32_t isam_bindings;
+    uint32_t storage_dwords;
+    uint32_t root_dwords;
     uint32_t constlen;
     uint32_t constant_data_offset;
     uint32_t constant_data_bytes;
@@ -145,9 +148,9 @@ struct FileHeader {
 };
 #pragma pack(pop)
 
-static_assert(sizeof(FileHeader) == 232);
-static_assert(offsetof(FileHeader, payload_digest) == 168);
-static_assert(offsetof(FileHeader, header_digest) == 200);
+static_assert(sizeof(FileHeader) == 244);
+static_assert(offsetof(FileHeader, payload_digest) == 180);
+static_assert(offsetof(FileHeader, header_digest) == 212);
 
 // Everything the dispatch path reads from the shader must stay representable and
 // inside the binary. These are the guarantees of the compiler in compiler.c.
@@ -163,6 +166,10 @@ inline bool metadata_is_valid(const FileHeader& header)
     if (!header.subgroup_size || std::popcount(header.subgroup_size) != 1)
         return false;
     if (header.bindings >> PIANO_DIRECT_BINDINGS)
+        return false;
+    if ((header.isam_bindings & (~header.bindings | header.writes)) ||
+        header.storage_dwords > std::tuple_size_v<detail::ArgumentTable> ||
+        header.root_dwords > sizeof(detail::RootTable) / sizeof(uint32_t))
         return false;
     if (header.driver_dwords > 16)
         return false;
@@ -196,6 +203,9 @@ inline FileHeader encode(const piano_direct_shader& shader, std::span<const uint
         header.local[axis] = shader.local[axis];
     header.bindings = shader.bindings;
     header.writes = shader.writes;
+    header.isam_bindings = shader.isam_bindings;
+    header.storage_dwords = shader.storage_dwords;
+    header.root_dwords = shader.root_dwords;
     header.constlen = shader.constlen;
     header.constant_data_offset = shader.constant_data_offset;
     header.constant_data_bytes = shader.constant_data_bytes;
@@ -240,6 +250,9 @@ inline piano_direct_shader decode(const FileHeader& header)
         shader.local[axis] = uint16_t(header.local[axis]);
     shader.bindings = header.bindings;
     shader.writes = header.writes;
+    shader.isam_bindings = header.isam_bindings;
+    shader.storage_dwords = header.storage_dwords;
+    shader.root_dwords = header.root_dwords;
     shader.constlen = header.constlen;
     shader.constant_data_offset = header.constant_data_offset;
     shader.constant_data_bytes = header.constant_data_bytes;

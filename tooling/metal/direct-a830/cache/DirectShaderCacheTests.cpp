@@ -94,6 +94,9 @@ Shader make_shader(uint32_t seed, size_t bytes)
     meta.local[2] = 1;
     meta.bindings = 0x40000081u; // the sparse fixture: slots 0, 7 and 30
     meta.writes = 0x81;
+    meta.isam_bindings = 1u << 30;
+    meta.storage_dwords = 124;
+    meta.root_dwords = 160;
     meta.constlen = 12 + seed;
     meta.constant_data_offset = bytes ? 16 : 0;
     meta.constant_data_bytes = bytes >= 32 ? 16 : 0;
@@ -134,6 +137,8 @@ bool same_meta(const piano_direct_shader& a, const piano_direct_shader& b)
            a.instruction_cache_units == b.instruction_cache_units &&
            a.subgroup_size == b.subgroup_size && std::equal(a.local, a.local + 3, b.local) &&
            a.bindings == b.bindings && a.writes == b.writes && a.constlen == b.constlen &&
+           a.isam_bindings == b.isam_bindings && a.storage_dwords == b.storage_dwords &&
+           a.root_dwords == b.root_dwords &&
            a.constant_data_offset == b.constant_data_offset &&
            a.constant_data_bytes == b.constant_data_bytes &&
            a.argument_dwords == b.argument_dwords && a.air_data_dwords == b.air_data_dwords &&
@@ -306,6 +311,7 @@ void test_key_identity(const std::filesystem::path&)
         {"push_word_count", [](piano_direct_air_abi& a) { a.push_word_count = 0; }},
         {"rt_slots", [](piano_direct_air_abi& a) { a.rt_slots = nullptr; }},
         {"rt_count", [](piano_direct_air_abi& a) { a.rt_count = 0; }},
+        {"storage_bindings", [](piano_direct_air_abi& a) { a.storage_bindings[7] = 8; }},
     };
     for (const auto& [name, damage] : members) {
         context = std::string("set_air_abi left out ") + name + ": ";
