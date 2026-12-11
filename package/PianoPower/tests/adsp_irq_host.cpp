@@ -18,6 +18,7 @@
 //   c++ -std=c++20 -Wall -Wextra -Werror -I .. -I ../../common adsp_irq_host.cpp -o /tmp/adsp_irq_host && /tmp/adsp_irq_host
 #include "AdspIpcc.h"
 #include <PianoIrq.h>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <latch>
@@ -167,10 +168,13 @@ void cdspWake(uint32_t bits, bool fromIrq)
 }
 
 std::latch callbackEntered(1), allowCallbackExit(1);
+std::atomic<unsigned> callbackCalls;
 void blockingCallback(uint32_t, bool)
 {
-    callbackEntered.count_down();
-    allowCallbackExit.wait();
+    if (callbackCalls.fetch_add(1) == 0) {
+        callbackEntered.count_down();
+        allowCallbackExit.wait();
+    }
 }
 
 void sharedCdsp()
@@ -234,6 +238,7 @@ void unregisterDuringDelivery()
     hook.set(nullptr);
     CHECK(hook.busy());
     hook.deliver(adspipcc::kEvGlink, true);
+    CHECK(callbackCalls.load() == 1);
     CHECK(hook.busy());  // only the original reader still holds the old handler
     allowCallbackExit.count_down();
     irq.join();
