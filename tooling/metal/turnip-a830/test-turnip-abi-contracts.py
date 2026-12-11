@@ -767,6 +767,8 @@ class DeviceSelectors(unittest.TestCase):
                 # subclass. The unrelated lineage option gates are both off.
                 start = source.index('Class cls=objc_allocateClassPair(base,"NativeBridgeMetalDevice"')
                 copy_methods = source[start:source.index("free(methods);", start) + len("free(methods);")]
+                pipeline_width = re.findall(r"^(- \(NSUInteger\)threadExecutionWidth \{[^\n]+\})$", source, re.MULTILINE)
+                self.assertEqual(len(pipeline_width), 1)
                 probe = work / "probe.mm"
                 probe.write_text(f"""
 #import <Foundation/Foundation.h>
@@ -776,6 +778,11 @@ class DeviceSelectors(unittest.TestCase):
 #include <cstdlib>
 #include <cstring>
 static NSString *gName = @"Adreno (TM) 830";
+@interface NBComputePipeline : NSObject
+@end
+@implementation NBComputePipeline
+{pipeline_width[0]}
+@end
 @protocol CyclesDevice
 - (NSString *)name;
 - (BOOL)hasUnifiedMemory;
@@ -806,8 +813,9 @@ int main(int argc, char **argv) {{
             char type[16];
             method_getReturnType(method, type, sizeof type);
             assert(!strcmp(type, @encode(NSUInteger)));
-            assert(((NSUInteger (*)(id, SEL))objc_msgSend)(device, selector) == 64);
+            assert(((NSUInteger (*)(id, SEL))objc_msgSend)(device, selector) == 32);
         }}
+        assert([[NBComputePipeline new] threadExecutionWidth] == 32);
         id<CyclesDevice> cyclesDevice = device;
         assert([device respondsToSelector:@selector(name)]);
         assert([device respondsToSelector:@selector(hasUnifiedMemory)]);

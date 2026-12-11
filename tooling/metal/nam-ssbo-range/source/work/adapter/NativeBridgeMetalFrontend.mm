@@ -1985,7 +1985,7 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
 - (void)dealloc {nmb_compute_pipeline_release(_handle);}
 - (MTLResourceID)gpuResourceID {MTLResourceID id_;id_._impl=nmb_compute_pipeline_resource_id(_handle);return id_;}
 - (NSUInteger)maxTotalThreadsPerThreadgroup {return nmb_compute_pipeline_max_threads(_handle);}
-- (NSUInteger)threadExecutionWidth {return nmb_compute_pipeline_execution_width(_handle);}
+- (NSUInteger)threadExecutionWidth {return 32;}
 - (BOOL)supportIndirectCommandBuffers {return _indirectCommandBuffers;}
 - (BOOL)supportsIndirectCommandBuffers {return self.supportIndirectCommandBuffers;}
 @end
@@ -4812,6 +4812,9 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
 // MPSCore reads the GPU core count of every Apple GPU family (no count: no MPS device, and its image cache is nil); the Adreno's
 // shader processors count as eight cores, which only sizes MPS's kernel choices.
 - (NSUInteger)gpuCoreCount {return 8;}
+// Apple G13 framework ABI. Native shaders still execute in Wave64.
+- (NSUInteger)maxThreadExecutionWidth {return 32;}
+- (NSUInteger)maxTotalThreadExecutionWidth {return 32;}
 // A texture over a buffer starts where a linear texture may: the texel-buffer alignment the runtime answers for the linear one.
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(NSUInteger)format {
  return ((NSUInteger (*)(id,SEL,NSUInteger))objc_msgSend)(self,sel_registerName("minimumLinearTextureAlignmentForPixelFormat:"),format);
