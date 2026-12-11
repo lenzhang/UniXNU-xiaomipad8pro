@@ -38,6 +38,8 @@ using namespace pianovideo;
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
+#include "VideoEncodePeer.h"
+
 // ------------------------------------------------------------------------------------------------------------- the cmd-db
 // ARC tables (vlvl per hlvl) and BCM addresses as piano's cmd-db has their shape.
 static const uint16_t kMxcLevels[] = {0x0, 0x10, 0x30, 0x40, 0x80, 0xc0, 0x100, 0x140, 0x180};
@@ -2031,6 +2033,84 @@ static void testPixelBank()
   std::puts("PianoVideo pixel bank: routes, guards, sparse retarget, fault attribution, retire, teardown and one-bank fallback PASS");
 }
 
+static void testEncoderPixelBank()
+{
+  using encfixture::StopReturn;
+  struct BankPeer : encfixture::Peer {
+    Run &run;
+    std::set<std::pair<uint32_t, uint32_t>> registered;
+    explicit BankPeer(Run &r) : run(r) {}
+
+    int send(unsigned bytes, const char *why)
+    {
+      if (tx[9] != enc::Buffers) return Peer::send(bytes, why);
+      const auto *v = tx + 16;
+      const auto *b = layout->find(v[0], v[1]);
+      const uint32_t port = v[0] == enc::BufRaw || v[0] == enc::BufVpss ? enc::PortRaw
+                          : v[0] == enc::BufArp ? enc::PortNone : enc::PortBitstream;
+      const bool pixel = port == enc::PortRaw;
+      const uint16_t sid = pixel ? 0x1947 : 0x1940;
+      const auto &core = *run.b;
+      const auto &table = pixel ? core.dma.pixel : core.tables;
+      const auto &other = pixel ? core.tables : core.dma.pixel;
+      uint64_t pa = 0;
+      CHECK(b && tx[12] == port && v[10] == enc::kHostNonSecure && v[5] && !v[3] && !v[4]);
+      if (!b || !v[5]) return kErrHfi;
+      CHECK(v[5] == b->capacity && v[2] == b->iova());
+      CHECK(run.m->translate(sid, v[2], &pa) && pa == run.mem.arena.arenaPages[b->off / 4096]);
+      const uint32_t last = v[5] - 1;
+      CHECK(run.m->translate(sid, v[2] + last, &pa) &&
+            pa == run.mem.arena.arenaPages[(b->off + last) / 4096] + last % 4096);
+      CHECK(!vsmmu::walk(other, v[2]) && !vsmmu::walk(table, v[2] + (last | 4095u) + 1));
+      CHECK(registered.emplace(v[0], v[1]).second);
+      if (v[0] != enc::BufRaw) return Peer::send(bytes, why);
+      // Model a RAW return without reading the sparse arena's pixel bytes.
+      reply({packet(enc::Buffers, 0, port, enc::PayloadStructure, {v, v + 16})});
+      return 0;
+    }
+  };
+
+  for (const auto mode : {StopReturn::Neutral, StopReturn::WrongIova, StopReturn::Truncated, StopReturn::SessionError}) {
+    for (const bool hevc : {false, true}) {
+      if (!hevc && mode != StopReturn::Neutral) continue;
+      Run x(6);
+      x.m->pixelTableAvailable = x.m->sparseArena = true;
+      auto &layout = x.mem.layout;
+      BankPeer peer(x);
+      enc::EncodeSelfTest<BankPeer> encode(peer, layout);
+      encode.set.rc = enc::RcCq;
+      if (hevc) {
+        encode.set.codec = enc::CodecEncodeHevc;
+        encode.set.profile = enc::HevcMain;
+        encode.set.level = enc::LevelHevc50;
+      }
+      CHECK(encode.g.configure(3840, 2160, encode.set.codec, encode.set.rc));
+      x.mem.encoding = &encode.g;
+      CHECK(x.go() == kOk && layout.pixelBank && x.b->plan.bank != x.b->pixelPlan.bank);
+      CHECK(layout.base == session::kArenaBase && layout.base2 == session::kPixelIovaBase);
+      CHECK(layout.find(enc::BufBitstream, 0)->iova() == layout.base);
+      CHECK(layout.find(enc::BufRaw, 0)->iova() == layout.base2);
+      CHECK(bool(layout.find(enc::BufVpss, 0)) == !hevc);  // AVC's RAW height is padded past its coded height.
+      peer.bind(encode.g, layout, nullptr, peer.mem);
+      peer.streaming = encode.streaming = true;
+      peer.stopReturn = mode;
+      CHECK(encode.startSession() == 0 && encode.r.stage == enc::Frames);
+      for (unsigned i = 0; i < enc::kRaws; ++i) {
+        auto *raw = layout.find(enc::BufRaw, i);
+        CHECK(raw && encode.buffer(*raw, raw->size) == 0 && encode.pump() == 0 && !raw->queued);
+      }
+      CHECK(peer.registered.size() == layout.used && encode.r.ebd == enc::kRaws && !encode.r.error);
+      CHECK(encode.shutdown() == 0 && encode.r.closed && encode.r.stopBitstream && encode.r.stopRaw);
+      if (mode == StopReturn::Neutral) CHECK(!encode.r.error && peer.hw.log.find("E1 first-error") == std::string::npos);
+      else CHECK(encode.r.error == kErrHfi && encode.r.failedStage == enc::Stopping &&
+                 encode.r.errorType == enc::Buffers && encode.r.errorPort == enc::PortBitstream);
+      CHECK(x.b->retireArena(x.mem) == kOk && !x.b->arenaIova.pixelUsedMib() && x.b->teardown() == kOk);
+      quiet(*x.m, "two-bank encoder");
+    }
+  }
+  std::puts("PianoVideo two-bank encoder: AVC/HEVC registration, neutral STOP returns and corrupt descriptors PASS");
+}
+
 // ============================================================================================================ the pieces alone
 static void testQueues()
 {
@@ -2675,6 +2755,7 @@ int main()
   testSessionArenaPressure();
   testIovaRungFallback();
   testPixelBank();
+  testEncoderPixelBank();
   testTwoRunSession();
   testArenaMapRefusalNotes();
   testNativeQuarantine();

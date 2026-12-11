@@ -102,6 +102,7 @@ struct Sent {
   int stage;
 };
 enum class OutputReply { Normal, AtCapacity, Empty, WrongIova, BadCapacity, BadOffset, BadLength, Wraparound, BadTimestamp };
+enum class StopReturn { Normal, Neutral, WrongIova, Truncated, SessionError };
 // The encoder firmware as iris_hfi_gen2_response.c expects it to answer: RAW back after a frame, BITSTREAM
 // with the picture type before it, DRAIN ack + an empty LAST bitstream, STOP and CLOSE acks.
 struct Peer {
@@ -135,6 +136,7 @@ struct Peer {
   bool reorderFirstBatch = false, zeroRawTimestamps = false, wrongRawIndex = false;
   bool streaming = false, dropOpenAck = false, wrongStartPort = false, dropResumeAck = false;
   OutputReply firstOutput = OutputReply::Normal;
+  StopReturn stopReturn = StopReturn::Normal;
   uint32_t outputOffset = 0;
   std::vector<TestHw::Range> rawDmaReads, bitstreamDmaWrites;
   uint32_t sessionErrorProp = 0;
@@ -316,9 +318,21 @@ struct Peer {
       // STOP hands back what the port still holds (the output buffers), then acknowledges.
       std::vector<std::vector<uint32_t>> r;
       if (port == PortBitstream) {
-        for (auto &out : bitstreamQueue) {
-          out[7] = 0;
-          r.push_back(packet(Buffers, 1, PortBitstream, 5, out));
+        if (stopReturn == StopReturn::Neutral) r.push_back(packet(Buffers, 0, port, 0));
+        for (const auto &out : bitstreamQueue) {
+          auto returned = out;
+          returned[7] = 0;
+          uint32_t responseFlags = stopReturn == StopReturn::Normal ? kHfiFwSuccess : 0;
+          if (&out == &bitstreamQueue.front()) {
+            switch (stopReturn) {
+            case StopReturn::Normal: break;
+            case StopReturn::Neutral: returned.push_back(0); break;
+            case StopReturn::WrongIova: returned[2] = layout->find(BufRaw, 0)->iova(); break;
+            case StopReturn::Truncated: returned.resize(10); break;
+            case StopReturn::SessionError: responseFlags = kHfiFwSessionError; break;
+            }
+          }
+          r.push_back(packet(Buffers, responseFlags, PortBitstream, 5, returned));
         }
         bitstreamQueue.clear();
       } else {

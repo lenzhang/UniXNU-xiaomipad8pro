@@ -140,11 +140,13 @@ public:
   }
   void completion(const uint32_t *p)
   {
-    const uint32_t *v = p + 8;
-    if (p[0] < 32 + 4 * 11 || (streaming && (p[0] != 96 || !(p[2] & kHfiFwSuccess)))) {
+    // BUFFER notifications can omit the SUCCESS bit, including during STOP.
+    if ((p[2] & kHfiFwSessionError) || (p[3] && (p[3] != PayloadStructure || p[0] < 32 + 4 * 11))) {
       fail(kErrHfi, Buffers, p[2], p[4]);
       return;
     }
+    if (!p[3]) return;   // No descriptor and no queue ownership change.
+    const uint32_t *v = p + 8;
     session::Buffer *b = layout.find(v[0], v[1]);
     if (!streaming)
       o.hw.note("E1 completion type %u index %u port %u iova %08x size %u data-offset %u data-size %u timestamp %08x%08x flags %08x "
@@ -253,7 +255,7 @@ public:
         const uint32_t *p = b + at / 4;
         const uint32_t type = p[1], flags = p[2], port = p[4];
         if (pass == 0) {
-          if ((flags & 4) || (type > 0x04000000 && type < 0x04ffffff)) fail(kErrHfi, type, flags, port);
+          if ((flags & kHfiFwSessionError) || (type > 0x04000000 && type < 0x04ffffff)) fail(kErrHfi, type, flags, port);
           continue;
         }
         const bool kind = pass == 1 ? (type > 0x06000000 && type < 0x06ffffff)
