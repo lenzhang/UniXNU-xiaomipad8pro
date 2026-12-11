@@ -156,6 +156,28 @@ int main()
   const uint8_t *c = wmiFind(cmd + kWmiCmdHeaderBytes, n - kWmiCmdHeaderBytes, kWmiTagReorderQueueSetupCmd, &size);
   CHECK(c && size >= kWmiReorderQueueSetupWords * 4);
   if (c) CHECK(wmiGet(c, 3) == 6 && wmiGet(c, 4) == 0x12345600u && wmiGet(c, 7) == 1 && wmiGet(c, 8) == 64);
+  r.tid = 6;
+  r.immediate = true;
+  for (uint16_t window = 64; window <= 256; ++window) {
+    r.window = window;
+    const BaAnswer answer = baDecide(r, kBaModeAccept);
+    CHECK(answer.accept && answer.window == window);
+    CHECK(baBuildResponse(resp, sizeof resp, kOwn, kAp, 0, r, answer) == kDot11HeaderBytes + kBaResponseBody);
+    CHECK((badetail::get16(resp + kDot11HeaderBytes + 5) >> 6) == window);
+    reoQueueInit(q, r.tid, window, 0);
+    const uint32_t field = (window - 1u) << kReoQueueBaWindowShift;
+    const uint32_t mask = kReoQueueBaWindowMask << kReoQueueBaWindowShift;
+    CHECK((wmiGet(q, 2) & mask) == field);
+    reoQueueInit(q, r.tid, 1, 0);
+    const uint32_t initialInfo = wmiGet(q, 2);
+    reoQueuePatchAgreement(q, window, 4095);
+    CHECK(wmiGet(q, 2) == ((initialInfo & ~mask) | field));
+    CHECK(wmiGet(q, 3) == (4095u << kReoQueueSsnShift));
+    for (uint32_t i = 0; i < 3; ++i)
+      CHECK((wmiGet(q, kReoQueueWords + i * kReoQueueExtWords) & 0xff) == (kReoDescTypeQueueExt << 4 | kReoDescOwnerReo));
+  }
+  r.window = 257;
+  CHECK(baDecide(r, kBaModeAccept).window == 256);
 
   // ---- the pool: every address once, 512-byte steps, zeroed, then it starts again
   alignas(512) static uint8_t mem[8 * 512];

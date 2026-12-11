@@ -32,6 +32,9 @@ struct FakeFamily {
   uint64_t signals = 0;          // the driver's signalOutputThread calls
   uint64_t dropped = 0;          // frames the ring refused (ENOBUFS; with the room probe only a race produces one)
   int roomSkew = 0;              // the race's stale room: slots the probe still sees that the other writer is taking
+  uint64_t nextTicket = 0;
+  uint32_t largestBatch = 0;
+  bool injectEapol = false;
 
   // piano_wifi_net_tx_room against the real ring: the ring's free slots while the link is up, 0 otherwise
   uint32_t room(bool linkUp)
@@ -41,35 +44,47 @@ struct FakeFamily {
   }
 
   // sendOutput: 0 the ring took it, ENOBUFS full ring, ENETDOWN no link, EMSGSIZE bad length
-  int send(bool linkUp, uint32_t length)
+  int send(bool linkUp, uint32_t length, uint64_t ticket = 0)
   {
     if (!linkUp) return ENETDOWN;
     if (length < 14 || length > PIANO_WIFI_NET_FRAME_MAX) return EMSGSIZE;
-    uint8_t frame[64] = {};
+    uint8_t frame[PIANO_WIFI_NET_FRAME_MAX] = {};
+    if (ticket && !netQueueConsumeReservation(ring, ticket)) return ENETDOWN;
     const int rc = netQueuePut(ring, frame, length, false) ? 0 : ENOBUFS;
     if (rc) ++dropped;
     return rc;
   }
 
-  // PianoWifiEthernet::outputStart's loop, one frame at a time, the room probe before each dequeue
+  // Model the family's packet list using frame lengths, and spend one reserved credit per valid send.
   uint32_t outputStart(bool linkUp)
   {
     ++pull.outputStartCalls;
     bool full = false;
     while (pull.wantFrame(full)) {
-      if (room(linkUp) == 0) {   // the ring is full (or the link is down): stop before a dequeue
+      const uint64_t ticket = pull.reserveBeforeDequeue() ? ++nextTicket : 0;
+      const uint32_t count = ticket ? (linkUp ? netQueueReserveBatch(ring, ticket, kTxPullBatch) : 0)
+                                    : (room(linkUp) ? 1 : 0);
+      if (!count) {
         ++pull.fullStops;
         full = true;
         break;
       }
-      if (classq.empty()) break;   // dequeueOutputPackets: the classq is empty
-      const uint32_t length = classq.front();
-      classq.pop_front();
-      ++pull.dequeued;
-      if (send(linkUp, length) == kTxPullRingFull) {   // raced to a full ring: this one frame is dropped, as outputPacket would drop it
-        ++pull.fullStops;
-        full = true;
+      if (injectEapol) {
+        const uint8_t eapol[60] = {};
+        CHECK(netQueuePut(ring, eapol, sizeof eapol, true));
+        injectEapol = false;
       }
+      uint32_t got = 0;
+      for (; got < count && !classq.empty(); ++got) {
+        const uint32_t length = classq.front();
+        classq.pop_front();
+        if (send(linkUp, length, ticket) == kTxPullRingFull) full = true;
+      }
+      pull.dequeued += got;
+      if (got > largestBatch) largestBatch = got;
+      if (ticket) netQueueRelease(ring, ticket);
+      if (full) ++pull.fullStops;
+      if (!got) break;
     }
     return full ? kIOReturnNoResources : kIOReturnSuccess;
   }
@@ -238,6 +253,45 @@ static void testReservedRoom()
   CHECK(netQueueRoom(ring) == kNetQueueSlots - 2 && netQueueRelease(ring, 6));
 }
 
+static void testBatchDequeue()
+{
+  TxPullModel pull;
+  pull.configure(1, 1);
+  NetQueue ring;
+  FakeFamily family{pull, ring, {}, 0};
+  CHECK(kTxPullBatch == 32 && kNetTxTurnBudget == 64 && kNetQueueSlots == 256);
+  const uint32_t fill = kNetQueueSlots - 1 - kTxPullBatch - 1;
+  for (uint32_t i = 0; i < fill; ++i) CHECK(family.send(true, 60) == 0);
+  for (uint32_t i = 0; i < 70; ++i) family.classq.push_back(14 + i);
+  family.injectEapol = true;
+  CHECK(family.outputStart(true) == kIOReturnNoResources);
+  CHECK(family.largestBatch == 32 && pull.dequeued == 32 && family.classq.size() == 38);
+  CHECK(netQueueRoom(ring) == 0 && ring.reserved == 0 && family.dropped == 0);
+  for (uint32_t i = 0; i < fill; ++i) netQueuePop(ring, true);
+  CHECK(netQueuePeek(ring)->eapol);
+  netQueuePop(ring, true);
+  for (uint32_t i = 0; i < 32; ++i) {
+    CHECK(netQueuePeek(ring)->length == 14 + i);
+    netQueuePop(ring, true);
+  }
+  family.classq.push_back(13);  // malformed packet leaves one unused credit in a short pull
+  CHECK(family.outputStart(true) == kIOReturnSuccess);
+  CHECK(family.classq.empty() && netQueueCount(ring) == 38 && ring.reserved == 0 && ring.reservation == 0);
+  for (uint32_t i = 32; i < 70; ++i) {
+    CHECK(netQueuePeek(ring)->length == 14 + i);
+    netQueuePop(ring, true);
+  }
+  CHECK(!netQueueCount(ring) && netQueueRoom(ring) == 255 && pull.dequeued == 71);
+  CHECK(pull.fullStops == 1 && family.dropped == 0);
+
+  CHECK(netQueueReserveBatch(ring, 100, 32) == 32 && netQueueConsumeReservation(ring, 100));
+  CHECK(ring.reserved == 31);
+  netQueueClear(ring);  // a link change invalidates every unused credit
+  CHECK(netQueueReserveBatch(ring, 101, 32) == 32);
+  CHECK(!netQueueConsumeReservation(ring, 100) && !netQueueRelease(ring, 100));
+  CHECK(ring.reserved == 32 && netQueueRelease(ring, 101) && netQueueRoom(ring) == 255);
+}
+
 static void testNonFullRefusalsKeepPulling()
 {
   TxPullModel pull;
@@ -311,6 +365,7 @@ int main()
   testSignalAndDrain();
   testRoomRace();
   testReservedRoom();
+  testBatchDequeue();
   testNonFullRefusalsKeepPulling();
   testNotConfigured();
   testFormat();

@@ -64,6 +64,10 @@ Nothing above level 1 has run on hardware yet: read one boot's log before raisin
   frames, the peer's association (WPA2: the four-way handshake still to come), the station up; watched for
   `piano-wifi-l7hold` ms or until the access point ends it, then taken down. The log has states, status codes, the AID and
   lengths, never a name, an address or a key. `piano-wifi-l7=N` switches its pieces (WifiSta.h `kStaFlag*`).
+- `piano-wifi=8` enables the data path. `piano-wifi-cached-dp=1` (default) uses cacheable CPU mappings for the isolated
+  TX and RX payload buffers with explicit cache maintenance. Control memory and ring descriptors use the write-combined
+  mapping. `piano-wifi-cached-dp=0` selects the write-combined payload path for A/B testing. The worker reaps up to eight
+  consecutive nonempty passes before checking control work, then sleeps when the rings and TX queue allow it.
 - The macOS side (`PianoWifiEthernet.cpp`, its own kext): an `IOEthernetController` publishing `en1` built in and **link down**
   with that scan list, gated on the resource `PianoWifiLink` which only a level 6 that came up publishes. On the tablet,
   `tooling/native/piano-wifi` prints the list (addresses masked, `--full` for all of it, `status` for the ladder's result).
@@ -95,12 +99,13 @@ meanings: `docs/drivers/wifi.md`.
 | `WifiLink.h` | portable: level 6's ladder over those three, as one step machine with a clock and one outstanding command; with level 7 it keeps the device after the scan and hands its transport over (an event hook, `linkSendWmi`) |
 | `WifiSta.h` | portable: level 7, the join — the profile's network chosen from the scan list, the station's parameters, the peer and its HTT peer map, its default routing and 17 reorder queues, the start, Open System authentication, the association, the peer's association, the station up, the watch, the teardown |
 | `WifiDp.h` | portable: level 8, the data path — the transmit, completion, reorder, exception, release and idle link rings the host programs itself, the reorder unit's set-up, the receive ring selection, the receive turn (frames out of their buffers, EAPOL told apart, every buffer posted again) and a frame sent |
+| `WifiDmaCache.h` | cache-line range and point-of-coherency maintenance for isolated DP payloads |
 | `WifiNet.h`, `PianoWifiNet.h` | the network boundary (docs §13.7): `PianoWifiNet.h` is the C contract en0 and user space include (the in-kernel frame interface, the 802.1X port's messages); `WifiNet.h` its portable side (the messages read and built, EAPOL frames wrapped, the handshake's messages named, the frame queue, the keys' order) |
 | `WifiDot11.h` | portable: the 802.11 frames of the join (authentication, association request with the RSN element, the answers, deauthentication), from IEEE 802.11 |
 | `WifiProfile.h` | the join profile's structure and rules, shared with `tooling/native/piano-wifi-join` |
 | `WifiReg11d.h` | portable: the 802.11d country offload (`piano-wifi-reg-11d`, default 0) — the firmware's 11d scan started with the association and stopped at its end, the new-country event parsed, and the decision that hands a code to the SET51 transaction: no unknown code, no repeat of the carried one, one change per association, the board default stands until one applies |
 | `PianoWifiEthernet.cpp` | the macOS side: `en0` on the 27.3 line (built in) with the scan list, and with level 8 the station's 802.3 frames and link through PianoWifi's boundary; its own kext, gated on the resource `PianoWifiLink`, linked against PianoWifi |
-| `WifiTxPull.h` | en0's TX pull model (`piano-wifi-tx-pull`, docs §5.2 B): the contract between the family's `outputStart`/`dequeueOutputPackets`/`signalOutputThread` SPI and PianoWifi's TX ring — the boundary's room probe (`piano_wifi_net_tx_room`) before each dequeue, so no frame is dequeued to be dropped; no room answers `kIOReturnNoResources`, one signal per transmit turn that freed slots, `machdep.piano_wifi_tx_pull_state`'s line |
+| `WifiTxPull.h` | en0's TX pull model (`piano-wifi-tx-pull`, docs §5.2 B). `outputStart` reserves up to 32 credits before asking the family's classq for a packet list. No room answers `kIOReturnNoResources`. A transmit turn that freed slots signals the output thread once. `machdep.piano_wifi_tx_pull_state` reports the counts. |
 | `WifiHw.h` | the register facts, each with its source |
 | `SpmiObserver.h`, `SmmuStream.h`, `FatVolume.c/.h` | copies of PianoPower's and PianoDwc3's (`UPSTREAM`; those packages are not modified) |
 | `tests/wifi_host.cpp` | host tests of level 1 against register models (gates, decoders, SMMU, cmd-db, PMIC) |
@@ -109,8 +114,9 @@ meanings: `docs/drivers/wifi.md`.
 | `tests/wmi_host.cpp` | host tests of level 6: the copy engine's registers and rings against a model of the chip, the transport's handshake and credits, the initialisation's TLVs, the scan and its list, the hand-off to level 7, each with injected faults |
 | `tests/assoc_host.cpp`, `tests/sta_host.cpp` | host tests of level 7: its messages read back as the firmware reads them; the frames, the choice, the reorder queues, the peer map and the whole join against a firmware and access-point model (refusals, silence, a late profile, a disconnect, a stop) |
 | `tests/dp_host.cpp`, `tests/net_host.cpp` | host tests of level 8: the rings' registers, the received frames and their buffers, a frame sent and its completion against a ring model; the 802.1X port's messages, the EAPOL frames, the frame queue and the keys' order |
+| `tests/dp_cache_host.cpp`, `tests/dma_layout_host.cpp` | separate CPU and device views for cache maintenance and WC fallback, 256-buffer TX ring wrap, bounded multi-pass polling and DMA window budget |
 | `tests/deaf_join_host.cpp` | `WifiDeafJoin.h`: the firmware-restart decision after a deaf association or a beacon miss (`piano-wifi-deaf-restart`), its 120 s gap, and the end history behind `machdep.piano_wifi_ends` |
-| `tests/tx_pull_host.cpp` | `WifiTxPull.h` against the real 128-slot ring: a sustained upload (completion turns of 16) drops not one frame — the room probe says 0 before the dequeue and the pull answers `kIOReturnNoResources` with nothing dequeued; one transmit turn that freed slots is exactly one signal, the restart drains what the stop held back, a room race keeps the push drop for that one frame, the link's down stops before a dequeue, and mode 0 keeps the push path's ENOBUFS refusal |
+| `tests/tx_pull_host.cpp` | TX pull against the 256-slot queue, with 32-packet batches, concurrent EAPOL, stale and partial reservations, backpressure and the diagnostic room probe and push paths |
 | `tests/reg11d_host.cpp` | `WifiReg11d.h`: the 11d scan-start/stop commands and the new-country event read back from their bytes, the decision sequence (service bit, mode 0, one change per association, no invalid or carried code), and the apply through the SET51 transaction (send once, the regulatory answer applies, the snapshot and its channel list follow, rejection and timeout refuse) |
 | `tests/rejoin_regdb_model_host.cpp` | standalone ASan/UBSan coverage of scan-first recovery and RX buffer accounting after involuntary loss, menu and wake join intent, firmware country and channel filtering, and scan/GET103 security fields |
 

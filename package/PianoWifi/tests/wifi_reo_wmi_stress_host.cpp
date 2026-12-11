@@ -433,7 +433,7 @@ void testRejoin()
     for (uint32_t sequence : {0u, ssn}) {
       const uint8_t *entry = cmd.va + cmd.ours * cmd.words * 4;
       CHECK(dpReoUpdateQueue(rings.dp, rings.io, agreements[tid], agreement.window, sequence) > 0);
-      CHECK(wmiGet(entry, 2) == agreements[tid] && wmiGet(entry, 5) == (63u | sequence << 13));
+      CHECK(wmiGet(entry, 2) == agreements[tid] && wmiGet(entry, 5) == ((agreement.window - 1u) | sequence << 13));
       *cmd.theirs = cmd.ours * cmd.words;
 
       uint8_t wmi[64];

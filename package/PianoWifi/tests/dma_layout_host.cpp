@@ -8,9 +8,10 @@
 
 using namespace pianowifi;
 
-static uint32_t exercise(DmaConfig c, uint64_t base, bool dpFirst, bool calTail)
+static uint32_t exercise(DmaConfig c, uint64_t base, bool dpFirst, bool calTail,
+                         uint32_t fixedWindow = 0, uint32_t *usedBytes = nullptr)
 {
-  const uint32_t capacity = dmaWindowBytes(c);
+  const uint32_t capacity = fixedWindow ? fixedWindow : dmaWindowBytes(c);
   assert(capacity && capacity % kIovaBlockBytes == 0);
   std::vector<uint8_t> backing(capacity);
   Arena arena;
@@ -75,6 +76,7 @@ static uint32_t exercise(DmaConfig c, uint64_t base, bool dpFirst, bool calTail)
   }
   assert(!arena.failures && arena.used <= arena.bytes);
   const uint32_t used = arena.used;
+  if (usedBytes) *usedBytes = used;
   uint64_t untouchedBus = 42;
   assert(!arenaAlloc(arena, capacity, &untouchedBus));
   assert(arena.used == used && untouchedBus == 42 && arena.failures == 1);
@@ -110,6 +112,24 @@ int main()
   assert(!dmaWindowBytes(c));
   c.level = 3;
   assert(!dmaWindowBytes(c));
+
+  // OS4.0.5 pinned AMSS, PHY and AUX sizes, including the modeled WLFW retry region, RDDM, and the REO pool.
+  constexpr uint32_t imageSegments = (6930496 - kMhiSblBytes + kMhiSegBytes - 1) / kMhiSegBytes;
+  const DmaConfig production{8, imageSegments, 290816, 61440, true, true, true, true, true, true};
+  for (uint32_t mib : {42u, 50u}) {
+    const uint32_t capacity = mib << 20;
+    uint32_t mostUsed = 0;
+    for (uint64_t base : {uint64_t(kIovaWindowBase), uint64_t(0x9ee00000)})
+      for (bool dpFirst : {false, true})
+        for (bool calTail : {false, true}) {
+          uint32_t used = 0;
+          exercise(production, base, dpFirst, calTail, capacity, &used);
+          if (used > mostUsed) mostUsed = used;
+        }
+    assert(capacity - mostUsed >= (2u << 20));
+    printf("wifi DMA layout: %u MiB arena uses at most %u bytes in eight allocation orders, %u bytes spare\n",
+           mib, mostUsed, capacity - mostUsed);
+  }
 
   printf("wifi DMA layout: levels 4-8 use %u/%u/%u/%u/%u MiB with the fixture firmware and enabled rings\n",
          l4 >> 20, l5 >> 20, l6 >> 20, l7 >> 20, l8 >> 20);
