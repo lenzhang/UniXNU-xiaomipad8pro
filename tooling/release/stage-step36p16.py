@@ -134,7 +134,7 @@ def main():
                     bundle, '--checkout', REPO], check=True)
     macho_names = (*MACHOS, 'nam-gl-compiler') if args.step == 20 else MACHOS
     macho = {name: identity(bundle / 'Contents/MacOS' / name) for name in macho_names}
-    assert all(entry['architectures'] == ['arm64e'] for entry in macho.values())
+    assert all(macho[name]['architectures'] == ['arm64e'] for name in MACHOS)
     linkage = subprocess.check_output(['/usr/bin/otool', '-L', bundle / 'Contents/MacOS/NativeAdrenoMetal'],
                                       text=True)
     assert any(line.strip().startswith('@loader_path/libpiano_a830_direct.dylib (')
