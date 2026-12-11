@@ -1523,13 +1523,13 @@ void kickThermal()
 }
 }
 
-// An input or launch event: end the thread's wait now (a spurious wake-up only runs one more poll).
+// A policy write or activity event ends the thread's wait. Fixed mode can also wait on the TSENS IRQ path.
 void PianoThermal::kick()
 {
   if (!sleepLock_) return;
+  irq::hookKick();
   if (gArgs.cpufreq == 3) {
     __atomic_fetch_add(&gActivityKicks, 1u, __ATOMIC_RELAXED);
-    irq::hookKick();
     return;
   }
   IOLockLock(sleepLock_);
@@ -1733,7 +1733,7 @@ bool PianoThermal::start(IOService *provider)
     gDisplay.start(nullptr, nullptr);   // the clock line waits while the display is off
   }
   // piano-dark-idle bit 2: the slot; its callback ends the poll thread's wait (both waits: the timer's and the uplow path's)
-  gDarkIdle.start(pianodark::kSlotCpu, [](void *) { kickThermal(); irq::hookKick(); }, nullptr);
+  gDarkIdle.start(pianodark::kSlotCpu, [](void *) { kickThermal(); }, nullptr);
   adc::hookStart(this, adc::hookLevel(), gArgs.delay);   // B6 (PianoThermalAdc.cpp): nothing without piano-thermal-adc=0
   thread_t t = nullptr;
   if (!sleepLock_) {
