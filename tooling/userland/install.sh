@@ -27,6 +27,7 @@
 #     --check reports such a directory.
 #   - A receipt-tracked file dropped from the manifest is retired if unchanged.
 #     A changed file within a signed bundle blocks retirement and leaves the prior receipt in place.
+#   - Extra entries in a staged signed .bundle are moved to a private sibling quarantine before sealing the receipt.
 #   - kind link (LT-B3, gpu/cryptex2): DEST is a symbolic link; the staged file holds its absolute target (no newline) and the
 #     sha256 column is that target's. It is made as DEST.piano-link and renamed over DEST (mv -fh: a regular file there, ours or a
 #     kept one, is replaced; a running program keeps its mapping). Set the link's owner and mode 0755 without following it.
@@ -61,9 +62,7 @@ NL='
 LOG=
 FAILED=0
 BUNDLE_FAILED=0
-NATIVE_METAL_BUNDLE=/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle
 NATIVE_METAL_SYSTEM_BUNDLE='/Library/Application Support/MetalDrivers/NativeAdrenoMetal.bundle'
-NATIVE_METAL_PURE_BUNDLE=/private/var/piano/direct-pure/NativeAdrenoMetal.bundle
 CHANGED=' '
 PLIST_CHANGED=' '
 PASSD_KEEP=0
@@ -132,6 +131,11 @@ say() {
   logger -t piano-userland "$*" 2> /dev/null || true
   LOG="$LOG$*
 "
+}
+
+write_last_log() {
+  { date -u '+%Y-%m-%dT%H:%M:%SZ' 2> /dev/null; printf '%s' "$LOG"; } > "$STATE/last.txt.new" &&
+    mv -f "$STATE/last.txt.new" "$STATE/last.txt"
 }
 
 sum() {
@@ -380,20 +384,111 @@ EOF
   return "$bf"
 }
 
-verify_native_metal_seals() {
-  for signed_bundle in "$NATIVE_METAL_BUNDLE" "$NATIVE_METAL_SYSTEM_BUNDLE" "$NATIVE_METAL_PURE_BUNDLE"; do
-    if awk -F '\t' -v seal="$signed_bundle/Contents/_CodeSignature/CodeResources" \
-        'tolower($9) == tolower(seal) { found=1 } END { exit !found }' "$S/manifest.tsv" ||
-       { [ "$signed_bundle" = "$NATIVE_METAL_SYSTEM_BUNDLE" ] &&
-         { [ -e "$R$signed_bundle" ] || [ -L "$R$signed_bundle" ]; }; }; then
-      if ! safe_parents "$signed_bundle/Contents" ||
-         ! /usr/bin/codesign --verify --deep --strict "$R$signed_bundle"; then
-        say "$signed_bundle: bundle seal verification failed; prior receipt kept"
-        FAILED=1
-        BUNDLE_FAILED=1
-      fi
+staged_signed_bundles() {
+  awk -F '\t' '!/^#/ && $2 == "file" && match(tolower($9), /\.bundle\/contents\/_codesignature\/coderesources$/) {
+    root=substr($9, 1, RSTART+length(".bundle")-1)
+    if (!seen[tolower(root)]++) roots[++count]=root
+  }
+  END {
+    for (i=1; i<=count; i++) {
+      # An outer staged seal already covers its nested bundle entries.
+      parent=tolower(roots[i])
+      while (sub(/\/[^\/]+$/, "", parent) && !seen[parent]) {}
+      if (!seen[parent]) print roots[i]
+    }
+  }' "$S/manifest.tsv"
+}
+
+verify_bundle_seal() {
+  if ! safe_parents "$1/Contents" || ! /usr/bin/codesign --verify --deep --strict "$R$1"; then
+    say "$1: bundle seal verification failed; prior receipt kept"
+    FAILED=1
+    BUNDLE_FAILED=1
+  fi
+}
+
+verify_bundle_seals() {
+  while IFS= read -r signed_bundle; do
+    [ -n "$signed_bundle" ] && verify_bundle_seal "$signed_bundle"
+  done <<EOF
+$SIGNED_BUNDLES
+EOF
+  # The system bundle can also exist in the base independently of the staged overlay.
+  case "$NL$SIGNED_BUNDLES$NL" in *"$NL$NATIVE_METAL_SYSTEM_BUNDLE$NL"*) return ;; esac
+  if [ -e "$R$NATIVE_METAL_SYSTEM_BUNDLE" ] || [ -L "$R$NATIVE_METAL_SYSTEM_BUNDLE" ]; then
+    verify_bundle_seal "$NATIVE_METAL_SYSTEM_BUNDLE"
+  fi
+}
+
+# Move a whole unmatched subtree, without following links or overwriting an earlier quarantine.
+move_bundle_extra() {
+  local relative outer parent saved
+  relative=${1#"$R$bundle/"}
+  if [ -z "$quarantine" ]; then
+    outer=${bundle%%.[bB][uU][nN][dD][lL][eE]/*}
+    parent=$R${outer%/*}/.piano-bundle-quarantine
+    [ ! -L "$parent" ] && { [ -d "$parent" ] || mkdir -m 700 "$parent"; } || return 1
+    quarantine=$(mktemp -d "$parent/${bundle##*/}.XXXXXXXX") || return 1
+    quarantine_device=$(stat -f %d "$quarantine") || return 1
+  fi
+  saved=$quarantine/$relative
+  # mv can fall back to copy-and-remove across volumes. Quarantine requires a rename.
+  [ "$(stat -f %d "$1")" = "$quarantine_device" ] && mkdir -p "${saved%/*}" &&
+    mv -fh "$1" "$saved" || return 1
+  say "${1#"$R"}: quarantined unmanifested bundle entry at ${saved#"$R"}"
+}
+
+walk_bundle_extras() {
+  local entry relative
+  for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    relative=${entry#"$R$bundle/"}
+    case "$relative" in
+      *"$NL"*) ;; # Manifest paths cannot contain newlines.
+      *)
+        case "$layout" in
+          *"$NL$relative$NL"*) continue ;;
+          *"$NL$relative/$NL"*)
+            if [ -d "$entry" ] && [ ! -L "$entry" ]; then
+              walk_bundle_extras "$entry" || return 1
+              continue
+            fi ;;
+        esac ;;
+    esac
+    if ! move_bundle_extra "$entry"; then
+      say "${entry#"$R"}: could not quarantine unmanifested bundle entry; prior receipt kept"
+      return 1
     fi
   done
+}
+
+quarantine_bundle_extras() {
+  local bundle layout quarantine quarantine_device rows
+  # Before payload writes, receipt and pending members are still managed by the retirement/recovery pass.
+  # After retirement, only the staged layout belongs inside the sealed bundle.
+  if [ "$1" = before-install ]; then
+    set --
+    for rows in receipt.tsv pending.tsv; do
+      [ ! -f "$STATE/$rows" ] || set -- "$@" "$STATE/$rows"
+    done
+  else
+    set --
+  fi
+  while IFS= read -r bundle; do
+    [ -n "$bundle" ] || continue
+    safe_parents "$bundle/Contents" || { say "$bundle: symbolic link in bundle path; prior receipt kept"; return 1; }
+    [ -d "$R$bundle" ] || continue
+    layout=$(awk -F '\t' -v prefix="$bundle/" '!/^#/ && index($9, prefix) == 1 {
+      path=substr($9, length(prefix)+1)
+      print path
+      while (sub(/\/[^\/]+$/, "", path)) print path "/"
+    }' "$S/manifest.tsv" "$@") || return 1
+    layout=$NL$layout$NL
+    quarantine=
+    walk_bundle_extras "$R$bundle" || return 1
+  done <<EOF
+$SIGNED_BUNDLES
+EOF
 }
 
 check_bundle_retirements() {
@@ -417,6 +512,7 @@ EOF
 
 [ -f "$S/manifest.tsv" ] || { say "no manifest at $S/manifest.tsv"; exit 1; }
 valid_rows "$S/manifest.tsv" || { say 'manifest has malformed or duplicate rows'; exit 1; }
+SIGNED_BUNDLES=$(staged_signed_bundles) || exit 1
 # A persistent policy and its rollback require both files from one coherent unit.
 policy_unit_on() {
   awk -F '\t' -v unit="$1" -v helper="$2" -v job="$3" -v kind="$4" '
@@ -463,6 +559,7 @@ if [ "$MODE" != --check ]; then
   # can also use this while holding the lock, before activating an old stage.
   check_bundle_retirements || exit "$FAILED"
   [ "$MODE" != --check-retirements ] || exit 0
+  quarantine_bundle_extras before-install || { write_last_log; exit 1; }
   : > "$STATE/receipt.tsv.new" || exit 1
   if [ -f "$STATE/pending.tsv" ]; then
     # Recover files from an interrupted pass before accepting a different manifest.
@@ -492,16 +589,19 @@ mark_pending() {
 }
 
 restore_original() {
-  case "$dest" in
-    "$NATIVE_METAL_BUNDLE"/Contents/MacOS/nam-gl-compiler|"$NATIVE_METAL_SYSTEM_BUNDLE"/Contents/MacOS/nam-gl-compiler|\
-    "$NATIVE_METAL_BUNDLE"/Contents/MacOS/libvulkan_freedreno.dylib|"$NATIVE_METAL_SYSTEM_BUNDLE"/Contents/MacOS/libvulkan_freedreno.dylib)
-      # The new Direct bundle has its own seal. Keep retired files' backups
-      # outside it so the predecessor archive can restore them on rollback.
-      if cut -f9 "$STATE/receipt.tsv.new" | grep -qxF "${dest%/*}/libpiano_a830_direct.dylib"; then
+  # A replacement seal describes the new layout. Keep saved originals in prev
+  # for rollback, since restoring them into the updated bundle would break its seal.
+  case "$dest" in *.[bB][uU][nN][dD][lL][eE]/*)
+    while IFS= read -r signed_bundle; do
+      [ -n "$signed_bundle" ] || continue
+      case "$dest" in "$signed_bundle"/*)
         rm -f "$dst" || return 1
-        say "$dest: retired from the Direct Metal bundle"
-        return 0
-      fi ;;
+        say "$dest: retired from the signed bundle"
+        return 0 ;;
+      esac
+    done <<EOF
+$SIGNED_BUNDLES
+EOF
   esac
   case "$dest" in /Library/LaunchAgents/com.unixnu.piano-*.plist)
     if { [ "${dest##*/}" = com.unixnu.piano-monitor.plist ] && [ -f "$R$FIRST_LOGIN" ]; } ||
@@ -723,8 +823,11 @@ if [ "$MODE" != --check ]; then
       case "$dest" in *.bundle/*) BUNDLE_FAILED=1 ;; esac
     done < "$STATE/receipt.tsv"
   fi
-  verify_native_metal_seals
-  [ "$BUNDLE_FAILED" = 0 ] || exit "$FAILED"
+  if [ "$BUNDLE_FAILED" = 0 ]; then
+    quarantine_bundle_extras after-retirement || { FAILED=1; BUNDLE_FAILED=1; }
+  fi
+  verify_bundle_seals
+  [ "$BUNDLE_FAILED" = 0 ] || { write_last_log; exit "$FAILED"; }
   mv -fh "$STATE/receipt.tsv.new" "$STATE/receipt.tsv" || exit 1
   rm -f "$STATE/pending.tsv" "$STATE/previous.tsv.new" || exit 1
   while IFS= read -r dest; do
@@ -732,7 +835,7 @@ if [ "$MODE" != --check ]; then
   done < "$STATE/retired.tsv.new"
   rm -f "$STATE/retired.tsv.new" || exit 1
 else
-  verify_native_metal_seals
+  verify_bundle_seals
 fi
 
 # Install/check only after the file receipt is written in the installer tree:
@@ -956,7 +1059,5 @@ fi
 result=ok
 [ "$FAILED" = 0 ] || result=failed
 say "$MODE done: $result (changed:${CHANGED% })"
-if [ "$MODE" != --check ]; then
-  { date -u '+%Y-%m-%dT%H:%M:%SZ' 2> /dev/null; printf '%s' "$LOG"; } > "$STATE/last.txt.new" && mv -f "$STATE/last.txt.new" "$STATE/last.txt"
-fi
+if [ "$MODE" != --check ]; then write_last_log; fi
 exit "$FAILED"

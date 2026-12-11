@@ -50,7 +50,15 @@ def apply(rig, source, installer, bundle, *, mode='--live', refused=None, side_b
     else:
         assert code == 0 and f'{mode} done: ok' in output, output
         subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', rig.root(bundle)], check=True)
-    return code
+    return output
+
+
+def assert_quarantined(rig, bundle, member, data, output):
+    installed = rig.root(bundle)
+    assert not (installed / member).exists()
+    saved, = (installed.parent / '.piano-bundle-quarantine').glob(f'*/{member}')
+    assert saved.read_bytes() == data
+    assert f'{bundle}/{member}: quarantined unmanifested bundle entry' in output
 
 
 def exercise_coinstalled(root, old, new, rollback):
@@ -73,13 +81,14 @@ def exercise_coinstalled(root, old, new, rollback):
     changed.write_bytes(original)
     print('PASS changed pure Direct executable blocks rollback before the receipt changes')
 
-    loose = rig.root(PURE_BUNDLE + '/Contents/MacOS/untracked')
-    loose.write_bytes(b'extra unsigned file')
-    apply(rig, new, install, BUNDLE, side_by_side=True,
-          refused='bundle seal verification failed; prior receipt kept')
+    member = 'Contents/MacOS/untracked'
+    loose = b'extra unsigned file'
+    rig.root(f'{PURE_BUNDLE}/{member}').write_bytes(loose)
+    output = apply(rig, new, install, BUNDLE, side_by_side=True)
+    assert_quarantined(rig, PURE_BUNDLE, member, loose, output)
+    subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', rig.root(PURE_BUNDLE)], check=True)
     assert rig.root(RECEIPT).read_bytes() == receipt
-    loose.unlink()
-    print('PASS install rejects an untracked file in the pure Direct bundle')
+    print('PASS install quarantines an untracked file and verifies the pure Direct seal')
 
     apply(rig, old, rollback, BUNDLE)
     assert not any(path.is_file() for path in rig.root(PURE_BUNDLE).rglob('*'))
@@ -119,11 +128,12 @@ def exercise(root, old, new, rollback, bundle):
 
     rig = ts.Rig(root / 'seal', '/bin/sh')
     apply(rig, old, install, bundle, mode='--boot')
-    receipt = rig.root(RECEIPT).read_bytes()
-    rig.root(bundle + '/Contents/MacOS/untracked').write_bytes(b'extra unsigned file')
-    apply(rig, new, install, bundle, refused='bundle seal verification failed; prior receipt kept')
-    assert rig.root(RECEIPT).read_bytes() == receipt
-    print('PASS deep strict refusal for an untracked bundle member')
+    member = 'Contents/MacOS/NativeAdrenoMetal.pre-c176.bak'
+    loose = b'manual backup of the prior executable'
+    rig.root(f'{bundle}/{member}').write_bytes(loose)
+    output = apply(rig, new, install, bundle)
+    assert_quarantined(rig, bundle, member, loose, output)
+    print('PASS live update quarantines the manual backup and verifies the new seal')
 
 
 def exercise_pure(root, hybrid, pure, bundle):
