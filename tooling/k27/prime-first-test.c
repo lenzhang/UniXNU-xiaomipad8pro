@@ -30,7 +30,7 @@ typedef struct processor {
 
 struct pset {
 	int pset_type;
-	unsigned cluster_id;
+	unsigned cluster_id, node;
 	uint64_t cpu_state_map[1];
 	uint64_t recommended_bitmask;
 	uint64_t perfcontrol_cpu_preferred_bitmask;
@@ -137,16 +137,13 @@ load_idle(uint64_t bits)
 static int
 pick(thread_t thread, processor_set_t starting)
 {
-	processor_set_t preferred = piano_oryon_preferred_pset(thread);
-	CHECK(preferred != NULL);
 	held_pset = starting;
-	processor_set_t locked = starting;
-	processor_t cpu = piano_oryon_choose_idle(&locked, preferred);
-	CHECK(locked == held_pset);
+	processor_t cpu = choose_idle_for_thread(starting, thread);
 	if (cpu == NULL) {
+		CHECK(held_pset == starting);
 		return -1;
 	}
-	CHECK(cpu->processor_set == locked);
+	CHECK(cpu->processor_set == held_pset);
 	return cpu->id;
 }
 
@@ -249,6 +246,14 @@ test_contention_and_masks(struct thread thread)
 	lose_idle_on_lock = &prime;
 	CHECK(pick(&thread, &base) == 0);  /* snapshot stale by the time c1 is locked */
 	CHECK(lose_idle_on_lock == NULL);
+	load_idle(0xc0);
+	lose_idle_on_lock = &prime;
+	CHECK(pick(&thread, &base) == -1); /* failed remote probe restores the original lock */
+	CHECK(lose_idle_on_lock == NULL);
+	load_idle(0xff);
+	prime.node = 1;
+	CHECK(pick(&thread, &base) == -1);
+	prime.node = 0;
 	load_idle(0xff);
 	thread.th_sched_bucket = TH_BUCKET_SHARE_BG;
 	lose_idle_on_lock = &base;

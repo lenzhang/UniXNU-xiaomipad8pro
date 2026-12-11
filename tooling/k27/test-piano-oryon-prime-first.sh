@@ -24,6 +24,9 @@ git -C "$scratch" --git-dir=/dev/null apply --include='*/piano_prime_idle.h' "$i
   printf 'static bool avoid_for_prime_policy(processor_t processor, thread_t thread)\n{\n'
   sed -n '/^+.*Reconsider a previous spill/,/^+#endif/{ /^+#endif/d; s/^+//p; }' "$policy"
   printf '\treturn false;\n}\n'
+  printf 'static processor_t choose_idle_for_thread(processor_set_t nset, thread_t thread)\n{\n'
+  sed -n '/^@@ .* sched_amp_choose_processor(/,/^diff --git /{ /^+#/d; s/^+//p; }' "$policy"
+  printf '\tpset_assert_locked(nset);\n\treturn PROCESSOR_NULL;\n}\n'
   printf 'static uint32_t all_p_parallelism(uint64_t options)\n{\n'
   sed -n '/^ sched_amp_qos_max_parallelism(/,/^ .*uint32_t ecount/s/^+//p' "$topology"
   printf '\treturn 0;\n}\n'
