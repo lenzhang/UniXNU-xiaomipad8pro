@@ -72,7 +72,7 @@ struct piano_gpu_temps {
 // gpu/fullopp1 (private evidence notes 3.3): the inputs of Android's virtual skin sensor (mi_thermald's
 // normal scene: battery, quiet, charger, wifi, cpu_therm) and the XO thermistor, for PianoA830's guard. Separate versioned API: the two
 // structures above stay as they are. callPlatformFunction("piano-thermal-skin-temps", false, &t, ...) on PianoThermal; lock-free, the
-// last round's readings, never touches the SPMI bus. Board thermistors, not a calibrated skin bound.
+// last round's readings, never touches the SPMI bus.
 // Version 2 (2026-11-29, the hardware safety envelope): skin_policy appended, PianoThermal's machdep.piano_cpufreq_skin_policy (1 the
 // envelope, 0 the stock comfort scenes) so one switch drives the CPU and the GPU skin curves. PianoThermal still fills a version-1
 // structure (without the field) for an older caller.
@@ -87,12 +87,12 @@ struct piano_skin_temps {
   int32_t milli_c[PIANO_SKIN_COUNT];
   uint32_t age_ms[PIANO_SKIN_COUNT];
   uint64_t sample_us[PIANO_SKIN_COUNT];
-  // Virtual skin needs all five fresh inputs, with an exception when the DSP drives the charger pin. Bit i of virtual_used
-  // records each input included in the sum.
+  // The stock estimate needs all five fresh inputs, except when the DSP drives the charger pin. Bit i of virtual_used records
+  // each qualified input. Under version 2 policy 1, virtual_milli_c carries the enclosure estimate with the same qualification.
   int32_t virtual_milli_c;
   uint32_t virtual_valid, virtual_used;
   // version 2: the skin policy in force (machdep.piano_cpufreq_skin_policy; its boot default piano-cpufreq-skin-policy while the CPU
-  // governor does not run): 1 = the hardware safety envelope (PianoA830's skin table 2), 0 = the stock scenes (machdep.piano_gpu_skin_table)
+  // governor does not run): 1 = the hardware safety envelope (PianoA830's table 2 or 3), 0 = the stock scenes (machdep.piano_gpu_skin_table)
   uint32_t skin_policy;
 };
 #endif

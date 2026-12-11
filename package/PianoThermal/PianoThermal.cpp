@@ -721,6 +721,8 @@ uint32_t gLaunchClamp, gBoostLatch;
 // them last, per cluster the skin curve's rung (-1 none) and cap (kHz, 0 none), the battery temperature (milli-C; its sources: bit 0
 // the ADC thermistor, bit 1 PianoPower's reading) and the guard's level (Envelope.h BatteryHeat)
 uint32_t gSkinPolicy = 1, gBatteryGuardOn = 1, gEnvKhz[kDomains], gBattSrc, gBattHeat, gBattValid;
+int32_t gEnvSkinMilli;
+uint32_t gEnvSkinValid;
 int32_t gEnvStep[kDomains] = {-1, -1}, gBattMilli;
 struct sysctl_oid gSkinPolicyOid, gBatteryGuardOid, gGpuBatteryStateOid;
 uint64_t gGpuBatterySample;
@@ -875,7 +877,7 @@ char gBoardLine[480], gTransitionLine[192];
 int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;
-  constexpr size_t size = 2880 + sizeof gBoardLine + sizeof gTransitionLine;
+  constexpr size_t size = 2944 + sizeof gBoardLine + sizeof gTransitionLine;
   if (!req->oldptr) return SYSCTL_OUT(req, nullptr, size);
   auto *buf = static_cast<char *>(IOMallocData(size));
   if (!buf) return ENOMEM;
@@ -932,12 +934,13 @@ int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
               __atomic_load_n(&gAcHoldPct, __ATOMIC_ACQUIRE), __atomic_load_n(&gAcDropPct, __ATOMIC_ACQUIRE));
     // the hardware safety envelope (Envelope.h), last
     at = catf(buf, size, at, " | env skin_policy=%u battery_guard=%u env_step0=%d env_cap0=%u env_step1=%d env_cap1=%u batt_mC=%d "
-              "batt_valid=%u batt_src=%u batt_heat=%s", __atomic_load_n(&gSkinPolicy, __ATOMIC_ACQUIRE),
+              "batt_valid=%u batt_src=%u batt_heat=%s env_skin_mC=%d env_skin_valid=%u", __atomic_load_n(&gSkinPolicy, __ATOMIC_ACQUIRE),
               __atomic_load_n(&gBatteryGuardOn, __ATOMIC_ACQUIRE), __atomic_load_n(&gEnvStep[0], __ATOMIC_ACQUIRE),
               __atomic_load_n(&gEnvKhz[0], __ATOMIC_ACQUIRE) / 1000, __atomic_load_n(&gEnvStep[1], __ATOMIC_ACQUIRE),
               __atomic_load_n(&gEnvKhz[1], __ATOMIC_ACQUIRE) / 1000, __atomic_load_n(&gBattMilli, __ATOMIC_ACQUIRE),
               __atomic_load_n(&gBattValid, __ATOMIC_ACQUIRE), __atomic_load_n(&gBattSrc, __ATOMIC_ACQUIRE),
-              perf::batteryHeatName(perf::BatteryHeat(__atomic_load_n(&gBattHeat, __ATOMIC_ACQUIRE))));
+              perf::batteryHeatName(perf::BatteryHeat(__atomic_load_n(&gBattHeat, __ATOMIC_ACQUIRE))),
+              __atomic_load_n(&gEnvSkinMilli, __ATOMIC_RELAXED), __atomic_load_n(&gEnvSkinValid, __ATOMIC_RELAXED));
   }
   at = catf(buf, size, at, " | adaptive=%u load_period_ms=%u load_samples=%u activity_kicks=%u",
             unsigned(adaptiveGovernor()), __atomic_load_n(&gLoadPeriodMs, __ATOMIC_RELAXED),
@@ -1428,7 +1431,7 @@ class PianoThermal : public IOService {
   // the stock-level policy (Perf.h): per cluster the skin step and the burst; the last skin reading; the mode last applied
   perf::SceneCaps skinCaps_[kDomains];
   perf::Burst burst_[kDomains];
-  perf::Skin skin_{};
+  perf::Skin skin_{}, envelopeSkin_{};
   int32_t skinIn_[perf::kSkinInputs] = {};
   uint32_t skinInMask_ = 0, perfSeen_ = 9, perfChanges_ = 0;
   void cpuPerfReport();
@@ -2465,13 +2468,16 @@ uint32_t PianoThermal::loadPeriodMs(uint64_t now, uint32_t base, bool burstDisco
     skin_ = adc::hookSkin(in5, mask);
     for (unsigned i = 0; i < perf::kSkinInputs; ++i) skinIn_[i] = in5[i];
     skinInMask_ = mask;
+    envelopeSkin_ = perf::envelopeSkin(skin_, skinIn_, skinInMask_);
     gSkinMilli = skin_.milliC;
     gSkinValid = skin_.valid;
     gSkinUsed = skin_.used;
+    __atomic_store_n(&gEnvSkinMilli, envelopeSkin_.milliC, __ATOMIC_RELAXED);
+    __atomic_store_n(&gEnvSkinValid, envelopeSkin_.valid ? 1u : 0u, __ATOMIC_RELAXED);
     if (gArgs.skin)
       for (unsigned d = 0; d < kDomains; ++d) skinCaps_[d].update(d, skin_);
     for (unsigned d = 0; d < kDomains; ++d) {   // the envelope's rungs, tracked whatever the policy (a switch starts from them)
-      envCaps_[d].update(d, skin_.valid, skin_.milliC);
+      envCaps_[d].update(d, envelopeSkin_.valid, envelopeSkin_.milliC);
       __atomic_store_n(&gEnvStep[d], envCaps_[d].step(), __ATOMIC_RELEASE);
       __atomic_store_n(&gEnvKhz[d], envCaps_[d].khz(), __ATOMIC_RELEASE);
     }
@@ -2491,9 +2497,10 @@ uint32_t PianoThermal::loadPeriodMs(uint64_t now, uint32_t base, bool burstDisco
     // the envelope's latch points when it is the skin policy (45 / 43 C), else the scene's (48 / 45, 51 / 49 C)
     const int32_t latchSet = envOn ? perf::kEnvelopeBoostLimitMilli : st.boostLimitMilli;
     const int32_t latchClear = envOn ? perf::kEnvelopeBoostClearMilli : st.boostClearMilli;
-    if (boostLatch_.update(skin_.valid, skin_.milliC, latchSet, latchClear) != was)
+    const perf::Skin &skin = envOn ? envelopeSkin_ : skin_;
+    if (boostLatch_.update(skin.valid, skin.milliC, latchSet, latchClear) != was)
       note("[%us] fullopp: boost limit %s at %s C skin (%s: set at %d C, cleared under %d C)%s", upS(), was ? "cleared" : "set",
-           Deci(skin_.milliC / 100).s, envOn ? "envelope" : st.name, latchSet / 1000, latchClear / 1000,
+           Deci(skin.milliC / 100).s, envOn ? "envelope" : st.name, latchSet / 1000, latchClear / 1000,
            clampNow ? "" : " (machdep.piano_cpufreq_launch_clamp=0: not applied)");
     __atomic_store_n(&gBoostLatch, boostLatch_.latched() ? 1u : 0u, __ATOMIC_RELEASE);
     if (gArgs.cpufreq == 3 && uint32_t(clampNow) != clampSeen_) {
@@ -2666,8 +2673,9 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   config.perfMode = perfMode;
   config.highNow = highNow;
   cpuPowerReport(config, batteryStrict, packRung);
+  const perf::Skin &boostSkin = envOn ? envelopeSkin_ : skin_;
   const bool boostsAllowed = perfMode && __atomic_load_n(&gBoost, __ATOMIC_ACQUIRE) && power == PowerSource::external &&
-      skin_.valid && !perf::skinHoldsBoosts(clampNow, boostLatch_.latched(), skin_.milliC, boostLimitMilli) &&
+      boostSkin.valid && !perf::skinHoldsBoosts(clampNow, boostLatch_.latched(), boostSkin.milliC, boostLimitMilli) &&
       !perf::batteryHoldsBoosts(battHeat);
   const perf::BoostKind bk = boostsAllowed ? perf::boostAt(nowNs(), launchNs, gArgs.launchMs, inputNs, gArgs.inputMs) : perf::BoostKind::none;
   androidActive_ = selection.enabled;
@@ -2887,6 +2895,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
                perfMode, beyond, fullNow, highNow, envOn, clampNow, latchHolds, perfMax, loadTick, junctionTightened, busy, thermal] = config;
   const uint64_t nowMs = now / 1000000ull;
   Governor &g = governor_[d];
+  const perf::Skin &boostSkin = envOn ? envelopeSkin_ : skin_;
   g.setHispeedKhz(effectiveHispeedKhz(d, profile == Profile::performance && fullNow));
   // The silicon gate of bursts and boosts (perf-cpu1: a burst from the skin cap straight to 4089.6 MHz on a zone already at
   // 78-87 C read 101.9 C one poll later): none opens while the cluster's hottest cpu zone is at piano-cpufreq-gate-open (75 C)
@@ -2925,11 +2934,11 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     const uint32_t topKhz = capKhz(gArgs.hpmTop[d]);
     const uint32_t capNow = perf::fullCapKhz(stepKhz ? stepKhz : topKhz, socLimit_.khz(d));
     const uint32_t burstKhz = capKhz(gArgs.burst[d]);
-    const bool burstAllowed = power == PowerSource::external && gateOk && !highNow && !socLimit_.level() && skin_.valid &&
+    const bool burstAllowed = power == PowerSource::external && gateOk && !highNow && !socLimit_.level() &&
         !latchHolds && !perf::batteryHoldsBoosts(battHeat);
     const perf::BurstConfig bc{burstKhz, gArgs.burstMs, gArgs.burstGapMs, boostLimitMilli};
     burst_[d].tick(bc, nowMs, g.rawWant() > g.ceilingFor(power, capNow),
-                   burstAllowed, skin_.valid, skin_.milliC, loadTick && busy[d] >= 0);
+                   burstAllowed, boostSkin.valid, boostSkin.milliC, loadTick && busy[d] >= 0);
     // the boost (Perf.h fullBoost): with the launch clamp the launch pin needs no silicon gate (the Governor keeps floor and
     // ceiling under the thermal limit); the input boost and, with piano-cpufreq-fullopp-gate=1, the pin keep the gate
     const perf::FullBoost fb = perf::fullBoost({bk, gateOk, clampNow, gArgs.fullGate != 0, socLimit_.level() != 0,
@@ -2947,14 +2956,14 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     perfKhz = perf::fullCapKhz(perfKhz, capKhz(perf::lowPowerCapMhz(d, lpmCapMhz, gArgs.lpmCap0, pstate, gArgs.bat[1], gArgs.bat[0])));
     g.setRuntimeCaps(false, 0, perfKhz, !gAboveRefused[d]);
   } else if (perfMode) {
-    const bool high = highNow;   // High Power (docs/policy.md 12): the top levels, no skin table
+    const bool high = highNow;
     const uint32_t skinKhz = envOn ? envCaps_[d].khz() : !beyond && !high ? skinCaps_[d].khz(perf::Scene::normal) : 0;
     gPd[d].sceneKhz = skinKhz;
     const uint32_t burstKhz = capKhz(beyond ? gArgs.burstMax[d] : gArgs.burst[d]);
-    const bool burstAllowed = power == PowerSource::external && gateOk && !high && skin_.valid;
+    const bool burstAllowed = power == PowerSource::external && gateOk && !high;
     const perf::BurstConfig bc{burstKhz, gArgs.burstMs, gArgs.burstGapMs, boostLimitMilli};
     burst_[d].tick(bc, nowMs, g.rawWant() > g.ceilingFor(power, skinKhz),
-                   burstAllowed, skin_.valid, skin_.milliC, loadTick && busy[d] >= 0);
+                   burstAllowed, boostSkin.valid, boostSkin.milliC, loadTick && busy[d] >= 0);
     // the boost: a floor (launch: floor and ceiling, the stock min = max pin) under the thermal limit
     uint32_t boostFloor = 0, boostCap = 0;
     if (bk != perf::BoostKind::none && gateOk) {
@@ -2967,8 +2976,8 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     g.setBoostFloor(boostFloor > floorKhz ? boostFloor : floorKhz);
     g.setDownTicks(perf::downTicksFor(gArgs.perfDownMs, curTickMs()));
     const perf::HighPowerCap hp = perf::highPowerCap(capKhz(gArgs.hpmTop[d]), gAboveRefused[d]);
-    uint32_t perfKhz = high ? hp.khz
-                     : beyond ? (burst_[d].open() ? burstKhz : 0) : perf::perfCapKhz(skinKhz, burst_[d].open(), burstKhz);
+    uint32_t perfKhz = high ? perf::fullCapKhz(hp.khz, skinKhz)
+                     : beyond && !skinKhz ? (burst_[d].open() ? burstKhz : 0) : perf::perfCapKhz(skinKhz, burst_[d].open(), burstKhz);
     if (boostCap && perfKhz && boostCap > perfKhz) perfKhz = boostCap;
     perfKhz = perf::fullCapKhz(perfKhz, capKhz(perf::lowPowerCapMhz(d, lpmCapMhz, gArgs.lpmCap0, pstate, gArgs.bat[1],
                                                                     gArgs.bat[0])));   // Low Power / battery-low, last

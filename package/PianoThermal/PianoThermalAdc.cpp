@@ -512,7 +512,7 @@ bool hookGpuTemps(void *param1)
   if (!readSnapshot(s)) s = Snapshot();
   return fillGpuTemps(s, sampleUs(), static_cast<piano_gpu_temps *>(param1), gAdcDark.active());
 }
-// gpu/fullopp1: the virtual skin sensor's inputs, the XO thermistor and the virtual sensor itself (the CPU policy's virtualSkin over the
+// gpu/fullopp1: the skin sensor's inputs, the XO thermistor and the estimate selected by the skin policy (from the
 // same five readings), for PianoA830's Android thermal table; version 2 with the skin policy in force (PianoThermal.cpp's
 // machdep.piano_cpufreq_skin_policy: one switch for the CPU and the GPU skin curves).
 bool hookSkinTemps(void *param1, uint32_t skinPolicy)

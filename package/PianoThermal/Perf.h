@@ -54,6 +54,18 @@ inline Skin virtualSkin(const int32_t milliC[kSkinInputs], uint32_t validMask, b
   return s;
 }
 
+constexpr int32_t kExteriorSkinBiasMilli = 2000;
+
+// Quiet tracks the enclosure. Add headroom for the warmest contact surface and retain the stock input
+// qualification so a partial ADC failure cannot release a cap. The exported skin range ends at 125 C.
+inline Skin envelopeSkin(Skin comfort, const int32_t milliC[kSkinInputs], uint32_t validMask)
+{
+  if (!comfort.valid || !(validMask & (1u << kSkinQuiet))) return comfort;
+  const int32_t quiet = milliC[kSkinQuiet];
+  comfort.milliC = quiet >= 125000 - kExteriorSkinBiasMilli ? 125000 : quiet + kExteriorSkinBiasMilli;
+  return comfort;
+}
+
 struct Step {
   int32_t trigMilli, clrMilli;
   uint32_t khz;

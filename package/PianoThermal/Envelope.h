@@ -11,18 +11,16 @@
 //   3. the battery (machdep.piano_cpufreq_battery_guard, root 0/1; boot default piano-cpufreq-battery-guard, 1): BatteryGuard below,
 //      after PianoPower's charge-current warm band (ChargePolicy.c piano_charge_fcc_warm: 1000 mA from 42 C, 500 mA from 45 C).
 //
-// The skin curve, on PianoThermal's virtual skin (Perf.h virtualSkin, the stock weights and offset):
+// The skin curve uses the enclosure-side quiet thermistor plus 2 C (Perf.h envelopeSkin):
 //   below 42 C: no skin cap (the whole table: 3532.8 / 4320 MHz, the silicon rule on top);
-//   42 / 43 / 44 / 44.5 C (each left 1 C under its trigger): cpu0-5 2745.6 / 2400 / 1996.8 / 1555.2, cpu6-7 3072 / 2438.4 / 1958.4 /
-//   1401.6 MHz, the approach;
+//   42 / 43 / 44 / 44.5 C (each left 1 C under its trigger): cpu0-5 2745.6 / 2400 / 1996.8 / 1555.2, cpu6-7 3072 / 2438.4 / 2246.4 /
+//   1689.6 MHz, the approach;
 //   45 C, the ceiling (left under 44 C): 748.8 / 1017.6 MHz, the stock daily scene's own last caps; bursts and boosts end here
 //   (latched at 45 C, cleared under 43 C, instead of the stock boost limit 48 / 45 C);
 //   47 C, the emergency rung (left under 45 C): 384 / 1017.6 MHz, the slowest levels.
 // Why 45 C (docs/drivers/thermal.md section 16): IEC 62368-1 Table 38 gives 48 C (TS1) for a surface held in
-// normal use for more than 1 min and less than 8 h, the same for every material (the back is an aluminium unibody: metal); our
-// virtual skin reads 0.5-1.5 C under the stock scale its weights were tuned on (the stock kernel reports the thermistors 2.4 % high,
-// and its battery input is the power supply's), plus the estimate's own error and the 5 s ADC round: 48 - 3 = 45. The emergency rung
-// sits 1 C under the TS1 figure. A skin fault takes the ceiling rung, as Perf.h's skinFaultCap does today.
+// normal use for more than 1 min and less than 8 h. The estimate includes the 2 C allowance above quiet; the ceiling keeps a
+// further 3 C below TS1. The emergency rung sits 1 C under TS1. A skin fault takes the ceiling rung.
 #ifndef PIANO_THERMAL_ENVELOPE_H
 #define PIANO_THERMAL_ENVELOPE_H
 #include <sys/errno.h>
@@ -40,8 +38,8 @@ constexpr int32_t kEnvelopeCeilingMilli = 45000;       // the hard ceiling on ou
 constexpr int32_t kEnvelopeBoostLimitMilli = 45000, kEnvelopeBoostClearMilli = 43000;
 constexpr Step kEnvelope0[] = {{42000, 41000, 2745600}, {43000, 42000, 2400000}, {44000, 43000, 1996800},
                                {44500, 43500, 1555200}, {45000, 44000, 748800},  {47000, 45000, 384000}};
-constexpr Step kEnvelope1[] = {{42000, 41000, 3072000}, {43000, 42000, 2438400}, {44000, 43000, 1958400},
-                               {44500, 43500, 1401600}, {45000, 44000, 1017600}, {47000, 45000, 1017600}};
+constexpr Step kEnvelope1[] = {{42000, 41000, 3072000}, {43000, 42000, 2438400}, {44000, 43000, 2246400},
+                               {44500, 43500, 1689600}, {45000, 44000, 1017600}, {47000, 45000, 1017600}};
 constexpr unsigned kEnvelopeSteps = sizeof kEnvelope0 / sizeof kEnvelope0[0];
 constexpr unsigned kEnvelopeCeiling = 4;                // kEnvelope0/1[4]: the 45 C rung
 static_assert(sizeof kEnvelope1 / sizeof kEnvelope1[0] == kEnvelopeSteps, "both clusters share the rungs");

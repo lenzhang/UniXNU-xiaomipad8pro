@@ -129,7 +129,7 @@ inline bool fillGpuTemps(const Snapshot &s, uint64_t nowUs, piano_gpu_temps *t, 
   return true;
 }
 
-// gpu/fullopp1: the virtual skin sensor's inputs and the XO thermistor (PIANO_SKIN_TEMPS_VERSION), the same freshness rule as
+// gpu/fullopp1: the skin sensor's inputs and the XO thermistor (PIANO_SKIN_TEMPS_VERSION), the same freshness rule as
 // fillGpuTemps (a reading counts for two periods). Version 2 also carries the skin policy (skinPolicy: machdep.piano_cpufreq_skin_policy,
 // 1 the hardware safety envelope); a version-1 structure is filled without it (it ends before the field).
 inline bool fillSkinTemps(const Snapshot &s, uint64_t nowUs, piano_skin_temps *t, uint32_t freshPeriods = 2, uint32_t skinPolicy = 0,
@@ -156,7 +156,8 @@ inline bool fillSkinTemps(const Snapshot &s, uint64_t nowUs, piano_skin_temps *t
   const bool pinHeld = s.state == PIANO_BOARD_TEMPS_RUNNING && s.periodMs &&
                        (s.pinHeldMask & ~s.disabledMask & (1u << charger)) &&
                        sampleAgeMs(s, charger, nowUs) <= sampleAgeLimitMs(s, freshPeriods, transitionPeriodMs);
-  const perf::Skin skin = perf::virtualSkin(t->milli_c, t->valid, pinHeld);
+  perf::Skin skin = perf::virtualSkin(t->milli_c, t->valid, pinHeld);
+  if (t->version == PIANO_SKIN_TEMPS_VERSION && t->skin_policy == 1) skin = perf::envelopeSkin(skin, t->milli_c, t->valid);
   t->virtual_milli_c = skin.milliC;
   t->virtual_valid = skin.valid;
   t->virtual_used = skin.used;
