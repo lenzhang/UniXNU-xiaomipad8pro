@@ -811,13 +811,15 @@ static Err attach(Board &b, Model &m)
   t = {};
   t.version = PIANO_SKIN_TEMPS_VERSION;
   CHECK(fillSkinTemps(s, m.now, &t) && t.skin_policy == 0);                           // the default: 0
+  const int32_t comfort = t.virtual_milli_c;
   CHECK(fillSkinTemps(s, m.now, &t, 2, 1) && t.skin_policy == 1 && t.virtual_valid);
-  CHECK(fillSkinTemps(s, m.now, &t, 2, 0) && t.skin_policy == 0);
-  CHECK(fillSkinTemps(s, m.now, &t, 2, 7) && t.skin_policy == 0);
+  CHECK(t.virtual_milli_c == t.milli_c[PIANO_SKIN_QUIET] + perf::kExteriorSkinBiasMilli && t.virtual_used == 31u);
+  CHECK(fillSkinTemps(s, m.now, &t, 2, 0) && t.skin_policy == 0 && t.virtual_milli_c == comfort);
+  CHECK(fillSkinTemps(s, m.now, &t, 2, 7) && t.skin_policy == 0 && t.virtual_milli_c == comfort);
   t = {};
   t.version = PIANO_SKIN_TEMPS_VERSION_1;
   t.skin_policy = 0xa5a5a5a5u;
-  CHECK(fillSkinTemps(s, m.now, &t, 2, 1) && t.virtual_valid && t.skin_policy == 0xa5a5a5a5u);
+  CHECK(fillSkinTemps(s, m.now, &t, 2, 1) && t.virtual_valid && t.virtual_milli_c == comfort && t.skin_policy == 0xa5a5a5a5u);
   t = {};
   t.version = PIANO_SKIN_TEMPS_VERSION + 1;
   CHECK(!fillSkinTemps(s, m.now, &t, 2, 1) && !t.skin_policy && !t.state);

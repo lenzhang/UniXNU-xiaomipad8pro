@@ -1313,7 +1313,12 @@ class PianoThermal : public IOService {
   OSDeclareDefaultStructors(PianoThermal)
 
   static void thread(void *self, wait_result_t);
-  void run();
+  struct PollConfig {
+    bool governing, adaptive, irqIdleSweep;
+    int32_t maxUpperDeci;
+    uint32_t base;
+  };
+  PollConfig preparePolling();
   void pollSensors();
   struct PollLoop {
     uint64_t lastPolicy = 0, lastLoad = 0, lastLog = 0, lastCpuLog = 0, tierSince = 0, lastSensors = 0, lastPoll = 0;
@@ -1748,7 +1753,9 @@ void PianoThermal::thread(void *self, wait_result_t)
 {
   thread_set_thread_name(current_thread(), "piano-thermal");
   auto *service = static_cast<PianoThermal *>(self);
-  service->run();
+  // Return the startup frame before entering the resident poll loop.
+  const auto [governing, adaptive, irqIdleSweep, maxUpperDeci, base] = service->preparePolling();
+  service->pollLoop(governing, adaptive, irqIdleSweep, maxUpperDeci, base);
   service->release();
 }
 
@@ -3258,7 +3265,7 @@ void PianoThermal::cpuPerfReport()
   if (gArgs.cpufreq == 3) hotAccount(nowNs());
 }
 
-void PianoThermal::run()
+[[clang::noinline]] PianoThermal::PollConfig PianoThermal::preparePolling()
 {
   if (gArgs.delay) {
     note("waiting %u s", gArgs.delay);
@@ -3306,7 +3313,7 @@ void PianoThermal::run()
   const uintptr_t tmVa[kControllers] = {gTm[0].va, gTm[1].va, gTm[2].va, gTm[3].va};
   irq::hookStart(this, tmVa, base, governing, gArgs.logS, gStartNs);   // piano-thermal-irq (PianoThermalIrq.cpp): nothing without it
   poll_.lastLog = poll_.lastCpuLog = poll_.tierSince = nowNs();
-  pollLoop(governing, adaptive, irqIdleSweep, maxUpperDeci, base);
+  return {governing, adaptive, irqIdleSweep, maxUpperDeci, base};
 }
 
 [[clang::noinline]] void PianoThermal::reportDark(bool darkLeaving, uint32_t litTick)
