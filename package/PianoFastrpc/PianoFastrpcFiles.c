@@ -265,17 +265,16 @@ static int32_t std_fopen_fd(PfServe *c, const PfCall *k) {
     if (opened) return opened;
     uint32_t i = 0;
     while (i < PF_SERVE_MAPS && c->map[i].used) ++i;
-    int32_t rc = PF_EBADSIZE;
-    if (size && size <= PF_INIT_FILELEN_MAX && size <= UINT32_MAX) {
-        rc = PF_ENOMEMORY;
-        if (i < PF_SERVE_MAPS) {
-            PfServeMap *slot = &c->map[i];
-            slot->fd = (int32_t)(PF_SERVE_MAP_FD_BASE + i);
-            rc = c->fs.filemap(c->fs.ctx, slot->fd, fh, size, &slot->pool_off, &slot->aligned_bytes,
-                               &slot->dsp_vaddr) ? PF_EFAILED : PF_OK;
-        }
+    /* The FD reply carries a signed 32-bit length. Bare 20 lets the DSP retry via streams. */
+    int32_t rc = PF_EUNSUPPORTED;
+    if (size && size <= INT32_MAX && i < PF_SERVE_MAPS) {
+        PfServeMap *slot = &c->map[i];
+        slot->fd = (int32_t)(PF_SERVE_MAP_FD_BASE + i);
+        rc = c->fs.filemap(c->fs.ctx, slot->fd, fh, size, &slot->pool_off, &slot->aligned_bytes,
+                           &slot->dsp_vaddr);
     }
     c->fs.close(c->fs.ctx, fh);
+    if (rc == PF_EUNSUPPORTED) c->file_map_fallbacks++;
     if (rc) return rc;
     PfServeMap *slot = &c->map[i];
     slot->size = size;

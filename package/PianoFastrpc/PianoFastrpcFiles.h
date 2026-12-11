@@ -35,7 +35,7 @@ extern "C" {
 #define PF_SERVE_MAX_BUFFERS 8u
 #define PF_SERVE_FILES 8u
 #define PF_SERVE_FD_BASE 16u
-#define PF_SERVE_MAPS 8u
+#define PF_SERVE_MAPS 16u
 #define PF_SERVE_MAP_FD_BASE 64u
 #define PF_SERVE_PATH_MAX 128u
 
@@ -73,7 +73,9 @@ typedef struct {
     /* The DSP's heap (apps_mem's map64): the kernel allocates pool bytes (pa receives their physical address) and
      * runs the INIT_MMAP invoke; nonzero is the error. dsp_vaddr receives the DSP's answer (its virtual address). */
     int (*memmap)(void *ctx, uint64_t len, uint64_t *pa, uint64_t *dsp_vaddr);
-    /* The file handle is valid only during filemap. fileunmap owns DMA reclamation or quarantine. */
+    /* Return PF_OK on success, PF_EUNSUPPORTED for local resource limits before a management RPC,
+     * or PF_EFAILED for I/O or channel failures. The file handle is valid only during filemap.
+     * fileunmap owns DMA reclamation or quarantine after a successful map. */
     int (*filemap)(void *ctx, int32_t fd, void *fh, uint64_t size, uint64_t *pool_off,
                    uint64_t *aligned_bytes, uint64_t *dsp_vaddr);
     int (*fileunmap)(void *ctx, int32_t fd, uint64_t pool_off, uint64_t aligned_bytes, uint64_t dsp_vaddr);
