@@ -31,7 +31,8 @@ constexpr uint8_t kBaCategory = 3;                  // block ack
 constexpr uint8_t kBaAddbaRequest = 0, kBaAddbaResponse = 1, kBaDelba = 2;
 constexpr uint8_t kBaNone = 0xff;                   // baParse: not a block-ack frame of ours
 constexpr uint16_t kDot11StatusDeclined = 37;       // "the request has been declined"
-constexpr uint32_t kBaWindowMax = 256;              // HE window, backed by the three QoS REO queue extensions
+constexpr uint16_t kBaNonHeWindowMax = 64;          // HT/VHT window
+constexpr uint16_t kBaWindowMax = 256;              // HE window, backed by the three QoS REO queue extensions
 static_assert(kBaWindowMax - 1 <= kReoQueueBaWindowMask && kReoQueueExtCount == 3);
 constexpr uint32_t kBaTids = 8;                     // the QoS user priorities an agreement can name
 constexpr uint32_t kBaRequestBody = 9, kBaResponseBody = 9, kBaDelbaBody = 6;
@@ -123,7 +124,7 @@ struct BaAnswer {
   const char *why = "";
 };
 
-inline BaAnswer baDecide(const BaRequest &r, uint32_t mode)
+inline BaAnswer baDecide(const BaRequest &r, uint32_t mode, bool he)
 {
   BaAnswer a;
   if (mode == kBaModeOff || mode > kBaModeAcceptAmsdu) {
@@ -147,7 +148,8 @@ inline BaAnswer baDecide(const BaRequest &r, uint32_t mode)
     return a;
   }
   a.accept = true;
-  a.window = uint16_t(r.window == 0 || r.window > kBaWindowMax ? kBaWindowMax : r.window);
+  const uint16_t maxWindow = he ? kBaWindowMax : kBaNonHeWindowMax;
+  a.window = r.window == 0 || r.window > maxWindow ? maxWindow : r.window;
   a.amsdu = mode == kBaModeAcceptAmsdu && r.amsdu;
   return a;
 }

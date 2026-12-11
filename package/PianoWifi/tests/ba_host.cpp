@@ -76,26 +76,20 @@ int main()
   r.window = 64;
   r.amsdu = true;
   r.immediate = true;
-  BaAnswer a = baDecide(r, kBaModeOff);
+  BaAnswer a = baDecide(r, kBaModeOff, false);
   CHECK(!a.answer);
-  a = baDecide(r, kBaModeDecline);
+  a = baDecide(r, kBaModeDecline, false);
   CHECK(a.answer && !a.accept && a.status == kDot11StatusDeclined);
-  a = baDecide(r, kBaModeAccept);
+  a = baDecide(r, kBaModeAccept, false);
   CHECK(a.answer && a.accept && a.status == 0 && a.window == 64 && !a.amsdu);
-  a = baDecide(r, kBaModeAcceptAmsdu);
+  a = baDecide(r, kBaModeAcceptAmsdu, false);
   CHECK(a.accept && a.amsdu);
-  r.window = 0;
-  CHECK(baDecide(r, kBaModeAccept).window == 256);          // 0: the recipient chooses
-  r.window = 256;
-  CHECK(baDecide(r, kBaModeAccept).window == 256);
-  r.window = 16;
-  CHECK(baDecide(r, kBaModeAccept).window == 16);
   r.immediate = false;
-  a = baDecide(r, kBaModeAccept);
+  a = baDecide(r, kBaModeAccept, false);
   CHECK(a.answer && !a.accept && a.status == kDot11StatusDeclined);
   r.immediate = true;
   r.tid = 9;
-  CHECK(!baDecide(r, kBaModeAccept).accept);
+  CHECK(!baDecide(r, kBaModeAccept, false).accept);
 
   // ---- the response, read back
   r = BaRequest{};
@@ -105,7 +99,7 @@ int main()
   r.amsdu = true;
   r.immediate = true;
   r.timeout = 3000;
-  a = baDecide(r, kBaModeAccept);
+  a = baDecide(r, kBaModeAccept, false);
   uint8_t resp[kBaFrameSlot];
   n = baBuildResponse(resp, sizeof resp, kOwn, kAp, 77, r, a);
   CHECK(n == 33);
@@ -118,7 +112,7 @@ int main()
   CHECK((params & 1) == 0 && (params & 2) && ((params >> 2) & 0xf) == 6 && ((params >> 6) & 0x3ff) == 64);
   CHECK(uint32_t(resp[31] | resp[32] << 8) == 3000);
   // declined: the status, no window
-  a = baDecide(r, kBaModeDecline);
+  a = baDecide(r, kBaModeDecline, false);
   n = baBuildResponse(resp, sizeof resp, kOwn, kAp, 78, r, a);
   CHECK(n == 33 && uint32_t(resp[27] | resp[28] << 8) == 37 && ((uint32_t(resp[29] | resp[30] << 8) >> 6) & 0x3ff) == 0);
   CHECK(baBuildResponse(resp, 32, kOwn, kAp, 1, r, a) == 0);
@@ -158,9 +152,36 @@ int main()
   if (c) CHECK(wmiGet(c, 3) == 6 && wmiGet(c, 4) == 0x12345600u && wmiGet(c, 7) == 1 && wmiGet(c, 8) == 64);
   r.tid = 6;
   r.immediate = true;
+  // The same negotiated window goes into the ADDBA response, the REO descriptor and the WMI binding.
+  const struct {
+    bool he;
+    uint16_t requested, expected;
+  } cases[] = {
+    {false, 0, 64}, {false, 16, 16}, {false, 32, 32}, {false, 64, 64},
+    {false, 65, 64}, {false, 128, 64}, {false, 256, 64},
+    {true, 0, 256}, {true, 64, 64}, {true, 128, 128},
+    {true, 256, 256}, {true, 257, 256}, {true, 512, 256},
+  };
+  for (const auto &test : cases) {
+    n = request(f, 42, r.tid, test.requested, false, true, 0, 4095);
+    CHECK(baParse(f, n, kOwn, kAp, r, d) == kBaAddbaRequest && r.window == test.requested);
+    const BaAnswer answer = baDecide(r, kBaModeAccept, test.he);
+    CHECK(answer.answer && answer.accept && answer.status == 0 && answer.window == test.expected);
+    CHECK(baBuildResponse(resp, sizeof resp, kOwn, kAp, 0, r, answer) == kDot11HeaderBytes + kBaResponseBody);
+    CHECK((badetail::get16(resp + kDot11HeaderBytes + 5) >> 6) == test.expected);
+    reoQueueInit(q, r.tid, 1, 0);
+    reoQueuePatchAgreement(q, answer.window, r.ssn);
+    CHECK(((wmiGet(q, 2) >> kReoQueueBaWindowShift) & kReoQueueBaWindowMask) + 1 == test.expected);
+    n = assocBuildReorderQueueSetup(w, cmd, sizeof cmd, 0, kAp, r.tid, 0x12345600ull, answer.window);
+    CHECK(n > kWmiCmdHeaderBytes);
+    if (n <= kWmiCmdHeaderBytes) continue;
+    c = wmiFind(cmd + kWmiCmdHeaderBytes, n - kWmiCmdHeaderBytes, kWmiTagReorderQueueSetupCmd, &size);
+    CHECK(c && size >= kWmiReorderQueueSetupWords * 4 && wmiGet(c, 7) == 1 && wmiGet(c, 8) == test.expected);
+  }
+
   for (uint16_t window = 64; window <= 256; ++window) {
     r.window = window;
-    const BaAnswer answer = baDecide(r, kBaModeAccept);
+    const BaAnswer answer = baDecide(r, kBaModeAccept, true);
     CHECK(answer.accept && answer.window == window);
     CHECK(baBuildResponse(resp, sizeof resp, kOwn, kAp, 0, r, answer) == kDot11HeaderBytes + kBaResponseBody);
     CHECK((badetail::get16(resp + kDot11HeaderBytes + 5) >> 6) == window);
@@ -176,8 +197,6 @@ int main()
     for (uint32_t i = 0; i < 3; ++i)
       CHECK((wmiGet(q, kReoQueueWords + i * kReoQueueExtWords) & 0xff) == (kReoDescTypeQueueExt << 4 | kReoDescOwnerReo));
   }
-  r.window = 257;
-  CHECK(baDecide(r, kBaModeAccept).window == 256);
 
   // ---- the pool: every address once, 512-byte steps, zeroed, then it starts again
   alignas(512) static uint8_t mem[8 * 512];

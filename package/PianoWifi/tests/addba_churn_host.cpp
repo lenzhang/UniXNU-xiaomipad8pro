@@ -66,7 +66,7 @@ void testBoundDescriptorsUnderChurn()
     request.immediate = true;
     request.window = uint16_t(1 + i % kBaWindowMax);
     request.ssn = uint16_t((0xffeu + i) & kReoQueueSsnMask);
-    const BaAnswer answer = baDecide(request, kBaModeAccept);
+    const BaAnswer answer = baDecide(request, kBaModeAccept, true);
     CHECK(answer.accept && answer.window == request.window);
     auto *q = queues[tid];
     const uint64_t bus = buses[tid];

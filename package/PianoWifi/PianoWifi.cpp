@@ -5409,7 +5409,7 @@ bool baEvent(uint32_t id, const uint8_t *payload, uint32_t length)
   if (what == kBaAddbaRequest) {
     ++gBa.requests;
     const uint32_t mode = __atomic_load_n(&gRxbaWanted, __ATOMIC_ACQUIRE);
-    const BaAnswer a = baDecide(r, mode);
+    const BaAnswer a = baDecide(r, mode, gSta.phy.he);
     if (gBa.noted < 8) {
       ++gBa.noted;
       note("level 8: the access point asks for a block-ack agreement (request %u of this association): TID %u, window %u, "

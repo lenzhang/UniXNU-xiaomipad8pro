@@ -415,7 +415,7 @@ void testRejoin()
     CHECK(staAppleAssociateResult(station.sta) == 1);
 
     const uint32_t tid = generation % kBaTids, ssn = (kReoQueueSsnMask - generation) & kReoQueueSsnMask;
-    const auto agreement = baDecide({.tid = uint8_t(tid), .immediate = true, .window = kBaWindowMax}, kBaModeAccept);
+    const auto agreement = baDecide({.tid = uint8_t(tid), .immediate = true, .window = kBaWindowMax}, kBaModeAccept, true);
     CHECK(agreement.accept && agreement.window == kBaWindowMax);
     uint8_t *joinQueues = nullptr;
     uint64_t joinBus = 0;
