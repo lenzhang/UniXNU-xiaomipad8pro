@@ -10,10 +10,12 @@ Busy. Count an evicting BO until release and make room before insertion.
 
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
-@@ -796,21 +796,6 @@
+@@ -794,21 +794,6 @@
+       return vk_device_set_lost(&dev->vk, "deferred CPU lease release failed: 0x%x", kr);
+    *token = 0;
     return VK_SUCCESS;
- }
-
+-}
+-
 -static kern_return_t
 -darwin_bo_purgeable(uint64_t handle, uint32_t state, uint32_t *previous)
 -{
@@ -27,11 +29,9 @@ Busy. Count an evicting BO until release and make room before insertion.
 -      *previous = reply.previous_state;
 -   }
 -   return kr;
--}
--
+ }
+
  /* Hands the CPU lease, the kernel allocation and the GPU range of a BO back. VK_NOT_READY: the kernel still holds it (retry later);
-  * anything else is final (an unexpected kernel status loses the device). Safe to call without retire->lock (PR #116). */
- static VkResult
 @@ -909,6 +894,7 @@
  darwin_cache_evict(struct tu_device *dev, struct darwin_retire_state *retire, unsigned at)
  {
@@ -57,11 +57,11 @@ Busy. Count an evicting BO until release and make room before insertion.
        retire->cache[at].evicting = false;
        retire->cache[at].stamp = ++retire->cache_stamp;
 -      retire->cache_bytes += e.size;
--      if (darwin_small(e.size))
--         retire->small_bytes += e.size;
-    } else {
++   } else {
 +      retire->cache_bytes -= e.size;
-+      if (darwin_small(e.size))
+       if (darwin_small(e.size))
+-         retire->small_bytes += e.size;
+-   } else {
 +         retire->small_bytes -= e.size;
        retire->cache[at] = retire->cache[--retire->cache_count];
        if (result == VK_SUCCESS)
@@ -196,8 +196,11 @@ Busy. Count an evicting BO until release and make room before insertion.
     }
     if (best >= 0) {
        *out = retire->cache[best];
-@@ -1316,8 +1267,9 @@
+@@ -1314,11 +1265,14 @@
+    const uint64_t cutoff = retire->cache_stamp;
+    for (;;) {
        int victim = -1;
++      bool aged = false;
        for (unsigned i = 0; i < retire->cache_count; ++i) {
           const struct darwin_cached_bo *e = &retire->cache[i];
 -         if (!e->evicting && e->stamp <= cutoff && !(active && darwin_small(e->size)) &&
@@ -206,9 +209,21 @@ Busy. Count an evicting BO until release and make room before insertion.
 +                              now >= e->cached_ns && now - e->cached_ns >= age;
 +         if (!e->evicting && e->stamp <= cutoff && (e->discard || expired)) {
              victim = (int)i;
++            aged = expired;
              break;
           }
-@@ -1462,23 +1414,16 @@
+       }
+@@ -1332,7 +1286,8 @@
+       }
+       if (evicted != VK_SUCCESS)
+          break;
+-      ++retire->cache_stats.aged;
++      if (aged)
++         ++retire->cache_stats.aged;
+    }
+ }
+
+@@ -1462,23 +1417,16 @@
        if (polled != VK_SUCCESS && polled != VK_TIMEOUT)
           return retire->failure = polled;
        bool ready = polled == VK_SUCCESS, kept_by_kernel = false;
@@ -239,7 +254,7 @@ Busy. Count an evicting BO until release and make room before insertion.
        }
        /* A free refused during Submit can precede the kernel's retirement snapshot. If the old hint passed, pick up a newer
         * pending fence published by that submission. Keep the old hint when the newest fence already passed so backpressure
-@@ -1572,8 +1517,7 @@
+@@ -1572,8 +1520,7 @@
 
  /* Called under retire->lock by darwin_bo_finish with the record of a BO its user is done with: the bounded wait of a cap
   * (darwin_retire_backpressure), room for the record (the ring doubles up to the count cap; past it, where that wait saw no
@@ -249,7 +264,7 @@ Busy. Count an evicting BO until release and make room before insertion.
  static bool
  darwin_retire_push(struct tu_device *dev, struct darwin_retire_state *retire, struct darwin_retired_bo *record)
  {
-@@ -1602,7 +1546,6 @@
+@@ -1602,7 +1549,6 @@
           retire->failure = vk_device_set_lost(&dev->vk, "deferred BO queue cannot grow; retaining native allocation");
        return false;
     }
@@ -257,7 +272,7 @@ Busy. Count an evicting BO until release and make room before insertion.
     retire->entries[(retire->head + retire->count) % retire->capacity] = *record;
     ++retire->count;
     retire->pending_bytes += record->size;
-@@ -2126,9 +2069,9 @@
+@@ -2126,9 +2072,9 @@
           if (darwin_cs_get(retire, alloc_size, &hit)) {
              reused = true;
              ++retire->cs_stats.reserve_hits;
@@ -269,7 +284,7 @@ Busy. Count an evicting BO until release and make room before insertion.
              ++retire->cs_stats.cache_unmapped;
           } else {
              ++retire->cs_stats.fresh;
-@@ -2136,7 +2079,7 @@
+@@ -2136,7 +2082,7 @@
        } else {
           const bool need_mapping = !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE);
           const bool want_mapping = need_mapping || cs || !!(mem_property & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
@@ -278,7 +293,7 @@ Busy. Count an evicting BO until release and make room before insertion.
           if (cs) {
              ++retire->cs_stats.allocs;
              if (!reused)
-@@ -2498,6 +2441,9 @@
+@@ -2498,6 +2444,9 @@
      * reach the ring and the cache, where another thread's darwin_bo_init takes the same handle and so this struct. */
     if (!late)
        memset(bo, 0, sizeof(*bo));
