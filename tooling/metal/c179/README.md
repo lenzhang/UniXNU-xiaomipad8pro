@@ -63,8 +63,12 @@ tooling/metal/c179/relink-plugin.sh "$build_dir" "$build_dir/bridge-direct.a" \
 
 The signed hybrid output is `$build_dir/NativeAdrenoMetal.bundle`. With
 `PIANO_METAL_DIRECT_RENDER=1` it opens one PianoA830 `0x4147` connection for
-native render, compute, blit, and scanout. The Metal frontend retires each
-encoder before running the next and publishes drawables after GPU retirement.
+native render, compute, blit, and scanout. Both serial and concurrent compute
+passes record into the command buffer. Its worker submits adjacent compute
+passes and small ordinary BO blits in order, with GPU cache barriers at pass
+and explicit barrier boundaries. Render staging, shared-event signals, and
+blits that require a separate manifest preserve their own fence boundaries.
+The frontend publishes drawables after GPU retirement.
 The display owns DPU flip and lease decisions and can offer an IOSurface to
 the same connection for an opaque BGRA GPU copy or RGBA16F conversion.
 Unsupported Direct encoder operations produce a Metal command-buffer error.
@@ -90,6 +94,11 @@ and the pure bundle declines device creation.
 
 `direct/test-bundle-host.sh BUNDLE DIRECT-A830-BUILD OUTPUT-DIR` exercises the
 loaded bundle through Metal with simulated GPU and display transports. For
+both bundle types it checks automatic and placement heaps, concurrent and
+serial compute batching, runtime MSL buffer reads through Gen8 ISAM, and an
+MPSGraph convolution that uses native private memory. Set
+`PIANO_METAL_DIRECT_STATS=1` to include the selected Direct device and counts
+of pipeline variants, command buffers, native dispatches and blits at exit. For
 arm64 test bundles set `PIANO_BUNDLE_ARCH=arm64`, build the bridge with
 `--arch arm64`, and build the ICD with `TURNIP_ICD_ARCH=arm64` and `--icd-only`.
 For instrumented bundles use `PIANO_BUNDLE_SANITIZE=address,undefined` for

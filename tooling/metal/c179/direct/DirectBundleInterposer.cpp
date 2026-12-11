@@ -22,6 +22,8 @@ constexpr uint32_t scanoutToken = 0x5343;
 
 std::mutex mutex;
 std::condition_variable offered;
+std::condition_variable fenceGate;
+bool fenceWaiting, fenceReleased;
 DirectHostStats stats;
 DirectHostMode mode;
 std::unique_ptr<render::test::GraphicsMock> gpu;
@@ -149,6 +151,12 @@ IOReturn call(io_connect_t connection, uint32_t selector, const void* input, siz
     }
     if (method == NativeAdrenoMethodWaitFence && mode == DirectHostMode::timeout)
         return kIOReturnTimeout;
+    if (method == NativeAdrenoMethodWaitFence && mode == DirectHostMode::hold_fence) {
+        fenceWaiting = true;
+        fenceGate.notify_all();
+        if (!fenceGate.wait_for(lock, std::chrono::seconds(5), [] { return fenceReleased; }))
+            return kIOReturnTimeout;
+    }
     if (method == NativeAdrenoMethodSubmit && mode == DirectHostMode::legacy) {
         ++stats.legacy;
         return reply(output, outputLength, NativeAdrenoAbiSubmitReply{stats.legacy});
@@ -219,6 +227,10 @@ void* loadImage(const char* path, int flags)
 
 void completeCompute(void*, const detail::MockDispatch& dispatch)
 {
+    if (dispatch.blit) {
+        ++stats.inlineBlits;
+        return;
+    }
     ++stats.dispatches;
     stats.dependencyBarriers += dispatch.dependency_barrier;
     stats.cachedReadDispatches += !dispatch.ibos.empty();
@@ -249,7 +261,10 @@ void completeCompute(void*, const detail::MockDispatch& dispatch)
 void piano_phase3_host_setup(DirectHostMode setting)
 {
     mode = setting;
-    gpu = std::make_unique<render::test::GraphicsMock>(true, detail::MockOptions{.complete = completeCompute});
+    detail::MockOptions options{.complete = completeCompute};
+    if (mode == DirectHostMode::benchmark)
+        options.window_bytes = UINT64_C(10) << 30; // The board aperture in the Geekbench console.
+    gpu = std::make_unique<render::test::GraphicsMock>(true, options);
 }
 
 void piano_phase3_host_stats(DirectHostStats* output)
@@ -278,6 +293,19 @@ bool piano_phase3_host_second_open_refused()
     } catch (const std::logic_error&) {
         return true;
     }
+}
+
+bool piano_phase3_host_wait_for_fence()
+{
+    std::unique_lock lock(mutex);
+    return fenceGate.wait_for(lock, std::chrono::seconds(5), [] { return fenceWaiting; });
+}
+
+void piano_phase3_host_release_fence()
+{
+    std::lock_guard lock(mutex);
+    fenceReleased = true;
+    fenceGate.notify_all();
 }
 
 #define INTERPOSE(replacement, system) \

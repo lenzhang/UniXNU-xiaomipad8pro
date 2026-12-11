@@ -34,6 +34,7 @@ public:
     explicit operator bool() const noexcept { return bool(allocation_); }
     uint64_t size() const noexcept;
     uint64_t gpu_address() const noexcept;
+    bool is_imported() const noexcept;
     std::span<std::byte> contents() const noexcept;
     Buffer compute_binding(Engine& engine, bool read_only = false, bool cached_import = true) const;
     RenderBuffer suballocate(uint64_t offset, uint64_t length, std::shared_ptr<const void> lease) const;

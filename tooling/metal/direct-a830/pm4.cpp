@@ -504,15 +504,11 @@ std::vector<uint32_t> build_dispatch(const Dispatch& d)
     return words;
 }
 
-void append_dispatch(std::vector<uint32_t>& words, const Dispatch& d, DispatchFraming framing)
+static void begin_batch_work(Writer& out, GpuRange preamble, DispatchFraming framing)
 {
-    if (!valid_layout(d))
-        throw std::invalid_argument("A830 dispatch dimensions or GPU addresses are out of range");
-
-    Writer out{words};
     if (framing.first) {
-        out.pkt7(CP_INDIRECT_BUFFER, {low(d.preamble.address), high(d.preamble.address),
-                                     A5XX_CP_INDIRECT_BUFFER_2_IB_SIZE(d.preamble.bytes / 4)});
+        out.pkt7(CP_INDIRECT_BUFFER, {low(preamble.address), high(preamble.address),
+                                     A5XX_CP_INDIRECT_BUFFER_2_IB_SIZE(preamble.bytes / 4)});
     } else {
         if (framing.dependency) {
             // Gen8 UCHE clean/invalidate and execution ordering for aliased resources.
@@ -522,6 +518,35 @@ void append_dispatch(std::vector<uint32_t>& words, const Dispatch& d, DispatchFr
         }
         out.pkt7(CP_WAIT_FOR_ME, {});
     }
+}
+
+static void end_batch_work(Writer& out, GpuRange writeback, uint32_t tag)
+{
+    out.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_FLUSH7)});
+    out.pkt7(CP_EVENT_WRITE7, {cache_clean_timestamp, low(writeback.address), high(writeback.address), tag});
+}
+
+void append_blit_call(std::vector<uint32_t>& words, GpuRange ib, GpuRange preamble,
+                      GpuRange writeback, uint32_t tag, DispatchFraming framing)
+{
+    if (ib.bytes % 4 || ib.bytes / 4 > max_ib_dwords || !ib.contains(ib.address, ib.bytes, 4) ||
+        (ib.address >> 32) != ((ib.address + ib.bytes - 1) >> 32))
+        throw std::invalid_argument("Direct blit IB exceeds the Gen8 indirect buffer limits");
+    Writer out{words};
+    begin_batch_work(out, preamble, framing);
+    out.pkt7(CP_INDIRECT_BUFFER, {low(ib.address), high(ib.address),
+                                 A5XX_CP_INDIRECT_BUFFER_2_IB_SIZE(ib.bytes / 4)});
+    if (framing.last)
+        end_batch_work(out, writeback, tag);
+}
+
+void append_dispatch(std::vector<uint32_t>& words, const Dispatch& d, DispatchFraming framing)
+{
+    if (!valid_layout(d))
+        throw std::invalid_argument("A830 dispatch dimensions or GPU addresses are out of range");
+
+    Writer out{words};
+    begin_batch_work(out, d.preamble, framing);
     for (auto reg : shader_registers(d))
         out.reg(reg);
     if (d.descriptors.address)
@@ -579,11 +604,8 @@ void append_dispatch(std::vector<uint32_t>& words, const Dispatch& d, DispatchFr
     if (long_shader)
         out.pkt7(CP_EVENT_WRITE7, {event_word(DEBUG_LABEL)});
 
-    if (framing.last) {
-        out.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_FLUSH7)});
-        out.pkt7(CP_EVENT_WRITE7, {cache_clean_timestamp, low(d.writeback.address),
-                                  high(d.writeback.address), d.tag});
-    }
+    if (framing.last)
+        end_batch_work(out, d.writeback, d.tag);
 }
 
 bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d,

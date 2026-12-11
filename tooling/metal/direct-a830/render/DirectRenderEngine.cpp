@@ -1108,6 +1108,7 @@ Mode environment_mode() noexcept
 
 uint64_t RenderBuffer::size() const noexcept { return lease_ ? length_ : allocation_ ? allocation_->length : 0; }
 uint64_t RenderBuffer::gpu_address() const noexcept { return allocation_ ? allocation_->address + offset_ : 0; }
+bool RenderBuffer::is_imported() const noexcept { return allocation_ && allocation_->imported; }
 RenderBuffer RenderBuffer::suballocate(uint64_t offset, uint64_t length, std::shared_ptr<const void> lease) const
 {
     if (!allocation_ || allocation_->imported || lease_ || !lease || !length ||

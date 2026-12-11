@@ -121,6 +121,7 @@
 @implementation NAMDirectCommandBuffer {
     native::Engine::Batch _compute;
     std::vector<render::Blit> _blits;
+    size_t _inlineBlitBytes;
     NSMutableArray<void (^)(void)>* _tasks;
     NSMutableSet* _residency;
     NSMutableArray<MTLCommandBufferHandler>* _scheduledHandlers;
@@ -157,15 +158,18 @@
 - (void)fail:(NSString*)reason
 {
     @synchronized(self) {
-        if (!_error)
+        if (!_error) {
             _error = directError(reason);
+            if (gDirectDeviceState->statsEnabled && gDirectDeviceState->reportedErrors.fetch_add(1) < 8)
+                fprintf(stderr, "native-metal direct: command buffer failed: %s\n", reason.UTF8String);
+        }
     }
 }
 - (void)unsupported:(SEL)selector { [self fail:@(sel_getName(selector))]; }
 - (BOOL)beginEncoder
 {
     @synchronized(self) {
-        if (_active || _error || _status >= MTLCommandBufferStatusCommitted) {
+        if (_active || _status >= MTLCommandBufferStatusCommitted) {
             [self fail:@"Direct command buffer cannot begin another encoder"];
             return NO;
         }
@@ -185,34 +189,51 @@
 }
 - (void)flushCompute
 {
-    if (_compute.dispatches.empty())
+    if (_compute.dispatches.empty() && _compute.blits.empty())
         return;
     auto batch = std::make_shared<native::Engine::Batch>();
-    batch->dispatches.swap(_compute.dispatches);
-    _didBatch |= batch->dispatches.size() > 1;
+    std::swap(*batch, _compute);
+    _inlineBlitBytes = 0;
+    _didBatch |= batch->dispatches.size() + batch->blits.size() > 1;
     [_tasks addObject:[^{
         auto& engine = *gDirectDeviceState->backend->compute;
         constexpr size_t maxDispatches = 256;
         native::Fence last;
+        bool retiring = false;
         try {
             auto& work = batch->dispatches;
             if (work.size() <= maxDispatches) {
                 last = engine.submit(*batch);
                 ++gDirectDeviceState->computeSubmits;
             } else {
-                for (auto first = work.begin(); first != work.end();) {
-                    auto end = first + std::min<ptrdiff_t>(work.end() - first, maxDispatches);
+                auto nextBlit = batch->blits.begin();
+                for (size_t first = 0; first < work.size();) {
+                    const size_t end = first + std::min(work.size() - first, maxDispatches);
                     native::Engine::Batch chunk;
-                    chunk.dispatches.assign(std::make_move_iterator(first), std::make_move_iterator(end));
+                    chunk.dispatches.assign(std::make_move_iterator(work.begin() + first),
+                                            std::make_move_iterator(work.begin() + end));
+                    while (nextBlit != batch->blits.end() &&
+                           (nextBlit->before_dispatch < end || end == work.size())) {
+                        auto& blit = chunk.blits.emplace_back(std::move(*nextBlit++));
+                        blit.before_dispatch -= first;
+                    }
                     last = engine.submit(chunk);
                     ++gDirectDeviceState->computeSubmits;
                     first = end;
                 }
             }
+            retiring = true;
             if (!engine.wait(last))
                 throw std::runtime_error("Direct compute fence timed out");
             gDirectDeviceState->nativeDispatches += work.size();
+            gDirectDeviceState->nativeBlits += batch->blits.size();
         } catch (...) {
+            // A later chunk may fail validation after earlier work was accepted.
+            // Retire the accepted fence before deciding whether the session is lost.
+            if (last && !retiring) {
+                try { (void)engine.wait(last); }
+                catch (const std::exception&) {}
+            }
             gDirectDeviceState->lost = engine.has_unretired_work();
             if (gDirectDeviceState->lost)
                 gDirectDeviceState->backend->transport->abandon();
@@ -220,16 +241,57 @@
         }
     } copy]];
 }
+- (BOOL)appendInlineBlits:(std::span<const render::Blit>)operations
+{
+    // The manifest path preserves IOSurface generation and imported cache
+    // ownership. Keep small, ordinary BO copies with adjacent compute work.
+    constexpr size_t maxBlits = NativeAdrenoAbiMaxBuffers / 2;
+    if (operations.size() > maxBlits - _compute.blits.size())
+        return NO;
+    size_t bytes = _inlineBlitBytes;
+    for (const auto& op : operations) {
+        const auto extent = uint64_t(op.row_bytes) * op.rows;
+        if (op.source.buffer.is_imported() || op.destination.buffer.is_imported() ||
+            extent > native::max_inline_blit_bytes - bytes)
+            return NO;
+        bytes += extent;
+    }
+    auto& engine = *gDirectDeviceState->backend->compute;
+    auto bind = [&](const render::BufferView& view, bool readOnly) -> native::Binding {
+        if (!view.buffer)
+            return {};
+        if (view.offset > view.buffer.size() || view.length > view.buffer.size() - view.offset)
+            throw std::out_of_range("Direct inline blit exceeds its view");
+        const auto length = view.length ? view.length : view.buffer.size() - view.offset;
+        return {0, view.buffer.compute_binding(engine, readOnly), view.offset, length};
+    };
+    try {
+        std::vector<native::Engine::Batch::Blit> converted;
+        for (const auto& op : operations) {
+            if (op.row_bytes && op.rows)
+                converted.push_back({_compute.dispatches.size(), bind(op.source, true), bind(op.destination, false),
+                                     op.row_bytes, op.rows, op.source_pitch, op.destination_pitch, op.fill});
+        }
+        _compute.blits.insert(_compute.blits.end(), std::make_move_iterator(converted.begin()),
+                             std::make_move_iterator(converted.end()));
+        _inlineBlitBytes = bytes;
+    } catch (const std::exception& error) {
+        [self fail:@(error.what())];
+    }
+    return YES;
+}
 - (void)flushBlits
 {
     if (_blits.empty())
         return;
     auto operations = std::make_shared<std::vector<render::Blit>>();
     operations->swap(_blits);
+    _didBatch |= operations->size() > 1;
     [_tasks addObject:[^{
         auto& engine = render::unwrap(gDirectDeviceState->backend->render);
         try {
             engine.blit(*operations);
+            gDirectDeviceState->nativeBlits += operations->size();
         } catch (...) {
             gDirectDeviceState->lost = engine.lost();
             throw;
@@ -257,7 +319,12 @@
         [self endEncoder:nil];
         if (_error || batch.dispatches.empty())
             return;
-        [self flushBlits];
+        if (!_blits.empty()) {
+            if ([self appendInlineBlits:_blits])
+                _blits.clear();
+            else
+                [self flushBlits];
+        }
         // A pass boundary orders even dependencies indirect through a heap or
         // an argument table. The engine also detects overlapping direct views.
         batch.dispatches.front().barrier_before = true;
@@ -271,6 +338,8 @@
     @synchronized(self) {
         [self endEncoder:nil];
         if (_error || blits.empty())
+            return;
+        if (!_compute.dispatches.empty() && [self appendInlineBlits:blits])
             return;
         [self flushCompute];
         _blits.insert(_blits.end(), std::make_move_iterator(blits.begin()), std::make_move_iterator(blits.end()));
@@ -326,7 +395,7 @@
             [self flushCompute];
             [self flushBlits];
         }
-        _compute.dispatches.clear();
+        _compute = {};
         _blits.clear();
         _status = MTLCommandBufferStatusCommitted;
         [self.queue queueBuffer:self task:^{
@@ -519,6 +588,7 @@ static uint32_t samplerAddress(MTLSamplerAddressMode mode)
     case MTLSamplerAddressModeRepeat: return 0;
     case MTLSamplerAddressModeClampToEdge: return 1;
     case MTLSamplerAddressModeMirrorRepeat: return 2;
+    case MTLSamplerAddressModeClampToZero: return 3;
     default: throw std::invalid_argument("unsupported Direct sampler address mode");
     }
 }
@@ -533,7 +603,7 @@ static piano_render_sampler_desc samplerState(MTLSamplerDescriptor* desc, float 
 static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, float max)
 {
     const auto state = samplerState(desc, min, max);
-    if (!state.normalized_coordinates || state.max_anisotropy > 1 || state.depth_compare != MTLCompareFunctionNever ||
+    if (state.max_anisotropy > 1 || state.depth_compare != MTLCompareFunctionNever ||
         state.mip_filter > 2)
         throw std::invalid_argument("unsupported Direct compute sampler state");
     native::Sampler sampler;
@@ -541,10 +611,12 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
     sampler.mag_filter = state.mag_filter ? native::SamplerFilter::linear : native::SamplerFilter::nearest;
     const auto address = [](uint32_t mode) {
         return mode == 0 ? native::SamplerAddress::repeat :
-               mode == 2 ? native::SamplerAddress::mirror_repeat : native::SamplerAddress::clamp_to_edge;
+               mode == 2 ? native::SamplerAddress::mirror_repeat :
+               mode == 3 ? native::SamplerAddress::clamp_to_zero : native::SamplerAddress::clamp_to_edge;
     };
     sampler.address_s = address(state.s);
     sampler.address_t = address(state.t);
+    sampler.normalized_coordinates = state.normalized_coordinates;
     return sampler;
 }
 
@@ -558,6 +630,7 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
         NAMDirectBuffer* buffer;
         NSData* bytes;
         NSUInteger offset = 0;
+        native::Buffer inlineBuffer;
     };
     std::array<BufferSlot, native::buffer_slots> _buffers;
     std::array<NAMDirectTexture*, native::texture_slots> _textures;
@@ -709,7 +782,7 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
             dispatch.indirect_offset = view.offset;
         }
         for (unsigned i = 0; i < _buffers.size(); ++i) {
-            const auto& slot = _buffers[i];
+            auto& slot = _buffers[i];
             if (_threadgroup[i])
                 dispatch.threadgroup.push_back({i, _threadgroup[i]});
             if (!(dispatch.pipeline.buffer_mask() & (1u << i)))
@@ -717,8 +790,11 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
             native::Buffer buffer;
             size_t offset = slot.offset, length = 0;
             if (slot.bytes) {
-                buffer = engine.allocate(slot.bytes.length);
-                std::memcpy(buffer.contents().data(), slot.bytes.bytes, slot.bytes.length);
+                if (!slot.inlineBuffer) {
+                    slot.inlineBuffer = engine.allocate(slot.bytes.length);
+                    std::memcpy(slot.inlineBuffer.contents().data(), slot.bytes.bytes, slot.bytes.length);
+                }
+                buffer = slot.inlineBuffer;
                 length = offset < buffer.size() ? buffer.size() - offset : 0;
             } else if (slot.buffer) {
                 const auto view = [slot.buffer viewAt:offset length:0];

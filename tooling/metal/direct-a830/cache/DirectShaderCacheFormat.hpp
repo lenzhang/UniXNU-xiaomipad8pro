@@ -142,6 +142,7 @@ struct FileHeader {
     uint8_t bindless_textures;
     uint8_t bindless_samplers;
     uint8_t bindless_images;
+    // Version 2 originally reserved these bytes as zeros. Such entries have no scratch.
     uint8_t private_item_units;
     uint8_t private_per_wave;
     uint8_t reserved;

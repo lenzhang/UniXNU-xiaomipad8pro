@@ -14,15 +14,18 @@ struct DirectHostStats {
     unsigned retired = 0, draws = 0, binDraws = 0, tiles = 0, resolves = 0, importedWrites = 0;
     unsigned dependencyBarriers = 0, cachedReadDispatches = 0;
     unsigned scratchDispatches = 0;
+    unsigned inlineBlits = 0;
     unsigned swaps = 0, scanoutSuccess = 0;
     uint32_t pixel = 0;
     uint64_t order = 0; // Four-bit operation IDs, appended at fence retirement.
 };
 
-enum class DirectHostMode : unsigned { native, scanout, legacy, timeout };
+enum class DirectHostMode : unsigned { native, scanout, legacy, timeout, hold_fence, benchmark };
 enum class DirectHostOp : unsigned { compute = 1, blit = 2, render = 3 };
 
 extern "C" void piano_phase3_host_setup(DirectHostMode);
 extern "C" void piano_phase3_host_stats(DirectHostStats*);
 extern "C" void piano_phase3_host_offer(const void*, uint64_t, uint64_t, uint32_t);
 extern "C" bool piano_phase3_host_second_open_refused();
+extern "C" bool piano_phase3_host_wait_for_fence();
+extern "C" void piano_phase3_host_release_fence();

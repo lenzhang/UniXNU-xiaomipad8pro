@@ -432,11 +432,12 @@ void mixedCase(id<MTLDevice> device, id<MTLLibrary> shaders, id<MTLLibrary> comp
         catch (const std::exception& e) { throw std::runtime_error(std::string(shape) + ": " + e.what()); }
         const auto after = readStats();
         require(after.compute == before.compute + 1 && after.dispatches == before.dispatches + fixture.steps.size() &&
-                after.blits == before.blits + 1 && after.renders == before.renders + 1 &&
-                (after.order & UINT64_C(0xfff)) == UINT64_C(0x123),
-                "mixed Metal encoder order did not match native compute, batched blits, and render");
+                after.inlineBlits == before.inlineBlits + 6 && after.blits == before.blits &&
+                after.renders == before.renders + 1 && (after.order & UINT64_C(0xff)) == UINT64_C(0x13),
+                "mixed Metal encoder order did not match one compute/blit submit followed by render");
         require(!std::memcmp(b.contents, pixels.data(), sizeof(pixels)), "GPU blit packet reference did not preserve its bytes");
-        printf("GB7.1 %s: %zu Direct dispatches, six blits in one IB, render\n", shape, fixture.steps.size());
+        printf("GB7.1 %s: %zu Direct dispatches and six blits in one submit, followed by render\n",
+               shape, fixture.steps.size());
     }
     printf("GB7.1 11/11 mixed Metal command buffers; zero Vulkan loads and submissions\n");
 }
@@ -512,6 +513,28 @@ void heapCase(id<MTLDevice> device, id<MTLLibrary> shaders)
     finish(commands);
     require(pendingHeap.usedSize == 0 && [pendingHeap newBufferWithLength:4096 options:shared],
             "command completion did not release the heap range");
+
+    const size_t page = size_t(getpagesize());
+    auto* pages = mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    require(pages != MAP_FAILED, "allocate host pages for no-copy subrange");
+    auto* address = static_cast<std::byte*>(pages) + 64;
+    const size_t length = page + 8;
+    __block bool released = false;
+    @autoreleasepool {
+        auto imported = [device newBufferWithBytesNoCopy:address length:length options:shared
+            deallocator:^(void* data, NSUInteger size) { released = data == address && size == length; }];
+        require(imported && imported.contents == address && imported.length == length,
+                "no-copy buffer did not preserve the caller's page subrange");
+        auto work = [[device newCommandQueue] commandBuffer];
+        auto encoder = [work blitCommandEncoder];
+        [encoder fillBuffer:imported range:NSMakeRange(4, 4) value:0x71];
+        [encoder endEncoding];
+        finish(work);
+        require(address[3] == std::byte{} && address[4] == std::byte{0x71} && address[8] == std::byte{},
+                "imported buffer blit crossed its range");
+    }
+    require(released, "no-copy deallocator did not receive the original range");
+    munmap(pages, page * 2);
     puts("Automatic and placement buffers and textures, aliasing, bounds and GPU lease lifetime passed");
 }
 
@@ -559,13 +582,42 @@ void batchedCase(id<MTLDevice> device, id<MTLLibrary> shaders)
     [commands addScheduledHandler:^(id<MTLCommandBuffer>) { order = order * 10 + 2; }];
     [commands addCompletedHandler:^(id<MTLCommandBuffer>) { order = order * 10 + 3; }];
     [commands addCompletedHandler:^(id<MTLCommandBuffer>) { order = order * 10 + 4; }];
-    finish(commands);
+    auto waitForFence = symbol<decltype(&piano_phase3_host_wait_for_fence)>("piano_phase3_host_wait_for_fence");
+    auto releaseFence = symbol<decltype(&piano_phase3_host_release_fence)>("piano_phase3_host_release_fence");
+    [commands commit];
+    [commands waitUntilScheduled];
+    const bool waiting = waitForFence() && readStats().retired == before.retired;
+    releaseFence();
+    [commands waitUntilCompleted];
     const auto after = readStats();
-    require(order == 1234 && after.compute == before.compute + 1 && after.retired == before.retired + 1 &&
+    require(waiting && commands.status == MTLCommandBufferStatusCompleted && order == 1234 &&
+            after.compute == before.compute + 1 && after.retired == before.retired + 1 &&
             after.dispatches == before.dispatches + passes + 2 &&
             after.dependencyBarriers == before.dependencyBarriers + passes + 1,
             "multi-encoder command buffer did not retire one ordered native IB");
     puts("64 compute encoders, 66 dispatches, 65 GPU barriers, one submit and one fence retirement");
+
+    auto chunked = [queue commandBuffer];
+    constexpr unsigned dispatches = 300;
+    for (unsigned i = 0; i < dispatches; ++i) {
+        if (i == 256) {
+            auto blit = [chunked blitCommandEncoder];
+            [blit fillBuffer:buffer range:NSMakeRange(0, 16) value:0x4a];
+            [blit endEncoding];
+        }
+        auto encoder = [chunked computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:buffer offset:0 atIndex:0];
+        [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        [encoder endEncoding];
+    }
+    finish(chunked);
+    const auto retired = readStats();
+    require(retired.compute == after.compute + 2 && retired.retired == after.retired + 1 &&
+            retired.dispatches == after.dispatches + dispatches && retired.inlineBlits == after.inlineBlits + 1 &&
+            *static_cast<uint8_t*>(buffer.contents) == 0x4a,
+            "capacity split did not preserve the blit and retire both chunks at the last fence");
+    puts("300 compute passes and a boundary blit retired two submits through one fence wait");
 }
 
 void vectorTriadCase(id<MTLDevice> device)
@@ -581,8 +633,13 @@ void vectorTriadCase(id<MTLDevice> device)
     NSError* error = nil;
     auto shaders = [device newLibraryWithSource:source options:nil error:&error];
     require(shaders, error.localizedDescription.UTF8String ?: "compile source triad");
-    auto pipeline = [device newComputePipelineStateWithFunction:[shaders newFunctionWithName:@"triad"] error:&error];
+    MTLComputePipelineReflection* reflection = nil;
+    auto pipeline = [device newComputePipelineStateWithFunction:[shaders newFunctionWithName:@"triad"]
+        options:MTLPipelineOptionBindingInfo reflection:&reflection error:&error];
     require(pipeline, error.localizedDescription.UTF8String ?: "prepare source triad");
+    require(reflection.bindings.count == 4 && reflection.arguments.count == 4 &&
+            reflection.arguments[2].index == 2 && reflection.arguments[2].isActive,
+            "source triad did not reflect its four active Metal buffer bindings");
     auto* desc = [MTLHeapDescriptor new];
     desc.storageMode = MTLStorageModeShared;
     desc.size = 4096;
@@ -921,7 +978,8 @@ int main(int argc, char** argv)
             hostStats = symbol<decltype(&piano_phase3_host_stats)>("piano_phase3_host_stats");
             offer = symbol<decltype(&piano_phase3_host_offer)>("piano_phase3_host_offer");
             setup(scanout ? DirectHostMode::scanout : legacy ? DirectHostMode::legacy :
-                  scenario == "timeout" ? DirectHostMode::timeout : DirectHostMode::native);
+                  scenario == "timeout" ? DirectHostMode::timeout :
+                  scenario == "batched" ? DirectHostMode::hold_fence : DirectHostMode::native);
             NSString* executable = [@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetal"];
             auto* plugin = dlopen(executable.fileSystemRepresentation, RTLD_LOCAL | RTLD_NOW);
             require(plugin != nullptr, plugin ? "" : dlerror());

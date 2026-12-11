@@ -80,6 +80,8 @@ RootTable pack_roots(const Dispatch& dispatch);
 std::vector<uint32_t> build_preamble();
 std::vector<uint32_t> build_dispatch(const Dispatch& dispatch);
 void append_dispatch(std::vector<uint32_t>& words, const Dispatch& dispatch, DispatchFraming framing);
+void append_blit_call(std::vector<uint32_t>& words, GpuRange ib, GpuRange preamble,
+                      GpuRange writeback, uint32_t tag, DispatchFraming framing);
 bool validate_preamble(std::span<const uint32_t> words);
 bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& dispatch,
                        std::span<const uint32_t> argument_table, DispatchFraming framing = {});

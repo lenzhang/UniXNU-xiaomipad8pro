@@ -23,6 +23,7 @@ inline constexpr unsigned queue_depth = 4;
 inline constexpr unsigned buffer_slots = 31;
 inline constexpr unsigned texture_slots = 128;
 inline constexpr unsigned sampler_slots = 16;
+inline constexpr uint32_t max_inline_blit_bytes = 32 * 1024;
 
 enum class Backend { mock, iokit, automatic };
 using Size = std::array<uint32_t, 3>;
@@ -236,7 +237,14 @@ public:
             std::vector<SamplerBinding> samplers;
             bool barrier_before = false;
         };
+        struct Blit {
+            size_t before_dispatch;
+            Binding source, destination;
+            uint32_t row_bytes, rows, source_pitch, destination_pitch;
+            uint8_t fill;
+        };
         std::vector<Dispatch> dispatches;
+        std::vector<Blit> blits;
     };
 
     explicit Engine(Backend backend);

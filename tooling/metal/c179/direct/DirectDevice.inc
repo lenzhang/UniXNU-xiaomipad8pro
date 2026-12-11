@@ -291,6 +291,7 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
 - (BOOL)isRemovable { return NO; }
 - (BOOL)supports32BitFloatFiltering { return YES; }
 - (BOOL)supports32BitMSAA { return NO; }
+- (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
 - (BOOL)supportsRaytracing { return NO; }
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTierNone; }
@@ -398,17 +399,27 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
                            deallocator:(void (^)(void*, NSUInteger))deallocator
 {
     return makeMetal<id<MTLBuffer>>(nullptr, MTLCommandBufferErrorDomain, [&] {
+        const auto pointer = reinterpret_cast<uintptr_t>(address);
+        const auto page = NSUInteger(getpagesize());
+        if (!pointer || !length || length > UINTPTR_MAX - pointer || !std::has_single_bit(page))
+            throw std::invalid_argument("invalid Direct no-copy host range");
+        const auto offset = pointer & (page - 1);
+        const auto start = pointer - offset;
+        const auto extent = heapAlign(length + offset, page);
+        if (extent > UINTPTR_MAX - start)
+            throw std::out_of_range("Direct no-copy page range overflows");
         auto* buffer = [NAMDirectBuffer new];
         buffer.device = self;
         buffer.resourceOptions = options;
         buffer.length = length;
+        buffer->backingOffset = offset;
         auto transferred = std::make_shared<bool>(false);
         void (^cleanup)(void*, NSUInteger) = [deallocator copy];
         auto owner = std::shared_ptr<const void>(address, [cleanup, length, transferred](const void* ptr) {
             if (*transferred && cleanup)
                 cleanup(const_cast<void*>(ptr), length);
         });
-        buffer->backing = importMetal(address, length, 0, std::move(owner));
+        buffer->backing = importMetal(reinterpret_cast<void*>(start), extent, 0, std::move(owner));
         *transferred = true;
         return buffer;
     });
@@ -576,7 +587,7 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
         auto* function = descriptor.computeFunction;
         verifyObject((NAMDirectObject*)function, [NAMDirectFunction class], self);
         if (!function || function.functionType != MTLFunctionTypeKernel || descriptor.preloadedLibraries.count ||
-            unsupportedPipelineOptions(options, reflection != nullptr))
+            (options & MTLPipelineOptionFailOnBinaryArchiveMiss))
             throw std::invalid_argument("unsupported Direct compute pipeline descriptor");
         MTLLinkedFunctions* links = descriptor.linkedFunctions;
         for (NSArray* list in @[links.functions ?: @[], links.privateFunctions ?: @[], links.binaryFunctions ?: @[]]) {
@@ -593,6 +604,8 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
         pipeline.maxTotalThreadsPerThreadgroup = descriptor.maxTotalThreadsPerThreadgroup ?
             std::min(descriptor.maxTotalThreadsPerThreadgroup, [self maxThreadsPerThreadgroup].width) :
             [self maxThreadsPerThreadgroup].width;
+        if (reflection && (options & (MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo)))
+            *reflection = directComputeReflection(pipeline.function);
         // The native compiler specializes the local size on the dispatch.
         return pipeline;
     });
