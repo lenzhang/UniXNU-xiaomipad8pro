@@ -201,7 +201,10 @@ protected:
 public:
   inline static bool (*readSource)(uint64_t,uint64_t,task_t)=nullptr;
   inline static bool allowInOut=false;   // direct output: the destination's own memory, never read or mapped by the host model
+  inline static bool allowDirectInputMap=false, shortSourceSegment=false, unalignedSourceSegment=false;
+  inline static std::atomic<unsigned> prepares{0}, completes{0};
   inline static unsigned inOut=0;
+  unsigned prepared=0;
   static IOMemoryDescriptor *withAddressRange(uint64_t base,uint64_t bytes,int direction,task_t task){
     if(direction==kIODirectionInOut){
       assert(allowInOut&&base&&bytes);++inOut;
@@ -214,11 +217,17 @@ public:
     return md;
   }
   uint64_t getLength()const{return length;}
-  int prepare(){assert(base);return 0;}
-  int complete(){assert(base);return 0;}
-  virtual IOMemoryMap *createMappingInTask(task_t task,uint64_t,int flags,uint64_t=0,uint64_t=0){
-    assert(task==kernel_task&&(flags==(kIOMapAnywhere|kIOMapReadOnly)||(allowInOut&&flags==kIOMapAnywhere))&&base);
-    return new IOMemoryMap(base,length);
+  uint64_t getPhysicalSegment(uint64_t offset, IOByteCount *bytes, IOOptionBits flags) {
+    assert(prepared && flags == kIOMemoryMapperNone && offset < length);
+    if (bytes) *bytes = shortSourceSegment ? 4095 : length - offset;
+    return 0x10000000 + offset + unalignedSourceSegment;
+  }
+  int prepare(){assert(base);++prepared;++prepares;return 0;}
+  int complete(){assert(base&&prepared);--prepared;++completes;return 0;}
+  virtual IOMemoryMap *createMappingInTask(task_t task,uint64_t,int flags,uint64_t offset=0,uint64_t bytes=0){
+    assert(task==kernel_task&&(flags==(kIOMapAnywhere|kIOMapReadOnly)||((allowInOut||allowDirectInputMap)&&flags==kIOMapAnywhere))&&base);
+    assert(offset <= length && bytes <= length - offset);
+    return new IOMemoryMap(base+offset,bytes ? bytes : length-offset);
   }
 };
 
@@ -250,6 +259,7 @@ inline int piano_video_native_encoder_prepare(uint32_t sid,const pianovideo::enc
   if(!encoderPrepareModel)std::abort();return encoderPrepareModel(sid,s,w,h);
 }
 inline int piano_video_native_encoder_submit(uint32_t,const uint8_t *,uint32_t,uint64_t,bool){std::abort();}
+inline int piano_video_native_encoder_submit_direct(uint32_t,pianovideo::enc::DirectInput **,uint32_t,uint64_t,bool){std::abort();}
 inline int piano_video_native_encoder_poll(uint32_t){std::abort();}
 inline int piano_video_native_encoder_take(uint32_t,uint8_t *,uint32_t,uint32_t *,uint64_t *){std::abort();}
 inline int piano_video_native_encoder_drain(uint32_t){std::abort();}

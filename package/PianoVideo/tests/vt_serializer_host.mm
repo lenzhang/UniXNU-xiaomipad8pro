@@ -39,6 +39,18 @@ static void encoderPixelBufferPool()
     assert(CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixel) == kCVReturnSuccess);
     assert(CVPixelBufferGetWidth(pixel) == 320 && CVPixelBufferGetHeight(pixel) == 240);
     assert(CVPixelBufferGetPixelFormatType(pixel) == expected && CVPixelBufferGetIOSurface(pixel));
+    const bool tenBit = expected == pianovideo::enc::kX420;
+    if (tenBit || expected == pianovideo::enc::k420v) {
+      pianovideo::enc::Geometry g;
+      assert(g.configure(320, 240, tenBit ? pianovideo::enc::CodecEncodeHevc : pianovideo::enc::CodecEncodeAvc,
+                         pianovideo::enc::RcVbrCfr, tenBit));
+      assert(CVPixelBufferLockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess);
+      const auto y = uintptr_t(CVPixelBufferGetBaseAddressOfPlane(pixel, 0));
+      const auto uv = uintptr_t(CVPixelBufferGetBaseAddressOfPlane(pixel, 1));
+      assert(y && !(y & 4095) && uv - y == g.uvOffset);
+      assert(CVPixelBufferGetBytesPerRowOfPlane(pixel, 0) == g.stride && CVPixelBufferGetBytesPerRowOfPlane(pixel, 1) == g.stride);
+      assert(CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess);
+    }
     CFRelease(pixel);
     CFRelease(pool);
   };
@@ -59,7 +71,16 @@ static void encoderPixelBufferPool()
   }
   CFRelease(decoded);
   CFRelease(data);
-  std::puts("VT Epba CoreVideo pool PASS: 420v default plus resolved 420v, 420f and BGRA IOSurfaces");
+  vtwire::Plist main10;
+  const auto main10Size = main10.write(pianovideo::vtencode::attributes(main10, 320, 240, true), bytes, sizeof bytes);
+  assert(main10Size && main10Size + HeaderBytes + 16 <= pianovideo::vtencode::PixelAttributesMessageLimit);
+  const auto main10Data = CFDataCreate(kCFAllocatorDefault, bytes, main10Size);
+  const auto main10Attrs = CFPropertyListCreateWithData(kCFAllocatorDefault, main10Data, kCFPropertyListImmutable, nullptr, nullptr);
+  assert(main10Attrs && CFGetTypeID(main10Attrs) == CFDictionaryGetTypeID());
+  checkPool(static_cast<CFDictionaryRef>(main10Attrs), pianovideo::enc::kX420);
+  CFRelease(main10Attrs);
+  CFRelease(main10Data);
+  std::puts("VT Epba CoreVideo pool PASS: VPU geometry for 420v and x420, resolved 420f and BGRA IOSurfaces");
 }
 
 static void checkEncodeFormat(uint32_t codec, CFStringRef configKey, const uint8_t *config, uint32_t configBytes,

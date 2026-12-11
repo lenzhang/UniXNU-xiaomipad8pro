@@ -1847,6 +1847,10 @@ int prepareEncoderArena(unsigned slot, uint32_t sid, const enc::Settings &settin
   tx.g = geometry;
   tx.set = settings;
   tx.streaming = streaming;
+  if (streaming && gEnc.direct) {
+    tx.inputTables = &core.tables;
+    tx.syncInputBank = [](Bringup<KernelHw> &o) { return vsmmu::tlbSync(o.ops, o.plan.cb()); };
+  }
   tx.sessionId = sid;
   if (!gNativeDispatcher.attach(slot, tx)) {
     delete owner;
@@ -2053,11 +2057,25 @@ extern "C" int piano_video_native_encoder_submit(uint32_t sid, const uint8_t *ra
   EncoderTransaction *tx = nativeEncoder(sid);
   return tx ? tx->submitStream(raw, size, timestamp, forceKeyFrame) : kErrArgument;
 }
-extern "C" int piano_video_native_encoder_poll(uint32_t sid)
+extern "C" int piano_video_native_encoder_submit_direct(uint32_t sid, enc::DirectInput **input, uint32_t size,
+                                                        uint64_t timestamp, bool forceKeyFrame)
 {
   NativeOp op;
-  EncoderTransaction *tx = nativeEncoder(sid);
-  return tx ? tx->pump() : kErrArgument;
+  auto *tx = nativeEncoder(sid);
+  return tx ? tx->submitStream(nullptr, size, timestamp, forceKeyFrame, input) : kErrArgument;
+}
+extern "C" int piano_video_native_encoder_poll(uint32_t sid)
+{
+  enc::RetiredInputs retired;
+  int rc;
+  {
+    NativeOp op;
+    auto *tx = nativeEncoder(sid);
+    if (!tx) return kErrArgument;
+    rc = tx->pump();
+    tx->takeRetiredInputs(retired);
+  }
+  return retired.release() ? rc : rc ? rc : kErrHfi;
 }
 extern "C" int piano_video_native_encoder_take(uint32_t sid, uint8_t *out, uint32_t cap, uint32_t *size, uint64_t *timestamp)
 {
@@ -2083,7 +2101,7 @@ extern "C" int piano_video_native_encoder_resume(uint32_t sid)
   EncoderTransaction *tx = nativeEncoder(sid);
   return tx ? tx->resumeStream() : kErrArgument;
 }
-extern "C" int piano_video_native_encoder_close(uint32_t sid)
+static int closeNativeEncoder(uint32_t sid, enc::RetiredInputs &retired)
 {
   if (!gNativeOpLock) return kErrArgument;
   NativeOp op;
@@ -2104,6 +2122,8 @@ extern "C" int piano_video_native_encoder_close(uint32_t sid)
       // retireArena verifies both banks and keeps the backing if any translation cannot be retired.
       if (!tx.r.closed || tx.deviceError) rc = tx.deviceError ? tx.deviceError : close ? close : kErrHfi;
     }
+    if (!rc) rc = tx.restoreDirectInputs();
+    tx.takeRetiredInputs(retired);
     if (!rc) rc = core.retireArena(owner->mem);
     gNativeDispatcher.detach(tx);
     if (rc) {
@@ -2118,6 +2138,13 @@ extern "C" int piano_video_native_encoder_close(uint32_t sid)
   gNative.closed(index, rc && core.dmaHeld, rc);
   piano_video_native_wake();
   return rc;
+}
+
+extern "C" int piano_video_native_encoder_close(uint32_t sid)
+{
+  enc::RetiredInputs retired;
+  const int rc = closeNativeEncoder(sid, retired);
+  return retired.release() ? rc : rc ? rc : kErrHfi;
 }
 
 extern "C" int piano_video_native_open(uint32_t *sessionId)

@@ -19,8 +19,9 @@ struct EncoderSurfaceFixture {
 
   size_t rows(unsigned p) const { return p ? (size_t(height) + 1) / 2 : height; }
   size_t rowBytes(unsigned p) const {
-    if (p) return (size_t(width) + 1) / 2 * 2;
-    return planeCount == 1 ? size_t(width) * 4 : width;
+    const size_t sampleBytes = format == pianovideo::enc::kX420 ? 2 : 1;
+    if (p) return (size_t(width) + 1) / 2 * 2 * sampleBytes;
+    return planeCount == 1 ? size_t(width) * 4 : width * sampleBytes;
   }
   size_t end(unsigned p) const {
     return planes[p].offset + (rows(p) - 1) * planes[p].stride + rowBytes(p);
@@ -37,7 +38,7 @@ struct EncoderSurfaceFixture {
   }
 
   EncoderSurfaceFixture(uint32_t w, uint32_t h, uint32_t f, size_t alignment, bool uvFirst = false,
-                        bool finalRowOnly = false)
+                        bool finalRowOnly = false, const pianovideo::enc::Geometry *direct = nullptr)
     : width(w), height(h), format(f), planeCount(f == pianovideo::enc::kBgra ? 1 : 2) {
     const unsigned first = uvFirst ? 1 : 0;
     planes[0].stride = roundUp(rowBytes(0) + 1, alignment);
@@ -46,7 +47,12 @@ struct EncoderSurfaceFixture {
       planes[1].stride = roundUp(rowBytes(1) + alignment + 1, alignment);
       planes[1 - first].offset = roundUp(end(first), Page);
     }
-    bytes.resize(finalRowOnly ? activeEnd() : roundUp(activeEnd() + 1, Page), 0xca);
+    if (direct) {
+      assert(planeCount == 2);
+      planes[0] = {Page, direct->stride};
+      planes[1] = {Page + direct->uvOffset, direct->stride};
+    }
+    bytes.resize(direct ? Page + direct->rawBytes : finalRowOnly ? activeEnd() : roundUp(activeEnd() + 1, Page), 0xca);
     for (unsigned p = 0; p < planeCount; ++p)
       for (size_t row = 0; row < rows(p); ++row) {
         auto *dst = bytes.data() + planes[p].offset + row * planes[p].stride;
@@ -97,7 +103,7 @@ struct EncoderSurfaceFixture {
     assert(g.width == width && g.height == height);
     for (unsigned p = 0; p < 2; ++p) {
       const auto *dst = raw + (p ? g.uvOffset : 0);
-      const size_t activeBytes = p ? (size_t(width) + 1) / 2 * 2 : width;
+      const size_t activeBytes = format == pianovideo::enc::kBgra ? (p ? (size_t(width) + 1) / 2 * 2 : width) : rowBytes(p);
       for (size_t row = 0; row < rows(p); ++row) {
         for (size_t x = 0; x < activeBytes; ++x) {
           uint8_t expected = uint8_t(17 * p + 11 * row + 3 * x);

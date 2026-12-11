@@ -271,7 +271,9 @@ struct SurfaceDescriptor : IOMemoryDescriptor {
   unsigned mappings = 0;
   SurfaceDescriptor(uintptr_t address, uint64_t bytes) { base = address; length = bytes; }
   IOMemoryMap *createMappingInTask(task_t task, uint64_t at, int options, uint64_t offset, uint64_t bytes) override {
-    assert(task == kernel_task && !at && options == (kIOMapAnywhere | kIOMapReadOnly) && bytes && offset <= length &&
+    assert(task == kernel_task && prepared && !at &&
+           (options == (kIOMapAnywhere | kIOMapReadOnly) || (allowDirectInputMap && options == kIOMapAnywhere)) &&
+           bytes && offset <= length &&
            bytes <= length - offset);
     ++mappings;
     return new IOMemoryMap(base + offset, bytes);
@@ -335,7 +337,7 @@ public:
     root->pin(0xd0, noTable);
     root->pin(0xd8, uint32_t(0));
     root->pin(0x140, noLock);
-    object->release();   // the registry's own reference: the encoder's must already be gone
+    object->release();   // the registry's own reference
     object = nullptr;
     memory->release();
     memory = nullptr;
@@ -353,7 +355,10 @@ struct NativeScript {
   stream::Owner &legacySlot() { return slots.lease[0]; }
   const char *args = "";
   std::atomic<unsigned> reserves{0}, prepares{0}, submits{0}, polls{0}, drains{0}, resumes{0}, closes{0};
+  std::atomic<unsigned> directSubmits{0}, copySubmits{0};
   std::atomic<bool> deferOutput{false}, malformed{false}, outputMain10{false};
+  std::atomic<bool> directEnabled{true}, holdEbd{false}, refuseRetarget{false};
+  enc::DirectInput *directInput = nullptr;
   bool holdClose = false, closing = false, failClose = false;
   std::atomic<bool> ignoreKeyFrame{false}, oversizeOutput{false};
   uint32_t bitrate = 0, gop = 0;
@@ -454,7 +459,7 @@ int piano_video_native_drain_status(uint32_t,uint64_t *){std::abort();}
 
 bool piano_video_native_encoder_enabled(){return enc::vtBootEnabled(iris.args);}
 bool piano_video_native_encoder_hevc_enabled(){return enc::hevcBootEnabled(iris.args);}
-bool piano_video_native_encoder_direct_enabled(){return true;}
+bool piano_video_native_encoder_direct_enabled(){return iris.directEnabled;}
 int piano_video_native_encoder_reserve(uint32_t codec, uint32_t *sid) {
   assert(piano_video_native_encoder_enabled());
   assert(codec == enc::CodecEncodeAvc || (codec == enc::CodecEncodeHevc && piano_video_native_encoder_hevc_enabled()));
@@ -508,19 +513,40 @@ int piano_video_native_encoder_submit(uint32_t sid,const uint8_t *raw,uint32_t s
   }
   assert(raw[iris.preparedGeometry.height * iris.preparedGeometry.stride] == 0 && raw[size - 1] == 0);
   iris.inputs.push_back({timestamp, forceKeyFrame});
+  ++iris.copySubmits;
+  ++iris.submits;
+  return 0;
+}
+int piano_video_native_encoder_submit_direct(uint32_t sid,enc::DirectInput **source,uint32_t size,uint64_t timestamp,bool forceKeyFrame) {
+  std::lock_guard guard(iris.lock);
+  iris.check(sid);
+  assert(!iris.directInput && paddedSource && source && *source && !iris.paused && timestamp);
+  auto &pin = *static_cast<encoder::EncoderSession::SourcePin *>(*source);
+  const auto &g = iris.preparedGeometry;
+  assert(pin.memory->prepared == 1 && (pin.surface ? !sourceLocked : sourceLocked));
+  assert(pin.count * 4096 == size && size == g.rawBytes && pin.cpu == paddedSource->bytes.data() + paddedSource->planes[0].offset);
+  assert(pin.pages[0] == 0x10000000 + paddedSource->planes[0].offset && pin.pages[pin.count - 1] == pin.pages[0] + size - 4096);
+  if (iris.refuseRetarget) return enc::kCopyRawInput;
+  iris.directInput = std::exchange(*source, nullptr);
+  iris.inputs.push_back({timestamp, forceKeyFrame});
+  ++iris.directSubmits;
   ++iris.submits;
   return 0;
 }
 int piano_video_native_encoder_poll(uint32_t sid) {
-  std::lock_guard guard(iris.lock);
-  iris.check(sid);
-  ++iris.polls;
-  return 0;
+  enc::DirectInput *retired = nullptr;
+  {
+    std::lock_guard guard(iris.lock);
+    iris.check(sid);
+    ++iris.polls;
+    if (!iris.holdEbd) retired = std::exchange(iris.directInput, nullptr);
+  }
+  return !retired || retired->release(retired) ? 0 : kErrHfi;
 }
 int piano_video_native_encoder_take(uint32_t sid,uint8_t *data,uint32_t cap,uint32_t *bytes,uint64_t *timestamp) {
   std::lock_guard guard(iris.lock);
   iris.check(sid);
-  if (iris.inputs.empty() || (iris.deferOutput && !iris.paused)) return 1;
+  if (iris.directInput || iris.inputs.empty() || (iris.deferOutput && !iris.paused)) return 1;
   const auto input = iris.inputs.front();
   iris.inputs.pop_front();
   const bool sync = iris.outputCount++ == 0 || (input.forceKeyFrame && !iris.ignoreKeyFrame);
@@ -564,7 +590,10 @@ int piano_video_native_encoder_close(uint32_t sid) {
   iris.paused = false;
   iris.inputs.clear();
   ++iris.closes;
-  return iris.failClose ? kErrHfi : 0;
+  const bool failed = iris.failClose;
+  auto *retired = failed ? nullptr : std::exchange(iris.directInput, nullptr);
+  guard.unlock();
+  return failed || (retired && !retired->release(retired)) ? kErrHfi : 0;
 }
 }
 
@@ -709,9 +738,13 @@ struct Harness {
     }
     assert(p.integer(p.key(p.top, "Width").value()) == width);
     assert(p.integer(p.key(p.top, "Height").value()) == height);
-    assert(p.integer(p.key(p.top, "BytesPerRowAlignment").value()) == (tenBit ? 256 : 128));
-    assert(p.integer(p.key(p.top, "PlaneAlignment").value()) == 4096);
-    assert(p.integer(p.key(p.top, "ExtendedPixelsBottom").value()) == ((height + 31) & ~31u) - height);
+    if (iris.directEnabled) {
+      assert(p.integer(p.key(p.top, "BytesPerRowAlignment").value()) == (tenBit ? 256 : 128));
+      assert(p.integer(p.key(p.top, "PlaneAlignment").value()) == 4096);
+      assert(p.integer(p.key(p.top, "ExtendedPixelsBottom").value()) == ((height + 31) & ~31u) - height);
+    } else {
+      assert(!p.key(p.top, "BytesPerRowAlignment") && !p.key(p.top, "PlaneAlignment") && !p.key(p.top, "ExtendedPixelsBottom"));
+    }
   }
   Bytes frame(Time pts = Pts, const Uuid &uuid = SessionID, int64_t token = Token, unsigned atoms = 0) {
     auto b = request(cc("efrm"), uuid);
@@ -1598,6 +1631,96 @@ void convertedInput() {
   }
 }
 
+void directIOSurfaceInput() {
+  IOMemoryDescriptor::allowDirectInputMap = true;
+  for (const bool tenBit : {false, true}) {
+    iris.args = HevcEnabled;
+    piano_video_enc_10bit = tenBit;
+    Harness h;
+    h.create(tenBit);
+    if (tenBit) {
+      assert(!h.send(setValue(h, "ProfileLevel", [](Plist &p) { return p.string("HEVC_Main10_AutoLevel"); })));
+      h.expectAttributes(geometry.width, geometry.height, true);
+      h.expect(cc("eset"), 0);
+    }
+    h.control(cc("epfr"), 0);
+    const auto &g = iris.preparedGeometry;
+    assert(g.tenBit == tenBit);
+    const EncoderSurfaceFixture pixels(g.width, g.height, tenBit ? enc::kX420 : enc::k420v, 128, false, false, &g);
+    const auto record = pixels.record(SurfaceID);
+    paddedSource = &pixels;
+    paddedRecord = &record;
+    KernelSurface kernel;
+    if (tenBit) {
+      foreign = true;
+      kernel.publish(SurfaceID, pixels);
+    }
+    auto *session = static_cast<Client *>(h.client)->encoderSession;
+    memset(session->raw, 0xb5, g.rawBytes);
+    const unsigned prepares = IOMemoryDescriptor::prepares, completes = IOMemoryDescriptor::completes;
+    const unsigned beforeDirect = iris.directSubmits, beforeCopy = iris.copySubmits, beforeUnlock = unlocks;
+    iris.holdEbd = true;
+    assert(!h.send(h.frame(), SurfaceID));
+    h.expect(cc("efrm"), 0);
+    assert(iris.directSubmits == beforeDirect + 1 && iris.copySubmits == beforeCopy);
+    assert(IOMemoryDescriptor::prepares == prepares + 1 && IOMemoryDescriptor::completes == completes);
+    assert(unlocks == beforeUnlock && sourceLocked == !tenBit);
+    assert(std::all_of(session->raw, session->raw + g.rawBytes, [](uint8_t b) { return b == 0xb5; }));
+    h.empty();
+    if (tenBit) {
+      // The kernel rung holds the IOSurface object's own backing when its registration disappears before close.
+      kernel.withdraw();
+      assert(!kernel.released);
+      h.close();
+      assert(kernel.released && !sourceLocked);
+    } else {
+      iris.holdEbd = false;
+      const auto [id, sample] = h.emission(0, true);
+      assert(!sample.empty() && !h.ack(id));
+      assert(!sourceLocked && unlocks == beforeUnlock + 1);
+      h.control(cc("einv"), 0);
+      h.waitWorker();
+    }
+    assert(IOMemoryDescriptor::completes == completes + 1);
+    foreign = iris.holdEbd = false;
+  }
+  piano_video_enc_10bit = 0;
+
+  enum class Fallback { Bgra, Full420, FullF420, Stride, ShortSegment, UnalignedSegment, Retarget, Rollback };
+  for (const auto reason : {Fallback::Bgra, Fallback::Full420, Fallback::FullF420, Fallback::Stride,
+                            Fallback::ShortSegment, Fallback::UnalignedSegment, Fallback::Retarget, Fallback::Rollback}) {
+    iris.args = Enabled;
+    iris.directEnabled = reason != Fallback::Rollback;
+    iris.refuseRetarget = reason == Fallback::Retarget;
+    IOMemoryDescriptor::shortSourceSegment = reason == Fallback::ShortSegment;
+    IOMemoryDescriptor::unalignedSourceSegment = reason == Fallback::UnalignedSegment;
+    Harness h;
+    h.create();
+    const uint32_t format = reason == Fallback::Bgra ? enc::kBgra : reason == Fallback::Full420 ? enc::k420f
+                           : reason == Fallback::FullF420 ? enc::kf420 : enc::k420v;
+    const auto *layout = reason == Fallback::Bgra || reason == Fallback::Stride ? nullptr : &geometry;
+    const EncoderSurfaceFixture pixels(geometry.width, geometry.height, format, 64, false, false, layout);
+    const auto record = pixels.record(SurfaceID);
+    paddedSource = &pixels;
+    paddedRecord = &record;
+    const unsigned beforeCopy = iris.copySubmits, beforeDirect = iris.directSubmits;
+    const unsigned completes = IOMemoryDescriptor::completes;
+    assert(!h.send(h.frame(), SurfaceID));
+    h.expect(cc("efrm"), 0);
+    assert(iris.copySubmits == beforeCopy + 1 && iris.directSubmits == beforeDirect && !sourceLocked);
+    assert(IOMemoryDescriptor::completes == completes + 1);
+    const auto [id, sample] = h.emission(0, true);
+    assert(!sample.empty() && !h.ack(id));
+    h.control(cc("einv"), 0);
+    h.waitWorker();
+  }
+  paddedSource = nullptr;
+  paddedRecord = nullptr;
+  iris.directEnabled = true;
+  IOMemoryDescriptor::allowDirectInputMap = false;
+  puts("VT direct IOSurface input PASS: 420v through EBD, x420 through CLOSE, eight staging fallbacks");
+}
+
 void paddedIOSurfaceInput() {
   iris.args = HevcEnabled;
   iris.wideHevc = true;
@@ -2117,6 +2240,7 @@ int main(int argc, char **argv)
   concurrentDecodeAndEncode();
   convertedInput();
   paddedIOSurfaceInput();
+  directIOSurfaceInput();
   borrowedSourceInput(true);   // before abortAndQuarantine, which leaves the model's Iris slot poisoned
   abortAndQuarantine();
   assert(unlocks == locks && releases + stranded == leases && !sourceLocked);

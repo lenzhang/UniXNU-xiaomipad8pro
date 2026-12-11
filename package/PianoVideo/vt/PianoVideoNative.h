@@ -9,7 +9,7 @@
 // host's holder set and each client's live decoder array are sized to it (video-multi c/4).
 #include "../VideoStreamState.h"
 class IOMemoryDescriptor;
-namespace pianovideo { namespace codec { struct Config; } namespace enc { struct Settings; } namespace native {
+namespace pianovideo { namespace codec { struct Config; } namespace enc { struct Settings; struct DirectInput; } namespace native {
 // A placement or aggregate budget refusal before starting any firmware session.
 constexpr int AdmissionCapacity = 2;
 struct Layout {
@@ -92,6 +92,10 @@ int piano_video_native_encoder_reserve(uint32_t codec, uint32_t *session);
 // The dimensions are esta's; the kernel re-closes the geometry and its arena envelope.
 int piano_video_native_encoder_prepare(uint32_t session, const pianovideo::enc::Settings *settings, uint32_t width, uint32_t height);
 int piano_video_native_encoder_submit(uint32_t session, const uint8_t *raw, uint32_t size, uint64_t timestamp, bool forceKeyFrame);
+// Same backpressure as submit. kCopyRawInput leaves the source with the caller for staging.
+// A null pointer on return transfers the pin to the RAW slot, including on an unconfirmed install.
+int piano_video_native_encoder_submit_direct(uint32_t session, pianovideo::enc::DirectInput **input,
+                                             uint32_t size, uint64_t timestamp, bool forceKeyFrame);
 int piano_video_native_encoder_poll(uint32_t session);
 int piano_video_native_encoder_take(uint32_t session, uint8_t *out, uint32_t cap, uint32_t *size, uint64_t *timestamp);
 int piano_video_native_encoder_drain(uint32_t session);

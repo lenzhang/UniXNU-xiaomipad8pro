@@ -917,6 +917,189 @@ static void vtStreamingTests()
   }
 }
 
+struct DirectPin : DirectInput {
+  std::vector<uint8_t> pixels;
+  std::vector<uint64_t> frames;
+  bool prepared = true;
+  unsigned completes = 0;
+  DirectPin(uint32_t bytes, uint64_t pa) : pixels(bytes, 0xca), frames(bytes / 4096)
+  {
+    for (unsigned i = 0; i < frames.size(); ++i) frames[i] = pa + 8192ull * i;
+    pages = frames.data();
+    cpu = pixels.data();
+    count = unsigned(frames.size());
+    release = [](DirectInput *input) {
+      auto &pin = *static_cast<DirectPin *>(input);
+      CHECK(pin.prepared && !pin.completes);
+      pin.prepared = false;
+      ++pin.completes;
+      return true;
+    };
+  }
+};
+
+struct DirectPeer : Peer {
+  struct BankOps : TestOps {
+    TestHw &hw;
+    std::vector<uint64_t> writes;
+    bool timeout = false;
+    explicit BankOps(TestHw &model) : hw(model) {}
+    void wr(uint64_t address, uint32_t, const char *, bool) { writes.push_back(address); }
+    bool poll(uint64_t address, uint32_t mask, uint32_t expected, unsigned, unsigned, uint32_t *last) {
+      CHECK(!writes.empty() && address == writes.back() - vsmmu::kTlbSync + vsmmu::kTlbStatus && mask == 1 && !expected);
+      *last = timeout;
+      return !timeout;
+    }
+  } ops{hw};
+  vsmmu::Tables tables;
+  const DirectPin *expected = nullptr;
+  unsigned etbs = 0;
+
+  int send(uint32_t bytes, const char *label) {
+    const uint32_t *p = tx + 8;
+    const uint32_t *v = p + 8;
+    if (p[1] != Buffers || p[4] != PortRaw || v[0] != BufRaw) return Peer::send(bytes, label);
+    CHECK(expected && expected->prepared && !expected->completes);
+    const auto *slot = layout->find(BufRaw, v[1]);
+    CHECK(slot && slot->queued && v[2] == slot->iova() && v[7] == g.rawBytes);
+    if (!expected || !slot) return kErrHfi;
+    // Observe native ETB after the leaf write, bank-only sync and actual client cache maintenance, with no arena copy.
+    CHECK(hw.cleans.size() >= 2 && hw.cleans.back().matches(expected->cpu, g.rawBytes));
+    CHECK(hw.cleans[hw.cleans.size() - 2].matches(tables.cpu + tables.leaf(slot->iova()), expected->count * sizeof(uint64_t)));
+    for (unsigned i = 0; i < expected->count; ++i)
+      CHECK(vsmmu::walk(tables, v[2] + i * 4096) == expected->pages[i]);
+    CHECK(std::all_of(arena.begin() + slot->off, arena.begin() + slot->off + slot->size, [](uint8_t x) { return x == 0; }));
+    rawPending.emplace_back(v, v + 16);
+    ++etbs;
+    return 0;
+  }
+};
+
+static void directEncoderTests()
+{
+  for (bool tenBit : {false, true}) {
+    DirectPeer peer;
+    session::Layout layout;
+    EncodeSelfTest<DirectPeer> tx(peer, layout);
+    CHECK(tx.g.configure(320, 240, tenBit ? CodecEncodeHevc : CodecEncodeAvc, RcVbrCfr, tenBit));
+    if (tenBit) {
+      tx.set.codec = CodecEncodeHevc;
+      tx.set.profile = HevcMain10;
+      tx.set.level = LevelHevc50;
+      tx.set.tenBit = true;
+    }
+    CHECK(buildLayout(layout, tx.g));
+    peer.bind(tx.g, layout);
+    peer.streaming = tx.streaming = true;
+    auto &g = tx.g;
+    std::vector<uint64_t> arenaPages(layout.arenaBytes() / 4096), uc(vsmmu::kUcPages);
+    for (unsigned i = 0; i < arenaPages.size(); ++i) arenaPages[i] = 0x900000000ull + 4096ull * i;
+    for (unsigned i = 0; i < uc.size(); ++i) uc[i] = 0x8d0000000ull + 4096ull * i;
+    const unsigned tablePages = vsmmu::sessionTablePages(layout.arenaBytes(), layout.base);
+    std::vector<uint64_t> tables(tablePages * 512);
+    peer.tables = {tables.data(), 0x8e0000000ull, tablePages};
+    CHECK(vsmmu::build(peer.tables, uc.data(), unsigned(uc.size()), 0x8e1000000ull));
+    CHECK(session::buildArena(peer.tables, layout, arenaPages.data()));
+    const auto pristine = tables;
+    SessionArena arena;
+    // Only bitstream has a CPU view. A RAW arena word-copy would fail or change the all-zero slots.
+    arena.owner = &peer;
+    arena.view = [](void *owner, const session::Buffer &slot) -> volatile uint8_t * {
+      return slot.type == BufBitstream ? static_cast<DirectPeer *>(owner)->arena.data() + slot.off : nullptr;
+    };
+    arena.arenaPages = arenaPages.data();
+    tx.backing = &arena;
+    tx.inputTables = &peer.tables;
+    tx.syncInputBank = [](DirectPeer &o) { return vsmmu::tlbSync(o.ops, o.plan.cb(), false); };
+    CHECK(!tx.startSession());
+    const auto format = tenBit ? kX420 : k420v;
+    session::DirectSurface view{4096u + g.rawBytes, {4096u, 4096u + g.uvOffset}, {g.stride, g.stride}};
+    CHECK(planRawInput(format, view, g).pages == g.rawBytes / 4096);
+    for (uint32_t other : {kBgra, k420f, kf420}) CHECK(planRawInput(other, view, g).refused);
+    ++view.stride[1];
+    CHECK(planRawInput(format, view, g).refused);
+    --view.stride[1];
+    --view.size;
+    CHECK(planRawInput(format, view, g).refused);
+
+    DirectPin first(g.rawBytes, 0xa00000000ull), second(g.rawBytes, 0xa10000000ull);
+    DirectInput *candidate = &first;
+    first.frames.back() |= 1;
+    CHECK(tx.submitStream(nullptr, g.rawBytes, 1, false, &candidate) == kCopyRawInput);
+    CHECK(candidate == &first && tables == pristine && peer.ops.writes.empty() && !peer.etbs && first.prepared);
+    first.frames.back() &= ~1ull;
+    peer.expected = &first;
+    CHECK(!tx.submitStream(nullptr, g.rawBytes, 1, false, &candidate) && !candidate && tx.r.etb == 1 && first.prepared);
+    peer.expected = &second;
+    candidate = &second;
+    CHECK(!tx.submitStream(nullptr, g.rawBytes, 2, false, &candidate) && !candidate && tx.r.etb == 2 && second.prepared);
+    CHECK(peer.rawPending.size() == 2 && peer.rawPending[0][1] == 0 && peer.rawPending[1][1] == 1);
+    RetiredInputs retired;
+    tx.takeRetiredInputs(retired);
+    CHECK(retired.release() && first.prepared && second.prepared);
+
+    // FBD can precede EBD and may not expose the corresponding sample to the client yet.
+    auto output = peer.bitstreamQueue.front();
+    peer.bitstreamQueue.erase(peer.bitstreamQueue.begin());
+    output[7] = output[8] = 1;
+    peer.reply({Peer::packet(Buffers, 1, PortBitstream, PayloadStructure, output)});
+    CHECK(!tx.pump() && tx.r.fbd == 1 && first.prepared);
+    uint8_t sample[8];
+    uint32_t size = 0;
+    uint64_t timestamp = 0;
+    CHECK(tx.takeStream(sample, sizeof sample, size, timestamp) == 1);
+
+    // EBD for slot 1 must never retire slot 0. A failed EBD restore quarantines the pin until CLOSE and a confirmed sync.
+    peer.ops.timeout = tenBit;
+    peer.reply({Peer::packet(Buffers, 1, PortRaw, PayloadStructure, peer.rawPending.back())});
+    peer.rawPending.pop_back();
+    CHECK(tx.pump() == (tenBit ? kErrSmmu : 0) && tx.r.ebd == 1 && second.prepared);
+    tx.takeRetiredInputs(retired);
+    CHECK(retired.release() && first.prepared && second.prepared == tenBit);
+    CHECK(vsmmu::walk(peer.tables, layout.find(BufRaw, 0)->iova()) == first.pages[0]);
+
+    peer.rawPending.clear(); // Simulate firmware acknowledging CLOSE without returning slot 0 individually.
+    CHECK(!tx.shutdown() && tx.r.closed && first.prepared);
+    if (tenBit) {
+      CHECK(tx.restoreDirectInputs() == kErrSmmu);
+      tx.takeRetiredInputs(retired);
+      CHECK(retired.release() && first.prepared && second.prepared);
+      peer.ops.timeout = false;
+    }
+    CHECK(!tx.restoreDirectInputs() && tables == pristine);
+    tx.takeRetiredInputs(retired);
+    CHECK(retired.release() && first.completes == 1 && second.completes == 1);
+    for (unsigned i = 0; i < peer.ops.writes.size(); ++i)
+      CHECK(peer.ops.writes[i] == kSmmu + peer.plan.cb() + (i % 2 ? vsmmu::kTlbSync : vsmmu::kTlbiAll));
+
+    // A failed install writes foreign leaves but sends no ETB, and cannot be retried through the copy path.
+    peer.ops.timeout = true;
+    EncodeSelfTest<DirectPeer> failed(peer, layout);
+    failed.g = g;
+    failed.set = tx.set;
+    failed.streaming = true;
+    failed.backing = &arena;
+    failed.inputTables = &peer.tables;
+    failed.syncInputBank = tx.syncInputBank;
+    CHECK(!failed.startSession());
+    DirectPin uncertain(g.rawBytes, 0xa20000000ull);
+    candidate = &uncertain;
+    CHECK(failed.submitStream(nullptr, g.rawBytes, 1, true, &candidate) == kErrSmmu && !candidate);
+    CHECK(!failed.r.etb && peer.etbs == 2 && uncertain.prepared && tables != pristine);
+    failed.takeRetiredInputs(retired);
+    CHECK(retired.release() && uncertain.prepared && failed.restoreDirectInputs() == kErrSmmu);
+    CHECK(!failed.shutdown() && failed.r.closed);
+    CHECK(failed.restoreDirectInputs() == kErrSmmu);
+    failed.takeRetiredInputs(retired);
+    CHECK(retired.release() && uncertain.prepared);
+    peer.ops.timeout = false;
+    CHECK(!failed.restoreDirectInputs() && tables == pristine);
+    failed.takeRetiredInputs(retired);
+    CHECK(retired.release() && uncertain.completes == 1);
+  }
+  std::puts("VT direct RAW model: 420v and x420 ETB/EBD, per-slot pin lifetime, bank sync failure and CLOSE restore");
+}
+
 static int writePattern(const char *file, uint32_t w, uint32_t h, unsigned n)
 {
   Geometry g;
@@ -961,6 +1144,7 @@ int main(int argc, char **argv)
   sessionTests();
   vtStreamingTests();
   bufferReplyTests();
+  directEncoderTests();
   if (failures) {
     std::printf("enc_host: %u FAILED\n", failures);
     return 1;

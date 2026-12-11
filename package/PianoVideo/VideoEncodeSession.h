@@ -9,6 +9,7 @@
 #pragma once
 #include <string.h>
 #include "VideoEncode.h"
+#include "VideoEncodeDirect.h"
 #include "VideoOps.h"
 #include "VideoIrq.h"
 #include "VideoHfi.h"
@@ -66,6 +67,50 @@ public:
   StreamOutput outputs[kBitstreams];
   // The arena behind this session's layout: the encoder session's own (SessionArena), or its owner's `dma.arena` (host peers).
   const SessionArena *backing = nullptr;
+  vsmmu::Tables *inputTables = nullptr;
+  bool (*syncInputBank)(Owner &) = nullptr;
+  struct RawInput {
+    DirectInput *source = nullptr;
+    uint64_t timestamp = 0;
+    bool restored = false;
+  } directRaw[kRaws];
+
+  bool rewriteRaw(const session::Buffer &slot, const uint64_t *pages, unsigned count, bool &written)
+  {
+    unsigned first = 0, leaves = 0;
+    const bool ok = session::retargetRaw(*inputTables, layout, slot, backing->arenaPages, pages, count, &first, &leaves);
+    written = leaves != 0;
+    if (written) o.hw.cleanToPoc(inputTables->cpu + first, uint64_t(leaves) * sizeof(uint64_t));
+    return ok;
+  }
+  bool restoreRaw(const session::Buffer &slot)
+  {
+    bool written;
+    return rewriteRaw(slot, nullptr, 0, written);
+  }
+  void takeRetiredInputs(RetiredInputs &retired)
+  {
+    for (unsigned i = 0; i < kRaws; ++i)
+      if (directRaw[i].restored) {
+        retired.input[i] = directRaw[i].source;
+        directRaw[i] = {};
+      }
+  }
+  int restoreDirectInputs()
+  {
+    bool changed = false, ok = true;
+    for (unsigned i = 0; i < kRaws; ++i) {
+      if (!directRaw[i].source || directRaw[i].restored) continue;
+      if (!r.closed || deviceError) return kErrSmmu;
+      auto *slot = layout.find(BufRaw, i);
+      if (!slot || !restoreRaw(*slot)) ok = false;
+      changed = true;
+    }
+    if (changed && (!ok || !syncInputBank(o))) return kErrSmmu;
+    for (auto &input : directRaw)
+      if (input.source) input.restored = true;
+    return 0;
+  }
   template <class T> static auto peerArena(const T &owner) -> decltype(owner.dma.arena) { return owner.dma.arena; }
   static volatile uint8_t *peerArena(...) { return nullptr; }
   template <class T> static auto peerMixed(const T &owner) -> decltype(owner.dma.mixedArena) { return owner.dma.mixedArena; }
@@ -174,6 +219,11 @@ public:
       b->queued = false;
       if (!streaming) frames[rawFrame[b->index]].ebdUs = now;
       ++r.ebd;
+      auto &input = directRaw[b->index];
+      if (input.source && !cleanup) {
+        input.restored = restoreRaw(*b) && syncInputBank(o);
+        if (!input.restored) fail(kErrSmmu, Buffers, p[2], p[4]);
+      }
       return;
     }
     if (b->type != BufBitstream) {
@@ -349,8 +399,9 @@ public:
   session::Buffer *freeRaw(unsigned first)
   {
     for (unsigned i = 0; i < kRaws; ++i) {
-      session::Buffer *b = layout.find(BufRaw, (first + i) % kRaws);
-      if (b && !b->queued) return b;
+      const unsigned index = (first + i) % kRaws;
+      session::Buffer *b = layout.find(BufRaw, index);
+      if (b && !b->queued && !directRaw[index].source) return b;
     }
     return nullptr;
   }
@@ -419,24 +470,40 @@ public:
     if (streaming) deadline = UINT64_MAX; // VT owns per-request and progress deadlines.
     return 0;
   }
-  int submitStream(const uint8_t *raw, uint32_t size, uint64_t timestamp, bool forceKeyFrame = false)
+  int submitStream(const uint8_t *raw, uint32_t size, uint64_t timestamp, bool forceKeyFrame = false,
+                   DirectInput **direct = nullptr)
   {
     if (r.error) return r.error;
-    if (!streaming || !outputStarted || drainSent || size != g.rawBytes || !raw) return kErrArgument;
+    if (!streaming || !outputStarted || drainSent || size != g.rawBytes || (!raw && (!direct || !*direct))) return kErrArgument;
     auto *slot = freeRaw(0);
     if (!slot) return 1;
-    volatile uint8_t *base = sessionCpu(*slot);
-    if (!base) return fail(kErrNoMemory);
-    // RAW slots are page aligned and NV12 capacity is a multiple of a word.
-    // Aligned stores also work on the extra-RAM write-combined mapping.
-    using Word = uint64_t __attribute__((may_alias));
-    for (uint32_t i = 0; i < size; i += sizeof(Word)) {
-      Word word;
-      memcpy(&word, raw + i, sizeof word);
-      *reinterpret_cast<volatile Word *>(base + i) = word;
+    if (direct) {
+      auto *source = *direct;
+      if (!inputTables || !syncInputBank || !backing || !source || !source->cpu || !source->release ||
+          !source->count || uint64_t(source->count) * 4096 != size)
+        return kCopyRawInput;
+      bool written;
+      const bool walk = rewriteRaw(*slot, source->pages, source->count, written);
+      if (!written) return kCopyRawInput;
+      // Even if the walk or TLB sync failed, a translation may name the new pages. Keep the source and
+      // arena wired until CLOSE and a confirmed restore. This slot must never take the copy fallback.
+      directRaw[slot->index] = {source, timestamp, false};
+      *direct = nullptr;
+      if (!walk || !syncInputBank(o)) return fail(kErrSmmu, Buffers);
+      o.hw.cleanToPoc(source->cpu, size);
+    } else {
+      volatile uint8_t *base = sessionCpu(*slot);
+      if (!base) return fail(kErrNoMemory);
+      // RAW slots are page aligned. Aligned stores also work on the extra-RAM write-combined mapping.
+      using Word = uint64_t __attribute__((may_alias));
+      for (uint32_t i = 0; i < size; i += sizeof(Word)) {
+        Word word;
+        memcpy(&word, raw + i, sizeof word);
+        *reinterpret_cast<volatile Word *>(base + i) = word;
+      }
+      if (sessionMixedArena()) o.hw.cleanToPoc(const_cast<const uint8_t *>(base), size);
+      else o.hw.barrier();
     }
-    if (sessionMixedArena()) o.hw.cleanToPoc(const_cast<const uint8_t *>(base), size);
-    else o.hw.barrier();
     // Arm the request only after claiming a RAW slot. Backpressure must not
     // change firmware state or apply this request to another frame.
     const uint32_t sync = SyncWithoutHeader;
@@ -453,6 +520,9 @@ public:
       if (outputs[i].size && (index == kBitstreams || outputs[i].order < outputs[index].order)) index = i;
     if (index == kBitstreams) return 1;
     const auto ready = outputs[index];
+    // A BITSTREAM return can precede its RAW return. Keep the source owned through EBD before the client sees its sample.
+    for (const auto &input : directRaw)
+      if (input.source && input.timestamp == ready.timestamp) return 1;
     auto *slot = layout.find(BufBitstream, index);
     if (!slot || slot->queued || !out || ready.size > cap ||
         ready.offset > slot->size || ready.size > slot->size - ready.offset) return fail(kErrHfi, Buffers);
