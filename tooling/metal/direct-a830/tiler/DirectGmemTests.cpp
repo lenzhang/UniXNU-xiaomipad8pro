@@ -501,6 +501,26 @@ void packets()
     const auto execution = decode(clear_only.words, clear_only.layout, {});
     check(execution.tiles.size() == 1 && execution.tiles[0].before_draw.size() == 1 &&
           execution.tiles[0].before_draw[0].clear == 0xa1b2c3d4, "clear value reaches the native payload");
+
+    for (const auto grid : {std::array{32u, 32u}, std::array{31u, 17u}}) {
+        Pass large{.width = 96 * grid[0], .height = 32 * grid[1], .binning = Binning::Enabled,
+                   .max_tile_width = 96, .max_tile_height = 32};
+        const auto binned = build(large, bindings);
+        check(binned.error == BuildError::None && binned.layout.hw_binning, "large VSC grid can be emitted");
+        const auto decoded = decode(binned.words, binned.layout, bindings);
+        check(decoded.bin_selects == grid[0] * grid[1], "select every tile including edge pipes");
+        if (grid[0] * grid[1] == 1024) {
+            std::span<const uint32_t> words(binned.words);
+            bool top_bit_used = false;
+            while (!words.empty()) {
+                Packet packet;
+                check(read_packet(words, packet), "read maximum grid packet");
+                if (!packet.register_write && packet.id == CP_SET_BIN_DATA5_OFFSET)
+                    top_bit_used |= packet.payload[1] == 0x80000000;
+            }
+            check(top_bit_used, "absolute mask supports bin slot 31");
+        }
+    }
 }
 
 void simulation()
@@ -593,6 +613,13 @@ void invalid()
     invalid_bindings = bindings;
     invalid_bindings.binning_ib = {};
     check(build(initial, invalid_bindings).error == BuildError::InvalidIb, "matched binning and render IBs");
+
+    Pass too_many_words{.width = 192 * 32, .height = 64 * 32, .layers = 68,
+                        .binning = Binning::Disabled, .max_tile_width = 192, .max_tile_height = 64};
+    too_many_words.stencil = Attachment{.format = Format::Stencil8, .load = LoadAction::Clear};
+    const auto oversized = build(too_many_words, {});
+    check(oversized.error == BuildError::CommandTooLarge && oversized.words.empty(),
+          "an oversized IB cannot return a partial command stream");
 }
 
 void mutations()
