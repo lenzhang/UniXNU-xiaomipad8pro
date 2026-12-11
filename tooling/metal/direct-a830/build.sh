@@ -19,27 +19,32 @@ esac
 revision=cecc0e96d7193c72356a31abb0cc589e4fc0415e
 repo=${DIRECT_A830_MESA_GIT:-"$out/mesa.git"}
 mkdir -p "$out"
-if [ ! -f "$out/source-revision" ] ||
-   [ "$(cat "$out/source-revision")" != "$revision" ]; then
+ensure_mesa_commit() {
   if [ -z "${DIRECT_A830_MESA_GIT:-}" ]; then
     if [ ! -d "$repo" ]; then git init --bare "$repo"; fi
     if ! git --git-dir="$repo" cat-file -e "$revision^{commit}"; then
       git --git-dir="$repo" fetch --depth=1 https://github.com/Droid-VM/mesa.git "$revision"
     fi
   fi
+}
+
+mesa="$out/mesa"
+if [ ! -f "$mesa/meson.build" ] ||
+   [ "$(cat "$out/source-revision" 2>/dev/null || true)" != "$revision" ]; then
+  ensure_mesa_commit
   stage=$(mktemp -d "$out/mesa.XXXXXXXX")
   git --git-dir="$repo" archive "$revision" | tar -x -C "$stage"
-  if [ -d "$out/mesa" ]; then rm -rf "$out/mesa"; fi
-  mv "$stage" "$out/mesa"
+  if [ -d "$mesa" ]; then rm -rf "$mesa"; fi
+  mv "$stage" "$mesa"
+  rm -f "$out/patch-id"
   echo "$revision" > "$out/source-revision"
 fi
-mesa="$out/mesa"
+
 patch_id=$(shasum -a 256 "$here/mesa-build.patch" | cut -d ' ' -f1)
 if [ "$(cat "$out/patch-id" 2>/dev/null || true)" != "$patch_id" ]; then
-  # Restore just the Meson files changed by the previous patch.
-  if [ -e "$out/patch-id" ]; then
-    git --git-dir="$repo" archive "$revision" meson.build meson.options src/meson.build | tar -x -C "$mesa"
-  fi
+  # Restore the exact inputs before retrying a partial or changed patch.
+  ensure_mesa_commit
+  git --git-dir="$repo" archive "$revision" meson.build meson.options src/meson.build | tar -x -C "$mesa"
   patch -s -f -F 0 -d "$mesa" -p1 < "$here/mesa-build.patch"
   echo "$patch_id" > "$out/patch-id"
 fi
@@ -66,7 +71,8 @@ if [ ! -x "$out/venv/bin/meson" ]; then
 fi
 export PATH="$out/venv/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$PATH"
 export PYTHONHASHSEED=0
-unset IR3_SHADER_DEBUG IR3_SHADER_OVERRIDE_PATH NIR_DEBUG MESA_SPIRV_DUMP_PATH MESA_SPIRV_READ_PATH
+unset IR3_SHADER_DEBUG IR3_SHADER_OVERRIDE_PATH NIR_DEBUG
+unset MESA_SPIRV_DUMP_PATH MESA_SPIRV_READ_PATH MESA_SPIRV_FAIL_DUMP_PATH
 if [ "${1:-}" = --test ]; then
   command -v glslangValidator >/dev/null ||
     { echo 'glslangValidator is required for the shader fixtures' >&2; exit 1; }

@@ -41,7 +41,7 @@ public:
         mach_vm_address_t mapped = 0;
         mach_vm_size_t length = bytes;
         uint32_t options = kIOMapAnywhere |
-            (coherent ? kIOMapCopybackCache : kIOMapInhibitCache);
+            (coherent ? kIOMapCopybackCache : kIOMapWriteCombineCache);
         IOReturn status = IOConnectMapMemory64(connection_, token, mach_task_self(),
                                                &mapped, &length, options);
         if (status == kIOReturnSuccess) {
