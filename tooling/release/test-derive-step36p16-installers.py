@@ -15,6 +15,7 @@ BIND = GENERATOR['bind_stage_pins']
 REQUIRE_LIVE_STAGE = GENERATOR['require_live_stage']
 LIVE_SUM = 'ddffb0e189ffc3f18673cb22081b3db2e5f52d6a161bc0d61155d0898b32551b'
 STEP18_SUM = 'b9c4b09f4833fe8b43d58cfaa73b3d38f303dc3c63e6891b29e33cd85b1cec74'
+STEP19_SUM = '226ff3cd101bd33e4a38305630fe7575c95eaa61677870371b727c321c66d40d'
 OLD_TEMPLATE_LIVE = 'a' * 64
 NEW_STAGE = b'new stage fixture\n'
 EXPECTED = hashlib.sha256(NEW_STAGE).hexdigest()
@@ -119,20 +120,22 @@ remote_command() {{
         self.assertIn(f'LIVE_SUMS={EXPECTED}\n', wrapper)
         self.assertIn(f'EXPECTED_STAGE_SUM={"c" * 64}\n', wrapper)
 
-    def test_step19_live_predecessors(self):
+    def check_live_predecessors(self, alternate_step, checksum, pruned_stage):
         for pad in ('pad1', 'pad2'):
-            script = REQUIRE_LIVE_STAGE(BIND(wrapper_fixture(pad), LIVE_SUM, EXPECTED, STEP18_SUM),
-                                        pad, 15, accept_step18=True)
+            script = REQUIRE_LIVE_STAGE(BIND(wrapper_fixture(pad), LIVE_SUM, EXPECTED, (alternate_step, checksum)),
+                                        pad, 15, alternate_step)
+            self.assertIn(f'LIVE_SUMS_{alternate_step}={checksum}\n', script)
+            self.assertIn(f'Boot Step 3.6.15 or Step 3.6.{alternate_step} first', script)
             cases = (
                 (LIVE_SUM, NEW_STAGE, False, 0, True, True),
-                (STEP18_SUM, NEW_STAGE, False, 0, True, True),
-                ('b' * 64, NEW_STAGE, False, 1, False, True),
+                (checksum, NEW_STAGE, False, 0, True, True),
+                (pruned_stage, NEW_STAGE, False, 1, False, True),
                 (EXPECTED, NEW_STAGE, False, 1, False, True),
                 ('', NEW_STAGE, False, 1, False, True),
-                (f'{LIVE_SUM}\n{STEP18_SUM}', NEW_STAGE, False, 1, False, True),
+                (f'{LIVE_SUM}\n{checksum}', NEW_STAGE, False, 1, False, True),
                 (LIVE_SUM, NEW_STAGE, True, 1, False, False),
-                (STEP18_SUM, NEW_STAGE, True, 1, False, False),
-                (STEP18_SUM, b'stale stage\n', False, 2, True, True),
+                (checksum, NEW_STAGE, True, 1, False, False),
+                (checksum, b'stale stage\n', False, 2, True, True),
             )
             for live, installed, abl, rc, applied, readback in cases:
                 with self.subTest(pad=pad, live=live, abl=abl, installed=installed):
@@ -140,6 +143,12 @@ remote_command() {{
                     self.assertEqual(result.returncode, rc, result.stderr)
                     self.assertEqual(called, applied)
                     self.assertEqual(read, readback)
+
+    def test_step19_live_predecessors(self):
+        self.check_live_predecessors(18, STEP18_SUM, STEP19_SUM)
+
+    def test_step20_live_predecessors(self):
+        self.check_live_predecessors(19, STEP19_SUM, STEP18_SUM)
 
 
 if __name__ == '__main__':

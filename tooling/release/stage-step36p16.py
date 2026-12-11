@@ -16,6 +16,7 @@ import stage
 MERGE_91 = '644588670adc9442075a9bccb96f293c93631a33'
 MERGE_101 = 'eeaf02f3946230b244ebed021d99953abd336f86'
 MERGE_103 = '6c220853a9876dd2368625b7fb5406f579c507dc'
+MERGE_114 = '361f1e291e917c65af2d6996384434b4dd7816b0'
 BUNDLE = 'NativeAdrenoMetal.bundle'
 GPU_UNIT = 'gpu-nativeadrenometal'
 MACHOS = ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib', 'libvulkan_freedreno.dylib')
@@ -26,6 +27,10 @@ EXPECTED = {
     'Contents/Resources/gpu_bvh.metallib': 'b7da88aae0b20968aec6da9a99e02b12d0f307c7b18a68e4d2eb1b9aeab3da97',
 }
 EXPECTED_BENCH = ('piano-direct-metal-compute', 'piano-metal-baseline', 'libpiano_a830_direct.dylib')
+UNIFIED_EXECUTABLES = {
+    'hybrid': '8443f389a4f1a27d450d75a37e471ab71a4362609aa8821cecb4f699351bc732',
+    'pure-direct': 'e3fb989082643f7ac56565cfeb0e8231e5c51b83feabfa70881b337dede1a5af',
+}
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 
@@ -87,11 +92,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('predecessor', 'bundle_stage', 'bench_stage', 'out'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 18, 19), default=16)
+    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20), default=16)
     parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
+    parser.add_argument('--step19', type=Path, help='verified Step 3.6.19 predecessor kit for Step 3.6.20')
     args = parser.parse_args()
-    if (args.step == 19) != (args.step18 is not None):
-        parser.error('--step18 is required for Step 3.6.19')
+    for step, predecessor in ((19, args.step18), (20, args.step19)):
+        if (args.step == step) != (predecessor is not None):
+            parser.error(f'--step{step - 1} is required only for Step 3.6.{step}')
     release = f's36p{args.step}'
     out = args.out.resolve()
     prior = args.predecessor / 'ul-s36p15/live'
@@ -103,10 +110,14 @@ def main():
 
     subprocess.run(['/usr/bin/shasum', '-a', '256', '-c', 'SHA256SUMS'],
                    cwd=args.bundle_stage, check=True)
-    source = args.bundle_stage / ('hybrid' if args.step == 19 else '') / BUNDLE
+    source = args.bundle_stage / ('hybrid' if args.step >= 19 else '') / BUNDLE
     if args.step == 16:
         for name, wanted in EXPECTED.items():
             assert digest(source / name) == wanted, name
+    if args.step == 20:
+        for variant, wanted in UNIFIED_EXECUTABLES.items():
+            path = args.bundle_stage / variant / BUNDLE / 'Contents/MacOS/NativeAdrenoMetal'
+            assert digest(path) == wanted, path
     bundle = out / 'metal' / BUNDLE
     shutil.copytree(source, bundle, dirs_exist_ok=True)
     verify(bundle, '--deep')
@@ -121,7 +132,8 @@ def main():
     gpu_rows.append((file_row(GPU_UNIT, f'{base}/{seal}', seal, seal_data), seal_data))
     subprocess.run([sys.executable, REPO / 'tooling/metal/check-bundle-paths.py',
                     bundle, '--checkout', REPO], check=True)
-    macho = {name: identity(bundle / 'Contents/MacOS' / name) for name in MACHOS}
+    macho_names = (*MACHOS, 'nam-gl-compiler') if args.step == 20 else MACHOS
+    macho = {name: identity(bundle / 'Contents/MacOS' / name) for name in macho_names}
     assert all(entry['architectures'] == ['arm64e'] for entry in macho.values())
     linkage = subprocess.check_output(['/usr/bin/otool', '-L', bundle / 'Contents/MacOS/NativeAdrenoMetal'],
                                       text=True)
@@ -131,7 +143,7 @@ def main():
     bundles = [(bundle, [row for row, _ in gpu_rows if row['dest'].startswith(base + '/')])]
     pure_rows = []
     pure_provenance = {}
-    if args.step == 19:
+    if args.step >= 19:
         pure = out / 'metal/pure-direct' / BUNDLE
         shutil.copytree(args.bundle_stage / 'pure-direct' / BUNDLE, pure, dirs_exist_ok=True)
         verify(pure, '--deep')
@@ -203,15 +215,17 @@ def main():
     prior_cache = (prior / 'kernel.macho.trustcache').read_bytes()
     assert prior_cache == (args.predecessor / 'K-s36p15.macho.trustcache').read_bytes()
     trust_base = 'Step 3.6.15'
-    if args.step18:
-        trust_base = 'Step 3.6.18'
-        live18 = args.step18 / 'ul-s36p18/live'
-        root18 = args.step18 / 'K-s36p18.macho.trustcache'
-        info18 = json.loads((live18 / 'live.json').read_text())
-        assert digest(root18) == digest(live18 / 'kernel.macho.trustcache') == info18['trust']['sha256']
-        cache18 = root18.read_bytes()
-        assert stage.common.trust_hashes(prior_cache) <= stage.common.trust_hashes(cache18)
-        prior_cache = cache18
+    trust_predecessor = args.step18 or args.step19
+    if trust_predecessor:
+        trust_step = args.step - 1
+        trust_base = f'Step 3.6.{trust_step}'
+        trust_live = trust_predecessor / f'ul-s36p{trust_step}/live'
+        trust_file = trust_predecessor / f'K-s36p{trust_step}.macho.trustcache'
+        trust_record = json.loads((trust_live / 'live.json').read_text())
+        assert digest(trust_file) == digest(trust_live / 'kernel.macho.trustcache') == trust_record['trust']['sha256']
+        cache = trust_file.read_bytes()
+        assert stage.common.trust_hashes(prior_cache) <= stage.common.trust_hashes(cache)
+        prior_cache = cache
     prior_hashes = stage.common.trust_hashes(prior_cache)
     overlay = set().union(*(hashes(name, data) for name, data in installed_files.items()))
     wanted = overlay | {entry['cdhash'] for entry in fastrpc.values()}
@@ -232,10 +246,10 @@ def main():
                       **({'slice_cdhashes': stage.fat_cdhashes(row['dest'], data)}
                          if data[:4] in stage.FAT_MAGICS else {})})
     patches = sorted((REPO / 'tooling/metal/turnip-a830/mesa').glob('*.patch'))
-    provenance = {'merge': {16: MERGE_91, 18: MERGE_101, 19: MERGE_103}[args.step],
+    provenance = {'merge': {16: MERGE_91, 18: MERGE_101, 19: MERGE_103, 20: MERGE_114}[args.step],
                   'bundle_files': {name: digest(path) for name, path in bundle_files.items()},
                   'mach_o': macho, 'turnip': {'patches': {path.name: digest(path) for path in patches}}}
-    if args.step == 19:
+    if args.step >= 19:
         metal = REPO / 'tooling/metal'
         air_patches = (
             metal / 'translator-rebase/fork/0010-translator-Ignore-undeclared-function-constant-values.patch',
@@ -244,7 +258,7 @@ def main():
         provenance.update(pure_direct=pure_provenance,
                           link_bridge_sha256=digest(args.bundle_stage / 'bridge-direct.a'),
                           air_patches={path.name: digest(path) for path in air_patches})
-    if args.step in (16, 19):
+    if args.step in (16, 19, 20):
         dump(out / 'metal-provenance.json', provenance)
     dump(live / 'live.json', {**old_record, 'files': files, 'archive_sha256': stage.sha(archive),
                              'metal': provenance, 'direct_a830': standalone, 'vtenc_probe': vtenc,

@@ -20,21 +20,22 @@ def rename(text, previous, step):
     return text.replace(f'3.6.{previous}', f'3.6.{step}').replace(f's36p{previous}', f's36p{step}')
 
 
-def bind_stage_pins(wrapper, live_sum, expected_sum, other_live_sum=None):
+def bind_stage_pins(wrapper, live_sum, expected_sum, alternate_stage=None):
     wrapper = replace_once(wrapper, r'\[\[ \$LIVE_SUM == (?:[0-9a-f]{64}|"\$LIVE_SUMS") \]\]',
                            '[[ $LIVE_SUM == "$LIVE_SUMS" ]]')
     wrapper = replace_once(wrapper, r'^EXPECTED_STAGE_SUM=[0-9a-f]{64}$',
                            f'EXPECTED_STAGE_SUM={expected_sum}')
     live_pins = f'LIVE_SUMS={live_sum}'
-    if other_live_sum:
-        live_pins += f'\nLIVE_SUMS_18={other_live_sum}'
+    if alternate_stage:
+        step, checksum = alternate_stage
+        live_pins += f'\nLIVE_SUMS_{step}={checksum}'
     if re.search(r'^LIVE_SUMS=', wrapper, flags=re.MULTILINE):
         return replace_once(wrapper, r'^LIVE_SUMS=[0-9a-f]{64}$', live_pins)
     return replace_once(wrapper, r'^set -euo pipefail$',
                         f'set -euo pipefail\n{live_pins}')
 
 
-def require_live_stage(wrapper, pad, previous, accept_step18=False):
+def require_live_stage(wrapper, pad, previous, alternate_step=None):
     abl = re.search(r'^in_abl\(\) .*$', wrapper, re.MULTILINE)[0]
     wrapper = replace_once(wrapper, re.escape(abl) + r'\n', '')
     if pad == 'pad2':
@@ -46,9 +47,9 @@ def require_live_stage(wrapper, pad, previous, accept_step18=False):
         wrapper = replace_once(wrapper, r'^else\n    echo "pre-install pad2: already parked[^\n]*\n', '')
     match = '[[ $LIVE_SUM == "$LIVE_SUMS" ]]'
     stage = f'Step 3.6.{previous}'
-    if accept_step18:
-        match = '[[ $LIVE_SUM == "$LIVE_SUMS" || $LIVE_SUM == "$LIVE_SUMS_18" ]]'
-        stage += ' or Step 3.6.18'
+    if alternate_step:
+        match = f'[[ $LIVE_SUM == "$LIVE_SUMS" || $LIVE_SUM == "$LIVE_SUMS_{alternate_step}" ]]'
+        stage += f' or Step 3.6.{alternate_step}'
     return replace_once(wrapper, r'^ *LIVE_UUID=.*\n *LIVE_SUM=.*\n *echo "pre-install .*\n'
                         r' *\[\[ \$LIVE_SUM == "\$LIVE_SUMS" \]\] \|\| \{\n'
                         r' *echo "STOP: unexpected pre-install .*\n *exit 1\n *\}',
@@ -68,26 +69,28 @@ echo "pre-install {pad}: stage_sums=$LIVE_SUM"
 }}''')
 
 
-def bind_step19_recovery(body, pins):
+def bind_recovery(body, pins, alternate_step):
+    image = f'LEDGER_IMG_{alternate_step}'
+    checksum = f'LEDGER_SHA_{alternate_step}'
     for pad, entry in pins['pads'].items():
-        live = entry['live_esps']['18']
+        live = entry['live_esps'][str(alternate_step)]
         pair = rf'(^  {pad}\).*?^        LEDGER_IMG=[^\n]+)'
         body, count = re.subn(pair,
-                             rf'\1\n        LEDGER_IMG_18={live["image"]}; LEDGER_SHA_18={live["sha256"]}',
+                             rf'\1\n        {image}={live["image"]}; {checksum}={live["sha256"]}',
                              body, flags=re.MULTILINE | re.DOTALL)
         assert count == 1
     body = replace_once(body, r'^    \[\[ \$got == "\$LEDGER_IMG \$LEDGER_SHA" \]\][^\n]+',
-                        '''    if [[ $got == "$LEDGER_IMG $LEDGER_SHA" || $got == "$LEDGER_IMG_18 $LEDGER_SHA_18" ]]; then
+                        f'''    if [[ $got == "$LEDGER_IMG $LEDGER_SHA" || $got == "${image} ${checksum}" ]]; then
       item OK "ledger names a supported installed ESP" "$got"
     else
       item BAD "ledger names a supported installed ESP" "installed.json says '$got'"
     fi''')
     body = replace_once(body, r'^  file_is "rollback ESP record"[^\n]+',
                         '  file_is "rollback ESP record" "$P/$ROLL_ESP.json"\n'
-                        '  file_is "Step 3.6.18 predecessor ESP" "$P/$LEDGER_IMG_18" "$LEDGER_SHA_18"\n'
-                        '  file_is "Step 3.6.18 predecessor ESP record" "$P/${LEDGER_IMG_18%.img}.json"')
+                        f'  file_is "Step 3.6.{alternate_step} predecessor ESP" "$P/${image}" "${checksum}"\n'
+                        f'  file_is "Step 3.6.{alternate_step} predecessor ESP record" "$P/${{{image}%.img}}.json"')
     body = replace_once(body, r'"\$ROLL_ESP\.json" "\$ROLL_BOOT"\)',
-                        '"$ROLL_ESP.json" "$ROLL_BOOT" "$LEDGER_IMG_18" "${LEDGER_IMG_18%.img}.json")')
+                        f'"$ROLL_ESP.json" "$ROLL_BOOT" "${image}" "${{{image}%.img}}.json")')
     body = replace_once(body, r'"\$\{MS\[@\]\}" rollback esp-final',
                         '"${MS[@]}" --rollback-esp "$ROLL_ESP.img" "$LEDGER_SHA" rollback esp-final')
     return body
@@ -125,14 +128,16 @@ def main():
         body = body.replace(prior[lane]['sha256'], pins[lane]['sha256'])
     live_sum = pins['predecessor_stage_sums_sha256']
     assert live_sum == prior['stage_sums_sha256']
-    other_live_sum = None
-    if step == 19:
+    alternate_step = step - 1 if step in (19, 20) else None
+    alternate_stage = None
+    if alternate_step:
         assert previous == 15 and live_sum == pins['live_predecessors']['15']
-        other_live_sum = pins['live_predecessors']['18']
+        other_live_sum = pins['live_predecessors'][str(alternate_step)]
         assert other_live_sum != live_sum and other_live_sum != pins['stage_sums_sha256']
+        alternate_stage = (alternate_step, other_live_sum)
     live_pins = f'LIVE_SUMS={live_sum}'
-    if other_live_sum:
-        live_pins += f'; LIVE_SUMS_18={other_live_sum}'
+    if alternate_stage:
+        live_pins += f'; LIVE_SUMS_{alternate_step}={other_live_sum}'
     body, count = re.subn(r'LIVE_SUMS=[0-9a-f]{64}[^\n]*',
                          live_pins, body)
     assert count == len(pins['pads'])
@@ -165,9 +170,9 @@ def main():
         for old, new in substitutions:
             assert old in body, old
             body = body.replace(old, new)
-    if step == 19:
-        body = bind_step19_recovery(body, pins)
-        body = body.replace('${LIVE_SUMS:0:16}', '${LIVE_SUMS:0:16} or ${LIVE_SUMS_18:0:16}')
+    if alternate_step:
+        body = bind_recovery(body, pins, alternate_step)
+        body = body.replace('${LIVE_SUMS:0:16}', '${LIVE_SUMS:0:16}' + f' or ${{LIVE_SUMS_{alternate_step}:0:16}}')
     shell_write(kit / f'install-{release}.sh', body)
 
     wrapper_dir = out / 'scripts'
@@ -177,7 +182,7 @@ def main():
         shell_write(kit / f'chain-{release}-{pad}.sh', chain)
         wrapper = rename((args.old_wrappers / f'run-{pad}-{old_release}-install.sh').read_text(), previous, step)
         wrapper = replace_once(wrapper, r'^O3=.*$', f'O3={shlex.quote(str(out))}')
-        wrapper = bind_stage_pins(wrapper, live_sum, pins['stage_sums_sha256'], other_live_sum)
+        wrapper = bind_stage_pins(wrapper, live_sum, pins['stage_sums_sha256'], alternate_stage)
         wrapper = wrapper.replace(prior['kernel']['uuid'], pins['kernel']['uuid'])
         # Remove a previously generated argument/host-only preamble, if any.
         wrapper = re.sub(r'^case "\$\{1:---run\}:\$#" in\n.*?^\[\[ \$\{PIANO_TEST_NO_REAL_DEVICE:-0\}[^\n]+\n',
@@ -189,7 +194,7 @@ case "${{1:---run}}:$#" in
     *) printf 'Usage: %s [--check | --run]\\n' "$0" >&2; exit 64 ;;
 esac
 [[ ${{PIANO_TEST_NO_REAL_DEVICE:-0}} != 1 ]] || {{ echo 'Host-only mode is active.' >&2; exit 1; }}''')
-        wrapper = require_live_stage(wrapper, pad, previous, accept_step18=step == 19)
+        wrapper = require_live_stage(wrapper, pad, previous, alternate_step)
         shell_write(wrapper_dir / f'run-{pad}-{release}-install.sh', wrapper)
 
 

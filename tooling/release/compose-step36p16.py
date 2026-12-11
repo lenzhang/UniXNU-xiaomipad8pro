@@ -29,6 +29,7 @@ PADS = {
 PREDECESSOR_STAGE_SUMS = {
     '15': 'ddffb0e189ffc3f18673cb22081b3db2e5f52d6a161bc0d61155d0898b32551b',
     '18': 'b9c4b09f4833fe8b43d58cfaa73b3d38f303dc3c63e6891b29e33cd85b1cec74',
+    '19': '226ff3cd101bd33e4a38305630fe7575c95eaa61677870371b727c321c66d40d',
 }
 
 
@@ -109,36 +110,45 @@ def rebuilt_kernel_pins(out, release):
     return pins
 
 
-def copy_audited_kernels(source, out, release):
+def copy_audited_kernels(source, out, release, audited_step):
     provenance = read(source / 'kc-provenance.json')
-    assert provenance['release'] == 'Step 3.6.17'
+    assert provenance['release'] == f'Step 3.6.{audited_step}'
+    audited_release = f's36p{audited_step}'
     for lane, kernel_suffix in (('beta1', ''), ('26c60', '-26c60')):
         record = provenance['lanes'][lane]
         audit = record['audit']
         assert audit['result'] == 'PASS'
         for entry, filename in (
-            (record['standalone_kernel'], f'K-s36p17{kernel_suffix}.macho'),
-            (record['kc'], f'KC-s36p17-{lane}.bin'),
-            (audit['fileset_report'], f'KC-s36p17-{lane}-audit.json'),
+            (record['standalone_kernel'], f'K-{audited_release}{kernel_suffix}.macho'),
+            (record['kc'], f'KC-{audited_release}-{lane}.bin'),
+            (audit['fileset_report'], f'KC-{audited_release}-{lane}-audit.json'),
         ):
             original = source / filename
             assert entry['path'] == filename and digest(original) == entry['sha256'], original
-            clone(original, out / filename.replace('s36p17', release))
+            clone(original, out / filename.replace(audited_release, release))
     clone(source / 'kc-provenance.json', out / 'kc-provenance.json')
+
+
+def check_fat(image):
+    check = subprocess.run(['/sbin/fsck_msdos', '-n', image], capture_output=True, text=True, check=True)
+    assert 'MODIFIED' not in check.stdout + check.stderr
+    return check.stdout.splitlines()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('predecessor', 'out', 'ledger_root', 'avbtool', 'android_boot'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 17, 18, 19), default=16)
-    parser.add_argument('--audited-kc-dir', type=Path, help='audited Step 3.6.17 KC inputs')
+    parser.add_argument('--step', type=int, choices=(16, 17, 18, 19, 20), default=16)
+    parser.add_argument('--audited-kc-dir', type=Path, help='audited Step 3.6.17 or Step 3.6.20 KC inputs')
     parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
+    parser.add_argument('--step19', type=Path, help='verified Step 3.6.19 predecessor kit for Step 3.6.20')
     args = parser.parse_args()
     if (args.step >= 18) != (args.audited_kc_dir is not None):
-        parser.error('--audited-kc-dir is required for Steps 3.6.18 and 3.6.19')
-    if (args.step == 19) != (args.step18 is not None):
-        parser.error('--step18 is required for Step 3.6.19')
+        parser.error('--audited-kc-dir is required only for Steps 3.6.18 through 3.6.20')
+    for step, predecessor in ((19, args.step18), (20, args.step19)):
+        if (args.step == step) != (predecessor is not None):
+            parser.error(f'--step{step - 1} is required only for Step 3.6.{step}')
     assert digest(args.avbtool) == 'e5a664a38db623da00f080219bc0ee60a640a9dc4a872803616fae4938ac749b'
     out = args.out.resolve()
     prior = args.predecessor.resolve()
@@ -154,14 +164,19 @@ def main():
     assert digest(live / 'userland-update.tar') == status['archive_sha256']
     assert digest(prior_live / 'userland-update.tar') == pins['archive_sha256']
     assert digest(prior_live / 'staging/SHA256SUMS') == pins['stage_sums_sha256']
-    if args.step18:
-        step18 = args.step18.resolve()
-        kit18 = step18 / 'inst-s36p18'
-        pins18 = read(kit18 / 'pins.json')
-        assert pins['stage_sums_sha256'] == PREDECESSOR_STAGE_SUMS['15']
-        assert (digest(step18 / 'ul-s36p18/live/staging/SHA256SUMS') ==
-                pins18['stage_sums_sha256'] == PREDECESSOR_STAGE_SUMS['18'])
-        pins['live_predecessors'] = PREDECESSOR_STAGE_SUMS
+    alternate = args.step18 or args.step19
+    if alternate:
+        alternate = alternate.resolve()
+        alternate_step = str(args.step - 1)
+        alternate_release = f's36p{alternate_step}'
+        alternate_kit = alternate / f'inst-{alternate_release}'
+        alternate_pins = read(alternate_kit / 'pins.json')
+        pins['live_predecessors'] = {step: PREDECESSOR_STAGE_SUMS[step] for step in ('15', alternate_step)}
+        assert pins['stage_sums_sha256'] == pins['live_predecessors']['15']
+        assert (digest(alternate / f'ul-{alternate_release}/live/staging/SHA256SUMS') ==
+                alternate_pins['stage_sums_sha256'] == pins['live_predecessors'][alternate_step])
+        if args.step == 20:
+            assert status['installed_trust_sha256'] == alternate_pins['trust_sha256']
 
     release_helpers = types.ModuleType('release')
     release_helpers.sha = sha
@@ -169,7 +184,7 @@ def main():
     replace = runpy.run_path(str(REPO / 'tooling/w49-ultimate-r5u9d/esp_payloads.py'))['replace_esp_payloads']
     del sys.modules['release']
     if args.audited_kc_dir:
-        copy_audited_kernels(args.audited_kc_dir, out, release)
+        copy_audited_kernels(args.audited_kc_dir, out, release, 20 if args.step == 20 else 17)
     new_kernels = rebuilt_kernel_pins(out, release) if args.step >= 17 else {}
     old_tag = pins['tag']
     tag = f"k{new_kernels['kc_sha256'][:8]}" if new_kernels else old_tag
@@ -191,17 +206,17 @@ def main():
         old_selector = old_persist / f'boot-piano-selector-s36p15-v12-{pad}-signed.img'
         selector = boot_dir / f'boot-piano-selector-{release}-v12-{pad}-signed.img'
         old_meta = read(old_esp.with_suffix('.json'))
-        if args.step18:
+        if alternate:
             old_pins['live_esps'] = {'15': {'image': old_esp.name, 'sha256': old_pins['new']}}
-            esp18 = kit18 / 'persist' / pad / f"esp-s36p18-{pad}-{pins18['tag']}.img"
-            meta18 = read(esp18.with_suffix('.json'))
-            p18 = pins18['pads'][pad]
-            assert meta18['sha256'] == p18['new'] == digest(esp18)
-            assert meta18['seed'] == old_meta['seed']
-            assert p18['signed_boot']['sha256'] == old_pins['signed_boot']['sha256']
-            assert (p18['rollback']['image'], p18['rollback']['sha256']) == (old_esp.name, old_pins['new'])
-            old_pins['live_esps']['18'] = {'image': esp18.name, 'sha256': p18['new']}
-        admissible = old_pins['live_esps'].values() if args.step18 else (
+            alternate_esp = alternate_kit / 'persist' / pad / f"esp-{alternate_release}-{pad}-{alternate_pins['tag']}.img"
+            alternate_meta = read(alternate_esp.with_suffix('.json'))
+            alternate_pad = alternate_pins['pads'][pad]
+            assert alternate_meta['sha256'] == alternate_pad['new'] == digest(alternate_esp)
+            assert alternate_meta['seed'] == old_meta['seed']
+            assert alternate_pad['signed_boot']['sha256'] == old_pins['signed_boot']['sha256']
+            assert (alternate_pad['rollback']['image'], alternate_pad['rollback']['sha256']) == (old_esp.name, old_pins['new'])
+            old_pins['live_esps'][alternate_step] = {'image': alternate_esp.name, 'sha256': alternate_pad['new']}
+        admissible = old_pins['live_esps'].values() if alternate else (
             {'image': old_esp.name, 'sha256': old_pins['new']},)
         ledger = read(args.ledger_root / serial / 'installed.json')
         assert any((ledger['image'], ledger['sha256']) == (entry['image'], entry['sha256'])
@@ -227,9 +242,8 @@ def main():
         hashes = {name: sha(data) for name, data in files.items()}
         assert hashes == {**old_meta['files'], **{name: sha(data) for name, data in replacements.items()}}
         assert common.check_esp_payloads(files, old_meta) == old_meta['ram_window']
-        verify = subprocess.run(['/sbin/fsck_msdos', '-n', image], capture_output=True, text=True, check=True)
-        assert 'MODIFIED' not in verify.stdout + verify.stderr
-        print(f'PASS {pad}: fsck_msdos -n returned {verify.returncode}', flush=True)
+        fsck = check_fat(image)
+        print(f'PASS {pad}: forward ESP fsck_msdos -n', flush=True)
         for name, wanted in hashes.items():
             assert sha(subprocess.check_output(['mtype', '-i', image, '::/' + name])) == wanted, name
         with tempfile.TemporaryDirectory(dir=out / 'tmp', prefix=f'{pad}-seed.') as folder:
@@ -239,9 +253,9 @@ def main():
                     subprocess.run(['mtype', '-i', esp, '::/' + SEED], stdout=stream, check=True)
                 assert digest(target) == old_meta['seed']['file_sha256'] == expected_seed
             subprocess.run(['/usr/bin/cmp', *paths], check=True)
-            if args.step18:
+            if alternate:
                 with paths[1].open('wb') as stream:
-                    subprocess.run(['mtype', '-i', esp18, '::/' + SEED], stdout=stream, check=True)
+                    subprocess.run(['mtype', '-i', alternate_esp, '::/' + SEED], stdout=stream, check=True)
                 subprocess.run(['/usr/bin/cmp', *paths], check=True)
 
         rollback = {'image': old_esp.name, 'sha256': old_pins['new']}
@@ -256,7 +270,7 @@ def main():
         metadata['step36'] = dict(old_meta['step36'], base_sha256=old_meta['sha256'],
                                   base_path=str(old_esp), replaced=sorted(replacements), layout=layout,
                                   changed_ranges=extents, outside_bytes_verified=unchanged,
-                                  fat_files_mtype_verified=len(hashes), fsck=verify.stdout.splitlines())
+                                  fat_files_mtype_verified=len(hashes), fsck=fsck)
         write(image.with_suffix('.json'), metadata)
         write(final / 'esp.json', dict(metadata, image='esp.img'))
         (final / 'esp.img.sha256').write_text(f'{image_hash}  esp.img\n')
@@ -266,10 +280,13 @@ def main():
         (out / f'esp-{release}-{pad}').symlink_to(os.path.relpath(final, out), target_is_directory=True)
         for source in (old_esp, old_esp.with_suffix('.json'), old_selector, selector, unsigned):
             clone(source, local / source.name)
-        if args.step18:
-            for source in (esp18, esp18.with_suffix('.json')):
+        if alternate:
+            for source in (alternate_esp, alternate_esp.with_suffix('.json')):
                 clone(source, local / source.name)
-        os.chflags(local / old_esp.name, stat.UF_IMMUTABLE)
+        rollback_image = local / old_esp.name
+        check_fat(rollback_image)
+        os.chflags(rollback_image, stat.UF_IMMUTABLE)
+        print(f'PASS {pad}: rollback ESP fsck_msdos -n', flush=True)
         boot_record = read(old_persist / 'boot-v12-s36p15.json')
         boot_record['images'][unsigned.name] = boot_record['images'].pop(unsigned.name.replace(release, 's36p15'))
         boot_record['signed'] = {selector.name: old_pins['signed_boot'], old_selector.name: old_pins['signed_boot']}
