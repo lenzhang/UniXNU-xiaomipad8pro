@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoDirectShared.h"
 #include "NBDirectComputeEngine.hpp"
+#include "render/DirectRenderC.h"
 
 #include <optional>
 
@@ -11,6 +12,7 @@ extern "C" int nmb_compute_direct(NmbEncoder *, uintptr_t,
 extern "C" size_t nmb_function_constant_size(uint64_t);
 extern "C" uint64_t nmb_buffer_direct_address(const NmbBuffer *);
 extern "C" uint64_t nmb_texture_direct_image(const NmbTexture *);
+extern "C" id native_bridge_metal_open_direct(io_service_t, uint64_t);
 
 static direct::NBDirectComputeEngine *gDirect;
 static bool gDirectCompute, gDirectRT;

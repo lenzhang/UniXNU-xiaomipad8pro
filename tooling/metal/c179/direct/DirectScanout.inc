@@ -28,7 +28,7 @@ NSData* scanoutKernels()
     NSString* executable = [[NSFileManager defaultManager] stringWithFileSystemRepresentation:image.dli_fname
                                       length:std::strlen(image.dli_fname)];
     NSString* contents = [executable.stringByDeletingLastPathComponent stringByDeletingLastPathComponent];
-    return [NSData dataWithContentsOfFile:[contents stringByAppendingPathComponent:@"Resources/DirectScanoutKernels.air"]];
+    return [NSData dataWithContentsOfFile:[contents stringByAppendingPathComponent:@"Resources/DirectScanoutKernels.metallib"]];
 }
 
 void serveScanout(NAMDirectDevice* device, const NGPMode& mode)
@@ -121,6 +121,9 @@ void startScanout(NAMDirectDevice* device)
                 const auto status = device->backend->transport->query(handoffBase + NGP_METHOD_MODE, mode);
                 if (status == kIOReturnSuccess)
                     serveScanout(device, mode);
+                else if (status == kIOReturnNotReady)
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
+                                   dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ startScanout(device); });
             } catch (const std::exception& error) {
                 fprintf(stderr, "native-metal direct: leaving scanout handoff: %s\n", error.what());
             }

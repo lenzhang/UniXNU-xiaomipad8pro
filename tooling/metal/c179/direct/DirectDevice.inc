@@ -85,6 +85,8 @@
 - (BOOL)isRemovable { return NO; }
 - (BOOL)supports32BitFloatFiltering { return YES; }
 - (BOOL)supports32BitMSAA { return NO; }
+- (NSUInteger)maxThreadExecutionWidth { return 32; }
+- (NSUInteger)maxTotalThreadExecutionWidth { return 32; }
 - (BOOL)supportsTextureSampleCount:(NSUInteger)count { return count == 1 || count == 2 || count == 4; }
 - (BOOL)supportsFamily:(MTLGPUFamily)family
 {

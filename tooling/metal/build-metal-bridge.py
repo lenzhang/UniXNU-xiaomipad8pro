@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Build a path-remapped arm64e static bridge from a trusted input manifest."""
+"""Build a path-remapped Apple Silicon static bridge from a trusted input manifest."""
 import argparse
 from contextlib import ExitStack
 import hashlib
@@ -64,7 +64,7 @@ def tool(*args):
     return subprocess.check_output(args, text=True).strip()
 
 
-def build(paths, toolchain, runtime_id, translator_commit, output, piano_purgeable=False, piano_direct=False):
+def build(paths, toolchain, runtime_id, translator_commit, output, piano_purgeable=False, piano_direct=False, arch='arm64e'):
     adapter = paths['native_metal']
     source = paths['translator']
     sdk = tool('xcrun', '--sdk', 'macosx', '--show-sdk-path')
@@ -110,8 +110,13 @@ def build(paths, toolchain, runtime_id, translator_commit, output, piano_purgeab
             else:
                 subprocess.run([llvm_as, '-o', air, path], check=True)
             env[name] = str(air)
-        target_spec = work / (TARGET + '.json')
-        target_spec.write_bytes(paths['target_spec'].read_bytes())
+        target = TARGET if arch == 'arm64e' else 'aarch64-apple-darwin'
+        target_spec = target
+        cargo_options = []
+        if arch == 'arm64e':
+            target_spec = work / (TARGET + '.json')
+            target_spec.write_bytes(paths['target_spec'].read_bytes())
+            cargo_options = ['-Zbuild-std=std,panic_unwind', '-Zjson-target-spec']
         (work / 'Cargo.lock').write_bytes(paths['cargo_lock'].read_bytes())
         manifest = work / 'Cargo.toml'
         manifest.write_text(f"""[package]
@@ -134,19 +139,21 @@ codegen-units = 1
         remaps = ((source, '/bridge-sources/translator'), (adapter, '/bridge-sources/adapter'),
                   (work, '/bridge-sources/build'), (cargo_home, '/bridge-sources/cargo'),
                   (sysroot, '/bridge-sources/rust'))
-        rustflags = ['-Zpointer-authentication=-init-fini', *(f'--remap-path-prefix={path}={label}' for path, label in remaps)]
-        key = TARGET.replace('-', '_')
-        cflags = ['-target', 'arm64e-apple-macos14.0', '-isysroot', sdk,
+        rustflags = [f'--remap-path-prefix={path}={label}' for path, label in remaps]
+        if arch == 'arm64e':
+            rustflags.insert(0, '-Zpointer-authentication=-init-fini')
+        key = target.replace('-', '_')
+        cflags = ['-target', f'{arch}-apple-macos14.0', '-isysroot', sdk,
                   *(f'-ffile-prefix-map={path}={label}' for path, label in remaps)]
         env.update(NMB_RUNTIME_ID=runtime_id, CARGO_ENCODED_RUSTFLAGS='\x1f'.join(rustflags),
                    SDKROOT=sdk, MACOSX_DEPLOYMENT_TARGET='14.0', CRATE_CC_NO_DEFAULTS='1',
                    CC_SHELL_ESCAPED_FLAGS='1', **{f'CC_{key}': clang, f'CXX_{key}': clangxx, f'AR_{key}': ar,
                                                 f'CFLAGS_{key}': shlex.join(cflags),
                                                 f'CXXFLAGS_{key}': shlex.join(cflags)})
-        subprocess.run(['cargo', '+' + toolchain, 'build', '--locked', '--release', '-Zbuild-std=std,panic_unwind',
-                        '-Zjson-target-spec', '--manifest-path', manifest, '--target', target_spec,
+        subprocess.run(['cargo', '+' + toolchain, 'build', '--locked', '--release', *cargo_options,
+                        '--manifest-path', manifest, '--target', target_spec,
                         '--target-dir', work / 'target'], env=env, check=True)
-        archive = work / 'target' / TARGET / 'release/libnative_metal_bridge.a'
+        archive = work / 'target' / target / 'release/libnative_metal_bridge.a'
         digest = inputs.sha256(archive)
         archive.replace(output)
     print(f'PIANO_METAL_BRIDGE_SHA256={digest}')
@@ -161,6 +168,8 @@ def main():
                         help='apply the native A830 allocation-safety patch to a staged c179 translator')
     parser.add_argument('--piano-direct', action='store_true',
                         help='enable native GPU segments in the c179 bridge')
+    parser.add_argument('--arch', choices=('arm64', 'arm64e'), default='arm64e',
+                        help='Mach-O target architecture (default: arm64e)')
     args = parser.parse_args()
     if args.check_inputs == bool(args.output):
         parser.error('specify either --check-inputs or an output archive path')
@@ -171,7 +180,8 @@ def main():
         if args.check_inputs:
             print(f'Metal bridge inputs verified. Runtime ID {runtime_id}')
         else:
-            build(paths, toolchain, runtime_id, translator_commit, args.output.resolve(), args.piano_purgeable, args.piano_direct)
+            build(paths, toolchain, runtime_id, translator_commit, args.output.resolve(), args.piano_purgeable,
+                  args.piano_direct, args.arch)
     except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as error:
         parser.exit(1, f'Metal bridge: {error}\n')
 

@@ -55,6 +55,8 @@ if [ -n "$DIRECT_INPUT" ]; then
   mkdir -p "$BUNDLE/Contents/MacOS"
   direct_library=$BUNDLE/Contents/MacOS/libpiano_a830_direct.dylib
   cp "$DIRECT_INPUT" "$direct_library"
+  # Rust's prebuilt arm64 standard library leaves a Mach-O archive debug map.
+  xcrun strip -S "$direct_library"
   mkdir -p "$BUNDLE/Contents/Resources"
   cp "$(dirname "$DIRECT_INPUT")/gpu_bvh.metallib" "$BUNDLE/Contents/Resources/gpu_bvh.metallib"
   if [ -n "$ICD_INPUT" ]; then
@@ -128,9 +130,13 @@ if [ ${#DIRECT_LINK[@]} -gt 0 ]; then
   "${CXX[@]}" -Wno-protocol -Wno-incomplete-implementation -Wno-objc-protocol-property-synthesis \
     -Wno-objc-protocol-method-implementation "$DIRECT/DirectMetal.mm" -o "$O/plugin/direct-metal.o"
   EXTRA_OBJECTS+=("$O/plugin/direct-metal.o")
-  xcrun --sdk macosx metal -std=metal3.1 -mmacosx-version-min=14.0 -fno-fast-math -c \
-    "$REPO/tooling/metal/direct-a830/present/DirectScanoutKernels.metal" \
-    -o "$BUNDLE/Contents/Resources/DirectScanoutKernels.air"
+  (
+    cd "$REPO/tooling/metal/direct-a830/present"
+    xcrun --sdk macosx metal -std=metal3.1 -mmacosx-version-min=14.0 -fno-fast-math -c \
+      DirectScanoutKernels.metal -o "$BUNDLE_STAGE/DirectScanoutKernels.air"
+  )
+  xcrun --sdk macosx metallib "$BUNDLE_STAGE/DirectScanoutKernels.air" \
+    -o "$BUNDLE/Contents/Resources/DirectScanoutKernels.metallib"
 fi
 
 if [ "$PURE" = 0 ]; then
@@ -175,7 +181,7 @@ if [ "$PURE" = 0 ]; then echo "$BRIDGE_ID" > "$O/plugin/bridge.src"; fi
 echo "linked $EXE"
 if [ ${#DIRECT_LINK[@]} -gt 0 ]; then
   cp "$DIRECT/Info.plist" "$BUNDLE/Contents/Info.plist"
-  python3 "$REPO/tooling/metal/check-bundle-paths.py" "$BUNDLE/Contents/MacOS/"* --checkout "$REPO" --checkout "$S"
+  python3 "$REPO/tooling/metal/check-bundle-paths.py" "$BUNDLE" --checkout "$REPO" --checkout "$S"
   codesign --force --sign - --timestamp=none "$BUNDLE"
   codesign --verify --deep --strict "$BUNDLE"
   mv "$BUNDLE" "$FINAL_BUNDLE"

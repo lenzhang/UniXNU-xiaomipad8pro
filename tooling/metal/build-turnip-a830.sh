@@ -12,6 +12,11 @@ case $#:$MODE in
   0:|1:--check-inputs|1:--icd-only) ;;
   *) echo 'usage: build-turnip-a830.sh [--check-inputs | --icd-only]' >&2; exit 2 ;;
 esac
+ICD_ARCH=${TURNIP_ICD_ARCH:-arm64e}
+case $ICD_ARCH:$MODE in
+  arm64e:*|arm64:--icd-only) ;;
+  *) echo 'TURNIP_ICD_ARCH must be arm64e or arm64 (ICD-only)' >&2; exit 2 ;;
+esac
 
 # TURNIP_TREE is shorthand for the three independent source paths.
 SRC=${TURNIP_MESA_DIR:-${TURNIP_TREE:+$TURNIP_TREE/.cache/mesa-work}}
@@ -141,12 +146,18 @@ fi
 
 # 4. Turnip, with the VM's cross file and options (UniXNU-turnip build-turnip-macos-piano.py) but this ABI directory.
 tool() { xcrun --sdk macosx --find "$1"; }
-FLAGS="['-target', 'arm64e-apple-macos14.0', '-isysroot', '$SDK', '-fstack-protector-strong']"
+FLAGS="['-target', '$ICD_ARCH-apple-macos14.0', '-isysroot', '$SDK', '-fstack-protector-strong']"
+LINK_FLAGS=$FLAGS
+if [ "$ICD_ARCH" = arm64 ]; then
+  # The same weak lookup rewrite consumes the chained import table for both subtypes.
+  LINK_FLAGS="${FLAGS%]}, '-Wl,-fixup_chains']"
+fi
 { printf "[binaries]\nc = '%s'\ncpp = '%s'\nobjc = '%s'\nar = '%s'\nstrip = '%s'\npkg-config = '/usr/bin/false'\n" \
     "$(tool clang)" "$(tool clang++)" "$(tool clang)" "$(tool ar)" "$(tool strip)"
   printf "[host_machine]\nsystem = 'darwin'\ncpu_family = 'aarch64'\ncpu = 'arm64'\nendian = 'little'\n"
   printf "[properties]\nneeds_exe_wrapper = true\n[built-in options]\n"
-  for k in c_args cpp_args objc_args c_link_args cpp_link_args objc_link_args; do echo "$k = $FLAGS"; done
+  for k in c_args cpp_args objc_args; do echo "$k = $FLAGS"; done
+  for k in c_link_args cpp_link_args objc_link_args; do echo "$k = $LINK_FLAGS"; done
 } > "$O/cross.ini.new"
 put "$O/cross.ini.new" "$O/cross.ini"; rm -f "$O/cross.ini.new"
 OPTS=(-Dgallium-drivers= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=darwin "-Dtu-darwin-abi-dir=$O/abi"

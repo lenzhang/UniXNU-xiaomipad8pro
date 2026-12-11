@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include <deque>
 
 @class NAMDirectQueue;
 
@@ -10,9 +11,35 @@
 @end
 
 @interface NAMDirectQueue : NAMDirectObject <MTLCommandQueue>
+- (void)queueBuffer:(NAMDirectCommandBuffer*)buffer task:(dispatch_block_t)task;
 @end
 
-@implementation NAMDirectQueue
+@implementation NAMDirectQueue {
+    struct Submission {
+        __weak NAMDirectCommandBuffer* buffer;
+        dispatch_block_t task;
+    };
+    std::deque<Submission> _pending;
+}
+- (void)queueBuffer:(NAMDirectCommandBuffer*)buffer task:(dispatch_block_t)task
+{
+    @synchronized(self) {
+        auto entry = std::ranges::find_if(_pending, [&](const auto& submit) { return submit.buffer == buffer; });
+        if (entry == _pending.end())
+            _pending.push_back({buffer, task});
+        else
+            entry->task = task;
+        auto* device = (NAMDirectDevice*)self.device;
+        while (!_pending.empty()) {
+            const auto& next = _pending.front();
+            if (next.task)
+                dispatch_async(device->worker, next.task);
+            else if (next.buffer)
+                break;
+            _pending.pop_front();
+        }
+    }
+}
 - (id<MTLCommandBuffer>)commandBuffer
 {
     auto* buffer = [NAMDirectCommandBuffer new];
@@ -91,8 +118,10 @@
 - (void)enqueue
 {
     @synchronized(self) {
-        if (_status == MTLCommandBufferStatusNotEnqueued)
+        if (_status == MTLCommandBufferStatusNotEnqueued) {
             _status = MTLCommandBufferStatusEnqueued;
+            [self.queue queueBuffer:self task:nil];
+        }
     }
 }
 - (void)addHandler:(MTLCommandBufferHandler)handler scheduled:(BOOL)scheduled
@@ -118,7 +147,7 @@
             [self fail:@"Direct command buffer committed with an open encoder"];
         _status = MTLCommandBufferStatusCommitted;
         auto* device = (NAMDirectDevice*)self.device;
-        dispatch_async(device->worker, ^{
+        [self.queue queueBuffer:self task:^{
             @autoreleasepool {
                 @synchronized(self) {
                     self->_status = MTLCommandBufferStatusScheduled;
@@ -160,7 +189,7 @@
                 }
                 dispatch_group_leave(self->_done);
             }
-        });
+        }];
     }
 }
 - (void)waitUntilScheduled { dispatch_group_wait(_scheduled, DISPATCH_TIME_FOREVER); }

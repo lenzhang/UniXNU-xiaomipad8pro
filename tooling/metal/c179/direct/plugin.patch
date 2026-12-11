@@ -32,7 +32,15 @@
  // What +[IOGPUMetalDevice registerAcceleratorService:] and its clients take from an IOGPUMetalDevice, which the frontend's device (an _MTLDevice)
  // is not: registration hands it the accelerator's service object (-_setAcceleratorService:, kept like IOGPU's ivar), Metal's wrappers set
  // themselves (-_setDeviceWrapper:, weak; -_deviceWrapper is the device itself without one, over _MTLDevice's nil, which made
-@@ -246,15 +256,16 @@
+@@ -238,7 +248,6 @@
+     };
+     Class cls = object_getClass(device);
+     addMethods(cls, deviceMethods, sizeof deviceMethods / sizeof *deviceMethods);
+-    class_addMethod(object_getClass(cls), @selector(resolveInstanceMethod:), (IMP)resolveStub, "B24@0:8:16");
+     static const MethodSpec queueMethods[] = {
+         {"getGPUPriority", (IMP)getGPUPriority, "Q16@0:8", false},
+         {"getBackgroundGPUPriority", (IMP)getBackgroundGPUPriority, "Q16@0:8", false},
+@@ -246,15 +255,16 @@
          {"setGPUPriority:offset:", (IMP)setGPUPriorityOffset, "B32@0:8Q16Q24", false},
          {"_setGPUPriority:backgroundPriority:", (IMP)setBothGPUPriorities, "B32@0:8Q16Q24", false},
      };
@@ -52,7 +60,7 @@
      for (const char *name : resources)
          if (Class resource = objc_getClass(name))
              addMethods(resource, resourceMethods, sizeof resourceMethods / sizeof *resourceMethods);
-@@ -266,8 +277,11 @@
+@@ -266,8 +276,12 @@
      };
      if (Class function = objc_getClass("NBFunction"))
          addMethods(function, functionMethods, sizeof functionMethods / sizeof *functionMethods);
@@ -61,21 +69,18 @@
 +    for (const char *name : {"NBCommandBuffer", "NAMDirectCommandBuffer"})
 +        if (Class commandBuffer = objc_getClass(name))
 +            addMethods(commandBuffer, commandBufferMethods, sizeof commandBufferMethods / sizeof *commandBufferMethods);
-+    if ([NSStringFromClass(cls) isEqualToString:@"NAMDirectDevice"])
++    if (cls == objc_getClass("NAMDirectDevice"))
 +        return;
++    class_addMethod(object_getClass(cls), @selector(resolveInstanceMethod:), (IMP)resolveStub, "B24@0:8:16");
      // The frontend's classes declare no Metal protocols, and clients check them: MPSCommandBufferImageCache's init returns nil for a
      // command buffer that does not conform to MTLCommandBuffer, and MPSAutoCache reads through it (WindowServer after login).
      static const char *const conformances[][2] = {
-@@ -299,13 +313,25 @@
+@@ -299,13 +313,21 @@
          if (tried)
              return device;
          tried = true;
 +        uint64_t registryID = 0;
 +        IORegistryEntryGetRegistryEntryID(port, &registryID);
-+        // The display takes plain rows: no Apple framebuffer or IOSurface compression, which this GPU does not write.
-+        setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
-+        CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
-+        CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
 +
 +#ifdef PIANO_NO_VULKAN_ICD
 +        device = native_bridge_metal_open_direct(port, registryID);
@@ -94,7 +99,7 @@
          // Turnip's darwin backend opens the accelerator itself, by class (its default is the iOS IOAcceleratorES) with the plugin's type.
          setenv("TU_DARWIN_SERVICE", "AGXAccelerator", 1);
          // The runtime's pooled blocks (the board's patches/metal2vulkan/0019): 16 MiB, not the runtime's 64, unless
-@@ -340,10 +366,6 @@
+@@ -340,10 +362,6 @@
              setenv("METAL2VULKAN_YCBCR_PLANES_ONLY", "1", 0);
          // The frontend's refusals (a texture it does not make, with the reason) on stderr too, where stderr-log=1 shows them.
          setenv("NMB_LOG_STDERR", "1", 1);
@@ -105,7 +110,7 @@
          // The runtime needs a writable shader-cache directory. First where Metal itself keeps one, the user cache directory's
          // com.apple.metal/<bundle or program> -- every system sandbox profile allows METAL_CACHE_PATH (iconservicesagent's allows
          // neither the cache directory itself nor the process's folder in it: every write there was denied, icons came out empty) --
-@@ -431,13 +453,16 @@
+@@ -431,13 +449,20 @@
                  fprintf(stderr, "NativeAdrenoMetal: %s: without a disk cache refused: %.160s\n", getprogname(), kind ? kind : error ? error : "");
              }
          }
@@ -114,6 +119,10 @@
 +        }
 +#endif
          if (device) {
++            // The display takes plain rows: no Apple framebuffer or IOSurface compression, which this GPU does not write.
++            setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
++            CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
++            CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
              IOObjectRetain(port);
              gAcceleratorPort = port;
              addIOGPUMethods(device);
