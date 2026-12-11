@@ -8,7 +8,7 @@
 int main()
 {
   const DailyDefaults on = dailyDefaults(2, 1, 8);
-  CHECK(on.daily && on.depth == 31 && on.streams == 4 && on.asyncLarge == 3 && on.pipeline == 4 && on.zeroCopy == 1);
+  CHECK(on.daily && on.depth == 31 && on.streams == 8 && on.asyncLarge == 3 && on.pipeline == 12 && on.zeroCopy == 1);
   for (uint32_t concurrent : {0u, 1u, 3u})   // anything but 2: the old defaults
     for (uint32_t cache : {0u, 1u}) {
       const DailyDefaults d = dailyDefaults(concurrent, cache, 8);
@@ -17,6 +17,6 @@ int main()
   const DailyDefaults noCache = dailyDefaults(2, 0, 8);   // concurrent without write-back: old defaults
   CHECK(!noCache.daily && noCache.depth == 8 && noCache.pipeline == 0 && noCache.zeroCopy == 0);
   CHECK(dailyDefaults(2, 2, 8).daily == false);
-  std::printf("daily defaults: depth 31, streams 4, async-large 3, pipeline 4, zero copy 1 only with data-store-concurrent=2 and data-store-write-back=1\n");
+  std::printf("daily defaults: depth 31, streams 8, async-large 3, pipeline 12, zero copy 1 only with data-store-concurrent=2 and data-store-write-back=1\n");
   return 0;
 }

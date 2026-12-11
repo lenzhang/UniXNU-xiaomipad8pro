@@ -189,14 +189,14 @@ private:
   // same stages; a small request taking a reserved stage competes with no large one). With no reserve every class has the same
   // stages, and this is "the oldest waiter that can run", the order of before.
   bool mayRun(const Request &request, unsigned slot) const {
-    for (auto *active : this->active)
-      if (active && request.conflicts(*active)) return false;
+    for (auto *current : active)
+      if (current && request.conflicts(*current)) return false;
     for (auto *older = head; older && older != &request; older = older->next) {
       if (older->conflicts(request)) return false;
       if (!(stagesFor(*older) & (1U << slot)) || freeSlot(stagesFor(*older)) < 0) continue;
       bool blocked = false;
-      for (auto *active : this->active)
-        if (active && older->conflicts(*active)) { blocked = true; break; }
+      for (auto *current : active)
+        if (current && older->conflicts(*current)) { blocked = true; break; }
       for (auto *first = head; !blocked && first != older; first = first->next)
         if (older->conflicts(*first)) blocked = true;
       if (!blocked) return false;   // an older waiter that can run now and could take this stage goes first
@@ -311,10 +311,6 @@ template<class Store> struct CachedOverwrite {
   // SplitDirect.h's two halves of one cached run (data-store-split).
   int begin(unsigned lane, uint64_t first, uint32_t count, const void *data) {
     return store.beginCached(lane, persist::pageBlock(overlay.pages, first), count, data);
-  }
-  // ... straight from the request's pages (data-store-zero-copy; SplitDirect.h kDirect).
-  int beginAt(unsigned lane, uint64_t first, uint32_t count, uint64_t at) {
-    return store.beginCachedAt(lane, persist::pageBlock(overlay.pages, first), count, at);
   }
   bool end(unsigned lane, uint64_t, uint32_t, bool) { return store.endCached(lane); }
 };

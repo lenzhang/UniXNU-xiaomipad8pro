@@ -93,10 +93,6 @@ template<class Store> struct BatchFirstTouch {
   int begin(unsigned lane, uint64_t first, uint32_t count, const void *data) {
     return store.beginCached(lane, persist::pageBlock(overlay.pages, first), count, data);
   }
-  // ufs-qos, data-store-zero-copy: straight from the request's pages (SplitDirect.h kDirect).
-  int beginAt(unsigned lane, uint64_t first, uint32_t count, uint64_t at) {
-    return store.beginCachedAt(lane, persist::pageBlock(overlay.pages, first), count, at);
-  }
   bool end(unsigned lane, uint64_t first, uint32_t count, bool keep) {
     if (!store.endCached(lane)) return false;
     if (keep) batch.note(overlay, state, first, count);

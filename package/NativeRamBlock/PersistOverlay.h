@@ -29,6 +29,9 @@
 // Ops: bool read(uint64_t block, uint32_t count, void *dst); bool write(uint64_t block, uint32_t count, const void *src);
 //      bool sync();   (blocks are relative to the window; sync is only used while the header is made)
 #include <stdint.h>
+#ifndef KERNEL
+#include <memory>
+#endif
 #include <string.h>
 
 // Window binding (UniXNU-piano, 2026-11-13: the 27.3 line's second store, docs/k273-line.md): a store made with a binding (kBound,
@@ -157,15 +160,15 @@ struct Overlay {
   // binds first = the window native_ufs_store_open computed); the ResumeOnly policy (pool-only) then keeps its
   // exact-binding guarantee: a store whose header is not bound to exactly this window is refused, never applied.
   // ResumeOnly requires the exact seed and binding, including for self-contained stores, and issues no writes.
-  template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *bits, bool discard = false,
-                                  uint32_t replace = 0, uint64_t bindLba = 0, uint64_t windowLba = 0,
+  // The caller owns one scratch block for the header.
+  template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *bits, uint8_t *block,
+                                  bool discard = false, uint32_t replace = 0, uint64_t bindLba = 0, uint64_t windowLba = 0,
                                   OpenPolicy policy = OpenPolicy::Normal)
   {
     pages = pageCount; bitmap = bits; readOnly = ro; present = 0; active = false;
     flags = 0; flattened = 0; selfContained = sameSeed = replaced = boundElsewhere = false; generation = 0; boundLba = 0;
     memset (storeSeed, 0, sizeof storeSeed);
     uint64_t bb = bitmapBlocks (pages);
-    uint8_t block[kBlock];
     const bool resumeOnly = policy == OpenPolicy::ResumeOnly;
     if (!pages || (bindLba && windowLba && bindLba != windowLba) ||
         (resumeOnly && (!bindLba || bindLba != windowLba || discard || replace)) ||
@@ -214,7 +217,7 @@ struct Overlay {
     }
     memset (bitmap, 0, bb * kBlock);
     if (ro) return Open::Blank;
-    uint8_t zero[kBlock] = {};
+    static const uint8_t zero[kBlock] = {};
     for (uint64_t b = 0; b < bb; ++b) if (!ops.write (1 + b, 1, zero)) return Open::Failed;
     if (!ops.sync ()) return Open::Failed;
     generation = (header == 3 || header == 0) ? generation + 1 : 1;
@@ -226,6 +229,16 @@ struct Overlay {
     active = true;
     return Open::Fresh;
   }
+
+#ifndef KERNEL
+  template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *bits, bool discard = false,
+                                  uint32_t replace = 0, uint64_t bindLba = 0, uint64_t windowLba = 0,
+                                  OpenPolicy policy = OpenPolicy::Normal)
+  {
+    const auto scratch = std::make_unique<uint8_t[]> (kBlock);
+    return open (ops, pageCount, seed, ro, bits, scratch.get (), discard, replace, bindLba, windowLba, policy);
+  }
+#endif
 
   // Calls load(index, page) for every present page, in order, reading runs of up to maxRun consecutive present pages with one
   // read into scratch (maxRun * kBlock bytes). Stops at the first failure.

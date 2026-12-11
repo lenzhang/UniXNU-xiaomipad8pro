@@ -16,23 +16,36 @@ set -euo pipefail
 T=$(cd "$(dirname "$0")" && pwd)
 B=$(mktemp -d); trap 'rm -rf "$B"' EXIT
 fail=0
-for t in sparse persist direct seeddisk guard volatile volatile-stress volatile-pool power concurrent batch split pipeline depth dataio daily log-quiet; do
-  clang++ -std=c++17 -O2 -UNDEBUG -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -pthread -o "$B/$t" "$T/$t.cpp" \
-    || { echo "FAIL $t: does not build"; fail=1; continue; }
-  if out=$("$B/$t" 2>&1); then echo "$t: $out"; else echo "FAIL $t: $out"; fail=1; fi
-done
 # This digest covers the complete command/return trace and disk bytes from the base commit's DirectDisk.h.
 serial_hash=3ef1a172ffcdd70afaa4999ebf9b4bdedd5492505dff900f08169be9707c88b1
-if clang++ -std=c++17 -O2 -UNDEBUG -I "$T/.." -o "$B/serial-parity" "$T/serial-parity.cpp" &&
-    "$B/serial-parity" > "$B/serial-transcript" &&
-    [[ $(shasum -a 256 "$B/serial-transcript" | cut -d ' ' -f 1) = "$serial_hash" ]]; then
-  echo "serial-parity: byte-identical I/O transcript and durable store versus 8301b9bb"
-else
-  echo "FAIL serial-parity: transcript differs from 8301b9bb"
-  fail=1
-fi
+for mode in plain san; do
+  extra=(-O2)
+  [ "$mode" = san ] && extra=(-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all)
+  for t in sparse persist direct seeddisk guard volatile volatile-stress volatile-pool power concurrent batch split pipeline depth dataio daily log-quiet serial-parity; do
+    if ! clang++ -std=c++17 -UNDEBUG -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -I "$T/.." \
+         -Wframe-larger-than=2048 -pthread "${extra[@]}" -o "$B/$t" "$T/$t.cpp"; then
+      echo "FAIL $t ($mode): does not build"
+      fail=1
+      continue
+    fi
+    if [ "$t" = serial-parity ]; then
+      if "$B/$t" > "$B/serial-transcript" &&
+          [[ $(shasum -a 256 "$B/serial-transcript" | cut -d ' ' -f 1) = "$serial_hash" ]]; then
+        echo "$t ($mode): byte-identical I/O transcript and durable store versus 8301b9bb"
+      else
+        echo "FAIL $t ($mode): transcript differs from 8301b9bb"
+        fail=1
+      fi
+    elif out=$("$B/$t" 2>&1); then
+      echo "$t ($mode): $out"
+    else
+      echo "FAIL $t ($mode): $out"
+      fail=1
+    fi
+  done
+done
 if [ $# -gt 0 ]; then
-  clang++ -std=c++17 -O2 -Wno-unused-function -o "$B/seed-identity" "$T/seed-identity.cpp"
+  clang++ -std=c++17 -O2 -Wno-unused-function -I "$T/.." -Wframe-larger-than=2048 -o "$B/seed-identity" "$T/seed-identity.cpp"
   echo "seed identity of $1: $("$B/seed-identity" "$1")"
 fi
 exit $fail

@@ -21,7 +21,7 @@ struct DailyDefaults {
 static inline DailyDefaults dailyDefaults(uint32_t concurrent, uint32_t writeBack, uint32_t oldDepth)
 {
   DailyDefaults d = {false, oldDepth, 1, 0, 0, 0};
-  if (concurrent == 2 && writeBack == 1) d = {true, 31, 4, 3, 4, 1};
+  if (concurrent == 2 && writeBack == 1) d = {true, 31, 8, 3, 12, 1};
   return d;
 }
 #endif

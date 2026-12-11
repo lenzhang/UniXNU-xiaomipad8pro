@@ -35,10 +35,25 @@ struct DirectSplit {
     return pages;
   }
 
-  // NativeUfs/RootCommands.h's legacy UCD has kMaxPrds = 64. A scattered client buffer can need one PRD per 4 KiB page.
-  static constexpr uint32_t kUfsMaxLendablePages = 64;
-  static uint32_t maxRunPages(uint32_t lanePages, bool write, bool zeroCopy) {
-    return !write && zeroCopy && lanePages > kUfsMaxLendablePages ? kUfsMaxLendablePages : lanePages;
+  // One 4 KiB page may need one PRD even when the buffer is virtually contiguous.
+  static constexpr uint32_t kUfsMaxLendablePages = 1024;
+  static constexpr uint32_t kUfsMaxSegmentBytes = 256U << 10;
+  static constexpr uint32_t kTargetMinPages = 64;
+
+  static uint32_t maxRunPages(uint32_t lanePages) {
+    return lanePages < kUfsMaxLendablePages ? lanePages : kUfsMaxLendablePages;
+  }
+
+  // Target no more than one lane per 256 KiB. A 1 MiB request gets four
+  // 256 KiB runs, and a 4 MiB request gets eight 512 KiB runs at eight lanes.
+  // The actual stage capacity can still require smaller runs.
+  static uint32_t runPagesFor(uint32_t lanePages, uint64_t length, unsigned lanes) {
+    const uint32_t cap = maxRunPages(lanePages);
+    const uint64_t pages = length / 4096;
+    if (pages / kTargetMinPages < lanes) lanes = static_cast<unsigned>(pages / kTargetMinPages);
+    if (lanes < 2) return cap;
+    const uint64_t pagesPerLane = pages / lanes + (pages % lanes != 0);
+    return pagesPerLane < cap ? static_cast<uint32_t>(pagesPerLane) : cap;
   }
 
   // Whole pages and at least two runs: anything else has nothing to overlap.
@@ -46,10 +61,8 @@ struct DirectSplit {
     return lanes > 1 && runPages && !(offset & 4095) && !(length & 4095) && length > (uint64_t) runPages * 4096;
   }
 
-  // UniXNU-piano 2026-11-29 (ufs-qos, data-store-zero-copy): kDirect tries each run straight in or out of the request's own pages
-  // first: Store::beginReadAt(lane, block, count, at) / Policy::beginAt(lane, first, count, at) with `at` the run's byte offset in the
-  // request: 1 in flight (nothing to copy), 0 no free slot, 2 not lendable (this run goes through its stage as before), -1 failed.
-  // The lane's stage is then unused; its end is the same call. Without kDirect nothing changes.
+  // kDirect tries reads into the request's pages first. Result 2 (pages
+  // cannot be lent) uses a stage. Writes always copy into a private stage.
   template<bool kDirect = false, class Seed, class Store, class Buf, class Policy>
   static uint64_t run(const Seed &seed, persist::Overlay &ov, Store &store, uint8_t *const *stage, unsigned lanes, uint32_t runPages,
                       bool write, uint64_t offset, uint64_t length, Buf &buf, bool *storeError, Policy &policy)
@@ -105,8 +118,10 @@ struct DirectSplit {
       int started = 2;
       bool direct = false, staged = false;
       if constexpr (kDirect) {
-        started = write ? policy.beginAt(lane, index, n, done) : store.beginReadAt(lane, persist::pageBlock(ov.pages, index), n, done);
-        direct = started == 1;
+        if (!write) {
+          started = store.beginReadAt(lane, persist::pageBlock(ov.pages, index), n, done);
+          direct = started == 1;
+        }
       }
       if (started == 2) {
         if (write && buf.read(done, stage[lane], bytes) != bytes) { fail(done, false); break; }

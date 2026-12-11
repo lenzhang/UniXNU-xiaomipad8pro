@@ -134,7 +134,7 @@ struct Store {
   }
   int beginReadAt(unsigned lane, uint64_t block, uint32_t n, uint64_t at) {
     // Scattered 4 KiB pages need one PRD each. Contiguous pages merge into entries of up to 256 KiB.
-    constexpr uint32_t kPrdPages = 64, kPrdtEntries = 64;  // NativeUfs/RootCommands.h
+    constexpr uint32_t kPrdPages = DirectSplit::kUfsMaxSegmentBytes / kBlock, kPrdtEntries = DirectSplit::kUfsMaxLendablePages;
     const uint32_t entries = client->scattered ? n : (n + kPrdPages - 1) / kPrdPages;
     if (entries > kPrdtEntries || (client->dmaOffset + at) % kBlock) {
       ++refusedReads;
@@ -194,14 +194,12 @@ struct Disk {
     BatchFirstTouch<Store> touched{ov, batch, store.state, store};
     const bool overwrite = write && cached.eligible(range);
     store.client = &buffer;
-    bool zeroCopy = zeroCopyMode == 2 || (zeroCopyMode == 1 && !write);
-    const uint32_t runPages = DirectSplit::maxRunPages(stagePages, write, zeroCopy);
+    bool zeroCopy = zeroCopyMode && !write;
+    const uint32_t runPages = DirectSplit::runPagesFor(stagePages, length, laneCount);
     split = split && DirectSplit::worthwhile(offset, length, runPages, laneCount);
     zeroCopy = split && zeroCopy;
-    if (zeroCopy && (!write || overwrite))
-      return DirectSplit::run<true>(seed, ov, store, lanes, laneCount, runPages, write, offset, length, buffer, error, cached);
     if (zeroCopy)
-      return DirectSplit::run<true>(seed, ov, store, lanes, laneCount, runPages, write, offset, length, buffer, error, touched);
+      return DirectSplit::run<true>(seed, ov, store, lanes, laneCount, runPages, false, offset, length, buffer, error, cached);
     if (split && (!write || overwrite))
       return DirectSplit::run(seed, ov, store, lanes, laneCount, runPages, write, offset, length, buffer, error, cached);
     if (split)
@@ -308,7 +306,7 @@ void failures(Counts &counts)
   }
 }
 
-// data-store-zero-copy: the same requests with the runs straight in or out of the request's buffer (some refused as not lendable,
+// data-store-zero-copy: the same requests with the reads straight into the request's buffer (some refused as not lendable,
 // some without a slot, some failing): byte-identical to the serial loop, the same failure prefix rules, fewer copies.
 unsigned zeroCopy(Counts &counts)
 {
@@ -383,11 +381,14 @@ void largeRead(uint32_t pages, bool mixed, bool scattered, unsigned dmaOffset = 
   assert(split.io(true, kLargeLanes, kDirectLargeStagePages, false, kLargeOffset, actual, &error, 1) == bytes && !error);
   assert(actual.data == expected.data);
 
-  std::vector<uint32_t> runs(pages / 64, 64);
-  if (mixed) {
-    runs[0] = 63;
-    runs.insert(runs.begin() + 2, 1);
-    runs.back() = 61;
+  const uint32_t runPages = pages == 256 ? 64 : 128;
+  std::vector<uint32_t> runs;
+  for (uint32_t page = 0; page < pages;) {
+    if (mixed && (page == 63 || page == 64 || page == 130)) { ++page; continue; }
+    const uint32_t limit = mixed && page < 63 ? 63 : mixed && page < 130 ? 130 : pages;
+    const uint32_t n = std::min(runPages, limit - page);
+    runs.push_back(n);
+    page += n;
   }
   assert(split.store.commandPages == runs);
   assert(split.store.started == runs.size() && !split.store.synchronous && !split.store.inflight);
@@ -400,7 +401,7 @@ void largeRead(uint32_t pages, bool mixed, bool scattered, unsigned dmaOffset = 
 void largeSplitControls()
 {
   const struct { bool write; unsigned zeroCopyMode; uint32_t pages; } cases[] = {
-    {false, 0, 256}, {false, 0, 1024}, {true, 1, 1024}, {true, 2, 1024},
+    {false, 0, 256}, {false, 0, 1024}, {true, 1, 256}, {true, 1, 1024}, {true, 2, 1024},
   };
   for (const auto &test : cases) {
     Disk serial(kDirectLargeStagePages, 1), split(kDirectLargeStagePages, kLargeLanes);
@@ -413,12 +414,11 @@ void largeSplitControls()
     assert(serial.io(false, 1, kDirectLargeStagePages, test.write, kLargeOffset, expected, &error) == bytes && !error);
     assert(split.io(true, kLargeLanes, kDirectLargeStagePages, test.write, kLargeOffset, actual, &error, test.zeroCopyMode) == bytes && !error);
     assert(actual.data == expected.data && split.store.blocks == serial.store.blocks && split.bits == serial.bits);
-    const unsigned runs = test.pages / 256;
-    const unsigned direct = test.zeroCopyMode == 2 ? runs : 0;
-    assert(split.store.commandPages == std::vector<uint32_t>(runs, 256));
-    assert(split.store.direct == direct && !split.store.refusedReads && !split.store.inflight);
-    assert(split.store.started == (runs > 1 ? runs : 0) && split.store.synchronous == (runs == 1));
-    assert(actual.reads == (test.write ? runs - direct : 0) && actual.copies == (test.write ? 0 : runs));
+    const unsigned runs = test.pages == 256 ? 4 : 8;
+    assert(split.store.commandPages == std::vector<uint32_t>(runs, test.pages / runs));
+    assert(!split.store.direct && !split.store.refusedReads && !split.store.inflight);
+    assert(split.store.started == runs && split.store.peak == runs && !split.store.synchronous);
+    assert(actual.reads == (test.write ? runs : 0) && actual.copies == (test.write ? 0 : runs));
   }
 }
 
@@ -440,16 +440,16 @@ void partialLargeReads()
 
 void prdtCappedReads()
 {
-  assert(DirectSplit::maxRunPages(32, false, true) == 32);
-  assert(!DirectSplit::worthwhile(0, 64 * kBlock, DirectSplit::maxRunPages(256, false, true), kLargeLanes));
-  assert(DirectSplit::worthwhile(0, 65 * kBlock, DirectSplit::maxRunPages(256, false, true), kLargeLanes));
+  assert(DirectSplit::maxRunPages(32) == 32);
+  assert(DirectSplit::maxRunPages(2048) == 1024);
+  assert(!DirectSplit::worthwhile(0, kBlock, DirectSplit::runPagesFor(256, kBlock, kLargeLanes), kLargeLanes));
   Disk model(kDirectLargeStagePages, 1);
-  Buffer client{std::vector<uint8_t>(65 * kBlock)};
+  Buffer client{std::vector<uint8_t>(1025 * kBlock)};
   client.scattered = true;
   model.store.client = &client;
   const uint64_t block = persist::pageBlock(kPages, kLargeFirstPage);
-  assert(model.store.beginReadAt(0, block, 65, 0) == 2 && !model.store.inflight);
-  assert(model.store.beginReadAt(0, block, 64, 0) == 1 && model.store.endRead(0));
+  assert(model.store.beginReadAt(0, block, 1025, 0) == 2 && !model.store.inflight);
+  assert(model.store.beginReadAt(0, block, 1024, 0) == 1 && model.store.endRead(0));
 
   for (const uint32_t pages : {256, 1024})
     for (const bool mixed : {false, true})
@@ -457,7 +457,7 @@ void prdtCappedReads()
   largeRead(1024, true, true, 512);  // Aligned disk range, unaligned DMA buffer: every store run falls back to its 1 MiB stage.
   largeSplitControls();
   partialLargeReads();
-  puts("  64-entry PRDT: 1 MiB and 4 MiB direct reads, seed/zero parity, unaligned fallback, and 1 MiB staged controls");
+  puts("  1024-entry PRDT: adaptive 1 MiB and 4 MiB split reads and writes, seed/zero parity, unaligned fallback, and 1 MiB staged controls");
 }
 
 // Requests the split leaves to the serial loop.
