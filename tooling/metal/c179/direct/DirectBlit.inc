@@ -123,6 +123,30 @@ static DirectTextureRegion directRegion(NAMDirectTexture* texture, NSUInteger le
         [self fail:@(error.what())];
     }
 }
+- (void)copyFromTexture:(id<MTLTexture>)source sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level
+           sourceOrigin:(MTLOrigin)origin sourceSize:(MTLSize)size toBuffer:(id<MTLBuffer>)destination
+      destinationOffset:(NSUInteger)offset destinationBytesPerRow:(NSUInteger)pitch destinationBytesPerImage:(NSUInteger)image
+                options:(MTLBlitOption)options
+{
+    if (options != MTLBlitOptionNone) {
+        [self fail:@"unsupported Direct texture blit option"];
+        return;
+    }
+    [self copyFromTexture:source sourceSlice:slice sourceLevel:level sourceOrigin:origin sourceSize:size
+                 toBuffer:destination destinationOffset:offset destinationBytesPerRow:pitch destinationBytesPerImage:image];
+}
+- (void)copyFromBuffer:(id<MTLBuffer>)source sourceOffset:(NSUInteger)offset sourceBytesPerRow:(NSUInteger)pitch
+   sourceBytesPerImage:(NSUInteger)image sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)destination
+     destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level destinationOrigin:(MTLOrigin)origin
+               options:(MTLBlitOption)options
+{
+    if (options != MTLBlitOptionNone) {
+        [self fail:@"unsupported Direct texture blit option"];
+        return;
+    }
+    [self copyFromBuffer:source sourceOffset:offset sourceBytesPerRow:pitch sourceBytesPerImage:image sourceSize:size
+               toTexture:destination destinationSlice:slice destinationLevel:level destinationOrigin:origin];
+}
 - (void)synchronizeResource:(id<MTLResource>)resource
 {
     // Every preceding encoder is retired and imported writes are invalidated.

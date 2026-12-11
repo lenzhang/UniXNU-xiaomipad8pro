@@ -240,6 +240,24 @@ static PassHandle makeRenderPass(NAMDirectDevice* device, MTLRenderPassDescripto
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self setBuffer:b offset:o index:i stage:0]; }
 - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self setBuffer:b offset:o index:i stage:1]; }
+- (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained[])buffers offsets:(const NSUInteger[])offsets
+             range:(NSRange)range stage:(unsigned)stage
+{
+    if (range.location > native::buffer_slots || range.length > native::buffer_slots - range.location) {
+        [self fail:@"invalid Direct graphics buffer range"];
+        return;
+    }
+    for (NSUInteger i = 0; i < range.length; ++i)
+        [self setBuffer:buffers[i] offset:offsets[i] index:range.location + i stage:stage];
+}
+- (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained[])buffers offsets:(const NSUInteger[])offsets withRange:(NSRange)range
+{
+    [self setBuffers:buffers offsets:offsets range:range stage:0];
+}
+- (void)setFragmentBuffers:(const id<MTLBuffer> __unsafe_unretained[])buffers offsets:(const NSUInteger[])offsets withRange:(NSRange)range
+{
+    [self setBuffers:buffers offsets:offsets range:range stage:1];
+}
 - (void)setVertexBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i
 {
     if (i < native::buffer_slots) [self setVertexBuffer:_buffers[0][i] offset:o atIndex:i];
@@ -287,6 +305,23 @@ static PassHandle makeRenderPass(NAMDirectDevice* device, MTLRenderPassDescripto
 }
 - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { [self setTexture:t index:i stage:0]; }
 - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { [self setTexture:t index:i stage:1]; }
+- (void)setTextures:(const id<MTLTexture> __unsafe_unretained[])textures range:(NSRange)range stage:(unsigned)stage
+{
+    if (range.location > native::texture_slots || range.length > native::texture_slots - range.location) {
+        [self fail:@"invalid Direct graphics texture range"];
+        return;
+    }
+    for (NSUInteger i = 0; i < range.length; ++i)
+        [self setTexture:textures[i] index:range.location + i stage:stage];
+}
+- (void)setVertexTextures:(const id<MTLTexture> __unsafe_unretained[])textures withRange:(NSRange)range
+{
+    [self setTextures:textures range:range stage:0];
+}
+- (void)setFragmentTextures:(const id<MTLTexture> __unsafe_unretained[])textures withRange:(NSRange)range
+{
+    [self setTextures:textures range:range stage:1];
+}
 - (void)setSampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index stage:(unsigned)stage
 {
     if (sampler && (![sampler isKindOfClass:[NAMDirectSampler class]] || sampler.device != self.device)) {

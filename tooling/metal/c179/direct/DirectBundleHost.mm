@@ -457,6 +457,27 @@ void enqueueCase(id<MTLDevice> device)
             "command buffers retired out of their explicit enqueue order");
     puts("Explicit queue order survived reverse commits");
 }
+
+void sourceCase(id<MTLDevice> device)
+{
+    NSError* error = nil;
+    auto library = [device newLibraryWithSource:@"#include <metal_stdlib>\n"
+        "kernel void testSource(device uint* out [[buffer(0)]], uint i [[thread_position_in_grid]]) { out[i] = i; }"
+        options:nil error:&error];
+    require(library != nil, error.localizedDescription.UTF8String ?: "compile Metal source");
+    auto pipeline = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"testSource"] error:&error];
+    require(pipeline != nil, error.localizedDescription.UTF8String ?: "create source pipeline");
+    auto buffer = [device newBufferWithLength:16 options:shared];
+    auto command = [[device newCommandQueue] commandBuffer];
+    auto encoder = [command computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:buffer offset:0 atIndex:0];
+    [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(4,1,1)];
+    [encoder endEncoding];
+    finish(command);
+    require(readStats().dispatches == 1, "in-process source did not reach the direct compiler");
+    puts("Metal source compiled to AIR and retired through Direct compute");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -498,6 +519,8 @@ int main(int argc, char** argv)
             if (scenario == "pure-default") {
                 finish([[device newCommandQueue] commandBuffer]);
                 puts("Pure Direct opened without opt-in environment variables");
+            } else if (scenario == "source") {
+                sourceCase(device);
             } else if (scenario == "enqueue") {
                 enqueueCase(device);
             } else if (scenario == "unsupported" || scenario == "timeout") {

@@ -76,6 +76,12 @@
 }
 @end
 
+static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflection)
+{
+    return (options & MTLPipelineOptionFailOnBinaryArchiveMiss) ||
+           (reflection && (options & (MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo)));
+}
+
 @implementation NAMDirectDevice
 - (NSString*)name { return @"Piano A830 Direct"; }
 - (id<MTLDevice>)device { return self; }
@@ -261,9 +267,18 @@
 - (id<MTLLibrary>)newDefaultLibrary { return [self newDefaultLibraryWithBundle:NSBundle.mainBundle error:nil]; }
 - (id<MTLLibrary>)newLibraryWithSource:(NSString*)source options:(MTLCompileOptions*)options error:(NSError**)error
 {
-    (void)source; (void)options;
-    if (error) *error = directError(@"Direct Metal requires a compiled Metal library", MTLLibraryErrorDomain);
-    return nil;
+    if (!source || options.libraryType == MTLLibraryTypeDynamic) {
+        if (error) *error = directError(@"Direct Metal requires source for an executable library", MTLLibraryErrorDomain);
+        return nil;
+    }
+    NSString* warnings = nil;
+    NSString* failure = nil;
+    NSData* metallib = compileMetalSource(source, compileArguments(options), &warnings, &failure);
+    if (!metallib) {
+        if (error) *error = directError(failure ?: @"Metal source compilation failed", MTLLibraryErrorDomain);
+        return nil;
+    }
+    return metalLibrary(self, metallib, error);
 }
 - (void)newLibraryWithSource:(NSString*)source options:(MTLCompileOptions*)options completionHandler:(MTLNewLibraryCompletionHandler)handler
 {
@@ -292,7 +307,8 @@
         auto* function = descriptor.computeFunction;
         verifyObject((NAMDirectObject*)function, [NAMDirectFunction class], self);
         if (!function || function.functionType != MTLFunctionTypeKernel || descriptor.supportIndirectCommandBuffers ||
-            descriptor.linkedFunctions.functions.count || descriptor.preloadedLibraries.count || options != MTLPipelineOptionNone)
+            descriptor.linkedFunctions.functions.count || descriptor.preloadedLibraries.count ||
+            unsupportedPipelineOptions(options, reflection != nullptr))
             throw std::invalid_argument("unsupported Direct compute pipeline descriptor");
         auto* pipeline = [NAMDirectComputePipeline new];
         pipeline.device = self;
@@ -314,7 +330,7 @@
 {
     if (reflection) *reflection = nil;
     return makeMetal<id<MTLRenderPipelineState>>(error, MTLLibraryErrorDomain, [&] {
-        if (options != MTLPipelineOptionNone)
+        if (unsupportedPipelineOptions(options, reflection != nullptr))
             throw std::invalid_argument("Direct render pipeline reflection or archive options are unavailable");
         return makeRenderPipeline(self, descriptor);
     });

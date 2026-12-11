@@ -37,9 +37,9 @@ codesign --force --sign - --timestamp=none "$out/direct-bundle-host"
 case $# in
   0)
     if [ -f "$bundle/Contents/MacOS/libvulkan_freedreno.dylib" ]; then
-        set -- bgra hdr mesh msaa mixed enqueue unsupported timeout hybrid-default hybrid-master
+        set -- bgra hdr mesh msaa mixed source enqueue unsupported timeout hybrid-default hybrid-master
     else
-        set -- bgra hdr mesh msaa mixed enqueue unsupported timeout pure-default master
+        set -- bgra hdr mesh msaa mixed source enqueue unsupported timeout pure-default master
     fi ;;
 esac
 passed=0
@@ -52,7 +52,7 @@ for scenario; do
     echo "$arch ${PIANO_BUNDLE_SANITIZE:-none} $scenario"
     env -u PIANO_METAL_DIRECT -u PIANO_METAL_DIRECT_COMPUTE -u PIANO_METAL_DIRECT_RENDER \
         DYLD_INSERT_LIBRARIES="$out/phase3-iokit.dylib" \
-        PIANO_PHASE3_HOST_TMP="$out/tmp/" CFFIXED_USER_HOME="$out/home" \
+        PIANO_PHASE3_HOST_TMP="$out/tmp/" CFFIXED_USER_HOME="$out/home" TMPDIR="$out/tmp/" NATIVE_METAL_NO_SHADER_CACHE=1 \
         ${options[@]+"${options[@]}"} \
         PIANO_METAL_DIRECT_RT=0 PIANO_DIRECT_RENDER_MODE=auto TU_DARWIN_VIRTGPU=0 NMB_DEVICE_BASE_NSOBJECT=1 \
         "$out/direct-bundle-host" "$bundle" "$build/src/piano-direct-a830/render/DirectRenderTests.metallib" \

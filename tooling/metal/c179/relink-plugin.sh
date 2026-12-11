@@ -104,9 +104,20 @@ if [ "$SANITIZE" != none ]; then
   runtime=$(xcrun clang++ --print-resource-dir)/lib/darwin
   SANITIZER_LINK=("$runtime/libclang_rt.asan_osx_dynamic.dylib" -rpath "$runtime")
   if [ "$SANITIZE" = address,undefined ]; then
+    CXX+=(-fsanitize-undefined-strip-path-components=100)
     SANITIZER_LINK+=("$runtime/libclang_rt.ubsan_osx_dynamic.dylib")
   fi
 fi
+compile_file() {
+  local source=$1 output=$2
+  shift 2
+  if [ "$SANITIZE" = none ]; then
+    "${CXX[@]}" "$@" "$source" -o "$output"
+  else
+    # Sanitizer source locations and lambda names use the spelling seen by Clang.
+    (cd "$(dirname "$source")" && "${CXX[@]}" "$@" "$(basename "$source")" -o "$output")
+  fi
+}
 
 # plugin.o: repo-owned plugin source + plugin/*.patch in order
 PLUGIN_SRC=$P/plugin/NativeAdrenoMetalPlugin.mm
@@ -122,13 +133,15 @@ if [ ${#PLUGIN_PATCHES[@]} -gt 0 ]; then
   rm -f "$O/plugin/plugin.mm.new"
   PLUGIN_SRC=$O/plugin/plugin.mm
 fi
-"${CXX[@]}" "$PLUGIN_SRC" -o "$O/plugin/plugin.o"
+compile_file "$PLUGIN_SRC" "$O/plugin/plugin.o"
 echo "plugin: $P/plugin/NativeAdrenoMetalPlugin.mm + ${#PLUGIN_PATCHES[@]} patch(es)"
 
 EXTRA_OBJECTS=()
 if [ ${#DIRECT_LINK[@]} -gt 0 ]; then
-  "${CXX[@]}" -Wno-protocol -Wno-incomplete-implementation -Wno-objc-protocol-property-synthesis \
-    -Wno-objc-protocol-method-implementation "$DIRECT/DirectMetal.mm" -o "$O/plugin/direct-metal.o"
+  cp "$DIRECT"/*.inc "$DIRECT/DirectMetal.mm" "$O/plugin/"
+  python3 "$DIRECT/extract-source-compiler.py" "$U/NativeBridgeMetalFrontend.mm" "$O/plugin/DirectSourceCompiler.inc"
+  compile_file "$O/plugin/DirectMetal.mm" "$O/plugin/direct-metal.o" \
+    -Wno-protocol -Wno-incomplete-implementation -Wno-objc-protocol-property-synthesis -Wno-objc-protocol-method-implementation
   EXTRA_OBJECTS+=("$O/plugin/direct-metal.o")
   (
     cd "$REPO/tooling/metal/direct-a830/present"
@@ -156,12 +169,12 @@ fi
 cmp -s "$O/plugin/frontend.mm.new" "$O/plugin/frontend.mm" || cp "$O/plugin/frontend.mm.new" "$O/plugin/frontend.mm"
 rm -f "$O/plugin/frontend.mm.new"
 echo "frontend: $U/NativeBridgeMetalFrontend.mm + piano patch + ${#FRONTEND_PATCHES[@]} patch(es)"
-"${CXX[@]}" "$O/plugin/frontend.mm" -o "$O/plugin/frontend.o"
+compile_file "$O/plugin/frontend.mm" "$O/plugin/frontend.o"
 EXTRA_OBJECTS+=("$O/plugin/frontend.o")
 
 # reporter.o: the abort reporter, always linked when present
 if [ -f "$P/abort_reporter.mm" ]; then
-  "${CXX[@]}" "$P/abort_reporter.mm" -o "$O/plugin/reporter.o"
+  compile_file "$P/abort_reporter.mm" "$O/plugin/reporter.o"
   EXTRA_OBJECTS+=("$O/plugin/reporter.o")
 fi
 fi

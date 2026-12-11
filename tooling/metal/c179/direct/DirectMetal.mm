@@ -1,5 +1,16 @@
 /* SPDX-License-Identifier: MIT */
 #include "DirectMetal.inc"
+#include <CommonCrypto/CommonDigest.h>
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
+#include <objc/message.h>
+#include <pthread.h>
+#include <unistd.h>
+
+namespace {
+#include "DirectSourceCompiler.inc"
+} // namespace
 #include "DirectCommands.inc"
 #include "DirectRender.inc"
 #include "DirectBlit.inc"

@@ -41,11 +41,39 @@ tooling/metal/c179/relink-plugin.sh "$build_dir" "$build_dir/bridge-direct.a" \
   "${TURNIP_BUILD_DIR:-$PWD/out/turnip-a830}/libvulkan_freedreno.dylib"
 ```
 
-The signed output is `$build_dir/NativeAdrenoMetal.bundle`, including the
-native dylib and the GPU BVH metallib. `PIANO_METAL_DIRECT_COMPUTE=1` enables
-native compute and `PIANO_METAL_DIRECT_RT=1` enables compute ray queries on a
-device with the raytracing fuse. The Metal pipeline and device execution
-widths report 32 for the G13 framework ABI.
+The signed hybrid output is `$build_dir/NativeAdrenoMetal.bundle`. With
+`PIANO_METAL_DIRECT_RENDER=1` it opens one PianoA830 `0x4147` connection for
+native render, compute, blit, and scanout. The Metal frontend retires each
+encoder before running the next and publishes drawables after GPU retirement.
+The display owns DPU flip and lease decisions and can offer an IOSurface to
+the same connection for an opaque BGRA GPU copy or RGBA16F conversion.
+Unsupported Direct encoder operations produce a Metal command-buffer error.
+
+The hybrid default selects the c179 Turnip frontend. In that frontend,
+`PIANO_METAL_DIRECT_COMPUTE=1` routes supported dispatches through Direct and
+`PIANO_METAL_DIRECT_RT=1` enables compute ray queries on a device with the
+raytracing fuse. The Metal pipeline and device execution widths report 32 for
+the G13 framework ABI.
+
+For a pure Direct bundle, prepare a fresh c179 build directory and relink with
+the Direct library alone.
+
+```sh
+tooling/metal/c179/relink-plugin.sh --no-vulkan-icd "$pure_build_dir" \
+  "$PWD/out/direct-a830/stage-arm64e/libpiano_a830_direct.dylib"
+```
+
+The pure build links the Direct frontend and compiler without the Vulkan
+bridge archive or ICD. It selects Direct at startup. `PIANO_METAL_DIRECT=0`
+disables the Direct session in either bundle. The hybrid then selects Turnip,
+and the pure bundle declines device creation.
+
+`direct/test-bundle-host.sh BUNDLE DIRECT-A830-BUILD OUTPUT-DIR` exercises the
+loaded bundle through Metal with simulated GPU and display transports. For
+arm64 test bundles set `PIANO_BUNDLE_ARCH=arm64`, build the bridge with
+`--arch arm64`, and build the ICD with `TURNIP_ICD_ARCH=arm64` and `--icd-only`.
+For instrumented bundles use `PIANO_BUNDLE_SANITIZE=address,undefined` for
+both the relink and the host harness and pass the matching Direct library.
 
 The host suite exercises the bundle and ICD using a simulated kernel
 connection. Pass the ICD, direct dylib, prepared Mesa source directory, a
