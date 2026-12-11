@@ -73,10 +73,14 @@ struct Window {
   uint32_t base = 0, bytes = 0;
 };
 
-// pageAt returns the physical backing of each 4 KiB arena offset, or zero if it is unusable.
-template <class PageAt>
+struct MapAllPages {
+  bool operator()(uint32_t) const { return true; }
+};
+
+// pageAt returns the physical backing of each mapped 4 KiB arena offset, or zero if it is unusable.
+template <class PageAt, class Mapped = MapAllPages>
 inline bool buildWindow(Window &w, uint64_t *tables, uint64_t tablePa, uint32_t bytes, uint32_t base,
-                        uint64_t outputLimit, PageAt pageAt)
+                        uint64_t outputLimit, PageAt pageAt, Mapped mapped = {})
 {
   w = {};
   if (outputLimit > kDescriptorPaLimit || !tables || !pianoram::pageAligned(tablePa) ||
@@ -89,6 +93,7 @@ inline bool buildWindow(Window &w, uint64_t *tables, uint64_t tablePa, uint32_t 
   const uint32_t first = base / kIovaBlockBytes;
   uint64_t *const leaves = tables + 2 * kTableEntries;
   for (uint32_t off = 0; off < bytes; off += kPageBytes) {
+    if (!mapped(off)) continue;
     const uint64_t pa = pageAt(off);
     if (!pianoram::pageAligned(pa) || !fitsPhysical(pa, kPageBytes, outputLimit)) return false;
     leaves[off / kPageBytes] = pageDesc(pa);

@@ -313,14 +313,18 @@ constexpr unsigned start(const Geometry &g, const Controls &c, Write *out)
   return n;
 }
 
-// The two addresses of frame slot `slot` in an arena at bus address `bus` (IMAGE_ADDR words, >> 8).
-constexpr bool frameAddr(const Geometry &g, uint64_t bus, uint32_t slot, uint32_t &y, uint32_t &c)
+// Both plane addresses for an NV12 frame (IMAGE_ADDR words, >> 8).
+constexpr bool frameAddr(const Geometry &g, uint64_t base, uint32_t &y, uint32_t &c)
 {
-  const uint64_t base = bus + uint64_t(slot) * frameSlotBytes(g);
   if ((base & (kAddrAlign - 1)) || (base + g.frameBytes) >> 40) return false;
   y = uint32_t(base >> 8);
   c = uint32_t((base + g.yBytes) >> 8);
   return true;
+}
+
+constexpr bool frameAddr(const Geometry &g, uint64_t bus, uint32_t slot, uint32_t &y, uint32_t &c)
+{
+  return frameAddr(g, bus + uint64_t(slot) * frameSlotBytes(g), y, c);
 }
 
 // ------------------------------------------------------------------------------------------- clocks and power (CAMCC)
@@ -372,17 +376,19 @@ class Slots {
   }
   unsigned count() const { return count_; }
   unsigned armed() const { return armed_; }
-  // The slot to arm next (round robin, never a held one), or kNone: nothing is free or one is still armed.
-  unsigned arm()
+  // Round robin among preferred slots, then among private spares, always skipping held slots.
+  unsigned arm(unsigned preferred = kMax)
   {
     if (armed_ != kNone) return kNone;
+    unsigned spare = kNone;
     for (unsigned k = 1; k <= count_; ++k) {
       const unsigned slot = (last_ + k) % count_;
       if (held_[slot]) continue;
-      armed_ = last_ = slot;
-      return slot;
+      if (slot < preferred) return armed_ = last_ = slot;
+      if (spare == kNone) spare = slot;
     }
-    return kNone;
+    if (spare != kNone) armed_ = last_ = spare;
+    return armed_;
   }
   // BUF_DONE: the armed slot now holds a frame and is held until release; kNone when nothing was armed (a frame not ours).
   unsigned complete()

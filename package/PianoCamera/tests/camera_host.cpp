@@ -21,6 +21,7 @@
 #include "PianoCameraABI.h"
 #include "CameraTables.h"
 #include <algorithm>
+#include <array>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -238,7 +239,9 @@ struct Board {
   int pixLensPeak = -1;
   unsigned pixLensWidth = 90, pixLensAmp = 60, pixLastAmp = 0;
   uint64_t memPa = 0x880000000ull, tablePa = 0x8f0000000ull;
+  static constexpr uint64_t sharedPa = 0x890000000ull;
   std::vector<uint8_t> mem;
+  std::vector<uint8_t> sharedMem;
   std::vector<uint64_t> tableMem;
   std::vector<uint32_t> aupFifo;   // the write master's latched addresses (address >> 8)
   bool rupPending = false;
@@ -853,16 +856,25 @@ struct Board {
       if (v(f + o) != 1) return false;
     return v(f + pix::wm(pix::kWmFdY)) == pix::kWmEnable && v(f + pix::wm(pix::kWmFdC)) == pix::kWmEnable;
   }
+  uint8_t *dmaPixelPage(uint64_t pa)
+  {
+    if (pa >= memPa && pa + iova::kPageBytes <= memPa + mem.size())
+      return mem.data() + (pa - memPa);
+    // Reverse the shared page order to exercise the per-page SMMU mappings.
+    if (pa >= sharedPa && pa + iova::kPageBytes <= sharedPa + sharedMem.size())
+      return sharedMem.data() + (sharedMem.size() - iova::kPageBytes - (pa - sharedPa));
+    return nullptr;
+  }
   void dmaFill(uint64_t bus, uint64_t bytes, uint8_t even, uint8_t odd)
   {
     while (bytes) {
       const uint64_t page = bus & ~0xfffull, n = std::min<uint64_t>(bytes, page + 4096 - bus);
       const uint64_t pa = smmuTranslate(page);
-      if (!pa || pa < memPa || pa + 4096 > memPa + mem.size()) {
+      if (uint8_t *dst = dmaPixelPage(pa)) {
+        for (uint64_t i = 0; i < n; ++i) dst[(bus & 0xfff) + i] = ((bus + i) & 1) ? odd : even;
+      } else {
         ++smmuFaults;
         if (pa) violations.push_back("a write master store outside the frame buffer");
-      } else {
-        for (uint64_t i = 0; i < n; ++i) mem[pa - memPa + (bus & 0xfff) + i] = ((bus + i) & 1) ? odd : even;
       }
       bus += n;
       bytes -= n;
@@ -873,11 +885,11 @@ struct Board {
     while (bytes) {
       const uint64_t page = bus & ~0xfffull, n = std::min<uint64_t>(bytes, page + 4096 - bus);
       const uint64_t pa = smmuTranslate(page);
-      if (!pa || pa < memPa || pa + 4096 > memPa + mem.size()) {
+      if (uint8_t *dst = dmaPixelPage(pa)) {
+        for (uint64_t i = 0; i < n; ++i) dst[(bus & 0xfff) + i] = ((bus + i) & 3) < 2 ? high : low;
+      } else {
         ++smmuFaults;
         if (pa) violations.push_back("a write master store outside the frame buffer");
-      } else {
-        for (uint64_t i = 0; i < n; ++i) mem[pa - memPa + (bus & 0xfff) + i] = ((bus + i) & 3) < 2 ? high : low;
       }
       bus += n;
       bytes -= n;
@@ -1396,6 +1408,21 @@ struct TestOps {
   }
   uint32_t invalidDmaOffset = UINT32_MAX;
   uint64_t dmaPage(const Dma &d, uint32_t off) const { return off == invalidDmaOffset ? 0 : d.pa + off; }
+  bool dmaAllocDirect(uint32_t privateBytes, uint32_t windowBytes, Dma &d)
+  {
+    CHECK(b.sharedMem.size() == kLiveRingBytes && !dmaReserve.ready());
+    if (!dmaAlloc(privateBytes, false, d)) return false;
+    b.tableMem.assign(iova::tableBytes(windowBytes) / sizeof(uint64_t), 0);
+    d.tablePa = b.tablePa;
+    d.tables = b.tableMem.data();
+    d.sharedCpu = b.sharedMem.data();
+    d.sharedCookie = &b.sharedMem;
+    return true;
+  }
+  uint64_t dmaSharedPage(const Dma &, uint32_t off) const
+  {
+    return Board::sharedPa + kLiveRingBytes - iova::kPageBytes - off;
+  }
   void dmaFree(Dma &d, bool reusable)
   {
     if (dmaReserve.ready()) {
@@ -1466,11 +1493,15 @@ struct TestOps {
     ++liveFrames;
     if (liveHook) liveHook(result);
   }
-  // The pixel path's frames: the NV12 payload as the kernel would copy it out.
+  // The pixel path's frames, optionally staged through the same ring code as the user client.
   unsigned pixFrames = 0;
-  uint64_t pixMissing = 0;
+  uint64_t pixMissing = 0, pixCopies = 0, pixCopyBytes = 0;
+  LiveRing pixRing{};
   std::function<void(const uint8_t *, const pix::Geometry &, const StreamResult &)> pixHook;
-  void livePix(const uint8_t *frame, const pix::Geometry &g, const StreamResult &result, uint64_t seq, uint64_t sof, uint64_t missing)
+  std::function<void(unsigned, bool)> pixRingHook;
+  unsigned liveFreeSlots() const { return pixRing.freeSlots(); }
+  bool livePix(unsigned dmaSlot, const uint8_t *copySource, const pix::Geometry &g, const StreamResult &result,
+               uint64_t seq, uint64_t sof, uint64_t missing)
   {
     CHECK(seq > liveSequence && sof > liveSOF);
     liveSequence = seq;
@@ -1478,7 +1509,18 @@ struct TestOps {
     pixMissing += missing;
     ++pixFrames;
     ++liveFrames;
-    if (pixHook) pixHook(frame, g, result);
+    if (pixHook) pixHook(copySource, g, result);
+    if (!pixRing.active) return false;
+    const unsigned slot = pixRing.stagePix(g.frameBytes, dmaSlot, copySource, [&](unsigned index, const uint8_t *source, uint32_t count) {
+      ++pixCopies;
+      pixCopyBytes += count;
+      std::memcpy(b.sharedMem.data() + liveSlotOffset(index), source, count);
+    });
+    if (slot < kPianoCameraSlots)
+      pixRing.publish({kPianoCameraLiveVersion, kPianoCameraFront, slot, g.outW, g.outH, g.stride, kPianoCameraNV12, 0,
+                       result.exposure, result.gain, kFrontExposure.gUnit, g.frameBytes, seq, sof, pixMissing});
+    if (pixRingHook) pixRingHook(dmaSlot, slot < kPianoCameraSlots);
+    return !copySource && slot < kPianoCameraSlots;
   }
   uint64_t nowUs() { return b.now; }
   void msleep(unsigned ms) { udelay(ms * 1000); }
@@ -3808,6 +3850,155 @@ static StreamOptions pixOptions()
   return opt;
 }
 
+static void testPixRingGeometry()
+{
+  static_assert(kPianoCameraSlots == 3 && kPianoCameraSlotBytes == (16u << 20) && kLiveRingBytes == (48u << 20));
+  LiveRing ring{};
+  ring.active = true;
+  auto noCopy = [](unsigned, const uint8_t *, uint32_t) { CHECK(false); };
+  for (unsigned slot = 0; slot < kPianoCameraSlots; ++slot) {
+    CHECK(liveSlotOffset(slot) == slot * (16u << 20));
+    CHECK(liveSlotOffset(slot) + kPianoCameraSlotBytes <= kLiveRingBytes);
+    CHECK(ring.stagePix(kPianoCameraSlotBytes, slot, nullptr, noCopy) == slot);
+    CHECK(ring.stagePix(1, slot, nullptr, noCopy) == kPianoCameraSlots);
+    ring.discardWrite(slot);
+  }
+  CHECK(liveSlotOffset(kPianoCameraSlots - 1) + kPianoCameraSlotBytes == kLiveRingBytes);
+  CHECK(ring.stagePix(kPianoCameraSlotBytes + 1, 0, nullptr, noCopy) == kPianoCameraSlots);
+  CHECK(ring.stagePix(0, 0, nullptr, noCopy) == kPianoCameraSlots);
+  CHECK(ring.stagePix(1, kPianoCameraSlots, nullptr, noCopy) == kPianoCameraSlots);
+  CHECK(ring.stagePix(1, ~0u, nullptr, noCopy) == kPianoCameraSlots);
+}
+
+static void testPixDirectRing()
+{
+  constexpr uint32_t bytes = 3110400;
+  constexpr unsigned releaseAt = 28, stopAt = 36;
+  StreamOptions opt = pixOptions();
+  opt.directRing = true;
+  opt.ae = false;
+  for (unsigned heldCount = 1; heldCount <= kPianoCameraSlots; ++heldCount) {
+    L3Rig r;
+    auto &ring = r.ops.pixRing;
+    auto &mapping = r.b.sharedMem;
+    mapping.resize(kLiveRingBytes);
+    ring.active = true;
+    std::vector<PianoCameraLiveFrame> held;
+    std::array<std::vector<uint8_t>, kPianoCameraSlots> snapshots;
+    unsigned busy = 0, drops = 0, sinkTargets = 0, resumed = 0;
+    const void *lastFrameInvalidated = nullptr;
+    r.ops.invalidateHook = [&](const void *p, uint64_t n) {
+      if (n == bytes) lastFrameInvalidated = p;
+    };
+    r.ops.pixRingHook = [&](unsigned slot, bool published) {
+      const unsigned n = r.ops.pixFrames;
+      const uint64_t target = uint64_t(r.b.pixTargets.back()) << 8;
+      if (slot < kPianoCameraSlots) {
+        const uint32_t offset = liveSlotOffset(slot);
+        CHECK(!(busy & (1u << slot)));
+        CHECK(target == kIovaWindowBase + offset);
+        CHECK(lastFrameInvalidated == mapping.data() + offset);
+        CHECK(published);
+        const uint8_t *frame = mapping.data() + offset;
+        CHECK(frame[0] == r.b.pixLast[0] && frame[bytes - 1] == r.b.pixLast[2]);
+        snapshots[slot].assign(frame, frame + bytes);
+        const iova::Window w{r.b.tableMem.data(), r.b.tablePa, kIovaWindowBase,
+                             uint32_t(kLiveRingBytes + r.b.mem.size())};
+        CHECK(iova::translate(w, target) == r.ops.dmaSharedPage({}, offset));
+        CHECK(iova::translate(w, target + 4096) == r.ops.dmaSharedPage({}, offset + 4096));
+        CHECK(iova::translate(w, target + ((bytes + 4095) & ~4095u)) == 0);
+        if (held.size() < heldCount) {
+          CHECK(!ring.release(slot, r.ops.liveSequence));   // ready, no Wait yet
+          if (const auto *frameInfo = ring.leaseOldest()) held.push_back(*frameInfo);
+          else CHECK(false);
+        }
+        if (n > releaseAt) {
+          CHECK(!held.empty() && slot == held.front().slot);
+          ++resumed;
+        }
+      } else {
+        CHECK(!published && slot < kPianoCameraSlots + 2);
+        CHECK(target >= kIovaWindowBase + kLiveRingBytes);
+        if (slot < kPianoCameraSlots + 2) sinkTargets |= 1u << (slot - kPianoCameraSlots);
+        ++drops;
+      }
+      CHECK(r.b.pixArmed);   // the next target was committed before delivery or dropping this frame
+      if (n == releaseAt) {
+        CHECK(held.size() == heldCount && drops >= 20 && sinkTargets == 3);
+        CHECK(ring.freeSlots() == 0);
+        for (unsigned s = 0; s < kPianoCameraSlots; ++s)
+          CHECK(snapshots[s].size() == bytes &&
+                std::memcmp(mapping.data() + liveSlotOffset(s), snapshots[s].data(), bytes) == 0);
+        if (!held.empty()) {
+          const auto &first = held.front();
+          CHECK(!ring.release(first.slot, first.sequence + 1));
+          CHECK(ring.freeSlots() == 0);
+          CHECK(ring.release(first.slot, first.sequence));
+        }
+      }
+      busy = ~ring.freeSlots();
+      r.b.sceneBlack = !r.b.sceneBlack;
+    };
+    r.ops.liveLimit = stopAt;   // client disappears with leases outstanding
+    const auto result = r.run(Sensor::front, opt);
+    CHECK(result.ok && result.cleanOff && result.bufferFreed && resumed == 1 && ring.freeSlots() == 0 && result.bufDone == stopAt);
+    CHECK(!result.pixNoSlot && !result.pixUnarmed && !r.b.pixFramesDropped && !r.b.pixRearmed);
+    CHECK(!r.ops.pixCopies && !r.ops.pixCopyBytes && !r.b.smmuFaults && r.b.violations.empty());
+    CHECK(r.b.allocs == 1 && r.b.frees == 1 && !r.b.windowLive());
+
+    // Start a new connection with a fresh mapping even if the old mapping survives its connection.
+    ring.active = false;
+    auto oldMapping = std::move(mapping);
+    mapping.assign(kLiveRingBytes, 0);
+    ring.resetSlots();
+    ring.active = true;
+    r.ops.liveFrames = r.ops.pixFrames = 0;
+    r.ops.liveSequence = r.ops.liveSOF = 0;
+    r.ops.liveLimit = 24;
+    unsigned delivered = 0;
+    r.ops.pixRingHook = [&](unsigned slot, bool published) {
+      CHECK(published && slot < kPianoCameraSlots);
+      const auto *frame = ring.leaseOldest();
+      CHECK(frame && frame->slot == slot && frame->sequence == r.ops.liveSequence);
+      if (frame) CHECK(ring.release(frame->slot, frame->sequence));
+      ++delivered;
+      r.b.sceneBlack = !r.b.sceneBlack;
+    };
+    const auto again = r.run(Sensor::front, opt);
+    CHECK(again.ok && again.cleanOff && again.bufferFreed && delivered == 24 && again.bufDone == 24);
+    CHECK(!again.pixNoSlot && !again.pixUnarmed && !r.b.pixFramesDropped && !r.b.pixRearmed);
+    CHECK(!r.ops.pixCopies && !r.b.smmuFaults && r.b.violations.empty() && r.b.allocs == 2 && r.b.frees == 2);
+    for (unsigned slot = 0; slot < kPianoCameraSlots; ++slot)
+      CHECK(snapshots[slot].size() == bytes &&
+            std::memcmp(oldMapping.data() + liveSlotOffset(slot), snapshots[slot].data(), bytes) == 0);
+  }
+}
+
+static void testPixRingCopyFallback()
+{
+  L3Rig r;
+  r.b.sharedMem.resize(kLiveRingBytes);
+  r.ops.pixRing.active = true;
+  r.ops.liveLimit = 8;
+  r.ops.pixRingHook = [&](unsigned, bool published) {
+    CHECK(published);
+    const auto *frame = r.ops.pixRing.leaseOldest();
+    CHECK(frame && frame->slot == 0 && frame->bytes == 3110400);
+    if (frame) {
+      const uint8_t *copy = r.b.sharedMem.data() + liveSlotOffset(frame->slot);
+      const uint64_t offset = (uint64_t(r.b.pixTargets.back()) << 8) - kIovaWindowBase;
+      CHECK(offset + frame->bytes <= r.b.mem.size());
+      if (offset + frame->bytes <= r.b.mem.size())
+        CHECK(std::memcmp(copy, r.b.mem.data() + offset, frame->bytes) == 0);
+      CHECK(r.ops.pixRing.release(frame->slot, frame->sequence));
+    }
+  };
+  const auto result = r.run(Sensor::front, pixOptions());
+  CHECK(result.ok && result.cleanOff && result.bufferFreed && result.bufDone == 8);
+  CHECK(r.ops.pixCopies == 8 && r.ops.pixCopyBytes == 8 * 3110400ull);
+  CHECK(!result.pixNoSlot && !result.pixUnarmed && r.b.violations.empty() && !r.b.smmuFaults);
+}
+
 // The Spectra pixel path end to end on the model: clocks and power in the reference's order, the plan's words, five slots rotated
 // with the next one armed before the completed one is read, every sensor frame published (30 a second), exposure and white
 // balance metered on the output, everything off and returned at the end.
@@ -4413,6 +4604,9 @@ static void testPlan()
 int main()
 {
   if (std::getenv("PIANO_CAMERA_HOST_PIX_ONLY")) {   // the pixel path's stream tests alone (a quick loop while working on it)
+    testPixRingGeometry();
+    testPixDirectRing();
+    testPixRingCopyFallback();
     testPixStream();
     testPixAf();
     testPixCaf();
@@ -4470,6 +4664,9 @@ int main()
   testReservedLiveDma();
   testLiveReleaseTimeout();
   testLiveDmaFence();
+  testPixRingGeometry();
+  testPixDirectRing();
+  testPixRingCopyFallback();
   testPixStream();
   testPixAf();
   testPixCaf();

@@ -100,6 +100,7 @@ struct Args {
   uint32_t frames, pattern, timeoutMs, gain;
   uint32_t ae, aeV2, ae50Hz, aeTarget, aeSteps, rearFocus, liveDiagnostics, af, awbNeutral, frontPortrait;
   uint32_t pix, pixFlip;   // the Spectra pixel path for live streams (CameraPix.h); the rear's orientation on it
+  uint32_t directRing;     // publish NV12 from the ISP's shared DMA targets
   uint32_t faststart;      // piano-camera-faststart effective value (absent is 1); level 5 registers machdep.piano_camera_faststart
   bool faststartGiven;     // the token was on the boot line (0 or 1); it does not gate the level 5 registration
   uint32_t caf;            // piano-camera-caf (default 1): the initial value of machdep.piano_camera_caf
@@ -130,8 +131,7 @@ uint64_t gKept;       // the bytes it copied
 uint32_t gCaptures;
 
 // gServeLock protects leases, the worker's reference, and PM/start arbitration.
-// The DMA target is never mapped to userspace. Each connection gets different
-// memory, so a mapping retained after close cannot see a later session.
+// Each connection gets different memory, so a mapping retained after close cannot see a later session.
 LiveRing gLiveRing{};
 PianoCameraLiveStatus gLiveStatus;
 PianoCameraFocusStatus gFocusStatus = {kPianoCameraLiveVersion, kPianoCameraFocusOff, kPianoCameraFocusUnknown, kPianoCameraFocusUnknown};
@@ -257,6 +257,7 @@ void readArgs()
   gArgs.rearFocus = bootArg("piano-camera-rear-focus", 0) == 1;
   gArgs.liveDiagnostics = bootArg("piano-camera-live-diagnostics", 0) != 0;
   gArgs.pix = bootArg("piano-camera-pix", 1) == 1;   // governed default: absent takes the pixel path; =0 still false
+  gArgs.directRing = bootArg("piano-camera-direct-ring", 1) == 1;
   gArgs.pixFlip = clampArg(bootArg("piano-camera-pix-flip", 3), 0, 3);
   // On the pixel path: continuous autofocus of the rear lens, and with it (unless piano-camera-awb-neutral=0) the white balance
   // from near-neutral samples.
@@ -947,16 +948,18 @@ class Ops {
     IOLog("PianoCamera: %s\n", line);
   }
   // The sequence owns the buffer until it confirms that the writer and SMMU are stopped.
-  static uint64_t dmaPage(const Dma &d, uint32_t off)
+  static uint64_t backingPage(void *cookie, uint32_t off)
   {
     IOByteCount length = 0;
-    auto *buf = static_cast<IOBufferMemoryDescriptor *>(d.cookie);
+    auto *buf = static_cast<IOBufferMemoryDescriptor *>(cookie);
     const uint64_t pa = buf->getPhysicalSegment(off, &length, kIOMemoryMapperNone);
     return length >= iova::kPageBytes && pianoram::pageManaged(pa) ? pa : 0;
   }
+  static uint64_t dmaPage(const Dma &d, uint32_t off) { return backingPage(d.cookie, off); }
+  static uint64_t dmaSharedPage(const Dma &d, uint32_t off) { return backingPage(d.sharedCookie, off); }
   static void releaseDma(Dma d)
   {
-    void *cookies[] = {d.tableCookie, d.cookie};
+    void *cookies[] = {d.tableCookie, d.cookie, d.sharedCookie};
     for (void *cookie : cookies) {
       auto *buffer = static_cast<IOBufferMemoryDescriptor *>(cookie);
       if (!buffer) continue;
@@ -973,14 +976,8 @@ class Ops {
       ::note("dma: dropped idle frame backing (%llu bytes)", (unsigned long long)expired.bytes);
     }
   }
-  bool dmaAlloc(uint64_t bytes, bool tables, Dma &d)
+  bool dmaAllocBacking(uint64_t bytes, uint32_t windowBytes, Dma &backing)
   {
-    if (dmaLease.busy() || !tables) return false;
-    reapDma(mach_absolute_time());
-    if (dmaLease.take(bytes, tables, d)) return true;
-    // A larger mode needs new backing. The worker has sole ownership of the idle lease.
-    reapDma(UINT64_MAX);
-
     stackCheck("the frame buffer's allocation");
     const IOOptionBits options = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryMapperNone);
     auto *buf = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, options, bytes, PAGE_SIZE);
@@ -989,13 +986,12 @@ class Ops {
       buf->release();
       return false;
     }
-    Dma backing;
     backing.bytes = bytes;
     backing.cpu = static_cast<uint8_t *>(buf->getBytesNoCopy());
     backing.cookie = buf;
     backing.pa = dmaPage(backing, 0);
 
-    const uint64_t tableBytes = (iova::tableBytes(uint32_t(bytes)) + PAGE_SIZE - 1) & ~uint64_t(PAGE_SIZE - 1);
+    const uint64_t tableBytes = (iova::tableBytes(windowBytes) + PAGE_SIZE - 1) & ~uint64_t(PAGE_SIZE - 1);
     auto *table = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task, options | IOOptionBits(kIOMemoryPhysicallyContiguous), tableBytes, 0x0000fffffffff000ull);
     if (!table || table->prepare() != kIOReturnSuccess) {
@@ -1013,13 +1009,45 @@ class Ops {
       releaseDma(backing);
       return false;
     }
-    dmaLease.install(backing);
     ::note("dma: leased %llu bytes on demand, first page %#llx, tables %#llx", (unsigned long long)bytes,
            (unsigned long long)backing.pa, (unsigned long long)backing.tablePa);
+    return true;
+  }
+  bool dmaAlloc(uint64_t bytes, bool tables, Dma &d)
+  {
+    if (dmaLease.busy() || !tables) return false;
+    reapDma(mach_absolute_time());
+    if (dmaLease.take(bytes, tables, d)) return true;
+    // A larger mode needs new backing. The worker has sole ownership of the idle lease.
+    reapDma(UINT64_MAX);
+    Dma backing;
+    if (!dmaAllocBacking(bytes, uint32_t(bytes), backing)) return false;
+    dmaLease.install(backing);
     return dmaLease.take(bytes, tables, d);
+  }
+  bool dmaAllocDirect(uint32_t privateBytes, uint32_t windowBytes, Dma &d)
+  {
+    // The worker owns gLiveMemory until the stream finishes. Take an independent prepared reference for DMA quarantine.
+    if (dmaLease.busy() || !dmaAllocBacking(privateBytes, windowBytes, d)) return false;
+    auto *ring = gLiveMemory;
+    if (ring->prepare() != kIOReturnSuccess) {
+      releaseDma(d);
+      d = {};
+      return false;
+    }
+    ring->retain();
+    d.sharedCookie = ring;
+    d.sharedCpu = static_cast<uint8_t *>(ring->getBytesNoCopy());
+    return true;
   }
   void dmaFree(Dma &d, bool reusable)
   {
+    if (d.sharedCookie) {
+      // Session-specific pages are never reused by a later connection.
+      releaseDma(d);
+      d = {};
+      return;
+    }
     uint64_t deadline = mach_absolute_time();
     const bool retainIdle = keepIdleDma && reusable;
     if (retainIdle) clock_interval_to_deadline(30000, kMillisecondScale, &deadline);
@@ -1097,26 +1125,36 @@ class Ops {
     gLiveStatus.dropped += missing;
     IOLockUnlock(gServeLock);
   }
-  // The pixel path's frame: the NV12 slot copied into a ring slot (3.1 MiB at 1080p), published as it is.
-  void livePix(const uint8_t *buf, const pix::Geometry &g, const StreamResult &r, uint64_t sequence, uint64_t sof, uint64_t missing)
+  unsigned liveFreeSlots()
+  {
+    IOLockLock(gServeLock);
+    const unsigned free = gLiveRing.freeSlots();
+    IOLockUnlock(gServeLock);
+    return free;
+  }
+  // A direct frame already occupies its ABI slot. A copy source is supplied only with the rollback boot argument.
+  bool livePix(unsigned dmaSlot, const uint8_t *copySource, const pix::Geometry &g, const StreamResult &r,
+               uint64_t sequence, uint64_t sof, uint64_t missing)
   {
     const uint32_t bytes = g.frameBytes;
     IOLockLock(gServeLock);
     gLiveStatus.dropped += missing;
     if (gLiveStop) {
       IOLockUnlock(gServeLock);
-      return;
+      return false;
     }
-    const unsigned slot = gLiveRing.reserve(bytes);
+    const unsigned slot = gLiveRing.stagePix(bytes, dmaSlot, copySource, [&](unsigned index, const uint8_t *source, uint32_t count) {
+      auto *base = static_cast<uint8_t *>(gLiveMemory->getBytesNoCopy());
+      IOLockUnlock(gServeLock);
+      memcpy(base + liveSlotOffset(index), source, count);
+      IOLockLock(gServeLock);
+    });
     if (slot == kPianoCameraSlots) {
       ++gLiveStatus.dropped;
       IOLockUnlock(gServeLock);
-      return;
+      return false;
     }
-    auto *base = static_cast<uint8_t *>(gLiveMemory->getBytesNoCopy());
-    IOLockUnlock(gServeLock);
-    memcpy(base + uint64_t(slot) * kPianoCameraSlotBytes, buf, bytes);
-    IOLockLock(gServeLock);
+    bool publishedDirect = false;
     if (gLiveStop) {
       gLiveRing.discardWrite(slot);
     } else {
@@ -1124,6 +1162,7 @@ class Ops {
       gLiveRing.publish({kPianoCameraLiveVersion, gLiveSensor, slot, g.outW, g.outH, g.stride, kPianoCameraNV12, 0,
                         r.exposure, r.gain, rear ? kRearExposure.gUnit : kFrontExposure.gUnit, bytes,
                         sequence, sof, gLiveStatus.dropped});
+      publishedDirect = !copySource;
       gLiveStatus.state = kPianoCameraStreaming;
       if (++gLiveStatus.produced == 1)
         ::note("abi2 first NV12 sensor=%u seq=%llu sof=%llu %ux%u stride=%u bytes=%u", gLiveSensor, (unsigned long long)sequence,
@@ -1134,6 +1173,7 @@ class Ops {
       IOLockWakeup(gServeLock, &gLiveStatus, false);
     }
     IOLockUnlock(gServeLock);
+    return publishedDirect;
   }
   void liveFrame(const uint8_t *buf, const StreamResult &r, uint64_t sequence, uint64_t sof, uint64_t missing)
   {
@@ -1433,6 +1473,7 @@ bool PianoCamera::start(IOService *provider)
   // diagnostic devices too, and must not survive piano-camera-pattern=0.
   setProperty("piano-camera-pattern", gArgs.pattern, 32);
   setProperty("piano-camera-pix", static_cast<unsigned long long>(gArgs.pix), 32);
+  setProperty("piano-camera-direct-ring", static_cast<unsigned long long>(gArgs.directRing), 32);
   if (gArgs.pix) note("pix: live streams take the Spectra pixel path (full CSID IPP -> TFE -> NV12 1920x1080, 30 fps); flip=%u", gArgs.pixFlip);
   if (gArgs.af || gArgs.awbNeutral || gArgs.frontPortrait)
     note("af: piano-camera-af=%u awb-neutral=%u front-portrait=%u: %s", gArgs.af, gArgs.awbNeutral, gArgs.frontPortrait,
@@ -1763,6 +1804,7 @@ void PianoCamera::serveLive(uint32_t sensor)
     IOLockLock(gServeLock);
     k.o.pix = gArgs.pix && !gPixFailed;
     IOLockUnlock(gServeLock);
+    k.o.directRing = gArgs.directRing;
     k.o.pixFlip = gArgs.pixFlip;
     k.o.af = gArgs.af != 0;
     k.o.awbNeutral = gArgs.awbNeutral != 0;
@@ -2037,9 +2079,10 @@ IOReturn PianoCameraUserClient::startLive(const PianoCameraLiveStartArgs &args)
   }
   IOLockUnlock(gServeLock);
 
-  const IOOptionBits options = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared);
-  const uint64_t ringBytes = kPianoCameraSlots * uint64_t(kPianoCameraSlotBytes);
-  // The ring is CPU copy transport, never a DMA target. Sharing supplies runtime
+  IOOptionBits options = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared);
+  if (gArgs.directRing) options |= IOOptionBits(kIOMemoryMapperNone);
+  const uint64_t ringBytes = kLiveRingBytes;
+  // Sharing supplies runtime
   // page alignment; an explicit alignment above page_size makes IOBMD physically
   // contiguous (16 KiB alignment did so on our 4 KiB-page kernel).
   auto *ring = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, options,

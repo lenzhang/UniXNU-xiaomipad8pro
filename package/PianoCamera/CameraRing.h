@@ -4,6 +4,9 @@
 
 namespace pianocamera {
 
+constexpr uint32_t kLiveRingBytes = kPianoCameraSlots * kPianoCameraSlotBytes;
+constexpr uint32_t liveSlotOffset(unsigned slot) { return slot * kPianoCameraSlotBytes; }
+
 // Access under the service lock. The worker owns a writing slot between
 // reservation and publication, and userspace owns a held slot until release.
 struct LiveRing {
@@ -36,6 +39,31 @@ struct LiveRing {
       return i;
     }
     return kPianoCameraSlots;
+  }
+
+  // Direct NV12 uses the DMA slot index. Private DMA slots are dropped. The copy callback runs only on the legacy path.
+  template <class Copy>
+  unsigned stagePix(uint32_t bytes, unsigned dmaSlot, const uint8_t *copySource, Copy copy)
+  {
+    if (copySource) {
+      const unsigned slot = reserve(bytes);
+      if (slot < kPianoCameraSlots) copy(slot, copySource, bytes);
+      return slot;
+    }
+    if (!active || !bytes || bytes > kPianoCameraSlotBytes || dmaSlot >= kPianoCameraSlots ||
+        slots_[dmaSlot].state != free)
+      return kPianoCameraSlots;
+    slots_[dmaSlot].state = writing;
+    return dmaSlot;
+  }
+
+  // The DMA worker samples this under the service lock before completing the current target.
+  unsigned freeSlots() const
+  {
+    unsigned mask = 0;
+    for (unsigned slot = 0; slot < kPianoCameraSlots; ++slot)
+      if (slots_[slot].state == free) mask |= 1u << slot;
+    return mask;
   }
 
   void discardWrite(unsigned slot) { slots_[slot].state = free; }

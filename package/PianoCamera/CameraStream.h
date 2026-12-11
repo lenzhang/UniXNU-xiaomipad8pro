@@ -47,6 +47,7 @@
 #include "Gt9764.h"
 #include "CameraAf.h"
 #include "CameraPix.h"
+#include "CameraRing.h"
 #include "CameraTables.h"   // generated from data/camera (tooling/camera/sensor-tables.py header)
 
 namespace pianocamera {
@@ -70,7 +71,7 @@ struct StreamOptions {
   bool ae50Hz = true;              // live: piano-camera-ae-mains=0 disables the shutter grid
   bool rearFocus = false;          // live rear scene, opted in at boot
   // The Spectra pixel path (piano-camera-pix=1; live application streams only): full CSID IPP -> TFE -> NV12 slots (CameraPix.h).
-  bool pix = false;
+  bool pix = false, directRing = false;
   unsigned pixWidth = 1920, pixHeight = 1080;
   unsigned pixFlip = 3;            // the rear's orientation register on this path: both flips (its 180 degree mount)
   // On the pixel path only (piano-camera-af=1): continuous contrast autofocus of the rear lens on the NV12 luma (CameraAf.h), and
@@ -275,6 +276,8 @@ struct Dma {
   uint64_t *tables = nullptr;
   void *cookie = nullptr;
   void *tableCookie = nullptr;
+  uint8_t *sharedCpu = nullptr;
+  void *sharedCookie = nullptr;
 };
 
 // The camera worker owns the lease. Only its safe teardown path can set an idle deadline.
@@ -1050,20 +1053,33 @@ class Stream {
                                                                 : "the mode does not fit the guarded RAW10 window");
     r_.frameBytes = layout.payload;
     r_.bytes = layout.arena;
-    if (!ops.dmaAlloc(r_.bytes, true, d_)) return fail(kStepL3Memory, StreamFailure::memory);
+    const uint32_t privateOffset = pixOn() && opt.directRing ? kLiveRingBytes : 0;
+    const uint32_t privateBytes = uint32_t(r_.bytes) - privateOffset;
+    const bool allocated = privateOffset ? ops.dmaAllocDirect(privateBytes, uint32_t(r_.bytes), d_)
+                                         : ops.dmaAlloc(privateBytes, true, d_);
+    if (!allocated) return fail(kStepL3Memory, StreamFailure::memory);
     u_.dma = true;
-    if (!d_.cpu || d_.bytes < r_.bytes || !d_.tables)
+    if (!d_.cpu || d_.bytes < privateBytes || !d_.tables || (privateOffset && !d_.sharedCpu))
       return fail(kStepL3Memory, StreamFailure::memory, "invalid DMA allocation");
     const uint64_t paLimit = 1ull << iova::kPaBits[plan_.window.pasize];
     {
       iova::Window w;
       if (!iova::buildWindow(w, d_.tables, d_.tablePa, uint32_t(r_.bytes), kIovaWindowBase, paLimit,
-                             [this](uint32_t off) { return ops.dmaPage(d_, off); }))
+                             [this, privateOffset](uint32_t off) {
+                               return off < privateOffset ? ops.dmaSharedPage(d_, off) : ops.dmaPage(d_, off - privateOffset);
+                             },
+                             [this, privateOffset](uint32_t off) {
+                               return off >= privateOffset || off % kPianoCameraSlotBytes < pix::frameSlotBytes(g_);
+                             }))
         return fail(kStepL3Memory, StreamFailure::memory, "invalid DMA or table page for the SMMU output size");
       r_.pa = iova::translate(w, kIovaWindowBase);
-      memset(d_.cpu, 0, r_.frameBytes);
-      memset(d_.cpu + r_.frameBytes, 0xa5, size_t(r_.bytes - r_.frameBytes));
-      ops.cacheClean(d_.cpu, r_.bytes);
+      const uint32_t guard = r_.frameBytes - privateOffset;
+      memset(d_.cpu, 0, guard);
+      memset(d_.cpu + guard, 0xa5, privateBytes - guard);
+      ops.cacheClean(d_.cpu, privateBytes);
+      if (privateOffset)
+        for (unsigned slot = 0; slot < kPianoCameraSlots; ++slot)
+          ops.cacheClean(d_.sharedCpu + liveSlotOffset(slot), pix::frameSlotBytes(g_));
       ops.cacheClean(d_.tables, iova::tableBytes(uint32_t(r_.bytes)));
       // Wiring a new backing can sleep. Refresh the route after allocating and filling it.
       plan_ = planRoute(kSmmuBytes, opt.dramTop, [this](uint32_t off) { return ops.rd(kSmmu + off); });
@@ -1444,11 +1460,14 @@ class Stream {
 
   bool guardIntact()
   {
-    ops.cacheInvalidate(d_.cpu + r_.frameBytes, r_.bytes - r_.frameBytes);
-    for (uint64_t i = r_.frameBytes; i < r_.bytes; ++i)
-      if (d_.cpu[i] != 0xa5) {
-        r_.stats.guardFirstBad = uint32_t(i - r_.frameBytes);
-        guardBadValue_ = d_.cpu[i];
+    const uint32_t privateOffset = d_.sharedCpu ? kLiveRingBytes : 0;
+    const uint8_t *guard = d_.cpu + (r_.frameBytes - privateOffset);
+    const uint32_t bytes = uint32_t(r_.bytes - r_.frameBytes);
+    ops.cacheInvalidate(guard, bytes);
+    for (uint32_t i = 0; i < bytes; ++i)
+      if (guard[i] != 0xa5) {
+        r_.stats.guardFirstBad = i;
+        guardBadValue_ = guard[i];
         return false;
       }
     return true;
@@ -2234,6 +2253,15 @@ class Stream {
   {
     constexpr uint32_t limit = iova::kWindowEnd - kIovaWindowBase, guard = 256u << 10;
     if (!pix::plan(r_.width, r_.height, opt.pixWidth, opt.pixHeight, g_)) return false;
+    if (opt.directRing) {
+      if (g_.frameBytes > kPianoCameraSlotBytes) return false;
+      // Two private targets allow an arm before CPU reads even with all shared slots leased or queued.
+      slots_.reset(kPianoCameraSlots + 2);
+      const uint32_t payload = kLiveRingBytes + 2 * pix::frameSlotBytes(g_);
+      r_.pixSlots = slots_.count();
+      layout = {g_.stride, g_.stride, payload, payload + guard};
+      return true;
+    }
     const uint64_t want = uint64_t(pix::frameSlotBytes(g_)) * kPixSlotsWanted + guard;
     uint64_t arena = (want + kIovaBlockBytes - 1) & ~uint64_t(kIovaBlockBytes - 1);
     if (arena > limit) return false;
@@ -2243,6 +2271,13 @@ class Stream {
     r_.pixSlots = slots_.count();
     layout = {g_.stride, g_.stride, uint32_t(arena - guard), uint32_t(arena)};
     return true;
+  }
+
+  uint32_t pixOffset(unsigned slot) const
+  {
+    if (!d_.sharedCpu) return slot * pix::frameSlotBytes(g_);
+    if (slot < kPianoCameraSlots) return liveSlotOffset(slot);
+    return kLiveRingBytes + (slot - kPianoCameraSlots) * pix::frameSlotBytes(g_);
   }
 
   void pixClear(uint32_t top, uint32_t buf, uint32_t rx, uint32_t ipp)
@@ -2279,13 +2314,14 @@ class Stream {
   // The next free slot's addresses into both write masters. False when no slot is free (the frame is then lost).
   bool pixArm()
   {
-    const unsigned slot = slots_.arm();
+    const unsigned slot = slots_.arm(d_.sharedCpu ? kPianoCameraSlots : pix::Slots::kMax);
     if (slot == pix::Slots::kNone) {
       ++r_.pixNoSlot;
       return false;
     }
     uint32_t y = 0, c = 0;
-    if (!pix::frameAddr(g_, r_.busAddr, slot, y, c)) return fail(kStepL3Stream, StreamFailure::memory, "pix: a slot address");
+    if (!pix::frameAddr(g_, r_.busAddr + pixOffset(slot), y, c))
+      return fail(kStepL3Stream, StreamFailure::memory, "pix: a slot address");
     putQuiet(t_->tfe + pix::wm(pix::kWmFdY) + pix::kWmImageAddr, y);
     putQuiet(t_->tfe + pix::wm(pix::kWmFdC) + pix::kWmImageAddr, c);
     return true;
@@ -2525,6 +2561,13 @@ class Stream {
     if (opt.frontPortrait && !rear_) ops.note("pix 3a sensor=2: portrait metering (exposure from the head-and-shoulders region alone)");
     afBegin();
     while (waitPix()) {
+      const bool direct = d_.sharedCpu != nullptr;
+      if (direct) {
+        // Release can run on a client thread. Only the worker changes ISP slot ownership.
+        const unsigned free = ops.liveFreeSlots();
+        for (unsigned slot = 0; slot < kPianoCameraSlots; ++slot)
+          if (free & (1u << slot)) slots_.release(slot);
+      }
       // The completed slot is the armed one. Arm the next before reading this one: only register writes stand between this
       // BUF_DONE and the next frame's start.
       const unsigned done = slots_.complete();
@@ -2534,7 +2577,9 @@ class Stream {
         continue;
       }
       if (!checkLiveDma(kStepL3Stream) || ops.liveCancelled()) break;
-      const uint8_t *frame = d_.cpu + uint64_t(done) * pix::frameSlotBytes(g_);
+      const uint32_t offset = pixOffset(done);
+      const uint8_t *frame = offset < kLiveRingBytes && direct ? d_.sharedCpu + offset
+                                                              : d_.cpu + (offset - (direct ? kLiveRingBytes : 0));
       ops.cacheInvalidate(frame, g_.frameBytes);
       if (r_.bufDone <= 3 || (opt.liveDiagnostics && r_.bufDone <= 20)) {
         const uint8_t *uv = frame + g_.yBytes, *mid = frame + size_t(g_.outH / 2) * g_.stride + g_.outW / 2;
@@ -2542,8 +2587,9 @@ class Stream {
                  rear_ ? 1 : 2, r_.bufDone, done, (unsigned long long)sequence_, frame[0], frame[1], frame[2], frame[3], mid[0], mid[1],
                  mid[2], mid[3], uv[0], uv[1], uv[2], uv[3], slots_.armed());
       }
+      bool publishedDirect = false;
       if (sofTicks_ && sequence_ > completedSequence_) {
-        ops.livePix(frame, g_, r_, sequence_, sofTicks_, sequence_ - completedSequence_ - 1);
+        publishedDirect = ops.livePix(done, direct ? nullptr : frame, g_, r_, sequence_, sofTicks_, sequence_ - completedSequence_ - 1);
         completedSequence_ = sequence_;
       } else {
         ops.livePaced(1);
@@ -2557,7 +2603,7 @@ class Stream {
       } else if (aeOn() && r_.bufDone >= nextControl && s.sensorBusReady() && pixControl(frame, shutter, meter)) {
         nextControl = r_.bufDone + 3;
       }
-      slots_.release(done);
+      if (!publishedDirect) slots_.release(done);
       if (ops.liveCancelled()) break;
     }
     afEnd();
