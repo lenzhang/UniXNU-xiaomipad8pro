@@ -209,7 +209,7 @@ retirement_gui_domains() {
 
 launchctl_print_absent() {
   case "$1:$2" in
-    3:*|113:*|*"Could not find service "*|*"Could not find domain "*) return 0 ;;
+    3:*|113:*|125:*|*"Could not find service "*|*"Could not find domain "*|*"Domain does not support specified action"*) return 0 ;;
     *) return 1 ;;
   esac
 }

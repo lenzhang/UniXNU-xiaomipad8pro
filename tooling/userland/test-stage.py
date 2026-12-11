@@ -693,6 +693,8 @@ def receipt_query_tests(tmp):
         ('enoent', 113, '113: Could not find service', 0),
         ('missing-service', 1, f'Could not find service "{label}" in domain', 0),
         ('missing-domain', 1, 'Could not find domain for system', 0),
+        ('unsupported-domain', 125, 'Could not print domain: 125: Domain does not support specified action', 0),
+        ('unsupported-action', 1, 'Domain does not support specified action', 0),
         ('eio', 5, '5: Input/output error', 0),
         ('dscl', 113, '113: Could not find service', 1),
     )
@@ -717,7 +719,8 @@ def receipt_query_tests(tmp):
             write(rig.tmp / 'bin/launchctl', shim, 0o755)
             rig.env.update(PRINT_RC=str(rc), PRINT_DETAIL=detail, DSCL_FAIL=str(dscl_fail))
             rig.files([])
-            code, output = rig.run('--boot', installer=installer)
+            mode = '--live' if name.startswith('unsupported-') else '--boot'
+            code, output = rig.run(mode, installer=installer)
             if rc == 5 or dscl_fail:
                 diagnostic = 'could not enumerate local login accounts' if dscl_fail else detail
                 kept = (code == 1 and '--boot done: failed' in output and diagnostic in output
@@ -727,7 +730,7 @@ def receipt_query_tests(tmp):
                 check(kept, f'{tag}: query failure leaves jobs, plist, receipt and saved original for retry'
                       + ('' if kept else f'\n{output}'))
             else:
-                check(code == 0 and '--boot done: ok' in output and not path.exists() and not receipt.read_bytes()
+                check(code == 0 and f'{mode} done: ok' in output and not path.exists() and not receipt.read_bytes()
                       and not rig.loaded() and f'bootout {first_service}' not in rig.calls and detail not in output,
                       f'{tag}: an absent service or domain permits quiet retirement' + (f'\n{output}' if code else ''))
 
