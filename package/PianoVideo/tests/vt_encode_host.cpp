@@ -159,6 +159,8 @@ struct NativeScript {
   std::atomic<bool> ignoreKeyFrame{false}, oversizeOutput{false};
   uint32_t bitrate = 0, gop = 0;
   uint32_t encoderCodec = 0;
+  enc::Settings preparedSettings;
+  bool wideHevc = false;
   unsigned outputCount = 0;
   bool paused = false;
   struct Submission { uint64_t timestamp; bool forceKeyFrame; };
@@ -211,7 +213,7 @@ Bytes hevcAccessUnit(bool first)
 
 extern "C" {
 bool piano_video_native_ready(){return true;}
-bool piano_video_native_wide_hevc(){return false;}
+bool piano_video_native_wide_hevc(){return iris.wideHevc;}
 bool piano_video_native_wide_avc(){return false;}
 int piano_video_native_open(uint32_t *sid){
   std::lock_guard guard(iris.lock);
@@ -263,15 +265,17 @@ int piano_video_native_encoder_reserve(uint32_t codec, uint32_t *sid) {
   return rc == -16 ? native::AdmissionCapacity : rc;
 }
 int piano_video_native_encoder_prepare(uint32_t sid,const enc::Settings *settings,uint32_t width,uint32_t height) {
-  assert(width == geometry.width && height == geometry.height);
   std::lock_guard guard(iris.lock);
   assert(settings->codec == iris.encoderCodec);
-  if (settings->codec == enc::CodecEncodeHevc) assert(enc::admitted(*settings));
+  assert((width == geometry.width && height == geometry.height) ||
+         (iris.wideHevc && settings->codec == enc::CodecEncodeHevc && width == 3840 && height == 2160));
+  if (!enc::admitted(*settings)) return kErrArgument;
   const int slot = iris.slots.find(sid, stream::Kind::Encode);
   assert(slot >= 0 && iris.slots.lease[slot].start(sid) && iris.inputs.empty() && !iris.paused);
   iris.outputCount = 0;
   iris.bitrate = settings->bitrate;
   iris.gop = settings->gop;
+  iris.preparedSettings = *settings;
   ++iris.prepares;
   return 0;
 }
@@ -465,14 +469,17 @@ struct Harness {
     parameter(b, cc(",cid"), cc("=pls"), plistBytes(p, p.string(id)));
     return b;
   }
-  void create(bool hevc = false, const char *hostID = nullptr) {
+  void create(bool hevc = false, const char *hostID = nullptr, uint32_t width = geometry.width, uint32_t height = geometry.height) {
     auto b = createRequest(hevc ? cc("hvc1") : cc("avc1"), hostID ? hostID : hevc ? vtencode::HevcHostID : vtencode::HostID);
     assert(!send(b));
     expect(cc("+enc"), 0);
-    b = request(cc("esta"));
+    configure(width, height);
+  }
+  void configure(uint32_t width, uint32_t height, bool tenBit = false) {
+    auto b = request(cc("esta"));
     Bytes dimensions(8);
-    put32(dimensions.data(), geometry.width);
-    put32(dimensions.data()+4, geometry.height);
+    put32(dimensions.data(), width);
+    put32(dimensions.data()+4, height);
     parameter(b, cc(",vdi"), cc("=wxh"), dimensions);
     assert(!send(b));
     auto attrs = receive();
@@ -481,13 +488,17 @@ struct Harness {
     const auto pb = m.get(cc(",pba"), cc("=pls"));
     assert(pb);
     const e2host::PlistView p(*pb);
-    const auto formats = p.references(p.key(p.top, "PixelFormatType").value(), false);
-    assert(formats && formats->size() == 3);
-    assert(p.integer((*formats)[0]) == enc::k420v);
-    assert(p.integer((*formats)[1]) == enc::k420f);
-    assert(p.integer((*formats)[2]) == enc::kBgra);
-    assert(p.integer(p.key(p.top, "Width").value()) == 1920);
-    assert(p.integer(p.key(p.top, "Height").value()) == 1080);
+    const auto format = p.key(p.top, "PixelFormatType").value();
+    if (tenBit) assert(p.integer(format) == enc::kX420);
+    else {
+      const auto formats = p.references(format, false);
+      assert(formats && formats->size() == 3);
+      assert(p.integer((*formats)[0]) == enc::k420v);
+      assert(p.integer((*formats)[1]) == enc::k420f);
+      assert(p.integer((*formats)[2]) == enc::kBgra);
+    }
+    assert(p.integer(p.key(p.top, "Width").value()) == width);
+    assert(p.integer(p.key(p.top, "Height").value()) == height);
     expect(cc("esta"), 0);
   }
   Bytes frame(Time pts = Pts, const Uuid &uuid = SessionID, int64_t token = Token, unsigned atoms = 0) {
@@ -886,7 +897,7 @@ void rateControlAndTenBit()
     h.control(cc("einv"), 0);
     h.waitWorker();
   }
-  // Main10 and PQ are refused while the gate is closed (the default).
+  // Main10 and PQ are refused while the capability is disabled.
   {
     Harness h;
     h.create();
@@ -897,8 +908,7 @@ void rateControlAndTenBit()
     h.control(cc("einv"), 0);
     h.waitWorker();
   }
-  // Gate open: the HEVC inventory names Main10, a live HEVC session negotiates x420 and
-  // defaults to Main10; AVC stays on the 8-bit lane and refuses the HDR transfers.
+  // The HEVC inventory names Main10 and an explicit Main10 profile negotiates x420.
   piano_video_enc_10bit = 1;
   {
     iris.args = HevcEnabled;
@@ -919,19 +929,9 @@ void rateControlAndTenBit()
     assert(profiles && profiles->size() == 3 && *p.string((*profiles)[2]) == "HEVC_Main10_AutoLevel");
     assert(!h.send(h.createRequest(cc("hvc1"), vtencode::HevcHostID)));
     h.expect(cc("+enc"), 0);
-    // Live HEVC sessions negotiate P010 while the lane is open.
-    auto esta = h.request(cc("esta"));
-    Bytes dims(8);
-    put32(dims.data(), geometry.width);
-    put32(dims.data() + 4, geometry.height);
-    e2host::parameter(esta, cc(",vdi"), cc("=wxh"), dims);
-    assert(!h.send(esta));
-    auto attrs = h.receive();
-    Message em;
-    assert(em.read(attrs) && em.h.type == cc("Epba"));
-    const e2host::PlistView pa(*em.get(cc(",pba"), cc("=pls")));
-    assert(pa.integer(pa.key(pa.top, "PixelFormatType").value()) == 0x78343230u);   // x420
-    h.expect(cc("esta"), 0);
+    assert(!h.send(setValue(h, "ProfileLevel", [](Plist &q) { return q.string("HEVC_Main10_AutoLevel"); })));
+    h.expect(cc("eset"), 0);
+    h.configure(geometry.width, geometry.height, true);
     // PQ/HLG ride this lane: the session carries the described BT.2020 container
     // (transfer 16/18, primaries/matrix 9) in its packed SIGNAL_COLOR_INFO.
     assert(!h.send(setValue(h, "TransferFunction", [](Plist &q) { return q.string("SMPTE_ST_2084"); })));
@@ -944,6 +944,8 @@ void rateControlAndTenBit()
     assert(*e2host::PlistView(*copyValue(h, "TransferFunction")).string(0) == "ITU_R_709_2");
     assert(!h.send(setValue(h, "TransferFunction", [](Plist &q) { return q.string("SMPTE_ST_2084"); })));
     h.expect(cc("eset"), 0);
+    h.control(cc("epfr"), 0);
+    assert(iris.preparedSettings.profile == enc::HevcMain10 && iris.preparedSettings.tenBit);
     h.control(cc("einv"), 0);
     h.waitWorker();
   }
@@ -959,8 +961,37 @@ void rateControlAndTenBit()
   }
   piano_video_enc_10bit = 0;
   iris.args = Enabled;
-  assert(iris.closes == closes + 2 && iris.legacySlot().phase == stream::Owner::Idle);   // the two prepared (CBR/CQ) sessions
+  assert(iris.closes == closes + 3 && iris.legacySlot().phase == stream::Owner::Idle);
   iris.closes = closes;
+}
+
+void hevcDefaultPrepare()
+{
+  const auto prepares = iris.prepares.load(), closes = iris.closes.load();
+  iris.args = HevcEnabled;
+  iris.wideHevc = true;
+  for (const unsigned gate : {0u, 1u}) {
+    piano_video_enc_10bit = gate;
+    for (const bool wide : {false, true}) {
+      Harness h;
+      h.create(true, nullptr, wide ? 3840 : 1920, wide ? 2160 : 1080);
+      // No property writes between creation, negotiation and PrepareToEncodeFrames.
+      h.control(cc("epfr"), 0);
+      h.control(cc("epfr"), 0);
+      const auto &settings = iris.preparedSettings;
+      assert(settings.profile == enc::HevcMain && settings.level == enc::LevelHevc50 && !settings.tenBit);
+      assert(settings.fps == 30 && settings.bitrate == 2000000);
+      h.control(cc("einv"), 0);
+      h.waitWorker();
+      assert(iris.legacySlot().phase == stream::Owner::Idle);
+    }
+  }
+  piano_video_enc_10bit = 0;
+  iris.wideHevc = false;
+  iris.args = Enabled;
+  assert(iris.prepares == prepares + 4 && iris.closes == closes + 4);
+  iris.closes = closes;
+  puts("VT HEVC default prepare PASS: 1080p and UHD, with and without Main10 capability");
 }
 
 void encodeAndFlush()
@@ -1376,9 +1407,8 @@ void frameTokenEcho()
   }
 }
 
-// REA-vt-encode-12902: Apple's guest (AppendPixelBufferAndIOSurfaceAttachments, sub_196ff86c0) always appends ,pat
-// (CVBufferGetAttachments) and, when set, ,bat and ,dp0..,dp4. The exact 4/5-field count refused every real frame with
-// -12902. A known attachment atom counts once with its type; the core atoms stay strict and unknown atoms stay refused.
+// The guest can append CVPixelBuffer and IOSurface metadata to required frame atoms.
+// Only the transport interprets the outer framing of metadata the encoder doesn't use.
 void frameAttachmentAtoms()
 {
   iris.args = HevcEnabled;
@@ -1392,26 +1422,6 @@ void frameAttachmentAtoms()
       h.expect(cc("efrm"), vtencode::Parameter);
     };
     auto extra = [](Bytes &b, uint32_t key, uint32_t type, size_t bytes) { parameter(b, key, type, Bytes(bytes, 0x5a)); };
-    // An unknown atom, a known key with the wrong type and a key past ,dp4 are refused, alone and beside the guest's set.
-    auto bad = h.frame();
-    extra(bad, cc(",zzz"), cc("=dat"), 8);
-    refused(bad);
-    bad = h.frame();
-    extra(bad, cc(",pat"), cc("=dat"), 132);
-    refused(bad);
-    bad = h.frame();
-    extra(bad, cc(",bat"), cc("=pls"), 8);
-    refused(bad);
-    bad = h.frame();
-    extra(bad, cc(",dp5"), cc("=dat"), 64);
-    refused(bad);
-    bad = h.frame(Pts, SessionID, Token, kGuest);
-    extra(bad, cc(",zzz"), cc("=dat"), 8);
-    refused(bad);
-    bad = h.frame(Pts, SessionID, Token, kGuest);
-    appendKeyFrameOption(bad, true);
-    extra(bad, cc(",dp5"), cc("=dat"), 64);
-    refused(bad);
     // An attachment never stands in for a bad core atom: the count matches and the core check refuses.
     auto made = [&](const Uuid &pixel, Time pts, Time duration) {
       auto b = h.request(cc("efrm"));
@@ -1426,7 +1436,7 @@ void frameAttachmentAtoms()
     refused(made(PixelID, Time{0, 0, 0, 0}, Duration));    // an invalid PTS
     refused(made(PixelID, Pts, Time{-1001, 30000, 1, 0})); // a negative duration
     // ,fpr beside the attachments is judged by its dictionary, exactly as without them.
-    bad = h.frame(Pts, SessionID, Token, kGuest);
+    auto bad = h.frame(Pts, SessionID, Token, kGuest);
     appendKeyFrameOption(bad, true, true);
     refused(bad);
     bad = h.frame(Pts, SessionID, Token, kGuest);
@@ -1442,27 +1452,19 @@ void frameAttachmentAtoms()
     attachments(bad, kPat);
     assert(h.send(bad, SurfaceID));
     h.empty();
-    // The efrm check alone refuses the same bytes: the count is above the expected one.
-    Header head;
-    assert(header(bad.data(), uint32_t(bad.size()), head));
-    vtencode::Message wire{head, bad.data(), uint32_t(bad.size())};
-    const uint8_t *at = bad.data() + HeaderBytes;
-    for (Atom field; next(at, bad.data() + bad.size(), field);) ++wire.fields;
-    const uint32_t ids[vtcontract::kMaxSidebandSurfaces] = {SurfaceID};
-    auto *s = static_cast<Client *>(h.client)->encoderSession;
-    IOLockLock(s->lock);
-    assert(!encoder::sessionMessage(*s, wire, ids, 1));
-    IOLockUnlock(s->lock);
-    h.expect(cc("efrm"), vtencode::Parameter);
     assert(iris.submits == submits && maps == mapsBefore && iris.reserves == reserves && iris.prepares == prepares);
-    // The old shapes, the probe's exact one, the guest's full one and every attachment atom: each frame reaches the
-    // encoder and completes; a forced key frame rides the same atoms.
+    // The bare frame, the guest's formats and new metadata all reach the encoder.
     const struct { unsigned atoms; bool force; } shapes[] = {
         {0, false}, {kProbe, false}, {kGuest, false}, {kEvery, false}, {kGuest, true}};
     unsigned count = 0;
     for (const auto &[atoms, force] : shapes) {
       auto b = h.frame(Pts, SessionID, Token, atoms);
-      if (force) appendKeyFrameOption(b, true);
+      if (!atoms) extra(b, cc(",pat"), cc("=dat"), 132);
+      if (force) {
+        appendKeyFrameOption(b, true);
+        extra(b, cc(",dp5"), cc("=dat"), 64);
+        extra(b, cc(",zzz"), cc("=dat"), 8);
+      }
       assert(!h.send(b, SurfaceID));
       h.expect(cc("efrm"), 0);
       const bool sync = !count || force;
@@ -1614,6 +1616,7 @@ int main()
   encodeAndFlush();
   appProperties();
   rateControlAndTenBit();
+  hevcDefaultPrepare();
   badOutputAndDeath();
   hevcEncode();
   forcedKeyFrames();

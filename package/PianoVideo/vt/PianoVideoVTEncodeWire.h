@@ -290,17 +290,16 @@ constexpr ProfileLevel HevcProfileLevels[] = {
 };
 constexpr unsigned HevcProfileLevelCount = 2;   // without Main10
 
-// With no client ProfileLevel the session runs the firmware default: AVC High 5.0, HEVC Main 5.0
-// (Main10 once the 10-bit lane is live, since that lane negotiates P010 only).
+// With no client ProfileLevel, use 8-bit AVC High 5.0 or HEVC Main 5.0.
 constexpr unsigned AvcDefaultProfileLevel = [] {
   for (unsigned i = 0; i < AvcProfileLevelCount; ++i)
     if (!__builtin_strcmp(AvcProfileLevels[i].name, "H264_High_AutoLevel")) return i;
   return 0u;
 }();
 
-inline unsigned defaultProfileLevel(uint32_t codec)
+constexpr unsigned defaultProfileLevel(uint32_t codec)
 {
-  return codec == enc::CodecEncodeAvc ? AvcDefaultProfileLevel : tenBitLane() ? 2u : 0u;
+  return codec == enc::CodecEncodeAvc ? AvcDefaultProfileLevel : 0u;
 }
 
 inline unsigned profileLevelCount(const enc::Settings &s)

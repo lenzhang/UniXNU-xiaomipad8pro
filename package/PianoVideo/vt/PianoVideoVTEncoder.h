@@ -603,9 +603,6 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
     if (rc) return answer(rc);
     s.width = g.width;
     s.height = g.height;
-    // The 10-bit lane (machdep.piano_video_enc_10bit): live HEVC sessions negotiate P010
-    // (kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) at this negotiation and default to Main10.
-    s.settings.tenBit = s.isHevc() && tenBitLane();
     if (!pixelAttributes(s)) return answer(Malfunction);
     const int answered = answer(0);
     if (!answered) s.configured = true;
@@ -624,17 +621,10 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
     const auto *token = m.fixed(cc(",frm"), cc("=s64"), 8);
     const auto *pixel = m.fixed(cc(",uui"), cc("=uui"), 16);
     const bool options = m.has(cc(",fpr"));
-    // The guest's AppendPixelBufferAndIOSurfaceAttachments trails the core atoms with the pixel buffer's attachments
-    // (REA-vt-encode-12902): ,pat (the CV buffer attachments), the bulk block ,bat and the IOSurface data properties
-    // ,dp0..,dp4. The encoder never reads them: each known atom counts once and must carry its type, and an atom
-    // outside this set still fails the count. The transport's duplicate-key rule refuses a repeated one before this.
-    constexpr uint32_t Attachments[][2] = {{cc(",pat"), cc("=pls")}, {cc(",bat"), cc("=dat")},
-                                           {cc(",dp0"), cc("=dat")}, {cc(",dp1"), cc("=dat")}, {cc(",dp2"), cc("=dat")},
-                                           {cc(",dp3"), cc("=dat")}, {cc(",dp4"), cc("=dat")}};
-    unsigned expected = 4 + unsigned(options);
-    for (const auto &attachment : Attachments) expected += unsigned(m.get(attachment[0], attachment[1]).value != nullptr);
+    // The transport bounds and deduplicates atoms. Pixel-buffer and
+    // IOSurface attachments are opaque to the encoder.
     Time pts, duration;
-    if (!token || !pixel || zeroUuid(pixel) || surfaces != 1 || !ids || !ids[0] || m.fields != expected ||
+    if (!token || !pixel || zeroUuid(pixel) || surfaces != 1 || !ids || !ids[0] ||
         !pts.read(m, cc(",pts")) || !pts.numeric() ||
         !duration.read(m, cc(",dur")) || !duration.validDuration()) return answer(Parameter);
     bool forceKeyFrame = false;
@@ -770,11 +760,8 @@ int dispatch(Client *c, const Header &h, const uint8_t *bytes, uint32_t size, co
       return answer(Allocation);
     }
     s->client = c;
-    if (hevc) {
-      s->settings.codec = enc::CodecEncodeHevc;
-      s->settings.profile = enc::HevcMain;
-      s->settings.level = enc::LevelHevc50;
-    }
+    s->settings.codec = hevc ? enc::CodecEncodeHevc : enc::CodecEncodeAvc;
+    derive(s->hints, s->settings);   // the built-in Hints are admitted in both codecs
     memcpy(s->uuid, h.uuid, sizeof s->uuid);
     const bool sent = sendCreated(*s, h, *p);
     delete p;
