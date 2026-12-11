@@ -1849,7 +1849,7 @@ int prepareEncoderArena(unsigned slot, uint32_t sid, const enc::Settings &settin
   tx.streaming = streaming;
   if (streaming && gEnc.direct) {
     tx.inputTables = &core.tables;
-    tx.syncInputBank = [](Bringup<KernelHw> &o) { return vsmmu::tlbSync(o.ops, o.plan.cb()); };
+    tx.syncInputBank = [](Bringup<KernelHw> &o) { return vsmmu::tlbSync(o.ops, o.plan.cb(), frameLogging()); };
   }
   tx.sessionId = sid;
   if (!gNativeDispatcher.attach(slot, tx)) {
