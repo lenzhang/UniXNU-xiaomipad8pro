@@ -178,17 +178,29 @@ has() {
   stat -f '%Su:%Sg 0%Lp' "$1" 2> /dev/null
 }
 
+loginwindow_domain() {
+  local status=0
+  LC_ALL=C launchctl print gui/0 >/dev/null 2>&1 || status=$?
+  # Some launchd versions refuse to print the LoginWindow domain even when
+  # bootstrap can reach it. Try it when the console is still owned by root.
+  case "$status" in
+    0) echo gui/0 ;;
+    125) if [ "$(stat -f %u "$R/dev/console" 2>/dev/null)" = 0 ]; then echo gui/0; fi ;;
+  esac
+  return 0
+}
+
 domain_of() {   # domain_of KIND: system, gui/<uid> of the console user, or nothing (an agent with nobody logged in)
   if [ "$1" = daemon ]; then echo system; return; fi
   case "${2:-}" in
     com.unixnu.piano-osk-watch-loginwindow|com.unixnu.piano-rotated-loginwindow)
-      if launchctl print gui/0 >/dev/null 2>&1; then echo gui/0; fi
+      loginwindow_domain
       return ;;
   esac
   u=$(stat -f %u "$R/dev/console" 2> /dev/null || echo 0)
   if [ "$u" != 0 ]; then echo "gui/$u"
-  elif [ "${2:-}" = com.unixnu.piano-osk-watch ] && launchctl print gui/0 >/dev/null 2>&1; then
-    echo gui/0   # already at LoginWindow during first install
+  elif [ "${2:-}" = com.unixnu.piano-osk-watch ]; then
+    loginwindow_domain   # already at LoginWindow during first install
   fi
 }
 
@@ -285,7 +297,7 @@ bootstrap_after_bootout() {
         fi ;;
     esac
     printf 'launchctl bootstrap exit %s after %s retries%s\n' "$status" "$retries" "${detail:+: $detail}"
-    return 1
+    return "$status"
   done
 }
 
@@ -837,6 +849,8 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
         if ! detail=$(wait_for_bootout "$d/$label"); then
           say "$label: bootout in $d incomplete: $detail"; FAILED=1
         elif detail=$(bootstrap_after_bootout "$d" "$R$dest"); then say "$label: reloaded in $d (its job file changed)"
+        elif status=$?; [ "$d" = gui/0 ] && launchctl_print_absent "$status" "$detail"; then
+          say "$label: login window unavailable; the next login window loads it"
         elif [ "$on" = 0 ] || disabled "$d" "$label"; then say "$label: off now: booted out of $d"
         else say "$label: bootstrap in $d failed after the bootout: $detail"; FAILED=1; fi ;;
       *) if launchctl kickstart -k "$d/$label" > /dev/null 2>&1; then say "$label: restarted in $d (its files changed)"
@@ -846,8 +860,10 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   fi
   [ "$on" = 1 ] || continue
   if disabled "$d" "$label"; then say "$label: turned off by the owner (launchctl disable): left off"; continue; fi
-  if launchctl bootstrap "$d" "$R$dest" 2> /dev/null; then say "$label: loaded in $d"
-  else say "$label: launchctl bootstrap $d failed"; FAILED=1; fi
+  if detail=$(LC_ALL=C launchctl bootstrap "$d" "$R$dest" 2>&1 >/dev/null); then say "$label: loaded in $d"
+  elif status=$?; [ "$d" = gui/0 ] && launchctl_print_absent "$status" "$detail"; then
+    say "$label: login window unavailable; the next login window loads it"
+  else say "$label: launchctl bootstrap $d failed${detail:+: $detail}"; FAILED=1; fi
 done < "$S/manifest.tsv"
 
 # Complete registration for an existing Aqua session before returning from a

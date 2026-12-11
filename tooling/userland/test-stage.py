@@ -599,6 +599,54 @@ def stale_user_app_tests(tmp):
 
 
 
+def loginwindow_status_tests(tmp):
+    print('2a. LoginWindow domain print status 125')
+    labels = ('com.unixnu.piano-osk-watch-loginwindow', 'com.unixnu.piano-rotated-loginwindow')
+    files = [(f'/Library/LaunchAgents/{label}.plist', '0644',
+              job_plist(label, ['/usr/bin/true'], LimitLoadToSessionType='LoginWindow')) for label in labels]
+    shim = LAUNCHCTL.replace('  print) ', '''  print)
+    if [ "$2" = gui/0 ]; then
+      echo 'Could not print domain: 125: Domain does not support specified action' >&2
+      exit 125
+    fi
+    ''').replace('  bootstrap) ', '''  bootstrap)
+    if [ "$2" = gui/0 ] && [ "$BOOTSTRAP_RC" != 0 ]; then exit "$BOOTSTRAP_RC"; fi
+    ''')
+    for shell in SHELLS:
+        for uid, rc in ((0, 0), (0, 125), (0, 5), (501, 0)):
+            tag = f'{Path(shell).name} uid={uid} bootstrap={rc}'
+            rig = Rig(tmp / Path(shell).name / f'{uid}-{rc}', shell)
+            rig.files([('loginwindow-test', True, files)])
+            write(rig.tmp / 'bin/launchctl', shim, 0o755)
+            write(rig.tmp / 'bin/stat', '''#!/bin/sh
+if [ "$2" = %u ] && [ "$3" = "$PIANO_USERLAND_ROOT/dev/console" ]; then echo "$CONSOLE_UID"; exit 0; fi
+exec /usr/bin/stat "$@"
+''', 0o755)
+            write(rig.tmp / 'bin/sleep', '#!/bin/sh\nexit 0\n', 0o755)
+            rig.env.update(CONSOLE_UID=str(uid), BOOTSTRAP_RC=str(rc))
+            code, output = rig.run('--live')
+            attempts = [call for call in rig.calls if call.startswith('bootstrap gui/0 ')]
+            check(len(attempts) == (2 if uid == 0 else 0), f'{tag}: only a pre-login console attempts bootstrap after print 125')
+            if uid == 0 and rc == 0:
+                check(code == 0 and rig.loaded() == {f'gui/0/{label}' for label in labels},
+                      f'{tag}: both LoginWindow jobs load into the current session')
+                changed = [(dest, mode, job_plist(label, ['/usr/bin/false'], LimitLoadToSessionType='LoginWindow'))
+                           for (dest, mode, _), label in zip(files, labels)]
+                rig.files([('loginwindow-test', True, changed)])
+                rig.env['BOOTSTRAP_RC'] = '125'
+                code, output = rig.run('--live')
+                check(code == 0 and output.count('login window unavailable') == 2 and not rig.loaded(),
+                      f'{tag}: session disappearing during reload defers both jobs')
+            elif rc == 125:
+                check(code == 0 and output.count('login window unavailable') == 2 and not rig.loaded(),
+                      f'{tag}: bootstrap 125 defers both jobs and succeeds')
+            elif rc == 5:
+                check(code == 1 and output.count('launchctl bootstrap gui/0 failed') == 2,
+                      f'{tag}: an unexpected bootstrap error fails the install')
+            else:
+                check(code == 0 and not rig.loaded(), f'{tag}: a logged-in user leaves LoginWindow jobs for the next session')
+
+
 def retirement_installer(rig):
     write(rig.tmp / 'bin/stat', '''#!/bin/sh
 if [ "$2" = %u ] && [ "$3" = "$PIANO_USERLAND_ROOT/dev/console" ]; then echo 501; exit 0; fi
@@ -2342,6 +2390,7 @@ def main():
         manifest_tests(tmp / 'm1')
         installer_tests(tmp / 'i')
         reload_tests(tmp / 'reload')
+        loginwindow_status_tests(tmp / 'loginwindow-status')
         receipt_bootout_tests(tmp / 'receipt-bootout')
         receipt_query_tests(tmp / 'receipt-query')
         charge_default_tests(tmp / 'charge')
