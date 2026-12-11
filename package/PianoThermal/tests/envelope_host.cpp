@@ -5,6 +5,7 @@
 // ceiling's caps once it holds, never above the battery guard's caps, no floor while the battery is warm.
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. envelope_host.cpp -o /tmp/envelope_host && /tmp/envelope_host
 #include "Envelope.h"
+#include "BoardTemps.h"
 #include "Governor.h"
 #include "Cluster.h"
 #include "../../include/PianoDarkIdle.h"
@@ -44,6 +45,7 @@ static uint32_t orTop(unsigned cluster, uint32_t khz) { return khz ? khz : kTop[
     CHECK(t[kEnvelopeCeiling].trigMilli == 45000 && t[kEnvelopeCeiling].clrMilli == 44000);
     CHECK(t[0].trigMilli == 42000);   // nothing below 42 C
   }
+  for (unsigned i = 0; i < kEnvelopeCeiling; ++i) CHECK(kEnvelope1[i].khz >= kEnvelope0[i].khz);
   CHECK(kEnvelopeCeilingMilli + 3000 == kTouchLimitMilli);   // TS1 48 C - 3 C
   CHECK(kEnvelopeBoostLimitMilli == kEnvelopeCeilingMilli && kEnvelopeBoostClearMilli < kEnvelopeBoostLimitMilli);
 }
@@ -66,10 +68,10 @@ static uint32_t orTop(unsigned cluster, uint32_t khz) { return khz ? khz : kTop[
       if (s.khz(Scene::nolimits)) CHECK(orTop(c, env) <= s.khz(Scene::nolimits));
     }
   }
-  // the numbers the analysis quotes (rising): 42 C 2745.6 / 3072, 44 C 1996.8 / 1958.4 against the stock 1555.2 / 1017.6
+  // 42 C 2745.6 / 3072, 44 C 1996.8 / 2246.4 against the stock 1555.2 / 1017.6
   EnvelopeCap e0, e1;
   CHECK(e0.update(0, true, 42000) == 2745600 && e1.update(1, true, 42000) == 3072000);
-  CHECK(e0.update(0, true, 44000) == 1996800 && e1.update(1, true, 44000) == 1958400);
+  CHECK(e0.update(0, true, 44000) == 1996800 && e1.update(1, true, 44000) == 2246400);
   SceneCaps s;
   s.update(0, Skin{true, 44000, kSkinMask});
   CHECK(s.khz(Scene::normal) == 1555200);
@@ -88,8 +90,8 @@ static uint32_t orTop(unsigned cluster, uint32_t khz) { return khz ? khz : kTop[
   CHECK(e.update(1, true, 40999) == 0 && e.step() == -1);  // under 41.0: no cap
   CHECK(e.update(1, true, 45000) == 1017600 && e.atCeiling());
   CHECK(e.update(1, true, 44100) == 1017600 && e.atCeiling());   // the ceiling held down to 44.0
-  CHECK(e.update(1, true, 43990) == 1401600 && !e.atCeiling());  // under 44.0: the 44.5 rung (left under 43.5)
-  CHECK(e.update(1, true, 43400) == 1958400);
+  CHECK(e.update(1, true, 43990) == 1689600 && !e.atCeiling());  // under 44.0: the 44.5 rung (left under 43.5)
+  CHECK(e.update(1, true, 43400) == 2246400);
   CHECK(e.update(0, true, 47000) == 384000 && e.atCeiling());
   CHECK(e.update(0, true, 45500) == 384000);               // the emergency rung held down to 45.0
   CHECK(e.update(0, true, 44900) == 748800 && e.atCeiling());   // then the ceiling, held to 44.0
@@ -130,9 +132,9 @@ static uint32_t orTop(unsigned cluster, uint32_t khz) { return khz ? khz : kTop[
     {42500, {2745600, 3072000}, false},
     {42999, {2745600, 3072000}, false},
     {43000, {2400000, 2438400}, false},
-    {44000, {1996800, 1958400}, false},
-    {44500, {1555200, 1401600}, false},
-    {44999, {1555200, 1401600}, false},
+    {44000, {1996800, 2246400}, false},
+    {44500, {1555200, 1689600}, false},
+    {44999, {1555200, 1689600}, false},
     {45000, {748800, 1017600}, true},
     {47000, {384000, 1017600}, true},
   };
@@ -142,6 +144,79 @@ static uint32_t orTop(unsigned cluster, uint32_t khz) { return khz ? khz : kTop[
       CHECK(skin.update(c, true, point.milliC) == point.khz[c]);
       CHECK(skin.atCeiling() == point.atCeiling);
     }
+  }
+}
+
+[[gnu::noinline]] static void testExteriorSkin()
+{
+  int32_t in[kSkinInputs] = {43700, 34700, 38300, 40400, 62100};
+  const Skin comfort = virtualSkin(in, kSkinMask);
+  const Skin cool = envelopeSkin(comfort, in, kSkinMask);
+  CHECK(comfort.valid && comfort.milliC == 45653);
+  CHECK(cool.valid && cool.milliC == 36700);
+  in[kSkinBattery] = 40400;
+  CHECK(virtualSkin(in, kSkinMask).milliC == 44003);
+  CHECK(envelopeSkin(virtualSkin(in, kSkinMask), in, kSkinMask).milliC == cool.milliC);
+  const Skin loggedBlend{true, 44008, kSkinMask};
+  CHECK(envelopeSkin(loggedBlend, in, kSkinMask).milliC == 36700);
+  CHECK(envelopeSkin(loggedBlend, in, kSkinMask & ~(1u << kSkinQuiet)).milliC == 44008);
+
+  // A charging pack can reach its threshold while the enclosure is cool and both CPU clusters have no skin cap.
+  BatteryGuard guard;
+  CHECK(batteryDemoted(PowerState::acStrong, guard.update(true, 43700)) == PowerState::acStrong);
+  in[kSkinBattery] = 45000;
+  const Skin coolWithWarmPack = envelopeSkin(virtualSkin(in, kSkinMask), in, kSkinMask);
+  CHECK(coolWithWarmPack.milliC == 36700);
+  CHECK(batteryDemoted(PowerState::acStrong, guard.update(true, in[kSkinBattery])) == PowerState::acWeak);
+
+  // A warm enclosure must also engage the rungs when the internal blend is cool.
+  in[kSkinBattery] = in[kSkinCharger] = in[kSkinWifi] = in[kSkinMsm] = 30000;
+  constexpr int32_t quiet[] = {40000, 41000, 41500, 42000, 42500, 43000, 43200, 45000};
+  constexpr int steps[] = {0, 1, 1, 2, 3, 4, 4, 5};
+  for (unsigned d = 0; d < 2; ++d) {
+    EnvelopeCap cap;
+    BoostLatch latch;
+    CHECK(!cap.update(d, coolWithWarmPack.valid, coolWithWarmPack.milliC) && cap.step() == -1);
+    for (unsigned i = 0; i < sizeof quiet / sizeof quiet[0]; ++i) {
+      in[kSkinQuiet] = quiet[i];
+      const Skin blend = virtualSkin(in, kSkinMask);
+      const Skin surface = envelopeSkin(blend, in, kSkinMask);
+      CHECK(blend.milliC < 42000 && surface.valid && surface.milliC == quiet[i] + kExteriorSkinBiasMilli);
+      CHECK(cap.update(d, surface.valid, surface.milliC) == envelopeTable(d)[steps[i]].khz && cap.step() == steps[i]);
+      CHECK(latch.update(surface.valid, surface.milliC, kEnvelopeBoostLimitMilli, kEnvelopeBoostClearMilli) == (steps[i] >= 4));
+    }
+    CHECK(!cap.update(d, cool.valid, cool.milliC) && cap.step() == -1 && orTop(d, cap.khz()) == kTop[d]);
+  }
+}
+
+[[gnu::noinline]] static void testExteriorSensorFaults()
+{
+  constexpr uint64_t now = 20000000;
+  auto board = std::make_unique<adc::Snapshot>();
+  auto reading = std::make_unique<piano_skin_temps>();
+  board->state = PIANO_BOARD_TEMPS_RUNNING;
+  board->periodMs = 5000;
+  reading->version = PIANO_SKIN_TEMPS_VERSION;
+  for (unsigned i = 0; i < adc::kChannelCount; ++i) {
+    board->milliC[i] = 34700;
+    board->atUs[i] = now;
+  }
+  const unsigned q = adc::channelIndex("quiet");
+  const uint32_t all = (1u << adc::kChannelCount) - 1;
+  for (unsigned fault = 0; fault < 4; ++fault) {
+    board->validMask = fault == 0 ? all & ~(1u << q) : all;
+    board->atUs[q] = fault == 1 ? now - 15001000 : now;
+    board->milliC[q] = fault == 2 ? adc::kMaxMilliC + 1 : 34700;
+    board->state = fault == 3 ? PIANO_BOARD_TEMPS_STOPPED : PIANO_BOARD_TEMPS_RUNNING;
+    CHECK(adc::fillSkinTemps(*board, now, reading.get(), adc::kFreshPeriods));
+    const Skin blend{reading->virtual_valid != 0, reading->virtual_milli_c, reading->virtual_used};
+    const Skin surface = envelopeSkin(blend, reading->milli_c, reading->valid);
+    CHECK(!surface.valid && !(reading->valid & (1u << kSkinQuiet)));
+    for (unsigned d = 0; d < 2; ++d) {
+      EnvelopeCap cap;
+      CHECK(cap.update(d, surface.valid, surface.milliC) == envelopeTable(d)[kEnvelopeCeiling].khz && cap.fault() && cap.atCeiling());
+    }
+    CHECK(adc::fillSkinTemps(*board, now, reading.get(), 2, 1) && !reading->virtual_valid);
   }
 }
 
@@ -617,6 +692,8 @@ int main()
   testRisingAgainstComfort();
   testHysteresis();
   testSkinApproach();
+  testExteriorSkin();
+  testExteriorSensorFaults();
   testJunctionTrips();
   testCoolJunctionRecovery();
   testElevatedJunctionEnvelope();

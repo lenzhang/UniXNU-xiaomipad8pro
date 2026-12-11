@@ -103,13 +103,14 @@ struct Sensors {
     adc.state = PIANO_BOARD_TEMPS_RUNNING;
     adc.periodMs = 5000;
     ++adc.rounds;
-    // Equal synthetic thermistor values give the requested proxy through the documented weights and integer rounding.
+    // Equal synthetic thermistors reproduce the stock blend. Policy 1 reads the calibrated quiet channel.
     const int32_t ntc = ((skinMilli - 1600) * 1000 + 942) / 943;
     for (const int channel : adcChannels) {
       adc.validMask |= 1u << channel;
       adc.atUs[channel] = gEnv.now / 1000;
       adc.milliC[channel] = ntc;
     }
+    if (policy == 1) adc.milliC[channelIndex("quiet")] = skinMilli - pianothermal::perf::kExteriorSkinBiasMilli;
     adc.milliC[channelIndex("xo")] = xoMilli;
   }
 
@@ -1239,6 +1240,30 @@ void testEnvelope()
   }
 }
 
+void testExteriorSkinExport()
+{
+  boot(1100, 1);
+  Sensors sensors;
+  sensors.policy = 1;
+  sensors.overrideMode = 1;
+  sensors.warmup(22000);
+  sensors.refreshAdc(22000);
+  sensors.adc.milliC[channelIndex("batt")] = 43700;
+  sensors.adc.milliC[channelIndex("quiet")] = 34700;
+  sensors.adc.milliC[channelIndex("charger")] = 38300;
+  sensors.adc.milliC[channelIndex("wifi")] = 40400;
+  sensors.adc.milliC[channelIndex("msm")] = 62100;
+  sensors.tick();
+  CHECK(guard.thermal().skinValid && guard.thermal().skinMilli == 36700);
+  CHECK(guard.thermal().envBand == 0 && guard.thermal().skinCap == 14);
+  sensors.adc.milliC[channelIndex("quiet")] = 42000;
+  sensors.tick();
+  CHECK(guard.thermal().skinMilli == 44000 && guard.thermal().envBand == 1 && guard.thermal().skinCap == 13);
+  sensors.adc.validMask &= ~(1u << channelIndex("quiet"));
+  sensors.tick();
+  CHECK(!guard.thermal().skinValid && guard.thermal().skinCap == A830R3bThermal::EnvelopeFaultLevel);
+}
+
 // The profile switch at run time, now by root's machdep.piano_gpu_skin_profile alone (overrideMode: 1 handheld, 2 docked, 0 automatic =
 // docked; the keyboard cover is not read). A rung of the departing envelope stays in force until it clears on valid readings.
 void testHotProfileSwitch()
@@ -1503,6 +1528,7 @@ int main()
   testAtomicCapHandoff();
   testSustain();
   testEnvelope();
+  testExteriorSkinExport();
   testDockedEnvelope();
   testHotProfileSwitch();
   testPackLadder();
