@@ -91,10 +91,35 @@ def exercise(root, old, new, rollback, bundle):
     print('PASS deep strict refusal for an untracked bundle member')
 
 
+def exercise_pure(root, hybrid, pure, bundle):
+    install = HERE / 'install.sh'
+    rig = ts.Rig(root, '/bin/sh')
+    icd = rig.root(bundle + '/Contents/MacOS/libvulkan_freedreno.dylib')
+    icd.parent.mkdir(parents=True)
+    icd.write_bytes(b'earlier ICD on the base system')
+    apply(rig, hybrid, install, bundle, mode='--boot')
+    apply(rig, pure, install, bundle)
+    assert not icd.exists()
+    apply(rig, hybrid, install, bundle)
+    assert icd.is_file()
+    print('PASS hybrid to pure retires the ICD despite a saved original, and rollback restores the hybrid seal')
+
+    receipt = rig.root(RECEIPT).read_bytes()
+    with icd.open('ab') as modified:
+        modified.write(b'fixture change')
+    changed = icd.read_bytes()
+    refusal = 'changed signed-bundle retirement refused; prior receipt kept'
+    apply(rig, pure, install, bundle, mode='--check-retirements', refused=refusal)
+    apply(rig, pure, install, bundle, refused=refusal)
+    assert icd.read_bytes() == changed and rig.root(RECEIPT).read_bytes() == receipt
+    print('PASS altered ICD refuses retirement before changing the prior receipt')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('previous_live', type=Path, help='sealed prior live directory including staging and archive')
     parser.add_argument('new_stage', type=Path)
+    parser.add_argument('--pure-stage', type=Path, help='optional signed Phase 3c stage to test against the hybrid stage')
     args = parser.parse_args()
     temp_parent = Path(os.environ['TMPDIR']) if 'TMPDIR' in os.environ else None
     with tempfile.TemporaryDirectory(dir=temp_parent, prefix='piano-bundle-transition.') as tmp:
@@ -109,6 +134,8 @@ def main():
             print(f'NativeAdrenoMetal at {bundle}')
             exercise(root / name, args.previous_live / 'staging', args.new_stage,
                      rollback / 'install-rollback.sh', bundle)
+            if args.pure_stage:
+                exercise_pure(root / (name + '-pure'), args.new_stage, args.pure_stage, bundle)
 
 
 if __name__ == '__main__':

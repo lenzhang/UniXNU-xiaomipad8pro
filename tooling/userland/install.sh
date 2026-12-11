@@ -492,9 +492,10 @@ mark_pending() {
 
 restore_original() {
   case "$dest" in
-    "$NATIVE_METAL_BUNDLE"/Contents/MacOS/nam-gl-compiler|"$NATIVE_METAL_SYSTEM_BUNDLE"/Contents/MacOS/nam-gl-compiler)
-      # The Direct Metal bundle has its own seal. Keep the previous helper's
-      # backup outside the signed bundle so the predecessor archive can restore it.
+    "$NATIVE_METAL_BUNDLE"/Contents/MacOS/nam-gl-compiler|"$NATIVE_METAL_SYSTEM_BUNDLE"/Contents/MacOS/nam-gl-compiler|\
+    "$NATIVE_METAL_BUNDLE"/Contents/MacOS/libvulkan_freedreno.dylib|"$NATIVE_METAL_SYSTEM_BUNDLE"/Contents/MacOS/libvulkan_freedreno.dylib)
+      # The new Direct bundle has its own seal. Keep retired files' backups
+      # outside it so the predecessor archive can restore them on rollback.
       if cut -f9 "$STATE/receipt.tsv.new" | grep -qxF "${dest%/*}/libpiano_a830_direct.dylib"; then
         rm -f "$dst" || return 1
         say "$dest: retired from the Direct Metal bundle"
