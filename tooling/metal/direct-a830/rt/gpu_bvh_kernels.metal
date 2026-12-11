@@ -184,8 +184,8 @@ bool valid_image(device const uint* data, ulong expected, uint max_bytes)
     const ulong size = load_address(data, 12);
     const ulong self = load_address(data, 20);
     const ulong root = load_address(data, 6);
-    return self == expected && size <= max_bytes && size >= 192 &&
-           root >= self && root - self >= 128 && (root - self) % 64 == 0 &&
+    return self == expected && size <= max_bytes && size >= 256 &&
+           root >= self && root - self >= 192 && (root - self) % 64 == 0 &&
            root - self <= size - 64 && (size - (root - self)) % 64 == 0;
 }
 
@@ -193,7 +193,8 @@ bool valid_refit(device const uint* dst, GpuBvhParameters p)
 {
     const ulong base = destination_address(p);
     return load_address(dst, 20) == base && load_address(dst, 6) == base + ulong(p.root) * 4 &&
-           load_address(dst, 12) == p.words * 4 && !load_address(dst, 18);
+           load_address(dst, 12) == p.words * 4 && !load_address(dst, 18) &&
+           (p.count || dst[p.root + 15] == 0);
 }
 
 // Scale tiny floats before arithmetic so flush-to-zero does not erase input
@@ -334,18 +335,18 @@ float outward(float x, bool upper)
 float bound_row(float4 row, uint3 ends, bool upper)
 {
     float result = row.w;
-    if (row.x != 0 && ends.x)
+    if (canonical(as_type<uint>(row.x)) && ends.x)
         result = outward(result + outward(product(row.x, as_type<float>(ends.x)), upper), upper);
-    if (row.y != 0 && ends.y)
+    if (canonical(as_type<uint>(row.y)) && ends.y)
         result = outward(result + outward(product(row.y, as_type<float>(ends.y)), upper), upper);
-    if (row.z != 0 && ends.z)
+    if (canonical(as_type<uint>(row.z)) && ends.z)
         result = outward(result + outward(product(row.z, as_type<float>(ends.z)), upper), upper);
     return result;
 }
 
 float2 transform_bounds(float4 row, float3 lo, float3 hi)
 {
-    const bool3 flipped = row.xyz < 0;
+    const bool3 flipped = (as_type<uint3>(row.xyz) >> 31) != 0;
     return float2(bound_row(row, as_type<uint3>(select(lo, hi, flipped)), false),
                   bound_row(row, as_type<uint3>(select(hi, lo, flipped)), true));
 }
@@ -376,8 +377,14 @@ Bounds make_instance(device uint* dst, device const uint* data, device const uin
     if (blas < heap_address || blas % 256 || blas - heap_address > p.heap_bytes - 128)
         return empty_bounds(invalid);
     const uint offset = uint(blas - heap_address);
+    const ulong target = destination_address(p);
+    const ulong target_end = target + ulong(p.words) * 4;
+    if (blas < target_end && target < blas + 128)
+        return empty_bounds(invalid);
     device const uint* header = heap + offset / 4;
     if (!valid_image(header, blas, p.heap_bytes - offset) || load_address(header, 18))
+        return empty_bounds(invalid);
+    if (blas < target_end && target < blas + load_address(header, 12))
         return empty_bounds(invalid);
 
     // Metal descriptors store four packed columns of three floats.
@@ -546,7 +553,7 @@ kernel void bvh_encode_geometry(device uint* scratch [[buffer(0)]], device uint*
     uint id = invalid;
     if (!p.refit)
         id = scratch[p.keys_in + 2 * i + 1];
-    else if (valid_refit(dst, p) && dst[offset + 10] == p.geometry_id && dst[offset + 15] == type)
+    else if (valid_refit(dst, p) && (dst[offset + 15] & ~type_nonopaque) == (type & ~type_nonopaque))
         id = dst[offset];
     const auto leaf = geometry_leaf(data, indices, p, id);
     store_bounds(scratch, node * bounds_words, leaf.box);
@@ -650,9 +657,13 @@ kernel void bvh_copy(device uint* dst [[buffer(1)]], device const uint* src [[bu
     const ulong target = destination_address(p);
     if (!valid_image(src, base, min(p.source_words, p.destination_words) * 4)) {
         if (i == 0) {
-            store_address(dst, 6, 0);
-            store_address(dst, 12, 0);
+            for (uint w = 0; w < record_words; ++w)
+                dst[w] = 0;
+            const uint root = record_words + node_words;
+            store_address(dst, 6, target + ulong(root) * 4);
             store_address(dst, 20, target);
+            dst[root - 1] = invalid;
+            write_node(dst, root, 0, 0, false, src, 0, uint3(0), uint3(0));
         }
         return;
     }

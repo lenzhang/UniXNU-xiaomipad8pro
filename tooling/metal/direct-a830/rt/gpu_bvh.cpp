@@ -30,7 +30,6 @@ struct Level {
 
 struct Layout {
     std::vector<Level> levels; // Root first, leaves last.
-    uint32_t nodes;
     uint32_t root;
     uint32_t bytes;
     uint32_t records;
@@ -65,7 +64,6 @@ Layout layout(uint32_t count, bool top)
         align_up(build_bytes, alignment) > UINT32_MAX)
         throw std::invalid_argument("A830 BVH exceeds the 32-bit buffer extent");
 
-    result.nodes = uint32_t(nodes);
     result.root = uint32_t(root / 4);
     result.bytes = uint32_t(bytes);
     result.raw_bounds = uint32_t(raw_bounds);
@@ -101,15 +99,25 @@ void check_range(GpuBvhRange range, uint64_t need, bool acceleration_structure =
 
 bool overlaps(GpuBvhRange a, GpuBvhRange b)
 {
-    return a.bytes && b.bytes && a.address < b.address + b.bytes && b.address < a.address + a.bytes;
+    if (!a.bytes || !b.bytes)
+        return false;
+    return a.address <= b.address ? b.address - a.address < a.bytes : a.address - b.address < b.bytes;
 }
 
-void check_aliases(const GpuBvhRanges& ranges)
+void check_aliases(const GpuBvhRanges& ranges, uint32_t used, bool tlas = false)
 {
-    for (unsigned slot : {bvh_scratch, bvh_dst})
-        for (unsigned other : {bvh_scratch, bvh_dst, bvh_input, bvh_aux, bvh_instance_indices})
-            if (slot != other && overlaps(ranges[slot], ranges[other]))
+    for (unsigned writer : {bvh_scratch, bvh_dst}) {
+        if (!(used & (1u << writer)))
+            continue;
+        for (unsigned other = writer + 1; other < bvh_slot_count; ++other) {
+            // The TLAS can share a heap with its BLASes. Check each actual
+            // child extent in the shader before dereferencing the record.
+            if (tlas && writer == bvh_dst && other == bvh_aux)
+                continue;
+            if ((used & (1u << other)) && overlaps(ranges[writer], ranges[other]))
                 throw std::invalid_argument("overlapping GPU BVH read/write ranges");
+        }
+    }
 }
 
 void set_address(uint64_t address, uint32_t& lo, uint32_t& hi)
@@ -225,7 +233,8 @@ GpuBvhPlan geometry_plan(const GpuGeometry& geometry, const GpuBvhRanges& ranges
     const auto l = layout(geometry.count, false);
     auto p = parameters(l, ranges, refit);
     geometry_parameters(p, geometry, ranges);
-    check_aliases(ranges);
+    check_aliases(ranges, scratch | dst | (p.count ? input : 0) |
+                         (p.count && p.index_kind ? aux : 0));
     GpuBvhPlan plan;
     if (!refit) {
         pass(plan, Kernel::geometry_bounds, p.count, scratch | input | aux, p);
@@ -302,16 +311,18 @@ GpuBvhPlan plan_tlas(const GpuInstances& instances, const GpuBvhRanges& ranges)
         pass(plan, Kernel::encode_instances, p.count, scratch | dst, p);
         levels(plan, p, l, true);
     }
-    check_aliases(ranges);
+    const uint32_t read = p.count ? input | aux | (instances.kind == InstanceKind::indirect ? 0 : indices) : 0;
+    check_aliases(ranges, scratch | dst | read, true);
     pass(plan, Kernel::header, 1, scratch | dst, p);
     return plan;
 }
 
 GpuBvhPlan plan_as_copy(const GpuBvhRanges& ranges)
 {
-    check_range(ranges[bvh_input], AS_RECORD_SIZE, true);
-    check_range(ranges[bvh_dst], AS_RECORD_SIZE, true);
-    check_aliases(ranges);
+    constexpr size_t minimum_image = AS_RECORD_SIZE + 2 * AS_NODE_SIZE;
+    check_range(ranges[bvh_input], minimum_image, true);
+    check_range(ranges[bvh_dst], minimum_image, true);
+    check_aliases(ranges, dst | input);
     GpuBvhParameters p{};
     p.source_words = uint32_t(ranges[bvh_input].bytes / 4);
     p.destination_words = uint32_t(ranges[bvh_dst].bytes / 4);
@@ -378,7 +389,8 @@ Fence GpuBvhBuilder::submit(const GpuBvhPlan& plan, const Buffers& buffers)
 Fence GpuBvhBuilder::gpu_build_blas(const GpuGeometry& geometry, GpuBvhBuffer data,
                                    GpuBvhBuffer index, GpuBvhBuffer scratch, GpuBvhBuffer destination)
 {
-    const Buffers buffers{scratch, destination, data, index};
+    const Buffers buffers{scratch, destination, geometry.count ? data : GpuBvhBuffer{},
+                          geometry.count && geometry.index_kind != IndexKind::none ? index : GpuBvhBuffer{}};
     return submit(plan_blas(geometry, ranges(buffers)), buffers);
 }
 
@@ -386,14 +398,17 @@ Fence GpuBvhBuilder::gpu_build_tlas(const GpuInstances& instances, GpuBvhBuffer 
                                    GpuBvhBuffer blas_heap, GpuBvhBuffer blas_indices,
                                    GpuBvhBuffer scratch, GpuBvhBuffer destination)
 {
-    const Buffers buffers{scratch, destination, descriptors, blas_heap, {}, blas_indices};
+    const Buffers buffers{scratch, destination, instances.count ? descriptors : GpuBvhBuffer{},
+                          instances.count ? blas_heap : GpuBvhBuffer{}, {},
+                          instances.count && instances.kind != InstanceKind::indirect ? blas_indices : GpuBvhBuffer{}};
     return submit(plan_tlas(instances, ranges(buffers)), buffers);
 }
 
 Fence GpuBvhBuilder::gpu_refit_blas(const GpuGeometry& geometry, GpuBvhBuffer data,
                                    GpuBvhBuffer index, GpuBvhBuffer scratch, GpuBvhBuffer destination)
 {
-    const Buffers buffers{scratch, destination, data, index};
+    const Buffers buffers{scratch, destination, geometry.count ? data : GpuBvhBuffer{},
+                          geometry.count && geometry.index_kind != IndexKind::none ? index : GpuBvhBuffer{}};
     return submit(plan_blas_refit(geometry, ranges(buffers)), buffers);
 }
 

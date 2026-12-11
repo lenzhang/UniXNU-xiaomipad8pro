@@ -92,11 +92,12 @@ std::string_view gpu_bvh_entry(GpuBvhKernel kernel);
 
 // Plans consume only buffer metadata. GPU content stays resident. The TLAS
 // auxiliary range spans the referenced BLASes, with each ID naming an aligned
-// header within that range. Indexed descriptors also bind the ID table.
+// header within that range. Indexed descriptors also bind the ID table. A
+// GPU-detected invalid input leaves a zero compacted_size in the output header.
 GpuBvhPlan plan_blas(const GpuGeometry& geometry, const GpuBvhRanges& ranges);
 GpuBvhPlan plan_tlas(const GpuInstances& instances, const GpuBvhRanges& ranges);
 // In-place refit uses a BLAS built by this builder and the original primitive
-// count, format, geometry ID and opacity. Vertex and index storage can change.
+// count and geometry kind. Vertex and index storage can change.
 GpuBvhPlan plan_blas_refit(const GpuGeometry& geometry, const GpuBvhRanges& ranges);
 // Dispatch bound is min(source, destination) capacity. The GPU reads the actual
 // compacted size and copies only that extent, preserving TLAS child addresses.

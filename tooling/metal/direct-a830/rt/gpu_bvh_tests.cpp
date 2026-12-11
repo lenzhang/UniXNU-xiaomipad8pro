@@ -143,8 +143,10 @@ void check_mock(const char* file)
     auto indices = full(engine->allocate(geometry.count * 12));
     auto blas_scratch = full(engine->allocate(blas_sizes.build_scratch_bytes));
     auto tlas_scratch = full(engine->allocate(tlas_sizes.build_scratch_bytes));
-    auto blas = full(engine->allocate(blas_sizes.acceleration_structure_bytes));
-    auto tlas = full(engine->allocate(tlas_sizes.acceleration_structure_bytes));
+    const auto heap = full(engine->allocate(blas_sizes.acceleration_structure_bytes +
+                                            tlas_sizes.acceleration_structure_bytes));
+    const GpuBvhBuffer blas{heap.buffer, 0, blas_sizes.acceleration_structure_bytes};
+    const GpuBvhBuffer tlas{heap.buffer, blas.bytes, tlas_sizes.acceleration_structure_bytes};
     auto descriptors = full(engine->allocate(instances.count * instances.stride));
     auto copy = full(engine->allocate(tlas.bytes));
 
@@ -153,10 +155,10 @@ void check_mock(const char* file)
     };
     GpuBvhRanges ranges{rs(blas_scratch), rs(blas), rs(data), rs(indices)};
     const auto expected = plan_blas(geometry, ranges).size() + plan_blas_refit(geometry, ranges).size() +
-        plan_tlas(instances, GpuBvhRanges{rs(tlas_scratch), rs(tlas), rs(descriptors), rs(blas)}).size() + 1;
+        plan_tlas(instances, GpuBvhRanges{rs(tlas_scratch), rs(tlas), rs(descriptors), rs(heap)}).size() + 1;
     build.gpu_build_blas(geometry, data, indices, blas_scratch, blas);
     build.gpu_refit_blas(geometry, data, indices, blas_scratch, blas);
-    build.gpu_build_tlas(instances, descriptors, blas, {}, tlas_scratch, tlas);
+    build.gpu_build_tlas(instances, descriptors, heap, {}, tlas_scratch, tlas);
     REQUIRE(engine->wait(build.gpu_copy_as(tlas, copy)));
     const auto stats = engine->queue_stats();
     REQUIRE(stats.submitted == expected && !stats.in_flight && stats.peak_in_flight == queue_depth);
@@ -363,6 +365,7 @@ void trace_node(std::span<const std::byte> image, size_t root, uint32_t node, co
                 const Resolve& resolve, Hit& hit, uint32_t instance = 0, uint32_t user = 0)
 {
     const size_t at = root + AS_NODE_SIZE * node;
+    REQUIRE(at <= image.size() && AS_NODE_SIZE <= image.size() - at);
     const auto leaf = read_record<tu_leaf_node>(image, at);
     if (!(leaf.type_flags & TU_NODE_TYPE_LEAF)) {
         const auto box = read_record<tu_internal_node>(image, at);
@@ -404,6 +407,7 @@ void trace_node(std::span<const std::byte> image, size_t root, uint32_t node, co
 Hit trace(std::span<const std::byte> image, uint64_t address, const Ray& ray, const Resolve& resolve = {})
 {
     const auto header = read_record<tu_accel_struct_header>(image, 0);
+    REQUIRE(header.self_ptr == address && header.bvh_ptr >= address);
     Hit hit{};
     trace_node(image, header.bvh_ptr - address, 0, ray, resolve, hit);
     return hit;
@@ -412,7 +416,12 @@ Hit trace(std::span<const std::byte> image, uint64_t address, const Ray& ray, co
 void parity(MetalHost& host, const Hit& a, const Hit& b, uint32_t expected, double u = 0.25,
             double v = 0.375, uint32_t instance = 0, uint32_t user = 0)
 {
-    REQUIRE(a.primitive == expected && b.primitive == expected);
+    if (a.primitive != expected || b.primitive != expected)
+        throw std::runtime_error("ray comparison " + std::to_string(host.rays) +
+                                 ", instance " + std::to_string(instance) +
+                                 ", GPU image primitive " + std::to_string(a.primitive) +
+                                 ", CPU image primitive " + std::to_string(b.primitive) +
+                                 ", expected " + std::to_string(expected));
     if (expected != UINT32_MAX) {
         REQUIRE(a.geometry == b.geometry && a.instance == instance && b.instance == instance &&
                 a.user_id == user && b.user_id == user);
@@ -430,7 +439,7 @@ std::vector<Triangle> mesh(uint32_t count)
         const uint32_t cell = (i * 313u) % count;
         const float x = float(cell % 103) * 2 - 101.125f;
         const float y = float(cell / 103) * 2 - 85.25f;
-        const float z = -float(i % 5) * 0.125f;
+        const float z = float(-int(i % 5)) * 0.125f;
         Triangle t{{BvhPoint{x, y, z}, BvhPoint{x + 1, y, z}, BvhPoint{x, y + 1, z}}, i, 17};
         if (i % 521 == 7)
             t.vertices[2] = t.vertices[1];
@@ -471,6 +480,14 @@ void check_mesh(MetalHost& host, std::span<const Triangle> triangles, const Meta
     const auto scene = build_scene(host.addresses, std::array{Geometry{triangles}});
     const auto expected = scene.blas.front()->snapshot();
     const uint64_t reference = scene.blas.front()->gpu_resource_id();
+    if (triangles.size() == 1) {
+        auto header = read_record<tu_accel_struct_header>(actual, 0);
+        header.bvh_ptr = reference + (header.bvh_ptr - header.self_ptr);
+        header.self_ptr = reference;
+        REQUIRE(std::ranges::equal(std::as_bytes(std::span(&header, 1)),
+                                   std::span(expected).first(sizeof(header))));
+        REQUIRE(std::ranges::equal(actual.subspan(sizeof(header)), std::span(expected).subspan(sizeof(header))));
+    }
     for (const auto& t : triangles) {
         const auto hit_ray = triangle_ray(t);
         const auto miss_ray = triangle_ray(t, true);
@@ -556,7 +573,8 @@ void upload_instance(MetalBuffer output, size_t offset, const Instance& referenc
     const auto& m = reference.object_to_world;
     for (unsigned c = 0; c < 4; ++c)
         descriptor.transformationMatrix.columns[c] = MTLPackedFloat3(m[0][c], m[1][c], m[2][c]);
-    descriptor.options = MTLAccelerationStructureInstanceOptionDisableTriangleCulling;
+    descriptor.options = MTLAccelerationStructureInstanceOptions(
+        MTLAccelerationStructureInstanceOptionDisableTriangleCulling | (1u << 30));
     descriptor.mask = reference.mask;
     descriptor.intersectionFunctionTableOffset = 73 + index;
     if constexpr (std::is_same_v<T, MTLIndirectAccelerationStructureInstanceDescriptor>) {
@@ -584,9 +602,12 @@ void check_tlas(MetalHost& host, InstanceKind kind)
 {
     const std::array geometry{mesh(7), mesh(64)};
     const auto a = query_blas_sizes(geometry[0].size()), b = query_blas_sizes(geometry[1].size());
+    constexpr uint32_t count = 17;
+    const auto sizes = query_tlas_sizes(count);
     // Retain the real BLAS heap as one bounded Direct argument. Each GPU
     // descriptor names one aligned view into this allocation by its BoMap IOVA.
-    const auto heap = host.allocate(256 + a.acceleration_structure_bytes + b.acceleration_structure_bytes);
+    const size_t top_offset = 256 + a.acceleration_structure_bytes + b.acceleration_structure_bytes;
+    const auto heap = host.allocate(top_offset + sizes.acceleration_structure_bytes);
     const std::array blas{heap.view(256, a.acceleration_structure_bytes),
                           heap.view(256 + a.acceleration_structure_bytes, b.acceleration_structure_bytes)};
     auto command = host.begin();
@@ -600,8 +621,6 @@ void check_tlas(MetalHost& host, InstanceKind kind)
         host.encode(command, plan_blas(g, ranges(builds[i])), builds[i]);
     }
 
-    constexpr uint32_t count = 17;
-    const auto sizes = query_tlas_sizes(count);
     const GpuInstances t{.count = count, .kind = kind, .data_offset = 8, .stride = 80,
                          .index_offset = 12, .index_count = 2};
     const auto descriptors = host.allocate(t.data_offset + t.stride * t.count);
@@ -646,7 +665,7 @@ void check_tlas(MetalHost& host, InstanceKind kind)
         std::memcpy(index.contents().data() + t.index_offset + 8 * i, &address, sizeof(address));
     }
 
-    const auto top = host.allocate(sizes.acceleration_structure_bytes);
+    const auto top = heap.view(top_offset, sizes.acceleration_structure_bytes);
     const auto copy = host.allocate(sizes.acceleration_structure_bytes);
     const MetalBindings build{host.allocate(sizes.build_scratch_bytes, MTLResourceStorageModePrivate),
                               top, descriptors, heap, {}, index};
@@ -815,13 +834,39 @@ void check_gpu_input_errors(MetalHost& host)
                                      top, descriptor, dst};
     const auto copy = host.allocate(s.acceleration_structure_bytes);
     const MetalBindings bad_copy{{{}, copy, dst}};
+
+    const auto seven = query_blas_sizes(7);
+    const auto good_vertices = host.allocate(7 * 3 * sizeof(BvhPoint));
+    const auto good_blas = host.allocate(seven.acceleration_structure_bytes);
+    const GpuGeometry g7{.count = 7};
+    mesh_data(good_vertices, {}, g7, mesh(7));
+    const MetalBindings good_build{host.allocate(seven.build_scratch_bytes, MTLResourceStorageModePrivate),
+                                   good_blas, good_vertices};
+    const auto singular_desc = host.allocate(sizeof(MTLIndirectAccelerationStructureInstanceDescriptor));
+    upload_instance<MTLIndirectAccelerationStructureInstanceDescriptor>(singular_desc, 0, Instance{0, {}},
+                                                                          good_blas.range().address, 0);
+    const auto singular_top = host.allocate(sizes.acceleration_structure_bytes);
+    const MetalBindings singular{bad_instance[bvh_scratch], singular_top, singular_desc, good_blas};
+    const auto too_small = host.allocate(s.acceleration_structure_bytes);
+    const MetalBindings short_copy{{{}, too_small, good_blas}};
+
     auto command = host.begin();
     host.encode(command, plan_blas(g, ranges(build)), build);
     host.encode(command, plan_tlas({1}, ranges(bad_instance)), bad_instance);
     host.encode(command, plan_as_copy(ranges(bad_copy)), bad_copy);
+    host.encode(command, plan_blas(g7, ranges(good_build)), good_build);
+    host.encode(command, plan_tlas({1}, ranges(singular)), singular);
+    host.encode(command, plan_as_copy(ranges(short_copy)), short_copy);
     host.finish(command);
-    for (const auto& buffer : {dst, top, copy})
-        REQUIRE(read_record<tu_accel_struct_header>(buffer.contents(), 0).compacted_size == 0);
+    host.validate(good_blas, PIANO_RT_BLAS);
+    for (const auto& buffer : {dst, top, copy, singular_top, too_small}) {
+        const auto header = read_record<tu_accel_struct_header>(buffer.contents(), 0);
+        REQUIRE(header.compacted_size == 0 && header.self_ptr == buffer.range().address);
+        REQUIRE(header.bvh_ptr >= header.self_ptr &&
+                header.bvh_ptr - header.self_ptr <= buffer.bytes - AS_NODE_SIZE);
+        const auto empty = read_record<tu_internal_node>(buffer.contents(), header.bvh_ptr - header.self_ptr);
+        REQUIRE(empty.child_count == 0);
+    }
 }
 
 void check_metal(const char* file)
