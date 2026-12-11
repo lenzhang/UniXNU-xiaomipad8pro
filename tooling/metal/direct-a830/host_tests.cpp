@@ -48,6 +48,82 @@ auto vector_args(Engine& engine, size_t bytes = 4096)
     };
 }
 
+void shared_import_test(std::span<const uint32_t> spirv)
+{
+    struct Wire {
+        std::shared_ptr<Transport> io = make_mock();
+        std::vector<uint64_t> imported;
+        unsigned frees = 0;
+        unsigned read_only_maps = 0;
+    } wire;
+    const SharedTransport callbacks{
+        &wire,
+        +[](void* context, unsigned method, const void* in, size_t size, void* out, size_t* length) {
+            auto& wire = *static_cast<Wire*>(context);
+            const auto status = wire.io->call(method, in, size, out, length);
+            if (status != kIOReturnSuccess)
+                return status;
+            if (method == NativeAdrenoMethodBoImport)
+                wire.imported.push_back(static_cast<NativeAdrenoAbiBoAllocReply*>(out)->handle);
+            if (method == NativeAdrenoMethodBoMap &&
+                static_cast<const NativeAdrenoAbiBoMap*>(in)->permissions == 1)
+                ++wire.read_only_maps;
+            if (method == NativeAdrenoMethodBoFree &&
+                std::ranges::find(wire.imported, static_cast<const NativeAdrenoAbiBoFree*>(in)->handle)
+                    != wire.imported.end())
+                ++wire.frees;
+            return status;
+        },
+        +[](void* context, unsigned token, bool coherent, uintptr_t* address, size_t* length) {
+            return static_cast<Wire*>(context)->io->map_cpu(token, coherent, *address, *length);
+        },
+        +[](void* context, unsigned token, uintptr_t address) {
+            return static_cast<Wire*>(context)->io->unmap_cpu(token, address);
+        },
+    };
+
+    constexpr IovaWindow a{UINT64_C(0x101000000), 1024 * 1024};
+    constexpr IovaWindow b{a.base + a.bytes, a.bytes};
+    Engine engine(callbacks, a);
+    Engine legacy(callbacks, b);
+    auto inside = [](const Buffer& buffer, IovaWindow window) {
+        return GpuRange{window.base, window.bytes}.contains(buffer.gpu_address(), buffer.contents().size());
+    };
+    REQUIRE(inside(engine.allocate(256), a));
+    REQUIRE(inside(legacy.allocate(256), b));
+    expect_error([&] { Engine invalid(callbacks, {a.base - 1, a.bytes}); });
+    expect_error([&] { Engine invalid(callbacks, {UINT64_C(0x200000000), a.bytes}); });
+
+    alignas(4096) std::array<std::byte, 4096> source{};
+    alignas(4096) std::array<std::byte, 4096> output{};
+    expect_error([&] { engine.import_host_buffer(source.data() + 1, source.size() - 1); });
+    auto arguments = vector_args(engine);
+    arguments[0].buffer = engine.import_host_buffer(source.data(), source.size(), true);
+    arguments[2].buffer = engine.import_host_buffer(output.data(), output.size());
+    REQUIRE(wire.imported.size() == 2);
+    REQUIRE(wire.read_only_maps == 1);
+    REQUIRE(inside(arguments[0].buffer, a));
+    REQUIRE(inside(arguments[2].buffer, a));
+    REQUIRE(arguments[0].buffer.contents().data() == source.data());
+    REQUIRE(arguments[2].buffer.contents().data() == output.data());
+    source[0] = std::byte{8};
+    REQUIRE(arguments[0].buffer.contents().front() == std::byte{8});
+    arguments[2].buffer.contents().front() = std::byte{16};
+    REQUIRE(output[0] == std::byte{16});
+
+    const auto pipeline = engine.compile(spirv);
+    auto invalid = arguments;
+    invalid[2].buffer = arguments[0].buffer;
+    expect_error([&] { engine.dispatch(pipeline, invalid, {1, 1, 1}); });
+    invalid = {};
+    const auto fence = engine.dispatch(pipeline, arguments, {1, 1, 1});
+    arguments = {};
+    REQUIRE(wire.frees == 0);
+    REQUIRE(engine.wait(fence));
+    REQUIRE(wire.frees == 2);
+    REQUIRE(inside(legacy.allocate(4096), b));
+}
+
 void queue_test(std::span<const uint32_t> spirv)
 {
     Engine engine(Backend::mock);
@@ -323,10 +399,10 @@ void air_pm4_test(const char* path)
         const char* error = nullptr;
     } result;
     const auto consume = +[](void* context, const uint32_t* words, size_t count, const char* entry,
-                             uint32_t bindings, uint32_t root_offset,
+                             uint32_t bindings, uint32_t writes, uint32_t root_offset,
                              const piano_direct_spec* specs, size_t spec_count) {
         auto& compile = *static_cast<Compile*>(context);
-        const piano_direct_air_abi abi{bindings, root_offset, specs, spec_count};
+        const piano_direct_air_abi abi{bindings, writes, root_offset, specs, spec_count};
         return piano_direct_compile_air_spirv(PIANO_GPU_CHIP_ID, 0, words, count, entry, &abi,
                                              &compile.shader, &compile.error);
     };
@@ -493,6 +569,8 @@ int main(int argc, char** argv)
                 pm4_test(spirv);
             else if (name == "frontend-bridge")
                 bridge_test(spirv);
+            else if (name == "shared-host-import")
+                shared_import_test(spirv);
             else
                 return 2;
         }

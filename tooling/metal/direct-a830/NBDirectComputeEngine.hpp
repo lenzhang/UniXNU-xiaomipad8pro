@@ -18,15 +18,20 @@ class NBDirectComputeEngine {
 public:
     static bool enabled(std::optional<std::string_view> environment, std::string_view boot_args);
     static std::unique_ptr<NBDirectComputeEngine> create_if_enabled(Backend backend = Backend::iokit);
+    static std::unique_ptr<NBDirectComputeEngine> create_if_enabled(io_connect_t connection,
+                                                                   IovaWindow aperture);
+    static std::unique_ptr<NBDirectComputeEngine> create_if_enabled(SharedTransport transport,
+                                                                   IovaWindow aperture);
 
     Buffer new_buffer(size_t length);
+    Buffer import_host_buffer(void* bytes, size_t length, bool read_only = false);
     Pipeline new_pipeline(std::span<const uint32_t> spirv, std::string_view entry = "main");
     Pipeline new_pipeline(std::span<const std::byte> air, std::string_view entry, Size threads);
     NBDirectComputeCommandEncoder new_encoder();
     bool wait(const Fence& fence, std::chrono::nanoseconds timeout = std::chrono::seconds(5));
 
 private:
-    explicit NBDirectComputeEngine(Backend backend);
+    explicit NBDirectComputeEngine(std::shared_ptr<Engine> engine);
     std::shared_ptr<Engine> engine_;
 };
 

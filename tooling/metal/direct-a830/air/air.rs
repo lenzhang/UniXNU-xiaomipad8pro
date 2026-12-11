@@ -25,6 +25,7 @@ type Consume = unsafe extern "C" fn(
     count: usize,
     entry: *const c_char,
     bindings: u32,
+    writes: u32,
     root_offset: u32,
     specs: *const Spec,
     spec_count: usize,
@@ -34,7 +35,7 @@ fn translate(
     bytes: &[u8],
     entry: &str,
     local: &[u32; 3],
-    consume: impl FnOnce(&[u32], &CStr, u32, u32, &[Spec]) -> i32,
+    consume: impl FnOnce(&[u32], &CStr, u32, u32, u32, &[Spec]) -> i32,
 ) -> Result<i32, String> {
     let mut desc = DeviceDescription::new(ApiVersion::V1_2);
     desc.features
@@ -90,6 +91,7 @@ fn translate(
     }
 
     let mut bindings = 0u32;
+    let mut writes = 0u32;
     for (slot, interface) in &pipeline.interface.slots {
         match interface {
             SlotInterface::Buffer(buffer)
@@ -99,6 +101,9 @@ fn translate(
                     && buffer.kind == BufferKind::Buffer =>
             {
                 bindings |= 1 << slot.index;
+                if buffer.access.write {
+                    writes |= 1 << slot.index;
+                }
             }
             _ => {
                 return Err(format!(
@@ -147,6 +152,7 @@ fn translate(
         &pipeline.stage.spirv,
         &entry,
         bindings,
+        writes,
         root_offset,
         &specs,
     ))
@@ -174,13 +180,14 @@ pub unsafe extern "C" fn piano_direct_translate_air(
             input,
             entry,
             unsafe { &*local },
-            |words, entry, bindings, root_offset, specs| unsafe {
+            |words, entry, bindings, writes, root_offset, specs| unsafe {
                 consume(
                     context,
                     words.as_ptr(),
                     words.len(),
                     entry.as_ptr(),
                     bindings,
+                    writes,
                     root_offset,
                     specs.as_ptr(),
                     specs.len(),

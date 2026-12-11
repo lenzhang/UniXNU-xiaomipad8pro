@@ -22,10 +22,15 @@ constexpr uint64_t window_size = UINT64_C(4) << 30;
 constexpr uint64_t object_limit = UINT64_C(1) << NativeAdrenoAbiMaxBoBytesShift;
 
 struct Object {
-    std::vector<std::byte> data;
+    std::vector<std::byte> owned;
+    std::span<std::byte> imported;
     uint64_t address = 0;
     uint32_t token = 0;
     bool cpu_mapped = false;
+    bool read_only = false;
+
+    std::span<const std::byte> data() const { return imported.empty() ? std::span(owned) : imported; }
+    std::span<std::byte> data() { return imported.empty() ? std::span(owned) : imported; }
 };
 
 struct Job {
@@ -62,7 +67,7 @@ public:
         case NativeAdrenoMethodQuery: {
             // Exercise callers' handling of optional flags.
             const NativeAdrenoAbiParams params{NativeAdrenoAbiVersion, 39, 48,
-                                                0x80000000u, object_limit};
+                                                NativeAdrenoParamsHostImport | 0x80000000u, object_limit};
             return reply(params);
         }
         case NativeAdrenoMethodGetDeviceInfo: {
@@ -89,6 +94,18 @@ public:
                 objects_.erase(handle);
             return status;
         }
+        case NativeAdrenoMethodBoImport: {
+            NativeAdrenoAbiBoImport req{};
+            if (!read(req) || !req.address || !req.bytes || req.bytes > object_limit ||
+                req.bytes > UINTPTR_MAX - req.address || (req.address | req.bytes) % 4096)
+                return kIOReturnBadArgument;
+            const uint64_t handle = next_handle_++;
+            const auto status = reply(NativeAdrenoAbiBoAllocReply{handle});
+            if (status == kIOReturnSuccess)
+                objects_.emplace(handle, Object{.imported = {
+                    reinterpret_cast<std::byte*>(req.address), size_t(req.bytes)}});
+            return status;
+        }
         case NativeAdrenoMethodBoMap: {
             NativeAdrenoAbiBoMap req{};
             if (!read(req))
@@ -96,18 +113,21 @@ public:
             auto* bo = find(req.handle);
             if (!bo || bo->address || req.iova < window_start || req.iova % 4096 ||
                 req.iova - window_start >= window_size ||
-                bo->data.size() > window_size - (req.iova - window_start) ||
-                req.permissions != 3 || req.writeback != 0 || req.shareability != 2)
+                bo->data().size() > window_size - (req.iova - window_start) ||
+                (req.permissions != 3 && (req.permissions != 1 || bo->imported.empty())) ||
+                req.writeback != 0 || req.shareability != 2)
                 return kIOReturnBadArgument;
             if (fault(MockFault::bo_map))
                 return kIOReturnNoMemory;
             for (const auto& [handle, other] : objects_)
-                if (other.address && req.iova < other.address + other.data.size() &&
-                    other.address < req.iova + bo->data.size())
+                if (other.address && req.iova < other.address + other.data().size() &&
+                    other.address < req.iova + bo->data().size())
                     return kIOReturnBadArgument;
             auto status = reply(NativeAdrenoAbiBoMapReply{req.iova});
-            if (status == kIOReturnSuccess)
+            if (status == kIOReturnSuccess) {
                 bo->address = req.iova;
+                bo->read_only = req.permissions == 1;
+            }
             return status;
         }
         case NativeAdrenoMethodBoCpuMap: {
@@ -115,10 +135,10 @@ public:
             if (!read(req))
                 return kIOReturnBadArgument;
             auto* bo = find(req.handle);
-            if (!bo || bo->token)
+            if (!bo || bo->token || !bo->imported.empty())
                 return kIOReturnBadArgument;
             const uint32_t token = next_token_++;
-            auto status = reply(NativeAdrenoAbiBoCpuMapReply{token, 0, bo->data.size()});
+            auto status = reply(NativeAdrenoAbiBoCpuMapReply{token, 0, bo->data().size()});
             if (status == kIOReturnSuccess)
                 bo->token = token;
             return status;
@@ -176,8 +196,8 @@ public:
         if (fault(MockFault::cpu_map))
             return kIOReturnNoMemory;
         bo->cpu_mapped = true;
-        address = reinterpret_cast<uintptr_t>(bo->data.data());
-        bytes = bo->data.size();
+        address = reinterpret_cast<uintptr_t>(bo->data().data());
+        bytes = bo->data().size();
         return kIOReturnSuccess;
     }
 
@@ -185,7 +205,7 @@ public:
     {
         std::lock_guard guard(mutex_);
         auto* bo = from_token(token);
-        if (!bo || !bo->cpu_mapped || address != reinterpret_cast<uintptr_t>(bo->data.data()))
+        if (!bo || !bo->cpu_mapped || address != reinterpret_cast<uintptr_t>(bo->data().data()))
             return kIOReturnBadArgument;
         bo->cpu_mapped = false;
         return kIOReturnSuccess;
@@ -211,19 +231,28 @@ private:
         return nullptr;
     }
 
-    Object* referenced(const Job& job, uint64_t address, uint64_t bytes, uint64_t alignment)
+    Object* referenced(Job& job, uint64_t address, uint64_t bytes, uint64_t alignment,
+                       bool allow_import = false)
     {
         for (const auto handle : job.handles) {
             auto* bo = find(handle);
-            if (GpuRange{bo->address, bo->data.size()}.contains(address, bytes, alignment))
+            if ((allow_import || bo->imported.empty()) &&
+                GpuRange{bo->address, bo->data().size()}.contains(address, bytes, alignment))
                 return bo;
         }
+        if (allow_import)
+            for (auto& [handle, bo] : objects_)
+                if (!bo.imported.empty() &&
+                    GpuRange{bo.address, bo.data().size()}.contains(address, bytes, alignment)) {
+                    job.handles.insert(handle);
+                    return &bo;
+                }
         return nullptr;
     }
 
     std::span<const uint32_t> words(const Object& bo, uint64_t address, uint64_t bytes)
     {
-        const auto* data = bo.data.data() + (address - bo.address);
+        const auto* data = bo.data().data() + (address - bo.address);
         return {reinterpret_cast<const uint32_t*>(data), size_t(bytes / 4)};
     }
 
@@ -240,8 +269,8 @@ private:
         for (unsigned i = 0; i < req.buffer_count; ++i) {
             const auto& ib = req.buffers[i];
             const auto* bo = find(ib.handle);
-            if (!bo || !bo->address || ib.bytes % 4 || ib.bytes > 0xfffff * 4 ||
-                !GpuRange{bo->address, bo->data.size()}.contains(ib.iova, ib.bytes, 4))
+            if (!bo || !bo->address || !bo->imported.empty() || ib.bytes % 4 || ib.bytes > 0xfffff * 4 ||
+                !GpuRange{bo->address, bo->data().size()}.contains(ib.iova, ib.bytes, 4))
                 return kIOReturnBadArgument;
             job.handles.insert(ib.handle);
             if (i && (ib.iova != bo->address ||
@@ -312,7 +341,7 @@ private:
         return kIOReturnSuccess;
     }
 
-    bool check_cs_load(const Job& job, std::span<const uint32_t> payload)
+    bool check_cs_load(Job& job, std::span<const uint32_t> payload)
     {
         if (payload.size() < 3 || payload[1] || payload[2])
             return false;
@@ -340,20 +369,20 @@ private:
             return check_root_table(job, first);
         while (!entries.empty()) {
             const uint64_t arg = entries[0] | (uint64_t(entries[1]) << 32);
-            if (entries[3] || ((arg || entries[2]) && !referenced(job, arg, entries[2], 4)))
+            if (entries[3] || ((arg || entries[2]) && !referenced(job, arg, entries[2], 4, true)))
                 return false;
             entries = entries.subspan(4);
         }
         return true;
     }
 
-    bool check_root_table(const Job& job, uint64_t iova)
+    bool check_root_table(Job& job, uint64_t iova)
     {
         const auto* bo = referenced(job, iova, sizeof(RootTable), 32);
         if (!bo)
             return false;
         RootTable table;
-        std::memcpy(&table, bo->data.data() + (iova - bo->address), sizeof(table));
+        std::memcpy(&table, bo->data().data() + (iova - bo->address), sizeof(table));
         const auto& sink = table.entries[1];
         if (table.entries[0] != RootTable::Entry{} ||
             sink[0] != iova + offsetof(RootTable, sink) ||
@@ -370,7 +399,7 @@ private:
                     return false;
                 continue;
             }
-            if (entry[0] != entry[1] || entry[3] || !referenced(job, entry[0], entry[2], 4) ||
+            if (entry[0] != entry[1] || entry[3] || !referenced(job, entry[0], entry[2], 4, true) ||
                 (resident && entry[0] < end))
                 return false;
             if (resident)
@@ -392,7 +421,7 @@ private:
         auto count = std::distance(jobs_.begin(), iter) + 1;
         while (count-- > 0) {
             const auto& job = jobs_.front();
-            std::memcpy(job.writeback->data.data() + job.offset, &job.tag, sizeof(job.tag));
+            std::memcpy(job.writeback->data().data() + job.offset, &job.tag, sizeof(job.tag));
             jobs_.pop_front();
         }
         return kIOReturnSuccess;

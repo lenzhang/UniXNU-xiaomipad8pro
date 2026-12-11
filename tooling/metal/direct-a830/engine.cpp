@@ -6,6 +6,8 @@
 #include "pm4.hpp"
 #include "transport.hpp"
 
+#include <libkern/OSCacheControl.h>
+
 #include <algorithm>
 #include <bit>
 #include <cstdio>
@@ -14,6 +16,7 @@
 #include <exception>
 #include <list>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -58,6 +61,8 @@ struct Slab {
     uintptr_t cpu = 0;
     uint32_t token = 0;
     bool retiring = false;
+    bool imported = false;
+    bool read_only = false;
 };
 
 class Arena;
@@ -68,7 +73,7 @@ struct Slice {
         : arena(std::move(owner)), backing(slab), index(slot), bytes(length) {}
     ~Slice();
 
-    size_t offset() const { return anchor_space + index * backing->slot_bytes; }
+    size_t offset() const { return backing->imported ? 0 : anchor_space + index * backing->slot_bytes; }
     GpuRange range() const { return {backing->range.address + offset(), bytes}; }
     std::byte* data() const { return reinterpret_cast<std::byte*>(backing->cpu) + offset(); }
 
@@ -82,7 +87,8 @@ namespace {
 
 class Arena : public std::enable_shared_from_this<Arena> {
 public:
-    explicit Arena(std::shared_ptr<Transport> io) : io_(std::move(io))
+    explicit Arena(std::shared_ptr<Transport> io, std::optional<IovaWindow> window)
+        : io_(std::move(io)), shared_(window.has_value())
     {
         check(io_->query(NativeAdrenoMethodQuery, params), "PianoA830 Query");
         if (params.abi_version < NativeAdrenoAbiVersion)
@@ -99,6 +105,14 @@ public:
             device.va_size > limit - device.va_start)
             throw std::runtime_error("PianoA830 VA aperture exceeds its reported address width");
 
+        if (window) {
+            const GpuRange aperture{device.va_start, device.va_size};
+            if (window->bytes % gpu_page || !aperture.contains(window->base, window->bytes, gpu_page))
+                throw std::invalid_argument("PianoA830 partition is outside the client VA aperture");
+            device.va_start = window->base;
+            device.va_size = window->bytes;
+        }
+
         max_bo_ = std::min(params.max_bo_bytes, device.va_size) & ~(gpu_page - 1);
         if (max_bo_ < gpu_page)
             throw std::runtime_error("PianoA830 BO limit cannot hold one GPU page");
@@ -109,12 +123,20 @@ public:
         // Close owns cleanup after an ambiguous job or mapping failure. Every
         // backing object named by a job is in that job's kernel IB list.
         if (!abandoned_) {
-            for (auto& slab : slabs_)
-                (void)dispose(slab);
+            const auto deadline = std::chrono::steady_clock::now() + queue_timeout;
+            for (auto& slab : slabs_) {
+                for (;;) {
+                    const auto result = dispose(slab);
+                    if (!shared_ || (result != kIOReturnBusy && result != kIOReturnNotReady) ||
+                        std::chrono::steady_clock::now() >= deadline)
+                        break;
+                    std::this_thread::sleep_for(1ms);
+                }
+            }
         } else {
             // Release CPU mappings. Leave BO and lease recovery to close.
             for (auto& slab : slabs_)
-                if (slab.cpu)
+                if (slab.cpu && !slab.imported)
                     (void)io_->unmap_cpu(slab.token, slab.cpu);
         }
     }
@@ -152,12 +174,49 @@ public:
         return slice;
     }
 
+    std::shared_ptr<Slice> import(void* pointer, size_t bytes, bool read_only)
+    {
+        std::lock_guard lock(mutex_);
+        if (abandoned_)
+            throw std::runtime_error("PianoA830 allocator is unavailable after a transport error");
+        if (!(params.flags & NativeAdrenoParamsHostImport))
+            throw std::runtime_error("PianoA830 connection does not support host imports");
+        const auto address = reinterpret_cast<uintptr_t>(pointer);
+        if (!address || !bytes || bytes > max_bo_ || bytes > UINTPTR_MAX - address ||
+            ((address | bytes) % gpu_page))
+            throw std::invalid_argument("host buffer must contain complete aligned GPU pages");
+
+        auto slab = reserve(bytes, bytes, true);
+        slab->read_only = read_only;
+        try {
+            NativeAdrenoAbiBoAllocReply imported{};
+            const auto status = io_->request(NativeAdrenoMethodBoImport,
+                                             NativeAdrenoAbiBoImport{address, bytes}, imported);
+            check_allocation(*slab, status, imported, "PianoA830 BoImport");
+            map_gpu(*slab, read_only ? 1 : 3, false);
+            slab->cpu = address;
+            auto slice = std::make_shared<Slice>(shared_from_this(), &*slab, 0, bytes);
+            slab->slots[0] = Slab::Slot::live;
+            slab->used = 1;
+            ++stats_.allocations;
+            ++stats_.backing_objects;
+            return slice;
+        } catch (...) {
+            if (dispose(*slab) == kIOReturnSuccess)
+                slabs_.erase(slab);
+            throw;
+        }
+    }
+
     void release(Slab& slab, size_t slot)
     {
         std::lock_guard lock(mutex_);
         slab.slots[slot] = Slab::Slot::reusable;
         if (--slab.used == 0) {
-            idle_bytes_ += slab.range.bytes;
+            if (slab.imported)
+                slab.retiring = true;
+            else
+                idle_bytes_ += slab.range.bytes;
             trim();
         }
     }
@@ -197,13 +256,8 @@ public:
 private:
     using Slabs = std::list<Slab>;
 
-    Slabs::iterator new_slab(size_t slot_bytes)
+    Slabs::iterator reserve(size_t bytes, size_t slot_bytes, bool imported)
     {
-        const size_t entry_bytes = slot_bytes + anchor_space;
-        const size_t rounded = (entry_bytes + gpu_page - 1) & ~(gpu_page - 1);
-        const size_t bytes = slot_bytes <= small_slot_max
-            ? std::max(rounded, std::min(slab_bytes, max_bo_))
-            : rounded;
         uint64_t next = device.va_start;
         auto position = slabs_.begin();
         for (; position != slabs_.end(); ++position) {
@@ -217,37 +271,59 @@ private:
 
         // Reserve the extent and metadata before touching the kernel. A
         // failed rollback leaves it reserved until the connection closes.
-        auto slab = slabs_.emplace(position, Slab{
+        return slabs_.emplace(position, Slab{
             .slot_bytes = slot_bytes,
             .range = {next, bytes},
-            .slots = std::vector<Slab::Slot>((bytes - anchor_space) / slot_bytes),
+            .slots = std::vector<Slab::Slot>(imported ? 1 : (bytes - anchor_space) / slot_bytes),
+            .imported = imported,
         });
+    }
 
+    void check_allocation(Slab& slab, IOReturn status, NativeAdrenoAbiBoAllocReply reply,
+                          const char* operation)
+    {
+        slab.handle = reply.handle;
+        if (status == kIOReturnUnderrun || (status == kIOReturnSuccess && !slab.handle))
+            abandoned_ = true;
+        check(status, operation);
+        if (!slab.handle)
+            throw std::runtime_error(std::string(operation) + " returned an empty handle");
+    }
+
+    void map_gpu(const Slab& slab, unsigned permissions, bool coherent)
+    {
+        NativeAdrenoAbiBoMap request{slab.handle, slab.range.address, permissions,
+                                    coherent ? 1u : 0u, coherent ? 3u : 2u, 0};
+        NativeAdrenoAbiBoMapReply mapping{};
+        // The VM can temporarily be restoring process mappings.
+        IOReturn status;
+        for (unsigned attempt = 0;; ++attempt) {
+            status = io_->request(NativeAdrenoMethodBoMap, request, mapping);
+            if (status != kIOReturnNotReady || attempt == 3)
+                break;
+            std::this_thread::sleep_for(1ms);
+        }
+        check(status, "PianoA830 BoMap");
+        if (mapping.iova != request.iova)
+            throw std::runtime_error("PianoA830 BoMap did not preserve the requested IOVA");
+    }
+
+    Slabs::iterator new_slab(size_t slot_bytes)
+    {
+        const size_t entry_bytes = slot_bytes + anchor_space;
+        const size_t rounded = (entry_bytes + gpu_page - 1) & ~(gpu_page - 1);
+        const size_t bytes = slot_bytes <= small_slot_max
+            ? std::max(rounded, std::min(slab_bytes, max_bo_))
+            : rounded;
+        auto slab = reserve(bytes, slot_bytes, false);
         try {
             NativeAdrenoAbiBoAllocReply allocation{};
             auto status = io_->request(NativeAdrenoMethodBoAlloc,
                                        NativeAdrenoAbiBoAlloc{bytes, 12, 0}, allocation);
-            slab->handle = allocation.handle;
-            if (status == kIOReturnUnderrun || (status == kIOReturnSuccess && !slab->handle))
-                abandoned_ = true;
-            check(status, "PianoA830 BoAlloc");
-            if (!slab->handle)
-                throw std::runtime_error("PianoA830 BoAlloc returned an empty handle");
+            check_allocation(*slab, status, allocation, "PianoA830 BoAlloc");
 
             const bool coherent = device.flags & NativeAdrenoDeviceCachedCoherent;
-            NativeAdrenoAbiBoMap request{slab->handle, next, 3, coherent ? 1u : 0u,
-                                        coherent ? 3u : 2u, 0};
-            NativeAdrenoAbiBoMapReply mapping{};
-            // The VM can temporarily be restoring process mappings.
-            for (unsigned attempt = 0;; ++attempt) {
-                status = io_->request(NativeAdrenoMethodBoMap, request, mapping);
-                if (status != kIOReturnNotReady || attempt == 3)
-                    break;
-                std::this_thread::sleep_for(1ms);
-            }
-            check(status, "PianoA830 BoMap");
-            if (mapping.iova != next)
-                throw std::runtime_error("PianoA830 BoMap did not preserve the requested IOVA");
+            map_gpu(*slab, 3, coherent);
 
             NativeAdrenoAbiBoCpuMapReply lease{};
             status = io_->request(NativeAdrenoMethodBoCpuMap,
@@ -280,7 +356,7 @@ private:
     {
         slab.retiring = true;
         IOReturn status = kIOReturnSuccess;
-        if (slab.cpu) {
+        if (slab.cpu && !slab.imported) {
             status = io_->unmap_cpu(slab.token, slab.cpu);
             if (status != kIOReturnSuccess)
                 return status;
@@ -327,6 +403,7 @@ private:
     size_t max_bo_ = 0;
     unsigned jobs_ = 0;
     bool abandoned_ = false;
+    bool shared_;
     CacheStats stats_{};
     mutable std::mutex mutex_;
 };
@@ -356,8 +433,9 @@ struct Submission {
 };
 
 struct EngineState {
-    explicit EngineState(std::shared_ptr<Transport> io, Backend backend = Backend::mock)
-        : arena(std::make_shared<Arena>(std::move(io))), backend(backend)
+    explicit EngineState(std::shared_ptr<Transport> io, Backend backend = Backend::mock,
+                         std::optional<IovaWindow> window = {})
+        : arena(std::make_shared<Arena>(std::move(io), window)), backend(backend)
     {
         const auto words = build_preamble();
         if (!validate_preamble(words))
@@ -427,6 +505,8 @@ struct EngineState {
                 throw std::invalid_argument("invalid GPU buffer binding");
             bound |= 1u << bind.index;
             if (program.shader.bindings & (1u << bind.index)) {
+                if (bind.buffer.slice_->backing->read_only && (program.shader.writes & (1u << bind.index)))
+                    throw std::invalid_argument("shader writes to a read-only import");
                 args[bind.index] = {bind.buffer.gpu_address() + bind.offset, bind.length};
                 buffers[bind.index] = bind.buffer.slice_;
             }
@@ -469,6 +549,10 @@ struct EngineState {
         // with a tiny retention IB so it stays mapped even on process exit.
         auto retain = [&](const Slice& slice) {
             const auto* slab = slice.backing;
+            // The driver scopes data accesses and BoFree to the client VA
+            // window. Imported data has no command anchor of its own.
+            if (slab->imported)
+                return;
             for (unsigned i = 0; i < request.buffer_count; ++i)
                 if (request.buffers[i].handle == slab->handle)
                     return;
@@ -491,6 +575,17 @@ struct EngineState {
         slot.buffers = std::move(buffers);
         slot.fence = completion;
 
+        for (const auto& buffer : slot.buffers) {
+            if (!buffer || !buffer->backing->imported)
+                continue;
+            bool already_in_flight = false;
+            for (unsigned i = 0; i < pending; ++i) {
+                const auto& earlier = slots[(first + i) % queue_depth].buffers;
+                already_in_flight |= std::ranges::find(earlier, buffer) != earlier.end();
+            }
+            if (!already_in_flight)
+                sys_dcache_flush(buffer->data(), buffer->bytes);
+        }
         publish_to_gpu();
         auto deadline = std::chrono::steady_clock::now() + queue_timeout;
         NativeAdrenoAbiSubmitReply reply{};
@@ -581,6 +676,9 @@ struct EngineState {
 
         for (unsigned i = 0; i < count; ++i) {
             auto& slot = slots[first];
+            for (const auto& buffer : slot.buffers)
+                if (buffer && buffer->backing->imported && !buffer->backing->read_only)
+                    sys_dcache_flush(buffer->data(), buffer->bytes);
             slot.fence->done = true;
             release_slot(slot);
             first = (first + 1) % queue_depth;
@@ -660,10 +758,22 @@ Fence::Fence(std::shared_ptr<detail::Completion> completion) : completion_(std::
 Engine::Engine(Backend backend)
     : Engine(detail::EngineState::for_backend(backend)) {}
 
+Engine::Engine(io_connect_t connection, IovaWindow aperture)
+    : Engine(std::make_unique<detail::EngineState>(detail::borrow_iokit(connection),
+                                                   Backend::iokit, aperture)) {}
+
+Engine::Engine(SharedTransport transport, IovaWindow aperture)
+    : Engine(std::make_unique<detail::EngineState>(detail::make_callbacks(std::move(transport)),
+                                                   Backend::iokit, aperture)) {}
+
 Engine::Engine(std::unique_ptr<detail::EngineState> state) : state_(std::move(state)) {}
 Engine::~Engine() = default;
 
 Buffer Engine::allocate(size_t bytes) { return Buffer(state_->arena->allocate(bytes)); }
+Buffer Engine::import_host_buffer(void* bytes, size_t length, bool read_only)
+{
+    return Buffer(state_->arena->import(bytes, length, read_only));
+}
 
 Pipeline Engine::compile(std::span<const uint32_t> spirv, std::string_view entry)
 {
@@ -695,7 +805,7 @@ Pipeline Engine::compile_air(std::span<const std::byte> air, std::string_view en
     } translation{chip_id(), state_->arena->device.uche_trap_base, program->shader,
                   nullptr, nullptr, translated_spirv};
     auto consume = +[](void* context, const uint32_t* words, size_t count, const char* name,
-                       uint32_t bindings, uint32_t root_offset, const piano_direct_spec* specs,
+                       uint32_t bindings, uint32_t writes, uint32_t root_offset, const piano_direct_spec* specs,
                        size_t spec_count) -> int {
         auto& result = *static_cast<Translation*>(context);
         if (result.spirv) {
@@ -706,7 +816,7 @@ Pipeline Engine::compile_air(std::span<const std::byte> air, std::string_view en
                 return -1;
             }
         }
-        const piano_direct_air_abi abi{bindings, root_offset, specs, spec_count};
+        const piano_direct_air_abi abi{bindings, writes, root_offset, specs, spec_count};
         return piano_direct_compile_air_spirv(result.chip, result.uche_trap, words, count, name,
                                              &abi, &result.result, &result.error);
     };

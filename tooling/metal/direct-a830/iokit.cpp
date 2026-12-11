@@ -6,6 +6,9 @@
 
 #include <cerrno>
 #include <charconv>
+#include <array>
+#include <cstring>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -16,23 +19,51 @@ namespace {
 // NativeAdrenoPluginOpenType, NativeAdrenoPublish.h. The same ABI is published
 // on the standalone NativeAdrenoGpu service.
 constexpr uint32_t plugin_open_type = 0x4147;
+constexpr uint32_t tunnel_magic = 0x4e544e4c;
 
 class IOKitTransport final : public Transport {
 public:
-    explicit IOKitTransport(io_service_t service)
+    IOKitTransport(io_service_t service, bool owned) : owned_(owned)
     {
-        IOReturn status = IOServiceOpen(service, mach_task_self(), plugin_open_type, &connection_);
-        if (status != kIOReturnSuccess)
-            throw std::system_error(status, std::system_category(), "PianoA830 IOServiceOpen");
+        if (owned_) {
+            IOReturn status = IOServiceOpen(service, mach_task_self(), plugin_open_type, &connection_);
+            if (status != kIOReturnSuccess)
+                throw std::system_error(status, std::system_category(), "PianoA830 IOServiceOpen");
+        } else {
+            connection_ = service;
+        }
+
+        constexpr std::array probe{tunnel_magic, UINT32_MAX};
+        for (unsigned selector = 0; selector <= NativeAdrenoMethodBoSetPurgeable; ++selector) {
+            if (IOConnectCallStructMethod(connection_, selector, probe.data(), sizeof(probe),
+                                          nullptr, nullptr) == kIOReturnSuccess) {
+                tunnel_ = selector;
+                break;
+            }
+        }
     }
 
-    ~IOKitTransport() override { IOServiceClose(connection_); }
+    ~IOKitTransport() override
+    {
+        if (owned_)
+            IOServiceClose(connection_);
+    }
 
     IOReturn call(unsigned selector, const void* input, size_t input_bytes,
                   void* output, size_t* output_bytes) override
     {
-        return IOConnectCallStructMethod(connection_, selector, input, input_bytes,
-                                         output, output_bytes);
+        if (!tunnel_)
+            return IOConnectCallStructMethod(connection_, selector, input, input_bytes,
+                                             output, output_bytes);
+        alignas(uint64_t) std::array<std::byte, sizeof(NativeAdrenoAbiSubmitManifest) + 8> wire;
+        if (input_bytes > wire.size() - 8)
+            return kIOReturnBadArgument;
+        const std::array header{tunnel_magic, uint32_t(selector)};
+        std::memcpy(wire.data(), header.data(), sizeof(header));
+        if (input_bytes)
+            std::memcpy(wire.data() + sizeof(header), input, input_bytes);
+        return IOConnectCallStructMethod(connection_, *tunnel_, wire.data(),
+                                         input_bytes + sizeof(header), output, output_bytes);
     }
 
     IOReturn map_cpu(unsigned token, bool coherent, uintptr_t& address, size_t& bytes) override
@@ -57,6 +88,36 @@ public:
 
 private:
     io_connect_t connection_ = IO_OBJECT_NULL;
+    bool owned_;
+    std::optional<unsigned> tunnel_;
+};
+
+class CallbackTransport final : public Transport {
+public:
+    explicit CallbackTransport(SharedTransport table) : table_(std::move(table))
+    {
+        if (!table_.call || !table_.map_cpu || !table_.unmap_cpu)
+            throw std::invalid_argument("incomplete PianoA830 transport callbacks");
+    }
+
+    IOReturn call(unsigned selector, const void* input, size_t input_bytes,
+                  void* output, size_t* output_bytes) override
+    {
+        return table_.call(table_.context, selector, input, input_bytes, output, output_bytes);
+    }
+
+    IOReturn map_cpu(unsigned token, bool coherent, uintptr_t& address, size_t& bytes) override
+    {
+        return table_.map_cpu(table_.context, token, coherent, &address, &bytes);
+    }
+
+    IOReturn unmap_cpu(unsigned token, uintptr_t address) override
+    {
+        return table_.unmap_cpu(table_.context, token, address);
+    }
+
+private:
+    SharedTransport table_;
 };
 } // namespace
 
@@ -73,7 +134,19 @@ std::shared_ptr<Transport> make_iokit(bool required)
         io_service_t service;
         ~ServiceLease() { IOObjectRelease(service); }
     } lease{service};
-    return std::make_shared<IOKitTransport>(service);
+    return std::make_shared<IOKitTransport>(service, true);
+}
+
+std::shared_ptr<Transport> borrow_iokit(io_connect_t connection)
+{
+    if (!connection)
+        throw std::invalid_argument("an open PianoA830 connection is required");
+    return std::make_shared<IOKitTransport>(connection, false);
+}
+
+std::shared_ptr<Transport> make_callbacks(SharedTransport callbacks)
+{
+    return std::make_shared<CallbackTransport>(std::move(callbacks));
 }
 
 uint64_t native_recovery_count()

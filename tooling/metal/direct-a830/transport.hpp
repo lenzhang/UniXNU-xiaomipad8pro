@@ -49,6 +49,8 @@ struct MockOptions {
 };
 
 std::shared_ptr<Transport> make_iokit(bool required);
+std::shared_ptr<Transport> borrow_iokit(io_connect_t connection);
+std::shared_ptr<Transport> make_callbacks(SharedTransport callbacks);
 uint64_t native_recovery_count();
 std::shared_ptr<Transport> make_mock(MockOptions options = {});
 

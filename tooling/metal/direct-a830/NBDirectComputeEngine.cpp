@@ -26,6 +26,13 @@ std::string boot_arguments()
     args.resize(strnlen(args.data(), bytes));
     return args;
 }
+
+bool opted_in()
+{
+    const char* env = std::getenv(knob);
+    return env ? NBDirectComputeEngine::enabled(std::string_view(env), {})
+               : NBDirectComputeEngine::enabled(std::nullopt, boot_arguments());
+}
 } // namespace
 
 bool NBDirectComputeEngine::enabled(std::optional<std::string_view> environment, std::string_view boot_args)
@@ -43,15 +50,38 @@ bool NBDirectComputeEngine::enabled(std::optional<std::string_view> environment,
 
 std::unique_ptr<NBDirectComputeEngine> NBDirectComputeEngine::create_if_enabled(Backend backend)
 {
-    const char* env = std::getenv(knob);
-    const bool opt_in = env ? enabled(std::string_view(env), {}) : enabled(std::nullopt, boot_arguments());
-    return opt_in ? std::unique_ptr<NBDirectComputeEngine>(new NBDirectComputeEngine(backend)) : nullptr;
+    if (!opted_in())
+        return {};
+    return std::unique_ptr<NBDirectComputeEngine>(new NBDirectComputeEngine(std::make_shared<Engine>(backend)));
 }
 
-NBDirectComputeEngine::NBDirectComputeEngine(Backend backend)
-    : engine_(std::make_shared<Engine>(backend)) {}
+std::unique_ptr<NBDirectComputeEngine> NBDirectComputeEngine::create_if_enabled(io_connect_t connection,
+                                                                               IovaWindow aperture)
+{
+    if (!opted_in())
+        return {};
+    return std::unique_ptr<NBDirectComputeEngine>(
+        new NBDirectComputeEngine(std::make_shared<Engine>(connection, aperture)));
+}
+
+std::unique_ptr<NBDirectComputeEngine> NBDirectComputeEngine::create_if_enabled(SharedTransport transport,
+                                                                               IovaWindow aperture)
+{
+    if (!opted_in())
+        return {};
+    return std::unique_ptr<NBDirectComputeEngine>(
+        new NBDirectComputeEngine(std::make_shared<Engine>(std::move(transport), aperture)));
+}
+
+NBDirectComputeEngine::NBDirectComputeEngine(std::shared_ptr<Engine> engine)
+    : engine_(std::move(engine)) {}
 
 Buffer NBDirectComputeEngine::new_buffer(size_t length) { return engine_->allocate(length); }
+
+Buffer NBDirectComputeEngine::import_host_buffer(void* bytes, size_t length, bool read_only)
+{
+    return engine_->import_host_buffer(bytes, length, read_only);
+}
 
 Pipeline NBDirectComputeEngine::new_pipeline(std::span<const uint32_t> spirv, std::string_view entry)
 {

@@ -15,6 +15,7 @@
 
 struct storage_lowering {
    uint32_t bindings;
+   uint32_t writes;
    uint32_t root_offset;
    struct ir3_driver_ubo arguments;
    bool unsupported;
@@ -100,6 +101,8 @@ lower_storage(nir_builder *b, nir_intrinsic_instr *intr, void *state)
 
    uint32_t binding = nir_scalar_as_uint(index);
    lowering->bindings |= 1u << binding;
+   if (store)
+      lowering->writes |= 1u << binding;
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *record = ir3_load_driver_ubo(b, 4, &lowering->arguments, binding * 4);
    nir_def *size = nir_channel(b, record, 2);
@@ -294,6 +297,7 @@ compile(uint32_t chip_id, uint64_t uche_trap,
    nir->info.num_ubos = PIANO_DIRECT_ARGUMENT_UBO + 1;
    if (abi) {
       lowering.bindings = abi->bindings;
+      lowering.writes = abi->writes;
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
                nir_address_format_32bit_offset);
       NIR_PASS(_, nir, nir_convert_address_format, nir_var_mem_global,
@@ -382,6 +386,7 @@ compile(uint32_t chip_id, uint64_t uche_trap,
    out->subgroup_size = v->info.subgroup_size;
    memcpy(out->local, v->local_size, sizeof(out->local));
    out->bindings = lowering.bindings;
+   out->writes = lowering.writes;
    out->constlen = v->constlen;
    out->constant_data_offset = v->info.constant_data_offset;
    out->constant_data_bytes = v->constant_data_size;

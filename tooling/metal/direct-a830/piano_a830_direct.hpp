@@ -10,6 +10,8 @@
 #include <string_view>
 #include <vector>
 
+#include <IOKit/IOKitLib.h>
+
 namespace piano::a830 {
 
 inline constexpr unsigned queue_depth = 4;
@@ -17,6 +19,23 @@ inline constexpr unsigned buffer_slots = 31;
 
 enum class Backend { mock, iokit, automatic };
 using Size = std::array<uint32_t, 3>;
+
+// Exclusively reserved by the connection owner until the engine and all its
+// resources are gone. The legacy allocator must exclude this entire range.
+struct IovaWindow {
+    uint64_t base;
+    uint64_t bytes;
+};
+
+// The callbacks use the PianoA830 wire records and must be thread-safe.
+// The lifetime token may keep the owning device/transport alive.
+struct SharedTransport {
+    void* context;
+    IOReturn (*call)(void*, unsigned, const void*, size_t, void*, size_t*);
+    IOReturn (*map_cpu)(void*, unsigned, bool, uintptr_t*, size_t*);
+    IOReturn (*unmap_cpu)(void*, unsigned, uintptr_t);
+    std::shared_ptr<void> lifetime{};
+};
 
 struct CacheStats {
     uint64_t allocations;
@@ -98,11 +117,18 @@ private:
 class Engine {
 public:
     explicit Engine(Backend backend);
+    // The caller owns the open connection and keeps it open through teardown.
+    Engine(io_connect_t connection, IovaWindow aperture);
+    Engine(SharedTransport transport, IovaWindow aperture);
     ~Engine();
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
 
     Buffer allocate(size_t bytes);
+    // The caller supplies complete 4 KiB-aligned pages and keeps the mapping
+    // alive until the buffer and all dispatches referencing it are released.
+    // CPU access to the pages must be synchronized with GPU use.
+    Buffer import_host_buffer(void* bytes, size_t length, bool read_only = false);
     // Accepts validated logical-addressing compute SPIR-V with set-0 storage
     // buffers. The frontend owns source-language compilation and validation.
     Pipeline compile(std::span<const uint32_t> spirv, std::string_view entry = "main");
