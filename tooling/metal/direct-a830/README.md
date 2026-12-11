@@ -135,8 +135,9 @@ An encoder snapshots bindings when it records a dispatch. Commit emits one
 Gen8 indirect buffer for the recorded commands, with a cache invalidate at
 the start and a flush and timestamp writeback at the end. Independent
 dispatches use `CP_WAIT_FOR_ME` between them. Overlapping ranges with a
-writer also get a UCHE clean/invalidate and execution barrier. A single
-dispatch uses the preallocated ring slot and one Submit.
+writer also get a UCHE clean/invalidate and execution barrier. An indirect
+launch whose driver-parameter copy invalidates UCHE first cleans earlier
+GPU writes. A single dispatch uses the preallocated ring slot and one Submit.
 
 The compiler supports 32-bit integer atomics and the unsigned 64-bit global
 operations exercised by the logical SPIR-V fixtures. Signed 64-bit min/max,
