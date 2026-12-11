@@ -7,9 +7,12 @@ import re
 import runpy
 import subprocess
 import tempfile
+from textwrap import indent
 import unittest
 
-BIND = runpy.run_path(str(Path(__file__).with_name('derive-step36p16-installers.py')))['bind_stage_pins']
+GENERATOR = runpy.run_path(str(Path(__file__).with_name('derive-step36p16-installers.py')))
+BIND = GENERATOR['bind_stage_pins']
+REQUIRE_LIVE_STAGE = GENERATOR['require_live_stage']
 LIVE_SUM = 'ddffb0e189ffc3f18673cb22081b3db2e5f52d6a161bc0d61155d0898b32551b'
 OLD_TEMPLATE_LIVE = 'a' * 64
 NEW_STAGE = b'new stage fixture\n'
@@ -17,13 +20,27 @@ EXPECTED = hashlib.sha256(NEW_STAGE).hexdigest()
 
 
 def wrapper_fixture(pad):
-    indent = '    ' if pad == 'pad2' else ''
+    verify = f'''LIVE_UUID=$(/tmp/pssh.sh {pad} 'sysctl -n kern.uuid')
+LIVE_SUM=$(/tmp/pssh.sh {pad} 'shasum -a 256 /private/var/piano/userland/SHA256SUMS' | awk '{{print $1}}')
+echo "pre-install {pad}: kern.uuid=$LIVE_UUID stage_sums=$LIVE_SUM"
+[[ $LIVE_SUM == {OLD_TEMPLATE_LIVE} ]] || {{
+    echo "STOP: unexpected pre-install {pad} userland SHA256SUMS $LIVE_SUM" >&2
+    exit 1
+}}
+'''
+    sync = f"/tmp/pssh.sh {pad} '/bin/sync' || true\n"
+    abl = 'in_abl() { fixture_in_abl; }\n'
+    if pad == 'pad2':
+        preflight = abl + 'if ! in_abl; then\n' + indent(verify + sync, '    ') + '''    park
+else
+    echo "pre-install pad2: already parked"
+fi
+'''
+    else:
+        preflight = verify + sync + abl + 'if ! in_abl; then\n    park\nfi\n'
     return f'''#!/bin/bash
 set -euo pipefail
-{indent}[[ $LIVE_SUM == {OLD_TEMPLATE_LIVE} ]] || {{
-{indent}    echo "STOP: unexpected pre-install {pad} userland SHA256SUMS $LIVE_SUM" >&2
-{indent}    exit 1
-{indent}}}
+{preflight}maintenance_install
 EXPECTED_STAGE_SUM={LIVE_SUM}
 remote_command "if [[ \\$(/usr/bin/shasum -a 256 \\"\\$STAGE/SHA256SUMS\\" | /usr/bin/cut -d \\" \\" -f 1) == \\"$EXPECTED_STAGE_SUM\\" ]] &&
     grep -q '^--live done: ok$' \\"\\$STAGE/log\\"; then
@@ -34,15 +51,25 @@ exit 2"
 
 
 class StageTransition(unittest.TestCase):
-    def run_wrapper(self, script, live_sum, installed_stage):
+    def run_wrapper(self, script, live_sum, installed_stage, already_abl=False):
         with tempfile.TemporaryDirectory() as directory:
             stage = Path(directory)
-            env = {**os.environ, 'LIVE_SUM': live_sum, 'STAGE': directory}
-            # Simulate the apply step after the generated guard and execute the
-            # actual post-apply Bash command against the new checksum list.
-            script = script.replace('remote_command "',
-                'touch "$STAGE/install-called"\nremote_command "')
-            runner = f'''remote_command() {{
+            env = {**os.environ, 'FIXTURE_LIVE_SUM': live_sum, 'STAGE': directory,
+                   'FIXTURE_ABL': str(int(already_abl))}
+            script = script.replace('/tmp/pssh.sh', 'read_device')
+            runner = f'''fixture_in_abl() {{ [[ $FIXTURE_ABL == 1 ]]; }}
+read_device() {{
+    if [[ $2 == /bin/sync ]]; then return 0; fi
+    touch "$STAGE/read-called"
+    [[ -n $FIXTURE_LIVE_SUM ]] || return 1
+    printf '%s  SHA256SUMS\n' "$FIXTURE_LIVE_SUM"
+}}
+park() {{ FIXTURE_ABL=1; }}
+maintenance_install() {{
+    [[ $FIXTURE_ABL == 1 ]] || return 1
+    touch "$STAGE/install-called"
+}}
+remote_command() {{
     printf '%s' {installed_stage.decode().strip()!r} > "$STAGE/SHA256SUMS"
     printf '\\n' >> "$STAGE/SHA256SUMS"
     printf '%s\\n' '--live done: ok' > "$STAGE/log"
@@ -51,24 +78,38 @@ class StageTransition(unittest.TestCase):
 {script}'''
             result = subprocess.run(['/bin/bash', '-c', runner], env=env, text=True,
                                     capture_output=True, timeout=10)
-            return result, (stage / 'install-called').exists()
+            return result, (stage / 'install-called').exists(), (stage / 'read-called').exists()
+
+    def generated(self, pad):
+        return REQUIRE_LIVE_STAGE(BIND(wrapper_fixture(pad), LIVE_SUM, EXPECTED), pad, 15)
 
     def test_live_to_new(self):
         for pad in ('pad1', 'pad2'):
             with self.subTest(pad=pad):
-                script = BIND(wrapper_fixture(pad), LIVE_SUM, EXPECTED)
+                script = self.generated(pad)
                 self.assertIn(f'LIVE_SUMS={LIVE_SUM}\n', script)
                 self.assertIn(f'EXPECTED_STAGE_SUM={EXPECTED}\n', script)
                 for live, installed, rc, applied in (
                     (LIVE_SUM, NEW_STAGE, 0, True),
                     (EXPECTED, NEW_STAGE, 1, False),
                     ('b' * 64, NEW_STAGE, 1, False),
+                    ('', NEW_STAGE, 1, False),
                     (LIVE_SUM, b'stale stage\n', 2, True),
                 ):
                     with self.subTest(live=live, installed=installed):
-                        result, called = self.run_wrapper(script, live, installed)
+                        result, called, readback = self.run_wrapper(script, live, installed)
                         self.assertEqual(result.returncode, rc, result.stderr)
                         self.assertEqual(called, applied)
+                        self.assertTrue(readback)
+
+    def test_already_abl_refuses_unread_stage_before_maintenance(self):
+        for pad in ('pad1', 'pad2'):
+            with self.subTest(pad=pad):
+                result, called, readback = self.run_wrapper(self.generated(pad), '', NEW_STAGE, already_abl=True)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(f'{pad} is already in ABL. Boot Step 3.6.15 first', result.stderr)
+                self.assertFalse(called)
+                self.assertFalse(readback)
 
     def test_rebind_generated_wrapper(self):
         wrapper = BIND(wrapper_fixture('pad1'), LIVE_SUM, EXPECTED)

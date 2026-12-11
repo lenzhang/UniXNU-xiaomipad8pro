@@ -31,6 +31,35 @@ def bind_stage_pins(wrapper, live_sum, expected_sum):
                         f'set -euo pipefail\nLIVE_SUMS={live_sum}')
 
 
+def require_live_stage(wrapper, pad, previous):
+    abl = re.search(r'^in_abl\(\) .*$', wrapper, re.MULTILINE)[0]
+    wrapper = replace_once(wrapper, re.escape(abl) + r'\n', '')
+    if pad == 'pad2':
+        # The original pad2 template makes the entire preflight conditional.
+        # Move its ABL check down to the transition, after live verification.
+        wrapper = replace_once(wrapper, r'^if ! in_abl; then\n(?=    LIVE_UUID=)', '')
+        wrapper = replace_once(wrapper, r'^ +(/tmp/pssh\.sh pad2 .*?/bin/sync.*)\n',
+                               "/tmp/pssh.sh pad2 '/bin/sync' || true\nif ! in_abl; then\n")
+        wrapper = replace_once(wrapper, r'^else\n    echo "pre-install pad2: already parked[^\n]*\n', '')
+    return replace_once(wrapper, r'^ *LIVE_UUID=.*\n *LIVE_SUM=.*\n *echo "pre-install .*\n'
+                        r' *\[\[ \$LIVE_SUM == "\$LIVE_SUMS" \]\] \|\| \{\n'
+                        r' *echo "STOP: unexpected pre-install .*\n *exit 1\n *\}',
+                        f'''{abl}
+if in_abl; then
+    echo "STOP: {pad} is already in ABL. Boot Step 3.6.{previous} first so its live stage can be verified." >&2
+    exit 1
+fi
+if ! LIVE_SUM=$(/tmp/pssh.sh {pad} 'shasum -a 256 /private/var/piano/userland/SHA256SUMS' | awk '{{print $1}}'); then
+    echo "STOP: cannot read the live stage from {pad}. Boot Step 3.6.{previous} first." >&2
+    exit 1
+fi
+echo "pre-install {pad}: stage_sums=$LIVE_SUM"
+[[ $LIVE_SUM == "$LIVE_SUMS" ]] || {{
+    echo "STOP: unexpected pre-install {pad} userland SHA256SUMS $LIVE_SUM. Boot Step 3.6.{previous} first." >&2
+    exit 1
+}}''')
+
+
 def shell_write(path, text):
     path.write_text(text)
     subprocess.run(['/bin/bash', '-n', path], check=True)
@@ -116,9 +145,7 @@ case "${{1:---run}}:$#" in
     *) printf 'Usage: %s [--check | --run]\\n' "$0" >&2; exit 64 ;;
 esac
 [[ ${{PIANO_TEST_NO_REAL_DEVICE:-0}} != 1 ]] || {{ echo 'Host-only mode is active.' >&2; exit 1; }}''')
-        if pad == 'pad2':
-            wrapper = replace_once(wrapper, r'^    echo "pre-install pad2: already parked.*$',
-                                   '    echo "pre-install pad2: already parked in ABL. The host preflight verifies the installed ESP ledger."')
+        wrapper = require_live_stage(wrapper, pad, previous)
         shell_write(wrapper_dir / f'run-{pad}-{release}-install.sh', wrapper)
 
 
