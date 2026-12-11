@@ -20,7 +20,8 @@
 //                 radio never runs dry (before level 8 the 511 buffers were handed out once)
 // Received frames are 802.3 (the device's receive decapsulation is Ethernet since level 7's parameters): the frame starts at
 // the receive descriptor's end plus its L3 padding. An EAPOL frame (type 0x888e) goes to the owner's 802.1X path, every other
-// frame to en0. Nothing here allocates, maps or sleeps.
+// frame to en0. Each subframe of an A-MSDU is an MSDU of its own buffer, delivered as any frame; an MSDU over more than one
+// buffer is dropped. Nothing here allocates, maps or sleeps.
 #pragma once
 #include <stdint.h>
 #include "WifiCe.h"
@@ -76,7 +77,8 @@ constexpr unsigned kDpRelRecords = 16;
 struct DpStats {
   // receive
   uint32_t rxEntries = 0, rxFrames = 0, rxEapol = 0, rxBytes = 0, rxNotDone = 0, rxBadCookie = 0, rxErrors = 0, rxNullData = 0,
-           rxMulti = 0, rxNotEthernet = 0, rxTooLong = 0, rxLinkDesc = 0, rxRecycled = 0, rxRecycleFull = 0;
+           rxMulti = 0 /* buffers of MSDUs over more than one receive buffer: dropped, not put together */,
+           rxNotEthernet = 0, rxTooLong = 0, rxLinkDesc = 0, rxRecycled = 0, rxRecycleFull = 0;
   uint32_t excEntries = 0, relEntries = 0, relRecycled = 0, relOther = 0, relDelivered = 0;
   uint32_t excLinks = 0, excBufRecycled = 0, excBufOther = 0, excLinkForeign = 0;   // the exception ring's buffers taken back
   uint32_t relBySource[8] = {}, relRxdmaError[32] = {}, relReoError[32] = {}, relGroup = 0, relUnicast = 0;
@@ -168,6 +170,10 @@ struct Dp {
   volatile uint64_t emptyInterruptTurns = 0;
   volatile uint64_t exceptionLinksReturned = 0, exceptionLinksConsumed = 0, exceptionReturnFull = 0;
   volatile int reoAging = -1;          // programmed state, or -1 before ring programming
+  // A received MSDU the hardware spread over more than one buffer goes on in the next entry of the same ring (its msdu_continuation
+  // bit). Each ring that delivers frames remembers whether its previous buffer went on: one flag each, so a buffer released on
+  // WBM2SW3 neither ends nor begins a chain of REO2SW1's. Cleared with the rest of the data path (renew, WifiHw.h).
+  bool rxContinuationReo = false, rxContinuationRel = false;
 
   DpRingActivity &activity(DpMsiRing ring) { return ringActivity[unsigned(ring)]; }
 };
@@ -680,11 +686,15 @@ struct RxBufferView {
   }
 };
 
-// One received MSDU out of its buffer: the descriptor's checks (done, no error, not null data, one buffer, Ethernet II, a
-// length that fits), then deliver(kind, frame, length). `first`/`last`/`continuation` are the MSDU's place in its MPDU, as the
-// ring entry (or, for a released buffer, the descriptor) gives it. Returns true when the frame was delivered.
+// One received MSDU out of its buffer: the descriptor's checks (done, no error, not null data, Ethernet II, a length that
+// fits), then deliver(kind, frame, length). `continuation` is the ring entry's msdu_continuation (this MSDU goes on in the
+// ring's next buffer) and `chained` the ring's own memory of it (REO2SW1's or WBM2SW3's, Dp). An A-MSDU's subframes arrive
+// each as an MSDU of its own buffer (the receive decapsulation is Ethernet: the chip gives every subframe a descriptor of its
+// own, and its place in the MPDU, first or last, decides nothing here), so each is delivered as a lone MSDU is. An MSDU over
+// more than one buffer is not put together at this level: every buffer of it is dropped, its last one included (it carries the
+// rest of a frame, not a frame's beginning). Returns true when the frame was delivered.
 template <class Deliver, class Observe>
-inline bool deliverBuffer(Dp &dp, RxBufferView &buffer, bool first, bool last, bool continuation, Deliver &deliver, Observe &observe)
+inline bool deliverBuffer(Dp &dp, RxBufferView &buffer, bool continuation, bool &chained, Deliver &deliver, Observe &observe)
 {
   buffer.syncThrough(kRxDescBytes);
   const uint8_t *va = buffer.va;
@@ -694,6 +704,18 @@ inline bool deliverBuffer(Dp &dp, RxBufferView &buffer, bool first, bool last, b
   const uint32_t length = get32(va + kRxDescInfo10) & kRxDescMsduLenMask;
   const uint32_t decap = (info11 >> kRxDescDecapShift) & kRxDescDecapMask;
   dp.st.lastDecap = decap;
+  const uint8_t *transmitter = get32(va + kRxDescMpduInfo4) & kRxDescAddr2Valid ? va + kRxDescAddr2 : nullptr;
+  const uint16_t peerId = uint16_t(get16(va + kRxDescPeerId));
+  // Known by the ring entry alone, before the descriptor's checks: a buffer of such an MSDU that is not done or carries an
+  // error bit begins the chain all the same (its last buffer would otherwise pass for a frame), and whatever its last buffer's
+  // descriptor says, it ends it. The entry after a chain is never left behind as still chained.
+  const bool inChain = continuation || chained;
+  chained = continuation;
+  if (inChain) {
+    ++dp.st.rxMulti;
+    observe(transmitter, peerId, nullptr, 0);
+    return false;
+  }
   if (!(info14 & kRxDescMsduDone)) {
     ++dp.st.rxNotDone;
     return false;
@@ -704,16 +726,12 @@ inline bool deliverBuffer(Dp &dp, RxBufferView &buffer, bool first, bool last, b
     return false;
   }
   const bool validLength = length >= 14 && kRxDescBytes + pad + length <= kRxBufferBytes;
-  const bool ethernet = !(info13 & kRxDescNullData) && first && last && !continuation &&
-                        decap == kRxDecapEthernet && validLength;
+  const bool ethernet = !(info13 & kRxDescNullData) && decap == kRxDecapEthernet && validLength;
   if (ethernet) buffer.syncThrough(kRxDescBytes + pad + length);
   const uint8_t *frame = va + kRxDescBytes + pad;
-  const uint8_t *transmitter = get32(va + kRxDescMpduInfo4) & kRxDescAddr2Valid ? va + kRxDescAddr2 : nullptr;
-  observe(transmitter, uint16_t(get16(va + kRxDescPeerId)), ethernet ? frame : nullptr, ethernet ? length : 0);
+  observe(transmitter, peerId, ethernet ? frame : nullptr, ethernet ? length : 0);
   if (info13 & kRxDescNullData) {
     ++dp.st.rxNullData;
-  } else if (!first || !last || continuation) {
-    ++dp.st.rxMulti;   // an MSDU over more than one buffer: not at this level (2 KiB buffers carry 1500-byte frames)
   } else if (decap != kRxDecapEthernet) {
     ++dp.st.rxNotEthernet;
   } else if (!validLength) {
@@ -843,9 +861,7 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
         continue;
       }
       RxBufferView buffer{rx->refillVa[cookie], rx->refillCache};
-      if (buffer.va)
-        deliverBuffer(dp, buffer, (msdu & kDpMsduFirst) != 0, (msdu & kDpMsduLast) != 0,
-                      (msdu & kDpMsduContinuation) != 0, deliver, observe);
+      if (buffer.va) deliverBuffer(dp, buffer, (msdu & kDpMsduContinuation) != 0, dp.rxContinuationReo, deliver, observe);
       // the buffer goes back into the refill ring whatever its frame was
       if (httRefillPost(*rx, cookie)) ++dp.st.rxRecycled;
       else ++dp.st.rxRecycleFull;
@@ -987,7 +1003,7 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
         else ++dp.st.relUnicast;
         // The reorder unit may release group frames for which it has no queue. Apply the usual RX checks and deliver them.
         if (rec.source == kDpRelSrcReo && rec.reoPush == 0 && rec.reoError == kDpReoErrQueueAddrZero &&
-            deliverBuffer(dp, buffer, (info5 & kRxDescFirstMsdu) != 0, (info5 & kRxDescLastMsdu) != 0, false, deliver, observe))
+            deliverBuffer(dp, buffer, false, dp.rxContinuationRel, deliver, observe))
           ++dp.st.relDelivered;
       }
       if (dp.st.relRecorded < kDpRelRecords) dp.st.rel[dp.st.relRecorded++] = rec;

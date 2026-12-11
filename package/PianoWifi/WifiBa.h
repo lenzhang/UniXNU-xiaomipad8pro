@@ -40,6 +40,10 @@ constexpr uint32_t kBaFrameSlot = 128;              // one response frame per TI
 constexpr uint32_t kBaDescBase = 0x0ba00000;        // the management frames' completion ids of the responses (TID in the low bits)
 // piano-wifi-rxba's values
 enum BaMode : uint32_t { kBaModeOff = 0, kBaModeAccept = 1, kBaModeDecline = 2, kBaModeAcceptAmsdu = 3 };
+// The default (2026-12-12): A-MSDUs as asked. With the receive decapsulation in Ethernet the chip hands each subframe of an
+// A-MSDU over as an MSDU of its own buffer and level 8 delivers it (WifiDp.h deliverBuffer), so the access point may send its
+// bulk data as A-MSDUs inside its A-MPDUs. kBaModeAccept (piano-wifi-rxba=1) keeps A-MSDUs out of the agreement as before.
+constexpr uint32_t kBaModeDefault = kBaModeAcceptAmsdu;
 
 inline const char *baModeName(uint32_t mode)
 {

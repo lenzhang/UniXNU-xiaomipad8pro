@@ -427,10 +427,13 @@ void readArgs()
   gArgs.phy = bootArg("piano-wifi-phy", 2);
   if (gArgs.phy > 2) gArgs.phy = 0;
   // piano-wifi-rxba=N (boot 10s, WifiBa.h): the access point's block-ack requests (it asks for them on an HT or VHT association,
-  // none on a legacy one): 0 not answered (boot 10r), 1 accepted without A-MSDUs (the default), 2 declined, 3 accepted with
-  // A-MSDUs as asked; machdep.piano_wifi_rxba changes it at run time (the station joins again). piano-wifi-reopool=0: every
-  // join's reorder queues alternate between two blocks of the window as up to 10r, rather than fresh memory of the pool.
-  gArgs.rxba = bootArg("piano-wifi-rxba", kBaModeAccept);
+  // none on a legacy one): 0 not answered (boot 10r), 1 accepted without A-MSDUs, 2 declined, 3 accepted with A-MSDUs as asked.
+  // 3 is the default since 2026-12-12 (kBaModeDefault): level 8 delivers each subframe of an A-MSDU the chip decapsulates into
+  // its own receive buffer (WifiDp.h deliverBuffer; until then every subframe was counted multi-buffer and dropped, so bulk
+  // receive stood still at 3); 1 keeps A-MSDUs out of the agreement. machdep.piano_wifi_rxba changes it at run time (the station
+  // joins again). piano-wifi-reopool=0: every join's reorder queues alternate between two blocks of the window as up to 10r,
+  // rather than fresh memory of the pool.
+  gArgs.rxba = bootArg("piano-wifi-rxba", kBaModeDefault);
   if (gArgs.rxba > kBaModeAcceptAmsdu) gArgs.rxba = kBaModeAccept;
   gArgs.reoPool = bootArg("piano-wifi-reopool", 1) ? 1 : 0;
   // piano-wifi-txpower-cap=N (wifi-gap, 20261130-gap-wifi-bands): the radio's transmit power limit of 704's last two parameters

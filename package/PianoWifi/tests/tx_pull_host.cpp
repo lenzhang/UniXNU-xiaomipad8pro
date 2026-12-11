@@ -3,9 +3,9 @@
 // the pull asks the boundary's room probe (piano_wifi_net_tx_room) before each dequeue, so a frame is never taken out of the
 // family's classq to be dropped; no room (the ring full, or the link down) stops the pull with kIOReturnNoResources before
 // a dequeue, a send that raced to a full ring keeps the push path's drop for that one frame (only ENOBUFS stops that way;
-// ENETDOWN and EMSGSIZE do not stop), one transmit turn that freed slots is exactly one signalOutputThread, the restart
-// drains what the stop left in the classq, and mode 0 never pulls — the push path answers ENOBUFS on a full ring exactly as
-// before (the loop here mirrors PianoWifiEthernet::outputStart line for line).
+// ENETDOWN and EMSGSIZE do not stop), one transmit turn that freed slots is exactly one signalOutputThread, one turn sends a
+// whole full queue, the restart drains what the stop left in the classq, and mode 0 never pulls — the push path answers ENOBUFS
+// on a full ring exactly as before (the loop here mirrors PianoWifiEthernet::outputStart line for line).
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. tx_pull_host.cpp -o /tmp/tx_pull_host && /tmp/tx_pull_host
 #include "WifiNet.h"
 #include "WifiTxPull.h"
@@ -171,7 +171,10 @@ static void testSignalAndDrain()
   CHECK(pull.active());
   NetQueue ring;
   FakeFamily family{pull, ring, {}, 0};
-  const unsigned total = kNetQueueSlots + 2 * kNetTxTurnBudget;
+  // A transmit turn frees at most its budget of slots, and never more than the ring holds (the budget is a whole full queue
+  // since 2026-12-12; it was 64 frames).
+  const unsigned turnFrees = kNetTxTurnBudget < kNetQueueSlots - 1 ? kNetTxTurnBudget : kNetQueueSlots - 1;
+  const unsigned total = kNetQueueSlots + 2 * turnFrees;
   for (unsigned i = 0; i < total; ++i) family.classq.push_back(60);
   CHECK(family.outputStart(true) == kIOReturnNoResources);
   CHECK(pull.fullStops == 1 && family.dropped == 0 && pull.dequeued == kNetQueueSlots - 1);
@@ -179,7 +182,7 @@ static void testSignalAndDrain()
   family.transmitTurn(true, true);
   CHECK(family.signals == 1 && pull.signals == 1 && pull.turns == 1);
   CHECK(family.outputStart(true) == kIOReturnNoResources);
-  CHECK(pull.fullStops == 2 && pull.dequeued == kNetQueueSlots - 1 + kNetTxTurnBudget);
+  CHECK(pull.fullStops == 2 && pull.dequeued == kNetQueueSlots - 1 + turnFrees);
   // the whole exchange: a signal per freed turn, each restart drains the room the turn freed, until the classq is empty
   while (!family.classq.empty()) {
     family.transmitTurn(true, true);
@@ -259,7 +262,7 @@ static void testBatchDequeue()
   pull.configure(1, 1);
   NetQueue ring;
   FakeFamily family{pull, ring, {}, 0};
-  CHECK(kTxPullBatch == 32 && kNetTxTurnBudget == 64 && kNetQueueSlots == 256);
+  CHECK(kTxPullBatch == 32 && kNetTxTurnBudget == 256 && kNetQueueSlots == 256);
   const uint32_t fill = kNetQueueSlots - 1 - kTxPullBatch - 1;
   for (uint32_t i = 0; i < fill; ++i) CHECK(family.send(true, 60) == 0);
   for (uint32_t i = 0; i < 70; ++i) family.classq.push_back(14 + i);
@@ -328,6 +331,29 @@ static void testNotConfigured()
   CHECK(!pull.completionTurn() && family.signals == 0 && pull.turns == 1);
 }
 
+static void testTurnBudget()
+{
+  // One transmit turn sends a whole full queue (kNetTxTurnBudget, a full queue's worth since 2026-12-12): at the 64 frames of
+  // before it took four turns — four of the ladder's control passes, about 1.2 ms each — for the same frames, which held the
+  // host's transmit at 79 MB/s on HE160. Each turn is still one signal, never one a frame.
+  CHECK(kNetTxTurnBudget == 256 && kNetQueueSlots == 256 && kNetTxTurnBudget >= kNetQueueSlots - 1);
+  TxPullModel pull;
+  pull.configure(1);
+  NetQueue ring;
+  FakeFamily family{pull, ring, {}, 0};
+  const uint8_t frame[60] = {};
+  for (unsigned i = 0; i < kNetQueueSlots - 1; ++i) CHECK(netQueuePut(ring, frame, sizeof frame, false));
+  family.transmitTurn(true, true);
+  CHECK(netQueueCount(ring) == 0 && ring.sent == kNetQueueSlots - 1 && ring.dropped == 0 && family.signals == 1);
+  for (unsigned i = 0; i < 100; ++i) CHECK(netQueuePut(ring, frame, sizeof frame, false));   // under the budget: ends with the queue
+  family.transmitTurn(true, true);
+  CHECK(netQueueCount(ring) == 0 && ring.sent == kNetQueueSlots - 1 + 100 && family.signals == 2);
+  // frames the station cannot send yet are dropped by the turn and free their slots the same way
+  for (unsigned i = 0; i < 5; ++i) CHECK(netQueuePut(ring, frame, sizeof frame, false));
+  family.transmitTurn(true, false);
+  CHECK(netQueueCount(ring) == 0 && ring.sent == kNetQueueSlots - 1 + 100 && ring.dropped == 5 && family.signals == 3);
+}
+
 static void testFormat()
 {
   TxPullModel pull;
@@ -368,6 +394,7 @@ int main()
   testBatchDequeue();
   testNonFullRefusalsKeepPulling();
   testNotConfigured();
+  testTurnBudget();
   testFormat();
   if (failures) {
     std::printf("tx_pull_host: %d check(s) failed\n", failures);

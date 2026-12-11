@@ -2,8 +2,9 @@
 // Host test of PianoWifi level 8, the data path (WifiDp.h, the level 8 parts of WifiHtt.h): the rings' registers as the chip
 // reads them, the idle link list, the reorder unit's set-up, the receive ring selection message, a received MSDU read out of
 // its buffer (an EAPOL frame and an Ethernet one, each delivered and its buffer posted again), the frames that must not be
-// delivered (not done, errors, null data, a bad cookie, a link descriptor), the release rings' buffers given back, a frame
-// sent (every field of its descriptor) and its completion, and the transmit side's limits.
+// delivered (not done, errors, null data, a bad cookie, a link descriptor), the subframes of an A-MSDU each delivered, an MSDU
+// over more than one buffer dropped whole (its last buffer included, each ring's chains apart), the release rings' buffers given
+// back, a frame sent (every field of its descriptor) and its completion, and the transmit side's limits.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. dp_host.cpp -o /tmp/dp_host && /tmp/dp_host
 #include "WifiDp.h"
 #include <cstdio>
@@ -49,15 +50,16 @@ static bool written(const Chip &c, uint32_t address) { return c.regs.count(addre
 static const uint8_t kOwn[6] = {0x02, 0x50, 0x49, 0x41, 0x4e, 0x04};
 static const uint8_t kAp[6] = {0x3c, 0x52, 0xa1, 0x10, 0x20, 0x30};
 
-// A received MSDU as the hardware leaves it: the descriptor's fields in the buffer, the frame after it and its padding.
+// A received MSDU as the hardware leaves it: the descriptor's fields in the buffer, the frame after it and its padding. `place`
+// is the MSDU's place in its MPDU as the descriptor's msdu_end TLV gives it (a lone MSDU: first and last).
 static void fillRx(HttRx &rx, uint32_t cookie, const std::vector<uint8_t> &frame, uint32_t pad, uint32_t info13 = 0,
-                   bool done = true, uint32_t decap = kRxDecapEthernet)
+                   bool done = true, uint32_t decap = kRxDecapEthernet, uint32_t place = kRxDescFirstMsdu | kRxDescLastMsdu)
 {
   uint8_t *va = rx.refillVa[cookie];
   std::memset(va, 0, kRxBufferBytes);
   put32(va + kRxDescInfo14, done ? kRxDescMsduDone : 0);
   put32(va + kRxDescInfo13, info13);
-  const uint32_t info5 = (pad & kRxDescL3PadMask) << kRxDescL3PadShift | kRxDescFirstMsdu | kRxDescLastMsdu;
+  const uint32_t info5 = (pad & kRxDescL3PadMask) << kRxDescL3PadShift | place;
   va[kRxDescInfo5] = uint8_t(info5);
   va[kRxDescInfo5 + 1] = uint8_t(info5 >> 8);
   put32(va + kRxDescInfo10, uint32_t(frame.size()) & kRxDescMsduLenMask);
@@ -423,8 +425,14 @@ int main()
     CHECK(((get32(e + 4) >> kRxBufRbmShift) & 0xf) == kDpRbmSw1);
     CHECK(((get32(e + 4) >> kRxBufCookieShift) & kRxBufCookieMask) == 5);
   }
-  // the frames that are not delivered, each counted, each buffer (but the unknown one) posted again
+  // the frames that are not delivered, each counted, each buffer (but the unknown one) posted again; and none of them is a frame
+  // to the observer either (null data and a frame of another decapsulation carry bytes after the descriptor, not a frame)
   got.clear();
+  unsigned observed = 0, observedFrames = 0;
+  auto countFrames = [&](const uint8_t *, uint16_t, const uint8_t *frame, uint32_t) {
+    ++observed;
+    observedFrames += frame != nullptr;
+  };
   fillRx(rx, 7, ip, 0, 0, false);                       // not done
   fillRx(rx, 8, ip, 0, 1u << 31);                       // an FCS error
   fillRx(rx, 9, ip, 0, kRxDescNullData);                // null data
@@ -434,15 +442,21 @@ int main()
   reoEntry(dp, 4, rx.refillBus[9], 9, 300);
   reoEntry(dp, 5, rx.refillBus[10], 10, 300);
   reoEntry(dp, 6, rx.refillBus[11] + 4096, 11, 300);    // an address that is not the cookie's
-  reoEntry(dp, 7, rx.refillBus[12], 12, 300, kDpMsduFirst | kDpMsduContinuation);
-  reoEntry(dp, 8, dp.linkBus, 0, 0, 0, kDpReoBufTypeLinkDesc);
-  *dp.reo.theirs = 9 * dp.reo.words;
+  reoEntry(dp, 7, rx.refillBus[12], 12, 300, kDpMsduFirst | kDpMsduContinuation);   // an MSDU over two buffers: its first
+  reoEntry(dp, 8, rx.refillBus[17], 17, 300, kDpMsduLast);                          // and its last (no frame of its own)
+  reoEntry(dp, 9, dp.linkBus, 0, 0, 0, kDpReoBufTypeLinkDesc);
+  reoEntry(dp, 10, rx.refillBus[18], 18, kRxBufferBytes - kRxDescBytes + 1);        // longer than the room past the descriptor
+  *dp.reo.theirs = 11 * dp.reo.words;
   fillRx(rx, 12, ip, 0);
-  CHECK(dpPoll(dp, io, deliver) == 7);
+  fillRx(rx, 17, ip, 0, 0, true, kRxDecapEthernet, kRxDescLastMsdu);   // a whole frame's bytes: not one
+  fillRx(rx, 18, ip, 0);
+  put32(rx.refillVa[18] + kRxDescInfo10, kRxBufferBytes - kRxDescBytes + 1);
+  CHECK(dpPoll(dp, io, deliver, countFrames) == 9);
   CHECK(got.empty());
+  CHECK(observed == 5 && observedFrames == 0);   // null data, the other decapsulation, the chain's two, the long one
   CHECK(dp.st.rxNotDone == 1 && dp.st.rxErrors == 1 && dp.st.lastErrors == 1u << 31 && dp.st.rxNullData == 1);
-  CHECK(dp.st.rxNotEthernet == 1 && dp.st.rxBadCookie == 1 && dp.st.rxMulti == 1 && dp.st.rxLinkDesc == 1);
-  CHECK(dp.st.rxRecycled == 2 + 5);
+  CHECK(dp.st.rxNotEthernet == 1 && dp.st.rxBadCookie == 1 && dp.st.rxMulti == 2 && dp.st.rxTooLong == 1 && dp.st.rxLinkDesc == 1);
+  CHECK(dp.st.rxRecycled == 2 + 7);
   // the refill ring full: a buffer that comes back while there is no room is counted
   *refill.tail = refill.ours * refill.entryWords;       // the firmware has taken everything up to our head: all free
   CHECK(httRefillFree(rx) == refill.entries - 1);
@@ -472,6 +486,115 @@ int main()
     *refill.tail = refill.ours * refill.entryWords;
   }
 
+  // ---- an A-MSDU as the chip hands it over under Ethernet decapsulation (piano-wifi-rxba=3, 2026-12-12): the subframes of one MPDU,
+  // each decapsulated into an MSDU of its own receive buffer with a descriptor of its own, and the entry's first/last bits giving
+  // its place in the MPDU (the first 1/0, one in between 0/0, the last 0/1; a lone MSDU is 1/1). Each subframe is a whole Ethernet
+  // II frame and is delivered as a lone MSDU is: nothing is counted multi-buffer. A subframe the chip flags (its A-MSDU error
+  // bit) is dropped as every errored frame is and leaves the one after it alone.
+  uint32_t at = dp.reo.ours;   // where the receive ring's hardware head writes the next entry (the ring may wrap)
+  auto push = [&](uint32_t cookie, const std::vector<uint8_t> &frame, uint32_t pad, uint32_t msdu, uint32_t place,
+                  uint32_t info13 = 0, bool done = true) {
+    fillRx(rx, cookie, frame, pad, info13, done, kRxDecapEthernet, place);
+    reoEntry(dp, at % kDpReoEntries, rx.refillBus[cookie], cookie, uint32_t(frame.size()), msdu);
+    ++at;
+  };
+  auto flush = [&] { *dp.reo.theirs = at * dp.reo.words; };
+  auto release = [&](uint32_t cookie, uint32_t info0) {   // one buffer of ours back on WBM2SW3, the receive error ring
+    uint8_t *f = dp.rel3.va + dp.rel3.ours * dp.rel3.words * 4;
+    put32(f, uint32_t(rx.refillBus[cookie]));
+    put32(f + 4, (uint32_t(rx.refillBus[cookie] >> 32) & 0xffu) | kDpRbmSw1 << 8 | cookie << 12);
+    put32(f + 8, info0);
+    *dp.rel3.theirs = (dp.rel3.ours + 1) * dp.rel3.words;
+  };
+  {
+    got.clear();
+    const uint32_t multi = dp.st.rxMulti, frames = dp.st.rxFrames, errors = dp.st.rxErrors;
+    const std::vector<uint8_t> head = ethFrame(0x0800, 300, 0x44), middle = ethFrame(0x0800, 500, 0x55),
+                               last = ethFrame(0x0806, 46, 0x66), lone = ethFrame(0x0800, 200, 0x77);
+    push(40, head, 0, kDpMsduFirst, kRxDescFirstMsdu);
+    push(41, middle, 2, 0, 0);
+    push(42, last, 0, kDpMsduLast, kRxDescLastMsdu);
+    for (uint32_t k = 0; k < 3; ++k)   // word 2, the MPDU's MSDU count, of each of the MPDU's three entries (not read here)
+      put32(dp.reo.va + (at - 3 + k) % kDpReoEntries * dp.reo.words * 4 + 8, 3);
+    push(43, lone, 0, kDpMsduFirst | kDpMsduLast, kRxDescFirstMsdu | kRxDescLastMsdu);   // the next MPDU's one MSDU
+    push(44, ip, 0, kDpMsduFirst, kRxDescFirstMsdu, 1u << 12);                          // the A-MSDU error bit
+    push(45, ip, 0, kDpMsduLast, kRxDescLastMsdu);
+    flush();
+    CHECK(dpPoll(dp, io, deliver) == 6);
+    CHECK(got.size() == 5);
+    for (const Got &g : got) CHECK(g.kind == kDpRxEthernet);
+    CHECK(got[0].bytes == head && got[0].length == head.size() && got[1].bytes == middle && got[2].bytes == last);
+    CHECK(got[3].bytes == lone && got[4].bytes == ip && got[4].length == ip.size());
+    CHECK(dp.st.rxMulti == multi && dp.st.rxFrames == frames + 5 && dp.st.rxErrors == errors + 1);
+    CHECK(dp.st.lastErrors == 1u << 12 && !dp.rxContinuationReo);
+  }
+  // ---- an MSDU over more than one buffer (one over the 1656 bytes a buffer holds: the chip chains its buffers, every entry but the
+  // last with the continuation bit) is not put together here: every buffer of it is dropped, the last one included, though that
+  // one passes each check of the descriptor a frame passes. The chain is known by the entries alone: a first buffer whose
+  // descriptor is not done still begins it, and the buffer after it never passes for a frame. What comes after a chain is
+  // delivered at once, in the same poll or a later one.
+  {
+    got.clear();
+    unsigned observed = 0, observedFrames = 0;
+    auto observe = [&](const uint8_t *, uint16_t, const uint8_t *frame, uint32_t length) {
+      ++observed;
+      observedFrames += frame != nullptr;
+      CHECK((frame == nullptr) == (length == 0));
+    };
+    uint32_t multi = dp.st.rxMulti, frames = dp.st.rxFrames;
+    const uint32_t notDone = dp.st.rxNotDone, errors = dp.st.rxErrors;
+    // two buffers, then a subframe of another MPDU: one poll
+    push(46, ip, 0, kDpMsduFirst | kDpMsduContinuation, kRxDescFirstMsdu);
+    push(47, ip, 0, kDpMsduLast, kRxDescLastMsdu);
+    push(48, eapol, 0, kDpMsduLast, kRxDescLastMsdu);
+    flush();
+    CHECK(dpPoll(dp, io, deliver, observe) == 3);
+    CHECK(got.size() == 1 && got[0].kind == kDpRxEapol && got[0].bytes == eapol);
+    CHECK(dp.st.rxMulti == multi + 2 && dp.st.rxFrames == frames + 1);
+    CHECK(observed == 3 && observedFrames == 1);   // a dropped buffer is still data from the access point
+    CHECK(!dp.rxContinuationReo);
+    // three buffers over two polls: the chain is the ring's, not one poll's
+    multi = dp.st.rxMulti;
+    frames = dp.st.rxFrames;
+    push(49, ip, 0, kDpMsduFirst | kDpMsduContinuation, kRxDescFirstMsdu, 0, false);   // not done: it begins the chain all the same
+    push(50, ip, 0, kDpMsduContinuation, 0);
+    flush();
+    got.clear();
+    CHECK(dpPoll(dp, io, deliver, observe) == 2 && got.empty());
+    CHECK(dp.st.rxMulti == multi + 2 && dp.st.rxFrames == frames && dp.rxContinuationReo);
+    push(51, ip, 0, kDpMsduLast, kRxDescLastMsdu);
+    push(52, ip, 0, kDpMsduFirst | kDpMsduLast, kRxDescFirstMsdu | kRxDescLastMsdu);
+    flush();
+    CHECK(dpPoll(dp, io, deliver, observe) == 2);
+    CHECK(got.size() == 1 && got[0].kind == kDpRxEthernet && got[0].bytes == ip);
+    CHECK(dp.st.rxMulti == multi + 3 && dp.st.rxFrames == frames + 1);
+    CHECK(dp.st.rxNotDone == notDone && dp.st.rxErrors == errors && !dp.rxContinuationReo);
+    // what that order of the checks is for: a first buffer the descriptor's checks would turn away (an error bit here), and at
+    // once a last buffer that is a whole frame to every one of them. Both are dropped; the second is never delivered.
+    multi = dp.st.rxMulti;
+    frames = dp.st.rxFrames;
+    got.clear();
+    push(60, ip, 0, kDpMsduFirst | kDpMsduContinuation, kRxDescFirstMsdu, 1u << 31);
+    push(61, ip, 0, kDpMsduLast, kRxDescLastMsdu);
+    flush();
+    CHECK(dpPoll(dp, io, deliver, observe) == 2 && got.empty());
+    CHECK(dp.st.rxMulti == multi + 2 && dp.st.rxFrames == frames && dp.st.rxErrors == errors);
+    CHECK(dp.st.rxNotDone == notDone && !dp.rxContinuationReo);
+    // a chain whose last buffer never comes to this ring (an error takes it another way): the next buffer is taken for it,
+    // once, and the frame after that is delivered — nothing stays set behind it
+    multi = dp.st.rxMulti;
+    frames = dp.st.rxFrames;
+    got.clear();
+    push(53, ip, 0, kDpMsduFirst | kDpMsduContinuation, kRxDescFirstMsdu);
+    flush();
+    CHECK(dpPoll(dp, io, deliver, observe) == 1 && got.empty() && dp.rxContinuationReo);
+    push(54, ip, 0, kDpMsduFirst | kDpMsduLast, kRxDescFirstMsdu | kRxDescLastMsdu);
+    push(55, eapol, 0, kDpMsduFirst | kDpMsduLast, kRxDescFirstMsdu | kRxDescLastMsdu);
+    flush();
+    CHECK(dpPoll(dp, io, deliver, observe) == 2);
+    CHECK(got.size() == 1 && got[0].kind == kDpRxEapol && got[0].bytes == eapol);
+    CHECK(dp.st.rxMulti == multi + 2 && dp.st.rxFrames == frames + 1 && !dp.rxContinuationReo);
+  }
   // ---- the release rings: a receive buffer back on WBM2SW3 is posted again; an unknown one is only counted
   {
     uint8_t *e = dp.rel3.va;
@@ -515,6 +638,31 @@ int main()
     CHECK(dp.st.relDelivered == 1 && dp.st.rxFrames == frames + 1 && dp.st.relRecycled == 3);
     CHECK(chip.regs[kDpWbm2Sw0R2 + 3 * 8 + 4] == 4 * 8);
   }
+  // ---- the two rings that deliver keep their chains apart: a buffer the reorder unit released for want of a queue (WBM2SW3)
+  // between the first buffer of a chain on REO2SW1 and its last one is delivered as the frame it is (a group frame is a lone MSDU
+  // or the first subframe of a group A-MSDU here); it neither ends that chain nor is taken for it
+  {
+    got.clear();
+    uint32_t multi = dp.st.rxMulti, frames = dp.st.rxFrames, delivered = dp.st.relDelivered;
+    push(56, ip, 0, kDpMsduFirst | kDpMsduContinuation, kRxDescFirstMsdu);
+    flush();
+    CHECK(dpPoll(dp, io, deliver) == 1 && got.empty() && dp.rxContinuationReo);
+    const std::vector<uint8_t> arp = ethFrame(0x0806, 46, 0x88);
+    fillRx(rx, 57, arp, 0, kRxDescMcbc, true, kRxDecapEthernet, kRxDescFirstMsdu);
+    release(57, kDpRelSrcReo);
+    CHECK(dpPoll(dp, io, deliver) == 1);
+    CHECK(got.size() == 1 && got[0].kind == kDpRxEthernet && got[0].bytes == arp);
+    CHECK(dp.st.relDelivered == delivered + 1 && dp.st.rxFrames == frames + 1 && dp.st.rxMulti == multi + 1);
+    CHECK(dp.rxContinuationReo && !dp.rxContinuationRel);
+    push(58, ip, 0, kDpMsduLast, kRxDescLastMsdu);
+    push(59, ip, 0, kDpMsduFirst | kDpMsduLast, kRxDescFirstMsdu | kRxDescLastMsdu);
+    flush();
+    got.clear();
+    CHECK(dpPoll(dp, io, deliver) == 2);
+    CHECK(got.size() == 1 && got[0].bytes == ip && dp.st.rxMulti == multi + 2 && dp.st.rxFrames == frames + 2);
+    CHECK(!dp.rxContinuationReo && !dp.rxContinuationRel);
+  }
+
   // ---- the exception ring: counted, its push reason and error kept, passed over
   {
     uint8_t *e = dp.reoExc.va;

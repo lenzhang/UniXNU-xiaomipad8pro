@@ -84,6 +84,15 @@ int main()
   CHECK(a.answer && a.accept && a.status == 0 && a.window == 64 && !a.amsdu);
   a = baDecide(r, kBaModeAcceptAmsdu, false);
   CHECK(a.accept && a.amsdu);
+  // the default (kBaModeDefault, PianoWifi.cpp's piano-wifi-rxba fallback): the agreement carries the A-MSDU bit when the access
+  // point asks for it, as kBaModeAcceptAmsdu does, and never when it does not
+  CHECK(kBaModeDefault == kBaModeAcceptAmsdu);
+  a = baDecide(r, kBaModeDefault, false);
+  CHECK(a.answer && a.accept && a.amsdu && a.window == 64);
+  r.amsdu = false;
+  a = baDecide(r, kBaModeDefault, false);
+  CHECK(a.answer && a.accept && !a.amsdu && a.window == 64);
+  r.amsdu = true;
   r.immediate = false;
   a = baDecide(r, kBaModeAccept, false);
   CHECK(a.answer && !a.accept && a.status == kDot11StatusDeclined);
