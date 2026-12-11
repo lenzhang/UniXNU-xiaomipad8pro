@@ -252,7 +252,7 @@
 +    let ty = if e.form.lanes == 1 {
 +        let demoted = legal::chunked_demote(e.form.held, 1);
 +        legal::spirv_type(fb.module(), &demoted)?
-+            .ok_or_else(|| cx.fail("an emask result without a type"))?
++            .ok_or_else(|| cx.fail("an agx3.load.with.emask result without a type"))?
 +    } else {
 +        ops::ty(fb, e.form)?
 +    };

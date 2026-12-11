@@ -42,6 +42,9 @@ U=$S/work/frontend
 O=$S/build
 EXE=$S/NativeAdrenoMetal
 DIRECT=$HERE/direct
+RELEASE=$(cat "$S/release" 2>/dev/null || true)
+INSTALLED=0
+if [ "$RELEASE" = installed-direct ]; then INSTALLED=1; fi
 DIRECT_LINK=()
 if [ -n "$DIRECT_INPUT" ]; then
   FINAL_BUNDLE=$S/NativeAdrenoMetal.bundle
@@ -78,6 +81,9 @@ apply_patch_file() {
 
 FRONTEND_ID=$(python3 -B "$REPO/tooling/kernel/build-kernel.py" --hash-tree "$U")
 FRONTEND_PIN=0d8f1cb30417b44a502a19029c2e269a1562e92488c859e6ce0fd737194ae519
+if [ "$INSTALLED" = 1 ]; then
+  FRONTEND_PIN=829c1c85a2f80bc16c2e80dd6943d4384c40760fce90c082b008bb7d22f783c7
+fi
 [ "$FRONTEND_ID" = "$FRONTEND_PIN" ] || { echo "FRONTEND_DIR digest mismatch" >&2; exit 1; }
 if [ "$PURE" = 0 ]; then
   xcrun lipo -verify_arch "$ARCH" "${BRIDGE[0]}"
@@ -92,6 +98,9 @@ mkdir -p "$O/plugin"
 CXX=(xcrun clang++ -target "$ARCH-apple-macos14.0" -isysroot "$SDK" -fobjc-arc -O2 -std=c++17 -Wno-deprecated-declarations -c
      -x objective-c++ -I "$U" -I "$P/frontend" "-ffile-prefix-map=$O/plugin=." "-ffile-prefix-map=$P=." "-ffile-prefix-map=$U=.")
 CXX+=(-fno-objc-msgsend-selector-stubs)
+if [ "$INSTALLED" = 1 ]; then
+  CXX+=(-I "$P" -Wno-unguarded-availability-new)
+fi
 if [ ${#DIRECT_LINK[@]} -gt 0 ]; then
   CXX+=(-std=c++20 -I "$DIRECT" -I "$REPO/tooling/metal/direct-a830" -I "$REPO/tooling/metal/turnip-a830/frontend"
         -I "$REPO/package/PianoA830/adreno830" -I "$REPO/package/NativeGopDisplay"
@@ -127,7 +136,11 @@ if [ ${#PLUGIN_PATCHES[@]} -gt 0 ]; then
   cp "$PLUGIN_SRC" "$O/plugin/plugin.mm.new"
   for p in "${PLUGIN_PATCHES[@]}"; do apply_patch_file "$p" "$O/plugin/plugin.mm.new"; done
   if [ ${#DIRECT_LINK[@]} -gt 0 ]; then
-    apply_patch_file "$DIRECT/plugin.patch" "$O/plugin/plugin.mm.new"
+    if [ "$INSTALLED" = 1 ]; then
+      apply_patch_file "$DIRECT/plugin-installed.patch" "$O/plugin/plugin.mm.new"
+    else
+      apply_patch_file "$DIRECT/plugin.patch" "$O/plugin/plugin.mm.new"
+    fi
   fi
   cmp -s "$O/plugin/plugin.mm.new" "$O/plugin/plugin.mm" || cp "$O/plugin/plugin.mm.new" "$O/plugin/plugin.mm"
   rm -f "$O/plugin/plugin.mm.new"
@@ -160,17 +173,28 @@ for p in "$P"/frontend/*.patch; do [ -f "$p" ] && FRONTEND_PATCHES+=("$p"); done
 for p in "${FRONTEND_PATCHES[@]}"; do apply_patch_file "$p" "$O/plugin/frontend.mm.new"; done
 # c178 keeps its archival relink. Apply the ABI correction to c179 and
 # to the native compute bundle, which uses the c179 bridge overlays.
-if [ "${#DIRECT_LINK[@]}" -gt 0 ] || [ "$(cat "$S/release" 2>/dev/null || true)" != c178 ]; then
+if [ "$INSTALLED" = 0 ] && { [ "${#DIRECT_LINK[@]}" -gt 0 ] || [ "$RELEASE" != c178 ]; }; then
   apply_patch_file "$REPO/tooling/metal/turnip-a830/frontend/0025-frontend-device-execution-width.patch" "$O/plugin/frontend.mm.new"
 fi
 if [ ${#DIRECT_LINK[@]} -gt 0 ]; then
-  apply_patch_file "$DIRECT/frontend.patch" "$O/plugin/frontend.mm.new"
+    if [ "$INSTALLED" = 1 ]; then
+      apply_patch_file "$DIRECT/frontend-installed.patch" "$O/plugin/frontend.mm.new"
+    else
+      apply_patch_file "$DIRECT/frontend.patch" "$O/plugin/frontend.mm.new"
+    fi
 fi
 cmp -s "$O/plugin/frontend.mm.new" "$O/plugin/frontend.mm" || cp "$O/plugin/frontend.mm.new" "$O/plugin/frontend.mm"
 rm -f "$O/plugin/frontend.mm.new"
 echo "frontend: $U/NativeBridgeMetalFrontend.mm + piano patch + ${#FRONTEND_PATCHES[@]} patch(es)"
 compile_file "$O/plugin/frontend.mm" "$O/plugin/frontend.o"
 EXTRA_OBJECTS+=("$O/plugin/frontend.o")
+if [ "$INSTALLED" = 1 ]; then
+  glcoreir=$REPO/tooling/metal/nam-ssbo-range/host/glcoreir
+  compile_file "$glcoreir/GLCoreIRInProcess.mm" "$O/plugin/glcoreir-in-process.o"
+  EXTRA_OBJECTS+=("$O/plugin/glcoreir-in-process.o")
+  xcrun clang++ -target arm64-apple-macos14.0 -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror \
+    -I "$P/frontend" -framework Foundation "$glcoreir/nam-gl-compiler.mm" -o "$(dirname "$EXE")/nam-gl-compiler"
+fi
 
 # reporter.o: the abort reporter, always linked when present
 if [ -f "$P/abort_reporter.mm" ]; then

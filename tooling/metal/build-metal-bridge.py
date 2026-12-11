@@ -66,7 +66,8 @@ def tool(*args):
     return subprocess.check_output(args, text=True).strip()
 
 
-def build(paths, toolchain, runtime_id, translator_commit, output, piano_purgeable=False, piano_direct=False, arch='arm64e'):
+def build(paths, toolchain, runtime_id, translator_commit, output, piano_purgeable=False, piano_direct=False,
+          arch='arm64e', installed_lineage=False):
     adapter = paths['native_metal']
     source = paths['translator']
     sdk = tool('xcrun', '--sdk', 'macosx', '--show-sdk-path')
@@ -92,8 +93,11 @@ def build(paths, toolchain, runtime_id, translator_commit, output, piano_purgeab
 
         translator_patches = [PIANO_PURGEABLE] if piano_purgeable else []
         if piano_direct:
-            translator_patches.extend((PIANO_DIRECT / "runtime.patch", PIANO_FUNCTION_CONSTANTS,
-                                       PIANO_GENERIC_POINTERS))
+            deferred = 'runtime-deferred-installed.patch' if installed_lineage else 'runtime-deferred.patch'
+            translator_patches.extend((PIANO_DIRECT / 'runtime.patch', PIANO_DIRECT / deferred,
+                                       PIANO_FUNCTION_CONSTANTS))
+            if not installed_lineage:
+                translator_patches.append(PIANO_GENERIC_POINTERS)
             adapter = stage_patches(adapter, 'adapter', [PIANO_DIRECT / "bridge.patch"])
         if translator_patches:
             source = stage_patches(source, 'translator', translator_patches)
@@ -171,11 +175,15 @@ def main():
                         help='apply the native A830 allocation-safety patch to a staged c179 translator')
     parser.add_argument('--piano-direct', action='store_true',
                         help='enable native GPU segments in the c179 bridge')
+    parser.add_argument('--installed-lineage', action='store_true',
+                        help='use the Direct overlay for the installed lineage, which already carries AS8')
     parser.add_argument('--arch', choices=('arm64', 'arm64e'), default='arm64e',
                         help='Mach-O target architecture (default: arm64e)')
     args = parser.parse_args()
     if args.check_inputs == bool(args.output):
         parser.error('specify either --check-inputs or an output archive path')
+    if args.installed_lineage and (not args.piano_direct or args.piano_purgeable):
+        parser.error('--installed-lineage requires --piano-direct and already includes purgeability')
     try:
         paths, toolchain, runtime_id, translator_commit = verified_inputs(args.manifest.resolve(strict=True))
         if (args.piano_purgeable or args.piano_direct) and (translator_commit != RELEASE_TRANSLATOR or args.check_inputs):
@@ -184,7 +192,7 @@ def main():
             print(f'Metal bridge inputs verified. Runtime ID {runtime_id}')
         else:
             build(paths, toolchain, runtime_id, translator_commit, args.output.resolve(), args.piano_purgeable,
-                  args.piano_direct, args.arch)
+                  args.piano_direct, args.arch, args.installed_lineage)
     except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as error:
         parser.exit(1, f'Metal bridge: {error}\n')
 
