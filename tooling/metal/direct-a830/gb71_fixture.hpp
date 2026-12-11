@@ -4,7 +4,7 @@
 #include "piano_a830_direct.hpp"
 
 #include <algorithm>
-#include <cstring>
+#include <iterator>
 #include <stdexcept>
 
 namespace piano::a830::gb71 {
@@ -144,6 +144,14 @@ inline Fixture horizon()
     add(image_pair(PixelFormat::r16_uint, uint16_t(65000), uint16_t(65003)), "gb_horizon_ushort");
     add(image_pair(PixelFormat::rgba8_uint, std::array<uint8_t, 4>{253, 252, 0, 17},
                    std::array<uint8_t, 4>{255, 255, 255, 17}), "gb_horizon_uint");
+    std::array<uint32_t, 64> edges{};
+    std::array<uint32_t, 4> votes{};
+    for (unsigned lane = 0; lane < edges.size(); ++lane)
+        edges[lane] = (lane * 7) ^ (lane / 9);
+    for (unsigned lane = 0; lane < edges.size(); ++lane)
+        votes[edges[lane ^ 32] & 3] += edges[lane] >> 2;
+    fixture.buffers = {{copy(edges)}, {{}, copy(votes)}};
+    fixture.steps.push_back({"gb_horizon_scores", {64,1,1}, {1,1,1}, {0,1}, {}, {{0,1024},{1,2048}}});
     return fixture;
 }
 

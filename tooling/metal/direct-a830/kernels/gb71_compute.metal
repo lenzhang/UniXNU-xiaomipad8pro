@@ -59,6 +59,18 @@ kernel void gb_horizon_uint(texture2d<uint, access::read> source [[texture(0)]],
     output.write(source.read(xy) + uint4(2, 5, 300, 0), xy);
 }
 
+kernel void gb_horizon_scores(device const uint* edges [[buffer(0)]],
+                              device atomic_uint* votes [[buffer(1)]],
+                              threadgroup int* bins [[threadgroup(0)]],
+                              threadgroup float* weights [[threadgroup(1)]],
+                              uint lane [[thread_index_in_threadgroup]])
+{
+    bins[lane] = int(edges[lane] & 3);
+    weights[lane] = float(edges[lane] >> 2);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    atomic_fetch_add_explicit(votes + bins[lane ^ 32u], uint(weights[lane]), memory_order_relaxed);
+}
+
 kernel void gb_super_resolution(device const float* scores [[buffer(0)]],
                                 device float* probabilities [[buffer(1)]],
                                 threadgroup float* sums [[threadgroup(0)]],

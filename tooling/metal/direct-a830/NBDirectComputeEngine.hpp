@@ -35,8 +35,9 @@ public:
                                 void* bytes, size_t length, uint32_t row_bytes,
                                 bool read_only = false);
     Pipeline new_pipeline(std::span<const uint32_t> spirv, std::string_view entry = "main");
+    Pipeline new_pipeline(std::span<const std::byte> air, std::string_view entry, Size threads);
     Pipeline new_pipeline(std::span<const std::byte> air, std::string_view entry, Size threads,
-                          std::span<const FunctionConstant> constants = {});
+                          std::span<const FunctionConstant> constants);
     NBDirectComputeCommandEncoder new_encoder();
     bool wait(const Fence& fence, std::chrono::nanoseconds timeout = std::chrono::seconds(5));
 

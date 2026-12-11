@@ -110,6 +110,12 @@ Pipeline NBDirectComputeEngine::new_pipeline(std::span<const uint32_t> spirv, st
 }
 
 Pipeline NBDirectComputeEngine::new_pipeline(std::span<const std::byte> air,
+                                            std::string_view entry, Size threads)
+{
+    return engine_->compile_air(air, entry, threads);
+}
+
+Pipeline NBDirectComputeEngine::new_pipeline(std::span<const std::byte> air,
                                             std::string_view entry, Size threads,
                                             std::span<const FunctionConstant> constants)
 {

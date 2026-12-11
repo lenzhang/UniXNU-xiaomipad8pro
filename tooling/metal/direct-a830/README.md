@@ -66,6 +66,13 @@ observable unretired queue peak, Busy replies and the slab cache hit rate over
 below the requested depth. `--iterations N` changes the vector-add sample
 count. MatMul and Triad use 64 and 128 dispatches per timed run.
 
+The direct runner also reports eight-dispatch batches at depth two. Each
+dispatch reads the same inputs and writes a distinct output within its batch.
+`dispatch_per_sec` counts kernels, `submits` counts timed command buffers, and
+the latency percentiles cover each complete command buffer. The mock reports
+host submission timing. Native mode measures GPU work and verifies every
+output against the CPU reference.
+
 Run the baseline as a separate process with the normal NativeAdrenoMetal
 plugin route enabled for that executable. It selects an Adreno Metal device
 and requires the Turnip dylib in its loaded images. The baseline peak counts
@@ -89,6 +96,14 @@ rows `system-metal`.
   The allocator reuses 256-byte-aligned slices and dedicated BOs. Buffer bind
   offsets are 4-byte aligned and lengths are in bytes. Each job retains its
   resources through its fence and cache writeback.
+- `allocate_heap` reserves one BO with a page-aligned base. A placement
+  `Heap::new_buffer(offset, length)` exposes a bounded CPU view and a 64-bit
+  GPU address equal to the base plus offset. Views retain the backing slot and
+  overlapping views alias. Offsets must be aligned to four bytes.
+- `compile_air` and `new_pipeline` accept optional function constants by
+  index or name. Supply the `MTLDataType` ordinal and packed component bytes,
+  such as six bytes for `ushort3`. A missing constant stays undefined for
+  `is_function_constant_defined`.
 - `set_bytes` copies each inline value to a slab slice when the encoder records
   it. The dispatch retains that slice, so a later bind can replace the slot
   immediately. Metal `constant` pointers use the buffer ABI. The engine uploads
@@ -104,15 +119,24 @@ rows `system-metal`.
   caches the ir3 variants and programs their shared-memory size in PM4.
   `dispatch_threads` specializes smaller workgroups for each remainder region
   and passes the original grid through AIR's `DispatchRegion` field. The
-  last region's fence covers the earlier regions. `dispatch_indirect` reads
+  regions execute inside one command buffer and share its fence. `dispatch_indirect` reads
   the three GPU workgroup-count words at a 4-byte-aligned buffer offset and
   copies them to the driver-parameter UBO when the shader reads them.
 - Linear single-mip 2D sampled and storage textures use `fdl6_layout_image`
   and Gen8 bindless descriptors. Supported formats are RGBA8Unorm,
-  BGRA8Unorm, R32Float, RGBA16Float, RGBA32Float, R32Uint and R32Sint.
+  BGRA8Unorm, R32Float, RGBA16Float, RGBA32Float, R32Uint, R32Sint,
+  R16Float, R16Uint, RG16Float and RGBA8Uint.
   `row_bytes()` gives the CPU pitch. Imported textures use the supplied
   pitch and host pages. Compute samplers support nearest and linear filtering
   and clamp-to-edge, repeat, mirror-repeat and clamp-to-zero addressing.
+  Inline MSL constexpr samplers supply their descriptors without a host slot.
+
+An encoder snapshots bindings when it records a dispatch. Commit emits one
+Gen8 indirect buffer for the recorded commands, with a cache invalidate at
+the start and a flush and timestamp writeback at the end. Independent
+dispatches use `CP_WAIT_FOR_ME` between them. Overlapping ranges with a
+writer also get a UCHE clean/invalidate and execution barrier. A single
+dispatch uses the preallocated ring slot and one Submit.
 
 The compiler supports 32-bit integer atomics and the unsigned 64-bit global
 operations exercised by the logical SPIR-V fixtures. Signed 64-bit min/max,
@@ -133,12 +157,21 @@ owner should release that partition after closing the failed connection.
 | Frontend entry point | Direct action |
 | --- | --- |
 | Device initialization | Use `create_if_enabled()` for a standalone device, or pass the legacy connection and its reserved `IovaWindow`. |
-| Buffer creation | Wrap `new_buffer(length)` or `import_host_buffer(bytes, length)` and use `contents()` for CPU access. |
+| Buffer creation | Wrap `new_buffer(length)`, placement views from `new_heap(length)`, or `import_host_buffer(bytes, length)` and use `contents()` for CPU access. |
 | Texture creation | Wrap `new_texture_2d` or `import_texture_2d` and use `row_bytes()` for CPU copies. |
 | Acceleration structures | Check `supports_raytracing()` and call `build_scene` to build resident BLAS and TLAS objects. |
-| Compute pipeline | Call `new_pipeline(air, entry, threads)` for AIR or pass validated logical SPIR-V. Publish the resulting workgroup size and execution width. |
+| Compute pipeline | Call `new_pipeline(air, entry, threads, constants)` for specialized AIR or pass validated logical SPIR-V. Publish the resulting workgroup size and execution width. |
 | Compute encoder | Bind buffers, inline bytes, acceleration structures, threadgroup lengths, textures and samplers, then record threadgroups, threads or an indirect dispatch. |
-| Commit and completion | Use `commit()` and `wait()`. After a failed submission, `last_fence()` covers accepted work. |
+| Commit and completion | Use `commit()` and `wait()`. One fence covers every dispatch in the encoder. A validation failure leaves the batch unsubmitted. |
+
+## Geekbench 7.1 compute fixtures
+
+`kernels/gb71_compute.metal` contains original representative kernels for
+the 11 Metal GPU subtests. Meson runs each shape through the Gen8 PM4 mock
+and Apple Metal. The mock checks translated shaders, bindings, dispatch
+dimensions, dependency barriers and fence retirement. The Apple tests
+compare output buffers and textures with CPU references. The fixture
+library is included in the signed release staging directory.
 
 ## Direct A830 ray tracing
 

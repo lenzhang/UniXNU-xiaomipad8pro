@@ -9,6 +9,7 @@
 #include "a8xx_descriptors.xml.h"
 #include "compiler/spirv/spirv.h"
 
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <numeric>

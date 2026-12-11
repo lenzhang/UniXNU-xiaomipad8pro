@@ -129,7 +129,12 @@ ninja -C "$build" -j"${JOBS:-$(sysctl -n hw.ncpu)}" piano-direct-a830
 if [ "${1:-}" = --test ]; then
   meson test -C "$build" --suite piano-direct-a830 --print-errorlogs
 fi
+baseline_flags=()
+if [ "$sanitize" = address ]; then
+  baseline_flags=(-fsanitize=address -fno-omit-frame-pointer)
+fi
 xcrun --sdk macosx clang++ -target "$arch-apple-macos14.0" -std=c++20 -O3 -fobjc-arc \
+  ${baseline_flags[@]+"${baseline_flags[@]}"} \
   "$here/metal-baseline.mm" "$here/workloads.cpp" -framework Foundation -framework Metal \
   -o "$build/src/piano-direct-a830/piano-metal-baseline"
 for binary in libpiano_a830_direct.dylib piano-direct-metal-compute piano-direct-metal-rt piano-metal-baseline; do
