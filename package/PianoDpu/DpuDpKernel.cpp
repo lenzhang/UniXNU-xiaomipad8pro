@@ -260,10 +260,8 @@ struct Live {
     const bool clockRestored = !mdpLease.panelHz || coreClock().mdpHz == mdpLease.panelHz ||
                                (gate().readable && stepCore(mdpLease.panelHz).ok);
     const bool restored = clockRestored && bandwidth.restore();
-    if (restored) {
-      mdpLease = {};
-      gHeldPipes = 0;
-    }
+    if (restored) mdpLease = {};
+    gHeldPipes = 0;
     IOLockUnlock(lock);
     return restored;
   }
