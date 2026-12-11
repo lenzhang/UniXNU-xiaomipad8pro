@@ -47,7 +47,7 @@
   "NativeRamBlock 1024 KiB split staging": {
     "entry": "com.unixnu.driver.NativeRamBlock",
     "section": ["__TEXT", "__cstring"],
-    "strings": ["Data stages: %u/%u at 1024 KiB; fallback 128 KiB"]
+    "strings": ["Data stages: %u at 4096 KiB, %u at 1024 KiB, %u at 512 KiB, %u at 128 KiB"]
   },
   "PianoMonitor CPU telemetry": {
     "entry": "com.unixnu.driver.PianoThermal",

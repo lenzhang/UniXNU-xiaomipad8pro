@@ -85,7 +85,7 @@
     ],
     "symbols": [
       "__ZN16NativeGopDisplay12runDirectJobERKN10gopcompose3JobEbbRbPb",
-      "__ZN16NativeGopDisplay12runCursorJobERKN10gopcompose3JobEP9IOSurfaceS5_RKNS0_7OverlayERKNS0_4RectEbRb"
+      "__ZN16NativeGopDisplay12runCursorJobERKN10gopcompose3JobEP9IOSurfaceS5_RKNS0_7OverlayERKNS0_4RectEbRbb"
     ]
   },
   "DpResumeFence requires a fresh UCSI status after wake": {
