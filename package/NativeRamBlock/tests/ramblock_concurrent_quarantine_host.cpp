@@ -141,6 +141,8 @@ struct Controller {
   // Called only with no live driver threads, after the previous simulated
   // controller's final DMA. Reset loses cache and leaves durable blocks intact.
   void boot() {
+    static UfsSlotPrds scratch[kSlots];
+    gSlotPrds = scratch;
     memset(cpu, 0, sizeof(cpu));
     memset(device, 0, sizeof(device));
     cached.assign(durable.size(), std::nullopt);
