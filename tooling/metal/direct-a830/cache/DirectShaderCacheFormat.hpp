@@ -89,7 +89,7 @@ struct takes<T, count, std::index_sequence<index...>>
 template<class T, size_t scalars, size_t bytes>
 concept unchanged = takes<T, scalars>::value && !takes<T, scalars + 1>::value && sizeof(T) == bytes;
 
-static_assert(unchanged<piano_direct_shader, 43, 136>, "piano_direct_shader changed");
+static_assert(unchanged<piano_direct_shader, 45, 136>, "piano_direct_shader changed");
 static_assert(unchanged<piano_direct_spec, 5, 20>, "piano_direct_spec changed");
 static_assert(unchanged<piano_direct_descriptor, 7, 28>, "piano_direct_descriptor changed");
 static_assert(unchanged<piano_direct_push_word, 4, 16>, "piano_direct_push_word changed");
@@ -142,7 +142,9 @@ struct FileHeader {
     uint8_t bindless_textures;
     uint8_t bindless_samplers;
     uint8_t bindless_images;
-    uint8_t reserved[3];
+    uint8_t private_item_units;
+    uint8_t private_per_wave;
+    uint8_t reserved;
     uint8_t payload_digest[32];
     uint8_t header_digest[32];
 };
@@ -172,6 +174,9 @@ inline bool metadata_is_valid(const FileHeader& header)
         header.root_dwords > sizeof(detail::RootTable) / sizeof(uint32_t))
         return false;
     if (header.driver_dwords > 16)
+        return false;
+    if ((header.private_item_units && !std::has_single_bit(header.private_item_units)) ||
+        header.private_per_wave > 1 || (header.private_per_wave && !header.private_item_units))
         return false;
     // The engine indexes the AIR data block with region_offset / 4 without
     // checking it again. The compiler rejects any other offset than this.
@@ -236,6 +241,8 @@ inline FileHeader encode(const piano_direct_shader& shader, std::span<const uint
     header.bindless_textures = shader.bindless_textures;
     header.bindless_samplers = shader.bindless_samplers;
     header.bindless_images = shader.bindless_images;
+    header.private_item_units = shader.private_item_units;
+    header.private_per_wave = shader.private_per_wave;
     return header;
 }
 
@@ -283,6 +290,8 @@ inline piano_direct_shader decode(const FileHeader& header)
     shader.bindless_textures = header.bindless_textures;
     shader.bindless_samplers = header.bindless_samplers;
     shader.bindless_images = header.bindless_images;
+    shader.private_item_units = header.private_item_units;
+    shader.private_per_wave = header.private_per_wave;
     return shader;
 }
 

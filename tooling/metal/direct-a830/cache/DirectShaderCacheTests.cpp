@@ -127,6 +127,8 @@ Shader make_shader(uint32_t seed, size_t bytes)
     meta.bindless_textures = 0;
     meta.bindless_samplers = 1;
     meta.bindless_images = 1;
+    meta.private_item_units = 2;
+    meta.private_per_wave = 1;
     return shader;
 }
 
@@ -155,7 +157,8 @@ bool same_meta(const piano_direct_shader& a, const piano_direct_shader& b)
            a.physical_spirv == b.physical_spirv && a.uses_root_table == b.uses_root_table &&
            a.uses_ray_intersection == b.uses_ray_intersection && a.uses_air_blob == b.uses_air_blob &&
            a.bindless_textures == b.bindless_textures && a.bindless_samplers == b.bindless_samplers &&
-           a.bindless_images == b.bindless_images;
+           a.bindless_images == b.bindless_images && a.private_item_units == b.private_item_units &&
+           a.private_per_wave == b.private_per_wave;
 }
 
 bool exact(const DirectCachedShader& hit, const Shader& shader)

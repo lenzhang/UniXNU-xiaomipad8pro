@@ -3,6 +3,7 @@
  * Register packing is generated from the Mesa XML for the pinned revision.
  */
 #include "pm4.hpp"
+#include "PianoGpuInputs.h"
 #include "rt/ray_query.h"
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include "util/macros.h"
 #include "fd6_hw.h"
 #include "freedreno_pm4.h"
+#include "freedreno_dev_info.h"
 
 struct fd_reg_pair {
     uint32_t reg;
@@ -26,6 +28,20 @@ struct fd_reg_pair {
 #undef TU_CS_H
 
 namespace piano::a830::detail {
+
+PrivateMemoryLayout private_memory_layout(uint8_t item_units)
+{
+    if (!item_units)
+        return {};
+    static const auto info = [] {
+        const fd_dev_id id{.chip_id = PIANO_GPU_CHIP_ID};
+        return fd_dev_info(&id);
+    }();
+    const uint32_t item = uint32_t(item_units) * 512;
+    const uint32_t per_sp = (item * info.fibers_per_sp + 4095) & ~4095u;
+    return {item, per_sp, uint64_t(per_sp) * info.num_sp_cores};
+}
+
 namespace {
 
 constexpr unsigned unused_regid = 63 * 4;
@@ -117,6 +133,7 @@ auto static_compute_registers()
 auto shader_registers(const Dispatch& d)
 {
     const auto& v = d.shader;
+    const auto scratch = private_memory_layout(v.private_item_units);
     const auto wave = v.supports_double_threadsize && !v.double_threadsize ? THREAD64 : THREAD128;
     const auto const_mode = v.constlen > 256 ? CONSTLEN_512 :
                             v.constlen > 192 ? CONSTLEN_256 :
@@ -139,10 +156,10 @@ auto shader_registers(const Dispatch& d)
         A6XX_SP_CS_INSTR_SIZE(v.instruction_units),
         A6XX_SP_CS_PROGRAM_COUNTER_OFFSET(0),
         pack_A6XX_SP_CS_BASE({.qword = d.code.address}),
-        A6XX_SP_CS_PVT_MEM_PARAM(0),
-        pack_A6XX_SP_CS_PVT_MEM_BASE({.qword = 0}),
-        A6XX_SP_CS_PVT_MEM_SIZE(0),
-        A6XX_SP_CS_PVT_MEM_STACK_OFFSET(0),
+        A6XX_SP_CS_PVT_MEM_PARAM(.memsizeperitem = scratch.per_item),
+        pack_A6XX_SP_CS_PVT_MEM_BASE({.qword = d.private_memory.address}),
+        A6XX_SP_CS_PVT_MEM_SIZE(.totalpvtmemsize = scratch.per_sp, .perwavememlayout = bool(v.private_per_wave)),
+        A6XX_SP_CS_PVT_MEM_STACK_OFFSET(.offset = scratch.per_sp),
         SP_CS_VGS_CNTL(A8XX, 0),
         A6XX_SP_CS_CNTL_1(.shared_size = shared, .constantrammode = const_mode),
         SP_CS_WGE_CNTL(A8XX, .linearlocalidregid = unused_regid, .threadsize = wave,
@@ -187,6 +204,12 @@ bool valid_layout(const Dispatch& d)
         !d.preamble.contains(d.preamble.address, d.preamble.bytes, 4) ||
         !d.code.contains(d.code.address, v.binary_bytes, 128) ||
         !d.writeback.contains(d.writeback.address, sizeof(uint32_t), 4) || !d.tag)
+        return false;
+    const auto scratch = private_memory_layout(v.private_item_units);
+    if (v.private_per_wave > 1 || (v.private_item_units && !std::has_single_bit(v.private_item_units)) ||
+        scratch.per_sp >= (1u << 30) ||
+        (scratch.bytes ? !d.private_memory.contains(d.private_memory.address, scratch.bytes, 32) :
+                         (v.private_per_wave || d.private_memory.address || d.private_memory.bytes)))
         return false;
 
     for (unsigned axis = 0; axis < 3; ++axis)

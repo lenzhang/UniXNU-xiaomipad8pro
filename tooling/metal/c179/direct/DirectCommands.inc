@@ -70,6 +70,7 @@
 - (BOOL)beginEncoder;
 - (void)endEncoder:(void (^)(void))task;
 - (void)endComputeEncoder:(native::Engine::Batch&&)batch;
+- (void)endBlitEncoder:(std::vector<render::Blit>&&)blits;
 - (void)retainResource:(id)resource;
 @end
 
@@ -119,6 +120,7 @@
 
 @implementation NAMDirectCommandBuffer {
     native::Engine::Batch _compute;
+    std::vector<render::Blit> _blits;
     NSMutableArray<void (^)(void)>* _tasks;
     NSMutableSet* _residency;
     NSMutableArray<MTLCommandBufferHandler>* _scheduledHandlers;
@@ -218,6 +220,22 @@
         }
     } copy]];
 }
+- (void)flushBlits
+{
+    if (_blits.empty())
+        return;
+    auto operations = std::make_shared<std::vector<render::Blit>>();
+    operations->swap(_blits);
+    [_tasks addObject:[^{
+        auto& engine = render::unwrap(gDirectDeviceState->backend->render);
+        try {
+            engine.blit(*operations);
+        } catch (...) {
+            gDirectDeviceState->lost = engine.lost();
+            throw;
+        }
+    } copy]];
+}
 - (void)endEncoder:(void (^)(void))task
 {
     @synchronized(self) {
@@ -228,6 +246,7 @@
         _active = false;
         if (task && !_error) {
             [self flushCompute];
+            [self flushBlits];
             [_tasks addObject:[task copy]];
         }
     }
@@ -238,12 +257,23 @@
         [self endEncoder:nil];
         if (_error || batch.dispatches.empty())
             return;
+        [self flushBlits];
         // A pass boundary orders even dependencies indirect through a heap or
         // an argument table. The engine also detects overlapping direct views.
         batch.dispatches.front().barrier_before = true;
         auto& work = _compute.dispatches;
         work.insert(work.end(), std::make_move_iterator(batch.dispatches.begin()),
                                 std::make_move_iterator(batch.dispatches.end()));
+    }
+}
+- (void)endBlitEncoder:(std::vector<render::Blit>&&)blits
+{
+    @synchronized(self) {
+        [self endEncoder:nil];
+        if (_error || blits.empty())
+            return;
+        [self flushCompute];
+        _blits.insert(_blits.end(), std::make_move_iterator(blits.begin()), std::make_move_iterator(blits.end()));
     }
 }
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value
@@ -257,6 +287,7 @@
         auto* shared = (NAMDirectSharedEvent*)event;
         if (!_error) {
             [self flushCompute];
+            [self flushBlits];
             [_tasks addObject:[^{ shared.signaledValue = value; } copy]];
         }
     }
@@ -291,9 +322,12 @@
             return;
         if (_active)
             [self fail:@"Direct command buffer committed with an open encoder"];
-        if (!_error)
+        if (!_error) {
             [self flushCompute];
+            [self flushBlits];
+        }
         _compute.dispatches.clear();
+        _blits.clear();
         _status = MTLCommandBufferStatusCommitted;
         [self.queue queueBuffer:self task:^{
             @autoreleasepool {
@@ -707,7 +741,7 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
         dispatch.barrier_before = std::exchange(_barrier, false);
         _batch.dispatches.push_back(std::move(dispatch));
     } catch (const std::exception& error) {
-        NSString* message = @(error.what());
+        NSString* message = [NSString stringWithFormat:@"%@: %s", _pipeline.function.name ?: @"Direct compute", error.what()];
         if ([message containsString:@"AddressSpace("])
             message = [message stringByAppendingString:
                 @". Supported AIR pointer spaces: Thread Device Constant Threadgroup ThreadgroupImageblock ObjectData MeshOutput Generic (private provenance)."];

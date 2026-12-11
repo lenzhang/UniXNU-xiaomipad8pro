@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
+#import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 #import <objc/runtime.h>
 
 #include "DirectBundleHost.hpp"
@@ -32,6 +33,10 @@ using namespace piano::a830;
 - (id)_deviceWrapper;
 - (void)_setDeviceWrapper:(id)wrapper;
 - (unsigned)acceleratorPort;
+- (uint64_t)globalTraceObjectID;
+- (IOSurfaceRef)_aneIOSurface;
+- (BOOL)setGPUPriority:(NSUInteger)priority;
+- (NSUInteger)getGPUPriority;
 @end
 
 namespace {
@@ -427,13 +432,207 @@ void mixedCase(id<MTLDevice> device, id<MTLLibrary> shaders, id<MTLLibrary> comp
         catch (const std::exception& e) { throw std::runtime_error(std::string(shape) + ": " + e.what()); }
         const auto after = readStats();
         require(after.compute == before.compute + 1 && after.dispatches == before.dispatches + fixture.steps.size() &&
-                after.blits == before.blits + 6 && after.renders == before.renders + 1 &&
-                (after.order & UINT64_C(0xffffffff)) == UINT64_C(0x12222223),
-                "mixed Metal encoder order did not match native compute, six blits, and render");
+                after.blits == before.blits + 1 && after.renders == before.renders + 1 &&
+                (after.order & UINT64_C(0xfff)) == UINT64_C(0x123),
+                "mixed Metal encoder order did not match native compute, batched blits, and render");
         require(!std::memcmp(b.contents, pixels.data(), sizeof(pixels)), "GPU blit packet reference did not preserve its bytes");
-        printf("GB7.1 %s: %zu Direct dispatches, six blits, render\n", shape, fixture.steps.size());
+        printf("GB7.1 %s: %zu Direct dispatches, six blits in one IB, render\n", shape, fixture.steps.size());
     }
     printf("GB7.1 11/11 mixed Metal command buffers; zero Vulkan loads and submissions\n");
+}
+
+void heapCase(id<MTLDevice> device, id<MTLLibrary> shaders)
+{
+    auto* desc = [MTLHeapDescriptor new];
+    desc.storageMode = MTLStorageModeShared;
+    desc.size = 8192;
+    auto heap = [device newHeapWithDescriptor:desc];
+    require(heap && heap.type == MTLHeapTypeAutomatic && heap.size == 8192 &&
+            heap.currentAllocatedSize == heap.size && heap.usedSize == 0, "automatic heap capacity");
+    auto bufferSize = [device heapBufferSizeAndAlignWithLength:257 options:shared];
+    require(bufferSize.size == 512 && bufferSize.align == 256, "heap buffer alignment");
+    auto* image = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:NO];
+    image.storageMode = MTLStorageModeShared;
+    image.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    auto textureSize = [device heapTextureSizeAndAlignWithDescriptor:image];
+    require(textureSize.align == 4096 && textureSize.size == 4096, "heap texture alignment");
+    auto first = [heap newBufferWithLength:257 options:shared];
+    auto second = [heap newBufferWithLength:256 options:shared];
+    auto texture = [heap newTextureWithDescriptor:image];
+    require(first && second && texture && texture.heap == heap && first.heap == heap &&
+            second.gpuAddress == first.gpuAddress + 512, "automatic allocations overlap or are misaligned");
+    require(heap.usedSize == 4864 && [heap maxAvailableSizeWithAlignment:4096] == 0 &&
+            [heap maxAvailableSizeWithAlignment:256] == 3328 && [heap maxAvailableSizeWithAlignment:3] == 0,
+            "automatic heap fragmentation");
+    require(![heap newBufferWithLength:256 options:shared offset:0], "automatic heap accepted explicit offset");
+    const auto recycled = first.gpuAddress;
+    first = nil;
+    auto reuse = [heap newBufferWithLength:255 options:shared];
+    require(reuse && reuse.gpuAddress == recycled && heap.usedSize == 4608, "released hole was not reused");
+    [reuse makeAliasable];
+    require(reuse.isAliasable && heap.usedSize == 4352, "explicit aliasing did not release the reservation");
+    auto alias = [heap newBufferWithLength:256 options:shared];
+    require(alias.gpuAddress == recycled, "explicit alias did not reuse the reservation");
+
+    desc.type = MTLHeapTypePlacement;
+    auto placed = [device newHeapWithDescriptor:desc];
+    auto at = [placed newBufferWithLength:256 options:shared offset:256];
+    auto overlay = [placed newBufferWithLength:16 options:shared offset:256];
+    auto tex = [placed newTextureWithDescriptor:image offset:4096];
+    require(at && overlay && tex && at.heapOffset == 256 && tex.heapOffset == 4096 && at.gpuAddress == overlay.gpuAddress,
+            "placement and overlapping offsets were not honored");
+    require(![placed newBufferWithLength:256 options:shared offset:128] &&
+            ![placed newBufferWithLength:1 options:shared offset:NSUIntegerMax] &&
+            ![placed newBufferWithLength:257 options:shared offset:7936] &&
+            ![placed newBufferWithLength:16 options:MTLResourceStorageModePrivate offset:0] &&
+            ![placed newTextureWithDescriptor:image offset:256] && ![placed newTextureWithDescriptor:image],
+            "placement heap accepted an invalid resource range or mode");
+    std::array<uint32_t, 64> pixels{}, result{};
+    pixels.fill(0x097ef23c);
+    [tex replaceRegion:MTLRegionMake2D(0,0,8,8) mipmapLevel:0 withBytes:pixels.data() bytesPerRow:32];
+    [tex getBytes:result.data() bytesPerRow:32 fromRegion:MTLRegionMake2D(0,0,8,8) mipmapLevel:0];
+    require(result == pixels, "placement texture CPU I/O used the wrong range");
+
+    // GPU work retains a reservation even after the app releases the Metal object.
+    desc.type = MTLHeapTypeAutomatic;
+    desc.size = 4096;
+    auto pendingHeap = [device newHeapWithDescriptor:desc];
+    auto commands = [[device newCommandQueue] commandBuffer];
+    @autoreleasepool {
+        auto pending = [pendingHeap newBufferWithLength:4096 options:shared];
+        auto function = [shaders newFunctionWithName:@"generic_private"];
+        auto pipeline = [device newComputePipelineStateWithFunction:function error:nil];
+        auto enc = [commands computeCommandEncoder];
+        [enc setComputePipelineState:pipeline];
+        [enc setBuffer:pending offset:0 atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        [enc endEncoding];
+    }
+    require(![pendingHeap newBufferWithLength:4 options:shared], "command buffer released a recorded heap range early");
+    finish(commands);
+    require(pendingHeap.usedSize == 0 && [pendingHeap newBufferWithLength:4096 options:shared],
+            "command completion did not release the heap range");
+    puts("Automatic and placement buffers and textures, aliasing, bounds and GPU lease lifetime passed");
+}
+
+void batchedCase(id<MTLDevice> device, id<MTLLibrary> shaders)
+{
+    require([device supportsFamily:MTLGPUFamilyApple6] && [device supportsFamily:MTLGPUFamilyApple7] &&
+            [device supportsFamily:MTLGPUFamilyMetal3] && !device.supportsRaytracing &&
+            device.hasUnifiedMemory && device.recommendedMaxWorkingSetSize, "Direct capability answers");
+    auto queue = [device newCommandQueue];
+    require([(id)queue setGPUPriority:4] && [(id)queue getGPUPriority] == 4, "Direct queue priority SPI");
+    auto commands = [queue commandBuffer];
+    const uint64_t trace = [(id)commands globalTraceObjectID];
+    require(trace && trace == [(id)commands globalTraceObjectID], "Direct trace ID was not stable");
+    auto buffer = [device newBufferWithLength:256 options:shared];
+    require(![(id)buffer _aneIOSurface], "a normal buffer claimed an ANE surface");
+    auto function = [shaders newFunctionWithName:@"generic_private"];
+    auto pipeline = [device newComputePipelineStateWithFunction:function error:nil];
+    auto* descriptor = [MTLComputePassDescriptor computePassDescriptor];
+    descriptor.dispatchType = MTLDispatchTypeConcurrent;
+    const auto before = readStats();
+    constexpr unsigned passes = 64;
+    for (unsigned i = 0; i < passes; ++i) {
+        const auto type = i % 2 ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent;
+        auto encoder = i == 0 ? [commands computeCommandEncoderWithDescriptor:descriptor] :
+                                [commands computeCommandEncoderWithDispatchType:type];
+        require(encoder && encoder.dispatchType == type && [(id)encoder globalTraceObjectID] != trace,
+                "compute encoder did not preserve its dispatch type or trace identity");
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:buffer offset:0 atIndex:0];
+        [encoder dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        if (i == 0) {
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [encoder dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+            const id<MTLResource> resources[] = {buffer};
+            [encoder memoryBarrierWithResources:resources count:1];
+            [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        }
+        [encoder endEncoding];
+    }
+    const auto encoded = readStats();
+    require(encoded.compute == before.compute && encoded.retired == before.retired,
+            "encoding submitted or waited for GPU work");
+    __block unsigned order = 0;
+    [commands addScheduledHandler:^(id<MTLCommandBuffer>) { order = order * 10 + 1; }];
+    [commands addScheduledHandler:^(id<MTLCommandBuffer>) { order = order * 10 + 2; }];
+    [commands addCompletedHandler:^(id<MTLCommandBuffer>) { order = order * 10 + 3; }];
+    [commands addCompletedHandler:^(id<MTLCommandBuffer>) { order = order * 10 + 4; }];
+    finish(commands);
+    const auto after = readStats();
+    require(order == 1234 && after.compute == before.compute + 1 && after.retired == before.retired + 1 &&
+            after.dispatches == before.dispatches + passes + 2 &&
+            after.dependencyBarriers == before.dependencyBarriers + passes + 1,
+            "multi-encoder command buffer did not retire one ordered native IB");
+    puts("64 compute encoders, 66 dispatches, 65 GPU barriers, one submit and one fence retirement");
+}
+
+void vectorTriadCase(id<MTLDevice> device)
+{
+    NSString* source = @R"msl(
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void triad(device const float* a, device const float* b, device float* c,
+                          constant float& scale, uint i [[thread_position_in_grid]]) {
+            c[i] = a[i] + scale * b[i];
+        }
+    )msl";
+    NSError* error = nil;
+    auto shaders = [device newLibraryWithSource:source options:nil error:&error];
+    require(shaders, error.localizedDescription.UTF8String ?: "compile source triad");
+    auto pipeline = [device newComputePipelineStateWithFunction:[shaders newFunctionWithName:@"triad"] error:&error];
+    require(pipeline, error.localizedDescription.UTF8String ?: "prepare source triad");
+    auto* desc = [MTLHeapDescriptor new];
+    desc.storageMode = MTLStorageModeShared;
+    desc.size = 4096;
+    auto heap = [device newHeapWithDescriptor:desc];
+    auto a = [heap newBufferWithLength:512 options:shared];
+    auto b = [heap newBufferWithLength:512 options:shared];
+    auto c = [heap newBufferWithLength:512 options:shared];
+    auto commands = [[device newCommandQueue] commandBuffer];
+    auto enc = [commands computeCommandEncoder];
+    const float scale = 3.0;
+    [enc setComputePipelineState:pipeline];
+    [enc setBuffer:a offset:0 atIndex:0];
+    [enc setBuffer:b offset:0 atIndex:1];
+    [enc setBuffer:c offset:0 atIndex:2];
+    [enc setBytes:&scale length:sizeof(scale) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(2,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+    [enc setBuffer:a offset:0 atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    [enc endEncoding];
+    auto before = readStats();
+    finish(commands);
+    auto after = readStats();
+    require(after.compute == before.compute + 1 && after.dispatches == before.dispatches + 2 &&
+            after.cachedReadDispatches == before.cachedReadDispatches + 1,
+            "source triad did not select cached reads for disjoint views and global reads for aliases");
+    puts("Runtime MSL triad used Gen8 ISAM for disjoint views and global loads for an aliased output");
+}
+
+void mpsConvolutionCase(id<MTLDevice> device)
+{
+    auto* graph = [MPSGraph new];
+    auto* input = [graph placeholderWithShape:@[@1,@16,@16,@4] dataType:MPSDataTypeFloat32 name:@"input"];
+    auto* weights = [graph placeholderWithShape:@[@8,@4,@3,@3] dataType:MPSDataTypeFloat32 name:@"weights"];
+    auto* convolution = [MPSGraphConvolution2DOpDescriptor descriptorWithStrideInX:1 strideInY:1 dilationRateInX:1
+        dilationRateInY:1 groups:1 paddingStyle:MPSGraphPaddingStyleTF_SAME
+        dataLayout:MPSGraphTensorNamedDataLayoutNHWC weightsLayout:MPSGraphTensorNamedDataLayoutOIHW];
+    auto* output = [graph convolution2DWithSourceTensor:input weightsTensor:weights descriptor:convolution name:@"convolution"];
+    auto inputBuffer = [device newBufferWithLength:1 * 16 * 16 * 4 * sizeof(float) options:shared];
+    auto weightsBuffer = [device newBufferWithLength:8 * 4 * 3 * 3 * sizeof(float) options:shared];
+    auto* inputData = [[MPSGraphTensorData alloc] initWithMTLBuffer:inputBuffer shape:input.shape dataType:MPSDataTypeFloat32];
+    auto* weightsData = [[MPSGraphTensorData alloc] initWithMTLBuffer:weightsBuffer shape:weights.shape dataType:MPSDataTypeFloat32];
+    const auto before = readStats();
+    auto* result = [graph runWithMTLCommandQueue:[device newCommandQueue]
+        feeds:@{input:inputData, weights:weightsData} targetTensors:@[output] targetOperations:nil];
+    const auto after = readStats();
+    require(result[output] && after.dispatches > before.dispatches && after.scratchDispatches > before.scratchDispatches,
+            "MPSGraph convolution did not retire native work with private memory");
+    printf("MPSGraph convolution: %u native dispatches, %u with scratch, %u compute submits\n",
+           after.dispatches - before.dispatches, after.scratchDispatches - before.scratchDispatches,
+           after.compute - before.compute);
 }
 
 void rejectedCase(id<MTLDevice> device, bool timeout)
@@ -762,6 +961,14 @@ int main(int argc, char** argv)
                 puts("Pure Direct opened without opt-in environment variables");
             } else if (scenario == "source") {
                 sourceCase(device);
+            } else if (scenario == "heaps") {
+                heapCase(device, library(device, argv[4]));
+            } else if (scenario == "batched") {
+                batchedCase(device, library(device, argv[4]));
+            } else if (scenario == "vector-triad-source") {
+                vectorTriadCase(device);
+            } else if (scenario == "mps-convolution") {
+                mpsConvolutionCase(device);
             } else if (scenario == "linked") {
                 linkedCase(device);
             } else if (scenario == "generic-private") {

@@ -246,6 +246,7 @@ public:
     // for a no-op.
     uint64_t submit(const RenderCommands& commands, const PresentRequest* display = nullptr);
     uint64_t blit(const Blit& operation);
+    uint64_t blit(std::span<const Blit> operations);
     bool lost() const;
 
 private:

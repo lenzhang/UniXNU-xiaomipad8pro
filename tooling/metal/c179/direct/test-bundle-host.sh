@@ -32,7 +32,7 @@ xcrun clang++ "${flags[@]}" -dynamiclib -Wl,-headerpad_max_install_names "$here/
 xcrun install_name_tool -change @loader_path/libpiano_a830_direct.dylib "$library" "$out/phase3-iokit.dylib"
 codesign --force --sign - --timestamp=none "$out/phase3-iokit.dylib"
 xcrun clang++ "${flags[@]}" -fobjc-arc "$here/DirectBundleHost.mm" \
-    -framework Foundation -framework Metal -framework IOSurface -o "$out/direct-bundle-host"
+    -framework Foundation -framework Metal -framework IOSurface -framework MetalPerformanceShadersGraph -o "$out/direct-bundle-host"
 codesign --force --sign - --timestamp=none "$out/direct-bundle-host"
 case $# in
   0)
@@ -41,7 +41,7 @@ case $# in
     else
         set -- bgra hdr mesh msaa mixed source generic-private enqueue unsupported timeout pure-default master linked
     fi
-    set -- "$@" real-mtldevice cycles-Blender cycles-geekbench_aarch64 cycles-WindowServer cycles-PianoGpuBench cycles-Blender-helper ;;
+    set -- "$@" real-mtldevice heaps batched vector-triad-source mps-convolution cycles-Blender cycles-geekbench_aarch64 cycles-WindowServer cycles-PianoGpuBench cycles-Blender-helper ;;
 esac
 passed=0
 for scenario; do
@@ -49,7 +49,7 @@ for scenario; do
     case "$scenario" in
         master|hybrid-master) options+=(PIANO_METAL_DIRECT=0) ;;
         pure-default|hybrid-default) options=(NMB_DEVICE_BASE_NSOBJECT=1) ;;
-        real-mtldevice) options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1) ;;
+        real-mtldevice|heaps|batched|vector-triad-source|mps-convolution) options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1) ;;
         icb-shareable) options=(NMB_DEVICE_BASE_NSOBJECT=1) ;;
         cycles-*) options=() ;;
     esac

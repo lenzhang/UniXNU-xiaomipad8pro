@@ -12,6 +12,8 @@ struct DirectHostStats {
     unsigned openAttempts = 0, opens = 0, closes = 0;
     unsigned icdLoads = 0, legacy = 0, compute = 0, dispatches = 0, renders = 0, blits = 0;
     unsigned retired = 0, draws = 0, binDraws = 0, tiles = 0, resolves = 0, importedWrites = 0;
+    unsigned dependencyBarriers = 0, cachedReadDispatches = 0;
+    unsigned scratchDispatches = 0;
     unsigned swaps = 0, scanoutSuccess = 0;
     uint32_t pixel = 0;
     uint64_t order = 0; // Four-bit operation IDs, appended at fence retirement.

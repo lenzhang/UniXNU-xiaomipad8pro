@@ -47,7 +47,14 @@ struct Dispatch {
     GpuRange descriptors{};
     GpuRange storage{};
     GpuRange ibo_table{};
+    GpuRange private_memory{};
 };
+
+struct PrivateMemoryLayout {
+    uint32_t per_item, per_sp;
+    uint64_t bytes;
+};
+PrivateMemoryLayout private_memory_layout(uint8_t item_units);
 
 struct DispatchFraming {
     bool first = true;

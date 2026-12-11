@@ -18,7 +18,9 @@ static DirectTextureRegion directRegion(NAMDirectTexture* texture, NSUInteger le
         throw std::out_of_range("Direct linear texture region is out of bounds");
     const auto pixel = directFormat(texture.pixelFormat).bytes;
     const uint64_t offset = surface.memory.offset + origin.y * surface.row_pitch + origin.x * pixel;
-    return {{render::unwrap(texture->backing.get()), offset, 0}, surface.row_pitch, u32(size.width * pixel)};
+    const auto row = u32(size.width * pixel);
+    const uint64_t bytes = size.height ? (size.height - 1) * surface.row_pitch + row : 0;
+    return {{render::unwrap(texture->backing.get()), offset, bytes}, surface.row_pitch, row};
 }
 
 @interface NAMDirectBlitEncoder : NAMDirectEncoder <MTLBlitCommandEncoder>
@@ -149,7 +151,7 @@ static DirectTextureRegion directRegion(NAMDirectTexture* texture, NSUInteger le
 }
 - (void)synchronizeResource:(id<MTLResource>)resource
 {
-    // Every preceding encoder is retired and imported writes are invalidated.
+    // Command-buffer retirement invalidates writes to imported CPU pages.
     if (!resource || resource.device != self.device)
         [self fail:@"foreign Direct resource synchronization"];
 }
@@ -164,16 +166,7 @@ static DirectTextureRegion directRegion(NAMDirectTexture* texture, NSUInteger le
 {
     if (![self finish])
         return;
-    auto operations = std::make_shared<std::vector<render::Blit>>(std::move(_operations));
-    [self.commandBuffer endEncoder:^{
-        auto& engine = render::unwrap(gDirectDeviceState->backend->render);
-        try {
-            for (const auto& operation : *operations)
-                engine.blit(operation);
-        } catch (...) {
-            gDirectDeviceState->lost = engine.lost();
-            throw;
-        }
-    }];
+    [self.commandBuffer endBlitEncoder:std::move(_operations)];
+    _operations.clear();
 }
 @end

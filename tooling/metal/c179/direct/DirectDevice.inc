@@ -82,14 +82,18 @@ struct DirectHeapRanges {
 
 struct DirectHeapLease {
     std::shared_ptr<DirectHeapRanges> owner;
-    DirectHeapRanges::Ranges::iterator entry;
-    ~DirectHeapLease()
+    std::optional<DirectHeapRanges::Ranges::iterator> entry;
+    ~DirectHeapLease() { release(); }
+    void release()
     {
         if (!owner)
             return;
         std::lock_guard lock(owner->mutex);
-        owner->used -= entry->second;
-        owner->ranges.erase(entry);
+        if (entry) {
+            owner->used -= (*entry)->second;
+            owner->ranges.erase(*entry);
+            entry.reset();
+        }
     }
 };
 
@@ -126,11 +130,12 @@ struct DirectHeapLease {
 }
 - (BOOL)matchesOptions:(MTLResourceOptions)options
 {
-    constexpr auto modes = (0xfu << MTLResourceStorageModeShift) | (0xfu << MTLResourceCPUCacheModeShift);
+    const auto modes = (0xfu << MTLResourceStorageModeShift) |
+        (self.storageMode == MTLStorageModePrivate ? 0 : (0xfu << MTLResourceCPUCacheModeShift));
     return (options & modes) == (self.resourceOptions & modes);
 }
 - (BufferHandle)suballocate:(MTLSizeAndAlign)allocation placement:(std::optional<NSUInteger>)placement
-                offset:(NSUInteger*)offset
+                resource:(NAMDirectResource*)resource
 {
     if (!allocation.size || bool(placement) != (self.type == MTLHeapTypePlacement))
         return {};
@@ -153,7 +158,10 @@ struct DirectHeapLease {
         ranges->used += allocation.size;
         lease->owner = ranges;
     }
-    *offset = *placement;
+    if (self.type == MTLHeapTypePlacement)
+        resource.heapOffset = *placement;
+    else
+        resource.releaseHeapReservation = ^{ lease->release(); };
     auto buffer = render::unwrap(backing.get()).suballocate(*placement, allocation.size, std::move(lease));
     return {render::wrap(std::move(buffer)), piano_render_buffer_destroy};
 }
@@ -164,17 +172,14 @@ struct DirectHeapLease {
         if (![self matchesOptions:options])
             return nil;
         const auto allocation = [self.device heapBufferSizeAndAlignWithLength:length options:options];
-        NSUInteger offset = 0;
-        auto view = [self suballocate:allocation placement:placement offset:&offset];
-        if (!view)
-            return nil;
         auto* buffer = [NAMDirectBuffer new];
+        buffer->backing = [self suballocate:allocation placement:placement resource:buffer];
+        if (!buffer->backing)
+            return nil;
         buffer.device = self.device;
         buffer.resourceOptions = options;
         buffer.heap = self;
-        buffer.heapOffset = offset;
         buffer.length = length;
-        buffer->backing = std::move(view);
         return buffer;
     });
 }
@@ -197,12 +202,10 @@ struct DirectHeapLease {
         auto layout = directTextureLayout(desc);
         auto* texture = [NAMDirectTexture new];
         if (!memoryless) {
-            NSUInteger offset = 0;
             const MTLSizeAndAlign allocation{heapAlign(layout.size_bytes(), heapTextureAlignment), heapTextureAlignment};
-            texture->backing = [self suballocate:allocation placement:placement offset:&offset];
+            texture->backing = [self suballocate:allocation placement:placement resource:texture];
             if (!texture->backing)
                 return nil;
-            texture.heapOffset = offset;
         }
         texture.heap = self;
         texture.device = self.device;
@@ -503,6 +506,34 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
     return [self newLibraryWithURL:url error:error];
 }
 - (id<MTLLibrary>)newDefaultLibrary { return [self newDefaultLibraryWithBundle:NSBundle.mainBundle error:nil]; }
+- (id<MTLLibrary>)newLibraryWithDAG:(NSString*)dag functions:(NSArray<id<MTLFunction>>*)functions error:(NSError**)error
+{
+    NSString* failure = nil;
+    NSData* library = compileDirectDAG(dag, functions, &failure);
+    if (!library.length) {
+        if (error) *error = directError(failure ?: @"Metal stitch compiler returned no library", MTLLibraryErrorDomain);
+        return nil;
+    }
+    return metalLibrary(self, library, error);
+}
+- (void)newLibraryWithDAG:(NSString*)dag functions:(NSArray<id<MTLFunction>>*)functions
+        completionHandler:(MTLNewLibraryCompletionHandler)handler
+{
+    NSString* text = [dag copy];
+    NSArray<id<MTLFunction>>* inputs = [functions copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError* error = nil;
+        id<MTLLibrary> library = [self newLibraryWithDAG:text functions:inputs error:&error];
+        if (handler)
+            handler(library, error);
+    });
+}
+- (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor*)descriptor error:(NSError**)error
+{
+    NSString* dag = [self respondsToSelector:@selector(newDagStringWithGraphs:)] ?
+        [self newDagStringWithGraphs:descriptor.functionGraphs] : nil;
+    return [self newLibraryWithDAG:dag functions:descriptor.functions error:error];
+}
 - (id<MTLLibrary>)newLibraryWithSource:(NSString*)source options:(MTLCompileOptions*)options error:(NSError**)error
 {
     if (!source || options.libraryType == MTLLibraryTypeDynamic) {

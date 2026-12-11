@@ -11,6 +11,7 @@
 namespace {
 #include "DirectSourceCompiler.inc"
 } // namespace
+#include "DirectStitch.inc"
 #include "DirectCommands.inc"
 #include "DirectRender.inc"
 #include "DirectBlit.inc"

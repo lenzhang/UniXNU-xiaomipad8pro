@@ -166,6 +166,7 @@ static uint64_t traceObjectID()
     return self;
 }
 - (uint64_t)globalTraceObjectID { return _traceObjectID; }
+- (uint64_t)protectionOptions { return 0; }
 - (NSMethodSignature*)methodSignatureForSelector:(SEL)selector
 {
     return [super methodSignatureForSelector:selector] ?: directProtocolSignature(self, selector);
@@ -212,13 +213,27 @@ static DirectDeviceState* gDirectDeviceState;
 @property(nonatomic) MTLResourceOptions resourceOptions;
 @property(nonatomic,strong) id<MTLHeap> heap;
 @property(nonatomic) NSUInteger heapOffset;
+@property(nonatomic,copy) dispatch_block_t releaseHeapReservation;
 @end
-@implementation NAMDirectResource
+@implementation NAMDirectResource {
+    bool _aliasable;
+}
 - (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheMode(self.resourceOptions & 0xf); }
 - (MTLStorageMode)storageMode { return MTLStorageMode((self.resourceOptions >> MTLResourceStorageModeShift) & 0xf); }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
-- (BOOL)isAliasable { return NO; }
+- (BOOL)isAliasable { @synchronized(self) { return _aliasable; } }
+- (void)makeAliasable
+{
+    @synchronized(self) {
+        if (_releaseHeapReservation) {
+            // Metal makes the caller responsible for synchronizing explicit aliases.
+            _releaseHeapReservation();
+            _releaseHeapReservation = nil;
+            _aliasable = true;
+        }
+    }
+}
 - (IOSurfaceRef)_aneIOSurface { return nullptr; }
 @end
 
@@ -302,6 +317,7 @@ static NAMDirectTexture* metalTexture(id<MTLDevice> device, MTLTextureDescriptor
     texture.descriptor = [desc copy];
     texture.resourceOptions = desc.resourceOptions;
     texture.buffer = buffer;
+    texture.heap = buffer.heap;
     texture.iosurface = surface ? (IOSurfaceRef)CFRetain(surface) : nullptr;
     texture.iosurfacePlane = plane;
     texture->layout = std::move(layout);
@@ -316,6 +332,7 @@ static NAMDirectTexture* metalTexture(id<MTLDevice> device, MTLTextureDescriptor
 }
 
 @implementation NAMDirectBuffer
+- (IOSurfaceRef)iosurface { return nullptr; }
 - (void*)contents
 {
     return self.storageMode == MTLStorageModePrivate ? nullptr :
@@ -342,6 +359,7 @@ static NAMDirectTexture* metalTexture(id<MTLDevice> device, MTLTextureDescriptor
 
 @implementation NAMDirectTexture
 - (IOSurfaceRef)_aneIOSurface { return _iosurface; }
+- (BOOL)isAliasable { return _buffer ? _buffer.isAliasable : [super isAliasable]; }
 - (void)dealloc { if (_iosurface) CFRelease(_iosurface); }
 - (MTLTextureType)textureType { return _descriptor.textureType; }
 - (MTLPixelFormat)pixelFormat { return _descriptor.pixelFormat; }
@@ -431,10 +449,23 @@ static NAMDirectTexture* metalTexture(id<MTLDevice> device, MTLTextureDescriptor
 @property(nonatomic) MTLFunctionType functionType;
 @property(nonatomic,strong) NSData* libraryBytes;
 @property(nonatomic,strong) NSArray* constants;
+@property(nonatomic,strong) NSData* stitchedBitcode;
 @end
+static NSData* directFunctionBitcode(NAMDirectFunction* function);
+
 @implementation NAMDirectFunction
 - (MTLPatchType)patchType { return MTLPatchTypeNone; }
 - (NSDictionary*)functionConstantsDictionary { return @{}; }
+- (dispatch_data_t)bitcodeData
+{
+    NSData* bytes = nil;
+    @synchronized(self) {
+        if (!self.stitchedBitcode)
+            self.stitchedBitcode = directFunctionBitcode(self);
+        bytes = self.stitchedBitcode;
+    }
+    return bytes.length ? dispatch_data_create(bytes.bytes, bytes.length, nullptr, ^{ (void)bytes; }) : nil;
+}
 @end
 
 @interface MTLFunctionConstantValues (NAMDirectConstantAccess)

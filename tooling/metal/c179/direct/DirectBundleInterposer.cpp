@@ -220,6 +220,9 @@ void* loadImage(const char* path, int flags)
 void completeCompute(void*, const detail::MockDispatch& dispatch)
 {
     ++stats.dispatches;
+    stats.dependencyBarriers += dispatch.dependency_barrier;
+    stats.cachedReadDispatches += !dispatch.ibos.empty();
+    stats.scratchDispatches += dispatch.private_memory_bytes != 0;
     if (mode != DirectHostMode::scanout || !swap)
         return;
     const auto& args = dispatch.arguments;
