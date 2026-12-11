@@ -1,0 +1,7 @@
+{
+  "Oryon performance-level and CPU-family reporting": {
+    "entry": "com.apple.kernel",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["piano-oryon-perflevels", "piano-cpufamily"]
+  }
+}

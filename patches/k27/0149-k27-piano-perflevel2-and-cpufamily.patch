@@ -1,11 +1,15 @@
 diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
-index e67ea79..51260b1 100644
+index e67ea79..8735580 100644
 --- a/bsd/kern/kern_mib.c
 +++ b/bsd/kern/kern_mib.c
-@@ -133,6 +133,11 @@ extern vm_map_t bsd_pageable_map;
+@@ -133,6 +133,15 @@ extern vm_map_t bsd_pageable_map;
  #include <arm/cpu_capabilities_public.h>
  #endif
  
++#if defined(__arm64__)
++#include <machine/smp.h>   /* __AMP__ */
++#endif
++
 +#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
 +#include <arm64/piano_perflevel_policy.h>
 +#include <os/atomic.h>
@@ -14,7 +18,7 @@ index e67ea79..51260b1 100644
  #if defined(CONFIG_XNUPOST)
  #include <tests/ktest.h>
  #endif
-@@ -279,6 +284,139 @@ cpu_type_for_perflevel(int perflevel)
+@@ -279,6 +288,139 @@ cpu_type_for_perflevel(int perflevel)
  	return 0;
  }
  
@@ -154,7 +158,7 @@ index e67ea79..51260b1 100644
  static ml_cpu_info_t
  sysctl_hw_generic_cpu_info(int perflevel, int arg2 __unused)
  {
-@@ -289,6 +427,12 @@ sysctl_hw_generic_cpu_info(int perflevel, int arg2 __unused)
+@@ -289,6 +431,12 @@ sysctl_hw_generic_cpu_info(int perflevel, int arg2 __unused)
  		ignore_perflevel = true;
  	}
  #endif
@@ -167,7 +171,7 @@ index e67ea79..51260b1 100644
  
  	ml_cpu_info_t cpu_info;
  	if (ignore_perflevel) {
-@@ -324,6 +468,11 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
+@@ -324,6 +472,11 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
  	int n_perflevels = __builtin_popcount(ml_get_cpu_types());
  
  	if (arg2 & CTLHW_PERFLEVEL) {
@@ -179,7 +183,7 @@ index e67ea79..51260b1 100644
  		if ((perflevel < 0) || (perflevel >= n_perflevels)) {
  			return ENOENT;
  		}
-@@ -385,6 +534,10 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
+@@ -385,6 +538,10 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
  			return EINVAL;
  		}
  	case HW_NPERFLEVELS:
