@@ -20,29 +20,34 @@ diff --git a/osfmk/kern/sched_amp.c b/osfmk/kern/sched_amp.c
 index 61368d77c..af495c6c5 100644
 --- a/osfmk/kern/sched_amp.c
 +++ b/osfmk/kern/sched_amp.c
-@@ -43,6 +43,7 @@
+@@ -43,6 +43,10 @@
  #include <kern/sched_common.h>
  #include <kern/sched_prim.h>
  #include <kern/sched_rt.h>
 +#include <kern/startup.h>
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++#include "piano_prime_idle.h"
++#endif
  #include <kern/task.h>
  #include <kern/thread.h>
  #include <kern/thread_group.h>
-@@ -180,6 +181,78 @@ const struct sched_dispatch_table sched_amp_dispatch = {
+@@ -180,6 +184,88 @@ const struct sched_dispatch_table sched_amp_dispatch = {
  extern processor_set_t ecore_set;
  extern processor_set_t pcore_set;
  
 +#if defined(ARM64_BOARD_CONFIG_BCM2837)
 +TUNABLE(int, piano_oryon_prime_first, "piano-oryon-prime-first", 1);
 +SECURITY_READ_ONLY_LATE(static processor_set_t) piano_oryon_base_pset;
-+SECURITY_READ_ONLY_LATE(static processor_set_t) piano_oryon_prime_pset;
++SECURITY_READ_ONLY_LATE(static processor_set_t) piano_prime_pset;
++SECURITY_READ_ONLY_LATE(static uint64_t) piano_prime_cpumask;
 +uint64_t piano_prime_pset_picks;
 +uint64_t piano_prime_spill_picks;
 +
 +static processor_set_t
 +piano_oryon_preferred_pset(thread_t thread)
 +{
-+	if (!piano_oryon_prime_first || !piano_oryon_base_pset || !piano_oryon_prime_pset ||
++	if (!piano_oryon_topology || !piano_oryon_prime_first || !piano_oryon_base_pset ||
++	    !piano_prime_pset || !piano_prime_cpumask ||
 +	    thread->sched_pri >= BASEPRI_RTQUEUES || (thread->state & TH_IDLE) ||
 +	    thread->bound_processor != PROCESSOR_NULL ||
 +	    thread->th_bound_pset_id != THREAD_BOUND_PSET_NONE ||
@@ -57,7 +62,7 @@ index 61368d77c..af495c6c5 100644
 +	case TH_BUCKET_SHARE_IN:
 +#endif
 +	case TH_BUCKET_SHARE_DF:
-+		return piano_oryon_prime_pset;
++		return piano_prime_pset;
 +	case TH_BUCKET_SHARE_UT:
 +	case TH_BUCKET_SHARE_BG:
 +		return piano_oryon_base_pset;
@@ -66,39 +71,47 @@ index 61368d77c..af495c6c5 100644
 +	}
 +}
 +
-+/* An unlocked hint. The chooser verifies it under the target pset's lock. */
++/* An unlocked hint. Only the locked chooser can use it to select a processor. */
 +static bool
 +piano_oryon_pset_has_idle_cpu(processor_set_t pset)
 +{
-+	return (os_atomic_load(&pset->cpu_state_map[PROCESSOR_IDLE], relaxed) &
-+	       os_atomic_load(&pset->recommended_bitmask, relaxed)) != 0;
++	uint64_t idle = os_atomic_load(&pset->cpu_state_map[PROCESSOR_IDLE], relaxed) &
++	    os_atomic_load(&pset->recommended_bitmask, relaxed);
++	if (pset == piano_prime_pset) {
++		idle &= piano_prime_cpumask & ~os_atomic_load(&pset->perfcontrol_cpu_migration_bitmask, relaxed);
++	}
++	return idle != 0;
 +}
 +
 +/*
-+ * Check idle CPUs before the usual busy-CPU preemption/run-queue search.
-+ * Enter with *locked locked and leave with the selected pset locked.
++ * Check the requested cluster, then the other Oryon cluster. Skip a
++ * remote lock when the unlocked hint shows no eligible idle CPUs.
 + */
 +static processor_t
 +piano_oryon_choose_idle(processor_set_t *locked, processor_set_t preferred)
 +{
 +	processor_set_t probe = preferred;
-+	do {
-+		if (probe == *locked || piano_oryon_pset_has_idle_cpu(probe)) {
-+			*locked = change_locked_pset(*locked, probe);
-+			processor_t idle = sched_pick_idle_processor(probe);
-+			if (idle != PROCESSOR_NULL) {
-+				if (preferred == piano_oryon_prime_pset) {
-+					if (probe == preferred) {
-+						os_atomic_inc(&piano_prime_pset_picks, relaxed);
-+					} else {
-+						os_atomic_inc(&piano_prime_spill_picks, relaxed);
-+					}
-+				}
-+				return idle;
++	processor_set_t alternate = preferred == piano_prime_pset ? piano_oryon_base_pset : piano_prime_pset;
++	for (unsigned attempt = 0; attempt < 2; ++attempt, probe = alternate) {
++		if (probe != *locked && !piano_oryon_pset_has_idle_cpu(probe)) {
++			continue;
++		}
++		*locked = change_locked_pset(*locked, probe);
++		processor_t idle = probe == piano_prime_pset
++		    ? sched_pick_idle_prime_processor(probe, piano_prime_cpumask)
++		    : sched_pick_idle_processor(probe);
++		if (idle == PROCESSOR_NULL) {
++			continue;
++		}
++		if (preferred == piano_prime_pset) {
++			if (probe == preferred) {
++				os_atomic_inc(&piano_prime_pset_picks, relaxed);
++			} else {
++				os_atomic_inc(&piano_prime_spill_picks, relaxed);
 +			}
 +		}
-+		probe = next_pset(probe);
-+	} while (probe != preferred);
++		return idle;
++	}
 +
 +	return PROCESSOR_NULL;
 +}
@@ -107,7 +120,7 @@ index 61368d77c..af495c6c5 100644
  __attribute__((always_inline))
  static inline run_queue_t
  amp_main_runq(processor_t processor)
-@@ -225,6 +298,20 @@ sched_amp_processor_init(processor_t processor)
+@@ -225,6 +311,27 @@ sched_amp_processor_init(processor_t processor)
  static void
  sched_amp_pset_init(processor_set_t pset)
  {
@@ -120,7 +133,14 @@ index 61368d77c..af495c6c5 100644
 +			piano_oryon_base_pset = pset;
 +			break;
 +		case 1:
-+			piano_oryon_prime_pset = pset;
++			piano_prime_pset = pset;
++			for (unsigned i = 0; i < topology->num_cpus; ++i) {
++				unsigned cpu = topology->cpus[i].cpu_id;
++				uint32_t affinity = topology->cpus[i].phys_id;
++				if (cpu < 64 && piano_is_prime_affinity(affinity)) {
++					piano_prime_cpumask |= UINT64_C(1) << cpu;
++				}
++			}
 +			break;
 +		}
 +	}
@@ -128,7 +148,7 @@ index 61368d77c..af495c6c5 100644
  	if (pset->pset_type == PSET_AMP_P) {
  		pcore_set = pset;
  	} else {
-@@ -633,6 +720,14 @@ pcores_recommended(thread_t thread)
+@@ -633,6 +740,14 @@ pcores_recommended(thread_t thread)
  static bool
  sched_amp_thread_avoid_processor(processor_t processor, thread_t thread, __unused ast_t reason)
  {
@@ -143,22 +163,20 @@ index 61368d77c..af495c6c5 100644
  	if (processor->processor_set->pset_type == PSET_AMP_E) {
  		if (pcores_recommended(thread)) {
  			return true;
-@@ -670,6 +765,21 @@ sched_amp_choose_processor(processor_set_t pset, processor_t processor, thread_t
+@@ -670,6 +785,19 @@ sched_amp_choose_processor(processor_set_t pset, processor_t processor, thread_t
  		pset_lock(nset);
  	}
  
 +#if defined(ARM64_BOARD_CONFIG_BCM2837)
 +	processor_set_t preferred = piano_oryon_preferred_pset(thread);
-+	if (preferred != PROCESSOR_SET_NULL && preferred->node == nset->node) {
++	if (preferred != PROCESSOR_SET_NULL && piano_oryon_base_pset->node == nset->node &&
++	    piano_prime_pset->node == nset->node) {
 +		processor_set_t locked = nset;
 +		processor_t idle = piano_oryon_choose_idle(&locked, preferred);
 +		if (idle != PROCESSOR_NULL) {
 +			return idle;
 +		}
 +		nset = change_locked_pset(locked, nset);
-+		if (!pset_is_recommended(nset)) {
-+			nset = change_locked_pset(nset, next_pset(nset));
-+		}
 +	}
 +#endif
 +
@@ -169,10 +187,24 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 index 89d56456e..5e6f0ab7c 100644
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -5122,6 +5122,44 @@ choose_processor_smt(
+@@ -5122,6 +5122,58 @@ choose_processor_smt(
  	return PROCESSOR_NULL;
  }
  #else /* !CONFIG_SCHED_SMT */
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++processor_t
++sched_pick_idle_prime_processor(processor_set_t pset, uint64_t prime_mask)
++{
++	pset_assert_locked(pset);
++	uint64_t candidates = pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask &
++	    prime_mask & ~pset->perfcontrol_cpu_migration_bitmask;
++	assert((candidates & pset->pending_AST_URGENT_cpu_mask) == 0);
++	/* 0101 prefers the configured Prime CPU (CPU 7 by default). */
++	int cpuid = sched_pick_idle_cpu(pset, candidates, -1, false);
++	return cpuid >= 0 ? processor_array[cpuid] : PROCESSOR_NULL;
++}
++#endif
++
 +processor_t
 +sched_pick_idle_processor(processor_set_t pset)
 +{
@@ -214,7 +246,7 @@ index 89d56456e..5e6f0ab7c 100644
  /*
   *	choose_processor:
   *
-@@ -5244,44 +5282,8 @@ choose_processor(
+@@ -5244,44 +5296,8 @@ choose_processor(
  
  
  	do {
@@ -261,7 +293,7 @@ index 89d56456e..5e6f0ab7c 100644
  			return processor;
  		}
  
-@@ -5298,6 +5300,7 @@ choose_processor(
+@@ -5298,6 +5314,7 @@ choose_processor(
  			active_map &= ~os_atomic_load(&pset->pending_AST_PREEMPT_cpu_mask, relaxed);
  		}
  
@@ -273,12 +305,15 @@ diff --git a/osfmk/kern/sched_prim.h b/osfmk/kern/sched_prim.h
 index 9bab2da39..27b2c189c 100644
 --- a/osfmk/kern/sched_prim.h
 +++ b/osfmk/kern/sched_prim.h
-@@ -316,6 +316,9 @@ extern processor_t      choose_processor_smt(
+@@ -316,6 +316,12 @@ extern processor_t      choose_processor_smt(
  	thread_t                       thread,
  	sched_options_t               *options);
  #else /* !CONFIG_SCHED_SMT */
 +/* Choose an idle CPU within the locked pset. */
 +extern processor_t      sched_pick_idle_processor(processor_set_t pset);
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++extern processor_t      sched_pick_idle_prime_processor(processor_set_t pset, uint64_t prime_mask);
++#endif
 +
  /* Choose the best processor to run a thread */
  extern processor_t      choose_processor(

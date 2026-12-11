@@ -30,14 +30,29 @@ typedef struct processor {
 
 struct pset {
 	int pset_type;
+	unsigned cluster_id;
 	uint64_t cpu_state_map[1];
 	uint64_t recommended_bitmask;
 	uint64_t perfcontrol_cpu_preferred_bitmask;
 	uint64_t perfcontrol_cpu_migration_bitmask;
 	uint64_t pending_AST_URGENT_cpu_mask;
 	int cpu_preferred_last_chosen;
-	processor_set_t peer;
 };
+
+typedef struct {
+	unsigned num_cpus;
+	struct { unsigned die_cluster_id; } clusters[2];
+	struct { unsigned cpu_id, phys_id; } cpus[8];
+} ml_topology_info_t;
+
+static const ml_topology_info_t topology = {
+	.num_cpus = 8,
+	.clusters = {{0}, {1}},
+	.cpus = {{0, 0}, {1, 0x100}, {2, 0x200}, {3, 0x300}, {4, 0x400}, {5, 0x500},
+	    {6, 0x10000}, {7, 0x10100}},
+};
+
+static const ml_topology_info_t *ml_get_topology_info(void) { return &topology; }
 
 enum bucket {
 	TH_BUCKET_FIXPRI,
@@ -65,6 +80,7 @@ static struct processor processors[8];
 static processor_t processor_array[8];
 static processor_set_t held_pset;
 static processor_set_t lose_idle_on_lock;
+static unsigned prime_lock_switches;
 static int piano_prime_cpu = 7;
 static uint64_t piano_prime_idle_picks;
 static bool piano_oryon_topology = true;
@@ -89,7 +105,6 @@ static int lsb_next(uint64_t map, int prev)
 }
 
 static void pset_assert_locked(processor_set_t pset) { assert(pset == held_pset); }
-static processor_set_t next_pset(processor_set_t pset) { return pset->peer; }
 
 static processor_set_t
 change_locked_pset(processor_set_t old, processor_set_t next)
@@ -97,6 +112,7 @@ change_locked_pset(processor_set_t old, processor_set_t next)
 	pset_assert_locked(old);
 	if (old != next) {
 		held_pset = NULL;
+		if (next == &prime) ++prime_lock_switches;
 		if (next == lose_idle_on_lock) {
 			next->cpu_state_map[PROCESSOR_IDLE] = 0;
 			lose_idle_on_lock = NULL;
@@ -203,14 +219,26 @@ test_contention_and_masks(struct thread thread)
 	CHECK(pick(&thread, &prime) == 0);
 	prime.recommended_bitmask = 0xc0;
 	prime.perfcontrol_cpu_migration_bitmask = cpu_bit(7);
+	prime.perfcontrol_cpu_preferred_bitmask = cpu_bit(7);
 	CHECK(pick(&thread, &base) == 6);
-	load_idle(0xbf);  /* CPU 7 remains a fallback when the only sibling is busy. */
-	CHECK(pick(&thread, &base) == 7);
+	load_idle(0xbf);  /* CPU 7 is the only idle Prime CPU and is avoided. */
+	unsigned lock_switches = prime_lock_switches;
+	CHECK(pick(&thread, &base) == 0);
+	CHECK(prime_lock_switches == lock_switches);
+	load_idle(0x80);
+	CHECK(pick(&thread, &base) == -1);  /* Leave the generic fallback available. */
+	CHECK(prime_lock_switches == lock_switches);
+	CHECK(!avoid_for_prime_policy(&processors[0], &thread));
 	prime.perfcontrol_cpu_migration_bitmask = 0;
 	prime.perfcontrol_cpu_preferred_bitmask = cpu_bit(6);
 	load_idle(0xff);
-	CHECK(pick(&thread, &base) == 6);
+	CHECK(pick(&thread, &base) == 7);
 	prime.perfcontrol_cpu_preferred_bitmask = 0;
+	load_idle(0x3f);
+	lock_switches = prime_lock_switches;
+	CHECK(pick(&thread, &base) == 0);
+	CHECK(prime_lock_switches == lock_switches);  /* Both Prime cores busy. */
+	load_idle(0xff);
 	piano_prime_cpu = -1;
 	CHECK(pick(&thread, &base) == 6);  /* intra-pset A/B still leaves Prime-first on */
 	piano_prime_cpu = 7;
@@ -236,12 +264,15 @@ test_bypasses(struct thread thread)
 	CHECK(!avoid_for_prime_policy(&processors[0], &thread));
 	CHECK(all_p_parallelism(0) == 8);
 	piano_oryon_prime_first = 1;
-	piano_oryon_prime_pset = NULL;
+	piano_prime_pset = NULL;
 	CHECK(piano_oryon_preferred_pset(&thread) == NULL);
-	piano_oryon_prime_pset = &prime;
+	piano_prime_pset = &prime;
 	piano_oryon_base_pset = NULL;
 	CHECK(piano_oryon_preferred_pset(&thread) == NULL);
 	piano_oryon_base_pset = &base;
+	piano_oryon_topology = false;
+	CHECK(piano_oryon_preferred_pset(&thread) == NULL);
+	piano_oryon_topology = true;
 
 	thread.sched_pri = BASEPRI_RTQUEUES;
 	CHECK(piano_oryon_preferred_pset(&thread) == NULL);
@@ -265,14 +296,16 @@ test_bypasses(struct thread thread)
 int
 main(void)
 {
-	base = (struct pset){.pset_type = PSET_AMP_P, .recommended_bitmask = 0x3f, .peer = &prime};
-	prime = (struct pset){.pset_type = PSET_AMP_P, .recommended_bitmask = 0xc0, .peer = &base};
+	base = (struct pset){.pset_type = PSET_AMP_P, .recommended_bitmask = 0x3f};
+	prime = (struct pset){.pset_type = PSET_AMP_P, .cluster_id = 1, .recommended_bitmask = 0xc0};
 	for (int i = 0; i < 8; ++i) {
 		processors[i] = (struct processor){.id = i, .processor_set = i < 6 ? &base : &prime};
 		processor_array[i] = &processors[i];
 	}
-	piano_oryon_base_pset = &base;
-	piano_oryon_prime_pset = &prime;
+	register_pset(&base);
+	register_pset(&prime);
+	CHECK(piano_oryon_base_pset == &base && piano_prime_pset == &prime);
+	CHECK(piano_prime_cpumask == (cpu_bit(6) | cpu_bit(7)));
 	struct thread thread = {.sched_pri = 31, .th_bound_pset_id = THREAD_BOUND_PSET_NONE,
 	    .th_sched_bucket = TH_BUCKET_SHARE_DF};
 	test_bypasses(thread);
