@@ -112,6 +112,8 @@ cpp_link_args = ['-target', '$arch-apple-macos14.0', '-isysroot', '$sdk']
 MESON
 
 build="$out/$arch$build_suffix"
+# The Rust archive uses the pinned translator toolchain in both modes.
+# C and C++ ASan use the matching runtime from the selected Xcode.
 "$here/build-air.sh" "$out/air-input" "$arch" \
   "$build/src/piano-direct-a830/libpiano_a830_air.a"
 if [ ! -f "$build/build.ninja" ]; then
