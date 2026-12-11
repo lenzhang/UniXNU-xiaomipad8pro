@@ -45,19 +45,23 @@ struct PfUcMunmapIn {uint64_t vaddrout; uint64_t size;};
 struct PfUcSimpleIn {uint32_t a, b;};
 struct PfUcSimpleOut {int32_t rc; uint32_t value;};
 
-// Copies len bytes between the caller's address space and a kernel bounce. 0 or an errno.
-static IOReturn bounce(task_t task, uint64_t userAddr, uint32_t len, void *kbuf, IOOptionBits direction) {
-    if (!len) return 0;
+enum class BounceCopy {FromUser, ToUser};
+
+// IOKit directions are relative to the device. Reading user pages needs Out;
+// writing them needs In, which also requires a writable user VM mapping.
+static IOReturn bounce(task_t task, uint64_t userAddr, uint32_t len, void *kbuf, BounceCopy copy) {
+    if (!len) return kIOReturnSuccess;
+    const IODirection direction = copy == BounceCopy::FromUser ? kIODirectionOut : kIODirectionIn;
     IOMemoryDescriptor *md =
         IOMemoryDescriptor::withAddressRange(userAddr, len, direction, task);
     if (!md) return EINVAL;
-    const IOReturn prepared = md->prepare(kIODirectionNone);
-    IOReturn rc = kIOReturnSuccess;
-    if (prepared == kIOReturnSuccess) {
-        if (direction & kIODirectionIn) rc = md->readBytes(0, kbuf, len) == len ? kIOReturnSuccess : EIO;
-        else rc = md->writeBytes(0, kbuf, len) == len ? kIOReturnSuccess : EIO;
-        md->complete(kIODirectionNone);
-    } else rc = prepared;
+    IOReturn rc = md->prepare(direction);
+    if (rc == kIOReturnSuccess) {
+        const IOByteCount copied = copy == BounceCopy::FromUser ? md->readBytes(0, kbuf, len)
+                                                               : md->writeBytes(0, kbuf, len);
+        if (copied != len) rc = EIO;
+        md->complete(direction);
+    }
     md->release();
     return rc;
 }
@@ -95,14 +99,17 @@ IOReturn PianoFastrpcUserClient::methodInvoke(PianoFastrpcUserClient *self, void
         kern[i].bounce = static_cast<uint8_t *>(IOMallocData(arg.length));
         if (!kern[i].bounce) {rc = ENOMEM; break;}
         bounces[i] = kern[i].bounce;
-        if (!output && (rc = ucErr(bounce(self->fTask, arg.ptr, (uint32_t)arg.length, kern[i].bounce, kIODirectionIn)))) break;
+        if (!output) {
+            rc = ucErr(bounce(self->fTask, arg.ptr, (uint32_t)arg.length, kern[i].bounce, BounceCopy::FromUser));
+            if (rc) break;
+        }
     }
     if (!rc) rc = pf_uc_invoke(in->handle, in->sc, kern, in->n, scratch->wire, &out.retval);
     if (!rc) {
         for (uint32_t i = 0; i < in->n && !rc; ++i) {
             if (kern[i].mapped || !kern[i].output || !kern[i].bounce) continue;
             rc = ucErr(bounce(self->fTask, in->args[i].ptr, (uint32_t)in->args[i].length, kern[i].bounce,
-                              kIODirectionOut));
+                              BounceCopy::ToUser));
         }
     }
     for (uint32_t i = 0; i < 32; ++i)
