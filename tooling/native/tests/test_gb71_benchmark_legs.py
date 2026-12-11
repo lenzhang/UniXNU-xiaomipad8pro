@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 RUNNER = Path(__file__).resolve().parents[1] / 'qualify-pad2-s36p13-gb71-sg.sh'
+METAL_AB = RUNNER.with_name('qualify-pad2-s36p16-gb71-metal-ab.sh')
 FIXTURE = r'''
 source "$1"
 spool=$2
@@ -185,6 +186,37 @@ class BenchmarkLegs(unittest.TestCase):
 
     def test_failed_cpu_still_restores_before_metal(self):
         self.run_scenario('failed_cpu', 1, ['cpu', 'metal'], self.QUIESCED, self.QUIESCED)
+
+
+class MetalAB(unittest.TestCase):
+    def run_pair(self, first_status):
+        fixture = r'''
+        source "$1"
+        evidence=fixture
+        bench_phase() {
+            printf 'LEG %s %s %s %s %s\n' "$gb71_direct_compute" "$1" "$2" "$3" "$4"
+            if [[ $gb71_direct_compute == 0 ]]; then return "$first_status"; fi
+        }
+        verify_metal_workloads() { printf 'VERIFY %s\n' "$1"; }
+        first_status=$2
+        run_metal_pair 1
+        '''
+        result = subprocess.run(['/bin/bash', '-c', fixture, 'fixture', str(METAL_AB), str(first_status)],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, first_status, result.stderr)
+        self.assertEqual([line for line in result.stdout.splitlines()
+                          if line.startswith(('LEG ', 'VERIFY '))], [
+            'LEG 0 jump1-turnip 1 --gpu Metal',
+            'VERIFY fixture/jump1-turnip.console.txt',
+            'LEG 1 jump2-direct 1 --gpu Metal',
+            'VERIFY fixture/jump2-direct.console.txt',
+        ])
+
+    def test_compares_turnip_then_direct(self):
+        self.run_pair(0)
+
+    def test_failed_turnip_keeps_direct_evidence(self):
+        self.run_pair(1)
 
 
 if __name__ == '__main__':

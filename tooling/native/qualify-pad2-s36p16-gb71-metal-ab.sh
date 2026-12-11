@@ -111,8 +111,10 @@ run_ab() {
     fi
 
     prepare_direct_wifi || fail 'Could not establish the direct Wi-Fi default route.'
-    if /usr/bin/curl --noproxy '*' -fsS --max-time 8 https://www.cloudflare.com/cdn-cgi/trace \
-        > "$evidence/sg-trace.txt" 2>/dev/null; then
+    if [[ $mode == upload ]]; then
+        /usr/bin/curl --noproxy '*' -fsS --max-time 8 https://www.cloudflare.com/cdn-cgi/trace \
+            > "$evidence/sg-trace.txt" || fail 'Could not verify the Singapore Wi-Fi egress.'
+        grep -qx 'loc=SG' "$evidence/sg-trace.txt" || fail 'The Wi-Fi egress is outside Singapore.'
         grep -E '^(colo|loc)=' "$evidence/sg-trace.txt"
     fi
     set_bench_power > "$evidence/bench-conditions.txt" 2>&1
