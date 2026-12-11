@@ -34,7 +34,7 @@ public:
         }
 
         constexpr std::array probe{tunnel_magic, UINT32_MAX};
-        for (unsigned selector = 0; selector <= NativeAdrenoMethodBoSetPurgeable; ++selector) {
+        for (unsigned selector = 0; selector < 256; ++selector) {
             if (IOConnectCallStructMethod(connection_, selector, probe.data(), sizeof(probe),
                                           nullptr, nullptr) == kIOReturnSuccess) {
                 tunnel_ = selector;

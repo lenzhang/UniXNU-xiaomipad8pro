@@ -4,7 +4,8 @@
 compute SPIR-V for Adreno 830, then submits Gen8 PM4 through the PianoA830
 UserClient. The direct runner and library depend on neither the Metal framework
 nor a Vulkan runtime. The mock validates packets, referenced GPU ranges and
-fence writeback.
+fence writeback. The Apple Metal reference tests separately run the same MSL
+fixtures on the Mac GPU and compare their results with CPU calculations.
 
 ## Build and run on the Mac host
 
@@ -35,7 +36,7 @@ Precompiled libraries run with the staged artifacts alone.
 
 ## Silicon qualification and A/B benchmark
 
-Keep the signed arm64e executable, `libpiano_a830_direct.dylib` and four
+Keep the signed arm64e executable, `libpiano_a830_direct.dylib` and the benchmark
 `.metallib` files in one directory. The runner's Mach-O search path is relative
 to the executable. The build uses a standard ad-hoc signature without a
 sandbox or hardened runtime entitlement. The PianoA830 publishing code grants
@@ -82,29 +83,60 @@ rows `system-metal`.
   and out-of-bounds accesses use a dedicated per-slot sink.
 - Logical set-0 SPIR-V uses one UBO vec4 per referenced binding, with the low
   and high IOVA words, byte length and zero reserved word. NIR lowers accesses
-  to bounds-checked global loads and stores.
+  to bounds-checked global loads, stores and atomics. AIR also uses global
+  atomics for Metal device-buffer operations.
 - The IOKit transport reads the per-connection VA aperture and BO limits.
-  The allocator reuses 256-byte-aligned slices and dedicated BOs. Bind offsets
-  and lengths are 4-byte aligned. Each submitted job retains its code, data
-  and argument BOs through its ABI fence. GPU-written data becomes available
-  to the caller after the ABI fence and the job's cache writeback.
-- The compute-only ABI accepts fixed threadgroups, storage buffers and
-  statically sized shared memory within ir3's hardware limits. Textures,
-  samplers, dynamic threadgroup allocation, scratch-backed shaders and
-  indirect commands need further driver support.
+  The allocator reuses 256-byte-aligned slices and dedicated BOs. Buffer bind
+  offsets are 4-byte aligned and lengths are in bytes. Each job retains its
+  resources through its fence and cache writeback.
+- `set_bytes` copies each inline value to a slab slice when the encoder records
+  it. The dispatch retains that slice, so a later bind can replace the slot
+  immediately. Metal `constant` pointers use the buffer ABI. The engine uploads
+  a reflected embedded constant blob once per pipeline and passes its GPU
+  address through the AIR parameter UBO.
+- `import_host_buffer` pins the caller's 4 KiB-aligned pages through `BoImport`
+  and returns the existing CPU address through `contents()`. The caller
+  keeps the original mapping alive and synchronizes CPU access with fences.
+  A read-only import maps GPU read permission and rejects a writable shader
+  binding. The driver unmaps the IOVA when `BoFree` retires the BO.
+- The engine specializes reflected dynamic threadgroup lengths in 16-byte
+  increments, including static shared memory in the 32 KiB A830 limit. It
+  caches the ir3 variants and programs their shared-memory size in PM4.
+  `dispatch_threads` specializes smaller workgroups for each remainder region
+  and passes the original grid through AIR's `DispatchRegion` field. The
+  last region's fence covers the earlier regions. `dispatch_indirect` reads
+  the three GPU workgroup-count words at a 4-byte-aligned buffer offset and
+  copies them to the driver-parameter UBO when the shader reads them.
+- Linear single-mip 2D sampled and storage textures use `fdl6_layout_image`
+  and Gen8 bindless descriptors. Supported formats are RGBA8Unorm,
+  BGRA8Unorm, R32Float, RGBA16Float, RGBA32Float, R32Uint and R32Sint.
+  `row_bytes()` gives the CPU pitch. Imported textures use the supplied
+  pitch and host pages. Compute samplers support nearest and linear filtering
+  and clamp-to-edge, repeat, mirror-repeat and clamp-to-zero addressing.
+
+The compiler supports 32-bit integer atomics and the unsigned 64-bit global
+operations exercised by the logical SPIR-V fixtures. Signed 64-bit min/max,
+texture arrays and mip chains, depth samplers, image atomics, scratch-backed
+variants and indirect command buffers remain outside this ABI.
 
 ## NativeAdrenoMetal handoff
 
 `NBDirectComputeEngine` exposes the in-memory pipeline and encoder API.
-The installed frontend can select it with `PIANO_METAL_DIRECT_COMPUTE=1`
-before making a legacy device.
+The frontend can select it with `PIANO_METAL_DIRECT_COMPUTE=1`. A standalone
+device lets the engine open and close its IOKit connection. A hybrid device
+reserves an exclusive subrange of the IOVA aperture and supplies its open
+connection or a callback table to `create_if_enabled`. The owner keeps the
+connection and partition alive through teardown of all direct resources.
+On an ambiguous transport failure the engine quarantines its mappings. The
+owner should release that partition after closing the failed connection.
 
 | Frontend entry point | Direct action |
 | --- | --- |
-| Device initialization | Call `create_if_enabled()` for a compute-only session. |
-| Buffer creation | Wrap `new_buffer(length)` and use `contents()` for CPU access. |
+| Device initialization | Use `create_if_enabled()` for a standalone device, or pass the legacy connection and its reserved `IovaWindow`. |
+| Buffer creation | Wrap `new_buffer(length)` or `import_host_buffer(bytes, length)` and use `contents()` for CPU access. |
+| Texture creation | Wrap `new_texture_2d` or `import_texture_2d` and use `row_bytes()` for CPU copies. |
 | Compute pipeline | Call `new_pipeline(air, entry, threads)` for AIR or pass validated logical SPIR-V. Publish the resulting workgroup size and execution width. |
-| Compute encoder | Set the pipeline and buffer slices, then call `dispatch_threadgroups`. |
+| Compute encoder | Bind buffers, inline bytes, threadgroup lengths, textures and samplers, then record threadgroups, threads or an indirect dispatch. |
 | Commit and completion | Use `commit()` and `wait()`. After a failed submission, `last_fence()` covers accepted work. |
 
 ## Direct A830 ray tracing
