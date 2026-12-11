@@ -13,7 +13,7 @@
 # power, thermal or policy setting (the daily defaults gate stays untouched) and never touches pad1, pad2 or the pad
 # lock: the host-side driver owns those.
 #
-#   --check            static preflight: tools, the C source, the app bundles (plutil/otool/strings only, nothing is
+#   --check            static preflight: tools, the C source, the app bundles (plutil/lipo/strings only, nothing is
 #                      launched), the piano sysctls when present. Exit 0, or 2 when something required is missing.
 #   --self-test        host-only: builds and runs oryon_isa_stream_bench --self-test, then the whole --run pipeline
 #                      against stub Blender/GravityMark programs, and unit-checks the parsers. No app is launched.
@@ -102,9 +102,11 @@ build_oryon() {   # build_oryon DIR -> prints the binary path
 }
 
 # ---- static inspection of the app bundles (nothing is launched) -------------------------------------------------------
-bundle_exe() {   # bundle_exe APP -> path of CFBundleExecutable
-    local app=$1 name
-    name=$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist" 2>/dev/null) || return 1
+bundle_exe() {   # bundle_exe APP [PREFERRED] -> path to the preferred executable or CFBundleExecutable
+    local app=$1 name=${2:-}
+    if [[ -z $name || ! -f $app/Contents/MacOS/$name || ! -x $app/Contents/MacOS/$name ]]; then
+        name=$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist" 2>/dev/null) || return 1
+    fi
     printf '%s/Contents/MacOS/%s\n' "$app" "$name"
 }
 bundle_version() { plutil -extract CFBundleShortVersionString raw -o - "$1/Contents/Info.plist" 2>/dev/null || echo unknown; }
@@ -115,16 +117,16 @@ macho_arm64() { have lipo && lipo -archs "$1" 2>/dev/null | tr ' ' '\n' | grep -
 gravity_words() {
     local bin=$1 w
     have strings || return 0
-    for w in metal api benchmark fps seconds close count width height fullscreen vsync info; do
-        if strings -a -n 3 "$bin" 2>/dev/null | grep -Eqx -- "-{0,2}$w"; then printf '%s\n' "$w"; fi
+    for w in metal api benchmark fps seconds close count width height fullscreen vsync temporal info times image; do
+        if strings -a -n 3 "$bin" 2>/dev/null | grep -Ex -- "-{0,2}$w" >/dev/null; then printf '%s\n' "$w"; fi
     done
 }
 
 cmd_check() {
     local bad=0 tool exe
     /bin/bash -n "$0" && echo "ok   bash syntax"
-    for tool in python3 plutil strings otool lipo pgrep clang; do
-        if have "$tool"; then echo "ok   tool $tool"; else echo "MISS tool $tool"; [[ $tool == clang || $tool == otool ]] || bad=1; fi
+    for tool in python3 plutil strings lipo pgrep clang; do
+        if have "$tool"; then echo "ok   tool $tool"; else echo "MISS tool $tool"; [[ $tool == clang ]] || bad=1; fi
     done
     [[ -f $bench_src ]] && echo "ok   source $bench_src" || { echo "MISS $bench_src"; bad=1; }
     if have clang; then
@@ -137,9 +139,9 @@ cmd_check() {
         macho_arm64 "$blender_bin" && echo "ok   Blender $(bundle_version "${blender_bin%/Contents/MacOS/*}") arm64" || { echo "FAIL Blender is not arm64"; bad=1; }
     else echo "info Blender not found at $blender_bin (needed only for --run)"; fi
     if [[ -d $gravity_app ]]; then
-        exe=${gravity_bin:-$(bundle_exe "$gravity_app" || true)}
+        exe=${gravity_bin:-$(bundle_exe "$gravity_app" GravityMark || true)}
         if [[ -n $exe && -x $exe ]]; then
-            echo "ok   GravityMark $(bundle_version "$gravity_app") words: $(gravity_words "$exe" | tr '\n' ' ')"
+            echo "ok   GravityMark $(bundle_version "$gravity_app") executable: ${exe##*/}; words: $(gravity_words "$exe" | tr '\n' ' ')"
         else echo "FAIL GravityMark has no executable"; bad=1; fi
     else echo "info GravityMark not found at $gravity_app (needed only for --run)"; fi
     if piano_present; then echo "ok   piano sysctls readable"; else echo "info piano sysctls absent (a host, not the tablet)"; fi
@@ -470,17 +472,43 @@ gpu_recovery_guard() {   # gpu_recovery_guard NAME BEFORE: FAIL when the driver'
 
 emit_gravity_parse() {
     cat > "$1" <<'PY'
-# python3 -I gravity_parse.py LOG -> JSON of the FPS and frame-time figures found in GravityMark's output.
-import json, re, sys
+# python3 -I gravity_parse.py LOG [TIMES] -> JSON of the benchmark's FPS and frame times.
+import json, math, re, sys
+
+def read_frame_times(path):
+    # GravityMark's -times rows are "frame: elapsed_seconds frame_seconds ...".
+    samples = []
+    try:
+        with open(path, errors="replace") as stream:
+            for line in stream:
+                frame, sep, rest = line.partition(":")
+                fields = rest.split()
+                if not sep or not frame.strip().isdigit() or len(fields) < 2:
+                    continue
+                try:
+                    ms = float(fields[1]) * 1000
+                except ValueError:
+                    continue
+                if math.isfinite(ms) and ms > 0:
+                    samples.append(ms)
+    except OSError:
+        return []
+    return samples
+
 text = open(sys.argv[1], errors="replace").read()
 fps = [float(m.group(1) or m.group(2)) for m in re.finditer(r"(?i)\bfps\b\D{0,12}(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*fps", text)]
 fps = [v for v in fps if 0 < v < 100000]
 ms = [float(m.group(1)) for m in re.finditer(r"(?i)(?:frame ?time|ms/frame)\D{0,12}(\d+(?:\.\d+)?)", text)]
+times = read_frame_times(sys.argv[2]) if len(sys.argv) > 2 else []
+if times:
+    ms = times
+    fps = [1000.0 / v for v in times]
 score = re.search(r"(?i)\bscore\b\D{0,12}(\d+)", text)
 r = {"fps_samples": len(fps), "frame_time_samples": len(ms), "score": int(score.group(1)) if score else None}
 if fps:
     s = sorted(fps)
-    r.update(avg_fps=round(sum(fps) / len(fps), 2), min_fps=s[0], max_fps=s[-1],
+    avg_fps = 1000.0 * len(times) / sum(times) if times else sum(fps) / len(fps)
+    r.update(avg_fps=round(avg_fps, 2), min_fps=s[0], max_fps=s[-1],
              p1_low_fps=s[int(len(s) * 0.01)])   # the 1 % low: the value 1 % of the samples fall below
     r["p1_low_frame_ms"] = round(1000.0 / r["p1_low_fps"], 3)
 if ms:
@@ -492,27 +520,46 @@ PY
 
 run_gravity() {
     want gravity || { record gravity SKIP "--skip"; return 0; }
-    local exe limit pre rc=0 args=() words
-    exe=${gravity_bin:-$(bundle_exe "$gravity_app" 2>/dev/null || true)}
+    local exe limit pre rc=0 args=() words finishes=0
+    local times="$out/gravitymark-times.txt" screenshot="$out/gravitymark.png"
+    exe=${gravity_bin:-$(bundle_exe "$gravity_app" GravityMark || true)}
     if [[ -z $exe || ! -x $exe ]]; then record gravity FAIL "no GravityMark at $gravity_app"; return 0; fi
     if piano_present && ! pgrep -x WindowServer >/dev/null 2>&1; then record gravity SKIP "no WindowServer session (GravityMark is a windowed app)"; return 0; fi
     words=" $(gravity_words "$exe" | tr '\n' ' ')"
     printf '%s\n' "$words" > "$out/gravitymark.words"
-    if [[ $words == *" api "* ]]; then args+=(-api metal); elif [[ $words == *" metal "* ]]; then args+=(-metal); fi
-    [[ $words != *" benchmark "* ]] || args+=(-benchmark 1)
+    if [[ $words == *" metal "* ]]; then args+=(-metal); elif [[ $words == *" api "* ]]; then args+=(-api metal); fi
+    [[ $words != *" temporal "* ]] || args+=(-temporal 1)
     [[ $words != *" fps "* ]] || args+=(-fps 1)
+    [[ $words != *" info "* ]] || args+=(-info 1)
+    [[ $words != *" benchmark "* ]] || args+=(-benchmark 1)
     [[ $words != *" seconds "* ]] || args+=(-seconds "$gm_seconds")
     [[ $words != *" close "* ]] || args+=(-close 1)
+    [[ $words != *" times "* ]] || args+=(-times "$times")
+    [[ $words != *" image "* ]] || args+=(-image "$screenshot")
+    rm -f -- "$times" "$screenshot"
     limit=$((gm_seconds + 120))
+    if [[ $words == *" seconds "* ]]; then
+        finishes=1
+    elif [[ $words == *" benchmark "* && $words == *" close "* ]]; then
+        # The engine saves -times and -image as its fixed-length benchmark finishes.
+        finishes=1
+        limit=$((gm_seconds + 300))
+    fi
     pre=$(read_sysctl machdep.piano_gpu_recovery)
     note "GravityMark: ${args[*]+"${args[*]}"} (words found:$words)"
     mark gravity begin
-    run_limited "$limit" "$out/gravitymark.log" "$exe" ${args[@]+"${args[@]}"} || rc=$?
+    (
+        if [[ $exe == */Contents/MacOS/* ]]; then
+            cd -- "$(dirname -- "$exe")" || exit 1
+            exe="./${exe##*/}"
+        fi
+        run_limited "$limit" "$out/gravitymark.log" "$exe" ${args[@]+"${args[@]}"}
+    ) || rc=$?
     mark gravity end
-    # A binary without a seconds flag is cut by the watchdog on purpose after gm_seconds, so 124 is only a hang when it has one.
-    if [[ $rc == 124 && $words != *" seconds "* ]]; then rc=0; fi
+    # Fallback executables without a way to end the run are stopped by the watchdog.
+    if [[ $rc == 124 && $finishes == 0 ]]; then rc=0; fi
     emit_gravity_parse "$out/gravity_parse.py"
-    python3 -I "$out/gravity_parse.py" "$out/gravitymark.log" > "$out/gravity.json" || echo '{}' > "$out/gravity.json"
+    python3 -I "$out/gravity_parse.py" "$out/gravitymark.log" "$times" > "$out/gravity.json" || echo '{}' > "$out/gravity.json"
     if [[ $rc != 0 ]]; then record gravity FAIL "GravityMark exited $rc (see gravitymark.log)"
     else record gravity PASS "fps_samples=$(jget "$out/gravity.json" fps_samples) avg_fps=$(jget "$out/gravity.json" avg_fps) p1_low_fps=$(jget "$out/gravity.json" p1_low_fps) score=$(jget "$out/gravity.json" score) args=${args[*]+"${args[*]}"}"; fi
     gpu_recovery_guard gravity "$pre"
@@ -660,7 +707,17 @@ open(path, "wb").write(png)
 PY
 }
 st_make_stubs() {   # st_make_stubs DIR: stand-ins for Blender, GravityMark and sysctl
-    local d=$1
+    local d=$1 app="$1/GravityMark fixture.app" macos="$1/GravityMark fixture.app/Contents/MacOS"
+    mkdir -p "$macos"
+    cat > "$app/Contents/Info.plist" <<'STUB'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Browser</string>
+<key>CFBundleShortVersionString</key><string>1.89</string>
+</dict></plist>
+STUB
+    printf '#!/bin/bash\nexit 99\n' > "$macos/Browser"
+    touch "$macos/engine-resource"
     cat > "$d/blender" <<'STUB'
 #!/bin/bash
 # stub Blender: honours "-- MODE PNG JSON SAMPLES W H THREADS"
@@ -676,17 +733,30 @@ PY
 dev="CPU x8"; [ "$mode" = gpu ] && dev=${STUB_GPU_NAME:-"Adreno 830 (stub)"}
 printf '{"ok": true, "seconds": 1.5, "msamples_per_s": 2.5, "devices": ["%s"]}\n' "$dev" > "$json"
 STUB
-    cat > "$d/gravitymark" <<'STUB'
+    cat > "$macos/GravityMark" <<'STUB'
 #!/bin/bash
 cat > /dev/null <<'WORDS'
+-api
+-metal
+-temporal
+-info
 -benchmark
 -fps
 -seconds
 -close
--metal
+-times
+-image
 WORDS
-printf '%s\n' "$@" > "$(dirname "$0")/gravity.args"
-for f in 60.1 59.8 61.2 58.0 60.0; do echo "FPS: $f"; done
+[[ $0 == ./GravityMark && -f engine-resource ]] || exit 98
+printf '%s\n' "$@" > gravity.args
+while [[ $# -ge 2 ]]; do
+    case "$1" in
+        -times) printf '      0:     0.016000  0.016000  0\n      1:     0.034000  0.018000  0 extra\n' > "$2" ;;
+        -image) printf 'stub screenshot\n' > "$2" ;;
+    esac
+    shift
+done
+echo "FPS: 90"
 echo "Score: 12345"
 STUB
     cat > "$d/sysctl" <<'STUB'
@@ -698,14 +768,15 @@ case "$2" in
     *) exit 1 ;;
 esac
 STUB
-    chmod +x "$d/blender" "$d/gravitymark" "$d/sysctl"
+    chmod +x "$d/blender" "$macos/GravityMark" "$macos/Browser" "$d/sysctl"
 }
 
 cmd_self_test() {
-    local tmp bin rc=0 line c
+    local tmp bin rc=0 line c times
     set +e   # every check goes through st_check; a failing command must not end the run early
     [[ $(uname -m) == arm64 ]] || die "--self-test needs an arm64 Mac"
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/qbench-selftest.XXXXXX")
+    tmp=$(cd "$tmp" && pwd -P)
     echo "self-test directory: $tmp"
     /bin/bash -n "$0"; st_check "bash -n" $?
     if have shellcheck; then shellcheck -S warning "$0" > "$tmp/shellcheck.txt" 2>&1 && rc=0 || rc=$?; st_check "shellcheck" $rc; [[ $rc == 0 ]] || cat "$tmp/shellcheck.txt"
@@ -735,7 +806,11 @@ PY
     python3 -I -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$tmp/cycles_bench.py"; st_check "Blender script parses" $?
     emit_gravity_parse "$tmp/gp.py"
     printf 'FPS: 60\nfps 30.5\n45 fps\nScore: 999\nframe time 16.6 ms\n' > "$tmp/g.log"
-    [[ $(python3 -I "$tmp/gp.py" "$tmp/g.log") == *'"fps_samples": 3'* ]] && c=0 || c=1; st_check "gravity_parse reads FPS, score, frame time" $c
+    printf 'header\n0: 0.000000 0.000000\n1: 0.016000 unknown\n' > "$tmp/g-empty-times.txt"
+    for times in "$tmp/g-missing-times.txt" "$tmp/g-empty-times.txt"; do
+        python3 -I "$tmp/gp.py" "$tmp/g.log" "$times" | python3 -I -c 'import json, sys; d = json.load(sys.stdin); assert (d["fps_samples"], d["score"], d["p99_frame_ms"]) == (3, 999, 16.6)'
+        st_check "gravity_parse uses stdout with no valid times (${times##*/})" $?
+    done
     # 3. quiesce: stop and continue a real process
     sleep 120 & local victim=$!
     printf '%s\t%s\t0\n' "$victim" "$(ps -o comm= -p "$victim")" > "$tmp/q.pids"
@@ -746,11 +821,17 @@ PY
     kill "$victim" 2>/dev/null || true; wait "$victim" 2>/dev/null || true
     # 4. the whole --run pipeline against stubs (real oryon binary, stub Blender/GravityMark/sysctl)
     st_make_stubs "$tmp"
-    local env_common=(ORYON_BENCH="$bin" BLENDER_BIN="$tmp/blender" GRAVITYMARK_BIN="$tmp/gravitymark" SYSCTL_BIN="$tmp/sysctl")
+    local app="$tmp/GravityMark fixture.app"
+    local env_common=(ORYON_BENCH="$bin" BLENDER_BIN="$tmp/blender" GRAVITYMARK_APP="$app" GRAVITYMARK_BIN= SYSCTL_BIN="$tmp/sysctl")
+    env "${env_common[@]}" BLENDER_BIN="$tmp/absent" /bin/bash "$0" --check > "$tmp/check.log" 2>&1 && \
+        grep -Fq 'GravityMark 1.89 executable: GravityMark' "$tmp/check.log"
+    st_check "--check selects the engine over CFBundleExecutable" $?
+    [[ $(bundle_exe "$app" Missing) == "$app/Contents/MacOS/Browser" ]]
+    st_check "bundle lookup falls back to CFBundleExecutable" $?
     rc=0; env "${env_common[@]}" /bin/bash "$0" --run --quick --no-quiesce --threads 2 --samples 2 --res 64x48 --gravity-seconds 3 \
         --out "$tmp/run-ok" > "$tmp/run-ok.log" 2>&1 || rc=$?
     st_check "stub --run exits 0" "$rc"; [[ $rc == 0 ]] || tail -20 "$tmp/run-ok.log"
-    for f in results.json SUMMARY.txt telemetry.tsv oryon.json blender-cpu.png blender-gpu.png gravitymark.log; do
+    for f in results.json SUMMARY.txt telemetry.tsv oryon.json blender-cpu.png blender-gpu.png gravitymark.log gravitymark-times.txt gravitymark.png; do
         [[ -s $tmp/run-ok/$f ]] && c=0 || c=1; st_check "stub run wrote $f" $c
     done
     python3 -I - "$tmp/run-ok" <<'PY'
@@ -762,10 +843,15 @@ bad = {k: (st.get(k), v) for k, v in want.items() if st.get(k) != v}
 g = d["telemetry"].get("gravity", {})
 assert not bad, bad
 assert g.get("gpu_samples", 0) >= 1 and g["gpu_mhz"]["max"] == 615, g
-assert d["gravity"]["avg_fps"] > 59 and "c0_mhz" in g, d["gravity"]
+gravity = d["gravity"]
+assert "c0_mhz" in g and gravity["fps_samples"] == gravity["frame_time_samples"] == 2, gravity
+assert (gravity["avg_fps"], gravity["p99_frame_ms"], gravity["score"]) == (58.82, 18.0, 12345), gravity
 PY
-    st_check "stub run: statuses, GPU telemetry, GravityMark FPS and DVFS figures" $?
-    grep -qx -- '-benchmark' "$tmp/gravity.args" && grep -qx -- '-seconds' "$tmp/gravity.args"; st_check "GravityMark got -benchmark and -seconds from the binary's words" $?
+    st_check "stub run: statuses, GPU telemetry, GravityMark times and score" $?
+    printf '%s\n' -metal -temporal 1 -fps 1 -info 1 -benchmark 1 -seconds 3 -close 1 \
+        -times "$tmp/run-ok/gravitymark-times.txt" -image "$tmp/run-ok/gravitymark.png" > "$tmp/expected.args"
+    cmp -s "$tmp/expected.args" "$app/Contents/MacOS/gravity.args"
+    st_check "GravityMark launched from Contents/MacOS with Metal, benchmark and artifact flags" $?
     rc=0; env "${env_common[@]}" STUB_GPU_NAME="Apple M5 GPU" /bin/bash "$0" --run --quick --no-quiesce --skip oryon --skip gravity --threads 2 \
         --samples 2 --res 64x48 --out "$tmp/run-fallback" > "$tmp/run-fb.log" 2>&1 || rc=$?
     [[ $rc == 1 ]] && c=0 || c=1; st_check "a Metal fallback away from the Adreno fails the run (exit $rc)" $c
