@@ -693,7 +693,7 @@ probe_cdsp() {
 tablet_main() {
     local action=$1 ram_uuid=$4 upload=${5:-} phases=${6:-}
     spool=$2 stage_sums=$3 evidence="$2/evidence"
-    [[ $(id -u) == 0 && $("$SYSCTL" -n kern.uuid) == "$ram_uuid" ]] || fail 'Expected root on the packaged Step 3.6.12 RAM boot.'
+    [[ $(id -u) == 0 && $("$SYSCTL" -n kern.uuid) == "$ram_uuid" ]] || fail 'Expected root on the packaged Step 3.6.13 RAM boot.'
     valid_spool "$spool" && [[ -d $spool && ! -L $spool ]] || fail 'Invalid tablet spool.'
     case "$action" in
         apply)
@@ -811,6 +811,8 @@ finish() {
         fi
         if ! wait_for 300 "test \"\$(sysctl -n kern.uuid)\" = '$INSTALLED_UUID' &&
             test \"\$(sysctl -n kern.bootsessionuuid)\" != '$pre_boot' &&
+            test \"\$(sysctl -n kern.bootsessionuuid)\" != '$ram_boot' &&
+            test \"\$(sysctl -n kern.piano_bootargs | shasum -a 256 | cut -d ' ' -f 1)\" = '$installed_args_sha' &&
             test \"\$(shasum -a 256 '$STAGE/SHA256SUMS' | cut -d ' ' -f 1)\" = '$INSTALLED_SUMS'"; then
             echo "Installed Step 3.6.12 and its userland were not confirmed. Pad2 reservation retained." >&2
             exit 1
@@ -828,7 +830,7 @@ finish() {
 host_main() {
     local action=${1:-} upload=upload phases=both arg
     local out kit image pins
-    spool='' pre_boot='' boot_started=0 worker_ready=0
+    spool='' pre_boot='' ram_boot='' installed_args_sha='' boot_started=0 worker_ready=0
     case "$action" in
         --check) [[ $# == 1 ]] || return 64 ;;
         --run) ;;
@@ -910,11 +912,13 @@ host_main() {
     trap finish EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM HUP
-    printf 'Step 3.6.12 %s qualification, PID %s, %s\n' "$lane" "$$" "$run" > "$lock/owner"
+    printf 'Step 3.6.13 %s qualification, PID %s, %s\n' "$lane" "$$" "$run" > "$lock/owner"
     pre_boot=$(remote 40 "test \"\$(sysctl -n kern.uuid)\" = '$INSTALLED_UUID' &&
         test \"\$(shasum -a 256 '$STAGE/SHA256SUMS' | cut -d ' ' -f 1)\" = '$INSTALLED_SUMS' &&
         sysctl -n kern.bootsessionuuid") || fail 'Expected the installed Step 3.6.12 and its userland pair before RAM boot.'
     [[ $pre_boot =~ ^[[:xdigit:]-]+$ ]] || fail 'Unexpected boot session UUID.'
+    installed_args_sha=$(remote 30 'sysctl -n kern.piano_bootargs | shasum -a 256 | cut -d " " -f 1')
+    [[ $installed_args_sha =~ ^[0-9a-f]{64}$ ]] || fail 'Could not record installed boot arguments.'
     boot_started=1
     park_pad2
     timeout 180 fastboot -s "$SERIAL" boot "$image" > "$run/fastboot.log" 2>&1
@@ -925,6 +929,8 @@ host_main() {
     wait_for 240 "test \"\$(sysctl -n kern.uuid)\" = '$ram_uuid' &&
         test \"\$(sysctl -n kern.bootsessionuuid)\" != '$pre_boot'"
     wait "$boot_cap_pid" 2>/dev/null || :
+    ram_boot=$(remote 30 'sysctl -n kern.bootsessionuuid')
+    [[ $ram_boot =~ ^[[:xdigit:]-]+$ && $ram_boot != "$pre_boot" ]] || fail 'Could not identify the RAM boot session.'
     desk_login > "$run/desk-login.log" 2>&1
     local allocated
     allocated=$(remote 40 'umask 077; mktemp -d /private/tmp/piano-s36p13.XXXXXXXX') || fail 'Could not allocate the pad2 spool.'

@@ -374,7 +374,7 @@ mode = "0755"
 
 [[unit]]
 name = "vtenc-probe"
-about = "Iris E2 check (docs/drivers/video-encode-e2-analysis.md): vtenc-probe --list | [--codec avc|hevc] [--require-hw] [--format 420v|BGRA]; public VTCompressionSession encode plus decode-back, one VTENC line per result; nothing runs unless invoked"
+about = "Iris E2 check (docs/drivers/video-encode-e2-analysis.md): vtenc-probe --list | [--codec avc|hevc] [--require-hw] [--format 420v|420f|BGRA]; public VTCompressionSession encode plus decode-back, one VTENC line per result; nothing runs unless invoked"
 default_on = true
 
 [[unit.file]]
