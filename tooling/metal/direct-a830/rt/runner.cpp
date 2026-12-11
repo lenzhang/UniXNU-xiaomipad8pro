@@ -37,6 +37,7 @@ struct Path {
 static_assert(sizeof(Ray) == 36 && sizeof(Hit) == 40 && sizeof(Path) == 12);
 
 constexpr Triangle triangle{{Point{0, 0, 0}, Point{1, 0, 0}, Point{0, 1, 0}}, 37};
+constexpr uint32_t transformed_user_id = 0xf1230023u;
 constexpr Transform transformed_instance{{{0, -2, 0, 3}, {1, 0, 0, 1}, {0, 0, 0.5f, 2}}};
 
 template<class T>
@@ -81,7 +82,7 @@ void verify(Engine& engine, const std::filesystem::path& library, bool native)
 {
     const std::array geometry{Geometry{std::span(&triangle, 1)}};
     const std::array instances{Instance{0, identity, 17, 0x1},
-                               Instance{0, transformed_instance, 23, 0x2}};
+                               Instance{0, transformed_instance, transformed_user_id, 0x2}};
     const auto scene = build_scene(engine, geometry, instances);
 
     auto input = engine.allocate(width * sizeof(Ray));
@@ -118,7 +119,7 @@ void verify(Engine& engine, const std::filesystem::path& library, bool native)
         require(match(first, 1, 0.25f, 0.5f, triangle.primitive_id) &&
                 first.instance == 0 && first.user == 17, "identity TLAS instance mismatch");
         require(match(second, 1, 0.25f, 0.375f, triangle.primitive_id) &&
-                second.instance == 1 && second.user == 23 &&
+                second.instance == 1 && second.user == transformed_user_id &&
                 close(second.object_origin[0], 0.25f) && close(second.object_origin[1], 0.375f) &&
                 close(second.object_origin[2], 2), "transformed TLAS instance mismatch");
         require(read<Hit>(output, 2).type == 0 && read<Hit>(output, 3).type == 0,

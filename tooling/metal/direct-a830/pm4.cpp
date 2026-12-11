@@ -281,6 +281,7 @@ RootTable pack_roots(const Dispatch& d)
         const unsigned kind = d.shader.blas_slots & bit ? PIANO_RT_BLAS :
                               d.shader.tlas_slots & bit ? PIANO_RT_TLAS : 0;
         table.entries[PIANO_ROOT_FIRST_SLOT + i] = {range.address, range.address, range.bytes, kind};
+        // Keep BVH storage outside Metal's writable buffer-address lookup.
         if (!kind)
             resident[count++] = range;
     }

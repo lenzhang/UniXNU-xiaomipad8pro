@@ -370,8 +370,8 @@ Scene build_scene(Engine& engine, std::span<const Geometry> geometry,
     std::vector<tu_instance_descriptor> descriptors(instances.size());
     for (size_t i = 0; i < instances.size(); ++i) {
         const auto& instance = instances[i];
-        if (instance.blas >= blases.size() || instance.user_id > 0xffffffu)
-            throw std::invalid_argument("invalid A830 instance reference or user ID");
+        if (instance.blas >= blases.size())
+            throw std::invalid_argument("invalid A830 instance BLAS index");
         auto& desc = descriptors[i];
         const auto wto = inverse(instance.object_to_world);
         std::memcpy(desc.wto_matrix.values, wto.data(), sizeof(desc.wto_matrix));

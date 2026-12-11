@@ -66,7 +66,8 @@ void layout_test()
     Transform moved = identity;
     moved[0][3] = 2;
     const std::array geometry{Geometry{std::span(&unit, 1)}, Geometry{{}, std::span(&box, 1)}};
-    const std::array instances{Instance{0, identity, 3, 3}, Instance{1, moved, 9, 0x80}};
+    constexpr uint32_t user_id = 0xf1230009;
+    const std::array instances{Instance{0, identity, 3, 3}, Instance{1, moved, user_id, 0x80}};
     auto scene = build_scene(engine, geometry, instances);
     const auto& blas = scene.blas[0];
     const auto& aabb = scene.blas[1];
@@ -108,7 +109,7 @@ void layout_test()
     REQUIRE(header.instance_count == 2);
     const auto second = read_record<tu_instance_descriptor>(top, 256);
     REQUIRE(second.bvh_ptr == aabb->gpu_resource_id() + 192 && second.bvh_offset == 192 &&
-            second.custom_instance_index == 9 && second.sbt_offset_and_flags == 0);
+            second.custom_instance_index == user_id && second.sbt_offset_and_flags == 0);
     REQUIRE(second.otw_matrix.values[0][3] == 2.0f && second.wto_matrix.values[0][3] == -2.0f);
     REQUIRE(read_record<uint32_t>(top, 444) == UINT32_MAX);
     REQUIRE(read_record<uint32_t>(top, 440) == 0 && read_record<uint32_t>(top, 436) == 0);
@@ -162,6 +163,17 @@ void layout_test()
     const auto large_root = read_record<tu_internal_node>(
         tree, large_header.bvh_ptr - large_scene.blas[0]->gpu_resource_id());
     REQUIRE(large_root.child_count == 8 && large_root.bases[0] == 0xc221);
+
+    // Both triangles have zero-volume boxes separated by one subnormal float.
+    const float tiny = std::bit_cast<float>(1u);
+    const std::array degenerate{
+        Triangle{{Point{}, Point{}, Point{}}},
+        Triangle{{Point{tiny, 0, 0}, Point{tiny, 0, 0}, Point{tiny, 0, 0}}},
+    };
+    const std::array tiny_geometry{Geometry{degenerate}};
+    auto tiny_scene = build_scene(engine, tiny_geometry);
+    REQUIRE(validate_bvh(tiny_scene.blas[0]->snapshot(), tiny_scene.blas[0]->gpu_resource_id(),
+                         PIANO_RT_BLAS, resolve));
 
     auto empty = build_scene(engine, {});
     REQUIRE(validate_bvh(empty.tlas->snapshot(), empty.tlas->gpu_resource_id(), PIANO_RT_TLAS, resolve));
