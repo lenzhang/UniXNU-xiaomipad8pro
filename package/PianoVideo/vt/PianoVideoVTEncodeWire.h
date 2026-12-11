@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
 #pragma once
+#include "../VideoDirectAttributes.h"
 #include "../VideoEncodeHEVC.h"
 #include "PianoVideoVTContract.h"
 
@@ -12,7 +13,7 @@ constexpr char HevcHostID[] = "com.unixnu.pianovideo.encoder.hevc";
 constexpr int Unsupported = -12900, ReadOnly = -12901, Parameter = -12902, InvalidSession = -12903,
               Allocation = -12904, Malfunction = -12912, Busy = -12915;
 constexpr uint32_t Version = 6, MessageLimit = 0x4000, Continuation = 0x10;
-constexpr uint32_t PixelAttributesMessageLimit = 256;
+constexpr uint32_t PixelAttributesMessageLimit = 384;
 
 // The live machdep.piano_video_enc_10bit gate exposes explicit HEVC Main10 with P010 input.
 // Defined by PianoVideo.cpp in the kernel and by the host tests.
@@ -648,7 +649,7 @@ inline int admitDimensions(uint32_t codec, uint32_t w, uint32_t h, bool wide, en
   return 0;
 }
 
-inline int attributes(Plist &p, uint32_t width, uint32_t height, bool tenBit = false)
+inline int attributes(Plist &p, uint32_t width, uint32_t height, bool tenBit = false, bool direct = true)
 {
   int formats;
   if (tenBit) formats = p.integer(kX420);
@@ -657,9 +658,17 @@ inline int attributes(Plist &p, uint32_t width, uint32_t height, bool tenBit = f
     const int supported[] = {p.integer(k420v), p.integer(k420f), p.integer(kBgra)};
     formats = p.array(supported, sizeof supported / sizeof *supported);
   }
-  const int keys[] = {p.string("PixelFormatType"), p.string("Width"), p.string("Height"), p.string("IOSurfaceProperties")};
-  const int values[] = {formats, p.integer(width), p.integer(height), p.dict(nullptr, nullptr, 0)};
-  return p.dict(keys, values, 4);
+  int keys[7] = {p.string("PixelFormatType"), p.string("Width"), p.string("Height"), p.string("IOSurfaceProperties")};
+  int values[7] = {formats, p.integer(width), p.integer(height), p.dict(nullptr, nullptr, 0)};
+  if (!direct) return p.dict(keys, values, 4);
+  const auto alignment = session::directAttributes(height, tenBit ? 10 : 8);
+  keys[4] = p.string("BytesPerRowAlignment");
+  keys[5] = p.string("PlaneAlignment");
+  keys[6] = p.string("ExtendedPixelsBottom");
+  values[4] = p.integer(alignment.bytesPerRowAlignment);
+  values[5] = p.integer(alignment.planeAlignment);
+  values[6] = p.integer(alignment.extendedPixelsBottom);
+  return p.dict(keys, values, 7);
 }
 
 class Atoms {

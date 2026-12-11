@@ -21,7 +21,7 @@ namespace contract=pianovideo::vtcontract;
 static void encoderPixelBufferPool()
 {
   vtwire::Plist plist;
-  uint8_t bytes[256];
+  uint8_t bytes[pianovideo::vtencode::PixelAttributesMessageLimit];
   const int root = pianovideo::vtencode::attributes(plist, 320, 240);
   const auto size = plist.write(root, bytes, sizeof bytes);
   assert(size && size + HeaderBytes + 16 <= pianovideo::vtencode::PixelAttributesMessageLimit);

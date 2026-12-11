@@ -454,6 +454,7 @@ int piano_video_native_drain_status(uint32_t,uint64_t *){std::abort();}
 
 bool piano_video_native_encoder_enabled(){return enc::vtBootEnabled(iris.args);}
 bool piano_video_native_encoder_hevc_enabled(){return enc::hevcBootEnabled(iris.args);}
+bool piano_video_native_encoder_direct_enabled(){return true;}
 int piano_video_native_encoder_reserve(uint32_t codec, uint32_t *sid) {
   assert(piano_video_native_encoder_enabled());
   assert(codec == enc::CodecEncodeAvc || (codec == enc::CodecEncodeHevc && piano_video_native_encoder_hevc_enabled()));
@@ -708,6 +709,9 @@ struct Harness {
     }
     assert(p.integer(p.key(p.top, "Width").value()) == width);
     assert(p.integer(p.key(p.top, "Height").value()) == height);
+    assert(p.integer(p.key(p.top, "BytesPerRowAlignment").value()) == (tenBit ? 256 : 128));
+    assert(p.integer(p.key(p.top, "PlaneAlignment").value()) == 4096);
+    assert(p.integer(p.key(p.top, "ExtendedPixelsBottom").value()) == ((height + 31) & ~31u) - height);
   }
   Bytes frame(Time pts = Pts, const Uuid &uuid = SessionID, int64_t token = Token, unsigned atoms = 0) {
     auto b = request(cc("efrm"), uuid);

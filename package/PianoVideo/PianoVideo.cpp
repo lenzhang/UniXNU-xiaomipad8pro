@@ -134,7 +134,7 @@ static uint64_t videoDramTop() { return pianoram::gate().top; }
 
 // E1 (piano-video-enc=1): one bounded native H.264 encode self-test at level 6 (VideoEncodeSession.h). Inert without the arg.
 struct EncArgs {
-  bool enabled, vt, hevc;
+  bool enabled, vt, hevc, direct;
   uint32_t delay, res, frames, kbps;
 };
 EncArgs gEnc;
@@ -197,6 +197,7 @@ void readArgs()
   if (!gEnc.enabled) return;
   gEnc.vt = bootArg("piano-video-vt-enc", 0) == 1 && enc::vtBootEnabled(PE_boot_args());
   gEnc.hevc = gEnc.vt && bootArg("piano-video-enc-hevc", 0) == 1 && enc::hevcBootEnabled(PE_boot_args());
+  gEnc.direct = bootArg("piano-video-enc-direct", 1) == 1;
   gEnc.delay = clampArg("piano-video-enc-delay", 120, 3600);
   gEnc.res = clampArg("piano-video-enc-res", 0, 3);   // 0 640x480, 1 1280x720, 2 1920x1080, 3 320x240
   gEnc.frames = clampArg("piano-video-enc-frames", 10, enc::kMaxFrames);
@@ -2005,6 +2006,11 @@ extern "C" bool piano_video_native_encoder_enabled(void)
 extern "C" bool piano_video_native_encoder_hevc_enabled(void)
 {
   return gEnc.hevc && piano_video_native_encoder_enabled();
+}
+
+extern "C" bool piano_video_native_encoder_direct_enabled(void)
+{
+  return gEnc.direct;
 }
 
 extern "C" int piano_video_native_encoder_reserve(uint32_t codec, uint32_t *sid)

@@ -675,7 +675,7 @@ bool pixelAttributes(EncoderSession &s, bool tenBit)
   uint8_t bytes[PixelAttributesMessageLimit];
   Writer w(bytes, sizeof bytes);
   w.header(cc("Epba"), 0, s.uuid, 0);
-  w.plist(cc(",pba"), *p, attributes(*p, s.width, s.height, tenBit));
+  w.plist(cc(",pba"), *p, attributes(*p, s.width, s.height, tenBit, piano_video_native_encoder_direct_enabled()));
   const bool sent = s.send(w, bytes);
   delete p;
   return sent;

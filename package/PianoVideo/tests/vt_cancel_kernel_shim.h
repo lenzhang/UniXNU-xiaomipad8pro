@@ -240,6 +240,7 @@ inline std::atomic<unsigned> nativeSessionLimit{1};
 inline unsigned piano_video_native_session_limit(){return nativeSessionLimit.load();}
 inline bool piano_video_native_encoder_enabled(){return false;}
 inline bool piano_video_native_encoder_hevc_enabled(){return false;}
+inline bool piano_video_native_encoder_direct_enabled(){return false;}
 // The VT host's encoder reservation: a case that exercises it installs the lease model; any other case never gets here.
 inline std::function<int(uint32_t,uint32_t *)> encoderReserveModel;
 inline int piano_video_native_encoder_reserve(uint32_t codec,uint32_t *sid){if(!encoderReserveModel)std::abort();return encoderReserveModel(codec,sid);}

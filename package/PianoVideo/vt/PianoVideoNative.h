@@ -84,6 +84,7 @@ int piano_video_native_drain_status(uint32_t session, uint64_t *noOutputToken);
 int piano_video_native_close(uint32_t session, bool *dmaStopped = nullptr);
 bool piano_video_native_encoder_enabled(void);
 bool piano_video_native_encoder_hevc_enabled(void);
+bool piano_video_native_encoder_direct_enabled(void);
 // Reserve and prepare can return AdmissionCapacity without attempting OPEN. Close a reserved sid after any prepare failure.
 // Worker-only after reserve. Submit/take use 1 for backpressure/no output.
 // Drain status uses 1 for ACK+LAST+RAW returns, 0 for pending.
