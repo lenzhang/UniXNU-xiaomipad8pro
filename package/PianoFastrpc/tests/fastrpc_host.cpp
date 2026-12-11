@@ -1770,6 +1770,72 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
         CHECK_EQ(c.unknown, 0);
         pf_serve_close(&c);
     }
+
+    // ---- the close the Step 3.6.20 RAM boot stalled on (ANA-fn-fastrpc-e0201): the forward close reaches
+    // the shell's domain teardown, which opens "apps_std" again on a NEW reverse session (0x38b) and then
+    // closes the mapped FD. Each answer is the call's own bytes, ready on the spot: nothing about the
+    // method-35 reply waits on a forward request, and a repeated reverse open answers the same handle and
+    // the same bytes. ----
+    initPool();
+    pf_serve_init(&c, &state.fs, "/npu");
+    // The NEXT2 the kernel would send next: its out blob is the served call's reply, byte for byte.
+    const auto next2Reply = [&](PfWireArg *args) {
+        pf_next2_prepare(arena, pf_dsp_addr(PF_BANK, state.pool.base), c.rctx, c.result,
+                         view.shadow + PF_SERVE_IN_CAPACITY, c.out_length, args);
+        return std::vector<uint8_t>(arena + PF_SERVE_OUT_BLOB, arena + PF_SERVE_OUT_BLOB + c.out_length);
+    };
+    const auto moduleOpen = [&](const char *text) {
+        uint8_t req[8];
+        pf_put32(req, (uint32_t)strlen(text) + 1);
+        pf_put32(req + 4, PF_SERVE_ERROR_BYTES);
+        reverse(pf_sc(0, 2, 2), {{req, 8}, string(text)}, {8, PF_SERVE_ERROR_BYTES}, PF_OK, 0, PF_LOCAL_REMOTECTL);
+        CHECK_EQ(pf_get32(call.out[0].p), PF_LOCAL_STD);
+        // The reply's layout: the two length words, each buffer aligned to 8, the handle whole, the error text.
+        CHECK_EQ(c.out_length, 4u + 4 + 8 + 4 + 4 + PF_SERVE_ERROR_BYTES);
+        PfWireArg args[4];
+        return next2Reply(args);
+    };
+    const std::vector<uint8_t> firstOpen = moduleOpen("apps_std");
+    openEnv(name, string(";"), read);
+    checkReply(0, residentBytes, gVnode);
+
+    // The teardown's second reverse open, on the new session: the same handle, the same bytes.
+    c.rctx = 0x38b;
+    const std::vector<uint8_t> secondOpen = moduleOpen("apps_std");
+    CHECK(secondOpen == firstOpen);
+    CHECK_EQ(secondOpen.size(), firstOpen.size());
+    CHECK_EQ(pf_get32(secondOpen.data() + 8), PF_LOCAL_STD);      // the handle word
+    CHECK(std::all_of(secondOpen.begin() + 12, secondOpen.begin() + 16, [](uint8_t byte) {return byte == 0;}));
+    CHECK(std::all_of(secondOpen.begin() + 24, secondOpen.end(), [](uint8_t byte) {return byte == 0;}));
+    CHECK_EQ(pf_get32(secondOpen.data()), 8u);                    // the out-length words, then zeros
+    CHECK_EQ(pf_get32(secondOpen.data() + 16), PF_SERVE_ERROR_BYTES);
+    const uint32_t callsBefore = c.calls;
+
+    // The file's fclose_fd: answered PF_OK with no out bytes, its span reclaimed by the unmap itself, and
+    // the NEXT2 that carries the reply is ready at once (the kernel sends its INIT_MEM_UNMAP notice only
+    // after this NEXT2 has been answered, so the reply can never be gated behind that round trip).
+    c.rctx = 0x38b;
+    const unsigned teardownUnmaps = state.unmapCalls;
+    close(PF_SERVE_MAP_FD_BASE);
+    CHECK_EQ(c.result, PF_OK);
+    CHECK_EQ(c.out_length, 0);
+    CHECK(!c.map[0].used);
+    CHECK_EQ(state.unmapCalls, teardownUnmaps + 1);
+    CHECK_EQ(state.pool.used_bytes, residentBytes);
+    CHECK_EQ(state.pool.allocs, state.pool.frees + 1);
+    PfWireArg closeArgs[4];
+    const std::vector<uint8_t> reply = next2Reply(closeArgs);
+    CHECK(reply.empty());
+    CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN), 0x38b);
+    CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN + 4), PF_OK);
+    CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN + 8), 0);
+    CHECK_EQ(closeArgs[1].length, 0);
+    CHECK(c.calls > callsBefore);          // the teardown's calls were served, past the capture's four
+    CHECK_EQ(c.unknown, 0);
+    CHECK_EQ(c.file_maps, 1);
+    pf_serve_close(&c);
+    CHECK_EQ(state.pool.used_bytes, residentBytes);
+    CHECK_EQ(gVnode.opens, gVnode.closes);
 }
 
 static void late_inline_reply(void)

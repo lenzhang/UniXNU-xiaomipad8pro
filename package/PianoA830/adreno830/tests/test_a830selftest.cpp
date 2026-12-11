@@ -5,7 +5,8 @@
  * each probe page (coherent reads snoop the cache, coherent writes update it, a non-coherent table walk faults). Covered: the
  * default sequence (CP_MEM_WRITE + IRQ fence, V4, V9a; V9b/V9c not run), the cohtest sequence, every failure reason of S8
  * (19 wiring, 5 timeout, 6 readback, 18 hang), the M10 recovery of a V9b/V9c hang, the S8 page words and coh_limit, the VM
- * policy, and the probe streams word by word. */
+ * policy, the probe streams word by word, and the verdict row the record publishes before S9 clears aux
+ * (the overlay's COH line, never the all-dash pre-record snapshot). */
 #include "A830FakeGpu.h"
 #include "A830HostSched.h"
 #include "A830SelfTest.h"
@@ -13,9 +14,23 @@
 #include "Adreno830Status.h"
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
+#include <string>
 #include <thread>
+#include <vector>
+
+/* Every row the status block hands to BootProgress (pagani-gpu-status 2): the S8 verdict row reaches the
+ * console and oslog only through this hook, so the test takes it here. A strong definition, so the status
+ * block calls this instead of the weak empty default in Adreno830Status.cpp. */
+static std::vector<std::vector<std::string>> overlay;
+extern "C" void boot_progress_gpu_rows(const char (*rows)[Adreno830StatusRowBytes],unsigned count)
+{
+    std::vector<std::string> copy;
+    for(unsigned i=0;i<count;++i)copy.emplace_back(rows[i]);
+    overlay.push_back(copy);
+}
 
 namespace {
 unsigned checks;
@@ -273,9 +288,43 @@ void finish(World *w)
     CHECK(w->cp.unknown==0);
 }
 
+/* The S8 fence page as the boot renders it (pagani-gpu-status 2): stage, Busy state, so the record's
+ * publish lays out the four rows including the COH verdict line. The overlay starts empty here. */
+void showFencePage()
+{
+    adreno830_status_mode(2);
+    adreno830_status.stage=A830SFence;
+    adreno830_status.state=A830Busy;
+    overlay.clear();
+}
+
+/* The COH line for the verdicts of a report, spelled the way the status block's coherence() maps them. */
+std::string cohRow(const A830CoherenceResult &c)
+{
+    const auto mark=[](uint8_t v) {return v==A830CohPass?'p':v==A830CohFail?'f':'-';};
+    return std::string("COH V4 ")+mark(c.v4)+" V9a "+mark(c.v9a)+" V9b "+mark(c.v9b)+" V9c "+mark(c.v9c);
+}
+
+/* The verdict row the record published (never the all-dash pre-record snapshot): the overlay's COH line,
+ * the block's own row, and the IRQ line carrying the recorded readback; published exactly once. */
+void expectVerdictRow(const A830SelfTestReport &r,const char *coh)
+{
+    CHECK(overlay.size()==1);
+    EXPECT(overlay[0].size()==4);
+    EXPECT(overlay[0][0].rfind("GPU S8",0)==0);
+    EXPECT(overlay[0][2]==coh);
+    EXPECT(std::string(adreno830_status.rows[2])==coh);   /* what the registry property carries */
+    char rb[8];
+    std::snprintf(rb,sizeof rb,"%04X",unsigned(adreno830_status.aux[0]&0xffff));
+    EXPECT(overlay[0][1]==std::string("IRQ 332 rb ")+rb+" n"+std::to_string(r.irq_count)+" wake "+
+           std::to_string(r.wake_us)+"us off 00000000");
+    adreno830_status_mode(1);
+}
+
 void defaultSequence()
 {
     World *w=world();
+    showFencePage();
     A830SelfTest test(env(w));
     A830SelfTestReport r{};A830SelfTestFailure f{};
     EXPECT(test.run(A830_IRQ_GPU,&r,&f)==kIOReturnSuccess);
@@ -291,6 +340,8 @@ void defaultSequence()
     EXPECT((s.aux[0]&0xFFFF)==A830IrqReadbackLevel && (s.aux[0]>>32)==r.wake_us && s.aux[1]==r.irq_count);
     EXPECT(s.aux[2]==(A830CohPass|A830CohPass<<2) && s.aux[3]==0x1289ABCDEFull && s.aux[4]==0x123456789ull);
     EXPECT(s.aux[5]==(A830SelfTestScratchValue|uint64_t(1)<<32) && s.coh_limit==1);
+    /* the record published the verdict row before any stage switch could clear aux (ANA §2.2) */
+    expectVerdictRow(r,"COH V4 p V9a p V9b - V9c -");
     EXPECT(w->policies==1 && w->policy.level==1 && w->policy.tables_cacheable);
     EXPECT(std::memcmp(&a830_selftest_last,&r,sizeof r)==0);
     /* the first stream is exactly the CP_MEM_WRITE (the ring adds its own fence) */
@@ -309,23 +360,28 @@ void defaultSequence()
 void cohtestSequence()
 {
     World *w=world();
+    showFencePage();
     A830SelfTest test(env(w,true,true,false,1,true));
     A830SelfTestReport r{};A830SelfTestFailure f{};
     EXPECT(test.run(A830_IRQ_GPU,&r,&f)==kIOReturnSuccess);
     EXPECT(r.coherence.v9b==A830CohPass && r.coherence.v9c==A830CohPass && r.coherence.limit==A830CoherenceFull);
     EXPECT(r.coherence.level==1);   /* pagani-gpu-coherent=1 given: lowered */
     EXPECT(adreno830_status.aux[2]==0x55 && adreno830_status.coh_limit==2 && w->cp.blits==1);
+    expectVerdictRow(r,"COH V4 p V9a p V9b p V9c p");
     EXPECT(w->policy.limit==2 && w->policy.level==1);
     finish(w);
     World *full=world();
+    showFencePage();
     A830SelfTest test2(env(full,true));
     EXPECT(test2.run(A830_IRQ_GPU,&r,&f)==kIOReturnSuccess && r.coherence.level==A830CoherenceFull);
+    expectVerdictRow(r,"COH V4 p V9a p V9b p V9c p");
     finish(full);
 }
 
 void notCoherent()
 {
     World *w=world();
+    showFencePage();
     w->coherent_reads=false;w->coherent_walk=false;w->coherent_writes=false;
     A830SelfTest test(env(w,true));
     A830SelfTestReport r{};A830SelfTestFailure f{};
@@ -337,13 +393,16 @@ void notCoherent()
     EXPECT(r.coherence.v9c==A830CohPass);   /* the fill landed (seen after an invalidate) and the clean completed */
     EXPECT(r.coherence.limit==0 && r.coherence.level==0 && !r.coherence.tables_cacheable && adreno830_status.coh_limit==0);
     EXPECT(adreno830_status.aux[2]==(A830CohFail|A830CohFail<<2|A830CohFail<<4|A830CohPass<<6));
+    expectVerdictRow(r,"COH V4 f V9a f V9b f V9c p");
     finish(w);
     /* coherent reads only: level 1, V9b fails */
     World *ro=world();
+    showFencePage();
     ro->coherent_writes=false;
     A830SelfTest test2(env(ro,true));
     EXPECT(test2.run(A830_IRQ_GPU,&r,&f)==kIOReturnSuccess);
     EXPECT(r.coherence.v9a==A830CohPass && r.coherence.v9b==A830CohFail && r.coherence.limit==1);
+    expectVerdictRow(r,cohRow(r.coherence).c_str());
     finish(ro);
 }
 
@@ -392,8 +451,9 @@ void fenceAndReadbackFailures()
 
 void cohtestHang()
 {
-    /* M6: a V9c hang stops S8 with reason 18; the ceiling is 1 (V9a passed); nothing is published */
+    /* M6: a V9c hang stops S8 with reason 18; the ceiling is 1 (V9a passed); no VM policy published */
     World *w=world();
+    showFencePage();
     w->hang_coherent_blit=true;
     A830SelfTest test(env(w,true));
     A830SelfTestReport r{};A830SelfTestFailure f{};
@@ -401,22 +461,27 @@ void cohtestHang()
     EXPECT(f.step==A830S8StepV9c && f.reason==A830ReasonHang);
     EXPECT(r.coherence.v9b==A830CohPass && r.coherence.v9c==A830CohFail && r.coherence.timed_out && r.coherence.limit==1);
     EXPECT(adreno830_status.coh_limit==1 && w->policies==0 && !r.recovered);
+    expectVerdictRow(r,"COH V4 p V9a p V9b p V9c f");
     EXPECT(w->fence.watchdogStats().armed>=1 && a830HostCallsIdle(1000));   /* the watchdog was stopped: no late loss */
     finish(w);
     /* M10: recovered, S8 continues with coherence <= 1 */
     World *m10=world();
+    showFencePage();
     m10->hang_coherent_blit=true;
     A830SelfTest test2(env(m10,true,true,true));
     EXPECT(test2.run(A830_IRQ_GPU,&r,&f)==kIOReturnSuccess);
     EXPECT(r.recovered && m10->recoveries==1 && r.coherence.v9c==A830CohFail && r.coherence.limit==1 && m10->policy.level==1);
+    expectVerdictRow(r,cohRow(r.coherence).c_str());
     finish(m10);
     /* a V9b hang ends the series: V9c is not run */
     World *v9b=world();
+    showFencePage();
     v9b->hang_coherent_write=true;
     A830SelfTest test3(env(v9b,true,true,true));
     EXPECT(test3.run(A830_IRQ_GPU,&r,&f)==kIOReturnSuccess);
     EXPECT(r.recovered && r.coherence.v9b==A830CohFail && r.coherence.v9c==A830CohNotRun && r.coherence.limit==1);
     EXPECT(v9b->cp.blits==0);
+    expectVerdictRow(r,"COH V4 p V9a p V9b f V9c -");
     finish(v9b);
 }
 
@@ -507,6 +572,7 @@ int main()
     a830HostCallsIdle(2000);
     a830HostShutdown();
     std::printf("PASS: A830SelfTest %u checks: S8 default (CP_MEM_WRITE + IRQ fence, V4, V9a) and cohtest (V9b, V9c) sequences, "
-                "reasons 19/5/6/18, M10 recovery of a probe hang, S8 page and coh_limit, VM policy, probe streams\n",checks);
+                "reasons 19/5/6/18, M10 recovery of a probe hang, S8 page and coh_limit, the record's published COH verdict row, "
+                "VM policy, probe streams\n",checks);
     return 0;
 }

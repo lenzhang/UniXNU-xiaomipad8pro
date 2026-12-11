@@ -2343,7 +2343,7 @@ IOReturn selfTestPolled(Adreno830Device *d,A830SelfTest &test,const A830SelfTest
     test.timestamps(&report.cp_counter,&report.ao_counter);
     if(r==kIOReturnSuccess)r=test.coherence(env.cohtest,&report.coherence,failure,&report.recovered);
     else {report.coherence.limit=A830CoherenceOff;report.coherence.level=A830CoherenceOff;}
-    A830SelfTest::record(report);
+    A830SelfTest::record(report);   /* publishes the verdict row before the S8->S9 page switch clears aux */
     a830_selftest_last=report;
     return r;
 }

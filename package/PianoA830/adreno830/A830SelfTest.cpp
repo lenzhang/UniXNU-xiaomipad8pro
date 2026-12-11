@@ -383,6 +383,11 @@ void A830SelfTest::record(const A830SelfTestReport &report)
     s.aux[4]=report.ao_counter;
     s.aux[5]=report.scratch|uint64_t(report.fence)<<32;
     s.coh_limit=c.limit;
+    /* Publish the verdict row here (ANA-fn-fastrpc-e0201 §2.2): the S8->S9 page switch zeroes aux, so a store-only
+     * record leaves the console and oslog with only the all-dash snapshot published at the S7->S8 switch. One
+     * publish inside record covers both callers (run's own and the polled S8 of selfTestPolled) exactly where the
+     * verdicts land in aux[2], before any stage switch can clear them. */
+    adreno830_status_publish();
 }
 
 IOReturn A830SelfTest::run(uint32_t gpu_intid,A830SelfTestReport *report,A830SelfTestFailure *failure)

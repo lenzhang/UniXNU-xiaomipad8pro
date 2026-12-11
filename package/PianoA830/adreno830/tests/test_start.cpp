@@ -1046,6 +1046,7 @@ IOReturn A830SelfTest::run(uint32_t gpu_intid,A830SelfTestReport *report,A830Sel
     uint16_t step=0,reason=0;
     if(IOReturn r=hit(env_.cohtest?"A830SelfTest::run(cohtest)":"A830SelfTest::run",&step,&reason)) {
         *failure={step,reason,0x302000,0,0x08750830};
+        record(*report);a830_selftest_last=*report;   /* the real run() records whatever the outcome */
         return r;
     }
     /* What run() does with a VM: one probe page through the orchestrator's VM hooks, then the policy. */
@@ -1055,6 +1056,7 @@ IOReturn A830SelfTest::run(uint32_t gpu_intid,A830SelfTestReport *report,A830Sel
     CHECK(env_.vm.unmap(env_.vm.cookie,&page)==kIOReturnSuccess);
     env_.vm.release(env_.vm.cookie,&page);
     env_.vm.policy(env_.vm.cookie,&report->coherence);
+    record(*report);a830_selftest_last=*report;
     return kIOReturnSuccess;
 }
 /* The pieces the annibale profile's S8 calls instead of run(): 332 is attached only with pagani-gpu-irq=1. */
@@ -1090,8 +1092,18 @@ void A830SelfTest::timestamps(uint64_t *cp,uint64_t *ao) {hit("A830SelfTest::tim
 void A830SelfTest::record(const A830SelfTestReport &report)
 {
     hit("A830SelfTest::record");
-    adreno830_status.aux[5]=report.scratch|uint64_t(report.fence)<<32;
-    adreno830_status.coh_limit=report.coherence.limit;
+    Adreno830Status &s=adreno830_status;
+    s.aux[0]=report.readback|uint64_t(report.wake_us)<<32;
+    s.aux[1]=report.irq_count;
+    s.aux[2]=uint64_t(report.coherence.v4&3)|uint64_t(report.coherence.v9a&3)<<2|uint64_t(report.coherence.v9b&3)<<4|
+              uint64_t(report.coherence.v9c&3)<<6;
+    s.aux[3]=report.cp_counter;
+    s.aux[4]=report.ao_counter;
+    s.aux[5]=report.scratch|uint64_t(report.fence)<<32;
+    s.coh_limit=report.coherence.limit;
+    /* The real record publishes the verdict page (before S9's switch clears aux); the double mirrors it so the
+     * overlay sees the S8 row exactly where production puts it. */
+    adreno830_status_publish();
 }
 IOReturn NativeAdrenoTimer::attach(const NativeAdrenoTimeIo *io,uint32_t source)
 {

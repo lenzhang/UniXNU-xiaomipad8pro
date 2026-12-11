@@ -75,7 +75,9 @@ typedef struct {
     int (*memmap)(void *ctx, uint64_t len, uint64_t *pa, uint64_t *dsp_vaddr);
     /* Return PF_OK on success, PF_EUNSUPPORTED for local resource limits before a management RPC,
      * or PF_EFAILED for I/O or channel failures. The file handle is valid only during filemap.
-     * fileunmap owns DMA reclamation or quarantine after a successful map. */
+     * fileunmap owns the DMA span after a successful map: the kernel's reclaims it and answers PF_OK
+     * with no forward round trip, parking its INIT_MEM_UNMAP notification for the next NEXT2 pull, so
+     * the shell's dlclose is never gated on an ack its teardown thread cannot make. */
     int (*filemap)(void *ctx, int32_t fd, void *fh, uint64_t size, uint64_t *pool_off,
                    uint64_t *aligned_bytes, uint64_t *dsp_vaddr);
     int (*fileunmap)(void *ctx, int32_t fd, uint64_t pool_off, uint64_t aligned_bytes, uint64_t dsp_vaddr);

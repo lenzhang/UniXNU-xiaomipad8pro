@@ -145,7 +145,8 @@ public:
     static uint8_t limitOf(const A830CoherenceResult &result);
     static uint8_t levelOf(const A830CoherenceResult &result,uint32_t coherent,bool coherent_given);
     /* S8 page (Adreno830Status.h): aux[0] readback | wake us << 32, aux[1] 332 count, aux[2] V4/V9a/V9b/V9c (2 bits each),
-     * aux[3] CP counter, aux[4] AO counter, aux[5] scratch | fence << 32; coh_limit. Store only. */
+     * aux[3] CP counter, aux[4] AO counter, aux[5] scratch | fence << 32; coh_limit. Store, then publish the page once:
+     * the verdict row must reach the overlay before the S8->S9 stage switch clears aux (ANA-fn-fastrpc-e0201 §2.2). */
     static void record(const A830SelfTestReport &report);
     /* The words of each probe stream (exposed for the host tests). */
     static size_t memWriteWords(uint64_t iova,uint32_t value,uint32_t *out,size_t capacity);
