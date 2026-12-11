@@ -88,7 +88,7 @@ if [ ! -f "$build/build.ninja" ]; then
     -Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled -Dexpat=disabled \
     -Dzstd=disabled -Dspirv-tools=disabled -Dbuildtype=release
 fi
-ninja -C "$build" -j"${JOBS:-$(sysctl -n hw.ncpu)}" src/piano-direct-a830/piano-direct-metal-compute
+ninja -C "$build" -j"${JOBS:-$(sysctl -n hw.ncpu)}" piano-direct-a830
 if [ "${1:-}" = --test ]; then
   meson test -C "$build" --suite piano-direct-a830 --print-errorlogs
 fi

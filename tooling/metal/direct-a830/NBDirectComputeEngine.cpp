@@ -1,0 +1,127 @@
+/* SPDX-License-Identifier: MIT */
+#include "NBDirectComputeEngine.hpp"
+
+#include "compiler.h"
+
+#include <sys/sysctl.h>
+
+#include <cstdlib>
+#include <cstring>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+
+namespace piano::a830 {
+namespace {
+constexpr char knob[] = "PIANO_METAL_DIRECT_COMPUTE";
+
+std::string boot_arguments()
+{
+    size_t bytes = 0;
+    if (sysctlbyname("kern.bootargs", nullptr, &bytes, nullptr, 0) != 0 || !bytes)
+        return {};
+    std::string args(bytes, '\0');
+    if (sysctlbyname("kern.bootargs", args.data(), &bytes, nullptr, 0) != 0)
+        return {};
+    args.resize(strnlen(args.data(), bytes));
+    return args;
+}
+} // namespace
+
+bool NBDirectComputeEngine::enabled(std::optional<std::string_view> environment, std::string_view boot_args)
+{
+    if (environment)
+        return *environment == "1";
+    std::istringstream tokens{std::string(boot_args)};
+    const std::string prefix = std::string(knob) + '=';
+    bool opt_in = false;
+    for (std::string token; tokens >> token;)
+        if (token.starts_with(prefix))
+            opt_in = token.substr(prefix.size()) == "1";
+    return opt_in;
+}
+
+std::unique_ptr<NBDirectComputeEngine> NBDirectComputeEngine::create_if_enabled(Backend backend)
+{
+    const char* env = std::getenv(knob);
+    const bool opt_in = env ? enabled(std::string_view(env), {}) : enabled(std::nullopt, boot_arguments());
+    return opt_in ? std::unique_ptr<NBDirectComputeEngine>(new NBDirectComputeEngine(backend)) : nullptr;
+}
+
+NBDirectComputeEngine::NBDirectComputeEngine(Backend backend)
+    : engine_(std::make_shared<Engine>(backend)) {}
+
+Buffer NBDirectComputeEngine::new_buffer(size_t length) { return engine_->allocate(length); }
+
+Pipeline NBDirectComputeEngine::new_pipeline(std::span<const uint32_t> spirv, std::string_view entry)
+{
+    return engine_->compile(spirv, entry);
+}
+
+NBDirectComputeCommandEncoder NBDirectComputeEngine::new_encoder()
+{
+    return NBDirectComputeCommandEncoder(engine_);
+}
+
+bool NBDirectComputeEngine::wait(const Fence& fence, std::chrono::nanoseconds timeout)
+{
+    return !fence || engine_->wait(fence, timeout);
+}
+
+NBDirectComputeCommandEncoder::NBDirectComputeCommandEncoder(std::shared_ptr<Engine> engine)
+    : engine_(std::move(engine))
+{
+    static_assert(std::tuple_size_v<decltype(bindings_)> == PIANO_DIRECT_BINDINGS);
+}
+
+void NBDirectComputeCommandEncoder::check_open() const
+{
+    if (!engine_ || committed_)
+        throw std::logic_error("direct compute encoder already committed");
+}
+
+void NBDirectComputeCommandEncoder::set_pipeline(Pipeline pipeline)
+{
+    check_open();
+    pipeline_ = std::move(pipeline);
+}
+
+void NBDirectComputeCommandEncoder::set_buffer(unsigned index, Buffer buffer, size_t offset, size_t length)
+{
+    check_open();
+    if (index >= bindings_.size())
+        throw std::invalid_argument("direct compute buffer slot is out of range");
+    if (!buffer) {
+        bindings_[index].reset();
+        return;
+    }
+    bindings_[index] = Binding{index, std::move(buffer), offset, length};
+}
+
+void NBDirectComputeCommandEncoder::dispatch_threadgroups(Size groups, Size threads_per_threadgroup)
+{
+    check_open();
+    if (!pipeline_ || threads_per_threadgroup != pipeline_.threads_per_threadgroup())
+        throw std::invalid_argument("threadgroup size must match the compiled compute pipeline");
+
+    if (!groups[0] || !groups[1] || !groups[2])
+        return;
+
+    RecordedDispatch dispatch{pipeline_, {}, groups};
+    for (const auto& binding : bindings_)
+        if (binding)
+            dispatch.bindings.push_back(*binding);
+    recorded_.push_back(std::move(dispatch));
+}
+
+Fence NBDirectComputeCommandEncoder::commit()
+{
+    check_open();
+    committed_ = true;
+    auto work = std::move(recorded_);
+    for (const auto& dispatch : work)
+        last_fence_ = engine_->dispatch(dispatch.pipeline, dispatch.bindings, dispatch.groups);
+    return last_fence_;
+}
+
+} // namespace piano::a830

@@ -1,0 +1,44 @@
+/* SPDX-License-Identifier: MIT */
+#pragma once
+
+#include "compiler.h"
+#include "piano_a830_direct.hpp"
+
+#include <vector>
+
+namespace piano::a830::detail {
+
+struct GpuRange {
+    uint64_t address = 0;
+    uint64_t bytes = 0;
+
+    bool contains(uint64_t start, uint64_t length, uint64_t alignment = 1) const;
+};
+
+struct Packet {
+    bool register_write;
+    uint32_t id;
+    std::span<const uint32_t> payload;
+};
+
+// Consumes one canonical Gen8 PKT4 or PKT7 header and payload.
+bool read_packet(std::span<const uint32_t>& words, Packet& packet);
+uint32_t anchor_header();
+
+struct Dispatch {
+    const piano_direct_shader& shader;
+    Size groups;
+    GpuRange preamble;
+    GpuRange code;
+    GpuRange parameters;
+    GpuRange writeback;
+    std::array<GpuRange, PIANO_DIRECT_BINDINGS> arguments;
+    uint32_t tag;
+};
+
+std::vector<uint32_t> build_preamble();
+std::vector<uint32_t> build_dispatch(const Dispatch& dispatch);
+bool validate_preamble(std::span<const uint32_t> words);
+bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& dispatch);
+
+} // namespace piano::a830::detail

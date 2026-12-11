@@ -1,0 +1,408 @@
+/* SPDX-License-Identifier: MIT
+ * Compute state follows Mesa's tu_init_hw, tu6_emit_cs_config and tu_dispatch.
+ * Register packing is generated from the Mesa XML for the pinned revision.
+ */
+#include "pm4.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cassert>
+#include <limits>
+#include <stdexcept>
+
+#include "util/macros.h"
+#include "fd6_hw.h"
+#include "freedreno_pm4.h"
+
+struct fd_reg_pair {
+    uint32_t reg;
+    uint64_t value;
+    bool is_address;
+};
+
+#define TU_CS_H // Select the raw-address fields used by Turnip.
+#include "a6xx-pack.xml.h"
+#undef TU_CS_H
+
+namespace piano::a830::detail {
+namespace {
+
+constexpr unsigned unused_regid = 63 * 4;
+constexpr unsigned max_ib_dwords = 0xfffff;
+constexpr uint64_t address_limit = UINT64_C(1) << 48;
+
+uint32_t low(uint64_t address) { return uint32_t(address); }
+uint32_t high(uint64_t address) { return uint32_t(address >> 32); }
+
+constexpr uint32_t br_compute = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
+                                 CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
+constexpr uint32_t marker = A8XX_CP_SET_MARKER_0_MODE(RM6_COMPUTE);
+constexpr uint32_t cache_clean_timestamp =
+    CP_EVENT_WRITE7_0_EVENT(CACHE_CLEAN) | CP_EVENT_WRITE7_0_WRITE_ENABLED |
+    CP_EVENT_WRITE7_0_WRITE_SRC(EV_WRITE_USER_32B) | CP_EVENT_WRITE7_0_WRITE_DST(EV_DST_RAM);
+
+class Writer {
+public:
+    void pkt7(uint32_t opcode, std::span<const uint32_t> payload)
+    {
+        words.push_back(pm4_pkt7_hdr(opcode, payload.size()));
+        words.insert(words.end(), payload.begin(), payload.end());
+    }
+
+    void pkt7(uint32_t opcode, std::initializer_list<uint32_t> payload)
+    {
+        pkt7(opcode, std::span(payload));
+    }
+
+    void reg(fd_reg_pair pair)
+    {
+        words.push_back(pm4_pkt4_hdr(pair.reg, pair.is_address ? 2 : 1));
+        words.push_back(low(pair.value));
+        if (pair.is_address)
+            words.push_back(high(pair.value));
+    }
+
+    std::vector<uint32_t> words;
+};
+
+class Reader {
+public:
+    explicit Reader(std::span<const uint32_t> words) : words_(words) {}
+
+    bool pkt7(uint32_t opcode, std::span<const uint32_t> payload)
+    {
+        Packet packet{};
+        return read_packet(words_, packet) && !packet.register_write && packet.id == opcode &&
+               std::ranges::equal(packet.payload, payload);
+    }
+
+    bool pkt7(uint32_t opcode, std::initializer_list<uint32_t> payload)
+    {
+        return pkt7(opcode, std::span(payload));
+    }
+
+    bool reg(fd_reg_pair pair)
+    {
+        Packet packet{};
+        std::array data{low(pair.value), high(pair.value)};
+        return read_packet(words_, packet) && packet.register_write && packet.id == pair.reg &&
+               std::ranges::equal(packet.payload, std::span(data).first(pair.is_address ? 2 : 1));
+    }
+
+    bool empty() const { return words_.empty(); }
+
+private:
+    std::span<const uint32_t> words_;
+};
+
+constexpr uint32_t event_word(vgt_event_type event)
+{
+    return CP_EVENT_WRITE7_0_EVENT(event);
+}
+
+auto static_compute_registers()
+{
+    // Compute state subset of A830's a8xx_base_raw_magic_regs and tu_init_hw.
+    return std::array{
+        SP_UNKNOWN_AB01(A8XX, 0),
+        SP_HLSQ_MODE_CNTL(A8XX, 0),
+        SP_UNKNOWN_AB23(A8XX, 0),
+        SP_UPDATE_CNTL(A8XX, .cs_state = true, .cs_uav = true,
+                       .cs_shared_const = true, .cs_bindless = 0xff),
+    };
+}
+
+auto shader_registers(const Dispatch& d)
+{
+    const auto& v = d.shader;
+    const auto wave = v.supports_double_threadsize && !v.double_threadsize ? THREAD64 : THREAD128;
+    const auto const_mode = v.constlen > 256 ? CONSTLEN_512 :
+                            v.constlen > 192 ? CONSTLEN_256 :
+                            v.constlen > 128 ? CONSTLEN_192 : CONSTLEN_128;
+    const uint32_t shared = std::max((int(v.shared_bytes) - 1) / 1024, 1);
+    const uint32_t height = v.local[1] % 8 == 0 ? 3 :
+                            v.local[1] % 4 == 0 ? 5 :
+                            v.local[1] % 2 == 0 ? 9 : 17;
+    return std::array{
+        A6XX_SP_MODE_CNTL(.constant_demotion_enable = true, .isammode = ISAMMODE_GL),
+        SP_UPDATE_CNTL(A8XX, .cs_state = true, .cs_uav = true),
+        SP_CS_CONST_CONFIG(A8XX, .constlen = v.constlen, .enabled = true),
+        A6XX_SP_CS_CONFIG(.enabled = true),
+        A6XX_SP_CS_CNTL_0(.halfregfootprint = v.half_regs, .fullregfootprint = v.full_regs,
+                        .branchstack = v.branchstack, .threadsize = wave,
+                        .computerrmodeen = bool(v.round_robin), .earlypreamble = bool(v.early_preamble),
+                        .mergedregs = bool(v.merged_regs)),
+        A6XX_SP_CS_INSTR_SIZE(v.instruction_units),
+        A6XX_SP_CS_PROGRAM_COUNTER_OFFSET(0),
+        pack_A6XX_SP_CS_BASE({.qword = d.code.address}),
+        A6XX_SP_CS_PVT_MEM_PARAM(0),
+        pack_A6XX_SP_CS_PVT_MEM_BASE({.qword = 0}),
+        A6XX_SP_CS_PVT_MEM_SIZE(0),
+        A6XX_SP_CS_PVT_MEM_STACK_OFFSET(0),
+        SP_CS_VGS_CNTL(A8XX, 0),
+        A6XX_SP_CS_CNTL_1(.shared_size = shared, .constantrammode = const_mode),
+        SP_CS_WGE_CNTL(A8XX, .linearlocalidregid = unused_regid, .threadsize = wave,
+                      .workgrouprastorderzfirsten = true, .wgtilewidth = 4, .wgtileheight = height),
+        SP_PS_WAVE_CNTL(A8XX, .threadsize = THREAD64),
+        A6XX_SP_CS_WIE_CNTL_0(.wgidconstid = v.workgroup_id, .wgsizeconstid = unused_regid,
+                            .wgoffsetconstid = unused_regid, .localidregid = v.local_id),
+        SP_CS_WIE_CNTL_1(A8XX, .linearlocalidregid = unused_regid, .threadsize = wave,
+                        .workitemrastorder = v.linear_dispatch
+                             ? WORKITEMRASTORDER_LINEAR : WORKITEMRASTORDER_TILED),
+        SP_CS_HYSTERESIS(A8XX, 0),
+    };
+}
+
+auto dispatch_dimensions(const Dispatch& d)
+{
+    const auto& l = d.shader.local;
+    const auto& g = d.groups;
+    return std::array{
+        SP_CS_NDRANGE_0(A8XX, .kerneldim = 3, .localsizex = l[0] - 1u,
+                       .localsizey = l[1] - 1u, .localsizez = l[2] - 1u),
+        SP_CS_NDRANGE_1(A8XX, .globalsize_x = l[0] * g[0]),
+        SP_CS_NDRANGE_2(A8XX, .globaloff_x = 0),
+        SP_CS_NDRANGE_3(A8XX, .globalsize_y = l[1] * g[1]),
+        SP_CS_NDRANGE_4(A8XX, .globaloff_y = 0),
+        SP_CS_NDRANGE_5(A8XX, .globalsize_z = l[2] * g[2]),
+        SP_CS_NDRANGE_6(A8XX, .globaloff_z = 0),
+        SP_CS_NDRANGE_7(A8XX, .localsizex = l[0] - 1u, .localsizey = l[1] - 1u,
+                       .localsizez = l[2] - 1u),
+    };
+}
+
+bool upload_span(GpuRange range, uint64_t address, uint32_t bytes)
+{
+    return bytes && range.contains(address, (uint64_t(bytes) + 15) & ~UINT64_C(15), 16);
+}
+
+bool valid_layout(const Dispatch& d)
+{
+    const auto& v = d.shader;
+    if (d.preamble.bytes % 4 || d.preamble.bytes / 4 > max_ib_dwords ||
+        !d.preamble.contains(d.preamble.address, d.preamble.bytes, 4) ||
+        !d.code.contains(d.code.address, v.binary_bytes, 128) ||
+        !d.writeback.contains(d.writeback.address, sizeof(uint32_t), 4) || !d.tag)
+        return false;
+
+    for (unsigned axis = 0; axis < 3; ++axis)
+        if (!v.local[axis] || v.local[axis] > 1024 || !d.groups[axis] ||
+            uint64_t(v.local[axis]) * d.groups[axis] > std::numeric_limits<uint32_t>::max())
+            return false;
+
+    if ((v.constant_ubo >= 0 &&
+         !upload_span(d.code, d.code.address + v.constant_data_offset, v.constant_data_bytes)) ||
+        (v.driver_ubo >= 0 &&
+         !upload_span(d.parameters, d.parameters.address, v.driver_dwords * 4)))
+        return false;
+
+    for (unsigned i = 0; i < d.arguments.size(); ++i) {
+        const auto range = d.arguments[i];
+        if ((v.bindings & (1u << i)) &&
+            (range.bytes % 4 || range.bytes > UINT32_MAX ||
+             !range.contains(range.address, range.bytes, 4)))
+            return false;
+    }
+    return true;
+}
+
+uint32_t load_state(a6xx_state_type type, uint32_t slot, uint32_t units)
+{
+    return CP_LOAD_STATE6_0_DST_OFF(slot) | CP_LOAD_STATE6_0_STATE_TYPE(type) |
+           CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) | CP_LOAD_STATE6_0_STATE_BLOCK(SB6_CS_SHADER) |
+           CP_LOAD_STATE6_0_NUM_UNIT(units);
+}
+
+auto ubo_payload(uint32_t slot, uint64_t address, uint32_t bytes)
+{
+    const uint32_t size_vec4 = (bytes + 15) / 16;
+    return std::array{load_state(ST6_UBO, slot, 1), 0u, 0u,
+                      low(address), high(address) | A6XX_UBO_1_SIZE(size_vec4)};
+}
+
+auto const_payload(const Dispatch& d)
+{
+    const unsigned slots = std::bit_width(d.shader.bindings);
+    std::vector<uint32_t> payload(3 + 4 * slots);
+    payload[0] = load_state(ST6_CONSTANTS, 0, slots);
+    for (unsigned i = 0; i < slots; ++i) {
+        if (!(d.shader.bindings & (1u << i)))
+            continue;
+        const GpuRange arg = d.arguments[i];
+        payload[3 + 4 * i] = low(arg.address);
+        payload[4 + 4 * i] = high(arg.address);
+        payload[5 + 4 * i] = uint32_t(arg.bytes);
+    }
+    return payload;
+}
+
+} // namespace
+
+bool GpuRange::contains(uint64_t start, uint64_t length, uint64_t alignment) const
+{
+    return start != 0 && start % alignment == 0 && start >= address && length &&
+           start < address_limit && length <= address_limit - start &&
+           start - address < bytes && length <= bytes - (start - address);
+}
+
+bool read_packet(std::span<const uint32_t>& words, Packet& packet)
+{
+    if (words.empty())
+        return false;
+    const uint32_t header = words.front();
+    uint32_t count = 0;
+    const auto odd = [](uint32_t field, uint32_t parity) {
+        return (std::popcount(field) + parity) % 2 == 1;
+    };
+
+    if (header >> 28 == 4) {
+        packet.register_write = true;
+        packet.id = (header >> 8) & 0x7ffff;
+        count = header & 0x7f;
+        if (packet.id == 0 || count == 0 || count > 0x80000 - packet.id ||
+            !odd(packet.id, (header >> 27) & 1) || !odd(count, (header >> 7) & 1))
+            return false;
+    } else if (header >> 28 == 7) {
+        packet.register_write = false;
+        packet.id = (header >> 16) & 0x7f;
+        count = header & 0x3fff;
+        if ((header & 0x0f004000) != 0 ||
+            !odd(packet.id, (header >> 23) & 1) || !odd(count, (header >> 15) & 1))
+            return false;
+    } else {
+        return false;
+    }
+
+    if (count >= words.size())
+        return false;
+    packet.payload = words.subspan(1, count);
+    words = words.subspan(1 + count);
+    return true;
+}
+
+uint32_t anchor_header()
+{
+    // Retention IB, one payload dword. The kernel pins every Submit IB BO.
+    return pm4_pkt7_hdr(CP_NOP, 1);
+}
+
+std::vector<uint32_t> build_preamble()
+{
+    Writer out;
+    out.pkt7(CP_THREAD_CONTROL, {br_compute});
+    out.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)});
+    out.pkt7(CP_WAIT_FOR_IDLE, {});
+    for (auto reg : static_compute_registers())
+        out.reg(reg);
+    out.pkt7(CP_WAIT_FOR_IDLE, {});
+    out.pkt7(CP_SET_DRAW_STATE, {CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0, 0});
+    out.pkt7(CP_SET_AMBLE, {0, 0, CP_SET_AMBLE_2_TYPE(PREAMBLE_AMBLE_TYPE)});
+    out.pkt7(CP_SET_AMBLE, {0, 0, CP_SET_AMBLE_2_TYPE(POSTAMBLE_AMBLE_TYPE)});
+    return std::move(out.words);
+}
+
+bool validate_preamble(std::span<const uint32_t> words)
+{
+    Reader in(words);
+    if (!in.pkt7(CP_THREAD_CONTROL, {br_compute}) ||
+        !in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)}) ||
+        !in.pkt7(CP_WAIT_FOR_IDLE, {}))
+        return false;
+    for (auto reg : static_compute_registers())
+        if (!in.reg(reg))
+            return false;
+    return in.pkt7(CP_WAIT_FOR_IDLE, {}) &&
+           in.pkt7(CP_SET_DRAW_STATE, {CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0, 0}) &&
+           in.pkt7(CP_SET_AMBLE, {0, 0, CP_SET_AMBLE_2_TYPE(PREAMBLE_AMBLE_TYPE)}) &&
+           in.pkt7(CP_SET_AMBLE, {0, 0, CP_SET_AMBLE_2_TYPE(POSTAMBLE_AMBLE_TYPE)}) &&
+           in.empty();
+}
+
+std::vector<uint32_t> build_dispatch(const Dispatch& d)
+{
+    if (!valid_layout(d))
+        throw std::invalid_argument("A830 dispatch dimensions or GPU addresses are out of range");
+
+    Writer out;
+    out.pkt7(CP_INDIRECT_BUFFER, {low(d.preamble.address), high(d.preamble.address),
+                                 A5XX_CP_INDIRECT_BUFFER_2_IB_SIZE(d.preamble.bytes / 4)});
+    for (auto reg : shader_registers(d))
+        out.reg(reg);
+
+    const auto& v = d.shader;
+    if (v.constant_ubo >= 0)
+        out.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(v.constant_ubo, d.code.address +
+                                                 v.constant_data_offset, v.constant_data_bytes));
+    if (v.driver_ubo >= 0)
+        out.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(v.driver_ubo, d.parameters.address,
+                                                 v.driver_dwords * 4));
+    if (v.bindings)
+        out.pkt7(CP_LOAD_STATE6_FRAG, const_payload(d));
+
+    const bool long_shader = v.instruction_units > v.instruction_cache_units;
+    if (long_shader) {
+        out.reg(A6XX_SP_PS_INSTR_SIZE(v.instruction_units));
+        out.pkt7(CP_EVENT_WRITE7, {event_word(DEBUG_LABEL)});
+    }
+
+    out.pkt7(CP_SET_MARKER, {marker});
+    for (auto reg : dispatch_dimensions(d))
+        out.reg(reg);
+    out.pkt7(CP_EXEC_CS, {0, CP_EXEC_CS_1_NGROUPS_X(d.groups[0]),
+                         CP_EXEC_CS_2_NGROUPS_Y(d.groups[1]), CP_EXEC_CS_3_NGROUPS_Z(d.groups[2])});
+
+    if (long_shader)
+        out.pkt7(CP_EVENT_WRITE7, {event_word(DEBUG_LABEL)});
+
+    out.pkt7(CP_WAIT_FOR_IDLE, {});
+    out.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_FLUSH7)});
+    out.pkt7(CP_EVENT_WRITE7, {cache_clean_timestamp, low(d.writeback.address),
+                              high(d.writeback.address), d.tag});
+    return std::move(out.words);
+}
+
+bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d)
+{
+    if (!valid_layout(d))
+        return false;
+    Reader in(words);
+    if (!in.pkt7(CP_INDIRECT_BUFFER, {low(d.preamble.address), high(d.preamble.address),
+                                     uint32_t(d.preamble.bytes / 4)}))
+        return false;
+    for (auto reg : shader_registers(d))
+        if (!in.reg(reg))
+            return false;
+
+    const auto& v = d.shader;
+    if ((v.constant_ubo >= 0 &&
+         !in.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(v.constant_ubo, d.code.address +
+                                                 v.constant_data_offset, v.constant_data_bytes))) ||
+        (v.driver_ubo >= 0 &&
+         !in.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(v.driver_ubo, d.parameters.address,
+                                                  v.driver_dwords * 4))) ||
+        (v.bindings && !in.pkt7(CP_LOAD_STATE6_FRAG, const_payload(d))))
+        return false;
+
+    const bool long_shader = v.instruction_units > v.instruction_cache_units;
+    if (long_shader &&
+        (!in.reg(A6XX_SP_PS_INSTR_SIZE(v.instruction_units)) ||
+         !in.pkt7(CP_EVENT_WRITE7, {event_word(DEBUG_LABEL)})))
+        return false;
+    if (!in.pkt7(CP_SET_MARKER, {marker}))
+        return false;
+    for (auto reg : dispatch_dimensions(d))
+        if (!in.reg(reg))
+            return false;
+
+    if (!in.pkt7(CP_EXEC_CS, {0, d.groups[0], d.groups[1], d.groups[2]}) ||
+        (long_shader && !in.pkt7(CP_EVENT_WRITE7, {event_word(DEBUG_LABEL)})))
+        return false;
+
+    return in.pkt7(CP_WAIT_FOR_IDLE, {}) &&
+           in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_FLUSH7)}) &&
+           in.pkt7(CP_EVENT_WRITE7, {cache_clean_timestamp, low(d.writeback.address),
+                                     high(d.writeback.address), d.tag}) &&
+           in.empty();
+}
+
+} // namespace piano::a830::detail
