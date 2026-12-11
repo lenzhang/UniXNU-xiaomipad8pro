@@ -25,10 +25,6 @@ def section(start, end, body=source):
 
 
 methods = section('void PianoDp::connectStream()', 'bool PianoDp::trainLink(')
-connect = section('void PianoDp::connectStream()', 'bool PianoDp::drainStream()', methods)
-# The final outer if in connectStream is the retry decision. Compile that
-# expression on its own as well as in the full connect pass.
-predicate = re.findall(r'^  if \((.+)\) \{$', connect, re.MULTILINE)[-1]
 setup = section('  if (fStreamLock) {\n    fAux = &aux;', '  static const PianoPortClient client')
 work = section('    if (fStreamLock) IOLockLock(fStreamLock);\n    uint32_t lostGeneration;',
                '    if (fSleep.takeAck()) {')
@@ -39,10 +35,9 @@ with tempfile.TemporaryDirectory(prefix='dp-connect-retry-') as temporary:
     (build / 'DpConnectMethods.inc').write_text(methods)
     (build / 'DpWorkerSetup.inc').write_text(setup)
     (build / 'DpWorkerTick.inc').write_text(work + wait)
-    (build / 'DpRetryPredicate.inc').write_text(f'return {predicate};\n')
     (build / 'DpConnectConstants.inc').write_text(
         section('const char *scanoutResultName(', '\n}', source) + '\n}\n'
-        + re.search(r'^constexpr unsigned kConnectTries = [^;]+;', source, re.MULTILINE)[0] + '\n'
+        + '\n'.join(re.findall(r'^constexpr unsigned k(?:ConnectTries|ResourceRetries) = [^;]+;', source, re.MULTILINE)) + '\n'
         + re.search(r'^  constexpr unsigned kRestoreRetries = [^;]+;', source, re.MULTILINE)[0] + '\n')
     flags = ['-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-Werror']
     if args.sanitize:
@@ -51,7 +46,7 @@ with tempfile.TemporaryDirectory(prefix='dp-connect-retry-') as temporary:
     subprocess.run([*shlex.split(os.environ.get('CXX', 'c++')), *flags,
                     '-I', str(driver), '-I', str(driver.parent / 'PianoDpu'), '-I', str(build),
                     str(tests / 'dp_connect_retry_fixture.cpp'), '-o', str(binary)], check=True)
-    cases = ('predicate', 'recovery', 'pacing', 'invalidation', 'terminal')
+    cases = ('recovery', 'exhaustion', 'mixed', 'invalidation', 'new-ticket', 'terminal')
     failures = sum(subprocess.run([str(binary), case]).returncode != 0 for case in cases)
     print(f'PianoDp connect retry: {len(cases)} scenarios, {failures} failures')
     raise SystemExit(bool(failures))

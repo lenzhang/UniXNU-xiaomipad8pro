@@ -233,6 +233,7 @@ const char *scanoutResultName(pianodpd::Result result)
   return "?";
 }
 constexpr unsigned kConnectTries = 4;   // connect attempts per trained link across the admitted modes
+constexpr unsigned kResourceRetries = 8, kConnectRetryMs = 500;
 
 // ------------------------------------------------------------------------------------------------------------ the report
 void reportGate(const Survey &s)
@@ -437,6 +438,8 @@ class PianoDp : public IOService {
   DpExternalModes fModes;
   uint64_t fNextConnect = 0;
   unsigned fConnectTries = 0;
+  uint32_t fResourceGeneration = 0;
+  unsigned fResourceSleepEpoch = 0, fResourceFailures = 0;
   bool fStreamOnline = false;
   uint32_t fFrame = 0;
   uint64_t fLastFrameMs = 0, fFrameReportDue = 0;
@@ -675,7 +678,13 @@ void PianoDp::connectStream()
   using namespace pianodpd;
   using namespace pianodpu::dp;
   fNextConnect = 0;
+  const unsigned sleepEpoch = fSleep.epoch();
   if (!fTicket.current()) return;
+  if (fResourceGeneration != fTicket.generation || fResourceSleepEpoch != sleepEpoch) {
+    fResourceGeneration = fTicket.generation;
+    fResourceSleepEpoch = sleepEpoch;
+    fResourceFailures = 0;
+  }
   if (!fDpu) {
     auto *dict = IOService::serviceMatching(kPianoDpuServiceClass);
     if (dict) {
@@ -694,6 +703,7 @@ void PianoDp::connectStream()
     [](void *) { return dpBoard().stopStream(); },
   };
   Result reason = Result::busy;
+  bool resourceConflict = false;
   if (fDpu) {
     reason = Result::mode;
     for (size_t i = 0; i < fModes.count && fTicket.current() && fAux->trained(); ++i) {
@@ -705,8 +715,9 @@ void PianoDp::connectStream()
       const IOReturn status = scanout(request, &connection, &source);
       reason = status == kIOReturnBusy ? Result::busy :
                status == kIOReturnSuccess ? request.result : Result::backend;
+      resourceConflict |= reason == Result::resources;
       if (reason != Result::busy) ++fConnectTries;
-      if (reason != Result::ok && reason != Result::busy)
+      if (reason != Result::ok && reason != Result::busy && reason != Result::resources)
         note("D5: %ux%u@%u refused (try %u of %u): %s", timing.horizontal.active, timing.vertical.active,
              (timing.refresh16_16 + 32768) >> 16, fConnectTries, kConnectTries, scanoutResultName(reason));
       if (reason == Result::ok) {
@@ -727,10 +738,21 @@ void PianoDp::connectStream()
       if (reason == Result::busy || reason == Result::stale || (reason == Result::backend && fConnectTries >= kConnectTries)) break;
     }
   }
-  if ((reason == Result::busy || reason == Result::resources) && fTicket.current()) {
-    // The provider can still be running its boot diagnostics or waiting for
-    // panel wake. The connector ticket bounds this retry, including unplug.
-    fNextConnect = nowMs() + 500;
+  if (!fTicket.current()) return;
+  if (reason == Result::resources || (reason == Result::busy && resourceConflict)) {
+    // A pipe may still be retiring after unplug. Count failed passes across
+    // all modes and keep the budget across retraining on the same ticket.
+    if (fResourceFailures < kResourceRetries) {
+      ++fResourceFailures;
+      fNextConnect = nowMs() + kConnectRetryMs;
+    } else if (fResourceFailures == kResourceRetries) {
+      ++fResourceFailures;
+      note("DP stream refused: %s (resource retry budget exhausted after %u retries)",
+           scanoutResultName(Result::resources), kResourceRetries);
+    }
+  } else if (reason == Result::busy) {
+    // The provider can still be running boot diagnostics or waiting for panel wake.
+    fNextConnect = nowMs() + kConnectRetryMs;
   } else {
     note("DP stream refused: %s (%u mode(s) admitted, %u connect attempt(s))", scanoutResultName(reason), unsigned(fModes.count),
          fConnectTries);

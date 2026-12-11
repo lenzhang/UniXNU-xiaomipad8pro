@@ -70,11 +70,8 @@ constexpr DpExternalTiming wide{{4400, 3840, 88, 296, 176, true}, {2250, 2160, 1
 static_assert(wide.horizontal.active > kTest1080p60.horizontal.active);
 
 #include "DpConnectConstants.inc"
-
-bool retry(Result reason, const DpTrainingTicket &fTicket)
-{
-#include "DpRetryPredicate.inc"
-}
+constexpr unsigned expectedRetries = 8;
+constexpr uint64_t retryMs = 500;
 } // namespace
 
 namespace pianodpu::dp {
@@ -117,6 +114,8 @@ class PianoDp {
   uint32_t fFrame = 0;
   uint64_t fNextConnect = 0, fLastFrameMs = 0, fFrameReportDue = 0;
   unsigned fConnectTries = 0, fAppliedLevel = 3;
+  uint32_t fResourceGeneration = 0;
+  unsigned fResourceSleepEpoch = 0, fResourceFailures = 0;
   bool fHaveLast = false, fRefused = false, fTrainingAvailable = true;
   PortEvent fLastRoute{};
   DpTrainingTicket fLastTicket;
@@ -128,18 +127,26 @@ class PianoDp {
   std::vector<Attempt> attempts;
   std::deque<Result> responses;
   Result fallback = Result::resources;
-  unsigned terminal = 0, disconnects = 0;
+  unsigned terminal = 0, exhaustionLogs = 0, modeRefusals = 0, disconnects = 0;
   uint64_t now = 1000, timer = 0, published = 0;
 
   explicit PianoDp(size_t modes = 2)
   {
-    CHECK(activeDpRoute(plugged) && hpd.observe(plugged) != 0);
-    fTicket = {hpd, hpd.observe(plugged)};
-    fTicket.armSleep(fSleep);
-    aux.ticket = fTicket;
+    issueTicket();
     fModes.count = modes;
     for (size_t i = 0; i < modes; ++i) fModes.modes[i] = i ? kTest1080p60 : wide;
 #include "DpWorkerSetup.inc"
+  }
+
+  void issueTicket()
+  {
+    CHECK(activeDpRoute(plugged));
+    fTicket = {hpd, hpd.observe(plugged)};
+    CHECK(fTicket.generation);
+    fTicket.armSleep(fSleep);
+    aux.ticket = fTicket;
+    aux.ownsRoute = aux.trainedLink = true;
+    fConnectTries = 0;
   }
 
   void start(bool runWorker = true)
@@ -187,6 +194,8 @@ class PianoDp {
   void note(std::string_view format, ...)
   {
     if (format.starts_with("DP stream refused:")) ++terminal;
+    if (format.find("resource retry budget exhausted") != format.npos) ++exhaustionLogs;
+    if (format.starts_with("D5:")) ++modeRefusals;
   }
 
   IOReturn scanout(Request &request, const void *connection = nullptr, const void *data = nullptr)
@@ -221,17 +230,6 @@ class PianoDp {
 
 #include "DpConnectMethods.inc"
 
-void predicate()
-{
-  PianoDp dp;
-  constexpr Result results[] = {Result::busy, Result::resources, Result::ok, Result::stale, Result::mode,
-                                Result::budget, Result::backend, Result::held, Result::offline};
-  for (Result result : results)
-    CHECK(retry(result, dp.fTicket) == (result == Result::busy || result == Result::resources));
-  dp.loseTicket();
-  for (Result result : results) CHECK(!retry(result, dp.fTicket));
-}
-
 void recovery()
 {
   PianoDp dp;
@@ -256,26 +254,77 @@ void recovery()
   CHECK(dp.attempts.size() == 6 && dp.fStreamOnline && !dp.fNextConnect);
 }
 
-void pacing()
+void exhaust(PianoDp &dp)
+{
+  const uint64_t first = dp.now;
+  const size_t before = dp.attempts.size();
+  const unsigned logs = dp.exhaustionLogs;
+  dp.start();
+  for (unsigned n = 1; n <= expectedRetries; ++n) {
+    const auto due = first + n * retryMs;
+    CHECK(dp.fNextConnect == due && dp.timer == due && !dp.fSleep.mayFreeze());
+    dp.tick(due - 1);
+    CHECK(dp.attempts.size() == before + 2 * n && dp.exhaustionLogs == logs);
+    dp.tick(due);
+    dp.tick(due);   // Waking twice at the same deadline still runs one pass.
+    CHECK(dp.attempts.size() == before + 2 * (n + 1));
+  }
+  CHECK(!dp.fNextConnect && !dp.fSession.generation() && !dp.fStreamOnline && dp.exhaustionLogs == logs + 1);
+  CHECK(!dp.modeRefusals && dp.terminal == dp.exhaustionLogs);
+}
+
+void exhaustion()
 {
   PianoDp dp;
+  exhaust(dp);
+  const size_t count = dp.attempts.size();
+  for (unsigned i = 0; i < 20; ++i) dp.tick(dp.now + retryMs);
+  CHECK(dp.attempts.size() == count && dp.terminal == 1 && !dp.fNextConnect);
+  // Explicit retraining on the same connector ticket can try once. It cannot
+  // restart the timer or repeat the exhaustion log.
   dp.start();
-  for (uint64_t elapsed = 0; elapsed <= 10000; ++elapsed) {
-    dp.tick(1000 + elapsed);
-    CHECK(dp.attempts.size() == 2 * (1 + elapsed / 500));
-    CHECK(dp.fNextConnect == 1500 + elapsed / 500 * 500 && dp.timer == dp.fNextConnect);
-    CHECK(!dp.terminal && !dp.fSleep.mayFreeze());
-    if (!(elapsed % 500)) {
-      dp.tick(1000 + elapsed);
-      CHECK(dp.attempts.size() == 2 * (1 + elapsed / 500));
-    }
-  }
+  CHECK(dp.attempts.size() == count + 2 && dp.terminal == 1 && !dp.fNextConnect);
   dp.loseTicket();
-  dp.tick(11001);
-  CHECK(dp.attempts.size() == 42 && !dp.fNextConnect && dp.aux.closes == 1 && dp.fSleep.mayFreeze());
-  CHECK(dp.fConnector.invalidations == 1 && !dp.terminal && !dp.fStreamOnline);
-  dp.tick(12500);
-  CHECK(dp.attempts.size() == 42 && dp.aux.closes == 1);
+  dp.tick(dp.now);
+  CHECK(dp.attempts.size() == count + 2 && !dp.fNextConnect && dp.aux.closes == 1 && dp.fSleep.mayFreeze());
+  CHECK(dp.fConnector.invalidations == 1 && dp.terminal == 1);
+}
+
+void mixed()
+{
+  PianoDp dp;
+  for (unsigned n = 0; n <= expectedRetries; ++n) {
+    dp.responses.push_back(Result::resources);
+    dp.responses.push_back(Result::busy);
+  }
+  exhaust(dp);
+  CHECK(dp.responses.empty());
+}
+
+void newTicket()
+{
+  for (bool sleep : {false, true}) {
+    PianoDp dp;
+    exhaust(dp);
+    const auto generation = dp.fTicket.generation;
+    if (sleep) {
+      CHECK(dp.fSleep.suspend());
+      IOLockLock(&dp.streamLock);
+      CHECK(dp.aux.close());
+      IOLockUnlock(&dp.streamLock);
+      dp.tick(dp.now);
+      CHECK(dp.fSleep.takeAck());
+      dp.fSleep.resume();
+    } else {
+      dp.loseTicket();
+      dp.tick(dp.now);
+    }
+    CHECK(!dp.fNextConnect && !dp.fTicket.current() && dp.fSleep.mayFreeze());
+    dp.issueTicket();
+    CHECK((dp.fTicket.generation == generation) == sleep);
+    exhaust(dp);
+    CHECK(dp.exhaustionLogs == 2);
+  }
 }
 
 void invalidation()
@@ -349,10 +398,11 @@ int main(int argc, char **argv)
   CHECK(argc == 2);
   const std::string_view scenario = argv[1];
   std::fprintf(stderr, "PianoDp connect retry: %s\n", argv[1]);
-  if (scenario == "predicate") predicate();
-  else if (scenario == "recovery") recovery();
-  else if (scenario == "pacing") pacing();
+  if (scenario == "recovery") recovery();
+  else if (scenario == "exhaustion") exhaustion();
+  else if (scenario == "mixed") mixed();
   else if (scenario == "invalidation") invalidation();
+  else if (scenario == "new-ticket") newTicket();
   else if (scenario == "terminal") terminal();
   else CHECK(false);
   std::printf("PianoDp %s: %u checks passed\n", argv[1], checks);
