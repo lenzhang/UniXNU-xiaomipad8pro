@@ -14,7 +14,8 @@ struct DirectHostStats {
     unsigned waits = 0, busy = 0;
     unsigned retired = 0, draws = 0, binDraws = 0, tiles = 0, resolves = 0, importedWrites = 0;
     unsigned dependencyBarriers = 0, cachedReadDispatches = 0;
-    unsigned scratchDispatches = 0;
+    unsigned scratchDispatches = 0, scratchChanges = 0;
+    uint64_t scratchAddress = 0;
     unsigned inlineBlits = 0, dispatchesAtLastInlineBlit = 0;
     uint64_t waitTimeoutNs = 0;
     unsigned swaps = 0, scanoutSuccess = 0;

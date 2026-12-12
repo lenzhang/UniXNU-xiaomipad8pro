@@ -73,6 +73,11 @@ extern "C" id native_bridge_metal_open_direct(io_service_t service, uint64_t reg
             if (gDirectDeviceState->statsEnabled) {
                 std::atexit([] {
                     const auto& state = *gDirectDeviceState;
+                    fprintf(stderr, "native-metal compute: fence_waits=%llu busy_retries=%llu peak_in_flight=%u "
+                        "import_publish_bytes=%llu import_acquire_bytes=%llu\n",
+                        (unsigned long long)state.fenceWaits.load(), (unsigned long long)state.busyRetries.load(),
+                        state.peakInFlight.load(), (unsigned long long)state.publishedBytes.load(),
+                        (unsigned long long)state.acquiredBytes.load());
                     fprintf(stderr, "native-metal direct: device=\"Piano A830 Direct\" class=NAMDirectDevice "
                         "compiled_pipelines=%llu command_buffers=%llu batched_command_buffers=%llu "
                         "compute_submits=%llu native_dispatches=%llu native_blits=%llu "

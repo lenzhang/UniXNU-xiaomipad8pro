@@ -55,6 +55,7 @@ struct CacheStats {
 struct ImportStats {
     uint64_t published_bytes;
     uint64_t acquired_bytes;
+    uint64_t fence_waits;
 };
 
 struct QueueStats {

@@ -259,7 +259,11 @@ void completeCompute(void*, const detail::MockDispatch& dispatch)
         completion(dispatch);
     stats.dependencyBarriers += dispatch.dependency_barrier;
     stats.cachedReadDispatches += !dispatch.ibos.empty();
-    stats.scratchDispatches += dispatch.private_memory_bytes != 0;
+    if (dispatch.private_memory_bytes) {
+        ++stats.scratchDispatches;
+        stats.scratchChanges += stats.scratchAddress != dispatch.private_memory_address;
+        stats.scratchAddress = dispatch.private_memory_address;
+    }
     if (mode != DirectHostMode::scanout || !swap)
         return;
     const auto& args = dispatch.arguments;

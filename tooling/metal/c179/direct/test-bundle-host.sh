@@ -43,7 +43,7 @@ case $# in
     else
         set -- bgra hdr mesh msaa mixed source generic-private enqueue unsupported timeout pure-default master linked
     fi
-    set -- "$@" rt rt-fuse real-mtldevice drawable large-buffer heaps batched pipeline pipeline-busy pipeline-timeout binding-reuse vector-triad-source subgroup-budget \
+    set -- "$@" rt rt-fuse real-mtldevice drawable large-buffer heaps batched pipeline pipeline-busy pipeline-timeout scratch binding-reuse vector-triad-source subgroup-budget \
         mps-convolution cycles-Blender cycles-geekbench_aarch64 cycles-WindowServer cycles-PianoGpuBench cycles-Blender-helper ;;
 esac
 passed=0
@@ -52,6 +52,7 @@ for scenario; do
     rt=0
     case "$scenario" in
         rt|rt-fuse) rt=1 ;;
+        scratch) options+=(PIANO_DIRECT_COMPUTE_DEPTH=2 PIANO_DIRECT_MAX_DISPATCHES=1) ;;
         pipeline|pipeline-busy|pipeline-timeout) options+=(PIANO_DIRECT_COMPUTE_DEPTH=2 PIANO_DIRECT_MERGE_PASSES=1) ;;
         master|hybrid-master) options+=(PIANO_METAL_DIRECT=0) ;;
         pure-default|hybrid-default) options=() ;;

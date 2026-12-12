@@ -918,6 +918,37 @@ void batchedCase(id<MTLDevice> device, id<MTLLibrary> shaders)
     puts("A Direct Metal event released a blocked queue from a second queue");
 }
 
+void scratchCase(id<MTLDevice> device)
+{
+    NSString* source = @R"msl(
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void spill(device uint* a, uint i [[thread_position_in_grid]]) {
+            uint table[512];
+            for (uint j = 0; j < 512; ++j)
+                table[j] = a[(i + j) & 511] ^ j;
+            a[512 + i] = table[a[i] & 511];
+        }
+    )msl";
+    NSError* error = nil;
+    auto shaders = [device newLibraryWithSource:source options:nil error:&error];
+    require(shaders, error.localizedDescription.UTF8String ?: "compile private memory kernel");
+    auto pipeline = [device newComputePipelineStateWithFunction:[shaders newFunctionWithName:@"spill"] error:&error];
+    require(pipeline, error.localizedDescription.UTF8String ?: "compile private memory pipeline");
+    auto commands = [[device newCommandQueue] commandBuffer];
+    auto buffer = [device newBufferWithLength:4096 options:shared];
+    auto encoder = [commands computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:buffer offset:0 atIndex:0];
+    for (unsigned i = 0; i < 3; ++i)
+        [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+    [encoder endEncoding];
+    finish(commands);
+    const auto stats = readStats();
+    require(stats.compute == 3 && stats.waits == 2 && stats.scratchDispatches == 3 &&
+            stats.scratchChanges == 1 && stats.scratchAddress, "scratch was not reused across ordered IBs");
+}
+
 void vectorTriadCase(id<MTLDevice> device)
 {
     NSString* source = @R"msl(
@@ -957,13 +988,19 @@ void vectorTriadCase(id<MTLDevice> device)
     [enc setBuffer:a offset:0 atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     [enc endEncoding];
+    auto callback = symbol<decltype(&piano_phase3_host_completion)>("piano_phase3_host_completion");
+    static std::atomic<unsigned> descriptors = 0;
+    callback(+[](const detail::MockDispatch& work) {
+        descriptors = 10 * descriptors + unsigned(work.ibos.size());
+    });
     auto before = readStats();
     finish(commands);
+    callback(nullptr);
     auto after = readStats();
     require(after.compute == before.compute + 1 && after.dispatches == before.dispatches + 2 &&
-            after.cachedReadDispatches == before.cachedReadDispatches + 1,
-            "source triad did not select cached reads for disjoint views and global reads for aliases");
-    puts("Runtime MSL triad used Gen8 ISAM for disjoint views and global loads for an aliased output");
+            after.cachedReadDispatches == before.cachedReadDispatches + 2 && descriptors == 32,
+            "triad must keep B and scale cached when only A aliases the output");
+    puts("Runtime MSL triad retained three then two ISAM descriptors across an output alias");
 }
 
 void mpsConvolutionCase(id<MTLDevice> device)
@@ -1437,6 +1474,8 @@ int main(int argc, char** argv)
                 pipelinedCase(device, library(device, argv[4]), scenario);
             } else if (scenario == "batched") {
                 batchedCase(device, library(device, argv[4]));
+            } else if (scenario == "scratch") {
+                scratchCase(device);
             } else if (scenario == "vector-triad-source") {
                 vectorTriadCase(device);
             } else if (scenario == "mps-convolution") {
