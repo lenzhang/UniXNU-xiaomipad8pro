@@ -68,7 +68,13 @@ constexpr uint32_t kFormatAlphaEnable = 1u << 8;   // SRC_FORMAT SRCC3_EN: per-p
 constexpr uint32_t kFourccBgra = 0x42475241u;      // 'BGRA'
 constexpr uint32_t kFourccLosslessBgra = 0x26424741u;  // '&BGA'
 constexpr uint32_t kFormatFrameMask = 3u << 30, kFormatUbwc = 2u << 30;
-constexpr uint32_t kOpBwcEnable = 1u, kUbwcStaticOpaque = 1u << 30;
+constexpr uint32_t kOpBwcEnable = 1u;
+// UBWC 5.0 (SM8750: ubwc_5_0_hbb16) for a non-YUV, non-DX RGB format, as Linux's dpu_hw_setup_format_impl programs it since
+// 258b080dc280 ("fix SSPP_UBWC_STATIC_CTRL programming on UBWC 5.x+"): STATIC_CTRL BIT(30) | BIT(31); FETCH_CONFIG the reset
+// value 0x87 with highest_bank_bit - 13 in bits 18+ (HBB16: 3); UBWC_ERROR_STATUS cleared by writing BIT(31) after the format.
+constexpr uint32_t kUbwcStaticRgb = 1u << 30 | 1u << 31;
+constexpr uint32_t kFetchConfigUbwc = 0x87u | (16u - 13u) << 18;
+constexpr uint32_t kUbwcErrorClear = 1u << 31;   // the clear request, not a decode error bit
 constexpr uint32_t kShiftRows = 64;                // level 2: the boot framebuffer shown 64 rows lower
 constexpr uint32_t kRowAlign = 64;                 // rows and offsets: multiples of 64 bytes (the policy: see checkSurface)
 
@@ -93,7 +99,7 @@ struct PipeState {
   bool multirect = false;     // rect 1 fetches too (SRC1, YSTRIDE0's upper half, SRC_FORMAT_REC1)
   uint32_t addr[2] = {0, 0}, offset[2] = {0, 0}, ystride0 = 0, format[2] = {0, 0};
   uint32_t unpack = 0, opMode = 0;
-  uint32_t addr2 = 0, ystride1 = 0, ubwcStatic = 0, srcXy = 0, srcSize = 0;
+  uint32_t addr2 = 0, ystride1 = 0, ubwcStatic = 0, fetchConfig = 0, srcXy = 0, srcSize = 0;
   uint32_t ubwcSrcXy() const
   {
     const auto origin = splashOrigin(addr[0], kSplashStride, srcXy, 4);
@@ -153,6 +159,7 @@ inline FlipPath flipPath(const Survey &s, uint32_t flushOverride)
     ps.addr2 = r.addr[2];
     ps.ystride1 = r.ystride[1];
     ps.ubwcStatic = r.ubwcStatic;
+    ps.fetchConfig = r.fetchConfig;
     ps.srcXy = r.srcXy;
     ps.srcSize = r.srcSize;
     for (unsigned k = 0; k < (v.rect1 ? 2u : 1u); ++k) {
@@ -655,9 +662,12 @@ class Flipper {
         hw.wr(b + kSrc2Addr, t.base1);
         hw.wr(b + kYStride0, t.stride);
         hw.wr(b + kYStride1, t.stride1);
+        hw.wr(b + kFetchConfig, kFetchConfigUbwc);
         hw.wr(b + kSrcFormat, ps.ubwcFormat());
         hw.wr(b + kOpMode, ps.opMode | kOpBwcEnable);
-        hw.wr(b + kUbwcStatic, kUbwcStaticOpaque);
+        hw.wr(b + kUbwcStatic, kUbwcStaticRgb);
+        // A status left by the boot loader or an earlier compressed frame would otherwise be read as this frame's decode error.
+        hw.wr(b + kUbwcError, kUbwcErrorClear);
         continue;
       }
       hw.wr(b + kSrc0Addr, rectAddress(ps.offset[0], t));
@@ -819,6 +829,10 @@ class Flipper {
         const uint64_t b = kMdp + kPipes[path.pipe[i].pipe].base;
         l.ok &= !(hw.rd(b + kOpMode) & kOpBwcEnable) && !(hw.rd(b + kSrcFormat) & kFormatFrameMask);
       }
+      // The bank-bit word is not part of the linear fetch: it goes back to the surveyed value only once the decoder is off.
+      if (l.ok)
+        for (unsigned i = 0; i < path.count; ++i)
+          hw.wr(kMdp + kPipes[path.pipe[i].pipe].base + kFetchConfig, path.pipe[i].fetchConfig);
     }
     if (l.ok && (scalerStaged || videoStaged) && !t.scale.scaled() && !t.video.scaled()) {
       for (unsigned side = 0; side < 2; ++side) {
@@ -1571,7 +1585,8 @@ class Flipper {
       const uint32_t wantUnpack = yuvBase.on ? yuv.unpack : p.unpack;
       const uint32_t unpack = hw.rd(b + kUnpack);
       if (unpack != wantUnpack) return fail(C::pipeUnpack, side, unpack, wantUnpack);
-      const uint32_t wantOp = yuvBase.on ? scaler::value(yuv.scaler, kOpMode) : p.opMode;
+      // A compressed base holds the decoder program (programFrame): BWC_EN and the UBWC frame format.
+      const uint32_t wantOp = yuvBase.on ? scaler::value(yuv.scaler, kOpMode) : p.opMode | (current.ubwc ? kOpBwcEnable : 0u);
       const uint32_t opMode = hw.rd(b + kOpMode);
       if (opMode != wantOp) return fail(C::pipeOpMode, side, opMode, wantOp);
       if (yuvBase.on) {   // the colour conversion is on, with the matrix the video staged
@@ -1579,7 +1594,9 @@ class Flipper {
         if (csc != yuv.csc[0]) return fail(C::pipeOpMode, side, csc, yuv.csc[0]);
       }
       const uint32_t format = hw.rd(b + kSrcFormat);
-      const uint32_t wanted = yuvBase.on ? yuv.format : p.format[0] & ~(current.surface && path.alpha ? kFormatAlphaEnable : 0u);
+      const uint32_t wanted = yuvBase.on      ? yuv.format
+                              : current.ubwc ? p.ubwcFormat()
+                                             : p.format[0] & ~(current.surface && path.alpha ? kFormatAlphaEnable : 0u);
       if (format != wanted) return fail(C::pipeFormat, side, format, wanted);
     }
     return overlay::matchesSingleBase(base, unsigned(path.ctl), [&](uint64_t pa) { return hw.rd(pa); }, 0, overlay::kCursorFetch,
@@ -2161,7 +2178,7 @@ class Flipper {
     for (unsigned i = 0; i < path.count; ++i) {
       const Pipe &pipe = kPipes[path.pipe[i].pipe];
       const uint32_t status = hw.rd(kMdp + pipe.base + kUbwcError);
-      if (status && status != UINT32_MAX) {
+      if ((status & ~kUbwcErrorClear) && status != UINT32_MAX) {
         hw.note("%s: UBWC decode error status %08x", pipe.name, status);
         error = true;
       }

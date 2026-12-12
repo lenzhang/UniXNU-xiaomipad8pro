@@ -218,6 +218,10 @@ struct DpuModel {
   unsigned lineGapReads = 0;
   uint64_t ignoredWrite = 0;
   unsigned flushWrites = 0;
+  // A decode error the next latch of this pipe's compressed program raises (UBWC_ERROR_STATUS; BIT(31) written clears it).
+  uint64_t ubwcErrorPipe = 0;
+  uint32_t ubwcErrorBits = 0;
+  bool ubwcClearReadsBack = false;   // the clear request itself reads back (BIT(31) set, no decode error bits)
   SmmuModel *smmu = nullptr;
   std::vector<uint64_t> lastFetch;          // the PAs of the last frame's fetches (first and last pixel of every rect)
   std::vector<uint32_t> fetchIova;
@@ -255,6 +259,11 @@ struct DpuModel {
       en = v;
       return;
     }
+    for (unsigned i = 0; i < kPipeCount; ++i)
+      if (pa == kMdp + kPipes[i].base + kUbwcError) {
+        if (v & (1u << 31)) regs[pa] = ubwcClearReadsBack ? 1u << 31 : 0;
+        return;
+      }
     regs[pa] = v;
   }
   void latchPipe(unsigned i)
@@ -310,7 +319,14 @@ struct DpuModel {
         for (uint32_t offset : {kCtlFetchActive, kCtlPipeActive})
           active[kMdp + kCtlBase + offset] = rd(kMdp + kCtlBase + offset);
       for (unsigned i = 0; i < kPipeCount; ++i)
-        if ((pendingFlush >> kPipes[i].flushBit) & 1u) latchPipe(i);
+        if ((pendingFlush >> kPipes[i].flushBit) & 1u) {
+          latchPipe(i);
+          const uint64_t b = kMdp + kPipes[i].base;
+          if (ubwcErrorBits && b == ubwcErrorPipe && (active[b + kOpMode] & 1u) && (active[b + kSrcFormat] >> 30) == 2) {
+            regs[b + kUbwcError] |= ubwcErrorBits;
+            ubwcErrorBits = 0;
+          }
+        }
       for (unsigned i = 0; i < 2; ++i)
         if (pendingFlush & (1u << kLmFlushBit[i])) {
           const uint64_t lm = kMdp + kLmBase + i * kLmStride;
@@ -3209,6 +3225,7 @@ static void checkRestoredRgb(Rig &r, uint32_t base, bool boot)
     CHECK(r.dpu.act(side, kSrc2Addr) == p.addr2);
     CHECK(r.dpu.act(side, kYStride0) == p.ystride0 && r.dpu.act(side, kYStride1) == p.ystride1);
     CHECK(r.dpu.act(side, kUbwcStatic) == p.ubwcStatic && r.dpu.act(side, kSrcXy) == p.srcXy);
+    CHECK(r.dpu.rd(kMdp + kPipes[side].base + kFetchConfig) == p.fetchConfig);
     CHECK(r.dpu.act(side, kOpMode) == (p.opMode & ~1u));
     CHECK(r.dpu.act(side, kSrcFormat) == (boot ? 0x000237ffu : 0x000236ffu));
   }
@@ -3308,6 +3325,8 @@ static void testUbwcProgram()
       r.dpu.regs[pipe + kYStride0] = 0x01000000u | kSplashStride;
       r.dpu.regs[pipe + kYStride1] = 0x01ff00ffu + side;
       r.dpu.regs[pipe + kSrc2Addr] = 0x12345678u + side;
+      r.dpu.regs[pipe + kFetchConfig] = 0x87u;   // as the pads' boot survey read it (HBB 13)
+      r.dpu.regs[pipe + kUbwcError] = 0x10u << side;   // a stale status from before the session
       r.dpu.latchPipe(side);
     }
     survey(r.s, [&](uint64_t pa) { return r.dpu.rd(pa); });
@@ -3333,17 +3352,25 @@ static void testUbwcProgram()
       const uint64_t pipe = kMdp + kPipes[side].base;
       const std::pair<uint32_t, uint32_t> expected[] = {
         {0x14, data}, {0x1c, meta}, {0x24, 12800}, {0x28, 256},
-        {0x30, 0x800236ffu}, {0x38, p.opMode | 1u}, {0x44, 0x40000000u},
+        {0x30, 0x800236ffu}, {0x38, p.opMode | 1u}, {0x44, 0xc0000000u},
       };
       for (const auto &[reg, value] : expected) {
         CHECK(r.dpu.act(side, reg) == value);
         CHECK(std::count(r.dpu.writes.begin(), r.dpu.writes.end(), std::make_pair(pipe + reg, value)) == 1);
       }
+      // Linux's UBWC 5.0 HBB16 words: FETCH_CONFIG 0x87 | 3 << 18, and the stale decode status cleared before the flush.
+      CHECK(p.fetchConfig == 0x87u && r.dpu.rd(pipe + kFetchConfig) == 0x000c0087u);
+      CHECK(std::count(r.dpu.writes.begin(), r.dpu.writes.end(), std::make_pair(pipe + kFetchConfig, 0x000c0087u)) == 1);
+      CHECK(std::count(r.dpu.writes.begin(), r.dpu.writes.end(), std::make_pair(pipe + kUbwcError, 0x80000000u)) == 1);
+      CHECK(r.dpu.rd(pipe + kUbwcError) == 0);
+      const auto flushAt = std::find_if(r.dpu.writes.begin(), r.dpu.writes.end(),
+                                        [](const auto &w) { return w.first == DpuModel::kFlush && w.second; });
+      CHECK(std::find(r.dpu.writes.begin(), flushAt, std::make_pair(pipe + kUbwcError, 0x80000000u)) != flushAt);
       CHECK(r.dpu.act(side, kSrcXy) == side * 1600);
       const auto count = std::count_if(r.dpu.writes.begin(), r.dpu.writes.end(), [&](const auto &w) {
         return w.first >= pipe && w.first < pipe + 0x200;
       });
-      CHECK(count == 7 + (variant && side));
+      CHECK(count == 9 + (variant && side));
     }
     CHECK((r.dpu.fetchIova == std::vector<uint32_t>{data, data + 2135 * 12800 + 6399,
            meta, meta + 533 * 256 + 99, data + 6400, data + 2135 * 12800 + 12799,
@@ -3378,8 +3405,9 @@ static void testUbwcRecovery()
     FakeSurface surface(0x8d0000000ull, kUbwcBytes);
     auto u = ubwcRequest(&surface);
     if (fail == Failure::decodeAtFlip) {
-      r.dpu.regs[vig1 + kUbwcError] = 4;
-      CHECK(r.f.requestUbwc(u) == kPianoDpuFlipFault && r.hw.said("VIG1: UBWC decode error"));
+      r.dpu.ubwcErrorPipe = vig1;
+      r.dpu.ubwcErrorBits = 4;
+      CHECK(r.f.requestUbwc(u) == kPianoDpuFlipFault && r.hw.said("VIG1: UBWC decode error status 00000004"));
     } else if (fail == Failure::smmu) {
       r.smmu.faultAfter = 1;
       CHECK(r.f.requestUbwc(u) == kPianoDpuFlipFault && r.hw.said("SMMU fault at a flip"));
@@ -3426,6 +3454,65 @@ static void testUbwcRecovery()
     CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
     checkRestoredRgb(r, uint32_t(kSplash), true);
     CHECK(!data.refs && !rgb.refs);
+  }
+}
+
+// The DMA4 cursor over a compressed base (the route check expects the decoder program, not the linear words) and the decode
+// status: a stale status before the session and a clear request that reads back are not this frame's decode error.
+static void testUbwcCursorAndStatus()
+{
+  using R = PianoDpuCursorResult;
+  {
+    Rig r;
+    CHECK(readyCursor(r));
+    r.f.cfg.ubwcScanout = true;
+    FakeSurface surface(0x8d0000000ull, kUbwcBytes), glyph(kXnuDramBase + 0x6000000, 65536);
+    auto u = ubwcRequest(&surface);
+    CHECK(r.f.requestUbwc(u) == kPianoDpuFlipShown && r.f.current.ubwc);
+    overlay::RouteRefusal why;
+    CHECK(r.f.cursorRoute(&why));
+    auto c = cursorReq(&glyph);
+    CHECK(r.f.requestCursor(c) == R::shown && !c.routeReason);
+    checkCursorStage(r, true);
+    CHECK((r.dpu.act(0, kOpMode) & 1u) && (r.dpu.act(1, kOpMode) & 1u) && (r.dpu.act(1, kSrcFormat) >> 30) == 2);
+    CHECK(r.f.cursorRoute(&why));
+    // A base that lost either half of the decoder program is still refused.
+    const uint64_t vig0 = kMdp + kPipes[0].base;
+    const uint32_t op = r.dpu.regs[vig0 + kOpMode], format = r.dpu.regs[vig0 + kSrcFormat];
+    r.dpu.regs[vig0 + kOpMode] = op & ~1u;
+    CHECK(!r.f.cursorRoute(&why) && why.check == PianoDpuRouteCheck::pipeOpMode && why.expected == op);
+    r.dpu.regs[vig0 + kOpMode] = op;
+    r.dpu.regs[vig0 + kSrcFormat] = format & ~kFormatFrameMask;
+    CHECK(!r.f.cursorRoute(&why) && why.check == PianoDpuRouteCheck::pipeFormat && why.expected == format);
+    r.dpu.regs[vig0 + kSrcFormat] = format;
+    // Back to the linear surface under the visible cursor: the linear words are the route's again.
+    auto linear = req(&surface);
+    CHECK(r.f.request(linear) == kPianoDpuFlipShown && !r.f.current.ubwc && !(r.dpu.act(0, kOpMode) & 1u));
+    CHECK(r.f.cursorRoute(&why));
+    c = cursorReq(&glyph, 1590, 200);
+    CHECK(r.f.requestCursor(c) == R::shown);
+    CHECK(r.f.clearCursor());
+    r.f.revert("model done");
+    checkRestoredRgb(r, uint32_t(kSplash), true);
+    CHECK(!surface.refs && !glyph.refs);
+  }
+  {
+    Rig r;
+    r.f.cfg.ubwcScanout = true;
+    CHECK(r.ready());
+    const uint64_t vig0 = kMdp + kPipes[0].base, vig1 = kMdp + kPipes[1].base;
+    r.dpu.regs[vig0 + kUbwcError] = 2;   // left by the boot loader
+    r.dpu.ubwcClearReadsBack = true;
+    FakeSurface surface(0x8d0000000ull, kUbwcBytes);
+    auto u = ubwcRequest(&surface);
+    CHECK(r.f.requestUbwc(u) == kPianoDpuFlipShown && r.f.current.ubwc);
+    CHECK(r.dpu.rd(vig0 + kUbwcError) == 0x80000000u && !r.hw.said("UBWC decode error"));
+    r.f.watch();
+    CHECK(r.f.state == State::ready && r.f.watching());
+    r.dpu.regs[vig1 + kUbwcError] = 0x80000001u;
+    r.f.watch();
+    CHECK(r.hw.said("VIG1: UBWC decode error status 80000001") && r.f.state == State::failed && !surface.refs);
+    checkRestoredRgb(r, uint32_t(kSplash), true);
   }
 }
 
@@ -3825,6 +3912,7 @@ int main(int argc, char **argv)
   testUbwcAdmission();
   testUbwcProgram();
   testUbwcRecovery();
+  testUbwcCursorAndStatus();
   testUbwcAfterScaling();
 #ifndef PIANO_DPU_YUV_MAIN
   testUbwcAfterVideo();
