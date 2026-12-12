@@ -99,6 +99,13 @@ RTC_SANITIZERS=(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit
   "$P/tests/critical_host.cpp" -o "$T/critical_host"
 "$T/critical_host" || { echo "Error: PianoPower critical battery host tests failed" >&2; exit 1; }
 "$T/battery_host" || { echo "Error: PianoPower battery host tests failed" >&2; exit 1; }
+# ChargerData's reasons from the real policy, the root domain's AC adaptor mirror and the external power's debounce (ChargerData.h,
+# AcDebounce.c: piano-power-ps-acsync / piano-power-ps-acdebounce), under ASan/UBSan
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=all -I "$P" -c "$P/AcDebounce.c" -o "$T/AcDebounce_san.o"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=all -I "$P" -c "$P/ChargePolicy.c" -o "$T/ChargePolicy_acsync_san.o"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=all -I "$P" \
+  "$P/tests/chargerdata_acsync_host.cpp" "$T/AcDebounce_san.o" "$T/ChargePolicy_acsync_san.o" -o "$T/chargerdata_acsync_host"
+PIANO_TEST_NO_REAL_DEVICE=1 "$T/chargerdata_acsync_host" || { echo "Error: PianoPower ChargerData / AC sync host tests failed" >&2; exit 1; }
 bash "$P/tests/run-battery-health-host.sh"
 # The DSP client contract (package/include/PianoAdspContract.h): the QRTR port table against the router codec, the health pieces and
 # the quiet flag (QrtrPorts.c, AdspHealth.h), the charger codec's "configured", GLINK's late registration (QcomGlink.c).
@@ -183,7 +190,7 @@ esac
 python3 "$D/tooling/k27/build-native-kext.py" PianoPower "$P/PianoPower.cpp" "$P/PianoAdsp.cpp" "$P/PianoBattery.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
   "$P/PianoMca.c" "$P/ChargePolicy.c" "$P/ChargePumpSession.c" "$P/PianoQrtr.c" "$P/PianoAdspFirmware.c" "$P/QcomSmem.c" "$P/QcomSmp2p.c" "$P/QcomGlink.c" "$P/QcomQmp.c" \
   "$P/QcomRpmh.c" "$P/QcomMdt.c" "$P/QcomQrtr.c" "$P/QrtrPorts.c" "$P/PortEvents.c" "$P/FatVolume.c" "$P/Sm8750Scm.c" "$P/UsbcRelay.c" \
-  "$P/PianoUsbcRelay.cpp" "$P/ChargeMipps.c" "$O/gen/PianoFwSets.c" ${MIPPS_SRC[@]+"${MIPPS_SRC[@]}"} \
+  "$P/PianoUsbcRelay.cpp" "$P/ChargeMipps.c" "$P/AcDebounce.c" "$O/gen/PianoFwSets.c" ${MIPPS_SRC[@]+"${MIPPS_SRC[@]}"} \
   ${image_flags[@]+"${image_flags[@]}"} -I "$P" -I "$D/package/common" -I "$O/gen" --obj "${K27_OBJ:-k27-native-obj}"
 # The imports the KC resolves from the libraries PianoPower.json names: NativeUfs's partition reads, PianoA830's DRV-2 and secure-call
 # lock words (package/include/PianoScmLock.h, docs/scm-lock.md) and its optional LLCC audit gate.

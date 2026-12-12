@@ -371,7 +371,31 @@ hardware. The values (`BatteryMap.h`, host-tested in `tests/battery_host.cpp`):
 | `IsCharging`, `FullyCharged` | on power and the packs take current / both report FC or 100 % |
 | `TimeRemaining`, `AvgTimeToEmpty`, `AvgTimeToFull` | minutes from the charge and the average current; 65535 when it cannot be computed |
 | `AdapterDetails` | Type-C family, 5 V, the Rp current, watts |
+| `ChargerData` | `IsCharging`, `NotChargingReason`, `SlowChargingReason` (below; `ChargerData.h`) |
 | `AtWarnLevel`, `AtCriticalLevel` | always false |
+
+**ChargerData, the root domain's AC adaptor and the AC debounce (2026-12-13, `[PianoAcSyncV1]`; host-tested in
+`tests/chargerdata_acsync_host.cpp`, not run on the tablet).** Clean-room from the behaviour the BSD-2-Clause-Patent UniXNU-sheng
+port shows (its `ChargerData` dictionary, its root-domain AC sync and its AC debounce), on piano's own policy:
+
+- `ChargerData` (`ChargerData.h`) explains a connected source that does not charge, so powerd and the menu bar no longer have only
+  a bare "AC attached; not charging". `NotChargingReason` (0 while charging or on battery): `0x8` the charge pause (`cfg.pause`),
+  `0x400000` the charge limit's SoC hold (stop 80 / resume 75 or the user's limit; the policy itself is unchanged), `0x2` a
+  temperature stop or a board thermistor holding the input (connector >= 60 degC: 100 mA; charger >= 85 degC: 500 mA), `0x4` the
+  charging restart (`cfg.kick`) with the enable at 0, `0x1` anything else. `SlowChargingReason` (charging only): `0x1` a board
+  thermistor caps the input, `0x2` an SDP computer port (the 500 mA row). The values are this driver's; one value, the highest-priority
+  reason, in that order.
+- `piano-power-ps-acsync` (default 1) tells `IOPMrootDomain` the published external power: `receivePowerNotification(
+  kIOPMSetACAdaptorConnected | kIOPMSetValue)` on power, `kIOPMSetACAdaptorConnected` alone on battery (`IOPMPrivate.h`; xnu's
+  handler takes `acAdaptorConnected = (msg & kIOPMSetValue) != 0`). The kernel starts with `acAdaptorConnected = true`, so a tablet
+  booted on battery stayed "on AC" for CPU PM, BSD's power source and the clamshell rules; now it is told at the first publication
+  and on each edge, never twice for the same value. PianoPolicy (`piano-policy=2` with a lid configuration) mirrors the same value
+  from `ExternalConnected`; the two agree and the kernel ignores a repeat. Line: `battery: root domain AC adaptor ...`.
+- `piano-power-ps-acdebounce` (default 1, `AcDebounce.c`): an attach is published at once and so is a disconnect the UCSI PPM status
+  (fresh) reports, or our own bus; a drop of the firmware's online flag alone (a PD 5 V -> 9 V or PPS renegotiation blip) keeps
+  `ExternalConnected` at 1 (not charging, no time to empty) until two observations at least 450 ms apart read no source, the loop
+  observing again 500 ms after each. Lines: `ps: external power ...`, `ps: no source seen ... held at 1`,
+  `ps: a source again before the drop was confirmed: a renegotiation blip absorbed`.
 
 **How macOS finds it** (xnu source, `iokit/Kernel`): `IOPMrootDomain` and powerd look for services of class `IOPMPowerSource`;
 `updateStatus()` copies the values into the registry and sends `kIOPMMessageBatteryStatusHasChanged`. The class is named

@@ -84,6 +84,8 @@
 #include <sys/sysctl.h>
 #include "GaugeAlerts.h"
 #include "PianoBattery.h"
+#include "AcDebounce.h"        // the published external power's debounce and root domain mirror (piano-power-ps-acdebounce/-acsync)
+#include "ChargerData.h"       // ChargerData's reasons from the policy (PianoBattery.cpp)
 #include "CriticalBattery.h"   // the orderly shutdown at critical battery (piano-power-crit; k27 0088)
 #include "Servreg.h"
 #include "RtcReadout.h"
@@ -125,6 +127,7 @@ struct Args {
   uint32_t level, period, gauge, write, hv, b4pd, unsuspend, ps, psFloor, psInject, board, ucsi, pdoMca;
   bool pdoCanon;                         // piano-power-pdo-canon=1: a firmware list out of source order by its fixed objects
   bool psGuard, psFields, psHealth;
+  bool psAcSync, psAcDebounce;           // AcDebounce.h: the root domain's AC mirror, the online flag's drop debounce
   uint32_t policy, rp, health, healthStop, healthResume;
   uint32_t ramp, rpMax, writeMs, kick, ownBus;
   uint32_t wdog, chgen, chgfix, chgwatch;
@@ -259,6 +262,8 @@ void readArgs()
   if (gArgs.psFloor > 50) gArgs.psFloor = 50;
   gArgs.psInject = bootArg("piano-power-ps-inject", 0); // deterministic bad first publisher cycles for CHGUI A/B
   gArgs.psGuard = bootArg("piano-power-ps-guard", 1) != 0; // keep the plausibility gate on unless explicitly testing the bug
+  gArgs.psAcSync = gArgs.ps && bootArg("piano-power-ps-acsync", 1) != 0;          // IOPMrootDomain AC adaptor mirror (AcDebounce.h)
+  gArgs.psAcDebounce = gArgs.ps && bootArg("piano-power-ps-acdebounce", 1) != 0;  // PD/PPS renegotiation blips (AcDebounce.h)
   // The orderly shutdown at critical battery (CriticalBattery.h; needs piano-power-ps=1 for its readings): 0 off, 1 everything but
   // the shutdown request (logged "would"), 2 act. Limits and mode are live (machdep.piano_power_crit*).
   gArgs.crit = bootArg("piano-power-crit", 2);
@@ -924,6 +929,9 @@ class PianoPower : public IOService {
   ChargeLink fLink;
   uint64_t fPackMs = 0;                       // when the packs were last read (the decisions take them for 3 periods)
   uint32_t fPsPublishCycles = 0;              // publisher cycles, including deterministic ps-inject A/B cycles
+  PianoAcDebounce fAcDebounce{};              // piano-power-ps-acdebounce (AcDebounce.h): the published external power
+  uint64_t fAcRecheckDue = 0;                 // a pending drop's next observation (0: none)
+  void debounceExternal(BatteryValues &v, const PackReading &published, int gone, uint64_t t);
   IOService *fThermal = nullptr;              // PianoThermal, for its board temperatures (looked up every 10 s until found)
   uint64_t fThermalLookupMs = 0;
   bool fThermalNoted = false;
@@ -1060,6 +1068,11 @@ bool PianoPower::start(IOService *provider)
          "Type-C state, refreshed every %u s%s%s%s", gArgs.period, gArgs.psFloor ? "; the percentage shown on battery stays at least " : "",
          gArgs.psFloor ? "the floor (piano-power-ps-floor)" : "",
          gArgs.psInject ? (gArgs.psGuard ? "; ps-inject is guarded" : "; ps-inject guard DISABLED (bug reproduction)") : "");
+  if (gArgs.ps)
+    note("piano-power-ps-acsync=%u piano-power-ps-acdebounce=%u [PianoAcSyncV1]: ChargerData (IsCharging, NotChargingReason, "
+         "SlowChargingReason) on the battery; IOPMrootDomain told the AC adaptor at the first publication and on each edge; "
+         "a drop of the online flag without a UCSI disconnect published after %u observations %u ms apart (an attach at once)",
+         gArgs.psAcSync, gArgs.psAcDebounce, PIANO_AC_CONFIRMS, PIANO_AC_MIN_STEP_MS);
   if (gArgs.ps) {
     __atomic_store_n(&gCritMode, int(gArgs.crit), __ATOMIC_RELEASE);
     __atomic_store_n(&gCritPct, int(gArgs.critPct), __ATOMIC_RELEASE);
@@ -2822,6 +2835,9 @@ void PianoPower::publishBattery(uint64_t t, const PortState *port)
   sourcing.ok = true;   // a known port with no external source, even when the PMIC read failed
   BatteryValues v = mapBattery(fPack, 2, published, ownBusNow ? &sourcing : port,
                                gArgs.psFloor, &real, nowSec, gArgs.psGuard);
+  // A disconnect that must not be debounced (AcDebounce.h): the UCSI PPM status, fresh, reports the partner gone; or our own bus.
+  const int acGone = ownBusNow ? PIANO_AC_GONE_OWN_BUS :
+                     piano_contract_status_fresh(&fContract, nowMs()) && !fContract.connected ? PIANO_AC_GONE_UCSI : PIANO_AC_GONE_NONE;
   if (fPolicyOn) {
     const PianoChargeState &s = fLink.st;
     v.healthEnabled = fLink.cfg.limit != 0; v.healthStop = fLink.cfg.stop_pct; v.healthResume = fLink.cfg.resume_pct;
@@ -2849,6 +2865,7 @@ void PianoPower::publishBattery(uint64_t t, const PortState *port)
       fUsbInDisagree = true;
     }
     if (!ownBusNow && (ucsiPower || busPower)) v.external = v.chargeCapable = true;
+    debounceExternal(v, published, acGone, t);
     const bool enableKnown = piano_mca_has(&fMca, McaChargeEnable);
     const bool enable = enableKnown && fMca.value[McaChargeEnable] == 1;
     v.healthApplied = enableKnown && !s.pending && !fMca.queued && enable == (fLink.plan.charge != 0);
@@ -2872,6 +2889,9 @@ void PianoPower::publishBattery(uint64_t t, const PortState *port)
     // desired charge vote. A health stop never means FullyCharged.
     v.charging = v.external && fBattery.charging && enable && fBattery.currentMa >= 50;
     if (!v.charging) v.timeToFull = v.timeRemaining = kTimeUnknown;
+    mapChargerHolds(v, s, fLink.plan);   // ChargerData's reasons (ChargerData.h)
+  } else {
+    debounceExternal(v, published, acGone, t);
   }
   if (v.implausible) {
     fLog.ps.seen = false;
@@ -2889,6 +2909,7 @@ void PianoPower::publishBattery(uint64_t t, const PortState *port)
   critStep(&v);
   if (gArgs.psFields) mapGaugeBatteryFields(v, fPack);
   v.packHealth = gArgs.psHealth;
+  v.rootAcSync = gArgs.psAcSync;
   pianoBatteryUpdate(this, v);
   char text[512];
   auto line = [&](bool console, const char *fmt, auto... args) {
@@ -2900,6 +2921,47 @@ void PianoPower::publishBattery(uint64_t t, const PortState *port)
     IOLockLock(gChargeLogLock);
     strlcpy(gPsText, text, sizeof gPsText);
     IOLockUnlock(gChargeLogLock);
+  }
+}
+
+// piano-power-ps-acdebounce (AcDebounce.h): this publication's external power through the debounce. An attach and an explicit
+// disconnect pass at once; a drop of the online flag alone keeps ExternalConnected at 1 (not charging, no time to empty) until it
+// is confirmed, the main loop observing again PIANO_AC_STEP_MS later (fAcRecheckDue).
+void PianoPower::debounceExternal(BatteryValues &v, const PackReading &published, int gone, uint64_t t)
+{
+  if (!gArgs.psAcDebounce || !v.known) return;
+  const bool raw = v.external;
+  const uint8_t before = fAcDebounce.confirms;
+  const PianoAcStep s = piano_ac_debounce_step(&fAcDebounce, nowMs(), raw, gone);
+  fAcRecheckDue = s.recheck_ms;
+  if (s.published && !raw) {
+    v.external = v.chargeCapable = v.acHeld = true;
+    v.charging = false;
+    v.full = published.full || published.socPct >= 100;
+    if (v.clamped) {
+      v.percent = unsigned(published.socPct > 100 ? 100 : published.socPct < 0 ? 0 : published.socPct);
+      v.clamped = false;
+    }
+    v.timeToEmpty = v.timeRemaining = kTimeUnknown;
+  }
+  switch (s.what) {
+  case PIANO_AC_ATTACH: note("[%llus] ps: external power 0 -> 1 (published at once)", t); break;
+  case PIANO_AC_DROP_EXPLICIT:
+    note("[%llus] ps: external power 1 -> 0 at once (%s)", t, gone == PIANO_AC_GONE_OWN_BUS ? "our own bus" : "UCSI: partner disconnected");
+    break;
+  case PIANO_AC_HOLDING:
+    if (s.confirms != before)
+      note("[%llus] ps: no source seen (online flag, no UCSI disconnect): external power held at 1, %u/%u, observed again in %u ms",
+           t, s.confirms, PIANO_AC_CONFIRMS, PIANO_AC_STEP_MS);
+    break;
+  case PIANO_AC_DROP_CONFIRMED:
+    note("[%llus] ps: external power 1 -> 0 (no source in %u observations >= %u ms apart; %u confirmed so far)", t, PIANO_AC_CONFIRMS,
+         PIANO_AC_MIN_STEP_MS, fAcDebounce.confirmed);
+    break;
+  case PIANO_AC_ABSORBED:
+    note("[%llus] ps: a source again before the drop was confirmed: a renegotiation blip absorbed (%u so far)", t, fAcDebounce.absorbed);
+    break;
+  default: break;
   }
 }
 
@@ -4667,6 +4729,14 @@ void PianoPower::run()
       report();
       reportDue = now + uint64_t(gArgs.period) * 1000;
     }
+    if (fAcRecheckDue && now >= fAcRecheckDue && gArgs.ps && !fSleepReports.quiet) {
+      // piano-power-ps-acdebounce: a pending drop's next observation (the port read afresh, as a report does)
+      fAcRecheckDue = 0;   // publishBattery sets it again while the drop is still pending
+      PortState rp;
+      const bool rpHave = fSpmi && fCharger.found;
+      if (rpHave) rp = readPort(gIo, fCharger);
+      publishBattery((now - fStartMs) / 1000, rpHave && rp.ok ? &rp : nullptr);
+    }
     if (fReadyWarnDue && now >= fReadyWarnDue) {
       fReadyWarnDue = 0;
       if (fMca.icl_set == 0 && gArgs.write)
@@ -4686,6 +4756,7 @@ void PianoPower::run()
       if (fPolicyOn && now + floorMs < next) next = now + floorMs;
     }
     if (fReadyWarnDue && fReadyWarnDue < next) next = fReadyWarnDue;
+    if (fAcRecheckDue && gArgs.ps && !fSleepReports.quiet && fAcRecheckDue < next) next = fAcRecheckDue;
     if (fWdog.nextDue() && fWdog.nextDue() < next) next = fWdog.nextDue();
     if (fChgEn.nextDue() && fChgEn.nextDue() < next) next = fChgEn.nextDue();
     // The watch and its recovery keep their deadlines through the pause. Only consider them when their work can run.

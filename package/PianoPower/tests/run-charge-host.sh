@@ -57,6 +57,14 @@ run_charge_test() {
     cp_driver_host_san)
       compile_and_run "$1" "${san[@]}"
       ;;
+    chargerdata_acsync_host_san)
+      # ChargerData's reasons from the real policy, the root domain's AC mirror, the external power's debounce (AcDebounce.c).
+      local f
+      for f in AcDebounce ChargePolicy; do
+        "${CC:-cc}" -std=c11 -Wall -Wextra -Werror "${san[@]}" -I "$P" -c "$P/$f.c" -o "$T/${f}_acsync.o" || return
+      done
+      PIANO_TEST_NO_REAL_DEVICE=1 compile_and_run "$1" "${san[@]}" "$T/AcDebounce_acsync.o" "$T/ChargePolicy_acsync.o"
+      ;;
     cp_session_host|charge_parity_host)
       "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$P" -c "$P/ChargePumpSession.c" -o "$T/${1}_session.o"
       compile_and_run "$1" -I "$D/package/include" "$T/${1}_session.o" "$T/ChargePolicy.o" || return
@@ -101,7 +109,7 @@ run_charge_sim() {
 
 tests=(log_quiet_host power_host_san policy_host contract_link_host pdo_firmware_host fastcharge_host contract_host contract_init_host
        cp_driver_host cp_driver_host_san cp_session_host cp_session_host_san loan_settle_host charge_parity_host battery_host
-       charge_state_host power_buck_health_stress_host fwset_mca_host pps_buck_hv2_audit_host fw_source_host)
+       charge_state_host power_buck_health_stress_host fwset_mca_host pps_buck_hv2_audit_host fw_source_host chargerdata_acsync_host_san)
 jobs=$(host_job_limit)
 if (( jobs == 1 )); then
   run_host_jobs "$T" run_charge_test "${tests[@]}"

@@ -51,6 +51,12 @@ struct BatteryValues {
   bool adapterPd = false;      // the numbers come from a PD contract, not just a Type-C Rp
   unsigned adapterMv = 0, adapterMa = 0, adapterWatts = 0;
   uint32_t adapterFamily = 0;  // kIOPSFamilyCode value: 0xe0004009 USB Type-C (UniXNU-sheng ShengBattmgr.c's table)
+  // ChargerData (ChargerData.h): why a connected source does not charge, or charges slowly; the publisher sets them from the
+  // policy's last decision (all false without the policy: a connected source that does not charge is the generic reason)
+  bool holdSoc = false, holdThermal = false, holdRestart = false, holdPause = false;
+  bool slowThermal = false, slowPort = false;
+  bool acHeld = false;         // AcDebounce.h: ExternalConnected kept at 1 while a drop of the online flag awaits confirmation
+  bool rootAcSync = false;     // piano-power-ps-acsync: PianoBattery.cpp mirrors external to IOPMrootDomain (AcDebounce.h)
 
   int systemTimeRemaining() const { return gaugeFields && timeRemaining == kTimeUnknown ? -1 : int(timeRemaining); }
 };

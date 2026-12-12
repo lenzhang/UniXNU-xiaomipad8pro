@@ -15,18 +15,42 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+#include <IOKit/pwr_mgt/IOPMPrivate.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include "PianoBattery.h"
+#include "AcDebounce.h"
 #include "BatteryHealthData.h"
+#include "ChargerData.h"
 
 using namespace pianopower;
 
+static_assert(PIANO_IOPM_SET_VALUE == kIOPMSetValue && PIANO_IOPM_SET_AC_ADAPTOR_CONNECTED == kIOPMSetACAdaptorConnected,
+              "AcDebounce.h's IOPMrootDomain::receivePowerNotification bits");
+
 namespace {
 IOService *gOwner;   // PianoPower (PianoBattery.h): the native ShipChargeLimitData write is forwarded to its transaction
+PianoAcRootSync gRootAc;   // what IOPMrootDomain was last told about the AC adaptor (AcDebounce.h)
+
+// piano-power-ps-acsync: tell the root domain the published external power once at the first publication (its acAdaptorConnected
+// starts true: a tablet booted on battery would stay "on AC" to the kernel's CPU PM, BSD power source and clamshell rules) and on
+// every change of it afterwards; nothing while it already knows. No root domain yet: the next publication tries again.
+void syncRootAc(const BatteryValues &v)
+{
+  uint32_t msg = 0;
+  if (!v.rootAcSync || !piano_ac_root_sync_due(&gRootAc, v.external, &msg)) return;
+  IOPMrootDomain *root = IOService::getPMRootDomain();
+  if (!root) return;
+  const bool first = !gRootAc.sent;
+  root->receivePowerNotification(msg);
+  piano_ac_root_sync_done(&gRootAc, v.external);
+  IOLog("PianoPower: battery: root domain AC adaptor %s (%s, receivePowerNotification %#x)\n",
+        v.external ? "connected" : "disconnected", first ? "first publication" : "edge", msg);
+}
 }  // namespace
 
 class AppleSmartBattery : public IOPMPowerSource {
@@ -170,6 +194,22 @@ class AppleSmartBattery : public IOPMPowerSource {
       OSSafeReleaseNULL(rawKey);
       adapter->release();
     }
+    {   // ChargerData (ChargerData.h): whether it charges and, with a source connected, why not or why slowly
+      const ChargerDataPub cd = chargerData(v);
+      OSDictionary *charger = OSDictionary::withCapacity(3);
+      OSNumber *notCharging = OSNumber::withNumber(cd.notChargingReason, 32),
+               *slowCharging = OSNumber::withNumber(cd.slowChargingReason, 32);
+      if (charger && notCharging && slowCharging) {
+        charger->setObject("IsCharging", cd.isCharging ? kOSBooleanTrue : kOSBooleanFalse);
+        charger->setObject("NotChargingReason", notCharging);
+        charger->setObject("SlowChargingReason", slowCharging);
+        const OSSymbol *key = OSSymbol::withCString("ChargerData");
+        if (key) {setPSProperty(key, charger); OSSafeReleaseNULL(key);}
+      }
+      OSSafeReleaseNULL(slowCharging);
+      OSSafeReleaseNULL(notCharging);
+      OSSafeReleaseNULL(charger);
+    }
   }
 };
 
@@ -251,6 +291,7 @@ bool pianoBatteryUpdate(IOService *owner, const BatteryValues &v)
     updateHealthPack(b, v);
     b->registerService();
     gBattery = b;   // the attachment keeps it; this reference is the driver's
+    syncRootAc(v);
     IOLog("PianoPower: battery: AppleSmartBattery (IOPMPowerSource) published: %u %%, %s%s\n", v.percent,
           v.external ? (v.charging ? "on power, charging" : v.full ? "on power, full" : "on power, not charging") : "on battery",
           v.clamped ? " (shown at the floor)" : "");
@@ -259,5 +300,6 @@ bool pianoBatteryUpdate(IOService *owner, const BatteryValues &v)
   updateHealthPack(gBattery, v);
   gBattery->apply(v);
   gBattery->updateStatus();
+  syncRootAc(v);
   return true;
 }

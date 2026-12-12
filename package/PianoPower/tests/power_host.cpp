@@ -1791,9 +1791,12 @@ static void testAcEvidence()
     CHECK(code.find("const bool busPower = fwUsbOnline;") != std::string::npos);
     CHECK(code.find("cxUsbInPlugged(fCxLast)") != std::string::npos);
     CHECK(code.find("McaBusVoltage) && fMca.value[McaBusVoltage] >= 4000000") == std::string::npos);
-    CHECK(countIn(code, "v.external =") == 1);   // the one override ...
+    // the one evidence override, and the debounce's hold (AcDebounce.h, piano-power-ps-acdebounce): the latter only keeps a 1
+    // the debounce itself published while a drop of the online flag awaits confirmation (tests/chargerdata_acsync_host.cpp)
+    CHECK(countIn(code, "v.external =") == 2);
     CHECK(code.find("if (!ownBusNow && (ucsiPower || busPower)) v.external = v.chargeCapable = true;") != std::string::npos);
-    CHECK(countIn(code, "v.chargeCapable =") == 1);   // ... on that same line
+    CHECK(code.find("  if (s.published && !raw) {\n    v.external = v.chargeCapable = v.acHeld = true;\n") != std::string::npos);
+    CHECK(countIn(code, "v.chargeCapable =") == 2);   // ... on those same lines
     const std::string map = readKextFile("BatteryMap.h");
     CHECK(!map.empty());
     CHECK(countIn(map, "v.external =") == 1);   // ... and BatteryMap.h's honest base is its only writer
