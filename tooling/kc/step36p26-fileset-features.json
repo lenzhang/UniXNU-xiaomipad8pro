@@ -144,5 +144,10 @@
     "section": ["__TEXT_EXEC", "__text"],
     "symbols": ["_piano_ac_debounce_step", "_piano_ac_root_sync_due", "_piano_ac_root_sync_done"],
     "branches": ["_piano_ac_debounce_step", "_piano_ac_root_sync_due", "_piano_ac_root_sync_done"]
+  },
+  "PianoA830 external in-flight admission up to 6 jobs": {
+    "entry": "com.unixnu.driver.PianoA830",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["2..6 the newest shared slots"]
   }
 }
