@@ -7,6 +7,84 @@
 #include "private_slots.h"
 #include "util/u_dynarray.h"
 
+/* A tile address is often computed before testing the active bit. Only
+ * refine its range at a use dominated by the test. Combine the guarded
+ * loop bound with Mesa's unconditional bounds for the lane and constants.
+ * Saturate rather than assuming the address arithmetic can't wrap. */
+static uint32_t
+active_address_max(nir_shader *nir, struct hash_table *ranges, nir_def *def,
+                   nir_def *guard, unsigned depth)
+{
+   if (!def || def->num_components != 1 || def->bit_size != 32)
+      return UINT32_MAX;
+   uint32_t max = nir_unsigned_upper_bound(nir, ranges, nir_get_scalar(def, 0));
+   if (!depth || nir_def_is_const(def))
+      return max;
+   nir_def *left = tile_operand(def, nir_op_iadd, 0);
+   uint64_t bound;
+   if (left) {
+      nir_def *right = tile_operand(def, nir_op_iadd, 1);
+      bound = (uint64_t)active_address_max(nir, ranges, left, guard, depth - 1) +
+              active_address_max(nir, ranges, right, guard, depth - 1);
+   } else {
+      uint32_t shift;
+      if (tile_literal(tile_operand(def, nir_op_ishl, 1), &shift) && shift < 32) {
+         nir_def *base = tile_operand(def, nir_op_ishl, 0);
+         bound = (uint64_t)active_address_max(nir, ranges, base, guard, depth - 1) << shift;
+      } else {
+         bound = guarded_tile_max(def, guard, depth);
+      }
+   }
+   return MIN2(max, bound);
+}
+
+static bool
+prove_active_reads(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_metadata_require(impl, nir_metadata_dominance);
+   nir_builder b = nir_builder_create(impl);
+   struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
+   bool progress = false;
+   nir_foreach_block(block, impl) {
+      if (block->cf_node.parent->type != nir_cf_node_if)
+         continue;
+      nir_if *branch = nir_cf_node_as_if(block->cf_node.parent);
+      if (block != nir_if_first_then_block(branch))
+         continue;
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_def *cmp = &nir_instr_as_alu(instr)->def;
+         uint32_t limit;
+         if (cmp->num_components != 1 ||
+             !tile_literal(tile_operand(cmp, nir_op_uge, 0), &limit) ||
+             limit >= nir->info.shared_size)
+            continue;
+         nir_def *offset = tile_operand(cmp, nir_op_uge, 1);
+         if (active_address_max(nir, ranges, offset, branch->condition.ssa, 8) > limit)
+            continue;
+         b.cursor = nir_before_instr(instr);
+         nir_def_replace(cmp, nir_imm_true(&b));
+         progress = true;
+      }
+   }
+   _mesa_hash_table_destroy(ranges, NULL);
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+static bool
+can_join_tile_reads(unsigned align_mul, unsigned align_offset, unsigned bits,
+                    unsigned components, int64_t hole, nir_intrinsic_instr *low,
+                    nir_intrinsic_instr *high, void *data)
+{
+   return low->intrinsic == nir_intrinsic_load_shared &&
+          high->intrinsic == nir_intrinsic_load_shared &&
+          !nir_intrinsic_access(low) && !nir_intrinsic_access(high) &&
+          bits == 32 && components <= 4 && !hole &&
+          align_mul >= 4 && !(align_offset & 3);
+}
+
 /* A bottom-tested, zero-based counter. The AIR ushort form retains the
  * truncation as (i + 1) & 0xffff. Require the exit test on the actual
  * backedge value and no other path into the header. Even an early break
