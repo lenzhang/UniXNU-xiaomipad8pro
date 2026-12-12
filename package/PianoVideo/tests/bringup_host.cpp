@@ -31,6 +31,7 @@ using ppnum_t = unsigned int;
 #include <CommonCrypto/CommonDigest.h>
 #include "VideoBringup.h"
 #include "VideoDirect.h"
+#include "VideoEncodeContract.h"
 #include "RamModel.h"
 #include "Wide8k.h"
 
@@ -2033,6 +2034,178 @@ static void testPixelBank()
   std::puts("PianoVideo pixel bank: routes, guards, sparse retarget, fault attribution, retire, teardown and one-bank fallback PASS");
 }
 
+// Reconstruct the pre-fix port-only split independently of the placement rule.
+// Only the primary run needs populating for the two walks of the captured FAR.
+static void testEncoderReconFault()
+{
+  Run x(6);
+  x.m->pixelTableAvailable = x.m->sparseArena = true;
+  auto &core = *x.b;
+  CHECK(x.go() == kOk && core.retireArena(x.mem) == kOk);
+  SessionMemory old;
+  enc::Geometry g;
+  session::Layout buffers, primary;
+  CHECK(g.configure(1920, 1080, enc::CodecEncodeAvc, enc::RcCq) && enc::buildLayout(buffers, g));
+  for (unsigned i = 0; i < buffers.used; ++i) {
+    const auto &b = buffers.buf[i];
+    if (b.port != enc::PortRaw) CHECK(primary.add(b.type, b.index, b.capacity, b.port));
+  }
+  CHECK(primary.place(0x80400000) && primary.arenaBytes() == 68u << 20);
+  auto &l = old.layout;
+  l = primary;
+  l.pixelBank = true;
+  l.bytes = l.split = primary.arenaBytes();
+  for (unsigned i = 0; i < enc::kRaws; ++i) CHECK(l.add(enc::BufRaw, i, g.rawBytes, enc::PortRaw));
+  CHECK(l.placeRuns(0x80400000, 0x00200000) && l.runBytes(1) == 14u << 20 && l.backedBytes() == 85983232);
+  old.encoding = &g;
+  old.encoderId = 0x56360018;
+  CHECK(x.m->arenaAlloc(old.arena, core.dma, l.backedBytes(), l));
+  CHECK(session::buildArena(core.tables, primary, old.arena.arenaPages));
+  core.arenaLeased(old);
+  const auto &dpb = *l.find(enc::BufDpb, 0);
+  constexpr uint32_t far = 0x83a7f000;
+  CHECK(dpb.iova() == 0x83a7c000 && dpb.size == 12636160 && dpb.port == 1 && dpb.iova() + 0x3000 == far);
+  CHECK(core.arenasLive() == 1 && core.arenaAt(far) && !core.arenaAt(far, true));
+  uint64_t pa = 0;
+  CHECK(x.m->translate(0x1940, far, &pa) && pa == old.arena.arenaPages[dpb.off / 4096 + 3]);
+  CHECK(!x.m->translate(0x1947, far, &pa));
+  enc::EncodeSelfTest<Bringup<Model>> tx(core, l);
+  tx.sessionId = old.encoderId;
+  tx.streaming = true;
+  tx.stage(enc::Frames);
+  CHECK(tx.pump() == kErrFault && tx.r.failedStage == 6 && core.rep.pixelFsr == 2 && !core.rep.primaryFsr);
+  CHECK(std::any_of(x.m->lines.begin(), x.m->lines.end(), [](const auto &line) {
+    return line.find("83a7f000 bank pixel other-bank encoder 56360018 DPB[0] port 1 payload +0x3000") != std::string::npos;
+  }));
+  CHECK(core.retireArena(old) == kErrSmmu && core.arenasLive() == 1);
+  quiet(*x.m, "encoder recon fault");
+  std::puts("PianoVideo encoder: reproduced 83a7f000 DPB[0]+0x3000 on pixel SID, stage 6 fault and retained ownership PASS");
+}
+
+static void testEncoderRaw(Run &x, const enc::Geometry &g, uint32_t format)
+{
+  auto &core = *x.b;
+  const auto &l = x.mem.layout;
+  const auto &slot = *l.find(enc::BufRaw, 0);
+  const bool bgra = format == enc::kBgra, full = format == enc::k420f;
+  const uint32_t row = g.width * (bgra ? 4 : g.tenBit ? 2 : 1);
+  const uint32_t uv = 512 + row * g.height;
+  const uint32_t bytes = uv + (bgra ? 0 : row * (g.height / 2));
+  const session::DirectSurface packed{bytes, {512, uv}, {row, row}};
+  CHECK(enc::planRawInput(format, packed, g, full).refused);
+  std::vector<uint8_t> source(bytes, 0x55), staged(g.rawBytes), target(g.rawBytes);
+  const enc::InputPlane planes[] = {{512, row}, {uv, row}};
+  const enc::InputView view{source.data(), source.size(), format, g.width, g.height, planes, bgra ? 1u : 2u};
+  CHECK(enc::copyEncoderInput(view, staged.data(), staged.size(), g, full));
+  if (format == enc::k420v && g.height == 1080) {
+    CHECK(uv == 2074112 && bytes == 3110912 && g.uvOffset == 2088960 && g.rawBytes == 3133440);
+    CHECK(staged[2073599] == 0x55 && !staged[2073600] && !staged[g.uvOffset - 1] && staged[g.uvOffset] == 0x55);
+  }
+
+  // The sparse model needs a CPU view only for the slot we actually submit.
+  SessionArena backing = x.mem.arena;
+  backing.arena = nullptr;
+  backing.owner = target.data();
+  backing.view = [](void *p, const session::Buffer &b) -> volatile uint8_t * {
+    return b.type == enc::BufRaw && !b.index ? static_cast<uint8_t *>(p) : nullptr;
+  };
+  enc::EncodeSelfTest<Bringup<Model>> tx(core, x.mem.layout);
+  tx.g = g;
+  tx.backing = &backing;
+  tx.sessionId = x.m->fw.session = x.mem.encoderId;
+  tx.streaming = tx.outputStarted = true;
+  tx.bindInputBank();
+  CHECK(!tx.submitStream(staged.data(), g.rawBytes, 1) && target == staged);
+  CHECK(core.tx[12] == 2 && core.tx[18] == slot.iova() && core.tx[23] == g.rawBytes);
+  tx.completion(core.tx + 8);  // echo the descriptor as EBD
+  CHECK(!tx.r.error && !slot.queued);
+
+  const session::DirectSurface aligned{g.rawBytes, {0, g.uvOffset}, {g.stride, g.stride}};
+  const auto plan = enc::planRawInput(format, aligned, g, full);
+  if (bgra) { CHECK(plan.refused); return; }
+  CHECK(!plan.refused && plan.pages == g.rawBytes / 4096);
+  std::vector<uint64_t> pages(plan.pages);
+  for (unsigned i = 0; i < pages.size(); ++i) pages[i] = 0xa00000000ull + 4096ull * i;
+  enc::DirectInput pin{pages.data(), staged.data(), plan.pages, [](enc::DirectInput *) { return true; }};
+  auto *input = &pin;
+  auto &sync = x.m->R(kSmmu + (l.pixelBank ? core.pixelPlan : core.plan).cb() + vsmmu::kTlbSync);
+  auto &primary = x.m->R(kSmmu + core.plan.cb() + vsmmu::kTlbSync);
+  sync = primary = 0;
+  CHECK(!tx.submitStream(nullptr, g.rawBytes, 2, false, &input) && !input && sync && (!l.pixelBank || !primary));
+  uint64_t pa = 0;
+  const uint32_t last = slot.iova() + slot.size - 1;
+  CHECK(x.m->translate(0x1947, slot.iova(), &pa) && pa == pages.front());
+  CHECK(x.m->translate(0x1947, last, &pa) && pa == pages.back() + 4095);
+  CHECK(!vsmmu::walk(*tx.inputTables, last + 1));
+  sync = 0;
+  tx.completion(core.tx + 8);
+  CHECK(!tx.r.error && sync && (!l.pixelBank || !primary));
+  CHECK(x.m->translate(0x1947, last, &pa) && pa == backing.arenaPages[(slot.off + slot.size - 1) / 4096] + 4095);
+  enc::RetiredInputs retired;
+  tx.takeRetiredInputs(retired);
+  CHECK(retired.input[0] == &pin && retired.release());
+}
+
+static void testEncoderArenaMatrix()
+{
+  struct Shape { unsigned height; bool hevc, ten; uint32_t dpb, bytes; };
+  for (const Shape s : {Shape{720, false, false, 0x008e8000, 5804032}, Shape{720, true, false, 0x00780000, 5804032},
+                        Shape{1080, false, false, 0x00e10000, 12636160}, Shape{1080, true, false, 0x00e10000, 12636160},
+                        Shape{2160, false, false, 0x03dec000, 50434048}, Shape{2160, true, false, 0x031e0000, 50434048},
+                        Shape{720, true, true, 0x00ed4000, 8130560}, Shape{1080, true, true, 0x01e0c000, 16879616},
+                        Shape{2160, true, true, 0x071c8000, 67407872}}) {
+    for (bool split : {true, false}) {
+      Run x(6);
+      x.m->pixelTableAvailable = split;
+      x.m->sparseArena = true;
+      auto &core = *x.b;
+      enc::Geometry g;
+      CHECK(g.configure(s.height * 16 / 9, s.height, s.hevc ? enc::CodecEncodeHevc : enc::CodecEncodeAvc, enc::RcCq, s.ten));
+      x.mem.encoding = &g;
+      x.mem.encoderId = 0x56360018;
+      const auto &l = x.mem.layout;
+      CHECK(x.go() == kOk && l.pixelBank == split && core.arenasLive() == 1);
+      CHECK(l.used <= enc::kLayoutSlots);
+      for (unsigned i = 0; i < l.used; ++i) {
+        const auto &b = l.buf[i];
+        const bool pixel = b.type == enc::BufDpb || b.type == enc::BufRaw || b.type == enc::BufVpss;
+        const auto &table = split && pixel ? core.dma.pixel : core.tables;
+        const auto &other = pixel ? core.tables : core.dma.pixel;
+        uint64_t pa = 0;
+        for (uint32_t off : {0u, b.capacity - 1}) {
+          CHECK(x.m->translate(pixel ? 0x1947 : 0x1940, b.iova() + off, &pa));
+          CHECK(pa == x.mem.arena.arenaPages[(b.off + off) / 4096] + off % 4096);
+          if (split) CHECK(!vsmmu::walk(other, b.iova() + off));
+        }
+        const uint32_t guard = b.iova() + ((b.capacity + 16383) & ~16383u);
+        for (uint32_t at = b.iova() + ((b.capacity + 4095) & ~4095u); at < guard + 16384; at += 4096)
+          CHECK(!vsmmu::walk(table, at));
+        core.faultArenaNote(guard, split && pixel);
+        CHECK(x.m->lines.back().find(" guard ") != std::string::npos);
+      }
+      const auto &dpb = *l.find(enc::BufDpb, 0);
+      CHECK(dpb.port == 1 && dpb.size == s.bytes && (!split || dpb.iova() == s.dpb));
+      uint64_t pa = 0;
+      CHECK(x.m->translate(0x1947, dpb.iova() + 0x3000, &pa) && pa == x.mem.arena.arenaPages[dpb.off / 4096 + 3]);
+      if (split && !s.hevc && s.height == 1080) {
+        CHECK(l.split == 56u << 20 && l.runBytes(1) == 26u << 20);
+        CHECK(!vsmmu::walk(core.tables, 0x83a7f000) && !vsmmu::walk(core.dma.pixel, 0x83a7f000));
+        core.faultArenaNote(0x00e13000, true);
+        CHECK(x.m->lines.back().find("same-bank encoder 56360018 DPB[0] port 1 payload +0x3000") != std::string::npos);
+        core.faultArenaNote(0x83a7f000, false);
+        CHECK(x.m->lines.back().find("run padding") != std::string::npos);
+      }
+      if (s.ten) testEncoderRaw(x, g, enc::kX420);
+      else for (auto f : {enc::k420v, enc::k420f, enc::kBgra}) testEncoderRaw(x, g, f);
+      CHECK(core.retireArena(x.mem) == kOk && !core.arenasLive() && !core.arenaIova.pixelUsedMib());
+      CHECK(!vsmmu::walk(split ? core.dma.pixel : core.tables, dpb.iova()));
+      CHECK(core.teardown() == kOk);
+      quiet(*x.m, "encoder matrix");
+    }
+  }
+  std::puts("PianoVideo encoder: 12 probe cases + 720p and HEVC x420, single/split SID guards, staged RAW, pins and EBD PASS");
+}
+
 static void testEncoderPixelBank()
 {
   using encfixture::StopReturn;
@@ -2757,6 +2930,8 @@ int main()
   testIovaRungFallback();
   testPixelBank();
   testEncoderPixelBank();
+  testEncoderReconFault();
+  testEncoderArenaMatrix();
   testTwoRunSession();
   testArenaMapRefusalNotes();
   testNativeQuarantine();
