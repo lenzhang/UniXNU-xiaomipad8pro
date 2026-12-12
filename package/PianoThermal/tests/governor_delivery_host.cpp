@@ -448,8 +448,8 @@ static void testMaxStats()
   for (unsigned scenario = 0; scenario < 7; ++scenario) {
     sample.accepted(15, 1000 * ms, true);
     if (scenario == 0) sample.missed();
-    if (scenario == 1) sample.accepted(15, 1001 * ms);
-    if (scenario == 2) sample.rebase(15, 1001 * ms);
+    if (scenario == 1) sample.accepted(15, 1000 * ms);
+    if (scenario == 2) sample.rebase(15, 1000 * ms);
     const uint64_t at = scenario == 3 ? 999 : scenario == 4 ? 1099 : 1100;
     sample.observed(15, counts, at * ms, scenario != 5);
     sample.observed(15, counts, 2000 * ms, true);
