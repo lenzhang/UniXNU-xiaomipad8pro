@@ -73,9 +73,13 @@ struct pset {
     struct runq pset_runq;
 };
 struct thread {
-    int state, sched_pri, base_pri, sched_mode, th_sched_bucket, pri_shift, sfi_class, th_bound_pset_id;
+    int state, sched_pri, base_pri, sched_mode, th_sched_bucket, pri_shift, sfi_class;
+    pset_id_t th_bound_pset_id;
     uint64_t last_made_runnable_time, last_run_time;
-    processor_t chosen_processor, last_processor, bound_processor;
+    processor_t chosen_processor, last_processor, bound_processor, queued;
+    bool at_safe_point, started;
+    int wait_event;
+    thread_t handoff_thread;
     struct affinity { processor_set_t aset_pset; } *affinity_set;
 };
 struct processor {
@@ -141,6 +145,7 @@ static bool run_queue_enqueue(run_queue_t r, thread_t t, sched_options_t options
 static thread_t run_queue_dequeue(run_queue_t r, sched_options_t options) {
     CHECK(held && r == &held->pset_runq && r->count && options == SCHED_HEADQ);
     thread_t t = r->jobs[0];
+    t->queued = NULL;
     memmove(r->jobs, r->jobs+1, --r->count * sizeof(t));
     if (!r->count) r->highq = -1;
     return t;
@@ -170,8 +175,39 @@ static void sched_ipi_perform(processor_t p, sched_ipi_type_t type) {
 #define sched_amp_can_update_priority(t) false
 #define sched_amp_update_priority(t) abort()
 #define sched_amp_check_spill(p,t) CHECK(!held && !ecore_set)
-#define thread_set_runq_locked(t,p) pset_assert_locked((p)->processor_set)
-#define thread_assert_runq_null(t) ((void)0)
+#define thread_set_runq_locked(t,p) do { pset_assert_locked((p)->processor_set); (t)->queued = p; } while (0)
+#define thread_assert_runq_null(t) CHECK(!(t)->queued)
+#define thread_get_runq(t) ((t)->queued)
+#define thread_get_runq_locked(t) ((t)->queued)
+#define rt_runq_remove(...) abort()
+static void run_queue_remove(run_queue_t r, thread_t t) {
+    CHECK(run_queue_dequeue(r, SCHED_HEADQ) == t);
+}
+typedef int wait_result_t, thread_handoff_option_t;
+#define THREAD_HANDOFF_SETRUN_NEEDED 1
+#define THREAD_HANDOFF_NONE 0
+#define TH_WAKING 128
+#define NO_EVENT64 0
+#define waitq_is_null(q) true
+#define assert_thread_magic(t) CHECK(t)
+#define ml_get_interrupts_enabled() false
+#define allow_direct_handoff false
+#define thread_reference(t) abort()
+static thread_t locked_thread;
+static void thread_lock(thread_t t) {
+    CHECK(!held && !locked_thread);
+    locked_thread = t;
+}
+static void thread_unlock(thread_t t) {
+    CHECK(!held && locked_thread == t);
+    locked_thread = NULL;
+}
+#define thread_lock_assert(t,l) CHECK(locked_thread == (t))
+static bool thread_unblock(thread_t t, wait_result_t result) {
+    CHECK(t == locked_thread && t->state == TH_WAIT && result == 0);
+    t->state = TH_RUN;
+    return true;
+}
 #define processor_state_update_from_running_thread(p,t,l) pset_assert_locked((p)->processor_set)
 #define processor_state_update_idle(p) ((p)->current_pri = -1)
 #define pset_update_rt_stealable_state(p) pset_assert_locked(p)
@@ -269,7 +305,10 @@ static void reset(bool enabled, bool busy6) {
 }
 
 static int place(thread_t t) {
-    thread_setrun(t, SCHED_PREEMPT | SCHED_TAILQ);
+    thread_lock(t);
+    t->state = TH_WAIT;
+    thread_go(t, 0, false);
+    thread_unlock(t);
     CHECK(!held && t->chosen_processor);
     return t->chosen_processor->cpu_id;
 }
@@ -303,12 +342,17 @@ static void go_idle(int id) {
 static bool reconsider(int id) {
     current = &cpus[id];
     thread_t t = current->active_thread;
-    if (!(csw_check(t, current, AST_NONE) & AST_PREEMPT)) return false;
+    thread_lock(t);
+    bool preempt = csw_check(t, current, AST_NONE) & AST_PREEMPT;
+    thread_unlock(t);
+    if (!preempt) return false;
+    thread_lock(t);
     // User-return AST recheck and the subsequent avoid decision in thread_select.
     CHECK(csw_check(t, current, AST_NONE) & AST_PREEMPT);
     pset_lock(current->processor_set);
     CHECK(sched_amp_thread_avoid_processor(current, t, AST_PREEMPT));
     pset_unlock(current->processor_set);
+    thread_unlock(t);
     return true;
 }
 
@@ -316,7 +360,9 @@ static int redispatch(int src) {
     thread_t t = cpus[src].active_thread;
     go_idle(src);
     t->last_made_runnable_time = t->last_run_time = 55;
+    thread_lock(t);
     thread_setrun(t, SCHED_HEADQ | SCHED_REBALANCE);
+    thread_unlock(t);
     CHECK(!held);
     int target = t->chosen_processor->cpu_id;
     start(target, t);
@@ -336,10 +382,11 @@ static void wave(bool enabled, bool busy6, int misses) {
     }
     bool miss = misses && !enabled;
     bool all_base = busy6 || (misses == 3 && !enabled);
-    stale = false;
     CHECK(first[0] == (busy6 || miss ? 0 : 6));
     CHECK(first[1] == (all_base ? 1 : miss ? 6 : 0));
     CHECK(first[2] == (all_base ? 2 : 1));
+    current = &cpus[7];
+    CHECK(!thread_prepare_for_handoff(&workers[0], THREAD_HANDOFF_NONE));
     go_idle(7); // Model the join at 55 us. No wall-clock measurement here.
     CHECK(signals == (int)enabled);
     CHECK(reconsider(0) == enabled);
@@ -347,10 +394,32 @@ static void wave(bool enabled, bool busy6, int misses) {
     CHECK(reconsider(0));
     CHECK(redispatch(0) == 7);
     CHECK(!reconsider(7));
-    printf("%s pull=%d CPU6=%s%s starts=%d,%d,%d join@55us 0->7 at %s\n",
+    if (all_base && !busy6) {
+        CHECK(!reconsider(1));
+        cpus[1].first_timeslice = false;
+        CHECK(reconsider(1) && redispatch(1) == 6);
+        cpus[2].first_timeslice = false;
+        CHECK(!reconsider(2));
+    }
+    printf("%s pull=%d CPU6=%s%s starts=%d,%d,%d join@55us 0->7%s at %s\n",
            PATCHED ? "0151" : "0150", enabled, busy6 ? "dispatching" : "idle",
            misses == 3 ? " forced stale x3" : misses ? " stale hint" : "", first[0], first[1], first[2],
-           enabled ? "AST" : "quantum");
+           all_base && !busy6 ? " 1->6" : "", enabled ? "AST" : "quantum");
+}
+
+static void handoff(bool enabled) {
+    reset(enabled, true);
+    // A solo join can run its queued owner on the parent CPU even after
+    // thread_setrun chose d0. This bypasses the ordinary idle transition.
+    CHECK(place(&workers[0]) == 0);
+    CHECK(thread_prepare_for_handoff(&workers[0], THREAD_HANDOFF_NONE) == &workers[0]);
+    CHECK(!base.pset_runq.count && !workers[0].queued);
+    CHECK(cpus[0].state == PROCESSOR_DISPATCHING);
+    current->active_thread = &workers[0];
+    on_core(current, &workers[0]);
+    CHECK(current->cpu_id == 7 && !signals && !current->ast);
+    go_idle(0);
+    CHECK(!signals && !held);
 }
 
 #if PATCHED
@@ -400,13 +469,23 @@ static void races(void) {
     go_idle(7);
     CHECK(!signals);
 
-    // d1 disappears while switching locks during initial selection or balance.
+    // d1 disappears while switching locks, or eligibility changes in flight.
     reset(true, false);
     lose = true;
     CHECK(place(&workers[0]) == 0 && !lose);
     spill();
     go_idle(7);
     workers[0].bound_processor = &cpus[0];
+    CHECK(!reconsider(0) && !piano_pull_pending);
+
+    // The CPU changes jobs before the IPI is handled.
+    spill();
+    go_idle(7);
+    current = &cpus[0];
+    struct thread replacement = worker(31);
+    current->active_thread = &replacement;
+    replacement.last_run_time = replacement.last_made_runnable_time;
+    on_core(current, &replacement);
     CHECK(!reconsider(0) && !piano_pull_pending);
 
     // Join beats dispatch. No IPI to a dispatching CPU. At most one local
@@ -422,6 +501,48 @@ static void races(void) {
     workers[0].last_run_time = workers[0].last_made_runnable_time;
     on_core(current, &workers[0]);
     CHECK(!current->ast && !piano_pull_pending && !reconsider(0));
+}
+
+// Permute three d0 dispatch completions and both Prime releases. Each
+// ordering is checked with two AST service orders, after all five events.
+static unsigned schedules;
+static void permutations(int *order, int n) {
+    if (n < 5) {
+        for (int i = n; i < 5; ++i) {
+            int x = order[i];
+            order[i] = order[n];
+            order[n] = x;
+            permutations(order, n+1);
+            order[n] = order[i];
+            order[i] = x;
+        }
+        return;
+    }
+    for (int reverse = 0; reverse < 2; ++reverse) {
+        reset(true, true);
+        for (int i = 0; i < 3; ++i) CHECK(place(&workers[i]) == i);
+        int next = 0;
+        for (int i = 0; i < 5; ++i) {
+            int cpu = order[i];
+            if (cpu >= 6) go_idle(cpu);
+            else start(cpu, &workers[next++]);
+        }
+        CHECK(bit_count(piano_pull_pending) == 2);
+        CHECK(!base.pset_runq.count && !prime.pset_runq.count);
+        int moved = 0;
+        for (int i = 0; i < 3; ++i) {
+            int id = reverse ? 2-i : i;
+            bool requested = cpus[id].ast || bit_test(base.pending_AST_PREEMPT_cpu_mask, id);
+            CHECK(reconsider(id) == requested);
+            if (requested) {
+                CHECK(redispatch(id) == 7-moved);
+                ++moved;
+            }
+        }
+        CHECK(moved == 2 && !piano_pull_pending && signals <= 2);
+        CHECK(!held && !locked_thread);
+        ++schedules;
+    }
 }
 
 static void restrictions(void) {
@@ -476,11 +597,15 @@ static void masks(void) {
 int main(void) {
 #if PATCHED
     CHECK(piano_oryon_prime_pull == 0);
+    int order[] = {0, 1, 2, 6, 7};
+    permutations(order, 0);
+    CHECK(schedules == 240);
     masks();
     restrictions();
     races();
 #endif
     for (int enabled = 0; enabled <= PATCHED; ++enabled) {
+        handoff(enabled);
         wave(enabled, false, 0);
         wave(enabled, false, 1);
         wave(enabled, false, 3);

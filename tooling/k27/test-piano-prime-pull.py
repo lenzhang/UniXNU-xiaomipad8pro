@@ -45,7 +45,10 @@ def extract(kern, patched):
     parts.append(amp[amp.index("TUNABLE(int, piano_oryon_"):amp.index("#endif /* ARM64_BOARD_CONFIG_BCM2837 */")])
     for source, functions in [
         (amp, "sched_amp_pset_init pcores_recommended sched_amp_thread_avoid_processor sched_amp_choose_processor"),
-        (prim, "csw_check_locked csw_check processor_setrun thread_setrun"),
+        (amp, "sched_amp_processor_queue_remove"),
+        (prim, "csw_check_locked csw_check processor_setrun thread_setrun "
+               "thread_allowed_for_handoff thread_go thread_run_queue_remove "
+               "thread_run_queue_remove_for_handoff thread_prepare_for_handoff"),
     ]:
         parts.extend(function(source, f) for f in functions.split())
 
@@ -58,9 +61,12 @@ def extract(kern, patched):
     balance = re.search(r"\.processor_balance\s*=\s*(\w+)", amp)[1]
     parts.append(f"""
 #define sched_amp_processor_balance {balance}
-static void on_core(__unused processor_t processor, __unused thread_t self)
+static void on_core(processor_t processor, thread_t self)
 {{
+    CHECK(processor == current && self == current_thread());
+    thread_lock(self);
 {after}
+    thread_unlock(self);
 }}
 static void idle_tail(processor_t processor)
 {{
@@ -79,8 +85,11 @@ def run(kern, patched, mutants):
     flags = [os.environ.get("CC", "clang"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
              "-I", kern, HERE / "prime-pull-test.c", "-o", exe]
     if not patched:
-        # 0150 leaves spill_pending unused in sched_amp_choose_thread.
-        flags.append("-Wno-unused-but-set-variable")
+        # Localize the upstream dead-store diagnostic to the 0150 function.
+        body = function(code, "sched_amp_choose_thread")
+        code = code.replace(body, '#pragma clang diagnostic push\n'
+                            '#pragma clang diagnostic ignored "-Wunused-but-set-variable"\n'
+                            + body + '#pragma clang diagnostic pop\n')
     path.write_text(code)
     for mode in [["-O2"], ["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]]:
         subprocess.run(flags + mode, check=True)
@@ -89,7 +98,7 @@ def run(kern, patched, mutants):
         return
     changes = [
         ("tie only", "sched_pick_idle_cpu(pset, candidates, -1, false)", "lsb_first(candidates & 128)"),
-        ("skip locked probe", "!verify && !piano_oryon_idle_map", "(!verify || verify) && !piano_oryon_idle_map"),
+        ("skip locked probe", "bool verify = probe ==", "bool verify = false && probe =="),
         ("pull by default", '"piano-oryon-prime-pull", 0', '"piano-oryon-prime-pull", 1'),
         ("binding", "thread->bound_processor != PROCESSOR_NULL ||", "false ||"),
         ("affinity", "thread->affinity_set != AFFINITY_SET_NULL) {\n\t\treturn PROCESSOR_SET_NULL", "false) {\n\t\treturn PROCESSOR_SET_NULL"),
@@ -100,11 +109,14 @@ def run(kern, patched, mutants):
         ("retry loop", "thread->last_made_runnable_time > thread->last_run_time", "true"),
         ("idle retry", "&& became_idle)", "&& true)"),
         ("no delivery", "sched_ipi_perform(dst, ipi);", "(void)ipi;"),
-        ("early unlock", "bit_set(piano_pull_pending, id);", "bit_clear(piano_pull_pending, id);"),
+        ("missing request", "bit_set(piano_pull_pending, id);", "bit_clear(piano_pull_pending, id);"),
         ("ignored busy", "else if (piano_oryon_idle_map(piano_prime_pset))", "else if (true)"),
         ("duplicate AST", "~os_atomic_load(&base->pending_AST_PREEMPT_cpu_mask, relaxed)", "UINT64_MAX"),
         ("stale request", "bit_clear(piano_pull_pending, cpu);", "(void)cpu;"),
         ("migration", "prime_mask & ~pset->perfcontrol_cpu_migration_bitmask", "prime_mask"),
+        ("d0 ownership", "pset_lock(base);\n\tbit_clear(piano_pull_pending", "(void)base;\n\tbit_clear(piano_pull_pending"),
+        ("send under lock", "pset_unlock(base);\n\t\t\t\tsched_ipi_perform(dst, ipi);",
+         "sched_ipi_perform(dst, ipi);\n\t\t\t\tpset_unlock(base);"),
         ("lock order", "pset_unlock(current_pset);", "(void)current_pset;"),
     ]
     for name, old, new in changes:
