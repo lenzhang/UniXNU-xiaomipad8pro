@@ -13,6 +13,8 @@
 #include "tile_induction.h"
 #include "air_reads.h"
 #include "air_packed.h"
+#include "air_vectors.h"
+#include "dense_copy.h"
 #include "ushort.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -1259,6 +1261,107 @@ check_read(enum read_case kind)
    ralloc_free(b.shader);
 }
 
+static nir_def *
+test_ubo(nir_builder *b, unsigned slot, unsigned byte, unsigned n)
+{
+   return nir_load_ubo(b, n, 32, nir_imm_int(b, slot), nir_imm_int(b, byte),
+                       .align_mul = 4, .range_base = byte, .range = 4 * n);
+}
+
+enum copy_case {
+   COPY_RECT, COPY_ALIAS, COPY_SWAP, COPY_SHORT, COPY_SIZE, COPY_LANE, COPY_SIDE, COPY_BASE
+};
+
+static void
+check_copy(enum copy_case kind)
+{
+   nir_builder b = fixture();
+   b.shader->info.shared_size = 0;
+   nir_def *id = nir_load_local_invocation_id(&b);
+   nir_def *group = nir_load_workgroup_id(&b);
+   nir_def *x = nir_iadd(&b, nir_ishl_imm(&b, nir_channel(&b, group, 0), 3), nir_channel(&b, id, 0));
+   nir_def *y = nir_iadd(&b, nir_ishl_imm(&b, nir_channel(&b, group, 1), 3), nir_channel(&b, id, 1));
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *cols = kind == COPY_LANE ? y : nir_imm_int(&b, 16);
+   nir_push_if(&b, nir_iand(&b, nir_ult_imm(&b, y, 13), nir_ult(&b, x, cols)));
+   nir_def *dx = nir_imm_int(&b, 1), *dy = nir_imm_int(&b, 20);
+   nir_def *index = nir_iadd(&b, nir_imul(&b, dy, y), nir_imul(&b, dx, x));
+   nir_def *off = nir_ishl_imm(&b, index, 2);
+   nir_def *size = test_ubo(&b, PIANO_DIRECT_AIR_STORAGE_UBO, kind == COPY_SIZE ? 24 : 8, 1);
+   nir_def *valid = nir_ult(&b, off, nir_iand_imm(&b, size, ~3u));
+   nir_def *desc = nir_bindless_resource_ir3(&b, 32, zero, .desc_set = PIANO_DIRECT_STORAGE_SET);
+   nir_def *read = nir_load_ssbo(&b, 1, 32, desc, nir_bcsel(&b, valid, off, zero),
+                                 .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   nir_def *value = nir_bcsel(&b, valid, read, zero);
+   unsigned byte = (PIANO_ROOT_FIRST_SLOT + 1) * PIANO_ROOT_ENTRY_BYTES;
+   nir_def *words = test_ubo(&b, PIANO_DIRECT_AIR_ROOT_UBO, byte + (kind == COPY_BASE ? 8 : 0), 2);
+   nir_def *addr = nir_pack_64_2x32_split(&b, nir_channel(&b, words, 0), nir_channel(&b, words, 1));
+   nir_def *length = test_ubo(&b, PIANO_DIRECT_AIR_ROOT_UBO, byte + 16, 1);
+   nir_def *last = nir_iadd_imm(&b, length, kind == COPY_SHORT ? -3 : -4);
+   nir_def *fits = nir_iand(&b, nir_uge_imm(&b, length, 4), nir_uge(&b, last, off));
+   nir_def *ptr = nir_iadd(&b, addr, nir_u2u64(&b, nir_iand_imm(&b, off, ~3u)));
+   nir_def *dst = nir_bcsel(&b, fits, ptr, nir_imm_int64(&b, 0));
+   nir_store_global_offset(&b, value, dst, zero, .align_mul = 4);
+   if (kind == COPY_SIDE)
+      nir_store_global_offset(&b, x, dst, zero, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+   nir_opt_copy_prop(b.shader);
+   CHECK(vector_copy(b.shader, kind == COPY_ALIAS ? 0 : 1, kind == COPY_SWAP ? 4 : 2) ==
+         (kind == COPY_RECT));
+   nir_validate_shader(b.shader, "guarded copy");
+   unsigned wide = 0, scalar = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(i, block) {
+         if (i->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(i);
+         if (intr->intrinsic == nir_intrinsic_load_ssbo || intr->intrinsic == nir_intrinsic_store_global ||
+             intr->intrinsic == nir_intrinsic_store_global_offset) {
+            if (intr->num_components == 4 && nir_intrinsic_align_mul(intr) == 16)
+               wide++;
+            if (intr->num_components == 1)
+               scalar++;
+         }
+      }
+   }
+   CHECK(wide == (kind == COPY_RECT ? 2 : 0) && scalar == (kind == COPY_SIDE ? 3 : 2));
+   ralloc_free(b.shader);
+}
+
+static void
+check_global(unsigned delta, bool ordered)
+{
+   nir_builder b = fixture();
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *addr = nir_iadd_imm(&b, nir_u2u64(&b, x), delta);
+   nir_store_global_offset(&b, x, addr, nir_imm_int(&b, 0), .align_mul = 4,
+                           .access = ordered ? ACCESS_VOLATILE : 0);
+   CHECK(nir_shader_intrinsics_pass(b.shader, air_global_offset, nir_metadata_control_flow, NULL) ==
+         (!ordered && (delta == 4 || delta == 8 || delta == 12)));
+   nir_validate_shader(b.shader, "global displacement");
+   ralloc_free(b.shader);
+}
+
+static void
+check_narrow(unsigned high, unsigned width, unsigned shift)
+{
+   nir_builder b = fixture();
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *len = nir_pack_64_2x32_split(&b, x, nir_imm_int(&b, high));
+   nir_def *off = nir_iadd(&b, x, nir_ishl_imm(&b, x, shift));
+   nir_def *last = nir_iadd_imm(&b, len, -(int)width);
+   nir_def *guard = nir_iand(&b, nir_uge_imm(&b, x, 4), nir_uge(&b, last, nir_u2u64(&b, off)));
+   nir_def *mask = nir_pack_64_2x32_split(&b, nir_iand_imm(&b, x, 3), nir_imm_int(&b, high));
+   nir_def *delta = nir_iadd(&b, nir_u2u64(&b, off), nir_ineg(&b, mask));
+   nir_store_global_offset(&b, x, nir_bcsel(&b, guard, delta, len), x, .align_mul = 4);
+   CHECK(nir_shader_alu_pass(b.shader, narrow_span, nir_metadata_control_flow, NULL) ==
+         (!high && width == 4));
+   CHECK(nir_shader_alu_pass(b.shader, fold_masked_subtract, nir_metadata_control_flow, NULL) ==
+         (!high && shift >= 2));
+   nir_validate_shader(b.shader, "low word proofs");
+   ralloc_free(b.shader);
+}
+
 static void
 check_span(unsigned width, uint32_t k, bool dynamic, bool mismatch)
 {
@@ -1970,6 +2073,17 @@ int main(void)
          check_span(w, k, false, false);
          check_span(w, UINT32_MAX - k, false, false);
       }
+   }
+   for (enum copy_case k = COPY_RECT; k <= COPY_BASE; ++k)
+      check_copy(k);
+   for (unsigned i = 0; i <= 16; ++i) {
+      check_global(i, false);
+      check_global(i, true);
+   }
+   for (unsigned i = 0; i < 4; ++i) {
+      check_narrow(0, 4, i);
+      check_narrow(1, 4, i);
+      check_narrow(0, 3, i);
    }
    check_modular(3, 2, 65535, true);
    check_modular(16, 2, 65535, false);
