@@ -123,6 +123,33 @@ void rt_texture_reference(id<MTLDevice> device, id<MTLLibrary> library, id<MTLCo
     std::cout << pixels.size() << " RGBA pixels matched (" << hits << " triangle hits)\n";
 }
 
+void tile_reference(id<MTLDevice> device, id<MTLLibrary> library, id<MTLCommandQueue> queue)
+{
+    // Integer products and sums are exactly representable in FP32.
+    constexpr unsigned count = 2 * 8 * 8;
+    std::array<float, count> a{}, b{}, expected{};
+    for (int i = 0; i < int(count); ++i) {
+        a[i] = float(i % 13 - 6);
+        b[i] = float((i * 7 + 1) % 17 - 8);
+    }
+    for (unsigned base : {0u, 64u})
+        for (unsigned y = 0; y < 8; ++y)
+            for (unsigned x = 0; x < 8; ++x)
+                for (unsigned k = 0; k < 8; ++k)
+                    expected[base + y * 8 + x] += a[base + y * 8 + k] * b[base + k * 8 + x];
+
+    auto output = [device newBufferWithLength:sizeof(expected) options:MTLResourceStorageModeShared];
+    auto command = [queue commandBuffer];
+    auto encoder = [command computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline(device, library, @"tile_product")];
+    [encoder setBytes:a.data() length:sizeof(a) atIndex:0];
+    [encoder setBytes:b.data() length:sizeof(b) atIndex:1];
+    [encoder setBuffer:output offset:0 atIndex:2];
+    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    complete(command, encoder);
+    require(!std::memcmp(expected.data(), output.contents, sizeof(expected)), "Metal SIMD tile product differs");
+}
+
 void compute_reference(id<MTLDevice> device, id<MTLLibrary> library, id<MTLCommandQueue> queue)
 {
     constexpr uint32_t count = 96;
@@ -294,13 +321,22 @@ int main(int argc, char** argv)
                 return 77;
             NSError* error = nil;
             const auto path = [NSString stringWithUTF8String:argv[2]];
-            const auto library = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];
+            const std::string_view test(argv[1]);
+            id<MTLLibrary> library;
+            if (test == "tile") {
+                NSString* source = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&error];
+                if (source)
+                    library = [device newLibraryWithSource:source options:nil error:&error];
+            } else {
+                library = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];
+            }
             if (!library)
                 throw std::runtime_error(error.localizedDescription.UTF8String);
             const auto queue = [device newCommandQueue];
             require(queue != nil, "Metal reference command queue unavailable");
-            const std::string_view test(argv[1]);
-            if (test == "compute")
+            if (test == "tile")
+                tile_reference(device, library, queue);
+            else if (test == "compute")
                 compute_reference(device, library, queue);
             else if (test == "grid")
                 grid_reference(device, library, queue);

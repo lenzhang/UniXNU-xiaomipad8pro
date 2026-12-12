@@ -32,7 +32,7 @@ struct Shader {
 
 struct Opcodes {
     unsigned isam = 0, ldib = 0, ldg = 0, stg = 0;
-    unsigned global_atom = 0;
+    unsigned global_atom = 0, xor_reads = 0, back_edges = 0;
 };
 
 Opcodes inspect(const piano_direct_shader& shader)
@@ -60,6 +60,8 @@ Opcodes inspect(const piano_direct_shader& shader)
         op.ldib += has("ldib.");
         op.ldg += has("ldg.");
         op.stg += has("stg.");
+        op.xor_reads += has("shfl.xor.");
+        op.back_edges += has("jump #-");
         op.global_atom += has("atomic.g.");
         if (newline == std::string_view::npos)
             break;
@@ -80,6 +82,34 @@ std::vector<uint8_t> load(const char* path)
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(file)), {});
     REQUIRE(!data.empty());
     return data;
+}
+
+void check_tile(std::span<const uint8_t> air)
+{
+    struct Result {
+        Shader shader;
+        const char* error = nullptr;
+    } result;
+    const auto consume = +[](void* opaque, const uint32_t* words, size_t count, const char* entry,
+                             const piano_direct_air_abi* abi) {
+        auto& r = *static_cast<Result*>(opaque);
+        return piano_direct_compile_air_spirv(PIANO_GPU_CHIP_ID, 0, words, count, entry, abi,
+                                               &r.shader.code, &r.error);
+    };
+    const Size threads{64, 1, 1};
+    char error[1024]{};
+    const auto caps = piano_direct_compute_capabilities(PIANO_GPU_CHIP_ID);
+    if (piano_direct_translate_linked_air(air.data(), air.size(), "tile_product", threads.data(), false,
+                                          nullptr, 0, nullptr, 0, caps, consume, &result, error, sizeof(error)))
+        throw std::runtime_error(result.error ? result.error : error);
+    const auto& shader = result.shader.code;
+    REQUIRE(shader.physical_spirv && shader.uses_root_table && shader.root_dwords && !shader.argument_dwords);
+    REQUIRE(shader.isam_bindings == 3 && shader.writes == 4 && !shader.private_item_units);
+    if (!std::getenv("PIANO_TEST_NO_DISASSEMBLY")) {
+        const auto op = inspect(shader);
+        REQUIRE(op.xor_reads && op.xor_reads <= 20 && !op.back_edges);
+        std::cout << op.xor_reads << " constant XOR reads, " << shader.instruction_units << " units\n";
+    }
 }
 
 void check_air(std::span<const uint8_t> air, const Fixture& fixture,
@@ -312,9 +342,13 @@ void check_large_fallback(std::span<const uint32_t> spirv)
 
 int main(int argc, char** argv)
 {
-    if (argc != 5 && argc != 6)
-        return 2;
     try {
+        if (argc == 2) {
+            check_tile(load(argv[1]));
+            return 0;
+        }
+        if (argc != 5 && argc != 6)
+            return 2;
         const auto spirv = read_spirv(argv[1]);
         Shader logical;
         const char* error = nullptr;

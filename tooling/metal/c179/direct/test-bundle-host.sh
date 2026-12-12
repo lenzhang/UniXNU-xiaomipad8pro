@@ -44,7 +44,7 @@ case $# in
         set -- bgra hdr mesh msaa mixed source generic-private enqueue unsupported timeout pure-default master linked
     fi
     set -- "$@" xr10 rt rt-fuse real-mtldevice drawable large-buffer heaps batched pipeline pipeline-busy pipeline-timeout scratch isolate binding-reuse binding-heap vector-triad-source subgroup-budget \
-        mps-convolution cycles-Blender cycles-geekbench_aarch64 cycles-WindowServer cycles-PianoGpuBench cycles-Blender-helper ;;
+        mps-convolution mps-super-resolution cycles-Blender cycles-geekbench_aarch64 cycles-WindowServer cycles-PianoGpuBench cycles-Blender-helper ;;
 esac
 passed=0
 for scenario; do
@@ -65,7 +65,7 @@ for scenario; do
             if [ -f "$bundle/Contents/MacOS/libvulkan_freedreno.dylib" ]; then
                 options=(PIANO_METAL_DIRECT=1)
             fi ;;
-        xr10|real-mtldevice|heaps|vector-triad-source|mps-convolution) options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1) ;;
+        xr10|real-mtldevice|heaps|vector-triad-source|mps-convolution|mps-super-resolution) options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1) ;;
         icb-shareable) options=(NMB_DEVICE_BASE_NSOBJECT=1) ;;
         cycles-*) options=() ;;
     esac

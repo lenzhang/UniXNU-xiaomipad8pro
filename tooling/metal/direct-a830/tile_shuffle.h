@@ -1,0 +1,104 @@
+/* SPDX-License-Identifier: MIT */
+#pragma once
+
+#include "nir_builder.h"
+
+/* Metal tile multiplies read a row or column at (lane & keep) | fixed.
+ * ir3 otherwise serializes a varying shuffle in a loop over all distinct
+ * relative indices. Recognize lane-wise bit operations after NIR folding.
+ * Evaluating at zero and all ones gives the two possible outputs per bit. */
+static bool
+lane_bits(nir_def *def, unsigned depth, uint32_t *zero, uint32_t *ones)
+{
+   if (!depth || def->num_components != 1 || def->bit_size != 32)
+      return false;
+   if (nir_def_is_intrinsic(def) &&
+       nir_def_as_intrinsic(def)->intrinsic == nir_intrinsic_load_subgroup_invocation) {
+      *zero = 0;
+      *ones = UINT32_MAX;
+      return true;
+   }
+   if (nir_def_is_const(def)) {
+      *zero = *ones = nir_scalar_as_uint(nir_get_scalar(def, 0));
+      return true;
+   }
+   if (!nir_def_is_alu(def))
+      return false;
+   nir_alu_instr *alu = nir_def_as_alu(def);
+   if (alu->op != nir_op_iand && alu->op != nir_op_ior)
+      return false;
+   uint32_t a, b, c, d;
+   if (!lane_bits(alu->src[0].src.ssa, depth - 1, &a, &b) ||
+       !lane_bits(alu->src[1].src.ssa, depth - 1, &c, &d))
+      return false;
+   *zero = alu->op == nir_op_iand ? a & c : a | c;
+   *ones = alu->op == nir_op_iand ? b & d : b | d;
+   return true;
+}
+
+/* Share the exchange across cells in one straight-line tile. A different
+ * block can have a different set of participating invocations. */
+struct lane_exchange {
+   nir_block *block;
+   nir_def *source;
+   nir_def *values[32];
+};
+
+struct tile_exchanges {
+   struct lane_exchange slots[8];
+   unsigned next;
+};
+
+/* Every candidate reads directly from the original value. Passing data
+ * through intermediate lanes would be invalid under divergent control flow. */
+static nir_def *
+select_lane(nir_builder *b, struct lane_exchange *ex, nir_def *lane,
+            uint32_t bits, uint32_t fixed, uint32_t delta)
+{
+   if (!bits) {
+      if (!ex->values[delta])
+         ex->values[delta] = nir_shuffle_xor(b, ex->source, nir_imm_int(b, delta));
+      return ex->values[delta];
+   }
+
+   const uint32_t bit = bits & -bits;
+   nir_def *same = select_lane(b, ex, lane, bits ^ bit, fixed, delta);
+   nir_def *other = select_lane(b, ex, lane, bits ^ bit, fixed, delta | bit);
+   return nir_bcsel(b, nir_ieq_imm(b, nir_iand_imm(b, lane, bit), fixed & bit), same, other);
+}
+
+static bool
+lower_tile_shuffle(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_shuffle || intr->def.bit_size != 32 ||
+       intr->def.num_components != 1)
+      return false;
+   uint32_t zero, ones;
+   if (!lane_bits(intr->src[1].ssa, 5, &zero, &ones))
+      return false;
+   /* AND/OR cannot invert a bit. A constant bit is one even at zero,
+    * or zero even at all ones. Change at most three bits inside one
+    * Metal SIMD group, bounding expansion to seven XOR reads. */
+   const uint32_t bits = zero | ~ones;
+   if (!bits || (bits & ~31u) || __builtin_popcount(bits) > 3)
+      return false;
+
+   struct tile_exchanges *cache = data;
+   nir_def *value = intr->src[0].ssa;
+   struct lane_exchange *ex = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(cache->slots); ++i) {
+      if (cache->slots[i].source == value && cache->slots[i].block == intr->instr.block) {
+         ex = &cache->slots[i];
+         break;
+      }
+   }
+   if (!ex) {
+      ex = &cache->slots[cache->next++ % ARRAY_SIZE(cache->slots)];
+      *ex = (struct lane_exchange){ intr->instr.block, value, {value} };
+   }
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *result = select_lane(b, ex, nir_load_subgroup_invocation(b),
+                                 bits, zero, 0);
+   nir_def_replace(&intr->def, result);
+   return true;
+}

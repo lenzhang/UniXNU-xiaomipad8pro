@@ -1151,6 +1151,34 @@ void mpsConvolutionCase(id<MTLDevice> device)
            after.compute - before.compute);
 }
 
+void mpsSuperResolutionCase(id<MTLDevice> device)
+{
+    auto* graph = [MPSGraph new];
+    auto* input = [graph placeholderWithShape:@[@1,@192,@192,@32] dataType:MPSDataTypeFloat32 name:@"input"];
+    auto* weights = [graph placeholderWithShape:@[@32,@32,@3,@3] dataType:MPSDataTypeFloat32 name:@"weights"];
+    auto* convolution = [MPSGraphConvolution2DOpDescriptor descriptorWithStrideInX:1 strideInY:1 dilationRateInX:1
+        dilationRateInY:1 groups:1 paddingStyle:MPSGraphPaddingStyleTF_SAME
+        dataLayout:MPSGraphTensorNamedDataLayoutNHWC weightsLayout:MPSGraphTensorNamedDataLayoutOIHW];
+    auto* features = [graph convolution2DWithSourceTensor:input weightsTensor:weights descriptor:convolution name:nil];
+    auto* activated = [graph reLUWithTensor:features name:nil];
+    auto* output = [graph resizeTensor:activated size:@[@384,@384] mode:MPSGraphResizeBilinear centerResult:YES
+                         alignCorners:NO layout:MPSGraphTensorNamedDataLayoutNHWC name:nil];
+    auto inputBuffer = [device newBufferWithLength:192 * 192 * 32 * sizeof(float) options:shared];
+    auto weightsBuffer = [device newBufferWithLength:32 * 32 * 3 * 3 * sizeof(float) options:shared];
+    auto* inputData = [[MPSGraphTensorData alloc] initWithMTLBuffer:inputBuffer shape:input.shape dataType:MPSDataTypeFloat32];
+    auto* weightsData = [[MPSGraphTensorData alloc] initWithMTLBuffer:weightsBuffer shape:weights.shape dataType:MPSDataTypeFloat32];
+    const auto before = readStats();
+    auto* result = [graph runWithMTLCommandQueue:[device newCommandQueue]
+        feeds:@{input:inputData, weights:weightsData} targetTensors:@[output] targetOperations:nil];
+    const auto after = readStats();
+    require([result[output].shape isEqualToArray:@[@1,@384,@384,@32]] &&
+            after.dispatches > before.dispatches && after.retired > before.retired,
+            "MPSGraph convolution and 2x resize did not retire");
+    printf("MPSGraph super resolution retired %u dispatches, %u with scratch, %u dependency barriers\n",
+           after.dispatches - before.dispatches, after.scratchDispatches - before.scratchDispatches,
+           after.dependencyBarriers - before.dependencyBarriers);
+}
+
 void rejectedCase(id<MTLDevice> device, bool timeout)
 {
     auto queue = [device newCommandQueue];
@@ -1624,6 +1652,8 @@ int main(int argc, char** argv)
                 vectorTriadCase(device);
             } else if (scenario == "mps-convolution") {
                 mpsConvolutionCase(device);
+            } else if (scenario == "mps-super-resolution") {
+                mpsSuperResolutionCase(device);
             } else if (scenario == "linked") {
                 linkedCase(device);
             } else if (scenario == "generic-private") {
