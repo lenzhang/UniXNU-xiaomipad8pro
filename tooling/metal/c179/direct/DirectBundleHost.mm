@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <sys/mman.h>
 #include <thread>
+#include <vector>
 
 using namespace piano::a830;
 
@@ -1182,6 +1183,110 @@ void mpsMatrixCase(id<MTLDevice> device)
     puts("MPSGraph 32- and 64-column matrix products retired without scratch");
 }
 
+// Dyadic inputs keep every product and partial sum exactly representable.
+// The mock checks native encoding and retirement. Only Apple executes the graph.
+void checkGraph(id<MTLDevice> device, MPSGraph* graph, MPSGraphTensor* a, MPSGraphTensor* b,
+                MPSGraphTensor* output, MPSShape* shape, const std::vector<float>& left,
+                const std::vector<float>& right, const std::vector<float>& expected)
+{
+    auto feed = [&](MPSGraphTensor* tensor, const std::vector<float>& values) {
+        auto buffer = [device newBufferWithBytes:values.data() length:values.size() * sizeof(float) options:shared];
+        require(buffer != nil, "MPSGraph input allocation");
+        return [[MPSGraphTensorData alloc] initWithMTLBuffer:buffer shape:tensor.shape dataType:MPSDataTypeFloat32];
+    };
+    auto* x = feed(a, left);
+    auto* y = feed(b, right);
+    const auto before = hostStats ? readStats() : DirectHostStats{};
+    auto* result = [graph runWithMTLCommandQueue:[device newCommandQueue]
+        feeds:@{a:x, b:y} targetTensors:@[output] targetOperations:nil];
+    require([result[output].shape isEqualToArray:shape], "wrong MPSGraph output shape");
+    if (hostStats) {
+        const auto after = readStats();
+        require(after.dispatches > before.dispatches && after.retired > before.retired,
+                "MPSGraph work did not retire");
+        require(after.scratchDispatches == before.scratchDispatches, "MPSGraph private tile spilled");
+        printf("Direct graph %s: %u dispatches, %u scratch\n", [shape componentsJoinedByString:@"x"].UTF8String,
+               after.dispatches - before.dispatches, after.scratchDispatches - before.scratchDispatches);
+    } else {
+        size_t count = 1;
+        for (NSNumber* extent in shape)
+            count *= extent.unsignedIntegerValue;
+        require(count == expected.size() && result[output].dataType == MPSDataTypeFloat32,
+                "MPSGraph reference extent or element type");
+        std::vector<float> actual(count);
+        [result[output].mpsndarray readBytes:actual.data() strideBytes:nil];
+        require(actual == expected, "Apple MPSGraph differs from exact CPU reference");
+        printf("%s matched all %zu outputs at 0 ULP\n", device.name.UTF8String, actual.size());
+    }
+}
+
+std::vector<float> graphInput(size_t count, unsigned seed)
+{
+    std::vector<float> values(count);
+    for (float& value : values) {
+        seed = seed * 1664525u + 1013904223u;
+        value = (int(seed >> 28) - 8) / 16.0f;
+    }
+    return values;
+}
+
+void mpsEdgeCase(id<MTLDevice> device, int rows, int inner, int columns)
+{
+    auto* graph = [MPSGraph new];
+    auto* a = [graph placeholderWithShape:@[@(rows),@(inner)] dataType:MPSDataTypeFloat32 name:@"a"];
+    auto* b = [graph placeholderWithShape:@[@(inner),@(columns)] dataType:MPSDataTypeFloat32 name:@"b"];
+    auto* output = [graph matrixMultiplicationWithPrimaryTensor:a secondaryTensor:b name:nil];
+    auto left = graphInput(rows * inner, 1);
+    auto right = graphInput(inner * columns, 2);
+    std::vector<float> expected(rows * columns);
+    for (int i = 0; i < rows; ++i)
+        for (int k = 0; k < inner; ++k)
+            for (int j = 0; j < columns; ++j)
+                expected[i * columns + j] += left[i * inner + k] * right[k * columns + j];
+    checkGraph(device, graph, a, b, output, @[@(rows),@(columns)], left, right, expected);
+}
+
+void mpsDepthwiseCase(id<MTLDevice> device, int height, int width, int channels)
+{
+    auto* graph = [MPSGraph new];
+    auto* image = [graph placeholderWithShape:@[@1,@(height),@(width),@(channels)]
+                                     dataType:MPSDataTypeFloat32 name:@"image"];
+    auto* weights = [graph placeholderWithShape:@[@1,@(channels),@3,@3] dataType:MPSDataTypeFloat32 name:@"filter"];
+    auto* desc = [MPSGraphDepthwiseConvolution2DOpDescriptor
+        descriptorWithDataLayout:MPSGraphTensorNamedDataLayoutNHWC weightsLayout:MPSGraphTensorNamedDataLayoutOIHW];
+    desc.paddingStyle = MPSGraphPaddingStyleTF_SAME;
+    auto* output = [graph depthwiseConvolution2DWithSourceTensor:image weightsTensor:weights descriptor:desc name:nil];
+    auto input = graphInput(height * width * channels, 3);
+    auto filter = graphInput(channels * 9, 4);
+    std::vector<float> expected(input.size());
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+            for (int ky = 0; ky < 3; ++ky)
+                for (int kx = 0; kx < 3; ++kx) {
+                    const int row = y + ky - 1, col = x + kx - 1;
+                    if (row < 0 || row >= height || col < 0 || col >= width)
+                        continue;
+                    for (int c = 0; c < channels; ++c)
+                        expected[(y * width + x) * channels + c] +=
+                            input[(row * width + col) * channels + c] * filter[c * 9 + ky * 3 + kx];
+                }
+    checkGraph(device, graph, image, weights, output, image.shape, input, filter, expected);
+}
+
+void mpsTileCase(id<MTLDevice> device, std::string_view scenario)
+{
+    if (scenario == "mps-edge") {
+        mpsEdgeCase(device, 2305, 33, 65);
+        mpsEdgeCase(device, 575, 31, 47);
+        mpsEdgeCase(device, 2305, 32, 64);
+    } else if (scenario == "mps-depthwise") {
+        mpsDepthwiseCase(device, 144, 176, 32);
+        mpsDepthwiseCase(device, 33, 35, 16);
+    } else {
+        throw std::invalid_argument("unknown MPSGraph tile fixture");
+    }
+}
+
 void mpsSuperResolutionCase(id<MTLDevice> device)
 {
     auto* graph = [MPSGraph new];
@@ -1601,6 +1706,12 @@ int main(int argc, char** argv)
 {
     @autoreleasepool {
         try {
+            if (argc == 3 && std::string_view(argv[1]) == "--apple-graph") {
+                auto apple = MTLCreateSystemDefaultDevice();
+                require(apple != nil, "need Apple Metal for the MPSGraph reference");
+                mpsTileCase(apple, argv[2]);
+                return 0;
+            }
             require(argc == 6, "usage: direct-bundle-host BUNDLE RENDER-METALLIB COMPUTE-METALLIB GENERIC-METALLIB CASE");
             const std::string_view scenario = argv[5];
             const bool scanout = scenario == "bgra" || scenario == "hdr" || scenario == "msaa";
@@ -1683,6 +1794,8 @@ int main(int argc, char** argv)
                 vectorTriadCase(device);
             } else if (scenario == "mps-convolution") {
                 mpsConvolutionCase(device);
+            } else if (scenario == "mps-edge" || scenario == "mps-depthwise") {
+                mpsTileCase(device, scenario);
             } else if (scenario == "mps-matrix") {
                 mpsMatrixCase(device);
             } else if (scenario == "mps-super-resolution") {

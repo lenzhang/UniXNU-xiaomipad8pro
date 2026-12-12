@@ -44,7 +44,7 @@ case $# in
         set -- bgra hdr mesh msaa mixed source generic-private enqueue unsupported timeout pure-default master linked
     fi
     set -- "$@" xr10 rt rt-fuse real-mtldevice drawable large-buffer heaps batched pipeline pipeline-busy pipeline-timeout scratch isolate binding-reuse binding-heap vector-triad-source subgroup-budget \
-        mps-convolution mps-matrix mps-super-resolution cycles-Blender cycles-geekbench_aarch64 cycles-WindowServer cycles-PianoGpuBench cycles-Blender-helper ;;
+        mps-convolution mps-matrix mps-edge mps-depthwise mps-super-resolution cycles-Blender cycles-geekbench_aarch64 cycles-WindowServer cycles-PianoGpuBench cycles-Blender-helper ;;
 esac
 passed=0
 for scenario; do
@@ -65,11 +65,15 @@ for scenario; do
             if [ -f "$bundle/Contents/MacOS/libvulkan_freedreno.dylib" ]; then
                 options=(PIANO_METAL_DIRECT=1)
             fi ;;
-        xr10|real-mtldevice|heaps|vector-triad-source|mps-convolution|mps-matrix|mps-super-resolution) options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1) ;;
+        xr10|real-mtldevice|heaps|vector-triad-source|mps-convolution|mps-matrix|mps-edge|mps-depthwise|mps-super-resolution) options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1) ;;
         icb-shareable) options=(NMB_DEVICE_BASE_NSOBJECT=1) ;;
         cycles-*) options=() ;;
     esac
     echo "$arch ${PIANO_BUNDLE_SANITIZE:-none} $scenario"
+    # Keep MPSGraph's pipeline cache separate for the two devices.
+    if [ "$scenario" = mps-edge ] || [ "$scenario" = mps-depthwise ]; then
+        "$out/direct-bundle-host" --apple-graph "$scenario"
+    fi
     env -u PIANO_METAL_DIRECT -u PIANO_METAL_DIRECT_COMPUTE -u PIANO_METAL_DIRECT_RENDER -u NMB_DEVICE_BASE_NSOBJECT \
         -u PIANO_DIRECT_ISOLATE_KERNELS -u PIANO_DIRECT_COMPUTE_DEPTH -u PIANO_DIRECT_MERGE_PASSES -u PIANO_DIRECT_MAX_DISPATCHES -u PIANO_DIRECT_FENCE_TIMEOUT_MS \
         DYLD_INSERT_LIBRARIES="$out/phase3-iokit.dylib" \
