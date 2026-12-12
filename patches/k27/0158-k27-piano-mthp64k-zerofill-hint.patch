@@ -53,6 +53,375 @@ index 0a4a4c2..58de53d 100644
 
  static int
  sysctl_piano_vmfault_census SYSCTL_HANDLER_ARGS
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index e497ae5..2dff73a 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -101,6 +101,7 @@
+ #include <san/kasan.h>
+ #include <sys/cdefs.h>
+ #include <vm/piano_vmfault_census.h>
++#include <vm/piano_mthp.h>
+
+ #include "pmap_uva47_policy.h"   /* k27 0075 (UniXNU-piano tooling/k27/piano-uva47, host-tested) */
+
+@@ -4294,6 +4295,129 @@ pmap_tte_deallocate(
+  *
+  *	Returns the number of PTE changed
+  */
++/*
++ * Only first mappings can be hinted. Subsequent aliases can live in
++ * different pmaps. The exclusive owner lock pins the whole L3 table,
++ * and the 16 ascending PVH locks exclude every reverse-map walker.
++ * No sibling PVH may be held on entry. No allocation or lock drop
++ * between the break and completion of the make.
++ */
++static bool piano_ever_hinted;
++
++static void
++piano_lock_run(pmap_paddr_t pa)
++{
++	for (unsigned i = 0; i < 16; i++) {
++		pvh_lock(pa_index(pa + i * 4096));
++	}
++}
++
++static void
++piano_unlock_run(pmap_paddr_t pa)
++{
++	for (unsigned i = 16; i-- > 0;) {
++		pvh_unlock(pa_index(pa + i * 4096));
++	}
++}
++
++static __attribute__((noinline)) void
++piano_split(pmap_t pmap, pt_entry_t *leaf)
++{
++	pmap_assert_locked(pmap, PMAP_LOCK_EXCLUSIVE);
++	vm_map_address_t va = ptep_get_va(leaf);
++	pt_entry_t *group = leaf - ((va >> 12) & 15);
++	va &= ~0xffffULL;
++	pmap_paddr_t pa = pte_to_pa(*group);
++	pt_entry_t saved[16];
++	if ((pa & 65535) || ptep_get_pmap(group) != pmap ||
++	    !pa_valid(pa) || !pa_valid(pa + 61440)) {
++		panic("invalid contiguous mapping");
++	}
++	piano_lock_run(pa);
++	for (unsigned i = 0; i < 16; i++) {
++		pt_entry_t pte = group[i];
++		if (!pte_is_valid(pte) || !(pte & ARM_PTE_HINT) ||
++		    pte_to_pa(pte) != pa + i * 4096 ||
++		    ((pte ^ group[0]) & ~ARM_PTE_PAGE_MASK)) {
++			panic("inconsistent contiguous mapping");
++		}
++		saved[i] = pte & ~ARM_PTE_HINT;
++	}
++	for (unsigned i = 0; i < 16; i++) {
++		write_pte_fast(group + i, ARM_PTE_EMPTY);
++	}
++	FLUSH_PTE_STRONG();
++	PMAP_UPDATE_TLBS(pmap, va, va + 65536, false, true);
++	for (unsigned i = 0; i < 16; i++) {
++		write_pte_fast(group + i, saved[i]);
++	}
++	FLUSH_PTE_STRONG();
++	piano_unlock_run(pa);
++	piano_mthp_count(MTHP_split);
++}
++
++static inline bool
++piano_user_hint(pt_entry_t *p)
++{
++#ifdef PVH_FLAG_IOMMU
++	if (pvh_ptep_is_iommu(p)) {
++		return false;
++	}
++#endif
++	return (*p & ARM_PTE_HINT) && pte_is_valid(*p) && ptep_get_pmap(p) != kernel_pmap;
++}
++
++static pt_entry_t *
++piano_find_hint(pv_entry_t **head)
++{
++	if (pvh_test_type(head, PVH_TYPE_PTEP)) {
++		pt_entry_t *p = pvh_ptep(head);
++		return piano_user_hint(p) ? p : NULL;
++	}
++	if (pvh_test_type(head, PVH_TYPE_PVEP)) {
++		for (pv_entry_t *pv = pvh_pve_list(head); pv; pv = pve_next(pv)) {
++			for (int j = 0; j < PTE_PER_PVE; j++) {
++				pt_entry_t *p = pve_get_ptep(pv, j);
++				if (p && piano_user_hint(p)) {
++					return p;
++				}
++			}
++		}
++	}
++	return NULL;
++}
++
++/*
++ * Reverse writers enter without a pmap lock. Never wait for one under
++ * PVH, or while advertising inflight_disconnect (table reclamation can
++ * wait for that flag with the pmap locked). The PVH pins the PTE until
++ * the try-lock succeeds. On failure discard both pointers. On success
++ * drop the lone PVH before taking the ordered set and restart the walk.
++ */
++static void
++piano_lock_for_update(unsigned pai)
++{
++	for (;;) {
++		pvh_lock(pai);
++		if (__probable(!os_atomic_load(&piano_ever_hinted, relaxed))) {
++			return;
++		}
++		pt_entry_t *leaf = piano_find_hint(pai_to_pvh(pai));
++		if (!leaf) {
++			return;
++		}
++		pmap_t owner = ptep_get_pmap(leaf);
++		bool locked = pmap_try_lock(owner, PMAP_LOCK_EXCLUSIVE);
++		pvh_unlock(pai);
++		if (locked) {
++			piano_split(owner, leaf);
++			pmap_unlock(owner, PMAP_LOCK_EXCLUSIVE);
++		} else {
++			piano_mthp_count(MTHP_retry);
++		}
++	}
++}
++
+ MARK_AS_PMAP_TEXT static int
+ pmap_remove_range(
+ 	pmap_t pmap,
+@@ -4422,6 +4546,9 @@ pmap_remove_range_options(
+ 			break;
+ 		}
+
++		if (__improbable(pmap != kernel_pmap && (*cpte & ARM_PTE_HINT))) {
++			piano_split(pmap, cpte);
++		}
+ 		spte = *((volatile pt_entry_t*)cpte);
+
+ 		while (!managed) {
+@@ -5085,6 +5212,8 @@ pmap_page_protect_options_with_flush_range(
+ 		break;
+ 	}
+
++	pai = pa_index(phys);
++	piano_lock_for_update(pai);
+ 	pmap_cpu_data_t *pmap_cpu_data = NULL;
+ 	if (remove) {
+ #if !XNU_MONITOR
+@@ -5104,8 +5233,6 @@ pmap_page_protect_options_with_flush_range(
+ 		os_atomic_thread_fence(release);
+ 	}
+
+-	pai = pa_index(phys);
+-	pvh_lock(pai);
+ 	pv_h = pai_to_pvh(pai);
+ 	pvh_flags = pvh_get_flags(pv_h);
+
+@@ -5766,6 +5893,9 @@ pmap_protect_options_internal(
+ 			boolean_t  force_write = FALSE;
+ #endif
+
++			if (__improbable(pmap != kernel_pmap && (*pte_p & ARM_PTE_HINT))) {
++				piano_split(pmap, pte_p);
++			}
+ 			spte = *((volatile pt_entry_t*)pte_p);
+
+ 			if ((spte == ARM_PTE_EMPTY) || ARM_PTE_IS_COMPRESSED(spte, pte_p)) {
+@@ -6441,12 +6571,106 @@ piano_vm_window(pt_entry_t *last, vm_map_address_t va, size_t leaf_size)
+ 		split |= pa != pte_to_pa(first) + (unsigned)i * 4096;
+ 		mixed |= bits != state || ((leaf ^ first) & ~ARM_PTE_PAGE_MASK) != 0 ||
+ 		    (attr & (PP_ATTR_INTERNAL | PP_ATTR_REUSABLE | PP_ATTR_ALTACCT)) != PP_ATTR_INTERNAL ||
+-		    (leaf & (ARM_PTE_WIRED | ARM_PTE_HINT | ARM_PTE_ATTRINDXMASK | ARM_PTE_SHMASK |
++		    (leaf & (ARM_PTE_WIRED | ARM_PTE_ATTRINDXMASK | ARM_PTE_SHMASK |
+ 		    ARM_PTE_NG | ARM_PTE_AF)) != (ARM_PTE_SH(SH_OUTER_MEMORY) | ARM_PTE_NG | ARM_PTE_AF);
+ 	}
+ 	piano_vm_record(split ? PVM_discontiguous : mixed ? PVM_mixed : PVM_eligible);
+ }
+
++/*
++ * Empty, pre-existing leaf table only. Preflight all fallible work
++ * before taking references. Empty PVHs use the inline PTEP form of
++ * pmap_enter_pv and never allocate, sleep, or release a lock.
++ */
++bool
++piano_enter_run(pmap_t pmap, vm_map_offset_t va, ppnum_t pn, vm_prot_t prot,
++    vm_prot_t access, bool hint)
++{
++	const pt_attr_t *attr = pmap_get_pt_attr(pmap);
++	pmap_paddr_t pa = ptoa(pn);
++	validate_pmap_mutable(pmap);
++	if (pmap == kernel_pmap || pt_attr_page_size(attr) != 4096 || PAGE_RATIO != 1 ||
++	    (pa & 65535) || (va & 65535) || va < pmap->min || va >= pmap->max ||
++	    va < pt_attr_pagezero_size(attr) || pmap->max - va < 65536 ||
++	    (prot != VM_PROT_READ && prot != VM_PROT_DEFAULT) || (access & ~prot) ||
++	    !pmap_try_lock(pmap, PMAP_LOCK_EXCLUSIVE)) {
++		return false;
++	}
++	bool ok = false;
++	pt_entry_t *group = pmap_pte(pmap, va);
++	if (!group || pmap->type != PMAP_TYPE_USER || ptep_get_pmap(group) != pmap ||
++	    PMAP_FOOTPRINT_SUSPENDED(pmap)) {
++		goto out;
++	}
++	for (unsigned i = 0; i < 16; i++) {
++		if (group[i] != ARM_PTE_EMPTY || !pa_valid(pa + i * 4096)) {
++			goto out;
++		}
++	}
++
++	pt_entry_t leaves[16];
++	uint16_t bits[16];
++	piano_lock_run(pa);
++	for (unsigned i = 0; i < 16; i++) {
++		pmap_paddr_t phys = pa + i * 4096;
++		unsigned pai = pa_index(phys);
++		if (!pvh_test_type(pai_to_pvh(pai), PVH_TYPE_NULL) ||
++		    pmap_cache_attributes(pn + i) != VM_WIMG_DEFAULT ||
++		    ppattr_test_reffault(pai) || ppattr_test_modfault(pai)) {
++			goto unlock;
++		}
++		leaves[i] = pmap_construct_pte(pmap, va + i * 4096, phys, prot, access,
++		    false, attr, PMAP_OPTIONS_INTERNAL, &bits[i]) |
++		    pmap_get_pt_ops(pmap)->wimg_to_pte(VM_WIMG_DEFAULT, phys);
++		if (pte_was_writeable(leaves[i]) || !(leaves[i] & ARM_PTE_AF) ||
++		    ((leaves[i] ^ leaves[0]) & ~ARM_PTE_PAGE_MASK) ||
++		    pte_to_pa(leaves[i]) != phys) {
++			goto unlock;
++		}
++	}
++
++	OSAddAtomic16(16, (volatile int16_t *)&ptep_get_info(group)->refcnt);
++	for (unsigned i = 0; i < 16; i++) {
++		pmap_paddr_t phys = pa + i * 4096;
++		unsigned pai = pa_index(phys);
++		pv_entry_t *pv = PV_ENTRY_NULL;
++		int idx = 0;
++		if (pmap_enter_pv(pmap, group + i, pai, PMAP_OPTIONS_INTERNAL,
++		    PMAP_LOCK_EXCLUSIVE, &pv, &idx) != PV_ALLOC_SUCCESS) {
++			panic("first mapping required PV allocation");
++		}
++		ppattr_pve_set_internal(pai, pv, idx);
++		ppattr_pa_set_bits(phys, bits[i]);
++	}
++	if (hint) {
++		os_atomic_store(&piano_ever_hinted, true, relaxed);
++	}
++	/* Publish data before exposing even the first descriptor to EL0. */
++	FLUSH_PTE_STRONG();
++	for (unsigned i = 0; i < 16; i++) {
++		write_pte_fast(group + i, leaves[i] | (hint ? ARM_PTE_HINT : 0));
++	}
++	FLUSH_PTE_STRONG();
++	ok = true;
++unlock:
++	piano_unlock_run(pa);
++	if (ok) {
++		pmap_ledger_credit(pmap, task_ledgers.phys_mem, 65536);
++		pmap_ledger_credit(pmap, task_ledgers.internal, 65536);
++		pmap_ledger_credit(pmap, task_ledgers.phys_footprint, 65536);
++		PIANO_VM_COUNT(pmap_enter);
++		if (PIANO_VM_ACTIVE()) {
++			piano_vm_window(group + 15, va + 61440, 4096);
++		}
++		if (hint) {
++			piano_mthp_count(MTHP_hinted);
++		}
++	}
++out:
++	pmap_unlock(pmap, PMAP_LOCK_EXCLUSIVE);
++	return ok;
++}
++
+ MARK_AS_PMAP_TEXT kern_return_t
+ pmap_enter_options_internal(
+ 	pmap_t pmap,
+@@ -6612,7 +6836,8 @@ pmap_enter_options_internal(
+ 			}
+ 		}
+
+-		if (had_valid_mapping && (pte_to_pa(spte) != pa)) {
++		if (had_valid_mapping && ((pte_to_pa(spte) != pa) ||
++		    (pmap != kernel_pmap && (spte & ARM_PTE_HINT)))) {
+ 			/*
+ 			 * There is already a mapping here & it's for a different physical page.
+ 			 * First remove that mapping.
+@@ -6638,6 +6863,12 @@ pmap_enter_options_internal(
+ 					continue;
+ 				}
+ 			}
++			/* Even a same-PA CAS must not silently clear one hint. */
++			if (pte_to_pa(spte) == pa) {
++				piano_split(pmap, pte_p);
++				spte = os_atomic_load(pte_p, relaxed);
++				continue;
++			}
+ 			pmap_remove_range(pmap, v, pte_p, pte_p + PAGE_RATIO);
+ 			spte = ARM_PTE_EMPTY;
+ 			assert(os_atomic_load(pte_p, acquire) == ARM_PTE_EMPTY);
+@@ -7053,6 +7284,9 @@ pmap_change_wiring_internal(
+ 	 * Use volatile loads to prevent the compiler from collapsing references to 'pa' back to loads of pte_p
+ 	 * until we've grabbed the final PVH lock; PTE contents may change during this time.
+ 	 */
++	if (__improbable(pmap != kernel_pmap && (*pte_p & ARM_PTE_HINT))) {
++		piano_split(pmap, pte_p);
++	}
+ 	pa = pte_to_pa(*((volatile pt_entry_t*)pte_p));
+
+ 	while (pa_valid(pa)) {
+@@ -8359,7 +8593,7 @@ arm_force_fast_fault_with_flush_range(
+ 	mod_fault = false;
+ 	pai = pa_index(phys);
+ 	if (__probable(mustsynch)) {
+-		pvh_lock(pai);
++		piano_lock_for_update(pai);
+ 	}
+ 	pv_h = pai_to_pvh(pai);
+
+@@ -8764,6 +8998,11 @@ arm_clear_fast_fault(
+ 		assert(va >= pmap->min && va < pmap->max);
+
+ 		spte = *pte_p;
++		/* Hints always have AF and no write-fault marker. A real
++		 * permission upgrade must re-enter through VM and split. */
++		if (__improbable(spte & ARM_PTE_HINT)) {
++			goto cff_skip_pve_pass1;
++		}
+ 		tmplate = spte;
+
+ 		if ((fault_type & VM_PROT_WRITE) && (pte_was_writeable(spte))) {
+@@ -10986,7 +11225,7 @@ pmap_update_compressor_page_internal(ppnum_t pn, unsigned int prev_cacheattr, un
+ 		panic("%s called on non-managed page 0x%08x", __func__, pn);
+ 	}
+
+-	pvh_lock(pai);
++	piano_lock_for_update(pai);
+
+ #if XNU_MONITOR
+ 	if (__improbable(ppattr_pa_test_monitor(paddr))) {
+@@ -11240,7 +11479,7 @@ pmap_batch_set_cache_attributes_internal(
+ 			const unsigned int pai = pa_index(paddr);
+
+ 			/* Lock the page. */
+-			pvh_lock(pai);
++			piano_lock_for_update(pai);
+
+ #if XNU_MONITOR
+ 			if (ppattr_pa_test_monitor(paddr)) {
+@@ -11462,7 +11701,7 @@ pmap_set_cache_attributes_priv(
+
+ 	pai = pa_index(paddr);
+
+-	pvh_lock(pai);
++	piano_lock_for_update(pai);
+
+ #if XNU_MONITOR
+ 	if (external && ppattr_pa_test_monitor(paddr)) {
 diff --git a/osfmk/vm/piano_mthp.h b/osfmk/vm/piano_mthp.h
 new file mode 100644
 index 0000000..a5ade04
@@ -92,7 +461,7 @@ index 0000000..a5ade04
 +
 +#endif
 diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
-index 325d02a..8597641 100644
+index 325d02a..0b8c639 100644
 --- a/osfmk/vm/vm_fault.c
 +++ b/osfmk/vm/vm_fault.c
 @@ -126,6 +126,7 @@
@@ -103,7 +472,7 @@ index 325d02a..8597641 100644
 
  #define VM_FAULT_CLASSIFY       0
 
-@@ -4819,6 +4820,114 @@ protection_failure:
+@@ -4819,6 +4820,115 @@ protection_failure:
  	return KERN_SUCCESS;
  }
 
@@ -141,7 +510,8 @@ index 325d02a..8597641 100644
 +	       !o->shadow_severed && !o->true_share && !o->named && !o->paging_in_progress &&
 +	       !o->activity_in_progress && !o->phys_contiguous && !o->code_signed &&
 +	       !o->all_reusable && !o->for_realtime && !o->nophyscache &&
-+	       o->purgable == VM_PURGABLE_DENY && (o->wimg_bits & VM_WIMG_MASK) == VM_WIMG_DEFAULT &&
++	       o->purgable == VM_PURGABLE_DENY &&
++	       (o->wimg_bits == VM_WIMG_USE_DEFAULT || o->wimg_bits == VM_WIMG_DEFAULT) &&
 +	       os_ref_get_count_raw(&o->ref_count) == 1;
 +}
 +
@@ -218,7 +588,7 @@ index 325d02a..8597641 100644
  kern_return_t
  vm_fault_internal(
  	vm_map_t           map,
-@@ -6273,6 +6382,21 @@ FastPmapEnter:
+@@ -6273,6 +6383,21 @@ FastPmapEnter:
  				 * hopefully we hit a fast path most of the
  				 * time.
  				 */
