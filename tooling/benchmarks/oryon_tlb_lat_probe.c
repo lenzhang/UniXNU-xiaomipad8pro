@@ -428,6 +428,152 @@ static void primitives(void)
     primitive("unfair_lock_unlock", uncontended);
 }
 
+// One writer per padded mailbox. The sender publishes sequence k, the
+// receiver echoes k. Keep polling identical in the first two comparisons.
+enum protocol { PLAIN, ADD, V11 };
+enum { WARM = 1024, ROUNDS = 8192 };
+struct mailbox { _Alignas(128) uint64_t seq; };
+struct pair {
+    struct mailbox a, b;
+    enum protocol mode;
+    uint64_t deadline;
+    int b_before, b_after;
+    bool complete;
+};
+
+__attribute__((target("+lse"))) static inline void publish(uint64_t *slot, uint64_t k,
+                                                            enum protocol mode)
+{
+    uint64_t old;
+    if (mode == PLAIN)
+        __asm__ volatile("stlr %1, [%0]" :: "r"(slot), "r"(k) : "memory");
+    else if (mode == ADD)
+        __asm__ volatile("ldaddal %1, %0, [%2]" : "=r"(old) : "r"(1ull), "r"(slot) : "memory");
+    else
+        __asm__ volatile("swpal %1, %0, [%2]" : "=r"(old) : "r"(k), "r"(slot) : "memory");
+}
+
+__attribute__((target("+lse"))) static inline uint64_t poll_slot(uint64_t *slot, enum protocol mode)
+{
+    uint64_t v;
+    if (mode == V11)
+        __asm__ volatile("ldaddal xzr, %0, [%1]" : "=r"(v) : "r"(slot) : "memory");
+    else
+        __asm__ volatile("ldar %0, [%1]" : "=r"(v) : "r"(slot) : "memory");
+    return v;
+}
+
+static void try_lse(void)
+{
+    uint64_t v = 0;
+    publish(&v, 1, ADD);
+    check(poll_slot(&v, V11) == 1, "ldaddal");
+    publish(&v, 42, V11);
+    check(poll_slot(&v, PLAIN) == 42, "swpal");
+}
+
+static bool wait_for(uint64_t *slot, uint64_t k, const struct pair *p)
+{
+    unsigned spins = 0;
+    while (poll_slot(slot, p->mode) != k) {
+        if (!(++spins & 4095) && now() >= p->deadline) return false;
+    }
+    return true;
+}
+
+static void *responder(void *arg)
+{
+    struct pair *p = arg;
+    for (uint64_t k = 1; k <= WARM + ROUNDS; ++k) {
+        if (!wait_for(&p->a.seq, k, p)) return NULL;
+        if (k == WARM) p->b_before = cpu();
+        publish(&p->b.seq, k, p->mode);
+    }
+    p->b_after = cpu();
+    p->complete = true;
+    return NULL;
+}
+
+static int piano_cluster(int a, int b, int a_end, int b_end)
+{
+    if (a < 0 || b < 0 || a > 7 || b > 7 || a == b || a != a_end || b != b_end)
+        return -1;
+    return (a < 6) == (b < 6);
+}
+
+static void ping(void)
+{
+    const char *names[] = {"ldar_stlr", "ldar_ldaddal", "ldaddal_swpal"};
+    bool piano = sysval("hw.ncpu") == 8 && sysval("hw.perflevel0.physicalcpu") == 2 &&
+                 sysval("hw.perflevel1.physicalcpu") == 6 && page == 4096;
+    int sig = guarded(try_lse);
+    row("system", "pair");
+    field("lse_signal", sig);
+    field("piano_layout_candidate", piano);
+    end();
+    for (unsigned trial = 0; trial < 6; ++trial) {
+        for (unsigned i = 0; i < (sig ? 1u : 3u); ++i) {
+            enum protocol mode = sig ? PLAIN : (i + trial) % 3;
+            struct pair p = {.mode = mode, .deadline = now() + (uint64_t)(5e8 / ns_per_tick)};
+            pthread_t thread;
+            if (pthread_create(&thread, NULL, responder, &p)) {
+                check(false, "pthread_create");
+                return;
+            }
+            int a = -1;
+            uint64_t start = 0, k;
+            for (k = 1; k <= WARM + ROUNDS; ++k) {
+                if (k == WARM + 1) {
+                    a = cpu();
+                    start = now();
+                }
+                publish(&p.a.seq, k, mode);
+                if (!wait_for(&p.b.seq, k, &p)) break;
+            }
+            double ns = elapsed(start) / ROUNDS;
+            int a_end = cpu();
+            if (pthread_join(thread, NULL)) exit(1);
+            if (!p.complete || k != WARM + ROUNDS + 1 || ns <= 0) {
+                check(false, "ping timeout");
+                return;
+            }
+            row("ping", names[mode]);
+            field("trial", trial);
+            field("a_before", a);
+            field("b_before", p.b_before);
+            field("a_after", a_end);
+            field("b_after", p.b_after);
+            field("same_cluster_est", piano ? piano_cluster(a, p.b_before, a_end, p.b_after) : -1);
+            field("rounds", ROUNDS);
+            field("roundtrip_ns", ns);
+            field("one_way_est_ns", ns / 2);
+            end();
+        }
+    }
+}
+
+static void edge_tests(void)
+{
+    check(zva_size(4) == 64 && zva_size(5) == 128, "DCZID units");
+    check(!zva_size(20) && !zva_size(15), "DCZID prohibited/reserved");
+    check(piano_cluster(6, 7, 6, 7) == 1 && piano_cluster(5, 6, 5, 6) == 0, "clusters");
+    check(piano_cluster(2, 2, 2, 2) < 0 && piano_cluster(1, 2, 1, 3) < 0, "migration");
+    size_t size = 32768 + 259;
+    unsigned char *p = mapping(size);
+    for (unsigned i = 0; i < 128; ++i) {
+        size_t n = 32768 + i;
+        memset(p, 0x5a, size);
+        zero_fn(p + i, n);
+        check(matches(p, i, 0x5a) && matches(p + i, n, 0) &&
+              matches(p + i + n, size - i - n, 0x5a), "bzero boundaries");
+    }
+    check(!munmap(p, size), "unmap bzero test");
+    row("test", "edges");
+    field("bzero_cases", 128);
+    field("failures", failures);
+    end();
+}
+
 static void self_test(void)
 {
     const size_t strides[] = {64,128,4096};
@@ -488,12 +634,16 @@ int main(int argc, char **argv)
     field("lse", sysval("hw.optional.arm.FEAT_LSE"));
     field("ns_tick", ns_per_tick);
     end();
-    if (test) self_test();
+    if (test) {
+        self_test();
+        edge_tests();
+    }
     else {
         primitives();
         vm_tests();
         library_tests();
         sweep();
+        ping();
     }
     if (json) puts("]");
     return failures || fflush(stdout) || ferror(stdout) ? 1 : 0;
