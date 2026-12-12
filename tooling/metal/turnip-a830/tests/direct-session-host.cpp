@@ -45,11 +45,14 @@ struct FakeKernel {
 namespace {
 constexpr uint32_t tunnel_magic = 0x4e544e4c;
 constexpr uint32_t tunnel_selector = 17;
-FakeKernel test;
-std::mutex kernel_lock;
+// The interposed IOKit entry points stay live through process exit. Turnip's
+// idle trim timer can unmap a BO after the C++ static destructors have run.
+// Keep the simulated kernel, its lock and its backing transport alive together.
+[[clang::no_destroy]] FakeKernel test;
+[[clang::no_destroy]] std::mutex kernel_lock;
 uint64_t direct_base, last_fence;
 bool bundle_mode;
-std::shared_ptr<detail::Transport> transport;
+[[clang::no_destroy]] std::shared_ptr<detail::Transport> transport;
 
 io_service_t get_matching_service(mach_port_t main_port, CFDictionaryRef matching)
 {
