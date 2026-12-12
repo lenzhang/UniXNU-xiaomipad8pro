@@ -1,6 +1,6 @@
 # prod-bench kit
 
-Two files, run on the tablet's macOS (host-checkable with `--check` / `--self-test`):
+The qualification kit runs on the tablet's macOS (host-checkable with `--check` / `--self-test`):
 
 - `oryon_isa_stream_bench.c`: standalone arm64 C11 binary. Reads every `hw.optional.*` sysctl (ADVERTISED), runs a
   known-answer kernel per optional ISA family behind a SIGILL guard (TESTED_EL0; `--probe-el0` also tries the
@@ -23,3 +23,31 @@ Facts a reader should not assume:
 - The LSE core-pair "cluster" label is inferred from measured clocks: macOS cannot pin or name a core.
 - `--self-test` never launches an app bundle; Blender and GravityMark are replaced by stubs, so the Blender script
   is only parse-checked until it has run once on the tablet.
+
+## Geekbench 7.1 CPU workload observer
+
+Build and test the separate macOS observer locally with
+
+```sh
+clang -std=c11 -O2 -Wall -Wextra -Werror gb71-observe.c -o gb71-observe
+python3 test-gb71-observe.py
+```
+
+For an instrumented run, prefix the original command with
+`./gb71-observe NEW.tsv`. Use the actual executable as the direct child.
+A launcher that forks another process will give the launcher's counters.
+The observer passes arguments through unchanged, including any result
+saving and upload settings. Keep the detailed benchmark export separately.
+Only progress lines and aggregate scores may appear on the console.
+
+The observer uses a pseudo-terminal for stdout to encourage line buffering.
+It mirrors the console and records snapshots at the start of each workload.
+Subtract consecutive rows, including the final `end` row. Convert user and
+system time deltas to nanoseconds with the header's Mach numerator and
+denominator. Divide their sum by the uptime delta for average core use.
+Divide system time by the sum for the process's kernel time fraction.
+Missing counters show as `NA`, including after a fast child exit. Faults
+include more than zero-fill faults. CPU ticks, scheduling picks, GPU and
+governor state are system-wide. They cannot establish worker affinity.
+Counters are sampled sequentially, and intervals can include setup, pauses
+and buffered output. Compare against uninstrumented controls.
