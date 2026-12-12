@@ -301,7 +301,7 @@ class PerfMaxLease {
 // Independent experiments during a guarded maximum lease. Keep the same
 // skin, battery, junction and bus policy regardless of the load decision.
 struct PerfMaxOptions {
-  static constexpr unsigned kLightBase = 1, kFastCheck = 2, kConfirmPrime = 4;
+  static constexpr unsigned kLightBase = 1, kFastCheck = 2, kConfirmPrime = 4, kRetryTop = 8;
   unsigned bits = 0;
 
   // Half a CPU across the six base cores also catches a migrating worker.
@@ -377,11 +377,12 @@ class ScmiReadback {
     uint32_t postChecks = 0, postMatches = 0;
   };
   static constexpr uint64_t kSettleNs = 100000000ull;
+  static constexpr uint64_t kFirstRetryNs = 2000000000ull, kMaxRetryNs = 16000000000ull;
 
   void accepted(unsigned level, uint64_t now, bool reassert = false)
   {
     awaitingCheck_ = reassert;
-    if (level != requested_) reasserted_ = false;
+    if (level != requested_) retryDelayNs_ = 0;
     requested_ = level;
     issuedNs_ = now;
     underSamples_ = 0;
@@ -389,7 +390,7 @@ class ScmiReadback {
 
   void rebase(unsigned level, uint64_t now)
   {
-    reasserted_ = false;
+    retryDelayNs_ = 0;
     accepted(level, now);
   }
 
@@ -417,15 +418,18 @@ class ScmiReadback {
   void missed() { underSamples_ = 0; awaitingCheck_ = false; }
 
   // Bring forward only the confirmation of a single settled under-read.
-  // A persistent clamp keeps the normal cadence after the one retry.
+  // A persistent clamp keeps the normal GET cadence after the first retry.
   uint32_t checkMs(uint32_t normal, bool confirm, unsigned domain, unsigned top) const
   {
     if (confirm && domain == 1 &&
-        requested_ == top && underSamples_ == 1 && !reasserted_ && normal > 125) return 125;
+        requested_ == top && underSamples_ == 1 && !retryDelayNs_ && normal > 125) return 125;
     return normal;
   }
 
-  bool shouldReassert(unsigned observed, unsigned ceiling, uint64_t now, bool settledTransport)
+  // A nonzero retryTop authorizes further attempts only at that exact OPP.
+  // Back off from the attempt, even if LEVEL_SET is refused. A failed GET
+  // or loss of eligibility breaks the sample pair without shortening backoff.
+  bool shouldReassert(unsigned observed, unsigned ceiling, uint64_t now, bool settledTransport, unsigned retryTop = 0)
   {
     if (!settledTransport || !settled(now) || controlLevel(observed) > ceiling) {
       underSamples_ = 0;
@@ -433,19 +437,27 @@ class ScmiReadback {
     }
     if (observed >= requested_) {
       underSamples_ = 0;
-      if (observed == requested_) reasserted_ = false;
+      if (observed == requested_) retryDelayNs_ = 0;
       return false;
     }
-    if (reasserted_ || ++underSamples_ < 2) return false;
-    reasserted_ = true;
+    if (retryDelayNs_ && (retryTop != requested_ || ceiling != retryTop || now < lastAttemptNs_)) {
+      underSamples_ = 0;
+      return false;
+    }
+    if (underSamples_ < 2) ++underSamples_;
+    if (underSamples_ < 2 || (retryDelayNs_ && now - lastAttemptNs_ < retryDelayNs_)) return false;
+    underSamples_ = 0;
+    lastAttemptNs_ = now;
+    if (!retryDelayNs_) retryDelayNs_ = kFirstRetryNs;
+    else if (retryDelayNs_ < kMaxRetryNs) retryDelayNs_ *= 2;
     return true;
   }
 
  private:
   bool settled(uint64_t now) const { return now >= issuedNs_ && now - issuedNs_ >= kSettleNs; }
-  uint64_t issuedNs_ = 0;
+  uint64_t issuedNs_ = 0, lastAttemptNs_ = 0, retryDelayNs_ = 0;
   unsigned requested_ = 0, underSamples_ = 0;
-  bool reasserted_ = false, awaitingCheck_ = false;
+  bool awaitingCheck_ = false;
 };
 
 class Governor {

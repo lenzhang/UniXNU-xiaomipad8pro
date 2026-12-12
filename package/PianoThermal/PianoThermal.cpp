@@ -1029,7 +1029,7 @@ void registerPerf()
 {
   constexpr unsigned rw = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
   fill(gPerfMaxOptionsOid, "piano_cpufreq_perf_max_options", rw, sysctlPerfInt, 13, "I",
-       "During PerfMax only: bit 0 adaptive base cluster, bit 1 check every 250 ms, bit 2 confirm a Prime shortfall at 125 ms. Default 0");
+       "PerfMax: bit 0 adaptive base, bit 1 check at 250 ms, bit 2 confirm Prime at 125 ms, bit 3 retry top with backoff. Default 0");
   fill(gPerfMaxOid, "piano_cpufreq_perf_max", rw, sysctlPerfMax, 0, "I",
        "Guarded CPU ceiling requests: 0 adaptive; 1 active for 1800 s; 2+ lease seconds, capped at 1800; reads active 0/1; root writes");
   for (unsigned d = 0; d < kDomains; ++d)
@@ -1431,7 +1431,7 @@ class PianoThermal : public IOService {
   void cpuPowerReport(const CpuDomainPolicy &config, bool batteryStrict, unsigned packRung);
   void cpuTick(const Monitor &m, bool slow, bool loadTick, bool sensorsDue, uint64_t loadWindowNs);
   void cpuApply(unsigned d, unsigned want, uint64_t now, unsigned ceiling, bool reassert = false);
-  bool cpuReadback(unsigned d, uint64_t now, PowerSource power);
+  bool cpuReadback(unsigned d, uint64_t now, PowerSource power, unsigned target);
   void cpuRefreshLimits(uint64_t now);
   void cpuRecordLevel(unsigned d, unsigned level, uint64_t now);
   void cpuReport(uint64_t spanNs);
@@ -2958,7 +2958,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     // target is steady. The next scheduled verification still waits for FREE.
     for (unsigned d = 0; d < kDomains && !unresolved; ++d) {
       if (channel_.lastError && channel_.lastErrorMessage != scmi::kLimitsGet) break;
-      unresolved = cpuReadback(d, now, power);
+      unresolved = cpuReadback(d, now, power, requests[d].target);
     }
     if (!unresolved && !channel_.lastError) cpuRefreshLimits(now);
   }
@@ -3168,7 +3168,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   }
 }
 
-[[clang::noinline]] bool PianoThermal::cpuReadback(unsigned d, uint64_t now, PowerSource power)
+[[clang::noinline]] bool PianoThermal::cpuReadback(unsigned d, uint64_t now, PowerSource power, unsigned target)
 {
   Governor &g = governor_[d];
   if (!domainOk_[d] || g.mode() < CpuMode::fixed) return false;
@@ -3202,7 +3202,15 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     cpuApply(d, g.enforce(power), now, ceiling);
     return retry.exceedsCeiling(sample.controlLevel(set_[d]), ceiling);
   }
-  if (sample.shouldReassert(observed, ceiling, now, settledTransport))
+  // Recheck the lease after the blocking GET. Never turn a sampled shortfall
+  // into periodic SETs for an adaptive, capped, sweep or superseded target.
+  const unsigned top = g.count() - 1u;
+  const bool periodic = (maxOptions_.bits & PerfMaxOptions::kRetryTop) && cpuPolicy_.perfMax &&
+      target == top && g.limit() == top && ceiling == top && (d || !baseLight_) &&
+      !sweepSeen_[d] && !gAboveRefused[d] && envelopeSkin_.valid && !cpuPolicy_.latchHolds &&
+      perf::allowTopRetry(maxOptions_, gPerfMax.active(nowNs() / 1000000ull), power_, cpuPolicy_.pstate, cpuDark(),
+                          junctionTrips_.coolRecovery, __atomic_load_n(&gBatteryGuardOn, __ATOMIC_ACQUIRE), cpuPolicy_.thermal[d]);
+  if (sample.shouldReassert(observed, ceiling, now, settledTransport, periodic ? top : 0))
     cpuApply(d, sample.requested(), now, ceiling, true);
   return false;
 }

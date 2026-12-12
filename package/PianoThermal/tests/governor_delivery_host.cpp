@@ -464,10 +464,100 @@ static void testMaxStats()
   }
 }
 
+[[gnu::noinline]] static void testTopRetryGuards()
+{
+  constexpr auto ac = PowerSource::external;
+  constexpr auto strong = PowerState::acStrong;
+  constexpr ThermalInput cool{true, -1, 0, false};
+  for (unsigned bits : {0u, 4u, 7u, 8u, 12u, 15u, 0x108u}) {
+    const PerfMaxOptions opt{bits};
+    CHECK(allowTopRetry(opt, true, ac, strong, false, true, true, cool) == bool(bits & 8));
+    CHECK(!allowTopRetry(opt, false, ac, strong, false, true, true, cool));
+    CHECK(!allowTopRetry(opt, true, PowerSource::battery, strong, false, true, true, cool));
+    CHECK(!allowTopRetry(opt, true, PowerSource::unknown, strong, false, true, true, cool));
+    CHECK(!allowTopRetry(opt, true, ac, PowerState::acWeak, false, true, true, cool));
+    CHECK(!allowTopRetry(opt, true, ac, PowerState::lowPower, false, true, true, cool));
+    CHECK(!allowTopRetry(opt, true, ac, strong, true, true, true, cool));
+    CHECK(!allowTopRetry(opt, true, ac, strong, false, false, true, cool));
+    CHECK(!allowTopRetry(opt, true, ac, strong, false, true, false, cool));
+    CHECK(!allowTopRetry(opt, true, ac, strong, false, true, true, {false, -1, 0, false}));
+    CHECK(!allowTopRetry(opt, true, ac, strong, false, true, true, {true, -1, 0, true}));
+    CHECK(!allowTopRetry(opt, true, ac, strong, false, true, true, {true, 0, 0, false}));
+  }
+}
+
+[[gnu::noinline]] static void testPersistentShortfall(unsigned domain, bool refuse)
+{
+  const unsigned top = 15, low = domain ? 13 : 14;
+  constexpr uint64_t ms = 1000000;
+  ScmiReadback sample;
+  ScmiReadback::Counts counts;
+  sample.accepted(top, 0);
+  unsigned attempts = 0;
+  // Ordinary GETs continue even when the previous SET was refused. Check
+  // every opportunity for 62 s, including the saturated 16 s intervals.
+  for (unsigned t = 250; t <= 62500; t += 250) {
+    sample.observed(low, counts, t * ms, true);
+    const bool due = t == 500 || t == 2500 || t == 6500 || t == 14500 ||
+                     t == 30500 || t == 46500 || t == 62500;
+    if (sample.shouldReassert(low, top, t * ms, true, top)) {
+      CHECK(due);
+      ++attempts;
+      if (!refuse) sample.accepted(top, t * ms, true);
+    } else {
+      CHECK(!due);
+    }
+    CHECK(sample.controlLevel(low) == top);
+    if (attempts) CHECK(sample.checkMs(1000, true, domain, top) == 1000);
+  }
+  CHECK(attempts == 7);
+  CHECK(counts.postChecks == (refuse ? 0u : 6u) && counts.postMatches == 0);
+  CHECK(sample.observed(top, counts, 63000 * ms, true) == ScmiReadback::Direction::match);
+  CHECK(counts.postMatches == (refuse ? 0u : 1u));
+  CHECK(!sample.shouldReassert(top, top, 63000 * ms, true, top));
+  CHECK(!sample.shouldReassert(low, top, 63250 * ms, true, top));
+  CHECK(sample.checkMs(1000, true, domain, top) == (domain ? 125u : 1000u));
+  CHECK(sample.shouldReassert(low, top, 63500 * ms, true, top));
+}
+
+[[gnu::noinline]] static void testRetryInterruptions()
+{
+  constexpr uint64_t ms = 1000000;
+  for (unsigned scenario = 0; scenario < 6; ++scenario) {
+    ScmiReadback s;
+    s.accepted(15, 0);
+    CHECK(!s.shouldReassert(13, 15, 100 * ms, true));
+    CHECK(s.shouldReassert(13, 15, 200 * ms, true));
+    // No accepted() here. A refused attempt also consumes the interval.
+    CHECK(!s.shouldReassert(13, 15, 300 * ms, true, 15));
+    CHECK(!s.shouldReassert(13, 15, 2200 * ms - 1, true, 15));
+    switch (scenario) {
+      case 0: s.missed(); break;
+      case 1: CHECK(!s.shouldReassert(13, 15, 2200 * ms, false, 15)); break;
+      case 2: CHECK(!s.shouldReassert(13, 15, 2200 * ms, true)); break;
+      case 3: CHECK(!s.shouldReassert(13, 14, 2200 * ms, true, 15)); break;
+      case 4: CHECK(!s.shouldReassert(13, 15, 150 * ms, true, 15)); break;
+      case 5: CHECK(!s.shouldReassert(16, 16, 2200 * ms, true, 15)); break;
+    }
+    CHECK(!s.shouldReassert(13, 15, 2300 * ms, true, 15));
+    CHECK(s.shouldReassert(13, 15, 2400 * ms, true, 15));
+    s.accepted(14, 2500 * ms);
+    CHECK(!s.shouldReassert(13, 15, 2600 * ms, true, 15));
+    CHECK(s.shouldReassert(13, 15, 2700 * ms, true, 15));
+    for (unsigned t = 3000; t <= 9000; t += 1000)
+      CHECK(!s.shouldReassert(13, 15, t * ms, true, 15)); // below top
+    s.rebase(14, 0);
+    CHECK(!s.shouldReassert(13, 14, 100 * ms, true));
+    CHECK(s.shouldReassert(13, 14, 200 * ms, true));
+  }
+}
+
 int main()
 {
   testHispeed();
   for (unsigned cluster = 0; cluster < 2; ++cluster) {
+    testPersistentShortfall(cluster, false);
+    testPersistentShortfall(cluster, true);
     testSingleWorker(cluster, false);
     testSingleWorker(cluster, true);
   }
@@ -484,6 +574,8 @@ int main()
   testMaxOptions();
   testReadback();
   testPrimeConfirmation();
+  testTopRetryGuards();
+  testRetryInterruptions();
   std::printf("governor_delivery_host: %u of %u checks passed\n", checks - failures, checks);
   return failures ? 1 : 0;
 }

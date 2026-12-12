@@ -92,6 +92,16 @@ inline bool coolJunctionRecovery(bool highPower, const Skin &skin, BatteryHeat b
   return highPower && skin.valid && skin.milliC < kCoolRecoverySkinMilli && battery == BatteryHeat::normal;
 }
 
+// Additional SETs share the cool recovery envelope. The selected profile
+// alone cannot establish external power, battery health or valid sensors.
+inline bool allowTopRetry(PerfMaxOptions options, bool lease, PowerSource measured, PowerState state, bool dark,
+                          bool coolRecovery, bool batteryGuard, const ThermalInput &thermal)
+{
+  return (options.bits & PerfMaxOptions::kRetryTop) && lease && measured == PowerSource::external &&
+      state == PowerState::acStrong && !dark && coolRecovery && batteryGuard &&
+      thermal.valid && !thermal.cut && thermal.hotExcessDeci < 0;
+}
+
 constexpr int kMinJunctionC = 85, kMaxJunctionC = 105;
 
 inline int cpuHotWriteError(bool root, int hotC)

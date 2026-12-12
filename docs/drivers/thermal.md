@@ -1029,9 +1029,18 @@ boot default `piano-cpufreq-fullopp`, 1 since 2026-11-24 gpu/throttle1), acting 
   Bit 0 relaxes the base pin below half a CPU of demand. Bit 1 caps the normal firmware check interval at 250 ms.
   Bit 2 (value 4) shortens just the second check to at most 125 ms when a settled Prime read is below the
   top request on external power with dark idle inactive and the ceiling still at the top. This runs on the
-  next eligible policy tick. Both settled reads and the existing ceiling checks still apply. A persistent
-  shortfall gets one reassertion until a match, a target change or a rebase. Clear bit 2 to restore the normal
-  interval. Compare 0 and 4 separately from the other options.
+  next eligible policy tick. Both settled reads and the existing ceiling checks still apply.
+  By default a persistent shortfall gets one reassertion until a settled match, a target change or a rebase.
+  Clear bit 2 to restore the normal interval.
+  Bit 3 (value 8) permits additional top requests on either cluster during a pinned lease.
+  Compare 4 with 12 to keep Prime confirmation fixed. Each cluster waits at least 2, 4, 8 and then
+  16 seconds between attempts, including refusals. Each repeat needs two consecutive eligible settled
+  under-reads after the last attempt. Missed reads and ineligible samples break the pair. GET cadence
+  stays unchanged. A match, accepted target change or rebase starts a new episode.
+  Repeats require measured strong AC, screen awake, cool recovery with the battery guard enabled,
+  a valid skin envelope, a valid junction sample below trip, and the target, request, limit and
+  effective ceiling all at the top. Sweep pins, light base operation and above-sustained refusal
+  exclude the affected cluster. Clearing bit 3 restores the one-shot rule.
   `fw_reasserts` counts accepted repeats. `fw_post_checks` counts those followed by a successful, settled
   next read with no intervening accepted request or rebase. `fw_post_matches` counts exact matches among
   those reads. Compare counter deltas over the same interval, allowing for pairs crossing either boundary.
