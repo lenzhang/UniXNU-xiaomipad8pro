@@ -1704,8 +1704,43 @@ void convertedInput() {
   }
 }
 
+// Measure the mapped-source staging operation alone. Use the probe's packed layout,
+// poison RAW before the first pass, and check the full padding and allocation tail.
+// Timing is diagnostic only. Contention and sanitizer builds change the rate.
+void stagingThroughput() {
+  using Clock = std::chrono::steady_clock;
+  for (const auto [w, h] : {std::pair{1280u, 720u}, std::pair{1920u, 1080u}, std::pair{3840u, 2160u}}) {
+    enc::Geometry g;
+    assert(g.configure(w, h));
+    for (auto format : {enc::k420v, enc::k420f, enc::kBgra}) {
+      const auto pixels = EncoderSurfaceFixture::probe(w, h, format);
+      const enc::InputView view{pixels.bytes.data(), pixels.activeEnd(), format, w, h, pixels.planes, pixels.planeCount};
+      Bytes raw(g.rawBytes + 2, 0xa5);
+      const auto stage = [&] {
+        assert(enc::copyEncoderInput(view, raw.data() + 1, g.rawBytes, g));
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+      };
+      stage();
+      pixels.checkRaw(raw.data() + 1, g, enc::isFullRange(format));
+      std::array<double, 5> times{};
+      for (auto &ns : times) {
+        const auto start = Clock::now();
+        stage();
+        ns = std::chrono::duration<double, std::nano>(Clock::now() - start).count();
+      }
+      assert(raw.front() == 0xa5 && raw.back() == 0xa5);
+      std::sort(times.begin(), times.end());
+      const double ns = times[times.size() / 2];
+      const char *name = format == enc::kBgra ? "BGRA" : format == enc::k420v ? "420v" : "420f";
+      printf("VT_STAGE %ux%u %s RAW=%u median-us=%.1f active-input-MB/s=%.1f\n",
+             w, h, name, g.rawBytes, ns / 1000, (pixels.activeEnd() - pixels.planes[0].offset) * 1000.0 / ns);
+    }
+  }
+}
+
 void directIOSurfaceInput() {
-  for (const bool tenBit : {false, true}) {
+  for (const auto format : {enc::k420v, enc::k420f, enc::kX420}) {
+    const bool tenBit = format == enc::kX420;
     iris.args = HevcEnabled;
     piano_video_enc_10bit = tenBit;
     Harness h;
@@ -1718,7 +1753,7 @@ void directIOSurfaceInput() {
     h.control(cc("epfr"), 0);
     const auto &g = iris.preparedGeometry;
     assert(g.tenBit == tenBit);
-    const EncoderSurfaceFixture pixels(g.width, g.height, tenBit ? enc::kX420 : enc::k420v, 128, false, false, &g);
+    const EncoderSurfaceFixture pixels(g.width, g.height, format, 128, false, false, &g);
     const auto record = pixels.record(SurfaceID);
     paddedSource = &pixels;
     paddedRecord = &record;
@@ -1735,6 +1770,7 @@ void directIOSurfaceInput() {
     assert(!h.send(h.frame(), SurfaceID));
     h.expect(cc("efrm"), 0);
     assert(iris.directSubmits == beforeDirect + 1 && iris.copySubmits == beforeCopy);
+    assert(iris.preparedSettings.fullRange == (format == enc::k420f));
     assert(IOMemoryDescriptor::prepares == prepares + 1 && IOMemoryDescriptor::completes == completes);
     assert(unlocks == beforeUnlock && sourceLocked == !tenBit);
     assert(std::all_of(session->raw, session->raw + g.rawBytes, [](uint8_t b) { return b == 0xb5; }));
@@ -1750,25 +1786,40 @@ void directIOSurfaceInput() {
       const auto [id, sample] = h.emission(0, true);
       assert(!sample.empty() && !h.ack(id));
       assert(!sourceLocked && unlocks == beforeUnlock + 1);
+      // Matching range stays direct. A change in either direction needs
+      // conversion to the signaled range even with a perfect DMA layout.
+      const auto other = format == enc::k420f ? enc::k420v : enc::k420f;
+      const EncoderSurfaceFixture changed(g.width, g.height, other, 128, false, false, &g);
+      for (const auto *next : {&pixels, &changed}) {
+        const auto nextRecord = next->record(SurfaceID);
+        paddedSource = next;
+        paddedRecord = &nextRecord;
+        assert(!h.send(h.frame(), SurfaceID));
+        h.expect(cc("efrm"), 0);
+        const auto [request, bytes] = h.emission(0);
+        assert(!bytes.empty() && !h.ack(request));
+        assert(iris.preparedSettings.fullRange == (format == enc::k420f));
+        assert(iris.directSubmits == beforeDirect + 2 && iris.copySubmits == beforeCopy + (next == &changed));
+      }
       h.control(cc("einv"), 0);
       h.waitWorker();
     }
-    assert(IOMemoryDescriptor::completes == completes + 1);
+    assert(IOMemoryDescriptor::completes == completes + (tenBit ? 1 : 3));
     foreign = iris.holdEbd = false;
   }
   piano_video_enc_10bit = 0;
 
-  enum class Fallback { Bgra, Full420, FullF420, Stride, ShortSegment, UnalignedSegment, Retarget, Rollback };
-  for (const auto reason : {Fallback::Bgra, Fallback::Full420, Fallback::FullF420, Fallback::Stride,
+  enum class Fallback { Bgra, FullRetarget, FullF420, Stride, ShortSegment, UnalignedSegment, Retarget, Rollback };
+  for (const auto reason : {Fallback::Bgra, Fallback::FullRetarget, Fallback::FullF420, Fallback::Stride,
                             Fallback::ShortSegment, Fallback::UnalignedSegment, Fallback::Retarget, Fallback::Rollback}) {
     iris.args = Enabled;
     iris.directEnabled = reason != Fallback::Rollback;
-    iris.refuseRetarget = reason == Fallback::Retarget;
+    iris.refuseRetarget = reason == Fallback::Retarget || reason == Fallback::FullRetarget;
     IOMemoryDescriptor::shortSourceSegment = reason == Fallback::ShortSegment;
     IOMemoryDescriptor::unalignedSourceSegment = reason == Fallback::UnalignedSegment;
     Harness h;
     h.create();
-    const uint32_t format = reason == Fallback::Bgra ? enc::kBgra : reason == Fallback::Full420 ? enc::k420f
+    const uint32_t format = reason == Fallback::Bgra ? enc::kBgra : reason == Fallback::FullRetarget ? enc::k420f
                            : reason == Fallback::FullF420 ? enc::kf420 : enc::k420v;
     const auto *layout = reason == Fallback::Bgra || reason == Fallback::FullF420 || reason == Fallback::Stride ? nullptr : &geometry;
     const EncoderSurfaceFixture pixels(geometry.width, geometry.height, format, 64, false, false, layout);
@@ -1789,7 +1840,7 @@ void directIOSurfaceInput() {
   paddedSource = nullptr;
   paddedRecord = nullptr;
   iris.directEnabled = true;
-  puts("VT direct IOSurface input PASS: 420v through EBD, x420 through CLOSE, eight staging fallbacks");
+  puts("VT direct IOSurface input PASS: 420v/420f through EBD, x420 through CLOSE, eight staging fallbacks");
 }
 
 void planarFullRangeInput() {
@@ -2535,6 +2586,7 @@ int main(int argc, char **argv)
 {
   // "borrow1": the encoder's borrow ladder under piano-video-vt-borrow=1 on the boot line (the surface object is
   // not a rung there). Every other run of this test takes the default, 3.
+  if (argc == 2 && !strcmp(argv[1], "stage")) { stagingThroughput(); return 0; }
   const bool borrowOnly = argc == 2 && !strcmp(argv[1], "borrow1");
   assert(argc == 1 || borrowOnly);
   bootArguments = borrowOnly ? "piano-video-vt-borrow=1" : nullptr;
@@ -2586,6 +2638,7 @@ int main(int argc, char **argv)
   frameAttachmentAtoms();
   invalidateBeforeEmission();
   concurrentDecodeAndEncode();
+  stagingThroughput();
   convertedInput();
   paddedIOSurfaceInput();
   directIOSurfaceInput();

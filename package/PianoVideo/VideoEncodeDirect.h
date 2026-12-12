@@ -6,9 +6,13 @@
 
 namespace pianovideo::enc {
 
-inline session::DirectPlan planRawInput(uint32_t format, const session::DirectSurface &surface, const Geometry &g)
+inline session::DirectPlan planRawInput(uint32_t format, const session::DirectSurface &surface, const Geometry &g,
+                                        bool fullRange = false)
 {
-  if (format != (g.tenBit ? kX420 : k420v)) return {0, 0, "format"};
+  // NV12 has the same plane layout for either range. Its samples must
+  // already match the session's color signaling before DMA can use them.
+  if (format != (g.tenBit ? kX420 : fullRange ? k420f : k420v) || isFullRange(format) != fullRange)
+    return {0, 0, "format"};
   return session::directPlan(surface, g.stride, g.scanlines, g.rawBytes);
 }
 

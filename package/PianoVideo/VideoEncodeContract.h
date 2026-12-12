@@ -30,8 +30,14 @@ inline void copyBiPlanarInput(const InputView &src, uint8_t *raw, const Geometry
     const size_t rows = i ? chromaSamples(g.height) : g.height;
     const size_t rowBytes = (i ? size_t(chromaSamples(g.width)) * 2 : g.width) * sampleBytes;
     uint8_t *out = raw + (i ? g.uvOffset : 0);
-    for (size_t row = 0; row < rows; ++row)
-      memcpy(out + row * g.stride, src.data + offset + row * stride, rowBytes);
+    const uint8_t *in = src.data + offset;
+    // Let the platform memcpy handle alignment and wide transfers. The probe
+    // packs each plane, but its UV origin differs from Iris's padded origin.
+    if (stride == rowBytes && g.stride == rowBytes) memcpy(out, in, rows * rowBytes);
+    else {
+      for (size_t row = 0; row < rows; ++row)
+        memcpy(out + row * g.stride, in + row * stride, rowBytes);
+    }
   }
 }
 
@@ -76,10 +82,27 @@ inline void scale420Range(uint8_t *raw, const Geometry &g, bool toFull)
   }
 }
 
-inline uint8_t bt709Luma(const uint8_t *bgra)
+// Two little-endian BGRA pixels in independent 32-bit lanes. Each Q16
+// dot product including the video-range bias fits in 24 bits. Use integer
+// registers only (kernel builds), with memcpy for unaligned source rows.
+inline uint64_t bgraPair(const uint8_t *src, uint8_t *y, bool pair)
 {
-  // BT.709 R'G'B' weights in Q16, scaled by 219/255 for video range.
-  return uint8_t(16 + ((11966 * bgra[2] + 40254 * bgra[1] + 4064 * bgra[0] + 32768) >> 16));
+  uint64_t pixels;
+  if (pair) memcpy(&pixels, src, sizeof pixels);
+  else {
+    uint32_t last;
+    memcpy(&last, src, sizeof last);
+    pixels = last | (uint64_t(last) << 32);
+  }
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  pixels = __builtin_bswap64(pixels);
+#endif
+  constexpr uint64_t ones = 0x100000001ull, mask = ones * 255;
+  const uint64_t luma = (pixels & mask) * 4064 + ((pixels >> 8) & mask) * 40254 +
+                        ((pixels >> 16) & mask) * 11966 + ones * ((16 << 16) + 32768);
+  y[0] = uint8_t(luma >> 16);
+  if (pair) y[1] = uint8_t(luma >> 48);
+  return pixels;
 }
 
 inline void convertBgra420(const InputView &src, uint8_t *raw, const Geometry &g)
@@ -94,18 +117,15 @@ inline void convertBgra420(const InputView &src, uint8_t *raw, const Geometry &g
     auto *yBottom = yTop + nextRow * g.stride;
     auto *uv = raw + g.uvOffset + row / 2 * g.stride;
     for (unsigned x = 0; x < g.width; x += 2) {
-      const unsigned nextX = x + 1 < g.width ? 1 : 0;
-      const auto *a = top + size_t(x) * 4;
-      const auto *b = bottom + size_t(x) * 4;
-      const auto *rightTop = a + nextX * 4;
-      const auto *rightBottom = b + nextX * 4;
-      yTop[x] = bt709Luma(a);
-      yTop[x + nextX] = bt709Luma(rightTop);
-      yBottom[x] = bt709Luma(b);
-      yBottom[x + nextX] = bt709Luma(rightBottom);
-      const int blue = a[0] + rightTop[0] + b[0] + rightBottom[0];
-      const int green = a[1] + rightTop[1] + b[1] + rightBottom[1];
-      const int red = a[2] + rightTop[2] + b[2] + rightBottom[2];
+      const bool pair = x + 1 < g.width;
+      const uint64_t a = bgraPair(top + size_t(x) * 4, yTop + x, pair);
+      const uint64_t b = bgraPair(bottom + size_t(x) * 4, yBottom + x, pair);
+      // Sum B and R together in 16-bit lanes. Ignore alpha entirely.
+      constexpr uint64_t rb = 0x00ff00ff00ff00ffull, greens = 0x0000ff000000ff00ull;
+      const uint64_t br = (a & rb) + (b & rb), gr = (a & greens) + (b & greens);
+      const uint32_t sums = uint32_t(br) + uint32_t(br >> 32);
+      const int blue = sums & 0xffff, red = sums >> 16;
+      const int green = (uint32_t(gr) + uint32_t(gr >> 32)) >> 8;
       // Average the four unrounded Cb/Cr values. Q16 weights include
       // 224/255, and two extra bits divide the channel sums by four.
       constexpr int midpointAndRounding = (128 << 18) + (1 << 17);
@@ -149,7 +169,19 @@ inline bool copyEncoderInput(const InputView &src, uint8_t *raw, size_t rawCapac
   for (unsigned i = 0; i < src.planeCount; ++i) planes[i] = src.planes[i];
   InputView input = src;
   input.planes = planes;
-  memset(raw, 0, g.rawBytes);
+  // Every active byte is written below. Clear only row tails and the gaps
+  // after the last active samples (including the final page round-up).
+  // planeFits bounds the last active byte, even for a short final row.
+  for (unsigned i = 0; i < 2; ++i) {
+    const size_t rows = i ? chromaSamples(g.height) : g.height;
+    const size_t active = (i ? size_t(chromaSamples(g.width)) * 2 : g.width) * sampleBytes;
+    uint8_t *out = raw + (i ? g.uvOffset : 0);
+    if (active < g.stride)
+      for (size_t row = 0; row + 1 < rows; ++row)
+        memset(out + row * g.stride + active, 0, g.stride - active);
+    auto *tail = out + (rows - 1) * g.stride + active;
+    memset(tail, 0, raw + (i ? g.rawBytes : g.uvOffset) - tail);
+  }
   if (src.format == kBgra) convertBgra420(input, raw, g);
   else if (src.format == kf420) copyPlanarInput(input, raw, g);
   else copyBiPlanarInput(input, raw, g);

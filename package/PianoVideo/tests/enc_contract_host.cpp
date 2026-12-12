@@ -210,11 +210,47 @@ void copyBiPlanar(uint32_t width, uint32_t height, bool uvFirst, bool tenBit = f
   const auto original = src;
   assert(!copy420v(input, src.data() + 1, src.size() - 1, g) && src == original);
 }
+
+// Independent scalar reference for the packed luma arithmetic, replicated
+// edges and chroma rounding. Neither alpha nor an adjacent lane may leak in.
+void bgraEdges()
+{
+  constexpr unsigned w = 321, h = 241;
+  Geometry g;
+  assert(g.configure(w, h));
+  const InputPlane plane{3, 4 * w + 8};
+  Bytes src(plane.offset + (h - 1) * plane.stride + w * 4);
+  uint32_t state = 1;
+  for (auto &v : src) {
+    state = 1664525 * state + 1013904223;
+    v = uint8_t(state >> 24);
+  }
+  InputView view{src.data(), src.size(), kBgra, w, h, &plane, 1};
+  Bytes raw(g.rawBytes, 0xa5), expected(g.rawBytes);
+  assert(copyEncoderInput(view, raw.data(), raw.size(), g));
+  for (unsigned y = 0; y < h; y += 2)
+    for (unsigned x = 0; x < w; x += 2) {
+      int b = 0, green = 0, r = 0;
+      for (unsigned i = 0; i < 4; ++i) {
+        const auto row = std::min(h - 1, y + i / 2), col = std::min(w - 1, x + i % 2);
+        const auto *p = src.data() + plane.offset + row * plane.stride + 4 * col;
+        b += p[0]; green += p[1]; r += p[2];
+        expected[row * g.stride + col] = 16 + (4064 * p[0] + 40254 * p[1] + 11966 * p[2] + 32768) / 65536;
+      }
+      const auto uv = g.uvOffset + (y / 2) * g.stride + x;
+      expected[uv] = ((128 << 18) + (1 << 17) - 6596 * r - 22188 * green + 28784 * b) / (1 << 18);
+      expected[uv + 1] = ((128 << 18) + (1 << 17) + 28784 * r - 26145 * green - 2639 * b) / (1 << 18);
+    }
+  assert(raw == expected);
+  --view.bytes;
+  assert(!copyEncoderInput(view, raw.data(), raw.size(), g) && raw == expected);
+}
 } // namespace
 
 int main()
 {
   framing();
+  bgraEdges();
   copyBiPlanar(1920, 1080, false);
   copyBiPlanar(320, 240, true);
   copyBiPlanar(320, 240, false, true);

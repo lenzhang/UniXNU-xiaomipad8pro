@@ -168,7 +168,6 @@ struct EncoderSession {
     // The synchronized map stays held while the copy stages active rows
     // using the locked IOSurface's offsets and strides.
     const enc::InputView source{base, size_t(view.size), view.format, geometry.width, geometry.height, planes, count};
-    input.fullRange = serial ? streamFullRange : enc::isFullRange(view.format);
     return enc::copyEncoderInput(source, raw, geometry.rawBytes, geometry, input.fullRange);
   }
 
@@ -223,11 +222,10 @@ struct EncoderSession {
   }
 
   __attribute__((noinline)) bool captureDirect(const vtcontract::Surface &view, IOMemoryDescriptor *mem, uint64_t offset) {
-    // The direct formats carry video-range samples. A full-range stream needs a staged conversion for them.
-    if (!piano_video_native_encoder_direct_enabled() || view.planes != 2 || (serial && streamFullRange)) return false;
+    if (!piano_video_native_encoder_direct_enabled() || view.planes != 2) return false;
     const pianovideo::session::DirectSurface surface{view.size, {view.plane[0].offset, view.plane[1].offset},
                                                      {view.plane[0].stride, view.plane[1].stride}};
-    const auto plan = enc::planRawInput(view.format, surface, geometry);
+    const auto plan = enc::planRawInput(view.format, surface, geometry, input.fullRange);
     if (plan.refused) return false;
     const size_t bytes = plan.pages * sizeof(uint64_t);
     auto *physical = static_cast<uint64_t *>(IOMalloc(bytes));
@@ -268,6 +266,8 @@ struct EncoderSession {
 
   __attribute__((noinline)) bool readMappedSource(const vtcontract::Surface &view, IOMemoryDescriptor *mem, uint64_t offset = 0) {
     if (!mem || offset > mem->getLength() || view.size > mem->getLength() - offset || mem->prepare()) return false;
+    // One range decision for direct, staged and pre-install fallback submissions.
+    input.fullRange = serial ? streamFullRange : enc::isFullRange(view.format);
     if (captureDirect(view, mem, offset)) return true; // The pin owns the outstanding prepare.
     // kIOMapAnywhere alone, as copyFrameKernel and captureDirect map: 27.3 refuses a read-only mapping of a
     // pool-backed surface's own descriptor (every frame of s36p20 was refused here). The copy only reads.
