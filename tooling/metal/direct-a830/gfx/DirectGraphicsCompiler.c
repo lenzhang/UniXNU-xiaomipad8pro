@@ -187,19 +187,6 @@ lower_data(nir_builder *b, nir_intrinsic_instr *intr, void *state)
     return true;
 }
 
-// UNORM interpolation commutes with the XR affine map. Decode at the
-// texture instruction so user math, including conversion to half, sees XR.
-static void
-decode_xr(nir_builder *b, nir_tex_instr *tex, enum gfx_xr_class format)
-{
-    if (nir_tex_instr_is_query(tex) || nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
-        return;
-
-    b->cursor = nir_after_instr(&tex->instr);
-    nir_def *color = gfx_decode_xr(b, &tex->def, format, tex->op == nir_texop_tg4, tex->component);
-    nir_def_rewrite_uses_after(&tex->def, color);
-}
-
 static bool
 lower_texture(nir_builder *b, nir_instr *instr, void *state)
 {
@@ -236,7 +223,7 @@ lower_texture(nir_builder *b, nir_instr *instr, void *state)
     if (!found)
         lower->unsupported = true;
     if (xr != GFX_XR_NONE)
-        decode_xr(b, tex, xr);
+        gfx_decode_xr_texture(b, tex, xr);
     return found;
 }
 

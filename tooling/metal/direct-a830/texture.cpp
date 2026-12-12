@@ -15,6 +15,8 @@ namespace {
 pipe_format mesa_format(PixelFormat format)
 {
     switch (format) {
+    case PixelFormat::bgr10_xr: return PIPE_FORMAT_B10G10R10A2_UNORM;
+    case PixelFormat::bgra10_xr: return PIPE_FORMAT_R16G16B16A16_UNORM;
     case PixelFormat::rgba8_unorm: return PIPE_FORMAT_R8G8B8A8_UNORM;
     case PixelFormat::bgra8_unorm: return PIPE_FORMAT_B8G8R8A8_UNORM;
     case PixelFormat::r32_float: return PIPE_FORMAT_R32_FLOAT;
@@ -85,9 +87,11 @@ ImageDescriptor image_descriptor(const ImageLayout& image, uint64_t address, boo
     if (image.borrowed_descriptors)
         return (*image.borrowed_descriptors)[storage];
     const auto* layout = &image.layout;
-    const fdl_view_args args{.iova = address, .level_count = 1, .layer_count = 1,
+    fdl_view_args args{.iova = address, .level_count = 1, .layer_count = 1,
                              .swiz = {PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W},
                              .format = layout->format, .type = FDL_VIEW_TYPE_2D};
+    if (image.format == PixelFormat::bgra10_xr)
+        std::swap(args.swiz[0], args.swiz[2]);
     fdl6_view view{};
     fdl6_view_init<A8XX>(&view, &layout, &args, true);
     ImageDescriptor result;
