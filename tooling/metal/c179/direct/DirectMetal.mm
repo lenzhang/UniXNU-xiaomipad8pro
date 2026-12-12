@@ -13,7 +13,9 @@ namespace {
 } // namespace
 #include "DirectStitch.inc"
 #include "DirectReflection.inc"
+#include "DirectRayTracing.inc"
 #include "DirectCommands.inc"
+#include "DirectRayEncoder.inc"
 #include "DirectRender.inc"
 #include "DirectBlit.inc"
 #include "DirectDevice.inc"

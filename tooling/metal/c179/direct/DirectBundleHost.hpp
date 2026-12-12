@@ -21,7 +21,7 @@ struct DirectHostStats {
     uint64_t order = 0; // Four-bit operation IDs, appended at fence retirement.
 };
 
-enum class DirectHostMode : unsigned { native, scanout, legacy, timeout, hold_fence, benchmark };
+enum class DirectHostMode : unsigned { native, scanout, legacy, timeout, hold_fence, benchmark, no_rt };
 enum class DirectHostOp : unsigned { compute = 1, blit = 2, render = 3 };
 
 extern "C" void piano_phase3_host_setup(DirectHostMode);
@@ -30,3 +30,7 @@ extern "C" void piano_phase3_host_offer(const void*, uint64_t, uint64_t, uint32_
 extern "C" bool piano_phase3_host_second_open_refused();
 extern "C" bool piano_phase3_host_wait_for_fence();
 extern "C" void piano_phase3_host_release_fence();
+
+namespace piano::a830::detail { struct MockDispatch; }
+using DirectHostCompletion = void (*)(const piano::a830::detail::MockDispatch&);
+extern "C" void piano_phase3_host_completion(DirectHostCompletion);

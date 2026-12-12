@@ -25,6 +25,7 @@ std::condition_variable offered;
 std::condition_variable fenceGate;
 bool fenceWaiting, fenceReleased;
 DirectHostStats stats;
+DirectHostCompletion completion;
 DirectHostMode mode;
 std::unique_ptr<render::test::GraphicsMock> gpu;
 std::optional<NGPSwap> swap;
@@ -238,6 +239,8 @@ void completeCompute(void*, const detail::MockDispatch& dispatch)
         return;
     }
     ++stats.dispatches;
+    if (completion)
+        completion(dispatch);
     stats.dependencyBarriers += dispatch.dependency_barrier;
     stats.cachedReadDispatches += !dispatch.ibos.empty();
     stats.scratchDispatches += dispatch.private_memory_bytes != 0;
@@ -264,10 +267,16 @@ void completeCompute(void*, const detail::MockDispatch& dispatch)
 }
 } // namespace
 
+void piano_phase3_host_completion(DirectHostCompletion callback)
+{
+    std::lock_guard lock(mutex);
+    completion = callback;
+}
+
 void piano_phase3_host_setup(DirectHostMode setting)
 {
     mode = setting;
-    detail::MockOptions options{.complete = completeCompute};
+    detail::MockOptions options{.raytracing = mode != DirectHostMode::no_rt, .complete = completeCompute};
     if (mode == DirectHostMode::benchmark)
         options.window_bytes = UINT64_C(10) << 30; // The board aperture in the Geekbench console.
     gpu = std::make_unique<render::test::GraphicsMock>(true, options);

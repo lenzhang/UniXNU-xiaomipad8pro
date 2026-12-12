@@ -7,6 +7,7 @@
 #import <objc/runtime.h>
 
 #include "DirectBundleHost.hpp"
+#include "transport.hpp"
 #include "NativeGOPWire.h"
 #include "gb71_fixture.hpp"
 #include "present/DirectScanoutPlanner.hpp"
@@ -160,6 +161,113 @@ id<MTLLibrary> library(id<MTLDevice> device, const char* path)
     auto result = [device newLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:&error];
     require(result != nil, error.localizedDescription.UTF8String ?: "load metallib");
     return result;
+}
+
+// Execute the singleton builder passes on Apple Metal with the decoded Direct
+// buffers. The mock validates the resulting A830 tree when the trace is submitted.
+static id<MTLCommandQueue> referenceQueue;
+static std::array<id<MTLComputePipelineState>, 5> referencePasses;
+static unsigned passIndex;
+static uint64_t expectedRoot;
+static void completeBvh(const detail::MockDispatch& dispatch)
+{
+    @autoreleasepool {
+        if (passIndex == referencePasses.size()) {
+            require(dispatch.acceleration_structures[7] == expectedRoot, "missing Direct TLAS root");
+            ++passIndex;
+            return;
+        }
+        require(passIndex < referencePasses.size() && dispatch.local[0] == 64 &&
+                dispatch.groups[0] == 1, "unexpected singleton builder dispatch");
+        auto command = [referenceQueue commandBuffer];
+        auto encoder = [command computeCommandEncoder];
+        [encoder setComputePipelineState:referencePasses[passIndex++]];
+        std::array<id<MTLBuffer>, 6> buffers{};
+        for (unsigned i = 0; i < buffers.size(); ++i) {
+            const auto bytes = dispatch.arguments[i].bytes;
+            if (bytes.empty())
+                continue;
+            buffers[i] = [referenceQueue.device newBufferWithBytes:bytes.data() length:bytes.size() options:shared];
+            require(buffers[i], "Apple BVH reference allocation");
+            [encoder setBuffer:buffers[i] offset:0 atIndex:i];
+        }
+        [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+        [encoder endEncoding];
+        finish(command);
+        for (unsigned i : {0u, 1u}) {
+            const auto bytes = dispatch.arguments[i].bytes;
+            if (!bytes.empty())
+                std::memcpy(bytes.data(), buffers[i].contents, bytes.size());
+        }
+    }
+}
+
+void rayTracingCase(id<MTLDevice> device, NSString* bundle, NSString* fixtures, bool fuse)
+{
+    require(device.supportsRaytracing == fuse && !device.supportsRaytracingFromRender, "Direct RT capability");
+    auto commands = [[device newCommandQueue] commandBuffer];
+    auto encoder = [commands accelerationStructureCommandEncoder];
+    if (!fuse) {
+        require(!encoder && ![device newAccelerationStructureWithSize:256], "RT exposed without fuse");
+        finish(commands);
+        return;
+    }
+    require(encoder, "missing acceleration encoder");
+    auto apple = MTLCreateSystemDefaultDevice();
+    referenceQueue = [apple newCommandQueue];
+    auto kernels = library(apple, [bundle stringByAppendingPathComponent:@"Contents/Resources/gpu_bvh.metallib"].fileSystemRepresentation);
+    NSArray* names = @[@"bvh_encode_geometry", @"bvh_header", @"bvh_instance_bounds", @"bvh_encode_instances", @"bvh_header"];
+    for (unsigned i = 0; i < referencePasses.size(); ++i) {
+        auto fn = [kernels newFunctionWithName:names[i]];
+        referencePasses[i] = [apple newComputePipelineStateWithFunction:fn error:nil];
+        require(referencePasses[i], "Apple BVH reference pipeline");
+    }
+    auto callback = symbol<decltype(&piano_phase3_host_completion)>("piano_phase3_host_completion");
+    callback(completeBvh);
+    const float vertices[] = {0,0,0, 1,0,0, 0,1,0};
+    auto tri = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+    tri.vertexBuffer = [device newBufferWithBytes:vertices length:sizeof(vertices) options:shared];
+    tri.vertexStride = 12;
+    tri.triangleCount = 1;
+    tri.opaque = YES;
+    auto mesh = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    mesh.geometryDescriptors = @[tri];
+    auto blas = [device newAccelerationStructureWithDescriptor:mesh];
+    require(blas && blas.size == 256, "Direct BLAS size");
+    [encoder buildAccelerationStructure:blas descriptor:mesh scratchBuffer:nil scratchBufferOffset:0];
+    MTLAccelerationStructureInstanceDescriptor instance{};
+    for (unsigned i = 0; i < 3; ++i)
+        instance.transformationMatrix.columns[i].elements[i] = 1;
+    instance.mask = 255;
+    auto scene = [MTLInstanceAccelerationStructureDescriptor descriptor];
+    scene.instancedAccelerationStructures = @[blas];
+    scene.instanceDescriptorBuffer = [device newBufferWithBytes:&instance length:sizeof(instance) options:shared];
+    scene.instanceCount = 1;
+    auto sizes = [device accelerationStructureSizesWithDescriptor:scene];
+    // Force separate BLAS and TLAS heaps so the mock needs both residency IBs.
+    auto tlas = [device newAccelerationStructureWithSize:16 * 1024 * 1024];
+    auto scratch = [device newBufferWithLength:sizes.buildScratchBufferSize + 256 options:shared];
+    require(tlas && sizes.accelerationStructureSize == 512 && scratch, "Direct TLAS storage");
+    expectedRoot = tlas.gpuResourceID._impl;
+    [encoder buildAccelerationStructure:tlas descriptor:scene scratchBuffer:scratch scratchBufferOffset:256];
+    [encoder endEncoding];
+    auto shaders = library(device, [fixtures stringByAppendingPathComponent:@"intersector.metallib"].fileSystemRepresentation);
+    auto fn = [shaders newFunctionWithName:@"trace_instanced"];
+    NSError* error = nil;
+    auto pipeline = [device newComputePipelineStateWithFunction:fn error:&error];
+    require(pipeline, error.localizedDescription.UTF8String ?: "Direct ray query pipeline");
+    auto trace = [commands computeCommandEncoder];
+    [trace setComputePipelineState:pipeline];
+    [trace setBuffer:[device newBufferWithLength:36 * 64 options:shared] offset:0 atIndex:0];
+    [trace setBuffer:[device newBufferWithLength:40 * 64 options:shared] offset:0 atIndex:1];
+    [trace setAccelerationStructure:tlas atBufferIndex:7];
+    [trace dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+    [trace endEncoding];
+    finish(commands);
+    callback(nullptr);
+    auto stats = readStats();
+    require(passIndex == 6 && stats.compute == 3 && stats.retired == 3, "Direct build and trace order");
+    puts("Apple-executed Direct BLAS/TLAS, validated root at slot 7, three retired fences");
 }
 
 struct PixelSurface {
@@ -1109,7 +1217,7 @@ int main(int argc, char** argv)
             auto setup = symbol<decltype(&piano_phase3_host_setup)>("piano_phase3_host_setup");
             hostStats = symbol<decltype(&piano_phase3_host_stats)>("piano_phase3_host_stats");
             offer = symbol<decltype(&piano_phase3_host_offer)>("piano_phase3_host_offer");
-            setup(scanout ? DirectHostMode::scanout : legacy ? DirectHostMode::legacy :
+            setup(scenario == "rt-fuse" ? DirectHostMode::no_rt : scanout ? DirectHostMode::scanout : legacy ? DirectHostMode::legacy :
                   scenario == "timeout" ? DirectHostMode::timeout :
                   scenario == "batched" ? DirectHostMode::hold_fence : DirectHostMode::native);
             NSString* executable = [@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetal"];
@@ -1143,6 +1251,8 @@ int main(int argc, char** argv)
             require(second() && readStats().openAttempts == 1, "second native GPU open reached IOKit");
             if (cycles) {
                 finish([[device newCommandQueue] commandBuffer]);
+            } else if (scenario == "rt" || scenario == "rt-fuse") {
+                rayTracingCase(device, @(argv[1]), [@(argv[3]) stringByDeletingLastPathComponent], scenario == "rt");
             } else if (scenario == "real-mtldevice") {
                 registrationCase(device);
                 finish([[device newCommandQueue] commandBuffer]);

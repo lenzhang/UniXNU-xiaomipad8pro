@@ -1,6 +1,20 @@
 /* SPDX-License-Identifier: MIT */
 
 @implementation NAMDirectCommandBuffer (Encoders)
+- (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder
+{
+    if (!directRayTracing() || ![self beginEncoder])
+        return nil;
+    auto* encoder = [NAMDirectAccelerationEncoder new];
+    encoder.device = self.device;
+    encoder.commandBuffer = self;
+    return encoder;
+}
+- (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:(MTLAccelerationStructurePassDescriptor*)descriptor
+{
+    (void)descriptor;
+    return [self accelerationStructureCommandEncoder];
+}
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder
 {
     return [self computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
@@ -316,7 +330,38 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
 - (BOOL)supports32BitFloatFiltering { return YES; }
 - (BOOL)supports32BitMSAA { return NO; }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
-- (BOOL)supportsRaytracing { return NO; }
+- (BOOL)supportsRaytracing { return directRayTracing(); }
+- (BOOL)supportsRaytracingFromRender { return NO; }
+- (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor*)descriptor
+{
+    if (directRayTracing()) {
+        try {
+            const auto sizes = directASSizes(describeDirectBuild(descriptor));
+            return {sizes.acceleration_structure_bytes, sizes.build_scratch_bytes, 0};
+        } catch (const std::exception&) {}
+    }
+    return {};
+}
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size
+{
+    if (!directRayTracing() || !size)
+        return nil;
+    return makeMetal<id<MTLAccelerationStructure>>(nullptr, MTLCommandBufferErrorDomain, [&] {
+        auto* result = [NAMDirectAccelerationStructure new];
+        result.device = self;
+        result.size = size;
+        result.resourceOptions = MTLResourceStorageModePrivate;
+        result.placement = allocateDirectAS(size);
+        if (!result.placement)
+            throw std::out_of_range("Direct acceleration structure size overflows");
+        return result;
+    });
+}
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor*)descriptor
+{
+    return [self newAccelerationStructureWithSize:
+        [self accelerationStructureSizesWithDescriptor:descriptor].accelerationStructureSize];
+}
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTierNone; }
 - (NSUInteger)maximumConcurrentCompilationTaskCount { return 1; } // Source compiler requests are serialized.

@@ -72,6 +72,7 @@
 - (void)endComputeEncoder:(native::Engine::Batch&&)batch;
 - (void)endBlitEncoder:(std::vector<render::Blit>&&)blits;
 - (void)retainResource:(id)resource;
+- (void)retainScene:(DirectSceneRef)scene;
 @end
 
 @interface NAMDirectQueue : NAMDirectObject <MTLCommandQueue>
@@ -139,6 +140,7 @@
 
 @implementation NAMDirectCommandBuffer {
     native::Engine::Batch _compute;
+    std::vector<DirectSceneRef> _scenes;
     std::vector<render::Blit> _blits;
     struct EventWait {
         NAMDirectSharedEvent* event;
@@ -227,16 +229,25 @@ static size_t directMaxDispatches()
     return limit;
 }
 
+- (void)retainScene:(DirectSceneRef)scene
+{
+    @synchronized(self) {
+        _scenes.push_back(std::move(scene));
+    }
+}
 - (void)flushCompute
 {
     if (_compute.dispatches.empty() && _compute.blits.empty())
         return;
     auto batch = std::make_shared<native::Engine::Batch>();
     std::swap(*batch, _compute);
+    auto scenes = std::move(_scenes);
     _inlineBlitBytes = 0;
     _didBatch |= batch->dispatches.size() + batch->blits.size() > 1;
     [_tasks addObject:[^{
         auto& engine = *gDirectDeviceState->backend->compute;
+        for (const auto& scene : scenes)
+            scene->checkReady();
         const size_t maxDispatches = directMaxDispatches();
         try {
             const auto work = std::span(batch->dispatches);
@@ -714,6 +725,7 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
         NSData* bytes;
         NSUInteger offset = 0;
         native::Buffer inlineBuffer;
+        DirectSceneRef scene;
     };
     std::array<BufferSlot, native::buffer_slots> _buffers;
     std::array<NAMDirectTexture*, native::texture_slots> _textures;
@@ -735,6 +747,19 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
         [self fail:@"invalid Direct compute buffer binding"];
     else
         _buffers[index] = {(NAMDirectBuffer*)buffer, nil, offset};
+}
+- (void)setAccelerationStructure:(id<MTLAccelerationStructure>)structure atBufferIndex:(NSUInteger)index
+{
+    try {
+        if (index >= _buffers.size() || !directRayTracing())
+            throw std::invalid_argument("invalid Direct acceleration structure binding");
+        auto scene = structure ? directStructure(structure).scene : DirectSceneRef{};
+        if (structure && !scene)
+            throw std::invalid_argument("Direct acceleration structure has no build");
+        _buffers[index] = {.scene = std::move(scene)};
+    } catch (const std::exception& error) {
+        [self fail:@(error.what())];
+    }
 }
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
@@ -876,6 +901,11 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
                 dispatch.threadgroup.push_back({i, _threadgroup[i]});
             if (!(dispatch.pipeline.buffer_mask() & (1u << i)))
                 continue;
+            if (slot.scene) {
+                [self.commandBuffer retainScene:slot.scene];
+                dispatch.bindings.push_back(slot.scene->structure->bind(i));
+                continue;
+            }
             native::Buffer buffer;
             size_t offset = slot.offset, length = 0;
             if (slot.bytes) {
