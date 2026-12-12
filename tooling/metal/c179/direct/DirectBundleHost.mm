@@ -959,6 +959,89 @@ void windowCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view s
             done.dependencyBarriers == after.dependencyBarriers + 441, "sliding prefix or WAW barrier lost");
 }
 
+void hazardCase(id<MTLDevice> device, id<MTLLibrary> shaders, MTLDispatchType type)
+{
+    auto queue = [device newCommandQueue];
+    auto commands = [queue commandBuffer];
+    auto fluid = [device newComputePipelineStateWithFunction:[shaders newFunctionWithName:@"gb_fluid"] error:nil];
+    auto image = [device newComputePipelineStateWithFunction:[shaders newFunctionWithName:@"gb_horizon_half"] error:nil];
+    auto desc = [MTLHeapDescriptor new];
+    desc.storageMode = MTLStorageModeShared;
+    desc.type = MTLHeapTypePlacement;
+    desc.size = 16384;
+    auto heap = [device newHeapWithDescriptor:desc];
+    auto view = [&](NSUInteger offset) { return [heap newBufferWithLength:512 options:shared offset:offset]; };
+    auto a = view(0), b = view(512), c = view(1024), d = view(1536), e = view(2048);
+    auto alias = view(768); // overlaps the last 256 B of b
+    auto encoder = [commands computeCommandEncoderWithDispatchType:type];
+    auto launch = [&](id<MTLBuffer> src, id<MTLBuffer> dst) {
+        [encoder setComputePipelineState:fluid];
+        [encoder setBuffer:src offset:0 atIndex:0];
+        [encoder setBuffer:dst offset:0 atIndex:1];
+        [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+    };
+    launch(a, b);
+    launch(a, d);                 // shared reader, independent writes
+    [encoder endEncoding];
+    encoder = [commands computeCommandEncoderWithDispatchType:type];
+    launch(a, e);                 // same proof across a pass
+    launch(alias, view(2560));    // nonadjacent RAW against b alone
+    launch(a, view(2560));        // WAW through a different object
+    launch(c, a);                 // WAR
+    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    launch(d, b);                 // explicit, otherwise independent
+    const id<MTLResource> resources[] = {d};
+    [encoder memoryBarrierWithResources:resources count:1];
+    launch(d, e);                 // explicit between two readers
+    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [encoder endEncoding];
+    encoder = [commands computeCommandEncoderWithDispatchType:type];
+    launch(c, a);                 // trailing barrier of the previous pass
+
+    auto texture = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+        width:8 height:8 mipmapped:NO];
+    texture.storageMode = MTLStorageModeShared;
+    texture.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    auto source = [heap newTextureWithDescriptor:texture offset:4096];
+    auto dest = [heap newTextureWithDescriptor:texture offset:8192];
+    [encoder setComputePipelineState:image];
+    [encoder setTexture:source atIndex:0];
+    [encoder setTexture:dest atIndex:1];
+    [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+    launch(view(8192), e);        // texture write -> buffer read through the heap
+    launch(d, view(8192));        // WAR
+    [encoder useHeap:heap];
+    launch(a, c);                 // indirect resources are opaque
+    [encoder endEncoding];
+
+    // Distinct mappings can refer to overlapping host pages.
+    const size_t page = size_t(getpagesize());
+    void* pages = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    require(pages != MAP_FAILED, "hazard import allocation");
+    auto owner = std::shared_ptr<void>(pages, [page](void* ptr) { munmap(ptr, page); });
+    void (^release)(void*, NSUInteger) = ^(void*, NSUInteger) { (void)owner; };
+    auto first = [device newBufferWithBytesNoCopy:pages length:page options:shared deallocator:release];
+    auto second = [device newBufferWithBytesNoCopy:pages length:page options:shared deallocator:release];
+    require(first && second && first.gpuAddress != second.gpuAddress, "distinct IOVAs for the same pages");
+    encoder = [commands computeCommandEncoderWithDispatchType:type];
+    launch(a, first);
+    launch(c, d);
+    launch(second, e);            // nonadjacent RAW across two imports
+    [encoder endEncoding];
+
+    // Inspect the independently decoded PM4 in execution order.
+    static std::string events;
+    events.clear();
+    auto callback = symbol<decltype(&piano_phase3_host_completion)>("piano_phase3_host_completion");
+    callback(+[](const detail::MockDispatch& dispatch) {
+        events += dispatch.dependency_barrier ? 'D' : dispatch.pipelined ? 'P' : 'S';
+    });
+    finish(commands);
+    callback(nullptr);
+    // S starts an IB, P has no waits and D has the full dependency sequence.
+    require(events == "SPP" "DDD" "DDD" "PDD" "D" "DPD", ("unexpected Direct hazard sequence: " + events).c_str());
+}
+
 void batchedCase(id<MTLDevice> device, id<MTLLibrary> shaders)
 {
     require([device supportsFamily:MTLGPUFamilyApple6] && [device supportsFamily:MTLGPUFamilyApple7] &&
@@ -1842,6 +1925,9 @@ int main(int argc, char** argv)
                 heapCase(device, library(device, argv[4]));
             } else if (scenario == "binding-reuse" || scenario == "binding-heap") {
                 bindingReuseCase(device, scenario == "binding-heap");
+            } else if (scenario == "hazard-serial" || scenario == "hazard-concurrent") {
+                hazardCase(device, library(device, argv[3]),
+                           scenario == "hazard-serial" ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent);
             } else if (scenario.starts_with("window")) {
                 windowCase(device, library(device, argv[4]), scenario);
             } else if (scenario.starts_with("pipeline")) {

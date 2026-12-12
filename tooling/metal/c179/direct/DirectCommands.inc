@@ -72,7 +72,7 @@
 - (void)finishExecution;
 - (BOOL)beginEncoder;
 - (void)endEncoder:(void (^)(void))task;
-- (void)endComputeEncoder:(native::Engine::Batch&&)batch;
+- (void)endComputeEncoder:(native::Engine::Batch&&)batch trailingBarrier:(BOOL)barrier;
 - (void)endBlitEncoder:(std::vector<render::Blit>&&)blits;
 - (void)retainResource:(id)resource;
 - (void)retainScene:(DirectSceneRef)scene;
@@ -179,6 +179,7 @@
     bool _active;
     bool _didBatch;
     bool _singleCompute;
+    bool _pendingComputeBarrier;
 }
 - (instancetype)init
 {
@@ -266,6 +267,20 @@ static bool directMergePasses()
     return merge;
 }
 
+// Opt in separately from within-pass pipelining. Direct AIR buffer and
+// image bindings have access masks and ranges. Opaque residency and scene
+// references still require the conservative pass boundary.
+static bool directPipelinePasses()
+{
+    static const bool enabled = [] {
+        const char* passes = std::getenv("PIANO_DIRECT_PIPELINE_PASSES");
+        const char* launches = std::getenv("PIANO_DIRECT_PIPELINE_DISPATCHES");
+        return passes && std::strcmp(passes, "1") == 0 &&
+               launches && std::strcmp(launches, "1") == 0 && directMergePasses();
+    }();
+    return enabled;
+}
+
 static unsigned directComputeDepth()
 {
     static const unsigned depth = [] {
@@ -319,6 +334,13 @@ struct DirectComputeWindow {
     {
         const auto work = std::span(batch.dispatches);
         const auto copies = std::span(batch.blits);
+        static const bool trace = [] {
+            const char* value = std::getenv("PIANO_DIRECT_TRACE_COMPUTE");
+            return value && std::strcmp(value, "1") == 0;
+        }();
+        if (trace)
+            std::fprintf(stderr, "direct-batch dispatches=%zu blits=%zu pending=%u cap=%zu depth=%u\n",
+                         work.size(), copies.size(), pending, directMaxDispatches(), directComputeDepth());
         size_t first = 0, firstBlit = 0;
         do {
             if (pending == directComputeDepth()) {
@@ -467,21 +489,28 @@ struct DirectComputeWindow {
         }
     }
 }
-- (void)endComputeEncoder:(native::Engine::Batch&&)batch
+- (void)endComputeEncoder:(native::Engine::Batch&&)batch trailingBarrier:(BOOL)barrier
 {
     @synchronized(self) {
         [self endEncoder:nil];
-        if (_error || batch.dispatches.empty())
+        if (_error)
             return;
+        if (batch.dispatches.empty()) {
+            _pendingComputeBarrier |= barrier;
+            return;
+        }
         if (!_blits.empty()) {
             if ([self appendInlineBlits:_blits])
                 _blits.clear();
             else
                 [self flushBlits];
         }
-        // A pass boundary orders even dependencies indirect through a heap or
-        // an argument table. The engine also detects overlapping direct views.
-        batch.dispatches.front().barrier_before = true;
+        // Preserve explicit barriers on either side (even across empty
+        // encoders). Otherwise let the engine check the entire outstanding
+        // epoch, including writes from nonadjacent encoders in this IB.
+        batch.dispatches.front().barrier_before |= !directPipelinePasses() ||
+            _pendingComputeBarrier || _residency != nil || !_scenes.empty();
+        _pendingComputeBarrier = barrier;
         auto& work = _compute.dispatches;
         work.insert(work.end(), std::make_move_iterator(batch.dispatches.begin()),
                                 std::make_move_iterator(batch.dispatches.end()));
@@ -915,6 +944,7 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
     std::array<size_t, native::buffer_slots> _threadgroup;
     native::Engine::Batch _batch;
     bool _barrier;
+    bool _indirectResources;
 }
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline
 {
@@ -1021,6 +1051,7 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage
 {
     (void)usage;
+    _indirectResources = true;
     if (resource.device != self.device)
         [self fail:@"foreign Direct compute resource"];
     else
@@ -1033,6 +1064,7 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
 }
 - (void)useHeap:(id<MTLHeap>)heap
 {
+    _indirectResources = true;
     if (heap.device != self.device)
         [self fail:@"foreign Direct compute heap"];
     else
@@ -1115,7 +1147,9 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
             if (dispatch.pipeline.uses_sampler(i) && _samplers[i])
                 dispatch.samplers.push_back({i, *_samplers[i]});
         }
-        const bool isolate = directIsolatedKernel(_pipeline);
+        // useResource/useHeap may describe shader pointers outside the
+        // direct binding table. Keep these launches ordered on both sides.
+        const bool isolate = _indirectResources || directIsolatedKernel(_pipeline);
         dispatch.barrier_before = std::exchange(_barrier, isolate) || isolate;
         _batch.dispatches.push_back(std::move(dispatch));
     } catch (const std::exception& error) {
@@ -1154,7 +1188,7 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
 {
     if (![self finish])
         return;
-    [self.commandBuffer endComputeEncoder:std::move(_batch)];
+    [self.commandBuffer endComputeEncoder:std::move(_batch) trailingBarrier:_barrier];
     _batch.dispatches.clear();
 }
 @end
