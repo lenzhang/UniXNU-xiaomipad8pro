@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Host dependencies for the extracted K-0160 transaction. No kernel or device access.
 #include <errno.h>
+#include <setjmp.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #define assert(x) do { if (!(x)) { fprintf(stderr, "%d %s\n", __LINE__, #x); _Exit(42); } } while (0)
-#define panic(...) assert(false)
+static jmp_buf guard;
+static bool expect_panic;
+#define panic(...) do { assert(expect_panic); longjmp(guard,1); } while (0)
 #define __improbable(x) (x)
 #define __probable(x) (x)
 #define TRUE 1
@@ -444,6 +447,30 @@ static void admission(void) {
     }
 }
 
+static void occupancy_guards(void) {
+    reset();
+    free_locked=true;
+    expect_panic=true;
+    if (!setjmp(guard)) {
+        piano_return_page(pool,16,0);
+        assert(false);
+    }
+    expect_panic=false;
+    assert(occupancy[0]==16 && full_words[0]==1 && piano_pop_run()==16);
+    struct pcpu cpu={0};
+    next_pick=0;
+    assert(vm_page_free_queue_grab(&cpu,0,0,16,0).vmpl_count==16);
+    assert(!occupancy[0] && !full_words[0] && vm_page_free_count==16);
+    expect_panic=true;
+    if (!setjmp(guard)) {
+        piano_take_page(pool,16);
+        assert(false);
+    }
+    expect_panic=false;
+    assert(!occupancy[0] && !full_words[0] && !piano_run_count);
+    free_locked=false;
+}
+
 static void fifo(void) {
     vm_page_t pages[16];
     reset();
@@ -760,6 +787,7 @@ static void range_operand(void) {
 
 int main(void) {
     admission();
+    occupancy_guards();
     fifo();
     bulk();
     supply();

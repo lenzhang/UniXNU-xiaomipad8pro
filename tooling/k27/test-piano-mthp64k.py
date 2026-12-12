@@ -147,6 +147,8 @@ MUTATIONS = [
     ('pages[i], VMP_RELEASE_NO_RUN_HINT', 'pages[i], VMP_RELEASE_NONE'),
     ('VMP_RELEASE_SKIP_FREE_CHECK | opts', 'VMP_RELEASE_SKIP_FREE_CHECK'),
     ('opts & VMP_RELEASE_NO_RUN_HINT', 'false'),
+    ('__improbable(*occ >= 16)', 'false'),
+    ('__improbable(!*occ)', 'false'),
     ('++*occ != 16', '++*occ != 15'),
     ('(*occ)-- == 16', '(*occ) == 16'),
     ('piano_take_page(mem, pnum);', '(void)0;'),
