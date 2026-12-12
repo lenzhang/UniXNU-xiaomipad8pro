@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Exercise the macOS observer with a local synthetic workload."""
 import csv
+import ctypes
 import pathlib
 import subprocess
 import sys
@@ -39,6 +40,14 @@ class Observer(unittest.TestCase):
         self.assertEqual(result.stderr, b'')
         lines = self.trace.read_text().splitlines()
         self.assertTrue(any(s.startswith('# hw.pagesize=') for s in lines))
+        caps = getattr(ctypes.CDLL(None), '_get_cpu_capabilities', None)
+        expected = 'NA'
+        if caps:
+            caps.restype = ctypes.c_uint64
+            expected = f'0x{caps():016x}'
+        self.assertIn('# commpage_cpu_capabilities64=' + expected, lines)
+        for name in ('AdvSIMD', 'AdvSIMD_HPFPCvt', 'armv8_crc32', 'arm.FEAT_BF16'):
+            self.assertTrue(any(s.startswith(f'# hw.optional.{name}=') for s in lines))
         rows = list(csv.DictReader((s for s in lines if not s.startswith('#')), delimiter='\t'))
         self.assertEqual([(r['phase'], r['marker']) for r in rows],
                          [('startup', 'start'), ('SC', 'One'), ('SC', 'Two'), ('MC', 'One'), ('MC', 'end')])
@@ -47,6 +56,9 @@ class Observer(unittest.TestCase):
             self.assertIsNotNone(row['gpu_idle_votes'])
             self.assertGreater(int(row['threads']), 0)
             self.assertGreaterEqual(int(row['faults']), 0)
+            for key in ('system_faults', 'system_zero_fill_pages'):
+                if row[key] != 'NA':
+                    self.assertGreater(int(row[key]), 0)
             self.assertIn('0:', row['system_cpu_user_system_nice_ticks'])
         self.assertGreater(int(rows[-1]['uptime_ns']), int(rows[1]['uptime_ns']))
 

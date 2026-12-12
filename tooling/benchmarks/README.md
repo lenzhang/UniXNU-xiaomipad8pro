@@ -56,6 +56,12 @@ Divide system time by the sum for the process's kernel time fraction.
 Missing counters show as `NA`, including after a fast child exit. Faults
 include more than zero-fill faults. CPU ticks, scheduling picks, GPU and
 governor state are system-wide. They cannot establish worker affinity.
+The observer also records the 64-bit commpage word via libsyscall when
+available. Compare it with the optional sysctls. BF16 and I8MM have no
+dedicated bits in the k27 word. The trailing `system_faults` and
+`system_zero_fill_pages` columns come from HOST_VM_INFO64. Their deltas
+include background work and can reflect cached statistics. Do not use
+them as the child's zero-fill count.
 Counters are sampled sequentially, and intervals can include setup, pauses
 and buffered output. Compare against uninstrumented controls.
 

@@ -3,6 +3,7 @@
 // gb71-observe NEW.tsv /path/to/geekbench_aarch64 --cpu [original arguments]
 // Observe a direct child. No sysctl writes, policy changes, task ports or polling.
 // Snapshot times mark console output, which can include setup and inter-test gaps.
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
@@ -53,6 +54,10 @@ static void snapshot(FILE *out, pid_t pid, const char *phase, const char *marker
     } else {
         fputs("NA", out);
     }
+    vm_statistics64_data_t vm = {0};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    int have_vm = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count) == KERN_SUCCESS &&
+                  count >= HOST_VM_INFO64_REV0_COUNT;
     mach_port_deallocate(mach_task_self(), host);
     const char *names[] = {"machdep.piano_prime_pset_picks", "machdep.piano_prime_spill_picks"};
     for (unsigned i = 0; i < sizeof(names) / sizeof(*names); ++i) {
@@ -73,12 +78,21 @@ static void snapshot(FILE *out, pid_t pid, const char *phase, const char *marker
             if (*s == '\t' || *s == '\r' || *s == '\n') *s = ' ';
         fprintf(out, "\t%s", state);
     }
-    fputc('\n', out);
+    if (have_vm)
+        fprintf(out, "\t%llu\t%llu\n", vm.faults, vm.zero_fill_count);
+    else
+        fputs("\tNA\tNA\n", out);
     fflush(out);
 }
 
 static void hardware(FILE *out)
 {
+    // Read through libsyscall so no commpage address is embedded here.
+    uint64_t (*caps)(void) = dlsym(RTLD_DEFAULT, "_get_cpu_capabilities");
+    if (caps)
+        fprintf(out, "# commpage_cpu_capabilities64=0x%016llx\n", caps());
+    else
+        fputs("# commpage_cpu_capabilities64=NA\n", out);
     const char *names[] = {
         "hw.pagesize", "hw.cpufamily", "hw.nperflevels", "hw.cachelinesize", "hw.l1icachesize",
         "hw.l1dcachesize", "hw.l2cachesize", "hw.perflevel0.physicalcpu", "hw.perflevel0.cpusperl2",
@@ -88,7 +102,9 @@ static void hardware(FILE *out)
         "hw.optional.arm.FEAT_DotProd", "hw.optional.arm.FEAT_I8MM", "hw.optional.arm.FEAT_FP16",
         "hw.optional.arm.FEAT_LSE", "hw.optional.arm.FEAT_FHM", "hw.optional.arm.FEAT_JSCVT",
         "hw.optional.arm.FEAT_FCMA", "hw.optional.arm.FEAT_SHA3", "hw.optional.arm.FEAT_SHA512",
-        "hw.optional.arm.FEAT_AES", "hw.optional.arm.FEAT_SME", "hw.optional.arm.FEAT_SME2"
+        "hw.optional.arm.FEAT_AES", "hw.optional.arm.FEAT_SME", "hw.optional.arm.FEAT_SME2",
+        "hw.optional.AdvSIMD", "hw.optional.AdvSIMD_HPFPCvt", "hw.optional.armv8_crc32",
+        "hw.optional.arm.FEAT_PMULL", "hw.optional.arm.FEAT_SHA1", "hw.optional.arm.FEAT_SHA256"
     };
     for (unsigned i = 0; i < sizeof(names) / sizeof(*names); ++i) {
         uint64_t value = 0;
@@ -106,7 +122,8 @@ static int trace(FILE *out, pid_t pid, FILE *stream)
     mach_timebase_info(&tb);
     fprintf(out, "# pid=%d mach_timebase=%u/%u clk_tck=%ld\n", pid, tb.numer, tb.denom, sysconf(_SC_CLK_TCK));
     fputs("uptime_ns\tphase\tmarker\tuser_mach\tsystem_mach\tfaults\tpageins\tcow\tcsw\tmach_calls\tunix_calls"
-          "\tthreads\trunning\tsystem_cpu_user_system_nice_ticks\tprime_picks\tspill_picks\tcpufreq\tgpu\tgpu_idle_votes\n", out);
+          "\tthreads\trunning\tsystem_cpu_user_system_nice_ticks\tprime_picks\tspill_picks\tcpufreq\tgpu\tgpu_idle_votes"
+          "\tsystem_faults\tsystem_zero_fill_pages\n", out);
     const char *phase = "startup";
     snapshot(out, pid, phase, "start");
     char *line = NULL;

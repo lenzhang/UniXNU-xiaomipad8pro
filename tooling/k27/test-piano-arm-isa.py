@@ -137,11 +137,18 @@ static void feature_matrix(void)
                         CHECK(gARM_FEAT_DIT && gARM_FEAT_SB && gARM_FEAT_CRC32);
                         CHECK(gARM_FEAT_WFxT && gARM_FEAT_ECV && gARM_FEAT_SSBS);
                         CHECK(!gARM_FEAT_SVE_B16B16 && !gARM_FEAT_SME && !(caps & kHasFeatSME));
+                        CHECK(!gARM_FEAT_SME2 && !gARM_FEAT_SME2p1 && !(caps & (kHasFeatSME2 | kHasFeatSME2p1)));
                     }
                 }
             }
         }
     }
+    // Even a virtual ID change cannot supply missing kernel context support.
+    *reg("ID_AA64PFR1_EL1") |= UINT64_C(1) << 24;
+    *reg("CPACR_EL1") |= UINT64_C(3) << 24;
+    const uint64_t caps = capabilities();
+    CHECK(!(caps & (kHasFeatSME | kHasFeatSME2 | kHasFeatSME2p1)));
+    CHECK(!gARM_FEAT_SME && !gARM_FEAT_SME2 && !gARM_FEAT_SME2p1);
 }
 #endif
 
@@ -185,7 +192,8 @@ static int compare_banks(char **bank)
 #undef ARM_FEATURE_FLAG
     }
     if (differences) return 1;
-    printf("piano-arm-isa: commpage word and %u feature flags match\n", flags);
+    printf("piano-arm-isa: optional decoder 0x%016llx and %u feature flags match\n",
+           (unsigned long long)first_caps, flags);
     return 0;
 }
 
@@ -229,6 +237,7 @@ MUTATIONS = (
     ('I8MM', 'isar1', 52), ('BF16', 'isar1', 44), ('SHA3', 'isar0', 32),
     ('SHA2', 'isar0', 13), ('AES', 'isar0', 4), ('FP', 'pfr0', 16),
     ('AdvSIMD', 'pfr0', 20), ('CPACR.FPEN', 'cpacr', 20), ('MMFR2', 'mmfr2', 20),
+    ('SME', 'pfr1', 24), ('CPACR.SMEN', 'cpacr', 24),
 )
 
 
