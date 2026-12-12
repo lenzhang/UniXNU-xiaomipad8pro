@@ -12,6 +12,7 @@
 #include "gb71_fixture.hpp"
 #include "present/DirectScanoutPlanner.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdlib>
@@ -604,7 +605,12 @@ void heapCase(id<MTLDevice> device, id<MTLLibrary> shaders)
     image.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     auto textureSize = [device heapTextureSizeAndAlignWithDescriptor:image];
     require(textureSize.align == 4096 && textureSize.size == 4096, "heap texture alignment");
-    auto first = [heap newBufferWithLength:257 options:shared];
+    // Sanitizer instrumentation can inhibit ARC's autoreleased-return-value
+    // optimization. Leave only our strong reference before testing reclamation.
+    id<MTLBuffer> first;
+    @autoreleasepool {
+        first = [heap newBufferWithLength:257 options:shared];
+    }
     auto second = [heap newBufferWithLength:256 options:shared];
     auto texture = [heap newTextureWithDescriptor:image];
     require(first && second && texture && texture.heap == heap && first.heap == heap &&
@@ -973,6 +979,68 @@ void computeFixture(id<MTLDevice> device, id<MTLLibrary> shaders, NSString* entr
     require(readStats().dispatches == 1, "compute fixture did not retire one dispatch");
 }
 
+// Model repeated buffer-only traversal dispatches. Check both binding identity
+// and changing ranges. Report encoding cost separately from fence retirement.
+void bindingReuseCase(id<MTLDevice> device)
+{
+    NSError* error = nil;
+    auto shaders = [device newLibraryWithSource:@"#include <metal_stdlib>\n"
+        "kernel void gather(device const uint* a [[buffer(0)]], device const uint* b [[buffer(1)]],"
+        " device const uint* c [[buffer(2)]], device const uint* d [[buffer(3)]],"
+        " device uint* dst [[buffer(4)]], uint i [[thread_position_in_grid]])"
+        " { dst[i] = a[i] + b[i] + c[i] + d[i]; }" options:nil error:&error];
+    require(shaders, error.localizedDescription.UTF8String ?: "compile gather shader");
+    auto pipeline = [device newComputePipelineStateWithFunction:[shaders newFunctionWithName:@"gather"] error:&error];
+    require(pipeline, error.localizedDescription.UTF8String ?: "create gather pipeline");
+    auto queue = [device newCommandQueue];
+    std::array<id<MTLBuffer>, 5> buffers;
+    for (unsigned i = 0; i < buffers.size(); ++i) {
+        buffers[i] = [device newBufferWithLength:512 options:shared];
+        require(buffers[i], "gather buffer");
+        auto* words = static_cast<unsigned*>(buffers[i].contents);
+        words[0] = 2 * i;
+        words[64] = 2 * i + 1;
+    }
+    static unsigned seen;
+    auto callback = symbol<decltype(&piano_phase3_host_completion)>("piano_phase3_host_completion");
+    callback(+[](const detail::MockDispatch& work) {
+        unsigned offset = seen++ % 2;
+        for (unsigned i = 0; i < 5; ++i) {
+            const auto bytes = work.arguments[i].bytes;
+            require(bytes.size() == 512 - 256 * offset, "cached binding extent");
+            unsigned word;
+            std::memcpy(&word, bytes.data(), sizeof(word));
+            require(word == 2 * i + offset, "cached binding address");
+        }
+    });
+    constexpr unsigned count = 1024;
+    std::array<uint64_t, 11> elapsed;
+    for (unsigned iteration = 0; iteration <= elapsed.size(); ++iteration) {
+        @autoreleasepool {
+            auto commands = [queue commandBuffer];
+            auto encoder = [commands computeCommandEncoder];
+            [encoder setComputePipelineState:pipeline];
+            for (unsigned slot = 0; slot < buffers.size(); ++slot)
+                [encoder setBuffer:buffers[slot] offset:0 atIndex:slot];
+            const auto start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            for (unsigned i = 0; i < count; ++i) {
+                for (unsigned slot = 0; slot < buffers.size(); ++slot)
+                    [encoder setBufferOffset:(i % 2) * 256 atIndex:slot];
+                [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+            }
+            if (iteration)
+                elapsed[iteration - 1] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+            [encoder endEncoding];
+            finish(commands);
+        }
+    }
+    callback(nullptr);
+    require(seen == (elapsed.size() + 1) * count, "missing gather dispatch");
+    std::sort(elapsed.begin(), elapsed.end());
+    printf("Five buffers, %u dispatches, median host encoding %.1f ns/dispatch\n",
+           seen, double(elapsed[elapsed.size() / 2]) / count);
+}
+
 void sourceCase(id<MTLDevice> device)
 {
     NSError* error = nil;
@@ -1269,6 +1337,8 @@ int main(int argc, char** argv)
                 subgroupBudgetCase(device);
             } else if (scenario == "heaps") {
                 heapCase(device, library(device, argv[4]));
+            } else if (scenario == "binding-reuse") {
+                bindingReuseCase(device);
             } else if (scenario == "batched") {
                 batchedCase(device, library(device, argv[4]));
             } else if (scenario == "vector-triad-source") {
