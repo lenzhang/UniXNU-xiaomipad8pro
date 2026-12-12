@@ -26,6 +26,9 @@
 using namespace piano::a830;
 
 @interface NSObject (NAMHostPrincipal)
+- (id<MTLTexture>)newTextureWithBytesNoCopy:(void*)bytes length:(NSUInteger)length
+                                  descriptor:(MTLTextureDescriptor*)descriptor
+                                 deallocator:(void (^)(void*, NSUInteger))deallocator;
 - (id)initWithAcceleratorPort:(unsigned)port;
 - (void)initLimits;
 - (void)initFeatureQueries;
@@ -235,7 +238,11 @@ void rayTracingCase(id<MTLDevice> device, NSString* bundle, NSString* fixtures, 
     mesh.geometryDescriptors = @[tri];
     auto blas = [device newAccelerationStructureWithDescriptor:mesh];
     require(blas && blas.size == 256, "Direct BLAS size");
+    // Exercise Direct's implicit scratch extension to the nonnull SDK method.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wnonnull"
     [encoder buildAccelerationStructure:blas descriptor:mesh scratchBuffer:nil scratchBufferOffset:0];
+#pragma clang diagnostic pop
     MTLAccelerationStructureInstanceDescriptor instance{};
     for (unsigned i = 0; i < 3; ++i)
         instance.transformationMatrix.columns[i].elements[i] = 1;
@@ -731,6 +738,30 @@ void heapCase(id<MTLDevice> device, id<MTLLibrary> shaders)
         [texture replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&pixel bytesPerRow:4];
         require(!std::memcmp(address + 64, &pixel, sizeof(pixel)), "texture aliases caller storage");
     }
+    released = false;
+    @autoreleasepool {
+        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+            width:16 height:4 mipmapped:NO];
+        auto* start = address + 3;
+        constexpr size_t extent = 1025;
+        start[-1] = start[extent] = std::byte{0x73};
+        auto texture = [(id)device newTextureWithBytesNoCopy:start length:extent descriptor:desc
+            deallocator:^(void* ptr, NSUInteger n) { released = ptr == start && n == extent; }];
+        require(texture && texture.buffer.contents == start && texture.bufferBytesPerRow == 256,
+                "private no-copy image range and pitch");
+        auto work = [[device newCommandQueue] commandBuffer];
+        auto blit = [work blitCommandEncoder];
+        auto data = [device newBufferWithLength:1024 options:shared];
+        std::memset(data.contents, 0x53, 1024);
+        [blit copyFromBuffer:data sourceOffset:0 sourceBytesPerRow:256 sourceBytesPerImage:1024
+            sourceSize:MTLSizeMake(16,4,1) toTexture:texture destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(0,0,0)];
+        [blit endEncoding];
+        finish(work);
+        require(start[0] == std::byte{0x53} && start[831] == std::byte{0x53} &&
+                start[-1] == std::byte{0x73} && start[extent] == std::byte{0x73}, "unaligned image blit guards");
+    }
+    require(released, "no-copy texture keeps caller and deallocator alive until retirement");
     munmap(pages, page * 2);
     puts("Automatic and placement buffers and textures, aliasing, bounds and GPU lease lifetime passed");
 }
@@ -994,9 +1025,13 @@ void vectorTriadCase(id<MTLDevice> device)
     auto pipeline = [device newComputePipelineStateWithFunction:[shaders newFunctionWithName:@"triad"]
         options:MTLPipelineOptionBindingInfo reflection:&reflection error:&error];
     require(pipeline, error.localizedDescription.UTF8String ?: "prepare source triad");
+    // Both legacy arguments and modern bindings are part of this ABI test.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     require(reflection.bindings.count == 4 && reflection.arguments.count == 4 &&
             reflection.arguments[2].index == 2 && reflection.arguments[2].isActive,
             "source triad did not reflect its four active Metal buffer bindings");
+#pragma clang diagnostic pop
     auto* desc = [MTLHeapDescriptor new];
     desc.storageMode = MTLStorageModeShared;
     desc.size = 4096;

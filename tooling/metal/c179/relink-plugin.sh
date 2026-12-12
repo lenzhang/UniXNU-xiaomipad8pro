@@ -59,6 +59,9 @@ if [ -n "$DIRECT_INPUT" ]; then
   direct_library=$BUNDLE/Contents/MacOS/libpiano_a830_direct.dylib
   cp "$DIRECT_INPUT" "$direct_library"
   # Rust's prebuilt arm64 standard library leaves a Mach-O archive debug map.
+  if codesign -d "$direct_library" 2>/dev/null; then
+    codesign --remove-signature "$direct_library"
+  fi
   xcrun strip -S "$direct_library"
   mkdir -p "$BUNDLE/Contents/Resources"
   cp "$(dirname "$DIRECT_INPUT")/gpu_bvh.metallib" "$BUNDLE/Contents/Resources/gpu_bvh.metallib"

@@ -1078,7 +1078,6 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
                 if (offset >= slot.buffer.length)
                     throw std::out_of_range("Direct buffer view exceeds its Metal resource");
                 length = slot.buffer.length - offset;
-                offset += slot.buffer->backingOffset;
                 buffer = [slot.buffer computeBinding];
             }
             if (!buffer || !length)

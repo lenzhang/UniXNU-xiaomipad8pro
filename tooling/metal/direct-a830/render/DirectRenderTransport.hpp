@@ -76,7 +76,8 @@ struct Device {
     ~Device();
     std::shared_ptr<Allocation> allocate(uint64_t count, std::span<std::byte> pages = {},
                                          std::shared_ptr<const void> owner = {},
-                                         bool read_only = false, uint64_t tag = 0, bool single_ib = false);
+                                         bool read_only = false, uint64_t tag = 0, bool single_ib = false,
+                                         bool linear_image = false);
     uint32_t manifest_capacity() const;
     uint64_t execute(const std::shared_ptr<Commands>& commands);
     uint64_t surface_generation(const Allocation& allocation);

@@ -246,7 +246,6 @@ static DirectDeviceState* gDirectDeviceState;
 @interface NAMDirectBuffer : NAMDirectResource <MTLBuffer> {
 @public
     BufferHandle backing;
-    uint64_t backingOffset;
 @private
     std::once_flag _computeOnce;
     native::Buffer _computeBacking;
@@ -324,8 +323,7 @@ static NAMDirectTexture* metalTexture(id<MTLDevice> device, MTLTextureDescriptor
                                      NAMDirectBuffer* buffer, uint64_t offset, uint32_t pitch,
                                      IOSurfaceRef surface, NSUInteger plane)
 {
-    const uint64_t bufferOffset = buffer ? buffer->backingOffset : 0;
-    auto layout = directTextureLayout(desc, offset + bufferOffset, pitch);
+    auto layout = directTextureLayout(desc, offset, pitch);
     const bool memoryless = desc.storageMode == MTLStorageModeMemoryless;
     auto texture = [NAMDirectTexture new];
     texture.device = device;
@@ -337,7 +335,7 @@ static NAMDirectTexture* metalTexture(id<MTLDevice> device, MTLTextureDescriptor
     texture.iosurfacePlane = plane;
     texture->layout = std::move(layout);
     if (buffer) {
-        if (memoryless || texture->layout->size_bytes() > bufferOffset + buffer.length)
+        if (memoryless || texture->layout->size_bytes() > buffer.length)
             throw std::invalid_argument("Direct texture exceeds its backing buffer");
         texture->backing = buffer->backing;
     } else if (!memoryless) {
@@ -373,15 +371,15 @@ static native::Buffer directHeapView(id<MTLHeap> heap, const BufferHandle& view)
 - (void*)contents
 {
     return self.storageMode == MTLStorageModePrivate ? nullptr :
-           static_cast<std::byte*>(piano_render_buffer_contents(backing.get())) + backingOffset;
+           piano_render_buffer_contents(backing.get());
 }
 - (NSUInteger)allocatedSize { return self.length; }
-- (uint64_t)gpuAddress { return render::unwrap(backing.get()).gpu_address() + backingOffset; }
+- (uint64_t)gpuAddress { return render::unwrap(backing.get()).gpu_address(); }
 - (render::BufferView)viewAt:(NSUInteger)offset length:(NSUInteger)length
 {
     if (offset >= self.length || length > self.length - offset)
         throw std::out_of_range("Direct buffer view exceeds its Metal resource");
-    return {render::unwrap(backing.get()), backingOffset + offset, length ? length : self.length - offset};
+    return {render::unwrap(backing.get()), offset, length ? length : self.length - offset};
 }
 - (void)didModifyRange:(NSRange)range { (void)range; }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor*)desc offset:(NSUInteger)offset bytesPerRow:(NSUInteger)pitch
@@ -414,7 +412,7 @@ static native::Buffer directHeapView(id<MTLHeap> heap, const BufferHandle& view)
 - (id<MTLTexture>)parentTexture { return nil; }
 - (NSUInteger)parentRelativeLevel { return 0; }
 - (NSUInteger)parentRelativeSlice { return 0; }
-- (NSUInteger)bufferOffset { return layout->mips().front().offset - (_buffer ? _buffer->backingOffset : 0); }
+- (NSUInteger)bufferOffset { return layout->mips().front().offset; }
 - (NSUInteger)bufferBytesPerRow { return layout->mips().front().row_pitch; }
 - (piano_render_surface)renderSurface:(NSUInteger)level slice:(NSUInteger)slice
 {

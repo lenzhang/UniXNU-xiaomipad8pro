@@ -1187,6 +1187,11 @@ RenderBuffer DirectRenderEngine::import(std::span<std::byte> pages, std::shared_
     return RenderBuffer(device_->allocate(pages.size(), pages, std::move(owner), read_only, tag));
 }
 
+RenderBuffer DirectRenderEngine::import_linear_image(std::span<std::byte> bytes, std::shared_ptr<const void> owner)
+{
+    return RenderBuffer(device_->allocate(bytes.size(), bytes, std::move(owner), false, 0, false, true));
+}
+
 RenderPipeline DirectRenderEngine::create_render_pipeline(const PipelineDescriptor& descriptor)
 {
     CacheKey key;

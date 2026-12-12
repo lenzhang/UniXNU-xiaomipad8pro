@@ -525,6 +525,40 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
     reportAllocationFailure("no-copy buffer", length, options, error);
     return buffer;
 }
+- (id<MTLTexture>)newTextureWithBytesNoCopy:(void*)address length:(NSUInteger)length
+                                  descriptor:(MTLTextureDescriptor*)descriptor
+                                 deallocator:(void (^)(void*, NSUInteger))deallocator
+{
+    return makeMetal<id<MTLTexture>>(nullptr, MTLCommandBufferErrorDomain, [&] {
+        if (!address || !length || length > UINTPTR_MAX - uintptr_t(address))
+            throw std::invalid_argument("invalid Direct no-copy image range");
+        // No explicit bytesPerRow in this selector. Use Direct's native
+        // single-level linear pitch and validate the full footprint first.
+        MTLTextureDescriptor* desc = [descriptor copy];
+        desc.storageMode = MTLStorageModeShared;
+        const auto pitch = directTextureLayout(desc).mips().front().row_pitch;
+        if (directTextureLayout(desc, 0, pitch).size_bytes() > length)
+            throw std::invalid_argument("Direct no-copy texture exceeds its byte range");
+        auto* buffer = [NAMDirectBuffer new];
+        buffer.device = self;
+        buffer.resourceOptions = desc.resourceOptions;
+        buffer.length = length;
+        auto transferred = std::make_shared<bool>(false);
+        void (^cleanup)(void*, NSUInteger) = [deallocator copy];
+        auto owner = std::shared_ptr<const void>(address, [cleanup, length, transferred](const void* ptr) {
+            if (*transferred && cleanup)
+                cleanup(const_cast<void*>(ptr), length);
+        });
+        auto& engine = render::unwrap(gDirectDeviceState->backend->render);
+        auto image = engine.import_linear_image({static_cast<std::byte*>(address), length}, std::move(owner));
+        buffer->backing = BufferHandle(render::wrap(std::move(image)), piano_render_buffer_destroy);
+        auto* texture = metalTexture(self, desc, buffer, 0, pitch, nullptr, 0);
+        *transferred = true;
+        if (gDirectDeviceState->statsEnabled)
+            ++gDirectDeviceState->metalImports;
+        return texture;
+    });
+}
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor*)descriptor
 {
     return makeMetal<id<MTLTexture>>(nullptr, MTLCommandBufferErrorDomain, [&] {

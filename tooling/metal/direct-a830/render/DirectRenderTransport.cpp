@@ -126,7 +126,7 @@ Allocation::~Allocation()
 
 std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte> pages,
                                              std::shared_ptr<const void> owner,
-                                             bool read_only, uint64_t tag, bool single_ib)
+                                             bool read_only, uint64_t tag, bool single_ib, bool linear_image)
 {
     const bool imported = !pages.empty();
     const uint64_t maximum = memory->max_bo_bytes;
@@ -137,7 +137,7 @@ std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte
     if (imported) {
         if (!(memory->params.flags & NativeAdrenoParamsHostImport) || !owner || count != pages.size())
             throw std::invalid_argument("invalid render import or missing owner");
-        host = std::make_shared<a830::detail::HostImport>(pages.data(), count, maximum, coherent);
+        host = std::make_shared<a830::detail::HostImport>(pages.data(), count, maximum, coherent, linear_image);
     }
     const uint64_t rounded = host ? host->mapped : (count + page - 1) & ~(page - 1);
     if (rounded > maximum)

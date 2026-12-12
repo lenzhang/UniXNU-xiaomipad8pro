@@ -239,6 +239,7 @@ public:
     size_t max_buffer_length() const;
     RenderBuffer import(std::span<std::byte> pages, std::shared_ptr<const void> owner,
                         bool read_only = false, uint64_t cpu_tag = 0);
+    RenderBuffer import_linear_image(std::span<std::byte> bytes, std::shared_ptr<const void> owner);
     RenderPipeline create_render_pipeline(const PipelineDescriptor& descriptor);
     PipelineCacheStats cache_stats() const;
     PipelineCacheStats try_cache_stats() const;
