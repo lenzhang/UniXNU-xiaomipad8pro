@@ -424,7 +424,7 @@ index 969f1e0..382a4fd 100644
  enum piano_mthp_event {
  	PIANO_MTHP_EVENTS(MTHP_ENUM)
 diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
-index 17ebc55..96cbf0e 100644
+index 17ebc55..1bfb50a 100644
 --- a/osfmk/vm/vm_resident.c
 +++ b/osfmk/vm/vm_resident.c
 @@ -1040,40 +1040,77 @@ vm_pages_free_mask_clear(uint32_t index, int8_t bit)
@@ -442,8 +442,9 @@ index 17ebc55..96cbf0e 100644
 + * lose candidates. Neither structure reserves memory from ordinary VM.
   */
 -#define PIANO_RUN_CACHE 4096
+-static ppnum_t piano_runs[PIANO_RUN_CACHE];
 +#define PIANO_RUN_CACHE 32768
- static ppnum_t piano_runs[PIANO_RUN_CACHE];
++static ppnum_t *piano_runs;
  static unsigned piano_run_head, piano_run_tail, piano_run_count;
 -static ppnum_t piano_cursor;
 +static uint8_t *piano_blk_free;
@@ -599,7 +600,7 @@ index 17ebc55..96cbf0e 100644
  			/* Set the page to the client's desired queue state. */
  			mem->vmp_q_state = q_state;
  			vm_page_list_push(&list, mem);
-@@ -2794,6 +2844,15 @@ pmap_startup(
+@@ -2794,6 +2844,16 @@ pmap_startup(
  	}
 
  #if XNU_VM_HAS_LINEAR_PAGES_ARRAY
@@ -608,6 +609,7 @@ index 17ebc55..96cbf0e 100644
 +	 * Stealing memory can only shrink the remaining linear span. */
 +	uint32_t blocks = (pmap_free_pages_span() >> 4) + 2;
 +	piano_words = (blocks + 63) >> 6;
++	piano_runs = pmap_steal_memory(PIANO_RUN_CACHE * sizeof(ppnum_t), sizeof(ppnum_t));
 +	piano_blk_free = pmap_steal_memory(blocks, sizeof(uint8_t));
 +	piano_full = pmap_steal_memory(piano_words * sizeof(uint64_t), sizeof(uint64_t));
 +	bzero(piano_blk_free, blocks);
@@ -615,7 +617,7 @@ index 17ebc55..96cbf0e 100644
  	mem_sz  = ptoa(pmap_free_pages_span());
  #if HAS_MTE
  	if (!mte_enabled())
-@@ -5640,20 +5699,28 @@ piano_grab_run(vm_page_t *pages)
+@@ -5640,20 +5700,28 @@ piano_grab_run(vm_page_t *pages)
  		return false;
  	}
 
