@@ -56,6 +56,10 @@ class KernelTests(unittest.TestCase):
                             prime = paths.index('k27/0147-k27-piano-oryon-prime-first.patch')
                             self.assertLess(topology, idle)
                             self.assertLess(idle, prime)
+                            desktop = paths.index('k27/0156-k27-shared-auth-and-desktop.patch')
+                            census = 'k27/0157-k27-piano-vmfault-census.patch'
+                            self.assertEqual(paths[desktop + 1], census)
+                            self.assertNotIn(census, plan['held'])
                             relink = paths.index('k273/0001-darwin26-syscalls.patch')
                             self.assertTrue(paths[relink - 1].startswith('k27/0066-'))
                             self.assertEqual(paths[relink + 1], 'k273/0002-k273-pipe2-retval-abi.patch')

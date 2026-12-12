@@ -1,0 +1,2 @@
+# A unified diff prefixes tab-indented XNU context with one space.
+*.patch whitespace=-space-before-tab

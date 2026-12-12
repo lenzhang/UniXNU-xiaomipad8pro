@@ -1,0 +1,461 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 12 Dec 2026 23:40:00 +0800
+Subject: [PATCH] k27 0157: count VM fault and pmap events on demand
+
+Keep the census off by default. Observe existing fault decisions and
+sample leaf geometry without changing the mapping or acquiring a PVH.
+The root control can freeze, resume or reset the per-CPU counters.
+
+SPDX-License-Identifier: APSL-2.0
+
+---
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index bf08e55..0a4a4c2 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -290,4 +290,45 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_cpuidle_wake_stats,
+
+ #if defined(ARM64_BOARD_CONFIG_BCM2837)
++#include <vm/piano_vmfault_census.h>
++
++static int
++sysctl_piano_vmfault_census SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	int value, changed;
++	int error = sysctl_io_number(req, PIANO_VM_ACTIVE() ? 1 : 0, sizeof(value), &value, &changed);
++	if (error || !changed) {
++		return error;
++	}
++	if (value < 0 || value > 2) {
++		return EINVAL;
++	}
++	piano_vm_control(value);
++	return 0;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_vmfault_census, CTLTYPE_INT | CTLFLAG_RW,
++    0, 0, sysctl_piano_vmfault_census, "I", "VM census: 0 freeze, 1 enable, 2 stop and reset");
++
++static int
++sysctl_piano_vmfault_census_stats SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	/* Per field: separator, name, equals and up to 20 digits. */
++	const size_t len = 32 + (32 + 40 * PVM_COUNT) * MAX_CPUS;
++	char *buf = kalloc_data(len, Z_WAITOK);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	size_t used = piano_vm_format(buf, len);
++	int error = SYSCTL_OUT(req, buf, used + 1);
++	kfree_data(buf, len);
++	return error;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_vmfault_census_stats,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_vmfault_census_stats, "A", "VM fault and pmap events by CPU");
++
+ #if __ARM_AMP__ && CONFIG_SCHED_EDGE_OPT_OUT && !CONFIG_SCHED_EDGE
+ extern bool piano_oryon_pull_enabled(void);
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index f47ee73..e497ae5 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -101,4 +101,5 @@
+ #include <san/kasan.h>
+ #include <sys/cdefs.h>
++#include <vm/piano_vmfault_census.h>
+
+ #include "pmap_uva47_policy.h"   /* k27 0075 (UniXNU-piano tooling/k27/piano-uva47, host-tested) */
+@@ -6407,4 +6408,44 @@ pmap_construct_pte(
+ }
+
++/*
++ * Sample one slot per aligned 64 KiB window on first publication of its
++ * last leaf. This favors ascending faults. A new mapping after removal
++ * is a new observation. The caller still pins the table with the pmap
++ * lock, but holds no PVH. Concurrent leaf/attribute changes are possible.
++ * This is a geometry estimate only, never permission to fold a mapping.
++ */
++static __attribute__((noinline)) void
++piano_vm_window(pt_entry_t *last, vm_map_address_t va, size_t leaf_size)
++{
++	if (leaf_size != 4096 || PAGE_RATIO != 1 || (va & 0xffff) != 0xf000) {
++		return;
++	}
++
++	pt_entry_t first = 0;
++	pp_attr_t state = 0;
++	bool split = false, mixed = false;
++	for (int i = 0; i < 16; i++) {
++		pt_entry_t leaf = os_atomic_load(&last[i - 15], relaxed);
++		pmap_paddr_t pa = pte_to_pa(leaf);
++		if (!pte_is_valid(leaf) || !pa_valid(pa)) {
++			piano_vm_record(PVM_incomplete);
++			return;
++		}
++		pp_attr_t attr = os_atomic_load(&pp_attr_table[pa_index(pa)], relaxed);
++		pp_attr_t bits = attr & (PP_ATTR_REFERENCED | PP_ATTR_MODIFIED | PP_ATTR_MODFAULT);
++		if (i == 0) {
++			first = leaf;
++			state = bits;
++			split = (pa & 0xffff) != 0;
++		}
++		split |= pa != pte_to_pa(first) + (unsigned)i * 4096;
++		mixed |= bits != state || ((leaf ^ first) & ~ARM_PTE_PAGE_MASK) != 0 ||
++		    (attr & (PP_ATTR_INTERNAL | PP_ATTR_REUSABLE | PP_ATTR_ALTACCT)) != PP_ATTR_INTERNAL ||
++		    (leaf & (ARM_PTE_WIRED | ARM_PTE_HINT | ARM_PTE_ATTRINDXMASK | ARM_PTE_SHMASK |
++		    ARM_PTE_NG | ARM_PTE_AF)) != (ARM_PTE_SH(SH_OUTER_MEMORY) | ARM_PTE_NG | ARM_PTE_AF);
++	}
++	piano_vm_record(split ? PVM_discontiguous : mixed ? PVM_mixed : PVM_eligible);
++}
++
+ MARK_AS_PMAP_TEXT kern_return_t
+ pmap_enter_options_internal(
+@@ -6580,4 +6621,5 @@ pmap_enter_options_internal(
+ 			 */
+ 			if (lock_mode == PMAP_LOCK_SHARED) {
++				PIANO_VM_COUNT(pmap_upgrade);
+ 				if (pmap_lock_shared_to_exclusive(pmap)) {
+ 					lock_mode = PMAP_LOCK_EXCLUSIVE;
+@@ -6588,8 +6630,10 @@ pmap_enter_options_internal(
+ 					 * so we need to re-acquire it and restart the transaction.
+ 					 */
++					PIANO_VM_COUNT(pmap_contention);
+ 					pmap_lock(pmap, PMAP_LOCK_EXCLUSIVE);
+ 					lock_mode = PMAP_LOCK_EXCLUSIVE;
+ 					/* pmap might have changed after we dropped the lock. Try again. */
+ 					spte = os_atomic_load(pte_p, relaxed);
++					PIANO_VM_COUNT(pmap_retry);
+ 					continue;
+ 				}
+@@ -6667,4 +6711,5 @@ pmap_enter_options_internal(
+ 				/* We dropped the pmap and PVH locks to allocate. Retry transaction. */
+ 				spte = os_atomic_load(pte_p, relaxed);
++				PIANO_VM_COUNT(pmap_retry);
+ 				continue;
+ 			}
+@@ -6704,4 +6749,5 @@ pmap_enter_options_internal(
+ 			if (!committed) {
+ 				pvh_unlock(pai);
++				PIANO_VM_COUNT(pmap_retry);
+ 				continue;
+ 			}
+@@ -6770,4 +6816,7 @@ pmap_enter_options_internal(
+
+ 				if (is_internal) {
++					if (PIANO_VM_ACTIVE() && !is_altacct && !wired && spte == ARM_PTE_EMPTY) {
++						piano_vm_window(pte_p, v, pt_attr_page_size(pt_attr));
++					}
+ 					/*
+ 					 * Make corresponding adjustments to
+@@ -6844,5 +6893,7 @@ pmap_enter_options_internal(
+
+ 			committed = pmap_enter_pte(pmap, pte_p, &spte, pte, v);
+-			if (committed) {
++			if (!committed) {
++				PIANO_VM_COUNT(pmap_retry);
++			} else {
+ 				had_valid_mapping = pte_is_valid(spte);
+ 				assert(!had_valid_mapping || (pte_to_pa(spte) == pa));
+@@ -6912,4 +6963,5 @@ pmap_enter_options_addr(
+
+
++	PIANO_VM_COUNT(pmap_enter);
+ 	PMAP_TRACE(2, PMAP_CODE(PMAP__ENTER) | DBG_FUNC_START,
+ 	    VM_KERNEL_ADDRHIDE(pmap), VM_KERNEL_ADDRHIDE(v), pa, prot);
+@@ -6932,4 +6984,7 @@ pmap_enter_options_addr(
+ 			}
+ 		}
++		if (kr == KERN_RESOURCE_SHORTAGE || kr == KERN_ABORTED) {
++			PIANO_VM_COUNT(pmap_retry);
++		}
+ 	} while (kr == KERN_RESOURCE_SHORTAGE || kr == KERN_ABORTED);
+
+diff --git a/osfmk/vm/Makefile b/osfmk/vm/Makefile
+index a3101ea..90890f5 100644
+--- a/osfmk/vm/Makefile
++++ b/osfmk/vm/Makefile
+@@ -35,4 +35,5 @@ PRIVATE_KERNELFILES = \
+
+ XNU_ONLY_EXPORTS = \
++	piano_vmfault_census.h \
+ 	memory_object_xnu.h \
+ 	vm_compressor_algorithms_xnu.h \
+diff --git a/osfmk/vm/piano_vmfault_census.h b/osfmk/vm/piano_vmfault_census.h
+new file mode 100644
+index 0000000..477d7a3
+--- /dev/null
++++ b/osfmk/vm/piano_vmfault_census.h
+@@ -0,0 +1,31 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++#ifndef _VM_PIANO_VMFAULT_CENSUS_H_
++#define _VM_PIANO_VMFAULT_CENSUS_H_
++
++/* Keep the on-wire labels and the per-CPU array in the same order. */
++#define PIANO_VM_EVENTS(X) \
++	X(enter) X(zero_fill) X(anon_cow) X(pager) \
++	X(obj_upgrade) X(obj_retry) X(obj_sleep) X(page_sleep) \
++	X(pmap_enter) X(pmap_upgrade) X(pmap_contention) X(pmap_retry) \
++	X(incomplete) X(discontiguous) X(mixed) X(eligible)
++
++#define PIANO_VM_ENUM(name) PVM_##name,
++enum piano_vm_event {
++	PIANO_VM_EVENTS(PIANO_VM_ENUM)
++	PVM_COUNT
++};
++#undef PIANO_VM_ENUM
++
++extern int piano_vmfault_census_enabled;
++extern void piano_vm_record(enum piano_vm_event event);
++extern void piano_vm_control(int value);
++extern size_t piano_vm_format(char *buf, size_t size);
++
++#define PIANO_VM_ACTIVE() __improbable(os_atomic_load(&piano_vmfault_census_enabled, relaxed) == 1)
++#define PIANO_VM_COUNT(name) do { \
++	if (PIANO_VM_ACTIVE()) { \
++		piano_vm_record(PVM_##name); \
++	} \
++} while (0)
++
++#endif
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+index 8ce0d84..325d02a 100644
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -126,4 +126,5 @@
+ #include <libkern/coreanalytics/coreanalytics.h>
+ #include <arm64/piano_vm_kpi.h>
++#include <vm/piano_vmfault_census.h>
+
+ #define VM_FAULT_CLASSIFY       0
+@@ -1265,4 +1266,5 @@ vm_fault_page(
+ 			vm_lock_contention_event_with_excl_ctx(vml_ctx_for_vaddr, &vm_fault_page_excl_blocked_obj_count, VMLP_EVENT_LC_VM_FAULT_PAGE_EXCL_BLOCKED_OBJ);
+ 			while (object->blocked_access) {
++				PIANO_VM_COUNT(obj_sleep);
+ 				vm_object_sleep(object,
+ 				    VM_OBJECT_EVENT_UNBLOCKED,
+@@ -1311,4 +1313,5 @@ vm_fault_page(
+ 				vm_lock_contention_event_with_excl_ctx(vml_ctx_for_vaddr, &vm_fault_page_excl_busy_count, VMLP_EVENT_LC_VM_FAULT_PAGE_EXCL_BUSY);
+
++				PIANO_VM_COUNT(page_sleep);
+ 				wait_result = vm_page_sleep(object, m, interruptible, LCK_SLEEP_DEFAULT);
+
+@@ -1483,4 +1486,5 @@ vm_fault_page(
+ 					} else {
+ 						vm_page_zero_fill(m);
++						PIANO_VM_COUNT(zero_fill);
+ 						my_fault = DBG_ZERO_FILL_FAULT;
+ 					}
+@@ -1552,4 +1556,5 @@ vm_fault_page(
+ 					vm_lock_contention_event_with_excl_ctx(vml_ctx_for_vaddr, &vm_fault_page_excl_clean_count,
+ 					    VMLP_EVENT_LC_VM_FAULT_PAGE_EXCL_CLEAN);
++					PIANO_VM_COUNT(page_sleep);
+ 					wait_result = vm_page_sleep(object, m, interruptible, LCK_SLEEP_UNLOCK);
+ 					vm_object_deallocate(object);
+@@ -1705,4 +1710,5 @@ vm_fault_page(
+ 					vm_lock_contention_event_with_excl_ctx(vml_ctx_for_vaddr, &vm_fault_page_excl_pager_not_ready_count,
+ 					    VMLP_EVENT_LC_VM_FAULT_PAGE_EXCL_PAGER_NOT_READY);
++					PIANO_VM_COUNT(obj_sleep);
+ 					wait_result = vm_object_sleep(object, VM_OBJECT_EVENT_PAGER_READY, interruptible, LCK_SLEEP_UNLOCK);
+ 					vm_object_deallocate(object);
+@@ -1740,4 +1746,5 @@ vm_fault_page(
+
+ 				if (object->paging_in_progress >= vm_object_pagein_throttle) {
++					PIANO_VM_COUNT(obj_sleep);
+ 					wait_result = vm_object_paging_throttle_wait(object, interruptible);
+ 					vm_object_unlock(object);
+@@ -2192,4 +2199,5 @@ dont_look_for_page:
+ 				my_fault = DBG_NZF_PAGE_FAULT;
+ 			} else {
++				PIANO_VM_COUNT(zero_fill);
+ 				my_fault = DBG_ZERO_FILL_FAULT;
+ 			}
+@@ -2333,4 +2341,7 @@ dont_look_for_page:
+ 			}
+
++			if (PIANO_VM_ACTIVE() && object->internal) {
++				piano_vm_record(PVM_anon_cow);
++			}
+ 			vm_object_paging_end(object);
+ 			vm_object_unlock(object);
+@@ -2411,4 +2422,5 @@ dont_look_for_page:
+ 		 */
+ 		if (!vm_object_lock_try(copy_object)) {
++			PIANO_VM_COUNT(obj_retry);
+ 			vm_object_unlock(object);
+ 			try_failed_count++;
+@@ -2466,4 +2478,5 @@ dont_look_for_page:
+ 					vm_lock_contention_event_with_excl_ctx(vml_ctx_for_vaddr, &vm_fault_page_excl_busy_copy_count,
+ 					    VMLP_EVENT_LC_VM_FAULT_PAGE_EXCL_BUSY_COPY);
++					PIANO_VM_COUNT(page_sleep);
+ 					wait_result = vm_page_sleep(copy_object, copy_m, interruptible, LCK_SLEEP_UNLOCK);
+ 					vm_object_deallocate(copy_object);
+@@ -3939,5 +3952,7 @@ vm_fault_pmap_enter_with_object_lock(
+ 			*object_lock_type = OBJECT_LOCK_EXCLUSIVE;
+
++			PIANO_VM_COUNT(obj_upgrade);
+ 			if (vm_object_lock_upgrade(object) == FALSE) {
++				PIANO_VM_COUNT(obj_retry);
+ 				vm_object_lock(object);
+ 			}
+@@ -4179,4 +4194,5 @@ vm_fault_enter(
+ 	int             pmap_options = fault_info->pmap_options;
+
++	PIANO_VM_COUNT(enter);
+ 	assert(need_retry != NULL);
+
+@@ -5287,5 +5303,7 @@ RetryFault:
+ 						cur_object_lock_type = OBJECT_LOCK_EXCLUSIVE;
+
++						PIANO_VM_COUNT(obj_upgrade);
+ 						if (vm_object_lock_upgrade(cur_object) == FALSE) {
++							PIANO_VM_COUNT(obj_retry);
+ 							/*
+ 							 * couldn't upgrade so go do a full retry
+@@ -5304,5 +5322,7 @@ RetryFault:
+ 					object_lock_type = OBJECT_LOCK_EXCLUSIVE;
+
++					PIANO_VM_COUNT(obj_upgrade);
+ 					if (vm_object_lock_upgrade(object) == FALSE) {
++						PIANO_VM_COUNT(obj_retry);
+ 						/*
+ 						 * couldn't upgrade, so explictly take the lock
+@@ -5348,4 +5368,5 @@ RetryFault:
+ 				vm_lock_contention_event_with_excl_ctx(vml_ctx_for_vaddr, &vm_fault_excl_busy_count, VMLP_EVENT_LC_VM_FAULT_EXCL_BUSY);
+
++				PIANO_VM_COUNT(page_sleep);
+ 				result = vm_page_sleep(cur_object, m, fault_info->interruptible, LCK_SLEEP_UNLOCK);
+ 				if (result == THREAD_AWAKENED || result == THREAD_RESTART) {
+@@ -5373,5 +5394,7 @@ reclaimed_from_pageout:
+ 					object_lock_type = OBJECT_LOCK_EXCLUSIVE;
+
++					PIANO_VM_COUNT(obj_upgrade);
+ 					if (vm_object_lock_upgrade(object) == FALSE) {
++						PIANO_VM_COUNT(obj_retry);
+ 						/*
+ 						 * couldn't upgrade, so explictly take the lock
+@@ -5440,5 +5463,7 @@ upgrade_lock_and_retry:
+ 					object_lock_type = OBJECT_LOCK_EXCLUSIVE;
+
++					PIANO_VM_COUNT(obj_upgrade);
+ 					if (vm_object_lock_upgrade(object) == FALSE) {
++						PIANO_VM_COUNT(obj_retry);
+ 						/*
+ 						 * couldn't upgrade, so explictly take the lock
+@@ -5886,4 +5911,7 @@ FastPmapEnter:
+ 				}
+ 			}
++			if (PIANO_VM_ACTIVE() && cur_object->internal && !need_copy_on_read) {
++				piano_vm_record(PVM_anon_cow);
++			}
+ 			vm_object_unlock(cur_object);
+
+@@ -5942,5 +5970,7 @@ FastPmapEnter:
+ 							cur_object_lock_type = OBJECT_LOCK_EXCLUSIVE;
+
++							PIANO_VM_COUNT(obj_upgrade);
+ 							if (vm_object_lock_upgrade(cur_object) == FALSE) {
++								PIANO_VM_COUNT(obj_retry);
+ 								/*
+ 								 * couldn't upgrade so go do a full retry
+@@ -5978,5 +6008,7 @@ FastPmapEnter:
+ 							goto RetryFault;
+ 						}
++						PIANO_VM_COUNT(obj_upgrade);
+ 						if (vm_object_lock_upgrade(object) == FALSE) {
++							PIANO_VM_COUNT(obj_retry);
+ 							/*
+ 							 * couldn't upgrade, so explictly take the lock
+@@ -6207,5 +6239,7 @@ FastPmapEnter:
+ 					object_lock_type = OBJECT_LOCK_EXCLUSIVE;
+
++					PIANO_VM_COUNT(obj_upgrade);
+ 					if (vm_object_lock_upgrade(object) == FALSE) {
++						PIANO_VM_COUNT(obj_retry);
+ 						/*
+ 						 * couldn't upgrade so do a full retry on the fault
+@@ -6352,4 +6386,5 @@ FastPmapEnter:
+ 					type_of_fault = DBG_NZF_PAGE_FAULT;
+ 				} else {
++					PIANO_VM_COUNT(zero_fill);
+ 					type_of_fault = DBG_ZERO_FILL_FAULT;
+ 				}
+@@ -6501,5 +6536,7 @@ zero_fill_cleanup:
+ 		object_lock_type = OBJECT_LOCK_EXCLUSIVE;
+
++		PIANO_VM_COUNT(obj_upgrade);
+ 		if (vm_object_lock_upgrade(object) == FALSE) {
++			PIANO_VM_COUNT(obj_retry);
+ 			/*
+ 			 * couldn't upgrade, so explictly
+@@ -7219,4 +7256,5 @@ done:
+ 	 */
+ 	if ((type_of_fault == DBG_PAGEIND_FAULT) || (type_of_fault == DBG_PAGEINV_FAULT) || (type_of_fault == DBG_COMPRESSOR_SWAPIN_FAULT)) {
++		PIANO_VM_COUNT(pager);
+ 		throttle_lowpri_io(1);
+ 	} else {
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 2b16218..7928ee7 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -143,4 +143,56 @@ static_assert(!XNU_VM_HAS_LOPAGE,
+ #endif /* defined(__arm64__) */
+
++#include <vm/piano_vmfault_census.h>
++
++TUNABLE_WRITEABLE(int, piano_vmfault_census_enabled, "piano-vmfault-census", 0);
++
++/* A reader can race an interrupt or a fault. Never share a writer line
++ * between CPUs or use a system-wide RMW on the recording path. */
++static struct piano_vm_row {
++	uint64_t events[PVM_COUNT];
++} __attribute__((aligned(128))) piano_vm_rows[MAX_CPUS];
++
++void
++piano_vm_record(enum piano_vm_event event)
++{
++	disable_preemption();
++	if (PIANO_VM_ACTIVE()) {
++		os_atomic_inc(&piano_vm_rows[cpu_number()].events[event], relaxed);
++	}
++	enable_preemption();
++}
++
++/* Serialized by the control OID. 0 freezes, 1 resumes, 2 stops and
++ * clears. Counts are observations, not a cross-CPU transaction. */
++void
++piano_vm_control(int value)
++{
++	os_atomic_store(&piano_vmfault_census_enabled, value == 1, relaxed);
++	if (value == 2) {
++		for (unsigned cpu = 0; cpu < MAX_CPUS; cpu++) {
++			for (unsigned e = 0; e < PVM_COUNT; e++) {
++				os_atomic_store(&piano_vm_rows[cpu].events[e], 0, relaxed);
++			}
++		}
++	}
++}
++
++size_t
++piano_vm_format(char *buf, size_t size)
++{
++#define PIANO_VM_LABEL(name) #name,
++	static const char * const labels[] = { PIANO_VM_EVENTS(PIANO_VM_LABEL) };
++#undef PIANO_VM_LABEL
++	size_t n = scnprintf(buf, size, "enabled=%d", PIANO_VM_ACTIVE() ? 1 : 0);
++	for (unsigned cpu = 0; cpu < MAX_CPUS; cpu++) {
++		n += scnprintf(buf + n, size - n, "\ncpu=%u", cpu);
++		for (unsigned e = 0; e < PVM_COUNT; e++) {
++			n += scnprintf(buf + n, size - n, " %s=%llu", labels[e],
++			    os_atomic_load(&piano_vm_rows[cpu].events[e], relaxed));
++		}
++	}
++	return n;
++}
++
+ /*
+  * During single threaded early boot we don't initialize all pages.
