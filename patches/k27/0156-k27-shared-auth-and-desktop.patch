@@ -1,0 +1,504 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 12 Dec 2026 21:20:00 +0800
+Subject: [PATCH] k27 0156: share fixed-key AUTH mappings and complete desktop VM and BSD support
+
+Preserve nested dyld mappings for signing tasks on native non-SPTM BCM2837.
+Keep a separate unsigned remap for keys-off tasks. Transfer slide data to
+the pager exactly once and propagate failed mappings. Match CREATE2 and
+workloop discovery, balance the group retain, distinguish NECP signing
+identities and build nullfs with the board's existing filesystem options.
+
+A probe touching a waiter leaves its saved state alone. Check servicer
+ownership under kqlock and handle tentative transitions even without a
+QoS or owner change. Never confirm a stale debounce sample.
+
+SPDX-License-Identifier: APSL-2.0
+Origin: yzddmr6/onepluspad-2pro-macos e96b233, kernel/patches/xnu-12377.121.6/local
+  a32506d shared AUTH and 529fb40 discover-only workloops (2026 yzddmr6)
+  669f568 CREATE2 and 983e447 interval disposal (2026 EnglandLobster)
+  4e5e711 NECP and 6f065b5 nullfs (2026 bigshezhang)
+
+---
+diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
+index a7b2742..a643b1c 100644
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -1998,6 +1998,15 @@ SECURITY_READ_ONLY_EARLY(static struct filterops) user_filtops = {
+ #pragma mark workloop_filtops
+
+ #define EPREEMPTDISABLED (-1)
++#define EDISCOVERONLY    (-2)
++
++/*
++ * EVFILT_WORKLOOP modifier (discover-only owner probe): populate kqwl_owner
++ * tentatively from the debounce word without leaving a knote or waking waiters.
++ */
++#define NOTE_WL_DISCOVER_ONLY   0x00000200
++#define NOTE_WL_UPDATES_MASK_V2 (NOTE_WL_UPDATES_MASK | NOTE_WL_DISCOVER_ONLY)
++#define KQ_WL_OWNER_TENTATIVE   ((kq_state_t)0x4000)
+
+ static inline void
+ filt_wllock(struct kqworkloop *kqwl)
+@@ -2165,7 +2174,7 @@ again:
+ 			 * But only keep the last round of "update" bits we acted on which helps
+ 			 * debugging a lot.
+ 			 */
+-			kn->kn_sfflags &= ~NOTE_WL_UPDATES_MASK;
++			kn->kn_sfflags &= ~NOTE_WL_UPDATES_MASK_V2;
+ 			kn->kn_sfflags |= kev->fflags;
+ 			if (kev->fflags & NOTE_WL_SYNC_WAKE) {
+ 				needs_wake = (kn->kn_thread != THREAD_NULL);
+@@ -2189,19 +2198,37 @@ again:
+ 	 * Commit ownership and QoS changes if any, possibly wake up waiters
+ 	 */
+
+-	if (cur_owner == new_owner && action == KQWL_UTQ_NONE && !needs_wake) {
++	/* Even an unchanged owner may need to be confirmed or relinquished. */
++	bool owner_update = error == 0 && cur_owner != THREAD_NULL &&
++	    (kev->fflags & (NOTE_WL_THREAD_REQUEST | NOTE_WL_DISCOVER_OWNER));
++	if (cur_owner == new_owner && action == KQWL_UTQ_NONE && !needs_wake && !owner_update) {
+ 		goto out;
+ 	}
+
+ 	kqlock(kqwl);
++	if ((kev->fflags & NOTE_WL_DISCOVER_ONLY) &&
++	    (cur_owner != THREAD_NULL || kqr_thread(kqr) != THREAD_NULL || new_owner == THREAD_NULL)) {
++		new_owner = cur_owner;
++		kqunlock(kqwl);
++		goto out;
++	}
+
+ 	/* If already tracked as servicer, don't track as owner */
+ 	if (new_owner == kqr_thread(kqr)) {
+ 		new_owner = THREAD_NULL;
+ 	}
++	if (owner_update && (kev->fflags & (NOTE_WL_THREAD_REQUEST | NOTE_WL_DISCOVER_OWNER)) ==
++	    NOTE_WL_THREAD_REQUEST && (kqwl->kqwl_state & KQ_WL_OWNER_TENTATIVE)) {
++		new_owner = THREAD_NULL;
++	}
+
+ 	if (cur_owner != new_owner) {
+ 		kqwl->kqwl_owner = new_owner;
++		if (new_owner && (kev->fflags & NOTE_WL_DISCOVER_ONLY)) {
++			kqwl->kqwl_state |= KQ_WL_OWNER_TENTATIVE;
++		} else {
++			kqwl->kqwl_state &= ~KQ_WL_OWNER_TENTATIVE;
++		}
+ 		if (new_owner == extra_thread_ref) {
+ 			/* we just transfered this ref to kqwl_owner */
+ 			extra_thread_ref = THREAD_NULL;
+@@ -2223,6 +2250,10 @@ again:
+ 		    kqwl->kqwl_wakeup_qos) {
+ 			action = KQWL_UTQ_REDRIVE_EVENTS;
+ 		}
++	} else if (owner_update && extra_thread_ref &&
++	    (kev->fflags & (NOTE_WL_DISCOVER_ONLY | NOTE_WL_DISCOVER_OWNER)) ==
++	    NOTE_WL_DISCOVER_OWNER && (kqwl->kqwl_state & KQ_WL_OWNER_TENTATIVE)) {
++		kqwl->kqwl_state &= ~KQ_WL_OWNER_TENTATIVE;
+ 	}
+
+ 	if (action != KQWL_UTQ_NONE) {
+@@ -2317,6 +2348,9 @@ out:
+ 	if (extra_thread_ref) {
+ 		thread_deallocate_safe(extra_thread_ref);
+ 	}
++	if (error == 0 && (kev->fflags & NOTE_WL_DISCOVER_ONLY)) {
++		return EDISCOVERONLY;
++	}
+ 	return error;
+ }
+
+@@ -2429,6 +2463,10 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ 	uint32_t command = (kn->kn_sfflags & NOTE_WL_COMMANDS_MASK);
+ 	switch (command) {
+ 	case NOTE_WL_THREAD_REQUEST:
++		if (kn->kn_sfflags & NOTE_WL_DISCOVER_ONLY) {
++			error = EINVAL;
++			goto out;
++		}
+ 		if (kn->kn_id != kqwl->kqwl_dynamicid) {
+ 			error = EINVAL;
+ 			goto out;
+@@ -2461,6 +2499,15 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ 			error = EINVAL;
+ 			goto out;
+ 		}
++		if ((kn->kn_sfflags & (NOTE_WL_DISCOVER_ONLY | NOTE_WL_DISCOVER_OWNER)) ==
++		    NOTE_WL_DISCOVER_ONLY) {
++			error = EINVAL;
++			goto out;
++		}
++		if ((kn->kn_sfflags & NOTE_WL_DISCOVER_ONLY) && kn->kn_qos != 0) {
++			error = EINVAL;
++			goto out;
++		}
+ 		break;
+
+ 	case NOTE_WL_SYNC_IPC:
+@@ -2468,7 +2515,8 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+-		if (kn->kn_sfflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER)) {
++		if (kn->kn_sfflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER |
++		    NOTE_WL_DISCOVER_ONLY)) {
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+@@ -2491,7 +2539,8 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ out:
+ 	if (error) {
+ 		/* If userland wants ESTALE to be hidden, fail the attach anyway */
+-		if (error == ESTALE && (kn->kn_sfflags & NOTE_WL_IGNORE_ESTALE)) {
++		if ((error == ESTALE && (kn->kn_sfflags & NOTE_WL_IGNORE_ESTALE)) ||
++		    error == EDISCOVERONLY) {
+ 			error = 0;
+ 		}
+ 		knote_set_error(kn, error);
+@@ -2653,7 +2702,8 @@ filt_wlvalidate_kev_flags(struct knote *kn, struct kevent_qos_s *kev,
+ 	uint32_t new_commands = kev->fflags & NOTE_WL_COMMANDS_MASK;
+ 	uint32_t sav_commands = kn->kn_sfflags & NOTE_WL_COMMANDS_MASK;
+
+-	if ((kev->fflags & NOTE_WL_DISCOVER_OWNER) && (kev->flags & EV_DELETE)) {
++	if ((kev->fflags & (NOTE_WL_DISCOVER_OWNER | NOTE_WL_DISCOVER_ONLY)) &&
++	    (kev->flags & EV_DELETE)) {
+ 		return EINVAL;
+ 	}
+ 	if (kev->fflags & NOTE_WL_UPDATE_QOS) {
+@@ -2719,6 +2769,11 @@ filt_wltouch(struct knote *kn, struct kevent_qos_s *kev)
+ 		goto out;
+ 	}
+
++	/* Leave the waiter's saved state and debug record untouched. */
++	if (kev->fflags & NOTE_WL_DISCOVER_ONLY) {
++		return result;
++	}
++
+ 	uint32_t command = kev->fflags & NOTE_WL_COMMANDS_MASK;
+ 	if (command == NOTE_WL_SYNC_IPC) {
+ 		error = filt_wlupdate_sync_ipc(kqwl, kn, kev, FILT_WLTOUCH);
+@@ -2771,7 +2826,7 @@ filt_wlallow_drop(struct knote *kn, struct kevent_qos_s *kev)
+ 		error = filt_wlupdate(kqwl, kn, kev, 0, FILT_WLDROP);
+ 		filt_wlremember_last_update(kn, kev, error);
+ 	}
+-	assert(error != EPREEMPTDISABLED);
++	assert(error != EPREEMPTDISABLED && error != EDISCOVERONLY);
+
+ out:
+ 	if (error) {
+@@ -3401,6 +3456,7 @@ kqworkloop_dealloc(struct kqworkloop *kqwl, bool hash_remove)
+ 		}
+ 		thread_deallocate(cur_owner);
+ 		kqwl->kqwl_owner = THREAD_NULL;
++		kqwl->kqwl_state &= ~KQ_WL_OWNER_TENTATIVE;
+ 	}
+
+ 	if (kqwl->kqwl_state & KQ_HAS_TURNSTILE) {
+@@ -5645,6 +5701,7 @@ kqueue_threadreq_bind(struct proc *p, workq_threadreq_t kqr, thread_t thread,
+ 			 * owners and everything would basically go downhill from here.
+ 			 */
+ 			kqu.kqwl->kqwl_owner = THREAD_NULL;
++			kqu.kqwl->kqwl_state &= ~KQ_WL_OWNER_TENTATIVE;
+ 			if (kqworkloop_override(kqu.kqwl)) {
+ 				thread_drop_kevent_override(thread);
+ 			}
+diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
+index 662bb00..e166400 100644
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -84,9 +84,21 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 			return error;
+ 		}
+
+-		if ((error = priv_check_cred(kauth_cred_get(), PRIV_WORK_INTERVAL, 0)) != 0) {
+-			native_wi_note("priv", error, 0, create_params.wicp_create_flags);
+-			return error;
++		uint32_t flags = create_params.wicp_create_flags;
++		uint32_t type = flags & WORK_INTERVAL_TYPE_MASK;
++
++		if (flags & WORK_INTERVAL_FLAG_UNRESTRICTED) {
++			if (!(flags & WORK_INTERVAL_FLAG_GROUP) ||
++			    (type != WORK_INTERVAL_TYPE_DEFAULT && type != WORK_INTERVAL_TYPE_COREAUDIO &&
++			    type != WORK_INTERVAL_TYPE_CA_CLIENT)) {
++				return EINVAL;
++			}
++		} else if (type != WORK_INTERVAL_TYPE_CA_CLIENT) {
++			error = priv_check_cred(kauth_cred_get(), PRIV_WORK_INTERVAL, 0);
++			if (error) {
++				native_wi_note("priv", error, 0, flags);
++				return error;
++			}
+ 		}
+
+ 		create_args = (struct kern_work_interval_create_args) {
+diff --git a/bsd/net/necp.c b/bsd/net/necp.c
+index 13e9296..4b1c57a 100644
+--- a/bsd/net/necp.c
++++ b/bsd/net/necp.c
+@@ -5524,6 +5524,11 @@ necp_kernel_socket_policy_is_unnecessary(struct necp_kernel_socket_policy *polic
+ 			continue;
+ 		}
+
++		if (compared_policy->condition_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER &&
++		    strcmp(compared_policy->cond_signing_identifier, policy->cond_signing_identifier) != 0) {
++			continue;
++		}
++
+ 		if (compared_policy->condition_mask & NECP_KERNEL_CONDITION_REAL_APP_ID &&
+ 		    compared_policy->cond_real_app_id != policy->cond_real_app_id) {
+ 			continue;
+@@ -9204,29 +9209,29 @@ necp_socket_check_policy(struct necp_kernel_socket_policy *kernel_policy,
+ 			}
+ 		}
+
+-		// Check signing identifier only after APP ID matched
+-		if (kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER ||
+-		    kernel_policy->condition_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
+-			u_int8_t matched = necp_boolean_state_false;
+-			const char *signing_id __null_terminated = cs_identity_get(proc ? proc : current_proc());
+-			NECP_DATA_TRACE_LOG_CONDITION_SOCKET_STR(debug, socket, "SOCKET", kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER,
+-			    "NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER",
+-			    kernel_policy->cond_signing_identifier ? kernel_policy->cond_signing_identifier : "<n/a>",
+-			    signing_id ? signing_id : "<n/a>");
+-			if (signing_id != NULL) {
+-				if (strcmp(signing_id, kernel_policy->cond_signing_identifier) == 0) {
+-					matched = necp_boolean_state_true;
+-				}
++	}
++
++	// Check signing identifier independently of APP ID
++	if (kernel_policy->condition_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
++		u_int8_t matched = necp_boolean_state_false;
++		const char *signing_id __null_terminated = cs_identity_get(proc ? proc : current_proc());
++		NECP_DATA_TRACE_LOG_CONDITION_SOCKET_STR(debug, socket, "SOCKET", kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER,
++		    "NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER",
++		    kernel_policy->cond_signing_identifier ? kernel_policy->cond_signing_identifier : "<n/a>",
++		    signing_id ? signing_id : "<n/a>");
++		if (signing_id != NULL) {
++			if (strcmp(signing_id, kernel_policy->cond_signing_identifier) == 0) {
++				matched = necp_boolean_state_true;
+ 			}
++		}
+
+-			if (kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
+-				if (matched == necp_boolean_state_true) {
+-					return FALSE;
+-				}
+-			} else {
+-				if (matched != necp_boolean_state_true) {
+-					return FALSE;
+-				}
++		if (kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
++			if (matched == necp_boolean_state_true) {
++				return FALSE;
++			}
++		} else {
++			if (matched != necp_boolean_state_true) {
++				return FALSE;
+ 			}
+ 		}
+ 	}
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 0b3cc71..1f7bc74 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -743,6 +743,17 @@ log_stack_execution_failure(addr64_t vaddr, vm_prot_t prot)
+  * 3+	- unthrottled logging of all unnesting events
+  */
+ int shared_region_unnest_logging = 1;
++static uint64_t shared_region_unnest_events, shared_region_unnest_unexpected;
++extern uint64_t shared_region_auth_remaps, shared_region_common_auth_mappings;
++SYSCTL_QUAD(_vm, OID_AUTO, shared_region_unnest_events, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &shared_region_unnest_events, "Shared region pmap unnest operations");
++SYSCTL_QUAD(_vm, OID_AUTO, shared_region_unnest_unexpected, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &shared_region_unnest_unexpected, "Unnests below the first writable mapping");
++SYSCTL_QUAD(_vm, OID_AUTO, shared_region_auth_remaps, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &shared_region_auth_remaps, "Per-task authenticated cache remaps");
++SYSCTL_QUAD(_vm, OID_AUTO, shared_region_common_auth_mappings, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &shared_region_common_auth_mappings, "Authenticated mappings signed in the shared map");
++
+
+ SYSCTL_INT(_vm, OID_AUTO, shared_region_unnest_logging, CTLFLAG_RW | CTLFLAG_LOCKED,
+     &shared_region_unnest_logging, 0, "");
+@@ -820,6 +831,10 @@ log_unnest_badness(
+ {
+ 	struct timeval  tv;
+
++	__atomic_fetch_add(&shared_region_unnest_events, 1, __ATOMIC_RELAXED);
++	if (s < lowest_unnestable_addr) {
++		__atomic_fetch_add(&shared_region_unnest_unexpected, 1, __ATOMIC_RELAXED);
++	}
+ 	if (shared_region_unnest_logging == 0) {
+ 		return;
+ 	}
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index a936b4d..e7416e0 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -33,7 +33,7 @@
+ #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str secure_kernel config_imgsrc_access ]
+ #  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEV ]
+ #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEBUG ]
+-#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs config_ext_resolver config_firmlinks config_searchfs config_file_leases config_volfs ]
++#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs nullfs config_ext_resolver config_firmlinks config_searchfs config_file_leases config_volfs ]
+ #  FILESYS_RELEASE= [ FILESYS_BASE ]
+ #  FILESYS_DEV =    [ FILESYS_BASE fdesc config_union_mounts ]
+ #  FILESYS_DEBUG =  [ FILESYS_BASE fdesc config_union_mounts ]
+diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
+index 8943ed7..a43f0f0 100644
+--- a/osfmk/kern/work_interval.c
++++ b/osfmk/kern/work_interval.c
+@@ -350,6 +350,11 @@ work_interval_deallocate(struct work_interval *work_interval)
+ 	if (work_interval_telemetry_data_enabled(work_interval)) {
+ 		recount_work_interval_deinit(&work_interval->wi_recount);
+ 	}
++#if CONFIG_THREAD_GROUPS
++	if (work_interval->wi_group != NULL) {
++		thread_group_release(work_interval->wi_group);
++	}
++#endif
+ 	kfree_type(struct work_interval, work_interval);
+ }
+
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index a9b12f4..16041b6 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -80,6 +80,20 @@
+ #include <arm/misc_protos.h>
+ #endif
+
++/* Native generic ARM64 keeps one hardware user PAC key set (cswitch.s).
++ * Its JOP IDs do not select different keys. Sign AUTH mappings once in the
++ * shared map, retaining both PAC fixups and copy-on-write protection, for the
++ * tasks that sign pointers. Tasks with their A keys off (arm64, not arm64e)
++ * still get the private unsigned remap, as on Apple's CPUs. */
++#if defined(BCM2837) && !XNU_VM_GUEST && !CONFIG_SPTM && !HAS_PARAVIRTUALIZED_PAC
++#define SHARED_REGION_COMMON_AUTH 1
++#else
++#define SHARED_REGION_COMMON_AUTH 0
++#endif
++
++uint64_t shared_region_auth_remaps;
++uint64_t shared_region_common_auth_mappings;
++
+ /*
+  * the following codes are used in the  subclass
+  * of the DBG_MACH_SHAREDREGION class
+@@ -1287,6 +1301,13 @@ vm_shared_region_auth_remap(vm_shared_region_t sr)
+ 		return KERN_SUCCESS;
+ 	}
+
++#if SHARED_REGION_COMMON_AUTH
++	/* The shared slid mappings are already signed with the one hardware key. */
++	if (use_ptr_auth) {
++		goto done;
++	}
++#endif
++
+ 	/*
+ 	 * Remap any sections with pointer authentications into the private map.
+ 	 */
+@@ -1348,6 +1369,7 @@ vm_shared_region_auth_remap(vm_shared_region_t sr)
+ 		    tmp_entry->used_for_tpro &&
+ 		    task_has_tpro(task));
+
++		__atomic_fetch_add(&shared_region_auth_remaps, 1, __ATOMIC_RELAXED);
+ 		map_addr = si->si_slid_address;
+ 		kr = mach_vm_map_kernel(task->map,
+ 		    vm_sanitize_wrap_addr_ref(&map_addr),
+@@ -1394,7 +1416,7 @@ done:
+ 	/*
+ 	 * Mark the region as having it's auth sections remapped.
+ 	 */
+-	task->shared_region_auth_remapped = TRUE;
++	task->shared_region_auth_remapped = (kr == KERN_SUCCESS);
+ 	vm_shared_region_release(sr);
+ 	return kr;
+ }
+@@ -2710,11 +2732,44 @@ vm_shared_region_slide_mapping(
+ 		 * will need to take a reference to it.
+ 		 */
+ 		si->si_shared_region = sr;
++#if SHARED_REGION_COMMON_AUTH
++		/*
++		 * The recorded slide info serves the tasks that do not sign pointers
++		 * (arm64, A keys off): vm_shared_region_auth_remap() maps it into each of
++		 * them privately, slid unsigned (key 0). The tasks that sign share the
++		 * mapping slid below, signed once with the fixed hardware key. It gets a
++		 * slide info of its own, owned by its pager, so the shared region and the
++		 * pager do not hold each other.
++		 */
++		{
++			vm_shared_region_slide_info_entry_t shared_entry;
++			vm_shared_region_slide_info_t shared_si;
++
++			shared_entry = kalloc_data((vm_size_t)slide_info_size, Z_WAITOK);
++			if (shared_entry == NULL) {
++				/* The recorded slide info belongs to the shared region now. */
++				si = NULL;
++				slide_info_entry = NULL;
++				kr = KERN_RESOURCE_SHORTAGE;
++				goto done;
++			}
++			memcpy(shared_entry, slide_info_entry, (size_t)slide_info_size);
++			shared_si = kalloc_type(struct vm_shared_region_slide_info, Z_WAITOK | Z_NOFAIL);
++			*shared_si = *si;
++			shared_si->si_slide_info_entry = shared_entry;
++			shared_si->si_shared_region = NULL;
++			vm_object_reference(shared_si->si_slide_object);
++			si = shared_si;
++			slide_info_entry = shared_entry;
++		}
++#else
+ 		kr = KERN_SUCCESS;
+ 		goto done;
++#endif
++	} else {
++		si->si_ptrauth = FALSE;
++		si->si_shared_region = NULL;
+ 	}
+-	si->si_shared_region = NULL;
+-	si->si_ptrauth = FALSE;
+ #endif /* __has_feature(ptrauth_calls) */
+
+ 	/*
+@@ -2739,7 +2794,11 @@ vm_shared_region_slide_mapping(
+ 	 */
+
+ 	/* create a "shared_region" sliding pager */
+-	sr_pager = shared_region_pager_setup(VME_OBJECT(tmp_entry), VME_OFFSET(tmp_entry), si, 0);
++	uint64_t pager_jop_key = 0;
++#if SHARED_REGION_COMMON_AUTH && __has_feature(ptrauth_calls)
++	pager_jop_key = si->si_ptrauth ? ml_default_jop_pid() : 0;
++#endif
++	sr_pager = shared_region_pager_setup(VME_OBJECT(tmp_entry), VME_OFFSET(tmp_entry), si, pager_jop_key);
+ 	if (sr_pager == MEMORY_OBJECT_NULL) {
+ 		kr = KERN_RESOURCE_SHORTAGE;
+ 		goto done;
+@@ -2776,13 +2835,23 @@ vm_shared_region_slide_mapping(
+ 	    tmp_entry->protection,
+ 	    tmp_entry->max_protection,
+ 	    tmp_entry->inheritance);
+-	assertf(kr == KERN_SUCCESS, "kr = 0x%x\n", kr);
++	if (kr != KERN_SUCCESS) {
++		/* The pager owns both allocations even when installation fails. */
++		si = NULL;
++		slide_info_entry = NULL;
++		goto done;
++	}
+ 	assertf(map_addr == tmp_entry->vme_start,
+ 	    "map_addr=0x%llx vme_start=0x%llx tmp_entry=%p\n",
+ 	    (uint64_t)map_addr,
+ 	    (uint64_t) tmp_entry->vme_start,
+ 	    tmp_entry);
+
++#if SHARED_REGION_COMMON_AUTH && __has_feature(ptrauth_calls)
++	if (si->si_ptrauth) {
++		__atomic_fetch_add(&shared_region_common_auth_mappings, 1, __ATOMIC_RELAXED);
++	}
++#endif
+ 	/* success! */
+ 	kr = KERN_SUCCESS;
+
