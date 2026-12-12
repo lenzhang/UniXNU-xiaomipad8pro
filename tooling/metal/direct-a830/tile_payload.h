@@ -138,7 +138,7 @@ pack_tile_payload(nir_shader *nir, unsigned wave, unsigned width)
          if (match_tile_vote(instr, bytes, &vote) || match_vote_sequence(instr, bytes, &vote, true)) {
             uint32_t word;
             if (!vote_word(op, &word) || word != base || op->src[0].ssa->bit_size != 32 ||
-                op->src[0].ssa->num_components != 1 || vote.op == NULL ||
+                op->src[0].ssa->num_components != 1 ||
                 nir_instr_as_intrinsic(vote.op)->def.bit_size != 32)
                return false;
             instr = &vote.load->instr;

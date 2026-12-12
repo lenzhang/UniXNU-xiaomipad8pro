@@ -74,10 +74,11 @@ partition_grid(nir_shader *nir, enum piano_grid_part part)
                return 0;
             break;
          case nir_intrinsic_barrier:
-            if (nir_intrinsic_memory_scope(intr) == SCOPE_DEVICE ||
-                nir_intrinsic_memory_scope(intr) == SCOPE_QUEUE_FAMILY)
+            if (nir_intrinsic_memory_scope(intr) > SCOPE_WORKGROUP ||
+                nir_intrinsic_execution_scope(intr) > SCOPE_WORKGROUP)
                return 0;
             break;
+         case nir_intrinsic_load_global_size:
          case nir_intrinsic_load_global_invocation_id:
          case nir_intrinsic_load_global_invocation_index:
          case nir_intrinsic_load_workgroup_index:

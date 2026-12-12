@@ -2,6 +2,8 @@
 #pragma once
 
 #include "compiler.h"
+#include "air_reads.h"
+#include "rt/ray_query.h"
 #include "nir_builder.h"
 
 /* Componentwise upper bound in the nonnegative variables groups[i]-1.
@@ -126,4 +128,104 @@ storage_access(struct piano_direct_extent *extent, nir_def *offset, unsigned shi
       extent->end = UINT32_MAX;
    else
       extent_union(extent, &bound);
+}
+
+/* Static AIR root loads have already become driver UBO reads. Match a
+ * whole, unswizzled 64-bit field of exactly this table. */
+static bool
+extent_root_field(nir_def *def, uint32_t *byte)
+{
+   if (!def || !nir_def_is_alu(def) || def->num_components != 1 || def->bit_size != 64)
+      return false;
+   nir_alu_instr *pack = nir_def_as_alu(def);
+   if (pack->op != nir_op_pack_64_2x32 || pack->src[0].swizzle[0] != 0 ||
+       pack->src[0].swizzle[1] != 1)
+      return false;
+   nir_def *words = pack->src[0].src.ssa;
+   if (!nir_def_is_intrinsic(words) || words->num_components != 2 || words->bit_size != 32)
+      return false;
+   nir_intrinsic_instr *load = nir_def_as_intrinsic(words);
+   return load->intrinsic == nir_intrinsic_load_ubo &&
+          air_literal(load->src[0].ssa, PIANO_DIRECT_AIR_ROOT_UBO) &&
+          tile_literal(load->src[1].ssa, byte);
+}
+
+/* Recognize the translator's checked scalar dword store:
+ *   (ok ? root[slot].base + (off & ~3) : sink) + (((ok ? off & 3 : 0) >> 2) << 2)
+ * The second displacement is zero. The first rounds down a zero-extended
+ * unsigned byte offset, so its unrounded upper bound covers the store.
+ * Ordinary buffer root entries have zero in the fourth field (pack_roots).
+ * Acceleration structures and dynamic resident-table searches are excluded. */
+static bool
+extent_root_store(nir_intrinsic_instr *store, unsigned *slot, nir_def **offset)
+{
+   if (store->src[0].ssa->bit_size != 32 || store->num_components != 1 ||
+       nir_intrinsic_base(store) || !air_literal(store->src[2].ssa, 0))
+      return false;
+   nir_def *addr = store->src[1].ssa;
+   nir_def *select = tile_operand(addr, nir_op_iadd, 0);
+   nir_def *ptr = tile_operand(select, nir_op_bcsel, 1);
+   nir_def *aligned = tile_operand(ptr, nir_op_iadd, 1);
+   nir_def *off = tile_operand(aligned, nir_op_iadd, 0);
+   nir_def *neg = tile_operand(aligned, nir_op_iadd, 1);
+   nir_def *rem = tile_operand(neg, nir_op_ineg, 0);
+   nir_def *low = tile_operand(rem, nir_op_pack_64_2x32_split, 0);
+   nir_def *word = tile_operand(low, nir_op_iand, 0);
+   uint32_t base, kind, sink;
+   if (!off || !extent_root_field(tile_operand(ptr, nir_op_iadd, 0), &base) ||
+       base % PIANO_ROOT_ENTRY_BYTES || base / PIANO_ROOT_ENTRY_BYTES < PIANO_ROOT_FIRST_SLOT ||
+       !extent_root_field(tile_operand(select, nir_op_bcsel, 2), &sink) || sink != PIANO_ROOT_ENTRY_BYTES ||
+       !extent_root_field(tile_operand(off, nir_op_iadd, 0), &kind) || kind != base + 24 ||
+       tile_operand(word, nir_op_unpack_64_2x32_split_x, 0) != off ||
+       !air_literal(tile_operand(low, nir_op_iand, 1), 3) ||
+       !air_literal(tile_operand(rem, nir_op_pack_64_2x32_split, 1), 0))
+      return false;
+   nir_def *delta = tile_operand(addr, nir_op_iadd, 1);
+   nir_def *shift = tile_operand(tile_operand(delta, nir_op_ishl, 0), nir_op_u2u64, 0);
+   nir_def *part = tile_operand(shift, nir_op_ushr, 0);
+   if (!air_literal(tile_operand(shift, nir_op_ushr, 1), 2) ||
+       !air_literal(tile_operand(part, nir_op_bcsel, 2), 0) ||
+       tile_operand(tile_operand(part, nir_op_bcsel, 1), nir_op_u2u32, 0) != low)
+      return false;
+   *slot = base / PIANO_ROOT_ENTRY_BYTES - PIANO_ROOT_FIRST_SLOT;
+   *offset = tile_operand(tile_operand(off, nir_op_iadd, 1), nir_op_u2u64, 0);
+   return *slot < PIANO_DIRECT_BINDINGS && *offset && (*offset)->bit_size == 32;
+}
+
+/* Run before SSBO lowering introduces its own global operations. Require
+ * complete provenance for all physical accesses. Unknown offsets poison
+ * their slot, and an unknown pointer poisons the entire physical proof. */
+static uint32_t
+bounded_root_stores(nir_shader *nir, struct piano_direct_extent *extent, uint32_t writes)
+{
+   uint32_t seen = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_store_global_offset: {
+            unsigned slot;
+            nir_def *offset;
+            if (!extent_root_store(intr, &slot, &offset) || !(writes & (1u << slot)))
+               return 0;
+            storage_access(&extent[slot], offset, 0, 4, nir->info.workgroup_size);
+            seen |= 1u << slot;
+            break;
+         }
+         case nir_intrinsic_store_global:
+         case nir_intrinsic_load_global:
+         case nir_intrinsic_load_global_offset:
+         case nir_intrinsic_load_global_constant:
+         case nir_intrinsic_load_global_constant_offset:
+         case nir_intrinsic_global_atomic:
+         case nir_intrinsic_global_atomic_swap:
+            return 0;
+         default:
+            break;
+         }
+      }
+   }
+   return seen;
 }

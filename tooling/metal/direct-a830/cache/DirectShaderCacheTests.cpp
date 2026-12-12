@@ -799,6 +799,7 @@ void test_forged_entries(const std::filesystem::path& root)
         // The engine writes AirData at region_offset / 4 without checking it again.
         {"region offset past the push data", [](FileHeader& h) { h.region_offset = 400; }},
         {"unaligned region offset", [](FileHeader& h) { h.region_offset = 98; }},
+        {"dead write", [](FileHeader& h) { h.unused_bindings = h.writes; }},
         {"invalid partition axis", [](FileHeader& h) { h.partition_axis = 4; }},
         {"flag 2", [](FileHeader& h) { h.uses_root_table = 2; }},
         {"bindless flag 2", [](FileHeader& h) { h.bindless_images = 2; }},
@@ -815,12 +816,12 @@ void test_forged_entries(const std::filesystem::path& root)
     legacy.format_version = 1;
     legacy.header_bytes = 232;
     format::seal(legacy, shader.bytes);
-    const auto v2 = std::as_bytes(std::span(&legacy, 1));
-    std::vector<std::byte> v1(v2.begin(), v2.begin() + offsetof(FileHeader, isam_bindings));
-    v1.insert(v1.end(), v2.begin() + offsetof(FileHeader, constlen),
-              v2.begin() + offsetof(FileHeader, unused_bindings));
-    v1.insert(v1.end(), v2.begin() + offsetof(FileHeader, payload_digest),
-              v2.begin() + offsetof(FileHeader, header_digest));
+    const auto wire = std::as_bytes(std::span(&legacy, 1));
+    std::vector<std::byte> v1(wire.begin(), wire.begin() + offsetof(FileHeader, isam_bindings));
+    v1.insert(v1.end(), wire.begin() + offsetof(FileHeader, constlen),
+              wire.begin() + offsetof(FileHeader, unused_bindings));
+    v1.insert(v1.end(), wire.begin() + offsetof(FileHeader, payload_digest),
+              wire.begin() + offsetof(FileHeader, header_digest));
     const auto header_digest = format::sha256(v1.data(), v1.size());
     const auto digest_bytes = std::as_bytes(std::span(header_digest));
     v1.insert(v1.end(), digest_bytes.begin(), digest_bytes.end());

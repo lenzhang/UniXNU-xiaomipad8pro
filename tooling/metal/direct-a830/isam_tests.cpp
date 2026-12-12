@@ -346,6 +346,20 @@ void check_batch(std::span<const uint32_t> spirv, std::span<const uint8_t> air)
         REQUIRE(mock->wait(mock->dispatch(metal, small, {1, 1, 1})));
         REQUIRE(trace.back().ibos.size() == (bytes < 4 ? 1 : 2));
     }
+    // Metal's setBuffer(offset:) gives the entire suffix to each slot.
+    // The only common data here are the two read-only views, and the
+    // output suffixes whose proven first 256 bytes may or may not overlap.
+    for (unsigned offset : {0u, 252u, 256u, 512u}) {
+        Engine::Batch pair;
+        for (unsigned start : {0u, offset})
+            pair.dispatches.push_back({.pipeline = metal,
+                .bindings = {{0, a, 0, 4096}, {1, b, 0, 4096}, {2, out, start, 4096 - start}},
+                .groups = {1, 1, 1}});
+        trace.clear();
+        REQUIRE(mock->wait(mock->submit(pair)));
+        REQUIRE(trace.size() == 2 && trace[1].dependency == (offset < 256));
+        REQUIRE(trace[1].ibos[0][1] == 4096);
+    }
     std::cout << "Mixed AIR alias and full fallback, including remainder groups, passed\n";
 }
 

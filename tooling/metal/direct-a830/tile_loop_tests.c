@@ -4,6 +4,7 @@
 #include "tile_records.h"
 #include "tile_payload.h"
 #include "grid_partition.h"
+#include "storage_extent.h"
 #include "tile_votes.h"
 #include "tile_induction.h"
 #include "air_reads.h"
@@ -1464,9 +1465,57 @@ check_grid(unsigned axis, unsigned n, unsigned i, unsigned mismatch)
    ralloc_free(b.shader);
 }
 
+enum root_case { STATIC_ROOT, OTHER_KIND, OTHER_SINK, BAD_REMAINDER, WRONG_TABLE,
+                 RAW_LOAD, RAW_ATOMIC, POINTER_STORE, EXTRA_OFFSET, DYNAMIC_OFFSET };
+
+static nir_def *
+test_field(nir_builder *b, unsigned byte, unsigned table)
+{
+   return nir_pack_64_2x32(b, nir_load_ubo(b, 2, 32, nir_imm_int(b, table),
+                            nir_imm_int(b, byte), .align_mul = 8, .range_base = byte, .range = 8));
+}
+
+static void
+check_root(enum root_case kind)
+{
+   nir_builder b = fixture();
+   unsigned table = PIANO_DIRECT_AIR_ROOT_UBO;
+   nir_def *base = test_field(&b, 96, kind == WRONG_TABLE ? table - 1 : table);
+   nir_def *sink = test_field(&b, kind == OTHER_SINK ? 64 : 32, table);
+   nir_def *bias = test_field(&b, kind == OTHER_KIND ? 112 : 120, table);
+   nir_def *x = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *off = nir_iadd(&b, bias, nir_u2u64(&b, kind == DYNAMIC_OFFSET ?
+                           nir_load_shared(&b, 1, 32, x, .align_mul = 4) : nir_ishl_imm(&b, x, 2)));
+   nir_def *low = nir_iand_imm(&b, nir_unpack_64_2x32_split_x(&b, off), kind == BAD_REMAINDER ? 7 : 3);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *rem = nir_pack_64_2x32_split(&b, low, zero);
+   nir_def *ptr = nir_iadd(&b, base, nir_iadd(&b, off, nir_ineg(&b, rem)));
+   nir_def *ok = nir_ult_imm(&b, x, 128);
+   nir_def *part = nir_bcsel(&b, ok, nir_build_alu1(&b, nir_op_u2u32, low), zero);
+   nir_def *delta = nir_ishl_imm(&b, nir_u2u64(&b, nir_ushr_imm(&b, part, 2)), 2);
+   nir_def *addr = nir_iadd(&b, nir_bcsel(&b, ok, ptr, sink), delta);
+   nir_store_global_offset(&b, x, addr, kind == EXTRA_OFFSET ? x : zero, .align_mul = 4);
+   if (kind == RAW_LOAD)
+      nir_load_global(&b, 1, 32, base, .align_mul = 4);
+   if (kind == POINTER_STORE)
+      nir_store_global_offset(&b, x, base, zero, .align_mul = 4);
+   if (kind == RAW_ATOMIC)
+      nir_global_atomic(&b, 32, base, x, .atomic_op = nir_atomic_op_iadd);
+   struct piano_direct_extent bounds[PIANO_DIRECT_BINDINGS] = {0};
+   uint32_t mask = bounded_root_stores(b.shader, bounds, 2);
+   if (kind == STATIC_ROOT) {
+      CHECK(mask == 2 && bounds[1].end == 32 && bounds[1].stride[0] == 32);
+   } else {
+      CHECK(!mask || bounds[1].end == UINT32_MAX);
+   }
+   ralloc_free(b.shader);
+}
+
 int main(void)
 {
    glsl_type_singleton_init_or_ref();
+   for (enum root_case kind = STATIC_ROOT; kind <= DYNAMIC_OFFSET; ++kind)
+      check_root(kind);
    for (unsigned axis = 0; axis < 3; ++axis) {
       for (unsigned n = 1; n <= 12; ++n)
          for (unsigned i = 0; i < n; ++i)
