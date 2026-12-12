@@ -487,6 +487,7 @@ void scmiPause(void *, uint32_t us) { IODelay(us); }
 void scmiSleep(void *, uint32_t ms) { IOSleep(ms); }
 
 // ------------------------------------------------------------------------------------------------------------- CPU topology
+// kDomains counts DT-mapped CPU clusters, independently of PROTOCOL_ATTRIBUTES.
 constexpr unsigned kMaxCpus = 16, kDomains = 2;
 struct Cpu {
   unsigned id, domain;
@@ -595,10 +596,11 @@ uint32_t chainMhz()
 
 // Each running core's clock, measured on that core (thread_bind + thread_block, as the kernel's own per-CPU loops do). It runs on
 // every core, so the governor's next load window would count it as load there: that window is dropped (gRebase).
-[[clang::noinline]] void measureClocks(uint32_t mhz[kMaxCpus], bool on[kMaxCpus])
+[[clang::noinline]] void measureClocks(uint32_t mhz[kMaxCpus], bool on[kMaxCpus], bool reverse = false)
 {
   gRebase = true;
-  for (unsigned i = 0; i < gCpuCount; ++i) {
+  for (unsigned step = 0; step < gCpuCount; ++step) {
+    const unsigned i = reverse ? gCpuCount - 1 - step : step;
     mhz[i] = 0;
     on[i] = false;
     if (!processorRunning(gCpus[i].processor)) continue;
@@ -886,6 +888,8 @@ uint32_t cpuMhzNow()
 
 IOLock *gThermalLogLock;
 char gBoardLine[480], gTransitionLine[192];
+uint32_t gScmiDomains;
+char gLimitLine[kDomains][192], gOtherDomains[256];  // extra domains are logged in full at discovery
 
 int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
@@ -903,10 +907,18 @@ int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
                     gSkinValid, gSkinUsed, (unsigned long long)(now / 1000000ull), __atomic_load_n(&gBoost, __ATOMIC_ACQUIRE),
                     __atomic_load_n(&gLaunches, __ATOMIC_RELAXED), __atomic_load_n(&gInputs, __ATOMIC_RELAXED), gBoostStarts[2],
                     gBoostStarts[1], (unsigned long long)gBoostMs[2], (unsigned long long)gBoostMs[1], gGpuCalls, gGpuTaken, gGpuState);
+  const unsigned domains = __atomic_load_n(&gScmiDomains, __ATOMIC_ACQUIRE);
+  at = catf(buf, size, at, " scmi_domains=%u", domains);
   const bool fullFields = gArgs.fullopp || gArgs.sweep || __atomic_load_n(&gFullopp, __ATOMIC_ACQUIRE);
-  for (unsigned d = 0; d < kDomains && __atomic_load_n(&gPerfReady, __ATOMIC_ACQUIRE); ++d) {
+  const bool ready = __atomic_load_n(&gPerfReady, __ATOMIC_ACQUIRE);
+  for (unsigned d = 0; d < kDomains && d < domains; ++d) {
     const PerfDomain &pd = gPd[d];
-    if (!pd.count) continue;
+    if (!ready || !pd.count) {
+      if (gThermalLogLock) IOLockLock(gThermalLogLock);
+      at = catf(buf, size, at, " | d%u%s", d, gLimitLine[d]);
+      if (gThermalLogLock) IOLockUnlock(gThermalLogLock);
+      continue;
+    }
     const uint32_t set = pd.set < pd.count ? pd.set : 0;
     at = catf(buf, size, at, " | c%u now_mhz=%u ceil_mhz=%u perfcap_mhz=%u step=%d bursts=%u burst_ms=%llu res_ms=", d,
               pd.khz[set] / 1000, pd.ceilKhz / 1000, pd.perfKhz / 1000, pd.step, pd.bursts, (unsigned long long)pd.burstMs);
@@ -927,8 +939,11 @@ int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
               __atomic_load_n(&pd.reasserts, __ATOMIC_RELAXED), __atomic_load_n(&pd.maxMs, __ATOMIC_RELAXED),
               __atomic_load_n(&pd.maxTopMs, __ATOMIC_RELAXED), __atomic_load_n(&pd.maxLimitedMs, __ATOMIC_RELAXED),
               __atomic_load_n(&pd.maxLightMs, __ATOMIC_RELAXED));
+    if (gThermalLogLock) IOLockLock(gThermalLogLock);
+    at = catf(buf, size, at, "%s", gLimitLine[d]);
+    if (gThermalLogLock) IOLockUnlock(gThermalLogLock);
   }
-  if (__atomic_load_n(&gPerfReady, __ATOMIC_ACQUIRE)) {
+  if (ready) {
     if (gThermalLogLock) IOLockLock(gThermalLogLock);
     at = catf(buf, size, at, " | fo fullopp=%u walt=%u soc=%d soc_level=%u measures=%u clk_ms=%llu clk=",
               __atomic_load_n(&gFullopp, __ATOMIC_ACQUIRE), __atomic_load_n(&gWalt, __ATOMIC_ACQUIRE), gSoc, gSocLevel,
@@ -985,6 +1000,7 @@ int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     if (gTransitionLine[0]) at = catf(buf, size, at, " | %s", gTransitionLine);
     IOLockUnlock(gThermalLogLock);
   }
+  if (domains > kDomains) at = catf(buf, size, at, "%s", gOtherDomains);
   at = catf(buf, size, at, " | perf_max_options=%u", __atomic_load_n(&gPerfMaxOptions, __ATOMIC_ACQUIRE));
   catf(buf, size, at, " | perf_max=%u", unsigned(gPerfMax.active(now / 1000000ull)));
   const int status = SYSCTL_OUT(req, buf, strlen(buf) + 1);
@@ -1373,7 +1389,9 @@ class PianoThermal : public IOService {
   void protect(const PolicyEvent &e);
   void haltIfCritical();
   void cpuStart();
-  void cpuDescribeDomain(unsigned d);
+  void cpuDescribeDomain(unsigned d, const scmi::Domain &dom);
+  void cpuDiscoverLimits(unsigned d, const scmi::Domain &dom);
+  void cpuPublishLimits(unsigned d);
   void cpuMapFastChannel(unsigned d, CpuMode mode);
   struct CpuDomainPolicy {
     uint64_t now, launchNs;
@@ -1397,6 +1415,7 @@ class PianoThermal : public IOService {
     unsigned target = 0, ceiling = 0;
     bool apply = false, bootBoost = false;
   };
+  void cpuWiden(unsigned d, const CpuRequest &req, const CpuDomainPolicy &config);
   CpuRequest cpuPlanDomain(unsigned d, const CpuDomainPolicy &config, const CpuControlInputs &inputs);
   void cpuControl(const Monitor &m, CpuDomainPolicy &config, const AndroidCpuInput &in,
                   const AndroidCpuSelection &selection, const CpuControlInputs &inputs);
@@ -1411,6 +1430,7 @@ class PianoThermal : public IOService {
   void cpuTick(const Monitor &m, bool slow, bool loadTick, bool sensorsDue, uint64_t loadWindowNs);
   void cpuApply(unsigned d, unsigned want, uint64_t now, unsigned ceiling, bool reassert = false);
   bool cpuReadback(unsigned d, uint64_t now, PowerSource power);
+  void cpuRefreshLimits(uint64_t now);
   void cpuRecordLevel(unsigned d, unsigned level, uint64_t now);
   void cpuReport(uint64_t spanNs);
   void cpuReportDomain(unsigned d, uint64_t now, uint64_t spanNs, PowerSource power, Profile profile);
@@ -1432,7 +1452,8 @@ class PianoThermal : public IOService {
   // cpufreq
   scmi::Channel channel_;
   scmi::Protocol protocol_{};
-  scmi::Domain domain_[kDomains];
+  scmi::Domain domain_[kDomains], otherDomain_;  // reuse one off-stack scratch table for every non-CPU domain
+  scmi::CpuLimits limits_[kDomains];
   scmi::FastChannel fcSet_[kDomains]{};
   IOMemoryMap *fcChanMap_[kDomains]{};
   IOMemoryMap *fcDbMap_[kDomains]{};
@@ -2026,9 +2047,8 @@ void PianoThermal::haltIfCritical()
   }
 }
 
-[[clang::noinline]] void PianoThermal::cpuDescribeDomain(unsigned d)
+[[clang::noinline]] void PianoThermal::cpuDescribeDomain(unsigned d, const scmi::Domain &dom)
 {
-  const auto &dom = domain_[d];
   auto &list = logLine_;
   int at = 0;
   list[0] = 0;
@@ -2044,6 +2064,40 @@ void PianoThermal::haltIfCritical()
     for (unsigned i = 0; i < dom.count && tat < int(sizeof t) - 24; ++i)
       tat = catf(t, sizeof t, tat, " %u:%u:%u", dom.levels[i].khz / 1000, dom.levels[i].power, dom.levels[i].latencyUs);
     note("cpufreq: domain %u table (MHz:power cost:latency us):%s", d, t);
+  }
+}
+
+// The poll thread owns the mailbox. Readers only copy the completed summary.
+[[clang::noinline]] void PianoThermal::cpuPublishLimits(unsigned d)
+{
+  const auto &dom = domain_[d];
+  const auto &limits = limits_[d];
+  const auto &r = limits.range;
+  if (!gThermalLogLock && __atomic_load_n(&gScmiDomains, __ATOMIC_ACQUIRE)) return;
+  if (gThermalLogLock) IOLockLock(gThermalLogLock);
+  snprintf(gLimitLine[d], sizeof gLimitLine[d],
+           " lim_min=%d lim_max=%d lim_keys=%u/%u lim_get=%d lim_write=%u lim_sets=%u lim_set=%d lim_at_ms=%llu",
+           r.mhz(dom, r.minIndex), r.mhz(dom, r.maxIndex), r.minKey, r.maxKey, r.status,
+           unsigned(!!(dom.attributes & scmi::kDomSetLimits)), limits.attempts, limits.setStatus,
+           (unsigned long long)(nowNs() / 1000000ull));
+  if (gThermalLogLock) IOLockUnlock(gThermalLogLock);
+}
+
+[[clang::noinline]] void PianoThermal::cpuDiscoverLimits(unsigned d, const scmi::Domain &dom)
+{
+  scmi::CpuLimits other;
+  auto &limits = d < kDomains ? limits_[d] : other;
+  limits.start(channel_, dom, d);
+  const auto &r = limits.range;
+  const int minimum = r.mhz(dom, r.minIndex), maximum = r.mhz(dom, r.maxIndex);
+  note("cpufreq: domain %u LIMITS_GET %d, min/max keys %u/%u (%d/%d MHz), SET permission %u%s", d, r.status,
+       r.minKey, r.maxKey, minimum, maximum, unsigned(!!(dom.attributes & scmi::kDomSetLimits)),
+       d < kDomains ? "" : ", observation only");
+  if (d < kDomains) {
+    cpuPublishLimits(d);
+  } else {
+    catf(gOtherDomains, sizeof gOtherDomains, int(strlen(gOtherDomains)), " | d%u lim_min=%d lim_max=%d lim_get=%d",
+         d, minimum, maximum, r.status);
   }
 }
 
@@ -2063,24 +2117,28 @@ void PianoThermal::cpuStart()
   }
   note("cpufreq: SCMI performance protocol %u.%u, %u domains", protocol_.version >> 16, protocol_.version & 0xffff, protocol_.domains);
   const CpuMode mode = CpuMode(gArgs.cpufreq);
-  for (unsigned d = 0; d < kDomains && d < protocol_.domains; ++d) {
-    scmi::Domain &dom = domain_[d];
+  for (unsigned d = 0; d < protocol_.domains; ++d) {
+    scmi::Domain &dom = d < kDomains ? domain_[d] : otherDomain_;
     r = scmi::describeDomain(channel_, protocol_.version, d, dom, describeReply_);
+    cpuDiscoverLimits(d, dom);
     if (r) {
       note("cpufreq: domain %u: no description (%d, %s)", d, r, scmi::statusName(r));
       continue;
     }
-    cpuDescribeDomain(d);
+    cpuDescribeDomain(d, dom);
     int idx = -1;
     r = scmi::levelGet(channel_, dom, d, idx);
     if (r || idx < 0) {
       note("cpufreq: domain %u: current level unknown (%d, %s)", d, r, scmi::statusName(r));
       continue;
     }
-    boot_[d] = idx;
-    set_[d] = unsigned(idx);
     note("cpufreq: domain %u: at boot %u MHz (level %d of %u%s)", d, dom.levels[idx].khz / 1000, idx + 1, dom.count,
          unsigned(idx) >= dom.sustained ? ", at or above sustained: the boot stages left it fast" : "");
+    // Only CPUs have a DT mapping, cooling zones and a governor. Never map a
+    // FastChannel or write an unidentified fabric domain based on its number.
+    if (d >= kDomains) continue;
+    boot_[d] = idx;
+    set_[d] = unsigned(idx);
     auto &khz = gPd[d].khz;
     for (unsigned i = 0; i < dom.count; ++i) khz[i] = dom.levels[i].khz;
     GovernorConfig gc;
@@ -2111,6 +2169,7 @@ void PianoThermal::cpuStart()
              tripsText());
     }
   }
+  __atomic_store_n(&gScmiDomains, protocol_.domains, __ATOMIC_RELEASE);
   cpuOk_ = domainOk_[0] || domainOk_[1];
   if (cpuOk_ && mode >= CpuMode::fixed)
     fill(gCpuHotOid, "piano_cpufreq_hot", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2, sysctlCpuHot, 0, "I",
@@ -2841,6 +2900,18 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   return {target, ceiling, true, false};
 }
 
+// Called after both clusters' safety cuts. The request already includes the
+// governor's power, battery, skin, junction and hard caps.
+[[clang::noinline]] void PianoThermal::cpuWiden(unsigned d, const CpuRequest &req, const CpuDomainPolicy &config)
+{
+  const auto &t = config.thermal[d];
+  if (governor_[d].mode() != CpuMode::govern || req.bootBoost || retry_[d].uncertain() ||
+      !t.valid || t.cut || t.hotExcessDeci >= 0 || config.battHeat >= perf::BatteryHeat::hot) return;
+  if (!limits_[d].widen(channel_, domain_[d], d, req.target, req.ceiling)) return;
+  cpuPublishLimits(d);
+  note("cpufreq: domain %u ceiling %u MHz,%s", d, governor_[d].khz(req.ceiling) / 1000, gLimitLine[d]);
+}
+
 [[clang::noinline]] void PianoThermal::cpuControl(const Monitor &m, CpuDomainPolicy &config, const AndroidCpuInput &in,
                                                 const AndroidCpuSelection &selection, const CpuControlInputs &inputs)
 {
@@ -2873,12 +2944,21 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   for (unsigned d = 0; d < kDomains; ++d) {
     if (!requests[d].apply) continue;
     if (unresolved) governor_[d].setLevel(readback_[d].controlLevel(set_[d]));
-    else cpuApply(d, requests[d].target, now, requests[d].ceiling);
+    else {
+      const auto &req = requests[d];
+      if (!critical && limits_[d].inherited) cpuWiden(d, req, config);
+      cpuApply(d, req.target, now, req.ceiling);
+    }
   }
   // A readback can discover a new ceiling violation. Correct it before the CPU bus vote.
   if ((fullNow || gArgs.sweep) && !in.boost && !critical) {
-    for (unsigned d = 0; d < kDomains && !unresolved && !channel_.lastError; ++d)
+    // A failed optional GET must not permanently silence LEVEL_GET when the
+    // target is steady. The next scheduled verification still waits for FREE.
+    for (unsigned d = 0; d < kDomains && !unresolved; ++d) {
+      if (channel_.lastError && channel_.lastErrorMessage != scmi::kLimitsGet) break;
       unresolved = cpuReadback(d, now, power);
+    }
+    if (!unresolved && !channel_.lastError) cpuRefreshLimits(now);
   }
   if (cpuIccEnabled()) {
     const bool allowed = cpuicc::voteAllowed(critical, unresolved, battHeat >= perf::BatteryHeat::hot, thermal[0].valid,
@@ -3071,6 +3151,19 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   pinStats_[d].tick(now, pinLimited, pinRefused, launchNs);
   gPd[d].pinLimitedMs = pinStats_[d].limitedMs();
   gPd[d].pinCancels = pinStats_[d].cancels();
+}
+
+// Both LEVEL_GETs and any corrective requests take priority. Optional limit
+// reads follow their cadence and stop on an unsupported command or bad transport.
+[[clang::noinline]] void PianoThermal::cpuRefreshLimits(uint64_t now)
+{
+  for (unsigned d = 0; d < kDomains && !channel_.lastError; ++d) {
+    auto &limits = limits_[d];
+    if (!domainOk_[d] || fwAtNs_[d] != now || limits.range.status == -1 || limits.range.status == -3 ||
+        scmi::transportFailure(limits.range.status)) continue;
+    limits.refresh(channel_, domain_[d], d);
+    cpuPublishLimits(d);
+  }
 }
 
 [[clang::noinline]] bool PianoThermal::cpuReadback(unsigned d, uint64_t now, PowerSource power)
@@ -3396,7 +3489,9 @@ void PianoThermal::cpuPerfReport()
   // Keep the last complete sweep visible during migration. Never bind or block under the snapshot lock.
   uint32_t mhz[kMaxCpus] = {};
   bool on[kMaxCpus] = {};
-  measureClocks(mhz, on);
+  // Alternate the first CPU sampled in each cluster to expose wake/order effects.
+  const bool reverse = __atomic_load_n(&gMeasures, __ATOMIC_RELAXED) & 1u;
+  measureClocks(mhz, on, reverse);
   IOLockLock(gThermalLogLock);
   __builtin_memcpy(gClkMhz, mhz, sizeof mhz);
   __builtin_memcpy(gClkOn, on, sizeof on);

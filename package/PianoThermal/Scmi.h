@@ -140,6 +140,7 @@ class Channel {
   uint32_t messages = 0, failures = 0, maxUs = 0;
   uint64_t totalUs = 0;
   int32_t lastError = 0;
+  uint8_t lastErrorMessage = 0;
   uint64_t levelSetSpinUs = 0, levelSetSleeps = 0;
 
   bool ready() const { return io.read && io.write && io.ring && io.nowUs && io.pause; }
@@ -189,6 +190,7 @@ class Channel {
     if (us > maxUs) maxUs = uint32_t(us);
     if (result != 0) ++failures;
     lastError = transportFailure(result) ? result : 0;
+    lastErrorMessage = lastError ? message : 0;
     return result;
   }
 

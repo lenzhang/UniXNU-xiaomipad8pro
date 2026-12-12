@@ -555,6 +555,12 @@ struct Cpucp {
   limits.start(ch, d, 1);
   CHECK(limits.range.status == -1 && !limits.inherited);
   cp->limitReadError = 0;
+  cp->wrongHeader = true;
+  limits.start(ch, d, 1);
+  CHECK(ch.lastError == scmi::kErrWrongAnswer && ch.lastErrorMessage == scmi::kLimitsGet && !limits.inherited);
+  cp->wrongHeader = false;
+  int level;
+  CHECK(!scmi::levelGet(ch, d, 1, level) && !ch.lastError && !ch.lastErrorMessage);
   cp->indexing = false;
   cp->ignoreLimit = false;
   cp->version = 0x30000;

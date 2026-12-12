@@ -1001,11 +1001,24 @@ boot default `piano-cpufreq-fullopp`, 1 since 2026-11-24 gpu/throttle1), acting 
 - **WALT-like demand** (`machdep.piano_cpufreq_walt`, boot default `piano-cpufreq-walt`, 0; perf policy >= 1): each core's window
   work = busy share x the cluster's frequency in that window, a history of 5 windows, demand = max(latest, mean); the cluster's
   demand is the max over its cores; the governor wants demand / 0.8, hispeed at >= 90 % busy, ups at once, downs held as in §14.
+- **SCMI limits** follow [Arm DEN0056E §§4.5.3.5–10](https://documentation-service.arm.com/static/65f16c7ca1811e3f64baa2f6#page=77).
+  `scmi_domains` comes from protocol attributes. Startup describes every domain, reads its range (0x06) and
+  logs the wire keys. Only the two CPU domains have a mapped governor. Extra domains stay read-only.
+  The CPU state reports `lim_min` and `lim_max` in MHz (−1 when unknown), `lim_keys` in min/max order,
+  `lim_get` status, `lim_at_ms` sample uptime, `lim_write` permission, `lim_sets` attempt count and `lim_set`
+  last SET status (meaningful after an attempt). `limit_mhz` remains the local thermal limit. Range reads
+  follow periodic level verification when supported. Check freshness before comparing to `fw_mhz`.
+  In mode 3 a target above a confirmed inherited cap can raise the maximum to the guarded ceiling.
+  This requires domain bit 31, a fresh unchanged maximum and valid, cool sensors. SET (0x05) uses the
+  ceiling's wire key and zero for the unchanged minimum. Readback verifies the new maximum. Refusal,
+  a changed cap or failed verification stops further widening. The maximum is a firmware range, independent
+  of the temporary PerfMax lease. Lower targets and safety cuts still use LEVEL_SET.
 - **Measure clocks** in governor mode (`piano-cpufreq=3`). Read `sysctl -n machdep.piano_cpufreq_measure`, then
   issue `sudo sysctl -w machdep.piano_cpufreq_measure=1`. Requests coalesce. Wait for the completed count to
   advance and read `sysctl -n machdep.piano_cpufreq_state`. Check `measures`, uptime `clk_ms` and
   `clk=0:MHz,...,6:MHz,7:MHz`. Zero means no sample. The poll thread binds sequentially, checks the CPU ID
-  before and after timing and publishes the completed sweep together. Best of three 200,000-add chains
+  before and after timing and publishes the completed sweep together. Odd completed counts walk the
+  topology forward and even counts in reverse, keeping CPU labels fixed to expose wake or order bias. Best of three 200,000-add chains
   assumes one cycle per dependent add. Interrupts stay enabled. This wakes cores and pauses policy sampling
   briefly, so use it outside scored runs. It neither sets an OPP nor requires fullopp or sweep pins.
 - **Test only** (`piano-cpufreq-sweep=1`): `machdep.piano_cpufreq_sweep0/1` pin a cluster at the fastest level <= the MHz written
