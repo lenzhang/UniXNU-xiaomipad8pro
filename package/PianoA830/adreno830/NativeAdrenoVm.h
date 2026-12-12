@@ -4,6 +4,7 @@
 #include "NativeAdrenoSmmuContext.h"
 #include "NativeAdrenoHandleIndex.h"
 #include "NativeAdrenoPhysPageIndex.h"
+#include "NativeAdrenoPagedAliases.h"
 #include "ArmSmmu4KPaged.h"   /* UniXNU-piano: GPU-PAGED P1 */
 struct NativeAdrenoVmRegion {
     NativeAdrenoMemory *tables;
@@ -135,6 +136,7 @@ class NativeAdrenoVm final {
     size_t class_spans_[16]{};   /* ranges_ per alias class, so a map counts the other classes without a walk */
     NativeAdrenoPhysPageIndex phys_index_;
     bool phys_index_degraded_=false;
+    bool physicalOwner(uint64_t page,uint32_t &owner) const;
     bool preflightIndexed(const NativeAdrenoMemory &,unsigned alias_class) const;
     void indexMapping(const Mapping &);
     void unindexMapping(const Mapping &);
@@ -202,6 +204,10 @@ class NativeAdrenoVm final {
     /* Everything paged mode keeps, allocated by preparePaged (the kexts' __DATA of the collection has little room: no paged state in
      * the VM object itself, which every VM carries). */
     struct PagedState {
+        static_assert(NativeAdrenoVmPagedMaxChunks*512ULL*512 < (1ULL<<29),
+            "even one PFN repeated in every possible leaf must fit the count");
+        NativeAdrenoPagedAliases aliases;
+        bool short_alias=false;
         NativeAdrenoVmPagedConfig config{};
         ArmSmmu4KPagedSpace space{};
         NativeAdrenoMemory chunks[NativeAdrenoVmPagedMaxChunks];

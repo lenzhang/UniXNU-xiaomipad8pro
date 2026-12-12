@@ -19,6 +19,9 @@
 #include <stdint.h>
 
 namespace pianogpu {
+// Full collapse is opt-in. Unknown values retain the normal mode.
+constexpr uint8_t idleMode(uint32_t requested) { return requested <= 2 ? uint8_t(requested) : 1; }
+
 
 constexpr uint32_t kMailboxActiveMs = 1, kMailboxIdleMs = 16, kMailboxActiveUs = 1000000;
 constexpr uint32_t kMailboxDarkMsDefault = 250, kMailboxDarkMsMax = 1000, kTrustedMs = 100;

@@ -14,6 +14,8 @@ static unsigned checks;
 
 int main()
 {
+  CHECK(idleMode(0) == 0 && idleMode(1) == 1 && idleMode(2) == 2);
+  CHECK(idleMode(3) == 1 && idleMode(UINT32_MAX) == 1);
   // The poll of before: 16 ms idle, 1 ms for a second after a request, whatever the display or the doorbell.
   MailboxPace old;
   old.poll = true;

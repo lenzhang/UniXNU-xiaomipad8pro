@@ -131,6 +131,39 @@ static IOReturn clientMap(NativeAdrenoVm &vm,NativeAdrenoMemory *m,uint64_t iova
 }
 static NativeAdrenoVmPagedStats stats(const NativeAdrenoVm &vm) {NativeAdrenoVmPagedStats s;vm.pagedStats(&s);return s;}
 
+static void multiAliasBucket()
+{
+    const auto saved=NativeAdrenoVm::coherence();
+    NativeAdrenoVm::setCoherence(NativeAdrenoCoherenceReadImports);
+    NativeAdrenoMemory::setKopt(NativeAdrenoKoptSupported);
+    Paged p;
+    CHECK(!up(p,config()));
+    constexpr uint64_t base=0x30000000, bytes=8192;
+    NativeAdrenoMemory alias,other;
+    fixture.next_physical=0x17ffff000ULL; // two adjacent buckets
+    CHECK(!alias.importTask(reinterpret_cast<void *>(2),0x40000000,bytes,36,bytes));
+    CHECK((alias.spans()[0].physical&0x1fffff)==0x1ff000);
+    CHECK(!other.importTask(reinterpret_cast<void *>(2),0x41000000,4096,36,4096));
+    uint64_t handles[300]{},marker=0;
+    CHECK(!p.vm.mapClient(&other,base-bytes,1,1,3,&marker));
+    const auto before=native_adreno_import_preflight;
+    for(unsigned i=0;i<300;++i)
+        CHECK(!p.vm.mapClient(&alias,base+i*bytes,3,0,2,&handles[i]));
+    CHECK(native_adreno_import_preflight.fallback==before.fallback);
+    CHECK(native_adreno_import_preflight.degraded==before.degraded);
+    for(unsigned i=0;i<299;++i)CHECK(!p.vm.unmap(handles[(i*7)%300]));
+    uint64_t retry=0;
+    CHECK(p.vm.mapClient(&alias,base,1,1,3,&retry)==kIOReturnBadArgument && !retry);
+    CHECK(!p.vm.unmap(handles[(299*7)%300]));
+    CHECK(!p.vm.mapClient(&alias,base,1,1,3,&retry));
+    CHECK(!p.vm.unmap(retry) && !p.vm.unmap(marker));
+    CHECK(!alias.release() && !other.release());
+    down(p);
+    NativeAdrenoMemory::setKopt(NativeAdrenoKoptAll);
+    NativeAdrenoVm::setCoherence(saved);
+    std::puts("PASS: 300 aliases across two buckets, arbitrary eviction, last removal and class reuse");
+}
+
 static void importPreflight()
 {
     constexpr uint64_t base=0x20000000;
@@ -182,7 +215,7 @@ static void importPreflight()
     }
     NativeAdrenoMemory::setKopt(NativeAdrenoKoptAll);
     NativeAdrenoVm::setCoherence(coherence);
-    std::puts("PASS: paged import preflight: default scan, indexed accept, duplicate and removed owner, slot reuse, index OOM fallback");
+    std::puts("PASS: paged import preflight: default buckets, indexed accept, duplicate and removed owner, slot reuse, index OOM fallback");
 }
 /* A poisoned VM keeps every page and reference by design; the host frees the doubles' storage by hand. */
 static void scrap()
@@ -1067,6 +1100,7 @@ int main(int argc,char **argv)
 #endif
     image();
     importPreflight();
+    multiAliasBucket();
     transactions();
     syncAfterMap();
     reserveCommit();

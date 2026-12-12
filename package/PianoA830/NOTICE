@@ -31,3 +31,9 @@ ArmSmmu4KLive.c adapts the per-leaf SMMU walk from UniXNU/ArmSmmu4K
 (https://github.com/UniXNU/ArmSmmu4K), commit
 9fcf406db71a758d50575cf2b3618d76e5a4f5f6, to Piano's fixed table topology.
 Copyright (c) 2026 ArmSmmu4K contributors. MIT license in kits/ArmSmmu4K/LICENSE.
+
+NativeAdrenoPagedAliases.h and the paged VM integration adapt the per-PFN
+cache-class index from yzddmr6/onepluspad-2pro-macos 980a235, using the
+MIT NativeAdrenoVm.h and NativeAdrenoVm.cpp in drivers/soc/gpu/PianoA830/
+adreno830 at e96b233. Piano uses sparse radix buckets and also tracks the
+unique display owner. The non-paged VM keeps its original owner index.

@@ -1,0 +1,111 @@
+/* SPDX-License-Identifier: MIT */
+#pragma once
+#include "NativeAdrenoMemory.h"
+
+/* UniXNU-piano adaptation of yzddmr6/onepluspad-2pro-macos 980a235,
+ * drivers/soc/gpu/PianoA830/adreno830/NativeAdrenoVm.{h,cpp} at e96b233.
+ * A sparse radix directory covers all 36 PFN bits (48-bit output PA).
+ * Unlike a single owner hint, class and multiplicity survive alias removal.
+ * XOR recovers the unique mapping slot after arbitrary removal order.
+ *
+ * Only the grow lock's holder allocates. Publish zeroed nodes once and keep
+ * them until teardown so readers holding the VM lock need no grow lock.
+ * Only the VM lock's holder reads or changes entries in published leaves. */
+class NativeAdrenoPagedAliases final {
+    struct Entry {
+        uint32_t refsClass;  // low 3 bits: WB | (shareability << 1)
+        uint32_t owners;
+    };
+    struct AliasBucket { Entry page[512]; };
+    struct Directory { AliasBucket *buckets[512]; };
+    struct Region { Directory *dirs[512]; };
+    Region *regions_[512]{};
+    size_t allocations_=0;
+    // Bound the sparse case too. Fall back to the original span checks on OOM.
+    static constexpr size_t maxNodes=16384; // 64 MiB, 32 GiB densely mapped
+    static_assert(sizeof(AliasBucket)==4096, "one 4 KiB leaf");
+
+
+    template<class T> T *ensure(T *&link) {
+        if(auto *p=__atomic_load_n(&link,__ATOMIC_ACQUIRE))return p;
+        if(allocations_>=maxNodes)return nullptr;
+        T *p=IONew(T,1);
+        if(!p)return nullptr;
+        memset(p,0,sizeof(T));
+        ++allocations_;
+        __atomic_store_n(&link,p,__ATOMIC_RELEASE);
+        return p;
+    }
+    AliasBucket *lookup(uint64_t pfn) const {
+        auto *r=__atomic_load_n(&regions_[pfn>>27],__ATOMIC_ACQUIRE);
+        if(!r)return nullptr;
+        auto *d=__atomic_load_n(&r->dirs[(pfn>>18)&511],__ATOMIC_ACQUIRE);
+        return d?__atomic_load_n(&d->buckets[(pfn>>9)&511],__ATOMIC_ACQUIRE):nullptr;
+    }
+public:
+    // Spans have already passed the VM's output width and alignment checks.
+    bool prepare(const NativeAdrenoMemory &mem) {
+        for(size_t i=0;i<mem.spanCount();++i) {
+            const auto &s=mem.spans()[i];
+            const uint64_t end=s.physical+s.bytes;
+            for(uint64_t k=s.physical>>21;k<=((end-1)>>21);++k) {
+                Region *r=ensure(regions_[k>>18]);
+                Directory *d=r?ensure(r->dirs[(k>>9)&511]):nullptr;
+                if(!d || !ensure(d->buckets[k&511]))return false;
+            }
+        }
+        return true;
+    }
+    bool ready(const NativeAdrenoMemory &mem) const {
+        for(size_t i=0;i<mem.spanCount();++i) {
+            const auto &s=mem.spans()[i];
+            for(uint64_t k=s.physical>>21;k<=((s.physical+s.bytes-1)>>21);++k)
+                if(!lookup(k<<9))return false;
+        }
+        return true;
+    }
+    bool compatible(const NativeAdrenoMemory &mem,unsigned cls) const {
+        for(size_t i=0;i<mem.spanCount();++i) {
+            const auto &s=mem.spans()[i];
+            const uint64_t end=(s.physical+s.bytes)>>12;
+            for(uint64_t p=s.physical>>12;p<end;++p) {
+                auto *b=lookup(p);
+                if(!b)continue;
+                uint32_t word=b->page[p&511].refsClass;
+                if(word && (word&7)!=cls)return false;
+            }
+        }
+        return true;
+    }
+    bool findPage(uint64_t pfn,uint32_t &owner) const {
+        if(pfn>>36)return false; // external display descriptor
+        auto *b=lookup(pfn);
+        if(!b)return false;
+        const Entry &e=b->page[pfn&511];
+        owner=(e.refsClass>>3)==1?e.owners:UINT32_MAX;
+        return e.refsClass!=0;
+    }
+    void change(const NativeAdrenoMemory &mem,uint32_t slot,unsigned cls,bool add) {
+        for(size_t i=0;i<mem.spanCount();++i) {
+            const auto &s=mem.spans()[i];
+            const uint64_t end=(s.physical+s.bytes)>>12;
+            for(uint64_t p=s.physical>>12;p<end;++p) {
+                Entry &e=lookup(p)->page[p&511];
+                e.owners^=slot;
+                if(add)e.refsClass=(e.refsClass+8)|cls;
+                else e.refsClass=(e.refsClass>>3)==1?0:e.refsClass-8;
+            }
+        }
+    }
+    void release() {
+        for(auto *&r:regions_)if(r) {
+            for(auto *&d:r->dirs)if(d) {
+                for(auto *&b:d->buckets)if(b)IODelete(b,AliasBucket,1);
+                IODelete(d,Directory,1);
+            }
+            IODelete(r,Region,1);
+            r=nullptr;
+        }
+        allocations_=0;
+    }
+};

@@ -829,7 +829,7 @@ extern "C" uint32_t adreno830_board_cpu_mhz(void)
 extern "C" void adreno830_board_idle(A830IdleConfig *config)
 {
   if (!config) return;
-  config->mode = uint8_t(bootArg("piano-gpu-idle", 1) > 2 ? 2 : bootArg("piano-gpu-idle", 1));
+  config->mode = pianogpu::idleMode(bootArg("piano-gpu-idle", 1));
   config->activeMin = bootArg("piano-gpu-idle-active-min", 1) == 1;
   const uint32_t ms = bootArg("piano-gpu-idle-ms", 1000);
   config->idleMs = ms < 100 ? 100 : ms > 60000 ? 60000 : ms;
