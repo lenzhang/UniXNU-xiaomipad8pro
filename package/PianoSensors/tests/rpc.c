@@ -67,7 +67,7 @@ static void op_trace(void *x, const char *line)
 {
     (void)x;
     const size_t n = strlen(line);
-    CHECK(!strncmp(line, "[sensors] ", 10) && n < 240);
+    CHECK(!strncmp(line, "[sensors] ", 10) && n < (audio ? PIANO_AUDIO_RPC_LINE : 240));
     pthread_mutex_lock(&lock);
     if (logused + n + 2 < sizeof logbuf) {memcpy(logbuf + logused, line, n); logused += n; logbuf[logused++] = '\n'; logbuf[logused] = 0;}
     pthread_mutex_unlock(&lock);
@@ -1136,6 +1136,14 @@ static void tool_pack(const char *path)
     finish(thread);
 }
 
+static char latest[PIANO_AUDIO_RPC_LINE], failure[PIANO_AUDIO_RPC_LINE];
+static void record_rpc(const char *line, int failed)
+{
+    CHECK(strlen(line) < sizeof latest);
+    strcpy(latest, line);
+    if (failed) strcpy(failure, line);
+}
+
 /* Replay the stock loader's segment sizes with either the synthetic pack
  * or an explicitly supplied private pack. Compare every response byte. */
 static void audio_pd(const char *path)
@@ -1165,6 +1173,7 @@ static void audio_pd(const char *path)
     CHECK(ssr_core_audio(&core, files, pack_length, 0xfffff000u, HEAP_BYTES) < 0);
     CHECK(ssr_core_audio(&core, files, pack_length - 1, AUDIO_HEAP, HEAP_BYTES) < 0);
     CHECK(!ssr_core_audio(&core, files, pack_length, AUDIO_HEAP, HEAP_BYTES));
+    core.audio_report = record_rpc;
     pthread_create(&thread, 0, service, 0);
     ssr_core_channel(&core, 1);
     CHECK(await_next2() && dsp.attaches == 1 && logged("attached to the audio PD"));
@@ -1182,7 +1191,11 @@ static void audio_pd(const char *path)
         CHECK(!memcmp(reply.out[1], files + e.offset + offsets[i], got));
     }
     CHECK(core.status.opens == 1 && core.status.reads == 4 && core.status.bytes == 468650);
+    CHECK(strstr(latest, "apps_std id=4 rc=0") && strstr(latest, "offset=405504 read=57128 path=" PIANO_FLUENCE_PATH));
+    CHECK(std_fopen_env("ADSP_LIBRARY_PATH", "./missing.so", "rb", &std) == SSR_EFAILED);
+    CHECK(strstr(failure, "apps_std id=19 rc=1") && strstr(failure, "path=./missing.so") && logged(failure));
     CHECK(!std_one(3, fd));
+    CHECK(core.status.opens == 1 && strstr(latest, "apps_std id=3 rc=0") && strstr(failure, "missing.so"));
     const unsigned order[] = {3, 2, 1};
     for (unsigned i = 0; i < 3; ++i) {
         const Item *item = &items[order[i]];
@@ -1207,6 +1220,21 @@ static void audio_pd(const char *path)
     CHECK(!std_fopen(PIANO_FLUENCE_PATH, "rb", &fd) && !std_one(3, fd));
     CHECK(!std_fopen(PIANO_FLUENCE_SO, "rb", &fd) && !std_one(3, fd));
     CHECK(std_fopen(PIANO_FLUENCE_PATH, "wb", &fd) == SSR_EUNSUPPORTED);
+    CHECK(strstr(failure, "apps_std id=0 rc=20") && strstr(failure, PIANO_FLUENCE_PATH));
+    CHECK(std_named(36, "extra.farf", 4) == SSR_EUNSUPPORTED);
+    CHECK(strstr(failure, "apps_std id=36 rc=20") && strstr(failure, "path=extra.farf") && logged(failure));
+    CHECK(remotectl_open("other", &std) == -5 && strstr(failure, "remotectl id=0 rc=-5") && strstr(failure, "path=other"));
+    CHECK(!remotectl_open("apps_mem", &std) && std == 2);
+    CHECK(dsp_call(std, 6, NULL, NULL, 0, NULL, 0) == SSR_EUNSUPPORTED);
+    CHECK(strstr(failure, "apps_mem id=6 rc=20") && logged(failure));
+    uint64_t prim[4] = {0, 0x1000, 0, 0x100001};
+    const void *args[] = {prim};
+    const uint32_t in[] = {32}, out[] = {16};
+    CHECK(dsp_call(std, 2, args, in, 1, out, 1) == SSR_ENOMEMORY && !dsp.mmaps);
+    CHECK(strstr(failure, "apps_mem id=2 rc=2") && strstr(failure, "flags=0x1000 bytes=0x100001"));
+    prim[3] = 0x100000;
+    CHECK(!dsp_call(std, 2, args, in, 1, out, 1) && dsp.mmaps == 1 && core.status.heap_used == 0x100000);
+    CHECK(strstr(latest, "apps_mem id=2 rc=0") && strstr(failure, "bytes=0x100001"));
     CHECK(std_fopen("/vendor/etc/sensors/sns_reg_config", "r", &fd) == SSR_EFAILED);
     finish(thread);
     start(0);

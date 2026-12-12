@@ -828,29 +828,88 @@ static int32_t unpack(SsrCore *c, uint32_t sc, uint32_t length, Call *k)
     return SSR_OK;
 }
 
-static int32_t call(SsrCore *c, uint32_t handle, uint32_t sc, uint32_t length)
+/* Trace at the dispatch boundary. A rejected path, a guard refusal and an
+ * extended method can all leave the successful open/read counters unchanged. */
+static void audio_rpc(SsrCore *c, uint32_t handle, uint32_t sc, const Call *k, int declined,
+                      int32_t rc, const SsrFile *file, uint64_t position)
+{
+    char line[PIANO_AUDIO_RPC_LINE];
+    SntText t;
+    snt_start(&t, line, sizeof line);
+    snt_str(&t, "[sensors] ");
+    snt_str(&t, handle == kLocalStd ? "apps_std" : handle == kLocalMem ? "apps_mem" :
+                handle == kLocalRemotectl ? "remotectl" : "unknown");
+    const uint32_t method = k ? k->method : (sc >> 24) & 31;
+    snt_kd(&t, "id", method);
+    snt_kd(&t, "rc", rc);
+    snt_kd(&t, "seq", ++c->audio_seq);
+    snt_kd(&t, "handle", handle);
+    snt_kx(&t, "sc", sc);
+    if (declined) snt_str(&t, " declined");
+    if (!k) snt_str(&t, " malformed");
+    if (k && handle == kLocalMem) {
+        snt_kd(&t, "used", c->heap_used);
+        if (method == kMapMethod && k->in_count && k->in[0].n >= 32) {
+            snt_kx(&t, "flags", get32(k->in[0].p + 8));
+            snt_kx(&t, "bytes", get64(k->in[0].p + 24));
+        }
+    }
+    if (file) {
+        SspEntry e;
+        ssp_entry(&c->pack, file->entry, &e);
+        snt_kd(&t, "offset", (int64_t)position);
+        if (!rc && method == 4) snt_kd(&t, "read", get32(k->out[0].p));
+        if (!rc && method == 9) snt_kd(&t, "to", (int64_t)file->position);
+        snt_ks(&t, "path", e.name);
+    } else if (k && (handle == kLocalStd || handle == kLocalRemotectl)) {
+        /* fopen_with_env carries env, separator, name and mode. Never
+         * interpret fwrite data or a print buffer as a filename. */
+        const unsigned arg = handle == kLocalStd && method == 19 ? 3 : 1;
+        if (!rc && handle == kLocalStd && method == 22) snt_kd(&t, "exists", k->out[0].p[0]);
+        if (k->in_count > arg && method != 5 && method != 15 && text_arg(&k->in[arg])) {
+            snt_str(&t, " path=");
+            text_of(&t, k->in[arg].p, k->in[arg].n);
+        }
+    }
+    if (c->audio_report) c->audio_report(line, rc != 0);
+    if (c->ops->trace) c->ops->trace(CTX, line);
+}
+
+static int32_t call(SsrCore *c, uint32_t handle, uint32_t sc, uint32_t length, int declined)
 {
     Call k;
     SntText t;
     c->out_length = 0;
-    if (length > kInCapacity) return SSR_EBADSIZE;
-    int32_t rc = unpack(c, sc, length, &k);
-    if (rc) return rc;
-    c->status.calls++;
-    switch (handle) {
-    case kLocalRemotectl: return apps_remotectl(c, &k);
-    case kLocalStd: return apps_std(c, &k);
-    case kLocalMem: return apps_mem(c, &k);
-    default:
-        c->status.unknown++;
-        if (ordinary(c)) {
-            begin(c, &t, "call on an unknown handle");
-            snt_kd(&t, "handle", handle);
-            snt_kx(&t, "sc", sc);
-            end(c);
-        }
-        return SSR_EUNSUPPORTED;
+    if (declined && !c->audio_heap_bytes) return SSR_EUNSUPPORTED;
+    int32_t rc = length > kInCapacity ? SSR_EBADSIZE : unpack(c, sc, length, &k);
+    const int decoded = !rc;
+    SsrFile *file = 0;
+    uint64_t position = 0;
+    if (decoded && c->audio_heap_bytes && handle == kLocalStd && k.in_count && k.in[0].n >= 4 &&
+        ((k.method >= 2 && k.method <= 14) || k.method == 20 || k.method == 23)) {
+        file = file_of(c, get32(k.in[0].p));
+        if (file) position = file->position;
     }
+    if (declined) rc = SSR_EUNSUPPORTED;
+    else if (decoded) {
+        c->status.calls++;
+        switch (handle) {
+        case kLocalRemotectl: rc = apps_remotectl(c, &k); break;
+        case kLocalStd: rc = apps_std(c, &k); break;
+        case kLocalMem: rc = apps_mem(c, &k); break;
+        default:
+            c->status.unknown++;
+            if (ordinary(c)) {
+                begin(c, &t, "call on an unknown handle");
+                snt_kd(&t, "handle", handle);
+                snt_kx(&t, "sc", sc);
+                end(c);
+            }
+            rc = SSR_EUNSUPPORTED;
+        }
+    }
+    if (c->audio_heap_bytes) audio_rpc(c, handle, sc, decoded ? &k : 0, declined, rc, file, position);
+    return rc;
 }
 
 static int serve_one(SsrCore *c)
@@ -893,14 +952,9 @@ static int serve_one(SsrCore *c)
             end(c);
         }
     }
-    if (c->ops->admit && !c->ops->admit(CTX)) {   /* PianoSensors: declined, but answered (UPSTREAM) */
-        c->status.declined++;
-        c->out_length = 0;
-        c->result = SSR_EUNSUPPORTED;
-        c->summary_due = 1;
-        return 1;
-    }
-    c->result = call(c, handle, sc, length);
+    const int declined = c->ops->admit && !c->ops->admit(CTX);
+    if (declined) c->status.declined++;
+    c->result = call(c, handle, sc, length, declined);
     if (c->result) c->out_length = 0;
     c->summary_due = 1;
     return 1;

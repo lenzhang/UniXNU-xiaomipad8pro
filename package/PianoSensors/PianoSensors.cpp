@@ -767,6 +767,7 @@ bool audioListen(PianoAudioPd *pd)
                          gArgs.rpcDeadline * 1000u, static_cast<uint8_t *>(IOMallocData(SSR_SHADOW_BYTES))};
   ssr_core_init(core, &ops, &cfg);
   if (ssr_core_audio(core, pd->data, pd->bytes, PIANO_AUDIO_PD_HEAP, PIANO_AUDIO_PD_HEAP_BYTES)) return false;
+  core->audio_report = pd->report;
   ssr_core_channel(core, 1);
   __atomic_store_n(&gAudioCore, core, __ATOMIC_RELEASE);
   for (;;) {

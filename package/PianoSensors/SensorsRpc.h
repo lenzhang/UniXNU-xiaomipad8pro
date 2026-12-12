@@ -194,6 +194,8 @@ typedef struct {
      * apps_mem pages. No sensor files are visible to the audio session. */
     uint64_t audio_heap_pa;
     uint32_t audio_heap_bytes;
+    uint32_t audio_seq;
+    PianoAudioRpcReport audio_report;
     SsrFile file[SSR_FILES];
     SsrDir dir[SSR_DIRS];
     uint32_t heap_used;

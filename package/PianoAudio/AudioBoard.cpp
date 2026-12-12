@@ -14,6 +14,7 @@
 // (AppleSmartBattery's "Voltage", a registry read).
 // Nothing here touches GCC, RPMh, AOSS, the PAS calls or the DSP.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSData.h>
 #include <IOKit/IODeviceMemory.h>
@@ -59,6 +60,21 @@ namespace {
 PianoAudioPd gPd;
 PianoAudioPdStart gPdStart;
 unsigned gPdInputs;
+// Keep the last failure across a successful fclose or a direct-graph retry.
+// Only the listener and the state sysctl use this lock, never the GLINK callback.
+IOLock *gRpcLock;
+char gRpcLast[PIANO_AUDIO_RPC_LINE], gRpcFailure[PIANO_AUDIO_RPC_LINE];
+uint32_t gRpcFailures;
+void recordRpc(const char *line, int failed)
+{
+  IOLockLock(gRpcLock);
+  strlcpy(gRpcLast, line, sizeof gRpcLast);
+  if (failed) {
+    strlcpy(gRpcFailure, line, sizeof gRpcFailure);
+    ++gRpcFailures;
+  }
+  IOLockUnlock(gRpcLock);
+}
 void pdInput(unsigned bit)
 {
   const unsigned old = __atomic_fetch_or(&gPdInputs, bit, __ATOMIC_ACQ_REL);
@@ -83,6 +99,13 @@ void boardFluenceState(char *line, size_t size)
            __atomic_load_n(&gPd.stage, __ATOMIC_ACQUIRE), __atomic_load_n(&gPd.error, __ATOMIC_ACQUIRE),
            __atomic_load_n(&gPd.opens, __ATOMIC_ACQUIRE), __atomic_load_n(&gPd.reads, __ATOMIC_ACQUIRE),
            (unsigned long long)__atomic_load_n(&gPd.served, __ATOMIC_ACQUIRE));
+  if (gRpcLock) {
+    const size_t used = strlen(line);
+    IOLockLock(gRpcLock);
+    snprintf(line + used, size - used, " rpc [%s] rpc-errors %u last-rpc-error [%s]",
+             gRpcLast[0] ? gRpcLast : "-", gRpcFailures, gRpcFailure[0] ? gRpcFailure : "-");
+    IOLockUnlock(gRpcLock);
+  }
 }
 
 namespace {
@@ -874,6 +897,9 @@ void micnsLoad(AudioSessionOps &ops)
     const int result = piano_fw_load(&piano_fw_pianoaudio_fluence_pd_pin, piano_fw_pianoaudio_fluence_pd,
                                      piano_fw_pianoaudio_fluence_pd_size, 30, &module);
     if (result == PIANO_FW_OK) {
+      if (!gRpcLock) gRpcLock = IOLockAlloc();
+      if (gRpcLock) gPd.report = recordRpc;
+      else piano_audio_log("mic-ns1: RPC history unavailable, see PianoSensors log");
       gPd.data = module.data;
       gPd.bytes = module.size;
       piano_audio_log("mic-ns1: Endfire pack verified from %s (%u bytes)", piano_fw_source(module.source), module.size);
