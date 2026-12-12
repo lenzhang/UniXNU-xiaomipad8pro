@@ -88,9 +88,15 @@ DirectShaderCache::Options render_cache_options()
     return DirectShaderCache::user_options(true);
 }
 
-RenderCacheScope::RenderCacheScope(DirectShaderCache& cache, DirectShaderKey key)
-    : cache(cache), key(key)
+RenderCacheScope::RenderCacheScope(DirectShaderCache& cache, DirectShaderKey key, bool native_only)
+    : cache(cache), key(key), native_only(native_only)
 {
+    // Draw variants share the base pipeline's immutable linked stages.
+    if (native_only) {
+        artifact = cache.load(key);
+        if (artifact)
+            native = artifact->binary();
+    }
     active_cache = this;
 }
 
@@ -98,13 +104,16 @@ RenderCacheScope::~RenderCacheScope() { active_cache = nullptr; }
 
 void RenderCacheScope::publish() noexcept
 {
-    if (air.empty() || compiled_native.empty())
+    if ((!native_only && air.empty()) || compiled_native.empty())
         return;
     // The texture/linkage ABI and Mesa's native variants share one atomic
     // cache record. The compute metadata in the envelope is never consumed
     // by the renderer. Distinct key domains keep graphics out of compute.
     try {
-        append(air, std::span<const std::byte>(compiled_native));
+        if (native_only)
+            air = std::move(compiled_native);
+        else
+            append(air, std::span<const std::byte>(compiled_native));
         piano_direct_shader entry{};
         entry.binary = air.data();
         entry.binary_bytes = uint32_t(air.size());
@@ -164,7 +173,8 @@ extern "C" void piano_render_cache_miss() noexcept
 
 extern "C" void piano_render_cache_write(const void* bytes, size_t length) noexcept
 {
-    if (!active_cache || active_cache->air.empty() || length > max_artifact_bytes)
+    if (!active_cache || (!active_cache->native_only && active_cache->air.empty()) ||
+        length > max_artifact_bytes)
         return;
     try {
         const auto raw = std::span(static_cast<const std::byte*>(bytes), length);

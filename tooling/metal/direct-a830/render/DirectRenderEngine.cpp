@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "DirectBuildTag.h"
 #include "DirectRenderTransport.hpp"
+#include "../gfx/DirectGraphicsXR.h"
 #include "DirectScanoutPresenter.hpp"
 #include "../blit/DirectBlitPm4.hpp"
 #include "../pm4.hpp"
@@ -28,6 +29,7 @@ namespace detail {
 
 struct Pipeline {
     std::shared_ptr<const gfx::DirectGraphicsPipeline> shaders;
+    DirectShaderKey key;
     gfx::Options formats;
     std::array<VertexAttribute, vfd::kMaxAttributes> attributes;
     std::array<VertexLayout, vfd::kMaxBindings> layouts;
@@ -450,17 +452,22 @@ Fetched vertex_fetch(const Commands& commands, const Draw& draw, const Pipeline&
     return result;
 }
 
+std::shared_ptr<const Pipeline> texture_variant(Device& device, const Pipeline& base, const Draw& draw);
+
 struct DrawScan {
+    std::shared_ptr<const Pipeline> variant;
     std::vector<Access> accesses;
     bool feedback = false;
     bool vertex_writes = false;
     bool shader_writes = false;
 };
 
-DrawScan inspect_draw(const Commands& commands, const RenderPass& pass, const Draw& draw)
+DrawScan inspect_draw(Device& device, const Commands& commands, const RenderPass& pass, const Draw& draw)
 {
-    const auto& pipeline = commands.pipeline(draw.pipeline);
+    const auto& base = commands.pipeline(draw.pipeline);
     DrawScan result;
+    result.variant = texture_variant(device, base, draw);
+    const auto& pipeline = result.variant ? *result.variant : base;
     for (const auto stage : {gfx::Program::RenderingVertex, gfx::Program::Fragment}) {
         const bool vertex = stage != gfx::Program::Fragment;
         const auto blob_size = pipeline.shaders->constant_blob(stage).size();
@@ -659,7 +666,7 @@ private:
 
 std::vector<uint32_t> lower_draws(Device& device, Commands& commands, Chunk& chunk,
                                   const RenderPass& pass, std::span<const Draw> draws,
-                                  bool sysmem, bool binning, bool writes)
+                                  std::span<const DrawScan> scans, bool sysmem, bool binning, bool writes)
 {
     if (draws.empty())
         return {};
@@ -668,7 +675,7 @@ std::vector<uint32_t> lower_draws(Device& device, Commands& commands, Chunk& chu
     DrawUploads uploads(device, chunk);
     for (size_t i = 0; i < draws.size(); ++i) {
         const auto& draw = draws[i];
-        const auto& pipeline = commands.pipeline(draw.pipeline);
+        const auto& pipeline = scans[i].variant ? *scans[i].variant : commands.pipeline(draw.pipeline);
         bool feedback = false, depth_feedback = false;
         std::vector<uint32_t> parameters;
         auto vertex = uploads.bind(pipeline, stage, commands, pass, draw, feedback, depth_feedback, parameters);
@@ -844,7 +851,7 @@ bool build_chunk(Device& device, Commands& commands, const RenderPass& pass, til
     info.tiles = *layout;
     const bool binning = mode == Mode::Gmem && layout->hw_binning && !draws.empty();
 
-    info.rendering = lower_draws(device, commands, chunk, pass, draws, mode == Mode::Sysmem, false, writes);
+    info.rendering = lower_draws(device, commands, chunk, pass, draws, scans, mode == Mode::Sysmem, false, writes);
     const auto render_ib = upload_words(device, chunk, info.rendering);
     std::vector<uint32_t> pass_words;
     if (mode == Mode::Sysmem) {
@@ -873,7 +880,7 @@ bool build_chunk(Device& device, Commands& commands, const RenderPass& pass, til
         tiler::Resources resources;
         resources.draw_ib = allocation_range(render_ib);
         if (binning) {
-            info.binning = lower_draws(device, commands, chunk, pass, draws, false, true, writes);
+            info.binning = lower_draws(device, commands, chunk, pass, draws, scans, false, true, writes);
             resources.binning_ib = allocation_range(upload_words(device, chunk, info.binning));
             const auto visibility = device.allocate(tiler::vsc_layout()->bytes);
             chunk.overflow = device.allocate(tiler::vsc_overflow_bytes);
@@ -1085,6 +1092,71 @@ private:
     std::vector<std::byte> bytes_;
 };
 
+template<class Compile>
+std::shared_ptr<const gfx::DirectGraphicsPipeline>
+cached_pipeline(Device& device, DirectShaderKey digest, bool native_only, Compile compile)
+{
+    std::lock_guard lock(device.cache_mutex);
+    auto found = device.pipelines.find(digest.bytes);
+    const auto timestamp = device.stats.hits + device.stats.compilations + 1;
+    if (found == device.pipelines.end()) {
+        RenderCacheScope cache(device.shader_cache, digest, native_only);
+        auto shaders = std::make_shared<gfx::DirectGraphicsPipeline>(compile());
+        cache.publish();
+        device.stats.translations += cache.translated;
+        if (device.pipelines.size() == 128) {
+            const auto oldest = std::ranges::min_element(device.pipelines, {},
+                [](const auto& entry) { return entry.second.used; });
+            device.pipelines.erase(oldest);
+        }
+        found = device.pipelines.emplace(digest.bytes, Device::CacheEntry{std::move(shaders), timestamp}).first;
+        if (cache.compiled)
+            ++device.stats.compilations;
+        else
+            ++device.stats.hits;
+    } else {
+        ++device.stats.hits;
+        found->second.used = timestamp;
+    }
+    return found->second.pipeline;
+}
+
+uint32_t texture_classes(const StageResources& stage, uint32_t mask)
+{
+    uint32_t result = 0;
+    for (size_t i = 0; mask; ++i, mask >>= 2) {
+        if (!(mask & 3) || !stage.textures[i])
+            continue;
+        const auto& resource = *stage.textures[i];
+        const auto* image = std::get_if<SampledTexture>(&resource);
+        const auto format = image ? image->layout.spec().format : std::get<SampledTexelBuffer>(resource).view.format;
+        const auto xr = format == tex::Format::bgr10_xr ? GFX_XR_BGR :
+                        format == tex::Format::bgra10_xr ? GFX_XR_BGRA : GFX_XR_NONE;
+        result |= uint32_t(xr) << (2 * i);
+    }
+    return result;
+}
+
+std::shared_ptr<const Pipeline> texture_variant(Device& device, const Pipeline& base, const Draw& draw)
+{
+    using Classes = gfx::DirectGraphicsPipeline::TextureClasses;
+    const auto mask = base.shaders->texture_mask();
+    const Classes classes{texture_classes(draw.vertex, mask[0]), texture_classes(draw.fragment, mask[1])};
+    if (classes == Classes{})
+        return {};
+
+    CacheKey key;
+    key.name("sampled-xr10");
+    key.bytes(std::as_bytes(std::span(base.key.bytes)));
+    key.word(classes[0]);
+    key.word(classes[1]);
+    auto variant = std::make_shared<Pipeline>(base);
+    variant->shaders = cached_pipeline(device, key.get(device.memory->gpu), true, [&] {
+        return base.shaders->specialize_textures(classes);
+    });
+    return variant;
+}
+
 } // namespace
 
 bool enabled() noexcept
@@ -1203,32 +1275,12 @@ RenderPipeline DirectRenderEngine::create_render_pipeline(const PipelineDescript
     key.word(descriptor.formats.samples);
     const auto digest = key.get(device_->memory->gpu);
 
-    std::lock_guard lock(device_->cache_mutex);
-    auto found = device_->pipelines.find(digest.bytes);
-    const auto timestamp = device_->stats.hits + device_->stats.compilations + 1;
-    if (found == device_->pipelines.end()) {
+    auto shaders = cached_pipeline(*device_, digest, false, [&] {
         const Specialization specialization(descriptor.vertex_constants, descriptor.fragment_constants);
-        RenderCacheScope cache(device_->shader_cache, digest);
-        auto shaders = std::make_shared<gfx::DirectGraphicsPipeline>(
-            gfx::DirectGraphicsPipeline::compile(descriptor.vertex, descriptor.fragment, descriptor.formats));
-        cache.publish();
-        device_->stats.translations += cache.translated;
-        if (device_->pipelines.size() == 128) {
-            const auto oldest = std::ranges::min_element(device_->pipelines, {},
-                [](const auto& entry) { return entry.second.used; });
-            device_->pipelines.erase(oldest);
-        }
-        found = device_->pipelines.emplace(digest.bytes, Device::CacheEntry{std::move(shaders), timestamp}).first;
-        if (cache.compiled)
-            ++device_->stats.compilations;
-        else
-            ++device_->stats.hits;
-    } else {
-        ++device_->stats.hits;
-        found->second.used = timestamp;
-    }
+        return gfx::DirectGraphicsPipeline::compile(descriptor.vertex, descriptor.fragment, descriptor.formats);
+    });
     return RenderPipeline(std::make_shared<Pipeline>(Pipeline{
-        found->second.pipeline, descriptor.formats, descriptor.attributes, descriptor.layouts, descriptor.blend,
+        std::move(shaders), digest, descriptor.formats, descriptor.attributes, descriptor.layouts, descriptor.blend,
     }));
 }
 
@@ -1268,7 +1320,7 @@ RenderCommands DirectRenderEngine::encode_pass(const RenderEncoder& encoder, boo
     std::vector<DrawScan> scans;
     scans.reserve(encoder.draws().size());
     for (const auto& draw : encoder.draws())
-        scans.push_back(inspect_draw(commands, pass, draw));
+        scans.push_back(inspect_draw(*device_, commands, pass, draw));
 
     const auto mode = select_mode(pass, native, scans);
     if (!allow_binning)

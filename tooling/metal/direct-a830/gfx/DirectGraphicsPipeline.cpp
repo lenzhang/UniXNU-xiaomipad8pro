@@ -33,6 +33,19 @@ constexpr uint32_t unused = 0xfc;
 constexpr unsigned heap_stride = sizeof(tex::TextureDescriptor);
 
 struct Stage {
+    // Only textured pipelines need to retain the linked SPIR-V pair.
+    std::vector<uint32_t> words;
+    std::vector<gfx_air_spec> specs;
+    std::string entry;
+    uint32_t force_sample_shading = 0;
+    gfx_air_stage compiler_input() const
+    {
+        return {.words = words.data(), .word_count = words.size(), .entry = entry.c_str(),
+                .resources = resources.data(), .resource_count = resources.size(),
+                .spec = specs.data(), .spec_count = specs.size(), .writes = writes,
+                .force_sample_shading = force_sample_shading};
+    }
+
     std::vector<gfx_air_resource> resources;
     std::vector<gfx_air_word> push, arguments;
     std::vector<uint8_t> blob;
@@ -498,7 +511,8 @@ tex::SamplerSpec immutable_sampler(const gfx_air_resource& resource)
 
 struct DirectGraphicsPipeline::Impl {
     std::unique_ptr<gfx_native, NativeDeleter> native;
-    Stage stages[2];
+    std::shared_ptr<const std::array<Stage, 2>> stages;
+    TextureClasses mask{};
     LinkedPass render, bin;
     uint32_t samples = 1;
     std::exception_ptr exception;
@@ -508,12 +522,14 @@ struct DirectGraphicsPipeline::Impl {
     {
         auto& self = *static_cast<Impl*>(ctx);
         try {
-            self.native.reset(gfx_compile_native(vs, fs, &self.compile_error));
+            const TextureClasses ordinary{};
+            self.native.reset(gfx_compile_native(vs, fs, ordinary.data(), &self.compile_error));
             if (!self.native)
                 return -1;
+            auto stages = std::make_shared<std::array<Stage, 2>>();
             const std::array source{vs, fs};
             for (unsigned i = 0; i < source.size(); ++i) {
-                auto& stage = self.stages[i];
+                auto& stage = (*stages)[i];
                 const auto& air = *source[i];
                 if (air.resource_count)
                     stage.resources.assign(air.resources, air.resources + air.resource_count);
@@ -527,12 +543,38 @@ struct DirectGraphicsPipeline::Impl {
                 stage.bindings = air.bindings;
                 stage.writes = air.writes;
                 stage.descriptors = air.heap_slots;
+                for (const auto& r : stage.resources)
+                    if ((r.kind == GFX_TEXTURE || r.kind == GFX_COMBINED) && r.texture < GFX_TEXTURE_SLOTS)
+                        self.mask[i] |= 3u << (2 * r.texture);
             }
+            if (self.mask != TextureClasses{}) {
+                for (unsigned i = 0; i < source.size(); ++i) {
+                    auto& stage = (*stages)[i];
+                    const auto& air = *source[i];
+                    stage.words.assign(air.words, air.words + air.word_count);
+                    stage.entry = air.entry;
+                    if (air.spec_count)
+                        stage.specs.assign(air.spec, air.spec + air.spec_count);
+                    stage.force_sample_shading = air.force_sample_shading;
+                }
+            }
+            self.stages = std::move(stages);
             return 0;
         } catch (...) {
             self.exception = std::current_exception();
             return -1;
         }
+    }
+
+    void link()
+    {
+        const auto& render_vs = variant(Program::RenderingVertex);
+        const auto& bin_vs = variant(Program::BinningVertex);
+        const auto& fragment_shader = variant(Program::Fragment);
+        for (const auto* shader : {&render_vs, &bin_vs, &fragment_shader})
+            validate_variant(*shader, *gfx_device(native.get()));
+        render = link_pass(render_vs, &fragment_shader);
+        bin = link_pass(bin_vs, nullptr);
     }
 
     const ir3_shader_variant& variant(Program p) const
@@ -574,13 +616,29 @@ DirectGraphicsPipeline DirectGraphicsPipeline::compile(ShaderSource vs, ShaderSo
     }
 
     impl->samples = options.samples;
-    const auto& render = impl->variant(Program::RenderingVertex);
-    const auto& bin = impl->variant(Program::BinningVertex);
-    const auto& fragment_shader = impl->variant(Program::Fragment);
-    for (const auto* shader : {&render, &bin, &fragment_shader})
-        validate_variant(*shader, *gfx_device(impl->native.get()));
-    impl->render = link_pass(render, &fragment_shader);
-    impl->bin = link_pass(bin, nullptr);
+    impl->link();
+    return DirectGraphicsPipeline(std::move(impl));
+}
+
+DirectGraphicsPipeline::TextureClasses DirectGraphicsPipeline::texture_mask() const
+{
+    return impl_->mask;
+}
+
+DirectGraphicsPipeline DirectGraphicsPipeline::specialize_textures(TextureClasses classes) const
+{
+    if (impl_->mask == TextureClasses{})
+        return *this;
+    auto impl = std::make_shared<Impl>();
+    impl->samples = impl_->samples;
+    impl->stages = impl_->stages;
+    impl->mask = impl_->mask;
+    const auto vs = (*impl->stages)[GFX_VERTEX].compiler_input();
+    const auto fs = (*impl->stages)[GFX_FRAGMENT].compiler_input();
+    impl->native.reset(gfx_compile_native(&vs, &fs, classes.data(), &impl->compile_error));
+    if (!impl->native)
+        throw std::runtime_error(impl->compile_error);
+    impl->link();
     return DirectGraphicsPipeline(std::move(impl));
 }
 
@@ -614,7 +672,7 @@ ProgramInfo DirectGraphicsPipeline::program(Program program) const
             const auto& input = v.inputs[i];
             if (!input.sysval && input.compmask && input.regid != unused) {
                 unsigned slot = input.slot - VERT_ATTRIB_GENERIC0;
-                unsigned index = impl_->stages[GFX_VERTEX].attributes.at(slot);
+                unsigned index = (*impl_->stages)[GFX_VERTEX].attributes.at(slot);
                 if (index >= 16)
                     throw std::runtime_error("ir3 vertex input has no Metal attribute");
                 result.attributes.push_back({uint8_t(index), uint8_t(slot), uint8_t(input.regid),
@@ -632,16 +690,16 @@ const Linkage& DirectGraphicsPipeline::linkage(Pass pass) const
 
 std::span<const uint8_t> DirectGraphicsPipeline::constant_blob(Program program) const
 {
-    return impl_->stages[program == Program::Fragment ? GFX_FRAGMENT : GFX_VERTEX].blob;
+    return (*impl_->stages)[program == Program::Fragment ? GFX_FRAGMENT : GFX_VERTEX].blob;
 }
 
-bool DirectGraphicsPipeline::can_bin() const { return !impl_->stages[GFX_VERTEX].writes; }
+bool DirectGraphicsPipeline::can_bin() const { return !(*impl_->stages)[GFX_VERTEX].writes; }
 
 StageUpload DirectGraphicsPipeline::prepare(Program program, const StageBindings& bindings) const
 {
     const auto index = program == Program::Fragment ? GFX_FRAGMENT : GFX_VERTEX;
     const auto& native = impl_->variant(program);
-    const Stage& stage = impl_->stages[index];
+    const Stage& stage = (*impl_->stages)[index];
     StageUpload upload;
     upload.buffer_mask = stage.bindings;
     upload.written_buffers = stage.writes;
@@ -746,7 +804,7 @@ std::vector<uint32_t> DirectGraphicsPipeline::emit(Pass pass, const ResidentStag
         collect(immutable, resident.data, 4 * align(gfx_data_words(impl_->native.get(), index), 4),
                 16, "data UBO");
         const unsigned descriptors = shader.bindless_tex || shader.bindless_samp ?
-                                     impl_->stages[index].descriptors : 0;
+                                     (*impl_->stages)[index].descriptors : 0;
         collect(immutable, resident.descriptors, heap_stride * descriptors, heap_stride, "descriptor heap");
         collect(scratch, resident.private_memory, private_total(shader, info), 32, "private memory");
     };

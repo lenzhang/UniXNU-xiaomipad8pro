@@ -124,6 +124,11 @@ public:
     static DirectGraphicsPipeline compile(ShaderSource vertex, ShaderSource fragment,
                                           const Options& options = {});
 
+    // Two class bits per Metal texture slot in vertex, fragment order.
+    using TextureClasses = std::array<uint32_t, 2>;
+    TextureClasses texture_mask() const;
+    DirectGraphicsPipeline specialize_textures(TextureClasses classes) const;
+
     ProgramInfo program(Program program) const;
     const Linkage& linkage(Pass pass) const;
     std::span<const uint8_t> constant_blob(Program program) const;

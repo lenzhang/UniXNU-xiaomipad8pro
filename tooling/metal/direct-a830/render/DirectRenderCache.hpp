@@ -11,7 +11,7 @@ DirectShaderCache::Options render_cache_options();
 // this compile, so standalone gfx callers continue to compile normally.
 class RenderCacheScope {
 public:
-    RenderCacheScope(DirectShaderCache& cache, DirectShaderKey key);
+    RenderCacheScope(DirectShaderCache& cache, DirectShaderKey key, bool native_only = false);
     ~RenderCacheScope();
     RenderCacheScope(const RenderCacheScope&) = delete;
     RenderCacheScope& operator=(const RenderCacheScope&) = delete;
@@ -20,6 +20,7 @@ public:
     DirectShaderKey key;
     void publish() noexcept;
 
+    const bool native_only;
     bool compiled = false, translated = false;
     std::vector<std::byte> air, compiled_native;
     std::span<const std::byte> native;

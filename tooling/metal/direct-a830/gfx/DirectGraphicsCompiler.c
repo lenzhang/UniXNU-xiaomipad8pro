@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "DirectGraphicsCompiler.h"
+#include "DirectGraphicsXRNir.h"
 
 #include "compiler/glsl_types.h"
 #include "compiler/spirv/nir_spirv.h"
@@ -29,6 +30,7 @@ struct lowering {
     const struct gfx_air_stage *air;
     struct ir3_driver_ubo *data;
     unsigned heap_set;
+    uint32_t xr;
     bool unsupported;
 };
 
@@ -185,6 +187,19 @@ lower_data(nir_builder *b, nir_intrinsic_instr *intr, void *state)
     return true;
 }
 
+// UNORM interpolation commutes with the XR affine map. Decode at the
+// texture instruction so user math, including conversion to half, sees XR.
+static void
+decode_xr(nir_builder *b, nir_tex_instr *tex, enum gfx_xr_class format)
+{
+    if (nir_tex_instr_is_query(tex) || nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
+        return;
+
+    b->cursor = nir_after_instr(&tex->instr);
+    nir_def *color = gfx_decode_xr(b, &tex->def, format, tex->op == nir_texop_tg4, tex->component);
+    nir_def_rewrite_uses_after(&tex->def, color);
+}
+
 static bool
 lower_texture(nir_builder *b, nir_instr *instr, void *state)
 {
@@ -193,6 +208,7 @@ lower_texture(nir_builder *b, nir_instr *instr, void *state)
     struct lowering *lower = state;
     nir_tex_instr *tex = nir_instr_as_tex(instr);
     bool found = false;
+    enum gfx_xr_class xr = GFX_XR_NONE;
     b->cursor = nir_before_instr(instr);
     for (unsigned i = 0; i < tex->num_srcs; ++i) {
         const nir_tex_src_type type = tex->src[i].src_type;
@@ -208,6 +224,8 @@ lower_texture(nir_builder *b, nir_instr *instr, void *state)
             lower->unsupported = true;
             continue;
         }
+        if (!sampler && resource->texture < GFX_TEXTURE_SLOTS)
+            xr = (enum gfx_xr_class)((lower->xr >> (2 * resource->texture)) & 3);
         unsigned slot = resource->heap_index + (sampler && resource->kind == GFX_COMBINED);
         nir_def *handle = nir_bindless_resource_ir3(b, 32, nir_imm_int(b, slot),
                                                     .desc_set = lower->heap_set);
@@ -217,6 +235,8 @@ lower_texture(nir_builder *b, nir_instr *instr, void *state)
     }
     if (!found)
         lower->unsupported = true;
+    if (xr != GFX_XR_NONE)
+        decode_xr(b, tex, xr);
     return found;
 }
 
@@ -247,7 +267,7 @@ valid_variables(const nir_shader *nir)
 
 static nir_shader *
 import_stage(struct gfx_native *native, enum gfx_stage stage,
-             const struct gfx_air_stage *air, const char **error)
+             const struct gfx_air_stage *air, uint32_t xr, const char **error)
 {
     struct nir_spirv_specialization *spec = NULL;
     if (air->spec_count) {
@@ -309,7 +329,7 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
     NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo,
              nir_address_format_vec2_index_32bit_offset);
     nir->info.num_ubos = 0;
-    struct lowering lower = { .air = air, .data = &native->stages[stage].data, .heap_set = stage };
+    struct lowering lower = { .air = air, .data = &native->stages[stage].data, .heap_set = stage, .xr = xr };
     NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_resource, nir_metadata_none, &lower);
     NIR_PASS(_, nir, nir_opt_copy_prop);
     NIR_PASS(_, nir, nir_opt_algebraic);
@@ -347,7 +367,8 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
 }
 
 struct gfx_native *
-gfx_compile_native(const struct gfx_air_stage *vs, const struct gfx_air_stage *fs, const char **error)
+gfx_compile_native(const struct gfx_air_stage *vs, const struct gfx_air_stage *fs,
+                   const uint32_t xr[2], const char **error)
 {
     struct gfx_native *native = calloc(1, sizeof(*native));
     if (!native) {
@@ -376,7 +397,7 @@ gfx_compile_native(const struct gfx_air_stage *vs, const struct gfx_air_stage *f
     for (unsigned i = 0; i < ARRAY_SIZE(native->stages); ++i) {
         struct gfx_native_stage *target = &native->stages[i];
         target->data.idx = -1;
-        nir_shader *nir = import_stage(native, i, air[i], error);
+        nir_shader *nir = import_stage(native, i, air[i], xr[i], error);
         if (!nir) {
             gfx_free_native(native);
             return NULL;
