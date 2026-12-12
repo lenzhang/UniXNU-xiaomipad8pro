@@ -33,6 +33,7 @@ struct Shader {
 struct Opcodes {
     unsigned isam = 0, ldib = 0, ldg = 0, stg = 0;
     unsigned fences = 0, barriers = 0, shared_loads = 0, mads = 0;
+    unsigned half_adds = 0, half_products = 0;
     unsigned outstanding = 0, peak_reads = 0, load_branches = 0;
     unsigned global_atom = 0, xor_reads = 0, back_edges = 0;
 };
@@ -70,6 +71,8 @@ Opcodes inspect(const piano_direct_shader& shader)
         op.barriers += has("bar.g");
         op.shared_loads += has("ldl.");
         op.mads += has("mad.f32");
+        op.half_adds += has("add.f hr");
+        op.half_products += has("mul.f hr") || has("mad.f16");
         op.ldib += has("ldib.");
         op.ldg += has("ldg.");
         op.stg += has("stg.");
@@ -176,6 +179,11 @@ void check_air(std::span<const uint8_t> air, const Fixture& fixture,
               << " isam.v=" << cached.isam << " ldib=" << cached.ldib
               << " ldg=" << cached.ldg << " stg=" << cached.stg << " atomic.g=" << cached.global_atom
               << " global_variant_ldg=" << global.ldg << '\n';
+    if (std::string_view(fixture.entry) == "gb_horizon_half") {
+        REQUIRE(shader.merged_regs && shader.full_regs && !shader.half_regs);
+        REQUIRE(cached.half_adds && cached.half_products);
+        return;
+    }
     REQUIRE((cached.stg || cached.global_atom) && (global.stg || global.global_atom));
     REQUIRE(!global.isam && !global.ldib);
     if (std::string_view(fixture.entry) == "matmul_tiled") {
@@ -410,6 +418,7 @@ int main(int argc, char** argv)
         check_air(vector_air, {"vector_triad", {64, 1, 1}, 3});
         check_air(load(argv[3]), {"matmul_tiled", {8, 8, 1}, 3});
         const auto gb = load(argv[4]);
+        check_air(gb, {"gb_horizon_half", {16, 2, 1}, 0});
         for (const auto& [name, mask] : std::initializer_list<std::pair<const char*, uint32_t>>{
                 {"background-blur", 0x11}, {"fluid-simulation", 1}, {"photo-filter", 5},
                 {"face-tracking", 0}, {"horizon-detection", 1}, {"super-resolution", 1},
