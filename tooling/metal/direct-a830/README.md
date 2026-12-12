@@ -53,6 +53,30 @@ results and conversions can use half registers even in an FP32 kernel.
 The compiler reports preamble instructions separately from the main
 program. Wait flags and estimated stalls are static scheduling data.
 
+The AIR profile advertises FP16 with independent rounding, signed zero,
+infinity, NaN and denormal controls. Only AIR half operations eligible
+for the translator's controlled path use this capability. The Apple
+reference test runs the same half texture kernel over all 65,536 input
+encodings. It checks non-NaN results bit for bit and NaNs by class.
+The SPIR-V and ISA tests separately check that the operations stay narrow.
+
+## Storage and tile optimizations
+
+Before Direct lowers storage, `air_reads.h` recognizes contiguous ordinary
+word reads behind one whole-vector byte bound. It requires the same buffer
+and the same masked index for every component. The normal Direct bounds
+check covers the combined access. A scalar ISAM read can reuse the AIR
+proof when its fallback is word zero in a view with a complete first
+word. Streaming loads keep their own checks.
+
+On compact linear tiles, `tile_liveness.h` follows inactive feedback
+through ALU operations and phis. It stops at a proven mask and rejects
+unmasked observations, including transfers to another lane. Loop-carried
+values lose any guard that can change on the backedge. After simplifying
+shared bounds the compiler reruns vectorization on adjacent shared loads.
+`ushort.h` keeps explicitly truncated shifts and sums in 16 bits and
+zero extends the result before use.
+
 ## Metal SIMD group matrix products
 
 For a row or column read that replaces up to three low lane bits with

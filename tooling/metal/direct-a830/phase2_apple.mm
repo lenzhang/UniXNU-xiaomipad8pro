@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -55,6 +56,48 @@ id<MTLAccelerationStructure> build_reference_structure(id<MTLDevice> device,
     [encoder buildAccelerationStructure:structure descriptor:descriptor scratchBuffer:scratch scratchBufferOffset:0];
     complete(command, encoder);
     return structure;
+}
+
+// One pixel per binary16 encoding, including subnormals, infinities and
+// signed zero. NaN payloads need not survive a texture round trip.
+void half_reference(id<MTLDevice> device, id<MTLLibrary> library, id<MTLCommandQueue> queue)
+{
+    constexpr unsigned side = 256;
+    using Pixel = std::array<_Float16, 4>;
+    std::vector<Pixel> pixels(side * side);
+    for (unsigned i = 0; i < pixels.size(); ++i) {
+        const auto x = std::bit_cast<_Float16>(static_cast<uint16_t>(i));
+        pixels[i] = {x, x, 0, 0};
+    }
+    const auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                          width:side height:side mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    const auto src = [device newTextureWithDescriptor:desc];
+    const auto dst = [device newTextureWithDescriptor:desc];
+    require(src && dst, "Metal reference RGBA16Float textures unavailable");
+    const auto region = MTLRegionMake2D(0, 0, side, side);
+    [src replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:side * sizeof(Pixel)];
+    const auto command = [queue commandBuffer];
+    const auto encoder = [command computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline(device, library, @"gb_horizon_half")];
+    [encoder setTexture:src atIndex:0];
+    [encoder setTexture:dst atIndex:1];
+    [encoder dispatchThreads:MTLSizeMake(side, side, 1) threadsPerThreadgroup:MTLSizeMake(16, 2, 1)];
+    complete(command, encoder);
+
+    [dst getBytes:pixels.data() bytesPerRow:side * sizeof(Pixel) fromRegion:region mipmapLevel:0];
+    for (unsigned i = 0; i < pixels.size(); ++i) {
+        const float x = std::bit_cast<_Float16>(static_cast<uint16_t>(i));
+        const Pixel expected{_Float16(x + 1.0f), _Float16(x * 2.0f), 0, 1};
+        for (unsigned j = 0; j < expected.size(); ++j) {
+            const auto actual = pixels[i][j];
+            require(std::isnan(float(expected[j])) ? std::isnan(float(actual)) :
+                    std::bit_cast<uint16_t>(actual) == std::bit_cast<uint16_t>(expected[j]),
+                    "Metal half texture arithmetic differs from the CPU reference");
+        }
+    }
+    std::cout << device.name.UTF8String << " matched all 65536 half inputs (NaNs by class)\n";
 }
 
 void rt_texture_reference(id<MTLDevice> device, id<MTLLibrary> library, id<MTLCommandQueue> queue)
@@ -340,6 +383,8 @@ int main(int argc, char** argv)
                 compute_reference(device, library, queue);
             else if (test == "grid")
                 grid_reference(device, library, queue);
+            else if (test == "half")
+                half_reference(device, library, queue);
             else if (test == "textures")
                 texture_reference(device, library, queue);
             else if (test == "rt-to-texture")

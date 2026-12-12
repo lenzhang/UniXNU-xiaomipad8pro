@@ -71,8 +71,11 @@ Opcodes inspect(const piano_direct_shader& shader)
         op.barriers += has("bar.g");
         op.shared_loads += has("ldl.");
         op.mads += has("mad.f32");
-        op.half_adds += has("add.f hr");
-        op.half_products += has("mul.f hr") || has("mad.f16");
+        // Cat2 can convert the result. Check for an actual half source.
+        const auto comma = line.find(',');
+        const bool half_source = comma != line.npos && line.find("hr", comma) != line.npos;
+        op.half_adds += has("add.f ") && half_source;
+        op.half_products += (has("mul.f ") && half_source) || has("mad.f16");
         op.ldib += has("ldib.");
         op.ldg += has("ldg.");
         op.stg += has("stg.");
