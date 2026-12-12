@@ -26,7 +26,7 @@ generated device-tree constants and the embedded gen80000 firmware, parses the `
 | S5 | `GMU-HFI` | B1-B8 (at most 3 cold boots), HFI M1-M9, host DDR floor, OOB_GPU, GX confirmation, GMU counters |
 | S6 | `CP` | optional LLCC slices, Gen8 hw_init, microcode bases, ring, `CP_SQE_CNTL`, `CP_ME_INIT` |
 | S7 | `ZAP` | PAS 13, `CP_SET_SECURE_MODE 0`, GMEM_PROTECT, pwrup list, HWCG, OOB_GPU cleared (design profile only) |
-| S8 | `FENCE` | interrupt 332 (design profile), fences, GMU AO timer, self-test (CP_MEM_WRITE, IRQ or polled fence, V4, V9a; V9b/V9c with `pagani-gpu-cohtest=1`) |
+| S8 | `FENCE` | interrupt 332 (design profile), fences, GMU AO timer, self-test (CP_MEM_WRITE, IRQ or polled fence, V4, V9a; V9b/V9c unless `pagani-gpu-cohtest=0`) |
 | S9 | `METAL` | DeviceInfo, `native_adreno_publish`, staged `AGXAccelerator` (`IOGPUFamily` loaded first) |
 | S10 | `DCVS` | power state machine, recovery and the DCVS service thread (`pagani-gpu-dcvs=0`: one fixed vote) |
 

@@ -6,7 +6,7 @@
  * retried (except the S5 cold boot: at most 3 attempts, a forced power-off between them, none after a host-resource request
  * or the GX check), nothing is published, and a failure after S3 puts the claimed streams back to FAULT; residual sGFSR/FSR
  * and CP pointer values decide nothing; the CX timer is seeded once, first in S4, and never by a recovery restart; S8 runs
- * V9b/V9c only with pagani-gpu-cohtest=1 and stops with reason 18 on their timeout; S9 never leaves half a service; S10 with
+ * V9b/V9c by default and stops with reason 18 on unrecovered timeout; S9 never leaves half a service; S10 with
  * pagani-gpu-dcvs=0 fixes pagani-gpu-perf; the power/recovery operations re-run the stage bodies. Plus the S0 board checks
  * and the boot-argument parser. The bring-up profile: the design-era cases above run pagani-gpu-profile=0; the annibale
  * profile (the boot default) gets its own full run, stops, failure matrix and power hooks: the profile set in S0 before the
@@ -1044,7 +1044,7 @@ IOReturn A830SelfTest::run(uint32_t gpu_intid,A830SelfTestReport *report,A830Sel
     report->coherence.v9b=report->coherence.v9c=env_.cohtest?A830CohPass:A830CohNotRun;
     report->coherence.limit=report->coherence.level=env_.cohtest?2:1;
     uint16_t step=0,reason=0;
-    if(IOReturn r=hit(env_.cohtest?"A830SelfTest::run(cohtest)":"A830SelfTest::run",&step,&reason)) {
+    if(IOReturn r=hit("A830SelfTest::run",&step,&reason)) {
         *failure={step,reason,0x302000,0,0x08750830};
         record(*report);a830_selftest_last=*report;   /* the real run() records whatever the outcome */
         return r;
@@ -1081,7 +1081,7 @@ IOReturn A830SelfTest::coherence(bool cohtest,A830CoherenceResult *result,A830Se
     result->v9b=result->v9c=cohtest?A830CohPass:A830CohNotRun;
     result->limit=result->level=cohtest?2:1;
     uint16_t step=0,reason=0;
-    if(IOReturn r=hit(cohtest?"A830SelfTest::coherence(cohtest)":"A830SelfTest::coherence",&step,&reason)) {
+    if(IOReturn r=hit("A830SelfTest::coherence",&step,&reason)) {
         *failure={step,reason,0x302000,0,0};
         return r;
     }
@@ -1620,11 +1620,11 @@ int main()
           called("votes-kgsl")==1 && !called("Sm8750LlccEnableGpu") && !called("Sm8750AossQmpSendAcdState"));
     CHECK(called("A830Gmu::coldBoot")==1 && !called("A830Gmu::forceOff") && called("A830Hfi::start")==1);
     CHECK(called("finish-with-pwrup")==1 && called("A830Gmu::oobClear")==1 && called("A830SelfTest::run")==1 &&
-          !called("A830SelfTest::run(cohtest)") && !lastEnv.cohtest && called("coherence-1")==1);
+          lastEnv.cohtest && called("coherence-2")==1);
     CHECK(publishedInfo.chip_id==0x44050001 && publishedInfo.gmem_bytes==0xc00000 && publishedInfo.gmem_base==0x4000000 &&
           publishedInfo.uche_trap_base==0x1fffffffff000ull && publishedInfo.va_start==0x20000000 &&
           publishedInfo.va_size==kDefaultVaSize && publishedInfo.highest_bank_bit==16 && publishedInfo.ubwc_swizzle==6 &&
-          publishedInfo.macrotile_mode==1 && publishedInfo.ubwc_version==5 && publishedInfo.flags==NativeAdrenoDeviceClientIova &&
+          publishedInfo.macrotile_mode==1 && publishedInfo.ubwc_version==5 && publishedInfo.flags==(NativeAdrenoDeviceClientIova|NativeAdrenoDeviceCachedCoherent) &&
           publishedOutputBits==36);
     CHECK(lastDcvs.governor && lastDcvs.minMhz==160 && lastDcvs.maxMhz==734 && lastDcvs.fixedLevel==2 && lastDcvs.initialLevel==2 &&
           lastDcvs.initialBus==2 && lastDcvs.hostBootKbps==18597656 && lastDcvs.hostFloorKbps==18597656 && powerStarted);
@@ -1900,9 +1900,9 @@ int main()
     CHECK(called("a830CxAhbTimeout")==1 && startLevel==1 && startBus==2 && powerLevel==1 && powerBus==2 &&
           lastDcvs.initialLevel==1 && lastDcvs.initialBus==2 && lastDcvs.maxMhz==734 && !lastDcvs.maxGiven);
     CHECK(called("A830Gmu::oobSet")==1 && !called("A830Gmu::oobClear") && !called("A830SelfTest::run") &&
-          !called("A830Irq::attach") && called("A830SelfTest::record")==1 && called("coherence-1")==1);
+          !called("A830Irq::attach") && called("A830SelfTest::record")==1 && called("coherence-2")==1);
     CHECK(a830_selftest_last.scratch==0x08750830 && a830_selftest_last.fence==1 && a830_selftest_last.cp_counter==7 &&
-          a830_selftest_last.coherence.limit==1 && adreno830_status.coh_limit==1 && !lastEnv.cohtest && lastEnv.recover);
+          a830_selftest_last.coherence.limit==2 && adreno830_status.coh_limit==2 && lastEnv.cohtest && lastEnv.recover);
     /* Without 332 the DCVS thread's fault poll retires completed jobs. */
     lastDcvsOps.pollFaults(lastDcvsOps.context);
     CHECK(called("native_adreno_retire_completed")==1);
@@ -2018,7 +2018,7 @@ int main()
         faults.clear();
     }
     b=board13t(A830ProfileAnnibale);b.knobs.cohtest=1;
-    faults["A830SelfTest::coherence(cohtest)"]={kIOReturnTimeout,A830S8StepV9c,A830ReasonHang,0};
+    faults["A830SelfTest::coherence"]={kIOReturnTimeout,A830S8StepV9c,A830ReasonHang,0};
     CHECK(run(&b)==kIOReturnTimeout && adreno830_status.stage==A830SFence && adreno830_status.step==A830S8StepV9c &&
           adreno830_status.reason==A830ReasonHang && !called("native_adreno_publish") && called("A830Smmu::releaseAll")==1);
     faults.clear();
@@ -2160,11 +2160,13 @@ int main()
     b=board13t();b.knobs.va=4;
     CHECK(run(&b)==kIOReturnSuccess && publishedInfo.va_start==0x20000000 && publishedInfo.va_size==0xE0000000ull &&
           publishedInputBits==32);
-    /* S8 with pagani-gpu-cohtest=1: V9b/V9c run; their timeout stops S8 with reason 18 and nothing is published. */
-    b=board13t();b.knobs.cohtest=1;
-    CHECK(run(&b)==kIOReturnSuccess && lastEnv.cohtest && called("A830SelfTest::run(cohtest)")==1 && called("coherence-2")==1 &&
-          publishedInfo.flags==(NativeAdrenoDeviceClientIova|NativeAdrenoDeviceCachedCoherent));
-    b=board13t();b.knobs.cohtest=1;faults["A830SelfTest::run(cohtest)"]={kIOReturnTimeout,A830S8StepV9c,A830ReasonHang,0};
+    /* An explicit opt-out restores the read-only profile. A failed recovery still stops S8. */
+    b=board13t();
+    std::map<std::string,uint32_t> optOut={{"pagani-gpu-cohtest",0}};
+    Adreno830ParseKnobs(&b,getter,&optOut);
+    CHECK((b.flags&(1u<<Adreno830KnobCohtest)) && run(&b)==kIOReturnSuccess && !lastEnv.cohtest &&
+          called("coherence-1")==1 && publishedInfo.flags==NativeAdrenoDeviceClientIova);
+    b=board13t();b.knobs.cohtest=1;faults["A830SelfTest::run"]={kIOReturnTimeout,A830S8StepV9c,A830ReasonHang,0};
     CHECK(run(&b)==kIOReturnTimeout && adreno830_status.stage==A830SFence && adreno830_status.step==A830S8StepV9c &&
           adreno830_status.reason==A830ReasonHang && !called("native_adreno_publish") && called("A830Smmu::releaseAll")==1);
     faults.clear();
@@ -2277,7 +2279,7 @@ int main()
     CHECK(b.flags==(~0u&~((1u<<Adreno830KnobCount)-1u)) && b.knobs.stop==Adreno830StopNever &&
           b.knobs.status==1 && b.knobs.rails==1 && b.knobs.ddr_boot==11 && b.knobs.ddr_floor==11 && b.knobs.actlr==0x303 &&
           b.knobs.dcvs==1 && b.knobs.dcvs_min_mhz==160 && b.knobs.dcvs_max_mhz==734 && b.knobs.perf==2 && b.knobs.va==kDefaultVa &&
-          b.knobs.async==0 && b.knobs.coherent==0 && b.knobs.qmp==0 && b.knobs.cohtest==0 && b.knobs.llcc==0 &&
+          b.knobs.async==0 && b.knobs.coherent==0 && b.knobs.qmp==0 && b.knobs.cohtest==1 && b.knobs.llcc==0 &&
           b.knobs.speedbin==0 && b.knobs.acd==0 && b.knobs.hfi==0 && b.knobs.diag==0 &&
           b.knobs.profile==A830ProfileAnnibale && b.knobs.hwsched==0 && b.knobs.trace==1);
     ++knobCases;

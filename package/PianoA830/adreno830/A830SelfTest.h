@@ -14,7 +14,7 @@
  *      interrupt count grows, the waiter is woken by it (not by the 16 ms safety slice), all within 100 ms;
  *   3. CP_ALWAYS_ON_COUNTER against the GMU AO counter (record only);
  *   4. V4 (coherent page-table walk) and V9a (CPU write -> GPU read through a WB+IS mapping), record only;
- *   5. with pagani-gpu-cohtest=1 only, at the end: V9b (GPU write -> CPU read) and V9c (a 2D-engine pass writes a WB+IS target,
+ *   5. unless pagani-gpu-cohtest=0, at the end: V9b (GPU write -> CPU read) and V9c (a 2D-engine pass writes a WB+IS target,
  *      then CACHE_CLEAN; the A740 hang), 100 ms each. A timeout caps the coherence level at 1 and stops S8 with reason 18,
  *      or, once the minimal recovery exists (recover hook, M10), recovers and continues with level <= 1.
  * The results go to the status block (S8 page aux words, coh_limit) and to the VM coherence policy (vm.policy):
@@ -125,11 +125,10 @@ class A830SelfTest final {
     IOReturn fenced(const uint32_t *words,size_t count,uint32_t *seq,A830WaitStats *stats,A830SelfTestFailure *failure,
                     uint16_t step);
     bool mapped(A830SelfTestPage *page,unsigned mode);
-    void drop(A830SelfTestPage *page,bool mapped_page);
-    uint8_t checkV4(A830CoherenceResult *result,A830SelfTestFailure *failure,bool *hung);
-    uint8_t checkV9a(A830CoherenceResult *result,A830SelfTestFailure *failure,bool *hung);
-    uint8_t checkV9b(A830CoherenceResult *result,A830SelfTestFailure *failure,bool *hung);
-    uint8_t checkV9c(A830CoherenceResult *result,A830SelfTestFailure *failure,bool *hung);
+    uint8_t checkV4(A830CoherenceResult *result,A830SelfTestFailure *failure,bool *hung,A830SelfTestPage &page);
+    uint8_t checkV9a(A830CoherenceResult *result,A830SelfTestFailure *failure,bool *hung,A830SelfTestPage &page);
+    uint8_t checkV9b(A830CoherenceResult *result,A830SelfTestFailure *failure,bool *hung,A830SelfTestPage &page);
+    uint8_t checkV9c(A830CoherenceResult *result,A830SelfTestFailure *failure,bool *hung,A830SelfTestPage &page);
 public:
     explicit A830SelfTest(const A830SelfTestEnv &env);
     /* Step 2: CP_MEM_WRITE value to iova (whose CPU view is cpu) with the IRQ fence; checks readback, interrupt count and the

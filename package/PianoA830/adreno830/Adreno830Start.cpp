@@ -2387,10 +2387,10 @@ IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
     d->time_io={nullptr,timeRead};
     if(!d->timer.attached() && (r=d->timer.attach(&d->time_io,NativeAdrenoTimeGmu))!=kIOReturnSuccess)
         return refuse(f,A830S8StepTimer,A830ReasonArgument,b->gmu.phys+NativeAdrenoTimer::gmuLowOffset(),uint64_t(r),0,r);
-    /* The minimal recovery (M10) exists from here on: a V9b/V9c timeout of a cohtest image recovers instead of stopping. */
+    /* The minimal recovery (M10) exists from here on: try to recover a V9b/V9c timeout before publishing. */
     bindPower(d);
-    /* 332 (the only hard interrupt dependency), CP_MEM_WRITE with an IRQ fence, the counters, V4 and V9a; V9b/V9c only with
-     * pagani-gpu-cohtest=1 (4.14.2). The annibale profile leaves 332 out and runs the same checks on polled fences
+    /* 332 (the only hard interrupt dependency), CP_MEM_WRITE with an IRQ fence, the counters, V4 and V9a; V9b/V9c unless
+     * pagani-gpu-cohtest=0 (4.14.2). The annibale profile leaves 332 out and runs the same checks on polled fences
      * (pagani-gpu-irq=1: 332 attached first, kept only when its fence interrupt works; selfTestPolled). */
     A830SelfTestEnv env={};
     env.irq=&d->irq;env.fence=&d->fence;env.ring=&d->ring;env.submit=ringSubmit;

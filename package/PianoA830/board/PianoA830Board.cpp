@@ -188,6 +188,9 @@ bool bootArgument(void *, const char *name, uint32_t *value)
     if (!strcmp(name, "piano-gpu-trace") && *value == 3) *value = 1;
     return true;
   }
+  // Accept the generic S8 switch as well. An explicit board argument wins.
+  if (!strcmp(name, "piano-gpu-cohtest"))
+    return PE_parse_boot_argn("pagani-gpu-cohtest", value, sizeof *value);
   if (!strcmp(name, "piano-gpu-trace")) {
     *value = pianolog::piano_log_verbose();
     return true;

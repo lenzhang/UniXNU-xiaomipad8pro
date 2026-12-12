@@ -67,7 +67,8 @@ if [ "${GFX_SLEEP:-240}" != 0 ]; then
 fi
 ORDER="fix ctl all coh bar"
 image() {   # TU: the seed's tu-debug; FILES: more --file arguments; A: the image's own arguments; WALL: the wallpaper; ILOG: the log
-  TU=sysmem FILES=() A= WALL=$WALLPAPER ILOG=$LOG
+  # Keep the historical control images at the V9a-only ceiling.
+  TU=sysmem FILES=() A="piano-gpu-cohtest=0" WALL=$WALLPAPER ILOG=$LOG
   case $1 in
     fix) ;;
     video) WALL=video ILOG=${LOG:+$LOG OR process == \"VTDecoderXPCService\" OR process BEGINSWITH \"WallpaperAerials\"} ;;
@@ -77,7 +78,7 @@ image() {   # TU: the seed's tu-debug; FILES: more --file arguments; A: the imag
     coh) A="piano-gpu-cohtest=1" ;;
     bar) printf 'all\n' > out/turnip-a830/render-barriers-all
          FILES=(--file out/turnip-a830/render-barriers-all:private/var/ngpu/debug/render-barriers)
-         A="piano-metal-barriers=all" ;;
+         A="$A piano-metal-barriers=all" ;;
     *) return 1 ;;
   esac
 }

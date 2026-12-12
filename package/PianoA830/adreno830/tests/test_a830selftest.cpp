@@ -3,7 +3,7 @@
 /* The S8 checks (ARCHITECTURE 3.4 S8, 4.14.2, 8.4; PLAN M6/M10) against a fake CP that executes the PM4 streams on its own
  * thread and raises the fence interrupt through the fake GIC, over a memory model with separate CPU-cache and DRAM copies of
  * each probe page (coherent reads snoop the cache, coherent writes update it, a non-coherent table walk faults). Covered: the
- * default sequence (CP_MEM_WRITE + IRQ fence, V4, V9a; V9b/V9c not run), the cohtest sequence, every failure reason of S8
+ * opt-out sequence (CP_MEM_WRITE + IRQ fence, V4, V9a; V9b/V9c not run), the cohtest sequence, every failure reason of S8
  * (19 wiring, 5 timeout, 6 readback, 18 hang), the M10 recovery of a V9b/V9c hang, the S8 page words and coh_limit, the VM
  * policy, the probe streams word by word, and the verdict row the record publishes before S9 clears aux
  * (the overlay's COH line, never the all-dash pre-record snapshot). */
@@ -246,6 +246,7 @@ IOReturn recover(void *c,uint16_t reason)
 {
     World *w=static_cast<World *>(c);
     CHECK(reason==A830ReasonHang);
+    CHECK(w->allocated==w->released+1 && w->unmaps==w->released);
     ++w->recoveries;
     w->hang_all=w->hang_coherent_blit=w->hang_coherent_write=false;
     w->fence.forceComplete(w->cp.seq);
@@ -470,7 +471,7 @@ void cohtestHang()
     EXPECT(test.run(A830_IRQ_GPU,&r,&f)==kIOReturnTimeout);
     EXPECT(f.step==A830S8StepV9c && f.reason==A830ReasonHang);
     EXPECT(r.coherence.v9b==A830CohPass && r.coherence.v9c==A830CohFail && r.coherence.timed_out && r.coherence.limit==1);
-    EXPECT(adreno830_status.coh_limit==1 && w->policies==0 && !r.recovered);
+    EXPECT(adreno830_status.coh_limit==1 && w->policies==0 && !r.recovered && w->allocated==w->released+1);
     expectVerdictRow(r,"COH V4 p V9a p V9b p V9c f");
     EXPECT(w->fence.watchdogStats().armed>=1 && a830HostCallsIdle(1000));   /* the watchdog was stopped: no late loss */
     finish(w);
@@ -480,7 +481,7 @@ void cohtestHang()
     m10->hang_coherent_blit=true;
     A830SelfTest test2(env(m10,true,true,true));
     EXPECT(test2.run(A830_IRQ_GPU,&r,&f)==kIOReturnSuccess);
-    EXPECT(r.recovered && m10->recoveries==1 && r.coherence.v9c==A830CohFail && r.coherence.limit==1 && m10->policy.level==1);
+    EXPECT(r.recovered && m10->recoveries==1 && r.coherence.v9c==A830CohFail && r.coherence.limit==1 && m10->policy.level==1 && m10->released==m10->allocated);
     expectVerdictRow(r,cohRow(r.coherence).c_str());
     finish(m10);
     /* a V9b hang ends the series: V9c is not run */
@@ -490,7 +491,7 @@ void cohtestHang()
     A830SelfTest test3(env(v9b,true,true,true));
     EXPECT(test3.run(A830_IRQ_GPU,&r,&f)==kIOReturnSuccess);
     EXPECT(r.recovered && r.coherence.v9b==A830CohFail && r.coherence.v9c==A830CohNotRun && r.coherence.limit==1);
-    EXPECT(v9b->cp.blits==0);
+    EXPECT(v9b->cp.blits==0 && v9b->policy.level==1 && v9b->released==v9b->allocated);
     expectVerdictRow(r,"COH V4 p V9a p V9b f V9c -");
     finish(v9b);
 }
@@ -581,7 +582,7 @@ int main()
     withoutVm();
     a830HostCallsIdle(2000);
     a830HostShutdown();
-    std::printf("PASS: A830SelfTest %u checks: S8 default (CP_MEM_WRITE + IRQ fence, V4, V9a) and cohtest (V9b, V9c) sequences, "
+    std::printf("PASS: A830SelfTest %u checks: S8 opt-out (CP_MEM_WRITE + IRQ fence, V4, V9a) and cohtest (V9b, V9c) sequences, "
                 "reasons 19/5/6/18, M10 recovery of a probe hang, S8 page and coh_limit, the record's published COH verdict row, "
                 "VM policy, probe streams\n",checks);
     return 0;
