@@ -22,9 +22,13 @@ tile_counter(nir_loop *loop, uint32_t *count)
    if (!nir_block_ends_in_break(nir_if_first_then_block(exit_if)))
       return NULL;
    nir_def *cond = exit_if->condition.ssa;
-   if (!nir_def_is_alu(cond) || nir_def_as_alu(cond)->op != nir_op_ieq)
+   if (!nir_def_is_alu(cond))
       return NULL;
    nir_alu_instr *cmp = nir_def_as_alu(cond);
+   /* A unit step reaches any positive representable limit exactly, so
+    * both next == count and next >= count stop at the same iteration. */
+   if (cmp->op != nir_op_ieq && cmp->op != nir_op_uge)
+      return NULL;
    nir_def *next = cmp->src[0].src.ssa;
    if (next->bit_size != 32 || next->num_components != 1 ||
        nir_src_num_components(cmp->src[1].src) != 1 || !nir_src_is_const(cmp->src[1].src))

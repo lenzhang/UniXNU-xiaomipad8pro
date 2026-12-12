@@ -112,7 +112,7 @@ check_bound(unsigned trips, unsigned height, bool dynamic, bool folds)
 }
 
 static void
-check_private(unsigned trips, unsigned mask, unsigned expected)
+check_private(unsigned trips, unsigned mask, nir_op comparison, unsigned expected)
 {
    nir_builder b = fixture();
    const struct glsl_type *row = glsl_array_type(glsl_vec2_type(), 16, 0);
@@ -127,7 +127,8 @@ check_private(unsigned trips, unsigned mask, unsigned expected)
    nir_def *value = nir_load_deref(&b, d);
    nir_store_shared(&b, value, zero, .align_mul = 8);
    nir_def *next = nir_iand_imm(&b, nir_iadd_imm(&b, &i->def, 1), mask);
-   nir_break_if(&b, nir_ieq_imm(&b, next, trips));
+   nir_def *exit = nir_build_alu2(&b, comparison, next, nir_imm_int(&b, trips));
+   nir_break_if(&b, exit);
    backedge(&b, loop, i, next);
    nir_pop_loop(&b, loop);
    CHECK(tighten_tile_bounds(b.shader) == (expected < 16));
@@ -184,10 +185,14 @@ int main(void)
    check_bound(1025, 8, false, false);
    check_bound(1024, 9, false, false);
    check_bound(1024, 8, true, false);
-   check_private(2, 65535, 2);
-   check_private(4, 65535, 4);
-   check_private(4, 3, 16);
-   check_private(4, 13, 16);
+   check_private(2, 65535, nir_op_ieq, 2);
+   check_private(4, 65535, nir_op_ieq, 4);
+   check_private(4, 3, nir_op_ieq, 16);
+   check_private(4, 13, nir_op_ieq, 16);
+   check_private(2, 65535, nir_op_uge, 2);
+   check_private(4, 3, nir_op_uge, 16);
+   check_private(0, 65535, nir_op_uge, 16);
+   check_private(2, 65535, nir_op_ult, 16);
    check_chain(512, true);
    check_chain(511, false);
    glsl_type_singleton_decref();
