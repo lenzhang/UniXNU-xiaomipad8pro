@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // macOS arm64: clang -arch arm64 -O3 -Wall -Wextra -Werror oryon_tlb_lat_probe.c -o tlb
 // Unprivileged, no affinity or policy changes. See README.md for interpretation.
-#include <dlfcn.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -187,6 +187,247 @@ static void sweep(void)
     }
 }
 
+static int64_t faults(void)
+{
+    task_events_info_data_t events;
+    mach_msg_type_number_t count = TASK_EVENTS_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&events, &count);
+    return kr == KERN_SUCCESS ? events.faults : -1;
+}
+
+static void touch(volatile unsigned char *buf, size_t bytes, const char *mode, unsigned pass)
+{
+    int64_t f0 = faults();
+    uint64_t start = now();
+    for (size_t i = 0; i < bytes; i += 4096) buf[i] = (unsigned char)(pass + 1);
+    double ns = elapsed(start);
+    int64_t f1 = faults();
+    int64_t delta = f0 >= 0 && f1 >= f0 ? f1 - f0 : -1;
+    check(ns > 0 && buf[bytes - 4096] == pass + 1, "touch");
+    row("touch", mode);
+    field("pass", pass);
+    field("bytes", bytes);
+    field("faults", delta);
+    field("ns_fault", delta > 0 ? ns / delta : -1);
+    field("ns_touch", ns / (bytes / 4096));
+    field("span_gbs", ns > 0 ? bytes / ns : 0);
+    end();
+}
+
+static void vm_tests(void)
+{
+    vm_address_t addr = 0;
+    size_t bytes = 2 * MIB;
+    kern_return_t kr = vm_allocate(mach_task_self(), &addr, bytes,
+                                   VM_FLAGS_ANYWHERE | VM_FLAGS_SUPERPAGE_SIZE_2MB);
+    row("vm", "superpage_2mb");
+    field("kr", kr);
+    field("invalid_argument", kr == KERN_INVALID_ARGUMENT);
+    field("success", kr == KERN_SUCCESS);
+    end();
+    if (!kr) {
+        touch((void *)addr, bytes, "superpage_request", 0);
+        check(!vm_deallocate(mach_task_self(), addr, bytes), "vm_deallocate");
+    }
+
+    bytes = 64 * MIB;
+    (void)faults();
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        uint64_t start = now();
+        void *p = mapping(bytes);
+        double map_ns = elapsed(start);
+        touch(p, bytes, "first", pass);
+        touch(p, bytes, "resident", pass);
+        start = now();
+        int advice = posix_madvise(p, bytes, POSIX_MADV_DONTNEED);
+        double advice_ns = elapsed(start);
+        touch(p, bytes, "after_dontneed", pass);
+        start = now();
+        int freed = madvise(p, bytes, MADV_FREE) ? errno : 0;
+        double free_ns = elapsed(start);
+        touch(p, bytes, "after_free", pass);
+        start = now();
+        int rc = munmap(p, bytes);
+        double unmap_ns = elapsed(start);
+        check(!rc, "munmap");
+        row("vm", "churn");
+        field("pass", pass);
+        field("map_ns", map_ns);
+        field("dontneed_rc", advice);
+        field("dontneed_ns", advice_ns);
+        field("free_errno", freed);
+        field("free_ns", free_ns);
+        field("unmap_ns", unmap_ns);
+        end();
+    }
+}
+
+// Opaque calls prevent clang from deleting repeated identical copies or zeroes.
+static void (*volatile zero_fn)(void *, size_t) = bzero;
+static void *(*volatile copy_fn)(void *, const void *, size_t) = memcpy;
+
+static bool matches(const unsigned char *p, size_t n, unsigned char value)
+{
+    for (size_t i = 0; i < n; ++i)
+        if (p[i] != value) return false;
+    return true;
+}
+
+static void library_tests(void)
+{
+    const size_t sizes[] = {4096, 256 * 1024, 4 * MIB, 64 * MIB};
+    for (unsigned i = 0; i < 4; ++i) {
+        size_t bytes = sizes[i], reps = 128 * MIB / bytes;
+        unsigned char *src = mapping(bytes), *dst = mapping(bytes);
+        memset(src, 0xa5, bytes);
+        check(matches(src, bytes, 0xa5), "memset source");
+        for (int copy = 0; copy <= 1; ++copy) {
+            memset(dst, 0x57, bytes);
+            uint64_t start = now();
+            for (size_t j = 0; j < reps; ++j) {
+                if (copy) copy_fn(dst, src, bytes);
+                else zero_fn(dst, bytes);
+            }
+            __asm__ volatile("dsb ish" ::: "memory");
+            double ns = elapsed(start);
+            bool ok = matches(dst, bytes, copy ? 0xa5 : 0);
+            check(ok && ns > 0, "library result");
+            row("library", copy ? "memcpy" : "bzero");
+            field("bytes", bytes);
+            field("reps", reps);
+            field("gbs", ns > 0 ? bytes * reps / ns : 0);
+            field("verified", ok);
+            end();
+        }
+        check(!munmap(src, bytes), "unmap src");
+        check(!munmap(dst, bytes), "unmap dst");
+    }
+}
+
+// Only armed while running single-threaded optional instructions.
+static sigjmp_buf resume;
+static void interrupted(int sig)
+{
+    siglongjmp(resume, sig);
+}
+
+static int guarded(void (*fn)(void))
+{
+    const int signals[] = {SIGILL, SIGBUS, SIGSEGV};
+    struct sigaction saved[3], action = {.sa_handler = interrupted};
+    sigemptyset(&action.sa_mask);
+    for (int i = 0; i < 3; ++i)
+        if (sigaction(signals[i], &action, &saved[i])) exit(1);
+    int sig = sigsetjmp(resume, 1);
+    if (!sig) fn();
+    for (int i = 0; i < 3; ++i)
+        if (sigaction(signals[i], &saved[i], NULL)) exit(1);
+    return sig;
+}
+
+static uint64_t dczid;
+static void read_zva(void)
+{
+    __asm__ volatile("mrs %0, dczid_el0" : "=r"(dczid));
+}
+
+static size_t zva_size(uint64_t id)
+{
+    return (id & 16) || (id & 15) > 9 ? 0 : (size_t)4 << (id & 15);
+}
+
+enum { OPS = 32768 };
+static _Alignas(4096) unsigned char scratch[8192];
+static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+
+static void counter(void)
+{
+    for (unsigned i = 0; i < OPS; ++i)
+        __asm__ volatile("mrs x9, cntvct_el0" ::: "x9", "memory");
+}
+static void zva(void)
+{
+    for (unsigned i = 0; i < OPS; ++i)
+        __asm__ volatile("dc zva, %0" :: "r"(scratch + 4096) : "memory");
+}
+static void event(void)
+{
+    for (unsigned i = 0; i < OPS; ++i)
+        __asm__ volatile("sevl\n wfe" ::: "memory");
+}
+static void hint(void)
+{
+    for (unsigned i = 0; i < OPS; ++i) __asm__ volatile("yield" ::: "memory");
+}
+static void sync_data(void)
+{
+    for (unsigned i = 0; i < OPS; ++i) __asm__ volatile("dsb ish" ::: "memory");
+}
+static void sync_insn(void)
+{
+    for (unsigned i = 0; i < OPS; ++i) __asm__ volatile("isb" ::: "memory");
+}
+static void mach_clock(void)
+{
+    for (unsigned i = 0; i < OPS; ++i) {
+        uint64_t t = mach_absolute_time();
+        __asm__ volatile("" :: "r"(t) : "memory");
+    }
+}
+static void uncontended(void)
+{
+    for (unsigned i = 0; i < OPS; ++i) {
+        os_unfair_lock_lock(&lock);
+        os_unfair_lock_unlock(&lock);
+    }
+}
+static void empty(void)
+{
+    for (unsigned i = 0; i < OPS; ++i) __asm__ volatile("" ::: "memory");
+}
+
+static void primitive(const char *name, void (*fn)(void))
+{
+    uint64_t start = now();
+    fn();
+    double ns = elapsed(start);
+    check(ns > 0, name);
+    row("primitive", name);
+    field("ns_op", ns / OPS);
+    end();
+}
+
+static void primitives(void)
+{
+    int id_sig = guarded(read_zva);
+    size_t size = id_sig ? 0 : zva_size(dczid);
+    memset(scratch, 0xa5, sizeof(scratch));
+    int zva_sig = size ? guarded(zva) : -1;
+    bool ok = !zva_sig && matches(scratch, 4096, 0xa5) &&
+              matches(scratch + 4096, size, 0) &&
+              matches(scratch + 4096 + size, 4096 - size, 0xa5);
+    if (!zva_sig) check(ok, "DC ZVA extent");
+    int timer_sig = guarded(counter), event_sig = guarded(event);
+    row("system", "access");
+    field("dczid_signal", id_sig);
+    field("dczid", id_sig ? -1.0 : (double)dczid);
+    field("zva_bytes", size);
+    field("zva_signal", zva_sig);
+    field("zva_verified", ok);
+    field("cntvct_signal", timer_sig);
+    field("event_signal", event_sig);
+    end();
+    primitive("loop", empty);
+    if (!timer_sig) primitive("cntvct_el0", counter);
+    primitive("mach_absolute_time", mach_clock);
+    if (!event_sig) primitive("sevl_wfe", event);
+    primitive("yield", hint);
+    if (ok) primitive("dc_zva", zva);
+    primitive("dsb_ish", sync_data);
+    primitive("isb", sync_insn);
+    primitive("unfair_lock_unlock", uncontended);
+}
+
 static void self_test(void)
 {
     const size_t strides[] = {64,128,4096};
@@ -235,7 +476,11 @@ int main(int argc, char **argv)
     page = (size_t)getpagesize();
     line = sysval("hw.cachelinesize");
     if (line < 64 || line > 4096 || (line & (line - 1))) line = 64;
+    extern uint64_t _get_cpu_capabilities(void);
+    uint64_t caps = _get_cpu_capabilities();
     row("system", "arm64");
+    field("caps_lo", (uint32_t)caps);
+    field("caps_hi", caps >> 32);
     field("page_bytes", page);
     field("line_bytes", line);
     field("family", sysval("hw.cpufamily"));
@@ -244,7 +489,12 @@ int main(int argc, char **argv)
     field("ns_tick", ns_per_tick);
     end();
     if (test) self_test();
-    else sweep();
+    else {
+        primitives();
+        vm_tests();
+        library_tests();
+        sweep();
+    }
     if (json) puts("]");
     return failures || fflush(stdout) || ferror(stdout) ? 1 : 0;
 }
