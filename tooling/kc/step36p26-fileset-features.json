@@ -86,6 +86,17 @@
     "function": "_piano_fault_run",
     "branches": ["_piano_preflight_run", "_piano_grab_run", "_piano_enter_run", "_piano_free_rollback_run"]
   },
+  "K-0160 free occupancy and direct unmap statistics": {
+    "entry": "com.apple.kernel",
+    "section": ["__TEXT_EXEC", "__cstring"],
+    "strings": ["unmap_fast", "global free underflow in block", "duplicate global free in block"]
+  },
+  "K-0160 range removal dispatches complete and partial hints": {
+    "entry": "com.apple.kernel",
+    "section": ["__TEXT_EXEC", "__text"],
+    "function": "_pmap_remove_range_options",
+    "branches": ["_piano_unmap_run", "_piano_split"]
+  },
   "PianoThermal schedutil switch and telemetry": {
     "entry": "com.unixnu.driver.PianoThermal",
     "section": ["__TEXT", "__cstring"],

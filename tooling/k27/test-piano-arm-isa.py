@@ -79,6 +79,24 @@ static unsigned checks;
 #define CHECK(condition) do { ++checks; assert(condition); } while (0)
 
 #if defined(ARM64_BOARD_CONFIG_BCM2837)
+static void speculation_restriction(void)
+{
+    // The Oryon register has APA=5, API=0, GPA=1 and GPI=0.
+    // EnRCTX is per CPU and must be read back before advertising.
+    for (unsigned level = 0; level <= 2; ++level) {
+        *reg("ID_AA64ISAR1_EL1") = 0x10101101211052ULL |
+            ((uint64_t)level << ID_AA64ISAR1_EL1_SPECRES_OFFSET);
+        for (unsigned enabled = 0; enabled <= 1; ++enabled) {
+            *reg("SCTLR_EL1") = enabled ? SCTLR_EnRCTX : 0;
+            const uint64_t caps = capabilities();
+            CHECK(!!(caps & kHasFeatSPECRES) == (level && enabled));
+            CHECK(gARM_FEAT_SPECRES == (level && enabled));
+            CHECK(!(caps & (kHasFeatPAuth | kHasArmv8GPI)));
+        }
+    }
+    *reg("ID_AA64ISAR1_EL1") = *reg("SCTLR_EL1") = 0;
+}
+
 static void crypto_aliases(void)
 {
     *reg("CPACR_EL1") = CPACR_FPEN_ENABLE;
@@ -222,6 +240,7 @@ int main(int argc, char **argv)
     if (argc == 19) return compare_banks(argv + 1);
     if (argc != 1) return 2;
 #if defined(ARM64_BOARD_CONFIG_BCM2837)
+    speculation_restriction();
     crypto_aliases();
     feature_matrix();
 #else
