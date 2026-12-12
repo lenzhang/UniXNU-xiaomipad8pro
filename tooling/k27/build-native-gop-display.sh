@@ -81,4 +81,4 @@ else
   echo "NativeGopDisplay: IOSurface layout accessors unavailable; rejecting unverified layouts for direct scanout" >&2
 fi
 python3 "$D/tooling/k27/build-native-kext.py" NativeGopDisplay "$P/NativeGopDisplay.cpp" "$P/NativeGOPPresenter.cpp" \
-  -I "$CACHE" -D "PIANO_GOP_IOSURFACE_LAYOUT=$IOSURFACE_LAYOUT" -D "NATIVE_GOP_IOMFB_ABI=$(cat "$CACHE/abi")" --obj "${K27_OBJ:-k27-native-obj}"
+  -I "$CACHE" -D "PIANO_GOP_IOSURFACE_LAYOUT=$IOSURFACE_LAYOUT" -D "NATIVE_GOP_IOMFB_ABI=$(cat "$CACHE/abi")" --extra-flag=-Wframe-larger-than=384 --obj "${K27_OBJ:-k27-native-obj}"

@@ -61,11 +61,11 @@ struct Schedule {
     }
 };
 
-inline Schedule schedule(const gopcompose::Plan &plan, unsigned workers)
+inline void scheduleInto(Schedule &result, const gopcompose::Plan &plan, unsigned workers)
 {
     if (workers < 1 || workers > kMaxWorkers)
         workers = 4;
-    Schedule result;
+    result.count = 0;
     for (unsigned i = 0; i < plan.count; ++i) {
         const auto &rect = plan.rect[i];
         if (rect.empty())
@@ -78,6 +78,12 @@ inline Schedule schedule(const gopcompose::Plan &plan, unsigned workers)
         }
     }
     result.workers = result.count < workers ? result.count : workers;
+}
+
+inline Schedule schedule(const gopcompose::Plan &plan, unsigned workers)
+{
+    Schedule result;
+    scheduleInto(result, plan, workers);
     return result;
 }
 

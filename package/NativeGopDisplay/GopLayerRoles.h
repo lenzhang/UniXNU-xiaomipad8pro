@@ -171,7 +171,7 @@ struct LayerRoles {
   // `retained`: the pipeline's current surfaces; role 2 also retains a low-slot desktop that is pending behind the active one.
   // `ready`: the family's per-slot ready bits. Unchanged slots keep their state; a newly ready bit also applies to a pending slot.
   // Returns the swap in role form for Pipeline::swapJob.
-  SwapLayers resolve(const SwapLayers &in, const SlotKind kinds[kLayers], const LayerState *retained = nullptr, uint32_t ready = 0)
+  void resolveInto(SwapLayers &out, const SwapLayers &in, const SlotKind kinds[kLayers], const LayerState *retained, uint32_t ready)
   {
     const unsigned previousCursor = cursorSlot();
     for (unsigned i = 0; i < kLayers; ++i) {
@@ -179,7 +179,7 @@ struct LayerRoles {
         kind[i] = in.surface[i] ? kinds[i] : SlotKind::none;
       if ((ready >> i & 1) && role(i) != SlotKind::none) kind[i] = SlotKind(uint8_t(kind[i]) | kReady);
     }
-    SwapLayers out;
+    out = {};
     out.x1 = in.x1;
     out.y1 = in.y1;
     unsigned pick = kNoSlot;
@@ -233,6 +233,12 @@ struct LayerRoles {
           out.mask |= 4;
           out.surface[2] = role(i) == SlotKind::base ? in.surface[i] : nullptr;
         }
+  }
+
+  SwapLayers resolve(const SwapLayers &in, const SlotKind kinds[kLayers], const LayerState *retained = nullptr, uint32_t ready = 0)
+  {
+    SwapLayers out;
+    resolveInto(out, in, kinds, retained, ready);
     return out;
   }
 };

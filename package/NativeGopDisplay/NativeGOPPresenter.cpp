@@ -13,6 +13,7 @@
 #endif
 
 #include "NativeGOPPresenter.h"
+#include "../include/PianoTemporary.h"
 
 SYSCTL_DECL(_machdep);
 
@@ -54,12 +55,28 @@ void releaseMapping(Kept entry)
     OSSafeReleaseNULL(entry.frame.surface);
 }
 
-void dropClient(Kept (&old)[6])
+// Only the references cross the lock boundary on disconnect. Entries
+// enter the cache only after both prepare and mapping succeeded.
+struct Detached {
+    IOMemoryMap *map;
+    IOMemoryDescriptor *memory;
+    OSObject *surface;
+
+    void release() {
+        OSSafeReleaseNULL(map);
+        if (memory)
+            memory->complete(kIODirectionOut);
+        OSSafeReleaseNULL(memory);
+        OSSafeReleaseNULL(surface);
+    }
+};
+
+void dropClient(Detached (&old)[6])
 {
     ++session;
     waiting = false;
     for (unsigned i = 0; i < 6; ++i) {
-        old[i] = kept[i];
+        old[i] = {kept[i].map, kept[i].frame.memory, kept[i].frame.surface};
         kept[i] = {};
     }
     IOLockWakeup(presenterLock, &handoff, false);
@@ -82,7 +99,9 @@ void expire(uint64_t now)
 
 int readStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-    Stats snapshot;
+    PianoTemporary<Stats> snapshotStorage;
+    if(!snapshotStorage)return ENOMEM;
+    auto &snapshot=snapshotStorage.get();
     IOLockLock(presenterLock);
     snapshot = stats;
     IOLockUnlock(presenterLock);
@@ -92,7 +111,9 @@ int readStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     const auto count = [&](Result r) { return snapshot.fallbacks[unsigned(r)]; };
     const auto mean = snapshot.completions ? snapshot.totalNs / snapshot.completions : 0;
     const auto median = snapshot.p50();
-    char buf[512];
+    PianoTemporary<char[512]> bufStorage;
+    if(!bufStorage)return ENOMEM;
+    auto &buf=bufStorage.get();
     const int length = snprintf(buf, sizeof(buf),
         "offered=%llu gpu_frames=%llu cpu_fallbacks=%llu no_client=%llu incompatible=%llu "
         "map_error=%llu client_error=%llu cpu_timeout=%llu disconnected=%llu quarantined=%llu "
@@ -145,7 +166,7 @@ void deliver(Kept &entry, uint64_t sequence, NGPSwap &reply)
              frame.width, frame.height, frame.format, entry.id};
 }
 
-IOReturn waitSwap(task_t task, uint64_t timeoutMs, NGPSwap &reply)
+__attribute__((noinline)) IOReturn waitSwap(task_t task, uint64_t timeoutMs, NGPSwap &reply)
 {
     uint64_t deadline;
     clock_interval_to_deadline(timeoutMs > kMaxWaitMs ? kMaxWaitMs : uint32_t(timeoutMs), kMillisecondScale, &deadline);
@@ -284,7 +305,7 @@ void deactivate(IOMemoryMap *scanout)
 {
     if (!presenterLock || !scanout)
         return;
-    Kept old[6];
+    Detached old[6];
     IOLockLock(presenterLock);
     if (target != scanout) {
         IOLockUnlock(presenterLock);
@@ -300,7 +321,7 @@ void deactivate(IOMemoryMap *scanout)
     dropClient(old);
     IOLockUnlock(presenterLock);
     for (auto &entry : old)
-        releaseMapping(entry);
+        entry.release();
     if (task)
         task_deallocate(task);
     OSSafeReleaseNULL(event);
@@ -414,7 +435,7 @@ extern "C" __attribute__((visibility("default"))) void native_gop_handoff_closed
     using namespace gopgpu;
     if (!presenterLock || !task)
         return;
-    Kept old[6];
+    Detached old[6];
     IOLockLock(presenterLock);
     if (client != task) {
         IOLockUnlock(presenterLock);
@@ -428,7 +449,7 @@ extern "C" __attribute__((visibility("default"))) void native_gop_handoff_closed
     dropClient(old);
     IOLockUnlock(presenterLock);
     for (auto &entry : old)
-        releaseMapping(entry);
+        entry.release();
     task_deallocate(task);
 }
 

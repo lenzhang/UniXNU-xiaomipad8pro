@@ -111,6 +111,13 @@ struct DpuModel {   // PianoDpu's DMA4 answer: a flush per shown request, a move
 };
 
 struct NativeGopDisplay {
+  struct SwapState {
+    PianoDpuCursorRequest planeCursor{}, directCursor{};
+    gopdirect::Layer layer{};
+    PianoDpuDirectRequest direct{};
+    gopcompose::Job shadow{};
+  } scratch;
+  SwapState *fSwapTimeline = &scratch;
   using Job = gopcompose::Job;
   struct Mapped { IOMemoryDescriptor *memory; bool cached; };
   unsigned fCursorMode = 1;

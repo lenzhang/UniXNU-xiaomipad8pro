@@ -124,7 +124,7 @@ struct MatrixDecode {
   uint64_t words[9] = {};   // S31.32, 1.0 = 1 << 32, for PianoDpuColorMatrix
   unsigned offsets = 0;     // non-zero words of the fourth column (no PCC equivalent; logged, ignored)
 };
-inline MatrixDecode decodeMatrix(const unsigned char *payload, unsigned len)
+inline __attribute__((noinline)) MatrixDecode decodeMatrix(const unsigned char *payload, unsigned len)
 {
   MatrixDecode d;
   if (len != kMatrixPayloadLen) {
@@ -176,14 +176,16 @@ inline CurveDecode decodeCurve(const unsigned char *payload, unsigned len)
     d.why = "the first word is not one of the TRC sub-types 8 9 b c d e f";
     return d;
   }
-  int64_t v[kCurveSamples];
+  // Use the last channel as sample scratch until channel zero is complete.
+  static_assert(kCurveSamples <= kGammaChannelWords);
+  uint32_t *v = d.gamma + 2 * kGammaChannelWords;
   for (unsigned k = 0; k < kCurveSamples; ++k) {
     const Fixed16 f = decodeFixed16(le32(payload + 4 + 4 * k));
     if (!f.ok) {
       d.why = "a sample is outside +-4.0";
       return d;
     }
-    v[k] = f.value < 0 ? (++d.clamped, 0) : f.value;
+    v[k] = f.value < 0 ? (++d.clamped, 0u) : uint32_t(f.value);
   }
   if (!v[kCurveSamples - 1]) {
     d.why = "the ramp ends at 0";
@@ -196,16 +198,18 @@ inline CurveDecode decodeCurve(const unsigned char *payload, unsigned len)
     }
   // The 256 entries of each channel by linear interpolation between the samples; the header word 0 (fitGamma reads only
   // the entries), and the same ramp in all three channels: one TRC ramp came in, the fit's scaled-copy rule decides.
-  for (unsigned c = 0; c < 3; ++c) {
-    d.gamma[c * kGammaChannelWords] = 0;
+  {
+    d.gamma[0] = 0;
     for (unsigned i = 0; i < kGammaEntries; ++i) {
       const uint32_t step = i * (kCurveSamples - 1);
       const unsigned pos = step / (kGammaEntries - 1), rem = step % (kGammaEntries - 1);
-      d.gamma[c * kGammaChannelWords + 1 + i] =
+      d.gamma[1 + i] =
           pos + 1 >= kCurveSamples ? uint32_t(v[pos])
                                    : uint32_t(v[pos] + (v[pos + 1] - v[pos]) * rem / (kGammaEntries - 1));
     }
   }
+  for (unsigned i = 0; i < kGammaChannelWords; ++i)
+    d.gamma[2 * kGammaChannelWords + i] = d.gamma[kGammaChannelWords + i] = d.gamma[i];
   d.ok = true;
   d.why = "ok";
   return d;

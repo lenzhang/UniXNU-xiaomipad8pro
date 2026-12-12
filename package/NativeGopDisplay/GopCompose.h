@@ -350,11 +350,11 @@ inline uint32_t auditRandom(uint32_t &state)
   return state >> 8;
 }
 inline bool inside(const Rect &r, int32_t x, int32_t y) {return !r.empty() && x >= r.x && x < r.right() && y >= r.y && y < r.bottom();}
-inline AuditPoints auditPoints(uint32_t &state, uint32_t panelWidth, uint32_t panelHeight, const Rect *exclude, unsigned excludeCount,
+inline void auditPointsInto(AuditPoints &p, uint32_t &state, uint32_t panelWidth, uint32_t panelHeight, const Rect *exclude, unsigned excludeCount,
                                unsigned want = kAuditPoints)
 {
-  AuditPoints p;
-  if (!panelWidth || !panelHeight) return p;
+  p.count = 0;
+  if (!panelWidth || !panelHeight) return;
   if (want > kAuditPoints) want = kAuditPoints;
   for (unsigned tries = 0; tries < 4 * want && p.count < want; tries++) {
     const int32_t x = int32_t(auditRandom(state) % panelWidth), y = int32_t(auditRandom(state) % panelHeight);
@@ -365,6 +365,13 @@ inline AuditPoints auditPoints(uint32_t &state, uint32_t panelWidth, uint32_t pa
     p.y[p.count] = y;
     p.count++;
   }
+}
+
+inline AuditPoints auditPoints(uint32_t &state, uint32_t panelWidth, uint32_t panelHeight, const Rect *exclude, unsigned excludeCount,
+                               unsigned want = kAuditPoints)
+{
+  AuditPoints p;
+  auditPointsInto(p, state, panelWidth, panelHeight, exclude, excludeCount, want);
   return p;
 }
 
@@ -529,17 +536,23 @@ struct Admission {
 // A swap's job into the slot and its completion rule in one step under the caller's lock, so the copy thread cannot take a waiting
 // job (that may read a surface this swap releases) between the check and the offer: the offer merges it into this swap's job, whose
 // snapshot holds only the surfaces on screen after the swap.
-inline Admission admitSwap(Slot &slot, const Busy &busy, const Job &job, const LayerChange &change, uint32_t defer)
+inline void admitSwapInto(Admission &a, Slot &slot, const Busy &busy, const Job &job, const LayerChange &change, uint32_t defer)
 {
-  Admission a;
+  a = {};
   if (job.kind != Job::kNone) {
     a.hadJob = true;
     a.offer = offer(slot, job, &a.displaced);
   }
-  if (defer == kDeferNever) return a;
+  if (defer == kDeferNever) return;
   if (defer == kDeferAlways && a.hadJob) a.waitSerial = job.serial;
   if (readsReleased(busy, change) && busy.serial > a.waitSerial) a.waitSerial = busy.serial;
   a.abortBusy = busy.refresh && a.waitSerial && a.waitSerial >= busy.serial;
+}
+
+inline Admission admitSwap(Slot &slot, const Busy &busy, const Job &job, const LayerChange &change, uint32_t defer)
+{
+  Admission a;
+  admitSwapInto(a, slot, busy, job, change, defer);
   return a;
 }
 // The copy thread takes the waiting job (under the lock) and is busy with it until finishJob.
