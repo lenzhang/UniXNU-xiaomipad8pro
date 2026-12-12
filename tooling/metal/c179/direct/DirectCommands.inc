@@ -329,11 +329,11 @@ static size_t directChunkLimit(const native::Engine::Batch& batch)
     static const size_t limit = []() -> size_t {
         const char* value = std::getenv("PIANO_DIRECT_MAX_ENCODER_DISPATCHES");
         if (!value)
-            return std::getenv("PIANO_DIRECT_MAX_DISPATCHES") ? directMaxDispatches() : 320;
+            return std::getenv("PIANO_DIRECT_MAX_DISPATCHES") ? directMaxDispatches() : native::encoder_dispatch_limit;
         unsigned parsed = 0;
         const char* end = value + std::strlen(value);
         const auto result = std::from_chars(value, end, parsed);
-        return result.ec == std::errc{} && result.ptr == end && parsed && parsed <= 320 ?
+        return result.ec == std::errc{} && result.ptr == end && parsed && parsed <= native::encoder_dispatch_limit ?
             parsed : directMaxDispatches();
     }();
     return limit;
@@ -357,7 +357,7 @@ static size_t directChunkEnd(const native::Engine::Batch& batch, size_t first)
                         boxes *= 2;
             }
             regions += boxes;
-            if (regions > 320)
+            if (regions > native::encoder_dispatch_limit)
                 return std::max(i, first + directMaxDispatches());
         }
     }
@@ -411,7 +411,7 @@ struct DirectComputeWindow {
                     drain();
                 }
             }
-            const size_t end = directChunkEnd(batch, first);
+            size_t end = directChunkEnd(batch, first);
             // Blits on a split belong before the following dispatch.
             size_t endBlit = firstBlit;
             while (endBlit < copies.size() &&
@@ -419,8 +419,17 @@ struct DirectComputeWindow {
                 ++endBlit;
             try {
                 previous = tail;
-                tail = engine.submit(work.subspan(first, end - first),
-                    copies.subspan(firstBlit, endBlit - firstBlit), first);
+                try {
+                    tail = engine.submit(work.subspan(first, end - first),
+                        copies.subspan(firstBlit, endBlit - firstBlit), first);
+                } catch (const native::ComputeIBTooLarge&) {
+                    // The extra window has no blits. Fall back to the old
+                    // chunk only on a known pre-submit capacity failure.
+                    if (!copies.empty() || end - first <= directMaxDispatches())
+                        throw;
+                    end = first + directMaxDispatches();
+                    tail = engine.submit(work.subspan(first, end - first), {}, first);
+                }
             } catch (...) {
                 // A later chunk can fail validation before its doorbell.
                 // Retire accepted work even on that path.

@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -20,6 +21,12 @@ struct piano_direct_air_abi;
 namespace piano::a830 {
 
 inline constexpr unsigned queue_depth = 4;
+inline constexpr size_t encoder_dispatch_limit = 320;
+
+// Raised only during packet construction, before publication or submit.
+struct ComputeIBTooLarge : std::length_error {
+    using std::length_error::length_error;
+};
 inline constexpr unsigned buffer_slots = 31;
 inline constexpr unsigned texture_slots = 128;
 inline constexpr unsigned sampler_slots = 16;
