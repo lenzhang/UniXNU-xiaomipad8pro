@@ -411,6 +411,45 @@ void test_key_sensitivity(const std::filesystem::path&)
     changed.local_size = {64, 1, 1};
     distinct(changed);
 
+    changed = base;
+    changed.allowed_isam &= ~1u;
+    distinct(changed);
+    for (const auto caps : {piano_direct_compute_caps{32768, 0, 0}, {0, 64, 0}, {0, 0, 8}}) {
+        changed = base;
+        changed.caps = caps;
+        distinct(changed);
+    }
+    uint8_t data[] = {1, 2, 3, 4};
+    piano_direct_function_constant constant{7, 33, data, sizeof(data), "flag", 4};
+    changed = base;
+    changed.constants = {&constant, 1};
+    distinct(changed);
+    constant.index++;
+    distinct(changed);
+    constant.metal_data_type++;
+    distinct(changed);
+    constant.name_length--;
+    distinct(changed);
+    data[2]++;
+    distinct(changed);
+    piano_direct_linked_function link{data, sizeof(data), "fn", nullptr, nullptr, 0, 1};
+    changed = base;
+    changed.links = {&link, 1};
+    distinct(changed);
+    link.specialized_name = "instance";
+    distinct(changed);
+    link.visibility++;
+    distinct(changed);
+    link.entry = "fn2";
+    distinct(changed);
+    data[0]++;
+    distinct(changed);
+    link.constants = &constant;
+    link.constant_count = 1;
+    distinct(changed);
+    constant.name = "xyz";
+    distinct(changed);
+
     // The specialization constants: value, ID, and each of the three newer members.
     const piano_direct_spec fixed_a[] = {{3, 64, PIANO_DIRECT_SPEC_FIXED, 0, 0}};
     const piano_direct_spec fixed_b[] = {{7, 1, PIANO_DIRECT_SPEC_FIXED, 0, 0}};
@@ -1176,6 +1215,13 @@ void test_user_options(const std::filesystem::path& root)
     std::filesystem::create_directory_symlink(directory, alias);
     CHECK(!setenv("PIANO_DIRECT_RENDER_CACHE_DIR", (alias / "").c_str(), 1));
     CHECK(DirectShaderCache::user_options(true).directory.empty());
+    CHECK(!setenv("PIANO_DIRECT_RENDER_CACHE_DIR", (alias / ".").c_str(), 1));
+    CHECK(DirectShaderCache::user_options(true).directory.empty());
+    CHECK(!setenv("PIANO_DIRECT_RENDER_CACHE_DIR", (root / "nested" / "render").c_str(), 1));
+    CHECK(DirectShaderCache::user_options(true).directory == root / "nested" / "render");
+    std::filesystem::permissions(directory, std::filesystem::perms::others_write, std::filesystem::perm_options::add);
+    CHECK(DirectShaderCache::user_options(false).directory.empty());
+    std::filesystem::permissions(directory, std::filesystem::perms::owner_all);
     CHECK(!setenv("PIANO_DIRECT_SHADER_CACHE", "0", 1));
     CHECK(DirectShaderCache::user_options(false).directory.empty());
 }

@@ -469,11 +469,27 @@ DirectShaderCache::Options DirectShaderCache::user_options(bool render)
         path /= render ? "render" : "compute";
 #endif
     }
-    // Strip trailing separators so lstat cannot follow a final symlink.
+    // Strip trailing separators and "." so lstat cannot follow a final symlink.
+    path = path.lexically_normal();
     while (!path.empty() && path != path.root_path() && !path.has_filename())
         path = path.parent_path();
-    if (!path.empty() && owned_directory(path, true))
-        options.directory = std::move(path);
+    if (!path.empty()) {
+        // Create missing override components with private permissions too.
+        std::vector<std::filesystem::path> missing;
+        struct stat st {};
+        for (auto dir = path.parent_path(); !dir.empty() && dir != dir.root_path(); dir = dir.parent_path()) {
+            if (::lstat(dir.c_str(), &st) == 0)
+                break;
+            if (errno != ENOENT)
+                return options;
+            missing.push_back(dir);
+        }
+        for (auto it = missing.rbegin(); it != missing.rend(); ++it)
+            if (!owned_directory(*it, true))
+                return options;
+        if (owned_directory(path, true))
+            options.directory = std::move(path);
+    }
     return options;
 }
 
