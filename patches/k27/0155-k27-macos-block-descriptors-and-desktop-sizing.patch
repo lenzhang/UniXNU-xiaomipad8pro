@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 12 Dec 2026 20:40:00 +0800
+Subject: [PATCH] k27 0155: handle signed macOS Block descriptors and size for desktop
+
+Authenticate signed descriptors from macOS kexts and re-sign them on
+copy. Keep unsigned kernel Blocks working. Use the macOS resource sizes
+and avoid counting a negative booter reservation as wired memory.
+
+SPDX-License-Identifier: APSL-2.0
+Origin: onepluspad-2pro-macos e96b233, kernel/patches/xnu-12377.121.6/local
+  libkern-support-signed-macos-block-descriptors (2026 lateautumn233)
+  arm64-size-native-kernel-resources-for-the-macOS-desktop (2026 yzddmr6)
+  perf-macos-return-the-kernel-collection-s-boot-segments-and- (rponeawa,
+  UniXNU 8542980d02b4d2cc5c32ee3542de1760b2562aac, booter accounting)
+
+---
+diff --git a/libkern/libclosure/runtime.cpp b/libkern/libclosure/runtime.cpp
+--- a/libkern/libclosure/runtime.cpp
++++ b/libkern/libclosure/runtime.cpp
+@@ -306,14 +306,18 @@ _Block_copy(const void *arg)
+
+-#if __has_feature(ptrauth_signed_block_descriptors)
++#if __has_feature(ptrauth_signed_block_descriptors) || defined(XNU_TARGET_OS_OSX)
++		// A signed descriptor from a macOS kext must follow the block to its new address.
++		if (__has_feature(ptrauth_signed_block_descriptors) ||
++		    ptrauth_strip(aBlock->descriptor, ptrauth_key_asda) != aBlock->descriptor) {
+-		uintptr_t oldDesc =
+-		    ptrauth_blend_discriminator(
+-			&aBlock->descriptor, _Block_descriptor_ptrauth_discriminator);
+-		uintptr_t newDesc =
+-		    ptrauth_blend_discriminator(
+-			&result->descriptor, _Block_descriptor_ptrauth_discriminator);
+-
+-		result->descriptor =
+-		    ptrauth_auth_and_resign(aBlock->descriptor, ptrauth_key_asda, oldDesc,
+-		    ptrauth_key_asda, newDesc);
++			uintptr_t oldDesc =
++			    ptrauth_blend_discriminator(
++				&aBlock->descriptor, _Block_descriptor_ptrauth_discriminator);
++			uintptr_t newDesc =
++			    ptrauth_blend_discriminator(
++				&result->descriptor, _Block_descriptor_ptrauth_discriminator);
++
++			result->descriptor =
++			    ptrauth_auth_and_resign(aBlock->descriptor, ptrauth_key_asda, oldDesc,
++			    ptrauth_key_asda, newDesc);
++		}
+ #endif
+ #endif
+diff --git a/libkern/libkern/Block_private.h b/libkern/libkern/Block_private.h
+--- a/libkern/libkern/Block_private.h
++++ b/libkern/libkern/Block_private.h
+@@ -437,7 +437,12 @@
+ _Block_get_descriptor(struct Block_layout *aBlock)
+ {
+-#if __has_feature(ptrauth_signed_block_descriptors)
++#if __has_feature(ptrauth_signed_block_descriptors) || (defined(XNU_TARGET_OS_OSX) && __has_feature(ptrauth_calls))
++	// The port also emits unsigned descriptors. Authenticate only signed ones in mixed builds.
++	if (!__has_feature(ptrauth_signed_block_descriptors) &&
++	    ptrauth_strip(aBlock->descriptor, ptrauth_key_asda) == aBlock->descriptor) {
++		return aBlock->descriptor;
++	}
+-	uintptr_t disc = ptrauth_blend_discriminator(
+-		&aBlock->descriptor, _Block_descriptor_ptrauth_discriminator);
+-	return ptrauth_auth_data(aBlock->descriptor, ptrauth_key_asda, disc);
++	uintptr_t disc = ptrauth_blend_discriminator(&aBlock->descriptor,
++	    _Block_descriptor_ptrauth_discriminator);
++	return ptrauth_auth_data(aBlock->descriptor, ptrauth_key_asda, disc);
+ #else
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -13,7 +13,7 @@
+ #
+ #  BCM2837 (non-Apple ARMv8 SoC) configuration: MASTER.arm64.iPhoneOS of
+ #  this release without the Apple CPU counters (Apple PMU registers) and
+-#  without paravirtualization. It keeps the PPL-era pmap (config_pmap_ppl);
++#  without paravirtualization. Resource sizing follows arm64.MacOSX. It keeps the PPL-era pmap (config_pmap_ppl);
+ #  doconf is never given -sptm or -exclaves for this SoC.
+ #
+ ######################################################################
+@@ -22,7 +22,7 @@
+ #  -------- ----- -- ---------------
+ #
+ #  ARM_EXTRAS_BASE = [ config_pmap_ppl ]
+-#  KERNEL_BASE =    [ arm64 nos_arm_asm nos_arm_pmap xsmall msgb_small config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
++#  KERNEL_BASE =    [ arm64 nos_arm_asm nos_arm_pmap medium msgb_large config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE release ]
+ #  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
+diff --git a/osfmk/arm/machine_routines_common.c b/osfmk/arm/machine_routines_common.c
+--- a/osfmk/arm/machine_routines_common.c
++++ b/osfmk/arm/machine_routines_common.c
+@@ -1276,3 +1276,8 @@ ml_get_booter_memory_size(void)
+ #else
+-	size -= BootArgs->memSize;
++	/* Excluded ranges can leave fewer usable bytes than the span.
++	 * In that case there is no booter reservation to subtract. */
++	if (size < BootArgs->memSize) {
++		return 0;
++	}
++	size -= BootArgs->memSize;
+ #endif /* CONFIG_SPTM */
