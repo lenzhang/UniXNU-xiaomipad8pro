@@ -190,10 +190,11 @@ if __name__ == '__main__':
     (ROOT / 'out').mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='nvram-build-', dir=ROOT / 'out') as tmp:
         tools = Path(tmp)
-        cc = [os.environ.get('CC', 'clang'), '-std=c11', '-O1', '-Wall', '-Wextra', '-Werror',
+        cc = [os.environ.get('CC', 'clang'), '-std=c11', '-O1', '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+              '-Wall', '-Wextra', '-Werror',
               '-I', str(ROOT / 'package/include')]
         tests = tools / 'path-b-tests'
-        subprocess.run([*cc, '-fsanitize=address,undefined', '-I', str(ROOT / 'firmware/nvram'),
+        subprocess.run([*cc, '-I', str(ROOT / 'firmware/nvram'),
                         str(ROOT / 'firmware/nvram/test/path-b.c'), '-o', str(tests)], check=True)
         subprocess.run([str(tests)], check=True)
         # The stand-in services in efi.c implement the interfaces used by
@@ -203,7 +204,7 @@ if __name__ == '__main__':
             path.parent.mkdir(exist_ok=True)
             path.touch()
         EFI = tools / 'efi-tests'
-        subprocess.run([*cc, '-fsanitize=address,undefined', '-I', str(tools),
+        subprocess.run([*cc, '-I', str(tools),
                         '-I', str(ROOT / 'firmware/nvram'), str(ROOT / 'firmware/nvram/test/efi.c'),
                         '-o', str(EFI)], check=True)
         TOOL = tools / 'image'

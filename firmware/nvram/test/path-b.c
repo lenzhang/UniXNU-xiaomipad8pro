@@ -284,6 +284,122 @@ static void faults(void)
     CHECK(pn_recover(m.bytes, binding).active < 0); // ambiguous sequence
 }
 
+// Every byte boundary of each of the three writes, in both slot directions.
+// Include a sector mosaic (arbitrary subsets of the body and trailer) below.
+static void all_tears(void)
+{
+    static Medium m;
+    static pn8 expected[PN_SLOT];
+    PnIo io = {&m, model_read, model_write, model_sync};
+    pn_prepare(expected, fresh, binding, 3, 2 * PN_ATTEMPT_CHARGE);
+    pn_seal(expected);
+    for (unsigned inactive = 0; inactive < PN_SLOTS; ++inactive) {
+        m.inactive = inactive;
+        for (unsigned i = 0; i < PN_SLOTS; ++i) {
+            unsigned which = i == inactive ? 0 : 1;
+            memcpy(m.bytes + i * PN_SLOT, baseline + which * PN_SLOT, PN_SLOT);
+        }
+        PnRecovery r = pn_recover(m.bytes, binding);
+        pn8 *candidate = m.bytes + inactive * PN_SLOT;
+        CHECK(r.active == (int)(1 - inactive));
+        for (unsigned step = 1; step <= 7; step += 3) {
+            unsigned bytes = step == 4 ? 3 * PN_BLOCK : PN_BLOCK;
+            for (unsigned tear = 0; tear <= bytes; ++tear) {
+                memcpy(candidate, baseline, PN_SLOT);
+                m.instruction = 0;
+                m.stop = step;
+                m.tear = tear;
+                CHECK(!pn_commit(io, &r, fresh, binding, staged, check));
+                CHECK(!memcmp(m.bytes + r.active * PN_SLOT, baseline + PN_SLOT, PN_SLOT));
+                PnRecovery cold = pn_recover(m.bytes, binding);
+                int landed = !memcmp(candidate, expected, PN_SLOT);
+                CHECK(cold.active == (landed ? (int)inactive : r.active));
+                CHECK(cold.sequence == (landed ? 3u : 2u));
+                if (step > 1 || tear >= 120) CHECK(cold.budget == 2 * PN_ATTEMPT_CHARGE);
+            }
+        }
+    }
+}
+
+static pn32 random_word(void)
+{
+    static pn32 state = 0xfec126b1;
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return state;
+}
+
+static void fuzz(void)
+{
+    pn8 input[PN_BANK], projected[PN_BANK], out[PN_BANK], pair[PN_REGION];
+    pn64 excluded;
+    pn32 used, room;
+    memcpy(pair, baseline, PN_REGION);
+    for (unsigned i = 0; i < 4096; ++i) {
+        memcpy(input, fresh, PN_BANK);
+        for (unsigned j = 0; j < 1 + i % 8; ++j) {
+            unsigned pos = random_word() % (i % 3 ? 96 : PN_BANK);
+            input[pos] ^= (pn8)(1u << (random_word() % 8));
+        }
+        // Reach the partition walker and record/escape parser past checksums.
+        input[1] = pn_chrp_sum(input);
+        input[33] = pn_chrp_sum(input + 32);
+        pn_put32(input + 16, pn_adler(input));
+        if (pn_project(input, projected, &excluded, &used)) {
+            CHECK(pn_project(projected, out, &excluded, &room));
+            CHECK(room == used && !excluded && !memcmp(out, projected, PN_BANK));
+        }
+        // Randomly retain old 512-byte sectors, including on the last page.
+        pn_prepare(pair, fresh, binding, 3, 2 * PN_ATTEMPT_CHARGE);
+        pn_seal(pair);
+        pn32 mask = random_word();
+        for (unsigned j = 0; j < PN_SLOT / 512; ++j)
+            if ((mask >> j) & 1) memcpy(pair + j * 512, baseline + j * 512, 512);
+        PnRecovery r = pn_recover(pair, binding);
+        CHECK((r.active == 1 && r.sequence == 2) || (r.active == 0 && r.sequence == 3));
+        CHECK(!memcmp(pair + r.active * PN_SLOT + PN_BLOCK, r.active ? prior : fresh, PN_BANK));
+    }
+}
+
+static void capacity(void)
+{
+    pn8 base[PN_BANK], disk[PN_BANK], merged[PN_BANK], compact[PN_BANK], value[2048];
+    pn64 excluded;
+    pn32 room, used;
+    // Step 3.6.22 has an 8 KiB bank but only 2048 bytes in common.
+    pn_empty_bank(base);
+    memset(base + 32, 0, PN_BANK - 32);
+    pn_partition(base + 32, 2064, "common", 6);
+    pn_partition(base + 2096, PN_BANK - 2096, "free", 4);
+    pn_put32(base + 16, pn_adler(base));
+    pn_empty_bank(disk);
+    CHECK(pn_merge(base, disk, 0, merged, &excluded, &room));
+    CHECK(room == sizeof(value) - sizeof("boot-args="));
+    memset(value, 'V', sizeof(value));
+    const unsigned full = room - sizeof("UANVRAM=");
+    for (unsigned cycle = 0; cycle < 256; ++cycle) {
+        unsigned at = 0, bytes = cycle % 3 == 0 ? full : cycle % 3 == 1 ? full + 1 : 0;
+        pn_empty_bank(disk);
+        if (bytes) record(disk, &at, "UANVRAM", value, bytes);
+        else text(disk, &at, "prev-lang:kbd", "en-US:0");
+        CHECK(pn_merge(base, disk, 0, merged, &excluded, &room) == (bytes <= full));
+        if (bytes > full) continue;
+        CHECK(!memcmp(base + 2096, merged + 2096, PN_BANK - 2096));
+        CHECK(pn_project(merged, compact, &excluded, &used) && used == at && !memcmp(compact, disk, PN_BANK));
+        if (!bytes) CHECK(!has(merged, "UANVRAM", NULL) && pn_zero(merged + 48 + at, 2048 - at));
+    }
+    unsigned at = 2049;
+    CHECK(!pn_append(value, 2048, &at, "x", 1, value, 1));
+    at = 0;
+    CHECK(!pn_append(value, 2048, &at, "x", 1, value, UINT32_MAX));
+    pn_empty_bank(disk);
+    CHECK(pn_append(disk + 48, 16, &at, "UANVRAM", 7, value, 7) && at == 16);
+    at = 0;
+    PnRecord last;
+    CHECK(pn_record(disk + 48, 16, &at, &last) == 1 && pn_record(disk + 48, 16, &at, &last) == 0);
+}
+
 static void wear(void)
 {
     CHECK(pn_crc32c((const pn8 *)"123456789", 9) == 0xe3069283u);
@@ -404,6 +520,9 @@ int main(void)
     binding[40] = 3;
     security();
     faults();
+    all_tears();
+    fuzz();
+    capacity();
     wear();
     coalescing();
     boot();
