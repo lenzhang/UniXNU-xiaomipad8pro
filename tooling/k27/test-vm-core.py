@@ -19,13 +19,13 @@ class KernelSourceTest(unittest.TestCase):
     def tunable(self, text, name, option):
         self.assertRegex(text, rf'TUNABLE\(bool, {name},\s*"{option}", true\);')
 
-    def compile_and_run(self, text):
+    def compile_and_run(self, text, *flags):
         with tempfile.TemporaryDirectory(prefix='piano-vm-core-') as scratch:
             binary = Path(scratch) / 'test'
             subprocess.run([
                 'cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
                 '-fsanitize=undefined', '-fno-sanitize-recover=all',
-                '-x', 'c', '-', '-o', binary,
+                *flags, '-x', 'c', '-', '-o', binary,
             ], input=text, text=True, check=True)
             subprocess.run([binary], check=True)
 
@@ -163,6 +163,10 @@ class IdleCompressorTests(KernelSourceTest):
         end = src.index('uint64_t piano_idle_compress_runs;', start)
         guards = src.index('static bool\nvm_pageout_idle_compress_ready(void)', end)
         end_guards = src.index('static void\nvm_pageout_idle_compress_sleep(', guards)
+        # 0137 retained the original fixed budgets with piano-vm-budget=0.
+        budget = ''
+        if 'piano_vm_budget' in src[start:end]:
+            budget = '#include "piano_vm_budget.h"\nstatic bool piano_vm_budget;\n'
         self.compile_and_run(r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -181,7 +185,7 @@ static uint64_t vm_page_free_count = 16384, vm_page_free_target = 16000;
 static uint64_t vm_page_pageable_internal_count = 819201, vm_page_purgeable_count;
 static uint64_t vm_page_wire_count, VM_PAGE_COMPRESSOR_COUNT;
 static struct { uint64_t pgo_laundry; } vm_pageout_queue_internal;
-''' + src[start:end] + src[guards:end_guards] + r'''
+''' + budget + src[start:end] + src[guards:end_guards] + r'''
 int main(void) {
     assert(PIANO_IDLE_COMPRESS_SCAN_PAGES == 32768);
     assert(vm_pageout_idle_compress_ready());
@@ -212,8 +216,18 @@ int main(void) {
     assert(vm_pageout_idle_compress_budget(4096) == 4);
     vm_pageout_queue_internal.pgo_laundry = 14;
     assert(vm_pageout_idle_compress_budget(4096) == 0);
+#ifdef PIANO_VM_BUDGET_H
+    piano_vm_budget = true;
+    max_mem = (PIANO_VM_BUDGET_REFERENCE_MIB / 2) << 20;
+    assert(vm_pageout_idle_compress_target() == 409600);
+    assert(vm_pageout_idle_compress_cap() == 131072);
+    VM_PAGE_COMPRESSOR_COUNT = 131057;
+    assert(vm_pageout_idle_compress_budget(4096) == 1);
+    ++vm_pageout_queue_internal.pgo_laundry;
+    assert(vm_pageout_idle_compress_budget(4096) == 0);
+#endif
 }
-''')
+''', '-iquote', self.xnu / 'osfmk/vm')
 
 
 class ICachePiptTests(KernelSourceTest):
