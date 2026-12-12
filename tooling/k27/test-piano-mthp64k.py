@@ -129,8 +129,14 @@ def main():
                 raise AssertionError((result.returncode, result.stdout, result.stderr))
             if not expected:
                 print(flags[0], result.stdout.strip())
-        run(code, ['-O2'], 0)
-        run(code, ['-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all'], 0)
+        split = section(code, 'static bool piano_ever_hinted;', 'static pt_entry_t\npmap_construct_pte')
+        (tmp / 'split.h').write_text(code[:code.index('/* SPDX-License-Identifier:')] + split)
+        for flags in (['-O2'], ['-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']):
+            run(code, flags, 0)
+            subprocess.run(['clang', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-pthread',
+                            *flags, '-I', tmp, HERE / 'piano-contpte/mthp-race.c', '-o', tmp / 'race'],
+                           check=True)
+            subprocess.run([tmp / 'race'], check=True, timeout=30)
         for old, new in MUTATIONS:
             if old not in code:
                 raise AssertionError(old)

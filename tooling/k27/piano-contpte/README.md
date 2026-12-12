@@ -74,3 +74,9 @@ allocations rolled back before publication. A missing L3 table takes the
 ordinary single-page path, which can expand the table. The host tests
 do not establish the performance, interrupt latency or hardware TLB
 behavior of either mode.
+
+The same command builds a pthread race fixture. Eight workers contend
+for sibling PVHs in 512 groups. Alternating rounds give a forward writer
+the owner lock first. Each group must split once and preserve all unrelated
+leaves. Forced yields inside the break amplify contention. The reported
+retry count is specific to these host mutexes and the artificial delays.
