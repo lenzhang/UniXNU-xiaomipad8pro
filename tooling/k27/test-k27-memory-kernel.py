@@ -1018,6 +1018,7 @@ class RecipeTests(unittest.TestCase):
     def test_the_hook_files_compile_with_the_kernel_s_flags(self):
         for source, recipe in ((KPI_HEADER.with_suffix('.c'), 'osfmk/DEVELOPMENT/piano_vm_kpi.o.json'),
                                (Path('osfmk/vm/vm_pageout.c'), 'osfmk/DEVELOPMENT/vm_pageout.o.json'),
+                               (Path('osfmk/vm/vm_resident.c'), 'osfmk/DEVELOPMENT/vm_resident.o.json'),
                                (Path('osfmk/vm/vm_fault.c'), 'osfmk/DEVELOPMENT/vm_fault.o.json'),
                                (Path('osfmk/vm/vm_compressor.c'), 'osfmk/DEVELOPMENT/vm_compressor.o.json'),
                                (Path('osfmk/arm/pmap/pmap.c'), 'osfmk/DEVELOPMENT/pmap.o.json'),

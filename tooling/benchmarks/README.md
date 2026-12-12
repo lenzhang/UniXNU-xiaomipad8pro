@@ -64,11 +64,16 @@ include background work and can reflect cached statistics. Do not use
 them as the child's zero-fill count.
 
 The header includes the effective `machdep.piano_oryon_prime_pull` value.
-The final `prime_stats` column flattens the [0153 counters](../../patches/k27/README.md#oryon-prime-spill-experiment)
+The `prime_stats` column flattens the [0153 counters](../../patches/k27/README.md#oryon-prime-spill-experiment)
 into one cell per marker. Older kernels report `NA`. Stats 0 reports just
 the boot settings. The `gb71-windows.py` summary gives system time as a
 percentage of the child's total CPU time for each interval. Never divide a
 marker delta by an upload's per-iteration runtime.
+
+The `vmfault_census` column gives the [0157 control](../../patches/k27/README.md#vm-fault-census)
+at each marker. When enabled, `vmfault_stats` holds the system-wide per-CPU
+rows in one cell. The observer skips that query when counting is off and
+reports `NA` for unavailable fields.
 
 Use `python3 gb71-upload.py RESULT` on a saved JSON document or multipart
 body. Compare the reported runtime with the mean of the samples and retain

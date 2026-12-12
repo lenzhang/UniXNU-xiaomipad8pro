@@ -220,3 +220,46 @@ Run the arithmetic, epoch, SVC and mutation fixtures against a staged 0154 tree.
 python3 tooling/k27/test-piano-timebase.py "$XNU"
 python3 tooling/k27/test-piano-cpu-mutations.py "$XNU"
 ```
+
+### VM fault census
+
+[0157](0157-k27-piano-vmfault-census.patch) starts with
+`piano-vmfault-census=0`. A runtime toggle needs a load and a branch at
+each hook. The disabled path skips CPU lookup, preemption changes, counter
+updates and page-table sampling. Run the timed workload with counting off.
+Use a separate diagnostic run for system-wide observations.
+
+```sh
+sudo sysctl -w machdep.piano_vmfault_census=2
+sudo sysctl -w machdep.piano_vmfault_census=1
+# Run the workload here.
+sudo sysctl -w machdep.piano_vmfault_census=0
+sysctl -n machdep.piano_vmfault_census_stats
+```
+
+Writing 2 stops and clears the counters. Writing 1 resumes and 0 freezes.
+Each CPU owns one aligned 128-byte row. Relaxed reads can straddle events
+and an in-flight writer may overlap a control change. Freeze before reset
+and compare snapshots from the same boot.
+
+| Field | Event |
+| --- | --- |
+| `enter` | Calls to `vm_fault_enter`. The inline zero-fill path bypasses this function. |
+| `zero_fill`, `anon_cow` | Zero-fill decisions on both paths and copies from an internal source object. |
+| `pager` | Page-in or compressor swap-in classifications reaching the I/O throttle site. |
+| `obj_upgrade`, `obj_retry` | Object upgrade attempts and failed upgrades or failed copy-object try-locks. |
+| `obj_sleep`, `page_sleep` | Object waits including pager throttle, and busy or cleaning page waits on the fault paths. |
+| `pmap_enter`, `pmap_upgrade`, `pmap_contention` | Calls to `pmap_enter_options_addr`, shared-to-exclusive attempts and failed upgrades. |
+| `pmap_retry` | Transaction restarts after a lost upgrade, PV allocation or PTE race, plus outer retries on shortage or abort. |
+
+These events can overlap. They measure neither wait duration nor the number
+of distinct user faults. For each aligned 64 KiB window the sampler looks
+only when slot 15 receives a new internal mapping from an empty leaf. This
+favors ascending access. Removal and remapping can yield another sample.
+`incomplete` covers absent or unmanaged leaves, `discontiguous` includes
+misaligned physical bases, and `mixed` covers descriptor or page attribute
+mismatches. `eligible` counts the remaining 16-leaf snapshots. A snapshot
+does not prove common VM object ownership or stability. No PTE is changed.
+
+Run `python3 tooling/k27/test-piano-vmfault-census.py` for the control,
+row isolation and window fixtures in optimized and ASan/UBSan builds.
