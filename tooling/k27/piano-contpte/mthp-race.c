@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Contend the extracted split and PVH restart loop with real host mutexes.
+// Exercise FIFO returns, competing window checks and reverse splits with real host mutexes.
 #include <assert.h>
 #include <pthread.h>
 #include <sched.h>
@@ -10,9 +10,16 @@
 #include <stdatomic.h>
 
 typedef uint64_t pt_entry_t, vm_map_address_t, pmap_paddr_t;
-typedef pthread_mutex_t *pmap_t;
+typedef uint64_t vm_map_offset_t;
+typedef struct map {
+    pthread_mutex_t lock;
+    uint64_t min, max;
+    unsigned type;
+    bool expanded;
+} *pmap_t;
 typedef struct pv { pt_entry_t *leaf; } pv_entry_t;
-static pthread_mutex_t map_mutex = PTHREAD_MUTEX_INITIALIZER, physical[16];
+static struct map map={.lock=PTHREAD_MUTEX_INITIALIZER,.max=0x40000};
+static pthread_mutex_t physical[16];
 static _Thread_local unsigned held;
 static _Thread_local bool writer;
 static atomic_uint splits, retries;
@@ -25,7 +32,7 @@ static unsigned phase;
 #define os_atomic_store(p,x,o) (*(p)=(x))
 #define os_atomic_load(p,o) (*(p))
 #define kernel_pmap NULL
-#define ptep_get_pmap(p) (&map_mutex)
+#define ptep_get_pmap(p) (&map)
 #define ptep_get_va(p) (0x20000ULL + 4096*((p)-group_table))
 #define pa_index(pa) ((unsigned)(((pa)-65536)/4096))
 #define pa_valid(pa) ((pa)>=65536 && (pa)<131072)
@@ -40,10 +47,19 @@ static unsigned phase;
 #define pve_next(p) NULL
 #define PTE_PER_PVE 1
 #define pai_to_pvh(i) (&pv[i])
-#define MTHP_split 1
-#define MTHP_retry 2
-#define piano_mthp_count(k) atomic_fetch_add((k)==1?&splits:&retries,1)
-#define pmap_assert_locked(p,m) assert(writer && !held && (p)==&map_mutex)
+enum { MTHP_split, MTHP_retry, MTHP_occupied, MTHP_expanded, MTHP_bad_map,
+       MTHP_pmap_busy, MTHP_expand_fail, MTHP_no_table };
+static atomic_uint occupied;
+static void piano_mthp_count(unsigned k) {
+    switch (k) {
+    case MTHP_split: atomic_fetch_add(&splits,1); break;
+    case MTHP_retry: atomic_fetch_add(&retries,1); break;
+    case MTHP_occupied: atomic_fetch_add(&occupied,1); break;
+    case MTHP_expanded: break;
+    default: abort();
+    }
+}
+#define pmap_assert_locked(p,m) assert(writer && !held && (p)==&map)
 
 static void pvh_lock(unsigned i) {
     assert(i<16 && (!held || (writer && held==(1u<<i)-1)));
@@ -59,14 +75,14 @@ static void pvh_unlock(unsigned i) {
 
 static bool pmap_try_lock(pmap_t p,int mode) {
     assert(!writer && held && mode==1);
-    writer=!pthread_mutex_trylock(p);
+    writer=!pthread_mutex_trylock(&p->lock);
     return writer;
 }
 
 static void pmap_unlock(pmap_t p,int mode) {
     assert(writer && !held && mode==1);
     writer=false;
-    assert(!pthread_mutex_unlock(p));
+    assert(!pthread_mutex_unlock(&p->lock));
 }
 
 static void barrier(void) {
@@ -83,6 +99,41 @@ static void barrier(void) {
     phase++; sched_yield(); \
 } while (0)
 #include "split.h"
+
+typedef int pt_attr_t;
+static const pt_attr_t leaf_level=3;
+#define PMAP_TYPE_USER 0
+#define PMAP_OPTIONS_NOWAIT 1
+#define KERN_SUCCESS 0
+#define PAGE_RATIO 1
+#define validate_pmap_mutable(p) assert((p)==&map)
+#define pmap_get_pt_attr(p) (&leaf_level)
+#define pt_attr_page_size(a) 4096
+#define pt_attr_pagezero_size(a) 4096
+#define pt_attr_leaf_level(a) (*(a))
+#define PMAP_FOOTPRINT_SUSPENDED(p) false
+
+static bool pmap_lock_preempt(pmap_t p,int mode) {
+    assert(!writer && !held && mode==PMAP_LOCK_EXCLUSIVE);
+    assert(!pthread_mutex_lock(&p->lock));
+    writer=true;
+    return true;
+}
+
+static pt_entry_t *pmap_pte(pmap_t p,uint64_t va) {
+    assert(writer && va==0x20000);
+    return p->expanded ? group_table : NULL;
+}
+
+static int pmap_expand(pmap_t p,uint64_t va,int options,int level) {
+    assert(!writer && !held && va==0x20000 && options==PMAP_OPTIONS_NOWAIT && level==3);
+    sched_yield();
+    assert(!pthread_mutex_lock(&p->lock));
+    p->expanded=true;
+    assert(!pthread_mutex_unlock(&p->lock));
+    return KERN_SUCCESS;
+}
+#include "window.h"
 
 typedef unsigned ppnum_t, vmp_release_options_t;
 #include "fifo.h"
@@ -134,24 +185,45 @@ static void recycle_round(unsigned id,unsigned round) {
     rendezvous();
 }
 
+// All workers must pass advisory preflight. Exactly one can still
+// see an empty window at commit. The winner supplies the split fixture.
+static void compete(unsigned id,unsigned round) {
+    if (!id) {
+        map.expanded=false;
+        for (unsigned j=0;j<16;j++) group_table[j]=0;
+    }
+    rendezvous();
+    assert(piano_preflight_run(&map,0x20000) && !writer);
+    rendezvous();
+    pt_entry_t *group=piano_lock_window(&map,0x20000,false);
+    if (group) {
+        assert(writer);
+        for (unsigned j=0;j<16;j++) group[j]=ARM_PTE_HINT|(65536ULL+4096*j+1027);
+        pmap_unlock(&map,PMAP_LOCK_EXCLUSIVE);
+    }
+    assert(!writer);
+    rendezvous();
+    assert(atomic_load(&occupied)==(round+1)*(WORKERS-1));
+}
+
 static void *worker(void *arg) {
     unsigned id=(unsigned)(uintptr_t)arg;
     for (unsigned r=0;r<ROUNDS;r++) {
         recycle_round(id,r);
+        compete(id,r);
         unsigned i=(id+7*r)%16;
         if (!id) {
             phase=0;
-            for (unsigned j=0;j<16;j++) group_table[j]=ARM_PTE_HINT|(65536ULL+4096*j+1027);
             if (r%2) {
-                assert(!pthread_mutex_lock(&map_mutex));
+                assert(!pthread_mutex_lock(&map.lock));
                 writer=true;
             }
         }
         rendezvous();
         if (!id && r%2) {
             sched_yield();
-            piano_split(&map_mutex,&group_table[i]);
-            pmap_unlock(&map_mutex,1);
+            piano_split(&map,&group_table[i]);
+            pmap_unlock(&map,1);
         } else {
             piano_lock_for_update(i);
             assert(!writer && held==(1u<<i) && !(group_table[i]&ARM_PTE_HINT));
@@ -180,6 +252,6 @@ int main(void) {
     }
     for (uintptr_t i=0;i<WORKERS;i++) assert(!pthread_create(&threads[i],NULL,worker,(void *)i));
     for (int i=0;i<WORKERS;i++) assert(!pthread_join(threads[i],NULL));
-    printf("%u workers, %u FIFO rounds and groups, %u splits, %u try-lock retries\n",WORKERS,ROUNDS,
-        atomic_load(&splits),atomic_load(&retries));
+    printf("%u workers, %u FIFO and preflight rounds, %u lost races, %u splits, %u try-lock retries\n",WORKERS,ROUNDS,
+        atomic_load(&occupied),atomic_load(&splits),atomic_load(&retries));
 }

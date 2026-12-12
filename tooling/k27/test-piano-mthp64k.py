@@ -85,7 +85,12 @@ ROUTES = {
 
 def check_routes(pmap, fault, resident):
     for name, tokens in ROUTES.items():
-        source = resident if name.startswith('vm_page_') else fault if name in ('piano_fault_run', 'vm_fault_internal') else pmap
+        if name.startswith('vm_page_'):
+            source = resident
+        elif name in ('piano_fault_run', 'vm_fault_internal'):
+            source = fault
+        else:
+            source = pmap
         code = body(source, name)
         def verify(s):
             pos = 0
@@ -167,6 +172,7 @@ def main():
             if not expected:
                 print(flags[0], result.stdout.strip())
         split = section(code, 'static bool piano_ever_hinted;', 'static pt_entry_t\npmap_construct_pte')
+        (tmp / 'window.h').write_text(section(code, 'static pt_entry_t *\npiano_lock_window', 'bool\npiano_enter_run'))
         (tmp / 'fifo.h').write_text(section(code, '#define PIANO_RUN_CACHE', 'static void\nvm_page_free_unlocked_options'))
         (tmp / 'split.h').write_text(code[:code.index('/* SPDX-License-Identifier:')] + split)
         for flags in (['-O2'], ['-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']):
