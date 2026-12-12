@@ -15,6 +15,7 @@
 // sources and its lazy retry (the "not there yet" answers, the staged copy's rule, the bring-up's bounded wait with the open's
 // own answer as its verdict, and the park that lets one client's open ask for one more run of stages 4..8).
 #include "../PianoFastrpcPlan.h"
+#include "../PianoFastrpcReply.h"
 #include "../PianoFastrpcUser.h"
 #include "../PianoFastrpcWire.h"
 #include "../PianoFastrpcPool.h"
@@ -23,6 +24,10 @@
 #include "vfs_shim.h"
 #include "SmmuStream.h"
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <map>
 #include <vector>
 #include <initializer_list>
@@ -1320,6 +1325,57 @@ static int testFileUnmap(void *ctx, int32_t fd, uint64_t off, uint64_t bytes, ui
     return 0;
 }
 
+static void reply_wakes()
+{
+    constexpr uint64_t ctx = 0x10201;
+    PfReply reply{ctx, 0, false};
+    auto ready = [] {return true;};
+    auto running = [] {return false;};
+    auto unexpected = [] {CHECK(false); return true;};
+    CHECK(!reply.complete(ctx + 0x10000, 46));  // reused ID, wrong sequence
+    CHECK(reply.complete(ctx, -5));             // response raced the send completion
+    CHECK(!reply.complete(ctx, 0));
+    CHECK_EQ(reply.wait(ready, running, unexpected), 0);
+    CHECK_S(reply.value, -5);
+    reply = {ctx, 0, false};
+    CHECK_EQ(reply.wait(ready, running, [&] {return reply.complete(ctx, 7);}), 0); // timeout race
+    CHECK_EQ(reply.value, 7);
+    reply = {ctx, 0, false};
+    CHECK_EQ(reply.wait(ready, running, [] {return true;}), ETIMEDOUT);
+    CHECK_EQ(reply.wait(running, running, unexpected), EPIPE);
+    CHECK_EQ(reply.wait(ready, ready, unexpected), ECANCELED); // stopped NEXT2
+    CHECK_EQ(reply.wait(ready, running, [&] {reply.context = 0; return false;}), EPIPE);
+    CHECK(!reply.complete(ctx, 5));
+
+    // Force the callback to wait for the sleeper to drop the routing lock.
+    // A spurious wake must not finish the request or extend the deadline.
+    reply = {ctx, 0, false};
+    std::mutex lock;
+    std::condition_variable event;
+    std::unique_lock waiter(lock);
+    std::thread receiver([&] {
+        std::lock_guard guard(lock);
+        if (reply.complete(ctx, 42)) event.notify_one();
+    });
+    unsigned sleeps = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    CHECK_EQ(reply.wait(ready, running, [&] {
+        if (!sleeps++) return false;
+        return event.wait_until(waiter, deadline) == std::cv_status::timeout;
+    }), 0);
+    waiter.unlock();
+    receiver.join();
+    CHECK(sleeps >= 2);
+    CHECK_EQ(reply.value, 42);
+
+    PfInvokeTimes times{};
+    for (const auto ns : {49000u, 30100u, 120000u, 42999u}) times.record(ns);
+    CHECK_EQ(times.samples, 4);
+    CHECK_EQ(times.minimum, 30);
+    CHECK_EQ(times.maximum, 120);
+    CHECK_EQ(times.last, 42);
+}
+
 // A scripted DSP works on production wire buffers while a forward request is outstanding.
 template <typename Dsp>
 static int calculator_invoke(FileMapState &state, PfLateInvoke &late, uint64_t context, uint32_t handle,
@@ -1346,7 +1402,12 @@ static int calculator_invoke(FileMapState &state, PfLateInvoke &late, uint64_t c
     CHECK_EQ(pf_get64(msg + 24), address);
     dsp([&](unsigned i) {return payload + (pf_get64(payload + i * 16) - address);});
 
-    const auto result = pf_invoke_dma_finish(&late, {context, (uint64_t)off, bytes}, timeout, timeout);
+    PfReply reply{context, 0, false};
+    const int err = reply.wait([] {return true;}, [] {return false;}, [&] {
+        return timeout || !reply.complete(pf_get64(msg + 8), 0);
+    });
+    CHECK_EQ(err, timeout ? ETIMEDOUT : 0);
+    const auto result = pf_invoke_dma_finish(&late, {context, (uint64_t)off, bytes}, err != 0, err == ETIMEDOUT);
     CHECK_EQ(result, timeout ? PF_INVOKE_DETACH : PF_INVOKE_FREE);
     if (result == PF_INVOKE_QUARANTINE) state.quarantined = true;
     if (timeout) return ETIMEDOUT; // A late reply can no longer update caller outputs.
@@ -1655,7 +1716,7 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
     CHECK(!c.map[0].used);
     CHECK_EQ(state.unmapCalls, unmaps);
 
-    // Each case drives two successive connections through the same PD and listener.
+    // Reuse the PD and listener across dlopen/calculator_add/dlclose and reverse fclose_fd.
     // Cover the skeleton's FD close during dlopen and a dependency held until dlclose,
     // with an on-time or late forward reply after the reverse exchanges.
     enum CloseScenario {Skeleton, Dependency, LateDependency};
@@ -1677,7 +1738,9 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
             CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN + 4), PF_OK);
             CHECK_EQ(next[1].length, expectedBytes);
         };
-        for (unsigned connection = 0; connection < 2; ++connection) {
+        const unsigned connections = scenario == Dependency ? 100 : 2;
+        const unsigned unmappedBefore = state.unmapCalls;
+        for (unsigned connection = 0; connection < connections; ++connection) {
             // Model IOServiceOpen's admission check against the existing service.
             CHECK(!state.quarantined);
             const TestVnode &node = scenario == Skeleton ? gVnode : gLargeVnode;
@@ -1766,7 +1829,8 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
         }
         CHECK_EQ(state.pool.used_bytes, residentBytes);
         CHECK_EQ(state.pool.allocs, state.pool.frees + 1);
-        CHECK_EQ(c.file_maps, 2);
+        CHECK_EQ(c.file_maps, connections);
+        CHECK_EQ(state.unmapCalls - unmappedBefore, connections);
         CHECK_EQ(c.unknown, 0);
         pf_serve_close(&c);
     }
@@ -2099,6 +2163,7 @@ int main(int argc, char **argv)
             loader_fd_map(elf, libcxx);
         }
     }
+    reply_wakes();
     late_inline_reply();
     shell_sources();
     printf("PianoFastrpc host tests: %u checks, %u failures\n", checks, failures);
