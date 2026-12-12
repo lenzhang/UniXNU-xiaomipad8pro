@@ -1165,12 +1165,28 @@ void test_concurrent(const std::filesystem::path& root)
     CHECK(total_hits >= threads * operations);
 }
 
+void test_user_options(const std::filesystem::path& root)
+{
+    auto directory = root / "custom";
+    auto alias = root / "alias";
+    CHECK(!setenv("PIANO_DIRECT_SHADER_CACHE_DIR", directory.c_str(), 1));
+    CHECK(!setenv("PIANO_DIRECT_SHADER_CACHE", "1", 1));
+    CHECK(DirectShaderCache::user_options(false).directory == directory);
+    CHECK(std::filesystem::status(directory).permissions() == std::filesystem::perms::owner_all);
+    std::filesystem::create_directory_symlink(directory, alias);
+    CHECK(!setenv("PIANO_DIRECT_RENDER_CACHE_DIR", (alias / "").c_str(), 1));
+    CHECK(DirectShaderCache::user_options(true).directory.empty());
+    CHECK(!setenv("PIANO_DIRECT_SHADER_CACHE", "0", 1));
+    CHECK(DirectShaderCache::user_options(false).directory.empty());
+}
+
 struct TestCase {
     std::string_view name;
     void (*run)(const std::filesystem::path&);
 };
 
 constexpr TestCase tests[] = {
+    {"user-options", test_user_options},
     {"key-identity", test_key_identity},
     {"key-sensitivity", test_key_sensitivity},
     {"round-trip", test_round_trip},

@@ -46,10 +46,15 @@ struct DirectShaderKeyInput {
     std::string_view entry;
     // Threadgroup size that specializes an AIR entry. {0, 0, 0} for logical SPIR-V.
     std::array<uint32_t, 3> local_size{0, 0, 0};
+    // Linked functions, constants and translation capabilities, length framed.
+    piano_direct_compute_caps caps{};
+    std::span<const piano_direct_function_constant> constants;
+    std::span<const piano_direct_linked_function> links;
     // The raytracing argument of piano_direct_translate_air.
     bool raytracing = false;
     // struct piano_direct_air_abi as the compiler sees it. The defaults suit
     // logical SPIR-V; set_air_abi copies a complete ABI.
+    uint32_t allowed_isam = UINT32_MAX;
     uint32_t bindings = 0;
     uint32_t writes = 0;
     uint32_t root_offset = UINT32_MAX;
@@ -110,6 +115,8 @@ public:
         // Limit of the shader binaries held in memory. 0 leaves it unset.
         uint64_t max_memory_bytes = 64u << 20;
     };
+
+    static Options user_options(bool render);
 
     struct Stats {
         uint64_t hits = 0;

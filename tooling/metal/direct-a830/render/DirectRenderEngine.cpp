@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include "DirectBuildTag.h"
 #include "DirectRenderTransport.hpp"
 #include "DirectScanoutPresenter.hpp"
 #include "../blit/DirectBlitPm4.hpp"
@@ -1076,10 +1077,8 @@ public:
 
     DirectShaderKey get(const NativeAdrenoAbiDeviceInfo& gpu) const
     {
-        // Mesa's serialized native variant layout is pin-specific. Bump the
-        // tag on a compiler, translator, linkage, or cache schema change.
         return *make_direct_shader_key({.chip_id = gpu.chip_id, .uche_trap = gpu.uche_trap_base,
-            .build_tag = "piano-a830-render-v3-mesa-cecc0e96-air-624bab39", .source = bytes_});
+            .build_tag = "render:" PIANO_DIRECT_BUILD_TAG, .source = bytes_});
     }
 
 private:
@@ -1232,6 +1231,12 @@ PipelineCacheStats DirectRenderEngine::cache_stats() const
 {
     std::lock_guard lock(device_->cache_mutex);
     return device_->stats;
+}
+
+PipelineCacheStats DirectRenderEngine::try_cache_stats() const
+{
+    std::unique_lock lock(device_->cache_mutex, std::try_to_lock);
+    return lock ? device_->stats : PipelineCacheStats{};
 }
 
 RenderCommands DirectRenderEngine::encode(const RenderEncoder& encoder)

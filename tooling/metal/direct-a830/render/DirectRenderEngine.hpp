@@ -241,6 +241,7 @@ public:
                         bool read_only = false, uint64_t cpu_tag = 0);
     RenderPipeline create_render_pipeline(const PipelineDescriptor& descriptor);
     PipelineCacheStats cache_stats() const;
+    PipelineCacheStats try_cache_stats() const;
     RenderCommands encode(const RenderEncoder& encoder);
     // Synchronously retires all chunks. The queue owner may call this from its
     // command-buffer worker. A swap callback runs in queue order and must

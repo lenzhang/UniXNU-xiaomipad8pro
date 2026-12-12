@@ -45,6 +45,8 @@ struct SharedTransport {
     std::shared_ptr<void> lifetime{};
 };
 
+struct ShaderCacheStats { uint64_t hits, misses; };
+
 struct CacheStats {
     uint64_t allocations;
     uint64_t reuses;
@@ -343,6 +345,7 @@ public:
     Backend backend() const;
     DeviceStatus device_status() const;
     CacheStats cache_stats() const;
+    ShaderCacheStats shader_cache_stats() const;
     QueueStats queue_stats() const;
     // Nonblocking for process exit, including when a GPU wait is stuck.
     std::optional<ComputeStats> try_compute_stats() const;

@@ -87,15 +87,20 @@ extern "C" id native_bridge_metal_open_direct(io_service_t service, uint64_t reg
                     fprintf(stderr, "native-metal backing: metal_allocations=%llu metal_imports=%llu heap_bindings=%llu heap_views=%llu\n",
                         (unsigned long long)state.metalAllocations.load(), (unsigned long long)state.metalImports.load(),
                         (unsigned long long)state.heapBindings.load(), (unsigned long long)state.heapViews.load());
+                    const auto cache = state.backend->compute->shader_cache_stats();
+                    const auto graphics = render::unwrap(state.backend->render).try_cache_stats();
                     fprintf(stderr, "native-metal direct: device=\"Piano A830 Direct\" class=NAMDirectDevice "
                         "compiled_pipelines=%llu command_buffers=%llu batched_command_buffers=%llu "
                         "compute_submits=%llu native_dispatches=%llu native_blits=%llu "
-                        "binding_requests=%llu binding_creations=%llu command_buffer_errors=%u pipeline_errors=%u\n",
+                        "binding_requests=%llu binding_creations=%llu command_buffer_errors=%u pipeline_errors=%u "
+                        "cache_hits=%llu cache_misses=%llu\n",
                         (unsigned long long)state.compiledPipelines.load(), (unsigned long long)state.commandBuffers.load(),
                         (unsigned long long)state.batchedCommandBuffers.load(), (unsigned long long)state.computeSubmits.load(),
                         (unsigned long long)state.nativeDispatches.load(), (unsigned long long)state.nativeBlits.load(),
                         (unsigned long long)state.bindingRequests.load(), (unsigned long long)state.bindingCreations.load(),
-                        state.reportedErrors.load(), state.pipelineErrors.load());
+                        state.reportedErrors.load(), state.pipelineErrors.load(),
+                        (unsigned long long)(cache.hits + graphics.hits),
+                        (unsigned long long)(cache.misses + graphics.compilations));
                 });
             }
             startScanout();

@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <list>
@@ -69,6 +70,15 @@ using Entry = State::Entry;
 
 // A temporary file that a crashed writer left behind is removed once it is this old.
 constexpr auto abandoned_temp_age = std::chrono::hours(1);
+
+bool owned_directory(const std::filesystem::path& path, bool create = false)
+{
+    if (create && ::mkdir(path.c_str(), 0700) && errno != EEXIST)
+        return false;
+    struct stat st {};
+    return ::lstat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode) &&
+           st.st_uid == ::geteuid() && !(st.st_mode & 0022);
+}
 
 bool write_all(int fd, const void* data, size_t bytes)
 {
@@ -262,11 +272,13 @@ enum class ReadResult { ok, missing, corrupt };
 // corrupt marks a regular file that can never parse.
 ReadResult read_file(const std::filesystem::path& path, std::vector<std::byte>& out, struct stat& status)
 {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (!owned_directory(path.parent_path()))
+        return ReadResult::missing;
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0)
         return ReadResult::missing;
     ReadResult result = ReadResult::missing;
-    if (::fstat(fd, &status) == 0 && S_ISREG(status.st_mode)) {
+    if (::fstat(fd, &status) == 0 && S_ISREG(status.st_mode) && status.st_uid == ::geteuid() && !(status.st_mode & 0022)) {
         result = ReadResult::corrupt;
         if (status.st_size <= off_t(file_bytes_of(format::max_binary_bytes))) {
             out.resize(size_t(status.st_size));
@@ -327,10 +339,8 @@ bool lasting_write_error(int error)
 int write_entry(const std::filesystem::path& path, const FileHeader& header,
                 std::span<const std::byte> payload)
 {
-    std::error_code error;
-    std::filesystem::create_directories(path.parent_path(), error);
-    if (error)
-        return error.value();
+    if (!owned_directory(path.parent_path(), true))
+        return EACCES;
     std::string temporary =
         (path.parent_path() / (std::string(format::temp_prefix) + "XXXXXXXX")).string();
     temporary.push_back('\0');
@@ -403,6 +413,8 @@ void scan(State& state)
     static constexpr char digits[] = "0123456789abcdef";
     for (unsigned shard = 0; shard < format::shards; ++shard) {
         const std::string name{digits[shard >> 4], digits[shard & 15]};
+        if (!owned_directory(root / name))
+            continue;
         std::error_code step;
         std::filesystem::directory_iterator it(root / name, step), end;
         for (; !step && it != end; it.increment(step)) {
@@ -434,6 +446,36 @@ void scan(State& state)
 }
 
 } // namespace
+
+DirectShaderCache::Options DirectShaderCache::user_options(bool render)
+{
+    Options options;
+    const char* enabled = std::getenv("PIANO_DIRECT_SHADER_CACHE");
+    if (enabled && std::string_view(enabled) == "0")
+        return options;
+    std::filesystem::path path;
+    if (const char* override_path = std::getenv(render ? "PIANO_DIRECT_RENDER_CACHE_DIR"
+                                                       : "PIANO_DIRECT_SHADER_CACHE_DIR")) {
+        path = override_path;
+    } else {
+#ifdef _CS_DARWIN_USER_CACHE_DIR
+        const auto size = ::confstr(_CS_DARWIN_USER_CACHE_DIR, nullptr, 0);
+        std::vector<char> base(size);
+        if (!size || ::confstr(_CS_DARWIN_USER_CACHE_DIR, base.data(), size) != size)
+            return options;
+        path = std::filesystem::path(base.data()) / "com.unixnu.piano.direct-a830";
+        if (!owned_directory(path, true))
+            return options;
+        path /= render ? "render" : "compute";
+#endif
+    }
+    // Strip trailing separators so lstat cannot follow a final symlink.
+    while (!path.empty() && path != path.root_path() && !path.has_filename())
+        path = path.parent_path();
+    if (!path.empty() && owned_directory(path, true))
+        options.directory = std::move(path);
+    return options;
+}
 
 detail::DirectShaderCacheState::DirectShaderCacheState(DirectShaderCache::Options&& value)
     : options(std::move(value))
@@ -470,6 +512,28 @@ std::optional<DirectShaderKey> make_direct_shader_key(const DirectShaderKeyInput
     for (const uint32_t extent : input.local_size)
         put_u32(material, extent);
     put_u32(material, input.raytracing ? 1 : 0);
+    put_u32(material, input.caps.shared_bytes);
+    put_u32(material, input.caps.native_subgroup_size);
+    put_u32(material, input.caps.max_subgroups);
+    const auto constants = [&](std::span<const piano_direct_function_constant> values) {
+        put_u64(material, values.size());
+        for (const auto& value : values) {
+            put_u32(material, value.index);
+            put_u32(material, value.metal_data_type);
+            put_bytes(material, std::as_bytes(std::span(value.bytes, value.length)));
+            put_text(material, value.name ? std::string_view(value.name, value.name_length) : std::string_view{});
+        }
+    };
+    constants(input.constants);
+    put_u64(material, input.links.size());
+    for (const auto& link : input.links) {
+        put_bytes(material, std::as_bytes(std::span(link.input, link.bytes)));
+        put_text(material, link.entry);
+        put_text(material, link.specialized_name ? link.specialized_name : "");
+        put_u32(material, link.visibility);
+        constants({link.constants, link.constant_count});
+    }
+    put_u32(material, input.allowed_isam);
     put_u32(material, input.bindings);
     put_u32(material, input.writes);
     put_u32(material, input.root_offset);
