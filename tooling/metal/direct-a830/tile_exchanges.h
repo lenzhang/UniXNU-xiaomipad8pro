@@ -62,6 +62,59 @@ lane_value(nir_scalar s, unsigned x, unsigned wave, unsigned *budget, uint32_t *
    return true;
 }
 
+/* A lane-relative tile pointer can advance alongside a bottom-tested
+ * induction variable. Its kth value is initial + k * step. Only the
+ * direct additive recurrence is accepted, with a single backedge. */
+static bool
+lane_limit(nir_def *offset, uint32_t limit, unsigned size, unsigned wave)
+{
+   nir_def *initial, *next;
+   uint32_t inc, count;
+   nir_loop *loop = tile_recurrence(offset, &initial, &next);
+   if (loop) {
+      if (tile_operand(next, nir_op_iadd, 0) != offset ||
+          !tile_literal(tile_operand(next, nir_op_iadd, 1), &inc) ||
+          !tile_counter(loop, &count) || (uint64_t)inc * (count - 1) > limit)
+         return false;
+      limit -= inc * (count - 1);
+      offset = initial;
+   }
+   for (unsigned x = 0; x < size; ++x) {
+      uint32_t value;
+      unsigned budget = 128;
+      if (!lane_value(nir_get_scalar(offset, 0), x, wave, &budget, &value) || value > limit)
+         return false;
+   }
+   return true;
+}
+
+/* Use the actual single-wave mapping for fixed, complete waves. The
+ * caller forces linear dispatch if the proof changes any predicate. */
+static bool
+fold_lane_limit(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   const unsigned wave = *(const unsigned *)data;
+   const uint16_t *size = b->shader->info.workgroup_size;
+   uint32_t limit, bias;
+   if (alu->op != nir_op_uge || alu->def.num_components != 1 || alu->def.bit_size != 1 ||
+       size[1] != 1 || size[2] != 1 || size[0] % wave ||
+       !tile_literal(tile_operand(&alu->def, nir_op_uge, 0), &limit) ||
+       limit >= b->shader->info.shared_size)
+      return false;
+   nir_def *offset = tile_operand(&alu->def, nir_op_uge, 1);
+   if (!offset || offset->bit_size != 32)
+      return false;
+   if (tile_literal(tile_operand(offset, nir_op_iadd, 1), &bias) && bias <= limit) {
+      limit -= bias;
+      offset = tile_operand(offset, nir_op_iadd, 0);
+   }
+   if (!offset || !lane_limit(offset, limit, size[0], wave))
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def_replace(&alu->def, nir_imm_true(b));
+   return true;
+}
+
 static bool
 lane_word(nir_intrinsic_instr *intr, unsigned x, unsigned wave, unsigned bytes, uint32_t *word)
 {

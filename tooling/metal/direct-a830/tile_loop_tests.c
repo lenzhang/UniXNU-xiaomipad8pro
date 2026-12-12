@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "tile_exchanges.h"
+#include "tile_outputs.h"
 #include "tile_liveness.h"
 #include "tile_records.h"
 #include "tile_payload.h"
@@ -1511,9 +1512,68 @@ check_root(enum root_case kind)
    ralloc_free(b.shader);
 }
 
+static void
+check_output_merge(unsigned fault)
+{
+   nir_builder b = fixture();
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *inside = nir_ult_imm(&b, x, 3);
+   nir_def *left = nir_ult_imm(&b, x, 4);
+   nir_def *right = nir_ult_imm(&b, x, 5);
+   nir_def *addr = nir_u2u64(&b, x);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_push_if(&b, inside);
+   for (unsigned path = 0; path < 2; ++path) {
+      if (path)
+         nir_push_else(&b, NULL);
+      for (unsigned i = 0; i < 2; ++i) {
+         if (path)
+            nir_push_if(&b, i ? right : left);
+         nir_def *data = nir_iadd_imm(&b, x, i + (path && fault == 1));
+         nir_push_if(&b, path && fault == 2 ? right : left);
+         nir_def *v = nir_imul_imm(&b, data, 3);
+         nir_push_else(&b, NULL);
+         nir_pop_if(&b, NULL);
+         nir_def *value = nir_if_phi(&b, v, zero);
+         if (fault == 3)
+            nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP);
+         if (fault == 4 && !path)
+            nir_load_ssbo(&b, 1, 32, zero, zero, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         if (fault != 5 || !path)
+            nir_store_global_offset(&b, value, addr, path && fault == 6 ? x : zero, .align_mul = 4);
+         if (path)
+            nir_pop_if(&b, NULL);
+      }
+   }
+   nir_pop_if(&b, NULL);
+   nir_validate_shader(b.shader, "before export sharing");
+   CHECK(share_tile_outputs(b.shader) == !fault);
+   nir_validate_shader(b.shader, "after export sharing");
+   CHECK(count_ops(&b, nir_intrinsic_store_global_offset) == (fault && fault != 5 ? 4 : 2));
+   ralloc_free(b.shader);
+}
+
+static void
+check_lane_limit(void)
+{
+   nir_builder b = fixture();
+   b.shader->info.workgroup_size[0] = 128;
+   b.shader->info.workgroup_size[1] = 1;
+   nir_def *id = nir_iadd(&b, nir_imul(&b, nir_load_subgroup_id(&b), nir_load_subgroup_size(&b)),
+                          nir_load_subgroup_invocation(&b));
+   nir_def *byte = nir_ishl_imm(&b, id, 2);
+   CHECK(lane_limit(byte, 508, 128, 64));
+   CHECK(!lane_limit(byte, 507, 128, 64));
+   CHECK(!lane_limit(nir_channel(&b, nir_load_workgroup_id(&b), 0), 508, 128, 64));
+   ralloc_free(b.shader);
+}
+
 int main(void)
 {
    glsl_type_singleton_init_or_ref();
+   check_lane_limit();
+   for (unsigned fault = 0; fault <= 6; ++fault)
+      check_output_merge(fault);
    for (enum root_case kind = STATIC_ROOT; kind <= DYNAMIC_OFFSET; ++kind)
       check_root(kind);
    for (unsigned axis = 0; axis < 3; ++axis) {
