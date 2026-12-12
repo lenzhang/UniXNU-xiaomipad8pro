@@ -60,6 +60,7 @@
 #define TRIES 3
 #define MISMATCHES 2
 #define REWRITES 3
+#define STOP_RETRY_MS 60000   /* a stop given up (refused or read back on) is asked again this often */
 #define ICL_SLACK_MA 50
 #define WEDGE_MS 30000u
 #define WEDGE_DECISIONS 3
@@ -1728,6 +1729,19 @@ static void plan_icl(const PianoChargeConfig *c, const PianoChargeInput *in, Pia
 static void plan_enable(const PianoChargeConfig *c, const PianoChargeInput *in, PianoChargeState *s, PianoChargePlan *p,
                         uint64_t now, uint32_t value)
 {
+    /* A stop is never left for good: the 80 % hold, the thermal stops and the admin stop all rest on this one write.
+     * qcom_battmgr_charge_limit_update sends the disable again on every poll while the hold lasts or the last send failed;
+     * here a stop refused three times, or taken three times and read back on (the firmware turning its enable back on), is
+     * asked again every STOP_RETRY_MS until the decision lets charging resume. */
+    if (value) s->stop_retry_ms = 0;
+    else if (s->tries[PIANO_CHG_S_ENABLE] >= TRIES && s->want[PIANO_CHG_S_ENABLE] == 0) {
+        if (!s->stop_retry_ms) s->stop_retry_ms = now + STOP_RETRY_MS;
+        else if (now >= s->stop_retry_ms) {
+            s->stop_retry_ms = 0;
+            s->tries[PIANO_CHG_S_ENABLE] = s->rewrites[PIANO_CHG_S_ENABLE] = s->mismatch[PIANO_CHG_S_ENABLE] = 0;
+            if (s->enable_set == 0) s->enable_set = UNKNOWN_ENABLE;   /* taken once, read back on since: written again below */
+        }
+    }
     if (s->enable_set == value) {
         const int valid = (in->valid & PIANO_CHG_IN_ENABLE) != 0;
         if (still_taken(s, p, PIANO_CHG_S_ENABLE, valid, valid && in->enable == (int32_t)value)) return;

@@ -42,6 +42,7 @@ struct Sim {
   uint32_t icl = 100, fcc = 0, fv = 4400;
   int enable = 1;
   bool refuseIcl = false, ignoreFv = false, ackWrites = true, readsOk = true, bothGauges = true;
+  bool refuseDisable = false;   // 0x2003 = 0 answered with a nonzero retcode (the bit unchanged)
   bool firmwareStale = false;
   // the source
   bool source = true, follows9v = true, typecSource = true, pdosOk = true;
@@ -158,6 +159,7 @@ struct Sim {
     case PIANO_CHG_FCC: fcc = w.value; break;
     case PIANO_CHG_FV: if (!ignoreFv) fv = w.value; break;
     case PIANO_CHG_ENABLE:
+      if (refuseDisable && !w.value) {ret = 1; break;}
       enable = int(w.value);
       if (!w.value) {sawZero = true; enableZeros++;}
       else if (sawZero && toggleClears) stuck = false;
@@ -749,6 +751,68 @@ static void testNineVolt()
 }
 
 // -------------------------------------------------------------------------------------------------------- Preserve Battery Health
+// The stop under the 80 % hold is never given up (qcom_battmgr_charge_limit_update sends the disable on every poll while the hold
+// or a failed send lasts): a firmware that turns its enable back on over and over, or refuses the disable, is asked again at
+// least every STOP_RETRY_MS (60 s), not left charging past the limit until the next attach, wake or generation.
+static void testStopNeverAbandoned()
+{
+  const auto held = [](Sim &s) {
+    s.cfg.limit = 1;
+    s.cfg.stop_pct = 80;
+    s.cfg.resume_pct = 75;
+    s.soc = 70;
+    for (int i = 0; i < 6; ++i) s.step();
+    CHECK(s.plan.charge && s.enable == 1);
+    s.soc = 82;
+    s.step();
+    CHECK(s.plan.why_off == PIANO_CHG_OFF_LIMIT && s.wrote(PIANO_CHG_ENABLE, 0) && s.enable == 0);
+  };
+  for (int strict : {0, 1}) {
+    // the firmware sets 0x2003 back to 1 every 40 s for 50 minutes
+    Sim s;
+    s.cfg.strict_contract = uint8_t(strict);
+    held(s);
+    unsigned run = 0, longest = 0, lateZeros = 0;
+    for (int i = 0; i < 600; ++i) {
+      if (i % 8 == 7 && s.enable == 0) s.enable = 1;
+      s.step();
+      run = s.enable ? run + 1 : 0;
+      longest = std::max(longest, run);
+      if (i >= 480) lateZeros += s.wrote(PIANO_CHG_ENABLE, 0);
+      CHECK(s.plan.why_off == PIANO_CHG_OFF_LIMIT && !s.plan.charge);
+    }
+    CHECK(longest <= 60000 / 5000 + 4 && lateZeros >= 2);
+    // the hysteresis still resumes, and the stop's retry is over
+    s.soc = 75;
+    s.step();
+    CHECK(s.wrote(PIANO_CHG_ENABLE, 1) && s.plan.charge && !s.st.stop_retry_ms);
+  }
+  {
+    // the disable refused three times (given up as before), then taken again: asked again within a minute
+    Sim s;
+    held(s);
+    s.enable = 1;
+    s.refuseDisable = true;
+    unsigned refused = 0;
+    for (int i = 0; i < 6; ++i) {
+      s.step();
+      refused += s.wrote(PIANO_CHG_ENABLE, 0);
+    }
+    CHECK(refused >= 3 && s.enable == 1 && s.st.tries[PIANO_CHG_S_ENABLE] >= 3);
+    s.refuseDisable = false;
+    int steps = 0;
+    while (s.enable && steps < 20) {s.step(); ++steps;}
+    CHECK(s.enable == 0 && steps <= 60000 / 5000 + 1 && s.plan.why_off == PIANO_CHG_OFF_LIMIT);
+    // a firmware that keeps refusing is asked in bursts of three a minute, not every decision
+    s.enable = 1;
+    s.refuseDisable = true;
+    const unsigned before = s.enableZeros;
+    unsigned writes = 0;
+    for (int i = 0; i < 120; ++i) {s.step(); writes += s.wrote(PIANO_CHG_ENABLE, 0);}
+    CHECK(s.enableZeros == before && writes >= 10 && writes <= 3 * 11);
+  }
+}
+
 static void testLimit()
 {
   Sim s;
@@ -3226,6 +3290,7 @@ int main()
   testThermal();
   testNineVolt();
   testLimit();
+  testStopNeverAbandoned();
   testShipChargeLimit();
   testSleep();
   testCp();

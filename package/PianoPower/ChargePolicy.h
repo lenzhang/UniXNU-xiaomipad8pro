@@ -308,6 +308,7 @@ typedef struct {
     /* Preserve Battery Health */
     uint8_t hold, hot, cold, disabled, soc_lost, stop_noted, fw_noted;
     uint64_t soc_lost_ms, off_since_ms;
+    uint64_t stop_retry_ms;       /* a stop (0x2003 = 0) given up: when it is asked again (STOP_RETRY_MS later); 0: none */
     uint8_t charge_ok;
     uint8_t soc_failures, fw_block;
     uint32_t contract_generation, contract_restore_generation;

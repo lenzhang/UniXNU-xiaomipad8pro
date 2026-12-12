@@ -246,7 +246,9 @@ charge current, input limit, bus voltage, resume, float; since 2026-11-12 an inp
 current (the system gets the input first; the first charge current write made while the input was still at the firmware's 100 mA
 request was answered late twice, every one after the input limit at once: §15.3). A plan is idempotent: a write the owner could not queue comes back at the
 next decision; one planned and unanswered for 10 s is planned again; 3 refusals of one value give up until the next attach, wake
-or generation.
+or generation, except a stop (0x2003 = 0: the 80 % hold, the thermal and admin stops): refused three times, or taken three times and
+read back on, it is asked again every 60 s for as long as the decision keeps it (`STOP_RETRY_MS`; Linux
+`qcom_battmgr_charge_limit_update` sends the disable on every poll). `policy_host` `testStopNeverAbandoned`.
 
 **Staging** (each a separate attended session, at 40–90 %, judged by the gauges' summed current, never by 0x2008):
 A — the policy wired at stage A on a wall DCP and a PD charger; B — `hv` = 1 on a 9 V PD charger, then stage B ceilings;
