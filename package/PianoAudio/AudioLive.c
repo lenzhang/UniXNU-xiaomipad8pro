@@ -766,6 +766,29 @@ static void plan_expire(AudioLive *l, AudioLivePlan *p, uint32_t now)
     }
 }
 
+/* PMNS is calibration. On images with a dynamic module the audio PD must
+ * also be listening. A late listener can upgrade a direct run without a
+ * second sysctl write. A DSP refusal still requires an explicit retry. */
+static int ns_listener(const AudioLive *l)
+{
+    return l->ops.mic_ns_listener ? load(l->ops.mic_ns_listener) : 1;
+}
+
+static int ns_target(const AudioLive *l, int mode)
+{
+    return mode == MicNsFluence && l->ns_ready && !l->ns_failed && l->ns_listener == 1 && l->sh->in.channels == 2u;
+}
+
+static int ns_changed(AudioLive *l)
+{
+    const uint32_t gen = __atomic_load_n(&l->sh->mic_ns_gen, __ATOMIC_ACQUIRE);
+    const int listener = ns_listener(l);
+    if (gen == l->ns_gen && listener == l->ns_listener) return 0;
+    if (gen != l->ns_gen) {l->ns_gen = gen; l->ns_failed = 0;}
+    l->ns_listener = listener;
+    return 1;
+}
+
 /* One graph command at a time across both paths and their auxiliaries. */
 static void plan_send(AudioLive *l, AudioLivePlan *p, uint32_t now)
 {
@@ -777,10 +800,17 @@ static void plan_send(AudioLive *l, AudioLivePlan *p, uint32_t now)
         ((p == &l->splan && l->spk_state == LiveStopping) || (p == &l->mplan && l->mic_state == LiveStopping))) cancel_start(p);
     if (l->held || others_busy(l, p)) return;
     if (forward && p == &l->splan && l->spk_state == LiveStarting && spk_start_cancelled(l)) cancel_spk_start(l);
-    if (forward && p == &l->mplan && l->mic_state == LiveStarting && (l->sleeping || !mic_wanted(l->sh))) {
-        cancel_start(p);
-        l->mic_state = LiveStopping;
-        mic_window_end(l, l->sleeping ? "sleep" : "input-stop", now);
+    if (forward && p == &l->mplan && l->mic_state == LiveStarting) {
+        /* Never cancel on top of an outstanding MAP/OPEN. The reply above
+         * establishes exactly which steps the reverse walk must undo. */
+        const int stop = l->sleeping || !mic_wanted(l->sh);
+        if (!stop && ns_changed(l))
+            l->ns_restart = ns_target(l, load(&l->sh->mic_ns)) != l->ns_running;
+        if (stop || l->ns_restart) {
+            cancel_start(p);
+            l->mic_state = LiveStopping;
+            mic_window_end(l, l->sleeping ? "sleep" : stop ? "input-stop" : "ns-switch", now);
+        }
     }
     if (!p->unsent) {
         const uint32_t n = ar_seq_next(&p->seq, p->pkt, sizeof p->pkt);
@@ -2063,6 +2093,13 @@ static int live_va_off(void *owner)
     return r;
 }
 
+static void ns_failure(AudioLive *l, const char *step, int error, uint32_t status)
+{
+    __atomic_store_n(&l->sh->mic_ns_last_status, status, __ATOMIC_RELEASE);
+    store(&l->sh->mic_ns_last_error, error);
+    __atomic_store_n(&l->sh->mic_ns_last_failure, step, __ATOMIC_RELEASE);
+}
+
 static void mic_begin(AudioLive *l)
 {
     const uint64_t control = __atomic_fetch_and(&l->sh->mic_control, ~(uint64_t)MicGraphReleased, __ATOMIC_ACQ_REL);
@@ -2110,9 +2147,9 @@ static void mic_begin(AudioLive *l)
      * machdep.piano_audio_mic_ns request (mic_ns_gen) clears one. Quad starts keep the passthrough: the Endfire
      * device-pp is a two-channel model (its MFC builder refuses four channels). */
     l->ns_running = 0;
-    const uint32_t ns_gen = __atomic_load_n(&l->sh->mic_ns_gen, __ATOMIC_ACQUIRE);
-    if (ns_gen != l->ns_gen) {l->ns_gen = ns_gen; l->ns_failed = 0;}
-    if (load(&l->sh->mic_ns) == MicNsFluence && l->ns_ready && !l->ns_failed && l->nst && !quad) {
+    (void)ns_changed(l);
+    const int mode = load(&l->sh->mic_ns);
+    if (ns_target(l, mode)) {
         MicNsPlan *np = &l->nst->nsplan;
         np->mic = l->micplan;
         np->dma_phys = l->micplan.buffer_phys - AUDIO_DMA_MIC;
@@ -2135,9 +2172,12 @@ static void mic_begin(AudioLive *l)
             LOG(l, NS ": this start opens the Endfire device-pp %#x between the mic device and the capture stream (%u steps, %u "
                 "parameters, %u out of band; start %u)", MIC_NS_SG, count, np->ns->count, np->oob_chunks, l->ns_starts);
         } else {
+            ns_failure(l, why, ArSeqErrBuild, 0);
             LOG(l, NS ": the device-pp plan not built (%s): this start runs the direct passthrough", why);
         }
-    } else if (load(&l->sh->mic_ns) == MicNsFluence && l->nst && quad && l->ns_ready) {
+    } else if (mode == MicNsFluence && l->ns_ready && l->ns_listener != 1) {
+        LOG(l, NS ": audio PD listener %d; using direct capture", l->ns_listener);
+    } else if (mode == MicNsFluence && quad && l->ns_ready) {
         LOG(l, NS ": quad capture keeps the passthrough (the Endfire device-pp is a two-channel model)");
     }
     l->mic_starts++;
@@ -2400,13 +2440,9 @@ static void capture_tick(AudioLive *l, uint32_t now)
         l->mic_idle = 1;
         l->mic_idle_at = now;
     } else if (now - l->mic_idle_at >= l->cfg.idle_ms) l->mic_ending = 1;
-    const uint32_t gen = __atomic_load_n(&l->sh->mic_ns_gen, __ATOMIC_ACQUIRE);
-    if (!l->sleeping && gen != l->ns_gen) {
+    if (!l->sleeping && ns_changed(l)) {
         const int mode = load(&l->sh->mic_ns);
-        const int hardware = mode == MicNsFluence && l->ns_ready && l->sh->in.channels == 2u;
-        l->ns_gen = gen;
-        l->ns_failed = 0;
-        l->ns_restart = hardware != l->ns_running;
+        l->ns_restart = ns_target(l, mode) != l->ns_running;
         if (!l->ns_restart) capture_backend(l, 0, mode);
     }
     if (l->sleeping || l->ns_restart) l->mic_ending = 1;
@@ -2469,6 +2505,7 @@ static void mic_tick(AudioLive *l, uint32_t now)
              * unclean unwind (undo errors, an uncertain mapping: a graph or the slice may still be open at the DSP) must not be
              * retried on top of: the ownership state stands untouched and the mic path is OFF, exactly as a failed passthrough. */
             const char *at = ar_seq_step_name(&l->mplan.seq, l->mplan.seq.failed_step);
+            ns_failure(l, at, l->mplan.seq.error, l->mplan.seq.error_status);
             l->ns_running = 0;
             l->ns_failed = 1;
             l->ns_fallbacks++;
@@ -2506,6 +2543,7 @@ static void mic_tick(AudioLive *l, uint32_t now)
         else if (l->ns_running && (reason == AudioGuardDsp || reason == AudioGuardLate)) {
             /* A graph can accept START and still refuse or stall its READs.
              * Retry once on the direct path only after STOP/CLOSE/UNMAP. */
+            ns_failure(l, "capture READ", reason, l->cap.last_status);
             l->ns_failed = l->ns_restart = 1;
             l->ns_fallbacks++;
             l->mic_state = LiveDown;

@@ -97,6 +97,9 @@ typedef struct {
                                           * RXTX TX0; 0 selects the VA path (atomic) */
     int mic_ns;                          /* requested mode (atomic), see audio_live_mic_ns_select */
     int mic_ns_active;                   /* live Endfire capture only, published by the owner (atomic) */
+    const char *mic_ns_last_failure;       /* atomic, static step name survives the direct retry */
+    uint32_t mic_ns_last_status;         /* atomic, original DSP status before unwind */
+    int mic_ns_last_error;               /* atomic, ArSeqError reason or capture guard reason */
     uint32_t mic_ns_gen;                 /* every request: a new one clears a device-pp fallback of this boot */
     uint64_t mic_control;                /* requested/applied route, generation and input/release gate */
     int want_out, want_in;               /* the devices run (the transport's running()) */
@@ -387,6 +390,7 @@ typedef struct {
     AudioLivePlan mplan;
     ArMicPlan micplan;
     /* ---- mic-ns1 (AudioMicNs.h): the Endfire device-pp inside the capture plan */
+    int ns_listener;                     /* availability at the last graph decision */
     int ns_ready;                        /* its private file is valid */
     int ns_restart;                      /* drain for a live graph change, keeping the current HAL layout */
     int ns_failed;                       /* a device-pp fallback happened: passthrough until a new request (mic_ns_gen) */

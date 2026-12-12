@@ -605,7 +605,23 @@ void registerMicQuad()
     sysctl_register_oid(&gMicQuadOid);
 }
 // Requested mode and applied hardware status are different during startup, drain and fallback.
-struct sysctl_oid gMicNsOid, gMicNsActiveOid;
+struct sysctl_oid gMicNsOid, gMicNsActiveOid, gMicNsStateOid;
+int micNsState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr) return EPERM;
+    if (!gLive || !gShared) return ENXIO;
+    const int *listener = gLive->ops.mic_ns_listener;
+    const char *step = __atomic_load_n(&gShared->mic_ns_last_failure, __ATOMIC_ACQUIRE);
+    char line[256];
+    snprintf(line, sizeof line, "request %d ready %d listener %d active %d last-error %d status %#x step %s",
+             __atomic_load_n(&gShared->mic_ns, __ATOMIC_ACQUIRE), gLive->ns_ready,
+             listener ? __atomic_load_n(listener, __ATOMIC_ACQUIRE) : -2,
+             __atomic_load_n(&gShared->mic_ns_active, __ATOMIC_ACQUIRE),
+             __atomic_load_n(&gShared->mic_ns_last_error, __ATOMIC_ACQUIRE),
+             __atomic_load_n(&gShared->mic_ns_last_status, __ATOMIC_ACQUIRE), step ? step : "-");
+    return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+
 int micNsControl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
     if (!gLive || !gShared) return ENXIO;
@@ -625,6 +641,15 @@ int micNsControl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 }
 void registerMicNs()
 {
+    gMicNsStateOid.oid_parent = &sysctl__machdep_children;
+    gMicNsStateOid.oid_number = OID_AUTO;
+    gMicNsStateOid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gMicNsStateOid.oid_name = "piano_audio_mic_ns_state";
+    gMicNsStateOid.oid_handler = micNsState;
+    gMicNsStateOid.oid_fmt = "A";
+    gMicNsStateOid.oid_descr = "Endfire request, calibration, audio PD listener, active graph and last failure";
+    gMicNsStateOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gMicNsStateOid);
     for (int active = 0; active <= 1; ++active) {
         sysctl_oid &oid = active ? gMicNsActiveOid : gMicNsOid;
         bzero(&oid, sizeof oid);
