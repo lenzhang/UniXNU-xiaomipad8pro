@@ -1,0 +1,668 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sun, 13 Dec 2026 03:49:00 +0800
+Subject: [PATCH] k27 0160: track complete runs and retire whole hinted groups
+
+Index aligned regular free pages under the global free lock. Break a
+complete contiguous mapping once and reuse normal PV accounting. Use
+range TLBI where implemented, keeping refmod safe for reverse writers.
+Enable EL0 SPECRES on supporting CPUs and retain scaled time traps.
+
+SPDX-License-Identifier: APSL-2.0
+
+---
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index cf50138..5ca66b3 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -1193,7 +1193,7 @@ PMAP_SUPPORT_PROTOTYPES(
+ 	int options,
+ 	void *arg), PHYS_ATTRIBUTE_CLEAR_INDEX);
+
+-#if __ARM_RANGE_TLBI__
++#if __ARM_RANGE_TLBI__ && !defined(ARM64_BOARD_CONFIG_BCM2837)
+ PMAP_SUPPORT_PROTOTYPES(
+ 	vm_map_address_t,
+ 	phys_attribute_clear_range, (pmap_t pmap,
+@@ -1491,7 +1491,7 @@ const void * __ptrauth_ppl_handler const ppl_handler_table[PMAP_COUNT] = {
+ 	[PMAP_SIGN_USER_PTR] = pmap_sign_user_ptr_internal,
+ 	[PMAP_AUTH_USER_PTR] = pmap_auth_user_ptr_internal,
+ #endif /* HAS_APPLE_PAC */
+-#if __ARM_RANGE_TLBI__
++#if __ARM_RANGE_TLBI__ && !defined(ARM64_BOARD_CONFIG_BCM2837)
+ 	[PHYS_ATTRIBUTE_CLEAR_RANGE_INDEX] = phys_attribute_clear_range_internal,
+ #endif /* __ARM_RANGE_TLBI__ */
+ #if __has_feature(ptrauth_calls) && (defined(XNU_TARGET_OS_OSX) || (DEVELOPMENT || DEBUG))
+@@ -4307,34 +4307,46 @@ piano_unlock_run(pmap_paddr_t pa)
+ 	}
+ }
+
+-static __attribute__((noinline)) void
+-piano_split(pmap_t pmap, pt_entry_t *leaf)
++/* Return with the ordered set held and all old translations gone.
++ * Only a partial operation needs a saved copy for the make phase. */
++static pmap_paddr_t
++piano_break_run(pmap_t pmap, vm_map_address_t va, pt_entry_t *group, pt_entry_t *saved)
+ {
+ 	pmap_assert_locked(pmap, PMAP_LOCK_EXCLUSIVE);
+-	vm_map_address_t va = ptep_get_va(leaf);
+-	pt_entry_t *group = leaf - ((va >> 12) & 15);
+-	va &= ~0xffffULL;
+ 	pmap_paddr_t pa = pte_to_pa(*group);
+-	pt_entry_t saved[16];
+-	if ((pa & 65535) || ptep_get_pmap(group) != pmap ||
++	if ((pa & 65535) || ptep_get_pmap(group) != pmap || ptep_get_va(group) != va ||
+ 	    !pa_valid(pa) || !pa_valid(pa + 61440)) {
+ 		panic("invalid contiguous mapping");
+ 	}
+ 	piano_lock_run(pa);
+ 	for (unsigned i = 0; i < 16; i++) {
+ 		pt_entry_t pte = group[i];
+-		if (!pte_is_valid(pte) || !(pte & ARM_PTE_HINT) ||
++		if (!pte_is_valid(pte) || !(pte & ARM_PTE_HINT) || (pte & ARM_PTE_WIRED) ||
+ 		    pte_to_pa(pte) != pa + i * 4096 ||
+ 		    ((pte ^ group[0]) & ~ARM_PTE_PAGE_MASK)) {
+ 			panic("inconsistent contiguous mapping");
+ 		}
+-		saved[i] = pte & ~ARM_PTE_HINT;
++		if (saved) {
++			saved[i] = pte & ~ARM_PTE_HINT;
++		}
+ 	}
+ 	for (unsigned i = 0; i < 16; i++) {
+ 		os_atomic_store(group + i, ARM_PTE_EMPTY, relaxed);
+ 	}
+ 	FLUSH_PTE_STRONG();
+ 	PMAP_UPDATE_TLBS(pmap, va, va + 65536, false, true);
++	return pa;
++}
++
++static __attribute__((noinline)) void
++piano_split(pmap_t pmap, pt_entry_t *leaf)
++{
++	pmap_assert_locked(pmap, PMAP_LOCK_EXCLUSIVE);
++	vm_map_address_t va = ptep_get_va(leaf);
++	pt_entry_t *group = leaf - ((va >> 12) & 15);
++	va &= ~0xffffULL;
++	pt_entry_t saved[16];
++	pmap_paddr_t pa = piano_break_run(pmap, va, group, saved);
+ 	for (unsigned i = 0; i < 16; i++) {
+ 		os_atomic_store(group + i, saved[i], relaxed);
+ 	}
+@@ -4473,6 +4485,53 @@ pmap_set_ptov_ap(unsigned int pai __unused, unsigned int ap __unused, boolean_t
+ #endif /* defined(PVH_FLAG_EXEC) */
+
+
++/* Both removal paths use the same PV and pp_attr accounting. */
++static inline void
++pmap_remove_leaf_pv(pmap_t pmap, pt_entry_t *cpte, unsigned pai,
++    int *num_internal, int *num_alt_internal, int *num_reusable, int *num_external)
++{
++	bool is_internal, is_altacct;
++	pmap_remove_pv(pmap, cpte, pai, true, &is_internal, &is_altacct);
++
++	if (is_altacct) {
++		assert(is_internal);
++		(*num_internal)++;
++		(*num_alt_internal)++;
++		if (!pvh_test_type(pai_to_pvh(pai), PVH_TYPE_PTEP)) {
++			ppattr_clear_altacct(pai);
++			ppattr_clear_internal(pai);
++		}
++	} else if (is_internal) {
++		if (ppattr_test_reusable(pai)) {
++			(*num_reusable)++;
++		} else {
++			(*num_internal)++;
++		}
++		if (!pvh_test_type(pai_to_pvh(pai), PVH_TYPE_PTEP)) {
++			ppattr_clear_internal(pai);
++		}
++	} else {
++		(*num_external)++;
++	}
++}
++
++/* The caller has checked the L3 boundary. Complete the group before
++ * sampling preemption again or making any member available for reuse. */
++static __attribute__((noinline)) void
++piano_unmap_run(pmap_t pmap, vm_map_address_t va, pt_entry_t *group,
++    int *num_internal, int *num_alt_internal, int *num_reusable, int *num_external)
++{
++	pmap_paddr_t pa = piano_break_run(pmap, va, group, NULL);
++	for (unsigned i = 0; i < 16; i++) {
++		pmap_remove_leaf_pv(pmap, group + i, pa_index(pa + i * 4096),
++		    num_internal, num_alt_internal, num_reusable, num_external);
++	}
++	piano_unlock_run(pa);
++	piano_mthp_count(MTHP_unmap_fast);
++}
++
++/* Return the count of changes still requiring caller TLB maintenance.
++ * Table retirement always performs its separate non-leaf invalidation. */
+ MARK_AS_PMAP_TEXT int
+ pmap_remove_range_options(
+ 	pmap_t pmap,
+@@ -4547,6 +4606,15 @@ pmap_remove_range_options(
+ 		}
+
+ 		if (__improbable(pmap != kernel_pmap && (*cpte & ARM_PTE_HINT))) {
++			if (!(va & 65535) && epte - cpte >= 16 && pmap_page_size == 4096 && PAGE_RATIO == 1) {
++				piano_unmap_run(pmap, va, cpte,
++				    &num_internal, &num_alt_internal, &num_reusable, &num_external);
++				refcnt -= 16;
++				num_removed += 16;
++				cpte += 15;
++				va += 15 * 4096;
++				continue;
++			}
+ 			piano_split(pmap, cpte);
+ 		}
+ 		spte = *((volatile pt_entry_t*)cpte);
+@@ -4668,29 +4736,8 @@ pmap_remove_range_options(
+ 		 * find and remove the mapping from the chain for this
+ 		 * physical address.
+ 		 */
+-		bool is_internal, is_altacct;
+-		pmap_remove_pv(pmap, cpte, pai, true, &is_internal, &is_altacct);
+-
+-		if (is_altacct) {
+-			assert(is_internal);
+-			num_internal++;
+-			num_alt_internal++;
+-			if (!pvh_test_type(pai_to_pvh(pai), PVH_TYPE_PTEP)) {
+-				ppattr_clear_altacct(pai);
+-				ppattr_clear_internal(pai);
+-			}
+-		} else if (is_internal) {
+-			if (ppattr_test_reusable(pai)) {
+-				num_reusable++;
+-			} else {
+-				num_internal++;
+-			}
+-			if (!pvh_test_type(pai_to_pvh(pai), PVH_TYPE_PTEP)) {
+-				ppattr_clear_internal(pai);
+-			}
+-		} else {
+-			num_external++;
+-		}
++		pmap_remove_leaf_pv(pmap, cpte, pai,
++		    &num_internal, &num_alt_internal, &num_reusable, &num_external);
+ 		pvh_unlock(pai);
+ 		num_removed++;
+ 	}
+@@ -5090,7 +5137,8 @@ pmap_switch_internal(
+ 		 * with the incoming pmap's nested region.  However, the ARMv8 ARM is not crystal clear
+ 		 * on whether such a global/inactive-nonglobal overlap is acceptable, so we may need
+ 		 * to consider additional invalidation here in the future. */
+-		if ((npages_prev >= ARM64_TLB_RANGE_MIN_PAGES) && (npages_prev <= ARM64_TLB_RANGE_MAX_PAGES)) {
++		if ((npages_prev >= ARM64_TLB_RANGE_MIN_PAGES) && (npages_prev <= ARM64_TLB_RANGE_MAX_PAGES) &&
++		    piano_has_range_tlbi()) {
+ 			flush_core_tlb_allrange_async(generate_rtlbi_param((ppnum_t)npages_prev, 0, last_nested_region_addr, page_shift_prev));
+ 		} else {
+ 			/*
+@@ -6587,9 +6635,8 @@ piano_lock_window(pmap_t pmap, vm_map_offset_t va, bool expand)
+ {
+ 	const pt_attr_t *attr = pmap_get_pt_attr(pmap);
+ 	validate_pmap_mutable(pmap);
+-#if __ARM_RANGE_TLBI__ || XNU_MONITOR || HAS_MTE
+-	/* Range refmod can already hold a shared pmap lock. Monitor and
+-	 * tagged configurations require their own publication protocols. */
++#if XNU_MONITOR || HAS_MTE
++	/* Monitor and tagged configurations require separate publication. */
+ 	piano_mthp_count(MTHP_bad_map);
+ 	return NULL;
+ #endif
+@@ -8000,7 +8047,7 @@ phys_attribute_clear_internal(
+ 	phys_attribute_clear_with_flush_range(pn, bits, options, arg, NULL);
+ }
+
+-#if __ARM_RANGE_TLBI__
++#if __ARM_RANGE_TLBI__ && !defined(ARM64_BOARD_CONFIG_BCM2837)
+ MARK_AS_PMAP_TEXT static vm_map_address_t
+ phys_attribute_clear_twig_internal(
+ 	pmap_t pmap,
+@@ -8334,7 +8381,7 @@ pmap_clear_refmod_range_options(
+ 	unsigned int mask __unused,
+ 	unsigned int options __unused)
+ {
+-#if __ARM_RANGE_TLBI__
++#if __ARM_RANGE_TLBI__ && !defined(ARM64_BOARD_CONFIG_BCM2837)
+ 	unsigned int    bits;
+ 	bits = pmap_clear_refmod_mask_to_modified_bits(mask);
+ 	phys_attribute_clear_range(pmap, start, end, bits, options);
+@@ -8342,6 +8389,10 @@ pmap_clear_refmod_range_options(
+ #else /* __ARM_RANGE_TLBI__ */
+ #pragma unused(pmap, start, end, mask, options)
+ 	/*
++	 * Piano retains this per-page VM fallback even with range TLBI.
++	 * The bulk walker holds the pmap shared while reverse writers
++	 * need its exclusive lock to split hints (including via aliases).
++	 *
+ 	 * This operation allows the VM to bulk modify refmod bits on a virtually
+ 	 * contiguous range of addresses. This is large performance improvement on
+ 	 * platforms that support ranged tlbi instructions. But on older platforms,
+@@ -11213,7 +11264,12 @@ flush_mmu_tlb_region_asid_async(
+
+ 	asid = pmap->hw_asid;
+
++#if __ARM_RANGE_TLBI__
++	bool use_range = npages > ARM64_RANGE_TLB_FLUSH_THRESHOLD && piano_has_range_tlbi();
++	if (npages > ARM64_FULL_TLB_FLUSH_THRESHOLD || (!use_range && npages > 256)) {
++#else
+ 	if (npages > ARM64_FULL_TLB_FLUSH_THRESHOLD) {
++#endif
+ 		boolean_t       flush_all = FALSE;
+
+ 		if ((asid == 0) || (pmap->type == PMAP_TYPE_NESTED)) {
+@@ -11227,7 +11283,7 @@ flush_mmu_tlb_region_asid_async(
+ 		return;
+ 	}
+ #if __ARM_RANGE_TLBI__
+-	if (npages > ARM64_RANGE_TLB_FLUSH_THRESHOLD) {
++	if (use_range) {
+ 		/**
+ 		 * Note that casting npages to 32 bits here is always safe thanks to
+ 		 * the ARM64_FULL_TLB_FLUSH_THRESHOLD check above.
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 91337af..0f250a6 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -517,7 +517,9 @@ extern uint32_t ml_timebase_scale_num, ml_timebase_scale_den;   /* the timebase'
+ uint8_t
+ user_timebase_type(void)
+ {
+-	/* A scaled timebase is not the counter EL0 would read: userspace takes it through the mach_absolute_time trap. */
++	/* The EL0 ABI adds only a stable offset to CNTVCT or CNTVCTSS.
++	 * On piano, 19.2 MHz -> 24 MHz needs the trap's 5/4 conversion
++	 * before mach_timebase_info's 125/3 ns per tick applies. */
+ 	if (ml_timebase_scale_num != ml_timebase_scale_den) {
+ 		return USER_TIMEBASE_NONE;
+ 	}
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index 8492d15..bf53fa2 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -3090,6 +3090,10 @@ typedef enum {
+  * +--------+-------+------+-------+------+-------+-------+------+-------+--------+--------+-------+------+------+-----+------+
+  */
+
++#define ID_AA64ISAR0_EL1_TLB_OFFSET   56
++#define ID_AA64ISAR0_EL1_TLB_MASK     (0xfull << ID_AA64ISAR0_EL1_TLB_OFFSET)
++#define ID_AA64ISAR0_EL1_TLB_RANGE    (2ull << ID_AA64ISAR0_EL1_TLB_OFFSET)
++
+ #define ID_AA64ISAR0_EL1_TS_OFFSET    52
+ #define ID_AA64ISAR0_EL1_TS_MASK      (0xfull << ID_AA64ISAR0_EL1_TS_OFFSET)
+ #define ID_AA64ISAR0_EL1_TS_FLAGM_EN  (1ull << ID_AA64ISAR0_EL1_TS_OFFSET)
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index e099690..991fed9 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -797,6 +797,19 @@ common_start:
+ 	bne		.
+ #endif /* !VMAPPLE */
+
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	// common_start runs on cold boot, CPU start and warm resume.
++	// Leave the default check above intact. Commpage checks readback.
++	mrs		x1, ID_AA64ISAR1_EL1
++	ubfx	x1, x1, #ID_AA64ISAR1_EL1_SPECRES_OFFSET, #4
++	cbz		x1, 1f
++	mrs		x0, SCTLR_EL1
++	orr		x0, x0, #SCTLR_EnRCTX
++	MSR_SCTLR_EL1_X0
++	isb		sy
++1:
++#endif
++
+ #if (!CONFIG_KERNEL_INTEGRITY || (CONFIG_KERNEL_INTEGRITY && !defined(KERNEL_INTEGRITY_WT)))
+ 	/* Watchtower
+ 	 *
+diff --git a/osfmk/arm64/tlb.h b/osfmk/arm64/tlb.h
+index c0154ab..5587a19 100644
+--- a/osfmk/arm64/tlb.h
++++ b/osfmk/arm64/tlb.h
+@@ -359,6 +359,25 @@ flush_core_tlb_asid(uint64_t val)
+ 	#error __ARM_RANGE_TLBI__ + __ARM_KERNEL_PROTECT__ is not currently supported
+ #endif
+
++/* The Native4K build also runs on guests without FEAT_TLBIRANGE.
++ * Keep the generic arm64e target and enable just these mnemonics. */
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++#define RTLBI_ASM ".arch_extension tlb-rmi\n"
++#else
++#define RTLBI_ASM ""
++#endif
++
++static inline bool
++piano_has_range_tlbi(void)
++{
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	return (__builtin_arm_rsr64("ID_AA64ISAR0_EL1") & ID_AA64ISAR0_EL1_TLB_MASK) >=
++	       ID_AA64ISAR0_EL1_TLB_RANGE;
++#else
++	return true;
++#endif
++}
++
+ #define ARM64_TLB_RANGE_MIN_PAGES 2
+ #define ARM64_TLB_RANGE_MAX_PAGES (1ULL << 21)
+ #define rtlbi_addr(x, shift) (((x) >> (shift)) & RTLBI_ADDR_MASK)
+@@ -393,20 +412,20 @@ flush_mmu_tlb_range_async(uint64_t val, bool last_level_only, bool strong __unus
+ 	if (last_level_only) {
+ #if HAS_FEAT_XS
+ 		if (__probable(!strong)) {
+-			asm volatile ("tlbi rvale1isnxs, %0" : : "r"(val));
++			asm volatile (RTLBI_ASM "tlbi rvale1isnxs, %0" : : "r"(val));
+ 		} else
+ #endif /* HAS_FEAT_XS */
+ 		{
+-			asm volatile ("tlbi rvale1is, %0" : : "r"(val));
++			asm volatile (RTLBI_ASM "tlbi rvale1is, %0" : : "r"(val));
+ 		}
+ 	} else {
+ #if HAS_FEAT_XS
+ 		if (__probable(!strong)) {
+-			asm volatile ("tlbi rvae1isnxs, %0" : : "r"(val));
++			asm volatile (RTLBI_ASM "tlbi rvae1isnxs, %0" : : "r"(val));
+ 		} else
+ #endif /* HAS_FEAT_XS */
+ 		{
+-			asm volatile ("tlbi rvae1is, %0" : : "r"(val));
++			asm volatile (RTLBI_ASM "tlbi rvae1is, %0" : : "r"(val));
+ 		}
+ 	}
+ }
+@@ -427,20 +446,20 @@ flush_mmu_tlb_allrange_async(uint64_t val, bool last_level_only, bool strong __u
+ 	if (last_level_only) {
+ #if HAS_FEAT_XS
+ 		if (__probable(!strong)) {
+-			asm volatile ("tlbi rvaale1isnxs, %0" : : "r"(val));
++			asm volatile (RTLBI_ASM "tlbi rvaale1isnxs, %0" : : "r"(val));
+ 		} else
+ #endif /* HAS_FEAT_XS */
+ 		{
+-			asm volatile ("tlbi rvaale1is, %0" : : "r"(val));
++			asm volatile (RTLBI_ASM "tlbi rvaale1is, %0" : : "r"(val));
+ 		}
+ 	} else {
+ #if HAS_FEAT_XS
+ 		if (__probable(!strong)) {
+-			asm volatile ("tlbi rvaae1isnxs, %0" : : "r"(val));
++			asm volatile (RTLBI_ASM "tlbi rvaae1isnxs, %0" : : "r"(val));
+ 		} else
+ #endif /* HAS_FEAT_XS */
+ 		{
+-			asm volatile ("tlbi rvaae1is, %0" : : "r"(val));
++			asm volatile (RTLBI_ASM "tlbi rvaae1is, %0" : : "r"(val));
+ 		}
+ 	}
+ }
+@@ -459,9 +478,9 @@ static inline void
+ flush_core_tlb_allrange_async(uint64_t val)
+ {
+ #if HAS_FEAT_XS
+-	asm volatile ("tlbi rvaae1nxs, %0" : : "r"(val));
++	asm volatile (RTLBI_ASM "tlbi rvaae1nxs, %0" : : "r"(val));
+ #else
+-	asm volatile ("tlbi rvaae1, %0" : : "r"(val));
++	asm volatile (RTLBI_ASM "tlbi rvaae1, %0" : : "r"(val));
+ #endif /* HAS_FEAT_XS */
+ }
+
+diff --git a/osfmk/vm/piano_mthp.h b/osfmk/vm/piano_mthp.h
+index 969f1e0..382a4fd 100644
+--- a/osfmk/vm/piano_mthp.h
++++ b/osfmk/vm/piano_mthp.h
+@@ -6,7 +6,7 @@
+ 	X(attempt) X(reject) X(resident) X(pressure) X(busy) X(miss) \
+ 	X(rollback) X(batch) X(hinted) X(split) X(retry) X(recycled) X(no_table) X(occupied) \
+ 	X(prep_fail) X(pmap_busy) X(pvh_busy) X(bad_map) X(bad_pa) X(bad_attr) X(bad_pte) \
+-	X(expanded) X(expand_fail) X(sanitized)
++	X(expanded) X(expand_fail) X(sanitized) X(unmap_fast)
+ #define MTHP_ENUM(name) MTHP_##name,
+ enum piano_mthp_event {
+ 	PIANO_MTHP_EVENTS(MTHP_ENUM)
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 17ebc55..96cbf0e 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -1040,40 +1040,77 @@ vm_pages_free_mask_clear(uint32_t index, int8_t bit)
+ #endif /* CONFIG_SPTM */
+
+ /*
+- * Never hide frames from the normal colour queues. Cache only possible
+- * group bases, not ownership. A return in any order can coalesce a run.
+- * Sampling the two ends bounds free-path work even for a long list.
+- * Suggestions can go stale. A rotating probe also sees
+- * boot pages and pages freed while the feature was off.
++ * Protected by vm_page_queue_free_lock, including startup. Track only
++ * linear, regular global pages, even while batching is disabled. A bit
++ * per full block backs the bounded FIFO so boot and mass frees cannot
++ * lose candidates. Neither structure reserves memory from ordinary VM.
+  */
+-#define PIANO_RUN_CACHE 4096
++#define PIANO_RUN_CACHE 32768
+ static ppnum_t piano_runs[PIANO_RUN_CACHE];
+ static unsigned piano_run_head, piano_run_tail, piano_run_count;
+-static ppnum_t piano_cursor;
++static uint8_t *piano_blk_free;
++static uint64_t *piano_full;
++static unsigned piano_words, piano_cursor;
+
+-static void
+-piano_return_page(ppnum_t pn, vmp_release_options_t opts)
++static inline unsigned
++piano_block(ppnum_t pn)
++{
++	return (pn >> 4) - (vm_pages_first_pnum >> 4);
++}
++
++static inline bool
++piano_linear_page(vm_page_t mem, ppnum_t pn)
+ {
+-	if ((opts & VMP_RELEASE_NO_RUN_HINT) || ((pn & 15) != 0 && (pn & 15) != 15)) {
++	return pn >= vm_pages_first_pnum && pn - vm_pages_first_pnum < vm_pages_count &&
++	       mem == vm_page_get(pn - vm_pages_first_pnum);
++}
++
++static inline void
++piano_return_page(vm_page_t mem, ppnum_t pn, vmp_release_options_t opts)
++{
++	if (!piano_linear_page(mem, pn)) {
+ 		return;
+ 	}
+-	ppnum_t base = pn & ~15u;
+-	/* Coalesce both ends even with interleaved frees. Bound the work
+-	 * under the free lock independently of the size of the FIFO. */
+-	for (unsigned n = 0; n < 8 && n < piano_run_count; n++) {
+-		if (piano_runs[(piano_run_tail + PIANO_RUN_CACHE - 1 - n) % PIANO_RUN_CACHE] == base) {
+-			return;
+-		}
++	unsigned block = piano_block(pn);
++	uint8_t *occ = &piano_blk_free[block];
++	if (__improbable(*occ >= 16)) {
++		panic("duplicate global free in block %u", block);
++	}
++	if (++*occ != 16) {
++		return;
++	}
++
++	/* Each of the 16 distinct canonical slots entered as REGULAR.
++	 * A speculative rollback restores occupancy but skips the FIFO. */
++	piano_full[block >> 6] |= 1ULL << (block & 63);
++	if (opts & VMP_RELEASE_NO_RUN_HINT) {
++		return;
+ 	}
+ 	if (piano_run_count == PIANO_RUN_CACHE) {
+ 		piano_run_head = (piano_run_head + 1) % PIANO_RUN_CACHE;
+ 	} else {
+ 		piano_run_count++;
+ 	}
+-	piano_runs[piano_run_tail] = base;
++	piano_runs[piano_run_tail] = pn & ~15u;
+ 	piano_run_tail = (piano_run_tail + 1) % PIANO_RUN_CACHE;
+ }
+
++static inline void
++piano_take_page(vm_page_t mem, ppnum_t pn)
++{
++	if (!piano_linear_page(mem, pn)) {
++		return;
++	}
++	unsigned block = piano_block(pn);
++	uint8_t *occ = &piano_blk_free[block];
++	if (__improbable(!*occ)) {
++		panic("global free underflow in block %u", block);
++	}
++	if ((*occ)-- == 16) {
++		piano_full[block >> 6] &= ~(1ULL << (block & 63));
++	}
++}
++
+ static ppnum_t
+ piano_pop_run(void)
+ {
+@@ -1083,9 +1120,9 @@ piano_pop_run(void)
+ 	return base;
+ }
+
+-__attribute__((always_inline))
+-void
+-vm_page_free_queue_enter(vm_memory_class_t class, vm_page_t mem, ppnum_t pnum)
++static inline void
++vm_page_free_queue_enter_options(vm_memory_class_t class, vm_page_t mem,
++    ppnum_t pnum, vmp_release_options_t opts)
+ {
+ 	bool            enter_first;
+ 	unsigned int    color;
+@@ -1186,6 +1223,7 @@ vm_page_free_queue_enter(vm_memory_class_t class, vm_page_t mem, ppnum_t pnum)
+ 	case VM_MEMORY_CLASS_REGULAR:
+ 		VM_COUNTER_INC(&vm_page_queue_free.vmpfq_count);
+ 		VM_COUNTER_INC(&vm_page_free_count);
++		piano_return_page(mem, pnum, opts);
+ 		break;
+ #if HAS_MTE
+ 	case VM_MEMORY_CLASS_DEAD_TAG_STORAGE:
+@@ -1214,6 +1252,12 @@ vm_page_free_queue_enter(vm_memory_class_t class, vm_page_t mem, ppnum_t pnum)
+ 	}
+ }
+
++void
++vm_page_free_queue_enter(vm_memory_class_t class, vm_page_t mem, ppnum_t pnum)
++{
++	vm_page_free_queue_enter_options(class, mem, pnum, VMP_RELEASE_NONE);
++}
++
+ /*!
+  * @typedef vmp_free_list_result_t
+  *
+@@ -1623,10 +1667,7 @@ vm_page_free_queue_enter_list(vm_page_list_t list, vmp_release_options_t opts)
+ 		}
+ #endif /* CONFIG_SECLUDED_MEMORY */
+
+-		vm_page_free_queue_enter(class, mem, pnum);
+-		if (__improbable(piano_mthp_mode()) && class == VM_MEMORY_CLASS_REGULAR) {
+-			piano_return_page(pnum, opts);
+-		}
++		vm_page_free_queue_enter_options(class, mem, pnum, opts);
+
+ 		switch (class) {
+ 		case VM_MEMORY_CLASS_REGULAR:
+@@ -1725,6 +1766,9 @@ vm_page_free_queue_remove(
+ 	}
+ #endif /* HAS_MTE */
+
++	if (class == VM_MEMORY_CLASS_REGULAR) {
++		piano_take_page(mem, pnum);
++	}
+ 	color = VM_PAGE_GET_COLOR_PNUM(pnum);
+ 	queue = vm_page_free_queue_for_class(class, color);
+ #if CONFIG_SPTM
+@@ -1859,6 +1903,9 @@ vm_page_free_queue_grab(
+
+ 			for (;;) {
+ 				vm_pages_free_mask_clear(index, bit);
++				if (class == VM_MEMORY_CLASS_REGULAR) {
++					piano_take_page(mem, first_pnum + bit);
++				}
+ 				mem->vmp_q_state = q_state;
+ 				vm_page_list_push(&list, mem);
+
+@@ -1886,6 +1933,9 @@ vm_page_free_queue_grab(
+ 		} else
+ #endif /* CONFIG_SPTM */
+ 		{
++			if (class == VM_MEMORY_CLASS_REGULAR) {
++				piano_take_page(mem, VM_PAGE_GET_PHYS_PAGE(mem));
++			}
+ 			/* Set the page to the client's desired queue state. */
+ 			mem->vmp_q_state = q_state;
+ 			vm_page_list_push(&list, mem);
+@@ -2794,6 +2844,15 @@ pmap_startup(
+ 	}
+
+ #if XNU_VM_HAS_LINEAR_PAGES_ARRAY
++	/* Bound the table before stealing vm_pages. Include holes and
++	 * both partial edge blocks for an arbitrary first physical page.
++	 * Stealing memory can only shrink the remaining linear span. */
++	uint32_t blocks = (pmap_free_pages_span() >> 4) + 2;
++	piano_words = (blocks + 63) >> 6;
++	piano_blk_free = pmap_steal_memory(blocks, sizeof(uint8_t));
++	piano_full = pmap_steal_memory(piano_words * sizeof(uint64_t), sizeof(uint64_t));
++	bzero(piano_blk_free, blocks);
++	bzero(piano_full, piano_words * sizeof(uint64_t));
+ 	mem_sz  = ptoa(pmap_free_pages_span());
+ #if HAS_MTE
+ 	if (!mte_enabled())
+@@ -5640,20 +5699,28 @@ piano_grab_run(vm_page_t *pages)
+ 		return false;
+ 	}
+
+-	/* At most eight candidates, including fresh probes even if a
+-	 * backlog of stale suggestions survives the FIFO budget. */
++	/* Discard stale suggestions with one byte lookup. Bound spin
++	 * time independently of the queue depth and physical span. */
+ 	bool got = false;
+-	for (unsigned n = 0; n < 4 && piano_run_count && !got; n++) {
+-		got = piano_claim_run(piano_pop_run(), pages);
++	for (unsigned n = 0; n < 64 && piano_run_count && !got; n++) {
++		ppnum_t base = piano_pop_run();
++		if (piano_blk_free[piano_block(base)] == 16) {
++			got = piano_claim_run(base, pages);
++		}
+ 	}
+ 	bool recycled = got;
+-	for (unsigned n = 0; n < 4 && !got; n++) {
+-		if (piano_cursor < vm_pages_first_pnum ||
+-		    piano_cursor - vm_pages_first_pnum >= vm_pages_count) {
+-			piano_cursor = (vm_pages_first_pnum + 15) & ~15u;
++	for (unsigned n = 0; n < 64 && n < piano_words && !got; n++) {
++		unsigned word = piano_cursor;
++		uint64_t full = piano_full[word];
++		if (full) {
++			unsigned block = (word << 6) + __builtin_ctzll(full);
++			ppnum_t base = ((vm_pages_first_pnum >> 4) + block) << 4;
++			got = piano_claim_run(base, pages);
++			if (got && piano_full[word]) {
++				break;
++			}
+ 		}
+-		got = piano_claim_run(piano_cursor, pages);
+-		piano_cursor += 16;
++		piano_cursor = word + 1 == piano_words ? 0 : word + 1;
+ 	}
+ 	vm_free_page_unlock();
+ 	if (!got) {
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index 6696d58..43912d4 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -28,6 +28,7 @@
+ #define HAS_16BIT_ASID 1
+ #endif
+ #define ARM_ARCH_TIMER
++#define __ARM_RANGE_TLBI__ 1
+
+ #define __ARM_ARCH__              8
+ #define __ARM_VMSA__              8
