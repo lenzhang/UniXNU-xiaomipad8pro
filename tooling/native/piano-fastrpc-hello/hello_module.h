@@ -11,6 +11,18 @@
 // which no directory has, and every loop failed with AEE_EUNABLETOLOAD (0x80000406).
 // This helper maps the library spellings back to the module: "libX_skel.so" and "libX.so" become "X";
 // URIs and bare names pass through; no argument means "calculator".
+//
+// pf_hello_uri then names the module the way a qaic stub does: "file:///lib" X "_skel.so?" X "_skel_invoke".
+// A bare name must not reach the shell for a dynamic module. mod_table_open's parse_uri (0x6f500) fills the
+// URI's file slot (mod+0x44, the pointer; mod+0x48, the length) only for a "file://" name, and leaves it
+// NULL for a bare one. mod_table_close then, around the dlclose of the last reference (0x6d6b0, 0x6d6cc),
+// calls fastrpc_user_heap_get_block_info(..., libname = mod+0x44). That jumps into hprt_get_leaked_blocks,
+// which asserts libname != NULL before any heap-tracking gate (0x4ec68). The assertion ends in
+// qurt_exception_raise_nonfatal(1) (0x4a068), the PD exits, and remote_handle_close answers 0x8000040d
+// (pad1 m187 and m193, both with 0 reverse calls during the close).
+// No "_modver": with "_modver=1.0" the shell takes the symbol as a handle_invoke (mod+0x8) and opens a
+// 64-bit skel handle (0x6c254, 0x6c304). The calculator skel exports only the plain invoke, which this URI
+// keeps on mod+0x4 (0x6c220).
 #ifndef PIANO_FASTRPC_HELLO_MODULE_H
 #define PIANO_FASTRPC_HELLO_MODULE_H
 
@@ -43,6 +55,28 @@ static inline int pf_hello_module(const char *arg, char *out, size_t bytes) {
     if (!n || n >= bytes) return -1;
     memcpy(out, name, n);
     out[n] = 0;
+    return 0;
+}
+
+// 0 with the remote_handle_open name for module in out; -1 when it is empty or does not fit. A "file://"
+// URI passes through as given; any other module X becomes "file:///libX_skel.so?X_skel_invoke".
+static inline int pf_hello_uri(const char *module, char *out, size_t bytes) {
+    if (!out || !bytes) return -1;
+    out[0] = 0;
+    if (!module || !*module) return -1;
+    const size_t n = strlen(module);
+    if (!strncmp(module, "file://", 7)) {
+        if (n >= bytes) return -1;
+        memcpy(out, module, n + 1);
+        return 0;
+    }
+    const size_t need = strlen("file:///lib_skel.so?_skel_invoke") + 2 * n;
+    if (need >= bytes) return -1;
+    memcpy(out, "file:///lib", 11);
+    memcpy(out + 11, module, n);
+    memcpy(out + 11 + n, "_skel.so?", 9);
+    memcpy(out + 20 + n, module, n);
+    memcpy(out + 20 + 2 * n, "_skel_invoke", 13);
     return 0;
 }
 

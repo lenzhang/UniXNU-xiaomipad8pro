@@ -26,6 +26,10 @@ unsigned PD from the device's dsp_a partition and serves the shell's file reques
   (S4-USERLAND.md §2's gate). `hello_module.h` maps a `libX.so` / `libX_skel.so` argument to the module `X`:
   the shell builds `lib<name>_skel.so` from whatever it is given, so `libcalculator.so` would ask for
   `liblibcalculator.so_skel.so` and fail with `AEE_EUNABLETOLOAD` (0x80000406).
+  The open sends the module's qaic-stub URI `file:///libcalculator_skel.so?calculator_skel_invoke`
+  (`pf_hello_uri`, no `_modver`). With the bare name the add still works, but the close kills the PD and
+  answers 0x8000040d: the shell's `mod_table_close` asserts on the URI's NULL file slot around the
+  dlclose (pad1 m187/m193; see `hello_module.h`).
 
 ## Build
 

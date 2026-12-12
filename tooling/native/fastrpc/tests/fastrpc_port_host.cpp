@@ -41,9 +41,20 @@ static void fakeModTable(const char *name, char *file, size_t bytes) {
     snprintf(file, bytes, "lib%s_skel.so", name);
 }
 
+// The calculator's qaic-stub URI (hello_module.h's pf_hello_uri): the name every dynamic open here sends.
+#define CALC_URI "file:///libcalculator_skel.so?calculator_skel_invoke"
+// The shell's PD exit status (uprocess+0x38 set): what every invoke answers once the PD is gone.
+#define PD_EXITED ((int)0x8000040du)
+
 static struct {
     struct PfDspInvokeIn lastIn;
     unsigned missingOpens;
+    // The shell's mod_table: the open's URI file slot (parse_uri, mod+0x44) is set only for a "file://"
+    // name. mod_table_close hands that slot to hprt_get_leaked_blocks around the dlclose, which asserts
+    // libname != NULL (0x4ec68) and raises a PD exception: a bare-name dynamic module kills the PD at close.
+    bool openedWithoutFileSlot;
+    bool pdExited;
+    unsigned pdExits;
     unsigned invokeCalls, allocCalls, freeCalls, mapCalls, unmapCalls, infoCalls, closeCalls;
     int nextTransportError;
     int32_t nextDspStatus;
@@ -56,6 +67,10 @@ static int fakeInvoke(PfTransport *, const struct PfDspInvokeIn *in, struct PfDs
     ++gFake.invokeCalls;
     const uint32_t sc = in->sc;
     memset(out, 0, sizeof *out);
+    if (gFake.pdExited) {                      // the PD is gone: every invoke answers its exit status
+        out->retval = PD_EXITED;
+        return 0;
+    }
     if (gFake.nextTransportError || gFake.nextDspStatus) {
         const int error = gFake.nextTransportError;
         out->retval = gFake.nextDspStatus;
@@ -79,6 +94,7 @@ static int fakeInvoke(PfTransport *, const struct PfDspInvokeIn *in, struct PfDs
         fakeModTable(name, file, sizeof file);
         if (!strcmp(file, "libcalculator_skel.so")) {
             primROut[0] = 21;
+            gFake.openedWithoutFileSlot = strncmp(name, "file://", 7) != 0;
         } else {
             primROut[1] = AEE_EUNABLETOLOAD;           // the DSP's load error: dlopen found no such file
             ++gFake.missingOpens;
@@ -90,6 +106,12 @@ static int fakeInvoke(PfTransport *, const struct PfDspInvokeIn *in, struct PfDs
         REMOTE_SCALARS_INBUFS(sc) == 1 && REMOTE_SCALARS_OUTBUFS(sc) == 2) {   // remotectl close
         CHECK_EQ(*(const uint32_t *)(uintptr_t)in->args[0].ptr, 21);   // primIn[0]: the handle
         CHECK_EQ(*((const uint32_t *)(uintptr_t)in->args[0].ptr + 1), 64);   // primIn[1]: dlerrorLen
+        if (gFake.openedWithoutFileSlot) {      // Assertion libname failed -> qurt_exception_raise_nonfatal
+            gFake.pdExited = true;
+            ++gFake.pdExits;
+            out->retval = PD_EXITED;
+            return 0;
+        }
         uint32_t primROut[1] = {0};
         memcpy((void *)(uintptr_t)in->args[1].ptr, primROut, sizeof primROut);
         return 0;
@@ -199,7 +221,7 @@ static void absent_driver(void)
 static void open_close(void)
 {
     remote_handle h = INVALID_HANDLE;
-    CHECK_S(remote_handle_open("calculator", &h), 0);
+    CHECK_S(remote_handle_open(CALC_URI, &h), 0);
     CHECK_EQ(h, 21);
     CHECK_EQ(gFake.invokeCalls, 1);
     // the open's wire, byte-exact: primIn {namelen incl NUL, 64}, the name's bytes, the outputs marked
@@ -207,7 +229,8 @@ static void open_close(void)
     CHECK_EQ(gFake.lastIn.sc, REMOTE_SCALARS_MAKEX(0, 0, 2, 2, 0, 0));
     CHECK_EQ(gFake.lastIn.n, 4);
     CHECK_S(gFake.lastIn.args[0].length, 8);
-    CHECK_S(gFake.lastIn.args[1].length, strlen("calculator") + 1);
+    CHECK_S(gFake.lastIn.args[1].length, strlen(CALC_URI) + 1);
+    CHECK(!memcmp((const void *)(uintptr_t)gFake.lastIn.args[1].ptr, CALC_URI, strlen(CALC_URI) + 1));
     CHECK_EQ(gFake.lastIn.args[2].length, 8);
     CHECK_EQ(gFake.lastIn.args[3].length, 64);
     // the load error travels as the DSP's code, the handle stays untouched
@@ -262,6 +285,53 @@ static void hello_module(void)
     CHECK(!strcmp(file, "libcalculator_skel.so"));
     fakeModTable("file:///libcalculator_skel.so?calculator_skel_invoke&_modver=1.0", file, sizeof file);
     CHECK(!strcmp(file, "libcalculator_skel.so"));
+    // the open's name: the module's qaic-stub URI, no _modver (the plain skel_invoke, mod+0x4)
+    CHECK_S(pf_hello_uri("calculator", uri, sizeof uri), 0);
+    CHECK(!strcmp(uri, CALC_URI));
+    CHECK(!strstr(uri, "_modver"));
+    fakeModTable(uri, file, sizeof file);
+    CHECK(!strcmp(file, "libcalculator_skel.so"));
+    CHECK_S(pf_hello_uri("file:///libx_skel.so?x_skel_invoke", uri, sizeof uri), 0);   // a URI passes
+    CHECK(!strcmp(uri, "file:///libx_skel.so?x_skel_invoke"));
+    CHECK_S(pf_hello_uri("x", uri, 35), 0);                        // 34 bytes + NUL: fits exactly
+    CHECK(!strcmp(uri, "file:///libx_skel.so?x_skel_invoke"));
+    CHECK_S(pf_hello_uri("x", uri, 34), -1);
+    CHECK_S(pf_hello_uri("", uri, sizeof uri), -1);
+    CHECK_S(pf_hello_uri(nullptr, uri, sizeof uri), -1);
+    CHECK_S(pf_hello_uri("x", nullptr, 64), -1);
+}
+
+// pad1 m187/m193: the hello opened the bare name "calculator", added 2 + 3 = 5, and the close answered
+// 0x8000040d with the PD gone (every later loop: driver absent). The fake shell models mod_table_close's
+// NULL-libname assertion; the hello's URI open closes cleanly, 100 times, with the PD alive.
+static void close_keeps_pd_alive(void)
+{
+    // the bug, modelled: the bare name's close kills the PD
+    remote_handle h = INVALID_HANDLE;
+    CHECK_S(remote_handle_open("calculator", &h), 0);
+    CHECK_S(remote_handle_close(h), PD_EXITED);
+    CHECK_EQ(gFake.pdExits, 1);
+    CHECK_S(remote_handle_open(CALC_URI, &h), PD_EXITED);   // and nothing opens after it
+    gFake.pdExited = false;                                  // the next boot's PD
+    gFake.openedWithoutFileSlot = false;
+    // the fix: the hello's own path, open/add/close 100 times
+    for (unsigned loop = 0; loop < 100; ++loop) {
+        char m[32], uri[96];
+        CHECK_S(pf_hello_module(nullptr, m, sizeof m), 0);
+        CHECK_S(pf_hello_uri(m, uri, sizeof uri), 0);
+        h = INVALID_HANDLE;
+        CHECK_S(remote_handle_open(uri, &h), 0);
+        int a = 2, b = 3, c = 0;
+        remote_arg pra[3];
+        pra[0].buf.pv = &a; pra[0].buf.nLen = sizeof a;
+        pra[1].buf.pv = &b; pra[1].buf.nLen = sizeof b;
+        pra[2].buf.pv = &c; pra[2].buf.nLen = sizeof c;
+        CHECK_S(remote_handle_invoke(h, REMOTE_SCALARS_MAKE(0, 2, 1), pra), 0);
+        CHECK_EQ(c, 5);
+        CHECK_S(remote_handle_close(h), 0);
+    }
+    CHECK_EQ(gFake.pdExits, 1);
+    CHECK(!gFake.pdExited);
 }
 
 // Repeated missing-module opens: each answers the DSP's load error and leaves the handle alone, and the
@@ -277,9 +347,11 @@ static void missing_module_loops(void)
     CHECK_EQ(gFake.missingOpens - before, 100u);
     for (unsigned loop = 0; loop < 100; ++loop) {
         char m[32];
+        char uri[96];
         CHECK_S(pf_hello_module("libcalculator.so", m, sizeof m), 0);
+        CHECK_S(pf_hello_uri(m, uri, sizeof uri), 0);
         remote_handle h = INVALID_HANDLE;
-        CHECK_S(remote_handle_open(m, &h), 0);
+        CHECK_S(remote_handle_open(uri, &h), 0);
         int a = 2, b = 3, c = 0;
         remote_arg pra[3];
         pra[0].buf.pv = &a; pra[0].buf.nLen = sizeof a;
@@ -294,7 +366,7 @@ static void missing_module_loops(void)
 static void invoke_round_trip(int closeError = 0)
 {
     remote_handle h = INVALID_HANDLE;
-    CHECK_S(remote_handle_open("calculator", &h), 0);
+    CHECK_S(remote_handle_open(CALC_URI, &h), 0);
     // the sample's own case: calculator_add(2, 3) -> 5, all inline
     int a = 2, b = 3, c = 0;
     remote_arg pra[3];
@@ -333,7 +405,7 @@ static void mapped_args(void)
     CHECK_EQ(rpcmem_to_fd(m), 1);              // the first fake handle
     m[0] = 0xde; m[1] = 0xad; m[4] = 0x40;
     remote_handle h = INVALID_HANDLE;
-    CHECK_S(remote_handle_open("calculator", &h), 0);
+    CHECK_S(remote_handle_open(CALC_URI, &h), 0);
     // the echo method: one mapped in arg, the DSP answers from the buffer's bytes
     remote_arg pra[1];
     pra[0].buf.pv = m; pra[0].buf.nLen = 512;
@@ -373,10 +445,10 @@ static void reconnect_after_invoke_errors(const PfTransport &server)
     pf_transport_override = &first;
     remote_handle h = INVALID_HANDLE;
     gFake.nextDspStatus = 5;
-    CHECK_S(remote_handle_open("calculator", &h), 5);
+    CHECK_S(remote_handle_open(CALC_URI, &h), 5);
     CHECK_EQ(h, INVALID_HANDLE);
     gFake.nextTransportError = ETIMEDOUT;
-    CHECK_S(remote_handle_open("calculator", &h), ETIMEDOUT);
+    CHECK_S(remote_handle_open(CALC_URI, &h), ETIMEDOUT);
     CHECK_EQ(h, INVALID_HANDLE);
     invoke_round_trip(ETIMEDOUT);
     first.close(&first);
@@ -425,6 +497,7 @@ int main()
     pf_transport_override = &fake;
     open_close();
     hello_module();
+    close_keeps_pd_alive();
     missing_module_loops();
     invoke_round_trip();
     mapped_args();

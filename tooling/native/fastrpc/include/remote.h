@@ -12,6 +12,10 @@
 //     lib<X>_skel.so + <X>_skel_invoke ("calculator" loads libcalculator_skel.so); a library file name is
 //     not a module name ("libcalculator.so" asks for liblibcalculator.so_skel.so and answers
 //     AEE_EUNABLETOLOAD). A file:///<path>?<symbol>&_modver=<v> URI names the file and the entry point.
+//     Open a dynamic module by its URI, never by the bare name: the shell (fastrpc_shell_unsigned_3) keeps
+//     the URI's file slot NULL for a bare name, and mod_table_close's leak check asserts on it around the
+//     dlclose (hprt_get_leaked_blocks 0x4ec68), so the close kills the PD and answers 0x8000040d. The
+//     open itself and the invokes still work. piano-fastrpc-hello sends file:///libX_skel.so?X_skel_invoke.
 //   - createstaticpd/attachguestos/geteventfd names and the control/session interfaces answer
 //     AEE_EUNSUPPORTED: the PD lifecycle is kernel-side at S3.
 //   - remote_handle_invoke returns 0 on success; a transport failure answers a positive errno (EIO, EPIPE,

@@ -5,7 +5,9 @@
 // the kernel's file service), invoke its add method with two inline ints and one inline output, close.
 // calculator_add(2, 3) = 5 is the call the kernel trace and the counters are read against.
 // Usage: piano-fastrpc-hello [module]     (default calculator: the shell loads libcalculator_skel.so; a
-// "libX.so" or "libX_skel.so" argument is taken as module X, see hello_module.h)
+// "libX.so" or "libX_skel.so" argument is taken as module X, see hello_module.h). The open sends the
+// module's qaic-stub URI file:///libX_skel.so?X_skel_invoke: a bare name crashes the PD at the close
+// (hello_module.h, 0x8000040d on pad1 m187 and m193).
 #include "hello_module.h"
 #include <remote.h>
 #include <AEEStdErr.h>
@@ -19,9 +21,9 @@ static int aeeCode(int rc, char *out, size_t bytes) {
     return snprintf(out, bytes, "%d (0x%x)", rc, (unsigned)rc) > 0;
 }
 
-static int calculator(const char *lib) {
+static int calculator(const char *lib, const char *uri) {
     remote_handle h = INVALID_HANDLE;
-    int rc = remote_handle_open(lib, &h);
+    int rc = remote_handle_open(uri, &h);
     if (rc == AEE_ECONNREFUSED) {
         fprintf(stderr, "piano-fastrpc-hello: the PianoFastrpc driver is absent (no CDSP user client)\n");
         return 2;
@@ -29,7 +31,7 @@ static int calculator(const char *lib) {
     if (rc) {
         char code[32];
         aeeCode(rc, code, sizeof code);
-        fprintf(stderr, "piano-fastrpc-hello: remote_handle_open(%s) failed: %s\n", lib, code);
+        fprintf(stderr, "piano-fastrpc-hello: remote_handle_open(%s) failed: %s\n", uri, code);
         if (rc == AEE_EUNABLETOLOAD && strncmp(lib, "file://", 7))
             fprintf(stderr, "piano-fastrpc-hello: the shell found no lib%s_skel.so on ADSP_LIBRARY_PATH (the kernel's "
                     "libdir, then /private/var/piano/npu-dsp)\n", lib);
@@ -67,8 +69,8 @@ static int calculator(const char *lib) {
 }
 
 int main(int argc, char **argv) {
-    char lib[128];
-    if (pf_hello_module(argc > 1 ? argv[1] : NULL, lib, sizeof lib)) {
+    char lib[128], uri[320];
+    if (pf_hello_module(argc > 1 ? argv[1] : NULL, lib, sizeof lib) || pf_hello_uri(lib, uri, sizeof uri)) {
         fprintf(stderr, "piano-fastrpc-hello: not a module name: %s\n", argv[1]);
         return 64;
     }
@@ -78,7 +80,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     pf_transport_override = transport;
-    const int rc = calculator(lib);
+    const int rc = calculator(lib, uri);
     pf_transport_override = NULL;
     const kern_return_t closed = IOServiceClose((io_connect_t)transport->ctx);
     free(transport);
