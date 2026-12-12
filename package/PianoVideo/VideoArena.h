@@ -572,7 +572,7 @@ inline bool buildArena(vsmmu::Tables &t, const Layout &layout, const uint64_t *p
     const unsigned r = layout.runOf(b.off);
     if (!b.capacity || b.base != layout.runBase(r) || b.runOff != (r ? layout.split : 0) || (b.off & 16383) || b.off < guardEnd)
       return refuse(ArenaMapFail::Placement, n);
-    if (layout.pixelBank && ((b.port == 2) != (r != 0))) return refuse(ArenaMapFail::Placement, n);
+    if (layout.pixelBank && (b.pixelData() != (r != 0))) return refuse(ArenaMapFail::Placement, n);
     guardEnd = b.off + ((uint64_t(b.capacity) + 16383) & ~16383ull) + 16384;
     if (guardEnd > layout.bytes) return refuse(ArenaMapFail::Guard, n);
     if (layout.runOf(uint32_t(guardEnd - 1)) != r) return refuse(ArenaMapFail::RunCross, n);   // a buffer and its guard stay inside one run

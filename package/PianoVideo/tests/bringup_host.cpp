@@ -2048,7 +2048,8 @@ static void testEncoderPixelBank()
       const auto *b = layout->find(v[0], v[1]);
       const uint32_t port = v[0] == enc::BufRaw || v[0] == enc::BufVpss ? enc::PortRaw
                           : v[0] == enc::BufArp ? enc::PortNone : enc::PortBitstream;
-      const bool pixel = port == enc::PortRaw;
+      // The DMA stream is independent of the gen2 registration port for recon.
+      const bool pixel = v[0] == enc::BufDpb || v[0] == enc::BufRaw || v[0] == enc::BufVpss;
       const uint16_t sid = pixel ? 0x1947 : 0x1940;
       const auto &core = *run.b;
       const auto &table = pixel ? core.dma.pixel : core.tables;

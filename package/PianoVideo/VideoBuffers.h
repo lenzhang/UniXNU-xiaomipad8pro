@@ -81,6 +81,9 @@ struct Buffer {
   uint32_t base = kArenaBase;   // the IOVA of the start of the buffer's run
   uint32_t runOff = 0;          // the layout offset where that run starts (0, or Layout::split for the pixel run)
   uint32_t iova() const { return base + (off - runOff); }
+  // Encoder reconstruction (SCRATCH_2) is registered on the bitstream
+  // port, but the codec accesses its DPB through the pixel stream.
+  bool pixelData() const { return port == 2 || type == Dpb; }
 };
 struct Layout {
   Buffer buf[kSlots] = {};
@@ -272,13 +275,13 @@ struct Layout {
         return false;
     return used == decoderInputs + 1 + 2 * scratchCount() + 2 * maxN();
   }
-  // HFI RAW-port buffers belong to the pixel context, including encoder RAW/VPSS.
+  // Group RAW, VPSS and reconstruction by DMA stream, preserving their HFI ports.
   // Keep surface-only RAW slots at the end so the backing descriptor ends before them.
   bool splitBanks(bool directOutput)
   {
     if (!used || used > kSlots) return false;
     const auto rank = [directOutput](const Buffer &b) {
-      return b.port != 2 ? 0u : directOutput && b.type == Raw && b.index != 0 ? 2u : 1u;
+      return !b.pixelData() ? 0u : directOutput && b.type == Raw && b.index != 0 ? 2u : 1u;
     };
     for (unsigned i = 1; i < used; ++i) {
       const Buffer b = buf[i];
