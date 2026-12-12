@@ -903,10 +903,11 @@ void pipelinedCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_vie
 
 void windowCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view scenario)
 {
-    const bool busy = scenario == "window-busy";
-    const bool timeout = scenario == "window-timeout" || scenario == "window-joined-timeout";
+    const bool busy = scenario.ends_with("-busy");
+    const bool timeout = scenario.ends_with("-timeout");
+    const bool split = scenario == "window-joined-split-timeout";
     const bool joined = scenario.starts_with("window-joined");
-    const unsigned submits = joined ? 1 : 4;
+    const unsigned submits = split ? 3 : joined ? 1 : 4;
     auto queue = [device newCommandQueue];
     auto pipeline = [device newComputePipelineStateWithFunction:[shaders newFunctionWithName:@"generic_private"]
                                                           error:nil];
@@ -925,7 +926,7 @@ void windowCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view s
     id<MTLCommandBuffer> commands[4];
     for (unsigned i = 0; i < 4; ++i) {
         commands[i] = [queue commandBuffer];
-        encode(commands[i], 1);
+        encode(commands[i], split && i == 0 ? 65 : 1);
         [commands[i] addCompletedHandler:^(id<MTLCommandBuffer>) { order = order * 10 + i + 1; }];
         [commands[i] enqueue];
     }
@@ -947,7 +948,8 @@ void windowCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view s
                 "four-slot command status");
     }
     const auto after = readStats();
-    require(order == 1234 && after.waits == before.waits + (busy ? 4 : 1) &&
+    require(order == 1234 && after.compute == before.compute + submits &&
+            after.waits == before.waits + (busy ? submits : 1) &&
             after.retired == before.retired + (timeout ? 0 : submits) &&
             after.dependencyBarriers == before.dependencyBarriers + (joined && !timeout ? 3 : 0),
             "four-slot retirement order or command boundary lost");
@@ -970,7 +972,7 @@ void windowCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view s
         [graph[4] waitUntilCompleted];
         auto grouped = readStats();
         require(order == 12345 && grouped.compute == after.compute + 7 &&
-                grouped.retired == after.retired + 7 && grouped.waits == after.waits + 2 &&
+                grouped.retired == after.retired + 7 && grouped.waits == after.waits + (busy ? 7 : 2) &&
                 grouped.dispatches == after.dispatches + 325 &&
                 grouped.dependencyBarriers == after.dependencyBarriers + 318,
                 "split leader failed to share its last wait with queued followers");
@@ -1969,7 +1971,8 @@ int main(int argc, char** argv)
             offer = symbol<decltype(&piano_phase3_host_offer)>("piano_phase3_host_offer");
             setup(scenario == "rt-fuse" ? DirectHostMode::no_rt : scanout ? DirectHostMode::scanout : legacy ? DirectHostMode::legacy :
                   scenario == "timeout" || scenario.ends_with("-timeout") ? DirectHostMode::timeout :
-                  scenario == "pipeline-busy" || scenario == "window-busy" ? DirectHostMode::single_slot :
+                  scenario == "pipeline-busy" || scenario == "window-busy" || scenario == "window-joined-busy" ?
+                      DirectHostMode::single_slot :
                   scenario == "batched" || scenario == "pipeline" || scenario == "window" ||
                   scenario == "window-joined" ? DirectHostMode::hold_fence : DirectHostMode::native);
             NSString* executable = [@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetal"];
