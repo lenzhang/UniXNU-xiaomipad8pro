@@ -43,12 +43,18 @@ masked_tile_uses(nir_alu_instr *select)
              * Stop at the first proven mask. In particular, a shuffle or
              * collective cannot propagate an inactive value past it. */
             nir_cf_node *parent = use->block->cf_node.parent;
-            if (parent->type == nir_cf_node_if) {
+            bool guarded = false;
+            while (parent->type == nir_cf_node_if) {
                nir_if *branch = nir_cf_node_as_if(parent);
                if (nir_block_dominates(nir_if_first_then_block(branch), use->block) &&
-                   tile_implies(branch->condition.ssa, live, path, 0))
-                  continue;
+                   tile_implies(branch->condition.ssa, live, path, 0)) {
+                  guarded = true;
+                  break;
+               }
+               parent = parent->parent;
             }
+            if (guarded)
+               continue;
             if (use->type != nir_instr_type_alu)
                return false;
             nir_alu_instr *alu = nir_instr_as_alu(use);

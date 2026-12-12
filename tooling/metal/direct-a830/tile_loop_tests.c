@@ -426,7 +426,7 @@ check_guarded_store(unsigned second, bool join, bool merge)
    ralloc_free(b.shader);
 }
 
-enum feedback { MASKED, GUARDED, BOOLEAN, EXPOSED, STALE, CROSS_LANE, INVERTED };
+enum feedback { MASKED, GUARDED, NESTED, BOOLEAN, EXPOSED, STALE, CROSS_LANE, INVERTED };
 
 static void
 check_feedback(enum feedback kind)
@@ -446,17 +446,66 @@ check_feedback(enum feedback kind)
       out = nir_b2i32(&b, nir_iand(&b, nir_ieq_imm(&b, out, 7), live));
    else if (kind == INVERTED)
       out = nir_bcsel(&b, live, zero, out);
-   else if (kind != EXPOSED && kind != GUARDED)
+   else if (kind != EXPOSED && kind != GUARDED && kind != NESTED)
       out = nir_bcsel(&b, live, out, zero);
-   if (kind == GUARDED)
+   if (kind == GUARDED || kind == NESTED)
       nir_push_if(&b, live);
+   if (kind == NESTED)
+      nir_push_if(&b, nir_ine(&b, lane, zero));
    nir_store_shared(&b, out, nir_ishl_imm(&b, lane, 2), .align_mul = 4);
-   if (kind == GUARDED)
+   if (kind == NESTED)
+      nir_pop_if(&b, NULL);
+   if (kind == GUARDED || kind == NESTED)
       nir_pop_if(&b, NULL);
    nir_break_if(&b, live);
    backedge(&b, loop, old, sel);
    nir_pop_loop(&b, loop);
    CHECK(drop_inactive_tiles(b.shader) == (kind <= BOOLEAN));
+   ralloc_free(b.shader);
+}
+
+enum completion_case { PARTITION, REVERSED_TEST, WRONG_EXIT, EARLY_EXIT, LOST_LANES,
+                       WRONG_INITIAL, WRONG_REDUCTION, LITERAL_ZERO, LITERAL_ONE };
+
+static void
+check_completion(enum completion_case kind)
+{
+   nir_builder b = fixture();
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *initial = nir_ult_imm(&b, lane, 32);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *one = nir_imm_int(&b, 1);
+   nir_def *address = nir_imm_int(&b, 10752);
+   nir_def *start = nir_imm_bool(&b, kind == WRONG_INITIAL);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *live = counter(&b, loop, initial);
+   nir_phi_instr *done = counter(&b, loop, start);
+   nir_store_shared(&b, zero, address, .align_mul = 4, .access = ACCESS_ATOMIC);
+   barrier(&b, nir_var_mem_shared);
+   nir_def *bit = kind == LITERAL_ZERO ? zero : kind == LITERAL_ONE ? one : nir_b2i32(&b, &live->def);
+   nir_shared_atomic(&b, 32, address, bit,
+                     .atomic_op = kind == WRONG_REDUCTION ? nir_atomic_op_ixor : nir_atomic_op_ior);
+   barrier(&b, nir_var_mem_shared);
+   nir_def *word = nir_load_shared(&b, 1, 32, address, .align_mul = 4, .access = ACCESS_ATOMIC);
+   barrier(&b, nir_var_mem_shared);
+   nir_break_if(&b, nir_ieq(&b, word, kind == WRONG_EXIT ? one : zero));
+   if (kind == EARLY_EXIT)
+      nir_break_if(&b, initial);
+   nir_def *keep = nir_ine_imm(&b, lane, 2);
+   nir_def *stop = nir_inot(&b, keep);
+   nir_def *next = nir_iand(&b, &live->def, kind == REVERSED_TEST ? stop : keep);
+   nir_def *retire = nir_iand(&b, &live->def, kind == LOST_LANES ? keep :
+                              kind == REVERSED_TEST ? keep : stop);
+   nir_def *update = nir_ior(&b, retire, &done->def);
+   backedge(&b, loop, done, update);
+   backedge(&b, loop, live, next);
+   nir_pop_loop(&b, loop);
+   nir_def *out = nir_b2i32(&b, &done->def);
+   CHECK(fold_empty_tile_votes(b.shader) == (kind == LITERAL_ZERO));
+   CHECK(forward_tile_completion(b.shader) == (kind <= REVERSED_TEST));
+   CHECK(tile_operand(out, nir_op_b2i32, 0) == (kind <= REVERSED_TEST ? initial : &done->def));
+   CHECK(tile_operand(update, nir_op_ior, 1) == &done->def);
+   CHECK(!forward_tile_completion(b.shader));
    ralloc_free(b.shader);
 }
 
@@ -1017,6 +1066,8 @@ int main(void)
    check_guarded_store(256, false, false);
    for (enum feedback kind = MASKED; kind <= INVERTED; ++kind)
       check_feedback(kind);
+   for (enum completion_case kind = PARTITION; kind <= LITERAL_ONE; ++kind)
+      check_completion(kind);
    for (enum empty_case kind = EMPTY_MASK; kind <= LATE_EXIT; ++kind)
       check_empty_vote(kind);
    for (enum vote_case kind = DEDICATED; kind <= INTERPOSED; ++kind)

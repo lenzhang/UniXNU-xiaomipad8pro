@@ -23,7 +23,7 @@ struct tile_vote {
 };
 
 static bool
-match_tile_vote(nir_instr *instr, unsigned bytes, struct tile_vote *vote)
+match_vote_sequence(nir_instr *instr, unsigned bytes, struct tile_vote *vote, bool constant)
 {
    if (instr->type != nir_instr_type_intrinsic)
       return false;
@@ -39,16 +39,23 @@ match_tile_vote(nir_instr *instr, unsigned bytes, struct tile_vote *vote)
    if (!tile_barrier(first))
       return false;
    nir_instr *cast = nir_instr_next(first);
-   if (!cast || cast->type != nir_instr_type_alu)
-      return false;
-   nir_def *v = &nir_instr_as_alu(cast)->def;
-   nir_def *predicate = tile_operand(v, nir_op_b2i32, 0);
-   nir_instr *op = nir_instr_next(cast);
-   if (!predicate || v->num_components != 1 || !op || op->type != nir_instr_type_intrinsic)
+   nir_def *predicate = NULL;
+   nir_instr *op = cast;
+   if (!constant) {
+      if (!cast || cast->type != nir_instr_type_alu)
+         return false;
+      nir_def *v = &nir_instr_as_alu(cast)->def;
+      predicate = tile_operand(v, nir_op_b2i32, 0);
+      if (!predicate || v->num_components != 1)
+         return false;
+      op = nir_instr_next(cast);
+   }
+   if (!op || op->type != nir_instr_type_intrinsic)
       return false;
    nir_intrinsic_instr *atomic = nir_instr_as_intrinsic(op);
    if (atomic->intrinsic != nir_intrinsic_shared_atomic ||
-       nir_intrinsic_atomic_op(atomic) != nir_atomic_op_ior || atomic->src[1].ssa != v ||
+       nir_intrinsic_atomic_op(atomic) != nir_atomic_op_ior ||
+       (constant ? !air_literal(atomic->src[1].ssa, 0) : atomic->src[1].ssa != nir_instr_def(cast)) ||
        !nir_def_is_unused(&atomic->def) || !vote_word(atomic, &other) || other != word)
       return false;
    nir_instr *middle = nir_instr_next(op);
@@ -65,6 +72,12 @@ match_tile_vote(nir_instr *instr, unsigned bytes, struct tile_vote *vote)
 
    *vote = (struct tile_vote){first, op, middle, load, predicate};
    return true;
+}
+
+static bool
+match_tile_vote(nir_instr *instr, unsigned bytes, struct tile_vote *vote)
+{
+   return match_vote_sequence(instr, bytes, vote, false);
 }
 
 /* After explicit IO lowering these are all possible Direct shared
@@ -243,40 +256,99 @@ merge_tile_joins(nir_shader *nir)
    return nir_progress(progress, impl, nir_metadata_control_flow);
 }
 
-/* A workgroup OR of an initially empty active mask cannot reach its
- * backedge when a zero result breaks immediately. This is a first-trip
- * proof, independent of the latch expression. Keep the visible clear
- * and the joins, including their ordering of unrelated shared accesses. */
+/* A false initial predicate cannot reach its backedge if a zero
+ * workgroup OR breaks immediately. Check the actual branch and the
+ * header (a break from a nested loop would not suffice). */
+static nir_loop *
+tile_vote_loop(nir_block *block, struct tile_vote *vote, nir_def **initial, nir_def **step)
+{
+   nir_if *exit = nir_block_get_following_if(block);
+   if (!exit || !nir_block_ends_in_break(nir_if_first_then_block(exit)))
+      return NULL;
+   nir_def *cmp = exit->condition.ssa;
+   if (tile_operand(cmp, nir_op_ieq, 0) != &vote->load->def ||
+       !air_literal(tile_operand(cmp, nir_op_ieq, 1), 0))
+      return NULL;
+   nir_loop *loop = tile_recurrence(vote->predicate, initial, step);
+   return loop && nir_loop_first_block(loop) == block ? loop : NULL;
+}
+
+/* Keep the visible clear and joins. The next round of constant
+ * folding can expose another empty vote as a literal atomic OR(0). */
 static bool
 fold_empty_tile_votes(nir_shader *nir)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    if (!impl->structured || nir->info.shared_size < 4)
       return false;
-
    bool progress = false;
    nir_foreach_block(block, impl) {
-      nir_if *exit = nir_block_get_following_if(block);
-      if (!exit || !nir_block_ends_in_break(nir_if_first_then_block(exit)))
-         continue;
-      nir_def *cmp = exit->condition.ssa;
-      nir_def *word = tile_operand(cmp, nir_op_ieq, 0);
-      if (!word || !air_literal(tile_operand(cmp, nir_op_ieq, 1), 0))
-         continue;
       nir_foreach_instr(instr, block) {
          struct tile_vote vote;
-         if (!match_tile_vote(instr, nir->info.shared_size, &vote) ||
-             word != &vote.load->def)
-            continue;
-         nir_def *init, *step;
-         nir_loop *loop = tile_recurrence(vote.predicate, &init, &step);
-         if (!loop || nir_loop_first_block(loop) != block ||
-             !nir_def_is_const(init) || nir_scalar_as_bool(nir_get_scalar(init, 0)))
-            continue;
-         nir_def_replace(word, nir_instr_as_intrinsic(instr)->src[0].ssa);
+         if (!match_vote_sequence(instr, nir->info.shared_size, &vote, true)) {
+            nir_def *init, *step;
+            if (!match_tile_vote(instr, nir->info.shared_size, &vote) ||
+                !tile_vote_loop(block, &vote, &init, &step) ||
+                !nir_def_is_const(init) || nir_scalar_as_bool(nir_get_scalar(init, 0)))
+               continue;
+         }
+         nir_def_replace(&vote.load->def, nir_instr_as_intrinsic(instr)->src[0].ssa);
          nir_instr_remove(vote.op);
          progress = true;
-         break;
+      }
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+/* A workgroup loop partitions its initial mask into pending and
+ * completed lanes. Each iteration sends exactly the retiring lanes
+ * from one set to the other. At the sole exit no pending bit is set,
+ * so the completed mask there is precisely the initial mask. Process
+ * inner loops first to expose the same partition in the parent. */
+static bool
+forward_tile_completion(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl->structured || nir->info.shared_size < 4)
+      return false;
+   nir_metadata_require(impl, nir_metadata_dominance);
+   bool progress = false;
+   nir_foreach_block_reverse(block, impl) {
+      nir_def *initial, *step;
+      nir_loop *loop = NULL;
+      struct tile_vote vote;
+      nir_foreach_instr(instr, block) {
+         if (match_tile_vote(instr, nir->info.shared_size, &vote) &&
+             (loop = tile_vote_loop(block, &vote, &initial, &step)))
+            break;
+      }
+      if (!loop)
+         continue;
+      nir_def *live = vote.predicate;
+      if (nir_block_num_preds(nir_loop_successor_block(loop)) != 1 ||
+          tile_operand(step, nir_op_iand, 0) != live)
+         continue;
+      nir_def *keep = tile_operand(step, nir_op_iand, 1);
+      if (!keep)
+         continue;
+      nir_foreach_phi(phi, block) {
+         nir_def *done = &phi->def, *start, *update;
+         if (done->num_components != 1 || done->bit_size != 1 ||
+             tile_recurrence(done, &start, &update) != loop ||
+             !nir_def_is_const(start) || nir_scalar_as_bool(nir_get_scalar(start, 0)) ||
+             tile_operand(update, nir_op_ior, 1) != done)
+            continue;
+         nir_def *retire = tile_operand(update, nir_op_ior, 0);
+         nir_def *stop = tile_operand(retire, nir_op_iand, 1);
+         if (!stop || tile_operand(retire, nir_op_iand, 0) != live ||
+             (tile_operand(keep, nir_op_inot, 0) != stop && tile_operand(stop, nir_op_inot, 0) != keep))
+            continue;
+         nir_foreach_use_including_if_safe(src, done) {
+            if (nir_block_dominates(nir_loop_successor_block(loop), nir_src_get_block(src))) {
+               nir_src_rewrite(src, initial);
+               progress = true;
+            }
+         }
       }
    }
    return nir_progress(progress, impl, nir_metadata_control_flow);
