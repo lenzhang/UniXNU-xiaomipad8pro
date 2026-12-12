@@ -10,7 +10,8 @@ import sys
 
 COLUMNS = ("pipelines", "static_inputs", "static_isam", "ibs", "dispatches",
            "inputs", "isam", "cached_dispatches", "waits", "retired_ibs",
-           "publish_bytes", "acquire_bytes", "pipelined")
+           "publish_bytes", "acquire_bytes", "pipelined", "dependencies", "explicit_barriers",
+           "timed_waits", "wait_ns")
 
 
 def analyze(lines, tag=None):
@@ -31,6 +32,9 @@ def analyze(lines, tag=None):
             # still start an IB or use a shader that needs serial framing.
             if " pipelined=1 " in line:
                 rows[workload]["pipelined"] += 1
+            if " first=0 " in line and " dependency=1 " in line:
+                rows[workload]["dependencies"] += 1
+                rows[workload]["explicit_barriers"] += int(" barrier=1 " in line)
             if tag is not None and line.startswith(f"direct-dispatch tag={tag} "):
                 print(line.rstrip(), file=sys.stderr)
             continue
@@ -51,6 +55,10 @@ def analyze(lines, tag=None):
                        isam=int(fields["isam"]), cached_dispatches=int(fields["cached"]),
                        publish_bytes=int(fields["publish"]))
         else:
+            if "wait_ns" in fields:
+                row.update(timed_waits=1, wait_ns=int(fields["wait_ns"]))
+                if tag is not None and fields.get("last_tag") == str(tag):
+                    print(line.rstrip(), file=sys.stderr)
             row.update(waits=1, retired_ibs=int(fields["count"]),
                        acquire_bytes=int(fields["acquire"]))
     return rows

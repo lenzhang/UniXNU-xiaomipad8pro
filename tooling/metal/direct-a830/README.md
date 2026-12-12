@@ -37,6 +37,21 @@ reflection in memory. The emitted SPIR-V retains its original specialization
 constants. Offline MSL compilation calls `xcrun metal` and `xcrun metallib`.
 Precompiled libraries run with the staged artifacts alone.
 
+## Metal SIMD group matrix products
+
+For a row or column read that replaces up to three low lane bits with
+constants, Direct selects from constant XOR shuffles of the original
+32-bit value. This avoids ir3's loop over distinct relative lane offsets.
+The high bits keep each read inside its Metal SIMD group. Reads only
+share results inside a basic block. Dynamic lane expressions retain the
+standard lowering. The multiply and accumulation order is unchanged.
+
+The host suite checks the lowered NIR for both halves of a wave and
+disassembles an AIR matrix product. Apple Metal runs two independent
+products against a CPU reference. The c179 bundle harness also runs
+`mps-super-resolution`, a 192×192 convolution, ReLU and 2× resize, through
+MPSGraph and the simulated Direct transport.
+
 ## Sampling XR10 client surfaces
 
 The c179 Direct device keeps `supportsExtendedXR10Formats` off for SDR
@@ -245,6 +260,12 @@ IBs. The exit profile also counts failed waits. Its microsecond fields measure
 host wall time inside cache calls, Submit (including Busy attempts) and
 WaitFence. They exclude scheduling and compilation, and can overlap GPU work.
 The longest wait tag belongs to the last IB in its retirement prefix.
+With both diagnostics enabled, `timed_waits` and `wait_ns` cover successful
+prefix waits. The analyzer prints the prefix ending at the requested tag.
+A prefix duration cannot identify one shader's execution time. The
+`dependencies` count excludes first launches. Its `explicit_barriers`
+subset includes boundaries requested by the encoder or a preceding blit.
+Logs missing the new fields contribute zero to these columns.
 
 ## NativeAdrenoMetal handoff
 
