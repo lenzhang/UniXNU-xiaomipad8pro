@@ -41,6 +41,10 @@ static int pack_answer = SsrPackOk, pack_not_yet;
 static struct {
     uint32_t messages, attaches, opens, registers, closes, inits, mmaps, releases;
     int refuse_attach, ignore_attach, refuse_open, refuse_send;
+    /* the init handle's fd maps (MEM_MAP 10 / MEM_UNMAP 11): what the DSP holds, by fd */
+    uint32_t memmaps, memunmaps;
+    int refuse_memmap, refuse_memunmap;
+    struct {uint32_t fd; uint64_t page, bytes, vaddr; const uint8_t *mem; int live;} fdmap[8];
     int next2_error[4], next2_errors;
     uint32_t attached;                 /* the process id */
     int waiting;                       /* a next2 is in: its fields below */
@@ -220,6 +224,52 @@ static int op_send(void *x, const uint8_t *m, uint32_t length)
         CHECK(heap >= arena + SSR_CALL_BYTES);
         dsp.mmaps++;
         wr64(v[2].p, 0xe0000000ull + (page & 0xfffff));
+        respond(ctx, 0);
+        return 0;
+    }
+    if (handle == 1 && method == 10) {                   /* MEM_MAP: req, pages, an empty pages arg, rsp (Linux fastrpc_req_mem_map) */
+        CHECK(audio && pid == 0 && in == 3 && out == 1 && v[0].length == 32 && v[1].length == 16 && !v[2].length && v[3].length == 8);
+        const uint32_t fd = rd32(v[0].p + 4);
+        CHECK(rd32(v[0].p) == PROCESS && fd >= SSR_FD_MAP_BASE && rd32(v[0].p + 8) == 0 && rd32(v[0].p + 12) == 2);
+        CHECK(rd64(v[0].p + 16) == 0 && rd32(v[0].p + 24) == 16 && rd32(v[0].p + 28) == 0);
+        const uint64_t page = rd64(v[1].p), bytes = rd64(v[1].p + 8);
+        CHECK(bytes && !(bytes & 0xfff) && !(page & 0xfff));
+        const uint8_t *mem = memory(page, bytes);
+        CHECK(mem >= arena + SSR_CALL_BYTES && mem + bytes <= arena + 0x300000);
+        unsigned slot = 0;
+        for (unsigned i = 0; i < 8; ++i) CHECK(!dsp.fdmap[i].live || dsp.fdmap[i].fd != fd);   /* an fd is never mapped twice */
+        while (slot < 8 && dsp.fdmap[slot].live) slot++;
+        CHECK(slot < 8);
+        dsp.memmaps++;
+        if (dsp.refuse_memmap) {
+            dsp.refuse_memmap--;
+            respond(ctx, (int32_t)0x8000040e);
+            return 0;
+        }
+        const uint64_t vaddr = 0xf0000000ull + (page & 0xfffff);
+        dsp.fdmap[slot].fd = fd;
+        dsp.fdmap[slot].page = page;
+        dsp.fdmap[slot].bytes = bytes;
+        dsp.fdmap[slot].vaddr = vaddr;
+        dsp.fdmap[slot].mem = mem;
+        dsp.fdmap[slot].live = 1;
+        wr64(v[3].p, vaddr);
+        respond(ctx, 0);
+        return 0;
+    }
+    if (handle == 1 && method == 11) {                   /* MEM_UNMAP: {client, fd, vaddr, len} */
+        CHECK(audio && pid == 0 && in == 1 && out == 0 && v[0].length == 24 && rd32(v[0].p) == PROCESS);
+        const uint32_t fd = rd32(v[0].p + 4);
+        unsigned slot = 0;
+        while (slot < 8 && !(dsp.fdmap[slot].live && dsp.fdmap[slot].fd == fd)) slot++;
+        CHECK(slot < 8 && rd64(v[0].p + 8) == dsp.fdmap[slot].vaddr && rd64(v[0].p + 16) == dsp.fdmap[slot].bytes);
+        dsp.memunmaps++;
+        if (dsp.refuse_memunmap) {
+            dsp.refuse_memunmap--;
+            respond(ctx, (int32_t)0x80000401);
+            return 0;
+        }
+        dsp.fdmap[slot].live = 0;
         respond(ctx, 0);
         return 0;
     }
@@ -467,6 +517,30 @@ static int32_t std_fseek(uint32_t fd, int32_t offset, uint32_t whence)
     const void *in[1] = {prim};
     const uint32_t in_n[1] = {12};
     return dsp_call(STD, 9, in, in_n, 1, 0, 0);
+}
+/* fopen_with_env_fd (36) and fopen_fd (34), the b41 loader's first try for every library; fclose_fd (35). */
+static int32_t std_fopen_fd(int env, const char *name, const char *mode, uint32_t *fd, uint32_t *size)
+{
+    const char *var = "ADSP_LIBRARY_PATH";
+    const uint32_t name_n = (uint32_t)strlen(name) + 1, mode_n = (uint32_t)strlen(mode) + 1;
+    const uint32_t prim_env[5] = {36, (uint32_t)strlen(var) + 1, 2, name_n, mode_n}, prim[3] = {34, name_n, mode_n};
+    const void *in_env[5] = {prim_env, var, ";", name, mode}, *in[3] = {prim, name, mode};
+    const uint32_t in_n_env[5] = {20, prim_env[1], 2, name_n, mode_n}, in_n[3] = {12, name_n, mode_n}, out_n[1] = {8};
+    const int32_t rc = env ? dsp_call(STD, 36, in_env, in_n_env, 5, out_n, 1) : dsp_call(STD, 34, in, in_n, 3, out_n, 1);
+    if (!rc) {*fd = rd32(reply.out[0]); *size = rd32(reply.out[0] + 4);}
+    return rc;
+}
+static int32_t std_fclose_fd(uint32_t fd)
+{
+    const uint32_t prim[2] = {35, fd};
+    const void *in[1] = {prim};
+    const uint32_t in_n[1] = {8};
+    return dsp_call(STD, 35, in, in_n, 1, 0, 0);
+}
+static int dsp_maps(uint32_t fd)
+{
+    for (unsigned i = 0; i < 8; ++i) if (dsp.fdmap[i].live && dsp.fdmap[i].fd == fd) return (int)i;
+    return -1;
 }
 static int32_t std_named(uint32_t method, const char *name, uint32_t out_bytes)    /* opendir, stat, fileExists: name in, one out buffer */
 {
@@ -1152,6 +1226,70 @@ static void record_rpc(const char *line, int failed)
     if (failed) strcpy(failure, line);
 }
 
+/* The b41 loader's fd path (pad1 m180): eai_service dlopens the island library RTLD_SHARED|RTLD_NOW (0x802), and _rtld_map_object_ex
+ * refuses a shared object that has no memio context ("ctx is NULL", 0xa014d354 -> 0xa014d460); only a fopen_with_env_fd answered with
+ * an fd the init handle mapped gives one. Each library is served the Android way: its bytes in the heap's top pages, MEM_MAP'ed with
+ * the FD flag, {fd, size} answered; fclose_fd unmaps it and the pages are free again. What does not fit, or a map the DSP refuses,
+ * answers 20 and the loader falls back to the streams. */
+static void audio_fd_maps(const uint8_t *files)
+{
+    const uint32_t heap = 0x300000 - SSR_CALL_BYTES;
+    uint32_t island_fd, island_size, eai_fd, eai_size, fd, size;
+    SspEntry island, eai;
+    ssp_entry(&core.pack, (uint32_t)ssp_find(&core.pack, "/vendor/dsp/adsp/libQnnLpaiIslandV79_v5.so"), &island);
+    ssp_entry(&core.pack, (uint32_t)ssp_find(&core.pack, "/vendor/dsp/adsp/libeai_service.so"), &eai);
+    const uint64_t island_pages = (island.size + 0xfff) & ~0xfffull, eai_pages = (eai.size + 0xfff) & ~0xfffull;
+    const uint32_t opens = core.status.opens, maps = core.status.fd_maps, log = core.cfg.log;
+    core.cfg.log = 2;                                     /* the map lines are the ordinary (rationed) log's */
+    /* the island library: the relative name ADSP_LIBRARY_PATH resolves, mapped at the heap's top */
+    CHECK(!std_fopen_fd(1, "./libQnnLpaiIslandV79_v5.so", "r", &island_fd, &island_size));
+    CHECK(island_fd == SSR_FD_MAP_BASE && island_size == island.size && dsp.memmaps == 1);
+    int slot = dsp_maps(island_fd);
+    CHECK(slot >= 0 && dsp.fdmap[slot].bytes == island_pages);
+    CHECK(dsp.fdmap[slot].page == ((uint64_t)SSR_CONTEXT_BANK << 32 | (ARENA_PA + SSR_CALL_BYTES + heap - island_pages)));
+    CHECK(!memcmp(dsp.fdmap[slot].mem, files + island.offset, island.size));
+    for (uint64_t i = island.size; i < island_pages; ++i) CHECK(!dsp.fdmap[slot].mem[i]);
+    CHECK(strstr(latest, "apps_std id=36 rc=0") && strstr(latest, "fd=64") && strstr(latest, "path=./libQnnLpaiIslandV79_v5.so"));
+    CHECK(core.status.fd_maps == maps + 1 && core.status.opens == opens + 1 && logged("fd map fd=64"));
+    /* a second library by absolute name (fopen_fd) while the first is live: the next fd, the pages below */
+    CHECK(!std_fopen_fd(0, "/vendor/dsp/adsp/libeai_service.so", "r", &eai_fd, &eai_size));
+    CHECK(eai_fd == SSR_FD_MAP_BASE + 1 && eai_size == eai.size && dsp.memmaps == 2);
+    slot = dsp_maps(eai_fd);
+    CHECK(slot >= 0 && dsp.fdmap[slot].page == ((uint64_t)SSR_CONTEXT_BANK << 32 | (ARENA_PA + SSR_CALL_BYTES + heap - island_pages - eai_pages)));
+    CHECK(!memcmp(dsp.fdmap[slot].mem, files + eai.offset, eai.size));
+    /* fclose_fd: MEM_UNMAP before the answer, in any order; a second close is a bad fd */
+    CHECK(!std_fclose_fd(island_fd) && dsp.memunmaps == 1 && dsp_maps(island_fd) < 0 && dsp_maps(eai_fd) >= 0);
+    CHECK(std_fclose_fd(island_fd) == SSR_EBADPARM && dsp.memunmaps == 1);
+    CHECK(!std_fclose_fd(eai_fd) && dsp.memunmaps == 2 && core.status.fd_unmaps == 2);
+    /* the pages are the heap's again: the next map lands at the top once more, and reuses fd 64 (Android reuses its fd too) */
+    CHECK(!std_fopen_fd(1, "./libQnnLpaiIslandV79_v5.so", "r", &fd, &size) && fd == SSR_FD_MAP_BASE);
+    CHECK(dsp.fdmap[dsp_maps(fd)].page == ((uint64_t)SSR_CONTEXT_BANK << 32 | (ARENA_PA + SSR_CALL_BYTES + heap - island_pages)));
+    CHECK(!std_fclose_fd(fd));
+    /* too big for the heap (libQnnLpaiV79, 1.8 MB): 20, no map; the loader's stream calls still serve it */
+    const uint32_t fallbacks = core.status.fd_map_fallbacks, memmaps = dsp.memmaps;
+    CHECK(std_fopen_fd(1, "./libQnnLpaiV79_v5.so", "r", &fd, &size) == SSR_EUNSUPPORTED);
+    CHECK(dsp.memmaps == memmaps && core.status.fd_map_fallbacks == fallbacks + 1 && logged("fd map declined (room)"));
+    CHECK(strstr(failure, "apps_std id=36 rc=20") && strstr(failure, "path=./libQnnLpaiV79_v5.so"));
+    CHECK(!std_fopen_env("ADSP_LIBRARY_PATH", "libQnnLpaiV79_v5.so", "rb", &fd) && !std_one(3, fd));
+    /* missing everywhere: 1, as fopen_with_env answers; a write mode is refused */
+    CHECK(std_fopen_fd(1, "./absent.so", "r", &fd, &size) == SSR_EFAILED && strstr(failure, "apps_std id=36 rc=1"));
+    CHECK(std_fopen_fd(1, "./libeai_service.so", "w", &fd, &size) == SSR_EUNSUPPORTED && dsp.memmaps == memmaps);
+    /* the DSP refuses the map: 20 (the streams), the pages free again */
+    dsp.refuse_memmap = 1;
+    CHECK(std_fopen_fd(1, "./libeai_service.so", "r", &fd, &size) == SSR_EUNSUPPORTED && dsp.memmaps == memmaps + 1);
+    CHECK(logged("fd map failed") && core.status.fd_map_fallbacks == fallbacks + 2);
+    CHECK(!std_fopen_fd(1, "./libeai_service.so", "r", &fd, &size) && fd == SSR_FD_MAP_BASE);
+    CHECK(dsp.fdmap[dsp_maps(fd)].page == ((uint64_t)SSR_CONTEXT_BANK << 32 | (ARENA_PA + SSR_CALL_BYTES + heap - eai_pages)));
+    /* the DSP refuses the unmap: the close still answers 0, the pages are never reused */
+    dsp.refuse_memunmap = 1;
+    CHECK(!std_fclose_fd(fd) && logged("fd unmap failed"));
+    CHECK(!std_fopen_fd(1, "./libeai_service.so", "r", &eai_fd, &size) && eai_fd == SSR_FD_MAP_BASE + 1);
+    CHECK(dsp.fdmap[dsp_maps(eai_fd)].page == ((uint64_t)SSR_CONTEXT_BANK << 32 | (ARENA_PA + SSR_CALL_BYTES + heap - 2 * eai_pages)));
+    CHECK(!std_fclose_fd(eai_fd));
+    CHECK(std_fclose_fd(fd) == SSR_EBADPARM);              /* kept: no longer the DSP's to close */
+    core.cfg.log = log;
+}
+
 /* Replay the stock loader's segment sizes with either the synthetic pack
  * or an explicitly supplied private pack. Compare every response byte. */
 static void audio_pd(const char *path)
@@ -1236,8 +1374,9 @@ static void audio_pd(const char *path)
     decline_next = 1;
     CHECK(std_fopen(PIANO_FLUENCE_SO, "rb", &fd) == SSR_EUNSUPPORTED);
     CHECK(core.status.declined == 1 && strstr(failure, "declined path=" PIANO_FLUENCE_SO) && logged(failure));
-    CHECK(std_named(36, "extra.farf", 4) == SSR_EUNSUPPORTED);
-    CHECK(strstr(failure, "apps_std id=36 rc=20") && strstr(failure, "path=extra.farf") && logged(failure));
+    CHECK(std_named(36, "extra.farf", 4) == SSR_EBADPARM);   /* a fopen_with_env_fd without its five buffers */
+    CHECK(strstr(failure, "apps_std id=36 rc=14") && strstr(failure, "path=extra.farf") && logged(failure));
+    audio_fd_maps(files);
     const uint32_t ext = 37;
     const void *probe[] = {&ext, "ADSP_LIBRARY_PATH", ";", "./loader.so"};
     const uint32_t lengths[] = {4, sizeof "ADSP_LIBRARY_PATH", 2, sizeof "./loader.so"};
@@ -1252,9 +1391,15 @@ static void audio_pd(const char *path)
     const uint32_t in[] = {32}, out[] = {16};
     CHECK(dsp_call(std, 2, args, in, 1, out, 1) == SSR_ENOMEMORY && !dsp.mmaps);
     CHECK(strstr(failure, "apps_mem id=2 rc=2") && strstr(failure, "flags=0x1000 bytes=0x100001"));
-    prim[3] = 0x100000;
-    CHECK(!dsp_call(std, 2, args, in, 1, out, 1) && dsp.mmaps == 1 && core.status.heap_used == 0x100000);
+    prim[3] = 0x100000 - 0x4000;                          /* the heap less the file map whose unmap was refused */
+    CHECK(!dsp_call(std, 2, args, in, 1, out, 1) && dsp.mmaps == 1 && core.status.heap_used == 0x100000 - 0x4000);
     CHECK(strstr(latest, "apps_mem id=2 rc=0") && strstr(failure, "bytes=0x100001"));
+    {   /* the heap is full: a library is not mapped, the loader takes the stream calls */
+        uint32_t map_fd, size;
+        const uint32_t fallbacks = core.status.fd_map_fallbacks;
+        CHECK(std_fopen_fd(1, "./libeai_service.so", "r", &map_fd, &size) == SSR_EUNSUPPORTED);
+        CHECK(core.status.fd_map_fallbacks == fallbacks + 1 && logged("fd map declined (room)"));
+    }
     CHECK(std_fopen("/vendor/etc/sensors/sns_reg_config", "r", &fd) == SSR_EFAILED);
     finish(thread);
     start(0);

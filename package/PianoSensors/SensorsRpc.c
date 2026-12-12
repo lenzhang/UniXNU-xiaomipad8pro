@@ -27,6 +27,8 @@ enum {
     kPage = 0x1000,
     kAddPages = 0x1000,                /* apps_mem rflags: the application processor gives the pages */
     kMapMethod = 2, kUnmapMethod = 3,
+    kMethodMemMap = 10, kMethodMemUnmap = 11,   /* the init handle's fd map (Linux FASTRPC_RMID_INIT_MEM_MAP/UNMAP) */
+    kMapFd = 2,                                 /* MEM_MAP flags: FASTRPC_MAP_FD */
     kMaxBuffers = 8,
     /* the patience */
     kInvokeMs = 5000,
@@ -653,6 +655,153 @@ static int32_t std_print(SsrCore *c, const Call *k)
     return SSR_OK;
 }
 
+/* ---- the loader's file maps (audio PD) ---- */
+static uint32_t heap_size(const SsrCore *c)
+{
+    return c->cfg.arena_size > SSR_CALL_BYTES ? c->cfg.arena_size - SSR_CALL_BYTES : 0;
+}
+
+/* The lowest heap offset a file map holds (live or kept); the heap's size with none. apps_mem stays below it. */
+static uint32_t fd_floor(const SsrCore *c)
+{
+    uint32_t floor = heap_size(c);
+    for (unsigned i = 0; i < SSR_FD_MAPS; ++i)
+        if (c->fd_map[i].state != SSR_FD_FREE && c->fd_map[i].offset < floor) floor = c->fd_map[i].offset;
+    return floor;
+}
+
+static int32_t fd_map_declined(SsrCore *c, const char *why, const char *path, uint64_t bytes)
+{
+    SntText t;
+    c->status.fd_map_fallbacks++;
+    if (ordinary(c)) {
+        begin(c, &t, "fd map declined (");
+        snt_str(&t, why);
+        snt_str(&t, "): the stream fallback");
+        snt_kx(&t, "bytes", bytes);
+        snt_kx(&t, "room", fd_floor(c) - c->heap_used);
+        snt_ks(&t, "path", path);
+        end(c);
+    }
+    return SSR_EUNSUPPORTED;                          /* 20: the rtld retries with fopen_with_env and the stream ops */
+}
+
+/* fopen_fd (34) and fopen_with_env_fd (36): the file resolved as fopen / fopen_with_env would, its bytes copied below the lowest
+ * map, registered with MEM_MAP (flag FD) and answered {fd, size} (Android's apps_std_fopen_fd). What does not fit, or a map the DSP
+ * does not take, answers 20: the loader falls back to the stream calls (fine for everything but an RTLD_SHARED load). */
+static int32_t std_open_fd(SsrCore *c, const Call *k)
+{
+    SntText t;
+    const int env = k->method == 36;
+    const unsigned name = env ? 3 : 1, mode = name + 1;
+    if (!c->audio_heap_bytes) return SSR_EUNSUPPORTED;
+    if (k->in_count <= mode || k->in[0].n < (env ? 20u : 12u) || k->out_count < 1 || k->out[0].n < 8) return SSR_EBADPARM;
+    uint32_t fd = 0;
+    const int32_t opened = env ? std_open_env(c, &k->in[1], &k->in[name], &k->in[mode], &fd)
+                               : std_open(c, &k->in[name], &k->in[mode], &fd);
+    if (opened) return opened;
+    SsrFile *file = file_of(c, fd);
+    if (!file) return SSR_EFAILED;
+    const uint32_t entry = file->entry;
+    file->used = 0;                                   /* the stream slot only resolved the name */
+    SspEntry e;
+    ssp_entry(&c->pack, entry, &e);
+    const uint64_t bytes = (e.size + kPage - 1) & ~(uint64_t)(kPage - 1);
+    unsigned slot = 0;
+    while (slot < SSR_FD_MAPS && c->fd_map[slot].state != SSR_FD_FREE) slot++;
+    const uint32_t floor = fd_floor(c);
+    if (!e.size || e.size > 0x7fffffffu) return fd_map_declined(c, "size", e.name, e.size);
+    if (slot == SSR_FD_MAPS) return fd_map_declined(c, "slots", e.name, bytes);
+    if (bytes > floor - c->heap_used) return fd_map_declined(c, "room", e.name, bytes);
+    const uint32_t offset = floor - (uint32_t)bytes;
+    uint8_t *to = c->cfg.arena + SSR_CALL_BYTES + offset;
+    for (uint32_t done = 0; done < e.size;) {
+        const uint32_t chunk = (uint32_t)(e.size - done < SSR_BOUNCE ? e.size - done : SSR_BOUNCE);
+        if (c->ops->pack_read(CTX, e.offset + done, c->cfg.bounce, chunk)) return SSR_EFAILED;
+        sar_write(to + done, c->cfg.bounce, chunk);
+        done += chunk;
+    }
+    sar_zero(to + e.size, (uint32_t)(bytes - e.size));
+    const uint32_t map_fd = SSR_FD_MAP_BASE + slot;
+    const uint64_t pa = c->cfg.arena_pa + SSR_CALL_BYTES + offset;
+    uint8_t *a = c->cfg.arena;
+    sar_zero(a + kPrimIn, 0x80);
+    sar_put32(a + kPrimIn, c->cfg.process);           /* the mem_map request: client, fd, offset, flags, vaddrin, num, data_len */
+    sar_put32(a + kPrimIn + 4, map_fd);
+    sar_put32(a + kPrimIn + 12, kMapFd);
+    sar_put32(a + kPrimIn + 24, 16);
+    sar_put64(a + kPrimIn + 32, bus(c, pa));          /* the one page run */
+    sar_put64(a + kPrimIn + 40, bytes);
+    sar_zero(a + kPrimOut, 8);
+    const Arg args[4] = {{kPrimIn, 32}, {kPrimIn + 32, 16}, {kPrimIn + 48, 0}, {kPrimOut, 8}};
+    int32_t value = 0;
+    const int rc = invoke(c, 1, kHandleInit, SC(kMethodMemMap, 3, 1), args, kInvokeMs, &value);
+    const uint64_t dsp = rc || value ? 0 : sar_get64(a + kPrimOut);
+    if (rc || value || !dsp) {
+        begin(c, &t, "fd map failed");
+        snt_kd(&t, "rc", rc);
+        snt_kd(&t, "value", value);
+        snt_kx(&t, "dsp", dsp);
+        snt_ks(&t, "path", e.name);
+        end(c);
+        if (rc == InvokeTimeout || (!rc && !value)) {
+            /* unanswered, or answered without an address: the DSP may hold the pages, they are never reused */
+            c->fd_map[slot] = (SsrFdMap){SSR_FD_KEPT, entry, map_fd, offset, (uint32_t)bytes, (uint32_t)e.size, dsp};
+        }
+        return rc == InvokeLink ? SSR_EFAILED : fd_map_declined(c, "map", e.name, bytes);
+    }
+    c->fd_map[slot] = (SsrFdMap){SSR_FD_LIVE, entry, map_fd, offset, (uint32_t)bytes, (uint32_t)e.size, dsp};
+    c->status.fd_maps++;
+    c->status.reads++;
+    c->status.bytes += e.size;
+    put32(k->out[0].p, map_fd);
+    put32(k->out[0].p + 4, (uint32_t)e.size);
+    if (ordinary(c)) {
+        begin(c, &t, "fd map");
+        snt_kd(&t, "fd", map_fd);
+        snt_kx(&t, "bytes", e.size);
+        snt_kx(&t, "pa", pa);
+        snt_kx(&t, "dsp", dsp);
+        snt_ks(&t, "path", e.name);
+        end(c);
+    }
+    return SSR_OK;
+}
+
+/* fclose_fd (35): MEM_UNMAP, then the pages are the heap's again (Android's apps_std_fclose_fd unmaps before it answers). */
+static int32_t std_close_fd(SsrCore *c, const Call *k)
+{
+    SntText t;
+    if (!c->audio_heap_bytes) return SSR_EUNSUPPORTED;
+    if (k->in_count < 1 || k->in[0].n < 8) return SSR_EBADPARM;
+    const uint32_t fd = get32(k->in[0].p + 4);
+    SsrFdMap *m = 0;
+    for (unsigned i = 0; i < SSR_FD_MAPS; ++i)
+        if (c->fd_map[i].state == SSR_FD_LIVE && c->fd_map[i].fd == fd) m = &c->fd_map[i];
+    if (!m) return SSR_EBADPARM;
+    uint8_t *a = c->cfg.arena;
+    sar_zero(a + kPrimIn, 24);
+    sar_put32(a + kPrimIn, c->cfg.process);           /* the mem_unmap request: client, fd, vaddr, len */
+    sar_put32(a + kPrimIn + 4, fd);
+    sar_put64(a + kPrimIn + 8, m->dsp);
+    sar_put64(a + kPrimIn + 16, m->bytes);
+    const Arg arg = {kPrimIn, 24};
+    int32_t value = 0;
+    const int rc = invoke(c, 1, kHandleInit, SC(kMethodMemUnmap, 1, 0), &arg, kInvokeMs, &value);
+    if (rc || value) {
+        m->state = SSR_FD_KEPT;                       /* not proven back: never reused */
+        begin(c, &t, "fd unmap failed: the pages stay the DSP's");
+        snt_kd(&t, "rc", rc);
+        snt_kd(&t, "value", value);
+        snt_kd(&t, "fd", fd);
+        end(c);
+        return SSR_OK;                                /* the DSP's side of the file is closed either way */
+    }
+    m->state = SSR_FD_FREE;
+    c->status.fd_unmaps++;
+    return SSR_OK;
+}
+
 static int32_t apps_std(SsrCore *c, const Call *k)
 {
     SntText t;
@@ -689,7 +838,14 @@ static int32_t apps_std(SsrCore *c, const Call *k)
     case 31: return std_stat(c, k);
     case 32: return refuse(c, "ftrunc", 0);
     case 33: return refuse(c, "frename", k->in_count > 1 ? &k->in[1] : 0);
+    case 34: case 36:                             /* fopen_fd, fopen_with_env_fd: audio PD only */
+        if (c->audio_heap_bytes) return std_open_fd(c, k);
+        goto unsupported;
+    case 35:                                      /* fclose_fd */
+        if (c->audio_heap_bytes) return std_close_fd(c, k);
+        goto unsupported;
     default:
+    unsupported:
         c->status.unknown++;
         if (ordinary(c)) {
             begin(c, &t, "apps_std method");
@@ -727,7 +883,8 @@ static int32_t apps_remotectl(SsrCore *c, const Call *k)
     return SSR_EUNSUPPORTED;
 }
 
-/* map64: pages of the arena's heap, made known to the DSP's memory manager with the mmap method of the init handle. */
+/* map64: pages of the arena's heap, made known to the DSP's memory manager with the mmap method of the init handle. They grow
+ * from the bottom of the heap; the loader's file maps (fd_map below) sit at its top. */
 static int32_t apps_mem(SsrCore *c, const Call *k)
 {
     SntText t;
@@ -736,7 +893,7 @@ static int32_t apps_mem(SsrCore *c, const Call *k)
     const uint32_t rflags = get32(k->in[0].p + 8);
     const uint64_t asked = get64(k->in[0].p + 24);
     const uint64_t length = (asked + kPage - 1) & ~(uint64_t)(kPage - 1);
-    const uint32_t heap = c->cfg.arena_size > SSR_CALL_BYTES ? c->cfg.arena_size - SSR_CALL_BYTES : 0;
+    const uint32_t heap = fd_floor(c);
     if (!(rflags & kAddPages) || !length || length > heap - c->heap_used) {
         if (ordinary(c)) {
             begin(c, &t, "apps_mem refused");
@@ -868,6 +1025,8 @@ static void audio_rpc(SsrCore *c, uint32_t handle, uint32_t sc, const Call *k, i
             (method > kExtended && k->in_count > 3 && text_arg(&k->in[2]) && k->in[2].n == 2 && k->in[2].p[0] == ';'));
         const unsigned arg = env ? 3 : 1;
         if (!rc && handle == kLocalStd && method == 22) snt_kd(&t, "exists", k->out[0].p[0]);
+        if (!rc && handle == kLocalStd && (method == 34 || method == 36)) snt_kd(&t, "fd", get32(k->out[0].p));
+        if (handle == kLocalStd && method == 35 && k->in_count && k->in[0].n >= 8) snt_kd(&t, "fd", get32(k->in[0].p + 4));
         if (k->in_count > arg && method != 5 && method != 15 &&
             (text_arg(&k->in[arg]) || method == 0 || env)) {
             snt_str(&t, " path=");

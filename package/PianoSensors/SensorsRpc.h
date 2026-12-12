@@ -164,12 +164,27 @@ typedef struct {
     int used;
     uint32_t entry, cursor;
 } SsrDir;
+/* Audio PD only: a pack file mapped for the DSP's loader (apps_std fopen_fd 34 / fopen_with_env_fd 36, closed by fclose_fd 35), the
+ * shape Android's audioadsprpcd serves every library in. Its bytes lie in the arena's heap above the apps_mem pages, registered with
+ * the init handle's MEM_MAP (method 10, flag FD) and taken back with MEM_UNMAP (11). The b41 rtld loads an RTLD_SHARED object (the
+ * eAI service's island library, dlopen flags 0x802) only from such a mapping: the stream fallback has no memio context and fails
+ * "ctx is NULL" (adsp.b41 0xa014d354 -> 0xa014d460). */
+enum {SSR_FD_MAPS = 4, SSR_FD_MAP_BASE = 64};
+enum {SSR_FD_FREE = 0, SSR_FD_LIVE = 1, SSR_FD_KEPT = 2};   /* KEPT: the unmap was not answered 0, the pages stay the DSP's */
+typedef struct {
+    int state;
+    uint32_t entry, fd;
+    uint32_t offset, bytes;            /* in the heap (after the call area), whole pages */
+    uint32_t size;                     /* the file's */
+    uint64_t dsp;                      /* the DSP's address of the mapping */
+} SsrFdMap;
 
 typedef struct {
     int32_t stage, error;
     uint32_t attaches, calls, opens, missing, reads, refused, unknown, declined;   /* declined: PianoSensors' admit said no */
     uint64_t bytes;
     uint32_t heap_used;
+    uint32_t fd_maps, fd_map_fallbacks, fd_unmaps;   /* audio PD: files mapped, answered 20 (the stream fallback), unmapped */
     char note[80];                     /* the first path that was missing */
     uint32_t frame, inits;             /* PianoSensors: the session's framing (SSR_FRAME_* bits), the init2 calls answered */
     int32_t release;                   /* SSR_RELEASE_* at the stop */
@@ -198,6 +213,7 @@ typedef struct {
     PianoAudioRpcReport audio_report;
     SsrFile file[SSR_FILES];
     SsrDir dir[SSR_DIRS];
+    SsrFdMap fd_map[SSR_FD_MAPS];
     uint32_t heap_used;
     uint32_t listener_handle;
     uint32_t rctx;
