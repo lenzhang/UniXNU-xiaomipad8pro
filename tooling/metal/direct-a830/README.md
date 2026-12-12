@@ -60,6 +60,39 @@ reference test runs the same half texture kernel over all 65,536 input
 encodings. It checks non-NaN results bit for bit and NaNs by class.
 The SPIR-V and ISA tests separately check that the operations stay narrow.
 
+## Upstream ir3 backports
+
+`build.sh` applies `mesa-build.patch` and then every `mesa-ir3/*.patch` in
+file-name order to the pinned Mesa. Each file in `mesa-ir3/` is one upstream
+MIT Mesa commit, rebased three-way onto the pin plus `mesa-build.patch`. Its
+`From` line and `cherry picked from` trailer give the upstream object ID. On
+the pin they change the same lines as upstream, including next to the linear
+jump worklist in `ir3_legalize.c`.
+
+| Files | Upstream | Effect |
+| --- | --- | --- |
+| 0001 | `a4a7807c0c5a` | When `opt_jumps` deletes a fallthrough jump, its `(ss)`/`(sy)` move to the other branch or a NOP. A barrier's forced wait therefore survives. |
+| 0002–0006 | `046f0aea54fa` `923686d15f18` `5d986098594c` `dad0b94da602` `6a25f45fb35a` | Legalization uses the shared SS/SY producer predicates. Local atomics and real `resinfo`/`resbase` results are SS. A non-ALU uGPR write alone is not. The validator rejects a producer in both classes. |
+| 0007–0008 | `175382d00f43` `71b1ea636178` | Conversion folding checks each use against the original opcode and requires a single destination size. |
+| 0009–0010 | `df84ca3e695f` `3fb7bed416d3` | Readers follow replaced PHIs. Late algebraic lowering runs to a fixed point. |
+| 0011 | `d1ceff6dccc9` | `icsel_eqz` joins the narrow-input lowering switch. The pin lacks `bitz`/`bitnz`, so only that case is added. |
+| 0012 | `df4ac9017f82` | `merge_sets_interfere` keeps one dominance stack per merge set. Allocation is unchanged. Large PHI sets compile faster. |
+| 0013–0020 | `2790a65528c4` … `9e285a37f995` | The scheduler's address register (`a0.x`/`a1.x`) series and its printing. |
+
+Before applying the series, the build restores every file named by any
+patch, and any file an earlier series named, from the pinned revision. It
+gives the restored files a new mtime so Ninja rebuilds their objects when a
+patch is removed. The patch identity and the patched `src/freedreno/ir3`
+sources are part of `PIANO_DIRECT_BUILD_TAG` and hence the shader cache key.
+
+`piano-direct-ir3-tests` compiles the `kernels/ir3-*.comp` fixtures and checks
+the decoded program. Four checks fail without the series: a barrier before a
+loop or at a loop latch must keep `(ss)(sy)` up to the first non-NOP. A
+16-bit `xor` with byte and 32-bit uses must reach the wide use through
+`cov.u16u32`. A 16-bit sum with unsigned and signed widenings must stay a
+16-bit `add`. A fifth case checks that compares of an 8-bit value read a
+widened register.
+
 ## Storage and tile optimizations
 
 Before Direct lowers storage, `air_reads.h` recognizes contiguous ordinary
@@ -263,7 +296,9 @@ creating an engine to choose a different directory. New directories use mode
 0700. Unavailable or unsafe locations and `PIANO_DIRECT_SHADER_CACHE=0` leave
 only the memory cache active. Mesa shader overrides, bisection and compiler
 debugging bypass artifact storage and lookup. Keys include a digest of the staged compiler
-sources, Mesa revision and patch, AIR archive, ABI headers and target settings.
+sources, Mesa revision, the ordered patch series and the patched ir3 sources,
+AIR archive, ABI headers and target settings. A changed backport therefore
+never reuses an artifact from an earlier compiler.
 
 The Direct exit summary counts artifact lookups in `cache_hits` and
 `cache_misses`. A single pipeline can use multiple records for limits, translation,
