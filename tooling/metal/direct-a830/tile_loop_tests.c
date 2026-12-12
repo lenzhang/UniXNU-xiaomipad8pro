@@ -261,6 +261,47 @@ count_ops(nir_builder *b, nir_intrinsic_op op)
    return count;
 }
 
+enum join_case { STRAIGHT_JOIN, EXIT_JOIN, BACKEDGE_JOIN, MERGED_JOIN, WITH_READ, WITH_WRITE,
+                 WITH_VOTE, FIRST_GLOBAL, SECOND_GLOBAL, NO_FIRST };
+
+static void
+check_joins(enum join_case kind)
+{
+   nir_builder b = fixture();
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *offset = nir_ishl_imm(&b, x, 2);
+   nir_def *condition = nir_ine_imm(&b, nir_channel(&b, nir_load_workgroup_id(&b), 0), 0);
+   nir_loop *loop = kind == EXIT_JOIN || kind == BACKEDGE_JOIN ? nir_push_loop(&b) : NULL;
+   if (kind == BACKEDGE_JOIN) {
+      barrier(&b, nir_var_mem_shared);
+      nir_store_shared(&b, x, offset, .align_mul = 4);
+   }
+   if (kind != NO_FIRST)
+      barrier(&b, kind == FIRST_GLOBAL ? nir_var_mem_shared | nir_var_mem_ssbo : nir_var_mem_shared);
+   if (loop) {
+      nir_break_if(&b, condition);
+      nir_pop_loop(&b, loop);
+   }
+   if (kind == MERGED_JOIN) {
+      nir_if *branch = nir_push_if(&b, condition);
+      nir_load_shared(&b, 1, 32, offset, .align_mul = 4);
+      nir_pop_if(&b, branch);
+   }
+   if (kind == WITH_READ)
+      nir_load_shared(&b, 1, 32, offset, .align_mul = 4);
+   if (kind == WITH_WRITE)
+      nir_store_shared(&b, x, offset, .align_mul = 4);
+   if (kind == WITH_VOTE)
+      nir_vote_any(&b, 1, condition);
+   nir_iadd_imm(&b, x, 7);
+   if (kind != BACKEDGE_JOIN)
+      barrier(&b, kind == SECOND_GLOBAL ? nir_var_mem_ssbo | nir_var_mem_shared : nir_var_mem_shared);
+   bool remove = kind == STRAIGHT_JOIN || kind == EXIT_JOIN;
+   CHECK(merge_tile_joins(b.shader) == remove);
+   CHECK(count_ops(&b, nir_intrinsic_barrier) == (remove || kind == NO_FIRST ? 1 : 2));
+   ralloc_free(b.shader);
+}
+
 enum count_case { BINARY_SCAN, NOT_BINARY, BAD_ENABLE, BAD_CHAIN, DIFFERENT_BIT, SUBTRACT, HALF_WAVE };
 
 static void
@@ -760,6 +801,8 @@ int main(void)
       check_active(kind);
    for (enum frame_case kind = OFFSET; kind <= TAIL; ++kind)
       check_frame(kind);
+   for (enum join_case kind = STRAIGHT_JOIN; kind <= NO_FIRST; ++kind)
+      check_joins(kind);
    for (enum count_case kind = BINARY_SCAN; kind <= HALF_WAVE; ++kind)
       for (unsigned size = 32; size <= 1024; size *= 2)
          check_counts(kind, size);

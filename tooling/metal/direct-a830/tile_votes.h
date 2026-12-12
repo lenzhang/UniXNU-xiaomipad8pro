@@ -189,3 +189,52 @@ lower_tile_votes(nir_shader *nir, unsigned wave, unsigned limit, bool linear)
    }
    return nir_progress(progress, impl, nir_metadata_control_flow);
 }
+
+/* Lowering a vote followed by a loop exit can leave two workgroup
+ * joins separated only by the exit test. Walk back on the unique
+ * incoming edge, never through a merge or backedge. Every invocation
+ * reaching this second join has already rendezvoused at the first.
+ * No memory, subgroup operation or other effect may intervene. */
+static bool
+already_joined(nir_instr *join)
+{
+   nir_block *block = join->block;
+   nir_instr *instr = nir_instr_prev(join);
+   for (unsigned depth = 0; depth < 4; ++depth) {
+      for (; instr; instr = nir_instr_prev(instr)) {
+         if (instr->type == nir_instr_type_load_const || instr->type == nir_instr_type_alu ||
+             instr->type == nir_instr_type_phi)
+            continue;
+         if (instr->type == nir_instr_type_jump && nir_instr_as_jump(instr)->type == nir_jump_break)
+            continue;
+         return tile_barrier(instr);
+      }
+      if (nir_block_num_preds(block) != 1)
+         return false;
+      nir_foreach_pred(pred, block) {
+         if (pred->index >= block->index)
+            return false;
+         block = pred;
+         break;
+      }
+      instr = exec_list_is_empty(&block->instr_list) ? NULL : nir_block_last_instr(block);
+   }
+   return false;
+}
+
+static bool
+merge_tile_joins(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_metadata_require(impl, nir_metadata_block_index);
+   bool progress = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (tile_barrier(instr) && already_joined(instr)) {
+            nir_instr_remove(instr);
+            progress = true;
+         }
+      }
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
