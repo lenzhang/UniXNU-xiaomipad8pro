@@ -1516,7 +1516,8 @@ static double chain_rate(uint64_t ticks, mach_timebase_info_data_t tb)
   return ticks ? ADD_CYCLES * 1000.0 * tb.denom / ((double)ticks * tb.numer) : 0;
 }
 
-static double chain_mhz(void)
+/* Keep one hot 4 KiB loop even when the compiler unrolls the sample loop. */
+__attribute__((noinline)) static double chain_mhz(void)
 {
   mach_timebase_info_data_t tb;
   mach_timebase_info(&tb);
@@ -1538,14 +1539,29 @@ static double clock_mhz(void)
   return best;
 }
 
-struct clkwork { double mhz[MAXTHREADS], median[MAXTHREADS]; };
+struct clkwork {
+  double mhz[MAXTHREADS], median[MAXTHREADS];
+  int n, warmed, sampled;
+};
+
+/* Keep the same load on either side of the sampling window. A worker
+ * finishing early must not let its cluster go idle during its peers' trials. */
+static void clock_sync(int *count, int n)
+{
+  if (n == 1) return;
+  __atomic_add_fetch(count, 1, __ATOMIC_RELEASE);
+  while (__atomic_load_n(count, __ATOMIC_ACQUIRE) < n) (void)chain_mhz();
+}
+
 static void clock_worker(void *arg, int idx)
 {
   struct clkwork *w = arg;
   struct timing runs = { .n = 9 };
   const double until = now_s() + 0.025;
   do { (void)chain_mhz(); } while (now_s() < until);
+  clock_sync(&w->warmed, w->n);
   for (int i = 0; i < runs.n; ++i) runs.v[i] = chain_mhz();
+  clock_sync(&w->sampled, w->n);
   w->mhz[idx] = timing_best(&runs);
   w->median[idx] = timing_median(&runs);
 }
@@ -1963,6 +1979,9 @@ static int self_test(void)
   fprintf(g_log, "SELFTEST clock_chain_mhz %.0f\n", mhz);
   bad += check("clock_chain_plausible", mhz > 100.0 && mhz < 20000.0);
   bad += check("throughput_kernels_exact", tput_sanity() == 0);
+  for (int k = 0; k < NTKERNEL; ++k)
+    if (kTput[k].run == t_bfmmla)
+      bad += check("bfmmla_flop_count", kTput[k].per_iter == 64 * 4 * 4 * 2);
   return bad;
 }
 
@@ -2274,6 +2293,8 @@ int main(int argc, char **argv)
     r.st_failed = self_test();
     rc |= r.st_failed != 0;
   }
+  r.solo.n = 1;
+  clock_worker(&r.solo, 0);  /* before any parallel work, including the ISA tests */
   run_probes(&r.kj, &list, o.threads, o.probe_el0);
   const int n = r.kj.nth;
   if (n != o.threads) {
@@ -2288,7 +2309,6 @@ int main(int argc, char **argv)
 
   struct pool pool;
   uint8_t *tbuf = NULL;
-  clock_worker(&r.solo, 0);  /* KAT threads joined, persistent pool not yet created */
   pool_start(&pool, n);
   if (pool.n != n) {
     pool_stop(&pool);
@@ -2296,6 +2316,7 @@ int main(int argc, char **argv)
     free(list.v);
     return 2;
   }
+  r.parallel.n = n;
   if (n > 1) pool_run(&pool, clock_worker, &r.parallel);
   if (!o.no_tput) {
     if (posix_memalign((void **)&tbuf, 16, (size_t)n * TBUF_BYTES) == 0) {
@@ -2309,7 +2330,7 @@ int main(int argc, char **argv)
     } else { fprintf(stderr, "oryon: no memory for the throughput buffers\n"); o.no_tput = 1; rc = 2; }
   }
   if (!o.no_lse && n > 1) {
-    struct clkwork cw;
+    struct clkwork cw = { .n = n };
     pool_run(&pool, clock_worker, &cw);
     memcpy(r.clk, cw.mhz, (size_t)n * sizeof *r.clk);
     r.classes = clock_classes(r.clk, n, &r.threshold);
