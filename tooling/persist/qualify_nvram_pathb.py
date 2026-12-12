@@ -324,23 +324,8 @@ def compatible_esp(files, record, firmware):
          nvram.get('nvram-bank-size') == struct.pack('<I', 8192) and len(proxy) == 8192 and
          KEY.encode() + b'=' not in proxy, 'installed entry requires one CHRP bank with an empty qualification marker')
 
-    def named(text):
-        return {key: value for word in text.split() for key, _, value in (word.partition('='),)}
-
-    core = named(entry['args'].encode().split(b'\0', 1)[0][:BOOT_ARGS.LEGACY_MAX].decode(errors='ignore'))
-    effective = named(line)
-    store = record['store']
-    partition = effective.get('data-store-part') or (
-        'macos_data' if effective.get('native-ufs-pool-only') == '1' or
-        effective.get('native-ufs-root-part') == 'macos_root' else None)
-    need(core.get('data-persist') == effective.get('data-persist') == '2' and
-         effective.get('native-ufs-root') == '1' and
-         all(effective.get(k, '0') == '0' for k in (
-             'native-ufs-probe', 'sheng-data-reset', 'data-store-replace', 'data-store-flatten')) and
-         effective.get('native-ufs-root-part') != store['partition'] and
-         partition == store['partition'] and
-         int(effective.get('data-store-lba', '0')) in (0, store['first_lba']) and
-         int(effective.get('log-reserve', '1024')) * 256 == store['reserve_blocks'],
+    core = entry['args'].encode().partition(b'\0')[0][:BOOT_ARGS.LEGACY_MAX].split()
+    need(b'data-persist=2' in core and nvram_path_b.resumes_store(line.split(), record['store'], qualifying=True),
          'default entry does not safely resume the recorded read-write Data window')
     return kc, adt, seed, line, proxy
 
@@ -361,7 +346,12 @@ def stage_esp(esp, files, record, parts, binding, out, ev):
     shutil.copyfile(esp, output)
     sidecar = out / 'path-b.adt'
     sidecar.write_bytes(staged)
-    subprocess.run(['mcopy', '-o', '-i', str(output), str(sidecar), f'::/{adt}'], check=True)
+    # A retry against the same baseline and binding must stage the same
+    # bytes, even if the first run was interrupted after writing the ESP.
+    epoch = 1262304000
+    os.utime(sidecar, (epoch, epoch))
+    env = dict(os.environ, TZ='UTC', SOURCE_DATE_EPOCH=str(epoch), MTOOLS_SKIP_CHECK='1')
+    subprocess.run(['mcopy', '-m', '-o', '-i', str(output), str(sidecar), f'::/{adt}'], check=True, env=env)
     updated = dict(record, image=output.name, sha256=common.sha(output),
                    files={p: digest(v) for p, v in (files | {adt: staged}).items()},
                    nvram_path_b=note)

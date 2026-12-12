@@ -9,7 +9,7 @@
 #include <unistd.h>
 #include "PianoNvramDisk.h"
 
-static void fail(const char *why)
+static _Noreturn void fail(const char *why)
 {
     fprintf(stderr, "NVRAM image: %s\n", why);
     exit(1);

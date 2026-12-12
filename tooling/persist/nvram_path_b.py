@@ -10,6 +10,30 @@ HANDOFF_BYTES = 120
 KC_MARKER = b'NativeUfs: Path B NVRAM controller registered\n'
 
 
+def resumes_store(args, store, *, qualifying=False):
+    """Mirror the loader's owner/extent checks for explicit and GPT-derived boots."""
+    named = {}
+    for word in args:
+        key, sep, value = word.partition('=')
+        if key == 'data-persist' and value != '2':
+            return False
+        named[key] = value if sep else '1'
+    pool = named.get('native-ufs-pool-only') == '1'
+    root = named.get('native-ufs-root-part')
+    part = named.get('data-store-part', 'macos_data' if pool or root == 'macos_root' else None)
+    if part not in ('linux_data', 'macos_data') or part != store.get('partition') or part == root or (pool and root is not None):
+        return False
+    lba = named.get('data-store-lba', '0')
+    reserve = named.get('log-reserve', '1024')
+    if not all(v.isascii() and v.isdecimal() for v in (lba, reserve)):
+        return False
+    return (named.get('data-persist') == '2' and named.get('native-ufs-root') == '1' and
+            all(named.get(k, '0') == '0' for k in ('native-ufs-probe', 'data-store-replace', 'sheng-data-reset')) and
+            (not qualifying or named.get('data-store-flatten', '0') == '0') and
+            int(lba) in (0, store.get('first_lba')) and
+            ('reserve_blocks' not in store or int(reserve) * 256 == store['reserve_blocks']))
+
+
 def stage(boot_args, adt, binding, seed, store, args, kc, *, prior=b''):
     """Attach a provisioned binding, or carry forward a compatible base ADT."""
     if binding is None and PROP.encode() not in adt and PROP.encode() not in prior:
@@ -22,19 +46,14 @@ def stage(boot_args, adt, binding, seed, store, args, kc, *, prior=b''):
     props[:] = [p for p in props if p[0] != PROP]
     raw = binding.read_bytes() if binding is not None else (
         existing[0][:BIND_BYTES] if len(existing) == 1 and len(existing[0]) == HANDOFF_BYTES else b'')
-    named = dict(word.split('=', 1) for word in args if '=' in word)
     valid_binding = len(raw) == BIND_BYTES and raw[:8] == MAGIC and all(
         any(raw[a:b]) for a, b in ((8, 24), (24, 40), (40, 72)))
     if valid_binding:
         lba, pages = struct.unpack_from('<QQ', raw, 72)
     else:
         lba = pages = 0
-    valid = (valid_binding and store.get('partition') in ('linux_data', 'macos_data') and
-             store.get('first_lba') == lba and seed['pages'] == pages and
-             named.get('data-persist') == '2' and
-             named.get('native-ufs-root') == '1' and named.get('native-ufs-probe', '0') == '0' and
-             named.get('native-ufs-root-part') != store.get('partition') and
-             all(named.get(k, '0') == '0' for k in ('data-store-replace', 'sheng-data-reset')) and
+    valid = (valid_binding and 1 < lba <= 0xffffffff and 0 < pages <= 0xffffffff and
+             store.get('first_lba') == lba and seed['pages'] == pages and resumes_store(args, store) and
              KC_MARKER in (kc if isinstance(kc, bytes) else kc.read_bytes()))
     geometry = {p[0]: p[2] for p in props}
     valid = (valid and geometry.get('nvram-bank-size') == struct.pack('<I', 8192) and

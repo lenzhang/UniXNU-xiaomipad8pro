@@ -180,7 +180,10 @@ class PathB(unittest.TestCase):
         alt_props = {p[0]: p[2] for p in boot_args.chosen(boot_args.load(alternate))[0]}
         self.assertEqual(alt_props[path_b.PROP][-1], 1)
         self.assertEqual(path_b.stage(boot_args, new, None, seed, store, args, b'old KC'), (adt, None))
-        for changed in (['data-persist=0'], ['data-persist=1'], args + ['sheng-data-reset=1']):
+        for changed in (['data-persist=0'], ['data-persist=1'], ['data-persist=1'] + args,
+                        args + ['sheng-data-reset=1'], args + ['native-ufs-root-part=linux_rootfs'],
+                        args + ['data-store-part=linux_data'], args + ['data-store-lba=123'],
+                        args + ['data-store-replace']):
             self.assertEqual(path_b.stage(boot_args, new, None, seed, store, changed, kc), (adt, None))
             with self.assertRaises(SystemExit):
                 path_b.stage(boot_args, adt, self.binding, seed, store, changed, kc)

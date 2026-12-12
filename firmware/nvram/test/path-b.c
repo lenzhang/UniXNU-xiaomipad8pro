@@ -481,6 +481,8 @@ static void boot(void)
     CHECK(!pn_boot_writable(PROP("native-ufs-root=1 data-persist=0 piano-boot-args=ram"), PROP("native-ufs-root=1 data-persist=2")));
     CHECK(!pn_boot_writable(PROP("native-ufs-root=1 data-persist=1"), empty));
     CHECK(!pn_boot_writable(PROP("native-ufs-root=1 data-persist=2 data-persist=1"), empty));
+    CHECK(!pn_boot_writable(PROP("native-ufs-root=1 data-persist=1 data-persist=2"), empty));
+    CHECK(!pn_boot_writable(PROP("native-ufs-root=1 data-persist=2"), PROP("data-persist=0 data-persist=2")));
     CHECK(!pn_boot_writable(PROP("native-ufs-root=1 data-persist=2"), PROP("other=1 data-persist=0")));
     CHECK(!pn_boot_writable(PROP("native-ufs-root=1 data-persist=2"), PROP("native-ufs-root=1 data-persist=1")));
     CHECK(!pn_boot_writable(PROP("native-ufs-root=1 data-persist=2 sheng-data-reset=1"), empty));
@@ -500,6 +502,19 @@ static void boot(void)
     line = PROP("native-ufs-root=1 data-persist=2 piano-boot-args=0");
     CHECK(pn_boot_writable(line, pn_tail(chosen, sizeof(chosen), line)));
     CHECK(pn_property(chosen, 60, "piano-boot-args-ram").bytes == NULL);
+    chosen[44] = 1;
+    CHECK(!pn_tail(chosen, sizeof(chosen), PROP("data-persist=2")).bytes);
+    chosen[44] = 'd';
+    pn8 longTail[4200] = {0};
+    pn_put32(longTail, 1);
+    memcpy(longTail + 8, "piano-boot-args-1", sizeof("piano-boot-args-1"));
+    memcpy(longTail + 44, "  native-ufs-root=1  ", 21);
+    pn_put32(longTail + 40, 21);
+    line = PROP("piano-boot-args data-persist=2");
+    CHECK(pn_boot_writable(line, pn_tail(longTail, sizeof(longTail), line)));
+    memset(longTail + 65, 'x', 4075);
+    pn_put32(longTail + 40, 4096);
+    CHECK(!pn_boot_writable(line, pn_tail(longTail, sizeof(longTail), line)));
 
     pn_put64(binding + 72, 10000);
     pn_put64(binding + 80, 2000);
@@ -507,6 +522,7 @@ static void boot(void)
     CHECK(pn_boot_extent(PROP("native-ufs-root=1 data-persist=2 native-ufs-pool-only=1"), empty, binding, &extent));
     CHECK(pn_boot_extent(PROP("native-ufs-root=1 data-persist=2 data-store-part=macos_data data-store-lba=10000"), empty, binding, &extent));
     CHECK(!pn_boot_extent(PROP("data-store-part=linux_data"), empty, binding, &extent));
+    CHECK(!pn_boot_extent(PROP("native-ufs-pool-only=1 native-ufs-root-part=linux_rootfs"), empty, binding, &extent));
     CHECK(!pn_boot_extent(PROP("data-store-part=macos_data native-ufs-root-part=macos_data"), empty, binding, &extent));
     CHECK(!pn_boot_extent(PROP("data-store-part=macos_data log-reserve=288"), empty, binding, &extent));
     CHECK(!pn_boot_extent(PROP("data-store-part=macos_data data-store-lba=9999"), empty, binding, &extent));

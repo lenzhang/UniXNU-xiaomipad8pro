@@ -257,6 +257,16 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(q.common.sha(self.root / 'base.img'), self.rec['sha256'])
         self.assertEqual(C.read_at(self.disk, C.NVRAM_FIRST, 8), bytes(32768))
 
+    def test_staging_retry_is_identical_with_another_host_timestamp(self):
+        parts = q.compatible_esp(self.files, self.rec, self.fd)
+        def stage(name, timestamp):
+            ev = q.Evidence(self.work / name)
+            binding, _, _ = q.build_slots(self.geometry(), self.rec, ev.path)
+            with mock.patch.dict(os.environ, SOURCE_DATE_EPOCH=timestamp), contextlib.redirect_stdout(io.StringIO()):
+                path = q.stage_esp(self.root / 'base.img', self.files, self.rec, parts, binding, ev.path, ev)
+            return q.read_json(path)['sha256']
+        self.assertEqual(stage('a', '1700000000'), stage('b', '1800000000'))
+
     def test_provision_and_repeat_preserve_all_other_bytes(self):
         class MockMaintenance:
             def __init__(self, outer):

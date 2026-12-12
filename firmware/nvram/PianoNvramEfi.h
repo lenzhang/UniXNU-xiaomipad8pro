@@ -60,7 +60,8 @@ PianoNvramRestore (EFI_HANDLE Volume, UINT8 *Chosen, UINTN Size, CHAR8 *CommandL
   if (Map.length != PN_HANDOFF) { return; }
   BOOLEAN NeedFlattened = (Map.bytes[PN_NEED_FLATTENED] & 1) != 0;
   ZeroMem (Map.bytes + PN_BIND, PN_HANDOFF - PN_BIND);
-  PnProperty Line = {(UINT8 *)CommandLine, (unsigned)LineSize};
+  // Match the BOOT_LINE_LENGTH prefix seen by k27 before the ADT tail.
+  PnProperty Line = {(UINT8 *)CommandLine, LineSize > 1023 ? 1023 : (unsigned)LineSize};
   PnProperty Tail = pn_tail (Chosen, Size, Line);
   if (!pn_bind_valid (Map.bytes) || !pn_boot_writable (Line, Tail)) { return; }
   PnProperty Proxy = pn_property (Chosen, Size, "nvram-proxy-data");

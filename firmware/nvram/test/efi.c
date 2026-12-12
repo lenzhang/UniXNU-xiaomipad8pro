@@ -211,6 +211,11 @@ int main(int argc, char **argv)
     load_proxy("native-ufs-root=1 native-ufs-pool-only=1 data-persist=0");
     load_proxy("native-ufs-root=1 native-ufs-pool-only=1 data-persist=1");
     load_proxy("native-ufs-root=1 native-ufs-pool-only=1 data-persist=2 piano-boot-args=ram");
+    char clipped[1100];
+    memset(clipped, ' ', 1023);
+    strcpy(clipped + 1023, "native-ufs-root=1 native-ufs-pool-only=1 data-persist=2");
+    load_proxy(clipped);
+    load_proxy("native-ufs-root=1 native-ufs-pool-only=1 data-persist=1 data-persist=2");
     CHECK(!calls && !reads && !memcmp(proxy, base, PN_BANK) && !pn_get64(map + 96));
     char daily[] = "native-ufs-root=1 native-ufs-pool-only=1 data-persist=2";
     resolves_parent = 0;
@@ -240,6 +245,14 @@ int main(int argc, char **argv)
     at = 0;
     add(saved, &at, "battery-health", "earlier-boots-history");
     add(saved, &at, "UANVRAM", "accessibility");
+    add(saved, &at, "prev-lang:kbd", "en-US:0");
+    add(saved, &at, "SystemAudioVolume", "quiet");
+    add(saved, &at, "backlight-level", "dim");
+    add(saved, &at, "time-zone", "UTC");
+    add(saved, &at, "LocationServicesEnabled", "1");
+    add(saved, &at, "piano-next-boot-target", "linux");
+    add(saved, &at, "preferred-networks", "protected");
+    add(saved, &at, "efi-boot-device", "unexpected");
     add(saved, &at, PN_QUAL_KEY, "20261210T160000Z-0123456789abcdef");
     add(saved, &at, "boot-args", "tampered");
     add(saved, &at, "csr-active-config", "tampered-csr");
@@ -252,6 +265,10 @@ int main(int argc, char **argv)
     load_proxy(daily);
     CHECK(pn_get64(map + 96) == 3);
     CHECK(has(proxy, "battery-health", "earlier-boots-history") && has(proxy, "UANVRAM", "accessibility"));
+    CHECK(has(proxy, "prev-lang:kbd", "en-US:0") && has(proxy, "time-zone", "UTC"));
+    CHECK(has(proxy, "SystemAudioVolume", "quiet") && has(proxy, "backlight-level", "dim"));
+    CHECK(has(proxy, "LocationServicesEnabled", "1") && has(proxy, "piano-next-boot-target", "linux"));
+    CHECK(!has(proxy, "preferred-networks", "protected") && !has(proxy, "efi-boot-device", "unexpected"));
     CHECK(has(proxy, PN_QUAL_KEY, "20261210T160000Z-0123456789abcdef"));
     CHECK(has(proxy, "boot-args", "configured") && has(proxy, "csr-active-config", "configured-csr") &&
           has(proxy, "boot-nonce", "configured-nonce"));
