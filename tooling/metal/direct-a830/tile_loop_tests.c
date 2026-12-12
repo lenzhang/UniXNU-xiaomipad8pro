@@ -372,7 +372,7 @@ check_feedback(enum feedback kind)
 }
 
 enum read_case { FULL, PAIR, SINGLE, FOLDED, WRONG_SLOT, SHORT, GAP, EXTRA, ORDERED,
-                 UNMASKED, WRONG_OFFSET, NO_READ, INTERVENING };
+                 UNMASKED, WRONG_OFFSET, NO_READ, WEAK_ALIGNMENT, INTERVENING };
 
 static void
 check_read(enum read_case kind)
@@ -399,18 +399,27 @@ check_read(enum read_case kind)
       if (kind == INTERVENING && i == 2)
          barrier(&b, nir_var_mem_ssbo);
       nir_def *idx = i ? nir_iadd_imm(&b, word, i + (kind == GAP)) : word;
-      words[i] = nir_load_ssbo(&b, 1, 32, record, idx, .align_mul = 4, .offset_shift = 2,
+      words[i] = nir_load_ssbo(&b, 1, 32, record, idx, .align_mul = kind == WEAK_ALIGNMENT ? 2 : 4,
+                               .offset_shift = 2,
                                .access = kind == ORDERED ? ACCESS_VOLATILE : 0);
    }
    nir_def *vec = nir_vec(&b, words, n);
    if (kind == EXTRA)
       nir_iadd_imm(&b, words[1], 3);
-   if (kind != UNMASKED)
-      nir_bcsel(&b, guard, vec, nir_imm_zero(&b, n, 32));
+   nir_def *masked = kind == UNMASKED ? vec : nir_bcsel(&b, guard, vec, nir_imm_zero(&b, n, 32));
+   nir_store_shared(&b, masked, zero, .align_mul = 4);
    uint32_t reads = kind == NO_READ ? 0 : 2;
    CHECK(nir_shader_alu_pass(b.shader, join_air_reads, nir_metadata_control_flow, &reads) ==
          (kind == FULL || kind == PAIR));
    nir_opt_dce(b.shader);
+   if (kind == FULL || kind == PAIR) {
+      CHECK(count_ops(&b, nir_intrinsic_load_ssbo) == 1);
+      nir_def *result = nir_def_as_alu(masked)->src[1].src.ssa;
+      CHECK(nir_def_is_intrinsic(result) && result->num_components == n);
+      nir_intrinsic_instr *load = nir_def_as_intrinsic(result);
+      CHECK(load->src[0].ssa == record && load->src[1].ssa == word);
+      CHECK(nir_intrinsic_offset_shift(load) == 2 && nir_intrinsic_align_mul(load) == 4);
+   }
    ralloc_free(b.shader);
 }
 

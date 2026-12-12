@@ -119,6 +119,7 @@ join_air_reads(nir_builder *b, nir_alu_instr *vec, void *data)
       nir_intrinsic_instr *load = nir_def_as_intrinsic(src);
       uint32_t slot;
       if (load->intrinsic != nir_intrinsic_load_ssbo || nir_intrinsic_access(load) ||
+          nir_intrinsic_align_mul(load) < 4 || (nir_intrinsic_align_offset(load) & 3) ||
           nir_intrinsic_offset_shift(load) != 2 || !air_record(load, &slot) ||
           slot >= 32 || !(*(const uint32_t *)data & (1u << slot)))
          return false;
