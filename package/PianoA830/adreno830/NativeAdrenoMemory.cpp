@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoMemory.h"
 #include "NativeAdrenoMeter.h"
-/* Where a call that never returns is stuck: the free/unmap/release path stores a stage number here, the board page shows it. */
+/* Where a call that never returns is stuck: the free/unmap/release path stores a stage number here, the board page shows it.
+ * Concurrent clients share this last-stage marker. It publishes no other state. */
 extern "C" {volatile uint32_t native_adreno_trace_stage;}
 /* pagani-gpu-kopt and the call meter's figures (NativeAdrenoKopt.h, NativeAdrenoMeter.h): here because every file that reads or writes
  * them links this one. */
@@ -764,7 +765,7 @@ IOReturn NativeAdrenoMemory::setPurgeable(uint32_t state,uint32_t *previous)
 
 IOReturn NativeAdrenoMemory::release()
 {
-    native_adreno_trace_stage=30;
+    __atomic_store_n(&native_adreno_trace_stage,30,__ATOMIC_RELAXED);
     if(device_references_ || quarantined_ || display_lease_.held())return kIOReturnBusy;
     if(write_combined_ && !unmapped_) {
         /* The pages go back to the VM cacheable, as they came. */
@@ -785,7 +786,7 @@ IOReturn NativeAdrenoMemory::release()
     if(live_import_) {live_import_=false;__atomic_fetch_sub(&liveImports,1u,__ATOMIC_RELAXED);__atomic_fetch_sub(&importBytes,bytes_,__ATOMIC_RELAXED);}
     if(parts_) {   /* UniXNU-piano (GPU-PAGED P1b): every part completed, the view and the parts released */
         if(prepared_) {
-            native_adreno_trace_stage=31;
+            __atomic_store_n(&native_adreno_trace_stage,31,__ATOMIC_RELAXED);
             for(uint32_t i=0;i<part_count_;++i)if(parts_[i]) {
                 const IOReturn status=parts_[i]->complete();
                 if(status!=kIOReturnSuccess) {quarantined_=true;return status;}
@@ -796,15 +797,15 @@ IOReturn NativeAdrenoMemory::release()
     }
     if(descriptor_) {
         if(prepared_) {
-            native_adreno_trace_stage=31;
+            __atomic_store_n(&native_adreno_trace_stage,31,__ATOMIC_RELAXED);
             IOReturn status=descriptor_->complete();
-            native_adreno_trace_stage=32;
+            __atomic_store_n(&native_adreno_trace_stage,32,__ATOMIC_RELAXED);
             if(status!=kIOReturnSuccess) {quarantined_=true;return status;}
             prepared_=false;
         }
-        native_adreno_trace_stage=33;
+        __atomic_store_n(&native_adreno_trace_stage,33,__ATOMIC_RELAXED);
         descriptor_->release();descriptor_=nullptr;
-        native_adreno_trace_stage=34;
+        __atomic_store_n(&native_adreno_trace_stage,34,__ATOMIC_RELAXED);
     }
     if(accounted_) {
         if(unmapped_ && !span_count_) {

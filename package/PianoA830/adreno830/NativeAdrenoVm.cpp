@@ -811,7 +811,7 @@ bool NativeAdrenoVm::completed(uint64_t fence) const
 }
 IOReturn NativeAdrenoVm::unmap(uint64_t handle)
 {
-    native_adreno_trace_stage=10;
+    __atomic_store_n(&native_adreno_trace_stage,10,__ATOMIC_RELAXED);
     result_={};
     if(!attached_)return kIOReturnNotReady;
     VM_LOCKED;
@@ -824,7 +824,7 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
     }
     if(record->jobs || !completed(record->last_use))return kIOReturnBusy;
     PhaseClock clock;
-    native_adreno_trace_stage=11;
+    __atomic_store_n(&native_adreno_trace_stage,11,__ATOMIC_RELAXED);
     clock.lap(1,1);
     unsigned upper=regions_[1].arena && record->iova>=regions_[1].arena->iova;
     /* Imports were cleaned and invalidated once when mapped and the scanout and write-combined BOs never need it; only an own BO
@@ -839,9 +839,9 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
     const size_t spans=paged_?record->memory->spanCount():record->spans;
     const size_t at=rangeAt(record->iova);
     if(paged_) {   /* GPU-PAGED P1: the leaves of the record's range, its TLB plan, the record */
-        native_adreno_trace_stage=12;
+        __atomic_store_n(&native_adreno_trace_stage,12,__ATOMIC_RELAXED);
         const IOReturn paged=unmapPagedTables(*record,at);
-        native_adreno_trace_stage=13;
+        __atomic_store_n(&native_adreno_trace_stage,13,__ATOMIC_RELAXED);
         if(paged)return paged;
         clock.lap(1,3);
         erase(at,1,0);record->mapped_spans=0;result_.completed_spans=spans;
@@ -855,17 +855,17 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
             return fail(ArmSmmu4KStateMismatch);
     }
     ArmSmmu4KLiveRegion lower=region(0),high=region(1);ArmSmmu4KLiveResult update;
-    native_adreno_trace_stage=12;
+    __atomic_store_n(&native_adreno_trace_stage,12,__ATOMIC_RELAXED);
     /* Leaves cleared and published, then <= 512 pages by TLBIVAL (one 64-bit store each) or TLBIASID, one TLBSYNC: the pages may
      * be freed only once that sync completed (the kit returns after it). */
     const ArmSmmu4KStatus status=ArmSmmu4KLiveUpdateContextBatch(&io_,bank_,context_,lower.arena?&lower:nullptr,
         high.arena?&high:nullptr,upper,&visibility_[upper],ranges_+at,spans,0,budget_,&update);
-    native_adreno_trace_stage=13;
+    __atomic_store_n(&native_adreno_trace_stage,13,__ATOMIC_RELAXED);
     if(status)return fail(status);
     clock.lap(1,3);
     erase(at,spans,upper);record->mapped_spans=0;result_.completed_spans=spans;
     }
-    native_adreno_trace_stage=14;
+    __atomic_store_n(&native_adreno_trace_stage,14,__ATOMIC_RELAXED);
     clock.lap(1,4);
     clock.lap(1,5);clock.done(1,record->memory->bytes());
     {
