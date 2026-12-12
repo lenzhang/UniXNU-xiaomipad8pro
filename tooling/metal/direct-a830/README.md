@@ -148,8 +148,44 @@ GPU writes. A single dispatch uses the preallocated ring slot and one Submit.
 
 The compiler supports 32-bit integer atomics and the unsigned 64-bit global
 operations exercised by the logical SPIR-V fixtures. Signed 64-bit min/max,
-texture arrays and mip chains, depth samplers, image atomics, scratch-backed
-variants and indirect command buffers remain outside this ABI.
+texture arrays and mip chains, depth samplers, image atomics and indirect
+command buffers remain outside this ABI. The ordered BR compute stream reuses
+one private scratch reservation per layout. A growing reservation leaves its
+old storage pinned through the last submitted fence that references it.
+
+## Direct Metal scheduling and diagnostics
+
+The c179 Direct worker normally cuts at encoder and explicit barrier boundaries,
+limits chunks to 16 logical dispatches and waits for each chunk. The following
+process options are independent unless kernel isolation is requested.
+
+| Option | Effect |
+| --- | --- |
+| `PIANO_DIRECT_MAX_DISPATCHES=N` | Set the chunk limit from 1 through 256. Remainder regions can add physical launches. |
+| `PIANO_DIRECT_MERGE_PASSES=1` | Keep compute pass boundaries inside an IB, with GPU clean, invalidate and idle ordering. |
+| `PIANO_DIRECT_COMPUTE_DEPTH=2` | Let the worker submit two ordered chunks before a tail wait. Adjacent committed single-IB compute buffers on the same queue can also pair. A Busy response retires the oldest accepted work before retry. |
+| `PIANO_DIRECT_ISOLATE_KERNELS=name1,name2` | Cut before and after each listed AIR entry. A nonempty list forces depth one and disables merging for the process. |
+| `PIANO_METAL_DIRECT_STATS=1` | Report cumulative compute counts and timings at exit when the engine lock is available. Failed blocking waits also print the outstanding launch candidates, tagged by kernel fence and IB. |
+| `PIANO_DIRECT_TRACE_COMPUTE=1` | Log pipeline masks, launch shapes, IB totals and retirement prefixes. This can materially perturb timing. |
+
+Waits remain mandatory before CPU-visible completion and other host work.
+Every retired tag must match. An indeterminate submission or failed drain
+keeps its owners alive and stops the connection. Imported slices are published
+on first GPU use while outstanding. Only GPU-written slices need acquisition
+after a verified prefix. Texture and auxiliary dependencies remain conservative.
+
+Use `python3 tooling/metal/direct-a830/analyze-compute.py LOG --tag N` for a
+CSV summary and the launches of IB N on stderr. Tags are engine-local. Use one
+process and engine per log. The workload column follows Geekbench's stdout
+markers, so capture stdout unbuffered and combine it with stderr. Static masks
+describe compiled base pipelines. Dynamic masks include specialization and
+alias fallback. The byte columns count ranges requested from
+`sys_dcache_flush`. They cannot establish cache-line traffic or DRAM bandwidth.
+Trace waits count successful retirement calls even when they cover multiple
+IBs. The exit profile also counts failed waits. Its microsecond fields measure
+host wall time inside cache calls, Submit (including Busy attempts) and
+WaitFence. They exclude scheduling and compilation, and can overlap GPU work.
+The longest wait tag belongs to the last IB in its retirement prefix.
 
 ## NativeAdrenoMetal handoff
 
