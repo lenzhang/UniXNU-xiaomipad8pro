@@ -43,7 +43,7 @@ case $# in
     else
         set -- bgra hdr mesh msaa mixed source generic-private enqueue unsupported timeout pure-default master linked
     fi
-    set -- "$@" rt rt-fuse real-mtldevice drawable large-buffer heaps batched pipeline pipeline-busy pipeline-timeout scratch isolate binding-reuse vector-triad-source subgroup-budget \
+    set -- "$@" rt rt-fuse real-mtldevice drawable large-buffer heaps batched pipeline pipeline-busy pipeline-timeout scratch isolate binding-reuse binding-heap vector-triad-source subgroup-budget \
         mps-convolution cycles-Blender cycles-geekbench_aarch64 cycles-WindowServer cycles-PianoGpuBench cycles-Blender-helper ;;
 esac
 passed=0

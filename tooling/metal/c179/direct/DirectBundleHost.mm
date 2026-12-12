@@ -1115,7 +1115,7 @@ void computeFixture(id<MTLDevice> device, id<MTLLibrary> shaders, NSString* entr
 
 // Model repeated buffer-only traversal dispatches. Check both binding identity
 // and changing ranges. Report encoding cost separately from fence retirement.
-void bindingReuseCase(id<MTLDevice> device)
+void bindingReuseCase(id<MTLDevice> device, bool useHeap)
 {
     NSError* error = nil;
     auto shaders = [device newLibraryWithSource:@"#include <metal_stdlib>\n"
@@ -1127,14 +1127,27 @@ void bindingReuseCase(id<MTLDevice> device)
     auto pipeline = [device newComputePipelineStateWithFunction:[shaders newFunctionWithName:@"gather"] error:&error];
     require(pipeline, error.localizedDescription.UTF8String ?: "create gather pipeline");
     auto queue = [device newCommandQueue];
+    const auto before = readStats();
+    id<MTLHeap> heap = nil;
+    if (useHeap) {
+        auto desc = [MTLHeapDescriptor new];
+        desc.storageMode = MTLStorageModeShared;
+        desc.size = 4096;
+        heap = [device newHeapWithDescriptor:desc];
+        require(heap, "gather heap");
+    }
     std::array<id<MTLBuffer>, 5> buffers;
     for (unsigned i = 0; i < buffers.size(); ++i) {
-        buffers[i] = [device newBufferWithLength:512 options:shared];
+        buffers[i] = heap ? [heap newBufferWithLength:512 options:shared]
+                          : [device newBufferWithLength:512 options:shared];
         require(buffers[i], "gather buffer");
         auto* words = static_cast<unsigned*>(buffers[i].contents);
         words[0] = 2 * i;
         words[64] = 2 * i + 1;
     }
+    const auto allocated = readStats();
+    require(allocated.boImports == before.boImports &&
+            allocated.boMaps - before.boMaps == (useHeap ? 1 : buffers.size()), "gather backing maps");
     static unsigned seen;
     auto callback = symbol<decltype(&piano_phase3_host_completion)>("piano_phase3_host_completion");
     callback(+[](const detail::MockDispatch& work) {
@@ -1148,6 +1161,7 @@ void bindingReuseCase(id<MTLDevice> device)
         }
     });
     constexpr unsigned count = 1024;
+    DirectHostStats warm;
     std::array<uint64_t, 11> elapsed;
     for (unsigned iteration = 0; iteration <= elapsed.size(); ++iteration) {
         @autoreleasepool {
@@ -1167,8 +1181,12 @@ void bindingReuseCase(id<MTLDevice> device)
             [encoder endEncoding];
             finish(commands);
         }
+        if (!iteration)
+            warm = readStats();
     }
     callback(nullptr);
+    const auto done = readStats();
+    require(done.boMaps == warm.boMaps && done.boImports == before.boImports, "gather remapped live buffers");
     require(seen == (elapsed.size() + 1) * count, "missing gather dispatch");
     std::sort(elapsed.begin(), elapsed.end());
     printf("Five buffers, %u dispatches, median host encoding %.1f ns/dispatch\n",
@@ -1472,8 +1490,8 @@ int main(int argc, char** argv)
                 subgroupBudgetCase(device);
             } else if (scenario == "heaps") {
                 heapCase(device, library(device, argv[4]));
-            } else if (scenario == "binding-reuse") {
-                bindingReuseCase(device);
+            } else if (scenario == "binding-reuse" || scenario == "binding-heap") {
+                bindingReuseCase(device, scenario == "binding-heap");
             } else if (scenario.starts_with("pipeline")) {
                 pipelinedCase(device, library(device, argv[4]), scenario);
             } else if (scenario == "batched") {

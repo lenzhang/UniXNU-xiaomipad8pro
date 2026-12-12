@@ -302,6 +302,23 @@ static void verify_partition()
     auto alias = session.native->borrow_buffer(legacy.gpu_address(), legacy.size(), owner);
     require(alias.gpu_address() == legacy.gpu_address() && alias.contents().empty(),
             "borrowing changed the GPU address or mapped a new CPU alias");
+    auto lease = std::make_shared<unsigned>(2);
+    std::weak_ptr<unsigned> held = lease;
+    auto view = alias.borrowed_view(256, 1024, lease);
+    auto sibling = alias.borrowed_view(256, 64, owner);
+    require(view.gpu_address() == legacy.gpu_address() + 256 && view.size() == 1024 &&
+            sibling.gpu_address() == view.gpu_address() && sibling.size() == 64 &&
+            view.contents().empty(), "borrowed heap placement and extent");
+    for (size_t offset : {size_t(1), size_t(4096), SIZE_MAX - 3}) {
+        try {
+            (void)alias.borrowed_view(offset, 4, lease);
+            throw std::runtime_error("accepted invalid borrowed heap placement");
+        } catch (const std::invalid_argument&) {}
+    }
+    lease.reset();
+    require(!held.expired(), "heap view lost its lease");
+    view = {};
+    require(held.expired(), "sibling or root retained a returned heap lease");
     for (uint64_t bad : {session.base - 4, session.base, UINT64_MAX - 3, session.info.va_start - 4}) {
         try {
             (void)session.native->borrow_buffer(bad, 8, owner);

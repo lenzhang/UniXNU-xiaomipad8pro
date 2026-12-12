@@ -100,6 +100,9 @@ public:
     std::span<std::byte> contents() const;
     uint64_t gpu_address() const;
     size_t size() const;
+    // A bounded view of an already borrowed render heap. Keep its reservation
+    // independent of all sibling views, including at identical GPU addresses.
+    Buffer borrowed_view(size_t offset, size_t length, std::shared_ptr<const void> lease) const;
 
 private:
     explicit Buffer(std::shared_ptr<detail::Slice> slice);

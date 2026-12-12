@@ -112,8 +112,10 @@ The `rt-fuse` case exercises a device without the feature.
 
 A shader that implements traversal with ordinary Metal buffers retains its own
 algorithm. The Direct buffer wrapper shares a borrowed mapping across dispatches.
-Each dispatch still supplies its own offset and length. `binding-reuse` checks
-the ranges and reports host encoding time for five alternating buffer views.
+Heap buffers share one lazy compute binding per heap. Each child retains its
+own placement, extent and reservation through retirement. Each dispatch still
+supplies its own offset and length. `binding-reuse` and `binding-heap` check
+the ranges, count BO maps and imports, and time encoding with five buffers.
 
 `direct/test-bundle-host.sh BUNDLE DIRECT-A830-BUILD OUTPUT-DIR` exercises the
 loaded bundle through Metal with simulated GPU and display transports. For
@@ -122,7 +124,10 @@ serial compute batching, runtime MSL buffer reads through Gen8 ISAM, and an
 MPSGraph convolution that uses native private memory. Set
 `PIANO_METAL_DIRECT_STATS=1` to include the selected Direct device and counts
 of pipeline variants, command buffers, native dispatches, blits, buffer binding
-requests and binding creations at exit. For
+requests and binding creations at exit. `binding_creations` counts borrowed
+roots. The separate backing line counts successful Metal allocations and
+imports, heap roots (included in creations), and child views. Making a view
+does not import or map memory. For
 arm64 test bundles set `PIANO_BUNDLE_ARCH=arm64`, build the bridge with
 `--arch arm64`, and build the ICD with `TURNIP_ICD_ARCH=arm64` and `--icd-only`.
 For instrumented bundles use `PIANO_BUNDLE_SANITIZE=address,undefined` for

@@ -115,9 +115,28 @@ struct DirectHeapLease {
 @public
     BufferHandle backing;
     std::shared_ptr<DirectHeapRanges> ranges;
+    std::once_flag computeOnce;
+    native::Buffer computeRoot;
 }
 @property(nonatomic,strong) MTLHeapDescriptor* descriptor;
 @end
+
+static native::Buffer directHeapView(id<MTLHeap> heap, const BufferHandle& view)
+{
+    auto* h = (NAMDirectHeap*)heap;
+    auto& state = *gDirectDeviceState;
+    std::call_once(h->computeOnce, [&] {
+        h->computeRoot = render::unwrap(h->backing.get()).compute_binding(*state.backend->compute);
+        if (state.statsEnabled) {
+            ++state.bindingCreations;
+            ++state.heapBindings;
+        }
+    });
+    const auto& range = render::unwrap(view.get());
+    // Automatic heaps do not expose heapOffset. Use the actual placement
+    // and keep this render view (including its lease) until retirement.
+    return h->computeRoot.borrowed_view(range.gpu_address() - h->computeRoot.gpu_address(), range.size(), view);
+}
 
 @implementation NAMDirectHeap
 - (NSUInteger)size { return _descriptor.size; }

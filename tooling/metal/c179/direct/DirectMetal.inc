@@ -199,6 +199,7 @@ struct DirectDeviceState {
     uint64_t registryID = 0;
     std::atomic<BOOL> maximizeCompilation{NO};
     uint64_t traceID = traceObjectID();
+    std::atomic<uint64_t> heapViews{0}, heapBindings{0}, metalAllocations{0}, metalImports{0};
     std::atomic<uint64_t> compiledPipelines{0}, bindingRequests{0}, bindingCreations{0};
     std::atomic<uint64_t> commandBuffers{0}, batchedCommandBuffers{0}, computeSubmits{0}, nativeDispatches{0};
     std::atomic<uint64_t> nativeBlits{0};
@@ -274,6 +275,8 @@ static BufferHandle allocateMetal(NSUInteger size)
 {
     piano_render_buffer* buffer = nullptr;
     checkedRender(piano_render_buffer_allocate(gDirectDeviceState->backend->render, size, &buffer));
+    if (gDirectDeviceState->statsEnabled)
+        ++gDirectDeviceState->metalAllocations;
     return {buffer, piano_render_buffer_destroy};
 }
 
@@ -292,6 +295,8 @@ static BufferHandle importMetal(void* address, size_t length, uint64_t tag,
         [](void* p) { static_cast<ImportOwner*>(p)->release(); }, &buffer);
     token->release();
     checkedRender(status);
+    if (gDirectDeviceState->statsEnabled)
+        ++gDirectDeviceState->metalImports;
     return {buffer, piano_render_buffer_destroy};
 }
 
@@ -341,6 +346,8 @@ static NAMDirectTexture* metalTexture(id<MTLDevice> device, MTLTextureDescriptor
     return texture;
 }
 
+static native::Buffer directHeapView(id<MTLHeap> heap, const BufferHandle& view);
+
 @implementation NAMDirectBuffer
 - (native::Buffer)computeBinding
 {
@@ -350,6 +357,12 @@ static NAMDirectTexture* metalTexture(id<MTLDevice> device, MTLTextureDescriptor
     if (state.statsEnabled)
         state.bindingRequests.fetch_add(1, std::memory_order_relaxed);
     std::call_once(_computeOnce, [&] {
+        if (auto heap = self.heap) {
+            _computeBacking = directHeapView(heap, backing);
+            if (state.statsEnabled)
+                state.heapViews.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         _computeBacking = render::unwrap(backing.get()).compute_binding(*state.backend->compute);
         if (state.statsEnabled)
             state.bindingCreations.fetch_add(1, std::memory_order_relaxed);

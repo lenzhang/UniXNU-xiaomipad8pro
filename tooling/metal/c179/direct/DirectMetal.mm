@@ -84,6 +84,9 @@ extern "C" id native_bridge_metal_open_direct(io_service_t service, uint64_t reg
                             (unsigned long long)(p.submit_ns / 1000), (unsigned long long)(p.wait_ns / 1000),
                             (unsigned long long)(p.longest_wait_ns / 1000), p.longest_wait_tag);
                     }
+                    fprintf(stderr, "native-metal backing: metal_allocations=%llu metal_imports=%llu heap_bindings=%llu heap_views=%llu\n",
+                        (unsigned long long)state.metalAllocations.load(), (unsigned long long)state.metalImports.load(),
+                        (unsigned long long)state.heapBindings.load(), (unsigned long long)state.heapViews.load());
                     fprintf(stderr, "native-metal direct: device=\"Piano A830 Direct\" class=NAMDirectDevice "
                         "compiled_pipelines=%llu command_buffers=%llu batched_command_buffers=%llu "
                         "compute_submits=%llu native_dispatches=%llu native_blits=%llu "
