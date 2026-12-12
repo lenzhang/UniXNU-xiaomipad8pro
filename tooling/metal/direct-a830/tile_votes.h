@@ -87,6 +87,24 @@ only_tile_votes(nir_function_impl *impl, unsigned bytes)
    return true;
 }
 
+/* A layout change must not remap existing cross-lane operations. */
+static bool
+tile_uses_subgroups(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_SUBGROUP) ||
+             intr->intrinsic == nir_intrinsic_load_subgroup_id ||
+             intr->intrinsic == nir_intrinsic_load_subgroup_invocation)
+            return true;
+      }
+   }
+   return false;
+}
+
 /* Workgroup loop continuation is sometimes a shared boolean reduction:
  * atomicStore(0), join, atomicOr(bool), join, atomicLoad(), join.
  * Keep the first and last joins. Unless the whole shared region is
@@ -114,12 +132,12 @@ lower_tile_votes(nir_shader *nir, unsigned wave, unsigned limit, bool linear)
    unsigned waves = DIV_ROUND_UP(size, wave);
    unsigned temp = isolated ? 0 : ALIGN_POT(bytes, 4);
    if (waves > 1) {
-      if (size % wave || local[1] != 1 || local[2] != 1)
+      if (size % wave || (!linear && tile_uses_subgroups(impl)))
          return false;
       if (isolated) {
          if (waves * 4 > bytes)
             return false;
-      } else if (waves != 2 || !linear || temp + 8 > limit || temp + 8 > ALIGN_POT(bytes, 1024)) {
+      } else if (waves != 2 || temp + 8 > limit || temp + 8 > ALIGN_POT(bytes, 1024)) {
          /* Keep the original shared allocation in 1 KiB units. */
          return false;
       }
@@ -135,12 +153,17 @@ lower_tile_votes(nir_shader *nir, unsigned wave, unsigned limit, bool linear)
          b.cursor = nir_before_instr(vote.first);
          nir_def *result = nir_b2i32(&b, nir_vote_any(&b, 1, vote.predicate));
          if (waves > 1) {
-            nir_def *x = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+            nir_def *id = nir_load_local_invocation_id(&b);
+            nir_def *x = nir_channel(&b, id, 0);
+            if (local[1] > 1)
+               x = nir_iadd(&b, x, nir_imul_imm(&b, nir_channel(&b, id, 1), local[0]));
+            if (local[2] > 1)
+               x = nir_iadd(&b, x, nir_imul_imm(&b, nir_channel(&b, id, 2), local[0] * local[1]));
             nir_def *offset = nir_ishl_imm(&b, nir_ushr_imm(&b, x, util_logbase2(wave)), 2);
             nir_store_shared(&b, result, offset, .base = temp, .align_mul = 4, .access = ACCESS_ATOMIC);
             b.cursor = nir_after_instr(vote.first);
             /* The caller pins linear order and single waves. Each
-             * wave writes one identical atomic value at x / wave.
+             * wave writes one identical atomic value at flat ID / wave.
              * The retained joins publish it and guard slot reuse. */
             nir_def *values = nir_load_shared(&b, waves, 32, nir_imm_int(&b, temp), .align_mul = 4);
             result = nir_channel(&b, values, 0);

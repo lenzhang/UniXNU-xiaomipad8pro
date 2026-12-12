@@ -375,7 +375,7 @@ check_feedback(enum feedback kind)
 
 enum vote_case { DEDICATED, VISIBLE, NO_SPACE, NONLINEAR, USED_OR, XOR_OP, NOT_BOOL,
                  NONZERO, WRONG_WORD, UNALIGNED_WORD, OUTSIDE_WORD, ORDERED_VOTE,
-                 MIXED_VOTE, MISSING_JOIN, INTERPOSED };
+                 MIXED_VOTE, MISSING_JOIN, TWO_DIM, THREE_DIM, INTERPOSED };
 
 static void
 check_vote(enum vote_case kind, unsigned size)
@@ -383,6 +383,12 @@ check_vote(enum vote_case kind, unsigned size)
    nir_builder b = fixture();
    b.shader->info.workgroup_size[0] = size;
    b.shader->info.workgroup_size[1] = 1;
+   if (kind == TWO_DIM || kind == THREE_DIM) {
+      b.shader->info.workgroup_size[0] = 8;
+      b.shader->info.workgroup_size[kind == TWO_DIM ? 1 : 2] = size / 8;
+   }
+   if (kind == NONLINEAR)
+      nir_load_subgroup_invocation(&b);
    unsigned bytes = kind == NO_SPACE ? 1024 : 128;
    b.shader->info.shared_size = bytes;
    nir_def *lane = nir_load_local_invocation_index(&b);
@@ -405,15 +411,16 @@ check_vote(enum vote_case kind, unsigned size)
    if (kind != MISSING_JOIN)
       barrier(&b, nir_var_mem_shared);
    nir_iadd(&b, result, kind == USED_OR ? old : lane);
-   if (kind == VISIBLE || kind == NONLINEAR || kind == NO_SPACE)
+   const bool visible = kind == VISIBLE || kind == TWO_DIM || kind == THREE_DIM;
+   if (visible || kind == NONLINEAR || kind == NO_SPACE)
       nir_load_shared(&b, 1, 32, address, .align_mul = 4);
    const bool expect = (kind == DEDICATED && (size <= 64 || (size <= 256 && size % 64 == 0))) ||
-                       (kind == VISIBLE && size == 128) || (kind <= NONLINEAR && size <= 64);
-   CHECK(lower_tile_votes(b.shader, 64, 32768, kind != NONLINEAR) == expect);
+                       (visible && size == 128) || ((visible || kind <= NONLINEAR) && size <= 64);
+   CHECK(lower_tile_votes(b.shader, 64, 32768, kind == VISIBLE) == expect);
    CHECK(count_ops(&b, nir_intrinsic_shared_atomic) == !expect);
    CHECK(count_ops(&b, nir_intrinsic_vote_any) == expect);
    CHECK(count_ops(&b, nir_intrinsic_barrier) == 3 - expect - (kind == MISSING_JOIN));
-   CHECK(b.shader->info.shared_size == bytes + (expect && size == 128 && kind == VISIBLE ? 8 : 0));
+   CHECK(b.shader->info.shared_size == bytes + (expect && size == 128 && visible ? 8 : 0));
    if (expect) {
       unsigned stores = (size > 64) + (kind == DEDICATED ? 0 : 2);
       CHECK(count_ops(&b, nir_intrinsic_store_shared) == stores);
