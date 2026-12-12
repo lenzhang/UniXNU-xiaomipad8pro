@@ -125,16 +125,18 @@ else
 fi
 # AMDB loads module 0x07001033 by name from the audio PD. PMNS contains
 # its calibration only. Keep the executable under a separate private pin.
+rm -f "$D/out/firmware/PianoAudio/fluence-ef.bin"  # predecessor's standalone pin
 FLUENCE_NAME=fluence_ef_module_fvxiii.so.1
+if [ -f "$(dirname "$MIC_NS")/vendor-dsp.tgz" ]; then FLUENCE_NAME=vendor-dsp.tgz; fi
 FLUENCE=${PIANO_AUDIO_FLUENCE:-$(dirname "$MIC_NS")/$FLUENCE_NAME}
 if [ -f "$O/spk/mic-ns.bin" ] && [ "$FLUENCE" != 0 ] && [ -f "$FLUENCE" ]; then
-  cp "$FLUENCE" "$O/spk/fluence-ef.bin"
-  SPK+=("$O/spk/fluence-ef.bin")
+  python3 "$D/tooling/audio/pack-fluence.py" "$FLUENCE" "$O/spk/fluence-pd.bin"
+  SPK+=("$O/spk/fluence-pd.bin")
   echo '#define PIANO_AUDIO_FLUENCE_FILE 1' >> "$O/gen/PianoAudioSpkFiles.h"
-  echo "PianoAudio: private Endfire executable pinned for the audio PD" >&2
+  echo "PianoAudio: private Endfire pack pinned for the audio PD" >&2
 else
   echo '#define PIANO_AUDIO_FLUENCE_FILE 0' >> "$O/gen/PianoAudioSpkFiles.h"
-  rm -f "$D/out/firmware/PianoAudio/fluence-ef.bin"
+  rm -f "$D/out/firmware/PianoAudio/fluence-pd.bin"
   echo "PianoAudio: no private Endfire executable staged" >&2
 fi
 python3 "$D/tooling/persist/firmware.py" stage --kext PianoAudio --header "$O/gen/PianoAudioFirmwarePins.h" \

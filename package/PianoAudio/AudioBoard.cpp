@@ -871,15 +871,15 @@ void micnsLoad(AudioSessionOps &ops)
   if (ops.mic_ns && gArgs.level >= 10) {
     static PianoFirmware module;  // kept even after audio teardown: the PD may still be reading it
     ops.mic_ns_listener = &gPd.listening;
-    const int result = piano_fw_load(&piano_fw_pianoaudio_fluence_ef_pin, piano_fw_pianoaudio_fluence_ef,
-                                     piano_fw_pianoaudio_fluence_ef_size, 30, &module);
+    const int result = piano_fw_load(&piano_fw_pianoaudio_fluence_pd_pin, piano_fw_pianoaudio_fluence_pd,
+                                     piano_fw_pianoaudio_fluence_pd_size, 30, &module);
     if (result == PIANO_FW_OK) {
       gPd.data = module.data;
       gPd.bytes = module.size;
-      piano_audio_log("mic-ns1: Endfire module verified from %s (%u bytes)", piano_fw_source(module.source), module.size);
+      piano_audio_log("mic-ns1: Endfire pack verified from %s (%u bytes)", piano_fw_source(module.source), module.size);
     } else {
       gPd.listening = -1;
-      piano_audio_log("mic-ns1: Endfire module unavailable: %s", piano_fw_error(result));
+      piano_audio_log("mic-ns1: Endfire pack unavailable: %s", piano_fw_error(result));
       piano_fw_release(&module);
     }
   }

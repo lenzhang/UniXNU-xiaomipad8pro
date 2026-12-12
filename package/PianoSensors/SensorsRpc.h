@@ -194,7 +194,6 @@ typedef struct {
      * apps_mem pages. No sensor files are visible to the audio session. */
     uint64_t audio_heap_pa;
     uint32_t audio_heap_bytes;
-    uint8_t audio_table[SSP_ENTRY + sizeof PIANO_FLUENCE_PATH];
     SsrFile file[SSR_FILES];
     SsrDir dir[SSR_DIRS];
     uint32_t heap_used;
@@ -215,8 +214,8 @@ typedef struct {
 } SsrCore;
 
 void ssr_core_init(SsrCore *c, const SsrOps *ops, const SsrConfig *config);
-/* After init and before publishing the core. pack_read addresses the verified module directly. */
-int ssr_core_audio(SsrCore *c, uint32_t module_bytes, uint64_t heap_pa, uint32_t heap_bytes);
+/* After init and before publishing the core. pack_read and the table share the boot-lifetime verified pack. */
+int ssr_core_audio(SsrCore *c, const uint8_t *pack, uint32_t bytes, uint64_t heap_pa, uint32_t heap_bytes);
 /* On the DSP thread: the channel's state, a message of the channel. They only record; the glue wakes the thread. */
 void ssr_core_channel(SsrCore *c, int up);
 void ssr_core_receive(SsrCore *c, const uint8_t *data, uint32_t length);

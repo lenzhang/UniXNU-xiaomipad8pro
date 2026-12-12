@@ -353,14 +353,26 @@ static int32_t refuse(SsrCore *c, const char *what, const Buf *name)
     return SSR_EUNSUPPORTED;
 }
 
+/* The loader also probes bare sonames and ./name. Resolve stat, exists and
+ * open against the same pinned files. Keep the sensor PD's absolute paths. */
+static int file_path(SsrCore *c, const Buf *name, char path[SSP_PATH])
+{
+    if (!c->audio_heap_bytes || name->p[0] == '/')
+        return ssp_path((const char *)name->p, name->n, path, SSP_PATH);
+    static const char prefix[] = "/vendor/dsp/adsp/";
+    char joined[SSP_PATH];
+    if (name->n > sizeof joined - (sizeof prefix - 1)) return -1;
+    copy((uint8_t *)joined, (const uint8_t *)prefix, sizeof prefix - 1);
+    copy((uint8_t *)joined + sizeof prefix - 1, name->p, name->n);
+    return ssp_path(joined, sizeof prefix - 1 + name->n, path, SSP_PATH);
+}
+
 static int32_t std_open(SsrCore *c, const Buf *name, const Buf *mode, uint32_t *fd)
 {
     char path[SSP_PATH];
     if (!text_arg(name) || !text_arg(mode)) return SSR_EBADPARM;
     if (write_mode(mode)) return refuse(c, "write open", name);
-    if (c->audio_heap_bytes && same((const char *)name->p, PIANO_FLUENCE_SO))
-        return open_entry(c, PIANO_FLUENCE_PATH, 0, fd);
-    if (ssp_path((const char *)name->p, name->n, path, sizeof path) < 0) return SSR_EFAILED;
+    if (file_path(c, name, path) < 0) return SSR_EFAILED;
     const int index = ssp_find(&c->pack, path);
     if (index < 0) {
         missing(c, "missing", path);
@@ -534,7 +546,7 @@ static int32_t std_opendir(SsrCore *c, const Call *k)
     char path[SSP_PATH];
     SspEntry e;
     if (k->in_count < 2 || !text_arg(&k->in[1]) || k->out_count < 1 || k->out[0].n < 8) return SSR_EBADPARM;
-    if (ssp_path((const char *)k->in[1].p, k->in[1].n, path, sizeof path) < 0) return SSR_EFAILED;
+    if (file_path(c, &k->in[1], path) < 0) return SSR_EFAILED;
     const int index = ssp_find(&c->pack, path);
     if (index < 0) {
         missing(c, "missing dir", path);
@@ -589,7 +601,7 @@ static int32_t std_stat(SsrCore *c, const Call *k)
     char path[SSP_PATH];
     SspEntry e;
     if (k->in_count < 2 || !text_arg(&k->in[1]) || k->out_count < 1 || k->out[0].n < 96) return SSR_EBADPARM;
-    if (ssp_path((const char *)k->in[1].p, k->in[1].n, path, sizeof path) < 0) return SSR_EFAILED;
+    if (file_path(c, &k->in[1], path) < 0) return SSR_EFAILED;
     const int index = ssp_find(&c->pack, path);
     if (index < 0) {
         missing(c, "missing stat", path);
@@ -607,7 +619,7 @@ static int32_t std_exists(SsrCore *c, const Call *k)
 {
     char path[SSP_PATH];
     if (k->in_count < 2 || !text_arg(&k->in[1]) || k->out_count < 1 || k->out[0].n < 1) return SSR_EBADPARM;
-    if (ssp_path((const char *)k->in[1].p, k->in[1].n, path, sizeof path) < 0) return SSR_EFAILED;
+    if (file_path(c, &k->in[1], path) < 0) return SSR_EFAILED;
     const int index = ssp_find(&c->pack, path);
     k->out[0].p[0] = index >= 0;
     if (index < 0 && c->cfg.log >= 2) missing(c, "exists no", path);
@@ -619,7 +631,7 @@ static int32_t std_mkdir(SsrCore *c, const Call *k)
     char path[SSP_PATH];
     SspEntry e;
     if (k->in_count < 2 || !text_arg(&k->in[1])) return SSR_EBADPARM;
-    if (ssp_path((const char *)k->in[1].p, k->in[1].n, path, sizeof path) < 0) return SSR_EFAILED;
+    if (file_path(c, &k->in[1], path) < 0) return SSR_EFAILED;
     const int index = ssp_find(&c->pack, path);
     if (index >= 0) {
         ssp_entry(&c->pack, (uint32_t)index, &e);
@@ -1154,20 +1166,17 @@ void ssr_core_init(SsrCore *c, const SsrOps *ops, const SsrConfig *config)
     snt_str(&t, SSR_LIBRARY_PATH);
 }
 
-int ssr_core_audio(SsrCore *c, uint32_t module_bytes, uint64_t heap_pa, uint32_t heap_bytes)
+int ssr_core_audio(SsrCore *c, const uint8_t *pack, uint32_t bytes, uint64_t heap_pa, uint32_t heap_bytes)
 {
     const uint64_t pa = c->cfg.arena_pa;
-    if (!module_bytes || !heap_bytes || !heap_pa || !c->cfg.arena || !c->cfg.bounce || !c->cfg.shadow ||
+    if (!heap_bytes || !heap_pa || !c->cfg.arena || !c->cfg.bounce || !c->cfg.shadow ||
         c->cfg.arena_size < SSR_CALL_BYTES || (pa | heap_pa | heap_bytes) & (kPage - 1) ||
         pa > 0x100000000ull - c->cfg.arena_size || heap_pa > 0x100000000ull - heap_bytes ||
         (pa < heap_pa + heap_bytes && heap_pa < pa + c->cfg.arena_size)) return -1;
+    SspHeader h;
+    if (ssp_header(pack, bytes, &h) || h.total != bytes || ssp_open(&c->pack, &h, pack + SSP_HEADER)) return -1;
     c->audio_heap_pa = heap_pa;
     c->audio_heap_bytes = heap_bytes;
-    /* Build a single read-only entry in memory. File offset zero is the
-     * beginning of the verified ELF, no vendor directory or user paths. */
-    put64(c->audio_table + 8, module_bytes);
-    copy(c->audio_table + SSP_ENTRY, (const uint8_t *)PIANO_FLUENCE_PATH, sizeof PIANO_FLUENCE_PATH);
-    c->pack = (SspPack){c->audio_table, 1, sizeof PIANO_FLUENCE_PATH, module_bytes};
     c->pack_done = 1;
     return 0;
 }

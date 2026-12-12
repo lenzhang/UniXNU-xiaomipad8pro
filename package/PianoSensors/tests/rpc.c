@@ -547,6 +547,7 @@ static void start(int pack)
     if (!shadow) shadow = malloc(SSR_SHADOW_BYTES);
     SsrConfig cfg = base;
     cfg.arena = arena;
+    if (audio) cfg.arena_size = 0x300000;
     cfg.shadow = shadow;
     cfg.bank = expected_bank;
     cfg.log = start_log;
@@ -1135,44 +1136,81 @@ static void tool_pack(const char *path)
     finish(thread);
 }
 
-static void audio_pd(void)
+/* Replay the stock loader's segment sizes with either the synthetic pack
+ * or an explicitly supplied private pack. Compare every response byte. */
+static void audio_pd(const char *path)
 {
+    static uint8_t files[4 << 20];
+    static const Item items[] = {
+        {PIANO_FLUENCE_PATH, 0, 500968},
+        {"/vendor/dsp/adsp/libQnnLpaiIslandV79_v5.so", 0, 225104},
+        {"/vendor/dsp/adsp/libQnnLpaiV79_v5.so", 0, 1878520},
+        {"/vendor/dsp/adsp/libeai_service.so", 0, 12696},
+    };
     pthread_t thread;
     audio = 1;
     start(0);
+    if (path) {
+        FILE *in = fopen(path, "rb");
+        CHECK(in);
+        pack_length = (uint32_t)fread(files, 1, sizeof files, in);
+        CHECK(feof(in) && !ferror(in));
+        fclose(in);
+    } else {
+        pack_length = build_pack(files, sizeof files, items, sizeof items / sizeof items[0]);
+    }
+    pack_bytes = files;
     CHECK(!ssr_audio_response(NULL, 0));
-    CHECK(ssr_core_audio(&core, 12, ARENA_PA, HEAP_BYTES) < 0);
-    CHECK(ssr_core_audio(&core, 12, 0xfffff000u, HEAP_BYTES) < 0);
-    CHECK(ssr_core_audio(&core, 0, AUDIO_HEAP, HEAP_BYTES) < 0);
-    // Exercise binary reads across bounce boundaries and multiple calls.
-    static uint8_t module[7 * SSR_BOUNCE + 42111];
-    for (unsigned i = 0; i < sizeof module; ++i) module[i] = (uint8_t)(i * 29u + (i >> 16));
-    pack_bytes = module;
-    pack_length = sizeof module;
-    CHECK(!ssr_core_audio(&core, pack_length, AUDIO_HEAP, HEAP_BYTES));
+    CHECK(ssr_core_audio(&core, files, pack_length, ARENA_PA, HEAP_BYTES) < 0);
+    CHECK(ssr_core_audio(&core, files, pack_length, 0xfffff000u, HEAP_BYTES) < 0);
+    CHECK(ssr_core_audio(&core, files, pack_length - 1, AUDIO_HEAP, HEAP_BYTES) < 0);
+    CHECK(!ssr_core_audio(&core, files, pack_length, AUDIO_HEAP, HEAP_BYTES));
     pthread_create(&thread, 0, service, 0);
     ssr_core_channel(&core, 1);
     CHECK(await_next2() && dsp.attaches == 1 && logged("attached to the audio PD"));
     uint32_t std, fd, got, eof;
     CHECK(!remotectl_open("apps_std", &std));
     CHECK(!std_fopen_env("ADSP_LIBRARY_PATH", PIANO_FLUENCE_SO, "rb", &fd));
-    uint32_t offset = 0;
-    do {
-        CHECK(!std_fread(fd, SSR_BOUNCE + 1, &got, &eof) && got && got <= pack_length - offset);
-        CHECK(!memcmp(reply.out[1], pack_bytes + offset, got));
-        offset += got;
-    } while (!eof);
-    CHECK(offset == pack_length && core.status.bytes == pack_length);
-    CHECK(!std_fseek(fd, 0, 0));
-    CHECK(!std_fread(fd, 64, &got, &eof) && got == 64 && !eof && !memcmp(reply.out[1], pack_bytes, 64));
+    SspEntry e;
+    int index = ssp_find(&core.pack, PIANO_FLUENCE_PATH);
+    CHECK(index >= 0);
+    ssp_entry(&core.pack, index, &e);
+    const uint32_t offsets[] = {0, 4096, 0, 0x63000}, sizes[] = {4096, 4096, 0x62782, 0xdf28};
+    for (unsigned i = 0; i < 4; ++i) {
+        CHECK(!std_fseek(fd, offsets[i], 0));
+        CHECK(!std_fread(fd, sizes[i], &got, &eof) && got == sizes[i] && !eof);
+        CHECK(!memcmp(reply.out[1], files + e.offset + offsets[i], got));
+    }
+    CHECK(core.status.opens == 1 && core.status.reads == 4 && core.status.bytes == 468650);
     CHECK(!std_one(3, fd));
+    const unsigned order[] = {3, 2, 1};
+    for (unsigned i = 0; i < 3; ++i) {
+        const Item *item = &items[order[i]];
+        const char *name = strrchr(item->name, '/') + 1;
+        index = ssp_find(&core.pack, item->name);
+        CHECK(index >= 0);
+        ssp_entry(&core.pack, index, &e);
+        CHECK(!std_named(22, name, 1) && reply.out[0][0]);
+        CHECK(!std_named(31, name, 96) && rd64(reply.out[0] + 40) == item->size);
+        CHECK(!std_fopen_env("ADSP_LIBRARY_PATH", name, "rb", &fd));
+        CHECK(!std_word(10, fd, 8) && rd64(reply.out[0]) == item->size);
+        uint32_t offset = 0;
+        do {
+            CHECK(!std_fread(fd, SSR_BOUNCE + 1, &got, &eof) && got && got <= item->size - offset);
+            CHECK(!memcmp(reply.out[1], files + e.offset + offset, got));
+            offset += got;
+        } while (!eof);
+        CHECK(offset == item->size && !std_one(3, fd));
+    }
+    CHECK(core.status.opens == 4 && core.status.bytes == 468650 + 12696 + 1878520 + 225104);
+    CHECK(!std_fopen("./libeai_service.so", "rb", &fd) && !std_one(3, fd));
     CHECK(!std_fopen(PIANO_FLUENCE_PATH, "rb", &fd) && !std_one(3, fd));
     CHECK(!std_fopen(PIANO_FLUENCE_SO, "rb", &fd) && !std_one(3, fd));
     CHECK(std_fopen(PIANO_FLUENCE_PATH, "wb", &fd) == SSR_EUNSUPPORTED);
     CHECK(std_fopen("/vendor/etc/sensors/sns_reg_config", "r", &fd) == SSR_EFAILED);
     finish(thread);
     start(0);
-    CHECK(!ssr_core_audio(&core, 12, AUDIO_HEAP, HEAP_BYTES));
+    CHECK(!ssr_core_audio(&core, files, pack_length, AUDIO_HEAP, HEAP_BYTES));
     prepare_error = -6;
     ssr_core_channel(&core, 1);
     CHECK(ssr_core_step(&core) && !ssr_core_step(&core));
@@ -1180,7 +1218,7 @@ static void audio_pd(void)
     prepare_error = 0;
     for (int lost = 0; lost < 2; ++lost) {
         start(0);
-        CHECK(!ssr_core_audio(&core, 12, AUDIO_HEAP, HEAP_BYTES));
+        CHECK(!ssr_core_audio(&core, files, pack_length, AUDIO_HEAP, HEAP_BYTES));
         dsp.ignore_attach = lost;
         dsp.refuse_attach = 1;
         ssr_core_channel(&core, 1);
@@ -1197,11 +1235,11 @@ int main(int argc, char **argv)
     paths();
     pack_tables();
     bring_up();
-    audio_pd();
+    audio_pd(argc > 2 ? argv[2] : NULL);
     failures();
     rationing();
     fuzz();
-    if (argc > 1) tool_pack(argv[1]);
+    if (argc > 1 && strcmp(argv[1], "-")) tool_pack(argv[1]);
     free(arena);
     printf("PASS FastRPC file service against a simulated DSP, the pack: %u checks\n", checks);
     return 0;

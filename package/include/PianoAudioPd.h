@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* PianoAudio owns the pinned binary for the boot. PianoSensors owns the
+/* PianoAudio owns the pinned audio file pack for the boot. PianoSensors owns the
  * ADSP FastRPC channel. Neither kext waits for the other's start method. */
 #pragma once
 #include <stdint.h>
