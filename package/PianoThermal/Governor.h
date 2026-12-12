@@ -301,7 +301,7 @@ class PerfMaxLease {
 // Independent experiments during a guarded maximum lease. Keep the same
 // skin, battery, junction and bus policy regardless of the load decision.
 struct PerfMaxOptions {
-  static constexpr unsigned kLightBase = 1, kFastCheck = 2;
+  static constexpr unsigned kLightBase = 1, kFastCheck = 2, kConfirmPrime = 4;
   unsigned bits = 0;
 
   // Half a CPU across the six base cores also catches a migrating worker.
@@ -369,11 +369,13 @@ class ScmiReadback {
   enum class Direction { match, under, over };
   struct Counts {
     uint32_t checks = 0, mismatches = 0, under = 0, over = 0;
+    uint32_t postChecks = 0, postMatches = 0;
   };
   static constexpr uint64_t kSettleNs = 100000000ull;
 
-  void accepted(unsigned level, uint64_t now)
+  void accepted(unsigned level, uint64_t now, bool reassert = false)
   {
+    awaitingCheck_ = reassert;
     if (level != requested_) reasserted_ = false;
     requested_ = level;
     issuedNs_ = now;
@@ -387,8 +389,15 @@ class ScmiReadback {
   }
 
   unsigned controlLevel(unsigned observed) const { return requested_ > observed ? requested_ : observed; }
-  Direction observed(unsigned level, Counts &counts) const
+  // Compare only the next GET after an accepted reassertion. A missing
+  // response, a new command or a sleep transition breaks the pair.
+  Direction observed(unsigned level, Counts &counts, uint64_t now, bool settledTransport)
   {
+    if (awaitingCheck_ && settledTransport && settled(now)) {
+      ++counts.postChecks;
+      if (level == requested_) ++counts.postMatches;
+    }
+    awaitingCheck_ = false;
     ++counts.checks;
     if (level == requested_) return Direction::match;
     ++counts.mismatches;
@@ -400,11 +409,20 @@ class ScmiReadback {
     return Direction::over;
   }
   unsigned requested() const { return requested_; }
-  void missed() { underSamples_ = 0; }
+  void missed() { underSamples_ = 0; awaitingCheck_ = false; }
+
+  // Bring forward only the confirmation of a single settled under-read.
+  // A persistent clamp keeps the normal cadence after the one retry.
+  uint32_t checkMs(uint32_t normal, PerfMaxOptions options, bool lease, unsigned domain, unsigned top) const
+  {
+    if (lease && (options.bits & PerfMaxOptions::kConfirmPrime) && domain == 1 &&
+        requested_ == top && underSamples_ == 1 && !reasserted_ && normal > 125) return 125;
+    return normal;
+  }
 
   bool shouldReassert(unsigned observed, unsigned ceiling, uint64_t now, bool settledTransport)
   {
-    if (!settledTransport || now < issuedNs_ || now - issuedNs_ < kSettleNs || controlLevel(observed) > ceiling) {
+    if (!settledTransport || !settled(now) || controlLevel(observed) > ceiling) {
       underSamples_ = 0;
       return false;
     }
@@ -419,9 +437,10 @@ class ScmiReadback {
   }
 
  private:
+  bool settled(uint64_t now) const { return now >= issuedNs_ && now - issuedNs_ >= kSettleNs; }
   uint64_t issuedNs_ = 0;
   unsigned requested_ = 0, underSamples_ = 0;
-  bool reasserted_ = false;
+  bool reasserted_ = false, awaitingCheck_ = false;
 };
 
 class Governor {

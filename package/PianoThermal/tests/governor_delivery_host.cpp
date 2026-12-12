@@ -369,9 +369,9 @@ static void testMaxStats()
   ScmiReadback sample;
   sample.accepted(7, 100);
   ScmiReadback::Counts counts;
-  CHECK(sample.observed(7, counts) == ScmiReadback::Direction::match);
-  CHECK(sample.observed(1, counts) == ScmiReadback::Direction::under);
-  CHECK(sample.observed(10, counts) == ScmiReadback::Direction::over);
+  CHECK(sample.observed(7, counts, 100, true) == ScmiReadback::Direction::match);
+  CHECK(sample.observed(1, counts, 100, true) == ScmiReadback::Direction::under);
+  CHECK(sample.observed(10, counts, 100, true) == ScmiReadback::Direction::over);
   CHECK(counts.checks == 3 && counts.mismatches == 2 && counts.under == 1 && counts.over == 1);
   g.setLevel(sample.controlLevel(1));
   CHECK(g.tick({850, power}) == 8);  // 1.7856 GHz ramps to 1.9968 GHz despite the 556.8 MHz observation.
@@ -407,6 +407,57 @@ static void testMaxStats()
   CHECK(sample.shouldReassert(1, 15, 50 + 2 * settle, true));
 }
 
+[[gnu::noinline]] static void testPrimeConfirmation()
+{
+  constexpr uint64_t ms = 1000000;
+  constexpr PerfMaxOptions confirm{4};
+  ScmiReadback sample;
+  sample.accepted(15, 0);
+  CHECK(sample.checkMs(1000, confirm, true, 1, 15) == 1000);
+  CHECK(!sample.shouldReassert(13, 15, 1000 * ms, true));
+  for (unsigned bits : {0u, 1u, 2u, 3u, 4u, 7u, 0x104u}) {
+    const PerfMaxOptions options{bits};
+    for (uint32_t period : {100u, 125u, 250u, 1000u}) {
+      CHECK(sample.checkMs(period, options, false, 1, 15) == period);
+      CHECK(sample.checkMs(period, options, true, 0, 15) == period);
+      CHECK(sample.checkMs(period, options, true, 1, 16) == period);
+      CHECK(sample.checkMs(period, options, true, 1, 15) == ((bits & 4) && period > 125 ? 125u : period));
+    }
+  }
+  CHECK(sample.shouldReassert(13, 15, 1125 * ms, true));
+  CHECK(sample.checkMs(1000, confirm, true, 1, 15) == 1000);
+  sample.accepted(15, 1125 * ms, true);
+  ScmiReadback::Counts counts;
+  for (unsigned i = 1; i <= 125; ++i) {
+    const uint64_t now = (1125 + i * 1000) * ms;
+    sample.observed(13, counts, now, true);
+    CHECK(!sample.shouldReassert(13, 15, now, true));
+    CHECK(sample.checkMs(1000, confirm, true, 1, 15) == 1000);
+  }
+  CHECK(counts.postChecks == 1 && counts.postMatches == 0 && counts.under == 125);
+  CHECK(!sample.shouldReassert(15, 15, 127000 * ms, true));
+  CHECK(!sample.shouldReassert(13, 15, 128000 * ms, true));
+  CHECK(sample.checkMs(1000, confirm, true, 1, 15) == 125);
+  CHECK(!sample.shouldReassert(13, 14, 128125 * ms, true));
+  CHECK(sample.checkMs(1000, confirm, true, 1, 15) == 1000);
+  CHECK(!sample.shouldReassert(13, 15, 129125 * ms, true));
+  sample.missed();
+  CHECK(sample.checkMs(1000, confirm, true, 1, 15) == 1000);
+
+  // Neither unrelated GETs nor a superseded command may look like a recovery.
+  for (unsigned scenario = 0; scenario < 7; ++scenario) {
+    sample.accepted(15, 1000 * ms, true);
+    if (scenario == 0) sample.missed();
+    if (scenario == 1) sample.accepted(15, 1001 * ms);
+    if (scenario == 2) sample.rebase(15, 1001 * ms);
+    const uint64_t at = scenario == 3 ? 999 : scenario == 4 ? 1099 : 1100;
+    sample.observed(15, counts, at * ms, scenario != 5);
+    sample.observed(15, counts, 2000 * ms, true);
+    CHECK(counts.postChecks == 1 + unsigned(scenario == 6));
+    CHECK(counts.postMatches == unsigned(scenario == 6));
+  }
+}
+
 int main()
 {
   testHispeed();
@@ -426,6 +477,7 @@ int main()
   testMaxStats();
   testMaxOptions();
   testReadback();
+  testPrimeConfirmation();
   std::printf("governor_delivery_host: %u of %u checks passed\n", checks - failures, checks);
   return failures ? 1 : 0;
 }

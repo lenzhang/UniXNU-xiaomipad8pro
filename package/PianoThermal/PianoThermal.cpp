@@ -939,6 +939,7 @@ int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
               __atomic_load_n(&pd.reasserts, __ATOMIC_RELAXED), __atomic_load_n(&pd.maxMs, __ATOMIC_RELAXED),
               __atomic_load_n(&pd.maxTopMs, __ATOMIC_RELAXED), __atomic_load_n(&pd.maxLimitedMs, __ATOMIC_RELAXED),
               __atomic_load_n(&pd.maxLightMs, __ATOMIC_RELAXED));
+    at = catf(buf, size, at, " fw_post_checks=%u fw_post_matches=%u", pd.fw.postChecks, pd.fw.postMatches);
     if (gThermalLogLock) IOLockLock(gThermalLogLock);
     at = catf(buf, size, at, "%s", gLimitLine[d]);
     if (gThermalLogLock) IOLockUnlock(gThermalLogLock);
@@ -1027,7 +1028,7 @@ void registerPerf()
 {
   constexpr unsigned rw = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
   fill(gPerfMaxOptionsOid, "piano_cpufreq_perf_max_options", rw, sysctlPerfInt, 13, "I",
-       "During PerfMax only: bit 0 adaptive base cluster below half a CPU, bit 1 shorten firmware check interval to 250 ms; default 0");
+       "During PerfMax only: bit 0 adaptive base cluster, bit 1 check every 250 ms, bit 2 confirm a Prime shortfall at 125 ms. Default 0");
   fill(gPerfMaxOid, "piano_cpufreq_perf_max", rw, sysctlPerfMax, 0, "I",
        "Guarded CPU ceiling requests: 0 adaptive; 1 active for 1800 s; 2+ lease seconds, capped at 1800; reads active 0/1; root writes");
   for (unsigned d = 0; d < kDomains; ++d)
@@ -2316,7 +2317,7 @@ void PianoThermal::cpuStart()
     return;
   }
   retry.accepted();
-  readback_[d].accepted(want, now);
+  readback_[d].accepted(want, now, reassert);
   if (reassert) __atomic_fetch_add(&gPd[d].reasserts, 1u, __ATOMIC_RELAXED);
   g.setLevel(want);
   cpuRecordLevel(d, want, now);
@@ -3169,12 +3170,14 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
 [[clang::noinline]] bool PianoThermal::cpuReadback(unsigned d, uint64_t now, PowerSource power)
 {
   Governor &g = governor_[d];
-  if (!domainOk_[d] || g.mode() < CpuMode::fixed ||
-      (now >= fwAtNs_[d] && now - fwAtNs_[d] < uint64_t(fwCheckMs()) * 1000000ull))
-    return false;
+  if (!domainOk_[d] || g.mode() < CpuMode::fixed) return false;
+  auto &sample = readback_[d];
+  const bool confirm = cpuPolicy_.perfMax && power == PowerSource::external && !cpuDark() &&
+      !retry_[d].uncertain() && g.ceiling(power) == g.count() - 1u;
+  const uint32_t period = sample.checkMs(fwCheckMs(), maxOptions_, confirm, d, g.count() - 1u);
+  if (now >= fwAtNs_[d] && now - fwAtNs_[d] < uint64_t(period) * 1000000ull) return false;
   fwAtNs_[d] = now;
   int idx = -1;
-  auto &sample = readback_[d];
   if (scmi::levelGet(channel_, domain_[d], d, idx) || idx < 0) {
     sample.missed();
     return false;
@@ -3186,13 +3189,14 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   auto &pd = gPd[d];
   pd.fwKhz = g.khz(observed);
   __atomic_store_n(&pd.fwAtMs, now / 1000000ull, __ATOMIC_RELAXED);
-  if (sample.observed(observed, pd.fw) != ScmiReadback::Direction::match && pd.fw.mismatches <= 5)
+  if (sample.observed(observed, pd.fw, now, settledTransport) != ScmiReadback::Direction::match && pd.fw.mismatches <= 5)
     note("[%us] fullopp: domain %u: the firmware reports %u MHz, ours %u MHz (%u of %u checks differ)", upS(), d,
          pd.fwKhz / 1000, g.khz(sample.requested()) / 1000, pd.fw.mismatches, pd.fw.checks);
   if (observed != set_[d]) cpuRecordLevel(d, observed, now);
   const unsigned ceiling = g.ceiling(power);
   g.setLevel(sample.controlLevel(observed));
   if (retry.exceedsCeiling(sample.controlLevel(observed), ceiling)) {
+    sample.missed();
     cpuApply(d, g.enforce(power), now, ceiling);
     return retry.exceedsCeiling(sample.controlLevel(set_[d]), ceiling);
   }

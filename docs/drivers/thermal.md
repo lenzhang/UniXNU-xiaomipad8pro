@@ -1025,6 +1025,17 @@ boot default `piano-cpufreq-fullopp`, 1 since 2026-11-24 gpu/throttle1), acting 
   (floor = ceiling; no scene, burst or boost; the power and hard caps and the thermal limit on top; 0 = free).
   With the full table or the sweep a LEVEL_GET per cluster every `piano-cpufreq-fw-check-ms` (1000) compares the firmware's level
   with ours (`fullopp: domain N: the firmware reports ...`).
+- During a guarded PerfMax lease, `machdep.piano_cpufreq_perf_max_options` defaults to 0.
+  Bit 0 relaxes the base pin below half a CPU of demand. Bit 1 caps the normal firmware check interval at 250 ms.
+  Bit 2 (value 4) shortens just the second check to at most 125 ms when a settled Prime read is below the
+  top request on external power with the display active and the ceiling still at the top. This runs on the
+  next eligible policy tick. Both settled reads and the existing ceiling checks still apply. A persistent
+  shortfall gets one reassertion until a match, a target change or a rebase. Clear bit 2 to restore the normal
+  interval. Compare 0 and 4 separately from the other options.
+  `fw_reasserts` counts accepted repeats. `fw_post_checks` counts those followed by a successful, settled
+  next read with no intervening accepted request or rebase. `fw_post_matches` counts exact matches among
+  those reads. Compare counter deltas over the same interval, allowing for pairs crossing either boundary.
+  A match does not establish a clock change. The `res_ms` histogram mixes accepted requests with readbacks.
 - Lines: `fullopp: machdep.piano_cpufreq_fullopp now N ...` at start, `[Ns] fullopp: on|off, walt on|off` per change, `[Ns]
   fullopp: on, scene normal|nolimits, walt .., battery N % (limit level N), launch clamp on|off, boost limit latch set|clear; c0
   step i cap N MHz, ceiling N MHz, sweep N MHz, fw N MHz (a/b differ), demand N MHz, pin clamped N ms, N cancels; c1 ...` and
