@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <dlfcn.h>
+#include <deque>
 #include <mutex>
 #include <stdexcept>
 #include <unistd.h>
@@ -29,7 +30,7 @@ DirectHostCompletion completion;
 DirectHostMode mode;
 std::unique_ptr<render::test::GraphicsMock> gpu;
 std::optional<NGPSwap> swap;
-DirectHostOp pending;
+std::deque<std::pair<uint64_t, DirectHostOp>> pending;
 alignas(16384) std::array<std::byte, scanoutWidth * scanoutHeight * 4> scanout;
 
 IOReturn retain(io_object_t object)
@@ -154,6 +155,7 @@ IOReturn call(io_connect_t connection, uint32_t selector, const void* input, siz
         NativeAdrenoAbiWaitFence wait{};
         std::memcpy(&wait, payload, sizeof(wait));
         stats.waitTimeoutNs = wait.timeout_ns;
+        ++stats.waits;
     }
     if (method == NativeAdrenoMethodWaitFence && mode == DirectHostMode::timeout)
         return kIOReturnTimeout;
@@ -173,6 +175,8 @@ IOReturn call(io_connect_t connection, uint32_t selector, const void* input, siz
         return reply(output, outputLength, NativeAdrenoAbiTimestamp{clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 52});
 
     const auto status = gpu->call(method, payload, bytes, output, outputLength);
+    if (method == NativeAdrenoMethodSubmit && status == kIOReturnBusy)
+        ++stats.busy;
     if (status != kIOReturnSuccess)
         return status;
     if (method == NativeAdrenoMethodGetDeviceInfo) {
@@ -180,19 +184,31 @@ IOReturn call(io_connect_t connection, uint32_t selector, const void* input, siz
         info->gmem_bytes = 12 << 20;
         info->gmem_base = 0x4000000;
     }
-    if (method == NativeAdrenoMethodSubmit) {
-        ++stats.compute;
-        pending = DirectHostOp::compute;
-    }
-    if (method == NativeAdrenoMethodSubmitManifest) {
-        const auto blits = gpu->stats().blits;
-        pending = blits > stats.blits ? DirectHostOp::blit : DirectHostOp::render;
-        stats.blits = blits;
-        stats.renders += pending == DirectHostOp::render;
+    if (method == NativeAdrenoMethodSubmit || method == NativeAdrenoMethodSubmitManifest) {
+        DirectHostOp op = DirectHostOp::compute;
+        if (method == NativeAdrenoMethodSubmit) {
+            ++stats.compute;
+        } else {
+            const auto blits = gpu->stats().blits;
+            op = blits > stats.blits ? DirectHostOp::blit : DirectHostOp::render;
+            stats.blits = blits;
+            stats.renders += op == DirectHostOp::render;
+        }
+        NativeAdrenoAbiSubmitReply submitted{};
+        std::memcpy(&submitted, output, sizeof(submitted));
+        pending.emplace_back(submitted.fence, op);
     }
     if (method == NativeAdrenoMethodWaitFence) {
-        ++stats.retired;
-        stats.order = (stats.order << 4) | unsigned(pending);
+        NativeAdrenoAbiWaitFence wait{};
+        std::memcpy(&wait, payload, sizeof(wait));
+        while (!pending.empty()) {
+            const auto [fence, op] = pending.front();
+            pending.pop_front();
+            ++stats.retired;
+            stats.order = (stats.order << 4) | unsigned(op);
+            if (fence == wait.fence)
+                break;
+        }
     }
     return status;
 }
@@ -219,7 +235,7 @@ IOReturn unmapMemory(io_connect_t connection, uint32_t token, task_port_t owner,
 {
     if (connection != hostConnection)
         return IOConnectUnmapMemory64(connection, token, owner, address);
-    return token == scanoutToken ? kIOReturnSuccess : gpu->unmap_cpu(token, address);
+    return mode == DirectHostMode::scanout && token == scanoutToken ? kIOReturnSuccess : gpu->unmap_cpu(token, address);
 }
 
 void* loadImage(const char* path, int flags)
@@ -277,6 +293,8 @@ void piano_phase3_host_setup(DirectHostMode setting)
 {
     mode = setting;
     detail::MockOptions options{.raytracing = mode != DirectHostMode::no_rt, .complete = completeCompute};
+    if (mode == DirectHostMode::single_slot)
+        options.max_jobs = 1;
     if (mode == DirectHostMode::benchmark)
         options.window_bytes = UINT64_C(10) << 30; // The board aperture in the Geekbench console.
     gpu = std::make_unique<render::test::GraphicsMock>(true, options);

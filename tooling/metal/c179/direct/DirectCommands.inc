@@ -67,6 +67,9 @@
 @interface NAMDirectCommandBuffer : NAMDirectObject <MTLCommandBuffer>
 @property(nonatomic,strong) NAMDirectQueue* queue;
 - (void)fail:(NSString*)reason;
+- (BOOL)singleCompute;
+- (void)markScheduled;
+- (void)finishExecution;
 - (BOOL)beginEncoder;
 - (void)endEncoder:(void (^)(void))task;
 - (void)endComputeEncoder:(native::Engine::Batch&&)batch;
@@ -78,6 +81,7 @@
 @interface NAMDirectQueue : NAMDirectObject <MTLCommandQueue>
 - (void)queueBuffer:(NAMDirectCommandBuffer*)buffer task:(dispatch_block_t)task;
 - (void)completedBuffer;
+- (NAMDirectCommandBuffer*)takeComputeFollower;
 @end
 
 @implementation NAMDirectQueue {
@@ -103,6 +107,20 @@
         _pending.pop_front();
         if (_running)
             return;
+    }
+}
+// Called only on the device worker. Claim an already committed, adjacent
+// compute buffer without crossing an enqueue hole or another operation.
+- (NAMDirectCommandBuffer*)takeComputeFollower
+{
+    @synchronized(self) {
+        if (_pending.empty() || !_pending.front().task)
+            return nil;
+        auto* next = _pending.front().buffer;
+        if (![next singleCompute])
+            return nil;
+        _pending.pop_front();
+        return next;
     }
 }
 - (void)completedBuffer
@@ -160,6 +178,7 @@
     NSError* _error;
     bool _active;
     bool _didBatch;
+    bool _singleCompute;
 }
 - (instancetype)init
 {
@@ -229,6 +248,97 @@ static size_t directMaxDispatches()
     return limit;
 }
 
+static bool directMergePasses()
+{
+    static const bool merge = [] {
+        const char* value = std::getenv("PIANO_DIRECT_MERGE_PASSES");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return merge;
+}
+
+static unsigned directComputeDepth()
+{
+    static const unsigned depth = [] {
+        const char* value = std::getenv("PIANO_DIRECT_COMPUTE_DEPTH");
+        return value && std::strcmp(value, "2") == 0 ? 2u : 1u;
+    }();
+    return depth;
+}
+
+static size_t directChunkEnd(std::span<const native::Engine::Batch::Dispatch> work, size_t first)
+{
+    const auto end = first + std::min(work.size() - first, directMaxDispatches());
+    // With merging enabled the engine consumes barrier_before in the IB.
+    // It still emits clean/invalidate and waits before replacing CS state.
+    if (!directMergePasses())
+        for (size_t i = first + 1; i < end; ++i)
+            if (work[i].barrier_before)
+                return i;
+    return end;
+}
+
+// Worker-local, with at most two outstanding IBs on the ordered ring.
+// The engine owns DispatchStorage until retirement. The Metal tasks retain
+// the source batches until every writeback in the prefix has been checked.
+struct DirectComputeWindow {
+    native::Engine& engine = *gDirectDeviceState->backend->compute;
+    native::Fence tail;
+    unsigned pending = 0;
+    size_t dispatches = 0, blits = 0;
+
+    void drain()
+    {
+        if (!pending)
+            return;
+        if (!engine.wait(tail))
+            throw std::runtime_error("Direct compute fence timed out");
+        gDirectDeviceState->nativeDispatches += dispatches;
+        gDirectDeviceState->nativeBlits += blits;
+        dispatches = blits = pending = 0;
+    }
+
+    void issue(const native::Engine::Batch& batch)
+    {
+        const auto work = std::span(batch.dispatches);
+        const auto copies = std::span(batch.blits);
+        size_t first = 0, firstBlit = 0;
+        do {
+            if (pending == directComputeDepth())
+                drain();
+            const size_t end = directChunkEnd(work, first);
+            // Blits on a split belong before the following dispatch.
+            size_t endBlit = firstBlit;
+            while (endBlit < copies.size() &&
+                   (copies[endBlit].before_dispatch < end || end == work.size()))
+                ++endBlit;
+            try {
+                tail = engine.submit(work.subspan(first, end - first),
+                    copies.subspan(firstBlit, endBlit - firstBlit), first);
+            } catch (...) {
+                // A later chunk can fail validation before its doorbell.
+                // Retire accepted work even on that path.
+                drain();
+                throw;
+            }
+            ++pending;
+            ++gDirectDeviceState->computeSubmits;
+            dispatches += end - first;
+            blits += endBlit - firstBlit;
+            first = end;
+            firstBlit = endBlit;
+        } while (first < work.size());
+    }
+
+    void checkLoss()
+    {
+        if (engine.has_unretired_work()) {
+            gDirectDeviceState->lost = true;
+            gDirectDeviceState->backend->transport->abandon();
+        }
+    }
+};
+
 - (void)retainScene:(DirectSceneRef)scene
 {
     @synchronized(self) {
@@ -245,44 +355,14 @@ static size_t directMaxDispatches()
     _inlineBlitBytes = 0;
     _didBatch |= batch->dispatches.size() + batch->blits.size() > 1;
     [_tasks addObject:[^{
-        auto& engine = *gDirectDeviceState->backend->compute;
         for (const auto& scene : scenes)
             scene->checkReady();
-        const size_t maxDispatches = directMaxDispatches();
+        DirectComputeWindow window;
         try {
-            const auto work = std::span(batch->dispatches);
-            const auto blits = std::span(batch->blits);
-            size_t first = 0, firstBlit = 0;
-            do {
-                size_t end = first + std::min(work.size() - first, maxDispatches);
-                for (size_t i = first + 1; i < end; ++i) {
-                    if (work[i].barrier_before) {
-                        end = i;
-                        break;
-                    }
-                }
-                // A blit on the split belongs before the next dispatch. The
-                // last chunk also owns trailing blits and blit-only batches.
-                size_t endBlit = firstBlit;
-                while (endBlit < blits.size() &&
-                       (blits[endBlit].before_dispatch < end || end == work.size()))
-                    ++endBlit;
-                // Keep the encoded resource references for the lifetime of
-                // the command buffer, including tasks after this flush.
-                const auto fence = engine.submit(work.subspan(first, end - first),
-                    blits.subspan(firstBlit, endBlit - firstBlit), first);
-                ++gDirectDeviceState->computeSubmits;
-                if (!engine.wait(fence))
-                    throw std::runtime_error("Direct compute fence timed out");
-                gDirectDeviceState->nativeDispatches += end - first;
-                gDirectDeviceState->nativeBlits += endBlit - firstBlit;
-                first = end;
-                firstBlit = endBlit;
-            } while (first < work.size());
+            window.issue(*batch);
+            window.drain();
         } catch (...) {
-            gDirectDeviceState->lost = engine.has_unretired_work();
-            if (gDirectDeviceState->lost)
-                gDirectDeviceState->backend->transport->abandon();
+            window.checkLoss();
             throw;
         }
     } copy]];
@@ -446,11 +526,53 @@ static size_t directMaxDispatches()
 }
 - (void)addScheduledHandler:(MTLCommandBufferHandler)handler { [self addHandler:handler scheduled:YES]; }
 - (void)addCompletedHandler:(MTLCommandBufferHandler)handler { [self addHandler:handler scheduled:NO]; }
+// Immutable once the commit has been published under the queue lock.
+// In particular, this accessor must not take the command-buffer lock.
+- (BOOL)singleCompute { return _singleCompute; }
+- (void)markScheduled
+{
+    @synchronized(self) {
+        _status = MTLCommandBufferStatusScheduled;
+        for (MTLCommandBufferHandler handler in _scheduledHandlers)
+            dispatch_async(gDirectDeviceState->callbacks, ^{ handler(self); });
+        _scheduledHandlers = nil;
+    }
+    dispatch_group_leave(_scheduled);
+}
+- (void)runSingleCompute
+{
+    DirectComputeWindow window;
+    NAMDirectCommandBuffer* follower = nil;
+    try {
+        window.issue(_compute);
+        follower = [_queue takeComputeFollower];
+        if (follower) {
+            [follower markScheduled];
+            if (!follower.error)
+                window.issue(follower->_compute);
+        }
+        window.drain();
+    } catch (const std::exception& error) {
+        window.checkLoss();
+        // A validation failure in the follower retires the leader in
+        // issue(). A lost connection cannot establish either completion.
+        if (!follower || gDirectDeviceState->lost)
+            [self fail:@(error.what())];
+        [follower fail:@(error.what())];
+    }
+    [self finishExecution];
+    [follower finishExecution];
+    [_queue completedBuffer];
+}
 - (void)runTasksFrom:(NSUInteger)first
 {
     @autoreleasepool {
         if (gDirectDeviceState->lost)
             [self fail:@"PianoA830 connection has unretired work"];
+        if (!self.error && _singleCompute) {
+            [self runSingleCompute];
+            return;
+        }
         if (!self.error) {
             @try {
                 try {
@@ -481,33 +603,38 @@ static size_t directMaxDispatches()
                 [self fail:exception.reason];
             }
         }
-        _tasks = nil;
-        _presents = nil;
-        _waits.clear();
-        @synchronized(self) {
-            if (gDirectDeviceState->lost && _residency && !gDirectDeviceState->abandonedResidency)
-                gDirectDeviceState->abandonedResidency = _residency;
-            _residency = nil;
-            _status = _error ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
-            if (!_error) {
-                ++gDirectDeviceState->commandBuffers;
-                if (_didBatch)
-                    ++gDirectDeviceState->batchedCommandBuffers;
-            }
-            auto* handlers = _doneHandlers;
-            dispatch_async(gDirectDeviceState->callbacks, ^{
-                @try {
-                    for (MTLCommandBufferHandler handler in handlers)
-                        handler(self);
-                } @finally {
-                    dispatch_group_leave(self->_handlersDone);
-                }
-            });
-            _doneHandlers = nil;
-        }
-        dispatch_group_leave(_done);
+        [self finishExecution];
         [_queue completedBuffer];
     }
+}
+- (void)finishExecution
+{
+    _compute = {};
+    _tasks = nil;
+    _presents = nil;
+    _waits.clear();
+    @synchronized(self) {
+        if (gDirectDeviceState->lost && _residency && !gDirectDeviceState->abandonedResidency)
+            gDirectDeviceState->abandonedResidency = _residency;
+        _residency = nil;
+        _status = _error ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
+        if (!_error) {
+            ++gDirectDeviceState->commandBuffers;
+            if (_didBatch)
+                ++gDirectDeviceState->batchedCommandBuffers;
+        }
+        auto* handlers = _doneHandlers;
+        dispatch_async(gDirectDeviceState->callbacks, ^{
+            @try {
+                for (MTLCommandBufferHandler handler in handlers)
+                    handler(self);
+            } @finally {
+                dispatch_group_leave(self->_handlersDone);
+            }
+        });
+        _doneHandlers = nil;
+    }
+    dispatch_group_leave(_done);
 }
 - (void)commit
 {
@@ -516,21 +643,26 @@ static size_t directMaxDispatches()
             return;
         if (_active)
             [self fail:@"Direct command buffer committed with an open encoder"];
-        if (!_error) {
-            [self flushCompute];
-            [self flushBlits];
+        // Only adjacent, single-IB compute commands can share a tail
+        // wait. Events, presentations, residency declarations and other
+        // tasks remain hard host boundaries.
+        _singleCompute = directComputeDepth() == 2 && !_error && !_tasks.count &&
+            !_presents.count && !_residency && _scenes.empty() && _blits.empty() &&
+            _compute.blits.empty() && !_compute.dispatches.empty() &&
+            directChunkEnd(_compute.dispatches, 0) == _compute.dispatches.size();
+        if (_singleCompute) {
+            _didBatch = _compute.dispatches.size() > 1;
+        } else {
+            if (!_error) {
+                [self flushCompute];
+                [self flushBlits];
+            }
+            _compute = {};
+            _blits.clear();
         }
-        _compute = {};
-        _blits.clear();
         _status = MTLCommandBufferStatusCommitted;
         [self.queue queueBuffer:self task:^{
-            @synchronized(self) {
-                self->_status = MTLCommandBufferStatusScheduled;
-                for (MTLCommandBufferHandler handler in self->_scheduledHandlers)
-                    dispatch_async(gDirectDeviceState->callbacks, ^{ handler(self); });
-                self->_scheduledHandlers = nil;
-            }
-            dispatch_group_leave(self->_scheduled);
+            [self markScheduled];
             [self runTasksFrom:0];
         }];
     }

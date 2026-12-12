@@ -707,6 +707,83 @@ void heapCase(id<MTLDevice> device, id<MTLLibrary> shaders)
     puts("Automatic and placement buffers and textures, aliasing, bounds and GPU lease lifetime passed");
 }
 
+void pipelinedCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view scenario)
+{
+    const bool timeout = scenario == "pipeline-timeout";
+    const bool busy = scenario == "pipeline-busy";
+    auto queue = [device newCommandQueue];
+    auto function = [shaders newFunctionWithName:@"generic_private"];
+    auto pipeline = [device newComputePipelineStateWithFunction:function error:nil];
+    auto releases = std::make_shared<std::atomic<unsigned>>(0);
+    auto first = [queue commandBuffer];
+    auto second = [queue commandBuffer];
+    __block unsigned order = 0;
+    auto append = [&](id<MTLCommandBuffer> cb, id<MTLBuffer> buffer) {
+        auto encoder = [cb computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:buffer offset:0 atIndex:0];
+        [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        [encoder endEncoding];
+    };
+    @autoreleasepool {
+        for (id<MTLCommandBuffer> cb in @[first, second]) {
+            void* pages = mmap(nullptr, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            require(pages != MAP_FAILED, "pipeline import allocation");
+            auto buffer = [device newBufferWithBytesNoCopy:pages length:16384 options:shared
+                deallocator:^(void* address, NSUInteger length) {
+                    ++*releases;
+                    munmap(address, length);
+                }];
+            require(buffer != nil, "pipeline import");
+            append(cb, buffer);
+        }
+    }
+    [first addCompletedHandler:^(id<MTLCommandBuffer>) { order = order * 10 + 1; }];
+    [second addCompletedHandler:^(id<MTLCommandBuffer>) { order = order * 10 + 2; }];
+    const auto before = readStats();
+    [first enqueue];
+    [second commit];
+    require(readStats().compute == before.compute, "crossed an enqueue hole");
+    [first commit];
+    if (!timeout && !busy) {
+        auto wait = symbol<decltype(&piano_phase3_host_wait_for_fence)>("piano_phase3_host_wait_for_fence");
+        auto release = symbol<decltype(&piano_phase3_host_release_fence)>("piano_phase3_host_release_fence");
+        const bool held = wait();
+        const auto snapshot = readStats();
+        const bool live = first.status == MTLCommandBufferStatusScheduled &&
+            second.status == MTLCommandBufferStatusScheduled && releases->load() == 0;
+        release();
+        require(held && live && snapshot.compute == before.compute + 2 && snapshot.retired == before.retired,
+                "two queued commands must stay live behind the held tail fence");
+    }
+    [second waitUntilCompleted];
+    [first waitUntilCompleted];
+    const auto after = readStats();
+    const auto expected = timeout ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
+    require(first.status == expected && second.status == expected && order == 12 &&
+            after.compute == before.compute + 2 && after.waits == before.waits + (busy ? 2 : 1) &&
+            after.busy == before.busy + busy && after.retired == before.retired + (timeout ? 0 : 2) &&
+            releases->load() == (timeout ? 0 : 2), "paired completion, timeout retention or Busy retry");
+    if (timeout) {
+        auto next = [queue commandBuffer];
+        [next commit];
+        [next waitUntilCompleted];
+        require(next.status == MTLCommandBufferStatusError, "timeout did not latch connection loss");
+        puts("Both timed-out imports retained and connection loss latched");
+        return;
+    }
+    auto chunks = [queue commandBuffer];
+    for (unsigned i = 0; i < 33; ++i)
+        append(chunks, [device newBufferWithLength:256 options:shared]);
+    finish(chunks);
+    const auto done = readStats();
+    require(done.compute == after.compute + 3 && done.retired == after.retired + 3 &&
+            done.waits == after.waits + (busy ? 3 : 2) && done.dispatches == after.dispatches + 33 &&
+            done.dependencyBarriers == after.dependencyBarriers + 30,
+            "merged independent encoders lost a clean/invalidate or exceeded the chunk limit");
+    puts("Paired queue order, import lifetime, 33 encoders, 30 GPU barriers and three bounded submits passed");
+}
+
 void batchedCase(id<MTLDevice> device, id<MTLLibrary> shaders)
 {
     require([device supportsFamily:MTLGPUFamilyApple6] && [device supportsFamily:MTLGPUFamilyApple7] &&
@@ -1302,8 +1379,9 @@ int main(int argc, char** argv)
             hostStats = symbol<decltype(&piano_phase3_host_stats)>("piano_phase3_host_stats");
             offer = symbol<decltype(&piano_phase3_host_offer)>("piano_phase3_host_offer");
             setup(scenario == "rt-fuse" ? DirectHostMode::no_rt : scanout ? DirectHostMode::scanout : legacy ? DirectHostMode::legacy :
-                  scenario == "timeout" ? DirectHostMode::timeout :
-                  scenario == "batched" ? DirectHostMode::hold_fence : DirectHostMode::native);
+                  scenario == "timeout" || scenario == "pipeline-timeout" ? DirectHostMode::timeout :
+                  scenario == "pipeline-busy" ? DirectHostMode::single_slot :
+                  scenario == "batched" || scenario == "pipeline" ? DirectHostMode::hold_fence : DirectHostMode::native);
             NSString* executable = [@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetal"];
             auto* plugin = dlopen(executable.fileSystemRepresentation, RTLD_LOCAL | RTLD_NOW);
             require(plugin != nullptr, plugin ? "" : dlerror());
@@ -1355,6 +1433,8 @@ int main(int argc, char** argv)
                 heapCase(device, library(device, argv[4]));
             } else if (scenario == "binding-reuse") {
                 bindingReuseCase(device);
+            } else if (scenario.starts_with("pipeline")) {
+                pipelinedCase(device, library(device, argv[4]), scenario);
             } else if (scenario == "batched") {
                 batchedCase(device, library(device, argv[4]));
             } else if (scenario == "vector-triad-source") {

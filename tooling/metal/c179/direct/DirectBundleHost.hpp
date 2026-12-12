@@ -11,6 +11,7 @@ inline constexpr uint32_t scanoutHeight = 64;
 struct DirectHostStats {
     unsigned openAttempts = 0, opens = 0, closes = 0;
     unsigned icdLoads = 0, legacy = 0, compute = 0, dispatches = 0, renders = 0, blits = 0;
+    unsigned waits = 0, busy = 0;
     unsigned retired = 0, draws = 0, binDraws = 0, tiles = 0, resolves = 0, importedWrites = 0;
     unsigned dependencyBarriers = 0, cachedReadDispatches = 0;
     unsigned scratchDispatches = 0;
@@ -21,7 +22,7 @@ struct DirectHostStats {
     uint64_t order = 0; // Four-bit operation IDs, appended at fence retirement.
 };
 
-enum class DirectHostMode : unsigned { native, scanout, legacy, timeout, hold_fence, benchmark, no_rt };
+enum class DirectHostMode : unsigned { native, scanout, legacy, timeout, hold_fence, single_slot, benchmark, no_rt };
 enum class DirectHostOp : unsigned { compute = 1, blit = 2, render = 3 };
 
 extern "C" void piano_phase3_host_setup(DirectHostMode);
