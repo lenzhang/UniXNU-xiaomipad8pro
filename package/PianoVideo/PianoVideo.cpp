@@ -1847,10 +1847,6 @@ int prepareEncoderArena(unsigned slot, uint32_t sid, const enc::Settings &settin
   tx.g = geometry;
   tx.set = settings;
   tx.streaming = streaming;
-  if (streaming && gEnc.direct) {
-    tx.inputTables = &core.tables;
-    tx.syncInputBank = [](Bringup<KernelHw> &o) { return vsmmu::tlbSync(o.ops, o.plan.cb(), frameLogging()); };
-  }
   tx.sessionId = sid;
   if (!gNativeDispatcher.attach(slot, tx)) {
     delete owner;
@@ -1878,6 +1874,8 @@ int prepareEncoderArena(unsigned slot, uint32_t sid, const enc::Settings &settin
   if (rc) core.quarantine(rc);
   gNativeEncoders[slot].owner = owner;
   if (!rc) {
+    // The cold path chooses the context banks during prepare.
+    if (streaming && gEnc.direct) tx.bindInputBank();
     gHw.attachIrq();
     videoClockEvaluate();
   }

@@ -75,6 +75,18 @@ public:
     bool restored = false;
   } directRaw[kRaws];
 
+  // Bind after placement. Installation, EBD and CLOSE must all update and
+  // invalidate the bank that translates the RAW IOVA.
+  void bindInputBank()
+  {
+    if (layout.pixelBank) {
+      inputTables = &o.dma.pixel;
+      syncInputBank = [](Owner &core) { return vsmmu::tlbSync(core.ops, core.pixelPlan.cb(), frameLogging()); };
+    } else {
+      inputTables = &o.tables;
+      syncInputBank = [](Owner &core) { return vsmmu::tlbSync(core.ops, core.plan.cb(), frameLogging()); };
+    }
+  }
   bool rewriteRaw(const session::Buffer &slot, const uint64_t *pages, unsigned count, bool &written)
   {
     unsigned first = 0, leaves = 0;
