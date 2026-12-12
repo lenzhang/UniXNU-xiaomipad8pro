@@ -90,6 +90,11 @@ for source in args.sources:
     # The kernel's recipe names its compiler and target (arm64e-apple-ios) but no sysroot: an SDKROOT from the caller's
     # environment (a macOS SDK) would become the sysroot and fail -Wincompatible-sysroot (host checklist run of 2026-11-13).
     env.pop('SDKROOT', None)
+    # Keep the language suffix so the SDK audit can resolve relative headers in the correct recipe cwd.
+    if dep_root := os.environ.get('K27_KEXT_DEPS'):
+        deps = Path(dep_root).resolve() / args.name
+        deps.mkdir(parents=True, exist_ok=True)
+        command += ['-MD', '-MF', str(deps / (source.name + '.d'))]
     result = subprocess.run(command, cwd=record['directory'], capture_output=True, text=True, env=env)
     if result.returncode:
         sys.exit(result.stdout + result.stderr)
