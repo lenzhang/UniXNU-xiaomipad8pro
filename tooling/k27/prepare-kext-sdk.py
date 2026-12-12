@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -104,7 +105,13 @@ def populate(sdk, sources):
                 name.endswith('.h') or name == 'san/kasan-denylist-arm64'):
             raise ValueError(f'unexpected inventory entry {entry}')
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(sources[prefix] / name, target)
+        source = sources[prefix] / name
+        if name == 'san/kasan-denylist-arm64':
+            # The generated list can refer to a different build host from
+            # the recipes. Keep the XNU source globs relative to its root.
+            target.write_text(re.sub(r'^src:/[^\n]*/xnu/', 'src:*/xnu/', source.read_text(), flags=re.M))
+        else:
+            shutil.copyfile(source, target)
     for recipe in RECIPES.values():
         record = relocate(sources['obj'] / CONFIG / recipe, sources, sdk)
         write_json(sdk / 'recipes' / recipe, record)

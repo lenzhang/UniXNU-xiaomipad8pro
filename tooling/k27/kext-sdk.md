@@ -63,7 +63,9 @@ The default A2 xHCI fixture applies to the mac17j pass.
 
 Clang dependency files from 33 wrappers cover 245 C and C++ compilations.
 The xHCI wrapper also assembles its generated thunks. The SDK holds 811
-headers, one sanitizer ignorelist and two relocated recipes. It preserves
+headers, one sanitizer ignorelist and two relocated recipes. Preparation
+replaces the old build-host prefix of XNU sanitizer source patterns with
+a wildcard and preserves the path below `xnu/`. The SDK preserves
 the following search order. Each entry under `EXPORT_HDRS` is a separate
 `-I` directory.
 

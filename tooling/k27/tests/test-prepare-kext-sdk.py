@@ -50,7 +50,7 @@ class KextSDK(unittest.TestCase):
         (include / 'fixture.h').symlink_to(self.root / 'real.h')
         write(include / 'unused.h', 'excluded')
         ignorelist = self.obj / 'san/kasan-denylist-arm64'
-        write(ignorelist, '# empty\n')
+        write(ignorelist, f'src:{self.tree}/out/k27/xnu/bsd/example.c\n')
         inventory = ['xnu/bsd/fixture.h', 'obj/san/kasan-denylist-arm64']
         for recipe, source, n in [('bsd/DEVELOPMENT/bsd_init.o.json', 'one.c', 1),
                                   ('iokit/DEVELOPMENT/IOPlatformExpert.cpo.json', 'two.cpp', 2)]:
@@ -87,6 +87,7 @@ class KextSDK(unittest.TestCase):
         self.assertEqual((another / 'SHA256SUMS').read_bytes(), (self.sdk / 'SHA256SUMS').read_bytes())
         self.assertFalse((self.sdk / 'xnu/bsd/fixture.h').is_symlink())
         self.assertFalse((self.sdk / 'xnu/bsd/unused.h').exists())
+        self.assertEqual((self.sdk / 'obj/san/kasan-denylist-arm64').read_text(), 'src:*/xnu/bsd/example.c\n')
         for row in (self.sdk / 'SHA256SUMS').read_text().splitlines():
             sha, name = row.split('  ', 1)
             data = (self.sdk / name).read_bytes()
