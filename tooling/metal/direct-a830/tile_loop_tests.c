@@ -1121,6 +1121,20 @@ check_span(unsigned width, uint32_t k, bool dynamic, bool mismatch)
    nir_def *word = nir_ushr_imm(&b, safe, 2);
    CHECK(air_checked_word(word, 1) == (!mismatch && (width == 1 || width == 2 || width == 4)));
    CHECK(!air_checked_word(word, 0));
+   nir_def *loaded = nir_load_ssbo(&b, 1, 32, record, word, .align_mul = 4, .offset_shift = 2);
+   nir_def *result = nir_bcsel(&b, guard, loaded, nir_imm_int(&b, 0));
+   struct piano_direct_intervals proof = {0};
+   uint8_t ref = inline_checked_word(&proof, nir_get_scalar(result, 0));
+   bool exact = !dynamic && !mismatch && width == 4 && !(k % 4) && k <= INT32_MAX;
+   CHECK((ref != UINT8_MAX) == exact);
+   if (exact) {
+      CHECK(proof.terms[ref - 1].op == PIANO_INLINE_WORD && proof.terms[ref - 1].aux == 1);
+      CHECK(proof.terms[proof.terms[ref - 1].a - 1].value == k);
+      nir_def *wrong = nir_load_ssbo(&b, 1, 32, nir_imm_ivec2(&b, 0, 0), word,
+                                      .align_mul = 4, .offset_shift = 2);
+      nir_def *other = nir_bcsel(&b, guard, wrong, nir_imm_int(&b, 0));
+      CHECK(inline_checked_word(&proof, nir_get_scalar(other, 0)) == UINT8_MAX);
+   }
    CHECK(nir_shader_alu_pass(b.shader, fold_air_span, nir_metadata_control_flow, NULL) ==
          (!mismatch && (!dynamic || width == 1)));
    nir_def *test = tile_operand(safe, nir_op_bcsel, 0);
@@ -1569,6 +1583,20 @@ check_output_merge(unsigned fault)
          nir_def *data = nir_iadd_imm(&b, x, i + (path && fault == 1));
          nir_push_if(&b, path && fault == 2 ? right : left);
          nir_def *v = nir_imul_imm(&b, data, 3);
+         // A nested read may be shared only on identical execution paths.
+         // For the last three mutations the reads have no data users, so
+         // comparing just the stored values would miss the discrepancy.
+         if (!fault || fault >= 7) {
+            if (path && fault == 7)
+               nir_push_if(&b, right);
+            nir_def *load = nir_load_ssbo(&b, 1, 32, zero, path && fault == 8 ? x : zero,
+               .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                                          (path && fault == 9 ? ACCESS_VOLATILE : 0));
+            if (!fault)
+               v = nir_iadd(&b, v, load);
+            if (path && fault == 7)
+               nir_pop_if(&b, NULL);
+         }
          nir_push_else(&b, NULL);
          nir_pop_if(&b, NULL);
          nir_def *value = nir_if_phi(&b, v, zero);
@@ -1610,7 +1638,7 @@ int main(void)
    glsl_type_singleton_init_or_ref();
    check_lane_limit();
    check_offset_select();
-   for (unsigned fault = 0; fault <= 6; ++fault)
+   for (unsigned fault = 0; fault <= 9; ++fault)
       check_output_merge(fault);
    for (enum root_case kind = STATIC_ROOT; kind <= EXCESS_WORD; ++kind)
       check_root(kind);

@@ -132,7 +132,7 @@ Shader make_shader(uint32_t seed, size_t bytes)
     meta.intervals.root[7] = 3;
     meta.intervals.root[2] = UINT8_MAX;
     meta.intervals.terms[0] = {4, PIANO_PUSH_WORD, 0, 0, 0};
-    meta.intervals.terms[1] = {0, PIANO_INLINE_WORD, 1, 0, 6};
+    meta.intervals.terms[1] = {1u << 8, PIANO_INLINE_WORD, 1, 0, 6};
     meta.intervals.terms[2] = {16, PIANO_ACCESS, 2, 0, 2};
     meta.private_item_units = 2;
     meta.private_per_wave = 1;
