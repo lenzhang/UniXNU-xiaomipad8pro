@@ -5,10 +5,11 @@
 # descriptor wiring and version handshake, and the stop handshake's bits; the shared protocol code compiles from
 # package/PianoPower), then the objects in out/native-kexts/PianoCdsp for tooling/k27/kext/PianoCdsp.json. Inert without
 # the boot argument piano-cdsp=1. The protocol sources are shared with PianoPower.
-#   environment: PIANO_K27_TREE (the k27 tree, read only: its compile recipes), K27_OBJ (default k27-native-obj),
+#   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj),
 #                CC/CXX (host compilers for the tests, default cc/c++)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
+. "$D/tooling/k27/k27-sdk-env.sh"
 P=$D/package/PianoCdsp
 W=$D/package/PianoPower
 A=$D/package/PianoA830/adreno830/platform/sm8750
@@ -31,8 +32,6 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoCdsp "$P/PianoCdsp.cpp" "$P/P
 # Compile the shared codecs into this bundle. Several earlier kexts define the same
 # symbols, so resolving these names across bundles would be ambiguous in the KC.
 # The shared firmware reader, mailbox and regulator/SCM locks still have one owner.
-. "$D/tooling/k27/kext-inputs.sh"
-KERNEL=${K27_KERNEL:-$K27_KEXT_TREE/out/k27/kernel-k27-0059-native.macho}
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$D/out/native-kexts/PianoCdsp/objects.json" "$KERNEL" \
   --library-prefix _piano_fw_ --library-prefix _Sm8750RpmhWriteActive --library-prefix _Sm8750RpmhReadActive \
   --library-prefix _Sm8750RpmhSetIrqOnly \

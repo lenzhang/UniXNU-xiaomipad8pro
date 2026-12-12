@@ -12,13 +12,14 @@
 #   5. out/k27/kext/PianoA830.json (tooling/k27/kext/PianoA830.json with @OUT@ filled in), printed last, for a test KC:
 #      PIANO_EXTRA_KEXTS=$(tooling/k27/build-native-piano-a830.sh | tail -1) tooling/k27/build-native-image.sh
 # Inert without the boot argument piano-gpu (1 read-only survey, 2 staged bring-up S1..S10 polled).
-#   environment: PIANO_K27_TREE (the k27 tree, read only: compile recipes, kernel), K27_OBJ (default k27-native-obj), MACOS_SDK (the
+#   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj), MACOS_SDK (the
 #                SDK whose Kernel.framework has IOKit/graphics/IOAccelerator.h), PIANO_GPU_FW (the firmware source directory)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
+. "$D/tooling/k27/k27-sdk-env.sh"
+: "${KERNEL:?set K27_KERNEL to the linked kernel for the import check}"
 P=$D/package/PianoA830; A=$P/adreno830; B=$P/board; K=$P/kits
 O=$D/out/native-kexts/PianoA830
-. "$D/tooling/k27/kext-inputs.sh"; K27=$K27_KEXT_TREE
 mkdir -p "$O" "$D/out/k27/kext"
 python3 "$D/tooling/k27/gen-piano-gpu-inputs.py" --check ${PIANO_DTB:+--boot-dtb "$PIANO_DTB"}
 # The firmware known-set tables (firmware/known-sets/README.md): the board consults the active set (boot piano-fwset) when an
@@ -39,11 +40,7 @@ if [ "$HT" = 1 ] || { [ "$HT" = auto ] && [ "$(cat "$O/host-tests/stamp" 2>/dev/
     || { echo "Error: Adreno830 host tests failed ($O/host-tests/*.log)" >&2; exit 1; }
   echo "$STAMP" > "$O/host-tests/stamp"
 fi
-SDK=${MACOS_SDK:-$(xcrun --sdk macosx --show-sdk-path)}
-GFX=$D/out/k27/inc-gfx   # IOKit/graphics alone, so no other Kernel.framework header comes before xnu's own
-mkdir -p "$GFX/IOKit"
-ln -sfn "$SDK/System/Library/Frameworks/Kernel.framework/Headers/IOKit/graphics" "$GFX/IOKit/graphics"
-[ -f "$GFX/IOKit/graphics/IOAccelerator.h" ] || { echo "no IOKit/graphics/IOAccelerator.h in $SDK" >&2; exit 1; }
+k27_graphics_headers
 # The kernel sources: Adreno830's archive lists (scripts/build-adreno830.py INHERITED, GEN8, PLATFORM and the two kits), without the
 # iPadOS staged accelerator (NativeAdrenoAccelerator.cpp), plus the board and the kext glue.
 INHERITED="NativeAdrenoPublish NativeAdrenoUserClient NativeAdrenoSubmit NativeAdrenoRing NativeAdrenoVm NativeAdrenoMemory NativeAdrenoCpu
@@ -68,7 +65,7 @@ rm -f "$O"/*.o
 # The same rule applies to the display hand-off, which NativeGopDisplay exports.
 python3 "$D/tooling/k27/coalesce-weak.py" "$O/obj/objects.json" "$O" --externalize armcpu_spi_attach --externalize armcpu_spi_count \
   --externalize native_gop_handoff_call --externalize native_gop_handoff_memory --externalize native_gop_handoff_closed
-python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "${K27_KERNEL:-$K27/out/k27/kernel-k27-0059-native.macho}" \
+python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \
   --library-prefix _native_gop_handoff_call --library-prefix _native_gop_handoff_memory --library-prefix _native_gop_handoff_closed \
   --library-prefix __ZNK9IOSurface13getUnlockSeedEv --library-prefix __ZNK9IOSurface19getMemoryDescriptorEv
 sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/PianoA830.json" > "$D/out/k27/kext/PianoA830.json"

@@ -4,5 +4,6 @@
 # tooling/k27/kext/PianoUsbHostStandIn.json. The standard native build compiles the same source into ARMPlatformStandIn.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
+. "$D/tooling/k27/k27-sdk-env.sh"
 python3 "$D/tooling/k27/build-native-kext.py" PianoUsbHostStandIn "$D/package/PianoUsbHostStandIn/PianoUsbHostStandIn.cpp" \
   "$D/tooling/k27/NativeKextGlue.cpp" --obj "${K27_OBJ:-k27-native-obj}"

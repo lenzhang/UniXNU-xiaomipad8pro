@@ -43,7 +43,7 @@ class ImageBuildTests(unittest.TestCase):
             k27 = repo / 'tooling/k27'
             kexts = k27 / 'kext'
             kexts.mkdir(parents=True)
-            for name in ('build-native-image.sh', 'k27-tree.sh', 'kext-inputs.sh'):
+            for name in ('build-native-image.sh', 'k27-tree.sh', 'k27-sdk-env.sh', 'k27_tree.py'):
                 shutil.copyfile(HERE / name, k27 / name)
             names = ('PianoPower', 'PianoKeyboard')
             for name, builder in zip(names, ('build-native-piano-power.sh', 'build-native-piano-keyboard.sh')):

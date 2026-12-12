@@ -34,13 +34,13 @@
 # onto the ESP (EFI/UniXNU/firmware/PianoAudio/fs19xx.fsm); never into the kext or this repository. Without a copy the kext is built
 # the same, with its pin (level 5 then reads the ESP: the pinned path, then build-esp.py --audio-preset's EFI/UniXNU/piano-fs19xx.fsm).
 # No DSP firmware or topology is needed or read.
-#   environment: PIANO_K27_TREE (the k27 tree, read only: its compile recipes, its KC base), K27_OBJ (default k27-native-obj), CC/CXX
+#   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj), CC/CXX
 #                (host compilers for the tests, default cc/c++), K27_KERNEL (for the import check; skipped when absent), KC_BASE,
 #                PIANO_AUDIO_PRESET (the owner's stock fs19xx.fsm), PIANO_AUDIO_SPK_PARAMS / PIANO_AUDIO_SPK_RE25 / PIANO_AUDIO_SPK_DOLBY
 #                (the private files below)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/kext-inputs.sh"; K=$K27_KEXT_TREE
+. "$D/tooling/k27/k27-sdk-env.sh"
 P=$D/package/PianoAudio; O=$D/out/native-kexts/PianoAudio
 bash "$P/tests/run-audio-host.sh" --out "$O/host-tests"
 # The copies stay byte for byte their originals (but for their provenance lines), which their owners never have to change.
@@ -138,12 +138,11 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoAudio "$P/PianoAudio.cpp" "$P
   "$P/AudioLive.c" "$P/AudioSpkProt.c" "$P/AudioMicNs.c" "$P/AudioVa.c" "$P/AudioTxMacro.c" "$D/package/common/PianoFirmware.cpp" "$D/package/common/PianoFirmwareCore.c" "$D/package/common/PianoFirmwareZlib.c" \
   "$O/gen/PianoAudioFirmware.c" "$O/gen/PianoFwSets.c" -I "$P" -I "$D/package/common" -I "$O/gen" \
   --obj "${K27_OBJ:-k27-native-obj}"
-KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 # PianoPower's client functions and NativeUfs's partition reader come from those kexts (listed before PianoAudio, named as libraries
 # by the descriptor): the KC link resolves them by name.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \
   --library-prefix _piano_adsp_ --library-prefix _piano_qrtr_ --library-prefix _native_ufs_part_ | cut -c1-200 >&2
-KC_BASE=${KC_BASE:-$K/out/kc/kc27.bin}
+KC_BASE=${KC_BASE:-$K27_BASE}
 LOG=()
 [ ! -f "$D/out/k27/kc-k27-native.log" ] || LOG=(--kc-log "$D/out/k27/kc-k27-native.log")
 [ ! -f "$KC_BASE" ] || python3 "$D/tooling/k27/check-audio2-family.py" "$KC_BASE" ${LOG[@]+"${LOG[@]}"} >&2

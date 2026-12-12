@@ -7,12 +7,12 @@
 # tests/dpu_flip_host.cpp: B1b; tests/dpu_refresh_host.cpp, dpu_pcc_host.cpp, dpu_panel_host.cpp: the slices' sequences on a timed
 # register model), then the objects in out/native-kexts/PianoDpu for tooling/k27/kext/PianoDpu.json.
 # Inert without the boot argument piano-dpu (docs/drivers/dpu.md).
-#   environment: PIANO_K27_TREE (the k27 tree, read only: its compile recipes), K27_OBJ (default k27-native-obj), CXX (host compiler
+#   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj), CXX (host compiler
 #                for the tests, default c++), K27_KERNEL (for the import check; skipped when absent),
-#                KC_BASE (the base collection with IOSurface, default $PIANO_K27_TREE/out/kc/kc27.bin)
+#                KC_BASE (the base collection with IOSurface, default K27_KC or the legacy base)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/kext-inputs.sh"; K=$K27_KEXT_TREE
+. "$D/tooling/k27/k27-sdk-env.sh"
 P=$D/package/PianoDpu; O=$D/out/native-kexts/PianoDpu; G=$O/gen
 mkdir -p "$O/host-tests" "$G"
 # The panel tables (data/panel, DpuPanel.h's replay and PPS): the tool's self-test, then the data as pinned
@@ -32,7 +32,7 @@ for test in "$P"/tests/*_host.cpp; do
 done
 # Bind the optional accessor only when the target IOSurface supplies a unique definition.
 IOSURFACE_CACHE_MODE=0
-if python3 -B - "$D/tooling/kc" "${KC_BASE:-$K/out/kc/kc27.bin}" <<'PY'
+if python3 -B - "$D/tooling/kc" "${KC_BASE:-$K27_BASE}" <<'PY'
 from pathlib import Path
 from struct import error as StructError
 import sys
@@ -56,7 +56,6 @@ fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoDpu "$P/PianoDpu.cpp" "$P/DpuFlip.cpp" "$P/DpuSlices.cpp" "$P/DpuSnapshot.cpp" \
   "$P/DpuDpScanout.cpp" "$P/DpuDpKernel.cpp" "$D/tooling/k27/NativeKextGlue.cpp" -I "$P" -I "$G" \
   -D "PIANO_DPU_IOSURFACE_CACHE_MODE=$IOSURFACE_CACHE_MODE" --obj "${K27_OBJ:-k27-native-obj}"
-KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 # The AHB lock and RPMh helpers come from PianoA830, a library of PianoDpu.json.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_gcc_vote_owner \
   --library-prefix _Sm8750CmdDbCopy --library-prefix _Sm8750CmdDbBcm --library-prefix _Sm8750BcmCommand --library-prefix _Sm8750RpmhWriteActive \

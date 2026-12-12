@@ -20,11 +20,11 @@
 #   6 check-native-kexts.py on the resolved descriptor (out/k27/kext/PianoIR.json)
 #   7 on macOS: compile the CLI (tooling/native/piano-ir) as a build check
 # Inert without the boot argument piano-ir (default 0 everywhere; no profile sets it).
-#   environment: PIANO_K27_TREE (the k27 tree, read only: its compile recipes), K27_OBJ (default k27-native-obj), CXX/CC (host
+#   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj), CXX/CC (host
 #                compilers for the tests and the tool), K27_KERNEL (for the import check; skipped when absent)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/kext-inputs.sh"; K=$K27_KEXT_TREE
+. "$D/tooling/k27/k27-sdk-env.sh"
 P=$D/package/PianoIR; O=$D/out/native-kexts/PianoIR
 INC=(-I "$P" -I "$D/package/PianoTouch" -I "$D/package/PianoDwc3" -I "$D/package/include")
 mkdir -p "$O/host-tests" "$D/out/k27/kext"
@@ -70,7 +70,6 @@ if [ "$(uname)" = Darwin ]; then
 fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoIR "$P/PianoIR.cpp" "$D/package/PianoTouch/GeniSpi.c" \
   "$D/tooling/k27/NativeKextGlue.cpp" "${INC[@]}" --obj "${K27_OBJ:-k27-native-obj}" >&2
-KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 if [ -f "$KERNEL" ] || [ -n "${K27_KERNEL:-}" ]; then
   python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_gcc_vote_owner | cut -c1-160 >&2
 else

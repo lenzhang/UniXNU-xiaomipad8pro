@@ -2,14 +2,15 @@
 # Build package/NativeGopDisplay (the display: CPU composition into the GOP framebuffer, and its AppleParavirtGPU nub) as a k27 native
 # kext: the host tests first, then the objects in
 # out/native-kexts/NativeGopDisplay for tooling/k27/kext/NativeGopDisplay.json.
-#   environment: PIANO_K27_TREE (the k27 tree, read only), K27_OBJ (default k27-native-obj), KC_BASE (default $PIANO_K27_TREE/out/kc/kc27.bin),
+#   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj), KC_BASE (default K27_KC or the legacy base),
 #                LLVM_BIN (where llvm-cxxfilt is), CXX (host compiler for the tests, default c++)
 # The IOMobileFramebuffer class declarations are generated from the reference collection by tooling/kc/gen-iomfb-abi.py,
 # so its subclass matches the target layout and vtable diversities. The header is cached in out/k27/iomfb-abi/, keyed by the KC's SHA-256.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/kext-inputs.sh"; K=$K27_KEXT_TREE
-KC_BASE=${KC_BASE:-$K/out/kc/kc27.bin}
+. "$D/tooling/k27/k27-sdk-env.sh"
+KC_BASE=${KC_BASE:-$K27_BASE}
+[ -f "$KC_BASE" ] || { echo "Set KC_BASE to the Apple collection for framebuffer ABI generation" >&2; exit 1; }
 export PATH="${LLVM_BIN:-/opt/homebrew/opt/llvm/bin}:$PATH"
 P=$D/package/NativeGopDisplay; O=$D/out/native-kexts/NativeGopDisplay
 G=$D/out/native-kexts/PianoDpu/gen
@@ -40,7 +41,7 @@ if [ ! -f "$CACHE/IOMobileFramebufferABI.h" ] || [ ! -f "$CACHE/abi" ]; then
     python3 "$D/tooling/kc/gen-iomfb-abi.py" "$KC_BASE" "$CACHE/IOMobileFramebufferABI.h.tmp" && mv "$CACHE/IOMobileFramebufferABI.h.tmp" "$CACHE/IOMobileFramebufferABI.h"
     echo 1 > "$CACHE/abi"
   else
-    REF=${IOMFB_ABI_REFERENCE_KC:-$K/out/kc/kc27.bin}
+    REF=${IOMFB_ABI_REFERENCE_KC:-$K27_BASE}
     python3 "$D/tooling/k273/check-family-abi.py" --vtables-only "$REF" "$KC_BASE" IOMobileFramebuffer@com.apple.iokit.IOMobileGraphicsFamily \
       IOMobileFramebufferLegacy@com.apple.iokit.IOMobileGraphicsFamily IOMFBSwapIORequest@com.apple.iokit.IOMobileGraphicsFamily > "$CACHE/abi-check.txt" \
       || { cat "$CACHE/abi-check.txt" >&2; echo "Error: the IOMobileFramebuffer vtables of $KC_BASE are not $REF's" >&2; exit 1; }

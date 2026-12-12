@@ -8,11 +8,11 @@
 # out/native-kexts/PianoBluetooth for tooling/k27/kext/PianoBluetooth.json. Inert without the boot argument piano-bt; the radio is
 # powered only from piano-bt=2 (docs/drivers/bluetooth.md). No firmware is in the build or the repository. Included, not copied:
 # PianoPower's SpmiObserver.h and FatVolume.c, PianoKeyboard's CmdDb.h.
-#   environment: PIANO_K27_TREE (the k27 tree, read only: its compile recipes), K27_OBJ (default k27-native-obj), CXX (host compiler
+#   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj), CXX (host compiler
 #                for the tests, default c++), K27_KERNEL (for the import check; skipped when absent)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/kext-inputs.sh"; K=$K27_KEXT_TREE
+. "$D/tooling/k27/k27-sdk-env.sh"
 P=$D/package/PianoBluetooth; O=$D/out/native-kexts/PianoBluetooth
 INC=(-I "$P" -I "$D/package/PianoPower" -I "$D/package/PianoKeyboard")
 mkdir -p "$O/host-tests"
@@ -34,7 +34,6 @@ if grep -nE 'kPinWlanEn[^;]*write|write[^;]*kPinWlanEn' "$P/BtBringup.h" "$P/Pia
 fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoBluetooth "$P/PianoBluetooth.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
   "$P/BtFirmware.c" "$P/QbtTty.c" "$D/package/PianoPower/FatVolume.c" "${INC[@]}" --obj "${K27_OBJ:-k27-native-obj}"
-KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 # PianoA830's lock words (DRV-2, GCC votes) and the rails helper's two words, and NativeUfs's partition reader, come from those kexts
 # (libraries in PianoBluetooth.json, both linked before PianoBluetooth in configs/k27-native-kexts.txt), resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_rpmh_drv2_owner \

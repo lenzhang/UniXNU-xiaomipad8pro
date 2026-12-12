@@ -6,7 +6,13 @@ set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd); cd "$D"
 WORK=${WORK:-$D/out/ci}; OUT=${OUT:-$WORK/out}; TOP=${K27_TREE_TOP:-0066}
 mkdir -p "$OUT"
+# A configured SDK takes precedence over the legacy checkout, even in a
+# linked worktree. build-native-image.sh selects it for each kext pass.
 if [ -n "${K27_DIR:-}" ] && [ -z "${K27_BUILD_ROOT:-}" ]; then
+  PIANO_K27_SDK=$(python3 -B tooling/k27/k27_tree.py)
+  export PIANO_K27_SDK
+fi
+if [ -n "${K27_DIR:-}" ] && [ -z "${K27_BUILD_ROOT:-}" ] && [ -z "${PIANO_K27_SDK:-}" ]; then
   T=$WORK/k273-tree
   if [ -z "${K273_KC:-}" ]; then
     export WORK OUT
@@ -20,17 +26,21 @@ else
   export K27_BUILD_ROOT=${K27_BUILD_ROOT:-$WORK/kernel-build}
   : "${K27_KC:?set the pinned vma2 KC}" "${K273_KC:?set the pinned mac17j KC}"
   if [ -z "${K27_REFERENCE_KERNEL:-}" ]; then
-    K27_REFERENCE_KERNEL=$(bash tooling/ci/k27-kernel.sh)
+    # Kernel platform archives must use their own freshly generated recipes.
+    K27_REFERENCE_KERNEL=$(env -u PIANO_K27_SDK bash tooling/ci/k27-kernel.sh)
     K27_REFERENCE_KERNEL_SHA256=$(shasum -a 256 "$K27_REFERENCE_KERNEL" | cut -d' ' -f1)
   fi
   : "${K27_REFERENCE_KERNEL_SHA256:?set the trusted reference kernel digest}"
   [ "$(shasum -a 256 "$K27_REFERENCE_KERNEL" | cut -d' ' -f1)" = "$K27_REFERENCE_KERNEL_SHA256" ] \
     || { echo 'K27_REFERENCE_KERNEL SHA-256 mismatch' >&2; exit 1; }
   export K27_REFERENCE_KERNEL K27_REFERENCE_KERNEL_SHA256
+  # The default A2 ABI fixture belongs to mac17j. Build it on that pass.
+  PIANO_USBHOST_A2=${PIANO_USBHOST_A2:-0} \
   K27_RECIPE_DIR=${K27_REFERENCE_KERNEL%/*} K27_KERNEL=$K27_REFERENCE_KERNEL KC_BASE=$K27_KC KC_LINE=k27 \
     PIANO_STOP_AFTER=kexts bash tooling/k27/build-native-image.sh
   cp "$K27_REFERENCE_KERNEL" "$OUT/kernel-k27-native.macho"
-  K=$(bash tooling/k273/prepare-k27-tree.sh)
+  # With a prepared SDK both linked kernels can be supplied as files.
+  K=${K273_KERNEL:-$(env -u PIANO_K27_SDK bash tooling/k273/prepare-k27-tree.sh)}
   K27_RECIPE_DIR=${K%/*} K27_KERNEL=$K KC_BASE=$K273_KC KC_LINE=k273 IOMFB_ABI_REFERENCE_KC=$K27_KC \
     PIANO_ADT_IDENTITY=configs/k273-adt.toml PIANO_STOP_AFTER=kexts bash tooling/k27/build-native-image.sh
 fi

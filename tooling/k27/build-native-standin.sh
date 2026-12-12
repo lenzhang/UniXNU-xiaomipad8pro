@@ -10,6 +10,7 @@
 # line the Enclave-wait path it satisfies never runs).
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
+. "$D/tooling/k27/k27-sdk-env.sh"
 T=$D/out/native-kexts/ARMPlatformStandIn/host-tests
 mkdir -p "$T"
 flags=(-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)

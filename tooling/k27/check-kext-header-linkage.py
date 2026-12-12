@@ -14,7 +14,7 @@ see it. Two checks:
       (the pattern of PianoVideo/VideoDecodeControls.h and PianoA830/adreno830/A830ExitTrace.h).
   Part A (--objects): compile PianoDpu/DpuFlip.cpp, PianoDpu/PianoDpu.cpp and PianoVideo/PianoVideo.cpp with the exact kext flags
       (build-native-kext.py) and require with `nm -m` that each hook is one external definition (PianoDpu.o, PianoVideo.o) and an
-      undefined external reference elsewhere (DpuFlip.o). Needs the pinned k27 tree (PIANO_K27_TREE, or K27_RECIPE_DIR); without
+      undefined external reference elsewhere (DpuFlip.o). Needs the kext SDK, K27_RECIPE_DIR or PIANO_K27_TREE; without
       it Part A prints SKIP and is not a pass (--require-objects turns the skip into a failure).
 
 With neither flag both parts run. Exit status 1 on any failure.
@@ -240,13 +240,16 @@ def verdict(entries, symbol, role):
 
 
 def object_tree():
+    from k27_tree import find_sdk
+    if find_sdk():
+        return True
     tree, recipe = os.environ.get('PIANO_K27_TREE'), os.environ.get('K27_RECIPE_DIR')
     return bool((tree and Path(tree).expanduser().is_dir()) or (recipe and Path(recipe).expanduser().is_dir()))
 
 
 def objects(require):
     if not object_tree():
-        print('OBJECTS SKIP: no pinned k27 tree (set PIANO_K27_TREE or K27_RECIPE_DIR); the object check did not run, this is not a pass')
+        print('OBJECTS SKIP: set PIANO_K27_SDK, K27_RECIPE_DIR or PIANO_K27_TREE; the object check did not run, this is not a pass')
         return 1 if require else 0
     bad = 0
     with tempfile.TemporaryDirectory(prefix='kext-header-linkage-') as work:
@@ -331,7 +334,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--lint', action='store_true')
     parser.add_argument('--objects', action='store_true')
-    parser.add_argument('--require-objects', action='store_true', help='a missing k27 tree fails Part A instead of skipping it')
+    parser.add_argument('--require-objects', action='store_true', help='missing compile inputs fail Part A instead of skipping it')
     parser.add_argument('--self-test', action='store_true')
     parser.add_argument('files', nargs='*', type=Path, help='headers for --lint (default: every tracked package/**/*.h)')
     args = parser.parse_args()

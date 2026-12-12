@@ -7,11 +7,11 @@
 # objects in out/native-kexts/PianoSensors for tooling/k27/kext/PianoSensors.json. Inert without the boot argument piano-sensors
 # (docs/drivers/sensors.md). No pack, registry or vendor files are in the build. At runtime PianoSensors reads a pack from the addon
 # or ESP and, with piano-sensors-persist=1, preloads the registry using the read-only NativeUfs partition API.
-#   environment: PIANO_K27_TREE (the k27 tree, read only: its compile recipes), K27_OBJ (default k27-native-obj), CC (host compiler
+#   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj), CC (host compiler
 #                for the tests, default cc), K27_KERNEL (for the import check; skipped when absent)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/kext-inputs.sh"; K=$K27_KEXT_TREE
+. "$D/tooling/k27/k27-sdk-env.sh"
 P=$D/package/PianoSensors; O=$D/out/native-kexts/PianoSensors
 mkdir -p "$O"
 python3 "$P/tests/run-host-tests.py" > "$O/host-tests.log" 2>&1 \
@@ -35,7 +35,6 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoSensors "$P/PianoSensors.cpp"
   --obj "${K27_OBJ:-k27-native-obj}"
 # Leave room on the 16 KiB thread stack for the storage and kernel frames below the optional ext4 preload.
 python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoSensors.o" __ZN12PianoSensors3runEv --max 10240 --brief >&2
-KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 # PianoPower's client contract (PianoAdspContract.h) and NativeUfs's partition reader come from those kexts (libraries in
 # PianoSensors.json, both linked before PianoSensors in configs/k27-native-kexts.txt), resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _piano_adsp_ \

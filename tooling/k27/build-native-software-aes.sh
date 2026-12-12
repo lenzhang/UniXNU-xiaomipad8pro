@@ -4,6 +4,7 @@
 # native kext: objects in out/native-kexts/SoftwareAES for tooling/k27/kext/SoftwareAES.json.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
+. "$D/tooling/k27/k27-sdk-env.sh"
 T=$D/out/native-kexts/SoftwareAES/host-tests
 mkdir -p "$T"
 flags=(-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)

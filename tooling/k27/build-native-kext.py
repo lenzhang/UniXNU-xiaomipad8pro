@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compile a driver as a relocatable arm64e kext object against the xnu-12377 build (same flags as the kernel's IOPlatformExpert.cpo).
 
-    build-native-kext.py NAME SOURCE.cpp [SOURCE.cpp ...] [-I DIR ...] [--obj-link ios-obj-e]
+    build-native-kext.py NAME SOURCE.cpp [SOURCE.cpp ...] [-I DIR ...] [--recipe-dir DIR]
 
 Objects go to out/native-kexts/NAME/ (--out). The k27 KC builder (tooling/kc/build-kc-k27.sh) --native links them into the kernel collection (the driver refers to
 classes of kexts of the collection, so it cannot be linked into the kernel).
@@ -14,9 +14,9 @@ from pathlib import Path
 import subprocess
 import sys
 
-# UniXNU-piano: provenance in tooling/k27/UPSTREAM. The k27 tree (PIANO_K27_TREE, tooling/k27/k27_tree.py) is only read (the kernel
-# objects' compile recipes); the objects go to this repository's out/native-kexts/NAME (--out), never into that tree.
-from k27_tree import k27_tree
+# UniXNU-piano provenance in tooling/k27/UPSTREAM.
+from k27_tree import CONFIG, RECIPES, checked_sdk, find_sdk, k27_tree
+
 PIANO = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('name')
@@ -32,9 +32,9 @@ parser.add_argument('--extra-flag-for', nargs=2, action='append', default=[], me
                          '(e.g. --extra-flag-for "PianoFastrpc*" -Wframe-larger-than=384 with FatVolume.c from PianoPower)')
 parser.add_argument('--out', type=Path, help='output directory (default: out/native-kexts/NAME of this repository)')
 parser.add_argument('--obj', default='k27-native-obj', help='kernel object tree under out/x12377/build/xnu')
-parser.add_argument('--recipe-dir', type=Path, default=os.environ.get('K27_RECIPE_DIR') or None,
+parser.add_argument('--recipe-dir', type=Path,
                     help='directory containing the relocated kernel compile recipes')
-parser.add_argument('--c-recipe', default='bsd/DEVELOPMENT/bsd_init.o.json',
+parser.add_argument('--c-recipe', default=RECIPES['.c'],
                     help="the kernel C file whose flags the C sources take (osfmk/DEVELOPMENT/startup.o.json for osfmk's private headers)")
 args = parser.parse_args()
 # The firmware known-set tables (piano-fwset) a kext embeds must be exactly what firmware/known-sets generates, never a
@@ -46,9 +46,33 @@ for source in args.sources:
         checked = subprocess.run([sys.executable, str(PIANO / 'tooling/firmware/check-kext-fwsets.py'), str(Path(source).parent)])
         if checked.returncode:
             sys.exit(checked.returncode)
-tree = args.recipe_dir or k27_tree() / 'out/x12377/build/xnu' / args.obj / 'DEVELOPMENT_ARM64_BCM2837'
-recipes = {suffix: json.JSONDecoder().raw_decode((tree / name).read_text())[0]   # C sources build like the kernel's C files
-           for suffix, name in (('.cpp', 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'), ('.c', args.c_recipe))}
+# Explicit raw recipes are also used to build the kernel's platform archives.
+# The shell wrappers select the SDK before handing off their recipe directory.
+raw = os.environ.get('K27_RECIPE_DIR')
+sdk = None if args.recipe_dir or (raw and not os.environ.get('PIANO_K27_SDK')) else find_sdk()
+if sdk:
+    checked_sdk(sdk)
+    tree = sdk / 'recipes'
+    # /usr/bin/clang is an xcrun shim that injects the host macOS sysroot.
+    compiler = (subprocess.check_output(['xcrun', '--find', 'clang'], text=True).strip()
+                if sys.platform == 'darwin' else 'clang')
+elif args.recipe_dir or raw:
+    tree = args.recipe_dir or Path(raw)
+else:
+    tree = k27_tree() / 'out/x12377/build/xnu' / args.obj / CONFIG
+
+recipes = {}
+for suffix, name in {**RECIPES, '.c': args.c_recipe}.items():
+    path = tree / name
+    try:
+        record = json.JSONDecoder().raw_decode(path.read_text())[0]
+    except (OSError, ValueError) as error:
+        sys.exit(f'Cannot read kext recipe {path}: {error}')
+    if sdk:
+        record['directory'] = record['directory'].replace('@SDK@', str(sdk))
+        record['arguments'] = [arg.replace('@SDK@', str(sdk)) for arg in record['arguments']]
+        record['arguments'][0] = compiler
+    recipes[suffix] = record
 out = args.out.resolve() if args.out else PIANO / 'out/native-kexts' / args.name
 out.mkdir(parents=True, exist_ok=True)
 objects = []

@@ -5,7 +5,7 @@
 # tooling/k27/kext/PianoKeyboard.json. Prints out/k27/kext/PianoKeyboard.json (resolved) last, for a test KC:
 #   PIANO_EXTRA_KEXTS=$(tooling/k27/build-native-piano-keyboard.sh | tail -1) PIANO_EXTRA_ARGS="piano-keyboard=1" tooling/k27/build-native-image.sh
 # Inert without the boot argument piano-keyboard (package/PianoKeyboard/PianoKeyboard.cpp).
-#   environment: PIANO_K27_TREE (the k27 tree, read only: compile recipes, out/x12377/inc-hid), K27_OBJ (default k27-native-obj),
+#   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj),
 #                CXX (host compiler for the tests), PIANO_KEYBOARD_FW (MCU_Upgrade.bin; default ../xiaomipad-8pro-mainline's
 #                firmware/nanosic/piano/MCU_Upgrade.bin), PIANO_KEYBOARD_NO_FIRMWARE=1 (build without it: step 5 then stops),
 #                PIANO_FWSET (a known set name, default os3: on a pin miss the set's MCU_Upgrade.bin row is checked and a match is
@@ -14,7 +14,7 @@
 # pins it) is never committed: it is copied into the ignored out/native-kexts/PianoKeyboard/firmware and .incbin'd from there.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/kext-inputs.sh" headers
+. "$D/tooling/k27/k27-sdk-env.sh" headers
 HID=$K27_HEADER_ROOT/inc-hid
 P=$D/package/PianoKeyboard; O=$D/out/native-kexts/PianoKeyboard
 [ -f "$HID/IOKit/hid/IOHIDDevice.h" ] || { echo "Error: no IOKit/hid headers at $HID" >&2; exit 1; }
@@ -66,7 +66,6 @@ fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoKeyboard "$P/PianoKeyboard.cpp" "$D/tooling/k27/NativeKextGlue.cpp" "$GEN" \
   -I "$P" -I "$HID" -I "$K27_HEADER_ROOT/inc-gfx" -I "$K27_HEADER_ROOT/storage-abi/include" -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 \
   --obj "${K27_OBJ:-k27-native-obj}" >&2
-KERNEL=${K27_KERNEL:-$K27_KEXT_TREE/out/k27/kernel-k27-0059-native.macho}
 # IOHIDDevice's symbols and IOHIDSystemActivityTickle (PianoHidActivity.h) come from IOHIDFamily, the DRV-2 owner word from PianoA830
 # (both libraries of the descriptor; PianoA830 is in the kext list, which links before PIANO_EXTRA_KEXTS), resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix __ZN11IOHIDDevice \

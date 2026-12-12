@@ -5,6 +5,7 @@
 # Inert without piano-aks=1 (no service). Its host test runs first.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
+. "$D/tooling/k27/k27-sdk-env.sh"
 python3 -I "$D/package/AppleKeyStoreState/tests/test_closed_boundary.py"
 python3 "$D/tooling/k27/build-native-kext.py" AppleKeyStoreState "$D/package/AppleKeyStoreState/NativeKeyStoreEvents.cpp" \
   "$D/package/AppleKeyStoreState/PianoKeyStore.cpp" "$D/tooling/k27/NativeKextGlue.cpp" --obj "${K27_OBJ:-k27-native-obj}"

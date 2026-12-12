@@ -13,11 +13,11 @@
 # out/firmware/PianoVideo/, from where build-ram-images.py puts it into a RAM image's addon and build-esp.py onto the ESP; never
 # in the kext (no --embed) or in this repository. Level 3 loads it at run time (piano_fw_load). With the copy here the host tests
 # also parse its headers (it is only read).
-#   environment: PIANO_K27_TREE (the k27 tree, read only: its compile recipes), K27_OBJ (default k27-native-obj), CXX/CC (host
+#   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj), CXX/CC (host
 #                compilers for the tests, default c++/cc), K27_KERNEL (for the import check; skipped when absent), PIANO_VIDEO_FW
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/kext-inputs.sh"; K=$K27_KEXT_TREE
+. "$D/tooling/k27/k27-sdk-env.sh"
 P=$D/package/PianoVideo; O=$D/out/native-kexts/PianoVideo
 mkdir -p "$O/host-tests" "$O/gen"
 # The firmware known-set tables (firmware/known-sets/README.md): the kext embeds them and VideoFirmware.h consults the active
@@ -107,7 +107,6 @@ items = json.loads(open(path).read())
 items = [new if item == old else item for item in items]
 open(path, 'w').write(json.dumps(items, indent=1) + '\n')
 PY
-KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 # PianoA830's lock words (DRV-2, the secure-call lock, the shared multimedia votes' lock and state) and NativeUfs's partition reader (the firmware loader's ESP source) come from
 # those kexts (libraries in PianoVideo.json, both linked before PianoVideo in configs/k27-native-kexts.txt), resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_rpmh_drv2_owner --library-prefix _piano_rsc_irq_ \

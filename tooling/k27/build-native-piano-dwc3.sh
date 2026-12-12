@@ -6,12 +6,11 @@
 # The cold start (UsbCold.h, piano-usb-cold) takes PianoA830's two lock words (sm8750_gcc_vote_owner, sm8750_rpmh_drv2_owner): PianoA830
 # is a library of the descriptor and links first (configs/k27-native-kexts.txt); its VRM transaction is PianoBluetooth's BtRpmh.h and
 # its Type-C read PianoPower's ChargerPmic.h (both included, header only).
-#   environment: PIANO_K27_TREE (the k27 tree, read only: compile recipes, out/x12377/inc-hid, the IOKit/hid headers PianoInput and
-#                PianoKeyboard build with, and out/x12377/inc-net-piano, the IOKit/network headers PianoNullEthernet builds with),
+#   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE),
 #                K27_OBJ (default k27-native-obj), K27_KERNEL (for the import check)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/kext-inputs.sh" headers; K=$K27_KEXT_TREE
+. "$D/tooling/k27/k27-sdk-env.sh" headers
 HID=$K27_HEADER_ROOT/inc-hid NET=$K27_HEADER_ROOT/inc-net-piano
 [ -f "$HID/IOKit/hid/IOHIDDevice.h" ] || { echo "Error: no IOKit/hid headers at $HID" >&2; exit 1; }
 [ -f "$NET/IOKit/network/IOEthernetController.h" ] || { echo "Error: no IOKit/network headers at $NET" >&2; exit 1; }
@@ -39,7 +38,6 @@ nm "$D/out/native-kexts/PianoDwc3/UsbIdentity.o" 2> /dev/null | grep -q "T __ZN8
   { echo "Error: UsbIdentity.o does not define pianousb::unitIdentityMutable()" >&2; exit 1; }
 nm "$D/out/native-kexts/PianoDwc3/PianoUsbNet.o" 2> /dev/null | grep -q "U __ZN8pianousb19unitIdentityMutableEv" ||
   { echo "Error: PianoUsbNet.o does not call the unit identity (a folded constant? UsbDescriptors.h changed?)" >&2; exit 1; }
-KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 # IOHIDDevice's and IOHIDSystemActivityTickle's (PianoHidActivity.h) symbols come from IOHIDFamily and IONetworkingFamily's from
 # IONetworkingFamily (libraries of the descriptor), PianoA830's lock words from PianoA830 (a library too), resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$D/out/native-kexts/PianoDwc3/objects.json" "$KERNEL" \
@@ -56,10 +54,10 @@ A830=$D/out/k27/kext/PianoA830.json
 GOP=$D/out/k27/kext/NativeGopDisplay.json
 if [ "${PIANO_STOP_AFTER:-}" = kexts ]; then
   echo "extra vtable link skipped for object-only build" >&2
-elif [ -f "$KERNEL" ] && [ -f "${KC_BASE:-$K/out/kc/kc27.bin}" ] &&
+elif [ -f "$KERNEL" ] && [ -f "${KC_BASE:-$K27_BASE}" ] &&
      { [ ! -f "$D/out/native-kexts/PianoA830/objects.json" ] || [ ! -f "$D/out/native-kexts/NativeGopDisplay/objects.json" ]; }; then
   echo "extra vtable check skipped: need PianoA830 and NativeGopDisplay objects" >&2
-elif [ -f "$KERNEL" ] && [ -f "${KC_BASE:-$K/out/kc/kc27.bin}" ]; then
+elif [ -f "$KERNEL" ] && [ -f "${KC_BASE:-$K27_BASE}" ]; then
   mkdir -p "$D/out/k27/kext"
   sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/PianoA830.json" > "$A830"
   sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/NativeGopDisplay.json" > "$GOP"

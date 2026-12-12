@@ -5,8 +5,7 @@ set -euo pipefail
 # The kext name list is split on whitespace, with pathname expansion disabled.
 set -f
 D=$(cd "$(dirname "$0")/../.." && pwd); cd "$D"
-# shellcheck source=tooling/k27/kext-inputs.sh
-. "$D/tooling/k27/kext-inputs.sh"; K=$K27_KEXT_TREE
+. "$D/tooling/k27/k27-sdk-env.sh"
 . "$D/tooling/kc/kc-inputs.sh"
 kc_select_line
 if [ -n "${K27_RECIPE_DIR:-}" ]; then
@@ -69,7 +68,7 @@ if [ "${PIANO_USBHOST_STACK:-0}" = 1 ]; then
   export PIANO_USBHOST_STACK
   DROP_DEFAULT=PianoTouch
   if [ "${KC_NATIVE_PLACEMENT:-best-fit}" = best-fit ] &&
-     { [ -z "${KC_BUILDER:-}" ] || grep -qs KC_NATIVE_PLACEMENT "$K/scripts/kc-build.py"; }; then
+     { [ -z "${KC_BUILDER:-}" ] || grep -qs KC_NATIVE_PLACEMENT "${PIANO_K27_TREE:-$D}/scripts/kc-build.py"; }; then
     DROP_DEFAULT=
   fi
   KEPT=
@@ -235,7 +234,7 @@ if p.is_file():
     p.write_text(json.dumps(d, indent=2) + '\n')
 PY
 fi
-NATIVE='' tooling/kc/build-kc-k27.sh "${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}" "$KC_OUT" \
+NATIVE='' tooling/kc/build-kc-k27.sh "$KERNEL" "$KC_OUT" \
   ${DESCRIPTORS[@]+"${DESCRIPTORS[@]}"} ${EXTRA_NATIVE[@]+"${EXTRA_NATIVE[@]}"} > out/k27/build-kc.log 2>&1 || { tail -5 out/k27/build-kc.log; exit 1; }
 # The Bluetooth daemon requires the real consumer UC, while its hardware dependencies
 # must stay inert on this board. Check the linked metadata, not just the descriptor.

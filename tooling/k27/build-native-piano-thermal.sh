@@ -11,12 +11,12 @@
 # second object. The uplow interrupt (piano-thermal-irq, docs/drivers/thermal.md section 13): package/common's PianoIrq.h tests,
 # tests/uplow_host.cpp (TsensIrq.h against a model of the controllers and a level line), with the DT TsensIrq.h's SPI table against
 # the TSENS nodes (tooling/k27/check-tsens-irq.py); PianoThermalIrq.cpp is the third object.
-#   environment: PIANO_K27_TREE (the k27 tree, read only: its compile recipes), K27_OBJ (default k27-native-obj), CXX (host compiler
+#   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj), CXX (host compiler
 #                for the tests, default c++), K27_KERNEL (for the import check; skipped when absent),
 #                PIANO_THERMAL_HOST_SANITIZE=1 (ASan + UBSan for the host fixtures)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/kext-inputs.sh"; K=$K27_KEXT_TREE
+. "$D/tooling/k27/k27-sdk-env.sh"
 P=$D/package/PianoThermal; O=$D/out/native-kexts/PianoThermal
 mkdir -p "$O/host-tests"
 # Host fixtures exercise production policy and transport helpers with regular or instrumented builds.
@@ -53,7 +53,6 @@ if [ -f "$DTB" ] && command -v dtc > /dev/null; then
 fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoThermal "$P/PianoThermal.cpp" "$P/PianoThermalAdc.cpp" "$P/PianoThermalIrq.cpp" "$P/PianoCpuIcc.cpp" \
   "$D/tooling/k27/NativeKextGlue.cpp" -I "$P" --obj "${K27_OBJ:-k27-native-obj}" --extra-flag=-Wframe-larger-than=384
-KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 # The GPU hooks (adreno830_dcvs_park, adreno830_thermal_state) come from PianoA830, a library of the descriptor, resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _adreno830_dcvs_park \
   --library-prefix _adreno830_thermal_state --library-prefix _piano_log_verbose --library-prefix _piano_spmi_words \

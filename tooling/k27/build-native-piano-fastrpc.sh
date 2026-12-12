@@ -6,11 +6,12 @@
 # every error path), then the objects in out/native-kexts/PianoFastrpc for tooling/k27/kext/PianoFastrpc.json.
 # Inert without piano-cdsp=1 AND piano-fastrpc=1; PianoCdsp's own build (tooling/k27/build-native-piano-cdsp.sh)
 # must run first (the S3 client bridge in PianoCdsp.cpp).
-#   environment: PIANO_K27_TREE (the k27 tree, read only: its compile recipes), K27_OBJ (default k27-native-obj),
+#   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj),
 #                CC/CXX (host compilers for the tests, default cc/c++),
 #                PIANO_FASTRPC_CALCULATOR_ELF (optional 4880-byte stream test fixture)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
+. "$D/tooling/k27/k27-sdk-env.sh"
 P=$D/package/PianoFastrpc
 W=$D/package/PianoPower
 C=$D/package/PianoCdsp
@@ -40,8 +41,6 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoFastrpc \
   --extra-flag-for "PianoFastrpc*" -Wframe-larger-than=384
 # Compile the shared FAT reader locally. NativeUfs and PianoPower both define its C symbols.
 # Imports are the NativeUfs partition API and the PianoCdsp GLINK bridge.
-. "$D/tooling/k27/kext-inputs.sh"
-KERNEL=${K27_KERNEL:-$K27_KEXT_TREE/out/k27/kernel-k27-0059-native.macho}
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$D/out/native-kexts/PianoFastrpc/objects.json" "$KERNEL" \
   --library-prefix _native_ufs_part_ --library-prefix _piano_cdsp_glink_ \
   | cut -c1-160 >&2

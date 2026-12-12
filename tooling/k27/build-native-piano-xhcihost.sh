@@ -18,10 +18,10 @@
 #                                             other slot reaching the recorded symbol - directly or through a checked thunk
 #
 #   environment: KC_BASE (the Apple collection the KC is built from; default the 27.3 mac17j input),
-#                PIANO_XHCI_ABI (a matching ABI fixture; defaults to the 26C5035r fixture), PIANO_K27_TREE (read only:
-#                the compile recipes), K27_OBJ (default k27-native-obj), CXX (host compiler for the tests, default c++)
+#                PIANO_XHCI_ABI (a matching ABI fixture; defaults to the 26C5035r fixture), PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj), CXX (host compiler for the tests, default c++)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
+. "$D/tooling/k27/k27-sdk-env.sh"
 P=$D/package/PianoXhciHost; O=$D/out/native-kexts/PianoXhciHost
 KC=${KC_BASE:-$D/out/inputs/k273/kc/kc273-mac17j.bin}
 ABI=${PIANO_XHCI_ABI:-$D/data/usb-xhci/abi-26C5035r-mac17j.json}

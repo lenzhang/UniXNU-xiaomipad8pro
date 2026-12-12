@@ -6,11 +6,11 @@
 # found), a store check of the survey headers, the objects in out/native-kexts/PianoCamera for tooling/k27/kext/PianoCamera.json,
 # the import check. Inert without the boot argument piano-camera. PianoPower's SPMI observer and PianoKeyboard's cmd-db header are
 # included, not copied.
-#   environment: PIANO_K27_TREE (the k27 tree, read only), K27_OBJ (default k27-native-obj), CXX (host compiler, default c++),
+#   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj), CXX (host compiler, default c++),
 #                K27_KERNEL (for the import check; skipped when absent)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/kext-inputs.sh"; K=$K27_KEXT_TREE
+. "$D/tooling/k27/k27-sdk-env.sh"
 P=$D/package/PianoCamera; O=$D/out/native-kexts/PianoCamera; G=$O/gen
 INC=(-I "$P" -I "$D/package/PianoPower" -I "$D/package/PianoKeyboard")
 mkdir -p "$O/host-tests" "$G"
@@ -44,7 +44,6 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoCamera "$P/PianoCamera.cpp" "
 # PianoMmVotesOps/the SPMI Io included.
 python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoCamera.o" __ZN11PianoCamera6threadEPvi --max 6144 --brief \
   --indirect loaderRd,pmicApid,pmicRead,cmdDbLookup,rscRd,rscWr,rscSleep,rscWakeNow,rscWakeWait,rscWakeLive,rscArm,rscDisarm,rscFinish,mmAddress,mmLevel,mmSend,mmSleep,mmReport,ioRd,ioWr,ioDelay >&2
-KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 # PianoA830's lock words (DRV-2, GCC votes) and the shared multimedia votes' words come from that kext (a library in
 # PianoCamera.json, linked before PianoCamera in configs/k27-native-kexts.txt), resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_rpmh_drv2_owner --library-prefix _piano_rsc_irq_ \

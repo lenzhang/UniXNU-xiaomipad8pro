@@ -8,7 +8,7 @@
 # the panel images staged and embedded, then the objects in
 # out/native-kexts/PianoTouch for tooling/k27/kext/PianoTouch.json. Prints out/k27/kext/PianoTouch.json (resolved) last.
 # Inert without the boot argument piano-touch (package/PianoTouch/PianoTouch.cpp, docs/drivers/touch.md).
-#   environment: PIANO_K27_TREE (the k27 tree, read only: compile recipes, out/x12377/inc-hid), K27_OBJ (default k27-native-obj),
+#   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj),
 #                CC/CXX (host compilers for the tests), PIANO_TOUCH_FW_DIR (the directory with novatek_nt36532_piano_fw_{boe,csot}.bin;
 #                default ../xiaomipad-8pro-mainline's firmware/novatek/piano), PIANO_TOUCH_NO_FIRMWARE=1 (build without them: step 5
 #                then stops with "no usable image"), PIANO_FWSET (a known set name, default os3: on a pin miss the set's row for the
@@ -26,7 +26,7 @@
 # there. A missing one is left out (with a warning); one that is not the pinned file stops the build.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/kext-inputs.sh" headers; K=$K27_KEXT_TREE
+. "$D/tooling/k27/k27-sdk-env.sh" headers
 HID=$K27_HEADER_ROOT/inc-hid
 P=$D/package/PianoTouch; O=$D/out/native-kexts/PianoTouch
 [ -f "$HID/IOKit/hid/IOHIDDevice.h" ] || { echo "Error: no IOKit/hid headers at $HID" >&2; exit 1; }
@@ -102,7 +102,6 @@ for SUITE in touch_mt_host touch_native_host stylus_hid_host touch_mt_gesture_st
   "${CXX:-c++}" -std=c++20 "${HOST_FLAGS[@]}" -I "$P" "$P/tests/$SUITE.cpp" "$HOST/GeniSpi.o" -o "$HOST/$SUITE"
   "$HOST/$SUITE" >&2
 done
-KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 # The CPU latency hold of a read burst (k27 0061's piano_cpuidle_latency_hold, docs/power.md §2) is compiled in only when the kernel
 # the KC links exports it: the KC linker takes no weak imports, so a call into a kernel without it would not link.
 HOLD=0

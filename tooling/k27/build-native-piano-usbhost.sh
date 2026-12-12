@@ -9,11 +9,11 @@
 # argument piano-usbhost; levels 1 and 2 only load, 3 and 4 talk to the DSP through PianoPower's USB-C relay (its functions linked
 # by name). PianoDwc3 (device mode) is asked through its platform function only (its UsbHandoff.h); its PianoUsbHw.h and
 # SmmuStream.h, PianoPower's SPMI observer headers and package/common/PianoIrq.h are included, not copied.
-#   environment: PIANO_K27_TREE (the k27 tree, read only: its compile recipes), K27_OBJ (default k27-native-obj), CXX (host compiler
+#   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj), CXX (host compiler
 #                for the tests, default c++), K27_KERNEL (for the import check; skipped when absent)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/kext-inputs.sh"; K=$K27_KEXT_TREE
+. "$D/tooling/k27/k27-sdk-env.sh"
 P=$D/package/PianoUsbHost; O=$D/out/native-kexts/PianoUsbHost
 INC=(-I "$P" -I "$D/package/PianoDwc3" -I "$D/package/PianoPower")
 mkdir -p "$O/host-tests"
@@ -30,7 +30,6 @@ if grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/UsbHostSurvey.h" "$P/Usb
 fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoUsbHost "$P/PianoUsbHost.cpp" "$D/tooling/k27/NativeKextGlue.cpp" "${INC[@]}" \
   --obj "${K27_OBJ:-k27-native-obj}"
-KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 # PianoPower's USB-C relay (package/include/PianoUsbcContract.h) and port-event functions (PianoAdspContract.h) come from PianoPower
 # (listed before PianoUsbHost, named as a library by the descriptor): the KC link resolves them by name.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _piano_usbc_ \
