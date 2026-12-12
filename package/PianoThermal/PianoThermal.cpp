@@ -690,6 +690,8 @@ struct PerfDomain {
   int32_t sceneStep;
   uint32_t sceneKhz, sweepKhz, fwKhz, demandKhz;
   ScmiReadback::Counts fw;
+  uint32_t requestedKhz, reasserts;
+  uint64_t fwAtMs, maxMs, maxTopMs, maxLimitedMs, maxLightMs;
   uint64_t sinceNs, burstMs;
   // the launch clamp's telemetry (Perf.h PinStats): ms clamped under the thermal limit, launch windows the silicon gate refused
   uint64_t pinLimitedMs;
@@ -883,7 +885,7 @@ char gBoardLine[480], gTransitionLine[192];
 int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;
-  constexpr size_t size = 2944 + sizeof gBoardLine + sizeof gTransitionLine;
+  constexpr size_t size = 3424 + sizeof gBoardLine + sizeof gTransitionLine;
   if (!req->oldptr) return SYSCTL_OUT(req, nullptr, size);
   auto *buf = static_cast<char *>(IOMallocData(size));
   if (!buf) return ENOMEM;
@@ -915,6 +917,11 @@ int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
                 " pin_limited_ms=%llu pin_cancels=%u fw_under=%u fw_over=%u",
                 pd.sceneStep, pd.sceneKhz / 1000, pd.sweepKhz / 1000, pd.fwKhz / 1000, pd.fw.checks, pd.fw.mismatches, pd.demandKhz / 1000,
                 (unsigned long long)pd.pinLimitedMs, pd.pinCancels, pd.fw.under, pd.fw.over);
+    at = catf(buf, size, at, " req_mhz=%u fw_at_ms=%llu fw_reasserts=%u max_ms=%llu max_top_ms=%llu max_limited_ms=%llu max_light_ms=%llu",
+              __atomic_load_n(&pd.requestedKhz, __ATOMIC_RELAXED) / 1000, __atomic_load_n(&pd.fwAtMs, __ATOMIC_RELAXED),
+              __atomic_load_n(&pd.reasserts, __ATOMIC_RELAXED), __atomic_load_n(&pd.maxMs, __ATOMIC_RELAXED),
+              __atomic_load_n(&pd.maxTopMs, __ATOMIC_RELAXED), __atomic_load_n(&pd.maxLimitedMs, __ATOMIC_RELAXED),
+              __atomic_load_n(&pd.maxLightMs, __ATOMIC_RELAXED));
   }
   if (fullFields) {
     at = catf(buf, size, at, " | fo fullopp=%u walt=%u soc=%d soc_level=%u measures=%u clk_ms=%llu clk=",
@@ -1404,7 +1411,7 @@ class PianoThermal : public IOService {
   char logLine_[480], transitionLine_[192];
   uint32_t describeReply_[scmi::kPayloadWords - 1];
   PollLoop poll_;
-  CpuDomainPolicy cpuPolicy_;
+  CpuDomainPolicy cpuPolicy_{};
   Monitor monitor_;
   Policy policy_;
   int32_t peakDeci_ = 0;
@@ -1422,6 +1429,7 @@ class PianoThermal : public IOService {
   bool domainOk_[kDomains] = {};
   int boot_[kDomains] = {-1, -1};
   unsigned set_[kDomains] = {};          // the level last set (or observed), for accounting
+  PerfMaxStats maxStats_[kDomains];
   PerfMaxOptions maxOptions_;
   bool baseLight_ = false;
   uint32_t fwCheckMs() const
@@ -2239,6 +2247,7 @@ void PianoThermal::cpuStart()
   }
   retry.accepted();
   readback_[d].accepted(want, now);
+  if (reassert) __atomic_fetch_add(&gPd[d].reasserts, 1u, __ATOMIC_RELAXED);
   g.setLevel(want);
   cpuRecordLevel(d, want, now);
 }
@@ -2878,6 +2887,16 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   }
   for (unsigned d = 0; d < kDomains; ++d) {
     if (!domainOk_[d]) continue;
+    auto &stats = maxStats_[d];
+    auto &pd = gPd[d];
+    const auto &g = governor_[d];
+    const unsigned requested = readback_[d].requested();
+    stats.tick(nowMs, perfMax, requested == g.count() - 1u, g.limit() < g.count() - 1u, !d && baseLight_);
+    __atomic_store_n(&pd.requestedKhz, g.khz(requested), __ATOMIC_RELAXED);
+    __atomic_store_n(&pd.maxMs, stats.elapsedMs(), __ATOMIC_RELAXED);
+    __atomic_store_n(&pd.maxTopMs, stats.topMs(), __ATOMIC_RELAXED);
+    __atomic_store_n(&pd.maxLimitedMs, stats.limitedMs(), __ATOMIC_RELAXED);
+    __atomic_store_n(&pd.maxLightMs, stats.lightMs(), __ATOMIC_RELAXED);
     if (requests[d].bootBoost) {
       if (!boostNoted_[d] && set_[d] == requests[d].target) {
         boostNoted_[d] = true;
@@ -3062,6 +3081,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   retry.observed();
   auto &pd = gPd[d];
   pd.fwKhz = g.khz(observed);
+  __atomic_store_n(&pd.fwAtMs, now / 1000000ull, __ATOMIC_RELAXED);
   if (sample.observed(observed, pd.fw) != ScmiReadback::Direction::match && pd.fw.mismatches <= 5)
     note("[%us] fullopp: domain %u: the firmware reports %u MHz, ours %u MHz (%u of %u checks differ)", upS(), d,
          pd.fwKhz / 1000, g.khz(sample.requested()) / 1000, pd.fw.mismatches, pd.fw.checks);
@@ -3105,6 +3125,12 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
              profile == Profile::bySource ? "" : profileName(profile), g.khz(g.limit()) / 1000, (unsigned long long)limitedPolls_[d],
              cuts_[d]);
   IOLog("PianoThermal: %s\n", line);
+  if (cpuPolicy_.perfMax) {
+    const auto &stats = maxStats_[d];
+    note("[%us] cpufreq delivery d%u: options=%u req_mhz=%u fw_check_ms=%u max_ms=%llu max_top_ms=%llu max_limited_ms=%llu max_light_ms=%llu",
+         upS(), d, maxOptions_.bits, g.khz(readback_[d].requested()) / 1000, fwCheckMs(), stats.elapsedMs(), stats.topMs(),
+         stats.limitedMs(), stats.lightMs());
+  }
   if (hotMax_[d] > -1000)
     note("[%us] hot d%u: cpu zones at or above 90 / 95 / 105 C: %u / %u / %u readings, %llu / %llu / %llu ms; max %s C", upS(), d,
          hotN_[d][0], hotN_[d][1], hotN_[d][2], (unsigned long long)(hotNs_[d][0] / 1000000ull),
@@ -3422,6 +3448,8 @@ void PianoThermal::cpuPerfReport()
       }
       for (unsigned d = 0; d < kDomains; ++d) {
         readback_[d].rebase(readback_[d].requested(), before);
+        maxStats_[d].rebase();
+        __atomic_store_n(&gPd[d].fwAtMs, 0ull, __ATOMIC_RELAXED);
         governor_[d].resetCooling();
         governor_[d].resetLoadHistory();
         burst_[d].cancel(before / 1000000ull);

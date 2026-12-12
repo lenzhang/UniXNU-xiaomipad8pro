@@ -320,6 +320,38 @@ struct PerfMaxOptions {
   }
 };
 
+// Charge the preceding policy interval once, including irregular sensor-only
+// polls. LEVEL_GET samples may change the legacy residency bins, but never
+// the accepted request. None of these times measures hardware clock cycles.
+class PerfMaxStats {
+ public:
+  void tick(uint64_t nowMs, bool active, bool topRequest, bool limited, bool light)
+  {
+    if (active_ && nowMs > lastMs_) {
+      const uint64_t dt = nowMs - lastMs_;
+      elapsedMs_ += dt;
+      if (top_) topMs_ += dt;
+      if (limited_) limitedMs_ += dt;
+      if (light_) lightMs_ += dt;
+    }
+    lastMs_ = nowMs;
+    active_ = active;
+    top_ = topRequest;
+    limited_ = limited;
+    light_ = light;
+  }
+
+  void rebase() { active_ = false; }  // never bill the sleep gap
+  uint64_t elapsedMs() const { return elapsedMs_; }
+  uint64_t topMs() const { return topMs_; }
+  uint64_t limitedMs() const { return limitedMs_; }
+  uint64_t lightMs() const { return lightMs_; }
+
+ private:
+  uint64_t lastMs_ = 0, elapsedMs_ = 0, topMs_ = 0, limitedMs_ = 0, lightMs_ = 0;
+  bool active_ = false, top_ = false, limited_ = false, light_ = false;
+};
+
 inline bool validHispeedMhz(int value, uint32_t minKhz, uint32_t maxKhz)
 {
   return value == 0 || (value >= int(minKhz / 1000) && value <= int(maxKhz / 1000));

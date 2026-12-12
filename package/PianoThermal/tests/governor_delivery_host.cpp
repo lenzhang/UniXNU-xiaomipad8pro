@@ -280,6 +280,30 @@ static void testBus()
   CHECK(!unresolved && demand.update(130, unresolved, false, -1, 0, false, true) == 0);
 }
 
+static void testMaxStats()
+{
+  PerfMaxStats stats;
+  stats.tick(0, false, true, false, false);
+  stats.tick(100, true, true, false, false);
+  // Firmware reported a lower level. No new request was accepted.
+  stats.tick(10100, true, true, false, false);
+  stats.tick(10111, true, false, true, false);
+  stats.tick(10116, true, false, true, true);
+  stats.tick(10124, false, false, false, false);
+  stats.tick(10124, false, false, false, false);
+  CHECK(stats.elapsedMs() == 10024 && stats.topMs() == 10011);
+  CHECK(stats.limitedMs() == 13 && stats.lightMs() == 8);
+  stats.tick(20200, true, true, false, false);
+  stats.rebase();
+  stats.tick(99999, false, true, false, false);
+  CHECK(stats.elapsedMs() == 10024 && stats.topMs() == 10011);
+  stats.tick(100000, true, true, false, false);
+  stats.tick(90, true, false, false, true);
+  stats.tick(110, false, false, false, false);
+  CHECK(stats.elapsedMs() == 10044 && stats.topMs() == 10011);
+  CHECK(stats.limitedMs() == 13 && stats.lightMs() == 28);
+}
+
 [[gnu::noinline]] static void testMaxOptions()
 {
   constexpr auto power = PowerSource::external;
@@ -399,6 +423,7 @@ int main()
   testSkinAndBattery(0);
   testSkinAndBattery(1);
   testBus();
+  testMaxStats();
   testMaxOptions();
   testReadback();
   std::printf("governor_delivery_host: %u of %u checks passed\n", checks - failures, checks);
