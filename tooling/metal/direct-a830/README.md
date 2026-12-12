@@ -80,6 +80,18 @@ address operations, immutable length reads, descriptors and these proven
 loads move. Large groups of lifted reads discourage loop unrolling to
 limit register pressure.
 
+`air_packed.h` shares byte indices that differ only in the order of
+two modular additions. It also factors a table-based displacement out of
+a row and column calculation. Bounds and result masks stay in place.
+A lone guarded word can issue before the entry branch when its parameter
+and fallback both refer to complete words in immutable cached views.
+The conversion pass uses the finite range of NIR
+`fmin(fmax(x, +0), limit)` with a finite nonnegative limit below 2^32.
+It removes a redundant wider clamp and NaN test on that bounded result.
+Both original range endpoints and the float-to-uint conversion remain.
+For packed addresses, subtracting a masked subset of the low word's set
+bits clears exactly those bits without borrowing from the high word.
+
 In loop-free arithmetic branches with repeated first-word parameters,
 global value numbering can share calculations across branches. Storage
 reads stay pinned during this pass, with their original access flags
@@ -122,6 +134,29 @@ In a lockstep loop, individual lanes can stop before the group exits.
 The continuation predicate must test the value committed on that
 backedge. Inactive lanes and the workgroup vote retain their original
 semantics.
+
+A header vote with an empty initial mask and an immediate zero exit
+cannot reach its latch. Folding the result retains the clear and joins.
+On linear ballot tiles, the compiler also tracks a partition into live
+and completed lanes. When the live set can only shrink, its complement
+accumulates exactly the retiring lanes and the only exit requires an
+empty live set, the final completed mask equals the starting mask.
+
+`tile_induction.h` narrows a zero-extended counter only if each update
+checks the counter itself and the largest successful increment still
+fits in 32 bits. It also recognizes fixed-trip child loops whose parent
+has just voted to continue with the child's starting mask. The child
+therefore has at least one active lane. All active lanes count to the
+same limit, so a uniform counter determines the workgroup OR. Publishing
+that bit directly requires a prior shared workgroup join along all entry
+and latch paths with no intervening shared effects. A join after the
+publication remains. A potentially empty group keeps its vote.
+
+After forwarding record addresses, adjacent payload and flag reads can
+share a vector load. A fixed subset of cleared lane bits can contribute
+a constant LDL displacement. The pass checks every original lane address,
+the full vector extent and the signed 13-bit immediate range. It never
+changes a shared store's displacement.
 
 `private_slots.h` handles flat private arrays that contain byte offsets
 into the same array. It forwards a dominating constant only after checking
