@@ -492,9 +492,9 @@ inline bool format(const vtwire::ImageDescription &d, FormatReport *report = nul
                    bool wide = false, bool wideAvc = false, bool hevcL61 = false) {
   return config?formatParsed(d,report,*config,wide,wideAvc,hevcL61):formatUnstored(d,report,wide,wideAvc,hevcL61);
 }
-// Shared by dsta/dcan and by the real CoreMedia serializer host test.
-inline bool formatRequest(const uint8_t *m, uint32_t n, FormatReport &r, codec::Config *config = nullptr, bool wide = false,
-                          bool wideAvc = false, bool hevcL61 = false) {
+// A stub only needs the image description. Keep its path and the
+// session-backed parser independent of the optional stack-based helper.
+inline bool formatDescription(const uint8_t *m, uint32_t n, FormatReport &r, vtwire::ImageDescription &d) {
   using namespace vtwire;
   r = FormatReport{};
   r.decision = "message-layout";
@@ -506,13 +506,17 @@ inline bool formatRequest(const uint8_t *m, uint32_t n, FormatReport &r, codec::
   if (p.size >= 4) r.declared = be32(p.value);
   r.decision = "fds-type";
   if (p.type != cc("=fds")) return false;
-  ImageDescription d;
   r.decision = "image-description";
   if (!imageDescription(p.value, p.size, d)) return false;
   r.codec = d.codec; r.width = d.width; r.height = d.height; r.extensionBytes = d.extensionsSize;
   r.decision = "declared-size";
-  if (r.declared != p.size) return false;
-  return format(d, &r, config, wide, wideAvc, hevcL61);
+  return r.declared == p.size;
+}
+// Shared by dsta/dcan and by the real CoreMedia serializer host test.
+inline bool formatRequest(const uint8_t *m, uint32_t n, FormatReport &r, codec::Config *config = nullptr, bool wide = false,
+                          bool wideAvc = false, bool hevcL61 = false) {
+  vtwire::ImageDescription d;
+  return formatDescription(m,n,r,d) && format(d, &r, config, wide, wideAvc, hevcL61);
 }
 inline bool extent(uint64_t offset, uint64_t stride, uint64_t rows, uint64_t width, uint64_t size) {
   return enc::planeFits(offset, stride, rows, width, size);
