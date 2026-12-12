@@ -6,6 +6,7 @@ from pathlib import Path
 import runpy
 import sys
 import tarfile
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 PACK = runpy.run_path(str(ROOT / 'package/PianoSensors/tools/make-sensor-pack.py'))
@@ -46,7 +47,14 @@ def main():
     for name in RUNTIME:
         if DIRECTORY + name not in files:
             print(f'PianoAudio: missing {name}, stock Endfire init may fail', file=sys.stderr)
-    args.output.write_bytes(PACK['pack'](files))
+    # Publish only a complete, owner-readable copy of these private binaries.
+    with tempfile.NamedTemporaryFile(dir=args.output.parent, delete=False) as tmp:
+        try:
+            tmp.write(PACK['pack'](files))
+            tmp.flush()
+            Path(tmp.name).replace(args.output)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
     print('PianoAudio: audiopd files', ', '.join(sorted(files)), file=sys.stderr)
 
 

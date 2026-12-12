@@ -141,6 +141,7 @@ else
 fi
 python3 "$D/tooling/persist/firmware.py" stage --kext PianoAudio --header "$O/gen/PianoAudioFirmwarePins.h" \
   --source "$O/gen/PianoAudioFirmware.c" "${PRESET:-$O/preset/fs19xx.fsm}=4348:$PRESET_SHA" ${SPK[@]+"${SPK[@]}"}
+if [ -f "$O/spk/fluence-pd.bin" ]; then chmod 600 "$D/out/firmware/PianoAudio/fluence-pd.bin"; fi
 rm -rf "$O/preset" "$O/spk"
 # The known-set tables (firmware/known-sets/README.md): hashes and sizes only, no blob; level 5 consults the set selected
 # with piano-fwset when the preset pin misses (AudioAmps.c). Generated into $O/gen beside the pins' header, from firmware/known-sets

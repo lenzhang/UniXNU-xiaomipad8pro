@@ -139,6 +139,8 @@ def audio_pack(scratch):
     adjacent = scratch / 'adjacent.bin'
     subprocess.run([sys.executable, tool, archive, packed], check=True)
     subprocess.run([sys.executable, tool, scratch / module, adjacent], check=True)
+    if any(path.stat().st_mode & 0o077 for path in (packed, adjacent)):
+        sys.exit('FAIL: audio pack must stay private')
     if packed.read_bytes() != adjacent.read_bytes() or b'unrelated.so' in packed.read_bytes():
         sys.exit('FAIL: inconsistent audio pack')
     print('PASS audio pack from stock-shaped archive and adjacent synthetic files')
