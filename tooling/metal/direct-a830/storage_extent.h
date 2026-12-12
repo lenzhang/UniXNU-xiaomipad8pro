@@ -276,7 +276,18 @@ storage_offset(struct piano_direct_intervals *p, nir_scalar s, const uint16_t lo
    case nir_op_umin: code = PIANO_MIN; break;
    case nir_op_iand: code = PIANO_MASK; break;
    case nir_op_ior: code = PIANO_OR; break;
-   case nir_op_iadd: code = PIANO_ADD; break;
+   case nir_op_iadd: {
+      /* Uniform extent minus tile origin. Only accept the subtraction
+       * when every point in the input intervals is non-wrapping. */
+      nir_scalar y = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_alu(y) && nir_scalar_alu_op(y) == nir_op_ineg) {
+         uint8_t left = storage_offset(p, nir_scalar_chase_alu_src(s, 0), local, budget, guard);
+         uint8_t right = storage_offset(p, nir_scalar_chase_alu_src(y, 0), local, budget, guard);
+         return interval_term(p, PIANO_SUB, left, right, 0, 0);
+      }
+      code = PIANO_ADD;
+      break;
+   }
    case nir_op_imul: code = PIANO_MUL; break;
    case nir_op_ishl: code = PIANO_SHL; break;
    case nir_op_ushr: code = PIANO_SHR; break;
@@ -304,7 +315,7 @@ storage_offset(struct piano_direct_intervals *p, nir_scalar s, const uint16_t lo
 static void
 storage_guarded_access(struct piano_direct_intervals *p, unsigned slot, nir_scalar offset,
                unsigned shift, unsigned width, const uint16_t local[3],
-               bool aligned_root, unsigned displacement, nir_block *block)
+               bool aligned_root, unsigned displacement, unsigned checked_span, nir_block *block)
 {
    uint8_t *root = &p->root[slot];
    if (*root == UINT8_MAX)
@@ -319,8 +330,11 @@ storage_guarded_access(struct piano_direct_intervals *p, unsigned slot, nir_scal
    uint8_t ref = storage_offset(p, offset, local, &budget, guard);
    if (shift >= 32 || displacement > UINT8_MAX)
       ref = UINT8_MAX;
-   ref = interval_term(p, PIANO_ACCESS, ref, 0, shift | (aligned_root ? 128 : 0),
-                       width | (displacement << 16));
+   if (checked_span)
+      ref = interval_term(p, PIANO_CHECKED_WORD, ref, 0, slot, checked_span | (displacement << 16));
+   else
+      ref = interval_term(p, PIANO_ACCESS, ref, 0, shift | (aligned_root ? 128 : 0),
+                          width | (displacement << 16));
    if (*root && *root != ref)
       ref = interval_term(p, PIANO_UNION, *root, ref, 0, 0);
    if (ref == UINT8_MAX)
@@ -348,13 +362,37 @@ extent_root_field(nir_def *def, uint32_t *byte)
           tile_literal(load->src[1].ssa, byte);
 }
 
+/* Prove length >= width && length - width >= off using the length of
+ * this exact static root. The pointer matcher separately proves that
+ * the false arm selects the sink and the actual dword is inside width. */
+static unsigned
+extent_checked_span(nir_def *select, nir_def *off, uint32_t base, unsigned displacement)
+{
+   nir_def *guard = tile_operand(select, nir_op_bcsel, 0);
+   nir_def *enough = tile_operand(guard, nir_op_iand, 0);
+   nir_def *fits = tile_operand(guard, nir_op_iand, 1);
+   nir_def *length = tile_operand(enough, nir_op_uge, 0);
+   nir_def *width = tile_operand(enough, nir_op_uge, 1);
+   nir_def *last = tile_operand(fits, nir_op_uge, 0);
+   nir_def *neg = tile_operand(last, nir_op_iadd, 1);
+   uint32_t byte;
+   if (!extent_root_field(length, &byte) || byte != base + 16 ||
+       tile_operand(fits, nir_op_uge, 1) != off || tile_operand(last, nir_op_iadd, 0) != length ||
+       !width || !nir_def_is_const(width) || !neg || !nir_def_is_const(neg))
+      return 0;
+   uint64_t n = nir_scalar_as_uint(nir_get_scalar(width, 0));
+   if (n > UINT16_MAX || n < displacement + 4 || nir_scalar_as_uint(nir_get_scalar(neg, 0)) != 0 - n)
+      return 0;
+   return n;
+}
+
 /* Checked scalar AIR accesses, including successive words of a vector:
  * (ok ? root.base + (off & ~3) : sink) + 4 * (((ok ? off & 3 : 0) >> 2) + k).
  * The shifted remainder is always zero. Match the exact kind field,
  * which pack_roots sets to zero for ordinary (non-RT) slots. */
 static bool
 extent_root_access(nir_intrinsic_instr *intr, bool store, bool with_offset,
-                   unsigned *slot, nir_scalar *offset, unsigned *displacement)
+                   unsigned *slot, nir_scalar *offset, unsigned *displacement, unsigned *checked_span)
 {
    nir_def *value = store ? intr->src[0].ssa : &intr->def;
    if (value->bit_size != 32 || value->num_components != 1 ||
@@ -394,6 +432,7 @@ extent_root_access(nir_intrinsic_instr *intr, bool store, bool with_offset,
       return false;
    *slot = base / PIANO_ROOT_ENTRY_BYTES - PIANO_ROOT_FIRST_SLOT;
    *displacement = word_index * 4;
+   *checked_span = store ? extent_checked_span(select, off, base, *displacement) : 0;
    nir_def *wide = tile_operand(off, nir_op_iadd, 1);
    if (*slot >= PIANO_DIRECT_BINDINGS || !wide || !nir_def_is_alu(wide) ||
        nir_def_as_alu(wide)->op != nir_op_u2u64)
@@ -417,20 +456,21 @@ bounded_root_accesses(nir_shader *nir, struct piano_direct_intervals *p, uint32_
          case nir_intrinsic_store_global:
          case nir_intrinsic_load_global_offset:
          case nir_intrinsic_store_global_offset: {
-            unsigned slot, displacement;
+            unsigned slot, displacement, checked_span;
             nir_scalar offset;
             bool store = intr->intrinsic == nir_intrinsic_store_global_offset ||
                          intr->intrinsic == nir_intrinsic_store_global;
             bool with_offset = intr->intrinsic == nir_intrinsic_store_global_offset ||
                                intr->intrinsic == nir_intrinsic_load_global_offset;
-            if (!extent_root_access(intr, store, with_offset, &slot, &offset, &displacement) ||
+            if (!extent_root_access(intr, store, with_offset, &slot, &offset, &displacement, &checked_span) ||
                 (store && !(writes & (1u << slot)))) {
                /* Do not keep a partial proof when another pointer might
                 * refer to this or any other slot, including SSBO aliases. */
                *opaque = UINT32_MAX;
                return 0;
             }
-            storage_guarded_access(p, slot, offset, 0, 4, nir->info.workgroup_size, true, displacement, block);
+            storage_guarded_access(p, slot, offset, 0, 4, nir->info.workgroup_size, true,
+                                   displacement, checked_span, block);
             seen |= 1u << slot;
             break;
          }
@@ -530,7 +570,7 @@ storage_intervals(nir_shader *shader, struct piano_direct_intervals *p, uint32_t
             prefix = MAX2(prefix, end);
          else
             storage_guarded_access(p, slot, nir_get_scalar(index, 0), shift, width,
-                                   nir->info.workgroup_size, false, 0, intr->instr.block);
+                                   nir->info.workgroup_size, false, 0, 0, intr->instr.block);
       }
       if (prefix && p->root[slot] != UINT8_MAX) {
          uint8_t zero = interval_term(p, PIANO_CONSTANT, 0, 0, 0, 0);

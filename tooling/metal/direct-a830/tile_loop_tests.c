@@ -1872,6 +1872,28 @@ test_field(nir_builder *b, unsigned byte, unsigned table)
 }
 
 static void
+check_writer_span(void)
+{
+   nir_builder b = fixture();
+   nir_def *len = test_field(&b, 112, PIANO_DIRECT_AIR_ROOT_UBO);
+   nir_def *off = nir_u2u64(&b, nir_load_local_invocation_index(&b));
+   nir_def *enough = nir_uge(&b, len, nir_imm_int64(&b, 8));
+   nir_def *last = nir_iadd(&b, len, nir_imm_int64(&b, -8));
+   nir_def *fits = nir_uge(&b, last, off);
+   nir_def *guard = nir_iand(&b, enough, fits);
+   nir_def *select = nir_bcsel(&b, guard, off, len);
+   CHECK(extent_checked_span(select, off, 96, 0) == 8);
+   CHECK(extent_checked_span(select, off, 96, 4) == 8);
+   CHECK(!extent_checked_span(select, off, 96, 8));
+   CHECK(!extent_checked_span(select, off, 128, 0));
+   CHECK(!extent_checked_span(select, len, 96, 0));
+   CHECK(!extent_checked_span(nir_bcsel(&b, fits, off, len), off, 96, 0));
+   nir_def *wrong = nir_uge(&b, len, nir_imm_int64(&b, 4));
+   CHECK(!extent_checked_span(nir_bcsel(&b, nir_iand(&b, wrong, fits), off, len), off, 96, 0));
+   ralloc_free(b.shader);
+}
+
+static void
 check_root(enum root_case kind)
 {
    nir_builder b = fixture();
@@ -1966,14 +1988,14 @@ check_offset_select(void)
    CHECK(!storage_prefix(masked, 32, 4));
    CHECK(!storage_prefix(nir_bcsel(&b, cond, k, x), 2, 8));
    struct piano_direct_intervals bounds = {0};
-   storage_guarded_access(&bounds, 0, nir_get_scalar(off, 0), 0, 16, b.shader->info.workgroup_size, false, 0, NULL);
+   storage_guarded_access(&bounds, 0, nir_get_scalar(off, 0), 0, 16, b.shader->info.workgroup_size, false, 0, 0, NULL);
    CHECK(bounds.root[0] == 4);
    CHECK(bounds.terms[0].op == PIANO_PUSH_WORD && bounds.terms[0].value == 3);
    CHECK(bounds.terms[1].op == PIANO_CONSTANT && bounds.terms[1].value == 0);
    CHECK(bounds.terms[2].op == PIANO_UNION && bounds.terms[2].a == 1 && bounds.terms[2].b == 2);
    CHECK(bounds.terms[3].op == PIANO_ACCESS && bounds.terms[3].value == 16);
    nir_def *bad = nir_bcsel(&b, cond, off, nir_imm_int(&b, -4));
-   storage_guarded_access(&bounds, 0, nir_get_scalar(bad, 0), 0, 16, b.shader->info.workgroup_size, false, 0, NULL);
+   storage_guarded_access(&bounds, 0, nir_get_scalar(bad, 0), 0, 16, b.shader->info.workgroup_size, false, 0, 0, NULL);
    CHECK(bounds.root[0] == UINT8_MAX);
    ralloc_free(b.shader);
 }
@@ -2066,6 +2088,7 @@ int main(void)
    check_middle_word(2, true, false);
    check_middle_word(1, false, false);
    check_middle_word(1, true, true);
+   check_writer_span();
    check_coordinates();
    check_offset_select();
    for (enum export_case kind = MATCH_EXPORTS; kind <= EXPORT_CARRY; ++kind)

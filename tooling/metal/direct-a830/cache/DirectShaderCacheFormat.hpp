@@ -184,7 +184,7 @@ inline bool metadata_is_valid(const FileHeader& header)
             return false;
     for (unsigned i = 0; i < header.term_count; ++i) {
         const auto& t = header.terms[i];
-        if (t.op > PIANO_ACCESS || t.a > i || t.b > i)
+        if (t.op > PIANO_CHECKED_WORD || t.a > i || t.b > i)
             return false;
     }
     if (header.partition_axis > 3)

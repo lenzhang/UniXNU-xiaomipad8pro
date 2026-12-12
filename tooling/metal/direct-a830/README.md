@@ -478,7 +478,11 @@ bound as well. Masked-off vector channels give no constraint. A live
 tile recurrence must start in range and preserve its bound on every
 backedge. Strides and offsets from inline vectors require the entire
 load to fit. Repeated guarded constant reads that include byte zero
-share one prefix in the graph.
+share one prefix in the graph. For a root store guarded by both a
+minimum length and the matching last legal offset, the evaluator
+intersects the tile endpoint with that last offset before rounding down
+and adding the component displacement. A failed check targets the sink.
+A uniform difference is usable only if its entire range avoids underflow.
 
 Every arithmetic step must stay in the nonnegative signed 32-bit range.
 Unknown inputs, exhausted analysis budgets, unproven pointer arithmetic,

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
-#include "compiler.h"
+#include "pm4.hpp"
 
 #include <algorithm>
 #include <array>
@@ -34,7 +34,7 @@ class StorageIntervals {
 
     static StorageBounds evaluate(const piano_interval_term& t, StorageBounds x, StorageBounds y,
                                   const uint32_t* groups, std::span<const uint32_t> push,
-                                  const InlineViews& bytes)
+                                  const InlineViews& bytes, std::span<const GpuRange> roots)
     {
         const uint64_t v = t.value;
         switch (t.op) {
@@ -75,6 +75,24 @@ class StorageIntervals {
             std::memcpy(&word, src.data() + offset + 4 * channel, sizeof(word));
             return StorageBounds::checked(word, word);
         }
+        case PIANO_CHECKED_WORD: {
+            // Checked AIR root stores redirect a failed span to the
+            // private sink. Intersect the tile expression with the last
+            // possible aligned address on the successful path.
+            const uint64_t span = v & 65535, delta = v >> 16;
+            if (!x.known() || delta + 4 > span || (delta & 3))
+                return {};
+            uint64_t last = x.hi;
+            if (t.aux < roots.size()) {
+                const uint64_t length = roots[t.aux].bytes;
+                // No surviving address means there is no store to this
+                // root. Keep the old conservative term for unions.
+                if (length >= span && x.lo <= length - span)
+                    last = std::min(last, length - span);
+            }
+            return StorageBounds::checked((uint64_t(x.lo) & ~uint64_t(3)) + delta,
+                                          (last & ~uint64_t(3)) + delta + 4);
+        }
         case PIANO_ACCESS: {
             const unsigned shift = t.aux & 127;
             if (!x.known() || shift >= 32)
@@ -92,6 +110,10 @@ class StorageIntervals {
         switch (t.op) {
         case PIANO_ADD:
             return StorageBounds::checked(uint64_t(x.lo) + y.lo, uint64_t(x.hi) + y.hi);
+        case PIANO_SUB:
+            if (x.lo < y.hi)
+                return {};
+            return {x.lo - y.hi, x.hi - y.lo};
         case PIANO_MUL:
             return StorageBounds::checked(uint64_t(x.lo) * y.lo, uint64_t(x.hi) * y.hi);
         case PIANO_SHL:
@@ -121,7 +143,8 @@ class StorageIntervals {
 
 public:
     StorageIntervals(const piano_direct_intervals& graph, const uint32_t* groups,
-                     std::span<const uint32_t> push, const InlineViews& bytes)
+                     std::span<const uint32_t> push, const InlineViews& bytes,
+                     std::span<const GpuRange> roots = {})
         : graph_(graph)
     {
         if (!groups || !groups[0] || !groups[1] || !groups[2] || graph.count > PIANO_INTERVAL_TERMS)
@@ -129,7 +152,7 @@ public:
         for (unsigned i = 0; i < graph.count; ++i) {
             const auto& t = graph.terms[i];
             if (t.a <= i && t.b <= i)
-                values_[i + 1] = evaluate(t, values_[t.a], values_[t.b], groups, push, bytes);
+                values_[i + 1] = evaluate(t, values_[t.a], values_[t.b], groups, push, bytes, roots);
         }
     }
 
