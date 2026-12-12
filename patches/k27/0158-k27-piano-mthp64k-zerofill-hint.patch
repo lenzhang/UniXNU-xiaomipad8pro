@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sun, 13 Dec 2026 01:40:00 +0800
+Subject: [PATCH] k27 0158: batch private anonymous faults on Native4K
+
+Opt in to aligned 16-page zero fill. Keep ordinary page ownership and
+accounting, and split contiguous translations before leaf mutations.
+
+SPDX-License-Identifier: APSL-2.0
+
+---
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 0a4a4c2..58de53d 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -290,6 +290,39 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_cpuidle_wake_stats,
+
+ #if defined(ARM64_BOARD_CONFIG_BCM2837)
+ #include <vm/piano_vmfault_census.h>
++#include <vm/piano_mthp.h>
++
++static int
++sysctl_piano_mthp64k SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	int value, changed;
++	int error = sysctl_io_number(req, piano_mthp_mode(), sizeof(value), &value, &changed);
++	if (error || !changed) {
++		return error;
++	}
++	if (!piano_mthp_valid(value)) {
++		return EINVAL;
++	}
++	/* In-flight faults finish with their snapshot. Splits never consult this. */
++	os_atomic_store(&piano_mthp64k, value, relaxed);
++	return 0;
++}
++
++SYSCTL_PROC(_vm, OID_AUTO, piano_mthp64k, CTLTYPE_INT | CTLFLAG_RW,
++    0, 0, sysctl_piano_mthp64k, "I", "Anonymous fault-around (0 off, 1 batch, 3 batch and hint)");
++
++static int
++sysctl_piano_mthp64k_stats SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	char buf[32 + 40 * MTHP_COUNT];
++	size_t used = piano_mthp_format(buf, sizeof(buf));
++	return SYSCTL_OUT(req, buf, used + 1);
++}
++
++SYSCTL_PROC(_vm, OID_AUTO, piano_mthp64k_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_mthp64k_stats, "A", "Cumulative 64 KiB fault-around events");
+
+ static int
+ sysctl_piano_vmfault_census SYSCTL_HANDLER_ARGS
+diff --git a/osfmk/vm/piano_mthp.h b/osfmk/vm/piano_mthp.h
+new file mode 100644
+index 0000000..a5ade04
+--- /dev/null
++++ b/osfmk/vm/piano_mthp.h
+@@ -0,0 +1,32 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++#ifndef _VM_PIANO_MTHP_H_
++#define _VM_PIANO_MTHP_H_
++
++#define PIANO_MTHP_EVENTS(X) \
++	X(attempt) X(reject) X(resident) X(pressure) X(busy) X(miss) \
++	X(rollback) X(batch) X(hinted) X(split) X(retry) X(recycled)
++#define MTHP_ENUM(name) MTHP_##name,
++enum piano_mthp_event {
++	PIANO_MTHP_EVENTS(MTHP_ENUM)
++	MTHP_COUNT
++};
++#undef MTHP_ENUM
++
++extern int piano_mthp64k;
++extern void piano_mthp_count(enum piano_mthp_event);
++extern size_t piano_mthp_format(char *, size_t);
++
++static inline bool
++piano_mthp_valid(int mode)
++{
++	return mode == 0 || mode == 1 || mode == 3;
++}
++
++static inline int
++piano_mthp_mode(void)
++{
++	int mode = os_atomic_load(&piano_mthp64k, relaxed);
++	return piano_mthp_valid(mode) ? mode : 0;
++}
++
++#endif
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 7928ee7..136d512 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -143,6 +143,38 @@ static_assert(!XNU_VM_HAS_LOPAGE,
+ #endif /* defined(__arm64__) */
+
+ #include <vm/piano_vmfault_census.h>
++#include <vm/piano_mthp.h>
++
++TUNABLE_WRITEABLE(int, piano_mthp64k, "piano-vm-mthp64k", 0);
++
++static struct {
++	uint64_t events[MTHP_COUNT];
++} __attribute__((aligned(128))) mthp_rows[MAX_CPUS];
++
++void
++piano_mthp_count(enum piano_mthp_event event)
++{
++	disable_preemption();
++	os_atomic_inc(&mthp_rows[cpu_number()].events[event], relaxed);
++	enable_preemption();
++}
++
++size_t
++piano_mthp_format(char *buf, size_t size)
++{
++#define MTHP_LABEL(name) #name,
++	static const char * const labels[] = { PIANO_MTHP_EVENTS(MTHP_LABEL) };
++#undef MTHP_LABEL
++	size_t n = scnprintf(buf, size, "mode=%d", piano_mthp_mode());
++	for (unsigned e = 0; e < MTHP_COUNT; e++) {
++		uint64_t total = 0;
++		for (unsigned cpu = 0; cpu < MAX_CPUS; cpu++) {
++			total += os_atomic_load(&mthp_rows[cpu].events[e], relaxed);
++		}
++		n += scnprintf(buf + n, size - n, " %s=%llu", labels[e], total);
++	}
++	return n;
++}
+
+ TUNABLE_WRITEABLE(int, piano_vmfault_census_enabled, "piano-vmfault-census", 0);
+
