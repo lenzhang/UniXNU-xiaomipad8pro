@@ -1171,6 +1171,13 @@ static void audio_pd(void)
     CHECK(std_fopen(PIANO_FLUENCE_PATH, "wb", &fd) == SSR_EUNSUPPORTED);
     CHECK(std_fopen("/vendor/etc/sensors/sns_reg_config", "r", &fd) == SSR_EFAILED);
     finish(thread);
+    start(0);
+    CHECK(!ssr_core_audio(&core, 12, AUDIO_HEAP, HEAP_BYTES));
+    prepare_error = -6;
+    ssr_core_channel(&core, 1);
+    CHECK(ssr_core_step(&core) && !ssr_core_step(&core));
+    CHECK(core.status.stage == -SsrStSmmu && core.status.error == -6 && !dsp.messages);
+    prepare_error = 0;
     for (int lost = 0; lost < 2; ++lost) {
         start(0);
         CHECK(!ssr_core_audio(&core, 12, AUDIO_HEAP, HEAP_BYTES));

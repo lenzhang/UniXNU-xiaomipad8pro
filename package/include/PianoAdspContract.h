@@ -43,6 +43,9 @@ PianoAdspChannel *piano_adsp_channel(const char *name, uint32_t intent_size, uin
                                      const PianoAdspClient *client, void *context);
 /* Queues one message (at most PIANO_ADSP_MAX_MESSAGE bytes): 0 queued, -1 queue full or too big, -2 bad arguments. */
 int piano_adsp_send(PianoAdspChannel *channel, const void *data, uint32_t length);
+/* Static audio PD only, on its worker after channel bring-up. One fixed
+ * reserved range. A failure forbids offering the heap to FastRPC. */
+int piano_adsp_assign_audio_heap(void);
 
 /* ---- QRTR client ports on PianoPower's IPC router (the IPCRTR channel) ----
  * A port follows one remote service: server() reports it appearing (up 1) and going (up 0) as the DSP's name service announces it

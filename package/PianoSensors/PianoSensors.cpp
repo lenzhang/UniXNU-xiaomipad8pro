@@ -736,16 +736,18 @@ int audioSend(void *ctx, const uint8_t *message, uint32_t length)
   return result;
 }
 
+int audioPrepare(void *) {return piano_adsp_assign_audio_heap();}
+
 bool audioListen(PianoAudioPd *pd)
 {
-  constexpr uint64_t pa = PIANO_AUDIO_PD_HEAP, bytes = PIANO_AUDIO_PD_HEAP_BYTES + PIANO_AUDIO_PD_RPC_BYTES;
+  constexpr uint64_t pa = PIANO_AUDIO_PD_RPC, bytes = PIANO_AUDIO_PD_RPC_BYTES;
   const char *why = nullptr;
   if (!pianoram::firmwareReserved(pa, bytes, pianoram::managedPageNumber, nullptr, &why)) {
     note("audio-pd: reservation unavailable (%s)", why);
     return false;
   }
-  // Keep both the memory and the mappings for the boot, including on a lost
-  // create reply. No page of either region may subsequently be repurposed.
+  // Only the RPC arena stays mapped here. PianoPower checks, clears and
+  // unmaps the disjoint remote heap before assigning it to the DSP.
   static IOMemoryMap *mapping;
   IODeviceMemory *memory = IODeviceMemory::withRange(pa, bytes);
   mapping = memory ? memory->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
@@ -756,15 +758,15 @@ bool audioListen(PianoAudioPd *pd)
   dsb();
   auto *core = static_cast<SsrCore *>(IOMallocZeroData(sizeof(SsrCore)));
   if (!core) return false;
-  static SsrOps ops = {nullptr, opNow, audioSend, audioWait, audioTrace, opPublish, nullptr, nullptr, audioRead, nullptr,
+  static SsrOps ops = {nullptr, opNow, audioSend, audioWait, audioTrace, opPublish, audioPrepare, nullptr, audioRead, nullptr,
                        opAdmit, opTellable};
   ops.context = pd;
-  const SsrConfig cfg = {base + PIANO_AUDIO_PD_HEAP_BYTES, PIANO_AUDIO_PD_RPC, PIANO_AUDIO_PD_RPC_BYTES,
+  const SsrConfig cfg = {base, pa, bytes,
                          static_cast<uint8_t *>(IOMallocData(SSR_BOUNCE)), 2, gArgs.bank, gArgs.log,
                          gArgs.rpcFrame ? gArgs.rpcFrame : SSR_FRAME_PAG, gArgs.rpcLadder ? 0u : 1u,
                          gArgs.rpcDeadline * 1000u, static_cast<uint8_t *>(IOMallocData(SSR_SHADOW_BYTES))};
   ssr_core_init(core, &ops, &cfg);
-  if (ssr_core_audio(core, pd->bytes, pa, PIANO_AUDIO_PD_HEAP_BYTES)) return false;
+  if (ssr_core_audio(core, pd->bytes, PIANO_AUDIO_PD_HEAP, PIANO_AUDIO_PD_HEAP_BYTES)) return false;
   ssr_core_channel(core, 1);
   __atomic_store_n(&gAudioCore, core, __ATOMIC_RELEASE);
   for (;;) {

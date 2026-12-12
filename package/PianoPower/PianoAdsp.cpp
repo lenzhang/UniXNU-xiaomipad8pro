@@ -51,6 +51,8 @@
 #include <PianoObserveSysctl.h>
 #include <PianoIrq.h>
 #include "AdspIcc.h"
+#include <PianoRam.h>
+#include "AdspAudioHeap.h"
 #include "AdspIpcc.h"
 #include <PianoAossMailbox.h>
 
@@ -1607,6 +1609,48 @@ extern "C" int piano_adsp_send_keep(PianoAdspChannel *c, const void *data, uint3
     IOLockUnlock(lock);
     wake(kEvSend);
     return 0;
+}
+
+// One fixed, reserved remote heap for the static audio PD. The FastRPC
+// owner calls from its own thread after the ADSP is up. Never reclaim or
+// retry after an ambiguous result, even if the subsequent attach fails.
+extern "C" int piano_adsp_assign_audio_heap(void) {
+    static unsigned attempted;
+    if (!gScmLock || !gScm.ops || __atomic_exchange_n(&attempted, 1u, __ATOMIC_ACQ_REL)) return -1;
+    const char *why = nullptr;
+    if (!pianoram::firmwareReserved(PIANO_AUDIO_PD_HEAP, PIANO_AUDIO_PD_HEAP_BYTES,
+                                    pianoram::managedPageNumber, nullptr, &why)) {
+        say("audio-pd: heap unavailable (%s)", why ? why : "unknown");
+        return -2;
+    }
+    Window heap = {};
+    if (!mapWindow(heap, PIANO_AUDIO_PD_HEAP, PIANO_AUDIO_PD_HEAP_BYTES, kIOMapWriteCombineCache)) {
+        unmap(heap);
+        return -3;
+    }
+    zeroOut(heap.va, PIANO_AUDIO_PD_HEAP_BYTES);
+    __asm__ volatile("dsb sy" ::: "memory");
+    unmap(heap);
+
+    // Retain this one argument page for the boot. Secure world may still
+    // use it after an interrupted or unanswered request.
+    static IOBufferMemoryDescriptor *args;
+    args = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, IOOptionBits(kIODirectionInOut) | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone | kIOMapWriteCombineCache,
+        sizeof(AdspAudioAssignment), 0xfffffffffffff000ull);
+    if (!args || args->prepare() != kIOReturnSuccess) return -4;
+    IOByteCount contiguous = 0;
+    const uint64_t phys = args->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
+    auto *a = static_cast<AdspAudioAssignment *>(args->getBytesNoCopy());
+    if (!a || !phys || (phys & 0xfff) || contiguous < sizeof *a) return -5;
+    uint64_t regs[4];
+    adsp_audio_assignment(a, phys, regs);
+    cleanToPoc(a, sizeof *a);
+    Sm8750SmcResult result = {};
+    const auto status = Sm8750ScmCallIndirect(&gScm, ADSP_AUDIO_ASSIGN_FID, ADSP_AUDIO_ASSIGN_ARGS, regs, &result);
+    say("audio-pd: remote heap assignment status %d x0 %lld x1 %llu", (int)status, (long long)result.x0,
+        (unsigned long long)result.x1);
+    return status == Sm8750ScmOk ? 0 : -6;
 }
 
 extern "C" int piano_adsp_send(PianoAdspChannel *c, const void *data, uint32_t length) {

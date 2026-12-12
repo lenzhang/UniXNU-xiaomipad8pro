@@ -7,6 +7,7 @@
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
 #include "Sm8750Scm.h"
+#include "AdspAudioHeap.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -228,6 +229,38 @@ static void test_scm(void)
           calls == 2 && r.calls == 2 && r.interrupted == 1);
 }
 
+static uint64_t heap_now(void *ctx) {(void)ctx; return 0;}
+static void heap_wait(void *ctx, uint32_t us) {(void)ctx; (void)us; CHECK(0);}
+static int heap_smc(void *ctx, uint64_t regs[8])
+{
+    CHECK(regs[0] == 0x42000c16u && regs[1] == 0x1117u);
+    CHECK(regs[2] == 0x12340040 && regs[3] == 16 && regs[4] == 0x12340000 && regs[5] == 0x123400c0);
+    regs[0] = 0;
+    regs[1] = *(unsigned *)ctx;
+    return 0;
+}
+static void test_audio_heap(void)
+{
+    AdspAudioAssignment a;
+    memset(&a, 0xff, sizeof a);
+    uint64_t regs[4];
+    adsp_audio_assignment(&a, 0x12340000, regs);
+    CHECK(a.source == 3 && !(a.base & 0x3fffff) && a.base > PIANO_DSP_MEMORY_AUDIO);
+    CHECK(a.bytes == 0x400000 && a.base + a.bytes == PIANO_AUDIO_PD_RPC);
+    CHECK(PIANO_AUDIO_PD_RPC + PIANO_AUDIO_PD_RPC_BYTES <= PIANO_DSP_MEMORY_AUDIO + PIANO_DSP_MEMORY_AUDIO_BYTES);
+    CHECK(a.dest[0].vmid == 0x16 && a.dest[1].vmid == 0x25);
+    for (unsigned i = 0; i < 2; ++i)
+        CHECK(a.dest[i].permissions == 7 && !a.dest[i].context && !a.dest[i].context_size);
+    CHECK(a.indirect[0] == 4 && a.indirect[1] == 0x12340080 && a.indirect[2] == 48 && !a.indirect[3]);
+    unsigned refused = 0;
+    const Sm8750ScmOps ops = {.cookie = &refused, .smc = heap_smc, .now_us = heap_now, .sleep_us = heap_wait};
+    Sm8750Scm scm;
+    Sm8750ScmInit(&scm, &ops);
+    CHECK(Sm8750ScmCallIndirect(&scm, ADSP_AUDIO_ASSIGN_FID, ADSP_AUDIO_ASSIGN_ARGS, regs, NULL) == Sm8750ScmOk);
+    refused = 1;
+    CHECK(Sm8750ScmCallIndirect(&scm, ADSP_AUDIO_ASSIGN_FID, ADSP_AUDIO_ASSIGN_ARGS, regs, NULL) == Sm8750ScmResultError);
+}
+
 static void test_rpmh(void)
 {
     const QcomRscLayout layout = qcom_rsc_layout(3u << 16);
@@ -245,6 +278,7 @@ int main(void)
     test_mdt();
     test_smem();
     test_scm();
+    test_audio_heap();
     test_rpmh();
     test_mailboxes();
     if (!failures) puts("platform_host: FAT, MDT, SMEM, SMP2P, QMP, RPMh and SCM passed");
