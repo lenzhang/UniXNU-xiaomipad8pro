@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Summarize completed marker intervals from gb71-observe without running the benchmark."""
 import argparse
 import csv
