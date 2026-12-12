@@ -1519,18 +1519,19 @@ int sysctlGpuFenceEvent(struct sysctl_oid *oidp,void *,int,struct sysctl_req *re
             before,value?"the wakeup ends the wait, the 1 ms poll slice stays as the timeout step":"today's slices again");
   return 0;
 }
-// machdep.piano_gpu_ext_inflight (root): 0/1 one in-flight job per external range (today's admission control), 2 two (the newest
-// shared slot; a third submission waits its oldest fence as before). Live: read per submit. One line per change.
+// machdep.piano_gpu_ext_inflight (root): 0/1 one in-flight job per external range (today's admission control), 2..6 that many
+// (the reserved slot and the newest N - 1 shared slots; the next submission waits its oldest fence as before; the seven oldest
+// shared slots stay WindowServer's). Above 6: EINVAL, unchanged. Live: read per submit. One line per change.
 int sysctlGpuExtInflight(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req)
 {
   int value=int(__atomic_load_n(&adreno830_ext_inflight,__ATOMIC_ACQUIRE));
   const int err=sysctl_handle_int(oidp,&value,0,req);
   if(err || !req->newptr)return err;
-  if(value<0 || value>2)return EINVAL;
+  if(const int refused=pianogpu::extInflightWriteError(value,Adreno830ExtInflightMax))return refused;
   const uint32_t before=__atomic_exchange_n(&adreno830_ext_inflight,uint32_t(value),__ATOMIC_ACQ_REL);
   if(before!=uint32_t(value))
     gpuLine("external in-flight %u (machdep.piano_gpu_ext_inflight; was %u): %s",value,before,
-            value>=2?"a second job in the newest shared slot":"one job per external range");
+            value>=2?"jobs past the reserved one in the newest shared slots":"one job per external range");
   return 0;
 }
 void registerGpuGap()
@@ -1544,7 +1545,7 @@ void registerGpuGap()
   inflightOid.oid_parent=&sysctl__machdep_children;inflightOid.oid_number=OID_AUTO;
   inflightOid.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
   inflightOid.oid_name="piano_gpu_ext_inflight";inflightOid.oid_handler=sysctlGpuExtInflight;inflightOid.oid_fmt="I";
-  inflightOid.oid_descr="gpu-gap B: in-flight jobs per external range (0/1 today's admission, 2 the newest shared slot)";
+  inflightOid.oid_descr="gpu-gap B: in-flight jobs per external range (0/1 today's admission, 2..6 the newest shared slots)";
   inflightOid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&inflightOid);
 }
 

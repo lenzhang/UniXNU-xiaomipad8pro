@@ -52,6 +52,12 @@ inline int dcvsInputFloorWriteError(int r) {
   return ENXIO; // -1, and any other non-zero word, fail closed
 }
 
+// machdep.piano_gpu_ext_inflight writes (ext-inflight-6, 2026-12-13): 0..max (Adreno830ExtInflightMax,
+// 6) in-flight jobs per external range; anything else is refused unchanged, never clamped.
+inline int extInflightWriteError(int value, uint32_t max) {
+  return value >= 0 && uint32_t(value) <= max ? 0 : EINVAL;
+}
+
 // snprintf returns the required size. A structured snapshot must fit in its entirety.
 inline size_t snapshotLength(int written, size_t capacity, bool withNul = false)
 {

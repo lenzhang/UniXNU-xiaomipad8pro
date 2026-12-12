@@ -15,10 +15,12 @@ enum : size_t {NativeAdrenoSubmitMaxBuffers=128};
  * UniXNU-piano (2026-11-22, private GPU-SLOTS.md): 64 ranges on macOS, one per connection slot of the publish shell (an installed session
  * refused every app after 24 GPU connections), so the masks are 64 bits (NativeAdrenoRangeMask) and the ring has 64 reserved + 12
  * shared jobs; the upstream build keeps 32 and 44.
- * gpu-gap B (20261130-ui-perf/ANALYSIS.md, machdep.piano_gpu_ext_inflight=2): the newest shared slot is also the external ranges'
- * second job slot (their reserved job active is the only way slotLocked looks there, so a range never holds two of the shared
- * slots): the render server's own slot and the eleven shared slots before it are as before, and the fences, the order and the
- * recovery's replay do not care which slot a job sits in. */
+ * gpu-gap B (20261130-ui-perf/ANALYSIS.md, machdep.piano_gpu_ext_inflight=N): the newest N - 1 shared slots (N at most
+ * NativeAdrenoSubmitMaxExtInflight, so the newest five) are also the external ranges' further job slots (their reserved job active
+ * is the only way slotLocked looks there, and a range holds at most N jobs in all: extSharedLocked). The render server takes the
+ * shared slots oldest first, the external ranges newest first; the seven oldest shared slots are never an external range's, so the
+ * render server keeps its own slot and seven shared ones whatever the external ranges hold (ext-inflight-6, 2026-12-13). The
+ * fences, the order and the recovery's replay do not care which slot a job sits in. */
 #ifdef ADRENO830_MACOS
 enum : uint32_t {NativeAdrenoSubmitRangeCount=64};   /* NativeAdrenoRangeMask (NativeAdrenoStatus.h) is 64 bits */
 #else
@@ -29,6 +31,10 @@ enum : uint32_t {
     NativeAdrenoSubmitJobs=NativeAdrenoSubmitRanges+12,
     NativeAdrenoSubmitRangeQueues=8,                       /* NativeAdrenoAbiMaxQueues: one client's queues */
     NativeAdrenoSubmitSharedJobs=NativeAdrenoSubmitJobs-NativeAdrenoSubmitRanges,
+    /* gpu-gap B: the most jobs an external range has in flight (machdep.piano_gpu_ext_inflight's largest value, Adreno830Status.h
+     * Adreno830ExtInflightMax): its reserved slot and the newest NativeAdrenoSubmitExtSharedJobs shared slots. */
+    NativeAdrenoSubmitMaxExtInflight=6,
+    NativeAdrenoSubmitExtSharedJobs=NativeAdrenoSubmitMaxExtInflight-1,
     NativeAdrenoSubmitRetryLimitUs=200000,                 /* the longest in-kernel wait for ring space (ARCHITECTURE 5.4) */
     NativeAdrenoSubmitHistory=64,                          /* fences whose client range is remembered (page-fault attribution) */
     /* UniXNU-piano (2026-11-22, test only): the hold packet in front of a held job (armHold): CP_WAIT_TIMESTAMP (header + 4) on the
@@ -170,8 +176,9 @@ class NativeAdrenoSubmit final {
     /* The unlocked bodies; every public method takes the Ring lock around one of them. */
     Job *findLocked(uint32_t fence);
     Job *slotLocked(uint32_t range);
-    /* gpu-gap B: the external range's second job slot (machdep.piano_gpu_ext_inflight=2), null with the one-job admission. */
-    Job *extSecondLocked(uint32_t range);
+    /* gpu-gap B: an external range's next job slot past its reserved one (machdep.piano_gpu_ext_inflight=2..6), null with the
+     * one-job admission or once the range has that many jobs in flight. */
+    Job *extSharedLocked(uint32_t range);
     bool rangeOutstandingLocked(uint32_t first,uint32_t count,uint32_t context=0) const;
     size_t outstandingLocked() const;
     IOReturn releaseLocked(Job &);

@@ -19,6 +19,13 @@ static_assert(NativeAdrenoSubmitJobWords>=SubmitMaxBuffers*(1+SubmitIbWords)+Nat
 static_assert(NativeAdrenoSubmitJobs==NativeAdrenoSubmitRanges+NativeAdrenoSubmitSharedJobs &&
               NativeAdrenoSubmitRanges<=sizeof(NativeAdrenoRangeMask)*8,
               "one reserved job slot per client range, the rest shared");
+/* gpu-gap B (ext-inflight-6): the external ranges reach only the newest five shared slots, so at least seven shared slots (and its
+ * reserved one) stay the render server's alone; the sysctl's bound is the submit object's. */
+static_assert(NativeAdrenoSubmitSharedJobs>=12 && NativeAdrenoSubmitExtSharedJobs+1==NativeAdrenoSubmitMaxExtInflight &&
+              NativeAdrenoSubmitSharedJobs-NativeAdrenoSubmitExtSharedJobs>=7,
+              "seven shared slots no external range can take");
+static_assert(uint32_t(Adreno830ExtInflightMax)==uint32_t(NativeAdrenoSubmitMaxExtInflight),
+              "machdep.piano_gpu_ext_inflight's largest value is the submit object's");
 
 namespace {
 /* Ring fences are 32-bit sequence numbers: a is at or after b. */
@@ -67,22 +74,32 @@ NativeAdrenoSubmit::Job *NativeAdrenoSubmit::findLocked(uint32_t fence)
 NativeAdrenoSubmit::Job *NativeAdrenoSubmit::slotLocked(uint32_t range)
 {
     if(!jobs_[range].active)return &jobs_[range];
-    /* Admission control (ARCHITECTURE 4.17, 5.4): only the render server's range takes the shared slots. */
-    if(range)return extSecondLocked(range);
+    /* Admission control (ARCHITECTURE 4.17, 5.4): the render server's range takes the shared slots oldest first; another range only
+     * the external window's (gpu-gap B, extSharedLocked). */
+    if(range)return extSharedLocked(range);
     for(uint32_t i=NativeAdrenoSubmitRanges;i<NativeAdrenoSubmitJobs;++i)if(!jobs_[i].active)return &jobs_[i];
     return nullptr;
 }
-/* gpu-gap B (machdep.piano_gpu_ext_inflight=2, 20261130-ui-perf/ANALYSIS.md): the external range's second in-flight job, in the
- * newest shared slot (the one the render server's admission reaches last). Reached only with the range's reserved job active, so
- * a range never holds two shared slots and never more than two jobs; the third submission finds both busy and gets Busy, exactly
- * as with the one-job admission (the caller waits for its oldest fence). 0/1: today's behaviour, no shared slot for any range.
- * One in-order ring: the fences, the completion order, the back-pressure and a recovery's replay are as before. */
-NativeAdrenoSubmit::Job *NativeAdrenoSubmit::extSecondLocked(uint32_t range)
+/* gpu-gap B (machdep.piano_gpu_ext_inflight=N, 20261130-ui-perf/ANALYSIS.md; ext-inflight-6, 2026-12-13): an external range's
+ * jobs past its reserved one, in the newest N - 1 shared slots (the ones the render server's admission reaches last), newest first.
+ * Reached only with the range's reserved job active. The range's own jobs are counted over the whole external window (the newest
+ * NativeAdrenoSubmitExtSharedJobs slots, whatever N is now, so a lowered N waits for the jobs admitted before it): with N in flight
+ * the next submission gets Busy (the caller waits for its oldest fence), as does one that finds its window's slots taken by other
+ * ranges. N = 2 looks at the newest shared slot alone: exactly the second-job admission before. 0/1: no shared slot for any range.
+ * N above NativeAdrenoSubmitMaxExtInflight counts as it. One in-order ring: the fences, the completion order, the back-pressure and
+ * a recovery's replay are as before. */
+NativeAdrenoSubmit::Job *NativeAdrenoSubmit::extSharedLocked(uint32_t range)
 {
-    (void)range;
-    if(__atomic_load_n(&adreno830_ext_inflight,__ATOMIC_RELAXED)<2)return nullptr;
-    Job &second=jobs_[NativeAdrenoSubmitJobs-1];
-    return second.active?nullptr:&second;
+    uint32_t limit=__atomic_load_n(&adreno830_ext_inflight,__ATOMIC_RELAXED);
+    if(limit>NativeAdrenoSubmitMaxExtInflight)limit=NativeAdrenoSubmitMaxExtInflight;
+    if(limit<2)return nullptr;
+    uint32_t own=1;   /* jobs_[range] */
+    for(uint32_t i=NativeAdrenoSubmitJobs-NativeAdrenoSubmitExtSharedJobs;i<NativeAdrenoSubmitJobs;++i)
+        if(jobs_[i].active && jobs_[i].queue/NativeAdrenoSubmitRangeQueues==range)++own;
+    if(own>=limit)return nullptr;
+    for(uint32_t i=NativeAdrenoSubmitJobs;i>NativeAdrenoSubmitJobs-(limit-1);--i)
+        if(!jobs_[i-1].active)return &jobs_[i-1];
+    return nullptr;
 }
 bool NativeAdrenoSubmit::rangeOutstandingLocked(uint32_t first,uint32_t count,uint32_t context) const
 {

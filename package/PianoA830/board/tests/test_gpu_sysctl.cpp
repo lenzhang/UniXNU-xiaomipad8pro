@@ -44,6 +44,10 @@ int main()
   CHECK(qual607WriteError(1) == 0 && qual607WriteError(15) == 0); // flag words are success
   CHECK(qual607WriteError(0) == EINVAL);                          // the impossible word fails closed
   CHECK(dcvsInputFloorWriteError(-3) == ENXIO);                   // ditto for the floor
+  // machdep.piano_gpu_ext_inflight (ext-inflight-6): 0..6 accepted, everything else refused (EINVAL, never EAGAIN).
+  for (int v = 0; v <= 6; ++v) CHECK(extInflightWriteError(v, 6) == 0);
+  CHECK(extInflightWriteError(-1, 6) == EINVAL && extInflightWriteError(7, 6) == EINVAL);
+  CHECK(extInflightWriteError(1 << 30, 6) == EINVAL && extInflightWriteError(3, 2) == EINVAL);
 
   // The exit-trace class behind the read path: !boot is the pre-start state, and each slot is
   // published exactly once — records past Capacity advance head() but never overwrite a slot, so
@@ -75,5 +79,11 @@ int main()
   CHECK(count("pianogpu::exitTraceReadError(boot)") == 1);
   CHECK(count("pianogpu::qual607WriteError(adreno830_qual607_control(value))") == 1);
   CHECK(count("pianogpu::dcvsInputFloorWriteError(adreno830_dcvs_set_input_floor(uint32_t(value)))") == 1);
-  std::puts("PASS: structured GPU sysctl bounds, recovery counters, and deterministic no-EAGAIN verdicts");
+  // The ext-inflight handler bounds its write by the submit object's maximum (6, Adreno830Status.h).
+  CHECK(count("pianogpu::extInflightWriteError(value,Adreno830ExtInflightMax)") == 1);
+  CHECK(count("value<0 || value>2") == 0);
+  std::ifstream status("../../adreno830/Adreno830Status.h");
+  const std::string statusText{std::istreambuf_iterator<char>(status), std::istreambuf_iterator<char>()};
+  CHECK(status.good() && statusText.find("enum : uint32_t {Adreno830ExtInflightMax=6};") != std::string::npos);
+  std::puts("PASS: structured GPU sysctl bounds, recovery counters, deterministic no-EAGAIN verdicts, and ext-inflight 0..6");
 }

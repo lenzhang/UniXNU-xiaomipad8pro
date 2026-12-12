@@ -4,6 +4,7 @@
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoSubmit.h"
 #include "NativeAdrenoKopt.h"
+#include "Adreno830Status.h"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -124,6 +125,185 @@ static void complete(uint32_t fence,uint32_t rptr)
     fencemem[1]=fence;fencemem[0]=rptr;
 }
 static NativeAdrenoSubmitBuffer many[NativeAdrenoSubmitMaxBuffers];
+/* gpu-gap B (ext-inflight-6): the replay store of the recovery cases (the publish shell's heap store). */
+static uint32_t extStore[NativeAdrenoSubmitReplayStoreWords];
+/* One 1-IB job of client range `range` in queue `n % 8` of the range (any of its queues counts for the range), context ctx. */
+static IOReturn extSubmit(Path &p,uint32_t range,uint32_t n,uint32_t ctx,uint32_t *fence)
+{
+    NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,256};
+    *fence=0;
+    return p.submit.submit(&buffer,1,range*NativeAdrenoSubmitRangeQueues+n%NativeAdrenoSubmitRangeQueues,fence,nullptr,ctx);
+}
+static void extSetting(uint32_t value) {__atomic_store_n(&adreno830_ext_inflight,value,__ATOMIC_RELAXED);}
+/* gpu-gap B (machdep.piano_gpu_ext_inflight up to 6, ext-inflight-6 2026-12-13): an external range holds at most N jobs (its
+ * reserved slot and the newest N - 1 shared slots), the seven oldest shared slots stay range 0's, and a recovery's plan and replay
+ * treat the shared-slot jobs like any other. Returns the cases run. */
+static unsigned extInflightCases()
+{
+    unsigned cases=0;
+    static_assert(NativeAdrenoSubmitMaxExtInflight==6 && NativeAdrenoSubmitExtSharedJobs==5 &&
+                  NativeAdrenoSubmitSharedJobs-NativeAdrenoSubmitExtSharedJobs==7,"the external window is the newest five shared slots");
+    CHECK(__atomic_load_n(&adreno830_ext_inflight,__ATOMIC_RELAXED)==0);   /* the kext's default: today's one-job admission */
+    /* One external client at N = 0, 1, 2, 4, 6 (7 and 100 count as 6): N jobs in flight, the next Busy, one more admitted once its
+     * oldest fence passes; another external range keeps its reserved slot; range 0 keeps its own and 12 - (N - 1) shared ones. */
+    for(const uint32_t setting:{0u,1u,2u,4u,6u,7u,100u}) {
+        const uint32_t limit=setting<2?1:setting>6?6:setting;
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        extSetting(setting);
+        __atomic_store_n(&adreno830_gap_jobs_peak,0u,__ATOMIC_RELAXED);
+        uint32_t fence=0;
+        for(uint32_t n=0;n<limit;++n)CHECK(extSubmit(p,9,n,8,&fence)==kIOReturnSuccess && fence==n+1);
+        const uint32_t busy=p.submit.stats().busy;
+        CHECK(extSubmit(p,9,limit,8,&fence)==kIOReturnBusy && !fence && p.submit.stats().busy==busy+1);
+        CHECK(p.submit.outstanding()==limit && __atomic_load_n(&adreno830_gap_jobs_peak,__ATOMIC_RELAXED)==limit);
+        /* Range 10: its reserved slot; its second finds range 9's window taken (Busy, it has work in flight). */
+        CHECK(extSubmit(p,10,0,9,&fence)==kIOReturnSuccess && fence==limit+1);
+        CHECK(extSubmit(p,10,1,9,&fence)==kIOReturnBusy);
+        /* Range 0: its slot and exactly the shared slots range 9 left (it reaches the newest last). */
+        const uint32_t ws=1+NativeAdrenoSubmitSharedJobs-(limit-1);
+        for(uint32_t n=0;n<ws;++n)CHECK(extSubmit(p,0,n,5,&fence)==kIOReturnSuccess && fence==limit+2+n);
+        CHECK(extSubmit(p,0,0,5,&fence)==kIOReturnBusy);
+        CHECK(p.submit.outstanding()==limit+1+ws && __atomic_load_n(&adreno830_gap_jobs_peak,__ATOMIC_RELAXED)==limit+1+ws);
+        uint32_t last=limit+1+ws;
+        /* The CP passes fence 1 (range 9's reserved job): range 9 gets one more (into it), then Busy again. */
+        complete(1,0);
+        CHECK(extSubmit(p,9,0,8,&fence)==kIOReturnSuccess && fence==++last);
+        CHECK(extSubmit(p,9,1,8,&fence)==kIOReturnBusy);
+        /* Fence 2: range 9's first shared job (N >= 2; the newest shared slot) comes back to it; at N = 1 fence 2 is range 10's. */
+        complete(2,0);
+        if(limit>=2)CHECK(extSubmit(p,9,2,8,&fence)==kIOReturnSuccess && fence==++last);
+        CHECK(extSubmit(p,9,3,8,&fence)==kIOReturnBusy);
+        CHECK(p.submit.rangeOutstanding(9*NativeAdrenoSubmitRangeQueues,NativeAdrenoSubmitRangeQueues));
+        complete(last,cp.regs[0x0807]);
+        CHECK(p.submit.waitAll(&ringclock,1000)==kIOReturnSuccess && p.submit.outstanding()==0 && p.object.deviceReferences()==1);
+        CHECK(p.submit.detach()==kIOReturnSuccess);
+        ++cases;
+    }
+    /* A lowered N holds a range with more jobs than it until they drain (its reserved slot is still always its own). */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        extSetting(6);
+        uint32_t fence=0;
+        for(uint32_t n=0;n<6;++n)CHECK(extSubmit(p,4,n,8,&fence)==kIOReturnSuccess && fence==n+1);
+        extSetting(2);
+        complete(3,0);   /* the reserved job and the two newest shared ones pass: three in the shared window remain */
+        CHECK(extSubmit(p,4,0,8,&fence)==kIOReturnSuccess && fence==7);   /* the reserved slot */
+        CHECK(extSubmit(p,4,1,8,&fence)==kIOReturnBusy && p.submit.outstanding()==4);
+        complete(6,0);   /* only fence 7 (the reserved slot) is left: N = 2 admits the newest shared slot again */
+        CHECK(extSubmit(p,4,2,8,&fence)==kIOReturnSuccess && fence==8);
+        CHECK(extSubmit(p,4,3,8,&fence)==kIOReturnBusy && p.submit.outstanding()==2);
+        complete(8,cp.regs[0x0807]);
+        CHECK(p.submit.waitAll(&ringclock,1000)==kIOReturnSuccess && p.submit.detach()==kIOReturnSuccess);
+        ++cases;
+    }
+    /* Several external clients at N = 6: together they never hold more than the newest five shared slots, each at most six jobs,
+     * and range 0 still gets its slot and seven shared ones (8), in either order of arrival. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        extSetting(6);
+        const uint32_t ranges[]={1,2,3,5,NativeAdrenoSubmitRanges-1};
+        uint32_t got[5]={},fence=0,last=0;
+        for(uint32_t round=0;round<8;++round)
+            for(uint32_t r=0;r<5;++r)
+                if(extSubmit(p,ranges[r],round,10+r,&fence)==kIOReturnSuccess) {++got[r];CHECK(fence==++last);}
+                else CHECK(!fence);
+        uint32_t total=0;
+        for(uint32_t r=0;r<5;++r) {CHECK(got[r]>=1 && got[r]<=6);total+=got[r];}
+        CHECK(total==5+NativeAdrenoSubmitExtSharedJobs);   /* five reserved jobs and the five window slots */
+        for(uint32_t r=0;r<5;++r)CHECK(got[r]==2);   /* round robin: each its reserved slot and one of the five */
+        for(uint32_t n=0;n<8;++n)CHECK(extSubmit(p,0,n,5,&fence)==kIOReturnSuccess && fence==++last);
+        CHECK(extSubmit(p,0,0,5,&fence)==kIOReturnBusy && p.submit.outstanding()==total+8);
+        complete(last,cp.regs[0x0807]);
+        CHECK(p.submit.waitAll(&ringclock,1000)==kIOReturnSuccess && p.submit.outstanding()==0);
+        /* Range 0 first (its slot and seven shared), then one external range takes six, then both are Busy. */
+        for(uint32_t n=0;n<8;++n)CHECK(extSubmit(p,0,n,5,&fence)==kIOReturnSuccess && fence==++last);
+        for(uint32_t n=0;n<6;++n)CHECK(extSubmit(p,7,n,11,&fence)==kIOReturnSuccess && fence==++last);
+        CHECK(extSubmit(p,7,6,11,&fence)==kIOReturnBusy && extSubmit(p,8,0,12,&fence)==kIOReturnSuccess && fence==++last);
+        CHECK(extSubmit(p,8,1,12,&fence)==kIOReturnBusy);
+        CHECK(extSubmit(p,0,0,5,&fence)==kIOReturnBusy && p.submit.outstanding()==15);   /* every shared slot in use */
+        complete(last,cp.regs[0x0807]);
+        CHECK(p.submit.waitAll(&ringclock,1000)==kIOReturnSuccess && p.submit.detach()==kIOReturnSuccess);
+        ++cases;
+    }
+    /* Recovery with an external client N = 4 or 6 deep (its reserved slot and N - 1 shared ones). */
+    for(const uint32_t limit:{4u,6u}) {
+        /* The external client is the culprit, in a shared slot (its reserved job passed): its later jobs (same context) are
+         * cancelled, the other clients' jobs behind it are replayed with their own fences, only its range is faulted. */
+        {
+            Path p;CHECK(exposed(p)==kIOReturnSuccess);
+            CHECK(p.submit.attachReplayStore(extStore,NativeAdrenoSubmitReplayStoreWords)==kIOReturnSuccess);
+            extSetting(limit);
+            uint32_t fence=0;
+            CHECK(extSubmit(p,0,0,5,&fence)==kIOReturnSuccess && fence==1);
+            for(uint32_t n=0;n<limit;++n)CHECK(extSubmit(p,3,n,8,&fence)==kIOReturnSuccess && fence==2+n);
+            CHECK(extSubmit(p,3,limit,8,&fence)==kIOReturnBusy);
+            CHECK(extSubmit(p,5,0,9,&fence)==kIOReturnSuccess && fence==limit+2);
+            CHECK(extSubmit(p,0,1,5,&fence)==kIOReturnSuccess && fence==limit+3);
+            complete(2,0);   /* range 0's first and range 3's reserved job passed; the CP stands in fence 3 */
+            NativeAdrenoRangeMask ranges=0;uint32_t oldest=0;
+            CHECK(p.submit.halt(&ranges,&oldest)==kIOReturnSuccess);
+            CHECK(ranges==(NativeAdrenoRangeBit(0)|NativeAdrenoRangeBit(3)|NativeAdrenoRangeBit(5)) && oldest==3);
+            CHECK(p.submit.outstanding()==(limit-1)+2);
+            NativeAdrenoSubmitPlan plan{};
+            CHECK(p.submit.plan(true,&plan)==kIOReturnSuccess && plan.mode==NativeAdrenoSubmitPlanReplay && !plan.fallback);
+            CHECK(plan.done==2 && plan.issued==limit+3 && plan.culprit_range==3 && plan.culprit_fence==3 && plan.culprit_context==8);
+            CHECK(plan.restart==3 && plan.failed==limit-1 && plan.replay_jobs==2 && plan.fault_ranges==NativeAdrenoRangeBit(3));
+            CHECK(plan.replay_ranges==(NativeAdrenoRangeBit(0)|NativeAdrenoRangeBit(5)) && plan.replay_count[3]==0 &&
+                  plan.replay_count[5]==1 && plan.replay_count[0]==1 && plan.first_replay==limit+2 && plan.last_replay==limit+3);
+            uint32_t last=0,replayed=0;
+            CHECK(p.ring.recover(&last,&plan.restart)==kIOReturnSuccess && last==limit+3);
+            const NativeAdrenoSubmitStats before=p.submit.stats();
+            CHECK(p.submit.replay(&replayed)==kIOReturnSuccess && replayed==2 && p.submit.outstanding()==2);
+            CHECK(p.submit.stats().skipped==before.skipped+1 && p.submit.stats().abandoned==before.abandoned+limit-2 &&
+                  p.submit.stats().replayed==before.replayed+2);
+            CHECK(!p.submit.rangeOutstanding(3*NativeAdrenoSubmitRangeQueues,NativeAdrenoSubmitRangeQueues));
+            p.submit.resume();
+            /* The replayed jobs complete in fence order; range 3 has its whole depth again. */
+            complete(limit+2,0);
+            CHECK(p.submit.retireCompleted()==kIOReturnSuccess && p.submit.outstanding()==1);
+            for(uint32_t n=0;n<limit;++n)CHECK(extSubmit(p,3,n,8,&fence)==kIOReturnSuccess && fence==limit+4+n);
+            CHECK(extSubmit(p,3,limit,8,&fence)==kIOReturnBusy);
+            complete(2*limit+3,cp.regs[0x0807]);
+            CHECK(p.submit.waitAll(&ringclock,1000)==kIOReturnSuccess && p.submit.outstanding()==0 && p.object.deviceReferences()==1);
+            CHECK(p.submit.detach()==kIOReturnSuccess);
+            ++cases;
+        }
+        /* The external client is innocent (range 0's job hangs in front of it): all N of its jobs, reserved and shared, are replayed
+         * with their own fences and complete one by one; nothing of range 3 is faulted. */
+        {
+            Path p;CHECK(exposed(p)==kIOReturnSuccess);
+            CHECK(p.submit.attachReplayStore(extStore,NativeAdrenoSubmitReplayStoreWords)==kIOReturnSuccess);
+            extSetting(limit);
+            uint32_t fence=0;
+            CHECK(extSubmit(p,0,0,5,&fence)==kIOReturnSuccess && fence==1);   /* the culprit */
+            for(uint32_t n=0;n<limit;++n)CHECK(extSubmit(p,3,n,8,&fence)==kIOReturnSuccess && fence==2+n);
+            CHECK(extSubmit(p,5,0,9,&fence)==kIOReturnSuccess && fence==limit+2);
+            NativeAdrenoRangeMask ranges=0;uint32_t oldest=0;
+            CHECK(p.submit.halt(&ranges,&oldest)==kIOReturnSuccess && oldest==0);
+            NativeAdrenoSubmitPlan plan{};
+            CHECK(p.submit.plan(true,&plan)==kIOReturnSuccess && plan.mode==NativeAdrenoSubmitPlanReplay && !plan.fallback);
+            CHECK(plan.culprit_range==0 && plan.culprit_fence==1 && plan.culprit_context==5 && plan.restart==1 && plan.failed==1);
+            CHECK(plan.replay_jobs==limit+1 && plan.replay_count[3]==limit && plan.replay_count[5]==1 && plan.replay_count[0]==0);
+            CHECK(plan.fault_ranges==NativeAdrenoRangeBit(0) && plan.first_replay==2 && plan.last_replay==limit+2);
+            uint32_t last=0,replayed=0;
+            CHECK(p.ring.recover(&last,&plan.restart)==kIOReturnSuccess && last==limit+2);
+            CHECK(p.submit.replay(&replayed)==kIOReturnSuccess && replayed==limit+1 && p.submit.outstanding()==limit+1);
+            p.submit.resume();
+            CHECK(extSubmit(p,3,limit,8,&fence)==kIOReturnBusy);   /* still N deep after the replay */
+            for(uint32_t f=2;f<=limit+2;++f) {
+                complete(f,0);
+                CHECK(p.submit.retireCompleted()==kIOReturnSuccess && p.submit.outstanding()==limit+2-f);
+            }
+            for(uint32_t n=0;n<limit;++n)CHECK(extSubmit(p,3,n,8,&fence)==kIOReturnSuccess && fence==limit+3+n);
+            complete(2*limit+2,cp.regs[0x0807]);
+            CHECK(p.submit.waitAll(&ringclock,1000)==kIOReturnSuccess && p.object.deviceReferences()==1);
+            CHECK(p.submit.detach()==kIOReturnSuccess);
+            ++cases;
+        }
+    }
+    extSetting(0);
+    return cases;
+}
 
 static void displayLeaseBlocksIssue()
 {
@@ -594,6 +774,11 @@ int main()
         CHECK(idle.rangesInFlight(0,1,&ranges)==kIOReturnNotReady && ranges==0);
         ++historyCases;
     }
+    const unsigned extCases=extInflightCases();
+    std::printf("PASS: %u ext-inflight cases (machdep.piano_gpu_ext_inflight 0/1/2/4/6, 7 and 100 as 6: an external range N deep in "
+        "its reserved slot and the newest N - 1 shared slots, Busy past N, again after its oldest fence; a lowered N drains; several "
+        "external ranges share only the newest five, range 0 keeps its slot and seven shared ones; replay and culprit isolation 4 and "
+        "6 deep)\n",extCases);
     std::printf("PASS: %u fence history cases (the client range of each issued fence for the page-fault attribution: in-flight "
         "intervals, empty, past the issued fence, a kernel fence unknown, kept after retirement, forgotten after 64 and by a new "
         "attachment, more than 64 refused) and the stamp source passed through\n",historyCases);
