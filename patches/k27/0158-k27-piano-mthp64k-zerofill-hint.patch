@@ -54,7 +54,7 @@ index 0a4a4c2..58de53d 100644
  static int
  sysctl_piano_vmfault_census SYSCTL_HANDLER_ARGS
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
-index e497ae5..2dff73a 100644
+index e497ae5..942c675 100644
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
 @@ -101,6 +101,7 @@
@@ -65,10 +65,10 @@ index e497ae5..2dff73a 100644
 
  #include "pmap_uva47_policy.h"   /* k27 0075 (UniXNU-piano tooling/k27/piano-uva47, host-tested) */
 
-@@ -4294,6 +4295,129 @@ pmap_tte_deallocate(
-  *
-  *	Returns the number of PTE changed
-  */
+@@ -4281,6 +4282,129 @@ pmap_tte_deallocate(
+ 	pmap_tt_deallocate(pmap, (tt_entry_t *) phystokv(tte_to_pa(tte)), level + 1);
+ }
+
 +/*
 + * Only first mappings can be hinted. Subsequent aliases can live in
 + * different pmaps. The exclusive owner lock pins the whole L3 table,
@@ -118,12 +118,12 @@ index e497ae5..2dff73a 100644
 +		saved[i] = pte & ~ARM_PTE_HINT;
 +	}
 +	for (unsigned i = 0; i < 16; i++) {
-+		write_pte_fast(group + i, ARM_PTE_EMPTY);
++		os_atomic_store(group + i, ARM_PTE_EMPTY, relaxed);
 +	}
 +	FLUSH_PTE_STRONG();
 +	PMAP_UPDATE_TLBS(pmap, va, va + 65536, false, true);
 +	for (unsigned i = 0; i < 16; i++) {
-+		write_pte_fast(group + i, saved[i]);
++		os_atomic_store(group + i, saved[i], relaxed);
 +	}
 +	FLUSH_PTE_STRONG();
 +	piano_unlock_run(pa);
@@ -192,9 +192,9 @@ index e497ae5..2dff73a 100644
 +	}
 +}
 +
- MARK_AS_PMAP_TEXT static int
- pmap_remove_range(
- 	pmap_t pmap,
+ /*
+  *	Remove a range of hardware page-table entries.
+  *	The entries given are the first (inclusive)
 @@ -4422,6 +4546,9 @@ pmap_remove_range_options(
  			break;
  		}
@@ -233,7 +233,7 @@ index e497ae5..2dff73a 100644
  			spte = *((volatile pt_entry_t*)pte_p);
 
  			if ((spte == ARM_PTE_EMPTY) || ARM_PTE_IS_COMPRESSED(spte, pte_p)) {
-@@ -6441,12 +6571,106 @@ piano_vm_window(pt_entry_t *last, vm_map_address_t va, size_t leaf_size)
+@@ -6441,12 +6571,119 @@ piano_vm_window(pt_entry_t *last, vm_map_address_t va, size_t leaf_size)
  		split |= pa != pte_to_pa(first) + (unsigned)i * 4096;
  		mixed |= bits != state || ((leaf ^ first) & ~ARM_PTE_PAGE_MASK) != 0 ||
  		    (attr & (PP_ATTR_INTERNAL | PP_ATTR_REUSABLE | PP_ATTR_ALTACCT)) != PP_ATTR_INTERNAL ||
@@ -256,6 +256,11 @@ index e497ae5..2dff73a 100644
 +	const pt_attr_t *attr = pmap_get_pt_attr(pmap);
 +	pmap_paddr_t pa = ptoa(pn);
 +	validate_pmap_mutable(pmap);
++#if __ARM_RANGE_TLBI__ || XNU_MONITOR || HAS_MTE
++	/* Range refmod can already hold a shared pmap lock. Monitor and
++	 * tagged configurations require their own publication protocols. */
++	return false;
++#endif
 +	if (pmap == kernel_pmap || pt_attr_page_size(attr) != 4096 || PAGE_RATIO != 1 ||
 +	    (pa & 65535) || (va & 65535) || va < pmap->min || va >= pmap->max ||
 +	    va < pt_attr_pagezero_size(attr) || pmap->max - va < 65536 ||
@@ -265,12 +270,17 @@ index e497ae5..2dff73a 100644
 +	}
 +	bool ok = false;
 +	pt_entry_t *group = pmap_pte(pmap, va);
-+	if (!group || pmap->type != PMAP_TYPE_USER || ptep_get_pmap(group) != pmap ||
++	if (!group) {
++		piano_mthp_count(MTHP_no_table);
++		goto out;
++	}
++	if (pmap->type != PMAP_TYPE_USER || ptep_get_pmap(group) != pmap ||
 +	    PMAP_FOOTPRINT_SUSPENDED(pmap)) {
 +		goto out;
 +	}
 +	for (unsigned i = 0; i < 16; i++) {
 +		if (group[i] != ARM_PTE_EMPTY || !pa_valid(pa + i * 4096)) {
++			piano_mthp_count(MTHP_occupied);
 +			goto out;
 +		}
 +	}
@@ -289,7 +299,10 @@ index e497ae5..2dff73a 100644
 +		leaves[i] = pmap_construct_pte(pmap, va + i * 4096, phys, prot, access,
 +		    false, attr, PMAP_OPTIONS_INTERNAL, &bits[i]) |
 +		    pmap_get_pt_ops(pmap)->wimg_to_pte(VM_WIMG_DEFAULT, phys);
-+		if (pte_was_writeable(leaves[i]) || !(leaves[i] & ARM_PTE_AF) ||
++		if (!pte_is_valid(leaves[i]) || pte_was_writeable(leaves[i]) ||
++		    (leaves[i] & (ARM_PTE_AF | ARM_PTE_NG | ARM_PTE_HINT | ARM_PTE_WIRED |
++		    ARM_PTE_SHMASK | ARM_PTE_ATTRINDXMASK)) !=
++		    (ARM_PTE_AF | ARM_PTE_NG | ARM_PTE_SH(SH_OUTER_MEMORY)) ||
 +		    ((leaves[i] ^ leaves[0]) & ~ARM_PTE_PAGE_MASK) ||
 +		    pte_to_pa(leaves[i]) != phys) {
 +			goto unlock;
@@ -315,7 +328,7 @@ index e497ae5..2dff73a 100644
 +	/* Publish data before exposing even the first descriptor to EL0. */
 +	FLUSH_PTE_STRONG();
 +	for (unsigned i = 0; i < 16; i++) {
-+		write_pte_fast(group + i, leaves[i] | (hint ? ARM_PTE_HINT : 0));
++		os_atomic_store(group + i, leaves[i] | (hint ? ARM_PTE_HINT : 0), relaxed);
 +	}
 +	FLUSH_PTE_STRONG();
 +	ok = true;
@@ -341,7 +354,7 @@ index e497ae5..2dff73a 100644
  MARK_AS_PMAP_TEXT kern_return_t
  pmap_enter_options_internal(
  	pmap_t pmap,
-@@ -6612,7 +6836,8 @@ pmap_enter_options_internal(
+@@ -6612,10 +6849,11 @@ pmap_enter_options_internal(
  			}
  		}
 
@@ -349,9 +362,14 @@ index e497ae5..2dff73a 100644
 +		if (had_valid_mapping && ((pte_to_pa(spte) != pa) ||
 +		    (pmap != kernel_pmap && (spte & ARM_PTE_HINT)))) {
  			/*
- 			 * There is already a mapping here & it's for a different physical page.
- 			 * First remove that mapping.
-@@ -6638,6 +6863,12 @@ pmap_enter_options_internal(
+-			 * There is already a mapping here & it's for a different physical page.
+-			 * First remove that mapping.
++			 * Replacing a mapping or splitting a hinted group requires
++			 * exclusion against other forward operations.
+ 			 *
+ 			 * This requires that we take the pmap lock exclusive in order to call pmap_remove_range.
+ 			 */
+@@ -6638,6 +6876,12 @@ pmap_enter_options_internal(
  					continue;
  				}
  			}
@@ -364,7 +382,7 @@ index e497ae5..2dff73a 100644
  			pmap_remove_range(pmap, v, pte_p, pte_p + PAGE_RATIO);
  			spte = ARM_PTE_EMPTY;
  			assert(os_atomic_load(pte_p, acquire) == ARM_PTE_EMPTY);
-@@ -7053,6 +7284,9 @@ pmap_change_wiring_internal(
+@@ -7053,6 +7297,9 @@ pmap_change_wiring_internal(
  	 * Use volatile loads to prevent the compiler from collapsing references to 'pa' back to loads of pte_p
  	 * until we've grabbed the final PVH lock; PTE contents may change during this time.
  	 */
@@ -374,7 +392,7 @@ index e497ae5..2dff73a 100644
  	pa = pte_to_pa(*((volatile pt_entry_t*)pte_p));
 
  	while (pa_valid(pa)) {
-@@ -8359,7 +8593,7 @@ arm_force_fast_fault_with_flush_range(
+@@ -8359,7 +8606,7 @@ arm_force_fast_fault_with_flush_range(
  	mod_fault = false;
  	pai = pa_index(phys);
  	if (__probable(mustsynch)) {
@@ -383,7 +401,7 @@ index e497ae5..2dff73a 100644
  	}
  	pv_h = pai_to_pvh(pai);
 
-@@ -8764,6 +8998,11 @@ arm_clear_fast_fault(
+@@ -8764,6 +9011,11 @@ arm_clear_fast_fault(
  		assert(va >= pmap->min && va < pmap->max);
 
  		spte = *pte_p;
@@ -395,7 +413,7 @@ index e497ae5..2dff73a 100644
  		tmplate = spte;
 
  		if ((fault_type & VM_PROT_WRITE) && (pte_was_writeable(spte))) {
-@@ -10986,7 +11225,7 @@ pmap_update_compressor_page_internal(ppnum_t pn, unsigned int prev_cacheattr, un
+@@ -10986,7 +11238,7 @@ pmap_update_compressor_page_internal(ppnum_t pn, unsigned int prev_cacheattr, un
  		panic("%s called on non-managed page 0x%08x", __func__, pn);
  	}
 
@@ -404,7 +422,7 @@ index e497ae5..2dff73a 100644
 
  #if XNU_MONITOR
  	if (__improbable(ppattr_pa_test_monitor(paddr))) {
-@@ -11240,7 +11479,7 @@ pmap_batch_set_cache_attributes_internal(
+@@ -11240,7 +11492,7 @@ pmap_batch_set_cache_attributes_internal(
  			const unsigned int pai = pa_index(paddr);
 
  			/* Lock the page. */
@@ -413,7 +431,7 @@ index e497ae5..2dff73a 100644
 
  #if XNU_MONITOR
  			if (ppattr_pa_test_monitor(paddr)) {
-@@ -11462,7 +11701,7 @@ pmap_set_cache_attributes_priv(
+@@ -11462,7 +11714,7 @@ pmap_set_cache_attributes_priv(
 
  	pai = pa_index(paddr);
 
@@ -422,9 +440,21 @@ index e497ae5..2dff73a 100644
 
  #if XNU_MONITOR
  	if (external && ppattr_pa_test_monitor(paddr)) {
+diff --git a/osfmk/vm/Makefile b/osfmk/vm/Makefile
+index 90890f5..a2745df 100644
+--- a/osfmk/vm/Makefile
++++ b/osfmk/vm/Makefile
+@@ -34,6 +34,7 @@ PRIVATE_KERNELFILES = \
+ 	pmap_cs.h
+
+ XNU_ONLY_EXPORTS = \
++	piano_mthp.h \
+ 	piano_vmfault_census.h \
+ 	memory_object_xnu.h \
+ 	vm_compressor_algorithms_xnu.h \
 diff --git a/osfmk/vm/piano_mthp.h b/osfmk/vm/piano_mthp.h
 new file mode 100644
-index 0000000..a5ade04
+index 0000000..9711b0e
 --- /dev/null
 +++ b/osfmk/vm/piano_mthp.h
 @@ -0,0 +1,32 @@
@@ -434,7 +464,7 @@ index 0000000..a5ade04
 +
 +#define PIANO_MTHP_EVENTS(X) \
 +	X(attempt) X(reject) X(resident) X(pressure) X(busy) X(miss) \
-+	X(rollback) X(batch) X(hinted) X(split) X(retry) X(recycled)
++	X(rollback) X(batch) X(hinted) X(split) X(retry) X(recycled) X(no_table) X(occupied)
 +#define MTHP_ENUM(name) MTHP_##name,
 +enum piano_mthp_event {
 +	PIANO_MTHP_EVENTS(MTHP_ENUM)
@@ -461,7 +491,7 @@ index 0000000..a5ade04
 +
 +#endif
 diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
-index 325d02a..0b8c639 100644
+index 325d02a..6ab2df5 100644
 --- a/osfmk/vm/vm_fault.c
 +++ b/osfmk/vm/vm_fault.c
 @@ -126,6 +126,7 @@
@@ -472,7 +502,7 @@ index 325d02a..0b8c639 100644
 
  #define VM_FAULT_CLASSIFY       0
 
-@@ -4819,6 +4820,115 @@ protection_failure:
+@@ -4819,6 +4820,117 @@ protection_failure:
  	return KERN_SUCCESS;
  }
 
@@ -572,6 +602,8 @@ index 325d02a..0b8c639 100644
 +			vm_page_wakeup_done(object, pages[i]);
 +		}
 +	}
++	/* The normal completion charges the demand page. */
++	current_thread()->t_page_creation_count += 15;
 +	piano_mthp_count(MTHP_batch);
 +	PIANO_VM_COUNT(zero_fill);
 +	return pages[slot];
@@ -588,7 +620,7 @@ index 325d02a..0b8c639 100644
  kern_return_t
  vm_fault_internal(
  	vm_map_t           map,
-@@ -6273,6 +6383,21 @@ FastPmapEnter:
+@@ -6273,6 +6385,21 @@ FastPmapEnter:
  				 * hopefully we hit a fast path most of the
  				 * time.
  				 */
@@ -611,7 +643,7 @@ index 325d02a..0b8c639 100644
  				    (map->no_zero_fill
  				    ? VM_PAGE_GRAB_OPTIONS_NONE
 diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
-index 7928ee7..f51b81a 100644
+index 7928ee7..b9a00f5 100644
 --- a/osfmk/vm/vm_resident.c
 +++ b/osfmk/vm/vm_resident.c
 @@ -143,6 +143,38 @@ static_assert(!XNU_VM_HAS_LOPAGE,
@@ -695,7 +727,7 @@ index 7928ee7..f51b81a 100644
  		break;
  #if HAS_MTE
  	case VM_MEMORY_CLASS_DEAD_TAG_STORAGE:
-@@ -5519,6 +5579,81 @@ vm_page_grab_prime(void)
+@@ -5519,6 +5579,83 @@ vm_page_grab_prime(void)
  #endif
  }
 
@@ -713,6 +745,7 @@ index 7928ee7..f51b81a 100644
 +		if (m->vmp_q_state != VM_PAGE_ON_FREE_Q || !m->vmp_canonical ||
 +		    !m->vmp_busy || m->vmp_lopage || m->vmp_error ||
 +		    VM_PAGE_GET_PHYS_PAGE(m) != base + i ||
++		    pmap_cache_attributes(base + i) != VM_WIMG_DEFAULT ||
 +		    vm_page_get_memory_class(m, base + i) != VM_MEMORY_CLASS_REGULAR) {
 +			return false;
 +		}
@@ -760,6 +793,7 @@ index 7928ee7..f51b81a 100644
 +		piano_mthp_count(MTHP_miss);
 +		return false;
 +	}
++	VM_CHECK_MEMORYSTATUS;
 +	if (recycled) {
 +		piano_mthp_count(MTHP_recycled);
 +	}
