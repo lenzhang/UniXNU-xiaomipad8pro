@@ -49,9 +49,9 @@ class ArmCpuSelfIpiDefault(unittest.TestCase):
         cls.series = [entry for entry in source.patch_plan(None, 'k273', 'native-wc-options', 66)
                       if entry['path'].startswith('armcpu/')]
         cls.without = cls.materialize('without-0008', pins, mirror)
-        cls.apply(cls.without, cls.series[:-1])  # 0001..0007: the pin's default stays
+        cls.apply(cls.without, [entry for entry in cls.series if entry['path'] != SERIES])
         cls.daily = cls.materialize('daily', pins, mirror)
-        cls.apply(cls.daily, cls.series)  # 0001..0008: what the daily kernel builds
+        cls.apply(cls.daily, cls.series)
 
     @classmethod
     def materialize(cls, name, pins, mirror):
@@ -65,10 +65,11 @@ class ArmCpuSelfIpiDefault(unittest.TestCase):
             subprocess.run([*source.GIT, '-C', str(checkout), 'apply', '--index', '-'],
                            input=source.verified_patch(entry, None, None), env=source.GIT_ENV, check=True)
 
-    def test_the_plan_ends_the_armcpu_series_with_0008(self):
+    def test_plan_includes_self_ipi_and_timer_correction(self):
         paths = [entry['path'] for entry in self.series]
-        self.assertEqual([Path(path).name[:4] for path in paths], [f'{number:04d}' for number in range(1, 9)])
-        self.assertEqual(paths[-1], SERIES)
+        self.assertEqual([Path(path).name[:4] for path in paths[:9]], [f'{number:04d}' for number in range(1, 10)])
+        self.assertEqual(paths[7], SERIES)
+        self.assertEqual(paths[8], 'armcpu/0009-timer-stats-mach-timebase.patch')
 
     def test_0008_changes_the_three_self_ipi_lines_and_nothing_else(self):
         without = (self.without / 'ArmCpu.cpp').read_text().splitlines()

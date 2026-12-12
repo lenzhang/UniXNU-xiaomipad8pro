@@ -148,8 +148,10 @@ int main() {
         start = self.text.index('recordTimerInterrupt (gTimerStats[logicalId')
         self.assertLess(start, self.text.index('rtclock_intr (0);', start))
         policy = re.search(r'struct alignas \(128\) ArmCpuTimerStats .*?'
-                           r'static constexpr unsigned timerLateBucket .*?^}', self.text,
+                           r'static void recordTimerInterrupt .*?^}', self.text,
                            re.DOTALL | re.MULTILINE).group()
+        init = re.search(r'if \(timerStats == 1 && armcpu_timer_deadline != nullptr\) \{.*?^    \}',
+                         self.text, re.DOTALL | re.MULTILINE).group()
         formatter = re.search(r'extern "C" size_t armcpu_timer_stats_format .*?^}', self.text,
                               re.DOTALL | re.MULTILINE).group()
         fixture = self.root / 'timer.cpp'
@@ -158,9 +160,22 @@ int main() {
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #define ARMCPU_SMP_SLOTS 8
 static uint64_t gTimerStatsHz = 0;
 static uint64_t armcpu_ipi_sent = 40, armcpu_ipi_interrupts = 39;
+static constexpr uint64_t NSEC_PER_SEC = 1000000000;
+static uint64_t rate, current;
+static uint64_t deadline() { return 70000; }
+static uint64_t (*armcpu_timer_deadline)() = deadline;
+static uint64_t mach_absolute_time() { return current; }
+static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *ticks) {
+  assert(ns == NSEC_PER_SEC);
+  *ticks = rate;
+}
+static void boot(unsigned timerStats) {
+""" + init + """
+}
 """ + policy + '\n' + formatter + """
 static_assert(timerLateTicks(500, 0) == 0);
 static_assert(timerLateTicks(500, 501) == 0);
@@ -177,7 +192,28 @@ static_assert(timerLateBucket(960, 19200001) == 0);
 int main() {
   char buffer[2048];
   assert(armcpu_timer_stats_format(buffer, sizeof buffer) == 0);
-  gTimerStatsHz = 19200000;
+  rate = 24000000;
+  boot(0);
+  assert(gTimerStatsHz == 0);
+  armcpu_timer_deadline = nullptr;
+  boot(1);
+  assert(gTimerStatsHz == 0);
+  armcpu_timer_deadline = deadline;
+  for (uint64_t hz : {24000000, 19200000}) {
+    rate = hz;
+    boot(1);
+    assert(gTimerStatsHz == hz);
+    gTimerStats[0] = {};
+    for (unsigned us : {50, 200, 1000}) {
+      current = deadline() + hz * us / 1000000 - 1;
+      recordTimerInterrupt(gTimerStats[0], false);
+      ++current;
+      recordTimerInterrupt(gTimerStats[0], false);
+    }
+    armcpu_timer_stats_format(buffer, sizeof buffer);
+    assert(strstr(buffer, "cpu0 awake 1/2/2/1 max_us=1000\\n"));
+  }
+  gTimerStats[0] = {};
   gTimerStats[7].count[1][3] = 5;
   gTimerStats[7].most[1] = 38400;
   assert(armcpu_timer_stats_format(nullptr, 0) == 0);

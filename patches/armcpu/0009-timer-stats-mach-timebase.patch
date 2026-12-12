@@ -1,0 +1,26 @@
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -6,4 +6,5 @@
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSSymbol.h>
++#include <kern/clock.h>
+ #include <mach/mach_time.h>
+ #include <machine/machine_routines.h>
+@@ -36,5 +37,5 @@
+ volatile uint32_t armcpu_gic_boot[8];
+ volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];   // per logical core: architectural timer interrupts and SGI 0 taken
+-static uint64_t gTimerStatsHz = 0;         // CNTFRQ_EL0 when armcpu-timer-stats=1
++static uint64_t gTimerStatsHz = 0;         // Mach ticks per second when armcpu-timer-stats=1
+ static bool gRaiseTimerPriority = false;    // armcpu-timer-priority=1
+ static uint32_t gIdleLatencyNs = 0;        // armcpu-idle-latency-us, set by the boot CPU
+@@ -527,6 +528,7 @@
+     PE_parse_boot_argn ("armcpu-timer-stats", &timerStats, sizeof (timerStats));
+     if (timerStats == 1 && armcpu_timer_deadline != nullptr) {
+-      uint64_t hz;
+-      __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (hz));
++      // rtcPop and mach_absolute_time() use the same potentially scaled clock.
++      uint64_t hz = 0;
++      nanoseconds_to_absolutetime (NSEC_PER_SEC, &hz);
+       __atomic_store_n (&gTimerStatsHz, hz, __ATOMIC_RELAXED);
+     }
