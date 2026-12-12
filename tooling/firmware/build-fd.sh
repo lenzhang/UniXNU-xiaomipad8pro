@@ -17,19 +17,25 @@ D=$(cd "$(dirname "$0")/../.." && pwd)
 R=${UNIXNU_RESEARCH:-$HOME/Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research}
 M=$R/Mu-Silicium-piano
 B=$M/Build/pianoPkg/DEBUG_CLANGPDB
-usage() {
-  echo "usage: ${0##*/} [--icon-dir DIR]" >&2
-}
-icon_dir=
-case $# in
-  0) ;;
-  1) if [ "$1" = --help ]; then usage; exit 0; fi; usage; exit 2 ;;
-  2) if [ "$1" != --icon-dir ] || [ ! -d "$2" ]; then usage; exit 2; fi
-     icon_dir=$(cd "$2" && pwd) ;;
-  *) usage; exit 2 ;;
-esac
-
+# The baker validates all five masters before setup touches the build tree.
+# It handles --icon-dir, --require-private-sprites and --allow-neutral-sprites.
+if [ "${1:-}" = --help ]; then
+  echo "usage: ${0##*/} [--icon-dir DIR] [--require-private-sprites | --allow-neutral-sprites]"
+  exit 0
+fi
+sprite_args=(--prepare)
+while [ "$#" -gt 0 ]; do
+  case $1 in
+    --icon-dir) icon_dir=$(cd "${2:?missing icon directory}" && pwd)
+                sprite_args+=("$1" "$icon_dir"); shift 2 ;;
+    --require-private-sprites|--allow-neutral-sprites) sprite_args+=("$1"); shift ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
 cd "$D"
+PRIVATE_SPRITE_DIR="$D/out/switch-apple-ui/bootmenu/private-assets"
+sprites=$(python3 tooling/bootmenu/bake-assets.py --output-dir "$PRIVATE_SPRITE_DIR" "${sprite_args[@]}")
+echo "picker sprites: $sprites"
 FD_DIR=out/fd
 FD_FILE=$FD_DIR/piano-uefi-A-bundled.fd
 mkdir -p "$FD_DIR"
@@ -44,12 +50,13 @@ ln -sfn "$R/piano-uefi-UniXNU-piano/uefi/Binaries/piano" "$M/Binaries/piano"
 build_args=(firmware --skip-preflight -j "${JOBS:-10}")
 picker_check=--require-picker
 cleanup_paths=()
-if [ -n "$icon_dir" ]; then
+if [ "$sprites" = private-v4 ]; then
   if [ -n "${PIANO_PRIVATE_FD_DIR:-}" ]; then
     mkdir -p "$PIANO_PRIVATE_FD_DIR"
     FD_DIR=$(cd "$PIANO_PRIVATE_FD_DIR" && pwd)
   else
-    FD_DIR=$(mktemp -d "$D/out/fd/private-picker.XXXXXX")
+    FD_DIR="$D/out/fd/private-picker"
+    mkdir -p "$FD_DIR"
   fi
   FD_FILE=$FD_DIR/piano-uefi-A-bundled.fd
   # Use a separate package overlay. The shared checkout receives only neutral sources.
@@ -58,7 +65,7 @@ if [ -n "$icon_dir" ]; then
   trap 'rm -rf "${cleanup_paths[@]}"' EXIT
   cp -R "$R/UniXNU/package/." "$package_dir"
   lib=$package_dir/UniXNUPkg/Library/UniXNULib
-  python3 tooling/bootmenu/bake-assets.py --icon-dir "$icon_dir" --output-dir "$lib/PianoPicker"
+  cp "$PRIVATE_SPRITE_DIR/picker_private_sprites.h" "$lib/PianoPicker/"
   cat >> "$lib/UniXNULib.inf" <<'EOF'
 
 [BuildOptions]

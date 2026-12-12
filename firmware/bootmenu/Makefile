@@ -20,21 +20,52 @@ UEFI_SOURCES = apple_picker.c uefi_picker_disk_detect.c uefi_picker_glue.c pogo_
 AARCH64_OBJECTS = $(UEFI_SOURCES:%.c=$(OUT)/%-aarch64.o)
 OBJECTS = $(UEFI_SOURCES:%.c=$(OUT)/%.o) $(AARCH64_OBJECTS)
 SRC = apple_picker.c host_preview.c
-HEADERS = apple_picker.h picker_font.h picker_sprites.h
+BAKER = ../../tooling/bootmenu/bake-assets.py
+SPRITE_FLAGS ?=
+SPRITE_STAMP = $(OUT)/.sprite-mode
+HEADERS = apple_picker.h picker_font.h picker_sprites.h $(SPRITE_STAMP)
+
+# A caller can supply an already baked directory. Otherwise discover the
+# shared masters even in a linked worktree. Never interpret an error as public.
+ifeq ($(origin PRIVATE_SPRITE_DIR),undefined)
+ifneq ($(MAKECMDGOALS),clean)
+SPRITES := $(shell python3 $(BAKER) --discover $(SPRITE_FLAGS))
+ifeq ($(SPRITES),private-v4)
+PRIVATE_SPRITE_DIR := $(OUT)/private-assets
+AUTO_HEADER := $(PRIVATE_SPRITE_DIR)/picker_private_sprites.h
+else ifneq ($(SPRITES),neutral)
+$(error Cannot select picker sprites)
+endif
+endif
+endif
 
 ifneq ($(PRIVATE_SPRITE_DIR),)
-CPPFLAGS += -DPICKER_PRIVATE_SPRITES -I"$(PRIVATE_SPRITE_DIR)"
+override CPPFLAGS += -DPICKER_PRIVATE_SPRITES -I"$(PRIVATE_SPRITE_DIR)"
 HEADERS += $(PRIVATE_SPRITE_DIR)/picker_private_sprites.h
 else
+ifneq ($(filter --require-private-sprites,$(SPRITE_FLAGS)),)
+$(error --require-private-sprites needs private artwork)
+endif
 PREVIEW_CHECK = --neutral-exact
 endif
 
 .DEFAULT_GOAL := test
-.PHONY: all clean test previews check-aarch64 check-no-timer-ping
+.PHONY: all clean test previews check-aarch64 check-no-timer-ping FORCE
+ifdef AUTO_HEADER
+$(AUTO_HEADER): FORCE | $(OUT)
+	python3 $(BAKER) --require-private-sprites --output-dir "$(PRIVATE_SPRITE_DIR)"
+endif
+
+# Switching flags alone does not invalidate objects, even when the other
+# header is older. Bind all renderer consumers to the selected header.
+$(SPRITE_STAMP): FORCE $(if $(PRIVATE_SPRITE_DIR),$(PRIVATE_SPRITE_DIR)/picker_private_sprites.h,picker_sprites.h) | $(OUT)
+	@shasum -a 256 "$(filter-out FORCE,$^)" > "$@.tmp" && \
+	  { if cmp -s "$@.tmp" "$@"; then rm -f "$@.tmp"; else mv "$@.tmp" "$@"; fi; }
+
 all: $(OBJECTS) $(OUT)/host-preview $(OUT)/uefi-picker-test $(OUT)/pogo-uefi-kb-test $(OUT)/pogo-sm8750-test $(OUT)/pogo-uefi-platform-test $(OUT)/piano-tools-test $(OUT)/piano-gh-wdt-test
 
 clean:
-	rm -f $(OBJECTS) "$(OUT)/host-preview" "$(OUT)/host-preview-sanitized" \
+	rm -f "$(SPRITE_STAMP)" $(OBJECTS) "$(OUT)/host-preview" "$(OUT)/host-preview-sanitized" \
 	  "$(OUT)/uefi-picker-test" "$(OUT)/pogo-uefi-kb-test" "$(OUT)/pogo-sm8750-test" \
 	  "$(OUT)/pogo-uefi-platform-test" "$(OUT)/piano-tools-test" "$(OUT)/piano-gh-wdt-test"
 

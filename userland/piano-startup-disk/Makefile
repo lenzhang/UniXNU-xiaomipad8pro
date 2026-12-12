@@ -12,6 +12,7 @@ app:
 	install -m 755 "$(SCRATCH)/release/PianoStartupDisk" "$(APP)/Contents/MacOS/PianoStartupDisk"
 	install -m 644 "$(BOOTFLAG)" "$(APP)/Contents/Resources/bootflag.sh"
 	ditto "$(SCRATCH)/release/$(ICONS)" "$(APP)/Contents/Resources/$(ICONS)"
+	python3 ../../tooling/bootmenu/bake-assets.py --app-resources "$(APP)/Contents/Resources/$(ICONS)" $(SPRITE_FLAGS)
 	install -m 644 Info.plist "$(APP)/Contents/Info.plist"
 	codesign --force --sign - "$(APP)"
 
