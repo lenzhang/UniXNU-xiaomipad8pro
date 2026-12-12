@@ -6,7 +6,9 @@
 #include "NativeAdrenoDirectShared.h"
 #include "gb71_fixture.hpp"
 #include "texture.hpp"
-#include "transport.hpp"
+#include "mock.hpp"
+
+#include <cstdlib>
 
 #include <algorithm>
 #include <functional>
@@ -142,7 +144,7 @@ static bool gDirectCompute = true, gDirectRT = true;
 struct Session {
     explicit Session(detail::MockOptions options = {})
     {
-        io = detail::make_mock(options);
+        io = detail::make_counting_mock(options, packets);
         require(io->query(NativeAdrenoMethodQuery, params) == kIOReturnSuccess, "mock BO parameters");
         require(io->query(NativeAdrenoMethodGetDeviceInfo, info) == kIOReturnSuccess, "mock device info");
         require(native_adreno_direct_partition(info.va_start, info.va_size, 16384, &base, &bytes),
@@ -210,6 +212,7 @@ struct Session {
     uint64_t base = 0, bytes = 0;
     NativeAdrenoAbiParams params{};
     NativeAdrenoAbiDeviceInfo info{};
+    detail::MockPm4Stats packets;
     std::shared_ptr<detail::Transport> io;
     std::unique_ptr<Engine> legacy;
     std::unique_ptr<NBDirectComputeEngine> native;
@@ -234,7 +237,7 @@ static NBComputePipeline *pipeline(NSData *air, const Step& step)
 
 static std::array<uint64_t, 3> dispatch_size(direct::Size size) { return {size[0], size[1], size[2]}; }
 
-static void verify_routing(const Fixture& fixture, NSData *air)
+static void verify_routing(const Fixture& fixture, NSData *air, bool image_dependency = false)
 {
     size_t dispatched = 0;
     using Trace = std::pair<const Fixture&, size_t&>;
@@ -287,6 +290,15 @@ static void verify_routing(const Fixture& fixture, NSData *air)
     require(ordered.native_steps == 1 && dispatched == 0, "native work did not stay batched until submit");
     ordered.finish();
     require(dispatched == fixture.steps.size(), "one fence did not retire every GB7.1 dispatch");
+    const char* mode = std::getenv("PIANO_DIRECT_UCHE_BARRIER");
+    const bool turnip = mode && std::string_view(mode) == "turnip";
+    const auto& pm4 = session.packets;
+    const size_t dependencies = std::ranges::count(fixture.steps, true, &Step::dependency);
+    require(pm4.ibs == 1 && pm4.flush == 1 && pm4.timestamps == 1, "missing IB epilogue");
+    require(pm4.cche == (turnip ? dependencies : 0) &&
+            pm4.invalidate == (turnip ? 0 : dependencies) &&
+            pm4.clean == (turnip ? size_t(image_dependency) : dependencies), "wrong compute cache barrier");
+    require(pm4.idle >= 2 * pm4.cche && pm4.me == (turnip ? 0 : pm4.idle), "wrong stage waits");
 }
 
 static void verify_partition()
@@ -401,8 +413,19 @@ int main(int argc, char **argv)
                 verify_partition();
             else if (test == "mixed")
                 verify_mixed(air);
-            else
-                verify_routing(make_fixture(test), air);
+            else {
+                auto fixture = make_fixture(test);
+                verify_routing(fixture, air);
+                if (test == "horizon-detection") {
+                    // Preserve a pending image store across an independent
+                    // buffer launch, then read the destination as a texture.
+                    auto consume = fixture.steps.front();
+                    std::swap(consume.textures[0], consume.textures[1]);
+                    consume.dependency = true;
+                    fixture.steps = {fixture.steps.front(), fixture.steps.back(), consume};
+                    verify_routing(fixture, air, true);
+                }
+            }
             return 0;
         } catch (const std::exception& failure) {
             std::cerr << failure.what() << '\n';

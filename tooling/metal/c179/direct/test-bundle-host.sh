@@ -43,16 +43,37 @@ case $# in
     else
         set -- bgra hdr mesh msaa mixed source generic-private enqueue unsupported timeout pure-default master linked
     fi
-    set -- "$@" xr10 rt rt-fuse real-mtldevice drawable large-buffer heaps batched pipeline pipeline-busy pipeline-timeout window window-busy window-timeout window-joined window-joined-busy window-joined-timeout window-joined-split-timeout hazard-serial hazard-concurrent hazard-offset scratch isolate binding-reuse binding-heap vector-triad-source subgroup-budget \
+    set -- "$@" xr10 rt rt-fuse real-mtldevice drawable large-buffer heaps batched pipeline pipeline-busy pipeline-timeout window window-busy window-timeout window-joined window-joined-busy window-joined-timeout window-joined-split-timeout hazard-serial hazard-concurrent hazard-offset uche-full uche-turnip uche-128 scratch isolate binding-reuse binding-heap vector-triad-source subgroup-budget \
         mps-convolution mps-matrix mps-edge mps-depthwise mps-super-resolution cycles-Blender cycles-geekbench_aarch64 cycles-WindowServer cycles-PianoGpuBench cycles-Blender-helper ;;
 esac
+run_bundle_case() {
+    env -u PIANO_DIRECT_UCHE_BARRIER -u PIANO_METAL_DIRECT -u PIANO_METAL_DIRECT_COMPUTE -u PIANO_METAL_DIRECT_RENDER -u NMB_DEVICE_BASE_NSOBJECT \
+        -u PIANO_DIRECT_PIPELINE_DISPATCHES -u PIANO_DIRECT_PIPELINE_PASSES -u PIANO_DIRECT_COALESCE_COMMANDS \
+        -u PIANO_DIRECT_ISOLATE_KERNELS -u PIANO_DIRECT_COMPUTE_DEPTH -u PIANO_DIRECT_MERGE_PASSES -u PIANO_DIRECT_MAX_DISPATCHES -u PIANO_DIRECT_FENCE_TIMEOUT_MS \
+        DYLD_INSERT_LIBRARIES="$out/phase3-iokit.dylib" \
+        PIANO_PHASE3_HOST_TMP="$out/tmp/" CFFIXED_USER_HOME="$out/home" TMPDIR="$out/tmp/" NATIVE_METAL_NO_SHADER_CACHE=1 \
+        ${options[@]+"${options[@]}"} \
+        PIANO_METAL_DIRECT_RT="$rt" PIANO_DIRECT_RENDER_MODE=auto TU_DARWIN_VIRTGPU=0 \
+        "$out/direct-bundle-host" "$bundle" "$build/src/piano-direct-a830/render/DirectRenderTests.metallib" \
+        "$build/src/piano-direct-a830/gb71_compute.metallib" \
+        "$build/src/piano-direct-a830/generic_private.metallib" "$scenario"
+}
 passed=0
 for scenario; do
     options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1 NMB_DEVICE_BASE_NSOBJECT=1)
     rt=0
+    test_name=$scenario
     case "$scenario" in
         rt|rt-fuse) rt=1 ;;
         isolate) options+=(PIANO_DIRECT_COMPUTE_DEPTH=2 PIANO_DIRECT_MERGE_PASSES=1 PIANO_DIRECT_ISOLATE_KERNELS=other,spill) ;;
+        uche-full|uche-turnip|uche-128)
+            mode=turnip
+            if [ "$scenario" = uche-full ]; then mode=full; fi
+            options+=(PIANO_DIRECT_UCHE_BARRIER="$mode" PIANO_DIRECT_TRACE_COMPUTE=1
+                PIANO_DIRECT_PIPELINE_PASSES=1 PIANO_DIRECT_PIPELINE_DISPATCHES=1
+                PIANO_DIRECT_COMPUTE_DEPTH=2 PIANO_DIRECT_MAX_DISPATCHES=128)
+            scenario=hazard-serial
+            if [ "$test_name" = uche-128 ]; then scenario=binding-reuse; fi ;;
         hazard-*) options+=(PIANO_DIRECT_PIPELINE_PASSES=1 PIANO_DIRECT_PIPELINE_DISPATCHES=1) ;;
         window*)
             options+=(PIANO_DIRECT_COMPUTE_DEPTH=4 PIANO_DIRECT_MAX_DISPATCHES=64 PIANO_DIRECT_PIPELINE_DISPATCHES=1)
@@ -73,21 +94,35 @@ for scenario; do
         icb-shareable) options=(NMB_DEVICE_BASE_NSOBJECT=1) ;;
         cycles-*) options=() ;;
     esac
-    echo "$arch ${PIANO_BUNDLE_SANITIZE:-none} $scenario"
+    echo "$arch ${PIANO_BUNDLE_SANITIZE:-none} $test_name"
     # Keep MPSGraph's pipeline cache separate for the two devices.
     if [ "$scenario" = mps-edge ] || [ "$scenario" = mps-depthwise ]; then
         "$out/direct-bundle-host" --apple-graph "$scenario"
     fi
-    env -u PIANO_METAL_DIRECT -u PIANO_METAL_DIRECT_COMPUTE -u PIANO_METAL_DIRECT_RENDER -u NMB_DEVICE_BASE_NSOBJECT \
-        -u PIANO_DIRECT_PIPELINE_DISPATCHES -u PIANO_DIRECT_PIPELINE_PASSES -u PIANO_DIRECT_COALESCE_COMMANDS \
-        -u PIANO_DIRECT_ISOLATE_KERNELS -u PIANO_DIRECT_COMPUTE_DEPTH -u PIANO_DIRECT_MERGE_PASSES -u PIANO_DIRECT_MAX_DISPATCHES -u PIANO_DIRECT_FENCE_TIMEOUT_MS \
-        DYLD_INSERT_LIBRARIES="$out/phase3-iokit.dylib" \
-        PIANO_PHASE3_HOST_TMP="$out/tmp/" CFFIXED_USER_HOME="$out/home" TMPDIR="$out/tmp/" NATIVE_METAL_NO_SHADER_CACHE=1 \
-        ${options[@]+"${options[@]}"} \
-        PIANO_METAL_DIRECT_RT="$rt" PIANO_DIRECT_RENDER_MODE=auto TU_DARWIN_VIRTGPU=0 \
-        "$out/direct-bundle-host" "$bundle" "$build/src/piano-direct-a830/render/DirectRenderTests.metallib" \
-        "$build/src/piano-direct-a830/gb71_compute.metallib" \
-        "$build/src/piano-direct-a830/generic_private.metallib" "$scenario"
+    case "$test_name" in
+        uche-*)
+            trace="$out/$test_name.log"
+            run_bundle_case >"$trace" 2>&1 || { tail -30 "$trace"; exit 1; }
+            grep -m 1 '^mock-pm4 ' "$trace" || { tail "$trace"; exit 1; }
+            # Count decoded primary packets, independent of the engine's trace.
+            awk -v name="$test_name" '
+                /^mock-pm4 / {
+                    for (i = 2; i <= NF; ++i) {
+                        split($i, f, "=")
+                        n[f[1]] += f[2]
+                    }
+                }
+                END {
+                    if (name == "uche-full")
+                        ok = n["clean"] == 11 && n["invalidate"] == 11 && !n["cche"] && n["me"] == 11 && n["idle"] == 11
+                    else if (name == "uche-turnip")
+                        ok = n["clean"] == 2 && n["invalidate"] == 1 && n["cche"] == 10 && n["me"] == 1 && n["idle"] == 21
+                    else
+                        ok = n["flush"] == 96 && n["cche"] == 96 * 127 && n["idle"] == 2 * n["cche"] && !n["me"] && !n["invalidate"] && !n["clean"]
+                    exit !ok
+                }' "$trace" || { tail -30 "$trace"; exit 1; } ;;
+        *) run_bundle_case ;;
+    esac
     passed=$((passed + 1))
 done
 echo "PASS $passed bundle cases"
