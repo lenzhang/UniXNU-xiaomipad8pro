@@ -32,7 +32,7 @@ void pf_serve_close(PfServe *c) {
         c->fs.close(c->fs.ctx, c->file[i].fh);
         c->file[i].used = 0;
     }
-    for (uint32_t i = 0; i < PF_SERVE_MAPS; ++i) c->map[i].used = 0;
+    for (uint32_t i = 0; i < PF_SERVE_MAPS; ++i) c->map[i].used = c->map[i].kept = 0;
 }
 
 int pf_filemap_copy(const PfFs *fs, void *fh, uint64_t size, uint8_t *dma, uint8_t *scratch, uint32_t scratch_bytes) {
@@ -279,6 +279,7 @@ static int32_t std_fopen_fd(PfServe *c, const PfCall *k) {
     PfServeMap *slot = &c->map[i];
     slot->size = size;
     slot->used = 1;
+    slot->kept = 0;
     c->opens++;
     c->file_maps++;
     c->reads++;
@@ -288,16 +289,29 @@ static int32_t std_fopen_fd(PfServe *c, const PfCall *k) {
     return PF_OK;
 }
 
+int pf_unmap_outcome(int transport, int32_t dsp_status, int dma_uncertain) {
+    return transport || dsp_status || dma_uncertain ? PF_UNMAP_KEPT : PF_UNMAP_RELEASED;
+}
+
+/* fclose_fd (35): the unmap is acknowledged before this reply (fileunmap is synchronous). The DSP's side of the
+ * file is closed either way, so the answer is PF_OK; an unproven unmap only pins the span (the slot is kept, never
+ * matched or reused again) until the PD's release proves the pages are the host's. */
 static int32_t std_fclose_fd(PfServe *c, const PfCall *k) {
     if (k->in_count < 1 || k->in[0].n < 8) return PF_EBADPARM;
     const int32_t fd = (int32_t)g32(k->in[0].p + 4);
     for (uint32_t i = 0; i < PF_SERVE_MAPS; ++i) {
         PfServeMap *slot = &c->map[i];
-        if (!slot->used || slot->fd != fd) continue;
+        if (!slot->used || slot->kept || slot->fd != fd) continue;
         const int rc = c->fs.fileunmap ? c->fs.fileunmap(c->fs.ctx, fd, slot->pool_off, slot->aligned_bytes,
-                                                       slot->dsp_vaddr) : 0;
-        slot->used = 0;
-        return rc ? PF_EFAILED : PF_OK;
+                                                       slot->dsp_vaddr) : PF_UNMAP_KEPT;
+        if (rc == PF_UNMAP_RELEASED) {
+            slot->used = 0;
+            c->file_unmaps++;
+        } else {
+            slot->kept = 1;
+            c->file_unmaps_kept++;
+        }
+        return PF_OK;
     }
     return PF_EBADPARM;
 }

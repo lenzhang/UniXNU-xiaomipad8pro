@@ -1318,11 +1318,25 @@ static int testFileUnmap(void *ctx, int32_t fd, uint64_t off, uint64_t bytes, ui
     CHECK_EQ(pf_get64(req + 8), 0x123456780000ull + off);
     CHECK_EQ(pf_get64(req + 16), bytes);
     if (state.failUnmap) {
+        // The DSP did not acknowledge INIT_MEM_UNMAP: the span stays the DSP's, never the pool's.
         state.quarantined = true;
-        return EIO;
+        return PF_UNMAP_KEPT;
     }
     CHECK_S(pf_pool_free(&state.pool, off, bytes), 0);
-    return 0;
+    return PF_UNMAP_RELEASED;
+}
+
+// fclose_fd's unmap decision (pad1 m187, PROTO-ccai-fastrpc-040d): the span goes back to the pool only on a
+// completed INIT_MEM_UNMAP the DSP answered 0 with certain DMA; a timeout, a channel error, the exiting PD's
+// 0x8000040d or a quarantined pool keep it pinned.
+static void unmap_outcome()
+{
+    CHECK_EQ(pf_unmap_outcome(0, 0, 0), PF_UNMAP_RELEASED);
+    CHECK_EQ(pf_unmap_outcome(ETIMEDOUT, 0, 0), PF_UNMAP_KEPT);
+    CHECK_EQ(pf_unmap_outcome(EPIPE, 0, 0), PF_UNMAP_KEPT);
+    CHECK_EQ(pf_unmap_outcome(0, (int32_t)0x8000040du, 0), PF_UNMAP_KEPT);
+    CHECK_EQ(pf_unmap_outcome(0, PF_EBADPARM, 0), PF_UNMAP_KEPT);
+    CHECK_EQ(pf_unmap_outcome(0, 0, 1), PF_UNMAP_KEPT);
 }
 
 // The invoke tid: the DSP shell spawns one user thread per tidA it has not seen and keeps it for the PD's life,
@@ -1762,13 +1776,51 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
     state.zeroMap = false;
     open(string(kStreamPath), read);
     checkReply(0, residentBytes, gVnode);
+    // An unacknowledged INIT_MEM_UNMAP (pad1 m187's DSP could not have been told): the DSP's side of the file is
+    // closed, so fclose_fd still answers PF_OK, but the span stays allocated and the slot stays held (kept) and
+    // never matches or maps again until the PD release clears it.
     state.failUnmap = true;
-    close(PF_SERVE_MAP_FD_BASE, PF_EFAILED);
-    CHECK(!c.map[0].used);
+    const unsigned keptBefore = c.file_unmaps_kept;
+    close(PF_SERVE_MAP_FD_BASE);
+    CHECK_EQ(c.out_length, 0);
+    CHECK(c.map[0].used);
+    CHECK(c.map[0].kept);
+    CHECK_EQ(c.file_unmaps_kept, keptBefore + 1);
     CHECK(state.quarantined);
     CHECK_EQ(state.pool.used_bytes, residentBytes + 0x2000);
     CHECK(pf_pool_holds(&state.pool, residentBytes, 0x2000));
     close(PF_SERVE_MAP_FD_BASE, PF_EBADPARM);
+    CHECK(c.map[0].kept);
+    CHECK_EQ(state.pool.used_bytes, residentBytes + 0x2000);
+    // A kept slot is never handed out again: the next map takes slot 1 and a fresh span.
+    state.quarantined = false;
+    state.failUnmap = false;
+    open(string(kStreamPath), read);
+    checkReply(1, residentBytes + 0x2000, gVnode);
+    CHECK(c.map[0].kept);
+    close(PF_SERVE_MAP_FD_BASE + 1);
+    CHECK(!c.map[1].used);
+    CHECK_EQ(state.pool.used_bytes, residentBytes + 0x2000);
+    // Every slot kept: further opens fall back to streams, nothing maps over a pinned span.
+    state.failUnmap = true;
+    for (unsigned slot = 1; slot < PF_SERVE_MAPS; ++slot) {
+        state.quarantined = false;
+        open(string(kStreamPath), read);
+        checkReply(slot, residentBytes + slot * 0x2000, gVnode);
+        close(PF_SERVE_MAP_FD_BASE + slot);
+        CHECK(c.map[slot].kept);
+    }
+    state.quarantined = false;
+    state.failUnmap = false;
+    expectFallback(string(kStreamPath), gVnode);
+    CHECK_EQ(state.pool.used_bytes, residentBytes + PF_SERVE_MAPS * 0x2000);
+    // The PD release (stopServe) frees the used slots' spans, then pf_serve_close forgets them.
+    for (const auto &slot : c.map)
+        if (slot.used) CHECK_EQ(pf_pool_free(&state.pool, slot.pool_off, slot.aligned_bytes), 0);
+    pf_serve_close(&c);
+    for (const auto &slot : c.map) CHECK(!slot.used && !slot.kept);
+    CHECK_EQ(state.pool.used_bytes, residentBytes);
+    pf_serve_init(&c, &state.fs, "/npu");
 
     // Closing the reverse service drops its bookkeeping without invoking a dead DSP.
     initPool();
@@ -1802,9 +1854,40 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
             CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN + 4), PF_OK);
             CHECK_EQ(next[1].length, expectedBytes);
         };
-        const unsigned connections = scenario == Dependency ? 100 : 2;
-        const unsigned unmappedBefore = state.unmapCalls;
+        // Skeleton is pad1 m187's exact path (fclose_fd of the skeleton inside the dlopen): 100 loops, the
+        // brief's gate. Every 20th loop is preceded by a missing-module open on the same PD (5 negative loops).
+        const unsigned connections = scenario == LateDependency ? 2 : 100;
+        const unsigned unmappedBefore = state.unmapCalls, missingBefore = c.missing;
+        unsigned negatives = 0;
         for (unsigned connection = 0; connection < connections; ++connection) {
+            if (scenario == Skeleton && connection % 20 == 0) {
+                // remote_handle_open("missing"): the reverse fopen_with_env_fd fails PF_EFAILED with no map, no
+                // span, no unmap; the DSP answers the forward open with its dlerr and the PD stays up.
+                uint8_t prim[16]{}, out[8]{}, errText[64]{};
+                const PfBuf missing = string("missing");
+                pf_put32(prim, missing.n);
+                pf_put32(prim + 4, sizeof errText);
+                const unsigned maps = state.mapCalls, unmaps = state.unmapCalls;
+                const uint64_t used = state.pool.used_bytes;
+                CHECK_EQ(forward(0, pf_sc(0, 2, 2), {{0, prim, 8, 0, 0}, {0, missing.p, missing.n, 0, 0},
+                                 {0, out, 8, 0, 1}, {0, errText, sizeof errText, 0, 1}}, false, [&](auto arg) {
+                    openEnv(string("libmissing_skel.so"), string(";"), read, PF_EFAILED);
+                    PfWireArg next[4];
+                    pf_next2_prepare(arena, pf_dsp_addr(PF_BANK, state.pool.base), ++c.rctx, c.result,
+                                     view.shadow + PF_SERVE_IN_CAPACITY, c.out_length, next);
+                    CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN + 4), PF_EFAILED);
+                    CHECK_EQ(next[1].length, 0);
+                    pf_put32(arg(2), 0);
+                    pf_put32(arg(2) + 4, 110);
+                }), 0);
+                CHECK_EQ(pf_get32(out), 0);
+                CHECK_EQ(pf_get32(out + 4), 110);
+                CHECK_EQ(state.mapCalls, maps);
+                CHECK_EQ(state.unmapCalls, unmaps);
+                CHECK_EQ(state.pool.used_bytes, used);
+                for (const auto &map : c.map) CHECK(!map.used);
+                ++negatives;
+            }
             // Model IOServiceOpen's admission check against the existing service.
             CHECK(!state.quarantined);
             const TestVnode &node = scenario == Skeleton ? gVnode : gLargeVnode;
@@ -1823,7 +1906,15 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
                 CHECK_EQ(pf_get32(call.out[0].p + 4), node.size);
                 reverseReply(16);
                 if (scenario == Skeleton) {
+                    const unsigned unmaps = state.unmapCalls;
+                    const uint64_t spanOff = c.map[0].pool_off, spanBytes = c.map[0].aligned_bytes;
+                    const uint64_t usedMapped = state.pool.used_bytes;
                     close(PF_SERVE_MAP_FD_BASE);
+                    // The unmap was acknowledged and the span given back BEFORE the NEXT2 carries the reply.
+                    CHECK_EQ(state.unmapCalls, unmaps + 1);
+                    CHECK(!c.map[0].used);
+                    CHECK(!pf_pool_holds(&state.pool, spanOff, spanBytes));
+                    CHECK_EQ(state.pool.used_bytes, usedMapped - spanBytes);
                     reverseReply(0);
                 } else {
                     const PfBuf stream = string(kStreamPath);
@@ -1895,6 +1986,10 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
         CHECK_EQ(state.pool.allocs, state.pool.frees + 1);
         CHECK_EQ(c.file_maps, connections);
         CHECK_EQ(state.unmapCalls - unmappedBefore, connections);
+        CHECK_EQ(c.file_unmaps, connections);
+        CHECK_EQ(c.file_unmaps_kept, 0);
+        CHECK_EQ(negatives, scenario == Skeleton ? 5u : 0u);
+        CHECK_EQ(c.missing - missingBefore, negatives);
         CHECK_EQ(c.unknown, 0);
         pf_serve_close(&c);
     }
@@ -1939,9 +2034,9 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
     CHECK_EQ(pf_get32(secondOpen.data() + 16), PF_SERVE_ERROR_BYTES);
     const uint32_t callsBefore = c.calls;
 
-    // The file's fclose_fd: answered PF_OK with no out bytes, its span reclaimed by the unmap itself, and
-    // the NEXT2 that carries the reply is ready at once (the kernel sends its INIT_MEM_UNMAP notice only
-    // after this NEXT2 has been answered, so the reply can never be gated behind that round trip).
+    // The file's fclose_fd: INIT_MEM_UNMAP is sent and acknowledged inside the call (Android's apps_std_fclose_fd
+    // order), so by the time the NEXT2 carrying the PF_OK reply is prepared the DSP has dropped the map and the
+    // span is back in the pool. Nothing is deferred behind a NEXT2 that may park (pad1 m187).
     c.rctx = 0x38b;
     const unsigned teardownUnmaps = state.unmapCalls;
     close(PF_SERVE_MAP_FD_BASE);
@@ -2259,6 +2354,7 @@ int main(int argc, char **argv)
             loader_fd_map(elf, libcxx);
         }
     }
+    unmap_outcome();
     wire_tids();
     reply_wakes();
     late_inline_reply();

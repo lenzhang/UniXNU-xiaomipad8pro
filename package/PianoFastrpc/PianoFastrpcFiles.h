@@ -56,9 +56,18 @@ typedef struct {
 
 typedef struct {
     uint8_t used;
+    uint8_t kept;      /* closed, but the DSP did not acknowledge the unmap: the span stays pinned until PD release */
     int32_t fd;
     uint64_t pool_off, aligned_bytes, size, dsp_vaddr;
 } PfServeMap;
+
+/* fileunmap's answers. RELEASED: the DSP acknowledged INIT_MEM_UNMAP and the pool span is free again. KEPT: the
+ * unmap was not proven (transport error, timeout or a DSP refusal), so the DSP may still own the pages: the span
+ * stays allocated and its slot is never reused until the PD is released (stopServe frees used slots then). */
+enum {PF_UNMAP_RELEASED = 0, PF_UNMAP_KEPT = 1};
+/* The kernel's decision after its synchronous INIT_MEM_UNMAP: RELEASED only when the invoke completed (transport 0),
+ * the DSP answered 0 and the DMA state is certain; every other outcome keeps the span pinned. */
+int pf_unmap_outcome(int transport, int32_t dsp_status, int dma_uncertain);
 
 typedef struct {
     void *ctx;
@@ -75,9 +84,11 @@ typedef struct {
     int (*memmap)(void *ctx, uint64_t len, uint64_t *pa, uint64_t *dsp_vaddr);
     /* Return PF_OK on success, PF_EUNSUPPORTED for local resource limits before a management RPC,
      * or PF_EFAILED for I/O or channel failures. The file handle is valid only during filemap.
-     * fileunmap owns the DMA span after a successful map: the kernel's reclaims it and answers PF_OK
-     * with no forward round trip, parking its INIT_MEM_UNMAP notification for the next NEXT2 pull, so
-     * the shell's dlclose is never gated on an ack its teardown thread cannot make. */
+     * fileunmap owns the DMA span after a successful map. It runs the shell's fclose_fd contract the way
+     * Android's apps_std_fclose_fd does: INIT_MEM_UNMAP is sent and acknowledged BEFORE the method-35 reply
+     * goes back, and only an acknowledged unmap returns the span to the pool (PF_UNMAP_RELEASED); anything
+     * else answers PF_UNMAP_KEPT and the span stays pinned. The shell's loader is built against that order:
+     * a parked notice never reached the DSP on pad1 (m187) and the PD exited at the module's close. */
     int (*filemap)(void *ctx, int32_t fd, void *fh, uint64_t size, uint64_t *pool_off,
                    uint64_t *aligned_bytes, uint64_t *dsp_vaddr);
     int (*fileunmap)(void *ctx, int32_t fd, uint64_t pool_off, uint64_t aligned_bytes, uint64_t dsp_vaddr);
@@ -100,6 +111,7 @@ typedef struct {
     uint32_t calls, opens, missing, reads, refused, unknown;
     uint32_t unknown_handle, unknown_method, unknown_call;
     uint32_t file_maps, file_map_fallbacks;
+    uint32_t file_unmaps, file_unmaps_kept;   /* fclose_fd unmaps the DSP acknowledged / did not prove */
     uint64_t bytes;
 } PfServe;
 
