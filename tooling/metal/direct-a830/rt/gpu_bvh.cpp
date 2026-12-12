@@ -214,7 +214,8 @@ void levels(GpuBvhPlan& plan, GpuBvhParameters p, const Layout& layout, bool enc
 
 void sort(GpuBvhPlan& plan, GpuBvhParameters& p, const Layout& layout)
 {
-    if (!p.count)
+    // A sole leaf has implicit ID zero. There is no Morton ordering to compute.
+    if (p.count <= 1)
         return;
     levels(plan, p, layout, false);
     p.bounds = layout.levels.size() == 1 ? p.raw_bounds : 0;
@@ -236,7 +237,8 @@ GpuBvhPlan geometry_plan(const GpuGeometry& geometry, const GpuBvhRanges& ranges
     check_aliases(ranges, scratch | dst | (p.count ? input : 0) |
                          (p.count && p.index_kind ? aux : 0));
     GpuBvhPlan plan;
-    if (!refit) {
+    // encode_geometry already computes the leaf bounds for the header.
+    if (!refit && p.count > 1) {
         pass(plan, Kernel::geometry_bounds, p.count, scratch | input | aux, p);
         sort(plan, p, l);
     }

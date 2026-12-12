@@ -552,7 +552,7 @@ kernel void bvh_encode_geometry(device uint* scratch [[buffer(0)]], device uint*
     const uint type = geometry_type(p);
     uint id = invalid;
     if (!p.refit)
-        id = scratch[p.keys_in + 2 * i + 1];
+        id = p.count == 1 ? 0u : scratch[p.keys_in + 2 * i + 1];
     else if (valid_refit(dst, p) && (dst[offset + 15] & ~type_nonopaque) == (type & ~type_nonopaque))
         id = dst[offset];
     const auto leaf = geometry_leaf(data, indices, p, id);
@@ -567,7 +567,7 @@ kernel void bvh_encode_instances(device uint* scratch [[buffer(0)]], device uint
     const auto p = *params;
     if (i >= p.count)
         return;
-    const uint id = scratch[p.keys_in + 2 * i + 1];
+    const uint id = p.count == 1 ? 0u : scratch[p.keys_in + 2 * i + 1];
     const uint node = p.leaf_first + i;
     const Bounds box = load_bounds(scratch, p.raw_bounds + id * bounds_words);
     store_bounds(scratch, node * bounds_words, box);

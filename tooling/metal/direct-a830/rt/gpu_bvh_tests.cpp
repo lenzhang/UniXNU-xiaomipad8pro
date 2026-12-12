@@ -84,6 +84,17 @@ void check_sizes()
     ranges[bvh_input] = {0x300000000, 128};
     ranges[bvh_aux] = {0x400000000, 44};
     REQUIRE(!plan_blas(indexed, ranges).empty());
+    const auto singleton = plan_blas({1}, ranges);
+    REQUIRE(singleton.size() == 2);
+    REQUIRE(singleton.front().kernel == GpuBvhKernel::encode_geometry);
+    REQUIRE(singleton.back().kernel == GpuBvhKernel::header);
+    auto tlas_ranges = ranges;
+    tlas_ranges[bvh_aux].bytes = 256;
+    const auto instance = plan_tlas({1}, tlas_ranges);
+    REQUIRE(instance.size() == 3);
+    REQUIRE(instance.front().kernel == GpuBvhKernel::instance_bounds);
+    REQUIRE(instance[1].kernel == GpuBvhKernel::encode_instances);
+    REQUIRE(instance.back().kernel == GpuBvhKernel::header);
     auto broken = ranges;
     broken[bvh_aux].bytes -= 4;
     rejects([&] { plan_blas(indexed, broken); });
