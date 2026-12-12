@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* PianoAudio owns the pinned binary for the boot. PianoSensors owns the
  * ADSP FastRPC channel. Neither kext waits for the other's start method. */
 #pragma once

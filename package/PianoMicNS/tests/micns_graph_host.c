@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Drive the AudioLive graph simulator and the real virtual input core from
 // the same tap. Only the synthetic DSP replies and the clock are fixtures.
 // Build through run-micns-host.sh with a counter at the RNNoise entry.
