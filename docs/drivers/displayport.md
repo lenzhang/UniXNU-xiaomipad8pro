@@ -292,7 +292,9 @@ empty or multi-sink branch parks the stream. The model retries each 16-byte EDID
 timeout. The adapter owns stream, PHY and AUX cleanup. [Hotplug model](../../package/PianoDp/DpHotplug.h)
 
 The EDID parser checks the declared block count and every 128-byte checksum, including CTA-861 extensions. It decodes CTA SVDs
-and audio flags, HDMI VSDB video codes, and DisplayID Type I and VII timings and tile topology. The timing builder returns up to
+and audio flags, HDMI VSDB video codes, and DisplayID Type I and VII timings and tile topology. As in Linux `drm_displayid.c`,
+a DisplayID section may declare its whole payload and zero-fill it (a zero remainder shorter than a block header ends it), carry
+any product type, and follow another section that announced no continuation. The timing builder returns up to
 16 distinct progressive RGB 8 bpc timings in detailed-timing order followed by video-code order. It filters out 4:2:0-only
 entries and multi-tile displays, and applies the 3840×2160 raster and 594 MHz pixel-clock limits. CTA UHD60 (VIC 97/107) uses
 594 MHz × 24 bits = 14.256 Gbit/s. Four HBR2 lanes supply 17.28 Gbit/s before the two-symbol reserve per 64-symbol TU. Two HBR3

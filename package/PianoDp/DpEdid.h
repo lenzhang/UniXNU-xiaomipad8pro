@@ -325,7 +325,12 @@ inline EdidStatus parseDisplayId(EdidInfo &info, const uint8_t *block)
 
   const unsigned version = block[1] >> 4;
   for (size_t offset = 5; offset < end;) {
-    if (end - offset < 3) return EdidStatus::BadExtension;
+    // Sinks declare the whole 121-byte payload and zero-fill what their blocks leave (empty tag-0 blocks of 3 bytes); a zero
+    // remainder shorter than a block header ends the section, as in Linux's displayid_iter_block. Other bytes stay malformed.
+    if (end - offset < 3) {
+      if (!allZero(block + offset, end - offset)) return EdidStatus::BadExtension;
+      break;
+    }
     const unsigned tag = block[offset], revision = block[offset + 1], length = block[offset + 2];
     offset += 3;
     if (length > end - offset) return EdidStatus::BadExtension;
@@ -405,12 +410,14 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
     if (!block[0]) return EdidStatus::BadExtension;
     if (block[0] == 2) status = parseCta(parsed, block);
     if (block[0] == 0x70) {
-      if (!displayIdVersion) {
-        if (!block[1] || !block[3]) return EdidStatus::BadExtension;
+      // A block that no earlier section announced starts a section of its own (Linux reads every DisplayID extension and
+      // checks neither the product type nor the extension count: sinks ship product type 0 in a lone base section).
+      if (!displayIdSectionsLeft) {
+        if (!block[1]) return EdidStatus::BadExtension;
         displayIdVersion = block[1];
         displayIdSectionsLeft = block[4];
       } else {
-        if (!displayIdSectionsLeft || block[1] != displayIdVersion || block[3] || block[4])
+        if (block[1] != displayIdVersion || block[3] || block[4])
           return EdidStatus::BadExtension;
         --displayIdSectionsLeft;
       }

@@ -419,6 +419,44 @@ static void testDisplayId()
   full[2] = 122;
   seal(full.data());
   CHECK(parse(full) == Edid::BadExtension);
+
+  // Sections as sinks ship them (Linux drm_displayid.c accepts each): the full 121-byte payload declared and zero-filled after
+  // the blocks (a remainder shorter than a block header), product type 0 in a lone section, and two sections that each announce
+  // no continuation. Non-zero bytes in a short remainder stay malformed.
+  for (bool type7 : {false, true}) {
+    const auto timing = displayIdTimingBlock(type7);
+    for (uint8_t payload : {uint8_t(timing[2] + 1), uint8_t(timing[2] + 2), uint8_t(121)}) {
+      auto padded = timing;
+      padded[5 + timing[2]] = 0;   // the old checksum byte is padding now
+      padded[2] = payload;
+      sealDisplayId(padded);
+      CHECK(parse(padded) == Edid::Ok && info.modeCount == 2);
+      CHECK(sameTiming(info.modes[1].timing, type7 ? k1440p120 : k1440p60));
+      if ((payload - timing[2]) % 3 == 0) continue;
+      padded[5 + payload - 1] = 0x01;   // the last payload byte: junk where padding belongs
+      sealDisplayId(padded);
+      CHECK(parse(padded) == Edid::BadExtension && !info.modeCount);
+    }
+    auto anyProduct = timing;
+    anyProduct[3] = 0;
+    sealDisplayId(anyProduct);
+    CHECK(parse(anyProduct) == Edid::Ok && info.modeCount == 2);
+    auto padded = anyProduct;
+    padded[5 + timing[2]] = 0;
+    padded[2] = 121;
+    sealDisplayId(padded);
+    const auto two = wireEdid({baseBlock(k1080p60, 2), timing, padded});
+    CHECK(parseEdid(two.data(), two.size(), info) == Edid::Ok && info.modeCount == 3);
+    auto announcing = timing;
+    announcing[4] = 2;   // announces two continuations, only one follows
+    sealDisplayId(announcing);
+    const auto missing = wireEdid({baseBlock(k1080p60, 2), announcing, padded});
+    CHECK(parseEdid(missing.data(), missing.size(), info) == Edid::BadExtension && !info.modeCount);
+    auto version = timing;
+    version[1] = 0;
+    sealDisplayId(version);
+    CHECK(parse(version) == Edid::BadExtension);
+  }
 }
 
 static void testModeBudget()
