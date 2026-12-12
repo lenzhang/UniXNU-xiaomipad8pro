@@ -215,6 +215,22 @@ tile_input(nir_instr *instr)
    }
 }
 
+/* Once tile_counter has established the exit, require that this is the
+ * only branch, with just a break on one side and nothing on the other. */
+static bool
+straight_tile_loop(nir_loop *loop)
+{
+   nir_block *body = nir_loop_first_block(loop);
+   nir_if *exit_if = nir_block_get_following_if(body);
+   if (!exit_if || nir_cf_node_next(&exit_if->cf_node) != &nir_loop_last_block(loop)->cf_node ||
+       !exec_list_is_empty(&nir_loop_last_block(loop)->instr_list) ||
+       !nir_cf_node_is_last(&nir_if_first_else_block(exit_if)->cf_node) ||
+       !exec_list_is_empty(&nir_if_first_else_block(exit_if)->instr_list) ||
+       !exec_list_is_singular(&nir_if_first_then_block(exit_if)->instr_list))
+      return false;
+   return true;
+}
+
 /* Only the first, straight-line fill loop can qualify. No earlier shared
  * accesses, communication, writes to other spaces, or intervening reads.
  * All lanes still rendezvous before any consumer can observe the tile. */
@@ -235,15 +251,9 @@ remove_tile_fill_barriers(nir_shader *nir)
       if (!tile_input(instr))
          return false;
 
-   nir_block *body = nir_loop_first_block(loop);
-   nir_if *exit_if = nir_block_get_following_if(body);
-   if (!exit_if || nir_cf_node_next(&exit_if->cf_node) != &nir_loop_last_block(loop)->cf_node ||
-       !exec_list_is_empty(&nir_loop_last_block(loop)->instr_list) ||
-       !nir_cf_node_is_last(&nir_if_first_else_block(exit_if)->cf_node) ||
-       !exec_list_is_empty(&nir_if_first_else_block(exit_if)->instr_list) ||
-       !exec_list_is_singular(&nir_if_first_then_block(exit_if)->instr_list))
+   if (!straight_tile_loop(loop))
       return false;
-
+   nir_block *body = nir_loop_first_block(loop);
    const uint16_t *local = nir->info.workgroup_size;
    const unsigned sizes[4] = {local[0], local[1], local[2], count};
    struct tile_address tiles[8];
@@ -282,4 +292,64 @@ remove_tile_fill_barriers(nir_shader *nir)
       if (tile_barrier(instr))
          nir_instr_remove(instr);
    return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
+/* Expose independent shared loads to the scheduler without reassociating
+ * a reduction. Prepend seven iterations, feeding each loop-carried value
+ * from the preceding copy. The original iteration supplies all live-outs,
+ * the only exit comparison, and the original backedge. */
+static bool
+pipeline_tile_reads(nir_shader *nir, nir_loop *loop)
+{
+   const unsigned factor = 8;
+   uint32_t count;
+   if (loop->control == nir_loop_control_dont_unroll || !tile_counter(loop, &count) ||
+       count < 32 || count % factor || !straight_tile_loop(loop))
+      return false;
+   nir_block *body = nir_loop_first_block(loop);
+   nir_block *latch = nir_loop_last_block(loop);
+   nir_foreach_phi(phi, body) {
+      nir_def *next = nir_phi_get_src_from_block(phi, latch)->src.ssa;
+      if (nir_def_instr(next)->block != body || nir_def_instr_type(next) == nir_instr_type_phi)
+         return false;
+   }
+
+   unsigned size = 0, loads = 0;
+   nir_instr *first = NULL;
+   nir_foreach_instr(instr, body) {
+      if (++size > 20)
+         return false;
+      if (instr->type == nir_instr_type_phi)
+         continue;
+      if (!first)
+         first = instr;
+      if (instr->type == nir_instr_type_alu || instr->type == nir_instr_type_load_const)
+         continue;
+      if (instr->type != nir_instr_type_intrinsic)
+         return false;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_load_shared || nir_intrinsic_access(intr) ||
+          intr->def.bit_size != 32 || intr->def.num_components != 1)
+         return false;
+      ++loads;
+   }
+   if (loads != 2)
+      return false;
+
+   struct hash_table *map = _mesa_pointer_hash_table_create(NULL);
+   for (unsigned i = 1; i < factor; ++i) {
+      for (nir_instr *instr = first; instr; instr = nir_instr_next(instr))
+         nir_instr_insert_before(first, nir_instr_clone_deep(nir, instr, map));
+      nir_foreach_phi(phi, body) {
+         nir_def *next = nir_phi_get_src_from_block(phi, latch)->src.ssa;
+         nir_def *copy = _mesa_hash_table_search(map, next)->data;
+         _mesa_hash_table_insert(map, &phi->def, copy);
+      }
+   }
+   nir_foreach_phi(phi, body) {
+      nir_def *copy = _mesa_hash_table_search(map, &phi->def)->data;
+      nir_def_rewrite_uses_after_instr(&phi->def, copy, nir_instr_prev(first));
+   }
+   _mesa_hash_table_destroy(map, NULL);
+   return nir_progress(true, body->impl, nir_metadata_control_flow);
 }
