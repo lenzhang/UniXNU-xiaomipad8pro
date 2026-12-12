@@ -225,3 +225,59 @@ fold_air_span(nir_builder *b, nir_alu_instr *alu, void *unused)
    }
    return true;
 }
+
+/* Common immutable parameter reads across separate guarded tap blocks.
+ * Before lowering, the only use is the true arm of the same predicate
+ * that selects the constant word index. On false its value is dead. On
+ * true the original whole span fits. Keep each result mask and let
+ * Direct guard the single constant load independently, even for lanes
+ * which originally reached neither tap. Never speculate an alias fallback. */
+struct air_parameters {
+   uint32_t cached;
+   struct {
+      uint32_t slot, word;
+      nir_def *first, *common;
+   } reads[32];
+   unsigned count;
+};
+
+static bool
+share_air_parameters(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct air_parameters *params = data;
+   uint32_t slot, word;
+   unsigned n = intr->def.num_components;
+   if (intr->intrinsic != nir_intrinsic_load_ssbo || nir_intrinsic_access(intr) ||
+       intr->def.bit_size != 32 || n < 2 || n > 4 || nir_intrinsic_offset_shift(intr) != 2 ||
+       nir_intrinsic_align_mul(intr) < 4 || (nir_intrinsic_align_offset(intr) & 3) ||
+       !air_record(intr, &slot) || slot >= 32 || !(params->cached & (1u << slot)))
+      return false;
+
+   nir_def *idx = air_word_index(intr->src[1].ssa);
+   nir_def *guard = air_result_guard(&intr->def);
+   if (!tile_literal(tile_operand(idx, nir_op_bcsel, 1), &word) ||
+       !air_read_guard(idx, guard, slot, 4 * n))
+      return false;
+
+   for (unsigned i = 0; i < params->count; ++i) {
+      if (params->reads[i].slot != slot || params->reads[i].word != word ||
+          params->reads[i].first->num_components != n)
+         continue;
+      if (!params->reads[i].common) {
+         b->cursor = nir_before_impl(b->impl);
+         nir_def *record = nir_imm_ivec2(b, slot, 0);
+         params->reads[i].common = nir_load_ssbo(b, n, 32, record, nir_imm_int(b, word),
+                                                .align_mul = 4, .offset_shift = 2);
+         nir_def_rewrite_uses(params->reads[i].first, params->reads[i].common);
+      }
+      nir_def_rewrite_uses(&intr->def, params->reads[i].common);
+      return true;
+   }
+   if (params->count < ARRAY_SIZE(params->reads)) {
+      unsigned i = params->count++;
+      params->reads[i].slot = slot;
+      params->reads[i].word = word;
+      params->reads[i].first = &intr->def;
+   }
+   return false;
+}

@@ -515,6 +515,51 @@ check_record(enum record_case kind, unsigned size)
    ralloc_free(b.shader);
 }
 
+enum parameter_case { SAME_WORD, NO_CACHE, DIFFERENT_SLOT, DIFFERENT_WORD, OTHER_MASK,
+                      VOLATILE_READ, EXTRA_USE, INSUFFICIENT, SHIFTED, VARIABLE_WORD };
+
+static void
+check_parameter(enum parameter_case kind, unsigned n)
+{
+   nir_builder b = fixture();
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *cond = nir_ine_imm(&b, lane, 0);
+   nir_if *branch = nir_push_if(&b, cond);
+   for (unsigned i = 0; i < 2; ++i) {
+      if (i)
+         nir_push_else(&b, branch);
+      unsigned slot = i && kind == DIFFERENT_SLOT ? 2 : 1;
+      unsigned index = i && kind == DIFFERENT_WORD ? 8 : 4;
+      unsigned width = i && kind == INSUFFICIENT ? 4 : n * 4;
+      nir_def *record = nir_imm_ivec2(&b, slot, 0);
+      nir_def *len = nir_usub_sat(&b, nir_get_ssbo_size(&b, 32, record), nir_imm_int(&b, 0));
+      nir_def *bytes = nir_ishl_imm(&b, nir_ushr_imm(&b, len, 2), 2);
+      nir_def *guard = nir_iand(&b, nir_uge_imm(&b, bytes, width),
+                                nir_uge_imm(&b, nir_iadd_imm(&b, bytes, -(int)width), index * 4));
+      nir_def *word = nir_bcsel(&b, guard, i && kind == VARIABLE_WORD ? lane : nir_imm_int(&b, index),
+                                nir_imm_int(&b, 0));
+      nir_def *v = nir_load_ssbo(&b, n, 32, record, word, .align_mul = 4,
+                                 .offset_shift = i && kind == SHIFTED ? 0 : 2,
+                                 .access = i && kind == VOLATILE_READ ? ACCESS_VOLATILE : 0);
+      if (i && kind == EXTRA_USE)
+         nir_iadd(&b, v, v);
+      nir_def *result = nir_bcsel(&b, i && kind == OTHER_MASK ? cond : guard, v, nir_imm_zero(&b, n, 32));
+      nir_store_shared(&b, result, nir_ishl_imm(&b, lane, 4), .align_mul = 4);
+   }
+   nir_pop_if(&b, branch);
+   struct air_parameters params = { .cached = kind == NO_CACHE ? 0 : 6 };
+   bool share = kind == SAME_WORD && n > 1;
+   CHECK(nir_shader_intrinsics_pass(b.shader, share_air_parameters, nir_metadata_control_flow, &params) == share);
+   nir_opt_dce(b.shader);
+   CHECK(count_ops(&b, nir_intrinsic_load_ssbo) == (share ? 1 : 2));
+   if (share) {
+      nir_intrinsic_instr *load = nir_def_as_intrinsic(params.reads[0].common);
+      CHECK(load->instr.block == nir_start_block(b.impl) && load->def.num_components == n);
+      CHECK(air_literal(load->src[1].ssa, 4) && nir_intrinsic_offset_shift(load) == 2);
+   }
+   ralloc_free(b.shader);
+}
+
 enum read_case { FULL, PAIR, SINGLE, FOLDED, WRONG_SLOT, SHORT, GAP, EXTRA, ORDERED,
                  UNMASKED, WRONG_OFFSET, NO_READ, WEAK_ALIGNMENT, TRIPLE, FOLDED_PAIR,
                  FOLDED_TRIPLE, FOLDED_QUAD, BAD_TRUE, BAD_FALSE, BAD_GUARD, INTERVENING };
@@ -695,6 +740,9 @@ int main(void)
    for (enum record_case kind = DENSE; kind <= SHORT_GROUP; ++kind)
       for (unsigned size = 32; size <= 1024; size *= 2)
          check_record(kind, size);
+   for (enum parameter_case kind = SAME_WORD; kind <= VARIABLE_WORD; ++kind)
+      for (unsigned n = 1; n <= 4; ++n)
+         check_parameter(kind, n);
    for (enum read_case kind = FULL; kind <= INTERVENING; ++kind)
       check_read(kind);
    for (unsigned w = 2; w <= 4; ++w)
