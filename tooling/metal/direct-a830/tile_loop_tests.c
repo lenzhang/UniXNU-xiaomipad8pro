@@ -602,6 +602,83 @@ check_record(enum record_case kind, unsigned size)
    ralloc_free(b.shader);
 }
 
+enum tap_case { PACKED_BYTE, SCALED_WORD, FIXED_WORD, BAD_FALLBACK, BAD_UNIT, BAD_LENGTH,
+                BAD_DESCRIPTOR, BAD_SET, NO_VIEW, RAW_SIZE, BAD_OFFSET, ORDERED_TAP,
+                UNALIGNED_TAP, BEFORE_BARRIER, AFTER_STORE, WIDE_TAP };
+
+static void
+check_tap(enum tap_case kind)
+{
+   nir_builder b = fixture();
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_if *branch = nir_push_if(&b, nir_ine_imm(&b, x, 0));
+   if (kind == BEFORE_BARRIER)
+      barrier(&b, nir_var_mem_shared);
+   nir_def *ubo = nir_imm_int(&b, PIANO_DIRECT_AIR_STORAGE_UBO + (kind == BAD_UNIT));
+   nir_def *len = nir_load_ubo(&b, 1, 32, ubo, nir_imm_int(&b, kind == BAD_LENGTH ? 8 : 40),
+                              .align_mul = 4, .range_base = 0, .range = 64);
+   nir_def *bytes = kind == RAW_SIZE ? len : nir_iand_imm(&b, len, ~3u);
+   nir_def *k = kind == SCALED_WORD ? nir_ishl_imm(&b, x, 2) : x;
+   nir_def *guard = nir_ult(&b, k, bytes);
+   if (kind == FIXED_WORD) {
+      k = nir_imm_int(&b, 16);
+      guard = nir_iand(&b, nir_uge_imm(&b, bytes, 4), nir_uge(&b, nir_iadd_imm(&b, bytes, -4), k));
+   }
+   nir_def *addr = nir_bcsel(&b, guard, kind == BAD_OFFSET ? nir_iadd_imm(&b, k, 4) : k,
+                             kind == BAD_FALLBACK ? nir_imm_int(&b, 4) : zero);
+   if (kind != SCALED_WORD && kind != FIXED_WORD && kind != UNALIGNED_TAP)
+      addr = nir_iand_imm(&b, addr, ~3u);
+   nir_def *desc = nir_bindless_resource_ir3(&b, 32, nir_imm_int(&b, kind == BAD_DESCRIPTOR ? 0 : 1),
+                                            .desc_set = PIANO_DIRECT_STORAGE_SET + (kind == BAD_SET));
+   uint32_t cached = kind == NO_VIEW ? 1 : 5;
+   nir_def *v = NULL;
+   for (unsigned i = 0; i < 2; ++i) {
+      v = nir_load_ssbo(&b, kind == WIDE_TAP ? 2 : 1, 32, desc, addr, .align_mul = 4,
+                        .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                                  (kind == ORDERED_TAP ? ACCESS_VOLATILE : 0));
+   }
+   if (kind == AFTER_STORE)
+      nir_store_shared(&b, x, zero, .align_mul = 4);
+   nir_pop_if(&b, branch);
+   CHECK(lift_air_taps(b.shader, cached) == (kind <= FIXED_WORD));
+   CHECK((nir_def_block(v) == nir_start_block(b.impl)) == (kind <= FIXED_WORD));
+   ralloc_free(b.shader);
+}
+
+enum component_case { REUSE, OTHER_GUARD, OTHER_SLOT, OTHER_OFFSET, OTHER_WIDTH,
+                      OTHER_CHANNEL, OTHER_ZERO, OTHER_ACCESS, NONDOMINATING };
+
+static void
+check_component(enum component_case kind)
+{
+   nir_builder b = fixture();
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *guard = nir_ine_imm(&b, lane, 0);
+   nir_def *other = nir_ine_imm(&b, lane, 1);
+   nir_def *out[2];
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_if *outer = !i && kind == NONDOMINATING ? nir_push_if(&b, other) : NULL;
+      nir_def *fallback = nir_imm_int(&b, i && kind == OTHER_ZERO);
+      nir_if *branch = nir_push_if(&b, i && kind == OTHER_GUARD ? other : guard);
+      nir_def *slot = nir_imm_int(&b, i && kind == OTHER_SLOT);
+      nir_def *desc = nir_bindless_resource_ir3(&b, 32, slot, .desc_set = PIANO_DIRECT_STORAGE_SET);
+      nir_def *offset = nir_imm_int(&b, i && kind == OTHER_OFFSET ? 4 : 0);
+      nir_def *vec = nir_load_ssbo(&b, i && kind == OTHER_WIDTH ? 3 : 4, 32, desc, offset,
+                                  .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                                  (i && kind == OTHER_ACCESS ? ACCESS_VOLATILE : 0));
+      nir_def *c = nir_channel(&b, vec, i && kind == OTHER_CHANNEL ? 2 : 1);
+      nir_pop_if(&b, branch);
+      out[i] = nir_if_phi(&b, c, fallback);
+      nir_store_shared(&b, out[i], nir_ishl_imm(&b, lane, 2), .align_mul = 4);
+      if (outer)
+         nir_pop_if(&b, outer);
+   }
+   CHECK(reuse_air_components(b.shader) == (kind == REUSE));
+   CHECK(nir_def_is_unused(out[1]) == (kind == REUSE));
+   ralloc_free(b.shader);
+}
+
 enum parameter_case { SAME_WORD, NO_CACHE, DIFFERENT_SLOT, DIFFERENT_WORD, OTHER_MASK,
                       VOLATILE_READ, EXTRA_USE, INSUFFICIENT, SHIFTED, VARIABLE_WORD };
 
@@ -832,6 +909,10 @@ int main(void)
    for (enum record_case kind = DENSE; kind <= SHORT_GROUP; ++kind)
       for (unsigned size = 32; size <= 1024; size *= 2)
          check_record(kind, size);
+   for (enum tap_case kind = PACKED_BYTE; kind <= WIDE_TAP; ++kind)
+      check_tap(kind);
+   for (enum component_case kind = REUSE; kind <= NONDOMINATING; ++kind)
+      check_component(kind);
    for (enum parameter_case kind = SAME_WORD; kind <= VARIABLE_WORD; ++kind)
       for (unsigned n = 1; n <= 4; ++n)
          check_parameter(kind, n);

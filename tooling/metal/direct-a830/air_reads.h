@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
+#include "compiler.h"
 #include "tile_predicates.h"
 
 static bool
@@ -246,9 +247,10 @@ share_air_parameters(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    struct air_parameters *params = data;
    uint32_t slot, word;
+   if (intr->intrinsic != nir_intrinsic_load_ssbo || nir_intrinsic_access(intr))
+      return false;
    unsigned n = intr->def.num_components;
-   if (intr->intrinsic != nir_intrinsic_load_ssbo || nir_intrinsic_access(intr) ||
-       intr->def.bit_size != 32 || n < 2 || n > 4 || nir_intrinsic_offset_shift(intr) != 2 ||
+   if (intr->def.bit_size != 32 || n < 2 || n > 4 || nir_intrinsic_offset_shift(intr) != 2 ||
        nir_intrinsic_align_mul(intr) < 4 || (nir_intrinsic_align_offset(intr) & 3) ||
        !air_record(intr, &slot) || slot >= 32 || !(params->cached & (1u << slot)))
       return false;
@@ -280,4 +282,206 @@ share_air_parameters(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       params->reads[i].first = &intr->def;
    }
    return false;
+}
+
+/* Scalarization exposes more constant vector reads after the private
+ * address expressions have folded. Share their guarded components only
+ * when both joins see the identical condition and the first dominates.
+ * Nothing is moved across a branch or speculated on a shorter view. */
+static bool
+reuse_air_components(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_metadata_require(impl, nir_metadata_dominance);
+   struct air_component {
+      nir_def *guard, *result;
+      uint32_t binding, offset, width, channel;
+   } reads[64];
+   unsigned count = 0;
+   bool progress = false;
+   nir_foreach_block(block, impl) {
+      nir_cf_node *prev = nir_cf_node_prev(&block->cf_node);
+      if (!prev || prev->type != nir_cf_node_if)
+         continue;
+      nir_if *branch = nir_cf_node_as_if(prev);
+      nir_block *then = nir_if_first_then_block(branch);
+      nir_block *other = nir_if_first_else_block(branch);
+      if (then != nir_if_last_then_block(branch) || other != nir_if_last_else_block(branch) ||
+          !exec_list_is_empty(&other->instr_list) || nir_block_num_preds(block) != 2)
+         continue;
+      nir_def *guard = branch->condition.ssa;
+      nir_foreach_phi(phi, block) {
+         if (phi->def.num_components != 1 || phi->def.bit_size != 32 ||
+             !air_literal(nir_phi_get_src_from_block(phi, other)->src.ssa, 0))
+            continue;
+         nir_def *v = nir_phi_get_src_from_block(phi, then)->src.ssa;
+         if (!nir_def_is_alu(v) || nir_def_as_alu(v)->op != nir_op_mov)
+            continue;
+         nir_alu_src *src = &nir_def_as_alu(v)->src[0];
+         if (!nir_def_is_intrinsic(src->src.ssa))
+            continue;
+         nir_intrinsic_instr *load = nir_def_as_intrinsic(src->src.ssa);
+         uint32_t offset, binding;
+         if (load->intrinsic != nir_intrinsic_load_ssbo || load->instr.block != then ||
+             nir_intrinsic_access(load) != (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER) ||
+             nir_intrinsic_offset_shift(load) || !tile_literal(load->src[1].ssa, &offset) ||
+             !nir_def_is_intrinsic(load->src[0].ssa))
+            continue;
+         nir_intrinsic_instr *desc = nir_def_as_intrinsic(load->src[0].ssa);
+         if (desc->intrinsic != nir_intrinsic_bindless_resource_ir3 ||
+             nir_intrinsic_desc_set(desc) != PIANO_DIRECT_STORAGE_SET ||
+             !tile_literal(desc->src[0].ssa, &binding))
+            continue;
+
+         unsigned i;
+         for (i = 0; i < count; ++i) {
+            if (reads[i].guard == guard && reads[i].binding == binding && reads[i].offset == offset &&
+                reads[i].width == load->def.num_components && reads[i].channel == src->swizzle[0] &&
+                nir_block_dominates(nir_def_block(reads[i].result), block)) {
+               nir_def_rewrite_uses(&phi->def, reads[i].result);
+               progress = true;
+               break;
+            }
+         }
+         if (i == count && count < ARRAY_SIZE(reads)) {
+            reads[count++] = (struct air_component){
+               guard, &phi->def, binding, offset, load->def.num_components, src->swizzle[0]
+            };
+         }
+      }
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+/* Recheck the actual post-optimization address at the point of motion.
+ * Only a constant binding with a complete first word can use offset 0
+ * on failure. The true arm must fit the same binding's truncated size.
+ * Packed bytes round down after selecting, so k < B suffices for the
+ * containing word when B is a multiple of four. */
+static bool
+air_tap_word(nir_intrinsic_instr *load, uint32_t cached, bool *packed)
+{
+   if (load->intrinsic != nir_intrinsic_load_ssbo || load->def.bit_size != 32 ||
+       load->def.num_components != 1 || nir_intrinsic_offset_shift(load) ||
+       nir_intrinsic_access(load) != (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER) ||
+       !nir_def_is_intrinsic(load->src[0].ssa))
+      return false;
+   nir_intrinsic_instr *desc = nir_def_as_intrinsic(load->src[0].ssa);
+   uint32_t slot;
+   if (desc->intrinsic != nir_intrinsic_bindless_resource_ir3 ||
+       nir_intrinsic_desc_set(desc) != PIANO_DIRECT_STORAGE_SET ||
+       !tile_literal(desc->src[0].ssa, &slot))
+      return false;
+
+   nir_def *addr = load->src[1].ssa;
+   bool round = air_literal(tile_operand(addr, nir_op_iand, 1), ~3u);
+   if (round)
+      addr = tile_operand(addr, nir_op_iand, 0);
+   nir_def *guard = tile_operand(addr, nir_op_bcsel, 0);
+   nir_def *k = tile_operand(addr, nir_op_bcsel, 1);
+   if (!guard || !k || !air_literal(tile_operand(addr, nir_op_bcsel, 2), 0))
+      return false;
+   nir_def *bytes;
+   if (tile_operand(guard, nir_op_ult, 0) == k) {
+      if (!round && !air_aligned(k, 4))
+         return false;
+      bytes = tile_operand(guard, nir_op_ult, 1);
+   } else {
+      nir_def *enough = tile_operand(guard, nir_op_iand, 0);
+      nir_def *fits = tile_operand(guard, nir_op_iand, 1);
+      nir_def *last = tile_operand(fits, nir_op_uge, 0);
+      bytes = tile_operand(enough, nir_op_uge, 0);
+      uint32_t offset;
+      if (!tile_literal(k, &offset) || (offset & 3) || tile_operand(fits, nir_op_uge, 1) != k ||
+          !air_literal(tile_operand(enough, nir_op_uge, 1), 4) ||
+          tile_operand(last, nir_op_iadd, 0) != bytes ||
+          !air_literal(tile_operand(last, nir_op_iadd, 1), ~3u))
+         return false;
+   }
+
+   nir_def *size = tile_operand(bytes, nir_op_iand, 0);
+   if (!size || !nir_def_is_intrinsic(size) || !air_literal(tile_operand(bytes, nir_op_iand, 1), ~3u))
+      return false;
+   nir_intrinsic_instr *ubo = nir_def_as_intrinsic(size);
+   uint32_t byte;
+   if (ubo->intrinsic != nir_intrinsic_load_ubo ||
+       !air_literal(ubo->src[0].ssa, PIANO_DIRECT_AIR_STORAGE_UBO) ||
+       !tile_literal(ubo->src[1].ssa, &byte) || (byte & 15) != 8 || byte / 16 >= 32)
+      return false;
+   uint32_t bit = 1u << (byte / 16);
+   if (!(cached & bit) || util_bitcount(cached & (bit - 1)) != slot)
+      return false;
+   *packed |= round;
+   return true;
+}
+
+static bool
+lift_air_taps(nir_shader *nir, uint32_t cached)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   bool progress = false;
+   nir_foreach_block(block, impl) {
+      nir_if *branch = nir_block_get_following_if(block);
+      if (!branch)
+         continue;
+      nir_block *then = nir_if_first_then_block(branch);
+      if (then != nir_if_last_then_block(branch) ||
+          nir_if_first_else_block(branch) != nir_if_last_else_block(branch) ||
+          !exec_list_is_empty(&nir_if_first_else_block(branch)->instr_list))
+         continue;
+      nir_instr *last = NULL;
+      unsigned loads = 0;
+      bool packed = false;
+      nir_foreach_instr(instr, then) {
+         if (instr->type == nir_instr_type_load_const)
+            continue;
+         if (instr->type == nir_instr_type_alu) {
+            nir_op op = nir_instr_as_alu(instr)->op;
+            if (op == nir_op_inot || op == nir_op_ineg || op == nir_op_uge || op == nir_op_ult ||
+                op == nir_op_bcsel || op == nir_op_imul || op == nir_op_iadd || op == nir_op_iand ||
+                op == nir_op_ishl || op == nir_op_ushr || op == nir_op_mov)
+               continue;
+            break;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            break;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_ubo &&
+             nir_src_is_const(intr->src[0]) && nir_src_is_const(intr->src[1]) &&
+             nir_src_as_uint(intr->src[0]) == PIANO_DIRECT_AIR_STORAGE_UBO &&
+             !nir_intrinsic_access(intr))
+            continue;
+         if (intr->intrinsic == nir_intrinsic_bindless_resource_ir3)
+            continue;
+         if (!air_tap_word(intr, cached, &packed))
+            break;
+         ++loads;
+         last = instr;
+      }
+      /* Amortize speculation over a chain of parameter and data
+       * reads, or expose a packed byte extraction to if conversion. */
+      if (!packed && loads < 2)
+         continue;
+      /* Leave store branches and dependent memory chains alone.
+       * Early reads there can extend lifetimes without enabling a select. */
+      nir_instr *tail = nir_instr_next(last);
+      while (tail && (tail->type == nir_instr_type_alu || tail->type == nir_instr_type_load_const))
+         tail = nir_instr_next(tail);
+      if (tail)
+         continue;
+      /* Exposing a large straight-line tap can make a previously
+       * branchy loop unrollable. Avoid duplicating its live loads. */
+      if (loads >= 4 && block->cf_node.parent->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(block->cf_node.parent);
+         if (loop->control == nir_loop_control_none)
+            loop->control = nir_loop_control_dont_unroll;
+      }
+      nir_foreach_instr_safe(instr, then) {
+         nir_instr_move(nir_after_block(block), instr);
+         if (instr == last)
+            break;
+      }
+      progress = true;
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
 }
