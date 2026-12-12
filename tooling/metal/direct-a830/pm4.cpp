@@ -125,8 +125,7 @@ auto static_compute_registers()
         SP_UNKNOWN_AB01(A8XX, 0),
         SP_HLSQ_MODE_CNTL(A8XX, 0),
         SP_UNKNOWN_AB23(A8XX, 0),
-        SP_UPDATE_CNTL(A8XX, .cs_state = true, .cs_uav = true,
-                       .cs_shared_const = true, .cs_bindless = 0xff),
+        SP_UPDATE_CNTL(A8XX, .cs_state = true),
     };
 }
 
@@ -144,7 +143,7 @@ auto shader_registers(const Dispatch& d)
                             v.local[1] % 2 == 0 ? 9 : 17;
     return std::array{
         A6XX_SP_MODE_CNTL(.constant_demotion_enable = true, .isammode = ISAMMODE_GL),
-        SP_UPDATE_CNTL(A8XX, .cs_state = true, .cs_uav = true),
+        SP_UPDATE_CNTL(A8XX, .cs_state = true),
         SP_CS_CONST_CONFIG(A8XX, .constlen = v.constlen, .enabled = true),
         A6XX_SP_CS_CONFIG(.bindless_tex = bool(v.bindless_textures),
                           .bindless_samp = bool(v.bindless_samplers),
@@ -284,12 +283,6 @@ auto ibo_payload(unsigned count)
                                  CP_LOAD_STATE6_0_STATE_BLOCK(SB6_CS_SHADER);
     return std::array{control | CP_LOAD_STATE6_0_NUM_UNIT(count),
                       uint32_t(PIANO_DIRECT_STORAGE_SET) << 28, 0u};
-}
-
-fd_reg_pair descriptor_update(const Dispatch& d)
-{
-    return SP_UPDATE_CNTL(A8XX, .cs_bindless = (d.descriptors.address ? 1u : 0u) |
-                                              (d.ibo_table.address ? 1u << PIANO_DIRECT_STORAGE_SET : 0u));
 }
 
 auto indirect_driver_copy(const Dispatch& d, unsigned axis)
@@ -474,6 +467,8 @@ std::vector<uint32_t> build_preamble()
     Writer out{words};
     out.pkt7(CP_THREAD_CONTROL, {br_compute});
     out.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)});
+    // Match tu_init_hw: finish the cache event before touching SP state.
+    out.pkt7(CP_WAIT_FOR_IDLE, {});
     for (auto reg : static_compute_registers())
         out.reg(reg);
     out.pkt7(CP_WAIT_FOR_IDLE, {});
@@ -487,7 +482,8 @@ bool validate_preamble(std::span<const uint32_t> words)
 {
     Reader in(words);
     if (!in.pkt7(CP_THREAD_CONTROL, {br_compute}) ||
-        !in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)}))
+        !in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)}) ||
+        !in.pkt7(CP_WAIT_FOR_IDLE, {}))
         return false;
     for (auto reg : static_compute_registers())
         if (!in.reg(reg))
@@ -560,8 +556,11 @@ void append_dispatch(std::vector<uint32_t>& words, const Dispatch& d, DispatchFr
     const auto& v = d.shader;
     if (v.isam_bindings)
         append_bindless_root(words, tex::BindPoint::Compute, PIANO_DIRECT_STORAGE_SET, d.ibo_table);
+    // Gen8 SP_UPDATE_CNTL has no bindless bits. A recycled table can have
+    // the same base and different contents. Invalidate after both roots
+    // and before any prefetch (Mesa c88b6ebd, tu6_emit_flushes).
     if (d.descriptors.address || v.isam_bindings)
-        out.reg(descriptor_update(d));
+        out.reg(A6XX_SP_CS_BINDLESS_INVALIDATE(1));
     if (v.isam_bindings)
         out.pkt7(CP_LOAD_STATE6_FRAG, ibo_payload(std::popcount(v.isam_bindings)));
     if (v.constant_ubo >= 0)
@@ -642,7 +641,7 @@ bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d,
     if (v.isam_bindings &&
         !in.reg(bindless_root(tex::BindPoint::Compute, PIANO_DIRECT_STORAGE_SET, d.ibo_table.address)))
         return false;
-    if ((d.descriptors.address || v.isam_bindings) && !in.reg(descriptor_update(d)))
+    if ((d.descriptors.address || v.isam_bindings) && !in.reg(A6XX_SP_CS_BINDLESS_INVALIDATE(1)))
         return false;
     if (v.isam_bindings && !in.pkt7(CP_LOAD_STATE6_FRAG, ibo_payload(std::popcount(v.isam_bindings))))
         return false;

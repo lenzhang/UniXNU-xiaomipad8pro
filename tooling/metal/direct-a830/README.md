@@ -135,9 +135,13 @@ rows `system-metal`.
   Inline MSL constexpr samplers supply their descriptors without a host slot.
 
 An encoder snapshots bindings when it records a dispatch. Commit emits one
-Gen8 indirect buffer for the recorded commands, with a cache invalidate at
-the start and a flush and timestamp writeback at the end. Dispatches wait
-for GPU idle before replacing CS registers, constants or bindless state.
+Gen8 indirect buffer for the recorded commands. The preamble waits for the
+cache invalidate before programming SP state. The tail flushes and writes
+the timestamp. Dispatches wait for GPU idle before replacing CS registers,
+constants or bindless state. A dispatch that binds descriptor tables writes
+`SP_CS_BINDLESS_INVALIDATE(1)` after the bases and before any prefetch.
+The Gen8 `SP_UPDATE_CNTL` register has no bindless fields, and a reused
+table address can refer to different descriptors on the next submission.
 Overlapping ranges with a writer also get a UCHE clean/invalidate. An indirect
 launch whose driver-parameter copy invalidates UCHE first cleans earlier
 GPU writes. A single dispatch uses the preallocated ring slot and one Submit.
