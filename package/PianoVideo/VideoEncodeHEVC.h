@@ -177,7 +177,10 @@ public:
     out[12] = uint8_t(pt.level);
     out[13] = uint8_t(0xf0 | (segmentation >> 8));
     out[14] = uint8_t(segmentation);
-    out[15] = uint8_t(0xfc | (segmentation ? (format.p.wpp ? 3 : 1) : 0));
+    // parallelismType is unspecified for mixed or unrestricted segmentation.
+    const auto &p = format.p;
+    const unsigned parallelism = !segmentation || (p.tiles && p.wpp) ? 0 : p.wpp ? 3 : p.tiles ? 2 : 1;
+    out[15] = uint8_t(0xfc | parallelism);
     out[16] = 0xfd; // 4:2:0
     out[17] = out[18] = uint8_t(0xf8 | depthField); // 8- or 10-bit
     out[19] = out[20] = 0; // average frame rate unspecified
