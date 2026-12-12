@@ -194,17 +194,27 @@ void check_pm4(const piano_direct_shader& shader)
                     payload[1] == uint32_t(heap >> 32));
             state = 1;
         }
+        if (packet.type == 4 && packet.identifier == REG_A6XX_SP_CS_BINDLESS_INVALIDATE) {
+            REQUIRE(state == 1 && payload.size() == 1 && payload[0] == 1);
+            // Reproduce the old Gen8 encoding. The generated SP_UPDATE_CNTL
+            // packer discards the Gen7 bindless bits, leaving a zero write.
+            auto stale = words;
+            REQUIRE(AdrenoPM4Type4(0xab1f, 1, &stale[packet.header_word]) == AdrenoPM4Success);
+            stale[packet.header_word + 1] = 0;
+            REQUIRE(!validate_dispatch(stale, d, pack_arguments(d)));
+            state = 2;
+        }
         if (packet.type == 7 && packet.identifier == CP_LOAD_STATE6_FRAG && payload.size() == 3) {
-            REQUIRE(state == 1);
+            REQUIRE(state == 2);
             REQUIRE(payload[0] == (CP_LOAD_STATE6_0_STATE_BLOCK(SB6_CS_SHADER) |
                                    CP_LOAD_STATE6_0_STATE_TYPE(ST6_UAV) |
                                    CP_LOAD_STATE6_0_STATE_SRC(SS6_BINDLESS) |
                                    CP_LOAD_STATE6_0_NUM_UNIT(2)));
             REQUIRE(payload[1] == (1u << 28) && payload[2] == 0);
-            state = 2;
+            state = 3;
         }
     }
-    REQUIRE(state == 2);
+    REQUIRE(state == 3);
 
     std::vector<uint32_t> warm;
     append_dispatch(warm, d, {.first = false, .last = false});
