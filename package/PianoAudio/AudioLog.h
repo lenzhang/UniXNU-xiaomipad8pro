@@ -79,7 +79,7 @@ extern "C" int piano_audio_tap_publish(void *shared, void (*wake)(void));
 int piano_audio_levels(const PianoAudioLevelArgs *args, char *summary, size_t size);
 // AudioDsp.cpp: the dsp transport's shared state (levels 8-10), made once before the devices are published; volume_percent is the
 // master volume of level 9 (piano-audio-volume); mic_dual applies the boot's mic-dual1 default (audio_live_shared_init's 1, or 0
-// for the explicit piano-audio-mic-dual=0 rollback); mic_quad the boot's mic-quad1 flag (default 1). 0, or -1 (no memory: the
+// for the explicit piano-audio-mic-dual=0 rollback); mic_quad the boot's mic-quad1 flag (default 0). 0, or -1 (no memory: the
 // devices then use the null transport).
 extern "C" int piano_audio_live_prepare(uint32_t volume_percent, int mic_dual, int mic_quad, bool lpi_playback);
 // PianoAudio.cpp: a property on the PianoAudio service (the levels' summaries, levels 8-10's state while they run).
