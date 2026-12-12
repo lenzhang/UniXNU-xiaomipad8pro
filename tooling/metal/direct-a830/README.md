@@ -37,10 +37,35 @@ reflection in memory. The emitted SPIR-V retains its original specialization
 constants. Offline MSL compilation calls `xcrun metal` and `xcrun metallib`.
 Precompiled libraries run with the staged artifacts alone.
 
+## Sampling XR10 client surfaces
+
+The c179 Direct device keeps `supportsExtendedXR10Formats` off for SDR
+presentation. A client can still supply a linear `BGR10_XR` (554, `w30r` or
+`&w3r`) or `BGRA10_XR` (552, `w40a` or `&w4a`) surface. The Metal view
+selects the layout. IOSurface imports retain the original plane offset,
+pitch and backing. Neither XR10 format is a render target or storage output.
+
+The packed view uses B10G10R10A2 UNORM and forces opaque alpha. The wide
+view uses RGBA16 UNORM with red and blue exchanged and the 10-bit codes
+left-shifted by six. NIR converts filtered UNORM values back to XR using
+`(u * scale - 384) / 510`, with scale 1023 or 65535/64 respectively.
+RGB stays extended. Wide alpha is saturated to [0, 1]. The single-fetch
+path matches linear interpolation for alpha codes 384 through 894. When
+a filter mixes out-of-range alpha codes with in-range ones, Apple can
+clamp before interpolation and Direct clamps after it.
+
+Draws specialize the linked vertex and fragment programs by the classes
+of the texture slots they use. Variants share the original translated
+SPIR-V and keep separate native cache records. Compute dispatches carry
+the classes in their specialized descriptor flags. No conversion texture
+or per-seed copy is needed. The `xr10` render fixture compares M5 Metal
+output with modeled Gen8 fetches and constant-folded production NIR.
+The mock validates the compiled shader bindings and PM4 submission.
+
 ## Persistent shader cache
 
 Direct keeps pipeline limits, AIR translations and native variants in a per-engine
-LRU. Render records contain both translated stages and the linked native
+LRU. Base render records contain both translated stages and the linked native
 variants. On Darwin, each cache defaults to 64 MiB in memory and up to 4096
 entries or 256 MiB under the user's system cache directory in
 `com.unixnu.piano.direct-a830/{compute,render}`. Set
@@ -158,7 +183,8 @@ rows `system-metal`.
 - Linear single-mip 2D sampled and storage textures use `fdl6_layout_image`
   and Gen8 bindless descriptors. Supported formats are RGBA8Unorm,
   BGRA8Unorm, R32Float, RGBA16Float, RGBA32Float, R32Uint, R32Sint,
-  R16Float, R16Uint, RG16Float and RGBA8Uint.
+  R16Float, R16Uint, RG16Float and RGBA8Uint. XR10 inputs also support
+  sampling and reads as described above.
   `row_bytes()` gives the CPU pitch. Imported textures use the supplied
   pitch and host pages. Compute samplers support nearest and linear filtering
   and clamp-to-edge, repeat, mirror-repeat and clamp-to-zero addressing.
