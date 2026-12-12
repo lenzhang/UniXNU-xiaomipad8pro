@@ -475,7 +475,11 @@ struct EncoderSession {
       if (!f.timestamp) { if (!slot) slot = &f; }
       else if (f.token == input.frame.token || !memcmp(f.pixel, input.frame.pixel, sizeof f.pixel)) rc = Parameter;
     }
-    if (!rc && (!slot || nowMs() >= input.deadline)) rc = Busy;
+    if (!rc && nowMs() >= input.deadline) rc = Busy;
+    // A large sample can still be crossing the VT queue after its RAW
+    // slot was returned. Keep this request pending, without mapping its
+    // surface, while run() pumps output and the guest ACK frees a record.
+    if (!rc && !slot) return;
     // Another request can name the same IOSurface under a different VT pixel UUID. Wait for the existing lookup/lock
     // to retire before acquiring it again; IOSurface's invalidate selector is keyed by surface ID.
     if (!rc)
