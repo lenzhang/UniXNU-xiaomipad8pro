@@ -248,11 +248,20 @@ static size_t directMaxDispatches()
     return limit;
 }
 
+// Diagnostic mode. Separate named AIR entry points without changing
+// their grids, specialization or resource bindings. Keep one outstanding
+// fence so the failed-wait diagnostic identifies a single launch.
+static std::string_view directIsolationList()
+{
+    static const std::string names = std::getenv("PIANO_DIRECT_ISOLATE_KERNELS") ?: "";
+    return names;
+}
+
 static bool directMergePasses()
 {
     static const bool merge = [] {
         const char* value = std::getenv("PIANO_DIRECT_MERGE_PASSES");
-        return value && std::strcmp(value, "1") == 0;
+        return value && std::strcmp(value, "1") == 0 && directIsolationList().empty();
     }();
     return merge;
 }
@@ -261,7 +270,7 @@ static unsigned directComputeDepth()
 {
     static const unsigned depth = [] {
         const char* value = std::getenv("PIANO_DIRECT_COMPUTE_DEPTH");
-        return value && std::strcmp(value, "2") == 0 ? 2u : 1u;
+        return value && std::strcmp(value, "2") == 0 && directIsolationList().empty() ? 2u : 1u;
     }();
     return depth;
 }
@@ -779,6 +788,24 @@ static auto withComputeAir(NAMDirectComputePipeline* pipeline, auto consume)
     return consume(bytes, entry, constants, links);
 }
 
+static bool directIsolatedKernel(NAMDirectComputePipeline* pipeline)
+{
+    auto entries = directIsolationList();
+    if (entries.empty())
+        return false;
+    const char* name = (pipeline.function.entryName ?: pipeline.function.name).UTF8String;
+    if (!name || !*name)
+        return false;
+    for (;;) {
+        const auto end = entries.find(',');
+        if (entries.substr(0, end) == name)
+            return true;
+        if (end == std::string_view::npos)
+            return false;
+        entries.remove_prefix(end + 1);
+    }
+}
+
 @implementation NAMDirectComputePipeline
 - (NSUInteger)threadExecutionWidth { return _computeInfo.thread_execution_width; }
 - (NSUInteger)staticThreadgroupMemoryLength { return _computeInfo.static_threadgroup_bytes; }
@@ -1077,7 +1104,8 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
             if (dispatch.pipeline.uses_sampler(i) && _samplers[i])
                 dispatch.samplers.push_back({i, *_samplers[i]});
         }
-        dispatch.barrier_before = std::exchange(_barrier, false);
+        const bool isolate = directIsolatedKernel(_pipeline);
+        dispatch.barrier_before = std::exchange(_barrier, isolate) || isolate;
         _batch.dispatches.push_back(std::move(dispatch));
     } catch (const std::exception& error) {
         NSString* message = [NSString stringWithFormat:@"%@: %s", _pipeline.function.name ?: @"Direct compute", error.what()];

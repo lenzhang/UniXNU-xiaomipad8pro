@@ -918,7 +918,7 @@ void batchedCase(id<MTLDevice> device, id<MTLLibrary> shaders)
     puts("A Direct Metal event released a blocked queue from a second queue");
 }
 
-void scratchCase(id<MTLDevice> device)
+void scratchCase(id<MTLDevice> device, bool isolate)
 {
     NSString* source = @R"msl(
         #include <metal_stdlib>
@@ -945,7 +945,7 @@ void scratchCase(id<MTLDevice> device)
     [encoder endEncoding];
     finish(commands);
     const auto stats = readStats();
-    require(stats.compute == 3 && stats.waits == 2 && stats.scratchDispatches == 3 &&
+    require(stats.compute == 3 && stats.waits == (isolate ? 3u : 2u) && stats.scratchDispatches == 3 &&
             stats.scratchChanges == 1 && stats.scratchAddress, "scratch was not reused across ordered IBs");
 }
 
@@ -989,16 +989,20 @@ void vectorTriadCase(id<MTLDevice> device)
     [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     [enc endEncoding];
     auto callback = symbol<decltype(&piano_phase3_host_completion)>("piano_phase3_host_completion");
-    static std::atomic<unsigned> descriptors = 0;
+    static std::atomic<unsigned> cachedBeforeAlias = 0, cachedAfterAlias = 0;
     callback(+[](const detail::MockDispatch& work) {
-        descriptors = 10 * descriptors + unsigned(work.ibos.size());
+        if (work.local[0] == 64)
+            cachedBeforeAlias = unsigned(work.ibos.size());
+        else if (work.local[0] == 128)
+            cachedAfterAlias = unsigned(work.ibos.size());
     });
     auto before = readStats();
     finish(commands);
     callback(nullptr);
     auto after = readStats();
     require(after.compute == before.compute + 1 && after.dispatches == before.dispatches + 2 &&
-            after.cachedReadDispatches == before.cachedReadDispatches + 2 && descriptors == 32,
+            after.cachedReadDispatches == before.cachedReadDispatches + 2 &&
+            cachedBeforeAlias == 3 && cachedAfterAlias == 2,
             "triad must keep B and scale cached when only A aliases the output");
     puts("Runtime MSL triad retained three then two ISAM descriptors across an output alias");
 }
@@ -1474,8 +1478,8 @@ int main(int argc, char** argv)
                 pipelinedCase(device, library(device, argv[4]), scenario);
             } else if (scenario == "batched") {
                 batchedCase(device, library(device, argv[4]));
-            } else if (scenario == "scratch") {
-                scratchCase(device);
+            } else if (scenario == "scratch" || scenario == "isolate") {
+                scratchCase(device, scenario == "isolate");
             } else if (scenario == "vector-triad-source") {
                 vectorTriadCase(device);
             } else if (scenario == "mps-convolution") {
