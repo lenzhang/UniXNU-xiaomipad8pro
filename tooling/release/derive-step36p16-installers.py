@@ -128,7 +128,7 @@ def main():
         body = body.replace(prior[lane]['sha256'], pins[lane]['sha256'])
     live_sum = pins['predecessor_stage_sums_sha256']
     assert live_sum == prior['stage_sums_sha256']
-    alternate_step = step - 1 if step in (19, 20, 21, 22) else None
+    alternate_step = step - 1 if step in (19, 20, 21, 22, 23) else None
     alternate_stage = None
     if alternate_step:
         assert previous == 15 and live_sum == pins['live_predecessors']['15']

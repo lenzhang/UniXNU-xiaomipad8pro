@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -52,6 +53,146 @@ DIRECT_DYLIBS = {
 }
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
+# The first step whose carried rows must be as fresh as the tree: from Step 3.6.23 on, a carried unit whose sources
+# changed after the carried bytes were built is rebuilt (--rebuild-unit), replaced (--replace-bundle) or explicitly
+# accepted (--accept-stale UNIT=REASON); it is never shipped stale silently.
+FRESH_STEP = 23
+# The source of the addon units that configs/userland.toml carries without a recipe. Units missing here and from the
+# manifest are reported as unmapped.
+ADDON_SOURCES = {
+    'audio-pianomicns': ('package/PianoMicNS/PianoMicNS.c', 'package/PianoMicNS/MicNsCore.c',
+                         'package/PianoMicNS/MicNsCore.h', 'package/PianoMicNS/Info.plist',
+                         'package/PianoMicNS/third_party', 'package/PianoAudio/AudioTap.h',
+                         'tooling/k27/build-piano-micns.sh'),
+    'piano-camera-apps': ('tooling/camera/extension', 'tooling/camera/CameraIspPolish.h',
+                          'tooling/camera/CameraLiveIsp.h', 'tooling/camera/CameraStill.h'),
+}
+# Rows that are never carried: the stager rebuilds them from the producers below.
+STAGER_UNITS = (GPU_UNIT, 'piano-direct-pure', 'piano-direct-metal', 'vtenc-probe')
+
+
+def unit_sources(manifest):
+    """{unit: [repository paths]} of every ready unit of configs/userland.toml and the mapped addons: the files a
+    rebuild reads (sources and the stamp's inputs, globbed), without tests and documentation."""
+    import tomllib
+    doc = tomllib.loads(Path(manifest).read_text())
+    sources = {name: list(paths) for name, paths in ADDON_SOURCES.items()}
+    for unit in doc.get('unit', []):
+        if unit.get('status') == 'planned':
+            continue
+        paths = set()
+        for f in unit.get('file', []):
+            patterns = ([f['source']] if 'source' in f else []) + list(f.get('sources', [])) + list(f.get('inputs', []))
+            for pattern in patterns:
+                matched = [Path(p).relative_to(REPO).as_posix() for p in sorted(REPO.glob(pattern))] or [pattern]
+                paths.update(matched)
+        sources[unit['name']] = sorted(p for p in paths if '/tests/' not in p and not p.endswith('.md'))
+    return sources
+
+
+def changed_paths(freeze, paths):
+    """The paths among PATHS that differ between FREEZE and the checked-out tree's HEAD."""
+    if not paths:
+        return []
+    result = subprocess.run(['git', '-C', REPO, 'diff', '--name-only', freeze, 'HEAD', '--', *paths],
+                            capture_output=True, text=True, check=True)
+    return sorted(result.stdout.split())
+
+
+def freshness(units, sources, replaced, accepted, changed):
+    """Classify the carried UNITS: {'fresh', 'stale', 'accepted', 'replaced', 'unmapped'}: lists or a dict of
+    changed paths. CHANGED(paths) returns the paths changed since the carried build."""
+    report = {'fresh': [], 'stale': {}, 'accepted': {}, 'replaced': sorted(replaced), 'unmapped': []}
+    for unit in sorted(units):
+        if unit in replaced:
+            continue
+        if unit not in sources:
+            report['unmapped'].append(unit)
+            continue
+        delta = changed(sources[unit])
+        if not delta:
+            report['fresh'].append(unit)
+        elif unit in accepted:
+            report['accepted'][unit] = {'reason': accepted[unit], 'changed': delta}
+        else:
+            report['stale'][unit] = delta
+    return report
+
+
+def bundle_root(dests):
+    """The one .app/.driver/.bundle directory every destination in DESTS is under."""
+    roots = {dest.split('/Contents/', 1)[0] for dest in dests if '/Contents/' in dest}
+    if len(roots) != 1 or any('/Contents/' not in dest for dest in dests):
+        raise SystemExit(f'not one signed bundle: {sorted(dests)}')
+    root = roots.pop()
+    if not root.endswith(('.app', '.driver', '.bundle')):
+        raise SystemExit(f'{root}: not an .app, .driver or .bundle')
+    return root
+
+
+def bundle_replacement(unit, dests, bundle):
+    """{dest: bytes} for the carried rows DESTS of UNIT from the signed BUNDLE directory: the same members, a valid
+    seal, the same architectures as the carried Mach-Os, and, beside it, a build.json that names the bytes."""
+    root = bundle_root(dests)
+    if Path(root).name != bundle.name:
+        raise SystemExit(f'--replace-bundle {unit}: {bundle.name} is not {Path(root).name}')
+    members = {path.relative_to(bundle).as_posix(): path for path in bundle.rglob('*') if path.is_file()}
+    wanted = {dest[len(root) + 1:]: dest for dest in dests}
+    if set(members) != set(wanted):
+        raise SystemExit(f'--replace-bundle {unit}: members {sorted(members)} are not the carried rows {sorted(wanted)}')
+    verify(bundle, '--deep')
+    record = bundle.parent / 'build.json'
+    if record.is_file():
+        built = json.loads(record.read_text())
+        assert built.get('bundle') == bundle.name, record
+        assert built['files'] == {name: digest(path) for name, path in members.items()}, record
+        executables = [path for name, path in members.items() if name.startswith('Contents/MacOS/')]
+        assert [identity(path)['cdhash'] for path in executables] == [built['cdhash']], record
+        commit = built.get('commit')
+        if not commit or subprocess.run(['git', '-C', REPO, 'merge-base', '--is-ancestor', commit, 'HEAD']).returncode:
+            raise SystemExit(f'--replace-bundle {unit}: {record} names commit {commit!r}, not in this tree\'s history')
+        later = changed_paths(commit, ADDON_SOURCES.get(unit, ()))
+        if later:
+            raise SystemExit(f'--replace-bundle {unit}: built at {commit[:12]}; changed since: {", ".join(later)}')
+    else:
+        raise SystemExit(f'--replace-bundle {unit}: no build.json beside {bundle} (the build record names its commit)')
+    return {wanted[name]: path.read_bytes() for name, path in members.items()}
+
+
+def rebuild_replacement(unit, dests, build_dir):
+    """{dest: bytes} for the carried rows DESTS of UNIT rebuilt from this tree with the stage.py recipe."""
+    plan = stage.load_manifest(REPO / 'configs/userland.toml')
+    match = [u for u in plan['units'] if u['name'] == unit and not u['planned']]
+    if not match:
+        raise SystemExit(f'--rebuild-unit {unit}: not a ready unit of configs/userland.toml')
+    files = match[0]['files']
+    if {f['dest'] for f in files} != set(dests):
+        raise SystemExit(f'--rebuild-unit {unit}: the manifest installs {sorted(f["dest"] for f in files)}, '
+                         f'the carried rows are {sorted(dests)}')
+    return {f['dest']: stage.build_file(f, build_dir).read_bytes() for f in files}
+
+
+def check_replacement(dest, old, new):
+    """A replacement keeps what the carried row is: a thin or fat Mach-O with the same architectures, or not one."""
+    kinds = [bool(hashes(dest, data)) for data in (old, new)]
+    if kinds[0] != kinds[1]:
+        raise SystemExit(f'{dest}: the replacement and the carried file are not both Mach-Os (or both not)')
+    if kinds[0]:
+        def archs(data):
+            slices = stage.fat_slices(data)
+            if slices:
+                return sorted(arch for arch, _ in slices)
+            cputype, subtype = struct.unpack_from('<II', data, 4)
+            return [stage.macho_arch_name(cputype, subtype)]
+        if archs(old) != archs(new):
+            raise SystemExit(f'{dest}: architectures {archs(new)} replace {archs(old)}')
+
+
+def split_pair(spec, option):
+    name, sep, value = spec.partition('=')
+    if not sep or not name or not value:
+        raise SystemExit(f'{option} {spec!r}: UNIT=VALUE')
+    return name, value
 
 
 def digest(path):
@@ -117,7 +258,27 @@ def main():
     parser.add_argument('--step20', type=Path, help='verified Step 3.6.20 predecessor kit for Step 3.6.21')
     parser.add_argument('--step21', type=Path, help='verified Step 3.6.21 predecessor kit for Step 3.6.22')
     parser.add_argument('--step22', type=Path, help='verified Step 3.6.22 predecessor kit for Step 3.6.23')
+    parser.add_argument('--rebuild-unit', action='append', default=[], metavar='UNIT',
+                        help='Step 3.6.23 on: rebuild a carried configs/userland.toml unit from this tree')
+    parser.add_argument('--replace-bundle', action='append', default=[], metavar='UNIT=DIR',
+                        help='Step 3.6.23 on: replace a carried signed bundle unit with DIR (a build.json beside it)')
+    parser.add_argument('--accept-stale', action='append', default=[], metavar='UNIT=REASON',
+                        help='Step 3.6.23 on: carry a unit whose sources changed, with the reason recorded')
+    parser.add_argument('--carried-freeze', help='the commit the carried rows were built from '
+                        '(default: the predecessor manifest\'s source_freeze)')
     args = parser.parse_args()
+    fresh_options = args.rebuild_unit or args.replace_bundle or args.accept_stale or args.carried_freeze
+    if args.step < FRESH_STEP and fresh_options:
+        parser.error(f'--rebuild-unit, --replace-bundle, --accept-stale and --carried-freeze start at Step 3.6.{FRESH_STEP}')
+    replace_bundles = dict(split_pair(spec, '--replace-bundle') for spec in args.replace_bundle)
+    accepted = dict(split_pair(spec, '--accept-stale') for spec in args.accept_stale)
+    overlap = (set(args.rebuild_unit) & set(replace_bundles)) | ((set(args.rebuild_unit) | set(replace_bundles)) & set(accepted))
+    if overlap or len(set(args.rebuild_unit)) != len(args.rebuild_unit):
+        parser.error(f'a unit is rebuilt, replaced or accepted once: {sorted(overlap) or args.rebuild_unit}')
+    if args.step >= 22 and (args.step not in UNIFIED_EXECUTABLES or args.step not in DIRECT_DYLIBS):
+        # Several candidate producers can sit side by side in the staging volume: the release names its own.
+        parser.error(f'pin the signed Step 3.6.{args.step} Unified and Pure executables and their Direct dylib '
+                     '(UNIFIED_EXECUTABLES, DIRECT_DYLIBS) before staging it')
     for step, predecessor in ((19, args.step18), (20, args.step19), (21, args.step20), (22, args.step21),
                               (23, args.step22)):
         if (args.step == step) != (predecessor is not None):
@@ -226,15 +387,55 @@ def main():
     probe_data = probe.read_bytes()
     dest = '/usr/local/bin/vtenc-probe'
 
+    kept = [row for row in rows if not row[8].startswith((base + '/', f'{stage.GPU_ADDONS}/{BUNDLE}/'))]
+    by_unit = {}
+    for row in kept:
+        by_unit.setdefault(row[0], []).append(row[8])
+    replacements, rebuilt = {}, []
+    if args.step >= FRESH_STEP:
+        for unit in [*args.rebuild_unit, *replace_bundles, *accepted]:
+            if unit not in by_unit:
+                parser.error(f'{unit}: no carried row has this unit')
+        build_dir = out.parent / f'work/rebuild-{release}'   # beside the kit, never inside it (its SHA256SUMS)
+        for unit in args.rebuild_unit:
+            replacements.update({target: (unit, 'rebuild', data)
+                                 for target, data in rebuild_replacement(unit, by_unit[unit], build_dir).items()})
+        for unit, directory in replace_bundles.items():
+            replacements.update({target: (unit, f'bundle {Path(directory).name}', data) for target, data in
+                                 bundle_replacement(unit, by_unit[unit], Path(directory).resolve()).items()})
+        freeze = args.carried_freeze or json.loads((args.predecessor / 'manifest.json').read_text())['source_freeze']
+        carried_units = set(by_unit) - set(STAGER_UNITS[:3])
+        report = freshness(carried_units, unit_sources(REPO / 'configs/userland.toml'),
+                           set(args.rebuild_unit) | set(replace_bundles), accepted,
+                           lambda paths: changed_paths(freeze, paths))
+        for unit in report['unmapped']:
+            print(f'NOTE carried {unit}: no recipe in configs/userland.toml or ADDON_SOURCES: carried as installed')
+        for unit, entry in report['accepted'].items():
+            print(f'NOTE carried {unit}: stale, accepted ({entry["reason"]}): {", ".join(entry["changed"])}')
+        if report['stale']:
+            raise SystemExit('carried units whose sources changed since ' + freeze[:12] + ' (--rebuild-unit, '
+                             '--replace-bundle or --accept-stale UNIT=REASON):\n  ' +
+                             '\n  '.join(f'{unit}: {", ".join(paths)}' for unit, paths in report['stale'].items()))
+        report['freeze'] = freeze
     carried = []
-    for unit, kind, on, mode, owner, group, checksum, staged, target, label in rows:
-        if target.startswith((base + '/', f'{stage.GPU_ADDONS}/{BUNDLE}/')):
-            continue
+    for unit, kind, on, mode, owner, group, checksum, staged, target, label in kept:
         data = before[staged]
         if target == dest:
             data, checksum = probe_data, vtenc['sha256']
+        if target in replacements:
+            _, source, new = replacements.pop(target)
+            if kind != 'file':
+                raise SystemExit(f'{target}: only a file row is rebuilt or replaced, not a {kind}')
+            check_replacement(target, data, new)
+            cdhashes = sorted(hashes(target, new))
+            rebuilt.append({'unit': unit, 'dest': target, 'from_sha256': checksum, 'sha256': stage.sha(new),
+                            'cdhash': cdhashes[0] if len(cdhashes) == 1 else None, 'source': source})
+            if new != data:
+                print(f'replaced {unit}: {target}: {checksum[:16]} -> {stage.sha(new)[:16]} ({source})')
+            data, checksum = new, stage.sha(new)
         carried.append((dict(unit=unit, kind=kind, on=on == '1', mode=mode, owner=f'{owner}:{group}',
                              sha256=checksum, staged=staged, dest=target, label=label), data))
+    assert not replacements, sorted(replacements)
     items = [*carried, *gpu_rows, *pure_rows, *bench_rows]
     tree = stage.staging_tree({}, items)
     stage.sync_tree(live / 'staging', tree)
@@ -315,6 +516,8 @@ def main():
                                              'stage_sums_sha256': digest(prior / 'staging/SHA256SUMS')},
                              'stage_delta': {'gpu_bundle': BUNDLE, 'standalone_directory': BENCH_DEST,
                                              'rebuilt': dest},
+                             **({'carried_freshness': report, 'rebuilt_carried': rebuilt}
+                                if args.step >= FRESH_STEP else {}),
                              'untrusted': untrusted, 'untrusted_as_installed': len(untrusted),
                              'trust': {'path': 'kernel.macho.trustcache', 'sha256': stage.sha(trust),
                                        'predecessor_count': len(prior_hashes), 'count': len(installed),

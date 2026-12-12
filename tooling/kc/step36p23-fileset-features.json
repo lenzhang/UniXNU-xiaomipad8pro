@@ -1,0 +1,48 @@
+{
+  "Merge 136 PianoCdsp IPCC GLINK doorbell interrupt switch": {
+    "entry": "com.unixnu.driver.PianoCdsp",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["piano-fastrpc-irq"]
+  },
+  "Merge 136 PianoFastrpc GLINK interrupt and invoke latency telemetry": {
+    "entry": "com.unixnu.driver.PianoFastrpc",
+    "section": ["__TEXT", "__cstring"],
+    "strings": [
+      "glink irq_requested=%u irq_armed=%u irq_wakes=%llu poll_fallbacks=%llu",
+      "forward samples=%llu invoke_us_last=%llu invoke_us_min=%llu invoke_us_max=%llu"
+    ]
+  },
+  "Merge 138 PianoVideo UHD zero-copy and direct encoder input telemetry": {
+    "entry": "com.unixnu.driver.PianoVideo",
+    "section": ["__TEXT", "__cstring"],
+    "strings": [
+      "%s hw_decode_frames %llu zero_copy_frames %llu cpu_copy_frames %llu",
+      "encoder_direct_inputs %llu encoder_staged_inputs %llu"
+    ]
+  },
+  "Merge 142 PianoVideo encoder SMMU fault attribution by bank and guard": {
+    "entry": "com.unixnu.driver.PianoVideo",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["alignment-gap", "run padding (%u live)"]
+  },
+  "Merge 141 PianoAudio ADSP Fluence mic denoise controls": {
+    "entry": "com.unixnu.driver.PianoAudio",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["piano_audio_mic_ns_active", "Endfire with CPU fallback"]
+  },
+  "Merge 146 PianoThermal PerfMax options": {
+    "entry": "com.unixnu.driver.PianoThermal",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["piano_cpufreq_perf_max_options"]
+  },
+  "Merge 149 PianoThermal SCMI limits and bound clock measurement": {
+    "entry": "com.unixnu.driver.PianoThermal",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["piano_cpufreq_measure", "LIMITS_GET %d, min/max keys"]
+  },
+  "Merge 147 k27 0150 cpuidle wake guard in the linked kernel": {
+    "entry": "com.apple.kernel",
+    "section": ["__TEXT_EXEC", "__cstring"],
+    "strings": ["piano-cpuidle-wake", "piano-cpuidle-ceiling-ms", "piano-cpuidle-burst"]
+  }
+}

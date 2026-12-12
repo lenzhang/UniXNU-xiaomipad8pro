@@ -8,6 +8,7 @@ from pathlib import Path
 import runpy
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ REPO = Path(__file__).resolve().parents[2]
 for name in ('persist', 'adt', 'bootmenu'):
     sys.path.insert(0, str(REPO / 'tooling' / name))
 import common
+import firmware
 from picker_assets import sprite_flags
 from payload_update import Fat32Image
 
@@ -33,6 +35,7 @@ PREDECESSOR_STAGE_SUMS = {
     '19': '226ff3cd101bd33e4a38305630fe7575c95eaa61677870371b727c321c66d40d',
     '20': '156f39e4acbc398919eef3ec9f6384280ea927089079361a2b6c7a0f87331a65',
     '21': '580201c82e6d084964b6410d9d74bf8edc1eeea22cc1ae579dce475d0f316b7f',
+    '22': '14614bcb7f89bfa23ee651972819d5083bc8e42987e374aeed03f5d90981b35a',
 }
 
 
@@ -132,6 +135,52 @@ def copy_audited_kernels(source, out, release, audited_step):
     clone(source / 'kc-provenance.json', out / 'kc-provenance.json')
 
 
+# From Step 3.6.23 on every firmware file the forward collection pins must be on the forward ESP: a pin the predecessor ESP
+# lacks (Merge #141's private PianoAudio/mic-ns.bin) is added from --firmware-dir, checked against the pin; never silently left
+# out, which would leave the kext's loader with PIANO_FW_NOT_FOUND on the installed boot.
+ESP_FIRMWARE_STEP = 23
+
+
+def esp_firmware_additions(kc_bytes, files, firmware_dir):
+    """{ESP path: bytes} that the forward ESP (FILES: {path: bytes}) must gain for the pins in KC_BYTES. A pinned file the ESP
+    holds with another size or SHA-256, or one that is missing with no checked copy in FIRMWARE_DIR (out/firmware's layout:
+    DIR/<pin path>), is refused. No hash of a private pin is printed."""
+    added = {}
+    for pin in firmware.pins_in(kc_bytes):
+        path = f'{firmware.ESP_DIR}/{pin["path"]}'
+        private = ' (a private pin: no hash shown)' if pin['private'] else ''
+        have = files.get(path)
+        if have is not None:
+            if len(have) != pin['size'] or sha(have) != pin['sha256']:
+                raise SystemExit(f'{path}: the forward ESP holds another file than the collection pins{private}')
+            continue
+        if firmware_dir is None:
+            raise SystemExit(f'the collection pins {path}, which the forward ESP lacks: pass --firmware-dir DIR '
+                             f'with DIR/{pin["path"]}{private}')
+        found, problems = firmware.staged([pin], firmware_dir)
+        if problems:
+            raise SystemExit(f'the collection pins {path}; in --firmware-dir: {problems[0][1]}{private}')
+        added[path] = found[0][1]
+    return added
+
+
+def add_esp_files(image, added):
+    """Write ADDED ({ESP path: bytes}, paths the image lacks) into IMAGE in place and refresh the FSInfo free count."""
+    fat = Fat32Image(image)
+    for path, data in sorted(added.items()):
+        fat.scan()
+        assert path.casefold() not in {k.casefold() for k in common.fat32_read(image)['files']}, path
+        fat.replace_file(path, data)
+    info_sector, backup_sector = struct.unpack_from('<HH', fat.data, 48)
+    table = fat.data[fat.fat_off[0] + 8:fat.fat_off[0] + 4 * (fat.clusters + 2)]
+    free = [index for index, (entry,) in enumerate(struct.iter_unpack('<I', table), 2) if not entry & 0x0fffffff]
+    for sector in (info_sector, backup_sector + info_sector):
+        offset = sector * fat.sector
+        if fat.data[offset:offset + 4] == b'RRaA' and fat.data[offset + 484:offset + 488] == b'rrAa':
+            struct.pack_into('<II', fat.data, offset + 488, len(free), free[0] if free else 0xffffffff)
+    fat.flush()
+
+
 def check_fat(image):
     check = subprocess.run(['/sbin/fsck_msdos', '-n', image], capture_output=True, text=True, check=True)
     assert 'MODIFIED' not in check.stdout + check.stderr
@@ -143,18 +192,24 @@ def main():
     sprite_flags(parser)
     for name in ('predecessor', 'out', 'ledger_root', 'avbtool', 'android_boot'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 17, 18, 19, 20, 21, 22), default=16)
-    parser.add_argument('--audited-kc-dir', type=Path, help='audited Step 3.6.17, 3.6.20, 3.6.21 or 3.6.22 KC inputs')
+    parser.add_argument('--step', type=int, choices=(16, 17, 18, 19, 20, 21, 22, 23), default=16)
+    parser.add_argument('--audited-kc-dir', type=Path, help='audited Step 3.6.17 or 3.6.20 through 3.6.23 KC inputs')
     parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
     parser.add_argument('--step19', type=Path, help='verified Step 3.6.19 predecessor kit for Step 3.6.20')
     parser.add_argument('--step20', type=Path, help='verified Step 3.6.20 predecessor kit for Step 3.6.21')
     parser.add_argument('--step21', type=Path, help='verified Step 3.6.21 predecessor kit for Step 3.6.22')
+    parser.add_argument('--step22', type=Path, help='verified Step 3.6.22 predecessor kit for Step 3.6.23')
+    parser.add_argument('--firmware-dir', type=Path, help='Step 3.6.23 on: checked copies (DIR/<pin path>) of the firmware '
+                        'files the collection pins and the predecessor ESP lacks, e.g. DIR/PianoAudio/mic-ns.bin')
     args = parser.parse_args()
     if (args.step >= 18) != (args.audited_kc_dir is not None):
-        parser.error('--audited-kc-dir is required only for Steps 3.6.18 through 3.6.22')
-    for step, predecessor in ((19, args.step18), (20, args.step19), (21, args.step20), (22, args.step21)):
+        parser.error('--audited-kc-dir is required only for Steps 3.6.18 through 3.6.23')
+    for step, predecessor in ((19, args.step18), (20, args.step19), (21, args.step20), (22, args.step21),
+                              (23, args.step22)):
         if (args.step == step) != (predecessor is not None):
             parser.error(f'--step{step - 1} is required only for Step 3.6.{step}')
+    if args.firmware_dir is not None and (args.step < ESP_FIRMWARE_STEP or not args.firmware_dir.is_dir()):
+        parser.error(f'--firmware-dir is a directory, from Step 3.6.{ESP_FIRMWARE_STEP} on')
     assert digest(args.avbtool) == 'e5a664a38db623da00f080219bc0ee60a640a9dc4a872803616fae4938ac749b'
     out = args.out.resolve()
     prior = args.predecessor.resolve()
@@ -179,7 +234,7 @@ def main():
     assert digest(live / 'userland-update.tar') == status['archive_sha256']
     assert digest(prior_live / 'userland-update.tar') == pins['archive_sha256']
     assert digest(prior_live / 'staging/SHA256SUMS') == pins['stage_sums_sha256']
-    alternate = args.step18 or args.step19 or args.step20 or args.step21
+    alternate = args.step18 or args.step19 or args.step20 or args.step21 or args.step22
     if alternate:
         alternate = alternate.resolve()
         alternate_step = str(args.step - 1)
@@ -199,13 +254,17 @@ def main():
     replace = runpy.run_path(str(REPO / 'tooling/w49-ultimate-r5u9d/esp_payloads.py'))['replace_esp_payloads']
     del sys.modules['release']
     if args.audited_kc_dir:
-        copy_audited_kernels(args.audited_kc_dir, out, release, {20: 20, 21: 21, 22: 22}.get(args.step, 17))
+        copy_audited_kernels(args.audited_kc_dir, out, release, {20: 20, 21: 21, 22: 22, 23: 23}.get(args.step, 17))
     new_kernels = rebuilt_kernel_pins(out, release) if args.step >= 17 else {}
     old_tag = pins['tag']
     tag = f"k{new_kernels['kc_sha256'][:8]}" if new_kernels else old_tag
     replacements = {ROOT + '.trustcache': trust}
     if new_kernels:
         replacements[ROOT] = (out / f'KC-{release}-beta1.bin').read_bytes()
+    if args.step >= ESP_FIRMWARE_STEP:
+        # Both lanes pin the same files: the 26C60 collection boots from the same ESP firmware directory.
+        lane_pins = [firmware.pins_in((out / f'KC-{release}-{lane}.bin').read_bytes()) for lane in ('beta1', '26c60')]
+        assert lane_pins[0] == lane_pins[1], 'the two collections pin different firmware files'
     for folder in ('fd', 'boot'):
         (kit / folder).mkdir(parents=True)
         for source in sorted((old / folder).iterdir()):
@@ -252,12 +311,21 @@ def main():
         final.mkdir(parents=True)
         image = local / f'esp-{release}-{pad}-{tag}.img'
         layout, extents, unchanged = replace(Fat32Image, old_esp, image, old_meta['files'], replacements)
+        added = {}
+        if args.step >= ESP_FIRMWARE_STEP:
+            added = esp_firmware_additions(replacements[ROOT], common.fat32_read(image)['files'], args.firmware_dir)
+            if added:
+                add_esp_files(image, added)
+                print(f'PASS {pad}: added {len(added)} pinned firmware file(s) the predecessor ESP lacks: '
+                      + ', '.join(sorted(added)), flush=True)
         image_hash = digest(image)
         fat = common.fat32_read(image, expected_sha=image_hash)
         assert not fat['problems'] and all(fat[k] == v for k, v in old_meta['fat32'].items())
         files = fat['files']
         hashes = {name: sha(data) for name, data in files.items()}
-        assert hashes == {**old_meta['files'], **{name: sha(data) for name, data in replacements.items()}}
+        assert hashes == {**old_meta['files'], **{name: sha(data) for name, data in {**replacements, **added}.items()}}
+        if args.step >= ESP_FIRMWARE_STEP:
+            assert not esp_firmware_additions(replacements[ROOT], files, None)
         assert common.check_esp_payloads(files, old_meta) == old_meta['ram_window']
         fsck = check_fat(image)
         print(f'PASS {pad}: forward ESP fsck_msdos -n', flush=True)
@@ -286,6 +354,7 @@ def main():
         metadata['adt'] = dict(old_meta['adt'], path=str(final / 'kernel.macho.adt'))
         metadata['step36'] = dict(old_meta['step36'], base_sha256=old_meta['sha256'],
                                   base_path=str(old_esp), replaced=sorted(replacements), layout=layout,
+                                  **({'added_from_firmware_dir': sorted(added)} if added else {}),
                                   changed_ranges=extents, outside_bytes_verified=unchanged,
                                   fat_files_mtype_verified=len(hashes), fsck=fsck)
         write(image.with_suffix('.json'), metadata)

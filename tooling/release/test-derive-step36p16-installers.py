@@ -18,6 +18,7 @@ STEP18_SUM = 'b9c4b09f4833fe8b43d58cfaa73b3d38f303dc3c63e6891b29e33cd85b1cec74'
 STEP19_SUM = '226ff3cd101bd33e4a38305630fe7575c95eaa61677870371b727c321c66d40d'
 STEP20_SUM = '156f39e4acbc398919eef3ec9f6384280ea927089079361a2b6c7a0f87331a65'
 STEP21_SUM = '580201c82e6d084964b6410d9d74bf8edc1eeea22cc1ae579dce475d0f316b7f'
+STEP22_SUM = '14614bcb7f89bfa23ee651972819d5083bc8e42987e374aeed03f5d90981b35a'
 OLD_TEMPLATE_LIVE = 'a' * 64
 NEW_STAGE = b'new stage fixture\n'
 EXPECTED = hashlib.sha256(NEW_STAGE).hexdigest()
@@ -178,6 +179,29 @@ remote_command() {{
             self.assertIn('Boot Step 3.6.15 or Step 3.6.21 first', script)
             self.assertIn('[[ $LIVE_SUM == "$LIVE_SUMS" || $LIVE_SUM == "$LIVE_SUMS_21" ]]', script)
             self.assertNotIn('LIVE_SUMS_20=', script)
+
+    def test_step23_live_predecessors(self):
+        # Step 3.6.21 is no longer admissible: both units were installed on Step 3.6.22 (installed.json names
+        # esp-s36p22-{pad1,pad2}-k8097ba65.img and pad2's live stage read back 14614bcb...).
+        self.check_live_predecessors(22, STEP22_SUM, STEP21_SUM)
+
+    def test_step23_pins_the_installed_stage(self):
+        for pad in ('pad1', 'pad2'):
+            script = REQUIRE_LIVE_STAGE(BIND(wrapper_fixture(pad), LIVE_SUM, EXPECTED, (22, STEP22_SUM)),
+                                        pad, 15, 22)
+            self.assertIn(f'LIVE_SUMS={LIVE_SUM}\n', script)
+            self.assertIn(f'LIVE_SUMS_22={STEP22_SUM}\n', script)
+            self.assertIn('Boot Step 3.6.15 or Step 3.6.22 first', script)
+            self.assertIn('[[ $LIVE_SUM == "$LIVE_SUMS" || $LIVE_SUM == "$LIVE_SUMS_22" ]]', script)
+            self.assertNotIn('LIVE_SUMS_21=', script)
+
+    def test_step23_composer_and_derivation_admit_step22(self):
+        release = Path(__file__).parent
+        compose = (release / 'compose-step36p16.py').read_text()
+        self.assertIn(f"'22': '{STEP22_SUM}'", compose)
+        self.assertIn("(23, args.step22)", compose)
+        self.assertIn('23: 23}.get(args.step, 17)', compose)
+        self.assertIn('step in (19, 20, 21, 22, 23)', (release / 'derive-step36p16-installers.py').read_text())
 
 
 if __name__ == '__main__':
