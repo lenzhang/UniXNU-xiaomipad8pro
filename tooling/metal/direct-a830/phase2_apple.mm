@@ -351,17 +351,76 @@ void texture_reference(id<MTLDevice> device, id<MTLLibrary> library, id<MTLComma
         return difference * difference;
     }, 0.00001f, "Metal feature matching differs from the CPU reference");
 }
+// Each group tests a different live lane, followed by nobody and everybody.
+// Reuse the words across iterations so the join after the read matters too.
+void vote_reference(id<MTLDevice> device)
+{
+    NSString* source = [NSString stringWithUTF8String:R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+kernel void votes(device uint2 *out [[buffer(0)]],
+                  uint x [[thread_index_in_threadgroup]], uint n [[threads_per_threadgroup]],
+                  uint group [[threadgroup_position_in_grid]], uint wave [[simdgroup_index_in_threadgroup]],
+                  uint count [[simdgroups_per_threadgroup]])
+{
+    threadgroup atomic_uint word, slots[4];
+    uint2 history = 0;
+    for (uint k = 0; k < 4; ++k) {
+        bool live = (group == x || group == n + 1) && (k & 1) == 0;
+        atomic_store_explicit(&word, 0u, memory_order_relaxed);
+        atomic_store_explicit(&slots[wave], uint(simd_any(live)), memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        atomic_fetch_or_explicit(&word, uint(live), memory_order_relaxed);
+        uint folded = 0;
+        for (uint i = 0; i < count; ++i)
+            folded |= atomic_load_explicit(&slots[i], memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        history = history * 2u + uint2(atomic_load_explicit(&word, memory_order_relaxed), folded);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    out[group * n + x] = history;
+}
+)MSL"];
+    NSError* error = nil;
+    auto library = [device newLibraryWithSource:source options:nil error:&error];
+    if (!library)
+        throw std::runtime_error(error.localizedDescription.UTF8String);
+    auto state = pipeline(device, library, @"votes");
+    auto queue = [device newCommandQueue];
+    for (NSUInteger waves = 1; waves <= 4; ++waves) {
+        const NSUInteger n = waves * state.threadExecutionWidth;
+        const NSUInteger words = (n + 2) * n * 2;
+        auto output = [device newBufferWithLength:words * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        auto command = [queue commandBuffer];
+        auto encoder = [command computeCommandEncoder];
+        require(output && encoder, "Metal vote resources unavailable");
+        std::memset(output.contents, 0xff, output.length);
+        [encoder setComputePipelineState:state];
+        [encoder setBuffer:output offset:0 atIndex:0];
+        [encoder dispatchThreadgroups:MTLSizeMake(n + 2, 1, 1) threadsPerThreadgroup:MTLSizeMake(n, 1, 1)];
+        complete(command, encoder);
+        auto result = static_cast<const uint32_t*>(output.contents);
+        for (NSUInteger i = 0; i < words; ++i)
+            require(result[i] == (i / (2 * n) == n ? 0u : 10u), "Metal vote differs from host reduction");
+    }
+    std::cout << "Vote reference on " << device.name.UTF8String << ", SIMD width "
+              << state.threadExecutionWidth << '\n';
+}
 } // namespace
 
 int main(int argc, char** argv)
 {
-    if (argc != 3)
+    if (argc != 3 && !(argc == 2 && std::string_view(argv[1]) == "votes"))
         return 2;
     @autoreleasepool {
         try {
             const auto device = MTLCreateSystemDefaultDevice();
             if (!device)
                 return 77;
+            if (argc == 2) {
+                vote_reference(device);
+                return 0;
+            }
             NSError* error = nil;
             const auto path = [NSString stringWithUTF8String:argv[2]];
             const std::string_view test(argv[1]);
