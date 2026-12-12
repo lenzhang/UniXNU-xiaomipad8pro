@@ -15,7 +15,8 @@ HERE = Path(__file__).resolve().parent
 
 
 def run(home, out, *args):
-    env = {'PATH': '/usr/bin:/bin', 'HOME': str(home), 'PIANO_TEST_NO_REAL_DEVICE': '1', 'PIANO_PERSIST_OUT': str(out)}
+    env = {'PATH': '/usr/bin:/bin', 'HOME': str(home), 'PIANO_TEST_NO_REAL_DEVICE': '1',
+           'PIANO_LOCALNET_PREFLIGHT': 'off', 'PIANO_PERSIST_OUT': str(out)}
     return subprocess.run([sys.executable, str(HERE / 'maint-session.py'), *args], env=env, capture_output=True, text=True,
                           timeout=120)
 
