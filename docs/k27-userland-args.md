@@ -13,8 +13,28 @@ renaming one means changing the kernel (`patches/k27` or the baseline series) an
 | Argument | Read by | Why natively |
 |---|---|---|
 | `droidvm-utc`, `droidvm-tz` | the OS image's boot job (`org.droidvm.run.0`, which runs `settime.sh`) | the clock and time zone when the PMIC RTC gives no date: with k27 0060 and `piano-rtc=1` the kernel sets the calendar first and `settime.sh` leaves it (it only acts near 1970), so `droidvm-utc` (the image's build time) stays as the fallback ([drivers/rtc.md](drivers/rtc.md)) |
-| `droidvm-timebase-hz=24000000` | the k27 kernel (pexpert, baseline patch 0042) | userland expects a 24 MHz timebase over SM8750's 19.2 MHz counter |
+| `droidvm-timebase-hz=24000000` | the k27 kernel (pexpert, baseline patch 0042) | preserves [CoreAudio and Swift deadlines](#mach-time-on-piano) over SM8750's 19.2 MHz counter |
 | `droidvm-disable-jobs` | nothing natively ([boot-time.md](boot-time.md) §4) | its reader was another kernel line's launch policy; the k27 kernel and the KC have none, and the jobs it lists run. Kept until the boot-time test; `PIANO_FAST_BOOT` drops it. Natively a daemon is kept from running by `k27-deny-exec=` (baseline 0035; `PIANO_DENY_EXEC` / `build-esp.py --deny-exec PATH` add paths to it with the default kept, 2026-11-12) or the seed's `disabled.plist` (`tooling/k27/stage-boot-run.py --disable-job LABEL` for a test seed; `launchctl disable system/LABEL` on the installed system): [power.md](power.md) §1.2 |
+
+## Mach time on piano
+
+Keep `droidvm-timebase-hz=24000000` with stock 27.3 userland. On the piano ADT, omitting it or setting it to zero
+keeps the architected 19.2 MHz frequency. That changes the Mach nanoseconds-per-tick ratio from 125/3 to 625/12.
+Two consumers in both decoded arm64e caches assume the former ratio even when the kernel reports the latter.
+
+* CoreAudio's `AudioGetCurrentHostTime` calls `mach_absolute_time`. `AudioGetHostClockFrequency` loads a constant
+  24,000,000 double. `AudioConvertHostTimeToNanos` multiplies by 125 and divides by 3, and the inverse routine uses
+  3/125. A 64 ms period becomes 1,536,000 ticks, which lasts 80 ms at the native rate. PianoAudio already converts
+  frame deadlines with `nanoseconds_to_absolutetime`. Changing only its timestamps would leave the two clocks inconsistent.
+* In libswift_Concurrency, `swift_dispatchEnqueueWithDeadline` converts an ordinary positive non-wall deadline in
+  nanoseconds to ticks with 3/125. At 100 s uptime a target of 101 s lands at 126.25 s on a native counter.
+  The error grows with uptime even for short sleeps.
+
+Baseline 0042 scales counter reads by 5/4 and rounds positive decrementer intervals back up in hardware ticks.
+The commpage advertises `USER_TIMEBASE_NONE` while scaled. The stock fast path can add a base offset and retry
+on change, but cannot apply a rate correction. Advertising it with scaled kernel time would mix units across
+the user/kernel boundary. Raw counter access remains useful for local measurements with its own frequency.
+Keep Mach timestamps and deadlines in their original domain across sleep and use timebase-aware conversions.
 
 ## The k27 kernel's arguments
 
