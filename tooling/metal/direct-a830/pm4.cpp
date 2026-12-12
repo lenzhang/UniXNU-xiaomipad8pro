@@ -501,15 +501,23 @@ static void begin_batch_work(Writer& out, GpuRange preamble, DispatchFraming fra
         out.pkt7(CP_INDIRECT_BUFFER, {low(preamble.address), high(preamble.address),
                                      A5XX_CP_INDIRECT_BUFFER_2_IB_SIZE(preamble.bytes / 4)});
     } else if (!pipelined) {
-        if (framing.dependency) {
-            // Make previous GPU writes visible before reading aliased resources.
+        // tu_flush_for_access: a UCHE producer and consumer share the L2.
+        // Keep the A830 UBWC workaround for potentially compressed stores.
+        if (framing.dependency && (!framing.turnip || framing.image_write))
             out.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_CLEAN)});
-            out.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)});
+        if (framing.dependency) {
+            if (framing.turnip) {
+                // tu6_emit_flushes: WFI orders this register-like invalidate.
+                // The separate stage WFI below follows it, as on A8XX.
+                out.pkt7(CP_WAIT_FOR_IDLE, {});
+                out.pkt7(CP_CCHE_INVALIDATE, {});
+            } else {
+                out.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)});
+            }
         }
-        // Retain the complete dependency sequence, including the ME wait
-        // for Gen8 CP consumers (tu_flush_for_stage).
         out.pkt7(CP_WAIT_FOR_IDLE, {});
-        out.pkt7(CP_WAIT_FOR_ME, {});
+        if (!framing.turnip)
+            out.pkt7(CP_WAIT_FOR_ME, {});
     }
 }
 
@@ -526,6 +534,7 @@ void append_blit_call(std::vector<uint32_t>& words, GpuRange ib, GpuRange preamb
         (ib.address >> 32) != ((ib.address + ib.bytes - 1) >> 32))
         throw std::invalid_argument("Direct blit IB exceeds the Gen8 indirect buffer limits");
     Writer out{words};
+    framing.turnip = false; // Nested blit IB, outside the compute cache domain.
     begin_batch_work(out, preamble, framing, false);
     out.pkt7(CP_INDIRECT_BUFFER, {low(ib.address), high(ib.address),
                                  A5XX_CP_INDIRECT_BUFFER_2_IB_SIZE(ib.bytes / 4)});
@@ -539,6 +548,12 @@ void append_dispatch(std::vector<uint32_t>& words, const Dispatch& d, DispatchFr
         throw std::invalid_argument("A830 dispatch dimensions or GPU addresses are out of range");
 
     Writer out{words};
+    // A8XX indirect reads have no implicit ME wait. Publish even if an
+    // earlier CS dependency consumed the hazard but kept dirty UCHE lines.
+    if (framing.turnip && d.indirect.address) {
+        framing.turnip = false;
+        framing.dependency = true;
+    }
     const bool pipelined = framing.pipelined(d);
     begin_batch_work(out, d.preamble, framing, pipelined);
     // Turnip programs SP_MODE_CNTL at init. For adjacent independent CS
@@ -622,12 +637,22 @@ bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d,
                                          uint32_t(d.preamble.bytes / 4)}))
             return false;
     } else if (!framing.pipelined(d)) {
-        if (framing.dependency &&
-            (!in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_CLEAN)}) ||
-             !in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)})))
-            return false;
-        if (!in.pkt7(CP_WAIT_FOR_IDLE, {}) || !in.pkt7(CP_WAIT_FOR_ME, {}))
-            return false;
+        const bool cp_read = framing.turnip && d.indirect.address;
+        if (framing.turnip && !cp_read) {
+            if (framing.dependency &&
+                ((framing.image_write && !in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_CLEAN)})) ||
+                 !in.pkt7(CP_WAIT_FOR_IDLE, {}) || !in.pkt7(CP_CCHE_INVALIDATE, {})))
+                return false;
+            if (!in.pkt7(CP_WAIT_FOR_IDLE, {}))
+                return false;
+        } else {
+            if ((framing.dependency || cp_read) &&
+                (!in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_CLEAN)}) ||
+                 !in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)})))
+                return false;
+            if (!in.pkt7(CP_WAIT_FOR_IDLE, {}) || !in.pkt7(CP_WAIT_FOR_ME, {}))
+                return false;
+        }
     }
     if (!framing.pipelined(d) && !in.reg(compute_mode()))
         return false;

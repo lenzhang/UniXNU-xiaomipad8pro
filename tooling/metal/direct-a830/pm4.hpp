@@ -72,6 +72,9 @@ struct DispatchFraming {
     bool dependency = false;
     // The caller has checked the preceding shader and all in-flight accesses.
     bool pipeline = false;
+    // Only for direct CS -> CS. A pending storage image write may be UBWC.
+    bool turnip = false;
+    bool image_write = false;
 
     bool pipelined(const Dispatch& d) const
     {
