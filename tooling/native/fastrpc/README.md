@@ -21,15 +21,24 @@ unsigned PD from the device's dsp_a partition and serves the shell's file reques
 - `tests/fastrpc_port_host.cpp` — the fake user client (the transport ops backed by malloc) + a fake shell
   answering the wire: the remotectl shapes byte-exact, the calculator round trip, mapped args, the error
   paths.
+- `tests/calculator_skel.c` (+ `calculator_skel.h`, `calculator_skel.ld`) — the DSP-side calculator skel,
+  built for Hexagon v75 by `build-calculator-skel.sh` and for the host into the tests, whose fake shell
+  calls the same entry points the CDSP shell does.
 - `../piano-fastrpc-hello/` — the "hello" CLI: opens the module `calculator` (the shell's mod_table loads
-  `libcalculator_skel.so` and its `calculator_skel_invoke`), calls `calculator_add(2, 3)`, expects 5
+  `libcalculator_skel.so` and its `calculator_skel_handle_invoke`), calls `calculator_add(2, 3)`, expects 5
   (S4-USERLAND.md §2's gate). `hello_module.h` maps a `libX.so` / `libX_skel.so` argument to the module `X`:
   the shell builds `lib<name>_skel.so` from whatever it is given, so `libcalculator.so` would ask for
   `liblibcalculator.so_skel.so` and fail with `AEE_EUNABLETOLOAD` (0x80000406).
-  The open sends the module's qaic-stub URI `file:///libcalculator_skel.so?calculator_skel_invoke`
-  (`pf_hello_uri`, no `_modver`). With the bare name the add still works, but the close kills the PD and
-  answers 0x8000040d: the shell's `mod_table_close` asserts on the URI's NULL file slot around the
-  dlclose (pad1 m187/m193; see `hello_module.h`).
+  The open sends the module's qaic-stub URI
+  `file:///libcalculator_skel.so?calculator_skel_handle_invoke&_modver=1.0` (`pf_hello_uri`), and the add
+  is method 2. Both parts of the URI are required by `fastrpc_shell_unsigned_3`:
+  - with the bare name the add still works, but the close kills the PD and answers 0x8000040d: the shell's
+    `mod_table_close` asserts on the URI's NULL file slot around the dlclose (pad1 m187/m193);
+  - a `file://` URI without `_modver=1.0` is refused by `parse_uri` with 0x80000404
+    (`AEE_EVERSIONNOTSUPPORT`) before anything loads (pad1 m194);
+  - with `_modver=1.0` the symbol is a `handle_invoke(uint64_t h, uint32_t sc, remote_arg *pra)`: the shell
+    calls method 0 (sc 0x00020001) to open the skel's 64-bit handle and method 1 (sc 0x01000010) to close
+    it, so the module's own methods start at 2. See `hello_module.h` for the addresses.
 
 ## Build
 
@@ -42,8 +51,10 @@ the fake and the CLI answers "driver is absent" (exit 2).
 1. Put the DSP-side `libcalculator_skel.so` into the kernel's libdir (`piano-fastrpc-libdir=`, default
    `/usr/lib/npu-dsp`), or into `/private/var/piano/npu-dsp`, the directory the driver tries when
    the libdir answers `ENOENT` (`tooling/userland/stage.py` fills it with the shell and the libc++
-   pair; `docs/userland.md` section 3). It is fetched at run time from qualcomm/fastrpc's
-   `test/linux/` (a Hexagon binary, never committed here).
+   pair; `docs/userland.md` section 3). Build it from `tests/calculator_skel.c` with
+   `HEXAGON_CLANG=<llvm clang> HEXAGON_LD=<ld.lld> ./build-calculator-skel.sh` (a Hexagon binary, never
+   committed here). It exports `calculator_skel_handle_invoke` (the URI open) and
+   `calculator_skel_invoke` (a bare-name open).
 2. Ship `libcdsprpc.dylib` + `piano-fastrpc-hello` in the image's tooling layer; run with the dylib's
    directory on `DYLD_LIBRARY_PATH` (or install both into a rpath'd location).
 3. Boot with `piano-cdsp=1 piano-fastrpc=1` (S2+S3's boot; the PD must be at stage 8/serving first).

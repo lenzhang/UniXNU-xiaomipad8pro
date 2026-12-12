@@ -15,7 +15,12 @@
 //     Open a dynamic module by its URI, never by the bare name: the shell (fastrpc_shell_unsigned_3) keeps
 //     the URI's file slot NULL for a bare name, and mod_table_close's leak check asserts on it around the
 //     dlclose (hprt_get_leaked_blocks 0x4ec68), so the close kills the PD and answers 0x8000040d. The
-//     open itself and the invokes still work. piano-fastrpc-hello sends file:///libX_skel.so?X_skel_invoke.
+//     open itself and the invokes still work. A file:// URI must carry _modver=1.0: without it the shell's
+//     parse_uri answers AEE_EVERSIONNOTSUPPORT (0x80000404, 0x6f9e0) before loading anything, and with it
+//     the URI's symbol is a handle_invoke(uint64_t h, uint32_t sc, remote_arg *pra) entry: the shell opens
+//     the skel's 64-bit handle with method 0 (sc 0x00020001) and closes it with method 1 (sc 0x01000010),
+//     so the module's own methods start at 2. piano-fastrpc-hello sends
+//     file:///libX_skel.so?X_skel_handle_invoke&_modver=1.0 and calls the add as method 2.
 //   - createstaticpd/attachguestos/geteventfd names and the control/session interfaces answer
 //     AEE_EUNSUPPORTED: the PD lifecycle is kernel-side at S3.
 //   - remote_handle_invoke returns 0 on success; a transport failure answers a positive errno (EIO, EPIPE,

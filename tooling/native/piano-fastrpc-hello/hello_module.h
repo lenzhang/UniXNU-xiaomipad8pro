@@ -12,17 +12,28 @@
 // This helper maps the library spellings back to the module: "libX_skel.so" and "libX.so" become "X";
 // URIs and bare names pass through; no argument means "calculator".
 //
-// pf_hello_uri then names the module the way a qaic stub does: "file:///lib" X "_skel.so?" X "_skel_invoke".
-// A bare name must not reach the shell for a dynamic module. mod_table_open's parse_uri (0x6f500) fills the
-// URI's file slot (mod+0x44, the pointer; mod+0x48, the length) only for a "file://" name, and leaves it
-// NULL for a bare one. mod_table_close then, around the dlclose of the last reference (0x6d6b0, 0x6d6cc),
-// calls fastrpc_user_heap_get_block_info(..., libname = mod+0x44). That jumps into hprt_get_leaked_blocks,
-// which asserts libname != NULL before any heap-tracking gate (0x4ec68). The assertion ends in
-// qurt_exception_raise_nonfatal(1) (0x4a068), the PD exits, and remote_handle_close answers 0x8000040d
-// (pad1 m187 and m193, both with 0 reverse calls during the close).
-// No "_modver": with "_modver=1.0" the shell takes the symbol as a handle_invoke (mod+0x8) and opens a
-// 64-bit skel handle (0x6c254, 0x6c304). The calculator skel exports only the plain invoke, which this URI
-// keeps on mod+0x4 (0x6c220).
+// pf_hello_uri then names the module the way a qaic stub does for a handle module:
+// "file:///lib" X "_skel.so?" X "_skel_handle_invoke&_modver=1.0". Both halves are required.
+// - The "file://" form: mod_table_open's parse_uri (0x6f500) fills the URI's file slot (mod+0x44, the
+//   pointer; mod+0x48, the length) only for a "file://" name and leaves it NULL for a bare one.
+//   mod_table_close then, around the dlclose of the last reference (0x6d6b0, 0x6d6cc), calls
+//   fastrpc_user_heap_get_block_info(..., libname = mod+0x44), which asserts libname != NULL in
+//   hprt_get_leaked_blocks (0x4ec68) and ends in qurt_exception_raise_nonfatal(1) (0x4a068): the PD exits
+//   and remote_handle_close answers 0x8000040d (pad1 m187 and m193, 0 reverse calls during the close).
+// - "_modver=1.0": for a "file://" URI parse_uri requires it. With no _modver (length <= 0, 0x6f9c4) or a
+//   version other than "1.0" (std_strncmp at 0x6f9d4) it answers 0x80008011 - 0x7c0d = 0x80000404
+//   (AEE_EVERSIONNOTSUPPORT, 0x6f9e0) before anything loads: pad1 m194 ran
+//   "file:///libcalculator_skel.so?calculator_skel_invoke" and every open answered 0x80000404 with 0 reverse
+//   calls. With "_modver=1.0" the shell dlsyms the symbol into mod+0x8 (0x6c254) and treats it as
+//   handle_invoke(uint64_t h, uint32_t sc, remote_arg *pra):
+//     open   (0x6fbe4..0x6fc38) h = 0, sc 0x00020001, pra[0] = {&name length, 4}, pra[1] = the name,
+//            pra[2].h64 = the skel's handle, stored at mod+0x38 when the call answers 0;
+//     invoke (mod_table_invoke 0x6d0e8) h = mod+0x38, the client's sc and pra unchanged (only a non-NULL
+//            plain invoke at mod+0x4 is called instead, 0x6d0d4; nothing looks at the method number);
+//     close  (mod_table_close 0x6d670 -> 0x6e654..0x6e6c8) h = 0, sc 0x01000010, pra[0].h64 = mod+0x38,
+//            only when mod+0x38 is non-zero; the answer is ignored.
+// The skel (tooling/native/fastrpc/tests/calculator_skel.c) exports calculator_skel_handle_invoke with
+// that contract; methods 0 and 1 are open and close, so the add is method 2 (qaic's numbering).
 #ifndef PIANO_FASTRPC_HELLO_MODULE_H
 #define PIANO_FASTRPC_HELLO_MODULE_H
 
@@ -58,8 +69,12 @@ static inline int pf_hello_module(const char *arg, char *out, size_t bytes) {
     return 0;
 }
 
+#define PF_HELLO_URI_SYMBOL "_skel_handle_invoke&_modver=1.0"
+// The add's method: 0 and 1 are the handle module's open and close.
+#define PF_HELLO_ADD_METHOD 2
+
 // 0 with the remote_handle_open name for module in out; -1 when it is empty or does not fit. A "file://"
-// URI passes through as given; any other module X becomes "file:///libX_skel.so?X_skel_invoke".
+// URI passes through as given; any other module X becomes "file:///libX_skel.so?X_skel_handle_invoke&_modver=1.0".
 static inline int pf_hello_uri(const char *module, char *out, size_t bytes) {
     if (!out || !bytes) return -1;
     out[0] = 0;
@@ -70,13 +85,14 @@ static inline int pf_hello_uri(const char *module, char *out, size_t bytes) {
         memcpy(out, module, n + 1);
         return 0;
     }
-    const size_t need = strlen("file:///lib_skel.so?_skel_invoke") + 2 * n;
+    const size_t tail = strlen(PF_HELLO_URI_SYMBOL);
+    const size_t need = strlen("file:///lib_skel.so?") + tail + 2 * n;
     if (need >= bytes) return -1;
     memcpy(out, "file:///lib", 11);
     memcpy(out + 11, module, n);
     memcpy(out + 11 + n, "_skel.so?", 9);
     memcpy(out + 20 + n, module, n);
-    memcpy(out + 20 + 2 * n, "_skel_invoke", 13);
+    memcpy(out + 20 + 2 * n, PF_HELLO_URI_SYMBOL, tail + 1);
     return 0;
 }
 

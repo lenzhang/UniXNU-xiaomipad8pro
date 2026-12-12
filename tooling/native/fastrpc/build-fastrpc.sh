@@ -1,9 +1,10 @@
 #!/bin/bash
 # Build the libcdsprpc Darwin port (the NPU lane's S4): the dylib (src/remote_darwin.c + rpcmem_darwin.c +
 # transport_ioconnect.c over the PianoFastrpc user client), the piano-fastrpc-hello CLI, and the host tests
-# (tests/fastrpc_port_host.cpp: the fake user client, the remotectl wire byte-exact, the calculator round
-# trip, the mapped args, the error paths). Products in out/fastrpc/. Host-only: without the tablet the
-# dylib still builds and the tests run against the fake; the CLI answers "driver is absent".
+# (tests/fastrpc_port_host.cpp: the fake user client, the remotectl wire byte-exact, the shell's mod_table
+# rules over the calculator skel's own source, the calculator round trip, the mapped args, the error
+# paths). Products in out/fastrpc/. Host-only: without the tablet the dylib still builds and the tests run
+# against the fake; the CLI answers "driver is absent".
 #   environment: CC/CXX (host compilers, default cc/c++)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -32,9 +33,12 @@ echo "== host tests"
 "$CC_BIN" -std=c11 -Wall -Wextra -Werror -O2 -I "$F/include" -c "$F/src/rpcmem_darwin.c" -o "$O/rpcmem_darwin.o"
 "$CC_BIN" -std=c11 -Wall -Wextra -Werror -O2 -I "$F/include" -c "$F/src/transport_ioconnect.c" -o "$O/transport_ioconnect.o"
 "$CC_BIN" -std=c11 -Wall -Wextra -Werror -O2 -I "$F/include" -c "$F/src/dspqueue_stub.c" -o "$O/dspqueue_stub.o"
+# The DSP calculator skel's source, built for the host: the fake shell calls it like the CDSP shell does.
+"$CC_BIN" -std=c11 -Wall -Wextra -Werror -O2 -c "$F/tests/calculator_skel.c" -o "$O/calculator_skel_host.o"
 "$CXX_BIN" -std=c++20 -Wall -Wextra -Werror -O2 \
     -I "$F/include" "$F/tests/fastrpc_port_host.cpp" \
     "$O/remote_darwin.o" "$O/rpcmem_darwin.o" "$O/transport_ioconnect.o" "$O/dspqueue_stub.o" \
+    "$O/calculator_skel_host.o" \
     -o "$O/fastrpc_port_host" -framework IOKit -framework CoreFoundation
 "$O/fastrpc_port_host"
 

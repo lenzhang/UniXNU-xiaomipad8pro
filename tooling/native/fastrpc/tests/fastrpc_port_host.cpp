@@ -2,8 +2,10 @@
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // The libcdsprpc port's host tests (the NPU lane's S4): a fake user client (the PfTransport ops backed by
 // malloc) standing in for PianoFastrpc, and inside it a fake shell that answers the wire — the remotectl
-// open/close (the well-known handle 0's primIn/primROut layouts), the calculator's add (method 0, two
-// inline ints, one inline output), and the mapped-buffer echoes. Pinned: the remotectl wire shapes
+// open/close (the well-known handle 0's primIn/primROut layouts), fastrpc_shell_unsigned_3's mod_table
+// rules (parse_uri's _modver check, the file slot, the handle_invoke open/invoke/close), the calculator
+// skel itself (tests/calculator_skel.c built for the host: add as method 2, two inline ints, one inline
+// output), and the mapped-buffer echoes. Pinned: the remotectl wire shapes
 // byte-exact, the invoke staging (fd/attr/length per arg, the sc), the retval mapping (the DSP's retval as
 // data, transport errnos positive), rpcmem's alloc/map/free/to_fd registry, and the error paths (the
 // driver absent, the load error, the oversize/secure allocations, the handle scalars, the bad lengths).
@@ -12,6 +14,7 @@
 #include "../include/cdsprpc_darwin.h"
 #include "../include/AEEStdErr.h"
 #include "../../piano-fastrpc-hello/hello_module.h"
+#include "calculator_skel.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,13 +45,53 @@ static void fakeModTable(const char *name, char *file, size_t bytes) {
 }
 
 // The calculator's qaic-stub URI (hello_module.h's pf_hello_uri): the name every dynamic open here sends.
-#define CALC_URI "file:///libcalculator_skel.so?calculator_skel_invoke"
+#define CALC_URI "file:///libcalculator_skel.so?calculator_skel_handle_invoke&_modver=1.0"
+// What pad1 m194 sent (pf_hello_uri before _modver): the shell refuses it at parse_uri.
+#define CALC_URI_M194 "file:///libcalculator_skel.so?calculator_skel_invoke"
 // The shell's PD exit status (uprocess+0x38 set): what every invoke answers once the PD is gone.
 #define PD_EXITED ((int)0x8000040du)
+// The shell's own codes, DSP-shaped (DSP_AEE_EOFFSET 0x80000400 + the AEE error), as they travel back.
+#define DSP_EVERSIONNOTSUPPORT ((int)0x80000404u)   // parse_uri: a file:// URI without _modver=1.0 (0x6f9e0)
+#define DSP_EUNABLETOLOAD ((int)0x80000406u)        // dlopen found no such file
+#define DSP_ENOENTRY ((int)0x80000442u)             // mod_table_open: both dlsym slots NULL (0x6c2f4)
+#define DSP_EUNSUPPORTED ((int)0x80000414u)
+
+// fastrpc_shell_unsigned_3's parse_uri, for the parts the fake needs: "file:///<path>?<symbol>&_modver=<v>".
+// The _modver check is the shell's: a length > 0 and std_strncmp(v, "1.0", length) == 0 (0x6f9c4..0x6f9dc).
+struct FakeUri {
+    char path[160], symbol[96];
+    bool modverOk;
+};
+
+static void fakeParseUri(const char *name, FakeUri *u) {
+    memset(u, 0, sizeof *u);
+    const char *p = name + 8;                               // after "file:///"
+    const char *q = strchr(p, '?');
+    snprintf(u->path, sizeof u->path, "%.*s", (int)(q ? q - p : (ptrdiff_t)strlen(p)), p);
+    if (!q) return;
+    for (const char *t = q + 1; *t;) {
+        const char *e = strchr(t, '&');
+        const size_t n = e ? (size_t)(e - t) : strlen(t);
+        if (n > 8 && !strncmp(t, "_modver=", 8)) {
+            const size_t v = n - 8;
+            u->modverOk = v > 0 && !strncmp(t + 8, "1.0", v);
+        } else if (n && !u->symbol[0] && !memchr(t, '=', n)) {
+            snprintf(u->symbol, sizeof u->symbol, "%.*s", (int)n, t);
+        }
+        if (!e) break;
+        t = e + 1;
+    }
+}
 
 static struct {
     struct PfDspInvokeIn lastIn;
-    unsigned missingOpens;
+    unsigned missingOpens, versionRefusals;
+    // The open module (apps handle 21): plain skel_invoke (mod+0x4) or handle_invoke (mod+0x8) with the
+    // skel's 64-bit handle (mod+0x38).
+    bool handleInvoke;
+    uint64_t skelHandle;
+    unsigned skelOpens, skelCloses, skelInvokes;
+    uint64_t lastClosedSkelHandle;
     // The shell's mod_table: the open's URI file slot (parse_uri, mod+0x44) is set only for a "file://"
     // name. mod_table_close hands that slot to hprt_get_leaked_blocks around the dlclose, which asserts
     // libname != NULL (0x4ec68) and raises a PD exception: a bare-name dynamic module kills the PD at close.
@@ -61,6 +104,57 @@ static struct {
     int32_t nextHandle;                 // the fake pool's handle space, from 1
     struct { void *mem; uint64_t bytes; unsigned used; } buf[16];
 } gFake;
+
+// The shell's mod_table_open for the fake's libdir (libcalculator_skel.so only); 0 or the DSP's code. The
+// fake has one module slot (apps handle 21): only a successful open replaces it.
+static int fakeModTableOpen(const char *name) {
+    char file[160], symbol[96];
+    bool fileSlot = false, handleInvoke = false;
+    if (!strncmp(name, "file:///", 8)) {
+        FakeUri u;
+        fakeParseUri(name, &u);
+        if (!u.modverOk) {                     // 0x6f9c4..0x6f9e0: refused before anything loads
+            ++gFake.versionRefusals;
+            return DSP_EVERSIONNOTSUPPORT;
+        }
+        snprintf(file, sizeof file, "%s", u.path);
+        snprintf(symbol, sizeof symbol, "%s", u.symbol);
+        fileSlot = true;
+        handleInvoke = true;                   // _modver=1.0: the symbol goes to mod+0x8 (0x6c254)
+    } else {
+        fakeModTable(name, file, sizeof file);
+        snprintf(symbol, sizeof symbol, "%s_skel_invoke", name);
+    }
+    if (strcmp(file, "libcalculator_skel.so")) {
+        ++gFake.missingOpens;                  // the DSP's load error: dlopen found no such file
+        return DSP_EUNABLETOLOAD;
+    }
+    const bool isHandleInvoke = !strcmp(symbol, "calculator_skel_handle_invoke");
+    const bool isInvoke = !strcmp(symbol, "calculator_skel_invoke");
+    if (!isHandleInvoke && !isInvoke) return DSP_ENOENTRY;
+    if (handleInvoke) {
+        // 0x6fbe4..0x6fc38: handle_invoke(0, 0x20001, {&len, 4}, {name, len}, out h64), h64 kept on 0.
+        uint32_t len = (uint32_t)strlen(name) + 1;
+        CalculatorArg pra[3];
+        pra[0].buf.pv = &len; pra[0].buf.len = sizeof len;
+        pra[1].buf.pv = (void *)name; pra[1].buf.len = len;
+        pra[2].handle = 0;
+        // The plain entry under _modver=1.0 is the Hexagon ABI mismatch: its (sc = r0, args = r1) are the
+        // low and high words of h = 0, so it sees sc 0 and no args.
+        const int rc = isHandleInvoke ? calculator_skel_handle_invoke(0, CALCULATOR_SC_OPEN, pra)
+                                      : calculator_skel_invoke(0, nullptr);
+        if (rc) return rc;
+        ++gFake.skelOpens;
+        gFake.skelHandle = pra[2].handle;
+    } else if (!isInvoke) {
+        return DSP_ENOENTRY;
+    } else {
+        gFake.skelHandle = 0;
+    }
+    gFake.handleInvoke = handleInvoke;
+    gFake.openedWithoutFileSlot = !fileSlot;
+    return 0;
+}
 
 static int fakeInvoke(PfTransport *, const struct PfDspInvokeIn *in, struct PfDspInvokeOut *out) {
     gFake.lastIn = *in;
@@ -90,15 +184,8 @@ static int fakeInvoke(PfTransport *, const struct PfDspInvokeIn *in, struct PfDs
         CHECK_EQ(*(const uint32_t *)((uintptr_t)in->args[0].ptr + 4), 64);   // primIn[1]: dlerrorLen
         memcpy(name, (const void *)(uintptr_t)in->args[1].ptr, in->args[1].length < 128 ? in->args[1].length : 127);
         uint32_t primROut[2] = {0, 0};
-        char file[160];
-        fakeModTable(name, file, sizeof file);
-        if (!strcmp(file, "libcalculator_skel.so")) {
-            primROut[0] = 21;
-            gFake.openedWithoutFileSlot = strncmp(name, "file://", 7) != 0;
-        } else {
-            primROut[1] = AEE_EUNABLETOLOAD;           // the DSP's load error: dlopen found no such file
-            ++gFake.missingOpens;
-        }
+        primROut[1] = (uint32_t)fakeModTableOpen(name);
+        if (!primROut[1]) primROut[0] = 21;
         memcpy((void *)(uintptr_t)in->args[2].ptr, primROut, sizeof primROut);
         return 0;
     }
@@ -112,25 +199,23 @@ static int fakeInvoke(PfTransport *, const struct PfDspInvokeIn *in, struct PfDs
             out->retval = PD_EXITED;
             return 0;
         }
+        if (gFake.handleInvoke && gFake.skelHandle) {   // 0x6d670..0x6d680 -> 0x6e654: the skel's close
+            CalculatorArg pra[1];
+            pra[0].handle = gFake.skelHandle;
+            CHECK_S(calculator_skel_handle_invoke(0, CALCULATOR_SC_CLOSE, pra), 0);   // ignored by the shell
+            gFake.lastClosedSkelHandle = gFake.skelHandle;
+            ++gFake.skelCloses;
+        }
+        gFake.handleInvoke = false;
+        gFake.skelHandle = 0;
         uint32_t primROut[1] = {0};
         memcpy((void *)(uintptr_t)in->args[1].ptr, primROut, sizeof primROut);
         return 0;
     }
-    if (in->handle == 21 && REMOTE_SCALARS_METHOD(sc) == 0 &&
-        REMOTE_SCALARS_INBUFS(sc) == 2 && REMOTE_SCALARS_OUTBUFS(sc) == 1) {   // calculator_add(a, b, &c)
-        const int a = *(const int *)(uintptr_t)in->args[0].ptr;
-        const int b = *(const int *)(uintptr_t)in->args[1].ptr;
-        CHECK_EQ(in->args[0].length, 4);
-        CHECK_EQ(in->args[1].length, 4);
-        CHECK_EQ(in->args[2].length, 4);
-        CHECK_EQ(in->args[2].attr, 1);                 // the output arg
-        CHECK_EQ(in->args[0].fd, 0);
-        CHECK_EQ(in->args[1].fd, 0);
-        *(int *)(uintptr_t)in->args[2].ptr = a + b;
-        return 0;
-    }
-    if (in->handle == 21 && REMOTE_SCALARS_METHOD(sc) == 1 &&
-        REMOTE_SCALARS_INBUFS(sc) + REMOTE_SCALARS_OUTBUFS(sc) == 1) {         // echo through a mapped buffer
+    if (in->handle == 21 && REMOTE_SCALARS_METHOD(sc) == 1 && REMOTE_SCALARS_INHANDLES(sc) == 0 &&
+        REMOTE_SCALARS_INBUFS(sc) + REMOTE_SCALARS_OUTBUFS(sc) == 1) {
+        // The fake's own echo through a mapped buffer (a stand-in for a module reading a DMA buffer),
+        // answered before the skel: the calculator has no such method.
         const int32_t fd = in->args[0].fd;
         CHECK(fd > 0);
         if (fd > 0 && fd <= 16 && gFake.buf[fd - 1].used) {
@@ -140,7 +225,20 @@ static int fakeInvoke(PfTransport *, const struct PfDspInvokeIn *in, struct PfDs
         }
         return 0;
     }
-    out->retval = (int)0x80000414u;                                          // AEE_EUNSUPPORTED, DSP-shaped
+    if (in->handle == 21) {                    // mod_table_invoke (0x6d0d4..0x6d0f0): the skel, sc unchanged
+        CalculatorArg pra[32];
+        memset(pra, 0, sizeof pra);
+        for (unsigned i = 0; i < in->n && i < 32; ++i) {
+            CHECK_EQ(in->args[i].fd, 0);       // the calculator's args travel inline
+            pra[i].buf.pv = (void *)(uintptr_t)in->args[i].ptr;
+            pra[i].buf.len = (size_t)in->args[i].length;
+        }
+        ++gFake.skelInvokes;
+        out->retval = gFake.handleInvoke ? calculator_skel_handle_invoke(gFake.skelHandle, sc, pra)
+                                         : calculator_skel_invoke(sc, pra);
+        return 0;
+    }
+    out->retval = DSP_EUNSUPPORTED;
     return 0;
 }
 
@@ -235,7 +333,7 @@ static void open_close(void)
     CHECK_EQ(gFake.lastIn.args[3].length, 64);
     // the load error travels as the DSP's code, the handle stays untouched
     h = INVALID_HANDLE;
-    CHECK_S(remote_handle_open("libmissing.so", &h), AEE_EUNABLETOLOAD);
+    CHECK_S(remote_handle_open("libmissing.so", &h), DSP_EUNABLETOLOAD);
     CHECK_EQ(h, INVALID_HANDLE);
     // the client-side guards
     CHECK_S(remote_handle_open(nullptr, &h), AEE_EBADPARM);
@@ -245,6 +343,8 @@ static void open_close(void)
     CHECK_S(remote_handle64_open("calculator", nullptr), AEE_EBADPARM);
     // the close's wire
     CHECK_S(remote_handle_close(21), 0);
+    CHECK_EQ(gFake.skelCloses, 1);             // the shell's handle close reached the skel
+    CHECK(gFake.lastClosedSkelHandle == CALCULATOR_SKEL_HANDLE);
     CHECK_EQ(gFake.lastIn.handle, 0);
     CHECK_EQ(gFake.lastIn.sc, REMOTE_SCALARS_MAKEX(0, 1, 1, 2, 0, 0));
     CHECK_EQ(gFake.lastIn.n, 3);
@@ -285,17 +385,26 @@ static void hello_module(void)
     CHECK(!strcmp(file, "libcalculator_skel.so"));
     fakeModTable("file:///libcalculator_skel.so?calculator_skel_invoke&_modver=1.0", file, sizeof file);
     CHECK(!strcmp(file, "libcalculator_skel.so"));
-    // the open's name: the module's qaic-stub URI, no _modver (the plain skel_invoke, mod+0x4)
+    // the open's name: the module's qaic-stub URI with _modver=1.0 (handle_invoke, mod+0x8)
     CHECK_S(pf_hello_uri("calculator", uri, sizeof uri), 0);
     CHECK(!strcmp(uri, CALC_URI));
-    CHECK(!strstr(uri, "_modver"));
+    CHECK(!strcmp(uri + strlen(uri) - strlen("&_modver=1.0"), "&_modver=1.0"));
+    CHECK_EQ(PF_HELLO_ADD_METHOD, 2);
     fakeModTable(uri, file, sizeof file);
     CHECK(!strcmp(file, "libcalculator_skel.so"));
+    FakeUri u;
+    fakeParseUri(uri, &u);
+    CHECK(!strcmp(u.path, "libcalculator_skel.so"));
+    CHECK(!strcmp(u.symbol, "calculator_skel_handle_invoke"));
+    CHECK(u.modverOk);
+    fakeParseUri(CALC_URI_M194, &u);
+    CHECK(!u.modverOk);
+    CHECK(!strcmp(u.symbol, "calculator_skel_invoke"));
     CHECK_S(pf_hello_uri("file:///libx_skel.so?x_skel_invoke", uri, sizeof uri), 0);   // a URI passes
     CHECK(!strcmp(uri, "file:///libx_skel.so?x_skel_invoke"));
-    CHECK_S(pf_hello_uri("x", uri, 35), 0);                        // 34 bytes + NUL: fits exactly
-    CHECK(!strcmp(uri, "file:///libx_skel.so?x_skel_invoke"));
-    CHECK_S(pf_hello_uri("x", uri, 34), -1);
+    CHECK_S(pf_hello_uri("x", uri, 54), 0);                        // 53 bytes + NUL: fits exactly
+    CHECK(!strcmp(uri, "file:///libx_skel.so?x_skel_handle_invoke&_modver=1.0"));
+    CHECK_S(pf_hello_uri("x", uri, 53), -1);
     CHECK_S(pf_hello_uri("", uri, sizeof uri), -1);
     CHECK_S(pf_hello_uri(nullptr, uri, sizeof uri), -1);
     CHECK_S(pf_hello_uri("x", nullptr, 64), -1);
@@ -303,35 +412,164 @@ static void hello_module(void)
 
 // pad1 m187/m193: the hello opened the bare name "calculator", added 2 + 3 = 5, and the close answered
 // 0x8000040d with the PD gone (every later loop: driver absent). The fake shell models mod_table_close's
-// NULL-libname assertion; the hello's URI open closes cleanly, 100 times, with the PD alive.
+// NULL-libname assertion; the hello's _modver=1.0 URI opens, adds as method 2 and closes cleanly, 100 times,
+// with the PD alive and the skel's handle opened and closed by the shell each time.
 static void close_keeps_pd_alive(void)
 {
     // the bug, modelled: the bare name's close kills the PD
     remote_handle h = INVALID_HANDLE;
     CHECK_S(remote_handle_open("calculator", &h), 0);
-    CHECK_S(remote_handle_close(h), PD_EXITED);
-    CHECK_EQ(gFake.pdExits, 1);
-    CHECK_S(remote_handle_open(CALC_URI, &h), PD_EXITED);   // and nothing opens after it
-    gFake.pdExited = false;                                  // the next boot's PD
-    gFake.openedWithoutFileSlot = false;
-    // the fix: the hello's own path, open/add/close 100 times
-    for (unsigned loop = 0; loop < 100; ++loop) {
-        char m[32], uri[96];
-        CHECK_S(pf_hello_module(nullptr, m, sizeof m), 0);
-        CHECK_S(pf_hello_uri(m, uri, sizeof uri), 0);
-        h = INVALID_HANDLE;
-        CHECK_S(remote_handle_open(uri, &h), 0);
-        int a = 2, b = 3, c = 0;
+    {
+        int a = 2, b = 3, c = 0;                             // the plain skel_invoke still adds (m187)
         remote_arg pra[3];
         pra[0].buf.pv = &a; pra[0].buf.nLen = sizeof a;
         pra[1].buf.pv = &b; pra[1].buf.nLen = sizeof b;
         pra[2].buf.pv = &c; pra[2].buf.nLen = sizeof c;
         CHECK_S(remote_handle_invoke(h, REMOTE_SCALARS_MAKE(0, 2, 1), pra), 0);
         CHECK_EQ(c, 5);
-        CHECK_S(remote_handle_close(h), 0);
     }
+    CHECK_S(remote_handle_close(h), PD_EXITED);
+    CHECK_EQ(gFake.pdExits, 1);
+    CHECK_S(remote_handle_open(CALC_URI, &h), PD_EXITED);   // and nothing opens after it
+    gFake.pdExited = false;                                  // the next boot's PD
+    gFake.openedWithoutFileSlot = false;
+    // the fix: the hello's own path, open/add/close 100 times
+    const unsigned opens = gFake.skelOpens, closes = gFake.skelCloses, invokes = gFake.skelInvokes;
+    const unsigned missing = gFake.missingOpens, refused = gFake.versionRefusals;
+    for (unsigned loop = 0; loop < 100; ++loop) {
+        char m[32], uri[96];
+        CHECK_S(pf_hello_module(nullptr, m, sizeof m), 0);
+        CHECK_S(pf_hello_uri(m, uri, sizeof uri), 0);
+        h = INVALID_HANDLE;
+        CHECK_S(remote_handle_open(uri, &h), 0);
+        CHECK_EQ(h, 21);
+        CHECK(gFake.handleInvoke);
+        CHECK(gFake.skelHandle == CALCULATOR_SKEL_HANDLE);
+        int a = 2, b = 3, c = 0;
+        remote_arg pra[3];
+        pra[0].buf.pv = &a; pra[0].buf.nLen = sizeof a;
+        pra[1].buf.pv = &b; pra[1].buf.nLen = sizeof b;
+        pra[2].buf.pv = &c; pra[2].buf.nLen = sizeof c;
+        CHECK_S(remote_handle_invoke(h, REMOTE_SCALARS_MAKE(PF_HELLO_ADD_METHOD, 2, 1), pra), 0);
+        CHECK_EQ(gFake.lastIn.sc, REMOTE_SCALARS_MAKE(2, 2, 1));
+        CHECK_EQ(c, 5);
+        CHECK_S(remote_handle_close(h), 0);
+        CHECK(gFake.lastClosedSkelHandle == CALCULATOR_SKEL_HANDLE);
+    }
+    CHECK_EQ(gFake.skelOpens - opens, 100u);
+    CHECK_EQ(gFake.skelInvokes - invokes, 100u);
+    CHECK_EQ(gFake.skelCloses - closes, 100u);
+    CHECK_EQ(gFake.missingOpens, missing);
+    CHECK_EQ(gFake.versionRefusals, refused);
     CHECK_EQ(gFake.pdExits, 1);
     CHECK(!gFake.pdExited);
+}
+
+// pad1 m194: the hello sent "file:///libcalculator_skel.so?calculator_skel_invoke" (no _modver) and every
+// open answered 0x80000404 with 0 reverse calls: parse_uri refuses a file:// URI whose _modver is missing
+// or not "1.0" before dlopen, so even a missing module answers 0x80000404 rather than 0x80000406. The
+// run's negatives (pf_hello_uri("libmissing")) did the same. With _modver=1.0 the symbol must be a
+// handle_invoke; the 5 missing-module negatives answer 0x80000406; the next good open still works.
+static void modver_required(void)
+{
+    const unsigned missing = gFake.missingOpens, opens = gFake.skelOpens;
+    const char *refused[] = {
+        CALC_URI_M194,
+        "file:///libcalculator_skel.so?calculator_skel_handle_invoke",
+        "file:///libcalculator_skel.so?calculator_skel_handle_invoke&_modver=2.0",
+        "file:///libcalculator_skel.so?calculator_skel_handle_invoke&_modver=1.0.1",
+        "file:///liblibmissing_skel.so?libmissing_skel_invoke",           // m194's negative, verbatim
+        "file:///libcalculator_skel.so",
+    };
+    for (const char *name : refused) {
+        remote_handle h = INVALID_HANDLE;
+        CHECK_S(remote_handle_open(name, &h), DSP_EVERSIONNOTSUPPORT);
+        CHECK_EQ(h, INVALID_HANDLE);
+    }
+    CHECK_EQ(gFake.missingOpens, missing);         // nothing reached dlopen
+    CHECK_EQ(gFake.skelOpens, opens);
+    CHECK(!gFake.pdExited);
+    // _modver=1.0 with the plain entry: the shell calls it as handle_invoke(0, 0x20001, pra), which the
+    // invoke-only entry reads as sc 0 with no args and refuses; an unknown symbol leaves both slots NULL.
+    remote_handle h = INVALID_HANDLE;
+    CHECK_S(remote_handle_open("file:///libcalculator_skel.so?calculator_skel_invoke&_modver=1.0", &h),
+            CALCULATOR_EBADPARM);
+    CHECK_S(remote_handle_open("file:///libcalculator_skel.so?calculator_skel_nope&_modver=1.0", &h),
+            DSP_ENOENTRY);
+    CHECK_EQ(h, INVALID_HANDLE);
+    // the 5 missing-module negatives through the hello's own name mapping
+    const char *absent[] = {
+        "libmissing", "missing", "libnothere.so", "libnothere_skel.so",
+        "file:///libmissing_skel.so?missing_skel_handle_invoke&_modver=1.0",
+    };
+    for (const char *arg : absent) {
+        char m[96], uri[160];
+        CHECK_S(pf_hello_module(arg, m, sizeof m), 0);
+        CHECK_S(pf_hello_uri(m, uri, sizeof uri), 0);
+        CHECK(strstr(uri, "&_modver=1.0") != nullptr);
+        h = INVALID_HANDLE;
+        CHECK_S(remote_handle_open(uri, &h), DSP_EUNABLETOLOAD);
+        CHECK_EQ(h, INVALID_HANDLE);
+    }
+    CHECK_EQ(gFake.missingOpens - missing, 5u);
+    // recovery: the next hello open/add/close is green
+    char m[32], uri[96];
+    CHECK_S(pf_hello_module(nullptr, m, sizeof m), 0);
+    CHECK_S(pf_hello_uri(m, uri, sizeof uri), 0);
+    CHECK_S(remote_handle_open(uri, &h), 0);
+    int a = 40, b = 2, c = 0;
+    remote_arg pra[3];
+    pra[0].buf.pv = &a; pra[0].buf.nLen = sizeof a;
+    pra[1].buf.pv = &b; pra[1].buf.nLen = sizeof b;
+    pra[2].buf.pv = &c; pra[2].buf.nLen = sizeof c;
+    CHECK_S(remote_handle_invoke(h, REMOTE_SCALARS_MAKE(PF_HELLO_ADD_METHOD, 2, 1), pra), 0);
+    CHECK_EQ(c, 42);
+    CHECK_S(remote_handle_close(h), 0);
+    CHECK(!gFake.pdExited);
+}
+
+// The skel's contract as the shell drives it (calculator_skel.c, the same source as the Hexagon build).
+static void skel_contract(void)
+{
+    uint32_t len = 4, a = 7, b = 5, c = 0;
+    char name[] = "abc";
+    CalculatorArg open[3];
+    open[0].buf.pv = &len; open[0].buf.len = 4;
+    open[1].buf.pv = name; open[1].buf.len = sizeof name;
+    open[2].handle = 0;
+    CHECK_S(calculator_skel_handle_invoke(0, CALCULATOR_SC_OPEN, open), 0);
+    CHECK(open[2].handle == CALCULATOR_SKEL_HANDLE);
+    CHECK(open[2].handle != 0);
+    CHECK_S(calculator_skel_handle_invoke(0, CALCULATOR_SC_OPEN, nullptr), CALCULATOR_EBADPARM);
+    CHECK_EQ(CALCULATOR_SC_OPEN, REMOTE_SCALARS_MAKEX(0, 0, 2, 0, 0, 1));
+    CHECK_EQ(CALCULATOR_SC_CLOSE, REMOTE_SCALARS_MAKEX(0, 1, 0, 0, 1, 0));
+    CalculatorArg close[1];
+    close[0].handle = CALCULATOR_SKEL_HANDLE;
+    CHECK_S(calculator_skel_handle_invoke(0, CALCULATOR_SC_CLOSE, close), 0);
+    CalculatorArg add[3];
+    add[0].buf.pv = &a; add[0].buf.len = 4;
+    add[1].buf.pv = &b; add[1].buf.len = 4;
+    add[2].buf.pv = &c; add[2].buf.len = 4;
+    CHECK_S(calculator_skel_handle_invoke(CALCULATOR_SKEL_HANDLE, REMOTE_SCALARS_MAKE(2, 2, 1), add), 0);
+    CHECK_EQ(c, 12);
+    c = 0;
+    CHECK_S(calculator_skel_handle_invoke(CALCULATOR_SKEL_HANDLE, REMOTE_SCALARS_MAKE(0, 2, 1), add), 0);
+    CHECK_EQ(c, 12);
+    c = 0;
+    CHECK_S(calculator_skel_invoke(REMOTE_SCALARS_MAKE(0, 2, 1), add), 0);
+    CHECK_EQ(c, 12);
+    CHECK_S(calculator_skel_invoke(REMOTE_SCALARS_MAKE(2, 2, 1), add), CALCULATOR_EUNSUPPORTED);
+    CHECK_S(calculator_skel_handle_invoke(CALCULATOR_SKEL_HANDLE, REMOTE_SCALARS_MAKE(3, 2, 1), add),
+            CALCULATOR_EUNSUPPORTED);
+    CHECK_S(calculator_skel_handle_invoke(CALCULATOR_SKEL_HANDLE, REMOTE_SCALARS_MAKE(2, 1, 1), add),
+            CALCULATOR_EBADPARM);
+    CHECK_S(calculator_skel_handle_invoke(CALCULATOR_SKEL_HANDLE, REMOTE_SCALARS_MAKE(2, 2, 0), add),
+            CALCULATOR_EBADPARM);
+    CHECK_S(calculator_skel_handle_invoke(CALCULATOR_SKEL_HANDLE, REMOTE_SCALARS_MAKE(2, 2, 1), nullptr),
+            CALCULATOR_EBADPARM);
+    add[2].buf.len = 2;
+    CHECK_S(calculator_skel_handle_invoke(CALCULATOR_SKEL_HANDLE, REMOTE_SCALARS_MAKE(2, 2, 1), add),
+            CALCULATOR_EBADPARM);
 }
 
 // Repeated missing-module opens: each answers the DSP's load error and leaves the handle alone, and the
@@ -341,7 +579,7 @@ static void missing_module_loops(void)
     const unsigned before = gFake.missingOpens;
     for (unsigned loop = 0; loop < 100; ++loop) {
         remote_handle h = INVALID_HANDLE;
-        CHECK_S(remote_handle_open("libcalculator.so", &h), AEE_EUNABLETOLOAD);
+        CHECK_S(remote_handle_open("libcalculator.so", &h), DSP_EUNABLETOLOAD);
         CHECK_EQ(h, INVALID_HANDLE);
     }
     CHECK_EQ(gFake.missingOpens - before, 100u);
@@ -357,7 +595,7 @@ static void missing_module_loops(void)
         pra[0].buf.pv = &a; pra[0].buf.nLen = sizeof a;
         pra[1].buf.pv = &b; pra[1].buf.nLen = sizeof b;
         pra[2].buf.pv = &c; pra[2].buf.nLen = sizeof c;
-        CHECK_S(remote_handle_invoke(h, REMOTE_SCALARS_MAKE(0, 2, 1), pra), 0);
+        CHECK_S(remote_handle_invoke(h, REMOTE_SCALARS_MAKE(PF_HELLO_ADD_METHOD, 2, 1), pra), 0);
         CHECK_EQ(c, 5);
         CHECK_S(remote_handle_close(h), 0);
     }
@@ -367,23 +605,28 @@ static void invoke_round_trip(int closeError = 0)
 {
     remote_handle h = INVALID_HANDLE;
     CHECK_S(remote_handle_open(CALC_URI, &h), 0);
-    // the sample's own case: calculator_add(2, 3) -> 5, all inline
+    // the sample's own case: calculator_add(2, 3) -> 5, all inline, method 2 after the handle's open/close
     int a = 2, b = 3, c = 0;
     remote_arg pra[3];
     pra[0].buf.pv = &a; pra[0].buf.nLen = sizeof a;
     pra[1].buf.pv = &b; pra[1].buf.nLen = sizeof b;
     pra[2].buf.pv = &c; pra[2].buf.nLen = sizeof c;
-    CHECK_S(remote_handle_invoke(h, REMOTE_SCALARS_MAKE(0, 2, 1), pra), 0);
+    CHECK_S(remote_handle_invoke(h, REMOTE_SCALARS_MAKE(2, 2, 1), pra), 0);
     CHECK_EQ(c, 5);
     CHECK_EQ(gFake.lastIn.handle, 21);
-    CHECK_EQ(gFake.lastIn.sc, REMOTE_SCALARS_MAKE(0, 2, 1));
+    CHECK_EQ(gFake.lastIn.sc, REMOTE_SCALARS_MAKE(2, 2, 1));
+    CHECK_EQ(gFake.lastIn.args[0].length, 4);
+    CHECK_EQ(gFake.lastIn.args[2].length, 4);
+    c = 0;                                     // method 0 with the add's shape adds too (the skel's alias)
+    CHECK_S(remote_handle_invoke(h, REMOTE_SCALARS_MAKE(0, 2, 1), pra), 0);
+    CHECK_EQ(c, 5);
     CHECK_EQ(gFake.lastIn.n, 3);
     CHECK_EQ(gFake.lastIn.args[2].attr, 1);
     CHECK_EQ(gFake.lastIn.args[0].attr, 0);
     // the DSP's own failure names itself: the fake answers the DSP-shaped refusal for unknown methods
     CHECK_S(remote_handle_invoke(h, REMOTE_SCALARS_MAKE(4, 2, 1), pra), (int)0x80000414u);
     // the client-side guards
-    CHECK_S(remote_handle_invoke(h, REMOTE_SCALARS_MAKE(0, 2, 1), nullptr), AEE_EBADPARM);
+    CHECK_S(remote_handle_invoke(h, REMOTE_SCALARS_MAKE(2, 2, 1), nullptr), AEE_EBADPARM);
     remote_arg hpra[1];
     hpra[0].buf.pv = &a; hpra[0].buf.nLen = 4;
     CHECK_S(remote_handle_invoke(h, REMOTE_SCALARS_MAKEX(0, 0, 1, 0, 1, 0), hpra), AEE_EUNSUPPORTED);
@@ -497,7 +740,9 @@ int main()
     pf_transport_override = &fake;
     open_close();
     hello_module();
+    skel_contract();
     close_keeps_pd_alive();
+    modver_required();
     missing_module_loops();
     invoke_round_trip();
     mapped_args();

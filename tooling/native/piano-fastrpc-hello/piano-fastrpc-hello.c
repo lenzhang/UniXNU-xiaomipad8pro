@@ -6,8 +6,9 @@
 // calculator_add(2, 3) = 5 is the call the kernel trace and the counters are read against.
 // Usage: piano-fastrpc-hello [module]     (default calculator: the shell loads libcalculator_skel.so; a
 // "libX.so" or "libX_skel.so" argument is taken as module X, see hello_module.h). The open sends the
-// module's qaic-stub URI file:///libX_skel.so?X_skel_invoke: a bare name crashes the PD at the close
-// (hello_module.h, 0x8000040d on pad1 m187 and m193).
+// module's qaic-stub URI file:///libX_skel.so?X_skel_handle_invoke&_modver=1.0: a bare name crashes the PD
+// at the close (0x8000040d on pad1 m187 and m193), a file:// URI without _modver=1.0 is refused at the open
+// (0x80000404 on pad1 m194). The add is the handle module's method 2 (0 and 1 are its open and close).
 #include "hello_module.h"
 #include <remote.h>
 #include <AEEStdErr.h>
@@ -16,6 +17,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// The DSP's codes as they travel back (AEEStdErr.h's DSP_AEE_EOFFSET; the host's AEE_* have no offset).
+#define PF_DSP_EVERSIONNOTSUPPORT ((int)(DSP_AEE_EOFFSET + 0x004))
+#define PF_DSP_EUNABLETOLOAD ((int)(DSP_AEE_EOFFSET + 0x006))
 
 static int aeeCode(int rc, char *out, size_t bytes) {
     return snprintf(out, bytes, "%d (0x%x)", rc, (unsigned)rc) > 0;
@@ -32,9 +37,11 @@ static int calculator(const char *lib, const char *uri) {
         char code[32];
         aeeCode(rc, code, sizeof code);
         fprintf(stderr, "piano-fastrpc-hello: remote_handle_open(%s) failed: %s\n", uri, code);
-        if (rc == AEE_EUNABLETOLOAD && strncmp(lib, "file://", 7))
+        if (rc == PF_DSP_EUNABLETOLOAD && strncmp(lib, "file://", 7))
             fprintf(stderr, "piano-fastrpc-hello: the shell found no lib%s_skel.so on ADSP_LIBRARY_PATH (the kernel's "
                     "libdir, then /private/var/piano/npu-dsp)\n", lib);
+        if (rc == PF_DSP_EVERSIONNOTSUPPORT)
+            fprintf(stderr, "piano-fastrpc-hello: the shell wants a file:// URI with &_modver=1.0\n");
         return 1;
     }
     printf("opened %s as handle %u\n", lib, h);
@@ -44,7 +51,7 @@ static int calculator(const char *lib, const char *uri) {
     pra[0].buf.pv = &a; pra[0].buf.nLen = sizeof a;
     pra[1].buf.pv = &b; pra[1].buf.nLen = sizeof b;
     pra[2].buf.pv = &c; pra[2].buf.nLen = sizeof c;
-    rc = remote_handle_invoke(h, REMOTE_SCALARS_MAKE(0, 2, 1), pra);   /* add(a, b, &c) */
+    rc = remote_handle_invoke(h, REMOTE_SCALARS_MAKE(PF_HELLO_ADD_METHOD, 2, 1), pra);   /* add(a, b, &c) */
     if (rc) {
         char code[32];
         aeeCode(rc, code, sizeof code);
