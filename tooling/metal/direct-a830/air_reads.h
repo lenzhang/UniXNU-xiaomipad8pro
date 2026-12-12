@@ -34,12 +34,13 @@ air_record(nir_intrinsic_instr *intr, uint32_t *slot)
  * the same binding, offset and width as the proposed vector load.
  * Rounding the byte offset down to a word cannot increase it. */
 static bool
-air_vector_guard(nir_def *word, nir_def *guard, unsigned slot, unsigned width)
+air_read_guard(nir_def *word, nir_def *guard, unsigned slot, unsigned width)
 {
-   if (!air_literal(tile_operand(word, nir_op_ushr, 1), 2))
+   if (!word || word->bit_size != 32 || word->num_components != 1)
       return false;
-   nir_def *safe = tile_operand(word, nir_op_ushr, 0);
-   if (tile_operand(safe, nir_op_bcsel, 0) != guard ||
+   bool shifted = air_literal(tile_operand(word, nir_op_ushr, 1), 2);
+   nir_def *safe = shifted ? tile_operand(word, nir_op_ushr, 0) : word;
+   if (!guard || tile_operand(safe, nir_op_bcsel, 0) != guard ||
        !air_literal(tile_operand(safe, nir_op_bcsel, 2), 0))
       return false;
    nir_def *offset = tile_operand(safe, nir_op_bcsel, 1);
@@ -47,8 +48,17 @@ air_vector_guard(nir_def *word, nir_def *guard, unsigned slot, unsigned width)
    nir_def *fits = tile_operand(guard, nir_op_iand, 1);
    nir_def *bytes = tile_operand(enough, nir_op_uge, 0);
    nir_def *last = tile_operand(fits, nir_op_uge, 0);
-   if (!bytes || !offset || !air_literal(tile_operand(enough, nir_op_uge, 1), width) ||
-       tile_operand(fits, nir_op_uge, 1) != offset ||
+   nir_def *checked = tile_operand(fits, nir_op_uge, 1);
+   if (shifted) {
+      if (!offset || offset != checked)
+         return false;
+   } else {
+      /* Constant folding can turn (p ? k : 0) >> 2 into p ? k/4 : 0. */
+      uint32_t k;
+      if (!tile_literal(checked, &k) || !air_literal(offset, k >> 2))
+         return false;
+   }
+   if (!bytes || !air_literal(tile_operand(enough, nir_op_uge, 1), width) ||
        tile_operand(last, nir_op_iadd, 0) != bytes ||
        !air_literal(tile_operand(last, nir_op_iadd, 1), 0u - width))
       return false;
@@ -65,6 +75,18 @@ air_vector_guard(nir_def *word, nir_def *guard, unsigned slot, unsigned width)
    uint32_t binding;
    return query->intrinsic == nir_intrinsic_get_ssbo_size &&
           air_record(query, &binding) && binding == slot;
+}
+
+/* Dispatch guarantees at least one complete word for an ISAM view.
+ * A failed AIR check selects that first word. The AIR result mask
+ * remains intact. Never assume this for streaming or alias fallbacks. */
+static bool
+air_checked_word(nir_def *index, unsigned slot)
+{
+   nir_def *word = air_word_index(index);
+   nir_def *safe = tile_operand(word, nir_op_ushr, 0);
+   nir_def *guard = tile_operand(safe ? safe : word, nir_op_bcsel, 0);
+   return air_read_guard(word, guard, slot, 4);
 }
 
 /* Run before Direct adds its per-access bounds check. Restrict the
@@ -119,7 +141,7 @@ join_air_reads(nir_builder *b, nir_alu_instr *vec, void *data)
       }
       if (!idx || (word && idx != word))
          return false;
-      if (!word && !air_vector_guard(idx, guard, slot, 4 * n))
+      if (!word && !air_read_guard(idx, guard, slot, 4 * n))
          return false;
       if (record && nir_scalar_as_uint(nir_get_scalar(record, 0)) != slot)
          return false;
