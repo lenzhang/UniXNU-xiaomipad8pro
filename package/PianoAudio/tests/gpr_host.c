@@ -121,7 +121,7 @@ static void graph_fixture(void)
     SEND(ar_open_mic_device(pkt, cap, apm, t++));
     bytes = mic_ns_open_payload(staged, sizeof staged);
     OOB(AR_OP_GRAPH_OPEN, bytes);
-    SEND(ar_open_capture_stream_direct(pkt, cap, apm, t++));
+    SEND(ar_open_capture_stream_from(pkt, cap, apm, t++, MIC_NS_IID_SPLIT));
     SEND(ar_config_capture_stream(pkt, cap, apm, t++, &stereo));
     CONTROL(AR_OP_GRAPH_CLOSE, AR_SG_CAPTURE);
     CONTROL(AR_OP_GRAPH_CLOSE, MIC_NS_SG);

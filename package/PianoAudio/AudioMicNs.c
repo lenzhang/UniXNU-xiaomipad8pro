@@ -117,8 +117,8 @@ typedef struct {uint32_t module, iid, inputs, outputs;} Mod;
 typedef struct {uint32_t from, from_port, to, to_port;} Link;
 
 /* The stock ACDB's graph data for 0xb000003c (graph keys DEVICETX handset-mic, STREAMTX PCM record, instance 1, DEVICEPP_TX
- * Endfire): modules, their ports and links in the ACDB's order; the two cross-graph links appended (our mic device LOG into
- * the input MFC, the SPLITTER into our capture stream's LOG, named before the stream exists — as the stock control links are). */
+ * Endfire): modules, their ports and links in the ACDB's order, plus the mic LOG -> MFC link.
+ * The capture stream's open adds SPLITTER -> capture LOG once both endpoints exist. */
 static const Mod kMods[] = {
     {MIC_NS_MOD_MFC, MIC_NS_IID_MFC_IN, 1, 1}, {MIC_NS_MOD_MFC, MIC_NS_IID_MFC_ECHO, 1, 1}, {MIC_NS_MOD_MUX, MIC_NS_IID_MUX, 2, 2},
     {MIC_NS_MOD_LOG, MIC_NS_IID_LOG_A, 1, 1}, {MIC_NS_MOD_LOG, MIC_NS_IID_LOG_B, 1, 1}, {MIC_NS_MOD_LOG, MIC_NS_IID_LOG_C, 1, 1},
@@ -133,7 +133,6 @@ static const Link kLinks[] = {
     {MIC_NS_IID_HPF_C, 1, MIC_NS_IID_WNR, 2}, {MIC_NS_IID_WNR, 1, MIC_NS_IID_AGC, 2}, {MIC_NS_IID_AGC, 1, MIC_NS_IID_LOG_C, 2},
     {MIC_NS_IID_NS, 1, MIC_NS_IID_HPF_C, 2}, {MIC_NS_IID_LOG_C, 1, MIC_NS_IID_SPLIT, 2},
     {AR_IID_MIC_LOG, 1, MIC_NS_IID_MFC_IN, 2},      /* our mic device graph's logger into the input MFC */
-    {MIC_NS_IID_SPLIT, 1, AR_IID_CAP_LOG, 2},       /* the SPLITTER into our capture stream's logger (opened after this) */
 };
 
 static void prop(W *w, uint32_t id, uint32_t v) {put32(w, id); put32(w, 4); put32(w, v);}
@@ -239,7 +238,10 @@ static uint32_t mic_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t)
 }
 static uint32_t mic_log(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_mic_logger(o, c, s->port, t);}
 /* the capture stream linked through the device-pp: its open payload carries no MIC_LOG link (the SPLITTER 0x46fb feeds its LOG) */
-static uint32_t open_cap_direct(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_open_capture_stream_direct(o, c, s->port, t);}
+static uint32_t open_cap_ns(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t)
+{
+    return ar_open_capture_stream_from(o, c, s->port, t, MIC_NS_IID_SPLIT);
+}
 static uint32_t cap_cfg(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_capture_stream(o, c, s->port, t, &planp(s)->mic.stream);}
 static uint32_t cap_log(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_capture_logger(o, c, s->port, t);}
 static uint32_t open_ns(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t)
@@ -341,7 +343,7 @@ int ar_mic_ns_plan_init(MicNsPlan *p, uint8_t *area, uint32_t area_bytes, const 
         r |= add(p, p->chunk[k].oob ? "device-pp parameter (out of band)" : "device-pp parameters (in band)", ns_chunk,
                  AR_OP_SET_CFG, ArBasicResult, 0, 0, 0, 0, 0, 0, (int)k);
     r |= CMD(p, "device-pp: input MFC 0x417a out 48 kHz / 16 bit / FL FR", ns_mfc, AR_OP_SET_CFG);
-    r |= CMD_UNDO(p, "open capture stream graph (through the device-pp)", open_cap_direct, AR_OP_GRAPH_OPEN, close_cap,
+    r |= CMD_UNDO(p, "open capture stream graph (through the device-pp)", open_cap_ns, AR_OP_GRAPH_OPEN, close_cap,
                   AR_OP_GRAPH_CLOSE);
     r |= CMD(p, "capture MFC, converter and encoder", cap_cfg, AR_OP_SET_CFG);
     r |= CMD(p, "capture logger", cap_log, AR_OP_SET_CFG);

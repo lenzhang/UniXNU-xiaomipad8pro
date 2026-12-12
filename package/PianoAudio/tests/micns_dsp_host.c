@@ -5,10 +5,9 @@
 //     the driver sends itself, a persistent parameter the DSP serves itself, no Endfire NS entry);
 //   - the Endfire device-pp GRAPH_OPEN payload decoded block by block (subgraph 0xb000003c with its five properties including
 //     the two unnamed stock ones, container 0xe0000048 with its seven, the fourteen modules in the ACDB's order with their
-//     ports, the fourteen internal links and the two cross-graph ones: our mic LOG 0x6081:1 -> MFC 0x417a:2 and SPLITTER
-//     0x46fb:1 -> capture LOG 0x6020:2), each block's exact size, 8-byte aligned;
+//     ports, the fourteen internal links and the mic LOG 0x6081:1 -> MFC 0x417a:2 link), each block's exact size, 8-byte aligned;
 //   - the driver's own input-MFC configuration byte for byte (SET_CFG, 48000 / 16 bit / 2 ch FL FR) and its refusals;
-//   - the direct capture-stream open (AudioMicNs' plan opens the capture stream through the device-pp): the MIC_LOG link gone;
+//   - the SPLITTER 0x46fb:1 -> capture LOG 0x6020:2 link (AudioMicNs' plan opens the capture stream through the device-pp): the MIC_LOG link gone;
 //   - the plan against a DSP model that reads every out-of-band payload from the parameter area: the order (the device-pp opened
 //     between the mic device and the capture stream, the stream's open carrying no MIC_LOG link, prepared and started between
 //     mic and capture), every file parameter sent exactly once (in band or out of band), the stop in exact reverse (the
@@ -199,16 +198,16 @@ static void testOpen(void)
         CHECK(le32(e) == kMods[k][1] && le32(e + 4) == 1 && le32(e + 8) == 0x08001015 && le32(e + 12) == 8 &&
               le32(e + 16) == kPorts[k][0] && le32(e + 20) == kPorts[k][1]);
     }
-    // links: the subgraph's fourteen in the ACDB's order, then the two cross-graph ones
-    static const uint32_t kLinks[16][4] = {
+    // links: the subgraph's fourteen in the ACDB's order, then the cross-graph input
+    static const uint32_t kLinks[15][4] = {
         {0x417b, 1, 0x417c, 4}, {0x417c, 1, 0x417d, 2}, {0x417c, 3, 0x417e, 2}, {0x417d, 1, 0x4180, 2}, {0x417e, 1, 0x4180, 4},
         {0x417a, 1, 0x43e9, 2}, {0x43e9, 1, 0x43e7, 2}, {0x43e7, 1, 0x43ea, 2}, {0x43ea, 1, 0x417c, 2}, {0x43eb, 1, 0x43e8, 2},
         {0x43e8, 1, 0x43ec, 2}, {0x43ec, 1, 0x417f, 2}, {0x4180, 1, 0x43eb, 2}, {0x417f, 1, 0x46fb, 2},
-        {AR_IID_MIC_LOG, 1, 0x417a, 2}, {0x46fb, 1, AR_IID_CAP_LOG, 2},
+        {AR_IID_MIC_LOG, 1, 0x417a, 2},
     };
     const uint8_t *mc = buf + at[4] + 16;
-    CHECK(le32(mc) == 16);
-    for (unsigned k = 0; k < 16; ++k)
+    CHECK(le32(mc) == 15);
+    for (unsigned k = 0; k < 15; ++k)
         CHECK(le32(mc + 4 + 16 * k) == kLinks[k][0] && le32(mc + 4 + 16 * k + 4) == kLinks[k][1] &&
               le32(mc + 4 + 16 * k + 8) == kLinks[k][2] && le32(mc + 4 + 16 * k + 12) == kLinks[k][3]);
     CHECK(mic_ns_open_payload(buf, 64) == 0);   // does not fit
@@ -232,11 +231,12 @@ static void testMfc(void)
     printf("mfc config: %u checks\n", checks);
 }
 
-static void testDirect(void)
+static void testCaptureLink(void)
 {
     uint8_t a[GPR_MAX_PACKET], b[GPR_MAX_PACKET];
-    const uint32_t na = ar_open_capture_stream(a, sizeof a, AR_PORT_APM, 1), nb = ar_open_capture_stream_direct(b, sizeof b, AR_PORT_APM, 1);
-    CHECK(na == nb + 16);   // one 16-byte link fewer
+    const uint32_t na = ar_open_capture_stream(a, sizeof a, AR_PORT_APM, 1),
+                   nb = ar_open_capture_stream_from(b, sizeof b, AR_PORT_APM, 1, MIC_NS_IID_SPLIT);
+    CHECK(na && na == nb);
     uint32_t pid[8], at[8], size[8];
     GprPacket p;
     CHECK(gpr_decode(b, nb, &p) == GprOk && p.opcode == AR_OP_GRAPH_OPEN);
@@ -245,12 +245,12 @@ static void testDirect(void)
     const uint8_t *ml = p.payload + 16 + at[2] + 16;
     CHECK(le32(ml + 12) == 5);                       // the same five modules
     const uint8_t *mc = p.payload + 16 + at[4] + 16;
-    CHECK(le32(mc) == 4);                            // the MIC_LOG -> CAP_LOG link gone (the device-pp names it)
-    CHECK(le32(mc + 4) == AR_IID_CAP_LOG && le32(mc + 4 + 4) == 1 && le32(mc + 4 + 8) == AR_IID_CAP_MFC && le32(mc + 4 + 12) == 2);
-    for (unsigned k = 0; k < 4; ++k) CHECK(le32(mc + 4 + 16 * k) != AR_IID_MIC_LOG);
-    CHECK(gpr_decode(a, na, &p) == GprOk);
-    CHECK(le32(p.payload + 16 + at[4] + 16) == 5);   // the passthrough open still carries it
-    printf("direct capture open: %u checks\n", checks);
+    CHECK(le32(mc) == 5 && le32(mc + 4) == MIC_NS_IID_SPLIT && le32(mc + 8) == 1);
+    CHECK(le32(mc + 12) == AR_IID_CAP_LOG && le32(mc + 16) == 2);
+    const size_t upstream = (size_t)(mc + 4 - b);
+    CHECK(le32(a + upstream) == AR_IID_MIC_LOG);
+    CHECK(!memcmp(a, b, upstream) && !memcmp(a + upstream + 4, b + upstream + 4, na - upstream - 4));
+    printf("capture link: %u checks\n", checks);
 }
 
 // -------------------------------------------------------------------------------------------------------- the DSP model
@@ -582,7 +582,7 @@ int main(void)
     testFile();
     testOpen();
     testMfc();
-    testDirect();
+    testCaptureLink();
     testPlan();
     testHeld();
     testFail(7);    // the device-pp GRAPH_OPEN refused

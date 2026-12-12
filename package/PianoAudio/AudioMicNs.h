@@ -9,7 +9,7 @@
  *   device-pp subgraph 0xb000003c, one container 0xe0000048, fourteen modules (the stock ACDB's graph data, below):
  *     [MFC 0x417a] -> [HPF 0x43e9] -> [GAIN 0x43e7] -> [HPF 0x43ea] -> [mux 0x417c:2]; [mux:1] -> [LOG 0x417d] -> [NS 0x4180:2],
  *     [mux:3] -> [LOG 0x417e] -> [NS:4] (the two-mic reference pair); [NS] -> [HPF 0x43eb] -> [WNR 0x43e8] -> [AGC 0x43ec] ->
- *     [LOG 0x417f] -> [SPLITTER 0x46fb] -+ (cross-graph, this open)
+ *     [LOG 0x417f] -> [SPLITTER 0x46fb] -+ (cross-graph, capture open)
  *     [MFC 0x417b] (the echo reference; unconnected: record NS, no hardware EC) -> [mux:4]
  *   capture stream subgraph 0x4003:  [LOG 0x6020] -> [MFC 0x6021] -> [PCM CNV 0x6022] -> [PCM ENC 0x6023] -> [RD_SH 0x6024]
  * The tuning is not here: every ACDB parameter of the subgraph's default calibration comes at run time from the owner's own
@@ -86,8 +86,8 @@ int mic_ns_parse(MicNs *m, const uint8_t *file, uint32_t bytes, const char **why
 int mic_ns_iid(uint32_t iid);
 
 /* GRAPH_OPEN's payload (the parameter blocks only, as it goes out of band) into buf: the subgraph, its container (the stock
- * ACDB's properties, including the two unnamed subgraph ones), the fourteen modules with their ports and the sixteen links
- * (the subgraph's fourteen, then our mic LOG 0x6081:1 -> MFC 0x417a:2 and SPLITTER 0x46fb:1 -> capture LOG 0x6020:2). */
+ * ACDB's properties, including the two unnamed subgraph ones), the fourteen modules with their ports and the fifteen links
+ * (the subgraph's fourteen, then our mic LOG 0x6081:1 -> MFC 0x417a:2). */
 uint32_t mic_ns_open_payload(uint8_t *buf, uint32_t cap);
 /* The driver's own configuration, one SET_CFG: the input MFC 0x417a's output media format (f: 48000, 16, 2) and channel map. */
 uint32_t mic_ns_mfc_config(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token, const ArFormat *f);

@@ -137,9 +137,8 @@ uint32_t ar_config_mic_device_intf(uint8_t *out, uint32_t capacity, uint32_t por
                                    uint32_t lpaif_type);
 uint32_t ar_config_mic_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
 uint32_t ar_open_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
-/* The same capture subgraph without its first link (the mic device LOG's): the ADSP hardware Fluence device-pp subgraph
- * (AudioMicNs.h) opened between the two names that link itself (its SPLITTER 0x46fb:1 -> this LOG 0x6020:2). */
-uint32_t ar_open_capture_stream_direct(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+/* Link the capture LOG to output 1 of an already open module (mic LOG or Endfire splitter). */
+uint32_t ar_open_capture_stream_from(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t upstream_iid);
 /* The MFC's, converter's and encoder's output formats (all interleaved). */
 uint32_t ar_config_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
 uint32_t ar_config_capture_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);

@@ -2122,6 +2122,7 @@ static void mic_begin(AudioLive *l)
         const uint32_t area_bytes = l->ops.dma_bytes >= AUDIO_DMA_MIC_NS_PARAM + AUDIO_DMA_MIC_NS_PARAM_BYTES ? AUDIO_DMA_MIC_NS_PARAM_BYTES : 0;
         const char *why = 0;
         if (!ar_mic_ns_plan_init(np, area, area_bytes, &why)) {
+            if (l->ops.publish) l->ops.publish(l->ops.ctx);   /* GRAPH_OPEN and model bytes before the first DSP command */
             l->ns_active = l->ns_running = 1;
             l->ns_starts++;
             steps = np->steps;
