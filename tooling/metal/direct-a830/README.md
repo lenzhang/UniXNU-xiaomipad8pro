@@ -503,7 +503,7 @@ layout. Both see the full logical grid in the driver UBO. The last slab
 reconstructs the original workgroup ID. A singleton axis skips the prefix.
 Both packets belong to one hazard record and one fence. Indirect launches
 retain the whole program. The native cache stores separate binaries for
-each specialization and version 5 metadata for the interval graph and axis.
+each specialization and version 6 metadata for the interval graph and axis.
 
 ### A830 intra-IB compute barriers
 
