@@ -192,7 +192,17 @@ static void hevcContractTests() {
     std::vector<uint8_t> extensions;appendAtom(extensions,cc("hvcC"),fixture.hvcc.data(),uint32_t(fixture.hvcc.size()));extensions.resize(extensions.size()+4);
     ImageDescription d;d.codec=cc("hvc1");d.width=1920;d.height=1080;d.extensions=extensions.data();d.extensionsSize=uint32_t(extensions.size());
     codec::Config parsed;vtcontract::FormatReport report;CHECK(vtcontract::format(d,&report,&parsed)&&parsed.same(cfg)&&report.terminalZero);
-    d.codec=cc("hev1");CHECK(!vtcontract::format(d,&report,&parsed));d.codec=cc("hvc1");
+    d.codec=cc("hev1");CHECK(vtcontract::format(d,&report,&parsed)&&parsed.same(cfg));
+    const auto hev1=sampleFormatBody(fixture.hvcc,false,false,cc("hev1"),1920,1080);
+    std::vector<uint8_t> inBand;
+    for(const auto &nal:{fixture.vps,fixture.sps,fixture.pps,fixture.slice()})hevcfixture::append(inBand,nal);
+    auto request=frameRequest(inBand,1,1,0,72,&hev1);
+    vtcontract::InputReport input;
+    CHECK(vtcontract::inputRequest(request.data(),request.size(),input,&parsed)&&input.picture.idr);
+    inBand[4+fixture.vps.size()-1]^=1; // parameter set no longer matches hvcC
+    request=frameRequest(inBand,1,1,0,72,&hev1);
+    CHECK(!vtcontract::inputRequest(request.data(),request.size(),input,&parsed));
+    d.codec=cc("hvc1");
     --d.width;CHECK(!vtcontract::format(d,&report,&parsed));++d.width;
     const auto original=extensions;extensions.insert(extensions.end()-4,original.begin(),original.end()-4);
     d.extensions=extensions.data();d.extensionsSize=uint32_t(extensions.size());CHECK(!vtcontract::format(d,&report,&parsed));
@@ -415,7 +425,8 @@ static void capabilitiesTests(bool wide,bool hevcL61=false){
   for(unsigned hevc=0;hevc<2;++hevc){
     const auto id=entries[hevc];CHECK(view.string(view.key(id,"CMClassImplementationID"),hevc?"com.unixnu.pianovideo.decoder.hevc":"com.unixnu.pianovideo.decoder.avc"));
     CHECK(view.integer(view.key(id,"VTRating"))==400&&bytes[view.offset(view.key(id,"IsPreferredInternalPlugin"))]==8);
-    uint64_t codecs;const auto *types=view.body(view.key(id,"VTCodecType"),10,codecs);CHECK(codecs==1&&view.string(types[0],hevc?"hvc1":"avc1"));
+    uint64_t codecs;const auto *types=view.body(view.key(id,"VTCodecType"),10,codecs);CHECK(codecs==(hevc?2u:1u)&&view.string(types[0],hevc?"hvc1":"avc1"));
+    if(hevc)CHECK(view.string(types[1],"hev1"));
     const auto cap=view.key(id,"VTDecoderCapabilities"),profiles=view.key(cap,"VTSupportedProfiles");
     uint64_t number;const auto *values=view.body(profiles,10,number);CHECK(number==(hevc?2u:3u));
     CHECK(view.integer(values[0])==(hevc?1:66)&&view.integer(values[1])==(hevc?2:77));

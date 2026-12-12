@@ -44,6 +44,13 @@ inline bool sidebandSurfaces(const uint64_t *slots, unsigned count, bool strictP
   return true;
 }
 
+// Both sample entries can carry the same length-prefixed HEVC pictures.
+// Require the existing hvcC and AU checks for either tag. In-band VPS/SPS/PPS
+// must still match the active configuration before the first slice.
+inline uint32_t decoderCodec(uint32_t type) {
+  return type == vtwire::cc("hev1") ? vtwire::cc("hvc1") : type;
+}
+
 // Same metadata for inventory registration and the global dcap query.
 // Apple's profile and level numbers are separate from the HFI enums.
 inline int capabilities(vtwire::Plist &p,bool hevc,bool wide = false,bool hevcL61 = false) {
@@ -60,9 +67,9 @@ inline int capabilities(vtwire::Plist &p,bool hevc,bool wide = false,bool hevcL6
   const int rootValues[]={profiles,per};return p.dict(rootKeys,rootValues,2);
 }
 inline int inventoryEntry(vtwire::Plist &p,bool hevc,bool wide = false,bool hevcL61 = false) {
-  const int type=p.string(hevc?"hvc1":"avc1");
+  const int types[]={p.string(hevc?"hvc1":"avc1"),hevc?p.string("hev1"):-1};
   const int keys[]={p.string("VTCodecType"),p.string("CMClassImplementationName"),p.string("IsPreferredInternalPlugin"),p.string("VTRating"),p.string("CMClassImplementationID"),p.string("VTDecoderCapabilities")};
-  const int values[]={p.array(&type,1),p.string(hevc?"PianoVideo native bounded HEVC Main Main10":"PianoVideo native bounded AVC High"),p.boolean(false),p.integer(400),p.string(hevc?"com.unixnu.pianovideo.decoder.hevc":"com.unixnu.pianovideo.decoder.avc"),capabilities(p,hevc,wide,hevcL61)};
+  const int values[]={p.array(types,hevc?2:1),p.string(hevc?"PianoVideo native bounded HEVC Main Main10":"PianoVideo native bounded AVC High"),p.boolean(false),p.integer(400),p.string(hevc?"com.unixnu.pianovideo.decoder.hevc":"com.unixnu.pianovideo.decoder.avc"),capabilities(p,hevc,wide,hevcL61)};
   return p.dict(keys,values,6);
 }
 // PV JPEG: CMPhoto's hardware JPEG path in a guest (VTParavirtualizedJPEGSession: jcap when the session is created, then jdec/jenc).
@@ -253,7 +260,7 @@ inline bool sampleFormat(const vtwire::Atom &fdsc,const codec::Config &cfg,codec
   using namespace vtwire; Atom media,codec,dimensions,extensions,dictionary,description,configuration;
   auto le32=[](const uint8_t *p){uint32_t v;memcpy(&v,p,4);return v;};
   if (!unique(fdsc.body,fdsc.size,cc("mdia"),media) || media.size!=4 || le32(media.body)!=cc("vide") ||
-      !unique(fdsc.body,fdsc.size,cc("codc"),codec) || codec.size!=4 || le32(codec.body)!=cfg.format() ||
+      !unique(fdsc.body,fdsc.size,cc("codc"),codec) || codec.size!=4 || decoderCodec(le32(codec.body))!=cfg.format() ||
       !unique(fdsc.body,fdsc.size,cc("vdim"),dimensions) || dimensions.size!=8 ||
       !unique(fdsc.body,fdsc.size,cc("extn"),extensions) || !unique(extensions.body,extensions.size,cc("dict"),dictionary))return false;
   Atom protection; bool protectedData=false;
@@ -417,7 +424,7 @@ inline bool formatParsed(const vtwire::ImageDescription &d, FormatReport *report
   r.decision = "extension-layout";
   if (!imageExtensions(d.extensions, d.extensionsSize, r.atomBytes, r.terminalZero)) return false;
   r.decision = "codec";
-  const bool hevc=d.codec==cc("hvc1"), vp9=d.codec==cc("vp09"), av1=d.codec==cc("av01");
+  const bool hevc=decoderCodec(d.codec)==cc("hvc1"), vp9=d.codec==cc("vp09"), av1=d.codec==cc("av01");
   if (d.codec != cc("avc1") && !hevc && !vp9 && !av1) return false;
   const bool envelope=(hevc || vp9 || av1) ? wide : wideAvc;
   r.decision = "dimensions";

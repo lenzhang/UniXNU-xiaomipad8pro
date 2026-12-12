@@ -35,9 +35,10 @@ inline std::vector<uint8_t> entry(unsigned key,uint32_t type,const std::vector<u
 }
 inline std::vector<uint8_t> sampleFormatBody(const std::vector<uint8_t> &conf,bool protection=false,bool duplicate=false,uint32_t codecType=vtwire::cc("avc1"),uint32_t width=320,uint32_t height=240,bool stringKey=false) {
   using namespace vtwire;uint8_t plist[4096];Plist pl;int top=pl.data(conf.data(),uint32_t(conf.size()));unsigned n=pl.write(top,plist,sizeof plist);assert(n);
-  auto e=entry(codecType==cc("hvc1")?112:105,cc("datv"),{plist,plist+n});
+  const bool hevc=codecType==cc("hvc1")||codecType==cc("hev1");
+  auto e=entry(hevc?112:105,cc("datv"),{plist,plist+n});
   if(stringKey){
-    Plist key;uint8_t name[128];const unsigned bytes=key.write(key.string(codecType==cc("hvc1")?"hvcC":"avcC"),name,sizeof name);
+    Plist key;uint8_t name[128];const unsigned bytes=key.write(key.string(hevc?"hvcC":"avcC"),name,sizeof name);
     std::vector<uint8_t> body;appendAtom(body,cc("strk"),name,bytes);appendAtom(body,cc("datv"),plist,n);
     e.clear();appendAtom(e,cc("keyv"),body.data(),uint32_t(body.size()));
   }

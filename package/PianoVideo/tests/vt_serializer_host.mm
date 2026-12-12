@@ -311,7 +311,18 @@ int main(){
       Header header;assert(vtwire::header(message.data(),uint32_t(message.size()),header)&&header.type==cc("dcan"));
       assert(!contract::formatRequest(message.data(),uint32_t(message.size()),report,&config));
       assert(!strcmp(report.decision,"hevc-native-envelope"));
-      ++declined;CFRelease(format);continue;
+      ++declined;
+      // Replay the same CoreMedia description under production wide and
+      // high-level settings. The narrow negative control above is intentional.
+      for(auto type:{cc("dsta"),cc("dcan")}){
+        put32(message.data()+8,type);
+        assert(contract::formatRequest(message.data(),uint32_t(message.size()),report,&config,true,true,true));
+        assert(config.depth==depth&&config.hevcHighLevel&&config.pixelFormat()==cc(depth==10?"x420":"420v"));
+        assert(pianovideo::codec::nativeAdmitted(config,true));
+      }
+      std::printf("V9_REAL_FORMAT depth=%u accepted=1 wide=1 active=%ux%u level=%u decision=%s\n",
+                  depth,config.s.width,config.s.height,config.s.level,report.decision);
+      CFRelease(format);continue;
     }
     assert(accepted&&config.depth==depth&&config.s.width==1920&&config.s.height==1080);++formats;
     std::vector<uint8_t> au;hevcfixture::append(au,f.slice());CMBlockBufferRef data=nullptr;
