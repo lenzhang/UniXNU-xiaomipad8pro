@@ -91,8 +91,157 @@ index 0000000..a5ade04
 +}
 +
 +#endif
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+index 325d02a..8597641 100644
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -126,6 +126,7 @@
+ #include <libkern/coreanalytics/coreanalytics.h>
+ #include <arm64/piano_vm_kpi.h>
+ #include <vm/piano_vmfault_census.h>
++#include <vm/piano_mthp.h>
+
+ #define VM_FAULT_CLASSIFY       0
+
+@@ -4819,6 +4820,114 @@ protection_failure:
+ 	return KERN_SUCCESS;
+ }
+
++extern bool piano_grab_run(vm_page_t *);
++extern bool piano_enter_run(pmap_t, vm_map_offset_t, ppnum_t, vm_prot_t, vm_prot_t, bool);
++
++/* A new private anonymous object uses COPY_SYMMETRIC as its *future*
++ * fork policy. Reject actual symmetric sharing, including a pending
++ * needs_copy, another reference, or either side of a shadow chain.
++ * VME_ALIAS is an allocation tag, not proof of a second mapping. */
++static bool
++piano_private_window(vm_map_entry_t e, vm_object_t o, vm_map_offset_t va,
++    vm_object_offset_t offset, vm_prot_t prot, vm_prot_t access)
++{
++	vm_map_offset_t base = va & ~0xffffULL;
++	vm_map_offset_t delta = va - base;
++	if ((va & 4095) || base < e->vme_start || base >= e->vme_end ||
++	    e->vme_end - base < 65536 || offset < delta || (offset & 4095) ||
++	    offset - delta > o->vo_size || o->vo_size - (offset - delta) < 65536 ||
++	    offset < VME_OFFSET(e) || offset - VME_OFFSET(e) != va - e->vme_start) {
++		return false;
++	}
++	if (e->is_sub_map || e->is_shared || e->needs_copy || e->wired_count ||
++	    e->user_wired_count || e->iokit_acct || !e->use_pmap || e->no_cache ||
++	    e->used_for_jit || e->csm_associated || e->used_for_tpro || e->superpage_size ||
++	    e->vme_permanent || e->zero_wired_pages || e->vme_resilient_codesign ||
++	    e->vme_resilient_media || e->vme_xnu_user_debug || e->translated_allow_execute ||
++	    e->vme_kernel_object || e->vme_no_copy_on_read ||
++	    prot != e->protection || (prot != VM_PROT_READ && prot != VM_PROT_DEFAULT) ||
++	    !access || (access & ~prot)) {
++		return false;
++	}
++	return o->internal && o->alive && !o->terminating && !o->private && !o->pageout &&
++	       !o->pager && !o->pager_created && !o->shadow && !o->shadowed && !o->vo_copy &&
++	       !o->shadow_severed && !o->true_share && !o->named && !o->paging_in_progress &&
++	       !o->activity_in_progress && !o->phys_contiguous && !o->code_signed &&
++	       !o->all_reusable && !o->for_realtime && !o->nophyscache &&
++	       o->purgable == VM_PURGABLE_DENY && (o->wimg_bits & VM_WIMG_MASK) == VM_WIMG_DEFAULT &&
++	       os_ref_get_count_raw(&o->ref_count) == 1;
++}
++
++/* One locked entry and one exclusive object lock throughout. No PTE
++ * can be published until all sixteen pages have passed VM validation. */
++static __attribute__((noinline)) vm_page_t
++piano_fault_run(int mode, vm_map_entry_t entry, vm_object_t object, pmap_t pmap,
++    vm_map_offset_t va, vm_object_offset_t offset, vm_prot_t prot,
++    vm_prot_t access, vm_object_fault_info_t info)
++{
++	vm_page_t pages[16];
++	vm_map_offset_t base = va & ~0xffffULL;
++	unsigned slot = (unsigned)((va - base) >> 12);
++	vm_object_lock_assert_exclusive(object);
++	piano_mthp_count(MTHP_attempt);
++	if (!piano_private_window(entry, object, va, offset, prot, access) ||
++	    info->pmap_options || info->cs_bypass || info->fi_change_wiring ||
++	    info->no_cache || info->fi_xnu_user_debug || info->resilient_media) {
++		piano_mthp_count(MTHP_reject);
++		return VM_PAGE_NULL;
++	}
++	vm_object_offset_t start = offset - (va - base);
++	for (unsigned i = 0; i < 16; i++) {
++		if (vm_page_lookup(object, start + i * 4096)) {
++			piano_mthp_count(MTHP_resident);
++			return VM_PAGE_NULL;
++		}
++	}
++	if (!piano_grab_run(pages)) {
++		return VM_PAGE_NULL;
++	}
++
++	/* Read faults grant only read. A subsequent write takes the normal
++	 * VM fault path. Hinted PTEs never carry a fast-write marker. */
++	vm_prot_t grant = (access & VM_PROT_WRITE) ? prot : VM_PROT_READ;
++	int type = DBG_ZERO_FILL_FAULT;
++	for (unsigned i = 0; i < 16; i++) {
++		vm_page_t m = pages[i];
++		vm_page_insert(m, object, start + i * 4096);
++		vm_fault_cs_clear(m);
++		m->vmp_pmapped = TRUE;
++		bool sync = false, sleep = false;
++		vm_prot_t checked = grant;
++		if (vm_fault_enter_prepare(m, pmap, base + i * 4096, &checked,
++		    access, 4096, 0, access, info, &type, &sync, &sleep) != KERN_SUCCESS ||
++		    checked != grant || sync || sleep || type != DBG_ZERO_FILL_FAULT) {
++			goto rollback;
++		}
++	}
++	if (!piano_enter_run(pmap, base, VM_PAGE_GET_PHYS_PAGE(pages[0]), grant, access, mode == 3)) {
++		goto rollback;
++	}
++	for (unsigned i = 0; i < 16; i++) {
++		if (i != slot) {
++			vm_fault_enqueue_throttled(object, pages[i]);
++			vm_fault_enqueue_page(object, pages[i], false, false, VM_KERN_MEMORY_NONE,
++			    false, &type, KERN_SUCCESS);
++			vm_page_wakeup_done(object, pages[i]);
++		}
++	}
++	piano_mthp_count(MTHP_batch);
++	PIANO_VM_COUNT(zero_fill);
++	return pages[slot];
++
++rollback:
++	/* No mappings committed. VM_PAGE_FREE also handles untabled pages. */
++	for (unsigned i = 0; i < 16; i++) {
++		VM_PAGE_FREE(pages[i]);
++	}
++	piano_mthp_count(MTHP_rollback);
++	return VM_PAGE_NULL;
++}
++
+ kern_return_t
+ vm_fault_internal(
+ 	vm_map_t           map,
+@@ -6273,6 +6382,21 @@ FastPmapEnter:
+ 				 * hopefully we hit a fast path most of the
+ 				 * time.
+ 				 */
++				int batch_mode = piano_mthp_mode();
++				if (__improbable(batch_mode && PAGE_SIZE == 4096 && !resilient_media_retry &&
++				    !caller_pmap && !physpage_p && !wired && !rtfault && !need_collapse &&
++				    !top_object && !map->no_zero_fill && map == original_map && real_map == map &&
++				    !vml_ctx_for_vaddr && pmap != kernel_pmap && fault_page_size == 4096 &&
++				    !fault_phys_offset && !grab_options && fault_type == caller_prot)) {
++					m = piano_fault_run(batch_mode, entry, object, pmap, vaddr,
++					    offset, prot, caller_prot, fault_info);
++					if (m) {
++						m_object = object;
++						type_of_fault = DBG_ZERO_FILL_FAULT;
++						kr = KERN_SUCCESS;
++						goto zero_fill_cleanup;
++					}
++				}
+ 				m = vm_page_grab_options(grab_options |
+ 				    (map->no_zero_fill
+ 				    ? VM_PAGE_GRAB_OPTIONS_NONE
 diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
-index 7928ee7..136d512 100644
+index 7928ee7..f51b81a 100644
 --- a/osfmk/vm/vm_resident.c
 +++ b/osfmk/vm/vm_resident.c
 @@ -143,6 +143,38 @@ static_assert(!XNU_VM_HAS_LOPAGE,
@@ -134,3 +283,127 @@ index 7928ee7..136d512 100644
 
  TUNABLE_WRITEABLE(int, piano_vmfault_census_enabled, "piano-vmfault-census", 0);
 
+@@ -1007,6 +1039,31 @@ vm_pages_free_mask_clear(uint32_t index, int8_t bit)
+
+ #endif /* CONFIG_SPTM */
+
++/*
++ * Never hide frames from the normal colour queues. Cache only possible
++ * group bases, not ownership. A return in any order can coalesce a run.
++ * Sampling the two ends bounds free-path work even for a long list.
++ * Stale/duplicate suggestions are harmless. A rotating probe also sees
++ * boot pages and pages freed while the feature was off.
++ */
++#define PIANO_RUN_CACHE 4096
++static ppnum_t piano_runs[PIANO_RUN_CACHE];
++static unsigned piano_run_next, piano_run_count;
++static ppnum_t piano_cursor;
++
++static void
++piano_return_page(ppnum_t pn)
++{
++	if ((pn & 15) != 0 && (pn & 15) != 15) {
++		return;
++	}
++	piano_runs[piano_run_next] = pn & ~15u;
++	piano_run_next = (piano_run_next + 1) % PIANO_RUN_CACHE;
++	if (piano_run_count < PIANO_RUN_CACHE) {
++		piano_run_count++;
++	}
++}
++
+ __attribute__((always_inline))
+ void
+ vm_page_free_queue_enter(vm_memory_class_t class, vm_page_t mem, ppnum_t pnum)
+@@ -1110,6 +1167,9 @@ vm_page_free_queue_enter(vm_memory_class_t class, vm_page_t mem, ppnum_t pnum)
+ 	case VM_MEMORY_CLASS_REGULAR:
+ 		VM_COUNTER_INC(&vm_page_queue_free.vmpfq_count);
+ 		VM_COUNTER_INC(&vm_page_free_count);
++		if (__improbable(piano_mthp_mode())) {
++			piano_return_page(pnum);
++		}
+ 		break;
+ #if HAS_MTE
+ 	case VM_MEMORY_CLASS_DEAD_TAG_STORAGE:
+@@ -5519,6 +5579,81 @@ vm_page_grab_prime(void)
+ #endif
+ }
+
++/* Caller owns the free queue lock. Only the linear, canonical array
++ * participates. Holes and retired frames never reach ON_FREE_Q. */
++static bool
++piano_claim_run(ppnum_t base, vm_page_t *pages)
++{
++	if ((base & 15) || base < vm_pages_first_pnum ||
++	    vm_pages_count < 16 || base - vm_pages_first_pnum > vm_pages_count - 16) {
++		return false;
++	}
++	for (unsigned i = 0; i < 16; i++) {
++		vm_page_t m = vm_page_get(base - vm_pages_first_pnum + i);
++		if (m->vmp_q_state != VM_PAGE_ON_FREE_Q || !m->vmp_canonical ||
++		    !m->vmp_busy || m->vmp_lopage || m->vmp_error ||
++		    VM_PAGE_GET_PHYS_PAGE(m) != base + i ||
++		    vm_page_get_memory_class(m, base + i) != VM_MEMORY_CLASS_REGULAR) {
++			return false;
++		}
++		pages[i] = m;
++	}
++	for (unsigned i = 0; i < 16; i++) {
++		vm_page_free_queue_remove(VM_MEMORY_CLASS_REGULAR, pages[i],
++		    base + i, VM_PAGE_NOT_ON_Q);
++	}
++	return true;
++}
++
++bool
++piano_grab_run(vm_page_t *pages)
++{
++	if (!lck_mtx_try_lock_spin(&vm_page_queue_free_lock)) {
++		piano_mthp_count(MTHP_busy);
++		return false;
++	}
++	unsigned floor = MAX(vm_page_free_target, MAX(vm_page_free_min, vm_page_free_reserved));
++	if (vm_page_free_count <= floor || vm_page_free_count - floor < 16 ||
++	    vm_page_free_queue_has_any_waiters()) {
++		vm_free_page_unlock();
++		piano_mthp_count(MTHP_pressure);
++		return false;
++	}
++
++	bool got = false;
++	for (unsigned n = 0; n < 3 && piano_run_count && !got; n++) {
++		piano_run_count--;
++		piano_run_next = (piano_run_next + PIANO_RUN_CACHE - 1) % PIANO_RUN_CACHE;
++		got = piano_claim_run(piano_runs[piano_run_next], pages);
++	}
++	bool recycled = got;
++	for (unsigned n = 0; n < 2 && !got; n++) {
++		if (piano_cursor < vm_pages_first_pnum ||
++		    piano_cursor - vm_pages_first_pnum >= vm_pages_count) {
++			piano_cursor = (vm_pages_first_pnum + 15) & ~15u;
++		}
++		got = piano_claim_run(piano_cursor, pages);
++		piano_cursor += 16;
++	}
++	vm_free_page_unlock();
++	if (!got) {
++		piano_mthp_count(MTHP_miss);
++		return false;
++	}
++	if (recycled) {
++		piano_mthp_count(MTHP_recycled);
++	}
++	for (unsigned i = 0; i < 16; i++) {
++		vm_page_grab_finalize(VM_PAGE_GRAB_OPTIONS_NONE, pages[i]);
++	}
++	bzero_phys(ptoa(VM_PAGE_GET_PHYS_PAGE(pages[0])), 65536);
++	for (unsigned i = 0; i < 16; i++) {
++		counter_inc(&vm_statistics_zero_fill_count);
++		DTRACE_VM2(zfod, int, 1, (uint64_t *), NULL);
++	}
++	return true;
++}
++
+ /*!
+  * @function vm_page_free_queue_steal()
+  *
