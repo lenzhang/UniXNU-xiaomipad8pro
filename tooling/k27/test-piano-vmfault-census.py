@@ -14,7 +14,10 @@ STUBS = r'''
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#undef assert
+#define assert(x) ((x) ? (void)0 : _Exit(42))
 #define MAX_CPUS 8
 #define TUNABLE_WRITEABLE(type, name, key, value) type name = value
 #define __improbable(x) (x)
@@ -179,9 +182,25 @@ def extract(text):
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / 'census.c'
-        src.write_text(extract(PATCH.read_text()))
+        code = extract(PATCH.read_text())
+        src.write_text(code)
+        binary = src.with_suffix('')
+        build = ['clang', '-std=c11', '-Wall', '-Wextra', '-Werror', src, '-o', binary]
         for flags in (['-O2'], ['-O1', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']):
-            binary = src.with_suffix('')
-            subprocess.run(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror', *flags,
-                            src, '-o', binary], check=True)
+            subprocess.run(build + flags, check=True)
             subprocess.run([binary], check=True)
+        mutations = [
+            ('"piano-vmfault-census", 0', '"piano-vmfault-census", 1'),
+            ('[cpu_number()]', '[cpu_number() & 0]'),
+            ('value == 2', 'value == 42'),
+            ('!= 0xf000', '!= 0xfff1'),
+            ('PP_ATTR_MODIFIED | PP_ATTR_MODFAULT', 'PP_ATTR_MODIFIED'),
+            ('split ? PVM_discontiguous', 'split ? PVM_mixed'),
+        ]
+        for original, mutant in mutations:
+            assert code.count(original) == 1, original
+            src.write_text(code.replace(original, mutant))
+            subprocess.run(build + ['-O0'], check=True)
+            if subprocess.run([binary], timeout=5).returncode != 42:
+                raise RuntimeError(f'mutation escaped or crashed: {mutant}')
+        print(f'{len(mutations)} implementation mutations caught')

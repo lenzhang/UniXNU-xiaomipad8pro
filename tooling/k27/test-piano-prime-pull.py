@@ -12,6 +12,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 PATCH = HERE.parents[1] / "patches/k27/0151-k27-piano-oryon-prime-pull.patch"
 STATS = PATCH.with_name("0153-k27-piano-oryon-prime-stats.patch")
+CENSUS = PATCH.with_name("0157-k27-piano-vmfault-census.patch")
 
 
 def function(source, name):
@@ -172,6 +173,9 @@ def main():
         bsd.mkdir(parents=True)
         shutil.copyfile(args.xnu / "bsd/dev/arm64/sysctl.c", bsd / "sysctl.c")
         apply = ["git", "-C", root, "--git-dir=/dev/null", "apply"]
+        # Restore the 0153 context in the temporary BSD fixture only.
+        if "sysctl_piano_vmfault_census" in (bsd / "sysctl.c").read_text():
+            subprocess.run([*apply, "--reverse", "--include=bsd/dev/arm64/sysctl.c", CENSUS], check=True)
         if "piano_oryon_prime_stats" in (kern / "sched_amp.c").read_text():
             subprocess.run([*apply, "--reverse", STATS], check=True)
         if "piano_oryon_prime_pull" in (kern / "sched_amp.c").read_text():
