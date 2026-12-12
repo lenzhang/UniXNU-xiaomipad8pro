@@ -25,7 +25,8 @@ int pf_dma_range_ok(PfDmaRange range);
 /* Decode the loader-owned pair, requiring its range to be excluded from XNU's outside pages. */
 PfDmaRange pf_dma_handoff(const void *record, size_t bytes, const void *kept, size_t kept_bytes);
 
-/* Device-safe copies for the write-combined mapping. */
+/* Align only the WC side. The other operand can be unaligned. The caller
+ * issues the DMA barrier at handoff, after batching all copies/zeroes. */
 void pf_dma_write(void *dma, const void *src, size_t bytes);
 void pf_dma_read(void *dst, const void *dma, size_t bytes);
 void pf_dma_zero(void *dma, size_t bytes);

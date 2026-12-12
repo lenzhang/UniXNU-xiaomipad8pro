@@ -2006,8 +2006,40 @@ static void dma_copies()
             }
         }
     }
+    for (size_t dst = 0; dst < kOffsets; ++dst) {
+        for (size_t bytes = 0; bytes <= kMaxBytes; ++bytes) {
+            memset(reference, 0xa5, sizeof reference);
+            memset(reference + kGuard + dst, 0, bytes);
+            memset(dest, 0xa5, sizeof dest);
+            pf_dma_zero(dest + kGuard + dst, bytes);
+            CHECK(!memcmp(dest, reference, sizeof dest));
+        }
+    }
     pf_dma_write(nullptr, nullptr, 0);
     pf_dma_read(nullptr, nullptr, 0);
+    pf_dma_zero(nullptr, 0);
+
+    // Put the last byte at an allocation boundary so ASan catches overreads
+    // even when the destination canaries would survive. Exercise all alignments
+    // of the WC address with independently misaligned input and output buffers.
+    for (size_t offset = 0; offset < 8; ++offset) {
+        for (size_t n = 1; n <= 65; ++n) {
+            std::vector<uint8_t> input(1 + n), output(3 + n, 0xa5);
+            std::vector<uint8_t> data(offset + 640 + n, 0xcc);
+            std::copy_n(source, n, input.data() + 1);
+            uint8_t *payload = data.data() + offset;
+            PfWireArg args[] = {{0, input.data() + 1, n, 0, 0}, {0, output.data() + 3, n, 0, 1}};
+            const uint64_t dsp = pf_dsp_addr(PF_BANK, 0x9d200000);
+            CHECK_S(pf_wire_build(payload, 640 + n - 1, dsp, args, 2, pf_sc(0, 1, 1)), -2);
+            CHECK_EQ(pf_wire_build(payload, 640 + n, dsp, args, 2, pf_sc(0, 1, 1)), 640 + n);
+            CHECK(!memcmp(payload + 512, source, n));
+            CHECK(std::all_of(payload + 640, payload + 640 + n, [](uint8_t v) {return !v;}));
+            memcpy(payload + 640, source, n);
+            CHECK_S(pf_wire_read_outputs(payload, args, 2), 0);
+            CHECK(!memcmp(output.data() + 3, source, n));
+            CHECK_EQ(output[2], 0xa5);
+        }
+    }
 }
 // ---- the shell's sources and its lazy retry (the installed system: no FAT dsp_a, the staged copy arrives later) ----
 // A scripted shell: each open answers the next entry of the script (the last one repeats), its calls and the pauses are

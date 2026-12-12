@@ -27,6 +27,7 @@ PfDmaRange pf_dma_handoff(const void *record, size_t bytes, const void *kept, si
 /* The DMA side is accessed through byte buffers and wire records. Keep the
  * aligned word accesses volatile and valid for either representation. */
 typedef uint64_t PfDmaWord __attribute__((__may_alias__));
+typedef uint32_t PfDmaScalar __attribute__((__may_alias__));
 
 void pf_dma_write(void *dma, const void *src, size_t bytes) {
     volatile uint8_t *out = (volatile uint8_t *)dma;
@@ -35,8 +36,18 @@ void pf_dma_write(void *dma, const void *src, size_t bytes) {
         *out++ = *in++;
         --bytes;
     }
+    if (!bytes) return;
     volatile PfDmaWord *words = (volatile PfDmaWord *)out;
-    while (bytes >= sizeof *words) {
+    while (bytes >= 2 * sizeof *words) {
+        uint64_t pair[2];
+        __builtin_memcpy(pair, in, sizeof pair);
+        words[0] = pair[0];
+        words[1] = pair[1];
+        words += 2;
+        in += sizeof pair;
+        bytes -= sizeof pair;
+    }
+    if (bytes >= sizeof *words) {
         uint64_t word;
         __builtin_memcpy(&word, in, sizeof word);
         *words++ = word;
@@ -44,6 +55,15 @@ void pf_dma_write(void *dma, const void *src, size_t bytes) {
         bytes -= sizeof word;
     }
     out = (volatile uint8_t *)words;
+    /* A common inline argument is just one 32-bit integer. */
+    if (bytes >= sizeof(PfDmaScalar)) {
+        uint32_t scalar;
+        __builtin_memcpy(&scalar, in, sizeof scalar);
+        *(volatile PfDmaScalar *)out = scalar;
+        out += sizeof scalar;
+        in += sizeof scalar;
+        bytes -= sizeof scalar;
+    }
     while (bytes--) *out++ = *in++;
 }
 
@@ -54,23 +74,52 @@ void pf_dma_read(void *dst, const void *dma, size_t bytes) {
         *out++ = *in++;
         --bytes;
     }
+    if (!bytes) return;
     const volatile PfDmaWord *words = (const volatile PfDmaWord *)in;
-    while (bytes >= sizeof *words) {
+    while (bytes >= 2 * sizeof *words) {
+        uint64_t pair[2];
+        pair[0] = words[0];
+        pair[1] = words[1];
+        __builtin_memcpy(out, pair, sizeof pair);
+        words += 2;
+        out += sizeof pair;
+        bytes -= sizeof pair;
+    }
+    if (bytes >= sizeof *words) {
         const uint64_t word = *words++;
         __builtin_memcpy(out, &word, sizeof word);
         out += sizeof word;
         bytes -= sizeof word;
     }
     in = (const volatile uint8_t *)words;
+    if (bytes >= sizeof(PfDmaScalar)) {
+        const uint32_t scalar = *(const volatile PfDmaScalar *)in;
+        __builtin_memcpy(out, &scalar, sizeof scalar);
+        out += sizeof scalar;
+        in += sizeof scalar;
+        bytes -= sizeof scalar;
+    }
     while (bytes--) *out++ = *in++;
 }
 
 void pf_dma_zero(void *dma, size_t bytes) {
     volatile uint8_t *out = (volatile uint8_t *)dma;
     while (bytes && ((uintptr_t)out & 7)) {*out++ = 0; --bytes;}
+    if (!bytes) return;
     volatile PfDmaWord *words = (volatile PfDmaWord *)out;
-    while (bytes >= sizeof *words) {*words++ = 0; bytes -= sizeof *words;}
+    while (bytes >= 2 * sizeof *words) {
+        words[0] = 0;
+        words[1] = 0;
+        words += 2;
+        bytes -= 2 * sizeof *words;
+    }
+    if (bytes >= sizeof *words) {*words++ = 0; bytes -= sizeof *words;}
     out = (volatile uint8_t *)words;
+    if (bytes >= sizeof(PfDmaScalar)) {
+        *(volatile PfDmaScalar *)out = 0;
+        out += sizeof(PfDmaScalar);
+        bytes -= sizeof(PfDmaScalar);
+    }
     while (bytes--) *out++ = 0;
 }
 
