@@ -36,7 +36,9 @@ class EspFirmware(unittest.TestCase):
         self.image = self.directory / 'esp.img'
         with self.image.open('wb') as stream:
             stream.truncate(80 << 20)
-        subprocess.run(['mformat', '-i', self.image, '-F', '-v', 'PIANOESP', '-c', '1', '::'], check=True)
+        # Some mtools versions add a malformed LFN to a volume label, even on
+        # an empty image. These fixtures exercise file entries and free space.
+        subprocess.run(['mformat', '-i', self.image, '-F', '-c', '1', '::'], check=True)
         for folder in ('EFI', 'EFI/UniXNU', 'EFI/UniXNU/firmware', 'EFI/UniXNU/firmware/PianoAudio'):
             subprocess.run(['mmd', '-i', self.image, f'::/{folder}'], check=True)
         preset = self.directory / 'fs19xx.fsm'
@@ -87,6 +89,24 @@ class EspFirmware(unittest.TestCase):
         self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
         self.assertNotIn('MODIFIED', check.stdout + check.stderr)
         self.assertNotIn('Free space', check.stdout + check.stderr)
+
+    def test_installed_calibration_gets_the_matching_executable(self):
+        calibration = 'PianoAudio/mic-ns.bin'
+        module = 'PianoAudio/fluence-ef.bin'
+        ADD(self.image, {f'{ESP}/{calibration}': PRIVATE})
+        binary = bytes(range(256)) * 1957
+        kc = collection(pin(calibration, PRIVATE, private=True), pin(module, binary, private=True))
+        with self.assertRaisesRegex(SystemExit, 'fluence-ef.bin'):
+            ADDITIONS(kc, self.files(), None)
+        (self.staged / module).write_bytes(binary)
+        added = ADDITIONS(kc, self.files(), self.staged)
+        self.assertEqual(list(added), [f'{ESP}/{module}'])
+        ADD(self.image, added)
+        files = self.files()
+        self.assertEqual(files[f'{ESP}/{calibration}'], PRIVATE)
+        self.assertEqual(files[f'{ESP}/{module}'], binary)
+        self.assertEqual(ADDITIONS(kc, files, None), {})
+        subprocess.run(['/sbin/fsck_msdos', '-n', self.image], capture_output=True, check=True)
 
     def test_a_new_directory_is_made(self):
         data = b'video firmware\n'

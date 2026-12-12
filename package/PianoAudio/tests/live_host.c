@@ -2900,13 +2900,17 @@ static unsigned find_cmd(const char *line, unsigned from)
 }
 
 // Installed stereo geometry, including a HAL-only reader (zero tap clients).
-enum { NsBoot, NsLive, NsBetween, NsLate, NsOpening, NsRefused, NsUnavailable };
+enum { NsBoot, NsLive, NsBetween, NsLate, NsOpening, NsOpeningOn, NsRefused, NsUnavailable };
 static int ns_case, ns_listener_state;
+static int ns_boot_off(void)
+{
+    return ns_case == NsLive || ns_case == NsBetween || ns_case == NsOpeningOn || ns_case == NsRefused;
+}
 static void ns_installed_config(AudioLiveConfig *c)
 {
     c->mic_route = 0;
     c->duplex_hold = 1;
-    if (ns_case == NsLive || ns_case == NsBetween) c->mic_ns = MicNsCpu;
+    if (ns_boot_off()) c->mic_ns = MicNsCpu;
 }
 static void ns_installed(uint32_t t)
 {
@@ -2917,13 +2921,19 @@ static void ns_installed(uint32_t t)
     CHECK(!!(audio_tap_run(sh.tap) & PIANO_TAP_FLUENCE) == sh.mic_ns_active);
     if (t < 100) return;
     if (!ns_stage) {
-        CHECK(sh.mic_ns == ((ns_case == NsLive || ns_case == NsBetween) ? MicNsCpu : MicNsFluence));
+        CHECK(sh.mic_ns == (ns_boot_off() ? MicNsCpu : MicNsFluence));
+        if (ns_case == NsRefused) CHECK(!audio_live_mic_ns_select(&sh, MicNsFluence));
         device(0, 1);
         ++ns_stage;
     }
     if (ns_case == NsOpening && ns_stage == 1 && w.ns_open) {
         CHECK(live.mic_state == LiveStarting && !sh.mic_ns_active);
         CHECK(!audio_live_mic_ns_select(&sh, MicNsCpu));
+        ++ns_stage;
+    }
+    if (ns_case == NsOpeningOn && ns_stage == 1 && w.mic_prepared) {
+        CHECK(live.mic_state == LiveStarting && !sh.mic_ns_active);
+        CHECK(!audio_live_mic_ns_select(&sh, MicNsFluence));
         ++ns_stage;
     }
     if (ns_case == NsBetween && !w.in_running && ns_stage <= 3 && live.mic_state == LiveDown) {
@@ -2941,7 +2951,7 @@ static void ns_installed(uint32_t t)
         else CHECK(!audio_live_mic_ns_select(&sh, ns_stage == 1 ? MicNsFluence : MicNsCpu));
         ++ns_stage;
     } else {
-        CHECK(sh.mic_ns_active == (ns_case == NsBoot));
+        CHECK(sh.mic_ns_active == (ns_case == NsBoot || ns_case == NsOpeningOn));
         device(0, 0);
         ns_stage = 4;
     }
@@ -2975,6 +2985,13 @@ static void testMicNsInstalled(void)
             CHECK(live.ns_fallbacks == 1 && live.mic_starts == 2 && w.va_calls == 2);
             CHECK(logged("capture run 2 hw_fluence=0") && sh.mic_ns_last_status == 1 && sh.mic_ns_last_error);
             CHECK(sh.mic_ns_last_failure && strstr(sh.mic_ns_last_failure, "open Endfire"));
+            CHECK(logged("start mic device (GRAPH_START, 64 bytes, token 0x840b") &&
+                  logged("start capture (GRAPH_START, 64 bytes, token 0x840c"));
+            CHECK(logged("tap1: run 1 clients 0 mic-device 1 written 0"));
+        } else if (ns_case == NsOpeningOn) {
+            CHECK(live.mic_starts == 2 && w.ns_opens == 1 && !live.ns_fallbacks);
+            CHECK(find_cmd("CLOSE 0x4008", live_from()) < find_cmd("OPEN 0xb000003c", live_from()));
+            CHECK(logged("capture run 2 hw_fluence=1") && !logged("capture run 1 hw_fluence=0"));
         } else if (ns_case == NsOpening) {
             CHECK(w.ns_opens == 1 && !count_cmd("START 0xb000003c", live_from()) && !live.ns_fallbacks);
             CHECK(logged("capture run 2 hw_fluence=0") && !sh.mic_ns_last_failure);
