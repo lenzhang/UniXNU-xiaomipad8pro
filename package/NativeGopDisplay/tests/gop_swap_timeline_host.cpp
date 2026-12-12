@@ -151,7 +151,7 @@ void testAbortSwapAndDrainedQueueReconciliation()
     CHECK(tl.evaluate(13u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict ==
           WaitVerdict::NonBlockingBusy);
 
-    // 2. Abort newest swap (13) while 11 remains active: 13 steps back out of submittedSwapID and succeeds at once.
+    // 2. Abort newest swap (13) while 11 remains active. Only 13 retires.
     tl.onAbortSwap(13u, /*queueStillActive=*/true);
     CHECK(tl.evaluate(13u, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, true).verdict ==
           WaitVerdict::CompleteNow);
@@ -174,6 +174,17 @@ void testAbortSwapAndDrainedQueueReconciliation()
           WaitVerdict::CompleteNow);
     CHECK(tl.evaluate(0u, kSwapWaitNonBlocking | kSwapWaitAllCompleted, 0, 0, /*queueActive=*/false).verdict ==
           WaitVerdict::CompleteNow);
+
+    // Before the first completion there is no completed ID to roll back to.
+    SwapChainTimeline fresh;
+    fresh.noteSubmit(41);
+    fresh.noteSubmit(42);
+    fresh.onAbortSwap(42, true);
+    CHECK(fresh.evaluate(42, kSwapWaitNonBlocking, 0, 0, true).verdict == WaitVerdict::CompleteNow);
+    CHECK(fresh.evaluate(41, kSwapWaitNonBlocking, 0, 0, true).verdict == WaitVerdict::NonBlockingBusy);
+    fresh.noteSubmit(43);
+    CHECK(fresh.evaluate(42, kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::CompleteNow);
+    CHECK(fresh.evaluate(43, kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::BlockForRetirement);
 
     // 5. Wraparound abort at UINT32_MAX -> 1 boundary.
     tl.reset();

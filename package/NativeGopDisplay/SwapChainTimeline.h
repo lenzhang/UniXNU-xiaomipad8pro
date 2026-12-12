@@ -147,15 +147,9 @@ struct SwapChainTimeline {
             syncCompleted(abortedID);
             return;
         }
-        if (hasSubmitted && abortedID == submittedSwapID) {
-            if (!hasCompleted) {
-                submittedSwapID = 0;
-                hasSubmitted = false;
-            } else if (seqAfter(submittedSwapID, completedSwapID)) {
-                submittedSwapID = (submittedSwapID == 1u) ? UINT32_MAX : (submittedSwapID - 1u);
-            }
-            return;
-        }
+        // Preserve the submitted high-water mark. The newest cancellation
+        // must stay retired both before the first completion and after a later
+        // submit, without treating earlier queued surfaces as complete.
         abortedIDs[abortedWrite++ & 3u] = abortedID;
     }
 
