@@ -302,17 +302,6 @@ struct DirectComputeWindow {
             return;
         if (!engine.wait(tail))
             throw std::runtime_error("Direct compute fence timed out");
-        // Snapshot after a successful drain. Exit-time reporting must
-        // never wait on a worker blocked in a kernel fence call.
-        if (gDirectDeviceState->statsEnabled) {
-            const auto imports = engine.import_stats();
-            const auto queue = engine.queue_stats();
-            gDirectDeviceState->publishedBytes = imports.published_bytes;
-            gDirectDeviceState->acquiredBytes = imports.acquired_bytes;
-            gDirectDeviceState->fenceWaits = imports.fence_waits;
-            gDirectDeviceState->busyRetries = queue.backpressure;
-            gDirectDeviceState->peakInFlight = queue.peak_in_flight;
-        }
         gDirectDeviceState->nativeDispatches += dispatches;
         gDirectDeviceState->nativeBlits += blits;
         dispatches = blits = pending = 0;

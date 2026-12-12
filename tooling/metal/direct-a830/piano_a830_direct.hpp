@@ -51,18 +51,26 @@ struct CacheStats {
     uint64_t backing_objects;
 };
 
-// Bytes passed to sys_dcache_flush, including repeated ranges across jobs.
-struct ImportStats {
-    uint64_t published_bytes;
-    uint64_t acquired_bytes;
-    uint64_t fence_waits;
-};
-
 struct QueueStats {
     uint64_t submitted;
     unsigned in_flight;
     unsigned peak_in_flight;
     uint64_t backpressure;
+};
+
+// Bytes requested from sys_dcache_flush. Timings are cumulative host
+// wall time in the corresponding calls, enabled by PIANO_METAL_DIRECT_STATS.
+struct ComputeStats {
+    QueueStats queue;
+    uint64_t published_bytes;
+    uint64_t acquired_bytes;
+    uint64_t fence_waits;
+    uint64_t publish_ns;
+    uint64_t acquire_ns;
+    uint64_t submit_ns;
+    uint64_t wait_ns;
+    uint64_t longest_wait_ns;
+    uint32_t longest_wait_tag;
 };
 
 struct DeviceStatus {
@@ -333,7 +341,8 @@ public:
     DeviceStatus device_status() const;
     CacheStats cache_stats() const;
     QueueStats queue_stats() const;
-    ImportStats import_stats() const;
+    // Nonblocking for process exit, including when a GPU wait is stuck.
+    std::optional<ComputeStats> try_compute_stats() const;
 
 private:
     explicit Engine(std::unique_ptr<detail::EngineState> state);

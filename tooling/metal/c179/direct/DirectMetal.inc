@@ -202,8 +202,6 @@ struct DirectDeviceState {
     std::atomic<uint64_t> compiledPipelines{0}, bindingRequests{0}, bindingCreations{0};
     std::atomic<uint64_t> commandBuffers{0}, batchedCommandBuffers{0}, computeSubmits{0}, nativeDispatches{0};
     std::atomic<uint64_t> nativeBlits{0};
-    std::atomic<uint64_t> publishedBytes{0}, acquiredBytes{0}, fenceWaits{0}, busyRetries{0};
-    std::atomic<unsigned> peakInFlight{0};
     std::atomic<unsigned> reportedErrors{0}, pipelineErrors{0};
     NSMutableSet* abandonedResidency;
     bool statsEnabled = false;
