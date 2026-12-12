@@ -63,6 +63,7 @@ for scenario; do
     options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1 NMB_DEVICE_BASE_NSOBJECT=1)
     rt=0
     test_name=$scenario
+    if [ "$test_name" = grid-partition ]; then scenario=mps-edge; fi
     case "$scenario" in
         rt|rt-fuse) rt=1 ;;
         isolate) options+=(PIANO_DIRECT_COMPUTE_DEPTH=2 PIANO_DIRECT_MERGE_PASSES=1 PIANO_DIRECT_ISOLATE_KERNELS=other,spill) ;;
@@ -130,6 +131,38 @@ for scenario; do
                         ok = !bad && ibs == 96 && n["flush"] == 96 && n["cche"] == 96 * 63 && n["idle"] == 2 * n["cche"] && !n["me"] && !n["invalidate"] && !n["clean"]
                     exit !ok
                 }' "$trace" || { tail -30 "$trace"; exit 1; } ;;
+        grid-partition)
+            # Reuse the same cache across processes. Slabs compiled by the
+            # opt-in run must not be selected by a later whole-grid run.
+            options+=(PIANO_DIRECT_TRACE_COMPUTE=1 PIANO_DIRECT_SHADER_CACHE_DIR="$(mktemp -d "$out/grid.XXXXXXXX")")
+            for setting in unset 1 0 invalid; do
+                trace="$out/$test_name-$setting.log"
+                (
+                    unset PIANO_DIRECT_GRID_PARTITION
+                    if [ "$setting" != unset ]; then export PIANO_DIRECT_GRID_PARTITION="$setting"; fi
+                    run_bundle_case
+                ) >"$trace" 2>&1 || { tail -30 "$trace"; exit 1; }
+                # The second matrix in mps-edge has a fitting slab pair.
+                awk -v setting="$setting" '
+                    /^direct-dispatch / {
+                        if (/ continuation=1 /) ++tails
+                        else ++regions
+                        for (i = 2; i <= NF; ++i)
+                            if ($i ~ /^groups=/) {
+                                split(substr($i, 8), g, ",")
+                                groups[regions] += g[1] * g[2] * g[3]
+                            }
+                    }
+                    END {
+                        if (!regions || (setting == "1" ? !tails : tails)) exit 1
+                        for (i = 1; i <= regions; ++i) {
+                            if (!groups[i]) exit 1
+                            print groups[i]
+                        }
+                    }
+                ' "$trace" >"$trace.groups" || { tail -30 "$trace"; exit 1; }
+                diff -u "$out/$test_name-unset.log.groups" "$trace.groups"
+            done ;;
         *) run_bundle_case ;;
     esac
     passed=$((passed + 1))
