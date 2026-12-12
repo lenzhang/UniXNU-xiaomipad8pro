@@ -102,6 +102,16 @@ check covers the combined access. A scalar ISAM read can reuse the AIR
 proof when its fallback is word zero in a view with a complete first
 word. Streaming loads keep their own checks.
 
+After lowering, `air_adjacent.h` joins consecutive constant dwords on
+one immutable descriptor in a single block. It records the complete prefix
+required by every run in the whole-grid variant. The dispatch selector,
+packet validator and R16_UINT descriptor packer all check that prefix.
+Short views use the existing checked fallback. Partial masks and grid
+partitions acquire no new requirements. Three consecutive packed bytes
+can reuse the two existing endpoint words, including their zero fallback.
+The compiler compares the assembled candidate with the original and
+keeps the original on a register, occupancy, scratch or size regression.
+
 After lowering, adjacent global dwords with the same checked base can
 use a single two-, three- or four-component operation. The vectorizer
 checks alignment, offsets, ordering and intervening accesses. Per-slot
@@ -531,7 +541,7 @@ layout. Both see the full logical grid in the driver UBO. The last slab
 reconstructs the original workgroup ID. A singleton axis skips the prefix.
 Both packets belong to one hazard record and one fence. Indirect launches
 retain the whole program. The native cache stores separate binaries for
-each specialization and version 6 metadata for the interval graph and axis.
+each specialization and version 7 metadata for intervals, the partition axis and required ISAM prefixes.
 
 ### A830 intra-IB compute barriers
 

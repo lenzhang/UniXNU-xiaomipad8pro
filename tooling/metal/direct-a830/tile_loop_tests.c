@@ -12,6 +12,7 @@
 #include "tile_exports.h"
 #include "tile_induction.h"
 #include "air_reads.h"
+#include "air_adjacent.h"
 #include "air_packed.h"
 #include "air_vectors.h"
 #include "dense_copy.h"
@@ -1077,6 +1078,106 @@ check_options(enum option_case kind)
    ralloc_free(b.shader);
 }
 
+enum adjacent_case { ADJ_OK, ADJ_REVERSED, ADJ_SLOT, ADJ_LIMIT, ADJ_GAP, ADJ_SHORT,
+                     ADJ_MISALIGNED, ADJ_VOLATILE, ADJ_UNCACHED, ADJ_TOO_FAR, ADJ_BRANCH };
+
+static void
+check_adjacent(enum adjacent_case kind, unsigned n)
+{
+   nir_builder b = fixture();
+   nir_def *ubo = nir_imm_int(&b, PIANO_DIRECT_AIR_STORAGE_UBO);
+   nir_def *len = nir_load_ubo(&b, 1, 32, ubo, nir_imm_int(&b, kind == ADJ_LIMIT ? 24 : 40),
+                              .align_mul = 4, .range = 48);
+   nir_def *bytes = nir_iand_imm(&b, len, ~3u);
+   nir_def *sum = nir_imm_int(&b, 0);
+   for (unsigned i = 0; i < n; ++i) {
+      uint32_t byte = kind == ADJ_REVERSED ? (n - i) * 4 : (i + 1) * 4;
+      if (kind == ADJ_TOO_FAR)
+         byte += 1024;
+      if (kind == ADJ_GAP)
+         byte *= 2;
+      if (kind == ADJ_MISALIGNED)
+         byte += 2;
+      nir_def *guard = nir_uge_imm(&b, bytes, byte + (kind == ADJ_SHORT ? 2 : 4));
+      if (kind == ADJ_BRANCH && i)
+         nir_push_if(&b, guard);
+      nir_def *addr = nir_bcsel(&b, guard, nir_imm_int(&b, byte), nir_imm_int(&b, 0));
+      nir_def *desc = nir_bindless_resource_ir3(&b, 32, nir_imm_int(&b, kind == ADJ_SLOT && i ? 0 : 1),
+                                               .desc_set = PIANO_DIRECT_STORAGE_SET);
+      nir_def *v = nir_load_ssbo(&b, 1, 32, desc, addr, .align_mul = 4,
+                                .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                                          (kind == ADJ_VOLATILE ? ACCESS_VOLATILE : 0));
+      if (kind == ADJ_BRANCH && i)
+         nir_pop_if(&b, NULL);
+      else
+         sum = nir_iadd(&b, sum, nir_bcsel(&b, guard, v, nir_imm_int(&b, 0)));
+   }
+   nir_store_shared(&b, sum, nir_imm_int(&b, 0), .align_mul = 4);
+   uint8_t prefix[PIANO_DIRECT_BINDINGS] = {0};
+   bool joined = join_adjacent_words(b.shader, kind == ADJ_UNCACHED ? 1 : 5, prefix);
+   CHECK(joined == (kind <= ADJ_REVERSED));
+   CHECK(prefix[2] == (joined ? n + 1 : 0));
+   if (joined) {
+      nir_opt_dce(b.shader);
+      CHECK(count_ops(&b, nir_intrinsic_load_ssbo) == 1);
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_ssbo)
+               CHECK(intr->def.num_components == n && air_literal(intr->src[1].ssa, 4));
+         }
+      }
+   }
+   ralloc_free(b.shader);
+}
+
+static void
+check_first_word(bool cached, bool truncated, unsigned limit, bool inverse)
+{
+   nir_builder b = fixture();
+   nir_def *len = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, PIANO_DIRECT_AIR_STORAGE_UBO),
+                              nir_imm_int(&b, 40), .align_mul = 4, .range = 48);
+   nir_def *bytes = truncated ? nir_iand_imm(&b, len, ~3u) : len;
+   nir_def *test = inverse ? nir_ult_imm(&b, bytes, limit) : nir_uge_imm(&b, bytes, limit);
+   nir_def *select = nir_bcsel(&b, test, len, nir_imm_int(&b, 0));
+   uint32_t mask = cached ? 5 : 1;
+   bool changed = nir_shader_alu_pass(b.shader, fold_first_word, nir_metadata_control_flow, &mask);
+   CHECK(changed == (truncated && cached && limit == 4));
+   if (changed) {
+      nir_def *cond = tile_operand(select, nir_op_bcsel, 0);
+      CHECK(nir_def_is_const(cond) && nir_scalar_as_bool(nir_get_scalar(cond, 0)) == !inverse);
+   }
+   ralloc_free(b.shader);
+}
+
+static void
+check_middle_word(int step, bool truncate, bool wrap)
+{
+   nir_builder b = fixture();
+   nir_def *center = nir_load_local_invocation_index(&b);
+   nir_def *len = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, PIANO_DIRECT_AIR_STORAGE_UBO),
+                              nir_imm_int(&b, 8), .align_mul = 4, .range = 16);
+   nir_def *bytes = truncate ? nir_iand_imm(&b, len, ~3u) : len;
+   nir_def *desc = nir_bindless_resource_ir3(&b, 32, nir_imm_int(&b, 0),
+                                            .desc_set = PIANO_DIRECT_STORAGE_SET);
+   for (int i = -1; i <= 1; ++i) {
+      nir_def *x = i ? nir_iadd_imm(&b, center, i * step) : center;
+      if (i && wrap)
+         nir_def_as_alu(x)->no_unsigned_wrap = true;
+      nir_def *safe = nir_bcsel(&b, nir_ult(&b, x, bytes), x, nir_imm_int(&b, 0));
+      nir_def *word = nir_load_ssbo(&b, 1, 32, desc, nir_iand_imm(&b, safe, ~3u), .align_mul = 4,
+                                    .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_store_shared(&b, word, nir_imm_int(&b, 4 * (i + 1)), .align_mul = 4);
+   }
+   bool joined = reuse_middle_word(b.shader, 1);
+   CHECK(joined == (step == 1 && truncate && !wrap));
+   nir_opt_dce(b.shader);
+   CHECK(count_ops(&b, nir_intrinsic_load_ssbo) == (joined ? 2 : 3));
+   ralloc_free(b.shader);
+}
+
 enum tap_case { PACKED_BYTE, SCALED_WORD, FIXED_WORD, BAD_FALLBACK, BAD_UNIT, BAD_LENGTH,
                 BAD_DESCRIPTOR, BAD_SET, NO_VIEW, RAW_SIZE, BAD_OFFSET, ORDERED_TAP,
                 UNALIGNED_TAP, BEFORE_BARRIER, AFTER_STORE, WIDE_TAP };
@@ -1951,6 +2052,20 @@ int main(void)
 {
    glsl_type_singleton_init_or_ref();
    check_lane_limit();
+   for (enum adjacent_case kind = ADJ_OK; kind <= ADJ_BRANCH; ++kind)
+      check_adjacent(kind, 2);
+   check_adjacent(ADJ_OK, 3);
+   check_adjacent(ADJ_OK, 4);
+   check_adjacent(ADJ_REVERSED, 4);
+   check_first_word(true, true, 4, false);
+   check_first_word(true, true, 4, true);
+   check_first_word(true, true, 8, false);
+   check_first_word(false, true, 4, false);
+   check_first_word(true, false, 4, true);
+   check_middle_word(1, true, false);
+   check_middle_word(2, true, false);
+   check_middle_word(1, false, false);
+   check_middle_word(1, true, true);
    check_coordinates();
    check_offset_select();
    for (enum export_case kind = MATCH_EXPORTS; kind <= EXPORT_CARRY; ++kind)
