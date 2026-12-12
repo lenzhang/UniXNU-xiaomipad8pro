@@ -152,6 +152,19 @@ boolean input, the compiler can count bits in each 32-lane half of a
 lane enable and peer at each step. The native Metal counts test compares
 both recurrences and the mask arithmetic with CPU counts.
 
+A workgroup continuation vote can combine one boolean per wave. With
+two full waves and other live shared data, each wave publishes its bit
+at `temp + 4 * (linear_id / wave_size)`. After the first shared join,
+both waves load the same two words, OR them and publish the result.
+The last join protects the slots from reuse on the next iteration.
+
+Keep the entire temporary address in the NIR offset source. ir3 copies
+`store_shared` BASE directly into the signed 13-bit STL displacement.
+Its offset pass limits new folds to 4095 but cannot repair an oversized
+BASE supplied by a lowering pass. For example, a BASE of 10752 encodes
+as +2560 while the matching register-addressed load still reads 10752.
+`tile-loop-bounds` checks the encoding limit and both waves' addresses.
+
 After vote lowering, two shared-only workgroup joins can collapse into
 one along a unique forward path containing only arithmetic, constants,
 phis and a possible loop exit. A merge, backedge, memory access or
