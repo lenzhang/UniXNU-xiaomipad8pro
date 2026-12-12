@@ -15,7 +15,7 @@
 
 enum { BLOCKS = 1024, WORKERS = 3, CALLS = 32768 };
 static double ns_per_tick;
-static bool piano;
+static bool piano, trace_parent;
 
 static void check(int error, const char *op)
 {
@@ -126,16 +126,34 @@ static void launch(int group, int width, const pthread_attr_t *attr)
     // giving the third a chance to observe newly idle CPUs at quantum expiry.
     for (int i = 0; i < width; ++i)
         workers[i].blocks = width == 3 && i < 2 && group % 2 ? BLOCKS / 2 : BLOCKS;
+    struct { int cpu; uint64_t tick; } parent[WORKERS + 1];
+    uint64_t tid = 0;
+    if (trace_parent) check(pthread_threadid_np(NULL, &tid), "parent thread id");
     task_events_info_data_t a = events();
     uint64_t start = mach_absolute_time();
-    for (int i = 0; i < width; ++i)
+    for (int i = 0; i <= width; ++i) {
+        // One endpoint per create plus the instant before the first join.
+        if (trace_parent) {
+            parent[i].cpu = cpu();
+            parent[i].tick = mach_absolute_time();
+        }
+        if (i == width) break;
         check(pthread_create(&threads[i], attr, compute, &workers[i]), "pthread_create");
+    }
     for (int i = 0; i < width; ++i)
         check(pthread_join(threads[i], NULL), "pthread_join");
     task_events_info_data_t b = events();
     printf("{\"kind\":\"group\",\"group\":%d,\"mode\":\"%s\",\"width\":%d",
            group, attr ? "default" : "plain", width);
     counters(a, b);
+    if (trace_parent) {
+        printf("{\"kind\":\"parent\",\"group\":%d,\"tid\":%llu,\"start_tick\":%llu,\"before_create_ns\":[",
+               group, tid, start);
+        for (int i = 0; i < width; ++i)
+            printf("%s[%d,%.0f]", i ? "," : "", parent[i].cpu, (parent[i].tick - start) * ns_per_tick);
+        printf("],\"before_join_ns\":[%d,%.0f]}\n", parent[width].cpu,
+               (parent[width].tick - start) * ns_per_tick);
+    }
     for (int i = 0; i < width; ++i) print_burst(&workers[i], start, group, i);
 }
 
@@ -196,9 +214,10 @@ static void touch(size_t page, int stride)
 
 int main(int argc, char **argv)
 {
-    piano = argc == 2 && !strcmp(argv[1], "--piano");
-    if (argc != 1 && !piano) {
-        fprintf(stderr, "usage: %s [--piano]\n", argv[0]);
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--piano")) { piano = true; continue; }
+        if (!strcmp(argv[i], "--trace-parent")) { trace_parent = true; continue; }
+        fprintf(stderr, "usage: %s [--piano] [--trace-parent]\n", argv[0]);
         return 2;
     }
     mach_timebase_info_data_t tb;

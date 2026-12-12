@@ -168,6 +168,11 @@ query failure. Repeat optimized runs under matched load and temperature.
   observed d0/d1 changes between adjacent known samples. Short migrations
   can be missed. Descheduling enters elapsed time. Use a switch trace for
   precise on-CPU residency or placement of an actual benchmark thread.
+* Add `--trace-parent` in a separate diagnostic run to record the parent TID,
+  group start in Mach ticks and [CPU, elapsed ns] samples immediately before
+  each create and the first join. Correlate with scheduler events by TID.
+  Sampling adds work and a join call may return without blocking. These
+  samples cannot establish the idle state of another CPU.
 * Group counters include creation and joins. Touch rows compare first writes
   and resident rewrites on separate 16 MiB mappings for strides of one and
   four native pages. Compare faults per write and ns per write. Task event

@@ -29,6 +29,7 @@ class Residency(unittest.TestCase):
 
     def coverage(self, piano):
         rows = self.rows(*(["--piano"] if piano else []))
+        self.assertFalse(any(r["kind"] == "parent" for r in rows))
         meta = rows[0]
         self.assertEqual(meta["piano"], piano)
         self.assertEqual(meta["page"], os.sysconf("SC_PAGE_SIZE"))
@@ -79,6 +80,22 @@ class Residency(unittest.TestCase):
     def test_sanitized(self):
         self.build("-O1", "-g", "-fsanitize=address,undefined")
         self.coverage(True)  # exercise classification only, no claim about host topology
+
+    def test_parent(self):
+        self.build("-O1", "-g", "-fsanitize=address,undefined")
+        rows = self.rows("--piano", "--trace-parent")
+        parents = [r for r in rows if r["kind"] == "parent"]
+        self.assertEqual([r["group"] for r in parents], list(range(12)))
+        self.assertEqual(len({r["tid"] for r in parents}), 1)
+        for p in parents:
+            starts = p["before_create_ns"]
+            self.assertGreater(p["start_tick"], 0)
+            bursts = [r for r in rows if r["kind"] == "burst" and r["group"] == p["group"]]
+            self.assertEqual(len(starts), len(bursts))
+            times = [ns for cpu, ns in starts + [p["before_join_ns"]]]
+            self.assertEqual(times, sorted(times))
+            for burst in bursts:
+                self.assertLessEqual(times[burst["worker"]], burst["runs"][0][2])
 
     def test_transitions(self):
         src = self.exe.with_suffix(".c")
