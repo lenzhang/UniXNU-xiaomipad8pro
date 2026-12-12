@@ -23,6 +23,9 @@ struct remainder_match {
    nir_instr *extras[32];
    struct remainder_input inputs[64];
    unsigned nextra, ninput;
+   /* For whole structured regions the successor is outside the match. */
+   nir_block *exit;
+   bool exact;
 };
 
 static bool
@@ -69,7 +72,12 @@ remainder_src(struct remainder_match *m, nir_src *a, nir_src *b, bool select)
       return e->data == y;
    if (x == y)
       return true;
-   if (!select || x->num_components != 1 || y->num_components != 1 ||
+   if (m->exit && nir_def_instr_type(x) == nir_instr_type_undef &&
+       nir_def_instr_type(y) == nir_instr_type_undef && x->num_components == y->num_components &&
+       x->bit_size == y->bit_size)
+      return true;
+   if (m->exact || !select || x->num_components != y->num_components ||
+       (!m->exit && x->num_components != 1) ||
        x->bit_size != y->bit_size || !nir_block_dominates(nir_def_block(x), m->header) ||
        !remainder_available(m, y) || m->ninput == ARRAY_SIZE(m->inputs))
       return false;
@@ -142,7 +150,7 @@ remainder_body(struct remainder_match *m, nir_block **end)
 {
    nir_block *b = m->tail;
    for (nir_block *a = m->first; a != m->latch; a = nir_block_cf_tree_next(a)) {
-      if (!b || nir_block_num_preds(a) != nir_block_num_preds(b) ||
+      if (!b || b == m->exit || nir_block_num_preds(a) != nir_block_num_preds(b) ||
           !!nir_block_get_following_loop(a) != !!nir_block_get_following_loop(b) ||
           !!nir_block_get_following_if(a) != !!nir_block_get_following_if(b))
          return false;
@@ -161,7 +169,7 @@ remainder_body(struct remainder_match *m, nir_block **end)
       nir_foreach_instr(i, a) {
          while (j && (i->type != j->type || (i->type == nir_instr_type_alu &&
                 nir_instr_as_alu(i)->op != nir_instr_as_alu(j)->op))) {
-            if (!remainder_extra(m, j))
+            if (m->exit || !remainder_extra(m, j))
                return false;
             j = nir_instr_next(j);
          }
@@ -176,16 +184,23 @@ remainder_body(struct remainder_match *m, nir_block **end)
          j = nir_instr_next(j);
       }
       for (; j; j = nir_instr_next(j))
-         if (!remainder_extra(m, j))
+         if (m->exit || !remainder_extra(m, j))
             return false;
       b = nir_block_cf_tree_next(b);
    }
-   if (!b || b->cf_node.parent != m->tail->cf_node.parent || nir_block_num_preds(b) != 1)
+   if (m->exit ? b != m->exit :
+       (!b || b->cf_node.parent != m->tail->cf_node.parent || nir_block_num_preds(b) != 1))
       return false;
-   if (nir_block_first_instr(b) && nir_block_first_instr(b)->type == nir_instr_type_phi)
+   if (!m->exit && nir_block_first_instr(b) && nir_block_first_instr(b)->type == nir_instr_type_phi)
       return false;
    *end = b;
-   _mesa_hash_table_insert(m->map, m->latch, b);
+   if (m->exit) {
+      nir_block *x = nir_cf_node_as_block(nir_cf_node_next(m->latch->cf_node.parent));
+      nir_block *y = nir_cf_node_as_block(nir_cf_node_next(b->cf_node.parent));
+      _mesa_hash_table_insert(m->map, x, y);
+   } else {
+      _mesa_hash_table_insert(m->map, m->latch, b);
+   }
    for (nir_block *a = m->first; a != m->latch; a = nir_block_cf_tree_next(a)) {
       b = _mesa_hash_table_search(m->map, a)->data;
       for (unsigned k = 0; k < 2; ++k) {

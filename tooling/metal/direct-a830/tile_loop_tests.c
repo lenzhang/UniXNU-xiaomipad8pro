@@ -9,6 +9,7 @@
 #include "private_windows.h"
 #include "tile_votes.h"
 #include "tile_remainder.h"
+#include "tile_exports.h"
 #include "tile_induction.h"
 #include "air_reads.h"
 #include "air_packed.h"
@@ -631,6 +632,57 @@ check_completion(enum completion_case kind)
    CHECK(tile_operand(out, nir_op_b2i32, 0) == (kind <= REVERSED_TEST ? initial : &done->def));
    CHECK(tile_operand(update, nir_op_ior, 1) == &done->def);
    CHECK(!forward_tile_completion(b.shader));
+   ralloc_free(b.shader);
+}
+
+enum export_case { MATCH_EXPORTS, WRONG_EXPORT_VALUE, WRONG_EXPORT_ADDRESS,
+                   WRONG_EXPORT_ACCESS, MISSING_EXPORT, EXPORT_FENCE, EXPORT_CARRY };
+
+static void
+check_exports(enum export_case kind)
+{
+   nir_builder b = fixture();
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *base = nir_imm_int64(&b, 1024), *zero = nir_imm_int(&b, 0);
+   nir_def *guards[4], *inputs[4];
+   for (unsigned j = 0; j < 4; ++j) {
+      inputs[j] = nir_iadd_imm(&b, lane, j);
+      guards[j] = nir_ult_imm(&b, lane, j + 1);
+   }
+   nir_if *branch = nir_push_if(&b, guards[0]);
+   for (unsigned edge = 0; edge < 2; ++edge) {
+      if (edge)
+         nir_push_else(&b, branch);
+      for (unsigned j = 0; j < 4; ++j) {
+         if (edge)
+            nir_push_if(&b, guards[j]);
+         nir_def *prev = inputs[j];
+         for (unsigned k = 0; k < 4; ++k) {
+            bool change = edge && j == 2 && k == 1;
+            nir_def *x = nir_ixor(&b, kind == EXPORT_CARRY ? prev : inputs[j], nir_imm_int(&b, k));
+            prev = x;
+            nir_push_if(&b, nir_ult(&b, x, lane));
+            nir_push_else(&b, NULL);
+            if (change && kind == EXPORT_FENCE)
+               barrier(&b, nir_var_mem_global);
+            if (!change || kind != MISSING_EXPORT)
+               nir_store_global_offset(&b, change && kind == WRONG_EXPORT_VALUE ? lane : x,
+                                       base, change && kind == WRONG_EXPORT_ADDRESS ? x : zero,
+                                       .align_mul = 4,
+                                       .access = change && kind == WRONG_EXPORT_ACCESS ? ACCESS_VOLATILE : 0);
+            nir_pop_if(&b, NULL);
+         }
+         if (edge)
+            nir_pop_if(&b, NULL);
+      }
+   }
+   nir_pop_if(&b, branch);
+   nir_validate_shader(b.shader, "before export folding");
+   CHECK(compact_exports(b.shader) == (kind == MATCH_EXPORTS));
+   nir_validate_shader(b.shader, "after export folding");
+   b.impl = nir_shader_get_entrypoint(b.shader);
+   CHECK(count_ops(&b, nir_intrinsic_store_global_offset) ==
+         (kind == MATCH_EXPORTS ? 1 : kind == MISSING_EXPORT ? 31 : 32));
    ralloc_free(b.shader);
 }
 
@@ -1775,6 +1827,8 @@ int main(void)
    check_lane_limit();
    check_coordinates();
    check_offset_select();
+   for (enum export_case kind = MATCH_EXPORTS; kind <= EXPORT_CARRY; ++kind)
+      check_exports(kind);
    for (enum remainder_case kind = SAME_NEST; kind <= OTHER_BACKEDGE; ++kind)
       check_remainder(kind);
    for (unsigned fault = 0; fault <= 9; ++fault)
