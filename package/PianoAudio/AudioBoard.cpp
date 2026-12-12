@@ -902,7 +902,7 @@ void micnsLoad(AudioSessionOps &ops)
       else piano_audio_log("mic-ns1: RPC history unavailable, see PianoSensors log");
       gPd.data = module.data;
       gPd.bytes = module.size;
-      piano_audio_log("mic-ns1: Endfire pack verified from %s (%u bytes)", piano_fw_source(module.source), module.size);
+      piano_audio_log("mic-ns1: Endfire module verified from %s (audio pack, %u bytes)", piano_fw_source(module.source), module.size);
     } else {
       gPd.listening = -1;
       piano_audio_log("mic-ns1: Endfire pack unavailable: %s", piano_fw_error(result));

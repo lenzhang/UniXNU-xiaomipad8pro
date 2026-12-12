@@ -864,11 +864,18 @@ static void audio_rpc(SsrCore *c, uint32_t handle, uint32_t sc, const Call *k, i
     } else if (k && (handle == kLocalStd || handle == kLocalRemotectl)) {
         /* fopen_with_env carries env, separator, name and mode. Never
          * interpret fwrite data or a print buffer as a filename. */
-        const unsigned arg = handle == kLocalStd && method == 19 ? 3 : 1;
+        const int env = handle == kLocalStd && (method == 19 ||
+            (method > kExtended && k->in_count > 3 && text_arg(&k->in[2]) && k->in[2].n == 2 && k->in[2].p[0] == ';'));
+        const unsigned arg = env ? 3 : 1;
         if (!rc && handle == kLocalStd && method == 22) snt_kd(&t, "exists", k->out[0].p[0]);
-        if (k->in_count > arg && method != 5 && method != 15 && text_arg(&k->in[arg])) {
+        if (k->in_count > arg && method != 5 && method != 15 &&
+            (text_arg(&k->in[arg]) || method == 0 || env)) {
             snt_str(&t, " path=");
             text_of(&t, k->in[arg].p, k->in[arg].n);
+            if (env && text_arg(&k->in[1])) {
+                snt_str(&t, " env=");
+                text_of(&t, k->in[1].p, k->in[1].n);
+            }
         }
     }
     if (c->audio_report) c->audio_report(line, rc != 0);

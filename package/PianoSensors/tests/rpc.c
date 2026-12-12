@@ -1136,6 +1136,14 @@ static void tool_pack(const char *path)
     finish(thread);
 }
 
+static int decline_next;
+static int admit_audio(void *context)
+{
+    (void)context;
+    if (!decline_next) return 1;
+    decline_next = 0;
+    return 0;
+}
 static char latest[PIANO_AUDIO_RPC_LINE], failure[PIANO_AUDIO_RPC_LINE];
 static void record_rpc(const char *line, int failed)
 {
@@ -1173,11 +1181,15 @@ static void audio_pd(const char *path)
     CHECK(ssr_core_audio(&core, files, pack_length, 0xfffff000u, HEAP_BYTES) < 0);
     CHECK(ssr_core_audio(&core, files, pack_length - 1, AUDIO_HEAP, HEAP_BYTES) < 0);
     CHECK(!ssr_core_audio(&core, files, pack_length, AUDIO_HEAP, HEAP_BYTES));
+    SsrOps audio_ops = ops;
+    audio_ops.admit = admit_audio;
+    core.ops = &audio_ops;
     core.audio_report = record_rpc;
     pthread_create(&thread, 0, service, 0);
     ssr_core_channel(&core, 1);
     CHECK(await_next2() && dsp.attaches == 1 && logged("attached to the audio PD"));
     uint32_t std, fd, got, eof;
+    core.cfg.log = 0;   /* every audio RPC stays visible even with the general sensor trace disabled */
     CHECK(!remotectl_open("apps_std", &std));
     CHECK(!std_fopen_env("ADSP_LIBRARY_PATH", PIANO_FLUENCE_SO, "rb", &fd));
     SspEntry e;
@@ -1193,7 +1205,7 @@ static void audio_pd(const char *path)
     CHECK(core.status.opens == 1 && core.status.reads == 4 && core.status.bytes == 468650);
     CHECK(strstr(latest, "apps_std id=4 rc=0") && strstr(latest, "offset=405504 read=57128 path=" PIANO_FLUENCE_PATH));
     CHECK(std_fopen_env("ADSP_LIBRARY_PATH", "./missing.so", "rb", &std) == SSR_EFAILED);
-    CHECK(strstr(failure, "apps_std id=19 rc=1") && strstr(failure, "path=./missing.so") && logged(failure));
+    CHECK(strstr(failure, "apps_std id=19 rc=1") && strstr(failure, "path=./missing.so env=ADSP_LIBRARY_PATH") && logged(failure));
     CHECK(!std_one(3, fd));
     CHECK(core.status.opens == 1 && strstr(latest, "apps_std id=3 rc=0") && strstr(failure, "missing.so"));
     const unsigned order[] = {3, 2, 1};
@@ -1221,8 +1233,16 @@ static void audio_pd(const char *path)
     CHECK(!std_fopen(PIANO_FLUENCE_SO, "rb", &fd) && !std_one(3, fd));
     CHECK(std_fopen(PIANO_FLUENCE_PATH, "wb", &fd) == SSR_EUNSUPPORTED);
     CHECK(strstr(failure, "apps_std id=0 rc=20") && strstr(failure, PIANO_FLUENCE_PATH));
+    decline_next = 1;
+    CHECK(std_fopen(PIANO_FLUENCE_SO, "rb", &fd) == SSR_EUNSUPPORTED);
+    CHECK(core.status.declined == 1 && strstr(failure, "declined path=" PIANO_FLUENCE_SO) && logged(failure));
     CHECK(std_named(36, "extra.farf", 4) == SSR_EUNSUPPORTED);
     CHECK(strstr(failure, "apps_std id=36 rc=20") && strstr(failure, "path=extra.farf") && logged(failure));
+    const uint32_t ext = 37;
+    const void *probe[] = {&ext, "ADSP_LIBRARY_PATH", ";", "./loader.so"};
+    const uint32_t lengths[] = {4, sizeof "ADSP_LIBRARY_PATH", 2, sizeof "./loader.so"};
+    CHECK(dsp_call(STD, ext, probe, lengths, 4, NULL, 0) == SSR_EUNSUPPORTED);
+    CHECK(strstr(failure, "apps_std id=37 rc=20") && strstr(failure, "path=./loader.so env=ADSP_LIBRARY_PATH"));
     CHECK(remotectl_open("other", &std) == -5 && strstr(failure, "remotectl id=0 rc=-5") && strstr(failure, "path=other"));
     CHECK(!remotectl_open("apps_mem", &std) && std == 2);
     CHECK(dsp_call(std, 6, NULL, NULL, 0, NULL, 0) == SSR_EUNSUPPORTED);
