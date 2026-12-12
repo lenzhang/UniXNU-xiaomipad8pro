@@ -2780,7 +2780,7 @@ static void testMicNsFallback(void)
 }
 
 // A tap alone holds capture open across mode changes, a DSP read error and sleep.
-static unsigned ns_stage;
+static unsigned ns_stage, ns_stall;
 static void ns_switch(uint32_t t)
 {
     if (!sh.tap) {
@@ -2817,7 +2817,10 @@ static void ns_switch(uint32_t t)
         break;
     case 3:
         CHECK(sh.mic_ns_active && !(tap & PIANO_TAP_RAW));
-        w.refuse_read = 1;
+        if (ns_stall) {
+            w.drop_reads_from = (int)w.reads + 1;
+            w.drop_reads_until = w.drop_reads_from + AUDIO_LIVE_MIC_DEPTH;
+        } else w.refuse_read = 1;
         break;
     case 4:
         if (sh.mic_ns_active) return;
@@ -2850,10 +2853,19 @@ static void testMicNsSwitch(void)
 {
     ns_files(); g_ns_on = 1;
     const struct Scenario sc = {10, 0, 0, 600, 5500, AudioPortsUbuntu, 1, ns_switch};
-    run(&sc);
-    CHECK(ns_stage == 7 && !w.violations && !sh.mic_ns_active && !w.ns_open);
-    CHECK(live.ns_starts == 4 && live.ns_fallbacks == 1 && !live.sleep_failed);
-    CHECK(logged("capture failed, reverting to direct capture"));
+    for (ns_stall = 0; ns_stall < 2; ++ns_stall) {
+        ns_stage = 0;
+        run(&sc);
+        CHECK(ns_stage == 7 && !w.violations && !sh.mic_ns_active && !w.ns_open);
+        CHECK(live.ns_starts == 4 && live.ns_fallbacks == 1 && !live.sleep_failed);
+        CHECK(logged("capture failed, reverting to direct capture"));
+    }
+    g_quad = 1; g_in_channels = 4; g_quad_ok = g_quad_bad = 0;
+    const struct Scenario quad = {10, 0, 0, 0, 8000, AudioPortsUbuntu, 1, quad_boot};
+    run(&quad);
+    CHECK(live.ns_ready && !live.ns_starts && !w.ns_opens && !sh.mic_ns_active && !w.violations);
+    CHECK(!g_quad_bad && g_quad_ok > 48000u);
+    g_quad = 0; g_in_channels = 1;
     ns_reset();
     const struct Scenario missing = {10, 0, 0, 600, 1800, AudioPortsUbuntu, 1, ns_missing};
     run(&missing);
@@ -3924,7 +3936,7 @@ static void mic_start_close_and_sleep(uint32_t t)
         mic_sleep_stage = 1;
     }
     if (mic_sleep_stage == 1 && live.mplan.in_flight && live.mplan.seq.pending_opcode == AR_OP_MEM_MAP) {
-        CHECK(w.map_mic && live.mic_state == LiveStarting);
+        CHECK(w.map_mic && live.mic_state == LiveStarting && !sh.mic_ns_active);
         device(0, 0);
         mic_sleep_stage = 2;
     }
@@ -3935,7 +3947,9 @@ static void mic_start_close_and_sleep(uint32_t t)
         mic_sleep_stage = 3;
     }
     if (mic_sleep_stage == 3 && sh.input_hal.delivered >= 48000) {
+        CHECK(sh.mic_ns_active == g_ns_on);
         audio_live_sleep(&live, 1);
+        CHECK(!sh.mic_ns_active);
         mic_sleep_stage = 4;
     }
     if (mic_sleep_stage == 4 && live.parked) {
@@ -3945,6 +3959,7 @@ static void mic_start_close_and_sleep(uint32_t t)
         mic_sleep_stage = 5;
     }
     if (mic_sleep_stage == 5 && live.mic_state == LiveRunning && live.cap.returned >= 20) {
+        CHECK(sh.mic_ns_active == g_ns_on);
         CHECK(sh.input_runs == 2 && sh.input_primed && !sh.input_hal.missing);
         mic_sleep_stage = 6;
     }
@@ -3958,6 +3973,14 @@ static void testMicOnlySleepAndStartCancellation(void)
     run(&sc);
     CHECK(!w.violations && !live.sleep_failed && mic_sleep_stage == 6);
     CHECK(live.mic_starts == 3 && !live.spk_starts && count_cmd("UNMAP 0x77", live_from()) == 3);
+    ns_files(); g_ns_on = 1;
+    mic_sleep_stage = 0;
+    g_setup = daily_config;
+    run(&sc);
+    CHECK(!w.violations && !live.sleep_failed && mic_sleep_stage == 6);
+    CHECK(live.ns_starts == 3 && !live.ns_fallbacks && !sh.mic_ns_active && !w.ns_open);
+    CHECK(count_cmd("UNMAP 0x77", live_from()) == 3);
+    ns_reset();
 }
 
 static void testOwnerSleepCadence(void)
