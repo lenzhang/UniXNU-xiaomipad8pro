@@ -4,17 +4,21 @@
 
 Each input JSON maps check names to objects with an "entry" bundle ID and
 "section" as [segment, section]. A check can specify "strings" (UTF-8
-substrings), "hex" (byte sequences), "symbols" (exact Mach-O names) and
-"branches" (direct ARM64 branch targets named by Mach-O symbol), and
+substrings), "hex" (byte sequences; "??" matches any one byte, so a needle can
+skip PC-relative words that move with every link), "symbols" (exact Mach-O
+names) and "branches" (direct ARM64 branch targets named by Mach-O symbol), and
 "arm64_boot_arg_defaults" (linked integer fallback values at a
 PE_parse_boot_argn call site). "vtable_slots" maps a Mach-O vtable symbol to
 byte offsets from its address point and the expected target symbol at each offset.
+"function" names a symbol in the section: its strings, hex and branches must
+then lie between that symbol and the next symbol of the section.
 Pass the linker's --native symbol map for native entries with no symbol
 table. Symbol addresses must be inside the named section.
 """
 import argparse
 import json
 from pathlib import Path
+import re
 import struct
 
 from fileset_kc import Kernelcache
@@ -23,7 +27,7 @@ from fileset_kc import Kernelcache
 def direct_branches(data, start):
     """Return addresses of direct ARM64 calls and tail calls by destination."""
     sites = {}
-    for offset, (word,) in enumerate(struct.iter_unpack('<I', data)):
+    for offset, (word,) in enumerate(struct.iter_unpack('<I', data[:len(data) // 4 * 4])):
         if word & 0x7c000000 != 0x14000000:
             continue
         immediate = word & 0x03ffffff
@@ -31,6 +35,22 @@ def direct_branches(data, start):
         pc = start + offset * 4
         sites.setdefault(pc + delta * 4, []).append(hex(pc))
     return sites
+
+
+def hex_needle(needle):
+    """Compile a hex marker, with "??" for any one byte, to a bytes pattern."""
+    tokens = re.findall(r'\?\?|[0-9a-fA-F]{2}', needle)
+    if not tokens or ''.join(tokens) != re.sub(r'\s+', '', needle) or all(t == '??' for t in tokens):
+        raise ValueError(f'malformed hex marker {needle!r}')
+    return re.compile(b''.join(b'.' if t == '??' else re.escape(bytes.fromhex(t)) for t in tokens), re.DOTALL)
+
+
+def function_range(symbols, function, start, end):
+    """Return [function, next symbol) inside one section."""
+    address = symbols.get(function, 0)
+    if not start <= address < end:
+        raise ValueError(f'function {function} is outside the owning section')
+    return address, min((va for va in symbols.values() if address < va < end), default=end)
 
 
 def arm64_signed(value, bits):
@@ -118,22 +138,32 @@ def check_features(kc, checks, native_symbols):
         start = owner['va']
         end = start + owner['size']
         found = {}
-        for key, needles, encode in (
-            ('strings', check.get('strings', []), str.encode),
-            ('hex', check.get('hex', []), bytes.fromhex),
+        if check.get('symbols') or check.get('branches') or check.get('vtable_slots') or check.get('function'):
+            symbols = dict(native_symbols)
+            symbols.update((sym, va) for sym, _, index, _, va in kc.symbols(entry) if index and va)
+        # The search window for strings, hex and branches: the whole section, or one function of it.
+        scope, scope_start, scope_end = data, start, end
+        if check.get('function'):
+            if section != '__text':
+                raise ValueError(f'{name}: function scopes require a __text section')
+            scope_start, scope_end = function_range(symbols, check['function'], start, end)
+            scope = data[scope_start - start:scope_end - start]
+            found['function'] = {check['function']: [hex(scope_start), hex(scope_end)]}
+        where = f'{segment},{section}' + (f' {check["function"]}' if check.get('function') else '')
+        for key, needles, compile_ in (
+            ('strings', check.get('strings', []), lambda n: re.compile(re.escape(n.encode()))),
+            ('hex', check.get('hex', []), hex_needle),
         ):
             if needles:
                 found[key] = {}
             for needle in needles:
-                encoded = encode(needle)
-                offset = data.find(encoded)
-                if not encoded or offset < 0:
-                    raise ValueError(f'{name}: {key} marker {needle!r} absent from {segment},{section}')
-                found[key][needle] = hex(start + offset)
+                if not needle:
+                    raise ValueError(f'{name}: empty {key} marker')
+                match = compile_(needle).search(scope)
+                if not match:
+                    raise ValueError(f'{name}: {key} marker {needle!r} absent from {where}')
+                found[key][needle] = hex(scope_start + match.start())
 
-        if check.get('symbols') or check.get('branches') or check.get('vtable_slots'):
-            symbols = dict(native_symbols)
-            symbols.update((sym, va) for sym, _, index, _, va in kc.symbols(entry) if index and va)
         if check.get('symbols'):
             found['symbols'] = {}
             for symbol in check['symbols']:
@@ -144,12 +174,12 @@ def check_features(kc, checks, native_symbols):
         if check.get('branches'):
             if section != '__text':
                 raise ValueError(f'{name}: branch checks require a __text section')
-            calls = direct_branches(data, start)
+            calls = direct_branches(scope, scope_start)
             found['branches'] = {}
             for symbol in check['branches']:
                 sites = calls.get(symbols.get(symbol))
                 if not sites:
-                    raise ValueError(f'{name}: no direct branch to {symbol} from {segment},{section}')
+                    raise ValueError(f'{name}: no direct branch to {symbol} from {where}')
                 found['branches'][symbol] = sites
         if check.get('arm64_boot_arg_defaults'):
             if section != '__text':
@@ -165,7 +195,7 @@ def check_features(kc, checks, native_symbols):
                                   if index and va}
             found['vtable_slots'] = check_vtable_slots(check['vtable_slots'], kernel_symbols | symbols,
                                                       targets, start, end)
-        if not found:
+        if not found.keys() - {'function'}:
             raise ValueError(f'{name}: no feature markers specified')
         evidence[name] = {'entry': check['entry'], 'section': check['section'], **found}
     return evidence

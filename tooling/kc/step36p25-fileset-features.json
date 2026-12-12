@@ -78,9 +78,10 @@
   "ArmCpu start converts one second to Mach ticks": {
     "entry": "com.apple.kernel",
     "section": ["__TEXT_EXEC", "__text"],
+    "function": "__ZN6ArmCpu5startEP9IOService",
     "symbols": ["__ZN6ArmCpu5startEP9IOService", "_nanoseconds_to_absolutetime"],
     "branches": ["_nanoseconds_to_absolutetime"],
-    "hex": ["ff1f00f9 e1e30091 00409952 4073a772 2829e697 e81f40f9 694000f0 288104f9"]
+    "hex": ["ff1f00f9 e1e30091 00409952 4073a772 ???????? e81f40f9"]
   },
   "PianoVideo encoder drain diagnostics": {
     "entry": "com.unixnu.driver.PianoVideo",
@@ -105,6 +106,6 @@
   "PianoThermal Prime confirmation and readback": {
     "entry": "com.unixnu.driver.PianoThermal",
     "section": ["__TEXT", "__cstring"],
-    "strings": ["confirm a Prime shortfall at 125 ms", "fw_post_checks=%u fw_post_matches=%u"]
+    "strings": ["bit 2 confirm", "fw_post_checks=%u fw_post_matches=%u"]
   }
 }

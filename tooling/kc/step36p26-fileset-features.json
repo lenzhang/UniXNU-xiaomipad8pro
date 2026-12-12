@@ -1,0 +1,118 @@
+{
+  "K-0156 SHARED_REGION_COMMON_AUTH counters": {
+    "entry": "com.apple.kernel",
+    "section": ["__DATA_CONST", "__const"],
+    "symbols": [
+      "_sysctl__vm_shared_region_common_auth_mappings", "_sysctl__vm_shared_region_auth_remaps",
+      "_sysctl__vm_shared_region_unnest_events", "_sysctl__vm_shared_region_unnest_unexpected"
+    ]
+  },
+  "K-0156 SHARED_REGION_COMMON_AUTH counter registrations": {
+    "entry": "com.apple.kernel",
+    "section": ["__BOOTDATA", "__init_entry_set"],
+    "symbols": [
+      "___startup_SYSCTL_entry_sysctl__vm__shared_region_common_auth_mappings",
+      "___startup_SYSCTL_entry_sysctl__vm__shared_region_auth_remaps",
+      "___startup_SYSCTL_entry_sysctl__vm__shared_region_unnest_events",
+      "___startup_SYSCTL_entry_sysctl__vm__shared_region_unnest_unexpected"
+    ]
+  },
+  "K-0156 SHARED_REGION_COMMON_AUTH counter descriptions": {
+    "entry": "com.apple.kernel",
+    "section": ["__TEXT_EXEC", "__cstring"],
+    "strings": [
+      "Authenticated mappings signed in the shared map", "Per-task authenticated cache remaps",
+      "Shared region pmap unnest operations"
+    ]
+  },
+  "K-0157 VM fault census sysctls and override mask readback": {
+    "entry": "com.apple.kernel",
+    "section": ["__DATA_CONST", "__const"],
+    "symbols": [
+      "_sysctl__machdep_piano_vmfault_census", "_sysctl__machdep_piano_vmfault_census_stats",
+      "_sysctl__kern_kern_feature_overrides"
+    ]
+  },
+  "K-0157 VM fault census registrations": {
+    "entry": "com.apple.kernel",
+    "section": ["__BOOTDATA", "__init_entry_set"],
+    "symbols": [
+      "___startup_SYSCTL_entry_sysctl__machdep__piano_vmfault_census",
+      "___startup_SYSCTL_entry_sysctl__machdep__piano_vmfault_census_stats",
+      "___startup_SYSCTL_entry_sysctl__kern__kern_feature_overrides"
+    ]
+  },
+  "K-0157 VM fault census boot argument": {
+    "entry": "com.apple.kernel",
+    "section": ["__KLDDATA", "__const"],
+    "strings": ["piano-vmfault-census"]
+  },
+  "K-0157 VM fault census hooks and feature overrides": {
+    "entry": "com.apple.kernel",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": [
+      "_piano_vm_record", "_piano_vm_window", "_piano_vm_control", "_piano_vm_format",
+      "_kern_feature_override_apply", "_static_if_boot_arg_uint64"
+    ],
+    "branches": ["_piano_vm_record", "_piano_vm_window", "_piano_vm_control", "_piano_vm_format"]
+  },
+  "PianoThermal schedutil switch and telemetry": {
+    "entry": "com.unixnu.driver.PianoThermal",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["piano-cpufreq-schedutil", "piano_cpufreq_schedutil", "piano_cpufreq_state"]
+  },
+  "PianoThermal PerfMax top retry with backoff": {
+    "entry": "com.unixnu.driver.PianoThermal",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["bit 2 confirm Prime at 125 ms, bit 3 retry top with backoff"]
+  },
+  "PianoFastrpc synchronous file unmap": {
+    "entry": "com.unixnu.driver.PianoFastrpc",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["file_unmaps_kept=", "the span stays pinned until the PD release"]
+  },
+  "PianoAudio AudioClientGate open and level gates": {
+    "entry": "com.unixnu.driver.PianoAudio",
+    "section": ["__TEXT", "__cstring"],
+    "strings": [
+      "open refused (not a HAL host, not root)", "level/mute write refused (not root or the console user)",
+      "com.apple.private.audio.driver-host"
+    ]
+  },
+  "PianoWifi named scans": {
+    "entry": "com.unixnu.driver.PianoWifi",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["PianoWifiNamedScanV1"]
+  },
+  "PianoWifiEthernet set gate and capability bits 22 and 46": {
+    "entry": "com.unixnu.driver.PianoWifiEthernet",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["PianoWifiSetGateV1", "named scans", "scan-done event"]
+  },
+  "PianoDwc3 USB-C presence and UCSI-confirmed detach": {
+    "entry": "com.unixnu.driver.PianoDwc3",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["PianoUsbcPresence", "piano-usb-ucsi-detach", "USB-C presence"]
+  },
+  "PianoUsbHost USB-C presence resource": {
+    "entry": "com.unixnu.driver.PianoUsbHost",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["PianoUsbcPresence"]
+  },
+  "PianoPower AC sync and ChargerData": {
+    "entry": "com.unixnu.driver.PianoPower",
+    "section": ["__TEXT", "__cstring"],
+    "strings": [
+      "[PianoAcSyncV1]: ChargerData (IsCharging, NotChargingReason, SlowChargingReason)",
+      "ChargerData", "IsCharging", "NotChargingReason", "SlowChargingReason",
+      "root domain AC adaptor %s (%s, receivePowerNotification %#x)",
+      "piano-power-ps-acsync", "piano-power-ps-acdebounce"
+    ]
+  },
+  "PianoPower AC-drop debounce and root domain sync code": {
+    "entry": "com.unixnu.driver.PianoPower",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["_piano_ac_debounce_step", "_piano_ac_root_sync_due", "_piano_ac_root_sync_done"],
+    "branches": ["_piano_ac_debounce_step", "_piano_ac_root_sync_due", "_piano_ac_root_sync_done"]
+  }
+}

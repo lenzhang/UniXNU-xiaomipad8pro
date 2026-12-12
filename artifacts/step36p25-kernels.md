@@ -89,9 +89,10 @@ The ArmCpu series applies separately to the platform source.
 Set `kernel` to the final standalone executable and `kc` to the corresponding
 unsigned test collection. Run from the repository root. The JSON checks
 section ownership, symbols, branch destinations and instruction sequences.
-Its two byte patterns cover the idle guard and the timer conversion for
-these builds. The second check follows pointers and scopes the call and
-register scan to `ArmCpu::start` in both files.
+Its two byte patterns cover the idle guard and the timer conversion. The
+timer pattern is scoped to `ArmCpu::start` and skips the `bl` with `??`, so
+it holds for every collection. The second check follows pointers and scopes
+the call and register scan to `ArmCpu::start` in both files.
 
 ```sh
 python3 tooling/kc/check-fileset-features.py "$kc" \
@@ -105,7 +106,8 @@ from fileset_kc import Kernelcache, load_commands
 from kc_layout import kernel_segments, use_kernel_base
 link = importlib.import_module('kc-build')
 checks = json.loads(Path('tooling/kc/step36p25-fileset-features.json').read_text())
-pattern = bytes.fromhex(checks['ArmCpu start converts one second to Mach ticks']['hex'][0])
+# the link-invariant words before the call (the needle skips the bl with ??)
+pattern = bytes.fromhex(checks['ArmCpu start converts one second to Mach ticks']['hex'][0].split('?')[0])
 
 for path in sys.argv[1:]:
     data = Path(path).read_bytes()

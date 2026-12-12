@@ -66,6 +66,38 @@ class CheckFilesetFeatures(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'no direct branch'):
             self.check('__text', {'_other': 0x120c}, branches=['_other'])
 
+    def test_hex_wildcard_skips_one_byte_per_marker(self):
+        result = self.check('__text', hex=['04000094 ???????? 40000054'])
+        self.assertEqual(result['hex'], {'04000094 ???????? 40000054': '0x1200'})
+        with self.assertRaisesRegex(ValueError, 'absent'):
+            self.check('__text', hex=['04000094 ?????? 40000054'])
+        for needle in ('????????', '04000094 ?', '0400009g', ''):
+            with self.subTest(needle=needle), self.assertRaises(ValueError):
+                self.check('__text', hex=[needle])
+
+    def test_function_scope_ends_at_the_next_symbol(self):
+        symbols = {'_f': 0x1200, '_g': 0x1208, '_next': 0x1210}
+        result = self.check('__text', symbols, function='_f', hex=['04000094 ????????'], branches=['_next'])
+        self.assertEqual(result['function'], {'_f': ['0x1200', '0x1208']})
+        self.assertEqual(result['branches'], {'_next': ['0x1200']})
+        self.assertEqual(self.check('__text', symbols, function='_g', hex=['40000054'])['hex'],
+                         {'40000054': '0x1208'})
+        with self.assertRaisesRegex(ValueError, "'40000054' absent from __TEXT,__text _f"):
+            self.check('__text', symbols, function='_f', hex=['40000054'])
+        with self.assertRaisesRegex(ValueError, 'no direct branch to _next from __TEXT,__text _g'):
+            self.check('__text', symbols, function='_g', branches=['_next'])
+        # The last function of a section runs to the section's end.
+        self.assertEqual(self.check('__text', {'_g': 0x1208}, function='_g', hex=['40000054'])['function'],
+                         {'_g': ['0x1208', '0x1210']})
+
+    def test_function_scope_needs_a_symbol_in_the_text_section_and_a_marker(self):
+        with self.assertRaisesRegex(ValueError, 'function _f is outside the owning section'):
+            self.check('__text', {'_f': 0x1100}, function='_f', hex=['40000054'])
+        with self.assertRaisesRegex(ValueError, 'require a __text section'):
+            self.check('__const', {'_f': 0x1000}, function='_f', hex=['1234'])
+        with self.assertRaisesRegex(ValueError, 'no feature markers'):
+            self.check('__text', {'_f': 0x1200}, function='_f')
+
     def test_vtable_slot_requires_exact_chained_target_in_owning_section(self):
         symbols = {'__ZTV4Demo': 0x1300, '_method': 0x1200, '_other': 0x1204}
         table = '__ZTV4Demo'
