@@ -265,6 +265,15 @@ static void testSmmuBypass()
 
 static void testSpeakerProbeOptIn()
 {
+  PianoAudioLevelArgs mic{};
+  piano_audio_mic_boot(mic, nullptr);
+  CHECK(mic.micNs && !mic.micQuad);
+  piano_audio_mic_boot(mic, "piano-audio=10 piano-audio-mic-ns-active=0");
+  CHECK(mic.micNs && !mic.micQuad);
+  piano_audio_mic_boot(mic, "piano-audio-mic-ns=1 piano-audio-mic-ns=0");
+  CHECK(!mic.micNs && !mic.micQuad);
+  piano_audio_mic_boot(mic, "piano-audio-mic-ns=0 piano-audio-mic-ns=1 piano-audio-mic-quad=1");
+  CHECK(mic.micNs && mic.micQuad);
   CHECK(!piano_audio_spk_probe_enabled(nullptr));
   CHECK(!piano_audio_spk_probe_enabled("piano-audio=10 piano-audio-spk=1"));
   CHECK(!piano_audio_spk_probe_enabled("piano-audio-spk-probe"));

@@ -19,8 +19,8 @@ struct PianoAudioLevelArgs {
   uint32_t i2cSwap, i2cHalfUs, smmu;
   int micRoute, micRouteDiag;         // signed route and opt-in pre-mix diagnostic
   int micDual;                        // piano-audio-mic-dual: mic-array1, the DEC0/DEC1 endfire pair (default on; =0/bare token off)
-  int micNs;                          // piano-audio-mic-ns: mic-ns1, the ADSP hardware Fluence Endfire in the capture plan (default 0 = off)
-  int micQuad;                        // piano-audio-mic-quad: mic-quad1, the TX macro's quad DEC0..3 <- DMIC0/2/4/6 (default 1)
+  int micNs;                          // piano-audio-mic-ns: mic-ns1, the ADSP hardware Fluence Endfire in the capture plan when available
+  int micQuad;                        // piano-audio-mic-quad: mic-quad1, the TX macro's quad DEC0..3 <- DMIC0/2/4/6 (opt in)
   uint32_t liveGain, liveCeilingDb, liveIdleMs, micGain;   // levels 8-10 (0: the level's default)
   uint32_t spk;                       // piano-audio-spk: speaker protection from the first start (odd: 1 + SPK_VAR_* bits, AudioSpkProt.h); 0 passthrough
   uint32_t ageOld;                    // piano-audio-age=0: duplex-age1's A/B control (the old unsigned sound-age test)
@@ -56,6 +56,13 @@ inline bool piano_audio_boot_enabled(const char *args, const char (&key)[N], boo
     args = end;
   }
   return seen ? enabled : absentDefault;
+}
+
+// Endfire needs the VA pair. An explicit quad request still selects four-channel direct capture.
+inline void piano_audio_mic_boot(PianoAudioLevelArgs &l, const char *args)
+{
+  l.micNs = piano_audio_boot_enabled(args, "piano-audio-mic-ns", true);
+  l.micQuad = piano_audio_boot_enabled(args, "piano-audio-mic-quad", false);
 }
 
 inline bool piano_audio_spk_probe_enabled(const char *args)

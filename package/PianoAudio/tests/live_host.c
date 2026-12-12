@@ -1027,7 +1027,7 @@ static void run(const struct Scenario *sc)
     lc.spk_state = &spk_state;
     if (g_ns_on) {
         memset(&g_ns_state, 0, sizeof g_ns_state);
-        lc.mic_ns = 1;
+        CHECK(lc.mic_ns == MicNsFluence);
         lc.mic_ns_state = &g_ns_state;
     }
     if (g_setup) g_setup(&lc);

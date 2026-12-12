@@ -529,6 +529,7 @@ void audio_live_defaults(AudioLiveConfig *c, uint32_t level)
     c->status_ms = AUDIO_LIVE_STATUS_MS;
     c->answer_ms = AUDIO_ANSWER_MS;
     c->mic = c->level >= 10;
+    c->mic_ns = c->mic ? MicNsFluence : MicNsCpu;
     c->mic_route = AUDIO_MIC_ROUTE_LEGACY;
 }
 

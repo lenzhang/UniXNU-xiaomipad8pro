@@ -22,7 +22,7 @@
  * speaker start and a Mic start in the same tick cannot overwrite each other's pending payloads.
  * The echo-ref MFC 0x417b's input is left unconnected (its ACDB calibration runs muted): record noise suppression, no hardware
  * echo cancellation (the macOS side's VPIO substitutes, as without the device-pp).
- * Boot arg piano-audio-mic-ns (machdep.piano_audio_mic_ns), default 0 = off = the capture plan exactly as without this module
+ * Boot arg piano-audio-mic-ns (machdep.piano_audio_mic_ns), default 1 prefers hardware on the VA pair. =0 selects direct capture
  * (the same static ar_mic_live_steps, byte for byte; the rollback). =1 with a valid mic-ns.bin opens the device-pp subgraph
  * between the mic device and the capture stream: mapped slice (periods, parameter area, capture periods in one map), open mic
  * device .. its logger .. open device-pp (out of band) .. its parameters .. the MFC's format .. open capture stream (its open

@@ -576,7 +576,7 @@ void registerMicDual()
     gMicDualOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gMicDualOid);
 }
-// mic-quad1 (piano-audio-mic-quad, default 1, 0 selects the VA path): machdep.piano_audio_mic_quad 1 asks for the
+// mic-quad1 (piano-audio-mic-quad, default 0 selects the VA path): machdep.piano_audio_mic_quad 1 asks for the
 // Android-parity quad capture from the NEXT Mic start (the TX macro's DEC0..3 <- DMIC0/2/4/6 on the RXTX TX0, four-channel
 // ring/tap/HAL input; the Mic device publishes it at its next HAL reconnect), 0 the VA path. machdep.piano_audio_mic_dual's
 // layout stays as it is while quad runs (the quad wins); mic-ns1's Endfire device-pp is refused for quad starts.
