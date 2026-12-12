@@ -43,7 +43,7 @@ case $# in
     else
         set -- bgra hdr mesh msaa mixed source generic-private enqueue unsupported timeout pure-default master linked
     fi
-    set -- "$@" xr10 rt rt-fuse real-mtldevice drawable large-buffer heaps batched pipeline pipeline-busy pipeline-timeout window window-busy window-timeout hazard-serial hazard-concurrent scratch isolate binding-reuse binding-heap vector-triad-source subgroup-budget \
+    set -- "$@" xr10 rt rt-fuse real-mtldevice drawable large-buffer heaps batched pipeline pipeline-busy pipeline-timeout window window-busy window-timeout window-joined window-joined-timeout hazard-serial hazard-concurrent scratch isolate binding-reuse binding-heap vector-triad-source subgroup-budget \
         mps-convolution mps-matrix mps-edge mps-depthwise mps-super-resolution cycles-Blender cycles-geekbench_aarch64 cycles-WindowServer cycles-PianoGpuBench cycles-Blender-helper ;;
 esac
 passed=0
@@ -54,7 +54,9 @@ for scenario; do
         rt|rt-fuse) rt=1 ;;
         isolate) options+=(PIANO_DIRECT_COMPUTE_DEPTH=2 PIANO_DIRECT_MERGE_PASSES=1 PIANO_DIRECT_ISOLATE_KERNELS=other,spill) ;;
         hazard-*) options+=(PIANO_DIRECT_PIPELINE_PASSES=1 PIANO_DIRECT_PIPELINE_DISPATCHES=1) ;;
-        window*) options+=(PIANO_DIRECT_COMPUTE_DEPTH=4 PIANO_DIRECT_MAX_DISPATCHES=64 PIANO_DIRECT_PIPELINE_DISPATCHES=1) ;;
+        window*)
+            options+=(PIANO_DIRECT_COMPUTE_DEPTH=4 PIANO_DIRECT_MAX_DISPATCHES=64 PIANO_DIRECT_PIPELINE_DISPATCHES=1)
+            if [[ "$scenario" == window-joined* ]]; then options+=(PIANO_DIRECT_COALESCE_COMMANDS=1); fi ;;
         scratch) options+=(PIANO_DIRECT_COMPUTE_DEPTH=2 PIANO_DIRECT_MAX_DISPATCHES=1) ;;
         # Pipeline, Busy and timeout cases exercise the defaults. Keep a serial control.
         batched) options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1 PIANO_DIRECT_COMPUTE_DEPTH=1 PIANO_DIRECT_MERGE_PASSES=0) ;;
@@ -77,7 +79,7 @@ for scenario; do
         "$out/direct-bundle-host" --apple-graph "$scenario"
     fi
     env -u PIANO_METAL_DIRECT -u PIANO_METAL_DIRECT_COMPUTE -u PIANO_METAL_DIRECT_RENDER -u NMB_DEVICE_BASE_NSOBJECT \
-        -u PIANO_DIRECT_PIPELINE_DISPATCHES -u PIANO_DIRECT_PIPELINE_PASSES \
+        -u PIANO_DIRECT_PIPELINE_DISPATCHES -u PIANO_DIRECT_PIPELINE_PASSES -u PIANO_DIRECT_COALESCE_COMMANDS \
         -u PIANO_DIRECT_ISOLATE_KERNELS -u PIANO_DIRECT_COMPUTE_DEPTH -u PIANO_DIRECT_MERGE_PASSES -u PIANO_DIRECT_MAX_DISPATCHES -u PIANO_DIRECT_FENCE_TIMEOUT_MS \
         DYLD_INSERT_LIBRARIES="$out/phase3-iokit.dylib" \
         PIANO_PHASE3_HOST_TMP="$out/tmp/" CFFIXED_USER_HOME="$out/home" TMPDIR="$out/tmp/" NATIVE_METAL_NO_SHADER_CACHE=1 \

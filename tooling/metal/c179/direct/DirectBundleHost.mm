@@ -904,12 +904,15 @@ void pipelinedCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_vie
 void windowCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view scenario)
 {
     const bool busy = scenario == "window-busy";
-    const bool timeout = scenario == "window-timeout";
+    const bool timeout = scenario == "window-timeout" || scenario == "window-joined-timeout";
+    const bool joined = scenario.starts_with("window-joined");
+    const unsigned submits = joined ? 1 : 4;
     auto queue = [device newCommandQueue];
     auto pipeline = [device newComputePipelineStateWithFunction:[shaders newFunctionWithName:@"generic_private"]
                                                           error:nil];
-    auto buffer = [device newBufferWithLength:256 options:shared];
     auto encode = [&](id<MTLCommandBuffer> cb, unsigned launches) {
+        // Independent buffers still require a barrier between joined commands.
+        auto buffer = [device newBufferWithLength:256 options:shared];
         auto encoder = [cb computeCommandEncoder];
         [encoder setComputePipelineState:pipeline];
         [encoder setBuffer:buffer offset:0 atIndex:0];
@@ -935,7 +938,7 @@ void windowCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view s
         for (auto command : commands)
             scheduled &= command.status == MTLCommandBufferStatusScheduled;
         symbol<decltype(&piano_phase3_host_release_fence)>("piano_phase3_host_release_fence")();
-        require(held && scheduled && snapshot.compute == before.compute + 4 && snapshot.retired == before.retired,
+        require(held && scheduled && snapshot.compute == before.compute + submits && snapshot.retired == before.retired,
                 "four commands must remain scheduled behind the held fence");
     }
     for (auto command : commands) {
@@ -945,9 +948,36 @@ void windowCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view s
     }
     const auto after = readStats();
     require(order == 1234 && after.waits == before.waits + (busy ? 4 : 1) &&
-            after.retired == before.retired + (timeout ? 0 : 4), "four-slot retirement order");
+            after.retired == before.retired + (timeout ? 0 : submits) &&
+            after.dependencyBarriers == before.dependencyBarriers + (joined && !timeout ? 3 : 0),
+            "four-slot retirement order or command boundary lost");
     if (timeout)
         return;
+
+    if (joined) {
+        // Reject the middle grid during PM4 preparation, before the doorbell.
+        // Valid neighbors must each run exactly once and complete in order.
+        auto first = [queue commandBuffer], invalid = [queue commandBuffer], last = [queue commandBuffer];
+        encode(first, 1);
+        [first enqueue];
+        auto encoder = [invalid computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:[device newBufferWithLength:256 options:shared] offset:0 atIndex:0];
+        [encoder dispatchThreadgroups:MTLSizeMake(UINT32_MAX,1,1) threadsPerThreadgroup:MTLSizeMake(2,1,1)];
+        [encoder endEncoding];
+        require(!invalid.error, "invalid grid must reach submit validation");
+        encode(last, 1);
+        [invalid commit];
+        [last commit];
+        [first commit];
+        [last waitUntilCompleted];
+        auto retried = readStats();
+        require(first.status == MTLCommandBufferStatusCompleted && invalid.status == MTLCommandBufferStatusError &&
+                last.status == MTLCommandBufferStatusCompleted && retried.dispatches == after.dispatches + 2 &&
+                retried.compute == after.compute + 2 && retried.retired == after.retired + 2,
+                "pre-submit rejection failed a neighbor or duplicated execution");
+        return;
+    }
 
     // Eight IBs. Retire 3 + 3 + 2, or one at a time under backpressure.
     auto chunks = [queue commandBuffer];
@@ -1869,9 +1899,10 @@ int main(int argc, char** argv)
             hostStats = symbol<decltype(&piano_phase3_host_stats)>("piano_phase3_host_stats");
             offer = symbol<decltype(&piano_phase3_host_offer)>("piano_phase3_host_offer");
             setup(scenario == "rt-fuse" ? DirectHostMode::no_rt : scanout ? DirectHostMode::scanout : legacy ? DirectHostMode::legacy :
-                  scenario == "timeout" || scenario == "pipeline-timeout" || scenario == "window-timeout" ? DirectHostMode::timeout :
+                  scenario == "timeout" || scenario.ends_with("-timeout") ? DirectHostMode::timeout :
                   scenario == "pipeline-busy" || scenario == "window-busy" ? DirectHostMode::single_slot :
-                  scenario == "batched" || scenario == "pipeline" || scenario == "window" ? DirectHostMode::hold_fence : DirectHostMode::native);
+                  scenario == "batched" || scenario == "pipeline" || scenario == "window" ||
+                  scenario == "window-joined" ? DirectHostMode::hold_fence : DirectHostMode::native);
             NSString* executable = [@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetal"];
             auto* plugin = dlopen(executable.fileSystemRepresentation, RTLD_LOCAL | RTLD_NOW);
             require(plugin != nullptr, plugin ? "" : dlerror());

@@ -281,6 +281,24 @@ static bool directPipelinePasses()
     return enabled;
 }
 
+static bool directTraceCompute()
+{
+    static const bool enabled = [] {
+        const char* value = std::getenv("PIANO_DIRECT_TRACE_COMPUTE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+static bool directCoalesceCommands()
+{
+    static const bool enabled = [] {
+        const char* value = std::getenv("PIANO_DIRECT_COALESCE_COMMANDS");
+        return value && std::strcmp(value, "1") == 0 && directMergePasses();
+    }();
+    return enabled;
+}
+
 static unsigned directComputeDepth()
 {
     static const unsigned depth = [] {
@@ -330,17 +348,13 @@ struct DirectComputeWindow {
         dispatches = blits = pending = 0;
     }
 
-    void issue(const native::Engine::Batch& batch)
+    void issue(const native::Engine::Batch& batch, unsigned commands = 1)
     {
         const auto work = std::span(batch.dispatches);
         const auto copies = std::span(batch.blits);
-        static const bool trace = [] {
-            const char* value = std::getenv("PIANO_DIRECT_TRACE_COMPUTE");
-            return value && std::strcmp(value, "1") == 0;
-        }();
-        if (trace)
-            std::fprintf(stderr, "direct-batch dispatches=%zu blits=%zu pending=%u cap=%zu depth=%u\n",
-                         work.size(), copies.size(), pending, directMaxDispatches(), directComputeDepth());
+        if (directTraceCompute())
+            std::fprintf(stderr, "direct-batch dispatches=%zu blits=%zu pending=%u cap=%zu depth=%u commands=%u\n",
+                         work.size(), copies.size(), pending, directMaxDispatches(), directComputeDepth(), commands);
         size_t first = 0, firstBlit = 0;
         do {
             if (pending == directComputeDepth()) {
@@ -596,29 +610,88 @@ struct DirectComputeWindow {
     }
     dispatch_group_leave(_scheduled);
 }
+// Only preclaimed single-IB commands can share a submission. Keep their
+// original batches intact through completion, including validation failures.
+- (unsigned)issueTogether:(NAMDirectCommandBuffer* const __strong*)commands available:(unsigned)available
+                   window:(DirectComputeWindow&)window
+{
+    size_t total = 0;
+    unsigned count = 0;
+    for (; count < available; ++count) {
+        const auto size = commands[count]->_compute.dispatches.size();
+        if (size > directMaxDispatches() - total || commands[count].error)
+            break;
+        total += size;
+    }
+    if (count < 2)
+        return 0;
+    native::Engine::Batch combined;
+    combined.dispatches.reserve(total);
+    for (unsigned i = 0; i < count; ++i) {
+        const auto& work = commands[i]->_compute.dispatches;
+        const size_t start = combined.dispatches.size();
+        combined.dispatches.insert(combined.dispatches.end(), work.begin(), work.end());
+        // Replace the end timestamp + next IB preamble with the full
+        // in-IB dependency. Never pipeline across command buffers.
+        if (i)
+            combined.dispatches[start].barrier_before = true;
+    }
+    try {
+        window.issue(combined, count);
+    } catch (const std::logic_error&) {
+        // The combined batch fits one chunk. On pre-submit validation
+        // failure, run separately to attribute the error to its owner.
+        // Never retry ambiguous submissions or a failed wait.
+        if (window.engine.has_unretired_work())
+            throw;
+        return 0;
+    }
+    return count;
+}
 - (void)runSingleCompute
 {
     DirectComputeWindow window;
     NAMDirectCommandBuffer* commands[native::queue_depth] = {self};
     unsigned count = 1;
     try {
-        window.issue(_compute);
-        while (count < directComputeDepth()) {
-            auto* next = [_queue takeComputeFollower];
-            if (!next)
+        // The client can commit more commands during PM4 preparation.
+        // Check again after each submit without waiting for new arrivals.
+        bool coalesce = directCoalesceCommands();
+        unsigned issued = 0;
+        while (issued < directComputeDepth()) {
+            while (count < directComputeDepth() && (coalesce || count == issued)) {
+                auto* next = [_queue takeComputeFollower];
+                if (!next)
+                    break;
+                commands[count++] = next;
+                [next markScheduled];
+            }
+            if (issued == count)
                 break;
-            commands[count++] = next;
-            [next markScheduled];
-            if (!next.error)
-                window.issue(next->_compute);
+            if (coalesce && count - issued > 1) {
+                const auto joined = [self issueTogether:commands + issued available:count - issued window:window];
+                if (joined) {
+                    issued += joined;
+                    continue;
+                }
+                coalesce = false;
+            }
+            auto* command = commands[issued++];
+            try {
+                if (!command.error)
+                    window.issue(command->_compute);
+            } catch (const std::exception& error) {
+                // A rejected submit drains the accepted prefix. A lost
+                // connection cannot establish any outstanding completion.
+                if (window.engine.has_unretired_work())
+                    throw;
+                [command fail:@(error.what())];
+            }
         }
         window.drain();
     } catch (const std::exception& error) {
         window.checkLoss();
-        // A rejected submit drains its accepted prefix. On connection
-        // loss no outstanding command can establish completion.
-        const unsigned firstFailed = gDirectDeviceState->lost ? 0 : count - 1;
-        for (unsigned i = firstFailed; i < count; ++i)
+        for (unsigned i = 0; i < count; ++i)
             [commands[i] fail:@(error.what())];
     }
     for (unsigned i = 0; i < count; ++i)
@@ -711,6 +784,10 @@ struct DirectComputeWindow {
             !_presents.count && !_residency && _scenes.empty() && _blits.empty() &&
             _compute.blits.empty() && !_compute.dispatches.empty() &&
             directChunkEnd(_compute.dispatches, 0) == _compute.dispatches.size();
+        if (directTraceCompute())
+            std::fprintf(stderr, "direct-command dispatches=%zu blits=%zu tasks=%zu single_ib=%u\n",
+                         _compute.dispatches.size(), _compute.blits.size() + _blits.size(),
+                         size_t(_tasks.count), unsigned(_singleCompute));
         if (_singleCompute) {
             _didBatch = _compute.dispatches.size() > 1;
         } else {
