@@ -48,14 +48,16 @@ PREDECESSOR_STAGE_SUMS = {
 # Step 3.6.26 follows the installed Step 3.6.25 through --step25: both units run its Path B ESPs.
 INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25}
 # From Step 3.6.26 on the forward ESP also carries its own boot menu and ADT: the governed boot defaults (the static-if
-# validation_disables=0x800 on the two macOS lines, piano-oryon-prime-pull=1 and piano-vm-mthp64k=<mode> in the ADT
-# tail) and the unit's provisioned Path B NVRAM binding, re-staged from the ledger as the installed ADT carries it.
+# validation_disables=0x800 on the two macOS lines; piano-oryon-prime-pull=1, piano-cpufreq-schedutil=1 and
+# piano-vm-mthp64k=<mode> in the ADT tail) and the unit's provisioned Path B NVRAM binding, re-staged from the ledger as
+# the installed ADT carries it. The mTHP default is mode 1: on pad2 silicon it scored 7,000 Geekbench multi-core
+# against 6,927 for mode 3.
 FORWARD_BOOT_STEP = 26
 FORWARD_ENTRIES = ('macos-27.3', 'macos-27.3-diag')
 VALIDATION_DISABLES = 'validation_disables=0x800'
 DISPLAY_ARG = 'piano-dpu-dyn-refresh=1'
 MTHP_MODES = (0, 1, 3)
-MTHP_DEFAULT = 3
+MTHP_DEFAULT = 1
 
 
 def sha(data):
@@ -262,16 +264,17 @@ def forward_menu(data):
 
 
 def forward_adt(adt, line, mthp_mode):
-    """ADT bytes whose /chosen/piano-boot-args-<set of LINE> sets piano-oryon-prime-pull=1 and, for a non-zero
-    MTHP_MODE, piano-vm-mthp64k=MTHP_MODE (mode 0 drops the key: the kernel's default is off). A key already in the
-    set is replaced where it stands, never repeated."""
+    """ADT bytes whose /chosen/piano-boot-args-<set of LINE> sets piano-oryon-prime-pull=1,
+    piano-cpufreq-schedutil=1 and, for a non-zero MTHP_MODE, piano-vm-mthp64k=MTHP_MODE (mode 0 drops the key: the
+    kernel's default is off). A key already in the set is replaced where it stands, never repeated."""
     set_name = boot_args.selector(line.split())
     if set_name in (None, '0'):
         raise SystemExit('the macOS line selects no piano-boot-args set')
     current = boot_args.sets(adt).get(boot_args.prop_name(set_name))
     if not current:
         raise SystemExit(f'the ADT has no /chosen/{boot_args.prop_name(set_name)}')
-    wanted = {'piano-oryon-prime-pull': '1', 'piano-vm-mthp64k': str(mthp_mode) if mthp_mode else None}
+    wanted = {'piano-oryon-prime-pull': '1', 'piano-cpufreq-schedutil': '1',
+              'piano-vm-mthp64k': str(mthp_mode) if mthp_mode else None}
     words, placed = [], set()
     for word in current.split():
         name = boot_args.name_of(word)
@@ -463,7 +466,7 @@ def main():
                 assert carried in (None, handoff), f'{pad}: the staged Path B handoff is not the installed one'
             pad_replacements.update({ROOT + '.adt': new_adt, MENU: new_menu})
             print(f'PASS {pad}: forward menu ({VALIDATION_DISABLES}), ADT piano-oryon-prime-pull=1 '
-                  f'piano-vm-mthp64k={args.mthp_mode}, Path B handoff {len(handoff)} bytes '
+                  f'piano-cpufreq-schedutil=1 piano-vm-mthp64k={args.mthp_mode}, Path B handoff {len(handoff)} bytes '
                   f'(binding {nvram_meta["binding_sha256"][:16]})', flush=True)
         layout, extents, unchanged = replace(Fat32Image, old_esp, image, old_meta['files'], pad_replacements)
         added = {}

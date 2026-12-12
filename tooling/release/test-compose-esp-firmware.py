@@ -246,9 +246,11 @@ class Step26Options(unittest.TestCase):
         self.assertEqual(COMPOSE['INSTALLED_PREDECESSOR'][26], 25)
         self.assertEqual(COMPOSE['PREDECESSOR_STAGE_SUMS']['25'],
                          'b957c7956518affef6cf9649a050aeac4ed377d5ad514f8dbe3c23774fe14c2f')
+        # Mode 1 is the default: on pad2 silicon it scored 7,000 Geekbench multi-core against 6,927 for mode 3.
         self.assertEqual((COMPOSE['FORWARD_BOOT_STEP'], COMPOSE['MTHP_DEFAULT'], COMPOSE['MTHP_MODES']),
-                         (26, 3, (0, 1, 3)))
+                         (26, 1, (0, 1, 3)))
         compose = COMPOSER.read_text()
+        self.assertIn('args.mthp_mode = MTHP_DEFAULT', compose)
         self.assertIn('25: 25, 26: 26}.get(args.step, 17)', compose)
         self.assertIn('replaced=sorted(pad_replacements)', compose)
         self.assertIn("qualify-nvram-pathb.sh', '--check'", compose)
@@ -357,7 +359,8 @@ def adt(tail=b'piano-rtc=1 piano-vm-mthp64k=1 piano-pon-history=1\0', handoff=No
 
 
 class ForwardAdt(unittest.TestCase):
-    """forward_adt: piano-oryon-prime-pull=1 and piano-vm-mthp64k=<mode> in the line's ADT tail, never repeated."""
+    """forward_adt: piano-oryon-prime-pull=1, piano-cpufreq-schedutil=1 and piano-vm-mthp64k=<mode> in the line's ADT
+    tail, never repeated."""
 
     def tail(self, data):
         return BOOT_ARGS.sets(data)['piano-boot-args-macos'].split()
@@ -365,9 +368,11 @@ class ForwardAdt(unittest.TestCase):
     def test_modes(self):
         line = f'validation_disables=0x800 {LINE}'
         for mode, expected in (
-            (3, ['piano-rtc=1', 'piano-vm-mthp64k=3', 'piano-pon-history=1', 'piano-oryon-prime-pull=1']),
-            (1, ['piano-rtc=1', 'piano-vm-mthp64k=1', 'piano-pon-history=1', 'piano-oryon-prime-pull=1']),
-            (0, ['piano-rtc=1', 'piano-pon-history=1', 'piano-oryon-prime-pull=1']),
+            (3, ['piano-rtc=1', 'piano-vm-mthp64k=3', 'piano-pon-history=1', 'piano-oryon-prime-pull=1',
+                 'piano-cpufreq-schedutil=1']),
+            (1, ['piano-rtc=1', 'piano-vm-mthp64k=1', 'piano-pon-history=1', 'piano-oryon-prime-pull=1',
+                 'piano-cpufreq-schedutil=1']),
+            (0, ['piano-rtc=1', 'piano-pon-history=1', 'piano-oryon-prime-pull=1', 'piano-cpufreq-schedutil=1']),
         ):
             with self.subTest(mode=mode):
                 new = COMPOSE['forward_adt'](adt(), line, mode)
@@ -380,7 +385,12 @@ class ForwardAdt(unittest.TestCase):
 
     def test_duplicates_collapse_and_absent_keys_are_added(self):
         new = COMPOSE['forward_adt'](adt(b'piano-oryon-prime-pull=0 a830-x=1 piano-oryon-prime-pull=0\0'), LINE, 3)
-        self.assertEqual(self.tail(new), ['piano-oryon-prime-pull=1', 'a830-x=1', 'piano-vm-mthp64k=3'])
+        self.assertEqual(self.tail(new), ['piano-oryon-prime-pull=1', 'a830-x=1', 'piano-cpufreq-schedutil=1',
+                                          'piano-vm-mthp64k=3'])
+        # A set that turns schedutil off gets it on where the key stood, once.
+        new = COMPOSE['forward_adt'](adt(b'piano-cpufreq-schedutil=0 a830-x=1 piano-cpufreq-schedutil\0'), LINE, 1)
+        self.assertEqual(self.tail(new), ['piano-cpufreq-schedutil=1', 'a830-x=1', 'piano-oryon-prime-pull=1',
+                                          'piano-vm-mthp64k=1'])
 
     def test_refusals(self):
         with self.assertRaisesRegex(SystemExit, 'selects no piano-boot-args set'):
@@ -483,14 +493,15 @@ class RealPathB(unittest.TestCase):
                                                                   old_meta['store'], line, kc)
                 self.assertEqual(staged, installed_adt)
                 self.assertEqual(handoff, COMPOSE['installed_handoff'](installed_adt))
-                forward = COMPOSE['forward_adt'](old_adt, line, 3)
+                forward = COMPOSE['forward_adt'](old_adt, line, COMPOSE['MTHP_DEFAULT'])
                 staged, record, handoff = COMPOSE['stage_path_b'](forward, binding, old_meta['seed'],
                                                                   old_meta['store'], line, kc)
                 self.assertEqual(handoff, COMPOSE['installed_handoff'](installed_adt))
                 self.assertEqual(len(handoff), 120)
                 tail = BOOT_ARGS.sets(staged)['piano-boot-args-macos'].split()
-                self.assertEqual([w for w in tail if w.startswith(('piano-oryon-prime-pull', 'piano-vm-mthp64k'))],
-                                 ['piano-oryon-prime-pull=1', 'piano-vm-mthp64k=3'])
+                keys = ('piano-oryon-prime-pull', 'piano-cpufreq-schedutil', 'piano-vm-mthp64k')
+                self.assertEqual([w for w in tail if w.startswith(keys)],
+                                 ['piano-oryon-prime-pull=1', 'piano-cpufreq-schedutil=1', 'piano-vm-mthp64k=1'])
                 merged, status = BOOT_ARGS.merged(line, staged)
                 self.assertEqual(status, 'appended')
                 self.assertLessEqual(len(merged), BOOT_ARGS.MERGED_MAX)
