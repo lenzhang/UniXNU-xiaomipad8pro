@@ -8,6 +8,7 @@ import lzma
 import os
 from pathlib import Path
 import plistlib
+import re
 import shlex
 import shutil
 import struct
@@ -29,6 +30,15 @@ KEY = q.KEY.encode()
 KC_PATH = 'EFI/UniXNU/Payloads/kernel.macho'
 KC = b'\0'.join((q.nvram_path_b.KC_MARKER, KEY, q.RECEIPT.encode(), q.BOOT_RECEIPT.encode(), b''))
 ARGS = 'data-persist=2 native-ufs-root=1 native-ufs-pool-only=1 piano-boot-args=macos'
+# Other spellings of the qualification key, among them the ad-hoc name that an
+# untracked driver wrote on 2026-12-12 instead of using this kit. None is the marker.
+IMPOSTORS = (b'piano-qual-token', b'piano-nvram-qualifier', b'Piano-NVRAM-Qual')
+NAMESPACED = b'40a0ddd2-77f8-4392-b4a3-1e7304206516:piano-nvram-qual'
+UNACCEPTED = IMPOSTORS + (NAMESPACED,)
+NONCE = '20261212T190053Z-0123456789abcdef0123456789abcdef'
+# Evidence events that exist only after the kit has begun a media mutation.
+MUTATIONS = ('initializing eight zero blocks', '32 KiB provisioned and verified through partition and LUN 0',
+             'applying ESP-only sector delta', 'original ESP restored and verified', 'ESP activation verified')
 
 
 def gpt_esp(path):
@@ -63,14 +73,20 @@ def adt(proxy, tail=b'', binding=None):
 
 
 def proxy(nonce=None, common=8144):
+    return chrp_proxy([KEY + b'=' + nonce.encode() + b'\0'] if nonce else [], common)
+
+
+def chrp_proxy(rows, common=8144):
+    """One CHRP bank whose common partition holds exactly the NUL-terminated `rows`."""
     bank = bytearray(8192)
     struct.pack_into('<H', bank, 2, 2)
     bank[4:9] = b'nvram'
     struct.pack_into('<H', bank, 34, (common + 16) // 16)
     bank[36:42] = b'common'
-    if nonce:
-        row = KEY + b'=' + nonce.encode() + b'\0'
-        bank[48:48 + len(row)] = row
+    at = 48
+    for row in rows:
+        bank[at:at + len(row)] = row
+        at += len(row)
     for at in (0, 32):
         bank[at] = 0x70
         total = sum(bank[at:at + 16])
@@ -102,6 +118,52 @@ def make_fat(path, files):
         run('mcopy', '-i', str(path), str(src), f'::/{target}')
 
 
+def mock_maintenance(test):
+    """A RAM-maintenance double over the fixture disk, with a writable ESP copy."""
+    class MockMaintenance:
+        def __init__(self):
+            self.outer = test
+            self.esp = test.work / 'live-esp.img'
+            shutil.copyfile(test.root / 'base.img', self.esp)
+            self.data_writes, self.esp_writes = [], []
+            self.boots = 0
+
+        def locate(self):
+            return DISK_BLOCKS, {'lun0': 'sda', 'esp': f'sda35 {ESP_START * 8} {ESP_BLOCKS * 8}',
+                                 'macos_data': f'sda36 {C.DATA_FIRST * 8} {(C.DATA_LAST - C.DATA_FIRST + 1) * 8}'}
+
+        def read(self, at, count):
+            if ESP_START <= at < ESP_START + ESP_BLOCKS:
+                return C.read_at(self.esp, at - ESP_START, count)
+            return C.read_at(self.outer.disk, at, count)
+
+        def esp_sha(self, node, first, count):
+            self.outer.assertEqual((node, first, count), ('sda35', ESP_START, ESP_BLOCKS))
+            return q.common.sha(self.esp)
+
+        def write_blocks(self, layout, node, number, start, size, rel, before, payload, _host):
+            self.outer.assertEqual(self.read(start + rel, len(before) // q.B), before)
+            if number == layout['data_number']:
+                self.outer.assertEqual((node, start, size), ('sda36', C.DATA_FIRST, C.DATA_LAST - C.DATA_FIRST + 1))
+                self.outer.assertEqual((start + rel, len(payload)), (C.NVRAM_FIRST, 8 * q.B))
+                self.data_writes.append(start + rel)
+                C.write_at(self.outer.disk, start + rel, payload)
+            else:
+                self.outer.assertEqual((node, number, start, size), ('sda35', 35, ESP_START, ESP_BLOCKS))
+                self.esp_writes.append(rel)
+                C.write_at(self.esp, rel, payload)
+
+        def boot_installed(self, _layout):
+            self.boots += 1
+
+    return MockMaintenance()
+
+
+def events_of(log):
+    """Evidence event names, or none when a run stopped before its first record."""
+    return [json.loads(line)['event'] for line in log.read_text().splitlines()] if log.exists() else []
+
+
 class GeometryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -127,12 +189,31 @@ class GeometryTests(unittest.TestCase):
         self.addCleanup(self.tmp_disk.cleanup)
         self.work = Path(self.tmp_disk.name)
         self.disk = self.work / 'lun0.img'
+        self.fresh_disk()
+
+    def fresh_disk(self):
+        """Recreate the fixture LUN 0 with an empty Path B aperture."""
         gpt_esp(self.disk)
         header = q.common.store_header_block(C.PAGES, self.rec['seed']['identity_sha256'], 7, flags=q.common.SELF_CONTAINED,
                                              bound_lba=C.STORE_FIRST)
         C.write_at(self.disk, C.STORE_FIRST, header)
         C.write_at(self.disk, C.STORE_FIRST + 1, b'\x01' + bytes(q.B - 1))
         C.write_at(self.disk, C.STORE_FIRST + 2, nxsb(C.PAGES))
+
+    def provisioned_pair(self, name):
+        """The initial slot pair that the production tool binds to this fixture disk."""
+        (self.work / name).mkdir()
+        _, region, _ = q.build_slots(self.geometry(), self.rec, self.work / name)
+        return region.read_bytes()
+
+    def offline_check(self, name):
+        """Run the dispatcher's offline CLI; return its process, evidence directory and events."""
+        out = self.work / name
+        result = subprocess.run([str(q.HERE / 'qualify-nvram-pathb.sh'), '--check', '--unit', 'pad1', '--record',
+                                 str(self.record_file), '--firmware', str(self.fd), '--lun-image', str(self.disk),
+                                 '--evidence', str(out), '--runner', '/invalid/never-run', '--maint-host', 'invalid'],
+                                capture_output=True, text=True)
+        return result, out, events_of(out / 'evidence.jsonl')
 
     def geometry(self, guid=C.TEST_UUID):
         return q.geometry(lambda at, count: C.read_at(self.disk, at, count), DISK_BLOCKS, self.rec, guid)
@@ -268,43 +349,7 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(stage('a', '1700000000'), stage('b', '1800000000'))
 
     def test_provision_and_repeat_preserve_all_other_bytes(self):
-        class MockMaintenance:
-            def __init__(self, outer):
-                self.outer = outer
-                self.esp = outer.work / 'live-esp.img'
-                shutil.copyfile(outer.root / 'base.img', self.esp)
-                self.data_writes, self.esp_writes = [], []
-                self.boots = 0
-
-            def locate(self):
-                return DISK_BLOCKS, {'lun0': 'sda', 'esp': f'sda35 {ESP_START * 8} {ESP_BLOCKS * 8}',
-                                     'macos_data': f'sda36 {C.DATA_FIRST * 8} {(C.DATA_LAST - C.DATA_FIRST + 1) * 8}'}
-
-            def read(self, at, count):
-                if ESP_START <= at < ESP_START + ESP_BLOCKS:
-                    return C.read_at(self.esp, at - ESP_START, count)
-                return C.read_at(self.outer.disk, at, count)
-
-            def esp_sha(self, node, first, count):
-                self.outer.assertEqual((node, first, count), ('sda35', ESP_START, ESP_BLOCKS))
-                return q.common.sha(self.esp)
-
-            def write_blocks(self, layout, node, number, start, size, rel, before, payload, _host):
-                self.outer.assertEqual(self.read(start + rel, len(before) // q.B), before)
-                if number == layout['data_number']:
-                    self.outer.assertEqual((node, start, size), ('sda36', C.DATA_FIRST, C.DATA_LAST - C.DATA_FIRST + 1))
-                    self.outer.assertEqual((start + rel, len(payload)), (C.NVRAM_FIRST, 8 * q.B))
-                    self.data_writes.append(start + rel)
-                    C.write_at(self.outer.disk, start + rel, payload)
-                else:
-                    self.outer.assertEqual((node, number, start, size), ('sda35', 35, ESP_START, ESP_BLOCKS))
-                    self.esp_writes.append(rel)
-                    C.write_at(self.esp, rel, payload)
-
-            def boot_installed(self, _layout):
-                self.boots += 1
-
-        maint = MockMaintenance(self)
+        maint = mock_maintenance(self)
         files = self.files
         rec = self.rec
         a = SimpleNamespace(esp=self.root / 'base.img', disk_guid=C.TEST_UUID, unit='pad1', serve_host='fixture',
@@ -382,6 +427,114 @@ class GeometryTests(unittest.TestCase):
         self.assertIn(f'h /dev/sda {C.NVRAM_FIRST} 8', commands[0])
         self.assertIn(q.digest(layout['captures'][1, 1]), commands[0])
 
+    def test_unaccepted_key_is_inert_in_preflight_and_esp_admission(self):
+        binding, region, _ = q.build_slots(self.geometry(), self.rec, self.work)
+        sealed = region.read_bytes()
+        tail = C.read_at(self.disk, C.NVRAM_FIRST, 8)
+        adt_path = KC_PATH + '.adt'
+
+        def preflight(bank):
+            return subprocess.run([self.work / 'path-b-image', 'qualify', binding, region],
+                                  input=bank, capture_output=True)
+
+        def admission(bank):
+            try:
+                return q.compatible_esp(self.files | {adt_path: adt(bank)}, self.rec, self.fd)[-1]
+            except q.Stop as exc:
+                return str(exc)
+
+        # Only the tracked key holding a valid marker is a marker.
+        refused = preflight(proxy(NONCE))
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn(b'existing qualification marker', refused.stderr)
+        self.assertIn('empty qualification marker', admission(proxy(NONCE)))
+        # Every other spelling is inert boot state. It does not block the
+        # production preflight, is admitted unchanged, and is never a marker.
+        for key in IMPOSTORS:
+            with self.subTest(key=key):
+                bank = chrp_proxy([key + b'=' + NONCE.encode() + b'\0'])
+                result = preflight(bank)
+                self.assertEqual((result.returncode, result.stderr), (0, b''))
+                self.assertEqual(admission(bank), bank)
+        # A GUID-qualified spelling is inert for the codec too. Admission still
+        # refuses it: the variable name ends with the tracked key.
+        bank = chrp_proxy([NAMESPACED + b'=' + NONCE.encode() + b'\0'])
+        self.assertEqual(preflight(bank).returncode, 0)
+        self.assertIn('empty qualification marker', admission(bank))
+        # The tracked key with a value the codec does not review is not a marker either.
+        for value in ('', 'has space', 'tab\there', 'x' * 65):
+            with self.subTest(value=value):
+                bank = chrp_proxy([KEY + b'=' + value.encode() + b'\0'])
+                self.assertEqual(preflight(bank).returncode, 0)
+                self.assertIn('empty qualification marker', admission(bank))
+        self.assertEqual(region.read_bytes(), sealed)
+        self.assertEqual(C.read_at(self.disk, C.NVRAM_FIRST, 8), tail)
+
+        # Staging carries an unaccepted variable through as boot state. Only the ADT changes.
+        leftover = chrp_proxy([IMPOSTORS[0] + b'=' + NONCE.encode() + b'\0'])
+        files = self.files | {adt_path: adt(leftover)}
+        disk, base = q.common.sha(self.disk), q.common.sha(self.root / 'base.img')
+        ev = q.Evidence(self.work / 'staged')
+        staged_binding, _, _ = q.build_slots(self.geometry(), self.rec, ev.path)
+        with contextlib.redirect_stdout(io.StringIO()):
+            path = q.stage_esp(self.root / 'base.img', files, self.rec, q.compatible_esp(files, self.rec, self.fd),
+                               staged_binding, ev.path, ev)
+        staged = q.read_esp(path.with_suffix('.img'), q.read_json(path))
+        self.assertEqual({p: v for p, v in staged.items() if p != adt_path},
+                         {p: v for p, v in files.items() if p != adt_path})
+        values = {p[0]: p[2] for p in q.BOOT_ARGS.chosen(q.BOOT_ARGS.load(staged[adt_path]))[0]}
+        self.assertEqual(values['nvram-proxy-data'], leftover)
+        self.assertEqual(values[q.nvram_path_b.PROP], staged_binding.read_bytes() + bytes(24))
+        self.assertNotIn(KEY + b'=', staged[adt_path])
+        self.assertFalse([event for event in events_of(ev.log) if event in MUTATIONS])
+        self.assertEqual((q.common.sha(self.disk), q.common.sha(self.root / 'base.img')), (disk, base))
+
+    def test_ambiguous_nonzero_tail_is_refused_without_disk_mutation(self):
+        def generation(number):
+            return q.common.store_header_block(C.PAGES, self.rec['seed']['identity_sha256'], number,
+                                               flags=q.common.SELF_CONTAINED, bound_lba=C.STORE_FIRST)
+
+        def pair(name):
+            raw = self.provisioned_pair(name)
+            C.write_at(self.disk, C.NVRAM_FIRST, raw)
+            return raw
+
+        def pair_then(edit):
+            return lambda name: (pair(name), edit())
+
+        variants = {
+            # Neither empty nor a committed pair. The kit never initializes over such bytes.
+            'garbage': (lambda name: C.write_at(self.disk, C.NVRAM_FIRST, bytes(range(256)) * 128), 'no committed slot'),
+            'one-byte': (lambda name: C.write_at(self.disk, C.NVRAM_FIRST + 7, b'\x01'), 'no committed slot'),
+            # A pair that does not name exactly one active slot for this Data store.
+            'equal-sequence': (lambda name: C.write_at(self.disk, C.NVRAM_FIRST, pair(name)[:16384] * 2), 'no committed slot'),
+            'foreign-generation': (pair_then(lambda: C.write_at(self.disk, C.STORE_FIRST, generation(8))), 'no committed slot'),
+            # Readable, but the other slot's wear record is unknown, so no transaction may be reserved.
+            'unknown-budget': (pair_then(lambda: C.write_at(self.disk, C.NVRAM_FIRST + 7, b'\xff' * q.B)), 'cannot reserve'),
+        }
+        parts = q.compatible_esp(self.files, self.rec, self.fd)
+        a = SimpleNamespace(esp=self.root / 'base.img', disk_guid=C.TEST_UUID, unit='pad1', serve_host='fixture',
+                            firmware=self.fd)
+        for name, (place, reason) in variants.items():
+            with self.subTest(tail=name):
+                self.fresh_disk()
+                place(name)
+                disk = q.common.sha(self.disk)
+                maint = mock_maintenance(self)
+                ev = q.Evidence(self.work / f'{name}-provision')
+                with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(q.Stop, reason):
+                    q.provision(a, self.rec, self.files, parts, ev, maint)
+                self.assertEqual((maint.data_writes, maint.esp_writes, maint.boots), ([], [], 0))
+                self.assertEqual(q.common.sha(maint.esp), self.rec['sha256'])
+                self.assertFalse([event for event in events_of(ev.log) if event in MUTATIONS])
+                result, out, events = self.offline_check(f'{name}-check')
+                self.assertEqual(result.stderr[:5], 'STOP:', result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertFalse((out / 'path-b-esp.img').exists())
+                self.assertFalse([event for event in events if event in MUTATIONS])
+                # The whole LUN 0 image is byte-identical after both refusals.
+                self.assertEqual(q.common.sha(self.disk), disk)
+
 
 class FakeBoot(q.Runtime):
     def __init__(self, binding, fault=None):
@@ -395,6 +548,7 @@ class FakeBoot(q.Runtime):
         self.seq = 2
         self.commands = []
         self.pending = False
+        self.impostor = None  # one extra NUL-terminated row kept in the boot proxy
 
     def run(self, command):
         self.commands.append(command)
@@ -407,7 +561,8 @@ class FakeBoot(q.Runtime):
             raw = self.binding if self.fault != 'foreign' else bytes(96)
             chosen = {q.nvram_path_b.PROP: raw + struct.pack('<QQII', self.early_seq, 0, 17, 0)}
             if self.fault != 'without_proxy':
-                chosen['nvram-proxy-data'] = proxy(self.early)
+                rows = [KEY + b'=' + self.early.encode() + b'\0'] if self.early else []
+                chosen['nvram-proxy-data'] = chrp_proxy(rows + ([self.impostor] if self.impostor else []))
             return self.out(plistlib.dumps([chosen]))
         if command == q.OPTIONS:
             return self.out('+-o options  <class IODTNVRAM, id 0x42>')
@@ -461,8 +616,10 @@ class RuntimeTests(unittest.TestCase):
         self.a = SimpleNamespace(boot_timeout=0.005, commit_timeout=0.005, poll=0.001)
         self.ev = q.Evidence(self.work / 'evidence')
 
-    def run_fake(self, fault=None):
+    def run_fake(self, fault=None, prepare=None):
         self.fake = FakeBoot(self.binding, fault)
+        if prepare:
+            prepare(self.fake)
         with contextlib.redirect_stdout(io.StringIO()):
             q.qualify(self.a, self.ev, self.fake, self.binding)
 
@@ -521,6 +678,59 @@ class RuntimeTests(unittest.TestCase):
             self.run_fake('foreign')
         self.assertFalse(any(f'{q.KEY}=' in command for command in self.fake.commands))
 
+    def test_existing_or_ambiguous_marker_refuses_before_any_mutation(self):
+        cases = (('leftover-in-boot-proxy', {'early': 'leftover-nonce'}, 'already exists'),
+                 ('leftover-at-runtime', {'memory': 'leftover-nonce'}, 'already exists'),
+                 ('two-markers-in-boot-proxy', {'impostor': KEY + b'=one\0' + KEY + b'=two\0'},
+                  'duplicate qualification marker'))
+        for name, state, reason in cases:
+            with self.subTest(marker=name):
+                self.ev = q.Evidence(self.work / name)
+                self.ev.mutation = self.work / name / 'in-progress'
+
+                def prepare(fake, state=state):
+                    for attribute, value in state.items():
+                        setattr(fake, attribute, value)
+
+                with self.assertRaisesRegex(q.Stop, reason):
+                    self.run_fake(prepare=prepare)
+                self.assertNotIn('ready to write nonce', events_of(self.ev.log))
+                self.assertFalse(self.ev.mutation.exists())
+                touched = [command for command in self.fake.commands
+                           if f'{q.KEY}=' in command or f'-d {q.KEY}' in command or 'shutdown -r' in command]
+                self.assertEqual(touched, [])
+
+    def test_unaccepted_key_is_invisible_to_every_runtime_read(self):
+        self.assertEqual(q.proxy_nonce(proxy(NONCE)), NONCE)
+        for key in UNACCEPTED:
+            with self.subTest(proxy=key):
+                self.assertIsNone(q.proxy_nonce(chrp_proxy([key + b'=\tleftover\0', key + b'=again\0'])))
+        runtime = q.Runtime.__new__(q.Runtime)
+        for key in UNACCEPTED:
+            with self.subTest(read=key):
+                runtime.run = lambda command, key=key: FakeBoot.out(key + b'\t' + NONCE.encode() + b'\n')
+                with self.assertRaisesRegex(q.Stop, 'unexpected output from nvram key read'):
+                    runtime.marker()
+        # "Not found" for another variable is not evidence that the marker is
+        # absent. The kit matches the key as a substring of the reply, so a
+        # longer name that contains it is outside this check.
+        for key in (name for name in UNACCEPTED if KEY not in name):
+            with self.subTest(missing=key):
+                runtime.run = lambda command, key=key: FakeBoot.out(
+                    b'', 1, b"nvram: Error getting variable - '" + key + b"': (iokit/common) data was not found")
+                with self.assertRaisesRegex(q.Stop, f'nvram {q.KEY} read failed'):
+                    runtime.marker()
+        # A reply with a second line is not a value either.
+        runtime.run = lambda command: FakeBoot.out(KEY + b'\t' + NONCE.encode() + b'\nextra\n')
+        with self.assertRaisesRegex(q.Stop, 'unexpected output from nvram key read'):
+            runtime.marker()
+        # A leftover under another name neither stops qualification nor is named by it.
+        self.run_fake(prepare=lambda fake: setattr(fake, 'impostor', IMPOSTORS[0] + b'=ad-hoc-leftover\0'))
+        self.assertTrue(events_of(self.ev.log)[-1].startswith('PASS'))
+        named = {found for command in self.fake.commands
+                 for found in re.findall(r'(?i)piano-[a-z-]*qual[a-z-]*', command)}
+        self.assertEqual(named, {q.KEY})
+
     def test_mkdir_lock_exclusion_release_and_failure_retention(self):
         with q.unit_lock('pad2', self.work) as owner:
             self.assertTrue(owner.is_file())
@@ -533,6 +743,45 @@ class RuntimeTests(unittest.TestCase):
             owner.with_name('in-progress').write_text('fixture')
             raise q.Stop('simulated interruption after a write')
         self.assertTrue(owner.parent.is_dir())
+
+
+class MarkerTests(unittest.TestCase):
+    """Every tracked definition names the same qualification key and receipts."""
+    DEFINITIONS = ('package/include/PianoNvram.h', 'tooling/persist/qualify_nvram_pathb.py', 'docs/nvram-path-b.md',
+                   'tooling/kc/step36p4-fileset-features.json', 'tooling/firmware/build-fd.sh')
+    SPELLINGS = r'piano-[A-Za-z0-9-]*qual[A-Za-z0-9-]*'
+
+    def git(self, *args):
+        return subprocess.run(['git', '-C', str(q.ROOT), *args], check=True, text=True, capture_output=True,
+                              timeout=60).stdout
+
+    def tracked_spellings(self):
+        # This file names the rejected spellings, so it is not part of the census.
+        return set(re.findall(self.SPELLINGS, self.git('grep', '-I', '-h', '-E', self.SPELLINGS, '--', '.',
+                                                       ':(exclude)tooling/persist/test-qualify-nvram-pathb.py')))
+
+    def test_tracked_files_share_one_key_spelling(self):
+        header = (q.ROOT / 'package/include/PianoNvram.h').read_text()
+        self.assertEqual(q.KEY, 'piano-nvram-qual')
+        self.assertEqual(re.findall(r'#define PN_QUAL_KEY "([^"]+)"', header), [q.KEY])
+        self.assertEqual(re.findall(r'#define PN_QUAL_PROPERTY "([^"]+)"', header), [q.RECEIPT])
+        for name in self.DEFINITIONS:
+            with self.subTest(path=name):
+                self.assertIn(q.KEY, (q.ROOT / name).read_text())
+        # The display qualification string is unrelated. No other spelling is tracked.
+        found = self.tracked_spellings()
+        self.assertIn(q.KEY, found)
+        self.assertLessEqual(found, {q.KEY, 'piano-gpu-qualification-display'})
+
+    def test_kc_and_controller_gates_name_the_key_and_both_receipts(self):
+        features = json.loads((q.ROOT / 'tooling/kc/step36p4-fileset-features.json').read_text())
+        gates = [feature['strings'] for feature in features.values() if 'strings' in feature]
+        self.assertIn([q.nvram_path_b.PROP, q.KEY, q.BOOT_RECEIPT, q.RECEIPT], gates)
+        controller = (q.ROOT / 'package/NativeUfs/NvramController.h').read_text()
+        # The controller publishes through the shared macros, never a second literal.
+        self.assertIn(f'"{q.BOOT_RECEIPT}"', controller)
+        self.assertIn('setProperty (PN_QUAL_PROPERTY', controller)
+        self.assertNotIn(f'"{q.RECEIPT}"', controller)
 
 
 if __name__ == '__main__':
