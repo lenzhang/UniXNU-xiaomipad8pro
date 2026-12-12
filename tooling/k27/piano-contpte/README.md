@@ -53,30 +53,41 @@ staged scale, decrementer and conversion routines with simulated register
 writes and the fixed CoreAudio and Swift arithmetic described in
 [the boot argument notes](../../../docs/k27-userland-args.md#mach-time-on-piano).
 
-## K-0158 production path
+## K-0160 production path
 
-Run `python3 tooling/k27/test-piano-mthp64k.py "$XNU"` on a staged
-Native4K tree including 0158. The earlier experiments above still test
-individual writers in isolation. This test extracts the actual opt-in
-control, queue selection, VM transaction, descriptor construction,
-publication, reverse lookup and split code. It supplies synthetic queue
-and PVH operations, a lock-order checker and barrier callbacks. It checks
-the placement of calls in the surrounding XNU functions separately.
-The executable and source mutations must both fail their checks.
+Run `python3 tooling/k27/test-piano-mthp64k.py "$XNU"` on a staged Native4K
+tree including patches through 0160. The earlier experiments above still test
+individual writers in isolation. This test extracts the actual opt-in control,
+regular free queue entry, steal, removal and grab functions, VM transaction,
+descriptor construction, publication, reverse lookup, range removal, split and
+TLBI operand code. It models the underlying colour lists and PV operations,
+lock ordering and barrier callbacks. It checks the placement of calls in the
+surrounding XNU functions separately. The executable and source mutations must
+both fail their checks.
 
-The default for `piano-vm-mthp64k` and `vm.piano_mthp64k` is 0.
-Mode 1 batches sixteen anonymous pages. Mode 3 also hints the translations.
-Mode changes affect new attempts. Old groups retain their split obligations
-until first mutation. Read `vm.piano_mthp64k_stats` as cumulative event
-counts. Each batch represents one zero-fill decision and sixteen resident
-pages. The VM zero-fill statistics count actual pages zeroed, including
-allocations rolled back before publication. A missing L3 table takes the
-ordinary single-page path, which can expand the table. The host tests
-do not establish the performance, interrupt latency or hardware TLB
-behavior of either mode.
+The default for `piano-vm-mthp64k` and `vm.piano_mthp64k` is 0. Mode 1 batches
+sixteen anonymous pages. Mode 3 also hints the translations. Mode changes
+affect new attempts. Full aligned removal of a hinted group increments
+`unmap_fast` once. A partial removal or a protection change splits the group
+first, even after switching to mode 0. Read `vm.piano_mthp64k_stats` as
+cumulative event counts. Each batch represents one zero-fill decision and
+sixteen resident pages. The VM zero-fill statistics count actual pages zeroed,
+including allocations rolled back before publication. Preflight can expand a
+missing L3 table without waiting. A failed expansion falls back to a single
+page. The host tests do not establish the performance, interrupt latency or
+hardware TLB behavior of either mode.
 
-The same command builds a pthread race fixture. Eight workers contend
-for sibling PVHs in 512 groups. Alternating rounds give a forward writer
-the owner lock first. Each group must split once and preserve all unrelated
-leaves. Forced yields inside the break amplify contention. The reported
-retry count is specific to these host mutexes and the artificial delays.
+The free queue tracks occupancy even in mode 0. A bitmap preserves complete
+blocks when the 32,768-entry FIFO wraps. The bulk test fills 65,540 blocks,
+steals pages, and checks recovery past an ineligible block. The separate
+supply test controls the number of steals so its hit ratio describes only the
+injected workload. Compare deltas of `batch`, `miss`, `busy`, `pressure` and
+`rollback` over matching intervals when evaluating a device trace.
+
+The same command builds a pthread race fixture. Each transition under the free
+lock checks counts and full bits against a membership model. Eight workers
+contend for sibling PVHs in 512 groups. Alternating rounds give a forward
+writer the owner lock first. Each group must split once and preserve all
+unrelated leaves. Forced yields inside the break amplify contention. The
+reported retry count is specific to these host mutexes and the artificial
+delays.

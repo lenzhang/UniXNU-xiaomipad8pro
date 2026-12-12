@@ -63,6 +63,11 @@ class KernelTests(unittest.TestCase):
                             batch = 'k27/0158-k27-piano-mthp64k-zerofill-hint.patch'
                             self.assertEqual(paths[desktop + 2], batch)
                             self.assertNotIn(batch, plan['held'])
+                            recycle = 'k27/0159-k27-piano-mthp64k-recycle-preflight.patch'
+                            occupancy = 'k27/0160-k27-piano-mthp64k-occupancy-rangetlbi-timebase.patch'
+                            self.assertEqual(paths[desktop + 3:desktop + 5], [recycle, occupancy])
+                            self.assertNotIn(recycle, plan['held'])
+                            self.assertNotIn(occupancy, plan['held'])
                             relink = paths.index('k273/0001-darwin26-syscalls.patch')
                             self.assertTrue(paths[relink - 1].startswith('k27/0066-'))
                             self.assertEqual(paths[relink + 1], 'k273/0002-k273-pipe2-retval-abi.patch')

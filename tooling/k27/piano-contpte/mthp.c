@@ -70,7 +70,7 @@ static uint8_t occupancy[BLOCKS];
 static uint64_t full_words[(BLOCKS+63)/64];
 static struct page pool[16*BLOCKS];
 static struct map map;
-static pt_entry_t table[16] __attribute__((aligned(4096)));
+static pt_entry_t table[17] __attribute__((aligned(4096)));
 static pp_attr_t pp_attr_table[32];
 static pv_entry_t *heads[32];
 static unsigned vm_pages_first_pnum = 16, vm_pages_count = 16;
@@ -283,7 +283,8 @@ typedef int16_t SInt16;
 #define PMAP_OPTIONS_REMOVE 1
 #define ARM_PTE_IS_COMPRESSED(v,p) ((v)&ARM_PTE_COMPRESSED)
 #define assertf(c,...) assert(c)
-#define pmap_pending_preemption() false
+static bool pending_preemption;
+#define pmap_pending_preemption() pending_preemption
 static const vm_map_address_t physmap_base=1,physmap_end=2,arm_vm_outside_va=3,arm_vm_outside_va_end=4;
 #define write_pte_fast(p,v) (*(p)=(v))
 #define pte_is_wired(v) ((v)&ARM_PTE_WIRED)
@@ -317,8 +318,14 @@ static void barrier(void) {
 
 static void pmap_remove_pv(pmap_t p,pt_entry_t *pte,unsigned i,bool async,bool *internal,bool *alt) {
     assert(exclusive && i>=16 && i<32 && (locks&(1u<<(i-16))) && !*pte);
-    assert(heads[i]==(pv_entry_t *)pte && async);
-    heads[i]=NULL;
+    assert(async==(locks!=65535));
+    if (heads[i]==&alias) {
+        assert(alias.p[0]==pte && alias.p[1]);
+        heads[i]=(pv_entry_t *)alias.p[1]; // PV list collapsed to a single mapping
+    } else {
+        assert(heads[i]==(pv_entry_t *)pte);
+        heads[i]=NULL;
+    }
     *internal=pp_attr_table[i]&PP_ATTR_INTERNAL;
     *alt=pp_attr_table[i]&PP_ATTR_ALTACCT;
 }
@@ -702,6 +709,39 @@ static void remove_range(unsigned first,unsigned limit) {
     }
 }
 
+// Model different PV accounting classes and one surviving alias. Ask
+// for preemption at the next opportunity in a range spanning 17 leaves.
+static void account_group(void) {
+    transaction(0,3,3);
+    unsigned splits=EVENTS(split), fast=EVENTS(unmap_fast);
+    pp_attr_table[16]|=PP_ATTR_ALTACCT;
+    pp_attr_table[17]|=PP_ATTR_REUSABLE;
+    pp_attr_table[18]&=~PP_ATTR_INTERNAL;
+    alias=(pv_entry_t){.p={table+3,table+16}};
+    heads[19]=&alias;
+    table[16]=table[3]&~ARM_PTE_HINT;
+    ledger[task_ledgers.internal]=14*4096;
+    ledger[task_ledgers.phys_footprint]=13*4096;
+    ledger[task_ledgers.alternate_accounting]=4096;
+    ledger[task_ledgers.external]=4096;
+    ledger[task_ledgers.reusable]=4096;
+    exclusive=pending_preemption=true;
+    bool strong=false;
+    vm_map_address_t end=0x31000;
+    assert(!pmap_remove_range_options(&map,0x20000,table,table+17,&end,&strong,PMAP_OPTIONS_REMOVE));
+    assert(end==0x30000 && !map.refcnt && !locks && tlbi==1 && barriers==3);
+    assert(EVENTS(split)==splits && EVENTS(unmap_fast)==fast+1);
+    for (unsigned i=0;i<9;i++) assert(!ledger[i]);
+    for (unsigned i=0;i<16;i++) {
+        assert(!table[i] && !(pp_attr_table[16+i]&PP_ATTR_ALTACCT));
+        assert(!!(pp_attr_table[16+i]&PP_ATTR_INTERNAL)==(i==3));
+        assert(heads[16+i]==(i==3?(pv_entry_t *)(table+16):NULL));
+    }
+    assert(table[16] && (pp_attr_table[17]&PP_ATTR_REUSABLE));
+    pending_preemption=false;
+    pmap_unlock(&map,1);
+}
+
 static void range_operand(void) {
     isar0=0;
     assert(!piano_has_range_tlbi());
@@ -734,8 +774,9 @@ int main(void) {
     for (unsigned first=0;first<16;first++) {
         for (unsigned limit=first+1;limit<=16;limit++) remove_range(first,limit);
     }
+    account_group();
     char stats[32+40*MTHP_COUNT];
     assert(piano_mthp_format(stats,sizeof(stats))<sizeof(stats));
-    assert(strstr(stats,"split=264 ") && strstr(stats,"hinted=313 ") && strstr(stats,"unmap_fast=1"));
-    printf("%u cases, 264 splits, 313 hinted transactions, 1 direct unmap\n",cases);
+    assert(strstr(stats,"split=264 ") && strstr(stats,"hinted=314 ") && strstr(stats,"unmap_fast=2"));
+    printf("%u cases, 264 splits, 314 hinted transactions, 2 direct unmaps\n",cases);
 }

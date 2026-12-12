@@ -12,7 +12,7 @@ SPDX-License-Identifier: APSL-2.0
 
 ---
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
-index cf50138..5ca66b3 100644
+index cf50138..700ebb6 100644
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
 @@ -1193,7 +1193,7 @@ PMAP_SUPPORT_PROTOTYPES(
@@ -89,17 +89,17 @@ index cf50138..5ca66b3 100644
  	for (unsigned i = 0; i < 16; i++) {
  		os_atomic_store(group + i, saved[i], relaxed);
  	}
-@@ -4473,6 +4485,53 @@ pmap_set_ptov_ap(unsigned int pai __unused, unsigned int ap __unused, boolean_t
+@@ -4473,6 +4485,55 @@ pmap_set_ptov_ap(unsigned int pai __unused, unsigned int ap __unused, boolean_t
  #endif /* defined(PVH_FLAG_EXEC) */
 
 
 +/* Both removal paths use the same PV and pp_attr accounting. */
 +static inline void
-+pmap_remove_leaf_pv(pmap_t pmap, pt_entry_t *cpte, unsigned pai,
++pmap_remove_leaf_pv(pmap_t pmap, pt_entry_t *cpte, unsigned pai, bool flush_tlb_async,
 +    int *num_internal, int *num_alt_internal, int *num_reusable, int *num_external)
 +{
 +	bool is_internal, is_altacct;
-+	pmap_remove_pv(pmap, cpte, pai, true, &is_internal, &is_altacct);
++	pmap_remove_pv(pmap, cpte, pai, flush_tlb_async, &is_internal, &is_altacct);
 +
 +	if (is_altacct) {
 +		assert(is_internal);
@@ -130,8 +130,10 @@ index cf50138..5ca66b3 100644
 +    int *num_internal, int *num_alt_internal, int *num_reusable, int *num_external)
 +{
 +	pmap_paddr_t pa = piano_break_run(pmap, va, group, NULL);
++	/* Our group TLBI has already completed. Any separate aperture
++	 * update made by the PV layer must finish its own invalidation. */
 +	for (unsigned i = 0; i < 16; i++) {
-+		pmap_remove_leaf_pv(pmap, group + i, pa_index(pa + i * 4096),
++		pmap_remove_leaf_pv(pmap, group + i, pa_index(pa + i * 4096), false,
 +		    num_internal, num_alt_internal, num_reusable, num_external);
 +	}
 +	piano_unlock_run(pa);
@@ -143,7 +145,7 @@ index cf50138..5ca66b3 100644
  MARK_AS_PMAP_TEXT int
  pmap_remove_range_options(
  	pmap_t pmap,
-@@ -4547,6 +4606,15 @@ pmap_remove_range_options(
+@@ -4547,6 +4608,15 @@ pmap_remove_range_options(
  		}
 
  		if (__improbable(pmap != kernel_pmap && (*cpte & ARM_PTE_HINT))) {
@@ -159,7 +161,7 @@ index cf50138..5ca66b3 100644
  			piano_split(pmap, cpte);
  		}
  		spte = *((volatile pt_entry_t*)cpte);
-@@ -4668,29 +4736,8 @@ pmap_remove_range_options(
+@@ -4668,29 +4738,8 @@ pmap_remove_range_options(
  		 * find and remove the mapping from the chain for this
  		 * physical address.
  		 */
@@ -186,12 +188,12 @@ index cf50138..5ca66b3 100644
 -		} else {
 -			num_external++;
 -		}
-+		pmap_remove_leaf_pv(pmap, cpte, pai,
++		pmap_remove_leaf_pv(pmap, cpte, pai, true,
 +		    &num_internal, &num_alt_internal, &num_reusable, &num_external);
  		pvh_unlock(pai);
  		num_removed++;
  	}
-@@ -5090,7 +5137,8 @@ pmap_switch_internal(
+@@ -5090,7 +5139,8 @@ pmap_switch_internal(
  		 * with the incoming pmap's nested region.  However, the ARMv8 ARM is not crystal clear
  		 * on whether such a global/inactive-nonglobal overlap is acceptable, so we may need
  		 * to consider additional invalidation here in the future. */
@@ -201,7 +203,7 @@ index cf50138..5ca66b3 100644
  			flush_core_tlb_allrange_async(generate_rtlbi_param((ppnum_t)npages_prev, 0, last_nested_region_addr, page_shift_prev));
  		} else {
  			/*
-@@ -6587,9 +6635,8 @@ piano_lock_window(pmap_t pmap, vm_map_offset_t va, bool expand)
+@@ -6587,9 +6637,8 @@ piano_lock_window(pmap_t pmap, vm_map_offset_t va, bool expand)
  {
  	const pt_attr_t *attr = pmap_get_pt_attr(pmap);
  	validate_pmap_mutable(pmap);
@@ -213,7 +215,7 @@ index cf50138..5ca66b3 100644
  	piano_mthp_count(MTHP_bad_map);
  	return NULL;
  #endif
-@@ -8000,7 +8047,7 @@ phys_attribute_clear_internal(
+@@ -8000,7 +8049,7 @@ phys_attribute_clear_internal(
  	phys_attribute_clear_with_flush_range(pn, bits, options, arg, NULL);
  }
 
@@ -222,7 +224,7 @@ index cf50138..5ca66b3 100644
  MARK_AS_PMAP_TEXT static vm_map_address_t
  phys_attribute_clear_twig_internal(
  	pmap_t pmap,
-@@ -8334,7 +8381,7 @@ pmap_clear_refmod_range_options(
+@@ -8334,7 +8383,7 @@ pmap_clear_refmod_range_options(
  	unsigned int mask __unused,
  	unsigned int options __unused)
  {
@@ -231,7 +233,7 @@ index cf50138..5ca66b3 100644
  	unsigned int    bits;
  	bits = pmap_clear_refmod_mask_to_modified_bits(mask);
  	phys_attribute_clear_range(pmap, start, end, bits, options);
-@@ -8342,6 +8389,10 @@ pmap_clear_refmod_range_options(
+@@ -8342,6 +8391,10 @@ pmap_clear_refmod_range_options(
  #else /* __ARM_RANGE_TLBI__ */
  #pragma unused(pmap, start, end, mask, options)
  	/*
@@ -242,7 +244,7 @@ index cf50138..5ca66b3 100644
  	 * This operation allows the VM to bulk modify refmod bits on a virtually
  	 * contiguous range of addresses. This is large performance improvement on
  	 * platforms that support ranged tlbi instructions. But on older platforms,
-@@ -11213,7 +11264,12 @@ flush_mmu_tlb_region_asid_async(
+@@ -11213,7 +11266,12 @@ flush_mmu_tlb_region_asid_async(
 
  	asid = pmap->hw_asid;
 
@@ -255,7 +257,7 @@ index cf50138..5ca66b3 100644
  		boolean_t       flush_all = FALSE;
 
  		if ((asid == 0) || (pmap->type == PMAP_TYPE_NESTED)) {
-@@ -11227,7 +11283,7 @@ flush_mmu_tlb_region_asid_async(
+@@ -11227,7 +11285,7 @@ flush_mmu_tlb_region_asid_async(
  		return;
  	}
  #if __ARM_RANGE_TLBI__
