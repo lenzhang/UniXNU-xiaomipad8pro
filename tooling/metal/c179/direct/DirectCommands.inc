@@ -318,9 +318,49 @@ static unsigned directComputeDepth()
     return depth;
 }
 
-static size_t directChunkEnd(std::span<const native::Engine::Batch::Dispatch> work, size_t first)
+// An explicit legacy limit still controls every batch unless the caller
+// opts into a larger ceiling for a single encoder. Never infer ownership
+// from barrier_before, which can be clear across pipelined passes.
+static size_t directChunkLimit(const native::Engine::Batch& batch)
 {
-    const auto end = first + std::min(work.size() - first, directMaxDispatches());
+    const auto ordinary = directMaxDispatches();
+    if (!batch.single_encoder || !batch.blits.empty() || !directMergePasses() || directCoalesceCommands())
+        return ordinary;
+    static const size_t limit = []() -> size_t {
+        const char* value = std::getenv("PIANO_DIRECT_MAX_ENCODER_DISPATCHES");
+        if (!value)
+            return std::getenv("PIANO_DIRECT_MAX_DISPATCHES") ? directMaxDispatches() : 320;
+        unsigned parsed = 0;
+        const char* end = value + std::strlen(value);
+        const auto result = std::from_chars(value, end, parsed);
+        return result.ec == std::errc{} && result.ptr == end && parsed && parsed <= 320 ?
+            parsed : directMaxDispatches();
+    }();
+    return limit;
+}
+
+static size_t directChunkEnd(const native::Engine::Batch& batch, size_t first)
+{
+    const auto work = std::span(batch.dispatches);
+    const auto end = first + std::min(work.size() - first, directChunkLimit(batch));
+    // Each partial axis can double the physical region count. Bound the
+    // expanded window too, without shrinking an existing ordinary chunk.
+    if (end - first > directMaxDispatches()) {
+        unsigned regions = 0;
+        for (size_t i = first; i < end; ++i) {
+            const auto& d = work[i];
+            unsigned boxes = 1;
+            if (d.threads && !d.indirect && d.pipeline) {
+                const auto local = d.pipeline.threads_per_threadgroup();
+                for (unsigned a = 0; a < 3; ++a)
+                    if (local[a] && d.groups[a] > local[a] && d.groups[a] % local[a])
+                        boxes *= 2;
+            }
+            regions += boxes;
+            if (regions > 320)
+                return std::max(i, first + directMaxDispatches());
+        }
+    }
     // With merging enabled the engine consumes barrier_before in the IB.
     // It still emits clean/invalidate and waits before replacing CS state.
     if (!directMergePasses())
@@ -356,7 +396,7 @@ struct DirectComputeWindow {
         const auto copies = std::span(batch.blits);
         if (directTraceCompute())
             std::fprintf(stderr, "direct-batch dispatches=%zu blits=%zu pending=%u cap=%zu depth=%u commands=%u\n",
-                         work.size(), copies.size(), pending, directMaxDispatches(), directComputeDepth(), commands);
+                         work.size(), copies.size(), pending, directChunkLimit(batch), directComputeDepth(), commands);
         size_t first = 0, firstBlit = 0;
         do {
             if (pending == directComputeDepth()) {
@@ -371,7 +411,7 @@ struct DirectComputeWindow {
                     drain();
                 }
             }
-            const size_t end = directChunkEnd(work, first);
+            const size_t end = directChunkEnd(batch, first);
             // Blits on a split belong before the following dispatch.
             size_t endBlit = firstBlit;
             while (endBlit < copies.size() &&
@@ -533,6 +573,7 @@ struct DirectComputeWindow {
             _pendingComputeBarrier || _residency != nil || !_scenes.empty();
         _pendingComputeBarrier = barrier;
         auto& work = _compute.dispatches;
+        _compute.single_encoder = work.empty();
         work.insert(work.end(), std::make_move_iterator(batch.dispatches.begin()),
                                 std::make_move_iterator(batch.dispatches.end()));
     }
@@ -803,7 +844,7 @@ struct DirectComputeWindow {
         const bool computeOnly = directComputeDepth() > 1 && !_error && !_tasks.count &&
             !_presents.count && !_residency && _scenes.empty() && _blits.empty() &&
             _compute.blits.empty() && !_compute.dispatches.empty();
-        _singleCompute = computeOnly && directChunkEnd(_compute.dispatches, 0) == _compute.dispatches.size();
+        _singleCompute = computeOnly && directChunkEnd(_compute, 0) == _compute.dispatches.size();
         _windowCompute = _singleCompute || (computeOnly && directCoalesceCommands());
         if (directTraceCompute())
             std::fprintf(stderr, "direct-command dispatches=%zu blits=%zu tasks=%zu single_ib=%u encoders=%u\n",

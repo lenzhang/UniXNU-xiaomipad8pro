@@ -68,7 +68,12 @@ passes record into the command buffer. Its worker submits and retires
 bounded compute chunks in order. Pass merging keeps explicit barriers inside
 the IB and preserves the order of small ordinary BO blits. Set
 `PIANO_DIRECT_MERGE_PASSES=0` to split at barriers instead. The default
-limit is 16 dispatches per chunk (`PIANO_DIRECT_MAX_DISPATCHES=1..256`).
+mixed-pass limit is 16 dispatches per chunk (`PIANO_DIRECT_MAX_DISPATCHES=1..256`).
+With merging enabled and command joins disabled, a batch from one compute
+encoder without blits can use up to 320 dispatches. An explicit mixed-pass
+limit applies here too unless `PIANO_DIRECT_MAX_ENCODER_DISPATCHES=1..320`
+overrides it. The extended window counts rectangular remainder regions.
+The engine validates each dispatch and the primary IB before submission.
 The default depth is two (`PIANO_DIRECT_COMPUTE_DEPTH=1..4`). The default
 client wait per fence is 30,000 ms (`PIANO_DIRECT_FENCE_TIMEOUT_MS`).
 

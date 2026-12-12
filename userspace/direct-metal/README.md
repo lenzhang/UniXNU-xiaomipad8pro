@@ -17,10 +17,11 @@ wait with another submission. The depth default remains two.
 
 | Environment variable | Default | Meaning |
 | --- | --- | --- |
-| `PIANO_DIRECT_COALESCE_COMMANDS` | `auto` | `0` disables joins. `1` ignores the two workload limits. Unknown values disable joins. |
+| `PIANO_DIRECT_COALESCE_COMMANDS` | `0` | `auto` enables joins within the two workload limits. `1` ignores the two workload limits. Unknown values disable joins. |
 | `PIANO_DIRECT_COALESCE_MAX_THREADS` | 65536 | Issue a command at or above this many logical threads separately. Issue a group as soon as its sum reaches or crosses this number. |
 | `PIANO_DIRECT_COALESCE_MAX_DISPATCHES` | 8 | A single command with at least this many compute dispatches gets a separate IB. |
-| `PIANO_DIRECT_MAX_DISPATCHES` | 16 | Existing hard cap for the entire IB, including joined commands. |
+| `PIANO_DIRECT_MAX_DISPATCHES` | 16 | Ordinary cap for mixed passes and joined commands. An explicit limit also controls single encoders unless overridden. |
+| `PIANO_DIRECT_MAX_ENCODER_DISPATCHES` | 320 if neither limit is set | One compute encoder without blits, pass merging enabled and joins off. Accepts 1 through 320. |
 | `PIANO_DIRECT_SPLIT_WINDOW` | off | Set to `1` to let an unobserved pure split compute leader share its last fence wait with adjacent single-IB followers even when joins are off. Requires merging and depth above one. |
 | `PIANO_DIRECT_COMPUTE_DEPTH` | 2 | Existing limit on the issue window, from one to four. |
 

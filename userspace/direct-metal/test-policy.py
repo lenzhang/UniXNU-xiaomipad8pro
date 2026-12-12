@@ -8,7 +8,7 @@ import tempfile
 
 here = Path(__file__).resolve().parent
 mutations = [
-    ('value ? value : "auto"', 'value ? value : "0"'),
+    ('value ? value : "0"', 'value ? value : "auto"'),
     ('option == "1"', 'option == "0"'),
     ('!merge ?', 'false ?'),
     ('!observed &&', 'true &&'),

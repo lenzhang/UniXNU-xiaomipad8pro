@@ -28,7 +28,7 @@ mutations = [
      'event did not signal independently'),
     ('wait', 'if (wait != _waits.end() &&', 'if (false && wait != _waits.end() &&',
      ('event wait executed too early', 'worker stalled without another commit')),
-    ('unset', 'combined.dispatches[start].barrier_before = true;',
+    ('auto', 'combined.dispatches[start].barrier_before = true;',
      'combined.dispatches[start].barrier_before = false;', 'missing inter-command dependency'),
 ]
 out = here.parents[1] / 'out'

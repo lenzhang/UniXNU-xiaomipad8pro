@@ -899,6 +899,25 @@ void pipelinedCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_vie
             done.dependencyBarriers == after.dependencyBarriers + 30,
             "merged independent encoders lost a clean/invalidate or exceeded the chunk limit");
     puts("Paired queue order, import lifetime, 33 encoders, 30 GPU barriers and three bounded submits passed");
+
+    auto buffer = [device newBufferWithLength:256 options:shared];
+    for (unsigned count : {16u, 320u, 321u}) {
+        auto command = [queue commandBuffer];
+        auto encoder = [command computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:buffer offset:0 atIndex:0];
+        for (unsigned i = 0; i < count; ++i)
+            [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        [encoder endEncoding];
+        const auto start = readStats();
+        finish(command);
+        const auto end = readStats();
+        const unsigned chunks = (count + 319) / 320;
+        require(end.compute == start.compute + chunks && end.retired == start.retired + chunks &&
+                end.dispatches == start.dispatches + count && end.waits == start.waits + (busy ? chunks : 1) &&
+                end.dependencyBarriers == start.dependencyBarriers + count - chunks,
+                "single encoder lost a dependency, submit or tail wait");
+    }
 }
 
 void windowCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view scenario)

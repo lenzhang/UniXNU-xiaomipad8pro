@@ -587,7 +587,8 @@ process options are independent unless kernel isolation is requested.
 
 | Option | Effect |
 | --- | --- |
-| `PIANO_DIRECT_MAX_DISPATCHES=N` | Set the chunk limit from 1 through 256. Remainder regions can add physical launches. |
+| `PIANO_DIRECT_MAX_DISPATCHES=N` | Set the ordinary chunk limit from 1 through 256. Remainder regions can add physical launches. |
+| `PIANO_DIRECT_MAX_ENCODER_DISPATCHES=N` | Override that limit for one compute encoder without blits when pass merging is enabled and command joins are off. Accepts 1 through 320. Defaults to the explicit ordinary limit or 320 when both are unset. |
 | `PIANO_DIRECT_MERGE_PASSES=0` | Split at encoder and explicit barrier boundaries. The default (1) keeps the selected barriers inside the IB. |
 | `PIANO_DIRECT_COMPUTE_DEPTH=1` | Wait after each chunk. At the default (2), adjacent committed single-IB compute buffers on the same queue can also pair. A Busy response retires the oldest accepted work before retry. |
 | `PIANO_DIRECT_PIPELINE_DISPATCHES=1` | Experimentally skip the idle and ME waits between independent direct launches. Both shaders must fit in instruction cache and use neither scratch nor ray queries. Dependencies, indirect work, blits and isolation keep their selected barriers. Trace records include `dependency` and `pipelined`. |

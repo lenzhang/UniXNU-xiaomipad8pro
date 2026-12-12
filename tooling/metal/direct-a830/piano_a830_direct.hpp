@@ -285,6 +285,8 @@ public:
         };
         std::vector<Dispatch> dispatches;
         std::vector<Blit> blits;
+        // Set by the Metal frontend only for one nonempty encoder.
+        bool single_encoder = false;
     };
 
     explicit Engine(Backend backend);

@@ -77,7 +77,7 @@ struct Policy {
     static Policy read(bool merge)
     {
         const char* value = std::getenv("PIANO_DIRECT_COALESCE_COMMANDS");
-        const std::string_view option = value ? value : "auto";
+        const std::string_view option = value ? value : "0";
         const auto mode = !merge ? Mode::off : option == "1" ? Mode::always :
                           option == "auto" ? Mode::automatic : Mode::off;
         return {mode, limit(std::getenv("PIANO_DIRECT_COALESCE_MAX_THREADS"), 65536),

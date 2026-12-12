@@ -17,7 +17,7 @@ void adaptiveCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view
     const bool aggregate = scenario == "adaptive-total" || scenario == "adaptive-cross";
     const bool solo = scenario == "adaptive-solo" || scenario == "adaptive-poll-only";
     const unsigned count = (depth || ordered) ? 4 : aggregate ? 3 : solo ? 1 : 2;
-    const bool tiny = scenario == "adaptive-unset" || scenario == "adaptive-auto" ||
+    const bool tiny = scenario == "adaptive-auto" ||
                       scenario == "adaptive-always" || scenario == "adaptive-partial" ||
                       scenario == "adaptive-below" || scenario == "adaptive-override";
     const unsigned submits = split || tasks ? 3 : solo || tiny ? 1 : aggregate ? 2 : count;

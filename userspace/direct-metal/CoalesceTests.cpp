@@ -15,6 +15,8 @@ int main()
     unsetenv(mode);
     unsetenv(threads);
     unsetenv(launches);
+    CHECK(Policy::read(true).mode == Mode::off);
+    setenv(mode, "auto", 1);
     const Policy defaults = Policy::read(true);
     CHECK(defaults.mode == Mode::automatic);
     CHECK(defaults.threads == 65536);
