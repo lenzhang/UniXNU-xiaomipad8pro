@@ -28,6 +28,8 @@ class FakePTY:
         tmp = tempfile.TemporaryDirectory()
         case.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        (self.root / "run").mkdir()
+        (self.root / "tmp").mkdir()
         self.buffer = bytearray(b'\xff\xfb\x01\xff\xfd\x03welcome\r\npiano-maint# ')
         self.options = []
         self.lines = []
@@ -67,7 +69,7 @@ class FakePTY:
             wrapped = [line[i:i + 80] for i in range(0, len(line), 80)]
             self.wraps += len(wrapped) - 1
             self.buffer.extend(b'piano-maint# ' + b'\r\n'.join(wrapped) + b'\r\n')
-            script.append(line.replace(b'/tmp/ms.', b'./ms.'))
+            script.append(line.replace(b'd=/run', b'd=./run').replace(b'd=/tmp', b'd=./tmp'))
         if handshake and self.no_ready:
             return
         output = subprocess.check_output(
@@ -89,7 +91,7 @@ class TestMaintenanceShell(unittest.TestCase):
         self.assertFalse(self.pty.truncated)
         self.assertTrue(self.pty.lines[0].startswith(b'stty -echo'))
         self.assertLess(len(self.pty.lines[0]), 80)
-        self.assertEqual(list(self.pty.root.glob('ms.*')), [])
+        self.assertEqual(list(self.pty.root.rglob('ms.*')), [])
         return result
 
     def test_wrapped_echo_and_prompts_do_not_reach_strict_base64(self):
@@ -139,6 +141,18 @@ class TestMaintenanceShell(unittest.TestCase):
 
     def test_multiline_and_quotes(self):
         self.assertEqual(self.run_command("x='one two'\nprintf '%s\\n' \"$x\"\nexit 39"), (39, b'one two\n'))
+
+    def test_missing_run_uses_tmp(self):
+        (self.pty.root / 'run').rmdir()
+        self.assertEqual(self.run_command('printf "%s" "$0"'), (0, self.script_path('tmp')))
+
+    def script_path(self, directory):
+        tag = self.pty.lines[0].split()[-1]
+        return b'./' + directory.encode() + b'/ms.' + tag
+
+    def test_no_tmp_on_stock_ramdisk(self):
+        (self.pty.root / 'tmp').rmdir()
+        self.assertEqual(self.run_command('printf "%s" "$0"'), (0, self.script_path('run')))
 
     def test_lost_chunk_never_executes_partial_script(self):
         self.pty.drop_chunk = True

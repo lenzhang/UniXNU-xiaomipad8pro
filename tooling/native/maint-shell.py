@@ -42,7 +42,8 @@ def command_lines(cmd, tag):
         # Stay below even a 256-byte input line including the redirection.
         # Check the decoded script before sh sees any of it. A lost line must
         # never turn a guarded maintenance operation into a partial script.
-        yield f'umask 077; f=/tmp/ms.{tag}; : > "$f.b64"'
+        # The maintenance initramfs creates /run but may have no /tmp.
+        yield f'umask 077; d=/run; [ -w "$d" ] || d=/tmp; f=$d/ms.{tag}; : > "$f.b64"'
         data = base64.b64encode(raw).decode('ascii')
         for i in range(0, len(data), 224):
             yield f'printf %s {data[i:i + 224]} >> "$f.b64"'
