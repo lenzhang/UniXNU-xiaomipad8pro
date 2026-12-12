@@ -83,8 +83,11 @@ std::vector<float> direct(Format format, const std::vector<std::byte>& data)
     const auto d = pack_texture(layout, {}, {0x10000, data.size()}).sampled;
     const auto hw = d[3] & 0xff;
     const unsigned pitch = (d[6] & 0xffffff) / 8;
-    if ((hw != 0x36 && hw != 0x60) || pitch != data.size() / side ||
-        ((d[3] >> 10) & 0xfff) != (3 | 4 << 3 | 5 << 6 | 6 << 9) || (d[4] & 32))
+    const auto selectors = (d[3] >> 10) & 0xfff;
+    const auto rgba = 3u | 4u << 3 | 5u << 6 | 6u << 9;
+    const auto bgra = 5u | 4u << 3 | 3u << 6 | 6u << 9;
+    if (hw != (format == Format::bgr10_xr ? 0x36u : 0x60u) || pitch != data.size() / side ||
+        (selectors != rgba && selectors != bgra) || (d[4] & 32))
         throw std::runtime_error("unexpected XR10 texture descriptor");
     auto fetch = [&](unsigned x, unsigned y) {
         const auto* row = data.data() + pitch * std::min(y, side - 1);
@@ -103,6 +106,8 @@ std::vector<float> direct(Format format, const std::vector<std::byte>& data)
                 pixel[c] = words[c] / 65535.f;
         }
         if ((d[3] >> 8 & 3) == 1)
+            std::swap(pixel[0], pixel[2]);
+        if (selectors == bgra)
             std::swap(pixel[0], pixel[2]);
         return pixel;
     };

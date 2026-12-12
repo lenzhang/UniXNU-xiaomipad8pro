@@ -25,6 +25,7 @@ struct FormatInfo {
     uint32_t hw_format;
     bool srgb = false;
     bool swap_rb = false;
+    bool swizzle_rb = false;
 };
 
 // fd6_format_table.c texture encodings, in Format order.
@@ -34,7 +35,7 @@ constexpr std::array<FormatInfo, 20> formats{{
     {2, 0x17}, {4, 0x45}, {8, 0x62}, {4, 0x4a}, {8, 0x67}, {16, 0x82},
     {4, 0x4b}, {4, 0x4c}, {4, 0x4a}, {4, 0x36, false, true}, {2, 0x18}, {4, 0x33},
     // XR10 uses linear UNORM fetches. Graphics shaders decode the filtered values.
-    {4, 0x36, false, true}, {8, 0x60, false, true},
+    {4, 0x36, false, true}, {8, 0x60, false, false, true},
 }};
 
 const FormatInfo& format_info(Format format)
@@ -117,7 +118,11 @@ uint32_t format_word(const FormatInfo& format, bool swap_rb, const ComponentMapp
     constexpr std::array encodings{3u, 4u, 5u, 6u, 1u, 2u};
     uint32_t word = format.hw_format | (uint32_t(swap_rb && format.swap_rb) << 8);
     for (unsigned i = 0; i < components.size(); ++i) {
-        const auto component = static_cast<unsigned>(components[i]);
+        auto component = static_cast<unsigned>(components[i]);
+        // A wide XR plane is RGBA16_UNORM with B and R interchanged.
+        // Compose that mapping with the caller's view, including gathers.
+        if (format.swizzle_rb && (component == 0 || component == 2))
+            component = 2 - component;
         if (component >= encodings.size())
             throw std::invalid_argument("unknown texture swizzle");
         word |= encodings[component] << (10 + i * 3);

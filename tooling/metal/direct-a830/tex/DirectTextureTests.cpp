@@ -148,6 +148,8 @@ void against_fdl(TextureSpec spec, pipe_format format, TextureView view = {})
         .format = format, .type = mesa_type(view.type.value_or(spec.type)),
     };
     std::ranges::transform(view.swizzle, args.swiz, [](Swizzle swizzle) { return uint8_t(swizzle); });
+    if (spec.format == Format::bgra10_xr)
+        std::swap(args.swiz[0], args.swiz[2]);
     fdl6_view view_oracle{};
     const fdl_layout* layout_ptr = &layout;
     fdl6_view_init<A8XX>(&view_oracle, &layout_ptr, &args, true);
@@ -158,6 +160,16 @@ void against_fdl(TextureSpec spec, pipe_format format, TextureView view = {})
 
 void layouts()
 {
+    against_fdl({.format = Format::bgr10_xr, .width = 32, .height = 32}, PIPE_FORMAT_B10G10R10A2_UNORM);
+    against_fdl({.format = Format::bgra10_xr, .width = 32, .height = 32}, PIPE_FORMAT_R16G16B16A16_UNORM);
+    for (const auto format : {Format::bgr10_xr, Format::bgra10_xr}) {
+        const auto layout = TextureLayout::create({.format = format, .width = 17, .height = 5,
+                                                    .linear_import = LinearImport{192, 64}});
+        check(layout.size_bytes() == 64 + 5 * 192, "sampled XR import has no GMEM store padding");
+        const auto desc = pack_texture(layout, {}, {iova, layout.size_bytes()}).sampled;
+        check(desc[0] == uint32_t(iova + 64) && desc[6] == 192 * 8, "XR plane pitch and offset");
+        rejects([&] { pack_texture(layout, {}, {iova, layout.size_bytes() - 1}); });
+    }
     for (auto [format, mesa] : formats) {
         for (auto mode : {LayoutMode::linear, LayoutMode::tiled, LayoutMode::ubwc}) {
             try {
