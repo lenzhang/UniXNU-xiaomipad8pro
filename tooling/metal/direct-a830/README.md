@@ -427,23 +427,43 @@ A single dispatch uses the preallocated ring slot and one Submit.
 
 ### Dispatch footprints and grid specialization
 
-For buffer hazards the compiler records a conservative byte prefix for each
-fully analyzed slot. Its exclusive end is the one-workgroup bound plus the
-sum of each grid stride times the corresponding group count minus one.
-All indexing expressions must be covered, including both arms of a select
-and all components of a vector. Gaps remain in the prefix. For physical
-AIR stores the proof also checks the static root, sink and alignment
-arithmetic. Unknown offsets, indirect dispatches, dynamic pointer lookup,
-atomic traffic and overflow retain the full range. A size query alone needs
-the descriptor but does not read the buffer. The original view still governs
-bounds checks, same-launch alias selection, resource retention and host
-publication. UCHE retention continues to track full imported mappings.
+For each analyzed buffer slot, the compiler records a byte interval
+`[begin, end)` relative to the bound view. It combines all accesses,
+including both arms of selects, every vector component and gaps between
+strided elements. Physical AIR reads and writes must match the root entry,
+sink, alignment and word displacement. A size query alone needs the
+descriptor but does not read the buffer.
+
+The selected variant carries a bounded expression graph. The driver
+evaluates it using direct grid dimensions, the same AIR push words it
+uploads, and private encoder copies of inline bytes. A checked AIR word
+can supply a scalar only when the complete word fits the matching
+immutable view. A write through any copy of an inline token permanently
+disqualifies that allocation as a source of values. The driver checks all
+bindings before sampling a token. It never samples ordinary Metal buffers
+or indirect arguments for this proof.
+
+Every arithmetic step must stay in the nonnegative signed 32-bit range.
+Unknown inputs, exhausted analysis budgets, unproven pointer arithmetic,
+atomic accesses, indirect grids and out-of-view results retain the whole
+view. Hazard tracking shifts the GPU and host ranges together. Descriptor
+bounds, same-launch alias selection, resource retention, host publication
+and UCHE mapping history still use the original views.
 
 In a uniform tile exchange, a validity flag can be folded into a writer
 when every payload read selects its original bits or zero using that flag.
 The compiler checks every shared access and both workgroup joins before
 packing the records. The last two words may then be reused between exchanges
 for a two-wave vote. The proof precedes elimination of address checks.
+
+For complete waves in a fixed one-dimensional group, the compiler can
+prove a shared offset limit by evaluating every lane under linear dispatch.
+A loop-carried offset also needs a checked additive step and a bounded
+trip count. When a tile has separate interior and edge paths, the compiler
+can share an ordered sequence of equivalent exports. It compares values,
+store destinations, nested predicates and read paths. Each export keeps
+its individual edge condition, and the shared computation runs only for
+lanes that previously took at least one path.
 
 For an oversized direct kernel with a last-workgroup comparison, the driver
 can compile a prefix and a final slab. It uses them only if both fit the
@@ -452,7 +472,7 @@ layout. Both see the full logical grid in the driver UBO. The last slab
 reconstructs the original workgroup ID. A singleton axis skips the prefix.
 Both packets belong to one hazard record and one fence. Indirect launches
 retain the whole program. The native cache stores separate binaries for
-each specialization and version 3 metadata for the footprint and axis.
+each specialization and version 4 metadata for the interval graph and axis.
 
 ### A830 intra-IB compute barriers
 
