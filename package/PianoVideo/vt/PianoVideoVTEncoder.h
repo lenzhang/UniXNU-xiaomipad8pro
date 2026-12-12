@@ -84,6 +84,15 @@ struct EncoderSession {
   bool isHevc() const { return settings.codec == enc::CodecEncodeHevc; }
   uint32_t sampleCapacity() const { return isHevc() ? HevcSampleCapacity : SampleCapacity; }
 
+  // VT collapses native, framing and transport failures into the same status.
+  // Keep the first cause without logging any sample data or guest identifiers.
+  int malfunction(const char *operation, int rc = 0, uint32_t bytes = 0) {
+    if (!fault)
+      IOLog("PianoVideoVT encoder first-error %s rc %d session %08x codec %u submitted %llu bytes %u draining %u\n",
+            operation, rc, sid, settings.codec, (unsigned long long)serial, bytes, unsigned(draining));
+    return fault = Malfunction;
+  }
+
   bool send(const Writer &w, const uint8_t *bytes) {
     return w.ok() && client->send(client->transport, bytes, w.size());
   }
@@ -105,7 +114,7 @@ struct EncoderSession {
     } else if (nowMs() >= reply.deadline) {
       if (reply.publish) *reply.publish = {};
       reply = {};
-      fault = Malfunction;
+      malfunction("reply-timeout");
     }
   }
 
@@ -433,9 +442,9 @@ struct EncoderSession {
       activeSources = nullptr;
     }
     IOLockLock(lock);
+    if (rc) malfunction("close", rc);
     sid = 0;
     prepared = draining = false;
-    if (rc) fault = Malfunction;
   }
   int prepare() {
     const uint64_t deadline = nowMs() + ControlMs;
@@ -514,7 +523,7 @@ struct EncoderSession {
       const int submitted = submitCaptured(timestamp);
       IOLockLock(lock);
       if (submitted == 1) return; // hold the source pin or staged snapshot until a RAW return
-      if (submitted) rc = fault = Malfunction;
+      if (submitted) rc = malfunction("submit", submitted);
       else {
         ++serial;
         *slot = input.frame;
@@ -540,8 +549,8 @@ struct EncoderSession {
       // An incomplete fragment sequence cannot be followed by another frame.
       outputBlocked |= emission.offset && !emission.final;
       *emission.frame = {};
+      malfunction("emission-timeout", 0, emission.bytes);
       emission = {};
-      fault = Malfunction;
       return;
     }
     if (emission.final) return;
@@ -567,7 +576,7 @@ struct EncoderSession {
     const int rc = piano_video_native_encoder_take(sid, annexB, geometry.bitstreamBytes, &bytes, &timestamp);
     IOLockLock(lock);
     if (rc == 1 || abandon || invalid) return;
-    if (rc || !bytes || bytes > geometry.bitstreamBytes || !timestamp) { fault = Malfunction; return; }
+    if (rc || !bytes || bytes > geometry.bitstreamBytes || !timestamp) { malfunction("take", rc, bytes); return; }
     for (auto &f : frames) {
       if (!f.timestamp || f.timestamp != timestamp) continue;
       IOLockUnlock(lock);
@@ -578,11 +587,11 @@ struct EncoderSession {
         sample(sampleData, SampleCapacity, avc, annexB, bytes, f.pts, f.duration, *samplePlist,
                geometry.width, geometry.height, f.forceKeyFrame);
       IOLockLock(lock);
-      if (!n) fault = Malfunction;
+      if (!n) malfunction("sample", 0, bytes);
       if (!abandon) emit(f, n && !invalid ? 0 : Malfunction, invalid ? 0 : n);
       return;
     }
-    fault = Malfunction; // stale or duplicate FBD
+    malfunction("unmatched-fbd", 0, bytes);
   }
   bool pending(bool upToCutoff) const {
     for (const auto &f : frames)
@@ -591,7 +600,7 @@ struct EncoderSession {
   }
   void advanceFlush() {
     if (!flushRequest || input.request || reply.request) return;
-    if (nowMs() >= flushDeadline) fault = Malfunction;
+    if (nowMs() >= flushDeadline) malfunction("flush-timeout");
     if (invalid || fault || (!draining && !pending(true))) {
       deferReply(cc("ecfr"), flushRequest, fault ? fault : invalid ? InvalidSession : 0);
       flushRequest = 0;
@@ -605,18 +614,18 @@ struct EncoderSession {
       IOLockUnlock(lock);
       const int rc = piano_video_native_encoder_drain(sid);
       IOLockLock(lock);
-      if (rc) fault = Malfunction;
+      if (rc) malfunction("drain", rc);
       else draining = true;
     } else if (!pending(false)) {
       const int status = piano_video_native_encoder_drain_status(sid);
-      if (status < 0) fault = Malfunction;
+      if (status < 0) malfunction("drain-status", status);
       if (status != 1) return;
       // A firmware drain fences the submitted batch. The VT cutoff is the
       // minimum completion requirement; later submitted frames may retire too.
       IOLockUnlock(lock);
       const int rc = piano_video_native_encoder_resume(sid);
       IOLockLock(lock);
-      if (rc) fault = Malfunction;
+      if (rc) malfunction("resume", rc);
       else draining = false;
     }
   }
@@ -629,7 +638,7 @@ struct EncoderSession {
         IOLockUnlock(lock);
         const int rc = piano_video_native_encoder_poll(sid);
         IOLockLock(lock);
-        if (rc) fault = Malfunction;
+        if (rc) malfunction("poll", rc);
       }
       if (abandon) break;
       if ((invalid || fault) && sid) closeHardware();
@@ -650,7 +659,7 @@ struct EncoderSession {
         const auto now = nowMs();
         if (!emission.frame && !fault && !invalid)
           for (const auto &f : frames)
-            if (f.timestamp && now >= f.deadline) fault = Malfunction;
+            if (f.timestamp && now >= f.deadline) malfunction("output-timeout");
         if (!emission.frame && (fault || invalid)) {
           for (auto &f : frames) if (f.timestamp) {
             if (outputBlocked) f = {};
@@ -858,7 +867,7 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
         nowMs() >= e.deadline) return Parameter;
     *e.frame = {};
     e = {};
-    if (be32(error)) s.fault = Malfunction;
+    if (be32(error)) s.malfunction("guest-ack", int32_t(be32(error)));
     return 0;
   }
   if (surfaces && type != cc("efrm")) return answer(Parameter);

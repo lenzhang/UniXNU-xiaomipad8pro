@@ -2227,6 +2227,39 @@ void probePressure(bool concurrent)
   printf("VT encoder pressure PASS: 12 x 60 packed sources, delayed ACK at 20..59, decoder slot %s\n", concurrent ? "held" : "idle");
 }
 
+// One unusable first FBD explains a whole run of Malfunction replies.
+// The session must still report an incompatible output depth, even in AutoLevel.
+void rejectedHevcOutput()
+{
+  iris.args = HevcEnabled;
+  iris.outputMain10 = true;
+  const unsigned before = iris.submits;
+  std::vector<std::string> log;
+  workerLogCapture = &log;
+  Harness h;
+  h.create(true);
+  h.control(cc("epfr"), 0);
+  assert(!h.send(h.frame(), SurfaceID));
+  h.expect(cc("efrm"), 0);
+  const auto [id, sample] = h.emission(vtencode::Malfunction);
+  assert(sample.empty() && !h.ack(id));
+  for (unsigned i = 1; i < 60; ++i) {
+    assert(!h.send(h.frame(Pts, SessionID, i), SurfaceID));
+    h.expect(cc("efrm"), vtencode::Malfunction);
+  }
+  h.flush({});
+  h.expect(cc("ecfr"), vtencode::Malfunction);
+  h.control(cc("einv"), vtencode::Malfunction);
+  h.waitWorker();
+  h.destroySession();
+  workerLogCapture = nullptr;
+  iris.outputMain10 = false;
+  assert(iris.submits == before + 1);
+  assert(std::count_if(log.begin(), log.end(), [](const auto &line) {
+    return line.find("encoder first-error sample") != std::string::npos;
+  }) == 1);
+}
+
 void abortAndQuarantine()
 {
   Harness retiring, next;
@@ -2766,6 +2799,7 @@ int main(int argc, char **argv)
   siliconMissSourceInput();   // before abortAndQuarantine, which leaves the model's Iris slot poisoned
   probePressure(false);
   probePressure(true);
+  rejectedHevcOutput();
   assert(gVt.encoderDirect == iris.directSubmits && gVt.encoderStaged == iris.copySubmits);
   abortAndQuarantine();
   assert(unlocks == locks && releases + stranded == leases && !sourceLocked);

@@ -148,7 +148,8 @@ public:
   {
     if (!r.error) {
       r.error = code; r.failedStage = r.stage; r.errorType = type; r.errorFlags = flags; r.errorPort = port;
-      o.hw.note("E1 first-error %d stage %u session %08x type %08x flags %08x port %u", code, r.stage, sessionId, type, flags, port);
+      o.hw.note("E1 first-error %d stage %u session %08x type %08x flags %08x port %u ETB %u EBD %u FBD %u drain %u/%u/%u",
+                code, r.stage, sessionId, type, flags, port, r.etb, r.ebd, r.fbd, unsigned(drainSent), unsigned(r.drainAck), unsigned(r.last));
     }
     return code;
   }
