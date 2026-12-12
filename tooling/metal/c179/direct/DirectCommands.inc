@@ -261,7 +261,7 @@ static bool directMergePasses()
 {
     static const bool merge = [] {
         const char* value = std::getenv("PIANO_DIRECT_MERGE_PASSES");
-        return value && std::strcmp(value, "1") == 0 && directIsolationList().empty();
+        return (!value || std::strcmp(value, "1") == 0) && directIsolationList().empty();
     }();
     return merge;
 }
@@ -270,7 +270,7 @@ static unsigned directComputeDepth()
 {
     static const unsigned depth = [] {
         const char* value = std::getenv("PIANO_DIRECT_COMPUTE_DEPTH");
-        return value && std::strcmp(value, "2") == 0 && directIsolationList().empty() ? 2u : 1u;
+        return (!value || std::strcmp(value, "2") == 0) && directIsolationList().empty() ? 2u : 1u;
     }();
     return depth;
 }

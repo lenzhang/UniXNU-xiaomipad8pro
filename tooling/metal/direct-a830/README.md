@@ -155,15 +155,15 @@ old storage pinned through the last submitted fence that references it.
 
 ## Direct Metal scheduling and diagnostics
 
-The c179 Direct worker normally cuts at encoder and explicit barrier boundaries,
-limits chunks to 16 logical dispatches and waits for each chunk. The following
+The c179 Direct worker merges compute passes, limits chunks to 16 logical
+dispatches and submits up to two chunks before waiting for the tail. The following
 process options are independent unless kernel isolation is requested.
 
 | Option | Effect |
 | --- | --- |
 | `PIANO_DIRECT_MAX_DISPATCHES=N` | Set the chunk limit from 1 through 256. Remainder regions can add physical launches. |
-| `PIANO_DIRECT_MERGE_PASSES=1` | Keep compute pass boundaries inside an IB, with GPU clean, invalidate and idle ordering. |
-| `PIANO_DIRECT_COMPUTE_DEPTH=2` | Let the worker submit two ordered chunks before a tail wait. Adjacent committed single-IB compute buffers on the same queue can also pair. A Busy response retires the oldest accepted work before retry. |
+| `PIANO_DIRECT_MERGE_PASSES=0` | Split at encoder and explicit barrier boundaries. The default (1) keeps the clean, invalidate and idle sequence inside the IB. |
+| `PIANO_DIRECT_COMPUTE_DEPTH=1` | Wait after each chunk. At the default (2), adjacent committed single-IB compute buffers on the same queue can also pair. A Busy response retires the oldest accepted work before retry. |
 | `PIANO_DIRECT_ISOLATE_KERNELS=name1,name2` | Cut before and after each listed AIR entry. A nonempty list forces depth one and disables merging for the process. |
 | `PIANO_METAL_DIRECT_STATS=1` | Report cumulative compute counts and timings at exit when the engine lock is available. Failed blocking waits also print the outstanding launch candidates, tagged by kernel fence and IB. |
 | `PIANO_DIRECT_TRACE_COMPUTE=1` | Log pipeline masks, launch shapes, IB totals and retirement prefixes. This can materially perturb timing. |

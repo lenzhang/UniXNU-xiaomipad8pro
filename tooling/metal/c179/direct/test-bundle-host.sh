@@ -54,7 +54,8 @@ for scenario; do
         rt|rt-fuse) rt=1 ;;
         isolate) options+=(PIANO_DIRECT_COMPUTE_DEPTH=2 PIANO_DIRECT_MERGE_PASSES=1 PIANO_DIRECT_ISOLATE_KERNELS=other,spill) ;;
         scratch) options+=(PIANO_DIRECT_COMPUTE_DEPTH=2 PIANO_DIRECT_MAX_DISPATCHES=1) ;;
-        pipeline|pipeline-busy|pipeline-timeout) options+=(PIANO_DIRECT_COMPUTE_DEPTH=2 PIANO_DIRECT_MERGE_PASSES=1) ;;
+        # Pipeline, Busy and timeout cases exercise the defaults. Keep a serial control.
+        batched) options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1 PIANO_DIRECT_COMPUTE_DEPTH=1 PIANO_DIRECT_MERGE_PASSES=0) ;;
         master|hybrid-master) options+=(PIANO_METAL_DIRECT=0) ;;
         pure-default|hybrid-default) options=() ;;
         hybrid-single-switch) options=(PIANO_METAL_DIRECT=1) ;;
@@ -64,7 +65,7 @@ for scenario; do
             if [ -f "$bundle/Contents/MacOS/libvulkan_freedreno.dylib" ]; then
                 options=(PIANO_METAL_DIRECT=1)
             fi ;;
-        real-mtldevice|heaps|batched|vector-triad-source|mps-convolution) options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1) ;;
+        real-mtldevice|heaps|vector-triad-source|mps-convolution) options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1) ;;
         icb-shareable) options=(NMB_DEVICE_BASE_NSOBJECT=1) ;;
         cycles-*) options=() ;;
     esac
