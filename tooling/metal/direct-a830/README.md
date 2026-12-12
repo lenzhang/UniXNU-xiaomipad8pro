@@ -121,7 +121,9 @@ infinity comparisons and shares common arithmetic across branches while
 pinning guarded reads.
 
 For a clipped two-dimensional copy with a single immutable source and
-one store, `dense_copy.h` checks both rectangles at execution time.
+one store, `dense_copy.h` checks both rectangles at execution time only
+when a full tile provides at least one wave of four-word transfers.
+Smaller tiles keep the scalar path without paying for these tests.
 The fast path requires unit column strides, 16-byte aligned addresses
 and pitches, complete X groups and a nonoverlapping row layout. Both
 last-row products must fit the unsigned 16-by-16 multiplication proof,

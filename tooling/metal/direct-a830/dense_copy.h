@@ -124,10 +124,14 @@ copy_fits(nir_builder *b, const struct copy_row *r, nir_def *width, nir_def *hei
 }
 
 static bool
-vector_copy(nir_shader *nir, uint32_t cached, uint32_t writes)
+vector_copy(nir_shader *nir, uint32_t cached, uint32_t writes, unsigned wave)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    unsigned width = nir->info.workgroup_size[0], height = nir->info.workgroup_size[1];
+   /* The pitch, alignment and span tests run even on scalar fallbacks.
+    * Require a full wave of four-word transfers on an unclipped tile. */
+   if (width * height < 4 * wave)
+      return false;
    if (!cached || util_bitcount(writes) != 1 || width < 4 || height < 4 ||
        (cached & writes) || nir->info.workgroup_size_variable ||
        !util_is_power_of_two_nonzero(width) || !util_is_power_of_two_nonzero(height))

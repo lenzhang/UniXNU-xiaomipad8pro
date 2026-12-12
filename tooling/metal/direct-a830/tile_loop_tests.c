@@ -1374,14 +1374,18 @@ enum copy_case {
 };
 
 static void
-check_copy(enum copy_case kind)
+check_copy(enum copy_case kind, unsigned width, unsigned height, bool expect_wide)
 {
    nir_builder b = fixture();
    b.shader->info.shared_size = 0;
+   b.shader->info.workgroup_size[0] = width;
+   b.shader->info.workgroup_size[1] = height;
    nir_def *id = nir_load_local_invocation_id(&b);
    nir_def *group = nir_load_workgroup_id(&b);
-   nir_def *x = nir_iadd(&b, nir_ishl_imm(&b, nir_channel(&b, group, 0), 3), nir_channel(&b, id, 0));
-   nir_def *y = nir_iadd(&b, nir_ishl_imm(&b, nir_channel(&b, group, 1), 3), nir_channel(&b, id, 1));
+   nir_def *x = nir_iadd(&b, nir_ishl_imm(&b, nir_channel(&b, group, 0), util_logbase2(width)),
+                         nir_channel(&b, id, 0));
+   nir_def *y = nir_iadd(&b, nir_ishl_imm(&b, nir_channel(&b, group, 1), util_logbase2(height)),
+                         nir_channel(&b, id, 1));
    nir_def *zero = nir_imm_int(&b, 0);
    nir_def *cols = kind == COPY_LANE ? y : nir_imm_int(&b, 16);
    nir_push_if(&b, nir_iand(&b, nir_ult_imm(&b, y, 13), nir_ult(&b, x, cols)));
@@ -1407,8 +1411,8 @@ check_copy(enum copy_case kind)
       nir_store_global_offset(&b, x, dst, zero, .align_mul = 4);
    nir_pop_if(&b, NULL);
    nir_opt_copy_prop(b.shader);
-   CHECK(vector_copy(b.shader, kind == COPY_ALIAS ? 0 : 1, kind == COPY_SWAP ? 4 : 2) ==
-         (kind == COPY_RECT));
+   CHECK(vector_copy(b.shader, kind == COPY_ALIAS ? 0 : 1, kind == COPY_SWAP ? 4 : 2, 64) ==
+         expect_wide);
    nir_validate_shader(b.shader, "guarded copy");
    unsigned wide = 0, scalar = 0;
    nir_foreach_block(block, b.impl) {
@@ -1425,7 +1429,7 @@ check_copy(enum copy_case kind)
          }
       }
    }
-   CHECK(wide == (kind == COPY_RECT ? 2 : 0) && scalar == (kind == COPY_SIDE ? 3 : 2));
+   CHECK(wide == (expect_wide ? 2 : 0) && scalar == (kind == COPY_SIDE ? 3 : 2));
    ralloc_free(b.shader);
 }
 
@@ -2239,7 +2243,11 @@ int main(void)
    check_saturation(true, 0x3f800000);
    check_saturation(false, 0x7f800000);
    for (enum copy_case k = COPY_RECT; k <= COPY_BASE; ++k)
-      check_copy(k);
+      check_copy(k, 16, 16, k == COPY_RECT);
+   check_copy(COPY_RECT, 4, 8, false);
+   check_copy(COPY_RECT, 4, 32, false);
+   check_copy(COPY_RECT, 8, 32, true);
+   check_copy(COPY_RECT, 16, 32, true);
    for (unsigned i = 0; i <= 16; ++i) {
       check_global(i, false);
       check_global(i, true);
