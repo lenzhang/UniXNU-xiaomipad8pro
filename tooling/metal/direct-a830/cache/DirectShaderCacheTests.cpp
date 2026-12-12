@@ -791,6 +791,7 @@ void test_forged_entries(const std::filesystem::path& root)
     };
     const std::pair<const char*, void (*)(FileHeader&)> damages[] = {
         {"old interval layout", [](FileHeader& h) { h.format_version = 3; }},
+        {"pre-guard interval semantics", [](FileHeader& h) { h.format_version = 4; }},
         {"interval count", [](FileHeader& h) { h.term_count = 255; }},
         {"interval root", [](FileHeader& h) { h.roots[0] = 254; }},
         {"recursive interval", [](FileHeader& h) { h.terms[0].a = 1; }},
