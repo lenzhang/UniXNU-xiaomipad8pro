@@ -135,10 +135,14 @@ static struct node *ring(char *base, size_t count, size_t stride)
 
 __attribute__((noinline)) static struct node *walk(struct node *p, size_t n)
 {
-    do {
+    while (n >= 8) {
         p = p->next->next->next->next->next->next->next->next;
         n -= 8;
-    } while (n);
+    }
+    while (n) {
+        p = p->next;
+        --n;
+    }
     return p;
 }
 
@@ -148,9 +152,8 @@ static void chase(const char *name, size_t span, size_t stride, size_t count)
     char *base = mapping(bytes);
     struct node *p = ring(base, count, stride);
     // Four nodes at 16 KiB / 4 KiB. Time an integral number of laps even there.
-    size_t warm = count < 8 ? 8 : count;
-    size_t loads = ((131072 + warm - 1) / warm) * warm;
-    check(walk(p, warm) == p, "warm lap");
+    size_t loads = ((131072 + count - 1) / count) * count;
+    check(walk(p, count) == p, "warm lap");
     int before = cpu();
     double pre = mhz();
     uint64_t start = now();
@@ -177,7 +180,7 @@ static void chase(const char *name, size_t span, size_t stride, size_t count)
 
 static void sweep(void)
 {
-    const size_t kib[] = {16,64,256,1024,4096,8192,12288,24576,65536,262144};
+    const size_t kib[] = {16, 64, 256, 1024, 4096, 8192, 12288, 24576, 65536, 262144};
     for (size_t i = 0; i < sizeof(kib) / sizeof(*kib); ++i) {
         size_t bytes = kib[i] * 1024;
         chase("line", bytes, 64, bytes / 64);
@@ -347,7 +350,12 @@ static int guarded(void (*fn)(void))
     return caught;
 }
 
-static uint64_t dczid;
+static uint64_t dczid, cntfrq;
+static void read_frequency(void)
+{
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq));
+}
+
 static void read_zva(void)
 {
     __asm__ volatile("mrs %0, dczid_el0" : "=r"(dczid));
@@ -429,8 +437,12 @@ static void primitives(void)
               matches(scratch + 4096, size, 0) &&
               matches(scratch + 4096 + size, 4096 - size, 0xa5);
     if (!zva_sig) check(ok, "DC ZVA extent");
+    int freq_sig = guarded(read_frequency);
     int timer_sig = guarded(counter), event_sig = guarded(event);
     row("system", "access");
+    field("cntfrq_signal", freq_sig);
+    field("cntfrq_hz", freq_sig ? -1.0 : (double)cntfrq);
+    field("mach_hz", 1e9 / ns_per_tick);
     field("dczid_signal", id_sig);
     field("dczid", id_sig ? -1.0 : (double)dczid);
     field("zva_bytes", size);
@@ -533,8 +545,18 @@ static void ping(void)
     field("lse_signal", sig);
     field("piano_layout_candidate", piano);
     end();
-    for (unsigned trial = 0; trial < 6; ++trial) {
-        for (unsigned i = 0; i < (sig ? 1u : 3u); ++i) {
+    unsigned protocols = sig ? 1 : 3, same[3] = {0};
+    // Darwin does not guarantee affinity. Retry briefly for same-cluster
+    // endpoints on piano, retaining all observations including migrations.
+    uint64_t begin = now();
+    for (unsigned trial = 0; trial < 18; ++trial) {
+        if (trial >= 6) {
+            if (!piano || elapsed(begin) > 5e8) break;
+            unsigned enough = 0;
+            for (unsigned i = 0; i < protocols; ++i) enough += same[i] >= 3;
+            if (enough == protocols) break;
+        }
+        for (unsigned i = 0; i < protocols; ++i) {
             enum protocol mode = sig ? PLAIN : (i + trial) % 3;
             struct pair p = {.mode = mode, .deadline = now() + (uint64_t)(5e8 / ns_per_tick)};
             pthread_t thread;
@@ -559,13 +581,15 @@ static void ping(void)
                 check(false, "ping timeout");
                 return;
             }
+            int cluster = piano ? piano_cluster(a, p.b_before, a_end, p.b_after) : -1;
+            if (cluster == 1) ++same[mode];
             row("ping", names[mode]);
             field("trial", trial);
             field("a_before", a);
             field("b_before", p.b_before);
             field("a_after", a_end);
             field("b_after", p.b_after);
-            field("same_cluster_est", piano ? piano_cluster(a, p.b_before, a_end, p.b_after) : -1);
+            field("same_cluster_est", cluster);
             field("rounds", ROUNDS);
             field("roundtrip_ns", ns);
             field("one_way_est_ns", ns / 2);
@@ -616,7 +640,7 @@ static void self_test(void)
                 }
                 p = p->next;
             }
-            check(ok && p == head && walk(head, count == 4 ? 8 : count) == head, "single cycle");
+            check(ok && p == head && walk(head, count) == head, "single cycle");
             check(!munmap(base, count * stride), "unmap test");
             ++cases;
         }

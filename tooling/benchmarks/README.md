@@ -58,3 +58,59 @@ include more than zero-fill faults. CPU ticks, scheduling picks, GPU and
 governor state are system-wide. They cannot establish worker affinity.
 Counters are sampled sequentially, and intervals can include setup, pauses
 and buffered output. Compare against uninstrumented controls.
+
+## Oryon latency probe
+
+Build in this directory on an arm64 Mac. The executable needs no privileges or
+input files. Allow about 272 MiB for the largest ring and its shuffle array.
+The Python tests build optimized and ASan/UBSan variants and run full sweeps.
+
+```sh
+clang -arch arm64 -O3 -Wall -Wextra -Werror oryon_tlb_lat_probe.c -o tlb
+./tlb --self-test
+./tlb
+./tlb --json > latency.json
+python3 test-oryon-tlb-lat-probe.py -v
+```
+
+`--self-test` checks single-cycle rings, unaligned large clears, DCZID decoding
+and CPU labels. `--json` writes one array of records, also with `--self-test`.
+Exit 1 indicates a failed check or runtime error and 2 a usage error. An
+unavailable instruction or rejected superpage request has its own status.
+Compare repeated optimized runs with similar temperature, workload and clocks.
+Sanitizers affect timing, fault counts and libc calls.
+
+- **chase** uses one shuffled cycle, a warm lap, then whole timed laps.
+  `line` covers every 64-byte slot. `sparse` visits one line per 4096-byte
+  region, rotating offsets to reduce set conflicts. `packed` replays that
+  permutation with one node per reported cache line. `span_kib` names the
+  original sweep point, while `nodes * stride` gives the actual allocation.
+  `pages` uses the local VM page size. Compare sparse minus packed to screen for
+  translation pressure. Dense and sparse cover the same address span with
+  very different data footprints. No subtraction isolates a stage-2 miss.
+  `cycles_est` assumes one cycle per dependent ADD and uses the mean of
+  adjacent 200,000-ADD samples. Check CPU endpoints and both MHz estimates.
+- **touch** writes one byte per 4096 bytes. `span_gbs` counts address span
+  in decimal GB/s. `ns_fault` divides elapsed time by the task fault delta
+  and is -1 for zero or unavailable counts. `faults=-1` means unavailable.
+  Compare fresh mappings with a second pass on prefaulted pages. Advice
+  can succeed without immediate reclamation. **vm** includes advice status,
+  separate timings and the combined map, first write and unmap rate.
+  `superpage_2mb.kr` is the Mach result. A successful request alone cannot
+  establish hardware leaf size.
+- **system** reports the commpage capability word as two unsigned halves,
+  cache and page sizes, Mach frequency, raw CNTFRQ and checked ZVA extent.
+  A nonzero signal records a failed optional instruction probe and
+  `zva_signal=-1` means skipped. **primitive** gives elapsed ns per iteration
+  including loop cost. ZVA targets a hot block, the lock includes unlock,
+  and SEVL supplies an event before WFE. Latency alone cannot identify a
+  hypervisor exit. **library** reports verified decimal payload GB/s.
+- **ping** uses one pair and two padded mailboxes. Each name gives the
+  poll and publish instructions in order. The last variant matches the
+  v1.1 atomic primitives. `one_way_est_ns` halves a full round trip.
+  `same_cluster_est` uses piano's 0–5 and 6–7 grouping only on a matching
+  4 KiB 6+2 layout. Values 1 and 0 mean same and different clusters at
+  distinct stable endpoints. Ignore -1 for placement analysis. Darwin
+  can migrate either worker within the timed loop. Six trials per protocol
+  run in rotating order with bounded extra attempts on piano. If there are
+  no valid same-cluster trials, report placement as unresolved.

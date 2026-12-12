@@ -50,6 +50,9 @@ class Probe(unittest.TestCase):
         meta = select("system", "arm64")[0]
         self.assertEqual(meta["page_bytes"], os.sysconf("SC_PAGE_SIZE"))
         access = select("system", "access")[0]
+        self.assertAlmostEqual(access["mach_hz"] * meta["ns_tick"] / 1e9, 1)
+        if not access["cntfrq_signal"]:
+            self.assertGreater(access["cntfrq_hz"], 0)
         primitives = {r["name"] for r in select("primitive") if r["ns_op"] > 0}
         self.assertTrue({"loop", "mach_absolute_time", "yield", "dsb_ish", "isb",
                          "unfair_lock_unlock"} <= primitives)
@@ -100,7 +103,7 @@ class Probe(unittest.TestCase):
         if not select("system", "pair")[0]["lse_signal"]:
             protocols += ["ldar_ldaddal", "ldaddal_swpal"]
         for name in protocols:
-            self.assertEqual({r["trial"] for r in select("ping", name)}, set(range(6)))
+            self.assertTrue(set(range(6)) <= {r["trial"] for r in select("ping", name)})
             for r in select("ping", name):
                 self.assertGreater(r["roundtrip_ns"], 0)
                 self.assertTrue(math.isclose(r["roundtrip_ns"], 2 * r["one_way_est_ns"],
