@@ -1222,6 +1222,12 @@ void test_user_options(const std::filesystem::path& root)
     std::filesystem::permissions(directory, std::filesystem::perms::others_write, std::filesystem::perm_options::add);
     CHECK(DirectShaderCache::user_options(false).directory.empty());
     std::filesystem::permissions(directory, std::filesystem::perms::owner_all);
+    CHECK(!setenv("IR3_SHADER_OVERRIDE_PATH", directory.c_str(), 1));
+    DirectShaderCache debug(DirectShaderCache::user_options(false));
+    CHECK(!debug.persistent());
+    CHECK(!debug.store(key_of(17), make_shader(7, 4096).meta));
+    CHECK(!debug.load(key_of(17)));
+    CHECK(!unsetenv("IR3_SHADER_OVERRIDE_PATH"));
     CHECK(!setenv("PIANO_DIRECT_SHADER_CACHE", "0", 1));
     CHECK(DirectShaderCache::user_options(false).directory.empty());
 }

@@ -114,6 +114,8 @@ public:
         uint64_t max_entries = 4096;
         // Limit of the shader binaries held in memory. 0 leaves it unset.
         uint64_t max_memory_bytes = 64u << 20;
+        // Mesa debugging can substitute mutable code behind a fixed input key.
+        bool bypass = false;
     };
 
     static Options user_options(bool render);

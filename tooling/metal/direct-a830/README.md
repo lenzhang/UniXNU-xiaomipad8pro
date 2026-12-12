@@ -47,7 +47,8 @@ entries or 256 MiB under the user's system cache directory in
 `PIANO_DIRECT_SHADER_CACHE_DIR` or `PIANO_DIRECT_RENDER_CACHE_DIR` before
 creating an engine to choose a different directory. New directories use mode
 0700. Unavailable or unsafe locations and `PIANO_DIRECT_SHADER_CACHE=0` leave
-only the memory cache active. Keys include a digest of the staged compiler
+only the memory cache active. Mesa shader overrides, bisection and compiler
+debugging bypass artifact storage and lookup. Keys include a digest of the staged compiler
 sources, Mesa revision and patch, AIR archive, ABI headers and target settings.
 
 The Direct exit summary counts artifact lookups in `cache_hits` and

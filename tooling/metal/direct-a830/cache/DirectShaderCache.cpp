@@ -450,6 +450,17 @@ void scan(State& state)
 DirectShaderCache::Options DirectShaderCache::user_options(bool render)
 {
     Options options;
+    // These Mesa development modes may replace the compiler's input or
+    // output, change optimizations, or require per-invocation diagnostics.
+    for (const char* name : {"IR3_SHADER_OVERRIDE_PATH", "IR3_SHADER_DEBUG", "NIR_DEBUG",
+                             "IR3_SHADER_BISECT_LO", "IR3_SHADER_BISECT_HI",
+                             "NIR_SHADER_BISECT_LO", "NIR_SHADER_BISECT_HI",
+                             "MESA_SPIRV_READ_PATH", "MESA_SPIRV_DUMP_PATH", "MESA_SPIRV_DEBUG"}) {
+        if (const char* value = std::getenv(name); value && *value) {
+            options.bypass = true;
+            return options;
+        }
+    }
     const char* enabled = std::getenv("PIANO_DIRECT_SHADER_CACHE");
     if (enabled && std::string_view(enabled) == "0")
         return options;
@@ -496,7 +507,7 @@ DirectShaderCache::Options DirectShaderCache::user_options(bool render)
 detail::DirectShaderCacheState::DirectShaderCacheState(DirectShaderCache::Options&& value)
     : options(std::move(value))
 {
-    if (options.directory.empty())
+    if (options.bypass || options.directory.empty())
         persistent = false;
     else
         scan(*this);
@@ -544,7 +555,7 @@ std::optional<DirectShaderKey> make_direct_shader_key(const DirectShaderKeyInput
     put_u64(material, input.links.size());
     for (const auto& link : input.links) {
         put_bytes(material, std::as_bytes(std::span(link.input, link.bytes)));
-        put_text(material, link.entry);
+        put_text(material, link.entry ? link.entry : "");
         put_text(material, link.specialized_name ? link.specialized_name : "");
         put_u32(material, link.visibility);
         constants({link.constants, link.constant_count});
@@ -644,6 +655,10 @@ std::shared_ptr<const DirectCachedShader> DirectShaderCache::load(const DirectSh
 {
     State& state = *state_;
     std::lock_guard lock(state.mutex);
+    if (state.options.bypass) {
+        ++state.stats.misses;
+        return nullptr;
+    }
     if (Entry* entry = find_entry(state, key); entry && entry->memory) {
         touch(state, *entry);
         ++state.stats.hits;
@@ -683,6 +698,8 @@ std::shared_ptr<const DirectCachedShader> DirectShaderCache::load(const DirectSh
 bool DirectShaderCache::store(const DirectShaderKey& key, const piano_direct_shader& shader)
 {
     State& state = *state_;
+    if (state.options.bypass)
+        return false;
     const FileHeader header = format::encode(shader, key.bytes);
     if (!shader.binary || !format::metadata_is_valid(header)) {
         std::lock_guard lock(state.mutex);
