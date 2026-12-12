@@ -21,7 +21,7 @@ enum {
     /* the protocol */
     kHandleRemotectl = 0, kHandleInit = 1, kHandleListener = 3,
     kLocalRemotectl = 0, kLocalStd = 1, kLocalMem = 2,
-    kMethodAttach = 0, kMethodRelease = 1, kMethodMmap = 4, kMethodInit2 = 3, kMethodNext2 = 4, kMethodOpen = 0, kMethodClose = 1,
+    kMethodCreateStatic = 8, kMethodAttach = 0, kMethodRelease = 1, kMethodMmap = 4, kMethodInit2 = 3, kMethodNext2 = 4, kMethodOpen = 0, kMethodClose = 1,
     kExtended = 31,                    /* the method id is the first word of in buffer 0 */
     kFdBytes = 16 * 8, kCrcBytes = 64 * 4,
     kPage = 0x1000,
@@ -196,7 +196,8 @@ static int invoke(SsrCore *c, int kernel, uint32_t handle, uint32_t sc, const Ar
     const int page = n || (c->frame & SSR_FRAME_META);
     uint8_t message[SSR_MESSAGE];
     c->next_id = c->next_id >= 255 ? 1 : c->next_id + 1;
-    const uint64_t ctx = (uint64_t)c->next_id << (c->frame & SSR_FRAME_CTX4 ? 4 : 8) | SSR_PD_SENSORS;
+    const uint32_t pd = c->audio_heap_bytes ? SSR_PD_AUDIO : SSR_PD_SENSORS;
+    const uint64_t ctx = (uint64_t)c->next_id << (c->frame & SSR_FRAME_CTX4 ? 4 : 8) | pd;
     if (page) metadata(c, args, n);
     put32(message, kernel ? 0 : c->cfg.process);
     put32(message + 4, c->frame & SSR_FRAME_TID ? c->cfg.process + SSR_TID_OFFSET : c->cfg.process);
@@ -357,6 +358,8 @@ static int32_t std_open(SsrCore *c, const Buf *name, const Buf *mode, uint32_t *
     char path[SSP_PATH];
     if (!text_arg(name) || !text_arg(mode)) return SSR_EBADPARM;
     if (write_mode(mode)) return refuse(c, "write open", name);
+    if (c->audio_heap_bytes && same((const char *)name->p, PIANO_FLUENCE_SO))
+        return open_entry(c, PIANO_FLUENCE_PATH, 0, fd);
     if (ssp_path((const char *)name->p, name->n, path, sizeof path) < 0) return SSR_EFAILED;
     const int index = ssp_find(&c->pack, path);
     if (index < 0) {
@@ -909,7 +912,7 @@ static void release(SsrCore *c)
     const Arg arg = {kPrimIn, 4};
     const int rc = invoke(c, 1, kHandleInit, SC(kMethodRelease, 1, 0), &arg, kInvokeMs, &value);
     c->status.release = rc ? SSR_RELEASE_UNANSWERED : value ? SSR_RELEASE_REFUSED : SSR_RELEASE_DONE;
-    begin(c, &t, rc ? "release not answered" : value ? "release answered with an error" : "released the sensors PD's session");
+    begin(c, &t, rc ? "release not answered" : value ? "release answered with an error" : c->audio_heap_bytes ? "released the audio PD's session" : "released the sensors PD's session");
     snt_kd(&t, "rc", rc);
     snt_kd(&t, "value", value);
     snt_kd(&t, "ms", (int64_t)(now(c) - c->attached_ms));
@@ -960,6 +963,23 @@ static void forget_session(SsrCore *c)
     c->attached = 0;                              /* the link went away: the DSP's side of the session is gone with it */
 }
 
+/* Linux fastrpc_init_create_static_process: three input buffers, not
+ * INIT_ATTACH_SNS. Only the metadata uses a context-bank tag. The remote
+ * heap is a physical range retained by the static PD for its lifetime. */
+static int create_audio(SsrCore *c, int32_t *value)
+{
+    static const uint8_t name[] = "audiopd";
+    uint8_t *p = c->cfg.arena + kPrimIn;
+    sar_put32(p, c->cfg.process);
+    sar_put32(p + 4, sizeof name);
+    sar_put32(p + 8, 1);
+    sar_write(p + 16, name, sizeof name);
+    sar_put64(p + 32, c->audio_heap_pa);
+    sar_put64(p + 40, c->audio_heap_bytes);
+    const Arg args[] = {{kPrimIn, 12}, {kPrimIn + 16, sizeof name}, {kPrimIn + 32, 16}};
+    return invoke(c, 1, kHandleInit, SC(kMethodCreateStatic, 3, 0), args, kInvokeMs, value);
+}
+
 static int attach(SsrCore *c)
 {
     SntText t;
@@ -979,7 +999,11 @@ static int attach(SsrCore *c)
     sar_put32(c->cfg.arena + kPrimIn, c->cfg.process);
     const Arg arg = {kPrimIn, 4};
     c->status.attaches++;
-    const int rc = invoke(c, 1, kHandleInit, SC(kMethodAttach, 1, 0), &arg, kInvokeMs, &value);
+    const int rc = c->audio_heap_bytes ? create_audio(c, &value) :
+        invoke(c, 1, kHandleInit, SC(kMethodAttach, 1, 0), &arg, kInvokeMs, &value);
+    /* Never offer the same heap twice, even after a lost answer. */
+    if (c->audio_heap_bytes && (rc || value))
+        return stop(c, SsrStAttach, rc ? rc : value, "audio PD create-static failed");
     if (rc == InvokeLink) return 1;
     if (!rc && !value) {
         c->status.stage = SsrStAttach;
@@ -988,7 +1012,7 @@ static int attach(SsrCore *c)
         c->attached = 1;
         c->attached_ms = now(c);
         if (ordinary(c)) {
-            begin(c, &t, "attached to the sensors PD");
+            begin(c, &t, c->audio_heap_bytes ? "attached to the audio PD" : "attached to the sensors PD");
             snt_kx(&t, "pa", c->cfg.arena_pa);
             snt_kd(&t, "bank", c->cfg.bank);
             snt_kd(&t, "ms", (int64_t)(at - c->started_ms));
@@ -1129,6 +1153,24 @@ void ssr_core_init(SsrCore *c, const SsrOps *ops, const SsrConfig *config)
     snt_str(&t, SSR_LIBRARY_PATH);
 }
 
+int ssr_core_audio(SsrCore *c, uint32_t module_bytes, uint64_t heap_pa, uint32_t heap_bytes)
+{
+    const uint64_t pa = c->cfg.arena_pa;
+    if (!module_bytes || !heap_bytes || !heap_pa || !c->cfg.arena || !c->cfg.bounce || !c->cfg.shadow ||
+        c->cfg.arena_size < SSR_CALL_BYTES || (pa | heap_pa | heap_bytes) & (kPage - 1) ||
+        pa > 0x100000000ull - c->cfg.arena_size || heap_pa > 0x100000000ull - heap_bytes ||
+        (pa < heap_pa + heap_bytes && heap_pa < pa + c->cfg.arena_size)) return -1;
+    c->audio_heap_pa = heap_pa;
+    c->audio_heap_bytes = heap_bytes;
+    /* Build a single read-only entry in memory. File offset zero is the
+     * beginning of the verified ELF, no vendor directory or user paths. */
+    put64(c->audio_table + 8, module_bytes);
+    copy(c->audio_table + SSP_ENTRY, (const uint8_t *)PIANO_FLUENCE_PATH, sizeof PIANO_FLUENCE_PATH);
+    c->pack = (SspPack){c->audio_table, 1, sizeof PIANO_FLUENCE_PATH, module_bytes};
+    c->pack_done = 1;
+    return 0;
+}
+
 int ssr_core_step(SsrCore *c)
 {
     SntText t;
@@ -1138,6 +1180,10 @@ int ssr_core_step(SsrCore *c)
         if (c->phase > PhaseChannel && c->phase != PhaseStopped) {
             begin(c, &t, "channel went away: the session is over");
             end(c);
+            if (c->audio_heap_bytes) {
+                c->attached = 0;
+                return stop(c, SsrStChannel, InvokeLink, "audio PD lost its link");
+            }
             forget_session(c);
             c->phase = PhaseChannel;
             c->status.stage = SsrStChannel;

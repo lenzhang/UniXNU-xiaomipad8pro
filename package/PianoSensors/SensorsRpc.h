@@ -63,6 +63,7 @@
 #define SENSORS_RPC_H
 #include <stdint.h>
 #include "SensorsPack.h"
+#include "../include/PianoAudioPd.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -72,6 +73,11 @@ extern "C" {
 #define SSR_INTENT_COUNT 24u            /* PAGANI_ADSP_MAX_INTENTS (Android offers 64) */
 #define SSR_CONTEXT_BANK 4u             /* compute-cb@2 reg, the sensors PD's (Android): bits 39:32 of every address the DSP gets */
 #define SSR_PD_SENSORS 2u
+#define SSR_PD_AUDIO 1u     /* Linux USER_PD for INIT_CREATE_STATIC */
+static inline int ssr_audio_response(const uint8_t *data, uint32_t length)
+{
+    return length >= 12 && (data[0] & 0xfu) == SSR_PD_AUDIO;
+}
 #define SSR_MESSAGE 40u
 #define SSR_ARENA_BYTES 0x800000u       /* the arena: 2 MiB for the calls (blobs up to about 1.9 MiB), the rest the DSP's heap (apps_mem) */
 #define SSR_CALL_BYTES 0x200000u
@@ -184,6 +190,11 @@ typedef struct {
     uint32_t tries;
     int pack_done, prepared;
     SspPack pack;
+    /* Audio PD only. Its remote heap is distinct from the invoke arena and
+     * apps_mem pages. No sensor files are visible to the audio session. */
+    uint64_t audio_heap_pa;
+    uint32_t audio_heap_bytes;
+    uint8_t audio_table[SSP_ENTRY + sizeof PIANO_FLUENCE_PATH];
     SsrFile file[SSR_FILES];
     SsrDir dir[SSR_DIRS];
     uint32_t heap_used;
@@ -204,6 +215,8 @@ typedef struct {
 } SsrCore;
 
 void ssr_core_init(SsrCore *c, const SsrOps *ops, const SsrConfig *config);
+/* After init and before publishing the core. pack_read addresses the verified module directly. */
+int ssr_core_audio(SsrCore *c, uint32_t module_bytes, uint64_t heap_pa, uint32_t heap_bytes);
 /* On the DSP thread: the channel's state, a message of the channel. They only record; the glue wakes the thread. */
 void ssr_core_channel(SsrCore *c, int up);
 void ssr_core_receive(SsrCore *c, const uint8_t *data, uint32_t length);

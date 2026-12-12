@@ -55,6 +55,9 @@ static struct {
 } dsp;
 
 static int link_stop;
+static int audio;
+#define AUDIO_HEAP 0x9bc00000ull
+#define HEAP_BYTES 0x400000u
 static uint8_t first_message[40], first_metadata[64];
 static int have_first;
 
@@ -163,6 +166,7 @@ static void respond(uint64_t ctx, int32_t value)
     uint8_t r[12];
     wr64(r, ctx);
     wr32(r + 8, (uint32_t)value);
+    CHECK(ssr_audio_response(r, sizeof r) == audio);
     ssr_core_receive(&core, r, sizeof r);
 }
 
@@ -182,10 +186,23 @@ static int op_send(void *x, const uint8_t *m, uint32_t length)
         memcpy(first_message, m, 40);
         memcpy(first_metadata, arena, 40);
     }
-    CHECK((ctx & 0xff) == SSR_PD_SENSORS && ctx >> 8 && ctx >> 16 == 0 && tid == PROCESS && !(sc & 0xff) && !(sc >> 29));
+    CHECK((ctx & 0xff) == (audio ? 1u : SSR_PD_SENSORS) && ctx >> 8 && ctx >> 16 == 0 && tid == PROCESS && !(sc & 0xff) && !(sc >> 29));
     views(addr, size, in + out, v);                      /* as Linux: the metadata page also with no buffers (PianoSensors) */
     if (dsp.order < 8) dsp.last_order[dsp.order++] = handle << 8 | method;
-    if (handle == 1 && method == 0) {                    /* attach */
+    if (handle == 1 && method == 8) {
+        CHECK(audio && pid == 0 && in == 3 && !out && v[0].length == 12 && v[1].length == 8 && v[2].length == 16);
+        CHECK(rd32(v[0].p) == PROCESS && rd32(v[0].p + 4) == 8 && rd32(v[0].p + 8) == 1);
+        CHECK(!memcmp(v[1].p, "audiopd", 8));
+        CHECK(rd64(v[2].p) == AUDIO_HEAP && rd64(v[2].p + 8) == HEAP_BYTES);
+        CHECK(++dsp.attaches == 1);
+        if (!dsp.ignore_attach) {
+            if (!dsp.refuse_attach) dsp.attached = PROCESS;
+            respond(ctx, dsp.refuse_attach);
+        }
+        return 0;
+    }
+    if (handle == 1 && method == 0) {
+        CHECK(!audio);                    /* attach */
         CHECK(pid == 0 && in == 1 && out == 0 && v[0].length == 4);
         dsp.attaches++;
         if (dsp.ignore_attach) {dsp.ignore_attach--; return 0;}
@@ -1118,6 +1135,43 @@ static void tool_pack(const char *path)
     finish(thread);
 }
 
+static void audio_pd(void)
+{
+    pthread_t thread;
+    audio = 1;
+    start(0);
+    CHECK(!ssr_audio_response(NULL, 0));
+    CHECK(ssr_core_audio(&core, 12, ARENA_PA, HEAP_BYTES) < 0);
+    CHECK(ssr_core_audio(&core, 12, 0xfffff000u, HEAP_BYTES) < 0);
+    CHECK(ssr_core_audio(&core, 0, AUDIO_HEAP, HEAP_BYTES) < 0);
+    pack_bytes = (const uint8_t *)"module\0bytes";
+    pack_length = 12;
+    CHECK(!ssr_core_audio(&core, pack_length, AUDIO_HEAP, HEAP_BYTES));
+    pthread_create(&thread, 0, service, 0);
+    ssr_core_channel(&core, 1);
+    CHECK(await_next2() && dsp.attaches == 1 && logged("attached to the audio PD"));
+    uint32_t std, fd, got, eof;
+    CHECK(!remotectl_open("apps_std", &std));
+    CHECK(!std_fopen_env("ADSP_LIBRARY_PATH", PIANO_FLUENCE_SO, "rb", &fd));
+    CHECK(!std_fread(fd, 20, &got, &eof) && got == 12 && eof && !memcmp(reply.out[1], pack_bytes, 12));
+    CHECK(!std_one(3, fd));
+    CHECK(!std_fopen(PIANO_FLUENCE_PATH, "rb", &fd) && !std_one(3, fd));
+    CHECK(!std_fopen(PIANO_FLUENCE_SO, "rb", &fd) && !std_one(3, fd));
+    CHECK(std_fopen(PIANO_FLUENCE_PATH, "wb", &fd) == SSR_EUNSUPPORTED);
+    CHECK(std_fopen("/vendor/etc/sensors/sns_reg_config", "r", &fd) == SSR_EFAILED);
+    finish(thread);
+    for (int lost = 0; lost < 2; ++lost) {
+        start(0);
+        CHECK(!ssr_core_audio(&core, 12, AUDIO_HEAP, HEAP_BYTES));
+        dsp.ignore_attach = lost;
+        dsp.refuse_attach = 1;
+        ssr_core_channel(&core, 1);
+        CHECK(ssr_core_step(&core) && !ssr_core_step(&core));
+        CHECK(core.status.stage == -SsrStAttach && dsp.attaches == 1 && !dsp.opens);
+    }
+    audio = 0;
+}
+
 int main(int argc, char **argv)
 {
     arena = malloc(SSR_ARENA_BYTES);
@@ -1125,6 +1179,7 @@ int main(int argc, char **argv)
     paths();
     pack_tables();
     bring_up();
+    audio_pd();
     failures();
     rationing();
     fuzz();
