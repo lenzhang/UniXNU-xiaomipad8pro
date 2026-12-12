@@ -69,6 +69,17 @@ check covers the combined access. A scalar ISAM read can reuse the AIR
 proof when its fallback is word zero in a view with a complete first
 word. Streaming loads keep their own checks.
 
+Repeated masked reads of the same constant vector in an immutable ISAM
+view share a separately bounds-checked load. Each original result select
+stays in place. After scalarization, a guarded component can reuse a
+dominating result with the same condition, slot, offset, width, channel
+and zero fallback. To lift a read out of a one-sided branch, the compiler
+rechecks the current address against the view's own length. A packed byte
+below the word-truncated length lies in a complete word. Only integer
+address operations, immutable length reads, descriptors and these proven
+loads move. Large groups of lifted reads discourage loop unrolling to
+limit register pressure.
+
 On compact linear tiles, `tile_liveness.h` follows inactive feedback
 through ALU operations and phis. It stops at a proven mask and rejects
 unmasked observations, including transfers to another lane. Loop-carried
@@ -128,6 +139,18 @@ workgroup barriers and the final shared write stay in place. For guarded
 stores the pass checks disjointness across all possible writers, even
 those whose predicates might be false. Mixed fences and atomic votes
 remain intact.
+
+When a five-step inclusive scan and five-step butterfly add the same
+boolean input, the compiler can count bits in each 32-lane half of a
+64-lane ballot. The scan counts through the current lane. A separate
+16-lane count preserves the last shared store. The proof checks every
+lane enable and peer at each step. The native Metal counts test compares
+both recurrences and the mask arithmetic with CPU counts.
+
+After vote lowering, two shared-only workgroup joins can collapse into
+one along a unique forward path containing only arithmetic, constants,
+phis and a possible loop exit. A merge, backedge, memory access or
+subgroup operation stops this search.
 
 For eligible read-only scalar inputs, the full byte-range check selects a
 safe address before the load and zeroes an invalid result. ISAM uses the
