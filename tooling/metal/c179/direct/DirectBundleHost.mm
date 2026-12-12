@@ -36,6 +36,7 @@ using namespace piano::a830;
 - (void)initWorkarounds;
 - (void)initLogBufferResidencySet;
 - (BOOL)_registerInterestNotification;
+- (BOOL)supportsExtendedXR10Formats;
 - (id)_deviceWrapper;
 - (void)_setDeviceWrapper:(id)wrapper;
 - (unsigned)acceleratorPort;
@@ -296,12 +297,13 @@ void rayTracingCase(id<MTLDevice> device, NSString* bundle, NSString* fixtures, 
 
 struct PixelSurface {
     PixelSurface(unsigned w, unsigned h, bool half)
+        : PixelSurface(w, h, half ? present::kFourccRgba16f : present::kFourccBgra8, half ? 8 : 4) {}
+    PixelSurface(unsigned w, unsigned h, uint32_t code, unsigned pixel)
     {
-        const unsigned pixel = half ? 8 : 4;
         NSDictionary* properties = @{
             (__bridge NSString*)kIOSurfaceWidth: @(w),
             (__bridge NSString*)kIOSurfaceHeight: @(h),
-            (__bridge NSString*)kIOSurfacePixelFormat: @(half ? present::kFourccRgba16f : present::kFourccBgra8),
+            (__bridge NSString*)kIOSurfacePixelFormat: @(code),
             (__bridge NSString*)kIOSurfaceBytesPerElement: @(pixel),
             (__bridge NSString*)kIOSurfaceBytesPerRow: @((w * pixel + 63) & ~63u),
         };
@@ -350,7 +352,7 @@ id<MTLRenderPipelineState> renderPipeline(id<MTLDevice> device, id<MTLLibrary> s
 }
 
 void encodeRender(id<MTLDevice> device, id<MTLCommandBuffer> commands, id<MTLLibrary> shaders,
-                  id<MTLTexture> target, bool mesh, bool msaa, bool textured)
+                  id<MTLTexture> target, bool mesh, bool msaa, bool textured, id<MTLTexture> source = nil)
 {
     auto pipeline = renderPipeline(device, shaders, target.pixelFormat, mesh, msaa, textured);
     auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -395,7 +397,7 @@ void encodeRender(id<MTLDevice> device, id<MTLCommandBuffer> commands, id<MTLLib
         auto* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:8 height:8 mipmapped:NO];
         d.storageMode = MTLStorageModeShared;
         d.usage = MTLTextureUsageShaderRead;
-        auto texture = [device newTextureWithDescriptor:d];
+        auto texture = source ?: [device newTextureWithDescriptor:d];
         auto* s = [MTLSamplerDescriptor new];
         s.minFilter = MTLSamplerMinMagFilterLinear;
         [encoder setFragmentTexture:texture atIndex:0];
@@ -448,6 +450,52 @@ id<MTLTexture> makeTarget(id<MTLDevice> device, const PixelSurface& surface)
 @end
 
 namespace {
+void xrCase(id<MTLDevice> device, id<MTLLibrary> shaders)
+{
+    require(![(id)device supportsExtendedXR10Formats], "XR10 sampling must keep SDR device capabilities");
+    PixelSurface output(64, 32, false);
+    auto target = makeTarget(device, output);
+    auto queue = [device newCommandQueue];
+    for (const auto format : {MTLPixelFormatBGR10_XR, MTLPixelFormatBGRA10_XR}) {
+        const bool packed = format == MTLPixelFormatBGR10_XR;
+        const unsigned bytes = packed ? 4 : 8;
+        const std::array codes{0, packed ? 'w30r' : 'w40a', packed ? '&w3r' : '&w4a'};
+        auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:17 height:5 mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead;
+        desc.storageMode = MTLStorageModeShared;
+        for (auto code : codes) {
+            id<MTLTexture> input;
+            if (code) {
+                PixelSurface source(17, 5, code, bytes);
+                input = [device newTextureWithDescriptor:desc iosurface:source.surface plane:0];
+                require(input && input.iosurface == source.surface && !input.iosurfacePlane &&
+                        input.bufferBytesPerRow == IOSurfaceGetBytesPerRow(source.surface),
+                        "retain sampled XR10 IOSurface and exact plane pitch");
+            } else {
+                input = [device newTextureWithDescriptor:desc];
+            }
+            require(input && input.pixelFormat == format, "create sampled XR10 texture");
+            const uint64_t pixel = packed ? 0xc81dfe00u : 0x9fc02040df808000ull;
+            uint64_t result = 0;
+            const auto region = MTLRegionMake2D(16, 4, 1, 1);
+            [input replaceRegion:region mipmapLevel:0 withBytes:&pixel bytesPerRow:bytes];
+            [input getBytes:&result bytesPerRow:bytes fromRegion:region mipmapLevel:0];
+            require(result == pixel, "XR10 raw bytes survive shared texture transfer");
+            if (code) {
+                auto* base = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(input.iosurface));
+                require(!std::memcmp(base + input.bufferBytesPerRow * 4 + 16 * bytes, &pixel, bytes),
+                        "Direct XR10 texture aliases the client IOSurface");
+            }
+            auto command = [queue commandBuffer];
+            encodeRender(device, command, shaders, target, false, false, true, input);
+            finish(command);
+        }
+    }
+    const auto stats = readStats();
+    require(stats.draws == 6 && !stats.blits, "six XR10 composites without conversion blits");
+    puts("XR10 SDR capability off, two owned textures and four IOSurface aliases sampled");
+}
+
 void renderCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view scenario)
 {
     const bool hdr = scenario == "hdr";
@@ -1540,6 +1588,8 @@ int main(int argc, char** argv)
             } else if (scenario == "real-mtldevice") {
                 registrationCase(device);
                 finish([[device newCommandQueue] commandBuffer]);
+            } else if (scenario == "xr10") {
+                xrCase(device, library(device, argv[2]));
             } else if (scenario == "drawable") {
                 drawableCase(device);
             } else if (scenario == "large-buffer") {
