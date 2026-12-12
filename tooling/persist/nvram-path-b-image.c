@@ -83,6 +83,7 @@ int main(int argc, char **argv)
     }
     if (argc != 7 || (strcmp(argv[1], "prepare") && strcmp(argv[1], "install") && strcmp(argv[1], "capture"))) {
         fprintf(stderr, "usage: %s prepare|install|capture LUN0.img DATA_PARTITION_NUMBER DATA_LBA BINDING.bin REGION.bin\n", argv[0]);
+        fprintf(stderr, "       %s qualify BINDING.bin REGION.bin < PROXY.bin\n", argv[0]);
         return 2;
     }
     int install = !strcmp(argv[1], "install");

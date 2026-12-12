@@ -704,7 +704,14 @@ def qualify(a, ev, runtime, binding):
         result = runtime.checked_command(session, command)
         need(result.returncode == 0, f'installed NVRAM operation failed (status {result.returncode})')
 
-    def durable(session, minimum, value):
+    def sync_and_wait(session, minimum, value):
+        # CHRP returns the controller's write status, including Busy for a
+        # queued snapshot. nvram can report a command error in that case.
+        # A session guard or transport failure still stops the run.
+        result = runtime.checked_command(session, f'{NVRAM} -s')
+        need(result.returncode in (0, 1), f'installed sync request failed (status {result.returncode})')
+        ev.record('waiting for exact durable NVRAM receipt', sync_status=result.returncode)
+
         def poll():
             need(runtime.session() == session, 'boot changed while waiting for a durable transaction')
             snap = runtime.controller()
@@ -718,8 +725,7 @@ def qualify(a, ev, runtime, binding):
     ev.begin_mutation()
     mutate(before, f'{NVRAM} {KEY}={nonce}')
     need(runtime.marker() == nonce, 'NVRAM did not accept the exact nonce')
-    mutate(before, f'{NVRAM} -s')
-    saved = durable(before, original['sequence'], nonce)
+    saved = sync_and_wait(before, original['sequence'], nonce)
     ev.record('nonce durably committed', controller=saved)
     ev.record('requesting shutdown -r now', bootsessionuuid=before)
     reboot = runtime.checked_command(before, '/sbin/shutdown -r now')
@@ -747,8 +753,7 @@ def qualify(a, ev, runtime, binding):
     ev.record('requesting deletion of the qualification marker', bootsessionuuid=after)
     mutate(after, f'{NVRAM} -d {KEY}')
     need(runtime.marker() is None, 'qualification key is still visible after deletion')
-    mutate(after, f'{NVRAM} -s')
-    cleaned = durable(after, current['sequence'], '')
+    cleaned = sync_and_wait(after, current['sequence'], '')
     need(runtime.marker() is None and runtime.session() == after, 'deletion did not remain effective on the verified boot')
     ev.record('PASS: persistence verified and deletion durably committed', controller=cleaned,
               bootsessionuuid_before=before, bootsessionuuid_after=after)

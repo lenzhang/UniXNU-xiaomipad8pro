@@ -431,8 +431,10 @@ class FakeBoot(q.Runtime):
             self.memory = command.split('=', 1)[1]
             return self.out()
         if command == f'{q.NVRAM} -s':
-            self.pending = True
-            return self.out()
+            if self.fault == 'session_guard':
+                return self.out(code=77)
+            self.pending = self.fault != 'failed_sync'
+            return self.out(code=int(self.fault in ('busy', 'failed_sync')))
         if command == f'{q.NVRAM} -d {q.KEY}':
             self.memory = None
             return self.out()
@@ -471,6 +473,23 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual((events[-1]['bootsessionuuid_before'], events[-1]['bootsessionuuid_after']), (BOOT1, BOOT2))
         self.assertEqual(events[-1]['controller']['sequence'], 4)
         self.assertIsNone(self.fake.saved)
+
+    def test_async_sync_requires_receipts_for_write_and_delete(self):
+        self.run_fake('busy')
+        events = [json.loads(line) for line in self.ev.log.read_text().splitlines()]
+        self.assertEqual([e['sync_status'] for e in events if 'sync_status' in e], [1, 1])
+        self.assertEqual(events[-1]['controller']['sequence'], 4)
+        self.assertIsNone(self.fake.saved)
+
+    def test_sync_error_without_receipt_stops_before_shutdown(self):
+        with self.assertRaisesRegex(q.Stop, 'durable NVRAM receipt'):
+            self.run_fake('failed_sync')
+        self.assertFalse(any('shutdown -r' in command for command in self.fake.commands))
+
+    def test_sync_session_guard_is_fatal(self):
+        with self.assertRaisesRegex(q.Stop, 'sync request failed .*77'):
+            self.run_fake('session_guard')
+        self.assertFalse(any('shutdown -r' in command for command in self.fake.commands))
 
     def test_unrelated_commit_does_not_authorize_shutdown(self):
         with self.assertRaisesRegex(q.Stop, 'durable NVRAM receipt'):
