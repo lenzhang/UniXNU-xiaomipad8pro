@@ -88,6 +88,17 @@ static void snapshot(FILE *out, pid_t pid, const char *phase, const char *marker
     else
         fputs("\tNA\tNA", out);
     state_column(out, "machdep.piano_oryon_prime_stats");
+    int census = 0;
+    size_t size = sizeof(census);
+    if (sysctlbyname("machdep.piano_vmfault_census", &census, &size, NULL, 0)) {
+        fputs("\tNA\tNA", out);
+    } else {
+        fprintf(out, "\t%d", census);
+        if (census)
+            state_column(out, "machdep.piano_vmfault_census_stats");
+        else
+            fputs("\tNA", out);
+    }
     fputc('\n', out);
     fflush(out);
 }
@@ -132,7 +143,7 @@ static int trace(FILE *out, pid_t pid, FILE *stream)
     fprintf(out, "# pid=%d mach_timebase=%u/%u clk_tck=%ld\n", pid, tb.numer, tb.denom, sysconf(_SC_CLK_TCK));
     fputs("uptime_ns\tphase\tmarker\tuser_mach\tsystem_mach\tfaults\tpageins\tcow\tcsw\tmach_calls\tunix_calls"
           "\tthreads\trunning\tsystem_cpu_user_system_nice_ticks\tprime_picks\tspill_picks\tcpufreq\tgpu\tgpu_idle_votes"
-          "\tsystem_faults\tsystem_zero_fill_pages\tprime_stats\n", out);
+          "\tsystem_faults\tsystem_zero_fill_pages\tprime_stats\tvmfault_census\tvmfault_stats\n", out);
     const char *phase = "startup";
     snapshot(out, pid, phase, "start");
     char *line = NULL;

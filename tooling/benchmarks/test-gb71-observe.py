@@ -57,6 +57,11 @@ class Observer(unittest.TestCase):
             self.assertNotIn(None, row)
             self.assertIsNotNone(row['gpu_idle_votes'])
             self.assertTrue(row['prime_stats'] == 'NA' or row['prime_stats'].startswith('stats='))
+            self.assertIn(row['vmfault_census'], ('0', '1', 'NA'))
+            if row['vmfault_census'] != '1':
+                self.assertEqual(row['vmfault_stats'], 'NA')
+            else:
+                self.assertIn('enter=', row['vmfault_stats'])
             self.assertGreater(int(row['threads']), 0)
             self.assertGreaterEqual(int(row['faults']), 0)
             for key in ('system_faults', 'system_zero_fill_pages'):
