@@ -21,6 +21,14 @@ diff --git a/src/meson.build b/src/meson.build
 +
 +if get_option('piano-direct-a830')
 +  subdir('piano-direct-a830')
+diff --git a/src/freedreno/common/freedreno_dev_info.py b/src/freedreno/common/freedreno_dev_info.py
+--- a/src/freedreno/common/freedreno_dev_info.py
++++ b/src/freedreno/common/freedreno_dev_info.py
+@@ -117,3 +117,4 @@
+         self.cs_shared_mem_size = cs_shared_mem_size
++        self.compute_lb_size = compute_lb_size
+         self.num_sp_cores  = num_sp_cores
+         self.wave_granularity = wave_granularity
 diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
 --- a/src/freedreno/ir3/ir3.c
 +++ b/src/freedreno/ir3/ir3.c
