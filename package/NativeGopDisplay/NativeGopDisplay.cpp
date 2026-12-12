@@ -56,6 +56,7 @@
 #include "../PianoDp/DpFake.h"                 // D6: the second, RAM-backed test display (piano-dp-fake)
 #include "GopCompose.h"                        // the composition and the swap pipeline (portable, tests/gop_host.cpp)
 #include "GopDirectScanout.h"
+#include "SwapChainTimeline.h"
 #include "GopLayerRoles.h"                     // swap slots -> desktop/cursor roles under MaxNumLayers=2 (tests/gop_host.cpp)
 #include "GopDpHead.h"
 #include "../PianoDp/DpStream.h"
@@ -376,6 +377,12 @@ public:
     IOReturn stop_hardware_gated() override;
     IOReturn last_client_close() override;
     IOReturn swap_begin_gated() override;
+    IOReturn swap_complete_gated() override;
+    IOReturn abort_swap_gated(IOMFBSwapIORequest *, IOMFBSwapIORequestHeadName *, IOMFBSwapCompletionState) override;
+    bool swapActive_gated() const;
+    void swapChanged_gated(uint32_t aborted = 0);
+    void swapEdge_gated(uint64_t now);
+    IOReturn waitForSwap_gated(uint32_t id, uint32_t options, uint64_t deadline);
     IOReturn swap_wait(IOMobileFramebufferUserClient *, unsigned int, unsigned int, unsigned int) override;
     IOReturn swap_submit(IOMFBSwapRec *, IOUserClient *, unsigned int *) override;
     IOReturn verify_swap(IOMFBSwapIORequest *) override;
@@ -606,7 +613,13 @@ private:
     volatile bool fThumbRequested;    // a refresh copy was asked for to take it (a static screen has no new frames)
     uint32_t *fThumbLuma, *fThumbCount;
     uint64_t fTicks, fDropped, fReported;
-    uint64_t fWaitFailures, fWaitReleased;
+    static constexpr size_t kFenceQueueFirst = kSwapQueueFirst + 16; // second TAILQ head, both layouts
+    struct SwapState : gopswap::SwapChainTimeline {
+        unsigned submitting = 0;
+        uint64_t timeouts = 0;
+    };
+    SwapState *fSwapTimeline = nullptr; // retained until free, including sleeping selectors
+    uint64_t fWaitReleased;
     uint64_t fCopies, fCopyNs, fCopyMaxNs, fReadNs, fConvertNs, fWriteNs, fPrepareNs;
     // The family's queue after each swap_begin_gated (a VBL tick, a submission, a deferred completion; GopCompose.h queueTick):
     // fStalled ("ticks stalled"), a swap queued while none is current, which nothing in progress will program (0 expected, as in every
@@ -1988,9 +2001,10 @@ bool NativeGopDisplay::startOnce(IOService *provider)
     fShotDiagnostics = fShotEnabled && PE_parse_boot_argn("piano-dpu-snapshot", &snapshot, sizeof snapshot) && snapshot == 1;
     fShotRegistered = false;
     fShotBusy = {};
+    fSwapTimeline = new SwapState;
     fCopyLock = IOLockAlloc();
     thread_t copier = nullptr;
-    if (!fCopyLock || kernel_thread_start(copyThreadMain, this, &copier) != KERN_SUCCESS) {
+    if (!fSwapTimeline || !fCopyLock || kernel_thread_start(copyThreadMain, this, &copier) != KERN_SUCCESS) {
         GOPLOG("no copy thread\n");
         if (fCopyLock)
             IOLockFree(fCopyLock);
@@ -2259,6 +2273,7 @@ void NativeGopDisplay::releaseDisplayResources()
 
 void NativeGopDisplay::free()
 {
+    delete fSwapTimeline;
     OSSafeReleaseNULL(fModeGate);
     OSSafeReleaseNULL(fModeWorkLoop);
     OSSafeReleaseNULL(fModeIDKey);
@@ -2325,7 +2340,7 @@ bool NativeGopDisplay::start_hardware()
             GOPLOG("no vblank-irq source: the software timer ticks\n");
         }
     }
-    if (fDynamicRefresh) {
+    if (!fExternal || fDynamicRefresh) {
         fModeGate = IOCommandGate::commandGate(this);
         if (!fModeGate || getWorkLoop()->addEventSource(fModeGate) != kIOReturnSuccess) {
             stop_hardware_gated();
@@ -2333,7 +2348,7 @@ bool NativeGopDisplay::start_hardware()
         }
         fModeGateAttached = true;
     }
-    if (fDynamicRefresh || fPhysical) {
+    if (fModeGateAttached || fPhysical) {
         fModeWorkLoop = getWorkLoop();
         fModeWorkLoop->retain();
     }
@@ -2736,6 +2751,7 @@ void NativeGopDisplay::vblankTick(bool fromIrq)
     uint64_t now = mach_absolute_time(), late = 0;
     if (!fromIrq && fDynamicRefresh && (!fVBLDue || now < fVBLDue))
         return;  // a callback from before cancel/rearm cannot consume the new epoch
+    swapEdge_gated(now);
     if (fTimedPresent) {
         if (fromIrq && fVblankArmed && !(fPowerPublished && !fPowerPublishedOn)) {
             const uint64_t stamp = __atomic_load_n(&fTimedVblankStamp, __ATOMIC_ACQUIRE);
@@ -3256,33 +3272,120 @@ IOReturn NativeGopDisplay::swap_begin_gated()
     return fVBL->setTimeoutUS(1000000 / fRefreshHz);
 }
 
-// CoreAnimation asks swap_wait, without blocking, whether its last swaps are done before it composes the next frame. The family
-// answers kIOReturnBusy for the last completed swap as long as no later one replaces it (a display controller is still scanning it
-// out). Here the panel shows a copy, so it is done: told it is busy, WindowServer updated at about 10 frames a second however little
-// it drew (measured with the VM-era display kext). The surfaces themselves stay on their layers (the family hands one back only when a
-// later swap replaces it, and such a swap waits while the copy thread reads it: GopCompose.h admitSwap).
+// The family work loop serializes all three queues, including transfers
+// between the fence and ready lists. A lockless empty snapshot can retire
+// a surface between unlink and enqueue.
+bool NativeGopDisplay::swapActive_gated() const
+{
+    auto *self = const_cast<NativeGopDisplay *>(this);
+    return fSwapTimeline->submitting || at<IOMFBSwapIORequest *>(self, kCurrentSwap) ||
+           at<IOMFBSwapIORequest *>(self, kSwapQueueFirst) || at<IOMFBSwapIORequest *>(self, kFenceQueueFirst);
+}
+
+void NativeGopDisplay::swapChanged_gated(uint32_t aborted)
+{
+    if (!fModeGateAttached || fModeClosing || fExternal)
+        return;
+    fSwapTimeline->syncCompleted(at<uint32_t>(this, kLastCompletedSwap));
+    const bool busy = swapActive_gated();
+    if (aborted)
+        fSwapTimeline->onAbortSwap(aborted, busy);
+    else if (!busy)
+        fSwapTimeline->reconcileIdleQueue();
+    fModeGate->commandWakeup(&fSwapTimeline, false);
+}
+
+IOReturn NativeGopDisplay::abort_swap_gated(IOMFBSwapIORequest *swap, IOMFBSwapIORequestHeadName *head,
+                                            IOMFBSwapCompletionState state)
+{
+    const uint32_t id = swap ? at<uint32_t>(swap, kSwapID) : 0;
+    const IOReturn status = IOMobileFramebufferLegacy::abort_swap_gated(swap, head, state);
+    if (status == kIOReturnSuccess)
+        swapChanged_gated(id);
+    return status;
+}
+
+IOReturn NativeGopDisplay::swap_complete_gated()
+{
+    const IOReturn status = IOMobileFramebufferLegacy::swap_complete_gated();
+    if (status == kIOReturnSuccess)
+        swapChanged_gated();
+    return status;
+}
+
+void NativeGopDisplay::swapEdge_gated(uint64_t now)
+{
+    if (!fModeGateAttached || fModeClosing || fExternal)
+        return;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(now, &ns);
+    fSwapTimeline->noteVblank(0, ns);
+    swapChanged_gated();
+}
+
+IOReturn NativeGopDisplay::waitForSwap_gated(uint32_t id, uint32_t options, uint64_t deadline)
+{
+    const uint64_t entry = fSwapTimeline->vblankCount;
+    for (;;) {
+        if (!fModeGateAttached || fModeClosing || !presentationOnline() ||
+            ((at<uint8_t>(this, kHardwareStarted) & 1u) && !at<uint32_t>(this, kHardwarePowered)))
+            return kIOReturnOffline;
+        // A direct lease can start while a copy waiter sleeps.
+        if (__atomic_load_n(&fDirectMayFetch, __ATOMIC_ACQUIRE))
+            return kIOReturnBusy;
+        fSwapTimeline->syncCompleted(at<uint32_t>(this, kLastCompletedSwap));
+        const bool active = swapActive_gated();
+        if (!active)
+            fSwapTimeline->reconcileIdleQueue();
+        const auto d = fSwapTimeline->evaluate(id, options, 0, entry, active);
+        if (d.verdict == gopswap::WaitVerdict::CompleteNow) {
+            ++fWaitReleased;
+            return kIOReturnSuccess;
+        }
+        if (d.verdict == gopswap::WaitVerdict::NonBlockingBusy)
+            return kIOReturnBusy;
+        const uint64_t now = mach_absolute_time();
+        if (now >= deadline) {
+            ++fSwapTimeline->timeouts;
+            return kIOReturnTimeout;
+        }
+        // An idle panel normally has no tick. Arm a single edge on demand.
+        if (!id && fVblIdle && !fVBLDue && fVBL && !fVblStopped) {
+            fVBLDue = now + refreshAbsoluteTime(goprefresh::periodNs(fRefreshHz));
+            fVBL->wakeAtTime(fVBLDue);
+        }
+        // Atomically release the gate so completion, cancel and stop can run.
+        // Every wake uses the original deadline, even a spurious VBlank.
+        if (fModeGate->commandSleep(&fSwapTimeline, deadline, THREAD_ABORTSAFE) == THREAD_INTERRUPTED)
+            return kIOReturnAborted;
+    }
+}
+
 IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsigned int swapID, unsigned int options, unsigned int timeout)
 {
     if (!presentationOnline())
         return kIOReturnOffline;
-    IOReturn result = IOMobileFramebufferLegacy::swap_wait(client, swapID, options, timeout);
-    if (!presentationOnline())
-        return kIOReturnOffline;
-    const uint32_t waitMode = options & 0x7fffffffu;
-    const uint32_t lastCompleted = __atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE);
-    // Retire every completed timeline entry in wrap-safe order.
-    const bool retiredSwap = lastCompleted != 0 && static_cast<int32_t>(lastCompleted - swapID) >= 0;
-    if (result == kIOReturnBusy && waitMode != 3u && waitMode != 4u && retiredSwap &&
-        !__atomic_load_n(&fDirectMayFetch, __ATOMIC_ACQUIRE)) {
-        fWaitReleased++;
-        return kIOReturnSuccess;
+    const bool power = gopswap::isPowerWaitOption(options);
+    const bool direct = __atomic_load_n(&fDirectMayFetch, __ATOMIC_ACQUIRE);
+    if (power || direct || fExternal || !fModeGate) {
+        // The family owns power transitions and direct-scanout release.
+        const uint32_t ms = !power && direct && (!timeout || timeout > 25) ? 25 : timeout;
+        const auto status = IOMobileFramebufferLegacy::swap_wait(client, swapID, options, ms);
+        if (!presentationOnline())
+            return kIOReturnOffline;
+        const uint32_t last = __atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE);
+        if (!power && !direct && status == kIOReturnBusy && swapID && last && gopswap::seqAtLeast(last, swapID) &&
+            !__atomic_load_n(&fDirectMayFetch, __ATOMIC_ACQUIRE))
+            return kIOReturnSuccess;
+        return status;
     }
-    if (result != kIOReturnSuccess && (++fWaitFailures <= 20 || fWaitFailures % 1000 == 0))
-        GOPLOG("swap_wait(%u, 0x%x, %u) = 0x%x (%llu failures): last %u power %u/%u powered %u started 0x%x current %p queue %p\n",
-              swapID, options, timeout, result, fWaitFailures, at<uint32_t>(this, kLastCompletedSwap), at<uint32_t>(this, kSystemPowerState),
-              at<uint32_t>(this, kAPIPowerState), at<uint32_t>(this, kHardwarePowered), at<uint8_t>(this, kHardwareStarted),
-              at<IOMFBSwapIORequest *>(this, kCurrentSwap), at<IOMFBSwapIORequest *>(this, kSwapQueueFirst));
-    return result;
+    uint64_t deadline = 0;
+    nanoseconds_to_absolutetime(gopswap::SwapChainTimeline::computeWaitBudgetNs(timeout), &deadline);
+    deadline += mach_absolute_time();
+    return fModeGate->runAction([](OSObject *owner, void *target, void *flags, void *until, void *) {
+        return static_cast<NativeGopDisplay *>(owner)->waitForSwap_gated(*static_cast<unsigned *>(target),
+            *static_cast<unsigned *>(flags), *static_cast<uint64_t *>(until));
+    }, &swapID, &options, &deadline);
 }
 
 // Diagnostic: record entry before the family can program the swap synchronously.
@@ -3307,11 +3410,34 @@ IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, 
     }
     if (!presentationOnline())
         return kIOReturnOffline;
+    uint32_t id = rec ? gopsubmit::diagnosticID(rec, NATIVE_GOP_IOMFB_ABI) : 0;
     if (rec)
-        fSubmitTimes.record(gopsubmit::diagnosticID(rec, NATIVE_GOP_IOMFB_ABI), mach_absolute_time());
+        fSubmitTimes.record(id, mach_absolute_time());
     if (rec && fBacklightCallout)
         swapBrightness(reinterpret_cast<const uint8_t *>(rec));
-    return IOMobileFramebufferLegacy::swap_submit(rec, client, out);
+    if (fExternal || !fModeGate)
+        return IOMobileFramebufferLegacy::swap_submit(rec, client, out);
+    return fModeGate->runAction([](OSObject *owner, void *record, void *user, void *result, void *value) {
+        auto *d = static_cast<NativeGopDisplay *>(owner);
+        if (d->fModeClosing || !d->presentationOnline())
+            return IOReturn(kIOReturnOffline);
+        const auto submitted = *static_cast<uint32_t *>(value);
+        auto &tl = *d->fSwapTimeline;
+        const uint32_t prev = tl.submittedSwapID;
+        const bool had = tl.hasSubmitted;
+        ++d->fSwapTimeline->submitting;
+        tl.noteSubmit(submitted);
+        auto *reply = static_cast<unsigned int *>(result);
+        const auto status = d->IOMobileFramebufferLegacy::swap_submit(static_cast<IOMFBSwapRec *>(record),
+            static_cast<IOUserClient *>(user), reply);
+        --d->fSwapTimeline->submitting;
+        if (status != kIOReturnSuccess)
+            tl.rollbackSubmit(submitted, prev, had);
+        else if (reply && *reply && *reply != submitted)
+            tl.noteSubmit(*reply);
+        d->swapChanged_gated();
+        return status;
+    }, rec, client, out, &id);
 }
 
 // AppleParavirtDisplay::do_power_state_change_gated: the display is on while both the system and WindowServer (setAPIPowerState)
@@ -7051,6 +7177,7 @@ void NativeGopDisplay::closeModes()
     if (!fModeGateAttached)
         return;
     fModeClosing = true;
+    fModeGate->commandWakeup(&fSwapTimeline, false);
     fModeGate->commandWakeup(&fModeActive, false);
     fModeGate->commandWakeup(&fPanelPower, false);
 }

@@ -164,6 +164,7 @@ struct NativeGopDisplay : OSObject {
     void markScaleTerminal() {}
     IOService *dpuService(bool) { return nullptr; }
     bool vblankReady() const { return !fVblankDead && fVblankIrq; }
+    void swapEdge_gated(uint64_t) {}
     void swap_begin_gated()
     {
         timer.cancelTimeout();

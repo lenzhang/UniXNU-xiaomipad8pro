@@ -22,3 +22,8 @@ NativeGopDisplay.cpp adapts the console handoff from GopFramebuffer
 (https://github.com/UniXNU/GopFramebuffer), commit e9ed76396ef8e45fcfbbf3d58ed4aa4c6ed1e87c.
 Copyright (c) 2026, ArmVirtPlatform contributors. All rights reserved.
 BSD-2-Clause-Patent. See LICENSE for the license terms.
+
+SwapChainTimeline.h and tests/gop_swap_timeline_host.cpp come from
+yzddmr6/onepluspad-2pro-macos 7790343 (drivers/soc/display at e96b233,
+BSD-2-Clause-Patent). NativeGopDisplay.cpp adapts the timeline hooks for
+the family work loop, the Piano copy path and direct scanout leases.
