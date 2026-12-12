@@ -61,12 +61,12 @@ kernel void phase2_edge_shuffle(
     uint3 grid [[threads_per_grid]],
     uint lane [[thread_index_in_threadgroup]])
 {
-    threadgroup uint first;
+    threadgroup uint first[1];
     if (lane == 0)
-        first = position.x;
+        first[0] = position.x;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint index = (position.z * grid.y + position.y) * grid.x + position.x;
-    result[index] = first + simd_shuffle(position.x, 0);
+    result[index] = first[0] + simd_shuffle(position.x, 0);
 }
 
 kernel void phase2_particle_atomics(

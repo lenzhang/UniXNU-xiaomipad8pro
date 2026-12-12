@@ -7,7 +7,7 @@
 #include "../sysmem/DirectSysmemPass.hpp"
 #include "../tiler/GmemPass.hpp"
 
-#include "fd6_hw.h"
+#include "../RegisterPack.hpp"
 #include "fdl/freedreno_layout.h"
 #include "freedreno_dev_info.h"
 #include "adreno_pm4.xml.h"
@@ -549,11 +549,11 @@ private:
     {
         const bool msaa = address == REG_A6XX_TPL1_RAS_MSAA_CNTL ||
             address == REG_A6XX_TPL1_DEST_MSAA_CNTL ||
-            address == REG_A8XX_GRAS_SC_RAS_MSAA_CNTL || address == REG_A8XX_GRAS_SC_DEST_MSAA_CNTL ||
+            address == GRAS_SC_RAS_MSAA_CNTL(A8XX).reg || address == GRAS_SC_DEST_MSAA_CNTL(A8XX).reg ||
             address == REG_A6XX_RB_RAS_MSAA_CNTL || address == REG_A6XX_RB_DEST_MSAA_CNTL;
         if (msaa)
             return !sysmem_ && source == RegisterSource::Pipeline;
-        if (address == REG_A8XX_GRAS_SU_DEPTH_PLANE_CNTL || address == REG_A6XX_RB_DEPTH_PLANE_CNTL)
+        if (address == GRAS_SU_DEPTH_PLANE_CNTL(A8XX).reg || address == REG_A6XX_RB_DEPTH_PLANE_CNTL)
             return source == RegisterSource::Raster;
         if (address == vfd::kRegVfdCntl + 6)
             return source == RegisterSource::Pipeline;
@@ -814,12 +814,12 @@ void emit_pass_state(std::vector<uint32_t>& words, const RenderPass& pass, Mode 
     append_registers(words, REG_A6XX_RB_SRGB_CNTL, std::array{srgb_mask});
     append_registers(words, REG_A6XX_SP_SRGB_CNTL, std::array{srgb_mask});
     if (mode == Mode::Gmem) {
-        append_registers(words, REG_A8XX_GRAS_LRZ_CNTL, std::array{0u});
+        append_registers(words, GRAS_LRZ_CNTL(A8XX).reg, std::array{0u});
         append_registers(words, REG_A6XX_RB_LRZ_CNTL, std::array{0u});
-        append_registers(words, REG_A8XX_GRAS_CL_ARRAY_SIZE, std::array{pass.layers - 1});
+        append_registers(words, GRAS_CL_ARRAY_SIZE(A8XX).reg, std::array{pass.layers - 1});
     }
     append_registers(words, REG_A6XX_RB_DITHER_CNTL, std::array{0u});
-    append_registers(words, REG_A7XX_SP_DITHER_CNTL, std::array{0u});
+    append_registers(words, SP_DITHER_CNTL(A8XX).reg, std::array{0u});
 }
 
 bool build_chunk(Device& device, Commands& commands, const RenderPass& pass, tiler::Pass native,

@@ -190,3 +190,44 @@ diff --git a/src/freedreno/ir3/ir3_ra_predicates.c b/src/freedreno/ir3/ir3_ra_pr
 -         } else if (cur_def->def != pred_def->def) {
 +         } else if (cur_def->def != pred_def->def ||
 +                    cur_def->reloaded_def != pred_def->reloaded_def) {
+diff --git a/src/util/mesa_cache_db.c b/src/util/mesa_cache_db.c
+--- a/src/util/mesa_cache_db.c
++++ b/src/util/mesa_cache_db.c
+@@ -222 +222 @@
+-   sprintf(header.magic, "MESA_DB");
++   memcpy(header.magic, "MESA_DB", sizeof("MESA_DB"));
+diff --git a/src/compiler/spirv/vtn_opencl.c b/src/compiler/spirv/vtn_opencl.c
+--- a/src/compiler/spirv/vtn_opencl.c
++++ b/src/compiler/spirv/vtn_opencl.c
+@@ -9,0 +10 @@
++#include "util/string_buffer.h"
+@@ -41,2 +42,2 @@
+-   char local_name[256] = "";
+-   char *args_str = local_name + sprintf(local_name, "_Z%zu%s", strlen(in_name), in_name);
++   struct _mesa_string_buffer *name = _mesa_string_buffer_create(NULL, 256);
++   _mesa_string_buffer_printf(name, "_Z%zu%s", strlen(in_name), in_name);
+@@ -48 +49 @@
+-         *(args_str++) = 'P';
++         _mesa_string_buffer_append_char(name, 'P');
+@@ -51 +52 @@
+-            args_str += sprintf(args_str, "U3AS%d", address_space);
++            _mesa_string_buffer_printf(name, "U3AS%d", address_space);
+@@ -58 +59 @@
+-         *(args_str++) = 'K';
++         _mesa_string_buffer_append_char(name, 'K');
+@@ -77 +78 @@
+-            args_str += sprintf(args_str, "S_");
++            _mesa_string_buffer_append(name, "S_");
+@@ -80 +81 @@
+-            args_str += sprintf(args_str, "Dv%d_", num_elements);
++            _mesa_string_buffer_printf(name, "Dv%d_", num_elements);
+@@ -113,4 +114,5 @@
+-      args_str += sprintf(args_str, "%s", suffix);
+-   }
+-
+-   *outstring = strdup(local_name);
++      _mesa_string_buffer_append(name, suffix);
++   }
++
++   *outstring = strdup(name->buf);
++   _mesa_string_buffer_destroy(name);
