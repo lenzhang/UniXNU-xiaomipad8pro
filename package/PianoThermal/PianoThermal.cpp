@@ -791,6 +791,34 @@ void (*gKick)(void);                // the thread's wake-up (set in start)
 
 #include "SchedulerCallbacks.inc"
 
+struct sysctl_oid gSchedOid, gSchedutilOid;
+
+int sysctlSchedutil(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+  if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  if (req->newptr && req->newlen != sizeof(int)) return EINVAL;
+  int value = int(__atomic_load_n(&gSchedutil, __ATOMIC_ACQUIRE));
+  const int status = sysctl_handle_int(oid, &value, 0, req);
+  if (status || !req->newptr) return status;
+  if (value != 0 && value != 1) return EINVAL;
+  CallbackScope scope(gGate);
+  if (!scope.admitted) return value ? EOPNOTSUPP : 0;
+  __atomic_store_n(&gSchedutil, unsigned(value), __ATOMIC_RELEASE);
+  if (!value) synchronizeWriters();
+  if (gKick) gKick();
+  return 0;
+}
+
+int sysctlSched(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  char line[192];
+  snprintf(line, sizeof line, "fc_ready=%u schedutil=%u csw_updates=%llu quantum_updates=%llu fc_level_changes=%llu",
+           __atomic_load_n(&gFcReady, __ATOMIC_ACQUIRE), __atomic_load_n(&gSchedutil, __ATOMIC_ACQUIRE),
+           __atomic_load_n(&gCswUpdates, __ATOMIC_RELAXED), __atomic_load_n(&gQuantumUpdates, __ATOMIC_RELAXED),
+           __atomic_load_n(&gFcChanges, __ATOMIC_RELAXED));
+  return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+
 int sysctlCpuHot(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
 {
   int value = int(__atomic_load_n(&gCpuHotC, __ATOMIC_ACQUIRE));
@@ -836,6 +864,10 @@ int sysctlPerfMax(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
   if (status || !req->newptr) return status;
   if (value < 0) return EINVAL;
   if (!gPerfMax.set(unsigned(value), nowNs() / 1000000ull)) return EBUSY;
+  if (value) {
+    CallbackScope scope(gGate);
+    if (scope.admitted) synchronizeWriters();
+  }
   if (gKick) gKick();
   return 0;
 }
@@ -1569,7 +1601,7 @@ class PianoThermal : public IOService {
   IOLock *sleepLock_ = nullptr;
   SleepPlan sleep_;
   bool sleepWanted_ = false, threadParked_ = false, threadRunning_ = false, stopping_ = false;
-  bool park();
+  bool park(bool &stop);
   void pollWait(uint32_t ms);
 
  public:
@@ -1679,7 +1711,7 @@ void PianoThermal::pollWait(uint32_t ms)
 }
 
 // At the top of each poll (no SCMI request or TSENS read in flight): parked here from kOff to kOn. True after a park.
-bool PianoThermal::park()
+bool PianoThermal::park(bool &stop)
 {
   IOLockLock(sleepLock_);
   if (sleepWanted_ && androidActive_) {
@@ -1697,6 +1729,7 @@ bool PianoThermal::park()
     while (sleepWanted_ && !stopping_) IOLockSleep(sleepLock_, &sleepWanted_, THREAD_UNINT);
     threadParked_ = false;
   }
+  stop = stopping_;
   IOLockUnlock(sleepLock_);
   return parking;
 }
@@ -2108,15 +2141,7 @@ void PianoThermal::cpuStartScheduler()
   }
   nanoseconds_to_absolutetime(32000000, &sched_.halfLife);
   sched_.base = mach_absolute_time();
-  sched_.callbacks.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_5;
-  sched_.callbacks.csw = contextSwitch;
-  sched_.callbacks.state_update = stateUpdate;
-  gScheduler = &sched_;
-  sched_.registered = true;
-  __atomic_store_n(&gSchedutil, unsigned(bootArg("piano-cpufreq-schedutil", 1) != 0), __ATOMIC_RELEASE);
-  gGate.open();
-  sched_perfcontrol_register_callbacks(&sched_.callbacks, sizeof(ThreadLoad));
-  __atomic_store_n(&gFcReady, 1u, __ATOMIC_RELEASE);
+  registerPerfcontrol(sched_, bootArg("piano-cpufreq-schedutil", 1) != 0);
 }
 
 // Hand the channels to the poll thread before any mailbox transaction,
@@ -2297,7 +2322,7 @@ void PianoThermal::cpuStart()
          "), 0 = the stock comfort scenes (the GPU: machdep.piano_gpu_skin_table); "
          "machdep.piano_cpufreq_battery_guard now %u: battery 45 C no release (CPU and GPU floors), 48 C CPU Low Power cap, "
          "55 C slowest CPU; GPU steps at 50/52/54/56/58 C", gEnvArgs.skinPolicy, gEnvArgs.batteryGuard);
-    cpuStartScheduler();
+    if (!gArgs.androidArmed) cpuStartScheduler();
     registerPerf();
     __atomic_store_n(&gBoost, gArgs.boosts, __ATOMIC_RELEASE);
     registerBoost();
@@ -2396,6 +2421,10 @@ void PianoThermal::cpuStart()
   const bool maySleep = gArgs.scmiSleep && !ceilingCorrection;
   int32_t r = 0;
   if (eventControl_[d] && !reassert && !ceilingCorrection && !retry.uncertain()) {
+    if (gPerfMax.pending()) {
+      g.setLevel(current);
+      return;
+    }
     // Both domains are paused. A rate-limited event must not turn into a
     // mailbox request. The next callback or poll will reconsider demand.
     auto &fc = fcSet_[d];
@@ -3312,7 +3341,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   if (now >= fwAtNs_[d] && now - fwAtNs_[d] < uint64_t(period) * 1000000ull) return false;
   fwAtNs_[d] = now;
   int idx = -1;
-  if (!scmi::fastLevelGet(fcGet_[d], domain_[d], idx) &&
+  if ((cpuPolicy_.perfMax || !scmi::fastLevelGet(fcGet_[d], domain_[d], idx)) &&
       (scmi::levelGet(channel_, domain_[d], d, idx) || idx < 0)) {
     sample.missed();
     return false;
@@ -3661,8 +3690,9 @@ void PianoThermal::cpuPerfReport()
   auto &[lastPolicy, lastLoad, lastLog, lastCpuLog, tierSince, lastSensors, lastPoll,
          tierNs, tierChanges, tier, polledTier, first, fastNoted, policyFresh] = poll_;
   for (;;) {
-    const bool woke = park();
-    if (woke && stopping_) return;
+    bool stop = false;
+    const bool woke = park(stop);
+    if (stop) return;
     const uint32_t wakeEpoch = timedWait ? irq::hookEpoch() : 0;
     // piano-dark-idle bit 2: the dark branch taken or left at the top of the poll; a lit return is reported after this poll's cpuTick
     // put the floors and the tick back (the owner waits for it before the backlight)

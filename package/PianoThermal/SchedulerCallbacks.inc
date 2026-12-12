@@ -41,7 +41,6 @@ schedutil::CallbackGate gGate;
 Scheduler *gScheduler;  // valid only inside an admitted scope
 uint32_t gFcReady, gSchedutil;
 uint64_t gCswUpdates, gQuantumUpdates, gFcChanges;
-struct sysctl_oid gSchedOid, gSchedutilOid;
 
 ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread)
 {
@@ -121,6 +120,26 @@ void inheritRecommendation(bool inherit)
   sched_perfcontrol_inherit_recommendation_from_tg(PERFCONTROL_CLASS_BACKGROUND, inherit);
 }
 
+void registerPerfcontrol(Scheduler &sched, bool enabled)
+{
+  sched.callbacks.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_5;
+  sched.callbacks.csw = contextSwitch;
+  sched.callbacks.state_update = stateUpdate;
+  gScheduler = &sched;
+  sched.registered = true;
+  __atomic_store_n(&gSchedutil, unsigned(enabled), __ATOMIC_RELEASE);
+  gGate.open();
+  sched_perfcontrol_register_callbacks(&sched.callbacks, sizeof(ThreadLoad));
+  __atomic_store_n(&gFcReady, 1u, __ATOMIC_RELEASE);
+}
+
+// A completed disable or maximum request excludes writers that passed
+// their final policy check before the sysctl changed.
+void synchronizeWriters()
+{
+  for (auto &ds : gScheduler->domains) schedutil::withWriter(ds.lock, FastRequest::Demand, [] {});
+}
+
 void unregisterPerfcontrol(Scheduler &sched)
 {
   if (sched.registered) {
@@ -132,6 +151,7 @@ void unregisterPerfcontrol(Scheduler &sched)
     // secondaries that could schedule before accepting their first IPI.
     cpu_broadcast_xcall_simple(FALSE, [](void *) {}, nullptr);
     while (!gGate.drained()) IOSleep(1);
+    __atomic_store_n(&gSchedutil, 0u, __ATOMIC_RELEASE);
     gScheduler = nullptr;
     sched.registered = false;
   }
@@ -139,32 +159,4 @@ void unregisterPerfcontrol(Scheduler &sched)
     inheritRecommendation(false);
     sched.inherited = false;
   }
-}
-
-int sysctlSchedutil(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
-{
-  if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) return EPERM;
-  if (req->newptr && req->newlen != sizeof(int)) return EINVAL;
-  int value = int(__atomic_load_n(&gSchedutil, __ATOMIC_ACQUIRE));
-  const int status = sysctl_handle_int(oid, &value, 0, req);
-  if (status || !req->newptr) return status;
-  if (value != 0 && value != 1) return EINVAL;
-  CallbackScope scope(gGate);
-  if (!scope.admitted) return value ? EOPNOTSUPP : 0;
-  __atomic_store_n(&gSchedutil, unsigned(value), __ATOMIC_RELEASE);
-  // A completed disable excludes writes already past their last policy check.
-  if (!value)
-    for (auto &ds : gScheduler->domains) schedutil::withWriter(ds.lock, FastRequest::Demand, [] {});
-  if (gKick) gKick();
-  return 0;
-}
-
-int sysctlSched(struct sysctl_oid *, void *, int, struct sysctl_req *req)
-{
-  char line[192];
-  snprintf(line, sizeof line, "fc_ready=%u schedutil=%u csw_updates=%llu quantum_updates=%llu fc_level_changes=%llu",
-           __atomic_load_n(&gFcReady, __ATOMIC_ACQUIRE), __atomic_load_n(&gSchedutil, __ATOMIC_ACQUIRE),
-           __atomic_load_n(&gCswUpdates, __ATOMIC_RELAXED), __atomic_load_n(&gQuantumUpdates, __ATOMIC_RELAXED),
-           __atomic_load_n(&gFcChanges, __ATOMIC_RELAXED));
-  return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
