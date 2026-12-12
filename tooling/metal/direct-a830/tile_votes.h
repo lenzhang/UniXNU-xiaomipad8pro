@@ -242,3 +242,42 @@ merge_tile_joins(nir_shader *nir)
    }
    return nir_progress(progress, impl, nir_metadata_control_flow);
 }
+
+/* A workgroup OR of an initially empty active mask cannot reach its
+ * backedge when a zero result breaks immediately. This is a first-trip
+ * proof, independent of the latch expression. Keep the visible clear
+ * and the joins, including their ordering of unrelated shared accesses. */
+static bool
+fold_empty_tile_votes(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl->structured || nir->info.shared_size < 4)
+      return false;
+
+   bool progress = false;
+   nir_foreach_block(block, impl) {
+      nir_if *exit = nir_block_get_following_if(block);
+      if (!exit || !nir_block_ends_in_break(nir_if_first_then_block(exit)))
+         continue;
+      nir_def *cmp = exit->condition.ssa;
+      nir_def *word = tile_operand(cmp, nir_op_ieq, 0);
+      if (!word || !air_literal(tile_operand(cmp, nir_op_ieq, 1), 0))
+         continue;
+      nir_foreach_instr(instr, block) {
+         struct tile_vote vote;
+         if (!match_tile_vote(instr, nir->info.shared_size, &vote) ||
+             word != &vote.load->def)
+            continue;
+         nir_def *init, *step;
+         nir_loop *loop = tile_recurrence(vote.predicate, &init, &step);
+         if (!loop || nir_loop_first_block(loop) != block ||
+             !nir_def_is_const(init) || nir_scalar_as_bool(nir_get_scalar(init, 0)))
+            continue;
+         nir_def_replace(word, nir_instr_as_intrinsic(instr)->src[0].ssa);
+         nir_instr_remove(vote.op);
+         progress = true;
+         break;
+      }
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}

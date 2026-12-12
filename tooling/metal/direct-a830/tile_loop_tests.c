@@ -460,6 +460,50 @@ check_feedback(enum feedback kind)
    ralloc_free(b.shader);
 }
 
+enum empty_case { EMPTY_MASK, NONEMPTY_MASK, UNKNOWN_MASK, BREAK_LIVE, DIFFERENT_TEST,
+                  MIXED_SCOPE, OTHER_ADDRESS, NO_PUBLICATION, LATE_EXIT };
+
+static void
+check_empty_vote(enum empty_case kind)
+{
+   nir_builder b = fixture();
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *address = nir_imm_int(&b, 7680);
+   nir_def *other = nir_imm_int(&b, 7684);
+   nir_def *initial = kind == UNKNOWN_MASK ? nir_ine_imm(&b, lane, 0) :
+                                           nir_imm_bool(&b, kind == NONEMPTY_MASK);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *active = counter(&b, loop, initial);
+   nir_store_shared(&b, zero, address, .align_mul = 4, .access = ACCESS_ATOMIC);
+   barrier(&b, nir_var_mem_shared);
+   nir_shared_atomic(&b, 32, address, nir_b2i32(&b, &active->def), .atomic_op = nir_atomic_op_ior);
+   if (kind != NO_PUBLICATION)
+      barrier(&b, kind == MIXED_SCOPE ? nir_var_mem_shared | nir_var_mem_ssbo : nir_var_mem_shared);
+   nir_def *result = nir_load_shared(&b, 1, 32, kind == OTHER_ADDRESS ? other : address,
+                                     .align_mul = 4, .access = ACCESS_ATOMIC);
+   barrier(&b, nir_var_mem_shared);
+   if (kind == LATE_EXIT) {
+      nir_push_if(&b, &active->def);
+      nir_store_shared(&b, lane, other, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+   }
+   nir_break_if(&b, kind == BREAK_LIVE ? nir_ine(&b, result, zero) :
+                     nir_ieq(&b, kind == DIFFERENT_TEST ? lane : result, zero));
+   backedge(&b, loop, active, nir_inot(&b, &active->def));
+   nir_pop_loop(&b, loop);
+   CHECK(fold_empty_tile_votes(b.shader) == (kind == EMPTY_MASK));
+   CHECK(count_ops(&b, nir_intrinsic_shared_atomic) == (kind != EMPTY_MASK));
+   if (kind == EMPTY_MASK) {
+      nir_opt_constant_folding(b.shader);
+      nir_opt_dead_cf(b.shader);
+      CHECK(count_ops(&b, nir_intrinsic_store_shared) == 1);
+      CHECK(count_ops(&b, nir_intrinsic_barrier) == 3);
+      CHECK(!count_ops(&b, nir_intrinsic_load_shared));
+   }
+   ralloc_free(b.shader);
+}
+
 enum vote_case { DEDICATED, VISIBLE, NO_SPACE, NONLINEAR, USED_OR, XOR_OP, NOT_BOOL,
                  NONZERO, WRONG_WORD, UNALIGNED_WORD, OUTSIDE_WORD, ORDERED_VOTE,
                  MIXED_VOTE, MISSING_JOIN, TWO_DIM, THREE_DIM, INTERPOSED };
@@ -973,6 +1017,8 @@ int main(void)
    check_guarded_store(256, false, false);
    for (enum feedback kind = MASKED; kind <= INVERTED; ++kind)
       check_feedback(kind);
+   for (enum empty_case kind = EMPTY_MASK; kind <= LATE_EXIT; ++kind)
+      check_empty_vote(kind);
    for (enum vote_case kind = DEDICATED; kind <= INTERPOSED; ++kind)
       for (unsigned size = 32; size <= 512; size += 32)
          check_vote(kind, size, kind == NO_SPACE ? 1024 : 128);
