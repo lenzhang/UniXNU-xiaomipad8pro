@@ -160,7 +160,11 @@ lower_tile_votes(nir_shader *nir, unsigned wave, unsigned limit, bool linear)
             if (local[2] > 1)
                x = nir_iadd(&b, x, nir_imul_imm(&b, nir_channel(&b, id, 2), local[0] * local[1]));
             nir_def *offset = nir_ishl_imm(&b, nir_ushr_imm(&b, x, util_logbase2(wave)), 2);
-            nir_store_shared(&b, result, offset, .base = temp, .align_mul = 4, .access = ACCESS_ATOMIC);
+            /* ir3 emits BASE directly as a signed 13-bit STL displacement.
+             * Keep the full byte address in SSA, as for the LDL below.
+             * nir_opt_offsets can fold it back only when it fits. */
+            nir_store_shared(&b, result, nir_iadd_imm(&b, offset, temp),
+                             .align_mul = 4, .access = ACCESS_ATOMIC);
             b.cursor = nir_after_instr(vote.first);
             /* The caller pins linear order and single waves. Each
              * wave writes one identical atomic value at flat ID / wave.

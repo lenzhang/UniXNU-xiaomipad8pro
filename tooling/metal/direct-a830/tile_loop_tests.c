@@ -465,7 +465,7 @@ enum vote_case { DEDICATED, VISIBLE, NO_SPACE, NONLINEAR, USED_OR, XOR_OP, NOT_B
                  MIXED_VOTE, MISSING_JOIN, TWO_DIM, THREE_DIM, INTERPOSED };
 
 static void
-check_vote(enum vote_case kind, unsigned size)
+check_vote(enum vote_case kind, unsigned size, unsigned bytes)
 {
    nir_builder b = fixture();
    b.shader->info.workgroup_size[0] = size;
@@ -476,7 +476,6 @@ check_vote(enum vote_case kind, unsigned size)
    }
    if (kind == NONLINEAR)
       nir_load_subgroup_invocation(&b);
-   unsigned bytes = kind == NO_SPACE ? 1024 : 128;
    b.shader->info.shared_size = bytes;
    nir_def *lane = nir_load_local_invocation_index(&b);
    nir_def *live = nir_ine_imm(&b, lane, 0);
@@ -511,6 +510,36 @@ check_vote(enum vote_case kind, unsigned size)
    if (expect) {
       unsigned stores = (size > 64) + (kind == DEDICATED ? 0 : 2);
       CHECK(count_ops(&b, nir_intrinsic_store_shared) == stores);
+      if (kind == VISIBLE && size == 128) {
+         /* The temporary store and two-word load must agree even after
+          * ir3 encodes the signed 13-bit local-memory displacement. */
+         unsigned writers = 0, reads = 0;
+         NIR_PASS(_, b.shader, nir_opt_copy_prop);
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *io = nir_instr_as_intrinsic(instr);
+               if (io->intrinsic != nir_intrinsic_store_shared &&
+                   io->intrinsic != nir_intrinsic_load_shared)
+                  continue;
+               CHECK(nir_intrinsic_base(io) < (1u << 12));
+               uint32_t word;
+               CHECK(lane_word(io, 0, 64, bytes + 8, &word));
+               if (word == pos / 4)
+                  continue;
+               bool store = io->intrinsic == nir_intrinsic_store_shared;
+               CHECK(io->num_components == (store ? 1 : 2));
+               writers += store;
+               reads += !store;
+               for (unsigned x = 0; x < size; ++x) {
+                  CHECK(lane_word(io, x, 64, bytes + 8, &word));
+                  CHECK(word == bytes / 4 + (store ? x / 64 : 0));
+               }
+            }
+         }
+         CHECK(writers == 1 && reads == 1);
+      }
       CHECK(count_ops(&b, nir_intrinsic_load_shared) == (size > 64) + (kind != DEDICATED));
    }
    ralloc_free(b.shader);
@@ -946,7 +975,10 @@ int main(void)
       check_feedback(kind);
    for (enum vote_case kind = DEDICATED; kind <= INTERPOSED; ++kind)
       for (unsigned size = 32; size <= 512; size += 32)
-         check_vote(kind, size);
+         check_vote(kind, size, kind == NO_SPACE ? 1024 : 128);
+   const unsigned vote_sizes[] = {1152, 4088, 4100, 7680, 8184, 8196, 10752, 32760};
+   for (unsigned i = 0; i < ARRAY_SIZE(vote_sizes); ++i)
+      check_vote(VISIBLE, 128, vote_sizes[i]);
    for (unsigned n = 2; n <= 5; ++n)
       for (unsigned x = 0; x <= n; ++x)
          for (unsigned y = 0; y <= n; ++y) {
