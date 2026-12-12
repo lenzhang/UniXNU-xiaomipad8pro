@@ -70,15 +70,76 @@ static struct group fixture(void)
 
 // This models only initialized private anonymous writes with ordinary WB
 // attributes. VM eligibility and PVH ownership must be proven separately.
-static bool uniform(const struct group *g, bool hinted)
+enum outcome { ELIGIBLE, INCOMPLETE, MISALIGNED, FRAGMENTED, ATTRIBUTES, OUTCOMES };
+static enum outcome classify(const struct group *g, bool hinted)
 {
     uint64_t first = pte_to_pa(g->leaf[0]);
-    if ((g->base | first) & (SPAN - 1)) return false;
+    for (unsigned i = 0; i < N; ++i)
+        if (!pte_is_valid(g->leaf[i])) return INCOMPLETE;
+    if ((g->base | first) & (SPAN - 1)) return MISALIGNED;
     for (unsigned i = 0; i < N; ++i) {
-        uint64_t want = (first + i * PAGE) | attrs | (hinted ? ARM_PTE_HINT : 0);
-        if (g->leaf[i] != want) return false;
+        if (pte_to_pa(g->leaf[i]) != first + i * PAGE) return FRAGMENTED;
+        if ((g->leaf[i] & ~ARM_PTE_PAGE_MASK) != (attrs | (hinted ? ARM_PTE_HINT : 0)))
+            return ATTRIBUTES;
     }
-    return true;
+    return ELIGIBLE;
+}
+
+static bool uniform(const struct group *g, bool hinted)
+{
+    return classify(g, hinted) == ELIGIBLE;
+}
+
+// One shared sample per (leaf table, aligned slot, generation). The caller
+// supplies a serialized snapshot and the counter bank for the current CPU.
+// First observation and first complete observation have separate denominators.
+struct sample { bool seen, complete; };
+struct counts { unsigned windows, first_full[OUTCOMES]; };
+static void observe(bool enabled, struct sample *s, struct counts *cpu, const struct group *g)
+{
+    if (!enabled || s->complete) return;
+    if (!s->seen) {
+        ++cpu->windows;
+        s->seen = true;
+    }
+    enum outcome why = classify(g, false);
+    if (why != INCOMPLETE) {
+        ++cpu->first_full[why];
+        s->complete = true;
+    }
+}
+
+static void exercise_counts(void)
+{
+    struct counts cpu[2] = {0};
+    struct group full = fixture(), g = {.base = va};
+    struct sample s = {0};
+    observe(false, &s, &cpu[0], &full);
+    assert(!s.seen && !s.complete && !cpu[0].windows);
+    for (unsigned i = 0; i < N; ++i) {
+        g.leaf[i] = full.leaf[i];
+        observe(true, &s, &cpu[i % 2], &g);
+        assert(s.seen && s.complete == (i == N - 1));
+    }
+    observe(true, &s, &cpu[0], &full);
+    assert(cpu[0].windows == 1 && cpu[1].windows == 0);
+    assert(cpu[0].first_full[ELIGIBLE] == 0 && cpu[1].first_full[ELIGIBLE] == 1);
+    for (enum outcome why = INCOMPLETE; why < OUTCOMES; ++why) {
+        s = (struct sample){0};
+        g = full;
+        switch (why) {
+        case INCOMPLETE: g.leaf[7] = ARM_PTE_COMPRESSED; break;
+        case MISALIGNED: for (unsigned i = 0; i < N; ++i) g.leaf[i] += PAGE; break;
+        case FRAGMENTED: g.leaf[7] += SPAN; break;
+        case ATTRIBUTES: g.leaf[7] ^= ARM_PTE_AF; break;
+        default: abort();
+        }
+        for (unsigned i = 0; i < N; ++i) observe(true, &s, &cpu[0], &g);
+        assert(s.complete == (why != INCOMPLETE));
+        assert(cpu[0].first_full[why] == (why != INCOMPLETE));
+    }
+    assert(cpu[0].windows == 5);
+    puts("sampled windows=5 first complete=4 eligible=1");
 }
 
 static bool has_hint(const struct group *g)
@@ -211,6 +272,7 @@ static void single_leaf(struct group *g, unsigned i, enum mutation op)
 
 int main(void)
 {
+    exercise_counts();
     struct group orig = fixture(), hinted = orig;
     assert(uniform(&orig, false));
     orig.base += PAGE;

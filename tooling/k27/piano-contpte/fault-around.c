@@ -11,12 +11,13 @@ enum { PAGES = 16, BATCH = 3 };
 enum { DISABLED = 1, PRESSURE = 2, COW = 4, PAGER = 8, SHARED = 16,
        WIRED = 32, DEVICE = 64, NO_ZERO = 128, READ = 256, RANDOM = 512 };
 struct view {
+    uint64_t map, window;              // map identity and aligned VA window number
     uint64_t version, object, offset;  // offset of the demand page in the object
     unsigned demand, end, flags;       // end excludes entry, object and protection boundaries
     uint16_t occupied;                 // resident, busy, compressed or already mapped
 };
 struct history {
-    uint64_t object, version, offset;
+    uint64_t map, window, object, version, offset;
     unsigned index, run;
 };
 struct stats {
@@ -32,9 +33,11 @@ static uint16_t plan(struct history *h, struct view v)
     }
     // Only completed, adjacent, demanded writes count. Speculation cannot
     // extend this history. Restart after a gap or a change of mapping.
-    bool adjacent = h->run && h->object == v.object && h->version == v.version &&
+    bool adjacent = h->run && h->map == v.map && h->window == v.window &&
+                    h->object == v.object && h->version == v.version &&
                     h->index + 1 == v.demand && v.offset && v.offset - 1 == h->offset;
-    *h = (struct history){v.object, v.version, v.offset, v.demand, adjacent ? h->run + 1 : 1};
+    *h = (struct history){v.map, v.window, v.object, v.version, v.offset,
+                          v.demand, adjacent ? h->run + 1 : 1};
     if (h->run < 3) return 0;
     uint16_t mask = 0;
     for (unsigned i = v.demand + 1; i < PAGES && i < v.end && i <= v.demand + BATCH; ++i) {
@@ -54,7 +57,8 @@ static uint16_t finish(struct view before, struct view now, uint16_t mask,
     s->candidates += count;
     s->granted += __builtin_popcount(granted);
     uint16_t in_bounds = now.end >= PAGES ? UINT16_MAX : (1u << now.end) - 1;
-    if (before.object != now.object || before.version != now.version ||
+    if (before.map != now.map || before.window != now.window ||
+        before.object != now.object || before.version != now.version ||
         before.offset != now.offset || before.demand != now.demand ||
         now.demand >= PAGES || !(now.occupied & (1u << now.demand)) ||
         now.flags || (mask & ~in_bounds) || (now.occupied & mask) ||
@@ -69,7 +73,8 @@ static uint16_t finish(struct view before, struct view now, uint16_t mask,
 
 static struct view demand(unsigned i, unsigned end)
 {
-    return (struct view){.object = 1, .version = 9, .offset = 80 + i, .demand = i,
+    return (struct view){.map = 1, .window = 23, .object = 1, .version = 9,
+                         .offset = 80 + i, .demand = i,
                          .end = end, .occupied = (1u << (i + 1)) - 1};
 }
 
@@ -115,13 +120,15 @@ int main(void)
         assert(!plan(&h, blocked) && !h.run);
         assert(!finish(v, blocked, mask, mask, mask, &s));
     }
-    struct view changed[] = {v, v, v, v, v, v};
+    struct view changed[] = {v, v, v, v, v, v, v, v};
     ++changed[0].version;
     ++changed[1].object;
     ++changed[2].offset;
     changed[3].demand = 0;
     changed[4].end = 3;
     changed[5].occupied = 0;
+    ++changed[6].map;
+    ++changed[7].window;
     for (unsigned i = 0; i < sizeof(changed) / sizeof(changed[0]); ++i) {
         h = pair;
         assert(!plan(&h, changed[i]));

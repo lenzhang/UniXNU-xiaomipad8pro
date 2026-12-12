@@ -8,7 +8,14 @@ python3 tooling/k27/test-piano-contpte.py "$XNU"
 python3 tooling/k27/test-piano-timebase.py "$XNU"
 ```
 
-The first experiment asks what would happen if we *only* added promotion
+The sampling test counts a window at first observation, then classifies
+it once at the first complete snapshot. A partial snapshot cannot hide a
+later opportunity. Counters are per CPU. The deduplication state belongs
+to the window and survives changes of CPU. The harness supplies this
+state and serializes observations. A real implementation must tie its
+lifetime to a leaf table, aligned slot and generation.
+
+The writer experiment asks what would happen if we *only* added promotion
 to a kernel with the original leaf writers. It compiles the staged
 `write_pte_fast`, `pte_set_wired` and `pmap_enter_pte` bodies with 4 KiB
 VM and hardware pages. Host stubs record the requested invalidation range
@@ -30,7 +37,7 @@ lifetime, ASID reuse or concurrent fault behavior. It does not call the
 complete VM or the surrounding pmap routines.
 
 The separate fault-around experiment tracks three consecutive successful
-demand writes inside one window, then plans up to three forward neighbors.
+demand writes inside one map and window, then plans up to three forward neighbors.
 It tests boundaries, gaps, occupied slots, short allocations, incomplete
 zeroing and changed state after dropping locks. Its masks represent page
 claims. There is no allocator, page insertion, permission grant or dirty
