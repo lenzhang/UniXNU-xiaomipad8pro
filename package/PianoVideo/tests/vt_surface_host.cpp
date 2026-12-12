@@ -29,12 +29,12 @@ struct Peer {
   }
   void close() { creator=handle=buffer=false; }
 };
-static void copyTest(bool ten,bool deviceMemory=false) {
+static void copyTest(bool ten,bool deviceMemory=false,bool packed=false) {
   using namespace pianovideo;
   native::Layout l;
-  if(ten){
+  if(ten||packed){
     l.codec=vtwire::cc("hvc1");l.width=l.codedWidth=3840;l.height=l.codedHeight=2160;
-    l.bitdepth=10;l.format=vtwire::cc("x420");l.stride=7680;l.scanlines=2176;
+    l.bitdepth=ten?10:8;l.format=vtwire::cc(ten?"x420":"420v");l.stride=ten?7680:3840;l.scanlines=2176;
     l.uvOffset=l.stride*l.scanlines;l.bytes=l.uvOffset+l.stride*((l.scanlines/2+15)&~15u);
   }
   if(deviceMemory){
@@ -43,7 +43,7 @@ static void copyTest(bool ten,bool deviceMemory=false) {
   }
   const unsigned rowBytes=l.width*(ten?2:1);
   vtcontract::Surface s;s.base=0x1000;s.id=7;s.format=l.format;s.planes=2;
-  const uint64_t dstStride=ten?8000:352;
+  const uint64_t dstStride=packed?rowBytes:ten?8000:352;
   s.plane[0]={l.width,l.height,256,dstStride,0};
   s.plane[1]={l.width/2,l.height/2,256+dstStride*l.height+512,dstStride,0};
   s.size=s.plane[1].offset+dstStride*(l.height/2)+512;
@@ -54,6 +54,15 @@ static void copyTest(bool ten,bool deviceMemory=false) {
       const uint16_t value=uint16_t(((x+3*y+211*p)&1023)<<6);
       if(ten)memcpy(r+2*x,&value,2);else r[x]=uint8_t(x+3*y+71*p);
     }
+  }
+  if(packed){
+    unsigned reads=0;
+    assert(vtsurface::copyRows(l,src.size(),s,dst.data(),[&](uint8_t *out,uint64_t offset,uint32_t bytes){
+      assert(reads<2&&out==dst.data()+s.plane[reads].offset);
+      assert(offset==(reads?l.uvOffset:l.yOffset)&&bytes==rowBytes*(reads?l.height/2:l.height));
+      ++reads;
+    }));
+    assert(reads==2);
   }
   assert(vtsurface::copy(l,src.size(),src.data(),s,dst.data(),deviceMemory));
   for(unsigned p=0;p<2;++p)for(unsigned y=0;y<(p?l.height/2:l.height);++y){
@@ -125,6 +134,7 @@ static void copyTest(bool ten,bool deviceMemory=false) {
 }
 int main() {
   copyTest(false);copyTest(true);
+  copyTest(false,false,true);copyTest(true,false,true);
   copyTest(false,true);copyTest(true,true);
   Peer old;
   assert(old.lookup(30)); old.close(); assert(!old.lookup(30));

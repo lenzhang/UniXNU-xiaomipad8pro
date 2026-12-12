@@ -22,9 +22,16 @@ template<class ReadRow>
 inline bool copyRows(const native::Layout &l,uint64_t length,const vtcontract::Surface &surface,uint8_t *dst,ReadRow read) {
   if(!dst||!vtcontract::layout(l,length)||!vtcontract::surface(surface,l.width,l.height,l.format))return false;
   const uint32_t rowBytes=l.width*(l.bitdepth==10?2:1);
-  for(unsigned p=0;p<2;++p)for(uint32_t y=0,rows=p?l.height/2:l.height;y<rows;++y){
-    auto *out=dst+surface.plane[p].offset+uint64_t(y)*surface.plane[p].stride;
-    read(out,(p?l.uvOffset:l.yOffset)+uint64_t(y)*l.stride,rowBytes);
+  for(unsigned p=0;p<2;++p){
+    const uint32_t rows=p?l.height/2:l.height;
+    const uint64_t offset=p?l.uvOffset:l.yOffset;
+    const auto &plane=surface.plane[p];
+    auto *out=dst+plane.offset;
+    // Keep the scanline gap out of the copy. For packed planes the page
+    // reader can consume each leaf once, even when rows split that leaf.
+    if(l.stride==rowBytes&&plane.stride==rowBytes)read(out,offset,rows*rowBytes);
+    else for(uint32_t y=0;y<rows;++y)
+      read(out+uint64_t(y)*plane.stride,offset+uint64_t(y)*l.stride,rowBytes);
   }
   return true;
 }
