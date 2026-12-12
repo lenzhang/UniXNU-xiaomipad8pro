@@ -32,6 +32,8 @@ struct Shader {
 
 struct Opcodes {
     unsigned isam = 0, ldib = 0, ldg = 0, stg = 0;
+    unsigned fences = 0, barriers = 0, shared_loads = 0, mads = 0;
+    unsigned outstanding = 0, peak_reads = 0, load_branches = 0;
     unsigned global_atom = 0, xor_reads = 0, back_edges = 0;
 };
 
@@ -57,6 +59,17 @@ Opcodes inspect(const piano_direct_shader& shader)
         // OPC_LDG(_A) and OPC_STG(_A), including their encoding suffixes.
         const auto has = [&](std::string_view value) { return line.find(value) != line.npos; };
         op.isam += has("isam.v.") && has(".base1 ");
+        if (has("(sy)"))
+            op.outstanding = 0;
+        if (has("isam.v.") || has("ldg.")) {
+            ++op.outstanding;
+            op.peak_reads = std::max(op.peak_reads, op.outstanding);
+        }
+        op.load_branches += has("brao ");
+        op.fences += has("fence.");
+        op.barriers += has("bar.g");
+        op.shared_loads += has("ldl.");
+        op.mads += has("mad.f32");
         op.ldib += has("ldib.");
         op.ldg += has("ldg.");
         op.stg += has("stg.");
@@ -165,6 +178,14 @@ void check_air(std::span<const uint8_t> air, const Fixture& fixture,
               << " global_variant_ldg=" << global.ldg << '\n';
     REQUIRE((cached.stg || cached.global_atom) && (global.stg || global.global_atom));
     REQUIRE(!global.isam && !global.ldib);
+    if (std::string_view(fixture.entry) == "matmul_tiled") {
+        REQUIRE(!shader.private_item_units && !result.global.code.private_item_units);
+        for (const auto& op : {cached, global}) {
+            REQUIRE(op.fences == 1 && op.barriers == 1);
+            REQUIRE(op.peak_reads >= 2 && !op.load_branches);
+            REQUIRE(op.mads > 1 && op.shared_loads == 2 * op.mads);
+        }
+    }
     if (fixture.read_slots) {
         REQUIRE(cached.isam && !cached.ldib);
         REQUIRE(global.ldg > cached.ldg);
