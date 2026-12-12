@@ -6,6 +6,7 @@
 #include "tile_payload.h"
 #include "grid_partition.h"
 #include "storage_extent.h"
+#include "private_windows.h"
 #include "tile_votes.h"
 #include "tile_remainder.h"
 #include "tile_induction.h"
@@ -827,6 +828,53 @@ check_private_select(unsigned n, unsigned x, unsigned y, bool ordered)
    CHECK(lower_private_vectors(b.shader) == expect);
    CHECK(count_ops(&b, nir_intrinsic_load_deref) == (expect ? n : 1));
    CHECK(count_ops(&b, nir_intrinsic_store_deref) == (expect ? n : 1));
+   ralloc_free(b.shader);
+}
+
+enum window_case { WINDOWS, SAME_REGION, REENTER, ESCAPE_INDEX, ORDERED_WINDOW, NO_TAIL, NO_REGS };
+
+static void
+check_windows(enum window_case kind)
+{
+   nir_builder b = fixture();
+   b.shader->info.workgroup_size[0] = 512;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.shared_size = kind == NO_TAIL ? 32768 : 2048;
+   b.shader->info.uses_control_barrier = true;
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *idx = nir_umin_imm(&b, lane, kind == ESCAPE_INDEX ? 64 : 63);
+   nir_def *on = nir_ult_imm(&b, lane, 40);
+   const glsl_type *type = glsl_array_type(glsl_uint_type(), 64, 0);
+   nir_variable *a = nir_local_variable_create(b.impl, type, "a");
+   nir_variable *c = nir_local_variable_create(b.impl, type, "c");
+   nir_loop *outer = kind == SAME_REGION ? nir_push_loop(&b) : NULL;
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_if *branch = nir_push_if(&b, on);
+      nir_deref_instr *ptr = nir_build_deref_array(&b, nir_build_deref_var(&b, i ? c : a), idx);
+      nir_store_deref(&b, ptr, lane, 1);
+      nir_def *v = nir_load_deref(&b, ptr);
+      if (kind == ORDERED_WINDOW)
+         nir_intrinsic_set_access(nir_def_as_intrinsic(v), ACCESS_VOLATILE);
+      nir_store_shared(&b, v, nir_ishl_imm(&b, lane, 2), .align_mul = 4);
+      nir_pop_if(&b, branch);
+   }
+   if (outer) {
+      nir_break_if(&b, on);
+      nir_pop_loop(&b, outer);
+   }
+   if (kind == REENTER)
+      nir_load_deref(&b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, a), 0));
+   struct private_windows plan = {0};
+   CHECK(private_windows(b.shader, 32768, kind == NO_REGS ? 192 : 384, &plan) == (kind == WINDOWS));
+   if (kind == WINDOWS) {
+      CHECK(plan.count == 4 && plan.registers == 49);
+      split_private_windows(b.shader, &plan);
+      nir_validate_shader(b.shader, "disjoint windows");
+      CHECK(b.shader->info.shared_size == 32768);
+      CHECK(count_ops(&b, nir_intrinsic_store_shared) == 4);
+      CHECK(count_ops(&b, nir_intrinsic_load_shared) == 2);
+      CHECK(count_ops(&b, nir_intrinsic_load_deref) == 2);
+   }
    ralloc_free(b.shader);
 }
 
@@ -1792,6 +1840,8 @@ int main(void)
             check_private_select(n, x, y, false);
             check_private_select(n, x, y, true);
          }
+   for (enum window_case kind = WINDOWS; kind <= NO_REGS; ++kind)
+      check_windows(kind);
    check_pack(64, 384, true, false, true);
    check_pack(65, 384, true, false, false);
    check_pack(46, 384, true, false, false);

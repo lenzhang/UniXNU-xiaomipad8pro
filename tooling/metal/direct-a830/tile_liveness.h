@@ -13,22 +13,28 @@ struct tile_use {
 };
 
 static bool
-masked_tile_uses(nir_alu_instr *select)
+feedback_implies(nir_def *guard, nir_def *live, bool merge)
 {
-   nir_def *live = select->src[0].src.ssa;
-   struct tile_use work[64] = {{&select->def, true}};
+   nir_def *path[10];
+   return merge ? storage_active(guard, live) : tile_implies(guard, live, path, 0);
+}
+
+static bool
+masked_tile_feedback(nir_def *value, nir_def *live, nir_src *inactive, bool merge)
+{
+   struct tile_use work[64] = {{value, true}};
    unsigned count = 1, budget = 256;
    for (unsigned i = 0; i < count; ++i) {
       nir_foreach_use_including_if(src, work[i].value) {
          if (!budget--)
             return false;
-         if (src == &select->src[2].src)
+         if (src == inactive)
             continue;
          if (nir_src_is_if(src))
             return false;
          nir_instr *use = nir_src_use_instr(src);
          bool current = work[i].current;
-         nir_def *path[10];
+
          if (use->type == nir_instr_type_phi) {
             /* Across a loop header the guard may have a new value.
              * Still follow the feedback cycle, without assuming a mask. */
@@ -44,10 +50,14 @@ masked_tile_uses(nir_alu_instr *select)
              * collective cannot propagate an inactive value past it. */
             nir_cf_node *parent = use->block->cf_node.parent;
             bool guarded = false;
-            while (parent->type == nir_cf_node_if) {
+            while (parent->type == nir_cf_node_if || (merge && parent->type == nir_cf_node_loop)) {
+               if (parent->type == nir_cf_node_loop) {
+                  parent = parent->parent;
+                  continue;
+               }
                nir_if *branch = nir_cf_node_as_if(parent);
                if (nir_block_dominates(nir_if_first_then_block(branch), use->block) &&
-                   tile_implies(branch->condition.ssa, live, path, 0)) {
+                   feedback_implies(branch->condition.ssa, live, merge)) {
                   guarded = true;
                   break;
                }
@@ -60,11 +70,11 @@ masked_tile_uses(nir_alu_instr *select)
             nir_alu_instr *alu = nir_instr_as_alu(use);
             if (alu->op == nir_op_iand && alu->def.bit_size == 1 &&
                 alu->def.num_components == 1 &&
-                tile_implies(tile_operand(&alu->def, alu->op, src == &alu->src[0].src ? 1 : 0),
-                             live, path, 0))
+                feedback_implies(tile_operand(&alu->def, alu->op, src == &alu->src[0].src ? 1 : 0),
+                                 live, merge))
                continue;
             if (alu->op == nir_op_bcsel && src == &alu->src[1].src &&
-                tile_implies(tile_operand(&alu->def, alu->op, 0), live, path, 0))
+                feedback_implies(tile_operand(&alu->def, alu->op, 0), live, merge))
                continue;
          } else {
             return false;
@@ -80,6 +90,31 @@ masked_tile_uses(nir_alu_instr *select)
          }
       }
    }
+   return true;
+}
+
+static bool
+masked_tile_uses(nir_alu_instr *select)
+{
+   return masked_tile_feedback(&select->def, select->src[0].src.ssa, &select->src[2].src, false);
+}
+
+/* Keep the conditional load or store in its original block. Only the
+ * inactive edge of the following merge becomes undef. */
+static bool
+drop_masked_merge(nir_builder *b, nir_phi_instr *phi, void *unused)
+{
+   nir_block *block = phi->instr.block;
+   nir_cf_node *prev = nir_cf_node_prev(&block->cf_node);
+   if (!prev || prev->type != nir_cf_node_if || nir_block_num_preds(block) != 2)
+      return false;
+   nir_if *branch = nir_cf_node_as_if(prev);
+   nir_phi_src *no = nir_phi_get_src_from_block(phi, nir_if_last_else_block(branch));
+   if (!no || nir_def_instr_type(no->src.ssa) != nir_instr_type_phi ||
+       !masked_tile_feedback(&phi->def, branch->condition.ssa, &no->src, true))
+      return false;
+   b->cursor = nir_before_cf_node(prev);
+   nir_src_rewrite(&no->src, nir_undef(b, phi->def.num_components, phi->def.bit_size));
    return true;
 }
 

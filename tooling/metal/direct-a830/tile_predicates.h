@@ -233,3 +233,55 @@ rejoin_tile_mask(nir_builder *b, nir_alu_instr *alu, void *unused)
    nir_def_replace(&alu->def, mask);
    return true;
 }
+
+/* Prove live => fact by induction on loop backedges. Each recurrence
+ * must carry the same fact across iterations. Remember subproofs only
+ * within this query and discard all dependent results on failure. */
+struct storage_query {
+   nir_def *fact;
+   nir_def *seen[512];
+   unsigned count, budget;
+};
+
+static bool
+storage_implies(struct storage_query *q, nir_def *p, unsigned depth)
+{
+   if (!p || depth == 128 || !q->budget || p->bit_size != 1 || p->num_components != 1)
+      return false;
+   --q->budget;
+   if (p == q->fact)
+      return true;
+   if (nir_def_is_const(p))
+      return !nir_scalar_as_bool(nir_get_scalar(p, 0));
+   for (unsigned i = 0; i < q->count; ++i)
+      if (q->seen[i] == p)
+         return true;
+   unsigned mark = q->count;
+   if (mark == ARRAY_SIZE(q->seen))
+      return false;
+   q->seen[q->count++] = p;
+   bool proved = false;
+   if (nir_def_is_alu(p)) {
+      nir_op op = nir_def_as_alu(p)->op;
+      if (op == nir_op_iand || op == nir_op_ior) {
+         proved = storage_implies(q, tile_operand(p, op, 0), depth + 1);
+         if (proved != (op == nir_op_iand))
+            proved = storage_implies(q, tile_operand(p, op, 1), depth + 1);
+      }
+   } else {
+      nir_def *start, *step;
+      nir_loop *loop = tile_recurrence(p, &start, &step);
+      proved = loop && nir_block_dominates(nir_def_block(q->fact), nir_loop_predecessor_block(loop)) &&
+               storage_implies(q, start, depth + 1) && storage_implies(q, step, depth + 1);
+   }
+   if (!proved)
+      q->count = mark;
+   return proved;
+}
+
+static bool
+storage_active(nir_def *guard, nir_def *fact)
+{
+   struct storage_query q = { .fact = fact, .budget = 4096 };
+   return guard && fact && (guard == fact || storage_implies(&q, guard, 0));
+}
