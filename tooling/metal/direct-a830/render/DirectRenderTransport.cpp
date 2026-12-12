@@ -164,7 +164,7 @@ std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte
     if (!result.handle)
         throw std::runtime_error("PianoA830 returned an empty render BO handle");
     bo->handle = result.handle;
-    const bool coherent = !imported && (memory->gpu.flags & NativeAdrenoDeviceCachedCoherent);
+    const bool coherent = memory->gpu.flags & NativeAdrenoDeviceCachedCoherent;
     NativeAdrenoAbiBoMapReply map{};
     check(io.request(NativeAdrenoMethodBoMap,
                      NativeAdrenoAbiBoMap{bo->handle, bo->address, read_only ? 1u : 3u,

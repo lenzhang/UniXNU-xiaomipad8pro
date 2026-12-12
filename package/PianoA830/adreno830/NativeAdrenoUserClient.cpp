@@ -8,8 +8,7 @@
 static_assert(uint32_t(NativeAdrenoSubmitRangeQueues)==uint32_t(NativeAdrenoAbiMaxQueues),"one submit range per client's queues");
 static_assert(NativeAdrenoClientMaxObjects<=UINT32_MAX-1,"tokens are slot + 1 in 32 bits");
 extern "C" {volatile uint64_t native_adreno_contig_backoff[2];}
-/* 0 keeps user BOs cacheable and maintained by their user (int-070..097); 1 (default) write-combines them, as the GPU maps them
- * non-cacheable. The board's GPU context reads it to write-combine the BO pool once. */
+/* Write-combine user BOs on the non-coherent path unless disabled for diagnostics. */
 extern "C" {volatile uint32_t native_adreno_wc_enabled=1;}
 /* ARCHITECTURE 6.5 step 3: the slot encoding of handles stays off until the Turnip order fix and the FIFO quarantine ran on the device. */
 extern "C" {volatile uint32_t native_adreno_slot_handles=0;}
@@ -444,6 +443,9 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
     const uint64_t p0b_began=NativeAdrenoP0bNow();
     unsigned p0b_path=NativeAdrenoPathMapped;
     IOReturn status=kIOReturnUnsupported;
+    /* Named entries choose their cache mode at allocation, before BoMap or BoCpuMap.
+     * Match the client CPU view and the S8 policy on both allocation paths. */
+    const bool wc=native_adreno_wc_enabled && NativeAdrenoVm::coherence()<NativeAdrenoCoherenceCached;
     const bool pageable=vm_->paged() || NativeAdrenoMemory::unmappedUser();
     if(!pageable && !contiguous && contiguousAllowed(request->bytes,clock)) {
         __atomic_fetch_add(&native_adreno_meter_contig[0],1u,__ATOMIC_RELAXED);
@@ -456,7 +458,7 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
         if(pageable && !contiguous) {
             p0b_path=NativeAdrenoPathUser;
             /* Memory policy A1: the BO is this connection's client's, and its named entries are charged to that task. */
-            status=entry->memory.allocateUser(size_t(request->bytes),output_bits_,size_t(request->bytes),native_adreno_wc_enabled,
+            status=entry->memory.allocateUser(size_t(request->bytes),output_bits_,size_t(request->bytes),wc,
                 allocation_cancel_,owner_task_);
         } else {
             p0b_path=NativeAdrenoPathMapped;
@@ -466,7 +468,7 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
 #ifdef ADRENO830_MACOS
     const bool backed=!status;
 #endif
-    if(!status && native_adreno_wc_enabled)status=entry->memory.makeWriteCombined();
+    if(!status && wc)status=entry->memory.makeWriteCombined();
     if(!status && allocation_cancel_ && __atomic_load_n(allocation_cancel_,__ATOMIC_ACQUIRE))status=kIOReturnAborted;
     if(status) {
         NativeAdrenoP0bAdd(&native_adreno_p0b_alloc[p0b_path][2],1);
@@ -726,7 +728,7 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     /* Memory the owner maps read-only could only be pinned for reading: the GPU gets the read half of what was asked. */
     const unsigned permissions=entry->memory.readOnly()?(request->permissions&~2u):request->permissions;
     /* The VM chooses the attributes of ARCHITECTURE 4.14.1 for this memory at the current coherence level (NativeAdrenoVm::attributes):
-     * GPU-read-only imports write-back inner-shareable from level 1, GPU-written imports and write-back requests for own BOs from
+     * GPU-read-only imports write-back inner-shareable from level 1, GPU-written imports and cached own BOs from
      * level 2, the scanout and everything else non-cacheable. */
     uint64_t handle=0;
 #ifdef ADRENO830_MACOS

@@ -281,9 +281,9 @@ struct Fixture {
     }
 };
 
-void textured(std::span<const uint8_t> library)
+void textured(std::span<const uint8_t> library, bool coherent)
 {
-    Fixture f;
+    Fixture f({.cached_coherent = coherent});
     const auto output = iosurface(f.engine, 64, 32, present::kFourccBgra8, 4);
     RenderPass pass{.width = 64, .height = 32, .latency_sensitive = true};
     pass.colors[0] = color(output.buffer, output.pitch);
@@ -825,7 +825,10 @@ int main(int argc, char* argv[])
                     defaults.blend[0].write_mask == 0xf, "C ABI defaults");
             const std::string_view scenario(argv[1]);
             const auto library = read_file(scenario == "warm" ? argv[3] : argv[2]);
-            if (scenario == "textured") textured(library);
+            if (scenario == "textured") {
+                for (bool coherent : {false, true})
+                    textured(library, coherent);
+            }
             else if (scenario == "hdr") {
                 const auto kernels = read_file(argv[4]);
                 hdr(library, std::as_bytes(std::span(kernels)));

@@ -32,7 +32,7 @@ enum : uint32_t {NativeAdrenoClientSlotQuarantine=4096};
  * 1 = low 32 bits slot + 1 (<= 16384), high 32 bits the slot's generation. Switch it on only after the Turnip fix (user-space patch
  * M10) and the FIFO quarantine ran on the device (M10 step 3). Read at each allocation. */
 extern "C" volatile uint32_t native_adreno_slot_handles;
-/* 0 keeps user BOs cacheable (maintained by their user); the board's GPU context reads it to write-combine the BO pool. Default 1. */
+/* Below full coherence, 1 (default) write-combines user BOs. At level 2 the CPU view stays cached. */
 extern "C" volatile uint32_t native_adreno_wc_enabled;
 /* {count, last size KiB, last end MiB} of the BoMaps refused for falling outside the client's window, one row per submit range (the
  * publish shell's connection slot); the shell's once-a-second tick sums the counts for the ramoops meter line (M14 P0). */

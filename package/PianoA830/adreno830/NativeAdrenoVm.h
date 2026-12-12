@@ -268,7 +268,7 @@ public:
     /* Live mapping records and table ranges this VM can still take (no lock: a figure for the status rows and tests). */
     size_t freeObjects() const {return NativeAdrenoVmMaxObjects>objects_?NativeAdrenoVmMaxObjects-objects_:0;}
     size_t freeSpans() const {return capacity_>spanCount()?capacity_-spanCount():0;}
-    /* ARCHITECTURE 4.14.1: own BOs (pool or scattered) non-cacheable, unless the level is 2 and the client asked write-back;
+    /* ARCHITECTURE 4.14.1: own BOs (pool or scattered) non-cacheable, unless level 2 and a cached CPU view or WB request;
      * GPU-read-only imports write-back inner-shareable from level 1; GPU-written imports write-back from level 2; the scanout
      * import always non-cacheable. Non-cacheable mappings are outer shareable. */
     static void attributes(const NativeAdrenoMemory &memory,unsigned permissions,unsigned requested_writeback,

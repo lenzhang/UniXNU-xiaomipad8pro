@@ -170,6 +170,13 @@ static void importPreflight()
         ArmSmmu4KPagedAuditResult audit{};
         CHECK(!p.vm.poisoned() && !p.vm.auditTables(&audit) && audit.leaves==3);
         CHECK(!p.vm.unmap(a) && !p.vm.unmap(b) && !p.vm.unmap(c));
+        /* At level 2 both RO and RW aliases of these same pages are WB+IS. */
+        NativeAdrenoVm::setCoherence(NativeAdrenoCoherenceCached);
+        CHECK(!p.vm.mapClient(&first,base,3,1,3,&a));
+        CHECK(!p.vm.mapClient(&alias,base+4096,1,0,2,&b));
+        CHECK(!p.vm.auditTables(&audit) && audit.leaves==2 && !p.vm.maintainedCount());
+        CHECK(!p.vm.unmap(b) && !p.vm.unmap(a));
+        NativeAdrenoVm::setCoherence(NativeAdrenoCoherenceReadImports);
         CHECK(!first.release() && !alias.release() && !other.release());
         down(p);
     }

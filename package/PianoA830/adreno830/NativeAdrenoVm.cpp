@@ -742,7 +742,9 @@ void NativeAdrenoVm::attributes(const NativeAdrenoMemory &memory,unsigned permis
     if(memory.scanout())cached=false;                                                       /* the scanout: non-cacheable, the GPU writes it */
     else if(memory.imported())
         cached=(permissions&ArmSmmu4KWrite)?level>=NativeAdrenoCoherenceCached:level>=NativeAdrenoCoherenceReadImports;
-    else cached=level>=NativeAdrenoCoherenceCached && requested_writeback;   /* own BOs: write-combined for the CPU below 2 */
+    /* A cached CPU view must stay coherent even for older clients sending a zero hint.
+     * In particular a VM-owned entry has no kernel mapping for per-submit maintenance. */
+    else cached=level>=NativeAdrenoCoherenceCached && (!memory.writeCombined() || requested_writeback);
     if(writeback)*writeback=cached?1u:0u;
     if(shareability)*shareability=cached?3u:2u;
 }

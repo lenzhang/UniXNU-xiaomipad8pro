@@ -64,7 +64,7 @@ int main()
         CHECK(run(&board)==kIOReturnSuccess);
         ioScript={};
         CHECK(!rtFuseArm && !rtFuseBase && publishedInfo.reserved==0);
-        const uint32_t expected=NativeAdrenoDeviceClientIova|(c.raytracing?NativeAdrenoDeviceRaytracing:0u);
+        const uint32_t expected=NativeAdrenoDeviceClientIova|NativeAdrenoDeviceCachedCoherent|(c.raytracing?NativeAdrenoDeviceRaytracing:0u);
         CHECK(publishedInfo.flags==expected);
         CHECK(!(publishedInfo.flags&NativeAdrenoDeviceRaytracing) || (c.fuse&A8XX_CX_MISC_SW_FUSE_RAYTRACING));
     }

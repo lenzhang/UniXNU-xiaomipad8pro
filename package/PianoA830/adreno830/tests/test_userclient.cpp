@@ -483,6 +483,27 @@ int main(int argc,char **argv)
     testClientExitDrain();
     testRenderServerReopenAfterHang();
     unsigned blocks=0,koptBlocks=0;
+    /* Both named and mapped allocations must agree with the S8 CPU/GPU cache profile.
+     * BoMap can predate the CPU lease and legacy clients can send a zero WB hint. */
+    for(bool paged:{false,true})for(unsigned level:{1u,2u}) {
+        NativeAdrenoMemory::setUnmappedUser(paged);
+        NativeAdrenoVm::setCoherence(level);
+        Path p;CHECK(!exposed(p));
+        const uint64_t handle=allocMapped(p.client,4096,Base);
+        auto *bo=p.client.memoryOf(handle);
+        CHECK(bo && bo->unmapped()==paged && bo->writeCombined()==(level==1));
+        unsigned wb=0,sh=0;
+        NativeAdrenoVm::attributes(*bo,3,0,2,&wb,&sh);
+        CHECK(wb==(level==2) && sh==level+1);
+        if(paged) {
+            auto *view=bo->retainVmCpuDescriptor();
+            CHECK(view && view->write_combined==(level==1));
+            view->release();
+        }
+        CHECK(!p.client.releaseAll(&ringclock,1000));
+        CHECK(!p.tables.retireAfterQuiescence() && !p.tables.release());
+    }
+    NativeAdrenoVm::setCoherence(0);
     /* New backing goes through the real client, GPU map/job/fence and CPU leases. No pool exists yet. */
     NativeAdrenoMemory::setUnmappedUser(true);
     {
