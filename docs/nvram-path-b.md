@@ -70,6 +70,18 @@ The installed phase writes a timestamp and random nonce, requests an NVRAM sync,
 
 If a live attempt stops after a mutation, the lock's `in-progress` file points to its evidence. Reconcile the last operation before releasing the lock. Preserve an occupied or torn aperture. For an interrupted test, compare the existing key with the recorded nonce on the verified unit before deleting it and checking durable cleanup. Use the staged ESP record as the next baseline if readback establishes it already landed.
 
+**Unformatted tail.** By default an aperture that is neither all zero nor a committed pair for this binding stops the run with `no committed slot for this binding` before any write. A `macos_data` partition carved from an earlier owner's partition can leave that owner's ciphertext in the eight reserved blocks: not zero, and not a Path B slot. `--init-unformatted-tail` is the explicit operator decision for that one case: it states that the tail is unformatted. Add it to `--provision` only. With any other mode the dispatcher refuses it at argument validation.
+
+The flag is fail-closed:
+
+- An all-zero aperture takes the empty path above. Once the eight blocks hold a Path B pair the flag's premise is gone: a repeat that still carries it is refused like any other header, so continue with `--provision` without the flag, or with `--qualify`.
+- The live geometry checks run first, as for any provisioning: both GPTs, the Data header and any raw APFS container must leave the eight blocks outside them.
+- The exact 32 KiB is saved as `nvram-before.bin` in the evidence directory. If either 16 KiB slot begins with the Path B format header `PNVRSLT1`, the run refuses, whatever the version, CRC, generation or binding behind that header say. A valid, foreign or damaged Path B slot is never replaced.
+- Only when neither slot begins with that header does the kit zero the eight blocks in its temporary host copy, let the production codec build the initial pair for this binding, and hand the saved bytes to the maintenance write. The same shell invocation compares the live partition and the live LUN 0 tail with `nvram-before.bin` before its only raw write, then reads the new bytes back through both paths.
+- `evidence.jsonl` records `initializing eight unformatted tail blocks` with the first LBA and the SHA-256 of the replaced bytes before the write. The replaced bytes survive only in `nvram-before.bin`, which stays with the unit's private evidence.
+
+A slot that holds, or ever held, committed data begins with that header, so bytes without it hold no restorable Path B data. A region that stops the flag needs an owner decision: capture it with its own binding, or erase it outside the kit.
+
 ## Fix-image gate
 
 The host implementation and cold-boot simulation qualify the format, filtering, transaction and fallback. Physical activation requires the patched firmware, native collection with the `/options` fix and a verified backup and provisioning plan for this unit's exact eight blocks. A later authorized media test needs to confirm FUA and sync behavior across power loss and recover a saved battery-history marker before powerd can recreate it. Also verify accessibility, sleep and shutdown, and that mode 0 and mode 1 leave the existing region byte-identical. Keep the prior verified boot and ESP rollback pair.

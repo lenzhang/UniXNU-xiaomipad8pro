@@ -2,17 +2,20 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host-only fixtures. All maintenance and installed commands are intercepted."""
 import contextlib
+import hashlib
 import io
 import json
 import lzma
 import os
 from pathlib import Path
 import plistlib
+import random
 import re
 import shlex
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -37,8 +40,11 @@ NAMESPACED = b'40a0ddd2-77f8-4392-b4a3-1e7304206516:piano-nvram-qual'
 UNACCEPTED = IMPOSTORS + (NAMESPACED,)
 NONCE = '20261212T190053Z-0123456789abcdef0123456789abcdef'
 # Evidence events that exist only after the kit has begun a media mutation.
-MUTATIONS = ('initializing eight zero blocks', '32 KiB provisioned and verified through partition and LUN 0',
+MUTATIONS = ('initializing eight zero blocks', 'initializing eight unformatted tail blocks',
+             '32 KiB provisioned and verified through partition and LUN 0',
              'applying ESP-only sector delta', 'original ESP restored and verified', 'ESP activation verified')
+# The kit's refusal when either 16 KiB slot opens with the Path B format header.
+HEADER_REFUSAL = 'a 16 KiB tail slot begins with the Path B format header'
 
 
 def gpt_esp(path):
@@ -162,6 +168,27 @@ def mock_maintenance(test):
 def events_of(log):
     """Evidence event names, or none when a run stopped before its first record."""
     return [json.loads(line)['event'] for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def leftover():
+    """Ciphertext-like bytes for the eight reserved blocks: no Path B header opens either slot."""
+    raw = bytearray(random.Random(0xFBE).randbytes(2 * q.SLOT))
+    raw[511] = raw[9000] = raw[16384] = raw[32767] = 0
+    return bytes(raw)
+
+
+def sha_outside(path, first, count):
+    """SHA-256 of the whole LUN image with one run of blocks left out."""
+    hasher = hashlib.sha256()
+    with path.open('rb') as stream:
+        for at, blocks in ((0, first), (first + count, DISK_BLOCKS - first - count)):
+            stream.seek(at * q.B)
+            remaining = blocks * q.B
+            while remaining:
+                chunk = stream.read(min(remaining, 8 << 20))
+                hasher.update(chunk)
+                remaining -= len(chunk)
+    return hasher.hexdigest()
 
 
 class GeometryTests(unittest.TestCase):
@@ -535,6 +562,240 @@ class GeometryTests(unittest.TestCase):
                 # The whole LUN 0 image is byte-identical after both refusals.
                 self.assertEqual(q.common.sha(self.disk), disk)
 
+    def tail_args(self, init_unformatted):
+        """The parsed arguments of a live provisioning run, as argparse builds them."""
+        return SimpleNamespace(esp=self.root / 'base.img', disk_guid=C.TEST_UUID, unit='pad1', serve_host='fixture',
+                               firmware=self.fd, boot_timeout=0.005, commit_timeout=0.005, poll=0.001,
+                               init_unformatted_tail=init_unformatted)
+
+    def test_slot_header_magic_is_pinned_to_the_shared_header(self):
+        header = (q.ROOT / 'package/include/PianoNvram.h').read_text()
+        enum = re.search(r'PN_SLOT = (\d+), PN_REGION = (\d+)', header)
+        self.assertEqual((q.SLOT, q.REGION * q.B, enum.groups()), (16384, 32768, ('16384', '32768')))
+        self.assertEqual(q.SLOT_MAGIC, b'PNVRSLT1')
+        # The refusal keys on the one header the codec writes and the codec requires.
+        self.assertEqual(re.findall(r'PN_COPY\(slot, "([A-Z0-9]+)", 8\)', header), ['PNVRSLT1'])
+        self.assertEqual(re.findall(r'PN_EQUAL\(slot, "([A-Z0-9]+)", 8\)', header), ['PNVRSLT1'])
+        _, region, _ = q.build_slots(self.geometry(), self.rec, self.work)
+        initial = region.read_bytes()
+        self.assertEqual((len(initial), initial[:8], initial[q.SLOT:q.SLOT + 8]),
+                         (q.REGION * q.B, q.SLOT_MAGIC, q.SLOT_MAGIC))
+
+    def test_unformatted_tail_without_the_flag_is_refused_without_disk_mutation(self):
+        raw = leftover()
+        self.assertNotIn(q.SLOT_MAGIC, (raw[:8], raw[q.SLOT:q.SLOT + 8]))
+        C.write_at(self.disk, C.NVRAM_FIRST, raw)
+        disk = q.common.sha(self.disk)
+        with self.assertRaisesRegex(q.Stop, 'no committed slot'):
+            q.build_slots(self.geometry(), self.rec, self.work)
+        self.assertEqual((self.work / 'nvram-before.bin').read_bytes(), raw)
+        # The flag absent: provisioning and the offline CLI stop exactly as before.
+        maint = mock_maintenance(self)
+        ev = q.Evidence(self.work / 'default-provision')
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(q.Stop, 'no committed slot'):
+            q.provision(self.tail_args(False), self.rec, self.files, q.compatible_esp(self.files, self.rec, self.fd),
+                        ev, maint)
+        self.assertEqual((maint.data_writes, maint.esp_writes, maint.boots), ([], [], 0))
+        self.assertEqual(q.common.sha(maint.esp), self.rec['sha256'])
+        self.assertFalse([event for event in events_of(ev.log) if event in MUTATIONS])
+        result, out, events = self.offline_check('default-check')
+        self.assertEqual(result.stderr[:5], 'STOP:')
+        self.assertIn('no committed slot', result.stderr)
+        self.assertFalse((out / 'path-b-esp.img').exists())
+        self.assertFalse([event for event in events if event in MUTATIONS])
+        self.assertEqual(q.common.sha(self.disk), disk)
+
+    def test_init_unformatted_tail_refuses_any_slot_header_without_disk_mutation(self):
+        parts = q.compatible_esp(self.files, self.rec, self.fd)
+
+        def generation(number):
+            return q.common.store_header_block(C.PAGES, self.rec['seed']['identity_sha256'], number,
+                                               flags=q.common.SELF_CONTAINED, bound_lba=C.STORE_FIRST)
+
+        pair = self.provisioned_pair('own-pair')
+        C.write_at(self.disk, C.STORE_FIRST, generation(8))
+        try:
+            foreign = self.provisioned_pair('foreign-pair')
+        finally:
+            C.write_at(self.disk, C.STORE_FIRST, generation(7))
+        raw = leftover()
+        stale = bytearray(pair)
+        for at in (0, q.SLOT):
+            struct.pack_into('<I', stale, at + 8, 2)
+        variants = {
+            # Slot 0: a committed pair for another Data generation of this unit.
+            'foreign-slot0': (foreign, 'no committed slot'),
+            # Slot 1 alone: the same foreign pair.
+            'foreign-slot1': (raw[:q.SLOT] + foreign[q.SLOT:], 'no committed slot'),
+            # Slot 1 alone: this binding's own committed slot.
+            'own-slot1': (raw[:q.SLOT] + pair[q.SLOT:], 'cannot reserve'),
+            # Both slots open with the header and fail the version check.
+            'bad-version': (bytes(stale), 'no committed slot'),
+            # The bare header, then leftover bytes.
+            'header-only-slot0': (q.SLOT_MAGIC + raw[8:], 'no committed slot'),
+            'header-only-slot1': (raw[:q.SLOT] + q.SLOT_MAGIC + raw[q.SLOT + 8:], 'no committed slot'),
+        }
+        for name, (aperture, default) in variants.items():
+            with self.subTest(tail=name):
+                self.fresh_disk()
+                C.write_at(self.disk, C.NVRAM_FIRST, aperture)
+                disk = q.common.sha(self.disk)
+                # Without the flag the run stops for exactly the reason it did before the flag existed.
+                # With it, the slot header itself is the reason. Neither run reaches the media.
+                for init_unformatted, reason in ((False, default), (True, HEADER_REFUSAL)):
+                    maint = mock_maintenance(self)
+                    ev = q.Evidence(self.work / f'{name}-{init_unformatted}')
+                    with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(q.Stop, reason):
+                        q.provision(self.tail_args(init_unformatted), self.rec, self.files, parts, ev, maint)
+                    self.assertEqual((maint.data_writes, maint.esp_writes, maint.boots), ([], [], 0))
+                    self.assertEqual(q.common.sha(maint.esp), self.rec['sha256'])
+                    self.assertFalse([event for event in events_of(ev.log) if event in MUTATIONS])
+                    self.assertEqual(C.read_at(self.disk, C.NVRAM_FIRST, q.REGION), aperture)
+                self.assertEqual(q.common.sha(self.disk), disk)
+
+    def test_init_unformatted_tail_refusal_saves_the_capture_and_spares_the_host_copy(self):
+        raw = leftover()
+        for name, aperture in (('slot0', q.SLOT_MAGIC + raw[8:]),
+                               ('slot1', raw[:q.SLOT] + q.SLOT_MAGIC + raw[q.SLOT + 8:])):
+            with self.subTest(header=name):
+                C.write_at(self.disk, C.NVRAM_FIRST, aperture)
+                out = self.work / f'refused-{name}'
+                out.mkdir()
+                with self.assertRaisesRegex(q.Stop, HEADER_REFUSAL):
+                    q.build_slots(self.geometry(), self.rec, out, init_unformatted=True)
+                # The exact bytes are saved for the operator; the temporary copy is
+                # not zeroed and no binding or region is produced.
+                self.assertEqual((out / 'nvram-before.bin').read_bytes(), aperture)
+                self.assertEqual(C.read_at(out / 'lun0-metadata.sparse', C.NVRAM_FIRST, q.REGION), aperture)
+                self.assertEqual(((out / 'nvram-binding.bin').exists(), (out / 'nvram-region.bin').exists()),
+                                 (False, False))
+
+    def test_init_unformatted_tail_provisions_and_completes_the_reboot_qualification(self):
+        raw = leftover()
+        C.write_at(self.disk, C.NVRAM_FIRST, raw)
+        outside = sha_outside(self.disk, C.NVRAM_FIRST, q.REGION)
+        a = self.tail_args(True)
+        maint = mock_maintenance(self)
+        ev = q.Evidence(self.work / 'init')
+        with mock.patch.object(maint, 'write_blocks', wraps=maint.write_blocks) as write, \
+                contextlib.redirect_stdout(io.StringIO()):
+            binding = q.provision(a, self.rec, self.files, q.compatible_esp(self.files, self.rec, self.fd), ev, maint)
+            fake = FakeBoot(binding)
+            q.qualify(a, ev, fake, binding)
+        region = (ev.path / 'nvram-region.bin').read_bytes()
+        # One bounded write. Its before-image is the exact nvram-before.bin bytes.
+        writes = [call.args for call in write.call_args_list if call.args[1] == 'sda36']
+        self.assertEqual([(w[5], w[6], w[7]) for w in writes], [(C.NVRAM_FIRST - C.DATA_FIRST, raw, region)])
+        self.assertEqual((ev.path / 'nvram-before.bin').read_bytes(), raw)
+        self.assertEqual((maint.data_writes, maint.boots), ([C.NVRAM_FIRST], 1))
+        events = [json.loads(line) for line in ev.log.read_text().splitlines()]
+        names = [event['event'] for event in events]
+        begun = [event for event in events if event['event'] == 'initializing eight unformatted tail blocks']
+        self.assertEqual([(event['first_lba'], event['before_sha256']) for event in begun],
+                         [(C.NVRAM_FIRST, q.digest(raw))])
+        self.assertLess(names.index('initializing eight unformatted tail blocks'),
+                        names.index('32 KiB provisioned and verified through partition and LUN 0'))
+        self.assertNotIn('initializing eight zero blocks', names)
+        self.assertEqual((events[-1]['event'].split(':')[0], events[-1]['bootsessionuuid_before'],
+                          events[-1]['bootsessionuuid_after'], fake.boot), ('PASS', BOOT1, BOOT2, BOOT2))
+        # The eight blocks hold this binding's pair and nothing else on LUN 0 changed.
+        self.assertEqual(C.read_at(self.disk, C.NVRAM_FIRST, q.REGION), region)
+        self.assertEqual((region[:8], region[q.SLOT:q.SLOT + 8]), (q.SLOT_MAGIC, q.SLOT_MAGIC))
+        self.assertEqual(sha_outside(self.disk, C.NVRAM_FIRST, q.REGION), outside)
+        # The eight blocks hold a Path B pair now, so the flag's premise is gone: a
+        # repeat that still carries it is refused before any write.
+        a.esp = ev.path / 'path-b-esp.img'
+        rec = q.read_json(ev.path / 'path-b-esp.json')
+        files = q.read_esp(a.esp, rec)
+        parts = q.compatible_esp(files, rec, self.fd)
+        refused = q.Evidence(self.work / 'refused')
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(q.Stop, HEADER_REFUSAL):
+            q.provision(a, rec, files, parts, refused, maint)
+        self.assertFalse([event for event in events_of(refused.log) if event in MUTATIONS])
+        # Without it the repeat finds the committed pair and preserves it.
+        a.init_unformatted_tail = False
+        again = q.Evidence(self.work / 'again')
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(q.provision(a, rec, files, parts, again, maint), binding)
+        self.assertIn('preserved existing committed Path B slots', events_of(again.log))
+        self.assertEqual((maint.data_writes, maint.boots), ([C.NVRAM_FIRST], 2))
+        self.assertEqual(C.read_at(self.disk, C.NVRAM_FIRST, q.REGION), region)
+
+    def test_unformatted_write_guard_compares_the_live_tail_with_nvram_before(self):
+        raw = leftover()
+        maint = q.Maintenance('fixture')
+        maint.disk = 'sda'
+        layout = self.geometry()
+        layout['captures'][layout['tail'], q.REGION] = raw
+        scripts = []
+
+        def command(args, timeout=120):
+            words = shlex.split(args)
+            self.assertEqual(words[:2], ['sh', '-c'])
+            script = words[2]
+            subprocess.run(['sh', '-n', '-c', script], check=True)
+            scripts.append(script)
+            return 'verified=1\n'
+
+        with mock.patch.object(q.http.server, 'HTTPServer') as server, mock.patch.object(maint, 'tool') as transfer, \
+                mock.patch.object(maint, 'run', side_effect=command):
+            server.return_value.__enter__.return_value.server_port = 1234
+            maint.write_blocks(layout, 'sda36', 36, C.DATA_FIRST, C.DATA_LAST - C.DATA_FIRST + 1,
+                               C.NVRAM_FIRST - C.DATA_FIRST, raw, bytes([7]) * q.REGION * q.B, 'fixture')
+        transfer.assert_called_once()
+        script = scripts[0]
+        wanted = q.digest(raw)
+        # Until the only raw write, the partition node and LUN 0 must both still
+        # hold nvram-before.bin. An all-zero before-image is never the gate.
+        self.assertEqual(script.count(f'= {wanted} ]'), 2)
+        self.assertIn(f'[ "$(h /dev/sda36 {C.NVRAM_FIRST - C.DATA_FIRST} 8)" = {wanted} ]', script)
+        self.assertIn(f'[ "$(h /dev/sda {C.NVRAM_FIRST} 8)" = {wanted} ]', script)
+        self.assertNotIn(q.digest(bytes(q.REGION * q.B)), script)
+
+    def test_init_unformatted_tail_requires_provision_at_cli_validation(self):
+        # The shell entry point forwards the flag, and the dispatcher answers before
+        # it reads any input: --check and --qualify refuse it, and so does a command
+        # line with no mode at all.
+        shell = str(q.HERE / 'qualify-nvram-pathb.sh')
+        env = dict(os.environ, PIANO_TEST_NO_REAL_DEVICE='1')
+        modes = (('--check', '--record', str(self.record_file), '--firmware', str(self.fd)),
+                 ('--qualify', '--unit', 'pad1'))
+        for n, mode in enumerate(modes):
+            with self.subTest(mode=mode[:1]):
+                out = self.work / f'never-{n}'
+                result = subprocess.run([shell, *mode, '--init-unformatted-tail', '--evidence', str(out)],
+                                        capture_output=True, text=True, env=env)
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (1, '', 'STOP: --init-unformatted-tail requires --provision\n'))
+                self.assertFalse(out.exists())
+        out = self.work / 'never-mode'
+        result = subprocess.run([shell, '--init-unformatted-tail', '--evidence', str(out)],
+                                capture_output=True, text=True, env=env)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('one of the arguments --check --provision --qualify is required', result.stderr)
+        self.assertFalse(out.exists())
+
+    def test_provision_admits_init_unformatted_tail_up_to_the_host_guard(self):
+        def dispatch(args):
+            err = io.StringIO()
+            with mock.patch.object(sys, 'argv', [str(q.HERE / 'qualify_nvram_pathb.py'), *args]), \
+                    mock.patch.dict(os.environ, PIANO_TEST_NO_REAL_DEVICE='1'), \
+                    mock.patch.object(q, 'unit_lock', side_effect=AssertionError('no live phase may start')), \
+                    mock.patch.object(q, 'Maintenance', side_effect=AssertionError('no live phase may start')), \
+                    mock.patch.object(q, 'Runtime', side_effect=AssertionError('no live phase may start')), \
+                    contextlib.redirect_stderr(err):
+                code = q.main()
+            return code, err.getvalue()
+
+        out = self.work / 'guarded'
+        code, err = dispatch(['--provision', '--init-unformatted-tail', '--unit', 'pad1', '--record',
+                              str(self.record_file), '--firmware', str(self.fd), '--evidence', str(out)])
+        # The pair passed argument validation and every offline check of the record,
+        # the ESP and the firmware, and stopped at the guard that keeps host tests
+        # off the units. No lock, evidence or maintenance session was touched.
+        self.assertEqual((code, err), (1, 'STOP: host tests cannot run live phases\n'))
+        self.assertFalse(out.exists())
+
 
 class FakeBoot(q.Runtime):
     def __init__(self, binding, fault=None):
@@ -782,6 +1043,19 @@ class MarkerTests(unittest.TestCase):
         self.assertIn(f'"{q.BOOT_RECEIPT}"', controller)
         self.assertIn('setProperty (PN_QUAL_PROPERTY', controller)
         self.assertNotIn(f'"{q.RECEIPT}"', controller)
+
+
+class UnformattedTailDocTests(unittest.TestCase):
+    """The kit document states the flag's fail-closed contract beside the kit."""
+
+    def test_unformatted_tail_contract_is_documented(self):
+        doc = (q.ROOT / 'docs/nvram-path-b.md').read_text()
+        kit = doc.split('## Installed step3.6.x qualification kit', 1)[1].split('## Fix-image gate', 1)[0]
+        for text in ('`--init-unformatted-tail`', 'Add it to `--provision` only', 'refuses it at argument validation',
+                     'It initializes an empty eight-block aperture or preserves the committed pair it finds.',
+                     '`nvram-before.bin`', '`PNVRSLT1`', 'initializing eight unformatted tail blocks'):
+            with self.subTest(text=text):
+                self.assertIn(text, kit)
 
 
 if __name__ == '__main__':

@@ -34,6 +34,10 @@ FD_TOOLS = common.by_path('check_fd_patch', ROOT / 'tooling/switch/check-fd-patc
 B = 4096
 GUARD = 73728
 REGION = 8
+# Each of the two 16 KiB slots opens with the format header that pn_prepare
+# writes and pn_committed requires (PianoNvram.h).
+SLOT = 16384
+SLOT_MAGIC = b'PNVRSLT1'
 KEY = 'piano-nvram-qual'
 RECEIPT = 'PianoNvramQualification'
 BOOT_RECEIPT = 'PianoNvramBootQualification'
@@ -254,8 +258,14 @@ def container_size(block):
     return block_size * count
 
 
-def build_slots(layout, record, out):
-    """Use the production C codec against the regular metadata capture."""
+def build_slots(layout, record, out, init_unformatted=False):
+    """Use the production C codec against the regular metadata capture.
+
+    A non-zero aperture takes the `capture` verb unless init_unformatted is
+    set and neither slot opens with the Path B format header. The initial pair
+    is then prepared over a zeroed copy of the eight blocks; the media bytes
+    themselves stay saved as nvram-before.bin for the caller.
+    """
     tool = out / 'path-b-image'
     subprocess.run(['cc', '-std=c11', '-O2', '-I', str(ROOT / 'package/include'),
                     str(HERE / 'nvram-path-b-image.c'), '-o', str(tool)], check=True)
@@ -270,8 +280,19 @@ def build_slots(layout, record, out):
     old = layout['captures'][layout['tail'], REGION]
     (out / 'nvram-before.bin').write_bytes(old)
     verb = 'capture' if any(old) else 'prepare'
-    cmd = [str(tool), verb, str(image), str(layout['data_number']), str(record['store']['first_lba']),
-           str(bindings), str(region)]
+    if verb == 'capture' and init_unformatted:
+        # A slot header belongs to a Path B region of some binding, valid,
+        # foreign or damaged. It is never replaced, whatever follows it.
+        need(not (old.startswith(SLOT_MAGIC) or old[SLOT:].startswith(SLOT_MAGIC)),
+             '--init-unformatted-tail refused: a 16 KiB tail slot begins with the Path B format header')
+        # Only this temporary host copy is zeroed, so the codec prepares the
+        # initial pair. The live tail is compared with nvram-before.bin later.
+        with image.open('r+b') as stream:
+            stream.seek(layout['tail'] * B)
+            stream.write(bytes(REGION * B))
+        verb = 'init_unformatted'
+    cmd = [str(tool), 'capture' if verb == 'capture' else 'prepare', str(image), str(layout['data_number']),
+           str(record['store']['first_lba']), str(bindings), str(region)]
     result = subprocess.run(cmd, text=True, capture_output=True)
     need(result.returncode == 0, result.stderr.strip() or 'production slot validation failed')
     need(result.stdout.strip().endswith(f'LBA {layout["tail"]}, {REGION} blocks'),
@@ -543,7 +564,9 @@ def replace_esp(maint, layout, node, esp, runs, original, target, serve_host, ev
 def provision(a, record, files, parts, ev, maint, profile=None):
     total, info = maint.locate()
     observed = geometry(maint.read, total, record, a.disk_guid, profile)
-    binding, region, action = build_slots(observed, record, ev.path)
+    # An absent attribute is the fail-closed default.
+    binding, region, action = build_slots(observed, record, ev.path,
+                                          init_unformatted=getattr(a, 'init_unformatted_tail', False))
     ev.record('validated live GPT, Data overlay and APFS geometry',
               **{k: v for k, v in observed.items() if k != 'captures'},
               region_sha256=common.sha(region), aperture_blocks=REGION,
@@ -560,12 +583,20 @@ def provision(a, record, files, parts, ev, maint, profile=None):
     need(current in (record['sha256'], target), 'installed ESP is neither the verified base nor the staged image')
     runs = esp_delta(a.esp, stage.with_suffix('.img'), current, target, esp['blocks']) if current != target else []
     ev.record('verified installed ESP baseline', sha256=current)
-    if action == 'prepare':
-        ev.record('initializing eight zero blocks', first_lba=observed['tail'])
+    if action != 'capture':
+        before = bytes(REGION * B)
+        if action == 'prepare':
+            ev.record('initializing eight zero blocks', first_lba=observed['tail'])
+        else:
+            # nvram-before.bin, byte for byte. The same shell invocation compares
+            # the live tail with it through the partition node, then replaces it.
+            before = observed['captures'][observed['tail'], REGION]
+            ev.record('initializing eight unformatted tail blocks', first_lba=observed['tail'],
+                      before_sha256=digest(before))
         ev.begin_mutation()
         first = data['partition_first_lba']
         maint.write_blocks(observed, node, observed['data_number'], first, blocks, observed['tail'] - first,
-                           bytes(REGION * B), region.read_bytes(), a.serve_host)
+                           before, region.read_bytes(), a.serve_host)
         ev.record('32 KiB provisioned and verified through partition and LUN 0', sha256=common.sha(region))
     else:
         ev.record('preserved existing committed Path B slots', sha256=common.sha(region))
@@ -769,6 +800,9 @@ def parser():
     mode.add_argument('--check', action='store_true', help='offline check only, or run fixtures if given no inputs')
     mode.add_argument('--provision', action='store_true', help='initialize if needed, bind ESP and run the reboot qualification')
     mode.add_argument('--qualify', action='store_true', help='run the reboot qualification on an active binding')
+    p.add_argument('--init-unformatted-tail', action='store_true',
+                   help='with --provision only: replace non-zero tail bytes when neither 16 KiB slot begins with the '
+                        'Path B format header')
     p.add_argument('--unit', choices=('pad2', 'pad1'))
     p.add_argument('--profile', type=Path, help='cross-check the ESP record and GPT against this installer unit profile')
     p.add_argument('--record', type=Path, help='verified baseline installed ESP record')
@@ -792,6 +826,7 @@ def main():
     a = p.parse_args()
     ev = None
     try:
+        need(not a.init_unformatted_tail or a.provision, '--init-unformatted-tail requires --provision')
         if a.profile:
             need(a.record and (a.check or a.provision), '--profile requires --record with --check or --provision')
         if a.check and not any((a.record, a.esp, a.firmware, a.lun_image, a.evidence)):

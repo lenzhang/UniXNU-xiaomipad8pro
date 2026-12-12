@@ -1,5 +1,6 @@
 #!/bin/sh
 # Host dispatcher entry point. --check and --self-test use local files only.
+# Operator arguments pass through unchanged, including --provision --init-unformatted-tail.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 if [ "$#" -eq 1 ] && [ "$1" = --self-test ]; then

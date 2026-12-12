@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the production NVRAM codec, fault model and image tool, then exercise a sparse offline LUN 0 fixture."""
 import os
+import random
 import struct
 import subprocess
 import sys
@@ -136,6 +137,24 @@ class PathB(unittest.TestCase):
         alias = self.dir / 'alias'
         alias.symlink_to(self.disk)
         self.assertNotEqual(self.tool('install', check=False, disk=alias).returncode, 0)
+
+    def test_leftover_bytes_without_a_slot_header_are_never_prepared_over(self):
+        # A kit that initializes an unformatted tail may do so only by zeroing its
+        # own temporary copy. The tool itself refuses every occupied extent,
+        # whether or not a slot opens with the format header.
+        disk_image(self.disk)
+        raw = random.Random(0xFBE).randbytes(32768)
+        for name, aperture in (('leftover', raw), ('bare-header', b'PNVRSLT1' + raw[8:])):
+            with self.subTest(aperture=name):
+                write_at(self.disk, NVRAM_FIRST, aperture)
+                captured = self.tool('capture', check=False)
+                self.assertEqual((captured.returncode, captured.stderr.strip()),
+                                 (1, 'NVRAM image: no committed slot for this binding'))
+                prepared = self.tool('prepare', check=False)
+                self.assertEqual((prepared.returncode, prepared.stderr.strip()),
+                                 (1, 'NVRAM image: the reserved extent is occupied'))
+                self.assertEqual((self.binding.exists(), self.region.exists()), (False, False))
+                self.assertEqual(read_at(self.disk, NVRAM_FIRST, 8), aperture)
 
     def test_production_efi_adapter(self):
         disk_image(self.disk)
