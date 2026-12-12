@@ -179,6 +179,7 @@
     bool _active;
     bool _didBatch;
     bool _singleCompute;
+    bool _windowCompute;
     bool _pendingComputeBarrier;
     unsigned _tracedEncoders;
 }
@@ -557,7 +558,7 @@ struct DirectComputeWindow {
             return;
         }
         if (directTraceCompute())
-            std::fprintf(stderr, "direct-sync kind=%s\n", "signal");
+            std::fprintf(stderr, "direct-sync kind=signal\n");
         auto* shared = (NAMDirectSharedEvent*)event;
         if (!_error) {
             [self flushCompute];
@@ -578,7 +579,7 @@ struct DirectComputeWindow {
             [self flushCompute];
             [self flushBlits];
             if (directTraceCompute())
-                std::fprintf(stderr, "direct-sync kind=%s\n", "event_wait");
+                std::fprintf(stderr, "direct-sync kind=event_wait\n");
             _waits.emplace(_tasks.count, EventWait{(NAMDirectSharedEvent*)event, value});
             [_tasks addObject:[^{} copy]];
         }
@@ -660,18 +661,26 @@ struct DirectComputeWindow {
     }
     return count;
 }
-- (void)runSingleCompute
+- (void)runComputeWindow
 {
     DirectComputeWindow window;
-    NAMDirectCommandBuffer* commands[native::queue_depth] = {self};
+    // Only the leader can span multiple IBs. Issue it exactly once, outside
+    // the retryable single-IB join. Already committed followers can use the
+    // remaining slots after its last chunk, with the usual IB end + preamble.
+    NAMDirectCommandBuffer* commands[native::queue_depth + 1] = {self};
     unsigned count = 1;
     try {
+        unsigned issued = 0;
+        if (!_singleCompute) {
+            window.issue(_compute);
+            ++issued;
+        }
+        const unsigned limit = window.pending == directComputeDepth() ? issued : issued + directComputeDepth();
         // The client can commit more commands during PM4 preparation.
         // Check again after each submit without waiting for new arrivals.
         bool coalesce = directCoalesceCommands();
-        unsigned issued = 0;
-        while (issued < directComputeDepth()) {
-            while (count < directComputeDepth() && (coalesce || count == issued)) {
+        while (issued < limit) {
+            while (count < limit && (coalesce || count == issued)) {
                 auto* next = [_queue takeComputeFollower];
                 if (!next)
                     break;
@@ -715,8 +724,8 @@ struct DirectComputeWindow {
     @autoreleasepool {
         if (gDirectDeviceState->lost)
             [self fail:@"PianoA830 connection has unretired work"];
-        if (!self.error && _singleCompute) {
-            [self runSingleCompute];
+        if (!self.error && _windowCompute) {
+            [self runComputeWindow];
             return;
         }
         if (!self.error) {
@@ -789,18 +798,18 @@ struct DirectComputeWindow {
             return;
         if (_active)
             [self fail:@"Direct command buffer committed with an open encoder"];
-        // Only adjacent, single-IB compute commands can share a tail
-        // wait. Events, presentations, residency declarations and other
-        // tasks remain hard host boundaries.
-        _singleCompute = directComputeDepth() > 1 && !_error && !_tasks.count &&
+        // Only a pure compute command can lead a window. Events, presents,
+        // residency declarations and other tasks remain host boundaries.
+        const bool computeOnly = directComputeDepth() > 1 && !_error && !_tasks.count &&
             !_presents.count && !_residency && _scenes.empty() && _blits.empty() &&
-            _compute.blits.empty() && !_compute.dispatches.empty() &&
-            directChunkEnd(_compute.dispatches, 0) == _compute.dispatches.size();
+            _compute.blits.empty() && !_compute.dispatches.empty();
+        _singleCompute = computeOnly && directChunkEnd(_compute.dispatches, 0) == _compute.dispatches.size();
+        _windowCompute = _singleCompute || (computeOnly && directCoalesceCommands());
         if (directTraceCompute())
             std::fprintf(stderr, "direct-command dispatches=%zu blits=%zu tasks=%zu single_ib=%u encoders=%u\n",
                          _compute.dispatches.size(), _compute.blits.size() + _blits.size(),
                          size_t(_tasks.count), unsigned(_singleCompute), _tracedEncoders);
-        if (_singleCompute) {
+        if (_windowCompute) {
             _didBatch = _compute.dispatches.size() > 1;
         } else {
             if (!_error) {
@@ -826,7 +835,7 @@ struct DirectComputeWindow {
 - (void)waitUntilCompleted
 {
     if (directTraceCompute())
-        std::fprintf(stderr, "direct-sync kind=%s\n", "wait_completed");
+        std::fprintf(stderr, "direct-sync kind=wait_completed\n");
     dispatch_group_wait(_done, DISPATCH_TIME_FOREVER);
     if (!dispatch_get_specific(&gDirectDeviceState->callbacks))
         dispatch_group_wait(_handlersDone, DISPATCH_TIME_FOREVER);

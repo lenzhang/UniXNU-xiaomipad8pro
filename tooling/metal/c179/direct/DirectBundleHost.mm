@@ -955,10 +955,30 @@ void windowCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view s
         return;
 
     if (joined) {
+        // Five chunks retire 3 + 2. Two follower IBs fit the tail, with
+        // three commands sharing the first and a fourth in the second.
+        id<MTLCommandBuffer> graph[5];
+        order = 0;
+        for (unsigned i = 0; i < 5; ++i) {
+            graph[i] = [queue commandBuffer];
+            encode(graph[i], i == 0 ? 257 : i == 4 ? 32 : 12);
+            [graph[i] addCompletedHandler:^(id<MTLCommandBuffer>) { order = order * 10 + i + 1; }];
+            [graph[i] enqueue];
+        }
+        for (unsigned i = 5; i; --i)
+            [graph[i - 1] commit];
+        [graph[4] waitUntilCompleted];
+        auto grouped = readStats();
+        require(order == 12345 && grouped.compute == after.compute + 7 &&
+                grouped.retired == after.retired + 7 && grouped.waits == after.waits + 2 &&
+                grouped.dispatches == after.dispatches + 325 &&
+                grouped.dependencyBarriers == after.dependencyBarriers + 318,
+                "split leader failed to share its last wait with queued followers");
+
         // Reject the middle grid during PM4 preparation, before the doorbell.
         // Valid neighbors must each run exactly once and complete in order.
         auto first = [queue commandBuffer], invalid = [queue commandBuffer], last = [queue commandBuffer];
-        encode(first, 1);
+        encode(first, 65);
         [first enqueue];
         auto encoder = [invalid computeCommandEncoder];
         [encoder setComputePipelineState:pipeline];
@@ -967,14 +987,18 @@ void windowCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view s
         [encoder endEncoding];
         require(!invalid.error, "invalid grid must reach submit validation");
         encode(last, 1);
+        auto neighbor = [queue commandBuffer];
+        encode(neighbor, 1);
+        [neighbor commit];
         [invalid commit];
         [last commit];
         [first commit];
         [last waitUntilCompleted];
         auto retried = readStats();
         require(first.status == MTLCommandBufferStatusCompleted && invalid.status == MTLCommandBufferStatusError &&
-                last.status == MTLCommandBufferStatusCompleted && retried.dispatches == after.dispatches + 2 &&
-                retried.compute == after.compute + 2 && retried.retired == after.retired + 2,
+                neighbor.status == MTLCommandBufferStatusCompleted && last.status == MTLCommandBufferStatusCompleted &&
+                retried.dispatches == grouped.dispatches + 67 && retried.compute == grouped.compute + 4 &&
+                retried.retired == grouped.retired + 4,
                 "pre-submit rejection failed a neighbor or duplicated execution");
         return;
     }
