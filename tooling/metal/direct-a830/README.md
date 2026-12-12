@@ -429,7 +429,7 @@ A single dispatch uses the preallocated ring slot and one Submit.
 
 For each analyzed buffer slot, the compiler records a byte interval
 `[begin, end)` relative to the bound view. It combines all accesses,
-including both arms of selects, every vector component and gaps between
+including all reachable select arms, every vector component and gaps between
 strided elements. Physical AIR reads and writes must match the root entry,
 sink, alignment and word displacement. A size query alone needs the
 descriptor but does not read the buffer.
@@ -442,6 +442,14 @@ immutable view. A write through any copy of an inline token permanently
 disqualifies that allocation as a source of values. The driver checks all
 bindings before sampling a token. It never samples ordinary Metal buffers
 or indirect arguments for this proof.
+
+A lane guard can bound a coordinate when the access uses the exact
+tested SSA channel. Signed comparisons require a nonnegative lower
+bound as well. Masked-off vector channels give no constraint. A live
+tile recurrence must start in range and preserve its bound on every
+backedge. Strides and offsets from inline vectors require the entire
+load to fit. Repeated guarded constant reads that include byte zero
+share one prefix in the graph.
 
 Every arithmetic step must stay in the nonnegative signed 32-bit range.
 Unknown inputs, exhausted analysis budgets, unproven pointer arithmetic,
@@ -470,6 +478,18 @@ can share an ordered sequence of equivalent exports. It compares values,
 store destinations, nested predicates and read paths. Each export keeps
 its individual edge condition, and the shared computation runs only for
 lanes that previously took at least one path.
+
+The compiler can fold a duplicated remainder nest into the last iteration
+of a workgroup loop. The workgroup vote selects the final inputs. Matching
+checks instructions, effects, control flow and phi edges before moving
+the exit past the common body. Each iteration retains its original joins.
+
+For large indexed private arrays, the compiler can reuse storage across
+disjoint top-level regions. A whole loop counts as one region. A bounded
+prefix uses indexed registers and the remaining words occupy separate
+per-lane columns of shared memory. The original array index selects each
+access. The compiler checks the shared capacity before splitting and
+accounts for the additional bytes when budgeting shader constants.
 
 By default the driver compiles and launches the whole grid once per region.
 Set `PIANO_DIRECT_GRID_PARTITION=1` before starting a process to test a

@@ -448,6 +448,23 @@ bounded_root_accesses(nir_shader *nir, struct piano_direct_intervals *p, uint32_
    return seen;
 }
 
+/* Repeated checked reads of a parameter table address either word
+ * zero or a static offset. Their hull is exactly one prefix, so emit
+ * it only once per binding. Keep unmasked nonzero starts separate. */
+static unsigned
+storage_prefix(nir_def *index, unsigned shift, unsigned width)
+{
+   if (shift >= 32 || index->bit_size != 32 || index->num_components != 1)
+      return 0;
+   uint32_t k = 0;
+   if (!air_literal(index, 0) &&
+       (!tile_literal(tile_operand(index, nir_op_bcsel, 1), &k) ||
+        !air_literal(tile_operand(index, nir_op_bcsel, 2), 0)))
+      return 0;
+   uint64_t end = ((uint64_t)k << shift) + width;
+   return end <= UINT16_MAX ? end : 0;
+}
+
 /* Run on the complete, combined SSBO operations before lowering any
  * load to ISAM or to global pointers. Promote private copies on a clone
  * so the proof cannot change scheduling, vectorization or codegen. */
@@ -500,14 +517,25 @@ storage_intervals(nir_shader *shader, struct piano_direct_intervals *p, uint32_t
       }
    }
    for (unsigned slot = 0; slot < ARRAY_SIZE(accesses); ++slot) {
-      unsigned mark = p->count;
+      unsigned mark = p->count, prefix = 0;
       util_dynarray_foreach(&accesses[slot], nir_intrinsic_instr *, it) {
          nir_intrinsic_instr *intr = *it;
          bool store = intr->intrinsic == nir_intrinsic_store_ssbo;
          nir_def *value = store ? intr->src[0].ssa : &intr->def;
          unsigned width = value->num_components * MAX2(value->bit_size, 8) / 8;
-         storage_guarded_access(p, slot, nir_get_scalar(intr->src[store + 1].ssa, 0),
-                        nir_intrinsic_offset_shift(intr), width, nir->info.workgroup_size, false, 0, intr->instr.block);
+         nir_def *index = intr->src[store + 1].ssa;
+         unsigned shift = nir_intrinsic_offset_shift(intr);
+         unsigned end = storage_prefix(index, shift, width);
+         if (end)
+            prefix = MAX2(prefix, end);
+         else
+            storage_guarded_access(p, slot, nir_get_scalar(index, 0), shift, width,
+                                   nir->info.workgroup_size, false, 0, intr->instr.block);
+      }
+      if (prefix && p->root[slot] != UINT8_MAX) {
+         uint8_t zero = interval_term(p, PIANO_CONSTANT, 0, 0, 0, 0);
+         uint8_t ref = interval_term(p, PIANO_ACCESS, zero, 0, 0, prefix);
+         p->root[slot] = p->root[slot] ? interval_term(p, PIANO_UNION, p->root[slot], ref, 0, 0) : ref;
       }
       if (p->root[slot] == UINT8_MAX)
          p->count = mark;

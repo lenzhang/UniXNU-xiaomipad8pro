@@ -1643,6 +1643,32 @@ check_root(enum root_case kind)
 }
 
 static void
+check_coordinates(void)
+{
+   nir_builder b = fixture();
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *y = nir_iadd_imm(&b, x, 1);
+   nir_def *coord = nir_vec4(&b, x, y, x, y);
+   nir_def *limits = nir_imm_ivec4(&b, 3, 5, 7, 11);
+   nir_def *yes = nir_imm_true(&b), *no = nir_imm_false(&b);
+   nir_def *mask = nir_vec4(&b, yes, no, yes, yes);
+   nir_def *any = nir_ior(&b, nir_ult(&b, coord, limits), mask);
+   nir_def *checked = nir_ball_iequal4(&b, any, nir_replicate(&b, yes, 4));
+   CHECK(!storage_coordinate(checked, nir_get_scalar(x, 0)).def);
+   CHECK(nir_scalar_as_uint(storage_coordinate(checked, nir_get_scalar(y, 0))) == 5);
+
+   nir_def *high = nir_ige(&b, coord, limits);
+   for (unsigned i = 0; i < 3; ++i) {
+      nir_def *low = nir_ilt(&b, i == 1 ? limits : coord, nir_imm_zero(&b, 4, 32));
+      nir_def *bad = nir_bany_inequal4(&b, nir_ior(&b, high, low), nir_replicate(&b, no, 4));
+      nir_def *guard = nir_bcsel(&b, bad, i == 2 ? yes : no, yes);
+      nir_scalar limit = storage_coordinate(guard, nir_get_scalar(x, 0));
+      CHECK(i ? !limit.def : limit.def && nir_scalar_as_uint(limit) == 3);
+   }
+   ralloc_free(b.shader);
+}
+
+static void
 check_offset_select(void)
 {
    nir_builder b = fixture();
@@ -1651,6 +1677,14 @@ check_offset_select(void)
                                 nir_imm_int(&b, 8), .align_mul = 4, .range_base = 8, .range = 8);
    nir_def *cond = nir_ieq_imm(&b, x, 0);
    nir_def *off = nir_bcsel(&b, cond, nir_channel(&b, push, 1), nir_imm_int(&b, 0));
+   nir_def *k = nir_imm_int(&b, 28);
+   nir_def *masked = nir_bcsel(&b, cond, k, nir_imm_int(&b, 0));
+   CHECK(storage_prefix(masked, 2, 8) == 120);
+   CHECK(!storage_prefix(off, 2, 4));
+   CHECK(!storage_prefix(k, 2, 4));
+   CHECK(!storage_prefix(masked, 31, 4));
+   CHECK(!storage_prefix(masked, 32, 4));
+   CHECK(!storage_prefix(nir_bcsel(&b, cond, k, x), 2, 8));
    struct piano_direct_intervals bounds = {0};
    storage_guarded_access(&bounds, 0, nir_get_scalar(off, 0), 0, 16, b.shader->info.workgroup_size, false, 0, NULL);
    CHECK(bounds.root[0] == 4);
@@ -1738,6 +1772,7 @@ int main(void)
 {
    glsl_type_singleton_init_or_ref();
    check_lane_limit();
+   check_coordinates();
    check_offset_select();
    for (enum remainder_case kind = SAME_NEST; kind <= OTHER_BACKEDGE; ++kind)
       check_remainder(kind);
