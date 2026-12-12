@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Replay k27 AMP launches from a staged XNU before or after 0151."""
+"""Replay k27 AMP launches from a staged XNU through 0150, 0151 or 0153."""
 import argparse
 import os
 from pathlib import Path
@@ -11,6 +11,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 PATCH = HERE.parents[1] / "patches/k27/0151-k27-piano-oryon-prime-pull.patch"
+STATS = PATCH.with_name("0153-k27-piano-oryon-prime-stats.patch")
 
 
 def function(source, name):
@@ -26,7 +27,8 @@ def extract(kern, patched):
         return (kern / name).read_text()
 
     prim, amp, common = map(read, ["sched_prim.c", "sched_amp.c", "sched_amp_common.c"])
-    parts = [f"#define PATCHED {int(patched)}\n"]
+    stats = "piano_oryon_prime_stats" in amp
+    parts = [f"#define PATCHED {int(patched)}\n#define STATS {int(stats)}\n"]
     for source, functions in [
         (read("processor.h"), "change_locked_pset next_pset"),
         (read("processor.c"), "pset_available_cpumap pset_update_processor_state"),
@@ -75,6 +77,12 @@ static void idle_tail(processor_t processor)
     {idle}
 }}
 """)
+    if stats:
+        # BSD sees the board AMP flag but not the osfmk __AMP__ alias.
+        sysctl = (kern.parents[1] / "bsd/dev/arm64/sysctl.c").read_text()
+        end = sysctl.index("extern uint64_t piano_prime_idle_picks;")
+        start = sysctl.rindex("#if defined(ARM64_BOARD_CONFIG_BCM2837)", 0, end)
+        parts.append("#undef __AMP__\n" + sysctl[start:end] + "#endif\n")
     return "\n".join(parts)
 
 
@@ -119,6 +127,23 @@ def run(kern, patched, mutants):
          "sched_ipi_perform(dst, ipi);\n\t\t\t\tpset_unlock(base);"),
         ("lock order", "pset_unlock(current_pset);", "(void)current_pset;"),
     ]
+    if "#define STATS 1" in code:
+        changes += [
+            ("stats default", '"piano-oryon-prime-stats", 0', '"piano-oryon-prime-stats", 1'),
+            ("off control", "prime_pull || piano_oryon_prime_stats", "prime_pull"),
+            ("raw readback", "int enabled = piano_oryon_pull_enabled()", "int enabled = piano_oryon_prime_pull"),
+            ("missed negative", "bool negative = __improbable(piano_oryon_prime_stats)", "bool negative = false"),
+            ("false recovery", "if (idle != PROCESSOR_NULL) {\n\t\t\t\tos_atomic_inc(&c->recovered",
+             "if (true) {\n\t\t\t\tos_atomic_inc(&c->recovered"),
+            ("wrong issuer", "piano_counts[current_processor()->cpu_id]", "piano_counts[0]"),
+            ("unconditional idle", "if (piano_oryon_idle_map(piano_prime_pset)) {\n\t\t\t\tos_atomic_inc",
+             "if (true) {\n\t\t\t\tos_atomic_inc"),
+            ("no IPI count", "processor->cpu_id].ipi", "processor->cpu_id].prime"),
+            ("no AST count", "cpu].local", "cpu].base"),
+            ("no review", "processor->cpu_id].review", "processor->cpu_id].base"),
+            ("stats terminator", "buf, used + 1", "buf, used"),
+            ("stats truncation", "80 + 256 * MAX_CPUS", "80 + 64 * MAX_CPUS"),
+        ]
     for name, old, new in changes:
         if old not in code:
             raise ValueError(f"mutation site missing for {name}")
@@ -143,11 +168,18 @@ def main():
         for name in ["sched_amp.c", "sched_amp_common.c", "sched_prim.c", "processor.h", "processor.c",
                      "piano_prime_idle.h", "priority.c"]:
             shutil.copyfile(args.xnu / "osfmk/kern" / name, kern / name)
+        bsd = root / "bsd/dev/arm64"
+        bsd.mkdir(parents=True)
+        shutil.copyfile(args.xnu / "bsd/dev/arm64/sysctl.c", bsd / "sysctl.c")
         apply = ["git", "-C", root, "--git-dir=/dev/null", "apply"]
+        if "piano_oryon_prime_stats" in (kern / "sched_amp.c").read_text():
+            subprocess.run([*apply, "--reverse", STATS], check=True)
         if "piano_oryon_prime_pull" in (kern / "sched_amp.c").read_text():
             subprocess.run([*apply, "--reverse", PATCH], check=True)
         run(kern, False, False)
         subprocess.run([*apply, PATCH], check=True)
+        run(kern, True, False)
+        subprocess.run([*apply, STATS], check=True)
         run(kern, True, not args.no_mutants)
 
 

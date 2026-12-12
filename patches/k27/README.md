@@ -165,9 +165,30 @@ the ordinary locked chooser makes the final decision. An idle hint reserves
 no CPU. No direct queue transfer, periodic timer or reverse pull is added.
 The extra lock traffic, wakeups and migrations need hardware qualification.
 
+[0153](0153-k27-piano-oryon-prime-stats.patch) exposes the effective
+pull predicate as read-only `machdep.piano_oryon_prime_pull`. Read
+`machdep.piano_oryon_prime_stats` for the boot values of stats, pull and
+Prime-first. Boot separate diagnostic controls with `piano-oryon-prime-stats=1`
+(default **0**) and pull 0 or 1. Counters are cumulative, system-wide,
+sampled independently and grouped by the CPU executing each hook.
+
+| Field | Event |
+|---|---|
+| negative | A remote negative Prime hint verified under lock with pull enabled |
+| recovered | A verified negative probe found an eligible idle Prime under lock |
+| base / prime | An eligible default or foreground worker went on core on d0 / d1 |
+| idle | At a base dispatch an unlocked d1 hint indicated an available Prime |
+| ipi | A Prime issued a remote reconsideration request after dropping the lock |
+| local | A base CPU requested a local AST on dispatch |
+| review | Pending-request avoid checks returning true, possibly several per request |
+
+The pull-off control measures base, prime and idle. Compare deltas with
+switch traces for actual migrations and residency. A recovered hint can
+reflect a change while acquiring the lock. Sample outside score runs.
+
 Run `python3 tooling/k27/test-piano-prime-pull.py /path/to/staged/xnu`
-against a local tree through 0150 or 0151. The test stages temporary copies,
-replays both versions with optimizations and ASan/UBSan, then checks mutants.
+against a local tree through 0150–0153. The test stages temporary copies,
+replays 0150, 0151 and 0153 with optimizations and ASan/UBSan, then checks mutants.
 The simulated 55 µs join orders events. Injected stale reads are adversarial
 inputs. Neither establishes a device timing or the cause of a particular run.
 

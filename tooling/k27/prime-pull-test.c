@@ -244,6 +244,37 @@ static void clear_bits(processor_t c) {
     bit_clear(p->pending_AST_URGENT_cpu_mask, c->cpu_id);
     bit_clear(p->pending_deferred_AST_cpu_mask, c->cpu_id);
 }
+// BSD side of the 0153 read-only interface, exercised without a kernel.
+#include <stdarg.h>
+#include <errno.h>
+#define __ARM_AMP__ 1
+#define CONFIG_SCHED_EDGE_OPT_OUT 1
+#define CTLTYPE_INT 1
+#define CTLTYPE_STRING 2
+#define CTLFLAG_RD 4
+#define CTLFLAG_LOCKED 8
+#define CTLFLAG_RW 16
+#define SYSCTL_PROC(parent, oid, name, flags, a, b, fn, fmt, desc) \
+    _Static_assert(((flags) & (CTLFLAG_RD | CTLFLAG_RW)) == CTLFLAG_RD, "read only")
+#define SYSCTL_HANDLER_ARGS (void *oidp, void *arg1, int arg2, struct output *req)
+struct output { char bytes[4096]; size_t n; };
+static inline __unused int copyout_test(struct output *r, const void *p, size_t n) {
+    CHECK(n <= sizeof(r->bytes));
+    memcpy(r->bytes, p, n);
+    r->n = n;
+    return 0;
+}
+#define SYSCTL_OUT(r,p,n) copyout_test(r,p,n)
+#define kalloc_data(n,f) malloc(n)
+#define kfree_data(p,n) free(p)
+static inline __unused int scnprintf(char *buf, size_t size, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(buf, size, format, args);
+    va_end(args);
+    return (size_t)n < size ? n : size ? (int)size - 1 : 0;
+}
+
 #include "staged.h"
 
 static struct thread worker(int pri) {
@@ -402,7 +433,7 @@ static void wave(bool enabled, bool busy6, int misses) {
         CHECK(!reconsider(2));
     }
     printf("%s pull=%d CPU6=%s%s starts=%d,%d,%d join@55us 0->7%s at %s\n",
-           PATCHED ? "0151" : "0150", enabled, busy6 ? "dispatching" : "idle",
+           STATS ? "0153" : PATCHED ? "0151" : "0150", enabled, busy6 ? "dispatching" : "idle",
            misses == 3 ? " forced stale x3" : misses ? " stale hint" : "", first[0], first[1], first[2],
            all_base && !busy6 ? " 1->6" : "", enabled ? "AST" : "quantum");
 }
@@ -594,6 +625,77 @@ static void masks(void) {
 }
 #endif
 
+#if STATS
+static int read_pull(void) {
+    int value;
+    struct output r = {0};
+    CHECK(!sysctl_piano_oryon_prime_pull(NULL, NULL, 0, &r));
+    CHECK(r.n == sizeof(value));
+    memcpy(&value, r.bytes, r.n);
+    return value;
+}
+
+static void read_counts(struct output *r) {
+    memset(r, 0xa5, sizeof(*r));
+    CHECK(!sysctl_piano_oryon_prime_stats(NULL, NULL, 0, r));
+    CHECK(r->n && r->bytes[r->n - 1] == 0 && strlen(r->bytes) + 1 == r->n);
+}
+
+static void observations(void) {
+    struct output r;
+    CHECK(!piano_oryon_prime_stats);
+    struct piano_prime_counts zero[MAX_CPUS] = {0};
+    CHECK(!memcmp(zero, piano_counts, sizeof(zero)));
+    reset(true, false);
+    CHECK(read_pull() == 1);
+    piano_oryon_prime_first = 0;
+    CHECK(read_pull() == 0);
+    read_counts(&r);
+    CHECK(!strcmp(r.bytes, "stats=0 pull_arg=1 first=0"));
+
+    piano_oryon_prime_stats = 1;
+    reset(false, true);
+    CHECK(!read_pull() && place(&workers[0]) == 0);
+    go_idle(7);
+    start(0, &workers[0]);
+    CHECK(!signals && !current->ast && !piano_pull_pending && !piano_pullable);
+    CHECK(piano_counts[0].base == 1 && piano_counts[0].idle == 1);
+    workers[0].bound_processor = current;
+    on_core(current, &workers[0]);
+    CHECK(piano_counts[0].base == 1);
+
+    reset(true, false);
+    stale = true;
+    job.pset_hint = &base;
+    CHECK(place(&workers[0]) == 6);
+    stale = false;
+    CHECK(piano_counts[7].negative == 1 && piano_counts[7].recovered == 1);
+    start(6, &workers[0]);
+    CHECK(piano_counts[6].prime == 1);
+    reset(true, true);
+    job.pset_hint = &base;
+    CHECK(place(&workers[0]) == 0);
+    CHECK(piano_counts[7].negative == 2 && piano_counts[7].recovered == 1);
+    start(0, &workers[0]);
+    CHECK(piano_counts[0].base == 2 && piano_counts[0].idle == 1);
+    go_idle(7);
+    CHECK(signals == 1 && piano_counts[7].ipi == 1 && reconsider(0));
+    CHECK(piano_counts[0].review == 3 && !piano_counts[0].local);
+
+    reset(true, true);
+    CHECK(place(&workers[0]) == 0);
+    go_idle(7);
+    start(0, &workers[0]);
+    CHECK(!signals && current->ast && piano_counts[0].local == 1);
+    read_counts(&r);
+    CHECK(strstr(r.bytes, "cpu=0 negative=0 recovered=0 base=3 idle=2 prime=0 ipi=0 local=1 review=3"));
+    memset(piano_counts, 0xff, sizeof(piano_counts));
+    read_counts(&r);
+    CHECK(strstr(r.bytes, "cpu=7 negative=18446744073709551615"));
+    CHECK(!strcmp(r.bytes + r.n - 28, "review=18446744073709551615"));
+}
+#endif
+
 int main(void) {
 #if PATCHED
     CHECK(piano_oryon_prime_pull == 0);
@@ -611,6 +713,9 @@ int main(void) {
         wave(enabled, false, 3);
         wave(enabled, true, 0);
     }
-    printf("%s %u checks passed\n", PATCHED ? "0151" : "0150", checks);
+#if STATS
+    observations();
+#endif
+    printf("%s %u checks passed\n", STATS ? "0153" : PATCHED ? "0151" : "0150", checks);
     return 0;
 }
