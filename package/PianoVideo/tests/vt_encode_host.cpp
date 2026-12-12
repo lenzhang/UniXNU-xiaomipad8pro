@@ -2648,6 +2648,7 @@ int main(int argc, char **argv)
   const auto silicon = borrowedSourceInput(true, false), compat = borrowedSourceInput(true, true);
   assert(silicon == compat && !compatMiss);
   siliconMissSourceInput();   // before abortAndQuarantine, which leaves the model's Iris slot poisoned
+  assert(gVt.encoderDirect == iris.directSubmits && gVt.encoderStaged == iris.copySubmits);
   abortAndQuarantine();
   assert(unlocks == locks && releases + stranded == leases && !sourceLocked);
   IOService::matchingService = nullptr;

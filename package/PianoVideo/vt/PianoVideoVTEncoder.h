@@ -457,12 +457,15 @@ struct EncoderSession {
         activeSources = pin;
         input.pin = nullptr;
       }
+      if (!rc) __atomic_fetch_add(&gVt.encoderDirect, 1, __ATOMIC_RELAXED);
       if (rc != enc::kCopyRawInput) return rc;
       const bool copied = stageSource(pin->view, reinterpret_cast<const uint8_t *>(pin->map->getVirtualAddress()));
       input.pin = nullptr;
       if (!releaseSource(pin) || !copied) return kErrArgument;
     }
-    return piano_video_native_encoder_submit(sid, raw, geometry.rawBytes, timestamp, input.frame.forceKeyFrame);
+    const int rc = piano_video_native_encoder_submit(sid, raw, geometry.rawBytes, timestamp, input.frame.forceKeyFrame);
+    if (!rc) __atomic_fetch_add(&gVt.encoderStaged, 1, __ATOMIC_RELAXED);
+    return rc;
   }
   void submitInput() {
     if (!input.request) return;

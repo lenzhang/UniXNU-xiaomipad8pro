@@ -178,7 +178,7 @@ int latencyHandler(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 int vtStateHandler(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;
-  char text[3712];   // full-width counters for every codec and client class, then the video clock's line with the thermal cap's
+  char text[4096];   // codec, client, output and encoder counts, followed by the video clock
   piano_video_vt_report(text, sizeof text);
   piano_video_clock_report(text, sizeof text);   // appended (PianoVideo.cpp): the fields above keep their order
   return SYSCTL_OUT(req, text, strnlen(text, sizeof text) + 1);

@@ -13,6 +13,7 @@ template<class F> static void awaitPipeline(F ready){
   }
 }
 static void pipelineCase(const char *scenario){
+  const auto outputs=gVt.images;
   const auto is=[&](const char *name){return !std::strcmp(scenario,name);};
   const bool webkit=is("webkit"),direct=is("direct")||is("fault")||is("close")||is("armed-close");
   if(is("slow-sync"))testClockMs=10000;
@@ -142,7 +143,10 @@ static void pipelineCase(const char *scenario){
       h.workerThread.join();h.drain();
       assert(!h.pending&&h.errors==3&&h.originalErrors==1&&h.dfinStatus==kDecodeError);
       if(is("fault"))assert(s->firstError==-19);
-      else if(is("bad-ack"))assert(s->firstError==kDecodeError&&s->completionError);
+      else if(is("bad-ack")){
+        assert(s->firstError==kDecodeError&&s->completionError);
+        assert(gVt.images.direct==outputs.direct&&gVt.images.copied==outputs.copied);
+      }
       else assert(h.dinvStatus==0);
     }else{
       if(webkit){
