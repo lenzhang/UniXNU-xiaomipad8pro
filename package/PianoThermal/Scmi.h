@@ -8,7 +8,8 @@
 //     header + payload bytes, message header 0x18, payload 0x1c; a response's first payload word is the int32 status), the
 //     message header (message id [7:0], type [9:8] = 0 command, protocol id [17:10], token [27:18]) and the performance domain
 //     management protocol's messages (PROTOCOL_VERSION 0x0, PROTOCOL_ATTRIBUTES 0x1, PERFORMANCE_DOMAIN_ATTRIBUTES 0x3,
-//     PERFORMANCE_DESCRIBE_LEVELS 0x4, PERFORMANCE_LEVEL_SET 0x7, PERFORMANCE_LEVEL_GET 0x8) with their layouts, v3 (3-word
+//     PERFORMANCE_DESCRIBE_LEVELS 0x4, PERFORMANCE_LIMITS_SET 0x5, PERFORMANCE_LIMITS_GET 0x6,
+//     PERFORMANCE_LEVEL_SET 0x7, PERFORMANCE_LEVEL_GET 0x8) with their layouts, v3 (3-word
 //     level entries) and v4 (5 words: value, power cost, attributes, indicative frequency kHz, level index; domain attribute bit 25
 //     "level indexing mode": LEVEL_SET/GET then take/return the index);
 //   - piano's DT: scmi { mboxes = <&cpucp 0>, <&cpucp 2>; shmem = <&scp-sram-section@0>, <@200> }, the SRAM at 0x17b4e000 (two
@@ -60,6 +61,8 @@ enum : uint8_t {
   kMessageAttributes = 0x2,
   kDomainAttributes = 0x3,
   kDescribeLevels = 0x4,
+  kLimitsSet = 0x5,
+  kLimitsGet = 0x6,
   kLevelSet = 0x7,
   kLevelGet = 0x8,
   kDescribeFastchannel = 0xb,
@@ -333,6 +336,84 @@ inline int indexOfKey(const Domain &d, uint32_t key)
     if (d.levels[i].key == key) return int(i);
   return -1;
 }
+
+// DEN0056E 4.5.3.7-8. Both limits use the same wire keys as LEVEL_SET,
+// maximum first. A zero SET operand leaves that bound alone.
+struct Limits {
+  uint32_t maxKey = 0, minKey = 0;
+  int maxIndex = -1, minIndex = -1;
+  int32_t status = kErrNoChannel;
+
+  int mhz(const Domain &d, int index) const
+  {
+    return index < 0 || index >= d.count ? -1 : int(d.levels[index].khz / 1000);
+  }
+};
+
+inline Limits limitsGet(Channel &ch, const Domain &d, uint32_t domain)
+{
+  Limits result;
+  uint32_t out[2];
+  unsigned n = 2;
+  result.status = ch.call(kLimitsGet, &domain, 1, out, &n);
+  if (!result.status && n < 2) result.status = kErrShort;
+  if (!result.status) {
+    result.maxKey = out[0];
+    result.minKey = out[1];
+    result.maxIndex = indexOfKey(d, out[0]);
+    result.minIndex = indexOfKey(d, out[1]);
+  }
+  return result;
+}
+
+// Only widen the inherited CPU range or one we verified ourselves. A new
+// firmware cap may be a platform power or thermal restriction. Leave it alone.
+// Selection, thermal cuts and ordinary LEVEL_SET remain the governor's job.
+struct CpuLimits {
+  Limits range;
+  bool inherited = false;
+  uint32_t attempts = 0;
+  int32_t setStatus = 0;
+
+  void start(Channel &ch, const Domain &d, uint32_t domain)
+  {
+    range = limitsGet(ch, d, domain);
+    inherited = d.canSet && (d.attributes & kDomSetLimits) && range.maxIndex >= 0;
+  }
+
+  void refresh(Channel &ch, const Domain &d, uint32_t domain)
+  {
+    const Limits next = limitsGet(ch, d, domain);
+    if (next.status || next.maxKey != range.maxKey) inherited = false;
+    range = next;
+  }
+
+  // Called only on a guarded governor request, after both clusters' cuts.
+  // Return true if the snapshot changed or was refreshed, even on failure.
+  bool widen(Channel &ch, const Domain &d, uint32_t domain, unsigned target, unsigned ceiling)
+  {
+    if (!inherited || !d.canSet || !(d.attributes & kDomSetLimits) || ch.lastError ||
+        target > ceiling || ceiling >= d.count || range.maxIndex < 0 || target <= unsigned(range.maxIndex)) return false;
+    const uint32_t key = d.levels[ceiling].key;
+    if (!key) return false;
+    refresh(ch, d, domain);
+    if (!inherited) return true;
+    const uint32_t in[] = {domain, key, 0};
+    ++attempts;
+    setStatus = ch.call(kLimitsSet, in, 3, nullptr, nullptr);
+    if (setStatus) {
+      inherited = false;  // no repeated writes after refusal or ambiguous completion
+      if (transportFailure(setStatus)) {
+        range = {};
+        range.status = setStatus;
+      }
+      return true;
+    }
+    range = limitsGet(ch, d, domain);
+    inherited = !range.status && range.maxKey == key;
+    return true;
+  }
+};
 
 inline int32_t levelGet(Channel &ch, const Domain &d, uint32_t domain, int &index)
 {

@@ -281,6 +281,9 @@ struct Cpucp {
   std::vector<uint32_t> headers;
   std::map<uint32_t, uint32_t> writes;   // offset -> count
   int32_t setStatus = 0;
+  uint32_t rangeMax = 10, rangeMin = 1, limitSets = 0;
+  int32_t limitError = 0, limitReadError = 0;
+  bool shortLimits = false, ignoreLimit = false;
   uint32_t fastMessageAttrs = scmi::kMsgFastChannel;
   uint32_t fastAttributes = scmi::kFcDoorbell | (1u << 1);
   uint32_t fastRateLimitUs = 0;
@@ -385,6 +388,15 @@ struct Cpucp {
         }
         mem[scmi::kLength / 4] = 4 + 4 * w;
       }
+    } else if (hd.message == 0x06) {
+      CHECK(mem[scmi::kLength / 4] == 8 && a0 == 1);
+      if (shortLimits) reply(0, {rangeMax});
+      else reply(limitReadError, {rangeMax, rangeMin, 0xfeed});   // optional trailing data
+    } else if (hd.message == 0x05) {
+      CHECK(mem[scmi::kLength / 4] == 16 && a0 == 1 && in[2] == 0);
+      ++limitSets;
+      if (!limitError && !ignoreLimit) rangeMax = a1;
+      reply(limitError, {});
     } else if (hd.message == scmi::kLevelGet) {
       if (a0 > 1) reply(-4, {});
       else reply(0, {keyOf(a0, current[a0])});
@@ -491,6 +503,67 @@ struct Cpucp {
   ch.io.sleep = [](void *c, uint32_t ms) { static_cast<Cpucp *>(c)->now += uint64_t(ms) * 1000; };
   CHECK(scmi::levelSet(ch, domain, 0, 6, true) == scmi::kErrTimeout);
   CHECK(ch.levelSetSleeps == 5 && ch.levelSetSpinUs == 1150 && firmware.current[0] == 5);
+}
+
+[[gnu::noinline]] static void testLimits()
+{
+  const auto cp = std::make_unique<Cpucp>();
+  const auto channel = std::make_unique<scmi::Channel>();
+  auto &ch = *channel;
+  ch.io = cp->io();
+  const auto storage = std::make_unique<scmi::Domain>();
+  auto &d = *storage;
+  CHECK(!scmi::describeDomain(ch, cp->version, 1, d, describeReply));
+  // Wire keys need not equal sorted table positions.
+  d.levels[15].key = 73;
+  scmi::CpuLimits limits;
+  d.attributes = 0x6a000000;   // piano NCC1
+  limits.start(ch, d, 1);
+  CHECK(!limits.range.status && limits.range.maxIndex == 10 && limits.range.minIndex == 1);
+  CHECK(!limits.widen(ch, d, 1, 15, 15) && !cp->limitSets);
+  d.attributes |= scmi::kDomSetLimits;
+  limits.start(ch, d, 1);
+  CHECK(!limits.widen(ch, d, 1, 10, 15));
+  CHECK(!limits.widen(ch, d, 1, 15, 14));
+  CHECK(!limits.widen(ch, d, 1, 15, 16));
+  CHECK(limits.widen(ch, d, 1, 12, 13) && cp->rangeMax == 13);
+  CHECK(limits.widen(ch, d, 1, 15, 15) && cp->rangeMax == 73 && cp->rangeMin == 1);
+  CHECK(limits.range.mhz(d, limits.range.maxIndex) == 4320 && limits.attempts == 2);
+  CHECK(!limits.widen(ch, d, 1, 15, 15));
+  cp->rangeMax = 9;
+  limits.start(ch, d, 1);
+  cp->rangeMax = 8;   // a newer external cap between the boot snapshot and SET
+  CHECK(limits.widen(ch, d, 1, 15, 15) && !limits.inherited && cp->limitSets == 2);
+  CHECK(!limits.widen(ch, d, 1, 15, 15));
+  cp->rangeMax = 999;
+  limits.start(ch, d, 1);
+  CHECK(limits.range.maxKey == 999 && limits.range.maxIndex == -1 && !limits.inherited);
+  cp->rangeMax = 8;
+  cp->limitError = -3;
+  limits.start(ch, d, 1);
+  CHECK(limits.widen(ch, d, 1, 15, 15) && limits.setStatus == -3 && !ch.lastError);
+  CHECK(!limits.widen(ch, d, 1, 15, 15) && cp->limitSets == 3);
+  cp->limitError = 0;
+  cp->ignoreLimit = true;
+  limits.start(ch, d, 1);
+  CHECK(limits.widen(ch, d, 1, 15, 15) && !limits.inherited && limits.range.maxIndex == 8);
+  cp->shortLimits = true;
+  limits.start(ch, d, 1);
+  CHECK(limits.range.status == scmi::kErrShort && !limits.inherited);
+  cp->shortLimits = false;
+  cp->limitReadError = -1;
+  limits.start(ch, d, 1);
+  CHECK(limits.range.status == -1 && !limits.inherited);
+  cp->limitReadError = 0;
+  cp->indexing = false;
+  cp->ignoreLimit = false;
+  cp->version = 0x30000;
+  CHECK(!scmi::describeDomain(ch, cp->version, 1, d, describeReply));
+  d.attributes |= scmi::kDomSetLimits;
+  cp->rangeMax = cp->keyOf(1, 8);
+  cp->rangeMin = cp->keyOf(1, 0);
+  limits.start(ch, d, 1);
+  CHECK(limits.widen(ch, d, 1, 15, 15) && cp->rangeMax == 43200 && limits.range.maxIndex == 15);
 }
 
 [[gnu::noinline]] static void testScmi()
@@ -3308,6 +3381,7 @@ int main(int argc, char **argv)
   testPoll();
   testPolicy();
   testScmi();
+  testLimits();
   testScmiFastChannels();
   testScmiSleep();
   testActivityCadence();
