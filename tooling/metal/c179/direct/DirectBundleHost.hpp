@@ -14,7 +14,7 @@ struct DirectHostStats {
     unsigned waits = 0, busy = 0;
     unsigned boImports = 0, boMaps = 0;
     unsigned retired = 0, draws = 0, binDraws = 0, tiles = 0, resolves = 0, importedWrites = 0;
-    unsigned dependencyBarriers = 0, cachedReadDispatches = 0;
+    unsigned dependencyBarriers = 0, cachedReadDispatches = 0, pipelinedDispatches = 0;
     unsigned scratchDispatches = 0, scratchChanges = 0;
     uint64_t scratchAddress = 0;
     unsigned inlineBlits = 0, dispatchesAtLastInlineBlit = 0;
@@ -24,7 +24,7 @@ struct DirectHostStats {
     uint64_t order = 0; // Four-bit operation IDs, appended at fence retirement.
 };
 
-enum class DirectHostMode : unsigned { native, scanout, legacy, timeout, hold_fence, single_slot, benchmark, no_rt };
+enum class DirectHostMode : unsigned { native, scanout, legacy, timeout, hold_fence, single_slot, benchmark, no_rt, coherent_benchmark };
 enum class DirectHostOp : unsigned { compute = 1, blit = 2, render = 3 };
 
 extern "C" void piano_phase3_host_setup(DirectHostMode);

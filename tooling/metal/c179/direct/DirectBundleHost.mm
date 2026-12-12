@@ -989,6 +989,51 @@ void windowCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view s
             done.dependencyBarriers == after.dependencyBarriers + 441, "sliding prefix or WAW barrier lost");
 }
 
+void heapOffsetCase(id<MTLDevice> device, id<MTLLibrary> shaders)
+{
+    auto desc = [MTLHeapDescriptor new];
+    desc.storageMode = MTLStorageModeShared;
+    desc.type = MTLHeapTypePlacement;
+    desc.size = 8192;
+    auto heap = [device newHeapWithDescriptor:desc];
+    auto view = [&](NSUInteger offset, NSUInteger bytes) {
+        return [heap newBufferWithLength:bytes options:shared offset:offset];
+    };
+    auto src = view(0, 640), dst = view(768, 512), overlay = view(768, 1024);
+    auto queue = [device newCommandQueue];
+    auto commands = [queue commandBuffer];
+    auto encoder = [commands computeCommandEncoder];
+    [encoder setComputePipelineState:[device newComputePipelineStateWithFunction:
+        [shaders newFunctionWithName:@"gb_fluid"] error:nil]];
+    auto launch = [&](id<MTLBuffer> output) {
+        [encoder setBuffer:output offset:0 atIndex:1];
+        [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+    };
+    [encoder setBuffer:src offset:128 atIndex:0];
+    launch(dst);
+    [encoder setBuffer:overlay offset:512 atIndex:0];
+    launch(view(2048, 512)); // exactly adjacent to the first write
+    [encoder setBufferOffset:508 atIndex:0];
+    launch(view(2560, 512)); // RAW on the last four bytes of that write
+    [encoder setBuffer:view(3072, 640) offset:128 atIndex:0];
+    launch(view(3584, 512)); // same-launch alias must disable ISAM
+    [encoder endEncoding];
+
+    static std::vector<std::array<uint64_t, 3>> decoded;
+    decoded.clear();
+    auto callback = symbol<decltype(&piano_phase3_host_completion)>("piano_phase3_host_completion");
+    callback(+[](const detail::MockDispatch& d) {
+        decoded.push_back({d.ibos.empty() ? 0 : d.ibos.front()[0],
+                           d.ibos.empty() ? 0 : d.ibos.front()[1],
+                           d.dependency_barrier ? 2u : unsigned(d.pipelined)});
+    });
+    finish(commands);
+    callback(nullptr);
+    const decltype(decoded) expected{{src.gpuAddress + 128, 512, 0}, {overlay.gpuAddress + 512, 512, 1},
+                                     {overlay.gpuAddress + 508, 516, 2}, {0, 0, 1}};
+    require(decoded == expected, "heap offsets lost an exact ISAM range, fallback or dependency");
+}
+
 void hazardCase(id<MTLDevice> device, id<MTLLibrary> shaders, MTLDispatchType type)
 {
     auto queue = [device newCommandQueue];
@@ -1956,6 +2001,8 @@ int main(int argc, char** argv)
                 heapCase(device, library(device, argv[4]));
             } else if (scenario == "binding-reuse" || scenario == "binding-heap") {
                 bindingReuseCase(device, scenario == "binding-heap");
+            } else if (scenario == "hazard-offset") {
+                heapOffsetCase(device, library(device, argv[3]));
             } else if (scenario == "hazard-serial" || scenario == "hazard-concurrent") {
                 hazardCase(device, library(device, argv[3]),
                            scenario == "hazard-serial" ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent);
