@@ -89,6 +89,9 @@ The conversion pass uses the finite range of NIR
 `fmin(fmax(x, +0), limit)` with a finite nonnegative limit below 2^32.
 It removes a redundant wider clamp and NaN test on that bounded result.
 Both original range endpoints and the float-to-uint conversion remain.
+When the enclosing branch already selects a zero offset and the bounds
+fallback is also zero, CSE can share the immutable first word. The
+original result mask and the independent nonzero path stay intact.
 For packed addresses, subtracting a masked subset of the low word's set
 bits clears exactly those bits without borrowing from the high word.
 

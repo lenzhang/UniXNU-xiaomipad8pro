@@ -257,3 +257,34 @@ factor_tap_offsets(nir_builder *b, nir_alu_instr *alu, void *unused)
    nir_def_replace(&alu->def, nir_iadd(b, center, sub ? nir_ineg(b, delta) : delta));
    return true;
 }
+
+/* A selector can choose both the buffer and the byte offset.
+ * When the current arm selects zero, even a failed bounds check
+ * selects the same zero. Expose that constant to normal CSE. The
+ * load stays on its original path with its original result mask. */
+static bool
+fold_branch_word_zero(nir_builder *b, nir_intrinsic_instr *load, void *unused)
+{
+   if (load->intrinsic != nir_intrinsic_load_ssbo ||
+       nir_intrinsic_access(load) != (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER))
+      return false;
+   nir_block *block = load->instr.block;
+   if (block->cf_node.parent->type != nir_cf_node_if)
+      return false;
+   nir_if *branch = nir_cf_node_as_if(block->cf_node.parent);
+   const unsigned arm = block == nir_if_first_then_block(branch) ? 1 :
+                        block == nir_if_first_else_block(branch) ? 2 : 0;
+   if (!arm)
+      return false;
+   nir_def *addr = load->src[1].ssa;
+   if (air_literal(tile_operand(addr, nir_op_iand, 1), ~3u))
+      addr = tile_operand(addr, nir_op_iand, 0);
+   if (!air_literal(tile_operand(addr, nir_op_bcsel, 2), 0))
+      return false;
+   nir_def *k = tile_operand(addr, nir_op_bcsel, 1);
+   nir_def *zero = tile_operand(k, nir_op_bcsel, arm);
+   if (!air_literal(zero, 0) || tile_operand(k, nir_op_bcsel, 0) != branch->condition.ssa)
+      return false;
+   nir_src_rewrite(&load->src[1], zero);
+   return true;
+}

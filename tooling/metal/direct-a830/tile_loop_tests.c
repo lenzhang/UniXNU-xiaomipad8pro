@@ -1315,9 +1315,43 @@ check_tap_offsets(bool sub, bool mixed, unsigned channel)
    ralloc_free(b.shader);
 }
 
+enum word_arm { WORD_THEN, WORD_ELSE, NO_ROUND, MISMATCHED_ARM, OTHER_CONDITION,
+                NONZERO_FALLBACK, ORDERED_WORD, NO_BRANCH };
+
+static void
+check_branch_word(enum word_arm kind)
+{
+   nir_builder b = fixture();
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *pred = nir_ine_imm(&b, x, 3);
+   nir_def *other = nir_ine_imm(&b, x, 4);
+   bool flip = kind == WORD_ELSE || kind == MISMATCHED_ARM;
+   nir_def *k = nir_bcsel(&b, kind == OTHER_CONDITION ? other : pred, flip ? x : zero, flip ? zero : x);
+   nir_def *addr = nir_bcsel(&b, nir_ult_imm(&b, k, 1024), k, kind == NONZERO_FALLBACK ? x : zero);
+   nir_if *branch = kind == NO_BRANCH ? NULL : nir_push_if(&b, pred);
+   if (kind == WORD_ELSE)
+      nir_push_else(&b, branch);
+   if (kind != NO_ROUND)
+      addr = nir_iand_imm(&b, addr, ~3u);
+   nir_def *desc = nir_bindless_resource_ir3(&b, 32, zero, .desc_set = PIANO_DIRECT_STORAGE_SET);
+   nir_def *v = nir_load_ssbo(&b, 1, 32, desc, addr, .align_mul = 4,
+                              .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                                        (kind == ORDERED_WORD ? ACCESS_VOLATILE : 0));
+   if (branch)
+      nir_pop_if(&b, branch);
+   bool expect = kind <= NO_ROUND;
+   CHECK(nir_shader_intrinsics_pass(b.shader, fold_branch_word_zero,
+                                    nir_metadata_control_flow, NULL) == expect);
+   CHECK(nir_def_as_intrinsic(v)->src[1].ssa == (expect ? zero : addr));
+   ralloc_free(b.shader);
+}
+
 int main(void)
 {
    glsl_type_singleton_init_or_ref();
+   for (enum word_arm kind = WORD_THEN; kind <= NO_BRANCH; ++kind)
+      check_branch_word(kind);
    for (unsigned i = 0; i < 3; ++i) {
       check_tap_offsets(true, false, i);
       check_tap_offsets(false, false, i);
