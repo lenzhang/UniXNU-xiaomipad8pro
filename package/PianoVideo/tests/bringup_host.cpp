@@ -2074,9 +2074,8 @@ static void testEncoderReconFault()
   tx.streaming = true;
   tx.stage(enc::Frames);
   CHECK(tx.pump() == kErrFault && tx.r.failedStage == 6 && core.rep.pixelFsr == 2 && !core.rep.primaryFsr);
-  CHECK(std::any_of(x.m->lines.begin(), x.m->lines.end(), [](const auto &line) {
-    return line.find("83a7f000 bank pixel other-bank encoder 56360018 DPB[0] port 1 payload +0x3000") != std::string::npos;
-  }));
+  CHECK(x.m->logged("83a7f000 bank pixel other-bank encoder 56360018 DPB[0] port 1 payload +0x3000"));
+  CHECK(x.m->logged("E1 first-error -23 stage 6 session 56360018"));
   CHECK(core.retireArena(old) == kErrSmmu && core.arenasLive() == 1);
   quiet(*x.m, "encoder recon fault");
   std::puts("PianoVideo encoder: reproduced 83a7f000 DPB[0]+0x3000 on pixel SID, stage 6 fault and retained ownership PASS");
@@ -2161,10 +2160,13 @@ static void testEncoderArenaMatrix()
       auto &core = *x.b;
       enc::Geometry g;
       CHECK(g.configure(s.height * 16 / 9, s.height, s.hevc ? enc::CodecEncodeHevc : enc::CodecEncodeAvc, enc::RcCq, s.ten));
+      // Exercise reuse of an idle decoder's context banks as on the captured boot.
+      if (split) CHECK(x.go() == kOk && core.retireArena(x.mem) == kOk && !core.arenasLive());
       x.mem.encoding = &g;
       x.mem.encoderId = 0x56360018;
       const auto &l = x.mem.layout;
-      CHECK(x.go() == kOk && l.pixelBank == split && core.arenasLive() == 1);
+      CHECK((split ? core.prepareResidentSession(x.mem) : x.go()) == kOk);
+      CHECK(l.pixelBank == split && core.arenasLive() == 1);
       CHECK(l.used <= enc::kLayoutSlots);
       for (unsigned i = 0; i < l.used; ++i) {
         const auto &b = l.buf[i];
@@ -2192,6 +2194,12 @@ static void testEncoderArenaMatrix()
         CHECK(!vsmmu::walk(core.tables, 0x83a7f000) && !vsmmu::walk(core.dma.pixel, 0x83a7f000));
         core.faultArenaNote(0x00e13000, true);
         CHECK(x.m->lines.back().find("same-bank encoder 56360018 DPB[0] port 1 payload +0x3000") != std::string::npos);
+        core.faultArenaNote(0x83a74600, false);
+        CHECK(x.m->lines.back().find("LINE[0] port 1 page-tail") != std::string::npos);
+        core.faultArenaNote(0x83a75000, false);
+        CHECK(x.m->lines.back().find("LINE[0] port 1 alignment-gap") != std::string::npos);
+        core.faultArenaNote(0x83a78000, false);
+        CHECK(x.m->lines.back().find("LINE[0] port 1 guard") != std::string::npos);
         core.faultArenaNote(0x83a7f000, false);
         CHECK(x.m->lines.back().find("run padding") != std::string::npos);
       }
