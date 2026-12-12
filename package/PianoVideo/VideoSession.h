@@ -56,6 +56,7 @@ struct SessionMemory {
     unsigned inputs = stream::DefaultInputs;
   } selection;
   const enc::Geometry *encoding = nullptr;
+  uint32_t encoderId = 0;   // retained with the arena's diagnostic ranges
   session::Layout layout;
   SessionArena arena;
 };

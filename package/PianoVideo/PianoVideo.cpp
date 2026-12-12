@@ -1848,6 +1848,7 @@ int prepareEncoderArena(unsigned slot, uint32_t sid, const enc::Settings &settin
   tx.set = settings;
   tx.streaming = streaming;
   tx.sessionId = sid;
+  owner->mem.encoderId = sid;
   if (!gNativeDispatcher.attach(slot, tx)) {
     delete owner;
     return kErrNoMemory;

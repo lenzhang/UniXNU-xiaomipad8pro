@@ -495,6 +495,23 @@ inline bool buildLayout(session::Layout &l, const Geometry &g)
 }
 // The internal buffers in the order the session queues them (input first, then output).
 constexpr uint32_t kInternalOrder[] = {BufVpss, BufBin, BufComv, BufNonComv, BufLine, BufDpb};
+constexpr unsigned kLayoutSlots = kRaws + kBitstreams + 1 /* ARP */ + sizeof(kInternalOrder) / sizeof(*kInternalOrder);
+
+inline const char *bufferName(uint32_t type)
+{
+  switch (type) {
+    case BufBitstream: return "BITSTREAM";
+    case BufRaw: return "RAW";
+    case BufDpb: return "DPB";
+    case BufBin: return "BIN";
+    case BufLine: return "LINE";
+    case BufArp: return "ARP";
+    case BufComv: return "COMV";
+    case BufNonComv: return "NON_COMV";
+    case BufVpss: return "VPSS";
+    default: return "unknown";
+  }
+}
 
 // The worst-case sample capacities over the admitted envelope (a 4096x2160 CQ session), for fixed staging buffers.
 constexpr Geometry kWorst = [] {
