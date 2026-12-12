@@ -94,6 +94,11 @@ static void security(void)
     text(disk, &d, "com.apple.System.boot-nonce", "disk-image4");
     text(disk, &d, "sep-policy", "disk-sep");
     text(disk, &d, "efi-boot-next", "disk-path");
+    text(disk, &d, "efi-boot-device", "disk-path");
+    text(disk, &d, "efi-boot-device-data", "disk-path");
+    text(disk, &d, "preferred-networks", "private");
+    text(disk, &d, "csr-data", "disk-csr");
+    text(disk, &d, "7C436110-AB2A-4BBB-A880-FE41995C9F82:boot-args", "bad");
     text(disk, &d, "random-unknown", "disk-unknown");
     text(disk, &d, "00000000-0000-0000-0000-000000000123:SystemAudioVolume", "foreign");
     text(disk, &d, "40A0DDD2-77F8-4392-B4A3-1E7304206516:battery-health", "{\"ts\":123}");
@@ -123,6 +128,9 @@ static void security(void)
     CHECK(!has(out, "amfi-policy", NULL));
     CHECK(!has(out, "sep-policy", NULL));
     CHECK(!has(out, "efi-boot-next", NULL));
+    CHECK(!has(out, "efi-boot-device", NULL) && !has(out, "efi-boot-device-data", NULL));
+    CHECK(!has(out, "preferred-networks", NULL) && !has(out, "csr-data", NULL));
+    CHECK(!has(out, "7C436110-AB2A-4BBB-A880-FE41995C9F82:boot-args", NULL));
     CHECK(!has(out, "random-unknown", NULL));
     CHECK(!has(out, "00000000-0000-0000-0000-000000000123:SystemAudioVolume", NULL));
     CHECK(has(out, "battery-health", "{\"ts\":123}"));
@@ -199,8 +207,8 @@ static void faults(void)
     text(prior, &at, "battery-health", "first");
     at = 0;
     pn_empty_bank(fresh);
-    text(fresh, &at, "battery-health", "new");
     text(fresh, &at, "UANVRAM", "new-ui");
+    text(fresh, &at, "battery-health", "new");
     prepare_pair(baseline, binding, prior);
     PnRecovery r = pn_recover(baseline, binding);
     CHECK(r.active == 1 && r.sequence == 2 && r.budget == PN_ATTEMPT_CHARGE);
@@ -246,6 +254,14 @@ static void faults(void)
     while (pn_record(tainted + chrp.common, chrp.commonBytes, &at, &old) > 0) {}
     text(tainted, &at, "boot-args", "invalid-for-storage");
     unsigned priorWrites = m.writes;
+    CHECK(!pn_commit(io, &r, tainted, binding, staged, check) && m.writes == priorWrites);
+    pn_empty_bank(tainted);
+    at = 0;
+    text(tainted, &at, "boot-args", "");
+    CHECK(!pn_commit(io, &r, tainted, binding, staged, check) && m.writes == priorWrites);
+    pn_empty_bank(tainted);
+    tainted[PN_BANK - 1] = 1;
+    pn_put32(tainted + 16, pn_adler(tainted));
     CHECK(!pn_commit(io, &r, tainted, binding, staged, check) && m.writes == priorWrites);
     CHECK(pn_commit(io, &r, prior, binding, staged, check));
     r = pn_recover(m.bytes, binding);

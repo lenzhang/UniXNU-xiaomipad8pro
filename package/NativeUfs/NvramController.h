@@ -224,7 +224,7 @@ void PianoNvramController::flush ()
   queue.busy = 1;
   memcpy (buffers->work, buffers->pending, PN_BANK);
   PnRecovery next = state;
-  const pn32 floor = state.budget;
+  const PnRecovery prior = state;
   IOLockUnlock (mutex);
 
   IOReturn status = kIOReturnBusy;
@@ -237,7 +237,14 @@ void PianoNvramController::flush ()
     if (lease) {
       PnIo io = lease.io ();
       next = recover (io);
-      if (next.budget < floor) next.budget = floor;
+      // An unreadable or regressed medium must not turn an older fallback
+      // into our acknowledged sequence, or let us reuse a published number.
+      if (next.sequence < prior.sequence ||
+          (next.sequence == prior.sequence && next.digest != prior.digest)) {
+        next = prior;
+        next.safeBudget = 0;
+      }
+      if (next.budget < prior.budget) next.budget = prior.budget;
       status = kIOReturnIOError;
       if (pn_budget_allows (&next, 0)) {
         pn64 ignored;
@@ -272,6 +279,7 @@ void PianoNvramController::flush ()
   // until recovery obtains the disk's counter. A bad or foreign trailer
   // subsequently closes write admission, leaving the prior commit readable.
   if (started && !verified) next.budget += PN_ATTEMPT_CHARGE;
+  if (!verified && !next.safeBudget) queue.uncertain = 1;
   state = next;
   pn_complete (&queue, buffers->committed, buffers->pending, buffers->work, started, verified);
   if (!stopped && queue.pending && pn_budget_allows (&state, attempts) && !hostShuttingDown ()) {
@@ -336,7 +344,9 @@ extern "C" void native_ufs_nvram_attach ()
   if (!gNvramController && gStoreGeometryValid && gHost.ready && !hostShuttingDown ()) {
     auto *scratch = static_cast<uint8_t *> (IOMallocData (PN_BLOCK));
     PnExtent extent;
-    const bool valid = scratch && pn_find_extent (nvramReadDisk, nullptr, handoff, nullptr, 0, scratch, &extent) &&
+    const bool valid = scratch &&
+                       pn_find_extent (nvramReadDisk, nullptr, handoff, nullptr,
+                                       gStoreGeometry.alternateLba, scratch, &extent) &&
                        pn_reserve (handoff, &extent) == reserveBlocks () &&
                        !strcmp (gStorePartition, extent.role == 1 ? "linux_data" : "macos_data") &&
                        (gPoolOnly || gStoreGeometry.first != extent.first);

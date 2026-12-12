@@ -171,6 +171,9 @@ static inline int pn_record(const pn8 *part, unsigned size, unsigned *at, PnReco
     return 1;
 }
 
+// CHRP serializes the name without its originating GUID. In particular,
+// preferred-networks can contain entitlement-protected Wi-Fi secrets.
+// Startup Disk may save the advisory target, never an EFI path or Boot####.
 static const char *const pn_keys[] = {
     "SystemAudioVolume", "SystemAudioVolumeDB", "Mute", "backlight-level",
     "backlight-nits", "UANVRAM", "prev-lang:kbd", "LocationServicesEnabled",
@@ -277,7 +280,8 @@ static inline unsigned pn_qualification(const pn8 *bank, pn64 sequence, pn8 *out
 static inline int pn_append(pn8 *part, unsigned max, unsigned *at, const char *name,
                             unsigned nameBytes, const pn8 *value, unsigned valueBytes)
 {
-    if (nameBytes + valueBytes + 2 > max - *at) return 0;
+    if (*at > max || max - *at < 2 || nameBytes > max - *at - 2 ||
+        valueBytes > max - *at - 2 - nameBytes) return 0;
     PN_COPY(part + *at, name, nameBytes);
     *at += nameBytes;
     part[(*at)++] = '=';
@@ -459,7 +463,7 @@ typedef struct {
 
 static inline int pn_budget_allows(const PnRecovery *r, unsigned bootAttempts)
 {
-    return r->active >= 0 && r->safeBudget && r->sequence < ~(pn64)0 &&
+    return r->active >= 0 && r->active < PN_SLOTS && r->safeBudget && r->sequence < ~(pn64)0 &&
            r->budget <= PN_ATTEMPTS_LIFE - PN_ATTEMPT_CHARGE && bootAttempts < PN_ATTEMPTS_BOOT;
 }
 static inline int pn_start_due(pn64 now, pn64 last, pn64 interval)
@@ -502,10 +506,13 @@ static inline void pn_complete(PnQueue *queue, pn8 *committed, const pn8 *pendin
 static inline int pn_commit(PnIo io, const PnRecovery *r, const pn8 *bank,
                             const pn8 *bind, pn8 *staged, pn8 *check)
 {
-    PnChrp chrp;
-    PnVariables vars;
-    if (!pn_budget_allows(r, 0) || !pn_chrp(bank, &chrp) || chrp.system ||
-        !pn_variables(bank, &chrp, &vars) || vars.excluded) return 0;
+    // Only the controller's compact projection may cross the media boundary.
+    // The excluded fingerprint ignores empty boot-args and unused bytes, so
+    // equality of that diagnostic alone cannot establish this invariant.
+    pn64 excluded;
+    pn32 used;
+    if (!pn_budget_allows(r, 0) || !pn_project(bank, check, &excluded, &used) ||
+        !PN_EQUAL(bank, check, PN_BANK)) return 0;
     unsigned block = (unsigned)(1 - r->active) * 4;
     pn8 *t = staged + 3 * PN_BLOCK;
     pn_prepare(staged, bank, bind, r->sequence + 1, r->budget + PN_ATTEMPT_CHARGE);
@@ -515,7 +522,7 @@ static inline int pn_commit(PnIo io, const PnRecovery *r, const pn8 *bank,
         !io.read(io.context, block, 3, check) || !PN_EQUAL(staged, check, 3 * PN_BLOCK)) return 0;
     pn_seal(staged);
     return io.write(io.context, block + 3, 1, t) && io.sync(io.context) &&
-           io.read(io.context, block + 3, 1, check + 3 * PN_BLOCK) &&
+           io.read(io.context, block, 4, check) &&
            PN_EQUAL(staged, check, PN_SLOT) && pn_committed(check, bind);
 }
 #endif
