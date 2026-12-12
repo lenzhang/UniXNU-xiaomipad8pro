@@ -5,6 +5,7 @@
 #include "air_reads.h"
 #include "rt/ray_query.h"
 #include "nir_builder.h"
+#include "util/u_dynarray.h"
 
 /* Keep operations separate. In particular, overflow in an intermediate
  * addition must invalidate the proof even if the result is shifted down
@@ -15,6 +16,14 @@ interval_term(struct piano_direct_intervals *p, enum piano_interval_op op,
 {
    if (a == UINT8_MAX || b == UINT8_MAX)
       return UINT8_MAX;
+   if (op == PIANO_UNION && a == b)
+      return a;
+   if (op == PIANO_ADD) {
+      if (p->terms[a - 1].op == PIANO_CONSTANT && !p->terms[a - 1].value)
+         return b;
+      if (p->terms[b - 1].op == PIANO_CONSTANT && !p->terms[b - 1].value)
+         return a;
+   }
    struct piano_interval_term t = {value, op, a, b, aux};
    for (unsigned i = 0; i < p->count; ++i)
       if (!memcmp(&p->terms[i], &t, sizeof(t)))
@@ -38,7 +47,7 @@ inline_checked_word(struct piano_direct_intervals *p, nir_scalar sel)
       return UINT8_MAX;
    nir_intrinsic_instr *load = nir_def_as_intrinsic(yes.def);
    uint32_t slot, byte;
-   if (load->def.bit_size != 32 || load->def.num_components != 1 ||
+   if (load->def.bit_size != 32 || load->def.num_components > 4 ||
        nir_intrinsic_offset_shift(load) != 2 || nir_intrinsic_access(load) ||
        !air_record(load, &slot) || slot >= PIANO_DIRECT_BINDINGS)
       return UINT8_MAX;
@@ -47,10 +56,79 @@ inline_checked_word(struct piano_direct_intervals *p, nir_scalar sel)
    nir_def *fits = tile_operand(guard, nir_op_iand, 1);
    if (guard->num_components != 1 || !tile_literal(tile_operand(fits, nir_op_uge, 1), &byte) ||
        byte % 4 || byte > INT32_MAX ||
-       !air_read_guard(air_word_index(load->src[1].ssa), guard, slot, 4))
+       !air_read_guard(air_word_index(load->src[1].ssa), guard, slot, 4 * load->def.num_components))
       return UINT8_MAX;
    uint8_t off = interval_term(p, PIANO_CONSTANT, 0, 0, 0, byte);
-   return interval_term(p, PIANO_INLINE_WORD, off, 0, slot, 1u << 8);
+   return interval_term(p, PIANO_INLINE_WORD, off, 0, slot, (load->def.num_components << 8) | yes.comp);
+}
+
+/* Prove live => fact by induction on loop backedges. Each recurrence
+ * must carry the same fact across iterations. Remember subproofs only
+ * within this query and discard all dependent results on failure. */
+struct storage_query {
+   nir_def *fact;
+   nir_def *seen[512];
+   unsigned count, budget;
+};
+
+static bool
+storage_implies(struct storage_query *q, nir_def *p, unsigned depth)
+{
+   if (!p || depth == 128 || !q->budget || p->bit_size != 1 || p->num_components != 1)
+      return false;
+   --q->budget;
+   if (p == q->fact)
+      return true;
+   if (nir_def_is_const(p))
+      return !nir_scalar_as_bool(nir_get_scalar(p, 0));
+   for (unsigned i = 0; i < q->count; ++i)
+      if (q->seen[i] == p)
+         return true;
+   unsigned mark = q->count;
+   if (mark == ARRAY_SIZE(q->seen))
+      return false;
+   q->seen[q->count++] = p;
+   bool proved = false;
+   if (nir_def_is_alu(p)) {
+      nir_op op = nir_def_as_alu(p)->op;
+      if (op == nir_op_iand || op == nir_op_ior) {
+         proved = storage_implies(q, tile_operand(p, op, 0), depth + 1);
+         if (proved != (op == nir_op_iand))
+            proved = storage_implies(q, tile_operand(p, op, 1), depth + 1);
+      }
+   } else {
+      nir_def *start, *step;
+      nir_loop *loop = tile_recurrence(p, &start, &step);
+      proved = loop && nir_block_dominates(nir_def_block(q->fact), nir_loop_predecessor_block(loop)) &&
+               storage_implies(q, start, depth + 1) && storage_implies(q, step, depth + 1);
+   }
+   if (!proved)
+      q->count = mark;
+   return proved;
+}
+
+static bool
+storage_active(nir_def *guard, nir_def *fact)
+{
+   struct storage_query q = { .fact = fact, .budget = 4096 };
+   return guard && fact && (guard == fact || storage_implies(&q, guard, 0));
+}
+
+/* Canonicalize boolean mask updates on the analysis copy. */
+static bool
+storage_mask(nir_builder *b, nir_alu_instr *alu, void *unused)
+{
+   if (alu->op != nir_op_bcsel || alu->def.bit_size != 1 || alu->def.num_components != 1)
+      return false;
+   nir_def *cond = tile_operand(&alu->def, nir_op_bcsel, 0);
+   nir_def *yes = tile_operand(&alu->def, nir_op_bcsel, 1);
+   nir_def *no = tile_operand(&alu->def, nir_op_bcsel, 2);
+   if (!cond || !yes || !no || !nir_def_is_const(yes) || !nir_scalar_as_bool(nir_get_scalar(yes, 0)))
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def_replace(&alu->def, nir_def_is_const(no) && !nir_scalar_as_bool(nir_get_scalar(no, 0)) ?
+                             cond : nir_ior(b, cond, no));
+   return true;
 }
 
 /* A zero-based unit recurrence with an unsigned bottom test. Reject
@@ -60,8 +138,16 @@ storage_trip_count(nir_def *def)
 {
    nir_def *init, *next;
    nir_loop *loop = tile_recurrence(def, &init, &next);
-   if (!loop || !air_literal(init, 0) || tile_operand(next, nir_op_iadd, 0) != def ||
-       !air_literal(tile_operand(next, nir_op_iadd, 1), 1))
+   if (!loop || !air_literal(init, 0))
+      return 0;
+   nir_def *add = next;
+   uint32_t mask = UINT32_MAX;
+   if (tile_operand(next, nir_op_iand, 0)) {
+      if (!tile_literal(tile_operand(next, nir_op_iand, 1), &mask) || (mask & (mask + 1)))
+         return 0;
+      add = tile_operand(next, nir_op_iand, 0);
+   }
+   if (tile_operand(add, nir_op_iadd, 0) != def || !air_literal(tile_operand(add, nir_op_iadd, 1), 1))
       return 0;
    nir_cf_node *prev = nir_cf_node_prev(&nir_loop_last_block(loop)->cf_node);
    if (!prev || prev->type != nir_cf_node_if)
@@ -69,28 +155,103 @@ storage_trip_count(nir_def *def)
    nir_if *branch = nir_cf_node_as_if(prev);
    nir_def *test = branch->condition.ssa;
    uint32_t limit;
+   if (nir_block_ends_in_break(nir_if_first_then_block(branch)) &&
+       tile_operand(test, nir_op_ieq, 0) == next &&
+       tile_literal(tile_operand(test, nir_op_ieq, 1), &limit) && limit <= mask && limit <= INT32_MAX)
+      return limit;
    if (!nir_block_ends_in_break(nir_if_first_else_block(branch)) ||
        tile_operand(test, nir_op_ult, 0) != next ||
-       !tile_literal(tile_operand(test, nir_op_ult, 1), &limit) || limit > INT32_MAX)
+       !tile_literal(tile_operand(test, nir_op_ult, 1), &limit) || limit > INT32_MAX || limit > mask)
       return 0;
    return limit;
 }
 
+/* Match the tested SSA channel itself. In particular, signed upper
+ * bounds alone do not rule out negative coordinates. An OR lane
+ * bypassed by a constant true mask carries no bound. */
+static nir_scalar
+storage_coordinate(nir_def *guard, nir_scalar coord)
+{
+   nir_scalar none = {0};
+   if (!guard || coord.def->bit_size != 32 || !nir_def_is_alu(guard))
+      return none;
+   nir_def *test = tile_operand(guard, nir_op_bcsel, 0);
+   if (test) {
+      nir_def *yes = tile_operand(guard, nir_op_bcsel, 1);
+      nir_def *no = tile_operand(guard, nir_op_bcsel, 2);
+      if (!yes || !no || !nir_def_is_const(yes) || !nir_def_is_const(no) ||
+          nir_scalar_as_bool(nir_get_scalar(yes, 0)) || !nir_scalar_as_bool(nir_get_scalar(no, 0)) ||
+          !nir_def_is_alu(test) || nir_def_as_alu(test)->op != nir_op_bany_inequal4)
+         return none;
+   } else if (nir_def_as_alu(guard)->op == nir_op_ult) {
+      nir_scalar cmp = nir_get_scalar(guard, 0);
+      return nir_scalar_equal(nir_scalar_chase_movs(nir_scalar_chase_alu_src(cmp, 0)), coord) ?
+             nir_scalar_chase_alu_src(cmp, 1) : none;
+   } else if (nir_def_as_alu(guard)->op != nir_op_ball_iequal4) {
+      return none;
+   }
+
+   nir_alu_instr *eq = nir_def_as_alu(test ? test : guard);
+   if (eq->src[0].src.ssa->bit_size != 1)
+      return none;
+   for (unsigned c = 0; c < 4; ++c) {
+      nir_scalar lane = nir_scalar_resolved(eq->src[0].src.ssa, eq->src[0].swizzle[c]);
+      nir_scalar want = nir_scalar_resolved(eq->src[1].src.ssa, eq->src[1].swizzle[c]);
+      if (!nir_scalar_is_const(want) || nir_scalar_as_bool(want) != !test ||
+          !nir_scalar_is_alu(lane) || nir_scalar_alu_op(lane) != nir_op_ior)
+         continue;
+      nir_scalar upper = nir_scalar_chase_alu_src(lane, 0);
+      nir_scalar other = nir_scalar_chase_alu_src(lane, 1);
+      if (!nir_scalar_is_alu(upper) || nir_scalar_alu_op(upper) != (test ? nir_op_ige : nir_op_ult) ||
+          !nir_scalar_equal(nir_scalar_chase_movs(nir_scalar_chase_alu_src(upper, 0)), coord))
+         continue;
+      if (test) {
+         if (!nir_scalar_is_alu(other) || nir_scalar_alu_op(other) != nir_op_ilt ||
+             !nir_scalar_equal(nir_scalar_chase_movs(nir_scalar_chase_alu_src(other, 0)), coord))
+            continue;
+         nir_scalar zero = nir_scalar_chase_alu_src(other, 1);
+         if (!nir_scalar_is_const(zero) || nir_scalar_as_uint(zero))
+            continue;
+      } else if (!nir_scalar_is_const(other) || nir_scalar_as_bool(other)) {
+         continue;
+      }
+      return nir_scalar_chase_alu_src(upper, 1);
+   }
+   return none;
+}
+
 static uint8_t
 storage_offset(struct piano_direct_intervals *p, nir_scalar s, const uint16_t local[3],
-               unsigned *budget)
+               unsigned *budget, nir_def *guard)
 {
    if (!*budget)
       return UINT8_MAX;
    --*budget;
    s = nir_scalar_chase_movs(s);
-   if (s.def->bit_size != 32)
+   if (s.def->bit_size != 32 && s.def->bit_size != 64)
       return UINT8_MAX;
    if (nir_scalar_is_const(s)) {
-      uint32_t value = nir_scalar_as_uint(s);
+      uint64_t value = nir_scalar_as_uint(s);
       return value > INT32_MAX ? UINT8_MAX : interval_term(p, PIANO_CONSTANT, 0, 0, 0, value);
    }
+   nir_scalar limit = storage_coordinate(guard, s);
+   if (limit.def) {
+      unsigned mark = p->count;
+      uint8_t bound = storage_offset(p, limit, local, budget, NULL);
+      if (bound != UINT8_MAX) {
+         uint8_t below = interval_term(p, PIANO_BELOW, bound, 0, 0, 0);
+         unsigned keep = p->count;
+         uint8_t grid = storage_offset(p, s, local, budget, NULL);
+         if (grid != UINT8_MAX)
+            return interval_term(p, PIANO_INTERSECT, grid, below, 0, 0);
+         p->count = keep;
+         return below;
+      }
+      p->count = mark;
+   }
    if (nir_scalar_is_intrinsic(s)) {
+      if (s.def->bit_size != 32)
+         return UINT8_MAX;
       nir_intrinsic_instr *intr = nir_def_as_intrinsic(s.def);
       uint32_t byte, slot;
       switch (intr->intrinsic) {
@@ -107,7 +268,7 @@ storage_offset(struct piano_direct_intervals *p, nir_scalar s, const uint16_t lo
             return UINT8_MAX;
          /* The descriptor is just a source identifier. The engine has to
           * prove that it still contains encoder-owned inline bytes. */
-         uint8_t off = storage_offset(p, nir_get_scalar(intr->src[1].ssa, 0), local, budget);
+         uint8_t off = storage_offset(p, nir_get_scalar(intr->src[1].ssa, 0), local, budget, guard);
          return interval_term(p, PIANO_INLINE_WORD, off, 0, slot,
                               (nir_intrinsic_offset_shift(intr) << 16) |
                               (intr->def.num_components << 8) | s.comp);
@@ -130,7 +291,29 @@ storage_offset(struct piano_direct_intervals *p, nir_scalar s, const uint16_t lo
       }
    }
    if (nir_def_instr_type(s.def) == nir_instr_type_phi && s.def->num_components == 1) {
+      if (s.def->bit_size != 32)
+         return UINT8_MAX;
+      nir_cf_node *prev = nir_cf_node_prev(&nir_def_block(s.def)->cf_node);
+      if (guard && prev && prev->type == nir_cf_node_if) {
+         nir_if *branch = nir_cf_node_as_if(prev);
+         if (branch->condition.ssa == guard && nir_block_num_preds(nir_def_block(s.def)) == 2 &&
+             nir_if_first_then_block(branch) == nir_if_last_then_block(branch)) {
+            nir_phi_src *src = nir_phi_get_src_from_block(nir_def_as_phi(s.def), nir_if_last_then_block(branch));
+            return storage_offset(p, nir_get_scalar(src->src.ssa, 0), local, budget, guard);
+         }
+      }
       uint32_t limit = storage_trip_count(s.def);
+      if (!limit && guard) {
+         nir_foreach_phi(phi, nir_def_block(s.def)) {
+            if (phi->def.bit_size != 1 || phi->def.num_components != 1)
+               continue;
+            uint32_t high = active_tile_max(s.def, &phi->def);
+            if (high < INT32_MAX && storage_active(guard, &phi->def)) {
+               limit = high + 1;
+               break;
+            }
+         }
+      }
       return limit ? interval_term(p, PIANO_LOCAL_ID, 0, 0, 0, limit) : UINT8_MAX;
    }
    if (!nir_scalar_is_alu(s))
@@ -138,12 +321,24 @@ storage_offset(struct piano_direct_intervals *p, nir_scalar s, const uint16_t lo
    nir_op op = nir_scalar_alu_op(s);
    enum piano_interval_op code;
    switch (op) {
+   case nir_op_i2i64: case nir_op_u2u64: case nir_op_u2u32: {
+      nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+      return storage_offset(p, src, local, budget, guard);
+   }
+   case nir_op_umin: code = PIANO_MIN; break;
+   case nir_op_iand: code = PIANO_MASK; break;
+   case nir_op_ior: code = PIANO_OR; break;
    case nir_op_iadd: code = PIANO_ADD; break;
    case nir_op_imul: code = PIANO_MUL; break;
    case nir_op_ishl: code = PIANO_SHL; break;
    case nir_op_ushr: code = PIANO_SHR; break;
    case nir_op_umax: code = PIANO_MAX; break;
    case nir_op_bcsel: {
+      nir_scalar c = nir_scalar_chase_alu_src(s, 0);
+      if (nir_scalar_is_const(c))
+         return storage_offset(p, nir_scalar_chase_alu_src(s, nir_scalar_as_bool(c) ? 1 : 2), local, budget, guard);
+      if (c.def->num_components == 1 && storage_active(guard, c.def))
+         return storage_offset(p, nir_scalar_chase_alu_src(s, 1), local, budget, guard);
       uint8_t word = inline_checked_word(p, s);
       if (word != UINT8_MAX)
          return word;
@@ -153,21 +348,27 @@ storage_offset(struct piano_direct_intervals *p, nir_scalar s, const uint16_t lo
    default: return UINT8_MAX;
    }
    unsigned arm = op == nir_op_bcsel;
-   uint8_t x = storage_offset(p, nir_scalar_chase_alu_src(s, arm), local, budget);
-   uint8_t y = storage_offset(p, nir_scalar_chase_alu_src(s, arm + 1), local, budget);
+   uint8_t x = storage_offset(p, nir_scalar_chase_alu_src(s, arm), local, budget, guard);
+   uint8_t y = storage_offset(p, nir_scalar_chase_alu_src(s, arm + 1), local, budget, guard);
    return interval_term(p, code, x, y, 0, 0);
 }
 
 static void
-storage_access(struct piano_direct_intervals *p, unsigned slot, nir_scalar offset,
+storage_guarded_access(struct piano_direct_intervals *p, unsigned slot, nir_scalar offset,
                unsigned shift, unsigned width, const uint16_t local[3],
-               bool aligned_root, unsigned displacement)
+               bool aligned_root, unsigned displacement, nir_block *block)
 {
    uint8_t *root = &p->root[slot];
    if (*root == UINT8_MAX)
       return;
-   unsigned budget = 128, mark = p->count;
-   uint8_t ref = storage_offset(p, offset, local, &budget);
+   nir_def *guard = NULL;
+   if (block && block->cf_node.parent->type == nir_cf_node_if) {
+      nir_if *branch = nir_cf_node_as_if(block->cf_node.parent);
+      if (block == nir_if_first_then_block(branch))
+         guard = branch->condition.ssa;
+   }
+   unsigned budget = 256, mark = p->count;
+   uint8_t ref = storage_offset(p, offset, local, &budget, guard);
    if (shift >= 32 || displacement > UINT8_MAX)
       ref = UINT8_MAX;
    ref = interval_term(p, PIANO_ACCESS, ref, 0, shift | (aligned_root ? 128 : 0),
@@ -281,7 +482,7 @@ bounded_root_accesses(nir_shader *nir, struct piano_direct_intervals *p, uint32_
                *opaque = UINT32_MAX;
                return 0;
             }
-            storage_access(p, slot, offset, 0, 4, nir->info.workgroup_size, true, displacement);
+            storage_guarded_access(p, slot, offset, 0, 4, nir->info.workgroup_size, true, displacement, block);
             seen |= 1u << slot;
             break;
          }
@@ -315,11 +516,22 @@ storage_intervals(nir_shader *shader, struct piano_direct_intervals *p, uint32_t
       nir_opt_remove_phis(nir);
       nir_opt_copy_prop(nir);
       nir_opt_constant_folding(nir);
+      const nir_opt_peephole_select_options opts = { .limit = 48, .expensive_alu_ok = true };
+      nir_opt_peephole_select(nir, &opts);
+      nir_opt_copy_prop(nir);
+      nir_shader_alu_pass(nir, storage_mask, nir_metadata_control_flow, NULL);
+      nir_shader_alu_pass(nir, rejoin_tile_mask, nir_metadata_control_flow, NULL);
    }
+   nir_metadata_require(nir_shader_get_entrypoint(nir), nir_metadata_dominance);
    if (roots) {
       uint32_t seen = bounded_root_accesses(nir, p, writes, opaque);
       *opaque &= ~seen;
    }
+   /* Finish one binding at a time. Interleaved parameter loads must
+    * not exhaust the shared term pool halfway through a vector of taps. */
+   struct util_dynarray accesses[PIANO_DIRECT_BINDINGS];
+   for (unsigned i = 0; i < ARRAY_SIZE(accesses); ++i)
+      util_dynarray_init(&accesses[i], NULL);
    nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -336,11 +548,22 @@ storage_intervals(nir_shader *shader, struct piano_direct_intervals *p, uint32_t
          uint64_t slot = nir_scalar_as_uint(index);
          if (slot >= PIANO_DIRECT_BINDINGS)
             continue;
+         util_dynarray_append(&accesses[slot], intr);
+      }
+   }
+   for (unsigned slot = 0; slot < ARRAY_SIZE(accesses); ++slot) {
+      unsigned mark = p->count;
+      util_dynarray_foreach(&accesses[slot], nir_intrinsic_instr *, it) {
+         nir_intrinsic_instr *intr = *it;
+         bool store = intr->intrinsic == nir_intrinsic_store_ssbo;
          nir_def *value = store ? intr->src[0].ssa : &intr->def;
          unsigned width = value->num_components * MAX2(value->bit_size, 8) / 8;
-         storage_access(p, slot, nir_get_scalar(intr->src[store + 1].ssa, 0),
-                        nir_intrinsic_offset_shift(intr), width, nir->info.workgroup_size, false, 0);
+         storage_guarded_access(p, slot, nir_get_scalar(intr->src[store + 1].ssa, 0),
+                        nir_intrinsic_offset_shift(intr), width, nir->info.workgroup_size, false, 0, intr->instr.block);
       }
+      if (p->root[slot] == UINT8_MAX)
+         p->count = mark;
+      util_dynarray_fini(&accesses[slot]);
    }
    if (nir != shader)
       ralloc_free(nir);

@@ -53,6 +53,14 @@ class StorageIntervals {
             if (v >= PIANO_DIRECT_AIR_BLOB_DWORD || v >= push.size())
                 return {};
             return StorageBounds::checked(push[v], push[v]);
+        case PIANO_INTERSECT:
+            if (!x.known() || !y.known())
+                return x.known() ? x : y;
+            return {std::max(x.lo, y.lo), std::min(x.hi, y.hi)};
+        case PIANO_BELOW:
+            if (!x.known() || !x.hi)
+                return {};
+            return {0, x.hi - 1};
         case PIANO_INLINE_WORD: {
             const unsigned shift = t.value >> 16;
             const unsigned components = (t.value >> 8) & 255, channel = t.value & 255;
@@ -93,6 +101,15 @@ class StorageIntervals {
             if (t.op == PIANO_SHL)
                 return StorageBounds::checked(uint64_t(x.lo) << y.lo, uint64_t(x.hi) << y.lo);
             return {x.lo >> y.lo, x.hi >> y.lo};
+        case PIANO_MIN:
+            return {std::min(x.lo, y.lo), std::min(x.hi, y.hi)};
+        case PIANO_MASK:
+            if (x.lo == x.hi && y.lo == y.hi)
+                return {x.lo & y.lo, x.lo & y.lo};
+            return {0, std::min(x.hi, y.hi)};
+        case PIANO_OR:
+            // x | y lies between max(x,y) and x+y, even for overlapping bits.
+            return StorageBounds::checked(std::max(x.lo, y.lo), uint64_t(x.hi) + y.hi);
         case PIANO_MAX:
             return {std::max(x.lo, y.lo), std::max(x.hi, y.hi)};
         case PIANO_UNION:

@@ -219,6 +219,11 @@ check_active(enum active_case kind)
    nir_pop_loop(&b, loop);
    nir_metadata_require(b.impl, nir_metadata_dominance);
    struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
+   unsigned budget = 256;
+   struct piano_direct_intervals bounds = {0};
+   uint8_t ref = storage_offset(&bounds, nir_get_scalar(addr, 0), b.shader->info.workgroup_size,
+                                &budget, guard);
+   CHECK((ref != UINT8_MAX) == (kind <= UNSIGNED));
    uint32_t upper = active_address_max(b.shader, ranges, addr, guard, 8);
    CHECK(kind <= UNSIGNED ? upper == 108 : upper > 108);
    CHECK(active_address_max(b.shader, ranges, wrap, guard, 8) == UINT32_MAX);
@@ -1599,14 +1604,14 @@ check_offset_select(void)
    nir_def *cond = nir_ieq_imm(&b, x, 0);
    nir_def *off = nir_bcsel(&b, cond, nir_channel(&b, push, 1), nir_imm_int(&b, 0));
    struct piano_direct_intervals bounds = {0};
-   storage_access(&bounds, 0, nir_get_scalar(off, 0), 0, 16, b.shader->info.workgroup_size, false, 0);
+   storage_guarded_access(&bounds, 0, nir_get_scalar(off, 0), 0, 16, b.shader->info.workgroup_size, false, 0, NULL);
    CHECK(bounds.root[0] == 4);
    CHECK(bounds.terms[0].op == PIANO_PUSH_WORD && bounds.terms[0].value == 3);
    CHECK(bounds.terms[1].op == PIANO_CONSTANT && bounds.terms[1].value == 0);
    CHECK(bounds.terms[2].op == PIANO_UNION && bounds.terms[2].a == 1 && bounds.terms[2].b == 2);
    CHECK(bounds.terms[3].op == PIANO_ACCESS && bounds.terms[3].value == 16);
    nir_def *bad = nir_bcsel(&b, cond, off, nir_imm_int(&b, -4));
-   storage_access(&bounds, 0, nir_get_scalar(bad, 0), 0, 16, b.shader->info.workgroup_size, false, 0);
+   storage_guarded_access(&bounds, 0, nir_get_scalar(bad, 0), 0, 16, b.shader->info.workgroup_size, false, 0, NULL);
    CHECK(bounds.root[0] == UINT8_MAX);
    ralloc_free(b.shader);
 }
