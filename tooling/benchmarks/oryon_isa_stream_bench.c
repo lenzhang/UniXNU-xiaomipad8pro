@@ -124,7 +124,8 @@ static int sysctl_cstr(const char *name, char *out, size_t cap)
     snprintf(out, cap, "%" PRId64, v);
     return 0;
   }
-  unsigned char raw[256];
+  // The CPU state OID returns its full allocation size on the sizing call.
+  unsigned char raw[4096];
   if (len > sizeof raw) return -1;
   if (sysctlbyname(name, raw, &len, NULL, 0) != 0) return -1;
   size_t plain = len;
@@ -136,7 +137,12 @@ static int sysctl_cstr(const char *name, char *out, size_t cap)
     char *o = out;
     *o++ = '0';
     *o++ = 'x';
-    for (size_t i = 0; i < len; ++i) o += sprintf(o, "%02x", raw[i]);
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < len; ++i) {
+      *o++ = hex[raw[i] >> 4];
+      *o++ = hex[raw[i] & 15];
+    }
+    *o = 0;
     return 0;
   }
   if (plain + 1 > cap) return -1;
@@ -1959,7 +1965,7 @@ static int parse_args(int argc, char **argv, struct opts *o)
 struct hostinfo {
   int64_t ncpu, memsize, perf[2];
   int nperf;
-  char model[64], brand[96], cpufreq[1024], gpustate[512];
+  char model[64], brand[96], cpufreq[4096], gpustate[512];
 };
 
 static void host_fill(struct hostinfo *h)
