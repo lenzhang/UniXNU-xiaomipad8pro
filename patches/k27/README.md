@@ -138,3 +138,39 @@ in `osfmk/arm64/piano_perflevel_policy.h` = `tooling/k27/piano-perflevel/piano_p
 `python3 tooling/k27/test-piano-perflevel.py [<xnu-source>]`: without a checkout the policy and the functions the patch adds, compiled out of the patch; with the
 staged checkout the tree's real `sysctl_hw_generic` (every `hw.*` OID it answers), CPU counters, `cpuid_get_cpufamily` and `commpage_init_cpu_capabilities`; each under
 ASan/UBSan too, and 16 broken copies of the code that must fail. Not built into a kernel and not run on a tablet yet.
+
+## Oryon Prime spill experiment
+
+[0151](0151-k27-piano-oryon-prime-pull.patch) adds
+`piano-oryon-prime-pull=1` (default **0**) for the all-P AMP topology with
+Prime-first enabled. No boot profile enables it. CPU 7 remains the default
+tie preference. A free, recommended, non-avoided CPU 6 wins when 7 is busy
+in both 0147 and 0151. A stale negative hint can skip the remote check in
+0147. With pull enabled, an unbound default or foreground worker checks
+the Prime mask under the Prime lock even after a negative hint.
+
+When a Prime becomes idle, it can ask one running base CPU to reconsider
+before quantum expiry. A worker that was still queued can request a local
+recheck when it goes on core after an unblock. The base pset lock protects
+the candidate and request masks. The target checks its own eligibility and
+the ordinary locked chooser makes the final decision. An idle hint reserves
+no CPU. No direct queue transfer, periodic timer or reverse pull is added.
+The extra lock traffic, wakeups and migrations need hardware qualification.
+
+Run `python3 tooling/k27/test-piano-prime-pull.py /path/to/staged/xnu`
+against a local tree through 0150 or 0151. The test stages temporary copies,
+replays both versions with optimizations and ASan/UBSan, then checks mutants.
+The simulated 55 µs join orders events. Injected stale reads are adversarial
+inputs. Neither establishes a device timing or the cause of a particular run.
+
+For a separate diagnostic run, [record parent endpoints](../../tooling/benchmarks/README.md#oryon-burst-placement-first-writes-and-time-traps)
+with `--piano --trace-parent`. Correlate TIDs with scheduler switches,
+`MACH_SCHED_THREAD_SWITCH` (join handoff), `MACH_SCHED_CHOOSE_PROCESSOR`
+and `MACH_MOVED`. With choose-processor tracing enabled (`sched_debug` bit
+0x2), both switch settings emit `MACH_AMP_DEBUG` on a Prime probe. Arguments
+one and two are thread ID and bucket. Argument three packs the idle,
+dispatching and running CPU masks into successive bytes from the low byte.
+Argument four packs recommended and migration masks the same way.
+All ones in both mask arguments means the chooser skipped the remote lock
+after a negative hint. A worker's first sample alone cannot establish what
+was idle during placement. Keep the 0150 control and wake guard unchanged.
