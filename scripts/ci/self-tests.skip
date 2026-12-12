@@ -43,6 +43,7 @@ package/PianoDp/tests/dp_d0_host.cpp                   # SUITE: package/PianoDp/
 package/PianoDp/tests/dp_d6_handoff_host.cpp           # SUITE: package/PianoDp/tests/run-dp-host.sh generates the PHY header and links PianoPower's portable PAN code
 package/PianoDp/tests/dp_edid_aux_stress_host.cpp       # SUITE: package/PianoDp/tests/run-dp-host.sh generates the PHY header
 package/PianoDp/tests/dp_aux_combo_phy_host.cpp         # SUITE: package/PianoDp/tests/run-dp-host.sh generates the PHY header and links the register engine
+package/PianoMicNS/tests/micns_graph_host.c           # SUITE: package/PianoMicNS/tests/run-micns-host.sh links AudioLive and instruments RNNoise
 package/PianoPower/tests/battery_health_host.cpp      # SUITE: package/PianoPower/tests/run-battery-health-host.sh (CoreFoundation, ASan/UBSan)
 package/PianoPower/tests/battery_host.cpp             # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/contract_host.cpp            # SUITE: package/PianoPower/tests/run-platform-host.sh
