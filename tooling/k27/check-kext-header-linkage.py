@@ -87,9 +87,15 @@ def is_const(head):
     return re.search(r'\bconstexpr\b', head) is not None or re.search(r'\bconst\b', head.rsplit('*', 1)[-1]) is not None
 
 
+def declaration(text):
+    # A default template argument precedes the declarator. Its '=' cannot
+    # start the initializer of an inline variable.
+    return re.sub(r'^\s*template\s*<[^<>]*>\s*', '', text)
+
+
 def classify(text):
     """None, or the reason `text` (one namespace-scope declaration, without its `;`) is a mutable inline variable."""
-    text = ' '.join(text.split())
+    text = ' '.join(declaration(text).split())
     if not re.search(r'\binline\b', text) or re.match(r'(using|typedef|friend|static_assert)\b', text):
         return None
     depth, cut = 0, len(text)
@@ -146,7 +152,7 @@ def lint_text(text):
                     stack.pop()
                 continue
             if ch == '{':
-                head = ''.join(current)
+                head = declaration(''.join(current))
                 if top == 'init':
                     stack.append('init'); current.append(ch)
                 elif re.search(r'\bnamespace\b', head) or re.search(r'extern\s*"C(\+\+)?"\s*$', head.strip()):

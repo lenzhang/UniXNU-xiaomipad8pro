@@ -10,6 +10,7 @@ inline const char* name = "x";                   // EXPECT-FAIL a mutable pointe
 inline Hook table[2] = {nullptr, nullptr};       // EXPECT-FAIL an array
 static inline int counter = 0;                   // EXPECT-FAIL storage class does not help
 inline int (*fnptr)(int) = nullptr;              // EXPECT-FAIL function pointer declarator
+template <class T = int> inline T cache = {};   // EXPECT-FAIL mutable variable template
 namespace deeper {
 inline struct State { int a; } state;            // EXPECT-FAIL
 }

@@ -11,6 +11,9 @@ inline const char* const kName = "x";
 inline constexpr const char *kNames[2] = {"a", "b"};   // constexpr makes the pointer itself const
 inline constexpr int kTable[2] = {1, 2};
 inline bool enabled(uint64_t pa) { return pa != 0; }   // an inline function
+template <class Callback, class Data = int>
+inline void apply(Callback cb, Data data = {}) { cb(data); }
+template <class T = int> inline T load();
 inline Hook current();
 inline int (*pick(int))(int);                    // a function returning a function pointer
 struct S { static inline int member = 0; int plain = 1; inline int get() const { return plain; } };   // class scope: not this lint
