@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Replay k27 AMP launches from a staged XNU before or after 0151."""
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+PATCH = HERE.parents[1] / "patches/k27/0151-k27-piano-oryon-prime-pull.patch"
+
+
+def function(source, name):
+    # File-scope return type, function signature and final unindented brace.
+    m = re.search(r"^[\w *]+\n" + name + r"\([^;{]*\)\n\{.*?^\}", source, re.M | re.S)
+    if not m:
+        raise ValueError(f"missing definition of {name}")
+    return m[0] + "\n"
+
+
+def extract(kern, patched):
+    def read(name):
+        return (kern / name).read_text()
+
+    prim, amp, common = map(read, ["sched_prim.c", "sched_amp.c", "sched_amp_common.c"])
+    parts = [f"#define PATCHED {int(patched)}\n"]
+    for source, functions in [
+        (read("processor.h"), "change_locked_pset next_pset"),
+        (read("processor.c"), "pset_available_cpumap pset_update_processor_state"),
+        (read("priority.c"), "sched_update_thread_bucket"),
+        (prim, "pset_available_cpu_count pset_is_recommended sched_pick_idle_cpu "
+               "sched_pick_idle_prime_processor sched_pick_idle_processor sched_ipi_deferred_policy "
+               "sched_ipi_policy"),
+        (common, "sched_amp_ipi_policy sched_amp_choose_node sched_amp_steal_thread_enabled"),
+        (prim, "sched_ipi_action"),
+        (common, "sched_amp_balance"),
+        (amp, "amp_main_runq amp_bound_runq amp_runq_for_thread sched_amp_processor_enqueue "
+              "sched_amp_choose_thread sched_amp_processor_csw_check sched_amp_runq_count"),
+        (prim, "choose_processor choose_next_pset choose_starting_pset"),
+    ]:
+        parts.extend(function(source, f) for f in functions.split())
+    parts.append(amp[amp.index("TUNABLE(int, piano_oryon_"):amp.index("#endif /* ARM64_BOARD_CONFIG_BCM2837 */")])
+    for source, functions in [
+        (amp, "sched_amp_pset_init pcores_recommended sched_amp_thread_avoid_processor sched_amp_choose_processor"),
+        (prim, "csw_check_locked csw_check processor_setrun thread_setrun"),
+    ]:
+        parts.extend(function(source, f) for f in functions.split())
+
+    # Exercise the actual switch hook and the idle tail without kernel stacks.
+    dispatch = function(prim, "thread_dispatch")
+    after = dispatch.split("processor->starting_pri = self->sched_pri;", 1)[1].split("thread_unlock(self);", 1)[0]
+    select = function(prim, "thread_select")
+    idle = select.split("so set this processor idle if it was running.", 1)[1].split("*/", 1)[1]
+    idle = idle.split("KTRC(", 1)[0]
+    balance = re.search(r"\.processor_balance\s*=\s*(\w+)", amp)[1]
+    parts.append(f"""
+#define sched_amp_processor_balance {balance}
+static void on_core(__unused processor_t processor, __unused thread_t self)
+{{
+{after}
+}}
+static void idle_tail(processor_t processor)
+{{
+    processor_set_t pset = processor->processor_set;
+    pset_assert_locked(pset);
+    {idle}
+}}
+""")
+    return "\n".join(parts)
+
+
+def run(kern, patched, mutants):
+    code = extract(kern, patched)
+    path = kern / "staged.h"
+    exe = kern / "replay"
+    flags = [os.environ.get("CC", "clang"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+             "-I", kern, HERE / "prime-pull-test.c", "-o", exe]
+    if not patched:
+        # 0150 leaves spill_pending unused in sched_amp_choose_thread.
+        flags.append("-Wno-unused-but-set-variable")
+    path.write_text(code)
+    for mode in [["-O2"], ["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]]:
+        subprocess.run(flags + mode, check=True)
+        subprocess.run([exe], check=True, timeout=15)
+    if not mutants:
+        return
+    changes = [
+        ("tie only", "sched_pick_idle_cpu(pset, candidates, -1, false)", "lsb_first(candidates & 128)"),
+        ("skip locked probe", "!verify && !piano_oryon_idle_map", "(!verify || verify) && !piano_oryon_idle_map"),
+        ("pull by default", '"piano-oryon-prime-pull", 0', '"piano-oryon-prime-pull", 1'),
+        ("binding", "thread->bound_processor != PROCESSOR_NULL ||", "false ||"),
+        ("affinity", "thread->affinity_set != AFFINITY_SET_NULL) {\n\t\treturn PROCESSOR_SET_NULL", "false) {\n\t\treturn PROCESSOR_SET_NULL"),
+        ("pset binding", "thread->th_bound_pset_id != THREAD_BOUND_PSET_NONE", "false"),
+        ("RT", "thread->sched_pri >= BASEPRI_RTQUEUES || (thread->state", "false || (thread->state"),
+        ("capacity", "bit_count(idle) > bit_count(piano_pull_pending)", "bit_count(idle) >= bit_count(piano_pull_pending)"),
+        ("missed wake", "ast_on(AST_PREEMPT);", "(void)0;"),
+        ("retry loop", "thread->last_made_runnable_time > thread->last_run_time", "true"),
+        ("idle retry", "&& became_idle)", "&& true)"),
+        ("no delivery", "sched_ipi_perform(dst, ipi);", "(void)ipi;"),
+        ("early unlock", "bit_set(piano_pull_pending, id);", "bit_clear(piano_pull_pending, id);"),
+        ("ignored busy", "else if (piano_oryon_idle_map(piano_prime_pset))", "else if (true)"),
+        ("duplicate AST", "~os_atomic_load(&base->pending_AST_PREEMPT_cpu_mask, relaxed)", "UINT64_MAX"),
+        ("stale request", "bit_clear(piano_pull_pending, cpu);", "(void)cpu;"),
+        ("migration", "prime_mask & ~pset->perfcontrol_cpu_migration_bitmask", "prime_mask"),
+        ("lock order", "pset_unlock(current_pset);", "(void)current_pset;"),
+    ]
+    for name, old, new in changes:
+        if old not in code:
+            raise ValueError(f"mutation site missing for {name}")
+        path.write_text(code.replace(old, new, 1))
+        subprocess.run(flags + ["-O0"], check=True)
+        result = subprocess.run([exe], capture_output=True, timeout=5)
+        if result.returncode != 42:
+            raise RuntimeError(f"{name} escaped or crashed ({result.returncode})")
+        print("caught", name, result.stderr.decode().strip())
+    print(f"{len(changes)} mutants caught")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("xnu", type=Path)
+    parser.add_argument("--no-mutants", action="store_true")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        kern = root / "osfmk/kern"
+        kern.mkdir(parents=True)
+        for name in ["sched_amp.c", "sched_amp_common.c", "sched_prim.c", "processor.h", "processor.c",
+                     "piano_prime_idle.h", "priority.c"]:
+            shutil.copyfile(args.xnu / "osfmk/kern" / name, kern / name)
+        apply = ["git", "-C", root, "--git-dir=/dev/null", "apply"]
+        if "piano_oryon_prime_pull" in (kern / "sched_amp.c").read_text():
+            subprocess.run([*apply, "--reverse", PATCH], check=True)
+        run(kern, False, False)
+        subprocess.run([*apply, PATCH], check=True)
+        run(kern, True, not args.no_mutants)
+
+
+if __name__ == "__main__":
+    main()

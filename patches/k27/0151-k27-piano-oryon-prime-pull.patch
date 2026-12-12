@@ -15,47 +15,25 @@ The residency probe alone cannot identify why d1 appeared unavailable.
 Keep this experiment isolated from the 0150 wake guard and default off.
 ---
 diff --git a/osfmk/kern/piano_prime_idle.h b/osfmk/kern/piano_prime_idle.h
-index a5ec7b6..0588c37 100644
+index a5ec7b6..5cd4c3f 100644
 --- a/osfmk/kern/piano_prime_idle.h
 +++ b/osfmk/kern/piano_prime_idle.h
-@@ -20,4 +20,9 @@ piano_prime_is_candidate(bool performance_pset, uint64_t candidates, int cpu)
+@@ -20,4 +20,10 @@ piano_prime_is_candidate(bool performance_pset, uint64_t candidates, int cpu)
  	       (candidates & (UINT64_C(1) << cpu)) != 0;
  }
 
 +#if defined(XNU_KERNEL_PRIVATE) && !CONFIG_SCHED_EDGE
 +extern int piano_oryon_prime_pull;
++extern void piano_oryon_became_idle(processor_t processor);
 +extern void piano_oryon_on_core(processor_t processor, thread_t thread);
 +#endif
 +
  #endif /* PIANO_PRIME_IDLE_H */
 diff --git a/osfmk/kern/sched_amp.c b/osfmk/kern/sched_amp.c
-index c83e5f2..861f066 100644
+index c83e5f2..92a2575 100644
 --- a/osfmk/kern/sched_amp.c
 +++ b/osfmk/kern/sched_amp.c
-@@ -124,6 +124,10 @@ sched_amp_thread_eligible_for_pset(thread_t thread, processor_set_t pset);
- static void
- sched_amp_cpu_init_completed(void);
-
-+#if defined(ARM64_BOARD_CONFIG_BCM2837)
-+static bool piano_oryon_balance(processor_t processor, processor_set_t pset);
-+#endif
-+
- const struct sched_dispatch_table sched_amp_dispatch = {
- 	.sched_name                                     = "amp",
- 	.init                                           = sched_amp_init,
-@@ -157,7 +161,11 @@ const struct sched_dispatch_table sched_amp_dispatch = {
- 	.multiple_psets_enabled                         = TRUE,
- 	.avoid_processor_enabled                        = TRUE,
- 	.thread_avoid_processor                         = sched_amp_thread_avoid_processor,
-+#if defined(ARM64_BOARD_CONFIG_BCM2837)
-+	.processor_balance                              = piano_oryon_balance,
-+#else
- 	.processor_balance                              = sched_amp_balance,
-+#endif
- 	.rt_choose_processor                            = sched_rt_choose_processor,
- 	.rt_steal_thread                                = NULL,
- 	.rt_init_pset                                   = sched_rt_init_pset,
-@@ -185,6 +193,7 @@ extern processor_set_t ecore_set;
+@@ -185,6 +185,7 @@ extern processor_set_t ecore_set;
  extern processor_set_t pcore_set;
 
  #if defined(ARM64_BOARD_CONFIG_BCM2837)
@@ -63,7 +41,7 @@ index c83e5f2..861f066 100644
  TUNABLE(int, piano_oryon_prime_first, "piano-oryon-prime-first", 1);
  SECURITY_READ_ONLY_LATE(static processor_set_t) piano_oryon_base_pset;
  SECURITY_READ_ONLY_LATE(static processor_set_t) piano_prime_pset;
-@@ -221,31 +230,142 @@ piano_oryon_preferred_pset(thread_t thread)
+@@ -221,31 +222,142 @@ piano_oryon_preferred_pset(thread_t thread)
  }
 
  /* An unlocked hint. Only the locked chooser can use it to select a processor. */
@@ -95,9 +73,11 @@ index c83e5f2..861f066 100644
 +	return (thread->th_sched_bucket == TH_BUCKET_SHARE_DF ||
 +	       thread->th_sched_bucket == TH_BUCKET_SHARE_FG) &&
 +	       piano_oryon_preferred_pset(thread) == piano_prime_pset;
-+}
-+
-+/*
+ }
+
+ /*
+- * Check the requested cluster, then the other Oryon cluster. Skip a
+- * remote lock when the unlocked hint shows no eligible idle CPUs.
 + * Both masks are protected by the base pset lock. Never sample a remote
 + * active_thread. A bit invites the local CPU to recheck its own thread,
 + * it cannot move that thread or reserve a Prime.
@@ -141,21 +121,22 @@ index c83e5f2..861f066 100644
 +	pset_unlock(base);
 +}
 +
-+/* As in sched_amp_balance, enter locked and return unlocked. */
-+static bool
-+piano_oryon_balance(processor_t processor, processor_set_t pset)
++/*
++ * Called at splsched after processor_balance dropped the Prime lock.
++ * No short-idle retry. A late IPI to a different thread is harmless:
++ * on_core resets the request and the target rechecks before switching.
++ */
++void
++piano_oryon_became_idle(processor_t processor)
 +{
-+	int cpu = processor->cpu_id;
-+	if (!piano_oryon_pull_enabled() || pset != piano_prime_pset ||
-+	    current_thread() == processor->idle_thread ||
-+	    !bit_test(piano_oryon_idle_map(pset), cpu)) {
-+		return sched_amp_balance(processor, pset);
++	if (!piano_oryon_pull_enabled() || processor->processor_set != piano_prime_pset) {
++		return;
 +	}
 +
-+	/* One request per transition, with no WFE retry on idle reentry. */
-+	processor_set_t base = change_locked_pset(pset, piano_oryon_base_pset);
-+	uint64_t idle = piano_oryon_idle_map(pset);
-+	if (bit_test(idle, cpu) && piano_oryon_room(idle)) {
++	processor_set_t base = piano_oryon_base_pset;
++	pset_lock(base);
++	uint64_t idle = piano_oryon_idle_map(piano_prime_pset);
++	if (bit_test(idle, processor->cpu_id) && piano_oryon_room(idle)) {
 +		uint64_t candidates = base->cpu_state_map[PROCESSOR_RUNNING] &
 +		    base->recommended_bitmask & ~base->rt_pending_spill_cpu_mask &
 +		    piano_pullable & ~piano_pull_pending & ~base->pending_AST_URGENT_cpu_mask &
@@ -168,17 +149,14 @@ index c83e5f2..861f066 100644
 +				bit_set(piano_pull_pending, id);
 +				pset_unlock(base);
 +				sched_ipi_perform(dst, ipi);
-+				return false;
++				return;
 +			}
 +		}
 +	}
 +	pset_unlock(base);
-+	return false;
- }
-
- /*
-- * Check the requested cluster, then the other Oryon cluster. Skip a
-- * remote lock when the unlocked hint shows no eligible idle CPUs.
++}
++
++/*
 + * A stale negative remote hint must not veto Prime admission for
 + * pull-enabled foreground and default workers. Preserve other fast paths.
   */
@@ -213,7 +191,7 @@ index c83e5f2..861f066 100644
  		processor_t idle = probe == piano_prime_pset
  		    ? sched_pick_idle_prime_processor(probe, piano_prime_cpumask)
  		    : sched_pick_idle_processor(probe);
-@@ -349,11 +469,9 @@ sched_amp_choose_thread(
+@@ -349,11 +461,9 @@ sched_amp_choose_thread(
  	__unused ast_t            reason)
  {
  	processor_set_t pset = processor->processor_set;
@@ -225,7 +203,7 @@ index c83e5f2..861f066 100644
  		spill_pri = pcore_set->pset_runq.highq;
  	}
 
-@@ -741,10 +859,21 @@ static bool
+@@ -741,10 +851,21 @@ static bool
  sched_amp_thread_avoid_processor(processor_t processor, thread_t thread, __unused ast_t reason)
  {
  #if defined(ARM64_BOARD_CONFIG_BCM2837)
@@ -249,7 +227,7 @@ index c83e5f2..861f066 100644
  		return true;
  	}
  #endif
-@@ -790,7 +919,7 @@ sched_amp_choose_processor(processor_set_t pset, processor_t processor, thread_t
+@@ -790,7 +911,7 @@ sched_amp_choose_processor(processor_set_t pset, processor_t processor, thread_t
  	if (preferred != PROCESSOR_SET_NULL && piano_oryon_base_pset->node == nset->node &&
  	    piano_prime_pset->node == nset->node) {
  		processor_set_t locked = nset;
@@ -259,7 +237,7 @@ index c83e5f2..861f066 100644
  			return idle;
  		}
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
-index 6185370..22aac7d 100644
+index 6185370..58c2b6e 100644
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
 @@ -896,7 +896,7 @@ thread_unblock(
@@ -271,7 +249,29 @@ index 6185370..22aac7d 100644
  	int                             old_thread_state;
 
  	/*
-@@ -3879,6 +3879,11 @@ thread_dispatch(
+@@ -3000,7 +3000,8 @@ send_followup_ipi_before_idle:
+ 	 *	Nothing is runnable, or this processor must be forced idle,
+ 	 *	so set this processor idle if it was running.
+ 	 */
+-	if (processor->state == PROCESSOR_RUNNING || processor->state == PROCESSOR_DISPATCHING) {
++	bool became_idle = processor->state == PROCESSOR_RUNNING || processor->state == PROCESSOR_DISPATCHING;
++	if (became_idle) {
+ 		pset_update_processor_state(pset, processor, PROCESSOR_IDLE);
+ 		processor_state_update_idle(processor);
+ 	}
+@@ -3011,6 +3012,11 @@ send_followup_ipi_before_idle:
+ 	/* Invoked with pset locked, returns with pset unlocked */
+ 	processor->next_idle_short = SCHED(processor_balance)(processor, pset);
+ 	/* pset lock is dropped */
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && !CONFIG_SCHED_EDGE
++	if (__improbable(piano_oryon_prime_pull) && became_idle) {
++		piano_oryon_became_idle(processor);
++	}
++#endif
+
+ 	KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
+ 	    (uintptr_t)thread_tid(processor->idle_thread), pset->pending_AST_URGENT_cpu_mask, loop_count, select_outcome);
+@@ -3879,6 +3885,11 @@ thread_dispatch(
  	self->computation_interrupt_epoch = recount_current_thread_interrupt_time_mach();
  	self->reason = AST_NONE;
  	processor->starting_pri = self->sched_pri;
@@ -283,7 +283,7 @@ index 6185370..22aac7d 100644
 
  	thread_unlock(self);
 
-@@ -8269,7 +8274,7 @@ pulled_thread_queue_flush(struct pulled_thread_queue *threadq)
+@@ -8269,7 +8280,7 @@ pulled_thread_queue_flush(struct pulled_thread_queue *threadq)
 
  	thread_t thread = THREAD_NULL;
 
