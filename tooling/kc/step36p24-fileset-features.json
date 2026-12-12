@@ -1,0 +1,40 @@
+{
+  "Oryon Prime scheduler hooks": {
+    "entry": "com.apple.kernel",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["_piano_oryon_on_core", "_piano_oryon_became_idle", "_piano_oryon_choose_idle"],
+    "branches": ["_piano_oryon_on_core", "_piano_oryon_became_idle", "_piano_oryon_choose_idle"]
+  },
+  "Oryon topology and Prime selections": {
+    "entry": "com.apple.kernel",
+    "section": ["__DATA_CONST", "__const"],
+    "symbols": [
+      "_piano_oryon_prime_pull", "_piano_oryon_prime_first", "_piano_oryon_topology",
+      "_piano_oryon_base_pset", "_piano_prime_pset", "_piano_prime_cpumask",
+      "_piano_prime_requested", "_piano_prime_cpu"
+    ]
+  },
+  "Oryon Prime tunable names": {
+    "entry": "com.apple.kernel",
+    "section": ["__KLDDATA", "__const"],
+    "strings": ["piano-oryon-prime-pull", "piano-oryon-prime-first", "edge-prime-cpu"]
+  },
+  "Oryon topology and CPU idle boot arguments": {
+    "entry": "com.apple.kernel",
+    "section": ["__TEXT_EXEC", "__cstring"],
+    "strings": [
+      "piano-oryon-topology", "piano-oryon-cluster-type", "piano-oryon-perflevels", "piano-cpufamily",
+      "piano-cpuidle-wake", "piano-cpuidle-ceiling-ms", "piano-cpuidle-burst"
+    ]
+  },
+  "CPU idle wake guard and burst controls": {
+    "entry": "com.apple.kernel",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": [
+      "_piano_cpuidle_enter", "_piano_cpuidle_wake_mode", "_piano_cpuidle_set_wake_mode",
+      "_piano_cpuidle_ceiling_ms", "_piano_cpuidle_set_ceiling_ms",
+      "_piano_cpuidle_burst", "_piano_cpuidle_set_burst", "_piano_cpuidle_wake_format"
+    ],
+    "branches": ["_piano_cpuidle_enter", "_piano_idle_pick", "_piano_idle_do"]
+  }
+}
