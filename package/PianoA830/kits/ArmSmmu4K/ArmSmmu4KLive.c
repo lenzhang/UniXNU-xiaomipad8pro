@@ -160,19 +160,12 @@ static int alias_pass(const ArmSmmu4KLiveArena *arena,const AliasSide *p,const A
     }
     return 0;
 }
-static int any_conflicting_alias(const ArmSmmu4KLiveArena *arena,const ArmSmmu4KRange *a,size_t na,
-    const ArmSmmu4KRange *b,size_t nb)
+static __attribute__((noinline)) int compare_classes(const ArmSmmu4KLiveArena *arena,
+    const ArmSmmu4KRange *a,size_t na,const ArmSmmu4KRange *b,size_t nb,const size_t *ma,const size_t *mb,unsigned reference)
 {
-    if(!na || !nb)return 0;
-    size_t ma[16]={0},mb[16]={0},members[16];
-    for(size_t i=0;i<na;++i)++ma[alias_class(&a[i])];
     const int self=a==b && na==nb;
-    if(self)for(unsigned k=0;k<16;++k)mb[k]=ma[k];else for(size_t j=0;j<nb;++j)++mb[alias_class(&b[j])];
-    for(unsigned k=0;k<16;++k)members[k]=self?ma[k]:ma[k]+mb[k];
-    unsigned reference=0;
-    for(unsigned k=1;k<16;++k)if(members[k]>members[reference])reference=k;
     for(unsigned k=0;k<16;++k) {
-        if(k==reference || !members[k])continue;
+        if(k==reference || (!ma[k] && !mb[k]))continue;
         const AliasSide ak={a,na,k,1},bo={b,nb,k,0};
         if(alias_pass(arena,&ak,&bo,ma[k],nb-mb[k]))return 1;
         if(self)continue;
@@ -180,6 +173,18 @@ static int any_conflicting_alias(const ArmSmmu4KLiveArena *arena,const ArmSmmu4K
         if(alias_pass(arena,&bk,&ao,mb[k],na-ma[k]))return 1;
     }
     return 0;
+}
+static int any_conflicting_alias(const ArmSmmu4KLiveArena *arena,const ArmSmmu4KRange *a,size_t na,
+    const ArmSmmu4KRange *b,size_t nb)
+{
+    if(!na || !nb)return 0;
+    size_t ma[16]={0},mb[16]={0};
+    for(size_t i=0;i<na;++i)++ma[alias_class(&a[i])];
+    const int self=a==b && na==nb;
+    if(self)for(unsigned k=0;k<16;++k)mb[k]=ma[k];else for(size_t j=0;j<nb;++j)++mb[alias_class(&b[j])];
+    unsigned reference=0;
+    for(unsigned k=1;k<16;++k)if(ma[k]+mb[k]>ma[reference]+mb[reference])reference=k;
+    return compare_classes(arena,a,na,b,nb,ma,mb,reference);
 }
 static ArmSmmu4KStatus validate_ranges_checked(const ArmSmmu4KLiveArena *a,
     const ArmSmmu4KRange *ranges,size_t count,size_t *leaves,int aliases);
@@ -257,7 +262,7 @@ static ArmSmmu4KStatus leaf_index(const ArmSmmu4KLiveArena *a,
     const ArmSmmu4KResult *shape,uint64_t va,struct leaf_cursor *cursor,size_t *index,ArmSmmu4KLiveResult *r);
 /* The changed leaves alone, through the table path each one's address takes: before the store (after=0) each holds what the
  * operation replaces (nothing for a map, its range's descriptor for an unmap), after it what the operation wrote. */
-static ArmSmmu4KStatus verify_changed(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *shape,
+static __attribute__((noinline)) ArmSmmu4KStatus verify_changed(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *shape,
     const ArmSmmu4KRange *changes,size_t changed,unsigned map,unsigned after,ArmSmmu4KLiveResult *r)
 {
     struct leaf_cursor cursor={0};
@@ -391,6 +396,23 @@ ArmSmmu4KStatus ArmSmmu4KLiveAuditContext(const ArmSmmu4KContextConfig *context,
     }
     r->complete=1;return ArmSmmu4KSuccess;
 }
+static __attribute__((noinline)) ArmSmmu4KStatus check_peer(const ArmSmmu4KLiveArena *a,
+    ArmSmmu4KLiveState *state,const ArmSmmu4KRange *before,size_t count,
+    const ArmSmmu4KLiveRegion *peer,const ArmSmmu4KContextConfig *context,int whole)
+{
+    ArmSmmu4KLiveRegion target={a,state,before,count};
+    return context_metadata(context,a->upper_region?peer:&target,a->upper_region?&target:peer,whole);
+}
+static __attribute__((noinline)) ArmSmmu4KStatus recheck_context(const ArmSmmu4KIo *io,unsigned bank,
+    const ArmSmmu4KContextConfig *context,const ArmSmmu4KProgramResult *expected)
+{
+    ArmSmmu4KProgramResult after;
+    ArmSmmu4KStatus status=ArmSmmu4KObserveOwnedContext(io,bank,context,&after);
+    if(status!=ArmSmmu4KSuccess)return status;
+    if(after.id0!=expected->id0 || after.id1!=expected->id1 || after.id2!=expected->id2 ||
+        after.context_offset!=expected->context_offset)return ArmSmmu4KStateMismatch;
+    return ArmSmmu4KSuccess;
+}
 static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *state,
     const ArmSmmu4KIo *io,unsigned bank,const ArmSmmu4KContextConfig *context,
     const ArmSmmu4KLiveVisibility *visibility,const ArmSmmu4KRange *before,size_t count,
@@ -439,8 +461,7 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
         changed+=pages;
     }
     if(peer) {
-        ArmSmmu4KLiveRegion target={a,state,before,count};
-        status=context_metadata(context,a->upper_region?peer:&target,a->upper_region?&target:peer,whole);
+        status=check_peer(a,state,before,count,peer,context,whole);
         if(status)return status;
         for(size_t i=0;i<change_count;++i)if(touches_pool(&changes[i],peer->arena))return ArmSmmu4KOverlap;
         if(map && !exclusive && any_conflicting_alias(a,changes,change_count,peer->ranges,peer->count))return ArmSmmu4KOverlap;
@@ -470,11 +491,12 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
         status=verify_changed(a,&shape,changes,change_count,map,0,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
     }
     if(observed) {
-        ArmSmmu4KProgramResult initial=r->synchronization;
+        const uint32_t id0=r->synchronization.id0,id1=r->synchronization.id1,id2=r->synchronization.id2;
+        const size_t offset=r->synchronization.context_offset;
         status=ArmSmmu4KObserveOwnedContext(io,bank,context,&r->synchronization);
         if(status!=ArmSmmu4KSuccess)goto poisoned;
-        if(initial.id0!=r->synchronization.id0 || initial.id1!=r->synchronization.id1 ||
-            initial.id2!=r->synchronization.id2 || initial.context_offset!=r->synchronization.context_offset)
+        if(id0!=r->synchronization.id0 || id1!=r->synchronization.id1 ||
+            id2!=r->synchronization.id2 || offset!=r->synchronization.context_offset)
             {status=ArmSmmu4KStateMismatch;goto poisoned;}
     }
     /* All validation precedes the first store. Caller keeps every master
@@ -520,11 +542,8 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
         status=verify_changed(a,&shape,changes,change_count,map,1,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
     }
     if(observed) {
-        ArmSmmu4KProgramResult after;
-        status=ArmSmmu4KObserveOwnedContext(io,bank,context,&after);if(status!=ArmSmmu4KSuccess)goto poisoned;
-        if(after.id0!=r->synchronization.id0 || after.id1!=r->synchronization.id1 ||
-            after.id2!=r->synchronization.id2 || after.context_offset!=r->synchronization.context_offset)
-            {status=ArmSmmu4KStateMismatch;goto poisoned;}
+        status=recheck_context(io,bank,context,&r->synchronization);
+        if(status!=ArmSmmu4KSuccess)goto poisoned;
         state->context_offset=r->synchronization.context_offset;
     }
     state->tables.leaf_pages=map?leaves+changed:leaves-changed;++state->generation;

@@ -56,7 +56,7 @@ SRC+=("$O/gen/PianoFwSets.c")
 [ -f "$O/gen/PianoA830Firmware.c" ] && SRC+=("$O/gen/PianoA830Firmware.c")
 rm -rf "$O/obj"
 python3 "$D/tooling/k27/build-native-kext.py" PianoA830 "${SRC[@]}" -I "$A" -I "$A/platform/sm8750" -I "$K/ArmSmmu4K" -I "$K/AdrenoPM4" \
-  -I "$B" -I "$O/gen" -I "$GFX" -I "$D/package/include" -D ADRENO830_MACOS --obj "${K27_OBJ:-k27-native-obj}" --out "$O/obj"
+  -I "$B" -I "$O/gen" -I "$GFX" -I "$D/package/include" -D ADRENO830_MACOS --extra-flag=-Wframe-larger-than=384 --obj "${K27_OBJ:-k27-native-obj}" --out "$O/obj"
 rm -f "$O"/*.o
 # The k27 kernel exports armcpu_spi_attach/armcpu_spi_count (docs/power-irq.md §2.1), but with one definition per symbol the
 # coalescer keeps A830Irq.cpp's weak defaults and the KC's native linker binds kArmCpu to them (the fence line INTID 332 then

@@ -65,7 +65,7 @@ IOReturn NativeAdrenoGmuPlanRequests(const NativeAdrenoGmuRequest *requests,size
     *plan={};
     if((count && !requests) || (table_bytes&PageMask))return kIOReturnBadArgument;
     NativeAdrenoGmuPlan built{};
-    NativeAdrenoGmuRegion cache[NativeAdrenoGmuMaxCacheRegions]{};
+    auto *cache=built.region;
     uint32_t caches=0;
     for(size_t i=0;i<count;++i) {
         const NativeAdrenoGmuRequest &request=requests[i];
@@ -107,7 +107,7 @@ IOReturn NativeAdrenoGmuPlanRequests(const NativeAdrenoGmuRequest *requests,size
             const NativeAdrenoGmuRegion swap=cache[j-1];cache[j-1]=cache[j];cache[j]=swap;
         }
     for(uint32_t i=0;i<caches;++i) {
-        built.region[built.count++]=cache[i];
+        ++built.count;
         built.cache_bytes+=cache[i].bytes;
     }
     built.region[built.count++]=fixedRegion(NativeAdrenoGmuPersistIova,NativeAdrenoGmuPersistBytes,NativeAdrenoGmuRegionPersist);

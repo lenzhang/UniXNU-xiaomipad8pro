@@ -375,7 +375,7 @@ IOReturn A830Hfi::exchange(uint8_t id,const uint32_t *payload,uint32_t dwords,A8
         /* annibale polls with the GMU interrupts masked and clears the message and debug bits each round. */
         const uint32_t clear=info&(annibale?PollClear:uint32_t(A830_GMU2HOST_MSGQ));
         if(clear)wr(A8XX_GMUCX_GMU2HOST_INTR_CLR,clear);
-        Message incoming;
+        auto &incoming=exchangeMessage_;
         int popped;
         while((popped=pop(A830_HFI_QUEUE_ID_MSG,&incoming))>0) {
             if(drop && A830_HFI_HDR_TYPE(incoming.words[0])==A830_HFI_MSG_ACK && incoming.dwords>=2 &&

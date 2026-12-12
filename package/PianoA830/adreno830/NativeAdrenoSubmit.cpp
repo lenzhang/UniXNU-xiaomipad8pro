@@ -542,7 +542,7 @@ bool NativeAdrenoSubmit::hasCancelledJobs()
     for(const auto &job:jobs_)if(job.active && job.cancelled)return true;
     return false;
 }
-uint32_t NativeAdrenoSubmit::orderLocked(uint32_t from,uint32_t *order) const
+uint32_t NativeAdrenoSubmit::orderLocked(uint32_t from,uint8_t *order) const
 {
     /* Insertion by distance from `from` (at most NativeAdrenoSubmitJobs jobs; fences are sequence numbers). */
     uint32_t n=0;
@@ -552,7 +552,7 @@ uint32_t NativeAdrenoSubmit::orderLocked(uint32_t from,uint32_t *order) const
         const uint32_t ahead=job.fence-from;
         uint32_t at=n++;
         while(at && jobs_[order[at-1]].fence-from>ahead) {order[at]=order[at-1];--at;}
-        order[at]=i;
+        order[at]=uint8_t(i);
     }
     return n;
 }
@@ -571,7 +571,8 @@ IOReturn NativeAdrenoSubmit::plan(bool charge,NativeAdrenoSubmitPlan *out)
             if(releaseLocked(job))break;   /* poisons: the fallback below */
             ++stats_.completed;++p.retired;
         }
-    uint32_t order[NativeAdrenoSubmitJobs];
+    static_assert(NativeAdrenoSubmitJobs<=256,"job slot fits in a byte");
+    uint8_t order[NativeAdrenoSubmitJobs];
     const uint32_t n=poisoned_?0:orderLocked(p.done,order);
     /* The culprit, for a client's cause only: the job the CP stood in, the one right after the completed fence (the one ring runs in
      * order); never a job the CP passed, never a kernel fence (then the plan falls back). */
@@ -658,7 +659,8 @@ IOReturn NativeAdrenoSubmit::replay(uint32_t *replayed)
         if(status)return status;   /* poisoned */
         ++stats_.skipped;
     }
-    uint32_t order[NativeAdrenoSubmitJobs];
+    static_assert(NativeAdrenoSubmitJobs<=256,"job slot fits in a byte");
+    uint8_t order[NativeAdrenoSubmitJobs];
     const uint32_t n=orderLocked(p.restart,order);
     uint32_t after=p.restart;
     for(uint32_t i=0;i<n;++i) {

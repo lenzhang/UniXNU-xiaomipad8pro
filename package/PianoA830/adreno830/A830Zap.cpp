@@ -173,9 +173,9 @@ IOReturn A830Zap::smcFailed(uint16_t step,int status,const Sm8750SmcResult &resu
 
 IOReturn A830Zap::authenticate(const A830ZapImage &image,uint64_t region,uint64_t bytes,Sm8750SmcResult out[3])
 {
-    Sm8750SmcResult local[3];
-    Sm8750SmcResult *results=out?out:local;
-    for(unsigned i=0;i<3;++i)results[i]={};
+    Sm8750SmcResult local{};
+    if(out)for(unsigned i=0;i<3;++i)out[i]={};
+    auto result=[&](unsigned i) -> Sm8750SmcResult & {return out?out[i]:local;};
     if(!scm_ || !memory_) {fail(A830ZapStepMetadata,A830ReasonArgument,0,0);return kIOReturnNotReady;}
     if(loaded_)return kIOReturnSuccess;
     if(poisoned_) {fail(report_.step,A830ReasonUnexpectedState,report_.fid,report_.metadata_phys);return kIOReturnNotReady;}
@@ -218,16 +218,16 @@ IOReturn A830Zap::authenticate(const A830ZapImage &image,uint64_t region,uint64_
 
     /* 3. PAS_INIT_IMAGE(13, metadata). */
     report_.step=A830ZapStepInitImage;adreno830_status_step(report_.step);
-    int scm=Sm8750ScmPasInitImage(scm_,A830ZapPasId,phys,&results[0]);
-    account(results[0]);
-    if(scm!=Sm8750ScmOk)return heldFailure(A830ZapStepInitImage,scm,results[0]);
+    int scm=Sm8750ScmPasInitImage(scm_,A830ZapPasId,phys,&result(0));
+    account(result(0));
+    if(scm!=Sm8750ScmOk)return heldFailure(A830ZapStepInitImage,scm,result(0));
 
     /* 4. PAS_MEM_SETUP(13, region, span) for a relocatable image (__qcom_mdt_pas_init). */
     report_.step=A830ZapStepMemSetup;adreno830_status_step(report_.step);
     if(image.relocatable) {
-        scm=Sm8750ScmPasMemSetup(scm_,A830ZapPasId,region,image.span,&results[1]);
-        account(results[1]);
-        if(scm!=Sm8750ScmOk)return heldFailure(A830ZapStepMemSetup,scm,results[1]);
+        scm=Sm8750ScmPasMemSetup(scm_,A830ZapPasId,region,image.span,&result(1));
+        account(result(1));
+        if(scm!=Sm8750ScmOk)return heldFailure(A830ZapStepMemSetup,scm,result(1));
     }
 
     /* 5. The segment into the region through a write-combined mapping of the span, then dsb sy. */
@@ -251,10 +251,10 @@ IOReturn A830Zap::authenticate(const A830ZapImage &image,uint64_t region,uint64_
 
     /* 6. PAS_AUTH_AND_RESET(13); the CPU view of the region goes as soon as it returns. */
     report_.step=A830ZapStepAuthReset;adreno830_status_step(report_.step);
-    scm=Sm8750ScmPasAuthAndReset(scm_,A830ZapPasId,&results[2]);
+    scm=Sm8750ScmPasAuthAndReset(scm_,A830ZapPasId,&result(2));
     memory_->regionUnmap(memory_->cookie,mapping);
-    account(results[2]);
-    if(scm!=Sm8750ScmOk)return heldFailure(A830ZapStepAuthReset,scm,results[2]);
+    account(result(2));
+    if(scm!=Sm8750ScmOk)return heldFailure(A830ZapStepAuthReset,scm,result(2));
 
     /* 7. Authenticated: the metadata page goes back. */
     report_.step=A830ZapStepRelease;adreno830_status_step(report_.step);

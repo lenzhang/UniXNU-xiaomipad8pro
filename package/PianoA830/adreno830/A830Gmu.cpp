@@ -429,7 +429,7 @@ IOReturn A830Gmu::coldBoot(uint32_t *init_result)
     /* B4: firmware into the TCMs (registers) and the DDR regions, then the ITCM path check (record only). annibale reads
      * every TCM word back and compares every DDR block (section 14 row 16): a difference fails B4. */
     if(!firmware_ || !memory_)return fail(A830GmuStepB4,A830ReasonFirmware,0,0,0,kIOReturnNotReady);
-    {
+    const auto loaded=[this]() __attribute__((noinline)) -> IOReturn {
         A830GmuLoadCheck check{};
         const IOReturn status=A830GmuFirmware::load(*firmware_,io_,*memory_,A830GmuLoadAll,&check);
         report_.tcm_verified=check.tcm_words;report_.ddr_verified=check.ddr_bytes;
@@ -442,7 +442,9 @@ IOReturn A830Gmu::coldBoot(uint32_t *init_result)
             return fail(A830GmuStepB4,status==kIOReturnIOError?A830ReasonReadback:A830ReasonFirmware,
                         A830_GMU_PHYS+gmuReg(A8XX_GMU_CM3_ITCM_START),firmware_->bytes,firmware_->end,status);
         if(A830GmuFirmware::checkItcm(*firmware_,io_,report_.itcm)!=kIOReturnSuccess)warn(A830GmuWarnItcm);
-    }
+        return kIOReturnSuccess;
+    }();
+    if(loaded)return loaded;
 
     /* B5: version words (record only). The core version picks the B7 criterion: the image's own word when it has one (B4
      * wrote exactly that word into the DTCM, and a pinned image cannot change), else the word read back. */
@@ -466,47 +468,51 @@ IOReturn A830Gmu::coldBoot(uint32_t *init_result)
     }
 
     /* B6: KGSL gen8_gmu_register_config. Nothing is read back except in diag mode, and then only recorded. */
-    const uint64_t hfi_iova=memory_->ready()?memory_->layout().hfi_iova:uint64_t(A830_GMU_VA_HFI);
-    const uint64_t log_iova=memory_->ready()?memory_->layout().log_iova:uint64_t(A830_GMU_VA_LOG);
-    const struct {unsigned window;uint32_t dword,value;} config[]={
-        {A830GmuWindowGmu,A8XX_GMUCX_RPMH_POWER_STATE,A830_GMU_RPMH_POWER_STATE_SLUMBER},
-        {A830GmuWindowGmu,A8XX_GMUCX_CX_FALNEXT_INTF,A830_GMU_CX_FAL_VETO},
-        {A830GmuWindowGmu,A8XX_GMUCX_CX_FAL_INTF,A830_GMU_CX_FAL_VETO},
-        {A830GmuWindowGmu,A8XX_GMUCX_CM3_FW_INIT_RESULT,0},
-        {A830GmuWindowGmu,A8XX_GMUCX_CM3_BOOT_CONFIG,A830_GMU_CM3_BOOT_CONFIG_VALUE},
-        {A830GmuWindowGmu,A8XX_GMUCX_HFI_QTBL_ADDR,uint32_t(hfi_iova)},
-        {A830GmuWindowGmu,A8XX_GMUCX_HFI_QTBL_INFO,A830_GMU_HFI_QTBL_INFO_VALUE},
-        {A830GmuWindowGmu,A8XX_GMUAO_AHB_FENCE_RANGE_0,config_.ahb_fence_range},
-        {A830GmuWindowGmu,A8XX_GMUCX_CM3_CFG,A830_GMU_CM3_CFG_VALUE},
-        {A830GmuWindowGpu,A8XX_GBIF_QSB_SIDE(0),A830_GBIF_QSB_SIDE_VALUE},
-        {A830GmuWindowGpu,A8XX_GBIF_QSB_SIDE(1),A830_GBIF_QSB_SIDE_VALUE},
-        {A830GmuWindowGpu,A8XX_GBIF_QSB_SIDE(2),A830_GBIF_QSB_SIDE_VALUE},
-        {A830GmuWindowGpu,A8XX_GBIF_QSB_SIDE(3),A830_GBIF_QSB_SIDE_VALUE},
-        {A830GmuWindowGpu,A8XX_GBIF_CX_CONFIG,A830_GBIF_CX_CONFIG_VALUE},
-        {A830GmuWindowGmu,A8XX_GMUCX_MRC_GBIF_QOS_CTRL,A830_GMU_MRC_GBIF_QOS_VALUE},
-        {A830GmuWindowGpu,A8XX_GBIF_HALT,A830_GBIF_HALT_BOOT_VALUE},
-        {A830GmuWindowGmu,A8XX_GMUCX_GENERAL_9,log_wptr_},
-        {A830GmuWindowGmu,A8XX_GMUCX_GENERAL_10,config_.chip_id},
-        {A830GmuWindowGmu,A8XX_GMUCX_GENERAL_8,A830_GMU_LOG_CFG(log_iova,config_.log_bytes)},
-        {A830GmuWindowGmu,A8XX_GMUCX_SYS_BUS_CONFIG,A830_GMU_CACHE_CONFIG_VALUE},
-        {A830GmuWindowGmu,A8XX_GMUCX_ICACHE_CONFIG,A830_GMU_CACHE_CONFIG_VALUE},
-        {A830GmuWindowGmu,A8XX_GMUCX_DCACHE_CONFIG,A830_GMU_CACHE_CONFIG_VALUE},
-    };
-    for(const auto &entry:config) {
-        const uint32_t offset=entry.window==A830GmuWindowGpu?gpuReg(entry.dword):gmuReg(entry.dword);
-        if(!wr(entry.window,offset,entry.value))return access(A830GmuStepB6,entry.window,offset,entry.value);
-    }
-    barrier();
-    report_.b6_mismatches=0;report_.b6_first=0;
-    if(config_.diag)
+    const auto configured=[this,&access]() __attribute__((noinline)) -> IOReturn {
+        const uint64_t hfi_iova=memory_->ready()?memory_->layout().hfi_iova:uint64_t(A830_GMU_VA_HFI);
+        const uint64_t log_iova=memory_->ready()?memory_->layout().log_iova:uint64_t(A830_GMU_VA_LOG);
+        const struct {unsigned window;uint32_t dword,value;} config[]={
+            {A830GmuWindowGmu,A8XX_GMUCX_RPMH_POWER_STATE,A830_GMU_RPMH_POWER_STATE_SLUMBER},
+            {A830GmuWindowGmu,A8XX_GMUCX_CX_FALNEXT_INTF,A830_GMU_CX_FAL_VETO},
+            {A830GmuWindowGmu,A8XX_GMUCX_CX_FAL_INTF,A830_GMU_CX_FAL_VETO},
+            {A830GmuWindowGmu,A8XX_GMUCX_CM3_FW_INIT_RESULT,0},
+            {A830GmuWindowGmu,A8XX_GMUCX_CM3_BOOT_CONFIG,A830_GMU_CM3_BOOT_CONFIG_VALUE},
+            {A830GmuWindowGmu,A8XX_GMUCX_HFI_QTBL_ADDR,uint32_t(hfi_iova)},
+            {A830GmuWindowGmu,A8XX_GMUCX_HFI_QTBL_INFO,A830_GMU_HFI_QTBL_INFO_VALUE},
+            {A830GmuWindowGmu,A8XX_GMUAO_AHB_FENCE_RANGE_0,config_.ahb_fence_range},
+            {A830GmuWindowGmu,A8XX_GMUCX_CM3_CFG,A830_GMU_CM3_CFG_VALUE},
+            {A830GmuWindowGpu,A8XX_GBIF_QSB_SIDE(0),A830_GBIF_QSB_SIDE_VALUE},
+            {A830GmuWindowGpu,A8XX_GBIF_QSB_SIDE(1),A830_GBIF_QSB_SIDE_VALUE},
+            {A830GmuWindowGpu,A8XX_GBIF_QSB_SIDE(2),A830_GBIF_QSB_SIDE_VALUE},
+            {A830GmuWindowGpu,A8XX_GBIF_QSB_SIDE(3),A830_GBIF_QSB_SIDE_VALUE},
+            {A830GmuWindowGpu,A8XX_GBIF_CX_CONFIG,A830_GBIF_CX_CONFIG_VALUE},
+            {A830GmuWindowGmu,A8XX_GMUCX_MRC_GBIF_QOS_CTRL,A830_GMU_MRC_GBIF_QOS_VALUE},
+            {A830GmuWindowGpu,A8XX_GBIF_HALT,A830_GBIF_HALT_BOOT_VALUE},
+            {A830GmuWindowGmu,A8XX_GMUCX_GENERAL_9,log_wptr_},
+            {A830GmuWindowGmu,A8XX_GMUCX_GENERAL_10,config_.chip_id},
+            {A830GmuWindowGmu,A8XX_GMUCX_GENERAL_8,A830_GMU_LOG_CFG(log_iova,config_.log_bytes)},
+            {A830GmuWindowGmu,A8XX_GMUCX_SYS_BUS_CONFIG,A830_GMU_CACHE_CONFIG_VALUE},
+            {A830GmuWindowGmu,A8XX_GMUCX_ICACHE_CONFIG,A830_GMU_CACHE_CONFIG_VALUE},
+            {A830GmuWindowGmu,A8XX_GMUCX_DCACHE_CONFIG,A830_GMU_CACHE_CONFIG_VALUE},
+        };
         for(const auto &entry:config) {
-            uint32_t value=0;
             const uint32_t offset=entry.window==A830GmuWindowGpu?gpuReg(entry.dword):gmuReg(entry.dword);
-            if(!rd(entry.window,offset,&value) || value!=entry.value) {
-                if(!report_.b6_mismatches++)report_.b6_first=entry.dword;
-                warn(A830GmuWarnB6Readback);
-            }
+            if(!wr(entry.window,offset,entry.value))return access(A830GmuStepB6,entry.window,offset,entry.value);
         }
+        barrier();
+        report_.b6_mismatches=0;report_.b6_first=0;
+        if(config_.diag)
+            for(const auto &entry:config) {
+                uint32_t value=0;
+                const uint32_t offset=entry.window==A830GmuWindowGpu?gpuReg(entry.dword):gmuReg(entry.dword);
+                if(!rd(entry.window,offset,&value) || value!=entry.value) {
+                    if(!report_.b6_mismatches++)report_.b6_first=entry.dword;
+                    warn(A830GmuWarnB6Readback);
+                }
+            }
+        return kIOReturnSuccess;
+    }();
+    if(configured)return configured;
 
     /* B7: release CM3 and wait for the firmware, sleeping 100 us per round, at most 100 ms. Fatal: 0xE00 in the result (NMI
      * or reset in progress), GMU2HOST bit15, AO bit0. */

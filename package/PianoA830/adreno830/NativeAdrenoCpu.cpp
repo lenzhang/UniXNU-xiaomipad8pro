@@ -126,7 +126,7 @@ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,Native
              * maintained like a window page: the question is the kernel's (isphysmem, PianoRam.h), never a window constant. */
             const uint64_t page=physical+offset;
             if(!pianoram::linearMapped(page)) {
-                if(!pianoram::pageManaged(page))continue;
+                if(!pianoram::pageManaged(page)) continue;
                 pianoram::noteRefused(true);
                 __asm__ volatile("dsb sy":::"memory");
                 enable_preemption();
@@ -156,28 +156,30 @@ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,Native
 namespace {
 constexpr size_t kPageBytes=4096;
 constexpr size_t kBatchPages=NativeAdrenoMaintainRunBytes/kPageBytes;
-struct CacheRange {
-    uintptr_t address;
-    size_t bytes;
-};
-IOReturn maintainPhysicalBatch(const CacheRange *ranges,size_t count,NativeAdrenoCacheOperation op)
-{
-    CpuRuns cpu{op};
-    cpu.pin();
-    const size_t line=cpu.lineBytes();
-    if(line>kPageBytes) {cpu.unpin();return kIOReturnUnsupported;}
-    cpu.barrier();
-    for(size_t i=0;i<count;++i) {
-        const uintptr_t end=ranges[i].address+ranges[i].bytes;
-        for(uintptr_t at=ranges[i].address;at<end;at+=line)cpu.maintain(at);
+// Stream a bounded batch directly through the permanent physical aperture.
+// Every error exit must order earlier maintenance and restore preemption.
+struct PhysicalBatch {
+    CpuRuns cpu;
+    size_t line=0, pages=0;
+    bool maintained=false;
+    IOReturn begin() {
+        cpu.pin();
+        const size_t n=cpu.lineBytes();
+        if(n>kPageBytes) {cpu.unpin();return kIOReturnUnsupported;}
+        line=n;
+        cpu.barrier();
+        return kIOReturnSuccess;
     }
-    cpu.barrier();
-    cpu.unpin();
-    return kIOReturnSuccess;
+    void finish() {
+        if(!line)return;
+        cpu.barrier();
+        cpu.unpin();
+        line=pages=0;
+        maintained=true;
+    }
+    ~PhysicalBatch() {finish();}
+};
 }
-}
-/* The SM8750 physical aperture is permanent. Collect its aliases across BO
- * spans, then pin the issuing CPU for each bounded batch of cache operations. */
 IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans,size_t count,size_t offset,size_t bytes,
     NativeAdrenoCacheOperation op)
 {
@@ -185,42 +187,42 @@ IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans
         op<NativeAdrenoClean || op>NativeAdrenoInvalidate)return kIOReturnBadArgument;
     const uint64_t began=mach_absolute_time();
     const size_t end=offset+bytes;
-    CacheRange ranges[kBatchPages];
-    size_t used=0,pages=0;
-    bool maintained=false;
+    PhysicalBatch batch{{op}};
     for(size_t i=0;i<count && offset<end;++i) {
         const auto &span=spans[i];
         if(!span.physical || !span.bytes || ((span.offset|span.physical|span.bytes)&(kPageBytes-1)) ||
             span.physical>UINT64_MAX-span.bytes || span.offset>offset)return kIOReturnBadArgument;
+        if(span.offset<=offset && offset-span.offset>=span.bytes)batch.finish();
         for(uint64_t within=offset-span.offset;within<span.bytes && offset<end;within+=kPageBytes,offset+=kPageBytes) {
             const uint64_t page=span.physical+within;
             if(!pianoram::linearMapped(page)) {
-                if(!pianoram::pageManaged(page))continue;   /* Device memory: the mapping is uncached. */
+                if(!pianoram::pageManaged(page)) {
+                    // Device pages are uncached. Bound their walk too while pinned.
+                    if(batch.line && ++batch.pages==kBatchPages)batch.finish();
+                    continue;
+                }
                 pianoram::noteRefused(true);
-                if(used)(void)maintainPhysicalBatch(ranges,used,op);
                 return kIOReturnUnsupported;
             }
             const uintptr_t alias=phystokv(page);
             if(!alias || (alias&(kPageBytes-1)) || alias>UINTPTR_MAX-kPageBytes) {
-                if(used)(void)maintainPhysicalBatch(ranges,used,op);
                 return kIOReturnUnsupported;
             }
-            if(used && ranges[used-1].address+ranges[used-1].bytes==alias)ranges[used-1].bytes+=kPageBytes;
-            else ranges[used++]={alias,kPageBytes};
-            if(++pages==kBatchPages) {
-                const IOReturn status=maintainPhysicalBatch(ranges,used,op);
+            if(!batch.line) {
+                const IOReturn status=batch.begin();
                 if(status)return status;
-                maintained=true;
-                used=pages=0;
             }
+            for(uintptr_t at=alias;at<alias+kPageBytes;at+=batch.line)batch.cpu.maintain(at);
+            if(++batch.pages==kBatchPages)batch.finish();
         }
     }
     if(offset!=end)return kIOReturnBadArgument;
-    if(used || !maintained) {
-        /* An all-device range still gets the barrier pair of the physical path. */
-        const IOReturn status=maintainPhysicalBatch(ranges,used,op);
+    if(!batch.line && !batch.maintained) {
+        // An all-device range still gets the barrier pair.
+        const IOReturn status=batch.begin();
         if(status)return status;
     }
+    batch.finish();
     noteMaintenance(began,bytes);
     return kIOReturnSuccess;
 }

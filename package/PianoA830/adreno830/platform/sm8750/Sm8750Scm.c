@@ -85,7 +85,7 @@ static void note_wake(Sm8750Scm *scm, uint32_t context, uint32_t flags)
 
 /* GET_WQ_CTX (fast) until nothing more is pending, bumping the woken contexts. A failing or empty
  * GET_WQ_CTX only counts as an error. Returns nonzero if an SMC could not be issued. */
-static int drain_wq(Sm8750Scm *scm, Sm8750SmcResult *r)
+static __attribute__((noinline)) int drain_wq(Sm8750Scm *scm, Sm8750SmcResult *r)
 {
     static const uint64_t get_wq_ctx[8] = {SM8750_SCM_WAITQ_GET_WQ_CTX};
     for (unsigned round = 0; round < Sm8750ScmIrqMaxContexts; round++) {
@@ -145,7 +145,7 @@ static Sm8750ScmStatus wait_wq(Sm8750Scm *scm, uint32_t context, const uint32_t 
 
 /* One locked attempt (Linux __scm_smc_do_quirk_handle_waitq): the request, its INTERRUPTED
  * continuations, and WAITQ_SLEEP -> wait -> WAITQ_RESUME(call context) until a final status. */
-static Sm8750ScmStatus attempt(Sm8750Scm *scm, const uint64_t request[8], Sm8750SmcResult *r, uint64_t deadline)
+static __attribute__((noinline)) Sm8750ScmStatus attempt(Sm8750Scm *scm, const uint64_t request[8], Sm8750SmcResult *r, uint64_t deadline)
 {
     uint64_t current[8], regs[8];
     uint32_t seen[Sm8750ScmWaitqContexts];

@@ -10,6 +10,7 @@
 #define A830_QUALIFICATION_TOP_H
 #include <stdint.h>
 #include "Adreno830Board.h"
+#include "../../include/PianoTemporary.h"
 
 /* gpu/fullopp1: bin 2's MHz by GMU level (Sm8750GpuLevels.h, Android's live DT pwrlevels-2; S0 checks the table against them). */
 inline constexpr uint16_t Adreno830FulloppMhz[15]={0,160,222,342,389,443,525,607,660,734,832,900,967,1050,1100};
@@ -33,7 +34,9 @@ static inline uint8_t adreno830_qualification_top(const Adreno830Board *b)
  * bring-up thread makes later; only the knobs, flags and qualification words are filled, nothing else of the board is read). */
 static inline uint8_t adreno830_qualification_top_from(bool (*get)(void *cookie,const char *name,uint32_t *value),void *cookie)
 {
-    Adreno830Board knobs={};
+    PianoTemporary<Adreno830Board> knobsStorage;
+    if(!knobsStorage)return 0;
+    auto &knobs=knobsStorage.get();
     Adreno830ParseKnobs(&knobs,get,cookie);
     return adreno830_qualification_top(&knobs);
 }

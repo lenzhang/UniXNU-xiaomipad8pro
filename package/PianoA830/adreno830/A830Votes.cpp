@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include "../../include/PianoTemporary.h"
 #include "A830Votes.h"
 #include "A830Profile.h"
 #include "Adreno830Status.h"
@@ -320,7 +321,9 @@ IOReturn A830Votes::selectLevels(const Adreno830Board &board,const A830VoteInput
     Sm8750GpuBin bins[Adreno830BinCount];
     const unsigned count=boardBins(board,bins);
     if(!count)return refuse(out,A830VotesStepBins,0xff,0,kIOReturnBadArgument);
-    Sm8750GpuLevelTable table;
+    PianoTemporary<Sm8750GpuLevelTable> tableStorage;
+    if(!tableStorage)return kIOReturnNoMemory;
+    auto &table=tableStorage.get();
     Sm8750SocInfoStatus status=Sm8750GpuLevelsCommon(bins,count,&table);
     if(status!=Sm8750SocInfoOk)return refuse(out,A830VotesStepLevels,status,count,kIOReturnBadArgument);
     /* The common prefix must be what the board was generated with (11 on PKX110): a disagreement means the generator and
@@ -399,7 +402,9 @@ IOReturn A830Votes::build(const Sm8750CmdDb &db,const Adreno830Board &board,cons
     memset(selected,0,sizeof *selected);
     IOReturn result=selectLevels(board,inputs,selected);
     if(result!=kIOReturnSuccess)return result;
-    Sm8750GpuLevelTable table={};
+    PianoTemporary<Sm8750GpuLevelTable> tableStorage;
+    if(!tableStorage)return kIOReturnNoMemory;
+    auto &table=tableStorage.get();
     table.count=selected->levels;table.initial=uint8_t(selected->initial-1);table.bin=selected->bin;table.fused=selected->fused;
     for(unsigned i=0;i<selected->levels;++i) {
         const Adreno830Level &from=selected->level[i];

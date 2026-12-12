@@ -770,7 +770,7 @@ static int valid_icc(const Sm8750RpmhRequest *request, uint32_t mask_votes, int 
     return 1;
 }
 
-static int update_overlay(Ctx *ctx, const Sm8750RpmhRequest *request, uint32_t mask_votes, int cpu)
+static __attribute__((noinline)) int update_overlay(Ctx *ctx, const Sm8750RpmhRequest *request, uint32_t mask_votes, int cpu)
 {
     enum { CpuIccPolls = 8 };    /* CPU's worker retries later without holding DRV-2 */
     const unsigned max_polls = cpu ? CpuIccPolls : Sm8750RpmhPolls;
@@ -786,7 +786,8 @@ static int update_overlay(Ctx *ctx, const Sm8750RpmhRequest *request, uint32_t m
 
     const IccOverlay *old = cpu ? &Icc.cpu : &Icc.adsp;
     const IccOverlay *other = cpu ? &Icc.adsp : &Icc.cpu;
-    IccState next = Icc;
+    static IccState next; /* protected by the DRV-2 owner */
+    next = Icc;
     IccOverlay *overlay = cpu ? &next.cpu : &next.adsp;
     if (request && old->vote.count) {
         if (!cpu)
@@ -915,7 +916,8 @@ static int run_active(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsig
         else
             rc = transact(&ctx, cmds, n, wait_mask, response, Sm8750RpmhPolls);
     } else if (!rc) {
-        IccState next = Icc;
+        static IccState next; /* protected by the DRV-2 owner */
+        next = Icc;
         Sm8750RpmhCmd merged[Sm8750RpmhMaxCommands];
         for (unsigned i = 0; i < n; i++) {
             merged[i] = cmds[i];

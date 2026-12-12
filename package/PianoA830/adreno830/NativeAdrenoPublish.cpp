@@ -853,6 +853,12 @@ class AGXDeviceUserClient : public IOUserClient {
         __atomic_store_n(&last_activity_us_,nowUs(),__ATOMIC_RELAXED);
 #endif
     }
+#ifdef ADRENO830_MACOS
+    // A single caller can use the connection's report without an allocation.
+    // Concurrent callers need independent snapshots until after logging.
+    NativeAdrenoFailureSnapshot report_{};
+    unsigned reportBusy_=0;
+#endif
     void noteHandoffTask();
     void handoffClosed();
     /* One user-view descriptor per BO token, reused by every clientMemoryForType call. IOConnectUnmapMemory64 asks clientMemoryForType for
@@ -953,7 +959,7 @@ IOReturn reclaimGpu(uint32_t level,bool shortage,bool may_wake,uint8_t steps=nat
     if(__atomic_exchange_n(&reclaimRunning,1u,__ATOMIC_ACQUIRE))return kIOReturnBusy;
     struct ClearRunning {~ClearRunning() {__atomic_store_n(&reclaimRunning,0u,__ATOMIC_RELEASE);}} clear;
     if(!IOLockTryLock(g.lock))return kIOReturnBusy;
-    nativereclaim::Client clients[NativeAdrenoMaxClients];
+    static nativereclaim::Client clients[NativeAdrenoMaxClients]; // reclaimRunning
     unsigned count=0;
     for(unsigned slot=0;slot<NativeAdrenoMaxClients;++slot) {
         if(auto *client=g.slots[slot].connection) {
@@ -1027,20 +1033,18 @@ bool anyOrphan()
  * and kept the dead connection's BOs and imports for good), at the end of a recovery, and once a second by native_adreno_client_tick. */
 unsigned reapOrphans()
 {
-    CoreBox **orphans[NativeAdrenoMaxClients+1];
-    unsigned count=0;
-    for(unsigned s=0;s<NativeAdrenoMaxClients;++s)if(g.slots[s].orphan)orphans[count++]=&g.slots[s].orphan;
-    if(g.kernel_orphan)orphans[count++]=&g.kernel_orphan;
     unsigned reaped=0;
     bool wakeRenderOpener=false;
-    for(unsigned i=0;i<count;++i) {
-        CoreBox *box=*orphans[i];
+    for(unsigned i=0;i<=NativeAdrenoMaxClients;++i) {
+        CoreBox *&orphan=i==NativeAdrenoMaxClients?g.kernel_orphan:g.slots[i].orphan;
+        CoreBox *box=orphan;
+        if(!box)continue;
         if(box->core.releaseAll(&g.clock,0)!=kIOReturnSuccess)continue;
 #ifdef ADRENO830_MACOS
         if(box->slot<NativeAdrenoMaxClients)g.slots[box->slot].last_closed=box->residency();
 #endif
-        if(orphans[i]==&g.slots[0].orphan && box->status.suspends())wakeRenderOpener=true;
-        *orphans[i]=nullptr;
+        if(i==0 && box->status.suspends())wakeRenderOpener=true;
+        orphan=nullptr;
         delete box;
         ++g.closed;
         ++reaped;
@@ -1293,7 +1297,7 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,unsigned limit,const char *&why)
      * free small slot, else a free large one; any other process a small slot while enough are left for the listed ones
      * (NativeAdrenoClientSlotFor). The kernel's own client (a board self-test) has no window and the default queue range. */
     unsigned slot=NativeAdrenoMaxClients;
-    bool taken[NativeAdrenoMaxClients]={};
+    static bool taken[NativeAdrenoMaxClients]; // g.lock, fully overwritten before use
     for(int attempt=0;attempt<2 && slot==NativeAdrenoMaxClients;++attempt) {
         if(kernel)slot=g.kernel_client || g.kernel_orphan?NativeAdrenoMaxClients:0;
         else {
@@ -1711,29 +1715,36 @@ IOReturn AGXDeviceUserClient::locked(uint32_t method,const void *input,size_t in
         NativeAdrenoCaptureFailure(snapshot,box_->core,__atomic_add_fetch(&native_adreno_failure_sequence,1ull,__ATOMIC_RELAXED));
         rememberFailure(*snapshot,slot_,proc_selfpid(),method,status);
     }
-    char failure[NativeAdrenoMapLineBytes]={},totals[NativeAdrenoMapLineBytes]={};
+    unsigned long long call=0;
+    const char *stage=nullptr;
+    uint64_t bytes=0;
+    NativeAdrenoBackingTotals t{};
     if(method==NativeAdrenoMethodBoAlloc && status) {
         /* Per-call by-value snapshot BEFORE unlocking: a concurrent success cannot erase this refusal. */
         static uint64_t refusalSequence;
-        const unsigned long long call=__atomic_add_fetch(&refusalSequence,1ull,__ATOMIC_RELAXED);
+        call=__atomic_add_fetch(&refusalSequence,1ull,__ATOMIC_RELAXED);
         const NativeAdrenoAllocRefusal r=lock_ && live_?box_->core.lastAllocRefusal():NativeAdrenoAllocRefusal{};
-        const char *stage=r.failure.status?r.failure.stage:
+        stage=r.failure.status?r.failure.stage:
             !lock_?"connection-lock":!live_?"not-open":r.why==NativeAdrenoAllocWhyObjects?"object-slots":
             r.why==NativeAdrenoAllocWhyLimit?"object-limit":"request-dispatch";
-        const uint64_t bytes=input && input_size==sizeof(NativeAdrenoAbiBoAlloc)?
+        bytes=input && input_size==sizeof(NativeAdrenoAbiBoAlloc)?
             static_cast<const NativeAdrenoAbiBoAlloc *>(input)->bytes:0;
-        const NativeAdrenoBackingTotals t=NativeAdrenoMemory::backingTotals();
-        snprintf(failure,sizeof failure,"BoAlloc refused: n=%llu slot=%u stage=%s bytes=%llu status=%#x inner=%s",call,slot_,stage,
-            (unsigned long long)bytes,unsigned(status),(!strcmp(stage,"mapped-descriptor-create") || !strcmp(stage,"vm-descriptor-create"))?"not-exported":
-            !strcmp(stage,"prepare")?"prepare-result":"driver-check");
-        snprintf(totals,sizeof totals,"BoAlloc totals: n=%llu slot=%u mapped=%llu unmapped=%llu",call,slot_,
-            (unsigned long long)t.mapped,(unsigned long long)t.unmapped);
+        t=NativeAdrenoMemory::backingTotals();
     }
 #endif
     if(lock_)IOLockUnlock(lock_);
     if(wake)wake->release();
 #ifdef ADRENO830_MACOS
-    if(failure[0]) {boot_progress_gpu_event(failure);boot_progress_gpu_event(totals);}
+    if(stage) [&]() __attribute__((noinline)) {
+        char failure[NativeAdrenoMapLineBytes];
+        snprintf(failure,sizeof failure,"BoAlloc refused: n=%llu slot=%u stage=%s bytes=%llu status=%#x inner=%s",call,slot_,stage,
+            (unsigned long long)bytes,unsigned(status),(!strcmp(stage,"mapped-descriptor-create") || !strcmp(stage,"vm-descriptor-create"))?"not-exported":
+            !strcmp(stage,"prepare")?"prepare-result":"driver-check");
+        boot_progress_gpu_event(failure);
+        snprintf(failure,sizeof failure,"BoAlloc totals: n=%llu slot=%u mapped=%llu unmapped=%llu",call,slot_,
+            (unsigned long long)t.mapped,(unsigned long long)t.unmapped);
+        boot_progress_gpu_event(failure);
+    }();
 #endif
     return status;
 }
@@ -2026,20 +2037,25 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
     if(method==NativeAdrenoMethodBoImport)return importBo(input,input_size,output,output_size);
     return runCore(this,method,input,input_size,output,output_size);
 #else
-    NativeAdrenoFailureSnapshot snapshot{};
+    const bool track=method==NativeAdrenoMethodBoImport || method==NativeAdrenoMethodBoMap || method==NativeAdrenoMethodBoAlloc;
+    const bool own=track && !__atomic_exchange_n(&reportBusy_,1u,__ATOMIC_ACQUIRE);
+    auto *snapshot=own?&report_:track?new NativeAdrenoFailureSnapshot{}:nullptr;
+    if(snapshot)snapshot->captured=false;
     NativeAdrenoSubmitRefusal refused{};   /* 2026-11-21: a refused Submit's check (lastSubmitRefusal), call-owned */
-    const IOReturn status=method==NativeAdrenoMethodBoImport?importBo(input,input_size,output,output_size,&snapshot):
-        runCore(this,method,input,input_size,output,output_size,&snapshot,&refused);
+    const IOReturn status=method==NativeAdrenoMethodBoImport?importBo(input,input_size,output,output_size,snapshot):
+        runCore(this,method,input,input_size,output,output_size,snapshot,&refused);
     /* UniXNU-piano: a failed call (but the answers Turnip expects, NativeAdrenoCallRoutine) on the console: the process, its slot, the ABI
      * method and the IOReturn, the first time per process, method and status and then every decade. */
     if(!NativeAdrenoCallRoutine(method,status))
         if(const uint32_t count=noteEvent(name_,EventCall|method<<8,uint32_t(status),proc_selfpid())) {
-            char what[24],tail[48],line[160];
-            if(const char *known=NativeAdrenoMethodName(method))snprintf(what,sizeof what,"%s",known);
-            else snprintf(what,sizeof what,"method %#x",method);
-            eventTail(tail,sizeof tail,status,count);
-            snprintf(line,sizeof line,"call failed: %s[%d] slot %u %s -> %#x%s",name_,proc_selfpid(),slot_,what,unsigned(status),tail);
-            boot_progress_gpu_event(line);
+            [&]() __attribute__((noinline)) {
+                char what[24],tail[48],line[160];
+                if(const char *known=NativeAdrenoMethodName(method))snprintf(what,sizeof what,"%s",known);
+                else snprintf(what,sizeof what,"method %#x",method);
+                eventTail(tail,sizeof tail,status,count);
+                snprintf(line,sizeof line,"call failed: %s[%d] slot %u %s -> %#x%s",name_,proc_selfpid(),slot_,what,unsigned(status),tail);
+                boot_progress_gpu_event(line);
+            }();
             /* 2026-11-21 (20261121-ws-crash): which check refused a Submit, under the same key and decade rule as its line above. */
             if(NativeAdrenoUserClient::isSubmit(method) && refused.why) {
                 char detail[NativeAdrenoMapLineBytes];
@@ -2047,16 +2063,18 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
                 boot_progress_gpu_event(detail);
             }
             /* Every field is call-owned; never read core.last*Refusal() after releasing its lock. */
-            if(snapshot.captured) {
+            if(snapshot && snapshot->captured) {
                 for(unsigned row=0;row<NativeAdrenoFailureLines;++row) {
                     if(method!=NativeAdrenoMethodBoMap && (row==6 || row==7))continue;
                     char detail[NativeAdrenoMapLineBytes];
-                    NativeAdrenoFailureLine(detail,sizeof detail,row,snapshot,slot_,proc_selfpid(),method,status);
+                    NativeAdrenoFailureLine(detail,sizeof detail,row,*snapshot,slot_,proc_selfpid(),method,status);
                     boot_progress_gpu_event(detail);
                 }
                 __atomic_store_n(&native_adreno_va_due,1u,__ATOMIC_RELEASE);
             }
         }
+    if(own)__atomic_store_n(&reportBusy_,0u,__ATOMIC_RELEASE);
+    else delete snapshot;
     return status;
 #endif
 }
@@ -2127,7 +2145,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
 }
 /* Progress markers: open types 0x4147xxxx (xxxx nonzero) are not connections. The plugin sends one before and after each step so that a
  * sandbox that admits neither selectors nor mapping, or a crash, still leaves a trace of how far it got. Always kIOReturnUnsupported. */
-static IOReturn noteMarker(uint32_t value)
+static __attribute__((noinline)) IOReturn noteMarker(uint32_t value)
 {
     const uint32_t slot=native_adreno_metal_diag.marks_total&15;
     /* Text stream into the rows table, two characters per marker: 0xC000|row starts a row. Not counted as markers. */
@@ -2272,10 +2290,12 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
     /* UniXNU-piano: a refused GPU open on the console, with why: the process then has no Metal device (Core Image no Metal context). */
     if(refusal && !kernel)
         if(const uint32_t count=noteEvent(opener,EventOpen,uint32_t(refusal))) {
-            char tail[48],line[160];
-            eventTail(tail,sizeof tail,refusal,count);
-            snprintf(line,sizeof line,"open refused: %s[%d] -> %#x%s: %s",opener,proc_selfpid(),unsigned(refusal),tail,why);
-            boot_progress_gpu_event(line);
+            [&]() __attribute__((noinline)) {
+                char tail[48],line[160];
+                eventTail(tail,sizeof tail,refusal,count);
+                snprintf(line,sizeof line,"open refused: %s[%d] -> %#x%s: %s",opener,proc_selfpid(),unsigned(refusal),tail,why);
+                boot_progress_gpu_event(line);
+            }();
         }
 #endif
     /* The row is looked up again under each hold of g.lock: while it was free, another open may have been given this name's row (an
@@ -2547,7 +2567,7 @@ static void recordRecovery(bool recovered,uint8_t cause,const A830HangSnapshot *
             break;
         }
     }
-    char line[sizeof g.lastRecovery];
+    static char line[sizeof g.lastRecovery]; // recovery_end has one owner
     IOLockLock(g.lock);
     snprintf(line,sizeof line,"GPU recovery event %u %s cause=%u reason=%u pid=%d name=%s far=%s us=%llu replayed=%u orphans_reaped=%u",
         ++g.eventSequence,recovered?"open":"lost",unsigned(cause),unsigned(A830Recovery::reasonOf(cause)),g.culpritPid,g.culpritName[0]?g.culpritName:"unknown",
@@ -2681,7 +2701,7 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
         const uint32_t charged=__atomic_load_n(&native_adreno_ownership[1],__ATOMIC_RELAXED)?1u:0u;
         const uint32_t refused=__atomic_load_n(&native_adreno_ownership[2],__ATOMIC_RELAXED)?2u:0u;
         if((charged|refused)&~ownershipSeen) {
-            char line[NativeAdrenoMapLineBytes];
+            static char line[NativeAdrenoMapLineBytes];
             if(charged && !(ownershipSeen&1u)) {
                 snprintf(line,sizeof line,"bo ownership (memory policy A1): client BO entries charged to their tasks, %lluM live",
                     (unsigned long long)(__atomic_load_n(&native_adreno_ownership[0],__ATOMIC_RELAXED)>>20));
@@ -2751,11 +2771,11 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
         ++ticks;
         if(signature!=printedSignature && (!printedAt || ticks-printedAt>=10)) {
             printedAt=ticks;printedSignature=signature;
-            char line[150];   /* the board's ring keeps 159 characters with its "gpu " */
+            static char line[150];   /* the board's ring keeps 159 characters with its "gpu " */
             int at=snprintf(line,sizeof line,"clients %u (peak %u, refused for want of a slot %u):",listed,native_adreno_slot_pressure[0],
                 native_adreno_slot_pressure[1]);
             for(unsigned i=0;i<listed && at>0;++i) {
-                char entry[40];
+                static char entry[40];
                 const int length=snprintf(entry,sizeof entry," %u:%s %uM",entries[i].slot,entries[i].name,entries[i].mib);
                 if(length<=0)break;
                 if(size_t(at)+size_t(length)>=sizeof line-1) {
@@ -2775,7 +2795,7 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
             vaAt=ticks;
             uint32_t pool_mib=0,used_mib=0;
             NativeAdrenoMemory::usage(&pool_mib,&used_mib,nullptr);
-            char totals[NativeAdrenoMapLineBytes];
+            static char totals[NativeAdrenoMapLineBytes];
             NativeAdrenoVaTotalsLine(totals,sizeof totals,g.vm->objectCount(),NativeAdrenoVmMaxObjects,g.vm->spanCount(),
                 g.vm->spanCapacity(),g.vm->mappedBytes()>>20,used_mib,pool_mib,mib(fallback));
             boot_progress_gpu_event(totals);
@@ -2790,10 +2810,10 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
             boot_progress_gpu_event(totals);
             /* GPU-PAGED P0b (NativeAdrenoPoolBypass.h): BoAllocs by path, wiring, map times, TLB invalidations, while they move */
             if(NativeAdrenoBackingSummary(totals,sizeof totals)>0)boot_progress_gpu_event(totals);
-            char vaLine[NativeAdrenoMapLineBytes];
+            static char vaLine[NativeAdrenoMapLineBytes];
             int at=snprintf(vaLine,sizeof vaLine,"va/map:");
             for(unsigned i=0;i<listed && at>0;++i) {
-                char entry[64];
+                static char entry[64];
                 const int length=NativeAdrenoVaClientEntry(entry,sizeof entry,entries[i].slot,entries[i].name,entries[i].map);
                 if(length<=0)break;
                 if(size_t(at)+size_t(length)>=sizeof vaLine-1) {
@@ -2806,7 +2826,7 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
             /* 2026-11-12 (desk-dev): what a client of 128 MiB or more holds, by size (NativeAdrenoVaSizesLine). */
             for(unsigned i=0;i<listed;++i) {
                 if(entries[i].mib<128)continue;
-                char sizes[NativeAdrenoMapLineBytes];
+                static char sizes[NativeAdrenoMapLineBytes];
                 if(NativeAdrenoVaSizesLine(sizes,sizeof sizes,entries[i].slot,entries[i].name,entries[i].sizes)>0)
                     boot_progress_gpu_event(sizes);
             }
@@ -2824,13 +2844,13 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
             bool failed=false;
             const uint32_t every=__atomic_load_n(&native_adreno_gpu_pt_audit_s,__ATOMIC_RELAXED);
             if(every && ticks-auditAt>=every) {auditAt=ticks;failed=g.vm->auditTables()!=kIOReturnSuccess;}
-            NativeAdrenoVmPagedStats ps;
+            static NativeAdrenoVmPagedStats ps;
             g.vm->pagedStats(&ps);
             const uint64_t pagedSignature=NativeAdrenoPagedSignature(ps);
             if(due || failed || (pagedSignature!=ptSignature && (!ptAt || ticks-ptAt>=30))) {
                 ptAt=ticks;ptSignature=pagedSignature;
                 for(unsigned row=1;row<=3;++row) {
-                    char line[NativeAdrenoMapLineBytes];
+                    static char line[NativeAdrenoMapLineBytes];
                     if(row==3 && !failed && !ps.audits)break;
                     if(NativeAdrenoPagedLine(row,ps,line,sizeof line)>0)boot_progress_gpu_event(line);
                 }
@@ -2922,7 +2942,7 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
         service->setProperty("NativeAdrenoClientObjectMiB",(unsigned long long)(object>>20),32);
         service->setProperty("NativeAdrenoClientInputBits",(unsigned long long)input_bits,32);
         /* one console line ("PianoA830: gpu windows: ...") whatever the trace: the table the boot runs with */
-        char line[200];
+        static char line[200]; // single publisher
         snprintf(line,sizeof line,"windows: %u slots up to %llu MiB (input %u bits), ordinary window %llu MiB, per-object limit %llu MiB, "
             "WindowServer %llu MiB",NativeAdrenoClientWindowCount(windows),(unsigned long long)(NativeAdrenoClientWindowsEnd(windows)>>20),
             unsigned(input_bits),(unsigned long long)(window>>20),(unsigned long long)(object>>20),(unsigned long long)(windows[0].bytes>>20));
@@ -3166,7 +3186,7 @@ extern "C" IOReturn native_adreno_display_fence_watch(uint32_t seq,uint64_t time
 extern "C" void native_adreno_note_hang_snapshot(const A830HangSnapshot *s)
 {
     if(!s)return;
-    char line[150];
+    static char line[150]; // serialized recovery worker
     snprintf(line,sizeof line,"hang snapshot 1/3: %s (detail %#llx), fence %u of %u submitted, RBBM %08x/%08x INT0 %08x, CX %s GX %s",
         A830FaultCauseName(s->cause),(unsigned long long)s->detail,s->fence,s->lastSubmitted,
         s->rbbmStatus,s->rbbmStatus1,s->int0Status,s->cxOn?"on":"off",s->gxOn?"on":"off");
@@ -3214,37 +3234,42 @@ extern "C" void native_adreno_note_fault_detail(const NativeAdrenoFaultDetail *d
     const uint64_t far=d->far,low=far>>32?far-(UINT64_C(1)<<32):0;   /* FAR - 4 GiB (0: FAR is below 4 GiB) */
     NativeAdrenoRangeMask ranges=0;
     const bool known=g.submit->rangesInFlight(d->completed,d->issued,&ranges)==kIOReturnSuccess;
-    NativeAdrenoVmPlace over[2]{},below[2]{};
+    // One fault bottom half owns these buffers through the last log write.
+    static NativeAdrenoVmPlace over[2],below[2];
+    for(unsigned i=0;i<2;++i) {over[i]={};below[i]={};}
     const uint64_t at[2]={far,low};
     for(unsigned i=0;i<2;++i)if(at[i])(void)g.vm->locate(at[i],&over[i],&below[i]);
     const uint64_t next=g.vm->nextHandle();
     /* [pipe][IB1, IB2]: the read position and the dword index of FAR's page (far) and FAR - 4 GiB's (low); -1 none, -2 not read. */
     struct Scan {uint64_t pos;int far,low;};
     Scan scan[2][2]{};
-    for(unsigned pipe=0;d->ibs && pipe<2;++pipe)
-        for(unsigned ib=0;ib<2;++ib) {
-            Scan &s=scan[pipe][ib];
-            s.far=s.low=-2;
-            const uint64_t base=ib?d->ib2[pipe]:d->ib1[pipe];
-            const uint32_t left=ib?d->ib2_rem[pipe]:d->ib1_rem[pipe];
-            if(!base)continue;
-            s.pos=base;
-            uint64_t start=0;uint32_t size=0;
-            if(!ib && g.ring->ibHolding(d->rptr,base,&start,&size)==kIOReturnSuccess && start==base && left<=size)
-                s.pos=base+4ull*(size-left);
-            uint32_t words[32];
-            if(g.vm->peekWords(s.pos&~UINT64_C(3),words,32)!=kIOReturnSuccess)continue;
-            s.far=s.low=-1;
-            for(int k=0;k+1<32;++k) {
-                const uint64_t q=(uint64_t(words[k+1])<<32|words[k])&~UINT64_C(0xfff);
-                if(s.far<0 && q==(far&~UINT64_C(0xfff)))s.far=k;
-                if(s.low<0 && low && q==(low&~UINT64_C(0xfff)))s.low=k;
+    [&]() __attribute__((noinline)) {
+        for(unsigned pipe=0;d->ibs && pipe<2;++pipe)
+            for(unsigned ib=0;ib<2;++ib) {
+                Scan &s=scan[pipe][ib];
+                s.far=s.low=-2;
+                const uint64_t base=ib?d->ib2[pipe]:d->ib1[pipe];
+                const uint32_t left=ib?d->ib2_rem[pipe]:d->ib1_rem[pipe];
+                if(!base)continue;
+                s.pos=base;
+                uint64_t start=0;uint32_t size=0;
+                if(!ib && g.ring->ibHolding(d->rptr,base,&start,&size)==kIOReturnSuccess && start==base && left<=size)
+                    s.pos=base+4ull*(size-left);
+                uint32_t words[32];
+                if(g.vm->peekWords(s.pos&~UINT64_C(3),words,32)!=kIOReturnSuccess)continue;
+                s.far=s.low=-1;
+                for(int k=0;k+1<32;++k) {
+                    const uint64_t q=(uint64_t(words[k+1])<<32|words[k])&~UINT64_C(0xfff);
+                    if(s.far<0 && q==(far&~UINT64_C(0xfff)))s.far=k;
+                    if(s.low<0 && low && q==(low&~UINT64_C(0xfff)))s.low=k;
+                }
             }
-        }
+    }();
     const NativeAdrenoClientWindow *windows=g.published?g.windows:nullptr;
     static const char *const kinds[]={"none","own","pool","imp","scan"};
     enum : unsigned {Lines=6};
-    char lines[Lines][NativeAdrenoMapLineBytes]={};
+    static char lines[Lines][NativeAdrenoMapLineBytes];
+    memset(lines,0,sizeof lines);
     const bool locked=IOLockTryLock(g.lock);
     {
         /* "<slot>:<name>" of a window (its holder now), "<slot>:-" for a window nobody holds, "none" outside every window. */
@@ -3253,7 +3278,7 @@ extern "C" void native_adreno_note_fault_detail(const NativeAdrenoFaultDetail *d
             if(slot>=NativeAdrenoMaxClients)snprintf(out,size,"none");
             else snprintf(out,size,"%u:%.12s",slot,box?box->name:!locked?"?":"-");
         };
-        const auto place=[&](char *out,size_t size,const NativeAdrenoVmPlace &p,uint64_t gap) {
+        const auto place=[&](char *out,size_t size,const NativeAdrenoVmPlace &p,uint64_t gap) __attribute__((noinline)) {
             if(!p.handle) {snprintf(out,size,"none");return;}
             const int used=snprintf(out,size,"%#llx+%lluK %s a%llu",u64(p.iova),u64((p.bytes+1023)>>10),kinds[p.kind<5?p.kind:0],
                 u64(next-p.handle));
@@ -3271,20 +3296,22 @@ extern "C" void native_adreno_note_fault_detail(const NativeAdrenoFaultDetail *d
                 used+=snprintf(lines[0]+used,sizeof lines[0]-size_t(used)," %u:%s",s,who);
             }
         if(d->ibs) {
-            const auto slotOf=[&](uint64_t address,char *out,size_t size) {
-                const unsigned slot=NativeAdrenoClientSlotAt(windows,address);
-                if(slot<NativeAdrenoMaxClients)snprintf(out,size,"s%u",slot);else snprintf(out,size,"s-");
-            };
-            char s[4][8];
-            slotOf(d->ib1[0],s[0],sizeof s[0]);slotOf(d->ib2[0],s[1],sizeof s[1]);slotOf(d->ib1[1],s[2],sizeof s[2]);
-            slotOf(d->ib2[1],s[3],sizeof s[3]);
-            snprintf(lines[1],sizeof lines[1],"fault detail %u/%u: BR IB1 %#llx+%u %s IB2 %#llx+%u %s, BV IB1 %#llx+%u %s IB2 %#llx+%u %s, "
-                "RPTR %u",n,of,u64(d->ib1[0]),d->ib1_rem[0],s[0],u64(d->ib2[0]),d->ib2_rem[0],s[1],u64(d->ib1[1]),d->ib1_rem[1],s[2],
-                u64(d->ib2[1]),d->ib2_rem[1],s[3],d->rptr);
+            [&]() __attribute__((noinline)) {
+                const auto slotOf=[&](uint64_t address,char *out,size_t size) {
+                    const unsigned slot=NativeAdrenoClientSlotAt(windows,address);
+                    if(slot<NativeAdrenoMaxClients)snprintf(out,size,"s%u",slot);else snprintf(out,size,"s-");
+                };
+                char s[4][8];
+                slotOf(d->ib1[0],s[0],sizeof s[0]);slotOf(d->ib2[0],s[1],sizeof s[1]);slotOf(d->ib1[1],s[2],sizeof s[2]);
+                slotOf(d->ib2[1],s[3],sizeof s[3]);
+                snprintf(lines[1],sizeof lines[1],"fault detail %u/%u: BR IB1 %#llx+%u %s IB2 %#llx+%u %s, BV IB1 %#llx+%u %s IB2 %#llx+%u %s, "
+                    "RPTR %u",n,of,u64(d->ib1[0]),d->ib1_rem[0],s[0],u64(d->ib2[0]),d->ib2_rem[0],s[1],u64(d->ib1[1]),d->ib1_rem[1],s[2],
+                    u64(d->ib2[1]),d->ib2_rem[1],s[3],d->rptr);
+            }();
         } else snprintf(lines[1],sizeof lines[1],"fault detail %u/%u: IBs not read (GX not up)",n,of);
         for(unsigned i=0;i<2;++i) {
             if(!at[i])continue;
-            char who[24],o[64],b[72];
+            static char who[24],o[64],b[72];
             holder(who,sizeof who,NativeAdrenoClientSlotAt(windows,at[i]));
             place(o,sizeof o,over[i],0);
             place(b,sizeof b,below[i],below[i].handle?at[i]-(below[i].iova+below[i].bytes):0);
@@ -3292,17 +3319,19 @@ extern "C" void native_adreno_note_fault_detail(const NativeAdrenoFaultDetail *d
                 who,o,b);
         }
         if(d->ibs) {
-            const auto hit=[](char *out,size_t size,int k) {
-                if(k==-2)snprintf(out,size,"?");else if(k<0)snprintf(out,size,"-");else snprintf(out,size,"@%d",k);
-            };
-            char h[2][2][2][8];
-            for(unsigned p=0;p<2;++p)for(unsigned ib=0;ib<2;++ib) {
-                hit(h[p][ib][0],sizeof h[p][ib][0],scan[p][ib].far);
-                hit(h[p][ib][1],sizeof h[p][ib][1],low?scan[p][ib].low:-1);
-            }
-            snprintf(lines[4],sizeof lines[4],"fault detail %u/%u: words FAR/FAR-4G: BR IB1 @%#llx %s/%s IB2 @%#llx %s/%s; BV IB1 @%#llx %s/%s "
-                "IB2 @%#llx %s/%s",n,of,u64(scan[0][0].pos),h[0][0][0],h[0][0][1],u64(scan[0][1].pos),h[0][1][0],h[0][1][1],
-                u64(scan[1][0].pos),h[1][0][0],h[1][0][1],u64(scan[1][1].pos),h[1][1][0],h[1][1][1]);
+            [&]() __attribute__((noinline)) {
+                const auto hit=[](char *out,size_t size,int k) {
+                    if(k==-2)snprintf(out,size,"?");else if(k<0)snprintf(out,size,"-");else snprintf(out,size,"@%d",k);
+                };
+                static char h[2][2][2][8];
+                for(unsigned p=0;p<2;++p)for(unsigned ib=0;ib<2;++ib) {
+                    hit(h[p][ib][0],sizeof h[p][ib][0],scan[p][ib].far);
+                    hit(h[p][ib][1],sizeof h[p][ib][1],low?scan[p][ib].low:-1);
+                }
+                snprintf(lines[4],sizeof lines[4],"fault detail %u/%u: words FAR/FAR-4G: BR IB1 @%#llx %s/%s IB2 @%#llx %s/%s; BV IB1 @%#llx %s/%s "
+                    "IB2 @%#llx %s/%s",n,of,u64(scan[0][0].pos),h[0][0][0],h[0][0][1],u64(scan[0][1].pos),h[0][1][0],h[0][1][1],
+                    u64(scan[1][0].pos),h[1][0][0],h[1][0][1],u64(scan[1][1].pos),h[1][1][0],h[1][1][1]);
+            }();
         }
     }
     if(locked)IOLockUnlock(g.lock);

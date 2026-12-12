@@ -215,6 +215,7 @@ public:
 private:
     struct Queue {uint32_t header,ring;};     /* dword index of the queue header and of the ring in the shared region */
     struct Message {uint32_t words[64];uint32_t dwords;};
+    Message exchangeMessage_{}; // serialized with the HFI exchange
     enum Outcome {Continue,Matched,Fatal};
 
     IOReturn transact(uint8_t id,const uint32_t *payload,uint32_t dwords,A830HfiAck *ack,uint16_t step,unsigned message,

@@ -121,6 +121,9 @@ extern "C" A830SelfTestReport a830_selftest_last;   /* the latest S8 run (host t
 
 class A830SelfTest final {
     A830SelfTestEnv env_{};
+    // S8 checks run serially, like their command words.
+    uint64_t copySource_[A830SelfTestV9Lines],copyDest_[A830SelfTestV9Lines];
+    uint32_t fillValues_[A830SelfTestV9Lines];
     uint32_t timeoutUs() const;
     IOReturn fenced(const uint32_t *words,size_t count,uint32_t *seq,A830WaitStats *stats,A830SelfTestFailure *failure,
                     uint16_t step);

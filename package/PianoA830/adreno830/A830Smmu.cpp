@@ -101,7 +101,7 @@ IOReturn A830Smmu::init(const A830SmmuConfig &config)
 IOReturn A830Smmu::survey(A830SmmuSurvey *out)
 {
     if(!initialized_)return kIOReturnNotReady;
-    A830SmmuSurvey s{};
+    auto &s=pendingSurvey_;s={};
     /* Step 1: the identification registers. */
     if(read32(A830_SMMU_GR0_IDR0,&s.idr0) || read32(A830_SMMU_GR0_IDR1,&s.idr1) || read32(A830_SMMU_GR0_IDR2,&s.idr2))
         return fail(A830SmmuStepIds,A830ReasonUnexpectedState,A830_SMMU_GR0_IDR0,0,0,kIOReturnIOError);
@@ -133,7 +133,8 @@ IOReturn A830Smmu::survey(A830SmmuSurvey *out)
     if(s.sacr&A830_SMMU_SACR_CACHE_LOCK)s.warnings|=A830SmmuWarnCacheLock;
     if(s.sgfsr)s.warnings|=A830SmmuWarnGlobalFault;
     /* Step 5: no valid SMR may cover one of our SIDs, no valid route may translate to CB0 or CB2 (both are reset next). */
-    bool used[kMaxSmrs]={};
+    uint64_t used[(kMaxSmrs+63)/64]={};
+    auto isUsed=[&](unsigned n) {return (used[n/64]>>(n%64))&1;};
     if(s.smrs>A830SmmuMaxSmrs)s.warnings|=A830SmmuWarnSmrs;
     const uint16_t sids[3]={config_.sid_gpu,config_.sid_lpac,config_.sid_gmu};
     for(unsigned n=0;n<s.smrs;++n) {
@@ -142,7 +143,7 @@ IOReturn A830Smmu::survey(A830SmmuSurvey *out)
             return fail(A830SmmuStepSlots,A830ReasonUnexpectedState,A830_SMMU_GR0_SMR(n),0,0,kIOReturnIOError);
         if(n<A830SmmuMaxSmrs) {s.smr[n]=smr;s.s2cr[n]=s2cr;}
         if(!(smr&kSmrValid))continue;
-        used[n]=true;
+        used[n/64]|=UINT64_C(1)<<(n%64);
         for(uint16_t sid:sids)
             if(A830_SMMU_SMR_COVERS(smr,sid))
                 return fail(A830SmmuStepSlots,A830ReasonSmmuRoute,A830_SMMU_GR0_SMR(n),smr,sid,kIOReturnBusy);
@@ -156,12 +157,12 @@ IOReturn A830Smmu::survey(A830SmmuSurvey *out)
     auto taken=[&](unsigned slot) {for(uint8_t c:chosen)if(c==slot)return true;return false;};
     /* Every free preferred slot first, so a moved stream never takes another stream's preferred slot. */
     for(unsigned i=0;i<3;++i)
-        if(preferred[i]<s.smrs && !used[preferred[i]] && !taken(preferred[i]))chosen[i]=preferred[i];
+        if(preferred[i]<s.smrs && !isUsed(preferred[i]) && !taken(preferred[i]))chosen[i]=preferred[i];
     for(unsigned i=0;i<3;++i) {
         if(chosen[i]!=0xFF)continue;
         unsigned slot=kMaxSmrs;
         for(unsigned n=0;n<s.smrs && n<128;++n)
-            if(!used[n] && n!=A830_SMMU_SLOT_RESERVED && !taken(n)) {slot=n;break;}
+            if(!isUsed(n) && n!=A830_SMMU_SLOT_RESERVED && !taken(n)) {slot=n;break;}
         if(slot==kMaxSmrs)
             return fail(A830SmmuStepSlots,A830ReasonSmmuRoute,A830_SMMU_GR0_SMR(preferred[i]<s.smrs?preferred[i]:0),
                         preferred[i]<A830SmmuMaxSmrs?s.smr[preferred[i]]:0,preferred[i],kIOReturnNoResources);

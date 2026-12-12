@@ -4,6 +4,7 @@
  * unless every stage before S9 succeeded. It also binds the operations the power state machine (A830PowerState) and the
  * recovery (A830Recovery) run later: the same stage bodies, re-entered without the once-per-boot parts. The bring-up
  * profile (A830Profile.h) is set in S0; what it changes here is listed in Adreno830Start.h. */
+#include "../../include/PianoTemporary.h"
 #include "Adreno830Start.h"
 #include "Adreno830Status.h"
 #include "A830Profile.h"
@@ -253,10 +254,19 @@ extern "C" __attribute__((weak)) bool piano_gpu_trace_available(unsigned level) 
 }
 #endif
 void qualRecord(bool console,const char *format,va_list ap) {
-    char line[960];const int n=vsnprintf(line,sizeof line,format,ap);
-    if(n<0 || unsigned(n)>=sizeof line)line[0]=0;
-    if(console)adreno830_qualification_note(line);
-    else piano_gpu_archive_status(line);
+    // Qualification callbacks may hold driver locks. Keep independent
+    // buffers for concurrent writers without sleeping on the logging path.
+    static struct {unsigned busy; char line[960];} slots[8];
+    for(auto &slot:slots) {
+        if(__atomic_exchange_n(&slot.busy,1u,__ATOMIC_ACQUIRE))continue;
+        auto &line=slot.line;
+        const int n=vsnprintf(line,sizeof line,format,ap);
+        if(n<0 || unsigned(n)>=sizeof line)line[0]=0;
+        if(console)adreno830_qualification_note(line);
+        else piano_gpu_archive_status(line);
+        __atomic_store_n(&slot.busy,0u,__ATOMIC_RELEASE);
+        return;
+    }
 }
 __attribute__((format(printf,1,2))) void qualLog(const char *format,...) {
     va_list ap;va_start(ap,format);qualRecord(true,format,ap);va_end(ap);
@@ -1232,7 +1242,7 @@ uint64_t pinnedPrefix(const uint8_t sha256[32])
 }
 
 /* The structure is what this driver was built for, and every input a later stage dereferences or programs is plausible. */
-IOReturn validateBoard(const Adreno830Board *board,Adreno830Failure *failure)
+__attribute__((noinline)) IOReturn validateBoard(const Adreno830Board *board,Adreno830Failure *failure)
 {
     if(!board)return refuse(failure,A830S0StepBoard,A830ReasonArgument,0,0,Adreno830BoardMagic);
     if(board->magic!=Adreno830BoardMagic)
@@ -1421,26 +1431,28 @@ IOReturn stageInputs(Adreno830Device *d,Adreno830Failure *f)
            d->votes.initial!=1 || d->votes.level[6].khz!=607000 || d->votes.bw[A830BwLevelNum]!=12)
             return refuse(f,A830S0StepVotes,A830ReasonArgument,0,d->votes.levels,11,kIOReturnBadArgument);
     }
-    if(qualificationMode(b)) {
-        const Sm8750RpmhArc *arcs[5]={&d->rpmh.gfx,&d->rpmh.mx,&d->rpmh.cx,&d->rpmh.gmxc,&d->rpmh.gbx};
-        const char *names[5]={"gfx","mx","cx","gmxc","gbx"};
-        for(unsigned a=0;a<5;++a) {
-            const auto &arc=*arcs[a];qualLog("R3a ARC %s present=%u count=%u",names[a],arc.present,arc.count);
-            for(unsigned i=0;i<arc.count;++i)qualLog("R3a ARC %s index=%u vlvl=%x",names[a],i,arc.vlvl[i]);
+    [&]() __attribute__((noinline)) {
+        if(qualificationMode(b)) {
+            const Sm8750RpmhArc *arcs[5]={&d->rpmh.gfx,&d->rpmh.mx,&d->rpmh.cx,&d->rpmh.gmxc,&d->rpmh.gbx};
+            const char *names[5]={"gfx","mx","cx","gmxc","gbx"};
+            for(unsigned a=0;a<5;++a) {
+                const auto &arc=*arcs[a];qualLog("R3a ARC %s present=%u count=%u",names[a],arc.present,arc.count);
+                for(unsigned i=0;i<arc.count;++i)qualLog("R3a ARC %s index=%u vlvl=%x",names[a],i,arc.vlvl[i]);
+            }
+            for(unsigned g=0;g<d->votes.gx_count;++g)qualLog("R3a GX %u khz=%u gx=%08x dep=%08x",g,
+                d->votes.gx[g].khz,d->votes.gx[g].vote,d->votes.gx[g].dep);
+            for(unsigned c=0;c<3;++c)qualLog("R3a CX %u khz=%u vote=%08x",c,d->votes.cx[c].khz,d->votes.cx[c].vote);
+            const Sm8750RpmhBcm *bcms[4]={&d->rpmh.sh0,&d->rpmh.mc0,&d->rpmh.acv,&d->rpmh.cn0};
+            for(unsigned i=0;i<4;++i)qualLog("R3a BCM %u addr=%x unit=%u width=%u vcd=%u",i,bcms[i]->addr,bcms[i]->unit,bcms[i]->width,bcms[i]->vcd);
+            for(unsigned i=0;i<12;++i)qualLog("R3a DDR %u kbps=%u wait=%x words=%08x,%08x,%08x",i,d->votes.ddr_kbps[i],
+                d->votes.bw_wait_mask,d->votes.bw[A830BwDdrData+i*8],d->votes.bw[A830BwDdrData+i*8+1],d->votes.bw[A830BwDdrData+i*8+2]);
+            if(fullopp) {
+                qualLog("R3a C5-FULL-v1 full-table verified M1=58 GX15 CX3 M2=160 profile1 speedbin1 bin=0x%x levels=14 top=%u ACD%s "
+                        "acd-levels=%u host-rails1 DDR11",unsigned(d->speed_bin),unsigned(FulloppMhz[qualificationTop(b)])*1000u,
+                        b->knobs.acd?"on":"off",unsigned(d->votes.acd_levels));
+            } else qualLog("R3a C5-607-v1 full-table verified M1=49 GX12 CX3 M2=160 profile1 speedbin0 ACDoff host-rails1 DDR11");
         }
-        for(unsigned g=0;g<d->votes.gx_count;++g)qualLog("R3a GX %u khz=%u gx=%08x dep=%08x",g,
-            d->votes.gx[g].khz,d->votes.gx[g].vote,d->votes.gx[g].dep);
-        for(unsigned c=0;c<3;++c)qualLog("R3a CX %u khz=%u vote=%08x",c,d->votes.cx[c].khz,d->votes.cx[c].vote);
-        const Sm8750RpmhBcm *bcms[4]={&d->rpmh.sh0,&d->rpmh.mc0,&d->rpmh.acv,&d->rpmh.cn0};
-        for(unsigned i=0;i<4;++i)qualLog("R3a BCM %u addr=%x unit=%u width=%u vcd=%u",i,bcms[i]->addr,bcms[i]->unit,bcms[i]->width,bcms[i]->vcd);
-        for(unsigned i=0;i<12;++i)qualLog("R3a DDR %u kbps=%u wait=%x words=%08x,%08x,%08x",i,d->votes.ddr_kbps[i],
-            d->votes.bw_wait_mask,d->votes.bw[A830BwDdrData+i*8],d->votes.bw[A830BwDdrData+i*8+1],d->votes.bw[A830BwDdrData+i*8+2]);
-        if(fullopp) {
-            qualLog("R3a C5-FULL-v1 full-table verified M1=58 GX15 CX3 M2=160 profile1 speedbin1 bin=0x%x levels=14 top=%u ACD%s "
-                    "acd-levels=%u host-rails1 DDR11",unsigned(d->speed_bin),unsigned(FulloppMhz[qualificationTop(b)])*1000u,
-                    b->knobs.acd?"on":"off",unsigned(d->votes.acd_levels));
-        } else qualLog("R3a C5-607-v1 full-table verified M1=49 GX12 CX3 M2=160 profile1 speedbin0 ACDoff host-rails1 DDR11");
-    }
+    }();
     if(!A830Votes::levelAtOrAbove(d->votes,b->knobs.dcvs_min_mhz) || !A830Votes::levelAtOrBelow(d->votes,b->knobs.dcvs_max_mhz))
         return refuse(f,A830S0StepLevelTable,A830ReasonArgument,Adreno830KnobDcvsMax,b->knobs.dcvs_max_mhz,b->knobs.dcvs_min_mhz);
     /* gen80000_gmu.bin blocks (4.7.1): the PREALLOC requests size the GMU memory of S3. */
@@ -1614,7 +1626,7 @@ IOReturn stageSecureCx(Adreno830Device *d,Adreno830Failure *f)
     /* The TZ wait-queue interrupt before the first SMC (4.12.2, optional: without it GET_WQ_CTX is polled every 1 ms). */
     adreno830_status_step(A830S2StepWaitq);
     uint32_t queues=0,intid=0;
-    Sm8750SmcResult info={};
+    static Sm8750SmcResult info;info={}; // serial bring-up
     if(Sm8750ScmWaitqInfo(&d->scm,&queues,&intid,&info)!=Sm8750ScmOk || intid<32 || intid>=1020)intid=b->irq_scm_waitq;
     uint32_t readback=0;uint64_t router=0;
     const IOReturn attached=spiAttach(intid,true,Sm8750ScmWaitqIrq,&d->scm,&readback,&router);
@@ -1698,7 +1710,7 @@ IOReturn stageSmmu(Adreno830Device *d,Adreno830Failure *f)
     if((r=d->smmu.init(config))!=kIOReturnSuccess)return refuse(f,A830S3StepIds,A830ReasonArgument,b->smmu.phys,uint64_t(r),0,r);
     /* 4.5.3: the read-only survey (IDs, CLIENTPD, no valid route to CB0/CB2 or SMR covering our SIDs, the slot choice). */
     adreno830_status_step(A830S3StepIds);
-    A830SmmuSurvey survey={};
+    static A830SmmuSurvey survey;survey={};
     r=d->smmu.survey(&survey);
     d->smmu.fillStatus(&s);
     s.smmu_slots=survey.slot_gpu|uint32_t(survey.slot_lpac)<<8|uint32_t(survey.slot_gmu)<<16;
@@ -1721,7 +1733,7 @@ IOReturn stageSmmu(Adreno830Device *d,Adreno830Failure *f)
     /* The GMU context (CB2, slot 1, SID 5, ASID 3) with every region of the firmware's PREALLOC plan mapped: the GMU fetches
      * its code from DDR through it (4.7.1-4.7.2). */
     adreno830_status_step(A830S3StepContext+A830S3Cb2);
-    NativeAdrenoGmuPlan plan={};
+    static NativeAdrenoGmuPlan plan;plan={};
     if((r=A830GmuFirmware::plan(d->gmu_blocks,NativeAdrenoGmuPageBytes,&plan))!=kIOReturnSuccess)
         return refuse(f,A830S3StepContext+A830S3Cb2,A830ReasonFirmware,0,uint64_t(r),0,r);
     if((r=d->gmu_memory.allocate(plan,oas?oas:40))!=kIOReturnSuccess)
@@ -2352,7 +2364,9 @@ IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
 {
     const Adreno830Board *b=d->board;
     adreno830_status_step(A830S8StepStart);
-    A830IrqConfig irq={};
+    PianoTemporary<A830IrqConfig> irqStorage;
+    if(!irqStorage)return kIOReturnNoMemory;
+    auto &irq=irqStorage.get();
     irq.gpu=traceIrqWindow(0,A830WinGpu,a830MmioDirect(d->win[A830WinGpu].base));
     irq.gmu=traceIrqWindow(1,A830WinGmu,a830MmioDirect(d->win[A830WinGmu].base));
     irq.cx_misc=traceIrqWindow(2,A830WinCxMisc,a830MmioDirect(d->win[A830WinCxMisc].base));
@@ -2392,7 +2406,7 @@ IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
     /* 332 (the only hard interrupt dependency), CP_MEM_WRITE with an IRQ fence, the counters, V4 and V9a; V9b/V9c unless
      * pagani-gpu-cohtest=0 (4.14.2). The annibale profile leaves 332 out and runs the same checks on polled fences
      * (pagani-gpu-irq=1: 332 attached first, kept only when its fence interrupt works; selfTestPolled). */
-    A830SelfTestEnv env={};
+    static A830SelfTestEnv env;env={};
     env.irq=&d->irq;env.fence=&d->fence;env.ring=&d->ring;env.submit=ringSubmit;
     env.scratch=static_cast<volatile uint32_t *>(const_cast<void *>(d->buffers[GpuBufferScratch].cpu));
     env.scratch_iova=GpuScratchIova;
@@ -2401,9 +2415,11 @@ IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
     env.recovery=nullptr;env.recover=selfTestRecover;
     env.coherent=b->knobs.coherent;env.coherent_given=(b->flags&(1u<<Adreno830KnobCoherent))!=0;
     env.cohtest=b->knobs.cohtest!=0;env.timeout_us=0;
-    A830SelfTest test(env);
+    auto *test=new A830SelfTest(env);
+    if(!test)return refuse(f,A830S8StepStart,A830ReasonNoMemory,0,0,0,kIOReturnNoMemory);
     A830SelfTestFailure failure={};
-    r=adreno830_annibale()?selfTestPolled(d,test,env,&failure):test.run(b->irq_gpu,&d->selftest,&failure);
+    r=adreno830_annibale()?selfTestPolled(d,*test,env,&failure):test->run(b->irq_gpu,&d->selftest,&failure);
+    delete test;
     if(r!=kIOReturnSuccess)
         return refuse(f,failure.step,failure.reason?failure.reason:A830ReasonIrqWiring,failure.reg,failure.value,failure.expect,r);
     /* 112 (GPU_CC frequency-limit events), optional, only with the host lines (cx_host_irq above: otherwise refused,
@@ -3289,7 +3305,7 @@ void dcvsMemoryRow(void *,uint32_t *pool,uint32_t *used,uint32_t *imports,uint32
  * 4.13.5), then the ramoops meter line's window (on the diagnostic pages at most one line a minute, only a changed one; M14 P0). */
 void dcvsQueueRow(void *)
 {
-    Adreno830StatusQueue queue={};
+    static Adreno830StatusQueue queue;queue={}; // one DCVS worker
     g830.fence.takeQueue(&queue);
     adreno830_status_queue(&queue);
     adreno830_status_meter();
@@ -3355,7 +3371,7 @@ const char *ceilingHolderName(uint32_t client)
 }
 /* gpu-nolatch: the active limit, its reason, since when, the episode's peak temperature and the next re-check - the
  * owner's read-only diagnostic (A830Bind.h's a830LimitLine, the same builder the host tests drive). */
-void gpuLimitsPublish(uint64_t now,const Sm8750TsensSample &gpuSample,const piano_gpu_temps &board) {
+__attribute__((noinline)) void gpuLimitsPublish(uint64_t now,const Sm8750TsensSample &gpuSample,const piano_gpu_temps &board) {
     const auto &t=gQualification.thermal();
     /* the effective cap: A830Dcvs::ceiling without its boost cap (inline accessors only: the stage tests link this file
      * without A830Dcvs.cpp), under the guard */
@@ -3403,17 +3419,17 @@ void gpuLimitsPublish(uint64_t now,const Sm8750TsensSample &gpuSample,const pian
 void qualificationThread(void *)
 {
     uint64_t logAt=0;uint32_t lastReason=0;
-    A830StatusLog history;
+    static A830StatusLog history; // one guard thread
     while(!g830.recovery.shutdownRequested()) {
         const uint64_t now=nowUs()*1000;
         gQualification.observePowerLatch(now);
-        Sm8750TsensSample gpu={};Sm8750TsensReadGpu(&g830.tsens_io,&gpu);
+        static Sm8750TsensSample gpu;gpu={};Sm8750TsensReadGpu(&g830.tsens_io,&gpu);
         /* gpu-thermal-latch: the guard's decisions take the per-zone view (a faulted zone is "no data" after its bound); the
          * log lines below keep the raw sample. A VALID reading at 105 C or more passes through unchanged. */
-        Sm8750TsensSample zgpu;Sm8750TsensZonesFilter(&gGuardZones,now,&gpu,&zgpu);
+        static Sm8750TsensSample zgpu;Sm8750TsensZonesFilter(&gGuardZones,now,&gpu,&zgpu);
         if(gQualification.r3b())gQualification.sample(now,zgpu,A830ExitContext::Guard); // raw exit before board lookup, filtering, logging or HFI
-        piano_gpu_temps board={};board.version=PIANO_GPU_TEMPS_VERSION;
-        piano_skin_temps skin={};  // remains unread if PianoThermal is absent
+        static piano_gpu_temps board;board={};board.version=PIANO_GPU_TEMPS_VERSION;
+        static piano_skin_temps skin;skin={};  // remains unread if PianoThermal is absent
         piano_skin_temps *fulloppSkin=gQualification.isFullopp()?&skin:nullptr;
         // Read skin on each guard round so its validity mask has this round's
         // ADC age, including when a concurrent power mode change clears a slot.
@@ -3423,9 +3439,11 @@ void qualificationThread(void *)
         if(test==3 || test==4) {
             const bool accepted=a830ExitTestAllowed(test,gpu,board,ok,gQualification,g830.power_state,g830.recovery);
             injectTrip=accepted && test==3;
-            qualLog("R3b4 inject command=%u accepted=%u raw=%d msm=%d quiet=%d period=%u age-ms=%u,%u phase=%u level=%u at-us=%llu",
-                test,accepted,gpu.max_deci,board.milli_c[0],board.milli_c[1],board.period_ms,board.age_ms[0],board.age_ms[1],
-                unsigned(g830.power_state.phase()),g830.power_state.votedLevel(),now/1000);
+            [&]() __attribute__((noinline)) {
+                qualLog("R3b4 inject command=%u accepted=%u raw=%d msm=%d quiet=%d period=%u age-ms=%u,%u phase=%u level=%u at-us=%llu",
+                    test,accepted,gpu.max_deci,board.milli_c[0],board.milli_c[1],board.period_ms,board.age_ms[0],board.age_ms[1],
+                    unsigned(g830.power_state.phase()),g830.power_state.votedLevel(),now/1000);
+            }();
             if(accepted && test==4)g830.recovery.requestQualificationLow(A830QualBoardHot,now,true);
             __atomic_store_n(&gQualificationExitTest,test-2,__ATOMIC_RELEASE);
         }
@@ -3445,30 +3463,34 @@ void qualificationThread(void *)
         gQualification.thermal().legacyBoardFreshness=__atomic_load_n(&adreno830_legacy_board_mode,__ATOMIC_ACQUIRE)!=0;
         gQualification.tick(now,zgpu,board,ok,injectTrip,fulloppSkin);
         {
-            /* gpu-thermal-latch: why the 160 MHz hard cap holds now (first cause in the guard's own order), published for
-             * machdep.piano_gpu_state; one log line whenever the faulted/missing zone masks change. */
-            const auto &t=gQualification.thermal();
-            const bool latched=g830.power_state.qualificationLatched();
-            uint32_t why=0;
-            if(gQualification.r3b()) {
-                if(!t.gpuUsable)why=1;
-                else if(!t.boardUsable)why=2;
-                else if(!t.leaseOk)why=3;
-                else if(t.raw>=t.hardDeci)why=4;
-                else if(t.android && t.xoHard)why=5;
+            [&]() __attribute__((noinline)) {
+                /* gpu-thermal-latch: why the 160 MHz hard cap holds now (first cause in the guard's own order), published for
+                 * machdep.piano_gpu_state; one log line whenever the faulted/missing zone masks change. */
+                const auto &t=gQualification.thermal();
+                const bool latched=g830.power_state.qualificationLatched();
+                uint32_t why=0;
+                if(gQualification.r3b()) {
+                    if(!t.gpuUsable)why=1;
+                    else if(!t.boardUsable)why=2;
+                    else if(!t.leaseOk)why=3;
+                    else if(t.raw>=t.hardDeci)why=4;
+                    else if(t.android && t.xoHard)why=5;
+                    else if(latched)why=6;
+                } else if(!Sm8750TsensZonesUsable(&zgpu))why=1;
                 else if(latched)why=6;
-            } else if(!Sm8750TsensZonesUsable(&zgpu))why=1;
-            else if(latched)why=6;
-            const uint64_t word=uint64_t(why!=0)|uint64_t(why)<<8|uint64_t(gGuardZones.excluded&255u)<<16|
-                uint64_t(gGuardZones.missing&255u)<<24|uint64_t(gGuardZones.episodes)<<32;
-            const uint64_t before=__atomic_exchange_n(&gThermalHoldWord,word,__ATOMIC_ACQ_REL);
-            __atomic_store_n(&gThermalZoneWord,uint64_t(gGuardZones.exclusions)|uint64_t(gGuardZones.recoveries)<<32,__ATOMIC_RELEASE);
-            if(((before^word)&0xffff00ull) || ((before^word)&1u))
-                qualLog("R3b ZONES at-us=%llu hold=%u reason=%s missing=%02x excluded=%02x episodes=%u exclusions=%u recoveries=%u "
-                        "held-rounds=%u raw-valid=%02x zone-max=%d latch=%s",now/1000,unsigned(why!=0),kThermalHoldNames[why],
-                        unsigned(gGuardZones.missing),unsigned(gGuardZones.excluded),gGuardZones.episodes,gGuardZones.exclusions,
-                        gGuardZones.recoveries,gGuardZones.held_rounds,unsigned(gpu.valid),zgpu.max_deci,
-                        A830Qualification::reasonName(gQualification.reason()));
+                const uint64_t word=uint64_t(why!=0)|uint64_t(why)<<8|uint64_t(gGuardZones.excluded&255u)<<16|
+                    uint64_t(gGuardZones.missing&255u)<<24|uint64_t(gGuardZones.episodes)<<32;
+                const uint64_t before=__atomic_exchange_n(&gThermalHoldWord,word,__ATOMIC_ACQ_REL);
+                __atomic_store_n(&gThermalZoneWord,uint64_t(gGuardZones.exclusions)|uint64_t(gGuardZones.recoveries)<<32,__ATOMIC_RELEASE);
+                if(((before^word)&0xffff00ull) || ((before^word)&1u))
+                    [&]() __attribute__((noinline)) {
+                        qualLog("R3b ZONES at-us=%llu hold=%u reason=%s missing=%02x excluded=%02x episodes=%u exclusions=%u recoveries=%u "
+                                "held-rounds=%u raw-valid=%02x zone-max=%d latch=%s",now/1000,unsigned(why!=0),kThermalHoldNames[why],
+                                unsigned(gGuardZones.missing),unsigned(gGuardZones.excluded),gGuardZones.episodes,gGuardZones.exclusions,
+                                gGuardZones.recoveries,gGuardZones.held_rounds,unsigned(gpu.valid),zgpu.max_deci,
+                                A830Qualification::reasonName(gQualification.reason()));
+                    }();
+            }();
         }
         static bool dailyOpenLogged;
         if(gQualification.isDaily() && !dailyOpenLogged && gQualification.openedAt()) {
@@ -3478,71 +3500,77 @@ void qualificationThread(void *)
         const bool event=gQualification.r3b() && (gQualification.thermal().events || gQualification.reason()!=lastReason);
         if(event) {
             const auto &t=gQualification.thermal();
-            qualLog("R3b EVENT at-us=%llu event=%u step=%u board-cap=%u effective=%u raw=%d filtered=%d reason=%u failed-us=%llu",
-                now/1000,t.events,t.step,t.boardCap,g830.power_state.qualificationEffectiveCap(A830ExitContext::Guard),t.raw,t.filter16/16,gQualification.reason(),gQualification.failedAt()/1000);
+            [&]() __attribute__((noinline)) {
+                qualLog("R3b EVENT at-us=%llu event=%u step=%u board-cap=%u effective=%u raw=%d filtered=%d reason=%u failed-us=%llu",
+                    now/1000,t.events,t.step,t.boardCap,g830.power_state.qualificationEffectiveCap(A830ExitContext::Guard),t.raw,t.filter16/16,gQualification.reason(),gQualification.failedAt()/1000);
+            }();
         }
         lastReason=gQualification.reason();
         if(!gQualification.r3b() || now>=logAt || event) {
-            const bool verbose=piano_log_verbose();
-            auto &thermal=gQualification.thermal();
-            const A830LogPermit permit={gQualification.ready(), gQualification.high(), g830.power_state.qualificationLatched(),
-                gQualification.reason(),gQualification.inhibit(),gQualification.openedAt()/1000,gQualification.failedAt()/1000};
-            history.temperature(qualStatus,verbose,now/1000,gpu,ok,board,thermal,permit);
-            if(gQualification.r3b()) {
-                history.thermal(qualStatus,verbose,now/1000,thermal,g830.power_state.qualificationEffectiveCap(A830ExitContext::Guard));
-                thermal.resetPeaks();
-            }
-            if(gQualification.isFullopp()) {
-                /* gpu/fullopp1: one short line a second (the console keeps ~255 bytes of a line): the voted level and its MHz, the
-                 * guard's cap and why, the silicon and skin readings, ACD; then the residency above 607 and the HFI ACKs per level. */
-                const auto &t=gQualification.thermal();
-                const uint8_t lv=g830.power_state.votedLevel();
-                /* gpu/throttle1: the cap from the qualified top (the probe started at 7 before) and the limit that holds it */
-                /* min(knob/ACD-off, DCVS thermal, external slot) under the guard: A830Dcvs::ceiling() without its boost cap (inline
-                 * accessors only: the stage tests link this file without A830Dcvs.cpp) */
-                uint8_t cap=g830.dcvs.knobCeiling();
-                if(g830.dcvs.thermalCeiling() && g830.dcvs.thermalCeiling()<cap)cap=g830.dcvs.thermalCeiling();
-#ifdef ADRENO830_MACOS
-                const uint8_t external=g830.dcvs.externalCeiling();
-#else
-                const uint8_t external=0;
-#endif
-                if(external && external<cap)cap=external;
-                cap=g830.power_state.qualificationEffectiveCap(A830ExitContext::Guard,cap?cap:1);
-                static const char *const causes[]={"none","ladder","skin25","skin45","xo","skin-unknown","hard","skinband"};
-                A830BindIn bi;
-                // Each board lineage supplies its own LV fields below. Route the complete record through its binding class.
-                auto qualLog = [&](const char *format, ...) __attribute__((format(printf,2,3))) {
-                    const bool changed=history.levelChanged(lv,cap,t,a830BindName(bi),a830BindWhy(bi));
-                    va_list ap;va_start(ap,format);qualRecord(verbose || changed,format,ap);va_end(ap);
-                };
-                bi.voted=lv;bi.cap=cap;bi.top=gQualification.top();bi.guardCap=g830.power_state.qualificationCap();
-                bi.guardStep=uint8_t(gQualification.thermalSnapshot());bi.guardCause=t.cause;
-                bi.latched=g830.power_state.qualificationLatched();bi.opened=gQualification.openedAt()!=0;bi.high=gQualification.high();
-                bi.external=external;
-                bi.externalName=ceilingHolderName(__atomic_load_n(&gCeilingHolder,__ATOMIC_ACQUIRE));
-                bi.knob=g830.dcvs.knobCeiling();
-                const char *bind=a830BindName(bi),*why=a830BindWhy(bi);
-                qualLog("R3b LV at-us=%llu lvl=%u mhz=%u cap=%u cause=%s raw=%d filt=%d skin=%d skin-ok=%u xo=%d acd=%u bind=%s why=%s tab=%u profile=%s mode=%u",
-                    now/1000,unsigned(lv),unsigned(lv<=14?FulloppMhz[lv]:0),unsigned(cap),causes[t.cause<=7?t.cause:0],t.raw,
-                    t.filter16/16,t.skinMilli/100,unsigned(t.skinValid),t.xoMilli/100,unsigned(g830.acd_running),bind,why,
-                    unsigned(t.skinTable),t.dockedProfile?"docked":"handheld",profile);
-                {
-                    const uint32_t next=(__atomic_load_n(&gGpuStateAt,__ATOMIC_ACQUIRE)+1)&1u;
-                    snprintf(gGpuState[next],sizeof gGpuState[next],
-                        "at_us=%llu lvl=%u mhz=%u cap=%u cap_mhz=%u why=%s bind=%s want=%u table=%s band=%u step=%u ext=%u "
-                        "skin_dC=%d skin_ok=%u raw_dC=%d filt_dC=%d xo_dC=%d latched=%u high=%u profile=%s mode=%u prior_band=%u",
-                        now/1000,unsigned(lv),unsigned(lv<=14?FulloppMhz[lv]:0),unsigned(cap),unsigned(cap<=14?FulloppMhz[cap]:0),
-                        why,bind,unsigned(g830.dcvs.policyLevel()),t.tableName(),
-                        unsigned(t.activeBand()),unsigned(t.step),
-                        unsigned(bi.external),t.skinMilli/100,unsigned(t.skinValid),t.raw,t.filter16/16,t.xoMilli/100,
-                        unsigned(bi.latched),unsigned(bi.high),t.dockedProfile?"docked":"handheld",profile,unsigned(t.previousBand));
-                    __atomic_store_n(&gGpuStateAt,next,__ATOMIC_RELEASE);
+            [&]() __attribute__((noinline)) {
+                const bool verbose=piano_log_verbose();
+                auto &thermal=gQualification.thermal();
+                const A830LogPermit permit={gQualification.ready(), gQualification.high(), g830.power_state.qualificationLatched(),
+                    gQualification.reason(),gQualification.inhibit(),gQualification.openedAt()/1000,gQualification.failedAt()/1000};
+                history.temperature(qualStatus,verbose,now/1000,gpu,ok,board,thermal,permit);
+                if(gQualification.r3b()) {
+                    history.thermal(qualStatus,verbose,now/1000,thermal,g830.power_state.qualificationEffectiveCap(A830ExitContext::Guard));
+                    thermal.resetPeaks();
                 }
-                const A830DcvsStats &ds=g830.dcvs.stats();
-                const A830HfiStats &hs=g830.hfi.stats();
-                history.counters(qualStatus,verbose,now/1000,ds.residencyTotalNs,hs.level_acks,hs.vote_failures);
-            }
+                if(gQualification.isFullopp()) {
+                    /* gpu/fullopp1: one short line a second (the console keeps ~255 bytes of a line): the voted level and its MHz, the
+                     * guard's cap and why, the silicon and skin readings, ACD; then the residency above 607 and the HFI ACKs per level. */
+                    [&]() __attribute__((noinline)) {
+                        const auto &t=gQualification.thermal();
+                        const uint8_t lv=g830.power_state.votedLevel();
+                        /* gpu/throttle1: the cap from the qualified top (the probe started at 7 before) and the limit that holds it */
+                        /* min(knob/ACD-off, DCVS thermal, external slot) under the guard: A830Dcvs::ceiling() without its boost cap (inline
+                         * accessors only: the stage tests link this file without A830Dcvs.cpp) */
+                        uint8_t cap=g830.dcvs.knobCeiling();
+                        if(g830.dcvs.thermalCeiling() && g830.dcvs.thermalCeiling()<cap)cap=g830.dcvs.thermalCeiling();
+#ifdef ADRENO830_MACOS
+                        const uint8_t external=g830.dcvs.externalCeiling();
+#else
+                        const uint8_t external=0;
+#endif
+                        if(external && external<cap)cap=external;
+                        cap=g830.power_state.qualificationEffectiveCap(A830ExitContext::Guard,cap?cap:1);
+                        static const char *const causes[]={"none","ladder","skin25","skin45","xo","skin-unknown","hard","skinband"};
+                        A830BindIn bi;
+                        // Each board lineage supplies its own LV fields below. Route the complete record through its binding class.
+                        auto qualLog = [&](const char *format, ...) __attribute__((format(printf,2,3))) {
+                            const bool changed=history.levelChanged(lv,cap,t,a830BindName(bi),a830BindWhy(bi));
+                            va_list ap;va_start(ap,format);qualRecord(verbose || changed,format,ap);va_end(ap);
+                        };
+                        bi.voted=lv;bi.cap=cap;bi.top=gQualification.top();bi.guardCap=g830.power_state.qualificationCap();
+                        bi.guardStep=uint8_t(gQualification.thermalSnapshot());bi.guardCause=t.cause;
+                        bi.latched=g830.power_state.qualificationLatched();bi.opened=gQualification.openedAt()!=0;bi.high=gQualification.high();
+                        bi.external=external;
+                        bi.externalName=ceilingHolderName(__atomic_load_n(&gCeilingHolder,__ATOMIC_ACQUIRE));
+                        bi.knob=g830.dcvs.knobCeiling();
+                        const char *bind=a830BindName(bi),*why=a830BindWhy(bi);
+                        qualLog("R3b LV at-us=%llu lvl=%u mhz=%u cap=%u cause=%s raw=%d filt=%d skin=%d skin-ok=%u xo=%d acd=%u bind=%s why=%s tab=%u profile=%s mode=%u",
+                            now/1000,unsigned(lv),unsigned(lv<=14?FulloppMhz[lv]:0),unsigned(cap),causes[t.cause<=7?t.cause:0],t.raw,
+                            t.filter16/16,t.skinMilli/100,unsigned(t.skinValid),t.xoMilli/100,unsigned(g830.acd_running),bind,why,
+                            unsigned(t.skinTable),t.dockedProfile?"docked":"handheld",profile);
+                        {
+                            const uint32_t next=(__atomic_load_n(&gGpuStateAt,__ATOMIC_ACQUIRE)+1)&1u;
+                            snprintf(gGpuState[next],sizeof gGpuState[next],
+                                "at_us=%llu lvl=%u mhz=%u cap=%u cap_mhz=%u why=%s bind=%s want=%u table=%s band=%u step=%u ext=%u "
+                                "skin_dC=%d skin_ok=%u raw_dC=%d filt_dC=%d xo_dC=%d latched=%u high=%u profile=%s mode=%u prior_band=%u",
+                                now/1000,unsigned(lv),unsigned(lv<=14?FulloppMhz[lv]:0),unsigned(cap),unsigned(cap<=14?FulloppMhz[cap]:0),
+                                why,bind,unsigned(g830.dcvs.policyLevel()),t.tableName(),
+                                unsigned(t.activeBand()),unsigned(t.step),
+                                unsigned(bi.external),t.skinMilli/100,unsigned(t.skinValid),t.raw,t.filter16/16,t.xoMilli/100,
+                                unsigned(bi.latched),unsigned(bi.high),t.dockedProfile?"docked":"handheld",profile,unsigned(t.previousBand));
+                            __atomic_store_n(&gGpuStateAt,next,__ATOMIC_RELEASE);
+                        }
+                        const A830DcvsStats &ds=g830.dcvs.stats();
+                        const A830HfiStats &hs=g830.hfi.stats();
+                        history.counters(qualStatus,verbose,now/1000,ds.residencyTotalNs,hs.level_acks,hs.vote_failures);
+                    }();
+                }
+            }();
             gpuLimitsPublish(now,zgpu,board);   /* gpu-nolatch: every mode, once a second (or on an event tick) */
         logAt=now+1000000000ull;
         }
@@ -3570,7 +3598,7 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     if(qualificationMode(b) && gIdle.mode!=1)return refuse(f,A830S10StepPower,A830ReasonArgument,0,gIdle.mode,1,kIOReturnBadArgument);
 #endif
     adreno830_status_step(A830S10StepDcvs);
-    A830DcvsConfig config;
+    static A830DcvsConfig config;config={};
     config.qualification607=qualificationMode(b);
     config.qualificationR3b=b->qualification_r3b==1;
     if(b->qualification_exit_test && (!config.qualificationR3b || b->qualification_exit_test!=1))
@@ -3674,12 +3702,14 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
         if(config.qualificationR3b)qualLog("R3b CXGATE v2 ahb=enable-or-running gmu=clk-or-noc gdsc=pwr-on");
         if(fullopp) {
             const auto &t=gQualification.thermal();
-            qualLog("R3b FULL v1 top=%u mhz=%u acd=%s soft=%d cool=%d hard=%d halt=1050 skin25=%u,%d,%d skin45=%u,%d,%d xo=%u,%d,%d "
-                    "xo-hard=%d governor=%s floor-mhz=%u",unsigned(gQualification.top()),unsigned(b->knobs.dcvs_max_mhz),
-                    d->acd_running?"on":b->knobs.acd?"refused":"off",int(t.softDeci),int(t.coolDeci),int(t.hardDeci),
-                    unsigned(t.Skin25Level),int(t.Skin25On),int(t.Skin25Off),unsigned(t.Skin45Level),int(t.Skin45On),int(t.Skin45Off),
-                    unsigned(t.Skin45Level),int(t.XoOn),int(t.XoOff),int(t.XoHard),
-                    config.kgsl?"kgsl":"r3b",unsigned(config.minMhz));
+            [&]() __attribute__((noinline)) {
+                qualLog("R3b FULL v1 top=%u mhz=%u acd=%s soft=%d cool=%d hard=%d halt=1050 skin25=%u,%d,%d skin45=%u,%d,%d xo=%u,%d,%d "
+                        "xo-hard=%d governor=%s floor-mhz=%u",unsigned(gQualification.top()),unsigned(b->knobs.dcvs_max_mhz),
+                        d->acd_running?"on":b->knobs.acd?"refused":"off",int(t.softDeci),int(t.coolDeci),int(t.hardDeci),
+                        unsigned(t.Skin25Level),int(t.Skin25On),int(t.Skin25Off),unsigned(t.Skin45Level),int(t.Skin45On),int(t.Skin45Off),
+                        unsigned(t.Skin45Level),int(t.XoOn),int(t.XoOff),int(t.XoHard),
+                        config.kgsl?"kgsl":"r3b",unsigned(config.minMhz));
+            }();
         }
         d->hfi.qualification(true);ops.qualificationFault=qualificationVoteFault;
         if(config.qualificationR3b) {
@@ -3977,7 +4007,7 @@ extern "C" uint32_t adreno830_sleep_ddr_bcms(A830SleepBcm *out,uint32_t max,uint
         b.addr=req.cmd[i].addr;b.vcd=vcd[i];b.word=req.cmd[i].data;
         for(uint32_t c=0;names[i][c] && c<8;++c)b.name[c]=names[i][c];
     }
-    A830SleepBcm amc[A830SleepDdrAmcBcm];
+    static A830SleepBcm amc[A830SleepDdrAmcBcm]; // HostVotes guard
     const uint32_t namc=adreno830_amc_standing(amc,A830SleepDdrAmcBcm);
     for(uint32_t i=0;i<namc && count<max;++i) {
         bool seen=false;

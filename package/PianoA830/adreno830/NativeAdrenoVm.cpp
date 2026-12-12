@@ -176,11 +176,22 @@ IOReturn NativeAdrenoVm::attachCommon(const ArmSmmu4KIo *io,ArmSmmu4KContextConf
  * (A830Smmu: TTBR1 guard table, CB2 TTBR1 0, FSR record only). The regions are then recorded as proved at the bank's register
  * offset, so the kit's transactions read no SMMU register: a map only writes and publishes leaves, an unmap invalidates its
  * pages (ARCHITECTURE 4.6.4). */
+__attribute__((noinline)) IOReturn NativeAdrenoVm::syncMap()
+{
+    ArmSmmu4KProgramResult synced;
+    const ArmSmmu4KStatus sync=ArmSmmu4KSyncContextTlb(&io_,context_offset_,context_->asid,0,budget_,&synced);
+    if(sync)return fail(sync);
+    NativeAdrenoP0bAdd(&native_adreno_p0b_tlbi[0],1);
+    return kIOReturnSuccess;
+}
+
 IOReturn NativeAdrenoVm::verifyAndSeed()
 {
     ArmSmmu4KLiveRegion lower=region(0),upper=region(1);
-    ArmSmmu4KLiveResult audit;
-    ArmSmmu4KStatus status=ArmSmmu4KLiveAuditContext(context_,lower.arena?&lower:nullptr,upper.arena?&upper:nullptr,&audit);
+    ArmSmmu4KStatus status=[&]() __attribute__((noinline)) {
+        ArmSmmu4KLiveResult audit;
+        return ArmSmmu4KLiveAuditContext(context_,lower.arena?&lower:nullptr,upper.arena?&upper:nullptr,&audit);
+    }();
     if(status)return fail(status);
     if(has_programmer_) {
         if(programmer_.verify(programmer_.cookie,bank_,streams_,stream_count_)!=kIOReturnSuccess)return fail(ArmSmmu4KStateMismatch);
@@ -682,24 +693,24 @@ IOReturn NativeAdrenoVm::mapLocked(NativeAdrenoMemory *memory,unsigned upper,uin
         const auto &span=memory->spans()[i];
         changes[i]={iova+span.offset,span.physical,span.bytes,permissions,writeback,shareability};
     }
-    ArmSmmu4KLiveRegion lower=region(0),high=region(1);ArmSmmu4KLiveResult update;
-    /* preflight checked a map that is not exclusive against every other class's range of both regions, the alias rule of the table
-     * transaction's own pass (same classes, same overlap), so that pass would sort them all again for the same answer, under this
-     * lock, which every submission waits for (upstream Adreno740 a087fca: 3.56 ms a map, 79% of all map time). pagani-gpu-kopt bit 2. */
-    const ArmSmmu4KStatus status=exclusive || NativeAdrenoKoptOn(NativeAdrenoKoptAliasOnce)?
-        ArmSmmu4KLiveMapContextBatchExclusive(&io_,bank_,context_,lower.arena?&lower:nullptr,
-            high.arena?&high:nullptr,upper,&visibility_[upper],changes,spans,budget_,&update):
-        ArmSmmu4KLiveUpdateContextBatch(&io_,bank_,context_,lower.arena?&lower:nullptr,
-            high.arena?&high:nullptr,upper,&visibility_[upper],changes,spans,1,budget_,&update);
+    const auto status=[&]() __attribute__((noinline)) {
+        ArmSmmu4KLiveRegion lower=region(0),high=region(1);ArmSmmu4KLiveResult update;
+        /* preflight checked a map that is not exclusive against every other class's range of both regions, the alias rule of the table
+         * transaction's own pass (same classes, same overlap), so that pass would sort them all again for the same answer, under this
+         * lock, which every submission waits for (upstream Adreno740 a087fca: 3.56 ms a map, 79% of all map time). pagani-gpu-kopt bit 2. */
+        return exclusive || NativeAdrenoKoptOn(NativeAdrenoKoptAliasOnce)?
+            ArmSmmu4KLiveMapContextBatchExclusive(&io_,bank_,context_,lower.arena?&lower:nullptr,
+                high.arena?&high:nullptr,upper,&visibility_[upper],changes,spans,budget_,&update):
+            ArmSmmu4KLiveUpdateContextBatch(&io_,bank_,context_,lower.arena?&lower:nullptr,
+                high.arena?&high:nullptr,upper,&visibility_[upper],changes,spans,1,budget_,&update);
+    }();
     if(status)return fail(status);
     /* The programmer's sync_after_map (A830Smmu, annibale profile): once the leaves are published, one invalidation of the
      * bank's ASID and its TLBSYNC, which A830Smmu's I/O sends as TLBIASID + TLBSYNC = 1. A sync that does not complete within
      * the budget fails the transaction like any other: the VM is poisoned and keeps every reference. */
     if(sync_after_map_) {
-        ArmSmmu4KProgramResult synced;
-        const ArmSmmu4KStatus sync=ArmSmmu4KSyncContextTlb(&io_,context_offset_,context_->asid,0,budget_,&synced);
-        if(sync)return fail(sync);
-        NativeAdrenoP0bAdd(&native_adreno_p0b_tlbi[0],1);
+        IOReturn result=syncMap();
+        if(result)return result;
     }
     clock.lap(0,3);
     insert(spans,upper);record->mapped_spans=spans;result_.completed_spans=spans;
@@ -1571,10 +1582,8 @@ IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova
     ArmSmmu4KPagedCancel(&pg_->space,&reservation);   /* what the map did not take (nothing, as Need counted it) */
     if(status)return fail(status);
     if(sync_after_map_) {
-        ArmSmmu4KProgramResult synced;
-        const ArmSmmu4KStatus sync=ArmSmmu4KSyncContextTlb(&io_,context_offset_,context_->asid,0,budget_,&synced);
-        if(sync)return fail(sync);
-        NativeAdrenoP0bAdd(&native_adreno_p0b_tlbi[0],1);
+        IOReturn result=syncMap();
+        if(result)return result;
     }
     clock.lap(0,3);
     const size_t slot=size_t(record-mappings_);

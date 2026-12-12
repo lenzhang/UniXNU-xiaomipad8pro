@@ -169,14 +169,14 @@ static inline uint8_t A830SleepDdrClockClass(const char *name)
  * clock / XO class (clock 1) are left out; the rest ordered by VCD (stable; an address the probe could not name sorts last,
  * its own 0xf0+ slot), the commit bit on the last entry of each VCD and on no other, in both values, as Linux's tcs_list_gen
  * builds a set (the kernel writes the entries in registration order). Returns the count. */
-static inline uint32_t A830SleepDdrVotes(const A830SleepBcm *bcm,uint32_t n,A830SleepVote *out)
+static __attribute__((noinline,unused)) uint32_t A830SleepDdrVotes(const A830SleepBcm *bcm,uint32_t n,A830SleepVote *out)
 {
-    A830SleepBcm keep[A830SleepDdrMaxBcm];
+    struct Vote {uint32_t addr,word;uint8_t vcd;} keep[A830SleepDdrMaxBcm];
     uint32_t count=0,unnamed=0;
     for(uint32_t i=0;bcm && i<n && i<A830SleepDdrMaxBcm;++i) {
         if(bcm[i].clock || !(bcm[i].word&(A830BcmValid|A830BcmVote)))continue;
-        A830SleepBcm e=bcm[i];
-        if(!e.name[0])e.vcd=(uint8_t)(0xef+(++unnamed));   /* unnamed: last, each its own slot (0xf0..0xff, 16 of them) */
+        Vote e{bcm[i].addr,bcm[i].word,bcm[i].vcd};
+        if(!bcm[i].name[0])e.vcd=(uint8_t)(0xef+(++unnamed));   /* unnamed: last, each its own slot (0xf0..0xff, 16 of them) */
         uint32_t at=count++;
         while(at>0 && keep[at-1].vcd>e.vcd) {keep[at]=keep[at-1];--at;}
         keep[at]=e;

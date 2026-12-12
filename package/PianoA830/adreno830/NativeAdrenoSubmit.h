@@ -162,7 +162,7 @@ class NativeAdrenoSubmit final {
     uint32_t *store_=nullptr;   /* attachReplayStore: NativeAdrenoSubmitJobWords words per job slot */
     uint32_t *keptWords(const Job &job) const {return store_+size_t(&job-jobs_)*NativeAdrenoSubmitJobWords;}
     /* The active jobs in fence order after `from` (sequence numbers), into order[]; returns how many. */
-    uint32_t orderLocked(uint32_t from,uint32_t *order) const;
+    uint32_t orderLocked(uint32_t from,uint8_t *order) const;
     void dropAllLocked(NativeAdrenoRangeMask *ranges,IOReturn *result);
     /* The client range of the latest NativeAdrenoSubmitHistory fences this object issued, at fence % NativeAdrenoSubmitHistory:
      * fence | range << 32 | 1 << 63 (0: none). Written and read under the Ring lock; kept across completion and recovery. */

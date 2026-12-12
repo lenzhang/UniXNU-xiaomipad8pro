@@ -27,6 +27,7 @@
 //  - piano-gpu-suspend=1 (A830Suspend.h): in the power tree once the GPU runs; kOff powers it down (the full slumber), the platform
 //    sleep action lowers its host votes, the wake action puts them back, kOn wakes it;
 //  - "piano-gpu-ceiling" with one slot per caller (PianoGpuCeiling.h), the lowest wins; piano-gpu-ceiling-clients.
+#include "../../include/PianoTemporary.h"
 #include "../../include/PianoDriverDefaults.h"
 #include "PianoDisplayProducer.h"
 #include <IOKit/IOService.h>
@@ -157,7 +158,9 @@ static int exitTraceSysctl(struct sysctl_oid *,void *,int,struct sysctl_req *req
   // so the reserved-but-uncommitted window closes on the producer's next store.
   for(uint32_t seq=1;seq<=end;++seq)
     if(!a830ExitTrace.copy(seq,row))return EAGAIN;
-  char line[224];
+  PianoTemporary<char[224]> lineStorage;
+  if(!lineStorage)return ENOMEM;
+  auto &line=lineStorage.get();
   int n=snprintf(line,sizeof line,"R3DXLOG-v1 record-bytes=%u boot=%llu next=%u lost=%u\n",
                  unsigned(sizeof row),boot,head+1,head-end-unsigned(appendTerminal));
   const size_t headerBytes=pianogpu::snapshotLength(n,sizeof line);
@@ -193,7 +196,9 @@ static int qualLogSysctl(struct sysctl_oid *,void *,int,struct sysctl_req *req) 
   size_t bytes=pianogpu::snapshotLength(n,sizeof header);
   if(!bytes)return EIO;
   int err=SYSCTL_OUT(req,header,bytes);
-  QualLog::Record record;
+  PianoTemporary<QualLog::Record> recordStorage;
+  if(!recordStorage)return ENOMEM;
+  auto &record=recordStorage.get();
   for(uint64_t sequence=bounds.first;!err && sequence<bounds.next;++sequence) {
     irq=IOSimpleLockLockDisableInterrupt(gQualLogLock);
     const bool ok=gQualLog->copy(sequence,record);
@@ -527,10 +532,11 @@ void drainRing(bool bringUp)
   if (drops) IOLog("PianoA830: (%u lines dropped: the ring was full)\n", drops);
 }
 
-void heartbeat()
+__attribute__((noinline)) void heartbeat()
 {
   const uint64_t now = mach_absolute_time();
-  char last[RingBytes] = "-";
+  static char last[RingBytes]; // one heartbeat logger
+  strlcpy(last,"-",sizeof last);
   uint32_t lineNo = 0;
   for (unsigned attempt = 0; attempt < 3; ++attempt) {   // the bring-up thread may be copying it right now
     const uint32_t before = __atomic_load_n(&gSyncSeq, __ATOMIC_ACQUIRE);
@@ -547,7 +553,8 @@ void heartbeat()
   const uint64_t noteSince = __atomic_load_n(&gRunNoteSince, __ATOMIC_RELAXED);
   const uint64_t ms = msOf(now);
   const uint32_t head = __atomic_load_n(&gRing.head, __ATOMIC_RELAXED), tail = __atomic_load_n(&gRing.tail, __ATOMIC_RELAXED);
-  char what[RingBytes + 64], note[48] = "";
+  static char what[RingBytes + 64];
+  char note[48] = "";
   if (state == 1) snprintf(what, sizeof what, "printing line %u for %llu ms (%s)", lineNo, stateMs, last);
   else if (state == 2) snprintf(what, sizeof what, "past line %u for %llu ms: its access (%s)", lineNo, stateMs, last);
   else if (state == 3) snprintf(what, sizeof what, "adreno830_start returned %llu ms ago", stateMs);
@@ -654,7 +661,7 @@ uint64_t gRowEvery;   // 10 s in mach_absolute_time units (set by start())
 
 extern "C" void boot_progress_gpu_rows(const char (*rows)[Adreno830StatusRowBytes], unsigned count)
 {
-  char out[RowSlots][Adreno830StatusRowBytes];
+  static char out[RowSlots][Adreno830StatusRowBytes]; // caller holds the status lock
   bool show[RowSlots] = {};
   const bool running = count && !strncmp(rows[0], "GPU RUN ", 8);
   const uint64_t now = mach_absolute_time();
@@ -688,7 +695,7 @@ namespace {
 // The logger's once-a-second look: a row held back for 10 s is printed now.
 void flushHeldRows()
 {
-  char out[RowSlots][Adreno830StatusRowBytes];
+  static char out[RowSlots][Adreno830StatusRowBytes]; // caller holds the status lock
   bool show[RowSlots] = {};
   const uint64_t now = mach_absolute_time();
   const uintptr_t irq = ringLock();
@@ -1072,7 +1079,8 @@ int sysctlGpuLlccReadback(struct sysctl_oid *oid, void *, int, struct sysctl_req
     else {
       bool stopped = false;
       const Sm8750LlccIo io{&stopped, gpuLlccRead, nullptr, nullptr, nullptr};
-      Sm8750Llcc evidence{};
+      static Sm8750Llcc evidence; // gGpuLlccReadbackLock
+      evidence={};
       const auto status = Sm8750LlccInspectGpu(&io, &evidence);
       gGpuLlccReadback = status == Sm8750LlccOk ? GpuReadback::passed : GpuReadback::failed;
       const auto &t = evidence.trace;
@@ -1276,7 +1284,7 @@ void islandPublish(IOService *service)
 
 // The starter thread, after piano-gpu-delay and before the survey or the bring-up: the read-only line, then with
 // piano-llcc-island=1 (piano-gpu=2) the programming.
-void islandStart(IOService *service, unsigned level)
+__attribute__((noinline)) void islandStart(IOService *service, unsigned level)
 {
   const uint32_t want = bootArg("piano-llcc-island", 4);
   if (bootArg("piano-llcc-audit", 0) == 1 || want == 3 || want == 4) return;
@@ -1386,6 +1394,9 @@ namespace {
 int sysctlGpuRefusals(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 {
   if(req->newptr)return EPERM;
+  PianoTemporary<char[NativeAdrenoResidencyLineBytes]> lineStorage;
+  if(!lineStorage)return ENOMEM;
+  auto &line=lineStorage.get();
   bool any=false;
   for(unsigned entry=0;entry<NativeAdrenoFailureEntries;++entry) {
     for(unsigned row=0;row<NativeAdrenoFailureRows;++row) {
@@ -1401,7 +1412,7 @@ int sysctlGpuRefusals(struct sysctl_oid *,void *,int,struct sysctl_req *req)
   }
   for(unsigned slot=0;slot<NativeAdrenoMaxClients;++slot) {
     for(unsigned closed=0;closed<2;++closed) {
-      char line[NativeAdrenoResidencyLineBytes];
+
       const int count=native_adreno_residency_line(slot,closed!=0,line,sizeof(line)-1);
       if(count<=0)continue;
       const size_t bytes=size_t(count)<sizeof(line)-1?size_t(count):sizeof(line)-2;
@@ -1683,7 +1694,9 @@ int sysctlGpuIdleVotesState(struct sysctl_oid *, void *, int, struct sysctl_req 
   if (req->newptr) return EPERM;
   A830IdleVotesState s = {};
   adreno830_idle_votes_state(&s);
-  char text[512];
+  PianoTemporary<char[512]> textStorage;
+  if(!textStorage)return ENOMEM;
+  auto &text=textStorage.get();
   // gpu-votes-follow: its fields after the idle votes' (their parsers keep working); reason = the DDR choice's
   const int n = snprintf(text, sizeof text, "mode=%u mask=%u applied=%u down=%u blocked=%u downs=%u ups=%u failures=%u down_ms=%llu "
                          "cx_vlvl=%#x mx_vlvl=%#x ddr_kbps=%u follow=%u follow_cpu_mhz=%u follow_blocked=%u reason=%s "
@@ -1785,7 +1798,9 @@ int sysctlGpuIdleP1State(struct sysctl_oid *, void *, int, struct sysctl_req *re
   if (req->newptr) return EPERM;
   A830IdleP1State s = {};
   adreno830_idle_p1_state(&s);
-  char text[256];
+  PianoTemporary<char[256]> textStorage;
+  if(!textStorage)return ENOMEM;
+  auto &text=textStorage.get();
   const int n = snprintf(text, sizeof text, "mode=%u ms=%u phase=%u entries=%u aborts=%u failures=%u wakes=%u blocked=%u "
                          "last_wake_us=%u max_wake_us=%u last_entry_us=%u slept_ms=%llu gx_off=%u gx_on=%u", s.mode, s.ms, s.phase,
                          s.entries, s.aborts, s.failures, s.wakes, s.blocked, s.lastWakeUs, s.maxWakeUs, s.lastEntryUs,
@@ -1852,7 +1867,9 @@ int sysctlGpuBusy(struct sysctl_oid *,void *,int,struct sysctl_req *req)
   if(req->newptr)return EPERM;
   uint64_t v[6];
   if(adreno830_dcvs_busy(v))return SYSCTL_OUT(req,"none\n",6);
-  char line[192];
+  PianoTemporary<char[192]> lineStorage;
+  if(!lineStorage)return ENOMEM;
+  auto &line=lineStorage.get();
   const int n=snprintf(line,sizeof line,"busy_us %llu low_busy_us %llu submits %llu bursts %llu low_submits %llu tops %llu\n",
                        (unsigned long long)(v[0]/1000),(unsigned long long)(v[1]/1000),(unsigned long long)v[2],(unsigned long long)v[3],
                        (unsigned long long)v[4],(unsigned long long)v[5]);
@@ -1979,11 +1996,15 @@ int sysctlGpuRecovery(struct sysctl_oid *,void *,int,struct sysctl_req *req)
   if(req->newptr)return EPERM;
   A830RecoveryStats s{};
   if(!adreno830_recovery_stats(&s))return SYSCTL_OUT(req,"none\n",6);
-  char line[pianogpu::kRecoverySnapshotBytes];
+  PianoTemporary<char[pianogpu::kRecoverySnapshotBytes]> lineStorage;
+  if(!lineStorage)return ENOMEM;
+  auto &line=lineStorage.get();
   const size_t bytes=pianogpu::recoverySnapshot(line,adreno830_recovery_replay_mode(),s,
                                               __atomic_load_n(&gFaultHolds,__ATOMIC_ACQUIRE));
   if(!bytes)return EIO;
-  char event[224];
+  PianoTemporary<char[224]> eventStorage;
+  if(!eventStorage)return ENOMEM;
+  auto &event=eventStorage.get();
   native_adreno_recovery_event(event,sizeof event);
   if(!event[0])return SYSCTL_OUT(req,line,bytes);
   int err=SYSCTL_OUT(req,line,bytes-1); // omit the intermediate NUL
@@ -2032,10 +2053,14 @@ int sysctlGpuPaged(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 int sysctlGpuPt(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 {
   if(req->newptr)return EPERM;
-  NativeAdrenoVmPagedStats s{};
+  PianoTemporary<NativeAdrenoVmPagedStats> sStorage;
+  if(!sStorage)return ENOMEM;
+  auto &s=sStorage.get();
   if(NativeAdrenoVm *vm=NativeAdrenoGpuContextVm())vm->pagedStats(&s);
   for(unsigned row=0;row<4;++row) {
-    char line[200];
+    PianoTemporary<char[200]> lineStorage;
+    if(!lineStorage)return ENOMEM;
+    auto &line=lineStorage.get();
     const int count=NativeAdrenoPagedLine(row,s,line,sizeof(line)-1);
     if(count<=0)break;
     const size_t bytes=size_t(count)<sizeof(line)-1?size_t(count):sizeof(line)-2;
@@ -2242,7 +2267,9 @@ int sysctlGpuSkinProfile(struct sysctl_oid *oid, void *, int, struct sysctl_req 
 int sysctlGpuState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;
-  char line[512];   // gpu-thermal-latch: the state (<= 288) plus the HFI and thermal-hold tail
+  PianoTemporary<char[512]> lineStorage;
+  if(!lineStorage)return ENOMEM;
+  auto &line=lineStorage.get();
   const size_t n = adreno830_gpu_state(line, sizeof line);
   return SYSCTL_OUT(req, line, n + 1 <= sizeof line ? n + 1 : sizeof line);
 }
@@ -2330,7 +2357,9 @@ const char *scanoutName(pianopower::Scanout s)
 void suspendPublish()
 {
   if (!gService) return;
-  char text[480];
+  PianoTemporary<char[480]> textStorage;
+  if(!textStorage)return ;
+  auto &text=textStorage.get();
   snprintf(text, sizeof text, "suspends %u, refused %u%s, votes down %u, vote failures %u, wakes %u (failed %u, over %u ms: %u), longest %u us"
            "; sleep set %s: DDR registered %u, not %u (last: %s); CX %s: registered %u, not %u (last: %s)",
            gSuspend.suspends, gSuspend.refusals, gSuspend.blocked ? " (off for this boot)" : "", gSuspend.voteDowns,
@@ -2440,14 +2469,14 @@ IOReturn sleepSetVote(uint32_t addr, uint32_t sleep, uint32_t wake)
 // chain's bandwidth BCMs), each named by the cmd-db probe; a clock / XO class is left out, one line per address. One verdict line
 // per suspend either way (thread context: the logger thread may not run again before the CPUs park). true: every entry registered
 // (stage 3 rides that verdict).
-bool sleepSetDdr(pianopower::Scanout scanout, bool votesDown)
+__attribute__((noinline)) bool sleepSetDdr(pianopower::Scanout scanout, bool votesDown)
 {
   if (!gSuspendConfig.sleepDdr) return false;
   const unsigned n = gSuspend.suspends + gSuspend.refusals;   // kOff's number ("gpu suspend #n")
   uint32_t usbHost = pianoboot::kDefaultUsbHostLevel;
   PE_parse_boot_argn("piano-usbhost", &usbHost, sizeof usbHost);
   const OSBoolean *quiesced = gUsb ? OSDynamicCast(OSBoolean, gUsb->getProperty("piano-usb-quiesced")) : nullptr;
-  A830SleepBcm bcm[A830SleepDdrMaxBcm]{};
+  static A830SleepBcm bcm[A830SleepDdrMaxBcm]; // serialized PreSleep callback
   uint32_t kbps = 0;
   const uint32_t nbcm = votesDown ? adreno830_sleep_ddr_bcms(bcm, A830SleepDdrMaxBcm, &kbps) : 0;
   // the probe (L2S2P-DDR §3): what cmd-db names the AMC's standing words, read-only, before the gate says anything
@@ -2480,11 +2509,11 @@ bool sleepSetDdr(pianopower::Scanout scanout, bool votesDown)
                     usbHost, kbps, in.ddrHeld ? "" : ", not held");
     return false;
   }
-  A830SleepVote votes[A830SleepDdrMaxBcm]{};
+  static A830SleepVote votes[A830SleepDdrMaxBcm];
   const uint32_t count = A830SleepDdrVotes(bcm, nbcm, votes);
   uint32_t taken = 0;
   IOReturn last = kIOReturnSuccess;
-  char text[200];
+  static char text[200]; // serialized PreSleep callback
   size_t used = 0;
   text[0] = '\0';
   for (uint32_t i = 0; i < count; ++i) {
@@ -2513,7 +2542,7 @@ bool sleepSetDdr(pianopower::Scanout scanout, bool votesDown)
 // is the DDR set's full registration plus the CX-collapse guards (ANALYSIS.md §2's ranked owners): the LLCC island read reserved
 // NOW (collapse resets the board when it is not: C3) and every owner of a CX/MX consumer reporting its hardware down. Any one not
 // down: the set stays exactly as stage 2 left it and one line names the blocker.
-void sleepSetCx(bool votesDown, bool ddrRegistered)
+__attribute__((noinline)) void sleepSetCx(bool votesDown, bool ddrRegistered)
 {
   if (!__atomic_load_n(&gSleepCxOn, __ATOMIC_ACQUIRE)) {
     gSleepSetCxLastVerdict = A830SleepCxOff;
@@ -2774,9 +2803,9 @@ void suspendJoin()
                     "disconnected and no USB host stack, the sleep set's BCMs go into the kernel's DRV2 sleep set (asleep no bandwidth, "
                     "awake the AMC word read at the flush; k27 0086 / 0087 with piano-sleep-rpmh=1)");
     // the probe at boot (L2S2P-DDR §3): what stands in the AMC now, named — the words the sleep set will drop
-    A830SleepBcm standing[A830SleepDdrAmcBcm]{};
+    static A830SleepBcm standing[A830SleepDdrAmcBcm];
     const uint32_t ns = adreno830_amc_standing(standing, A830SleepDdrAmcBcm);
-    char text[360];
+    static char text[360];
     size_t used = 0;
     text[0] = '\0';
     for (uint32_t i = 0; i < ns; ++i) {

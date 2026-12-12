@@ -178,7 +178,7 @@ private:
     ArmSmmu4KIo io_{};                /* config_.io, copied */
     ArmSmmu4KIo table_io_{};          /* the VM's TLB I/O: io_ plus the TLB sync budget */
     NativeAdrenoSmmuProgrammer programmer_{};
-    A830SmmuSurvey survey_{};
+    A830SmmuSurvey survey_{}, pendingSurvey_{};
     A830SmmuFailure failure_{};
     Bank banks_[MaxBanks]{};
     A830SmmuStream streams_[MaxStreams]{};

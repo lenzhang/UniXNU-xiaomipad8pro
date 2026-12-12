@@ -195,12 +195,13 @@ uint8_t A830SelfTest::checkV4(A830CoherenceResult *result,A830SelfTestFailure *f
     uint64_t far=0;
     if(env_.vm.faults)env_.vm.faults(env_.vm.cookie,&far);   /* forget anything earlier */
     volatile uint32_t *out=env_.scratch+A830SelfTestScratchV4/4;
-    uint64_t src[A830SelfTestV4Words],dst[A830SelfTestV4Words];
+    static_assert(A830SelfTestV4Words<=A830SelfTestV9Lines);
+    auto &src=copySource_,&dst=copyDest_;
     for(unsigned i=0;i<A830SelfTestV4Words;++i) {
         out[i]=0;src[i]=page.iova+4*i;dst[i]=env_.scratch_iova+A830SelfTestScratchV4+4*i;
     }
     barrier();
-    uint32_t words[A830SelfTestV4Words*6+4];
+    static uint32_t words[A830SelfTestV4Words*6+4];
     const size_t count=copyWords(src,dst,A830SelfTestV4Words,false,words,sizeof words/sizeof words[0]);
     uint32_t seq=0;
     const IOReturn waited=fenced(words,count,&seq,nullptr,failure,A830S8StepV4);
@@ -221,7 +222,7 @@ uint8_t A830SelfTest::checkV9a(A830CoherenceResult *result,A830SelfTestFailure *
 {
     if(!mapped(&page,A830SelfTestMapCoherentRo))return A830CohFail;
     volatile uint32_t *out=env_.scratch+A830SelfTestScratchV9a/4;
-    uint64_t src[A830SelfTestV9Lines],dst[A830SelfTestV9Lines];
+    auto &src=copySource_,&dst=copyDest_;
     for(unsigned line=0;line<A830SelfTestV9Lines;++line) {
         src[line]=page.iova+line*A830SelfTestLineBytes;dst[line]=env_.scratch_iova+A830SelfTestScratchV9a+4*line;
     }
@@ -259,8 +260,8 @@ uint8_t A830SelfTest::checkV9b(A830CoherenceResult *result,A830SelfTestFailure *
     uint32_t sum=0;
     for(unsigned line=0;line<A830SelfTestV9Lines;++line)sum+=page.cpu[line*stride];   /* the lines are now in the cache */
     (void)sum;
-    uint64_t dst[A830SelfTestV9Lines];
-    uint32_t values[A830SelfTestV9Lines];
+    auto &dst=copyDest_;
+    auto &values=fillValues_;
     for(unsigned line=0;line<A830SelfTestV9Lines;++line) {dst[line]=page.iova+line*A830SelfTestLineBytes;values[line]=v9bNew(line);}
     static uint32_t words[A830SelfTestV9Lines*4+4];
     const size_t count=fillWords(dst,values,A830SelfTestV9Lines,words,sizeof words/sizeof words[0]);

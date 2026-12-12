@@ -136,6 +136,7 @@ class NativeAdrenoVm final {
     size_t class_spans_[16]{};   /* ranges_ per alias class, so a map counts the other classes without a walk */
     NativeAdrenoPhysPageIndex phys_index_;
     bool phys_index_degraded_=false;
+    IOReturn syncMap();
     bool physicalOwner(uint64_t page,uint32_t &owner) const;
     bool preflightIndexed(const NativeAdrenoMemory &,unsigned alias_class) const;
     void indexMapping(const Mapping &);

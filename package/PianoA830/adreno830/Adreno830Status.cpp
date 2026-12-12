@@ -655,7 +655,8 @@ unsigned meterLine(const MeterWindow &w,const Adreno830StatusClients *c,uint32_t
 
 void adreno830_status_meter(void)
 {
-    char line[Adreno830StatusMeterBytes],second[Adreno830StatusMeterBytes];
+    // Only the periodic DCVS meter writes these lines.
+    static char line[Adreno830StatusMeterBytes],second[Adreno830StatusMeterBytes];
     bool write=false,writeSecond=false;
     /* The diagnostic pages only (pagani-gpu-status 2 or 3, what the test images run): the default log stays as it was. */
     const bool logging=adreno830_status_current_mode()>=2 && boot_progress_trace_enabled()!=0;
@@ -716,7 +717,7 @@ void adreno830_status_vm(uint64_t bytes)
 void adreno830_status_publish(void)
 {
     const unsigned mode=__atomic_load_n(&overlayMode,__ATOMIC_RELAXED);
-    char rows[Adreno830StatusRows][Adreno830StatusRowBytes];
+    static char rows[Adreno830StatusRows][Adreno830StatusRowBytes]; // under lock()
     /* The user-space report page replaces the diagnostic page once the plugin reported something (mode 3). */
     char report[3][Adreno830StatusRowBytes]={};
     const unsigned reported=mode==3?native_adreno_report_rows(report):0;
