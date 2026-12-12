@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 import uuid
+import zlib
 
 import qualify_nvram_pathb as q
 
@@ -164,8 +165,29 @@ class GeometryTests(unittest.TestCase):
         header = bytearray(C.read_at(self.disk, DISK_BLOCKS - 1, 1))
         header[16] ^= 1
         C.write_at(self.disk, DISK_BLOCKS - 1, header)
-        with self.assertRaisesRegex(q.Stop, 'GPT or Data binding'):
-            q.build_slots(self.geometry(), self.rec, self.work)
+        with self.assertRaisesRegex(q.Stop, 'GPT header'):
+            self.geometry()
+
+    def test_do_not_follow_bad_array_pointers_or_read_past_bad_crc(self):
+        header = bytearray(C.read_at(self.disk, 1, 1))
+        struct.pack_into('<Q', header, 72, 100)
+        struct.pack_into('<I', header, 16, 0)
+        struct.pack_into('<I', header, 16, zlib.crc32(header[:92]))
+        C.write_at(self.disk, 1, header)
+        reads = []
+
+        def read(at, count):
+            reads.append(at)
+            return C.read_at(self.disk, at, count)
+
+        with self.assertRaisesRegex(q.Stop, 'GPT array overlaps'):
+            q.geometry(read, DISK_BLOCKS, self.rec)
+        self.assertEqual(reads, [1, DISK_BLOCKS - 1])
+        gpt_esp(self.disk)
+        C.write_at(self.disk, 2, b'bad')
+        with self.assertRaisesRegex(q.Stop, 'GPT array CRC'):
+            q.geometry(read, DISK_BLOCKS, self.rec)
+        self.assertEqual(reads[2:], [1, DISK_BLOCKS - 1, 2])
 
     def test_missing_binary_markers_and_admitted_args(self):
         with self.assertRaisesRegex(q.Stop, 'KC marker and receipt=False'):
@@ -295,6 +317,14 @@ class GeometryTests(unittest.TestCase):
             maint.write_blocks(layout, 'sda36', 36, C.DATA_FIRST, C.DATA_LAST - C.DATA_FIRST + 1,
                                C.NVRAM_FIRST - C.DATA_FIRST, bytes(len(payload)), payload, 'fixture')
             transfer.assert_called_once()
+            for count in (1, 3, 17, 256):
+                data = bytes(count * q.B)
+                maint.write_blocks(layout, 'sda35', 35, ESP_START, ESP_BLOCKS, 11, data, data, 'fixture')
+                script = commands.pop()
+                self.assertIn(f'of=/dev/sda35 bs=4096 seek=11 count={count} conv=notrunc,fsync', script)
+                self.assertEqual(script.count(f'h /dev/sda35 11 {count})'), 2)
+                self.assertIn(f'h /dev/sda {ESP_START + 11} {count})', script)
+                self.assertIn(f'h /dev/sda {C.NVRAM_FIRST} 8)', script)
             with self.assertRaisesRegex(q.Stop, 'unexpected geometry'):
                 maint.write_blocks(layout, 'sda36', 36, C.DATA_FIRST, 4, 0, bytes(len(payload)), payload, 'fixture')
         self.assertEqual(len(commands), 1)

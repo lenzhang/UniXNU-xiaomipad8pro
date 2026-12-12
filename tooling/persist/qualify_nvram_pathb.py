@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 import uuid
+import zlib
 
 import common
 import nvram_path_b
@@ -134,11 +135,28 @@ def geometry(read, total, record, disk_guid=None):
     ident = uuid.UUID(bytes_le=main[56:72])
     need(not disk_guid or ident == disk_guid, 'LUN 0 GPT GUID differs from the expected unit')
     tables = []
-    for header in (main, backup):
+    for here, other, header in ((1, total - 1, main), (total - 1, 1, backup)):
+        length, crc = struct.unpack_from('<II', header, 12)
+        current, alternate, first, last = struct.unpack_from('<QQQQ', header, 24)
+        # Never follow an unchecked array pointer into a partition. The C
+        # codec repeats these checks against the sparse capture before use.
+        need(92 <= length <= B and crc == zlib.crc32(header[:16] + bytes(4) + header[20:length]) and
+             (current, alternate) == (here, other) and header[56:72] == ident.bytes_le and
+             2 <= first <= last < total - 1, 'GPT header integrity or geometry mismatch')
         at, count, stride = struct.unpack_from('<QII', header, 72)
         need(header[:8] == b'EFI PART' and 0 < count <= 512 and
              128 <= stride <= B and not stride & (stride - 1), 'unreadable GPT entry geometry')
-        tables.append(capture(at, (count * stride + B - 1) // B)[:count * stride])
+        span = (count * stride + B - 1) // B
+        need((2 <= at and at + span <= first) if here == 1 else (last < at and at + span <= here),
+             'GPT array overlaps usable space')
+        table = capture(at, span)[:count * stride]
+        need(zlib.crc32(table) == struct.unpack_from('<I', header, 88)[0], 'GPT array CRC mismatch')
+        bounds = first, last, count, stride
+        if here == 1:
+            primary_bounds = bounds
+        else:
+            need(bounds == primary_bounds, 'GPT copies disagree on usable space or entry geometry')
+        tables.append(table)
     need(tables[0] == tables[1], 'the primary and backup GPT entries differ')
     entries = []
     for i, at in enumerate(range(0, len(tables[0]), stride), start=1):
@@ -146,7 +164,8 @@ def geometry(read, total, record, disk_guid=None):
         if any(row[:16]):
             need(any(row[16:32]), 'occupied GPT entry has no partition GUID')
             first, last = struct.unpack_from('<QQ', row, 32)
-            label = row[56:128].decode('utf-16-le').split('\0', 1)[0]
+            need(primary_bounds[0] <= first <= last <= primary_bounds[1], 'GPT entry outside usable space')
+            label = row[56:128].decode('utf-16-le', errors='replace').split('\0', 1)[0]
             entries.append((i, row[:16], label, first, last + 1))
 
     store = record['store']
@@ -380,8 +399,8 @@ class Maintenance:
         # The same shell invocation rechecks the live GPT, Data header, and
         # tail bytes before opening the partition node for the only raw write.
         checks = []
-        for (at, count), data in layout['captures'].items():
-            checks.append(f'[ "$(h /dev/{self.disk} {at} {count})" = {digest(data)} ]')
+        for (at, span), data in layout['captures'].items():
+            checks.append(f'[ "$(h /dev/{self.disk} {at} {span})" = {digest(data)} ]')
         partition = f'/dev/{node}'
         disksize = layout['blocks'] * B
         commands = [
