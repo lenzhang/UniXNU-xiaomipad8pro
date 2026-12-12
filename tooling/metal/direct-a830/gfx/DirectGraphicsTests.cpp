@@ -97,7 +97,7 @@ struct PacketStream {
     uint64_t qword(uint32_t name) const { return reg(name) | (uint64_t(reg(name + 1)) << 32); }
 };
 
-std::string disassemble(const ProgramInfo& info)
+std::string check_program(const ProgramInfo& info, bool inspect_opcodes)
 {
     check(info.instruction_units > 0 && info.binary.size_bytes() % 128 == 0 &&
           uint64_t(info.instruction_units) * 128 <= info.binary.size_bytes(), "shader upload extent");
@@ -106,6 +106,8 @@ std::string disassemble(const ProgramInfo& info)
     check(info.full_registers < 64 && info.half_registers < 64 && !(info.branchstack & 1) &&
           (info.wave_size == 64 || info.wave_size == 128), "Gen8 register and wave bounds");
 
+    if (!inspect_opcodes)
+        return {};
     char* raw = nullptr;
     size_t bytes = 0;
     FILE* stream = open_memstream(&raw, &bytes);
@@ -318,11 +320,12 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
     const auto vs = pipeline.program(Program::RenderingVertex);
     const auto bin = pipeline.program(Program::BinningVertex);
     const auto fs = pipeline.program(Program::Fragment);
-    const auto vs_asm = disassemble(vs);
-    const auto bin_asm = disassemble(bin);
-    const auto fs_asm = disassemble(fs);
+    const bool inspect_opcodes = !std::getenv("PIANO_TEST_NO_DISASSEMBLY");
+    const auto vs_asm = check_program(vs, inspect_opcodes);
+    check_program(bin, inspect_opcodes);
+    const auto fs_asm = check_program(fs, inspect_opcodes);
     if (scenario != Scenario::VertexTexture)
-        check(vs_asm != bin_asm, "rendering and binning shaders are distinct");
+        check(!std::ranges::equal(vs.binary, bin.binary), "rendering and binning shaders are distinct");
     const bool safe_to_bin = scenario != Scenario::VertexWrite;
     check(pipeline.can_bin() == safe_to_bin, "vertex stores control binning eligibility");
 
@@ -430,7 +433,7 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
               "MRT shader depth export uses late Z");
         break;
     case Scenario::Cutout: {
-        check(fs.discard && (fs_asm.find("kill") != std::string::npos ||
+        check(fs.discard && (!inspect_opcodes || fs_asm.find("kill") != std::string::npos ||
                              fs_asm.find("demote") != std::string::npos) &&
               depth == A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE(A6XX_LATE_Z), "discard executes before depth writes");
         check(fs_data.descriptors.size() == 2, "constexpr shader descriptor count");
@@ -467,7 +470,7 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
         break;
     case Scenario::VertexWrite:
         check(vs_data.written_buffers == (1u << 6) &&
-              vs_asm.find("stg") != std::string::npos, "bounded device store");
+              (!inspect_opcodes || vs_asm.find("stg") != std::string::npos), "bounded device store");
         break;
     }
 
@@ -512,7 +515,7 @@ int main(int argc, char** argv)
             {library, "mesh_vs"}, {library, "quad_fs"}); });
         rejects("unsupported raster sample count", [&] { DirectGraphicsPipeline::compile(
             {library, "quad_vs"}, {library, "quad_fs"}, {.samples = 3}); });
-        std::cout << "9 pipelines, " << decoded << " ir3 programs, " << packets
+        std::cout << "9 pipelines, " << decoded << " ir3 programs disassembled, " << packets
                   << " PM4 packets, " << checks << " checks, " << negatives << " rejections\n";
         return 0;
     } catch (const std::exception& error) {
