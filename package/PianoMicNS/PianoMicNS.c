@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, UniXNU contributors (the AudioServerPlugIn skeleton: UniXNU-sheng hal/ShengAudioPlugIn.c) and Leo Zhang.
-// "Mic (noise reduced)": a Core Audio AudioServerPlugIn with one input device that runs RNNoise (third_party/rnnoise, BSD-3-Clause)
-// on the tablet's raw microphone (the private evidence notes MIC-NS.md section 8). Any recording app can pick it as its input (QuickTime,
-// Voice Memos through the default input, FaceTime-style VPIO apps on top of it); PianoAudio's own "Mic" stays raw and the default.
+// "Mic (noise reduced)": a Core Audio AudioServerPlugIn with one input device following the live ADSP backend
+// with RNNoise fallback (the private evidence notes MIC-NS.md section 8). Any recording app can pick it as its input (QuickTime,
+// Voice Memos through the default input, FaceTime-style VPIO apps on top of it); PianoAudio's own "Mic" stays the default.
 // Objects: the plug-in (1), the device (2), its mono input stream (3); no controls (the Mic's own mute and level apply, see below).
 //   frames   PianoAudio's microphone tap (package/PianoAudio/AudioTap.h): the service "piano-mic-tap", opened at the first StartIO
 //            and closed at the last StopIO (an open tap holds the kernel's capture plan up, so the microphone runs only while
@@ -103,7 +103,7 @@ static kern_return_t tapOpen(void) {
         IOServiceClose(gConnect); gConnect = 0; return kIOReturnUnsupported;
     }
     gTap = h;
-    os_log_error(gLog, "PianoMicNS: tap: open: clients %u opens %u run %u written %llu periods %u", h->clients, h->opens, h->run,
+    os_log_error(gLog, "PianoMicNS: tap: open: clients %u opens %u run %u written %llu periods %u", h->clients, h->opens, audio_tap_run(h) & PIANO_TAP_GENERATION,
                  (unsigned long long)audio_tap_written(h), h->periods);
     return KERN_SUCCESS;
 }
@@ -122,10 +122,12 @@ static void report(const char *event) {
     const double cpu = audio_s > 0 ? ticksToUs(s->proc_ticks) / 1e6 / audio_s * 100.0 : 0;
     const double io_us = s->reads ? ticksToUs(s->read_ticks) / (double)s->reads : 0;
     const double nr = s->out_squares > 0 && s->in_squares > 0 ? 10.0 * __builtin_log10(s->in_squares / s->out_squares) : 0;
-    os_log_error(gLog, "PianoMicNS: %{public}s: reads %llu delivered %llu startup %llu missing %llu muted %llu blocks %llu drops %llu "
+    os_log_error(gLog, "PianoMicNS: %{public}s: backend=%{public}s switches=%llu passed=%llu rnnoise-calls=%llu "
+                 "reads %llu delivered %llu startup %llu missing %llu muted %llu drops %llu "
                  "repeats %llu anchors %llu runs %llu changes %llu lapped %llu excess %llu fill %u first-sound %llu rnnoise-us %.1f max %.1f "
                  "cpu %.2f%% read-us %.1f max %.1f vad %.3f in-over-out-db %.1f spatial %llu solo %llu lag %u cycles %llu", event,
-                 s->reads, s->delivered, s->startup, s->missing, s->muted, s->blocks, s->drops, s->repeats, s->anchors, s->runs, s->changes,
+                 micns_backend_name(gCore.backend), s->switches, s->pass_frames, s->blocks,
+                 s->reads, s->delivered, s->startup, s->missing, s->muted, s->drops, s->repeats, s->anchors, s->runs, s->changes,
                  s->lapped, s->excess, gTap ? micns_fill(&gCore) : 0, s->first_sound, us, ticksToUs(s->proc_max_ticks), cpu, io_us,
                  ticksToUs(s->read_max_ticks), s->blocks ? s->vad_sum / (double)s->blocks : 0, nr, s->spatial, s->solo, s->lag, gIoCycles);
 }
@@ -456,7 +458,9 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         gProducedStart = gProducedEnd = start;
         gProducedValid = 1;
     }
+    const MicNsBackend before = gCore.backend;
     if (end > gProducedEnd) produce(end);
+    if (before != gCore.backend) report("switch");
     if (gProducedEnd - gProducedStart > kRingFrames) gProducedStart = gProducedEnd - kRingFrames;
     for (UInt32 i = 0; i < frames; ++i) {
         const uint64_t s = start + i;

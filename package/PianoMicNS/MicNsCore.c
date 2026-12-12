@@ -20,18 +20,26 @@ static uint32_t tap_layout(const PianoTapHeader *tap)
 }
 static uint64_t now(const MicNs *m) {return m->ticks ? m->ticks() : 0;}
 
-static void prime_state(DenoiseState *st)
+const char *micns_backend_name(MicNsBackend backend)
 {
-    float in[MICNS_BLOCK] = {0}, out[MICNS_BLOCK];
-    (void)rnnoise_process_frame(st, out, in);
+    return backend == MicNsAdsp ? "adsp-fluence" : backend == MicNsRnnoise ? "cpu-rnnoise" : "raw";
+}
+
+static MicNsBackend backend_for(const MicNs *m, uint32_t run)
+{
+    const uint32_t flags = run & ~PIANO_TAP_GENERATION;
+    if (flags == PIANO_TAP_FLUENCE) return MicNsAdsp;
+    if (flags == PIANO_TAP_RAW || !m->st) return MicNsPassthrough;
+    return MicNsRnnoise;
 }
 
 static void new_state(MicNs *m)
 {
     if (m->st) {rnnoise_destroy(m->st); m->st = 0;}
-    if (m->bypass) return;
-    m->st = rnnoise_create(0);
-    if (m->st) prime_state(m->st);
+    /* rnnoise_create initializes the FFT and recurrent buffers. Keep this
+     * fallback ready off the IO thread, without a dummy inference. */
+    if (!m->bypass) m->st = rnnoise_create(0);
+    m->backend = backend_for(m, m->tap ? audio_tap_run(m->tap) : 0);
 }
 
 int micns_init(MicNs *m, const PianoTapHeader *tap, int bypass, uint64_t (*ticks)(void))
@@ -84,15 +92,21 @@ uint32_t micns_fill(const MicNs *m)
     return (uint32_t)raw + m->block_fill + fifo_fill(m);
 }
 
-static void anchor(MicNs *m, uint64_t written)
+static void anchor(MicNs *m)
 {
-    if (m->anchored && m->st) {
-        /* A discontinuity discards the denoiser's history as well as the queued PCM. */
-        rnnoise_reset(m->st);
-        prime_state(m->st);
+    /* Read the run before written. If it changes during the snapshot or a
+     * subsequent copy, pull discards that chunk before processing it. */
+    m->run = audio_tap_run(m->tap);
+    m->cursor = audio_tap_written(m->tap);
+    const MicNsBackend next = backend_for(m, m->run);
+    if (m->backend != next) {
+        ++m->s.switches;
+        m->backend = next;
+        m->s.blocks = m->s.proc_ticks = m->s.proc_max_ticks = 0;
+        m->s.vad_sum = m->s.in_squares = m->s.out_squares = 0;
+        m->s.spatial = m->s.solo = m->s.lag = 0;
     }
-    m->cursor = written;
-    m->run = __atomic_load_n(&m->tap->run, __ATOMIC_ACQUIRE);
+    if (m->anchored && next == MicNsRnnoise) rnnoise_reset(m->st);
     m->channels = tap_layout(m->tap);
     m->anchored = 1;
     m->primed = 0;
@@ -169,11 +183,10 @@ static void process_block(MicNs *m)
     float out[MICNS_BLOCK];
     const float *src = m->pick == 2 ? m->block1 : m->block;
     /* the spatial stage needs the pair (stereo, or the quad's samples 0 and 1) and the denoiser */
-    const int stereo = (m->channels == 2u || m->channels == 4u) && m->st != 0;
+    const int stereo = m->channels == 2u || m->channels == 4u;
     const float gain = stereo ? spatial_gain(m) : 1.0f;
     const uint64_t t0 = now(m);
-    if (m->st) m->s.vad_sum += rnnoise_process_frame(m->st, out, src);
-    else memcpy(out, src, sizeof out);
+    m->s.vad_sum += rnnoise_process_frame(m->st, out, src);
     if (m->ticks) {
         const uint64_t d = now(m) - t0;
         m->s.proc_ticks += d;
@@ -206,6 +219,21 @@ static void push(MicNs *m, int16_t a, int16_t b)
     if (m->block_fill == MICNS_BLOCK) process_block(m);
 }
 
+/* The ADSP and raw paths only convert the first channel to HAL scale.
+ * No block accumulation, spatial search, energy pass or inference timer. */
+static void passthrough(MicNs *m, const int16_t *src, uint32_t n, uint32_t stride)
+{
+    if (fifo_fill(m) + n > MICNS_FIFO) {
+        m->tail += fifo_fill(m) + n - MICNS_FIFO;
+        ++m->s.excess;
+    }
+    for (uint32_t i = 0; i < n; ++i)
+        m->fifo[(uint32_t)(m->head + i) & FIFO_MASK] = src[i * stride] * (1.0f / 32768.0f);
+    m->last = src[(n - 1u) * stride];
+    m->head += n;
+    m->s.pass_frames += n;
+}
+
 /* Process the unread frames in one snapshot so a moving writer cannot prolong the read. The anchor's layout is fixed for the whole
  * pull: the chunk's frame capacity and the copy agree on it, and audio_tap_read refuses (and the pull re-anchors) when the writer
  * flipped the layout before or mid-copy — so no torn layout's samples are pushed and nothing is written past the chunk's end.
@@ -218,14 +246,16 @@ static int pull(MicNs *m)
     uint64_t pending = audio_tap_written(m->tap) - m->cursor;
     while (pending) {
         const uint32_t n = pending > frames ? frames : (uint32_t)pending;
-        if (!audio_tap_read(m->tap, m->cursor, chunk, n, channels, (uint32_t)(sizeof chunk / sizeof chunk[0]))) {
+        if (!audio_tap_read(m->tap, m->cursor, chunk, n, channels, (uint32_t)(sizeof chunk / sizeof chunk[0])) ||
+            audio_tap_run(m->tap) != m->run) {
             m->s.lapped++;
-            anchor(m, audio_tap_written(m->tap));
+            anchor(m);
             return -1;
         }
         m->cursor += n;
         pending -= n;
-        if (channels == 2u) for (uint32_t i = 0; i < n; ++i) push(m, chunk[2 * i], chunk[2 * i + 1]);
+        if (m->backend != MicNsRnnoise) passthrough(m, chunk, n, channels);
+        else if (channels == 2u) for (uint32_t i = 0; i < n; ++i) push(m, chunk[2 * i], chunk[2 * i + 1]);
         else if (channels == 4u) for (uint32_t i = 0; i < n; ++i) push(m, chunk[4 * i], chunk[4 * i + 1]);
         else for (uint32_t i = 0; i < n; ++i) push(m, chunk[i], chunk[i]);
     }
@@ -248,11 +278,11 @@ uint32_t micns_read(MicNs *m, float *out, uint32_t n)
         return 0;
     }
     const uint64_t w = audio_tap_written(m->tap);
-    const uint32_t run = __atomic_load_n(&m->tap->run, __ATOMIC_ACQUIRE);
-    if (!m->anchored) anchor(m, w);
-    else if (run != m->run) {m->s.runs++; anchor(m, w);}
-    else if (tap_layout(m->tap) != m->channels) {m->s.changes++; anchor(m, w);}   /* mono mix <-> the pair: re-index */
-    else if (w - m->cursor > PIANO_TAP_FRAMES - 2u * MICNS_BLOCK) {m->s.lapped++; anchor(m, w);}
+    const uint32_t run = audio_tap_run(m->tap);
+    if (!m->anchored) anchor(m);
+    else if (run != m->run) {m->s.runs++; anchor(m);}
+    else if (tap_layout(m->tap) != m->channels) {m->s.changes++; anchor(m);}   /* mono mix <-> the pair: re-index */
+    else if (w - m->cursor > PIANO_TAP_FRAMES - 2u * MICNS_BLOCK) {m->s.lapped++; anchor(m);}
     uint32_t total = micns_fill(m);
     const uint32_t target = served + MICNS_RESERVE;
     if (m->primed) {
@@ -274,7 +304,11 @@ uint32_t micns_read(MicNs *m, float *out, uint32_t n)
             slip = m->avg > m->setpoint + (int32_t)MICNS_BAND * 64 ? 1 : m->avg < m->setpoint - (int32_t)MICNS_BAND * 64 ? -1 : 0;
         }
         if (slip > 0 && audio_tap_written(m->tap) != m->cursor) {m->cursor++; m->s.drops++;}   /* the device reads slower: one less */
-        if (pull(m) == 0 && slip < 0) {push(m, m->last, m->last1); m->s.repeats++;}          /* it reads faster: one repeated */
+        if (pull(m) == 0 && slip < 0) {
+            if (m->backend == MicNsRnnoise) push(m, m->last, m->last1);
+            else passthrough(m, &m->last, 1, 1);
+            m->s.repeats++;
+        }
     } else {
         (void)pull(m);
         total = micns_fill(m);
@@ -289,6 +323,7 @@ uint32_t micns_read(MicNs *m, float *out, uint32_t n)
             m->samples = 0;
         }
     }
+    if (audio_tap_run(m->tap) != m->run) {m->s.runs++; anchor(m);}
     if (m->primed) {
         const uint32_t have = fifo_fill(m);
         got = have < served ? have : served;

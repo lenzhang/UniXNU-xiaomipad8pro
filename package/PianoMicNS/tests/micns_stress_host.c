@@ -212,7 +212,8 @@ static void test_stream(uint32_t n, int stereo, int bypass)
     const uint64_t written = audio_tap_written(tap);
     CHECK(core.s.delivered == consumed && written == consumed + MICNS_RESERVE + n);
     CHECK(core.s.startup == 2u * n && core.s.prime_target == MICNS_RESERVE + n);
-    CHECK(core.s.blocks * MICNS_BLOCK + core.block_fill == consumed + MICNS_RESERVE);
+    CHECK(core.s.blocks * MICNS_BLOCK + core.block_fill + core.s.pass_frames == consumed + MICNS_RESERVE);
+    CHECK(bypass ? !core.s.blocks && !core.block_fill : !core.s.pass_frames);
     if (check_tags) CHECK(tagged_frames == core.s.blocks * MICNS_BLOCK);
     check_tags = 0;
     CHECK(core.s.anchors == 1 && !core.s.excess && !core.s.lapped);
@@ -304,6 +305,54 @@ static void test_capture_restart(void)
     CHECK(!allocations);
 }
 
+// Drive the kernel publisher and the real capture_period -> HAL core together.
+// Count every rnnoise_process_frame, including any accidental warm-up calls.
+static void test_offload(void)
+{
+    PianoTapHeader *tap = &devices[0].header;
+    audio_tap_init(tap);
+    open_stereo(tap);
+    tap->run = PIANO_TAP_GENERATION;   // wrapping the counter must not carry into the mode
+    live.ns_running = 1;
+    capture_backend(&live, 1, MicNsFluence);
+    CHECK(audio_tap_run(tap) == PIANO_TAP_FLUENCE);
+    const unsigned cold = noise_calls;
+    CHECK(!micns_init(&core, tap, 0, NULL) && !micns_start(&core, tap));
+    CHECK(core.st && core.backend == MicNsAdsp && noise_calls == cold);
+    const unsigned allocated = allocation_calls;
+    const uint32_t n = 333;
+    for (iteration = 0; iteration < 96; ++iteration) {
+        const int mode = iteration % 3 == 0 ? MicNsFluence : iteration % 3 == 1 ? MicNsCpu : MicNsRaw;
+        // The preference can still be Fluence after a refused START.
+        live.ns_running = mode == MicNsFluence;
+        shared.capturing = 1;
+        capture_backend(&live, 1, mode == MicNsCpu ? MicNsFluence : mode);
+        const unsigned before = noise_calls;
+        CHECK(!read_core(n) && !core.block_fill && !micns_fill(&core));
+        const char *name = mode == MicNsFluence ? "adsp-fluence" : mode == MicNsCpu ? "cpu-rnnoise" : "raw";
+        CHECK(!strcmp(micns_backend_name(core.backend), name));
+        const uint64_t first = audio_tap_written(tap);
+        feed_stereo(tap, MICNS_RESERVE + n);
+        CHECK(read_core(n) == n);
+        if (mode == MicNsCpu) {
+            CHECK(noise_calls == before + 5 && core.s.blocks == 5 && core.s.spatial == 5);
+            CHECK(core.block_fill == n);
+        } else {
+            CHECK(noise_calls == before && !core.s.blocks && !core.s.spatial && !core.s.proc_ticks && !core.block_fill);
+            for (uint32_t i = 0; i < n; ++i) CHECK(pcm[i] == tag(first + i) / 32768.0f);
+        }
+        // Leave queued data under the old tag. Never process it under the new one.
+        feed_stereo(tap, 2 * MICNS_BLOCK);
+        capture_down(&live);
+        CHECK(!shared.mic_ns_active && !(audio_tap_run(tap) & PIANO_TAP_FLUENCE));
+        CHECK(allocation_calls == allocated);
+    }
+    CHECK(core.s.switches == 95 && !core.s.missing);
+    CHECK(audio_live_tap_client(&shared, -1) == 0);
+    micns_free(&core);
+    CHECK(!allocations);
+}
+
 const PianoTapHeader *piano_micns_test_tap;
 int piano_micns_test_bypass;
 void *PianoMicNS_Create(CFAllocatorRef allocator, CFUUIDRef type);
@@ -358,13 +407,15 @@ static void test_hal_churn(void)
         // The first primed read crosses the 16384-frame HAL cache boundary after 31 frames.
         const uint64_t sample = 16384u - n - 31u;
         PianoTapHeader *tap = &devices[(iteration / 2u) % COUNT(devices)].header;
+        const int hardware = iteration % 4u == 3u;
         const int bypass = iteration % 2u;
-        piano_micns_test_bypass = bypass;
+        audio_tap_set_run(tap, 1, hardware ? PIANO_TAP_FLUENCE : 0);
+        piano_micns_test_bypass = bypass && !hardware;
         piano_micns_test_tap = tap;
         feed_mono(tap, MICNS_RESERVE + n, square, 32767, 0); // unread history from before StartIO
         const unsigned previous_calls = noise_calls;
         CHECK((*driver)->StartIO(driver, 2, 1) == 0 && (*driver)->StartIO(driver, 2, 2) == 0);
-        CHECK(bypass ? allocations == 0 : allocations > 0);
+        CHECK(piano_micns_test_bypass ? allocations == 0 : allocations > 0);
         check_format(rates[iteration % COUNT(rates)]);
         read_hal(1, sample, n);
         check_zero(0, n);
@@ -391,6 +442,16 @@ static void test_hal_churn(void)
         read_hal(2, sample + 4u * n, n);
         if (bypass) for (uint32_t i = 0; i < n; ++i) CHECK(pcm[i] == tag(first + 3u * n + i) / 32768.0f);
 
+        if (hardware) {
+            CHECK(noise_calls == previous_calls);
+            const unsigned allocs = allocation_calls;
+            audio_tap_set_run(tap, 1, 0);
+            read_hal(2, sample + 5u * n, n);
+            check_zero(0, n);
+            feed_mono(tap, MICNS_RESERVE + n, square, 32767, 0);
+            read_hal(2, sample + 6u * n, n);
+            CHECK(noise_calls > previous_calls && allocation_calls == allocs);
+        }
         CHECK((*driver)->StopIO(driver, 2, 2) == 0 && allocations == 0);
         read_hal(2, sample + 4u * n, n); // even the previously cached input time is silent after StopIO
         check_zero(0, n);
@@ -416,8 +477,10 @@ int main(void)
     test_floats();
     scenario = "tap capture restart";
     test_capture_restart();
+    scenario = "live Fluence / refused Fluence / raw";
+    test_offload();
     scenario = "HAL start/stop, format, mute and gain";
     test_hal_churn();
-    printf("PASS micns stress: %u checks, 128 HAL cycles, %zu read sizes\n", checks, COUNT(sizes));
+    printf("PASS micns stress: %u checks, 96 backend runs, 128 HAL cycles, %zu read sizes\n", checks, COUNT(sizes));
     return 0;
 }

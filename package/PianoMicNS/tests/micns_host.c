@@ -456,7 +456,7 @@ static void testAllocationFailure(void)
         CHECK(micns_start(&core, tap) == -1 && core.st == NULL);
         Writer w = {0, (double)sim_us, 0, 1, 0, constant, 0, 11, 0, 0, 0, 0, 0, 0};
         Result r = run(&w, 512, 0.2, 0, 0, 0);
-        CHECK(r.out2 > 0.0 && core.s.blocks && core.s.missing == 0);
+        CHECK(r.out2 > 0.0 && core.s.pass_frames && !core.s.blocks && core.s.missing == 0);
     }
     fail_allocation = 0;
     CHECK(micns_start(&core, tap) == 0 && core.st);

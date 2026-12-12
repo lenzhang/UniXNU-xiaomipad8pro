@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (c) 2026 Leo Zhang. */
-/* The processing core of "Mic (noise reduced)" (PianoMicNS.c; the private evidence notes MIC-NS.md section 8), without Core Audio: the raw
+/* The processing core of "Mic (noise reduced)" (PianoMicNS.c; the private evidence notes MIC-NS.md section 8), without Core Audio.
+ * Fluence and explicit raw runs pass channel zero straight to the FIFO. Otherwise the
  * frames from PianoAudio's tap (package/PianoAudio/AudioTap.h) through the two-mic suppressor — RNNoise (third_party/rnnoise,
  * 480-frame blocks at 48 kHz) on the selected mic, plus a spatial Wiener gain from the endfire pair when the tap carries both
  * channels (mic-dual1) — into a FIFO the device's ReadInput takes from.
@@ -44,10 +45,14 @@ extern "C" {
 #define MICNS_SPATIAL_FLOOR 0.25f /* the spatial gain's floor (-12 dB): suppression never eats into speech irrecoverably */
 
 typedef struct DenoiseState DenoiseState;
+typedef enum {MicNsRnnoise, MicNsAdsp, MicNsPassthrough} MicNsBackend;
+const char *micns_backend_name(MicNsBackend backend);
 
 typedef struct {
     uint64_t reads, delivered, startup, missing, muted;    /* frames */
-    uint64_t blocks, drops, repeats, anchors, lapped, excess, runs;
+    uint64_t pass_frames, switches;                          /* session totals, including all tap runs */
+    uint64_t blocks;                                         /* RNNoise calls on the current backend */
+    uint64_t drops, repeats, anchors, lapped, excess, runs;
     uint64_t proc_ticks, proc_max_ticks;                    /* time inside RNNoise (caller's clock ticks) */
     uint64_t read_ticks, read_max_ticks;                    /* time inside micns_read */
     uint64_t first_sound;                                   /* delivered frame index + 1 of the first non-zero output, 0 none */
@@ -63,7 +68,8 @@ typedef struct {
 typedef struct {
     const PianoTapHeader *tap;
     DenoiseState *st;              /* null: passthrough (micns_init's bypass, or no memory) */
-    int bypass;
+    int bypass;                    /* explicit local bypass (offline tests) */
+    MicNsBackend backend;
     uint64_t cursor;               /* next tap frame to take */
     uint32_t run;
     uint32_t channels;             /* the tap's layout at the anchor (1 the mono mix, 2 the pair, 4 the quad); a change re-anchors */
