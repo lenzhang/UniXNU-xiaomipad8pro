@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Host tests for the Step 3.6.23 carried-unit freshness gate of stage-step36p16.py."""
+import contextlib
+import io
 import json
 from pathlib import Path
 import plistlib
 import runpy
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -135,6 +139,107 @@ class Replacement(unittest.TestCase):
                                          Path(directory))
 
 
+DIRECT = 'libpiano_a830_direct.dylib'
+
+
+def dylib(directory, name='bundles'):
+    """A thin arm64e dylib whose install name is the one the plugin links."""
+    source = Path(directory) / f'{name}.c'
+    source.write_text('int value = 7;\nint twice(void) { return value * 2; }\n')
+    out = Path(directory) / f'{name}.dylib'
+    subprocess.run(['xcrun', 'clang', '-arch', 'arm64e', '-dynamiclib', '-Wl,-headerpad,0x100',
+                    '-install_name', f'@loader_path/{DIRECT}', source, '-o', out], check=True)
+    return out
+
+
+def same_build_otherwise(original, name, install):
+    """A copy of ORIGINAL with another install name, re-signed: what the producer stages for the benchmark set."""
+    copy = original.with_name(name)
+    shutil.copy2(original, copy)
+    subprocess.run(['install_name_tool', '-id', install, copy], check=True, capture_output=True)
+    subprocess.run(['codesign', '--force', '--sign', '-', '--timestamp=none', copy], check=True, capture_output=True)
+    return copy
+
+
+class SameBuild(unittest.TestCase):
+    """dylib_build: the benchmark set's Direct dylib and the bundles' are one build where only the install name,
+    the link edit and the signature differ; a changed byte, UUID, symbol or fixup is another build."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        root = Path(self.directory.name)
+        self.bundles = dylib(root)
+        self.bench = same_build_otherwise(self.bundles, 'bench', f'@rpath/{DIRECT}')
+        self.first, self.second = G['dylib_build'](self.bundles), G['dylib_build'](self.bench)
+
+    def test_another_install_name_is_the_same_build(self):
+        self.assertNotEqual(G['digest'](self.bundles), G['digest'](self.bench))
+        self.assertEqual(self.first[1], f'@loader_path/{DIRECT}'.encode())
+        self.assertEqual(self.second[1], f'@rpath/{DIRECT}'.encode())
+        self.assertEqual(self.first[0], self.second[0])
+        self.assertEqual(self.first[2:], self.second[2:])
+        self.assertTrue(self.first[3] and self.first[4] and self.first[5])
+        subprocess.run(['/usr/bin/codesign', '--verify', '--strict', self.bench], check=True)
+
+    def test_the_same_file_is_the_same_build(self):
+        self.assertEqual(G['dylib_build'](self.bundles), self.first)
+        self.assertEqual(G['dylib_build'](self.bundles)[1], self.first[1])
+
+    def changed(self, where):
+        """Flip one byte of the benchmark copy's code, data, UUID or first symbol's name."""
+        data = bytearray(self.bench.read_bytes())
+        count, = struct.unpack_from('<I', data, 16)
+        offset, touched = 32, False
+        for _ in range(count):
+            cmd, size = struct.unpack_from('<II', data, offset)
+            if cmd == 0x1b and where == 'uuid':
+                data[offset + 8] ^= 1
+                touched = True
+            elif cmd == 0x2 and where == 'symbol':
+                symoff, nsyms, stroff, _ = struct.unpack_from('<4I', data, offset + 8)
+                first, = struct.unpack_from('<I', data, symoff)
+                data[stroff + first + 1] ^= 1          # the first symbol's second letter
+                touched = nsyms > 0
+            elif cmd == 0x19 and where in ('code', 'data'):
+                for index in range(struct.unpack_from('<I', data, offset + 64)[0]):
+                    section = offset + 72 + 80 * index
+                    if data[section:section + 16].rstrip(b'\0') == (b'__text' if where == 'code' else b'__data'):
+                        at, = struct.unpack_from('<I', data, section + 48)
+                        data[at + (8 if where == 'code' else 0)] ^= 1
+                        touched = True
+                        break
+            offset += size
+        assert touched, where
+        self.bench.write_bytes(data)
+        self.assertEqual(G['dylib_build'](self.bundles), self.first)
+
+    def test_a_changed_byte_uuid_or_symbol_is_another_build(self):
+        for where in ('code', 'data', 'uuid', 'symbol'):
+            with self.subTest(where=where):
+                self.bench = same_build_otherwise(self.bundles, f'bench-{where}', f'@rpath/{DIRECT}')
+                self.changed(where)
+                third = G['dylib_build'](self.bench)
+                self.assertFalse((third[0], *third[2:]) == (self.first[0], *self.first[2:]), where)
+        self.changed('code')
+        self.assertTrue(G['dylib_build'](self.bench)[0] == self.first[0])   # the UUID outlives a changed byte
+
+    def test_only_a_thin_arm64e_dylib_is_read(self):
+        root = Path(self.directory.name)
+        with self.assertRaises(AssertionError):
+            G['dylib_build'](root / 'bundles.c')
+        (root / 'main.c').write_text('int main(void) { return 0; }\n')
+        executable = root / 'tool'
+        subprocess.run(['xcrun', 'clang', '-arch', 'arm64e', str(root / 'main.c'), '-o', str(executable)], check=True)
+        with self.assertRaises(AssertionError):
+            G['dylib_build'](executable)
+        plain = root / 'arm64.dylib'
+        subprocess.run(['xcrun', 'clang', '-arch', 'arm64', '-dynamiclib', str(root / 'bundles.c'), '-o', str(plain)],
+                       check=True)
+        with self.assertRaises(AssertionError):
+            G['dylib_build'](plain)
+
+
 class Options(unittest.TestCase):
     def run_stager(self, *argv):
         return subprocess.run([sys.executable, '-B', STAGER, *argv, 'p', 'b', 'c', 'o'], capture_output=True, text=True)
@@ -145,9 +250,30 @@ class Options(unittest.TestCase):
         self.assertIn('start at Step 3.6.23', result.stderr)
 
     def test_step_23_needs_pinned_producers(self):
-        result = self.run_stager('--step', '23', '--step22', 'x')
-        self.assertEqual(result.returncode, 2)
-        self.assertIn('pin the signed Step 3.6.23', result.stderr)
+        # The gate refuses a step whose producers are not pinned. Step 3.6.23 is pinned now, so its pins are taken
+        # out of the stager's tables for this one call (they are module dictionaries, shared with main()).
+        unified, direct = G['UNIFIED_EXECUTABLES'], G['DIRECT_DYLIBS']
+        pins = unified.pop(23), direct.pop(23)
+        self.addCleanup(lambda: (unified.__setitem__(23, pins[0]), direct.__setitem__(23, pins[1])))
+        argv, stderr = sys.argv, io.StringIO()
+        sys.argv = [str(STAGER), '--step', '23', '--step22', 'x', 'p', 'b', 'c', 'o']
+        try:
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+                G['main']()
+        finally:
+            sys.argv = argv
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn('pin the signed Step 3.6.23', stderr.getvalue())
+
+    def test_step_23_producers_are_pinned_to_the_merge_154_producer(self):
+        self.assertEqual(G['UNIFIED_EXECUTABLES'][23], {
+            'hybrid': '3241f438d1f68c6f7fbcbdbbd5108bce8ed3b4e0a84a44d151aed2f759222376',
+            'pure-direct': '2f4b1e9c9e004a648c83b6fc1370c2fd2edcd17c1ca6669963363783d1c25bf5'})
+        self.assertEqual(G['DIRECT_DYLIBS'][23], 'b10e5a79c760825a33d6626bf1c03db97f6920e4312ffad816eecb1af4a74934')
+        # DIRECT_SOURCE_23 is the Merge #154 commit this tree descends from.
+        self.assertEqual(G['DIRECT_SOURCE_23'], '4aacb16e59601ab27369d472a4bd1ba37bd69b54')
+        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_23'], 'HEAD'])
+        self.assertEqual(merged.returncode, 0)
 
     def test_one_disposition_per_unit(self):
         for argv in (('--rebuild-unit', 'u', '--accept-stale', 'u=r'), ('--rebuild-unit', 'u', '--rebuild-unit', 'u'),

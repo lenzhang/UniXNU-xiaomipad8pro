@@ -20,7 +20,8 @@ MERGE_103 = '6c220853a9876dd2368625b7fb5406f579c507dc'
 MERGE_114 = '361f1e291e917c65af2d6996384434b4dd7816b0'
 MERGE_127 = '97834acb69374a231ea097ad97896ee6dff37e00'
 MERGE_132 = '0be5a6ff0f9da1cda4847457d21780e01cf82d33'
-DIRECT_SOURCE_23 = '32b5af0c79c131d81c51fe29b58b4b73cb4a6fb1'
+# The Merge #154 producer of Step 3.6.23 (sol/astra-gpu-uche-wb-cohtest-unleash), pinned by its signed bytes below.
+DIRECT_SOURCE_23 = '4aacb16e59601ab27369d472a4bd1ba37bd69b54'
 BUNDLE = 'NativeAdrenoMetal.bundle'
 GPU_UNIT = 'gpu-nativeadrenometal'
 MACHOS = ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib', 'libvulkan_freedreno.dylib')
@@ -45,11 +46,16 @@ UNIFIED_EXECUTABLES = {
         'hybrid': '5d076124dd86c4b02f338a41e1c0770fdea84f00bdae6183bdc7b8635f2d9274',
         'pure-direct': '7dbd74afc339f764dcf465e84f7ac96eec87f6ede5643d548f4a86ea15e88e0c',
     },
+    23: {
+        'hybrid': '3241f438d1f68c6f7fbcbdbbd5108bce8ed3b4e0a84a44d151aed2f759222376',
+        'pure-direct': '2f4b1e9c9e004a648c83b6fc1370c2fd2edcd17c1ca6669963363783d1c25bf5',
+    },
 }
-# The signed Direct dylib that both bundles of a step carry, by release step. Step 3.6.22's producer stages it
-# beside the bundles as well.
+# The signed Direct dylib that both bundles of a step carry, by release step. The producers of Step 3.6.22 and
+# Step 3.6.23 stage it beside the bundles as well.
 DIRECT_DYLIBS = {
     22: '9a96b48bf4ae02bb4043d207719d7ffa6c7afedcde5595509707e9ff825ff76b',
+    23: 'b10e5a79c760825a33d6626bf1c03db97f6920e4312ffad816eecb1af4a74934',
 }
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
@@ -227,6 +233,50 @@ def identity(path):
             'architectures': [architecture]}
 
 
+LINKEDIT_PAYLOADS = (0x26, 0x29, 0x80000033, 0x80000034)   # function starts, data in code, exports trie, chained fixups
+
+
+def dylib_build(path):
+    """What `install_name_tool -id` and the signature over its result leave alone, of a thin arm64e dylib: its UUID and
+    install name, every load command but the install name, the symbol table and the signature, the segments, every
+    section with the bytes and the relocation entries its file offsets name, the symbols by name and value (the rewrite
+    re-lays the string table), and the payloads the link-edit load commands name. Two files whose tuples but the
+    install name are equal are one build."""
+    data = path.read_bytes()
+    magic, cpu, subtype, kind, count = struct.unpack_from('<5I', data)
+    assert (magic, cpu, subtype & 0xff, kind) == (0xfeedfacf, 0x0100000c, 2, 6), path
+    commands, segments, sections, symbols, payloads, offset, uuid, install = [], [], [], [], [], 32, None, None
+    for _ in range(count):
+        cmd, size = struct.unpack_from('<II', data, offset)
+        body = data[offset + 8:offset + size]
+        if cmd == 0x1b:
+            uuid = body[:16]
+        elif cmd == 0xd:
+            install = body[struct.unpack_from('<I', body)[0] - 8:].split(b'\0', 1)[0]
+        elif cmd == 0x19:
+            segments.append((body[:16], *struct.unpack_from('<QQII', body, 16)))
+            for index in range(struct.unpack_from('<I', body, 56)[0]):
+                section = body[64 + 80 * index:64 + 80 * (index + 1)]
+                address, length = struct.unpack_from('<QQ', section, 32)
+                at, _align, reloff, nreloc, flags = struct.unpack_from('<5I', section, 48)
+                sections.append((section[16:32].rstrip(b'\0') + b'/' + section[:16].rstrip(b'\0'), address, length,
+                                 section[64:], section[76:80],
+                                 b'' if (flags & 0xff) in (1, 0xc, 0x12) or not at else data[at:at + length],
+                                 data[reloff:reloff + 8 * nreloc]))
+        elif cmd == 0x2:
+            symoff, nsyms, stroff, strsize = struct.unpack_from('<4I', body)
+            strings = data[stroff:stroff + strsize]
+            symbols.extend((strings[strx:].split(b'\0', 1)[0], n_type, n_sect, n_desc, value) for strx, n_type, n_sect,
+                           n_desc, value in struct.iter_unpack('<IBBHQ', data[symoff:symoff + 16 * nsyms]))
+        elif cmd in LINKEDIT_PAYLOADS:
+            start, length = struct.unpack_from('<II', body)
+            payloads.append((cmd, data[start:start + length]))
+        elif cmd != 0x1d:
+            commands.append((cmd, body))
+        offset += size
+    return uuid, install, commands, segments, sections, sorted(symbols), payloads
+
+
 def file_row(unit, dest, inside, data):
     mode = '0755' if hashes(dest, data) else '0644'
     return dict(unit=unit, name=Path(dest).name, kind='file', on=True, mode=mode,
@@ -356,13 +406,29 @@ def main():
         bench = out / 'tools/direct-a830'
         bench.mkdir(parents=True, exist_ok=True)
     bench_names = EXPECTED_BENCH
+    bench_direct = {}
     if args.step >= 23:
         # The standalone and both plugin routes share the same build and
         # GPU BVH pass ABI. Do not silently carry an older benchmark kit.
         if (bench / 'SHA256SUMS').is_file():
             subprocess.run(['/usr/bin/shasum', '-a', '256', '-c', 'SHA256SUMS'], cwd=bench, check=True)
-        for name in ('Contents/MacOS/libpiano_a830_direct.dylib', 'Contents/Resources/gpu_bvh.metallib'):
-            assert digest(bench / Path(name).name) == digest(bundle / name) == digest(pure / name), name
+        assert digest(bench / 'gpu_bvh.metallib') == digest(bundle / 'Contents/Resources/gpu_bvh.metallib') \
+            == digest(pure / 'Contents/Resources/gpu_bvh.metallib'), 'gpu_bvh.metallib'
+        # The Direct dylib is one build in the benchmark set and in both bundles. From the Step 3.6.23 producer on the
+        # benchmark set's copy carries the @rpath install name its standalone tools link and the bundles' copy the
+        # @loader_path one the plugin links, so the files differ by that string, the link edit its rewrite re-lays and
+        # the signature: the build itself is read (dylib_build) where the bytes differ.
+        direct = 'Contents/MacOS/libpiano_a830_direct.dylib'
+        assert digest(bundle / direct) == digest(pure / direct), direct
+        builds = {name: dylib_build(path) for name, path in
+                  (('benchmark set', bench / 'libpiano_a830_direct.dylib'), ('bundles', bundle / direct))}
+        if digest(bench / 'libpiano_a830_direct.dylib') != digest(bundle / direct):
+            assert builds['benchmark set'][0] == builds['bundles'][0] and \
+                builds['benchmark set'][2:] == builds['bundles'][2:], 'the benchmark set\'s Direct dylib is another build'
+            print('PASS the benchmark set\'s Direct dylib is the bundles\' build with another install name', flush=True)
+        bench_direct = {'sha256': digest(bench / 'libpiano_a830_direct.dylib'),
+                        'install_names': {name: build[1].decode() for name, build in builds.items()},
+                        'one_build_with_the_bundles': True}
         if (bench / 'piano-direct-metal-rt').is_file():
             bench_names += ('piano-direct-metal-rt',)
     benchmark_files = sorted(set(args.bench_stage.glob('*.metallib')) |
@@ -375,6 +441,14 @@ def main():
         bench_rows.append((file_row('piano-direct-metal', f'{BENCH_DEST}/{path.name}', path.name, data), data))
     standalone = {name: identity(bench / name) for name in bench_names}
     assert all(entry['architectures'] == ['arm64e'] for entry in standalone.values())
+    if args.step >= 23:
+        # A standalone tool that links the Direct dylib names the install name of the benchmark set's copy, which is
+        # the file installed beside it.
+        for name in bench_names:
+            linked = [line.strip().split(' (')[0] for line in subprocess.check_output(
+                ['/usr/bin/otool', '-L', bench / name], text=True).splitlines()[1:]
+                if line.strip().startswith('@') and 'libpiano_a830_direct.dylib (' in line]
+            assert linked in ([], [bench_direct['install_names']['benchmark set']]), (name, linked)
     tools = args.predecessor / 'tools'
     probe = prior / 'staging/files/vtenc-probe/vtenc-probe'
     if args.step == 16:
@@ -505,6 +579,8 @@ def main():
             provenance.update(link_bridge_sha256=None, staged_direct_dylib_sha256=digest(staged_direct))
         else:
             provenance['link_bridge_sha256'] = digest(args.bundle_stage / 'bridge-direct.a')
+    if args.step >= 23:
+        provenance['benchmark_direct_dylib'] = bench_direct
     if args.step == 16 or args.step >= 19:
         dump(out / 'metal-provenance.json', provenance)
     dump(live / 'live.json', {**old_record, 'files': files, 'archive_sha256': stage.sha(archive),
