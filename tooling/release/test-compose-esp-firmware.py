@@ -109,6 +109,22 @@ class EspFirmware(unittest.TestCase):
         self.assertEqual(ADDITIONS(kc, files, None), {})
         subprocess.run(['/sbin/fsck_msdos', '-n', self.image], capture_output=True, check=True)
 
+    def test_installed_endfire_elf_survives_the_runtime_pack_upgrade(self):
+        calibration = 'PianoAudio/mic-ns.bin'
+        old = 'PianoAudio/fluence-ef.bin'
+        new = 'PianoAudio/fluence-pd.bin'
+        ADD(self.image, {f'{ESP}/{calibration}': PRIVATE, f'{ESP}/{old}': b'old module'})
+        before = self.files()
+        data = bytes(range(256)) * 10226
+        (self.staged / new).write_bytes(data)
+        kc = collection(pin(calibration, PRIVATE, private=True), pin(new, data, private=True))
+        added = ADDITIONS(kc, before, self.staged)
+        self.assertEqual(list(added), [f'{ESP}/{new}'])
+        ADD(self.image, added)
+        self.assertEqual(self.files(), {**before, f'{ESP}/{new}': data})
+        self.assertEqual(ADDITIONS(kc, self.files(), None), {})
+        subprocess.run(['/sbin/fsck_msdos', '-n', self.image], check=True, capture_output=True)
+
     def test_two_missing_private_pins_are_added_together(self):
         # A unit installed on Step 3.6.22 holds neither file of the audio pair: the Step 3.6.24 collection pins
         # both, and one pass adds the two without disturbing the file the ESP already held.

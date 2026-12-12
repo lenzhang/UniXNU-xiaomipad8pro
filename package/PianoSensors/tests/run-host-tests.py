@@ -123,6 +123,28 @@ def member(tar, name, data=None, link=None):
         tar.addfile(info, io.BytesIO(data))
 
 
+def audio_pack(scratch):
+    """Both firmware build inputs must produce the same isolated audio filesystem."""
+    tool = PKG.parents[1] / 'tooling/audio/pack-fluence.py'
+    archive = scratch / 'vendor-dsp.tgz'
+    module = 'fluence_ef_module_fvxiii.so.1'
+    with tarfile.open(archive, 'w:gz') as tar:
+        for index, (name, size) in enumerate(((module, 500968), ('libeai_service.so', 12696),
+                                             ('libQnnLpaiV79_v5.so', 1878520), ('libQnnLpaiIslandV79_v5.so', 225104))):
+            data = (bytes(range(index, 250)) * (size // (250 - index) + 1))[:size]
+            (scratch / name).write_bytes(data)
+            member(tar, './vendor/dsp/adsp/' + name, data)
+        member(tar, 'vendor/dsp/adsp/unrelated.so', b'unrelated')
+    packed = scratch / 'fluence-pd.bin'
+    adjacent = scratch / 'adjacent.bin'
+    subprocess.run([sys.executable, tool, archive, packed], check=True)
+    subprocess.run([sys.executable, tool, scratch / module, adjacent], check=True)
+    if packed.read_bytes() != adjacent.read_bytes() or b'unrelated.so' in packed.read_bytes():
+        sys.exit('FAIL: inconsistent audio pack')
+    print('PASS audio pack from stock-shaped archive and adjacent synthetic files')
+    return packed
+
+
 def sample_dump(d):
     """The archives as section 5 of sensors.md makes them, with made-up contents (a link inside, a link that leaves)."""
     with tarfile.open(d / 'vendor-etc-sensors.tar', 'w') as tar:
@@ -306,7 +328,7 @@ def main():
             pack = pack_checks(out / 'dump', scratch)
         if 'rpc' in want:
             run(build(out, 'rpc', [HERE / 'rpc.c', *src('SensorsRpc.c', 'SensorsArena.c', 'SensorsPack.c')], ['-D_DARWIN_C_SOURCE', '-lpthread']),
-                pack)
+                pack, audio_pack(scratch))
         if 'bringup' in want:
             # SAR_CHECK: every arena access reported and checked; the arena unreadable outside SensorsArena.c's functions
             run(build(out, 'bringup', [HERE / 'bringup.c', *src('SensorsRpc.c', 'SensorsArena.c', 'SensorsPack.c', 'SensorsGuard.c')],
