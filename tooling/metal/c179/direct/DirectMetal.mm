@@ -74,10 +74,11 @@ extern "C" id native_bridge_metal_open_direct(io_service_t service, uint64_t reg
                     fprintf(stderr, "native-metal direct: device=\"Piano A830 Direct\" class=NAMDirectDevice "
                         "compiled_pipelines=%llu command_buffers=%llu batched_command_buffers=%llu "
                         "compute_submits=%llu native_dispatches=%llu native_blits=%llu "
-                        "command_buffer_errors=%u pipeline_errors=%u\n",
+                        "binding_requests=%llu binding_creations=%llu command_buffer_errors=%u pipeline_errors=%u\n",
                         (unsigned long long)state.compiledPipelines.load(), (unsigned long long)state.commandBuffers.load(),
                         (unsigned long long)state.batchedCommandBuffers.load(), (unsigned long long)state.computeSubmits.load(),
                         (unsigned long long)state.nativeDispatches.load(), (unsigned long long)state.nativeBlits.load(),
+                        (unsigned long long)state.bindingRequests.load(), (unsigned long long)state.bindingCreations.load(),
                         state.reportedErrors.load(), state.pipelineErrors.load());
                 });
             }

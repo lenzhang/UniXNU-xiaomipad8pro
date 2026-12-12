@@ -199,7 +199,7 @@ struct DirectDeviceState {
     uint64_t registryID = 0;
     std::atomic<BOOL> maximizeCompilation{NO};
     uint64_t traceID = traceObjectID();
-    std::atomic<uint64_t> compiledPipelines{0};
+    std::atomic<uint64_t> compiledPipelines{0}, bindingRequests{0}, bindingCreations{0};
     std::atomic<uint64_t> commandBuffers{0}, batchedCommandBuffers{0}, computeSubmits{0}, nativeDispatches{0};
     std::atomic<uint64_t> nativeBlits{0};
     std::atomic<unsigned> reportedErrors{0}, pipelineErrors{0};
@@ -246,7 +246,11 @@ static DirectDeviceState* gDirectDeviceState;
 @public
     BufferHandle backing;
     uint64_t backingOffset;
+@private
+    std::once_flag _computeOnce;
+    native::Buffer _computeBacking;
 }
+- (native::Buffer)computeBinding;
 @property(nonatomic) NSUInteger length;
 - (render::BufferView)viewAt:(NSUInteger)offset length:(NSUInteger)length;
 @end
@@ -338,6 +342,20 @@ static NAMDirectTexture* metalTexture(id<MTLDevice> device, MTLTextureDescriptor
 }
 
 @implementation NAMDirectBuffer
+- (native::Buffer)computeBinding
+{
+    // The allocation (including its heap lease or import owner) never changes.
+    // Share its borrowed slice, not the per-dispatch range or cache state.
+    auto& state = *gDirectDeviceState;
+    if (state.statsEnabled)
+        state.bindingRequests.fetch_add(1, std::memory_order_relaxed);
+    std::call_once(_computeOnce, [&] {
+        _computeBacking = render::unwrap(backing.get()).compute_binding(*state.backend->compute);
+        if (state.statsEnabled)
+            state.bindingCreations.fetch_add(1, std::memory_order_relaxed);
+    });
+    return _computeBacking;
+}
 - (IOSurfaceRef)iosurface { return nullptr; }
 - (void*)contents
 {

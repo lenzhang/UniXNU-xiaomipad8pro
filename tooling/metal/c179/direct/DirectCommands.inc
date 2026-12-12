@@ -869,6 +869,7 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
             dispatch.indirect = view.buffer.compute_binding(engine, true);
             dispatch.indirect_offset = view.offset;
         }
+        dispatch.bindings.reserve(std::popcount(dispatch.pipeline.buffer_mask()));
         for (unsigned i = 0; i < _buffers.size(); ++i) {
             auto& slot = _buffers[i];
             if (_threadgroup[i])
@@ -885,10 +886,11 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
                 buffer = slot.inlineBuffer;
                 length = offset < buffer.size() ? buffer.size() - offset : 0;
             } else if (slot.buffer) {
-                const auto view = [slot.buffer viewAt:offset length:0];
-                buffer = view.buffer.compute_binding(engine);
-                offset = view.offset;
-                length = view.length;
+                if (offset >= slot.buffer.length)
+                    throw std::out_of_range("Direct buffer view exceeds its Metal resource");
+                length = slot.buffer.length - offset;
+                offset += slot.buffer->backingOffset;
+                buffer = [slot.buffer computeBinding];
             }
             if (!buffer || !length)
                 throw std::invalid_argument("missing or out-of-range Direct compute buffer");
