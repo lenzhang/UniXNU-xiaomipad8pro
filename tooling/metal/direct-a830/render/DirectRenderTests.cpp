@@ -21,6 +21,7 @@
 #include <iostream>
 #include <map>
 #include <stdexcept>
+#include <system_error>
 
 void xr_reference(const char* path);
 
@@ -715,6 +716,105 @@ void chunking(std::span<const uint8_t> library)
     require(f.transport->stats().draws == 135, "all split draws were submitted");
 }
 
+struct RetryTransport final : piano::a830::detail::Transport {
+    test::GraphicsMock mock;
+    unsigned waits = 0, timeout_at = 0, timeouts = 0;
+    unsigned reject_submits = 0;
+
+    IOReturn call(unsigned method, const void* in, size_t size, void* out, size_t* used) override
+    {
+        if (method == NativeAdrenoMethodSubmitManifest && reject_submits) {
+            if (--reject_submits)
+                return kIOReturnBusy;
+            throw std::runtime_error("injected pre-submit failure");
+        }
+        if (method == NativeAdrenoMethodWaitFence && ++waits >= timeout_at && timeouts) {
+            --timeouts;
+            return kIOReturnTimeout;
+        }
+        if (method == NativeAdrenoMethodBoImport) {
+            // Make an accidental acquire of unpublished staging deterministic.
+            const auto& import = *static_cast<const NativeAdrenoAbiBoImport*>(in);
+            std::memset(reinterpret_cast<void*>(import.address), 0xcc, import.bytes);
+        }
+        return mock.call(method, in, size, out, used);
+    }
+
+    IOReturn map_cpu(unsigned token, bool coherent, uintptr_t& address, size_t& bytes) override
+    {
+        return mock.map_cpu(token, coherent, address, bytes);
+    }
+
+    IOReturn unmap_cpu(unsigned token, uintptr_t address) override
+    {
+        return mock.unmap_cpu(token, address);
+    }
+};
+
+void chunk_retirement(unsigned active, bool retry_succeeds)
+{
+    // Offset by one byte to force separate staging even on a coherent host.
+    struct alignas(64) Image {
+        std::byte pad;
+        std::array<std::byte, 4096> pixels;
+        bool filled(uint8_t value) const {
+            return std::ranges::all_of(pixels, [=](std::byte b) { return b == std::byte{value}; });
+        }
+    };
+    auto first = std::make_shared<Image>(), last = std::make_shared<Image>();
+    first->pixels.fill(std::byte{0x11});
+    last->pixels.fill(std::byte{0x22});
+    auto io = std::make_shared<RetryTransport>();
+    io->timeout_at = active + 1;
+    io->timeouts = retry_succeeds ? 1 : 2;
+    {
+        DirectRenderEngine engine(io, render_aperture);
+        std::vector<Blit> fills;
+        fills.push_back({.destination = {engine.import_linear_image(first->pixels, first)},
+                         .row_bytes = 4096, .fill = 0xaa});
+        // The writeback and primary IB reserve two tagged manifest entries.
+        while (fills.size() < NativeAdrenoAbiMaxManifestAccesses - 2)
+            fills.push_back({.destination = {engine.allocate(4)}, .row_bytes = 4});
+        fills.push_back({.destination = {engine.import_linear_image(last->pixels, last)},
+                         .row_bytes = 4096, .fill = 0xbb});
+        try {
+            engine.blit(fills);
+            require(false, "expected a render fence timeout");
+        } catch (const std::system_error& error) {
+            require(error.code().value() == kIOReturnTimeout && engine.lost(), "timeout loses the queue");
+        }
+        require(first->filled(active ? 0xaa : 0x11) && last->filled(0x22),
+                "only completed chunks published before teardown");
+        if (active)
+            first->pixels.fill(std::byte{0x33}); // A retired chunk must not be acquired twice.
+    }
+    const auto stats = io->mock.stats();
+    require(stats.max_manifest == NativeAdrenoAbiMaxManifestAccesses &&
+            io->waits == active + 2 && stats.submitted == active + 1 &&
+            stats.retired == active + unsigned(retry_succeeds), "retry only the pending fence");
+    require(first->filled(active ? 0x33 : retry_succeeds ? 0xaa : 0x11), "first chunk import after retry");
+    require(last->filled(active && retry_succeeds ? 0xbb : 0x22), "second chunk import after retry");
+    std::weak_ptr<Image> owner = active ? last : first;
+    first.reset();
+    last.reset();
+    require(owner.expired() == retry_succeeds, "retain mappings until retirement is known");
+}
+
+void submit_rejection()
+{
+    auto io = std::make_shared<RetryTransport>();
+    DirectRenderEngine engine(io, render_aperture);
+    const Blit fill{.destination = {engine.allocate(4)}, .row_bytes = 4};
+    io->reject_submits = 2; // Busy, then throw before accepting the retry.
+    try {
+        engine.blit(fill);
+    } catch (const std::runtime_error& error) {
+        require(std::string_view(error.what()) == "injected pre-submit failure", "submit exception");
+    }
+    require(!engine.lost() && !io->waits && !io->mock.stats().submitted, "rejected submit leaves queue idle");
+    require(engine.blit(fill) && io->mock.stats().retired == 1, "queue reusable after rejected submit");
+}
+
 void gmem_chunking(std::span<const uint8_t> library)
 {
     Fixture f;
@@ -943,6 +1043,13 @@ int main(int argc, char* argv[])
             else if (scenario == "constant-budget") constant_budget(library);
             else if (scenario == "warm") warm(library);
             else if (scenario == "chunking") chunking(library);
+            else if (scenario == "chunk-retirement") {
+                chunk_retirement(0, true);
+                chunk_retirement(0, false);
+                chunk_retirement(1, true);
+                chunk_retirement(1, false);
+                submit_rejection();
+            }
             else if (scenario == "gmem-chunking") gmem_chunking(library);
             else if (scenario == "c-abi") c_abi(library);
             else if (scenario == "policy") policy(library);
