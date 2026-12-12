@@ -3,6 +3,7 @@
 
 #include "compiler/glsl_types.h"
 #include "nir_builder.h"
+#include "tile_predicates.h"
 #include "util/u_dynarray.h"
 
 /* A bottom-tested, zero-based counter. The AIR ushort form retains the
@@ -81,6 +82,8 @@ tighten_tile_bounds(nir_shader *nir)
    nir_builder b = nir_builder_create(impl);
    struct util_dynarray bounds;
    util_dynarray_init(&bounds, NULL);
+   if (arrays)
+      bound_active_tiles(&b, &bounds);
    nir_foreach_block(block, impl) {
       nir_loop *loop = nir_block_get_following_loop(block);
       if (!loop)
