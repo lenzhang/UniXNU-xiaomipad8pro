@@ -276,7 +276,7 @@ static void admission(void) {
     DENY(object.code_signed); DENY(object.purgable); DENY(object.all_reusable);
     DENY(info.fi_change_wiring); DENY(info.pmap_options); DENY(info.cs_bypass);
     reset(); object.ref_count=2; reject();
-    reset(); object.internal=0; reject();
+    reset(); vm_object_t external=&object; external->internal=0; reject();
     reset(); no_table=true; reject();
     reset(); map.type=PMAP_TYPE_NESTED; reject();
     reset(); suspended=true; reject();
