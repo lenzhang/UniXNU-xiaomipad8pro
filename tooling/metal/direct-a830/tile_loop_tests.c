@@ -602,6 +602,59 @@ check_record(enum record_case kind, unsigned size)
    ralloc_free(b.shader);
 }
 
+enum option_case { DUPLICATE_OPTION, DISTINCT_OPTIONS, MISSING_VIEW, ORDERED_OPTION,
+                   GUARDED_VECTOR, OPTION_BARRIER, OPTION_LOOP, OPTION_UBO };
+
+static void
+check_options(enum option_case kind)
+{
+   nir_builder b = fixture();
+   nir_def *x = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *base = nir_imm_int64(&b, 0);
+   nir_def *salt = nir_imm_int(&b, 123);
+   nir_def *load[2], *wide = NULL;
+   nir_block *where[2];
+   unsigned flags[2];
+   nir_loop *loop = kind == OPTION_LOOP ? nir_push_loop(&b) : NULL;
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_if *branch = nir_push_if(&b, nir_ine_imm(&b, x, i));
+      nir_def *slot = nir_imm_int(&b, i && kind == DISTINCT_OPTIONS);
+      nir_def *desc = nir_bindless_resource_ir3(&b, 32, slot, .desc_set = PIANO_DIRECT_STORAGE_SET);
+      flags[i] = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                 (i && kind == ORDERED_OPTION ? ACCESS_VOLATILE : 0);
+      load[i] = nir_load_ssbo(&b, i && kind == GUARDED_VECTOR ? 4 : 1, 32, desc, zero,
+                              .access = flags[i], .align_mul = 4);
+      where[i] = nir_def_block(load[i]);
+      nir_def *v = nir_ixor(&b, nir_channel(&b, load[i], 0), nir_imul(&b, x, salt));
+      if (i && kind == DUPLICATE_OPTION) {
+         wide = nir_load_ssbo(&b, 4, 32, desc, x, .access = flags[i], .align_mul = 4);
+         v = nir_iadd(&b, v, nir_channel(&b, wide, 2));
+      }
+      nir_store_global_offset(&b, v, base, zero, .align_mul = 4);
+      nir_pop_if(&b, branch);
+   }
+   if (kind == OPTION_BARRIER)
+      barrier(&b, nir_var_mem_shared);
+   if (kind == OPTION_UBO)
+      nir_load_ubo(&b, 1, 32, zero, x, .align_mul = 4, .range_base = 0, .range = 64);
+   if (loop) {
+      nir_break_if(&b, nir_ieq_imm(&b, x, 0));
+      nir_pop_loop(&b, loop);
+   }
+   CHECK(schedule_air_options(b.shader, kind == MISSING_VIEW ? 0 : 3) == (kind == DUPLICATE_OPTION));
+   CHECK(count_ops(&b, nir_intrinsic_load_ssbo) == (wide ? 3 : 2));
+   if (wide) {
+      CHECK(nir_def_block(wide) == where[1]);
+      CHECK(nir_intrinsic_access(nir_def_as_intrinsic(wide)) == flags[1]);
+   }
+   for (unsigned i = 0; i < 2; ++i) {
+      CHECK(nir_def_block(load[i]) == where[i]);
+      CHECK(nir_intrinsic_access(nir_def_as_intrinsic(load[i])) == flags[i]);
+   }
+   ralloc_free(b.shader);
+}
+
 enum tap_case { PACKED_BYTE, SCALED_WORD, FIXED_WORD, BAD_FALLBACK, BAD_UNIT, BAD_LENGTH,
                 BAD_DESCRIPTOR, BAD_SET, NO_VIEW, RAW_SIZE, BAD_OFFSET, ORDERED_TAP,
                 UNALIGNED_TAP, BEFORE_BARRIER, AFTER_STORE, WIDE_TAP };
@@ -909,6 +962,8 @@ int main(void)
    for (enum record_case kind = DENSE; kind <= SHORT_GROUP; ++kind)
       for (unsigned size = 32; size <= 1024; size *= 2)
          check_record(kind, size);
+   for (enum option_case kind = DUPLICATE_OPTION; kind <= OPTION_UBO; ++kind)
+      check_options(kind);
    for (enum tap_case kind = PACKED_BYTE; kind <= WIDE_TAP; ++kind)
       check_tap(kind);
    for (enum component_case kind = REUSE; kind <= NONDOMINATING; ++kind)

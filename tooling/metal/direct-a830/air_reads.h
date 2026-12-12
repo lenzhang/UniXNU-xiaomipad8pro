@@ -247,7 +247,8 @@ share_air_parameters(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    struct air_parameters *params = data;
    uint32_t slot, word;
-   if (intr->intrinsic != nir_intrinsic_load_ssbo || nir_intrinsic_access(intr))
+   if (intr->intrinsic != nir_intrinsic_load_ssbo || nir_intrinsic_access(intr) ||
+       !b->impl->function->is_entrypoint)
       return false;
    unsigned n = intr->def.num_components;
    if (intr->def.bit_size != 32 || n < 2 || n > 4 || nir_intrinsic_offset_shift(intr) != 2 ||
@@ -484,4 +485,82 @@ lift_air_taps(nir_shader *nir, uint32_t cached)
       progress = true;
    }
    return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+/* Repeated first-word options in separate arithmetic branches can
+ * leave common expressions outside ordinary dominance-based CSE.
+ * Use global value numbering only in acyclic code without cross-lane
+ * effects. Pin all storage reads during scheduling, including loads
+ * guarded solely by control flow. Only fixed driver metadata may move.
+ * Keeping loops out avoids extending live ranges across backedges. */
+static bool
+schedule_air_options(nir_shader *nir, unsigned cached)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   /* nir_opt_gcm visits every implementation. */
+   nir_foreach_function_impl(fn, nir) {
+      if (fn != impl)
+         return false;
+   }
+   nir_intrinsic_instr *pin[32];
+   unsigned count = 0;
+   uint32_t seen = 0, repeated = 0;
+   nir_foreach_block(block, impl) {
+      if (nir_block_get_following_loop(block))
+         return false;
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_load_const || instr->type == nir_instr_type_alu ||
+             instr->type == nir_instr_type_phi || instr->type == nir_instr_type_undef)
+            continue;
+         if (instr->type != nir_instr_type_intrinsic)
+            return false;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_load_workgroup_id:
+         case nir_intrinsic_load_local_invocation_id:
+         case nir_intrinsic_bindless_resource_ir3:
+            break;
+         case nir_intrinsic_store_global_offset:
+            if (nir_intrinsic_can_reorder(intr))
+               return false;
+            break;
+         case nir_intrinsic_load_ubo:
+            if ((!air_literal(intr->src[0].ssa, PIANO_DIRECT_AIR_STORAGE_UBO) &&
+                 !air_literal(intr->src[0].ssa, PIANO_DIRECT_AIR_ROOT_UBO)) ||
+                !nir_src_is_const(intr->src[1]) || nir_intrinsic_access(intr))
+               return false;
+            break;
+         case nir_intrinsic_load_ssbo: {
+            if (!nir_def_is_intrinsic(intr->src[0].ssa) ||
+                nir_intrinsic_access(intr) != (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER))
+               return false;
+            nir_intrinsic_instr *desc = nir_def_as_intrinsic(intr->src[0].ssa);
+            uint32_t slot;
+            if (desc->intrinsic != nir_intrinsic_bindless_resource_ir3 ||
+                nir_intrinsic_desc_set(desc) != PIANO_DIRECT_STORAGE_SET ||
+                !tile_literal(desc->src[0].ssa, &slot) || slot >= util_bitcount(cached))
+               return false;
+            if (intr->def.num_components == 1 && intr->def.bit_size == 32 &&
+                air_literal(intr->src[1].ssa, 0)) {
+               repeated |= seen & (1u << slot);
+               seen |= 1u << slot;
+            }
+            if (count == ARRAY_SIZE(pin))
+               return false;
+            pin[count++] = intr;
+            break;
+         }
+         default:
+            return false;
+         }
+      }
+   }
+   if (!repeated)
+      return false;
+   for (unsigned i = 0; i < count; ++i)
+      nir_intrinsic_set_access(pin[i], ACCESS_NON_WRITEABLE);
+   bool changed = nir_opt_gcm(nir, true, false);
+   for (unsigned i = 0; i < count; ++i)
+      nir_intrinsic_set_access(pin[i], ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   return changed;
 }

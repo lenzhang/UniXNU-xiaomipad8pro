@@ -80,6 +80,11 @@ address operations, immutable length reads, descriptors and these proven
 loads move. Large groups of lifted reads discourage loop unrolling to
 limit register pressure.
 
+In loop-free arithmetic branches with repeated first-word parameters,
+global value numbering can share calculations across branches. Storage
+reads stay pinned during this pass, with their original access flags
+restored afterwards. Only fixed driver metadata reads may move.
+
 On compact linear tiles, `tile_liveness.h` follows inactive feedback
 through ALU operations and phis. It stops at a proven mask and rejects
 unmasked observations, including transfers to another lane. Loop-carried
