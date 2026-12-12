@@ -43,7 +43,7 @@ case $# in
     else
         set -- bgra hdr mesh msaa mixed source generic-private enqueue unsupported timeout pure-default master linked
     fi
-    set -- "$@" xr10 rt rt-fuse real-mtldevice drawable large-buffer heaps batched pipeline pipeline-busy pipeline-timeout scratch isolate binding-reuse binding-heap vector-triad-source subgroup-budget \
+    set -- "$@" xr10 rt rt-fuse real-mtldevice drawable large-buffer heaps batched pipeline pipeline-busy pipeline-timeout window window-busy window-timeout scratch isolate binding-reuse binding-heap vector-triad-source subgroup-budget \
         mps-convolution mps-matrix mps-edge mps-depthwise mps-super-resolution cycles-Blender cycles-geekbench_aarch64 cycles-WindowServer cycles-PianoGpuBench cycles-Blender-helper ;;
 esac
 passed=0
@@ -53,6 +53,7 @@ for scenario; do
     case "$scenario" in
         rt|rt-fuse) rt=1 ;;
         isolate) options+=(PIANO_DIRECT_COMPUTE_DEPTH=2 PIANO_DIRECT_MERGE_PASSES=1 PIANO_DIRECT_ISOLATE_KERNELS=other,spill) ;;
+        window*) options+=(PIANO_DIRECT_COMPUTE_DEPTH=4 PIANO_DIRECT_MAX_DISPATCHES=64 PIANO_DIRECT_PIPELINE_DISPATCHES=1) ;;
         scratch) options+=(PIANO_DIRECT_COMPUTE_DEPTH=2 PIANO_DIRECT_MAX_DISPATCHES=1) ;;
         # Pipeline, Busy and timeout cases exercise the defaults. Keep a serial control.
         batched) options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1 PIANO_DIRECT_COMPUTE_DEPTH=1 PIANO_DIRECT_MERGE_PASSES=0) ;;

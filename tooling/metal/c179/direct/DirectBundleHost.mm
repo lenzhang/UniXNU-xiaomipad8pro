@@ -901,6 +901,64 @@ void pipelinedCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_vie
     puts("Paired queue order, import lifetime, 33 encoders, 30 GPU barriers and three bounded submits passed");
 }
 
+void windowCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view scenario)
+{
+    const bool busy = scenario == "window-busy";
+    const bool timeout = scenario == "window-timeout";
+    auto queue = [device newCommandQueue];
+    auto pipeline = [device newComputePipelineStateWithFunction:[shaders newFunctionWithName:@"generic_private"]
+                                                          error:nil];
+    auto buffer = [device newBufferWithLength:256 options:shared];
+    auto encode = [&](id<MTLCommandBuffer> cb, unsigned launches) {
+        auto encoder = [cb computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:buffer offset:0 atIndex:0];
+        for (unsigned i = 0; i < launches; ++i)
+            [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        [encoder endEncoding];
+    };
+    const auto before = readStats();
+    __block unsigned order = 0;
+    id<MTLCommandBuffer> commands[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        commands[i] = [queue commandBuffer];
+        encode(commands[i], 1);
+        [commands[i] addCompletedHandler:^(id<MTLCommandBuffer>) { order = order * 10 + i + 1; }];
+        [commands[i] enqueue];
+    }
+    for (unsigned i = 4; i; --i)
+        [commands[i - 1] commit];
+    if (!busy && !timeout) {
+        const bool held = symbol<decltype(&piano_phase3_host_wait_for_fence)>("piano_phase3_host_wait_for_fence")();
+        const auto snapshot = readStats();
+        bool scheduled = true;
+        for (auto command : commands)
+            scheduled &= command.status == MTLCommandBufferStatusScheduled;
+        symbol<decltype(&piano_phase3_host_release_fence)>("piano_phase3_host_release_fence")();
+        require(held && scheduled && snapshot.compute == before.compute + 4 && snapshot.retired == before.retired,
+                "four commands must remain scheduled behind the held fence");
+    }
+    for (auto command : commands) {
+        [command waitUntilCompleted];
+        require(command.status == (timeout ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted),
+                "four-slot command status");
+    }
+    const auto after = readStats();
+    require(order == 1234 && after.waits == before.waits + (busy ? 4 : 1) &&
+            after.retired == before.retired + (timeout ? 0 : 4), "four-slot retirement order");
+    if (timeout)
+        return;
+
+    // Eight IBs. Retire 3 + 3 + 2, or one at a time under backpressure.
+    auto chunks = [queue commandBuffer];
+    encode(chunks, 449);
+    finish(chunks);
+    const auto done = readStats();
+    require(done.compute == after.compute + 8 && done.retired == after.retired + 8 &&
+            done.waits == after.waits + (busy ? 8 : 3) && done.dispatches == after.dispatches + 449 &&
+            done.dependencyBarriers == after.dependencyBarriers + 441, "sliding prefix or WAW barrier lost");
+}
+
 void batchedCase(id<MTLDevice> device, id<MTLLibrary> shaders)
 {
     require([device supportsFamily:MTLGPUFamilyApple6] && [device supportsFamily:MTLGPUFamilyApple7] &&
@@ -1728,9 +1786,9 @@ int main(int argc, char** argv)
             hostStats = symbol<decltype(&piano_phase3_host_stats)>("piano_phase3_host_stats");
             offer = symbol<decltype(&piano_phase3_host_offer)>("piano_phase3_host_offer");
             setup(scenario == "rt-fuse" ? DirectHostMode::no_rt : scanout ? DirectHostMode::scanout : legacy ? DirectHostMode::legacy :
-                  scenario == "timeout" || scenario == "pipeline-timeout" ? DirectHostMode::timeout :
-                  scenario == "pipeline-busy" ? DirectHostMode::single_slot :
-                  scenario == "batched" || scenario == "pipeline" ? DirectHostMode::hold_fence : DirectHostMode::native);
+                  scenario == "timeout" || scenario == "pipeline-timeout" || scenario == "window-timeout" ? DirectHostMode::timeout :
+                  scenario == "pipeline-busy" || scenario == "window-busy" ? DirectHostMode::single_slot :
+                  scenario == "batched" || scenario == "pipeline" || scenario == "window" ? DirectHostMode::hold_fence : DirectHostMode::native);
             NSString* executable = [@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetal"];
             auto* plugin = dlopen(executable.fileSystemRepresentation, RTLD_LOCAL | RTLD_NOW);
             require(plugin != nullptr, plugin ? "" : dlerror());
@@ -1784,6 +1842,8 @@ int main(int argc, char** argv)
                 heapCase(device, library(device, argv[4]));
             } else if (scenario == "binding-reuse" || scenario == "binding-heap") {
                 bindingReuseCase(device, scenario == "binding-heap");
+            } else if (scenario.starts_with("window")) {
+                windowCase(device, library(device, argv[4]), scenario);
             } else if (scenario.starts_with("pipeline")) {
                 pipelinedCase(device, library(device, argv[4]), scenario);
             } else if (scenario == "batched") {

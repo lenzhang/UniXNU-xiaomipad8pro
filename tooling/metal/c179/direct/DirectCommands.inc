@@ -270,7 +270,15 @@ static unsigned directComputeDepth()
 {
     static const unsigned depth = [] {
         const char* value = std::getenv("PIANO_DIRECT_COMPUTE_DEPTH");
-        return (!value || std::strcmp(value, "2") == 0) && directIsolationList().empty() ? 2u : 1u;
+        if (!directIsolationList().empty())
+            return 1u;
+        if (!value)
+            return 2u;
+        unsigned parsed = 0;
+        const char* end = value + std::strlen(value);
+        auto result = std::from_chars(value, end, parsed);
+        return result.ec == std::errc{} && result.ptr == end ?
+            std::clamp(parsed, 1u, native::queue_depth) : 1u;
     }();
     return depth;
 }
@@ -287,12 +295,12 @@ static size_t directChunkEnd(std::span<const native::Engine::Batch::Dispatch> wo
     return end;
 }
 
-// Worker-local, with at most two outstanding IBs on the ordered ring.
+// Worker-local, bounded by the engine slots on the ordered ring.
 // The engine owns DispatchStorage until retirement. The Metal tasks retain
 // the source batches until every writeback in the prefix has been checked.
 struct DirectComputeWindow {
     native::Engine& engine = *gDirectDeviceState->backend->compute;
-    native::Fence tail;
+    native::Fence previous, tail;
     unsigned pending = 0;
     size_t dispatches = 0, blits = 0;
 
@@ -313,8 +321,18 @@ struct DirectComputeWindow {
         const auto copies = std::span(batch.blits);
         size_t first = 0, firstBlit = 0;
         do {
-            if (pending == directComputeDepth())
-                drain();
+            if (pending == directComputeDepth()) {
+                // At depth 3+ leave one IB queued while the CPU prepares the
+                // next prefix. Busy may already have retired previous. Its
+                // fence remains waitable and the engine verifies every tag.
+                if (pending > 2) {
+                    if (!engine.wait(previous))
+                        throw std::runtime_error("Direct compute prefix timed out");
+                    pending = 1;
+                } else {
+                    drain();
+                }
+            }
             const size_t end = directChunkEnd(work, first);
             // Blits on a split belong before the following dispatch.
             size_t endBlit = firstBlit;
@@ -322,6 +340,7 @@ struct DirectComputeWindow {
                    (copies[endBlit].before_dispatch < end || end == work.size()))
                 ++endBlit;
             try {
+                previous = tail;
                 tail = engine.submit(work.subspan(first, end - first),
                     copies.subspan(firstBlit, endBlit - firstBlit), first);
             } catch (...) {
@@ -551,26 +570,30 @@ struct DirectComputeWindow {
 - (void)runSingleCompute
 {
     DirectComputeWindow window;
-    NAMDirectCommandBuffer* follower = nil;
+    NAMDirectCommandBuffer* commands[native::queue_depth] = {self};
+    unsigned count = 1;
     try {
         window.issue(_compute);
-        follower = [_queue takeComputeFollower];
-        if (follower) {
-            [follower markScheduled];
-            if (!follower.error)
-                window.issue(follower->_compute);
+        while (count < directComputeDepth()) {
+            auto* next = [_queue takeComputeFollower];
+            if (!next)
+                break;
+            commands[count++] = next;
+            [next markScheduled];
+            if (!next.error)
+                window.issue(next->_compute);
         }
         window.drain();
     } catch (const std::exception& error) {
         window.checkLoss();
-        // A validation failure in the follower retires the leader in
-        // issue(). A lost connection cannot establish either completion.
-        if (!follower || gDirectDeviceState->lost)
-            [self fail:@(error.what())];
-        [follower fail:@(error.what())];
+        // A rejected submit drains its accepted prefix. On connection
+        // loss no outstanding command can establish completion.
+        const unsigned firstFailed = gDirectDeviceState->lost ? 0 : count - 1;
+        for (unsigned i = firstFailed; i < count; ++i)
+            [commands[i] fail:@(error.what())];
     }
-    [self finishExecution];
-    [follower finishExecution];
+    for (unsigned i = 0; i < count; ++i)
+        [commands[i] finishExecution];
     [_queue completedBuffer];
 }
 - (void)runTasksFrom:(NSUInteger)first
@@ -655,7 +678,7 @@ struct DirectComputeWindow {
         // Only adjacent, single-IB compute commands can share a tail
         // wait. Events, presentations, residency declarations and other
         // tasks remain hard host boundaries.
-        _singleCompute = directComputeDepth() == 2 && !_error && !_tasks.count &&
+        _singleCompute = directComputeDepth() > 1 && !_error && !_tasks.count &&
             !_presents.count && !_residency && _scenes.empty() && _blits.empty() &&
             _compute.blits.empty() && !_compute.dispatches.empty() &&
             directChunkEnd(_compute.dispatches, 0) == _compute.dispatches.size();
