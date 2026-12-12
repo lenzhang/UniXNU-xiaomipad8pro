@@ -12,10 +12,12 @@
  * them until teardown so readers holding the VM lock need no grow lock.
  * Only the VM lock's holder reads or changes entries in published leaves. */
 class NativeAdrenoPagedAliases final {
-    struct Entry {
-        uint32_t refsClass;  // low 3 bits: WB | (shareability << 1)
-        uint32_t owners;
-    };
+    // A 48-bit VA can alias a page up to 2^36 times, including repeated
+    // pages within a span list. Reserve 45 bits for the count and 16 for
+    // the XOR of live slots. Low bits encode WB | (shareability << 1).
+    static constexpr unsigned ownerShift=48;
+    static constexpr uint64_t refsMask=(UINT64_C(1)<<ownerShift)-1;
+    using Entry=uint64_t;
     struct AliasBucket { Entry page[512]; };
     struct Directory { AliasBucket *buckets[512]; };
     struct Region { Directory *dirs[512]; };
@@ -71,7 +73,7 @@ public:
             for(uint64_t p=s.physical>>12;p<end;++p) {
                 auto *b=lookup(p);
                 if(!b)continue;
-                uint32_t word=b->page[p&511].refsClass;
+                const Entry word=b->page[p&511];
                 if(word && (word&7)!=cls)return false;
             }
         }
@@ -82,8 +84,8 @@ public:
         auto *b=lookup(pfn);
         if(!b)return false;
         const Entry &e=b->page[pfn&511];
-        owner=(e.refsClass>>3)==1?e.owners:UINT32_MAX;
-        return e.refsClass!=0;
+        owner=((e&refsMask)>>3)==1?uint32_t(e>>ownerShift):UINT32_MAX;
+        return e!=0;
     }
     void change(const NativeAdrenoMemory &mem,uint32_t slot,unsigned cls,bool add) {
         for(size_t i=0;i<mem.spanCount();++i) {
@@ -91,9 +93,9 @@ public:
             const uint64_t end=(s.physical+s.bytes)>>12;
             for(uint64_t p=s.physical>>12;p<end;++p) {
                 Entry &e=lookup(p)->page[p&511];
-                e.owners^=slot;
-                if(add)e.refsClass=(e.refsClass+8)|cls;
-                else e.refsClass=(e.refsClass>>3)==1?0:e.refsClass-8;
+                e^=uint64_t(slot)<<ownerShift;
+                if(add)e=(e+8)|cls;
+                else e=((e&refsMask)>>3)==1?0:e-8;
             }
         }
     }

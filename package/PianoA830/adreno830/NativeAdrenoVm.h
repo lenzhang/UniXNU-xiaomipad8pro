@@ -207,6 +207,7 @@ class NativeAdrenoVm final {
     struct PagedState {
         static_assert(NativeAdrenoVmPagedMaxChunks*512ULL*512 < (1ULL<<29),
             "even one PFN repeated in every possible leaf must fit the count");
+        static_assert(NativeAdrenoVmMaxObjects<=65536,"paged alias owner fits in 16 bits");
         NativeAdrenoPagedAliases aliases;
         bool short_alias=false;
         NativeAdrenoVmPagedConfig config{};
