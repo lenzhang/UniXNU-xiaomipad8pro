@@ -154,6 +154,33 @@ class KextSDK(unittest.TestCase):
         self.assertEqual(len(objects), 2)
         self.assertTrue(all(Path(o).stat().st_size for o in objects))
 
+    def test_prelinked_ci_with_local_sdk(self):
+        self.create()
+        ci = self.tools.parent / 'ci/build-kexts.sh'
+        ci.parent.mkdir()
+        shutil.copyfile(HERE.parent / 'ci' / ci.name, ci)
+        # Neither kernel builder exists in this fixture. Exercise the real
+        # shell helper in both CI passes, including a stale legacy override.
+        write(self.tools / 'build-native-image.sh', """#!/bin/bash
+set -eu
+D=$PWD
+. "$D/tooling/k27/k27-sdk-env.sh" headers
+[ "$K27_RECIPE_DIR" = "$D/out/k27-kext-sdk/recipes" ]
+[ "$KERNEL" = "$D/$KC_LINE.macho" ]
+[ -z "${PIANO_K27_TREE:-}" ]
+echo "$KC_LINE" >> invocations
+mkdir -p out/native-kexts/Fixture
+echo "$KC_LINE" > out/native-kexts/Fixture/Fixture.o
+""")
+        write(self.tools / 'kext/Fixture.json', '{}')
+        write(self.repo / 'k27.macho', 'reference')
+        write(self.repo / 'k273.macho', 'relinked')
+        self.command(['bash', ci], K27_DIR=self.tree, K27_KC='vma2', K273_KC='mac17j',
+                     K27_REFERENCE_KERNEL=self.repo / 'k27.macho', K273_KERNEL=self.repo / 'k273.macho',
+                     K27_REFERENCE_KERNEL_SHA256=hashlib.sha256(b'reference').hexdigest())
+        self.assertEqual((self.repo / 'invocations').read_text().splitlines(), ['k27', 'k273'])
+        self.assertTrue((self.repo / 'out/ci/out/piano-kexts.tar.gz').is_file())
+
     @unittest.skipUnless(shutil.which('zstd'), 'needs zstd')
     def test_archive_reproducible(self):
         self.create()
@@ -161,6 +188,8 @@ class KextSDK(unittest.TestCase):
         for path in (a, b):
             self.command([*self.prepare, '--verify', '--archive', path])
         self.assertEqual(a.read_bytes(), b.read_bytes())
+        self.command([*self.prepare, '--verify', '--archive', self.sdk / 'nested.tar.zst'], fail=True)
+        self.command([*self.prepare, '--verify'])
 
 
 if __name__ == '__main__':

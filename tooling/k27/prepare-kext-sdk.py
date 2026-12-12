@@ -42,7 +42,9 @@ def inventory(tree, sources, deps):
         # Clang reports generated headers relative to the language-specific cwd.
         recipe = RECIPES[dep.with_suffix('').suffix]
         cwd = sources['obj'] / CONFIG / Path(recipe).parent
-        rule = dep.read_text().replace('\\\n', ' ').split(':', 1)[1]
+        rule = dep.read_text().replace('\\\n', ' ').partition(':')[2]
+        if not rule:
+            raise ValueError(f'missing dependency rule in {dep}')
         for name in shlex.split(rule):
             # Keep logical include paths even where the tree uses SDK symlinks.
             path = Path(os.path.normpath(cwd / name))
@@ -126,6 +128,8 @@ def private_destination(path):
 
 
 def archive(sdk, path):
+    if path.is_relative_to(sdk.resolve()):
+        raise ValueError('write the archive outside the SDK directory')
     private_destination(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
@@ -154,7 +158,7 @@ def main():
     group.add_argument('--list-deps', type=Path, help='print a fresh inventory from K27_KEXT_DEPS')
     args = parser.parse_args()
     if args.verify:
-        sdk = args.out or find_sdk() or REPO / 'out' / SDK_NAME
+        sdk = (args.out or find_sdk() or REPO / 'out' / SDK_NAME).expanduser().resolve()
     else:
         tree = (args.tree or k27_tree()).expanduser().resolve()
         sources = roots(tree, args.obj)

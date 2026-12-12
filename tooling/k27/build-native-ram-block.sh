@@ -6,5 +6,5 @@ set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh" headers
 python3 "$D/tooling/k27/build-native-kext.py" NativeRamBlock "$D/package/NativeRamBlock/NativeRamBlock.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
-  -I "$D/package/NativeRamBlock" -I "$K27_HEADER_ROOT/storage-abi/include" -I "$K27_PRIVATE_HEADERS" \
+  -I "$D/package/NativeRamBlock" -I "$K27_HEADER_ROOT/storage-abi/include" ${K27_PRIVATE_HEADERS:+-I "$K27_PRIVATE_HEADERS"} \
   -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 --obj "${K27_OBJ:-k27-native-obj}"

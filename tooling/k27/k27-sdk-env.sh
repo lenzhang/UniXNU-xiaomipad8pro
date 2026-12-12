@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
+# shellcheck shell=bash
+# Variables are read by the calling wrappers.
+# shellcheck disable=SC2034
 # Source after setting D to the repo root. The SDK contains compile inputs
 # only. A linked kernel and Apple collections are separate, per-line inputs.
 PIANO_K27_SDK=$(python3 -B "$D/tooling/k27/k27_tree.py") || exit 1
@@ -6,6 +9,7 @@ if [ -n "$PIANO_K27_SDK" ]; then
   export PIANO_K27_SDK K27_RECIPE_DIR="$PIANO_K27_SDK/recipes"
   K27_HEADER_ROOT=$PIANO_K27_SDK/headers
   K27_PRIVATE_HEADERS=$PIANO_K27_SDK/xnu/osfmk
+  [ -d "$K27_PRIVATE_HEADERS" ] || K27_PRIVATE_HEADERS=
   unset PIANO_K27_TREE
 elif [ -n "${K27_RECIPE_DIR:-}" ]; then
   if [ "${1:-}" = headers ]; then
