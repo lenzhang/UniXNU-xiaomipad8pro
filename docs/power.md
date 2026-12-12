@@ -250,6 +250,17 @@ Fixes and defaults:
 - **Counters:** per CPU and state, entries and time (counter ticks); `sysctl machdep.piano_cpuidle` (all of it, with the PSCI
   answers and the RPMh line), `machdep.piano_cpuidle_level` (read-write, 0 .. N: the A/B switch without a reboot); every
   `piano-cpuidle-period` s (60) one console line per CPU and the RPMh line.
+- **The wake guard (k27 0150, 2026-12-12):** XNU's idle loop was written for WFI, which returns at once for a wake IPI that is
+  already pending; `processor_idle()` looks at the processor state once and `cpu_idle()` then runs with interrupts masked. On pad2
+  (Step 3.6.22 boot 2) CPU 3 entered `ret` and stayed there 26.5 s with its processor DISPATCHING and `SIGPdeferred` posted until
+  the boot guard reset the tablet: the CPU_SUSPEND lost a wake a WFI would have taken. Three bits of `machdep.piano_cpuidle_wake`
+  (all on by default; `arm64/piano_cpuidle_wake_policy.h`): **gate** (1) — right before the SMC, a processor no longer idle, a
+  posted `cpu_signal` bit or `ISR_EL1.I/F` makes the entry a WFI; **ceiling** (2) — a CPU_SUSPEND whose timer is further off than
+  `machdep.piano_cpuidle_ceiling_ms` (100) is bounded by the virtual timer for that entry (XNU's `timer_intr` takes the early pop
+  and re-arms the real deadline); **burst** (4) — while `machdep.piano_cpuidle_burst` (5) of the CPU's last 8 idles were shorter
+  than `ret`'s residency, it idles in WFI (a fork-join wake then skips `ret`'s 129-130 µs exit). `machdep.piano_cpuidle_wake_stats`:
+  per CPU, entries gated by reason, burst WFIs, ceilings armed / expired / **rescued** (a return at the ceiling with work waiting:
+  a wake the CPU_SUSPEND lost). `machdep.piano_cpuidle_wake=0` is the 0061-0141 behaviour. The s2idle park loops are not touched.
 
 #### 2.3 Boot arguments
 
@@ -259,6 +270,9 @@ Fixes and defaults:
 | `piano-cpuidle-period=S` | 60 | the console summary's period; 0 none (the daily profile: 0 or 600) |
 | `piano-cpuidle-pc=1` | 0 | no OS-initiated mode (domain states as platform-coordinated votes) |
 | `piano-cpuidle-pd=1` | 0 | experimental: `ret` as a power-down, the reset-vector path. **Off on the daily line (pinned `=0`) since 2026-12-07**: that return path intermittently left CPU 4 without interrupts at <=2 s uptime on both pads (`REA-early-boot-freeze`); the token stays explicit so the A/B reads off the ESP |
+| `piano-cpuidle-wake=B` (0150) | 7 | the wake guard's bits: 1 gate, 2 ceiling, 4 burst; 0 none (also `machdep.piano_cpuidle_wake`) |
+| `piano-cpuidle-ceiling-ms=N` (0150) | 100 | the longest one CPU_SUSPEND waits for its wake, 0..5000 (0 none; `machdep.piano_cpuidle_ceiling_ms`) |
+| `piano-cpuidle-burst=N` (0150) | 5 | WFI while N of the last 8 idles were shorter than `ret`'s residency, 0..8 (0 off; `machdep.piano_cpuidle_burst`) |
 | `piano-pm-probe=1` | 0 | only the probe lines (PSCI, RSC, RPMh, LLCC), nothing changes |
 | `piano-llcc-island-ok=1` | 0 | ss3 even with the island not reserved: an experiment that can reset the SoC. Not needed for a slice PianoA830 programmed when `piano-llcc-island-live=1` is set |
 | `piano-llcc-island-live=1` (0064) | 0 | ss3 (idle level 3, `piano-sleep-state=3`) decided on ATTR0/ATTR1 read at each ss3 decision and at each suspend's entry, not on the boot reading (§3.6); read only |
