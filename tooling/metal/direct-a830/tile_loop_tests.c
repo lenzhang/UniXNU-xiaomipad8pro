@@ -280,10 +280,26 @@ check_exchange(enum exchange_case kind)
    }
    bool expect = kind == SUM || kind == SCAN;
    CHECK(lower_tile_exchanges(b.shader, 64) == expect);
-   CHECK(count_ops(&b, nir_intrinsic_barrier) == (expect ? 3 : 6));
-   CHECK(count_ops(&b, nir_intrinsic_shuffle_xor) == (kind == SUM ? 2 : 0));
-   CHECK(count_ops(&b, nir_intrinsic_shuffle_up) == (kind == SCAN ? 2 : 0));
-   CHECK(count_ops(&b, nir_intrinsic_load_shared) == (expect ? 1 : 3));
+   if (expect) {
+      unsigned delta = 1;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_shuffle_up || intr->intrinsic == nir_intrinsic_shuffle_xor) {
+               CHECK(nir_src_is_const(intr->src[1]) && nir_src_as_uint(intr->src[1]) == delta);
+               delta <<= 1;
+            } else if (intr->intrinsic == nir_intrinsic_store_shared) {
+               CHECK(delta == 4 && intr->src[1].ssa == byte);
+            }
+         }
+      }
+   }
+   CHECK(count_ops(&b, nir_intrinsic_barrier) == (expect ? 2 : 6));
+   CHECK(count_ops(&b, nir_intrinsic_shuffle_xor) == (kind == SUM ? 3 : 0));
+   CHECK(count_ops(&b, nir_intrinsic_shuffle_up) == (kind == SCAN ? 3 : 0));
+   CHECK(count_ops(&b, nir_intrinsic_load_shared) == (expect ? 0 : 3));
    CHECK(count_ops(&b, nir_intrinsic_store_shared) == (expect ? 1 : kind == CLOBBER ? 6 : 3));
    ralloc_free(b.shader);
 }

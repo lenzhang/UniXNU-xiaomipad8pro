@@ -111,8 +111,9 @@ struct exchange_round {
 
 /* A single straight-line chain. Every addressed word has exactly one
  * writer. A later write by that same lane kills each intermediate store.
- * Keep an entry rendezvous and the complete final exchange, so no effects
- * outside the chain lose ordering or see different shared contents. */
+ * Forward every read. Keep the first and last rendezvous around the
+ * final write, so no effects outside the chain lose ordering or see
+ * different shared contents. */
 static nir_instr *
 lower_exchange_chain(nir_builder *b, nir_intrinsic_instr *first, unsigned wave, int16_t *owner)
 {
@@ -176,7 +177,7 @@ lower_exchange_chain(nir_builder *b, nir_intrinsic_instr *first, unsigned wave, 
    }
    if (n < 2)
       return NULL;
-   for (unsigned j = 0; j + 1 < n; ++j) {
+   for (unsigned j = 0; j < n; ++j) {
       struct exchange_round *r = &rounds[j];
       b->cursor = nir_before_instr(&r->load->instr);
       nir_def *value = r->store->src[0].ssa;
@@ -189,10 +190,12 @@ lower_exchange_chain(nir_builder *b, nir_intrinsic_instr *first, unsigned wave, 
          result = nir_shuffle_xor(b, value, delta);
       }
       nir_def_replace(&r->load->def, result);
-      nir_instr_remove(&r->store->instr);
       if (j)
          nir_instr_remove(r->publish);
-      nir_instr_remove(r->consume);
+      if (j + 1 < n) {
+         nir_instr_remove(&r->store->instr);
+         nir_instr_remove(r->consume);
+      }
    }
    return rounds[n - 1].consume;
 }
