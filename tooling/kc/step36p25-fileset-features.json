@@ -1,0 +1,110 @@
+{
+  "Oryon Prime scheduler hooks": {
+    "entry": "com.apple.kernel",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["_piano_oryon_on_core", "_piano_oryon_became_idle", "_piano_oryon_choose_idle"],
+    "branches": ["_piano_oryon_on_core", "_piano_oryon_became_idle", "_piano_oryon_choose_idle"]
+  },
+  "Oryon topology and Prime selections": {
+    "entry": "com.apple.kernel",
+    "section": ["__DATA_CONST", "__const"],
+    "symbols": [
+      "_piano_oryon_prime_pull", "_piano_oryon_prime_first", "_piano_oryon_topology",
+      "_piano_oryon_base_pset", "_piano_prime_pset", "_piano_prime_cpumask",
+      "_piano_prime_requested", "_piano_prime_cpu"
+    ]
+  },
+  "Oryon Prime tunable names": {
+    "entry": "com.apple.kernel",
+    "section": ["__KLDDATA", "__const"],
+    "strings": ["piano-oryon-prime-pull", "piano-oryon-prime-first", "edge-prime-cpu"]
+  },
+  "Oryon topology and CPU idle boot arguments": {
+    "entry": "com.apple.kernel",
+    "section": ["__TEXT_EXEC", "__cstring"],
+    "strings": [
+      "piano-oryon-topology", "piano-oryon-cluster-type", "piano-oryon-perflevels", "piano-cpufamily",
+      "piano-cpuidle-wake", "piano-cpuidle-ceiling-ms", "piano-cpuidle-burst"
+    ]
+  },
+  "CPU idle wake guard and burst controls": {
+    "entry": "com.apple.kernel",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": [
+      "_piano_cpuidle_enter", "_piano_cpuidle_wake_mode", "_piano_cpuidle_set_wake_mode",
+      "_piano_cpuidle_ceiling_ms", "_piano_cpuidle_set_ceiling_ms",
+      "_piano_cpuidle_burst", "_piano_cpuidle_set_burst", "_piano_cpuidle_wake_format"
+    ],
+    "branches": ["_piano_cpuidle_enter", "_piano_idle_pick", "_ml_set_decrementer", "_piano_idle_do"],
+    "hex": ["0b0040b9 8a4a40b9 28008052 09c138d5 7f110071"]
+  },
+  "CPU idle wake guard sysctls": {
+    "entry": "com.apple.kernel",
+    "section": ["__DATA_CONST", "__const"],
+    "symbols": [
+      "_sysctl__machdep_piano_cpuidle_wake", "_sysctl__machdep_piano_cpuidle_ceiling_ms",
+      "_sysctl__machdep_piano_cpuidle_burst", "_sysctl__machdep_piano_cpuidle_wake_stats"
+    ]
+  },
+  "Flat AdvSIMD alias and shared feature flag": {
+    "entry": "com.apple.kernel",
+    "section": ["__DATA_CONST", "__const"],
+    "symbols": [
+      "_sysctl__hw_optional_AdvSIMD", "_gARM_AdvSIMD",
+      "_sysctl__hw_optional_arm_AdvSIMD", "_sysctl__hw_optional_neon"
+    ]
+  },
+  "Flat AdvSIMD_HPFPCvt alias and shared feature flag": {
+    "entry": "com.apple.kernel",
+    "section": ["__DATA_CONST", "__const"],
+    "symbols": [
+      "_sysctl__hw_optional_AdvSIMD_HPFPCvt", "_gARM_AdvSIMD_HPFPCvt",
+      "_sysctl__hw_optional_arm_AdvSIMD_HPFPCvt", "_sysctl__hw_optional_neon_hpfp"
+    ]
+  },
+  "Flat AdvSIMD sysctl registrations": {
+    "entry": "com.apple.kernel",
+    "section": ["__BOOTDATA", "__init_entry_set"],
+    "symbols": [
+      "___startup_SYSCTL_entry_sysctl__hw_optional__AdvSIMD",
+      "___startup_SYSCTL_entry_sysctl__hw_optional__AdvSIMD_HPFPCvt"
+    ]
+  },
+  "ArmCpu timer statistics boot argument": {
+    "entry": "com.apple.kernel",
+    "section": ["__TEXT_EXEC", "__cstring"],
+    "strings": ["armcpu-timer-stats"]
+  },
+  "ArmCpu start converts one second to Mach ticks": {
+    "entry": "com.apple.kernel",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["__ZN6ArmCpu5startEP9IOService", "_nanoseconds_to_absolutetime"],
+    "branches": ["_nanoseconds_to_absolutetime"],
+    "hex": ["ff1f00f9 e1e30091 00409952 4073a772 2829e697 e81f40f9 694000f0 288104f9"]
+  },
+  "PianoVideo encoder drain diagnostics": {
+    "entry": "com.unixnu.driver.PianoVideo",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["E1 first-error %d stage %u", "PianoVideoVT encoder first-error %s rc %d"]
+  },
+  "PianoAudio Endfire module and microphone state": {
+    "entry": "com.unixnu.driver.PianoAudio",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["piano_audio_mic_ns_state", "mic-ns1: Endfire module verified from %s"]
+  },
+  "PianoPower audio heap assignment": {
+    "entry": "com.unixnu.driver.PianoPower",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["audio-pd: remote heap assignment status %d"]
+  },
+  "PianoSensors audio service": {
+    "entry": "com.unixnu.driver.PianoSensors",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["audio PD create-static failed", "audio-pd: could not prepare the listener"]
+  },
+  "PianoThermal Prime confirmation and readback": {
+    "entry": "com.unixnu.driver.PianoThermal",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["confirm a Prime shortfall at 125 ms", "fw_post_checks=%u fw_post_matches=%u"]
+  }
+}
