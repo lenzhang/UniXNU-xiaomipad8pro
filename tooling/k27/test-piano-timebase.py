@@ -197,11 +197,8 @@ int main(void)
 """
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("xnu", type=Path)
-    args = parser.parse_args()
-    traps = (args.xnu / "osfmk/mach/arm/traps.h").read_text()
+def test_source(xnu):
+    traps = (xnu / "osfmk/mach/arm/traps.h").read_text()
     parts = [STUBS, *re.findall(r"^#define MACH_ARM_TRAP_(?:ABS|CONT)TIME\s+.*$", traps, re.M)]
     for path, names in [
         ("pexpert/arm/pe_identify_machine.c", ["droidvm_virtual_timebase"]),
@@ -215,11 +212,18 @@ def main():
         ("osfmk/arm64/sleh.c", ["handle_mach_absolute_time_trap",
                                "handle_mach_continuous_time_trap", "handle_svc"]),
     ]:
-        source = (args.xnu / path).read_text()
+        source = (xnu / path).read_text()
         parts.extend(function(source, name) for name in names)
+    return "\n".join([*parts, TEST])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("xnu", type=Path)
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / "time.c"
-        src.write_text("\n".join([*parts, TEST]))
+        src.write_text(test_source(args.xnu))
         binary = src.with_suffix("")
         for flags in [["-O2"], ["-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]]:
             subprocess.run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror",
