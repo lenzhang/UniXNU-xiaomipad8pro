@@ -412,6 +412,9 @@ void test_key_sensitivity(const std::filesystem::path&)
     distinct(changed);
 
     changed = base;
+    changed.max_threads = 256;
+    distinct(changed);
+    changed = base;
     changed.allowed_isam &= ~1u;
     distinct(changed);
     for (const auto caps : {piano_direct_compute_caps{32768, 0, 0}, {0, 64, 0}, {0, 0, 8}}) {

@@ -6,6 +6,19 @@
 
 namespace piano::a830::artifact {
 
+// Translation and pipeline queries have separate key namespaces. Their
+// payloads use the same checksummed container as native binaries.
+inline void store_payload(DirectShaderCache& cache, const DirectShaderKey& key, std::span<std::byte> bytes)
+{
+    piano_direct_shader envelope{};
+    envelope.binary = bytes.data();
+    envelope.binary_bytes = uint32_t(bytes.size());
+    envelope.local[0] = envelope.local[1] = envelope.local[2] = 1;
+    envelope.subgroup_size = 64;
+    envelope.region_offset = UINT32_MAX;
+    cache.store(key, envelope);
+}
+
 // The AIR result must survive specialization after a disk hit. Serialize the
 // pointed-to arrays, never pointers, host structure padding or BO addresses.
 inline void store_translation(DirectShaderCache& cache, const DirectShaderKey& key,
@@ -24,13 +37,7 @@ inline void store_translation(DirectShaderCache& cache, const DirectShaderKey& k
     append(bytes, std::span(abi.push_words, abi.push_word_count));
     append(bytes, std::span(abi.rt_slots, abi.rt_count));
     append(bytes, std::span(abi.blob, abi.blob_bytes));
-    piano_direct_shader envelope{};
-    envelope.binary = bytes.data();
-    envelope.binary_bytes = uint32_t(bytes.size());
-    envelope.local[0] = envelope.local[1] = envelope.local[2] = 1;
-    envelope.subgroup_size = 64;
-    envelope.region_offset = UINT32_MAX;
-    cache.store(key, envelope);
+    store_payload(cache, key, bytes);
 }
 
 inline bool restore_translation(const DirectCachedShader& record,

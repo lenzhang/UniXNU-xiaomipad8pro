@@ -542,6 +542,7 @@ std::optional<DirectShaderKey> make_direct_shader_key(const DirectShaderKeyInput
     put_u32(material, input.caps.shared_bytes);
     put_u32(material, input.caps.native_subgroup_size);
     put_u32(material, input.caps.max_subgroups);
+    put_u32(material, input.max_threads);
     const auto constants = [&](std::span<const piano_direct_function_constant> values) {
         put_u64(material, values.size());
         for (const auto& value : values) {

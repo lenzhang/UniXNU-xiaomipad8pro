@@ -39,7 +39,7 @@ Precompiled libraries run with the staged artifacts alone.
 
 ## Persistent shader cache
 
-Direct keeps AIR translations and native compute variants in a per-engine
+Direct keeps pipeline limits, AIR translations and native variants in a per-engine
 LRU. Render records contain both translated stages and the linked native
 variants. On Darwin, each cache defaults to 64 MiB in memory and up to 4096
 entries or 256 MiB under the user's system cache directory in
@@ -52,7 +52,7 @@ debugging bypass artifact storage and lookup. Keys include a digest of the stage
 sources, Mesa revision and patch, AIR archive, ABI headers and target settings.
 
 The Direct exit summary counts artifact lookups in `cache_hits` and
-`cache_misses`. A single pipeline can use multiple records for translation,
+`cache_misses`. A single pipeline can use multiple records for limits, translation,
 native code and storage fallbacks. After an arm64 host test build, run
 `python3 tooling/metal/direct-a830/cache/benchmark.py arm64` for five cold,
 process-restart and memory trials. It times the real compiler and mock BO

@@ -49,8 +49,11 @@ int main(int argc, char** argv)
         size_t bytes = 0;
         const auto before = engine.shader_cache_stats();
         const auto start = Clock::now();
-        for (const auto& input : air)
-            bytes += engine.compile_air(std::as_bytes(std::span(input.data)), input.entry, input.local).binary_bytes();
+        for (const auto& input : air) {
+            const auto source = std::as_bytes(std::span(input.data));
+            engine.linked_air_info(source, input.entry, {}, {}, 0);
+            bytes += engine.compile_air(source, input.entry, input.local).binary_bytes();
+        }
         const auto middle = Clock::now();
         for (const auto& words : spirv)
             bytes += engine.compile(words).binary_bytes();

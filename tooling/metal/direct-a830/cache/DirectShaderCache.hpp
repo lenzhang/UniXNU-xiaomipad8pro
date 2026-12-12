@@ -48,6 +48,7 @@ struct DirectShaderKeyInput {
     std::array<uint32_t, 3> local_size{0, 0, 0};
     // Linked functions, constants and translation capabilities, length framed.
     piano_direct_compute_caps caps{};
+    uint32_t max_threads = 0; // Optional pipeline descriptor constraint before local-size selection.
     std::span<const piano_direct_function_constant> constants;
     std::span<const piano_direct_linked_function> links;
     // The raytracing argument of piano_direct_translate_air.
