@@ -36,7 +36,7 @@ void flush_imports(const Chunk& chunk, bool after)
     for (const auto& access : chunk.accesses) {
         const auto& bo = *access.allocation;
         if (bo.imported && (!after || (access.flags & NativeAdrenoAccessFlagWrite)))
-            sys_dcache_flush(bo.cpu, bo.length);
+            bo.host->sync(after);
     }
 }
 
@@ -118,7 +118,7 @@ Allocation::~Allocation()
         if (handle && io.send(NativeAdrenoMethodBoFree, NativeAdrenoAbiBoFree{handle}) != kIOReturnSuccess)
             return; // An unsuccessful free must never make the IOVA reusable.
         if (address)
-            memory->release(address, mapped);
+            memory->release(address - (host ? host->head : 0), mapped);
     } catch (...) {
         // A failed cleanup must not make a possibly live mapping reusable.
     }
@@ -132,11 +132,14 @@ std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte
     const uint64_t maximum = memory->max_bo_bytes;
     if (!count || count > maximum)
         throw std::invalid_argument("invalid render buffer size");
-    if (imported && (!(memory->params.flags & NativeAdrenoParamsHostImport) || !owner ||
-                     count != pages.size() || count % page ||
-                     reinterpret_cast<uintptr_t>(pages.data()) % page))
-        throw std::invalid_argument("render import requires owned, complete 4 KiB host pages");
-    const uint64_t rounded = (count + page - 1) & ~(page - 1);
+    const bool coherent = memory->gpu.flags & NativeAdrenoDeviceCachedCoherent;
+    std::shared_ptr<a830::detail::HostImport> host;
+    if (imported) {
+        if (!(memory->params.flags & NativeAdrenoParamsHostImport) || !owner || count != pages.size())
+            throw std::invalid_argument("invalid render import or missing owner");
+        host = std::make_shared<a830::detail::HostImport>(pages.data(), count, maximum, coherent);
+    }
+    const uint64_t rounded = host ? host->mapped : (count + page - 1) & ~(page - 1);
     if (rounded > maximum)
         throw std::invalid_argument("render allocation exceeds the page-aligned BO limit");
     const auto anchored_size = (count + anchor_bytes + page - 1) & ~(page - 1);
@@ -151,12 +154,14 @@ std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte
     bo->imported = imported;
     bo->read_only = read_only;
     bo->tag = tag;
-    bo->address = memory->reserve(mapped, single_ib);
+    const auto base = memory->reserve(mapped, single_ib);
+    bo->host = host;
+    bo->address = base + (host ? host->head : 0);
     auto& io = *memory->transport;
     NativeAdrenoAbiBoAllocReply result{};
     if (imported)
         check(io.request(NativeAdrenoMethodBoImport,
-                         NativeAdrenoAbiBoImport{reinterpret_cast<uintptr_t>(pages.data()), count},
+                         NativeAdrenoAbiBoImport{host->base, mapped},
                          result), "PianoA830 render BoImport");
     else
         check(io.request(NativeAdrenoMethodBoAlloc,
@@ -164,13 +169,12 @@ std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte
     if (!result.handle)
         throw std::runtime_error("PianoA830 returned an empty render BO handle");
     bo->handle = result.handle;
-    const bool coherent = memory->gpu.flags & NativeAdrenoDeviceCachedCoherent;
     NativeAdrenoAbiBoMapReply map{};
     check(io.request(NativeAdrenoMethodBoMap,
-                     NativeAdrenoAbiBoMap{bo->handle, bo->address, read_only ? 1u : 3u,
+                     NativeAdrenoAbiBoMap{bo->handle, base, read_only ? 1u : 3u,
                                           coherent ? 1u : 0u, coherent ? 3u : 2u, 0},
                      map), "PianoA830 render BoMap");
-    if (map.iova != bo->address)
+    if (map.iova != base)
         throw std::runtime_error("PianoA830 changed a render BO IOVA");
     if (imported) {
         bo->cpu = pages.data();

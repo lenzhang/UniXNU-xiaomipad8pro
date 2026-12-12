@@ -4,6 +4,7 @@
 #include "DirectRenderEngine.hpp"
 #include "DirectRenderCache.hpp"
 #include "../transport.hpp"
+#include "../HostImport.hpp"
 
 #include <map>
 #include <mutex>
@@ -27,6 +28,7 @@ struct Memory {
 struct Allocation {
     std::shared_ptr<Memory> memory;
     std::shared_ptr<const void> owner;
+    std::shared_ptr<a830::detail::HostImport> host;
     std::byte* cpu = nullptr;
     uint64_t handle = 0, address = 0, mapped = 0, length = 0, tag = 0;
     uint32_t token = 0;

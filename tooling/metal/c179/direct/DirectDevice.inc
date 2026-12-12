@@ -506,26 +506,19 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
     NSError* error = nil;
     auto buffer = makeMetal<id<MTLBuffer>>(&error, MTLCommandBufferErrorDomain, [&] {
         const auto pointer = reinterpret_cast<uintptr_t>(address);
-        const auto page = NSUInteger(getpagesize());
-        if (!pointer || !length || length > UINTPTR_MAX - pointer || !std::has_single_bit(page))
+        if (!pointer || !length || length > UINTPTR_MAX - pointer)
             throw std::invalid_argument("invalid Direct no-copy host range");
-        const auto offset = pointer & (page - 1);
-        const auto start = pointer - offset;
-        const auto extent = heapAlign(length + offset, page);
-        if (extent > UINTPTR_MAX - start)
-            throw std::out_of_range("Direct no-copy page range overflows");
         auto* buffer = [NAMDirectBuffer new];
         buffer.device = self;
         buffer.resourceOptions = options;
         buffer.length = length;
-        buffer->backingOffset = offset;
         auto transferred = std::make_shared<bool>(false);
         void (^cleanup)(void*, NSUInteger) = [deallocator copy];
         auto owner = std::shared_ptr<const void>(address, [cleanup, length, transferred](const void* ptr) {
             if (*transferred && cleanup)
                 cleanup(const_cast<void*>(ptr), length);
         });
-        buffer->backing = importMetal(reinterpret_cast<void*>(start), extent, 0, std::move(owner));
+        buffer->backing = importMetal(address, length, 0, std::move(owner));
         *transferred = true;
         return buffer;
     });

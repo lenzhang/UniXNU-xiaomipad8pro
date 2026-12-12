@@ -1127,8 +1127,8 @@ Buffer RenderBuffer::compute_binding(Engine& engine, bool read_only, bool cached
         return {};
     if (lease_)
         return engine.borrow_buffer(gpu_address(), size(), std::make_shared<RenderBuffer>(*this), read_only);
-    return engine.borrow_mapped_buffer(gpu_address(), size(), allocation_,
-        allocation_->imported && cached_import ? allocation_->cpu : nullptr, read_only || allocation_->read_only);
+    return engine.borrow_host_buffer(gpu_address(), size(), allocation_,
+        cached_import ? allocation_->host : nullptr, read_only || allocation_->read_only);
 }
 std::span<std::byte> RenderBuffer::contents() const noexcept
 {
@@ -1378,8 +1378,15 @@ uint64_t DirectRenderEngine::blit(std::span<const Blit> operations)
             return;
         accesses.push_back({writeback, write});
         a830::blit::BlitBatch batch{{}, std::move(copies), {writeback->address, 1}, 65536};
-        for (const auto& access : accesses)
-            batch.buffers.push_back({access.allocation->address, (access.allocation->length + 3) & ~UINT64_C(3)});
+        for (const auto& access : accesses) {
+            const auto& bo = *access.allocation;
+            // Only complete dwords wholly within the logical allocation are legal.
+            const auto start = (bo.address + 3) & ~UINT64_C(3);
+            const auto end = (bo.address + bo.length) & ~UINT64_C(3);
+            if (end <= start)
+                throw std::invalid_argument("blit requires at least one complete dword");
+            batch.buffers.push_back({start, end - start});
+        }
         for (const auto& ib : a830::blit::encode_blit_batch(batch)) {
             auto command = device_->allocate(ib.size() * sizeof(uint32_t), {}, {}, false, 0, true);
             std::memcpy(command->cpu, ib.data(), ib.size() * sizeof(uint32_t));

@@ -259,7 +259,7 @@ bool valid_layout(const Dispatch& d)
             return false;
         if ((v.bindings & (1u << i)) &&
             (range.bytes > UINT32_MAX ||
-             !range.contains(range.address, range.bytes, 4)))
+             !range.contains(range.address, range.bytes)))
             return false;
     }
     return true;

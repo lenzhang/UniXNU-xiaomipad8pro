@@ -703,6 +703,34 @@ void heapCase(id<MTLDevice> device, id<MTLLibrary> shaders)
                 "imported buffer blit crossed its range");
     }
     require(released, "no-copy deallocator did not receive the original range");
+    @autoreleasepool {
+        auto odd = [device newBufferWithBytesNoCopy:address + 3 length:257 options:shared deallocator:nil];
+        require(odd && odd.contents == address + 3 && odd.length == 257 &&
+                (odd.gpuAddress & 4095) == 67, "byte-aligned no-copy buffer");
+        auto function = [shaders newFunctionWithName:@"generic_private"];
+        auto pipeline = [device newComputePipelineStateWithFunction:function error:nil];
+        auto command = [[device newCommandQueue] commandBuffer];
+        auto compute = [command computeCommandEncoder];
+        [compute setComputePipelineState:pipeline];
+        [compute setBuffer:odd offset:0 atIndex:0];
+        [compute dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        [compute endEncoding];
+        finish(command);
+    }
+    @autoreleasepool {
+        auto backing = [device newBufferWithBytesNoCopy:address length:1089 options:shared deallocator:nil];
+        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+            width:16 height:4 mipmapped:NO];
+        desc.storageMode = MTLStorageModeShared;
+        auto texture = [backing newTextureWithDescriptor:desc offset:64 bytesPerRow:256];
+        require(texture && texture.bufferOffset == 64 && texture.buffer == backing,
+                "no-copy linear texture with sub-page head and tail");
+        require(![backing newTextureWithDescriptor:desc offset:128 bytesPerRow:256],
+                "no-copy texture exposed page padding");
+        uint32_t pixel = 0x77331122;
+        [texture replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&pixel bytesPerRow:4];
+        require(!std::memcmp(address + 64, &pixel, sizeof(pixel)), "texture aliases caller storage");
+    }
     munmap(pages, page * 2);
     puts("Automatic and placement buffers and textures, aliasing, bounds and GPU lease lifetime passed");
 }

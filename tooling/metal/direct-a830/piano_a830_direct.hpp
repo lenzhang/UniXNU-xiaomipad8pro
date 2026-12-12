@@ -60,7 +60,7 @@ struct QueueStats {
     uint64_t backpressure;
 };
 
-// Bytes requested from sys_dcache_flush. Timings are cumulative host
+// Logical bytes synchronized across CPU/GPU ownership transitions. Timings are cumulative host
 // wall time in the corresponding calls, enabled by PIANO_METAL_DIRECT_STATS.
 struct ComputeStats {
     QueueStats queue;
@@ -86,6 +86,7 @@ namespace rt { class AccelerationStructure; }
 namespace detail {
 class Transport;
 struct Slice;
+struct HostImport;
 struct Program;
 struct Completion;
 struct EngineState;
@@ -289,12 +290,14 @@ public:
                          bool read_only = false);
     Buffer borrow_mapped_buffer(uint64_t address, size_t bytes, std::shared_ptr<const void> owner,
                                 void* imported_pages, bool read_only);
+    Buffer borrow_host_buffer(uint64_t address, size_t bytes, std::shared_ptr<const void> owner,
+                              std::shared_ptr<detail::HostImport> host, bool read_only);
     Texture2D borrow_texture_2d(PixelFormat format, const NativeAdrenoDirectImage& image,
                                 std::shared_ptr<const void> owner);
     Texture2D borrow_texture_2d(PixelFormat format, const NativeAdrenoDirectImage& image,
                                 Buffer buffer);
     Heap allocate_heap(size_t bytes);
-    // The caller supplies complete 4 KiB-aligned pages and keeps the mapping
+    // The caller supplies a logical byte range and keeps its mapping
     // alive until the buffer and all dispatches referencing it are released.
     // CPU access to the pages must be synchronized with GPU use.
     Buffer import_host_buffer(void* bytes, size_t length, bool read_only = false);
