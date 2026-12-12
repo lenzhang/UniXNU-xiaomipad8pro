@@ -75,6 +75,7 @@ uint32_t opcode_of(BlitPacketKind kind)
     case BlitPacketKind::Event: return A8XX_PM4_CP_EVENT_WRITE7;
     case BlitPacketKind::WaitForIdle: return A8XX_PM4_CP_WAIT_FOR_IDLE;
     case BlitPacketKind::WaitMemWrites: return A8XX_PM4_CP_WAIT_MEM_WRITES;
+    case BlitPacketKind::Memcpy: return kOpcodeMemcpy;
     case BlitPacketKind::MemToMem: return A8XX_PM4_CP_MEM_TO_MEM;
     case BlitPacketKind::MemWrite: return A8XX_PM4_CP_MEM_WRITE;
     }
@@ -286,7 +287,7 @@ PacketCounts count_packets(const std::vector<std::vector<uint32_t>>& ibs)
     PacketCounts counts;
     for (const std::vector<uint32_t>& ib : ibs)
         for (const BlitPacket& packet : decoded(ib)) {
-            if (packet.kind == BlitPacketKind::MemToMem) {
+            if (packet.kind == BlitPacketKind::MemToMem || packet.kind == BlitPacketKind::Memcpy) {
                 ++counts.copies;
                 counts.waited += packet.waited;
             } else if (packet.kind == BlitPacketKind::MemWrite) {
@@ -457,11 +458,11 @@ size_t dst_gaps(const std::vector<std::vector<uint32_t>>& ibs)
     uint64_t at = 0;
     for (const std::vector<uint32_t>& ib : ibs)
         for (const BlitPacket& packet : decoded(ib)) {
-            if (packet.kind != BlitPacketKind::MemToMem)
+            if (packet.kind != BlitPacketKind::MemToMem && packet.kind != BlitPacketKind::Memcpy)
                 continue;
             gaps += previous && packet.address != at + 4;
             previous = true;
-            at = packet.address;
+            at = packet.address + packet.copy_bytes - 4;
         }
     return gaps;
 }
@@ -481,7 +482,7 @@ void linear_2d_test()
         encoder.copy_linear_2d(src, dst, width, height, pitch, pitch, 4);
         const auto ibs = checked_encode(encoder.batch());
         const PacketCounts counts = count_packets(ibs);
-        same(counts.copies, uint64_t(width) * height, "2D copy packets");
+        same(counts.copies, width == pitch / 4 ? (image + kMaxMemcpyBytes - 1) / kMaxMemcpyBytes : height, "2D copy packets");
         same(counts.waited, 0u, "2D waits");
         same(dst_gaps(ibs), width == pitch / 4 ? 0u : height - 1, "row gaps");
         // A strided copy leaves a gap at every row end; the full-pitch one is
@@ -532,7 +533,39 @@ void high_iova_test()
     same(last.address, slot, "fence address");
 }
 
-// 16 MiB in one copy: the batch splits into bounded IBs and stays byte-exact.
+void bulk_boundaries_test()
+{
+    constexpr uint32_t limit = 1048576;
+    constexpr uint64_t a = 0x100001000, b = a + 8 * limit;
+    for (auto length : {limit - 4, limit, limit + 4, 5 * limit + 28}) {
+        BlitEncoder encoder({{a, length}, {b, length}}, fence_at(a));
+        encoder.copy_buffer(a, b, length);
+        encoder.copy_buffer(b, a, length);
+        auto ibs = checked_encode(encoder.batch());
+        auto packets = decoded(ibs.front());
+        uint32_t offset = 0, drains = 0;
+        for (const auto& packet : packets) {
+            if (packet.kind == BlitPacketKind::WaitMemWrites) {
+                REQUIRE(offset == length);
+                ++drains;
+                offset = 0;
+            }
+            if (packet.kind != BlitPacketKind::Memcpy)
+                continue;
+            REQUIRE(packet.src == (drains ? b : a) + offset);
+            REQUIRE(packet.address == (drains ? a : b) + offset);
+            REQUIRE(packet.copy_bytes == std::min(limit, length - offset));
+            offset += packet.copy_bytes;
+        }
+        REQUIRE(drains == 1 && offset == length);
+        ibs.front()[kPrologueDwords + 1] = limit / 4 + 1;
+        REQUIRE(!decode_blit_stream(ibs.front(), {}, packets, nullptr));
+        refusal([&] { encoder.copy_buffer(a + 1, b, length - 4); });
+        refusal([&] { encoder.copy_buffer(a, b, length - 1); });
+    }
+}
+
+// 16 MiB in one copy stays byte-exact.
 void large_copy_test()
 {
     constexpr uint64_t bytes = 16u << 20;
@@ -541,16 +574,9 @@ void large_copy_test()
     BlitEncoder encoder({buffer_at(a, bytes), buffer_at(b, bytes)}, fence_at(a));
     encoder.copy_buffer(a + 4, b, bytes - 4);
     const auto ibs = checked_encode(encoder.batch());
-    const uint64_t per_ib = (kMaxIbDwords - kPrologueDwords - kEpilogueDwords) / 6;
     const uint64_t dwords = (bytes - 4) / 4;
-    same(ibs.size(), dwords / per_ib + 1, "IB count");
-    for (size_t i = 0; i < ibs.size(); ++i) {
-        // per_ib copies, the prologue, then the epilogue: a wait in every IB
-        // and the seven fence dwords in the last one.
-        const uint64_t copies = i + 1 < ibs.size() ? per_ib : dwords - per_ib * (ibs.size() - 1);
-        const uint64_t epilogue = i + 1 < ibs.size() ? 1 : kEpilogueDwords;
-        same(ibs[i].size(), copies * 6 + kPrologueDwords + epilogue, "IB size");
-    }
+    same(ibs.size(), 1u, "IB count");
+    same(count_packets(ibs).copies, 16u, "16 bounded bulk copies");
     std::vector<BlitRegion> regions{{a, src}, {b, dst}};
     BlitSimStats stats;
     simulate(ibs, regions, &stats);
@@ -978,6 +1004,7 @@ const struct {
     {"overlap", overlap_test},
     {"linear-2d", linear_2d_test},
     {"high-iova", high_iova_test},
+    {"bulk-boundaries", bulk_boundaries_test},
     {"large-copy", large_copy_test},
     {"budget", budget_test},
     {"hazard", hazard_test},
@@ -1004,6 +1031,7 @@ void print_opcodes()
         {"value", "CP_WAIT_FOR_IDLE", kOpcodeWaitForIdle},
         {"value", "CP_MEM_WRITE", kOpcodeMemWrite},
         {"value", "CP_EVENT_WRITE7", kOpcodeEventWrite7},
+        {"value", "CP_MEMCPY", kOpcodeMemcpy},
         {"value", "CP_MEM_TO_MEM", kOpcodeMemToMem},
         {"event", "CACHE_CLEAN", kEventCacheClean},
         {"event", "CACHE_FLUSH7", kEventCacheFlush7},

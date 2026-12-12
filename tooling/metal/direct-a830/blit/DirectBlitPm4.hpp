@@ -13,6 +13,7 @@
 //   CP_WAIT_MEM_WRITES 0x12 payload 0
 //   CP_MEM_TO_MEM     0x73  payload 5: flags, DST qword, SRC_A qword. One 32-bit
 //                                 dword per packet. WAIT_FOR_MEM_WRITES is bit 30.
+//   CP_MEMCPY        0x75  payload 5: dword count, SRC qword, DST qword.
 //   CP_MEM_WRITE      0x3d  payload 2+n: ADDR qword, then n dwords.
 //
 // Every IB is self-contained:
@@ -40,6 +41,8 @@ inline constexpr uint32_t kOpcodeThreadControl = 0x17;
 inline constexpr uint32_t kOpcodeWaitForIdle = 0x26;
 inline constexpr uint32_t kOpcodeMemWrite = 0x3d;
 inline constexpr uint32_t kOpcodeEventWrite7 = 0x46;
+inline constexpr uint32_t kOpcodeMemcpy = 0x75;
+inline constexpr uint32_t kMaxMemcpyBytes = 1u << 20;
 inline constexpr uint32_t kOpcodeMemToMem = 0x73;
 
 inline constexpr uint32_t kEventCacheClean = 0x31;
@@ -126,7 +129,7 @@ private:
 };
 
 enum class BlitPacketKind : uint8_t {
-    ThreadControl, Event, WaitForIdle, WaitMemWrites, MemToMem, MemWrite
+    ThreadControl, Event, WaitForIdle, WaitMemWrites, MemToMem, Memcpy, MemWrite
 };
 
 struct BlitPacket {
@@ -138,6 +141,7 @@ struct BlitPacket {
     uint32_t payload0 = 0;      // Event: PAYLOAD_0 (the tag)
     uint64_t address = 0;       // Event writeback, MemToMem dst, MemWrite addr
     uint64_t src = 0;           // MemToMem SRC_A
+    uint32_t copy_bytes = 4;
     bool waited = false;        // MemToMem WAIT_FOR_MEM_WRITES
     bool write_enabled = false; // Event WRITE_ENABLED (bit 27)
     std::span<const uint32_t> data;   // MemWrite dwords

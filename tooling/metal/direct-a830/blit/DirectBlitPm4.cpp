@@ -258,7 +258,25 @@ void emit_copy(Writer& w, const Plan& plan)
     const BlitOp& op = plan.op;
     // A read of anything this IB has written needs the packet's own wait.
     const bool waited = intersects(w.dirty, op.src, op.src + plan.src_bytes);
-    if (op.kind == BlitKind::CopyLinear2D) {
+    const bool rows = op.kind == BlitKind::CopyLinear2D;
+    const uint64_t width = rows ? op.width_bytes : op.bytes;
+    // Keep directional dword copies for aliases. CP_MEMCPY has no per-packet
+    // wait flag, so drain outstanding writes before a dependent bulk read.
+    if (width >= 4096 && !overlaps(op.src, plan.src_bytes, op.dst, plan.dst_bytes)) {
+        if (waited) {
+            w.packet({pkt7_header(kOpcodeWaitMemWrites, 0)});
+            w.dirty.clear();
+        }
+        for (uint32_t row = 0; row < (rows ? op.height : 1); ++row) {
+            for (uint64_t offset = 0; offset < width; offset += kMaxMemcpyBytes) {
+                const auto bytes = std::min<uint64_t>(width - offset, kMaxMemcpyBytes);
+                const auto src = op.src + uint64_t(row) * op.src_pitch + offset;
+                const auto dst = op.dst + uint64_t(row) * op.dst_pitch + offset;
+                w.packet({pkt7_header(kOpcodeMemcpy, 5), uint32_t(bytes / 4),
+                          low(src), high(src), low(dst), high(dst)});
+            }
+        }
+    } else if (rows) {
         const uint32_t dwords = op.width_bytes / 4;
         for (uint32_t row = 0; row < op.height; ++row) {
             const uint64_t src = op.src + uint64_t(row) * op.src_pitch;
@@ -508,6 +526,19 @@ bool decode_blit_stream(std::span<const uint32_t> words, std::span<const BlitBuf
             }
             break;
         }
+        case kOpcodeMemcpy:
+            packet.kind = BlitPacketKind::Memcpy;
+            if (count != 5 || !payload[0] || payload[0] > kMaxMemcpyBytes / 4)
+                return fail("invalid CP_MEMCPY size", header);
+            packet.copy_bytes = payload[0] * 4;
+            packet.src = qword(1);
+            packet.address = qword(3);
+            if (!valid_iova_range(packet.src, packet.copy_bytes) ||
+                !valid_iova_range(packet.address, packet.copy_bytes) ||
+                !in_bounds(packet.src, packet.copy_bytes) || !in_bounds(packet.address, packet.copy_bytes) ||
+                overlaps(packet.src, packet.copy_bytes, packet.address, packet.copy_bytes))
+                return fail("invalid CP_MEMCPY range", header);
+            break;
         case kOpcodeMemToMem:
             packet.kind = BlitPacketKind::MemToMem;
             if (count != 5)
@@ -587,6 +618,11 @@ bool check_blit_grammar(const std::vector<BlitPacket>& packets, BlitIbRole role,
     for (size_t i = 3; i < end - epilogue_packets; ++i) {
         const BlitPacket& packet = packets[i];
         switch (packet.kind) {
+        case BlitPacketKind::Memcpy:
+            if (intersects(dirty, packet.src, packet.src + packet.copy_bytes))
+                return fail("CP_MEMCPY reads an earlier write without CP_WAIT_MEM_WRITES");
+            insert(dirty, packet.address, packet.address + packet.copy_bytes);
+            break;
         case BlitPacketKind::MemToMem:
             if (intersects(dirty, packet.src, packet.src + 4) && !packet.waited)
                 return fail("CP_MEM_TO_MEM reads an earlier write without WAIT_FOR_MEM_WRITES");
@@ -721,16 +757,17 @@ bool simulate_blit_stream(const std::vector<std::vector<uint32_t>>& ibs,
             if (stats)
                 ++stats->packets;
             switch (packet.kind) {
+            case BlitPacketKind::Memcpy:
             case BlitPacketKind::MemToMem: {
-                if (stats)
+                if (stats && packet.kind == BlitPacketKind::MemToMem)
                     ++stats->mem_to_mem;
-                uint8_t* source = locate(regions, packet.src, 4);
-                uint8_t* target = locate(regions, packet.address, 4);
+                uint8_t* source = locate(regions, packet.src, packet.copy_bytes);
+                uint8_t* target = locate(regions, packet.address, packet.copy_bytes);
                 if (!source || !target)
                     return fail("CP_MEM_TO_MEM fault at " + hex(!source ? packet.src : packet.address));
-                std::memcpy(target, source, 4);
+                std::memmove(target, source, packet.copy_bytes);
                 if (stats)
-                    ++stats->copied_dwords;
+                    stats->copied_dwords += packet.copy_bytes / 4;
                 break;
             }
             case BlitPacketKind::MemWrite: {

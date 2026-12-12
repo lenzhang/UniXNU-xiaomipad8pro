@@ -233,7 +233,7 @@ struct GraphicsMock::State {
     std::mutex mutex;
     std::map<uint64_t, Object> objects;
     std::set<uint64_t> written;
-    struct Copy { void* destination; const void* source; uint32_t value; };
+    struct Copy { void* destination; const void* source; uint32_t value; size_t bytes = 4; };
     std::vector<Copy> copies;
     SubmissionStats stats;
     uint32_t fence = UINT32_MAX - 2, pending = 0;
@@ -299,12 +299,12 @@ struct GraphicsMock::State {
                 return view && view->object->cpu ? const_cast<std::byte*>(view->object->cpu) + iova - view->object->address : nullptr;
             };
             for (const auto& packet : packets) {
-                if (packet.kind == blit::BlitPacketKind::MemToMem) {
-                    auto* dst = pointer(packet.address, 4, write);
-                    const auto* src = pointer(packet.src, 4, read);
+                if (packet.kind == blit::BlitPacketKind::MemToMem || packet.kind == blit::BlitPacketKind::Memcpy) {
+                    auto* dst = pointer(packet.address, packet.copy_bytes, write);
+                    const auto* src = pointer(packet.src, packet.copy_bytes, read);
                     if (!dst || !src)
                         return kIOReturnBadArgument;
-                    transfers.push_back({dst, src, 0});
+                    transfers.push_back({dst, src, 0, packet.copy_bytes});
                 } else if (packet.kind == blit::BlitPacketKind::MemWrite) {
                     auto* dst = pointer(packet.address, packet.data.size_bytes(), write);
                     if (!dst)
@@ -374,7 +374,7 @@ IOReturn GraphicsMock::call(unsigned method, const void* in, size_t in_bytes,
         if (!request.timeout_ns)
             return kIOReturnTimeout;
         for (const auto& copy : s.copies)
-            std::memcpy(copy.destination, copy.source ? copy.source : &copy.value, sizeof(uint32_t));
+            std::memmove(copy.destination, copy.source ? copy.source : &copy.value, copy.bytes);
         s.copies.clear();
         for (uint64_t handle : s.written) {
             auto& object = s.objects.at(handle);
