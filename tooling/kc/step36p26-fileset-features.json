@@ -56,6 +56,36 @@
     ],
     "branches": ["_piano_vm_record", "_piano_vm_window", "_piano_vm_control", "_piano_vm_format"]
   },
+  "K-0158 mTHP mode and statistics": {
+    "entry": "com.apple.kernel",
+    "section": ["__DATA_CONST", "__const"],
+    "symbols": ["_sysctl__vm_piano_mthp64k", "_sysctl__vm_piano_mthp64k_stats"]
+  },
+  "K-0158 mTHP registrations": {
+    "entry": "com.apple.kernel",
+    "section": ["__BOOTDATA", "__init_entry_set"],
+    "symbols": [
+      "___startup_SYSCTL_entry_sysctl__vm__piano_mthp64k",
+      "___startup_SYSCTL_entry_sysctl__vm__piano_mthp64k_stats"
+    ]
+  },
+  "K-0158 mTHP boot argument": {
+    "entry": "com.apple.kernel",
+    "section": ["__KLDDATA", "__const"],
+    "strings": ["piano-vm-mthp64k"]
+  },
+  "K-0158 mTHP allocation, publication and demotion": {
+    "entry": "com.apple.kernel",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["_piano_enter_run", "_piano_split", "_piano_lock_for_update", "_piano_grab_run"],
+    "branches": ["_piano_enter_run", "_piano_split", "_piano_lock_for_update", "_piano_grab_run"]
+  },
+  "K-0159 mTHP fault preflight and rollback": {
+    "entry": "com.apple.kernel",
+    "section": ["__TEXT_EXEC", "__text"],
+    "function": "_piano_fault_run",
+    "branches": ["_piano_preflight_run", "_piano_grab_run", "_piano_enter_run", "_piano_free_rollback_run"]
+  },
   "PianoThermal schedutil switch and telemetry": {
     "entry": "com.unixnu.driver.PianoThermal",
     "section": ["__TEXT", "__cstring"],
