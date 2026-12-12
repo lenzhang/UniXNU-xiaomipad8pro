@@ -465,8 +465,13 @@ store destinations, nested predicates and read paths. Each export keeps
 its individual edge condition, and the shared computation runs only for
 lanes that previously took at least one path.
 
-For an oversized direct kernel with a last-workgroup comparison, the driver
-can compile a prefix and a final slab. It uses them only if both fit the
+By default the driver compiles and launches the whole grid once per region.
+Set `PIANO_DIRECT_GRID_PARTITION=1` before starting a process to test a
+prefix and a final slab for oversized kernels with a last-workgroup comparison.
+Only `1` enables this optimization. With `0` or an unset variable the driver
+also skips both slab cache lookups, including on the global storage fallback.
+Splitting a two-group axis divides the grid in half and requires a second
+program bind and dispatch. The driver uses the slabs only if both fit the
 instruction cache without private scratch and share the original argument
 layout. Both see the full logical grid in the driver UBO. The last slab
 reconstructs the original workgroup ID. A singleton axis skips the prefix.
