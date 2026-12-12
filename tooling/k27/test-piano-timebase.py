@@ -47,6 +47,7 @@ static bool PE_parse_boot_argn(const char *key, uint32_t *value, size_t n)
     return true;
 }
 typedef struct {
+    uint64_t cpu_base_timebase;
     uint32_t cpu_decrementer;
     void (*cpu_set_decrementer_func)(uint32_t);
 } cpu_data_t;
@@ -55,10 +56,61 @@ static uint64_t programmed;
 #define getCpuDatap() (&cpu)
 #define ml_get_interrupts_enabled() 0
 #define FALSE 0
+#define os_compiler_barrier() __asm__ volatile("" ::: "memory")
+static uint64_t raw_counter, mach_absolutetime_asleep;
+static unsigned reads;
+static uint64_t ml_get_hwclock(void);
+#define OSMemoryBarrier() os_compiler_barrier()
+
+/* Simulate the SVC dispatch environment. No vector, AST or hardware execution. */
+typedef struct { uint64_t x[1]; int trap; } arm_saved_state_t;
+static struct { int iotier_override, syscalls_mach, syscalls_unix; } thr;
+typedef __typeof__(&thr) thread_t;
+static unsigned traces, creds, generic, unix_calls;
+#define PLATFORM_SYSCALL_TRAP_NO 0x80000000u
+#define THROTTLE_LEVEL_NONE (-1)
+#define get_saved_state_svc_number(s) ((s)->trap)
+#define saved_state64(s) (s)
+#define current_thread() (&thr)
+#define syscall_trace(s) (++traces)
+#define platform_syscall(s) abort()
+#define current_cached_proc_cred_update() (++creds)
+#define mach_syscall(s) (++generic)
+#define get_bsdthreadtask_info(t) ((struct proc *)(void *)(t))
+#define unix_syscall(s,t,p) (++unix_calls)
 #define __builtin_arm_wsr64(reg, val) (programmed = (val))
 """
 
 TEST = r"""
+static uint64_t ml_get_hwclock(void)
+{
+    /* Model a sleep-base update during the first hardware read. */
+    if (++reads == 1) cpu.cpu_base_timebase += 17;
+    return timebase_from_counter(raw_counter++);
+}
+
+static void check_svc(void)
+{
+    arm_saved_state_t s = {.trap = -3};
+    cpu.cpu_base_timebase = 100;
+    raw_counter = 19;
+    thr.iotier_override = 5;
+    handle_svc(&s);
+    assert(reads == 2 && s.x[0] == 117 + 25 && thr.iotier_override == THROTTLE_LEVEL_NONE);
+    mach_absolutetime_asleep = 500;
+    s.trap = -4;
+    handle_svc(&s);
+    assert(reads == 3 && s.x[0] == 117 + 26 + 500);
+    assert(!generic && !unix_calls && !thr.syscalls_mach && !thr.syscalls_unix);
+    s.trap = -31;
+    handle_svc(&s);
+    s.trap = 20;
+    handle_svc(&s);
+    assert(generic == 1 && unix_calls == 1 && thr.syscalls_mach == 1 && thr.syscalls_unix == 1);
+    assert(traces == 4 && creds == 4);
+    puts("SVC dispatch: -3/-4, epoch retry and Mach/Unix controls passed");
+}
+
 /* Ordinary finite deadline path in swift_dispatchEnqueueWithDeadline. */
 static uint64_t swift_ticks(uint64_t ns)
 {
@@ -115,6 +167,7 @@ static void exercise(uint32_t target)
 int main(void)
 {
     exercise(24000000);
+    check_svc();
     exercise(0);
     exercise(19200000);
 }
@@ -125,14 +178,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("xnu", type=Path)
     args = parser.parse_args()
-    parts = [STUBS]
+    traps = (args.xnu / "osfmk/mach/arm/traps.h").read_text()
+    parts = [STUBS, *re.findall(r"^#define MACH_ARM_TRAP_(?:ABS|CONT)TIME\s+.*$", traps, re.M)]
     for path, names in [
         ("pexpert/arm/pe_identify_machine.c", ["droidvm_virtual_timebase"]),
         ("osfmk/arm64/machine_routines.c", ["user_timebase_type", "timebase_scaled",
-                                           "timebase_from_counter", "ml_set_decrementer"]),
-        ("osfmk/arm/rtclock.c", ["timebase_callback", "absolutetime_to_microtime",
+                                           "timebase_from_counter", "ml_set_decrementer",
+                                           "ml_get_timebase"]),
+        ("osfmk/arm/rtclock.c", ["mach_absolute_time", "timebase_callback", "absolutetime_to_microtime",
                                 "absolutetime_to_nanoseconds", "nanoseconds_to_absolutetime",
                                 "clock_interval_to_absolutetime_interval"]),
+        ("osfmk/kern/clock.c", ["mach_continuous_time"]),
+        ("osfmk/arm64/sleh.c", ["handle_mach_absolute_time_trap",
+                               "handle_mach_continuous_time_trap", "handle_svc"]),
     ]:
         source = (args.xnu / path).read_text()
         parts.extend(function(source, name) for name in names)
