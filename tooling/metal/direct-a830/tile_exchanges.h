@@ -29,6 +29,9 @@ lane_value(nir_scalar s, unsigned x, unsigned wave, unsigned *budget, uint32_t *
    if (!nir_scalar_is_alu(s))
       return false;
    nir_op op = nir_scalar_alu_op(s);
+   if (s.def->bit_size == 1 && op != nir_op_ine && op != nir_op_uge &&
+       op != nir_op_iand && op != nir_op_ior && op != nir_op_ixor && op != nir_op_bcsel)
+      return false;
    switch (op) {
    case nir_op_iadd: case nir_op_imul: case nir_op_iand: case nir_op_ior:
    case nir_op_ixor: case nir_op_ishl: case nir_op_ushr: case nir_op_ine:

@@ -49,6 +49,9 @@ collect_frame(struct private_frame *frame, nir_function_impl *impl)
                if (use != &intr->src[0] || (intr->intrinsic != nir_intrinsic_load_deref &&
                    intr->intrinsic != nir_intrinsic_store_deref) || nir_intrinsic_access(intr))
                   return false;
+               if (intr->num_components != 1 || (intr->intrinsic == nir_intrinsic_store_deref &&
+                   nir_intrinsic_write_mask(intr) != 1))
+                  return false;
                util_dynarray_append(&frame->accesses, intr);
                if (!nir_src_is_const(d->arr.index)) {
                   indirect = true;
@@ -75,8 +78,8 @@ frame_constant(struct private_frame *frame, nir_intrinsic_instr *load)
    if (load->intrinsic != nir_intrinsic_load_deref)
       return NULL;
    nir_deref_instr *d = nir_src_as_deref(load->src[0]);
-   if (nir_deref_instr_get_variable(d) != frame->var ||
-       d->deref_type != nir_deref_type_array || !nir_src_is_const(d->arr.index))
+   if (d->deref_type != nir_deref_type_array || !nir_src_is_const(d->arr.index) ||
+       nir_deref_instr_get_variable(d) != frame->var)
       return NULL;
    struct private_slot *slot = &frame->slots[nir_src_as_uint(d->arr.index)];
    nir_intrinsic_instr *init = slot->init;
@@ -246,7 +249,7 @@ compact_private_frames(nir_shader *nir)
    bool progress = false;
    nir_foreach_function_temp_variable_safe(var, impl) {
       if (!glsl_type_is_array(var->type) || glsl_get_array_element(var->type) != glsl_uint_type() ||
-          glsl_get_length(var->type) > 4096 || var->constant_initializer)
+          glsl_get_length(var->type) > 4096 || var->constant_initializer || var->data.access)
          continue;
       nir_metadata_require(impl, nir_metadata_dominance | nir_metadata_instr_index);
       struct private_frame frame = {.var = var, .length = glsl_get_length(var->type)};
