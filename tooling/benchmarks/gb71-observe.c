@@ -22,6 +22,16 @@
 
 extern char **environ;
 
+static void state_column(FILE *out, const char *name)
+{
+    char state[8192] = {0};
+    size_t size = sizeof(state) - 1;
+    if (sysctlbyname(name, state, &size, NULL, 0)) strcpy(state, "NA");
+    for (char *s = state; *s; ++s)
+        if (*s == '\t' || *s == '\r' || *s == '\n') *s = ' ';
+    fprintf(out, "\t%s", state);
+}
+
 static void snapshot(FILE *out, pid_t pid, const char *phase, const char *marker)
 {
     struct proc_taskinfo task = {0};
@@ -71,17 +81,14 @@ static void snapshot(FILE *out, pid_t pid, const char *phase, const char *marker
     const char *states[] = {"machdep.piano_cpufreq_state", "machdep.piano_gpu_state",
                             "machdep.piano_gpu_idle_votes_state"};
     for (unsigned i = 0; i < sizeof(states) / sizeof(*states); ++i) {
-        char state[8192] = {0};
-        size_t size = sizeof(state) - 1;
-        if (sysctlbyname(states[i], state, &size, NULL, 0)) strcpy(state, "NA");
-        for (char *s = state; *s; ++s)
-            if (*s == '\t' || *s == '\r' || *s == '\n') *s = ' ';
-        fprintf(out, "\t%s", state);
+        state_column(out, states[i]);
     }
     if (have_vm)
-        fprintf(out, "\t%llu\t%llu\n", vm.faults, vm.zero_fill_count);
+        fprintf(out, "\t%llu\t%llu", vm.faults, vm.zero_fill_count);
     else
-        fputs("\tNA\tNA\n", out);
+        fputs("\tNA\tNA", out);
+    state_column(out, "machdep.piano_oryon_prime_stats");
+    fputc('\n', out);
     fflush(out);
 }
 
@@ -94,6 +101,7 @@ static void hardware(FILE *out)
     else
         fputs("# commpage_cpu_capabilities64=NA\n", out);
     const char *names[] = {
+        "machdep.piano_oryon_prime_pull",
         "hw.pagesize", "hw.cpufamily", "hw.nperflevels", "hw.cachelinesize", "hw.l1icachesize",
         "hw.l1dcachesize", "hw.l2cachesize", "hw.perflevel0.physicalcpu", "hw.perflevel0.cpusperl2",
         "hw.perflevel0.l1icachesize", "hw.perflevel0.l1dcachesize", "hw.perflevel0.l2cachesize",
@@ -124,7 +132,7 @@ static int trace(FILE *out, pid_t pid, FILE *stream)
     fprintf(out, "# pid=%d mach_timebase=%u/%u clk_tck=%ld\n", pid, tb.numer, tb.denom, sysconf(_SC_CLK_TCK));
     fputs("uptime_ns\tphase\tmarker\tuser_mach\tsystem_mach\tfaults\tpageins\tcow\tcsw\tmach_calls\tunix_calls"
           "\tthreads\trunning\tsystem_cpu_user_system_nice_ticks\tprime_picks\tspill_picks\tcpufreq\tgpu\tgpu_idle_votes"
-          "\tsystem_faults\tsystem_zero_fill_pages\n", out);
+          "\tsystem_faults\tsystem_zero_fill_pages\tprime_stats\n", out);
     const char *phase = "startup";
     snapshot(out, pid, phase, "start");
     char *line = NULL;

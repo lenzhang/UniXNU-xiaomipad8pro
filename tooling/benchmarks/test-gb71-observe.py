@@ -40,6 +40,7 @@ class Observer(unittest.TestCase):
         self.assertEqual(result.stderr, b'')
         lines = self.trace.read_text().splitlines()
         self.assertTrue(any(s.startswith('# hw.pagesize=') for s in lines))
+        self.assertTrue(any(s.startswith('# machdep.piano_oryon_prime_pull=') for s in lines))
         caps = getattr(ctypes.CDLL(None), '_get_cpu_capabilities', None)
         expected = 'NA'
         if caps:
@@ -55,6 +56,7 @@ class Observer(unittest.TestCase):
         for row in rows[1:]:
             self.assertNotIn(None, row)
             self.assertIsNotNone(row['gpu_idle_votes'])
+            self.assertTrue(row['prime_stats'] == 'NA' or row['prime_stats'].startswith('stats='))
             self.assertGreater(int(row['threads']), 0)
             self.assertGreaterEqual(int(row['faults']), 0)
             for key in ('system_faults', 'system_zero_fill_pages'):

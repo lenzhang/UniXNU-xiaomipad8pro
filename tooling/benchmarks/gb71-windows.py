@@ -36,9 +36,12 @@ def window(a, b, scale, name):
     task = system + diff("user_mach") * scale
     perf, _ = residency(a, b, "c0")
     prime, limited = residency(a, b, "c1")
+    # Use the same child and interval for both terms. An upload's runtime
+    # describes an iteration, while markers span the entire workload.
+    fraction = f"{100 * system / task:.2f}" if task > 0 else "NA"
     return (a["phase"], name, f"{wall:.2f}", f"{task:.2f}", f"{task/wall:.2f}",
             f"{system:.3f}", diff("faults"), diff("pageins"), diff("csw"),
-            f"{perf:.1f}", f"{prime:.1f}", f"{limited/1000:.3f}")
+            f"{perf:.1f}", f"{prime:.1f}", f"{limited/1000:.3f}", fraction)
 
 
 def summarize(stream):
@@ -68,6 +71,6 @@ def summarize(stream):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tsv", type=argparse.FileType("r"))
-    print("Phase|Start|Wall s|CPU s|CPU/wall|Sys s|Faults|Pageins|Switches|Perf MHz|Prime MHz|Prime limited s")
+    print("Phase|Start|Wall s|CPU s|CPU/wall|Sys s|Faults|Pageins|Switches|Perf MHz|Prime MHz|Prime limited s|Sys % of task CPU")
     for row in summarize(parser.parse_args().tsv):
         print("|".join(map(str, row)))

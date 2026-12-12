@@ -58,10 +58,19 @@ include more than zero-fill faults. CPU ticks, scheduling picks, GPU and
 governor state are system-wide. They cannot establish worker affinity.
 The observer also records the 64-bit commpage word via libsyscall when
 available. Compare it with the optional sysctls. BF16 and I8MM have no
-dedicated bits in the k27 word. The trailing `system_faults` and
+dedicated bits in the k27 word. The `system_faults` and
 `system_zero_fill_pages` columns come from HOST_VM_INFO64. Their deltas
 include background work and can reflect cached statistics. Do not use
 them as the child's zero-fill count.
+
+The header includes the effective `machdep.piano_oryon_prime_pull` value.
+The final `prime_stats` column flattens the [0153 counters](../../patches/k27/README.md#oryon-prime-spill-experiment)
+into one cell per marker. Older kernels report `NA`. Stats 0 reports just
+the boot settings. The `gb71-windows.py` summary gives system time as a
+percentage of the child's total CPU time for each interval. Never divide a
+marker delta by an upload's per-iteration runtime.
+
+
 Counters are sampled sequentially, and intervals can include setup, pauses
 and buffered output. Compare against uninstrumented controls.
 

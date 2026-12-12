@@ -33,7 +33,15 @@ class AuditTests(unittest.TestCase):
         rows = list(windows["summarize"](stream))
         self.assertEqual([row[2] for row in rows], ["2.00", "4.00", "6.00", "3.00", "3.00"])
         self.assertEqual(rows[2][3:6], ("6.00", "1.00", "1.000"))
-        self.assertEqual(rows[2][-3:], ("3532.0", "4204.5", "0.006"))
+        self.assertEqual(rows[2][-4:-1], ("3532.0", "4204.5", "0.006"))
+
+    def test_kernel_fraction_uses_child_cpu(self):
+        first = observation(1, "SC", "First")
+        last = observation(3, "SC", "end").replace("60000000", "140000000")
+        row = next(windows["summarize"](trace(first, last)))
+        self.assertEqual(row[-1], "6.25")  # 8 / (120 + 8), over two wall seconds
+        empty = observation(3, "SC", "end").replace("60000000", "20000000").replace("12000000", "4000000")
+        self.assertEqual(next(windows["summarize"](trace(first, empty)))[-1], "NA")
 
     def test_incomplete_interval(self):
         self.assertEqual(list(windows["summarize"](trace(observation(0, "SC", "First")))), [])
