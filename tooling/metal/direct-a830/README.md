@@ -517,8 +517,12 @@ lanes that previously took at least one path.
 Before common subexpression elimination, `tile_exports.h` compares a
 large interior export against the concatenation of its guarded edges.
 It checks the complete control flow, operands, phi predecessors and
-memory effects on a clone. When each edge differs only in available
-inputs, a counted loop selects those inputs and runs the original body
+memory effects on a clone. If the shared allocation leaves room for only
+one resident workgroup, the compiler keeps the edges in order and ORs
+the interior predicate into each edge guard. This shares the bodies
+without introducing an index, input selects or backedges. Otherwise,
+when each edge differs only in available inputs, a counted loop selects
+those inputs and runs the original body
 for the interior or the corresponding active edge. A second closed
 sequence of guarded components can become an inner loop. A failed
 match discards the clone.

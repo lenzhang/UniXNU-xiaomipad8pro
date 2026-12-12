@@ -642,9 +642,10 @@ enum export_case { MATCH_EXPORTS, WRONG_EXPORT_VALUE, WRONG_EXPORT_ADDRESS,
                    WRONG_EXPORT_ACCESS, MISSING_EXPORT, EXPORT_FENCE, EXPORT_CARRY };
 
 static void
-check_exports(enum export_case kind)
+check_exports(enum export_case kind, bool single_group)
 {
    nir_builder b = fixture();
+   b.shader->info.shared_size = 16384 + (single_group ? 4 : 0);
    nir_def *lane = nir_load_local_invocation_index(&b);
    nir_def *base = nir_imm_int64(&b, 1024), *zero = nir_imm_int(&b, 0);
    nir_def *guards[4], *inputs[4];
@@ -681,11 +682,25 @@ check_exports(enum export_case kind)
    }
    nir_pop_if(&b, branch);
    nir_validate_shader(b.shader, "before export folding");
-   CHECK(compact_exports(b.shader) == (kind == MATCH_EXPORTS));
+   /* A carry between components prevents rolling, but is preserved by
+    * sharing the entire edge body in its original order. */
+   bool match = kind == MATCH_EXPORTS || (single_group && kind == EXPORT_CARRY);
+   CHECK(compact_exports(b.shader, 32768) == match);
    nir_validate_shader(b.shader, "after export folding");
    b.impl = nir_shader_get_entrypoint(b.shader);
    CHECK(count_ops(&b, nir_intrinsic_store_global_offset) ==
-         (kind == MATCH_EXPORTS ? 1 : kind == MISSING_EXPORT ? 31 : 32));
+         (match ? (single_group ? 16 : 1) : kind == MISSING_EXPORT ? 31 : 32));
+   unsigned loops = 0, edges = 0;
+   nir_foreach_block(p, b.impl) {
+      loops += nir_block_get_following_loop(p) != NULL;
+      nir_if *edge = nir_block_get_following_if(p);
+      if (match && single_group && edge && p->cf_node.parent == &b.impl->cf_node) {
+         CHECK(tile_operand(edge->condition.ssa, nir_op_ior, 0));
+         edges++;
+      }
+   }
+   CHECK(loops == (match && !single_group ? 2 : 0));
+   CHECK(edges == (match && single_group ? 4 : 0));
    ralloc_free(b.shader);
 }
 
@@ -2095,8 +2110,10 @@ int main(void)
    check_writer_span();
    check_coordinates();
    check_offset_select();
-   for (enum export_case kind = MATCH_EXPORTS; kind <= EXPORT_CARRY; ++kind)
-      check_exports(kind);
+   for (enum export_case kind = MATCH_EXPORTS; kind <= EXPORT_CARRY; ++kind) {
+      check_exports(kind, false);
+      check_exports(kind, true);
+   }
    for (enum remainder_case kind = SAME_NEST; kind <= OTHER_BACKEDGE; ++kind)
       check_remainder(kind);
    for (unsigned fault = 0; fault <= 9; ++fault)

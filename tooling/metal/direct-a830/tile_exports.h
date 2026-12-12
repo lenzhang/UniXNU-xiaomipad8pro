@@ -223,7 +223,8 @@ roll_components(nir_shader *nir, nir_if *active)
 }
 
 static bool
-roll_exports(nir_shader *nir, nir_block *pre, nir_if *branch, nir_if **edges, unsigned n)
+merge_exports(nir_shader *nir, nir_block *pre, nir_if *branch, nir_if **edges, unsigned n,
+              bool single_group)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_builder b = nir_builder_create(impl);
@@ -239,8 +240,7 @@ roll_exports(nir_shader *nir, nir_block *pre, nir_if *branch, nir_if **edges, un
              p->cf_node.parent != &edges[0]->cf_node)
             nested = true;
    }
-   /* Leave cheap, straight-line vectors to the existing DAG merge.
-    * The loop pays for itself on repeated nests and guarded components. */
+   /* Leave cheap, straight-line vectors to the existing DAG merge. */
    if (!nested && loops < 4)
       return false;
    if (!export_inputs(&b, pre, branch))
@@ -262,19 +262,33 @@ roll_exports(nir_shader *nir, nir_block *pre, nir_if *branch, nir_if **edges, un
    if (!export_same(pre, branch, all, &exact))
       return false;
    nir_cf_node_remove(&all->cf_node);
-   nir_progress(true, impl, nir_metadata_none);
-   nir_metadata_require(impl, nir_metadata_dominance | nir_metadata_block_index);
-   nir_if *active = export_loop(nir, pre, edges, n, branch->condition.ssa);
-   if (!active)
-      return false;
-   if (nested && !roll_components(nir, active))
-      return false;
+   if (single_group) {
+      /* No second resident workgroup can hide the index selects and
+       * backedges. Share the same proven sequence without rolling it.
+       * The empty blocks between edges guarantee that every predicate
+       * is available before the branch. Interior lanes execute all edges,
+       * other lanes keep their own predicates and the original order. */
+      b.cursor = nir_before_cf_node(&branch->cf_node);
+      for (unsigned k = 0; k < n; ++k) {
+         nir_def *guard = nir_ior(&b, branch->condition.ssa, edges[k]->condition.ssa);
+         nir_src_rewrite(&edges[k]->condition, guard);
+      }
+      nir_cf_list body;
+      nir_cf_list_extract(&body, &branch->else_list);
+      nir_cf_reinsert(&body, nir_before_cf_node(&branch->cf_node));
+   } else {
+      nir_progress(true, impl, nir_metadata_none);
+      nir_metadata_require(impl, nir_metadata_dominance | nir_metadata_block_index);
+      nir_if *active = export_loop(nir, pre, edges, n, branch->condition.ssa);
+      if (!active || (nested && !roll_components(nir, active)))
+         return false;
+   }
    nir_cf_node_remove(&branch->cf_node);
    return nir_progress(true, impl, nir_metadata_none);
 }
 
 static bool
-compact_exports(nir_shader *nir)
+compact_exports(nir_shader *nir, unsigned shared_limit)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_if *edges[8];
@@ -297,8 +311,10 @@ compact_exports(nir_shader *nir)
       unsigned n = branch ? export_edges(branch, edges) : 0;
       if (n < 3)
          continue;
-      if (roll_exports(copy, p, branch, edges, n)) {
-         nir_validate_shader(copy, "rolled exports");
+      /* Match ir3's 1 KiB shared allocation granularity. */
+      bool single_group = ALIGN_POT(nir->info.shared_size, 1024) > shared_limit / 2;
+      if (merge_exports(copy, p, branch, edges, n, single_group)) {
+         nir_validate_shader(copy, "merged exports");
          nir_shader_replace(nir, copy);
          return true;
       }
