@@ -8,6 +8,11 @@
  
  extern "C" bool nmb_buffer_make_aliasable(const NmbBuffer *);
  extern "C" bool nmb_buffer_is_aliasable(const NmbBuffer *);
+@@ -1736,3 +1737,3 @@
+ static NSMapTable<NSValue *,NBBuffer *> *gSurfaceImports;
+-static std::mutex gSurfaceImportLock;
++[[clang::no_destroy]] static std::mutex gSurfaceImportLock; // The idle timer can trim the held cache during exit.
+ // The held cache owns only an optional NBBuffer retain. Eviction never changes a live texture/command's
 @@ -2510,7 +2511,13 @@
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),handler);
  }

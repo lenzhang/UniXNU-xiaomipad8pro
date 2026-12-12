@@ -8,6 +8,11 @@
 
  extern "C" void sys_dcache_flush(void *start, size_t length);
 
+@@ -1436,3 +1437,3 @@
+ static NSMapTable<NSValue *,NBBuffer *> *gSurfaceImports;
+-static std::mutex gSurfaceImportLock;
++[[clang::no_destroy]] static std::mutex gSurfaceImportLock; // The idle timer can trim the held cache during exit.
+ // The held cache owns only an optional NBBuffer retain. Eviction never changes a live texture/command's
 @@ -2075,7 +2076,13 @@
  // ---- libraries, functions, states ----
  // An argument encoder over the runtime's, or nil with the reason logged (defined with NBArgumentEncoder).
