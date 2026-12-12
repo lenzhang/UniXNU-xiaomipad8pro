@@ -56,6 +56,7 @@ struct DirectShaderKeyInput {
     // struct piano_direct_air_abi as the compiler sees it. The defaults suit
     // logical SPIR-V; set_air_abi copies a complete ABI.
     uint32_t allowed_isam = UINT32_MAX;
+    bool pack_tile_payload = false;
     uint32_t bindings = 0;
     uint32_t writes = 0;
     uint32_t root_offset = UINT32_MAX;

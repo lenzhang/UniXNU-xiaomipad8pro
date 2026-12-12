@@ -450,6 +450,12 @@ view. Hazard tracking shifts the GPU and host ranges together. Descriptor
 bounds, same-launch alias selection, resource retention, host publication
 and UCHE mapping history still use the original views.
 
+By default tile exchanges keep the five-word (20-byte) record stride.
+Set `PIANO_DIRECT_PACK_TILE_PAYLOAD=1` before process startup to try
+four-word records. Only the exact value `1` enables packing. The native
+cache distinguishes both modes for whole grids, slabs and storage fallbacks.
+The grid partition setting is independent.
+
 In a uniform tile exchange, a validity flag can be folded into a writer
 when every payload read selects its original bits or zero using that flag.
 The compiler checks every shared access and both workgroup joins before
