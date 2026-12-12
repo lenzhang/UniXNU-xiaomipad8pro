@@ -41,6 +41,15 @@ def compile_fixture(runner, validator, source, entry, local, shared, addressing)
         module = list(instructions(output.read_bytes()))
         address_model = {"logical": 0, "physical64": 5348}[addressing]
         assert any(op == 14 and args[0] == address_model for op, args in module)
+        if entry == "gb_horizon_half":
+            # DenormPreserve, SignedZeroInfNanPreserve and RoundingModeRTE.
+            modes = {args[1] for op, args in module if op == 16 and args[2:] == (16,)}
+            assert {4459, 4461, 4462} <= modes
+            halves = {args[0] for op, args in module if op == 22 and args[1] == 16}
+            halves.update(args[0] for op, args in module if op == 23 and args[1] in halves)
+            assert any(op == 129 and args[0] in halves for op, args in module)  # OpFAdd
+            assert any(op == 12 and args[0] in halves and args[3] == 50
+                       for op, args in module)  # GLSL.std.450 Fma
         if shared != "0":
             assert any(op == 224 for op, _ in module)
             assert any(op == 59 and args[2] == 4 for op, args in module)
