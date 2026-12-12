@@ -3,6 +3,7 @@
 #include "tile_liveness.h"
 #include "tile_records.h"
 #include "tile_votes.h"
+#include "tile_induction.h"
 #include "air_reads.h"
 #include "ushort.h"
 #include <stdio.h>
@@ -461,6 +462,38 @@ check_feedback(enum feedback kind)
    backedge(&b, loop, old, sel);
    nir_pop_loop(&b, loop);
    CHECK(drop_inactive_tiles(b.shader) == (kind <= BOOLEAN));
+   ralloc_free(b.shader);
+}
+
+static void
+check_induction(bool counted, uint64_t start, uint64_t limit, bool inverted, bool expect)
+{
+   nir_builder b = fixture();
+   nir_def *init = nir_imm_int64(&b, start);
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *live = nir_ine_imm(&b, lane, 0);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *i = counter(&b, loop, init);
+   nir_def *guard = nir_iand(&b, live, nir_ult(&b, &i->def, nir_imm_int64(&b, limit)));
+   if (inverted)
+      guard = nir_inot(&b, guard);
+   nir_def *update;
+   if (counted) {
+      nir_if *branch = nir_push_if(&b, guard);
+      nir_def *next = nir_iadd(&b, &i->def, nir_u2u64(&b, nir_bit_count(&b, lane)));
+      nir_push_else(&b, branch);
+      nir_pop_if(&b, branch);
+      update = nir_if_phi(&b, next, &i->def);
+   } else {
+      update = nir_iadd(&b, &i->def, nir_b2i64(&b, guard));
+   }
+   nir_break_if(&b, nir_inot(&b, live));
+   backedge(&b, loop, i, update);
+   nir_pop_loop(&b, loop);
+   nir_def *out = nir_u2u32(&b, &i->def);
+   CHECK(nir_shader_phi_pass(b.shader, narrow_tile_index, nir_metadata_control_flow, NULL) == expect);
+   nir_def *narrow = tile_operand(tile_operand(out, nir_op_u2u32, 0), nir_op_u2u64, 0);
+   CHECK(!expect || (narrow && narrow->bit_size == 32 && nir_def_instr_type(narrow) == nir_instr_type_phi));
    ralloc_free(b.shader);
 }
 
@@ -1066,6 +1099,14 @@ int main(void)
    check_guarded_store(256, false, false);
    for (enum feedback kind = MASKED; kind <= INVERTED; ++kind)
       check_feedback(kind);
+   for (unsigned k = 0; k <= 1; ++k) {
+      uint64_t limit = UINT32_MAX - (k ? 63u : 0u);
+      check_induction(k, 0, limit, false, true);
+      check_induction(k, UINT32_MAX, 16, false, true);
+      check_induction(k, UINT64_C(1) << 32, 16, false, false);
+      check_induction(k, 0, limit + 1, false, false);
+      check_induction(k, 0, 16, true, false);
+   }
    for (enum completion_case kind = PARTITION; kind <= LITERAL_ONE; ++kind)
       check_completion(kind);
    for (enum empty_case kind = EMPTY_MASK; kind <= LATE_EXIT; ++kind)
