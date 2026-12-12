@@ -1,0 +1,631 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 12 Dec 2026 10:00:00 +0800
+Subject: [PATCH 1/1] k27 0150: piano-cpuidle's CPU_SUSPEND never waits unbounded
+ for a wake: gate, ceiling, burst hysteresis
+
+pad2, Step 3.6.22 boot 2 (2026-12-12 08:47): the boot guard reset the tablet at 51 s for "CPU 3 took no interrupt across 2
+ticks". Its 0141 dump: CPU 3 inside "idle IN level 1 psci 0x4" for 26548 ms (entered 6 ms after its last IPI, which it took in
+user mode), processor state 5 (DISPATCHING: a thread had been handed to it), cpu_signal 0x800 (SIGPdeferred, the scheduler's wake
+IPI, never handled), 4 nop IPIs from the guard, ipi_cnt and the ArmCpu SGI count frozen at 51513. pmr 0xf8 / rpr 0x80 /
+igrpen1 1 are the GIC CPU interface as CPU 3 had it at that last IPI (the SGI's own running priority), not a state it suspended
+with. The 0140 gate had raised the level at 2 s, so this is not the bring-up fault 0140 closed: a CPU_SUSPEND(0x4) under Gunyah
+lost the wake that a WFI in its place would have taken, and nothing bounded the loss.
+
+XNU's idle loop was built for WFI: processor_idle() looks at the processor state once, then cpu_idle() runs with interrupts masked
+and counts on WFI returning at once for a wake IPI that is already pending or arrives. 0061 put CPU_SUSPEND there without any of
+that. Now, in piano_cpuidle_enter (osfmk/arm64/piano_cpuidle_wake_policy.h has the decisions, host-tested in UniXNU-piano
+tooling/k27/piano-pm):
+
+- gate (bit 1): right before the SMC, a processor no longer idle, a posted cpu_signal bit or a pending interrupt (ISR_EL1.I/F)
+  turns the CPU_SUSPEND into a WFI (the idle-mask bit piano_idle_pick set is cleared). No ICC register is read.
+- ceiling (bit 2): a CPU_SUSPEND whose hardware deadline (cpu_idle_pop, else rtcPop) is further off than
+  piano-cpuidle-ceiling-ms (100; 0..5000) arms the virtual timer at the ceiling for that entry. ClearIdlePop(TRUE) restores
+  rtcPop after any other wake; after the ceiling's own pop timer_intr finds nothing due and re-arms the real deadline. A return at
+  the ceiling with work waiting (dispatch or signal) counts as a rescued wake.
+- burst (bit 4): while piano-cpuidle-burst (5) of the CPU's last 8 idles were shorter than ret's min-residency (560 us E,
+  686 us P), the idle is a WFI: ret's 129-130 us exit is paid on every wake of a fork-join barrier or a dispatch storm, and those
+  are also the idles that race the wake.
+
+machdep.piano_cpuidle_wake (piano-cpuidle-wake, 7), machdep.piano_cpuidle_ceiling_ms, machdep.piano_cpuidle_burst change each at
+run time (A/B without a rebuild; 0 turns each off, wake 0 is 0061-0141's behaviour); machdep.piano_cpuidle_wake_stats has the
+counters per CPU (gated by reason, burst WFIs, ceilings armed / expired / rescued, the last rescue's age). The s2idle park loops
+(0062) and the power-down resume are not touched; WFI-only idle (level 0) is unchanged.
+---
+ bsd/dev/arm64/sysctl.c                  |  76 ++++++++
+ osfmk/arm64/piano_cpuidle_wake_policy.h | 172 ++++++++++++++++
+ osfmk/arm64/piano_pm.c                  | 248 +++++++++++++++++++++++-
+ osfmk/arm64/piano_pm.h                  |  12 ++
+ 4 files changed, 506 insertions(+), 2 deletions(-)
+ create mode 100644 osfmk/arm64/piano_cpuidle_wake_policy.h
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index abe046f..8ecaa28 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -212,6 +212,82 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_cpuidle_level,
+     0, 0, sysctl_piano_cpuidle_level, "I",
+     "piano-cpuidle: the deepest level in force (0 WFI .. the boot argument's level)");
+ 
++/* piano (k27 0150): the wake guard of a CPU_SUSPEND (osfmk/arm64/piano_cpuidle_wake_policy.h) */
++extern int piano_cpuidle_wake_mode(void);
++extern int piano_cpuidle_set_wake_mode(int mode);
++extern int piano_cpuidle_ceiling_ms(void);
++extern int piano_cpuidle_set_ceiling_ms(int ms);
++extern int piano_cpuidle_burst(void);
++extern int piano_cpuidle_set_burst(int threshold);
++extern size_t piano_cpuidle_wake_format(char *buf, size_t len);
++
++static int
++sysctl_piano_cpuidle_int(struct sysctl_req *req, int (*get)(void), int (*set)(int))
++{
++	int new_value = 0, changed = 0;
++	int error = sysctl_io_number(req, get(), sizeof(int), &new_value, &changed);
++	if (error == 0 && changed) {
++		error = set(new_value);
++	}
++	return error;
++}
++
++static int
++sysctl_piano_cpuidle_wake SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	return sysctl_piano_cpuidle_int(req, piano_cpuidle_wake_mode, piano_cpuidle_set_wake_mode);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_cpuidle_wake,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_cpuidle_wake, "I",
++    "piano-cpuidle: the CPU_SUSPEND wake guard (1 gate, 2 ceiling, 4 burst; 0 off)");
++
++static int
++sysctl_piano_cpuidle_ceiling_ms SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	return sysctl_piano_cpuidle_int(req, piano_cpuidle_ceiling_ms, piano_cpuidle_set_ceiling_ms);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_cpuidle_ceiling_ms,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_cpuidle_ceiling_ms, "I",
++    "piano-cpuidle: the longest a CPU_SUSPEND waits for its wake, ms (0 none, at most 5000)");
++
++static int
++sysctl_piano_cpuidle_burst SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	return sysctl_piano_cpuidle_int(req, piano_cpuidle_burst, piano_cpuidle_set_burst);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_cpuidle_burst,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_cpuidle_burst, "I",
++    "piano-cpuidle: WFI while this many of the last 8 idles were shorter than ret's residency (0 off)");
++
++static int
++sysctl_piano_cpuidle_wake_stats SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	const size_t len = 2048;
++	char *buf = kalloc_data(len, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	size_t n = piano_cpuidle_wake_format(buf, len);
++	int error = SYSCTL_OUT(req, buf, n + 1);
++	kfree_data(buf, len);
++	return error;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_cpuidle_wake_stats,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_cpuidle_wake_stats, "A",
++    "piano-cpuidle: CPU_SUSPENDs gated to WFI, burst WFIs, ceilings armed, expired and rescued, per CPU");
++
+ #if defined(ARM64_BOARD_CONFIG_BCM2837)
+ extern uint64_t piano_prime_idle_picks;
+ SYSCTL_QUAD(_machdep, OID_AUTO, piano_prime_idle_picks, CTLFLAG_RD | CTLFLAG_LOCKED,
+diff --git a/osfmk/arm64/piano_cpuidle_wake_policy.h b/osfmk/arm64/piano_cpuidle_wake_policy.h
+new file mode 100644
+index 0000000..d7fe10c
+--- /dev/null
++++ b/osfmk/arm64/piano_cpuidle_wake_policy.h
+@@ -0,0 +1,172 @@
++/*
++ * piano (k27 0150): the decisions that keep piano-cpuidle's PSCI CPU_SUSPEND from losing a wake under Gunyah, as plain inline C so
++ * that they are host-tested (UniXNU-piano tooling/k27/piano-pm: this file byte for byte, and test_piano_cpuidle_wake_policy.c). No
++ * kernel headers.
++ *
++ * XNU's idle loop was written for WFI: processor_idle() checks the processor state once, then machine_idle() -> cpu_idle() runs with
++ * interrupts masked and relies on WFI returning at once when a wake IPI is already pending or arrives. k27 0061 puts a PSCI
++ * CPU_SUSPEND (ret, power_state 0x4) in that WFI's place. On pad2 (Step 3.6.22, boot 2, 2026-12-12) CPU 3 entered ret 26548 ms
++ * before the boot guard's reset and never came back: its processor was DISPATCHING (a thread had been handed to it), its cpu_signal
++ * held SIGPdeferred (the scheduler's wake IPI), the guard's nop IPIs reached it twice, and it took no interrupt at all. So a wake that
++ * a WFI would have taken was lost inside the hypervisor's CPU_SUSPEND path. Three things, each its own bit of
++ * machdep.piano_cpuidle_wake (boot argument piano-cpuidle-wake, all three by default):
++ *
++ *   GATE     right before the SMC, with interrupts masked: work already handed to this CPU (its processor no longer idle), a signal
++ *            already posted in its cpu_signal, or an interrupt already pending at its GIC CPU interface (ISR_EL1.I/F: what would end
++ *            a WFI) sends it to WFI instead: WFI returns at once for those, which is the semantics the idle loop was built on.
++ *   CEILING  a CPU_SUSPEND never waits longer than piano-cpuidle-ceiling-ms (100 ms) for its wake: when the CPU's next timer is
++ *            further off, the virtual timer is armed at the ceiling for this one entry (XNU's timer_intr takes such an early pop
++ *            and re-arms the real deadline). A wake lost inside CPU_SUSPEND then costs at most the ceiling instead of the boot.
++ *   BURST    ret only pays when the CPU stays idle for its min-residency (560 us E, 686 us P); a CPU woken again and again sooner
++ *            (fork-join barriers, a dispatch storm) pays ret's 129-130 us exit on every wake. While at least
++ *            piano-cpuidle-burst (5) of its last 8 idles were shorter than ret's residency, it idles in WFI.
++ *
++ * Times are in the caller's unit (mach absolute time in the kernel).
++ */
++#ifndef PIANO_CPUIDLE_WAKE_POLICY_H
++#define PIANO_CPUIDLE_WAKE_POLICY_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define PIANO_IDLEWAKE_GATE         0x1u    /* re-check pending work right before CPU_SUSPEND */
++#define PIANO_IDLEWAKE_CEILING      0x2u    /* bound a CPU_SUSPEND with the virtual timer */
++#define PIANO_IDLEWAKE_BURST        0x4u    /* WFI while the recent idles were shorter than ret's residency */
++#define PIANO_IDLEWAKE_ALL          (PIANO_IDLEWAKE_GATE | PIANO_IDLEWAKE_CEILING | PIANO_IDLEWAKE_BURST)
++#define PIANO_IDLEWAKE_DEFAULT      PIANO_IDLEWAKE_ALL
++
++#define PIANO_IDLEWAKE_CEILING_MS_DEFAULT   100u
++#define PIANO_IDLEWAKE_CEILING_MS_MAX       5000u   /* half the boot guard's 10 s tick */
++#define PIANO_IDLEWAKE_HISTORY              8u      /* idles remembered per CPU */
++#define PIANO_IDLEWAKE_BURST_DEFAULT        5u      /* of the last 8 shorter than ret's residency: WFI */
++
++/* piano_iw_gate's answers (the reason a CPU_SUSPEND became a WFI) */
++#define PIANO_IW_CLEAR      0   /* nothing pending: CPU_SUSPEND may go */
++#define PIANO_IW_DISPATCH   1   /* the processor is no longer idle: a thread was handed to it */
++#define PIANO_IW_SIGNAL     2   /* a cpu_signal bit is posted (its IPI is pending or on its way) */
++#define PIANO_IW_IRQ        3   /* an interrupt is pending at the CPU interface */
++#define PIANO_IW_REASONS    4
++
++#define PIANO_IW_ISR_IRQ        (1u << 7)   /* ISR_EL1.I: an IRQ (a virtual one under HCR_EL2.IMO) is pending */
++#define PIANO_IW_ISR_FIQ        (1u << 6)   /* ISR_EL1.F */
++
++/* The boot argument / sysctl value: only the known bits. */
++static inline uint32_t
++piano_iw_mode(uint32_t requested)
++{
++	return requested & PIANO_IDLEWAKE_ALL;
++}
++
++/* piano-cpuidle-ceiling-ms / machdep.piano_cpuidle_ceiling_ms: 0 (no ceiling) or 1..PIANO_IDLEWAKE_CEILING_MS_MAX; else -1 (refused). */
++static inline int64_t
++piano_iw_ceiling_ms(uint64_t requested)
++{
++	return requested <= PIANO_IDLEWAKE_CEILING_MS_MAX ? (int64_t)requested : -1;
++}
++
++/* piano-cpuidle-burst / machdep.piano_cpuidle_burst: 0 (off) or 1..PIANO_IDLEWAKE_HISTORY; else -1 (refused). */
++static inline int64_t
++piano_iw_burst(uint64_t requested)
++{
++	return requested <= PIANO_IDLEWAKE_HISTORY ? (int64_t)requested : -1;
++}
++
++/*
++ * The gate, with interrupts masked right before CPU_SUSPEND. NOT_IDLE: the processor's state is not PROCESSOR_IDLE; SIGNAL the CPU's
++ * cpu_signal, SIGP_DISABLED its disabled bit (not work); ISR ISR_EL1 (with HCR_EL2.IMO set, I is a virtual IRQ the GIC's virtual CPU
++ * interface signals: pending, enabled, above the priority mask; no ICC register is read, none of them can trap).
++ */
++static inline int
++piano_iw_gate(bool not_idle, uint32_t signal, uint32_t sigp_disabled, uint64_t isr)
++{
++	if (not_idle) {
++		return PIANO_IW_DISPATCH;
++	}
++	if ((signal & ~sigp_disabled) != 0) {
++		return PIANO_IW_SIGNAL;
++	}
++	if ((isr & (PIANO_IW_ISR_IRQ | PIANO_IW_ISR_FIQ)) != 0) {
++		return PIANO_IW_IRQ;
++	}
++	return PIANO_IW_CLEAR;
++}
++
++/*
++ * The ceiling for one CPU_SUSPEND: the interval to arm the virtual timer with, or 0 to leave the timer as XNU armed it. HW_DEADLINE
++ * is when the timer fires now (cpu_idle_pop when armed early for the idle latency, else rtcPop); CEILING the bound (0: none). A
++ * deadline already inside the ceiling, or already due, is left alone.
++ */
++static inline uint64_t
++piano_iw_ceiling(uint64_t now, uint64_t hw_deadline, uint64_t ceiling)
++{
++	if (ceiling == 0 || hw_deadline <= now || hw_deadline - now <= ceiling) {
++		return 0;
++	}
++	return ceiling;
++}
++
++/* What one bounded CPU_SUSPEND came back from */
++#define PIANO_IW_CEIL_NONE      0   /* no ceiling armed */
++#define PIANO_IW_CEIL_WOKEN     1   /* back before the ceiling: a real wake */
++#define PIANO_IW_CEIL_EXPIRED   2   /* the ceiling ended it with nothing waiting: an idle that would have gone on */
++#define PIANO_IW_CEIL_RESCUED   3   /* the ceiling ended it with work waiting (a dispatch or a posted signal): a lost wake rescued */
++
++static inline int
++piano_iw_ceiling_outcome(uint64_t armed, uint64_t slept, bool work_waiting)
++{
++	if (armed == 0) {
++		return PIANO_IW_CEIL_NONE;
++	}
++	if (slept < armed) {
++		return PIANO_IW_CEIL_WOKEN;
++	}
++	return work_waiting ? PIANO_IW_CEIL_RESCUED : PIANO_IW_CEIL_EXPIRED;
++}
++
++/* The idle history of one CPU: bit i set = the idle i+1 entries ago was shorter than ret's residency. */
++struct piano_iw_history {
++	uint8_t short_bits;
++	uint8_t filled;     /* idles recorded, at most PIANO_IDLEWAKE_HISTORY */
++};
++
++static inline void
++piano_iw_history_push(struct piano_iw_history *h, uint64_t idle, uint64_t residency)
++{
++	h->short_bits = (uint8_t)((uint8_t)(h->short_bits << 1) | (idle < residency ? 1u : 0u));
++	if (h->filled < PIANO_IDLEWAKE_HISTORY) {
++		h->filled++;
++	}
++}
++
++static inline unsigned
++piano_iw_history_short(const struct piano_iw_history *h)
++{
++	unsigned n = 0;
++	for (uint8_t bits = h->short_bits; bits != 0; bits &= (uint8_t)(bits - 1)) {
++		n++;
++	}
++	return n;
++}
++
++/* Bursty: THRESHOLD (1..8; 0 off) or more of the remembered idles were short. */
++static inline bool
++piano_iw_bursty(const struct piano_iw_history *h, uint32_t threshold)
++{
++	return threshold != 0 && threshold <= PIANO_IDLEWAKE_HISTORY && piano_iw_history_short(h) >= threshold;
++}
++
++/* The level allowed for this idle (before the state choice): MAX, or 0 (WFI) when BURST is on and the CPU is bursty. */
++static inline int
++piano_iw_max_level(int max, uint32_t mode, bool bursty)
++{
++	return (mode & PIANO_IDLEWAKE_BURST) != 0 && bursty && max > 0 ? 0 : max;
++}
++
++/* The level to enter after the state choice picked LEVEL: 0 (WFI) when GATE is on and the gate found work. */
++static inline int
++piano_iw_gated_level(int level, uint32_t mode, int gate)
++{
++	return (mode & PIANO_IDLEWAKE_GATE) != 0 && gate != PIANO_IW_CLEAR && level > 0 ? 0 : level;
++}
++
++#endif /* PIANO_CPUIDLE_WAKE_POLICY_H */
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 6b880dc..958cfeb 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -65,6 +65,7 @@
+ #include <arm64/piano_sleep_sched_policy.h>  /* k27 0088 */
+ #include <arm64/piano_cpuidle_gate_policy.h>  /* k27 0140 */
+ #include <arm64/piano_guard_dump.h>            /* k27 0141 */
++#include <arm64/piano_cpuidle_wake_policy.h>   /* k27 0150 */
+ 
+ #if defined(XNU_VM_GUEST)
+ 
+@@ -136,6 +137,27 @@ struct piano_idle_cpu {
+ 
+ static struct piano_idle_cpu piano_idle[MAX_CPUS];
+ 
++/*
++ * k27 0150: the wake guard of a CPU_SUSPEND (arm64/piano_cpuidle_wake_policy.h has why): the gate right before the SMC, the
++ * virtual-timer ceiling on one CPU_SUSPEND and the burst hysteresis, each a bit of machdep.piano_cpuidle_wake (piano-cpuidle-wake,
++ * all three by default); the ceiling in machdep.piano_cpuidle_ceiling_ms (piano-cpuidle-ceiling-ms, 100), the burst threshold in
++ * machdep.piano_cpuidle_burst (piano-cpuidle-burst, 5 of the last 8). Counters per CPU in machdep.piano_cpuidle_wake_stats; each
++ * written by its own CPU only, from its idle loop.
++ */
++struct piano_iw_cpu {
++	struct piano_iw_history history;
++	uint64_t gated[PIANO_IW_REASONS];       /* CPU_SUSPENDs that became a WFI, by the gate's reason */
++	uint64_t burst_wfi;                     /* idles held to WFI by the burst hysteresis */
++	uint64_t ceiling_armed, ceiling_expired, ceiling_rescued;
++	uint64_t last_rescue_at;                /* mach absolute time of the last rescue (0: none) */
++} __attribute__((aligned(64)));
++
++static struct piano_iw_cpu piano_iw[MAX_CPUS];
++static _Atomic uint32_t piano_iw_mode_cur = PIANO_IDLEWAKE_DEFAULT;
++static _Atomic uint32_t piano_iw_ceiling_ms_cur = PIANO_IDLEWAKE_CEILING_MS_DEFAULT;
++static _Atomic uint64_t piano_iw_ceiling_abs;   /* the ceiling in mach absolute time, set at init and by the sysctl (0: none) */
++static _Atomic uint32_t piano_iw_burst_cur = PIANO_IDLEWAKE_BURST_DEFAULT;
++
+ bool piano_cpuidle_on;                     /* the idle loop calls piano_cpuidle_enter() */
+ static int piano_cpuidle_max;              /* piano-cpuidle=N: the deepest level allowed */
+ static _Atomic int piano_cpuidle_cur;      /* the level in force (machdep.piano_cpuidle_level) */
+@@ -517,6 +539,25 @@ piano_idle_do(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_t po
+ 	return level;
+ }
+ 
++/* k27 0150: the gate's reading, interrupts masked: this CPU's processor state, its posted signals, its pending interrupt */
++static int
++piano_iw_gate_now(cpu_data_t *cdp)
++{
++	os_atomic_thread_fence(acquire);   /* pairs with the release of cpu_signal_internal and of the dispatch before its IPI */
++	const bool not_idle = (int)current_processor()->state != PROCESSOR_IDLE;
++	const uint32_t signal = (uint32_t)os_atomic_load(&cdp->cpu_signal, relaxed);
++	return piano_iw_gate(not_idle, signal, SIGPdisabled, __builtin_arm_rsr64("ISR_EL1"));
++}
++
++/* k27 0150: work is waiting for this CPU (after a CPU_SUSPEND: what should have woken it) */
++static bool
++piano_iw_work_waiting(cpu_data_t *cdp)
++{
++	os_atomic_thread_fence(acquire);
++	return (int)current_processor()->state != PROCESSOR_IDLE ||
++	       ((uint32_t)os_atomic_load(&cdp->cpu_signal, relaxed) & ~(uint32_t)SIGPdisabled) != 0;
++}
++
+ void
+ piano_cpuidle_enter(cpu_data_t *cdp)
+ {
+@@ -526,9 +567,51 @@ piano_cpuidle_enter(cpu_data_t *cdp)
+ 	}
+ 	const uint64_t t0 = piano_counter();
+ 	uint32_t param = 0;
+-	int level = piano_idle_pick(pc, cdp->cpu_number, os_atomic_load(&piano_cpuidle_cur, relaxed), mach_absolute_time(),
+-	    cdp->rtcPop, &param);
++	/* k27 0150: the burst hysteresis caps the level, the gate turns a CPU_SUSPEND with work waiting into a WFI, the ceiling bounds
++	 * the CPU_SUSPEND that goes (piano_cpuidle_wake_policy.h) */
++	const int cpu = cdp->cpu_number;
++	struct piano_iw_cpu *w = &piano_iw[cpu];
++	const uint32_t mode = os_atomic_load(&piano_iw_mode_cur, relaxed);
++	const uint64_t idle_from = mach_absolute_time();
++	const int cur = os_atomic_load(&piano_cpuidle_cur, relaxed);
++	const int max = piano_iw_max_level(cur, mode, piano_iw_bursty(&w->history, os_atomic_load(&piano_iw_burst_cur, relaxed)));
++	if (max < cur) {
++		w->burst_wfi++;
++	}
++	int level = piano_idle_pick(pc, cpu, max, idle_from, cdp->rtcPop, &param);
++	uint64_t ceiling = 0;
++	if (level > 0) {
++		const int gate = (mode & PIANO_IDLEWAKE_GATE) != 0 ? piano_iw_gate_now(cdp) : PIANO_IW_CLEAR;
++		if (piano_iw_gated_level(level, mode, gate) == 0) {
++			os_atomic_andnot(&piano_idle_mask, 1u << cpu, release);   /* piano_idle_pick set it for the CPU_SUSPEND */
++			w->gated[gate]++;
++			level = 0;
++		} else if ((mode & PIANO_IDLEWAKE_CEILING) != 0) {
++			ceiling = piano_iw_ceiling(mach_absolute_time(), cdp->cpu_idle_pop != 0 ? cdp->cpu_idle_pop : cdp->rtcPop,
++			    os_atomic_load(&piano_iw_ceiling_abs, relaxed));
++			if (ceiling != 0) {
++				/* this entry only: cpu_idle's ClearIdlePop(TRUE) puts rtcPop back when something else woke the CPU, and when the
++				 * ceiling did, timer_intr finds nothing due and re-arms the real deadline */
++				ml_set_decrementer((uint32_t)ceiling);
++				w->ceiling_armed++;
++			}
++		}
++	}
++	const uint64_t slept_from = mach_absolute_time();
+ 	(void)piano_idle_do(cdp, pc, level, param, t0, true);
++	const uint64_t back = mach_absolute_time();
++	switch (piano_iw_ceiling_outcome(ceiling, back - slept_from, ceiling != 0 && piano_iw_work_waiting(cdp))) {
++	case PIANO_IW_CEIL_RESCUED:
++		w->ceiling_rescued++;
++		w->last_rescue_at = back;
++		break;
++	case PIANO_IW_CEIL_EXPIRED:
++		w->ceiling_expired++;
++		break;
++	default:
++		break;
++	}
++	piano_iw_history_push(&w->history, back - idle_from, pc->residency_abs[1]);
+ }
+ 
+ /* arm_init_idle_cpu, before cpu_idle_exit(TRUE): interrupts masked, the MMU and the stack back (start_cpu). */
+@@ -697,6 +780,109 @@ piano_cpuidle_set_level(int level)
+ 	return 0;
+ }
+ 
++/* ---- k27 0150: the wake guard's settings and counters ---- */
++
++static void
++piano_iw_set_ceiling(uint32_t ms)
++{
++	uint64_t abs = 0;
++	if (ms != 0) {
++		nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &abs);
++	}
++	os_atomic_store(&piano_iw_ceiling_ms_cur, ms, relaxed);
++	os_atomic_store(&piano_iw_ceiling_abs, abs, relaxed);
++}
++
++int
++piano_cpuidle_wake_mode(void)
++{
++	return (int)os_atomic_load(&piano_iw_mode_cur, relaxed);
++}
++
++int
++piano_cpuidle_set_wake_mode(int mode)
++{
++	if (!piano_cpuidle_on || mode < 0 || (uint32_t)mode != piano_iw_mode((uint32_t)mode)) {
++		return EINVAL;
++	}
++	os_atomic_store(&piano_iw_mode_cur, (uint32_t)mode, relaxed);
++	printf("piano-cpuidle: wake guard %#x (machdep.piano_cpuidle_wake: gate %s, ceiling %s, burst %s)\n", mode,
++	    (mode & PIANO_IDLEWAKE_GATE) ? "on" : "off", (mode & PIANO_IDLEWAKE_CEILING) ? "on" : "off",
++	    (mode & PIANO_IDLEWAKE_BURST) ? "on" : "off");
++	return 0;
++}
++
++int
++piano_cpuidle_ceiling_ms(void)
++{
++	return (int)os_atomic_load(&piano_iw_ceiling_ms_cur, relaxed);
++}
++
++int
++piano_cpuidle_set_ceiling_ms(int ms)
++{
++	if (!piano_cpuidle_on || ms < 0 || piano_iw_ceiling_ms((uint64_t)ms) < 0) {
++		return EINVAL;
++	}
++	piano_iw_set_ceiling((uint32_t)ms);
++	printf("piano-cpuidle: CPU_SUSPEND ceiling %d ms (machdep.piano_cpuidle_ceiling_ms)\n", ms);
++	return 0;
++}
++
++int
++piano_cpuidle_burst(void)
++{
++	return (int)os_atomic_load(&piano_iw_burst_cur, relaxed);
++}
++
++int
++piano_cpuidle_set_burst(int threshold)
++{
++	if (!piano_cpuidle_on || threshold < 0 || piano_iw_burst((uint64_t)threshold) < 0) {
++		return EINVAL;
++	}
++	os_atomic_store(&piano_iw_burst_cur, (uint32_t)threshold, relaxed);
++	printf("piano-cpuidle: burst hysteresis %d of %u (machdep.piano_cpuidle_burst)\n", threshold, PIANO_IDLEWAKE_HISTORY);
++	return 0;
++}
++
++size_t
++piano_cpuidle_wake_format(char *buf, size_t len)
++{
++	const uint32_t mode = os_atomic_load(&piano_iw_mode_cur, relaxed);
++	size_t n = (size_t)snprintf(buf, len, "wake guard %#x: gate %s, ceiling %s %u ms, burst %s %u of %u%s\n", mode,
++	    (mode & PIANO_IDLEWAKE_GATE) ? "on" : "off", (mode & PIANO_IDLEWAKE_CEILING) ? "on" : "off",
++	    os_atomic_load(&piano_iw_ceiling_ms_cur, relaxed), (mode & PIANO_IDLEWAKE_BURST) ? "on" : "off",
++	    os_atomic_load(&piano_iw_burst_cur, relaxed), PIANO_IDLEWAKE_HISTORY, piano_cpuidle_on ? "" : " (piano-cpuidle off)");
++	const uint64_t now = mach_absolute_time();
++	uint64_t rescued = 0, gated = 0;
++	unsigned max = (unsigned)ml_get_max_cpu_number();
++	for (unsigned cpu = 0; cpu <= max && cpu < MAX_CPUS && n + 1 < len; cpu++) {
++		const struct piano_iw_cpu *w = &piano_iw[cpu];
++		uint64_t ago_ms = 0;
++		if (w->last_rescue_at != 0 && now > w->last_rescue_at) {
++			absolutetime_to_nanoseconds(now - w->last_rescue_at, &ago_ms);
++			ago_ms /= NSEC_PER_MSEC;
++		}
++		rescued += w->ceiling_rescued;
++		gated += w->gated[PIANO_IW_DISPATCH] + w->gated[PIANO_IW_SIGNAL] + w->gated[PIANO_IW_IRQ];
++		n += (size_t)snprintf(buf + n, len - n, "cpu%u gated dispatch %llu signal %llu irq %llu, burst wfi %llu, ceiling armed %llu "
++		    "expired %llu rescued %llu", cpu, w->gated[PIANO_IW_DISPATCH], w->gated[PIANO_IW_SIGNAL], w->gated[PIANO_IW_IRQ],
++		    w->burst_wfi, w->ceiling_armed, w->ceiling_expired, w->ceiling_rescued);
++		if (w->last_rescue_at != 0 && n + 1 < len) {
++			n += (size_t)snprintf(buf + n, len - n, " (last %llu ms ago)", ago_ms);
++		}
++		if (n + 1 < len) {
++			n += (size_t)snprintf(buf + n, len - n, ", short %u of %u\n", piano_iw_history_short(&w->history), w->history.filled);
++		}
++	}
++	if (n + 1 < len) {
++		n += (size_t)snprintf(buf + n, len - n, "total gated %llu, rescued %llu (a rescue is a wake the CPU_SUSPEND lost)\n", gated,
++		    rescued);
++	}
++	return n < len ? n : len - 1;
++}
++
+ /* ---- boot ---- */
+ 
+ /* The domain bookkeeping and, for domain states, OS-initiated mode: from the boot CPU, before any other CPU runs (EARLY_BOOT). */
+@@ -860,6 +1046,21 @@ piano_cpuidle_init(void)
+ 	PE_parse_boot_argn("piano-cpuidle-pd", &pd, sizeof(pd));
+ 	PE_parse_boot_argn("piano-cpuidle-period", &piano_cpuidle_period, sizeof(piano_cpuidle_period));
+ 	piano_cpuidle_pd = pd == 1;
++	{
++		/* k27 0150: the wake guard (piano_cpuidle_wake_policy.h); a value out of range keeps the default */
++		uint32_t iw_mode = PIANO_IDLEWAKE_DEFAULT, iw_ceiling = PIANO_IDLEWAKE_CEILING_MS_DEFAULT, iw_burst = PIANO_IDLEWAKE_BURST_DEFAULT;
++		PE_parse_boot_argn("piano-cpuidle-wake", &iw_mode, sizeof(iw_mode));
++		PE_parse_boot_argn("piano-cpuidle-ceiling-ms", &iw_ceiling, sizeof(iw_ceiling));
++		PE_parse_boot_argn("piano-cpuidle-burst", &iw_burst, sizeof(iw_burst));
++		os_atomic_store(&piano_iw_mode_cur, piano_iw_mode(iw_mode), relaxed);
++		piano_iw_set_ceiling(piano_iw_ceiling_ms(iw_ceiling) >= 0 ? iw_ceiling : PIANO_IDLEWAKE_CEILING_MS_DEFAULT);
++		os_atomic_store(&piano_iw_burst_cur, piano_iw_burst(iw_burst) >= 0 ? iw_burst : PIANO_IDLEWAKE_BURST_DEFAULT, relaxed);
++		const uint32_t m = os_atomic_load(&piano_iw_mode_cur, relaxed);
++		printf("piano-cpuidle: wake guard %#x: gate %s, ceiling %s (%u ms), burst %s (%u of %u); machdep.piano_cpuidle_wake\n", m,
++		    (m & PIANO_IDLEWAKE_GATE) ? "on" : "off", (m & PIANO_IDLEWAKE_CEILING) ? "on" : "off",
++		    os_atomic_load(&piano_iw_ceiling_ms_cur, relaxed), (m & PIANO_IDLEWAKE_BURST) ? "on" : "off",
++		    os_atomic_load(&piano_iw_burst_cur, relaxed), PIANO_IDLEWAKE_HISTORY);
++	}
+ 	piano_pm_domains_setup((int)level);
+ 	piano_cpuidle_max = (int)level;
+ 	os_atomic_store(&piano_cpuidle_cur, piano_idle_gate_initial_level((int)level), relaxed);   /* k27 0140: WFI until the gate */
+@@ -2717,6 +2918,49 @@ piano_cpuidle_set_level(int level __unused)
+ 	return EINVAL;
+ }
+ 
++/* k27 0150 */
++int
++piano_cpuidle_wake_mode(void)
++{
++	return 0;
++}
++
++int
++piano_cpuidle_set_wake_mode(int mode __unused)
++{
++	return EINVAL;
++}
++
++int
++piano_cpuidle_ceiling_ms(void)
++{
++	return 0;
++}
++
++int
++piano_cpuidle_set_ceiling_ms(int ms __unused)
++{
++	return EINVAL;
++}
++
++int
++piano_cpuidle_burst(void)
++{
++	return 0;
++}
++
++int
++piano_cpuidle_set_burst(int threshold __unused)
++{
++	return EINVAL;
++}
++
++size_t
++piano_cpuidle_wake_format(char *buf, size_t len)
++{
++	return (size_t)snprintf(buf, len, "not built\n");
++}
++
+ int
+ piano_cpuidle_latency_hold(uint32_t max_exit_us __unused)
+ {
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+index 1170fd7..5dc248f 100644
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -39,6 +39,18 @@ __BEGIN_DECLS
+ size_t piano_cpuidle_format(char *buf, size_t len);
+ int piano_cpuidle_level(void);
+ int piano_cpuidle_set_level(int level);
++/*
++ * k27 0150: the wake guard of a CPU_SUSPEND (arm64/piano_cpuidle_wake_policy.h). machdep.piano_cpuidle_wake (int, the PIANO_IDLEWAKE_*
++ * bits: 1 gate, 2 ceiling, 4 burst), machdep.piano_cpuidle_ceiling_ms (int, 0..5000), machdep.piano_cpuidle_burst (int, 0..8), all
++ * read-write while piano-cpuidle is on (else EINVAL); machdep.piano_cpuidle_wake_stats (string): the counters per CPU.
++ */
++int piano_cpuidle_wake_mode(void);
++int piano_cpuidle_set_wake_mode(int mode);
++int piano_cpuidle_ceiling_ms(void);
++int piano_cpuidle_set_ceiling_ms(int ms);
++int piano_cpuidle_burst(void);
++int piano_cpuidle_set_burst(int threshold);
++size_t piano_cpuidle_wake_format(char *buf, size_t len);
+ /*
+  * An exit-latency hold: while held, no idle state slower than MAX_EXIT_US to leave is entered (PianoTouch's DMA reads: 2000,
+  * which keeps the CPU subsystem out of ss3 and its 4400 us exit). Returns a handle for the release, -1 when the 8 slots are
