@@ -169,6 +169,42 @@ test_all_idle_maps(struct thread thread)
 }
 
 static void
+test_default_placement(struct thread thread)
+{
+	/* The requested CPU breaks ties inside d1. It never sets the d1 boundary.
+	 * Exhaust both Prime bits independently for idle, recommended and avoided. */
+	const int requests[] = {-1, 6, 7};
+	for (unsigned i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i) {
+		piano_prime_cpu = requests[i];
+		for (unsigned masks = 0; masks < 64; ++masks) {
+			unsigned idle = masks & 3;
+			unsigned recommended = (masks >> 2) & 3;
+			unsigned avoided = masks >> 4;
+			unsigned eligible = idle & recommended & ~avoided;
+			int expected = eligible == 3 ? (requests[i] == 7 ? 7 : 6) :
+			    eligible == 2 ? 7 : eligible == 1 ? 6 : 1;
+			load_idle((idle << 6) | cpu_bit(1));
+			prime.recommended_bitmask = recommended << 6;
+			prime.perfcontrol_cpu_migration_bitmask = avoided << 6;
+
+			/* CPU 0 is running a spilled worker. A fresh dispatch can
+			 * choose Prime even while the running worker keeps its slice. */
+			processors[0].first_timeslice = true;
+			CHECK(!avoid_for_prime_policy(&processors[0], &thread));
+			uint64_t hits = piano_prime_idle_picks;
+			CHECK(pick(&thread, &base) == expected);
+			CHECK(pick(&thread, &prime) == expected);
+			CHECK(piano_prime_idle_picks - hits == (expected == requests[i] ? 2u : 0u));
+			processors[0].first_timeslice = false;
+			CHECK(avoid_for_prime_policy(&processors[0], &thread) == (eligible != 0));
+		}
+	}
+	prime.recommended_bitmask = 0xc0;
+	prime.perfcontrol_cpu_migration_bitmask = 0;
+	piano_prime_cpu = 7;
+}
+
+static void
 test_eight_workers(struct thread thread)
 {
 	load_idle(0xff);
@@ -314,6 +350,7 @@ main(void)
 	struct thread thread = {.sched_pri = 31, .th_bound_pset_id = THREAD_BOUND_PSET_NONE,
 	    .th_sched_bucket = TH_BUCKET_SHARE_DF};
 	test_bypasses(thread);
+	test_default_placement(thread);
 	test_eight_workers(thread);
 	test_rebalance(thread);
 	test_contention_and_masks(thread);
