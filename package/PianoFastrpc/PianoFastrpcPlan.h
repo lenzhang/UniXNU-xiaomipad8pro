@@ -151,6 +151,17 @@ static inline uint64_t pf_ctx_make(uint32_t id, uint32_t seq, uint32_t pd) {
 static inline uint32_t pf_ctx_id(uint64_t ctx) {return (uint32_t)(ctx >> 8) & 0xff;}
 static inline uint32_t pf_ctx_seq(uint64_t ctx) {return (uint32_t)(ctx >> 16);}
 static inline uint32_t pf_ctx_pd(uint64_t ctx) {return (uint32_t)ctx & 0xff;}
+/* The invoke message's tid (the DSP's tidA). The shell gives every tidA it has not seen its own user thread
+ * (fastrpc_uthread_dispatch "new thread tidA", a heap stack from rpc_stack_calloc) and keeps it until the PD
+ * exits: Linux sends the caller's thread id, one per apps thread and one PD per process. This PD is shared by
+ * every client, so the tid is the context id's: an invoke in flight owns its id, concurrent invokes get
+ * distinct tids, and a sequential caller reuses its tid. A per-invoke tid (the old seq offset) cost one DSP
+ * thread per call, and the unsigned shell stopped dispatching at the twelfth (pad1 m180: NEXT2 d0101 never
+ * delivered the reply of reverse call 4). Frame 2 keeps the session's bare client id. */
+#define PF_TID_BASE 1000u
+static inline uint32_t pf_wire_tid(uint32_t client_id, uint32_t id, uint32_t frame) {
+    return frame == 2 ? client_id : client_id + PF_TID_BASE + (id & 0xffu);
+}
 
 /* DSP address arithmetic: the bank in bits 63:32 over a sub-4 GiB address. */
 static inline uint64_t pf_dsp_addr(uint32_t bank, uint64_t below_4g) {

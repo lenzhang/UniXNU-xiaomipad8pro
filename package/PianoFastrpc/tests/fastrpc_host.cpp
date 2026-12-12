@@ -1325,6 +1325,50 @@ static int testFileUnmap(void *ctx, int32_t fd, uint64_t off, uint64_t bytes, ui
     return 0;
 }
 
+// The invoke tid: the DSP shell spawns one user thread per tidA it has not seen and keeps it for the PD's life,
+// and the unsigned shell stopped after eleven (pad1 m180: three missing-module opens, then NEXT2 d0101 -- the
+// twelfth tid -- never delivered reverse call 4's reply). The kernel's lowest-free context id allocation over
+// a 100-loop hello (open + add + close per process, reverse calls pulled by NEXT2 between) must stay on a
+// handful of tids, and the same id must give the same tid whatever its sequence.
+static void wire_tids()
+{
+    CHECK_EQ(pf_wire_tid(1, 2, 0), 1003u);
+    CHECK_EQ(pf_wire_tid(1, 2, 1), 1003u);
+    CHECK_EQ(pf_wire_tid(1, 2, 2), 1u);                // frame 2: the bare client id
+    CHECK_EQ(pf_wire_tid(1, 0x1ff, 0), 1u + 1000u + 0xffu);
+    CHECK(pf_wire_tid(1, 1, 0) != pf_wire_tid(1, 2, 0));   // the parked NEXT2 and a user call: two threads
+    uint8_t owner[256];
+    memset(owner, 0xff, sizeof owner);
+    auto take = [&](uint8_t session) -> uint32_t {
+        for (uint32_t t = 1; t <= 255; ++t)
+            if (owner[t] == 0xff) {owner[t] = session; return t;}
+        return 0;
+    };
+    std::map<uint32_t, unsigned> tids;
+    const uint32_t client = 1;
+    uint32_t next2 = take(0);                            // the listener parks first
+    tids[pf_wire_tid(client, next2, 0)]++;
+    for (unsigned loop = 0; loop < 100; ++loop) {
+        for (unsigned call = 0; call < 3; ++call) {      // open, add, close
+            const uint32_t id = take(1);
+            CHECK(id != 0);
+            tids[pf_wire_tid(client, id, 0)]++;
+            for (unsigned reverse = 0; reverse < 3; ++reverse) {   // each reverse call: NEXT2 answers, pulls again
+                owner[next2] = 0xff;
+                next2 = take(0);
+                tids[pf_wire_tid(client, next2, 0)]++;
+            }
+            owner[id] = 0xff;
+        }
+    }
+    CHECK(tids.size() <= 3u);                            // far under the shell's eleven
+    CHECK_EQ(tids.size(), 2u);
+    // The old per-invoke tid (client + 1000 + seq) gave one DSP thread per call: the twelfth broke the PD.
+    std::map<uint32_t, unsigned> old;
+    for (uint32_t seq = 1; seq <= 12; ++seq) old[client + 1000u + (seq & 0xffffu)]++;
+    CHECK_EQ(old.size(), 12u);
+}
+
 static void reply_wakes()
 {
     constexpr uint64_t ctx = 0x10201;
@@ -1618,8 +1662,28 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
     gVnode.reportedSize = 0;
     CHECK_EQ(state.mapAttempts, attemptsBeforeSizes);
 
-    // Keep both dependency maps live, close independently, then reuse the slots and DMA space.
+    // A missing module, again and again (pad1 m180: piano-fastrpc-hello's old default "libcalculator.so"
+    // reached the rtld as "./liblibcalculator.so_skel.so", in 110): every try answers PF_EFAILED with no
+    // reply bytes, holds no file, map or pool span, and the next real module still maps.
     state.pathList = "/npu";
+    {
+        const unsigned maps = state.mapCalls, unmaps = state.unmapCalls, opens = c.opens, missed = c.missing;
+        const uint64_t used = state.pool.used_bytes;
+        for (unsigned loop = 0; loop < 100; ++loop)
+            openEnv(string("./liblibcalculator.so_skel.so"), string(";"), read, PF_EFAILED);
+        CHECK_EQ(state.mapCalls, maps);
+        CHECK_EQ(state.unmapCalls, unmaps);
+        CHECK_EQ(c.opens, opens);
+        CHECK_EQ(state.pool.used_bytes, used);
+        CHECK_EQ(c.missing - missed, 100u);
+        for (const auto &map : c.map) CHECK(!map.used);
+        openEnv(name, string(";"), read);
+        checkReply(0, residentBytes, gVnode);
+        close(PF_SERVE_MAP_FD_BASE);
+        CHECK_EQ(state.pool.used_bytes, used);
+    }
+
+    // Keep both dependency maps live, close independently, then reuse the slots and DMA space.
     const auto largeName = string("libc++.so.1");
     const uint64_t largeBytes = (libcxx.size() + PF_POOL_ALIGN - 1) & ~(PF_POOL_ALIGN - 1ull);
     for (unsigned cycle = 0; cycle < 3; ++cycle) {
@@ -2195,6 +2259,7 @@ int main(int argc, char **argv)
             loader_fd_map(elf, libcxx);
         }
     }
+    wire_tids();
     reply_wakes();
     late_inline_reply();
     shell_sources();
