@@ -1431,10 +1431,12 @@ class PianoThermal : public IOService {
   void protect(const PolicyEvent &e);
   void haltIfCritical();
   void cpuStart();
+  void cpuDiscoverDomains(CpuMode mode);
   void cpuDescribeDomain(unsigned d, const scmi::Domain &dom);
   void cpuDiscoverLimits(unsigned d, const scmi::Domain &dom);
   void cpuPublishLimits(unsigned d);
   void cpuMapFastChannel(unsigned d);
+  int cpuBootLevel(unsigned d, const scmi::Domain &dom);
   void cpuStartScheduler();
   void cpuPauseScheduler(uint64_t now);
   void cpuResumeScheduler(bool unresolved, bool boost);
@@ -2232,41 +2234,34 @@ void PianoThermal::cpuResumeScheduler(bool unresolved, bool boost)
   }
 }
 
-void PianoThermal::cpuStart()
+[[clang::noinline]] int PianoThermal::cpuBootLevel(unsigned d, const scmi::Domain &dom)
 {
-  readTopology();
-  if (!gShmem.va || !gMbox.va) {
-    note("cpufreq: SCMI channel or doorbell not mapped (%#llx, %#llx); off", (unsigned long long)scmi::kShmemTx,
-         (unsigned long long)scmi::kMboxTx);
-    return;
+  if (d < kDomains) cpuMapFastChannel(d);
+  int idx = -1;
+  int32_t r = scmi::levelGet(channel_, dom, d, idx);
+  if ((r || idx < 0) && d < kDomains && scmi::fastLevelGet(fcGet_[d], dom, idx)) r = 0;
+  if (r || idx < 0) {
+    note("cpufreq: domain %u: current level unknown (%d, %s)", d, r, scmi::statusName(r));
+    return -1;
   }
-  channel_.io = {nullptr, shmRead, shmWrite, ring, scmiNowUs, scmiPause, scmiSleep};
-  int32_t r = scmi::queryProtocol(channel_, protocol_);
-  if (r) {
-    note("cpufreq: SCMI performance protocol: no answer (%d, %s); off for this boot", r, scmi::statusName(r));
-    return;
-  }
-  note("cpufreq: SCMI performance protocol %u.%u, %u domains", protocol_.version >> 16, protocol_.version & 0xffff, protocol_.domains);
-  const CpuMode mode = CpuMode(gArgs.cpufreq);
+  note("cpufreq: domain %u: at boot %u MHz (level %d of %u%s)", d, dom.levels[idx].khz / 1000, idx + 1, dom.count,
+       unsigned(idx) >= dom.sustained ? ", at or above sustained: the boot stages left it fast" : "");
+  return idx;
+}
+
+[[clang::noinline]] void PianoThermal::cpuDiscoverDomains(CpuMode mode)
+{
   for (unsigned d = 0; d < protocol_.domains; ++d) {
     scmi::Domain &dom = d < kDomains ? domain_[d] : otherDomain_;
-    r = scmi::describeDomain(channel_, protocol_.version, d, dom, describeReply_);
+    const int32_t r = scmi::describeDomain(channel_, protocol_.version, d, dom, describeReply_);
     cpuDiscoverLimits(d, dom);
     if (r) {
       note("cpufreq: domain %u: no description (%d, %s)", d, r, scmi::statusName(r));
       continue;
     }
     cpuDescribeDomain(d, dom);
-    if (d < kDomains) cpuMapFastChannel(d);
-    int idx = -1;
-    r = scmi::levelGet(channel_, dom, d, idx);
-    if ((r || idx < 0) && d < kDomains && scmi::fastLevelGet(fcGet_[d], dom, idx)) r = 0;
-    if (r || idx < 0) {
-      note("cpufreq: domain %u: current level unknown (%d, %s)", d, r, scmi::statusName(r));
-      continue;
-    }
-    note("cpufreq: domain %u: at boot %u MHz (level %d of %u%s)", d, dom.levels[idx].khz / 1000, idx + 1, dom.count,
-         unsigned(idx) >= dom.sustained ? ", at or above sustained: the boot stages left it fast" : "");
+    const int idx = cpuBootLevel(d, dom);
+    if (idx < 0) continue;
     // Only CPUs have a DT mapping, cooling zones and a governor. Never map a
     // FastChannel or write an unidentified fabric domain based on its number.
     if (d >= kDomains) continue;
@@ -2301,6 +2296,25 @@ void PianoThermal::cpuStart()
              tripsText());
     }
   }
+}
+
+void PianoThermal::cpuStart()
+{
+  readTopology();
+  if (!gShmem.va || !gMbox.va) {
+    note("cpufreq: SCMI channel or doorbell not mapped (%#llx, %#llx); off", (unsigned long long)scmi::kShmemTx,
+         (unsigned long long)scmi::kMboxTx);
+    return;
+  }
+  channel_.io = {nullptr, shmRead, shmWrite, ring, scmiNowUs, scmiPause, scmiSleep};
+  int32_t r = scmi::queryProtocol(channel_, protocol_);
+  if (r) {
+    note("cpufreq: SCMI performance protocol: no answer (%d, %s); off for this boot", r, scmi::statusName(r));
+    return;
+  }
+  note("cpufreq: SCMI performance protocol %u.%u, %u domains", protocol_.version >> 16, protocol_.version & 0xffff, protocol_.domains);
+  const CpuMode mode = CpuMode(gArgs.cpufreq);
+  cpuDiscoverDomains(mode);
   __atomic_store_n(&gScmiDomains, protocol_.domains, __ATOMIC_RELEASE);
   cpuOk_ = domainOk_[0] || domainOk_[1];
   if (cpuOk_ && mode >= CpuMode::fixed)
