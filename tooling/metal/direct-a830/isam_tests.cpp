@@ -218,7 +218,7 @@ void check_pm4(const piano_direct_shader& shader)
     }
 }
 
-void check_batch(std::span<const uint32_t> spirv)
+void check_batch(std::span<const uint32_t> spirv, std::span<const uint8_t> air)
 {
     struct Launch {
         uint64_t heap;
@@ -253,7 +253,22 @@ void check_batch(std::span<const uint32_t> spirv)
     std::array aliased{Binding{0, a, 4, 256}, Binding{1, b, 4, 256}, Binding{2, a, 0, 256}};
     REQUIRE(mock->wait(mock->dispatch(p, aliased, {1, 1, 1})));
     REQUIRE(trace.size() == 9 && trace.back().ibos.empty() && !trace.back().heap);
-    std::cout << "eight distinct IBO tables in one submit, seven warm boundaries, alias uses global code\n";
+    const auto metal = mock->compile_air(std::as_bytes(air), "vector_add", {64, 1, 1});
+    // Only slot zero overlaps the output. Check the compacted descriptor
+    // index, a regional specialization, both aliases, and re-use after it.
+    for (unsigned i = 0; i < 2; ++i) {
+        REQUIRE(mock->wait(mock->dispatch_threads(metal, aliased, {86, 1, 1})));
+        REQUIRE(trace.size() == 11 + i * 3);
+        for (const auto& region : std::span(trace).last(2)) {
+            REQUIRE(region.ibos.size() == 1 && region.heap);
+            REQUIRE((region.ibos[0] == std::array<uint64_t, 2>{b.gpu_address() + 4, 256}));
+        }
+        auto both = aliased;
+        both[1].buffer = a;
+        REQUIRE(mock->wait(mock->dispatch(metal, both, {1, 1, 1})));
+        REQUIRE(trace.back().ibos.empty() && !trace.back().heap);
+    }
+    std::cout << "Mixed AIR alias and full fallback, including remainder groups, passed\n";
 }
 
 void check_large_fallback(std::span<const uint32_t> spirv)
@@ -303,7 +318,7 @@ int main(int argc, char** argv)
             REQUIRE(op.isam == 2 && op.stg == 1 && !op.ldg && !op.ldib);
         }
         check_pm4(logical.code);
-        check_batch(spirv);
+        check_batch(spirv, load(argv[2]));
         check_large_fallback(spirv);
         if (argc == 6) {
             const auto words = read_spirv(argv[5]);
