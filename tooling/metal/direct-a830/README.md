@@ -102,6 +102,25 @@ check covers the combined access. A scalar ISAM read can reuse the AIR
 proof when its fallback is word zero in a view with a complete first
 word. Streaming loads keep their own checks.
 
+After lowering, adjacent global dwords with the same checked base can
+use a single two-, three- or four-component operation. The vectorizer
+checks alignment, offsets, ordering and intervening accesses. Per-slot
+root lengths fit in 32 bits. This bound does not apply to merged resident
+ranges. For saturated values the compiler also drops impossible positive
+infinity comparisons and shares common arithmetic across branches while
+pinning guarded reads.
+
+For a clipped two-dimensional copy with a single immutable source and
+one store, `dense_copy.h` checks both rectangles at execution time.
+The fast path requires unit column strides, 16-byte aligned addresses
+and pitches, complete X groups and a nonoverlapping row layout. Both
+last-row products must fit the unsigned 16-by-16 multiplication proof,
+and each view must contain every word through the final row. The first
+quarter of the workgroup copies adjacent groups of four words with
+linear lane order. A Y clip handles incomplete final groups. Other
+layouts keep the original scalar checks. Aliases and unsupported ISAM
+views still select a streaming variant at dispatch.
+
 Repeated masked reads of the same constant vector in an immutable ISAM
 view share a separately bounds-checked load. Each original result select
 stays in place. After scalarization, a guarded component can reuse a
@@ -478,6 +497,15 @@ can share an ordered sequence of equivalent exports. It compares values,
 store destinations, nested predicates and read paths. Each export keeps
 its individual edge condition, and the shared computation runs only for
 lanes that previously took at least one path.
+
+Before common subexpression elimination, `tile_exports.h` compares a
+large interior export against the concatenation of its guarded edges.
+It checks the complete control flow, operands, phi predecessors and
+memory effects on a clone. When each edge differs only in available
+inputs, a counted loop selects those inputs and runs the original body
+for the interior or the corresponding active edge. A second closed
+sequence of guarded components can become an inner loop. A failed
+match discards the clone.
 
 The compiler can fold a duplicated remainder nest into the last iteration
 of a workgroup loop. The workgroup vote selects the final inputs. Matching
