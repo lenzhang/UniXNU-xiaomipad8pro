@@ -126,7 +126,7 @@ struct EncoderSession {
     if (isHevc()) {
       if (!hevc) hevc = new enc::HevcFraming();
       if (hevc) {
-        hevc->expect(settings.profile, settings.level, settings.fps, geometry);
+        hevc->expectAutoLevel(settings.profile, settings.fps, geometry);
       }
     } else avc.expect(settings.profile, settings.level, geometry);
     return raw && annexB && sampleData && fragmentData && surfaceResult && samplePlist && (!isHevc() || hevc);

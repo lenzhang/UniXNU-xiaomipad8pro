@@ -9,19 +9,20 @@ namespace pianovideo::enc {
 // One progressive Main8/Main10/B0 picture per Iris FBD. Joined parameter sets
 // bootstrap the first IDR and may be repeated unchanged on subsequent IDRs.
 // hvc1 samples carry the parameter sets exclusively in the format description.
-// The accepted geometry, profile, depth, level and frame rate are the session's
-// (expect()); there are no fixed resolution or rate constants here.
+// VT advertises AutoLevel. Preserve the validated output PTL in hvcC.
+// HFI allocation dimensions bound the coded picture, not its display crop.
 class HevcFraming {
   hevc::Config format;
-  uint32_t levelIdc = 150, fps = 30, hfiProfile = HevcMain, sessionMaxAnnexB = kHevc1080p.bitstreamBytes;
+  uint32_t fps = 30, hfiProfile = HevcMain, sessionMaxAnnexB = kHevc1080p.bitstreamBytes;
   bool tenBit = false;
   uint32_t expectedColor = 0;   // the session's packed SIGNAL_COLOR_INFO; 0 = the limited/unspecified set
   Geometry expected;
 
   static bool timingMatches(const hevc::Timing &timing, uint32_t fps)
   {
-    const uint32_t ticks = timing.ticksPerPoc ? timing.ticksPerPoc : 1;
-    return !timing.units || (fps && timing.scale % fps == 0 && uint64_t(timing.units) * ticks == timing.scale / fps);
+    // Without a proportional POC or fixed HRD interval this is only a time base.
+    const uint32_t ticks = timing.ticksPerPoc ? timing.ticksPerPoc : timing.hrdTicks;
+    return !ticks || (fps && timing.scale % fps == 0 && uint64_t(timing.units) * ticks == timing.scale / fps);
   }
 
   bool parseSets(const uint8_t *data, const Nal (&sets)[3])
@@ -33,20 +34,19 @@ class HevcFraming {
     if (!hevc::vps(data + sets[0].offset, sets[0].size, format.v) ||
         !hevc::sps(data + sets[1].offset, sets[1].size, v, format.s, fullRange) ||
         !hevc::pps(data + sets[2].offset, sets[2].size, s, format.p)) return false;
-    constexpr uint32_t limited = kColorInfoUnspecified | (1u << 29);
-    constexpr uint32_t limitedWithDescription = (limited & ~0xffu) | (1u << 24) | 0x020202;
+    // SDR is requested as unspecified on the wire. The encoder can describe
+    // it explicitly (including BT.709) or leave individual fields unspecified.
+    // Preserve the SPS verbatim. A requested HDR description still has to match.
+    const bool described = (s.color & (1u << 24)) && (s.color & 0xffffff) != 0x020202;
     // Main is 8-bit; the 10-bit lane is Main10 (profile_idc 2). MainStill is profile_idc 3.
     // The compatibility flags are not second-guessed: the hvcC carries the PTL bytes verbatim.
     const uint32_t profile = tenBit ? 2u : hfiProfile == HevcMainStill ? 3u : 1u;
     const uint32_t depth = tenBit ? 10u : 8u;
     if (s.pt.profile != profile || s.depth != depth ||
-        s.pt.tier || s.pt.level != levelIdc ||
-        s.subLayers != 1 || v.maxReorder || s.maxReorder || s.longTerm || format.p.tiles ||
-        s.codedWidth != expected.codedWidth || s.codedHeight != expected.codedHeight ||
-        s.left || s.top || s.right || s.width != expected.width || s.height != expected.height ||
+        s.codedWidth > expected.codedWidth || s.codedHeight > expected.codedHeight ||
+        s.left || s.top || s.width != expected.width || s.height != expected.height ||
         bool(s.color & kColorFullRange) != fullRange ||
-        ((s.color & ~kColorFullRange) != kColorInfoUnspecified && (s.color & ~kColorFullRange) != limited &&
-         (s.color & ~kColorFullRange) != limitedWithDescription && s.color != expectedColor) ||
+        (described && (expectedColor & (1u << 24)) && s.color != expectedColor) ||
         !timingMatches(s.timing, fps) || !timingMatches(v.timing, fps)) return false;
     memcpy(format.vps, data + sets[0].offset, sets[0].size);
     memcpy(format.sps, data + sets[1].offset, sets[1].size);
@@ -58,12 +58,11 @@ class HevcFraming {
   }
 
 public:
-  HevcFraming() { expect(HevcMain, LevelHevc50, 30, kHevc1080p); }
-  void expect(uint32_t profile, uint32_t hfiLevel, uint32_t sessionFps, const Geometry &g)
+  HevcFraming() { expectAutoLevel(HevcMain, 30, kHevc1080p); }
+  void expectAutoLevel(uint32_t profile, uint32_t sessionFps, const Geometry &g)
   {
     hfiProfile = profile;
     tenBit = profile == HevcMain10;
-    levelIdc = levelIdcFor(hfiLevel);
     fps = sessionFps;
     expected = g;
     expectedColor = 0;
@@ -71,12 +70,6 @@ public:
   }
   void expectColor(uint32_t transfer, uint32_t primaries, uint32_t matrixCoeff, bool fullRange = false) {
     expectedColor = colorInfo(transfer, primaries, matrixCoeff, fullRange);
-  }
-  static uint32_t levelIdcFor(uint32_t hfiLevel)
-  {
-    // general_level_idc = 30 x level; the .1 and .2 steps add 3 and 6.
-    static constexpr uint32_t kLevels[] = {30, 60, 63, 90, 93, 120, 123, 150, 153, 156, 180, 183, 186};
-    return hfiLevel < sizeof kLevels / sizeof *kLevels ? kLevels[hfiLevel] : 0;
   }
   static constexpr uint32_t MaxAnnexB = kWorst.bitstreamBytes;
   static constexpr uint32_t MaxNals = 64;

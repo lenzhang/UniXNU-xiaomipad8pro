@@ -225,13 +225,25 @@ static void framing()
   assert(!convert(Bytes(HevcFraming::MaxAnnexB + 1, 0x80)).bytes);
 
   const Vui full{.fullRange = true}, bt709{.describe = true, .color = 0x010101};
-  const Vui badRate{.scale = 29}, zeroTime{.units = 0}, badTicks{.scale = 60, .ticks = UINT32_MAX};
+  const Vui badRate{.scale = 29, .ticks = 1}, zeroTime{.units = 0}, badTicks{.scale = 60, .ticks = UINT32_MAX};
+  // AutoLevel and the actual conformance window must survive hvcC creation.
+  // Reorder capacity in an SPS alone does not imply a B slice.
+  const Vui clock{.scale = 90000};
+  for (auto fixture : {Fixture(8, false, 1920, 1080, 150, 0, 0),
+                       Fixture(8, false, 1920, 1088, 120, 8, 0),
+                       Fixture(8, false, 1920, 1088, 150, 8, 2),
+                       main8(&bt709), main8(&clock)}) {
+    HevcFraming fresh;
+    const auto data = joined(fixture);
+    assert(fresh.convert(data.data(), data.size(), out.data(), out.size()).sync);
+    assert(fresh.writeHvcC(config, sizeof config) == fixture.hvcc.size());
+    assert(!memcmp(config, fixture.hvcc.data(), fixture.hvcc.size()));
+  }
   const Fixture denied[] = {Fixture(10, false, 1920, 1088, 150, 8, 0),
-                            Fixture(8, false, 1920, 1080, 150, 0, 0),
                             Fixture(8, false, 1920, 1088, 150, 6, 0),
-                            Fixture(8, false, 1920, 1088, 120, 8, 0),
-                            Fixture(8, false, 1920, 1088, 150, 8, 2),
-                            main8(&full), main8(&bt709), main8(&zeroTime), main8(&badTicks),
+                            Fixture(8, false, 1920, 1096, 150, 16, 0),
+                            Fixture(8, false, 1920, 1088, 119, 8, 0),
+                            main8(&full), main8(&zeroTime), main8(&badTicks),
                             main8(&badRate), main8(nullptr, &badRate)};
   for (const auto &fixture : denied) {
     HevcFraming fresh;
@@ -261,7 +273,7 @@ static void geometryFraming()
     const hevcfixture::Fixture f(8, false, c.width, c.codedHeight, 150, c.bottomCrop, 0,
                                  nullptr, nullptr, c.profile == HevcMainStill ? 3u : 1u);
     HevcFraming framing;
-    framing.expect(c.profile, LevelHevc50, c.fps, g);
+    framing.expectAutoLevel(c.profile, c.fps, g);
     Bytes annex;
     auto join = [&](const Bytes &nal, bool longPrefix = true) {
       if (longPrefix) annex.push_back(0);
@@ -282,7 +294,7 @@ static void geometryFraming()
     Geometry other;
     CHECK(other.configure(c.width == 1280 ? 1920u : 1280u, c.width == 1280 ? 1080u : 720u, CodecEncodeHevc));
     HevcFraming wrong;
-    wrong.expect(HevcMain, LevelHevc50, c.fps, other);
+    wrong.expectAutoLevel(HevcMain, c.fps, other);
     CHECK(!wrong.convert(annex.data(), annex.size(), out.data(), out.size()).bytes);
   }
   // 4K at 30 fps with a 60 fps VUI is refused; 4K at 60 with a 60 VUI is not (rate is the session's).
@@ -292,7 +304,7 @@ static void geometryFraming()
     const hevcfixture::Vui rate60{.units = 1, .scale = 60, .ticks = 1};
     const hevcfixture::Fixture f60(8, false, 3840, 2176, 150, 16, 0, nullptr, &rate60);
     HevcFraming framing60;
-    framing60.expect(HevcMain, LevelHevc50, 60, g4k);
+    framing60.expectAutoLevel(HevcMain, 60, g4k);
     Bytes annex;
     auto join = [&](const Bytes &nal, bool longPrefix = true) {
       if (longPrefix) annex.push_back(0);
@@ -306,7 +318,7 @@ static void geometryFraming()
     join(f60.slice());
     CHECK(framing60.convert(annex.data(), annex.size(), out.data(), out.size()).sync);
     HevcFraming framing30;
-    framing30.expect(HevcMain, LevelHevc50, 30, g4k);
+    framing30.expectAutoLevel(HevcMain, 30, g4k);
     CHECK(!framing30.convert(annex.data(), annex.size(), out.data(), out.size()).bytes);
   }
 }
