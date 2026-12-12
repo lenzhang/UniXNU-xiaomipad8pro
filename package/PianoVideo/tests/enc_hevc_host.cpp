@@ -139,6 +139,7 @@ static void hardware()
   const uint32_t capacities[] = {21661184, 458752, 345600, 973824, 12636160};
   for (unsigned i = 0; i < 5; ++i)
     assert(peer.internals[i][0] == types[i] && peer.internals[i][5] == capacities[i]);
+  peer.infoLast = peer.dropResumeAck = true;
   assert(!tx.drainStream() && !tx.pump() && tx.streamDrained() && !tx.resumeStream());
   assert(!tx.shutdown() && tx.r.closed && tx.r.stopRaw && tx.r.stopBitstream && !peer.activeSid);
   for (unsigned i = 0; i < layout.used; ++i) assert(!layout.buf[i].queued);

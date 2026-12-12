@@ -250,7 +250,9 @@ public:
     if (!v[7]) {
       b->queued = false;
       ++r.empty;
-      if (!(v[10] & kFlagLast) && !cleanup) fail(kErrHfi, Buffers, v[10], p[4]);
+      // DRAIN_LAST may be a separate information packet (pass 1).
+      // An empty return is never a picture or evidence of LAST by itself.
+      if (!(drainSent && r.last) && !cleanup) fail(kErrHfi, Buffers, v[10], p[4]);
       return;
     }
     if (streaming) {
@@ -339,7 +341,7 @@ public:
           else { ++unknownProps; lastFirmwareProp = type; }
         } else if (type == Buffers) {
           completion(p);
-        } else if (streaming && (type == Open || type == Start || type == Resume)) {
+        } else if (streaming && (type == Open || type == Start)) {
           if (type != commandAck || port != ackPort || !(flags & kHfiFwSuccess) || (flags & kHfiFwSessionError))
             fail(kErrHfi, type, flags, port);
           else commandAck = 0;
@@ -567,7 +569,11 @@ public:
       auto *slot = layout.find(BufBitstream, i);
       if (!slot || outputs[i].size) return fail(kErrHfi, Buffers);
     }
-    if (acknowledged(Resume, PortRaw, &Drain) || acknowledged(Resume, PortBitstream, &Drain)) return r.error;
+    // Gen2 queues both RESUMEs without waiting for per-port replies. Like
+    // the decoder, accept asynchronous notifications. Pass 0 still catches
+    // firmware errors. Fence command consumption before requeuing buffers.
+    if (tx(Resume, 3, PortRaw, PayloadU32, &Drain, 1) ||
+        tx(Resume, 3, PortBitstream, PayloadU32, &Drain, 1) || consumed()) return r.error;
     drainSent = r.drainAck = r.last = false;
     for (unsigned i = 0; i < kBitstreams; ++i) {
       auto &slot = *layout.find(BufBitstream, i);

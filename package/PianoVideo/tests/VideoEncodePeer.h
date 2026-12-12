@@ -135,6 +135,7 @@ struct Peer {
   bool rejectArp = false, reportArpOnStop = false, errorCloseAck = false, errorBitstreamStart = false;
   bool reorderFirstBatch = false, zeroRawTimestamps = false, wrongRawIndex = false;
   bool streaming = false, dropOpenAck = false, wrongStartPort = false, dropResumeAck = false;
+  bool infoLast = false, errorResume = false;
   OutputReply firstOutput = OutputReply::Normal;
   StopReturn stopReturn = StopReturn::Normal;
   uint32_t outputOffset = 0;
@@ -307,8 +308,9 @@ struct Peer {
         std::vector<uint32_t> out = bitstreamQueue.front();
         bitstreamQueue.erase(bitstreamQueue.begin());
         out[7] = 0;
-        out[10] = kFlagLast;
+        out[10] = infoLast ? 0 : kFlagLast;
         r.push_back(packet(Buffers, 1, PortBitstream, 5, out));
+        if (infoLast) r.push_back(packet(0x06000006, 2, PortBitstream, 0));
       }
       reply(r);
       return 0;
@@ -382,7 +384,7 @@ struct Peer {
     }
     if (type == Resume) {
       CHECK(streaming && flags == 3 && payload == PayloadU32 && words == 1 && p[8] == Drain);
-      if (!dropResumeAck) reply({packet(Resume, 1, port, 0)});
+      if (!dropResumeAck) reply({packet(Resume, errorResume ? 4 : 1, port, 0)});
     }
     return 0;
   }

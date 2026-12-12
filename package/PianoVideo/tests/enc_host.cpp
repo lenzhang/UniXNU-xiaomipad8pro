@@ -904,11 +904,16 @@ static void vtStreamingTests()
     CHECK(indexOf(r.peer, Start, PortBitstream) == ~0u);
     CHECK(!r.t.shutdown() && r.t.r.closed);
   }
-  {
+  for (bool refuse : {false, true}) {
     Run r(640, 480);
-    r.t.streaming = r.peer.streaming = r.peer.dropResumeAck = true;
+    r.t.streaming = r.peer.streaming = r.peer.infoLast = true;
+    r.peer.dropResumeAck = !refuse;
+    r.peer.errorResume = refuse;
     CHECK(!r.t.startSession() && !r.t.drainStream() && !r.t.pump());
-    CHECK(r.t.resumeStream() == kErrHfiTimeout);
+    CHECK(r.t.streamDrained() && r.t.r.empty == 1);
+    CHECK(r.t.resumeStream() == (refuse ? kErrHfi : 0));
+    CHECK(indexOf(r.peer, Resume, PortRaw) < indexOf(r.peer, Resume, PortBitstream));
+    if (!refuse) CHECK(!r.t.streamDrained() && r.peer.bitstreamQueue.size() == 4);
     CHECK(!r.t.shutdown() && r.t.r.closed);
   }
   {
