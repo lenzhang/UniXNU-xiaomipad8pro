@@ -422,10 +422,10 @@ int audio_live_mic_quad_select(AudioLiveShared *sh, int on)
     return 0;
 }
 
-int audio_live_mic_ns_select(AudioLiveShared *sh, int on)
+int audio_live_mic_ns_select(AudioLiveShared *sh, int mode)
 {
-    if (on != 0 && on != 1) return -1;
-    __atomic_store_n(&sh->mic_ns, on, __ATOMIC_RELEASE);
+    if (mode != MicNsCpu && mode != MicNsFluence && mode != MicNsRaw) return -1;
+    store(&sh->mic_ns, mode);
     __atomic_add_fetch(&sh->mic_ns_gen, 1u, __ATOMIC_ACQ_REL);
     return 0;
 }
@@ -2084,7 +2084,8 @@ static void mic_begin(AudioLive *l)
     /* mic-quad1: the geometry follows the flag at the Mic start (the capture is down; the devices' engine re-anchors at
      * its next run). On: the quad plan (four channels, 3840-byte periods, the TX macro's RXTX TX0), the ring four wide.
      * Off: ar_mic_defaults exactly, today's VA path byte for byte. */
-    const int quad = __atomic_load_n(&l->sh->mic_quad, __ATOMIC_ACQUIRE) != 0;
+    const int quad = l->ns_restart && mic_wanted(l->sh) ? l->sh->in.channels == 4u : load(&l->sh->mic_quad) != 0;
+    l->ns_restart = 0;
     const uint32_t period_bytes = quad ? AUDIO_MIC_PERIOD_BYTES_QUAD : AUDIO_MIC_PERIOD_BYTES;
     if (l->sh->in.channels != (quad ? 4u : 2u)) {
         (void)audio_ring_init(&l->sh->in, l->sh->in.data, AUDIO_LIVE_MIC_RING, quad ? 4u : 2u);
@@ -2107,10 +2108,10 @@ static void mic_begin(AudioLive *l)
     /* mic-ns1: the device-pp chain when asked for, its file is valid and no fallback of this boot stands; a new
      * machdep.piano_audio_mic_ns request (mic_ns_gen) clears one. Quad starts keep the passthrough: the Endfire
      * device-pp is a two-channel model (its MFC builder refuses four channels). */
-    l->ns_active = l->ns_running = 0;
+    l->ns_running = 0;
     const uint32_t ns_gen = __atomic_load_n(&l->sh->mic_ns_gen, __ATOMIC_ACQUIRE);
     if (ns_gen != l->ns_gen) {l->ns_gen = ns_gen; l->ns_failed = 0;}
-    if (load(&l->sh->mic_ns) == 1 && l->ns_ready && !l->ns_failed && l->nst && !quad) {
+    if (load(&l->sh->mic_ns) == MicNsFluence && l->ns_ready && !l->ns_failed && l->nst && !quad) {
         MicNsPlan *np = &l->nst->nsplan;
         np->mic = l->micplan;
         np->dma_phys = l->micplan.buffer_phys - AUDIO_DMA_MIC;
@@ -2118,12 +2119,12 @@ static void mic_begin(AudioLive *l)
         np->ns = &l->nst->ns;
         /* mic-ns1's own staging area (AUDIO_DMA_MIC_NS_PARAM), never the speaker protection's (AUDIO_DMA_PARAM): both stage before
          * their first command names the payload, and a simultaneous speaker + Mic start must not overwrite the other's */
-        uint8_t *area = l->ops.dma + AUDIO_DMA_MIC_NS_PARAM;
         const uint32_t area_bytes = l->ops.dma_bytes >= AUDIO_DMA_MIC_NS_PARAM + AUDIO_DMA_MIC_NS_PARAM_BYTES ? AUDIO_DMA_MIC_NS_PARAM_BYTES : 0;
         const char *why = 0;
+        uint8_t *area = area_bytes ? l->ops.dma + AUDIO_DMA_MIC_NS_PARAM : 0;
         if (!ar_mic_ns_plan_init(np, area, area_bytes, &why)) {
             if (l->ops.publish) l->ops.publish(l->ops.ctx);   /* GRAPH_OPEN and model bytes before the first DSP command */
-            l->ns_active = l->ns_running = 1;
+            l->ns_running = 1;
             l->ns_starts++;
             steps = np->steps;
             count = np->step_count;
@@ -2135,7 +2136,7 @@ static void mic_begin(AudioLive *l)
         } else {
             LOG(l, NS ": the device-pp plan not built (%s): this start runs the direct passthrough", why);
         }
-    } else if (load(&l->sh->mic_ns) == 1 && l->nst && quad && l->ns_ready) {
+    } else if (load(&l->sh->mic_ns) == MicNsFluence && l->nst && quad && l->ns_ready) {
         LOG(l, NS ": quad capture keeps the passthrough (the Endfire device-pp is a two-channel model)");
     }
     l->mic_starts++;
@@ -2147,6 +2148,22 @@ static void mic_begin(AudioLive *l)
         l->mic_held ? "the mclk requested, the votes held" : "the votes and the mclk requested by this plan");
     plan_start(l, &l->mplan, plan_name, steps, count, ctx);
     l->mic_state = LiveStarting;
+}
+
+/* Only the owner publishes applied state. The tap tags the actual graph even
+ * while a different request is pending or its last READs are draining. */
+static void capture_down(AudioLive *l)
+{
+    store(&l->sh->capturing, 0);
+    store(&l->sh->mic_ns_active, 0);
+    if (l->sh->tap) audio_tap_set_run(l->sh->tap, 0, 0);
+}
+
+static void capture_backend(AudioLive *l, int start, int mode)
+{
+    const uint32_t flags = l->ns_running ? PIANO_TAP_FLUENCE : mode == MicNsRaw ? PIANO_TAP_RAW : 0;
+    if (l->sh->tap) audio_tap_set_run(l->sh->tap, start, flags);
+    store(&l->sh->mic_ns_active, l->ns_running);
 }
 
 static void capture_begin(AudioLive *l, uint32_t now)
@@ -2165,17 +2182,19 @@ static void capture_begin(AudioLive *l, uint32_t now)
                              AUDIO_LIVE_MIC_DEPTH, AUDIO_LATE_MS))
         l->cap_error = 1;
     l->cap.token_base += (l->mic_starts - 1u) << 16;
-    if (l->sh->tap) __atomic_add_fetch(&l->sh->tap->run, 1u, __ATOMIC_RELEASE);   /* a tap reader re-anchors at a new run */
     __atomic_store_n(&l->sh->input_graph_head, __atomic_load_n(&l->sh->in.head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     __atomic_add_fetch(&l->sh->input_graph_run, 1u, __ATOMIC_RELEASE);
     drift_reset(&l->mic_drift);
-    store(&l->sh->capturing, !l->sleeping);
-    store(&l->sh->input_fault, 0);
     l->mic_state = LiveRunning;
+    if (l->cap_error || l->sleeping) return;
+    store(&l->sh->input_fault, 0);
+    capture_backend(l, 1, load(&l->sh->mic_ns));
+    store(&l->sh->capturing, 1);
+    LOG(l, NS ": capture run %u hw_fluence=%d", l->mic_starts, l->ns_running);
     LOG(l, "live: mic: capture up: 10 ms periods of %u channel(s), %u in flight, mono %s gen %u; the first %u ms dropped",
         period_bytes == AUDIO_MIC_PERIOD_BYTES_QUAD ? 4u : 2u, AUDIO_LIVE_MIC_DEPTH, audio_mic_mono_name(l->mic_route),
         l->mic_route_generation, AUDIO_LIVE_MIC_SETTLE_MS);
-    if (l->ns_active)
+    if (l->ns_running)
         LOG(l, NS ": capture through the Endfire device-pp %#x (module 0x07001033, the models from the owner's ACDB); the stream is "
             "linked from its SPLITTER 0x46fb", MIC_NS_SG);
     if (period_bytes == AUDIO_MIC_PERIOD_BYTES_QUAD)
@@ -2185,7 +2204,7 @@ static void capture_begin(AudioLive *l, uint32_t now)
             "stereo (the Ubuntu pair)" : "mono (the mix in both channels)", l->mic_route,
             __atomic_load_n(&l->sh->mic_dual, __ATOMIC_ACQUIRE) ? "; the tap carries the pair for the two-mic NS" : "");
     if (l->sh->tap)
-        LOG(l, "live: mic: tap1: run %u clients %u mic-device %d written %llu", __atomic_load_n(&l->sh->tap->run, __ATOMIC_ACQUIRE),
+        LOG(l, "live: mic: tap1: run %u clients %u mic-device %d written %llu", audio_tap_run(l->sh->tap) & PIANO_TAP_GENERATION,
             tap_clients(l->sh), load(&l->sh->want_in), (unsigned long long)audio_tap_written(l->sh->tap));
     LOG(l, "live: mic: mic-clock2:prime-target:fixed-center reserve %u band %u ring %u",
         AUDIO_LIVE_MIC_TARGET, AUDIO_LIVE_SLIP_BAND, AUDIO_LIVE_MIC_RING);
@@ -2258,7 +2277,7 @@ static void capture_period(AudioLive *l, const ArAnswer *a, uint32_t now)
      * level) — the mono mix, the interleaved endfire pair DEC0 (DMIC0) + DEC1 (DMIC2) (mic-dual1) that "Mic (noise reduced)"
      * runs its two-mic suppressor on, or the quad (mic-quad1), with the Mic's level and mute for the reader to apply; only
      * while a tap client is open. The layout is published before the frames; a reader re-anchors on it. */
-    if (tap_clients(l->sh)) {
+    if (load(&l->sh->capturing) && tap_clients(l->sh)) {
         const uint32_t gain = (uint32_t)__atomic_load_n(&l->sh->input_q15, __ATOMIC_ACQUIRE);
         const int bad = load(&l->sh->input_muted) || load(&l->sh->input_fault);
         if (quad) audio_tap_write4(l->sh->tap, l->quad, frames, gain, bad, now);
@@ -2354,7 +2373,7 @@ static void mic_late_credit(AudioLive *l, uint32_t now_ms)
 static void mic_fault(AudioLive *l, int reason, uint32_t now)
 {
     store(&l->sh->input_fault, 1);
-    store(&l->sh->capturing, 0);
+    capture_down(l);
     mic_window_end(l, "fault", now);
     audio_live_mic_report(l, "fault", now);
     l->mic_reason = reason;
@@ -2380,7 +2399,16 @@ static void capture_tick(AudioLive *l, uint32_t now)
         l->mic_idle = 1;
         l->mic_idle_at = now;
     } else if (now - l->mic_idle_at >= l->cfg.idle_ms) l->mic_ending = 1;
-    if (l->sleeping) l->mic_ending = 1;
+    const uint32_t gen = __atomic_load_n(&l->sh->mic_ns_gen, __ATOMIC_ACQUIRE);
+    if (!l->sleeping && gen != l->ns_gen) {
+        const int mode = load(&l->sh->mic_ns);
+        const int hardware = mode == MicNsFluence && l->ns_ready && l->sh->in.channels == 2u;
+        l->ns_gen = gen;
+        l->ns_failed = 0;
+        l->ns_restart = hardware != l->ns_running;
+        if (!l->ns_restart) capture_backend(l, 0, mode);
+    }
+    if (l->sleeping || l->ns_restart) l->mic_ending = 1;
     if (l->cap_unsent) {
         if (l->ops.send(l->ops.ctx, l->cpkt, l->cap_len)) {l->queue_full++; return;}
         l->cap_unsent = 0;
@@ -2393,7 +2421,8 @@ static void capture_tick(AudioLive *l, uint32_t now)
         l->sends++;
     }
     if (l->mic_ending && !l->cap_unsent && !l->cap.in_flight) {
-        store(&l->sh->capturing, 0);
+        capture_down(l);
+        if (l->ns_restart) mic_window_end(l, "ns-switch", now);
         audio_live_mic_report(l, "stop", now);
         LOG(l, "live: mic: the Mic device stopped: down after %u ms (%u periods, %u dropped, %u repeated, %u times the ring was full): "
             "the plan undone", now - l->mic_at, l->mic_periods, l->mic_drops, l->mic_repeats, l->mic_full);
@@ -2439,7 +2468,7 @@ static void mic_tick(AudioLive *l, uint32_t now)
              * unclean unwind (undo errors, an uncertain mapping: a graph or the slice may still be open at the DSP) must not be
              * retried on top of: the ownership state stands untouched and the mic path is OFF, exactly as a failed passthrough. */
             const char *at = ar_seq_step_name(&l->mplan.seq, l->mplan.seq.failed_step);
-            l->ns_running = l->ns_active = 0;
+            l->ns_running = 0;
             l->ns_failed = 1;
             l->ns_fallbacks++;
             l->mplan.active = 0;
@@ -2455,7 +2484,10 @@ static void mic_tick(AudioLive *l, uint32_t now)
             }
             LOG(l, NS ": the device-pp plan failed at %s (status %#x): the Mic retries on the direct passthrough plan; no device-pp "
                 "again until a new machdep.piano_audio_mic_ns request (fallbacks %u)", at, l->mplan.seq.error_status, l->ns_fallbacks);
-            mic_begin(l);
+            if (!l->sleeping && !l->aborting && mic_wanted(l->sh)) {
+                l->ns_restart = 1;
+                mic_begin(l);
+            } else l->mic_state = LiveStopping;   /* finish releasing the control gate on the next tick */
             return;
         }
         LOG(l, "live: mic: the capture plan failed at %s (status %#x): the mic path is OFF for this boot",
@@ -2470,9 +2502,18 @@ static void mic_tick(AudioLive *l, uint32_t now)
         l->mplan.active = 0;
         const int reason = l->mic_reason;
         if (!down) l->mic_state = LiveOff;
-        else if (reason == AudioGuardLate && ++l->mic_late_stops >= AUDIO_LIVE_LATE_STOPS) l->mic_state = LiveOff;
+        else if (l->ns_running && (reason == AudioGuardDsp || reason == AudioGuardLate)) {
+            /* A graph can accept START and still refuse or stall its READs.
+             * Retry once on the direct path only after STOP/CLOSE/UNMAP. */
+            l->ns_failed = l->ns_restart = 1;
+            l->ns_fallbacks++;
+            l->mic_state = LiveDown;
+            LOG(l, NS ": capture failed, reverting to direct capture (fallbacks %u)", l->ns_fallbacks);
+        } else if (reason == AudioGuardLate && ++l->mic_late_stops >= AUDIO_LIVE_LATE_STOPS) l->mic_state = LiveOff;
         else if (reason && reason != AudioGuardLate && reason != AudioGuardQuiet) l->mic_state = LiveOff;
         else l->mic_state = LiveDown;
+        l->ns_running = 0;
+        if (!mic_wanted(l->sh) || l->sleeping) l->ns_restart = 0;
         LOG(l, "live: mic: %s", l->mic_state == LiveOff ? "the mic path is OFF for this boot" : "down");
         LOG(l, "mic release: run %u down %d va %d retired-handle %#x undo-errors %u route %d gen %u", l->mic_starts, down, l->va_on,
             l->mplan.seq.handle, l->mplan.seq.undo_errors, l->mic_route, l->mic_route_generation);
@@ -2488,7 +2529,7 @@ static void finish(AudioLive *l, uint32_t now)
     mic_window_end(l, "finish", now);
     __atomic_fetch_and(&l->sh->mic_control, ~(uint64_t)(MicGraphReleased | MicWindowArmed), __ATOMIC_ACQ_REL);
     store(&l->sh->accepting, 0);
-    store(&l->sh->capturing, 0);
+    capture_down(l);
     live_amps_hold(l);
     if (l->va_on && l->ops.va_mic) {(void)l->ops.va_mic(l->ops.ctx, 0); l->va_on = 0;}
     if (!l->sleep_failed) {
@@ -2523,7 +2564,7 @@ static void go_off(AudioLive *l, uint32_t now)
     LOG(l, "live: dsp: guard OFF: %s: no DSP command goes out any more in this boot; the amplifiers muted, powered down and held in reset",
         adg_reason(l->guard ? l->guard->reason : AdgReasonOwner));
     store(&l->sh->accepting, 0);
-    store(&l->sh->capturing, 0);
+    capture_down(l);
     live_amps_hold(l);
     l->va_on = 0;   /* the VA macro and the LPI pins are clocked by the DSP's votes: not touched once it may be gone */
     plan_drop(&l->splan);
@@ -2800,7 +2841,7 @@ void audio_live_abort(AudioLive *l, int hard, uint32_t now_ms)
     probe_close(l, "cancelled: the audio worker stopped");
     LOG(l, "live: stopped by the owner%s", hard ? " (without DSP commands)" : "");
     store(&l->sh->accepting, 0);
-    store(&l->sh->capturing, 0);
+    capture_down(l);
     if (!amps_stepped(l)) (void)audio_amps_off(l->amps);
     else if (hard || l->off) live_amps_hold(l);
     else (void)live_amps_off(l);
@@ -2838,7 +2879,7 @@ void audio_live_sleep(AudioLive *l, uint32_t generation)
     mic_window_end(l, "sleep", l->now);
     __atomic_fetch_and(&l->sh->mic_control, ~(uint64_t)MicWindowArmed, __ATOMIC_ACQ_REL);
     l->sleeping=1; l->sleep_quiet=0; l->sleep_generation=generation;
-    store(&l->sh->accepting,0); store(&l->sh->capturing,0);
+    store(&l->sh->accepting,0); capture_down(l);
     mon_stop(l);   /* a monitor command in flight completes; nothing more is sent */
     /* Keep receiving outstanding commands, especially MEM_MAP. The stepped
      * speaker plan can then unwind directly, including a partial amp start. */
@@ -2895,7 +2936,7 @@ void audio_live_sleep_fail(AudioLive *l)
     __atomic_fetch_and(&l->sh->mic_control, ~(uint64_t)MicGraphReleased, __ATOMIC_ACQ_REL);
     mic_window_end(l, "sleep-failed", l->now);
     l->sleeping=1; l->sleep_failed=1;
-    store(&l->sh->accepting,0); store(&l->sh->capturing,0);
+    store(&l->sh->accepting,0); capture_down(l);
     if (!l->sleep_safe) {
         l->sleep_safe=1;
         if (amps_stepped(l)) live_amps_hold(l);

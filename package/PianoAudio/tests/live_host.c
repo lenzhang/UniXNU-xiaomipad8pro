@@ -81,7 +81,7 @@ struct World {
     int str_open, mip_open, mip_started, mip_rotation;
     unsigned mip_cfgs, preg_sets;
     // mic-ns1 (AudioMicNs.h): the Endfire device-pp subgraph's state between the mic device and the capture stream
-    int ns_open, ns_started;
+    int ns_open, ns_started, ns_published, refuse_read;
     unsigned ns_opens, ns_mfc, ns_oob;
     int32_t mip_preg, preg_last;
     uint32_t vbat_uv;
@@ -494,12 +494,13 @@ static void dsp_read(const GprPacket *p)
                    .token = p->token, .opcode = AR_OP_READ_DONE};
     const uint32_t short_bytes[] = {1920, 1916, 960, 0, 4, 576};
     const uint32_t bytes = g_mic_clock && w.reads == 1 ? 576 : w.capture_short ? short_bytes[w.reads % 6] : period_bytes;
-    const uint32_t words[14] = {0, le32(d), le32(d + 4), H_MIC, bytes,
+    const uint32_t words[14] = {(uint32_t)w.refuse_read, le32(d), le32(d + 4), H_MIC, bytes,
                                 261034941u + 10000u * w.reads, 1, 0x80000000u, 1, 0, 0, 0, 0, 0};
     uint64_t at = w.cap_until_us > w.now_us ? w.cap_until_us : w.now_us;
     at += g_mic_clock && w.reads == 1 ? 30000 : dsp_period_us();
     w.cap_until_us = at;
     struct Answer *a = queue(at, &r, words, 14);
+    w.refuse_read = 0;
     a->read_slot = (int)slot;
 }
 
@@ -640,7 +641,7 @@ static int dsp_send(void *ctx, const uint8_t *b, uint32_t n)
         // open and both prepares, started between the mic device and the capture, stopped and closed between them in reverse
         if (!strcmp(line, "OPEN 0xb000003c")) {
             if (w.ns_open || w.mic_prepared || w.cap_prepared) violate("the device-pp opened twice or after the prepares");
-            CHECK(g_ns_open_bytes && g_ns_open_bytes <= AUDIO_DMA_MIC_NS_PARAM_BYTES);
+            CHECK(w.ns_published && g_ns_open_bytes && g_ns_open_bytes <= AUDIO_DMA_MIC_NS_PARAM_BYTES);
             CHECK(!memcmp(g_dma + AUDIO_DMA_MIC_NS_PARAM, g_ns_open_want, g_ns_open_bytes));   // staged byte for byte, in its own area
             w.ns_open = 1;
             w.ns_opens++;
@@ -775,7 +776,12 @@ static void lpass_read(void *ctx) {(void)ctx;}
 static uint32_t battery_uv(void *ctx) {(void)ctx; return g_battery_uv;}
 static int tdm_pins(void *ctx, int on) {(void)ctx; w.pins_on = on; return 0;}
 static int smmu(void *ctx) {(void)ctx; return 0;}
-static void publish(void *ctx) {(void)ctx;}
+static void publish(void *ctx)
+{
+    (void)ctx;
+    if (g_ns_on && g_ns_open_bytes && !memcmp(g_dma + AUDIO_DMA_MIC_NS_PARAM, g_ns_open_want, g_ns_open_bytes))
+        w.ns_published = 1;
+}
 static int g_va_fail_off;
 static int va_mic(void *ctx, int on)
 {
@@ -2718,7 +2724,7 @@ static void ns_duplex(uint32_t t)
         g_spk_snap_taken = 1;
     }
     if (t == 2000 && !w.in_running) device(0, 1);
-    if (t == 7000 && live.mic_state == LiveRunning && live.ns_active) ns_content_checks();
+    if (t == 7000) {CHECK(live.mic_state == LiveRunning && sh.mic_ns_active); ns_content_checks();}
     if (t == 8000 && w.in_running) device(0, 0);
 }
 static void testMicNsDuplex(void)
@@ -2731,13 +2737,14 @@ static void testMicNsDuplex(void)
     spk_reset();
     g_spk_snap_taken = 0;
     CHECK(!w.violations && live.mic_starts == 1 && live.spk_starts == 1 && live.ns_starts == 1);
-    CHECK(live.ns_active && !live.ns_failed && w.ns_opens == 1 && !w.ns_started && w.ns_mfc == 1 && w.ns_oob == 1);
+    CHECK(!sh.mic_ns_active && !live.ns_failed && w.ns_opens == 1 && !w.ns_started && w.ns_mfc == 1 && w.ns_oob == 1);
     CHECK(w.mic_ok > 48000u * 5 && w.sound_periods > 300 && w.va_calls == 2);
     CHECK(count_cmd("OPEN 0xb000003c", live_from()) == 1 && count_cmd("START 0xb000003c", live_from()) == 1);
     CHECK(logged("this start opens the Endfire device-pp") && logged("capture through the Endfire device-pp"));
 }
 static void ns_fallback(uint32_t t)
 {
+    CHECK(!sh.mic_ns_active);   // no speculative activation even between the two START replies
     if (t == 100 && !w.in_running) device(0, 1);
     if (g_ns_unclean_unwind && !w.drop && live.mplan.seq.state == ArSeqUnwinding) {
         w.fail_match = "UNMAP 0x77";   // the undone plan's unmap is lost: undo errors and an uncertain mapping
@@ -2770,6 +2777,92 @@ static void testMicNsFallback(void)
     CHECK(count_cmd("START 0x4003", live_from()) == 0 && count_cmd("START 0x4008", live_from()) == 1 && !w.mic_ok);
     CHECK(sh.input_fault);
     CHECK(logged("no passthrough retry on top of the uncertain ownership"));
+}
+
+// A tap alone holds capture open across mode changes, a DSP read error and sleep.
+static unsigned ns_stage;
+static void ns_switch(uint32_t t)
+{
+    if (!sh.tap) {
+        sh.tap = (PianoTapHeader *)(void *)g_tap_mem;
+        audio_tap_init(sh.tap);
+        CHECK(!sh.mic_ns_active && audio_live_tap_client(&sh, 1) == 1);
+        CHECK(audio_live_mic_ns_select(&sh, -1) == -1);
+    }
+    const uint32_t tap = audio_tap_run(sh.tap);
+    CHECK(sh.mic_ns_active == (live.mic_state == LiveRunning && sh.capturing && w.ns_started));
+    CHECK(!!(tap & PIANO_TAP_FLUENCE) == sh.mic_ns_active);
+    if (ns_stage == 5 && live.parked) {
+        CHECK(!sh.mic_ns_active && !w.map_mic && !w.ns_open);
+        CHECK(audio_live_rearm(&live) == 0);
+        ++ns_stage;
+        w.wake = 1;
+    }
+    if (live.sleeping || live.mic_state != LiveRunning || live.cap.returned < 15 || live.ns_restart || live.ns_gen != sh.mic_ns_gen) return;
+    switch (ns_stage) {
+    case 0:
+        CHECK(sh.mic_ns_active && live.mic_starts == 1);
+        CHECK(!audio_live_mic_ns_select(&sh, MicNsCpu));
+        CHECK(!audio_live_mic_ns_select(&sh, MicNsFluence));
+        CHECK(!audio_live_mic_ns_select(&sh, MicNsCpu));
+        CHECK(sh.mic_ns_active);   // the old READs still carry Fluence
+        break;
+    case 1:
+        CHECK(!sh.mic_ns_active && live.mic_starts == 2);
+        CHECK(!audio_live_mic_ns_select(&sh, MicNsRaw));
+        break;
+    case 2:
+        CHECK(tap & PIANO_TAP_RAW);
+        CHECK(live.mic_starts == 2 && !audio_live_mic_ns_select(&sh, MicNsFluence));
+        break;
+    case 3:
+        CHECK(sh.mic_ns_active && !(tap & PIANO_TAP_RAW));
+        w.refuse_read = 1;
+        break;
+    case 4:
+        if (sh.mic_ns_active) return;
+        CHECK(live.ns_failed && live.ns_fallbacks == 1 && !sh.input_fault && !w.ns_open);
+        CHECK(!audio_live_mic_ns_select(&sh, MicNsFluence));   // retry without closing the tap
+        break;
+    case 5:
+        CHECK(sh.mic_ns_active);
+        audio_live_sleep(&live, 1);
+        CHECK(!sh.mic_ns_active && !(audio_tap_run(sh.tap) & PIANO_TAP_FLUENCE));
+        return;
+    case 6:
+        CHECK(sh.mic_ns_active && !live.ns_failed && live.mic_starts == 6);
+        CHECK(audio_live_tap_client(&sh, -1) == 0);
+        break;
+    default: return;
+    }
+    ++ns_stage;
+    (void)t;
+}
+static void ns_missing(uint32_t t)
+{
+    if (!w.in_running && t >= 100) {
+        CHECK(!audio_live_mic_ns_select(&sh, MicNsFluence));
+        device(0, 1);
+    }
+    CHECK(!sh.mic_ns_active);
+}
+static void testMicNsSwitch(void)
+{
+    ns_files(); g_ns_on = 1;
+    const struct Scenario sc = {10, 0, 0, 600, 5500, AudioPortsUbuntu, 1, ns_switch};
+    run(&sc);
+    CHECK(ns_stage == 7 && !w.violations && !sh.mic_ns_active && !w.ns_open);
+    CHECK(live.ns_starts == 4 && live.ns_fallbacks == 1 && !live.sleep_failed);
+    CHECK(logged("capture failed, reverting to direct capture"));
+    ns_reset();
+    const struct Scenario missing = {10, 0, 0, 600, 1800, AudioPortsUbuntu, 1, ns_missing};
+    run(&missing);
+    CHECK(!live.ns_ready && !live.ns_starts && !w.violations && w.mic_ok > 48000u);
+    ns_files(); g_ns_on = 1;
+    g_ns_file[0] = 0;    // damaged PMNS
+    run(&missing);
+    CHECK(!live.ns_ready && !live.ns_starts && !w.violations && w.mic_ok > 48000u);
+    ns_reset();
 }
 
 static const char *kProtUp[] = {"PRM REQ 0x202 6144000", "MAP 0x19da00000", "OPEN 0xb0000002", "CFG 0x4023", "CFG 0x4023",
@@ -4032,6 +4125,7 @@ int main(void)
     testMic();
     testMicNsDuplex();
     testMicNsFallback();
+    testMicNsSwitch();
     testMicRoutes();
     testMicTap();
     testMicQuad();

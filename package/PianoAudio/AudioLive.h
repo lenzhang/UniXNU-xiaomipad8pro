@@ -95,8 +95,8 @@ typedef struct {
     int mic_quad;                        /* mic-quad1: 1 the next Mic start re-inits the ring to four channels (TX DEC0..3 <-
                                           * DMIC0/2/4/6, 3840-byte periods, HAL input 4ch) and the plan captures on the TX macro's
                                           * RXTX TX0; 0 (default) exactly today's VA path (atomic) */
-    int mic_ns;                          /* mic-ns1: 1 the capture plan opens the Endfire device-pp (AudioMicNs.h; atomic);
-                                          * 0 (the default) the direct passthrough exactly as without this module */
+    int mic_ns;                          /* requested mode (atomic), see audio_live_mic_ns_select */
+    int mic_ns_active;                   /* live Endfire capture only, published by the owner (atomic) */
     uint32_t mic_ns_gen;                 /* every request: a new one clears a device-pp fallback of this boot */
     uint64_t mic_control;                /* requested/applied route, generation and input/release gate */
     int want_out, want_in;               /* the devices run (the transport's running()) */
@@ -187,11 +187,10 @@ int audio_live_mic_dual_select(AudioLiveShared *sh, int on);
  * precedence over mic-dual1's layout while on; mic-ns1's Endfire device-pp (a 2-channel model) is refused for quad starts
  * (the passthrough runs). -1 for another value. */
 int audio_live_mic_quad_select(AudioLiveShared *sh, int on);
-/* mic-ns1 (AudioMicNs.h): 1 the capture plan opens the stock Endfire device-pp 0xb000003c between the mic device and the
- * capture stream (from the next Mic start; needs a valid mic-ns.bin: the caller refuses with ENOENT while it is not ready),
- * 0 the direct passthrough exactly as without this module. A device-pp failure of the boot falls back to the passthrough and
- * stays there until a new request. -1 for another value. */
-int audio_live_mic_ns_select(AudioLiveShared *sh, int on);
+/* The owner drains and reopens only for a graph change. A fresh request retries a failed device-pp.
+ * CPU and raw use the same direct graph. Raw also bypasses processing on the virtual device. */
+enum {MicNsCpu = 0, MicNsFluence = 1, MicNsRaw = 2};
+int audio_live_mic_ns_select(AudioLiveShared *sh, int mode);
 /* spk-probe1, only with the configuration's spk_probe (piano-audio-spk-probe=1): the speaker
  * protection pair brought up WITHOUT sound for `request` seconds (1..AUDIO_SPK_PROBE_MAX_S): no PCM is needed, the master mute does
  * not stop it, the amplifiers stay powered down (or, with + AUDIO_SPK_PROBE_AMPS, are powered up and held MUTED); the monitor runs
@@ -389,7 +388,7 @@ typedef struct {
     ArMicPlan micplan;
     /* ---- mic-ns1 (AudioMicNs.h): the Endfire device-pp inside the capture plan */
     int ns_ready;                        /* its private file is valid */
-    int ns_active;                       /* this Mic run's plan opens the device-pp */
+    int ns_restart;                      /* drain for a live graph change, keeping the current HAL layout */
     int ns_failed;                       /* a device-pp fallback happened: passthrough until a new request (mic_ns_gen) */
     int ns_running;                      /* the plan in flight is the device-pp one (the Mic starts' bookkeeping) */
     uint32_t ns_gen, ns_starts, ns_fallbacks;

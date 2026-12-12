@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (c) 2026 Leo Zhang. */
-/* PianoAudio's microphone tap (docs/drivers/audio.md, "Mic (noise reduced)"): the raw Mic frames for the "Mic (noise reduced)"
+/* PianoAudio's microphone tap (docs/drivers/audio.md, "Mic (noise reduced)"): the capture frames for the "Mic (noise reduced)"
  * AudioServerPlugIn (userland/piano-micns), which runs the dual-mic noise suppressor on them in the HAL's driver service. The live
  * thread writes each capture period (AudioLive.c capture_period: after the first 100 ms of zeros, before the Mic ring's drift slip
  * and before the Mic's digital level) into a ring in one shared allocation; the plug-in maps it read-only (PianoMicTapUserClient,
@@ -50,7 +50,7 @@ extern "C" {
 typedef struct {
     uint32_t magic, version, frames, rate;     /* +0 */
     uint64_t written;                          /* +16 frames written since the tap was made; ring index = written & PIANO_TAP_MASK */
-    uint32_t run;                              /* +24 capture runs since the tap was made */
+    uint32_t run;                              /* +24 generation and processing flags, published together */
     uint32_t gain_q15;                         /* +28 the Mic's digital level (Q15, 32767 unity) at the last period */
     uint32_t muted;                            /* +32 the Mic is muted or faulted: deliver silence */
     uint32_t write_ms;                         /* +36 the live thread's clock at the last period */
@@ -84,6 +84,19 @@ static inline void audio_tap_init(PianoTapHeader *h)
     h->frames = PIANO_TAP_FRAMES;
     h->rate = PIANO_TAP_RATE;
     h->gain_q15 = 32767u;
+}
+
+/* The v3 run word is an opaque discontinuity token for existing readers. Publish
+ * the backend in the same atomic word so a new run cannot inherit the old mode.
+ * Legacy writers publish a plain counter (CPU). Only the live thread writes it. */
+#define PIANO_TAP_GENERATION 0x3fffffffu
+#define PIANO_TAP_FLUENCE    0x80000000u
+#define PIANO_TAP_RAW        0x40000000u
+static inline uint32_t audio_tap_run(const PianoTapHeader *h) {return __atomic_load_n(&h->run, __ATOMIC_ACQUIRE);}
+static inline void audio_tap_set_run(PianoTapHeader *h, int start, uint32_t flags)
+{
+    const uint32_t generation = (audio_tap_run(h) + (start ? 1u : 0u)) & PIANO_TAP_GENERATION;
+    __atomic_store_n(&h->run, generation | flags, __ATOMIC_RELEASE);
 }
 
 /* The layout flip (the single writer, mic-dual1 flipped live): a generation around `channels`, bumped once before and once after

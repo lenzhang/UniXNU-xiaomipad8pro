@@ -604,34 +604,39 @@ void registerMicQuad()
     gMicQuadOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gMicQuadOid);
 }
-// mic-ns1 (AudioMicNs.h; piano-audio-mic-ns, default 0 = the capture plan as without it): machdep.piano_audio_mic_ns 1 asks for
-// the stock Endfire device-pp 0xb000003c inside the capture plan from the NEXT Mic start (0 = the direct passthrough; a new
-// request also clears a device-pp fallback of this boot). 1 while its private file is missing or mismatched: ENOENT (the log
-// says which). A device-pp error at a start never leaves the Mic dead: that start falls back to the passthrough plan.
-struct sysctl_oid gMicNsOid;
+// Requested mode and applied hardware status are different during startup, drain and fallback.
+struct sysctl_oid gMicNsOid, gMicNsActiveOid;
 int micNsControl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
     if (!gLive || !gShared) return ENXIO;
+    if (oidp == &gMicNsActiveOid) {
+        int active = __atomic_load_n(&gShared->mic_ns_active, __ATOMIC_ACQUIRE);
+        return sysctl_handle_int(oidp, &active, 0, req);
+    }
     int value = __atomic_load_n(&gShared->mic_ns, __ATOMIC_ACQUIRE);
     const int err = sysctl_handle_int(oidp, &value, 0, req);
     if (err || !req->newptr) return err;
-    if (value && !gLive->ns_ready) return ENOENT;   // the private file is missing or mismatched (the log says which)
     if (audio_live_mic_ns_select(gShared, value)) return EINVAL;
-    piano_audio_log("mic-ns1: request %d (%s from the next Mic start)", value,
-                    value ? "the Endfire device-pp" : "the direct passthrough");
+    piano_audio_log("mic-ns1: request %d (%s)", value, value == MicNsRaw ? "raw" :
+                    value == MicNsFluence && gLive->ns_ready ? "Endfire with CPU fallback" : "direct capture, CPU on tap");
     liveWake();
     return 0;
 }
 void registerMicNs()
 {
-    bzero(&gMicNsOid, sizeof gMicNsOid);
-    gMicNsOid.oid_parent = &sysctl__machdep_children; gMicNsOid.oid_number = OID_AUTO;
-    gMicNsOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-    gMicNsOid.oid_name = "piano_audio_mic_ns"; gMicNsOid.oid_handler = micNsControl;
-    gMicNsOid.oid_fmt = "I";
-    gMicNsOid.oid_descr = "mic-ns1: 1 = the ADSP Endfire device-pp in the capture plan from the next Mic start, 0 = passthrough";
-    gMicNsOid.oid_version = SYSCTL_OID_VERSION;
-    sysctl_register_oid(&gMicNsOid);
+    for (int active = 0; active <= 1; ++active) {
+        sysctl_oid &oid = active ? gMicNsActiveOid : gMicNsOid;
+        bzero(&oid, sizeof oid);
+        oid.oid_parent = &sysctl__machdep_children; oid.oid_number = OID_AUTO;
+        oid.oid_kind = int(CTLTYPE_INT | (active ? CTLFLAG_RD : CTLFLAG_RW) | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        oid.oid_name = active ? "piano_audio_mic_ns_active" : "piano_audio_mic_ns";
+        oid.oid_handler = micNsControl;
+        oid.oid_fmt = "I";
+        oid.oid_descr = active ? "1 while live capture runs through ADSP Fluence" :
+                                "0 direct + RNNoise on tap, 1 prefer ADSP Fluence, 2 raw on both devices";
+        oid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&oid);
+    }
 }
 void registerGain()
 {
