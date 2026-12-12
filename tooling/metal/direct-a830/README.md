@@ -61,12 +61,33 @@ Mesa's array shrinking and unsigned upper-bound analysis. This lets ir3
 keep small private tiles in addressable registers. A shared offset with
 an unknown or excessive upper bound keeps its original check.
 
+In a lockstep loop, individual lanes can stop before the group exits.
+`tile_predicates.h` proves a counter range only on the active branch.
+The continuation predicate must test the value committed on that
+backedge. Inactive lanes and the workgroup vote retain their original
+semantics.
+
+`private_slots.h` handles flat private arrays that contain byte offsets
+into the same array. It forwards a dominating constant only after checking
+every possible indirect store against the offset slots used in the proof.
+For arrays with a bounded indexed prefix, it can instead split off words
+accessed only at constant indices so Mesa can promote them to SSA.
+
 Direct removes shared barriers inside an initial cooperative fill only
 when every lane and iteration owns distinct in-range words, there are no
 shared reads and all lanes still meet at the following workgroup barrier.
 On Gen8, the shared-only fence is `fence.r.w`. The `.g` in `bar.g` identifies
 the workgroup rendezvous. A separate transformation groups eight iterations
 of small two-read loops, preserving the original accumulation chain.
+
+`tile_exchanges.h` checks each invocation of a fixed one-dimensional group
+with linear dispatch. In a straight-line series of shared exchanges, it
+maps each word to its unique writer. A scan or integer butterfly confined
+to each group of 32 lanes can use constant shuffles. The first and last
+workgroup barriers and the final shared write stay in place. For guarded
+stores the pass checks disjointness across all possible writers, even
+those whose predicates might be false. Mixed fences and atomic votes
+remain intact.
 
 For eligible read-only scalar inputs, the full byte-range check selects a
 safe address before the load and zeroes an invalid result. ISAM uses the
@@ -81,6 +102,10 @@ workgroup barrier after the fill, both global reads before the first result
 wait and two shared reads per multiply-add. The c179 `mps-matrix` and
 `mps-convolution` cases check retirement without scratch. The separate
 `scratch` case still requires private memory and verifies reuse.
+The c179 cases `mps-edge` and `mps-depthwise` check irregular matrix
+dimensions and padded depthwise convolutions. Each runs system Metal
+in its own process against an exact CPU reference, then checks Direct
+dispatch, retirement and private allocation through the mock.
 
 ## Sampling XR10 client surfaces
 
