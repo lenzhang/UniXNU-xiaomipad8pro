@@ -98,6 +98,8 @@ static DirectFormat directFormat(MTLPixelFormat format)
     case MTLPixelFormatBGRA8Unorm: return {T::bgra8_unorm, 4, C::bgra8_unorm};
     case MTLPixelFormatBGRA8Unorm_sRGB: return {T::bgra8_srgb, 4};
     case MTLPixelFormatBGR10A2Unorm: return {T::bgr10a2_unorm, 4};
+    case MTLPixelFormatBGR10_XR: return {T::bgr10_xr, 4};
+    case MTLPixelFormatBGRA10_XR: return {T::bgra10_xr, 8};
     case MTLPixelFormatRG32Float: return {T::rg32_float, 8};
     case MTLPixelFormatRGBA16Float: return {T::rgba16_float, 8, C::rgba16_float};
     case MTLPixelFormatRGBA32Float: return {T::rgba32_float, 16, C::rgba32_float};

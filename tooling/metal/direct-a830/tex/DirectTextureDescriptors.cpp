@@ -28,11 +28,13 @@ struct FormatInfo {
 };
 
 // fd6_format_table.c texture encodings, in Format order.
-constexpr std::array<FormatInfo, 18> formats{{
+constexpr std::array<FormatInfo, 20> formats{{
     {1, 0x03}, {2, 0x0f}, {4, 0x30}, {4, 0x30, true},
     {4, 0x30, false, true}, {4, 0x30, true, true},
     {2, 0x17}, {4, 0x45}, {8, 0x62}, {4, 0x4a}, {8, 0x67}, {16, 0x82},
     {4, 0x4b}, {4, 0x4c}, {4, 0x4a}, {4, 0x36, false, true}, {2, 0x18}, {4, 0x33},
+    // XR10 uses linear UNORM fetches. Graphics shaders decode the filtered values.
+    {4, 0x36, false, true}, {8, 0x60, false, true},
 }};
 
 const FormatInfo& format_info(Format format)
@@ -182,11 +184,14 @@ TextureLayout TextureLayout::create(const TextureSpec& spec)
     const uint32_t tile_height = rg8 || cpp == 1 ? 32 : 16;
     layout.row_alignment_ = tiled ? pitch_per_tile : 64 * cpp;
 
+    // Only sampled XR10 imports can omit the 16x4 GMEM store padding.
+    const bool sampled_xr = spec.linear_import &&
+        (spec.format == Format::bgr10_xr || spec.format == Format::bgra10_xr);
     uint64_t import_offset = 0;
     uint32_t pitch0 = uint32_t(align_up(spec.width * cpp, layout.row_alignment_));
     if (spec.linear_import) {
         const auto& imported = *spec.linear_import;
-        layout.row_alignment_ = std::max(64u, 16 * cpp);
+        layout.row_alignment_ = sampled_xr ? 64 : std::max(64u, 16 * cpp);
         if (tiled || spec.mode != LayoutMode::linear || spec.type != TextureType::d2 || spec.mip_levels != 1 ||
             imported.row_pitch < spec.width * cpp || imported.row_pitch % layout.row_alignment_ ||
             imported.row_pitch >= (1u << 21) || imported.offset % layout.base_alignment_ ||
@@ -216,7 +221,8 @@ TextureLayout TextureLayout::create(const TextureSpec& spec)
         mip.mode = tiled_level ? LayoutMode::tiled : LayoutMode::linear;
 
         // GMEM stores can overfetch the last level in 16x4 tiles.
-        const uint32_t height_alignment = tiled_level ? tile_height : level + 1 == spec.mip_levels ? 4 : 1;
+        const uint32_t height_alignment = tiled_level ? tile_height :
+            (!sampled_xr && level + 1 == spec.mip_levels ? 4 : 1);
         const uint64_t rows_bytes = align_up(mip.height, height_alignment) * mip.row_pitch;
         mip.offset = import_offset + color_bytes;
         if (!volume) {

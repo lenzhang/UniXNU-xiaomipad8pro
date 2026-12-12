@@ -140,6 +140,8 @@ tex::Format texture_format(uint32_t format)
     case 115: return F::rgba16_float;
     case 125: return F::rgba32_float;
     case 252: return F::depth32_float;
+    case 552: return F::bgra10_xr;
+    case 554: return F::bgr10_xr;
     default: throw std::invalid_argument("unsupported Metal texture format");
     }
 }

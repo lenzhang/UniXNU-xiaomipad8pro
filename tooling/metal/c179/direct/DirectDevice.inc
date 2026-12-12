@@ -346,6 +346,8 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
 - (BOOL)isLowPower { return YES; }
 - (BOOL)isHeadless { return NO; }
 - (BOOL)isRemovable { return NO; }
+// XR10 can be sampled from client surfaces. Keep SDR presentation on the existing formats.
+- (BOOL)supportsExtendedXR10Formats { return NO; }
 - (BOOL)supports32BitFloatFiltering { return YES; }
 - (BOOL)supports32BitMSAA { return NO; }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }

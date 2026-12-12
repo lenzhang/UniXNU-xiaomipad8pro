@@ -13,6 +13,7 @@ enum class Format {
     r8_unorm, rg8_unorm, rgba8_unorm, rgba8_srgb, bgra8_unorm, bgra8_srgb,
     r16_float, rg16_float, rgba16_float, r32_float, rg32_float, rgba32_float,
     r32_uint, r32_sint, depth32_float, bgr10a2_unorm, r16_uint, rgba8_uint,
+    bgr10_xr, bgra10_xr,
 };
 
 enum class TextureType { d1, d2, d2_array, d3, cube, cube_array, d1_array };
