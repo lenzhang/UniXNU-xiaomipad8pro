@@ -1655,7 +1655,8 @@ check_coordinates(void)
    nir_def *any = nir_ior(&b, nir_ult(&b, coord, limits), mask);
    nir_def *checked = nir_ball_iequal4(&b, any, nir_replicate(&b, yes, 4));
    CHECK(!storage_coordinate(checked, nir_get_scalar(x, 0)).def);
-   CHECK(nir_scalar_as_uint(storage_coordinate(checked, nir_get_scalar(y, 0))) == 5);
+   nir_scalar bound = storage_coordinate(checked, nir_get_scalar(y, 0));
+   CHECK(bound.def && nir_scalar_is_const(bound) && nir_scalar_as_uint(bound) == 5);
 
    nir_def *high = nir_ige(&b, coord, limits);
    for (unsigned i = 0; i < 3; ++i) {

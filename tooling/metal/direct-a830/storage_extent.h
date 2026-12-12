@@ -149,7 +149,7 @@ storage_coordinate(nir_def *guard, nir_scalar coord)
           !nir_scalar_is_alu(lane) || nir_scalar_alu_op(lane) != nir_op_ior)
          continue;
       nir_scalar upper = nir_scalar_chase_alu_src(lane, 0);
-      nir_scalar other = nir_scalar_chase_alu_src(lane, 1);
+      nir_scalar other = nir_scalar_chase_movs(nir_scalar_chase_alu_src(lane, 1));
       if (!nir_scalar_is_alu(upper) || nir_scalar_alu_op(upper) != (test ? nir_op_ige : nir_op_ult) ||
           !nir_scalar_equal(nir_scalar_chase_movs(nir_scalar_chase_alu_src(upper, 0)), coord))
          continue;
