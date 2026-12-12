@@ -223,8 +223,13 @@ int main()
                 fit(l.arenaBytes(), w2, 2), mbpf);
     ArenaIova iova;
     CHECK(l.splitBanks(false) && iova.placeLayout(l));
-    for (unsigned n = 0; n < l.used; ++n)
-      CHECK((l.buf[n].port == enc::PortRaw) == (l.runOf(l.buf[n].off) == 1) && !l.buf[n].surfaceOnly);
+    for (unsigned n = 0; n < l.used; ++n) {
+      const auto &b = l.buf[n];
+      const bool pixel = b.type == enc::BufRaw || b.type == enc::BufVpss || b.type == enc::BufDpb;
+      CHECK(pixel == (l.runOf(b.off) == 1) && !b.surfaceOnly);
+      CHECK(b.port == (b.type == enc::BufArp ? enc::PortNone :
+                       pixel && b.type != enc::BufDpb ? enc::PortRaw : enc::PortBitstream));
+    }
     CHECK(iova.releaseLayout(l));
   }
   std::puts("\nfull capability model PASS");
