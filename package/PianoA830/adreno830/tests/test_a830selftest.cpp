@@ -72,6 +72,9 @@ struct World {
     A830Fence fence;
     A830Irq irq;
     FakeCp cp;
+    // Model the page-table lock even when a failed coherence probe
+    // produces no fence signal to synchronize the two host threads.
+    std::mutex pageLock;
     std::vector<Page *> pages;
     uint64_t next_iova=0x30000000;
     /* the coherence model */
@@ -113,6 +116,7 @@ struct World {
     /* One stream: decode with the kit, apply. Returns false when the job hangs. */
     bool execute(const std::vector<uint32_t> &words)
     {
+        std::lock_guard<std::mutex> lock(pageLock);
         AdrenoPM4Packet packets[512];
         size_t count=0;
         CHECK(AdrenoPM4Plan(words.data(),words.size(),packets,512,&count)==AdrenoPM4Success);
@@ -193,6 +197,7 @@ A830SelfTestVm vm(World *w)
     v.cookie=w;
     v.allocate=[](void *c,A830SelfTestPage *page) {
         World *w=static_cast<World *>(c);
+        std::lock_guard<std::mutex> lock(w->pageLock);
         Page *p=new Page;
         std::memset(p->cache,0,sizeof p->cache);std::memset(p->dram,0,sizeof p->dram);
         w->pages.push_back(p);++w->allocated;
@@ -201,29 +206,34 @@ A830SelfTestVm vm(World *w)
     };
     v.release=[](void *c,A830SelfTestPage *page) {
         World *w=static_cast<World *>(c);
+        std::lock_guard<std::mutex> lock(w->pageLock);
         Page *p=static_cast<Page *>(page->owner);
         w->pages.erase(std::find(w->pages.begin(),w->pages.end(),p));
         delete p;++w->released;
     };
     v.map=[](void *c,A830SelfTestPage *page,unsigned mode) {
         World *w=static_cast<World *>(c);
+        std::lock_guard<std::mutex> lock(w->pageLock);
         Page *p=static_cast<Page *>(page->owner);
         p->mode=mode;p->iova=w->next_iova;p->mapped=true;w->next_iova+=0x1000;
         page->iova=p->iova;page->handle=p->iova>>12;
         return kIOReturnSuccess;
     };
     v.unmap=[](void *c,A830SelfTestPage *page) {
+        std::lock_guard<std::mutex> lock(static_cast<World *>(c)->pageLock);
         ++static_cast<World *>(c)->unmaps;
         static_cast<Page *>(page->owner)->mapped=false;
         return kIOReturnSuccess;
     };
-    v.maintain=[](void *,A830SelfTestPage *page,unsigned op) {
+    v.maintain=[](void *c,A830SelfTestPage *page,unsigned op) {
+        std::lock_guard<std::mutex> lock(static_cast<World *>(c)->pageLock);
         Page *p=static_cast<Page *>(page->owner);
         if(op==A830SelfTestClean || op==A830SelfTestCleanInvalidate)std::memcpy(p->dram,p->cache,sizeof p->dram);
         if(op==A830SelfTestInvalidate || op==A830SelfTestCleanInvalidate)std::memcpy(p->cache,p->dram,sizeof p->cache);
     };
     v.faults=[](void *c,uint64_t *far) {
         World *w=static_cast<World *>(c);
+        std::lock_guard<std::mutex> lock(w->pageLock);
         const uint32_t fsr=w->pending_fsr;
         *far=w->pending_far;w->pending_fsr=0;
         return fsr;

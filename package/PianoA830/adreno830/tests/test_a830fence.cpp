@@ -25,7 +25,7 @@ unsigned checks;
 using Clock=std::chrono::steady_clock;
 uint64_t ms(Clock::duration d) {return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(d).count());}
 
-struct Sink {unsigned lost=0,retires=0;A830FaultReport report{};};
+struct Sink {std::atomic<unsigned> lost{0},retires{0};A830FaultReport report{};};
 Sink sink;
 
 struct Rig {
@@ -33,6 +33,9 @@ struct Rig {
     uint32_t memptrs[1024]{};
     A830Fence fence;
     A830Irq irq;
+
+    // A pending retire call can sample the simulated CP fence at any time.
+    void publish(uint32_t seq) {__atomic_store_n(&memptrs[1],seq,__ATOMIC_RELEASE);}
 };
 
 Rig *previous;
@@ -43,13 +46,13 @@ Rig *fresh(bool with_irq=true,uint32_t period_ms=0,uint32_t hang_ms=0,uint32_t s
     a830HostRunCalls(true);
     adreno830_status_reset();
     gGic.reset();
-    sink=Sink{};
+    sink.lost=0;sink.retires=0;sink.report={};
     Rig *rig=new Rig;
     rig->gpu.mask=A8XX_INT_MASK;
     gGic.level=[rig](uint32_t) {return rig->gpu.asserted();};
     A830FenceConfig fc{};
     /* cases that do not test the watchdog get one that never fires on its own */
-    rig->memptrs[1]=initial_fence;
+    rig->publish(initial_fence);
     fc.memptrs=rig->memptrs;fc.irq=with_irq?&rig->irq:nullptr;
     fc.watchdog_period_ms=period_ms?period_ms:3600000;fc.hang_ms=hang_ms?hang_ms:3600000;
     fc.slice_ms=slice_ms;fc.watchdog_bv=watchdog_bv;
@@ -60,7 +63,7 @@ Rig *fresh(bool with_irq=true,uint32_t period_ms=0,uint32_t hang_ms=0,uint32_t s
         A830IrqConfig config{};
         config.gpu=rig->gpu.mmio();config.fence=&rig->fence;
         config.hooks.cookie=&sink;
-        config.hooks.reportFault=[](void *c,const A830FaultReport *r) {Sink *s=static_cast<Sink *>(c);++s->lost;s->report=*r;};
+        config.hooks.reportFault=[](void *c,const A830FaultReport *r) {Sink *s=static_cast<Sink *>(c);s->report=*r;++s->lost;};
         config.hooks.retire=[](void *c,uint32_t) {++static_cast<Sink *>(c)->retires;};
         EXPECT(rig->irq.start(config)==kIOReturnSuccess);
         EXPECT(rig->irq.attach(A830_IRQ_GPU)==kIOReturnSuccess);
@@ -71,7 +74,7 @@ Rig *fresh(bool with_irq=true,uint32_t period_ms=0,uint32_t hang_ms=0,uint32_t s
 /* The CP: completes seq and raises the fence interrupt (bit20), which the GIC delivers to A830Irq::primary. */
 void complete(Rig *rig,uint32_t seq)
 {
-    __atomic_store_n(&rig->memptrs[1],seq,__ATOMIC_RELEASE);
+    rig->publish(seq);
     rig->gpu.raise(A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS);
     gGic.deliver(A830_IRQ_GPU);
 }
@@ -89,7 +92,7 @@ void basics()
     EXPECT(unstarted.wait(1,0)==kIOReturnNotReady && unstarted.completed()==0 && !unstarted.inFlight());
     A830FenceConfig none{};
     EXPECT(unstarted.start(none)==kIOReturnBadArgument);
-    rig->memptrs[1]=7;
+    rig->publish(7);
     A830WaitStats s{};
     EXPECT(rig->fence.wait(7,0,&s)==kIOReturnSuccess && s.blocks==0);
     EXPECT(rig->fence.wait(5,0)==kIOReturnSuccess);           /* older seqnos have passed too */
@@ -100,7 +103,7 @@ void basics()
     EXPECT(rig->fence.lastSubmitted()==8 && rig->fence.inFlight() && rig->fence.watchdogStats().armed==1);
     rig->fence.stopWatchdog();
     /* seqno wrap: 0xFFFFFFF0 + 0x20 has passed 0xFFFFFFF8 */
-    rig->memptrs[1]=0x10;
+    rig->publish(0x10);
     EXPECT(rig->fence.passed(0xFFFFFFF8u) && !rig->fence.passed(0x11));
     uint32_t observed=0;
     EXPECT(A830Fence::ringWaiter(&rig->fence,0x10,0,&observed)==kIOReturnSuccess && observed==0x10);
@@ -145,7 +148,7 @@ void racingWakeups()
 void noMmioWhileWaiting()
 {
     Rig *rig=fresh();
-    rig->memptrs[1]=1;
+    rig->publish(1);
     const uint64_t before=rig->gpu.accessCount();
     A830WaitStats s{};
     const Clock::time_point began=Clock::now();
@@ -160,7 +163,7 @@ void lateWithoutInterrupt()
     Rig *rig=fresh();
     std::thread gpu([&] {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        __atomic_store_n(&rig->memptrs[1],3u,__ATOMIC_RELEASE);   /* no interrupt: the slice finds it */
+        rig->publish(3u);   /* no interrupt: the slice finds it */
     });
     A830WaitStats s{};
     EXPECT(rig->fence.waitNs(3,1000000000ull,&s)==kIOReturnSuccess);
@@ -175,7 +178,7 @@ void pollingWithoutInterrupt()
     Rig *rig=fresh(false);
     std::thread gpu([&] {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        __atomic_store_n(&rig->memptrs[1],4u,__ATOMIC_RELEASE);
+        rig->publish(4u);
     });
     A830WaitStats s{};
     EXPECT(rig->fence.waitNs(4,1000000000ull,&s)==kIOReturnSuccess);
@@ -263,7 +266,7 @@ void interruptedReturnsTimeout()
     /* interrupted after the fence passed: success */
     std::thread waiter2([&] {result=rig->fence.waitNs(6,UINT64_MAX,&s);});
     waitUntilBlocked(rig->fence);
-    __atomic_store_n(&rig->memptrs[1],6u,__ATOMIC_RELEASE);
+    rig->publish(6u);
     a830HostAbort(waiter2.get_id());
     waiter2.join();
     EXPECT(result==kIOReturnSuccess);
@@ -293,7 +296,7 @@ void closingAndLost()
     lost.join();
     EXPECT(result==kA830NotResponding && rig->fence.lost());
     EXPECT(rig->fence.waitNs(4,0)==kA830NotResponding);
-    rig->memptrs[1]=4;
+    rig->publish(4);
     EXPECT(rig->fence.waitNs(4,0)==kIOReturnSuccess);   /* a passed fence is still reported done */
     rig->fence.clearLost();
     EXPECT(!rig->fence.lost() && rig->fence.waitNs(5,0)==kIOReturnTimeout);
@@ -302,7 +305,7 @@ void closingAndLost()
 void recoveryCompletesWaiters()
 {
     Rig *rig=fresh();
-    rig->memptrs[0]=0x40;rig->memptrs[1]=10;
+    rig->memptrs[0]=0x40;rig->publish(10);
     rig->fence.submitted(14);
     std::atomic<IOReturn> result[3]={kIOReturnIOError,kIOReturnIOError,kIOReturnIOError};
     std::thread waiters[3];
@@ -321,7 +324,7 @@ void watchdogHang()
 {
     a830HostManualCalls(true);
     Rig *rig=fresh(true,500,2000);
-    rig->memptrs[1]=9;
+    rig->publish(9);
     rig->fence.submitted(11); // 10 is the culprit, 11 is an innocent frame
     volatile uint32_t recovering=0;
     std::atomic<IOReturn> waited{kIOReturnIOError};
@@ -385,7 +388,7 @@ void watchdogProgress()
 {
     a830HostManualCalls(true);
     Rig *rig=fresh(true,500,2000);
-    rig->memptrs[1]=20;
+    rig->publish(20);
     rig->fence.submitted(21);
     /* one long IB: neither fence nor RPTR moves, but IB1_REM_SIZE shrinks -> progress */
     for(uint32_t i=0;i<12;++i) {
@@ -395,11 +398,11 @@ void watchdogProgress()
     /* a moving fence (more work submitted meanwhile) is progress as well */
     rig->fence.submitted(30);
     for(uint32_t i=0;i<6;++i) {
-        rig->memptrs[1]=21+i;
+        rig->publish(21+i);
         EXPECT(a830HostRunCalls(true)==1 && sink.lost==0);
     }
     /* everything completed: the watchdog disarms and stays off until the next submission */
-    rig->memptrs[1]=30;
+    rig->publish(30);
     EXPECT(a830HostRunCalls(true)==1 && a830HostRunCalls(true)==0 && sink.lost==0);
     rig->fence.submitted(31);
     EXPECT(rig->fence.watchdogStats().armed==2 && a830HostRunCalls(true)==1);
@@ -479,10 +482,10 @@ void queueMeter()
     EXPECT(q.submitted==0 && q.completed==0 && q.missed==0 && q.depth==0 && q.avg_us==0 && q.max_us==0 && q.slow==0 && !q.polled);
     /* Three submissions behind each other (depth 1, 2, 3); 1 and 2 complete under one interrupt (5 and 4 ms), 3 after 28 ms. */
     f.queueSubmitted(1,t0);f.queueSubmitted(2,t0+1*ms);f.queueSubmitted(3,t0+2*ms);
-    rig->memptrs[1]=2;
+    rig->publish(2);
     f.queueCompleted(t0+5*ms,false);
     f.queueCompleted(t0+6*ms,false);   /* nothing new: nothing counted twice */
-    rig->memptrs[1]=3;
+    rig->publish(3);
     f.queueCompleted(t0+30*ms,false);
     f.takeQueueAt(&q,t0+31*ms);
     EXPECT(q.submitted==3 && q.completed==3 && q.missed==0 && q.depth==3 && q.slow==1 && !q.polled);
@@ -493,27 +496,27 @@ void queueMeter()
     ++queueCases;
     /* 16 ms is not slow, 16 ms + 1 ns is (and its maximum rounds up to 16001 us); depth counts from the completed fence. */
     f.queueSubmitted(4,t0);f.queueSubmitted(5,t0);
-    rig->memptrs[1]=4;f.queueCompleted(t0+16*ms,false);
-    rig->memptrs[1]=5;f.queueCompleted(t0+16*ms+1,false);
+    rig->publish(4);f.queueCompleted(t0+16*ms,false);
+    rig->publish(5);f.queueCompleted(t0+16*ms+1,false);
     f.takeQueueAt(&q,t0);
     EXPECT(q.completed==2 && q.slow==1 && q.max_us==16001 && q.depth==2 && q.avg_us==16000);
     ++queueCases;
     /* The stamp keeps 40 bits of the clock: a latency across their wrap is exact; a stamp read a hair after the completion
      * (another CPU's clock) is no wait at all. */
     const uint64_t wrap=(uint64_t(1)<<40)-1000;
-    f.queueSubmitted(6,wrap);rig->memptrs[1]=6;f.queueCompleted(wrap+10000,false);
-    f.queueSubmitted(7,t0+5*ms);rig->memptrs[1]=7;f.queueCompleted(t0+4*ms,false);
+    f.queueSubmitted(6,wrap);rig->publish(6);f.queueCompleted(wrap+10000,false);
+    f.queueSubmitted(7,t0+5*ms);rig->publish(7);f.queueCompleted(t0+4*ms,false);
     f.takeQueueAt(&q,t0);
     EXPECT(q.completed==2 && q.max_us==10 && q.avg_us==5 && q.slow==0);
     ++queueCases;
     /* 100 in flight: only the newest 64 still have their stamp; the depth is the deepest a submission saw. */
     for(uint32_t seq=8;seq<108;++seq)f.queueSubmitted(seq,t0);
-    rig->memptrs[1]=107;f.queueCompleted(t0+2*ms,false);
+    rig->publish(107);f.queueCompleted(t0+2*ms,false);
     f.takeQueueAt(&q,t0+3*ms);
     EXPECT(q.submitted==100 && q.depth==100 && q.completed==A830FenceQueueStamps && q.missed==100-A830FenceQueueStamps &&
            q.max_us==2000 && q.avg_us==2000);
     /* A seqno never stamped (its slot holds an older seqno): missed, not measured. */
-    rig->memptrs[1]=108;f.queueCompleted(t0,false);
+    rig->publish(108);f.queueCompleted(t0,false);
     f.takeQueueAt(&q,t0);
     EXPECT(q.completed==0 && q.missed==1 && q.submitted==0);
     EXPECT(adreno830_status.retired==108); // includes hardware completions with overwritten/missing stamps
@@ -521,7 +524,7 @@ void queueMeter()
     /* The recovery's forced fences: skipped (never backwards), not measured; a cleared memptrs fence measures nothing. */
     f.queueSubmitted(109,t0);f.queueSubmitted(110,t0);
     f.queueSkip(110);
-    rig->memptrs[1]=110;f.queueCompleted(t0+ms,false);
+    rig->publish(110);f.queueCompleted(t0+ms,false);
     f.queueSkip(105);
     EXPECT(f.queueSeen()==110);
     f.queueSubmitted(111,t0);
@@ -529,9 +532,9 @@ void queueMeter()
     f.queueCompleted(t0+ms,false);
     f.takeQueueAt(&q,t0+ms);
     EXPECT(q.submitted==3 && q.completed==0 && q.missed==0 && f.queueSeen()==111 && f.completed()==111);
-    rig->memptrs[1]=0;f.queueCompleted(t0,false);
+    rig->publish(0);f.queueCompleted(t0,false);
     EXPECT(f.queueSeen()==111 && adreno830_status.retired==108);
-    rig->memptrs[1]=111;
+    rig->publish(111);
     ++queueCases;
     /* Real time: the ring's stamp hook, then the CP completes and interrupts: the top half measures. */
     A830Fence::ringStamp(&f,112,NativeAdrenoRingSourceKernel);
@@ -541,12 +544,12 @@ void queueMeter()
     EXPECT(q.submitted==1 && q.completed==1 && q.missed==0 && !q.polled && q.max_us<1000000);
     /* A waiter that sees its fence before the interrupt measures it itself (not polled: 332 is live). */
     A830Fence::ringStamp(&f,113,NativeAdrenoRingSourceKernel);
-    rig->memptrs[1]=113;
+    rig->publish(113);
     EXPECT(f.wait(113,0)==kIOReturnSuccess);
     f.takeQueue(&q);
     EXPECT(q.completed==1 && !q.polled && f.queueSeen()==113);
     /* With 332 live the take leaves a completion to its interrupt. */
-    f.queueSubmitted(114,t0);rig->memptrs[1]=114;
+    f.queueSubmitted(114,t0);rig->publish(114);
     f.takeQueueAt(&q,t0+ms);
     EXPECT(q.submitted==1 && q.completed==0);
     f.queueCompleted(t0+2*ms,false);
@@ -558,9 +561,9 @@ void queueMeter()
     A830Fence &p=polled->fence;
     const uint64_t r=a830Now();
     p.queueSubmitted(1,r);p.queueSubmitted(2,r);
-    polled->memptrs[1]=1;
+    polled->publish(1);
     EXPECT(p.wait(1,0)==kIOReturnSuccess && p.queueSeen()==1);
-    polled->memptrs[1]=2;                 /* nobody waits for 2: the take measures it */
+    polled->publish(2);                 /* nobody waits for 2: the take measures it */
     p.takeQueueAt(&q,r+50*ms);
     EXPECT(q.submitted==2 && q.completed==2 && q.polled && q.max_us==50000 && q.slow==1);
     p.takeQueueAt(&q,r+60*ms);
@@ -590,7 +593,7 @@ void queueRacing()
     Adreno830StatusQueue q{};
     for(uint32_t seq=1;seq<=n;++seq) {
         f.queueSubmitted(seq,a830Now());
-        __atomic_store_n(&rig->memptrs[1],seq,__ATOMIC_RELEASE);
+        rig->publish(seq);
         f.queueCompleted(a830Now(),false);
         if(seq%997==0) {f.takeQueue(&q);submitted+=q.submitted;completed+=q.completed;missed+=q.missed;}
     }
@@ -609,16 +612,16 @@ void retirementWrap()
     Rig *rig=fresh(false,0,0,0,0xfffffffdu);
     A830Fence &f=rig->fence;
     EXPECT(f.queueSeen()==0xfffffffdu && adreno830_status.retired==0);
-    rig->memptrs[1]=0xffffffffu;f.queueCompleted(a830Now(),true);
+    rig->publish(0xffffffffu);f.queueCompleted(a830Now(),true);
     EXPECT(adreno830_status.retired==2);
-    rig->memptrs[1]=1;f.queueCompleted(a830Now(),true);
+    rig->publish(1);f.queueCompleted(a830Now(),true);
     f.queueCompleted(a830Now(),false);
     EXPECT(adreno830_status.retired==3);
-    rig->memptrs[1]=0xffffffffu;f.queueCompleted(a830Now(),false);
+    rig->publish(0xffffffffu);f.queueCompleted(a830Now(),false);
     EXPECT(adreno830_status.retired==3);
     f.forceComplete(3);f.queueCompleted(a830Now(),false);
     EXPECT(adreno830_status.retired==3);
-    rig->memptrs[1]=5;f.queueCompleted(a830Now(),true);
+    rig->publish(5);f.queueCompleted(a830Now(),true);
     EXPECT(adreno830_status.retired==5);
 }
 
@@ -634,14 +637,14 @@ void queueRecheck()
     const uint64_t ms=1000000,t1=a830Now();
     f.queueSubmitted(1,t1,NativeAdrenoRingSourceExternal);
     f.queueSubmitted(2,t1,NativeAdrenoRingSourceRender);
-    rig->memptrs[1]=1;
+    rig->publish(1);
     hooked=rig;hookPasses=0;
     a830FencePassHook=[](A830Fence *fence) {
         if(hookPasses++)return;
         /* 2 completes 2 ms after its stamp, during this first pass, and its top half runs: it finds the pass at work. */
         const uint64_t until=a830Now()+2*1000000;
         while(a830Now()<until) {}
-        __atomic_store_n(&hooked->memptrs[1],2u,__ATOMIC_RELEASE);
+        hooked->publish(2u);
         fence->queueCompleted(a830Now(),false);
         CHECK(fence->queueSeen()==0);
     };
@@ -669,7 +672,7 @@ void queueAttribution()
     Rig *rig=fresh();
     A830Fence &f=rig->fence;
     const uint64_t t0=uint64_t(1)<<41,ms=1000000;
-    auto at=[&](uint32_t done,uint64_t when) {rig->memptrs[1]=done;f.queueCompleted(when,false);};
+    auto at=[&](uint32_t done,uint64_t when) {rig->publish(done);f.queueCompleted(when,false);};
     Adreno830StatusQueue q{};
     /* Interleaved: E1 runs 0-10 ms; R1 stamped at 2 waits behind it (fw 8: E1's 2 ms before R1's stamp delayed nothing) and runs
      * 10-13; R2 stamped at 14 with nothing ahead (fw 0) runs 14-16; E2, R3, E3, R4 stamped at 20-23 run 20-25, 25-26, 26-30, 30-31:
@@ -747,7 +750,7 @@ void queueAttribution()
     A830Fence &p=polled->fence;
     const uint64_t r=a830Now();
     p.queueSubmitted(1,r,kExternal);p.queueSubmitted(2,r+ms,kRender);
-    polled->memptrs[1]=2;
+    polled->publish(2);
     p.takeQueueAt(&q,r+50*ms);
     EXPECT(q.polled && q.completed==2 && q.ext_busy_us==50000 && q.rs_max_us==0 && q.fw_jobs==1 && q.fw_max_us==49000 && q.fw_over4==1);
     ++attributionCases;
@@ -772,7 +775,7 @@ void queueAttributionRacing()
     };
     for(uint32_t seq=1;seq<=n;++seq) {
         f.queueSubmitted(seq,a830Now(),(seq&1)?kExternal:kRender);
-        __atomic_store_n(&rig->memptrs[1],seq,__ATOMIC_RELEASE);
+        rig->publish(seq);
         f.queueCompleted(a830Now(),false);   /* the CP side's interrupt */
         if(seq%997==0)take();
     }
@@ -798,11 +801,11 @@ void queueAttributionEdges()
         A830Fence &f=rig->fence;
         /* R0 runs 0-1 ms, E1 1-24 ms, R1 24-25 ms (stamped at 0, 0.1 and 0.2 ms). */
         f.queueSubmitted(1,t0,kRender);f.queueSubmitted(2,t0+ms/10,kExternal);f.queueSubmitted(3,t0+ms/5,kRender);
-        if(together) {rig->memptrs[1]=3;f.queueCompleted(t0+25*ms,false);}
+        if(together) {rig->publish(3);f.queueCompleted(t0+25*ms,false);}
         else {
-            rig->memptrs[1]=1;f.queueCompleted(t0+ms,false);
-            rig->memptrs[1]=2;f.queueCompleted(t0+24*ms,false);
-            rig->memptrs[1]=3;f.queueCompleted(t0+25*ms,false);
+            rig->publish(1);f.queueCompleted(t0+ms,false);
+            rig->publish(2);f.queueCompleted(t0+24*ms,false);
+            rig->publish(3);f.queueCompleted(t0+25*ms,false);
         }
         f.takeQueueAt(&q,t0+26*ms);
         if(together)EXPECT(q.rs_jobs==2 && q.rs_max_us==25000 && q.ext_jobs==1 && q.ext_busy_us==0 && q.fw_jobs==2 && q.fw_max_us==0 &&
@@ -817,10 +820,10 @@ void queueAttributionEdges()
         /* E stamped at 0 completes at 10 ms; R stamped at 1 ms completes next, seen with a clock read at 5 ms: it ends at 10 ms with
          * no service, its fw is E's 10 ms without the 1 ms E ran before R's stamp, and the next job starts from 10 ms. */
         f.queueSubmitted(1,t0,kExternal);f.queueSubmitted(2,t0+ms,kRender);
-        rig->memptrs[1]=1;f.queueCompleted(t0+10*ms,false);
-        rig->memptrs[1]=2;f.queueCompleted(t0+5*ms,false);
+        rig->publish(1);f.queueCompleted(t0+10*ms,false);
+        rig->publish(2);f.queueCompleted(t0+5*ms,false);
         f.queueSubmitted(3,t0+8*ms,kRender);
-        rig->memptrs[1]=3;f.queueCompleted(t0+12*ms,false);
+        rig->publish(3);f.queueCompleted(t0+12*ms,false);
         f.takeQueueAt(&q,t0+13*ms);
         EXPECT(q.completed==3 && q.rs_jobs==2 && q.rs_max_us==2000 && q.rs_avg_us==1000 && q.fw_jobs==2 && q.fw_max_us==9000 &&
                q.ext_jobs==1 && q.ext_busy_us==10000);
@@ -832,7 +835,7 @@ void queueAttributionEdges()
         /* 130 external jobs, then a render-server job 131 deep: one pass measures the newest 64. */
         for(uint32_t seq=1;seq<=130;++seq)f.queueSubmitted(seq,t0,kExternal);
         f.queueSubmitted(131,t0+ms,kRender);
-        rig->memptrs[1]=131;f.queueCompleted(t0+10*ms,false);
+        rig->publish(131);f.queueCompleted(t0+10*ms,false);
         f.takeQueueAt(&q,t0+11*ms);
         EXPECT(q.submitted==131 && q.depth==131 && q.completed==64 && q.missed==67 && q.rs_jobs==1 && q.fw_jobs==0);
         ++attributionCases;
@@ -849,7 +852,7 @@ void retireKickWhileIrqOff()
     a830HostRunCalls(true);
     sink.retires=0;
     rig->fence.submitted(1);
-    rig->memptrs[1]=1;   /* completed while 332 is off: no interrupt kicks retirement */
+    rig->publish(1);   /* completed while 332 is off: no interrupt kicks retirement */
     EXPECT(rig->fence.waitNs(1,0)==kIOReturnSuccess);
     a830HostRunCalls(true);
     EXPECT(sink.retires==1 && !rig->fence.retirePending());
@@ -880,7 +883,7 @@ void eventSliceAndCounters()
     rig=fresh(true,0,0,16000);
     std::thread complete1([&] {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        __atomic_store_n(&rig->memptrs[1],3u,__ATOMIC_RELEASE);   /* no interrupt: the 1 ms slice has to find it */
+        rig->publish(3u);   /* no interrupt: the 1 ms slice has to find it */
     });
     s={};
     EXPECT(rig->fence.waitNs(3,1000000000ull,&s)==kIOReturnSuccess);
