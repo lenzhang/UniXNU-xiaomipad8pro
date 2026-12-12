@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 12 Dec 2026 19:30:00 +0800
+Subject: [PATCH] k27 0154: specialize scaled counter reads and normalize microtime
+
+Use floor(5c/4) = c + floor(c/4) for the reduced Piano scale. Preserve
+the generic conversion, counter ordering, epoch retry and trap ABI.
+Use the full frequency for subsecond microtime even at fractional MHz.
+
+---
+diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
+index ddfe611..e75fa1f 100644
+--- a/osfmk/arm/rtclock.c
++++ b/osfmk/arm/rtclock.c
+@@ -496,5 +496,7 @@ absolutetime_to_microtime(uint64_t       abstime,
+ 	abstime -= (t64 * rtclock_sec_divisor);
+
+-	*microsecs = (uint32_t)(abstime / rtclock_usec_divisor);
++	/* The subsecond remainder fits in 32 bits. At 19.2 MHz,
++	 * truncating ticks per microsecond to 19 can yield usec >= 1e6. */
++	*microsecs = (uint32_t)((abstime * USEC_PER_SEC) / rtclock_sec_divisor);
+ }
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 75b4f45..91337af 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -4600,5 +4600,10 @@ timebase_from_counter(uint64_t counter)
+ 	const uint64_t num = ml_timebase_scale_num, den = ml_timebase_scale_den;
+
+-	if (__probable(num == den)) {
++	/* The reduced 24 MHz / 19.2 MHz ratio. Avoid both dependent
++	 * divisions without overflowing an intermediate counter * 5. */
++	if (__probable(num == 5 && den == 4)) {
++		return counter + (counter >> 2);
++	}
++	if (num == den) {
+ 		return counter;
+ 	}

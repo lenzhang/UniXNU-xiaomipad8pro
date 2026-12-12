@@ -119,6 +119,26 @@ static uint64_t swift_ticks(uint64_t ns)
     return (high + ((n - high) >> 1)) >> 6;
 }
 
+/* The first overflowing product is far below the last valid scaled time.
+ * Check both boundaries and the original unsigned wrap semantics. */
+static void check_scales(void)
+{
+    const uint32_t ratios[][2] = {{5, 4}, {1, 1}, {5, 3}, {3, 4}, {4, 5}, {25, 16}};
+    const uint64_t centers[] = {0, UINT64_MAX / 5, UINT64_MAX / 5 * 4,
+                                1ull << 63, UINT64_MAX};
+    for (size_t i = 0; i < sizeof(ratios) / sizeof(*ratios); ++i) {
+        uint32_t n = ml_timebase_scale_num = ratios[i][0];
+        uint32_t d = ml_timebase_scale_den = ratios[i][1];
+        for (size_t j = 0; j < sizeof(centers) / sizeof(*centers); ++j) {
+            for (unsigned k = 0; k <= 64; ++k) {
+                uint64_t c = centers[j] + k - 32;
+                assert(timebase_from_counter(c) == (uint64_t)((__uint128_t)c * n / d));
+            }
+        }
+    }
+    puts("6 counter ratios x 325 boundary cases passed");
+}
+
 static void exercise(uint32_t target)
 {
     const uint32_t raw = 19200000;
@@ -129,7 +149,7 @@ static void exercise(uint32_t target)
     ml_timebase_scale_num = ml_timebase_scale_den = 1;
     droidvm_virtual_timebase();
     assert(gPEClockFrequencyInfo.timebase_frequency_hz == hz);
-    assert((user_timebase_type() == USER_TIMEBASE_NONE) == scaled);
+    assert(user_timebase_type() == (scaled ? USER_TIMEBASE_NONE : USER_TIMEBASE_SPEC));
     struct timebase_freq_t freq = {hz, 1};
     timebase_callback(&freq);
     assert(rtclock_timebase_const.numer == (scaled ? 125 : 625));
@@ -158,14 +178,17 @@ static void exercise(uint32_t target)
     assert(ns == (scaled ? 101000000000ull : 126250000000ull));
     clock_sec_t sec;
     clock_usec_t us;
-    absolutetime_to_microtime(hz - 1, &sec, &us);
-    assert(sec == 0);
-    if (scaled) assert(us == 999999);
-    printf("arg=%u hz=%u swift_deadline_ns=%llu last_usec=%u%s\n",
-           target, hz, (unsigned long long)ns, us, us >= USEC_PER_SEC ? " (unnormalized)" : "");
+    for (uint64_t t = 0; t < hz; ++t) {
+        absolutetime_to_microtime(7ull * hz + t, &sec, &us);
+        assert(sec == 7 && us == t * USEC_PER_SEC / hz);
+    }
+    assert(us == 999999);
+    printf("arg=%u hz=%u swift_deadline_ns=%llu last_usec=%u\n",
+           target, hz, (unsigned long long)ns, us);
 }
 int main(void)
 {
+    check_scales();
     exercise(24000000);
     check_svc();
     exercise(0);
