@@ -939,7 +939,8 @@ int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
               __atomic_load_n(&pd.reasserts, __ATOMIC_RELAXED), __atomic_load_n(&pd.maxMs, __ATOMIC_RELAXED),
               __atomic_load_n(&pd.maxTopMs, __ATOMIC_RELAXED), __atomic_load_n(&pd.maxLimitedMs, __ATOMIC_RELAXED),
               __atomic_load_n(&pd.maxLightMs, __ATOMIC_RELAXED));
-    at = catf(buf, size, at, " fw_post_checks=%u fw_post_matches=%u", pd.fw.postChecks, pd.fw.postMatches);
+    at = catf(buf, size, at, " fw_post_checks=%u fw_post_matches=%u",
+              __atomic_load_n(&pd.fw.postChecks, __ATOMIC_RELAXED), __atomic_load_n(&pd.fw.postMatches, __ATOMIC_RELAXED));
     if (gThermalLogLock) IOLockLock(gThermalLogLock);
     at = catf(buf, size, at, "%s", gLimitLine[d]);
     if (gThermalLogLock) IOLockUnlock(gThermalLogLock);
@@ -3172,9 +3173,10 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   Governor &g = governor_[d];
   if (!domainOk_[d] || g.mode() < CpuMode::fixed) return false;
   auto &sample = readback_[d];
-  const bool confirm = cpuPolicy_.perfMax && power == PowerSource::external && !cpuDark() &&
+  // The performance profile can select external caps even while running on battery.
+  const bool confirm = maxOptions_.confirmPrime(cpuPolicy_.perfMax, power_, cpuDark()) &&
       !retry_[d].uncertain() && g.ceiling(power) == g.count() - 1u;
-  const uint32_t period = sample.checkMs(fwCheckMs(), maxOptions_, confirm, d, g.count() - 1u);
+  const uint32_t period = sample.checkMs(fwCheckMs(), confirm, d, g.count() - 1u);
   if (now >= fwAtNs_[d] && now - fwAtNs_[d] < uint64_t(period) * 1000000ull) return false;
   fwAtNs_[d] = now;
   int idx = -1;

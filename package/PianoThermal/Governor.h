@@ -318,6 +318,11 @@ struct PerfMaxOptions {
   {
     return lease && (bits & kFastCheck) && ordinaryMs > 250 ? 250 : ordinaryMs;
   }
+
+  bool confirmPrime(bool lease, PowerSource measured, bool dark) const
+  {
+    return lease && (bits & kConfirmPrime) && measured == PowerSource::external && !dark;
+  }
 };
 
 // Charge the preceding policy interval once, including irregular sensor-only
@@ -394,8 +399,8 @@ class ScmiReadback {
   Direction observed(unsigned level, Counts &counts, uint64_t now, bool settledTransport)
   {
     if (awaitingCheck_ && settledTransport && settled(now)) {
-      ++counts.postChecks;
-      if (level == requested_) ++counts.postMatches;
+      __atomic_fetch_add(&counts.postChecks, 1u, __ATOMIC_RELAXED);
+      if (level == requested_) __atomic_fetch_add(&counts.postMatches, 1u, __ATOMIC_RELAXED);
     }
     awaitingCheck_ = false;
     ++counts.checks;
@@ -413,9 +418,9 @@ class ScmiReadback {
 
   // Bring forward only the confirmation of a single settled under-read.
   // A persistent clamp keeps the normal cadence after the one retry.
-  uint32_t checkMs(uint32_t normal, PerfMaxOptions options, bool lease, unsigned domain, unsigned top) const
+  uint32_t checkMs(uint32_t normal, bool confirm, unsigned domain, unsigned top) const
   {
-    if (lease && (options.bits & PerfMaxOptions::kConfirmPrime) && domain == 1 &&
+    if (confirm && domain == 1 &&
         requested_ == top && underSamples_ == 1 && !reasserted_ && normal > 125) return 125;
     return normal;
   }

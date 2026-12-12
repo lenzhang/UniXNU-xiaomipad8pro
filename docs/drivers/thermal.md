@@ -1028,7 +1028,7 @@ boot default `piano-cpufreq-fullopp`, 1 since 2026-11-24 gpu/throttle1), acting 
 - During a guarded PerfMax lease, `machdep.piano_cpufreq_perf_max_options` defaults to 0.
   Bit 0 relaxes the base pin below half a CPU of demand. Bit 1 caps the normal firmware check interval at 250 ms.
   Bit 2 (value 4) shortens just the second check to at most 125 ms when a settled Prime read is below the
-  top request on external power with the display active and the ceiling still at the top. This runs on the
+  top request on external power with dark idle inactive and the ceiling still at the top. This runs on the
   next eligible policy tick. Both settled reads and the existing ceiling checks still apply. A persistent
   shortfall gets one reassertion until a match, a target change or a rebase. Clear bit 2 to restore the normal
   interval. Compare 0 and 4 separately from the other options.

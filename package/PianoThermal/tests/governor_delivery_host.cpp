@@ -410,39 +410,45 @@ static void testMaxStats()
 [[gnu::noinline]] static void testPrimeConfirmation()
 {
   constexpr uint64_t ms = 1000000;
-  constexpr PerfMaxOptions confirm{4};
+  constexpr auto ac = PowerSource::external;
+  CHECK(profilePower(PowerSource::battery, Profile::performance) == ac);
   ScmiReadback sample;
   sample.accepted(15, 0);
-  CHECK(sample.checkMs(1000, confirm, true, 1, 15) == 1000);
+  CHECK(sample.checkMs(1000, true, 1, 15) == 1000);
   CHECK(!sample.shouldReassert(13, 15, 1000 * ms, true));
   for (unsigned bits : {0u, 1u, 2u, 3u, 4u, 7u, 0x104u}) {
     const PerfMaxOptions options{bits};
+    CHECK(!options.confirmPrime(false, ac, false));
+    CHECK(!options.confirmPrime(true, ac, true));
+    CHECK(!options.confirmPrime(true, PowerSource::battery, false));
+    CHECK(!options.confirmPrime(true, PowerSource::unknown, false));
+    const bool enabled = options.confirmPrime(true, ac, false);
     for (uint32_t period : {100u, 125u, 250u, 1000u}) {
-      CHECK(sample.checkMs(period, options, false, 1, 15) == period);
-      CHECK(sample.checkMs(period, options, true, 0, 15) == period);
-      CHECK(sample.checkMs(period, options, true, 1, 16) == period);
-      CHECK(sample.checkMs(period, options, true, 1, 15) == ((bits & 4) && period > 125 ? 125u : period));
+      CHECK(sample.checkMs(period, false, 1, 15) == period);
+      CHECK(sample.checkMs(period, enabled, 0, 15) == period);
+      CHECK(sample.checkMs(period, enabled, 1, 16) == period);
+      CHECK(sample.checkMs(period, enabled, 1, 15) == ((bits & 4) && period > 125 ? 125u : period));
     }
   }
   CHECK(sample.shouldReassert(13, 15, 1125 * ms, true));
-  CHECK(sample.checkMs(1000, confirm, true, 1, 15) == 1000);
+  CHECK(sample.checkMs(1000, true, 1, 15) == 1000);
   sample.accepted(15, 1125 * ms, true);
   ScmiReadback::Counts counts;
   for (unsigned i = 1; i <= 125; ++i) {
     const uint64_t now = (1125 + i * 1000) * ms;
     sample.observed(13, counts, now, true);
     CHECK(!sample.shouldReassert(13, 15, now, true));
-    CHECK(sample.checkMs(1000, confirm, true, 1, 15) == 1000);
+    CHECK(sample.checkMs(1000, true, 1, 15) == 1000);
   }
   CHECK(counts.postChecks == 1 && counts.postMatches == 0 && counts.under == 125);
   CHECK(!sample.shouldReassert(15, 15, 127000 * ms, true));
   CHECK(!sample.shouldReassert(13, 15, 128000 * ms, true));
-  CHECK(sample.checkMs(1000, confirm, true, 1, 15) == 125);
+  CHECK(sample.checkMs(1000, true, 1, 15) == 125);
   CHECK(!sample.shouldReassert(13, 14, 128125 * ms, true));
-  CHECK(sample.checkMs(1000, confirm, true, 1, 15) == 1000);
+  CHECK(sample.checkMs(1000, true, 1, 15) == 1000);
   CHECK(!sample.shouldReassert(13, 15, 129125 * ms, true));
   sample.missed();
-  CHECK(sample.checkMs(1000, confirm, true, 1, 15) == 1000);
+  CHECK(sample.checkMs(1000, true, 1, 15) == 1000);
 
   // Neither unrelated GETs nor a superseded command may look like a recovery.
   for (unsigned scenario = 0; scenario < 7; ++scenario) {
