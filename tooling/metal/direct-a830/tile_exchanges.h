@@ -109,6 +109,72 @@ struct exchange_round {
    bool up;
 };
 
+/* The ten rounds may be an inclusive scan followed by a butterfly
+ * reduction of the same 0/1 value over 32 lanes. The exchange proof
+ * below already established the exact peer of every read and retained
+ * a workgroup rendezvous on either side. Check the integer recurrence
+ * and each stage's lane enable independently of the address proof. */
+static void
+count_exchange_bits(nir_builder *b, struct exchange_round *rounds, unsigned n, unsigned wave)
+{
+   if (wave != 64 || n != 10)
+      return;
+   nir_def *bit = rounds[0].store->src[0].ssa;
+   nir_def *pred = tile_operand(bit, nir_op_b2i32, 0);
+   if (!pred || pred->bit_size != 1)
+      return;
+
+   nir_def *prefix = bit, *total = bit;
+   for (unsigned i = 0; i < n; ++i) {
+      struct exchange_round *r = &rounds[i];
+      unsigned step = 1u << (i % 5);
+      nir_def *old = i < 5 ? prefix : total;
+      if (r->up != (i < 5) || r->delta != step || r->store->src[0].ssa != old)
+         return;
+      nir_instr *add = nir_instr_next(r->consume);
+      if (!add || add->type != nir_instr_type_alu)
+         return;
+      nir_def *sum = &nir_instr_as_alu(add)->def, *peer = &r->load->def;
+      nir_def *a = tile_operand(sum, nir_op_iadd, 0), *c = tile_operand(sum, nir_op_iadd, 1);
+      if (sum->num_components != 1 || !((a == old && c == peer) || (a == peer && c == old)))
+         return;
+      if (!r->up) {
+         total = sum;
+         continue;
+      }
+
+      nir_instr *select = nir_instr_next(add);
+      if (!select || select->type != nir_instr_type_alu)
+         return;
+      prefix = &nir_instr_as_alu(select)->def;
+      nir_def *enable = tile_operand(prefix, nir_op_bcsel, 0);
+      if (!enable || prefix->num_components != 1 || tile_operand(prefix, nir_op_bcsel, 1) != sum ||
+          tile_operand(prefix, nir_op_bcsel, 2) != old)
+         return;
+      for (unsigned x = 0; x < b->shader->info.workgroup_size[0]; ++x) {
+         unsigned budget = 64;
+         uint32_t on;
+         if (!lane_value(nir_get_scalar(enable, 0), x, wave, &budget, &on) ||
+             !!on != ((x & 31) >= step))
+            return;
+      }
+   }
+
+   /* The subgroup ballot contains two independent Metal SIMD groups.
+    * Include the current lane without ever shifting a 32-bit 1 by 32.
+    * The last shared store is observable, so also reconstruct the sum
+    * of the aligned 16-lane half before the final butterfly step. */
+   b->cursor = nir_after_instr(rounds[0].publish);
+   nir_def *lane = nir_load_subgroup_invocation(b);
+   nir_def *bits = nir_ballot(b, 2, 32, pred);
+   nir_def *mask = nir_bcsel(b, nir_uge_imm(b, lane, 32), nir_channel(b, bits, 1), nir_channel(b, bits, 0));
+   nir_def *through = nir_ushr(b, nir_imm_int(b, -1), nir_iand_imm(b, nir_inot(b, lane), 31));
+   nir_def *half = nir_ishl(b, nir_imm_int(b, 65535), nir_iand_imm(b, lane, 16));
+   nir_def_rewrite_uses(prefix, nir_bit_count(b, nir_iand(b, mask, through)));
+   nir_def_rewrite_uses(total, nir_bit_count(b, mask));
+   nir_def_rewrite_uses(rounds[9].store->src[0].ssa, nir_bit_count(b, nir_iand(b, mask, half)));
+}
+
 /* A single straight-line chain. Every addressed word has exactly one
  * writer. A later write by that same lane kills each intermediate store.
  * Forward every read. Keep the first and last rendezvous around the
@@ -177,6 +243,7 @@ lower_exchange_chain(nir_builder *b, nir_intrinsic_instr *first, unsigned wave, 
    }
    if (n < 2)
       return NULL;
+   count_exchange_bits(b, rounds, n, wave);
    for (unsigned j = 0; j < n; ++j) {
       struct exchange_round *r = &rounds[j];
       b->cursor = nir_before_instr(&r->load->instr);

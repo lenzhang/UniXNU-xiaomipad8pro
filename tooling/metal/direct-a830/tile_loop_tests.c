@@ -261,6 +261,52 @@ count_ops(nir_builder *b, nir_intrinsic_op op)
    return count;
 }
 
+enum count_case { BINARY_SCAN, NOT_BINARY, BAD_ENABLE, BAD_CHAIN, DIFFERENT_BIT, SUBTRACT, HALF_WAVE };
+
+static void
+check_counts(enum count_case kind, unsigned size)
+{
+   nir_builder b = fixture();
+   b.shader->info.workgroup_size[0] = size;
+   b.shader->info.workgroup_size[1] = 1;
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *lane = nir_iand_imm(&b, x, 31);
+   nir_def *bit = kind == NOT_BINARY ? x : nir_b2i32(&b, nir_ine_imm(&b, lane, 1));
+   nir_def *byte = nir_ishl_imm(&b, x, 2);
+   nir_def *data = bit, *prefix = NULL;
+   for (unsigned i = 0; i < 10; ++i) {
+      unsigned step = 1u << (i % 5);
+      nir_def *enable = nir_uge_imm(&b, lane, step);
+      nir_def *peer = i < 5 ? nir_bcsel(&b, enable, nir_iadd_imm(&b, x, -step), x)
+                            : nir_iand_imm(&b, nir_ixor(&b, x, nir_imm_int(&b, step)), ~(step - 1));
+      if (kind == BAD_ENABLE && i == 3)
+         enable = nir_uge_imm(&b, lane, step + 1);
+      if (i == 5) {
+         prefix = data;
+         data = kind == DIFFERENT_BIT ? nir_b2i32(&b, enable) : bit;
+      }
+      if (kind == BAD_CHAIN && i == 2)
+         data = bit;
+      nir_store_shared(&b, data, byte, .align_mul = 4);
+      barrier(&b, nir_var_mem_shared);
+      nir_def *v = nir_load_shared(&b, 1, 32, nir_ishl_imm(&b, peer, 2), .align_mul = 4);
+      barrier(&b, nir_var_mem_shared);
+      nir_def *sum = kind == SUBTRACT && i == 9 ? nir_isub(&b, data, v) : nir_iadd(&b, data, v);
+      data = i < 5 ? nir_bcsel(&b, enable, sum, data) : sum;
+   }
+   nir_store_shared(&b, nir_iadd(&b, data, prefix), nir_iadd_imm(&b, byte, 8192), .align_mul = 4);
+   CHECK(lower_tile_exchanges(b.shader, kind == HALF_WAVE ? 32 : 64));
+   nir_opt_dce(b.shader);
+   CHECK(count_ops(&b, nir_intrinsic_ballot) == (kind == BINARY_SCAN));
+   CHECK(count_ops(&b, nir_intrinsic_barrier) == 2);
+   CHECK(count_ops(&b, nir_intrinsic_store_shared) == 2);
+   if (kind == BINARY_SCAN) {
+      CHECK(!count_ops(&b, nir_intrinsic_shuffle_up));
+      CHECK(!count_ops(&b, nir_intrinsic_shuffle_xor));
+   }
+   ralloc_free(b.shader);
+}
+
 enum exchange_case { SUM, SCAN, CROSS, PARTIAL, DUPLICATE, MIXED, CLOBBER, DIFFERENCE, UNALIGNED };
 
 static void
@@ -714,6 +760,9 @@ int main(void)
       check_active(kind);
    for (enum frame_case kind = OFFSET; kind <= TAIL; ++kind)
       check_frame(kind);
+   for (enum count_case kind = BINARY_SCAN; kind <= HALF_WAVE; ++kind)
+      for (unsigned size = 32; size <= 1024; size *= 2)
+         check_counts(kind, size);
    for (enum exchange_case kind = SUM; kind <= UNALIGNED; ++kind)
       check_exchange(kind);
    check_guarded_store(256, true, true);
