@@ -36,6 +36,7 @@ PREDECESSOR_STAGE_SUMS = {
     '20': '156f39e4acbc398919eef3ec9f6384280ea927089079361a2b6c7a0f87331a65',
     '21': '580201c82e6d084964b6410d9d74bf8edc1eeea22cc1ae579dce475d0f316b7f',
     '22': '14614bcb7f89bfa23ee651972819d5083bc8e42987e374aeed03f5d90981b35a',
+    '23': '826b6b0a7504fc139b84f33d8fec8a494795b602e2235bd84b92f64ea47d7618',
 }
 
 
@@ -192,20 +193,21 @@ def main():
     sprite_flags(parser)
     for name in ('predecessor', 'out', 'ledger_root', 'avbtool', 'android_boot'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 17, 18, 19, 20, 21, 22, 23), default=16)
-    parser.add_argument('--audited-kc-dir', type=Path, help='audited Step 3.6.17 or 3.6.20 through 3.6.23 KC inputs')
+    parser.add_argument('--step', type=int, choices=(16, 17, 18, 19, 20, 21, 22, 23, 24), default=16)
+    parser.add_argument('--audited-kc-dir', type=Path, help='audited Step 3.6.17 or 3.6.20 through 3.6.24 KC inputs')
     parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
     parser.add_argument('--step19', type=Path, help='verified Step 3.6.19 predecessor kit for Step 3.6.20')
     parser.add_argument('--step20', type=Path, help='verified Step 3.6.20 predecessor kit for Step 3.6.21')
     parser.add_argument('--step21', type=Path, help='verified Step 3.6.21 predecessor kit for Step 3.6.22')
     parser.add_argument('--step22', type=Path, help='verified Step 3.6.22 predecessor kit for Step 3.6.23')
+    parser.add_argument('--step23', type=Path, help='verified Step 3.6.23 predecessor kit for Step 3.6.24')
     parser.add_argument('--firmware-dir', type=Path, help='Step 3.6.23 on: checked copies (DIR/<pin path>) of the firmware '
                         'files the collection pins and the predecessor ESP lacks, e.g. DIR/PianoAudio/mic-ns.bin')
     args = parser.parse_args()
     if (args.step >= 18) != (args.audited_kc_dir is not None):
-        parser.error('--audited-kc-dir is required only for Steps 3.6.18 through 3.6.23')
+        parser.error('--audited-kc-dir is required only for Steps 3.6.18 through 3.6.24')
     for step, predecessor in ((19, args.step18), (20, args.step19), (21, args.step20), (22, args.step21),
-                              (23, args.step22)):
+                              (23, args.step22), (24, args.step23)):
         if (args.step == step) != (predecessor is not None):
             parser.error(f'--step{step - 1} is required only for Step 3.6.{step}')
     if args.firmware_dir is not None and (args.step < ESP_FIRMWARE_STEP or not args.firmware_dir.is_dir()):
@@ -234,7 +236,7 @@ def main():
     assert digest(live / 'userland-update.tar') == status['archive_sha256']
     assert digest(prior_live / 'userland-update.tar') == pins['archive_sha256']
     assert digest(prior_live / 'staging/SHA256SUMS') == pins['stage_sums_sha256']
-    alternate = args.step18 or args.step19 or args.step20 or args.step21 or args.step22
+    alternate = args.step18 or args.step19 or args.step20 or args.step21 or args.step22 or args.step23
     if alternate:
         alternate = alternate.resolve()
         alternate_step = str(args.step - 1)
@@ -254,7 +256,7 @@ def main():
     replace = runpy.run_path(str(REPO / 'tooling/w49-ultimate-r5u9d/esp_payloads.py'))['replace_esp_payloads']
     del sys.modules['release']
     if args.audited_kc_dir:
-        copy_audited_kernels(args.audited_kc_dir, out, release, {20: 20, 21: 21, 22: 22, 23: 23}.get(args.step, 17))
+        copy_audited_kernels(args.audited_kc_dir, out, release, {20: 20, 21: 21, 22: 22, 23: 23, 24: 24}.get(args.step, 17))
     new_kernels = rebuilt_kernel_pins(out, release) if args.step >= 17 else {}
     old_tag = pins['tag']
     tag = f"k{new_kernels['kc_sha256'][:8]}" if new_kernels else old_tag

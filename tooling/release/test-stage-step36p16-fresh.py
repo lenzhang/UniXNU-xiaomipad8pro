@@ -275,6 +275,31 @@ class Options(unittest.TestCase):
         merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_23'], 'HEAD'])
         self.assertEqual(merged.returncode, 0)
 
+    def test_step_24_needs_pinned_producers(self):
+        # The same gate for Step 3.6.24: its pins are taken out for this one call only.
+        unified, direct = G['UNIFIED_EXECUTABLES'], G['DIRECT_DYLIBS']
+        pins = unified.pop(24), direct.pop(24)
+        self.addCleanup(lambda: (unified.__setitem__(24, pins[0]), direct.__setitem__(24, pins[1])))
+        argv, stderr = sys.argv, io.StringIO()
+        sys.argv = [str(STAGER), '--step', '24', '--step23', 'x', 'p', 'b', 'c', 'o']
+        try:
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+                G['main']()
+        finally:
+            sys.argv = argv
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn('pin the signed Step 3.6.24', stderr.getvalue())
+
+    def test_step_24_producers_are_pinned_to_the_merge_158_producer(self):
+        self.assertEqual(G['UNIFIED_EXECUTABLES'][24], {
+            'hybrid': '1339db75c6a62bd92ea6b1a4adb27f0c0700fffb8c438efba3e287d929489ad3',
+            'pure-direct': 'db16403bbd80f1f1301445d3a9d8006e36ca89209da237c007af5f84f5799f0f'})
+        self.assertEqual(G['DIRECT_DYLIBS'][24], '73d197f390ffbf3562f0b434d4e0f1bdd521f06ba866024283aed3415e4f658b')
+        # DIRECT_SOURCE_24 is the Merge #158 commit this tree descends from.
+        self.assertEqual(G['DIRECT_SOURCE_24'], '0d747e02438c22232c37167b331817caed6bcc05')
+        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_24'], 'HEAD'])
+        self.assertEqual(merged.returncode, 0)
+
     def test_one_disposition_per_unit(self):
         for argv in (('--rebuild-unit', 'u', '--accept-stale', 'u=r'), ('--rebuild-unit', 'u', '--rebuild-unit', 'u'),
                      ('--replace-bundle', 'u=d', '--rebuild-unit', 'u')):

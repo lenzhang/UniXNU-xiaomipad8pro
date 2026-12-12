@@ -22,6 +22,8 @@ MERGE_127 = '97834acb69374a231ea097ad97896ee6dff37e00'
 MERGE_132 = '0be5a6ff0f9da1cda4847457d21780e01cf82d33'
 # The Merge #154 producer of Step 3.6.23 (sol/astra-gpu-uche-wb-cohtest-unleash), pinned by its signed bytes below.
 DIRECT_SOURCE_23 = '4aacb16e59601ab27369d472a4bd1ba37bd69b54'
+# The Merge #158 producer of Step 3.6.24 (sol/astra-direct-ir3-accel + xr10), pinned by its signed bytes below.
+DIRECT_SOURCE_24 = '0d747e02438c22232c37167b331817caed6bcc05'
 BUNDLE = 'NativeAdrenoMetal.bundle'
 GPU_UNIT = 'gpu-nativeadrenometal'
 MACHOS = ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib', 'libvulkan_freedreno.dylib')
@@ -50,12 +52,17 @@ UNIFIED_EXECUTABLES = {
         'hybrid': '3241f438d1f68c6f7fbcbdbbd5108bce8ed3b4e0a84a44d151aed2f759222376',
         'pure-direct': '2f4b1e9c9e004a648c83b6fc1370c2fd2edcd17c1ca6669963363783d1c25bf5',
     },
+    24: {
+        'hybrid': '1339db75c6a62bd92ea6b1a4adb27f0c0700fffb8c438efba3e287d929489ad3',
+        'pure-direct': 'db16403bbd80f1f1301445d3a9d8006e36ca89209da237c007af5f84f5799f0f',
+    },
 }
 # The signed Direct dylib that both bundles of a step carry, by release step. The producers of Step 3.6.22 and
 # Step 3.6.23 stage it beside the bundles as well.
 DIRECT_DYLIBS = {
     22: '9a96b48bf4ae02bb4043d207719d7ffa6c7afedcde5595509707e9ff825ff76b',
     23: 'b10e5a79c760825a33d6626bf1c03db97f6920e4312ffad816eecb1af4a74934',
+    24: '73d197f390ffbf3562f0b434d4e0f1bdd521f06ba866024283aed3415e4f658b',
 }
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
@@ -302,12 +309,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('predecessor', 'bundle_stage', 'bench_stage', 'out'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21, 22, 23), default=16)
+    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21, 22, 23, 24), default=16)
     parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
     parser.add_argument('--step19', type=Path, help='verified Step 3.6.19 predecessor kit for Step 3.6.20')
     parser.add_argument('--step20', type=Path, help='verified Step 3.6.20 predecessor kit for Step 3.6.21')
     parser.add_argument('--step21', type=Path, help='verified Step 3.6.21 predecessor kit for Step 3.6.22')
     parser.add_argument('--step22', type=Path, help='verified Step 3.6.22 predecessor kit for Step 3.6.23')
+    parser.add_argument('--step23', type=Path, help='verified Step 3.6.23 predecessor kit for Step 3.6.24')
     parser.add_argument('--rebuild-unit', action='append', default=[], metavar='UNIT',
                         help='Step 3.6.23 on: rebuild a carried configs/userland.toml unit from this tree')
     parser.add_argument('--replace-bundle', action='append', default=[], metavar='UNIT=DIR',
@@ -330,7 +338,7 @@ def main():
         parser.error(f'pin the signed Step 3.6.{args.step} Unified and Pure executables and their Direct dylib '
                      '(UNIFIED_EXECUTABLES, DIRECT_DYLIBS) before staging it')
     for step, predecessor in ((19, args.step18), (20, args.step19), (21, args.step20), (22, args.step21),
-                              (23, args.step22)):
+                              (23, args.step22), (24, args.step23)):
         if (args.step == step) != (predecessor is not None):
             parser.error(f'--step{step - 1} is required only for Step 3.6.{step}')
     release = f's36p{args.step}'
@@ -527,7 +535,7 @@ def main():
     prior_cache = (prior / 'kernel.macho.trustcache').read_bytes()
     assert prior_cache == (args.predecessor / 'K-s36p15.macho.trustcache').read_bytes()
     trust_base = 'Step 3.6.15'
-    trust_predecessor = args.step18 or args.step19 or args.step20 or args.step21 or args.step22
+    trust_predecessor = args.step18 or args.step19 or args.step20 or args.step21 or args.step22 or args.step23
     if trust_predecessor:
         trust_step = args.step - 1
         trust_base = f'Step 3.6.{trust_step}'
@@ -559,7 +567,7 @@ def main():
                          if data[:4] in stage.FAT_MAGICS else {})})
     patches = sorted((REPO / 'tooling/metal/turnip-a830/mesa').glob('*.patch'))
     provenance = {'merge': {16: MERGE_91, 18: MERGE_101, 19: MERGE_103, 20: MERGE_114,
-                            21: MERGE_127, 22: MERGE_132, 23: DIRECT_SOURCE_23}[args.step],
+                            21: MERGE_127, 22: MERGE_132, 23: DIRECT_SOURCE_23, 24: DIRECT_SOURCE_24}[args.step],
                   'bundle_files': {name: digest(path) for name, path in bundle_files.items()},
                   'mach_o': macho, 'turnip': {'patches': {path.name: digest(path) for path in patches}}}
     if args.step >= 19:

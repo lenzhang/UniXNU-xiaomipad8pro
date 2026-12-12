@@ -19,6 +19,7 @@ STEP19_SUM = '226ff3cd101bd33e4a38305630fe7575c95eaa61677870371b727c321c66d40d'
 STEP20_SUM = '156f39e4acbc398919eef3ec9f6384280ea927089079361a2b6c7a0f87331a65'
 STEP21_SUM = '580201c82e6d084964b6410d9d74bf8edc1eeea22cc1ae579dce475d0f316b7f'
 STEP22_SUM = '14614bcb7f89bfa23ee651972819d5083bc8e42987e374aeed03f5d90981b35a'
+STEP23_SUM = '826b6b0a7504fc139b84f33d8fec8a494795b602e2235bd84b92f64ea47d7618'
 OLD_TEMPLATE_LIVE = 'a' * 64
 NEW_STAGE = b'new stage fixture\n'
 EXPECTED = hashlib.sha256(NEW_STAGE).hexdigest()
@@ -200,8 +201,31 @@ remote_command() {{
         compose = (release / 'compose-step36p16.py').read_text()
         self.assertIn(f"'22': '{STEP22_SUM}'", compose)
         self.assertIn("(23, args.step22)", compose)
-        self.assertIn('23: 23}.get(args.step, 17)', compose)
-        self.assertIn('step in (19, 20, 21, 22, 23)', (release / 'derive-step36p16-installers.py').read_text())
+        self.assertIn('23: 23', compose)
+        self.assertIn('step in (19, 20, 21, 22, 23', (release / 'derive-step36p16-installers.py').read_text())
+
+    def test_step24_live_predecessors(self):
+        # Step 3.6.22 is no longer admissible: both units were installed on Step 3.6.23 (installed.json names
+        # esp-s36p23-{pad1,pad2}-k5bac90d8.img and the Step 3.6.23 live stage sums read back 826b6b0a...).
+        self.check_live_predecessors(23, STEP23_SUM, STEP22_SUM)
+
+    def test_step24_pins_the_installed_stage(self):
+        for pad in ('pad1', 'pad2'):
+            script = REQUIRE_LIVE_STAGE(BIND(wrapper_fixture(pad), LIVE_SUM, EXPECTED, (23, STEP23_SUM)),
+                                        pad, 15, 23)
+            self.assertIn(f'LIVE_SUMS={LIVE_SUM}\n', script)
+            self.assertIn(f'LIVE_SUMS_23={STEP23_SUM}\n', script)
+            self.assertIn('Boot Step 3.6.15 or Step 3.6.23 first', script)
+            self.assertIn('[[ $LIVE_SUM == "$LIVE_SUMS" || $LIVE_SUM == "$LIVE_SUMS_23" ]]', script)
+            self.assertNotIn('LIVE_SUMS_22=', script)
+
+    def test_step24_composer_and_derivation_admit_step23(self):
+        release = Path(__file__).parent
+        compose = (release / 'compose-step36p16.py').read_text()
+        self.assertIn(f"'23': '{STEP23_SUM}'", compose)
+        self.assertIn("(24, args.step23)", compose)
+        self.assertIn('24: 24}.get(args.step, 17)', compose)
+        self.assertIn('step in (19, 20, 21, 22, 23, 24)', (release / 'derive-step36p16-installers.py').read_text())
 
 
 if __name__ == '__main__':

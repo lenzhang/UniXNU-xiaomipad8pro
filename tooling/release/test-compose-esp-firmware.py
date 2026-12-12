@@ -108,6 +108,28 @@ class EspFirmware(unittest.TestCase):
         self.assertEqual(ADDITIONS(kc, files, None), {})
         subprocess.run(['/sbin/fsck_msdos', '-n', self.image], capture_output=True, check=True)
 
+    def test_two_missing_private_pins_are_added_together(self):
+        # A unit installed on Step 3.6.22 holds neither file of the audio pair: the Step 3.6.24 collection pins
+        # both, and one pass adds the two without disturbing the file the ESP already held.
+        calibration = 'PianoAudio/mic-ns.bin'
+        module = 'PianoAudio/fluence-ef.bin'
+        binary = bytes(range(255, -1, -1)) * 1957
+        kc = collection(pin(calibration, PRIVATE, private=True), pin(module, binary, private=True))
+        (self.staged / calibration).write_bytes(PRIVATE)
+        (self.staged / module).write_bytes(binary)
+        before = {name: hashlib.sha256(data).hexdigest() for name, data in self.files().items()}
+        added = ADDITIONS(kc, self.files(), self.staged)
+        self.assertEqual(sorted(added), [f'{ESP}/{module}', f'{ESP}/{calibration}'])
+        ADD(self.image, added)
+        files = self.files()
+        after = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+        self.assertEqual(after, {**before, f'{ESP}/{calibration}': hashlib.sha256(PRIVATE).hexdigest(),
+                                 f'{ESP}/{module}': hashlib.sha256(binary).hexdigest()})
+        self.assertEqual(ADDITIONS(kc, files, None), {})
+        check = subprocess.run(['/sbin/fsck_msdos', '-n', self.image], capture_output=True, text=True)
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertNotIn('MODIFIED', check.stdout + check.stderr)
+
     def test_a_new_directory_is_made(self):
         data = b'video firmware\n'
         kc = collection(pin('PianoVideo/vpu.mbn', data))
