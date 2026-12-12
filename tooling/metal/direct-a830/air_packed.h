@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
-#include "air_reads.h"
+#include "air_adjacent.h"
+#include "tile_outputs.h"
 
 /* Repeated neighborhoods can form (center + dx) + dy on one path
  * and (center + dy) + dx on another. Match the common center and
@@ -160,6 +161,21 @@ fold_clamped_uint(nir_builder *b, nir_alu_instr *alu, void *unused)
    return true;
 }
 
+static bool
+tap_address_alu(nir_alu_instr *alu)
+{
+   if (alu->no_signed_wrap || alu->no_unsigned_wrap)
+      return false;
+   switch (alu->op) {
+   case nir_op_uge: case nir_op_ult: case nir_op_bcsel:
+   case nir_op_imul: case nir_op_iadd: case nir_op_iand:
+   case nir_op_ishl: case nir_op_ushr: case nir_op_mov:
+      return true;
+   default:
+      return false;
+   }
+}
+
 /* Overlap the first guarded word fetch with the entry branch.
  * A cached view has at least one complete word, including on lanes
  * that miss the branch. Only move the integer address prefix, a
@@ -179,14 +195,9 @@ early_packed_word(nir_shader *nir, uint32_t cached)
       if (instr->type == nir_instr_type_load_const)
          continue;
       if (instr->type == nir_instr_type_alu) {
-         nir_alu_instr *alu = nir_instr_as_alu(instr);
-         if (alu->no_signed_wrap || alu->no_unsigned_wrap)
+         if (!tap_address_alu(nir_instr_as_alu(instr)))
             return false;
-         if (alu->op == nir_op_uge || alu->op == nir_op_ult || alu->op == nir_op_bcsel ||
-             alu->op == nir_op_imul || alu->op == nir_op_iadd || alu->op == nir_op_iand ||
-             alu->op == nir_op_ishl || alu->op == nir_op_ushr || alu->op == nir_op_mov)
-            continue;
-         return false;
+         continue;
       }
       if (instr->type != nir_instr_type_intrinsic)
          return false;
@@ -233,6 +244,134 @@ early_packed_word(nir_shader *nir, uint32_t cached)
       if (instr == end)
          break;
    }
+   return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
+/* Narrow output spans leave less independent arithmetic between a word
+ * fetch and its first use. Issue one guarded tap before the entry test
+ * when it can overlap nested control flow. Collect just its address DAG,
+ * never the intervening branches or any of their other memory accesses. */
+struct tap_address {
+   nir_block *entry;
+   uint32_t cached;
+   nir_instr *order[32];
+   unsigned count, budget;
+};
+
+static bool
+tap_dependency(nir_src *src, void *data)
+{
+   struct tap_address *a = data;
+   nir_instr *i = nir_def_instr(src->ssa);
+   if (i->block == a->entry)
+      return true;
+   for (unsigned j = 0; j < a->count; ++j)
+      if (a->order[j] == i)
+         return true;
+   /* Reserve before descending to bound both recursion and list size. */
+   if (!a->budget)
+      return false;
+   a->budget--;
+
+   if (i->type == nir_instr_type_alu) {
+      if (!tap_address_alu(nir_instr_as_alu(i)))
+         return false;
+   } else if (i->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(i);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_bindless_resource_ir3:
+         if (!nir_src_is_const(intr->src[0]))
+            return false;
+         break;
+      case nir_intrinsic_load_ubo: {
+         uint32_t byte;
+         if (!air_literal(intr->src[0].ssa, PIANO_DIRECT_AIR_STORAGE_UBO) ||
+             !tile_literal(intr->src[1].ssa, &byte) || nir_intrinsic_access(intr) ||
+             intr->def.bit_size != 32 || intr->num_components != 1 || byte % 16 != 8 ||
+             byte / 16 >= PIANO_DIRECT_BINDINGS || !(a->cached & (1u << (byte / 16))))
+            return false;
+         break;
+      }
+      case nir_intrinsic_load_ssbo: {
+         struct air_word word;
+         if (!air_literal(intr->src[1].ssa, 0) || !air_constant_word(intr, a->cached, &word))
+            return false;
+         break;
+      }
+      default:
+         return false;
+      }
+   } else if (i->type != nir_instr_type_load_const) {
+      return false;
+   }
+   if (!nir_foreach_src(i, tap_dependency, a))
+      return false;
+   a->order[a->count++] = i;
+   return true;
+}
+
+static bool
+early_branch_tap(nir_shader *nir, uint32_t cached)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_block *entry = nir_start_block(impl);
+   nir_if *clip = nir_block_get_following_if(entry);
+   if (!clip || nir_if_first_then_block(clip) == nir_if_last_then_block(clip))
+      return false;
+   nir_intrinsic_instr *tap[2];
+   unsigned n = 0;
+   bool packed = false, parameters = false;
+   nir_block *end = nir_if_first_else_block(clip);
+   for (nir_block *p = nir_if_first_then_block(clip); p != end; p = nir_block_cf_tree_next(p)) {
+      if (nir_block_get_following_loop(p))
+         return false;
+      nir_foreach_instr(i, p) {
+         if (i->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(i);
+         if (intr->intrinsic == nir_intrinsic_barrier ||
+             (nir_intrinsic_has_access(intr) && (nir_intrinsic_access(intr) & ACCESS_VOLATILE)))
+            return false;
+         if (intr->intrinsic != nir_intrinsic_load_ssbo)
+            continue;
+         if (nir_src_is_const(intr->src[1])) {
+            parameters |= intr->num_components > 1 &&
+                          nir_intrinsic_access(intr) == (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+            continue;
+         }
+         if (n == ARRAY_SIZE(tap) || !air_tap_word(intr, cached, &packed))
+            return false;
+         tap[n++] = intr;
+      }
+   }
+   /* A constant vector table or a packed reduction leaves useful work
+    * between issue and use. Two arms can also share an identical tap. */
+   if (!n || (n == 1 && !parameters && !(packed && nir->info.uses_control_barrier)))
+      return false;
+   if (n == 2) {
+      nir_cf_node *parent = tap[0]->instr.block->cf_node.parent;
+      if (parent->type != nir_cf_node_if || parent != tap[1]->instr.block->cf_node.parent ||
+          tap[0]->instr.block != nir_if_first_then_block(nir_cf_node_as_if(parent)) ||
+          tap[1]->instr.block != nir_if_first_else_block(nir_cf_node_as_if(parent)))
+         return false;
+      /* Compare the complete address expressions including swizzles.
+       * Leave load elimination to the following dominance-based CSE. */
+      struct output_match m = {_mesa_pointer_hash_table_create(NULL), 128, 0, clip};
+      bool same = output_equal(&m, &tap[0]->def, &tap[1]->def);
+      _mesa_hash_table_destroy(m.values, NULL);
+      if (!same)
+         return false;
+   }
+
+   struct tap_address a = {.entry = entry, .cached = cached};
+   a.budget = ARRAY_SIZE(a.order);
+   for (unsigned j = 0; j < n; ++j)
+      if (!nir_foreach_src(&tap[j]->instr, tap_dependency, &a))
+         return false;
+   for (unsigned j = 0; j < a.count; ++j)
+      nir_instr_move(nir_after_block(entry), a.order[j]);
+   for (unsigned j = 0; j < n; ++j)
+      nir_instr_move(nir_after_block(entry), &tap[j]->instr);
    return nir_progress(true, impl, nir_metadata_control_flow);
 }
 

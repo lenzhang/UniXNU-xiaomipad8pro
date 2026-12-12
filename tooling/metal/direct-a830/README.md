@@ -112,6 +112,14 @@ can reuse the two existing endpoint words, including their zero fallback.
 The compiler compares the assembled candidate with the original and
 keeps the original on a register, occupancy, scratch or size regression.
 
+For a nested branch with a constant vector table, a packed reduction
+or matching taps in both arms, `air_packed.h` can issue a guarded word
+read ahead of the entry test. This overlaps the fetch with independent
+work even when the output bounds check is short. Only proven integer
+address inputs, immutable storage lengths and cached first words move
+with it. The selected byte address still falls back to word zero on
+failure. Stores and result masks stay under their original predicates.
+
 After lowering, adjacent global dwords with the same checked base can
 use a single two-, three- or four-component operation. The vectorizer
 checks alignment, offsets, ordering and intervening accesses. Per-slot

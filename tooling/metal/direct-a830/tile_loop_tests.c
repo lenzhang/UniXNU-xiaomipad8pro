@@ -1662,6 +1662,71 @@ check_early(enum early_case kind)
    ralloc_free(b.shader);
 }
 
+enum branch_tap_case {
+   TAP_TABLE, TAP_PAIR, TAP_PACKED, TAP_OTHER_ARM, TAP_OTHER_SIZE, TAP_MISSING_VIEW,
+   TAP_BAD_OFFSET, TAP_WRAP, TAP_ORDERED, TAP_BARRIER, TAP_PHI, TAP_SMALL
+};
+
+static void
+check_branch_tap(enum branch_tap_case kind)
+{
+   nir_builder b = fixture();
+   bool pair = kind == TAP_PAIR || kind == TAP_OTHER_ARM;
+   bool packed = kind == TAP_PACKED;
+   b.shader->info.uses_control_barrier = packed;
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *desc = nir_bindless_resource_ir3(&b, 32, zero, .desc_set = PIANO_DIRECT_STORAGE_SET);
+   nir_def *stride = nir_bindless_resource_ir3(&b, 32, nir_imm_int(&b, 1),
+                                               .desc_set = PIANO_DIRECT_STORAGE_SET);
+   unsigned access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
+   nir_if *clip = nir_push_if(&b, nir_ult_imm(&b, x, 32));
+   if (!pair && !packed && kind != TAP_SMALL)
+      nir_load_ssbo(&b, 4, 32, stride, zero, .align_mul = 4, .access = access);
+   if (kind == TAP_BARRIER)
+      barrier(&b, nir_var_mem_global);
+   nir_def *input = x;
+   if (kind == TAP_PHI) {
+      nir_push_if(&b, nir_ine_imm(&b, x, 1));
+      nir_pop_if(&b, NULL);
+      input = nir_if_phi(&b, x, zero);
+   }
+   nir_if *inner = nir_push_if(&b, nir_ine_imm(&b, x, 0));
+   nir_def *word[2];
+   for (unsigned j = 0; j < (pair ? 2 : 1); ++j) {
+      if (j)
+         nir_push_else(&b, inner);
+      nir_def *pitch = nir_load_ssbo(&b, 1, 32, stride, zero, .align_mul = 4,
+                                     .access = access | (kind == TAP_ORDERED ? ACCESS_VOLATILE : 0));
+      nir_def *offset = nir_imul(&b, input, pitch);
+      if (kind == TAP_WRAP)
+         nir_def_as_alu(offset)->no_unsigned_wrap = true;
+      if (j && kind == TAP_OTHER_ARM)
+         offset = nir_iadd_imm(&b, offset, 1);
+      if (!packed)
+         offset = nir_ishl_imm(&b, offset, 2);
+      nir_def *len = test_ubo(&b, PIANO_DIRECT_AIR_STORAGE_UBO, kind == TAP_OTHER_SIZE ? 24 : 8, 1);
+      nir_def *valid = nir_ult(&b, offset, nir_iand_imm(&b, len, ~3u));
+      nir_def *addr = nir_bcsel(&b, valid, offset, kind == TAP_BAD_OFFSET ? x : zero);
+      if (packed)
+         addr = nir_iand_imm(&b, addr, ~3u);
+      word[j] = nir_load_ssbo(&b, 1, 32, desc, addr, .align_mul = 4, .access = access);
+      nir_store_shared(&b, nir_bcsel(&b, valid, word[j], zero), zero, .align_mul = 4);
+   }
+   nir_pop_if(&b, inner);
+   nir_pop_if(&b, clip);
+   bool move = kind == TAP_TABLE || kind == TAP_PAIR || packed;
+   nir_validate_shader(b.shader, "before early tap");
+   CHECK(early_branch_tap(b.shader, kind == TAP_MISSING_VIEW ? 1 : 3) == move);
+   for (unsigned j = 0; j < (pair ? 2 : 1); ++j)
+      CHECK((nir_def_block(word[j]) == nir_start_block(b.impl)) == move);
+   nir_opt_cse(b.shader);
+   if (pair)
+      CHECK(count_ops(&b, nir_intrinsic_load_ssbo) == (move ? 2 : 4));
+   nir_validate_shader(b.shader, "after early tap");
+   ralloc_free(b.shader);
+}
+
 static void
 check_subtract(unsigned mask, bool wrong_x, bool high_word)
 {
@@ -2142,6 +2207,8 @@ int main(void)
       check_tap_pair(kind);
    for (enum early_case kind = EARLY; kind <= EARLY_NO_VIEW; ++kind)
       check_early(kind);
+   for (enum branch_tap_case kind = TAP_TABLE; kind <= TAP_SMALL; ++kind)
+      check_branch_tap(kind);
    check_subtract(3, false, false);
    check_subtract(0x80005555, false, false);
    check_subtract(3, true, false);
