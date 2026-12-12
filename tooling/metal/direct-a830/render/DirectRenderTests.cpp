@@ -4,6 +4,7 @@
 #include "DirectRenderMock.hpp"
 #include "DirectScanoutPresenter.hpp"
 #include "../pm4.hpp"
+#include "../gfx/DirectGraphicsXR.h"
 
 #include "AdrenoPM4.h"
 #include "fd6_hw.h"
@@ -20,6 +21,8 @@
 #include <iostream>
 #include <map>
 #include <stdexcept>
+
+void xr_reference(const char* path);
 
 using namespace piano::a830;
 using namespace piano::a830::render;
@@ -329,6 +332,65 @@ void textured(std::span<const uint8_t> library, bool coherent)
         }};
     f.submit(commands, &present);
     require(swapped && f.transport->stats().imported_writes == 1, "render-target import in manifest");
+}
+
+void xr_draws(std::span<const uint8_t> library)
+{
+    char directory[] = "direct-xr-cache.XXXXXXXX";
+    require(mkdtemp(directory) && !setenv("PIANO_DIRECT_RENDER_CACHE_DIR", directory, 1),
+            "isolate XR10 variant cache");
+    const auto cleanup = std::shared_ptr<const void>(directory, [](const void* path) {
+        std::error_code error;
+        std::filesystem::remove_all(static_cast<const char*>(path), error);
+    });
+
+    using F = tex::Format;
+    const auto descriptor = pipeline(library, "xr_vs", "xr_fs", rop::PixelFormat::BGRA8Unorm);
+    const auto base = gfx::DirectGraphicsPipeline::compile(descriptor.vertex, descriptor.fragment, descriptor.formats);
+    const auto bgr = base.specialize_textures({0, GFX_XR_BGR << 6});
+    const auto bgra = base.specialize_textures({0, GFX_XR_BGRA << 6});
+    const auto fs = gfx::Program::Fragment;
+    require(!std::ranges::equal(base.program(fs).binary, bgr.program(fs).binary) &&
+            !std::ranges::equal(base.program(fs).binary, bgra.program(fs).binary) &&
+            !std::ranges::equal(bgr.program(fs).binary, bgra.program(fs).binary),
+            "ir3 distinguishes the two XR10 decodes and ordinary UNORM");
+    for (bool reopen : {false, true}) {
+        Fixture f;
+        RenderPass pass{.width = 64, .height = 32, .mode = Mode::Sysmem};
+        pass.colors[0] = color(f.engine.allocate(8192), 256);
+        RenderEncoder encoder(pass);
+        encoder.set_pipeline(f.engine.create_render_pipeline(descriptor));
+        encoder.fragment().samplers[1] = tex::SamplerSpec{.min_filter = tex::Filter::linear,
+                                                         .mag_filter = tex::Filter::linear};
+        auto texture = [&](F format, uint32_t code, unsigned bytes) {
+            const auto image = iosurface(f.engine, 17, 5, code, bytes);
+            auto layout = tex::TextureLayout::create({.format = format, .width = 17, .height = 5,
+                .linear_import = tex::LinearImport{image.pitch}});
+            return SampledTexture{{image.buffer}, layout, {}};
+        };
+        auto narrow = texture(F::bgr10_xr, 'w30r', 4);
+        auto wide = texture(F::bgra10_xr, 'w40a', 8);
+        auto ordinary = texture(F::bgr10a2_unorm, 'l10r', 4);
+        for (auto* input : {&ordinary, &narrow, &wide, &narrow, &ordinary}) {
+            encoder.fragment().textures[3] = *input;
+            // Stale bindings on unused slots and stages must not specialize the draw.
+            encoder.fragment().textures[1] = wide;
+            encoder.vertex().textures[3] = narrow;
+            encoder.draw({.vertex_count = 3, .instance_count = 1});
+        }
+        const auto commands = f.engine.encode(encoder);
+        const auto regs = draw_registers(commands.streams().front());
+        const auto shader = [&](size_t i) { return regs.at(i).at(REG_A6XX_SP_PS_BASE); };
+        require(regs.size() == 5 && shader(0) != shader(1) && shader(0) != shader(2) &&
+                shader(1) != shader(2) && shader(1) == shader(3) && shader(0) == shader(4),
+                "draw snapshots select and reuse the correct resident fragment program");
+        auto stats = f.engine.cache_stats();
+        require(stats.translations == (reopen ? 0 : 1) && stats.compilations == (reopen ? 0 : 3) &&
+                stats.hits == (reopen ? 4 : 1), "separate XR10 memory and disk cache entries");
+        f.submit(commands);
+        require(!f.transport->stats().blits && !f.transport->stats().imported_writes,
+                "sampling XR10 requires no blit or source write");
+    }
 }
 
 void hdr(std::span<const uint8_t> library, std::span<const std::byte> kernels)
@@ -845,6 +907,10 @@ int main(int argc, char* argv[])
             if (scenario == "textured") {
                 for (bool coherent : {false, true})
                     textured(library, coherent);
+            }
+            else if (scenario == "xr10") {
+                xr_reference(argv[2]);
+                xr_draws(library);
             }
             else if (scenario == "hdr") {
                 const auto kernels = read_file(argv[4]);

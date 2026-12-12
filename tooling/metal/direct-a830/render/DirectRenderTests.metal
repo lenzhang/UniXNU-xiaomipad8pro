@@ -87,3 +87,14 @@ vertex Varying budget_vs(Vertex in [[stage_in]]) {
 fragment float4 budget_fs(Varying in [[stage_in]]) {
     return float4(immediate_chain(in.uv.x, in.uv.y), in.uv, 1);
 }
+
+// Quarter-texel steps include every center and all 2x2 bilinear neighborhoods.
+vertex float4 xr_vs(uint id [[vertex_id]]) {
+    return float4(id == 1 ? 3.0f : -1.0f, id == 2 ? 3.0f : -1.0f, 0, 1);
+}
+
+fragment float4 xr_fs(float4 position [[position]], texture2d<float> image [[texture(3)]],
+                      sampler filtering [[sampler(1)]]) {
+    float2 uv = ((position.xy - 0.5f) * 0.25f + 0.5f) / 32.0f;
+    return image.sample(filtering, uv);
+}
