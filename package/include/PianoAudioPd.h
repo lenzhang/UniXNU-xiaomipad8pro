@@ -10,6 +10,9 @@
 typedef struct {
     const uint8_t *data;
     uint32_t bytes;
+    int32_t stage, error;  /* FastRPC stage and failure code, atomic */
+    uint32_t opens, reads;
+    uint64_t served;       /* bytes supplied to the DSP loader */
     int listening;  /* atomic, 1 once the audio PD listener is running */
 } PianoAudioPd;
 

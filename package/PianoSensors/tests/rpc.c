@@ -1144,8 +1144,11 @@ static void audio_pd(void)
     CHECK(ssr_core_audio(&core, 12, ARENA_PA, HEAP_BYTES) < 0);
     CHECK(ssr_core_audio(&core, 12, 0xfffff000u, HEAP_BYTES) < 0);
     CHECK(ssr_core_audio(&core, 0, AUDIO_HEAP, HEAP_BYTES) < 0);
-    pack_bytes = (const uint8_t *)"module\0bytes";
-    pack_length = 12;
+    // Exercise binary reads across bounce boundaries and multiple calls.
+    static uint8_t module[7 * SSR_BOUNCE + 42111];
+    for (unsigned i = 0; i < sizeof module; ++i) module[i] = (uint8_t)(i * 29u + (i >> 16));
+    pack_bytes = module;
+    pack_length = sizeof module;
     CHECK(!ssr_core_audio(&core, pack_length, AUDIO_HEAP, HEAP_BYTES));
     pthread_create(&thread, 0, service, 0);
     ssr_core_channel(&core, 1);
@@ -1153,7 +1156,15 @@ static void audio_pd(void)
     uint32_t std, fd, got, eof;
     CHECK(!remotectl_open("apps_std", &std));
     CHECK(!std_fopen_env("ADSP_LIBRARY_PATH", PIANO_FLUENCE_SO, "rb", &fd));
-    CHECK(!std_fread(fd, 20, &got, &eof) && got == 12 && eof && !memcmp(reply.out[1], pack_bytes, 12));
+    uint32_t offset = 0;
+    do {
+        CHECK(!std_fread(fd, SSR_BOUNCE + 1, &got, &eof) && got && got <= pack_length - offset);
+        CHECK(!memcmp(reply.out[1], pack_bytes + offset, got));
+        offset += got;
+    } while (!eof);
+    CHECK(offset == pack_length && core.status.bytes == pack_length);
+    CHECK(!std_fseek(fd, 0, 0));
+    CHECK(!std_fread(fd, 64, &got, &eof) && got == 64 && !eof && !memcmp(reply.out[1], pack_bytes, 64));
     CHECK(!std_one(3, fd));
     CHECK(!std_fopen(PIANO_FLUENCE_PATH, "rb", &fd) && !std_one(3, fd));
     CHECK(!std_fopen(PIANO_FLUENCE_SO, "rb", &fd) && !std_one(3, fd));

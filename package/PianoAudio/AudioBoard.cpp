@@ -77,6 +77,14 @@ void boardRequestFluence()
   if (gPd.data) pdInput(2);
 }
 
+void boardFluenceState(char *line, size_t size)
+{
+  snprintf(line, size, "pd-stage %d pd-error %d opens %u reads %u bytes %llu",
+           __atomic_load_n(&gPd.stage, __ATOMIC_ACQUIRE), __atomic_load_n(&gPd.error, __ATOMIC_ACQUIRE),
+           __atomic_load_n(&gPd.opens, __ATOMIC_ACQUIRE), __atomic_load_n(&gPd.reads, __ATOMIC_ACQUIRE),
+           (unsigned long long)__atomic_load_n(&gPd.served, __ATOMIC_ACQUIRE));
+}
+
 namespace {
 
 inline uint32_t rd32(uintptr_t a)

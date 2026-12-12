@@ -612,11 +612,12 @@ int micNsState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     if (!gLive || !gShared) return ENXIO;
     const int *listener = gLive->ops.mic_ns_listener;
     const char *step = __atomic_load_n(&gShared->mic_ns_last_failure, __ATOMIC_ACQUIRE);
-    char line[256];
-    snprintf(line, sizeof line, "request %d ready %d listener %d active %d last-error %d status %#x step %s",
+    char pd[128], line[384];
+    pianoaudio::boardFluenceState(pd, sizeof pd);
+    snprintf(line, sizeof line, "request %d ready %d listener %d active %d %s last-error %d status %#x step %s",
              __atomic_load_n(&gShared->mic_ns, __ATOMIC_ACQUIRE), gLive->ns_ready,
              listener ? __atomic_load_n(listener, __ATOMIC_ACQUIRE) : -2,
-             __atomic_load_n(&gShared->mic_ns_active, __ATOMIC_ACQUIRE),
+             __atomic_load_n(&gShared->mic_ns_active, __ATOMIC_ACQUIRE), pd,
              __atomic_load_n(&gShared->mic_ns_last_error, __ATOMIC_ACQUIRE),
              __atomic_load_n(&gShared->mic_ns_last_status, __ATOMIC_ACQUIRE), step ? step : "-");
     return SYSCTL_OUT(req, line, strlen(line) + 1);

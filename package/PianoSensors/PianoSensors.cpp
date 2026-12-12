@@ -776,7 +776,14 @@ bool audioListen(PianoAudioPd *pd)
       }
       if (piano_adsp_quiet() || guardState() != SG_RUN) {audioWait(nullptr, 100); continue;}
     }
-    if (!ssr_core_step(core)) break;
+    const bool more = ssr_core_step(core);
+    const auto &s = core->status;
+    __atomic_store_n(&pd->error, s.error, __ATOMIC_RELEASE);
+    __atomic_store_n(&pd->opens, s.opens, __ATOMIC_RELEASE);
+    __atomic_store_n(&pd->reads, s.reads, __ATOMIC_RELEASE);
+    __atomic_store_n(&pd->served, s.bytes, __ATOMIC_RELEASE);
+    __atomic_store_n(&pd->stage, s.stage, __ATOMIC_RELEASE);
+    if (!more) break;
   }
   note("audio-pd: stopped at %d error %d, opens %u reads %u bytes %llu", core->status.stage, core->status.error,
        core->status.opens, core->status.reads, (unsigned long long)core->status.bytes);
