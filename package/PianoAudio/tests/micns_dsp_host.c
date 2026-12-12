@@ -11,8 +11,8 @@
 //   - the plan against a DSP model that reads every out-of-band payload from the parameter area: the order (the device-pp opened
 //     between the mic device and the capture stream, the stream's open carrying no MIC_LOG link, prepared and started between
 //     mic and capture), every file parameter sent exactly once (in band or out of band), the stop in exact reverse (the
-//     device-pp stopped and closed between the stream and the device); a refusal at the device-pp OPEN and at its START (and at
-//     the first PRM request) undoes exactly what was done, after which a fresh plan builds and runs (the Mic's fallback retry);
+//     device-pp stopped and closed between the stream and the device); a refusal at each forward command undoes exactly
+//     what was done, after which a fresh plan builds and runs;
 //   - the passthrough control: ar_mic_live_steps untouched by this module (the same fourteen steps, no device-pp among them);
 //     the plan refused without a valid file; the duplex-hold prefixes of the device-pp plan, EXECUTED (skip 2 and skip 3 PRM
 //     steps: every parameter still sent exactly once, no out-of-bounds chunk index — the held steps shift, the chunk table does not);
@@ -585,12 +585,10 @@ int main(void)
     testCaptureLink();
     testPlan();
     testHeld();
-    testFail(7);    // the device-pp GRAPH_OPEN refused
-    unsigned start_ns = 0;
-    for (unsigned i = 0; i < g_p.step_count && strcmp(g_p.steps[i].name, "start device-pp"); ++i)
-        start_ns += g_p.steps[i].build != 0;   // locals produce no packet, the DSP counts commands
-    testFail((int)start_ns);        // its START refused
-    testFail(0);                    // the first PRM request refused
+    unsigned commands = 0;
+    for (unsigned i = 0; i < g_p.step_count; ++i)
+        commands += g_p.steps[i].build != 0;   // locals produce no packet, the DSP counts commands
+    for (unsigned i = 0; i < commands; ++i) testFail((int)i);
     testPassthrough();
     printf("PASS micns_dsp_host: %u checks\n", checks);
     return 0;
