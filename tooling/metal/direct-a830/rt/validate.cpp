@@ -123,9 +123,13 @@ bool validate_bvh(std::span<const std::byte> image, uint64_t iova, unsigned kind
         iova > UINT64_MAX - image.size() || (kind != PIANO_RT_BLAS && kind != PIANO_RT_TLAS))
         return false;
     const auto header = read_record<tu_accel_struct_header>(image, 0);
-    if (header.self_ptr != iova || header.bvh_ptr < iova || header.compacted_size != image.size())
+    if (header.self_ptr != iova || header.bvh_ptr < iova || header.compacted_size < AS_RECORD_SIZE ||
+        header.compacted_size > image.size())
         return false;
 
+    // Metal binds the allocation, which may include alignment padding. Only
+    // the compacted prefix belongs to the tree and may satisfy an offset.
+    image = image.first(size_t(header.compacted_size));
     const size_t root = header.bvh_ptr - iova;
     if (root % AS_NODE_SIZE || !fits(image.size(), root, AS_NODE_SIZE) ||
         (image.size() - root) % AS_NODE_SIZE)

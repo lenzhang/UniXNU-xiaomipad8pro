@@ -340,11 +340,18 @@ AccelerationStructure::AccelerationStructure(Buffer storage, size_t offset, size
 std::shared_ptr<const AccelerationStructure> AccelerationStructure::from_gpu_build(
     Buffer storage, bool top_level, std::shared_ptr<const void> lifetime)
 {
+    return from_gpu_build(std::move(storage), top_level, std::move(lifetime), {});
+}
+
+std::shared_ptr<const AccelerationStructure> AccelerationStructure::from_gpu_build(
+    Buffer storage, bool top_level, std::shared_ptr<const void> lifetime, Buffer blas_heap)
+{
     const size_t length = storage.size();
     if (length < sizeof(tu_accel_struct_header) || storage.gpu_address() % header_alignment)
         throw std::invalid_argument("invalid native acceleration structure storage");
     auto structure = std::shared_ptr<AccelerationStructure>(
         new AccelerationStructure(std::move(storage), 0, length, top_level));
+    structure->blas_heap_ = std::move(blas_heap);
     structure->lifetime_ = std::move(lifetime);
     return structure;
 }

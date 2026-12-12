@@ -139,6 +139,11 @@ void layout_test()
         return {};
     };
     REQUIRE(validate_bvh(top, tlas->gpu_resource_id(), PIANO_RT_TLAS, resolve));
+    auto padded = top;
+    padded.resize(top.size() + 256, std::byte{0xcd});
+    REQUIRE(validate_bvh(padded, tlas->gpu_resource_id(), PIANO_RT_TLAS, resolve));
+    padded.resize(top.size() - 1);
+    REQUIRE(!validate_bvh(padded, tlas->gpu_resource_id(), PIANO_RT_TLAS, resolve));
     keep_aabb = false;
     REQUIRE(!validate_bvh(top, tlas->gpu_resource_id(), PIANO_RT_TLAS, resolve));
     keep_aabb = true;

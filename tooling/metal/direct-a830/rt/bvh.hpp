@@ -42,6 +42,8 @@ class AccelerationStructure : public std::enable_shared_from_this<AccelerationSt
 public:
     static std::shared_ptr<const AccelerationStructure> from_gpu_build(
         Buffer storage, bool top_level, std::shared_ptr<const void> lifetime);
+    static std::shared_ptr<const AccelerationStructure> from_gpu_build(
+        Buffer storage, bool top_level, std::shared_ptr<const void> lifetime, Buffer blas_heap);
     uint64_t gpu_resource_id() const;
     size_t compacted_size() const;
     Binding bind(unsigned slot) const;
@@ -50,7 +52,7 @@ public:
 private:
     AccelerationStructure(Buffer storage, size_t offset, size_t length, bool top_level);
     AccelerationStructure(const AccelerationStructure&) = delete;
-    Buffer storage_;
+    Buffer storage_, blas_heap_;
     size_t offset_;
     size_t length_;
     bool top_level_;
