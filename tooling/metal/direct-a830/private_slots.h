@@ -277,19 +277,42 @@ private_array_child(nir_src *use)
    return child->deref_type == nir_deref_type_array && use == &child->parent;
 }
 
-/* ir3 budgets up to four indirect arrays plus a vec4 when a workgroup
- * must be resident at a barrier. If those arrays already require private
- * memory, leaving a large one live can also spill unrelated loop state.
- * Pack the complete set only when it fits in the same 512-byte unit.
- * Keep each access and every index clamp, including the last element. */
+/* Bound the search even for cyclic phis. A select can pick either
+ * input, including on unordered floating point comparisons. */
 static bool
-pack_private_arrays(nir_shader *nir, unsigned reg_bytes)
+private_index_fits(nir_def *index, unsigned length, unsigned *budget)
 {
-   if (reg_bytes >= 512 || !nir->info.uses_control_barrier || nir->scratch_size)
+   if (!*budget || !index || index->num_components != 1 || index->bit_size != 32)
       return false;
+   --*budget;
+   if (nir_def_is_const(index))
+      return nir_scalar_as_uint(nir_get_scalar(index, 0)) < length;
+   if (nir_def_instr_type(index) == nir_instr_type_phi) {
+      nir_foreach_phi_src(src, nir_instr_as_phi(nir_def_instr(index)))
+         if (!private_index_fits(src->src.ssa, length, budget))
+            return false;
+      return true;
+   }
+   if (!nir_def_is_alu(index))
+      return false;
+   nir_alu_instr *alu = nir_def_as_alu(index);
+   if (alu->op == nir_op_umin)
+      return private_index_fits(alu->src[1].src.ssa, length, budget);
+   return alu->op == nir_op_bcsel &&
+          private_index_fits(alu->src[1].src.ssa, length, budget) &&
+          private_index_fits(alu->src[2].src.ssa, length, budget);
+}
+
+struct private_arrays {
+   nir_variable *vars[4];
+   unsigned count, bytes;
+};
+
+/* Collect only direct, nonescaping scalar array accesses. */
+static bool
+bounded_private_arrays(nir_shader *nir, unsigned max_bytes, struct private_arrays *set)
+{
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   nir_variable *arrays[4];
-   unsigned count = 0, total = 0;
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_deref)
@@ -312,14 +335,8 @@ pack_private_arrays(nir_shader *nir, unsigned reg_bytes)
             return false;
          unsigned length = glsl_get_length(parent);
          nir_def *index = d->arr.index.ssa;
-         bool constant = nir_def_is_const(index);
-         if (!constant) {
-            if (!nir_def_is_alu(index) || nir_def_as_alu(index)->op != nir_op_umin)
-               return false;
-            index = nir_def_as_alu(index)->src[1].src.ssa;
-         }
-         if (index->num_components != 1 || !nir_def_is_const(index) ||
-             nir_scalar_as_uint(nir_get_scalar(index, 0)) >= length)
+         unsigned budget = 16;
+         if (!private_index_fits(index, length, &budget))
             return false;
          nir_foreach_use_including_if(use, &d->def) {
             if (nir_src_is_if(use))
@@ -335,33 +352,60 @@ pack_private_arrays(nir_shader *nir, unsigned reg_bytes)
                 use != &intr->src[0] || nir_intrinsic_access(intr))
                return false;
          }
-         if (constant)
+         if (nir_def_is_const(index))
             continue;
          nir_variable *var = nir_deref_instr_get_variable(d);
          unsigned i = 0;
-         while (i < count && arrays[i] != var)
+         while (i < set->count && set->vars[i] != var)
             ++i;
-         if (i < count)
+         if (i < set->count)
             continue;
-         if (!var || count == ARRAY_SIZE(arrays))
+         if (!var || set->count == ARRAY_SIZE(set->vars))
             return false;
          const glsl_type *type = var->type;
          unsigned bytes = 4;
          while (glsl_type_is_array(type)) {
             unsigned n = glsl_get_length(type);
-            if (!n || n > 512 / bytes)
+            if (!n || n > max_bytes / bytes)
                return false;
             bytes *= n;
             type = glsl_get_array_element(type);
          }
          if (!glsl_type_is_scalar(type) || glsl_get_bit_size(type) != 32)
             return false;
-         arrays[count++] = var;
-         total += bytes;
+         set->vars[set->count++] = var;
+         set->bytes += bytes;
       }
    }
-   if (count < 2 || total > 512 || total + 16 <= reg_bytes)
+   return set->count != 0;
+}
+
+/* Replace tiny indexed private vectors with a tree of direct accesses.
+ * The original index is always a valid leaf. Preserve access order so
+ * two stores to the same selected component still have last-writer wins. */
+static bool
+lower_private_vectors(nir_shader *nir)
+{
+   struct private_arrays set = {0};
+   if (nir->info.shared_size || !bounded_private_arrays(nir, 16, &set))
       return false;
+   return nir_lower_indirect_derefs_to_if_else_trees(nir, nir_var_function_temp, 4);
+}
+
+/* ir3 budgets up to four indirect arrays plus a vec4 when a workgroup
+ * must be resident at a barrier. If those arrays already require private
+ * memory, leaving a large one live can also spill unrelated loop state.
+ * Pack the complete set only when it fits in the same 512-byte unit.
+ * Keep each access and every index clamp, including the last element. */
+static bool
+pack_private_arrays(nir_shader *nir, unsigned reg_bytes)
+{
+   struct private_arrays set = {0};
+   if (reg_bytes >= 512 || !nir->info.uses_control_barrier || nir->scratch_size ||
+       !bounded_private_arrays(nir, 512, &set) || set.count < 2 ||
+       set.bytes > 512 || set.bytes + 16 <= reg_bytes)
+      return false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_foreach_function_temp_variable(var, impl)
       var->data.pass_flags = 0;
    return nir_lower_vars_to_scratch(nir, 0, glsl_get_natural_size_align_bytes,

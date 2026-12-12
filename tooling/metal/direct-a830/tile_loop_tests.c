@@ -430,6 +430,27 @@ check_vote(enum vote_case kind, unsigned size)
 }
 
 static void
+check_private_select(unsigned n, unsigned x, unsigned y, bool ordered)
+{
+   nir_builder b = fixture();
+   b.shader->info.shared_size = 0;
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *index = nir_bcsel(&b, nir_ine_imm(&b, lane, 0), nir_imm_int(&b, x), nir_imm_int(&b, y));
+   nir_variable *var = nir_local_variable_create(b.impl, glsl_array_type(glsl_uint_type(), n, 0), "values");
+   nir_deref_instr *item = nir_build_deref_array(&b, nir_build_deref_var(&b, var), index);
+   nir_store_deref(&b, item, lane, 1);
+   nir_def *load = nir_load_deref(&b, item);
+   if (ordered)
+      nir_intrinsic_set_access(nir_def_as_intrinsic(load), ACCESS_VOLATILE);
+   nir_iadd(&b, lane, load);
+   bool expect = !ordered && n <= 4 && x < n && y < n;
+   CHECK(lower_private_vectors(b.shader) == expect);
+   CHECK(count_ops(&b, nir_intrinsic_load_deref) == (expect ? n : 1));
+   CHECK(count_ops(&b, nir_intrinsic_store_deref) == (expect ? n : 1));
+   ralloc_free(b.shader);
+}
+
+static void
 check_pack(unsigned n, unsigned budget, bool bounded, bool ordered, bool expect)
 {
    nir_builder b = fixture();
@@ -659,6 +680,12 @@ int main(void)
    for (enum vote_case kind = DEDICATED; kind <= INTERPOSED; ++kind)
       for (unsigned size = 32; size <= 512; size += 32)
          check_vote(kind, size);
+   for (unsigned n = 2; n <= 5; ++n)
+      for (unsigned x = 0; x <= n; ++x)
+         for (unsigned y = 0; y <= n; ++y) {
+            check_private_select(n, x, y, false);
+            check_private_select(n, x, y, true);
+         }
    check_pack(64, 384, true, false, true);
    check_pack(65, 384, true, false, false);
    check_pack(46, 384, true, false, false);
