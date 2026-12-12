@@ -71,6 +71,7 @@ clang -arch arm64 -O3 -Wall -Wextra -Werror oryon_tlb_lat_probe.c -o tlb
 ./tlb
 ./tlb --json > latency.json
 ./tlb --copy-sweep --json > copy.json
+./tlb --density-sweep --json > density.json
 python3 test-oryon-tlb-lat-probe.py -v
 ```
 
@@ -91,6 +92,16 @@ Sanitizers affect timing, fault counts and libc calls.
   very different data footprints. No subtraction isolates a stage-2 miss.
   `cycles_est` assumes one cycle per dependent ADD and uses the mean of
   adjacent 200,000-ADD samples. Check CPU endpoints and both MHz estimates.
+- **density** is an optional matched chase. It first populates a single
+  256 MiB mapping, then measures seven spans down to 4 MiB and back. Each
+  point visits the same shuffled 65,536 nodes with the same low 12 address
+  bits per node. One through 64 distinct 64-byte slots in each 4 KiB region
+  keep the active line count fixed on Piano. Check the reported native page
+  and line sizes before interpreting other machines. On a 128-byte line
+  two slots may share a line. Each point warms one lap and times four.
+  Compare both directions, CPU endpoints, fault deltas and estimated MHz.
+  Allocation reuse reduces variation, but cache indexing, physical placement,
+  prefetch and nested translation can still affect the curve.
 - **touch** writes one byte per 4096 bytes. `span_gbs` counts address span
   in decimal GB/s. `ns_fault` divides elapsed time by the task fault delta
   and is -1 for zero or unavailable counts. `faults=-1` means unavailable.

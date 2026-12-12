@@ -101,13 +101,16 @@ __attribute__((noinline)) static double mhz(void)
 
 struct node { struct node *next; };
 
-static size_t offset(size_t i, size_t stride)
+static size_t offset(size_t i, size_t stride, size_t per4k)
 {
+    // Density sweep only. Keep each node's low 12 bits invariant. Multiplication
+    // by an odd number permutes all 64 slots, so each group fits without aliases.
+    if (per4k) return (i / per4k) * 4096 + ((i * 37) & 63) * 64;
     // Avoid concentrating sparse loads in one cache set. All offsets are 64 B aligned.
     return i * stride + (stride == 4096 ? ((i * 37) & 63) * 64 : 0);
 }
 
-static struct node *ring(char *base, size_t count, size_t stride)
+static struct node *ring(char *base, size_t count, size_t stride, size_t per4k)
 {
     uint32_t *order = malloc(count * sizeof(*order));
     if (!order) {
@@ -123,9 +126,9 @@ static struct node *ring(char *base, size_t count, size_t stride)
         if (j != i) order[i] = order[j];
         order[j] = (uint32_t)i;
     }
-    struct node *head = (void *)(base + offset(order[0], stride)), *p = head;
+    struct node *head = (void *)(base + offset(order[0], stride, per4k)), *p = head;
     for (size_t i = 1; i < count; ++i) {
-        p->next = (void *)(base + offset(order[i], stride));
+        p->next = (void *)(base + offset(order[i], stride, per4k));
         p = p->next;
     }
     p->next = head;
@@ -150,7 +153,7 @@ static void chase(const char *name, size_t span, size_t stride, size_t count)
 {
     size_t bytes = count * stride;
     char *base = mapping(bytes);
-    struct node *p = ring(base, count, stride);
+    struct node *p = ring(base, count, stride, 0);
     // Four nodes at 16 KiB / 4 KiB. Time an integral number of laps even there.
     size_t loads = ((131072 + count - 1) / count) * count;
     check(walk(p, count) == p, "warm lap");
@@ -196,6 +199,47 @@ static int64_t faults(void)
     mach_msg_type_number_t count = TASK_EVENTS_INFO_COUNT;
     kern_return_t kr = task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&events, &count);
     return kr == KERN_SUCCESS ? events.faults : -1;
+}
+
+static void density_sweep(void)
+{
+    // Start sparse to populate all regions. Reuse the same mapping and
+    // permutation in both directions. No stores or counter queries in walk().
+    const size_t count = 65536, bytes = 4096 * count, loads = 4 * count;
+    char *base = mapping(bytes);
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int k = 0; k <= 6; ++k) {
+            size_t per4k = 1u << (pass ? 6 - k : k);
+            size_t span = bytes / per4k;
+            struct node *p = ring(base, count, 0, per4k);
+            check(walk(p, count) == p, "density warm lap");
+            int64_t f0 = faults();
+            int before = cpu();
+            double pre = mhz();
+            uint64_t start = now();
+            struct node *last = walk(p, loads);
+            double ns = elapsed(start) / loads;
+            double post = mhz();
+            int after = cpu();
+            int64_t f1 = faults();
+            check(last == p && ns > 0 && pre > 0 && post > 0, "density timed laps");
+            row("density", pass ? "expand" : "contract");
+            field("slots_per_4k", per4k);
+            field("span_kib", span / 1024);
+            field("nodes", count);
+            field("pages", (span + page - 1) / page);
+            field("loads", loads);
+            field("faults", f0 >= 0 && f1 >= f0 ? f1 - f0 : -1);
+            field("cpu_before", before);
+            field("cpu_after", after);
+            field("pre_mhz", pre);
+            field("post_mhz", post);
+            field("ns_load", ns);
+            field("cycles_est", ns * (pre + post) / 2000);
+            end();
+        }
+    }
+    check(!munmap(base, bytes), "unmap density sweep");
 }
 
 static double touch(volatile unsigned char *buf, size_t bytes, const char *mode, unsigned pass)
@@ -707,11 +751,11 @@ static void self_test(void)
         for (size_t n = 4; n <= 3072; n *= 2) {
             size_t count = n == 2048 ? 3072 : n;
             char *base = mapping(count * stride);
-            struct node *head = ring(base, count, stride), *p = head;
+            struct node *head = ring(base, count, stride, 0), *p = head;
             bool ok = true;
             for (size_t j = 0; j < count; ++j) {
                 size_t pos = (uintptr_t)p - (uintptr_t)base;
-                if (pos >= count * stride || pos != offset(pos / stride, stride) ||
+                if (pos >= count * stride || pos != offset(pos / stride, stride, 0) ||
                     (j && p == head)) {
                     ok = false;
                     break;
@@ -723,6 +767,17 @@ static void self_test(void)
             ++cases;
         }
     }
+    for (size_t n = 1; n <= 64; n *= 2) {
+        uint64_t seen = 0;
+        for (size_t i = 0; i < 65536; ++i) {
+            size_t pos = offset(i, 0, n);
+            uint64_t bit = UINT64_C(1) << ((pos / 64) & 63);
+            if (!(i % n)) seen = 0;
+            check(pos / 4096 == i / n && !(seen & bit) &&
+                  pos % 4096 == offset(i, 4096, 0) % 4096, "density layout");
+            seen |= bit;
+        }
+    }
     row("test", "rings");
     field("cases", cases);
     field("failures", failures);
@@ -731,13 +786,14 @@ static void self_test(void)
 
 int main(int argc, char **argv)
 {
-    bool test = false, copies = false;
+    bool test = false, copies = false, density = false;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--json")) json = true;
-        else if (!strcmp(argv[i], "--self-test") && !copies) test = true;
-        else if (!strcmp(argv[i], "--copy-sweep") && !test) copies = true;
+        else if (!strcmp(argv[i], "--self-test") && !copies && !density) test = true;
+        else if (!strcmp(argv[i], "--copy-sweep") && !test && !density) copies = true;
+        else if (!strcmp(argv[i], "--density-sweep") && !test && !copies) density = true;
         else {
-            fprintf(stderr, "usage %s [--json] [--self-test | --copy-sweep]\n", argv[0]);
+            fprintf(stderr, "usage %s [--json] [--self-test | --copy-sweep | --density-sweep]\n", argv[0]);
             return 2;
         }
     }
@@ -765,6 +821,8 @@ int main(int argc, char **argv)
         self_test();
     } else if (copies) {
         copy_sweep();
+    } else if (density) {
+        density_sweep();
     } else {
         primitives();
         vm_tests();

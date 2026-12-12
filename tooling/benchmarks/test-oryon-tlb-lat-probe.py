@@ -38,6 +38,20 @@ class Probe(unittest.TestCase):
         self.assertEqual(by_name["edges"]["bzero_cases"], 128)
         self.assertTrue(all(r["failures"] == 0 for r in by_name.values()))
 
+        density = [r for r in json.loads(self.run_probe("--density-sweep", "--json"))
+                   if r["kind"] == "density"]
+        slots = [1 << i for i in range(7)]
+        self.assertEqual([(r["name"], r["slots_per_4k"]) for r in density],
+                         [("contract", n) for n in slots] + [("expand", n) for n in reversed(slots)])
+        for r in density:
+            self.assertEqual(r["nodes"], 65536)
+            self.assertEqual(r["loads"], r["nodes"] * 4)
+            self.assertEqual(r["span_kib"] * 1024 * r["slots_per_4k"], 256 * MIB)
+            self.assertEqual(r["pages"] * os.sysconf("SC_PAGE_SIZE"), r["span_kib"] * 1024)
+            self.assertGreaterEqual(r["faults"], -1)
+            self.assertGreater(r["ns_load"], 0)
+            self.assertGreater(r["cycles_est"], 0)
+
         copies = [r for r in json.loads(self.run_probe("--json", "--copy-sweep"))
                   if r["kind"] == "copy"]
         expected = {(op, n, skew, trial)
