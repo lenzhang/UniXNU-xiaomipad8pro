@@ -40,7 +40,7 @@ storage_offset(nir_scalar s, const uint16_t local[3], unsigned *budget,
    *out = (struct piano_direct_extent){0};
    if (nir_scalar_is_const(s)) {
       out->end = nir_scalar_as_uint(s);
-      return true;
+      return out->end <= INT32_MAX;
    }
    if (nir_scalar_is_intrinsic(s) && s.comp < 3) {
       switch (nir_scalar_intrinsic_op(s)) {
@@ -72,7 +72,7 @@ storage_offset(nir_scalar s, const uint16_t local[3], unsigned *budget,
       return false;
    nir_op op = nir_scalar_alu_op(s);
    if (op != nir_op_iadd && op != nir_op_imul && op != nir_op_ishl &&
-       op != nir_op_bcsel && op != nir_op_umax)
+       op != nir_op_ushr && op != nir_op_bcsel && op != nir_op_umax)
       return false;
    nir_scalar x = nir_scalar_chase_alu_src(s, op == nir_op_bcsel ? 1 : 0);
    nir_scalar y = nir_scalar_chase_alu_src(s, op == nir_op_bcsel ? 2 : 1);
@@ -83,12 +83,20 @@ storage_offset(nir_scalar s, const uint16_t local[3], unsigned *budget,
    }
    if (!storage_offset(x, local, budget, out))
       return false;
-   if (op == nir_op_imul || op == nir_op_ishl) {
+   if (op == nir_op_imul || op == nir_op_ishl || op == nir_op_ushr) {
       if (!nir_scalar_is_const(y))
          return false;
       uint64_t n = nir_scalar_as_uint(y);
-      if (n > UINT32_MAX || (op == nir_op_ishl && n >= 32))
+      if (n > INT32_MAX || (op != nir_op_imul && n >= 32))
          return false;
+      if (op == nir_op_ushr) {
+         /* Round each nonnegative coefficient up. In particular do
+          * not truncate the per-group contribution of subword reads. */
+         out->end >>= n;
+         for (unsigned i = 0; i < 3; ++i)
+            out->stride[i] = ((uint64_t)out->stride[i] + (1u << n) - 1) >> n;
+         return true;
+      }
       return extent_scale(out, op == nir_op_ishl ? 1u << n : (uint32_t)n, 0);
    }
    struct piano_direct_extent rhs;

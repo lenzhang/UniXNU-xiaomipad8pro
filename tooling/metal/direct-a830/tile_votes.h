@@ -126,7 +126,7 @@ tile_uses_subgroups(nir_function_impl *impl)
  * between the joins, and an invocation skipping a workgroup rendezvous
  * would already violate the execution scope of the original barriers. */
 static bool
-lower_tile_votes(nir_shader *nir, unsigned wave, unsigned limit, bool linear)
+lower_tile_votes(nir_shader *nir, unsigned wave, unsigned limit, bool linear, bool packed_records)
 {
    const uint16_t *local = nir->info.workgroup_size;
    uint64_t size = (uint64_t)local[0] * local[1] * local[2];
@@ -150,6 +150,11 @@ lower_tile_votes(nir_shader *nir, unsigned wave, unsigned limit, bool linear)
       if (isolated) {
          if (waves * 4 > bytes)
             return false;
+      } else if (packed_records && waves == 2 && bytes >= 12) {
+         /* The record pass checked every suffix access. Both record
+          * exchanges and votes finish with a workgroup join, and every
+          * new exchange overwrites all records before reading them. */
+         temp = bytes - 8;
       } else if (waves != 2 || temp + 8 > limit || temp + 8 > ALIGN_POT(bytes, 1024)) {
          /* Keep the original shared allocation in 1 KiB units. */
          return false;

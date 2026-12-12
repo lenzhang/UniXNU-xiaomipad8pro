@@ -127,6 +127,7 @@ Shader make_shader(uint32_t seed, size_t bytes)
     meta.bindless_textures = 0;
     meta.bindless_samplers = 1;
     meta.bindless_images = 1;
+    meta.partition_axis = 3;
     meta.extent[7] = {32, {4, 8, 16}};
     meta.private_item_units = 2;
     meta.private_per_wave = 1;
@@ -136,7 +137,7 @@ Shader make_shader(uint32_t seed, size_t bytes)
 // Every field of the metadata; binary is compared by the caller.
 bool same_meta(const piano_direct_shader& a, const piano_direct_shader& b)
 {
-    return a.unused_bindings == b.unused_bindings &&
+    return a.partition_axis == b.partition_axis && a.unused_bindings == b.unused_bindings &&
            !std::memcmp(a.extent, b.extent, sizeof(a.extent)) &&
            a.binary_bytes == b.binary_bytes && a.instruction_units == b.instruction_units &&
            a.instruction_cache_units == b.instruction_cache_units &&
@@ -798,6 +799,7 @@ void test_forged_entries(const std::filesystem::path& root)
         // The engine writes AirData at region_offset / 4 without checking it again.
         {"region offset past the push data", [](FileHeader& h) { h.region_offset = 400; }},
         {"unaligned region offset", [](FileHeader& h) { h.region_offset = 98; }},
+        {"invalid partition axis", [](FileHeader& h) { h.partition_axis = 4; }},
         {"flag 2", [](FileHeader& h) { h.uses_root_table = 2; }},
         {"bindless flag 2", [](FileHeader& h) { h.bindless_images = 2; }},
         {"binary_bytes below the file size", [](FileHeader& h) { h.binary_bytes -= 4; }},

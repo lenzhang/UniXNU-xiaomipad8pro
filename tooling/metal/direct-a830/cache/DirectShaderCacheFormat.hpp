@@ -89,7 +89,7 @@ struct takes<T, count, std::index_sequence<index...>>
 template<class T, size_t scalars, size_t bytes>
 concept unchanged = takes<T, scalars>::value && !takes<T, scalars + 1>::value && sizeof(T) == bytes;
 
-static_assert(unchanged<piano_direct_shader, 77, 640>, "piano_direct_shader changed");
+static_assert(unchanged<piano_direct_shader, 78, 640>, "piano_direct_shader changed");
 static_assert(unchanged<piano_direct_spec, 5, 20>, "piano_direct_spec changed");
 static_assert(unchanged<piano_direct_descriptor, 7, 28>, "piano_direct_descriptor changed");
 static_assert(unchanged<piano_direct_push_word, 4, 16>, "piano_direct_push_word changed");
@@ -144,7 +144,7 @@ struct FileHeader {
     uint8_t bindless_images;
     uint8_t private_item_units;
     uint8_t private_per_wave;
-    uint8_t reserved;
+    uint8_t partition_axis;
     uint32_t unused_bindings;
     uint32_t extent[PIANO_DIRECT_BINDINGS][4];
     uint8_t payload_digest[32];
@@ -168,6 +168,8 @@ inline bool metadata_is_valid(const FileHeader& header)
         if (!extent || extent > std::numeric_limits<uint16_t>::max())
             return false;
     if (!header.subgroup_size || std::popcount(header.subgroup_size) != 1)
+        return false;
+    if (header.partition_axis > 3)
         return false;
     if (header.unused_bindings & (~header.bindings | header.writes | header.blas_slots | header.tlas_slots))
         return false;
@@ -247,6 +249,7 @@ inline FileHeader encode(const piano_direct_shader& shader, std::span<const uint
     header.bindless_images = shader.bindless_images;
     header.private_item_units = shader.private_item_units;
     header.private_per_wave = shader.private_per_wave;
+    header.partition_axis = shader.partition_axis;
     header.unused_bindings = shader.unused_bindings;
     for (unsigned i = 0; i < PIANO_DIRECT_BINDINGS; ++i) {
         header.extent[i][0] = shader.extent[i].end;
@@ -302,6 +305,7 @@ inline piano_direct_shader decode(const FileHeader& header)
     shader.bindless_images = header.bindless_images;
     shader.private_item_units = header.private_item_units;
     shader.private_per_wave = header.private_per_wave;
+    shader.partition_axis = header.partition_axis;
     shader.unused_bindings = header.unused_bindings;
     for (unsigned i = 0; i < PIANO_DIRECT_BINDINGS; ++i) {
         shader.extent[i].end = header.extent[i][0];

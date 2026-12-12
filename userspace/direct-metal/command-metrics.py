@@ -24,7 +24,13 @@ def metrics(lines):
         elif kind == 'direct-inline-blits':
             blit_words += int(fields['dwords'])
         elif kind == 'direct-dispatch':
-            words.append(int(fields['dwords']))
+            # Several physical launches can implement one logical region.
+            if fields.get('continuation') == '1':
+                if not words:
+                    raise ValueError('partition without preceding dispatch')
+                words[-1] += int(fields['dwords'])
+            else:
+                words.append(int(fields['dwords']))
         else:
             cb = int(fields['cb'])
             count, threads, dwords = commands.get(cb, (0, 0, 0))

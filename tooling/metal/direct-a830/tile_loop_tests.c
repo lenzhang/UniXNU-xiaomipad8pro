@@ -2,6 +2,8 @@
 #include "tile_exchanges.h"
 #include "tile_liveness.h"
 #include "tile_records.h"
+#include "tile_payload.h"
+#include "grid_partition.h"
 #include "tile_votes.h"
 #include "tile_induction.h"
 #include "air_reads.h"
@@ -709,7 +711,7 @@ check_vote(enum vote_case kind, unsigned size, unsigned bytes)
       nir_load_shared(&b, 1, 32, address, .align_mul = 4);
    const bool expect = (kind == DEDICATED && (size <= 64 || (size <= 256 && size % 64 == 0))) ||
                        (visible && size == 128) || ((visible || kind <= NONLINEAR) && size <= 64);
-   CHECK(lower_tile_votes(b.shader, 64, 32768, kind == VISIBLE) == expect);
+   CHECK(lower_tile_votes(b.shader, 64, 32768, kind == VISIBLE, false) == expect);
    CHECK(count_ops(&b, nir_intrinsic_shared_atomic) == !expect);
    CHECK(count_ops(&b, nir_intrinsic_vote_any) == expect);
    CHECK(count_ops(&b, nir_intrinsic_barrier) == 3 - expect - (kind == MISSING_JOIN));
@@ -1347,9 +1349,134 @@ check_branch_word(enum word_arm kind)
    ralloc_free(b.shader);
 }
 
+enum payload_case { PACK_PAYLOAD, RAW_TAG, ESCAPED_MASK, RAW_DATA, PAYLOAD_FALLBACK,
+                    WRONG_PEER, PAST_PEER, READ_LATER, BAD_STORE, EXTRA_WRITER,
+                    NO_RELEASE, NO_REUSE_JOIN, BAD_PREFIX, VOLATILE_PAIR, SHORT_RECORD };
+
+static void
+check_payload(enum payload_case kind, unsigned size)
+{
+   nir_builder b = fixture();
+   b.shader->info.workgroup_size[0] = size;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.shared_size = 32 + 20 * size - (kind == SHORT_RECORD);
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *base = nir_imm_int(&b, 32);
+   nir_def *write = nir_iadd(&b, base, nir_imul_imm(&b, x, kind == BAD_STORE ? 16 : 20));
+   nir_def *v = nir_load_shared(&b, 1, 32, nir_imm_int(&b, kind == BAD_PREFIX ? 32 : 28), .align_mul = 4);
+   nir_store_shared(&b, nir_vec4(&b, v, x, v, x), write, .align_mul = 4);
+   nir_store_shared(&b, x, write, .base = 16, .align_mul = 4);
+   if (kind != NO_RELEASE)
+      barrier(&b, nir_var_mem_shared);
+   if (kind == EXTRA_WRITER)
+      nir_store_shared(&b, x, write, .align_mul = 4);
+   nir_def *peer = kind == PAST_PEER ? nir_iadd_imm(&b, x, 1) : nir_iand_imm(&b, x, ~9u);
+   nir_def *read = nir_iadd(&b, base, nir_imul_imm(&b, peer, 20));
+   nir_def *flag = nir_load_shared(&b, 1, 32, read, .base = 16, .align_mul = 4);
+   nir_def *valid = nir_ine_imm(&b, flag, 0);
+   nir_def *word = nir_load_shared(&b, 1, 32, kind == WRONG_PEER ? write : read,
+                                   .base = 12, .align_mul = 4,
+                                   .access = kind == VOLATILE_PAIR ? ACCESS_VOLATILE : 0);
+   nir_bcsel(&b, valid, word, nir_imm_int(&b, kind == PAYLOAD_FALLBACK));
+   if (kind == RAW_TAG)
+      nir_iadd(&b, flag, x);
+   if (kind == ESCAPED_MASK)
+      nir_b2i32(&b, valid);
+   if (kind == RAW_DATA)
+      nir_iadd(&b, word, x);
+   if (kind != NO_REUSE_JOIN)
+      barrier(&b, nir_var_mem_shared);
+   if (kind == READ_LATER)
+      nir_load_shared(&b, 1, 32, write, .align_mul = 4);
+   CHECK(pack_tile_payload(b.shader, 64, 16) == (kind == PACK_PAYLOAD));
+   if (kind == PACK_PAYLOAD) {
+      CHECK(b.shader->info.shared_size == 32 + 16 * size);
+      CHECK(count_ops(&b, nir_intrinsic_store_shared) == 1);
+      CHECK(count_ops(&b, nir_intrinsic_barrier) == 2);
+      CHECK(count_ops(&b, nir_intrinsic_load_shared) == 2);
+      for (unsigned i = 0; i < size; ++i) {
+         uint32_t addr;
+         CHECK(lane_word(nir_def_as_intrinsic(word), i, 64, b.shader->info.shared_size, &addr));
+         CHECK(addr * 4 == 32 + (i & ~9u) * 16 + 12);
+      }
+   }
+   nir_validate_shader(b.shader, "packed exchange");
+   ralloc_free(b.shader);
+}
+
+/* Substitute actual hardware and UBO values after specialization. Check
+ * the complete vector, the original count and the folded predicate. */
+static bool
+grid_values(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   unsigned *inputs = data;
+   if (intr->intrinsic != nir_intrinsic_load_workgroup_id &&
+       intr->intrinsic != nir_intrinsic_load_num_workgroups)
+      return false;
+   if (intr->intrinsic == nir_intrinsic_load_num_workgroups)
+      inputs += 3;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_imm_ivec3(b, inputs[0], inputs[1], inputs[2]));
+   return true;
+}
+
+static void
+check_grid(unsigned axis, unsigned n, unsigned i, unsigned mismatch)
+{
+   nir_builder b = fixture();
+   nir_def *id = nir_load_workgroup_id(&b);
+   nir_def *size = nir_load_num_workgroups(&b);
+   nir_def *limit = nir_channel(&b, size, mismatch == 1 ? (axis + 1) % 3 : axis);
+   nir_def *test = nir_ieq(&b, nir_channel(&b, id, axis), nir_iadd_imm(&b, limit, mismatch == 2 ? -2 : -1));
+   if (mismatch == 3)
+      nir_barrier(&b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_DEVICE,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_global);
+   nir_store_shared(&b, id, nir_imm_int(&b, 0), .align_mul = 4);
+   nir_store_shared(&b, nir_b2i32(&b, test), nir_imm_int(&b, 16), .align_mul = 4);
+   nir_store_shared(&b, size, nir_imm_int(&b, 32), .align_mul = 4);
+   bool last = i + 1 == n;
+   nir_opt_copy_prop(b.shader);
+   CHECK(partition_grid(b.shader, PIANO_GRID_WHOLE) == (mismatch ? 0 : axis + 1));
+   CHECK(partition_grid(b.shader, last ? PIANO_GRID_LAST : PIANO_GRID_PREFIX) == (mismatch ? 0 : axis + 1));
+   nir_validate_shader(b.shader, "grid partition");
+   if (!mismatch) {
+      unsigned inputs[] = {1, 2, 3, 4, 5, 6};
+      inputs[axis] = last ? 0 : i;
+      inputs[axis + 3] = n;
+      nir_shader_intrinsics_pass(b.shader, grid_values, nir_metadata_control_flow, inputs);
+      while (nir_opt_constant_folding(b.shader)) {}
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+            CHECK(store->intrinsic == nir_intrinsic_store_shared);
+            unsigned offset = nir_src_as_uint(store->src[1]);
+            for (unsigned j = 0; j < store->num_components; ++j) {
+               nir_scalar s = nir_scalar_resolved(store->src[0].ssa, j);
+               unsigned want = offset == 16 ? last : offset == 32 ? inputs[3 + j] :
+                               j == axis ? i : inputs[j];
+               CHECK(nir_scalar_is_const(s) && nir_scalar_as_uint(s) == want);
+            }
+         }
+      }
+   }
+   ralloc_free(b.shader);
+}
+
 int main(void)
 {
    glsl_type_singleton_init_or_ref();
+   for (unsigned axis = 0; axis < 3; ++axis) {
+      for (unsigned n = 1; n <= 12; ++n)
+         for (unsigned i = 0; i < n; ++i)
+            check_grid(axis, n, i, 0);
+      for (unsigned mismatch = 1; mismatch <= 3; ++mismatch)
+         check_grid(axis, 4, 3, mismatch);
+   }
+   for (enum payload_case kind = PACK_PAYLOAD; kind <= SHORT_RECORD; ++kind)
+      for (unsigned size = 32; size <= 1024; size *= 2)
+         check_payload(kind, size);
    for (enum word_arm kind = WORD_THEN; kind <= NO_BRANCH; ++kind)
       check_branch_word(kind);
    for (unsigned i = 0; i < 3; ++i) {
