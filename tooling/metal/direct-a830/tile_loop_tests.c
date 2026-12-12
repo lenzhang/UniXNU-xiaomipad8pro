@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "tile_exchanges.h"
 #include "tile_liveness.h"
+#include "tile_records.h"
 #include "air_reads.h"
 #include "ushort.h"
 #include <stdio.h>
@@ -371,6 +372,46 @@ check_feedback(enum feedback kind)
    ralloc_free(b.shader);
 }
 
+enum record_case { DENSE, INVERT, UNGUARDED, SHUFFLED, RAGGED, OUT_OF_RANGE,
+                   ORDERED_RECORD, NO_END, NO_START, TAG_OVERLAP, TOO_WIDE, SHORT_GROUP };
+
+static void
+check_record(enum record_case kind, unsigned size)
+{
+   nir_builder b = fixture();
+   b.shader->info.workgroup_size[0] = size;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.shared_size = 32 + 20 * size - (kind == SHORT_GROUP);
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *stride = nir_imm_int(&b, 20);
+   nir_def *base = nir_imm_int(&b, 32);
+   nir_def *write = nir_iadd(&b, base, nir_imul_imm(&b, x, kind == RAGGED ? 16 : 20));
+   nir_store_shared(&b, nir_vec4(&b, x, x, x, x), write, .align_mul = 4);
+   nir_store_shared(&b, x, write, .base = kind == TAG_OVERLAP ? 12 : 16, .align_mul = 4);
+   if (kind != NO_START)
+      barrier(&b, nir_var_mem_shared);
+   nir_def *peer = kind == OUT_OF_RANGE ? nir_iadd_imm(&b, x, 1) : nir_iand_imm(&b, x, ~9u);
+   nir_def *other = nir_iadd(&b, base, nir_imul(&b, peer, stride));
+   nir_def *flag = nir_load_shared(&b, 1, 32, other, .base = 16, .align_mul = 4);
+   nir_def *enabled = nir_ine_imm(&b, flag, 0);
+   nir_def *index = nir_bcsel(&b, enabled, peer, x);
+   nir_def *addr = nir_iadd(&b, base, nir_imul(&b, index, stride));
+   nir_def *value = nir_load_shared(&b, 2, 32, addr, .align_mul = 4,
+                                    .base = kind == TOO_WIDE ? 12 : 8,
+                                    .access = kind == ORDERED_RECORD ? ACCESS_VOLATILE : 0);
+   nir_def *v = nir_channel(&b, value, 0);
+   if (kind == SHUFFLED)
+      v = nir_shuffle_xor(&b, v, nir_imm_int(&b, 1));
+   if (kind == UNGUARDED)
+      nir_iadd(&b, v, x);
+   nir_bcsel(&b, enabled, kind == INVERT ? x : v, kind == INVERT ? v : x);
+   if (kind != NO_END)
+      barrier(&b, nir_var_mem_shared);
+   CHECK(forward_record_addresses(b.shader, 64) == (kind == DENSE));
+   CHECK(nir_def_as_intrinsic(value)->src[0].ssa == (kind == DENSE ? other : addr));
+   ralloc_free(b.shader);
+}
+
 enum read_case { FULL, PAIR, SINGLE, FOLDED, WRONG_SLOT, SHORT, GAP, EXTRA, ORDERED,
                  UNMASKED, WRONG_OFFSET, NO_READ, WEAK_ALIGNMENT, TRIPLE, FOLDED_PAIR,
                  FOLDED_TRIPLE, FOLDED_QUAD, BAD_TRUE, BAD_FALSE, BAD_GUARD, INTERVENING };
@@ -513,6 +554,9 @@ int main(void)
    check_guarded_store(256, false, false);
    for (enum feedback kind = MASKED; kind <= INVERTED; ++kind)
       check_feedback(kind);
+   for (enum record_case kind = DENSE; kind <= SHORT_GROUP; ++kind)
+      for (unsigned size = 32; size <= 1024; size *= 2)
+         check_record(kind, size);
    for (enum read_case kind = FULL; kind <= INTERVENING; ++kind)
       check_read(kind);
    for (unsigned w = 1; w <= 16; ++w) {
