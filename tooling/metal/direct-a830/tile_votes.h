@@ -353,3 +353,19 @@ forward_tile_completion(nir_shader *nir)
    }
    return nir_progress(progress, impl, nir_metadata_control_flow);
 }
+
+/* Following reductions through nested loops pays off when they also
+ * drive lane compaction. Without a ballot the extra optimization
+ * rounds can lengthen live ranges for very little saved work. */
+static bool
+tile_has_ballot(nir_shader *nir)
+{
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_ballot)
+            return true;
+      }
+   }
+   return false;
+}

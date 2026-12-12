@@ -757,6 +757,33 @@ check_record(enum record_case kind, unsigned size)
    ralloc_free(b.shader);
 }
 
+static void
+check_record_offset(unsigned fixed, unsigned mask, unsigned stride, unsigned bytes,
+                    unsigned base, bool ordered, bool expected)
+{
+   nir_builder b = fixture();
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.shared_size = bytes;
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *peer = nir_ior(&b, nir_imm_int(&b, fixed), nir_iand_imm(&b, x, mask));
+   nir_def *addr = nir_iadd(&b, nir_imm_int(&b, 8192), nir_imul(&b, peer, nir_imm_int(&b, stride)));
+   nir_def *v = nir_load_shared(&b, 2, 32, addr, .base = base, .align_mul = 4,
+                                .access = ordered ? ACCESS_VOLATILE : 0);
+   nir_intrinsic_instr *load = nir_def_as_intrinsic(v);
+   unsigned wave = 64;
+   CHECK(nir_shader_intrinsics_pass(b.shader, factor_record_read, nir_metadata_control_flow, &wave)
+         == expected);
+   CHECK(nir_intrinsic_base(load) == (expected ? fixed * stride + base : base));
+   CHECK(nir_intrinsic_base(load) < 4096);
+   for (unsigned i = 0; i < 8; ++i) {
+      unsigned budget = 64;
+      uint32_t offset;
+      CHECK(lane_value(nir_get_scalar(load->src[0].ssa, 0), i, wave, &budget, &offset));
+      CHECK(offset + nir_intrinsic_base(load) == 8192 + ((i & mask) | fixed) * stride + base);
+   }
+   ralloc_free(b.shader);
+}
+
 enum option_case { DUPLICATE_OPTION, DISTINCT_OPTIONS, MISSING_VIEW, ORDERED_OPTION,
                    GUARDED_VECTOR, OPTION_BARRIER, OPTION_LOOP, OPTION_UBO };
 
@@ -1129,6 +1156,13 @@ int main(void)
    check_pack(64, 384, false, false, false);
    check_pack(64, 384, true, true, false);
    check_pack(64, 768, true, false, false);
+   check_record_offset(2, ~2u, 20, 8352, 8, false, true);
+   check_record_offset(2, ~2u, 20, 8347, 8, false, false);
+   check_record_offset(2, ~4u, 20, 8352, 8, false, false);
+   check_record_offset(2, ~2u, 20, 8352, 8, true, false);
+   check_record_offset(1023, ~1023u, 4, 16384, 0, false, true);
+   check_record_offset(1023, ~1023u, 4, 16384, 4, false, false);
+   check_record_offset(2048, ~2048u, 0x80000000u, 16384, 4, false, false);
    for (enum record_case kind = DENSE; kind <= SHORT_GROUP; ++kind)
       for (unsigned size = 32; size <= 1024; size *= 2)
          check_record(kind, size);

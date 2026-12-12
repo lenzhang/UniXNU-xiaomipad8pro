@@ -137,3 +137,44 @@ forward_record_addresses(nir_shader *nir, unsigned wave)
    }
    return nir_progress(progress, impl, nir_metadata_control_flow);
 }
+
+/* If the fixed bits in a peer index are all clear in the variable
+ * part, OR is addition. Put that constant displacement into the
+ * shared read so different columns can reuse one address register.
+ * Prove the split and the full byte range in every lane. */
+static bool
+factor_record_read(nir_builder *b, nir_intrinsic_instr *load, void *data)
+{
+   if (load->intrinsic != nir_intrinsic_load_shared || nir_intrinsic_access(load) ||
+       load->def.bit_size != 32 || nir_intrinsic_align_mul(load) < 4 ||
+       (nir_intrinsic_align_offset(load) & 3))
+      return false;
+   nir_def *addr = load->src[0].ssa;
+   nir_def *base = tile_operand(addr, nir_op_iadd, 0);
+   nir_def *mul = tile_operand(addr, nir_op_iadd, 1);
+   nir_def *peer = tile_operand(mul, nir_op_imul, 0);
+   nir_def *part = tile_operand(peer, nir_op_ior, 1);
+   uint32_t fixed, mask, stride;
+   if (!base || addr->bit_size != 32 || !tile_literal(tile_operand(mul, nir_op_imul, 1), &stride) ||
+       !tile_literal(tile_operand(peer, nir_op_ior, 0), &fixed) || !fixed ||
+       !tile_literal(tile_operand(part, nir_op_iand, 1), &mask) || (fixed & mask))
+      return false;
+   uint64_t offset = (uint64_t)fixed * stride + nir_intrinsic_base(load);
+   if (offset > 4095 || (offset & 3))
+      return false;
+   const unsigned wave = *(unsigned *)data;
+   unsigned bytes = b->shader->info.shared_size;
+   for (unsigned x = 0; x < b->shader->info.workgroup_size[0]; ++x) {
+      uint32_t word;
+      if (!lane_word(load, x, wave, bytes, &word) || 4 * word < offset ||
+          4 * word + load->def.num_components * 4 > bytes)
+         return false;
+   }
+   b->cursor = nir_before_instr(&load->instr);
+   nir_def *root = nir_iadd(b, base, nir_imul_imm(b, part, stride));
+   nir_src_rewrite(&load->src[0], root);
+   nir_intrinsic_set_base(load, offset);
+   nir_intrinsic_set_align_mul(load, 4);
+   nir_intrinsic_set_align_offset(load, 0);
+   return true;
+}
