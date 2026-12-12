@@ -63,6 +63,13 @@ inline uint64_t limit(const char* text, uint64_t fallback)
     return parsed.ec == std::errc{} && parsed.ptr == end && value ? value : fallback;
 }
 
+inline bool splitWindow(bool merge)
+{
+    const char* value = std::getenv("PIANO_DIRECT_SPLIT_WINDOW");
+    static const bool enabled = value && std::string_view(value) == "1";
+    return merge && enabled;
+}
+
 struct Policy {
     Mode mode;
     uint64_t threads, dispatches;

@@ -280,12 +280,15 @@
              } catch (const std::exception& error) {
                  // A rejected submit drains the accepted prefix. A lost
                  // connection cannot establish any outstanding completion.
-@@ -804,7 +863,7 @@
+@@ -804,7 +863,10 @@
              !_presents.count && !_residency && _scenes.empty() && _blits.empty() &&
              _compute.blits.empty() && !_compute.dispatches.empty();
          _singleCompute = computeOnly && directChunkEnd(_compute.dispatches, 0) == _compute.dispatches.size();
 -        _windowCompute = _singleCompute || (computeOnly && directCoalesceCommands());
-+        _windowCompute = _singleCompute || (computeOnly && directCoalescing().mode != direct_coalesce::Mode::off);
++        // Split leaders may share their last fence without joining any IBs.
++        _windowCompute = _singleCompute || (computeOnly &&
++            (directCoalescing().mode != direct_coalesce::Mode::off ||
++             (direct_coalesce::splitWindow(directMergePasses()) && !_observed.load(std::memory_order_relaxed))));
          if (directTraceCompute())
              std::fprintf(stderr, "direct-command dispatches=%zu blits=%zu tasks=%zu single_ib=%u encoders=%u\n",
                           _compute.dispatches.size(), _compute.blits.size() + _blits.size(),

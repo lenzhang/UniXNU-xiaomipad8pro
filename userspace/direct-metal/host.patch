@@ -137,11 +137,11 @@
  run_bundle_case() {
      env -u PIANO_DIRECT_UCHE_BARRIER -u PIANO_METAL_DIRECT -u PIANO_METAL_DIRECT_COMPUTE -u PIANO_METAL_DIRECT_RENDER -u NMB_DEVICE_BASE_NSOBJECT \
          -u PIANO_DIRECT_PIPELINE_DISPATCHES -u PIANO_DIRECT_PIPELINE_PASSES -u PIANO_DIRECT_COALESCE_COMMANDS \
-+        -u PIANO_DIRECT_COALESCE_MAX_THREADS -u PIANO_DIRECT_COALESCE_MAX_DISPATCHES \
++        -u PIANO_DIRECT_SPLIT_WINDOW -u PIANO_DIRECT_COALESCE_MAX_THREADS -u PIANO_DIRECT_COALESCE_MAX_DISPATCHES \
          -u PIANO_DIRECT_ISOLATE_KERNELS -u PIANO_DIRECT_COMPUTE_DEPTH -u PIANO_DIRECT_MERGE_PASSES -u PIANO_DIRECT_MAX_DISPATCHES -u PIANO_DIRECT_FENCE_TIMEOUT_MS \
          DYLD_INSERT_LIBRARIES="$out/phase3-iokit.dylib" \
          PIANO_PHASE3_HOST_TMP="$out/tmp/" CFFIXED_USER_HOME="$out/home" TMPDIR="$out/tmp/" NATIVE_METAL_NO_SHADER_CACHE=1 \
-@@ -75,9 +77,23 @@
+@@ -75,9 +77,26 @@
              scenario=hazard-serial
              if [ "$test_name" = uche-128 ]; then scenario=binding-reuse; fi ;;
          hazard-*) options+=(PIANO_DIRECT_PIPELINE_PASSES=1 PIANO_DIRECT_PIPELINE_DISPATCHES=1) ;;
@@ -149,6 +149,9 @@
 +            options+=(PIANO_DIRECT_TRACE_COMPUTE=1 PIANO_METAL_DIRECT_STATS=1)
 +            case "$scenario" in
 +                adaptive-auto) options+=(PIANO_DIRECT_COALESCE_COMMANDS=auto) ;;
++                adaptive-split-off|adaptive-split-window)
++                    options+=(PIANO_DIRECT_COALESCE_COMMANDS=0 PIANO_DIRECT_COMPUTE_DEPTH=4)
++                    if [ "$scenario" = adaptive-split-window ]; then options+=(PIANO_DIRECT_SPLIT_WINDOW=1); fi ;;
 +                adaptive-off) options+=(PIANO_DIRECT_COALESCE_COMMANDS=0) ;;
 +                adaptive-always) options+=(PIANO_DIRECT_COALESCE_COMMANDS=1) ;;
 +                adaptive-override) options+=(PIANO_DIRECT_COALESCE_MAX_THREADS=65538) ;;

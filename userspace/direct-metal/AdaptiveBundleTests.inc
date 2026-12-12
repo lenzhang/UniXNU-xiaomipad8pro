@@ -9,7 +9,7 @@ void adaptiveCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view
     require(pipeline != nil, "adaptive compute pipeline");
     auto event = [device newSharedEvent];
     auto callback = dispatch_semaphore_create(0);
-    const bool split = scenario == "adaptive-split";
+    const bool split = scenario.starts_with("adaptive-split");
     const bool tasks = scenario == "adaptive-tasks";
     const bool ordered = scenario == "adaptive-handler-order";
     __block unsigned order = 0;
@@ -122,6 +122,9 @@ void adaptiveCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view
             after.dispatches == before.dispatches + physical &&
             after.busy == before.busy + (scenario == "adaptive-depth4" ? 2 : 0),
             "unexpected adaptive submissions, retirements or busy retries");
+    if (scenario == "adaptive-split-off" || scenario == "adaptive-split-window")
+        require(after.waits == before.waits + (scenario == "adaptive-split-off" ? 2 : 1),
+                "split command tail wait sharing");
     if (tiny || aggregate)
         require(after.dependencyBarriers > before.dependencyBarriers, "missing inter-command dependency");
 }

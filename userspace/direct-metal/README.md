@@ -21,6 +21,7 @@ wait with another submission. The depth default remains two.
 | `PIANO_DIRECT_COALESCE_MAX_THREADS` | 65536 | Issue a command at or above this many logical threads separately. Issue a group as soon as its sum reaches or crosses this number. |
 | `PIANO_DIRECT_COALESCE_MAX_DISPATCHES` | 8 | A single command with at least this many compute dispatches gets a separate IB. |
 | `PIANO_DIRECT_MAX_DISPATCHES` | 16 | Existing hard cap for the entire IB, including joined commands. |
+| `PIANO_DIRECT_SPLIT_WINDOW` | off | Set to `1` to let an unobserved pure split compute leader share its last fence wait with adjacent single-IB followers even when joins are off. Requires merging and depth above one. |
 | `PIANO_DIRECT_COMPUTE_DEPTH` | 2 | Existing limit on the issue window, from one to four. |
 
 Use a fresh process for each configuration. The workload overrides accept
@@ -66,6 +67,9 @@ for arch in arm64 arm64e; do
         "$variant/universal/NativeAdrenoMetal.bundle" "out/direct-a830/$arch" "$variant/test-$arch"
     python3 "$src/test-metrics.py" "$variant/test-$arch"
 done
+PIANO_BUNDLE_ARCH=arm64e bash "$c179/direct/test-bundle-host.sh" \
+    "$variant/universal/NativeAdrenoMetal.bundle" out/direct-a830/arm64e "$variant/test-split" \
+    adaptive-split-off adaptive-split-window
 python3 "$src/test-policy.py"
 python3 "$src/test-bundle-mutations.py" "$prepared" "$stage/libpiano_a830_direct.dylib" out/direct-a830/arm64e
 ```
