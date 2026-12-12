@@ -94,7 +94,7 @@ typedef struct {
     int mic_dual;                        /* mic-dual1: 1 (default) the ring carries DEC0 and DEC1, 0 the mono mix twice (atomic) */
     int mic_quad;                        /* mic-quad1: 1 the next Mic start re-inits the ring to four channels (TX DEC0..3 <-
                                           * DMIC0/2/4/6, 3840-byte periods, HAL input 4ch) and the plan captures on the TX macro's
-                                          * RXTX TX0; 0 (default) exactly today's VA path (atomic) */
+                                          * RXTX TX0; 0 selects the VA path (atomic) */
     int mic_ns;                          /* requested mode (atomic), see audio_live_mic_ns_select */
     int mic_ns_active;                   /* live Endfire capture only, published by the owner (atomic) */
     uint32_t mic_ns_gen;                 /* every request: a new one clears a device-pp fallback of this boot */

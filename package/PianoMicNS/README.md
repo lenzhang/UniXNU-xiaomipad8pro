@@ -4,7 +4,9 @@
 
 ## Live comparison
 
-Select **Mic (noise reduced)** and keep recording. Write one mode at a time, then check the applied state after capture settles.
+**Select the two-channel path first.** The boot default is four channels. With all mic clients stopped, run `sudo sysctl -w machdep.piano_audio_mic_quad=0` and allow the previous graph to close (15 seconds idle by default). Leave the mic route at 0 and dual at 1 for DMIC0/DMIC2. Channel count changes apply at the next capture start and the plain Mic publishes its new width on HAL reconnect.
+
+Select **Mic (noise reduced)** and keep recording. Write one mode at a time, then check the applied state after capture settles. Substitute `0` or `2` for `1` to compare CPU or raw in the same recording.
 
 ```sh
 sudo sysctl -w machdep.piano_audio_mic_ns=1
@@ -18,7 +20,7 @@ sysctl -n machdep.piano_audio_mic_ns_active
 | `0` (default) | Direct | `cpu-rnnoise` | 0 |
 | `2`, raw comparison | Direct | `raw` | 0 |
 
-The boot option `piano-audio-mic-ns=1` requests Endfire. The runtime control accepts `1` even with missing or invalid calibration. Quad capture stays direct. Writing `1` again retries after an ADSP refusal. The driver loads its private file at boot, so a retry uses the same calibration.
+For boot selection use `piano-audio-mic-quad=0 piano-audio-mic-ns=1`. The runtime control accepts `1` even with missing or invalid calibration. Quad capture stays direct. Writing `1` again retries after an ADSP refusal. The driver loads its private file at boot, so a retry uses the same calibration. To restore defaults, set the NS control to `0` and restore the quad control to `1` for the next open.
 
 The read-only active bit tracks the running graph. It clears on teardown, fault and sleep. A graph change drains outstanding reads, closes the old graph and opens the new one without closing the HAL client. Allow for startup silence during the driver’s 100 ms settling interval and FIFO priming (50 ms plus the read). CPU and raw modes share a direct graph and only re-prime the virtual input.
 

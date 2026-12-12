@@ -96,7 +96,7 @@ s2idle entry, timer wake and acoustic output after each wake.
 
 ## Live microphone noise suppression
 
-At level 10, `piano-audio-mic-ns=1` requests the LPASS ADSP Endfire graph for the two-channel recording path. The default stays direct. Build with the [private PMNS file](../../tooling/audio/README.md#private-endfire-calibration). The graph and models use `AUDIO_DMA_MIC_NS_PARAM` separately from the speaker protection area.
+At level 10, `piano-audio-mic-quad=0 piano-audio-mic-ns=1` requests the LPASS ADSP Endfire graph for the DMIC0/DMIC2 recording path. The default stays direct with four channels. Build with the [private PMNS file](../../tooling/audio/README.md#private-endfire-calibration). The graph and models use `AUDIO_DMA_MIC_NS_PARAM` separately from the speaker protection area.
 
 `machdep.piano_audio_mic_ns` selects direct capture with CPU suppression on the virtual input (0), preferred Fluence (1), or direct capture with both suppressors bypassed (2). Read `machdep.piano_audio_mic_ns_active` for the applied hardware state. Missing calibration, quad capture and a cleanly unwound DSP refusal leave direct capture available. A new request clears the refusal latch. The owner never reuses a mapping with unresolved DSP ownership.
 
