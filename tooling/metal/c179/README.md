@@ -97,13 +97,32 @@ bridge archive or ICD. It selects Direct at startup. `PIANO_METAL_DIRECT=0`
 disables the Direct session in either bundle. The hybrid then selects Turnip,
 and the pure bundle declines device creation.
 
+On `NAMDirectDevice`, set `PIANO_METAL_DIRECT_RT=1` to opt into compute ray
+queries. This also requires the accelerator's raytracing fuse. The default
+remains off because the supported Metal subset covers static geometry builds
+and compute intersectors. Render-stage queries and custom intersection
+function tables are unavailable. The device can build a single static triangle
+or bounding-box geometry per BLAS and indexed instances with a common BLAS
+heap per TLAS. The TLAS itself can occupy another heap. Finish the acceleration
+encoder before recording the dependent compute encoder. The worker orders
+GPU builds and checks the matching build generations before submitting a
+trace. The `rt` host case uses Apple Metal to execute the decoded build passes
+and the Direct mock to check the resulting resident tree and trace submit.
+The `rt-fuse` case exercises a device without the feature.
+
+A shader that implements traversal with ordinary Metal buffers retains its own
+algorithm. The Direct buffer wrapper shares a borrowed mapping across dispatches.
+Each dispatch still supplies its own offset and length. `binding-reuse` checks
+the ranges and reports host encoding time for five alternating buffer views.
+
 `direct/test-bundle-host.sh BUNDLE DIRECT-A830-BUILD OUTPUT-DIR` exercises the
 loaded bundle through Metal with simulated GPU and display transports. For
 both bundle types it checks automatic and placement heaps, concurrent and
 serial compute batching, runtime MSL buffer reads through Gen8 ISAM, and an
 MPSGraph convolution that uses native private memory. Set
 `PIANO_METAL_DIRECT_STATS=1` to include the selected Direct device and counts
-of pipeline variants, command buffers, native dispatches and blits at exit. For
+of pipeline variants, command buffers, native dispatches, blits, buffer binding
+requests and binding creations at exit. For
 arm64 test bundles set `PIANO_BUNDLE_ARCH=arm64`, build the bridge with
 `--arch arm64`, and build the ICD with `TURNIP_ICD_ARCH=arm64` and `--icd-only`.
 For instrumented bundles use `PIANO_BUNDLE_SANITIZE=address,undefined` for

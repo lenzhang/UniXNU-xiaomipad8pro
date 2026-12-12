@@ -11,7 +11,10 @@ fixtures on the Mac GPU and compare their results with CPU calculations.
 
 Use Apple Silicon with Xcode and its Metal toolchain, Ninja, Python, Bison 3,
 Flex and Rust `nightly-2026-11-15` with `rust-src` for arm64e. The test suite
-uses `glslangValidator` and `spirv-val`. The build stages Mesa and the
+uses `glslangValidator` and `spirv-val`. Put `llvm-as` on the path at Meson
+configuration time for the generic private pointer fixture. Set
+`PIANO_TEST_NO_DISASSEMBLY=1` for metadata and packet checks without ISA
+disassembly, including the separate graphics suite. The build stages Mesa and the
 [c179 translator revision](../c179/README.md) in `out/direct-a830/`. The
 optional `DIRECT_A830_MESA_GIT` and `DIRECT_A830_TRANSLATOR_GIT` variables
 point to local Git caches containing the revisions.
@@ -201,6 +204,18 @@ each pixel against analytical ray-triangle results.
 The release build signs the dylib and all three runners and stages them with
 the metallib fixtures under `out/direct-a830/stage-arm64e/`. The arm64 build
 stages the corresponding files in its `arm64/` subdirectory.
+
+For the Step 3.6.23 handoff, relink both bundles against that arm64e build
+and keep the signed, stripped `@loader_path` dylib from the Pure bundle
+beside the bundles. Use that same dylib for the standalone tools. Copy
+`piano-direct-metal-compute`, `piano-direct-metal-rt`, `piano-metal-baseline`
+and the top-level `*.metallib` files from the fresh arm64e build into the
+standalone directory. Generate relative `SHA256SUMS` manifests for both
+directories. Supply the two directories as `bundle_stage` and `bench_stage`
+to `tooling/release/stage-step36p16.py --step 23 --step22 STEP22_KIT`.
+The producer checks that the standalone tools and both plugins share their
+Direct code and BVH kernels. The driver and kernels must agree on the
+single-leaf plan, which omits Morton sorting and uses primitive ID zero.
 
 ```sh
 rt=out/direct-a830/stage-arm64e

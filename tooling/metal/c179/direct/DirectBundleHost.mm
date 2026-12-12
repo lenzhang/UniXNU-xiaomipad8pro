@@ -257,18 +257,34 @@ void rayTracingCase(id<MTLDevice> device, NSString* bundle, NSString* fixtures, 
     NSError* error = nil;
     auto pipeline = [device newComputePipelineStateWithFunction:fn error:&error];
     require(pipeline, error.localizedDescription.UTF8String ?: "Direct ray query pipeline");
-    auto trace = [commands computeCommandEncoder];
-    [trace setComputePipelineState:pipeline];
-    [trace setBuffer:[device newBufferWithLength:36 * 64 options:shared] offset:0 atIndex:0];
-    [trace setBuffer:[device newBufferWithLength:40 * 64 options:shared] offset:0 atIndex:1];
-    [trace setAccelerationStructure:tlas atBufferIndex:7];
-    [trace dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
-    [trace endEncoding];
+    auto encodeRay = [&](id<MTLCommandBuffer> work) {
+        auto trace = [work computeCommandEncoder];
+        [trace setComputePipelineState:pipeline];
+        [trace setBuffer:[device newBufferWithLength:36 * 64 options:shared] offset:0 atIndex:0];
+        [trace setBuffer:[device newBufferWithLength:40 * 64 options:shared] offset:0 atIndex:1];
+        [trace setAccelerationStructure:tlas atBufferIndex:7];
+        [trace dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+        [trace endEncoding];
+    };
+    encodeRay(commands);
     finish(commands);
     callback(nullptr);
     auto stats = readStats();
     require(passIndex == 6 && stats.compute == 3 && stats.retired == 3, "Direct build and trace order");
-    puts("Apple-executed Direct BLAS/TLAS, validated root at slot 7, three retired fences");
+    // A new encoded build cannot use the old valid header as proof of
+    // completion. Leave it uncommitted and try to trace from another queue.
+    auto pending = [[device newCommandQueue] commandBuffer];
+    auto rebuild = [pending accelerationStructureCommandEncoder];
+    [rebuild buildAccelerationStructure:tlas descriptor:scene scratchBuffer:scratch scratchBufferOffset:256];
+    [rebuild endEncoding];
+    require(!pending.error, "record a pending Direct TLAS rebuild");
+    auto early = [[device newCommandQueue] commandBuffer];
+    encodeRay(early);
+    [early commit];
+    [early waitUntilCompleted];
+    require(early.status == MTLCommandBufferStatusError && readStats().compute == stats.compute,
+            "trace consumed a TLAS before its rebuild fence");
+    puts("Apple-executed Direct BLAS/TLAS, validated root at slot 7, three retired fences, pending rebuild protected");
 }
 
 struct PixelSurface {
