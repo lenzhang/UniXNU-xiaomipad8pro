@@ -3,7 +3,17 @@
 address, port 2323, root shell, no password; xiaomipad-8pro-mainline docs/FLASHING.en.md). Telnet option negotiation is refused.
    maint-shell.py 'COMMAND' [TIMEOUT_SECONDS]      prints the output, exits with the command's status
 """
-import errno, os, socket, sys, time, re
+import base64
+import errno
+import hashlib
+import os
+import re
+import secrets
+import socket
+import sys
+import time
+
+
 # The image's fixed USB-link address (see its docs), kept in ~/.config/piano/env as PIANO_MAINT_HOST=...
 def env_host():
     if os.environ.get('PIANO_MAINT_HOST'): return os.environ['PIANO_MAINT_HOST']
@@ -11,8 +21,6 @@ def env_host():
     for line in (open(path) if os.path.isfile(path) else ()):
         if line.startswith('PIANO_MAINT_HOST='): return line.split('=', 1)[1].strip().strip('"')
     sys.exit('PIANO_MAINT_HOST is not set (environment or ~/.config/piano/env)')
-HOST, PORT = env_host(), 2323
-cmd = sys.argv[1]; timeout = float(sys.argv[2]) if len(sys.argv) > 2 else 120
 
 
 def report_error(kind, error, traceback):
@@ -24,36 +32,101 @@ def report_error(kind, error, traceback):
     sys.__excepthook__(kind, error, traceback)
 
 
-sys.excepthook = report_error
-s = socket.create_connection((HOST, PORT), timeout=10)
-s.settimeout(0.5)
-buf = b''
-def pump(until=None, deadline=None):
-    global buf
-    while True:
+def command_lines(cmd, tag):
+    """Keep ash's interactive editor out of the script, including its exit/traps."""
+    raw = cmd.encode('utf-8')
+    if len(raw) <= 400 and not re.search(rb"""['"\x00-\x1f\x7f]""", raw):
+        run = f"sh -c '{cmd}'"
+        cleanup = ''
+    else:
+        # Stay below even a 256-byte input line including the redirection.
+        # Check the decoded script before sh sees any of it. A lost line must
+        # never turn a guarded maintenance operation into a partial script.
+        yield f'umask 077; f=/tmp/ms.{tag}; : > "$f.b64"'
+        data = base64.b64encode(raw).decode('ascii')
+        for i in range(0, len(data), 224):
+            yield f'printf %s {data[i:i + 224]} >> "$f.b64"'
+        yield 'base64 -d < "$f.b64" > "$f" && sum=$(sha256sum < "$f") || sum='
+        run = f'[ "${{sum%% *}}" = {hashlib.sha256(raw).hexdigest()} ] && sh "$f"'
+        cleanup = 'rm -f "$f" "$f.b64"; '
+
+    # Assemble markers at execution time so even a wrapped echo cannot match.
+    # One interactive line prevents PS1/PS2 from appearing inside the frame.
+    yield (f"printf '\\n__PIANO_BEGIN_%s\\n' {tag}; {run} 2>/dev/null; rc=$?; "
+           f"{cleanup}printf '\\n__PIANO_DONE_%s=%d\\n' {tag} \"$rc\"")
+
+
+def telnet_lines(sock, deadline):
+    """Read complete lines, retaining partial IAC sequences across recv calls."""
+    iac = None
+    line = bytearray()
+    while (remaining := deadline - time.monotonic()) > 0:
+        sock.settimeout(remaining)
         try:
-            d = s.recv(65536)
-            if not d: break
-            out = bytearray(); i = 0
-            while i < len(d):                       # refuse every telnet option
-                if d[i] == 255 and i + 2 < len(d) and d[i+1] in (251, 252, 253, 254):
-                    s.sendall(bytes([255, 254 if d[i+1] in (251, 252) else 252, d[i+2]])); i += 3
-                else:
-                    out.append(d[i]); i += 1
-            buf += bytes(out)
+            data = sock.recv(65536)
         except socket.timeout:
-            pass
-        if until and until in buf: return True
-        if deadline and time.time() > deadline: return False
-pump(deadline=time.time() + 3)
-mark = f'__PIANO_DONE_{int(time.time())}__'
-# the marker is assembled by the shell, so the echoed command line never contains it
-s.sendall((f'stty -echo 2>/dev/null; {cmd}; printf "%s%s=%d\\n" __PIANO_DONE_ {mark[len("__PIANO_DONE_"):]} $?\n').encode())
-buf = b''
-ok = pump(until=mark.encode() + b'=', deadline=time.time() + timeout)
-pump(deadline=time.time() + 0.5)
-text = buf.decode(errors='replace')
-m = re.search(re.escape(mark) + r'=(\d+)', text)
-body = text[:text.find(mark)] if mark in text else text
-sys.stdout.write(re.sub(r'^.*?stty -echo[^\n]*\n', '', body, count=1, flags=re.S))
-sys.exit(int(m.group(1)) if m else 124)
+            return
+        if not data:
+            return
+        for byte in data:
+            if iac in (251, 252, 253, 254):
+                if iac in (251, 253):  # WILL -> DONT, DO -> WONT
+                    sock.sendall(bytes([255, 254 if iac == 251 else 252, byte]))
+                iac = None
+            elif iac == 255:
+                if byte == 255:  # escaped literal 0xff
+                    line.append(byte)
+                iac = byte if byte in (251, 252, 253, 254) else None
+            elif byte == 255:
+                iac = byte
+            elif byte == 10:
+                yield bytes(line)
+                line.clear()
+            else:
+                line.append(byte)
+
+
+def execute(sock, cmd, timeout):
+    tag = secrets.token_hex(8)
+    ready = f'__PIANO_READY_{tag}'.encode()
+    # Disable output translation too, to preserve arbitrary bytes (even CRLF).
+    sock.sendall(f"stty -echo -opost && printf '\\n__PIANO_READY_%s\\n' {tag}\n".encode())
+    for line in telnet_lines(sock, time.monotonic() + 10):
+        if line.rstrip(b'\r') == ready:
+            break
+    else:
+        return 124, b''
+
+    begin = f'__PIANO_BEGIN_{tag}'.encode()
+    done = re.compile(rb'__PIANO_DONE_' + tag.encode() + rb'=([0-9]+)\r?')
+    lines = telnet_lines(sock, time.monotonic() + timeout)
+    sock.sendall(''.join(line + '\n' for line in command_lines(cmd, tag)).encode())
+    for line in lines:
+        if line in (begin, begin + b'\r'):
+            crlf = line.endswith(b'\r')
+            break
+    else:
+        return 124, b''
+
+    body = bytearray()
+    for line in lines:
+        if match := done.fullmatch(line):
+            # The last LF belongs to the footer, even for empty output.
+            return int(match[1]), bytes(body[:-1])
+        body.extend(line.removesuffix(b'\r') if crlf else line)
+        body.append(10)
+    return 124, b''
+
+
+def main():
+    sys.excepthook = report_error
+    cmd = sys.argv[1]
+    timeout = float(sys.argv[2]) if len(sys.argv) > 2 else 120
+    with socket.create_connection((env_host(), 2323), timeout=10) as sock:
+        status, output = execute(sock, cmd, timeout)
+    sys.stdout.buffer.write(output)
+    return status
+
+
+if __name__ == '__main__':
+    sys.exit(main())
