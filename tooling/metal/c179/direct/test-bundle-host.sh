@@ -107,10 +107,19 @@ for scenario; do
             # Count decoded primary packets, independent of the engine's trace.
             awk -v name="$test_name" '
                 /^mock-pm4 / {
+                    ++ibs
+                    delete packet
                     for (i = 2; i <= NF; ++i) {
                         split($i, f, "=")
                         n[f[1]] += f[2]
+                        packet[f[1]] = f[2]
                     }
+                    # The gather alternates 64-dword halves of a 512-byte
+                    # view. Each pair is disjoint. The following reuse of
+                    # the first half orders the entire preceding pair.
+                    if (name == "uche-128" && (packet["flush"] != 1 || packet["cche"] != 63 ||
+                         packet["idle"] != 126 || packet["timestamps"] != 1))
+                        bad = 1
                 }
                 END {
                     if (name == "uche-full")
@@ -118,7 +127,7 @@ for scenario; do
                     else if (name == "uche-turnip")
                         ok = n["clean"] == 2 && n["invalidate"] == 1 && n["cche"] == 10 && n["me"] == 1 && n["idle"] == 21
                     else
-                        ok = n["flush"] == 96 && n["cche"] == 96 * 127 && n["idle"] == 2 * n["cche"] && !n["me"] && !n["invalidate"] && !n["clean"]
+                        ok = !bad && ibs == 96 && n["flush"] == 96 && n["cche"] == 96 * 63 && n["idle"] == 2 * n["cche"] && !n["me"] && !n["invalidate"] && !n["clean"]
                     exit !ok
                 }' "$trace" || { tail -30 "$trace"; exit 1; } ;;
         *) run_bundle_case ;;
