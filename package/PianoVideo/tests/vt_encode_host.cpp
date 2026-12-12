@@ -1738,21 +1738,22 @@ void stagingThroughput() {
   }
 }
 
-void directIOSurfaceInput() {
+void directIOSurfaceSize(unsigned width, unsigned height) {
   for (const auto format : {enc::k420v, enc::k420f, enc::kX420}) {
     const bool tenBit = format == enc::kX420;
+    if (tenBit && width != geometry.width) continue; // Main10 fixture uses the 1080p stream
     iris.args = HevcEnabled;
     piano_video_enc_10bit = tenBit;
     Harness h;
-    h.create(tenBit);
+    h.create(tenBit, nullptr, width, height);
     if (tenBit) {
       assert(!h.send(setValue(h, "ProfileLevel", [](Plist &p) { return p.string("HEVC_Main10_AutoLevel"); })));
-      h.expectAttributes(geometry.width, geometry.height, true);
+      h.expectAttributes(width, height, true);
       h.expect(cc("eset"), 0);
     }
     h.control(cc("epfr"), 0);
     const auto &g = iris.preparedGeometry;
-    assert(g.tenBit == tenBit);
+    assert(g.width == width && g.height == height && g.tenBit == tenBit);
     const EncoderSurfaceFixture pixels(g.width, g.height, format, 128, false, false, &g);
     const auto record = pixels.record(SurfaceID);
     paddedSource = &pixels;
@@ -1805,8 +1806,19 @@ void directIOSurfaceInput() {
       h.waitWorker();
     }
     assert(IOMemoryDescriptor::completes == completes + (tenBit ? 1 : 3));
+    paddedSource = nullptr;
+    paddedRecord = nullptr;
     foreign = iris.holdEbd = false;
   }
+}
+
+void directIOSurfaceInput() {
+  const bool wide = iris.wideAvc;
+  iris.wideAvc = true;
+  directIOSurfaceSize(1280, 720);
+  directIOSurfaceSize(1920, 1080);
+  directIOSurfaceSize(3840, 2160);
+  iris.wideAvc = wide;
   piano_video_enc_10bit = 0;
 
   enum class Fallback { Bgra, FullRetarget, FullF420, Stride, ShortSegment, UnalignedSegment, Retarget, Rollback };
@@ -1840,7 +1852,7 @@ void directIOSurfaceInput() {
   paddedSource = nullptr;
   paddedRecord = nullptr;
   iris.directEnabled = true;
-  puts("VT direct IOSurface input PASS: 420v/420f through EBD, x420 through CLOSE, eight staging fallbacks");
+  puts("VT direct IOSurface input PASS: 420v/420f 720p/1080p/UHD through EBD, x420 through CLOSE, eight staging fallbacks");
 }
 
 void planarFullRangeInput() {
