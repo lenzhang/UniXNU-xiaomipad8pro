@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#include "tile_loops.h"
+#include "tile_exchanges.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -22,7 +22,7 @@ static nir_phi_instr *
 counter(nir_builder *b, nir_loop *loop, nir_def *init)
 {
    nir_phi_instr *phi = nir_phi_instr_create(b->shader);
-   nir_def_init(&phi->instr, &phi->def, 1, 32);
+   nir_def_init(&phi->instr, &phi->def, 1, init->bit_size);
    nir_phi_instr_add_src(phi, nir_loop_predecessor_block(loop), init);
    return phi;
 }
@@ -176,6 +176,141 @@ check_chain(unsigned trips, bool pipeline)
    ralloc_free(b.shader);
 }
 
+enum active_case { EQUAL, UNSIGNED, WRONG_START, WRONG_MASK, WRONG_STEP, WRONG_COMMIT, WRONG_GUARD };
+
+static void
+check_active(enum active_case kind)
+{
+   nir_builder b = fixture();
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *on = nir_ult_imm(&b, lane, 23);
+   nir_def *off = nir_imm_false(&b);
+   nir_def *init = nir_bcsel(&b, on, nir_imm_int(&b, kind == WRONG_START), lane);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *i = counter(&b, loop, init);
+   nir_phi_instr *live = counter(&b, loop, on);
+   nir_def *guard = kind == WRONG_GUARD ? on : &live->def;
+   nir_def *packed = nir_ushr_imm(&b, nir_ishl_imm(&b, &i->def, 3), 4);
+   nir_def *commit = kind == WRONG_COMMIT ? on : nir_iand(&b, &live->def, on);
+   nir_def *next = nir_iadd_imm(&b, &i->def, kind == WRONG_STEP ? 2 : 1);
+   next = nir_iand_imm(&b, next, kind == WRONG_MASK ? 3 : 65535);
+   nir_def *keep = kind == UNSIGNED
+      ? nir_bcsel(&b, commit, nir_ult_imm(&b, next, 4), off)
+      : nir_inot(&b, nir_bcsel(&b, commit, nir_ieq_imm(&b, next, 4), off));
+   nir_def *update = nir_bcsel(&b, commit, next, lane);
+   nir_def *again = nir_iand(&b, commit, keep);
+   nir_break_if(&b, nir_inot(&b, again));
+   backedge(&b, loop, i, update);
+   backedge(&b, loop, live, again);
+   nir_pop_loop(&b, loop);
+   nir_metadata_require(b.impl, nir_metadata_dominance);
+   CHECK(guarded_tile_max(packed, guard, 6) == (kind <= UNSIGNED ? 1 : UINT32_MAX));
+   ralloc_free(b.shader);
+}
+
+enum frame_case { OFFSET, ALIAS, REPEATED, UNKNOWN, VOLATILE_LOAD, TAIL };
+
+static void
+check_frame(enum frame_case kind)
+{
+   nir_builder b = fixture();
+   nir_variable *var = nir_local_variable_create(b.impl, glsl_array_type(glsl_uint_type(), 160, 0), "frame");
+   nir_deref_instr *root = nir_build_deref_var(&b, var);
+   nir_deref_instr *ptr = nir_build_deref_array_imm(&b, root, 120);
+   nir_def *offset = nir_imm_int(&b, kind == ALIAS ? 480 : 16);
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_store_deref(&b, ptr, offset, 1);
+   if (kind == REPEATED)
+      nir_store_deref(&b, ptr, lane, 1);
+   nir_def *value = nir_load_deref(&b, ptr);
+   if (kind == VOLATILE_LOAD)
+      nir_intrinsic_set_access(nir_def_as_intrinsic(value), ACCESS_VOLATILE);
+   nir_def *word = nir_ushr_imm(&b, value, 2);
+   nir_def *index = kind == TAIL ? nir_iand_imm(&b, lane, 7) :
+                    kind == UNKNOWN ? nir_channel(&b, nir_load_workgroup_id(&b), 0) : word;
+   nir_store_deref(&b, nir_build_deref_array(&b, root, index), lane, 1);
+   CHECK(compact_private_frames(b.shader) == (kind == OFFSET || kind == TAIL));
+   CHECK(tile_operand(word, nir_op_ushr, 0) == (kind == OFFSET ? offset : value));
+   nir_deref_instr *load = nir_src_as_deref(nir_def_as_intrinsic(value)->src[0]);
+   CHECK((nir_deref_instr_get_variable(load) != var) == (kind == TAIL));
+   if (kind == TAIL)
+      CHECK(nir_src_as_uint(load->arr.index) == 112);
+   ralloc_free(b.shader);
+}
+
+static unsigned
+count_ops(nir_builder *b, nir_intrinsic_op op)
+{
+   unsigned count = 0;
+   nir_foreach_block(block, b->impl)
+      nir_foreach_instr(instr, block)
+         count += instr->type == nir_instr_type_intrinsic &&
+                  nir_instr_as_intrinsic(instr)->intrinsic == op;
+   return count;
+}
+
+enum exchange_case { SUM, SCAN, CROSS, PARTIAL, DUPLICATE, MIXED, CLOBBER, DIFFERENCE, UNALIGNED };
+
+static void
+check_exchange(enum exchange_case kind)
+{
+   nir_builder b = fixture();
+   b.shader->info.workgroup_size[0] = kind == PARTIAL ? 48 : 64;
+   b.shader->info.workgroup_size[1] = 1;
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *byte = nir_ishl_imm(&b, kind == DUPLICATE ? nir_iand_imm(&b, x, 31) : x, 2);
+   if (kind == UNALIGNED)
+      byte = nir_iadd_imm(&b, byte, 1);
+   nir_def *data = x;
+   for (unsigned k = 1; k <= 4; k *= 2) {
+      nir_def *peer = nir_ixor(&b, x, nir_imm_int(&b, kind == CROSS ? 32 : k));
+      peer = nir_iand_imm(&b, peer, ~(k - 1));
+      if (kind == SCAN) {
+         nir_def *lane = nir_iand_imm(&b, x, 31);
+         peer = nir_bcsel(&b, nir_uge_imm(&b, lane, k), nir_iadd_imm(&b, x, -k), x);
+      }
+      nir_def *read = nir_ishl_imm(&b, peer, 2);
+      nir_store_shared(&b, data, byte, .align_mul = 1);
+      barrier(&b, kind == MIXED ? nir_var_mem_shared | nir_var_mem_ssbo : nir_var_mem_shared);
+      if (kind == CLOBBER)
+         nir_store_shared(&b, x, byte, .align_mul = 1);
+      nir_def *v = nir_load_shared(&b, 1, 32, read, .align_mul = 4);
+      barrier(&b, nir_var_mem_shared);
+      data = kind == DIFFERENCE ? nir_isub(&b, data, v) : nir_iadd(&b, data, v);
+   }
+   bool expect = kind == SUM || kind == SCAN;
+   CHECK(lower_tile_exchanges(b.shader, 64) == expect);
+   CHECK(count_ops(&b, nir_intrinsic_barrier) == (expect ? 3 : 6));
+   CHECK(count_ops(&b, nir_intrinsic_shuffle_xor) == (kind == SUM ? 2 : 0));
+   CHECK(count_ops(&b, nir_intrinsic_shuffle_up) == (kind == SCAN ? 2 : 0));
+   CHECK(count_ops(&b, nir_intrinsic_load_shared) == (expect ? 1 : 3));
+   CHECK(count_ops(&b, nir_intrinsic_store_shared) == (expect ? 1 : kind == CLOBBER ? 6 : 3));
+   ralloc_free(b.shader);
+}
+
+static void
+check_guarded_store(unsigned second, bool join, bool merge)
+{
+   nir_builder b = fixture();
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *byte = nir_ishl_imm(&b, x, 2);
+   nir_def *pred = nir_ult_imm(&b, x, 32);
+   barrier(&b, nir_var_mem_shared);
+   for (unsigned k = 0; k < 2; ++k) {
+      nir_if *branch = nir_push_if(&b, pred);
+      nir_store_shared(&b, x, byte, .align_mul = 4, .base = k * second);
+      nir_pop_if(&b, branch);
+      if (!k || join)
+         barrier(&b, nir_var_mem_shared);
+   }
+   CHECK(lower_tile_exchanges(b.shader, 64) == merge);
+   CHECK(count_ops(&b, nir_intrinsic_barrier) == 2 + join - merge);
+   CHECK(count_ops(&b, nir_intrinsic_store_shared) == 2);
+   ralloc_free(b.shader);
+}
+
 int main(void)
 {
    glsl_type_singleton_init_or_ref();
@@ -195,6 +330,16 @@ int main(void)
    check_private(2, 65535, nir_op_ult, 16);
    check_chain(512, true);
    check_chain(511, false);
+   for (enum active_case kind = EQUAL; kind <= WRONG_GUARD; ++kind)
+      check_active(kind);
+   for (enum frame_case kind = OFFSET; kind <= TAIL; ++kind)
+      check_frame(kind);
+   for (enum exchange_case kind = SUM; kind <= UNALIGNED; ++kind)
+      check_exchange(kind);
+   check_guarded_store(256, true, true);
+   check_guarded_store(252, true, false);
+   check_guarded_store(32768, true, false);
+   check_guarded_store(256, false, false);
    glsl_type_singleton_decref();
    puts("Shared fill, bounds and private array proofs passed");
    return 0;
