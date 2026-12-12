@@ -4,6 +4,7 @@
 #include "compiler/glsl_types.h"
 #include "nir_builder.h"
 #include "tile_predicates.h"
+#include "private_slots.h"
 #include "util/u_dynarray.h"
 
 /* A bottom-tested, zero-based counter. The AIR ushort form retains the
@@ -72,7 +73,8 @@ tighten_tile_bounds(nir_shader *nir)
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    bool arrays = false;
    nir_foreach_function_temp_variable(var, impl) {
-      if (glsl_type_is_array(var->type) && glsl_type_is_array(glsl_get_array_element(var->type))) {
+      if (glsl_type_is_array(var->type) && (glsl_type_is_array(glsl_get_array_element(var->type)) ||
+          glsl_get_array_element(var->type) == glsl_uint_type())) {
          arrays = true;
          break;
       }
@@ -98,12 +100,13 @@ tighten_tile_bounds(nir_shader *nir)
       util_dynarray_append(&bounds, bound);
    }
    if (!bounds.size)
-      return false;
+      return arrays && compact_private_frames(nir);
 
    /* Feed the proven ranges to Mesa's existing per-dimension array
     * analysis. Remove these identity operations before code generation. */
    nir_progress(true, impl, nir_metadata_control_flow);
-   bool progress = arrays && nir_shrink_vec_array_vars(nir, nir_var_function_temp);
+   bool progress = arrays && compact_private_frames(nir);
+   progress |= arrays && nir_shrink_vec_array_vars(nir, nir_var_function_temp);
    if (nir->info.shared_size) {
       struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
       nir_foreach_block(block, impl) {

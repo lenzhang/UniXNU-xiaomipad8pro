@@ -172,8 +172,6 @@ frame_store_index(struct private_frame *frame, nir_def *index, uint32_t *word)
 static bool
 propagate_frame(nir_builder *b, struct private_frame *frame)
 {
-   if (!collect_frame(frame, b->impl))
-      return false;
    /* Induction over stores: under the provisional constants, no first
     * indirect clobber of an assumed slot may exist. Check even stores on
     * branches that might become dead. Do not assume anything about reads
@@ -206,13 +204,47 @@ propagate_frame(nir_builder *b, struct private_frame *frame)
    return progress;
 }
 
+/* Keep the indexed prefix addressable, but separate constant-only words
+ * beyond its proven range. SSA then removes the tail entirely. */
 static bool
-propagate_private_offsets(nir_shader *nir)
+split_frame_tail(nir_builder *b, struct private_frame *frame)
+{
+   struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
+   uint32_t max = 0;
+   util_dynarray_foreach(&frame->accesses, nir_intrinsic_instr *, p) {
+      nir_src index = nir_src_as_deref((*p)->src[0])->arr.index;
+      if (!nir_src_is_const(index)) {
+         uint32_t u = nir_unsigned_upper_bound(b->shader, ranges, nir_get_scalar(index.ssa, 0));
+         max = MAX2(max, u);
+      }
+   }
+   _mesa_hash_table_destroy(ranges, NULL);
+   if (max >= 64 || max + 1 >= frame->length)
+      return false;
+   nir_variable *tail = NULL;
+   util_dynarray_foreach(&frame->accesses, nir_intrinsic_instr *, p) {
+      nir_src index = nir_src_as_deref((*p)->src[0])->arr.index;
+      if (!nir_src_is_const(index) || nir_src_as_uint(index) <= max)
+         continue;
+      if (!tail) {
+         const struct glsl_type *type = glsl_array_type(glsl_uint_type(), frame->length - max - 1, 0);
+         tail = nir_local_variable_create(b->impl, type, "frame_tail");
+      }
+      b->cursor = nir_before_instr(&(*p)->instr);
+      nir_deref_instr *d = nir_build_deref_array_imm(b, nir_build_deref_var(b, tail),
+                                                      nir_src_as_uint(index) - max - 1);
+      nir_src_rewrite(&(*p)->src[0], &d->def);
+   }
+   return tail != NULL;
+}
+
+static bool
+compact_private_frames(nir_shader *nir)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_builder b = nir_builder_create(impl);
    bool progress = false;
-   nir_foreach_function_temp_variable(var, impl) {
+   nir_foreach_function_temp_variable_safe(var, impl) {
       if (!glsl_type_is_array(var->type) || glsl_get_array_element(var->type) != glsl_uint_type() ||
           glsl_get_length(var->type) > 4096 || var->constant_initializer)
          continue;
@@ -223,7 +255,9 @@ propagate_private_offsets(nir_shader *nir)
          continue;
       util_dynarray_init(&frame.accesses, NULL);
       util_dynarray_init(&frame.refinements, NULL);
-      progress |= propagate_frame(&b, &frame);
+      if (collect_frame(&frame, impl) &&
+          (propagate_frame(&b, &frame) || split_frame_tail(&b, &frame)))
+         progress |= nir_progress(true, impl, nir_metadata_control_flow);
       util_dynarray_fini(&frame.refinements);
       util_dynarray_fini(&frame.accesses);
       free(frame.slots);
