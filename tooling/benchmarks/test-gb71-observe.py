@@ -19,6 +19,34 @@ for line in ['Single-Core', '  Running One', '  Running Two', 'Multi-Core',
 sys.exit(23)
 """
 
+# The host has no Piano sysctls. Alternate the control at each marker and
+# fail if the observer fetches a snapshot while counting is disabled.
+CENSUS_FIXTURE = r"""
+#include <stdlib.h>
+#include <string.h>
+#include <sys/sysctl.h>
+static int fixture_sysctl(const char *name, void *out, size_t *size, void *in, size_t len)
+{
+    static int enabled;
+    if (!strcmp(name, "machdep.piano_vmfault_census")) {
+        enabled ^= 1;
+        if (*size < sizeof(enabled)) abort();
+        *size = sizeof(enabled);
+        memcpy(out, &enabled, *size);
+        return 0;
+    }
+    if (!strcmp(name, "machdep.piano_vmfault_census_stats")) {
+        const char rows[] = "enabled=1\ncpu=0 enter=17\ncpu=1 enter=42";
+        if (!enabled || *size < sizeof(rows)) abort();
+        *size = sizeof(rows);
+        memcpy(out, rows, *size);
+        return 0;
+    }
+    return sysctlbyname(name, out, size, in, len);
+}
+#define sysctlbyname fixture_sysctl
+"""
+
 
 class Observer(unittest.TestCase):
     def setUp(self):
@@ -29,6 +57,10 @@ class Observer(unittest.TestCase):
         flags = ['-O2', '-Wall', '-Wextra', '-Werror', '-std=c11']
         if self._testMethodName.endswith('sanitized'):
             flags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
+        if self._testMethodName.startswith('test_census'):
+            header = self.trace.with_suffix('.h')
+            header.write_text(CENSUS_FIXTURE)
+            flags += ['-include', header]
         subprocess.run(['clang', *flags, SOURCE, '-o', self.binary], check=True)
 
     def exercise(self):
@@ -69,6 +101,13 @@ class Observer(unittest.TestCase):
                     self.assertGreater(int(row[key]), 0)
             self.assertIn('0:', row['system_cpu_user_system_nice_ticks'])
         self.assertGreater(int(rows[-1]['uptime_ns']), int(rows[1]['uptime_ns']))
+        return rows
+
+    def test_census_sanitized(self):
+        for index, row in enumerate(self.exercise()):
+            self.assertEqual(row['vmfault_census'], str(1 - index % 2))
+            self.assertEqual(row['vmfault_stats'], 'NA' if index % 2 else
+                             'enabled=1 cpu=0 enter=17 cpu=1 enter=42')
 
     def test_release(self):
         self.exercise()
