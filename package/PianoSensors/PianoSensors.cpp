@@ -68,6 +68,7 @@ extern "C" {
 #include "SensorsLoad.h"
 #include "SensorsPolicy.h"
 #include "SensorsRpc.h"
+#include "SensorsArena.h"
 #include "SensorsStream.h"
 #include "SensorsText.h"
 #include "../PianoAuto/AmbientBacklight.h"
@@ -643,16 +644,33 @@ uint8_t *gArena, *gBounce, *gShadow;   // gShadow: the DSP's calls served in nor
 volatile uint32_t gChannelUp, gChannelUps;
 char gArenaText[200] = "none (piano-sensors-rpc-pa=0)";
 
+// The audio PD uses the existing channel and already prepared compute stream,
+// with its own client id, context PD bits, mailbox, call pages and heap.
+// Nothing here changes the sensors PD's pack, listener or memory bounds.
+volatile uint32_t gAudioEvents;
+SsrCore *gAudioCore; // published once, never freed while channel callbacks can run
+
 void channelState(void *, int up)   // PianoPower's DSP thread: record and wake only
 {
   __atomic_store_n(&gChannelUp, up ? 1u : 0u, __ATOMIC_RELEASE);
   if (up) __atomic_fetch_add(&gChannelUps, 1u, __ATOMIC_ACQ_REL);
   if (gCore) ssr_core_channel(gCore, up);
+  if (auto *audio = __atomic_load_n(&gAudioCore, __ATOMIC_ACQUIRE)) {
+    ssr_core_channel(audio, up);
+    wake(&gAudioEvents, kEvChannel);
+  }
   wake(&gRpcEvents, kEvChannel);
   wake(&gMainEvents, kEvChannel);
 }
 void channelReceive(void *, const uint8_t *data, uint32_t length)
 {
+  if (ssr_audio_response(data, length)) {
+    if (auto *audio = __atomic_load_n(&gAudioCore, __ATOMIC_ACQUIRE)) {
+      ssr_core_receive(audio, data, length);
+      wake(&gAudioEvents, kEvResponse);
+    }
+    return;
+  }
   if (gCore) ssr_core_receive(gCore, data, length);
   wake(&gRpcEvents, kEvResponse);
 }
@@ -694,6 +712,91 @@ int opTellable(void *)
 }
 const SsrOps kRpcOps = {nullptr, opNow, opSend, opWait, opTrace, opPublish, opPrepare, opPackSize, opPackRead, opAlloc, opAdmit,
                         opTellable};
+
+void audioWait(void *, uint32_t ms) {waitEvents(&gAudioEvents, ms ? ms : 1);}
+void audioTrace(void *, const char *line) {note("audio-pd: %s", line);}
+int audioRead(void *ctx, uint64_t offset, void *to, uint32_t length)
+{
+  auto *pd = static_cast<PianoAudioPd *>(ctx);
+  if (offset > pd->bytes || length > pd->bytes - offset) return -1;
+  memcpy(to, pd->data + offset, length);
+  return 0;
+}
+
+int audioSend(void *ctx, const uint8_t *message, uint32_t length)
+{
+  if (!opTellable(nullptr) || !__atomic_load_n(&gChannelUp, __ATOMIC_ACQUIRE)) return -1;
+  const int result = opSend(nullptr, message, length);
+  // Only publish after the first NEXT2 was actually queued. It blocks until
+  // AMDB asks for a file, so waiting for its response would deadlock OPEN.
+  if (!result && gAudioCore->status.stage == SsrStListen && gAudioCore->attached) {
+    auto *pd = static_cast<PianoAudioPd *>(ctx);
+    __atomic_store_n(&pd->listening, 1, __ATOMIC_RELEASE);
+  }
+  return result;
+}
+
+bool audioListen(PianoAudioPd *pd)
+{
+  constexpr uint64_t pa = PIANO_AUDIO_PD_HEAP, bytes = PIANO_AUDIO_PD_HEAP_BYTES + PIANO_AUDIO_PD_RPC_BYTES;
+  const char *why = nullptr;
+  if (!pianoram::firmwareReserved(pa, bytes, pianoram::managedPageNumber, nullptr, &why)) {
+    note("audio-pd: reservation unavailable (%s)", why);
+    return false;
+  }
+  // Keep both the memory and the mappings for the boot, including on a lost
+  // create reply. No page of either region may subsequently be repurposed.
+  static IOMemoryMap *mapping;
+  IODeviceMemory *memory = IODeviceMemory::withRange(pa, bytes);
+  mapping = memory ? memory->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+  if (memory) memory->release();
+  if (!mapping || !mapping->getVirtualAddress()) return false;
+  auto *base = reinterpret_cast<uint8_t *>(mapping->getVirtualAddress());
+  sar_zero(base, bytes);
+  dsb();
+  auto *core = static_cast<SsrCore *>(IOMallocZeroData(sizeof(SsrCore)));
+  if (!core) return false;
+  static SsrOps ops = {nullptr, opNow, audioSend, audioWait, audioTrace, opPublish, nullptr, nullptr, audioRead, nullptr,
+                       opAdmit, opTellable};
+  ops.context = pd;
+  const SsrConfig cfg = {base + PIANO_AUDIO_PD_HEAP_BYTES, PIANO_AUDIO_PD_RPC, PIANO_AUDIO_PD_RPC_BYTES,
+                         static_cast<uint8_t *>(IOMallocData(SSR_BOUNCE)), 2, gArgs.bank, gArgs.log,
+                         gArgs.rpcFrame ? gArgs.rpcFrame : SSR_FRAME_PAG, gArgs.rpcLadder ? 0u : 1u,
+                         gArgs.rpcDeadline * 1000u, static_cast<uint8_t *>(IOMallocData(SSR_SHADOW_BYTES))};
+  ssr_core_init(core, &ops, &cfg);
+  if (ssr_core_audio(core, pd->bytes, pa, PIANO_AUDIO_PD_HEAP_BYTES)) return false;
+  ssr_core_channel(core, 1);
+  __atomic_store_n(&gAudioCore, core, __ATOMIC_RELEASE);
+  for (;;) {
+    const bool serving = core->status.stage >= SsrStListen;
+    if (!serving) {
+      if (!opTellable(nullptr) || guardState() == SG_OFF || ssr_core_overdue(core)) {
+        ssr_core_abort(core, "audio PD unavailable before listening");
+        break;
+      }
+      if (piano_adsp_quiet() || guardState() != SG_RUN) {audioWait(nullptr, 100); continue;}
+    }
+    if (!ssr_core_step(core)) break;
+  }
+  note("audio-pd: stopped at %d error %d, opens %u reads %u bytes %llu", core->status.stage, core->status.error,
+       core->status.opens, core->status.reads, (unsigned long long)core->status.bytes);
+  return true;
+}
+
+void audioThread(void *ctx, wait_result_t)
+{
+  thread_set_thread_name(current_thread(), "piano-audio-rpc");
+  auto *pd = static_cast<PianoAudioPd *>(ctx);
+  if (!audioListen(pd)) note("audio-pd: could not prepare the listener");
+  __atomic_store_n(&pd->listening, -1, __ATOMIC_RELEASE);
+}
+
+void startAudioListener(PianoAudioPd *pd)
+{
+  thread_t thread;
+  if (kernel_thread_start(audioThread, pd, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+  else __atomic_store_n(&pd->listening, -1, __ATOMIC_RELEASE);
+}
 
 // The arena: checked against the known owners of low DRAM and against the memory the VM manages, mapped write-combined, zeroed with
 // 8-byte stores. The mapping takes an alignment fault for an unaligned access on the tablet (s1b, 2026-11-14), as device memory does:
@@ -1551,7 +1654,7 @@ void PianoSensors::runRpc()
     return;
   }
   stage(3, "the file service: attach when the guard allows, then serve");
-  bool parked = false;
+  bool parked = false, registered = false;
   for (;;) {
     const int state = guardState();
     const bool serving = gCore->status.stage >= SsrStListen;
@@ -1589,6 +1692,10 @@ void PianoSensors::runRpc()
     if (!ssr_core_step(gCore)) {
       fileServiceStopped();
       return;
+    }
+    if (!registered && gCore->status.stage == SsrStListen) {
+      registered = true;
+      piano_audio_pd_register(startAudioListener);
     }
     if (gCore->status.attaches != attaches) guardResult(gCore->status.stage >= SsrStAttach);
   }

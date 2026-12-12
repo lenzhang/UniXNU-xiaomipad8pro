@@ -123,6 +123,20 @@ else
   rm -f "$D/out/firmware/PianoAudio/mic-ns.bin"
   echo "PianoAudio: no mic-ns1 private file ($(basename "$MIC_NS")): built without it (passthrough capture)" >&2
 fi
+# AMDB loads module 0x07001033 by name from the audio PD. PMNS contains
+# its calibration only. Keep the executable under a separate private pin.
+FLUENCE_NAME=fluence_ef_module_fvxiii.so.1
+FLUENCE=${PIANO_AUDIO_FLUENCE:-$(dirname "$MIC_NS")/$FLUENCE_NAME}
+if [ -f "$O/spk/mic-ns.bin" ] && [ "$FLUENCE" != 0 ] && [ -f "$FLUENCE" ]; then
+  cp "$FLUENCE" "$O/spk/fluence-ef.bin"
+  SPK+=("$O/spk/fluence-ef.bin")
+  echo '#define PIANO_AUDIO_FLUENCE_FILE 1' >> "$O/gen/PianoAudioSpkFiles.h"
+  echo "PianoAudio: private Endfire executable pinned for the audio PD" >&2
+else
+  echo '#define PIANO_AUDIO_FLUENCE_FILE 0' >> "$O/gen/PianoAudioSpkFiles.h"
+  rm -f "$D/out/firmware/PianoAudio/fluence-ef.bin"
+  echo "PianoAudio: no private Endfire executable staged" >&2
+fi
 python3 "$D/tooling/persist/firmware.py" stage --kext PianoAudio --header "$O/gen/PianoAudioFirmwarePins.h" \
   --source "$O/gen/PianoAudioFirmware.c" "${PRESET:-$O/preset/fs19xx.fsm}=4348:$PRESET_SHA" ${SPK[@]+"${SPK[@]}"}
 rm -rf "$O/preset" "$O/spk"

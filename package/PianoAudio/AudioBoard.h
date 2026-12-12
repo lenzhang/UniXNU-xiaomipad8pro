@@ -21,6 +21,7 @@ struct BoardArgs {
 
 // Fills the hardware half of ops (what the level needs; the rest stays null and the session reports it).
 void boardSetup(AudioSessionOps &ops, const BoardArgs &args);
+void boardRequestFluence();
 // Live owner, at a released input boundary. This sets policy only, with no MMIO.
 void boardSetMicRoute(int route, uint32_t generation);
 // mic-gain1 (piano-audio-mic-gain-rt=1, machdep.piano_audio_mic_gain): the VA decimators' gain for the NEXT Mic start (1..124 on

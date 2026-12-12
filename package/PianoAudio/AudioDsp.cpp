@@ -617,6 +617,7 @@ int micNsControl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
     const int err = sysctl_handle_int(oidp, &value, 0, req);
     if (err || !req->newptr) return err;
     if (audio_live_mic_ns_select(gShared, value)) return EINVAL;
+    if (value == MicNsFluence && gLive->ns_ready) pianoaudio::boardRequestFluence();
     piano_audio_log("mic-ns1: request %d (%s)", value, value == MicNsRaw ? "raw" :
                     value == MicNsFluence && gLive->ns_ready ? "Endfire with CPU fallback" : "direct capture, CPU on tap");
     liveWake();
@@ -865,6 +866,7 @@ void liveRun(const PianoAudioLevelArgs *a)
     registerFloor();
     registerSpk();
     registerAge();
+    if (lc.mic && lc.mic_ns == MicNsFluence && gLive->ns_ready) pianoaudio::boardRequestFluence();
     if (lc.mic) {registerMicRoute(); registerHold(); registerMicDual(); registerMicNs(); registerMicQuad();}
     if (lc.mic && a->micGainRt) {registerMicGain(); piano_audio_log("mic-gain1: machdep.piano_audio_mic_gain registered (piano-audio-mic-gain-rt=1)");}
     // The microphone tap for "Mic (noise reduced)" (AudioTap.h, MIC-NS section 8): published once the capture path can run.

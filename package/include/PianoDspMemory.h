@@ -35,4 +35,11 @@
 #define PIANO_DSP_MEMORY_SPARE_BYTES 0x0ull
 #endif
 
+/* The audio PD keeps its remote heap until reboot. Use the first 4 MiB
+ * boundary after the PCM/LPI area, then 3 MiB for FastRPC calls and pages.
+ * These ranges never enter an AudioReach map or the sensor pack arena. */
+#define PIANO_AUDIO_PD_HEAP ((PIANO_DSP_MEMORY_AUDIO + 0x400000ull) & ~0x3fffffull)
+#define PIANO_AUDIO_PD_HEAP_BYTES 0x400000u
+#define PIANO_AUDIO_PD_RPC (PIANO_AUDIO_PD_HEAP + PIANO_AUDIO_PD_HEAP_BYTES)
+#define PIANO_AUDIO_PD_RPC_BYTES 0x300000u
 #endif

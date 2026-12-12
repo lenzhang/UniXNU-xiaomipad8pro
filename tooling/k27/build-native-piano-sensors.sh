@@ -38,4 +38,4 @@ python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoSensors.o" __ZN12PianoSens
 # PianoPower's client contract (PianoAdspContract.h) and NativeUfs's partition reader come from those kexts (libraries in
 # PianoSensors.json, both linked before PianoSensors in configs/k27-native-kexts.txt), resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _piano_adsp_ \
-  --library-prefix _piano_qrtr_ --library-prefix _native_ufs_part_ | cut -c1-160 >&2
+  --library-prefix _piano_audio_pd_register --library-prefix _piano_qrtr_ --library-prefix _native_ufs_part_ | cut -c1-160 >&2
