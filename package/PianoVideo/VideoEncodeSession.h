@@ -574,7 +574,8 @@ public:
     // the decoder, accept asynchronous notifications. Pass 0 still catches
     // firmware errors. Fence command consumption before requeuing buffers.
     if (tx(Resume, 3, PortRaw, PayloadU32, &Drain, 1) ||
-        tx(Resume, 3, PortBitstream, PayloadU32, &Drain, 1) || consumed()) return r.error;
+        tx(Resume, 3, PortBitstream, PayloadU32, &Drain, 1)) return r.error;
+    if (const int rc = consumed()) return rc;
     drainSent = r.drainAck = r.last = false;
     for (unsigned i = 0; i < kBitstreams; ++i) {
       auto &slot = *layout.find(BufBitstream, i);

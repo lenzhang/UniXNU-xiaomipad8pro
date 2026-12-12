@@ -153,6 +153,57 @@ static void hardware()
   assert(!unconfirmed.r.closed && peer.activeSid == unconfirmed.sessionId && layout.find(BufArp, 0)->queued);
 }
 
+// Finish two partial four-slot batches. The second half must reuse every
+// BITSTREAM slot after a drain without synchronous RESUME replies.
+static void cqStream()
+{
+  encfixture::Peer peer;
+  session::Layout layout;
+  EncodeSelfTest<encfixture::Peer> tx(peer, layout);
+  auto &g = tx.g;
+  assert(g.configure(1920, 1080, CodecEncodeHevc, RcCq) && buildLayout(layout, g));
+  tx.set.codec = CodecEncodeHevc;
+  tx.set.profile = HevcMain;
+  tx.set.level = LevelHevc50;
+  tx.set.rc = RcCq;
+  tx.set.quality = 75;
+  tx.streaming = peer.streaming = peer.infoLast = peer.dropResumeAck = true;
+  peer.rawBatch = 4;
+  const Vui vui{.describe = true, .color = 0x010101};
+  const Fixture fixture(8, false, 1920, 1080, 120, 0, 0, &vui);
+  peer.joinedIdr = joined(fixture);
+  annex(peer.inter, fixture.slice(1, 1));
+  peer.bind(g, layout);
+  assert(!tx.startSession());
+  HevcFraming framing;
+  framing.expectAutoLevel(HevcMain, 30, g);
+  Bytes raw(g.rawBytes), bitstream(g.bitstreamBytes), sample(g.bitstreamBytes);
+  unsigned taken = 0;
+  for (unsigned i = 0; i < 60; ++i) {
+    pattern(g, i, [&](uint32_t at, uint8_t value) { raw[at] = value; });
+    assert(!tx.submitStream(raw.data(), g.rawBytes, frameNs(i, 30)));
+    const bool drain = i == 29 || i == 59;
+    if (drain) assert(!tx.drainStream());
+    assert(!tx.pump() && tx.streamDrained() == drain);
+    uint32_t size;
+    uint64_t timestamp;
+    int rc;
+    while (!(rc = tx.takeStream(bitstream.data(), g.bitstreamBytes, size, timestamp))) {
+      const auto picture = framing.convert(bitstream.data(), size, sample.data(), sample.size());
+      assert(timestamp == frameNs(taken, 30) && picture.bytes && picture.sync == !taken);
+      ++taken;
+    }
+    assert(rc == 1);
+    if (drain) {
+      assert(taken == i + 1 && !tx.resumeStream() && peer.bitstreamQueue.size() == 4);
+      assert(!tx.streamDrained());
+    }
+  }
+  assert(tx.r.etb == 60 && tx.r.ebd == 60 && tx.r.fbd == 60 && tx.r.empty == 2);
+  assert(peer.rawSlots == 15 && peer.bitstreamSlots == 15 && peer.patternOk == 60);
+  assert(!tx.shutdown() && tx.r.closed);
+}
+
 static void framing()
 {
   const Vui color{.describe = true};
@@ -326,6 +377,7 @@ static void geometryFraming()
 int main()
 {
   hardware();
+  cqStream();
   framing();
   geometryFraming();
   puts("enc_hevc_host: Main8 Iris sizing and HFI, bounded Annex B, hvcC and format rejection PASS");

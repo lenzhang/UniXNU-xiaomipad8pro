@@ -136,6 +136,7 @@ struct Peer {
   bool reorderFirstBatch = false, zeroRawTimestamps = false, wrongRawIndex = false;
   bool streaming = false, dropOpenAck = false, wrongStartPort = false, dropResumeAck = false;
   bool infoLast = false, errorResume = false;
+  std::vector<uint8_t> joinedIdr, inter;
   OutputReply firstOutput = OutputReply::Normal;
   StopReturn stopReturn = StopReturn::Normal;
   uint32_t outputOffset = 0;
@@ -193,6 +194,7 @@ struct Peer {
     const auto mode = idr ? firstOutput : OutputReply::Normal;
     const uint32_t dataOffset = mode == OutputReply::AtCapacity ? 4 : outputOffset;
     if (badBitstream) nal = {0x12, 0x34, 0x56};
+    else if (!joinedIdr.empty()) nal = idr ? joinedIdr : inter;
     else if (idr) {
       put(7, 12); put(8, 4); put(5, 3000);
       if (mode == OutputReply::AtCapacity) nal.resize(out[5] - dataOffset, 0x80);
