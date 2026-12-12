@@ -84,6 +84,10 @@ fold_masked_subtract(nir_builder *b, nir_alu_instr *alu, void *unused)
    nir_def *value = tile_operand(lo, nir_op_iand, 0);
    nir_def *offset = tile_operand(x, nir_op_u2u64, 0);
    b->cursor = nir_before_instr(&alu->instr);
+   if (tile_operand(value, nir_op_unpack_64_2x32_split_x, 0) == x) {
+      nir_def_replace(def, nir_iand_imm(b, x, ~(uint64_t)mask));
+      return true;
+   }
    if (value && offset && offset->bit_size == 32) {
       /* Algebraic optimization may already have dropped a multiple
        * of the alignment from the low byte calculation. */
@@ -98,10 +102,7 @@ fold_masked_subtract(nir_builder *b, nir_alu_instr *alu, void *unused)
       nir_def_replace(def, nir_u2u64(b, nir_iand_imm(b, offset, ~mask)));
       return true;
    }
-   if (tile_operand(value, nir_op_unpack_64_2x32_split_x, 0) != x)
-      return false;
-   nir_def_replace(def, nir_iand_imm(b, x, ~(uint64_t)mask));
-   return true;
+   return false;
 }
 
 /* A single uniform alignment usually goes into the preamble.

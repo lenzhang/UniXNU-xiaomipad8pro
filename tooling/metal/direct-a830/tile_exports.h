@@ -58,8 +58,16 @@ export_inputs(nir_builder *b, nir_block *pre, nir_if *branch)
                return false;
             }
             continue;
+         case nir_instr_type_jump: {
+            /* Only clone breaks resolved inside the exported nest. */
+            nir_cf_node *owner = p->cf_node.parent;
+            while (owner != &branch->cf_node && owner->type == nir_cf_node_if)
+               owner = owner->parent;
+            if (owner->type != nir_cf_node_loop || nir_instr_as_jump(i)->type != nir_jump_break)
+               return false;
+            continue;
+         }
          case nir_instr_type_phi:
-         case nir_instr_type_jump:
             continue;
          case nir_instr_type_load_const:
             break;
