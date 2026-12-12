@@ -127,6 +127,7 @@ Shader make_shader(uint32_t seed, size_t bytes)
     meta.bindless_textures = 0;
     meta.bindless_samplers = 1;
     meta.bindless_images = 1;
+    meta.extent[7] = {32, {4, 8, 16}};
     meta.private_item_units = 2;
     meta.private_per_wave = 1;
     return shader;
@@ -135,7 +136,9 @@ Shader make_shader(uint32_t seed, size_t bytes)
 // Every field of the metadata; binary is compared by the caller.
 bool same_meta(const piano_direct_shader& a, const piano_direct_shader& b)
 {
-    return a.binary_bytes == b.binary_bytes && a.instruction_units == b.instruction_units &&
+    return a.unused_bindings == b.unused_bindings &&
+           !std::memcmp(a.extent, b.extent, sizeof(a.extent)) &&
+           a.binary_bytes == b.binary_bytes && a.instruction_units == b.instruction_units &&
            a.instruction_cache_units == b.instruction_cache_units &&
            a.subgroup_size == b.subgroup_size && std::equal(a.local, a.local + 3, b.local) &&
            a.bindings == b.bindings && a.writes == b.writes && a.constlen == b.constlen &&
@@ -813,6 +816,8 @@ void test_forged_entries(const std::filesystem::path& root)
     const auto v2 = std::as_bytes(std::span(&legacy, 1));
     std::vector<std::byte> v1(v2.begin(), v2.begin() + offsetof(FileHeader, isam_bindings));
     v1.insert(v1.end(), v2.begin() + offsetof(FileHeader, constlen),
+              v2.begin() + offsetof(FileHeader, unused_bindings));
+    v1.insert(v1.end(), v2.begin() + offsetof(FileHeader, payload_digest),
               v2.begin() + offsetof(FileHeader, header_digest));
     const auto header_digest = format::sha256(v1.data(), v1.size());
     const auto digest_bytes = std::as_bytes(std::span(header_digest));

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
-// On-disk layout of one DirectShaderCache entry: a fixed 244-byte header followed
+// On-disk layout of one DirectShaderCache entry: a fixed 744-byte header followed
 // by the ir3 binary. Integers are little-endian and every field is encoded
 // separately, so the layout never depends on the padding of struct
 // piano_direct_shader. Two SHA-256 digests cover the payload and the header.
@@ -11,10 +11,10 @@
 //        8      4   header_bytes, always sizeof(FileHeader)
 //       12      4   format_version
 //       16     32   SHA-256 cache key
-//       48    132   piano_direct_shader metadata, binary_bytes first
-//      180     32   payload_digest, SHA-256 of the ir3 binary
-//      212     32   header_digest, SHA-256 of the 212 bytes before it
-//      244   ...   ir3 binary, binary_bytes long
+//       48    632   piano_direct_shader metadata, binary_bytes first
+//      680     32   payload_digest, SHA-256 of the ir3 binary
+//      712     32   header_digest, SHA-256 of the 712 bytes before it
+//      744   ...   ir3 binary, binary_bytes long
 
 #include "../pm4.hpp"
 
@@ -36,7 +36,7 @@
 namespace piano::a830::direct_cache_format {
 
 inline constexpr std::string_view magic = "PIR3CACH";
-inline constexpr uint32_t format_version = 2;
+inline constexpr uint32_t format_version = 3;
 inline constexpr uint32_t max_binary_bytes = 16u << 20;
 inline constexpr std::string_view entry_suffix = ".ir3cache";
 inline constexpr std::string_view temp_prefix = "tmp.";
@@ -89,7 +89,7 @@ struct takes<T, count, std::index_sequence<index...>>
 template<class T, size_t scalars, size_t bytes>
 concept unchanged = takes<T, scalars>::value && !takes<T, scalars + 1>::value && sizeof(T) == bytes;
 
-static_assert(unchanged<piano_direct_shader, 45, 136>, "piano_direct_shader changed");
+static_assert(unchanged<piano_direct_shader, 77, 640>, "piano_direct_shader changed");
 static_assert(unchanged<piano_direct_spec, 5, 20>, "piano_direct_spec changed");
 static_assert(unchanged<piano_direct_descriptor, 7, 28>, "piano_direct_descriptor changed");
 static_assert(unchanged<piano_direct_push_word, 4, 16>, "piano_direct_push_word changed");
@@ -142,18 +142,19 @@ struct FileHeader {
     uint8_t bindless_textures;
     uint8_t bindless_samplers;
     uint8_t bindless_images;
-    // Version 2 originally reserved these bytes as zeros. Such entries have no scratch.
     uint8_t private_item_units;
     uint8_t private_per_wave;
     uint8_t reserved;
+    uint32_t unused_bindings;
+    uint32_t extent[PIANO_DIRECT_BINDINGS][4];
     uint8_t payload_digest[32];
     uint8_t header_digest[32];
 };
 #pragma pack(pop)
 
-static_assert(sizeof(FileHeader) == 244);
-static_assert(offsetof(FileHeader, payload_digest) == 180);
-static_assert(offsetof(FileHeader, header_digest) == 212);
+static_assert(sizeof(FileHeader) == 744);
+static_assert(offsetof(FileHeader, payload_digest) == 680);
+static_assert(offsetof(FileHeader, header_digest) == 712);
 
 // Everything the dispatch path reads from the shader must stay representable and
 // inside the binary. These are the guarantees of the compiler in compiler.c.
@@ -167,6 +168,8 @@ inline bool metadata_is_valid(const FileHeader& header)
         if (!extent || extent > std::numeric_limits<uint16_t>::max())
             return false;
     if (!header.subgroup_size || std::popcount(header.subgroup_size) != 1)
+        return false;
+    if (header.unused_bindings & (~header.bindings | header.writes | header.blas_slots | header.tlas_slots))
         return false;
     if (header.bindings >> PIANO_DIRECT_BINDINGS)
         return false;
@@ -244,6 +247,12 @@ inline FileHeader encode(const piano_direct_shader& shader, std::span<const uint
     header.bindless_images = shader.bindless_images;
     header.private_item_units = shader.private_item_units;
     header.private_per_wave = shader.private_per_wave;
+    header.unused_bindings = shader.unused_bindings;
+    for (unsigned i = 0; i < PIANO_DIRECT_BINDINGS; ++i) {
+        header.extent[i][0] = shader.extent[i].end;
+        for (unsigned j = 0; j < 3; ++j)
+            header.extent[i][j + 1] = shader.extent[i].stride[j];
+    }
     return header;
 }
 
@@ -293,6 +302,12 @@ inline piano_direct_shader decode(const FileHeader& header)
     shader.bindless_images = header.bindless_images;
     shader.private_item_units = header.private_item_units;
     shader.private_per_wave = header.private_per_wave;
+    shader.unused_bindings = header.unused_bindings;
+    for (unsigned i = 0; i < PIANO_DIRECT_BINDINGS; ++i) {
+        shader.extent[i].end = header.extent[i][0];
+        for (unsigned j = 0; j < 3; ++j)
+            shader.extent[i].stride[j] = header.extent[i][j + 1];
+    }
     return shader;
 }
 
