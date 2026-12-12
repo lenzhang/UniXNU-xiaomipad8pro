@@ -1144,8 +1144,12 @@ void mpsConvolutionCase(id<MTLDevice> device)
     auto* result = [graph runWithMTLCommandQueue:[device newCommandQueue]
         feeds:@{input:inputData, weights:weightsData} targetTensors:@[output] targetOperations:nil];
     const auto after = readStats();
-    require(result[output] && after.dispatches > before.dispatches && after.scratchDispatches > before.scratchDispatches,
-            "MPSGraph convolution did not retire native work with private memory");
+    require([result[output].shape isEqualToArray:@[@1,@16,@16,@8]] &&
+            after.dispatches > before.dispatches && after.retired > before.retired,
+            "MPSGraph convolution did not retire native work");
+    // This small tile fits in registers. The spill kernel checks scratch reuse separately.
+    require(after.scratchDispatches == before.scratchDispatches,
+            "MPSGraph convolution spilled its bounded tile");
     printf("MPSGraph convolution: %u native dispatches, %u with scratch, %u compute submits\n",
            after.dispatches - before.dispatches, after.scratchDispatches - before.scratchDispatches,
            after.compute - before.compute);
