@@ -181,8 +181,17 @@ join_air_reads(nir_builder *b, nir_alu_instr *vec, void *data)
    return true;
 }
 
-/* Unsigned range check: a nonempty span [offset, offset + width)
- * fits iff offset < bytes for a single byte. For constant offsets
+static bool
+air_aligned(nir_def *value, unsigned width)
+{
+   uint32_t shift;
+   return tile_literal(tile_operand(air_word_index(value), nir_op_ishl, 1), &shift) &&
+          (shift & 31) >= util_logbase2(width);
+}
+
+/* When both endpoints are multiples of the access width, a strict
+ * unsigned inequality implies at least one width of separation.
+ * No addition or subtraction can wrap. For constant offsets
  * form the exclusive end in host u64 so it cannot wrap. */
 static bool
 fold_air_span(nir_builder *b, nir_alu_instr *alu, void *unused)
@@ -208,7 +217,8 @@ fold_air_span(nir_builder *b, nir_alu_instr *alu, void *unused)
    if (tile_literal(offset, &k)) {
       uint64_t end = (uint64_t)k + width;
       nir_def_replace(&alu->def, end > UINT32_MAX ? nir_imm_false(b) : nir_uge_imm(b, bytes, end));
-   } else if (width == 1) {
+   } else if (width == 1 || ((width == 2 || width == 4) &&
+                             air_aligned(bytes, width) && air_aligned(offset, width))) {
       nir_def_replace(&alu->def, nir_ult(b, offset, bytes));
    } else {
       return false;

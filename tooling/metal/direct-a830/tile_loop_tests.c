@@ -588,6 +588,26 @@ check_span(unsigned width, uint32_t k, bool dynamic, bool mismatch)
 }
 
 static void
+check_alignment(unsigned width, unsigned s, unsigned t)
+{
+   nir_builder b = fixture();
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *offset = nir_iadd(&b, nir_imm_int(&b, 0), nir_ishl_imm(&b, lane, s));
+   nir_def *bytes = nir_ishl_imm(&b, lane, t);
+   nir_def *guard = nir_iand(&b, nir_uge_imm(&b, bytes, width),
+                             nir_uge(&b, nir_iadd_imm(&b, bytes, -(int)width), offset));
+   nir_def *use = nir_bcsel(&b, guard, lane, bytes);
+   bool expect = (width == 2 || width == 4) && (1u << s) >= width && (1u << t) >= width;
+   CHECK(nir_shader_alu_pass(b.shader, fold_air_span, nir_metadata_control_flow, NULL) == expect);
+   nir_def *test = tile_operand(use, nir_op_bcsel, 0);
+   if (expect)
+      CHECK(tile_operand(test, nir_op_ult, 0) == offset && tile_operand(test, nir_op_ult, 1) == bytes);
+   else
+      CHECK(test == guard);
+   ralloc_free(b.shader);
+}
+
+static void
 check_modular(unsigned a, unsigned c, unsigned mask, bool match)
 {
    nir_builder b = fixture();
@@ -650,6 +670,10 @@ int main(void)
          check_record(kind, size);
    for (enum read_case kind = FULL; kind <= INTERVENING; ++kind)
       check_read(kind);
+   for (unsigned w = 2; w <= 4; ++w)
+      for (unsigned s = 0; s < 32; ++s)
+         for (unsigned t = 0; t < 32; ++t)
+            check_alignment(w, s, t);
    for (unsigned w = 1; w <= 16; ++w) {
       check_span(w, 0, true, false);
       check_span(w, 0, false, true);
