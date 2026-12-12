@@ -491,6 +491,14 @@ Both the hand-built fixtures and a synthetic `mke2fs` image were checked against
 The parsed entry names, flags, sizes and bytes matched, including the base pack's vendor/ODM entries.
 [Build script](../../tooling/k27/build-native-piano-sensors.sh) · [S6 tests](../../package/PianoSensors/tests/persist_ext4_ro_host.cpp)
 
+#### Audio PD on the shared FastRPC channel
+
+PianoSensors owns the FastRPC channel. After listener initialization it registers a worker with PianoAudio.
+When a verified Endfire executable and a hardware request are present, a separate core serves only that
+read-only file. Its client ID is 2. Replies use the context's low PD bits (1 audio, 2 sensors) and go to
+separate mailboxes. The audio worker uses the prepared compute stream and checks ADSP health before sending.
+The sensor pack and arena remain separate. See [the heap handoff and diagnostics](audio.md#firmware-and-graph-lifetime).
+
 ### 5c. Level 4: the streams (`piano-sensors=4`, S4), as built
 
 Status, 2026-11-11: built, host-tested (`tests/streams.c`, a simulated hub sending the service's message shapes; PianoAuto's

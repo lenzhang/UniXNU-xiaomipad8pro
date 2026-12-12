@@ -4,23 +4,26 @@
 
 ## Live comparison
 
-**Select the two-channel path first.** The boot default is four channels. With all mic clients stopped, run `sudo sysctl -w machdep.piano_audio_mic_quad=0` and allow the previous graph to close (15 seconds idle by default). Leave the mic route at 0 and dual at 1 for DMIC0/DMIC2. Channel count changes apply at the next capture start and the plain Mic publishes its new width on HAL reconnect.
+**The default is the VA pair with Endfire requested.** If quad was explicitly enabled, return to two channels first. With all mic clients stopped, run `sudo sysctl -w machdep.piano_audio_mic_quad=0` and allow the previous graph to close (15 seconds idle by default). Leave the mic route at 0 and dual at 1 for DMIC0/DMIC2. Channel count changes apply at the next capture start and the plain Mic publishes its new width on HAL reconnect.
 
 Select **Mic (noise reduced)** and keep recording. Write one mode at a time, then check the applied state after capture settles. Substitute `0` or `2` for `1` to compare CPU or raw in the same recording.
 
 ```sh
 sudo sysctl -w machdep.piano_audio_mic_ns=1
-sysctl -n machdep.piano_audio_mic_ns_active
+sysctl machdep.piano_audio_mic_ns_active machdep.piano_audio_mic_ns_state
 ```
 
 | Requested mode | Mic | Mic (noise reduced) | Active |
 | --- | --- | --- | --- |
-| `1`, Endfire running | ADSP Fluence | `adsp-fluence` | 1 |
+| `1` (default), Endfire running | ADSP Fluence | `adsp-fluence` | 1 |
 | `1`, unavailable or refused | Direct | `cpu-rnnoise` | 0 |
-| `0` (default) | Direct | `cpu-rnnoise` | 0 |
+| `0` | Direct | `cpu-rnnoise` | 0 |
 | `2`, raw comparison | Direct | `raw` | 0 |
 
-For boot selection use `piano-audio-mic-quad=0 piano-audio-mic-ns=1`. The runtime control accepts `1` even with missing or invalid calibration. Quad capture stays direct. Writing `1` again retries after an ADSP refusal. The driver loads its private file at boot, so a retry uses the same calibration. To restore defaults, set the NS control to `0` and restore the quad control to `1` for the next open.
+Use `piano-audio-mic-ns=0` at boot or write 0 at runtime for direct Mic and CPU fallback on the virtual input.
+The runtime control accepts 1 even with missing or invalid calibration. Quad stays direct. Writing 1 again retries
+a refused graph with the same boot files. The [driver diagnostics](../../docs/drivers/audio.md#17-mic-ns1-hardware-fluence-endfire)
+distinguish a pending loader, an unavailable executable and a DSP refusal.
 
 The read-only active bit tracks the running graph. It clears on teardown, fault and sleep. A graph change drains outstanding reads, closes the old graph and opens the new one without closing the HAL client. Allow for startup silence during the driver’s 100 ms settling interval and FIFO priming (50 ms plus the read). CPU and raw modes share a direct graph and only re-prime the virtual input.
 
@@ -37,6 +40,6 @@ The level 10 `piano-mic-tap` is enabled by default. The driver host maps it read
 
 Run `bash package/PianoMicNS/tests/run-micns-host.sh` for the ASan and UBSan core, stress, HAL I/O and signed loader tests. Run `bash tooling/k27/build-piano-micns.sh` for the signed thin arm64e bundle at `out/piano-micns/PianoMicNS.driver`. The loader test checks arm64e and rejects an arm64 control.
 
-Ship the bundle at `/Library/Audio/Plug-Ins/HAL/PianoMicNS.driver` with its CDHash from `out/piano-micns/build.json` in the trust cache. Pair it with the updated PianoAudio kext and [private Endfire calibration](../../tooling/audio/README.md#private-endfire-calibration). An older plug-in would still run CPU suppression on Fluence audio.
+Ship the bundle at `/Library/Audio/Plug-Ins/HAL/PianoMicNS.driver` with its CDHash from `out/piano-micns/build.json` in the trust cache. Pair it with the matching PianoAudio, PianoPower and PianoSensors kexts and [private Endfire files](../../tooling/audio/README.md#private-endfire-calibration). An older plug-in would still run CPU suppression on Fluence audio.
 
 Earlier offline RNNoise results on a tablet recording (`micns_host --wav`) showed pink noise 31.6 dB lower and speech −1.1 dB with envelope correlation 0.86. Fluence requires separate acoustic verification. See `UPSTREAM` and `NOTICE` for provenance.

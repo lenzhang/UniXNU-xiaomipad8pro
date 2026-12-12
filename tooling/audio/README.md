@@ -40,4 +40,11 @@ python3 -B tooling/audio/mic-ns-extract.py params "$ACDB" private/audio/mic-ns.b
 python3 -B tooling/audio/mic-ns-extract.py check private/audio/mic-ns.bin
 ```
 
-The native PianoAudio build takes that ignored file or `PIANO_AUDIO_MIC_NS` pointing to a private copy. It stages `out/firmware/PianoAudio/mic-ns.bin` and embeds only a private pin. Build the KC and its firmware addon or ESP from the same staging directory. Keep all three private. Omit the file or set `PIANO_AUDIO_MIC_NS=0` for a build without this pin. The direct mic path works in either build.
+The native PianoAudio build takes that ignored file or `PIANO_AUDIO_MIC_NS` pointing to a private copy.
+For stock dynamic Endfire, place the matching `fluence_ef_module_fvxiii.so.1` beside it, or set
+`PIANO_AUDIO_FLUENCE` to the owner's copy from `vendor/dsp/adsp`. PMNS contains only calibration and model data.
+The build stages `PianoAudio/mic-ns.bin` and `PianoAudio/fluence-ef.bin` in `out/firmware` and embeds private
+pins. Compose the KC and its firmware addon or ESP from that same staging directory. For forward ESP composition
+use `--firmware-dir` pointing to the staging root even if the old ESP already has PMNS. Keep both files and
+derived artifacts private. `PIANO_AUDIO_MIC_NS=0` omits both. `PIANO_AUDIO_FLUENCE=0` omits the executable for
+a DSP with its own loader. Missing calibration leaves the direct mic usable.
