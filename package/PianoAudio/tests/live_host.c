@@ -783,8 +783,9 @@ static void publish(void *ctx)
         w.ns_published = 1;
 }
 static int g_va_fail_off;
-static int va_mic(void *ctx, int on)
+static int va_mic(void *ctx, int on, int quad)
 {
+    if (on && quad != g_quad) violate("board geometry differs from the graph");
     (void)ctx;
     w.va_calls++;
     note_cmd(on ? "VA ON" : "VA OFF");
@@ -2802,6 +2803,7 @@ static void ns_switch(uint32_t t)
     switch (ns_stage) {
     case 0:
         CHECK(sh.mic_ns_active && live.mic_starts == 1);
+        CHECK(!audio_live_mic_quad_select(&sh, 1));   // pending next open, not this live switch
         CHECK(!audio_live_mic_ns_select(&sh, MicNsCpu));
         CHECK(!audio_live_mic_ns_select(&sh, MicNsFluence));
         CHECK(!audio_live_mic_ns_select(&sh, MicNsCpu));
@@ -2809,6 +2811,7 @@ static void ns_switch(uint32_t t)
         break;
     case 1:
         CHECK(!sh.mic_ns_active && live.mic_starts == 2);
+        CHECK(sh.mic_quad && sh.in.channels == 2 && !audio_live_mic_quad_select(&sh, 0));
         CHECK(!audio_live_mic_ns_select(&sh, MicNsRaw));
         break;
     case 2:

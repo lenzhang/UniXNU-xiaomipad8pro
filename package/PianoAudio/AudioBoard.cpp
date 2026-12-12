@@ -547,17 +547,16 @@ int vaMicVa(int on)   // the VA decimators' route (mic-route1's decimators, mic-
   return 0;
 }
 
-// mic-quad1's P1: the sysctl's live micQuad selects a start; a running capture's stop tears down the mode its start
-// committed (the latch in gMicPath, AudioMicPath.h), never the sysctl's current value - a flip while a capture runs
-// used to route the stop through the other mode's handler, whose macro pages that route never mapped.
-int vaMic(void *, int on)
+// A queued quad request can change while a graph opens or Endfire retries.
+// Start with the graph's geometry and stop with the matching committed mappings.
+int vaMic(void *, int on, int quad)
 {
   if (!on) {
     const int active = audio_mic_path_stop(&gMicPath);
     if (active < 0) return 0;   // nothing running
     return active ? vaQuadMic(0) : vaMicVa(0);
   }
-  const int mode = audio_mic_path_begin(&gMicPath, gArgs.micQuad ? 1 : 0);
+  const int mode = audio_mic_path_begin(&gMicPath, quad);
   if (mode < 0) return 0;   // already running: never a second bring-up over its live mappings
   const int result = mode ? vaQuadMic(1) : vaMicVa(1);
   if (!result) audio_mic_path_commit(&gMicPath, mode);
@@ -909,13 +908,6 @@ void boardSetMicRoute(int route, uint32_t generation)
 {
   gArgs.micRoute = route;
   gMicRouteGeneration = generation;
-}
-
-int boardSetMicQuad(int on)
-{
-  if (on != 0 && on != 1) return -1;
-  gArgs.micQuad = uint32_t(on);
-  return 0;
 }
 
 void boardTeardown(bool dmaUncertain)

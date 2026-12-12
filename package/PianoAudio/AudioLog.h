@@ -20,7 +20,7 @@ struct PianoAudioLevelArgs {
   int micRoute, micRouteDiag;         // signed route and opt-in pre-mix diagnostic
   int micDual;                        // piano-audio-mic-dual: mic-array1, the DEC0/DEC1 endfire pair (default on; =0/bare token off)
   int micNs;                          // piano-audio-mic-ns: mic-ns1, the ADSP hardware Fluence Endfire in the capture plan (default 0 = off)
-  int micQuad;                        // piano-audio-mic-quad: mic-quad1, the TX macro's quad DEC0..3 <- DMIC0/2/4/6 (default 0 = off)
+  int micQuad;                        // piano-audio-mic-quad: mic-quad1, the TX macro's quad DEC0..3 <- DMIC0/2/4/6 (default 1)
   uint32_t liveGain, liveCeilingDb, liveIdleMs, micGain;   // levels 8-10 (0: the level's default)
   uint32_t spk;                       // piano-audio-spk: speaker protection from the first start (odd: 1 + SPK_VAR_* bits, AudioSpkProt.h); 0 passthrough
   uint32_t ageOld;                    // piano-audio-age=0: duplex-age1's A/B control (the old unsigned sound-age test)
@@ -72,7 +72,7 @@ extern "C" int piano_audio_tap_publish(void *shared, void (*wake)(void));
 int piano_audio_levels(const PianoAudioLevelArgs *args, char *summary, size_t size);
 // AudioDsp.cpp: the dsp transport's shared state (levels 8-10), made once before the devices are published; volume_percent is the
 // master volume of level 9 (piano-audio-volume); mic_dual applies the boot's mic-dual1 default (audio_live_shared_init's 1, or 0
-// for the explicit piano-audio-mic-dual=0 rollback); mic_quad the boot's mic-quad1 flag (default 0). 0, or -1 (no memory: the
+// for the explicit piano-audio-mic-dual=0 rollback); mic_quad the boot's mic-quad1 flag (default 1). 0, or -1 (no memory: the
 // devices then use the null transport).
 extern "C" int piano_audio_live_prepare(uint32_t volume_percent, int mic_dual, int mic_quad, bool lpi_playback);
 // PianoAudio.cpp: a property on the PianoAudio service (the levels' summaries, levels 8-10's state while they run).

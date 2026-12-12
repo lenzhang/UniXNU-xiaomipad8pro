@@ -576,7 +576,7 @@ void registerMicDual()
     gMicDualOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gMicDualOid);
 }
-// mic-quad1 (piano-audio-mic-quad, default 0 = today's VA path byte for byte): machdep.piano_audio_mic_quad 1 asks for the
+// mic-quad1 (piano-audio-mic-quad, default 1, 0 selects the VA path): machdep.piano_audio_mic_quad 1 asks for the
 // Android-parity quad capture from the NEXT Mic start (the TX macro's DEC0..3 <- DMIC0/2/4/6 on the RXTX TX0, four-channel
 // ring/tap/HAL input; the Mic device publishes it at its next HAL reconnect), 0 the VA path. machdep.piano_audio_mic_dual's
 // layout stays as it is while quad runs (the quad wins); mic-ns1's Endfire device-pp is refused for quad starts.
@@ -587,7 +587,7 @@ int micQuadControl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
     int value = __atomic_load_n(&gShared->mic_quad, __ATOMIC_ACQUIRE);
     const int err = sysctl_handle_int(oidp, &value, 0, req);
     if (err || !req->newptr) return err;
-    if (audio_live_mic_quad_select(gShared, value) || pianoaudio::boardSetMicQuad(value)) return EINVAL;
+    if (audio_live_mic_quad_select(gShared, value)) return EINVAL;
     piano_audio_log("mic-quad1: request %d (%s from the next Mic start; the Mic device publishes it at its next HAL reconnect)", value,
                     value ? "the TX macro's quad DEC0..3 <- DMIC0/2/4/6" : "the VA path");
     liveWake();
@@ -1053,7 +1053,7 @@ int piano_audio_levels(const PianoAudioLevelArgs *a, char *summary, size_t size)
     ops.log = sessionLog;
     ops.send = sessionSend;
     const pianoaudio::BoardArgs b = {a->level, a->i2cSwap, a->i2cHalfUs, a->smmu, a->micRoute, a->micGain,
-                                   static_cast<uint32_t>(a->micQuad), a->lpiPlayback && gShared};
+                                   a->lpiPlayback && gShared};
     pianoaudio::boardSetup(ops, b);
     audio_session_init(&gSession, &c, &ops, c.dsp ? &gLink.guard : nullptr);
     // A budget well beyond what the levels need (level 6's silence and level 7's walk are seconds; every command is answered or

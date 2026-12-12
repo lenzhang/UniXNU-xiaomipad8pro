@@ -183,7 +183,7 @@ int audio_live_age_select(AudioLiveShared *sh, int signed_age);
 int audio_live_mic_dual_select(AudioLiveShared *sh, int on);
 /* mic-quad1 (piano-audio-mic-quad=1, the TX macro's DEC0..3 <- DMIC0/2/4/6 on the RXTX TX0, 4 ch 48 kHz): 1 the next Mic
  * start builds the quad plan (3840-byte periods) and re-inits the ring to four channels, and the HAL device publishes a
- * 4-channel input stream (it latches at the next Mic reconnect); 0 (default) today's VA path exactly, byte for byte. Takes
+ * 4-channel input stream (it latches at the next Mic reconnect); 0 selects the VA path. Takes
  * precedence over mic-dual1's layout while on; mic-ns1's Endfire device-pp (a 2-channel model) is refused for quad starts
  * (the passthrough runs). -1 for another value. */
 int audio_live_mic_quad_select(AudioLiveShared *sh, int on);

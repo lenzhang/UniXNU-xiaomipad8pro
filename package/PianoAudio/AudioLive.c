@@ -198,7 +198,7 @@ void audio_live_shared_init(AudioLiveShared *sh, int16_t *out_storage, int16_t *
     sh->zero_volume_seen = sh->volume_q15 == 0;
     sh->input_q15 = AUDIO_Q15_ONE;
     sh->mic_dual = 1;   /* governed default (mic-array1, 2026-12-02): the Ubuntu endfire pair; piano-audio-mic-dual=0 rolls back */
-    sh->mic_quad = 0;   /* mic-quad1 (governed default 0): the TX macro's quad only with piano-audio-mic-quad=1 */
+    sh->mic_quad = 0;   /* The boot policy is applied by piano_audio_live_prepare before capture. */
 }
 
 /* Requested and applied each encode route+1 in three bits and the diagnostic
@@ -2046,7 +2046,7 @@ static void mic_window_end(AudioLive *l, const char *event, uint32_t now)
 static int live_va_on(void *owner)
 {
     AudioLive *l = owner;
-    const int r = l->ops.va_mic ? l->ops.va_mic(l->ops.ctx, 1) : -1;
+    const int r = l->ops.va_mic ? l->ops.va_mic(l->ops.ctx, 1, l->micplan.device.channels == 4u) : -1;
     LOG(l, "live: mic: the VA macro's DMIC path %s gen %u", r ? "FAILED" : "on", l->mic_route_generation);
     if (!r) l->va_on = 1;
     return r;
@@ -2056,7 +2056,7 @@ static int live_va_off(void *owner)
 {
     AudioLive *l = owner;
     if (!l->va_on) return 0;
-    const int r = l->ops.va_mic ? l->ops.va_mic(l->ops.ctx, 0) : 0;
+    const int r = l->ops.va_mic ? l->ops.va_mic(l->ops.ctx, 0, 0) : 0;
     l->va_on = 0;
     LOG(l, "live: mic: the VA macro's DMIC path off gen %u result %d", l->mic_route_generation, r);
     return r;
@@ -2531,7 +2531,7 @@ static void finish(AudioLive *l, uint32_t now)
     store(&l->sh->accepting, 0);
     capture_down(l);
     live_amps_hold(l);
-    if (l->va_on && l->ops.va_mic) {(void)l->ops.va_mic(l->ops.ctx, 0); l->va_on = 0;}
+    if (l->va_on && l->ops.va_mic) {(void)l->ops.va_mic(l->ops.ctx, 0, 0); l->va_on = 0;}
     if (!l->sleep_failed) {
         if (!l->mplan.seq.mapping_uncertain) {
             if (!l->splan.seq.mapping_uncertain) dma_zero(l, AUDIO_DMA_SPEAKER, AUDIO_DMA_MIC);
