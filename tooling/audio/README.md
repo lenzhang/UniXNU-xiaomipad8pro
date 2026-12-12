@@ -41,10 +41,18 @@ python3 -B tooling/audio/mic-ns-extract.py check private/audio/mic-ns.bin
 ```
 
 The native PianoAudio build takes that ignored file or `PIANO_AUDIO_MIC_NS` pointing to a private copy.
-For stock dynamic Endfire, place the matching `fluence_ef_module_fvxiii.so.1` beside it, or set
-`PIANO_AUDIO_FLUENCE` to the owner's copy from `vendor/dsp/adsp`. PMNS contains only calibration and model data.
-The build stages `PianoAudio/mic-ns.bin` and `PianoAudio/fluence-ef.bin` in `out/firmware` and embeds private
-pins. Compose the KC and its firmware addon or ESP from that same staging directory. For forward ESP composition
-use `--firmware-dir` pointing to the staging root even if the old ESP already has PMNS. Keep both files and
-derived artifacts private. `PIANO_AUDIO_MIC_NS=0` omits both. `PIANO_AUDIO_FLUENCE=0` omits the executable for
-a DSP with its own loader. Missing calibration leaves the direct mic usable.
+Stock Endfire also needs a matching set of four DSP libraries. Set `PIANO_AUDIO_FLUENCE` to the owner's
+`vendor-dsp.tgz` containing `vendor/dsp/adsp/`, or point it to `fluence_ef_module_fvxiii.so.1` with
+`libeai_service.so`, `libQnnLpaiV79_v5.so` and `libQnnLpaiIslandV79_v5.so` in the same directory.
+By default the build looks beside PMNS for the archive, then the standalone module and its siblings.
+A missing runtime library produces a build warning. An incomplete pack can support a DSP that supplies
+the remaining libraries itself. On the stock firmware a missing runtime can fail GRAPH_OPEN after all
+Endfire segments have been read.
+
+`pack-fluence.py` puts only the DSP libraries in a read-only file pack. The build stages that pack as
+`PianoAudio/fluence-pd.bin` and the calibration as `PianoAudio/mic-ns.bin` under `out/firmware`.
+Only their private pins go into the KC. Use the same build's firmware directory for the addon or ESP.
+Pass `--firmware-dir out/firmware` for forward ESP composition even when the old ESP has PMNS and
+`fluence-ef.bin`. That older single-library file may remain in place for rollback. Keep the inputs and
+derived artifacts private. `PIANO_AUDIO_MIC_NS=0` omits both pins. `PIANO_AUDIO_FLUENCE=0` omits the
+pack for a DSP with its own loader. Missing calibration leaves the direct mic usable.

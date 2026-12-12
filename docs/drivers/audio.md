@@ -1260,10 +1260,14 @@ The new audio PD loader and graph transitions have host coverage. Hardware quali
 #### Firmware and graph lifetime
 
 PMNS provides calibration. The stock ADSP module database resolves `0x07001033` to
-`fluence_ef_module_fvxiii.so.1`. Stage the [matching executable and calibration](../../tooling/audio/README.md#private-endfire-calibration)
-together. When both are pinned, the first hardware request starts a separate audio PD listener on the shared ADSP
-FastRPC channel once the sensor listener has initialized. A missing or damaged pinned executable keeps capture
-direct. A build without that pin can still try a DSP that supplies the module independently.
+`fluence_ef_module_fvxiii.so.1`. During CAPI initialization, `eai_util_create` queries the runtime version.
+The firmware resolves the eAI service and both LPAI libraries on demand, even for this non-neural graph.
+These runtime lookups are absent from the module's ELF dependency list. Stage the
+[matching audio pack and calibration](../../tooling/audio/README.md#private-endfire-calibration) together.
+When both are pinned, the first hardware request starts a separate audio PD listener on the shared ADSP
+FastRPC channel once the sensor listener has initialized. The listener serves only the verified audio pack.
+A missing or damaged pinned pack keeps capture direct. A build without that pin can still try a DSP that
+supplies the module independently.
 
 PianoPower checks, clears and unmaps a dedicated 4 MiB aligned heap in PianoAudio's reservation before
 requesting the LPASS and ADSP_HEAP VM assignment. PianoSensors keeps the separate 3 MiB RPC arena mapped.
@@ -1279,7 +1283,10 @@ Mode 0 and runtime mode 2 share the direct plan. Only the tap backend changes be
 
 `machdep.piano_audio_mic_ns_active` tracks a running Endfire capture. `machdep.piano_audio_mic_ns_state`
 reports calibration readiness, listener status (−2 external, −1 failed, 0 pending, 1 listening), PD stage, error,
-file counters and the last failed graph step or READ guard. A negative PD stage identifies the failed
+file counters and the last failed graph step or READ guard. The `rpc` field shows the latest reverse call.
+`rpc-errors` counts nonzero replies and `last-rpc-error` survives subsequent successful calls. Match the
+sequence number to the PianoSensors `audio-pd` log to see the method, return code, file probe, read range
+or memory request. An optional lookup can fail even during a successful load. A negative PD stage identifies the failed
 FastRPC phase. Stage −3 includes heap assignment, −4 static attachment. The last graph error persists through
 a successful direct retry. The capture-run number counts graph attempts, so an initial setup refusal can yield
 capture run 2 and tap run 1. Verify all three START replies and steady READs, then check the
