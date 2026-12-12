@@ -1,0 +1,47 @@
+# 4 KiB user leaf experiments
+
+Run from the repository root with a staged k27 source tree. Both tests
+compile optimized and ASan/UBSan host executables in temporary storage.
+
+```sh
+python3 tooling/k27/test-piano-contpte.py "$XNU"
+python3 tooling/k27/test-piano-timebase.py "$XNU"
+```
+
+The first experiment asks what would happen if we *only* added promotion
+to a kernel with the original leaf writers. It compiles the staged
+`write_pte_fast`, `pte_set_wired` and `pmap_enter_pte` bodies with 4 KiB
+VM and hardware pages. Host stubs record the requested invalidation range
+and emulate atomic updates. The seven inputs exercise a same-PA enter,
+wiring, removal, compression, write protection, AF clear and cache attribute
+change at every position. A counterexample means that the writer can
+leave a hinted group inconsistent **if called without prior demotion**.
+A passing test reproduces the hazard. The ordinary kernel does not promote
+these user mappings.
+
+The control replays a proposed full-group break, ordering, invalidation,
+completion, make and publication sequence before repeating each operation.
+The model admits only ordinary WB, OSH, user RW, non-executable, initialized
+private data with matching attributes and a consecutive aligned output
+range. The fixture assumes VM ownership. It checks descriptor bits, ordering
+and conservative ref/mod propagation. Events are abstract. The test cannot
+establish barrier effects, exclusion against reverse mappings, page-table
+lifetime, ASID reuse or concurrent fault behavior. It does not call the
+complete VM or the surrounding pmap routines.
+
+The separate fault-around experiment tracks three consecutive successful
+demand writes inside one window, then plans up to three forward neighbors.
+It tests boundaries, gaps, occupied slots, short allocations, incomplete
+zeroing and changed state after dropping locks. Its masks represent page
+claims. There is no allocator, page insertion, permission grant or dirty
+tracking in this model. A production implementation would need per-page
+accounting, wakeups and recovery from partial prepare or enter failure.
+In particular, `vm_fault_complete` does not feed ordinary zero-fill faults
+to its page-in/cache-hit sequential detector. A shared object hint by
+itself cannot establish a run of private write faults.
+
+These tests supply no boot option or sysctl. A successful run cannot
+qualify a kernel patch. The clock experiment separately replays the
+staged scale, decrementer and conversion routines with simulated register
+writes and the fixed CoreAudio and Swift arithmetic described in
+[the boot argument notes](../../../docs/k27-userland-args.md#mach-time-on-piano).

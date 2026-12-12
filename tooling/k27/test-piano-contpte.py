@@ -39,7 +39,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("xnu", type=Path)
     args = parser.parse_args()
-    src = Path(__file__).with_name("piano-contpte") / "host.c"
+    tests = Path(__file__).with_name("piano-contpte")
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         constants, bodies = extract(args.xnu)
@@ -47,10 +47,11 @@ def main():
         (folder / "pte-writers.h").write_text(bodies + "\n")
         for flags in [["-O2"], ["-O1", "-g", "-fsanitize=address,undefined",
                                "-fno-sanitize-recover=all"]]:
-            binary = folder / "host"
-            subprocess.run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", *flags,
-                            "-I", folder, src, "-o", binary], check=True)
-            subprocess.run([binary], check=True)
+            for name in ("host", "fault-around"):
+                binary = folder / name
+                subprocess.run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", *flags,
+                                "-I", folder, tests / (name + ".c"), "-o", binary], check=True)
+                subprocess.run([binary], check=True)
 
 
 if __name__ == "__main__":
