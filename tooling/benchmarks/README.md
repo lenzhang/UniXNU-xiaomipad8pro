@@ -70,6 +70,11 @@ the boot settings. The `gb71-windows.py` summary gives system time as a
 percentage of the child's total CPU time for each interval. Never divide a
 marker delta by an upload's per-iteration runtime.
 
+Use `python3 gb71-upload.py RESULT` on a saved JSON document or multipart
+body. Compare the reported runtime with the mean of the samples and retain
+the warmup separately. The iteration total sums the warmup and samples,
+excluding setup and gaps. It can differ from the observer interval even
+on a matched run. Missing timing fields stay blank.
 
 Counters are sampled sequentially, and intervals can include setup, pauses
 and buffered output. Compare against uninstrumented controls.

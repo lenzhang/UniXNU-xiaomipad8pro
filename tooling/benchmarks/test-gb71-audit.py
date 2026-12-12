@@ -3,6 +3,7 @@
 """Small synthetic inputs for the offline GB71 tools. No proprietary fixtures."""
 import contextlib
 import io
+import json
 from pathlib import Path
 import runpy
 import struct
@@ -10,13 +11,15 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 static = runpy.run_path(str(HERE / "gb71-static.py"))
+upload = runpy.run_path(str(HERE / "gb71-upload.py"))
 windows = runpy.run_path(str(HERE / "gb71-windows.py"))
 
 
-def observation(t, phase, name):
+def observation(t, phase, name, cpu=None):
+    user, system = cpu or (t*20_000_000, t*4_000_000)
     state = (f"c0 res_ms=384:0,3532:{1000*t} max_limited_ms=0 | "
              f"c1 res_ms=4089:{500*t},4320:{500*t} max_limited_ms={t} future=4")
-    return f"{t*10**9}\t{phase}\t{name}\t{t*20_000_000}\t{t*4_000_000}\t{t}\t0\t{t}\t{state}\n"
+    return f"{t*10**9}\t{phase}\t{name}\t{user}\t{system}\t{t}\t0\t{t}\t{state}\n"
 
 
 def trace(*lines):
@@ -26,6 +29,25 @@ def trace(*lines):
 
 
 class AuditTests(unittest.TestCase):
+    def test_upload_iterations(self):
+        workload = dict(name="Sample", runtime=2, runtime_warmup=5, runtimes=[1, 2, 3], valid=1)
+        data = json.dumps(dict(sections=[dict(name="Single", workloads=[workload])], future=42)).encode()
+        body = (b'--example\r\nContent-Disposition: form-data; name="extra"\r\n\r\n{}\r\n'
+                b'--example\r\nContent-Disposition: form-data; name="document"\r\n\r\n'
+                + data + b'\r\n--example--\r\n')
+        for source in (data, body):
+            row, = upload["rows"](upload["document"](source))
+            self.assertEqual(row[5:], (2, 3, 2, 5, 11, 1))
+
+    def test_missing_iteration_data(self):
+        partial = dict(name="Partial", runtime=1, valid=0)
+        row, = upload["rows"](dict(sections=[dict(name="Multi", workloads=[partial])]))
+        self.assertEqual(row[5:], (1, 0, None, None, None, 0))
+
+    def test_missing_document(self):
+        with self.assertRaisesRegex(ValueError, "no document"):
+            upload["document"](b'--example\nContent-Disposition: form-data; name="other"\n\n{}\n--example--')
+
     def test_markers_are_starts(self):
         stream = trace(observation(0, "startup", "start"), observation(1, "SC", "First"),
                        observation(3, "SC", "Second"), observation(7, "MC", "First"),
@@ -37,10 +59,10 @@ class AuditTests(unittest.TestCase):
 
     def test_kernel_fraction_uses_child_cpu(self):
         first = observation(1, "SC", "First")
-        last = observation(3, "SC", "end").replace("60000000", "140000000")
+        last = observation(3, "SC", "end", (140_000_000, 12_000_000))
         row = next(windows["summarize"](trace(first, last)))
         self.assertEqual(row[-1], "6.25")  # 8 / (120 + 8), over two wall seconds
-        empty = observation(3, "SC", "end").replace("60000000", "20000000").replace("12000000", "4000000")
+        empty = observation(3, "SC", "end", (20_000_000, 4_000_000))
         self.assertEqual(next(windows["summarize"](trace(first, empty)))[-1], "NA")
 
     def test_incomplete_interval(self):
