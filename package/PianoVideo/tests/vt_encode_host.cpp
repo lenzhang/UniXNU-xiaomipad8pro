@@ -819,10 +819,10 @@ struct Harness {
       assert(!p.key(p.top, "BytesPerRowAlignment") && !p.key(p.top, "PlaneAlignment") && !p.key(p.top, "ExtendedPixelsBottom"));
     }
   }
-  Bytes frame(Time pts = Pts, const Uuid &uuid = SessionID, int64_t token = Token, unsigned atoms = 0) {
+  Bytes frame(Time pts = Pts, const Uuid &uuid = SessionID, int64_t token = Token, unsigned atoms = 0, const Uuid &pixel = PixelID) {
     auto b = request(cc("efrm"), uuid);
     integer64(b, cc(",frm"), token);
-    parameter(b, cc(",uui"), cc("=uui"), PixelID);
+    parameter(b, cc(",uui"), cc("=uui"), pixel);
     timeParameter(b, cc(",pts"), pts);
     timeParameter(b, cc(",dur"), Duration);
     attachments(b, atoms);
@@ -848,7 +848,7 @@ struct Harness {
     return send(b);
   }
   bool anyFragments = false;   // the sample's size, not its fragment count, is under test
-  std::pair<uint64_t,Bytes> emission(int error, bool fragmentExpected = false, int64_t token = Token) {
+  std::pair<uint64_t,Bytes> emission(int error, bool fragmentExpected = false, int64_t token = Token, const Uuid &pixel = PixelID) {
     e2host::FragmentReader reader;
     uint64_t id = 0;
     unsigned fragments = 0;
@@ -868,7 +868,7 @@ struct Harness {
       if (fragments == 1) assert(ack(id) == vtencode::Parameter);
     }
     assert(anyFragments || (fragments > 1) == fragmentExpected);
-    assert(reader.frame.token == token && reader.frame.pixel == PixelID);
+    assert(reader.frame.token == token && reader.frame.pixel == pixel);
     return {id, std::move(reader.sample)};
   }
 };
@@ -2123,6 +2123,85 @@ void concurrentDecodeAndEncode()
   std::puts("VT encode/decode PASS: AVC starts beside a decoder, decoder starts beside HEVC, both encoders emit and close independently");
 }
 
+// Put the first eight unacknowledged records at indices 12..19. A ninth request
+// must wait without borrowing its source. Receiving the guest ACK, not FBD,
+// releases the record. Run the real staging and wire paths for all sixty frames.
+void probePressure()
+{
+  iris.args = HevcEnabled;
+  iris.wideHevc = iris.wideAvc = true;
+  iris.slots.limit = 2;
+  foreign = true;
+  testClockMs = 100;
+  for (bool hevc : {false, true})
+    for (auto [width, height] : {std::pair{3840u, 2160u}, std::pair{1920u, 1080u}})
+      for (auto format : {enc::kBgra, enc::k420v, enc::k420f}) {
+        uint32_t decoder = 0;
+        if (hevc) {
+          assert(!piano_video_native_open(&decoder));
+          assert(iris.slots.lease[iris.slots.find(decoder)].start(decoder));
+        }
+        const auto input = EncoderSurfaceFixture::probe(width, height, format);
+        paddedSource = &input;
+        KernelSurface kernel;
+        kernel.publish(SurfaceID, input, PoolOffset);
+        Harness h;
+        h.create(hevc, nullptr, width, height);
+        assert(!h.send(setValue(h, "Quality", [](Plist &p) { return p.real(doubleBits(0.75)); })));
+        h.expect(cc("eset"), 0);
+        h.control(cc("epfr"), 0);
+        const unsigned staged = iris.copySubmits;
+        const auto pixel = [](unsigned i) { return Uuid{2, uint8_t(i)}; };
+        const auto send = [&](unsigned i) {
+          assert(!h.send(h.frame({i, 30, 1, 0}, SessionID, i, kProbe, pixel(i)), SurfaceID));
+        };
+        const auto output = [&](unsigned i) {
+          auto [id, sample] = h.emission(0, !i, i, pixel(i));
+          assert(!sample.empty());
+          return id;
+        };
+        for (unsigned i = 0; i < 12; ++i) {
+          send(i);
+          h.expect(cc("efrm"), 0);
+          assert(!h.ack(output(i)));
+        }
+        iris.deferOutput = true;
+        for (unsigned i = 12; i < 20; ++i) {
+          send(i);
+          h.expect(cc("efrm"), 0);
+        }
+        iris.deferOutput = false;
+        for (unsigned i = 20; i < 60; ++i) {
+          const auto id = output(i - 8);
+          send(i);
+          const unsigned polls = iris.polls;
+          for (unsigned wait = 0; iris.polls < polls + 2 && wait < 1000; ++wait) IOSleep(1);
+          assert(iris.polls >= polls + 2 && iris.copySubmits == staged + i);
+          h.empty();
+          assert(!h.ack(id));
+          h.expect(cc("efrm"), 0);
+        }
+        const unsigned drains = iris.drains;
+        h.flush({});
+        for (unsigned i = 52; i < 60; ++i) assert(!h.ack(output(i)));
+        h.expect(cc("ecfr"), 0);
+        h.control(cc("einv"), 0);
+        h.waitWorker();
+        h.destroySession();
+        assert(iris.drains == drains); // only wire ACKs outstanding, no delayed firmware output
+        assert(iris.copySubmits == staged + 60 && kernel.mappings() == 60 && !kernel.refusals);
+        kernel.withdraw();
+        assert(kernel.released);
+        paddedSource = nullptr;
+        if (hevc) assert(iris.slots.live() == 1 && !piano_video_native_close(decoder));
+      }
+  testClockMs = 0;
+  foreign = false;
+  iris.wideHevc = iris.wideAvc = false;
+  iris.slots.limit = 1;
+  puts("VT encoder pressure PASS: 12 x 60 packed sources, eight outstanding, delayed ACK at 20..59");
+}
+
 void abortAndQuarantine()
 {
   Harness retiring, next;
@@ -2660,6 +2739,7 @@ int main(int argc, char **argv)
   const auto silicon = borrowedSourceInput(true, false), compat = borrowedSourceInput(true, true);
   assert(silicon == compat && !compatMiss);
   siliconMissSourceInput();   // before abortAndQuarantine, which leaves the model's Iris slot poisoned
+  probePressure();
   assert(gVt.encoderDirect == iris.directSubmits && gVt.encoderStaged == iris.copySubmits);
   abortAndQuarantine();
   assert(unlocks == locks && releases + stranded == leases && !sourceLocked);

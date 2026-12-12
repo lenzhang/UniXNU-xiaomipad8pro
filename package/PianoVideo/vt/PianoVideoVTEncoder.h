@@ -598,6 +598,10 @@ struct EncoderSession {
       return;
     }
     if (!draining) {
+      // A published sample still occupies its frame record through the
+      // final guest ACK. Draining Iris cannot advance that obligation.
+      // Let takeOutput() exhaust ready samples before asking for LAST.
+      if (emission.frame) return;
       IOLockUnlock(lock);
       const int rc = piano_video_native_encoder_drain(sid);
       IOLockLock(lock);
