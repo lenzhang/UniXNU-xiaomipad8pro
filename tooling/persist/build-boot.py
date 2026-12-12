@@ -36,6 +36,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
+sys.path.insert(0, str(common.DEVICE / 'tooling/bootmenu'))
+from picker_assets import sprite_flags, verify_firmware  # noqa: E402
 
 V4_NAME, V2_NAME = 'boot-piano-macos-persistent-v4', 'boot-piano-esp-test-v2'
 V4 = ['--header_version', '4', '--pagesize', '4096', '--os_version', '15.0.0', '--os_patch_level', '2026-02', '--cmdline', '']
@@ -111,6 +113,8 @@ def build(a):
         work = Path(scratch)
         kernel, info = ram.kernel_field(a.fd, a.dtb, work, 'persistent')
         field = kernel.read_bytes()
+        sprites = verify_firmware(field, allow_neutral=a.allow_neutral_sprites)
+        print(f"picker sprites: {sprites['sprites']}")
         shutil.copyfile(kernel, a.out / field_name)
         v4 = a.out / f'{name}.img'
         subprocess.run(['python3', str(ram.MKBOOTIMG), *V4, '--kernel', str(kernel), '--output', str(v4)], check=True)
@@ -148,7 +152,7 @@ def build(a):
     if stamps:
         fd.update(ram_payload_first=True, ram_window=int(stamps['ram-window'][1], 0))
         print(f'FD {fd["sha256"]}: RAM payload first, DarwinBoot window bound {fd["ram_window"]:#x} ({fd["ram_window"] >> 20} MiB)')
-    record = {'status': 'OFFLINE_BUILD_NOT_DEVICE_TESTED', 'series': a.series, 'fd': fd,
+    record = {**sprites, 'status': 'OFFLINE_BUILD_NOT_DEVICE_TESTED', 'series': a.series, 'fd': fd,
               'dtb_sha256': common.sha(a.dtb), 'kernel_field': {**info, 'file': field_name, 'same_as': same},
               'mkbootimg_sha256': ram.MKBOOTIMG_SHA256,
               'images': {p.name: {'bytes': p.stat().st_size, 'sha256': common.sha(p)} for p in (v4, v2) if p}}
@@ -175,6 +179,9 @@ def verify(a):
             print(f'== {image.name}: not signed yet (tooling/persist/sign.sh)')
             continue
         data = image.read_bytes()
+        kernel = (v4_sections if name == main_name else v2_sections)(data)['kernel']
+        sprites = verify_firmware(kernel, allow_neutral=a.allow_neutral_sprites)
+        record.update(sprites)
         before = len(failures)
         print(f'== {image.name}  {len(data)} bytes  sha256 {common.sha(image)}')
         check(len(data) == common.BOOT_PARTITION_BYTES, 'exactly the boot partition (100663296 bytes)')
@@ -223,7 +230,8 @@ def verify(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--fd', type=Path, default=common.DEVICE / 'out/fd/piano-uefi-A-bundled.fd')
+    sprite_flags(p)
+    p.add_argument('--fd', type=Path)
     p.add_argument('--dtb', type=Path, default=common.DEVICE / 'out/inputs/piano-boot.dtb')
     p.add_argument('--reference', type=Path, default=common.DEVICE / 'out/inputs/ubuntu-boot-ram-maintenance.img')
     p.add_argument('--out', type=Path, default=common.DEVICE / 'out/persistent')
@@ -235,9 +243,17 @@ def main():
     a = p.parse_args()
     if a.series < 4:
         p.error('--series starts at 4')
-    if a.verify:
-        verify(a)
-    build(a)
+    if a.fd is None:
+        directory = common.DEVICE / 'out/fd'
+        if not a.allow_neutral_sprites:
+            directory = Path(os.environ.get('PIANO_PRIVATE_FD_DIR') or directory / 'private-picker')
+        a.fd = directory / 'piano-uefi-A-bundled.fd'
+    try:
+        if a.verify:
+            verify(a)
+        build(a)
+    except ValueError as error:
+        p.error(str(error))
     if failures:
         sys.exit(f'FAIL: {len(failures)} failure(s)')
 

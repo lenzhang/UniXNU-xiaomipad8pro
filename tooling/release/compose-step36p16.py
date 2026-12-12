@@ -14,9 +14,10 @@ import tempfile
 import types
 
 REPO = Path(__file__).resolve().parents[2]
-for name in ('persist', 'adt'):
+for name in ('persist', 'adt', 'bootmenu'):
     sys.path.insert(0, str(REPO / 'tooling' / name))
 import common
+from picker_assets import sprite_flags
 from payload_update import Fat32Image
 
 ROOT = 'EFI/UniXNU/Payloads/k273/kernel.macho'
@@ -57,14 +58,14 @@ def clone(source, dest):
     subprocess.run(['/usr/bin/cmp', '-s', source, dest], check=True)
 
 
-def verify_boot(avbtool, android, pubkey, boot, unsigned):
+def verify_boot(avbtool, android, pubkey, boot, unsigned, policy):
     with tempfile.TemporaryDirectory(dir=unsigned.parent, prefix='verify-avb.') as temp:
         image = Path(temp) / 'boot.img'
         clone(boot, image)
         subprocess.run([sys.executable, avbtool, 'verify_image', '--image', image,
                         '--key', pubkey], check=True)
     subprocess.run([sys.executable, '-I', REPO / 'tooling/switch/pack-selector.py',
-                    '--check-signed', boot, android, '--unsigned', unsigned], check=True)
+                    '--check-signed', boot, android, '--unsigned', unsigned, policy], check=True)
 
 
 def archive_rollback(prior_live, local, pins):
@@ -139,6 +140,7 @@ def check_fat(image):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    sprite_flags(parser)
     for name in ('predecessor', 'out', 'ledger_root', 'avbtool', 'android_boot'):
         parser.add_argument(name, type=Path)
     parser.add_argument('--step', type=int, choices=(16, 17, 18, 19, 20, 21, 22), default=16)
@@ -161,6 +163,12 @@ def main():
     old = prior / 'inst-s36p15'
     live = out / f'ul-{release}/live'
     prior_live = prior / 'ul-s36p15/live'
+    # Check the inherited selector before copying any release files. Older
+    # kits can lack provenance or carry metadata from another build.
+    policy = '--allow-neutral-sprites' if args.allow_neutral_sprites else '--require-private-sprites'
+    packed = old / 'boot/boot-piano-selector-s36p15-v12.img'
+    sprites = json.loads(subprocess.check_output(
+        [sys.executable, '-I', REPO / 'tooling/switch/pack-selector.py', policy, '--check-sprites', packed]))
     pins = read(old / 'pins.json')
     status = read(live / 'live.json')
     trust = (out / f'K-{release}.macho.trustcache').read_bytes()
@@ -202,6 +210,8 @@ def main():
     boot_dir = kit / 'boot'
     unsigned = boot_dir / f'boot-piano-selector-{release}-v12.img'
     pubkey = boot_dir / 'boot-signing.pub.pem'
+    for record in (boot_dir / 'boot-v12.json', unsigned.with_suffix('.img.avb.json')):
+        write(record, {**read(record), **sprites})
 
     for pad, (serial, expected_seed) in PADS.items():
         old_pins = pins['pads'][pad]
@@ -230,8 +240,8 @@ def main():
         assert old_meta['files'][ROOT] == pins['kc_sha256']
         assert old_meta['files'][ROOT + '.trustcache'] == pins['trust_sha256']
         assert digest(selector) == digest(old_selector) == old_pins['signed_boot']['sha256']
-        verify_boot(args.avbtool, args.android_boot, pubkey, selector, unsigned)
-        verify_boot(args.avbtool, args.android_boot, pubkey, old_selector, unsigned)
+        verify_boot(args.avbtool, args.android_boot, pubkey, selector, unsigned, policy)
+        verify_boot(args.avbtool, args.android_boot, pubkey, old_selector, unsigned, policy)
 
         local = kit / 'persist' / pad
         final = kit / 'esp' / pad / tag
@@ -294,7 +304,7 @@ def main():
         boot_record = read(old_persist / 'boot-v12-s36p15.json')
         boot_record['images'][unsigned.name] = boot_record['images'].pop(unsigned.name.replace(release, 's36p15'))
         boot_record['signed'] = {selector.name: old_pins['signed_boot'], old_selector.name: old_pins['signed_boot']}
-        boot_record.update(rollback=rollback_boot, status='AVB verified offline')
+        boot_record.update(rollback=rollback_boot, status='AVB verified offline', **sprites)
         write(local / f'boot-v12-{release}.json', boot_record)
         old_pins.update(new=image_hash, rollback=rollback, rollback_boot=rollback_boot,
                         esp_allocated=image.stat().st_blocks * 512,

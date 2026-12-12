@@ -57,7 +57,9 @@ def main():
                              'before 0006, the extra-RAM handoff')
     picker = parser.add_mutually_exclusive_group()
     picker.add_argument('--require-picker', action='store_true', help='require the picker with neutral sprites')
-    picker.add_argument('--private-picker', action='store_true', help='require the picker with local sprites')
+    picker.add_argument('--private-picker', '--require-private-sprites', action='store_true',
+                        help='verify all five local v4 sprites in the FD')
+    parser.add_argument('--icon-dir', type=Path, help='private v4 icon masters')
     args = parser.parse_args()
     if args.require_efi_map and args.fd is None:
         parser.error('--require-efi-map requires --fd')
@@ -205,6 +207,14 @@ def main():
             checks.append((f'picker: {flavor} sprites\0'.encode() in volume and
                            f'picker: {other} sprites\0'.encode() not in volume,
                            f'built FD contains the picker with {flavor} sprites'))
+            sys.path.insert(0, str(R / 'tooling/bootmenu'))
+            from picker_assets import verify_volume
+            try:
+                record = verify_volume(volume, allow_neutral=args.require_picker, icon_dir=args.icon_dir)
+                for name, digest in record['sprite_sha256'].items():
+                    checks.append((True, f"{record['sprites']} {name} sprite sha256 {digest}"))
+            except (OSError, ValueError) as error:
+                checks.append((False, str(error)))
             checks.append((b'picker: detected OS mask 0x%x\0' in volume,
                            'built FD contains picker boot target detection'))
             checks.append((b'pogo: %a (%a)\0' in volume and b'fastboot: handoff cancelled, Pogo quiesce failed\n\0' in volume,

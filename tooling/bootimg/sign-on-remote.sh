@@ -14,6 +14,10 @@ set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 # shellcheck source=/dev/null
 [ -f "$HOME/.config/piano/env" ] && . "$HOME/.config/piano/env"
+policy=--require-private-sprites
+case ${1:-} in
+  --allow-neutral-sprites|--require-private-sprites) policy=$1; shift ;;
+esac
 FIXED_PART=
 if [ "${1:-}" = --props-from ]; then
   PF=${2:?--props-from needs a FILE.avb.json}; shift 2
@@ -32,6 +36,15 @@ else
   PROPS=$(python3 -I -c "import json,shlex,sys;print(' '.join('--prop '+shlex.quote(k+':'+v) for k,v in json.load(open(sys.argv[1]))['boot']['avb_properties'].items()))" "$PROFILE")
 fi
 [ "${SIGN_DRY:-0}" = 1 ] && { echo "SIGN_DRY rollback_index $RI props $PROPS partition ${FIXED_PART:-auto}"; exit 0; }
+# Inspect the actual packed image before using any signer, including older
+# selectors with no sprite provenance. Never authorize from a sidecar alone.
+for img in "$@"; do
+  if [ -n "$FIXED_PART" ]; then
+    python3 -I "$D/tooling/switch/pack-selector.py" "$policy" --check-sprites "$img"
+  else
+    python3 -I "$D/tooling/switch/pack-selector.py" "$policy" --check-boot-sprites "$img"
+  fi
+done
 H=${SIGN_HOST:-${PIANO_SIGN_HOST:?set PIANO_SIGN_HOST (user@host of the signing host) in ~/.config/piano/env}}
 # SIGN_HOST=local: sign on this Mac with SIGN_KEY (absolute path of a local copy of the same key); nothing goes over ssh.
 if [ "$H" = local ]; then
@@ -48,12 +61,17 @@ fi
 V110=${PIANO_V110:-$HOME/Downloads/XiaomiPad8Pro-Ubuntu/v1.1.0}
 AVB=${AVBTOOL:-$V110/upstream/xiaomipad-8pro-mainline-1.1.0/tools/local/aosp-avb/avbtool.py}
 [ "$(shasum -a 256 "$AVB" | cut -c1-64)" = e5a664a38db623da00f080219bc0ee60a640a9dc4a872803616fae4938ac749b ] || { echo "not the pinned avbtool 1.3.0" >&2; exit 1; }
-R=/tmp/piano-sign.$$
-rsh "mkdir -p $R"
-trap 'rsh "rm -rf $R"' EXIT
+if [ "$H" = local ]; then
+  R=$(mktemp -d "${TMPDIR:-/tmp}/piano-sign.XXXXXX")
+else
+  R=/tmp/piano-sign.$$
+  rsh "mkdir -p $R"
+fi
+printf -v work '%q' "$R"
+trap 'rsh "rm -rf $work"' EXIT
 rcp "$AVB" "$H:$R/avbtool.py"
 mkdir -p "$D/out/keys"
-rsh "python3 $R/avbtool.py extract_public_key --key $K --output $R/pub.avbpubkey && openssl rsa -in $K -pubout -out $R/pub.pem 2>/dev/null"
+rsh "python3 $work/avbtool.py extract_public_key --key $K --output $work/pub.avbpubkey && openssl rsa -in $K -pubout -out $work/pub.pem 2>/dev/null"
 rcp "$H:$R/pub.avbpubkey" "$D/out/keys/piano-boot-signing.avbpubkey"
 rcp "$H:$R/pub.pem" "$D/out/keys/piano-boot-signing.pub.pem"
 for img in "$@"; do
@@ -64,10 +82,10 @@ for img in "$@"; do
   # A flashable image (--props-from): exactly the boot partition, never a RAM-only size.
   [ -n "$FIXED_PART" ] && { [ "$part" = "$FIXED_PART" ] || { echo "$img does not fit the boot partition" >&2; exit 1; }; }
   # verify_image finds the partition's image as <partition_name>.img next to it: one directory per image.
-  rsh "mkdir -p $R/$n"
+  rsh "mkdir -p $work/$n"
   rcp "$img" "$H:$R/$n/boot.img"
-  rsh "python3 $R/avbtool.py add_hash_footer --image $R/$n/boot.img --partition_name boot --partition_size $part \
-    --algorithm SHA256_RSA4096 --key $K --rollback_index $RI $PROPS && python3 $R/avbtool.py verify_image --image $R/$n/boot.img --key $R/pub.pem >/dev/null"
+  rsh "python3 $work/avbtool.py add_hash_footer --image $work/$n/boot.img --partition_name boot --partition_size $part \
+    --algorithm SHA256_RSA4096 --key $K --rollback_index $RI $PROPS && python3 $work/avbtool.py verify_image --image $work/$n/boot.img --key $work/pub.pem >/dev/null"
   rcp "$H:$R/$n/boot.img" "$(dirname "$img")/$n-signed.img"
   echo "$n-signed.img partition_size $part sha256 $(shasum -a 256 "$(dirname "$img")/$n-signed.img" | cut -c1-64)"
 done

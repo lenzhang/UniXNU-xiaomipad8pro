@@ -1,6 +1,6 @@
 #!/bin/bash
 # Everything the persistent boot writes, built offline into out/persistent (docs/persistent-boot.md). Nothing is sent to the tablet.
-#   FD=1      first rebuild out/fd/piano-uefi-A-bundled.fd with firmware/patches/unixnu/0001 (a boot image's RAM payload wins over
+#   FD=1      first rebuild the selected FD with firmware/patches/unixnu/0001 (a boot image's RAM payload wins over
 #             the UFS ESP): tooling/firmware/setup-mu.sh + tooling/unixnu.sh build firmware, as tooling/build-slice1.sh does
 #   ESP_PROFILE=base|softgpu (default base; build-esp.py PROFILES), ESP_ARGS="--arg NAME=VALUE ..." (more kernel arguments),
 #   ESP_FROM=DIR (a checkout whose out/ holds the KC, ADT, trust cache and seed; default this one), ESP_UTC (the clock; default now)
@@ -16,15 +16,20 @@ PROFILE=${ESP_PROFILE:-base}
 UTC=${ESP_UTC:-$(date +%s)}
 FROM=${ESP_FROM:-$D}
 mkdir -p "$O" out/fd logs/fd
-FD_FILE=out/fd/piano-uefi-A-bundled.fd
+policy=${1:---require-private-sprites}
+case $policy in
+  --require-private-sprites) FD_FILE=${PIANO_PRIVATE_FD_DIR:-out/fd/private-picker}/piano-uefi-A-bundled.fd ;;
+  --allow-neutral-sprites) FD_FILE=out/fd/piano-uefi-A-bundled.fd ;;
+  *) echo "usage: $0 [--require-private-sprites | --allow-neutral-sprites]" >&2; exit 2 ;;
+esac
 if [ "${FD:-0}" = 1 ]; then
   # setup-mu.sh, the build, the checks of firmware/patches/unixnu/0001 and darwinboot/0001, the stamps, the old FD as .prev
-  tooling/firmware/build-fd.sh
+  tooling/firmware/build-fd.sh "$policy"
 fi
 [ -f "$FD_FILE" ] || { echo "no $FD_FILE: FD=1 $0" >&2; exit 1; }
 [ "$(cat "$FD_FILE.ram-payload-first" 2>/dev/null)" = "$(shasum -a 256 "$FD_FILE" | cut -c1-64)" ] \
   || { echo "$FD_FILE is not a build with firmware/patches/unixnu/0001 (no matching $FD_FILE.ram-payload-first): FD=1 $0" >&2; exit 1; }
-python3 tooling/persist/build-boot.py --fd "$FD_FILE" --out "$O"
+python3 tooling/persist/build-boot.py "$policy" --fd "$FD_FILE" --out "$O"
 # shellcheck disable=SC2086
 python3 tooling/persist/build-esp.py --from "$FROM" --profile "$PROFILE" --default macos-diag --name "esp-$PROFILE-diag" --utc "$UTC" ${ESP_ARGS:-} --out "$O"
 # shellcheck disable=SC2086

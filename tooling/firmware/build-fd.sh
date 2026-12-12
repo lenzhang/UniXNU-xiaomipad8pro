@@ -48,7 +48,7 @@ if ! git -C "$R/piano-uefi-UniXNU-piano" apply --reverse --check "$D/$pkg_patch"
 fi
 ln -sfn "$R/piano-uefi-UniXNU-piano/uefi/Binaries/piano" "$M/Binaries/piano"
 build_args=(firmware --skip-preflight -j "${JOBS:-10}")
-picker_check=--require-picker
+picker_check=(--require-picker)
 cleanup_paths=()
 if [ "$sprites" = private-v4 ]; then
   if [ -n "${PIANO_PRIVATE_FD_DIR:-}" ]; then
@@ -72,7 +72,8 @@ if [ "$sprites" = private-v4 ]; then
   GCC:*_*_AARCH64_CC_FLAGS = -DPICKER_PRIVATE_SPRITES
 EOF
   build_args+=(--local-module "package:main=$package_dir")
-  picker_check=--private-picker
+  picker_check=(--private-picker)
+  if [ -n "${icon_dir:-}" ]; then picker_check+=(--icon-dir "$icon_dir"); fi
 fi
 if [ -n "${PIANO_SPLASH_LOGO:-}" ]; then
   [ -f "$PIANO_SPLASH_LOGO" ] || { echo "missing PIANO_SPLASH_LOGO: $PIANO_SPLASH_LOGO" >&2; exit 2; }
@@ -106,7 +107,7 @@ if [ "${PIANO_EFI_MAP_AUDIT_FD:-0}" = 1 ]; then
   LC_ALL=C grep -aFq 'piano-efi-map-audit' "$B/AARCH64/DarwinBoot.efi" ||
     { echo "DarwinBoot.efi lacks the EFI map recorder" >&2; exit 1; }
 fi
-python3 tooling/switch/check-fd-patch.py --fd "$B/FV/SILICIUM_UEFI.fd" "$picker_check"
+python3 tooling/switch/check-fd-patch.py --fd "$B/FV/SILICIUM_UEFI.fd" "${picker_check[@]}"
 if [ -f "$FD_FILE" ] && ! cmp -s "$FD_FILE" "$B/FV/SILICIUM_UEFI.fd"; then
   cp "$FD_FILE" "$FD_FILE.prev"
   for s in ram-payload-first ram-window memory-plan; do

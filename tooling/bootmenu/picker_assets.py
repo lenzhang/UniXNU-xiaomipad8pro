@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Shared picker source selection and verification for host builds and boot seals."""
+import hashlib
+import lzma
 import os
+import re
+import runpy
+import struct
 import subprocess
 from pathlib import Path
 
@@ -47,3 +52,57 @@ def private_output(path):
     ).returncode:
         raise ValueError('private sprite output in the checkout must be Git-ignored')
     return path
+
+
+def sprite_arrays(header):
+    """Recover the bytes emitted by the baker, including little-endian row tables."""
+    arrays = {key: bytes.fromhex(body.replace('0x', '').replace(',', ''))
+              for key, body in re.findall(r'uint8_t (\w+)\[\] = \{([^}]+)\};', header)}
+    result = {}
+    for name in MASTERS:
+        rows = re.search(rf'\b{name}_rows\[PICKER_SPRITE_SIZE\] = \{{(.*?)\}};', header, re.S)
+        if not rows:
+            raise ValueError(f'missing {name} row table')
+        words = [int(n) for n in re.findall(r'\d+', rows[1])]
+        components = {part: arrays[f'{name}_{part}'] for part in ('palette', 'indices', 'coverage')}
+        components['rows'] = struct.pack(f'<{len(words)}H', *words)
+        components['retina'] = arrays[f'{name}_retina']
+        if f'{name}_retina_focused' in arrays:
+            components['retina_focused'] = arrays[f'{name}_retina_focused']
+        result[name] = components
+    return result
+
+
+def verify_volume(volume, *, allow_neutral=False, icon_dir=None):
+    """Derive provenance from the payload. A private build marker alone can hide fallback tiles."""
+    private = b'picker: private sprites\0' in volume
+    neutral = b'picker: neutral sprites\0' in volume
+    if private == neutral:
+        raise ValueError('missing or conflicting picker sprite markers')
+    if neutral and not allow_neutral:
+        raise ValueError('neutral picker refused for boot_a. Use --allow-neutral-sprites only for public CI.')
+    public = sprite_arrays(PUBLIC.read_text())
+    expected = public
+    if private:
+        directory = icon_directory(icon_dir, required=True)
+        baker = runpy.run_path(str(Path(__file__).with_name('bake-assets.py')))
+        expected = sprite_arrays(baker['header_text'](baker['private_sprites'](directory)))
+    digests = {}
+    for name, components in expected.items():
+        if private and (components == public[name] or public[name]['indices'] in volume):
+            raise ValueError(f'neutral {name} sprite in private picker')
+        for part, data in components.items():
+            if not data or data not in volume:
+                raise ValueError(f'picker sprite mismatch: {name} {part}')
+        digests[name] = hashlib.sha256(b''.join(components.values())).hexdigest()
+    return {'sprites': 'private-v4' if private else 'neutral', 'sprite_sha256': digests}
+
+
+def verify_firmware(payload, *, allow_neutral=False):
+    """Accept a standalone FD or the BootShim + FD + DTB kernel field."""
+    reader = runpy.run_path(str(ROOT / 'tooling/switch/check-fd-patch.py'))
+    try:
+        volume = reader['piano_firmware_volume'](payload)
+    except lzma.LZMAError as error:
+        raise ValueError(f'invalid firmware volume: {error}') from error
+    return verify_volume(volume, allow_neutral=allow_neutral)

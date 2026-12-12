@@ -20,6 +20,10 @@ import os
 import stat
 import struct
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bootmenu'))
+from picker_assets import sprite_flags, verify_firmware
 
 PAGE = 4096
 V4_HEADER_SIZE = 1584
@@ -263,6 +267,23 @@ def write_outputs(path, image, meta):
         raise
 
 
+def selector_uefi(kernel):
+    # The selector stores the UEFI offset and length at +40 and +48.
+    # Only inspect that payload, never an unrelated string in the stock kernel.
+    m = kernel.find(META_MAGIC)
+    if m < 0 or kernel[m + 80:m + 96] != SEL_TAG:
+        raise ValueError('no selector in the image kernel')
+    offset, size = struct.unpack_from('<QQ', kernel, m + 40)
+    if offset < m + 96 or size > len(kernel) - offset:
+        raise ValueError('invalid selector UEFI bounds')
+    return kernel[offset:offset + size]
+
+
+def selector_sprites(image, *, allow_neutral=False):
+    kernel = read_boot(read_input(image, BOOT_PARTITION))['kernel']
+    return verify_firmware(selector_uefi(kernel), allow_neutral=allow_neutral)
+
+
 def pack(a):
     adata = read_input(a.android, BOOT_PARTITION)
     avb = stock_avb(adata)
@@ -283,7 +304,9 @@ def pack(a):
     meta = dict(lay, android_sha256=hashlib.sha256(adata).hexdigest(), selector_sha256=hashlib.sha256(sel).hexdigest(),
                 uefi_kernel_sha256=hashlib.sha256(uefi).hexdigest(), unsigned_sha256=hashlib.sha256(img).hexdigest(),
                 unsigned_bytes=len(img), avb={k: avb[k] for k in ('partition_name', 'partition_size', 'rollback_index', 'props')})
+    meta.update(verify_firmware(uefi, allow_neutral=a.allow_neutral_sprites))
     write_outputs(a.output, img, meta)
+    print(f"picker sprites: {meta['sprites']}")
     print(f"selector at {lay['selector_offset']:#x}, UEFI at {lay['uefi_offset']:#x}, image_size "
           f"{lay['image_size_old']:#x} -> {lay['image_size_new']:#x}; {len(img)} bytes; sha256 {meta['unsigned_sha256']}")
 
@@ -304,9 +327,9 @@ def check_signed(a):
         if a.unsigned and s[:si['original_size']] != read_input(a.unsigned, UNSIGNED_LIMIT):
             errs.append('signed payload differs from the packed unsigned image')
         body = read_boot(s[:si['original_size']])['kernel']
-        m = body.find(META_MAGIC)
-        if m < 0 or body[m + 80:m + 96] != SEL_TAG:
-            errs.append('no selector in the signed image kernel')
+        if not errs:
+            record = verify_firmware(selector_uefi(body), allow_neutral=a.allow_neutral_sprites)
+            print(json.dumps(record, sort_keys=True))
     for e in errs:
         print('FAIL ' + e)
     print('PASS signed image matches the stock footer' if not errs else 'FAIL signed image')
@@ -315,6 +338,10 @@ def check_signed(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sprite_flags(ap)
+    ap.add_argument('--check-sprites', action='store_true', help='inspect a packed selector before signing')
+    ap.add_argument('--check-boot-sprites', action='store_true',
+                    help='check v4 boot payloads before signing, skipping v2 RAM images')
     ap.add_argument('android')
     ap.add_argument('selector', nargs='?')
     ap.add_argument('uefi', nargs='?')
@@ -325,12 +352,24 @@ def main():
     try:
         if a.check_signed:
             check_signed(a)
+        if a.check_boot_sprites:
+            with open(a.android, 'rb') as stream:
+                header = stream.read(44)
+            if header[:8] == b'ANDROID!' and header[40:44] == struct.pack('<I', 4):
+                kernel = read_boot(read_input(a.android, BOOT_PARTITION))['kernel']
+                if META_MAGIC in kernel:
+                    kernel = selector_uefi(kernel)
+                print(json.dumps(verify_firmware(kernel, allow_neutral=a.allow_neutral_sprites), sort_keys=True))
+            return
+        if a.check_sprites:
+            print(json.dumps(selector_sprites(a.android, allow_neutral=a.allow_neutral_sprites), sort_keys=True))
+            return
         if a.unsigned:
             ap.error('--unsigned requires --check-signed')
         if not (a.selector and a.uefi and a.output):
             fail('need ANDROID_BOOT SELECTOR_BIN UEFI_BOOT -o OUT')
         pack(a)
-    except OSError as e:
+    except (OSError, ValueError) as e:
         fail(str(e))
 
 
