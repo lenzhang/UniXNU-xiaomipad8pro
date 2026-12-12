@@ -48,15 +48,20 @@ ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread)
       static_cast<ThreadLoad *>(thread->perfctl_state) : nullptr;
 }
 
-unsigned schedDemand(const Scheduler &sched, const SchedDomain &ds, uint64_t now)
+// The poll refresh and both callbacks make the same sugov_hold_freq decision.
+// A fully idle domain can immediately release a boost or a stale floor.
+unsigned schedTarget(const Scheduler &sched, const SchedDomain &ds, const schedutil::Policy &policy, uint64_t now)
 {
   uint32_t peak = 0;
+  bool active = false;
   for (uint64_t m = ds.mask; m; m &= m - 1) {
     const auto &core = sched.cores[__builtin_ctzll(m)];
+    active |= core.running;
     const auto khz = core.demandKhz(now, sched.halfLife, ds.currentKhz(), ds.maxKhz());
     if (khz > peak) peak = khz;
   }
-  return scmi::slowestAtLeast(*ds.table, peak);
+  const unsigned demand = scmi::slowestAtLeast(*ds.table, peak);
+  return policy.target(demand, ds.current, active && !ds.idleSinceUpdate);
 }
 
 void schedulerEvent(FastRequest request, uint32_t cpu, uint64_t stamp, ThreadLoad *off, ThreadLoad *on)
@@ -82,9 +87,7 @@ void schedulerEvent(FastRequest request, uint32_t cpu, uint64_t stamp, ThreadLoa
       const uint64_t us = scmiNowUs(nullptr);
       auto &fc = *ds.set;
       if (fc.wrote && us >= fc.lastWriteUs && us - fc.lastWriteUs < fc.rateLimitUs) return;
-      const unsigned demand = schedDemand(sched, ds, stamp);
-      // sugov_hold_freq: no downshift on a busy-to-busy handoff.
-      const unsigned target = ds.policy.target(demand, ds.current, !ds.idleSinceUpdate);
+      const unsigned target = schedTarget(sched, ds, ds.policy, stamp);
       if (request == FastRequest::Demand) ds.idleSinceUpdate = false;
       if (!ds.policy.permits(request, target, ds.current, gPerfMax.pending())) return;
       if (scmi::fastLevelSet(fc, *ds.table, target, us)) {

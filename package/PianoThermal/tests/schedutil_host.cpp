@@ -231,6 +231,19 @@ void testEvents()
   switchAt(6, 205000, idle, worker);
   switchAt(6, 206000, worker, idle);
   CHECK(words[1] == 20);
+  // Poll refresh cannot undo a busy handoff or hold a stale floor after idle.
+  auto &prime = scheduler.domains[1];
+  const schedutil::Policy normal{0, 3, true};
+  CHECK(schedTarget(scheduler, prime, normal, nowUs) == 0);
+  prime.current = 3;
+  auto &core = scheduler.cores[6];
+  core.running = true;
+  core.wall = core.fi = core.burst = 0;
+  CHECK(schedTarget(scheduler, prime, normal, nowUs) == 3);
+  CHECK(schedTarget(scheduler, prime, {0, 1, true}, nowUs) == 1);
+  prime.idleSinceUpdate = true;
+  CHECK(schedTarget(scheduler, prime, normal, nowUs) == 0);
+  core.running = false;
   CHECK(ds.policy.target(0, 1, true) == 1 && ds.policy.target(0, 1, false) == 0);
 }
 

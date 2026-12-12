@@ -3063,7 +3063,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     auto &ds = sched_.domains[d];
     schedutil::withWriter(ds.lock, FastRequest::Demand, [&] {
       const schedutil::Policy policy{g.floorLevel(), ceiling, true};
-      target = policy.target(schedDemand(sched_, ds, mach_absolute_time()), ds.current, false);
+      target = schedTarget(sched_, ds, policy, mach_absolute_time());
     });
     g.setLevel(target);
   }
