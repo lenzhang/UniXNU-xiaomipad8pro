@@ -5,6 +5,7 @@
 #include "tile_votes.h"
 #include "tile_induction.h"
 #include "air_reads.h"
+#include "air_packed.h"
 #include "ushort.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -1090,9 +1091,136 @@ check_modular(unsigned a, unsigned c, unsigned mask, bool match)
    ralloc_free(b.shader);
 }
 
+enum tap_pair { SAME_TAP_PAIR, DIFFERENT_DY, DIFFERENT_CENTER, WRAP_FLAG, SIBLING, UNCACHED_PAIR };
+
+static void
+check_tap_pair(enum tap_pair kind)
+{
+   nir_builder b = fixture();
+   nir_def *center = nir_load_local_invocation_index(&b);
+   nir_def *dx = nir_imm_int(&b, -1), *dy = nir_imm_int(&b, 8);
+   nir_def *desc = nir_bindless_resource_ir3(&b, 32, nir_imm_int(&b, 0),
+                                            .desc_set = PIANO_DIRECT_STORAGE_SET);
+   nir_def *len = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, PIANO_DIRECT_AIR_STORAGE_UBO),
+                              nir_imm_int(&b, 8), .align_mul = 4, .range = 16);
+   nir_def *bytes = nir_iand_imm(&b, len, ~3u);
+   nir_def *cond = nir_ine_imm(&b, center, 0);
+   nir_if *branch = kind == SIBLING ? nir_push_if(&b, cond) : NULL;
+   nir_def *index[2];
+   for (unsigned i = 0; i < 2; ++i) {
+      if (i && branch)
+         nir_push_else(&b, branch);
+      else if (i)
+         branch = nir_push_if(&b, cond);
+      nir_def *x = i && kind == DIFFERENT_CENTER ? dx : center;
+      nir_def *first = nir_iadd(&b, x, i ? dy : dx);
+      if (!i && kind == WRAP_FLAG)
+         nir_def_as_alu(first)->no_unsigned_wrap = true;
+      index[i] = nir_iadd(&b, first, i || kind == DIFFERENT_DY ? dx : dy);
+      nir_def *safe = nir_bcsel(&b, nir_ult(&b, index[i], bytes), index[i], nir_imm_int(&b, 0));
+      nir_load_ssbo(&b, 1, 32, desc, nir_iand_imm(&b, safe, ~3u), .align_mul = 4,
+                    .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   }
+   nir_pop_if(&b, branch);
+   CHECK(reuse_packed_taps(b.shader, kind == UNCACHED_PAIR ? 0 : 1) == (kind == SAME_TAP_PAIR));
+   CHECK(nir_def_is_unused(index[1]) == (kind == SAME_TAP_PAIR));
+   ralloc_free(b.shader);
+}
+
+enum early_case { EARLY, MISSING_PARAM, BAD_PARAM, WIDE_PARAM, ORDERED_PARAM,
+                  EARLY_STORE, EARLY_JOIN, WRAPPING, BAD_TAP, EARLY_NO_VIEW };
+
+static void
+check_early(enum early_case kind)
+{
+   nir_builder b = fixture();
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_if *branch = nir_push_if(&b, nir_ine_imm(&b, x, 0));
+   nir_def *desc = nir_bindless_resource_ir3(&b, 32, zero, .desc_set = PIANO_DIRECT_STORAGE_SET);
+   if (kind != MISSING_PARAM) {
+      nir_load_ssbo(&b, kind == WIDE_PARAM ? 2 : 1, 32, desc,
+                    kind == BAD_PARAM ? nir_imm_int(&b, 4) : zero, .align_mul = 4,
+                    .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                              (kind == ORDERED_PARAM ? ACCESS_VOLATILE : 0));
+   }
+   if (kind == EARLY_STORE)
+      nir_store_shared(&b, x, zero, .align_mul = 4);
+   if (kind == EARLY_JOIN)
+      barrier(&b, nir_var_mem_shared);
+   nir_def *len = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, PIANO_DIRECT_AIR_STORAGE_UBO),
+                              nir_imm_int(&b, 8), .align_mul = 4, .range = 16);
+   nir_def *bytes = nir_iand_imm(&b, len, ~3u);
+   nir_def *k = nir_ishl_imm(&b, x, 2);
+   if (kind == WRAPPING)
+      nir_def_as_alu(k)->no_signed_wrap = true;
+   nir_def *addr = nir_bcsel(&b, nir_ult(&b, k, bytes), k, kind == BAD_TAP ? x : zero);
+   nir_def *v = nir_load_ssbo(&b, 1, 32, desc, addr, .align_mul = 4,
+                              .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   nir_if *inner = nir_push_if(&b, nir_ine_imm(&b, v, 0));
+   nir_pop_if(&b, inner);
+   nir_pop_if(&b, branch);
+   CHECK(early_packed_word(b.shader, kind == EARLY_NO_VIEW ? 0 : 1) == (kind == EARLY));
+   CHECK((nir_def_block(v) == nir_start_block(b.impl)) == (kind == EARLY));
+   ralloc_free(b.shader);
+}
+
+static void
+check_subtract(unsigned mask, bool wrong_x, bool high_word)
+{
+   nir_builder b = fixture();
+   nir_def *x = nir_u2u64(&b, nir_load_local_invocation_index(&b));
+   nir_def *lo = nir_unpack_64_2x32_split_x(&b, wrong_x ? nir_iadd_imm(&b, x, 1) : x);
+   nir_def *pack = nir_pack_64_2x32_split(&b, nir_iand(&b, lo, nir_imm_int(&b, mask)),
+                                          nir_imm_int(&b, high_word));
+   nir_def *addr = nir_iadd(&b, x, nir_ineg(&b, pack));
+   nir_def *use = nir_u2u32(&b, addr);
+   bool ok = !wrong_x && !high_word;
+   CHECK(nir_shader_alu_pass(b.shader, fold_masked_subtract, nir_metadata_control_flow, NULL) == ok);
+   if (ok) {
+      nir_def *v = tile_operand(use, nir_op_u2u32, 0);
+      CHECK(tile_operand(v, nir_op_iand, 0) == x);
+      CHECK(nir_scalar_as_uint(nir_get_scalar(tile_operand(v, nir_op_iand, 1), 0)) == ~(uint64_t)mask);
+   }
+   ralloc_free(b.shader);
+}
+
+static void
+check_clamp(uint32_t hi, uint32_t extra, bool lower, bool same, bool expect)
+{
+   nir_builder b = fixture();
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *bounded = lower ? nir_fmax(&b, x, nir_imm_float(&b, 0)) : x;
+   nir_def *a = nir_fmin(&b, bounded, nir_imm_int(&b, hi));
+   nir_def *v = nir_f2u32(&b, nir_fmin(&b, a, nir_imm_int(&b, extra)));
+   nir_def *mag = nir_iand_imm(&b, same ? a : x, 0x7fffffff);
+   nir_def *nan = nir_ult(&b, nir_imm_int(&b, 0x7f800000), mag);
+   nir_def *result = nir_bcsel(&b, nan, nir_imm_int(&b, 0), v);
+   nir_def *use = nir_ine_imm(&b, result, 0);
+   CHECK(nir_shader_alu_pass(b.shader, fold_clamped_uint, nir_metadata_control_flow, NULL) == expect);
+   if (expect)
+      CHECK(tile_operand(tile_operand(use, nir_op_ine, 0), nir_op_f2u32, 0) == a);
+   ralloc_free(b.shader);
+}
+
 int main(void)
 {
    glsl_type_singleton_init_or_ref();
+   for (enum tap_pair kind = SAME_TAP_PAIR; kind <= UNCACHED_PAIR; ++kind)
+      check_tap_pair(kind);
+   for (enum early_case kind = EARLY; kind <= EARLY_NO_VIEW; ++kind)
+      check_early(kind);
+   check_subtract(3, false, false);
+   check_subtract(0x80005555, false, false);
+   check_subtract(3, true, false);
+   check_subtract(3, false, true);
+   check_clamp(0x437f0000, 0x437fffff, true, true, true);
+   check_clamp(0x4f7fffff, 0x4f7fffff, true, true, true);
+   check_clamp(0x437f0000, 0x437effff, true, true, false);
+   check_clamp(0x437f0000, 0x437fffff, false, true, false);
+   check_clamp(0x437f0000, 0x437fffff, true, false, false);
+   check_clamp(0x437f0000, 0x4f800000, true, true, false);
+   check_clamp(0x7fc00000, 0x7fc00000, true, true, false);
    for (enum fill kind = DISJOINT; kind <= WRAP; ++kind)
       check_fill(kind);
    check_bound(1024, 8, false, true);
