@@ -180,6 +180,7 @@
     bool _didBatch;
     bool _singleCompute;
     bool _pendingComputeBarrier;
+    unsigned _tracedEncoders;
 }
 - (instancetype)init
 {
@@ -509,6 +510,11 @@ struct DirectComputeWindow {
         [self endEncoder:nil];
         if (_error)
             return;
+        if (directTraceCompute()) {
+            ++_tracedEncoders;
+            std::fprintf(stderr, "direct-encoder dispatches=%zu trailing=%u\n",
+                         batch.dispatches.size(), unsigned(barrier));
+        }
         if (batch.dispatches.empty()) {
             _pendingComputeBarrier |= barrier;
             return;
@@ -550,6 +556,8 @@ struct DirectComputeWindow {
             [self fail:@"Invalid Direct shared event signal"];
             return;
         }
+        if (directTraceCompute())
+            std::fprintf(stderr, "direct-sync kind=%s\n", "signal");
         auto* shared = (NAMDirectSharedEvent*)event;
         if (!_error) {
             [self flushCompute];
@@ -569,6 +577,8 @@ struct DirectComputeWindow {
         if (!_error) {
             [self flushCompute];
             [self flushBlits];
+            if (directTraceCompute())
+                std::fprintf(stderr, "direct-sync kind=%s\n", "event_wait");
             _waits.emplace(_tasks.count, EventWait{(NAMDirectSharedEvent*)event, value});
             [_tasks addObject:[^{} copy]];
         }
@@ -588,6 +598,8 @@ struct DirectComputeWindow {
     if (!handler)
         return;
     @synchronized(self) {
+        if (directTraceCompute())
+            std::fprintf(stderr, "direct-sync kind=%s\n", scheduled ? "scheduled_handler" : "completed_handler");
         auto list = scheduled ? _scheduledHandlers : _doneHandlers;
         if (list)
             [list addObject:[handler copy]];
@@ -785,9 +797,9 @@ struct DirectComputeWindow {
             _compute.blits.empty() && !_compute.dispatches.empty() &&
             directChunkEnd(_compute.dispatches, 0) == _compute.dispatches.size();
         if (directTraceCompute())
-            std::fprintf(stderr, "direct-command dispatches=%zu blits=%zu tasks=%zu single_ib=%u\n",
+            std::fprintf(stderr, "direct-command dispatches=%zu blits=%zu tasks=%zu single_ib=%u encoders=%u\n",
                          _compute.dispatches.size(), _compute.blits.size() + _blits.size(),
-                         size_t(_tasks.count), unsigned(_singleCompute));
+                         size_t(_tasks.count), unsigned(_singleCompute), _tracedEncoders);
         if (_singleCompute) {
             _didBatch = _compute.dispatches.size() > 1;
         } else {
@@ -805,9 +817,16 @@ struct DirectComputeWindow {
         }];
     }
 }
-- (void)waitUntilScheduled { dispatch_group_wait(_scheduled, DISPATCH_TIME_FOREVER); }
+- (void)waitUntilScheduled
+{
+    if (directTraceCompute())
+        std::fprintf(stderr, "direct-sync kind=wait_scheduled\n");
+    dispatch_group_wait(_scheduled, DISPATCH_TIME_FOREVER);
+}
 - (void)waitUntilCompleted
 {
+    if (directTraceCompute())
+        std::fprintf(stderr, "direct-sync kind=%s\n", "wait_completed");
     dispatch_group_wait(_done, DISPATCH_TIME_FOREVER);
     if (!dispatch_get_specific(&gDirectDeviceState->callbacks))
         dispatch_group_wait(_handlersDone, DISPATCH_TIME_FOREVER);
