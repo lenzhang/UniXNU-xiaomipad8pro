@@ -56,10 +56,27 @@ struct PrivateMemoryLayout {
 };
 PrivateMemoryLayout private_memory_layout(uint8_t item_units);
 
+// Limit the experiment to ordinary direct launches on both sides of a
+// boundary. Keep the existing drains around the PS instrlen workaround,
+// private scratch, ray queries and CP indirect parameter reads.
+inline bool can_pipeline(const piano_direct_shader& shader, bool indirect)
+{
+    return !indirect && !shader.private_item_units && !shader.uses_ray_intersection &&
+           !shader.blas_slots && !shader.tlas_slots &&
+           shader.instruction_units <= shader.instruction_cache_units;
+}
+
 struct DispatchFraming {
     bool first = true;
     bool last = true;
     bool dependency = false;
+    // The caller has checked the preceding shader and all in-flight accesses.
+    bool pipeline = false;
+
+    bool pipelined(const Dispatch& d) const
+    {
+        return pipeline && !first && !dependency && can_pipeline(d.shader, d.indirect.address != 0);
+    }
 };
 
 using ArgumentTable = std::array<uint32_t, 4 * PIANO_DIRECT_BINDINGS>;

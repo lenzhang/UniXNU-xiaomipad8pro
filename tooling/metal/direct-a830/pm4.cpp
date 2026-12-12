@@ -129,6 +129,11 @@ auto static_compute_registers()
     };
 }
 
+auto compute_mode()
+{
+    return A6XX_SP_MODE_CNTL(.constant_demotion_enable = true, .isammode = ISAMMODE_GL);
+}
+
 auto shader_registers(const Dispatch& d)
 {
     const auto& v = d.shader;
@@ -142,7 +147,6 @@ auto shader_registers(const Dispatch& d)
                             v.local[1] % 4 == 0 ? 5 :
                             v.local[1] % 2 == 0 ? 9 : 17;
     return std::array{
-        A6XX_SP_MODE_CNTL(.constant_demotion_enable = true, .isammode = ISAMMODE_GL),
         SP_UPDATE_CNTL(A8XX, .cs_state = true),
         SP_CS_CONST_CONFIG(A8XX, .constlen = v.constlen, .enabled = true),
         A6XX_SP_CS_CONFIG(.bindless_tex = bool(v.bindless_textures),
@@ -502,20 +506,19 @@ std::vector<uint32_t> build_dispatch(const Dispatch& d)
     return words;
 }
 
-static void begin_batch_work(Writer& out, GpuRange preamble, DispatchFraming framing)
+static void begin_batch_work(Writer& out, GpuRange preamble, DispatchFraming framing, bool pipelined)
 {
     if (framing.first) {
         out.pkt7(CP_INDIRECT_BUFFER, {low(preamble.address), high(preamble.address),
                                      A5XX_CP_INDIRECT_BUFFER_2_IB_SIZE(preamble.bytes / 4)});
-    } else {
+    } else if (!pipelined) {
         if (framing.dependency) {
             // Make previous GPU writes visible before reading aliased resources.
             out.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_CLEAN)});
             out.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)});
         }
-        // Each dispatch rewrites CS registers and reloads its constant and
-        // bindless state, even when the program is unchanged. Wait for the
-        // preceding waves before changing any of that state.
+        // Retain the complete dependency sequence, including the ME wait
+        // for Gen8 CP consumers (tu_flush_for_stage).
         out.pkt7(CP_WAIT_FOR_IDLE, {});
         out.pkt7(CP_WAIT_FOR_ME, {});
     }
@@ -534,7 +537,7 @@ void append_blit_call(std::vector<uint32_t>& words, GpuRange ib, GpuRange preamb
         (ib.address >> 32) != ((ib.address + ib.bytes - 1) >> 32))
         throw std::invalid_argument("Direct blit IB exceeds the Gen8 indirect buffer limits");
     Writer out{words};
-    begin_batch_work(out, preamble, framing);
+    begin_batch_work(out, preamble, framing, false);
     out.pkt7(CP_INDIRECT_BUFFER, {low(ib.address), high(ib.address),
                                  A5XX_CP_INDIRECT_BUFFER_2_IB_SIZE(ib.bytes / 4)});
     if (framing.last)
@@ -547,7 +550,13 @@ void append_dispatch(std::vector<uint32_t>& words, const Dispatch& d, DispatchFr
         throw std::invalid_argument("A830 dispatch dimensions or GPU addresses are out of range");
 
     Writer out{words};
-    begin_batch_work(out, d.preamble, framing);
+    const bool pipelined = framing.pipelined(d);
+    begin_batch_work(out, d.preamble, framing, pipelined);
+    // Turnip programs SP_MODE_CNTL at init. For adjacent independent CS
+    // launches leave it unchanged and start with tu6_emit_cs_config's
+    // SP_UPDATE_CNTL.cs_state. Reload the CS registers, roots and constants.
+    if (!pipelined)
+        out.reg(compute_mode());
     for (auto reg : shader_registers(d))
         out.reg(reg);
     if (d.descriptors.address)
@@ -623,7 +632,7 @@ bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d,
         if (!in.pkt7(CP_INDIRECT_BUFFER, {low(d.preamble.address), high(d.preamble.address),
                                          uint32_t(d.preamble.bytes / 4)}))
             return false;
-    } else {
+    } else if (!framing.pipelined(d)) {
         if (framing.dependency &&
             (!in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_CLEAN)}) ||
              !in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)})))
@@ -631,6 +640,8 @@ bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d,
         if (!in.pkt7(CP_WAIT_FOR_IDLE, {}) || !in.pkt7(CP_WAIT_FOR_ME, {}))
             return false;
     }
+    if (!framing.pipelined(d) && !in.reg(compute_mode()))
+        return false;
     for (auto reg : shader_registers(d))
         if (!in.reg(reg))
             return false;

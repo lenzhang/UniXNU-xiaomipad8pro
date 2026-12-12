@@ -137,7 +137,7 @@ rows `system-metal`.
 An encoder snapshots bindings when it records a dispatch. Commit emits one
 Gen8 indirect buffer for the recorded commands. The preamble waits for the
 cache invalidate before programming SP state. The tail flushes and writes
-the timestamp. Dispatches wait for GPU idle before replacing CS registers,
+the timestamp. By default dispatches wait for GPU idle before replacing CS registers,
 constants or bindless state. A dispatch that binds descriptor tables writes
 `SP_CS_BINDLESS_INVALIDATE(1)` after the bases and before any prefetch.
 The Gen8 `SP_UPDATE_CNTL` register has no bindless fields, and a reused
@@ -164,6 +164,7 @@ process options are independent unless kernel isolation is requested.
 | `PIANO_DIRECT_MAX_DISPATCHES=N` | Set the chunk limit from 1 through 256. Remainder regions can add physical launches. |
 | `PIANO_DIRECT_MERGE_PASSES=0` | Split at encoder and explicit barrier boundaries. The default (1) keeps the clean, invalidate and idle sequence inside the IB. |
 | `PIANO_DIRECT_COMPUTE_DEPTH=1` | Wait after each chunk. At the default (2), adjacent committed single-IB compute buffers on the same queue can also pair. A Busy response retires the oldest accepted work before retry. |
+| `PIANO_DIRECT_PIPELINE_DISPATCHES=1` | Experimentally skip the idle and ME waits between independent direct launches. Both shaders must fit in instruction cache and use neither scratch nor ray queries. Dependencies, indirect work, blits and isolation keep the waits. Trace records include `dependency` and `pipelined`. |
 | `PIANO_DIRECT_ISOLATE_KERNELS=name1,name2` | Cut before and after each listed AIR entry. A nonempty list forces depth one and disables merging for the process. |
 | `PIANO_METAL_DIRECT_STATS=1` | Report cumulative compute counts and timings at exit when the engine lock is available. Failed blocking waits also print the outstanding launch candidates, tagged by kernel fence and IB. |
 | `PIANO_DIRECT_TRACE_COMPUTE=1` | Log pipeline masks, launch shapes, IB totals and retirement prefixes. This can materially perturb timing. |
