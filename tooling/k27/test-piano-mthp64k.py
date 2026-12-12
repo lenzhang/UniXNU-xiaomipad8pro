@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Exercise K-0158 from an applied Native4K tree, with instrumented host dependencies."""
+"""Exercise K-0159 from an applied Native4K tree, with instrumented host dependencies."""
 import argparse
 from pathlib import Path
 import re
@@ -30,18 +30,28 @@ def extract(root):
     f = (vm / 'vm_fault.c').read_text()
     p = (root / 'osfmk/arm/pmap/pmap.c').read_text()
     oid = (root / 'bsd/dev/arm64/sysctl.c').read_text()
-    chunks = [bits, (vm / 'piano_mthp.h').read_text(),
+    data = (root / 'osfmk/arm/pmap/pmap_data.h').read_text()
+    for name in ('PP_ATTR_REFFAULT', 'PP_ATTR_WIMG_MASK', 'PP_ATTR_REUSABLE', 'PP_ATTR_INTERNAL',
+                 'PP_ATTR_ALTACCT', 'PP_ATTR_NOENCRYPT', 'PP_ATTR_MONITOR', 'PP_ATTR_NO_MONITOR'):
+        bits += '\n' + re.search(r'^#define\s+' + name + r'\s+.*$', data, re.M)[0]
+    options = section((vm / 'vm_page_internal.h').read_text(), '__options_closed_decl(vmp_release_options_t', '});')
+    chunks = [bits, 'enum {' + options.split('{', 1)[1] + '};', (vm / 'piano_mthp.h').read_text(),
               section(r, 'TUNABLE_WRITEABLE(int, piano_mthp64k', 'TUNABLE_WRITEABLE(int, piano_vmfault'),
               'static int\n' + section(oid, 'sysctl_piano_mthp64k SYSCTL_HANDLER_ARGS', 'SYSCTL_PROC(_vm, OID_AUTO, piano_mthp64k'),
               section(r, '#define PIANO_RUN_CACHE', '__attribute__((always_inline))'),
+              'static void\n' + body(r, 'vm_page_free_unlocked_options'),
+              'void\n' + body(r, 'vm_page_free_unlocked'),
+              'void\n' + body(r, 'piano_free_rollback_run'),
               'static bool\n' + body(r, 'piano_claim_run'), 'bool\n' + body(r, 'piano_grab_run'),
               section(p, 'static bool piano_ever_hinted;', '/*\n *\tRemove a range of hardware'),
               'static pt_entry_t\n' + body(p, 'pmap_construct_pte'),
               'static void\n' + body(p, 'piano_vm_window'),
+              'static pt_entry_t *\n' + body(p, 'piano_lock_window'),
+              'bool\n' + body(p, 'piano_preflight_run'),
               'bool\n' + body(p, 'piano_enter_run'),
               'static bool\n' + body(f, 'piano_private_window'),
               'static vm_page_t\n' + body(f, 'piano_fault_run')]
-    return '\n'.join(chunks), p, f
+    return '\n'.join(chunks), p, f, r
 
 
 # Check the call sites separately. A passing split algorithm cannot compensate
@@ -60,15 +70,23 @@ ROUTES = {
     'pmap_batch_set_cache_attributes_internal': ('piano_lock_for_update(pai)', 'pmap_update_cache_attributes_locked'),
     'pmap_set_cache_attributes_priv': ('piano_lock_for_update(pai)', 'pmap_update_cache_attributes_locked'),
     'pmap_disconnect_options': ('pmap_page_protect_options(',),
+    'vm_page_free_queue_enter_list': ('vm_free_page_lock_spin()', 'vm_page_free_queue_enter(class, mem, pnum)',
+                                      'piano_return_page(pnum, opts)', 'vm_free_page_unlock()'),
+    'vm_page_release': ('pmap_clear_noencrypt(', 'vm_page_free_queue_enter_list(vm_page_list_for_page(mem), options)'),
+    'piano_fault_run': ('piano_preflight_run(', 'piano_grab_run(', 'vm_page_insert(', 'vm_fault_enter_prepare(',
+                        'piano_enter_run(', 'rollback:', 'piano_free_rollback_run('),
+    'piano_enter_run': ('piano_lock_window(pmap, va, false)', 'piano_lock_run(pa)', 'pvh_test_type(',
+                        'ppattr_clear_bits(', 'pmap_construct_pte(', 'pmap_enter_pv(', 'piano_unlock_run(pa)'),
     'vm_fault_internal': ('int batch_mode = piano_mthp_mode()', 'batch_mode && PAGE_SIZE == 4096',
                           'piano_fault_run(', 'goto zero_fill_cleanup;', 'zero_fill_cleanup:',
                           'vm_fault_complete('),
 }
 
 
-def check_routes(pmap, fault):
+def check_routes(pmap, fault, resident):
     for name, tokens in ROUTES.items():
-        code = body(fault if name.startswith('vm_') else pmap, name)
+        source = resident if name.startswith('vm_page_') else fault if name in ('piano_fault_run', 'vm_fault_internal') else pmap
+        code = body(source, name)
         def verify(s):
             pos = 0
             for token in tokens:
@@ -95,8 +113,27 @@ MUTATIONS = [
     ('m->vmp_q_state != VM_PAGE_ON_FREE_Q', 'false'),
     ('base & 15', 'base & 0'),
     ('bzero_phys(ptoa(VM_PAGE_GET_PHYS_PAGE(pages[0])), 65536)', 'bzero_phys(65536, 4096)'),
-    ('VM_PAGE_FREE(pages[i]);', '(void)0;'),
-    ('group[i] != ARM_PTE_EMPTY', 'false'),
+    ('piano_free_rollback_run(pages);', '(void)0;'),
+    ('pages[i], VMP_RELEASE_NO_RUN_HINT', 'pages[i], VMP_RELEASE_NONE'),
+    ('VMP_RELEASE_SKIP_FREE_CHECK | opts', 'VMP_RELEASE_SKIP_FREE_CHECK'),
+    ('opts & VMP_RELEASE_NO_RUN_HINT', 'false'),
+    ('n < 8 && n < piano_run_count', 'n < 1 && n < piano_run_count'),
+    ('piano_runs[piano_run_head]', 'piano_runs[(piano_run_tail + PIANO_RUN_CACHE - 1) % PIANO_RUN_CACHE]'),
+    ('piano_run_head + 1', 'piano_run_head + 0'),
+    ('n < 4 && !got', 'n < 1 && !got'),
+    ('!piano_preflight_run(pmap, base)', 'false'),
+    ('pmap, va, PMAP_OPTIONS_NOWAIT,', 'pmap, va, 0,'),
+    ('piano_lock_window(pmap, va, false)', 'piano_lock_window(pmap, va, true)'),
+    ('os_atomic_load(group + i, relaxed) != ARM_PTE_EMPTY', 'false'),
+    ('pmap_lock_preempt(pmap, PMAP_LOCK_EXCLUSIVE)', 'pmap_try_lock(pmap, PMAP_LOCK_EXCLUSIVE)'),
+    ('pvh_get_flags(pai_to_pvh(pai)) & ~PVH_FLAG_LOCK', 'false'),
+    ('flags & ~(PP_ATTR_WIMG_MASK | stale)', 'false'),
+    ('pmap_cache_attributes(pn + i) != VM_WIMG_DEFAULT', 'false'),
+    ('ppattr_clear_bits(pa_index(pa + i * 4096), stale);', '(void)0;'),
+    *[('4096), stale);', f'4096), stale & ~PP_ATTR_{bit});')
+      for bit in ('REFFAULT', 'MODFAULT', 'REFERENCED', 'MODIFIED', 'REUSABLE')],
+    *[(f'piano_mthp_count(MTHP_{event});', '(void)0;')
+      for event in ('prep_fail', 'pmap_busy', 'pvh_busy', 'occupied', 'no_table', 'sanitized', 'expanded')],
     ('!pvh_test_type(pai_to_pvh(pai), PVH_TYPE_NULL)', 'false'),
     ('OSAddAtomic16(16,', 'OSAddAtomic16(15,'),
     ('task_ledgers.internal, 65536', 'task_ledgers.internal, 4096'),
@@ -115,8 +152,8 @@ MUTATIONS = [
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('xnu', type=Path)
-    code, pmap, fault = extract(parser.parse_args().xnu)
-    check_routes(pmap, fault)
+    code, pmap, fault, resident = extract(parser.parse_args().xnu)
+    check_routes(pmap, fault, resident)
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         def run(src, flags, expected):
@@ -130,6 +167,7 @@ def main():
             if not expected:
                 print(flags[0], result.stdout.strip())
         split = section(code, 'static bool piano_ever_hinted;', 'static pt_entry_t\npmap_construct_pte')
+        (tmp / 'fifo.h').write_text(section(code, '#define PIANO_RUN_CACHE', 'static void\nvm_page_free_unlocked_options'))
         (tmp / 'split.h').write_text(code[:code.index('/* SPDX-License-Identifier:')] + split)
         for flags in (['-O2'], ['-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']):
             run(code, flags, 0)

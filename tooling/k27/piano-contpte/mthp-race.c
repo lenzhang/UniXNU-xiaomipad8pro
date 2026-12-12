@@ -84,6 +84,10 @@ static void barrier(void) {
 } while (0)
 #include "split.h"
 
+typedef unsigned ppnum_t, vmp_release_options_t;
+#include "fifo.h"
+static pthread_mutex_t free_queue=PTHREAD_MUTEX_INITIALIZER;
+
 enum { WORKERS=8, ROUNDS=512 };
 static pthread_mutex_t gate=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t change=PTHREAD_COND_INITIALIZER;
@@ -102,9 +106,38 @@ static void rendezvous(void) {
     assert(!pthread_mutex_unlock(&gate));
 }
 
+// The production FIFO is protected by the free queue lock. Interleave
+// endpoint frees and speculative releases from eight workers, then drain.
+static void recycle_round(unsigned id,unsigned round) {
+    unsigned first=(round*WORKERS+1)*16;
+    unsigned base=first+id*16;
+    for (unsigned j=0;j<2;j++) {
+        assert(!pthread_mutex_lock(&free_queue));
+        piano_return_page(base+(j?15:0),VMP_RELEASE_NONE);
+        piano_return_page(base+WORKERS*16+(j?15:0),VMP_RELEASE_NO_RUN_HINT);
+        assert(!pthread_mutex_unlock(&free_queue));
+        sched_yield();
+    }
+    rendezvous();
+    if (!id) {
+        assert(!pthread_mutex_lock(&free_queue));
+        unsigned seen=0;
+        assert(piano_run_count==WORKERS);
+        while (piano_run_count) {
+            unsigned pn=piano_pop_run();
+            assert(pn>=first && pn<first+WORKERS*16 && !(pn&15));
+            seen|=1u<<((pn-first)/16);
+        }
+        assert(seen==(1u<<WORKERS)-1 && !piano_cursor);
+        assert(!pthread_mutex_unlock(&free_queue));
+    }
+    rendezvous();
+}
+
 static void *worker(void *arg) {
     unsigned id=(unsigned)(uintptr_t)arg;
     for (unsigned r=0;r<ROUNDS;r++) {
+        recycle_round(id,r);
         unsigned i=(id+7*r)%16;
         if (!id) {
             phase=0;
@@ -147,6 +180,6 @@ int main(void) {
     }
     for (uintptr_t i=0;i<WORKERS;i++) assert(!pthread_create(&threads[i],NULL,worker,(void *)i));
     for (int i=0;i<WORKERS;i++) assert(!pthread_join(threads[i],NULL));
-    printf("%u workers, %u groups, %u splits, %u try-lock retries\n",WORKERS,ROUNDS,
+    printf("%u workers, %u FIFO rounds and groups, %u splits, %u try-lock retries\n",WORKERS,ROUNDS,
         atomic_load(&splits),atomic_load(&retries));
 }
