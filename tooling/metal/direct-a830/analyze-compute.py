@@ -10,7 +10,7 @@ import sys
 
 COLUMNS = ("pipelines", "static_inputs", "static_isam", "ibs", "dispatches",
            "inputs", "isam", "cached_dispatches", "waits", "retired_ibs",
-           "publish_bytes", "acquire_bytes")
+           "publish_bytes", "acquire_bytes", "pipelined")
 
 
 def analyze(lines, tag=None):
@@ -27,6 +27,10 @@ def analyze(lines, tag=None):
             print(line.rstrip(), file=sys.stderr)
             continue
         if line.startswith("direct-dispatch "):
+            # Count only actual fast frames. A dependency-free dispatch may
+            # still start an IB or use a shader that needs serial framing.
+            if " pipelined=1 " in line:
+                rows[workload]["pipelined"] += 1
             if tag is not None and line.startswith(f"direct-dispatch tag={tag} "):
                 print(line.rstrip(), file=sys.stderr)
             continue

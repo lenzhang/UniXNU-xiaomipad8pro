@@ -180,7 +180,9 @@ CSV summary and the launches of IB N on stderr. Tags are engine-local. Use one
 process and engine per log. The workload column follows Geekbench's stdout
 markers, so capture stdout unbuffered and combine it with stderr. Static masks
 describe compiled base pipelines. Dynamic masks include specialization and
-alias fallback. The byte columns count ranges requested from
+alias fallback. The `pipelined` column counts encoded launches that skipped
+the idle and ME waits. Older logs lack this field and contribute zero.
+The byte columns count ranges requested from
 `sys_dcache_flush`. They cannot establish cache-line traffic or DRAM bandwidth.
 Trace waits count successful retirement calls even when they cover multiple
 IBs. The exit profile also counts failed waits. Its microsecond fields measure
