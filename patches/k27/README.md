@@ -203,3 +203,20 @@ Argument four packs recommended and migration masks the same way.
 All ones in both mask arguments means the chooser skipped the remote lock
 after a negative hint. A worker's first sample alone cannot establish what
 was idle during placement. Keep the 0150 control and wake guard unchanged.
+
+### Piano Mach clock conversions
+
+[0154](0154-k27-piano-timebase-conversions.patch) specializes baseline 0042's
+reduced 5/4 ratio as `counter + (counter >> 2)`. It retains the ordering,
+sleep-base retry, generic ratios and stock commpage behavior. It also uses
+the full tick frequency to convert the subsecond remainder to microseconds.
+Keep [24 MHz with the stock system](../../docs/k27-userland-args.md#mach-time-on-piano).
+The kernel still handles the time trap. Measure any latency change separately
+from the PerfMax options.
+
+Run the arithmetic, epoch, SVC and mutation fixtures against a staged 0154 tree.
+
+```sh
+python3 tooling/k27/test-piano-timebase.py "$XNU"
+python3 tooling/k27/test-piano-cpu-mutations.py "$XNU"
+```

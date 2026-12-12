@@ -20,7 +20,7 @@ renaming one means changing the kernel (`patches/k27` or the baseline series) an
 
 Keep `droidvm-timebase-hz=24000000` with stock 27.3 userland. On the piano ADT, omitting it or setting it to zero
 keeps the architected 19.2 MHz frequency. That changes the Mach nanoseconds-per-tick ratio from 125/3 to 625/12.
-Two consumers in both decoded arm64e caches assume the former ratio even when the kernel reports the latter.
+CoreAudio and Swift in both decoded arm64e caches assume the former ratio even when the kernel reports the latter.
 
 * CoreAudio's `AudioGetCurrentHostTime` calls `mach_absolute_time`. `AudioGetHostClockFrequency` loads a constant
   24,000,000 double. `AudioConvertHostTimeToNanos` multiplies by 125 and divides by 3, and the inverse routine uses
@@ -30,8 +30,14 @@ Two consumers in both decoded arm64e caches assume the former ratio even when th
   nanoseconds to ticks with 3/125. At 100 s uptime a target of 101 s lands at 126.25 s on a native counter.
   The error grows with uptime even for short sleeps.
 
+The 27.3 beta cache also uses 24 MHz directly in AudioToolboxCore's eventlink wait.
+Libdispatch checks the ratio at initialization and installs alternate conversions when it differs from 125/3.
+QuartzCore derives its media time scale from Mach timebase information. These conversions cannot repair deadlines
+already encoded by another caller.
+
 Baseline 0042 scales counter reads by 5/4 and rounds positive decrementer intervals back up in hardware ticks.
-The commpage advertises `USER_TIMEBASE_NONE` while scaled. The stock fast path can add a base offset and retry
+[0154](../patches/k27/0154-k27-piano-timebase-conversions.patch) uses a shifted add at this ratio and keeps
+microseconds normalized at fractional MHz. The commpage advertises `USER_TIMEBASE_NONE` while scaled. The stock fast path can add a base offset and retry
 on change, but cannot apply a rate correction. Advertising it with scaled kernel time would mix units across
 the user/kernel boundary. Raw counter access remains useful for local measurements with its own frequency.
 Keep Mach timestamps and deadlines in their original domain across sleep and use timebase-aware conversions.
