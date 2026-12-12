@@ -458,7 +458,8 @@ void checkDefaults(FrontEnd &front)
   const auto caps = front.ask(false, apple::kCardCapabilities, capabilities, sizeof capabilities);
   assert(!caps.error && caps.wrote == sizeof capabilities);
   for (const unsigned bit : {1u, 13u, 14u}) assert(capabilities[bit / 8] & (1u << (bit % 8)));
-  assert(!(capabilities[46 / 8] & (1u << (46 % 8))));
+  // 22 (SCAN_REQ_MULTIPLE) and 46 (the framework waits for SCAN_DONE) are always advertised
+  for (const unsigned bit : {22u, 46u}) assert(capabilities[bit / 8] & (1u << (bit % 8)));
 }
 
 void testRapidRequests()

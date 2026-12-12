@@ -411,8 +411,15 @@ enum : uint32_t { kChan20MHz = 0x2, kChan40MHz = 0x4, kChan2GHz = 0x8, kChan5GHz
 // 23-byte answer. Sheng's set is what this station does (WPA2-PSK with CCMP, power save, 11n): AES, AES-CCM, power management,
 // short slot, short preamble, WPA2, short guard interval at 20 MHz, TSN. 27.3 (host analysis 2026-11-14,
 // docs/drivers/wifi-menu.md section 5.2): a raw 23-byte bitmap from offset 0, no version word, asked by the bind (the only
-// sanity request of the ioctl path: any error fails the bind); bit 46 would make airportd wait for a scan's completion event and
-// bit 73 choose SCAN_REQ_MULTIPLE for directed scans: neither is set.
+// sanity request of the ioctl path: any error fails the bind). The scan's two (27.3 IO80211 Apple80211Scan, which keeps the
+// bitmap at its handle + 0x58; the facts as the upstream fork's 5b5d601 read them):
+//   22: SCAN_REQ_MULTIPLE (a scan naming a list of networks, what airportd's auto-join sends for a saved hidden network) is
+//       sent; without it such a scan, unless it asks for the held results, fails with -3903 before it reaches the driver;
+//   46: the end of a live scan is this driver's SCAN_DONE event (10): the framework sends the request, waits for the event
+//       (20 s at most) and then reads the results; without it, it reads them the moment the request returns.
+// Both are always set: every live scan's SCAN_DONE goes out when its scan on the air ended (ScanCompletions and its radio
+// ticket; scanEndKind below), a scan naming networks the list does not name probes for them first (WifiNameScan.h).
+// Bit 73 is not set: it would keep a named scan in SCAN_REQ.
 // Apple80211Associate2 consumes these bytes directly (its handle keeps the bitmap from 0x58). Its RSN/TKIP branch at
 // 0x1c4648bf8 tests handle[0x58] bit 1 and returns -3903 at 0x1c4648c00 when that bit is absent. The WPA fallback at
 // 0x1c4647bec tests handle[0x59] bit 5; bit 6 of that byte is the existing WPA2 gate. Keep all three advertised for the mixed
@@ -431,10 +438,12 @@ struct CapBit { uint8_t bit; const char *name; bool sae; };
 constexpr uint8_t kCapTkip = 1;  // RSN group cipher 2 (TKIP), confirmed in Associate2.
 constexpr uint8_t kCapWpa = 13;   // WPA fallback gate, inferred from handle+0x59 bit 5.
 constexpr uint8_t kCapWpa2 = 14;  // RSN/WPA2 gate, confirmed from handle[0x59] bit 6.
+constexpr uint8_t kCapNamedScan = 22, kCapScanDoneEvent = 46;   // SCAN_REQ_MULTIPLE sent; the framework waits for SCAN_DONE
 constexpr CapBit kCapBits[] = {
     {kCapTkip, "TKIP", false}, {2, "AES", false}, {3, "AES-CCM", false}, {6, "power management", false},
     {9, "short slot", false}, {10, "short preamble", false}, {kCapWpa, "WPA", false}, {kCapWpa2, "WPA2", false},
-    {17, "short guard interval at 20 MHz", false}, {19, "TSN", false}, {48, "MFP capable", true}, {52, "MFP required", true},
+    {17, "short guard interval at 20 MHz", false}, {19, "TSN", false}, {kCapNamedScan, "named scans", false},
+    {kCapScanDoneEvent, "scan-done event", false}, {48, "MFP capable", true}, {52, "MFP required", true},
     {75, "WPA3-SAE", true}};
 constexpr uint32_t kCapBytes = 23;
 static_assert(kCapBytes * 8 > 75 && kCapWpa / 8 == 1 && kCapWpa2 / 8 == 1 && 48 / 8 == 6 && 52 / 8 == 6 && 75 / 8 == 9,
@@ -480,6 +489,25 @@ constexpr int kErrNotAssociated = 2;  // ENOENT (sheng's answer for what needs a
 constexpr int kErrEndOfResults = 5;
 constexpr int kErrUnsupported = 102;  // EOPNOTSUPP on Darwin
 constexpr int kErrInval = 22, kErrFault = 14;
+constexpr int kErrAccess = 13;        // EACCES: a set from a caller that may not change the radio (mayRequest)
+
+// ---------------------------------------------------------------------------------------------------------- who may set
+// Ported from the upstream fork's babc411 (BSD-2-Clause-Patent), which follows IO80211Family 1200.13.1: there
+// IO80211APIUserClient::initWithTask refuses a task without com.apple.wlan.authentication and setCountryCode answers EACCES to
+// a caller without it (isCallingProcessEntitled; the kernel's own process counts as entitled). airportd, ControlCenter (the
+// menu bar's Wi-Fi), sharingd, configd, wifip2pd, wifivelocityd and wifianalyticsd hold it.
+// The boundary here is the real one only: a set (SIOCSA80211, or the user client's set) — the radio off, a join, a leave, a
+// scan, the regulatory country — is the entitled callers', the kernel's and root's (this tablet's own daemons run as root and
+// sign without entitlements); every get (SIOCGA80211) stays open to every caller, as the family's are, so the menu and any UI
+// keep reading. Nothing else is checked: not the process's name, not the OS build.
+constexpr const char *kWlanEntitlement = "com.apple.wlan.authentication";
+struct Caller {
+  bool kernel = false, entitled = false, administrator = false;
+};
+inline int mayRequest(const Caller &c, bool set)
+{
+  return !set || c.kernel || c.entitled || c.administrator ? 0 : kErrAccess;
+}
 
 // ---------------------------------------------------------------------------------------------------------- the layouts
 struct Channel {
@@ -595,11 +623,16 @@ inline void setRegulatoryCountry(char (&out)[3], const char *text, uint32_t leng
   out[2] = 0;
 }
 
-// SCAN_REQ (the parts read; 5528 bytes on 27.3, SCAN_REQ_MULTIPLE 5352): version, BSS type, BSSID, the SSID's length at 16 and
-// its bytes at 20, the scan type at 0x34 (27.3, as sheng's). Type 3 asks for the results already held: sheng answers it at once
-// from those, without a scan (kScanTypeCached); the type is read for the log, so one boot shows which type CoreWLAN sends.
+// SCAN_REQ (the parts read; 5528 bytes on 27.3): version, BSS type, BSSID, the SSID's length at 16 and its bytes at 20, the
+// scan type at 0x34 (27.3, as sheng's). Type 3 asks for the results already held: the framework reads them at once, without
+// waiting for the scan's end (27.3 Apple80211Scan); "Join Other Network" sends type 1 with the name.
 constexpr uint32_t kScanReqSsidLengthAt = 16, kScanReqSsidAt = 20, kScanReqTypeAt = 0x34;
 constexpr uint32_t kScanTypeCached = 3;
+// SCAN_REQ_MULTIPLE (5352 bytes on 27.3, filled by IO80211 __getScanData from SCAN_SSID_LIST): at 8 the number of name entries,
+// from 0xc the entries, 40 bytes each {version, length, 32 bytes}: at most 9 names and then one zeroed entry (a wildcard, every
+// network); the scan type at 0x200 (calibration data as the upstream fork's 5b5d601 reads it).
+constexpr uint32_t kScanMultiCountAt = 8, kScanMultiEntriesAt = 0xc, kScanMultiEntryBytes = 40, kScanMultiTypeAt = 0x200;
+constexpr uint32_t kScanMultiEntriesMax = kScanNamesMax + 1;
 
 // ------------------------------------------------------------------------------------------------- our scan list, compact
 // One network of PianoWifi's scan list (the registry property piano-wifi-scan, published by level 6: PianoWifi.cpp publishScan).
@@ -852,13 +885,13 @@ constexpr uint32_t kAcceptDefault = kAcceptInfraEnumerated;
 // A/B, docs/drivers/wifi-menu.md section 9): what their macOS-27.3 en0 binding — hardware-verified on our exact OS build
 // 26C5035r — does that ours does not (private evidence notes section 1). Their WifiNet.cpp /
 // ShengEthernet.cpp are BSD-2-Clause-Patent prior art; nothing of their code is used here, the values and layouts are
-// calibration data. The kext implements 0x1/0x2/0x8/0x10/0x20 around this header; 0x4 is answered here (CARD_CAPABILITIES).
+// calibration data. The kext implements 0x1/0x2/0x8/0x10/0x20 around this header; 0x4 is retired (bit 46 is always set).
 enum : uint32_t {
   kShengMedium = 0x1,    // SIOCGIFMEDIA answers IEEE 802.11 auto ("the framework lists wireless interfaces by this media
                          // type"): the medium dictionary carries kIOMediumIEEE80211Auto and it is the selected medium
   kShengEvents = 0x2,    // retained boot-argument bit; link and identity events are unconditional
-  kShengCaps46 = 0x4,    // CARD_CAPABILITIES bit 46: "the framework's scan waits for the scan-done event, up to 20 s, only
-                         // with this bit; without it the results are read the moment the request returns"
+  kShengCaps46 = 0x4,    // retired: CARD_CAPABILITIES bit 46 is always set (kCapScanDoneEvent), every live scan's end being
+                         // reported when its scan on the air ended; the bit is still accepted and changes nothing
   kShengUcKernel = 0x8,  // a user-client request's data rides inside the structure itself (a kernel buffer): byte replies
                          // are memcpy'd, not copyout'd (their macOS-27.3 EFAULT fix)
   kShengGrant = 0x10,    // NativeSandboxGrantProcess = "airportd" (their "airportd,sharingd,wifivelocityd" cannot match:
@@ -1185,6 +1218,7 @@ struct UserIo {
 // The scratch buffer the kext gives the handler (never on the stack). It holds
 // the complete 27.3 scan record and the larger out-of-line CHANNELS_INFO reply.
 constexpr uint32_t kScratchBytes = kChannelsInfoBytes;
+static_assert(kScratchBytes >= kScanMultiTypeAt + 4, "a SCAN_REQ_MULTIPLE's head fits the scratch buffer (scanReqInfo)");
 static_assert(sizeof(ScanResult) <= kScratchBytes && sizeof(ChannelList) <= kScratchBytes && kVersionBytes <= kScratchBytes &&
               kLqmSummaryBytes <= kScratchBytes, "the scratch buffer holds every answer");
 
@@ -1458,7 +1492,9 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
         a.error = kErrPowerOff;
         return a;
       }
-      // The SSID of a directed scan is read for the log only: the answer is the whole list (the radio's own scans hear them all).
+      // Accepted at once; the answer is the whole list, read after the scan's end (CARD_CAPABILITIES bit 46: the kext's
+      // SCAN_DONE, scanEndKind). A live scan runs on the radio meanwhile, one naming networks the list does not name probes
+      // for them (scanAskProbes, WifiNameScan.h). The held results (type 3) are the list now.
       s.cursor = 0;
       s.cacheCleared = false;
       ++s.scanRequests;
@@ -1558,12 +1594,7 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
     return a;
   }
   case kCardCapabilities: {
-    fillCapabilities(scratch, s.sae);   // the table kCapBits; its three SAE-lane bits follow the lane
-    // sheng bit 0x4: their bitmap adds 46 — "the end of a scan is reported by the scan-done event. The framework's scan
-    // (IO80211 26C5035r, Apple80211Scan) waits for that event, up to 20 s, only with this bit; without it the results are
-    // read the moment the request returns, before the radio scanned" (WifiNet.cpp:646-651). Our scan-done is posted after
-    // kScanDoneMs whether or not the bit is set; the bit only changes what the framework waits for.
-    if (s.sheng & kShengCaps46) scratch[46 / 8] |= uint8_t(1u << (46 % 8));
+    fillCapabilities(scratch, s.sae);   // the table kCapBits (22 and 46 always); its three SAE-lane bits follow the lane
     a.error = bytes(rq, io, scratch, kCapBytes, a);
     return a;
   }
@@ -1783,20 +1814,105 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
   }
 }
 
-// The SSID length a SCAN_REQ names (0: all networks) and its scan type (0xffffffff: not read — a short buffer or a
-// SCAN_REQ_MULTIPLE, which has no type field), both for the log; reads the request's buffer through `io`.
-inline void scanReqInfo(const Req &rq, const UserIo &io, uint32_t &ssidLength, uint32_t &scanType)
+// What a SCAN_REQ or SCAN_REQ_MULTIPLE asks for that this driver acts on: the names (none: every network; a name the buffer
+// does not hold whole, or of 0 or more than 32 bytes, counts as none) and the scan type (0xffffffff: not read — a short
+// buffer). It holds the networks' names (the owner's environment): the kext keeps it in its own object, never on a stack, and
+// wipes it once the request is answered (scanAskWipe).
+struct ScanAsk {
+  uint32_t nameCount = 0;
+  uint8_t nameLength[kScanNamesMax] = {};
+  uint8_t names[kScanNamesMax][kSsidMax] = {};
+  uint32_t scanType = 0xffffffffu;
+};
+static_assert(sizeof(ScanAsk::names) == kScanNamesMax * kSsidMax, "the names are packed as the radio's pool reads them");
+
+// Reads the request's buffer through `io`, into `scratch` (at least kScanMultiTypeAt + 4 bytes).
+inline void scanReqInfo(const Req &rq, const UserIo &io, ScanAsk &ask, uint8_t *scratch)
 {
-  ssidLength = 0;
-  scanType = 0xffffffffu;
-  uint8_t head[kScanReqTypeAt + 4];
-  if (rq.length < kScanReqSsidAt || detail::copyIn(rq, io, head, sizeof head)) return;
-  auto word = [&head](uint32_t at) {
-    return uint32_t(head[at]) | uint32_t(head[at + 1]) << 8 | uint32_t(head[at + 2]) << 16 | uint32_t(head[at + 3]) << 24;
+  ask = ScanAsk();
+  const bool multiple = rq.type == kScanReqMultiple;
+  const uint32_t typeAt = multiple ? kScanMultiTypeAt : kScanReqTypeAt;
+  if (rq.length < (multiple ? kScanMultiEntriesAt : kScanReqSsidAt) || detail::copyIn(rq, io, scratch, typeAt + 4)) return;
+  auto word = [scratch](uint32_t at) {
+    return uint32_t(scratch[at]) | uint32_t(scratch[at + 1]) << 8 | uint32_t(scratch[at + 2]) << 16 |
+           uint32_t(scratch[at + 3]) << 24;
   };
-  ssidLength = word(kScanReqSsidLengthAt);
-  if (ssidLength > kSsidMax) ssidLength = 0;
-  if (rq.length >= kScanReqTypeAt + 4) scanType = word(kScanReqTypeAt);
+  auto take = [&](uint32_t lengthAt, uint32_t bytesAt) {
+    const uint32_t length = word(lengthAt);
+    if (!length || length > kSsidMax || rq.length < bytesAt + length || ask.nameCount == kScanNamesMax) return;
+    ask.nameLength[ask.nameCount] = uint8_t(length);
+    for (uint32_t i = 0; i < length; ++i) ask.names[ask.nameCount][i] = scratch[bytesAt + i];
+    ++ask.nameCount;
+  };
+  if (!multiple) {
+    take(kScanReqSsidLengthAt, kScanReqSsidAt);
+  } else {
+    const uint32_t entries = word(kScanMultiCountAt);
+    for (uint32_t k = 0; entries <= kScanMultiEntriesMax && k < entries; ++k) {
+      const uint32_t at = kScanMultiEntriesAt + k * kScanMultiEntryBytes;
+      if (rq.length < at + 8) break;
+      take(at + 4, at + 8);
+    }
+  }
+  if (rq.length >= typeAt + 4) ask.scanType = word(typeAt);
+}
+
+// Whether an access point of the list says the name (a network that hides its name says none).
+inline bool scanListNames(const ScanSnapshot &list, const uint8_t *name, uint32_t length)
+{
+  for (uint32_t i = 0; i < list.count; ++i) {
+    const Bss &b = list.bss[i];
+    if (b.hidden || b.ssidLength != length) continue;
+    bool same = true;
+    for (uint32_t k = 0; k < length && same; ++k) same = b.ssid[k] == name[k];
+    if (same) return true;
+  }
+  return false;
+}
+
+// Whether a scan goes on the air (the radio on, and not the held results): every live scan does, and its end is reported when
+// the radio's scan ended (scanEndKind).
+inline bool scanAskLive(const State &s, const ScanAsk &ask) { return s.power && ask.scanType != kScanTypeCached; }
+
+// The names of a live scan that the held list does not say, into `probe` (their count returned): an access point that hides its
+// name answers only a probe request that carries it, so the radio's scan for this one probes for them (WifiNameScan.h).
+inline uint32_t scanAskProbes(const State &s, const ScanAsk &ask, ScanAsk &probe)
+{
+  probe = ScanAsk();
+  probe.scanType = ask.scanType;
+  if (!scanAskLive(s, ask)) return 0;
+  for (uint32_t k = 0; k < ask.nameCount && k < kScanNamesMax; ++k) {
+    if (scanListNames(s.scan, ask.names[k], ask.nameLength[k])) continue;
+    probe.nameLength[probe.nameCount] = ask.nameLength[k];
+    for (uint32_t i = 0; i < kSsidMax; ++i) probe.names[probe.nameCount][i] = ask.names[k][i];
+    ++probe.nameCount;
+  }
+  return probe.nameCount;
+}
+
+inline void scanAskWipe(ScanAsk &ask)
+{
+  volatile uint8_t *raw = reinterpret_cast<volatile uint8_t *>(&ask);
+  for (uint32_t i = 0; i < sizeof ask; ++i) raw[i] = 0;
+}
+
+// The SCAN_DONE (10) the front end owes a live SCAN_REQ / SCAN_REQ_MULTIPLE it accepted, now that the framework waits for it
+// before it reads the results (CARD_CAPABILITIES bit 46):
+//   held:  the held results (type 3): none — the framework does not wait for them, and a SCAN_DONE nobody waits for would end
+//          the next live scan's wait before that scan ran; the radio is not asked either;
+//   now:   the radio did not take the scan (not usable, its cooldown): at once, the list as it is;
+//   radio: the radio's ticket: when the radio's scan ended and its list was published (ScanCompletions), WifiScanRefresh::kWaitMs
+//          at most;
+//   named: the same for a scan for names, which may wait for a running scan first: WifiScanRefresh::kNameWaitMs at most.
+enum ScanEndKind : uint32_t { kScanEndHeld = 0, kScanEndNow, kScanEndRadio, kScanEndNamed };
+inline ScanEndKind scanEndKind(uint32_t scanType, uint64_t ticket, bool named)
+{
+  return scanType == kScanTypeCached ? kScanEndHeld : !ticket ? kScanEndNow : named ? kScanEndNamed : kScanEndRadio;
+}
+// The longest the front end waits for that end (ms from the request); 0: at once. Not asked for kScanEndHeld.
+inline uint64_t scanEndWaitMs(ScanEndKind kind)
+{
+  return kind == kScanEndNamed ? WifiScanRefresh::kNameWaitMs : kind == kScanEndRadio ? WifiScanRefresh::kWaitMs : 0;
 }
 
 // The user client's request data may ride inside the structure the client passed — kernel memory the kext holds — instead of

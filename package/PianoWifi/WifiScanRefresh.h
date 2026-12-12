@@ -11,6 +11,9 @@ struct WifiScanRefresh {
   static constexpr uint64_t kWaitMs = 4500;
   static constexpr uint64_t kPollMs = 100;
   static constexpr uint64_t kCacheReplyMs = 2000;
+  // A scan for names (WifiNameScan.h) may first wait for a running scan to end, then runs its two active legs: the front end
+  // waits this long for its end (the framework itself waits up to 20 s for SCAN_DONE once CARD_CAPABILITIES has bit 46).
+  static constexpr uint64_t kNameWaitMs = 12000;
 
   uint64_t epoch = 1, settled = 0, published = 0;
 
@@ -29,18 +32,39 @@ struct WifiScanRefresh {
     return pending_;
   }
 
+  // A live scan that names networks the list does not name (the owner keeps the names, under the same lock): it goes on the
+  // air even inside the cooldown, since only probes that carry the names can find a network that hides its name. One that
+  // comes while a scan runs does not ride it (that scan carries no names): it waits as the next pending scan. Another named
+  // ask before that one started pools into it (the same ticket). 0 while the radio is not usable.
+  // `fresh`: no named scan was pending (the owner's pool of names starts anew).
+  uint64_t requestNamed(uint64_t now, bool usable, bool *fresh = nullptr) {
+    if (!usable) return 0;
+    expire(now);
+    if (fresh) *fresh = !named_;
+    if (!pending_) pending_ = ++serial_;
+    deadline_ = now + kNameWaitMs;
+    named_ = true;
+    return pending_;
+  }
+
   bool due(uint64_t now, bool safe, bool periodic) {
     expire(now);
-    return safe && !active_ && now >= next_ && (recovery_ || pending_ || periodic);
+    return safe && !active_ && (now >= next_ || named_) && (recovery_ || pending_ || periodic);
   }
 
   bool started() {
     notify_ = recovery_ || pending_;
     active_ = pending_ ? pending_ : ++serial_;
+    activeNamed_ = named_;
     pending_ = 0;
+    named_ = false;
     recovery_ = false;
     return notify_;
   }
+
+  // The pending scan names networks (its names wait in the owner's pool); the running one is such a scan.
+  bool namedPending() const { return named_; }
+  bool activeNamed() const { return activeNamed_; }
 
   void finished(uint64_t now, bool committed, bool foundCandidate = false) {
     next_ = now + kCooldownMs;
@@ -48,6 +72,7 @@ struct WifiScanRefresh {
     if (committed && (notify_ || foundCandidate)) published = active_;
     settled = active_;
     active_ = 0;
+    activeNamed_ = false;
   }
 
   // Level 6 scanned on the new radio before handing it over to the station.
@@ -60,6 +85,7 @@ struct WifiScanRefresh {
     ++epoch;
     settled = serial_;
     published = active_ = pending_ = 0;
+    named_ = activeNamed_ = false;
     recovery_ = recover;
   }
 
@@ -68,12 +94,13 @@ struct WifiScanRefresh {
 
  private:
   uint64_t serial_ = 0, active_ = 0, pending_ = 0, deadline_ = 0, next_ = 0;
-  bool recovery_ = false, notify_ = false;
+  bool recovery_ = false, notify_ = false, named_ = false, activeNamed_ = false;
 
   void expire(uint64_t now) {
     if (pending_ && now >= deadline_) {
       settled = pending_;
       pending_ = 0;
+      named_ = false;
     }
   }
 };

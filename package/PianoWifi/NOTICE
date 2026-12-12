@@ -24,3 +24,17 @@ BSS retention behavior from Ath12kWifi commit
 continuous-clock timestamp policy from UniXNU-sheng commit
 a8809a761b5286da0d5fc698b43e1ea4090cfeaf (package/WifiScanResult.h,
 BSD-2-Clause-Patent). Piano's own WCN7860 WMI path stamps frames at RX.
+
+Four behaviours are ported from yzddmr6/onepluspad-2pro-macos (drivers/soc/wifi,
+BSD-2-Clause-Patent, Copyright (c) 2026 yzddMr6 and contributors; its PianoWifi
+is itself derived from this package), adapted to this tree rather than copied:
+the Skywalk interface counters of commit
+813422ac803f4103bba567cef733316e7fb7825b (WifiLinkQuality.h skywalkAccount,
+PianoWifiEthernet.cpp), the set privilege gate of commit
+babc4116eeb6fa4c2619470015c944f21f550915 (WifiApple80211.h mayRequest,
+PianoWifi80211.h), and the scan for names with CARD_CAPABILITIES bits 22 and 46
+of commits 4763145b5f379654ba907ced8ec02c44cde39418 and
+5b5d6019c4f786cd78b21151b99764f93b4708d1 (WifiNameScan.h, WifiApple80211.h
+scanReqInfo/scanAskProbes/scanEndKind, WifiScanRefresh.h requestNamed,
+PianoWifi.cpp nameScanTurn). Only BSD-2-Clause-Patent files of that repository
+were read for them.

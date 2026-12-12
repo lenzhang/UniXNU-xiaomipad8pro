@@ -3,7 +3,8 @@
 // a model of user space (a buffer at a fake user address, copyin/copyout by memcpy, a fault for an address outside it) asking
 // what airportd's bind and the menu ask, and the answers read back field by field: the identity, the power off/on and what it
 // stops, the channel list, a scan and its results until the end, the cache clear, the not-associated answers, the unknown
-// request, the scan list's address parse and the rebuilt elements, and the log's one-line-per-kind table.
+// request, the scan list's address parse and the rebuilt elements, the log's one-line-per-kind table, which callers may set
+// (mayRequest), and a scan's names, the ones the radio probes for and the end the front end owes it (scanReqInfo, scanEndKind).
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. apple80211_host.cpp -o /tmp/apple80211_host && /tmp/apple80211_host
 #include "WifiApple80211.h"
 #include "PianoWifiUcTransport.h"
@@ -957,8 +958,144 @@ static void testJoinedRecordCarriesTheLink()
   }
 }
 
+// Who may set (mayRequest, the upstream fork's babc411 on this tree's boundary): the entitled processes, the kernel and root set
+// anything (the radio, a join, the country); everyone else nothing; every caller gets.
+static void testCallers()
+{
+  const Caller other, root{false, false, true}, entitled{false, true, false}, kernel{true, false, false};
+  for (int32_t type : {int32_t(kPower), int32_t(kAssociate), int32_t(kDisassociate), int32_t(kScanReq),
+                       int32_t(kScanReqMultiple), int32_t(kCountryCode), int32_t(kScanCacheClear)}) {
+    (void)type;   // the gate is the same for every request: a set changes the radio, a get does not
+    CHECK(mayRequest(other, false) == 0 && mayRequest(other, true) == kErrAccess);
+    CHECK(mayRequest(entitled, true) == 0 && mayRequest(kernel, true) == 0 && mayRequest(root, true) == 0);
+    CHECK(mayRequest(entitled, false) == 0 && mayRequest(kernel, false) == 0 && mayRequest(root, false) == 0);
+  }
+  const Caller rootEntitled{false, true, true};
+  CHECK(mayRequest(rootEntitled, true) == 0);
+  CHECK(kErrAccess == EACCES && std::strcmp(kWlanEntitlement, "com.apple.wlan.authentication") == 0);
+}
+
+// The names a scan asks for (scanReqInfo for SCAN_REQ and SCAN_REQ_MULTIPLE), those of them the list does not name
+// (scanAskProbes: the radio probes for them, WifiNameScan.h), and the end the front end owes each scan (scanEndKind).
+static void testScanAsks()
+{
+  Rig r;
+  auto multi = [&r](std::initializer_list<const char *> names, uint32_t type, uint32_t length) {
+    std::memset(r.user.mem.data(), 0, 0x400);
+    r.put32(kScanMultiCountAt, uint32_t(names.size()));
+    uint32_t k = 0;
+    for (const char *n : names) {
+      const uint32_t at = kScanMultiEntriesAt + k++ * kScanMultiEntryBytes;
+      r.put32(at, 1);
+      r.put32(at + 4, uint32_t(std::strlen(n)));
+      std::memcpy(r.user.mem.data() + at + 8, n, std::strlen(n));
+    }
+    r.put32(kScanMultiTypeAt, type);
+    r.rq = {};
+    r.rq.type = kScanReqMultiple;
+    r.rq.length = length;
+    r.rq.data = User::kBase;
+  };
+  ScanAsk ask;
+  // SCAN_REQ_MULTIPLE: the names in order, the trailing wildcard (length 0) skipped, the type at 0x200
+  multi({"home", "office-hidden", ""}, 1, 5352);
+  scanReqInfo(r.rq, r.io, ask, r.scratch.data());
+  CHECK(ask.nameCount == 2 && ask.nameLength[0] == 4 && std::memcmp(ask.names[0], "home", 4) == 0 &&
+        ask.nameLength[1] == 13 && std::memcmp(ask.names[1], "office-hidden", 13) == 0 && ask.scanType == 1);
+  // nine names and the wildcard: all nine; a count past ten is not believed (no name at all)
+  multi({"n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9", ""}, 0, 5352);
+  scanReqInfo(r.rq, r.io, ask, r.scratch.data());
+  CHECK(ask.nameCount == kScanNamesMax && ask.nameLength[8] == 2 && ask.names[8][1] == '9');
+  r.put32(kScanMultiCountAt, kScanMultiEntriesMax + 1);
+  scanReqInfo(r.rq, r.io, ask, r.scratch.data());
+  CHECK(ask.nameCount == 0 && ask.scanType == 0);
+  // a name longer than 32 bytes, or one the buffer does not hold whole, counts as none; the others stand
+  multi({"ok", "x", "tail"}, 1, 5352);
+  r.put32(kScanMultiEntriesAt + kScanMultiEntryBytes + 4, 33);
+  scanReqInfo(r.rq, r.io, ask, r.scratch.data());
+  CHECK(ask.nameCount == 2 && ask.nameLength[0] == 2 && ask.nameLength[1] == 4);
+  multi({"first", "second"}, 1, kScanMultiEntriesAt + kScanMultiEntryBytes + 8 + 3);   // the second's bytes cut short
+  scanReqInfo(r.rq, r.io, ask, r.scratch.data());
+  CHECK(ask.nameCount == 1 && ask.nameLength[0] == 5 && ask.scanType == 0xffffffffu);   // and no type that short
+  multi({"first"}, 1, kScanMultiEntriesAt - 1);   // shorter than the entries: nothing read
+  scanReqInfo(r.rq, r.io, ask, r.scratch.data());
+  CHECK(ask.nameCount == 0 && ask.scanType == 0xffffffffu);
+  // SCAN_REQ: a name of more than 32 bytes is none; no name is every network
+  std::memset(r.user.mem.data(), 0, 0x80);
+  r.put32(kScanReqSsidLengthAt, 33);
+  r.put32(kScanReqTypeAt, 1);
+  r.rq = {};
+  r.rq.type = kScanReq;
+  r.rq.length = 0x80;
+  r.rq.data = User::kBase;
+  scanReqInfo(r.rq, r.io, ask, r.scratch.data());
+  CHECK(ask.nameCount == 0 && ask.scanType == 1);
+  r.rq.data = 0x1000;   // a fault: nothing read
+  scanReqInfo(r.rq, r.io, ask, r.scratch.data());
+  CHECK(ask.nameCount == 0 && ask.scanType == 0xffffffffu);
+
+  // which names the radio probes for: those no access point of the list says (a hidden one says none)
+  r.st.power = true;
+  r.st.scan.bss[0] = network(1, "home", 5180, -48, true);
+  r.st.scan.bss[1] = network(2, "office-hidden", 2437, -71, true);
+  r.st.scan.bss[1].hidden = true;   // the list knows an access point that hides its name, not the name
+  r.st.scan.count = 2;
+  ScanAsk probe;
+  multi({"home", "office-hidden", "gone", ""}, 1, 5352);
+  scanReqInfo(r.rq, r.io, ask, r.scratch.data());
+  CHECK(scanAskProbes(r.st, ask, probe) == 2 && probe.nameLength[0] == 13 &&
+        std::memcmp(probe.names[0], "office-hidden", 13) == 0 && probe.nameLength[1] == 4 &&
+        std::memcmp(probe.names[1], "gone", 4) == 0 && probe.scanType == 1);
+  CHECK(scanListNames(r.st.scan, ask.names[0], 4) && !scanListNames(r.st.scan, ask.names[1], 13));
+  CHECK(!scanListNames(r.st.scan, reinterpret_cast<const uint8_t *>("hom"), 3));   // a prefix is another name
+  // the held results (type 3) and a radio that is off probe for nothing; a scan for every network has no name to probe for
+  ask.scanType = kScanTypeCached;
+  CHECK(scanAskProbes(r.st, ask, probe) == 0 && !scanAskLive(r.st, ask));
+  ask.scanType = 1;
+  r.st.power = false;
+  CHECK(scanAskProbes(r.st, ask, probe) == 0 && !scanAskLive(r.st, ask));
+  r.st.power = true;
+  ScanAsk every;
+  every.scanType = 0;
+  CHECK(scanAskLive(r.st, every) && scanAskProbes(r.st, every, probe) == 0);
+  // once a probe answer named the hidden access point, the same ask probes only for the network still missing
+  std::memcpy(r.st.scan.bss[1].ssid, "office-hidden", 13);
+  r.st.scan.bss[1].ssidLength = 13;
+  r.st.scan.bss[1].hidden = false;
+  CHECK(scanAskProbes(r.st, ask, probe) == 1 && probe.nameLength[0] == 4);
+  // wiped: no byte of a name stays
+  scanAskWipe(ask);
+  scanAskWipe(probe);
+  const ScanAsk zero{};
+  CHECK(std::memcmp(&ask.names, &zero.names, sizeof zero.names) == 0 && ask.nameCount == 0 && ask.scanType == 0 &&
+        std::memcmp(&probe.names, &zero.names, sizeof zero.names) == 0);
+
+  // the end owed: none for the held results, at once when the radio took nothing, else the radio's (longer for names)
+  CHECK(scanEndKind(kScanTypeCached, 7, false) == kScanEndHeld && scanEndKind(kScanTypeCached, 0, true) == kScanEndHeld);
+  CHECK(scanEndKind(1, 0, false) == kScanEndNow && scanEndKind(0xffffffffu, 0, true) == kScanEndNow);
+  CHECK(scanEndKind(1, 5, false) == kScanEndRadio && scanEndKind(0, 5, true) == kScanEndNamed);
+  CHECK(scanEndWaitMs(kScanEndNow) == 0 && scanEndWaitMs(kScanEndRadio) == WifiScanRefresh::kWaitMs &&
+        scanEndWaitMs(kScanEndNamed) == WifiScanRefresh::kNameWaitMs && WifiScanRefresh::kNameWaitMs < 20000);
+  // "at once": a completion due now is taken at the first tick; a named ticket ends with the radio's settle, not before
+  ScanCompletions c;
+  uint64_t retry = 0;
+  CHECK(c.start(1, 1000 + scanEndWaitMs(kScanEndNow), 0));
+  auto ready = c.take(1, 1000, retry);
+  CHECK(ready.current == 1 && retry == 0 && !c.pending());
+  CHECK(c.start(1, 1000 + scanEndWaitMs(kScanEndNamed), 9));
+  ready = c.take(1, 5000, retry, 8);   // past the plain scan's 4.5 s, the scan for names not settled yet: still owed
+  CHECK(ready.current == 0 && retry > 5000 && c.pending());
+  ready = c.take(1, 5100, retry, 9);
+  CHECK(ready.current == 1 && !c.pending());
+  CHECK(c.start(1, 1000 + scanEndWaitMs(kScanEndNamed), 10));
+  ready = c.take(1, 1000 + WifiScanRefresh::kNameWaitMs, retry, 9);   // its deadline: owed no longer
+  CHECK(ready.current == 1 && !c.pending());
+}
+
 int main()
 {
+  testCallers();
+  testScanAsks();
   testSleepAwareScanResults();
   testJoinedRecordCarriesTheLink();
   testMediaDefault();
@@ -1117,14 +1254,16 @@ int main()
     std::memset(r.user.mem.data(), 0xa5, 64);
     a = r.ask(false, kCardCapabilities, 23);
     CHECK(a.error == 0 && a.wrote == 23 && r.rq.length == 23 && r.at(23)[0] == 0xa5);
-    // sheng's ten bits and nothing else, byte for byte: the image is written out here (1 2 3 6 | 9 10 13 14 | 17 19)
-    const uint8_t plain[23] = {0x4e, 0x66, 0x0a};
+    // sheng's ten bits and the scan's two (22: SCAN_REQ_MULTIPLE; 46: the framework waits for SCAN_DONE), nothing else, byte
+    // for byte: the image is written out here (1 2 3 6 | 9 10 13 14 | 17 19 22 | 46)
+    const uint8_t plain[23] = {0x4e, 0x66, 0x4a, 0, 0, 0x40};
     CHECK(std::memcmp(r.at(0), plain, sizeof plain) == 0);
     CHECK(r.at(0)[kCapTkip / 8] & (1u << (kCapTkip % 8)));
     CHECK(r.at(0)[kCapWpa / 8] & (1u << (kCapWpa % 8)));
     CHECK(r.at(0)[kCapWpa2 / 8] & (1u << (kCapWpa2 % 8)));
     CHECK((r.at(0)[0] & 0x1) == 0);                          // no WEP
-    CHECK((r.at(0)[46 / 8] & (1u << (46 % 8))) == 0);        // no wait for a scan-done event (sheng bit 0x4 adds it)
+    CHECK((r.at(0)[46 / 8] & (1u << (46 % 8))) != 0);        // the framework waits for the scan-done event (always)
+    CHECK((r.at(0)[22 / 8] & (1u << (22 % 8))) != 0);        // SCAN_REQ_MULTIPLE is sent (a saved hidden network's auto-join)
     CHECK((r.at(0)[73 / 8] & (1u << (73 % 8))) == 0);        // directed scans as SCAN_REQ
     // The SAE lane's three bits follow the lane (REA ledger 18): 75 is airportd's WPA3-SAE gate (CoreWiFi
     // -[CWFApple80211 capabilities:] reads this answer as a set of numbers; -[__CWXPCInterfaceContext __allowJoinCandidate]
@@ -1135,7 +1274,7 @@ int main()
     a = r.ask(false, kCardCapabilities, 23);
     uint8_t withLane[23] = {};
     std::memcpy(withLane, plain, sizeof plain);
-    withLane[6] = 0x11;
+    withLane[6] = 0x11;   // (byte 5 bit 6 is 46, in `plain`)
     withLane[9] = 0x08;
     CHECK(a.error == 0 && a.wrote == 23 && std::memcmp(r.at(0), withLane, sizeof withLane) == 0);
     uint8_t built[24];
@@ -1151,18 +1290,20 @@ int main()
       laneBits += c.sae;
       CHECK(c.bit < kCapBytes * 8);
     }
-    CHECK(tableBits == 13 && laneBits == 3);
+    CHECK(tableBits == 15 && laneBits == 3);
+    CHECK(kCapNamedScan == 22 && kCapScanDoneEvent == 46);
     // the lane's flip is seen by the next request, both ways
     r.st.sae = false;
     CHECK(r.ask(false, kCardCapabilities, 23).error == 0 && std::memcmp(r.at(0), plain, sizeof plain) == 0);
     // the attach log's line: the whole advertised set, the lane's bits named only while they are advertised
-    char line[200] = {};
+    char line[240] = {};
     capabilityLine(line, sizeof line, true);
     CHECK(std::strcmp(line, "1 TKIP, 2 AES, 3 AES-CCM, 6 power management, 9 short slot, 10 short preamble, 13 WPA, 14 WPA2, "
-                            "17 short guard interval at 20 MHz, 19 TSN, 48 MFP capable, 52 MFP required, 75 WPA3-SAE") == 0);
+                            "17 short guard interval at 20 MHz, 19 TSN, 22 named scans, 46 scan-done event, 48 MFP capable, "
+                            "52 MFP required, 75 WPA3-SAE") == 0);
     capabilityLine(line, sizeof line, false);
     CHECK(std::strcmp(line, "1 TKIP, 2 AES, 3 AES-CCM, 6 power management, 9 short slot, 10 short preamble, 13 WPA, 14 WPA2, "
-                            "17 short guard interval at 20 MHz, 19 TSN") == 0);
+                            "17 short guard interval at 20 MHz, 19 TSN, 22 named scans, 46 scan-done event") == 0);
     capabilityLine(line, sizeof line, false, true);
     CHECK(std::strcmp(line, "48 MFP capable, 52 MFP required, 75 WPA3-SAE") == 0);
     // a short buffer is cut and terminated inside it; nothing beyond it is written
@@ -1174,7 +1315,11 @@ int main()
     capabilityLine(line, 1, true);
     CHECK(line[0] == 0 && static_cast<unsigned char>(line[1]) == 0xee);
     r.st.sae = true;   // (the sheng checks below read bits 45 to 47 and 73)
-    // sheng bit 0x4: their bitmap adds 46 — "the framework's scan waits for the scan-done event only with this bit"
+    // sheng bit 0x4 is retired: 46 is set with or without it, and the bit adds nothing else
+    r.st.sheng = 0;
+    std::memset(r.user.mem.data(), 0xa5, 64);
+    a = r.ask(false, kCardCapabilities, 23);
+    CHECK(a.error == 0 && (r.at(0)[46 / 8] & (1u << (46 % 8))) != 0);
     r.st.sheng = kShengCaps46;
     std::memset(r.user.mem.data(), 0xa5, 64);
     a = r.ask(false, kCardCapabilities, 23);
@@ -1852,15 +1997,16 @@ int main()
     r.rq.type = kScanReq;
     r.rq.length = 0x80;
     r.rq.data = User::kBase;
-    uint32_t ssidLength = 99, scanType = 0;
-    scanReqInfo(r.rq, r.io, ssidLength, scanType);
-    CHECK(ssidLength == 4 && scanType == kScanTypeCached);
+    ScanAsk ask;
+    scanReqInfo(r.rq, r.io, ask, r.scratch.data());
+    CHECK(ask.nameCount == 1 && ask.nameLength[0] == 4 && std::memcmp(ask.names[0], "cafe", 4) == 0 &&
+          ask.scanType == kScanTypeCached);
     r.put32(kScanReqTypeAt, 1);
-    scanReqInfo(r.rq, r.io, ssidLength, scanType);
-    CHECK(scanType == 1);
-    r.rq.length = 0x20;   // a buffer too short for the type: not read (SCAN_REQ_MULTIPLE has no type field either)
-    scanReqInfo(r.rq, r.io, ssidLength, scanType);
-    CHECK(scanType == 0xffffffffu && ssidLength == 4);
+    scanReqInfo(r.rq, r.io, ask, r.scratch.data());
+    CHECK(ask.scanType == 1);
+    r.rq.length = 0x20;   // a buffer too short for the type: not read
+    scanReqInfo(r.rq, r.io, ask, r.scratch.data());
+    CHECK(ask.scanType == 0xffffffffu && ask.nameCount == 1 && ask.nameLength[0] == 4);
     Answer a = r.ask(true, kScanReq, 5528);
     CHECK(a.error == 0 && (a.effects & kDoScanStarted) && r.st.scanRequests == 1);
     // The user-client/raw-get loop returns 0 for each complete record, then exactly 5 at the list end.  The tail after the

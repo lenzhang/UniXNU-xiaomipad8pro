@@ -477,6 +477,12 @@ inline uint32_t wmiBuildVdevDelete(WmiWriter &w, uint8_t *buffer, uint32_t capac
 }
 
 // ------------------------------------------------------------------------------------------------ 605: a passive scan
+// A name an active scan's probes carry, as the start-scan command lays it out: its length, then 32 bytes.
+struct WmiScanName {
+  uint32_t length = 0;
+  uint8_t bytes[kSsidMax] = {};
+};
+
 struct WmiScanRequest {
   uint32_t scanId = kWmiScanId, requestorId = kWmiScanRequestorId, vdevId = 0;
   uint32_t channels[kAssocChannelCount] = {};   // the static table's 22, or every channel of the regulatory list (P23b)
@@ -490,6 +496,10 @@ struct WmiScanRequest {
   // at all for a passive scan.
   uint8_t ssid[kSsidMax] = {};
   uint32_t ssidLength = 0;
+  // Several names (the menu's scan for names, WifiNameScan.h): `ssidCount` of them at `ssids`, the caller's (the command
+  // copies them); when set they stand instead of `ssid`, one probe for each on every channel.
+  const WmiScanName *ssids = nullptr;
+  uint32_t ssidCount = 0;
   const uint8_t *extraIe = nullptr;
   uint32_t extraIeLength = 0;
 };
@@ -511,6 +521,8 @@ inline void wmiPrepareRefreshScan(WmiScanRequest &request, uint32_t id, uint32_t
   request.vdevId = vdev;
   request.passive = true;
   request.ssidLength = 0;
+  request.ssids = nullptr;
+  request.ssidCount = 0;
   request.extraIe = nullptr;
   request.extraIeLength = 0;
   if (associated) {
@@ -543,6 +555,13 @@ struct WmiScanCoverage {
   }
 };
 
+// How many names the start-scan command carries: the request's list (at most kScanNamesMax), else its one name, else none.
+inline uint32_t wmiScanNameCount(const WmiScanRequest &request)
+{
+  if (request.ssids) return request.ssidCount <= kScanNamesMax ? request.ssidCount : kScanNamesMax;
+  return request.ssidLength ? 1u : 0u;
+}
+
 // The start-scan command: the fixed structure (34 words, of which this level sets the identifiers, the dwell times and the
 // flags), then the channel list as an array of 32-bit frequencies, then two empty arrays (no identifier to look for, no address
 // to look for) and one empty array of extra elements — all four are written even when empty, as the firmware reads them by
@@ -570,7 +589,7 @@ inline uint32_t wmiBuildStartScan(WmiWriter &w, uint8_t *buffer, uint32_t capaci
     wmiPut(cmd, 16, channelCount);
     wmiPut(cmd, 17, 1);                        // one address to look for, the broadcast one below (this firmware's own host
                                                // always sends it, so that a later active scan's probes carry it)
-    wmiPut(cmd, 18, request.ssidLength ? 1u : 0u);   // a network asked for by name (a directed probe), or none
+    wmiPut(cmd, 18, wmiScanNameCount(request));   // the networks asked for by name (directed probes), or none
     wmiPut(cmd, 19, request.extraIe ? request.extraIeLength : 0u);   // the elements added to a probe (their real length)
     wmiPut(cmd, 20, 0);                        // and no probe repeats
     wmiPut(cmd, 35, kWmiScanDwellActive2GhzMs);   // none of its own for the 2.4 GHz band: it takes the general one
@@ -580,11 +599,15 @@ inline uint32_t wmiBuildStartScan(WmiWriter &w, uint8_t *buffer, uint32_t capaci
   uint8_t *channels = wmiTlv(w, kWmiTagArrayUint32, channelCount * 4);
   if (channels)
     for (uint32_t i = 0; i < channelCount; ++i) wmiPut(channels, i, singleChannel ? singleChannel : request.channels[i]);
-  // the names to look for: none, or one {length word, 32 bytes}
-  uint8_t *names = wmiTlv(w, kWmiTagArrayFixedStruct, request.ssidLength ? 4u + kSsidMax : 0u);
-  if (names && request.ssidLength) {
-    wmiPut(names, 0, request.ssidLength);
-    for (uint32_t i = 0; i < request.ssidLength && i < kSsidMax; ++i) names[4 + i] = request.ssid[i];
+  // the names to look for: none, or each as {length word, 32 bytes}
+  const uint32_t nameCount = wmiScanNameCount(request);
+  uint8_t *names = wmiTlv(w, kWmiTagArrayFixedStruct, nameCount * (4u + kSsidMax));
+  for (uint32_t k = 0; names && k < nameCount; ++k) {
+    uint8_t *at = names + k * (4u + kSsidMax);
+    const uint32_t length = request.ssids ? request.ssids[k].length : request.ssidLength;
+    const uint8_t *bytes = request.ssids ? request.ssids[k].bytes : request.ssid;
+    wmiPut(at, 0, length <= kSsidMax ? length : kSsidMax);
+    for (uint32_t i = 0; i < length && i < kSsidMax; ++i) at[4 + i] = bytes[i];
   }
   uint8_t *bssid = wmiTlv(w, kWmiTagArrayFixedStruct, 8);   // one address entry: six bytes and two of padding
   if (bssid)

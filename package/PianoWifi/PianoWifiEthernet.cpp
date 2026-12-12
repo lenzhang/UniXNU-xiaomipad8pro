@@ -143,6 +143,9 @@ class PianoWifiEthernet : public IOEthernetController {
   int fLastRefusal = 0;
   unsigned fTxLogged = 0, fRxLogged = 0;
   void counters(const char *why);
+  // Skywalk's interface counters (WifiLinkQuality.h skywalkAccount): the packets and bytes handed up, the packets sent.
+  void skywalkIn(uint32_t packets, uint64_t bytes);
+  void skywalkOut();
   uint8_t fTxBuffer[PIANO_WIFI_NET_FRAME_MAX];   // one output at a time (the family serializes outputPacket, and its
                                                  // output thread alone runs outputStart: never the two at once)
 
@@ -254,6 +257,28 @@ void PianoWifiEthernet::counters(const char *why)
        fTxRefused, fLastRefusal, fRxFrames, fRxDrops);
 }
 
+#ifdef IFCAP_SKYWALK
+static_assert(pianowifi::kIfcapSkywalk == IFCAP_SKYWALK, "net/if.h IFCAP_SKYWALK");
+#endif
+
+void PianoWifiEthernet::skywalkIn(uint32_t packets, uint64_t bytes)
+{
+  ifnet_t ifp = fInterface ? fInterface->getIfnet() : nullptr;
+  if (!ifp) return;
+  pianowifi::skywalkAccount(ifnet_capabilities_supported(ifp), packets, bytes, [ifp](uint32_t p, uint64_t b) {
+    ifnet_stat_increment_in(ifp, p, b > UINT32_MAX ? UINT32_MAX : uint32_t(b), 0);
+  });
+}
+
+void PianoWifiEthernet::skywalkOut()
+{
+  ifnet_t ifp = fInterface ? fInterface->getIfnet() : nullptr;
+  if (!ifp) return;
+  pianowifi::skywalkAccount(ifnet_capabilities_supported(ifp), 1, 0, [ifp](uint32_t p, uint64_t) {
+    ifnet_stat_increment_out(ifp, p, 0, 0);   // the bytes out are counted by the dequeue
+  });
+}
+
 // A received frame, on PianoWifi's thread (one at a time): into an mbuf of the family's and up the stack.
 void PianoWifiEthernet::netInput(void *ctx, const uint8_t *frame, uint32_t length)
 {
@@ -277,7 +302,7 @@ void PianoWifiEthernet::receiveFrame(const uint8_t *frame, uint32_t length, bool
   if (batch) {
     const bool queued = m != nullptr;
     if (m) fInterface->inputPacket(m, length, IONetworkInterface::kInputOptionQueuePacket);
-    if (fRxBatch.add(queued)) flushRxBatch();
+    if (fRxBatch.add(queued, length)) flushRxBatch();
     return;
   }
   if (!m) {
@@ -285,6 +310,7 @@ void PianoWifiEthernet::receiveFrame(const uint8_t *frame, uint32_t length, bool
     return;
   }
   fInterface->inputPacket(m, length);
+  skywalkIn(1, length);
   ++fRxFrames;
   if (fRxLogged < 6) {
     ++fRxLogged;
@@ -308,6 +334,7 @@ void PianoWifiEthernet::flushRxBatch()
   // The family forwards changes in inputErrors when it next pushes packets to BSD.
   if (fNetworkStats) fNetworkStats->inputErrors += refused;
   const unsigned submitted = fRxBatch.queued ? fInterface->flushInputQueue() : 0;
+  skywalkIn(submitted, fRxBatch.submittedBytes(submitted));
   const unsigned dropped = fRxBatch.finish(submitted);
   if (fNetworkStats) {
     fNetworkStats->inputPackets += submitted;
@@ -419,6 +446,7 @@ int PianoWifiEthernet::sendOutput(mbuf_t packet, uint64_t ticket)
     fLastRefusal = rc;
     return rc;
   }
+  skywalkOut();
   ++fTxFrames;
   if (fTxFrames <= 1024 ? (fTxFrames & 255) == 0 : (fTxFrames & 65535) == 0) counters("frames out");
   return 0;

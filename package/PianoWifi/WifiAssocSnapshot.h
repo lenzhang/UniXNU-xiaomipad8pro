@@ -87,6 +87,12 @@ struct piano_wifi_scan_status {
 // A nonzero return is a ticket in the supplied epoch. Zero serves the
 // current cache (cooldown or unavailable radio). These never wait for WMI.
 uint64_t piano_wifi_assoc_request_scan(uint64_t epoch);
+// A live scan that names `count` networks (1 to 9; name k is lengths[k] bytes at names + k * 32) the published list does not
+// name (PianoWifiNamedScanV1): the radio's next scan is an active one whose probes carry them (WifiNameScan.h), even inside the
+// refresh cooldown. The ticket settles, as any, once that scan ended and its list was published (or it failed or timed out).
+// Zero: the radio is not usable (the caller answers from the list at once). The names are copied and never logged; the pool
+// is wiped once the radio took them.
+uint64_t piano_wifi_assoc_request_scan_names(uint64_t epoch, const uint8_t *names, const uint8_t *lengths, uint32_t count);
 void piano_wifi_assoc_scan_status(struct piano_wifi_scan_status *out);
 // Hold the join and power gates across the cache event. Pair a successful
 // begin with end before taking any front-end locks.

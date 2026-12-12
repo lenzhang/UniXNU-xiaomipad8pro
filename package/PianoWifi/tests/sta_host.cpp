@@ -8,6 +8,8 @@
 #include "WifiBa.h"
 #include "WifiProfile.h"
 #include "WifiSta.h"
+#include "WifiNameScan.h"
+#include "WifiScanRefresh.h"
 #include "WifiUserControl.h"
 #include <cstdio>
 #include <cstring>
@@ -1856,8 +1858,207 @@ static void testDescNamespaces()
   CHECK(stadetail::postFrame(m.sta, kStaFrameAuth, 30, kDot11Auth) && m.sta.descId == 2u && m.sta.descWrapped);
 }
 
+// The start-scan command's names, read back as the firmware reads them: word 18 of the fixed structure, then the first fixed
+// array, {length word, 32 bytes} each.
+static std::vector<std::string> commandNames(const uint8_t *m, uint32_t length, uint32_t *ieLength = nullptr)
+{
+  std::vector<std::string> out;
+  const uint8_t *tlvs = m + 4;
+  const uint32_t left = length - 4;
+  uint32_t size = 0;
+  const uint8_t *c = wmiFind(tlvs, left, kWmiTagStartScanCmd, &size);
+  if (!c) return {"<no command>"};
+  const uint32_t count = wmiGet(c, 18);
+  if (ieLength) *ieLength = wmiGet(c, 19);
+  const uint8_t *names = wmiFind(tlvs, left, kWmiTagArrayFixedStruct, &size);
+  if (!names || size != count * (4 + kSsidMax)) return {"<bad names array>"};
+  for (uint32_t k = 0; k < count; ++k) {
+    const uint8_t *at = names + k * (4 + kSsidMax);
+    out.emplace_back(reinterpret_cast<const char *>(at + 4), wmiGet(at, 0));
+  }
+  return out;
+}
+
+// PianoWifiNamedScanV1 (WifiNameScan.h): the pool of names, the two legs (5 GHz then 2.4 GHz, active, every name in each
+// probe), the command's bytes, and the names wiped once over.
+static void testNameScan()
+{
+  ChanList chans;
+  auto chan = [&chans](uint32_t freq, bool passive) {
+    ChanListEntry &e = chans.entry[chans.count++];
+    e.freq = freq;
+    e.info = passive ? kWmiChanInfoPassive : 0;
+  };
+  chan(2412, false);
+  chan(2437, false);
+  chan(2467, true);    // passive on 2.4 GHz: no probe goes there
+  chan(5180, false);
+  chan(5260, true);    // radar: passive, no probe
+  chan(5745, false);
+
+  // the pool: a name asked twice held once, a name of 0 or more than 32 bytes skipped, at most nine
+  ScanNames pool;
+  uint8_t bytes[12 * kSsidMax] = {}, lengths[12] = {};
+  auto put = [&](uint32_t k, const char *name, uint8_t length) {
+    std::memcpy(bytes + k * kSsidMax, name, std::strlen(name) < kSsidMax ? std::strlen(name) : kSsidMax);
+    lengths[k] = length;
+  };
+  put(0, "office-hidden", 13);
+  put(1, "lab", 3);
+  put(2, "office-hidden", 13);
+  put(3, "", 0);
+  put(4, "toolong", 33);
+  CHECK(pool.add(bytes, lengths, 5) == 2 && pool.holds(reinterpret_cast<const uint8_t *>("lab"), 3) &&
+        !pool.holds(reinterpret_cast<const uint8_t *>("la"), 2));
+  CHECK(pool.add(bytes, lengths, 2) == 2);   // a later ask's names pool in, the known ones once
+  ScanNames full;
+  for (uint32_t k = 0; k < 12; ++k) {
+    char name[4] = {'n', char('a' + k), 0, 0};
+    put(k, name, 2);
+  }
+  CHECK(full.add(bytes, lengths, 12) == kScanNamesMax && full.names[8].bytes[1] == 'i');
+  full.wipe();
+  CHECK(full.count == 0 && full.names[8].length == 0 && full.names[8].bytes[1] == 0);
+  CHECK(pool.add(nullptr, lengths, 3) == 2 && pool.add(bytes, nullptr, 3) == 2);
+
+  // the first leg: the 5 GHz channels the station may transmit on, active, the 5 GHz rates, every name; beside an association
+  // the home channel keeps its rest, and the scan's time is capped
+  WmiScanRequest req;
+  uint32_t kind = 1;
+  CHECK(nameScanPlanLeg(kind, pool.names, pool.count, req, &chans, true, 0xa021, 3, 15000, true));
+  CHECK(kind == 1 && !req.passive && req.channelCount == 2 && req.channels[0] == 5180 && req.channels[1] == 5745);
+  CHECK(req.scanId == 0xa021 && req.vdevId == 3 && req.requestorId == kWmiScanRequestorId && req.ssids == pool.names &&
+        req.ssidCount == 2 && req.extraIe == stadetail::kProbeIes5 && req.minRestMs == 200 && req.maxScanTimeMs == 15000);
+  CHECK(wmiScanNameCount(req) == 2);
+  uint8_t out[kStaOutBytes + 64 + kScanNamesMax * (4 + kSsidMax)];
+  WmiWriter w;
+  uint32_t n = wmiBuildStartScan(w, out, sizeof out, req);
+  uint32_t ies = 0;
+  CHECK(n && commandNames(out, n, &ies) == (std::vector<std::string>{"office-hidden", "lab"}) && ies == sizeof stadetail::kProbeIes5);
+  // idle (no association): the default rest
+  kind = 1;
+  WmiScanRequest idle;
+  CHECK(nameScanPlanLeg(kind, pool.names, pool.count, idle, &chans, true, 0xa021, 3, 15000, false) &&
+        idle.minRestMs == kWmiScanMinRestMs);
+
+  // the first leg went out: the pool's names are the scan's, the pool wiped
+  NameScan scan;
+  CHECK(!nameScanActive(scan));
+  nameScanBegin(scan, pool, kind, 100, true);
+  CHECK(nameScanActive(scan) && scan.inFlight && scan.legs == 1 && scan.count == 2 && scan.kind == 1 && scan.wasArmed &&
+        scan.began == 100 && scan.names[0].length == 13 && std::memcmp(scan.names[1].bytes, "lab", 3) == 0);
+  CHECK(pool.count == 0 && pool.names[0].length == 0 && pool.names[0].bytes[0] == 0);
+  // it ended: the second leg is the 2.4 GHz band's (the passive channel left out), with that band's rates
+  nameScanLegEnded(scan, true);
+  nameScanLegEnded(scan, true);   // (no leg on the air: nothing)
+  CHECK(scan.ran == 1 && scan.refused == 0 && scan.kind == 2 && !scan.inFlight);
+  kind = scan.kind;
+  CHECK(nameScanPlanLeg(kind, scan.names, scan.count, req, &chans, true, 0xa022, 3, 15000, false));
+  CHECK(kind == 2 && !req.passive && req.channelCount == 2 && req.channels[0] == 2412 && req.channels[1] == 2437 &&
+        req.extraIe == stadetail::kProbeIes24 && req.ssids == scan.names);
+  n = wmiBuildStartScan(w, out, sizeof out, req);
+  CHECK(n && commandNames(out, n, &ies) == (std::vector<std::string>{"office-hidden", "lab"}) && ies == sizeof stadetail::kProbeIes24);
+  nameScanSent(scan);
+  nameScanLegEnded(scan, false);   // stopped or refused at its start
+  CHECK(scan.legs == 2 && scan.ran == 1 && scan.refused == 1 && scan.kind == 3);
+  kind = scan.kind;
+  CHECK(!nameScanPlanLeg(kind, scan.names, scan.count, req, &chans, true, 0xa023, 3, 15000, false));
+  nameScanEnd(scan);
+  CHECK(!nameScanActive(scan) && scan.count == 0 && !scan.inFlight);
+  for (const WmiScanName &name : scan.names) CHECK(name.length == 0 && name.bytes[0] == 0 && name.bytes[12] == 0);
+  // a refused leg counts and the next band follows
+  NameScan refused;
+  refused.kind = 1;
+  nameScanNotSent(refused);
+  CHECK(refused.refused == 1 && refused.kind == 2);
+
+  // a band with no channel of its own is skipped; no channel at all (the regulatory snapshot on, no list yet), no leg;
+  // no names, no leg
+  ChanList only24;
+  only24.entry[only24.count++].freq = 2437;
+  ScanNames one;
+  put(0, "lab", 3);
+  one.add(bytes, lengths, 1);
+  kind = 1;
+  CHECK(nameScanPlanLeg(kind, one.names, one.count, req, &only24, true, 0xa021, 0, 0, false) && kind == 2 &&
+        req.channelCount == 1 && req.maxScanTimeMs == kWmiScanMaxTimeMs);
+  ChanList none;
+  kind = 1;
+  CHECK(!nameScanPlanLeg(kind, one.names, one.count, req, &none, true, 0xa021, 0, 15000, false) && kind == 3);
+  kind = 1;
+  CHECK(!nameScanPlanLeg(kind, one.names, 0, req, &chans, true, 0xa021, 0, 15000, false));
+  // without the snapshot the static table: its 5 GHz channels, then its 2.4 GHz ones
+  kind = 1;
+  CHECK(nameScanPlanLeg(kind, one.names, one.count, req, &none, false, 0xa021, 0, 15000, false) && kind == 1 &&
+        req.channelCount == kScanChannelCount5 && req.channels[0] == kScanChannels5[0]);
+
+  // nine names on every channel still fit the name scan's buffer, and the count never goes past nine
+  ScanNames nine;
+  for (uint32_t k = 0; k < kScanNamesMax; ++k) {
+    char name[33] = {};
+    std::memset(name, 'a' + k, 32);
+    put(k, name, 32);
+  }
+  CHECK(nine.add(bytes, lengths, kScanNamesMax) == kScanNamesMax);
+  ChanList many;
+  for (uint32_t f = 5180; f <= 5885 && many.count < kWmiChanListMax; f += 20) many.entry[many.count++].freq = f;
+  kind = 1;
+  CHECK(nameScanPlanLeg(kind, nine.names, nine.count, req, &many, true, 0xa021, 0, 15000, false));
+  n = wmiBuildStartScan(w, out, sizeof out, req);
+  const std::vector<std::string> names = commandNames(out, n);
+  CHECK(n && names.size() == kScanNamesMax && names[8] == std::string(32, 'i'));
+  req.ssidCount = 40;
+  CHECK(wmiScanNameCount(req) == kScanNamesMax);
+  // the single name of level 7's own directed scans is unchanged
+  WmiScanRequest single;
+  single.ssidLength = 3;
+  std::memcpy(single.ssid, "lab", 3);
+  n = wmiBuildStartScan(w, out, sizeof out, single);
+  CHECK(n && commandNames(out, n) == (std::vector<std::string>{"lab"}));
+}
+
+// The front end's ticket for a scan for names (WifiScanRefresh.h requestNamed): it goes on the air inside the refresh
+// cooldown, pools a later named ask into the same ticket, does not ride a running scan (that scan carries no names), settles
+// when its scan ended (or its deadline passed), and is cleared by an invalidation.
+static void testNamedRefresh()
+{
+  WifiScanRefresh r;
+  const uint64_t t1 = r.request(1000, true);
+  CHECK(t1 && r.due(1000, true, false) && r.started() && !r.activeNamed());
+  r.finished(3000, true);
+  CHECK(r.settled == t1 && r.published == t1);
+  CHECK(r.request(4000, true) == 0);   // the cooldown: an unnamed ask is answered from the list
+  bool fresh = false;
+  const uint64_t t2 = r.requestNamed(4000, true, &fresh);
+  CHECK(t2 > t1 && fresh && r.namedPending() && r.due(4000, true, false));   // inside the cooldown
+  CHECK(!r.due(4000, false, false));   // but never while the owner says the radio may not scan
+  CHECK(r.requestNamed(4100, true, &fresh) == t2 && !fresh);   // pooled
+  CHECK(r.request(4150, true) == 0);   // an unnamed ask inside the cooldown still answers at once
+  CHECK(r.started() && r.activeNamed() && !r.namedPending());
+  CHECK(r.request(4200, true) == t2);   // an unnamed ask rides the running scan for names
+  const uint64_t t3 = r.requestNamed(4300, true, &fresh);
+  CHECK(t3 > t2 && fresh && r.namedPending() && !r.due(4300, true, false));   // waits: one scan at a time
+  r.finished(6000, true);
+  CHECK(r.settled == t2 && r.published == t2 && !r.activeNamed() && r.due(6000, true, false));
+  // not taken within its wait: settled with nothing (the front end ends its scan with the list as it is)
+  CHECK(!r.due(4300 + WifiScanRefresh::kNameWaitMs, false, false) && r.settled == t3 && !r.namedPending());
+  CHECK(r.requestNamed(20000, false, &fresh) == 0 && !r.namedPending());   // the radio not usable: no ticket
+  const uint64_t t4 = r.requestNamed(20000, true, &fresh);
+  CHECK(t4 && fresh && r.namedPending());
+  const uint64_t epoch = r.epoch;
+  r.invalidate();
+  CHECK(r.epoch == epoch + 1 && !r.namedPending() && !r.activeNamed() && r.settled >= t4);
+  // a failed scan for names settles without a publication
+  const uint64_t t5 = r.requestNamed(30000, true, &fresh);
+  CHECK(r.due(30000, true, false) && r.started() && r.activeNamed());
+  r.finished(31000, false);
+  CHECK(r.settled == t5 && r.published != t5 && !r.activeNamed());
+}
+
 int main()
 {
+  testNameScan();
+  testNamedRefresh();
   testDescNamespaces();
   testUserStopCycles();
   testDeauthDuringRejoin();

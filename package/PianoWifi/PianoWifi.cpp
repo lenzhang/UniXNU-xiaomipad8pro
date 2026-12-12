@@ -116,6 +116,7 @@
 #include "WifiRegulatory.h"
 #include "WifiSmmuWindow.h"
 #include "WifiSta.h"
+#include "WifiNameScan.h"
 #include "WifiAssocSnapshot.h"
 #include "WifiScanRefresh.h"
 #include "WifiUserControl.h"
@@ -3399,6 +3400,13 @@ volatile uint32_t gStopRequested;   // set by the power hook, read by the ladder
 volatile uint32_t gSleeps, gWakes;   // system sleeps and wakes seen by the radio worker
 IOLock *gScanLock;
 WifiScanRefresh gScanRefresh;
+// PianoWifiNamedScanV1 (WifiNameScan.h): the names the front end's live scans asked for that its list does not name, waiting
+// for the radio's next scan (under gScanLock, wiped once taken); the radio thread's scan for them (gNameScan); its commands'
+// buffer (nine names make a start-scan command larger than gL8Out holds).
+ScanNames gScanNames;
+NameScan gNameScan;
+uint8_t gNameScanOut[kStaOutBytes + 64 + kScanNamesMax * (4 + kSsidMax)];
+uint32_t gNameScanProbes;   // the list's probe answers when the scan for names began (the log: how many its legs brought)
 IOLock *gProfileLock;
 WifiJoinRequest gJoinRequest;       // under gProfileLock
 uint32_t gStaProfileGeneration;     // the profile generation the join machine holds
@@ -3428,6 +3436,7 @@ void invalidateScanCache(IOService *owner, bool recover = false)
   owner->removeProperty("piano-wifi-scan-summary");
   if (!gScanLock) return;
   gScanRefresh.invalidate(recover);
+  gScanNames.wipe();   // the asks of the invalidated epoch are settled with it
   IOLockUnlock(gScanLock);
 }
 
@@ -6050,6 +6059,24 @@ extern "C" uint64_t piano_wifi_assoc_request_scan(uint64_t epoch)
   return ticket;
 }
 
+extern "C" uint64_t piano_wifi_assoc_request_scan_names(uint64_t epoch, const uint8_t *names, const uint8_t *lengths,
+                                                        uint32_t count)
+{
+  if (!names || !lengths || !count) return piano_wifi_assoc_request_scan(epoch);
+  if (!gScanLock || !epoch) return 0;
+  IOLockLock(gScanLock);
+  const bool usable = __atomic_load_n(&gRadioUsable, __ATOMIC_ACQUIRE) && scanPowerAvailable();
+  bool fresh = false;
+  const uint64_t ticket = epoch == gScanRefresh.epoch ? gScanRefresh.requestNamed(nowMs(), usable, &fresh) : 0;
+  if (ticket) {
+    if (fresh) gScanNames.wipe();   // a pool an expired ask left is not this one's
+    gScanNames.add(names, lengths, count < kScanNamesMax ? count : kScanNamesMax);
+  }
+  IOLockUnlock(gScanLock);
+  if (ticket) gMsixWake.kick();
+  return ticket;
+}
+
 extern "C" void piano_wifi_assoc_scan_status(struct piano_wifi_scan_status *out)
 {
   *out = {};
@@ -7823,6 +7850,69 @@ void cancelBgScan(uint64_t now)
   gBgScanFlight.stopSent = linkSendWmi(gLink, command, n) != 0;
 }
 
+// PianoWifiNamedScanV1: a scan for names between and after its legs (the slot is kBgScanSent and the last leg's flight is
+// done). The next leg goes out under the same gates as the first (bgScanTurn: the radio's power, the join, the user's control);
+// at the end the list with the probe answers is published, which settles the front end's ticket; a stop (cancelBgScan, which
+// already settled it), a gate that closed or no leg that ran ends it without a publication.
+__attribute__((noinline)) void nameScanTurn(IOService *owner, uint64_t now, ScanList &scan, bool safe, bool idle)
+{
+  nameScanLegEnded(gNameScan, gBgScanFlight.succeeded());
+  const bool stopped = gBgScanFlight.stopBy != 0;
+  if (!stopped && safe) {
+    static WmiScanRequest next;   // a few hundred bytes: not on the ladder's stack
+    uint32_t kind = gNameScan.kind;
+    if (nameScanPlanLeg(kind, gNameScan.names, gNameScan.count, next, &gLink.chanList, gArgs.regSnap,
+                        kBgScanId + gBgScanCount % (kAssocScanPassBase - kBgScanId), gLink.options.vdevId,
+                        gArgs.scanWaitMs + 3000, !idle)) {
+      gNameScan.kind = kind;
+      if (!gBgScanSendBy) gBgScanSendBy = now + WifiScanRefresh::kWaitMs;
+      WmiWriter w;
+      const uint32_t n = wmiBuildStartScan(w, gNameScanOut, sizeof gNameScanOut, next);
+      if (gProfileLock) IOLockLock(gProfileLock);
+      IOLockLock(gScanLock);
+      const uint64_t sendAt = nowMs();
+      const bool safeToSend = scanPowerAvailable() && gJoinRequest.permitsRefresh(gStaProfileGeneration, idle, sendAt) &&
+                              (idle || gUserControl.allowed(gUserControl.read()));
+      const int rc = !safeToSend || !n || sendAt >= gBgScanSendBy ? -1 : linkSendWmi(gLink, gNameScanOut, n);
+      IOLockUnlock(gScanLock);
+      if (gProfileLock) IOLockUnlock(gProfileLock);
+      if (!rc) return;   // the transport is busy: the next turn
+      gBgScanSendBy = 0;
+      if (rc == 1) {
+        gBgScanIdNow = next.scanId;
+        ++gBgScanCount;
+        gBgScanRequest = next;
+        gBgScanAt = sendAt;
+        gBgScanFlight.begin(sendAt + next.maxScanTimeMs + 500);
+        gBgScanCoverage.begin(next);
+        nameScanSent(gNameScan);
+        note("level 7: PianoWifiNamedScanV1 %s leg, active, %u channel(s): submitted", kind == 1 ? "5 GHz" : "2.4 GHz",
+             next.channelCount);
+        return;
+      }
+      if (safeToSend) {
+        nameScanNotSent(gNameScan);   // refused: the other band on the next turn, or the end
+        return;
+      }
+    }
+  }
+  // over
+  const uint32_t ran = gNameScan.ran, refused = gNameScan.refused, legs = gNameScan.legs, names = gNameScan.count;
+  const uint64_t began = gNameScan.began;
+  gBgScan = gNameScan.wasArmed ? kBgScanArmed : kBgScanOver;
+  nameScanEnd(gNameScan);
+  gBgScanSendBy = 0;
+  bool committed = false;
+  if (!stopped) {
+    committed = ran && publishScan(owner, scan, false, true, false, idle);   // settles the ticket when it commits
+    if (committed) gLink.scan = scan;
+    else settleFailedBgScan(nowMs());
+  }
+  note("level 7: PianoWifiNamedScanV1 done after %llu ms: %u name(s), %u leg(s), %u ended, %u refused%s; %u probe answer(s), "
+       "%u network(s) in the list, %s", (unsigned long long)(now - began), names, legs, ran, refused,
+       stopped ? ", stopped" : "", scan.probes - gNameScanProbes, scan.count, committed ? "published" : "cache unchanged");
+}
+
 __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64_t openedAt, bool safe, bool idle = false)
 {
   if (radioStopping()) return;
@@ -7841,6 +7931,10 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64
   if (gBgScan == kBgScanSent) {
     if (gBgScanFlight.needsCancel(now, safe)) cancelBgScan(now);
     if (!gBgScanFlight.done) return;
+    if (nameScanActive(gNameScan)) {
+      nameScanTurn(owner, now, scan, safe, idle);
+      return;
+    }
     gBgScan = kBgScanOver;
     // PianoWifiReg11dV1 mode 2 (REG11D-HOST.md): the round's end is the vote's cue — one change per scan round, whether
     // the round completed or not (the list stands as the round left it).
@@ -7891,15 +7985,59 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64
   const bool safeToSend = scanPowerAvailable() && gJoinRequest.permitsRefresh(gStaProfileGeneration, idle, sendAt) &&
                           (idle || gUserControl.allowed(gUserControl.read()));
   const bool send = gScanRefresh.due(sendAt, safeToSend, periodic);
+  // PianoWifiNamedScanV1: a pending scan for names is an active one whose probes carry them (WifiNameScan.h), its first leg
+  // planned from the pool in place (the pool is taken only once the leg went out); none of its legs plannable: the passive one.
+  if (!gScanRefresh.namedPending() && gScanNames.count) gScanNames.wipe();   // an expired ask's names do not stay
+  uint32_t nameKind = 1, nameBytes = 0;
+  if (send && gScanRefresh.namedPending() && gScanNames.count) {
+    static WmiScanRequest named;   // a few hundred bytes: not on the ladder's stack
+    if (nameScanPlanLeg(nameKind, gScanNames.names, gScanNames.count, named, &gLink.chanList, gArgs.regSnap, gBgScanIdNow,
+                        gLink.options.vdevId, gArgs.scanWaitMs + 3000, !idle)) {
+      WmiWriter nw;
+      nameBytes = wmiBuildStartScan(nw, gNameScanOut, sizeof gNameScanOut, named);
+      if (nameBytes) request = named;
+    }
+  }
   int rc = 0;
-  if (send) rc = n && sendAt < gBgScanSendBy ? linkSendWmi(gLink, gL8Out, n) : -1;
+  if (send) {
+    if (nameBytes) rc = sendAt < gBgScanSendBy ? linkSendWmi(gLink, gNameScanOut, nameBytes) : -1;
+    else rc = n && sendAt < gBgScanSendBy ? linkSendWmi(gLink, gL8Out, n) : -1;
+  }
   const bool notify = rc && gScanRefresh.started();
+  const bool namedPass = rc && nameBytes;
+  if (namedPass) {
+    nameScanBegin(gNameScan, gScanNames, nameKind, sendAt, gBgScan == kBgScanArmed);
+    request.ssids = gNameScan.names;   // the pool's copy now
+  } else if (rc) {
+    gScanNames.wipe();   // a scan for names whose legs had no channel: a passive refresh answers it
+  }
   IOLockUnlock(gScanLock);
   if (gProfileLock) IOLockUnlock(gProfileLock);
   if (!rc) return;   // try again on the next worker turn while credits are unavailable
   gBgScanSendBy = 0;
   gBgScanAt = sendAt;
   ++gBgScanCount;
+  if (namedPass) {
+    // the list the legs' answers go into: the published one (no round begins: a scan for names is no sweep of the channels,
+    // and it forgets nothing, scanExpire)
+    if (gBgScanResetList) renew(scan);
+    else scan = gLink.scan;
+    scan.keepSet = !idle;
+    for (unsigned k = 0; k < 6; ++k) scan.keepBssid[k] = idle ? 0 : gSta.bssid[k];
+    gNameScanProbes = scan.probes;
+    if (rc != 1) {
+      nameScanLegEnded(gNameScan, false);   // refused at once: the next turn tries the other band, or ends it
+      gBgScanFlight.begin(sendAt);
+      gBgScanFlight.done = true;
+    } else {
+      gBgScanFlight.begin(sendAt + request.maxScanTimeMs + 500);
+      gBgScanCoverage.begin(request);
+    }
+    gBgScan = kBgScanSent;
+    note("level 7: PianoWifiNamedScanV1 a scan for %u name(s) the list does not name: %s leg, active, %u channel(s): %s",
+         gNameScan.count, nameKind == 1 ? "5 GHz" : "2.4 GHz", request.channelCount, rc == 1 ? "submitted" : "NOT sent");
+    return;
+  }
   gBgScan = rc == 1 ? kBgScanSent : kBgScanOver;
   if (rc == 1) {
     gBgScanFlight.begin(sendAt + request.maxScanTimeMs + 500);
@@ -8608,6 +8746,7 @@ int level7(IOService *owner)
   // A fast pass skipped level 6's scan. Refresh at its first safe slot.
   gBgScan = gPass.fast || gArgs.bgScanS ? kBgScanArmed : kBgScanNone;
   gBgScanNext = gBgScanSendBy = 0;
+  nameScanEnd(gNameScan);   // a scan for names of an earlier pass ended with it (its ticket settled by that pass's cancel)
   gBgScanResetList = gPass.fast;
   gBgSuspectSet = false;
   gBgScanQuickUntil = gPass.woke && gArgs.apple80211 ? started + kBgScanQuickMs : 0;
@@ -9066,6 +9205,12 @@ int level7(IOService *owner)
   gSta.ssidLength = 0;
   __atomic_store_n(&gRadioUsable, 0u, __ATOMIC_SEQ_CST);
   cancelBgScan(nowMs());
+  nameScanEnd(gNameScan);   // the names do not stay past the level (the cancel settled its ticket; a pending ask expires)
+  if (gScanLock) {
+    IOLockLock(gScanLock);
+    gScanNames.wipe();
+    IOLockUnlock(gScanLock);
+  }
   linkTeardown();
   // A stop that a suspend or a shutdown asked for is the level's normal end, not its failure (boot 10i's "FAILED at stage
   // 718" was the restart that ended the run).

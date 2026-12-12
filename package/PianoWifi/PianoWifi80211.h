@@ -108,6 +108,10 @@ class PianoWifi80211 : public IO80211Controller {
   uint64_t fScanSerial = 0;  // every SCAN_REQ gets one (ADOPTION.md 6.1 item 3): the 15 ms CoreWLAN scan is found by it
   uint32_t fScanRecords = 0; // records served since the serial's scan; printed at its list end
   pianowifi::a80211::ScanCompletions fScanCompletions; // guarded by fLock
+  // A scan request's names and those of them the list does not name (scanReqInfo, scanAskProbes): kept here, not on the
+  // requesting thread's stack (two of them are about 600 bytes), under fLock, and wiped once the request is answered.
+  pianowifi::a80211::ScanAsk fScanAsk, fScanProbe;
+  uint64_t fSetsRefused = 0;   // sets refused to a caller that may not change the radio (mayRequest), under fLock
   uint64_t fScanEpoch = 0; // epoch of the current result cursor, guarded by fLock
   uint64_t fScanNotified = 0; // last publication announced to airportd, guarded by fSyncLock
   bool fScanDeferred = false; // update the snapshot at the next result traversal
@@ -203,6 +207,22 @@ class PianoWifi80211 : public IO80211Controller {
 #include "PianoWifi80211Uc.h"
 
 OSDefineMetaClassAndStructors(PianoWifi80211, IO80211Controller)
+
+// The caller of a request, in its own thread (the ioctl's, or the user client's selector): the kernel's own process, root, and
+// whether the task holds the Wi-Fi entitlement (WifiApple80211.h mayRequest; the upstream fork's babc411, BSD-2-Clause-Patent).
+static pianowifi::a80211::Caller wifiCaller()
+{
+  pianowifi::a80211::Caller c;
+  c.kernel = proc_selfpid() == 0;
+  if (c.kernel) return c;
+  task_t task = current_task();
+  c.administrator = IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+  if (c.administrator) return c;   // root: the entitlement need not be looked up
+  OSObject *entitlement = IOUserClient::copyClientEntitlement(task, pianowifi::a80211::kWlanEntitlement);
+  c.entitled = entitlement == kOSBooleanTrue;
+  OSSafeReleaseNULL(entitlement);
+  return c;
+}
 
 namespace {
 const pianowifi::a80211::Identity kIdentity = {"PianoWifi 1.0 (apple80211 M1)", "Qualcomm WCN7860", "PianoWifi"};
@@ -453,7 +473,7 @@ bool PianoWifi80211::start(IOService *provider)
   {
     // What airportd reads as the interface's capabilities (CoreWiFi -[CWFApple80211 capabilities:] is our GET 12), once per
     // start: the table of WifiApple80211.h kCapBits, its three SAE-lane bits only while the lane is on.
-    char caps[200] = {};
+    char caps[240] = {};   // the whole set is 219 characters
     fState->sae = piano_wifi_assoc_sae_enabled() != 0;
     capabilityLine(caps, sizeof caps, fState->sae);
     note80211("capabilities (get 12) %s [%s]", caps, fState->sae ? "SAE lane on" : "SAE lane off");
@@ -637,6 +657,19 @@ int PianoWifi80211::ucOut(void *ctx, const void *from, uint64_t to, uint32_t len
 errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const pianowifi::a80211::UserIo *ioOverride)
 {
   using namespace pianowifi::a80211;
+  // The privilege boundary (mayRequest): a set changes the radio and is the entitled callers', the kernel's and root's; a get
+  // is everyone's. Checked before anything of the request is read, on both paths (the ioctl and the user client).
+  if (set) {
+    if (const int refused = mayRequest(wifiCaller(), true)) {
+      IOLockLock(fLock);
+      const uint64_t n = ++fSetsRefused;
+      IOLockUnlock(fLock);
+      if (n <= 16 || (n & 1023) == 0)
+        note80211("%s: PianoWifiSetGateV1 set %d (%s) refused (%d, %llu so far): pid %d is neither root nor holds %s", fIfName,
+                  int(rq.type), requestName(rq.type), refused, n, proc_selfpid(), kWlanEntitlement);
+      return refused;
+    }
+  }
   syncAssociation(false);
   const int32_t type = rq.type, value = rq.value;
   const uint32_t length = rq.length;
@@ -661,7 +694,8 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
     return ENXIO;
   }
   const bool scanSet = set && (type == kScanReq || type == kScanReqMultiple);
-  uint32_t directed = 0, scanType = 0xffffffffu;
+  uint32_t directed = 0, probes = 0, scanType = 0xffffffffu;
+  ScanEndKind endKind = kScanEndHeld;
   uint64_t nowNs = 0;
   absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
   IOLockLock(fLock);
@@ -672,7 +706,9 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
   }
   if (scanSet) {
     refreshScanLocked();
-    if (type == kScanReq) scanReqInfo(rq, io, directed, scanType);
+    scanReqInfo(rq, io, fScanAsk, fScratch);   // before handle(), which takes the scratch buffer over
+    directed = fScanAsk.nameCount;
+    scanType = fScanAsk.scanType;
   } else if (!set && type == kScanResult && fScanDeferred && !fState->cursor) {
     refreshScanLocked();
   }
@@ -697,10 +733,21 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
   ++fRequests;
   bool scheduleScan = false;
   if (a.effects & kDoScanStarted) {
-    using pianowifi::WifiScanRefresh;
-    const uint64_t ticket = piano_wifi_assoc_request_scan(fScanEpoch);
-    const uint64_t wait = ticket ? WifiScanRefresh::kWaitMs : WifiScanRefresh::kCacheReplyMs;
-    scheduleScan = fScanCompletions.start(fScanEpoch, nowNs / 1000000 + wait, ticket);
+    // CARD_CAPABILITIES bit 46: the framework waits for this scan's SCAN_DONE before it reads the list (scanEndKind). A live
+    // scan asks the radio — one naming networks the list does not name asks it for probes that carry them (PianoWifiNamedScanV1,
+    // WifiNameScan.h) — and ends when that scan ended; the held results (type 3) neither ask the radio nor owe an end.
+    probes = scanAskProbes(*fState, fScanAsk, fScanProbe);
+    uint64_t ticket = 0;
+    if (scanType != kScanTypeCached)
+      ticket = probes ? piano_wifi_assoc_request_scan_names(fScanEpoch, &fScanProbe.names[0][0], fScanProbe.nameLength, probes)
+                      : piano_wifi_assoc_request_scan(fScanEpoch);
+    endKind = scanEndKind(scanType, ticket, probes != 0);
+    if (endKind != kScanEndHeld)
+      scheduleScan = fScanCompletions.start(fScanEpoch, nowNs / 1000000 + scanEndWaitMs(endKind), ticket);
+  }
+  if (scanSet) {   // the names do not stay
+    scanAskWipe(fScanAsk);
+    scanAskWipe(fScanProbe);
   }
   const uint32_t networks = fState->scan.count, cursor = fState->cursor;
   IOLockUnlock(fLock);
@@ -765,7 +812,7 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
   IOLockUnlock(fLock);
   if (first) {
     char extra[64] = "";
-    if (scanSet) snprintf(extra, sizeof extra, "; %u network(s)%s", unsigned(networks), directed ? ", a directed scan" : "");
+    if (scanSet) snprintf(extra, sizeof extra, "; %u network(s)%s", unsigned(networks), directed ? ", names asked" : "");
     else if (type == kScanResult && !set) snprintf(extra, sizeof extra, "; cursor %u of %u", unsigned(cursor), unsigned(networks));
     if (type == kCardCapabilities && !set)
       note80211("%s: PianoWifiMixedSecurityCaps advertises TKIP bit 1, WPA bit 13, WPA2 bit 14", fIfName);
@@ -811,10 +858,13 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
       char proc[32] = "?";
       proc_selfname(proc, sizeof proc);
       if (scanSet)
-        note80211("%s: scan %llu asked by %s[%d]: %s len %u -> %d, scan type %s (%u network(s) in the list%s)", fIfName, serial,
-                  proc, proc_selfpid(), requestName(type), unsigned(length), a.error,
-                  scanType == 0xffffffffu ? "?" : (scanType == kScanTypeCached ? "3 (the held results)" : "other"),
-                  unsigned(networks), directed ? ", a directed scan" : "");
+        note80211("%s: scan %llu asked by %s[%d]: %s len %u -> %d, scan type %s (%u network(s) in the list; %u name(s) asked, "
+                  "%u to probe for); its end: %s", fIfName, serial, proc, proc_selfpid(), requestName(type), unsigned(length),
+                  a.error, scanType == 0xffffffffu ? "?" : (scanType == kScanTypeCached ? "3 (the held results)" : "other"),
+                  unsigned(networks), unsigned(directed), unsigned(probes),
+                  a.error ? "none (refused)" : endKind == kScanEndHeld ? "none (the held results)"
+                  : endKind == kScanEndNow ? "at once (the radio did not take it)"
+                  : endKind == kScanEndNamed ? "the radio's scan for names" : "the radio's scan");
       else
         note80211("%s: scan %llu read to its end by %s[%d]: %u record(s) served, the list end answered %d", fIfName, serial, proc,
                   proc_selfpid(), unsigned(records), a.error);
