@@ -8,8 +8,10 @@
 // Darwin notes (where this port differs from the Linux library):
 //   - The CDSP is the only domain: the S3 kernel driver PianoFastrpc boots the unsigned PD itself and one
 //     process = one user client = the kernel PD (client_id 1). The "uri:"/"file:" prefix and the &_dom=
-//     suffixes pass through to the shell unchanged; a plain module name ("libcalculator.so") is the shape
-//     the calculator sample and the llama.cpp backend use.
+//     suffixes pass through to the shell unchanged. The shell's mod_table turns a bare module name X into
+//     lib<X>_skel.so + <X>_skel_invoke ("calculator" loads libcalculator_skel.so); a library file name is
+//     not a module name ("libcalculator.so" asks for liblibcalculator.so_skel.so and answers
+//     AEE_EUNABLETOLOAD). A file:///<path>?<symbol>&_modver=<v> URI names the file and the entry point.
 //   - createstaticpd/attachguestos/geteventfd names and the control/session interfaces answer
 //     AEE_EUNSUPPORTED: the PD lifecycle is kernel-side at S3.
 //   - remote_handle_invoke returns 0 on success; a transport failure answers a positive errno (EIO, EPIPE,

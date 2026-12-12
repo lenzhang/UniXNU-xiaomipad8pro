@@ -11,6 +11,7 @@
 #include "../include/rpcmem.h"
 #include "../include/cdsprpc_darwin.h"
 #include "../include/AEEStdErr.h"
+#include "../../piano-fastrpc-hello/hello_module.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,8 +29,21 @@ static unsigned checks, failures;
 // rules, the calculator handle's invoke executes add, the mapped args read/write the fake buffers. The
 // outputs travel exactly like the kernel's: the fake writes the output args' bytes and the retval; the
 // port's staging (what the kernel would receive) is recorded for the assertions.
+// The shell's mod_table_open (fastrpc_shell_unsigned_3 0x6bad8..0x6baf8): a file:/// URI's path is
+// dlopened as given, any other name X as "lib" X "_skel.so". The fake's libdir holds the calculator only.
+static void fakeModTable(const char *name, char *file, size_t bytes) {
+    if (!strncmp(name, "file:///", 8)) {
+        const char *q = strchr(name + 8, '?');
+        const size_t n = q ? (size_t)(q - (name + 8)) : strlen(name + 8);
+        snprintf(file, bytes, "%.*s", (int)n, name + 8);
+        return;
+    }
+    snprintf(file, bytes, "lib%s_skel.so", name);
+}
+
 static struct {
     struct PfDspInvokeIn lastIn;
+    unsigned missingOpens;
     unsigned invokeCalls, allocCalls, freeCalls, mapCalls, unmapCalls, infoCalls, closeCalls;
     int nextTransportError;
     int32_t nextDspStatus;
@@ -61,8 +75,14 @@ static int fakeInvoke(PfTransport *, const struct PfDspInvokeIn *in, struct PfDs
         CHECK_EQ(*(const uint32_t *)((uintptr_t)in->args[0].ptr + 4), 64);   // primIn[1]: dlerrorLen
         memcpy(name, (const void *)(uintptr_t)in->args[1].ptr, in->args[1].length < 128 ? in->args[1].length : 127);
         uint32_t primROut[2] = {0, 0};
-        if (!strcmp(name, "libcalculator.so")) primROut[0] = 21;
-        else primROut[1] = AEE_ENOSUCHMOD;             // the DSP's load error
+        char file[160];
+        fakeModTable(name, file, sizeof file);
+        if (!strcmp(file, "libcalculator_skel.so")) {
+            primROut[0] = 21;
+        } else {
+            primROut[1] = AEE_EUNABLETOLOAD;           // the DSP's load error: dlopen found no such file
+            ++gFake.missingOpens;
+        }
         memcpy((void *)(uintptr_t)in->args[2].ptr, primROut, sizeof primROut);
         return 0;
     }
@@ -163,7 +183,7 @@ static void absent_driver(void)
 {
     // Nothing set and nothing openable yet: pthread_once runs pf_darwin_open once (no PianoFastrpc on the
     // host) and caches NULL; the calls answer the connection-refused code.
-    char name[64] = "libcalculator.so";
+    char name[64] = "calculator";
     remote_handle h = INVALID_HANDLE;
     CHECK_S(remote_handle_open(name, &h), AEE_ECONNREFUSED);
     int a = 2, b = 3, c = 0;
@@ -179,7 +199,7 @@ static void absent_driver(void)
 static void open_close(void)
 {
     remote_handle h = INVALID_HANDLE;
-    CHECK_S(remote_handle_open("libcalculator.so", &h), 0);
+    CHECK_S(remote_handle_open("calculator", &h), 0);
     CHECK_EQ(h, 21);
     CHECK_EQ(gFake.invokeCalls, 1);
     // the open's wire, byte-exact: primIn {namelen incl NUL, 64}, the name's bytes, the outputs marked
@@ -187,19 +207,19 @@ static void open_close(void)
     CHECK_EQ(gFake.lastIn.sc, REMOTE_SCALARS_MAKEX(0, 0, 2, 2, 0, 0));
     CHECK_EQ(gFake.lastIn.n, 4);
     CHECK_S(gFake.lastIn.args[0].length, 8);
-    CHECK_S(gFake.lastIn.args[1].length, strlen("libcalculator.so") + 1);
+    CHECK_S(gFake.lastIn.args[1].length, strlen("calculator") + 1);
     CHECK_EQ(gFake.lastIn.args[2].length, 8);
     CHECK_EQ(gFake.lastIn.args[3].length, 64);
     // the load error travels as the DSP's code, the handle stays untouched
     h = INVALID_HANDLE;
-    CHECK_S(remote_handle_open("libmissing.so", &h), AEE_ENOSUCHMOD);
+    CHECK_S(remote_handle_open("libmissing.so", &h), AEE_EUNABLETOLOAD);
     CHECK_EQ(h, INVALID_HANDLE);
     // the client-side guards
     CHECK_S(remote_handle_open(nullptr, &h), AEE_EBADPARM);
-    CHECK_S(remote_handle_open("libcalculator.so", nullptr), AEE_EBADPARM);
+    CHECK_S(remote_handle_open("calculator", nullptr), AEE_EBADPARM);
     CHECK_S(remote_handle_open("'geteventfd", &h), AEE_EUNSUPPORTED);
     CHECK_S(remote_handle_open("'createstaticpd:audiopd", &h), AEE_EUNSUPPORTED);
-    CHECK_S(remote_handle64_open("libcalculator.so", nullptr), AEE_EBADPARM);
+    CHECK_S(remote_handle64_open("calculator", nullptr), AEE_EBADPARM);
     // the close's wire
     CHECK_S(remote_handle_close(21), 0);
     CHECK_EQ(gFake.lastIn.handle, 0);
@@ -209,10 +229,72 @@ static void open_close(void)
     CHECK_S(remote_handle_close(INVALID_HANDLE), AEE_EINVHANDLE);
 }
 
+// The hello's module argument (hello_module.h): pad1 m180 ran the CLI's old default "libcalculator.so",
+// which the shell turned into liblibcalculator.so_skel.so (reverse method 36, in 110, result 1).
+static void hello_module(void)
+{
+    char m[32];
+    CHECK_S(pf_hello_module(nullptr, m, sizeof m), 0);
+    CHECK(!strcmp(m, "calculator"));
+    CHECK_S(pf_hello_module("", m, sizeof m), 0);
+    CHECK(!strcmp(m, "calculator"));
+    CHECK_S(pf_hello_module("libcalculator.so", m, sizeof m), 0);
+    CHECK(!strcmp(m, "calculator"));
+    CHECK_S(pf_hello_module("libcalculator_skel.so", m, sizeof m), 0);
+    CHECK(!strcmp(m, "calculator"));
+    CHECK_S(pf_hello_module("calculator", m, sizeof m), 0);
+    CHECK(!strcmp(m, "calculator"));
+    CHECK_S(pf_hello_module("lib.so", m, sizeof m), -1);          // nothing left of the name
+    CHECK_S(pf_hello_module("lib_skel.so", m, sizeof m), -1);
+    CHECK_S(pf_hello_module("libX.so", m, 1), -1);                // does not fit
+    CHECK_S(pf_hello_module("libX.so", nullptr, 8), -1);
+    CHECK_S(pf_hello_module("abcdefgh", m, 8), -1);               // 8 bytes + NUL > 8
+    CHECK_S(pf_hello_module("abcdefg", m, 8), 0);
+    char uri[96];
+    CHECK_S(pf_hello_module("file:///libcalculator_skel.so?calculator_skel_invoke&_modver=1.0", uri, sizeof uri), 0);
+    CHECK(!strcmp(uri, "file:///libcalculator_skel.so?calculator_skel_invoke&_modver=1.0"));
+    CHECK_S(pf_hello_module("./libcalculator.so", m, sizeof m), 0);   // a path is left alone
+    CHECK(!strcmp(m, "./libcalculator.so"));
+    char file[64];
+    fakeModTable("libcalculator.so", file, sizeof file);
+    CHECK(!strcmp(file, "liblibcalculator.so_skel.so"));
+    fakeModTable("calculator", file, sizeof file);
+    CHECK(!strcmp(file, "libcalculator_skel.so"));
+    fakeModTable("file:///libcalculator_skel.so?calculator_skel_invoke&_modver=1.0", file, sizeof file);
+    CHECK(!strcmp(file, "libcalculator_skel.so"));
+}
+
+// Repeated missing-module opens: each answers the DSP's load error and leaves the handle alone, and the
+// next good open still loads and adds (the port keeps no state from a failed open).
+static void missing_module_loops(void)
+{
+    const unsigned before = gFake.missingOpens;
+    for (unsigned loop = 0; loop < 100; ++loop) {
+        remote_handle h = INVALID_HANDLE;
+        CHECK_S(remote_handle_open("libcalculator.so", &h), AEE_EUNABLETOLOAD);
+        CHECK_EQ(h, INVALID_HANDLE);
+    }
+    CHECK_EQ(gFake.missingOpens - before, 100u);
+    for (unsigned loop = 0; loop < 100; ++loop) {
+        char m[32];
+        CHECK_S(pf_hello_module("libcalculator.so", m, sizeof m), 0);
+        remote_handle h = INVALID_HANDLE;
+        CHECK_S(remote_handle_open(m, &h), 0);
+        int a = 2, b = 3, c = 0;
+        remote_arg pra[3];
+        pra[0].buf.pv = &a; pra[0].buf.nLen = sizeof a;
+        pra[1].buf.pv = &b; pra[1].buf.nLen = sizeof b;
+        pra[2].buf.pv = &c; pra[2].buf.nLen = sizeof c;
+        CHECK_S(remote_handle_invoke(h, REMOTE_SCALARS_MAKE(0, 2, 1), pra), 0);
+        CHECK_EQ(c, 5);
+        CHECK_S(remote_handle_close(h), 0);
+    }
+}
+
 static void invoke_round_trip(int closeError = 0)
 {
     remote_handle h = INVALID_HANDLE;
-    CHECK_S(remote_handle_open("libcalculator.so", &h), 0);
+    CHECK_S(remote_handle_open("calculator", &h), 0);
     // the sample's own case: calculator_add(2, 3) -> 5, all inline
     int a = 2, b = 3, c = 0;
     remote_arg pra[3];
@@ -251,7 +333,7 @@ static void mapped_args(void)
     CHECK_EQ(rpcmem_to_fd(m), 1);              // the first fake handle
     m[0] = 0xde; m[1] = 0xad; m[4] = 0x40;
     remote_handle h = INVALID_HANDLE;
-    CHECK_S(remote_handle_open("libcalculator.so", &h), 0);
+    CHECK_S(remote_handle_open("calculator", &h), 0);
     // the echo method: one mapped in arg, the DSP answers from the buffer's bytes
     remote_arg pra[1];
     pra[0].buf.pv = m; pra[0].buf.nLen = 512;
@@ -291,10 +373,10 @@ static void reconnect_after_invoke_errors(const PfTransport &server)
     pf_transport_override = &first;
     remote_handle h = INVALID_HANDLE;
     gFake.nextDspStatus = 5;
-    CHECK_S(remote_handle_open("libcalculator.so", &h), 5);
+    CHECK_S(remote_handle_open("calculator", &h), 5);
     CHECK_EQ(h, INVALID_HANDLE);
     gFake.nextTransportError = ETIMEDOUT;
-    CHECK_S(remote_handle_open("libcalculator.so", &h), ETIMEDOUT);
+    CHECK_S(remote_handle_open("calculator", &h), ETIMEDOUT);
     CHECK_EQ(h, INVALID_HANDLE);
     invoke_round_trip(ETIMEDOUT);
     first.close(&first);
@@ -342,6 +424,8 @@ int main()
     PfTransport fake = makeFake();
     pf_transport_override = &fake;
     open_close();
+    hello_module();
+    missing_module_loops();
     invoke_round_trip();
     mapped_args();
     rpcmem_errors();
@@ -350,7 +434,7 @@ int main()
     pf_transport_override = nullptr;
     // the seam cleared: the cached no-driver transport answers again
     remote_handle h = INVALID_HANDLE;
-    CHECK_S(remote_handle_open("libcalculator.so", &h), AEE_ECONNREFUSED);
+    CHECK_S(remote_handle_open("calculator", &h), AEE_ECONNREFUSED);
     printf("fastrpc port host tests: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }

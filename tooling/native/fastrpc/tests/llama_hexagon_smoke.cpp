@@ -34,7 +34,7 @@ int main(int argc, char **argv) {
     printf("htpdrv_init: %d (0 = the port's dlsym surface is complete)\n", rc);
     if (rc != 0) return 1;
     remote_handle64 handle = 0x1234;
-    const int orc = ropen("libcalculator.so", &handle);
+    const int orc = ropen("calculator", &handle);
     printf("remote_handle64_open: %d (0x%x = AEE_ECONNREFUSED, the driver is absent)\n", orc, (unsigned)orc);
     if (orc != AEE_ECONNREFUSED) return 1;
     dspqueue_t q = nullptr;

@@ -21,8 +21,11 @@ unsigned PD from the device's dsp_a partition and serves the shell's file reques
 - `tests/fastrpc_port_host.cpp` — the fake user client (the transport ops backed by malloc) + a fake shell
   answering the wire: the remotectl shapes byte-exact, the calculator round trip, mapped args, the error
   paths.
-- `../piano-fastrpc-hello/` — the "hello" CLI: opens `libcalculator.so`, calls `calculator_add(2, 3)`,
-  expects 5 (S4-USERLAND.md §2's gate).
+- `../piano-fastrpc-hello/` — the "hello" CLI: opens the module `calculator` (the shell's mod_table loads
+  `libcalculator_skel.so` and its `calculator_skel_invoke`), calls `calculator_add(2, 3)`, expects 5
+  (S4-USERLAND.md §2's gate). `hello_module.h` maps a `libX.so` / `libX_skel.so` argument to the module `X`:
+  the shell builds `lib<name>_skel.so` from whatever it is given, so `libcalculator.so` would ask for
+  `liblibcalculator.so_skel.so` and fail with `AEE_EUNABLETOLOAD` (0x80000406).
 
 ## Build
 
@@ -32,7 +35,7 @@ the fake and the CLI answers "driver is absent" (exit 2).
 
 ## On the tablet (the RAM image)
 
-1. Put the DSP-side `libcalculator.so` into the kernel's libdir (`piano-fastrpc-libdir=`, default
+1. Put the DSP-side `libcalculator_skel.so` into the kernel's libdir (`piano-fastrpc-libdir=`, default
    `/usr/lib/npu-dsp`), or into `/private/var/piano/npu-dsp`, the directory the driver tries when
    the libdir answers `ENOENT` (`tooling/userland/stage.py` fills it with the shell and the libc++
    pair; `docs/userland.md` section 3). It is fetched at run time from qualcomm/fastrpc's
@@ -40,7 +43,7 @@ the fake and the CLI answers "driver is absent" (exit 2).
 2. Ship `libcdsprpc.dylib` + `piano-fastrpc-hello` in the image's tooling layer; run with the dylib's
    directory on `DYLD_LIBRARY_PATH` (or install both into a rpath'd location).
 3. Boot with `piano-cdsp=1 piano-fastrpc=1` (S2+S3's boot; the PD must be at stage 8/serving first).
-4. `piano-fastrpc-hello` — expect `opened libcalculator.so as handle N` (N > 20: a dynamic handle),
+4. `piano-fastrpc-hello` — expect `opened calculator as handle N` (N > 20: a dynamic handle),
    `calculator_add(2, 3) = 5`, and `the round trip is green`; read
    `machdep.piano_fastrpc_state`'s serve counters and the kernel's invoke trace lines against it.
 

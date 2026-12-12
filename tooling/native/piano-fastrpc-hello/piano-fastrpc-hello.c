@@ -4,13 +4,16 @@
 // on (S4-USERLAND.md section 2): open a DSP module by name (the shell's dynamic loader pulls it through
 // the kernel's file service), invoke its add method with two inline ints and one inline output, close.
 // calculator_add(2, 3) = 5 is the call the kernel trace and the counters are read against.
-// Usage: piano-fastrpc-hello [library-name]     (default libcalculator.so)
+// Usage: piano-fastrpc-hello [module]     (default calculator: the shell loads libcalculator_skel.so; a
+// "libX.so" or "libX_skel.so" argument is taken as module X, see hello_module.h)
+#include "hello_module.h"
 #include <remote.h>
 #include <AEEStdErr.h>
 #include <IOKit/IOKitLib.h>
 #include <cdsprpc_darwin.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static int aeeCode(int rc, char *out, size_t bytes) {
     return snprintf(out, bytes, "%d (0x%x)", rc, (unsigned)rc) > 0;
@@ -27,6 +30,9 @@ static int calculator(const char *lib) {
         char code[32];
         aeeCode(rc, code, sizeof code);
         fprintf(stderr, "piano-fastrpc-hello: remote_handle_open(%s) failed: %s\n", lib, code);
+        if (rc == AEE_EUNABLETOLOAD && strncmp(lib, "file://", 7))
+            fprintf(stderr, "piano-fastrpc-hello: the shell found no lib%s_skel.so on ADSP_LIBRARY_PATH (the kernel's "
+                    "libdir, then /private/var/piano/npu-dsp)\n", lib);
         return 1;
     }
     printf("opened %s as handle %u\n", lib, h);
@@ -61,7 +67,11 @@ static int calculator(const char *lib) {
 }
 
 int main(int argc, char **argv) {
-    const char *lib = argc > 1 ? argv[1] : "libcalculator.so";
+    char lib[128];
+    if (pf_hello_module(argc > 1 ? argv[1] : NULL, lib, sizeof lib)) {
+        fprintf(stderr, "piano-fastrpc-hello: not a module name: %s\n", argv[1]);
+        return 64;
+    }
     PfTransport *transport = pf_darwin_open();
     if (!transport) {
         fprintf(stderr, "piano-fastrpc-hello: the PianoFastrpc driver is absent (no CDSP user client)\n");
