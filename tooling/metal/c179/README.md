@@ -65,12 +65,25 @@ The signed hybrid output is `$build_dir/NativeAdrenoMetal.bundle`. With
 `PIANO_METAL_DIRECT=1` it opens one PianoA830 `0x4147` connection for
 native render, compute, blit, and scanout. Both serial and concurrent compute
 passes record into the command buffer. Its worker submits and retires
-bounded compute chunks in order, splitting at pass and explicit barrier
-boundaries and preserving the order of small ordinary BO blits. The default
+bounded compute chunks in order. Pass merging keeps explicit barriers inside
+the IB and preserves the order of small ordinary BO blits. Set
+`PIANO_DIRECT_MERGE_PASSES=0` to split at barriers instead. The default
 limit is 16 dispatches per chunk (`PIANO_DIRECT_MAX_DISPATCHES=1..256`).
-The default client wait per fence is 30,000 ms (`PIANO_DIRECT_FENCE_TIMEOUT_MS`).
-Render staging, shared-event signals, and
-blits that require a separate manifest preserve their own fence boundaries.
+The default depth is two (`PIANO_DIRECT_COMPUTE_DEPTH=1..4`). The default
+client wait per fence is 30,000 ms (`PIANO_DIRECT_FENCE_TIMEOUT_MS`).
+
+With merging and a depth above one, `PIANO_DIRECT_COALESCE_COMMANDS=1`
+can join adjacent committed single-IB compute commands behind full GPU
+dependencies. A split compute command can also share its final fence wait
+with queued single-IB followers. Its chunks stay separate and are issued
+only once. The worker never waits for new followers. A queue hole, event,
+presentation, explicit residency or other task ends the group. Render
+staging and blits that require a separate manifest retain their boundaries.
+`PIANO_DIRECT_PIPELINE_DISPATCHES=1` allows eligible independent launches
+to omit state waits. Also set `PIANO_DIRECT_PIPELINE_PASSES=1` to apply
+the GPU and host range checks across compute encoders. Explicit barriers
+and overlapping writes retain their dependencies.
+
 The frontend publishes drawables after GPU retirement.
 The display owns DPU flip and lease decisions and can offer an IOSurface to
 the same connection for an opaque BGRA GPU copy or RGBA16F conversion.
@@ -127,8 +140,19 @@ of pipeline variants, command buffers, native dispatches, blits, buffer binding
 requests and binding creations at exit. `binding_creations` counts borrowed
 roots. The separate backing line counts successful Metal allocations and
 imports, heap roots (included in creations), and child views. Making a view
-does not import or map memory. For
-arm64 test bundles set `PIANO_BUNDLE_ARCH=arm64`, build the bridge with
+does not import or map memory.
+
+For attribution, enable `PIANO_DIRECT_TRACE_COMPUTE=1`. The encoder, command
+and sync lines report encoding and host calls. Compare the hexadecimal
+`requested` and `isam` masks on each dispatch. `range_loss` and `alias_loss`
+identify slots removed by the range and overlap checks, respectively.
+`dwords` includes inline framing and the preamble call when present.
+IB and retirement lines count logical import bytes, mapping requests and
+actual sync calls. Direct coherent mappings share one barrier per submission
+or verified retirement prefix. Staged copies and cache flushes remain
+per mapping. Disable tracing for timing runs.
+
+For arm64 test bundles set `PIANO_BUNDLE_ARCH=arm64`, build the bridge with
 `--arch arm64`, and build the ICD with `TURNIP_ICD_ARCH=arm64` and `--icd-only`.
 For instrumented bundles use `PIANO_BUNDLE_SANITIZE=address,undefined` for
 both the relink and the host harness and pass the matching Direct library.
