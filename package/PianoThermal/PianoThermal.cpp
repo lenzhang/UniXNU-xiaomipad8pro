@@ -2257,8 +2257,10 @@ void PianoThermal::cpuStart()
       continue;
     }
     cpuDescribeDomain(d, dom);
+    if (d < kDomains) cpuMapFastChannel(d);
     int idx = -1;
     r = scmi::levelGet(channel_, dom, d, idx);
+    if ((r || idx < 0) && d < kDomains && scmi::fastLevelGet(fcGet_[d], dom, idx)) r = 0;
     if (r || idx < 0) {
       note("cpufreq: domain %u: current level unknown (%d, %s)", d, r, scmi::statusName(r));
       continue;
@@ -2287,7 +2289,6 @@ void PianoThermal::cpuStart()
     gPd[d].sinceNs = levelSinceNs_[d];
     gPd[d].step = -1;
     domainOk_[d] = true;
-    cpuMapFastChannel(d);
     if (mode >= CpuMode::fixed) {
       if (!dom.canSet) note("cpufreq: domain %u: the firmware does not allow LEVEL_SET; reporting only", d);
       else if (mode == CpuMode::fixed)

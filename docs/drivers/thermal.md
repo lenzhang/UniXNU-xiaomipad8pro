@@ -889,6 +889,22 @@ Failure meanings:
 7. Not done: per-crossing windows (Linux's set_trips moves the window to the next trip; here the window is fixed and only the masks
    change), the critical interrupt, and an interrupt-driven near-trip tier (the 10 ms polls above 95 C stay).
 
+### Scheduler-driven CPU frequency (k27 0155)
+
+With `piano-cpufreq=3` and both CPU LEVEL_SET FastChannels mapped, the governor uses context switches and
+quantum expirations to request clock changes between polls. Each thread carries a 32 ms half-life load estimate.
+Each CPU also tracks continuous busy time across handoffs. Only running CPUs contribute to the cluster request.
+The poll thread sets the power and thermal limits, reconciles the last requested level and handles firmware
+readback. Residency counters sample the last transition seen at each poll. PerfMax and sweep pins keep control
+of their requests. A quantum can raise the clock only if it can acquire the writer lock immediately.
+
+Read `machdep.piano_cpufreq_sched` for readiness, mode, context switch and quantum update counts and the number
+of scheduler-driven FastChannel changes. As root, write `machdep.piano_cpufreq_schedutil=0` to use the polled
+governor or `1` to resume event-driven requests. Tracking continues while requests are disabled.
+`piano-cpufreq-schedutil=0` starts in polled mode. The separate `piano-cpufreq-inherit=0` boot option leaves
+utility and background thread-group recommendations at XNU defaults. The load intervals below describe the
+polled path. The Android comparison mode retains its own governor.
+
 ### 14. The stock-level CPU policy: `machdep.piano_cpufreq_perf` (2026-11-22)
 
 The owner's priority of 2026-11-21 (performance first: CPU clocks and DVFS behaviour at the stock Android levels, under the same
