@@ -37,6 +37,22 @@ reflection in memory. The emitted SPIR-V retains its original specialization
 constants. Offline MSL compilation calls `xcrun metal` and `xcrun metallib`.
 Precompiled libraries run with the staged artifacts alone.
 
+## Reading A830 register and instruction counts
+
+Direct programs the merged register file. In the pinned ir3 compiler,
+`collect_reg_info` counts eight half components or four full components
+per full register. The separate half footprint stays zero even for
+instructions that use `hr`. Keep these footprints intact for PM4.
+The allocator also has room to spread live ranges within one occupancy
+tier. A footprint of 48 does not imply 192 simultaneously live floats.
+
+Run a standalone compile with `IR3_SHADER_DEBUG=disasm` to see the actual
+operands, preamble and maximum waves. Look at the source operands of
+`add.f` and `mul.f` as well as explicit `mad.f16` instructions. Comparison
+results and conversions can use half registers even in an FP32 kernel.
+The compiler reports preamble instructions separately from the main
+program. Wait flags and estimated stalls are static scheduling data.
+
 ## Metal SIMD group matrix products
 
 For a row or column read that replaces up to three low lane bits with
