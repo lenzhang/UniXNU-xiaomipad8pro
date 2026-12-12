@@ -98,3 +98,19 @@ fragment float4 xr_fs(float4 position [[position]], texture2d<float> image [[tex
     float2 uv = ((position.xy - 0.5f) * 0.25f + 0.5f) / 32.0f;
     return image.sample(filtering, uv);
 }
+
+vertex Varying xr_displace_vs(Vertex in [[stage_in]], texture2d<float> src [[texture(3)]],
+                              sampler filtering [[sampler(1)]]) {
+    float4 color = src.sample(filtering, in.uv, level(0.0f));
+    return {in.position + float4(0, 0, color.r * 0.01f, 0), color.ga};
+}
+
+fragment float4 xr_pair_fs(Varying in [[stage_in]], texture2d<float> a [[texture(3)]],
+                           texture2d<float> b [[texture(15)]], sampler filtering [[sampler(1)]]) {
+    return a.sample(filtering, in.uv) + b.sample(filtering, in.uv) * 0.25f;
+}
+
+kernel void xr_compute(texture2d<float> src [[texture(0)]], device float4* out [[buffer(0)]]) {
+    constexpr sampler linear(filter::linear, address::clamp_to_edge);
+    out[0] = src.sample(linear, float2(0.5f), level(0.0f));
+}

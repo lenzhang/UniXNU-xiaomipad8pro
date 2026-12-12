@@ -388,6 +388,26 @@ void xr_draws(std::span<const uint8_t> library)
         require(stats.translations == (reopen ? 0 : 1) && stats.compilations == (reopen ? 0 : 3) &&
                 stats.hits == (reopen ? 4 : 1), "separate XR10 memory and disk cache entries");
         f.submit(commands);
+        // The same texture index in VS and FS must have independent class bits.
+        const auto pair = pipeline(library, "xr_displace_vs", "xr_pair_fs", rop::PixelFormat::BGRA8Unorm);
+        RenderEncoder mixed(pass);
+        f.bind(mixed, f.engine.create_render_pipeline(pair));
+        mixed.vertex().samplers[1] = mixed.fragment().samplers[1] = tex::SamplerSpec{};
+        mixed.fragment().textures[15] = wide;
+        auto draw = [&](const SampledTexture& vs_input, const SampledTexture& fs_input) {
+            mixed.vertex().textures[3] = vs_input;
+            mixed.fragment().textures[3] = fs_input;
+            mixed.draw({.vertex_count = 3, .instance_count = 1});
+        };
+        draw(narrow, ordinary);
+        draw(ordinary, narrow);
+        draw(wide, narrow);
+        mixed.fragment().textures[15] = narrow;
+        draw(wide, narrow);
+        f.submit(f.engine.encode(mixed));
+        const auto total = f.engine.cache_stats();
+        require(total.compilations == (reopen ? 0 : 8) && total.hits == (reopen ? 9 : 1) &&
+                total.translations == (reopen ? 0 : 2), "XR10 cache keys isolate stages and slot 15");
         require(!f.transport->stats().blits && !f.transport->stats().imported_writes,
                 "sampling XR10 requires no blit or source write");
     }

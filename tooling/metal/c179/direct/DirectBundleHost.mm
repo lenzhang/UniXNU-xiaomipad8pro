@@ -456,6 +456,9 @@ void xrCase(id<MTLDevice> device, id<MTLLibrary> shaders)
     PixelSurface output(64, 32, false);
     auto target = makeTarget(device, output);
     auto queue = [device newCommandQueue];
+    auto kernel = [device newComputePipelineStateWithFunction:[shaders newFunctionWithName:@"xr_compute"] error:nil];
+    auto outputBuffer = [device newBufferWithLength:16 options:shared];
+    require(kernel && outputBuffer, "create XR10 compute pipeline and result buffer");
     for (const auto format : {MTLPixelFormatBGR10_XR, MTLPixelFormatBGRA10_XR}) {
         const bool packed = format == MTLPixelFormatBGR10_XR;
         const unsigned bytes = packed ? 4 : 8;
@@ -488,11 +491,17 @@ void xrCase(id<MTLDevice> device, id<MTLLibrary> shaders)
             }
             auto command = [queue commandBuffer];
             encodeRender(device, command, shaders, target, false, false, true, input);
+            auto encoder = [command computeCommandEncoder];
+            [encoder setComputePipelineState:kernel];
+            [encoder setTexture:input atIndex:0];
+            [encoder setBuffer:outputBuffer offset:0 atIndex:0];
+            [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [encoder endEncoding];
             finish(command);
         }
     }
     const auto stats = readStats();
-    require(stats.draws == 6 && !stats.blits, "six XR10 composites without conversion blits");
+    require(stats.draws == 6 && stats.dispatches == 6 && !stats.blits, "XR10 draws and dispatches without blits");
     puts("XR10 SDR capability off, two owned textures and four IOSurface aliases sampled");
 }
 
