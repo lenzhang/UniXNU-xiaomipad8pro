@@ -929,6 +929,62 @@ static void testArguments()
   CHECK(kRptTuneCount == 5 && kRptTune[0].reg == 0x51 && kRptTune[0].value == 0x0e && kRptTune[3].reg == 0x54 && kRptTune[3].value == 3);
 }
 
+// The shared identity domain at boot (UsbCold.h prepareIdentityAtBoot; adapted from onepluspad-2pro-macos 3b83e13,
+// BSD-2-Clause-Patent): the SMMU setup's preconditions (PianoDwc3.cpp identitySetup: the glue clocked, the core in the device role,
+// RUN_STOP off and DEVCTRLHLT) hold after c1 + c2 alone, before any rail, repeater or PHY write; c3..c5 later change neither the
+// role nor RUN_STOP and take no second block reset, so the domain written in between stands; the takeover then reaches RUN_STOP.
+static void testSharedIdentityBoot()
+{
+  Model warm;   // ABL fastboot: clocked, the old order (no prepare), and never for the bypass or piano-usb-cold=0
+  CHECK(glueClocked(warm) && !prepareIdentityAtBoot(true, 2, Mode::automatic) && !prepareIdentityAtBoot(true, 2, Mode::always));
+  CHECK(!prepareIdentityAtBoot(false, 1, Mode::automatic) && !prepareIdentityAtBoot(false, 0, Mode::always) &&
+        !prepareIdentityAtBoot(false, 2, Mode::inherited));
+  CHECK(prepareIdentityAtBoot(false, 2, Mode::always) && prepareIdentityAtBoot(false, 2, Mode::automatic));
+
+  const uint32_t masks[] = {kSimClocks, kSimClocks | kSimRepeater | kSimPhy, kSimClocks | kSimHost, kSimAll};
+  for (uint32_t mask : masks) {
+    Model cold;
+    simulate(cold, mask);
+    CHECK(!glueClocked(cold) && prepareIdentityAtBoot(glueClocked(cold), 2, Mode::automatic));
+    const unsigned rptWrites = cold.repeaterWrites, votes = cold.votes;
+    const uint8_t m31Por = cold.m31Byte[kM31Por];
+    Result prepared;
+    CHECK(prepareColdStart(cold, kStepsDefault, prepared) && prepared.ok());
+    // the SMMU window: clocks first, then the stopped device controller
+    CHECK(glueClocked(cold) && cold.role() == dwc3::ROLE_DEVICE);
+    CHECK(!(cold.core(dwc3::DCTL) & dwc3::DCTL_RUN_STOP) && (cold.core(dwc3::DSTS) & dwc3::DSTS_DEVCTRLHLT));
+    // nothing of c3..c5 yet: no rail vote, no repeater write, the M31 untouched
+    CHECK(cold.repeaterWrites == rptWrites && cold.votes == votes && cold.m31Byte[kM31Por] == m31Por && !prepared.rptInit &&
+          !prepared.phyInit && cold.crumb == 2);
+    const unsigned resets = cold.blockResets, stops = cold.runStops, csft = cold.csftrsts;
+    const uint32_t gctl = cold.core(dwc3::GCTL);
+    finishColdStart(cold, kStepsDefault, prepared);   // later, on the USB thread
+    CHECK(prepared.ok() && prepared.rptInit && prepared.phyInit && cold.crumb == 6);
+    CHECK(cold.blockResets == resets && cold.runStops == stops && cold.csftrsts == csft && cold.core(dwc3::GCTL) == gctl);
+    CHECK(cold.violations.empty());
+    checkReady(cold, "a prepared cold start, finished");
+    CHECK(replayTakeover(cold) && cold.runStops == 1 && cold.violations.empty());
+  }
+
+  Model stuck;   // c1 cannot power the core: refused, no core access, so no SMMU setup either (start() stops at stage -6)
+  simulate(stuck, kSimClocks);
+  stuck.gdscStuck = true;
+  Result refused;
+  CHECK(!prepareColdStart(stuck, kStepsDefault, refused));
+  CHECK(refused.failed == 1 && !glueClocked(stuck) && stuck.violations.empty() && stuck.runStops == 0);
+
+  // coldStart() is prepare + finish: the same end state as before the split.
+  Model whole, split;
+  simulate(whole, kSimAll);
+  simulate(split, kSimAll);
+  const Result a = coldStart(whole, kStepsDefault);
+  Result b;
+  CHECK(prepareColdStart(split, kStepsDefault, b));
+  finishColdStart(split, kStepsDefault, b);
+  CHECK(a.ok() && b.ok() && a.soft == b.soft && a.votes == b.votes && a.reset == b.reset && a.rptInit == b.rptInit &&
+        a.phyInit == b.phyInit && whole.coreWord == split.coreWord && whole.qsWord == split.qsWord && whole.m31Byte == split.m31Byte);
+}
+
 static void testWatch()
 {
   Watch w;
@@ -985,6 +1041,7 @@ int main(int argc, char **argv)
   testSoftFailures();
   testStopAndReset();
   testArguments();
+  testSharedIdentityBoot();
   testWatch();
   testWhyText();
   if (failures) {
@@ -994,6 +1051,6 @@ int main(int argc, char **argv)
   std::printf("usb_cold_host: inspect (the fastboot path, 11 leftovers, unknowns), 8 test-hook masks undone by the cold start and the "
               "takeover replayed to RUN_STOP, the host role (sim 4, host boot paths, sim 31 x 4 FIFO behaviours; no device register in "
               "the host role), its edges, the takeover's gate, C6's order flagged, hard and soft failures, stop and block reset, "
-              "arguments, the link watch: all passed\n");
+              "arguments, the shared identity domain's clocks first, the link watch: all passed\n");
   return 0;
 }

@@ -373,6 +373,25 @@ public:
     }
   }
 
+  // A host drives the bus now: the device role, RUN_STOP on, the device configured and the link ON (L0). A host that is gone leaves
+  // no such link: without SOFs the core suspends within 3 ms (state 3), the VBUS/session override held or not. UsbcPresence.h's
+  // follower never ends a session for which this holds (a stale USB-C detach).
+  bool sessionLive()
+  {
+    using namespace dwc3;
+    if (!configured() || wedged_ || !deviceRole()) return false;
+    return (h->rd(DCTL) & DCTL_RUN_STOP) && dstsLinkState(h->rd(DSTS)) == 0;
+  }
+
+  // A USB-C detach UCSI confirmed is over (UsbcPresence.h; onepluspad-2pro-macos 3a7ddf2 followPort, BSD-2-Clause-Patent): the
+  // reconnect watchdog starts over, its budget and its 10 s, so a partner that spent it does not leave the next one without it, and
+  // it does not act on the session that ended. Nothing of the core is touched.
+  void portDetached()
+  {
+    reconnects = 0;
+    lastSetupUs = h->nowUs();
+  }
+
   // RUN_STOP off, the endpoints and the event buffer set up again, RUN_STOP on (the counters are kept). False: it did not go through
   // (the USB thread takes the soft-reset recovery path).
   bool reconnect()

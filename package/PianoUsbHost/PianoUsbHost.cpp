@@ -2454,6 +2454,28 @@ void logUcsiEvents(const pianoucsi::Client &c, uint32_t e)
   if (e & kEvStorm) note("ucsi: more than %u connector changes in %u s: not followed until the next notification", kStormChanges, kStormWindowMs / 1000);
 }
 
+// The USB-C presence word for PianoDwc3 (package/PianoDwc3/UsbcPresence.h), on IOResources: created once, then written in place by
+// the port manager alone (word, then the validity deadline with release; PianoDwc3 loads the deadline, then the word, with acquire).
+void publishPresence(uint32_t word, uint64_t now)
+{
+  static pianousb::UsbcPresenceBlock *block;
+  if (!block) {
+    const pianousb::UsbcPresenceBlock first = {pianousb::UsbcPresence::kVersion, 0, 0};
+    OSData *d = OSData::withBytes(&first, sizeof first);
+    if (!d) return;
+    void *bytes = const_cast<void *>(d->getBytesNoCopy());
+    if (!bytes || (reinterpret_cast<uintptr_t>(bytes) & 7u)) {
+      d->release();
+      return;
+    }
+    block = static_cast<pianousb::UsbcPresenceBlock *>(bytes);
+    IOService::publishResource(pianousb::UsbcPresence::kResource, d);
+    d->release();   // IOResources holds it for the boot
+  }
+  __atomic_store_n(&block->word, word, __ATOMIC_RELAXED);
+  __atomic_store_n(&block->validUntilMs, now + pianousb::UsbcPresenceTracker::kTtlMs, __ATOMIC_RELEASE);
+}
+
 // Levels 3 and 4: runs for the rest of the boot.
 void portManager(IOService *self)
 {
@@ -2483,6 +2505,9 @@ void portManager(IOService *self)
        gArgs.handoff ? (gArgs.handoff == 6 ? "is ON: host with Apple's xHCI on the nub (piano-usbhost-handoff=6)" : "is ON: host with our probe (piano-usbhost-handoff=5)")
                      : "is off (piano-usbhost-handoff=0: the decision is published, nothing is switched)");
   RoleSwitch rs;
+  PortSession session;                      // what a live loan's end follows (PortRole.h)
+  pianousb::UsbcPresenceTracker presence;   // the confirmed detaches, published for PianoDwc3 (levels 4 only: UCSI)
+  uint32_t presenceLogged = ~0u;
   readSwitches();
   rs.enabled = gArgs.handoff != 0 && gSw.host != 0;
   rs.debounceMs = gArgs.debounce;
@@ -2661,6 +2686,18 @@ void portManager(IOService *self)
              queued ? "asked" : "refused by the client");
       }
     }
+    // The presence word (UsbcPresence.h) from the committed status only: fresh, and not the prior status PianoPower holds while an
+    // indication resolves. A detach is an empty port that stood kConfirmMs; PianoDwc3 ends its device session on it.
+    if (ucsiOn) {
+      const bool committed = ready && w.ucsiReady && !(shared && (previous.host_flags & PIANO_USBC_HOST_STATUS_HELD));
+      const uint32_t word = presence.step(committed, w.ucsi.connected, now);
+      publishPresence(word, nowMs());
+      if (word != presenceLogged) {
+        note("usb-c presence: %s, %u confirmed detaches (for PianoDwc3's device session)", pianousb::UsbcPresence::stateName(word),
+             pianousb::UsbcPresence::detaches(word));
+        presenceLogged = word;
+      }
+    }
     if (viewDirty) {
       // gpio61 at each status, as ucsi_glink reads it (meaningful with a cable in).
       const Pins pins = surveyPins(load);
@@ -2697,7 +2734,14 @@ void portManager(IOService *self)
     const bool hostWitness = legacyWitness && (!needsSource || gSw.source) &&
         powerReady && (!gSw.strict || liveStrictGate(ucsiFresh, w, sinkHost, portGeneration, panAfter, &route, gLive.active,
                                                      &noPanAdmit, ownLeaseBits(lease)));
-    const bool detached = ucsiFresh && !w.ucsi.connected; // only a confirmed detach rearms a loan
+    // Only a confirmed detach rearms a loan: a fresh status that reads the port empty, or the presence word's count (PortSession).
+    const uint32_t presenceWord = presence.word();
+    const bool presenceDetach = session.follow(ucsiFresh, hostWitness, v.connected, ucsiOn ? &presenceWord : nullptr, now);
+    if (presenceDetach) {
+      rs.detached(now);
+      note("USB-C detach %u (UCSI)%s", session.detaches, gLive.active ? ": the host session ends" : "");
+    }
+    const bool detached = (ucsiFresh && !w.ucsi.connected) || presenceDetach;
     if (sleeping || !hostWitness || !wantsUsb3 || !rs.enabled) lease.cancelRequest(piano_usbc_combo_lease);
     // A UFP partner the gate keeps in device mode (we sink without piano-usbhost-sinkhost=1, or an unknown direction): once per change.
     const int gateWhy = gArgs.handoff != 6 || !ready || !v.connected || v.role.role != Role::host ? 0 :
@@ -2761,7 +2805,12 @@ void portManager(IOService *self)
       const LoanEnd requested = sleeping ? LoanEnd::suspend :
           (__atomic_load_n(&gReleaseState, __ATOMIC_ACQUIRE) & 1u) || !gSw.host ? LoanEnd::release : LoanEnd::none;
       const bool lanesAvailable = !gLive.qmp.locked || !plan.pan || plan.mux != pianoucsi::kMuxDp4;
-      ending = gLoan.end(nowMs(), ucsiFresh, v.connected, hostWitness && loanRoute.matches(route) && sourceOK && lanesAvailable, present, fault,
+      // The session's view (PortRole.h loanView): a pass without a fresh status leaves a sink-side loan standing for at most
+      // PortSession::kHoldMs (no teardown per pending UCSI indication); the source permit (sourceOK: a fresh, verified lease), the
+      // lanes, the arbiter's epoch and the faults are checked every pass all the same.
+      const LoanView lv = loanView(session, ucsiFresh, hostWitness && loanRoute.matches(route),
+                                   loanRoute.epoch == planEpoch && loanRoute.generation == portGeneration, presenceDetach, now);
+      ending = gLoan.end(nowMs(), lv.relay, lv.connected, lv.hostRole && sourceOK && lanesAvailable, present, fault,
                          gSw.strict, liveFaults, requested);
       const bool voluntary = ending == LoanEnd::timeout || ending == LoanEnd::release || ending == LoanEnd::suspend;
       if (voluntary && realAppleLoan && loanMustDefer(ending, loanMediaPresent())) {
@@ -2897,7 +2946,7 @@ void portManager(IOService *self)
         if (park) gLoan.parked(safe);
         else gLoan.returned(safe, safe, reclaimed);
         rs.done(a, reclaimed || (park && safe));
-        rs.failedThisConnection = !detached;
+        rs.failedThisConnection = loanEndBars(ending, gLoan.diagnostic) && !detached;
         // A loan that ended because the port's power/data role changed under the same cable (B3 pad1 21:33:37: a charger into the PD
         // pass-through adapter while the hub stayed on it: VBUS source -> sink, no detach in between) may begin again once the new
         // role says host; the per-cable latch otherwise waits for an unplug that never comes. Failures still wait for the unplug.
@@ -2958,6 +3007,7 @@ void portManager(IOService *self)
     uint64_t deadline = shared ? nowMs() + 1000 : ucsiOn ? c.deadline() : 0;
     const auto earliest = [&deadline](uint64_t t) { if (t && (!deadline || t < deadline)) deadline = t; };
     if (gLoan.canBegin() && !testLoan && !holdingStatus) earliest(rs.deadline());
+    if (ucsiOn) earliest(presence.deadline(nowMs()));   // a detach's confirmation, the empty port's refresh
     if (gLive.active) {
       earliest(gLive.nextPoll);
       if (gLoan.deadline > nowMs()) earliest(gLoan.deadline);

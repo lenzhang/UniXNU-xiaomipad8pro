@@ -885,14 +885,29 @@ template <class H> void stepPhy(H &h, uint32_t steps, const RailRead &vdd, bool 
   if (!res.phyInit) res.soft |= 1u << 5;
 }
 
-// The whole cold start (c1..c5). The caller goes on with the takeover only when ok().
-template <class H> Result coldStart(H &h, uint32_t steps)
+// The shared SID 0x40 identity domain (piano-usb-smmu=2) is set up on the matching thread, before the USB thread's cold start, and
+// its CPU MMIO and TLB maintenance need the USB30 bus window powered and the device controller stopped (PianoDwc3.cpp identitySetup).
+// A boot path that left the core unclocked gets c1 and c2 first (prepareColdStart), the SMMU setup at that clocked, stopped-device
+// boundary, and c3..c5 later on the USB thread (finishColdStart). A clocked core (ABL fastboot), the bypass (smmu 1) or
+// piano-usb-cold=0 keep the old order. Adapted from onepluspad-2pro-macos 3b83e13 (BSD-2-Clause-Patent, EnglandLobster).
+inline bool prepareIdentityAtBoot(bool clocked, unsigned smmu, Mode mode)
 {
-  Result res;
+  return !clocked && smmu == 2 && mode != Mode::inherited;
+}
+
+// c1 and c2: power, clocks and the stopped device role. False: a hard failure (res.failed names the step); nothing else was touched.
+template <class H> bool prepareColdStart(H &h, uint32_t steps, Result &res)
+{
   h.note("cold: start (steps %#x: rails %u, repeater %u, M31 PHY %u, block reset %u, RCGs %u, tuning always %u)", steps, steps & kStepRails ? 1 : 0,
          steps & kStepRepeater ? 1 : 0, steps & kStepPhy ? 1 : 0, steps & kStepBcr ? 1 : 0, steps & kStepRcg ? 1 : 0,
          steps & kStepTuneAlways ? 1 : 0);
-  if (!stepPower(h, steps, res) || !stepStop(h, steps, res)) return res;
+  return stepPower(h, steps, res) && stepStop(h, steps, res);
+}
+
+// c3..c5 after a prepareColdStart that went through: the rails, the repeater, the M31 PHY. No block reset and no RUN_STOP here, so
+// the identity domain set up in between stays as it was written.
+template <class H> void finishColdStart(H &h, uint32_t steps, Result &res)
+{
   RailRead after[kRails];
   stepRails(h, steps, res, after);
   stepRepeater(h, steps, res);
@@ -900,6 +915,13 @@ template <class H> Result coldStart(H &h, uint32_t steps)
   h.cold(6);
   h.note("cold: done: %u rail votes, repeater %s, M31 %s%s; soft failures %#x (bit n: step cn)", res.votes, res.rptInit ? "ready" : "NOT ready",
          res.phyInit ? "ready" : "NOT ready", res.reset ? ", block reset" : "", res.soft);
+}
+
+// The whole cold start (c1..c5). The caller goes on with the takeover only when ok().
+template <class H> Result coldStart(H &h, uint32_t steps)
+{
+  Result res;
+  if (prepareColdStart(h, steps, res)) finishColdStart(h, steps, res);
   return res;
 }
 

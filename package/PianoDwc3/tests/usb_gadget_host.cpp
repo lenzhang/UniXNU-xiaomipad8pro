@@ -8,6 +8,7 @@
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -I.. usb_gadget_host.cpp ../UsbIdentity.cpp -o /tmp/usb_gadget_host && /tmp/usb_gadget_host
 #include "Dwc3FakeHal.h"
 #include "UsbIdle.h"
+#include "UsbcPresence.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -1645,6 +1646,183 @@ static void stuckNtbIn()
   }
 }
 
+// ------------------------------------------------------------------------ a UCSI-confirmed USB-C detach (UsbcPresence.h)
+// The kernel's glue (PianoDwc3.cpp followPort) on the fake: the QSCRATCH override as its two words, the budgets as the gadget's
+// reconnect budget (portDetached). Adapted scenario from onepluspad-2pro-macos 3a7ddf2/9a47cd2 (BSD-2-Clause-Patent).
+struct OverrideGlue {
+  uint32_t hs = kSessionHsBits | 0x00010000u, ss = kSessionSsBits | 0x00000100u;   // the takeover set it (other bits kept)
+  unsigned writes = 0, budgets = 0;
+};
+static uint32_t presenceWord(uint32_t detaches, uint32_t state) { return detaches << 2 | state; }
+static FollowDo followPass(G &g, UsbcFollow &f, OverrideGlue &q, bool current, uint32_t word, bool writable = true)
+{
+  bool budgets = false;
+  const bool live = writable && g.sessionLive();
+  const FollowDo d = f.step(current, word, live, writable, &budgets);
+  if (budgets) {
+    g.portDetached();
+    ++q.budgets;
+  }
+  if (d != FollowDo::none) {
+    const SessionWords w = sessionWords(q.hs, q.ss, d == FollowDo::set);
+    q.ss = w.ss;
+    q.hs = w.hs;
+    ++q.writes;
+    f.done(d, word, true, &budgets);
+    if (budgets) {
+      g.portDetached();
+      ++q.budgets;
+    }
+  }
+  return d;
+}
+
+static void ucsiDetach()
+{
+  using P = UsbcPresence;
+  // (a) No word (piano-usbhost < 4, PianoUsbHost absent) or one out of date: nothing, whatever it held; disabled: nothing at all.
+  {
+    FakeHal h;
+    G g{};
+    g.bind(&h, kPorts, kProduct, 0, true);
+    CHECK(g.init() && g.run(10));
+    attachComposite(h, g);
+    UsbcFollow f;
+    OverrideGlue q;
+    for (uint32_t n = 0; n < 8; ++n) CHECK(followPass(g, f, q, false, presenceWord(n, P::kEmpty)) == FollowDo::none);
+    h.regs[DSTS] = 3u << 18;   // even with no host on the bus
+    for (uint32_t n = 0; n < 8; ++n) CHECK(followPass(g, f, q, false, presenceWord(n, P::kEmpty)) == FollowDo::none);
+    CHECK(q.writes == 0 && q.budgets == 0 && !f.counted && sessionOverrideOn(q.hs, q.ss));
+    UsbcFollow off;
+    off.enabled = false;
+    CHECK(followPass(g, off, q, true, presenceWord(0, P::kPartner)) == FollowDo::none);
+    CHECK(followPass(g, off, q, true, presenceWord(1, P::kEmpty)) == FollowDo::none && q.writes == 0 && q.budgets == 0);
+  }
+  // (b) The debug Mac on the NCM link (piano-usb=3, en2): a late detach, a stale "empty" report and an unknown port never end it.
+  {
+    FakeHal h;
+    G g{};
+    g.bind(&h, kPorts, kProduct, 0, true);
+    CHECK(g.init() && g.run(10));
+    attachComposite(h, g);
+    h.regs[DSTS] = SPEED_HS;   // link ON
+    CHECK(g.sessionLive() && g.netLinkUp());
+    UsbcFollow f;
+    OverrideGlue q;
+    CHECK(followPass(g, f, q, true, presenceWord(4, P::kPartner)) == FollowDo::none && f.seen == 4);   // the baseline
+    const auto links = h.linkEvents;
+    // a detach seen only after the port is in use again: the budgets back, the session left as it is
+    CHECK(followPass(g, f, q, true, presenceWord(5, P::kPartner)) == FollowDo::none && f.stale == 1 && q.budgets == 1 && f.seen == 5);
+    // a stale (or wrong) "empty" while the Mac drives the bus: never cleared, however long it reads so
+    for (unsigned i = 0; i < 40; ++i) {
+      h.now += 500000;
+      step(g);
+      CHECK(followPass(g, f, q, true, presenceWord(6, P::kEmpty)) == FollowDo::none);
+    }
+    CHECK(q.writes == 0 && f.deferred == 1 && f.seen == 5 && sessionOverrideOn(q.hs, q.ss));
+    // nothing known (UCSI away, a held indication): nothing either
+    CHECK(followPass(g, f, q, true, presenceWord(6, P::kUnknown)) == FollowDo::none);
+    CHECK(followPass(g, f, q, false, 0) == FollowDo::none && q.writes == 0);
+    // the session still carries traffic both ways
+    h.netTx.push_back(bytes(300, 60));
+    step(g);
+    const auto ntb = h.complete(kNetInPhys);
+    std::vector<std::string> frames;
+    unsigned sequence = 99;
+    CHECK(deviceNtb(ntb, frames, &sequence) && frames == std::vector<std::string>{bytes(300, 60)});
+    h.complete(kNetOutPhys, hostNtb({bytes(90, 61)}, 0));
+    step(g);
+    CHECK(!h.netRx.empty() && h.netRx.back() == bytes(90, 61));
+    CHECK(g.configured() && g.netLinkUp() && h.linkUp && h.linkEvents == links && (h.regs[DCTL] & DCTL_RUN_STOP));
+    // and nothing while not writable (asleep, unclocked, lent), even with the host gone
+    h.regs[DSTS] = 3u << 18;
+    CHECK(followPass(g, f, q, true, presenceWord(6, P::kEmpty), false) == FollowDo::none && q.writes == 0);
+  }
+  // (c) The Mac unplugged: the link suspends (the override held), UCSI confirms the empty port: the override cleared with RUN_STOP,
+  // the event buffer and the endpoints left as they are; the next partner (or a port not known) sets it again, and the device
+  // enumerates afresh on the same core.
+  {
+    FakeHal h;
+    G g{};
+    g.bind(&h, kPorts, kProduct, 0, true);
+    CHECK(g.init() && g.run(10));
+    attachComposite(h, g);
+    h.regs[DSTS] = SPEED_HS;
+    UsbcFollow f;
+    OverrideGlue q;
+    const uint32_t hsOther = q.hs & ~kSessionHsBits, ssOther = q.ss & ~kSessionSsBits;
+    CHECK(followPass(g, f, q, true, presenceWord(0, P::kPartner)) == FollowDo::none);
+    h.regs[DSTS] = 3u << 18;   // no SOFs: suspended
+    h.devEvent(DEVT_LINK_CHANGE, 3);
+    step(g);
+    CHECK(!g.sessionLive());
+    const auto cmds = h.cmds.size();
+    const uint32_t dctl = h.regs[DCTL];
+    CHECK(followPass(g, f, q, true, presenceWord(1, P::kEmpty)) == FollowDo::clear);
+    CHECK(q.writes == 1 && !(q.hs & kSessionHsBits) && !(q.ss & kSessionSsBits) && (q.hs & ~kSessionHsBits) == hsOther &&
+          (q.ss & ~kSessionSsBits) == ssOther);
+    CHECK(h.cmds.size() == cmds && h.regs[DCTL] == dctl && (h.regs[DCTL] & DCTL_RUN_STOP));
+    CHECK(f.ended == 1 && f.cleared && q.budgets == 1 && f.seen == 1);
+    for (unsigned i = 0; i < 10; ++i) CHECK(followPass(g, f, q, true, presenceWord(1, P::kEmpty)) == FollowDo::none);   // once
+    CHECK(q.writes == 1);
+    // the core sees the session end
+    h.devEvent(DEVT_DISCONNECT);
+    step(g);
+    CHECK(!g.configured() && !g.netLinkUp() && !h.linkUp);
+    // the next attach: UCSI not yet settled (unknown) sets the override again; then the partner, nothing more
+    CHECK(followPass(g, f, q, true, presenceWord(1, P::kUnknown)) == FollowDo::set && sessionOverrideOn(q.hs, q.ss) && f.rearmed == 1);
+    CHECK(followPass(g, f, q, true, presenceWord(1, P::kPartner)) == FollowDo::none && q.writes == 2);
+    h.regs[DSTS] = SPEED_HS;
+    attachComposite(h, g);
+    CHECK(g.configured() && g.netLinkUp() && g.sessionLive() && (h.regs[DCTL] & DCTL_RUN_STOP));
+    // a publisher that stops (its word out of date) while the override is cleared: it comes back
+    CHECK(followPass(g, f, q, true, presenceWord(1, P::kPartner)) == FollowDo::none);
+    h.regs[DSTS] = 3u << 18;
+    CHECK(followPass(g, f, q, true, presenceWord(2, P::kEmpty)) == FollowDo::clear && !sessionOverrideOn(q.hs, q.ss));
+    CHECK(followPass(g, f, q, false, 0) == FollowDo::set && sessionOverrideOn(q.hs, q.ss) && q.writes == 4);
+    // a takeover (reclaim, cold restart) sets the override itself: nothing to set again
+    CHECK(followPass(g, f, q, true, presenceWord(3, P::kEmpty)) == FollowDo::clear);
+    f.takenOver();
+    q.hs |= kSessionHsBits;
+    q.ss |= kSessionSsBits;
+    CHECK(followPass(g, f, q, true, presenceWord(3, P::kPartner)) == FollowDo::none && q.writes == 5);
+  }
+  // (d) The reconnect budget comes back at a detach: a host that spent it (no request for 10 s, never configured, 3 times) leaves
+  // the next one a full budget.
+  {
+    FakeHal h;
+    G g{};
+    g.bind(&h, kPorts, kProduct, 0, true);
+    CHECK(g.init() && g.run(10));
+    UsbcFollow f;
+    OverrideGlue q;
+    CHECK(followPass(g, f, q, true, presenceWord(0, P::kPartner)) == FollowDo::none);
+    auto stuckHost = [&] {
+      h.devEvent(DEVT_RESET);
+      h.devEvent(DEVT_CONNECT_DONE);
+      step(g);
+      controlNoData(h, g, setupBytes(0, 5, 3, 0, 0));
+      CHECK(!g.configured());
+    };
+    stuckHost();
+    for (unsigned i = 1; i <= 4; ++i) {
+      h.now += 11000000;
+      step(g);
+      CHECK(g.stats.reconnects == (i < 3 ? i : 3));
+      if (i < 3) stuckHost();
+    }
+    CHECK(g.stats.reconnects == 3);   // spent
+    h.regs[DSTS] = 3u << 18;
+    CHECK(followPass(g, f, q, true, presenceWord(1, P::kEmpty)) == FollowDo::clear && q.budgets == 1);
+    CHECK(followPass(g, f, q, true, presenceWord(1, P::kPartner)) == FollowDo::set);
+    h.regs[DSTS] = SPEED_HS;
+    stuckHost();
+    h.now += 11000000;
+    step(g);
+    CHECK(g.stats.reconnects == 1);   // the budget was given back
+  }
+}
+
 int main(int argc, char **argv)
 {
   (void)argv;
@@ -1667,6 +1845,9 @@ int main(int argc, char **argv)
   ncmStartFailure(1, false);
   ncmStartFailure(2, false);
   ncmStartFailure(1, true);
+  ucsiDetach();
+  std::puts("UCSI-confirmed USB-C detach: no word, a late detach, a stale empty while the NCM link is live, unknown, not writable; "
+            "the detach ends the session (override only), the next partner re-arms it, the reconnect budget comes back");
   std::puts("Host suspend/resume, suspended-link reconnect, event-ring recovery and NCM IN start faults: 16 scenarios");
   goldenDescriptors();
   unitIdentityTests(argc < 2);

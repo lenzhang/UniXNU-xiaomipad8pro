@@ -81,6 +81,10 @@ struct ControllerLoan {
   void retryAdmission() { if (phase == LoanPhase::device) latched = false; }
   void disconnected() {if (phase != LoanPhase::held && phase != LoanPhase::parked) latched = false;}
 };
+// Whether a loan's end bars its connection from another loan until the partner goes away (RoleSwitch::failedThisConnection): an
+// unplug (the Type-C partner gone, a real loan's) is the partner gone, the next connection a new one; a diagnostic loan's unplug
+// is its device on the root port, the cable may still be in (onepluspad-2pro-macos 6414644 loanEndBars, BSD-2-Clause-Patent).
+inline bool loanEndBars(LoanEnd e, bool diagnostic = false) { return e != LoanEnd::unplug || diagnostic; }
 inline const char *loanEndName(LoanEnd e) {
   switch(e) {case LoanEnd::timeout:return "deadline";case LoanEnd::unplug:return "unplug";
     case LoanEnd::role:return "role";case LoanEnd::relay:return "relay";case LoanEnd::failure:return "failure";

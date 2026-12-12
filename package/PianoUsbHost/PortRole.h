@@ -12,9 +12,13 @@
 //              once when it reads anything else (an unplug gives the port back to the debug cable without delay); a failed host
 //              admission is tried again after kHostRetryMs, at most kHostRetries times per connection, then not until the partner
 //              goes away (12-06 pad2: one missed permit left the keyboard dead until a replug).
+//   session    what a live loan's end acts on (PortSession): the committed view, held for at most kHoldMs while no status is fresh;
+//              a detach UCSI confirmed (UsbcPresence.h, PianoDwc3's word, which the port manager publishes) ends the connection.
+//              Entering host mode still needs a fresh status (the switch's witness), never the held view.
 #pragma once
 #include "UsbHostSurvey.h"
 #include "Ucsi.h"
+#include "UsbcPresence.h"   // package/PianoDwc3: the USB-C presence word (this kext writes it, PianoDwc3 reads it)
 #include "../include/PianoUsbcContract.h"
 #include "../include/PianoUsbcArbiter.h"
 
@@ -244,6 +248,59 @@ inline bool strictHostGate(bool fresh, PortWitnesses w, bool sinkHost, const Pan
   return true;
 }
 
+// ------------------------------------------------------------------------------------------------------------ the session
+// The port as a live host loan follows it (adapted from onepluspad-2pro-macos 6414644 PortSession, BSD-2-Clause-Patent). Linux sets
+// the USB role only from a connector status read after a connector change (ucsi.c ucsi_handle_connector_change ->
+// ucsi_partner_change) or at UCSI's registration; a command's completion, a failed read or the PPM going away leave it. So a fresh
+// status replaces the committed view and one that is not fresh (PianoPower holding a status while an indication resolves past its
+// grace, a stale contract) leaves it standing, here for at most kHoldMs: a UCSI that stays away gives the port back to the debug
+// cable as before (LoanEnd::relay). The presence word's detach count (UsbcPresence.h) ends the connection, also when no pass saw the
+// port empty. Only the end of a live loan reads the held view; entering host mode needs the switch's fresh witness.
+struct PortSession {
+  static constexpr uint64_t kHoldMs = 3000;
+  bool host = false;                 // the last fresh pass's host witness (the loan's own: route and gate)
+  bool connected = false;            // and whether a partner was in
+  bool seenFresh = false;
+  uint64_t freshMs = 0;              // that pass
+  bool counted = false;              // the presence word was read
+  uint32_t detaches = 0;             // its detach count then
+
+  // One pass. fresh: this pass's status is fresh; hostNow/connectedNow: what it says (ignored when not fresh). presence: the word
+  // as published this pass (nullptr: none). Whether a confirmed detach came since the last pass.
+  bool follow(bool fresh, bool hostNow, bool connectedNow, const uint32_t *presence, uint64_t now)
+  {
+    if (fresh) {
+      host = hostNow;
+      connected = connectedNow;
+      seenFresh = true;
+      freshMs = now;
+    }
+    if (!presence) return false;
+    const uint32_t n = pianousb::UsbcPresence::detaches(*presence);
+    const bool detached = counted && n != detaches;
+    counted = true;
+    detaches = n;
+    if (detached) host = connected = false;   // the partner the view described is gone
+    return detached;
+  }
+  // The held view still stands (a fresh pass within kHoldMs).
+  bool standing(uint64_t now) const { return seenFresh && now >= freshMs && now - freshMs <= kHoldMs; }
+};
+
+// What a live loan's end (ControllerLoan::end) is given this pass. fresh: the status is fresh; liveHost: the loan's full witness
+// this pass (the gate, the same route); epochSame: the arbiter's connector epoch and the owner generation are still the loan's (an
+// epoch change ends the loan whatever the view: a committed detach, partner or power change, a channel loss); detached: a detach
+// UCSI confirmed this pass. The source permit and the lanes stay the caller's, checked every pass.
+struct LoanView {
+  bool relay, connected, hostRole;
+};
+inline LoanView loanView(const PortSession &s, bool fresh, bool liveHost, bool epochSame, bool detached, uint64_t now)
+{
+  if (fresh) return {true, s.connected && !detached, liveHost && !detached};
+  const bool standing = s.standing(now);
+  return {standing, standing && s.connected && !detached, standing && s.host && epochSame && !detached};
+}
+
 inline const char *powerName(int vbus)
 {
   return vbus == 1 ? "we source VBUS" : vbus == 0 ? "we sink (the partner powers the bus)" : "power direction unknown";
@@ -328,6 +385,9 @@ struct RoleSwitch {
     connectionFailures = 0;
     deferred = false;
   }
+  // A detach UCSI confirmed (PortSession): the next connection starts clean, and a host decision standing at once (a partner plugged
+  // in again within one status read) waits its own debounce (onepluspad-2pro-macos 6414644 RoleSwitch::detached).
+  void detached(uint64_t now) { rearm(now); }
   // When step() must run again on its own (the debounce's end, a deferred retry); 0 none.
   uint64_t deadline() const
   {

@@ -77,3 +77,10 @@ USB A2b shared-domain transaction (2026-11-17), new code by Leo Zhang:
   FSR bits and keeping legal S1 configuration on release); re-expressed in SmmuIdentity.h.
   UsbDomain.h and ControllerLoan.h are new portable owner/borrower and bounded-loan models.
   No third-party Linux source text or Apple binary payload was copied.
+
+yzddmr6/onepluspad-2pro-macos 6414644eb4ce5da5d4c10eb304be59956fadea0b (yzddmr6, 2026-12-11) "end the host session at a
+UCSI-confirmed detach" (files read: BSD-2-Clause-Patent only, each SPDX checked before reading; README.md, without an SPDX line, not
+read; 2026-12-12): drivers/soc/usb/host/PianoUsbHost/{PortRole.h,ControllerLoan.h,PianoUsbHost.cpp}, drivers/soc/usb/host/tests/
+host_session.cpp. PortSession, RoleSwitch::detached and loanEndBars adapted into PortRole.h and ControllerLoan.h; this repository
+keeps LoanEnd::relay, bounds the held view (PortSession::kHoldMs), keeps the source permit and the arbiter's epoch checked every pass
+(loanView), and publishes the presence word itself (package/PianoDwc3/UsbcPresence.h) from its committed UCSI status.

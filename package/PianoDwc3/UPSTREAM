@@ -60,3 +60,18 @@ The network function (piano-usb-net=1):
   the same overrides and __PRIVATE_SPI__ include, no output queue with outputPacket under a lock, inputPacket from one thread
   (the source's receive loop), the 400-slot vtable check. Re-written: not built-in, link from the USB side, own work loop,
   own MAC.
+
+yzddmr6/onepluspad-2pro-macos (files read: BSD-2-Clause-Patent only, each SPDX checked before reading; 2026-12-12):
+  3b83e1361c3a232754fbfdc14a7fe7964be3ff1c (EnglandLobster) "prepare cold USB30 clocks before shared SMMU setup":
+    drivers/soc/usb/PianoDwc3/{UsbCold.h,PianoDwc3.cpp,tests/usb_cold_host.cpp}. UsbCold.h prepareIdentityAtBoot /
+    prepareColdStart / finishColdStart and the start()/takeover()/usbThread() hand-over adapted (plus a glue-still-clocked check
+    before the finish); the test re-written for this repository's model.
+  3a7ddf2408b37ff7f88eb4326f3cd632ec3bdf7a and 9a47cd20c90591b19da4df22c8ba0de5a607df83 (yzddmr6) "end the device session at a
+    UCSI-confirmed detach", "give the controller recovery its budget back at a USB-C detach": drivers/soc/power/UsbcWake.h
+    (UsbcPresence), drivers/soc/usb/PianoDwc3/{Dwc3Gadget.h,PianoDwc3.cpp,tests/usb_gadget_host.cpp}. The presence word's shape,
+    sessionValid(on) and the budget resets adapted into UsbcPresence.h, Dwc3Gadget.h (portDetached, sessionLive) and PianoDwc3.cpp;
+    the source of the word is this repository's PianoUsbHost (not ErhaiPower), and the follower adds the confirmation window, the
+    publication deadline, the empty-now and live-host guards (UsbcPresence.h header). Linux's dwc3-qcom vbus override order cited
+    as a fact (GPL-2.0, not read for this change).
+  4a3d40fb64a20c787805637f96000017b3855684 (yzddmr6) "one reader of the USB-C presence word for kernel code": the idea of one
+    kernel reader with acquire loads (PianoDwc3.cpp presenceRead/presencePeek); no code taken.

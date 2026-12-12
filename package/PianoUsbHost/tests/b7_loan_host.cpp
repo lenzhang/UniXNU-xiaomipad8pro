@@ -8,6 +8,7 @@
 #include <array>
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 using namespace pianousbhost;
@@ -643,6 +644,159 @@ static void testStartDetachAndReadmission()
   assert(selectHostPan(plan, old, 5, 0).port.full);
 }
 
+// ------------------------------------------------------------------ the host session at a UCSI-confirmed detach (PortSession)
+// The port manager's pass (PianoUsbHost.cpp portManager) reduced to its session terms: the presence word from committed status,
+// PortSession, loanView, the loan's end, the return's bar and the switch. Adapted scenario from onepluspad-2pro-macos 6414644
+// host_session.cpp (BSD-2-Clause-Patent).
+static unsigned sessionChecks;
+#define SCHECK(c) do { ++sessionChecks; if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); std::abort(); } } while (0)
+
+struct HostSessionModel {
+  PortSession session;
+  RoleSwitch rs;
+  ControllerLoan loan;
+  pianousb::UsbcPresenceTracker presence;
+  HostRoute loanRoute{5, 0, 0, 0, 12};
+  uint64_t epoch = 12;
+  bool live = false;
+  LoanEnd lastEnd = LoanEnd::none;
+
+  HostSessionModel() { rs.enabled = true; }
+  // One pass. fresh: the status is fresh (held: PianoPower holds the prior one: fresh for the session, not committed for the word);
+  // connected/hostGate: what it says; sourceOK: the source permit (a fresh, verified lease; true for a sink-side loan).
+  SwitchAction pass(uint64_t now, bool fresh, bool connected, bool hostGate, bool held = false, bool sourceOK = true)
+  {
+    const uint32_t word = presence.step(fresh && !held, connected, now);
+    const bool hostWitness = fresh && hostGate;   // the switch's witness: fresh only (hostGate(fresh, ...))
+    const bool presenceDetach = session.follow(fresh, hostWitness, connected, &word, now);
+    if (presenceDetach) rs.detached(now);
+    const bool detached = (fresh && !connected) || presenceDetach;
+    SwitchAction a = rs.step(hostWitness ? Role::host : Role::device, !detached, now);
+    if (detached) loan.disconnected();
+    LoanEnd ending = LoanEnd::none;
+    if (live) {
+      const LoanView lv = loanView(session, fresh, hostWitness, loanRoute.epoch == epoch, presenceDetach, now);
+      ending = loan.end(now, lv.relay, lv.connected, lv.hostRole && sourceOK, true, false, true, {}, LoanEnd::none);
+      a = ending != LoanEnd::none ? SwitchAction::toDevice : SwitchAction::none;
+    }
+    if (a == SwitchAction::toHost && loan.canBegin() && loan.begin(now, 60000, false)) {
+      loan.started();
+      live = true;
+      rs.done(a, true, now);
+    } else if (a == SwitchAction::toDevice && loan.returning()) {
+      loan.returned(true, true, true);
+      live = false;
+      lastEnd = ending;
+      rs.done(a, true);
+      rs.failedThisConnection = loanEndBars(ending, loan.diagnostic) && !detached;
+      if (ending == LoanEnd::role || ending == LoanEnd::relay) {
+        rs.rearm(now);
+        loan.retryAdmission();
+      }
+    }
+    return a;
+  }
+  // A hub (UFP, the partner powers the bus: a sink-side loan) admitted after the debounce.
+  void admit(uint64_t &now)
+  {
+    pass(now, true, true, true);
+    now += rs.debounceMs;
+    SCHECK(pass(now, true, true, true) == SwitchAction::toHost && live);
+  }
+};
+
+static void testHostSession()
+{
+  using P = pianousb::UsbcPresence;
+  // (a) A UCSI indication pending past PianoPower's grace (no fresh status) no longer tears a live loan down: the committed view
+  // stands for PortSession::kHoldMs; fresh again, the loan goes on (mounted storage stays mounted).
+  {
+    HostSessionModel m;
+    uint64_t now = 1000;
+    m.admit(now);
+    for (uint64_t t = 100; t <= PortSession::kHoldMs; t += 100) SCHECK(m.pass(now + t, false, false, false) == SwitchAction::none && m.live);
+    now += PortSession::kHoldMs;
+    SCHECK(m.pass(now + 50, true, true, true) == SwitchAction::none && m.live && m.rs.toDevice == 0);
+    // and with PianoPower holding the prior status (fresh, HELD): the same, the word is not touched
+    for (unsigned i = 0; i < 20; ++i) SCHECK(m.pass(now += 100, true, true, true, true) == SwitchAction::none && m.live);
+    SCHECK(P::detaches(m.presence.word()) == 0);
+  }
+  // (b) UCSI gone for good: after kHoldMs the loan ends as before ("relay"), the controller back to the debug cable, re-armed.
+  {
+    HostSessionModel m;
+    uint64_t now = 1000;
+    m.admit(now);
+    const uint64_t last = now;
+    while (m.live && now < last + 10000) m.pass(now += 250, false, false, false);
+    SCHECK(!m.live && m.lastEnd == LoanEnd::relay && now > last + PortSession::kHoldMs && now <= last + PortSession::kHoldMs + 250);
+    SCHECK(!m.rs.failedThisConnection && m.loan.canBegin());
+  }
+  // (c) A confirmed detach: a fresh empty status ends the loan as an unplug (as before), the connection is not barred, the next
+  // partner is admitted after its own debounce; the presence word counts the detach once the empty port stood kConfirmMs.
+  {
+    HostSessionModel m;
+    uint64_t now = 1000;
+    m.admit(now);
+    SCHECK(m.pass(now += 100, true, false, false) == SwitchAction::toDevice && !m.live && m.lastEnd == LoanEnd::unplug);
+    SCHECK(!loanEndBars(LoanEnd::unplug) && loanEndBars(LoanEnd::unplug, true) && loanEndBars(LoanEnd::role) &&
+           loanEndBars(LoanEnd::relay) && loanEndBars(LoanEnd::timeout));
+    SCHECK(!m.rs.failedThisConnection && m.loan.canBegin());
+    m.pass(now += pianousb::UsbcPresenceTracker::kConfirmMs, true, false, false);
+    SCHECK(P::empty(m.presence.word()) && P::detaches(m.presence.word()) == 1);
+    m.admit(now);
+  }
+  // (d) A detach the passes never saw as empty (plugged in again within one status read, while UCSI was away): the presence word's
+  // count ends the connection all the same; a host decision standing at once waits its own debounce (RoleSwitch::detached).
+  {
+    HostSessionModel m;
+    uint64_t now = 1000;
+    m.admit(now);
+    m.pass(now += 100, false, false, false);        // UCSI away (held view)
+    m.presence.step(true, false, now);              // the tracker saw it empty, committed, long enough (its own passes)
+    m.presence.step(true, false, now + pianousb::UsbcPresenceTracker::kConfirmMs);
+    now += pianousb::UsbcPresenceTracker::kConfirmMs;
+    m.presence.step(false, false, now);             // and away again
+    SCHECK(P::detaches(m.presence.word()) == 1);
+    SCHECK(m.pass(now += 10, false, false, false) == SwitchAction::toDevice && m.lastEnd == LoanEnd::unplug);
+    SCHECK(!m.rs.failedThisConnection && !m.session.connected && !m.session.host);
+    const uint64_t back = now += 10;                // the same hub, fresh, at once
+    SCHECK(m.pass(back, true, true, true) == SwitchAction::none && !m.live);
+    SCHECK(m.pass(back + m.rs.debounceMs - 1, true, true, true) == SwitchAction::none);
+    SCHECK(m.pass(back + m.rs.debounceMs, true, true, true) == SwitchAction::toHost && m.live);
+  }
+  // (e) The arbiter's epoch moves during the hold (a channel loss, a committed partner change): the loan ends (role) whatever the
+  // view; a source loan's permit needs a fresh status: no hold for it (the reverse-VBUS invariant), it ends at once.
+  {
+    HostSessionModel m;
+    uint64_t now = 1000;
+    m.admit(now);
+    m.epoch = 13;
+    SCHECK(m.pass(now += 100, false, false, false) == SwitchAction::toDevice && m.lastEnd == LoanEnd::role);
+    HostSessionModel s;
+    now = 1000;
+    s.admit(now);
+    SCHECK(s.pass(now += 100, false, false, false, false, false) == SwitchAction::toDevice && s.lastEnd == LoanEnd::role);
+  }
+  // (f) A stale role report never starts a loan (the gadget's NCM session stays): entering host mode needs a fresh status of a
+  // UFP; the held view (or one fresh pass long ago) never admits one, however long it stands.
+  {
+    HostSessionModel m;
+    uint64_t now = 1000;
+    m.rs.enabled = false;                            // the switch off while the view said host
+    m.pass(now, true, true, true);
+    m.rs.enabled = true;
+    for (unsigned i = 0; i < 100; ++i) SCHECK(m.pass(now += 100, false, false, false) == SwitchAction::none && !m.live);
+    SCHECK(m.session.host && m.loan.canBegin() && m.rs.toHost == 0);   // the view says host, nothing acted on it
+    PortView v{};
+    v.known = v.connected = true;
+    v.role.role = Role::host;
+    v.vbus = 0;
+    SCHECK(!hostGate(false, v, true) && hostGate(true, v, true));
+    PortSession fresh;
+    SCHECK(!loanView(fresh, false, true, true, false, 5).hostRole && !loanView(fresh, false, true, true, false, 5).relay);
+  }
+}
+
 int main()
 {
   testActiveEndpoints();
@@ -653,5 +807,7 @@ int main()
   testSourceSettleAndDfp();
   testOwnLeaseAndRetry();
   testStartDetachAndReadmission();
+  testHostSession();
+  std::printf("b7_loan_host: host session at a UCSI-confirmed detach: %u checks\n", sessionChecks);
   std::puts("b7_loan_host: PASS");
 }
