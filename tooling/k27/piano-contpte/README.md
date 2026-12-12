@@ -52,3 +52,25 @@ qualify a kernel patch. The clock experiment separately replays the
 staged scale, decrementer and conversion routines with simulated register
 writes and the fixed CoreAudio and Swift arithmetic described in
 [the boot argument notes](../../../docs/k27-userland-args.md#mach-time-on-piano).
+
+## K-0158 production path
+
+Run `python3 tooling/k27/test-piano-mthp64k.py "$XNU"` on a staged
+Native4K tree including 0158. The earlier experiments above still test
+individual writers in isolation. This test extracts the actual opt-in
+control, queue selection, VM transaction, descriptor construction,
+publication, reverse lookup and split code. It supplies synthetic queue
+and PVH operations, a lock-order checker and barrier callbacks. It checks
+the placement of calls in the surrounding XNU functions separately.
+The executable and source mutations must both fail their checks.
+
+The default for `piano-vm-mthp64k` and `vm.piano_mthp64k` is 0.
+Mode 1 batches sixteen anonymous pages. Mode 3 also hints the translations.
+Mode changes affect new attempts. Old groups retain their split obligations
+until first mutation. Read `vm.piano_mthp64k_stats` as cumulative event
+counts. Each batch represents one zero-fill decision and sixteen resident
+pages. The VM zero-fill statistics count actual pages zeroed, including
+allocations rolled back before publication. A missing L3 table takes the
+ordinary single-page path, which can expand the table. The host tests
+do not establish the performance, interrupt latency or hardware TLB
+behavior of either mode.
