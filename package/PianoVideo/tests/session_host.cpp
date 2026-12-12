@@ -22,6 +22,23 @@ static unsigned failures = 0;
 #include "VideoArena.h"
 
 extern "C" volatile uint32_t piano_video_au_4m = 0;   // Host stand-in for the native streamSubmit cap.
+static void arenaCopyTests()
+{
+  // First and subsequent decoder AUs can end at any byte. Place the
+  // source end against the sanitizer redzone and check both RAW guards.
+  for (unsigned n = 0; n <= 65; ++n)
+    for (unsigned in = 0; in < 8; ++in) {
+      std::vector<uint8_t> src(in + n + 8);
+      for (unsigned i = 0; i < src.size(); ++i) src[i] = uint8_t(i * 17);
+      for (unsigned out = 8; out < 16; ++out) {
+        std::vector<uint8_t> dst(out + n + 8, 0xa5), expected = dst;
+        memcpy(expected.data() + out, src.data() + 8 + in, n);
+        session::copyToArena(dst.data() + out, src.data() + 8 + in, n);
+        CHECK(dst == expected);
+      }
+    }
+}
+
 static void layoutTests()
 {
   Layout l;
@@ -935,6 +952,7 @@ static void arenaDecayTests()
 int main()
 {
   testram::bind();
+  arenaCopyTests();
   arenaDecayTests();
   vp9ProtocolTests();
   vp9ProtocolTests(3840,2176);

@@ -4,6 +4,7 @@
 // V4 supplies the fixture; V5 supplies caller bytes/session/token and retains RAW until the consumer finishes.
 // Protocol facts: Linux iris gen2/VPU35 at the pin in UPSTREAM; UniXNU-sheng used as a read-only sequence reference.
 #pragma once
+#include <string.h>
 #include "VideoOps.h"
 #include "VideoDecodeControls.h"
 #include "VideoTiming.h"
@@ -60,6 +61,22 @@ struct SessionMemory {
 };
 namespace session
 {
+// CPU staging to the arena may target a write-combined mapping. Keep
+// volatile stores aligned and preserve exact AU ends. The caller owns
+// cache publication and ordering before handing the buffer to firmware.
+inline void copyToArena(volatile uint8_t *dst, const uint8_t *src, uint32_t bytes)
+{
+  using Word = uint64_t __attribute__((may_alias));
+  uint32_t i = 0;
+  for (; i < bytes && (uintptr_t(dst + i) & 7); ++i) dst[i] = src[i];
+  for (; bytes - i >= sizeof(Word); i += sizeof(Word)) {
+    Word word;
+    memcpy(&word, src + i, sizeof word);
+    *reinterpret_cast<volatile Word *>(dst + i) = word;
+  }
+  for (; i < bytes; ++i) dst[i] = src[i];
+}
+
 // The stream submit copies a whole AU into one Bitstream slot; both AU caps must always fit the slot size.
 static_assert(vtcontract::kMaxAuBytesWide <= kInputBytes, "wide AU cap must fit a Bitstream slot");
 constexpr uint32_t Open = 0x01000003, Close = 0x01000004, Start = 0x01000005, Stop = 0x01000006, Drain = 0x01000007, Resume = 0x01000008,
@@ -1315,8 +1332,7 @@ public:
     Buffer &input = *layout.find(Bitstream, 0);
     volatile uint8_t *dst = sessionCpu(input);
     if (!dst) return fail(kErrNoMemory);
-    for (unsigned i = 0; i < accessUnitBytes; ++i)
-      dst[i] = accessUnit[i];
+    copyToArena(dst, accessUnit, accessUnitBytes);
     if (sessionMixedArena()) o.hw.cleanToPoc(const_cast<const uint8_t *>(dst), accessUnitBytes);
     else o.hw.barrier();
     if (streaming && (!ledger.accept(token) || !ledger.submit(token,0))) return fail(kErrHfi);
@@ -1425,7 +1441,7 @@ public:
     if(b.queued||b.readonly||b.pendingRelease)return fail(kErrHfi);
     volatile uint8_t *dst=sessionCpu(b);
     if(!dst)return fail(kErrNoMemory);
-    for(unsigned i=0;i<size;++i)dst[i]=bytes[i];
+    copyToArena(dst, bytes, size);
     if (sessionMixedArena()) o.hw.cleanToPoc(const_cast<const uint8_t *>(dst), size);
     else o.hw.barrier();
     token=t;++r.etb;deadline=o.hw.nowUs()+5000000;

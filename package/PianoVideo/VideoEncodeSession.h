@@ -492,13 +492,7 @@ public:
     } else {
       volatile uint8_t *base = sessionCpu(*slot);
       if (!base) return fail(kErrNoMemory);
-      // RAW slots are page aligned. Aligned stores also work on the extra-RAM write-combined mapping.
-      using Word = uint64_t __attribute__((may_alias));
-      for (uint32_t i = 0; i < size; i += sizeof(Word)) {
-        Word word;
-        memcpy(&word, raw + i, sizeof word);
-        *reinterpret_cast<volatile Word *>(base + i) = word;
-      }
+      session::copyToArena(base, raw, size);
       if (sessionMixedArena()) o.hw.cleanToPoc(const_cast<const uint8_t *>(base), size);
       else o.hw.barrier();
     }
