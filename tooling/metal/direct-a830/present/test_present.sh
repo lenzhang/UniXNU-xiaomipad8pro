@@ -176,7 +176,7 @@ mutate "$planner" planes-not-checked \
   'if (s.pixel_format == kFourccBgra8 ? s.plane_count > 1 : s.plane_count != 1) return refuse(Refusal::kPlaneCount);' '' 1 planes --planner-only
 mutate "$planner" layout-not-checked 'if (s.layout != Layout::kLinear && !(s.layout == Layout::kCompressed && lossless))' 'if (false)' 1 layout --planner-only
 mutate "$planner" flip-with-a-blending-fetch 'if (!gate.fetch_is_opaque) return FlipBlocker::kAlpha;' '' 1 flip-alpha --planner-only
-mutate "$planner" lossless-flipped-without-the-switch 'if (lossless && !gate.lossless_plane0_enabled) return FlipBlocker::kLosslessOff;' '' 1 flip-lossless --planner-only
+mutate "$planner" lossless-flipped-without-the-switch 'if (lossless && !gate.lossless_plane0_enabled) return FlipBlocker::kLosslessOff;' '(void)lossless;' 1 flip-lossless --planner-only
 mutate "$planner" flip-without-a-lease 'if (!gate.lease_acquired) return FlipBlocker::kLease;' '' 1 flip-lease --planner-only
 mutate "$planner" flip-without-the-generation 'if (!gate.generation_verified) return FlipBlocker::kGeneration;' '' 1 flip-generation --planner-only
 mutate "$planner" flip-pitch-unchecked 'if (s.bytes_per_row > kFlipMaxPitch || s.bytes_per_row % kFlipRowAlign) return FlipBlocker::kStride;' '' 1 flip-pitch --planner-only

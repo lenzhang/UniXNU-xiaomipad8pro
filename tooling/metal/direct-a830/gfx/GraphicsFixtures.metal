@@ -86,6 +86,9 @@ vertex Quad sampled_vs(QuadIn in [[stage_in]], texture2d<float> displacement [[t
     return {float4(in.xy, z, 1), in.uv, in.uv.x};
 }
 
+// Deliberate side effect to check that the pipeline disables binning.
+// expected-warning@+2 0-1 {{writable resources in non-void vertex function}}
+// expected-note@+2 0-1 {{writable buffer defined here}}
 vertex Quad writes_vs(QuadIn in [[stage_in]], uint id [[vertex_id]],
                       device float *feedback [[buffer(6)]]) {
     feedback[id] = in.uv.x;

@@ -66,7 +66,7 @@ fi
 export PATH="$out/venv/bin:$PATH"
 
 xcrun --sdk macosx metal -std=metal3.1 -mmacosx-version-min=14.0 -fno-fast-math \
-    -c "$here/GraphicsFixtures.metal" -o "$out/GraphicsFixtures.air"
+    -Xclang -verify -c "$here/GraphicsFixtures.metal" -o "$out/GraphicsFixtures.air"
 xcrun --sdk macosx metallib "$out/GraphicsFixtures.air" -o "$out/GraphicsFixtures.metallib"
 
 for arch in ${GFX_ARCHES:-arm64 arm64e}; do
@@ -102,19 +102,22 @@ MESON
         cargo "+$toolchain" build --locked --release --manifest-path "$out/air/Cargo.toml" \
         ${args[@]+"${args[@]}"} --target "$spec"
 
-    for config in ${GFX_CONFIGS:-release asan}; do
+    archive="$rust_target/$target/release/libpiano_a830_air.a"
+    rsync --checksum "$archive" "$source/libpiano_a830_air-$arch.a"
+    for config in ${GFX_CONFIGS:-release asan-ubsan}; do
         buildtype=release
         case "$config" in
             release) sanitize=none ;;
             asan) sanitize=address ;;
+            asan-ubsan) sanitize=address,undefined ;;
             debug) sanitize=none; buildtype=debug ;;
             *) echo "unknown graphics build configuration: $config" >&2; exit 2 ;;
         esac
         build="$out/$arch-$config"
         artifact="$build/src/piano-direct-a830"
         mkdir -p "$artifact"
-        archive="$rust_target/$target/release/libpiano_a830_air.a"
-        rsync --checksum "$archive" "$artifact/"
+        instrumentation=()
+        if [ "$sanitize" != none ]; then instrumentation=(-Db_lundef=false -Db_sanitize="$sanitize"); fi
         if [ ! -f "$build/build.ninja" ]; then
             meson setup "$build" "$out/mesa" --native-file "$machine" --wrap-mode=nodownload \
                 -Dpiano-direct-a830=true -Dgallium-drivers= -Dvulkan-drivers= -Dvulkan-layers= \
@@ -122,7 +125,7 @@ MESON
                 -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dshared-glapi=disabled \
                 -Dxmlconfig=disabled -Dshader-cache=disabled -Dvideo-codecs= -Dbuild-tests=false \
                 -Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled -Dexpat=disabled \
-                -Dzstd=disabled -Dspirv-tools=disabled -Dbuildtype="$buildtype" -Db_sanitize="$sanitize"
+                -Dzstd=disabled -Dspirv-tools=disabled -Dbuildtype="$buildtype" ${instrumentation[@]+"${instrumentation[@]}"}
         fi
         ninja -C "$build" -j"${JOBS:-$(sysctl -n hw.ncpu)}" src/piano-direct-a830/direct-graphics-tests
         for file in "$artifact/libpiano_a830_gfx.dylib" "$artifact/direct-graphics-tests"; do
@@ -139,6 +142,7 @@ MESON
         if [ "${1:-}" != --build-only ]; then
             echo "$arch $config"
             ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=0:halt_on_error=1} \
+            UBSAN_OPTIONS=${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1} \
                 "$binary" "$out/GraphicsFixtures.metallib" "$out/GraphicsFixtures.air"
         fi
     done

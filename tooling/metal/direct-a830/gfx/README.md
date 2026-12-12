@@ -54,7 +54,7 @@ Run `./test_gfx.sh` on Apple Silicon with Xcode's Metal toolchain, Python 3,
 Ninja, Bison and the parent AIR build's Rust nightly. It builds the pinned
 Mesa objects and the AIR translator under ignored `out/`. It accepts
 `DIRECT_A830_MESA_GIT` and `DIRECT_A830_TRANSLATOR_GIT` as read-only pinned Git
-repositories. By default it runs Release and ASan on both arm64 and arm64e.
+repositories. By default it runs Release and combined ASan/UBSan on both arm64 and arm64e.
 Use `GFX_ARCHES=arm64 GFX_CONFIGS=debug` to run with Mesa assertions or
 `--build-only` to produce the Mach-O artifacts.
 
