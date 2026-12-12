@@ -1155,6 +1155,33 @@ void mpsConvolutionCase(id<MTLDevice> device)
            after.compute - before.compute);
 }
 
+void mpsMatrixCase(id<MTLDevice> device)
+{
+    // Both products use 36 output tiles on the M5 host. The wider product
+    // also exercises the larger private accumulator in the NNA14 family.
+    constexpr int rows = 2304, inner = 32;
+    for (int columns : {32, 64}) {
+        auto* graph = [MPSGraph new];
+        auto* a = [graph placeholderWithShape:@[@(rows),@(inner)] dataType:MPSDataTypeFloat32 name:@"a"];
+        auto* b = [graph placeholderWithShape:@[@(inner),@(columns)] dataType:MPSDataTypeFloat32 name:@"b"];
+        auto* product = [graph matrixMultiplicationWithPrimaryTensor:a secondaryTensor:b name:nil];
+        auto left = [device newBufferWithLength:rows * inner * sizeof(float) options:shared];
+        auto right = [device newBufferWithLength:inner * columns * sizeof(float) options:shared];
+        auto* x = [[MPSGraphTensorData alloc] initWithMTLBuffer:left shape:a.shape dataType:MPSDataTypeFloat32];
+        auto* y = [[MPSGraphTensorData alloc] initWithMTLBuffer:right shape:b.shape dataType:MPSDataTypeFloat32];
+        const auto before = readStats();
+        auto* result = [graph runWithMTLCommandQueue:[device newCommandQueue]
+            feeds:@{a:x, b:y} targetTensors:@[product] targetOperations:nil];
+        const auto after = readStats();
+        require([result[product].shape isEqualToArray:@[@(rows),@(columns)]] &&
+                after.dispatches > before.dispatches && after.retired > before.retired,
+                "MPSGraph matrix product did not retire native work");
+        require(after.scratchDispatches == before.scratchDispatches,
+                "MPSGraph matrix product spilled its bounded tile");
+    }
+    puts("MPSGraph 32- and 64-column matrix products retired without scratch");
+}
+
 void mpsSuperResolutionCase(id<MTLDevice> device)
 {
     auto* graph = [MPSGraph new];
@@ -1656,6 +1683,8 @@ int main(int argc, char** argv)
                 vectorTriadCase(device);
             } else if (scenario == "mps-convolution") {
                 mpsConvolutionCase(device);
+            } else if (scenario == "mps-matrix") {
+                mpsMatrixCase(device);
             } else if (scenario == "mps-super-resolution") {
                 mpsSuperResolutionCase(device);
             } else if (scenario == "linked") {
