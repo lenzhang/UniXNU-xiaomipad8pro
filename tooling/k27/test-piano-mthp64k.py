@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Exercise K-0159 from an applied Native4K tree, with instrumented host dependencies."""
+"""Exercise K-0160 from an applied Native4K tree, with instrumented host dependencies."""
 import argparse
 from pathlib import Path
 import re
@@ -35,15 +35,33 @@ def extract(root):
                  'PP_ATTR_ALTACCT', 'PP_ATTR_NOENCRYPT', 'PP_ATTR_MONITOR', 'PP_ATTR_NO_MONITOR'):
         bits += '\n' + re.search(r'^#define\s+' + name + r'\s+.*$', data, re.M)[0]
     options = section((vm / 'vm_page_internal.h').read_text(), '__options_closed_decl(vmp_release_options_t', '});')
+    reg = (root / 'osfmk/arm64/proc_reg.h').read_text()
+    tlb = (root / 'osfmk/arm64/tlb.h').read_text()
+    for name in ('ARM_PTE_COMPRESSED_ALT', 'TLBI_ASID_SHIFT', 'TLBI_ASID_SIZE', 'TLBI_ASID_MASK',
+                 'RTLBI_ADDR_SIZE', 'RTLBI_ADDR_MASK', 'RTLBI_TG', 'RTLBI_SCALE_SHIFT', 'RTLBI_NUM_SHIFT',
+                 'ID_AA64ISAR0_EL1_TLB_OFFSET', 'ID_AA64ISAR0_EL1_TLB_MASK', 'ID_AA64ISAR0_EL1_TLB_RANGE'):
+        bits += '\n' + re.search(r'^#define\s+' + name + r'\b.*$', reg, re.M)[0]
+    bits += '\n' + re.search(r'^#define tlbi_asid.*$', tlb, re.M)[0]
+    assert '#define __ARM_RANGE_TLBI__ 1' in (root / 'pexpert/pexpert/arm64/BCM2837.h').read_text()
     chunks = [bits, 'enum {' + options.split('{', 1)[1] + '};', (vm / 'piano_mthp.h').read_text(),
               section(r, 'TUNABLE_WRITEABLE(int, piano_mthp64k', 'TUNABLE_WRITEABLE(int, piano_vmfault'),
               'static int\n' + section(oid, 'sysctl_piano_mthp64k SYSCTL_HANDLER_ARGS', 'SYSCTL_PROC(_vm, OID_AUTO, piano_mthp64k'),
-              section(r, '#define PIANO_RUN_CACHE', '__attribute__((always_inline))'),
+              section(r, '#define PIANO_RUN_CACHE', 'static inline void\nvm_page_free_queue_enter_options'),
+              'static void\n' + body(r, 'vm_page_free_queue_enter_options'),
+              'void\n' + body(r, 'vm_page_free_queue_enter'),
+              'void\n' + body(r, 'vm_page_free_queue_remove'),
+              'vm_page_list_t\n' + body(r, 'vm_page_free_queue_grab'),
+              'static void\n' + body(r, 'vm_page_free_queue_steal'),
               'static void\n' + body(r, 'vm_page_free_unlocked_options'),
               'void\n' + body(r, 'vm_page_free_unlocked'),
               'void\n' + body(r, 'piano_free_rollback_run'),
               'static bool\n' + body(r, 'piano_claim_run'), 'bool\n' + body(r, 'piano_grab_run'),
               section(p, 'static bool piano_ever_hinted;', '/*\n *\tRemove a range of hardware'),
+              'static void\n' + body(p, 'pmap_remove_leaf_pv'),
+              'static void\n' + body(p, 'piano_unmap_run'),
+              'int\n' + body(p, 'pmap_remove_range_options'),
+              'static bool\n' + body(tlb, 'piano_has_range_tlbi'),
+              section(tlb, '#define rtlbi_addr', '// flush_mmu_tlb_range:'),
               'static pt_entry_t\n' + body(p, 'pmap_construct_pte'),
               'static void\n' + body(p, 'piano_vm_window'),
               'static pt_entry_t *\n' + body(p, 'piano_lock_window'),
@@ -57,7 +75,10 @@ def extract(root):
 # Check the call sites separately. A passing split algorithm cannot compensate
 # for a caller that still takes a single PVH before trying to split.
 ROUTES = {
-    'pmap_remove_range_options': ('piano_split(pmap, cpte)', 'pvh_lock(pai)'),
+    'pmap_remove_range_options': ('piano_unmap_run(pmap, va, cpte,', 'piano_split(pmap, cpte)', 'pvh_lock(pai)'),
+    'piano_unmap_run': ('piano_break_run(', 'pmap_remove_leaf_pv(', 'piano_unlock_run('),
+    'pmap_clear_refmod_range_options': ('!defined(ARM64_BOARD_CONFIG_BCM2837)', 'return false;'),
+    'flush_mmu_tlb_region_asid_async': ('piano_has_range_tlbi()', 'generate_rtlbi_param(', 'flush_mmu_tlb_range_async('),
     'pmap_protect_options_internal': ('piano_split(pmap, pte_p)', 'pvh_lock(pai)'),
     'pmap_change_wiring_internal': ('piano_split(pmap, pte_p)', 'pvh_lock(pa_index(pa))'),
     'pmap_enter_options_internal': ('spte & ARM_PTE_HINT', 'pmap_lock_shared_to_exclusive',
@@ -70,8 +91,12 @@ ROUTES = {
     'pmap_batch_set_cache_attributes_internal': ('piano_lock_for_update(pai)', 'pmap_update_cache_attributes_locked'),
     'pmap_set_cache_attributes_priv': ('piano_lock_for_update(pai)', 'pmap_update_cache_attributes_locked'),
     'pmap_disconnect_options': ('pmap_page_protect_options(',),
-    'vm_page_free_queue_enter_list': ('vm_free_page_lock_spin()', 'vm_page_free_queue_enter(class, mem, pnum)',
-                                      'piano_return_page(pnum, opts)', 'vm_free_page_unlock()'),
+    'vm_page_free_queue_enter_list': ('vm_free_page_lock_spin()', 'vm_page_free_queue_enter_options(class, mem, pnum, opts)',
+                                      'vm_free_page_unlock()'),
+    'vm_page_free_queue_enter_options': ('VM_COUNTER_INC(&vm_page_free_count)', 'piano_return_page(mem, pnum, opts)'),
+    'vm_page_free_queue_steal': ('vm_page_free_queue_remove(class, mem, pnum, VM_PAGE_NOT_ON_Q)',),
+    'vm_page_free_queue_remove': ('piano_take_page(mem, pnum)', 'VM_COUNTER_DEC(&vm_page_free_count)'),
+    'vm_page_free_queue_grab': ('piano_take_page(mem, VM_PAGE_GET_PHYS_PAGE(mem))', 'VM_COUNTER_SUB(&vm_page_free_count'),
     'vm_page_release': ('pmap_clear_noencrypt(', 'vm_page_free_queue_enter_list(vm_page_list_for_page(mem), options)'),
     'piano_fault_run': ('piano_preflight_run(', 'piano_grab_run(', 'vm_page_insert(', 'vm_fault_enter_prepare(',
                         'piano_enter_run(', 'rollback:', 'piano_free_rollback_run('),
@@ -122,10 +147,26 @@ MUTATIONS = [
     ('pages[i], VMP_RELEASE_NO_RUN_HINT', 'pages[i], VMP_RELEASE_NONE'),
     ('VMP_RELEASE_SKIP_FREE_CHECK | opts', 'VMP_RELEASE_SKIP_FREE_CHECK'),
     ('opts & VMP_RELEASE_NO_RUN_HINT', 'false'),
-    ('n < 8 && n < piano_run_count', 'n < 1 && n < piano_run_count'),
+    ('++*occ != 16', '++*occ != 15'),
+    ('(*occ)-- == 16', '(*occ) == 16'),
+    ('piano_take_page(mem, pnum);', '(void)0;'),
+    ('piano_take_page(mem, VM_PAGE_GET_PHYS_PAGE(mem));', '(void)0;'),
+    ('piano_blk_free[piano_block(base)] == 16', 'true'),
+    ('piano_full[block >> 6] |=', 'piano_full[block >> 6] &='),
+    ('piano_full[block >> 6] &= ~', 'piano_full[block >> 6] |= '),
+    ('mem == vm_page_get(pn - vm_pages_first_pnum)', 'true'),
+    ('pn & ~15u;', 'pn;'),
     ('piano_runs[piano_run_head]', 'piano_runs[(piano_run_tail + PIANO_RUN_CACHE - 1) % PIANO_RUN_CACHE]'),
     ('piano_run_head + 1', 'piano_run_head + 0'),
-    ('n < 4 && !got', 'n < 1 && !got'),
+    ('epte - cpte >= 16', 'epte - cpte > 16'),
+    ('epte - cpte >= 16', 'epte - cpte >= 15'),
+    ('refcnt -= 16;', 'refcnt -= 15;'),
+    ('num_removed += 16;', 'num_removed += 15;'),
+    ('piano_mthp_count(MTHP_unmap_fast);', '(void)0;'),
+    ('pmap_remove_leaf_pv(pmap, group + i,', 'pmap_remove_leaf_pv(pmap, group,'),
+    ('piano_unlock_run(pa);\n\tpiano_mthp_count(MTHP_unmap_fast)', 'piano_mthp_count(MTHP_unmap_fast)'),
+    ('RTLBI_TG(pmap_page_shift)', '0'),
+    ('rtlbi_num(num)', 'rtlbi_num(num + 1)'),
     ('!piano_preflight_run(pmap, base)', 'false'),
     ('pmap, va, PMAP_OPTIONS_NOWAIT,', 'pmap, va, 0,'),
     ('piano_lock_window(pmap, va, false)', 'piano_lock_window(pmap, va, true)'),
@@ -147,7 +188,7 @@ MUTATIONS = [
     ('saved[i] = pte & ~ARM_PTE_HINT', 'saved[i] = pte & ~(ARM_PTE_AF | ARM_PTE_HINT)'),
     ('va + 65536, false, true', 'va + 4096, false, true'),
     ('FLUSH_PTE_STRONG();\n\tPMAP_UPDATE_TLBS', 'PMAP_UPDATE_TLBS'),
-    ('group + i, ARM_PTE_EMPTY, relaxed', 'group + i, saved[i], relaxed'),
+    ('group + i, ARM_PTE_EMPTY, relaxed', 'group + i, group[i], relaxed'),
     ('piano_lock_run(pa);', '(void)0;'),
     ('piano_split(owner, leaf);', 'return;'),
     ('ppattr_pa_set_bits(phys, bits[i]);', '(void)0;'),
@@ -171,9 +212,9 @@ def main():
                 raise AssertionError((result.returncode, result.stdout, result.stderr))
             if not expected:
                 print(flags[0], result.stdout.strip())
-        split = section(code, 'static bool piano_ever_hinted;', 'static pt_entry_t\npmap_construct_pte')
+        split = section(code, 'static bool piano_ever_hinted;', 'static void\npmap_remove_leaf_pv')
         (tmp / 'window.h').write_text(section(code, 'static pt_entry_t *\npiano_lock_window', 'bool\npiano_enter_run'))
-        (tmp / 'fifo.h').write_text(section(code, '#define PIANO_RUN_CACHE', 'static void\nvm_page_free_unlocked_options'))
+        (tmp / 'fifo.h').write_text(section(code, '#define PIANO_RUN_CACHE', 'static void\nvm_page_free_queue_enter_options'))
         (tmp / 'split.h').write_text(code[:code.index('/* SPDX-License-Identifier:')] + split)
         for flags in (['-O2'], ['-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']):
             run(code, flags, 0)

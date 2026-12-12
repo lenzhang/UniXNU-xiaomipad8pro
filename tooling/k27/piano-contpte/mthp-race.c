@@ -136,10 +136,18 @@ static int pmap_expand(pmap_t p,uint64_t va,int options,int level) {
 #include "window.h"
 
 typedef unsigned ppnum_t, vmp_release_options_t;
+enum { WORKERS=8, ROUNDS=512 };
+typedef bool *vm_page_t;
+static bool members[WORKERS*32];
+static unsigned vm_pages_first_pnum=16, vm_pages_count=sizeof(members);
+#define vm_page_get(i) (&members[i])
+#define __improbable(x) (x)
 #include "fifo.h"
+static ppnum_t fifo_storage[PIANO_RUN_CACHE];
+static uint8_t counts[2*WORKERS];
+static uint64_t complete;
 static pthread_mutex_t free_queue=PTHREAD_MUTEX_INITIALIZER;
 
-enum { WORKERS=8, ROUNDS=512 };
 static pthread_mutex_t gate=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t change=PTHREAD_COND_INITIALIZER;
 static unsigned arrived, epoch;
@@ -157,15 +165,27 @@ static void rendezvous(void) {
     assert(!pthread_mutex_unlock(&gate));
 }
 
-// The production FIFO is protected by the free queue lock. Interleave
-// endpoint frees and speculative releases from eight workers, then drain.
+// All workers contribute pages to each block. Compare every edge with
+// independent membership, including steals and rollback re-insertion.
+static void transition(unsigned idx,bool enter,bool rollback) {
+    unsigned block=idx/16, pn=16+idx;
+    assert(members[idx]!=enter);
+    members[idx]=enter;
+    if (enter) {
+        piano_return_page(&members[idx],pn,rollback ? VMP_RELEASE_NO_RUN_HINT : VMP_RELEASE_NONE);
+    } else {
+        piano_take_page(&members[idx],pn);
+    }
+    unsigned expected=0;
+    for (unsigned i=0;i<16;i++) expected+=members[block*16+i];
+    assert(counts[block]==expected && ((complete>>block)&1)==(expected==16));
+}
+
 static void recycle_round(unsigned id,unsigned round) {
-    unsigned first=(round*WORKERS+1)*16;
-    unsigned base=first+id*16;
-    for (unsigned j=0;j<2;j++) {
+    for (unsigned j=0;j<32;j++) {
+        unsigned idx=((j*WORKERS+id)*73+round)%sizeof(members);
         assert(!pthread_mutex_lock(&free_queue));
-        piano_return_page(base+(j?15:0),VMP_RELEASE_NONE);
-        piano_return_page(base+WORKERS*16+(j?15:0),VMP_RELEASE_NO_RUN_HINT);
+        transition(idx,true,idx>=WORKERS*16);
         assert(!pthread_mutex_unlock(&free_queue));
         sched_yield();
     }
@@ -176,13 +196,27 @@ static void recycle_round(unsigned id,unsigned round) {
         assert(piano_run_count==WORKERS);
         while (piano_run_count) {
             unsigned pn=piano_pop_run();
-            assert(pn>=first && pn<first+WORKERS*16 && !(pn&15));
-            seen|=1u<<((pn-first)/16);
+            assert(pn>=16 && pn<16+WORKERS*16 && !(pn&15));
+            seen|=1u<<(pn/16-1);
         }
         assert(seen==(1u<<WORKERS)-1 && !piano_cursor);
+        for (unsigned i=0;i<WORKERS;i++) {
+            unsigned idx=i*16+round%16;
+            transition(idx,false,false);
+            transition(idx,true,false);
+            assert(piano_pop_run()==16+i*16);
+        }
         assert(!pthread_mutex_unlock(&free_queue));
     }
     rendezvous();
+    for (unsigned j=0;j<32;j++) {
+        unsigned idx=((j*WORKERS+id)*37+round)%sizeof(members);
+        assert(!pthread_mutex_lock(&free_queue));
+        transition(idx,false,false);
+        assert(!pthread_mutex_unlock(&free_queue));
+    }
+    rendezvous();
+    assert(!id ? (!complete && !piano_run_count) : true);
 }
 
 // All workers must pass advisory preflight. Exactly one can still
@@ -246,6 +280,10 @@ static void *worker(void *arg) {
 int main(void) {
     pthread_t threads[WORKERS];
     piano_ever_hinted=true;
+    piano_blk_free=counts;
+    piano_full=&complete;
+    piano_runs=fifo_storage;
+    piano_words=1;
     for (int i=0;i<16;i++) {
         assert(!pthread_mutex_init(&physical[i],NULL));
         pv[i]=(pv_entry_t *)&group_table[i];

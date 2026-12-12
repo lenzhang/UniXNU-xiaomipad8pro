@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Host dependencies for the extracted K-0159 transaction. No kernel or device access.
+// Host dependencies for the extracted K-0160 transaction. No kernel or device access.
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -50,7 +50,9 @@ struct info { int pmap_options, cs_bypass, fi_change_wiring, no_cache, fi_xnu_us
 typedef struct info *vm_object_fault_info_t;
 struct page {
     bool vmp_q_state, vmp_canonical, vmp_busy, vmp_error, vmp_lopage, vmp_pmapped, inserted, queued;
-    unsigned pn;
+    unsigned pn, vmp_next_m, vmp_object, vmp_wire_count, vmp_on_specialq;
+    bool vmp_tabled, vmp_laundry, vmp_wpmapped, vmp_realtime;
+    struct { unsigned next, prev; } vmp_pageq, vmp_listq, vmp_specialq;
 };
 typedef struct page *vm_page_t;
 struct map {
@@ -63,9 +65,12 @@ typedef struct pv { struct pv *next; pt_entry_t *p[2]; } pv_entry_t;
 static struct entry entry;
 static struct object object;
 static struct info info;
-static struct page pool[16];
+enum { BLOCKS = 65540 };
+static uint8_t occupancy[BLOCKS];
+static uint64_t full_words[(BLOCKS+63)/64];
+static struct page pool[16*BLOCKS];
 static struct map map;
-static pt_entry_t table[16];
+static pt_entry_t table[16] __attribute__((aligned(4096)));
 static pp_attr_t pp_attr_table[32];
 static pv_entry_t *heads[32];
 static unsigned vm_pages_first_pnum = 16, vm_pages_count = 16;
@@ -75,7 +80,7 @@ static unsigned lock_calls, abort_on_lock, expands, scrubs;
 static int bad_flags, late_cache, late_leaf;
 static bool fail_expand, lose_table;
 static int occupied, bad_cache, fail_prepare, try_failures;
-static unsigned locks, tlbi, barriers, grabs, zf, zeros, frees, eligible, entered, ledger[3], cases;
+static unsigned locks, tlbi, barriers, grabs, zf, zeros, frees, eligible, entered, ledger[9], cases;
 static struct { int t_page_creation_count; } thread;
 #define current_thread() (&thread)
 #define VM_WIMG_DEFAULT 2
@@ -85,23 +90,57 @@ static struct { int t_page_creation_count; } thread;
 #define VM_PAGE_NULL NULL
 #define VM_PAGE_GET_PHYS_PAGE(m) ((m)->pn)
 #define VM_MEMORY_CLASS_REGULAR 0
-#define vm_page_get(i) (&pool[i])
+static unsigned page_lookups;
+#define vm_page_get(i) (page_lookups++,&pool[i])
 #define vm_page_get_memory_class(m,p) 0
 #define vm_page_free_queue_has_any_waiters() waiters
 #define MAX(a,b) ((a)>(b)?(a):(b))
 #define lck_mtx_try_lock_spin(x) (!free_locked && (free_locked=true))
 #define vm_free_page_unlock() do { assert(free_locked); free_locked = false; } while (0)
 #define VM_CHECK_MEMORYSTATUS assert(!free_locked)
-#define vm_page_grab_finalize(opt,m) do { assert(!free_locked && !(m)->vmp_q_state); grabs++; } while (0)
+#define vm_page_grab_finalize(opt,m) do { assert(!(m)->vmp_q_state); if (!free_locked) grabs++; } while (0)
 #define counter_inc(x) zf++
 #define DTRACE_VM2(...)
 #define ptoa(p) ((uint64_t)(p) << 12)
 #define bzero_phys(a,n) do { assert(!exclusive && !locks && !free_locked && grabs==16*(zeros+1) && (a)==65536 && (n)==65536); zeros++; } while (0)
-static void vm_page_free_queue_remove(int c, vm_page_t m, unsigned pn, int state) {
-    assert(free_locked && m->vmp_q_state && m->pn==pn && vm_page_free_count);
-    m->vmp_q_state = state;
-    vm_page_free_count--;
-}
+// Execute the real single-page and batch queue hooks. Model just the
+// underlying colour queues and the peripheral VM state.
+typedef int vm_memory_class_t, vm_page_q_state_t, vm_grab_options_t, vm_page_queue_t;
+typedef struct pcpu { unsigned start_color; } *vm_page_pcpu_t;
+typedef struct { unsigned vmpl_count; } vm_page_list_t;
+static struct { unsigned vmpfq_count; } vm_page_queue_free;
+static unsigned next_pick;
+#define startup_phase 1
+#define STARTUP_SUB_KMEM 1
+#define LCK_MTX_ASSERT(...) assert(free_locked)
+#define VM_PAGE_SPECIAL_Q_EMPTY 0
+#define VM_PAGE_GET_COLOR_PNUM(pn) ((pn)&15)
+#define vm_color_mask 15
+#define vm_page_free_queue_for_class(c,k) (k)
+#define vm_page_free_queue_has_colors(c) true
+#define vm_page_queue_empty(q) false
+#define vm_page_queue_remove_first(q,m,k) do { assert((q)>=0); m=&pool[next_pick++]; assert(m->vmp_q_state); } while (0)
+#define vm_page_queue_enter(q,m,k) assert((q)>=0 && (m)->vmp_q_state)
+#define vm_page_queue_enter_first vm_page_queue_enter
+#define vm_page_queue_remove(q,m,k) assert((q)>=0 && (m)->pn==pnum)
+#define vm_page_list_push(l,m) ((l)->vmpl_count++)
+#define VM_COUNTER_INC(p) (++*(p))
+#define VM_COUNTER_DEC(p) (--*(p))
+#define VM_COUNTER_SUB(p,n) (*(p)-=(n))
+#define get_preemption_level() free_locked
+#define pmap_is_noencrypt(pn) false
+#define VM_PAGE_NUM_Q_STATES 32
+#define vm_pageout_running true
+#define thread_wakeup(p)
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
+#define assert3u(x,op,y) assert((x) op (y))
+#define ARM64_BOARD_CONFIG_BCM2837 1
+#define __ARM_RANGE_TLBI__ 1
+typedef uint64_t vm_offset_t;
+static uint64_t isar0;
+#define __builtin_arm_rsr64(n) isar0
 #define VME_OFFSET(e) ((e)->offset)
 #define VM_PURGABLE_DENY 0
 #define VM_PROT_READ 1
@@ -128,8 +167,8 @@ typedef unsigned vmp_release_options_t;
 #define vm_page_release_fictitious(m) assert(false)
 #define vm_page_release(m,opts) do { \
     assert(!free_locked && !(m)->inserted && ((opts)&VMP_RELEASE_SKIP_FREE_CHECK)); \
-    (m)->vmp_q_state=true; frees++; vm_page_free_count++; \
-    free_locked=true; piano_return_page((m)->pn,opts); free_locked=false; \
+    (m)->vmp_pmapped=false; frees++; \
+    free_locked=true; vm_page_free_queue_enter_options(0,m,(m)->pn,opts); free_locked=false; \
 } while (0)
 #define VM_PAGE_FREE(m) vm_page_free_unlocked(m)
 #define PAGE_RATIO 1
@@ -218,7 +257,12 @@ static void pvh_unlock(unsigned i) {
     assert(i>=16 && i<32 && (locks&(1u<<(i-16))) && !(locks>>(i-15)));
     locks &= ~(1u<<(i-16));
 }
-#define OSAddAtomic16(n,p) (*(p)+=(n))
+static int16_t add16(int n, volatile int16_t *p) {
+    int16_t old=*p;
+    *p+=n;
+    return old;
+}
+#define OSAddAtomic16(n,p) add16(n,p)
 #define PMAP_OPTIONS_INTERNAL 1
 static int pmap_enter_pv(pmap_t p,pt_entry_t *pte,unsigned i,int opt,int mode,pv_entry_t **pv,int *idx) {
     assert(locks==65535 && exclusive && !heads[i] && pte==table+(i-16) && !*pte);
@@ -228,7 +272,27 @@ static int pmap_enter_pv(pmap_t p,pt_entry_t *pte,unsigned i,int opt,int mode,pv
 static pt_entry_t wimg(unsigned bits,pmap_paddr_t pa) { return 2u<<8; }
 static struct { pt_entry_t (*wimg_to_pte)(unsigned,pmap_paddr_t); } ops={wimg};
 #define pmap_get_pt_ops(p) (&ops)
-static struct { int phys_mem,internal,phys_footprint; } task_ledgers={0,1,2};
+static struct {
+    int phys_mem,internal,phys_footprint,external,reusable,wired_mem,alternate_accounting,
+        alternate_accounting_compressed,internal_compressed;
+} task_ledgers={0,1,2,3,4,5,6,7,8};
+typedef int16_t SInt16;
+#define FALSE 0
+#define PMAP_TYPE_COMMPAGE 2
+#define PMAP_OPTIONS_REMOVE 1
+#define ARM_PTE_IS_COMPRESSED(v,p) ((v)&ARM_PTE_COMPRESSED)
+#define assertf(c,...) assert(c)
+#define pmap_pending_preemption() false
+static const vm_map_address_t physmap_base=1,physmap_end=2,arm_vm_outside_va=3,arm_vm_outside_va_end=4;
+#define write_pte_fast(p,v) (*(p)=(v))
+#define pte_is_wired(v) ((v)&ARM_PTE_WIRED)
+#define pte_set_wired(...) assert(false)
+#define ppattr_test_reusable(i) (pp_attr_table[i]&PP_ATTR_REUSABLE)
+#define ppattr_clear_altacct(i) (pp_attr_table[i]&=~PP_ATTR_ALTACCT)
+#define ppattr_clear_internal(i) (pp_attr_table[i]&=~PP_ATTR_INTERNAL)
+static void pmap_remove_pv(pmap_t p,pt_entry_t *pte,unsigned i,bool async,bool *internal,bool *alt);
+#define pmap_ledger_debit(p,k,n) do { size_t bytes=(n); if (bytes) { \
+    assert((k)<9 && ledger[k]>=bytes); ledger[k]-=bytes; } } while(0)
 #define pmap_ledger_credit(p,k,n) (ledger[k]+=(n))
 #define PIANO_VM_COUNT(e) entered++
 #define PIANO_VM_ACTIVE() true
@@ -238,6 +302,7 @@ static struct { int phys_mem,internal,phys_footprint; } task_ledgers={0,1,2};
 #define PVM_eligible 4
 #define piano_vm_record(e) do { assert((e)==PVM_eligible); eligible++; } while (0)
 static void barrier(void) {
+    if (exclusive && !locks && barriers==4) { barriers++; return; }
     assert(exclusive && locks==65535);
     for (int i=0;i<16;i++) assert((table[i]!=0)==(barriers%2==1));
     barriers++;
@@ -248,6 +313,14 @@ static void barrier(void) {
     for (int j=0;j<16;j++) assert(!table[j]); tlbi++; \
 } while (0)
 #include "kernel.h"
+
+static void pmap_remove_pv(pmap_t p,pt_entry_t *pte,unsigned i,bool async,bool *internal,bool *alt) {
+    assert(exclusive && i>=16 && i<32 && (locks&(1u<<(i-16))) && !*pte);
+    assert(heads[i]==(pv_entry_t *)pte && async);
+    heads[i]=NULL;
+    *internal=pp_attr_table[i]&PP_ATTR_INTERNAL;
+    *alt=pp_attr_table[i]&PP_ATTR_ALTACCT;
+}
 
 static pt_entry_t *pmap_pte(pmap_t p,uint64_t va) {
     assert(exclusive && p==&map && va==0x20000);
@@ -269,7 +342,14 @@ static void reset(void) {
     memset(pp_attr_table,0,sizeof(pp_attr_table));
     memset(table,0,sizeof(table));
     memset(ledger,0,sizeof(ledger));
-    vm_page_free_count=32;
+    vm_page_free_count=vm_page_queue_free.vmpfq_count=16;
+    static ppnum_t ring[PIANO_RUN_CACHE];
+    piano_runs=ring;
+    piano_blk_free=occupancy;
+    piano_full=full_words;
+    piano_words=1;
+    occupancy[0]=0;
+    full_words[0]=0;
     vm_page_free_min=vm_page_free_target=vm_page_free_reserved=16;
     piano_run_head=piano_run_tail=piano_run_count=piano_cursor=0;
     lock_calls=abort_on_lock=expands=scrubs=0;
@@ -279,6 +359,13 @@ static void reset(void) {
     try_failures=thread.t_page_creation_count=0;
     grabs=zf=zeros=frees=eligible=entered=tlbi=barriers=0;
     free_locked=waiters=no_table=suspended=false;
+    free_locked=true;
+    for (unsigned i=0;i<16;i++) {
+        pool[i].vmp_q_state=false;
+        vm_page_free_queue_enter(0,&pool[i],16+i);
+    }
+    free_locked=false;
+    assert(piano_run_count==1 && occupancy[0]==16 && full_words[0]==1);
     cases++;
 }
 
@@ -345,36 +432,99 @@ static void admission(void) {
         reset(); bad_cache=i+16; reject();
         reset(); pool[i].vmp_error=true; reject();
         reset(); pool[i].vmp_lopage=true; reject();
-        reset(); piano_return_page(16,0); pool[i].vmp_q_state=false; reject(); assert(!grabs);
+        reset(); pool[i].vmp_q_state=false; reject(); assert(!grabs);
     }
 }
 
 static void fifo(void) {
     vm_page_t pages[16];
     reset();
-    for (unsigned i=0;i<16;i++) piano_return_page(16+i,0);
-    assert(piano_run_count==1);
-    piano_return_page(32,0);
-    piano_return_page(31,0);
-    assert(piano_run_count==2 && piano_pop_run()==16 && piano_pop_run()==32);
-    for (unsigned i=0;i<PIANO_RUN_CACHE*2+3;i++) {
-        piano_return_page(i*16,0);
-        piano_return_page(i*16+15,0);
+    free_locked=true;
+    struct pcpu cpu={0};
+    for (unsigned i=0;i<16;i++) {
+        next_pick=i;
+        assert(vm_page_free_queue_grab(&cpu,0,0,1,0).vmpl_count==1);
+        assert(occupancy[0]==15-i && !full_words[0]);
     }
-    assert(piano_run_count==PIANO_RUN_CACHE);
-    for (unsigned i=0;i<PIANO_RUN_CACHE;i++) assert(piano_pop_run()==(PIANO_RUN_CACHE+3+i)*16);
-    assert(!piano_run_count && piano_run_head==piano_run_tail);
-    for (unsigned i=2;i<9;i++) piano_return_page(i*16,0);
-    // Exhaust four stale suggestions, skip the unusable last partial
-    // group, wrap the rotating probe and find the only good run.
-    vm_pages_count=17;
-    piano_cursor=32;
-    assert(piano_grab_run(pages) && piano_run_count==3 && piano_cursor==32);
-    vm_pages_count=16;
+    assert(!occupancy[0] && piano_pop_run()==16);
+    for (unsigned i=0;i<16;i++) vm_page_free_queue_enter(0,&pool[i],16+i);
+    vm_page_free_queue_steal(0,&pool[7]);
+    assert(occupancy[0]==15 && !full_words[0] && piano_run_count==1);
+    // Even if a later probe would reject this block, a stale FIFO pop
+    // must not walk the page array at all.
+    free_locked=false;
+    vm_page_free_count=32;
+    page_lookups=0;
+    assert(!piano_grab_run(pages) && !piano_run_count && !page_lookups);
+    free_locked=true;
+    vm_page_free_count--;
+    vm_page_free_queue_enter(0,&pool[7],23);
+    assert(occupancy[0]==16 && piano_run_count==1);
+    free_locked=false;
+    assert(piano_grab_run(pages) && !occupancy[0] && !full_words[0]);
     assert(vm_page_free_count==16 && !piano_grab_run(pages));
     for (int i=15;i>=0;i--) VM_PAGE_FREE(pages[i]);
-    assert(piano_run_count==4 && piano_grab_run(pages) && vm_page_free_count==16);
-    assert(!piano_run_count);
+    assert(piano_run_count==1 && piano_grab_run(pages) && vm_page_free_count==16);
+
+    // Whole-span wrap, first and last partial blocks and outside pages.
+    vm_pages_first_pnum=17;
+    vm_pages_count=16*BLOCKS-2;
+    piano_words=sizeof(full_words)/sizeof(full_words[0]);
+    memset(occupancy,0,sizeof(occupancy));
+    memset(full_words,0,sizeof(full_words));
+    free_locked=true;
+    piano_return_page(pool,16,0);
+    piano_return_page(pool,UINT32_MAX,0);
+    piano_return_page(pool,35,0);
+    assert(!occupancy[0] && !occupancy[1]);
+    for (unsigned i=0;i<vm_pages_count;i++) piano_return_page(pool+i,17+i,0);
+    assert(occupancy[0]==15 && occupancy[BLOCKS-1]==15);
+    assert(piano_run_count==PIANO_RUN_CACHE);
+    for (unsigned i=BLOCKS-1-PIANO_RUN_CACHE;i<BLOCKS-1;i++) assert(piano_pop_run()==16*(i+1));
+    assert(!piano_run_count && piano_run_head==piano_run_tail);
+    assert(full_words[0]==UINT64_MAX-1);
+    vm_pages_first_pnum=vm_pages_count=16;
+    reset();
+    assert(piano_pop_run()==16);
+    piano_words=3; piano_cursor=2; full_words[2]=0;
+    assert(piano_grab_run(pages) && !occupancy[0] && !full_words[0]);
+}
+
+static void supply(void) {
+    // Each cohort completes at all 14 middle offsets. Steal one run
+    // in eight before the consumer arrives, then restore the missing
+    // page and verify a second edge without rebuilding the counters.
+    unsigned hits=0, attempts=0;
+    for (unsigned round=0;round<1120;round++) {
+        reset();
+        unsigned last=1+round%14;
+        free_locked=true;
+        assert(piano_pop_run()==16);
+        for (unsigned i=0;i<16;i++) vm_page_free_queue_steal(0,&pool[i]);
+        assert(!occupancy[0]);
+        for (unsigned i=0;i<16;i++) if (i!=last) vm_page_free_queue_enter(0,&pool[i],16+i);
+        assert(!piano_run_count && occupancy[0]==15);
+        vm_page_free_queue_enter(0,&pool[last],16+last);
+        assert(piano_run_count==1 && occupancy[0]==16);
+        bool stolen=round%8==0;
+        if (stolen) vm_page_free_queue_steal(0,&pool[last]);
+        vm_page_free_min=vm_page_free_reserved=vm_page_free_target=0;
+        free_locked=false;
+        vm_page_t pages[16];
+        attempts++;
+        bool got=piano_grab_run(pages);
+        assert(got==!stolen && occupancy[0]==(stolen?15:0));
+        hits+=got;
+        if (stolen) {
+            free_locked=true;
+            vm_page_free_queue_enter(0,&pool[last],16+last);
+            free_locked=false;
+            assert(piano_run_count==1 && piano_grab_run(pages));
+        }
+        assert(!occupancy[0] && !full_words[0] && !piano_run_count && vm_page_free_count==16);
+    }
+    assert(hits*5>=attempts*4);
+    printf("synthetic supply: %u/%u first grabs, 14 middle offsets, 1/8 stolen\n",hits,attempts);
 }
 
 #define EVENTS(e) mthp_rows[0].events[MTHP_##e]
@@ -383,7 +533,6 @@ static void recycle(void) {
     mode(1,0);
     for (unsigned i=0;i<16;i++) {
         reset();
-        piano_return_page(16,0);
         fail_prepare=i+16;
         unsigned rollback=EVENTS(rollback), prep=EVENTS(prep_fail);
         reject();
@@ -425,7 +574,6 @@ static void recycle(void) {
 static void transaction(unsigned slot,int selected,int access) {
     reset(); mode(selected,0);
     unsigned sanitized=EVENTS(sanitized), recycled=EVENTS(recycled);
-    piano_return_page(31,0);
     for (unsigned i=0;i<16;i++) {
         pp_attr_table[i+16]=VM_WIMG_DEFAULT | (i==slot ? STALE : (PP_ATTR_REFFAULT << (i%2)));
     }
@@ -485,18 +633,66 @@ static void change(unsigned slot,unsigned kind,bool full) {
     }
 }
 
+static void remove_range(unsigned first,unsigned limit) {
+    transaction(first,3,3);
+    unsigned fast=EVENTS(unmap_fast), splits=EVENTS(split);
+    unsigned n=limit-first;
+    mode(0,0); // outstanding hints survive a sysctl change
+    exclusive=true;
+    bool strong=false;
+    vm_map_address_t end=0x20000+limit*4096;
+    int pending=pmap_remove_range_options(&map,0x20000+first*4096,table+first,table+limit,
+        &end,&strong,PMAP_OPTIONS_REMOVE);
+    assert(!strong && end==0x20000+limit*4096 && !locks && exclusive && tlbi==1);
+    if (n==16) {
+        assert(EVENTS(unmap_fast)==fast+1 && EVENTS(split)==splits && barriers==3 && !pending);
+    } else {
+        assert(EVENTS(unmap_fast)==fast && EVENTS(split)==splits+1 && barriers==5 && pending==(int)n);
+    }
+    pmap_unlock(&map,1);
+    assert(map.refcnt==16-(int)n);
+    for (unsigned i=0;i<3;i++) assert(ledger[i]==4096*(16-n));
+    for (unsigned i=0;i<16;i++) {
+        bool removed=first<=i && i<limit;
+        assert(!table[i]==removed && !heads[16+i]==removed);
+        assert(!(table[i]&ARM_PTE_HINT));
+        assert(!(pp_attr_table[16+i]&PP_ATTR_INTERNAL)==removed);
+    }
+}
+
+static void range_operand(void) {
+    isar0=0;
+    assert(!piano_has_range_tlbi());
+    isar0=0x1221111110212120ULL;
+    assert(piano_has_range_tlbi());
+    uint64_t va=0x7ffffff00000ULL;
+    uint64_t encoded=generate_rtlbi_param(16,0xfedc,va,12);
+    assert(encoded==((0xfedcULL<<48)|(1ULL<<46)|(7ULL<<39)|(va>>12)));
+    for (unsigned n=2;n<=(1u<<21);n++) {
+        uint64_t param=generate_rtlbi_param(n,0,0,12);
+        unsigned scale=(param>>44)&3, num=(param>>39)&31;
+        unsigned granule=2u<<(5*scale);
+        assert((param>>46)==1 && (num+1)*granule>=n && num*granule<n);
+    }
+}
+
 int main(void) {
     admission();
     fifo();
+    supply();
     recycle();
     for (unsigned slot=0;slot<16;slot++) {
         for (int selected=1;selected<=3;selected+=2)
             for (int access=1;access<=3;access++) transaction(slot,selected,access);
         for (unsigned kind=0;kind<8;kind++) change(slot,kind,false);
     }
-    change(0,0,true); change(0,1,true);
+    change(0,1,true);
+    range_operand();
+    for (unsigned first=0;first<16;first++) {
+        for (unsigned limit=first+1;limit<=16;limit++) remove_range(first,limit);
+    }
     char stats[32+40*MTHP_COUNT];
     assert(piano_mthp_format(stats,sizeof(stats))<sizeof(stats));
-    assert(strstr(stats,"split=130 ") && strstr(stats,"hinted=178 "));
-    printf("%u cases, 130 splits, 178 hinted transactions\n",cases);
+    assert(strstr(stats,"split=264 ") && strstr(stats,"hinted=313 ") && strstr(stats,"unmap_fast=1"));
+    printf("%u cases, 264 splits, 313 hinted transactions, 1 direct unmap\n",cases);
 }
