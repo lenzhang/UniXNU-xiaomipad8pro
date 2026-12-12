@@ -135,7 +135,7 @@ struct Peer {
   bool rejectArp = false, reportArpOnStop = false, errorCloseAck = false, errorBitstreamStart = false;
   bool reorderFirstBatch = false, zeroRawTimestamps = false, wrongRawIndex = false;
   bool streaming = false, dropOpenAck = false, wrongStartPort = false, dropResumeAck = false;
-  bool infoLast = false, errorResume = false;
+  bool infoLast = false, deferLast = false, errorResume = false;
   std::vector<uint8_t> joinedIdr, inter;
   OutputReply firstOutput = OutputReply::Normal;
   StopReturn stopReturn = StopReturn::Normal;
@@ -312,7 +312,7 @@ struct Peer {
         out[7] = 0;
         out[10] = infoLast ? 0 : kFlagLast;
         r.push_back(packet(Buffers, 1, PortBitstream, 5, out));
-        if (infoLast) r.push_back(packet(0x06000006, 2, PortBitstream, 0));
+        if (infoLast && !deferLast) r.push_back(packet(0x06000006, 2, PortBitstream, 0));
       }
       reply(r);
       return 0;

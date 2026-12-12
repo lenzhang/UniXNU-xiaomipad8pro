@@ -183,7 +183,13 @@ static void cqStream()
     pattern(g, i, [&](uint32_t at, uint8_t value) { raw[at] = value; });
     assert(!tx.submitStream(raw.data(), g.rawBytes, frameNs(i, 30)));
     const bool drain = i == 29 || i == 59;
+    peer.deferLast = i == 59;
     if (drain) assert(!tx.drainStream());
+    if (peer.deferLast) {
+      assert(!tx.pump() && tx.r.drainAck && !tx.r.last && !tx.streamDrained());
+      assert(tx.r.empty == 2 && tx.r.fbd == 60);
+      peer.reply({peer.packet(0x06000006, 2, PortBitstream, 0)});
+    }
     assert(!tx.pump() && tx.streamDrained() == drain);
     uint32_t size;
     uint64_t timestamp;

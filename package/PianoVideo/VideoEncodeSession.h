@@ -251,9 +251,9 @@ public:
     if (!v[7]) {
       b->queued = false;
       ++r.empty;
-      // DRAIN_LAST may be a separate information packet (pass 1).
-      // An empty return is never a picture or evidence of LAST by itself.
-      if (!(drainSent && r.last) && !cleanup) fail(kErrHfi, Buffers, v[10], p[4]);
+      // DRAIN_LAST can also arrive in a later message. Return this slot,
+      // but never count an empty descriptor as a picture or as LAST.
+      if (!drainSent && !cleanup) fail(kErrHfi, Buffers, v[10], p[4]);
       return;
     }
     if (streaming) {
