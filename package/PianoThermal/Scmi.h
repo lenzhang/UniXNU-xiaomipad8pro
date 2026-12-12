@@ -595,7 +595,10 @@ inline FastChannel mapFastChannel(const FastChannelDesc &desc, Map map, Unmap un
   uintptr_t db = 0;
   if (desc.hasDoorbell) {
     db = map(desc.dbAddr, desc.dbWidth);
-    if (!db) unmap(desc.chanAddr);
+    if (!db) {
+      unmap(desc.chanAddr);
+      return {};
+    }
   }
   fc.chan = reinterpret_cast<volatile uint32_t *>(chan);
   fc.db = reinterpret_cast<volatile void *>(db);
@@ -607,6 +610,16 @@ inline FastChannel mapFastChannel(const FastChannelDesc &desc, Map map, Unmap un
   if (db) unmap(desc.dbAddr);
   unmap(desc.chanAddr);
   return FastChannel{};
+}
+
+// As for LEVEL_GET over the mailbox, unknown keys are not usable samples.
+inline bool fastLevelGet(const FastChannel &fc, const Domain &d, int &index)
+{
+  if (!fc.ready()) return false;
+  const uint32_t key = *fc.chan;
+  ioBarrier();
+  index = indexOfKey(d, key);
+  return index >= 0;
 }
 
 inline bool fastLevelSet(FastChannel &fc, const Domain &d, unsigned index, uint64_t nowUs)

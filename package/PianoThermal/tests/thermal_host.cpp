@@ -720,7 +720,7 @@ struct Cpucp {
   // CPUCP DCVS page further down). The fake mapper counts its calls and keeps the live mappings, as the kext's two IOMemoryMap slots do (its virtual
   // addresses are tokens: nothing is dereferenced through them).
   struct FakeMap {
-    unsigned maps = 0, unmaps = 0;
+    unsigned maps = 0, unmaps = 0, attempts = 0;
     std::map<uint64_t, uint32_t> live;        // pa -> bytes
     std::map<uint64_t, uintptr_t> va;         // pa -> the virtual address returned
     scmi::FastChannel mapped;
@@ -728,13 +728,14 @@ struct Cpucp {
     uint64_t failPa = 0;                      // the address whose mapping fails
     uintptr_t map(uint64_t pa, uint32_t bytes)
     {
-      ++maps;
+      ++attempts;
       if (pa == failPa) return 0;
+      ++maps;
       live[pa] = bytes;
       va[pa] = 0x1000 + 0x100 * va.size();
       return va[pa];
     }
-    void unmap(uint64_t pa) { ++unmaps; live.erase(pa); }
+    void unmap(uint64_t pa) { CHECK(live.erase(pa) == 1); ++unmaps; }
     void release() { unmaps += unsigned(live.size()); live.clear(); }   // the kext's free(): both slots
   };
   auto fakeStorage = std::make_unique<FakeMap>();
@@ -792,12 +793,12 @@ struct Cpucp {
   fake.failPa = desc.dbAddr;
   map(desc);
   // the channel mapped (one more map call) and was released again: nothing stays mapped, every map was released once
-  CHECK(!mapped.ready() && fake.maps == 6 && fake.live.empty() && !refused);
+  CHECK(!mapped.ready() && fake.attempts == 6 && fake.maps == 5 && fake.live.empty() && !refused);
   CHECK(fake.unmaps == fake.maps);
   fake.failPa = 0;
   scmi::FastChannelDesc noDesc{};
   map(noDesc);
-  CHECK(!mapped.ready() && fake.maps == 6 && fake.unmaps == fake.maps && !refused && fake.live.empty());
+  CHECK(!mapped.ready() && fake.attempts == 6 && fake.maps == 5 && fake.unmaps == fake.maps && !refused && fake.live.empty());
 
   const auto checkDcvsPage = [&]() __attribute__((noinline)) {
     // The CPUCP DCVS page: the one page the CPUCP firmware itself named (pad1, 2026-12-08: DESCRIBE_FASTCHANNEL gave channel 0x17842040

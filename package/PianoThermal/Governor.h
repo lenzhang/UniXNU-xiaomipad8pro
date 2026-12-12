@@ -278,6 +278,10 @@ class PerfMaxLease {
     }
   }
 
+  // The poll thread handles expiration. A scheduler callback must never
+  // spin on a lease update or override a newly installed maximum request.
+  bool pending() const { return (load() >> 2) != 0; }
+
   bool active(uint64_t nowMs)
   {
     uint64_t old = load();
