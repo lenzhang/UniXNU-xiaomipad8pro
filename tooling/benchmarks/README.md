@@ -6,6 +6,13 @@ The qualification kit runs on the tablet's macOS (host-checkable with `--check` 
   known-answer kernel per optional ISA family behind a SIGILL guard (TESTED_EL0; `--probe-el0` also tries the
   unadvertised ones), then measures SIMD/crypto Gop/s, LSE core-pair latency and STREAM Copy/Scale/Add/Triad
   (single thread and all `--threads`). `--json [FILE]`, `--quick`, `--self-test`; header comment has the full list.
+  Version 1.1 prints `CLOCK` even with `--no-throughput --no-lse --no-stream`. A solo sample precedes pool
+  creation. Each worker warms for 25 ms then times nine 200,000-add chains using Mach ticks. Best and median
+  MHz assume one cycle per dependent add. Worker numbers do not identify CPUs. Migration, interrupts and
+  clock changes can affect results. The best solo TPUT trial includes adjacent `pre_mhz` and `post_mhz`
+  estimates outside its timed region (best of three chains). Other workers sleep between jobs. All-thread
+  TPUT sums worker rates. Compare like versions because 1.0 kept idle workers spinning and counted twice
+  the actual BF16 BFMMLA FLOPs. Use the kernel clock sweep in docs/drivers/thermal.md for CPU attribution.
   Build: `clang -arch arm64 -O3 -o oryon_isa_stream_bench oryon_isa_stream_bench.c`.
 - `qualify-pad2-3d-and-creator-bench.sh`: `--check`, `--self-test`, `--run`. `--run` SIGSTOPs VS Code, the aerial
   wallpaper extension and Spotlight (continued on EXIT, `--restore FILE` after a kill), samples

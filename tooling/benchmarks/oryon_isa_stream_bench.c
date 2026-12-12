@@ -5,11 +5,11 @@
 //   ADVERTISED   what the kernel says: every sysctl under hw.optional (the hw.optional.arm.FEAT_* names and the legacy
 //                hw.optional.* spellings), enumerated at run time and read one by one.
 //   TESTED_EL0   what this process may really execute: each optional family runs a known-answer kernel at EL0 behind a
-//                SIGILL/SIGBUS/SIGSEGV sigsetjmp guard, on every thread of a pool at once (all cores, so both clusters), and
+//                SIGILL/SIGBUS/SIGSEGV sigsetjmp guard, on every thread of a pool at once, and
 //                the answer is compared with a scalar C reference. pass = the answer matches; exec = the instruction ran but has
 //                no answer to compare (sb, ldapr, ...); mismatch = it ran and the answer is wrong; SIGILL = trapped; skipped =
 //                not advertised and --probe-el0 was not given. A kernel runs its throughput loop only after pass or exec.
-//   THROUGHPUT   Gop/s of the SIMD and crypto families, the LSE round-trip latency between every pair of cores, and STREAM
+//   THROUGHPUT   Gop/s of the SIMD and crypto families, the LSE round-trip latency between every pair of workers, and STREAM
 //                Copy/Scale/Add/Triad on one thread and on all threads (GB/s, decimal).
 // Limits, on purpose: no SVE/SME (streaming mode is not enabled), LSE2 and DIT are advertised-only (their tests are
 // multi-copy-atomicity and interrupt-latency measurements, not one instruction), and the cluster of a thread is inferred from
@@ -46,7 +46,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "1.0"
+#define VERSION "1.1"
 #define NELEM(a) (sizeof(a) / sizeof((a)[0]))
 
 /* The integrated assembler checks inline asm against the features of the command line, not against the target attribute
@@ -1272,7 +1272,7 @@ static void run_probes(struct kjob *j, const struct optlist *list, int nth, int 
   for (int t = 1; t < j->nth; ++t) {
     args[t].j = j;
     args[t].idx = t;
-    pthread_create(&tid[t], NULL, kat_thread, &args[t]);
+    if (pthread_create(&tid[t], NULL, kat_thread, &args[t])) { j->nth = t; break; }
   }
   __atomic_store_n(&j->go, 1, __ATOMIC_RELEASE);
   kat_worker(j, 0);
@@ -1280,29 +1280,36 @@ static void run_probes(struct kjob *j, const struct optlist *list, int nth, int 
 }
 
 /* ---- the worker pool ------------------------------------------------------------------------------------------------------ */
-/* Persistent worker threads, the calling thread among them as worker 0. pool_run hands every worker the same task; each
+/* Park between jobs. Spinning here turned each nominal solo trial into a full-pool load.
+ * Persistent worker threads, the calling thread among them as worker 0. pool_run hands every worker the same task; each
  * worker times its own interval, so an aggregate is n times the mean per-worker rate and start-up jitter does not count. */
+struct pool_arg { struct pool *p; int idx; };
 struct pool {
   int n, seq, done;
+  pthread_mutex_t lock;
+  pthread_cond_t start, finished;
   void (*fn)(void *targ, int idx);
   void *targ;
   pthread_t tid[MAXTHREADS];
-  struct { struct pool *p; int idx; } arg[MAXTHREADS];
+  struct pool_arg arg[MAXTHREADS];
 };
 
 static void *pool_thread(void *p_)
 {
-  struct pool *p = ((struct { struct pool *p; int idx; } *)p_)->p;
-  const int idx = ((struct { struct pool *p; int idx; } *)p_)->idx;
+  struct pool *p = ((struct pool_arg *)p_)->p;
+  const int idx = ((struct pool_arg *)p_)->idx;
   int seen = 0;
+  pthread_mutex_lock(&p->lock);
   for (;;) {
-    int s;
-    while ((s = __atomic_load_n(&p->seq, __ATOMIC_ACQUIRE)) == seen) __asm__ volatile("yield");
-    if (s < 0) break;
-    seen = s;
+    while (p->seq == seen) pthread_cond_wait(&p->start, &p->lock);
+    if (p->seq < 0) break;
+    seen = p->seq;
+    pthread_mutex_unlock(&p->lock);
     p->fn(p->targ, idx);
-    __atomic_fetch_add(&p->done, 1, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&p->lock);
+    if (++p->done == p->n - 1) pthread_cond_signal(&p->finished);
   }
+  pthread_mutex_unlock(&p->lock);
   return NULL;
 }
 
@@ -1310,6 +1317,9 @@ static void pool_start(struct pool *p, int n)
 {
   memset(p, 0, sizeof *p);
   p->n = n;
+  pthread_mutex_init(&p->lock, NULL);
+  pthread_cond_init(&p->start, NULL);
+  pthread_cond_init(&p->finished, NULL);
   for (int t = 1; t < n; ++t) {
     p->arg[t].p = p;
     p->arg[t].idx = t;
@@ -1319,19 +1329,29 @@ static void pool_start(struct pool *p, int n)
 
 static void pool_run(struct pool *p, void (*fn)(void *, int), void *targ)
 {
+  pthread_mutex_lock(&p->lock);
   p->fn = fn;
   p->targ = targ;
-  __atomic_store_n(&p->done, 0, __ATOMIC_RELAXED);
-  const int s = __atomic_load_n(&p->seq, __ATOMIC_RELAXED) + 1;
-  __atomic_store_n(&p->seq, s, __ATOMIC_RELEASE);
+  p->done = 0;
+  ++p->seq;
+  pthread_cond_broadcast(&p->start);
+  pthread_mutex_unlock(&p->lock);
   fn(targ, 0);
-  while (__atomic_load_n(&p->done, __ATOMIC_ACQUIRE) != p->n - 1) __asm__ volatile("yield");
+  pthread_mutex_lock(&p->lock);
+  while (p->done != p->n - 1) pthread_cond_wait(&p->finished, &p->lock);
+  pthread_mutex_unlock(&p->lock);
 }
 
 static void pool_stop(struct pool *p)
 {
-  __atomic_store_n(&p->seq, -1, __ATOMIC_RELEASE);
+  pthread_mutex_lock(&p->lock);
+  p->seq = -1;
+  pthread_cond_broadcast(&p->start);
+  pthread_mutex_unlock(&p->lock);
   for (int t = 1; t < p->n; ++t) pthread_join(p->tid[t], NULL);
+  pthread_cond_destroy(&p->finished);
+  pthread_cond_destroy(&p->start);
+  pthread_mutex_destroy(&p->lock);
   p->n = 0;
 }
 
@@ -1410,8 +1430,8 @@ static const struct tkernel kTput[] = {
   { "fp32_fmla", "AdvSIMD", "FLOP", 512, t_fp32 },          /* 64 x 4 lanes x 2 */
   { "fp16_fmul", "FP16", "FLOP", 512, t_fp16mul },          /* 64 x 8 lanes */
   { "fp16_fmla", "FP16-FML", "FLOP", 1024, t_fp16fmla },    /* 64 x 8 lanes x 2 */
-  { "bf16_bfdot", "BF16", "FLOP", 1024, t_bfdot },          /* 64 x 2 products x 2 */
-  { "bf16_bfmmla", "BF16", "FLOP", 4096, t_bfmmla },        /* 64 x 16 products x 2 */
+  { "bf16_bfdot", "BF16", "FLOP", 1024, t_bfdot },          /* 64 x 4 lanes x 2 products x 2 */
+  { "bf16_bfmmla", "BF16", "FLOP", 2048, t_bfmmla },        /* 64 x 16 products x 2 */
   { "i8mm_smmla", "I8MM", "OP", 4096, t_smmla },            /* 64 x 32 products x 2 */
   { "dotprod_udot", "DotProd", "OP", 2048, t_udot },        /* 64 x 16 products x 2 */
   { "aes128", "AES", "BYTE", 102.4, t_aes },                /* 64 aese / 10 rounds per block x 16 bytes */
@@ -1488,15 +1508,64 @@ static uint32_t calibrate(void (*run)(uint8_t *, uint32_t), uint8_t *buf, double
   }
 }
 
-struct tresult { const struct tkernel *k; int ok; struct timing one, all; };
+/* Match PianoThermal chainMhz. Assume one cycle per dependent ADD. No counter
+ * reads or timer calls inside the chain. Workers are unbound, even in solo runs. */
+enum { ADD_CYCLES = 200000 };
+static double chain_rate(uint64_t ticks, mach_timebase_info_data_t tb)
+{
+  return ticks ? ADD_CYCLES * 1000.0 * tb.denom / ((double)ticks * tb.numer) : 0;
+}
+
+static double chain_mhz(void)
+{
+  mach_timebase_info_data_t tb;
+  mach_timebase_info(&tb);
+  uint64_t x = 0;
+  const uint64_t start = mach_absolute_time();
+  for (unsigned i = 0; i < ADD_CYCLES / 1000; ++i)
+    __asm__ volatile(".rept 1000\n\tadd %0, %0, #1\n\t.endr" : "+r"(x) :: "memory");
+  const uint64_t ticks = mach_absolute_time() - start;
+  return x == ADD_CYCLES ? chain_rate(ticks, tb) : 0;
+}
+
+static double clock_mhz(void)
+{
+  double best = 0;
+  for (int i = 0; i < 3; ++i) {
+    const double mhz = chain_mhz();
+    if (mhz > best) best = mhz;
+  }
+  return best;
+}
+
+struct clkwork { double mhz[MAXTHREADS], median[MAXTHREADS]; };
+static void clock_worker(void *arg, int idx)
+{
+  struct clkwork *w = arg;
+  struct timing runs = { .n = 9 };
+  const double until = now_s() + 0.025;
+  do { (void)chain_mhz(); } while (now_s() < until);
+  for (int i = 0; i < runs.n; ++i) runs.v[i] = chain_mhz();
+  w->mhz[idx] = timing_best(&runs);
+  w->median[idx] = timing_median(&runs);
+}
+
+struct tresult { const struct tkernel *k; int ok; struct timing one, all; double pre_mhz, post_mhz; };
 
 static void tput_measure(struct pool *pool, struct twork *w, struct tresult *r, int repeat, double budget)
 {
   r->one.n = r->all.n = 0;
   if (!r->ok) return;
+  tbuf_init(w->buf, 0);
   w->iters = calibrate(w->k->run, w->buf, budget);
   for (int i = 0; i < repeat; ++i) {
+    const double pre = clock_mhz();
     twork_run(w, 0);
+    const double post = clock_mhz();
+    if (!i || w->rate[0] > timing_best(&r->one)) {
+      r->pre_mhz = pre;
+      r->post_mhz = post;
+    }
     r->one.v[r->one.n++] = w->rate[0];
     pool_run(pool, twork_run, w);
     double sum = 0;
@@ -1533,28 +1602,6 @@ static int tput_sanity(void)
   return bad;
 }
 
-/* ---- clock estimate ------------------------------------------------------------------------------------------------------- */
-/* A dependent add chain retires one add per cycle on Oryon and on the Apple cores, so adds per second is the clock. */
-static double clock_mhz(double budget)
-{
-  uint64_t x = 0, total = 0;
-  const double t0 = now_s();
-  double dt;
-  do {
-    __asm__ volatile(".rept 16384\n\tadd %0, %0, #1\n\t.endr" : "+r"(x) :: "cc");
-    total += 16384;
-    dt = now_s() - t0;
-  } while (dt < budget);
-  return (double)total / dt / 1e6;
-}
-
-struct clkwork { double mhz[MAXTHREADS]; double budget; };
-static void clock_worker(void *arg, int idx)
-{
-  struct clkwork *w = arg;
-  w->mhz[idx] = clock_mhz(w->budget);
-}
-
 /* The clock classes of the pool: 1 when every thread measures one clock, 2 when a gap wider than 8 % splits them. */
 static int clock_classes(const double *mhz, int n, double *threshold)
 {
@@ -1565,7 +1612,7 @@ static int clock_classes(const double *mhz, int n, double *threshold)
   int at = 0;
   for (int i = 1; i < n; ++i)
     if (s[i] - s[i - 1] > gap) { gap = s[i] - s[i - 1]; at = i; }
-  if (n < 2 || gap < s[at - 1] * 0.08) return 1;
+  if (!at || gap < s[at - 1] * 0.08) return 1;
   *threshold = (s[at] + s[at - 1]) / 2;
   return 2;
 }
@@ -1620,7 +1667,6 @@ static void lse_worker(void *arg, int idx)
   if (partner < 0) return;
   uint64_t *mine = w->line + idx * LSE_STRIDE, *peer = w->line + partner * LSE_STRIDE;
   const int initiator = idx < partner;
-  lse_store_rel(mine, 0);
   const double t0 = now_s();
   for (uint32_t k = 1; k <= (uint32_t)w->iters; ++k) {
     if (initiator) {
@@ -1653,11 +1699,13 @@ static void lse_measure(struct pool *pool, struct lsework *w, int repeat, double
   for (int r = 0; r < rounds; ++r) {
     w->round = r;
     w->iters = 2000;
+    memset(w->line, 0, sizeof w->line);
     pool_run(pool, lse_worker, w);
     const double per = lse_pair_mean(w, n, r);
     for (int i = 0; i < repeat; ++i) {
       const double want = budget * 1e9 / (per > 0 ? per : 200.0);
       w->iters = (uint32_t)(want < 1000 ? 1000 : want > 5e6 ? 5e6 : want);
+      memset(w->line, 0, sizeof w->line);
       pool_run(pool, lse_worker, w);
       for (int a = 0; a < n; ++a) {
         const int b = lse_partner(a, r, n);
@@ -1905,7 +1953,13 @@ static int self_test(void)
   uint8_t sbox[256];
   aes_sbox(sbox);
   bad += check("aes_sbox_entries", sbox[0] == 0x63 && sbox[1] == 0x7c && sbox[0x53] == 0xed && sbox[0xff] == 0x16);
-  const double mhz = clock_mhz(0.01);
+  const double mhz = clock_mhz();
+  const mach_timebase_info_data_t tb = { 125, 3 };
+  bad += check("clock_chain_timebase", chain_rate(1200, tb) == 4000 && chain_rate(0, tb) == 0);
+  double split = 0;
+  const double flat[] = { 3500, 3500 }, mixed[] = { 3500, 4300 };
+  bad += check("clock_classes", clock_classes(flat, 2, &split) == 1 &&
+               clock_classes(mixed, 2, &split) == 2 && split == 3900);
   fprintf(g_log, "SELFTEST clock_chain_mhz %.0f\n", mhz);
   bad += check("clock_chain_plausible", mhz > 100.0 && mhz < 20000.0);
   bad += check("throughput_kernels_exact", tput_sanity() == 0);
@@ -1990,6 +2044,7 @@ struct results {
   int worst[NPROBES], good[NPROBES];
   struct tresult tr[NTKERNEL];
   int have_lse, classes, st_ran, st_failed;
+  struct clkwork solo, parallel;
   double threshold, clk[MAXTHREADS];
   struct lsework *lse;
   int have_stream;
@@ -2040,13 +2095,18 @@ static void report(struct buf *t, struct buf *j, struct results *r, const struct
     bput(t, "\n", 1);
   }
   for (size_t i = 0; i < r->list->n; ++i) bfmt(t, "OPT %s=%s\n", r->list->v[i].name, r->list->v[i].value);
+  bfmt(t, "CLOCK threads=1 worker=0 adds=%d best_mhz=%.1f median_mhz=%.1f\n",
+       ADD_CYCLES, r->solo.mhz[0], r->solo.median[0]);
+  for (int i = 0; n > 1 && i < n; ++i)
+    bfmt(t, "CLOCK threads=%d worker=%d adds=%d best_mhz=%.1f median_mhz=%.1f\n",
+         n, i, ADD_CYCLES, r->parallel.mhz[i], r->parallel.median[i]);
   if (!o->no_tput)
     for (int k = 0; k < NTKERNEL; ++k) {
       const struct tresult *x = &r->tr[k];
       if (!x->ok) { bfmt(t, "TPUT name=%s unit=%s status=skip reason=%s-not-pass\n", x->k->name, x->k->unit, x->k->family); continue; }
-      bfmt(t, "TPUT name=%s unit=%s threads=1 gops_best=%.4f gops_median=%.4f gbs_best=%.4f status=ok\n",
+      bfmt(t, "TPUT name=%s unit=%s threads=1 gops_best=%.4f gops_median=%.4f gbs_best=%.4f status=ok pre_mhz=%.1f post_mhz=%.1f\n",
            x->k->name, x->k->unit, timing_best(&x->one) / 1e9, timing_mid(&x->one) / 1e9,
-           strcmp(x->k->unit, "BYTE") == 0 ? timing_best(&x->one) / 1e9 : 0.0);
+           strcmp(x->k->unit, "BYTE") == 0 ? timing_best(&x->one) / 1e9 : 0.0, x->pre_mhz, x->post_mhz);
       bfmt(t, "TPUT name=%s unit=%s threads=%d gops_best=%.4f gops_median=%.4f gbs_best=%.4f status=ok\n",
            x->k->name, x->k->unit, n, timing_best(&x->all) / 1e9, timing_mid(&x->all) / 1e9,
            strcmp(x->k->unit, "BYTE") == 0 ? timing_best(&x->all) / 1e9 : 0.0);
@@ -2122,7 +2182,12 @@ static void report(struct buf *t, struct buf *j, struct results *r, const struct
     }
     bs(j, "]}");
   }
-  bs(j, "],\"throughput\":");
+  bfmt(j, "],\"clock\":{\"adds\":%d,\"solo\":{\"best_mhz\":%.1f,\"median_mhz\":%.1f},\"workers\":[",
+       ADD_CYCLES, r->solo.mhz[0], r->solo.median[0]);
+  for (int i = 0; n > 1 && i < n; ++i)
+    bfmt(j, "%s{\"worker\":%d,\"best_mhz\":%.1f,\"median_mhz\":%.1f}",
+         i ? "," : "", i, r->parallel.mhz[i], r->parallel.median[i]);
+  bs(j, "]},\"throughput\":");
   if (o->no_tput) bs(j, "null");
   else {
     bs(j, "[");
@@ -2137,9 +2202,9 @@ static void report(struct buf *t, struct buf *j, struct results *r, const struct
       bs(j, ",\"family\":");
       bjson_str(j, x->k->family);
       if (!x->ok) { bs(j, ",\"status\":\"skip\"}"); continue; }
-      bfmt(j, ",\"status\":\"ok\",\"one_thread\":{\"gops_best\":%.6f,\"gops_median\":%.6f,\"gbs_best\":%.6f},"
+      bfmt(j, ",\"status\":\"ok\",\"one_thread\":{\"gops_best\":%.6f,\"gops_median\":%.6f,\"gbs_best\":%.6f,\"pre_mhz\":%.1f,\"post_mhz\":%.1f},"
                "\"all_threads\":{\"threads\":%d,\"gops_best\":%.6f,\"gops_median\":%.6f,\"gbs_best\":%.6f}}",
-           timing_best(&x->one) / 1e9, timing_mid(&x->one) / 1e9, byte ? timing_best(&x->one) / 1e9 : 0.0, n,
+           timing_best(&x->one) / 1e9, timing_mid(&x->one) / 1e9, byte ? timing_best(&x->one) / 1e9 : 0.0, x->pre_mhz, x->post_mhz, n,
            timing_best(&x->all) / 1e9, timing_mid(&x->all) / 1e9, byte ? timing_best(&x->all) / 1e9 : 0.0);
     }
     bs(j, "]");
@@ -2211,6 +2276,11 @@ int main(int argc, char **argv)
   }
   run_probes(&r.kj, &list, o.threads, o.probe_el0);
   const int n = r.kj.nth;
+  if (n != o.threads) {
+    fprintf(stderr, "oryon: incomplete probe pool\n");
+    free(list.v);
+    return 2;
+  }
   for (int i = 0; i < NPROBES; ++i) {
     r.worst[i] = probe_worst(&r.kj, i, &r.good[i]);
     if (r.kj.adv[i] > 0 && (r.worst[i] == ST_MISMATCH || r.worst[i] == ST_TRAP)) rc = 1;   /* a regression */
@@ -2218,7 +2288,15 @@ int main(int argc, char **argv)
 
   struct pool pool;
   uint8_t *tbuf = NULL;
+  clock_worker(&r.solo, 0);  /* KAT threads joined, persistent pool not yet created */
   pool_start(&pool, n);
+  if (pool.n != n) {
+    pool_stop(&pool);
+    fprintf(stderr, "oryon: incomplete worker pool\n");
+    free(list.v);
+    return 2;
+  }
+  if (n > 1) pool_run(&pool, clock_worker, &r.parallel);
   if (!o.no_tput) {
     if (posix_memalign((void **)&tbuf, 16, (size_t)n * TBUF_BYTES) == 0) {
       struct twork w = { NULL, tbuf, 0, { 0 } };
@@ -2228,11 +2306,10 @@ int main(int argc, char **argv)
         w.k = r.tr[k].k;
         tput_measure(&pool, &w, &r.tr[k], o.repeat, o.budget);
       }
-    } else { fprintf(stderr, "oryon: no memory for the throughput buffers\n"); rc = 2; }
+    } else { fprintf(stderr, "oryon: no memory for the throughput buffers\n"); o.no_tput = 1; rc = 2; }
   }
   if (!o.no_lse && n > 1) {
     struct clkwork cw;
-    cw.budget = o.budget < 0.05 ? o.budget : 0.05;
     pool_run(&pool, clock_worker, &cw);
     memcpy(r.clk, cw.mhz, (size_t)n * sizeof *r.clk);
     r.classes = clock_classes(r.clk, n, &r.threshold);
