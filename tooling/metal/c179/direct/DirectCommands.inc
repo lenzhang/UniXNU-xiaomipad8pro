@@ -1040,7 +1040,7 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
         NAMDirectBuffer* buffer;
         NSData* bytes;
         NSUInteger offset = 0;
-        native::Buffer inlineBuffer;
+        native::InlineBytes inlineBuffer;
         DirectSceneRef scene;
     };
     std::array<BufferSlot, native::buffer_slots> _buffers;
@@ -1228,12 +1228,13 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
             native::Buffer buffer;
             size_t offset = slot.offset, length = 0;
             if (slot.bytes) {
-                if (!slot.inlineBuffer) {
-                    slot.inlineBuffer = engine.allocate(slot.bytes.length);
-                    std::memcpy(slot.inlineBuffer.contents().data(), slot.bytes.bytes, slot.bytes.length);
-                }
-                buffer = slot.inlineBuffer;
-                length = offset < buffer.size() ? buffer.size() - offset : 0;
+                if (!slot.inlineBuffer)
+                    slot.inlineBuffer = engine.copy_inline({static_cast<const std::byte*>(slot.bytes.bytes),
+                                                           slot.bytes.length});
+                if (offset >= slot.bytes.length)
+                    throw std::out_of_range("Direct inline byte offset exceeds its copy");
+                dispatch.bindings.push_back({i, {}, offset, slot.bytes.length - offset, {}, slot.inlineBuffer});
+                continue;
             } else if (slot.buffer) {
                 if (offset >= slot.buffer.length)
                     throw std::out_of_range("Direct buffer view exceeds its Metal resource");

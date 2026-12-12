@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
-// On-disk layout of one DirectShaderCache entry: a fixed 744-byte header followed
+// On-disk layout of one DirectShaderCache entry: a fixed 1304-byte header followed
 // by the ir3 binary. Integers are little-endian and every field is encoded
 // separately, so the layout never depends on the padding of struct
 // piano_direct_shader. Two SHA-256 digests cover the payload and the header.
@@ -11,10 +11,10 @@
 //        8      4   header_bytes, always sizeof(FileHeader)
 //       12      4   format_version
 //       16     32   SHA-256 cache key
-//       48    632   piano_direct_shader metadata, binary_bytes first
-//      680     32   payload_digest, SHA-256 of the ir3 binary
-//      712     32   header_digest, SHA-256 of the 712 bytes before it
-//      744   ...   ir3 binary, binary_bytes long
+//       48    1192   piano_direct_shader metadata, binary_bytes first
+//      1240     32   payload_digest, SHA-256 of the ir3 binary
+//      1272     32   header_digest, SHA-256 of the 1272 bytes before it
+//      1304   ...   ir3 binary, binary_bytes long
 
 #include "../pm4.hpp"
 
@@ -36,7 +36,7 @@
 namespace piano::a830::direct_cache_format {
 
 inline constexpr std::string_view magic = "PIR3CACH";
-inline constexpr uint32_t format_version = 3;
+inline constexpr uint32_t format_version = 4;
 inline constexpr uint32_t max_binary_bytes = 16u << 20;
 inline constexpr std::string_view entry_suffix = ".ir3cache";
 inline constexpr std::string_view temp_prefix = "tmp.";
@@ -89,7 +89,9 @@ struct takes<T, count, std::index_sequence<index...>>
 template<class T, size_t scalars, size_t bytes>
 concept unchanged = takes<T, scalars>::value && !takes<T, scalars + 1>::value && sizeof(T) == bytes;
 
-static_assert(unchanged<piano_direct_shader, 78, 640>, "piano_direct_shader changed");
+static_assert(unchanged<piano_direct_shader, 48, 1200>, "piano_direct_shader changed");
+static_assert(unchanged<piano_interval_term, 5, 8>);
+static_assert(unchanged<piano_direct_intervals, 160, 1056>);
 static_assert(unchanged<piano_direct_spec, 5, 20>, "piano_direct_spec changed");
 static_assert(unchanged<piano_direct_descriptor, 7, 28>, "piano_direct_descriptor changed");
 static_assert(unchanged<piano_direct_push_word, 4, 16>, "piano_direct_push_word changed");
@@ -146,15 +148,20 @@ struct FileHeader {
     uint8_t private_per_wave;
     uint8_t partition_axis;
     uint32_t unused_bindings;
-    uint32_t extent[PIANO_DIRECT_BINDINGS][4];
+    uint8_t roots[PIANO_DIRECT_BINDINGS];
+    uint8_t term_count;
+    struct Term {
+        uint32_t value;
+        uint8_t op, a, b, aux;
+    } terms[PIANO_INTERVAL_TERMS];
     uint8_t payload_digest[32];
     uint8_t header_digest[32];
 };
 #pragma pack(pop)
 
-static_assert(sizeof(FileHeader) == 744);
-static_assert(offsetof(FileHeader, payload_digest) == 680);
-static_assert(offsetof(FileHeader, header_digest) == 712);
+static_assert(sizeof(FileHeader) == 1304);
+static_assert(offsetof(FileHeader, payload_digest) == 1240);
+static_assert(offsetof(FileHeader, header_digest) == 1272);
 
 // Everything the dispatch path reads from the shader must stay representable and
 // inside the binary. These are the guarantees of the compiler in compiler.c.
@@ -169,6 +176,16 @@ inline bool metadata_is_valid(const FileHeader& header)
             return false;
     if (!header.subgroup_size || std::popcount(header.subgroup_size) != 1)
         return false;
+    if (header.term_count > PIANO_INTERVAL_TERMS)
+        return false;
+    for (uint8_t root : header.roots)
+        if (root != UINT8_MAX && root > header.term_count)
+            return false;
+    for (unsigned i = 0; i < header.term_count; ++i) {
+        const auto& t = header.terms[i];
+        if (t.op > PIANO_ACCESS || t.a > i || t.b > i)
+            return false;
+    }
     if (header.partition_axis > 3)
         return false;
     if (header.unused_bindings & (~header.bindings | header.writes | header.blas_slots | header.tlas_slots))
@@ -251,10 +268,12 @@ inline FileHeader encode(const piano_direct_shader& shader, std::span<const uint
     header.private_per_wave = shader.private_per_wave;
     header.partition_axis = shader.partition_axis;
     header.unused_bindings = shader.unused_bindings;
-    for (unsigned i = 0; i < PIANO_DIRECT_BINDINGS; ++i) {
-        header.extent[i][0] = shader.extent[i].end;
-        for (unsigned j = 0; j < 3; ++j)
-            header.extent[i][j + 1] = shader.extent[i].stride[j];
+    const auto& intervals = shader.intervals;
+    std::memcpy(header.roots, intervals.root, sizeof(header.roots));
+    header.term_count = intervals.count;
+    for (unsigned i = 0; i < PIANO_INTERVAL_TERMS; ++i) {
+        const auto& t = intervals.terms[i];
+        header.terms[i] = {t.value, t.op, t.a, t.b, t.aux};
     }
     return header;
 }
@@ -307,10 +326,12 @@ inline piano_direct_shader decode(const FileHeader& header)
     shader.private_per_wave = header.private_per_wave;
     shader.partition_axis = header.partition_axis;
     shader.unused_bindings = header.unused_bindings;
-    for (unsigned i = 0; i < PIANO_DIRECT_BINDINGS; ++i) {
-        shader.extent[i].end = header.extent[i][0];
-        for (unsigned j = 0; j < 3; ++j)
-            shader.extent[i].stride[j] = header.extent[i][j + 1];
+    auto& intervals = shader.intervals;
+    std::memcpy(intervals.root, header.roots, sizeof(header.roots));
+    intervals.count = header.term_count;
+    for (unsigned i = 0; i < PIANO_INTERVAL_TERMS; ++i) {
+        const auto& t = header.terms[i];
+        intervals.terms[i] = {t.value, t.op, t.a, t.b, t.aux};
     }
     return shader;
 }

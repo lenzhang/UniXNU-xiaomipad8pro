@@ -147,12 +147,25 @@ struct LinkedAirFunction {
     LinkedAirVisibility visibility;
 };
 
+// Encoder-owned copy. Never expose a writable Buffer, CPU span or GPU
+// address to the caller. Copies of this token share mutation history.
+class InlineBytes {
+public:
+    explicit operator bool() const { return bool(slice_); }
+
+private:
+    std::shared_ptr<detail::Slice> slice_;
+    friend struct detail::EngineState;
+    friend class Engine;
+};
+
 struct Binding {
     unsigned index;
     Buffer buffer;
     size_t offset;
     size_t length;
     std::shared_ptr<const rt::AccelerationStructure> acceleration_structure{};
+    InlineBytes inline_bytes{};
 };
 
 struct ThreadgroupMemory {
@@ -284,6 +297,7 @@ public:
     Engine& operator=(const Engine&) = delete;
 
     Buffer allocate(size_t bytes);
+    InlineBytes copy_inline(std::span<const std::byte> bytes);
     // Keep the owning Turnip resource alive through the native fence. These
     // bindings carry only the existing GPU address, never an extra BO mapping.
     Buffer borrow_buffer(uint64_t address, size_t bytes, std::shared_ptr<const void> owner,

@@ -128,7 +128,12 @@ Shader make_shader(uint32_t seed, size_t bytes)
     meta.bindless_samplers = 1;
     meta.bindless_images = 1;
     meta.partition_axis = 3;
-    meta.extent[7] = {32, {4, 8, 16}};
+    meta.intervals.count = 3;
+    meta.intervals.root[7] = 3;
+    meta.intervals.root[2] = UINT8_MAX;
+    meta.intervals.terms[0] = {4, PIANO_PUSH_WORD, 0, 0, 0};
+    meta.intervals.terms[1] = {0, PIANO_INLINE_WORD, 1, 0, 6};
+    meta.intervals.terms[2] = {16, PIANO_ACCESS, 2, 0, 2};
     meta.private_item_units = 2;
     meta.private_per_wave = 1;
     return shader;
@@ -138,7 +143,7 @@ Shader make_shader(uint32_t seed, size_t bytes)
 bool same_meta(const piano_direct_shader& a, const piano_direct_shader& b)
 {
     return a.partition_axis == b.partition_axis && a.unused_bindings == b.unused_bindings &&
-           !std::memcmp(a.extent, b.extent, sizeof(a.extent)) &&
+           !std::memcmp(&a.intervals, &b.intervals, sizeof(a.intervals)) &&
            a.binary_bytes == b.binary_bytes && a.instruction_units == b.instruction_units &&
            a.instruction_cache_units == b.instruction_cache_units &&
            a.subgroup_size == b.subgroup_size && std::equal(a.local, a.local + 3, b.local) &&
@@ -782,6 +787,11 @@ void test_forged_entries(const std::filesystem::path& root)
         expect_corrupt(bytes);
     };
     const std::pair<const char*, void (*)(FileHeader&)> damages[] = {
+        {"old interval layout", [](FileHeader& h) { h.format_version = 3; }},
+        {"interval count", [](FileHeader& h) { h.term_count = 255; }},
+        {"interval root", [](FileHeader& h) { h.roots[0] = 254; }},
+        {"recursive interval", [](FileHeader& h) { h.terms[0].a = 1; }},
+        {"unknown interval operation", [](FileHeader& h) { h.terms[0].op = 255; }},
         {"newer format", [](FileHeader& h) { ++h.format_version; }},
         {"longer header", [](FileHeader& h) { h.header_bytes += 4; }},
         {"zero magic", [](FileHeader& h) { std::memset(h.magic, 0, sizeof(h.magic)); }},

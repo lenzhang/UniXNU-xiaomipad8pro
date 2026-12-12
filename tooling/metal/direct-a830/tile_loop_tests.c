@@ -1467,7 +1467,8 @@ check_grid(unsigned axis, unsigned n, unsigned i, unsigned mismatch)
 }
 
 enum root_case { STATIC_ROOT, OTHER_KIND, OTHER_SINK, BAD_REMAINDER, WRONG_TABLE,
-                 RAW_LOAD, RAW_ATOMIC, POINTER_STORE, EXTRA_OFFSET, DYNAMIC_OFFSET };
+                 RAW_LOAD, RAW_ATOMIC, POINTER_STORE, EXTRA_OFFSET, DYNAMIC_OFFSET,
+                 DIRECT_READ, OFFSET_READ, SECOND_WORD, EXCESS_WORD };
 
 static nir_def *
 test_field(nir_builder *b, unsigned byte, unsigned table)
@@ -1493,22 +1494,58 @@ check_root(enum root_case kind)
    nir_def *ptr = nir_iadd(&b, base, nir_iadd(&b, off, nir_ineg(&b, rem)));
    nir_def *ok = nir_ult_imm(&b, x, 128);
    nir_def *part = nir_bcsel(&b, ok, nir_build_alu1(&b, nir_op_u2u32, low), zero);
-   nir_def *delta = nir_ishl_imm(&b, nir_u2u64(&b, nir_ushr_imm(&b, part, 2)), 2);
+   nir_def *index = nir_ushr_imm(&b, part, 2);
+   if (kind == SECOND_WORD || kind == EXCESS_WORD)
+      index = nir_iadd_imm(&b, index, kind == SECOND_WORD ? 1 : 16);
+   nir_def *delta = nir_ishl_imm(&b, nir_u2u64(&b, index), 2);
    nir_def *addr = nir_iadd(&b, nir_bcsel(&b, ok, ptr, sink), delta);
-   nir_store_global_offset(&b, x, addr, kind == EXTRA_OFFSET ? x : zero, .align_mul = 4);
+   if (kind == DIRECT_READ)
+      nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+   else if (kind >= OFFSET_READ)
+      nir_load_global_offset(&b, 1, 32, addr, zero, .align_mul = 4);
+   else
+      nir_store_global_offset(&b, x, addr, kind == EXTRA_OFFSET ? x : zero, .align_mul = 4);
    if (kind == RAW_LOAD)
       nir_load_global(&b, 1, 32, base, .align_mul = 4);
    if (kind == POINTER_STORE)
       nir_store_global_offset(&b, x, base, zero, .align_mul = 4);
    if (kind == RAW_ATOMIC)
       nir_global_atomic(&b, 32, base, x, .atomic_op = nir_atomic_op_iadd);
-   struct piano_direct_extent bounds[PIANO_DIRECT_BINDINGS] = {0};
-   uint32_t mask = bounded_root_stores(b.shader, bounds, 2);
-   if (kind == STATIC_ROOT) {
-      CHECK(mask == 2 && bounds[1].end == 32 && bounds[1].stride[0] == 32);
+   struct piano_direct_intervals bounds = {0};
+   uint32_t opaque = 2;
+   uint32_t mask = bounded_root_accesses(b.shader, &bounds, kind >= DIRECT_READ ? 0 : 2, &opaque);
+   if (kind == STATIC_ROOT || (kind >= DIRECT_READ && kind <= SECOND_WORD)) {
+      CHECK(mask == 2 && bounds.root[1] && bounds.root[1] <= bounds.count);
+      struct piano_interval_term term = bounds.terms[bounds.root[1] - 1];
+      CHECK(term.op == PIANO_ACCESS && term.aux == 128);
+      CHECK(term.value == (kind == SECOND_WORD ? (4u << 16) + 4 : 4));
    } else {
-      CHECK(!mask || bounds[1].end == UINT32_MAX);
+      CHECK(!mask || bounds.root[1] == UINT8_MAX);
+      if (!mask)
+         CHECK(opaque == UINT32_MAX);
    }
+   ralloc_free(b.shader);
+}
+
+static void
+check_offset_select(void)
+{
+   nir_builder b = fixture();
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *push = nir_load_ubo(&b, 2, 32, nir_imm_int(&b, PIANO_DIRECT_AIR_UBO),
+                                nir_imm_int(&b, 8), .align_mul = 4, .range_base = 8, .range = 8);
+   nir_def *cond = nir_ieq_imm(&b, x, 0);
+   nir_def *off = nir_bcsel(&b, cond, nir_channel(&b, push, 1), nir_imm_int(&b, 0));
+   struct piano_direct_intervals bounds = {0};
+   storage_access(&bounds, 0, nir_get_scalar(off, 0), 0, 16, b.shader->info.workgroup_size, false, 0);
+   CHECK(bounds.root[0] == 4);
+   CHECK(bounds.terms[0].op == PIANO_PUSH_WORD && bounds.terms[0].value == 3);
+   CHECK(bounds.terms[1].op == PIANO_CONSTANT && bounds.terms[1].value == 0);
+   CHECK(bounds.terms[2].op == PIANO_UNION && bounds.terms[2].a == 1 && bounds.terms[2].b == 2);
+   CHECK(bounds.terms[3].op == PIANO_ACCESS && bounds.terms[3].value == 16);
+   nir_def *bad = nir_bcsel(&b, cond, off, nir_imm_int(&b, -4));
+   storage_access(&bounds, 0, nir_get_scalar(bad, 0), 0, 16, b.shader->info.workgroup_size, false, 0);
+   CHECK(bounds.root[0] == UINT8_MAX);
    ralloc_free(b.shader);
 }
 
@@ -1572,9 +1609,10 @@ int main(void)
 {
    glsl_type_singleton_init_or_ref();
    check_lane_limit();
+   check_offset_select();
    for (unsigned fault = 0; fault <= 6; ++fault)
       check_output_merge(fault);
-   for (enum root_case kind = STATIC_ROOT; kind <= DYNAMIC_OFFSET; ++kind)
+   for (enum root_case kind = STATIC_ROOT; kind <= EXCESS_WORD; ++kind)
       check_root(kind);
    for (unsigned axis = 0; axis < 3; ++axis) {
       for (unsigned n = 1; n <= 12; ++n)
