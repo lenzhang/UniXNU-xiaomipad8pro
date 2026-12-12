@@ -545,6 +545,23 @@ void mrt(std::span<const uint8_t> library)
     f.submit(commands);
 }
 
+void constant_budget(std::span<const uint8_t> library)
+{
+    Fixture f;
+    auto compile = [&](const char* vs, const char* fs) {
+        return f.engine.create_render_pipeline(pipeline(library, vs, fs, rop::PixelFormat::BGRA8Unorm));
+    };
+    const auto vs = gfx::Program::RenderingVertex;
+    const auto fs = gfx::Program::Fragment;
+    const auto vertex = compile("budget_vs", "flat_fs").program(vs).const_vec4s;
+    const auto fragment = compile("mesh_vs", "budget_fs").program(fs).const_vec4s;
+    const auto pair = compile("budget_vs", "budget_fs");
+    const auto trimmed = pair.program(vs).const_vec4s + pair.program(fs).const_vec4s;
+    std::cout << "VS=" << vertex << " FS=" << fragment << " combined after trim=" << trimmed << "\n";
+    require(vertex + fragment > 512 && trimmed <= 512, "ir3 trims the combined VS/FS constant budget");
+    require(!pair.program(gfx::Program::BinningVertex).binary.empty(), "budgeted VS has binning variant");
+}
+
 void warm(std::span<const uint8_t> air)
 {
     char directory[] = "direct-render-cache.XXXXXXXX";
@@ -837,6 +854,7 @@ int main(int argc, char* argv[])
             else if (scenario == "vsc-overflow") mesh(library, true);
             else if (scenario == "msaa") msaa(library);
             else if (scenario == "mrt") mrt(library);
+            else if (scenario == "constant-budget") constant_budget(library);
             else if (scenario == "warm") warm(library);
             else if (scenario == "chunking") chunking(library);
             else if (scenario == "gmem-chunking") gmem_chunking(library);

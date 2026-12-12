@@ -67,3 +67,23 @@ vertex Varying bases_vs(Vertex in [[stage_in]], uint baseVertex [[base_vertex]],
 fragment float4 texel_buffer_fs(Varying in [[stage_in]], texture_buffer<float> lookup [[texture(2)]]) {
     return lookup.read(uint(in.uv.x * 3.0f));
 }
+
+// Distinct immediate pools keep each stage below the individual limit while
+// their untrimmed sum crosses the Gen8 graphics constant budget.
+inline float immediate_chain(float x, float y) {
+#define STEP(i) x = fma(x, float(i) + .12345f, y);
+#define FOUR(i) STEP(i) STEP(i + 1) STEP(i + 2) STEP(i + 3)
+#define BLOCK(i) FOUR(i) FOUR(i + 4) FOUR(i + 8) FOUR(i + 12)
+#define LINE(i) BLOCK(i) BLOCK(i + 16) BLOCK(i + 32) BLOCK(i + 48)
+#define PAGE(i) LINE(i) LINE(i + 64) LINE(i + 128) LINE(i + 192)
+    PAGE(0) PAGE(256) PAGE(512) PAGE(768) BLOCK(1024) BLOCK(1040)
+    return x;
+}
+
+vertex Varying budget_vs(Vertex in [[stage_in]]) {
+    return {in.position, float2(immediate_chain(in.uv.x, in.uv.y), in.uv.y)};
+}
+
+fragment float4 budget_fs(Varying in [[stage_in]]) {
+    return float4(immediate_chain(in.uv.x, in.uv.y), in.uv, 1);
+}
