@@ -127,3 +127,43 @@ Sanitizers affect timing, fault counts and libc calls.
   can migrate either worker within the timed loop. Six trials per protocol
   run in rotating order with bounded extra attempts on piano. If there are
   no valid same-cluster trials, report placement as unresolved.
+
+## Oryon burst placement, first writes and time traps
+
+Build on Darwin arm64. Output is JSON Lines. No affinity, privileged counters,
+sysctl writes or external program are required.
+
+```sh
+clang -arch arm64 -O3 -std=gnu11 -Wall -Wextra -Werror oryon_residency.c -o residency
+./residency > host.jsonl
+python3 test-oryon-residency.py -v
+```
+
+Use `./residency --piano` only when logical CPUs 0–5 are d0 and 6–7 are d1.
+Otherwise leave labels off. Unknown CPUs retain their raw IDs, with -1 on
+query failure. Repeat optimized runs under matched load and temperature.
+
+* Each group creates fresh pthreads. Compare plain (NULL attributes) with
+  explicit default QoS. Check the worker's reported `qos` against `default_qos`.
+  This samples the class at the end and cannot detect all priority overrides.
+  Three-worker groups test contention. In alternate triples the first two
+  workers have half the work. Check actual overlap before inferring a spill.
+* A burst records TID and `runs` as [block index, CPU, ns since group launch].
+  The first CPU query occurs at worker entry, after pthread startup. The probe
+  samples each 65,536 dependent adds and at completion. It reads Mach time
+  only on the first observation, changes and completion. Each block counts
+  toward its starting CPU's cluster. `first_d1_ns` measures from the first
+  sample to the first Prime observation, or -1 if absent. `crossings` counts
+  observed d0/d1 changes between adjacent known samples. Short migrations
+  can be missed. Descheduling enters elapsed time. Use a switch trace for
+  precise on-CPU residency or placement of an actual benchmark thread.
+* Group counters include creation and joins. Touch rows compare first writes
+  and resident rewrites on separate 16 MiB mappings for strides of one and
+  four native pages. Compare faults per write and ns per write. Task event
+  deltas include observer overhead and use -1 for invalid or saturated counts.
+* Clock rows use the same indirect-call loop for a control, absolute time,
+  the Darwin arm64 trap -3 and continuous time. `explicit_svc3` counts only
+  timed direct calls. Each loop also warms its function once. The library
+  may issue traps internally. In k27 the time handlers return before generic
+  Mach syscall accounting, so `mach_calls` cannot measure their frequency.
+  Compare CPU endpoints, switches and control overhead before timing claims.
