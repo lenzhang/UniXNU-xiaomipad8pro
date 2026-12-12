@@ -217,3 +217,43 @@ early_packed_word(nir_shader *nir, uint32_t cached)
    }
    return nir_progress(true, impl, nir_metadata_control_flow);
 }
+
+static bool
+table_offset(nir_def *def)
+{
+   return def && nir_def_is_intrinsic(def) &&
+          nir_def_as_intrinsic(def)->intrinsic == nir_intrinsic_load_deref;
+}
+
+/* Factor (x +/- dx) + (y +/- dy) * stride into a common center
+ * plus or minus a table-selected displacement. Use modular operations
+ * throughout and leave all memory addresses guarded. */
+static bool
+factor_tap_offsets(nir_builder *b, nir_alu_instr *alu, void *unused)
+{
+   if (alu->op != nir_op_iadd || alu->def.bit_size != 32 || alu->def.num_components != 1)
+      return false;
+   nir_def *xs = tile_operand(&alu->def, nir_op_iadd, 0);
+   nir_def *row = tile_operand(&alu->def, nir_op_iadd, 1);
+   nir_def *ys = tile_operand(row, nir_op_imul, 0);
+   nir_def *stride = tile_operand(row, nir_op_imul, 1);
+   if (!stride || !ys || !nir_def_is_alu(ys) || nir_def_as_alu(ys)->op != nir_op_iadd)
+      return false;
+   bool sub = tile_operand(tile_operand(xs, nir_op_iadd, 1), nir_op_ineg, 0) != NULL;
+   nir_def *dx = tile_operand(xs, nir_op_iadd, sub);
+   nir_def *dy = tile_operand(ys, nir_op_iadd, sub);
+   if (sub) {
+      dx = tile_operand(dx, nir_op_ineg, 0);
+      dy = tile_operand(dy, nir_op_ineg, 0);
+   }
+   nir_def *x = tile_operand(xs, nir_op_iadd, !sub);
+   if (!x || !table_offset(dx) || !table_offset(dy))
+      return false;
+   nir_alu_src *src = &nir_def_as_alu(ys)->src[!sub];
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *y = nir_channel(b, src->src.ssa, src->swizzle[0]);
+   nir_def *center = nir_iadd(b, nir_imul(b, stride, y), x);
+   nir_def *delta = nir_iadd(b, dx, nir_imul(b, dy, stride));
+   nir_def_replace(&alu->def, nir_iadd(b, center, sub ? nir_ineg(b, delta) : delta));
+   return true;
+}

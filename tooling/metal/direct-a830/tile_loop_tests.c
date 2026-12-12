@@ -1283,9 +1283,47 @@ check_clamp(uint32_t hi, uint32_t extra, bool lower, bool same, bool expect)
    ralloc_free(b.shader);
 }
 
+static void
+check_tap_offsets(bool sub, bool mixed, unsigned channel)
+{
+   nir_builder b = fixture();
+   nir_def *id = nir_load_local_invocation_id(&b);
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *y = nir_channel(&b, id, channel);
+   nir_def *stride = nir_imm_int(&b, -257);
+   nir_variable *a = nir_local_variable_create(b.impl, glsl_uint_type(), "a");
+   nir_variable *c = nir_local_variable_create(b.impl, glsl_uint_type(), "c");
+   nir_def *dx = nir_load_var(&b, a), *dy = nir_load_var(&b, c);
+   nir_def *xs = sub ? nir_iadd(&b, x, nir_ineg(&b, dx)) : nir_iadd(&b, dx, x);
+   nir_def *ys = (sub != mixed) ? nir_iadd(&b, y, nir_ineg(&b, dy)) : nir_iadd(&b, dy, y);
+   nir_def *addr = nir_iadd(&b, xs, nir_imul(&b, ys, stride));
+   nir_def *use = nir_ine_imm(&b, addr, 0);
+   nir_opt_copy_prop(b.shader);
+   CHECK(nir_shader_alu_pass(b.shader, factor_tap_offsets, nir_metadata_control_flow, NULL) == !mixed);
+   if (!mixed) {
+      nir_def *result = tile_operand(use, nir_op_ine, 0);
+      nir_def *center = tile_operand(result, nir_op_iadd, 0);
+      nir_def *delta = tile_operand(result, nir_op_iadd, 1);
+      if (sub)
+         delta = tile_operand(delta, nir_op_ineg, 0);
+      CHECK(tile_operand(delta, nir_op_iadd, 0) == dx);
+      CHECK(tile_operand(tile_operand(delta, nir_op_iadd, 1), nir_op_imul, 0) == dy);
+      nir_def *row = tile_operand(center, nir_op_iadd, 0);
+      nir_def *component = tile_operand(row, nir_op_imul, 1);
+      CHECK(component && nir_def_as_alu(component)->src[0].swizzle[0] == channel);
+   }
+   ralloc_free(b.shader);
+}
+
 int main(void)
 {
    glsl_type_singleton_init_or_ref();
+   for (unsigned i = 0; i < 3; ++i) {
+      check_tap_offsets(true, false, i);
+      check_tap_offsets(false, false, i);
+      check_tap_offsets(true, true, i);
+      check_tap_offsets(false, true, i);
+   }
    for (enum tap_pair kind = SAME_TAP_PAIR; kind <= UNCACHED_PAIR; ++kind)
       check_tap_pair(kind);
    for (enum early_case kind = EARLY; kind <= EARLY_NO_VIEW; ++kind)

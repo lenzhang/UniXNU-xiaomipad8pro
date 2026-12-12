@@ -468,7 +468,10 @@ lift_air_taps(nir_shader *nir, uint32_t cached)
       nir_instr *tail = nir_instr_next(last);
       while (tail && (tail->type == nir_instr_type_alu || tail->type == nir_instr_type_load_const))
          tail = nir_instr_next(tail);
-      if (tail)
+      /* A packed tap and its companion can overlap the branch
+       * ahead of a private table lookup. Keep the lookup inside. */
+      if (tail && !(packed && loads >= 2 && tail->type == nir_instr_type_deref &&
+                    nir_deref_mode_is(nir_instr_as_deref(tail), nir_var_function_temp)))
          continue;
       /* Exposing a large straight-line tap can make a previously
        * branchy loop unrollable. Avoid duplicating its live loads. */
