@@ -12,14 +12,17 @@ def metrics(lines):
     remaining = 0
     for line in lines:
         kind, *items = line.split() or ['']
-        if kind not in ('direct-batch', 'direct-dispatch', 'direct-owner'):
+        if kind not in ('direct-batch', 'direct-dispatch', 'direct-inline-blits', 'direct-owner'):
             continue
         fields = dict(item.split('=', 1) for item in items if '=' in item)
         if kind == 'direct-batch':
             # A failed pre-submit validation can be retried individually.
             # Only a successful issue emits the corresponding owner records.
             words.clear()
+            blit_words = 0
             remaining = int(fields['commands'])
+        elif kind == 'direct-inline-blits':
+            blit_words += int(fields['dwords'])
         elif kind == 'direct-dispatch':
             words.append(int(fields['dwords']))
         else:
@@ -30,7 +33,8 @@ def metrics(lines):
                 raise ValueError('missing dispatch or batch records')
             commands[cb] = (count + int(fields['dispatch_count']),
                             min(2**64 - 1, threads + int(fields['estimated_threads'])),
-                            dwords + sum(words.popleft() for _ in range(regions)))
+                            dwords + blit_words + sum(words.popleft() for _ in range(regions)))
+            blit_words = 0
             remaining -= 1
             if remaining == 0 and words:
                 raise ValueError('unattributed dispatch packets')

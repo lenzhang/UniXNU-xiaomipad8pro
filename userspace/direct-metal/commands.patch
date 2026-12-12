@@ -106,12 +106,26 @@
  }
  
  static unsigned directComputeDepth()
-@@ -394,6 +408,18 @@
-             first = end;
-             firstBlit = endBlit;
+@@ -387,6 +401,15 @@
+                 drain();
+                 throw;
+             }
++            if (directTraceCompute() && endBlit != firstBlit) {
++                // Each inline blit contributes a 4-word IB call following
++                // either a 4-word preamble or a 6-word full dependency.
++                // The last operation also emits the 7-word timestamp tail.
++                const bool starts = copies[firstBlit].before_dispatch == first;
++                const bool ends = copies[endBlit - 1].before_dispatch == end;
++                const auto words = 10 * (endBlit - firstBlit) - (starts ? 2 : 0) + (ends ? 7 : 0);
++                std::fprintf(stderr, "direct-inline-blits dwords=%zu\n", words);
++            }
+             ++pending;
+             ++gDirectDeviceState->computeSubmits;
+             dispatches += end - first;
+@@ -396,6 +419,18 @@
          } while (first < work.size());
-+    }
-+
+     }
+ 
 +    // PM4 is emitted inside Engine::submit, after variant selection,
 +    // regional splitting and dependency checks. Attribute its actual
 +    // direct-dispatch dwords to each contributing CB in issue order.
@@ -122,10 +136,12 @@
 +        std::fprintf(stderr, "direct-owner cb=%llu dispatch_count=%llu estimated_threads=%llu regions=%llu\n",
 +                     (unsigned long long)id, (unsigned long long)work.dispatch_count,
 +                     (unsigned long long)work.estimated_threads, (unsigned long long)work.regions);
-     }
- 
++    }
++
      void checkLoss()
-@@ -417,6 +443,8 @@
+     {
+         if (engine.has_unretired_work()) {
+@@ -417,6 +452,8 @@
          return;
      auto batch = std::make_shared<native::Engine::Batch>();
      std::swap(*batch, _compute);
@@ -134,7 +150,7 @@
      auto scenes = std::move(_scenes);
      _inlineBlitBytes = 0;
      _didBatch |= batch->dispatches.size() + batch->blits.size() > 1;
-@@ -426,6 +454,7 @@
+@@ -426,6 +463,7 @@
          DirectComputeWindow window;
          try {
              window.issue(*batch);
@@ -142,7 +158,7 @@
              window.drain();
          } catch (...) {
              window.checkLoss();
-@@ -505,7 +534,7 @@
+@@ -505,7 +543,7 @@
          }
      }
  }
@@ -151,7 +167,7 @@
  {
      @synchronized(self) {
          [self endEncoder:nil];
-@@ -532,6 +561,7 @@
+@@ -532,6 +570,7 @@
          batch.dispatches.front().barrier_before |= !directPipelinePasses() ||
              _pendingComputeBarrier || _residency != nil || !_scenes.empty();
          _pendingComputeBarrier = barrier;
@@ -159,7 +175,7 @@
          auto& work = _compute.dispatches;
          work.insert(work.end(), std::make_move_iterator(batch.dispatches.begin()),
                                  std::make_move_iterator(batch.dispatches.end()));
-@@ -598,6 +628,7 @@
+@@ -598,6 +637,7 @@
  {
      if (!handler)
          return;
@@ -167,7 +183,7 @@
      @synchronized(self) {
          if (directTraceCompute())
              std::fprintf(stderr, "direct-sync kind=%s\n", scheduled ? "scheduled_handler" : "completed_handler");
-@@ -613,6 +644,10 @@
+@@ -613,6 +653,10 @@
  // Immutable once the commit has been published under the queue lock.
  // In particular, this accessor must not take the command-buffer lock.
  - (BOOL)singleCompute { return _singleCompute; }
@@ -178,7 +194,7 @@
  - (void)markScheduled
  {
      @synchronized(self) {
-@@ -628,18 +663,17 @@
+@@ -628,18 +672,17 @@
  - (unsigned)issueTogether:(NAMDirectCommandBuffer* const __strong*)commands available:(unsigned)available
                     window:(DirectComputeWindow&)window
  {
@@ -203,7 +219,7 @@
      for (unsigned i = 0; i < count; ++i) {
          const auto& work = commands[i]->_compute.dispatches;
          const size_t start = combined.dispatches.size();
-@@ -651,6 +685,9 @@
+@@ -651,6 +694,9 @@
      }
      try {
          window.issue(combined, count);
@@ -213,7 +229,7 @@
      } catch (const std::logic_error&) {
          // The combined batch fits one chunk. On pre-submit validation
          // failure, run separately to attribute the error to its owner.
-@@ -673,22 +710,33 @@
+@@ -673,22 +719,33 @@
          unsigned issued = 0;
          if (!_singleCompute) {
              window.issue(_compute);
@@ -252,7 +268,7 @@
              if (coalesce && count - issued > 1) {
                  const auto joined = [self issueTogether:commands + issued available:count - issued window:window];
                  if (joined) {
-@@ -699,8 +747,10 @@
+@@ -699,8 +756,10 @@
              }
              auto* command = commands[issued++];
              try {
@@ -264,7 +280,7 @@
              } catch (const std::exception& error) {
                  // A rejected submit drains the accepted prefix. A lost
                  // connection cannot establish any outstanding completion.
-@@ -804,7 +854,7 @@
+@@ -804,7 +863,7 @@
              !_presents.count && !_residency && _scenes.empty() && _blits.empty() &&
              _compute.blits.empty() && !_compute.dispatches.empty();
          _singleCompute = computeOnly && directChunkEnd(_compute.dispatches, 0) == _compute.dispatches.size();
@@ -273,7 +289,7 @@
          if (directTraceCompute())
              std::fprintf(stderr, "direct-command dispatches=%zu blits=%zu tasks=%zu single_ib=%u encoders=%u\n",
                           _compute.dispatches.size(), _compute.blits.size() + _blits.size(),
-@@ -828,12 +878,14 @@
+@@ -828,12 +887,14 @@
  }
  - (void)waitUntilScheduled
  {
@@ -288,7 +304,7 @@
      if (directTraceCompute())
          std::fprintf(stderr, "direct-sync kind=wait_completed\n");
      dispatch_group_wait(_done, DISPATCH_TIME_FOREVER);
-@@ -1048,6 +1100,7 @@
+@@ -1048,6 +1109,7 @@
      std::array<std::optional<native::Sampler>, native::sampler_slots> _samplers;
      std::array<size_t, native::buffer_slots> _threadgroup;
      native::Engine::Batch _batch;
@@ -296,7 +312,7 @@
      bool _barrier;
      bool _indirectResources;
  }
-@@ -1257,6 +1310,7 @@
+@@ -1257,6 +1319,7 @@
          const bool isolate = _indirectResources || directIsolatedKernel(_pipeline);
          dispatch.barrier_before = std::exchange(_barrier, isolate) || isolate;
          _batch.dispatches.push_back(std::move(dispatch));
@@ -304,7 +320,7 @@
      } catch (const std::exception& error) {
          NSString* message = [NSString stringWithFormat:@"%@: %s", _pipeline.function.name ?: @"Direct compute", error.what()];
          if ([message containsString:@"AddressSpace("])
-@@ -1293,7 +1347,7 @@
+@@ -1293,7 +1356,7 @@
  {
      if (![self finish])
          return;
