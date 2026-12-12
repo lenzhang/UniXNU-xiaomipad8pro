@@ -55,6 +55,15 @@ static void configSeiUnit() {
       assert(c::normalize(au.data(), au.size(), output.data(), size, cfg, prepend) == size);
       assert(std::equal(expected.begin(), expected.end(), output.begin()));
       assert(c::normalized(output.data(), size, cfg));
+      std::fill(output.begin(),output.end(),0xa5);
+      assert(h::writeAnnexB(au.data(),au.size(),output.data(),size,cfg.hevc,prepend)==size);
+      assert(std::equal(expected.begin(), expected.end(), output.begin()));
+      assert(!h::writeAnnexB(au.data(),au.size(),output.data(),size-1,cfg.hevc,prepend));
+      auto bad=au;
+      bad[0]=0xff;
+      assert(!h::writeAnnexB(bad.data(),bad.size(),output.data(),size,cfg.hevc,prepend));
+      bad=au;bad.push_back(0);
+      assert(!h::writeAnnexB(bad.data(),bad.size(),output.data(),size+1,cfg.hevc,prepend));
       assert(std::all_of(output.begin() + size, output.end(), [](uint8_t byte) { return byte == 0xa5; }));
     }
   }

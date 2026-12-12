@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
-// Independently implemented, bounded HEVC Main/Main10 hvc1 admission.
+// Independently implemented, bounded HEVC Main/Main10 hvc1 and fixed-parameter hev1 admission.
 // Parameter sets are immutable for a session. The caller must start at IDR;
 // CRA/BLA are admitted only within an already established reference history.
 #pragma once
@@ -508,7 +508,10 @@ inline bool sei(const uint8_t *p, uint32_t n, uint32_t cap = MaxAu) {   // the e
   return false;
 }
 inline bool walk(const uint8_t *p, uint32_t n, const Config &c, bool annexB, Picture *picture, uint32_t cap) {
-  if (!p || !c.valid() || n < 7 || n > cap || (!annexB && n > cap - c.parameterBytes())) return false;
+  if (!p || !c.valid() || n < 7 || n > cap) return false;
+  // Reserve the initial sets against the session AU limit. A small
+  // output-only buffer can still hold an unprefixed access unit.
+  if (!annexB && cap >= c.parameterBytes() && n > cap - c.parameterBytes()) return false;
   uint32_t at = 0, count = 0, previous = 0; bool have = false, terminal = false; Picture first;
   while (at != n) {
     if (n - at < 7 || ++count > (annexB ? 67u : 64u)) return false;
@@ -547,19 +550,27 @@ inline bool walk(const uint8_t *p, uint32_t n, const Config &c, bool annexB, Pic
 }
 inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr, uint32_t cap = MaxAu) { return walk(p, n, c, false, picture, cap); }
 inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr, uint32_t cap = MaxAu) { return walk(p, n, c, true, picture, cap); }
-inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const Config &c, bool prepend) {
-  if (!out || !accessUnit(p, n, c, nullptr, cap)) return 0;   // the staging cap is the AU bound in force
-  const uint32_t prefix = prepend ? c.parameterBytes() : 0;
-  if (n > cap || prefix > cap - n || prefix + n > cap) return 0;
+// Only for the immutable snapshot checked by accessUnit. Recheck the
+// extent of every transfer, without re-parsing slice headers or EBSP.
+inline uint32_t writeAnnexB(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const Config &c, bool prepend) {
+  if (!p || !out || !c.valid() || n < 7 || n > cap) return 0;
+  if (prepend && (c.vpsBytes > MaxParameter || c.spsBytes > MaxParameter || c.ppsBytes > MaxParameter ||
+                  c.parameterBytes() > cap - n)) return 0;
   const uint8_t start[4] = {0, 0, 0, 1}; uint32_t at = 0;
   if (prepend) {
     const uint8_t *sets[3] = {c.vps, c.sps, c.pps}; const uint32_t lengths[3] = {c.vpsBytes, c.spsBytes, c.ppsBytes};
     for (unsigned i = 0; i < 3; ++i) { memcpy(out + at, start, 4); memcpy(out + at + 4, sets[i], lengths[i]); at += 4 + lengths[i]; }
   }
   for (uint32_t in = 0; in < n;) {
+    if (n - in < 7) return 0;
     const uint32_t length = uint32_t(p[in]) << 24 | uint32_t(p[in + 1]) << 16 | uint32_t(p[in + 2]) << 8 | p[in + 3];
+    if (length < 3 || length > n - in - 4) return 0;
     memcpy(out + at, start, 4); memcpy(out + at + 4, p + in + 4, length); in += 4 + length; at += 4 + length;
   }
   return at;
+}
+inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const Config &c, bool prepend) {
+  if (!out || !accessUnit(p, n, c, nullptr, cap)) return 0;
+  return writeAnnexB(p, n, out, cap, c, prepend);
 }
 } }
