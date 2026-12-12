@@ -308,9 +308,47 @@ constants or bindless state. A dispatch that binds descriptor tables writes
 `SP_CS_BINDLESS_INVALIDATE(1)` after the bases and before any prefetch.
 The Gen8 `SP_UPDATE_CNTL` register has no bindless fields, and a reused
 table address can refer to different descriptors on the next submission.
-Overlapping ranges with a writer also get a UCHE clean/invalidate. An indirect
-launch whose driver-parameter copy invalidates UCHE first cleans earlier
-GPU writes. A single dispatch uses the preallocated ring slot and one Submit.
+By default overlapping ranges with a writer also get a UCHE clean/invalidate.
+A single dispatch uses the preallocated ring slot and one Submit.
+
+### A830 intra-IB compute barriers
+
+Set `PIANO_DIRECT_UCHE_BARRIER=turnip` before starting the process to test
+UCHE retention. The first batch reads the option once. `full`, an unset
+variable and every unrecognized value keep the original framing.
+For a controlled comparison use the same signed binary in separate processes
+with `PIANO_DIRECT_COMPUTE_DEPTH=2 PIANO_DIRECT_MAX_DISPATCHES=128` on both
+sides. Change only the barrier option. The scheduling defaults are unchanged.
+
+| Boundary | `full` | `turnip` |
+| --- | --- | --- |
+| Independent, eligible for enabled pipelining | No wait | No wait |
+| State-only direct rebind | WFI, ME | WFI |
+| Direct shader dependency or explicit compute barrier | Clean, invalidate UCHE, WFI, ME | WFI, invalidate CCHE, WFI |
+| Same dependency with a pending storage image write | Same full sequence | Clean, WFI, invalidate CCHE, WFI |
+| Blit boundary | Full sequence | Full sequence |
+| Noninitial indirect launch | Full on dependency or driver copy, otherwise WFI, ME | Full sequence |
+
+WFI and ME denote `CP_WAIT_FOR_IDLE` and `CP_WAIT_FOR_ME`. Pinned Mesa
+`cecc0e96` treats shader storage, sampled and uniform reads as potential
+CCHE reads. In `tu6_emit_flushes` the first WFI orders the register-like
+`CP_CCHE_INVALIDATE`. The second implements the compute stage wait from
+`tu_flush_for_stage`. Both stay in the stream. No separate CCHE invalidate
+is needed with `CACHE_INVALIDATE7`. Treat every `PIANO_DIRECT_TEX_WRITE`
+as potentially compressed for the A830 UBWC quirk, including borrowed
+descriptors. Carry this condition through independent launches. A conflicting
+no-copy alias through a different IOVA forces the full sequence even across
+intervening CCHE barriers.
+
+Indirect arguments are CP reads. Clean previous shader writes before a
+driver-UBO copy, then order the three copies with `CP_WAIT_MEM_WRITES`,
+`CACHE_INVALIDATE7` and WFI before loading the UBO. The first launch still
+calls the common preamble. Every IB still ends with `CACHE_FLUSH7` and the
+timestamp clean. With compute tracing enabled, the host mock emits
+`mock-pm4` per accepted primary IB. Its dwords include the preamble call
+and tail, exclude nested bodies and retention NOPs, and count the timestamp
+separately from plain cleans. A host decode verifies packet ordering only.
+Check numerical output and performance on A830 before enabling by default.
 
 The compiler supports 32-bit integer atomics and the unsigned 64-bit global
 operations exercised by the logical SPIR-V fixtures. Signed 64-bit min/max,
@@ -328,9 +366,9 @@ process options are independent unless kernel isolation is requested.
 | Option | Effect |
 | --- | --- |
 | `PIANO_DIRECT_MAX_DISPATCHES=N` | Set the chunk limit from 1 through 256. Remainder regions can add physical launches. |
-| `PIANO_DIRECT_MERGE_PASSES=0` | Split at encoder and explicit barrier boundaries. The default (1) keeps the clean, invalidate and idle sequence inside the IB. |
+| `PIANO_DIRECT_MERGE_PASSES=0` | Split at encoder and explicit barrier boundaries. The default (1) keeps the selected barriers inside the IB. |
 | `PIANO_DIRECT_COMPUTE_DEPTH=1` | Wait after each chunk. At the default (2), adjacent committed single-IB compute buffers on the same queue can also pair. A Busy response retires the oldest accepted work before retry. |
-| `PIANO_DIRECT_PIPELINE_DISPATCHES=1` | Experimentally skip the idle and ME waits between independent direct launches. Both shaders must fit in instruction cache and use neither scratch nor ray queries. Dependencies, indirect work, blits and isolation keep the waits. Trace records include `dependency` and `pipelined`. |
+| `PIANO_DIRECT_PIPELINE_DISPATCHES=1` | Experimentally skip the idle and ME waits between independent direct launches. Both shaders must fit in instruction cache and use neither scratch nor ray queries. Dependencies, indirect work, blits and isolation keep their selected barriers. Trace records include `dependency` and `pipelined`. |
 | `PIANO_DIRECT_ISOLATE_KERNELS=name1,name2` | Cut before and after each listed AIR entry. A nonempty list forces depth one and disables merging for the process. |
 | `PIANO_METAL_DIRECT_STATS=1` | Report cumulative compute counts and timings at exit when the engine lock is available. Failed blocking waits also print the outstanding launch candidates, tagged by kernel fence and IB. |
 | `PIANO_DIRECT_TRACE_COMPUTE=1` | Log pipeline masks, launch shapes, IB totals and retirement prefixes. This can materially perturb timing. |
