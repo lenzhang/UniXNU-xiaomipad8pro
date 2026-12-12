@@ -1,10 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (c) 2026 Leo Zhang. */
 /* The processing core of "Mic (noise reduced)" (PianoMicNS.c; the private evidence notes MIC-NS.md section 8), without Core Audio.
- * Fluence and explicit raw runs pass channel zero straight to the FIFO. Otherwise the
- * frames from PianoAudio's tap (package/PianoAudio/AudioTap.h) through the two-mic suppressor — RNNoise (third_party/rnnoise,
- * 480-frame blocks at 48 kHz) on the selected mic, plus a spatial Wiener gain from the endfire pair when the tap carries both
- * channels (mic-dual1) — into a FIFO the device's ReadInput takes from.
+ * Fluence and explicit raw runs pass channel zero straight to the FIFO. CPU runs process the frames from PianoAudio's tap
+ * (package/PianoAudio/AudioTap.h) with RNNoise (third_party/rnnoise, 480-frame blocks at 48 kHz) on the selected mic and
+ * a spatial Wiener gain when the tap carries both channels of the endfire pair. ReadInput drains the same FIFO in all modes.
  *   clock    the device runs on the host clock at a nominal 48 kHz (as PianoAudio's own Mic and Speaker do); the tap fills at the DSP's
  *            rate. The frames in the pipeline (unread tap frames + the partial block + the FIFO), sampled before each read, are held
  *            near the fill the first MICNS_SETTLE primed reads settled on (their mean; then the slow average, 1/64 a read, within

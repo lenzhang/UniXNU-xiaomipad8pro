@@ -8,10 +8,9 @@
 //            and closed at the last StopIO (an open tap holds the kernel's capture plan up, so the microphone runs only while
 //            someone records from this device), mapped read-only; MicNsCore.c takes its frames — the mono mix, the
 //            mic-dual1 endfire pair DEC0 (DMIC0) + DEC1 (DMIC2) interleaved, or mic-quad1's quad (its first two samples
-//            per frame are the pair) — through RNNoise plus the two-mic spatial
-//            suppressor in 10 ms blocks into a FIFO held near a fixed fill (single raw frames slip against the DSP's clock),
-//            and applies the Mic's own mute and digital level. The device stays 1-channel mono: the pair's spatial gain
-//            sharpens the suppression, the output is the selected mic denoised.
+//            per frame are the pair). Fluence and raw runs pass channel zero to the FIFO. CPU runs use RNNoise and,
+//            for a pair, the spatial stage in 10 ms blocks. All runs apply clock drift correction, mute and level
+//            to one mono input.
 //   clock    the host clock at a nominal 48 kHz, as PianoAudio's Mic and Speaker run (so VPIO's aggregate of this device and the
 //            Speaker sees one rate); time stamps every kZeroPeriod frames from the first StartIO.
 //   IO       ReadInput is served from an output ring indexed by sample time: the frames past what was produced come from the core,
@@ -452,8 +451,10 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         return 0;
     }
     const uint64_t end = start + frames;
-    // a first read, or one far from what was produced (the HAL skipped or went back): produce from here on
-    if (!gProducedValid || (start > gProducedEnd && start - gProducedEnd > kRingFrames / 2) ||
+    // A second client can request a cached time just after a backend switch.
+    // Limit the cache to the same tap run even when no new frames are needed.
+    const uint32_t run = audio_tap_run(gTap);
+    if (!gProducedValid || run != gCore.run || (start > gProducedEnd && start - gProducedEnd > kRingFrames / 2) ||
         (end < gProducedEnd && gProducedEnd - end > kRingFrames / 2)) {
         gProducedStart = gProducedEnd = start;
         gProducedValid = 1;
@@ -461,6 +462,12 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
     const MicNsBackend before = gCore.backend;
     if (end > gProducedEnd) produce(end);
     if (before != gCore.backend) report("switch");
+    if (run != audio_tap_run(gTap)) {
+        gProducedValid = 0;
+        pthread_mutex_unlock(&gLock);
+        memset(dst, 0, frames * sizeof *dst);
+        return 0;
+    }
     if (gProducedEnd - gProducedStart > kRingFrames) gProducedStart = gProducedEnd - kRingFrames;
     for (UInt32 i = 0; i < frames; ++i) {
         const uint64_t s = start + i;

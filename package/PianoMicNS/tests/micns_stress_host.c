@@ -446,6 +446,8 @@ static void test_hal_churn(void)
             CHECK(noise_calls == previous_calls);
             const unsigned allocs = allocation_calls;
             audio_tap_set_run(tap, 1, 0);
+            read_hal(2, sample + 4u * n, n); // the same time belonged to the previous hardware run
+            check_zero(0, n);
             read_hal(2, sample + 5u * n, n);
             check_zero(0, n);
             feed_mono(tap, MICNS_RESERVE + n, square, 32767, 0);
