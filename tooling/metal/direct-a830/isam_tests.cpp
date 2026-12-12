@@ -205,6 +205,7 @@ void check_pm4(const piano_direct_shader& shader)
         REQUIRE(table[i] == turnip);
     }
     REQUIRE(table[2] == tex::TextureDescriptor{});
+    REQUIRE(!isam_range({heap, 3}) && isam_range({heap, 4}));
     REQUIRE(isam_range({heap, uint64_t(tex::max_typed_buffer_elements) * 2}));
     REQUIRE(!isam_range({heap, UINT64_C(1) << 30}));
     REQUIRE(!isam_range({heap, UINT64_C(1) << 32}));
@@ -307,6 +308,11 @@ void check_batch(std::span<const uint32_t> spirv, std::span<const uint8_t> air)
         both[1].buffer = a;
         REQUIRE(mock->wait(mock->dispatch(metal, both, {1, 1, 1})));
         REQUIRE(trace.back().ibos.empty() && !trace.back().heap);
+    }
+    for (unsigned bytes : {1u, 2u, 3u, 4u}) {
+        std::array small{Binding{0, a, 0, bytes}, Binding{1, b, 0, 256}, Binding{2, out, 0, 256}};
+        REQUIRE(mock->wait(mock->dispatch(metal, small, {1, 1, 1})));
+        REQUIRE(trace.back().ibos.size() == (bytes < 4 ? 1 : 2));
     }
     std::cout << "Mixed AIR alias and full fallback, including remainder groups, passed\n";
 }

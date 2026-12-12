@@ -342,7 +342,9 @@ ArgumentTable pack_storage_arguments(const Dispatch& d)
 
 bool isam_range(GpuRange range)
 {
-    return range.bytes >= isam_element_bytes &&
+    // Scalar ISAM clamps failed reads to the first word. Shorter Metal
+    // views still dispatch through the checked streaming fallback.
+    return range.bytes >= sizeof(uint32_t) &&
            range.bytes <= isam_element_bytes * tex::max_typed_buffer_elements &&
            range.contains(range.address, range.bytes, 4);
 }
