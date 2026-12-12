@@ -372,25 +372,32 @@ check_feedback(enum feedback kind)
 }
 
 enum read_case { FULL, PAIR, SINGLE, FOLDED, WRONG_SLOT, SHORT, GAP, EXTRA, ORDERED,
-                 UNMASKED, WRONG_OFFSET, NO_READ, WEAK_ALIGNMENT, INTERVENING };
+                 UNMASKED, WRONG_OFFSET, NO_READ, WEAK_ALIGNMENT, TRIPLE, FOLDED_PAIR,
+                 FOLDED_TRIPLE, FOLDED_QUAD, BAD_TRUE, BAD_FALSE, BAD_GUARD, INTERVENING };
 
 static void
 check_read(enum read_case kind)
 {
    nir_builder b = fixture();
    unsigned n = kind == SINGLE || kind == FOLDED ? 1 : kind == PAIR ? 2 : 4;
+   bool folded = kind == FOLDED || (kind >= FOLDED_PAIR && kind <= BAD_GUARD);
+   if (kind == TRIPLE || kind == FOLDED_TRIPLE)
+      n = 3;
+   if (kind == FOLDED_PAIR)
+      n = 2;
+   bool join = kind == FULL || kind == PAIR || (kind >= TRIPLE && kind <= FOLDED_QUAD);
    unsigned width = kind == SHORT ? 4 : n * 4;
    nir_def *record = nir_imm_ivec2(&b, 1, 0);
    nir_def *query = kind == WRONG_SLOT ? nir_imm_ivec2(&b, 2, 0) : record;
    nir_def *len = nir_usub_sat(&b, nir_get_ssbo_size(&b, 32, query), nir_imm_int(&b, 0));
    nir_def *bytes = nir_ishl_imm(&b, nir_ushr_imm(&b, len, 2), 2);
-   nir_def *raw = kind == FOLDED ? nir_imm_int(&b, 12) : nir_load_local_invocation_index(&b);
+   nir_def *raw = folded ? nir_imm_int(&b, 12) : nir_load_local_invocation_index(&b);
    nir_def *guard = nir_iand(&b, nir_uge_imm(&b, bytes, width),
                              nir_uge(&b, nir_iadd_imm(&b, bytes, -(int)width), raw));
    nir_def *zero = nir_imm_int(&b, 0);
    if (kind == WRONG_OFFSET)
       raw = nir_iadd_imm(&b, raw, 4);
-   nir_def *word = kind == FOLDED ? nir_bcsel(&b, guard, nir_imm_int(&b, 3), zero)
+   nir_def *word = folded ? nir_bcsel(&b, guard, nir_imm_int(&b, 3), zero)
                                   : nir_ushr_imm(&b, nir_bcsel(&b, guard, raw, zero), 2);
    CHECK(air_checked_word(word, 1) == (n == 1 || kind == SHORT));
    CHECK(!air_checked_word(word, 2));
@@ -399,6 +406,10 @@ check_read(enum read_case kind)
       if (kind == INTERVENING && i == 2)
          barrier(&b, nir_var_mem_ssbo);
       nir_def *idx = i ? nir_iadd_imm(&b, word, i + (kind == GAP)) : word;
+      if (folded && i)
+         idx = nir_bcsel(&b, kind == BAD_GUARD ? nir_inot(&b, guard) : guard,
+                         nir_imm_int(&b, 3 + i + (kind == BAD_TRUE)),
+                         nir_imm_int(&b, i + (kind == BAD_FALSE)));
       words[i] = nir_load_ssbo(&b, 1, 32, record, idx, .align_mul = kind == WEAK_ALIGNMENT ? 2 : 4,
                                .offset_shift = 2,
                                .access = kind == ORDERED ? ACCESS_VOLATILE : 0);
@@ -409,16 +420,46 @@ check_read(enum read_case kind)
    nir_def *masked = kind == UNMASKED ? vec : nir_bcsel(&b, guard, vec, nir_imm_zero(&b, n, 32));
    nir_store_shared(&b, masked, zero, .align_mul = 4);
    uint32_t reads = kind == NO_READ ? 0 : 2;
-   CHECK(nir_shader_alu_pass(b.shader, join_air_reads, nir_metadata_control_flow, &reads) ==
-         (kind == FULL || kind == PAIR));
+   CHECK(nir_shader_alu_pass(b.shader, join_air_reads, nir_metadata_control_flow, &reads) == join);
    nir_opt_dce(b.shader);
-   if (kind == FULL || kind == PAIR) {
+   if (join) {
       CHECK(count_ops(&b, nir_intrinsic_load_ssbo) == 1);
       nir_def *result = nir_def_as_alu(masked)->src[1].src.ssa;
       CHECK(nir_def_is_intrinsic(result) && result->num_components == n);
       nir_intrinsic_instr *load = nir_def_as_intrinsic(result);
       CHECK(load->src[0].ssa == record && load->src[1].ssa == word);
       CHECK(nir_intrinsic_offset_shift(load) == 2 && nir_intrinsic_align_mul(load) == 4);
+   }
+   ralloc_free(b.shader);
+}
+
+static void
+check_span(unsigned width, uint32_t k, bool dynamic, bool mismatch)
+{
+   nir_builder b = fixture();
+   nir_def *record = nir_imm_ivec2(&b, 1, 0);
+   nir_def *len = nir_usub_sat(&b, nir_get_ssbo_size(&b, 32, record), nir_imm_int(&b, 0));
+   nir_def *bytes = nir_ishl_imm(&b, nir_ushr_imm(&b, len, 2), 2);
+   nir_def *raw = dynamic ? nir_load_local_invocation_index(&b) : nir_imm_int(&b, k);
+   nir_def *enough = width == 1 ? nir_ine_imm(&b, bytes, 0) : nir_uge_imm(&b, bytes, width);
+   nir_def *last = nir_iadd_imm(&b, bytes, -(int)width - mismatch);
+   nir_def *guard = nir_iand(&b, enough, nir_uge(&b, last, raw));
+   nir_def *safe = nir_bcsel(&b, guard, raw, nir_imm_int(&b, 0));
+   nir_def *word = nir_ushr_imm(&b, safe, 2);
+   CHECK(air_checked_word(word, 1) == (!mismatch && (width == 1 || width == 2 || width == 4)));
+   CHECK(!air_checked_word(word, 0));
+   CHECK(nir_shader_alu_pass(b.shader, fold_air_span, nir_metadata_control_flow, NULL) ==
+         (!mismatch && (!dynamic || width == 1)));
+   nir_def *test = tile_operand(safe, nir_op_bcsel, 0);
+   if (mismatch || (dynamic && width != 1)) {
+      CHECK(test == guard);
+   } else if (dynamic) {
+      CHECK(tile_operand(test, nir_op_ult, 0) == raw && tile_operand(test, nir_op_ult, 1) == bytes);
+   } else if (k > UINT32_MAX - width) {
+      CHECK(nir_def_is_const(test) && !nir_scalar_as_bool(nir_get_scalar(test, 0)));
+   } else {
+      CHECK(tile_operand(test, nir_op_uge, 0) == bytes);
+      CHECK(air_literal(tile_operand(test, nir_op_uge, 1), k + width));
    }
    ralloc_free(b.shader);
 }
@@ -474,6 +515,14 @@ int main(void)
       check_feedback(kind);
    for (enum read_case kind = FULL; kind <= INTERVENING; ++kind)
       check_read(kind);
+   for (unsigned w = 1; w <= 16; ++w) {
+      check_span(w, 0, true, false);
+      check_span(w, 0, false, true);
+      for (unsigned k = 0; k < 20; ++k) {
+         check_span(w, k, false, false);
+         check_span(w, UINT32_MAX - k, false, false);
+      }
+   }
    check_modular(3, 2, 65535, true);
    check_modular(16, 2, 65535, false);
    check_modular(3, 16, 65535, false);

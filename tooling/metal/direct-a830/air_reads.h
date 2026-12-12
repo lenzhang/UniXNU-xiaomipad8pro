@@ -46,7 +46,8 @@ air_read_guard(nir_def *word, nir_def *guard, unsigned slot, unsigned width)
    nir_def *offset = tile_operand(safe, nir_op_bcsel, 1);
    nir_def *enough = tile_operand(guard, nir_op_iand, 0);
    nir_def *fits = tile_operand(guard, nir_op_iand, 1);
-   nir_def *bytes = tile_operand(enough, nir_op_uge, 0);
+   nir_op enough_op = width == 1 ? nir_op_ine : nir_op_uge;
+   nir_def *bytes = tile_operand(enough, enough_op, 0);
    nir_def *last = tile_operand(fits, nir_op_uge, 0);
    nir_def *checked = tile_operand(fits, nir_op_uge, 1);
    if (shifted) {
@@ -58,7 +59,7 @@ air_read_guard(nir_def *word, nir_def *guard, unsigned slot, unsigned width)
       if (!tile_literal(checked, &k) || !air_literal(offset, k >> 2))
          return false;
    }
-   if (!bytes || !air_literal(tile_operand(enough, nir_op_uge, 1), width) ||
+   if (!bytes || !air_literal(tile_operand(enough, enough_op, 1), width == 1 ? 0 : width) ||
        tile_operand(last, nir_op_iadd, 0) != bytes ||
        !air_literal(tile_operand(last, nir_op_iadd, 1), 0u - width))
       return false;
@@ -86,7 +87,29 @@ air_checked_word(nir_def *index, unsigned slot)
    nir_def *word = air_word_index(index);
    nir_def *safe = tile_operand(word, nir_op_ushr, 0);
    nir_def *guard = tile_operand(safe ? safe : word, nir_op_bcsel, 0);
-   return air_read_guard(word, guard, slot, 4);
+   /* A byte or half may occupy only part of the word. The guard
+    * measures a multiple of four bytes, so every valid starting
+    * byte has a complete containing word. */
+   return air_read_guard(word, guard, slot, 4) ||
+          air_read_guard(word, guard, slot, 2) ||
+          air_read_guard(word, guard, slot, 1);
+}
+
+static nir_def *
+air_result_guard(nir_def *value)
+{
+   nir_def *guard = NULL;
+   nir_foreach_use_including_if(src, value) {
+      if (nir_src_is_if(src) || nir_src_use_instr(src)->type != nir_instr_type_alu)
+         return NULL;
+      nir_alu_instr *sel = nir_instr_as_alu(nir_src_use_instr(src));
+      if (guard || sel->op != nir_op_bcsel || src != &sel->src[1].src)
+         return NULL;
+      guard = sel->src[0].src.ssa;
+   }
+   if (!guard || guard->num_components != 1)
+      return NULL;
+   return guard;
 }
 
 /* Run before Direct adds its per-access bounds check. Restrict the
@@ -96,21 +119,18 @@ air_checked_word(nir_def *index, unsigned slot)
 static bool
 join_air_reads(nir_builder *b, nir_alu_instr *vec, void *data)
 {
-   if ((vec->op != nir_op_vec4 && vec->op != nir_op_vec2) || vec->def.bit_size != 32)
+   if ((vec->op != nir_op_vec4 && vec->op != nir_op_vec3 && vec->op != nir_op_vec2) ||
+       vec->def.bit_size != 32)
       return false;
-   nir_def *guard = NULL;
-   nir_foreach_use_including_if(src, &vec->def) {
-      if (nir_src_is_if(src) || nir_src_use_instr(src)->type != nir_instr_type_alu)
-         return false;
-      nir_alu_instr *sel = nir_instr_as_alu(nir_src_use_instr(src));
-      if (guard || sel->op != nir_op_bcsel || src != &sel->src[1].src)
-         return false;
-      guard = sel->src[0].src.ssa;
-   }
-   if (!guard || guard->num_components != 1)
+   nir_def *guard = air_result_guard(&vec->def);
+   if (!guard)
       return false;
    unsigned n = vec->def.num_components;
-   nir_def *record = NULL, *word = NULL;
+   nir_def *record = NULL;
+   nir_def *base = vec->src[0].src.ssa;
+   if (!nir_def_is_intrinsic(base) || nir_def_as_intrinsic(base)->intrinsic != nir_intrinsic_load_ssbo)
+      return false;
+   nir_def *word = air_word_index(nir_def_as_intrinsic(base)->src[1].ssa);
    nir_instr *cursor = &vec->instr;
    for (unsigned i = n; i-- > 0;) {
       nir_def *src = vec->src[i].src.ssa;
@@ -135,23 +155,63 @@ join_air_reads(nir_builder *b, nir_alu_instr *vec, void *data)
       nir_def *idx = air_word_index(load->src[1].ssa);
       if (!idx || idx->num_components != 1 || idx->bit_size != 32)
          return false;
-      if (i) {
-         if (!air_literal(tile_operand(idx, nir_op_iadd, 1), i))
+      if (!i) {
+         if (!air_read_guard(word, guard, slot, 4 * n))
             return false;
-         idx = tile_operand(idx, nir_op_iadd, 0);
+      } else if (tile_operand(idx, nir_op_iadd, 0) != word ||
+                 !air_literal(tile_operand(idx, nir_op_iadd, 1), i)) {
+         /* Constant folding distributes the component offset into
+          * both arms of the select. Check both, including failure. */
+         uint32_t k;
+         if (tile_operand(word, nir_op_bcsel, 0) != guard ||
+             !tile_literal(tile_operand(word, nir_op_bcsel, 1), &k) ||
+             tile_operand(idx, nir_op_bcsel, 0) != guard ||
+             !air_literal(tile_operand(idx, nir_op_bcsel, 1), k + i) ||
+             !air_literal(tile_operand(idx, nir_op_bcsel, 2), i))
+            return false;
       }
-      if (!idx || (word && idx != word))
-         return false;
-      if (!word && !air_read_guard(idx, guard, slot, 4 * n))
-         return false;
       if (record && nir_scalar_as_uint(nir_get_scalar(record, 0)) != slot)
          return false;
       record = load->src[0].ssa;
-      word = idx;
    }
 
    b->cursor = nir_before_instr(&vec->instr);
    nir_def_replace(&vec->def, nir_load_ssbo(b, n, 32, record, word,
                                            .align_mul = 4, .offset_shift = 2));
+   return true;
+}
+
+/* Unsigned range check: a nonempty span [offset, offset + width)
+ * fits iff offset < bytes for a single byte. For constant offsets
+ * form the exclusive end in host u64 so it cannot wrap. */
+static bool
+fold_air_span(nir_builder *b, nir_alu_instr *alu, void *unused)
+{
+   if (alu->op != nir_op_iand || alu->def.bit_size != 1 || alu->def.num_components != 1)
+      return false;
+   nir_def *enough = tile_operand(&alu->def, nir_op_iand, 0);
+   nir_def *fits = tile_operand(&alu->def, nir_op_iand, 1);
+   nir_def *last = tile_operand(fits, nir_op_uge, 0);
+   nir_def *offset = tile_operand(fits, nir_op_uge, 1);
+   nir_def *bytes = tile_operand(last, nir_op_iadd, 0);
+   uint32_t delta;
+   if (!offset || !bytes || !tile_literal(tile_operand(last, nir_op_iadd, 1), &delta) || !delta)
+      return false;
+   uint32_t width = 0u - delta;
+   nir_op op = width == 1 ? nir_op_ine : nir_op_uge;
+   if (tile_operand(enough, op, 0) != bytes ||
+       !air_literal(tile_operand(enough, op, 1), width == 1 ? 0 : width))
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   uint32_t k;
+   if (tile_literal(offset, &k)) {
+      uint64_t end = (uint64_t)k + width;
+      nir_def_replace(&alu->def, end > UINT32_MAX ? nir_imm_false(b) : nir_uge_imm(b, bytes, end));
+   } else if (width == 1) {
+      nir_def_replace(&alu->def, nir_ult(b, offset, bytes));
+   } else {
+      return false;
+   }
    return true;
 }
