@@ -63,7 +63,9 @@ for scenario; do
     options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1 NMB_DEVICE_BASE_NSOBJECT=1)
     rt=0
     test_name=$scenario
-    if [ "$test_name" = grid-partition ]; then scenario=mps-edge; fi
+    case "$test_name" in
+        grid-partition|pack-tile-payload) scenario=mps-edge ;;
+    esac
     case "$scenario" in
         rt|rt-fuse) rt=1 ;;
         isolate) options+=(PIANO_DIRECT_COMPUTE_DEPTH=2 PIANO_DIRECT_MERGE_PASSES=1 PIANO_DIRECT_ISOLATE_KERNELS=other,spill) ;;
@@ -131,6 +133,31 @@ for scenario; do
                         ok = !bad && ibs == 96 && n["flush"] == 96 && n["cche"] == 96 * 63 && n["idle"] == 2 * n["cche"] && !n["me"] && !n["invalidate"] && !n["clean"]
                     exit !ok
                 }' "$trace" || { tail -30 "$trace"; exit 1; } ;;
+        pack-tile-payload)
+            # Share one native cache in both directions. The first matrix
+            # exchanges 128 records and uses two words of vote scratch.
+            options+=(PIANO_DIRECT_TRACE_COMPUTE=1 PIANO_DIRECT_GRID_PARTITION=0
+                PIANO_DIRECT_SHADER_CACHE_DIR="$(mktemp -d "$out/payload.XXXXXXXX")")
+            for setting in unset 1 0 invalid; do
+                trace="$out/$test_name-$setting.log"
+                (
+                    unset PIANO_DIRECT_PACK_TILE_PAYLOAD
+                    if [ "$setting" != unset ]; then export PIANO_DIRECT_PACK_TILE_PAYLOAD="$setting"; fi
+                    run_bundle_case
+                ) >"$trace" 2>&1 || { tail -30 "$trace"; exit 1; }
+                awk -v setting="$setting" '
+                    /^direct-dispatch / {
+                        if (/ continuation=1 /) exit 1
+                        for (i = 2; i <= NF; ++i)
+                            if ($i ~ /^shared=/) {
+                                bytes = substr($i, 8) + 0
+                                expected = 8192 + (setting == "1" ? 128 * 16 : 128 * 20 + 8)
+                                if (++n == 1 && bytes != expected) exit 1
+                            }
+                    }
+                    END { if (!n) exit 1 }
+                ' "$trace" || { tail -30 "$trace"; exit 1; }
+            done ;;
         grid-partition)
             # Reuse the same cache across processes. Slabs compiled by the
             # opt-in run must not be selected by a later whole-grid run.
