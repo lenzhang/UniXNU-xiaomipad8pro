@@ -37,6 +37,30 @@ reflection in memory. The emitted SPIR-V retains its original specialization
 constants. Offline MSL compilation calls `xcrun metal` and `xcrun metallib`.
 Precompiled libraries run with the staged artifacts alone.
 
+## Persistent shader cache
+
+Direct keeps AIR translations and native compute variants in a per-engine
+LRU. Render records contain both translated stages and the linked native
+variants. On Darwin, each cache defaults to 64 MiB in memory and up to 4096
+entries or 256 MiB under the user's system cache directory in
+`com.unixnu.piano.direct-a830/{compute,render}`. Set
+`PIANO_DIRECT_SHADER_CACHE_DIR` or `PIANO_DIRECT_RENDER_CACHE_DIR` before
+creating an engine to choose a different directory. New directories use mode
+0700. Unavailable or unsafe locations and `PIANO_DIRECT_SHADER_CACHE=0` leave
+only the memory cache active. Keys include a digest of the staged compiler
+sources, Mesa revision and patch, AIR archive, ABI headers and target settings.
+
+The Direct exit summary counts artifact lookups in `cache_hits` and
+`cache_misses`. A single pipeline can use multiple records for translation,
+native code and storage fallbacks. After an arm64 host test build, run
+`python3 tooling/metal/direct-a830/cache/benchmark.py arm64` for five cold,
+process-restart and memory trials. It times the real compiler and mock BO
+uploads using the built fixtures and two generated branching SPIR-V modules.
+
+Large nonoverlapping dword copies use CP_MEMCPY packets of at most 1 MiB.
+Directional copies preserve overlap ordering. The encoder still requires
+dword-aligned copy addresses and lengths.
+
 ## Silicon qualification and A/B benchmark
 
 Keep the signed arm64e executable, `libpiano_a830_direct.dylib` and the benchmark
@@ -112,9 +136,14 @@ rows `system-metal`.
   immediately. Metal `constant` pointers use the buffer ABI. The engine uploads
   a reflected embedded constant blob once per pipeline and passes its GPU
   address through the AIR parameter UBO.
-- `import_host_buffer` pins the caller's 4 KiB-aligned pages through `BoImport`
-  and returns the existing CPU address through `contents()`. The caller
-  keeps the original mapping alive and synchronizes CPU access with fences.
+- `import_host_buffer` accepts a nonempty byte range. Only the backing
+  `BoImport` and VA reservation round out to 4 KiB GPU pages. The GPU buffer
+  retains the byte offset and `contents()` returns the original address and
+  length. Coherent mappings synchronize with barriers. Noncoherent imports
+  sharing partial 64-byte lines use private pages and copy only logical bytes
+  at ownership transitions. Linear images with unencodable address bits also
+  use private pages. Keep the caller mapping alive and synchronize CPU access
+  with fences. Independently staged aliases require separate ownership intervals.
   A read-only import maps GPU read permission and rejects a writable shader
   binding. The driver unmaps the IOVA when `BoFree` retires the BO.
 - The engine specializes reflected dynamic threadgroup lengths in 16-byte
@@ -182,8 +211,8 @@ markers, so capture stdout unbuffered and combine it with stderr. Static masks
 describe compiled base pipelines. Dynamic masks include specialization and
 alias fallback. The `pipelined` column counts encoded launches that skipped
 the idle and ME waits. Older logs lack this field and contribute zero.
-The byte columns count ranges requested from
-`sys_dcache_flush`. They cannot establish cache-line traffic or DRAM bandwidth.
+The byte columns count logical import ranges published and acquired, including
+coherent mappings. They cannot establish cache-line traffic or DRAM bandwidth.
 Trace waits count successful retirement calls even when they cover multiple
 IBs. The exit profile also counts failed waits. Its microsecond fields measure
 host wall time inside cache calls, Submit (including Busy attempts) and
