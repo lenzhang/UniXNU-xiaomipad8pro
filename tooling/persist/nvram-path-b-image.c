@@ -44,8 +44,43 @@ static void output(const char *path, const void *bytes, size_t length)
     if (fwrite(bytes, 1, length, file) != length || fclose(file)) fail("could not write output");
 }
 
+static void input(FILE *file, pn8 *bytes, size_t length)
+{
+    if (!file || fread(bytes, 1, length, file) != length || getc(file) != EOF || ferror(file))
+        fail("invalid qualification input length");
+    if (file != stdin) fclose(file);
+}
+
+// A capture is useful even if only one slot is readable. Activation also
+// needs a known wear budget, a mergeable boot proxy and room to add/delete
+// the 16-byte UTC timestamp, hyphen and 32 hexadecimal characters.
+static void qualify(const char *binding, const char *region)
+{
+    pn8 bind[PN_BIND], slots[PN_REGION], proxy[PN_BANK], merged[PN_BANK], projected[PN_BANK];
+    input(fopen(binding, "rb"), bind, sizeof(bind));
+    input(fopen(region, "rb"), slots, sizeof(slots));
+    input(stdin, proxy, sizeof(proxy));
+    PnRecovery r = pn_recover(slots, bind);
+    if (!pn_bind_valid(bind) || !pn_budget_allows(&r, 0) ||
+        r.sequence > UINT64_MAX - 2 || r.budget > PN_ATTEMPTS_LIFE - 2 * PN_ATTEMPT_CHARGE)
+        fail("cannot reserve two qualification transactions");
+    pn64 excluded;
+    pn32 room, used;
+    pn8 receipt[8 + PN_QUAL_MAX];
+    if (!pn_merge(proxy, slots + r.active * PN_SLOT + PN_BLOCK, r.sequence <= 2, merged, &excluded, &room) ||
+        !pn_project(merged, projected, &excluded, &used))
+        fail("invalid CHRP proxy or slot does not fit");
+    if (pn_qualification(projected, r.sequence, receipt) != 8)
+        fail("existing qualification marker must be reconciled first");
+    if (used + sizeof(PN_QUAL_KEY "=") + 49 > room) fail("no space for qualification marker");
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 4 && !strcmp(argv[1], "qualify")) {
+        qualify(argv[2], argv[3]);
+        return 0;
+    }
     if (argc != 7 || (strcmp(argv[1], "prepare") && strcmp(argv[1], "install") && strcmp(argv[1], "capture"))) {
         fprintf(stderr, "usage: %s prepare|install|capture LUN0.img DATA_PARTITION_NUMBER DATA_LBA BINDING.bin REGION.bin\n", argv[0]);
         return 2;

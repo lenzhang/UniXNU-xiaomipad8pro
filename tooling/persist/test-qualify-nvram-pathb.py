@@ -62,15 +62,22 @@ def adt(proxy, tail=b'', binding=None):
     return q.BOOT_ARGS.serialize([[['name', 1, b'\0', None]], [chosen]])
 
 
-def proxy(nonce=None):
+def proxy(nonce=None, common=8144):
     bank = bytearray(8192)
     struct.pack_into('<H', bank, 2, 2)
     bank[4:9] = b'nvram'
-    struct.pack_into('<H', bank, 34, (8192 - 32) // 16)
+    struct.pack_into('<H', bank, 34, (common + 16) // 16)
     bank[36:42] = b'common'
     if nonce:
         row = KEY + b'=' + nonce.encode() + b'\0'
         bank[48:48 + len(row)] = row
+    for at in (0, 32):
+        bank[at] = 0x70
+        total = sum(bank[at:at + 16])
+        while total > 255:
+            total = (total & 255) + (total >> 8)
+        bank[at + 1] = total
+    struct.pack_into('<I', bank, 16, zlib.adler32(bank[20:]))
     return bytes(bank)
 
 
@@ -137,6 +144,38 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(binding.read_bytes()[8:24], C.TEST_UUID.bytes_le)
         self.assertEqual(len(region.read_bytes()), 32768)
         self.assertEqual(C.read_at(self.disk, C.NVRAM_FIRST, 8), bytes(32768))
+
+    def test_c_activation_preflight_preserves_readable_degraded_pairs(self):
+        binding, region, _ = q.build_slots(self.geometry(), self.rec, self.work)
+
+        def preflight(bank):
+            return subprocess.run([self.work / 'path-b-image', 'qualify', binding, region],
+                                  input=bank, capture_output=True)
+
+        self.assertEqual(preflight(proxy(common=2048)).returncode, 0)
+        self.assertIn(b'no space', preflight(proxy(common=64)).stderr)
+        self.assertIn(b'existing qualification marker', preflight(proxy('old')).stderr)
+        self.assertIn(b'invalid CHRP', preflight(bytes(8192)).stderr)
+        C.write_at(region, 3, b'torn')
+        before = region.read_bytes()
+        self.assertIn(b'cannot reserve', preflight(proxy()).stderr)
+        self.assertEqual(region.read_bytes(), before)
+
+    def test_unit_profile_record_and_media_must_correspond(self):
+        layout = SimpleNamespace(lun0_blocks=DISK_BLOCKS, data_store_lba=C.STORE_FIRST,
+                                 esp_first=ESP_START, esp_blocks=ESP_BLOCKS, esp_number=35,
+                                 table={'seed_gib': C.PAGES / 262144, 'entries': [
+                                     dict(name='macos_data', number=36, first=C.DATA_FIRST, last=C.DATA_LAST)]})
+        with mock.patch.object(q.unit_profile, 'profile_of', return_value=layout):
+            self.assertIs(q.check_profile(self.record_file, self.rec), layout)
+            different = self.rec | {'store': self.rec['store'] | {'first_lba': C.STORE_FIRST + 1}}
+            with self.assertRaisesRegex(q.Stop, 'unit profile differs'):
+                q.check_profile(self.record_file, different)
+        with self.assertRaisesRegex(q.Stop, 'LUN 0 size'):
+            q.geometry(None, DISK_BLOCKS + 1, self.rec, profile=layout)
+        layout.esp_number = 37
+        with self.assertRaisesRegex(q.Stop, 'partition numbers'):
+            q.geometry(lambda at, count: C.read_at(self.disk, at, count), DISK_BLOCKS, self.rec, profile=layout)
 
     def test_occupied_unrecognized_region_is_refused(self):
         C.write_at(self.disk, C.NVRAM_FIRST + 7, b'occupied')
@@ -373,7 +412,7 @@ class FakeBoot(q.Runtime):
             return self.out(plistlib.dumps([{q.RECEIPT: receipt, q.BOOT_RECEIPT: boot_receipt,
                                             'PianoNvramCommittedSequence': self.seq,
                                             'PianoNvramLifetimeCharges': (self.seq - 2) * 4, 'PianoNvramBootAttempts': 1,
-                                            'PianoNvramStatus': 0}]))
+                                            'PianoNvramStatus': int(self.fault == 'degraded' and self.boot == BOOT2)}]))
         if command == f'{q.NVRAM} {q.KEY}':
             if self.memory is None:
                 return self.out(b'', 1, b"nvram: Error getting variable - '" + KEY + b"': (iokit/common) data was not found")
@@ -441,6 +480,11 @@ class RuntimeTests(unittest.TestCase):
     def test_runtime_key_alone_does_not_prove_early_restore(self):
         with self.assertRaisesRegex(q.Stop, 'did not restore the exact nonce'):
             self.run_fake('volatile_impostor')
+        self.assertFalse(any(f'{q.NVRAM} -d {q.KEY}' in command for command in self.fake.commands))
+
+    def test_bad_reboot_status_prevents_deletion(self):
+        with self.assertRaisesRegex(q.Stop, 'did not restore'):
+            self.run_fake('degraded')
         self.assertFalse(any(f'{q.NVRAM} -d {q.KEY}' in command for command in self.fake.commands))
 
     def test_foreign_binding_refuses_before_mutation(self):

@@ -25,6 +25,7 @@ import zlib
 
 import common
 import nvram_path_b
+import unit_profile
 
 ROOT = common.DEVICE
 HERE = Path(__file__).resolve().parent
@@ -119,7 +120,26 @@ def unit_lock(unit, parent=Path('/tmp')):
             path.rmdir()
 
 
-def geometry(read, total, record, disk_guid=None):
+def check_profile(path, record):
+    """Compare the release record with the installer's verified per-unit layout."""
+    layout = unit_profile.profile_of(regular(path))
+    store, esp = record['store'], record['partition']
+    owners = [e for e in layout.table['entries'] if e['name'] == store['partition']]
+    need(len(owners) == 1 and store['partition'] in ('macos_data', 'linux_data'),
+         'unit profile does not identify the recorded Data partition')
+    owner = owners[0]
+    pages = layout.table['seed_gib'] * 262144
+    blocks = common.store_blocks(pages)
+    need((esp['first_lba'], esp['blocks']) == (layout.esp_first, layout.esp_blocks) and
+         (store['partition_first_lba'], store['partition_last_lba']) == (owner['first'], owner['last']) and
+         record['seed']['pages'] == pages and store['blocks'] == blocks and
+         store['first_lba'] == layout.data_store_lba and store['last_lba'] == layout.data_store_lba + blocks - 1 and
+         store['reserve_blocks'] == owner['last'] - store['last_lba'] >= GUARD + REGION,
+         'unit profile differs from the ESP record or has insufficient Data reserve')
+    return layout
+
+
+def geometry(read, total, record, disk_guid=None, profile=None):
     """Capture exactly the metadata and aperture needed by the production disk codec."""
     blocks = {}
 
@@ -131,6 +151,8 @@ def geometry(read, total, record, disk_guid=None):
         return data
 
     need(6 < total <= 1 << 32, 'LUN 0 must have 4 KiB geometry addressable by Path B')
+    if profile:
+        need(total == profile.lun0_blocks, 'LUN 0 size differs from the unit profile')
     main, backup = capture(1), capture(total - 1)
     ident = uuid.UUID(bytes_le=main[56:72])
     need(not disk_guid or ident == disk_guid, 'LUN 0 GPT GUID differs from the expected unit')
@@ -184,6 +206,10 @@ def geometry(read, total, record, disk_guid=None):
              f'{label} intersects another GPT extent or the stock partition slots')
         targets.append(target)
     data, esp_entry = targets
+    if profile:
+        owners = {e['name']: e['number'] for e in profile.table['entries']}
+        need((data[0], esp_entry[0]) == (owners[data[2]], profile.esp_number),
+             'GPT partition numbers differ from the unit profile')
     need(data[2] in ('macos_data', 'linux_data') and data[1] != APFS and esp_entry[1] == ESP_TYPE,
          'expected owner Data and EFI system partition GPT types')
 
@@ -316,11 +342,16 @@ def compatible_esp(files, record, firmware):
          int(effective.get('data-store-lba', '0')) in (0, store['first_lba']) and
          int(effective.get('log-reserve', '1024')) * 256 == store['reserve_blocks'],
          'default entry does not safely resume the recorded read-write Data window')
-    return kc, adt, seed, line
+    return kc, adt, seed, line, proxy
 
 
 def stage_esp(esp, files, record, parts, binding, out, ev):
-    kc, adt, seed, line = parts
+    kc, adt, seed, line, proxy = parts
+    # Use the same merge, budget and capacity rules the installed pair uses.
+    # The proxy can contain private config, so pass it only on stdin.
+    result = subprocess.run([str(out / 'path-b-image'), 'qualify', str(binding), str(out / 'nvram-region.bin')],
+                            input=proxy, capture_output=True)
+    need(result.returncode == 0, result.stderr.decode(errors='replace').strip() or 'slot preflight failed')
     staged, note = nvram_path_b.stage(BOOT_ARGS, files[adt], binding, seed, record['store'], line.split(), files[kc])
     ev.record('validated ESP payload', kc_sha256=digest(files[kc]), seed_sha256=seed['identity_sha256'],
               adt=adt, adt_sha256=digest(staged), binding_sha256=note['binding_sha256'])
@@ -519,9 +550,9 @@ def replace_esp(maint, layout, node, esp, runs, original, target, serve_host, ev
         raise
 
 
-def provision(a, record, files, parts, ev, maint):
+def provision(a, record, files, parts, ev, maint, profile=None):
     total, info = maint.locate()
-    observed = geometry(maint.read, total, record, a.disk_guid)
+    observed = geometry(maint.read, total, record, a.disk_guid, profile)
     binding, region, action = build_slots(observed, record, ev.path)
     ev.record('validated live GPT, Data overlay and APFS geometry',
               **{k: v for k, v in observed.items() if k != 'captures'},
@@ -548,7 +579,7 @@ def provision(a, record, files, parts, ev, maint):
         ev.record('32 KiB provisioned and verified through partition and LUN 0', sha256=common.sha(region))
     else:
         ev.record('preserved existing committed Path B slots', sha256=common.sha(region))
-    updated = geometry(maint.read, total, record, a.disk_guid)
+    updated = geometry(maint.read, total, record, a.disk_guid, profile)
     want = dict(observed['captures'])
     want[observed['tail'], REGION] = region.read_bytes()
     need(updated['captures'] == want, 'post-provision metadata or aperture differs from the expected bytes')
@@ -715,6 +746,7 @@ def qualify(a, ev, runtime, binding):
     restored, digest_after, restored_proxy = runtime.chosen(binding)
     current = runtime.controller()
     need(restored >= saved['sequence'] and current['boot_sequence'] == restored and current['boot_nonce'] == nonce and
+         current['sequence'] == current['committed'] and current['status'] == 0 and
          (restored_proxy is None or proxy_nonce(restored_proxy) == nonce) and
          runtime.marker() == nonce and current['nonce'] == nonce and current['sequence'] >= restored,
          'new boot did not restore the exact nonce from the durable Path B slot')
@@ -743,6 +775,7 @@ def parser():
     mode.add_argument('--provision', action='store_true', help='initialize if needed, bind ESP and run the reboot qualification')
     mode.add_argument('--qualify', action='store_true', help='run the reboot qualification on an active binding')
     p.add_argument('--unit', choices=('pad2', 'pad1'))
+    p.add_argument('--profile', type=Path, help='cross-check the ESP record and GPT against this installer unit profile')
     p.add_argument('--record', type=Path, help='verified baseline installed ESP record')
     p.add_argument('--esp', type=Path, help='regular baseline ESP image, defaults to the image named by --record')
     p.add_argument('--firmware', type=Path, help='regular matching installed FD or signed boot image')
@@ -764,10 +797,13 @@ def main():
     a = p.parse_args()
     ev = None
     try:
+        if a.profile:
+            need(a.record and (a.check or a.provision), '--profile requires --record with --check or --provision')
         if a.check and not any((a.record, a.esp, a.firmware, a.lun_image, a.evidence)):
             return subprocess.run([sys.executable, str(HERE / 'test-qualify-nvram-pathb.py')]).returncode
         if a.check or a.provision:
             record = read_json(a.record)
+            profile = check_profile(a.profile, record) if a.profile else None
             need(a.firmware, '--firmware is required with an ESP record')
             need(not a.unit or record.get('pad', a.unit) == a.unit, 'ESP record names a different unit')
             a.esp = a.esp or a.record.parent / record['image']
@@ -784,7 +820,7 @@ def main():
                         stream.seek(at * B)
                         return stream.read(count * B)
 
-                    checked = geometry(read, size // B, record, a.disk_guid)
+                    checked = geometry(read, size // B, record, a.disk_guid, profile)
                 ev = Evidence(a.evidence)
                 binding, _, action = build_slots(checked, record, ev.path)
                 ev.record('verified offline geometry and slots', action=action,
@@ -792,6 +828,7 @@ def main():
                 stage_esp(a.esp, files, record, parts, binding, ev.path, ev)
             print('PASS: offline check only')
             return 0
+        need(os.environ.get('PIANO_TEST_NO_REAL_DEVICE') != '1', 'host tests cannot run live phases')
         need(a.unit and a.runner and a.evidence, 'live phases require --unit, --runner and --evidence')
         need(a.boot_timeout > 0 and a.commit_timeout > 0 and a.poll > 0, 'timeouts and poll interval must be positive')
         runtime = Runtime(a.runner, a.unit)
@@ -806,7 +843,7 @@ def main():
             ev.record('acquired dispatcher unit lock', unit=a.unit, mode='provision' if a.provision else 'qualify')
             try:
                 if a.provision:
-                    binding = provision(a, record, files, parts, ev, Maintenance(a.maint_host))
+                    binding = provision(a, record, files, parts, ev, Maintenance(a.maint_host), profile)
                 qualify(a, ev, runtime, binding)
             except (Exception, SystemExit, KeyboardInterrupt) as exc:
                 ev.record('STOP: preserve logs and inspect the last completed operation', reason=str(exc))
