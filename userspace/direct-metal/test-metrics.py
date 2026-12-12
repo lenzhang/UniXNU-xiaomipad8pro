@@ -7,6 +7,17 @@ import sys
 from pathlib import Path
 
 metrics = runpy.run_path(str(Path(__file__).with_name('command-metrics.py')))['metrics']
+partition = metrics([
+    'direct-batch commands=2',
+    'direct-dispatch dwords=20',
+    'direct-dispatch continuation=1 dwords=11',
+    'direct-dispatch dwords=19',
+    'direct-owner cb=1 regions=1 dispatch_count=1 estimated_threads=8',
+    'direct-owner cb=2 regions=1 dispatch_count=1 estimated_threads=4',
+])
+if partition != {1: (1, 8, 31), 2: (1, 4, 19)}:
+    raise SystemExit('incorrect ownership of split-grid packets')
+
 expected = {
     'unset': (1, 1), 'large': (1, 65536), 'below': (1, 65535),
     'local': (1, 65536), 'threads': (1, 65536), 'sum': (2, 65536),

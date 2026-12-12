@@ -89,7 +89,8 @@ and run `python3 userspace/direct-metal/command-metrics.py < trace.log`.
 The CSV reports logical dispatches, saturated threads and primary compute
 IB dwords per command. PM4 sizes become available during engine submission
 after region expansion, variant selection and barrier placement. The
-reducer assigns the engine's emitted dwords in region order, adds inline
+reducer folds a `continuation=1` grid slab into the preceding logical
+region, assigns the engine's emitted dwords in region order, adds inline
 blit framing and sums split batches under the same command ID. It excludes
 nested blit bodies and retention IBs. Use complete successful traces.
 Failed preparation can emit incomplete packet records before retry.
