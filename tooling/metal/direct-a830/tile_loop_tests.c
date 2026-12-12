@@ -2,6 +2,7 @@
 #include "tile_exchanges.h"
 #include "tile_liveness.h"
 #include "tile_records.h"
+#include "tile_votes.h"
 #include "air_reads.h"
 #include "ushort.h"
 #include <stdio.h>
@@ -372,6 +373,80 @@ check_feedback(enum feedback kind)
    ralloc_free(b.shader);
 }
 
+enum vote_case { DEDICATED, VISIBLE, NO_SPACE, NONLINEAR, USED_OR, XOR_OP, NOT_BOOL,
+                 NONZERO, WRONG_WORD, UNALIGNED_WORD, OUTSIDE_WORD, ORDERED_VOTE,
+                 MIXED_VOTE, MISSING_JOIN, INTERPOSED };
+
+static void
+check_vote(enum vote_case kind, unsigned size)
+{
+   nir_builder b = fixture();
+   b.shader->info.workgroup_size[0] = size;
+   b.shader->info.workgroup_size[1] = 1;
+   unsigned bytes = kind == NO_SPACE ? 1024 : 128;
+   b.shader->info.shared_size = bytes;
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *live = nir_ine_imm(&b, lane, 0);
+   nir_def *zero = nir_imm_int(&b, 0);
+   unsigned pos = kind == UNALIGNED_WORD ? 3 : kind == OUTSIDE_WORD ? bytes : 4;
+   nir_def *address = nir_imm_int(&b, pos);
+   nir_store_shared(&b, kind == NONZERO ? lane : zero, zero, .base = pos, .align_mul = 4,
+                    .access = ACCESS_ATOMIC);
+   barrier(&b, nir_var_mem_shared);
+   nir_def *vote = kind == NOT_BOOL ? lane : nir_b2i32(&b, live);
+   nir_def *old = nir_shared_atomic(&b, 32, address, vote,
+                                    .atomic_op = kind == XOR_OP ? nir_atomic_op_ixor : nir_atomic_op_ior);
+   if (kind == INTERPOSED)
+      nir_store_shared(&b, lane, zero, .align_mul = 4);
+   barrier(&b, kind == MIXED_VOTE ? nir_var_mem_shared | nir_var_mem_ssbo : nir_var_mem_shared);
+   nir_def *result = nir_load_shared(&b, 1, 32, kind == WRONG_WORD ? zero : address,
+                                     .align_mul = 4, .access = kind == ORDERED_VOTE ?
+                                        ACCESS_ATOMIC | ACCESS_VOLATILE : ACCESS_ATOMIC);
+   if (kind != MISSING_JOIN)
+      barrier(&b, nir_var_mem_shared);
+   nir_iadd(&b, result, kind == USED_OR ? old : lane);
+   if (kind == VISIBLE || kind == NONLINEAR || kind == NO_SPACE)
+      nir_load_shared(&b, 1, 32, address, .align_mul = 4);
+   const bool expect = (kind == DEDICATED && (size <= 64 || (size <= 256 && size % 64 == 0))) ||
+                       (kind == VISIBLE && size == 128) || (kind <= NONLINEAR && size <= 64);
+   CHECK(lower_tile_votes(b.shader, 64, 32768, kind != NONLINEAR) == expect);
+   CHECK(count_ops(&b, nir_intrinsic_shared_atomic) == !expect);
+   CHECK(count_ops(&b, nir_intrinsic_vote_any) == expect);
+   CHECK(count_ops(&b, nir_intrinsic_barrier) == 3 - expect - (kind == MISSING_JOIN));
+   CHECK(b.shader->info.shared_size == bytes + (expect && size == 128 && kind == VISIBLE ? 8 : 0));
+   if (expect) {
+      unsigned stores = (size > 64) + (kind == DEDICATED ? 0 : 2);
+      CHECK(count_ops(&b, nir_intrinsic_store_shared) == stores);
+      CHECK(count_ops(&b, nir_intrinsic_load_shared) == (size > 64) + (kind != DEDICATED));
+   }
+   ralloc_free(b.shader);
+}
+
+static void
+check_pack(unsigned n, unsigned budget, bool bounded, bool ordered, bool expect)
+{
+   nir_builder b = fixture();
+   b.shader->info.uses_control_barrier = true;
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *idx = nir_umin_imm(&b, lane, bounded ? n - 1 : n);
+   const glsl_type *t = glsl_array_type(glsl_float_type(), n, 0);
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_variable *var = nir_local_variable_create(b.impl, glsl_array_type(t, 1, 0), "row");
+      nir_deref_instr *row = nir_build_deref_array_imm(&b, nir_build_deref_var(&b, var), 0);
+      nir_deref_instr *d = nir_build_deref_array(&b, row, idx);
+      nir_store_deref(&b, d, lane, 1);
+      nir_def *v = nir_load_deref(&b, d);
+      if (ordered)
+         nir_intrinsic_set_access(nir_def_as_intrinsic(v), ACCESS_VOLATILE);
+      nir_store_shared(&b, v, lane, .align_mul = 4);
+   }
+   CHECK(pack_private_arrays(b.shader, budget) == expect);
+   CHECK(b.shader->scratch_size == (expect ? 8 * n : 0));
+   CHECK(count_ops(&b, nir_intrinsic_store_scratch) == (expect ? 2 : 0));
+   CHECK(count_ops(&b, nir_intrinsic_load_scratch) == (expect ? 2 : 0));
+   ralloc_free(b.shader);
+}
+
 enum record_case { DENSE, INVERT, UNGUARDED, SHUFFLED, RAGGED, OUT_OF_RANGE,
                    ORDERED_RECORD, NO_END, NO_START, TAG_OVERLAP, TOO_WIDE, SHORT_GROUP };
 
@@ -554,6 +629,15 @@ int main(void)
    check_guarded_store(256, false, false);
    for (enum feedback kind = MASKED; kind <= INVERTED; ++kind)
       check_feedback(kind);
+   for (enum vote_case kind = DEDICATED; kind <= INTERPOSED; ++kind)
+      for (unsigned size = 32; size <= 512; size += 32)
+         check_vote(kind, size);
+   check_pack(64, 384, true, false, true);
+   check_pack(65, 384, true, false, false);
+   check_pack(46, 384, true, false, false);
+   check_pack(64, 384, false, false, false);
+   check_pack(64, 384, true, true, false);
+   check_pack(64, 768, true, false, false);
    for (enum record_case kind = DENSE; kind <= SHORT_GROUP; ++kind)
       for (unsigned size = 32; size <= 1024; size *= 2)
          check_record(kind, size);

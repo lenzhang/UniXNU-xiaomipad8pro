@@ -1,0 +1,168 @@
+/* SPDX-License-Identifier: MIT */
+#pragma once
+
+#include "tile_loops.h"
+#include "air_reads.h"
+
+static bool
+vote_word(nir_intrinsic_instr *intr, uint32_t *offset)
+{
+   unsigned index = intr->intrinsic == nir_intrinsic_store_shared;
+   uint32_t relative;
+   if (!tile_literal(intr->src[index].ssa, &relative) ||
+       relative > UINT32_MAX - nir_intrinsic_base(intr))
+      return false;
+   *offset = relative + nir_intrinsic_base(intr);
+   return (*offset & 3) == 0;
+}
+
+struct tile_vote {
+   nir_instr *first, *op, *middle;
+   nir_intrinsic_instr *load;
+   nir_def *predicate;
+};
+
+static bool
+match_tile_vote(nir_instr *instr, unsigned bytes, struct tile_vote *vote)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *clear = nir_instr_as_intrinsic(instr);
+   uint32_t word, other;
+   if (clear->intrinsic != nir_intrinsic_store_shared ||
+       nir_intrinsic_access(clear) != ACCESS_ATOMIC ||
+       nir_intrinsic_write_mask(clear) != 1 ||
+       !air_literal(clear->src[0].ssa, 0) ||
+       !vote_word(clear, &word) || word > bytes - 4)
+      return false;
+   nir_instr *first = nir_instr_next(instr);
+   if (!tile_barrier(first))
+      return false;
+   nir_instr *cast = nir_instr_next(first);
+   if (!cast || cast->type != nir_instr_type_alu)
+      return false;
+   nir_def *v = &nir_instr_as_alu(cast)->def;
+   nir_def *predicate = tile_operand(v, nir_op_b2i32, 0);
+   nir_instr *op = nir_instr_next(cast);
+   if (!predicate || v->num_components != 1 || !op || op->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *atomic = nir_instr_as_intrinsic(op);
+   if (atomic->intrinsic != nir_intrinsic_shared_atomic ||
+       nir_intrinsic_atomic_op(atomic) != nir_atomic_op_ior || atomic->src[1].ssa != v ||
+       !nir_def_is_unused(&atomic->def) || !vote_word(atomic, &other) || other != word)
+      return false;
+   nir_instr *middle = nir_instr_next(op);
+   if (!tile_barrier(middle))
+      return false;
+   nir_instr *read = nir_instr_next(middle);
+   if (!read || read->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *load = nir_instr_as_intrinsic(read);
+   if (load->intrinsic != nir_intrinsic_load_shared || load->def.bit_size != 32 ||
+       load->def.num_components != 1 || nir_intrinsic_access(load) != ACCESS_ATOMIC ||
+       !vote_word(load, &other) || other != word || !tile_barrier(nir_instr_next(read)))
+      return false;
+
+   *vote = (struct tile_vote){first, op, middle, load, predicate};
+   return true;
+}
+
+/* After explicit IO lowering these are all possible Direct shared
+ * accesses. If every one belongs to a vote, no other code can observe
+ * the initial clear or the final word. */
+static bool
+only_tile_votes(nir_function_impl *impl, unsigned bytes)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic ||
+             !nir_is_shared_access(nir_instr_as_intrinsic(instr)))
+            continue;
+         struct tile_vote vote;
+         if (!match_tile_vote(instr, bytes, &vote))
+            return false;
+         instr = &vote.load->instr;
+      }
+   }
+   return true;
+}
+
+/* Workgroup loop continuation is sometimes a shared boolean reduction:
+ * atomicStore(0), join, atomicOr(bool), join, atomicLoad(), join.
+ * Keep the first and last joins. Unless the whole shared region is
+ * vote scratch, also keep the initial clear and publish the final word.
+ * Nobody observes an intermediate OR value. No other effect can occur
+ * between the joins, and an invocation skipping a workgroup rendezvous
+ * would already violate the execution scope of the original barriers. */
+static bool
+lower_tile_votes(nir_shader *nir, unsigned wave, unsigned limit, bool linear)
+{
+   const uint16_t *local = nir->info.workgroup_size;
+   uint64_t size = (uint64_t)local[0] * local[1] * local[2];
+   unsigned bytes = nir->info.shared_size;
+   if (nir->info.workgroup_size_variable || !size || size > 1024 ||
+       !util_is_power_of_two_nonzero(wave) ||
+       bytes < 4 || bytes > limit || nir->info.derivative_group != DERIVATIVE_GROUP_NONE)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   /* One vector read per reduction. More waves need additional
+    * live values in precisely the groups most sensitive to spills. */
+   if (size > 4 * wave)
+      return false;
+   bool isolated = only_tile_votes(impl, bytes);
+   unsigned waves = DIV_ROUND_UP(size, wave);
+   unsigned temp = isolated ? 0 : ALIGN_POT(bytes, 4);
+   if (waves > 1) {
+      if (size % wave || local[1] != 1 || local[2] != 1)
+         return false;
+      if (isolated) {
+         if (waves * 4 > bytes)
+            return false;
+      } else if (waves != 2 || !linear || temp + 8 > limit || temp + 8 > ALIGN_POT(bytes, 1024)) {
+         /* Keep the original shared allocation in 1 KiB units. */
+         return false;
+      }
+   }
+
+   nir_builder b = nir_builder_create(impl);
+   bool progress = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         struct tile_vote vote;
+         if (!match_tile_vote(instr, bytes, &vote))
+            continue;
+         b.cursor = nir_before_instr(vote.first);
+         nir_def *result = nir_b2i32(&b, nir_vote_any(&b, 1, vote.predicate));
+         if (waves > 1) {
+            nir_def *x = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+            nir_def *offset = nir_ishl_imm(&b, nir_ushr_imm(&b, x, util_logbase2(wave)), 2);
+            nir_store_shared(&b, result, offset, .base = temp, .align_mul = 4, .access = ACCESS_ATOMIC);
+            b.cursor = nir_after_instr(vote.first);
+            /* The caller pins linear order and single waves. Each
+             * wave writes one identical atomic value at x / wave.
+             * The retained joins publish it and guard slot reuse. */
+            nir_def *values = nir_load_shared(&b, waves, 32, nir_imm_int(&b, temp), .align_mul = 4);
+            result = nir_channel(&b, values, 0);
+            for (unsigned k = 1; k < waves; ++k)
+               result = nir_ior(&b, result, nir_channel(&b, values, k));
+            if (!isolated)
+               nir->info.shared_size = temp + 8;
+         }
+         if (isolated) {
+            nir_instr_remove(instr);
+         } else {
+            nir_intrinsic_instr *clear = nir_instr_as_intrinsic(instr);
+            if (waves == 1)
+               b.cursor = nir_after_instr(vote.first);
+            nir_store_shared(&b, result, clear->src[1].ssa, .base = nir_intrinsic_base(clear),
+                             .align_mul = 4, .access = ACCESS_ATOMIC);
+         }
+         nir_def_replace(&vote.load->def, result);
+         nir_instr_remove(vote.middle);
+         nir_instr_remove(vote.op);
+         progress = true;
+      }
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}

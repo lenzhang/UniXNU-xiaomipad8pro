@@ -267,3 +267,103 @@ compact_private_frames(nir_shader *nir)
    }
    return nir_progress(progress, impl, nir_metadata_control_flow);
 }
+
+static bool
+private_array_child(nir_src *use)
+{
+   if (nir_src_is_if(use) || nir_src_use_instr(use)->type != nir_instr_type_deref)
+      return false;
+   nir_deref_instr *child = nir_instr_as_deref(nir_src_use_instr(use));
+   return child->deref_type == nir_deref_type_array && use == &child->parent;
+}
+
+/* ir3 budgets up to four indirect arrays plus a vec4 when a workgroup
+ * must be resident at a barrier. If those arrays already require private
+ * memory, leaving a large one live can also spill unrelated loop state.
+ * Pack the complete set only when it fits in the same 512-byte unit.
+ * Keep each access and every index clamp, including the last element. */
+static bool
+pack_private_arrays(nir_shader *nir, unsigned reg_bytes)
+{
+   if (reg_bytes >= 512 || !nir->info.uses_control_barrier || nir->scratch_size)
+      return false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_variable *arrays[4];
+   unsigned count = 0, total = 0;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_deref)
+            continue;
+         nir_deref_instr *d = nir_instr_as_deref(instr);
+         if (!nir_deref_mode_may_be(d, nir_var_function_temp))
+            continue;
+         if (!nir_deref_mode_must_be(d, nir_var_function_temp))
+            return false;
+         if (d->deref_type == nir_deref_type_var) {
+            nir_foreach_use_including_if(use, &d->def)
+               if (!private_array_child(use))
+                  return false;
+            continue;
+         }
+         if (d->deref_type != nir_deref_type_array || nir_src_bit_size(d->arr.index) != 32)
+            return false;
+         const glsl_type *parent = nir_deref_instr_parent(d)->type;
+         if (!glsl_type_is_array(parent) || glsl_get_explicit_stride(parent))
+            return false;
+         unsigned length = glsl_get_length(parent);
+         nir_def *index = d->arr.index.ssa;
+         bool constant = nir_def_is_const(index);
+         if (!constant) {
+            if (!nir_def_is_alu(index) || nir_def_as_alu(index)->op != nir_op_umin)
+               return false;
+            index = nir_def_as_alu(index)->src[1].src.ssa;
+         }
+         if (index->num_components != 1 || !nir_def_is_const(index) ||
+             nir_scalar_as_uint(nir_get_scalar(index, 0)) >= length)
+            return false;
+         nir_foreach_use_including_if(use, &d->def) {
+            if (nir_src_is_if(use))
+               return false;
+            nir_instr *next = nir_src_use_instr(use);
+            if (private_array_child(use))
+               continue;
+            if (next->type != nir_instr_type_intrinsic)
+               return false;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(next);
+            if ((intr->intrinsic != nir_intrinsic_load_deref &&
+                 intr->intrinsic != nir_intrinsic_store_deref) ||
+                use != &intr->src[0] || nir_intrinsic_access(intr))
+               return false;
+         }
+         if (constant)
+            continue;
+         nir_variable *var = nir_deref_instr_get_variable(d);
+         unsigned i = 0;
+         while (i < count && arrays[i] != var)
+            ++i;
+         if (i < count)
+            continue;
+         if (!var || count == ARRAY_SIZE(arrays))
+            return false;
+         const glsl_type *type = var->type;
+         unsigned bytes = 4;
+         while (glsl_type_is_array(type)) {
+            unsigned n = glsl_get_length(type);
+            if (!n || n > 512 / bytes)
+               return false;
+            bytes *= n;
+            type = glsl_get_array_element(type);
+         }
+         if (!glsl_type_is_scalar(type) || glsl_get_bit_size(type) != 32)
+            return false;
+         arrays[count++] = var;
+         total += bytes;
+      }
+   }
+   if (count < 2 || total > 512 || total + 16 <= reg_bytes)
+      return false;
+   nir_foreach_function_temp_variable(var, impl)
+      var->data.pass_flags = 0;
+   return nir_lower_vars_to_scratch(nir, 0, glsl_get_natural_size_align_bytes,
+                                    glsl_get_natural_size_align_bytes);
+}
