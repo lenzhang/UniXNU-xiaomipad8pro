@@ -19,6 +19,7 @@ MERGE_103 = '6c220853a9876dd2368625b7fb5406f579c507dc'
 MERGE_114 = '361f1e291e917c65af2d6996384434b4dd7816b0'
 MERGE_127 = '97834acb69374a231ea097ad97896ee6dff37e00'
 MERGE_132 = '0be5a6ff0f9da1cda4847457d21780e01cf82d33'
+DIRECT_SOURCE_23 = '32b5af0c79c131d81c51fe29b58b4b73cb4a6fb1'
 BUNDLE = 'NativeAdrenoMetal.bundle'
 GPU_UNIT = 'gpu-nativeadrenometal'
 MACHOS = ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib', 'libvulkan_freedreno.dylib')
@@ -110,13 +111,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('predecessor', 'bundle_stage', 'bench_stage', 'out'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21, 22), default=16)
+    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21, 22, 23), default=16)
     parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
     parser.add_argument('--step19', type=Path, help='verified Step 3.6.19 predecessor kit for Step 3.6.20')
     parser.add_argument('--step20', type=Path, help='verified Step 3.6.20 predecessor kit for Step 3.6.21')
     parser.add_argument('--step21', type=Path, help='verified Step 3.6.21 predecessor kit for Step 3.6.22')
+    parser.add_argument('--step22', type=Path, help='verified Step 3.6.22 predecessor kit for Step 3.6.23')
     args = parser.parse_args()
-    for step, predecessor in ((19, args.step18), (20, args.step19), (21, args.step20), (22, args.step21)):
+    for step, predecessor in ((19, args.step18), (20, args.step19), (21, args.step20), (22, args.step21),
+                              (23, args.step22)):
         if (args.step == step) != (predecessor is not None):
             parser.error(f'--step{step - 1} is required only for Step 3.6.{step}')
     release = f's36p{args.step}'
@@ -191,15 +194,25 @@ def main():
     if args.step == 16:
         bench = out / 'tools/direct-a830'
         bench.mkdir(parents=True, exist_ok=True)
+    bench_names = EXPECTED_BENCH
+    if args.step >= 23:
+        # The standalone and both plugin routes share the same build and
+        # GPU BVH pass ABI. Do not silently carry an older benchmark kit.
+        if (bench / 'SHA256SUMS').is_file():
+            subprocess.run(['/usr/bin/shasum', '-a', '256', '-c', 'SHA256SUMS'], cwd=bench, check=True)
+        for name in ('Contents/MacOS/libpiano_a830_direct.dylib', 'Contents/Resources/gpu_bvh.metallib'):
+            assert digest(bench / Path(name).name) == digest(bundle / name) == digest(pure / name), name
+        if (bench / 'piano-direct-metal-rt').is_file():
+            bench_names += ('piano-direct-metal-rt',)
     benchmark_files = sorted(set(args.bench_stage.glob('*.metallib')) |
-                             {args.bench_stage / name for name in EXPECTED_BENCH})
+                             {args.bench_stage / name for name in bench_names})
     bench_rows = []
     for path in benchmark_files:
         target = Path(shutil.copy2(path, bench / path.name)) if args.step == 16 else path
         assert digest(path) == digest(target)
         data = target.read_bytes()
         bench_rows.append((file_row('piano-direct-metal', f'{BENCH_DEST}/{path.name}', path.name, data), data))
-    standalone = {name: identity(bench / name) for name in EXPECTED_BENCH}
+    standalone = {name: identity(bench / name) for name in bench_names}
     assert all(entry['architectures'] == ['arm64e'] for entry in standalone.values())
     tools = args.predecessor / 'tools'
     probe = prior / 'staging/files/vtenc-probe/vtenc-probe'
@@ -239,7 +252,7 @@ def main():
     prior_cache = (prior / 'kernel.macho.trustcache').read_bytes()
     assert prior_cache == (args.predecessor / 'K-s36p15.macho.trustcache').read_bytes()
     trust_base = 'Step 3.6.15'
-    trust_predecessor = args.step18 or args.step19 or args.step20 or args.step21
+    trust_predecessor = args.step18 or args.step19 or args.step20 or args.step21 or args.step22
     if trust_predecessor:
         trust_step = args.step - 1
         trust_base = f'Step 3.6.{trust_step}'
@@ -271,7 +284,7 @@ def main():
                          if data[:4] in stage.FAT_MAGICS else {})})
     patches = sorted((REPO / 'tooling/metal/turnip-a830/mesa').glob('*.patch'))
     provenance = {'merge': {16: MERGE_91, 18: MERGE_101, 19: MERGE_103, 20: MERGE_114,
-                            21: MERGE_127, 22: MERGE_132}[args.step],
+                            21: MERGE_127, 22: MERGE_132, 23: DIRECT_SOURCE_23}[args.step],
                   'bundle_files': {name: digest(path) for name, path in bundle_files.items()},
                   'mach_o': macho, 'turnip': {'patches': {path.name: digest(path) for path in patches}}}
     if args.step >= 19:
@@ -291,7 +304,7 @@ def main():
             provenance.update(link_bridge_sha256=None, staged_direct_dylib_sha256=digest(staged_direct))
         else:
             provenance['link_bridge_sha256'] = digest(args.bundle_stage / 'bridge-direct.a')
-    if args.step in (16, 19, 20, 21, 22):
+    if args.step == 16 or args.step >= 19:
         dump(out / 'metal-provenance.json', provenance)
     dump(live / 'live.json', {**old_record, 'files': files, 'archive_sha256': stage.sha(archive),
                              'metal': provenance, 'direct_a830': standalone, 'vtenc_probe': vtenc,
