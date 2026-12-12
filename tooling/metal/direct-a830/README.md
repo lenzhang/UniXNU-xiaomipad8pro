@@ -52,6 +52,36 @@ products against a CPU reference. The c179 bundle harness also runs
 `mps-super-resolution`, a 192×192 convolution, ReLU and 2× resize, through
 MPSGraph and the simulated Direct transport.
 
+## Cooperative tile loops
+
+After specialization, `tile_loops.h` recognizes a zero-based unit counter
+whose backedge is tested against a positive constant. A truncated increment
+must still reach that constant. The pass temporarily exposes the range to
+Mesa's array shrinking and unsigned upper-bound analysis. This lets ir3
+keep small private tiles in addressable registers. A shared offset with
+an unknown or excessive upper bound keeps its original check.
+
+Direct removes shared barriers inside an initial cooperative fill only
+when every lane and iteration owns distinct in-range words, there are no
+shared reads and all lanes still meet at the following workgroup barrier.
+On Gen8, the shared-only fence is `fence.r.w`. The `.g` in `bar.g` identifies
+the workgroup rendezvous. A separate transformation groups eight iterations
+of small two-read loops, preserving the original accumulation chain.
+
+For eligible read-only scalar inputs, the full byte-range check selects a
+safe address before the load and zeroes an invalid result. ISAM uses the
+first word of the view. Short views fall back to streaming reads. The
+branchless streaming path uses the immutable null record in the AIR root
+table. Stores and atomics keep their control-flow guards.
+
+Run `--test` for `tile-loop-bounds` and `isam_codegen_and_pm4`. To inspect
+both variants, prefix the matmul compile command above with
+`PIANO_DIRECT_SHADER_CACHE=0 IR3_SHADER_DEBUG=disasm`. Check for a single
+workgroup barrier after the fill, both global reads before the first result
+wait and two shared reads per multiply-add. The c179 `mps-matrix` and
+`mps-convolution` cases check retirement without scratch. The separate
+`scratch` case still requires private memory and verifies reuse.
+
 ## Sampling XR10 client surfaces
 
 The c179 Direct device keeps `supportsExtendedXR10Formats` off for SDR
