@@ -3,6 +3,7 @@
 # add_hash_footer, SHA256_RSA4096, partition "boot", rollback index and properties of boot-profile.json), with the key that
 # signed this tablet's boot_a (AVB public key sha1 f5151930dc69791637b2a48505cb175f5f78a522). The private key never leaves
 # the signing host: the unsigned image goes there, the signed one and the public key come back, the copies there are removed.
+#   v4 boot images require private sprites by default. For public CI place --allow-neutral-sprites before --props-from or IMG.
 #   sign-on-remote.sh IMG...        -> IMG-signed.img next to each, plus out/keys/piano-boot-signing.{avbpubkey,pub.pem} (public halves)
 #   sign-on-remote.sh --props-from IMG.avb.json IMG...
 #                                   the rollback index, properties and partition size from that file instead of boot-profile.json:

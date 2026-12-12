@@ -11,7 +11,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from picker_assets import MASTERS, PUBLIC, sprite_arrays, verify_volume
+from picker_assets import MASTERS, PUBLIC, private_output, sprite_arrays, verify_volume
 
 
 class Discovery(unittest.TestCase):
@@ -51,9 +51,15 @@ class Discovery(unittest.TestCase):
 
     def test_missing_private_refused(self):
         self.assertEqual(self.discover().stdout.strip(), 'neutral')
-        result = self.discover('--require-private-sprites')
+        result = subprocess.run([sys.executable, '-IB', self.tool, '--require-private-sprites'],
+                                cwd=self.main, env=self.env, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.work / 'out').exists())
         self.assertIn('v4-logo-windows.png', result.stderr)
+
+    def test_tracked_output_refused(self):
+        with self.assertRaisesRegex(ValueError, 'Git-ignored'):
+            private_output(PUBLIC.parent / 'picker_private_sprites.h')
 
     def test_partial_set_never_mixes_in_a_placeholder(self):
         self.masters()

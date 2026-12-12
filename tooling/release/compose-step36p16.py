@@ -167,8 +167,11 @@ def main():
     # kits can lack provenance or carry metadata from another build.
     policy = '--allow-neutral-sprites' if args.allow_neutral_sprites else '--require-private-sprites'
     packed = old / 'boot/boot-piano-selector-s36p15-v12.img'
-    sprites = json.loads(subprocess.check_output(
-        [sys.executable, '-I', REPO / 'tooling/switch/pack-selector.py', policy, '--check-sprites', packed]))
+    packer = runpy.run_path(str(REPO / 'tooling/switch/pack-selector.py'))
+    try:
+        sprites = packer['selector_sprites'](packed, allow_neutral=args.allow_neutral_sprites)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     pins = read(old / 'pins.json')
     status = read(live / 'live.json')
     trust = (out / f'K-{release}.macho.trustcache').read_bytes()
@@ -210,7 +213,7 @@ def main():
     boot_dir = kit / 'boot'
     unsigned = boot_dir / f'boot-piano-selector-{release}-v12.img'
     pubkey = boot_dir / 'boot-signing.pub.pem'
-    for record in (boot_dir / 'boot-v12.json', unsigned.with_suffix('.img.avb.json')):
+    for record in (boot_dir / 'boot-v12.json', unsigned.with_suffix(unsigned.suffix + '.avb.json')):
         write(record, {**read(record), **sprites})
 
     for pad, (serial, expected_seed) in PADS.items():

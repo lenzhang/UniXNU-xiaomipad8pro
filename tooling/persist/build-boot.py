@@ -19,7 +19,9 @@ both stamps of tooling/firmware/build-fd.sh, and the record keeps its DarwinBoot
 maint-session.py keeps the pair on the tablet bootable: an ESP whose ADT asks for more than boot_a's DarwinBoot takes never boots.
 Series 5 = the FD with firmware/patches/darwinboot/0001 (XNU's RAM window up to 13 GiB, docs/persistent-boot.md section 12).
 
-  build-boot.py [--series N] [--fd out/fd/piano-uefi-A-bundled.fd] [--dtb out/inputs/piano-boot.dtb] [--out out/persistent]
+  Local builds and verification require private sprites. The default FD directory is PIANO_PRIVATE_FD_DIR or
+  out/fd/private-picker. Public CI can use --allow-neutral-sprites and the neutral FD in out/fd.
+  build-boot.py [--series N] [--fd FILE] [--dtb out/inputs/piano-boot.dtb] [--out out/persistent]
                 [--same-kernel-as RECORD]   RECORD: a build-ram-images.py record (build-<fd>.json) whose RAM images ran on the
                                             tablet: the kernel field must be theirs byte for byte (the same shim, FD and DTB)
   build-boot.py --verify [--series N] [--out out/persistent]     after signing: check the -signed images, assemble macos-set*/

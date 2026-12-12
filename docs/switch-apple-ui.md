@@ -1,6 +1,6 @@
 # Piano 启动选项与启动磁盘
 
-The firmware picker presents detected boot targets and 选项 across a black screen. The macOS Startup Disk utility shows installed boot targets with a startup-mode control and restart confirmation. HyperOS uses the existing Android bootflag. Host previews can show all three OSes.
+The firmware picker presents detected boot targets and 选项 across a black screen. The macOS Startup Disk utility shows installed boot targets with a startup-mode control and restart confirmation. HyperOS uses the existing Android bootflag. Host previews can show all four OSes.
 
 ## Part A · UEFI startup picker
 
@@ -9,7 +9,7 @@ The firmware picker presents detected boot targets and 选项 across a black scr
 | Element | Design |
 | --- | --- |
 | Canvas | Pure black `#000000`. The 1600×1068 design grid scales uniformly to the 3200×2136 GOP framebuffer. Other sizes get black letterboxing as needed. |
-| Volumes | macOS, HyperOS, Ubuntu and 选项 float in a centered row against black. Each icon measures about 140 px along its longest side on the 1600×1068 grid. The row centers the detected OSes and always includes 选项. |
+| Volumes | macOS, HyperOS, Ubuntu, Windows and 选项 float in a centered row against black. Each icon measures about 140 px along its longest side on the 1600×1068 grid. The row centers the detected OSes and always includes 选项. |
 | Focus | A rounded `#1C1C1E` highlight with a 1 px `#3A3A3C` rim wraps the selected icon and its `#F5F5F7` label. Unselected icons and their `#8E8E93` labels sit directly on black. In the submenu, the highlight wraps the selected option label. |
 | Countdown | The picker caps a positive config timeout at 9 seconds and displays one digit. A negative timeout waits for input when a physical input device is present. The one-pixel progress line tracks elapsed time supplied by the caller. Expiration dispatches the selected OS once. A mapped key or button event cancels the timer for the rest of the session. |
 | Input | The bottom line reads “方向键 / 音量键 选择 · 回车 / 电源键 确认”. Left, Up and Volume Up choose the previous item. Right, Down and Volume Down choose the next item. Enter, Space and Power confirm. The submenu offers Fastboot, Tools, 关机, 重启 and 返回. Its hint adds “Esc 返回”. Escape and Backspace return to the main picker from Options. From the main picker they open the full UniXNU menu with its countdown stopped. |
@@ -18,13 +18,13 @@ The firmware picker presents detected boot targets and 选项 across a black scr
 
 [The UEFI adapter](../firmware/bootmenu/uefi_picker_glue.c) accepts the active linear BGRX GOP mode, checks the framebuffer bounds and uses `PixelsPerScanLine * 4` for the stride. It writes B, G, R and FF directly to the framebuffer. The initial frame and Options transitions repaint the whole surface. Focus changes repaint the affected cards, and countdown updates repaint the countdown strip. The adapter and renderer allocate no memory.
 
-Piano's AArch64 CLANGPDB build uses `-mno-implicit-float`. The renderer uses 64-bit fixed-point geometry and integer bilinear sampling. The asset baker records the original v5 host renderer's rounding at exact half-way sprite samples on the 3200×2136 mode. The neutral preview check compares all ten decoded frames with the v5 reference updated for the single-digit timer. Other GOP sizes use integer sampling with black letterboxing. [Renderer](../firmware/bootmenu/apple_picker.c) · [Preview checks](../firmware/bootmenu/verify_previews.py)
+Piano's AArch64 CLANGPDB build uses `-mno-implicit-float`. The renderer uses 64-bit fixed-point geometry and integer bilinear sampling. The asset baker records the original v5 host renderer's rounding at exact half-way sprite samples on the 3200×2136 mode. The neutral preview check compares all twelve decoded frames with the v5 reference updated for the single-digit timer. Other GOP sizes use integer sampling with black letterboxing. [Renderer](../firmware/bootmenu/apple_picker.c) · [Preview checks](../firmware/bootmenu/verify_previews.py)
 
 The adapter polls `gST->ConIn->ReadKeyStroke` every 10 ms with `gBS->Stall` and uses the ARM performance counter to include paint time in the countdown. A USB HID keyboard routed to `ConIn` shares `picker_event_from_uefi_key` with Piano's `KeypadDxe` Left and Right volume mapping. Keypad power generates Enter. The adapter filters repeated console confirmation across entry into Options.
 
 The combined picker entry point accepts an already-started WN8030 I2C backend and alternates ready Pogo and `ConIn` events. The freestanding core validates packed frames, tracks held keys and modifiers, and repeats only the arrows. Picker exit clears pending input and runs the board callbacks for IRQ masking, sleep/reset and bus release before returning an action. A failed mandatory callback clears the action and blocks handoff. Board bring-up and backend registration remain pending, as do USB role and console routing qualification and macOS cover reacquisition. [Keyboard architecture and handoff](uefi-keyboard-input-analysis.md) · [Pogo core](../firmware/bootmenu/pogo_uefi_kb.c)
 
-UniXNULib maps each picker selection back to its configured entry index and uses the existing confirmation, launch and Tools paths. If the configured default is unavailable, the picker selects the first detected OS in macOS, HyperOS, Ubuntu order. With no detected OS it opens on 选项 and waits for input. A zero timeout boots the verified target immediately when it needs no confirmation. The full UniXNU menu handles unavailable graphics or console input and boot errors. Escape gives access to diagnostic entries and other actions in the full configuration. The selector still chooses its Android or UEFI leg before UniXNULib starts. [Disk probe](../firmware/bootmenu/uefi_picker_disk_detect.c) · [Menu integration patch](../firmware/patches/unixnu/0004-UniXNULib-graphical-picker.patch) · [UEFI switcher notes](uefi-switch-y12t-rebase.md)
+UniXNULib maps each picker selection back to its configured entry index and uses the existing confirmation, launch and Tools paths. If the configured default is unavailable, the picker selects the first detected OS in macOS, HyperOS, Ubuntu, Windows order. With no detected OS it opens on 选项 and waits for input. A zero timeout boots the verified target immediately when it needs no confirmation. The full UniXNU menu handles unavailable graphics or console input and boot errors. Escape gives access to diagnostic entries and other actions in the full configuration. The selector still chooses its Android or UEFI leg before UniXNULib starts. [Disk probe](../firmware/bootmenu/uefi_picker_disk_detect.c) · [Menu integration patch](../firmware/patches/unixnu/0004-UniXNULib-graphical-picker.patch) · [UEFI switcher notes](uefi-switch-y12t-rebase.md)
 
 | Picker action | UniXNULib entry |
 | --- | --- |
@@ -36,7 +36,7 @@ UniXNULib maps each picker selection back to its configured entry index and uses
 
 The picker delegates Android switching to the existing bootflag action, which checks ownership before writing and verifies the result by reading the flag back. The installed k27 ESP needs an `android` action entry for the HyperOS tile to appear. [UniXNULib bootflag patch](../firmware/patches/unixnu/0003-UniXNULib-piano-boot-flag-menu-actions.patch) · [k27 ESP builder](../tooling/k273/build-k273-esp.py)
 
-The repository ships geometric icons in the firmware and Swift app. To rebake them and the SF Pro and PingFang SC label masks, run `python3 tooling/bootmenu/bake-assets.py` on macOS with the Xcode command-line tools, PingFang SC and Pillow 13. Firmware uses indexed RGB with 8-bit alpha and decodes directly into GOP without allocating buffers. The Swift app bundles the three OS sprites as transparent PNGs. [Asset generator](../tooling/bootmenu/bake-assets.py) · [Label generator](../tooling/bootmenu/bake-labels.swift)
+The repository ships geometric icons in the firmware and Swift app. To rebake them and the SF Pro and PingFang SC label masks, run `python3 tooling/bootmenu/bake-assets.py` on macOS with the Xcode command-line tools, PingFang SC and Pillow 13. Firmware uses indexed RGB with 8-bit alpha and decodes directly into GOP without allocating buffers. The Swift app bundles the four OS sprites as transparent PNGs. [Asset generator](../tooling/bootmenu/bake-assets.py) · [Label generator](../tooling/bootmenu/bake-labels.swift)
 
 ## Part B · macOS 启动磁盘
 
@@ -58,21 +58,28 @@ The [app bundle](../userland/piano-startup-disk/Makefile) includes the repositor
 
 Use the existing private host-checks directory as `PIANO_HOST_CHECKS_DIR` with an absolute path. Each UEFI scene has a native 3200×2136 PNG and a `-1600x1068.png` companion made by averaging each 2×2 pixel block. The macOS pane uses SwiftUI controls captured from an offscreen AppKit window at 2×, with HyperOS selected in dry-run mode.
 
-The private asset baker reads `v4-logo-macos.png`, `v4-logo-hyperos.png`, `v4-logo-ubuntu.png`, `v4-logo-windows.png` and `v4-logo-options.png`. A missing master uses the corresponding bundled geometric icon. The baker and `host_preview --icon-dir` use the same file names. [Host preview command](../firmware/bootmenu/host_preview)
+The [asset baker](../tooling/bootmenu/bake-assets.py), [host preview](../firmware/bootmenu/host_preview), FD builder and Startup Disk staging use the same five masters. The filenames are `v4-logo-macos.png`, `v4-logo-hyperos.png`, `v4-logo-ubuntu.png`, `v4-logo-windows.png` and `v4-logo-options.png`. HyperOS maps to the Android boot action and the `android` sprite. Startup Disk only bundles the four OS icons.
 
-For a host-only FD build, point `UNIXNU_RESEARCH` at the pinned firmware checkouts. The default build emits the neutral FD. For a private build, use an isolated `UNIXNU_RESEARCH` outside the checkout because EDK II stores intermediate firmware images there. Set `PIANO_PRIVATE_FD_DIR` to an absolute path outside the checkout for the output FD and its temporary package overlay. With `--icon-dir`, the build enables `-DPICKER_PRIVATE_SPRITES` and prints the resulting FD path. Use the same masters and Pillow 13 environment for the FD and previews.
+The baker looks for `--icon-dir`, then `PIANO_PRIVATE_BOOTMENU_ICONS`, then `private/assets/bootmenu-v4-icons` beside the common Git directory or in the checkout. A partial set or a missing explicit directory stops the build. Ordinary host builds with no masters use the tracked neutral sprites. The no-argument maintainer command always regenerates public assets. Use `--prepare` to select assets for a local build without writing any tracked files.
+
+Use the same Python environment with Pillow 13 for the private build, previews and seal. Point `UNIXNU_RESEARCH` at isolated firmware checkouts because EDK II stores intermediate images there. Private builds write the generated header under ignored `out/` and enable `PICKER_PRIVATE_SPRITES` in a temporary package overlay. Set `PIANO_PRIVATE_FD_DIR` to override the private FD destination. Make also accepts an explicitly baked `PRIVATE_SPRITE_DIR`.
 
 ```sh
-tooling/firmware/build-fd.sh
+make -C firmware/bootmenu test previews SPRITE_FLAGS=--require-private-sprites DEST="$PWD/out/picker-previews"
+tooling/firmware/build-fd.sh --require-private-sprites
+python3 tooling/switch/check-fd-patch.py --require-private-sprites \
+  --fd "${PIANO_PRIVATE_FD_DIR:-out/fd/private-picker}/piano-uefi-A-bundled.fd"
+```
+
+Persistent boot builds, selector packing and verification, signing and release composition require private sprites by default. They inspect the decompressed firmware, including selectors inherited from earlier kits. The `sprites` field in boot records and selector sidecars is `private-v4` or `neutral`. Each `sprite_sha256` entry hashes the concatenation of palette, indices, coverage, little-endian row table, Retina rounding and the separate focused rounding stream when present. No source paths or PNGs are needed in the sprite fields.
+
+For public CI, use `--allow-neutral-sprites` at each build and seal step, before positional arguments or `--props-from` in shell wrappers. The override still checks the five public sprites. Neutral builds need no Pillow installation.
+
+```sh
+make -C firmware/bootmenu test previews SPRITE_FLAGS=--allow-neutral-sprites DEST="$PWD/out/neutral-previews"
+tooling/firmware/build-fd.sh --allow-neutral-sprites
 python3 tooling/switch/check-fd-patch.py --require-picker --fd out/fd/piano-uefi-A-bundled.fd
-
-PRIVATE_OUT="${PIANO_PRIVATE_FD_DIR:?}"
-python3 tooling/bootmenu/bake-assets.py --icon-dir "$PRIVATE_ICON_DIR" --output-dir "$PRIVATE_OUT/assets"
-make -C firmware/bootmenu previews PRIVATE_SPRITE_DIR="$PRIVATE_OUT/assets" \
-  OUT="$PRIVATE_OUT/preview-build" DEST="$PRIVATE_OUT/previews"
-
-PIANO_PRIVATE_FD_DIR="$PRIVATE_OUT" tooling/firmware/build-fd.sh --icon-dir "$PRIVATE_ICON_DIR"
-python3 tooling/switch/check-fd-patch.py --private-picker --fd "$PRIVATE_OUT/piano-uefi-A-bundled.fd"
+python3 -IB tooling/bootmenu/test-picker-assets.py
 ```
 
 | File | State |
@@ -88,7 +95,7 @@ python3 tooling/switch/check-fd-patch.py --private-picker --fd "$PRIVATE_OUT/pia
 ```sh
 DEST="${PIANO_HOST_CHECKS_DIR:?}/20261128-switch-apple-ui"
 make -C firmware/bootmenu clean all test
-firmware/bootmenu/host_preview --icon-dir "$DEST/v4-pure-apple" "$DEST/v5-rendered"
+firmware/bootmenu/host_preview --require-private-sprites "$DEST/v5-rendered"
 make -C userland/piano-startup-disk test preview DEST="$DEST"
 bash tooling/switch/test-bootflag-sh.sh
 python3 scripts/ci/privacy-scan.py
