@@ -51,6 +51,12 @@ struct CacheStats {
     uint64_t backing_objects;
 };
 
+// Bytes passed to sys_dcache_flush, including repeated ranges across jobs.
+struct ImportStats {
+    uint64_t published_bytes;
+    uint64_t acquired_bytes;
+};
+
 struct QueueStats {
     uint64_t submitted;
     unsigned in_flight;
@@ -326,6 +332,7 @@ public:
     DeviceStatus device_status() const;
     CacheStats cache_stats() const;
     QueueStats queue_stats() const;
+    ImportStats import_stats() const;
 
 private:
     explicit Engine(std::unique_ptr<detail::EngineState> state);
