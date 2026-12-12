@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 12 Dec 2026 19:00:00 +0800
+Subject: [PATCH] k27 0153: report effective Prime pull and observe AMP placement
+
+Expose the 0151 activation predicate read-only. With the separate boot
+argument piano-oryon-prime-stats=1, sample eligible dispatches even on
+the pull-off control and count probes and requests on the issuing CPU.
+Keep the pending masks, locked chooser and post-unlock IPI unchanged.
+
+---
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 8ecaa28..bf08e55 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -289,6 +289,43 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_cpuidle_wake_stats,
+     "piano-cpuidle: CPU_SUSPENDs gated to WFI, burst WFIs, ceilings armed, expired and rescued, per CPU");
+
+ #if defined(ARM64_BOARD_CONFIG_BCM2837)
++#if __ARM_AMP__ && CONFIG_SCHED_EDGE_OPT_OUT && !CONFIG_SCHED_EDGE
++extern bool piano_oryon_pull_enabled(void);
++extern size_t piano_oryon_stats_format(char *buf, size_t size);
++
++static int
++sysctl_piano_oryon_prime_pull SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	int enabled = piano_oryon_pull_enabled();
++	return SYSCTL_OUT(req, &enabled, sizeof(enabled));
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_oryon_prime_pull,
++    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_oryon_prime_pull, "I", "Effective Oryon Prime pull policy");
++
++static int
++sysctl_piano_oryon_prime_stats SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	/* Header plus eight decimal uint64 counters and labels per CPU. */
++	const size_t len = 80 + 256 * MAX_CPUS;
++	char *buf = kalloc_data(len, Z_WAITOK);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	size_t used = piano_oryon_stats_format(buf, len);
++	int error = SYSCTL_OUT(req, buf, used + 1);
++	kfree_data(buf, len);
++	return error;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_oryon_prime_stats,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_oryon_prime_stats, "A", "Oryon placement counters by CPU (piano-oryon-prime-stats)");
++#endif /* __ARM_AMP__ && CONFIG_SCHED_EDGE_OPT_OUT && !CONFIG_SCHED_EDGE */
++
+ extern uint64_t piano_prime_idle_picks;
+ SYSCTL_QUAD(_machdep, OID_AUTO, piano_prime_idle_picks, CTLFLAG_RD | CTLFLAG_LOCKED,
+     &piano_prime_idle_picks, "Times edge-prime-cpu selected an eligible idle Prime core");
+diff --git a/osfmk/kern/piano_prime_idle.h b/osfmk/kern/piano_prime_idle.h
+index 5cd4c3f..78bc9cd 100644
+--- a/osfmk/kern/piano_prime_idle.h
++++ b/osfmk/kern/piano_prime_idle.h
+@@ -22,6 +22,9 @@ piano_prime_is_candidate(bool performance_pset, uint64_t candidates, int cpu)
+
+ #if defined(XNU_KERNEL_PRIVATE) && !CONFIG_SCHED_EDGE
+ extern int piano_oryon_prime_pull;
++extern int piano_oryon_prime_stats;
++extern bool piano_oryon_pull_enabled(void);
++extern size_t piano_oryon_stats_format(char *buf, size_t size);
+ extern void piano_oryon_became_idle(processor_t processor);
+ extern void piano_oryon_on_core(processor_t processor, thread_t thread);
+ #endif
+diff --git a/osfmk/kern/sched_amp.c b/osfmk/kern/sched_amp.c
+index 92a2575..9ecf80a 100644
+--- a/osfmk/kern/sched_amp.c
++++ b/osfmk/kern/sched_amp.c
+@@ -186,6 +186,7 @@ extern processor_set_t pcore_set;
+
+ #if defined(ARM64_BOARD_CONFIG_BCM2837)
+ TUNABLE(int, piano_oryon_prime_pull, "piano-oryon-prime-pull", 0);
++TUNABLE(int, piano_oryon_prime_stats, "piano-oryon-prime-stats", 0);
+ TUNABLE(int, piano_oryon_prime_first, "piano-oryon-prime-first", 1);
+ SECURITY_READ_ONLY_LATE(static processor_set_t) piano_oryon_base_pset;
+ SECURITY_READ_ONLY_LATE(static processor_set_t) piano_prime_pset;
+@@ -233,7 +234,7 @@ piano_oryon_idle_map(processor_set_t pset)
+ 	return idle;
+ }
+
+-static bool
++bool
+ piano_oryon_pull_enabled(void)
+ {
+ 	return piano_oryon_prime_pull && piano_oryon_topology && piano_oryon_prime_first &&
+@@ -241,6 +242,34 @@ piano_oryon_pull_enabled(void)
+ 	       piano_oryon_base_pset->node == piano_prime_pset->node;
+ }
+
++/*
++ * Observations only. Each event belongs to the CPU executing the hook.
++ * Readers may race writers. No cross-counter snapshot or policy feedback.
++ */
++static struct piano_prime_counts {
++	uint64_t negative, recovered, base, idle, prime, ipi, local, review;
++} __attribute__((aligned(64))) piano_counts[MAX_CPUS];
++
++size_t
++piano_oryon_stats_format(char *buf, size_t size)
++{
++	size_t n = scnprintf(buf, size, "stats=%d pull_arg=%d first=%d",
++	    piano_oryon_prime_stats, piano_oryon_prime_pull, piano_oryon_prime_first);
++	if (piano_oryon_prime_stats) {
++		for (unsigned i = 0; i < MAX_CPUS; i++) {
++			struct piano_prime_counts *c = &piano_counts[i];
++			n += scnprintf(buf + n, size - n,
++			    "\ncpu=%u negative=%llu recovered=%llu base=%llu idle=%llu"
++			    " prime=%llu ipi=%llu local=%llu review=%llu", i,
++			    os_atomic_load(&c->negative, relaxed), os_atomic_load(&c->recovered, relaxed),
++			    os_atomic_load(&c->base, relaxed), os_atomic_load(&c->idle, relaxed),
++			    os_atomic_load(&c->prime, relaxed), os_atomic_load(&c->ipi, relaxed),
++			    os_atomic_load(&c->local, relaxed), os_atomic_load(&c->review, relaxed));
++		}
++	}
++	return n;
++}
++
+ static bool
+ piano_oryon_worker(thread_t thread)
+ {
+@@ -269,6 +298,18 @@ void
+ piano_oryon_on_core(processor_t processor, thread_t thread)
+ {
+ 	processor_set_t base = processor->processor_set;
++	if (__improbable(piano_oryon_prime_stats) && piano_prime_pset && piano_oryon_worker(thread)) {
++		struct piano_prime_counts *c = &piano_counts[processor->cpu_id];
++		if (base == piano_oryon_base_pset) {
++			os_atomic_inc(&c->base, relaxed);
++			/* A contemporaneous hint, never a reservation. */
++			if (piano_oryon_idle_map(piano_prime_pset)) {
++				os_atomic_inc(&c->idle, relaxed);
++			}
++		} else if (base == piano_prime_pset) {
++			os_atomic_inc(&c->prime, relaxed);
++		}
++	}
+ 	if (!piano_oryon_pull_enabled() || base != piano_oryon_base_pset) {
+ 		return;
+ 	}
+@@ -287,6 +328,9 @@ piano_oryon_on_core(processor_t processor, thread_t thread)
+ 		if (thread->last_made_runnable_time > thread->last_run_time &&
+ 		    piano_oryon_room(piano_oryon_idle_map(piano_prime_pset))) {
+ 			bit_set(piano_pull_pending, cpu);
++			if (__improbable(piano_oryon_prime_stats)) {
++				os_atomic_inc(&piano_counts[cpu].local, relaxed);
++			}
+ 			ast_on(AST_PREEMPT);
+ 		}
+ 	}
+@@ -321,6 +365,9 @@ piano_oryon_became_idle(processor_t processor)
+ 				bit_set(piano_pull_pending, id);
+ 				pset_unlock(base);
+ 				sched_ipi_perform(dst, ipi);
++				if (__improbable(piano_oryon_prime_stats)) {
++					os_atomic_inc(&piano_counts[processor->cpu_id].ipi, relaxed);
++				}
+ 				return;
+ 			}
+ 		}
+@@ -339,6 +386,8 @@ piano_oryon_choose_idle(processor_set_t *locked, processor_set_t preferred, thre
+ 	processor_set_t alternate = preferred == piano_prime_pset ? piano_oryon_base_pset : piano_prime_pset;
+ 	for (unsigned attempt = 0; attempt < 2; ++attempt, probe = alternate) {
+ 		bool verify = probe == piano_prime_pset && piano_oryon_prime_pull && piano_oryon_worker(thread);
++		bool negative = __improbable(piano_oryon_prime_stats) && verify &&
++		    probe != *locked && !piano_oryon_idle_map(probe);
+ 		if (probe != *locked && !verify && !piano_oryon_idle_map(probe)) {
+ 			if (probe == piano_prime_pset) {
+ 				SCHED_DEBUG_CHOOSE_PROCESSOR_KERNEL_DEBUG_CONSTANT_IST(
+@@ -361,6 +410,13 @@ piano_oryon_choose_idle(processor_set_t *locked, processor_set_t preferred, thre
+ 		processor_t idle = probe == piano_prime_pset
+ 		    ? sched_pick_idle_prime_processor(probe, piano_prime_cpumask)
+ 		    : sched_pick_idle_processor(probe);
++		if (negative) {
++			struct piano_prime_counts *c = &piano_counts[current_processor()->cpu_id];
++			os_atomic_inc(&c->negative, relaxed);
++			if (idle != PROCESSOR_NULL) {
++				os_atomic_inc(&c->recovered, relaxed);
++			}
++		}
+ 		if (idle == PROCESSOR_NULL) {
+ 			continue;
+ 		}
+@@ -860,6 +916,9 @@ sched_amp_thread_avoid_processor(processor_t processor, thread_t thread, __unuse
+ 		if (!piano_oryon_worker(thread)) {
+ 			bit_clear(piano_pullable, processor->cpu_id);
+ 		} else if (piano_oryon_idle_map(piano_prime_pset)) {
++			if (__improbable(piano_oryon_prime_stats)) {
++				os_atomic_inc(&piano_counts[processor->cpu_id].review, relaxed);
++			}
+ 			return true;
+ 		}
+ 		bit_clear(piano_pull_pending, processor->cpu_id);
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 58c2b6e..eed1e6b 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -3886,7 +3886,7 @@ thread_dispatch(
+ 	self->reason = AST_NONE;
+ 	processor->starting_pri = self->sched_pri;
+ #if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && !CONFIG_SCHED_EDGE
+-	if (__improbable(piano_oryon_prime_pull)) {
++	if (__improbable(piano_oryon_prime_pull || piano_oryon_prime_stats)) {
+ 		piano_oryon_on_core(processor, self);
+ 	}
+ #endif
