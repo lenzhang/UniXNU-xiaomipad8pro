@@ -216,7 +216,7 @@ static void recycle_round(unsigned id,unsigned round) {
         assert(!pthread_mutex_unlock(&free_queue));
     }
     rendezvous();
-    assert(!id ? (!complete && !piano_run_count) : true);
+    if (!id) assert(!complete && !piano_run_count);
 }
 
 // All workers must pass advisory preflight. Exactly one can still

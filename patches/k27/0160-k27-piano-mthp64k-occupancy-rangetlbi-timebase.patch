@@ -424,7 +424,7 @@ index 969f1e0..382a4fd 100644
  enum piano_mthp_event {
  	PIANO_MTHP_EVENTS(MTHP_ENUM)
 diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
-index 17ebc55..1bfb50a 100644
+index 17ebc55..150fc4e 100644
 --- a/osfmk/vm/vm_resident.c
 +++ b/osfmk/vm/vm_resident.c
 @@ -1040,40 +1040,77 @@ vm_pages_free_mask_clear(uint32_t index, int8_t bit)
@@ -617,20 +617,22 @@ index 17ebc55..1bfb50a 100644
  	mem_sz  = ptoa(pmap_free_pages_span());
  #if HAS_MTE
  	if (!mte_enabled())
-@@ -5640,20 +5700,28 @@ piano_grab_run(vm_page_t *pages)
+@@ -5640,20 +5700,41 @@ piano_grab_run(vm_page_t *pages)
  		return false;
  	}
 
 -	/* At most eight candidates, including fresh probes even if a
 -	 * backlog of stale suggestions survives the FIFO budget. */
-+	/* Discard stale suggestions with one byte lookup. Bound spin
-+	 * time independently of the queue depth and physical span. */
++	/* Discard stale suggestions with one byte lookup. As before,
++	 * bound the cost of validating entire runs to eight attempts. */
  	bool got = false;
 -	for (unsigned n = 0; n < 4 && piano_run_count && !got; n++) {
 -		got = piano_claim_run(piano_pop_run(), pages);
-+	for (unsigned n = 0; n < 64 && piano_run_count && !got; n++) {
++	unsigned tries = 0;
++	for (unsigned n = 0; n < 64 && tries < 4 && piano_run_count && !got; n++) {
 +		ppnum_t base = piano_pop_run();
 +		if (piano_blk_free[piano_block(base)] == 16) {
++			tries++;
 +			got = piano_claim_run(base, pages);
 +		}
  	}
@@ -639,20 +641,31 @@ index 17ebc55..1bfb50a 100644
 -		if (piano_cursor < vm_pages_first_pnum ||
 -		    piano_cursor - vm_pages_first_pnum >= vm_pages_count) {
 -			piano_cursor = (vm_pages_first_pnum + 15) & ~15u;
-+	for (unsigned n = 0; n < 64 && n < piano_words && !got; n++) {
-+		unsigned word = piano_cursor;
-+		uint64_t full = piano_full[word];
++	unsigned origin = piano_cursor;
++	bool wrapped = false;
++	/* Advance past each tested bit, even on a cache-attribute
++	 * mismatch. One unusable block must not hide its neighbours. */
++	for (unsigned n = 0; n < 64 && tries < 8 && !got; n++) {
++		unsigned word = piano_cursor >> 6;
++		uint64_t full = piano_full[word] & (~0ULL << (piano_cursor & 63));
 +		if (full) {
 +			unsigned block = (word << 6) + __builtin_ctzll(full);
 +			ppnum_t base = ((vm_pages_first_pnum >> 4) + block) << 4;
++			tries++;
 +			got = piano_claim_run(base, pages);
-+			if (got && piano_full[word]) {
-+				break;
-+			}
++			piano_cursor = block + 1;
++		} else {
++			piano_cursor = (word + 1) << 6;
++		}
++		if (piano_cursor == piano_words << 6) {
++			piano_cursor = 0;
++			wrapped = true;
++		}
++		if (wrapped && piano_cursor >= origin) {
++			break;
  		}
 -		got = piano_claim_run(piano_cursor, pages);
 -		piano_cursor += 16;
-+		piano_cursor = word + 1 == piano_words ? 0 : word + 1;
  	}
  	vm_free_page_unlock();
  	if (!got) {

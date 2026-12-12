@@ -102,7 +102,8 @@ static unsigned page_lookups;
 #define counter_inc(x) zf++
 #define DTRACE_VM2(...)
 #define ptoa(p) ((uint64_t)(p) << 12)
-#define bzero_phys(a,n) do { assert(!exclusive && !locks && !free_locked && grabs==16*(zeros+1) && (a)==65536 && (n)==65536); zeros++; } while (0)
+static uint64_t zero_base;
+#define bzero_phys(a,n) do { assert(!exclusive && !locks && !free_locked && grabs==16*(zeros+1) && !((a)&65535) && (n)==65536); zero_base=(a); zeros++; } while (0)
 // Execute the real single-page and batch queue hooks. Model just the
 // underlying colour queues and the peripheral VM state.
 typedef int vm_memory_class_t, vm_page_q_state_t, vm_grab_options_t, vm_page_queue_t;
@@ -486,8 +487,49 @@ static void fifo(void) {
     vm_pages_first_pnum=vm_pages_count=16;
     reset();
     assert(piano_pop_run()==16);
-    piano_words=3; piano_cursor=2; full_words[2]=0;
+    piano_words=3; piano_cursor=2*64; full_words[2]=0;
     assert(piano_grab_run(pages) && !occupancy[0] && !full_words[0]);
+}
+
+// Fill twice the FIFO capacity before the first allocation. Leave
+// some stale entries and an ineligible first set bit in word zero.
+static void bulk(void) {
+    reset();
+    free_locked=true;
+    vm_pages_count=16*BLOCKS;
+    piano_words=(BLOCKS+63)/64;
+    memset(occupancy+1,0,sizeof(occupancy)-1);
+    memset(full_words+1,0,sizeof(full_words)-sizeof(full_words[0]));
+    unsigned usable=0;
+    for (unsigned b=1;b<BLOCKS;b++) {
+        for (unsigned j=0;j<16;j++) {
+            unsigned i=16*b+((j+b)%16);
+            pool[i]=(struct page){.pn=i+16,.vmp_busy=true};
+            vm_page_free_queue_enter(0,pool+i,16+i);
+        }
+        if (b%8==0) vm_page_free_queue_steal(0,pool+16*b+7);
+        else usable++;
+    }
+    assert(piano_run_count==PIANO_RUN_CACHE);
+    bad_cache=17;
+    free_locked=false;
+    vm_page_t pages[16];
+    for (unsigned n=0;n<usable;n++) {
+        assert(piano_grab_run(pages));
+        unsigned b=(pages[0]->pn-16)/16;
+        assert(b && b<BLOCKS && b%8 && !occupancy[b]);
+        assert(zero_base==ptoa(16+16*b));
+        for (unsigned j=0;j<16;j++) assert(pages[j]==pool+16*b+j && !pages[j]->vmp_q_state);
+    }
+    assert(!piano_run_count && !piano_grab_run(pages));
+    assert(occupancy[0]==16 && full_words[0]==1);
+    for (unsigned b=1;b<BLOCKS;b++) assert(occupancy[b]==(b%8?0:15));
+    bad_cache=-1;
+    for (unsigned n=0;!piano_grab_run(pages);n++) assert(n<=piano_words/64);
+    assert(zero_base==65536 && !occupancy[0]);
+    assert(vm_page_free_count==16+15*((BLOCKS-1)/8));
+    printf("bulk: %u runs recovered, including FIFO overflow and a skipped cache mismatch\n",usable+1);
+    vm_pages_count=16;
 }
 
 static void supply(void) {
@@ -654,7 +696,7 @@ static void remove_range(unsigned first,unsigned limit) {
     for (unsigned i=0;i<3;i++) assert(ledger[i]==4096*(16-n));
     for (unsigned i=0;i<16;i++) {
         bool removed=first<=i && i<limit;
-        assert(!table[i]==removed && !heads[16+i]==removed);
+        assert((table[i]==0)==removed && (heads[16+i]==NULL)==removed);
         assert(!(table[i]&ARM_PTE_HINT));
         assert(!(pp_attr_table[16+i]&PP_ATTR_INTERNAL)==removed);
     }
@@ -679,6 +721,7 @@ static void range_operand(void) {
 int main(void) {
     admission();
     fifo();
+    bulk();
     supply();
     recycle();
     for (unsigned slot=0;slot<16;slot++) {

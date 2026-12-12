@@ -158,6 +158,7 @@ MUTATIONS = [
     ('pn & ~15u;', 'pn;'),
     ('piano_runs[piano_run_head]', 'piano_runs[(piano_run_tail + PIANO_RUN_CACHE - 1) % PIANO_RUN_CACHE]'),
     ('piano_run_head + 1', 'piano_run_head + 0'),
+    ('piano_cursor = block + 1;', 'piano_cursor = block;'),
     ('epte - cpte >= 16', 'epte - cpte > 16'),
     ('epte - cpte >= 16', 'epte - cpte >= 15'),
     ('refcnt -= 16;', 'refcnt -= 15;'),
