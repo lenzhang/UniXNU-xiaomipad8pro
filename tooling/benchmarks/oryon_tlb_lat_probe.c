@@ -296,6 +296,84 @@ static bool matches(const unsigned char *p, size_t n, unsigned char value)
     return true;
 }
 
+// Private, disjoint, aligned mappings only. Each size is a positive multiple
+// of 32. Hold addressing and loop control fixed across the four hint pairs.
+#define PAIR_COPY(name, load, store)                                          \
+static void *name(void *dst, const void *src, size_t bytes)                   \
+{                                                                             \
+    void *out = dst;                                                          \
+    __asm__ volatile("1: " #load " q0, q1, [%[src]]\n"                        \
+                     "add %[src], %[src], #32\n"                              \
+                     #store " q0, q1, [%[out]]\n"                             \
+                     "add %[out], %[out], #32\n"                              \
+                     "subs %[n], %[n], #32\n"                                 \
+                     "b.ne 1b"                                                \
+                     : [out] "+&r"(out), [src] "+&r"(src), [n] "+&r"(bytes)   \
+                     : : "v0", "v1", "cc", "memory");                         \
+    return dst;                                                               \
+}
+PAIR_COPY(ldp_stp, ldp, stp)
+PAIR_COPY(ldnp_stp, ldnp, stp)
+PAIR_COPY(ldp_stnp, ldp, stnp)
+PAIR_COPY(ldnp_stnp, ldnp, stnp)
+#undef PAIR_COPY
+
+static void copy_sweep(void)
+{
+    const size_t sizes[] = {4096, 16352, 16384, 16416, 4 * MIB, 16 * MIB, 64 * MIB};
+    const struct {
+        const char *name;
+        void *(*fn)(void *, const void *, size_t);
+    } ops[] = {
+        {"memcpy", copy_fn}, {"ldp_stp", ldp_stp}, {"ldnp_stp", ldnp_stp},
+        {"ldp_stnp", ldp_stnp}, {"ldnp_stnp", ldnp_stnp},
+    };
+    const unsigned count = sizeof(ops) / sizeof(ops[0]);
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        size_t n = sizes[i];
+        if (!n || n % 32 || n > 64 * MIB) abort();
+        size_t extent = n + 2 * page, reps = 64 * MIB / n;
+        unsigned char *src = mapping(n), *base = mapping(extent);
+        for (size_t j = 0; j < n; ++j) src[j] = (unsigned char)(j ^ (j >> 8) ^ (j >> 16));
+        for (unsigned skew = 0; skew <= 64; skew += 64) {
+            unsigned char *dst = base + page + skew;
+            for (unsigned trial = 0; trial < 2; ++trial) {
+                for (unsigned k = 0; k < count; ++k) {
+                    unsigned idx = trial ? count - 1 - k : k;
+                    memset(base, 0x57, extent);
+                    __asm__ volatile("dsb ish" ::: "memory");
+                    int before = cpu();
+                    double pre = mhz();
+                    uint64_t start = now();
+                    for (size_t j = 0; j < reps; ++j) ops[idx].fn(dst, src, n);
+                    __asm__ volatile("dsb ish" ::: "memory");
+                    double ns = elapsed(start);
+                    double post = mhz();
+                    int after = cpu();
+                    bool ok = !memcmp(src, dst, n) && matches(base, page + skew, 0x57) &&
+                              matches(dst + n, page - skew, 0x57);
+                    check(ok && ns > 0 && pre > 0 && post > 0, "copy sweep");
+                    row("copy", ops[idx].name);
+                    field("bytes", n);
+                    field("dst_skew", skew);
+                    field("trial", trial);
+                    field("reps", reps);
+                    field("cpu_before", before);
+                    field("cpu_after", after);
+                    field("pre_mhz", pre);
+                    field("post_mhz", post);
+                    field("payload_gbs", ns > 0 ? n * reps / ns : 0);
+                    field("stream_gbs", ns > 0 ? 2 * n * reps / ns : 0);
+                    field("verified", ok);
+                    end();
+                }
+            }
+        }
+        check(!munmap(src, n), "unmap copy source");
+        check(!munmap(base, extent), "unmap copy destination");
+    }
+}
+
 static void library_tests(void)
 {
     const size_t sizes[] = {4096, 256 * 1024, 4 * MIB, 64 * MIB};
@@ -653,12 +731,13 @@ static void self_test(void)
 
 int main(int argc, char **argv)
 {
-    bool test = false;
+    bool test = false, copies = false;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--json")) json = true;
-        else if (!strcmp(argv[i], "--self-test")) test = true;
+        else if (!strcmp(argv[i], "--self-test") && !copies) test = true;
+        else if (!strcmp(argv[i], "--copy-sweep") && !test) copies = true;
         else {
-            fprintf(stderr, "usage %s [--json] [--self-test]\n", argv[0]);
+            fprintf(stderr, "usage %s [--json] [--self-test | --copy-sweep]\n", argv[0]);
             return 2;
         }
     }
@@ -684,6 +763,8 @@ int main(int argc, char **argv)
     edge_tests();
     if (test) {
         self_test();
+    } else if (copies) {
+        copy_sweep();
     } else {
         primitives();
         vm_tests();

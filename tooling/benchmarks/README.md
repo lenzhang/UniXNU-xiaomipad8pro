@@ -70,6 +70,7 @@ clang -arch arm64 -O3 -Wall -Wextra -Werror oryon_tlb_lat_probe.c -o tlb
 ./tlb --self-test
 ./tlb
 ./tlb --json > latency.json
+./tlb --copy-sweep --json > copy.json
 python3 test-oryon-tlb-lat-probe.py -v
 ```
 
@@ -105,6 +106,18 @@ Sanitizers affect timing, fault counts and libc calls.
   including loop cost. ZVA targets a hot block, the lock includes unlock,
   and SEVL supplies an event before WFE. Latency alone cannot identify a
   hypervisor exit. **library** reports verified decimal payload GB/s.
+- **copy** (separate `--copy-sweep` run) compares disjoint libc memcpy with
+  four 32-byte vector loops that vary only LDP/LDNP and STP/STNP. On the
+  decoded 27.3 arm64e caches disjoint memcpy uses LDNP at 4 KiB, switches
+  from STP to STNP at 16 KiB and keeps LDNP. Compare the three points
+  around 16 KiB, then hold the size and destination offset fixed to isolate
+  each hint. The 64-byte destination skew changes low address bits while
+  preserving line alignment on piano. Each trial reverses the previous
+  order. Check endpoints, clocks, payload and both destination guards.
+  `payload_gbs` counts one copy like **library**. `stream_gbs` counts the
+  logical read plus write like STREAM Copy. Neither measures bus traffic
+  or identifies a cache bypass. The large sizes include cold and warm
+  effects, with one timed copy at 64 MiB. Repeat for a distribution.
 - **ping** uses one pair and two padded mailboxes. Each name gives the
   poll and publish instructions in order. The last variant matches the
   v1.1 atomic primitives. `one_way_est_ns` halves a full round trip.

@@ -38,6 +38,20 @@ class Probe(unittest.TestCase):
         self.assertEqual(by_name["edges"]["bzero_cases"], 128)
         self.assertTrue(all(r["failures"] == 0 for r in by_name.values()))
 
+        copies = [r for r in json.loads(self.run_probe("--json", "--copy-sweep"))
+                  if r["kind"] == "copy"]
+        expected = {(op, n, skew, trial)
+                    for op in ("memcpy", "ldp_stp", "ldnp_stp", "ldp_stnp", "ldnp_stnp")
+                    for n in (4096, 16352, 16384, 16416, 4 * MIB, 16 * MIB, 64 * MIB)
+                    for skew in (0, 64) for trial in range(2)}
+        self.assertCountEqual([(r["name"], r["bytes"], r["dst_skew"], r["trial"])
+                               for r in copies], expected)
+        for r in copies:
+            self.assertEqual(r["verified"], 1)
+            self.assertEqual(r["reps"], 64 * MIB // r["bytes"])
+            self.assertGreater(r["payload_gbs"], 0)
+            self.assertTrue(math.isclose(r["stream_gbs"], 2 * r["payload_gbs"], rel_tol=1e-8))
+
         rows = json.loads(self.run_probe("--json"))
 
         def select(kind, name=None):
