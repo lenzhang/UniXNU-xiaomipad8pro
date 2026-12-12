@@ -2,7 +2,7 @@
 // macOS arm64: clang -arch arm64 -O3 -Wall -Wextra -Werror oryon_tlb_lat_probe.c -o tlb
 // Unprivileged, no affinity or policy changes. See README.md for interpretation.
 #include <errno.h>
-#include <inttypes.h>
+#include <stdint.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/vm_statistics.h>
@@ -195,7 +195,7 @@ static int64_t faults(void)
     return kr == KERN_SUCCESS ? events.faults : -1;
 }
 
-static void touch(volatile unsigned char *buf, size_t bytes, const char *mode, unsigned pass)
+static double touch(volatile unsigned char *buf, size_t bytes, const char *mode, unsigned pass)
 {
     int64_t f0 = faults();
     uint64_t start = now();
@@ -212,6 +212,7 @@ static void touch(volatile unsigned char *buf, size_t bytes, const char *mode, u
     field("ns_touch", ns / (bytes / 4096));
     field("span_gbs", ns > 0 ? bytes / ns : 0);
     end();
+    return ns;
 }
 
 static void vm_tests(void)
@@ -236,7 +237,13 @@ static void vm_tests(void)
         uint64_t start = now();
         void *p = mapping(bytes);
         double map_ns = elapsed(start);
-        touch(p, bytes, "first", pass);
+        double first_ns = touch(p, bytes, "first", pass);
+        start = now();
+        int unmap = munmap(p, bytes);
+        double first_unmap_ns = elapsed(start);
+        check(!unmap, "unmap first");
+        p = mapping(bytes);
+        touch(p, bytes, "prefault", pass);
         touch(p, bytes, "resident", pass);
         start = now();
         int advice = posix_madvise(p, bytes, POSIX_MADV_DONTNEED);
@@ -246,6 +253,13 @@ static void vm_tests(void)
         int freed = madvise(p, bytes, MADV_FREE) ? errno : 0;
         double free_ns = elapsed(start);
         touch(p, bytes, "after_free", pass);
+        // The 27.3 allocator also issues REUSABLE, which has distinct VM accounting.
+        start = now();
+        int reusable = madvise(p, bytes, MADV_FREE_REUSABLE) ? errno : 0;
+        int reuse = -1;
+        if (!reusable) reuse = madvise(p, bytes, MADV_FREE_REUSE) ? errno : 0;
+        double reuse_ns = elapsed(start);
+        if (!reuse) touch(p, bytes, "after_reuse", pass);
         start = now();
         int rc = munmap(p, bytes);
         double unmap_ns = elapsed(start);
@@ -257,7 +271,13 @@ static void vm_tests(void)
         field("dontneed_ns", advice_ns);
         field("free_errno", freed);
         field("free_ns", free_ns);
+        field("reusable_errno", reusable);
+        field("reuse_errno", reuse);
+        field("reuse_pair_ns", reuse_ns);
         field("unmap_ns", unmap_ns);
+        field("first_unmap_ns", first_unmap_ns);
+        double total = map_ns + first_ns + first_unmap_ns;
+        field("map_first_unmap_gbs", total > 0 ? bytes / total : 0);
         end();
     }
 }
@@ -306,9 +326,11 @@ static void library_tests(void)
 
 // Only armed while running single-threaded optional instructions.
 static sigjmp_buf resume;
+static volatile sig_atomic_t caught;
 static void interrupted(int sig)
 {
-    siglongjmp(resume, sig);
+    caught = sig;
+    siglongjmp(resume, 1);
 }
 
 static int guarded(void (*fn)(void))
@@ -316,13 +338,13 @@ static int guarded(void (*fn)(void))
     const int signals[] = {SIGILL, SIGBUS, SIGSEGV};
     struct sigaction saved[3], action = {.sa_handler = interrupted};
     sigemptyset(&action.sa_mask);
+    caught = 0;
     for (int i = 0; i < 3; ++i)
         if (sigaction(signals[i], &action, &saved[i])) exit(1);
-    int sig = sigsetjmp(resume, 1);
-    if (!sig) fn();
+    if (sigsetjmp(resume, 1) == 0) fn();
     for (int i = 0; i < 3; ++i)
         if (sigaction(signals[i], &saved[i], NULL)) exit(1);
-    return sig;
+    return caught;
 }
 
 static uint64_t dczid;
@@ -627,6 +649,7 @@ int main(int argc, char **argv)
     row("system", "arm64");
     field("caps_lo", (uint32_t)caps);
     field("caps_hi", caps >> 32);
+    field("caps_cache64", !!(caps & 0x20));
     field("page_bytes", page);
     field("line_bytes", line);
     field("family", sysval("hw.cpufamily"));
@@ -634,11 +657,10 @@ int main(int argc, char **argv)
     field("lse", sysval("hw.optional.arm.FEAT_LSE"));
     field("ns_tick", ns_per_tick);
     end();
+    edge_tests();
     if (test) {
         self_test();
-        edge_tests();
-    }
-    else {
+    } else {
         primitives();
         vm_tests();
         library_tests();
