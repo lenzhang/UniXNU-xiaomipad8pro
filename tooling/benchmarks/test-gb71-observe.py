@@ -46,7 +46,8 @@ class Observer(unittest.TestCase):
             caps.restype = ctypes.c_uint64
             expected = f'0x{caps():016x}'
         self.assertIn('# commpage_cpu_capabilities64=' + expected, lines)
-        for name in ('AdvSIMD', 'AdvSIMD_HPFPCvt', 'armv8_crc32', 'arm.FEAT_BF16'):
+        for name in ('AdvSIMD', 'AdvSIMD_HPFPCvt', 'arm.AdvSIMD', 'arm.AdvSIMD_HPFPCvt',
+                     'armv8_crc32', 'arm.FEAT_BF16'):
             self.assertTrue(any(s.startswith(f'# hw.optional.{name}=') for s in lines))
         rows = list(csv.DictReader((s for s in lines if not s.startswith('#')), delimiter='\t'))
         self.assertEqual([(r['phase'], r['marker']) for r in rows],

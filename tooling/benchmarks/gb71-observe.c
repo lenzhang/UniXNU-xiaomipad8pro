@@ -104,6 +104,7 @@ static void hardware(FILE *out)
         "hw.optional.arm.FEAT_FCMA", "hw.optional.arm.FEAT_SHA3", "hw.optional.arm.FEAT_SHA512",
         "hw.optional.arm.FEAT_AES", "hw.optional.arm.FEAT_SME", "hw.optional.arm.FEAT_SME2",
         "hw.optional.AdvSIMD", "hw.optional.AdvSIMD_HPFPCvt", "hw.optional.armv8_crc32",
+        "hw.optional.arm.AdvSIMD", "hw.optional.arm.AdvSIMD_HPFPCvt",
         "hw.optional.arm.FEAT_PMULL", "hw.optional.arm.FEAT_SHA1", "hw.optional.arm.FEAT_SHA256"
     };
     for (unsigned i = 0; i < sizeof(names) / sizeof(*names); ++i) {

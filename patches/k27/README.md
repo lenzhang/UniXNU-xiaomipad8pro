@@ -79,6 +79,14 @@ BCM2837 guest target with its effective ID registers and EL0 access control. The
 AES, PMULL, SHA1 and SHA256. Boot with `piano-arm-isa-report=1` to capture each CPU's guest ID registers and CPACR.
 Run `python3 tooling/k27/test-piano-arm-isa.py <xnu-source>` against a staged checkout with 0148 applied.
 
+Patch [0152](0152-k27-advsimd-sysctl-aliases.patch) adds two read-only names on BCM2837.
+`hw.optional.AdvSIMD` and `hw.optional.AdvSIMD_HPFPCvt` share the validated integers behind
+`hw.optional.arm.AdvSIMD` and `hw.optional.arm.AdvSIMD_HPFPCvt`. Some dispatchers check the
+flat conversion name before querying DotProd and BF16. Conversion alone does not imply FP16 arithmetic.
+The patch leaves the commpage and the feature decoder unchanged. Run
+`python3 tooling/k27/test-piano-arm-isa.py <staged-xnu> --aliases` to exercise the registrations
+with synthetic ID fields and FP access settings. The GB observer captures both spellings.
+
 Run `python3 tooling/k27/test-arm64-nojop-unwind.py <xnu-source>` against a read-only XNU source tree with 0045 applied,
 before 0078. The test applies 0078 to a scratch copy of `locore.s` and checks the exception vectors and return path.
 The 27.3 preparer includes 0078 in the k27 tail with either WC setting. For the standalone 27.0.1 build, select

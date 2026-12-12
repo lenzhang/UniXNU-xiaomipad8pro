@@ -1,0 +1,25 @@
+From: UniXNU-piano <build@piano.invalid>
+Subject: [PATCH] k27: expose the two flat Advanced SIMD feature names
+
+Some arm64 dispatchers look up hw.optional.AdvSIMD and
+hw.optional.AdvSIMD_HPFPCvt without the arm component. The latter
+can short-circuit DotProd and BF16 detection. Use the same read-only
+integers as the canonical names and the legacy neon selectors.
+The feature decoder retains ownership of availability and access.
+
+---
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -1338,6 +1338,11 @@
+ LEGACY_ARM_SYSCTL(neon, AdvSIMD);
+ LEGACY_ARM_SYSCTL(neon_hpfp, AdvSIMD_HPFPCvt);
+ LEGACY_ARM_SYSCTL(neon_fp16, FEAT_FP16);
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++/* Flat spellings used by SIMD dispatchers. HPFPCvt means conversion. */
++LEGACY_ARM_SYSCTL(AdvSIMD, AdvSIMD);
++LEGACY_ARM_SYSCTL(AdvSIMD_HPFPCvt, AdvSIMD_HPFPCvt);
++#endif
+ LEGACY_ARM_SYSCTL(armv8_crc32, FEAT_CRC32);
+ LEGACY_ARM_SYSCTL(armv8_gpi, FEAT_PACIMP);
+ LEGACY_ARM_SYSCTL(armv8_1_atomics, FEAT_LSE);

@@ -55,6 +55,16 @@ static uint64_t *reg(const char *name)
 #define __builtin_arm_wsr64(name, value) (*reg(name) = (value))
 #include "decoder.inc"
 
+#ifdef TEST_SIMD_ALIASES
+// Expand kern_mib.c's real legacy registrations onto the decoder's flags.
+enum { CTLFLAG_RD = 1, CTLFLAG_LOCKED = 2, CTLFLAG_KERN = 4, CTLFLAG_WR = 8 };
+#define SYSCTL_INT(parent, nbr, name, access, ptr, val, descr) \
+    _Static_assert(((access) & (CTLFLAG_RD | CTLFLAG_WR)) == CTLFLAG_RD, "read only"); \
+    static int *const __unused parent ## _ ## name = ptr
+#include "aliases.inc"
+#undef SYSCTL_INT
+#endif
+
 static uint64_t capabilities(void)
 {
 #define ARM_FEATURE_FLAG(name) gARM_ ## name = 0
@@ -128,6 +138,16 @@ static void feature_matrix(void)
                         CHECK(gARM_FEAT_FCMA == simd_enabled && !!(caps & kHasFeatFCMA) == simd_enabled);
                         CHECK(gARM_FEAT_FRINTTS == simd_enabled && gARM_FEAT_JSCVT == simd_enabled);
                         CHECK(gARM_AdvSIMD == simd_enabled && !!(caps & kHasAdvSIMD) == simd_enabled);
+                        CHECK(gARM_AdvSIMD_HPFPCvt == simd_enabled && !!(caps & kHasAdvSIMD_HPFPCvt) == simd_enabled);
+#ifdef TEST_SIMD_ALIASES
+                        CHECK(_hw_optional_AdvSIMD == &gARM_AdvSIMD);
+                        CHECK(_hw_optional_AdvSIMD_HPFPCvt == &gARM_AdvSIMD_HPFPCvt);
+                        CHECK(_hw_optional_AdvSIMD == _hw_optional_neon);
+                        CHECK(_hw_optional_AdvSIMD_HPFPCvt == _hw_optional_neon_hpfp);
+                        // A dispatcher checks this spelling before DotProd and BF16.
+                        CHECK(!!(gARM_FEAT_AES && *_hw_optional_AdvSIMD_HPFPCvt &&
+                                 gARM_FEAT_DotProd && gARM_FEAT_BF16) == (simd_enabled && bf16 >= 1));
+#endif
                         CHECK(gARM_FEAT_FP16 == (simd_enabled && pfr_fields[adv] == 1));
                         CHECK(gARM_FEAT_AFP == fp_enabled && gARM_FP_SyncExceptions == fp_enabled);
                         CHECK(!!(caps & kHasVfp) == fp_enabled && !!(caps & kHasFMA) == fp_enabled);
@@ -323,6 +343,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('xnu', type=Path)
     parser.add_argument('--report', type=Path, help='also qualify an eight-CPU piano-arm-isa.txt capture')
+    parser.add_argument('--aliases', action='store_true', help='test the flat Advanced SIMD names in staged 0152')
     args = parser.parse_args()
     try:
         banks = parse_report(args.report.read_text()) if args.report else None
@@ -332,6 +353,11 @@ def main():
     with TemporaryDirectory(prefix='piano-arm-isa-') as directory:
         root = Path(directory)
         (root / 'decoder.inc').write_text(decoder_source(xnu))
+        if args.aliases:
+            mib = (xnu / 'bsd/kern/kern_mib.c').read_text()
+            start = mib.index('#define LEGACY_ARM_SYSCTL(')
+            end = mib.index('/* Misc ARM Optional Feature Sysctls */', start)
+            (root / 'aliases.inc').write_text(mib[start:end])
         fixture = root / 'fixture.c'
         fixture.write_text(HARNESS)
         cases = (
@@ -341,6 +367,8 @@ def main():
         )
         for name, defines in cases:
             print(name, flush=True)
+            if args.aliases and name.startswith('BCM2837'):
+                defines.append('-DTEST_SIMD_ALIASES')
             binary = root / 'fixture'
             subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                             '-fsanitize=address,undefined', '-fno-sanitize-recover=all', *defines,
