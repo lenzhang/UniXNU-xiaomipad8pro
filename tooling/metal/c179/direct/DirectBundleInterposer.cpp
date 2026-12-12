@@ -21,16 +21,18 @@ constexpr uint32_t tunnelMagic = 0x4e544e4c;
 constexpr uint32_t handoff = 0x7000;
 constexpr uint32_t scanoutToken = 0x5343;
 
-std::mutex mutex;
-std::condition_variable offered;
-std::condition_variable fenceGate;
+// The bundle's scanout service may still be parked in a mock wait
+// during C++ static teardown. Match its process lifetime.
+[[clang::no_destroy]] std::mutex mutex;
+[[clang::no_destroy]] std::condition_variable offered;
+[[clang::no_destroy]] std::condition_variable fenceGate;
 bool fenceWaiting, fenceReleased;
 DirectHostStats stats;
 DirectHostCompletion completion;
 DirectHostMode mode;
-std::unique_ptr<render::test::GraphicsMock> gpu;
+[[clang::no_destroy]] std::unique_ptr<render::test::GraphicsMock> gpu;
 std::optional<NGPSwap> swap;
-std::deque<std::pair<uint64_t, DirectHostOp>> pending;
+[[clang::no_destroy]] std::deque<std::pair<uint64_t, DirectHostOp>> pending;
 alignas(16384) std::array<std::byte, scanoutWidth * scanoutHeight * 4> scanout;
 
 IOReturn retain(io_object_t object)
