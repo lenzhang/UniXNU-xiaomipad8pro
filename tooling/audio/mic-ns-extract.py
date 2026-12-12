@@ -34,6 +34,7 @@ PPTC {n; persistent pid[]}.
 import argparse
 import struct
 import sys
+import tempfile
 from pathlib import Path
 
 MAGIC, VERSION = 0x534e4d50, 1
@@ -50,6 +51,7 @@ MODULES = {
 }
 IID_MFC_IN, PID_MFC_OUTPUT = 0x417a, 0x08001024
 IID_NS = 0x4180
+PID_PERSISTENT = 0x080011d8  # served by the DSP even if the optional PPTC is absent
 NS_MODEL_PIDS = (0x800106f, 0x8001071)
 
 
@@ -255,7 +257,7 @@ def collect(acdb):
         if (iid, pid) == (IID_MFC_IN, PID_MFC_OUTPUT):
             skipped.append(f'{iid:#x}/{pid:#x} (the driver sends its own)')
             continue
-        if pid in persistent:
+        if pid == PID_PERSISTENT or pid in persistent:
             skipped.append(f'{iid:#x}/{pid:#x} (persistent: the DSP serves it itself)')
             continue
         entries.append((iid, pid, bytes(data)))
@@ -276,6 +278,8 @@ def check_entries(entries):
         if (iid, pid) in seen:
             raise AcdbError(f'{iid:#x}/{pid:#x} twice')
         seen.add((iid, pid))
+        if pid == PID_PERSISTENT:
+            raise AcdbError('persistent parameter served by the DSP')
         if not 1 <= len(data) <= MAX_PARAM:
             raise AcdbError(f'{iid:#x}/{pid:#x}: {len(data)} bytes (1..{MAX_PARAM})')
         ns += iid == IID_NS
@@ -326,10 +330,15 @@ def summary(entries, skipped=()):
 
 def write_private(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + '.tmp')
-    tmp.write_bytes(data)
-    tmp.chmod(0o600)
-    tmp.replace(path)
+    # The calibration must be private from the first write, even with a permissive umask.
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(data)
+            f.close()
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 # ------------------------------------------------------------------------------------------------------------------- self-test
@@ -469,6 +478,15 @@ def self_test():
             check(False, 'a damaged file refused')
         except AcdbError:
             check(True, '')
+    no_pptc = Acdb(blob)
+    del no_pptc.chunks['PPTC']
+    check(collect(no_pptc)[0] == entries, 'DSP-owned parameter omitted even without PPTC')
+    try:
+        unpack(pack(entries + [(IID_NS, PID_PERSISTENT, bytes(4))]))
+    except AcdbError as e:
+        check('persistent parameter' in str(e), 'check agrees with mic_ns_parse')
+    else:
+        check(False, 'DSP-owned parameter accepted')
     with_mfc = pack(entries + [(IID_MFC_IN, PID_MFC_OUTPUT, bytes(8))])
     try:
         unpack(with_mfc)

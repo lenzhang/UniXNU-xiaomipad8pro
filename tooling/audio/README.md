@@ -29,3 +29,15 @@ For a new plan, record packets in send order with the exact bytes your builders 
 - The packet validator models the wire layout and graph lifetime. The owner’s existing PianoPower quiet and health guards decide when Audio can send. Review parameter semantics and any unmodeled module/parameter pairs against their ABI before using a new plan.
 
 [AudioReach APM API](https://github.com/AudioReach/audioreach-engine/blob/master/fwk/api/apm/apm_api.h) · [AudioReach AMDB API](https://github.com/AudioReach/audioreach-engine/blob/master/fwk/api/modules/amdb_api.h) · [Linux q6apm](https://github.com/torvalds/linux/blob/master/sound/soc/qcom/qdsp6/q6apm.c)
+
+## Private Endfire calibration
+
+Use the owner's stock vendor `etc/acdbdata/sun_mtp/MTP_acdb_cal.acdb`. The Mi ODM database can use the same graph key and subgraph ID for a shorter chain without the Endfire module. Check the graph before selecting a source.
+
+```sh
+python3 -B tooling/audio/mic-ns-extract.py --self-test
+python3 -B tooling/audio/mic-ns-extract.py params "$ACDB" private/audio/mic-ns.bin
+python3 -B tooling/audio/mic-ns-extract.py check private/audio/mic-ns.bin
+```
+
+The native PianoAudio build takes that ignored file or `PIANO_AUDIO_MIC_NS` pointing to a private copy. It stages `out/firmware/PianoAudio/mic-ns.bin` and embeds only a private pin. Build the KC and its firmware addon or ESP from the same staging directory. Keep all three private. Omit the file or set `PIANO_AUDIO_MIC_NS=0` for a build without this pin. The direct mic path works in either build.
