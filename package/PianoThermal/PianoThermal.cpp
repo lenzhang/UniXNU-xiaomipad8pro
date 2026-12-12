@@ -277,8 +277,8 @@ void readArgs()
   // the WALT-like demand behind machdep.piano_cpufreq_walt (piano-cpufreq-walt, 0); with the full table the thermal limit releases
   // under piano-cpufreq-fullopp-release (87 C: the stock 95 C trip's 8 C hysteresis) one level per piano-cpufreq-fullopp-rise-ms
   // (100; the stock rule polls every 4 ms) and no temperature gate holds bursts or boosts (piano-cpufreq-fullopp-gate=1 keeps it);
-  // piano-cpufreq-sweep=1 (test only) arms machdep.piano_cpufreq_sweep0/1 (a cluster pinned at one level) and
-  // machdep.piano_cpufreq_measure (each core's clock at the next poll); piano-cpufreq-fw-check-ms: LEVEL_GET per cluster
+  // piano-cpufreq-sweep=1 (test only) arms only machdep.piano_cpufreq_sweep0/1 (cluster pins).
+  // Mode 3 exposes machdep.piano_cpufreq_measure independently. piano-cpufreq-fw-check-ms: LEVEL_GET per cluster
   // (1000; with the full table or the sweep only), the firmware's level against ours
   // gpu/throttle1 (owner 2026-11-24 05:45): the full table is the default (it acts only with piano-cpufreq=3 and perf policy >= 1);
   // piano-cpufreq-fullopp=0 keeps the stock-level table of section 14
@@ -603,10 +603,15 @@ uint32_t chainMhz()
     on[i] = false;
     if (!processorRunning(gCpus[i].processor)) continue;
     thread_bind(gCpus[i].processor);
-    thread_block(THREAD_CONTINUE_NULL);
-    if (unsigned(cpu_number()) == gCpus[i].id) {
-      mhz[i] = chainMhz();
-      on[i] = true;
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+      thread_block(THREAD_CONTINUE_NULL);
+      if (unsigned(cpu_number()) != gCpus[i].id) continue;
+      const uint32_t sample = chainMhz();
+      if (sample && unsigned(cpu_number()) == gCpus[i].id) {
+        mhz[i] = sample;
+        on[i] = true;
+        break;
+      }
     }
   }
   thread_bind(PROCESSOR_NULL);
@@ -923,11 +928,13 @@ int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
               __atomic_load_n(&pd.maxTopMs, __ATOMIC_RELAXED), __atomic_load_n(&pd.maxLimitedMs, __ATOMIC_RELAXED),
               __atomic_load_n(&pd.maxLightMs, __ATOMIC_RELAXED));
   }
-  if (fullFields) {
+  if (__atomic_load_n(&gPerfReady, __ATOMIC_ACQUIRE)) {
+    if (gThermalLogLock) IOLockLock(gThermalLogLock);
     at = catf(buf, size, at, " | fo fullopp=%u walt=%u soc=%d soc_level=%u measures=%u clk_ms=%llu clk=",
               __atomic_load_n(&gFullopp, __ATOMIC_ACQUIRE), __atomic_load_n(&gWalt, __ATOMIC_ACQUIRE), gSoc, gSocLevel,
               __atomic_load_n(&gMeasures, __ATOMIC_ACQUIRE), (unsigned long long)gClkAtMs);
     for (unsigned i = 0; i < gCpuCount; ++i) at = catf(buf, size, at, "%s%u:%u", i ? "," : "", gCpus[i].id, gClkOn[i] ? gClkMhz[i] : 0u);
+    if (gThermalLogLock) IOLockUnlock(gThermalLogLock);
     // appended after the clock list (its parsers keep working): the launch clamp (Perf.h, 2026-11-29)
     at = catf(buf, size, at, " launch_clamp=%u boost_latch=%u", __atomic_load_n(&gLaunchClamp, __ATOMIC_ACQUIRE),
               __atomic_load_n(&gBoostLatch, __ATOMIC_ACQUIRE));
@@ -1051,9 +1058,10 @@ void registerPerf()
          "TEST: cluster 0 pinned at the fastest level <= MHz (0 off), the thermal limit on top; root writes");
     fill(gSweepOid[1], "piano_cpufreq_sweep1", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2, sysctlPerfInt, 5, "I",
          "TEST: cluster 1 pinned at the fastest level <= MHz (0 off), the thermal limit on top; root writes");
-    fill(gMeasureOid, "piano_cpufreq_measure", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2, sysctlPerfInt, 6, "I",
-         "TEST: write 1 = each core's clock measured at the next poll (piano_cpufreq_state clk=); reads the count");
   }
+  if (gThermalLogLock)
+    fill(gMeasureOid, "piano_cpufreq_measure", rw, sysctlPerfInt, 6, "I",
+         "Root writes 1 for bound add chains at the next poll (piano_cpufreq_state clk=); reads completed count");
 }
 
 bool keepFastCpuLoad(uint64_t now)
@@ -2152,7 +2160,7 @@ void PianoThermal::cpuStart()
          gArgs.fullGate ? "the temperature gate of bursts and boosts kept (piano-cpufreq-fullopp-gate=1)"
                         : "no temperature gate of bursts and boosts beyond the thermal limit",
          gArgs.walt, perf::kWaltHist,
-         gArgs.sweep ? "sweep control armed: machdep.piano_cpufreq_sweep0/1 (MHz pin), machdep.piano_cpufreq_measure (test only)"
+         gArgs.sweep ? "sweep control armed: machdep.piano_cpufreq_sweep0/1 (MHz pin)"
                      : "no sweep control");
     note("fullopp: machdep.piano_cpufreq_launch_clamp now %u (piano-cpufreq-launch-clamp): 1 = the launch pin held under the thermal "
          "limit (clamped, not cancelled at its first step)%s and the boost limit latched until its clear point (normal 48 / 45 C, "
@@ -3385,9 +3393,16 @@ void PianoThermal::cpuPerfReport()
 
 [[clang::noinline]] void PianoThermal::measureSweep()
 {
-  measureClocks(gClkMhz, gClkOn);
+  // Keep the last complete sweep visible during migration. Never bind or block under the snapshot lock.
+  uint32_t mhz[kMaxCpus] = {};
+  bool on[kMaxCpus] = {};
+  measureClocks(mhz, on);
+  IOLockLock(gThermalLogLock);
+  __builtin_memcpy(gClkMhz, mhz, sizeof mhz);
+  __builtin_memcpy(gClkOn, on, sizeof on);
   gClkAtMs = nowNs() / 1000000ull;
   const uint32_t n = __atomic_add_fetch(&gMeasures, 1u, __ATOMIC_ACQ_REL);
+  IOLockUnlock(gThermalLogLock);
   auto &line = logLine_;
   int at = snprintf(line, sizeof line, "[%us] sweep: clock %u (MHz):", upS(), n);
   for (unsigned i = 0; i < gCpuCount && at < int(sizeof line); ++i)
@@ -3511,8 +3526,8 @@ void PianoThermal::cpuPerfReport()
     if (gArgs.cpufreq) cpuTick(monitor_, slow, loadTick, sensorsDue, loadWindow);
     if (darkEntered || darkLeaving) reportDark(darkLeaving, litTick);
     haltIfCritical();
-    // TEST (piano-cpufreq-sweep): machdep.piano_cpufreq_measure asked for each core's clock (the dependent-add chain on each core)
-    if (gArgs.sweep && cpuOk_ && __atomic_exchange_n(&gMeasureReq, 0u, __ATOMIC_ACQ_REL)) measureSweep();
+    // Measurement does not arm sweep pins or change the governor target.
+    if (governing && __atomic_exchange_n(&gMeasureReq, 0u, __ATOMIC_ACQ_REL)) measureSweep();
     if (slow) {
       report(monitor_, true);
       publish(monitor_);

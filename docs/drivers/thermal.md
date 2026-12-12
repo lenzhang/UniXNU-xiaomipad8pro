@@ -1001,9 +1001,15 @@ boot default `piano-cpufreq-fullopp`, 1 since 2026-11-24 gpu/throttle1), acting 
 - **WALT-like demand** (`machdep.piano_cpufreq_walt`, boot default `piano-cpufreq-walt`, 0; perf policy >= 1): each core's window
   work = busy share x the cluster's frequency in that window, a history of 5 windows, demand = max(latest, mean); the cluster's
   demand is the max over its cores; the governor wants demand / 0.8, hispeed at >= 90 % busy, ups at once, downs held as in §14.
+- **Measure clocks** in governor mode (`piano-cpufreq=3`). Read `sysctl -n machdep.piano_cpufreq_measure`, then
+  issue `sudo sysctl -w machdep.piano_cpufreq_measure=1`. Requests coalesce. Wait for the completed count to
+  advance and read `sysctl -n machdep.piano_cpufreq_state`. Check `measures`, uptime `clk_ms` and
+  `clk=0:MHz,...,6:MHz,7:MHz`. Zero means no sample. The poll thread binds sequentially, checks the CPU ID
+  before and after timing and publishes the completed sweep together. Best of three 200,000-add chains
+  assumes one cycle per dependent add. Interrupts stay enabled. This wakes cores and pauses policy sampling
+  briefly, so use it outside scored runs. It neither sets an OPP nor requires fullopp or sweep pins.
 - **Test only** (`piano-cpufreq-sweep=1`): `machdep.piano_cpufreq_sweep0/1` pin a cluster at the fastest level <= the MHz written
-  (floor = ceiling; no scene, burst or boost; the power and hard caps and the thermal limit on top; 0 = free);
-  `machdep.piano_cpufreq_measure` (write 1) measures each core's clock (dependent adds) at the next poll (`[Ns] sweep: clock N`).
+  (floor = ceiling; no scene, burst or boost; the power and hard caps and the thermal limit on top; 0 = free).
   With the full table or the sweep a LEVEL_GET per cluster every `piano-cpufreq-fw-check-ms` (1000) compares the firmware's level
   with ours (`fullopp: domain N: the firmware reports ...`).
 - Lines: `fullopp: machdep.piano_cpufreq_fullopp now N ...` at start, `[Ns] fullopp: on|off, walt on|off` per change, `[Ns]
