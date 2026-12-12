@@ -21,7 +21,8 @@
 // The ABI, as the source read it off 21H461's AudioServerDriverTransports_IOA2 (ASDT::IOA2UserClient) and CoreAudio (HALS_IOA2UCDevice):
 //   registry   the description, as dictionary keys with spaces ("device UID", "output streams"/"input streams", ...); sample rates
 //              are Fixed64 (32.32) SInt64 numbers
-//   open       IOServiceOpen type 0; IOConnectSetNotificationPort type 0 (IOAudio2Notification)
+//   open       IOServiceOpen type 0 (HAL hosts and root only: AudioClientGate.h); IOConnectSetNotificationPort type 0
+//              (IOAudio2Notification)
 //   memory     type 0: the IOAudio2EngineStatus (>= 0x28 bytes: +0 zero sample time, +8 its host time, +0x10 seed; read twice until
 //              equal; +0x20 the HAL's write end). type 0x10000000 + stream ID: the stream's ring buffer
 //   selectors  0 StartIO, 1 StopIO, 2 SetControlValue, 3 PerformConfigChange, 4 SetNominalSampleRate(Fixed64), 5 SetStreamCurrentFormat
@@ -43,7 +44,9 @@
 #include <kern/clock.h>
 #include <kern/ipc_mig.h>
 #include <kern/thread.h>
+#include <sys/proc.h>
 #include <sys/sysctl.h>
+#include "AudioClientGate.h"
 #include "AudioPcm.h"
 #include "AudioControl.h"
 #include "AudioControlNotification.h"
@@ -172,6 +175,8 @@ public:
     bool initRole(bool input, const char *deviceUID, uint32_t initialVolume);
     void free() override;
     bool start(IOService *provider) override;
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
+                           IOUserClient **handler) override;
     EngineStatus *status() { return static_cast<EngineStatus *>(statusMemory->getBytesNoCopy()); }
     uint32_t channels() const { return isInput ? inputChannels : OutputChannels; }
     void latchInputChannels() { if (isInput) inputChannels = uint32_t(piano_audio_input_channels()); }
@@ -451,11 +456,28 @@ bool PianoAudioDevice::start(IOService *provider) {
     return true;
 }
 
+// The open gate (AudioClientGate.h): a HAL host (driver-host entitlement and platform code) or root, refused before a user client
+// exists; otherwise the user client is made as before (IOUserClientClass). Judged outside the device lock.
+IOReturn PianoAudioDevice::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
+                                         IOUserClient **handler) {
+    static uint32_t refused;
+    if (handler) *handler = nullptr;
+    const pianoaudio::DeviceOpener opener = pianoaudio::deviceOpener(owningTask);
+    if (!opener.allowed()) {
+        if (__atomic_add_fetch(&refused, 1u, __ATOMIC_RELAXED) <= 8)
+            IOLog("PianoAudio: %s open refused (not a HAL host, not root): pid %d entitlement %d platform %d\n", uid, proc_selfpid(),
+                  opener.entitled, opener.platform);
+        return kIOReturnNotPrivileged;
+    }
+    return super::newUserClient(owningTask, securityID, type, properties, handler);
+}
+
 // The one property the HAL writes (HALB_UCObject::SetProperty, through the connection): "exclusive access owner", the pid holding
 // hog mode, or -1. VirtualAudio takes hog mode on the device before it builds its ports, and gives up ("Unable to take hog mode") if
-// it is refused. On the Speaker, the kernel's own master volume and mute of level 9 (the transport's control; root through
-// IORegistryEntrySetCFProperties on the device): "piano-audio-volume" (0..100) and "piano-audio-mute" (a boolean). Other keys are
-// accepted and ignored.
+// it is refused. The device's own level and mute (the Speaker's master volume and mute of level 9, the Mic's input level and mute;
+// the transport's controls): "piano-audio-volume" / "piano-audio-input-level" (0..100) and "piano-audio-mute" /
+// "piano-audio-input-mute" (a boolean), from root or the console user through IORegistryEntrySetCFProperties on the device (the
+// controls gate, AudioClientGate.h), or from the HAL's user client. Other keys are accepted and ignored.
 // The device lock orders control writes, their registry values, and notifications.
 IOReturn PianoAudioDevice::apply(OSObject *properties, IORegistryEntry *client) {
     OSDictionary *d = OSDynamicCast(OSDictionary, properties);
@@ -488,7 +510,15 @@ IOReturn PianoAudioDevice::apply(OSObject *properties, IORegistryEntry *client) 
     return kIOReturnSuccess;
 }
 
+// Runs in the caller's thread (is_io_registry_entry_set_properties), so current_task() is the caller. A request carrying this
+// device's level or mute from anyone but root or the console user is refused whole (AudioClientGate.h), judged before the lock.
 IOReturn PianoAudioDevice::setProperties(OSObject *properties) {
+    static uint32_t refused;
+    if (pianoaudio::deviceControlsRefused(current_task(), OSDynamicCast(OSDictionary, properties), isInput)) {
+        if (__atomic_add_fetch(&refused, 1u, __ATOMIC_RELAXED) <= 8)
+            IOLog("PianoAudio: %s level/mute write refused (not root or the console user): pid %d\n", uid, proc_selfpid());
+        return kIOReturnNotPrivileged;
+    }
     IOLockLock(lock);
     const IOReturn result = apply(properties, nullptr);
     IOLockUnlock(lock);

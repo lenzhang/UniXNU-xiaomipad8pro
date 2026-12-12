@@ -17,7 +17,10 @@ mkdir -p "$build_dir"
 mkdir -p "$build_dir/gen"
 python3 "$P/../../tooling/firmware/make-fwset-header.py" --sets "$P/tests/fixtures/fwsets" --out-dir "$build_dir/gen"
 
-checks=(-O1 -g -Wall -Wextra -Werror '-fsanitize=address,undefined' -fno-sanitize-recover=all)
+# PIANO_AUDIO_HOST_OPT (default -O1) and PIANO_AUDIO_HOST_SANITIZE=0 (default 1: ASan and UBSan) select a variant, e.g. -O2 with
+# and without the sanitizers.
+checks=("${PIANO_AUDIO_HOST_OPT:--O1}" -g -Wall -Wextra -Werror)
+[ "${PIANO_AUDIO_HOST_SANITIZE:-1}" = 0 ] || checks+=('-fsanitize=address,undefined' -fno-sanitize-recover=all)
 export ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}halt_on_error=1"
 export UBSAN_OPTIONS="${UBSAN_OPTIONS:+$UBSAN_OPTIONS:}halt_on_error=1"
 
@@ -30,6 +33,18 @@ if [ "$(uname -s)" = Darwin ]; then
 else
   echo "SKIP level_dictionary_host (requires macOS CoreFoundation)"
 fi
+
+# The Speaker/Mic open and level/mute gates (AudioClientGate.h): the decisions against IOUserClient stand-ins, and their calls at
+# PianoAudioDevice.cpp's two entry points (newUserClient on the owning task, setProperties on the caller's), reads never gated.
+grep -q 'pianoaudio::deviceOpener(owningTask)' "$P/PianoAudioDevice.cpp" \
+  || { echo "FAIL PianoAudioDevice::newUserClient does not judge the owning task (AudioClientGate.h)" >&2; exit 1; }
+grep -q 'pianoaudio::deviceControlsRefused(current_task(), ' "$P/PianoAudioDevice.cpp" \
+  || { echo "FAIL PianoAudioDevice::setProperties does not judge the caller (AudioClientGate.h)" >&2; exit 1; }
+if grep -Eq '(getProperty|copyProperty)\(.*\) *(const)? *override' "$P/PianoAudioDevice.cpp"; then
+  echo "FAIL PianoAudioDevice.cpp overrides a property read: reads stay open (AudioClientGate.h)" >&2; exit 1
+fi
+"${CXX:-c++}" -std=c++20 "${checks[@]}" -I "$P" -I "$P/tests/gate_stubs" "$P/tests/client_gate_host.cpp" -o "$build_dir/client_gate_host"
+"$build_dir/client_gate_host"
 
 C=("${CC:-cc}" -std=c11 "${checks[@]}" -I "$P" -I "$build_dir/gen")
 run_test() {

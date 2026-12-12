@@ -624,8 +624,10 @@ period's status or the flagged amplifier's STATUS), `underruns` growing while so
 `piano_audio_dev_late` count), `frames dropped` / `repeated` growing by more than a few a minute (the two clocks disagree more than
 §10.18 assumes). Level 9 adds `piano-audio-gain` (up to 231) and `piano-audio-ceiling` (full scale at -DB dBFS, at most -1 dBFS):
 the first daily image uses 176 and 6 dB (about 15 dB under Ubuntu's UCM level); the HAL's volume works on top. The kernel's master
-volume and mute can be set from a root shell on the tablet through the Speaker device's properties (`piano-audio-volume`,
-`piano-audio-mute`; IORegistryEntrySetCFProperties on the IOAudio2Device whose `device UID` is Speaker). Level 10's Mic logs
+volume and mute can be set by root or the console user through the Speaker device's properties (`piano-audio-volume`,
+`piano-audio-mute`; IORegistryEntrySetCFProperties on the IOAudio2Device whose `device UID` is Speaker; the Mic's are
+`piano-audio-input-level` / `piano-audio-input-mute`). Anyone else is refused (`AudioClientGate.h`). Only HAL hosts
+(driver-host entitlement and platform code) and root may open either device's user client. Level 10's Mic logs
 `live: mic: the Mic device runs: the capture plan`, the DMIC path's register line (`mic: LPI gpio6-9 to dmic1/dmic2 (CFG 00000244
 00000044 00000244 00000044 ...); VA macro: TX0 CTL 00000024 CFG0 000000d0 VOL 00000028 ... DMIC CTL 00000005 00000005, gain 124
 (+40 dB)`), `live: mic: capture up`, and at the device's stop `live: mic: the Mic device stopped: down after N ms`.
