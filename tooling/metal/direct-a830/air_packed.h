@@ -79,10 +79,27 @@ fold_masked_subtract(nir_builder *b, nir_alu_instr *alu, void *unused)
    nir_def *lo = tile_operand(pack, nir_op_pack_64_2x32_split, 0);
    uint32_t mask;
    if (!x || !air_literal(tile_operand(pack, nir_op_pack_64_2x32_split, 1), 0) ||
-       !tile_literal(tile_operand(lo, nir_op_iand, 1), &mask) ||
-       tile_operand(tile_operand(lo, nir_op_iand, 0), nir_op_unpack_64_2x32_split_x, 0) != x)
+       !tile_literal(tile_operand(lo, nir_op_iand, 1), &mask))
       return false;
+   nir_def *value = tile_operand(lo, nir_op_iand, 0);
+   nir_def *offset = tile_operand(x, nir_op_u2u64, 0);
    b->cursor = nir_before_instr(&alu->instr);
+   if (value && offset && offset->bit_size == 32) {
+      /* Algebraic optimization may already have dropped a multiple
+       * of the alignment from the low byte calculation. */
+      if (value != offset) {
+         nir_def *delta = tile_operand(offset, nir_op_iadd, 1);
+         uint32_t shift;
+         if (tile_operand(offset, nir_op_iadd, 0) != value ||
+             !tile_literal(tile_operand(delta, nir_op_ishl, 1), &shift) ||
+             shift >= 32 || mask >= (1u << shift))
+            return false;
+      }
+      nir_def_replace(def, nir_u2u64(b, nir_iand_imm(b, offset, ~mask)));
+      return true;
+   }
+   if (tile_operand(value, nir_op_unpack_64_2x32_split_x, 0) != x)
+      return false;
    nir_def_replace(def, nir_iand_imm(b, x, ~(uint64_t)mask));
    return true;
 }
