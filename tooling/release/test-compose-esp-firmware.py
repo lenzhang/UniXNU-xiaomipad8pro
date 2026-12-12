@@ -5,6 +5,7 @@ from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -140,6 +141,51 @@ class EspFirmware(unittest.TestCase):
         self.assertEqual(self.files()[f'{ESP}/PianoVideo/vpu.mbn'], data)
         check = subprocess.run(['/sbin/fsck_msdos', '-n', self.image], capture_output=True, text=True)
         self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+
+
+COMPOSER = Path(__file__).with_name('compose-step36p16.py')
+
+
+class InstalledPredecessor(unittest.TestCase):
+    """The composer's option gate: Step 3.6.25 takes the installed Step 3.6.23 kit (--step23), as Step 3.6.24 does."""
+
+    def compose(self, *argv):
+        return subprocess.run([sys.executable, '-B', str(COMPOSER), *argv], capture_output=True, text=True)
+
+    def test_step_25_is_admitted_with_the_installed_step_3_6_23_only(self):
+        # Step 3.6.24 was held at NO-GO and never installed: both units are on Step 3.6.23 (installed.json names
+        # esp-s36p23-{pad1,pad2}-k5bac90d8.img). There is no --step24: no kit of the held step is ever a predecessor.
+        refused = '--step23 is required only for Step 3.6.24 and Step 3.6.25'
+        # The five positionals are fixture names: the gate decides before any of them is read.
+        for argv, message in (
+            (['--step', '25', '--audited-kc-dir', 'k'], refused),
+            (['--step', '25', '--audited-kc-dir', 'k', '--step22', 'x'], '--step22 is required only for Step 3.6.23'),
+            (['--step', '25', '--audited-kc-dir', 'k', '--step23', 'x', '--step22', 'y'],
+             '--step22 is required only for Step 3.6.23'),
+            (['--step', '24', '--audited-kc-dir', 'k'], refused),
+            (['--step', '25', '--audited-kc-dir', 'k', '--step24', 'x'], 'unrecognized arguments: --step24'),
+            (['--step', '25'], '--audited-kc-dir is required only for Steps 3.6.18 through 3.6.25'),
+        ):
+            with self.subTest(argv=argv):
+                result = self.compose(*argv, 'p', 'o', 'l', 'a', 'b')
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+
+    def test_step_25_passes_the_option_gate_with_step_3_6_23(self):
+        # Step 3.6.25 with the Step 3.6.23 kit clears every option check; only the fixture paths stop the composer.
+        result = self.compose('--step', '25', '--step23', 'x', '--audited-kc-dir', 'k', 'p', 'o', 'l', 'a', 'b')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn('is required only for', result.stderr)
+        self.assertIn('FileNotFoundError', result.stderr)
+
+    def test_the_tables_name_the_installed_step_of_each_release(self):
+        self.assertEqual(COMPOSE['INSTALLED_PREDECESSOR'], {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23})
+        compose = COMPOSER.read_text()
+        self.assertIn('alternate_step = str(INSTALLED_PREDECESSOR[args.step])', compose)
+        self.assertIn("f\"esp-{alternate_release}-{pad}-{alternate_pins['tag']}.img\"", compose)
+        # The Step 3.6.23 live stage the wrappers verify is the table's entry for both steps that follow it.
+        self.assertEqual(COMPOSE['PREDECESSOR_STAGE_SUMS']['23'],
+                         '826b6b0a7504fc139b84f33d8fec8a494795b602e2235bd84b92f64ea47d7618')
 
 
 if __name__ == '__main__':

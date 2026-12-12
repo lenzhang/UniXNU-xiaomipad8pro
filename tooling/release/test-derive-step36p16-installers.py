@@ -199,10 +199,12 @@ remote_command() {{
     def test_step23_composer_and_derivation_admit_step22(self):
         release = Path(__file__).parent
         compose = (release / 'compose-step36p16.py').read_text()
+        derive = (release / 'derive-step36p16-installers.py').read_text()
         self.assertIn(f"'22': '{STEP22_SUM}'", compose)
-        self.assertIn("(23, args.step22)", compose)
+        # The installed-predecessor entry of each table: Step 3.6.23 follows Step 3.6.22.
+        self.assertIn('23: 22', compose)
         self.assertIn('23: 23', compose)
-        self.assertIn('step in (19, 20, 21, 22, 23', (release / 'derive-step36p16-installers.py').read_text())
+        self.assertIn('23: 22', derive)
 
     def test_step24_live_predecessors(self):
         # Step 3.6.22 is no longer admissible: both units were installed on Step 3.6.23 (installed.json names
@@ -222,10 +224,40 @@ remote_command() {{
     def test_step24_composer_and_derivation_admit_step23(self):
         release = Path(__file__).parent
         compose = (release / 'compose-step36p16.py').read_text()
+        derive = (release / 'derive-step36p16-installers.py').read_text()
         self.assertIn(f"'23': '{STEP23_SUM}'", compose)
-        self.assertIn("(24, args.step23)", compose)
-        self.assertIn('24: 24}.get(args.step, 17)', compose)
-        self.assertIn('step in (19, 20, 21, 22, 23, 24)', (release / 'derive-step36p16-installers.py').read_text())
+        # Step 3.6.24 follows the installed Step 3.6.23; the Step 3.6.25 entry extends the same table.
+        self.assertIn('24: 23, 25: 23}', compose)
+        self.assertIn('24: 24, 25: 25}.get(args.step, 17)', compose)
+        self.assertIn('24: 23, 25: 23}', derive)
+
+    def test_step25_live_predecessors(self):
+        # Step 3.6.24 was held at NO-GO and never installed: both units are still on Step 3.6.23 (installed.json
+        # names esp-s36p23-{pad1,pad2}-k5bac90d8.img and the Step 3.6.23 live stage sums read back 826b6b0a...), so
+        # Step 3.6.25 admits the Step 3.6.23 live stage as Step 3.6.24 does. Step 3.6.22 is refused.
+        self.check_live_predecessors(23, STEP23_SUM, STEP22_SUM)
+
+    def test_step25_pins_the_installed_stage(self):
+        for pad in ('pad1', 'pad2'):
+            script = REQUIRE_LIVE_STAGE(BIND(wrapper_fixture(pad), LIVE_SUM, EXPECTED, (23, STEP23_SUM)),
+                                        pad, 15, 23)
+            self.assertIn(f'LIVE_SUMS={LIVE_SUM}\n', script)
+            self.assertIn(f'LIVE_SUMS_23={STEP23_SUM}\n', script)
+            self.assertIn('Boot Step 3.6.15 or Step 3.6.23 first', script)
+            self.assertIn('[[ $LIVE_SUM == "$LIVE_SUMS" || $LIVE_SUM == "$LIVE_SUMS_23" ]]', script)
+            self.assertNotIn('LIVE_SUMS_24=', script)
+
+    def test_step25_follows_the_installed_step_not_the_preceding_one(self):
+        # The derivation reads the installed predecessor of a release step from one table. Step 3.6.25 follows the
+        # installed Step 3.6.23 (never-installed Step 3.6.24 has no live stage to verify), and no step follows 3.6.24
+        # or 3.6.25.
+        table = GENERATOR['INSTALLED_PREDECESSOR']
+        self.assertEqual(table, {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23})
+        self.assertNotIn(24, set(table.values()))
+        self.assertNotIn(25, set(table.values()))
+        self.assertNotIn(26, table)
+        self.assertIn('alternate_step = INSTALLED_PREDECESSOR.get(step)',
+                      (Path(__file__).parent / 'derive-step36p16-installers.py').read_text())
 
 
 if __name__ == '__main__':

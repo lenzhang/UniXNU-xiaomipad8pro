@@ -8,6 +8,10 @@ import shlex
 import subprocess
 
 REPO = Path(__file__).resolve().parents[2]
+# {release step: installed predecessor step}: the step whose live stage the wrappers accept beside Step 3.6.15's and
+# whose ESP records the installer ledger check admits. Step 3.6.24 was held at NO-GO and never installed, so Step 3.6.25
+# follows the installed Step 3.6.23 as Step 3.6.24 does, not the step before it.
+INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23}
 
 
 def replace_once(text, pattern, value):
@@ -128,7 +132,7 @@ def main():
         body = body.replace(prior[lane]['sha256'], pins[lane]['sha256'])
     live_sum = pins['predecessor_stage_sums_sha256']
     assert live_sum == prior['stage_sums_sha256']
-    alternate_step = step - 1 if step in (19, 20, 21, 22, 23, 24) else None
+    alternate_step = INSTALLED_PREDECESSOR.get(step)
     alternate_stage = None
     if alternate_step:
         assert previous == 15 and live_sum == pins['live_predecessors']['15']

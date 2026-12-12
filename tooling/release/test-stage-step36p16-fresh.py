@@ -300,6 +300,65 @@ class Options(unittest.TestCase):
         merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_24'], 'HEAD'])
         self.assertEqual(merged.returncode, 0)
 
+    def test_step_25_needs_pinned_producers(self):
+        # The same gate for Step 3.6.25: its pins are taken out for this one call only.
+        unified, direct = G['UNIFIED_EXECUTABLES'], G['DIRECT_DYLIBS']
+        pins = unified.pop(25), direct.pop(25)
+        self.addCleanup(lambda: (unified.__setitem__(25, pins[0]), direct.__setitem__(25, pins[1])))
+        argv, stderr = sys.argv, io.StringIO()
+        sys.argv = [str(STAGER), '--step', '25', '--step23', 'x', 'p', 'b', 'c', 'o']
+        try:
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+                G['main']()
+        finally:
+            sys.argv = argv
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn('pin the signed Step 3.6.25', stderr.getvalue())
+
+    def test_step_25_producers_are_pinned_to_the_merge_168_producer(self):
+        self.assertEqual(G['UNIFIED_EXECUTABLES'][25], {
+            'hybrid': '52bfab33fe6d3f031067885effcceb7b065c62cfc459e25afa8f1802ec0c1723',
+            'pure-direct': 'e9457571248df518f2d424689dc49354d7b3839e34fe1f1ee9e5ae9ac49de7ef'})
+        self.assertEqual(G['DIRECT_DYLIBS'][25], 'b70037ad452030078d937f974b178d9928739d70279d3987fe6dc845463ec7dc')
+        # DIRECT_SOURCE_25 is the Merge #168 commit this tree descends from.
+        self.assertEqual(G['DIRECT_SOURCE_25'], '3e1b9ff2b56babf81f1d4e7292958c587e002f62')
+        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_25'], 'HEAD'])
+        self.assertEqual(merged.returncode, 0)
+
+    def test_step_25_takes_the_installed_step_3_6_23_not_step_3_6_24(self):
+        # Step 3.6.24 was held at NO-GO and never installed: both units are on Step 3.6.23. Step 3.6.25 therefore
+        # reads the installed trust from the Step 3.6.23 kit through --step23, the option Step 3.6.24 takes, and no
+        # release reads the Step 3.6.24 kit.
+        self.assertEqual(G['INSTALLED_PREDECESSOR'], {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23})
+        self.assertNotIn(24, set(G['INSTALLED_PREDECESSOR'].values()))
+        source = STAGER.read_text()
+        self.assertIn('trust_step = INSTALLED_PREDECESSOR[args.step]', source)
+        self.assertNotIn('trust_step = args.step - 1', source)
+        refused = '--step23 is required only for Step 3.6.24 and Step 3.6.25'
+        for argv, message in (
+            (('--step', '25', '--step22', 'x'), '--step22 is required only for Step 3.6.23'),
+            (('--step', '25', '--step21', 'x'), '--step21 is required only for Step 3.6.22'),
+            (('--step', '25'), refused),
+            (('--step', '24'), refused),
+            (('--step', '23', '--step22', 'x', '--step23', 'y'), refused),
+            (('--step', '25', '--step24', 'x'), 'unrecognized arguments: --step24'),
+            (('--step', '26', '--step24', 'x'), "argument --step: invalid choice: '26' (choose from '16', '18', '19', "
+                                                  "'20', '21', '22', '23', '24', '25')"),
+        ):
+            with self.subTest(argv=argv):
+                result = self.run_stager(*argv)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+        # With the Step 3.6.23 kit named, Step 3.6.25 passes every option gate; only the fixture paths stop it.
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run([sys.executable, '-B', str(STAGER), '--step', '25', '--step23', 'x',
+                                     'p', 'b', 'c', 'o'], cwd=directory, capture_output=True, text=True)
+            self.assertTrue((Path(directory) / 'o/ul-s36p25/live').is_dir())
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn('is required only for', result.stderr)
+        self.assertNotIn('pin the signed', result.stderr)
+        self.assertIn('FileNotFoundError', result.stderr)
+
     def test_one_disposition_per_unit(self):
         for argv in (('--rebuild-unit', 'u', '--accept-stale', 'u=r'), ('--rebuild-unit', 'u', '--rebuild-unit', 'u'),
                      ('--replace-bundle', 'u=d', '--rebuild-unit', 'u')):
