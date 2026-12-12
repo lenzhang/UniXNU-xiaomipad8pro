@@ -85,8 +85,24 @@ class Probe(unittest.TestCase):
         self.assertTrue({"loop", "mach_absolute_time", "yield", "dsb_ish", "isb",
                          "unfair_lock_unlock"} <= primitives)
         for name, sig in [("cntvct_el0", "cntvct_signal"), ("sevl_wfe", "event_signal"),
+                          ("cntvct_ordered_5_4", "cntvct_signal"),
                           ("dc_zva", "zva_signal")]:
             self.assertEqual(name in primitives, access[sig] == 0)
+        windows = copies + density + select("library") + select("primitive") + select("chase")
+        for r in windows:
+            self.assertGreater(r["wall_ns"], 0)
+            self.assertTrue(r["thread_ns"] == -1 or r["thread_ns"] > 0)
+            self.assertGreaterEqual(r["faults"], -1)
+            for endpoint in ("cpu_before", "cpu_after"):
+                self.assertGreaterEqual(r[endpoint], -1)
+            if r["kind"] in ("library", "copy"):
+                rate = r["bytes"] * r["reps"] / r["wall_ns"]
+                self.assertTrue(math.isclose(rate, r.get("gbs", r.get("payload_gbs")), rel_tol=1e-8))
+            elif r["kind"] == "primitive":
+                self.assertTrue(math.isclose(r["wall_ns"], 32768 * r["ns_op"], rel_tol=1e-8))
+            else:
+                self.assertTrue(math.isclose(r["wall_ns"], r["loads"] * r["ns_load"], rel_tol=1e-8))
+        self.assertTrue(any(r["thread_ns"] > 0 for r in copies))
         if access["zva_verified"]:
             self.assertEqual(access["zva_bytes"], 4 << (access["dczid"] & 15))
         sp = select("vm", "superpage_2mb")[0]

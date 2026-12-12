@@ -137,6 +137,17 @@ Sanitizers affect timing, fault counts and libc calls.
   including loop cost. ZVA targets a hot block, the lock includes unlock,
   and SEVL supplies an event before WFE. Latency alone cannot identify a
   hypervisor exit. **library** reports verified decimal payload GB/s.
+  `cntvct_ordered_5_4` times ISB, CNTVCT and the 0154 shift and add.
+  It omits the sleep offset, epoch retry and trap. It is an arithmetic
+  control only, even on a host with a different clock ratio.
+- **primitive**, **library**, **copy**, **chase** and **density** include
+  `wall_ns` for the complete timed loop. The calling thread's CPU time
+  (`thread_ns`), CPU endpoints and task-wide fault delta bracket that
+  interval. Unavailable counters report -1. Bracketing adds overhead
+  outside the wall timer, so CPU time can slightly exceed wall time.
+  A large wall excess suggests time off CPU. Keep those rows separate,
+  along with faults and endpoint changes. Equal endpoints cannot rule
+  out migration. Clock estimates are neighboring samples only.
 - **copy** (separate `--copy-sweep` run) compares disjoint libc memcpy with
   four 32-byte vector loops that vary only LDP/LDNP and STP/STNP. On the
   decoded 27.3 arm64e caches disjoint memcpy uses LDNP at 4 KiB, switches

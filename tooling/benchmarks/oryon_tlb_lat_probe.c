@@ -17,6 +17,7 @@
 #include <strings.h>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MIB (1024u * 1024u)
@@ -149,6 +150,53 @@ __attribute__((noinline)) static struct node *walk(struct node *p, size_t n)
     return p;
 }
 
+static int64_t faults(void)
+{
+    task_events_info_data_t events;
+    mach_msg_type_number_t count = TASK_EVENTS_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&events, &count);
+    return kr == KERN_SUCCESS ? events.faults : -1;
+}
+
+// CPU time and task faults bracket the wall timer. Keep the copy/walk
+// loops free of system calls, and report unavailable counters as -1.
+struct window {
+    int before, after;
+    int64_t faults;
+    uint64_t thread, start;
+    double wall_ns, thread_ns;
+};
+
+static struct window begin_window(void)
+{
+    struct window w = {0};
+    w.faults = faults();
+    w.before = cpu();
+    w.thread = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+    w.start = now();
+    return w;
+}
+
+static double finish_window(struct window *w)
+{
+    w->wall_ns = elapsed(w->start);
+    uint64_t thread = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+    w->after = cpu();
+    int64_t f = faults();
+    w->faults = w->faults >= 0 && f >= w->faults ? f - w->faults : -1;
+    w->thread_ns = w->thread && thread > w->thread ? (double)(thread - w->thread) : -1;
+    return w->wall_ns;
+}
+
+static void report_window(const struct window *w)
+{
+    field("cpu_before", w->before);
+    field("cpu_after", w->after);
+    field("wall_ns", w->wall_ns);
+    field("thread_ns", w->thread_ns);
+    field("faults", w->faults);
+}
+
 static void chase(const char *name, size_t span, size_t stride, size_t count)
 {
     size_t bytes = count * stride;
@@ -157,13 +205,11 @@ static void chase(const char *name, size_t span, size_t stride, size_t count)
     // Four nodes at 16 KiB / 4 KiB. Time an integral number of laps even there.
     size_t loads = ((131072 + count - 1) / count) * count;
     check(walk(p, count) == p, "warm lap");
-    int before = cpu();
     double pre = mhz();
-    uint64_t start = now();
+    struct window w = begin_window();
     struct node *last = walk(p, loads);
-    double ns = elapsed(start) / loads;
+    double ns = finish_window(&w) / loads;
     double post = mhz();
-    int after = cpu();
     check(last == p && ns > 0 && pre > 0 && post > 0, "timed lap");
     row("chase", name);
     field("span_kib", span / 1024);
@@ -171,8 +217,7 @@ static void chase(const char *name, size_t span, size_t stride, size_t count)
     field("nodes", count);
     field("pages", (bytes + page - 1) / page);
     field("loads", loads);
-    field("cpu_before", before);
-    field("cpu_after", after);
+    report_window(&w);
     field("pre_mhz", pre);
     field("post_mhz", post);
     field("ns_load", ns);
@@ -193,14 +238,6 @@ static void sweep(void)
     }
 }
 
-static int64_t faults(void)
-{
-    task_events_info_data_t events;
-    mach_msg_type_number_t count = TASK_EVENTS_INFO_COUNT;
-    kern_return_t kr = task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&events, &count);
-    return kr == KERN_SUCCESS ? events.faults : -1;
-}
-
 static void density_sweep(void)
 {
     // Start sparse to populate all regions. Reuse the same mapping and
@@ -213,15 +250,11 @@ static void density_sweep(void)
             size_t span = bytes / per4k;
             struct node *p = ring(base, count, 0, per4k);
             check(walk(p, count) == p, "density warm lap");
-            int64_t f0 = faults();
-            int before = cpu();
             double pre = mhz();
-            uint64_t start = now();
+            struct window w = begin_window();
             struct node *last = walk(p, loads);
-            double ns = elapsed(start) / loads;
+            double ns = finish_window(&w) / loads;
             double post = mhz();
-            int after = cpu();
-            int64_t f1 = faults();
             check(last == p && ns > 0 && pre > 0 && post > 0, "density timed laps");
             row("density", pass ? "expand" : "contract");
             field("slots_per_4k", per4k);
@@ -229,9 +262,7 @@ static void density_sweep(void)
             field("nodes", count);
             field("pages", (span + page - 1) / page);
             field("loads", loads);
-            field("faults", f0 >= 0 && f1 >= f0 ? f1 - f0 : -1);
-            field("cpu_before", before);
-            field("cpu_after", after);
+            report_window(&w);
             field("pre_mhz", pre);
             field("post_mhz", post);
             field("ns_load", ns);
@@ -386,14 +417,12 @@ static void copy_sweep(void)
                     unsigned idx = trial ? count - 1 - k : k;
                     memset(base, 0x57, extent);
                     __asm__ volatile("dsb ish" ::: "memory");
-                    int before = cpu();
                     double pre = mhz();
-                    uint64_t start = now();
+                    struct window w = begin_window();
                     for (size_t j = 0; j < reps; ++j) ops[idx].fn(dst, src, n);
                     __asm__ volatile("dsb ish" ::: "memory");
-                    double ns = elapsed(start);
+                    double ns = finish_window(&w);
                     double post = mhz();
-                    int after = cpu();
                     bool ok = !memcmp(src, dst, n) && matches(base, page + skew, 0x57) &&
                               matches(dst + n, page - skew, 0x57);
                     check(ok && ns > 0 && pre > 0 && post > 0, "copy sweep");
@@ -402,8 +431,7 @@ static void copy_sweep(void)
                     field("dst_skew", skew);
                     field("trial", trial);
                     field("reps", reps);
-                    field("cpu_before", before);
-                    field("cpu_after", after);
+                    report_window(&w);
                     field("pre_mhz", pre);
                     field("post_mhz", post);
                     field("payload_gbs", ns > 0 ? n * reps / ns : 0);
@@ -428,18 +456,23 @@ static void library_tests(void)
         check(matches(src, bytes, 0xa5), "memset source");
         for (int copy = 0; copy <= 1; ++copy) {
             memset(dst, 0x57, bytes);
-            uint64_t start = now();
+            double pre = mhz();
+            struct window w = begin_window();
             for (size_t j = 0; j < reps; ++j) {
                 if (copy) copy_fn(dst, src, bytes);
                 else zero_fn(dst, bytes);
             }
             __asm__ volatile("dsb ish" ::: "memory");
-            double ns = elapsed(start);
+            double ns = finish_window(&w);
+            double post = mhz();
             bool ok = matches(dst, bytes, copy ? 0xa5 : 0);
             check(ok && ns > 0, "library result");
             row("library", copy ? "memcpy" : "bzero");
             field("bytes", bytes);
             field("reps", reps);
+            report_window(&w);
+            field("pre_mhz", pre);
+            field("post_mhz", post);
             field("gbs", ns > 0 ? bytes * reps / ns : 0);
             field("verified", ok);
             end();
@@ -497,6 +530,13 @@ static void counter(void)
     for (unsigned i = 0; i < OPS; ++i)
         __asm__ volatile("mrs x9, cntvct_el0" ::: "x9", "memory");
 }
+// Isolate ordering and the 0154 arithmetic. This has no sleep epoch
+// or retry and must never supply a Mach timestamp.
+static void ordered_counter(void)
+{
+    for (unsigned i = 0; i < OPS; ++i)
+        __asm__ volatile("isb\n mrs x9, cntvct_el0\n add x9, x9, x9, lsr #2" ::: "x9", "memory");
+}
 static void zva(void)
 {
     for (unsigned i = 0; i < OPS; ++i)
@@ -540,12 +580,13 @@ static void empty(void)
 
 static void primitive(const char *name, void (*fn)(void))
 {
-    uint64_t start = now();
+    struct window w = begin_window();
     fn();
-    double ns = elapsed(start);
+    double ns = finish_window(&w);
     check(ns > 0, name);
     row("primitive", name);
     field("ns_op", ns / OPS);
+    report_window(&w);
     end();
 }
 
@@ -574,7 +615,10 @@ static void primitives(void)
     field("event_signal", event_sig);
     end();
     primitive("loop", empty);
-    if (!timer_sig) primitive("cntvct_el0", counter);
+    if (!timer_sig) {
+        primitive("cntvct_el0", counter);
+        primitive("cntvct_ordered_5_4", ordered_counter);
+    }
     primitive("mach_absolute_time", mach_clock);
     if (!event_sig) primitive("sevl_wfe", event);
     primitive("yield", hint);
