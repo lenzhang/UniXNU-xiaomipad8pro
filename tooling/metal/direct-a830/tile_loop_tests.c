@@ -7,6 +7,7 @@
 #include "grid_partition.h"
 #include "storage_extent.h"
 #include "tile_votes.h"
+#include "tile_remainder.h"
 #include "tile_induction.h"
 #include "air_reads.h"
 #include "air_packed.h"
@@ -624,6 +625,53 @@ check_completion(enum completion_case kind)
    CHECK(tile_operand(out, nir_op_b2i32, 0) == (kind <= REVERSED_TEST ? initial : &done->def));
    CHECK(tile_operand(update, nir_op_ior, 1) == &done->def);
    CHECK(!forward_tile_completion(b.shader));
+   ralloc_free(b.shader);
+}
+
+enum remainder_case { SAME_NEST, OTHER_OP, OTHER_EFFECT, NONUNIFORM_EXIT, OTHER_BACKEDGE };
+
+static nir_def *
+remainder_nest(nir_builder *b, nir_def *seed, nir_def *one, nir_def *two,
+               nir_def *address, enum remainder_case kind)
+{
+   nir_loop *inner = nir_push_loop(b);
+   nir_phi_instr *p = counter(b, inner, seed);
+   nir_break_if(b, nir_uge(b, &p->def, two));
+   nir_def *value = kind == OTHER_OP ? nir_ixor(b, &p->def, one) : nir_iadd(b, &p->def, one);
+   nir_store_shared(b, value, address, .align_mul = 4, .base = kind == OTHER_EFFECT ? 4 : 0);
+   backedge(b, inner, p, kind == OTHER_BACKEDGE ? &p->def : value);
+   nir_pop_loop(b, inner);
+   return &p->def;
+}
+
+static void
+check_remainder(enum remainder_case kind)
+{
+   nir_builder b = fixture();
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *zero = nir_imm_int(&b, 0), *one = nir_imm_int(&b, 1), *two = nir_imm_int(&b, 2);
+   nir_def *address = nir_imm_int(&b, 7680);
+   nir_def *dst = nir_ishl_imm(&b, lane, 2);
+   nir_def *initial = nir_ine(&b, lane, zero);
+   nir_loop *outer = nir_push_loop(&b);
+   nir_phi_instr *active = counter(&b, outer, initial);
+   nir_store_shared(&b, zero, address, .align_mul = 4, .access = ACCESS_ATOMIC);
+   barrier(&b, nir_var_mem_shared);
+   nir_shared_atomic(&b, 32, address, nir_b2i32(&b, &active->def), .atomic_op = nir_atomic_op_ior);
+   barrier(&b, nir_var_mem_shared);
+   nir_def *vote = nir_load_shared(&b, 1, 32, address, .align_mul = 4, .access = ACCESS_ATOMIC);
+   barrier(&b, nir_var_mem_shared);
+   nir_break_if(&b, nir_ieq(&b, kind == NONUNIFORM_EXIT ? lane : vote, zero));
+   nir_def *v = remainder_nest(&b, zero, one, two, dst, SAME_NEST);
+   backedge(&b, outer, active, nir_ult(&b, v, two));
+   nir_pop_loop(&b, outer);
+   nir_def *final = remainder_nest(&b, one, one, two, dst, kind);
+   nir_store_shared(&b, final, dst, .align_mul = 4);
+   nir_validate_shader(b.shader, "before remainder");
+   CHECK(roll_tile_remainder(b.shader) == (kind == SAME_NEST));
+   nir_validate_shader(b.shader, "after remainder");
+   CHECK(count_ops(&b, nir_intrinsic_store_shared) == (kind == SAME_NEST ? 3 : 4));
+   CHECK(!roll_tile_remainder(b.shader));
    ralloc_free(b.shader);
 }
 
@@ -1638,6 +1686,8 @@ int main(void)
    glsl_type_singleton_init_or_ref();
    check_lane_limit();
    check_offset_select();
+   for (enum remainder_case kind = SAME_NEST; kind <= OTHER_BACKEDGE; ++kind)
+      check_remainder(kind);
    for (unsigned fault = 0; fault <= 9; ++fault)
       check_output_merge(fault);
    for (enum root_case kind = STATIC_ROOT; kind <= EXCESS_WORD; ++kind)
