@@ -1343,6 +1343,29 @@ check_global(unsigned delta, bool ordered)
 }
 
 static void
+check_saturation(bool saturated, uint32_t bits)
+{
+   nir_builder b = fixture();
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *v = saturated ? nir_fsat(&b, x) : x;
+   nir_def *cond = nir_ieq_imm(&b, v, bits);
+   nir_if *branch = nir_push_if(&b, cond);
+   nir_def *read = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), x, .align_mul = 4,
+                                 .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   nir_store_global_offset(&b, read, nir_u2u64(&b, x), x, .align_mul = 4);
+   nir_pop_if(&b, branch);
+   bool match = saturated && bits == 0x7f800000;
+   CHECK(nir_shader_alu_pass(b.shader, fold_saturated_inf, nir_metadata_control_flow, NULL) == match);
+   if (match)
+      CHECK(nir_src_is_const(branch->condition) && !nir_src_as_bool(branch->condition));
+   share_air_arithmetic(b.shader);
+   CHECK(nir_def_block(read) == nir_if_first_then_block(branch));
+   CHECK(nir_intrinsic_access(nir_def_as_intrinsic(read)) == (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
+   nir_validate_shader(b.shader, "saturated infinity");
+   ralloc_free(b.shader);
+}
+
+static void
 check_narrow(unsigned high, unsigned width, unsigned shift)
 {
    nir_builder b = fixture();
@@ -2074,6 +2097,9 @@ int main(void)
          check_span(w, UINT32_MAX - k, false, false);
       }
    }
+   check_saturation(true, 0x7f800000);
+   check_saturation(true, 0x3f800000);
+   check_saturation(false, 0x7f800000);
    for (enum copy_case k = COPY_RECT; k <= COPY_BASE; ++k)
       check_copy(k);
    for (unsigned i = 0; i <= 16; ++i) {

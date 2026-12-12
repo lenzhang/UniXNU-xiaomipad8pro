@@ -306,3 +306,48 @@ fold_branch_word_zero(nir_builder *b, nir_intrinsic_instr *load, void *unused)
    nir_src_rewrite(&load->src[1], zero);
    return true;
 }
+
+/* AIR may retain the infinity arm of a power function after saturation.
+ * Even with Inf/NaN preservation, fsat cannot return the +Inf bit pattern.
+ * Keep the checks for zero, one and all unsaturated operands. */
+static bool
+fold_saturated_inf(nir_builder *b, nir_alu_instr *alu, void *unused)
+{
+   nir_def *v = &alu->def;
+   if (alu->op != nir_op_ieq || v->num_components != 1 ||
+       !tile_operand(tile_operand(v, nir_op_ieq, 0), nir_op_fsat, 0) ||
+       !air_literal(tile_operand(v, nir_op_ieq, 1), 0x7f800000))
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def_replace(v, nir_imm_false(b));
+   return true;
+}
+
+/* Share common arithmetic and constant driver parameters across the
+ * resulting branches. GCM uses CAN_REORDER for global value numbering.
+ * A reorderable storage read may still need its enclosing byte guard,
+ * so pin those operations for the duration of this pass. */
+static void
+share_air_arithmetic(nir_shader *nir)
+{
+   struct util_dynarray pinned;
+   util_dynarray_init(&pinned, NULL);
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(i, block) {
+         if (i->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(i);
+         if (intr->intrinsic == nir_intrinsic_load_ubo &&
+             nir_src_is_const(intr->src[0]) && nir_src_is_const(intr->src[1]))
+            continue;
+         if (nir_intrinsic_has_access(intr) && nir_intrinsic_can_reorder(intr)) {
+            util_dynarray_append(&pinned, intr);
+            nir_intrinsic_set_access(intr, nir_intrinsic_access(intr) | ACCESS_VOLATILE);
+         }
+      }
+   }
+   nir_opt_gcm(nir, true, false);
+   util_dynarray_foreach(&pinned, nir_intrinsic_instr *, intr)
+      nir_intrinsic_set_access(*intr, nir_intrinsic_access(*intr) & ~ACCESS_VOLATILE);
+   util_dynarray_fini(&pinned);
+}
