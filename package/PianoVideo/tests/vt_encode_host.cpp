@@ -423,6 +423,8 @@ struct NativeScript {
   enc::Geometry preparedGeometry;
   bool wideHevc = false, wideAvc = false;   // piano_video_native_wide_hevc / _avc: a size past 1920x1080 is admitted
   unsigned outputCount = 0;
+  const hevcfixture::Fixture *probeSets = nullptr;
+  Bytes *repeatRaw = nullptr;
   bool paused = false;
   struct Submission { uint64_t timestamp; bool forceKeyFrame; };
   std::deque<Submission> inputs;
@@ -471,8 +473,8 @@ Bytes hevcAccessUnit(bool first)
   const bool fullRange = iris.preparedSettings.fullRange;
   const hevcfixture::Fixture *narrow = iris.preparedGeometry.width == 1280 ? (fullRange ? &hevcHdFullRange : &hevcHd)
                                                                           : (fullRange ? &hevcFullRange : &hevcMain);
-  const auto &fixture = iris.outputMain10 ? main10 : iris.preparedGeometry.width == 3840 ? (fullRange ? uhdFullRange : uhd)
-                                                                                      : *narrow;
+  const auto &fixture = iris.probeSets ? *iris.probeSets : iris.outputMain10 ? main10 :
+    iris.preparedGeometry.width == 3840 ? (fullRange ? uhdFullRange : uhd) : *narrow;
   Bytes output;
   const auto append = [&](const Bytes &nal) {
     output.insert(output.end(), {0, 0, 1});
@@ -564,8 +566,12 @@ int piano_video_native_encoder_submit(uint32_t sid,const uint8_t *raw,uint32_t s
   std::lock_guard guard(iris.lock);
   iris.check(sid);
   assert(!sourceLocked && !iris.paused && timestamp && size == iris.preparedGeometry.rawBytes);
-  if (paddedSource) {
+  if (iris.repeatRaw && !iris.repeatRaw->empty()) {
+    // Identical probe surface. Compare every byte to the independently checked first conversion.
+    assert(iris.repeatRaw->size() == size && !memcmp(raw, iris.repeatRaw->data(), size));
+  } else if (paddedSource) {
     paddedSource->checkRaw(raw, iris.preparedGeometry, iris.preparedSettings.fullRange);
+    if (iris.repeatRaw) iris.repeatRaw->assign(raw, raw + size);
   } else if (sourceFormat == enc::kBgra || sourceFormat == enc::k420f) {
     const uint8_t bgraY[2][2] = {{63,173},{32,235}};
     const uint8_t fullY[] = {16,235}, bgraUV[] = {128,128}, fullUV[] = {16,240};
@@ -2126,7 +2132,7 @@ void concurrentDecodeAndEncode()
 // Put the first eight unacknowledged records at indices 12..19. A ninth request
 // must wait without borrowing its source. Receiving the guest ACK, not FBD,
 // releases the record. Run the real staging and wire paths for all sixty frames.
-void probePressure()
+void probePressure(bool concurrent)
 {
   iris.args = HevcEnabled;
   iris.wideHevc = iris.wideAvc = true;
@@ -2137,19 +2143,36 @@ void probePressure()
     for (auto [width, height] : {std::pair{3840u, 2160u}, std::pair{1920u, 1080u}})
       for (auto format : {enc::kBgra, enc::k420v, enc::k420f}) {
         uint32_t decoder = 0;
-        if (hevc) {
+        if (concurrent) {
           assert(!piano_video_native_open(&decoder));
           assert(iris.slots.lease[iris.slots.find(decoder)].start(decoder));
         }
         const auto input = EncoderSurfaceFixture::probe(width, height, format);
         paddedSource = &input;
+        Bytes reference;
+        iris.repeatRaw = &reference;
+        const hevcfixture::Vui vui{.fullRange = format == enc::k420f, .describe = true, .color = 0x010101};
+        const hevcfixture::Fixture sets(8, false, width, height, width == 1920 ? 120 : 150, 0, 0, &vui);
+        if (hevc) iris.probeSets = &sets;
         KernelSurface kernel;
         kernel.publish(SurfaceID, input, PoolOffset);
         Harness h;
         h.create(hevc, nullptr, width, height);
-        assert(!h.send(setValue(h, "Quality", [](Plist &p) { return p.real(doubleBits(0.75)); })));
-        h.expect(cc("eset"), 0);
+        const auto set = [&](const char *key, auto value) {
+          assert(!h.send(setValue(h, key, value)));
+          h.expect(cc("eset"), 0);
+        };
+        set("RealTime", [](Plist &p) { return p.boolean(true); });
+        set("ProfileLevel", [&](Plist &p) { return p.string(hevc ? "HEVC_Main_AutoLevel" : "H264_High_AutoLevel"); });
+        set("AllowFrameReordering", [](Plist &p) { return p.boolean(false); });
+        set("AverageBitRate", [&](Plist &p) { return p.integer(width * height * 30 / 8 * 3 / 5); });
+        set("ExpectedFrameRate", [](Plist &p) { return p.integer(30); });
+        set("MaxKeyFrameInterval", [](Plist &p) { return p.integer(60); });
+        for (auto key : {"ColorPrimaries", "TransferFunction", "YCbCrMatrix"})
+          set(key, [](Plist &p) { return p.string("ITU_R_709_2"); });
+        set("Quality", [](Plist &p) { return p.real(doubleBits(0.75)); });
         h.control(cc("epfr"), 0);
+        assert(iris.preparedSettings.rc == enc::RcCq && iris.preparedSettings.quality == 75);
         const unsigned staged = iris.copySubmits;
         const auto pixel = [](unsigned i) { return Uuid{2, uint8_t(i)}; };
         const auto send = [&](unsigned i) {
@@ -2176,7 +2199,7 @@ void probePressure()
           send(i);
           const unsigned polls = iris.polls;
           for (unsigned wait = 0; iris.polls < polls + 2 && wait < 1000; ++wait) IOSleep(1);
-          assert(iris.polls >= polls + 2 && iris.copySubmits == staged + i);
+          assert(iris.polls >= polls + 2 && iris.copySubmits == staged + i && kernel.mappings() == i);
           h.empty();
           assert(!h.ack(id));
           h.expect(cc("efrm"), 0);
@@ -2192,14 +2215,16 @@ void probePressure()
         assert(iris.copySubmits == staged + 60 && kernel.mappings() == 60 && !kernel.refusals);
         kernel.withdraw();
         assert(kernel.released);
+        iris.probeSets = nullptr;
+        iris.repeatRaw = nullptr;
         paddedSource = nullptr;
-        if (hevc) assert(iris.slots.live() == 1 && !piano_video_native_close(decoder));
+        if (concurrent) assert(iris.slots.live() == 1 && !piano_video_native_close(decoder));
       }
   testClockMs = 0;
   foreign = false;
   iris.wideHevc = iris.wideAvc = false;
   iris.slots.limit = 1;
-  puts("VT encoder pressure PASS: 12 x 60 packed sources, eight outstanding, delayed ACK at 20..59");
+  printf("VT encoder pressure PASS: 12 x 60 packed sources, delayed ACK at 20..59, decoder slot %s\n", concurrent ? "held" : "idle");
 }
 
 void abortAndQuarantine()
@@ -2739,7 +2764,8 @@ int main(int argc, char **argv)
   const auto silicon = borrowedSourceInput(true, false), compat = borrowedSourceInput(true, true);
   assert(silicon == compat && !compatMiss);
   siliconMissSourceInput();   // before abortAndQuarantine, which leaves the model's Iris slot poisoned
-  probePressure();
+  probePressure(false);
+  probePressure(true);
   assert(gVt.encoderDirect == iris.directSubmits && gVt.encoderStaged == iris.copySubmits);
   abortAndQuarantine();
   assert(unlocks == locks && releases + stranded == leases && !sourceLocked);
