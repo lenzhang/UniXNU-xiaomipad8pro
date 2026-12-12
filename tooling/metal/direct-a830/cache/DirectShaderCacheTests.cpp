@@ -95,6 +95,7 @@ Shader make_shader(uint32_t seed, size_t bytes)
     meta.bindings = 0x40000081u; // the sparse fixture: slots 0, 7 and 30
     meta.writes = 0x81;
     meta.isam_bindings = 1u << 30;
+    meta.isam_prefix_words[30] = 255;
     meta.storage_dwords = 124;
     meta.root_dwords = 160;
     meta.constlen = 12 + seed;
@@ -143,6 +144,7 @@ Shader make_shader(uint32_t seed, size_t bytes)
 bool same_meta(const piano_direct_shader& a, const piano_direct_shader& b)
 {
     return a.partition_axis == b.partition_axis && a.unused_bindings == b.unused_bindings &&
+           !std::memcmp(a.isam_prefix_words, b.isam_prefix_words, sizeof(a.isam_prefix_words)) &&
            !std::memcmp(&a.intervals, &b.intervals, sizeof(a.intervals)) &&
            a.binary_bytes == b.binary_bytes && a.instruction_units == b.instruction_units &&
            a.instruction_cache_units == b.instruction_cache_units &&
@@ -792,6 +794,8 @@ void test_forged_entries(const std::filesystem::path& root)
     const std::pair<const char*, void (*)(FileHeader&)> damages[] = {
         {"old interval layout", [](FileHeader& h) { h.format_version = 3; }},
         {"pre-guard interval semantics", [](FileHeader& h) { h.format_version = 4; }},
+        {"pre-vector prefix", [](FileHeader& h) { h.format_version = 6; }},
+        {"vector prefix on streaming binding", [](FileHeader& h) { h.isam_prefix_words[0] = 2; }},
         {"previous native lowering", [](FileHeader& h) { h.format_version = 5; }},
         {"interval count", [](FileHeader& h) { h.term_count = 255; }},
         {"interval root", [](FileHeader& h) { h.roots[0] = 254; }},

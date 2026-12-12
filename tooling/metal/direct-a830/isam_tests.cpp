@@ -237,6 +237,11 @@ void check_pm4(const piano_direct_shader& shader)
         REQUIRE(table[i] == turnip);
     }
     REQUIRE(table[2] == tex::TextureDescriptor{});
+    for (unsigned n : {2u, 3u, 4u, 255u}) {
+        REQUIRE(!isam_range({heap, n * 4 - 1}, n));
+        REQUIRE(!isam_range({heap + 2, n * 4}, n));
+        REQUIRE(isam_range({heap + 4, n * 4}, n));
+    }
     REQUIRE(!isam_range({heap, 3}) && isam_range({heap, 4}));
     REQUIRE(isam_range({heap, uint64_t(tex::max_typed_buffer_elements) * 2}));
     REQUIRE(!isam_range({heap, UINT64_C(1) << 30}));

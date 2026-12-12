@@ -94,7 +94,7 @@ struct RootTable {
 };
 ArgumentTable pack_arguments(const Dispatch& dispatch);
 ArgumentTable pack_storage_arguments(const Dispatch& dispatch);
-bool isam_range(GpuRange range);
+bool isam_range(GpuRange range, unsigned prefix_words = 0);
 IboTable pack_ibo_table(const Dispatch& dispatch);
 RootTable pack_roots(const Dispatch& dispatch);
 std::vector<uint32_t> build_preamble();

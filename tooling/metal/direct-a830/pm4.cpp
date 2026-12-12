@@ -242,7 +242,7 @@ bool valid_layout(const Dispatch& d)
 
     for (unsigned i = 0; i < d.arguments.size(); ++i) {
         const auto range = d.arguments[i];
-        if ((v.isam_bindings & (1u << i)) && !isam_range(range))
+        if ((v.isam_bindings & (1u << i)) && !isam_range(range, v.isam_prefix_words[i]))
             return false;
         if ((v.bindings & (1u << i)) &&
             (range.bytes > UINT32_MAX ||
@@ -340,11 +340,11 @@ ArgumentTable pack_storage_arguments(const Dispatch& d)
     return table;
 }
 
-bool isam_range(GpuRange range)
+bool isam_range(GpuRange range, unsigned prefix_words)
 {
     // Scalar ISAM clamps failed reads to the first word. Shorter Metal
     // views still dispatch through the checked streaming fallback.
-    return range.bytes >= sizeof(uint32_t) &&
+    return range.bytes >= sizeof(uint32_t) && range.bytes / sizeof(uint32_t) >= prefix_words &&
            range.bytes <= isam_element_bytes * tex::max_typed_buffer_elements &&
            range.contains(range.address, range.bytes, 4);
 }
@@ -357,7 +357,7 @@ IboTable pack_ibo_table(const Dispatch& d)
         if (!(d.shader.isam_bindings & (1u << i)))
             continue;
         const auto range = d.arguments[i];
-        if (!isam_range(range))
+        if (!isam_range(range, d.shader.isam_prefix_words[i]))
             throw std::invalid_argument("buffer range is outside the Gen8 ISAM descriptor limits");
         table[slot++] = tex::pack_typed_buffer(
             {.format = tex::Format::r16_uint, .element_count = uint32_t(range.bytes / isam_element_bytes)},
