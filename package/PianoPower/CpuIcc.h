@@ -68,6 +68,14 @@ struct Resource {
   uint32_t addr = 0, unit = 0;
   uint16_t width = 0;
   uint8_t vcd = 0;
+
+  // This client's Y before shared voter composition. A withdrawn client
+  // contributes zero even if another client keeps the resource alive.
+  uint32_t peakField(uint32_t peak) const
+  {
+    if (!peak) return 0;
+    return busWidth ? Sm8750BcmPeakField(peak, width, busWidth, unit) : 1u;
+  }
 };
 
 struct Path {
@@ -105,7 +113,7 @@ struct Path {
     for (unsigned i = 0; i < out.count; ++i) {
       const Resource &bcm = resources[i];
       const bool commit = i + 1 == out.count || bcm.vcd != resources[i + 1].vcd;
-      const uint32_t field = bcm.busWidth ? Sm8750BcmPeakField(peak, bcm.width, bcm.busWidth, bcm.unit) : 1u;
+      const uint32_t field = bcm.peakField(peak);
       out.cmd[i] = {bcm.addr, Sm8750BcmCommand(commit, 1, 0, field)};
       if (!bcm.busWidth) maskVotes |= 1u << i;
       if (commit) out.wait_mask |= 1u << i;

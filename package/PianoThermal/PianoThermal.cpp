@@ -967,6 +967,9 @@ int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   const auto bus = cpuBus::status();
   at = catf(buf, size, at, " | cpu_bcm=%u ready=%u want_kBps=%u applied_kBps=%u changes=%u failures=%u park_failures=%u error=%d",
             unsigned(cpuIccEnabled()), bus.ready, bus.requestedKBps, bus.appliedKBps, bus.changes, bus.failures, bus.parkFailures, bus.error);
+  if (bus.ready)
+    at = catf(buf, size, at, " mc0_width_unit_y=%u/%u/%u sh0_width_unit_y=%u/%u/%u",
+              bus.mc0.width, bus.mc0.unit, bus.mc0.peak, bus.sh0.width, bus.sh0.unit, bus.sh0.peak);
   at = catf(buf, size, at, " | cool_recovery=%u junction_trip_dC=%d", __atomic_load_n(&gCoolRecovery, __ATOMIC_RELAXED),
             __atomic_load_n(&gJunctionTripDeci, __ATOMIC_RELAXED));
   if (gThermalLogLock) {

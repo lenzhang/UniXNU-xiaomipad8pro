@@ -11,7 +11,7 @@ static void put(uint8_t *at, uint32_t value, unsigned bytes)
         at[i] = uint8_t(value >> (8 * i));
 }
 
-static std::unique_ptr<Sm8750CmdDb> fixture(uint32_t unit)
+static std::unique_ptr<Sm8750CmdDb> fixture(uint32_t unit, uint16_t sh0Width = 16)
 {
     constexpr const char *names[] = {"SH1", "SH0", "MC0", "ACV"};
     constexpr unsigned vcd[] = {3, 3, 0, 0};
@@ -31,7 +31,7 @@ static std::unique_ptr<Sm8750CmdDb> fixture(uint32_t unit)
         put(entry + 22, 8 * i, 2);
         auto *aux = p + Sm8750CmdDbDataOffset + count * 24 + 8 * i;
         put(aux, unit, 4);
-        put(aux + 4, 16, 2);
+        put(aux + 4, i == 1 ? sh0Width : 16, 2);
         put(aux + 6, vcd[i], 1);
     }
     return db;
@@ -74,6 +74,27 @@ static void testCpuPath()
     std::puts("PASS: SM8750 CPU ICC path peak OPPs, VCD order, demand and decay");
 }
 
+static void testPeakFields()
+{
+    // SM8750 K90 aux example from test_sm8750_rpmh.c. Check CPU peak-only
+    // X/Y encoding with both x4 scalings, not a fixed aggregate rate.
+    auto db = fixture(4800000, 64);
+    cpuicc::Path path;
+    assert(path.discover(*db) == 0);
+    uint32_t mask = 0;
+    const auto vote = path.request(cpuicc::kPeakKBps[2], mask);
+    assert(vote.cmd[0].data == Sm8750BcmCommand(0, 1, 0, 15872));
+    assert(vote.cmd[3].data == Sm8750BcmCommand(1, 1, 0, 15872));
+    for (const auto &r : path.resources) {
+        assert(!r.peakField(0));
+        assert(r.peakField(10944000) == (r.busWidth ? 9120u : 1u));
+        assert(r.peakField(18597656) == (r.busWidth ? 15498u : 1u));
+        assert(r.peakField(19046400) == (r.busWidth ? 15872u : 1u));
+        assert(r.peakField(UINT32_MAX) == (r.busWidth ? 16383u : 1u));
+    }
+    std::puts("PASS: CPU peak and withdrawal fields with SM8750 command DB scaling");
+}
+
 static void testVoteAllowed()
 {
     // all hard inputs OK: a thermal step is not an input, so the vote is allowed
@@ -104,5 +125,6 @@ static void testVoteAllowed()
 int main()
 {
     testCpuPath();
+    testPeakFields();
     testVoteAllowed();
 }

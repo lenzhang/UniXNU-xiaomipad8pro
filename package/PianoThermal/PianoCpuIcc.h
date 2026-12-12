@@ -7,6 +7,9 @@ namespace pianothermal::cpuBus {
 struct Status {
   uint32_t ready, requestedKBps, appliedKBps, changes, failures, parkFailures;
   int32_t error;
+  struct Bcm {
+    uint32_t width, unit, peak;
+  } mc0{}, sh0{};
 };
 
 void start();

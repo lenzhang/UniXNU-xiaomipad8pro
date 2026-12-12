@@ -169,13 +169,23 @@ void resume()
 
 Status status()
 {
-  return {__atomic_load_n(&gStatus.ready, __ATOMIC_ACQUIRE),
-          __atomic_load_n(&gStatus.requestedKBps, __ATOMIC_RELAXED),
-          __atomic_load_n(&gStatus.appliedKBps, __ATOMIC_RELAXED),
-          __atomic_load_n(&gStatus.changes, __ATOMIC_RELAXED),
-          __atomic_load_n(&gStatus.failures, __ATOMIC_RELAXED),
-          __atomic_load_n(&gStatus.parkFailures, __ATOMIC_RELAXED),
-          __atomic_load_n(&gStatus.error, __ATOMIC_RELAXED)};
+  Status result{__atomic_load_n(&gStatus.ready, __ATOMIC_ACQUIRE),
+                __atomic_load_n(&gStatus.requestedKBps, __ATOMIC_RELAXED),
+                __atomic_load_n(&gStatus.appliedKBps, __ATOMIC_RELAXED),
+                __atomic_load_n(&gStatus.changes, __ATOMIC_RELAXED),
+                __atomic_load_n(&gStatus.failures, __ATOMIC_RELAXED),
+                __atomic_load_n(&gStatus.parkFailures, __ATOMIC_RELAXED),
+                __atomic_load_n(&gStatus.error, __ATOMIC_RELAXED)};
+  // The ready publication above acquires the immutable, VCD-sorted path.
+  // Use the same applied tier for both fields, including on a failed SET.
+  if (result.ready) {
+    for (const auto &resource : gPath.resources) {
+      if (!resource.busWidth) continue;
+      auto &bcm = resource.busWidth == 4 ? result.mc0 : result.sh0;
+      bcm = {resource.width, resource.unit, resource.peakField(result.appliedKBps)};
+    }
+  }
+  return result;
 }
 
 }  // namespace pianothermal::cpuBus
