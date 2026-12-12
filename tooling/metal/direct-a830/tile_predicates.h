@@ -214,3 +214,22 @@ bound_active_tiles(nir_builder *b, struct util_dynarray *bounds)
       }
    }
 }
+
+/* A divergent split that has completed both sides reconstructs
+ * its input mask. This can expose an outer completion recurrence. */
+static bool
+rejoin_tile_mask(nir_builder *b, nir_alu_instr *alu, void *unused)
+{
+   if (alu->op != nir_op_ior || alu->def.bit_size != 1 || alu->def.num_components != 1)
+      return false;
+   nir_def *a = tile_operand(&alu->def, nir_op_ior, 0);
+   nir_def *c = tile_operand(&alu->def, nir_op_ior, 1);
+   nir_def *mask = tile_operand(a, nir_op_iand, 0);
+   nir_def *yes = tile_operand(a, nir_op_iand, 1);
+   nir_def *no = tile_operand(c, nir_op_iand, 1);
+   if (!mask || tile_operand(c, nir_op_iand, 0) != mask || !yes || !no ||
+       (tile_operand(yes, nir_op_inot, 0) != no && tile_operand(no, nir_op_inot, 0) != yes))
+      return false;
+   nir_def_replace(&alu->def, mask);
+   return true;
+}

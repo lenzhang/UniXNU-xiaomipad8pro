@@ -498,6 +498,86 @@ check_induction(bool counted, uint64_t start, uint64_t limit, bool inverted, boo
    ralloc_free(b.shader);
 }
 
+static void
+vote_exit(nir_builder *b, nir_def *zero, nir_def *address, nir_def *live)
+{
+   nir_store_shared(b, zero, address, .align_mul = 4, .access = ACCESS_ATOMIC);
+   barrier(b, nir_var_mem_shared);
+   nir_shared_atomic(b, 32, address, nir_b2i32(b, live), .atomic_op = nir_atomic_op_ior);
+   barrier(b, nir_var_mem_shared);
+   nir_def *result = nir_load_shared(b, 1, 32, address, .align_mul = 4, .access = ACCESS_ATOMIC);
+   barrier(b, nir_var_mem_shared);
+   nir_break_if(b, nir_ieq(b, result, zero));
+}
+
+enum trip_case { SHORT_TRIP, WIDE_TRIP, EMPTY_POSSIBLE, ZERO_LIMIT, LIMIT_WRAP, BAD_TRUNCATION,
+                 NONZERO_START, SKIP_STEP, UNGUARDED_STEP, ENTRY_READ, LATCH_READ, HEADER_READ,
+                 EXTRA_BREAK };
+
+static void
+check_trips(enum trip_case kind)
+{
+   nir_builder b = fixture();
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *init = nir_ult_imm(&b, x, 32);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *start = kind == NONZERO_START ? nir_imm_int(&b, 1) : zero;
+   nir_def *addr = nir_imm_int(&b, 8192);
+   nir_loop *parent = nir_push_loop(&b);
+   nir_phi_instr *outer = counter(&b, parent, init);
+   vote_exit(&b, zero, addr, &outer->def);
+   if (kind == ENTRY_READ)
+      nir_load_shared(&b, 1, 32, addr, .align_mul = 4);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *live = counter(&b, loop, kind == EMPTY_POSSIBLE ? init : &outer->def);
+   nir_phi_instr *i = counter(&b, loop, start);
+   if (kind == HEADER_READ)
+      nir_load_shared(&b, 1, 32, addr, .align_mul = 4);
+   vote_exit(&b, zero, addr, &live->def);
+   if (kind == EXTRA_BREAK)
+      nir_break_if(&b, init);
+   barrier(&b, nir_var_mem_shared);
+   nir_if *branch = nir_push_if(&b, &live->def);
+   if (kind == LATCH_READ)
+      nir_load_shared(&b, 1, 32, addr, .align_mul = 4);
+   nir_pop_if(&b, branch);
+   nir_def *add = nir_iadd_imm(&b, &i->def, kind == SKIP_STEP ? 2 : 1);
+   nir_def *next = kind == WIDE_TRIP ? add :
+                   nir_iand_imm(&b, add, kind == BAD_TRUNCATION ? 0xfffd : 0xffff);
+   uint32_t limit = kind == ZERO_LIMIT ? 0 : kind == LIMIT_WRAP ? 65536 : 5;
+   nir_def *step = nir_iand(&b, &live->def, nir_ine_imm(&b, next, limit));
+   nir_def *update = kind == WIDE_TRIP ? nir_iadd(&b, &i->def, nir_b2i32(&b, &live->def)) :
+                     kind == UNGUARDED_STEP ? next : nir_bcsel(&b, &live->def, next, &i->def);
+   backedge(&b, loop, i, update);
+   backedge(&b, loop, live, step);
+   nir_pop_loop(&b, loop);
+   backedge(&b, parent, outer, nir_imm_false(&b));
+   nir_pop_loop(&b, parent);
+   bool expect = kind <= WIDE_TRIP;
+   CHECK(count_tile_votes(b.shader) == expect);
+   CHECK(count_ops(&b, nir_intrinsic_shared_atomic) == 2 - expect);
+   CHECK(count_ops(&b, nir_intrinsic_barrier) == 7 - 2 * expect);
+   CHECK(count_ops(&b, nir_intrinsic_store_shared) == 2);
+   CHECK(!count_tile_votes(b.shader));
+   ralloc_free(b.shader);
+}
+
+static void
+check_rejoin(bool inverse, bool same)
+{
+   nir_builder b = fixture();
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *live = nir_ult_imm(&b, x, 32);
+   nir_def *cond = nir_ine_imm(&b, x, 0);
+   nir_def *a = nir_iand(&b, live, cond);
+   nir_def *c = nir_iand(&b, same ? live : cond, inverse ? nir_inot(&b, cond) : cond);
+   nir_def *use = nir_b2i32(&b, nir_ior(&b, a, c));
+   CHECK(nir_shader_alu_pass(b.shader, rejoin_tile_mask, nir_metadata_control_flow, NULL)
+         == (inverse && same));
+   CHECK((tile_operand(use, nir_op_b2i32, 0) == live) == (inverse && same));
+   ralloc_free(b.shader);
+}
+
 enum completion_case { PARTITION, REVERSED_TEST, WRONG_EXIT, EARLY_EXIT, LOST_LANES,
                        WRONG_INITIAL, WRONG_REDUCTION, LITERAL_ZERO, LITERAL_ONE };
 
@@ -1262,6 +1342,11 @@ int main(void)
       check_induction(k, 0, limit + 1, false, false);
       check_induction(k, 0, 16, true, false);
    }
+   for (enum trip_case kind = SHORT_TRIP; kind <= EXTRA_BREAK; ++kind)
+      check_trips(kind);
+   check_rejoin(true, true);
+   check_rejoin(false, true);
+   check_rejoin(true, false);
    for (enum completion_case kind = PARTITION; kind <= LITERAL_ONE; ++kind)
       check_completion(kind);
    for (enum empty_case kind = EMPTY_MASK; kind <= LATE_EXIT; ++kind)
