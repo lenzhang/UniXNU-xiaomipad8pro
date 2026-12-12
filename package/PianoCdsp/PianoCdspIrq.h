@@ -11,6 +11,23 @@ constexpr uint32_t kPolledBell = 1u << 6; // PianoAdsp's timeout drain found a C
 constexpr uint32_t kPoll = 1u << 7;
 constexpr uint32_t kWatchdog = 1u << 8;
 
+// The edge owner reads both switches before arming, independent of kext start order.
+constexpr bool requested(bool cdspIrq, bool fastrpc, bool fastrpcIrq = true)
+{
+    return cdspIrq && (!fastrpc || fastrpcIrq);
+}
+
+struct GlinkWakes {
+    uint64_t irq, recovered;
+
+    void record(uint32_t bits, bool received)
+    {
+        if (bits & adspipcc::kEvGlink) __atomic_add_fetch(&irq, 1, __ATOMIC_RELAXED);
+        else if (received && (bits & (kPoll | kPolledBell)))
+            __atomic_add_fetch(&recovered, 1, __ATOMIC_RELAXED);
+    }
+};
+
 constexpr bool shouldArm(bool edge, bool enabled, bool sharedLineLive, const pianoirq::MissGuard &guard)
 {
     return edge && enabled && sharedLineLive && !guard.dead;

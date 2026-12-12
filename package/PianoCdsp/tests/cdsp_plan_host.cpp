@@ -80,6 +80,11 @@ static void doorbells()
     using namespace cdspirq;
     constexpr uint32_t glink = adspipcc::kEvGlink, smp2p = adspipcc::kEvSmp2p, send = 8;
     auto guard = pianoirq::missGuard(adspipcc::kMissLimit);
+    CHECK(requested(true, true));
+    CHECK(requested(true, true, true));
+    CHECK(!requested(true, true, false)); // piano-fastrpc-irq=0
+    CHECK(requested(true, false, false)); // no FastRPC client
+    CHECK(!requested(false, true, true)); // piano-cdsp-irq=0 wins
     CHECK(!shouldArm(false, true, true, guard));
     CHECK(!shouldArm(true, false, true, guard));  // kill switch
     CHECK(!shouldArm(true, true, false, guard));  // absent owner, refused attach or storm
@@ -375,7 +380,10 @@ static void glink_edge(void)
     unsigned up = 0;
     QcomGlinkClient client = {
         [](void *context, QcomGlinkChannel *, int ready) {*static_cast<unsigned *>(context) = ready;},
-        nullptr,
+        [](void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
+            CHECK_EQ(length, 16);
+            CHECK_EQ(data[0], 1);
+        },
     };
     uint8_t storage[64];
     auto *channel = qcom_glink_channel(&g, names[0], sizeof storage, 1, storage, &client, &up, 1);
@@ -401,6 +409,48 @@ static void glink_edge(void)
     CHECK_EQ(qcom_glink_poll(&g), 1);
     CHECK_EQ(up, 1);
     CHECK_EQ(qcom_glink_send(&g, channel, "rpc", 3), QcomGlinkOk);
+    // Feed one reply through the shared IRQ, lose the next edge, then
+    // repeat with the FastRPC switch off. No local send wakes the receiver.
+    struct Port {
+        uint32_t id = adspipcc::id(6, 0);
+        uint32_t recvId() {return id;}
+        void clear(uint32_t value) {CHECK_EQ(value, id); id = adspipcc::kNone;}
+        bool stray() {CHECK(false); return false;}
+        void wake(uint32_t) {CHECK(false);} // no LPASS or AOP
+    } port;
+    static uint32_t pending;
+    adspipcc::Core core{};
+    adspipcc::setLive(core, true);
+    cdspirq::GlinkWakes wakes{};
+    auto guard = pianoirq::missGuard(adspipcc::kMissLimit);
+    for (unsigned round = 0; round < 3; ++round) {
+        const bool armed = cdspirq::shouldArm(true, cdspirq::requested(true, true, round != 2),
+                                             adspipcc::lineLive(core), guard);
+        if (armed) core.cdsp.set([](uint32_t bits, bool irq) {pending |= irq ? bits : cdspirq::kPolledBell;});
+        else core.cdsp.set(nullptr);
+        pending = 0;
+        uint8_t reply[32] = {QCOM_GLINK_TX_DATA, 0, uint8_t(remoteId), uint8_t(remoteId >> 8), 1, 0, 0, 0, 16};
+        reply[16] = 1;
+        push(reply, sizeof reply);
+        if (!round) adspipcc::service(port, core);
+        CHECK_EQ(pending, round ? 0 : adspipcc::kEvGlink);
+        const uint32_t bits = cdspirq::events(pending, true, armed, !pending);
+        CHECK_EQ(bits, !round ? adspipcc::kEvGlink : round == 1 ? cdspirq::kPoll | cdspirq::kWatchdog : cdspirq::kPoll);
+        const int received = qcom_glink_poll(&g);
+        CHECK_EQ(received, 1);
+        CHECK_EQ(g.rx_data, round + 1);
+        wakes.record(bits, received > 0);
+        CHECK_EQ(wakes.irq, 1);
+        CHECK_EQ(wakes.recovered, round);
+    }
+    wakes.record(cdspirq::kWatchdog | cdspirq::kPoll, false);
+    wakes.record(adspipcc::kEvSmp2p, true);
+    CHECK_EQ(wakes.irq, 1);
+    CHECK_EQ(wakes.recovered, 2);
+    wakes.record(cdspirq::kPolledBell, true);
+    wakes.record(cdspirq::kPoll | adspipcc::kEvGlink, true);
+    CHECK_EQ(wakes.irq, 2);
+    CHECK_EQ(wakes.recovered, 3);
     const uint32_t closeAt = *tx.head;
     CHECK_EQ(qcom_glink_unregister(&g, channel, 1), QcomGlinkOk);
     CHECK_EQ(txf[closeAt], QCOM_GLINK_CLOSE);

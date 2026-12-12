@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The CDSP edge's GLINK, offered to a client kext (the NPU lane's S3: PianoFastrpc opens the FastRPC channel
-// fastrpcglink-apps-dsp on it). PianoCdsp owns the QcomGlink instance and its SMEM FIFOs and polls it from its DSP
+// fastrpcglink-apps-dsp on it). PianoCdsp owns the QcomGlink instance and its SMEM FIFOs and services it on its DSP
 // thread; every call below may be made from any kernel thread, and every client callback runs on that DSP thread.
 // The DSP's restart tears the edge down: state(0) is delivered at the stop, the channels are gone, and a client
 // that wants the channel again opens it once piano_cdsp_glink_up() reads 1 after the next bring-up.
@@ -25,12 +25,20 @@ int piano_cdsp_glink_open(const char *name, uint32_t intent_size, uint32_t inten
                           const PianoCdspGlinkClient *client, void *context);
 
 /* Sends one complete message on the channel. Bounded wait: the DSP thread drains the queue, a send the DSP cannot
- * take yet (no receive intent, no FIFO room) is retried on its polls. 0 sent; -1 not sent within 2 s; -2 the DSP
+ * take yet (no receive intent, no FIFO room) is retried on RX or watchdog wakes. 0 sent; -1 not sent within 2 s; -2 the DSP
  * is down or the channel is not open. */
 int piano_cdsp_glink_send(const char *name, const void *data, uint32_t length);
 
 /* 1 while the DSP session and the GLINK edge are up (the bring-up's gUp, not a per-channel fact). */
 int piano_cdsp_glink_up(void);
+
+/* Cumulative CDSP GLINK service batches. Count actual IPCC GLINK wakes and
+ * polls that recovered RX work separately. Neither is a per-message count. */
+typedef struct {
+    uint64_t irq_wakes, poll_fallbacks;
+    uint32_t requested, armed;
+} PianoCdspGlinkStats;
+void piano_cdsp_glink_stats(PianoCdspGlinkStats *out);
 
 /* From a client thread, queues CLOSE and waits until local callbacks are
  * detached. A stalled FIFO can delay local detach by up to two seconds. */

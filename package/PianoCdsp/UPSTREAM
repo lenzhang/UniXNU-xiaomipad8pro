@@ -6,3 +6,10 @@ See package/PianoPower/UPSTREAM for the UniXNU-sheng provenance of those helpers
 linux-sm8750-piano at 51d2821 (piano-v1.6.4) supplies hardware and protocol
 facts from the SM8750 device tree, qcom_q6v5_pas, qcom_q6v5 and the
 mailbox definitions. The Linux reference supplies data only.
+
+IPCC cross-check at linux-sm8750-piano 51d28211803b (hardware facts only).
+arch/arm64/boot/dts/qcom/sm8750.dtsi and include/dt-bindings/mailbox/qcom-ipcc.h
+identify mailbox 0x406000, level-high SPI 229 and CDSP client 6, signal 0
+for GLINK and 2 for SMP2P. drivers/mailbox/qcom-ipcc.c confirms offsets
+0x0c (send), 0x10 (receive), 0x14/0x18 (enable/disable) and 0x1c (clear).
+PianoPower/AdspIpcc.h owns the shared drain. No Linux implementation used.

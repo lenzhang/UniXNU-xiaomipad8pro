@@ -171,6 +171,7 @@ bool gPollEdge;
 bool gIrqArmed;
 pianoirq::MissGuard gIrqMiss = pianoirq::missGuard(adspipcc::kMissLimit);
 uint64_t gIrqWatchdogs, gPollWakes;
+cdspirq::GlinkWakes gGlinkWakes;
 uint32_t gIrqMisses;
 
 void wake(uint32_t bits) {
@@ -728,7 +729,7 @@ bool serviceSmp2p() {
 
 // ---- the client bridge (PianoCdspGlink.h, the NPU lane's S3): a client kext's channel on this edge ----
 // Requests queue under gBridgeLock and are drained by the DSP thread in serviceGlink (QcomGlink has one owner);
-// a send that the DSP cannot take yet is retried on its polls until the slot's deadline, then reported as -1.
+// a send that the DSP cannot take yet is retried on RX or watchdog wakes until the slot's deadline, then reported as -1.
 constexpr unsigned kBridgeSlots = 8, kBridgeSendMs = 2000;
 struct BridgeSlot {
     uint32_t cmd;             // 0 open, 1 send, 2 close
@@ -745,6 +746,21 @@ struct BridgeSlot {
 };
 BridgeSlot gBridge[kBridgeSlots];
 IOLock *gBridgeLock;
+unsigned gSlotWaiters;
+
+// Caller and DSP worker hold gBridgeLock across every slot transition. The
+// send buffer belongs to the caller until it removes its slot under that lock.
+void bridgeComplete(BridgeSlot &slot, int status) {
+    slot.status = status;
+    slot.done = 1;
+    IOLockWakeup(gBridgeLock, &slot.done, true);
+}
+
+void bridgeRelease(BridgeSlot &slot) {
+    slot.used = 0;
+    if (gSlotWaiters) IOLockWakeup(gBridgeLock, gBridge, false);
+}
+
 struct Bridge {PianoCdspGlinkClient client; void *context;};
 Bridge *gBridgeByIndex[QCOM_GLINK_MAX_CHANNELS];  // live bridges, by QcomGlink channel index (freed at close/stop)
 
@@ -788,12 +804,14 @@ void bridgeDrain() {
                                                       &gBridgeClient, b, 1);
             if (ch) {
                 gBridgeByIndex[ch - gGlink.channel] = b;
+                // OPEN was queued after this pass's GLINK poll. Flush it on the next turn.
+                __atomic_fetch_or(&gPending, kEvSend, __ATOMIC_RELEASE);
                 if (ch->ack_due) say("GLINK: %s adopted a pending OPEN (remote %#x, local %#x)", s.name, ch->rcid, ch->lcid);
             } else {
                 IOFreeType(b, Bridge);
             }
         }
-        s.used = 0;
+        bridgeRelease(s);
     }
     for (auto &s : gBridge) {
         if (!s.used || s.done) continue;
@@ -807,15 +825,13 @@ void bridgeDrain() {
                 Bridge *&bridge = gBridgeByIndex[ch - gGlink.channel];
                 if (bridge) {IOFreeType(bridge, Bridge); bridge = nullptr;}
             }
-            s.status = 0;
-            s.done = 1;
+            bridgeComplete(s, 0);
             continue;
         }
         // A send stays queued until both an intent and FIFO room are available.
         const int rc = ch ? qcom_glink_send(&gGlink, ch, s.data, s.length) : QcomGlinkNotOpen;
         if (rc == QcomGlinkAgain && mach_absolute_time() < s.deadline) continue;
-        s.done = 1;
-        s.status = rc == QcomGlinkOk ? 0u : rc == QcomGlinkAgain ? -1u : -2u;
+        bridgeComplete(s, rc == QcomGlinkOk ? 0 : rc == QcomGlinkAgain ? -1 : -2);
     }
     IOLockUnlock(gBridgeLock);
 }
@@ -832,10 +848,9 @@ void bridgeTeardown() {
     for (unsigned i = 0; i < kBridgeSlots; ++i)
         if (gBridge[i].used && !gBridge[i].done) {
             if (gBridge[i].cmd != 0) {
-                gBridge[i].done = 1;
-                gBridge[i].status = gBridge[i].cmd == 1 ? -2u : 0u;
+                bridgeComplete(gBridge[i], gBridge[i].cmd == 1 ? -2 : 0);
             } else {
-                gBridge[i].used = 0;
+                bridgeRelease(gBridge[i]);
             }
         }
     IOLockUnlock(gBridgeLock);
@@ -871,6 +886,7 @@ void service(uint32_t bits) {
     if (!(bits & (cdspirq::kPoll | cdspirq::kPolledBell | kEvSmp2p | kEvGlink | kEvSend))) return;
     const bool smp2p = serviceSmp2p();
     const bool glink = !(gSmp2pEvents & kFatal) && serviceGlink();
+    if (gGlinkStarted) gGlinkWakes.record(bits, glink && !gGlink.broken);
     if (!__atomic_load_n(&gIrqArmed, __ATOMIC_ACQUIRE)) return;
     // The handler can race the watchdog while it is reading the edge.
     const bool irq = (bits | __atomic_load_n(&gPending, __ATOMIC_ACQUIRE)) & cdspirq::kDoorbells;
@@ -1203,6 +1219,10 @@ extern "C" void piano_cdsp_start(void) {
     PE_parse_boot_argn("piano-cdsp-map", &gKnobs.map, sizeof gKnobs.map);
     PE_parse_boot_argn("piano-cdsp-load-first", &gKnobs.loadFirst, sizeof gKnobs.loadFirst);
     PE_parse_boot_argn("piano-cdsp-irq", &gKnobs.irq, sizeof gKnobs.irq);
+    uint32_t fastrpc = 0, fastrpcIrq = 1;
+    PE_parse_boot_argn("piano-fastrpc", &fastrpc, sizeof fastrpc);
+    PE_parse_boot_argn("piano-fastrpc-irq", &fastrpcIrq, sizeof fastrpcIrq);
+    gKnobs.irq = cdspirq::requested(gKnobs.irq, fastrpc == 1, fastrpcIrq);
     PE_parse_boot_argn(PIANO_RPMH_IRQ_ONLY_ARG, &gRpmhIrqOnly, sizeof gRpmhIrqOnly);
     Sm8750RpmhSetIrqOnly(gRpmhIrqOnly);  // same board-wide setting, including when the GPU is inactive
     if (gKnobs.delay > 600) gKnobs.delay = 600;
@@ -1280,15 +1300,19 @@ int piano_cdsp_glink_send(const char *name, const void *data, uint32_t length) {
     slot->length = length;
     clock_interval_to_deadline(kBridgeSendMs, kMillisecondScale, &slot->deadline);
     wake(kEvSend);
-    while (!slot->done && mach_absolute_time() < slot->deadline && piano_cdsp_glink_up()) {
-        IOLockUnlock(gBridgeLock);
-        IOSleep(5);
-        IOLockLock(gBridgeLock);
-    }
+    while (!slot->done && piano_cdsp_glink_up() && mach_absolute_time() < slot->deadline)
+        IOLockSleepDeadline(gBridgeLock, &slot->done, slot->deadline, THREAD_UNINT);
     const int status = slot->done ? (int32_t)slot->status : piano_cdsp_glink_up() ? -1 : -2;
-    slot->used = 0;
+    bridgeRelease(*slot);
     IOLockUnlock(gBridgeLock);
     return status;
+}
+
+void piano_cdsp_glink_stats(PianoCdspGlinkStats *out) {
+    out->irq_wakes = __atomic_load_n(&gGlinkWakes.irq, __ATOMIC_RELAXED);
+    out->poll_fallbacks = __atomic_load_n(&gGlinkWakes.recovered, __ATOMIC_RELAXED);
+    out->requested = gKnobs.irq;
+    out->armed = __atomic_load_n(&gIrqArmed, __ATOMIC_ACQUIRE);
 }
 
 int piano_cdsp_glink_up(void) {
@@ -1308,18 +1332,15 @@ int piano_cdsp_glink_close(const char *name) {
         if (!registered) {IOLockUnlock(gBridgeLock); return 0;}
         slot = bridgeSlot(2, name);
         if (slot) break;
-        IOLockUnlock(gBridgeLock);
-        IOSleep(5);
-        IOLockLock(gBridgeLock);
+        ++gSlotWaiters;
+        IOLockSleep(gBridgeLock, gBridge, THREAD_UNINT);
+        --gSlotWaiters;
     }
     clock_interval_to_deadline(kBridgeSendMs, kMillisecondScale, &slot->deadline);
     wake(kEvSend);
-    while (!slot->done) {
-        IOLockUnlock(gBridgeLock);
-        IOSleep(5);
-        IOLockLock(gBridgeLock);
-    }
-    slot->used = 0;
+    // The worker forces local detach at the deadline, or on teardown.
+    while (!slot->done) IOLockSleep(gBridgeLock, &slot->done, THREAD_UNINT);
+    bridgeRelease(*slot);
     IOLockUnlock(gBridgeLock);
     return 0;
 }
