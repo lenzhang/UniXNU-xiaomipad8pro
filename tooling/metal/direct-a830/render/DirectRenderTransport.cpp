@@ -309,7 +309,8 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
         throw std::invalid_argument("render commands belong to a different engine");
     auto& io = *memory->transport;
     uint64_t fence = 0;
-    for (auto& chunk : commands->chunks) {
+    for (size_t index = 0; index < commands->chunks.size(); ++index) {
+        const auto& chunk = commands->chunks[index];
         auto wire = chunk.wire;
         const bool manifest = wire.manifest_flags != 0;
         if (manifest) {
@@ -321,7 +322,6 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
             std::memset(chunk.overflow->cpu, 0, tiler::vsc_overflow_bytes);
         flush_imports(chunk, false);
         __asm__ volatile("dmb oshst" ::: "memory");
-        pending = commands;
         NativeAdrenoAbiSubmitReply result{};
         IOReturn status;
         try {
@@ -331,10 +331,14 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
                                     io.request(NativeAdrenoMethodSubmit, wire.base, result);
                 if (status != kIOReturnBusy)
                     break;
+                result = {};
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             } while (std::chrono::steady_clock::now() < deadline);
-            if (status == kIOReturnBusy)
-                pending.reset();
+            // A non-busy error or short reply may still follow an accepted submit.
+            if (status != kIOReturnBusy) {
+                pending = commands;
+                pending_chunk = index;
+            }
             check(status, "PianoA830 render Submit");
             if (!result.fence || result.fence > UINT32_MAX)
                 throw std::runtime_error("PianoA830 returned an invalid render fence");
@@ -342,15 +346,17 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
             check(io.send(NativeAdrenoMethodWaitFence, NativeAdrenoAbiWaitFence{fence, wait_ns}),
                   "PianoA830 render WaitFence");
         } catch (...) {
+            // A throwing transport may have already written a reply.
+            if (!pending && result.fence) {
+                pending = commands;
+                pending_chunk = index;
+            }
             lost = bool(pending);
             if (lost)
                 memory->transport->abandon();
             throw;
         }
-        __asm__ volatile("dmb osh" ::: "memory");
-        flush_imports(chunk, true);
-        pending.reset();
-        pending_fence = 0;
+        retire_pending();
         if (chunk.overflow) {
             std::array<uint32_t, 2> overflow;
             std::memcpy(overflow.data(), chunk.overflow->cpu, sizeof(overflow));
@@ -359,6 +365,15 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
         }
     }
     return fence;
+}
+
+void Device::retire_pending()
+{
+    __asm__ volatile("dmb osh" ::: "memory");
+    flush_imports(pending->chunks[pending_chunk], true);
+    pending.reset();
+    pending_chunk = 0;
+    pending_fence = 0;
 }
 
 uint64_t Device::surface_generation(const Allocation& allocation)
@@ -381,8 +396,7 @@ Device::~Device()
         if (pending_fence &&
             memory->transport->send(NativeAdrenoMethodWaitFence,
                                     NativeAdrenoAbiWaitFence{pending_fence, wait_ns}) == kIOReturnSuccess) {
-            for (const auto& chunk : pending->chunks)
-                flush_imports(chunk, true);
+            retire_pending();
             return;
         }
     } catch (...) {

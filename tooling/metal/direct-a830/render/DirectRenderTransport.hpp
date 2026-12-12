@@ -80,12 +80,14 @@ struct Device {
                                          bool linear_image = false);
     uint32_t manifest_capacity() const;
     uint64_t execute(const std::shared_ptr<Commands>& commands);
+    void retire_pending();
     uint64_t surface_generation(const Allocation& allocation);
 
     std::shared_ptr<Memory> memory;
     std::mutex presentation_order;
     std::mutex queue;
     std::shared_ptr<Commands> pending;
+    size_t pending_chunk = 0;
     uint64_t pending_fence = 0;
     uint64_t sequence = 0;
     bool lost = false;
