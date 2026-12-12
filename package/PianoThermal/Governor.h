@@ -298,6 +298,28 @@ class PerfMaxLease {
   }
 };
 
+// Independent experiments during a guarded maximum lease. Keep the same
+// skin, battery, junction and bus policy regardless of the load decision.
+struct PerfMaxOptions {
+  static constexpr unsigned kLightBase = 1, kFastCheck = 2;
+  unsigned bits = 0;
+
+  // Half a CPU across the six base cores also catches a migrating worker.
+  // Between load samples retain the prior decision. A missing load window
+  // is not evidence that the cluster is idle.
+  bool pin(unsigned domain, bool lease, bool loadTick, int32_t busiest, unsigned total, bool previous) const
+  {
+    if (!lease || domain || !(bits & kLightBase)) return lease;
+    if (!loadTick) return previous;
+    return busiest < 0 || busiest >= 500 || total >= 500;
+  }
+
+  uint32_t checkMs(bool lease, uint32_t ordinaryMs) const
+  {
+    return lease && (bits & kFastCheck) && ordinaryMs > 250 ? 250 : ordinaryMs;
+  }
+};
+
 inline bool validHispeedMhz(int value, uint32_t minKhz, uint32_t maxKhz)
 {
   return value == 0 || (value >= int(minKhz / 1000) && value <= int(maxKhz / 1000));

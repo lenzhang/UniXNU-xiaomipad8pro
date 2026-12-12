@@ -675,7 +675,8 @@ void registerAndroidCpu()
 uint32_t gPerf, gPerfTickMs = kPerfTickDefaultMs;
 uint32_t gHispeedMhz[kDomains];
 PerfMaxLease gPerfMax;
-struct sysctl_oid gPerfMaxOid, gHispeedOid[kDomains];
+uint32_t gPerfMaxOptions;
+struct sysctl_oid gPerfMaxOid, gPerfMaxOptionsOid, gHispeedOid[kDomains];
 volatile uint32_t gProfileNow;   // PianoPolicy's profile mode as last taken (machdep.piano_cpufreq_state profile=)
 struct PerfDomain {
   uint32_t count;
@@ -833,7 +834,7 @@ int sysctlPerfInt(struct sysctl_oid *oid, void *, int which, struct sysctl_req *
   uint32_t *slot = which == 1 ? &gPerfTickMs : which == 2 ? &gFullopp : which == 3 ? &gWalt : which == 4 ? &gSweepMhz[0]
                  : which == 5 ? &gSweepMhz[1] : which == 6 ? &gMeasures : which == 7 ? &gLaunchClamp : which == 8 ? &gAcFloorMhz
                  : which == 9 ? &gLpmCapMhz : which == 10 ? &gBatteryStrictPct : which == 11 ? &gAcHoldPct
-                 : which == 12 ? &gAcDropPct : &gPerf;
+                 : which == 12 ? &gAcDropPct : which == 13 ? &gPerfMaxOptions : &gPerf;
   int value = int(__atomic_load_n(slot, __ATOMIC_ACQUIRE));
   const int status = sysctl_handle_int(oid, &value, 0, req);
   if (status || !req->newptr) return status;
@@ -845,6 +846,7 @@ int sysctlPerfInt(struct sysctl_oid *oid, void *, int which, struct sysctl_req *
                  : which == 9 ? (value != 0 && (value < 1017 || value > 4320))
                  : which == 10 ? (value < 0 || value > 100)
                  : which == 11 || which == 12 ? (value < 0 || value > 101)
+                 : which == 13 ? value < 0
                  : (value < 0 || value > 2);
   if (bad) return EINVAL;
   if (which == 6) {   // a request, not a value: the thread measures at its next poll and counts gMeasures
@@ -853,6 +855,7 @@ int sysctlPerfInt(struct sysctl_oid *oid, void *, int which, struct sysctl_req *
     return 0;
   }
   __atomic_store_n(slot, uint32_t(value), __ATOMIC_RELEASE);
+  if (which == 13 && gKick) gKick();
   return 0;
 }
 
@@ -965,6 +968,7 @@ int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     if (gTransitionLine[0]) at = catf(buf, size, at, " | %s", gTransitionLine);
     IOLockUnlock(gThermalLogLock);
   }
+  at = catf(buf, size, at, " | perf_max_options=%u", __atomic_load_n(&gPerfMaxOptions, __ATOMIC_ACQUIRE));
   catf(buf, size, at, " | perf_max=%u", unsigned(gPerfMax.active(now / 1000000ull)));
   const int status = SYSCTL_OUT(req, buf, strlen(buf) + 1);
   IOFreeData(buf, size);
@@ -989,6 +993,8 @@ void fill(struct sysctl_oid &oid, const char *name, unsigned kind, int (*handler
 void registerPerf()
 {
   constexpr unsigned rw = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+  fill(gPerfMaxOptionsOid, "piano_cpufreq_perf_max_options", rw, sysctlPerfInt, 13, "I",
+       "During PerfMax only: bit 0 adaptive base cluster below half a CPU, bit 1 shorten firmware check interval to 250 ms; default 0");
   fill(gPerfMaxOid, "piano_cpufreq_perf_max", rw, sysctlPerfMax, 0, "I",
        "Guarded CPU ceiling requests: 0 adaptive; 1 active for 1800 s; 2+ lease seconds, capped at 1800; reads active 0/1; root writes");
   for (unsigned d = 0; d < kDomains; ++d)
@@ -1416,6 +1422,12 @@ class PianoThermal : public IOService {
   bool domainOk_[kDomains] = {};
   int boot_[kDomains] = {-1, -1};
   unsigned set_[kDomains] = {};          // the level last set (or observed), for accounting
+  PerfMaxOptions maxOptions_;
+  bool baseLight_ = false;
+  uint32_t fwCheckMs() const
+  {
+    return maxOptions_.checkMs(cpuPolicy_.perfMax, pianodark::cpuFwCheckMs(gArgs.fwCheckMs, cpuDark()));
+  }
   ScmiReadback readback_[kDomains];      // the accepted request, independent of the sampled clock
   uint64_t residencyNs_[kDomains][scmi::kMaxLevels] = {};
   uint64_t busySum_[kDomains] = {}, busyTicks_[kDomains] = {};
@@ -2714,6 +2726,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   gPerfMax.updateGuard(settable, critical, batteryGuard_.level() == perf::BatteryHeat::critical,
                        config.thermal[0], config.thermal[1]);
   config.perfMax = gPerfMax.active(nowMs);
+  maxOptions_.bits = __atomic_load_n(&gPerfMaxOptions, __ATOMIC_ACQUIRE);
 }
 
 [[clang::noinline]] PianoThermal::CpuRequest PianoThermal::cpuPlanDomain(unsigned d, const CpuDomainPolicy &config,
@@ -2775,12 +2788,13 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     cpuConfigureDomain(d, config);
   // the WALT-like demand (Perf.h WaltCore): each core's window work at the level it ran at, its history kept in every perf mode so
   // switching it on starts from a fresh history; used for the decision only with machdep.piano_cpufreq_walt
-  uint32_t demand = 0;
+  uint32_t demand = 0, totalBusy = 0;
   if (perfMode && loadTick && maxCoreBusy >= 0 && g.mode() == CpuMode::govern) {
     const uint32_t khzNow = g.khz(set_[d]);
     const bool clusterIdle = maxCoreBusy == 0;
     for (unsigned i = 0; i < gCpuCount; ++i) {
       if (gCpus[i].domain != d || gCpus[i].busy < 0) continue;
+      totalBusy += uint32_t(gCpus[i].busy);
       const uint32_t v = gCpus[i].walt.push(perf::workKhz(uint32_t(gCpus[i].busy), khzNow), clusterIdle);
       if (v > demand) demand = v;
     }
@@ -2788,10 +2802,14 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   }
   if (adaptiveGovernor() && loadTick && maxCoreBusy < 0) g.resetLoadHistory();
   const uint64_t window = adaptiveGovernor() && perfMode ? inputs.loadWindowNs : 0;
-  const unsigned target = !perfMax && loadTick && maxCoreBusy >= 0 && g.mode() == CpuMode::govern
+  // Only relax the forced target. The ordinary down hold and all boost floors
+  // apply under light load. A burst restores the ceiling on its first busy sample.
+  const bool pin = perfMode ? maxOptions_.pin(d, perfMax, loadTick, maxCoreBusy, totalBusy, !baseLight_) : perfMax;
+  if (!d) baseLight_ = perfMax && !pin;
+  const unsigned target = !pin && loadTick && maxCoreBusy >= 0 && g.mode() == CpuMode::govern
                   ? g.tick({uint32_t(maxCoreBusy), power, inputs.walt ? demand : 0u,
                             window, uint64_t(gArgs.perfDownMs) * 1000000ull})
-                  : g.enforce(power, perfMax);
+                  : g.enforce(power, pin);
   const unsigned ceiling = g.ceiling(power);
   gPd[d].ceilKhz = g.khz(ceiling);
   gPd[d].perfKhz = g.perfKhz();
@@ -3029,7 +3047,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
 {
   Governor &g = governor_[d];
   if (!domainOk_[d] || g.mode() < CpuMode::fixed ||
-      (now >= fwAtNs_[d] && now - fwAtNs_[d] < uint64_t(pianodark::cpuFwCheckMs(gArgs.fwCheckMs, cpuDark())) * 1000000ull))
+      (now >= fwAtNs_[d] && now - fwAtNs_[d] < uint64_t(fwCheckMs()) * 1000000ull))
     return false;
   fwAtNs_[d] = now;
   int idx = -1;
@@ -3328,12 +3346,12 @@ void PianoThermal::cpuPerfReport()
   if (darkLeaving) gDarkIdle.leaveDone();
   gDarkIdle.did("%s: external-power floors %s (cpu6-7 %u / cpu0-5 %u MHz when in force), tick %u ms, fw check %u ms",
                 darkLeaving ? "lit" : "dark", darkLeaving ? "back" : "released", floorP, gArgs.acFloor0, curTickMs(),
-                pianodark::cpuFwCheckMs(gArgs.fwCheckMs, cpuDark()));
+                fwCheckMs());
   gDarkIdle.value(curTickMs());
   static uint32_t darkLines;
   if (++darkLines <= 8 || darkLines % 100 == 0)
     note("[%us] cpufreq: piano-dark-idle %s: floors %s, tick %u ms (lit %u), fw check %u ms", upS(), darkLeaving ? "lit" : "dark",
-         darkLeaving ? "back" : "released", curTickMs(), litTick, pianodark::cpuFwCheckMs(gArgs.fwCheckMs, cpuDark()));
+         darkLeaving ? "back" : "released", curTickMs(), litTick, fwCheckMs());
 }
 
 [[clang::noinline]] void PianoThermal::measureSweep()

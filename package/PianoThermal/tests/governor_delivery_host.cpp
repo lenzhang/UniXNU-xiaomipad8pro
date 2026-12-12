@@ -280,6 +280,63 @@ static void testBus()
   CHECK(!unresolved && demand.update(130, unresolved, false, -1, 0, false, true) == 0);
 }
 
+[[gnu::noinline]] static void testMaxOptions()
+{
+  constexpr auto power = PowerSource::external;
+  constexpr uint64_t ms = 1000000ull;
+  const auto dark = pianodark::cpuFwCheckMs(1000, true);
+  CHECK(dark == 10000);
+  for (unsigned bits : {0u, 1u, 2u, 3u, 7u}) {
+    PerfMaxOptions options{bits};
+    CHECK(options.checkMs(false, dark) == dark);
+    CHECK(options.checkMs(true, dark) == ((bits & 2) ? 250u : dark));
+    CHECK(options.checkMs(true, 100) == 100);
+    CHECK(!options.pin(0, false, true, 1000, 6000, true));
+    CHECK(!options.pin(1, false, false, -1, 0, true));
+    CHECK(options.pin(1, true, true, 0, 0, false));
+    CHECK(options.pin(0, true, true, -1, 0, false));
+    CHECK(options.pin(0, true, true, 250, 500, false));
+    CHECK(options.pin(0, true, true, 500, 500, false));
+    CHECK(options.pin(0, true, true, 250, 499, true) == !(bits & 1));
+    CHECK(options.pin(0, true, false, -1, 0, false) == !(bits & 1));
+    CHECK(options.pin(0, true, false, -1, 0, true));
+
+    static Governor g;
+    g.init(CpuMode::govern, {}, kOpp[0], 16, 14, 15);
+    g.setRuntimeCaps(false, 0, kOpp[0][15], true);
+    auto step = [&](unsigned busy, unsigned total) {
+      return options.pin(0, true, true, int(busy), total, true)
+          ? g.enforce(power, true) : g.tick({busy, power, 0, 5 * ms, 100 * ms});
+    };
+    for (unsigned i = 0; i < 19; ++i) {
+      CHECK(step(0, 0) == 15);
+      CHECK(g.enforce(power, options.pin(0, true, false, -1, 0, !(bits & 1))) == 15);
+    }
+    CHECK(step(0, 0) == ((bits & 1) ? 0u : 15u));
+    CHECK(step(250, 750) == 15);
+    g.clampPerfKhz(kOpp[0][10]);
+    CHECK(step(1000, 6000) == 10);
+    g.setBoostFloor(kOpp[0][12]);
+    CHECK(step(0, 0) == 10);
+    CHECK(g.thermal({true, 0, 0, true}, 200));
+    CHECK(step(1000, 6000) == 0);
+  }
+
+  // A stale under-read can be retried after two settled checks. No
+  // further SET spam when the firmware persistently enforces a lower level.
+  PerfMaxOptions fast{PerfMaxOptions::kFastCheck};
+  const uint64_t period = fast.checkMs(true, dark) * ms;
+  ScmiReadback sample;
+  sample.accepted(15, 0);
+  CHECK(!sample.shouldReassert(9, 15, period, true));
+  CHECK(sample.shouldReassert(9, 15, 2 * period, true));
+  sample.accepted(15, 2 * period);
+  for (unsigned i = 3; i <= 40; ++i) CHECK(!sample.shouldReassert(9, 15, i * period, true));
+  CHECK(!sample.shouldReassert(15, 15, 41 * period, true));
+  CHECK(!sample.shouldReassert(9, 15, 42 * period, true));
+  CHECK(!sample.shouldReassert(9, 14, 43 * period, true));
+}
+
 [[gnu::noinline]] static void testReadback()
 {
   constexpr auto power = PowerSource::external;
@@ -342,6 +399,7 @@ int main()
   testSkinAndBattery(0);
   testSkinAndBattery(1);
   testBus();
+  testMaxOptions();
   testReadback();
   std::printf("governor_delivery_host: %u of %u checks passed\n", checks - failures, checks);
   return failures ? 1 : 0;
