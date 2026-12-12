@@ -406,11 +406,90 @@ kernel void votes(device uint2 *out [[buffer(0)]],
     std::cout << "Vote reference on " << device.name.UTF8String << ", SIMD width "
               << state.threadExecutionWidth << '\n';
 }
+
+// Compare the shared exchange recurrence and the ballot identities with
+// an independent host count. Give adjacent SIMD groups different masks.
+void count_reference(id<MTLDevice> device)
+{
+    NSString* source = [NSString stringWithUTF8String:R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+kernel void counts(device uint4 *out [[buffer(0)]], device const uint *masks [[buffer(1)]],
+                   uint x [[thread_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]],
+                   uint lane [[thread_index_in_simdgroup]], uint wave [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup uint values[64];
+    uint bit = (masks[group * 2 + wave] >> lane) & 1u;
+    uint mask = simd_or(bit << lane);
+    uint prefix = bit, total = bit, subtotal = 0;
+    for (uint k = 1; k <= 16; k *= 2) {
+        values[x] = prefix;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane >= k)
+            prefix += values[x - k];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint k = 1; k <= 16; k *= 2) {
+        values[x] = total;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k == 16)
+            subtotal = total;
+        total += values[(x ^ k) & ~(k - 1u)];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint i = 2 * (group * 64 + x);
+    out[i] = uint4(prefix, subtotal, total, bit);
+    out[i + 1] = uint4(popcount(mask & (~0u >> (31 - lane))),
+                       popcount(mask & (65535u << (lane & 16u))), popcount(mask), bit);
+}
+)MSL"];
+    NSError* error = nil;
+    auto library = [device newLibraryWithSource:source options:nil error:&error];
+    if (!library)
+        throw std::runtime_error(error.localizedDescription.UTF8String);
+    auto state = pipeline(device, library, @"counts");
+    require(state.threadExecutionWidth == 32, "Count reference needs 32-lane Metal SIMD groups");
+    std::array<uint32_t, 2048> masks{0, ~0u, 0x55555555, 0xaaaaaaaa};
+    uint32_t seed = 17;
+    for (unsigned i = 4; i < masks.size(); i += 2) {
+        masks[i] = i < 68 ? 1u << ((i - 4) / 2) : (seed = 1664525u * seed + 1013904223u);
+        masks[i + 1] = ~masks[i];
+    }
+    constexpr auto shared = MTLResourceStorageModeShared;
+    auto input = [device newBufferWithBytes:masks.data() length:sizeof(masks) options:shared];
+    auto output = [device newBufferWithLength:masks.size() * 32 * 8 * sizeof(uint32_t) options:shared];
+    auto queue = [device newCommandQueue];
+    auto command = [queue commandBuffer];
+    auto encoder = [command computeCommandEncoder];
+    require(input && output && encoder, "Metal count resources unavailable");
+    std::memset(output.contents, 0xff, output.length);
+    [encoder setComputePipelineState:state];
+    [encoder setBuffer:output offset:0 atIndex:0];
+    [encoder setBuffer:input offset:0 atIndex:1];
+    [encoder dispatchThreadgroups:MTLSizeMake(masks.size() / 2, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    complete(command, encoder);
+    auto result = static_cast<const uint32_t*>(output.contents);
+    for (auto mask : masks) {
+        unsigned prefix = 0;
+        for (unsigned x = 0; x < 32; ++x) {
+            unsigned bit = (mask >> x) & 1u;
+            prefix += bit;
+            unsigned subtotal = std::popcount(uint16_t(mask >> (x < 16 ? 0 : 16)));
+            unsigned total = std::popcount(mask);
+            for (unsigned variant = 0; variant < 2; ++variant) {
+                require(result[0] == prefix && result[1] == subtotal && result[2] == total &&
+                        result[3] == bit, "Metal counts differ from host reduction");
+                result += 4;
+            }
+        }
+    }
+    std::cout << "Count reference on " << device.name.UTF8String << ", " << masks.size() << " masks\n";
+}
 } // namespace
 
 int main(int argc, char** argv)
 {
-    if (argc != 3 && !(argc == 2 && std::string_view(argv[1]) == "votes"))
+    if (argc != 3 && argc != 2)
         return 2;
     @autoreleasepool {
         try {
@@ -418,7 +497,12 @@ int main(int argc, char** argv)
             if (!device)
                 return 77;
             if (argc == 2) {
-                vote_reference(device);
+                if (std::string_view(argv[1]) == "votes")
+                    vote_reference(device);
+                else if (std::string_view(argv[1]) == "counts")
+                    count_reference(device);
+                else
+                    return 2;
                 return 0;
             }
             NSError* error = nil;
