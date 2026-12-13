@@ -180,7 +180,7 @@ DISABLED_OFF = DISABLED.replace('"com.apple.usbctelemetryd" => enabled', '"com.a
 HEALTHY = [
     ["uuid=$(", probe(), 0, 0, None],
     ["hw.activecpu hw.ncpu", "8\n8", 0, 0, None],
-    ["machdep.piano_cpuidle", CPUIDLE.format(level=1) + "\n" + "\n".join(CPU.format(i=i) for i in range(8)), 0, 0, None],
+    ["machdep.piano_cpuidle", CPUIDLE.format(level=0) + "\n" + "\n".join(CPU.format(i=i) for i in range(8)), 0, 0, None],
     ['] rtc: "', RTC, 0, 0, None],
     ["kern.boottime; /bin/date +%s", "{ sec = {ago:3600}, usec = 621429 } Tue Dec  9 06:46:40 2026\n{host_now}", 0, 0, None],
     ["piano-backlight-lit", "display=on\n" + '    | | |   "piano-backlight-lit" = Yes', 0, 0, None],
@@ -298,7 +298,7 @@ class Rig:
 
 BROKEN = [  # (key, the installed systems' broken form): every fix read back in the form it must not return to
     ["hw.activecpu hw.ncpu", "1\n8"],
-    ["machdep.piano_cpuidle", CPUIDLE.format(level=0)],
+    ["machdep.piano_cpuidle", CPUIDLE.format(level=1)],
     ['] rtc: "', RTC_WRONG],
     ["kern.boottime; /bin/date +%s", "{ sec = {ago:60360}, usec = 621429 } Tue Dec  9 06:46:40 2026\n{ago:60330}"],
     ["piano-backlight-lit", "display=off\n" + '    | | |   "piano-backlight-lit" = Yes'],
