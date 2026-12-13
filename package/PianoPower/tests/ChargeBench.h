@@ -150,7 +150,11 @@ struct Bench {
                         link.in.icl_ma >= 0 && link.in.icl_ma <= 500 && bus < 6000;
         CHECK(ok);
         if (!ok) {++barrierFails; if (getenv("FC_DEBUG")) std::printf("  raise %#x=%u icl_set=%u fcc_set=%u in.icl=%d bus=%u hv=%u\n", w.property, w.value, link.st.icl_set, link.st.fcc_set, link.in.icl_ma, bus, link.st.hv);}
-        if (w.property != PIANO_CHG_QC_VOLT) CHECK(contract.valid && contract.mv == 5000);
+        // from a decoded 5 V request, or (2026-12-13, strict_list) from the firmware's list when a PD sink's own request
+        // cannot be decoded: fixed 9 V only
+        if (w.property != PIANO_CHG_QC_VOLT)
+          CHECK((contract.valid && contract.mv == 5000) ||
+                (link.st.hv_list && w.property == PIANO_CHG_PD_FIXED && !contract.valid && contract.pd));
         else CHECK(!contract.valid && !contract.pd && piano_charge_is_qc(ch.type));
         ++raises;
       }

@@ -794,10 +794,23 @@ static void stockTable5v() {
     for (unsigned i = 0; i < 4; ++i) for (unsigned k = 0; k < 3; ++k) x.fw[i][k] = l[i][k];
     x.n = 4; x.fixed9Object = 2; x.fixed9RdoMa = 1600; x.type = PIANO_CHG_T_PPS;
     Bench b(x, o);
-    b.rdo = 0x7301f441u;   // the vendor object: the contract never validates, the bounded 5 V row governs
-    b.ticks(10);
-    CHECK(!b.contract.valid && b.bus == 5000 && !b.raises && b.path() == PIANO_CHG_PATH_PD_5V);
+    b.rdo = 0x7301f441u;   // the vendor object: the 5 V request never validates
+    if (stock) b.refuse.insert(key(PIANO_CHG_PD_FIXED, 9000));   // the row itself: the firmware refuses the list's 9 V request
+    b.ticks(40);
+    // (after the refused request the bench's source answers the vSafe5V withdrawal with a decodable fixed 5 V request)
+    CHECK((stock || !b.contract.valid) && b.bus == 5000 && b.path() == PIANO_CHG_PATH_PD_5V);
     CHECK(b.icl == (stock ? 3000u : 1500u));
+    // 2026-12-13 (the Xiaomi original charger's state after MiPPS, captured): with the stock table the unmapped state asks
+    // for fixed 9 V from the firmware's list (strict_list, the reference's hv_step); without it nothing is asked, as before
+    CHECK(stock ? b.raises >= 1 && b.link.st.hv == PIANO_CHG_HV_BLOCKED : !b.raises);
+    if (stock) {
+      Bench on(x, o);
+      on.rdo = 0x7301f441u;
+      on.ticks(10);
+      // the bench's source answers with its fixed 9 V object (1600 mA requested): decoded, within the PD PPS type's stock row
+      CHECK(on.raises == 1 && on.bus == 9000 && on.path() == PIANO_CHG_PATH_PD_9V && on.icl == 1600 && on.link.st.hv_list);
+      CHECK(on.contract.valid && on.contract.mv == 9000 && !on.barrierFails);
+    }
     if (getenv("FC_DEBUG")) std::printf("  stock-table %d: icl=%u ladder=%u\n", stock, b.icl, b.link.st.ladder);
   }
   // a 5 V / 2 A source: the row takes the PDO's 2000 mA under stock_table (a lower offer stands)
@@ -809,8 +822,9 @@ static void stockTable5v() {
     x.n = 3; x.type = PIANO_CHG_T_PPS;
     Bench b(x, o);
     b.rdo = 0x7301f441u;   // the same unmapped vendor object: the bounded 5 V row governs
-    b.ticks(10);
-    CHECK(!b.contract.valid && b.bus == 5000 && !b.raises && b.path() == PIANO_CHG_PATH_PD_5V);
+    b.refuse.insert(key(PIANO_CHG_PD_FIXED, 9000));   // (the list's 9 V request refused: the row is what is tested here)
+    b.ticks(40);
+    CHECK(!b.contract.valid && b.bus == 5000 && b.path() == PIANO_CHG_PATH_PD_5V);
     CHECK(b.icl == 2000);
     if (getenv("FC_DEBUG")) std::printf("  stock-table 2 A: icl=%u valid=%u\n", b.icl, b.contract.valid);
   }
