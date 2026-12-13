@@ -28,10 +28,15 @@
 //   void note(const char *fmt, ...)                 one "PianoDpu: ..." line
 // Every entry point is called with the caller's lock held (one flip at a time).
 //
-// Safety (any one of them puts the boot framebuffer back and turns flips off for the boot; the caller copies from then on): a latch
-// that does not come within piano-dpu-latch ms, an SMMU fault (FSR) seen at a latch or by the watch, an underrun (TOP INTR 26/28)
-// seen at a latch or by the watch, or a UBWC decode error. The revert points the pipes at the boot framebuffer and waits for that
-// latch. The translation and surfaces stay held until it latches, so the DPU can safely finish fetching through the window.
+// Safety. A memory fault is what it was (any one puts the boot framebuffer back and turns flips off for the boot; the caller copies
+// from then on): an SMMU fault (FSR) seen at a latch or by the watch, a UBWC decode error, a program that does not read back. The
+// revert points the pipes at the boot framebuffer and waits for that latch. The translation and surfaces stay held until it latches,
+// so the DPU can safely finish fetching through the window.
+// A latch that does not come within piano-dpu-latch ms, or an underrun (TOP INTR 26/28) seen at a latch, costs its frame only
+// (Recovery below): the frame is dropped and counted, the one before it stays on the panel, the next flip is served as any other.
+// missStreak of them in a row give flips up for a while (the boot framebuffer back, copies), a clean flip later takes them back, and
+// both are bounded. The old buffer is never released before the new one latched: what a flush that did not latch can still reach
+// stays mapped (Recovery::held) until a latch of those pipes comes.
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
@@ -341,12 +346,49 @@ struct Config {
   // producer-leased direct scanout yields to the shadow path for the life of either DP route.
   bool (*dpHoldsPipe)(unsigned) = nullptr;
   bool (*dpHoldsScanout)() = nullptr;
+  // A frame the hardware did not take (Recovery below; fixed policy, not a boot argument). missStreak drops in a row, the last one
+  // within missWindowMs of the first, give flips up: the boot framebuffer back, copies, until a flip latches again. That flip is
+  // let through rearmMs after the give-up, the delay doubling after each one that drops; rearmTries dropped re-arm flips, or the
+  // (rearms + 1)-th give-up of the boot, end flips for the boot.
+  uint32_t missStreak = 8, missWindowMs = 2000, rearmMs = 1000, rearmTries = 3, rearms = 3;
 };
 
 enum class State : uint8_t { off, ready, failed };
 
+// A latch that did not come costs its frame, not the boot. The policy's state lives here (the counts are Stats'); the Flipper
+// holds the register side.
+struct Recovery {
+  uint32_t streak = 0;         // drops in a row (no clean latch between them)
+  uint64_t streakStartUs = 0;  // the streak's first drop: a drop later than missWindowMs after it starts a new streak
+  uint32_t gaveUp = 0;         // the times this boot gave flips up (cfg.rearms bounds it)
+  uint32_t probes = 0;         // re-arm flips of the current give-up that dropped (cfg.rearmTries bounds them)
+  uint64_t silentSinceUs = 0;  // 0: serving. Else when copies began, or when the last re-arm flip dropped
+  uint32_t held = 0;           // bit per base window: an address a flush that did not latch may still take (kept mapped until a
+                               // latch of the base pipes comes)
+  int cursorHeld = -1;         // a cursor window the same way (-1: none)
+  bool suspended() const { return silentSinceUs != 0; }
+};
+
+// One more drop at now. True when the streak is long enough to give flips up. A limit below 1 counts as 1.
+inline bool trouble(Recovery &r, uint64_t now, uint32_t limit, uint32_t windowMs)
+{
+  if (!r.streak || now - r.streakStartUs > uint64_t(windowMs) * 1000) {
+    r.streak = 0;
+    r.streakStartUs = now;
+  }
+  return ++r.streak >= (limit ? limit : 1u);
+}
+
+// The quiet time before a suspended engine lets a request through again: rearmMs, doubled per re-arm flip that dropped (at most
+// 32 times).
+inline uint64_t rearmWaitUs(uint32_t rearmMs, uint32_t probes)
+{
+  return uint64_t(rearmMs) * 1000 << (probes < 5 ? probes : 5u);
+}
+
 struct Latch {
   bool ok = false;
+  bool readback = false;   // not a missed latch: a programmed word did not read back (the registers' state is not known)
   uint32_t us = 0, irqs = 0, slices = 0, flush = 0;
 };
 
@@ -376,6 +418,9 @@ struct Stats {
   uint64_t cleanSkips = 0, cleanInits = 0, cleanFailures = 0, aliasFailures = 0, cleanCheckUs = 0;
   uint64_t cleanFull = 0, cleanPolicyWrites = 0, cleanUnderruns = 0;
   uint64_t cleanReasons[unsigned(CleanReason::count)] = {};
+  // Per-frame recovery (Recovery): frames dropped for a latch that did not come (cursorDrops of them the cursor's own requests),
+  // frames that latched with an underrun and stayed, the settle attempts that latched and that did not, the give-ups and the re-arms.
+  uint64_t dropped = 0, cursorDrops = 0, underrunFrames = 0, settled = 0, unsettled = 0, gaveUps = 0, rearmed = 0;
 
   void recordCleanShown(CleanEpoch::Action action)
   {
@@ -395,6 +440,19 @@ struct Stats {
          reason(CleanReason::forced), reason(CleanReason::handoff), reason(CleanReason::unknownMode), reason(CleanReason::mode),
          reason(CleanReason::attributes), reason(CleanReason::backing), reason(CleanReason::initialClean));
     line("clean: pixel-us %llu check-us %llu", n(cleanUs), n(cleanCheckUs));
+  }
+
+  // The per-frame recovery counters (Recovery): frames dropped for a latch that did not come, the cursor's own requests among
+  // them; frames that latched with an underrun and stayed; whether the dropped frames' predecessors latched again (settled);
+  // the give-ups and the re-arms.
+  template<class Line>
+  void formatRecovery(Line line, bool suspended, uint32_t probes) const
+  {
+    const auto n = [](uint64_t value) { return static_cast<unsigned long long>(value); };
+    line("recovery: dropped %llu frames (cursor %llu), underrun %llu frames stayed, settled %llu unsettled %llu; gave up %llu, "
+         "re-armed %llu; %s%u",
+         n(dropped), n(cursorDrops), n(underrunFrames), n(settled), n(unsettled), n(gaveUps), n(rearmed),
+         suspended ? "suspended, re-arm tries spent " : "serving, re-arm tries spent ", probes);
   }
 };
 
@@ -480,6 +538,8 @@ class Flipper {
     uint64_t count = 0;
   };
   RouteCount routeRefused[kPianoDpuRouteChecks] = {};
+  Recovery rec;               // a latch that did not come drops its frame (the safety section)
+  uint32_t watchUnderruns = 0;  // the watch's checks in a row that found an underrun
 
   bool quarantined() const { return __atomic_load_n(&presentationQuarantined, __ATOMIC_ACQUIRE); }
   bool needsNativeCopy() const { return __atomic_load_n(&nativeCopyPending, __ATOMIC_ACQUIRE); }
@@ -838,12 +898,14 @@ class Flipper {
       if (l.ok)
         for (unsigned i = 0; i < path.count; ++i)
           hw.wr(kMdp + kPipes[path.pipe[i].pipe].base + kFetchConfig, path.pipe[i].fetchConfig);
+      else l.readback = true;   // latched, and not what was written: the memory safety's, not a dropped frame's
     }
     if (l.ok && (scalerStaged || videoStaged) && !t.scale.scaled() && !t.video.scaled()) {
       for (unsigned side = 0; side < 2; ++side) {
         const auto expected = t.ubwc ? rgbScalerWords(side, inheritedScaler[side], true) : inheritedScaler[side];
         l.ok &= scaler::read(hw, side) == expected;
       }
+      if (!l.ok) l.readback = true;
     }
     if (l.ok) {
       if (scalerStaged && !t.scale.scaled())
@@ -883,13 +945,13 @@ class Flipper {
       cursorStaged = true;
       if (cursor->visible() && !overlay::cursorPipe(hw, cursorShown, *cursor)) {
         if (result) *result = Result::readback;
-        return {};
+        return {.ok = false, .readback = true};
       }
       if (cursorMask == overlay::kCursorStageFlush) overlay::cursorStage(hw, ctl, cursor->visible());
       hw.barrier();
       if (cursor->visible() && !overlay::cursorStageReads(hw, ctl, true)) {
         if (result) *result = Result::readback;
-        return {};
+        return {.ok = false, .readback = true};
       }
     }
     vsyncOn();
@@ -904,6 +966,7 @@ class Flipper {
     if (cursorMask) {
       if (l.ok && !overlay::cursorStageReads(hw, ctl, cursor->visible())) {
         l.ok = false;
+        l.readback = true;
         if (result) *result = Result::readback;
       }
       if (l.ok) {
@@ -912,6 +975,12 @@ class Flipper {
       } else if (result && *result == Result::shown) {
         *result = Result::latch;
       }
+    }
+    if (l.ok) {
+      // This latch took every program written before it: nothing a flush that did not latch could still reach is left in the
+      // registers of the pipes it flushed.
+      if ((flush & path.flushMask) == path.flushMask) rec.held = 0;
+      if (cursorMask & overlay::kCursorFlush) rec.cursorHeld = -1;
     }
     return l;
   }
@@ -1234,6 +1303,9 @@ class Flipper {
     const uint64_t t0 = hw.nowUs();
     r.latchUs = r.workUs = 0;
     if (state != State::ready) return refuse(r, kPianoDpuFlipOff);
+    // A suspended engine (giveUp) serves nothing until its quiet time passed; the request that comes then is the re-arm flip.
+    const bool rearm = rec.suspended();
+    if (rearm && !rearmDue(hw.nowUs())) return refuse(r, kPianoDpuFlipOff);
     const Need need = video ? checkVideo(r, *video) : checkSurface(r, kPianoDpuFlipVersion, ubwc, cfg.ubwcScanout);
     if (need.result != kPianoDpuFlipShown) return refuse(r, need.result);
     const uint64_t end = need.offset + need.bytes;
@@ -1260,8 +1332,13 @@ class Flipper {
     bool mapped = false;
     CleanPages before{};
     if (s < 0) {
-      s = slots.victim();
-      if (s < 0) return refuse(r, kPianoDpuFlipSlots);
+      s = slots.victim(rec.held);   // never a window an unanswered flush can still reach
+      if (s < 0) {
+        // On the panel, waiting, or held by a flush that did not latch: this frame cannot be shown either.
+        if (!rec.held) return refuse(r, kPianoDpuFlipSlots);
+        return refuse(r, troubled("every window is held by flushes that did not latch", "no window for this frame")
+                             ? kPianoDpuFlipSlots : kPianoDpuFlipOff);
+      }
       if (slots.slot[s].key && !evict(unsigned(s))) return refuse(r, kPianoDpuFlipMemory);
       const uint64_t length = hw.surfaceLength(r);
       if (end > length || length > uint64_t(smmu::kSlotPages - smmu::kGuardPages) * 4096)
@@ -1338,9 +1415,17 @@ class Flipper {
     }
     if (s == slots.shown && current.video.scaled() == t.video.scaled() && current.ubwc == t.ubwc &&
         (!(cfg.cleanSkip || cursor || t.ubwc) || sameTarget(current, t))) {
-      if (cursor && !present(nullptr, 0, false, cursor, cursorResult).ok) {
-        revert("a DMA4 cursor update did not latch");
-        return refuse(r, kPianoDpuFlipLatch);
+      Latch c{};
+      if (cursor) c = present(nullptr, 0, false, cursor, cursorResult);
+      if (cursor && !c.ok) {
+        // A word that did not read back leaves the stage unknown: the memory safety's revert. A latch that did not come drops
+        // this cursor update alone (the frame under it is unchanged and stays shown).
+        if (c.readback) {
+          revert("a DMA4 cursor update did not read back");
+          return refuse(r, kPianoDpuFlipLatch);
+        }
+        if (cursor->visible()) rec.cursorHeld = cursor->slot;
+        return refuse(r, dropped("a DMA4 cursor update did not latch", c, false));
       }
       ++st.reshows;
       if (cfg.cleanSkip) st.recordCleanShown(action);
@@ -1350,6 +1435,8 @@ class Flipper {
       r.workUs = uint32_t(hw.nowUs() - t0);
       st.workUs += r.workUs;
       st.copyUs += r.copyUs ? r.copyUs : 39000;
+      if (rearm) rearmed(c);
+      else latchClean();
       if (cfg.cleanSkip) summary(false);
       return r.result;
     }
@@ -1363,8 +1450,16 @@ class Flipper {
     const Latch l = flushTo(t, transitionFlush(t), cursor, cursorResult);
     r.latchUs = l.us;
     if (!l.ok) {
-      revert("a flip did not latch");
-      return refuse(r, kPianoDpuFlipLatch);
+      // Latched and not what was written (the decoder did not confirm off, a word did not read back): the memory safety's.
+      if (l.readback) {
+        revert("the flip's program did not read back");
+        return refuse(r, kPianoDpuFlipLatch);
+      }
+      // The frame is dropped, the one before it stays. This window, and the glyph the flush staged, may still be taken by a frame
+      // start to come: held (never a victim) until a latch of those pipes has passed.
+      rec.held |= 1u << unsigned(s);
+      if (cursor && cursor->visible()) rec.cursorHeld = cursor->slot;
+      return refuse(r, dropped("a flip did not latch", l, true));
     }
     if (video && !videoReadback()) {
       revert("the video program readback differed");
@@ -1381,11 +1476,8 @@ class Flipper {
       revert("a UBWC decode error at a flip");
       return refuse(r, kPianoDpuFlipFault);
     }
-    if (cfg.underrun && u) {
-      hw.note("flip: underrun %08x at a flip", u);
-      revert("an underrun at a flip");
-      return refuse(r, kPianoDpuFlipUnderrun);
-    }
+    const bool underrun = cfg.underrun && u;
+    if (underrun) hw.note("flip: underrun %08x at a flip", u);
     slots.shown = s;
     slots.pending = -1;
     const uint64_t work = p0 - t0;   // map + clean: the CPU's part (the latch is a wait)
@@ -1405,6 +1497,17 @@ class Flipper {
               "interrupts)", (unsigned long long)st.flips, (unsigned long long)r.width, (unsigned long long)r.height,
               (unsigned long long)r.rowBytes, s, t.base, mapped ? " (mapped now)" : "", (unsigned long long)cleanUs, path.ctl,
               path.flushMask, l.us, l.irqs);
+    if (underrun) {
+      // The frame latched and is on the panel; the underrun is this frame's (a line or so fetched late): counted, the frame
+      // stays, the next flip is served as any other. A streak of them gives flips up like a streak of drops (the boot framebuffer
+      // is back then: the frame is refused).
+      ++st.underrunFrames;
+      if (rearm) rearmed(l);   // the flip latched: the engine takes frames again
+      if (troubled("an underrun at a flip", "the frame stays on the panel")) return r.result;
+      return refuse(r, kPianoDpuFlipUnderrun);
+    }
+    if (rearm) rearmed(l);
+    else latchClean();
     summary(false);
     return r.result;
   }
@@ -1418,15 +1521,30 @@ class Flipper {
     if (!yieldCursor && !clearCursor()) return r.result = kPianoDpuFlipIndeterminate;
     if (state != State::ready || (slots.shown < 0 && !scalerStaged && !videoStaged && !yieldCursor)) return r.result;
     const overlay::CursorTarget hidden;
-    const Latch l = flushTo(Target{}, scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0,
-                            yieldCursor ? &hidden : nullptr);
+    const uint32_t mask = scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0;
+    Latch l = flushTo(Target{}, mask, yieldCursor ? &hidden : nullptr);
     r.latchUs = l.us;
-    if (!l.ok) {
-      revert("the flip back to the boot framebuffer did not latch");
-      r.result = scalerStaged || videoStaged || quarantined() ? kPianoDpuFlipIndeterminate : kPianoDpuFlipLatch;
-      return r.result;
+    bool late = false;
+    if (!l.ok && !l.readback) {
+      // The caller holds the boot framebuffer as shown once this returns, whatever the answer (it copied a frame there): the same
+      // flush once more, the registers already holding its words. Latched: the request stands and the lateness is counted.
+      l = flushTo(Target{}, mask, yieldCursor ? &hidden : nullptr);
+      r.latchUs += l.us;
+      late = l.ok;
     }
-    slots.shown = -1;
+    if (late) {
+      // Flips off for the boot or suspended with the boot framebuffer on the panel: the request stands either way.
+      if (!troubled("the flip back to the boot framebuffer was late", "it latched at its second flush"))
+        return r.result = quarantined() ? kPianoDpuFlipIndeterminate : r.result;
+    } else if (!l.ok) {
+      if (l.readback) revert("the flip back to the boot framebuffer did not read back");
+      else if (toBootDropped(l)) {
+        r.result = scalerStaged || videoStaged || quarantined() ? kPianoDpuFlipIndeterminate : kPianoDpuFlipLatch;
+        return r.result;
+      }
+    } else latchClean();
+    // The boot framebuffer is on the panel: latched here, or by the give-up's own flush.
+    slots.shown = slots.pending = -1;
     ++st.toBoot;
     return r.result;
   }
@@ -1461,13 +1579,30 @@ class Flipper {
     if (!cursorShown.visible() && !cursorStaged) return true;
     if (quarantined() || directUncertain) return false;
     const overlay::CursorTarget hidden;
-    if (present(nullptr, 0, false, &hidden, nullptr).ok) return true;
+    Latch l = present(nullptr, 0, false, &hidden, nullptr);
+    if (l.ok) {
+      latchClean();
+      return true;
+    }
     if (directShown) {
       directUncertain = directFailed = true;
       return false;
     }
-    revert("DMA4 cursor removal failed");
-    return !quarantined();
+    if (l.readback) {
+      revert("DMA4 cursor removal did not read back");
+      return !quarantined();
+    }
+    // A latch that did not come. The callers need the plane really off (a slice's transaction, a direct lease): the same flush
+    // once more. Latched: off it is, the lateness counted.
+    l = present(nullptr, 0, false, &hidden, nullptr);
+    if (l.ok) {
+      troubled("DMA4 cursor removal was late", "the plane went off at its second flush");
+      return true;
+    }
+    // Still pending: a request like any other (the stage registers go back to the cursor software shows), counted; the removal
+    // is refused and flips stay on.
+    dropped("DMA4 cursor removal failed", l, false);
+    return false;
   }
 
   bool cursorDisplay(bool on)
@@ -1646,7 +1781,7 @@ class Flipper {
     }
     if (s == end) {
       for (unsigned i = first; i < end; ++i)
-        if (!window(i).quarantined && int(i) != cursorShown.slot) {
+        if (!window(i).quarantined && int(i) != cursorShown.slot && int(i) != rec.cursorHeld) {
           s = i;
           if (!window(i).key) break;
         }
@@ -1701,6 +1836,8 @@ class Flipper {
     if (!cursorDisplayOn || quarantined() || needsNativeCopy()) return R::paused;
     if (current.scale.scaled() || scalerStaged) return R::scaled;
     if (state != State::ready || !smmuOn) return R::off;
+    // A suspended engine (giveUp) shows no cursor before its quiet time passed.
+    if (rec.suspended() && !rearmDue(hw.nowUs())) return R::off;
     if (cursorStaged || (cursorShown.visible() && !overlay::cursorStageReads(hw, path.flushPa() - kCtlFlush, true)))
       return R::readback;
     overlay::RouteRefusal route;
@@ -1742,9 +1879,21 @@ class Flipper {
                             r.result == R::shown ? R::frame : r.result;
         return refuseCursor(reason);
       }
-    } else if (!present(nullptr, 0, false, &next, &r.result).ok) {
-      if (leased) directUncertain = directFailed = true;
-      return refuseCursor(r.result);
+    } else {
+      const Latch l = present(nullptr, 0, false, &next, &r.result);
+      if (!l.ok) {
+        if (leased) directUncertain = directFailed = true;
+        else if (!l.readback) {
+          // A latch that did not come: this update is dropped (refused; the plane goes off below and the caller composes the
+          // cursor), flips stay on. The glyph it staged stays mapped until a latch of the cursor's pipes has passed.
+          if (next.visible()) rec.cursorHeld = next.slot;
+          ++st.dropped;
+          ++st.cursorDrops;
+          troubled("a DMA4 cursor update did not latch", "the update is refused, the frame under it stays");
+        }
+        return refuseCursor(r.result);
+      }
+      latchClean();
     }
     if (mask) {
       if (fsr() & smmu::kFsrFaults) {
@@ -1753,9 +1902,11 @@ class Flipper {
         return refuseCursor(R::fault);
       }
       if (cfg.underrun && underruns()) {
+        ++st.underrunFrames;
         if (leased) directUncertain = directFailed = true;
-        else revert("an underrun at a DMA4 cursor swap");
-        return refuseCursor(R::underrun);
+        // The cursor latched and stays: counted, like a frame's underrun. Only a streak that gives flips up refuses it (the
+        // cursor went off with them).
+        if (leased || !troubled("an underrun at a DMA4 cursor swap", "the cursor stays on the panel")) return refuseCursor(R::underrun);
       }
     }
     r.flushed = mask != 0;
@@ -1974,6 +2125,8 @@ class Flipper {
       return r.result = why;
     };
     if (state != State::ready || !smmuOn) return refuseVideo(kPianoDpuFlipOff);
+    // A suspended engine serves nothing before its quiet time passed (the request that comes then is the re-arm flip).
+    if (rec.suspended() && !rearmDue(hw.nowUs())) return refuseVideo(kPianoDpuFlipOff);
     if (directBusy() || scalerStaged || current.scale.scaled()) return refuseVideo(kPianoDpuFlipPlan);
     if (!cursorBase.ok || !directCounterVerified || path.count != 2 || path.pipe[0].pipe != 0 || path.pipe[1].pipe != 1)
       return refuseVideo(kPianoDpuFlipPlan);
@@ -2018,7 +2171,7 @@ class Flipper {
       return r.result = kPianoDpuFlipVersionMismatch;
     if (quarantined()) return r.result = kPianoDpuFlipIndeterminate;
     if (needsNativeCopy()) return r.result = kPianoDpuFlipPaused;
-    if (!cfg.scaler || state != State::ready) return r.result = kPianoDpuFlipOff;
+    if (!cfg.scaler || state != State::ready || rec.suspended()) return r.result = kPianoDpuFlipOff;
     const auto reject = [&](const char *why) {
       if (!scalerRefusalLogged) {
         scalerRefusalLogged = true;
@@ -2082,6 +2235,7 @@ class Flipper {
               got.value[scaler::kRegisterCount - 1]);
     }
     hw.note("RGB scaler latched: %ux%u pitch %u, CTL%d flush %#x, %u us", size.width, size.height, stride, path.ctl, base.flush, l.us);
+    latchClean();
     return r.result = kPianoDpuFlipShown;
   }
 
@@ -2096,7 +2250,7 @@ class Flipper {
     if (r.surface && cfg.dpHoldsScanout && cfg.dpHoldsScanout()) return r.result = kPianoDpuFlipOff;
     if (!r.surface) return retireDirect(r);
     if (directUncertain) return r.result = kPianoDpuFlipIndeterminate;
-    if (state != State::ready || !smmuOn || directFailed)
+    if (state != State::ready || !smmuOn || directFailed || rec.suspended())
       return r.result = kPianoDpuFlipOff;
     if (!request.lease || !hw.surfaceDirectProducer(request)) return r.result = kPianoDpuFlipFence;
     const bool hasCursor = request.activeSlots & 2u;
@@ -2117,7 +2271,7 @@ class Flipper {
     const int old = slots.shown;
     if (old >= 0 && (slots.slot[old].key == r.surface || slots.slot[old].key2 == r.memory))
       return r.result = kPianoDpuFlipStale;
-    const int s = slots.victim();
+    const int s = slots.victim(rec.held);
     if (s < 0) return r.result = kPianoDpuFlipSlots;
     overlay::CursorTarget nextCursor;
     if (hasCursor) {
@@ -2173,6 +2327,7 @@ class Flipper {
       cursor->flushed = cursorMask != 0;
       cursor->moved = moved;
     }
+    latchClean();
     ++st.flips;
     return r.result = kPianoDpuFlipShown;
   }
@@ -2207,11 +2362,17 @@ class Flipper {
       } else if (cfg.underrun && u) {
         hw.note("watch: underrun %08x while a surface was shown", u);
         if (directShown) directUncertain = directFailed = true;
-        else watchRevert("an underrun while a surface was shown");
-      }
+        // The surface fetches the same every frame: one underrun in a check is counted (a burst elsewhere in the system), the
+        // second check in a row with one gives flips up for a while.
+        else if (++watchUnderruns < kWatchUnderruns) {
+          ++st.underrunFrames;
+          hw.note("recovery: the watch's underrun %u in a row is counted; the surface stays", watchUnderruns);
+        } else watchGiveUp("an underrun while a surface was shown");
+      } else watchUnderruns = 0;
     }
     summary(false);
   }
+  static constexpr uint32_t kWatchUnderruns = 2;
   bool watching() const
   {
     return !quarantined() && state == State::ready && (slots.shown >= 0 || current.scale.scaled() || current.video.scaled() || cursorShown.visible()) && cfg.watchS;
@@ -2329,10 +2490,179 @@ class Flipper {
             (unsigned long long)st.refused[kPianoDpuFlipOff], (unsigned long long)(st.flips + st.reshows), (unsigned long long)(saved / 1000),
             (unsigned long long)(st.flips + st.reshows ? st.copyUs / (st.flips + st.reshows) : 0), (unsigned long long)(st.workUs / 1000),
             (unsigned long long)hw.irqCount(), hw.irqLive() ? "live" : "polled",
-            state == State::ready ? "serving" : state == State::failed ? "off for the boot (copies)" : "not serving");
+            state != State::ready ? state == State::failed ? "off for the boot (copies)" : "not serving"
+                                  : rec.suspended() ? "gave up (copies until a flip latches again)" : "serving");
     st.formatClean([&](auto... args) { hw.note(args...); });
+    if (st.dropped || st.underrunFrames) st.formatRecovery([&](auto... args) { hw.note(args...); }, rec.suspended(), rec.probes);
     st.windowStartUs = now;
     st.windowFlips = st.windowRefused = 0;
+  }
+
+  // ------------------------------------------------------------------------------------------------ per-frame recovery
+  // The register side of Recovery (the header's Safety). A request whose latch did not come is dropped: the caller first marks
+  // what its unanswered flush can still reach (rec.held, rec.cursorHeld), then dropped() puts the software's state back into the
+  // registers, counts, reports, and judges the streak. Nothing that a pending flush can reach is unmapped before a latch of those
+  // pipes took it (present clears the marks).
+
+  bool suspended() const { return rec.suspended(); }
+
+  // A suspended engine lets a request through once its quiet time passed: that request is the re-arm attempt.
+  bool rearmDue(uint64_t now) const { return rec.suspended() && now - rec.silentSinceUs >= rearmWaitUs(cfg.rearmMs, rec.probes); }
+
+  // A request latched at its first flush with nothing to report: the streaks of drops end here.
+  void latchClean() { rec.streak = 0; watchUnderruns = 0; }
+
+  // After a latch that did not come the registers hold a program software does not show, and the hardware takes it whenever
+  // frames flow again. One more bounded flush with what software shows instead: the target current when a frame was in the
+  // flush (frame), and the cursor cursorShown when the cursor was. A frame start between two of these writes takes a mix of the
+  // dropped program and this one: that is why what the dropped one can reach stays mapped until a latch has taken this one.
+  // True: latched, nothing of the dropped request is left in the registers. False: still pending (the marks stay).
+  bool settle(bool frame)
+  {
+    const uint64_t ctl = path.flushPa() - kCtlFlush;
+    if (cursorStaged || rec.cursorHeld >= 0) {
+      cursorStaged = true;   // the stage words go with this flush, whatever cursorFlush says of an unchanged cursor
+      if (cursorShown.visible()) overlay::cursorPipe(hw, overlay::CursorTarget{}, cursorShown);   // every word of the cursor shown
+      overlay::cursorStage(hw, ctl, cursorShown.visible());
+    }
+    const overlay::CursorTarget *cursor = cursorStaged ? &cursorShown : nullptr;
+    if (!frame) return present(nullptr, 0, false, cursor, nullptr).ok;
+    return flushTo(current, scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0, cursor, nullptr).ok;
+  }
+
+  // The streak takes one more drop (a suspended engine has none: its re-arm flips are counted apart).
+  void countDrop()
+  {
+    if (!rec.suspended()) trouble(rec, hw.nowUs(), cfg.missStreak, cfg.missWindowMs);
+  }
+
+  uint32_t missLimit() const { return cfg.missStreak ? cfg.missStreak : 1u; }
+
+  // The log's tail for a drop: the streak, or the re-arm try of a suspended engine.
+  void tally(char *out, size_t size) const
+  {
+    if (rec.suspended()) snprintf(out, size, "re-arm try %u of %u", rec.probes + 1, cfg.rearmTries);
+    else snprintf(out, size, "%u in a row of %u", rec.streak, cfg.missStreak);
+  }
+
+  // What a dropped or troubled request leaves: true while flips stay on or are suspended, false once they are off for the boot.
+  // what names the request as the logs always did.
+  bool judged(const char *what)
+  {
+    if (rec.suspended()) {
+      if (++rec.probes < cfg.rearmTries) {
+        rec.silentSinceUs = hw.nowUs();   // the quiet time starts again, twice as long
+        return true;
+      }
+      hw.note("recovery: the re-arm flip did not latch either (%u tries): flips off for the boot", rec.probes);
+      revert(what);
+      return false;
+    }
+    return rec.streak < missLimit() || giveUp(what);
+  }
+
+  // The request whose latch did not come (l): settle, count, report, judge. The result for its caller.
+  uint32_t dropped(const char *what, const Latch &l, bool frame)
+  {
+    const uint64_t t1 = hw.nowUs();
+    const bool again = settle(frame);
+    underruns();   // what the dropped frames underran is not the next frame's
+    ++st.dropped;
+    if (!frame) ++st.cursorDrops;
+    if (again) ++st.settled;
+    else ++st.unsettled;
+    countDrop();
+    char tail[48];
+    tally(tail, sizeof tail);
+    hw.note("recovery: dropped: %s (flush %08x after %u us): %s in %u us; %s", what, l.flush, l.us,
+            again ? "the frame before it latched again" : "NOT settled: what the flush can still reach stays mapped",
+            unsigned(hw.nowUs() - t1), tail);
+    return judged(what) ? kPianoDpuFlipLatch : kPianoDpuFlipOff;
+  }
+
+  // A frame that latched with an underrun and stays on the panel, or a request that could not be given a window or latched only
+  // at its second flush: the hardware is not keeping up. detail says which. True while flips go on as they were (nothing was
+  // given up: a frame that latched stays on the panel); false once flips were given up or are off for the boot.
+  bool troubled(const char *what, const char *detail)
+  {
+    countDrop();
+    char tail[56];
+    tally(tail, sizeof tail);
+    hw.note("recovery: %s: %s; %s", what, detail, tail);
+    if (!rec.suspended() && rec.streak < missLimit()) return true;
+    judged(what);
+    return false;
+  }
+
+  // toBoot's flush did not latch at its second try either: counted, and a storm gives flips up here too. True: the panel does not
+  // show the boot framebuffer. False: the give-up's own flush took it (flips suspended): the request stands.
+  bool toBootDropped(const Latch &l)
+  {
+    countDrop();
+    char tail[56];
+    tally(tail, sizeof tail);
+    hw.note("recovery: the flip back to the boot framebuffer did not latch (flush %08x after %u us); %s", l.flush, l.us, tail);
+    if (rec.suspended()) return judged("the flip back to the boot framebuffer did not latch");
+    return rec.streak < missLimit() || !giveUp("the flip back to the boot framebuffer did not latch");
+  }
+
+  // The flip that took a suspended engine back latched.
+  void rearmed(const Latch &l)
+  {
+    rec.silentSinceUs = 0;
+    rec.probes = 0;
+    ++st.rearmed;
+    latchClean();
+    hw.note("recovery: flips back: the re-arm flip latched in %u us", l.us);
+  }
+
+  // Flips given up for a while (bounded: the (rearms + 1)-th give-up of a boot is the last): the boot framebuffer back as a
+  // revert does it, the windows and the cursor let go, the translation left as it is (the boot framebuffer scans through it at
+  // every toBoot). Copies then, until a request latches again after its quiet time. False: off for the boot (the last give-up, or
+  // the boot framebuffer did not latch: quarantined, nothing let go).
+  bool giveUp(const char *what)
+  {
+    const uint32_t streak = rec.streak;
+    if (rec.gaveUp >= cfg.rearms) {
+      hw.note("recovery: %s (%u in a row): the boot's last give-up (%u took): flips off for the boot", what, streak, rec.gaveUp);
+      revert(what);
+      return false;
+    }
+    ++rec.gaveUp;
+    ++st.gaveUps;
+    hw.note("recovery: gave up flips (%u): %s (%u in a row): the pipes back to the boot framebuffer", rec.gaveUp, what, streak);
+    const bool hasCursor = cursorShown.visible() || cursorStaged;
+    const overlay::CursorTarget hidden;
+    const Latch l = flushTo(Target{}, scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0, hasCursor ? &hidden : nullptr);
+    if (!l.ok) {
+      if (scalerStaged || videoStaged || ubwcStaged || hasCursor) quarantine();
+      hw.note("revert: the boot framebuffer did NOT latch (flush %08x after %u us): translation and windows left as they are", l.flush, l.us);
+      fail(what);
+      return false;
+    }
+    underruns();   // the storm's bits are not the re-arm flip's
+    slots.shown = slots.pending = -1;
+    rec.held = 0;
+    rec.cursorHeld = -1;
+    for (unsigned i = 0; i < smmu::kSlots; ++i)
+      if (slots.slot[i].key) evict(i);
+    for (unsigned i = smmu::kSlots; i < smmu::kSlots + smmu::kCursorSlots; ++i) {
+      auto &w = window(i);
+      if (!w.key) continue;
+      if (unmap(i)) {
+        hw.surfaceRelease(w.cookie);
+        w = {};
+      } else {
+        w.quarantined = true;
+      }
+    }
+    writeEn(baseEn);
+    rec.streak = 0;
+    rec.probes = 0;
+    rec.silentSinceUs = hw.nowUs();
+    hw.note("recovery: done in %u us: the boot framebuffer on the panel, the windows acknowledged and released; copies until a flip latches "
+            "again (the first is let through after %u ms)", l.us, cfg.rearmMs);
+    return true;
   }
 
   // ------------------------------------------------------------------------------------------------------- the safety
@@ -2357,6 +2687,8 @@ class Flipper {
       return;
     }
     slots.shown = slots.pending = -1;
+    rec.held = 0;
+    rec.cursorHeld = -1;
     const bool restored = smmuStop("revert");
     for (unsigned i = 0; i < smmu::kSlots; ++i) {
       if (!slots.slot[i].key) continue;
@@ -2400,26 +2732,40 @@ class Flipper {
     return confirmed;
   }
 
+  // A scaled splash or a video is shown and must leave the panel: the mixers blank first and the copy worker is asked for a
+  // native frame (the boot framebuffer's own geometry must not show before the copy is in). False: the blank could not be
+  // confirmed (off for the boot, quarantined: nothing else is done).
+  bool blankMixers()
+  {
+    const auto base = yuvBase.on ? cursorBase : directBasePlan();
+    if (base.ok) {
+      const uint32_t source = base.baseStage ? lmStage(base.baseStage - 1) + kLmFgSrcSel : kLmBgSrcSel;
+      for (unsigned side = 0; side < 2; ++side) {
+        const uint64_t lm = kMdp + kLmBase + side * kLmStride;
+        savedMixer[side] = {lm + source, lm + kLmBorder0, hw.rd(lm + source), hw.rd(lm + kLmBorder0), hw.rd(lm + kLmBorder1)};
+      }
+    }
+    if (!base.ok || !setMixerBlank(true)) {
+      fail("scaled watchdog could not confirm blank scanout");
+      quarantine();
+      return false;
+    }
+    __atomic_store_n(&nativeCopyPending, true, __ATOMIC_RELEASE);
+    return true;
+  }
+
+  // The watch's memory faults (SMMU, UBWC): off for the boot, as before.
   void watchRevert(const char *why)
   {
-    if (current.scale.scaled() || current.video.scaled()) {
-      // The video's mixers are the route check's (the firmware's own blend words), which the direct plan does not match live.
-      const auto base = yuvBase.on ? cursorBase : directBasePlan();
-      if (base.ok) {
-        const uint32_t source = base.baseStage ? lmStage(base.baseStage - 1) + kLmFgSrcSel : kLmBgSrcSel;
-        for (unsigned side = 0; side < 2; ++side) {
-          const uint64_t lm = kMdp + kLmBase + side * kLmStride;
-          savedMixer[side] = {lm + source, lm + kLmBorder0, hw.rd(lm + source), hw.rd(lm + kLmBorder0), hw.rd(lm + kLmBorder1)};
-        }
-      }
-      if (!base.ok || !setMixerBlank(true)) {
-        fail("scaled watchdog could not confirm blank scanout");
-        quarantine();
-        return;
-      }
-      __atomic_store_n(&nativeCopyPending, true, __ATOMIC_RELEASE);
-    }
+    if ((current.scale.scaled() || current.video.scaled()) && !blankMixers()) return;
     revert(why);
+  }
+
+  // The watch's underrun, the second check in a row: flips given up for a while (the next clean flip takes them back).
+  void watchGiveUp(const char *why)
+  {
+    if ((current.scale.scaled() || current.video.scaled()) && !blankMixers()) return;
+    giveUp(why);
   }
 
   CleanEpoch::Action cleanForFlip(unsigned s, const PianoDpuFlipRequest &r, const Need &need, bool producerComplete, const CleanPages *before)

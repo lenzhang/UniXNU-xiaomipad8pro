@@ -431,12 +431,13 @@ struct Slots {
       }
     return -1;
   }
-  // A free slot first, else the least recently used one that is neither shown nor pending; -1 none.
-  int victim() const
+  // A free slot first, else the least recently used one that is neither shown nor pending nor in avoid (a bit per slot: DpuFlip.h's
+  // Recovery::held, windows an unanswered flush can still reach); -1 none.
+  int victim(uint32_t avoid = 0) const
   {
     int pick = -1;
     for (unsigned i = 0; i < kSlots; ++i) {
-      if (slot[i].quarantined || int(i) == shown || int(i) == pending) continue;
+      if (slot[i].quarantined || int(i) == shown || int(i) == pending || ((avoid >> i) & 1u)) continue;
       if (!slot[i].key) return int(i);
       // Compare elapsed uses so timestamps on either side of clock wrap keep their order.
       if (pick < 0 || clock - slot[i].used > clock - slot[pick].used) pick = int(i);

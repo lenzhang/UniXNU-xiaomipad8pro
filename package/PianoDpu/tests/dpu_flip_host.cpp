@@ -210,6 +210,12 @@ struct DpuModel {
   std::vector<std::pair<uint64_t, uint32_t>> writes;
   uint32_t pendingFlush = 0, status = 0, en = 0, frameCount = 1000, rightFrameCount = 1000, mdssOther = 0;
   bool latchNever = false, rightStalled = false, rawLatch = true, underrunNext = false;
+  // A display engine that stops taking flushes for a while: this many frame starts leave the pending flush (and the shadow
+  // registers) alone, then latching resumes.
+  unsigned stallFrames = 0;
+  // A frame start between two words of a program: the pending flush latches right before this many'th register write from now
+  // (what Recovery::held is for: the registers then hold a mix of the dropped program and the one written over it). -1: never.
+  int latchAtWrite = -1;
   // The bonded pair's line counters as bondedDirect's phase test sees them: lineGap reports the slave
   // counter this many lines further than its pinned value (a slow read pair caught it mid-advance);
   // lineGapOnce inflates only the first read, so bondedDirect's re-read lands back in lockstep.
@@ -245,6 +251,10 @@ struct DpuModel {
   void wr(uint64_t pa, uint32_t v)
   {
     writes.push_back({pa, v});
+    if (pa != kFlush && pa != kMdp + kTopIntrClear && pa != kMdp + kTopIntrEn && latchAtWrite >= 0 && latchAtWrite-- == 0) {
+      latchAtWrite = -1;
+      latchPending(true);   // the frame start came before this word: what the registers hold now is on the panel
+    }
     if (pa == ignoredWrite) return;
     if (pa == kFlush) {
       pendingFlush |= v;
@@ -310,34 +320,43 @@ struct DpuModel {
       }
     }
   }
+  // The frame start's take of the pending flush: the shadow registers of the flushed blocks become active. stallFrames frame
+  // starts pass without one (forced: the frame start a test places between two words).
+  void latchPending(bool forced = false)
+  {
+    if (!pendingFlush || latchNever) return;
+    if (stallFrames && !forced) {
+      --stallFrames;
+      return;
+    }
+    if (pendingFlush & (1u << 17))
+      for (uint32_t offset : {kCtlFetchActive, kCtlPipeActive})
+        active[kMdp + kCtlBase + offset] = rd(kMdp + kCtlBase + offset);
+    for (unsigned i = 0; i < kPipeCount; ++i)
+      if ((pendingFlush >> kPipes[i].flushBit) & 1u) {
+        latchPipe(i);
+        const uint64_t b = kMdp + kPipes[i].base;
+        if (ubwcErrorBits && b == ubwcErrorPipe && (active[b + kOpMode] & 1u) && (active[b + kSrcFormat] >> 30) == 2) {
+          regs[b + kUbwcError] |= ubwcErrorBits;
+          ubwcErrorBits = 0;
+        }
+      }
+    for (unsigned i = 0; i < 2; ++i)
+      if (pendingFlush & (1u << kLmFlushBit[i])) {
+        const uint64_t lm = kMdp + kLmBase + i * kLmStride;
+        for (uint32_t offset : {kLmBgSrcSel, kLmBorder0, kLmBorder1}) active[lm + offset] = rd(lm + offset);
+        for (unsigned stage = 0; stage < kLmStages; ++stage) {
+          const uint64_t source = lm + lmStage(stage) + kLmFgSrcSel;
+          active[source] = rd(source);
+        }
+      }
+    pendingFlush = 0;
+  }
   void frame()
   {
     ++frameCount;
     if (!rightStalled) ++rightFrameCount;
-    if (pendingFlush && !latchNever) {
-      if (pendingFlush & (1u << 17))
-        for (uint32_t offset : {kCtlFetchActive, kCtlPipeActive})
-          active[kMdp + kCtlBase + offset] = rd(kMdp + kCtlBase + offset);
-      for (unsigned i = 0; i < kPipeCount; ++i)
-        if ((pendingFlush >> kPipes[i].flushBit) & 1u) {
-          latchPipe(i);
-          const uint64_t b = kMdp + kPipes[i].base;
-          if (ubwcErrorBits && b == ubwcErrorPipe && (active[b + kOpMode] & 1u) && (active[b + kSrcFormat] >> 30) == 2) {
-            regs[b + kUbwcError] |= ubwcErrorBits;
-            ubwcErrorBits = 0;
-          }
-        }
-      for (unsigned i = 0; i < 2; ++i)
-        if (pendingFlush & (1u << kLmFlushBit[i])) {
-          const uint64_t lm = kMdp + kLmBase + i * kLmStride;
-          for (uint32_t offset : {kLmBgSrcSel, kLmBorder0, kLmBorder1}) active[lm + offset] = rd(lm + offset);
-          for (unsigned stage = 0; stage < kLmStages; ++stage) {
-            const uint64_t source = lm + lmStage(stage) + kLmFgSrcSel;
-            active[source] = rd(source);
-          }
-        }
-      pendingFlush = 0;
-    }
+    latchPending();
     if (rawLatch || (en & (1u << 27))) status |= 1u << 27;
     if (rawLatch || (en & (1u << 29))) status |= 1u << 29;
     fetch();
@@ -1432,13 +1451,25 @@ static void testVariants()
 
 static void testSafety()
 {
-  {   // a flip that never latches: reverted (the revert does not latch either: windows and translation stay), off for the boot
+  {   // a flip that never latches: each frame is dropped and counted (flips stay on), the windows an unanswered flush can still
+      // reach stay held (then no window is left for a frame: refused like the drops), and the 8th in a row gives flips up: its
+      // own flush to the boot framebuffer does not latch either (windows and translation stay), off for the boot
     Rig r;
     CHECK(r.ready());
-    FakeSurface a(0x8d0000000ull, 2136ull * 12800);
-    PianoDpuFlipRequest q = req(&a);
+    FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800), c(0x8d4000000ull, 2136ull * 12800),
+               d(0x8e4000000ull, 2136ull * 12800), e(0x8d8000000ull, 2136ull * 12800);
+    FakeSurface *frames[] = {&a, &b, &c, &d, &e, &e, &e, &e};
     r.dpu.latchNever = true;
-    CHECK(r.f.request(q) == kPianoDpuFlipLatch && r.f.state == State::failed);
+    for (unsigned i = 0; i < 7; ++i) {
+      PianoDpuFlipRequest q = req(frames[i]);
+      CHECK(r.f.request(q) == (i < 4 ? kPianoDpuFlipLatch : kPianoDpuFlipSlots) && r.f.state == State::ready && !r.f.suspended() &&
+            r.f.rec.streak == i + 1);
+    }
+    CHECK(r.f.st.dropped == 4 && r.f.st.settled == 0 && r.f.st.unsettled == 4 && r.f.rec.held == 0xfu);
+    CHECK(a.refs == 1 && b.refs == 1 && c.refs == 1 && d.refs == 1 && !e.refs);   // nothing let go while a flush may reach it
+    CHECK(r.hw.said("recovery: dropped: a flip did not latch") && r.hw.said("every window is held by flushes that did not latch"));
+    PianoDpuFlipRequest q = req(&e);
+    CHECK(r.f.request(q) == kPianoDpuFlipOff && r.f.state == State::failed);
     CHECK(r.hw.said("did NOT latch") && r.f.smmuOn && a.refs == 1);   // the pipe may fetch window 0: nothing let go
     CHECK(r.hw.said("revert: the boot framebuffer did NOT latch"));
     q = req(&a);
@@ -1446,16 +1477,21 @@ static void testSafety()
     q = req(nullptr);
     CHECK(r.f.request(q) == kPianoDpuFlipShown);
   }
-  {   // a missed latch whose revert latches: translation as found, the surfaces let go
+  {   // a missed latch whose settle latches (the timeout shorter than a frame): the frame is dropped, the one before it stays on
+      // the panel, flips stay on and the next flip is served as any other
     Rig r;
     CHECK(r.ready());
     FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800);
     PianoDpuFlipRequest q = req(&a);
     CHECK(r.f.request(q) == kPianoDpuFlipShown);
-    r.f.cfg.latchMs = 5;   // shorter than a frame: this flip "misses", the revert gets 5 ms too...
+    r.f.cfg.latchMs = 5;   // shorter than a frame: this flush misses, the settle's lands inside its 5 ms...
     q = req(&b);
     const uint32_t res = r.f.request(q);
-    CHECK(res == kPianoDpuFlipLatch && r.f.state == State::failed);
+    CHECK(res == kPianoDpuFlipLatch && r.f.state == State::ready && r.f.rec.streak == 1 && r.f.rec.held == 0);
+    CHECK(r.f.slots.shown == 0 && r.f.st.settled == 1 && a.refs == 1 && r.f.smmuOn);
+    r.f.cfg.latchMs = 50;
+    q = req(&b);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.rec.streak == 0 && r.f.slots.shown == 1);
   }
   {   // an SMMU fault at a flip: reverted, translation back as found, every window let go
     Rig r;
@@ -1471,13 +1507,16 @@ static void testSafety()
     r.hw.advance(9000);
     CHECK(r.dpu.lastFetch[0] == kSplash && r.smmu.onlyBankWrites());
   }
-  {   // an underrun at a flip
+  {   // an underrun at a flip: the frame latched and stays on the panel; counted, and the next clean flip ends the streak
     Rig r;
     CHECK(r.ready());
-    FakeSurface a(0x8d0000000ull, 2136ull * 12800);
+    FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800);
     r.dpu.underrunNext = true;
     PianoDpuFlipRequest q = req(&a);
-    CHECK(r.f.request(q) == kPianoDpuFlipUnderrun && r.f.state == State::failed && a.refs == 0 && !r.f.smmuOn);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.state == State::ready && a.refs == 1 && r.f.smmuOn);
+    CHECK(r.f.st.underrunFrames == 1 && r.f.rec.streak == 1 && r.f.slots.shown == 0 && r.hw.said("flip: underrun"));
+    q = req(&b);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.rec.streak == 0 && r.f.st.underrunFrames == 1);
   }
   {   // the watch: a fault while a surface is shown
     Rig r;
@@ -1493,7 +1532,8 @@ static void testSafety()
     r.f.watch();
     CHECK(r.f.state == State::failed && a.refs == 0 && r.hw.said("watch: SMMU fault") && !r.f.watching());
   }
-  {   // the watch: an underrun the handler cleared (sticky bits)
+  {   // the watch: an underrun the handler cleared (sticky bits) is counted, the surface stays; a clean check ends the streak of
+      // checks, a second one in a row with an underrun gives flips up (copies until a flip latches again, not off for the boot)
     Rig r;
     CHECK(r.ready());
     r.f.cfg.cleanSkip = true;
@@ -1502,7 +1542,16 @@ static void testSafety()
     CHECK(r.f.request(q) == kPianoDpuFlipShown);
     r.hw.sticky |= 1u << 28;
     r.f.watch();
-    CHECK(r.f.state == State::failed && r.hw.said("underrun") && r.f.st.cleanUnderruns == 1);
+    CHECK(r.f.state == State::ready && !r.f.suspended() && r.f.watchUnderruns == 1 && r.f.st.cleanUnderruns == 1);
+    CHECK(r.f.st.underrunFrames == 1 && a.refs == 1 && r.hw.said("underrun"));
+    r.f.watch();
+    CHECK(r.f.watchUnderruns == 0);
+    r.hw.sticky |= 1u << 28;
+    r.f.watch();
+    r.hw.sticky |= 1u << 28;
+    r.f.watch();
+    CHECK(r.f.suspended() && r.f.state == State::ready && !a.refs && r.f.smmuOn && r.hw.said("recovery: gave up flips"));
+    CHECK(!r.f.watching());
   }
 }
 
@@ -2002,6 +2051,13 @@ static void testRgbScaler()
   idle.hw.advance(1000000);  // no swaps or refreshes
   idle.dpu.status |= 1u << 26;
   idle.f.watch();
+  // One underrun in a check is counted: the scaled splash stays (a burst elsewhere in the system is not a reason to leave).
+  CHECK(idle.f.state == State::ready && !idle.f.suspended() && !idle.f.needsNativeCopy() && idle.f.watchUnderruns == 1);
+  CHECK(idle.dpu.act(0, kYStride0) == 14464 && idle.dpu.active[source0] == 0x4140);
+  idle.dpu.status |= 1u << 26;
+  idle.f.watch();
+  // The second check in a row: flips given up the watchdog's way (the mixers blank, the copy worker asked for a native frame).
+  CHECK(idle.f.suspended() && idle.f.state == State::ready);
   CHECK(idle.dpu.act(0, kYStride0) == 12800);
   CHECK(idle.dpu.active[source0] == overlay::kNoSource && idle.dpu.active[source1] == overlay::kNoSource);
   CHECK(idle.dpu.active[border0] == 0);
@@ -2019,6 +2075,8 @@ static void testRgbScaler()
   CHECK(badNative.ready());
   badNative.f.cfg.scaler = true;
   CHECK(badNative.f.requestScale(packed, false) == kPianoDpuFlipShown);
+  badNative.dpu.status |= 1u << 26;
+  badNative.f.watch();
   badNative.dpu.status |= 1u << 26;
   badNative.f.watch();
   CHECK(badNative.f.needsNativeCopy());
@@ -2604,7 +2662,7 @@ static void testCursorRefusals()
 {
   using R = PianoDpuCursorResult;
   const R reasons[] = {R::off, R::format, R::size, R::mapping, R::clean, R::route, R::readback, R::direct, R::scaled,
-                       R::paused, R::frame, R::latch, R::fault, R::underrun};
+                       R::paused, R::frame, R::latch, R::fault};
   for (auto reason : reasons) {
     Rig r;
     CHECK(readyCursor(r));
@@ -2634,7 +2692,6 @@ static void testCursorRefusals()
         };
         break;
       case R::fault: r.smmu.faultAfter = 5; break;
-      case R::underrun: r.dpu.underrunNext = true; break;
       default: CHECK(false); break;
     }
     const auto got = r.f.requestCursor(next);
@@ -2647,7 +2704,23 @@ static void testCursorRefusals()
     if (r.f.smmuOn) r.f.revert("model done");
     CHECK(!glyph.refs && !alt.refs && !r.hw.liveCookies);
   }
-  std::puts("PianoDpu DMA4: 14 refusals preserve the direct frame or clear the legacy cursor");
+  std::puts("PianoDpu DMA4: 13 refusals preserve the direct frame or clear the legacy cursor");
+  {   // an underrun at a cursor swap is no refusal: the cursor latched and stays (counted like a dropped frame; the next clean
+      // swap ends the streak)
+    Rig r;
+    CHECK(readyCursor(r));
+    FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536), alt(testram::kWindowStretch + 0x7000000, 65536);
+    auto show = cursorReq(&glyph), next = cursorReq(&alt, 1701);
+    CHECK(r.f.requestCursor(show) == R::shown);
+    r.dpu.underrunNext = true;
+    CHECK(r.f.requestCursor(next) == R::shown && next.flushed && r.f.state == State::ready && !r.f.suspended());
+    CHECK(r.f.st.underrunFrames == 1 && r.f.rec.streak == 1 && r.f.cursorVisible());
+    checkCursorStage(r, true);
+    next = cursorReq(&alt, 1702);
+    CHECK(r.f.requestCursor(next) == R::shown && r.f.rec.streak == 0);
+    r.f.revert("model done");
+    CHECK(!glyph.refs && !alt.refs && !r.hw.liveCookies);
+  }
 }
 
 // The pads' bank 2 as r5u9n found it on pad1 (2026-12-08 09:17): TCR2 0x60 (TBI0/TBI1) read back 0x38061 after our write of 0x38001 (the
@@ -3060,8 +3133,15 @@ static void testCursorLifecycle()
   CHECK(r.f.watching());
   r.dpu.status |= kUnderrunBits;
   r.f.watch();
+  // One underrun while the cursor is on the panel is counted: the cursor stays, nothing is let go.
+  checkCursorStage(r, true);
+  CHECK(r.f.state == State::ready && !r.f.suspended() && glyph.refs == 1);
+  r.dpu.status |= kUnderrunBits;
+  r.f.watch();
+  // The second check in a row: flips given up for a while (not off for the boot): the cursor and its window let go.
   checkCursorStage(r, false);
-  CHECK(r.f.state == State::failed && !glyph.refs && !r.hw.liveCookies);
+  CHECK(r.f.state == State::ready && r.f.suspended() && !glyph.refs && !r.hw.liveCookies);
+  r.f.revert("model done");
   std::puts("PianoDpu DMA4: panel and mode preparation, dark/late swap, wake and idle watchdog");
 }
 
@@ -3079,13 +3159,19 @@ static void testCursorUnconfirmedRetirement()
   r.dpu.ignoredWrite = 0;
   CHECK(r.f.requestCursor(show) == R::shown);
 
+  // The removal's flush does not latch, nor does its second try: no quarantine now. The stage registers go back to the cursor
+  // software shows (a frame to come takes what software says is on the panel), the glyph stays mapped, the removal is refused
+  // and counted; once the engine latches again the plane goes off.
   r.dpu.latchNever = true;
-  CHECK(!r.f.clearCursor() && r.f.quarantined());
+  CHECK(!r.f.clearCursor() && !r.f.quarantined() && r.f.state == State::ready);
   CHECK(r.f.smmuOn && glyph.refs == 1);
-  CHECK(r.dpu.rd(cursorStagePa(0) + kLmFgSrcSel) == overlay::kNoSource &&
-        r.dpu.rd(cursorStagePa(1) + kLmFgSrcSel) == overlay::kNoSource);
-  // End the host model without treating a shadow write as hardware retirement.
-  r.hw.surfaceRelease(r.f.window(sm::kSlots).cookie);
+  CHECK(r.f.cursorVisible() && r.f.rec.streak == 1 && r.f.st.cursorDrops == 1 && r.f.st.unsettled == 1);
+  CHECK(r.dpu.rd(cursorStagePa(0) + kLmFgSrcSel) == overlay::kCursorSource &&
+        r.dpu.rd(cursorStagePa(1) + kLmFgSrcSel) == overlay::kCursorSource);
+  r.dpu.latchNever = false;
+  CHECK(r.f.clearCursor() && !r.f.quarantined());
+  checkCursorStage(r, false);
+  r.f.revert("model done");
   CHECK(!glyph.refs && !r.hw.liveCookies);
 }
 
@@ -3438,9 +3524,18 @@ static void testUbwcRecovery()
       else r.dpu.latchNever = true;
       auto linear = req(&surface);
       CHECK((initial ? r.f.requestUbwc(u) : r.f.request(linear)) == kPianoDpuFlipLatch);
-      CHECK(r.f.quarantined() && r.f.smmuOn && surface.refs == 1 && r.f.ubwcStaged);
-      CHECK(bool(r.dpu.rd(vig1 + kOpMode) & 1u) == (fail == Failure::stickyDecode));
-      CHECK(!(r.dpu.rd(vig1 + kSrcFormat) >> 30));
+      CHECK(r.f.smmuOn && surface.refs == 1 && r.f.ubwcStaged);
+      if (fail == Failure::stickyDecode) {
+        // latched with the decoder still on: the memory safety's (quarantined, off for the boot)
+        CHECK(r.f.quarantined() && r.f.state == State::failed);
+        CHECK(r.dpu.rd(vig1 + kOpMode) & 1u && !(r.dpu.rd(vig1 + kSrcFormat) >> 30));
+      } else {
+        // a latch that did not come: the frame is dropped and the registers go back to the frame shown (the boot framebuffer's
+        // linear words at the first flip, the compressed program again over a compressed frame); the window stays held and
+        // nothing is let go until a latch confirms
+        CHECK(!r.f.quarantined() && r.f.state == State::ready && r.f.rec.held == 1 && r.f.st.dropped == 1);
+        CHECK(bool(r.dpu.rd(vig1 + kOpMode) & 1u) == !initial && (r.dpu.rd(vig1 + kSrcFormat) >> 30) == (initial ? 0u : 2u));
+      }
       r.dpu.latchNever = false;
       r.dpu.ignoredWrite = 0;
       r.f.revert("model confirms a later latch");
@@ -3805,8 +3900,10 @@ static void testVideoFlip()
   r.f.revert("model done");
   checkBgraProgram(r, "revert");
   CHECK(gVotes.back().kbps == 0 && r.f.videoVotedKBps == 0);
-  // The hardware failures while the video is up: an underrun at a flip (the next frame) and the watchdog's sticky underrun. Both put the
-  // BGRA program back through the revert (the watchdog blanks the mixers first, the native copy follows), the vote's video part down.
+  // The hardware's troubles while the video is up. An underrun at a flip no longer ends flips: the frame latched and stays,
+  // counted; a streak of them (8) gives flips up, and the boot framebuffer goes back with the BGRA program in the same flip, the
+  // vote's video part down. The watchdog's sticky underrun is counted at the first check; the second in a row gives flips up (the
+  // mixers blank first, the native copy follows).
   for (bool atFlip : {true, false}) {
     Rig w;
     CHECK(readyCursor(w));
@@ -3817,15 +3914,25 @@ static void testVideoFlip()
     auto up = videoReq(&a);
     CHECK(w.f.requestVideo(up) == kPianoDpuFlipShown && w.f.videoStaged && gVotes.size() == 1);
     if (atFlip) {
+      for (unsigned i = 0; i < 7; ++i) {
+        w.dpu.underrunNext = true;
+        auto frame = videoReq(i & 1 ? &a : &b);
+        CHECK(w.f.requestVideo(frame) == kPianoDpuFlipShown && w.f.videoStaged && w.f.state == State::ready && !w.f.suspended());
+      }
+      CHECK(w.f.st.underrunFrames == 7 && w.f.rec.streak == 7 && gVotes.size() == 1 && w.f.current.video.scaled());
       w.dpu.underrunNext = true;
-      auto nextFrame = videoReq(&b);
-      CHECK(w.f.requestVideo(nextFrame) == kPianoDpuFlipUnderrun);
+      auto last = videoReq(&a);
+      CHECK(w.f.requestVideo(last) == kPianoDpuFlipUnderrun && w.f.suspended() && w.f.state == State::ready);
     } else {
       w.hw.sticky |= 1u << 28;
       w.f.watch();
-      CHECK(w.f.needsNativeCopy());
+      CHECK(!w.f.needsNativeCopy() && w.f.state == State::ready && w.f.watchUnderruns == 1 && w.f.st.underrunFrames == 1);
+      CHECK(gVotes.size() == 1 && w.f.current.video.scaled());
+      w.hw.sticky |= 1u << 28;
+      w.f.watch();
+      CHECK(w.f.needsNativeCopy() && w.f.suspended() && w.f.state == State::ready);
     }
-    CHECK(w.f.state == State::failed && gVotes.size() == 2 && gVotes.back().kbps == 0 && w.f.videoVotedKBps == 0);
+    CHECK(gVotes.size() == 2 && gVotes.back().kbps == 0 && w.f.videoVotedKBps == 0);
     checkBgraProgram(w, atFlip ? "underrun at flip" : "watchdog");
   }
   // The direct base plan's readback follows the staged program too (the scale and direct paths use it): the video's words pass, the BGRA
