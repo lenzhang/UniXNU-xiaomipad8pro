@@ -29,6 +29,13 @@
       "IOProviderClass": "IOResources",
       "IOResourceMatch": "IOKit",
       "IOMatchCategory": "AppleDiagnosticDataAccess"
+    },
+    "PianoNvramIdentityStandIn": {
+      "CFBundleIdentifier": "com.unixnu.driver.ARMPlatformStandIn",
+      "IOClass": "PianoNvramIdentityStandIn",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOKit",
+      "IOMatchCategory": "PianoNvramIdentityStandIn"
     }
   }
 }

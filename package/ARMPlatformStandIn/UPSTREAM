@@ -9,3 +9,7 @@ DiagnosticDataStandIn.cpp: UniXNU-piano's own (GPL-2.0-or-later), 2026-11-22: Ap
 AppleDiagnosticDataAccessReadOnly, one object matched on IOResources with an erased 24-byte AppleDiagnosticDataSysCfg, so that
 libMobileGestalt's 5 s wait for that service ends at once in daemons whose sandbox denies IOKit property reads (docs/identity.md
 section 9). Class names and the property name from 27.3's userland strings and kernelcache Info.plist; no Apple code.
+NvramIdentityStandIn.cpp: UniXNU-piano's own (GPL-2.0-or-later), 2026-12-13: PianoNvramIdentityStandIn, one IOService matched on
+IOResources that copies the unit's MLB and ROM from the device tree into NVRAM once per boot (docs/identity.md section 11; the
+decision logic is package/include/PianoUnitIdentity.h). The NVRAM variable names come from the public EFI variable GUID and the two
+names Apple's userland reads; no Apple code.

@@ -252,26 +252,27 @@ inline IORegistryEntry *nvramEntry()
   return nullptr;
 }
 
-// A device-tree property, retained for as long as its bytes are used.
+// A device-tree property, retained until release(): its bytes are valid that long.
 struct TreeProperty {
   OSObject *object = nullptr;
   Property value{};
-  ~TreeProperty() {
+  void release()
+  {
     if (object) object->release();
+    object = nullptr;
+    value = Property{};
   }
-  TreeProperty() = default;
-  TreeProperty(const TreeProperty &) = delete;
-  TreeProperty &operator=(const TreeProperty &) = delete;
 };
 
-// The property as text. A property of any other type is "present, empty": malformed to the pure part.
-inline TreeProperty treeProperty(IORegistryEntry *entry, const char *name)
+constexpr char kNotText[1] = {0};   // a property of another type: "present, empty", malformed to the pure part
+
+// The property as text.
+inline void treeProperty(TreeProperty &t, IORegistryEntry *entry, const char *name)
 {
-  static const char kNotText[1] = {0};
-  TreeProperty t;
-  if (!entry) return t;
+  t.release();
+  if (!entry) return;
   OSObject *object = entry->copyProperty(name);
-  if (!object) return t;
+  if (!object) return;
   OSData *data = OSDynamicCast(OSData, object);
   OSString *string = OSDynamicCast(OSString, object);
   if (data) {
@@ -284,7 +285,6 @@ inline TreeProperty treeProperty(IORegistryEntry *entry, const char *name)
     t.value = Property{kNotText, 1};
     object->release();
   }
-  return t;
 }
 
 inline unsigned nvramCopy(void *context, const char *key, void *out, size_t capacity)
@@ -306,7 +306,7 @@ inline unsigned nvramCopy(void *context, const char *key, void *out, size_t capa
 inline bool nvramSet(void *context, const char *key, const void *bytes, size_t length)
 {
   IORegistryEntry *nvram = static_cast<IORegistryEntry *>(context);
-  OSSymbol *name = OSSymbol::withCString(key);
+  const OSSymbol *name = OSSymbol::withCString(key);
   OSData *value = name ? OSData::withBytes(bytes, unsigned(length)) : nullptr;
   const bool taken = value && nvram->setProperty(name, value);
   if (value) value->release();
@@ -320,12 +320,15 @@ inline Report publishFromDeviceTree()
 {
   IORegistryEntry *root = IORegistryEntry::fromPath("/", gIODTPlane);
   IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
-  const TreeProperty mlb = treeProperty(root, "mlb-serial-number");
-  const TreeProperty rom = treeProperty(chosen, "piano-unit-rom");
+  TreeProperty mlb, rom;
+  treeProperty(mlb, root, "mlb-serial-number");
+  treeProperty(rom, chosen, "piano-unit-rom");
   if (root) root->release();
   if (chosen) chosen->release();
   IORegistryEntry *nvram = nvramEntry();
-  const Identity id = shape(mlb.value, rom.value);
+  const Identity id = shape(mlb.value, rom.value);   // copies both values
+  mlb.release();
+  rom.release();
   Report report = publish(id, nullptr);
   if (nvram) {
     Store store{nvram, nvramCopy, nvramSet};
