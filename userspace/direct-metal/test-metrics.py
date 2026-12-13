@@ -42,8 +42,15 @@ for directory in sys.argv[1:]:
             wanted = (2, 0, 2) if case == 'depth2' else (3, 2, 2)
             if not result or tuple(map(int, result.groups())) != wanted:
                 raise SystemExit(f'{log}: unexpected two-slot pressure')
+        if case in ('tail5', 'tail6'):
+            depth = int(case[-1])
+            result = re.search(r'fence_waits=(\d+) busy_retries=(\d+) peak_in_flight=(\d+)', text)
+            if len(decoded) != depth or not result or tuple(map(int, result.groups())) != (1, 0, depth):
+                raise SystemExit(f'{log}: incorrect separate-IB retirement')
+            if re.search(r'^mock-pm4 .* (?:cche|idle|me)=[1-9]', text, re.M):
+                raise SystemExit(f'{log}: unexpected inter-command drain')
         seen.add(case)
-    missing = (set(expected) | {'depth2', 'depth4', 'blit'}) - seen
+    missing = (set(expected) | {'depth2', 'depth4', 'tail5', 'tail6', 'blit'}) - seen
     if missing:
         raise SystemExit(f'{directory}: missing cases {sorted(missing)}')
     print(f'PASS {len(seen)} traces in {directory}')

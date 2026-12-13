@@ -130,7 +130,7 @@
      else
          set -- bgra hdr mesh msaa mixed source generic-private enqueue unsupported timeout pure-default master linked
      fi
-+    set -- "$@" adaptive-{unset,auto,off,always,large,follower,below,override,threads,local,partial,many,count,sum,total,cross,cap,split,tasks,indirect,handler,handler-order,late,scheduled,poll,poll-only,solo,wait,signal,blit,depth2,depth4}
++    set -- "$@" adaptive-{unset,auto,off,always,large,follower,below,override,threads,local,partial,many,count,sum,total,cross,cap,split,tasks,indirect,handler,handler-order,late,scheduled,poll,poll-only,solo,wait,signal,blit,depth2,depth4,tail5,tail6}
      set -- "$@" xr10 rt rt-fuse real-mtldevice drawable large-buffer heaps batched pipeline pipeline-busy pipeline-timeout window window-busy window-timeout window-joined window-joined-busy window-joined-timeout window-joined-split-timeout hazard-serial hazard-concurrent hazard-offset uche-full uche-turnip uche-128 scratch isolate binding-reuse binding-heap vector-triad-source subgroup-budget \
          mps-convolution mps-matrix mps-edge mps-depthwise mps-super-resolution cycles-Blender cycles-geekbench_aarch64 cycles-WindowServer cycles-PianoGpuBench cycles-Blender-helper ;;
  esac
@@ -141,7 +141,7 @@
          -u PIANO_DIRECT_ISOLATE_KERNELS -u PIANO_DIRECT_COMPUTE_DEPTH -u PIANO_DIRECT_MERGE_PASSES -u PIANO_DIRECT_MAX_DISPATCHES -u PIANO_DIRECT_MAX_ENCODER_DISPATCHES -u PIANO_DIRECT_FENCE_TIMEOUT_MS \
          DYLD_INSERT_LIBRARIES="$out/phase3-iokit.dylib" \
          PIANO_PHASE3_HOST_TMP="$out/tmp/" CFFIXED_USER_HOME="$out/home" TMPDIR="$out/tmp/" NATIVE_METAL_NO_SHADER_CACHE=1 \
-@@ -78,9 +80,27 @@
+@@ -78,9 +80,28 @@
              scenario=hazard-serial
              if [ "$test_name" = uche-128 ]; then scenario=binding-reuse; fi ;;
          hazard-*) options+=(PIANO_DIRECT_PIPELINE_PASSES=1 PIANO_DIRECT_PIPELINE_DISPATCHES=1) ;;
@@ -159,6 +159,7 @@
 +                adaptive-count) options+=(PIANO_DIRECT_COALESCE_MAX_DISPATCHES=2) ;;
 +                adaptive-total|adaptive-cross|adaptive-depth4) options+=(PIANO_DIRECT_COMPUTE_DEPTH=4) ;;
 +                adaptive-handler-order) options+=(PIANO_DIRECT_COALESCE_COMMANDS=1 PIANO_DIRECT_COMPUTE_DEPTH=4) ;;
++                adaptive-tail[56]) options+=(PIANO_DIRECT_COALESCE_COMMANDS=0 PIANO_DIRECT_COMPUTE_DEPTH="${scenario#adaptive-tail}") ;;
 +                adaptive-depth2) options+=(PIANO_DIRECT_COMPUTE_DEPTH=2) ;;
 +                adaptive-cap) options+=(PIANO_DIRECT_MAX_DISPATCHES=2) ;;
 +            esac ;;

@@ -23,7 +23,7 @@ wait with another submission. The depth default remains two.
 | `PIANO_DIRECT_MAX_DISPATCHES` | 16 | Ordinary cap for mixed passes and joined commands. An explicit limit also controls single encoders unless overridden. |
 | `PIANO_DIRECT_MAX_ENCODER_DISPATCHES` | 320 if neither limit is set | One compute encoder without blits, pass merging enabled and joins off. Accepts 1 through 320. |
 | `PIANO_DIRECT_SPLIT_WINDOW` | off | Set to `1` to let an unobserved pure split compute leader share its last fence wait with adjacent single-IB followers even when joins are off. Requires merging and depth above one. |
-| `PIANO_DIRECT_COMPUTE_DEPTH` | 2 | Existing limit on the issue window, from one to four. |
+| `PIANO_DIRECT_COMPUTE_DEPTH` | 2 | Issue window from one to six. Depths five and six reserve extra engine slots. |
 
 Use a fresh process for each configuration. The workload overrides accept
 positive decimal uint64 values and fall back to their defaults on bad input.

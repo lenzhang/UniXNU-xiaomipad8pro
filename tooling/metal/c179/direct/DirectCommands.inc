@@ -303,19 +303,7 @@ static bool directCoalesceCommands()
 
 static unsigned directComputeDepth()
 {
-    static const unsigned depth = [] {
-        const char* value = std::getenv("PIANO_DIRECT_COMPUTE_DEPTH");
-        if (!directIsolationList().empty())
-            return 1u;
-        if (!value)
-            return 2u;
-        unsigned parsed = 0;
-        const char* end = value + std::strlen(value);
-        auto result = std::from_chars(value, end, parsed);
-        return result.ec == std::errc{} && result.ptr == end ?
-            std::clamp(parsed, 1u, native::queue_depth) : 1u;
-    }();
-    return depth;
+    return directIsolationList().empty() ? native::compute_window_depth() : 1u;
 }
 
 // An explicit legacy limit still controls every batch unless the caller
@@ -717,7 +705,7 @@ struct DirectComputeWindow {
     // Only the leader can span multiple IBs. Issue it exactly once, outside
     // the retryable single-IB join. Already committed followers can use the
     // remaining slots after its last chunk, with the usual IB end + preamble.
-    NAMDirectCommandBuffer* commands[native::queue_depth + 1] = {self};
+    NAMDirectCommandBuffer* commands[native::max_compute_depth + 1] = {self};
     unsigned count = 1;
     try {
         unsigned issued = 0;

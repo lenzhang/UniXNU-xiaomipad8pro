@@ -13,15 +13,16 @@ void adaptiveCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view
     const bool tasks = scenario == "adaptive-tasks";
     const bool ordered = scenario == "adaptive-handler-order";
     __block unsigned order = 0;
+    const bool tail = scenario == "adaptive-tail5" || scenario == "adaptive-tail6";
     const bool depth = scenario.starts_with("adaptive-depth");
     const bool aggregate = scenario == "adaptive-total" || scenario == "adaptive-cross";
     const bool solo = scenario == "adaptive-solo" || scenario == "adaptive-poll-only";
-    const unsigned count = (depth || ordered) ? 4 : aggregate ? 3 : solo ? 1 : 2;
+    const unsigned count = tail ? unsigned(scenario.back() - '0') : (depth || ordered) ? 4 : aggregate ? 3 : solo ? 1 : 2;
     const bool tiny = scenario == "adaptive-auto" ||
                       scenario == "adaptive-always" || scenario == "adaptive-partial" ||
                       scenario == "adaptive-below" || scenario == "adaptive-override";
     const unsigned submits = split || tasks ? 3 : solo || tiny ? 1 : aggregate ? 2 : count;
-    id<MTLCommandBuffer> commands[4];
+    id<MTLCommandBuffer> commands[6];
     const auto before = readStats();
     unsigned launches = 0;
     for (unsigned i = 0; i < count; ++i) {
@@ -69,7 +70,7 @@ void adaptiveCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view
             [blit fillBuffer:buffer range:NSMakeRange(0, 16) value:9];
             [blit endEncoding];
         }
-        if (ordered)
+        if (ordered || tail)
             [cb addCompletedHandler:^(id<MTLCommandBuffer>) { order = order * 10 + i + 1; }];
         if (first && scenario == "adaptive-handler")
             [cb addCompletedHandler:^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(callback); }];
@@ -112,6 +113,8 @@ void adaptiveCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view
         [commands[i] waitUntilCompleted];
         require(commands[i].status == MTLCommandBufferStatusCompleted, "adaptive command completion");
     }
+    if (tail)
+        require(order == (count == 5 ? 12345 : 123456), "tail wait changed completion order");
     if (ordered)
         require(order == 1234, "forced mode changed completion order");
     const auto after = readStats();
@@ -125,6 +128,9 @@ void adaptiveCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view
     if (scenario == "adaptive-split-off" || scenario == "adaptive-split-window")
         require(after.waits == before.waits + (scenario == "adaptive-split-off" ? 2 : 1),
                 "split command tail wait sharing");
+    if (tail)
+        require(after.waits == before.waits + 1 && after.dependencyBarriers == before.dependencyBarriers,
+                "independent submissions must share one wait without joining streams");
     if (tiny || aggregate)
         require(after.dependencyBarriers > before.dependencyBarriers, "missing inter-command dependency");
 }

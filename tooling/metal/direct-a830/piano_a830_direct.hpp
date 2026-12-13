@@ -21,6 +21,9 @@ struct piano_direct_air_abi;
 namespace piano::a830 {
 
 inline constexpr unsigned queue_depth = 4;
+inline constexpr unsigned max_compute_depth = 6;
+// Shared by the Metal worker and its backing engine. Defaults to two.
+unsigned compute_window_depth();
 inline constexpr size_t encoder_dispatch_limit = 320;
 
 // Raised only during packet construction, before publication or submit.

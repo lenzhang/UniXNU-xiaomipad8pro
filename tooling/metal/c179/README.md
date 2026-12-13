@@ -74,7 +74,7 @@ encoder without blits can use up to 320 dispatches. An explicit mixed-pass
 limit applies here too unless `PIANO_DIRECT_MAX_ENCODER_DISPATCHES=1..320`
 overrides it. The extended window counts rectangular remainder regions.
 The engine validates each dispatch and the primary IB before submission.
-The default depth is two (`PIANO_DIRECT_COMPUTE_DEPTH=1..4`). The default
+The default depth is two (`PIANO_DIRECT_COMPUTE_DEPTH=1..6`). The default
 client wait per fence is 30,000 ms (`PIANO_DIRECT_FENCE_TIMEOUT_MS`).
 
 With merging and a depth above one, `PIANO_DIRECT_COALESCE_COMMANDS=1`
