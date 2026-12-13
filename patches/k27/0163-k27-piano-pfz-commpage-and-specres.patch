@@ -7,9 +7,54 @@ Keep FIFO and TPIDR helpers private to the linked text page. Preserve the
 CPU and cluster fields, fill unused words with BRK and synchronize code
 through the physical aperture before the first exec.
 
+Move 0160's EnRCTX write past boot-arg initialization. Check each CPU
+including PSCI return and reset, and wait for every CPU's readback before
+publishing the global feature. Keep PAC hardware diagnostics separate
+from the EL0 contract shared with keys-off processes.
+
 SPDX-License-Identifier: APSL-2.0
 
 ---
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+index 0ae6f5e..fa32a70 100644
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -1332,7 +1332,23 @@ SECURITY_READ_ONLY_LATE(int) arm64_flag = 0;
+ 	SYSCTL_INT(_hw_optional_arm, OID_AUTO, flag_name, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &gARM_ ## flag_name, 0, "")
+
+
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++/* gARM_FEAT_SPECRES is the immutable boot CPU result. Both user-facing
++ * sysctls must follow the same all-CPU decision as the commpage. */
++static int
++sysctl_arm_specres(__unused struct sysctl_oid *oidp, __unused void *arg1,
++    __unused int arg2, struct sysctl_req *req)
++{
++	int available = (_get_cpu_capabilities() & kHasFeatSPECRES) != 0;
++	return SYSCTL_OUT(req, &available, sizeof(available));
++}
++#define ARM_SPECRES_FLAG(name) \
++	SECURITY_READ_ONLY_LATE(int) gARM_ ## name = 0; \
++	SYSCTL_PROC(_hw_optional_arm, OID_AUTO, name, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, \
++	    0, 0, sysctl_arm_specres, "I", "")
++#endif
+ #include <arm/arm_features.inc>
++#undef ARM_SPECRES_FLAG
+ #undef ARM_FEATURE_FLAG
+
+ /* Legacy Names ARM Optional Feature Sysctls */
+@@ -1449,7 +1465,11 @@ sysctl_hw_caps(__unused struct sysctl_oid *oidp, __unused void *arg1,
+
+ 	/* Report presence of all FEATs. */
+ 	#define ARM_FEATURE_FLAG(x) CAP_SET_BIT(x)
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	#define ARM_SPECRES_FLAG(x) CAP_SET_BIT_((_get_cpu_capabilities() & kHasFeatSPECRES), x)
++#endif
+ 	#include <arm/arm_features.inc>
++	#undef ARM_SPECRES_FLAG
+ 	#undef ARM_FEATURE_FLAG
+
+
 diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
 index 342909e..826cdd3 100644
 --- a/config/MASTER.arm64.bcm2837
@@ -23,8 +68,58 @@ index 342909e..826cdd3 100644
  #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]
  #  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_taskwatch config_preadopt_tg ]
  #  SCHED_RELEASE =  [ SCHED_BASE ]
+diff --git a/osfmk/arm/arm_features.inc b/osfmk/arm/arm_features.inc
+index 2053740..c4c27c0 100644
+--- a/osfmk/arm/arm_features.inc
++++ b/osfmk/arm/arm_features.inc
+@@ -49,7 +49,11 @@ ARM_FEATURE_FLAG(FEAT_AES);
+ ARM_FEATURE_FLAG(FEAT_PMULL);
+
+ /* Features from: ID_AA64ISAR1_EL1 */
++#ifdef ARM_SPECRES_FLAG
++ARM_SPECRES_FLAG(FEAT_SPECRES);
++#else
+ ARM_FEATURE_FLAG(FEAT_SPECRES);
++#endif
+ ARM_FEATURE_FLAG(FEAT_SPECRES2);
+ ARM_FEATURE_FLAG(FEAT_SB);
+ ARM_FEATURE_FLAG(FEAT_FRINTTS);
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 88b6c16..13adb1e 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -430,6 +430,9 @@ arm_init(
+
+ 	PE_init_platform(FALSE, args); /* Get platform expert set up */
+ 	boot_progress_init();
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	piano_specres_bootstrap();
++#endif
+
+ #if __arm64__
+ 	configure_timer_apple_regs();
+@@ -844,6 +847,9 @@ arm_init_cpu(
+ #endif /* HIBERNATION */
+
+ #if __arm64__
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	piano_specres_restore();
++#endif
+ 	wfe_timeout_init();
+ 	pmap_clear_user_ttb();
+ 	flush_mmu_tlb();
+@@ -947,6 +953,9 @@ arm_init_idle_cpu(
+ 	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
+
+ #if __arm64__
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	piano_specres_restore();
++#endif
+ 	wfe_timeout_init();
+ 	pmap_clear_user_ttb();
+ 	flush_mmu_tlb();
 diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
-index a1c0cf5..800517d 100644
+index a1c0cf5..f0c5c2d 100644
 --- a/osfmk/arm/commpage/commpage.c
 +++ b/osfmk/arm/commpage/commpage.c
 @@ -52,6 +52,8 @@
@@ -69,6 +164,201 @@ index a1c0cf5..800517d 100644
  #endif
  }
 
+@@ -372,9 +378,98 @@ commpage_cpus( void )
+ 	return cpus;
+ }
+
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++/*
++ * The boot decoder and its flags are locked down before IOKit starts
++ * secondaries. Keep that upper bound immutable. Expose bit 44 only after
++ * the last startup, with a sticky veto if any CPU fails its readback.
++ */
++static SECURITY_READ_ONLY_LATE(unsigned) piano_specres_requested = 1;
++static bool piano_specres_failed;
++static unsigned piano_specres_cpus;
++
++static uint64_t *
++piano_caps_address(void)
++{
++	return (uint64_t *)(_COMM_PAGE_CPU_CAPABILITIES64 + _COMM_PAGE_RW_OFFSET);
++}
++
++void
++piano_specres_restore(void)
++{
++	uint64_t sctlr = __builtin_arm_rsr64("SCTLR_EL1");
++	/* Retention normally preserves the register. Avoid trapping an ID
++	 * register read to EL2 on every idle exit. Reset starts with bit 10 off. */
++	if (sctlr & SCTLR_EnRCTX) {
++		if (!piano_specres_requested) {
++			__builtin_arm_wsr64("SCTLR_EL1", sctlr & ~SCTLR_EnRCTX);
++			__builtin_arm_isb(ISB_SY);
++		}
++		return;
++	}
++	if (!piano_specres_requested) {
++		return;
++	}
++	uint64_t isar1 = __builtin_arm_rsr64("ID_AA64ISAR1_EL1");
++	if ((isar1 & ID_AA64ISAR1_EL1_SPECRES_MASK) >= ID_AA64ISAR1_EL1_SPECRES_EN) {
++		__builtin_arm_wsr64("SCTLR_EL1", sctlr | SCTLR_EnRCTX);
++		__builtin_arm_isb(ISB_SY);
++		if (__builtin_arm_rsr64("SCTLR_EL1") & SCTLR_EnRCTX) {
++			return;
++		}
++	}
++	if (!os_atomic_xchg(&piano_specres_failed, true, seq_cst) && commPagePtr) {
++		os_atomic_andnot(piano_caps_address(), kHasFeatSPECRES, seq_cst);
++	}
++}
++
++void
++piano_specres_bootstrap(void)
++{
++	(void)PE_parse_boot_argn("piano-specres", &piano_specres_requested, sizeof(piano_specres_requested));
++	piano_specres_restore();
++}
++
++static void
++piano_specres_publish(void)
++{
++	if (piano_specres_requested && (_cpu_capabilities & kHasFeatSPECRES) &&
++	    os_atomic_load(&piano_specres_cpus, acquire) == ml_get_cpu_count() &&
++	    !os_atomic_load(&piano_specres_failed, seq_cst)) {
++		os_atomic_or(piano_caps_address(), kHasFeatSPECRES, seq_cst);
++		/* Pair with a simultaneous wake veto. */
++		if (os_atomic_load(&piano_specres_failed, seq_cst)) {
++			os_atomic_andnot(piano_caps_address(), kHasFeatSPECRES, seq_cst);
++		}
++	}
++}
++
++/* StartedState changes once per CPU, even if scheduler edge setup is disabled. */
++void
++piano_specres_cpu_started(void)
++{
++	if (!piano_specres_requested ||
++	    (__builtin_arm_rsr64("ID_AA64ISAR1_EL1") & ID_AA64ISAR1_EL1_SPECRES_MASK) < ID_AA64ISAR1_EL1_SPECRES_EN ||
++	    !(__builtin_arm_rsr64("SCTLR_EL1") & SCTLR_EnRCTX)) {
++		return;
++	}
++	os_atomic_inc(&piano_specres_cpus, acq_rel);
++	if (commPagePtr) {
++		piano_specres_publish();
++	}
++}
++#endif
++
+ uint64_t
+ _get_cpu_capabilities(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	if (commPagePtr) {
++		/* Only SPECRES depends on late secondary initialization. */
++		uint64_t live = os_atomic_load(piano_caps_address(), acquire);
++		return _cpu_capabilities & (live | ~kHasFeatSPECRES);
++	}
++#endif
+ 	return _cpu_capabilities;
+ }
+
+@@ -512,10 +607,12 @@ commpage_init_arm_optional_features_isar1(uint64_t *commpage_bits, bool el0_simd
+ 		gARM_FEAT_FRINTTS = 1;
+ 		bits |= kHasFeatFRINTTS;
+ 	}
++#if !defined(ARM64_BOARD_CONFIG_BCM2837)
+ 	if ((isar1 & ID_AA64ISAR1_EL1_GPI_MASK) >= ID_AA64ISAR1_EL1_GPI_EN) {
+ 		gARM_FEAT_PACIMP = 1;
+ 		bits |= kHasArmv8GPI;
+ 	}
++#endif
+ 	if ((isar1 & ID_AA64ISAR1_EL1_LRCPC_MASK) >= ID_AA64ISAR1_EL1_LRCPC_EN) {
+ 		gARM_FEAT_LRCPC = 1;
+ 		bits |= kHasFeatLRCPC;
+@@ -532,6 +629,7 @@ commpage_init_arm_optional_features_isar1(uint64_t *commpage_bits, bool el0_simd
+ 		gARM_FEAT_JSCVT = 1;
+ 		bits |= kHasFeatJSCVT;
+ 	}
++#if !defined(ARM64_BOARD_CONFIG_BCM2837)
+ 	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_PAuth_EN) {
+ 		gARM_FEAT_PAuth = 1;
+ 		bits |= kHasFeatPAuth;
+@@ -545,6 +643,7 @@ commpage_init_arm_optional_features_isar1(uint64_t *commpage_bits, bool el0_simd
+ 	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_FPACCOMBINE) {
+ 		gARM_FEAT_FPACCOMBINE = 1;
+ 	}
++#endif
+ 	if ((isar1 & ID_AA64ISAR1_EL1_DPB_MASK) >= ID_AA64ISAR1_EL1_DPB_EN) {
+ 		gARM_FEAT_DPB = 1;
+ 		bits |= kHasFeatDPB;
+@@ -917,6 +1016,26 @@ commpage_init_arm_optional_features(uint64_t *commpage_bits)
+ /*
+  * Initialize _cpu_capabilities vector
+  */
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++/*
++ * APA and GPA select QARMA5, API and GPI select implementation-defined
++ * algorithms. Neither EL1 address keys nor the presence of PACGA guarantee
++ * the EL0 ABI. NOJOP returns clear all four address enables, and there is
++ * no per-process generic key switch. Keep these hardware levels diagnostic.
++ */
++static void
++piano_report_pauth(uint64_t isar1)
++{
++	unsigned apa = (isar1 & ID_AA64ISAR1_EL1_APA_MASK) >> ID_AA64ISAR1_EL1_APA_OFFSET;
++	unsigned api = (isar1 & ID_AA64ISAR1_EL1_API_MASK) >> ID_AA64ISAR1_EL1_API_OFFSET;
++	unsigned gpa = (isar1 & ID_AA64ISAR1_EL1_GPA_MASK) >> ID_AA64ISAR1_EL1_GPA_OFFSET;
++	unsigned gpi = (isar1 & ID_AA64ISAR1_EL1_GPI_MASK) >> ID_AA64ISAR1_EL1_GPI_OFFSET;
++	unsigned level = apa ? apa : api;
++	printf("piano-pauth: APA=%u API=%u GPA=%u GPI=%u PAuth=%d PAuth2=%d FPAC=%d FPACCOMBINE=%d (hardware only)\n",
++	    apa, api, gpa, gpi, level >= 1, level >= 3, level >= 4, level >= 5);
++}
++#endif
++
+ static void
+ commpage_init_cpu_capabilities( void )
+ {
+@@ -972,6 +1091,10 @@ commpage_init_cpu_capabilities( void )
+ 	 */
+ 	_Static_assert(PIANO_KHASFEAT_SME == kHasFeatSME && PIANO_KHASFEAT_SME2 == kHasFeatSME2 &&
+ 	    PIANO_KHASFEAT_SME2P1 == kHasFeatSME2p1, "the policy's SME bits are the commpage's");
++	unsigned report = 0;
++	if (PE_parse_boot_argn("piano-arm-isa-report", &report, sizeof(report)) && report) {
++		piano_report_pauth(__builtin_arm_rsr64("ID_AA64ISAR1_EL1"));
++	}
+ 	bits = piano_sme_capabilities(bits, arm_sme_version());
+ 	piano_sme_flags(bits, &gARM_FEAT_SME, &gARM_FEAT_SME2, &gARM_FEAT_SME2p1);
+ #endif
+@@ -984,7 +1107,12 @@ commpage_init_cpu_capabilities( void )
+ 	_cpu_capabilities = bits;
+
+ 	*((uint32_t *)(_COMM_PAGE_CPU_CAPABILITIES + _COMM_PAGE_RW_OFFSET)) = (uint32_t)_cpu_capabilities;
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	os_atomic_store(piano_caps_address(), bits & ~kHasFeatSPECRES, release);
++	piano_specres_publish();
++#else
+ 	*((uint64_t *)(_COMM_PAGE_CPU_CAPABILITIES64 + _COMM_PAGE_RW_OFFSET)) = _cpu_capabilities;
++#endif
+
+ }
+
+diff --git a/osfmk/arm/commpage/commpage.h b/osfmk/arm/commpage/commpage.h
+index 2c21a0c..d2becc0 100644
+--- a/osfmk/arm/commpage/commpage.h
++++ b/osfmk/arm/commpage/commpage.h
+@@ -34,6 +34,11 @@
+ #include <mach/vm_types.h>
+ #endif /* __ASSEMBLER__ */
+
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++extern void piano_specres_bootstrap(void) __attribute__((visibility("hidden")));
++extern void piano_specres_restore(void) __attribute__((visibility("hidden")));
++extern void piano_specres_cpu_started(void) __attribute__((visibility("hidden")));
++#endif
+ extern void     commpage_set_timestamp(uint64_t tbr, uint64_t secs, uint64_t frac, uint64_t scale, uint64_t tick_per_sec);
+ #define commpage_disable_timestamp() commpage_set_timestamp( 0, 0, 0, 0, 0 );
+ extern  void    commpage_set_memory_pressure( unsigned int pressure );
 diff --git a/osfmk/arm/commpage/commpage_asm.s b/osfmk/arm/commpage/commpage_asm.s
 index 4a74130..17108af 100644
 --- a/osfmk/arm/commpage/commpage_asm.s
@@ -142,6 +432,33 @@ index 4a74130..17108af 100644
  _backoff:
  	ARM64_STACK_PROLOG
  	PUSH_FRAME
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+index fbc9f37..9145696 100644
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -48,6 +48,7 @@
+ #include <arm/rtclock.h>
+ #include <mach/processor_info.h>
+ #include <machine/atomic.h>
++#include <machine/commpage.h>
+ #include <machine/config.h>
+ #include <vm/vm_kern_xnu.h>
+ #include <vm/vm_map.h>
+@@ -762,10 +763,10 @@ cpu_machine_init(void)
+ 	bool started = os_atomic_or_orig(&cpu_data_ptr->cpu_flags, StartedState, relaxed) & StartedState;
+
+ #if defined(ARM64_BOARD_CONFIG_BCM2837)
+-	/*
+-	 * Capture each CPU's effective guest registers on its first startup.
+-	 * These readouts are diagnostic and do not alter commpage policy.
+-	 */
++	if (!started) {
++		piano_specres_cpu_started();
++	}
++	/* Optional first-start diagnostics are independent of the policy. */
+ 	unsigned isa_report = 0;
+ 	if (!started && PE_parse_boot_argn("piano-arm-isa-report", &isa_report, sizeof(isa_report)) && isa_report) {
+ 		printf("piano-arm-isa: cpu=%d midr=%llx mpidr=%llx cpacr=%llx isar0=%llx isar1=%llx isar2=%llx\n",
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 index 700ebb6..f5b2fe7 100644
 --- a/osfmk/arm/pmap/pmap.c
@@ -174,3 +491,50 @@ index c8ab67c..7038452 100644
  /* Count of bits that are restored from thread state. */
  #define MACHDEP_TPIDR_THREAD_DATA_COUNT (64 - MACHDEP_TPIDR_CPU_DATA_COUNT)
 
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 922b9b0..dcfad02 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -52,6 +52,7 @@
+ #include <arm/cpu_topology.h>
+ #include <arm/machine_routines.h>
+ #include <arm/rtclock.h>
++#include <machine/commpage.h>
+ #include <arm64/proc_reg.h>
+ #include <pexpert/pexpert.h>
+ #include <machine/atomic.h>
+@@ -507,6 +508,10 @@ piano_idle_do(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_t po
+ 			called = piano_counter();
+ 			r = (int64_t)piano_pm_call(PSCI_CPU_SUSPEND64, pc->table[1].param, piano_resume_pa, (uint64_t)cpu);
+ 		}
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++		/* Both the OSI retry and ordinary retention return here. */
++		piano_specres_restore();
++#endif
+ 		pc->pd_pending = 0;
+ 		os_atomic_andnot(&piano_idle_mask, 1u << cpu, release);
+ 		if (r != 0) {
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 991fed9..a124307 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -797,18 +797,7 @@ common_start:
+ 	bne		.
+ #endif /* !VMAPPLE */
+
+-#if defined(ARM64_BOARD_CONFIG_BCM2837)
+-	// common_start runs on cold boot, CPU start and warm resume.
+-	// Leave the default check above intact. Commpage checks readback.
+-	mrs		x1, ID_AA64ISAR1_EL1
+-	ubfx	x1, x1, #ID_AA64ISAR1_EL1_SPECRES_OFFSET, #4
+-	cbz		x1, 1f
+-	mrs		x0, SCTLR_EL1
+-	orr		x0, x0, #SCTLR_EnRCTX
+-	MSR_SCTLR_EL1_X0
+-	isb		sy
+-1:
+-#endif
++// BCM2837 configures EL0 EnRCTX in arm_init* once boot policy is available.
+
+ #if (!CONFIG_KERNEL_INTEGRITY || (CONFIG_KERNEL_INTEGRITY && !defined(KERNEL_INTEGRITY_WT)))
+ 	/* Watchtower
