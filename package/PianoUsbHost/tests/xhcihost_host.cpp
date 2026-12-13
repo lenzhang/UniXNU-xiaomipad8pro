@@ -34,6 +34,8 @@ struct Model {
   uint32_t gsnpsid = 0x33310000, gversion = 0x3230302a;   // DWC_usb31 2.00a: no GCTL soft reset by Linux's rule
   uint32_t gctl = kPrtcapDevice << kGctlPrtcapShift, gsts = 0, guctl = 0x0c808010, gusb2 = kGusb2PhySusphy | kGusb2PhyEnblslpm | 0x1400,
            gusb3 = kGusb3PipeSusphy | 0x0100000, gevntsiz = 0x1000, dctl = kDctlRunStop, dsts = 0;
+  uint32_t guctl1 = 0x81000000;   // two unrelated bits as Linux's core init leaves them; RESUME_OPMODE_HS_HOST clear
+  bool guctl1Fault = false, guctl1ReadOnly = false;   // reads all ones (a bus fault); stores ignored
   int csftrstReads = 0, haltReads = 0;
   bool deviceCanHalt = true, deviceRoleStuck = false;
   bool pipeClock = true;   // false: DCTL.CSFTRST never clears (no PIPE clock)
@@ -208,6 +210,7 @@ struct Model {
     if (pa == kDwc3 + kGusb2PhyCfg) return gusb2;
     if (pa == kDwc3 + kGusb3PipeCtl) return gusb3;
     if (pa == kDwc3 + kGevntSiz) return gevntsiz;
+    if (pa == kDwc3 + kGuctl1) return guctl1Fault ? ~0u : guctl1;
     if (pa == kDwc3 + kDctl) {
       if ((dctl & kDctlCsftrst) && pipeClock && --csftrstReads <= 0) dctl &= ~kDctlCsftrst;
       return dctl;
@@ -270,11 +273,16 @@ struct Model {
       return;
     }
     if (pa == kDwc3 + kGctl) {
+      if (v & kGctlCoreSoftReset) guctl1 = 0;   // the core reset gives GUCTL1 its reset value
       gctl = v;
       gsts = (gsts & ~kGstsCurmodMask) | (prtcap(v) == kPrtcapHost || deviceRoleStuck ? 1u : 0u);
       return;
     }
     if (pa == kDwc3 + kGuctl) { guctl = v; return; }
+    if (pa == kDwc3 + kGuctl1) {
+      if (!guctl1ReadOnly) guctl1 = v;
+      return;
+    }
     if (pa == kDwc3 + kGusb2PhyCfg) { gusb2 = v; return; }
     if (pa == kDwc3 + kGusb3PipeCtl) { gusb3 = v; return; }
     if (pa == kDwc3 + kGevntSiz) { gevntsiz = v; return; }
@@ -407,6 +415,14 @@ bool clean(const Model &m)
   return m.violations.empty();
 }
 
+// How many of the model's stores from index `from` on went to pa.
+size_t storesTo(const Model &m, uint64_t pa, size_t from = 0)
+{
+  size_t n = 0;
+  for (size_t i = from; i < m.stores.size(); ++i) n += m.stores[i].first == pa;
+  return n;
+}
+
 // The whole level 5 path on a model; returns the pieces for the checks.
 struct Run {
   SwitchResult sw;
@@ -452,6 +468,7 @@ void testSwitch()
   CHECK(prtcap(m.gctl) == kPrtcapHost && (m.gsts & 3) == 1);
   CHECK(!(m.gusb2 & (kGusb2PhySusphy | kGusb2PhyEnblslpm)) && (m.gusb2 & 0x1400) && !(m.gusb3 & kGusb3PipeSusphy));
   CHECK(m.guctl & kGuctlHstInAutoRetry);
+  CHECK(m.guctl1 == (0x81000000u | kGuctl1ResumeOpmodeHsHost) && sw.resumeHsSet && sw.found.guctl1 == 0x81000000);
   CHECK(!(m.qsHs & kOverrideHs) && (m.qsHs & 0x10) && !(m.qsSs & kOverrideSs));
   CHECK(utmiAsPipeBits(m.qsGeneral) && !(m.qsGeneral & kQsPipeUtmiClkDis));
   CHECK(m.gevntsiz & kGevntSizIntMask);
@@ -459,30 +476,42 @@ void testSwitch()
   CHECK(m.glueStores == 5 && sw.glueStores == 5);
   CHECK(m.xhciStores == 0);
   CHECK(clean(m));
-  // Order: the glue before the device soft reset, PRTCAPDIR last among the core words but GUCTL.
-  int glue = -1, csftrst = -1, prtcapAt = -1;
+  // Order: the glue before the device soft reset, PRTCAPDIR last among the core words but GUCTL and the loan's GUCTL1 bit.
+  int glue = -1, csftrst = -1, prtcapAt = -1, guctl1At = -1;
   for (size_t i = 0; i < m.stores.size(); ++i) {
     const auto &s = m.stores[i];
     if (s.first >= kQscratch && s.first < kQscratch + 0x100 && glue < 0) glue = int(i);
     if (s.first == kDwc3 + kDctl && (s.second & kDctlCsftrst)) csftrst = int(i);
     if (s.first == kDwc3 + kGctl && prtcap(s.second) == kPrtcapHost) prtcapAt = int(i);
+    if (s.first == kDwc3 + kGuctl1) guctl1At = int(i);
   }
-  CHECK(glue >= 0 && csftrst > glue && prtcapAt > csftrst);
+  CHECK(glue >= 0 && csftrst > glue && prtcapAt > csftrst && guctl1At > prtcapAt);
 
-  // Back to device: PRTCAPDIR device, the PHY words and the override as found.
+  // Back to device: PRTCAPDIR device, the PHY words, GUCTL, the loan's GUCTL1 bit and the override as found.
   const BackResult b = backToDevice(h, sw, HostPolicy{});
-  CHECK(b.ok && b.overrideRestored && !b.gctlReset);
+  CHECK(b.ok && b.overrideRestored && !b.gctlReset && b.hostBitsRestored);
   CHECK(prtcap(m.gctl) == kPrtcapDevice && m.gusb2 == sw.found.gusb2 && m.gusb3 == sw.found.gusb3 && m.guctl == sw.found.guctl);
+  CHECK(m.guctl1 == sw.found.guctl1);
   CHECK((m.qsHs & kOverrideHs) == kOverrideHs && (m.qsSs & kOverrideSs));
   CHECK(clean(m));
 
-  // DWC_usb31 1.80a: the GCTL soft reset by Linux's rule, there and back; policy 0 never, 1 always.
+  // DWC_usb31 1.80a: the GCTL soft reset by Linux's rule, there and back; policy 0 never, 1 always. A core reset gives GUCTL1
+  // its reset value, so the loan's bit is stored after it at the switch, and the return writes the word as found (the reset on
+  // the way back would else take the firmware's other bits with it).
   Model o;
   o.gversion = 0x3138302a;
   TestHal ho{o};
   const SwitchResult so = hostSwitch(ho, HostPolicy{});
-  CHECK(so.ok && so.gctlReset && o.timeUs >= 150000);
-  CHECK(backToDevice(ho, so, HostPolicy{}).gctlReset);
+  CHECK(so.ok && so.gctlReset && o.timeUs >= 150000 && so.resumeHsSet && (o.guctl1 & kGuctl1ResumeOpmodeHsHost));
+  int coreReset = -1, bitStore = -1;
+  for (size_t i = 0; i < o.stores.size(); ++i) {
+    if (o.stores[i].first == kDwc3 + kGctl && (o.stores[i].second & kGctlCoreSoftReset)) coreReset = int(i);
+    if (o.stores[i].first == kDwc3 + kGuctl1) bitStore = int(i);
+  }
+  CHECK(coreReset >= 0 && bitStore > coreReset);
+  const size_t backFrom = o.stores.size();
+  const BackResult bo = backToDevice(ho, so, HostPolicy{});
+  CHECK(bo.gctlReset && bo.hostBitsRestored && o.guctl1 == so.found.guctl1 && storesTo(o, kDwc3 + kGuctl1, backFrom) == 1);
   Model p;
   p.gversion = 0x3138302a;
   TestHal hp{p};
@@ -514,6 +543,74 @@ void testSwitch()
   const SwitchResult ss = hostSwitch(hs, HostPolicy{});
   CHECK(ss.ok && !ss.wasRunning && ss.devHalted && ss.csftrst);
   CHECK(clean(s));
+}
+
+// GUCTL1.RESUME_OPMODE_HS_HOST: the loan's bit (Linux's snps,resume-hs-terminations rule for this board), stored at the switch
+// and as found again at the return; a setting, never a gate.
+void testResumeHs()
+{
+  // Set as found (the firmware, or Linux before us, left it): no GUCTL1 store there or back; the unrelated bits stay.
+  Model kept;
+  kept.guctl1 = 0x81000000u | kGuctl1ResumeOpmodeHsHost;
+  TestHal hk{kept};
+  const SwitchResult sk = hostSwitch(hk, HostPolicy{});
+  const BackResult bk = backToDevice(hk, sk, HostPolicy{});
+  CHECK(sk.ok && !sk.resumeHsSet && bk.ok && bk.hostBitsRestored);
+  CHECK(kept.guctl1 == (0x81000000u | kGuctl1ResumeOpmodeHsHost) && storesTo(kept, kDwc3 + kGuctl1) == 0);
+  CHECK(clean(kept));
+
+  // The policy off: the switch leaves GUCTL1 alone.
+  Model off;
+  TestHal ho{off};
+  HostPolicy noBit;
+  noBit.resumeHsTerminations = false;
+  const SwitchResult so = hostSwitch(ho, noBit);
+  CHECK(so.ok && !so.resumeHsSet && off.guctl1 == 0x81000000 && storesTo(off, kDwc3 + kGuctl1) == 0);
+  CHECK(backToDevice(ho, so, noBit).hostBitsRestored);
+
+  // A bus fault (GUCTL1 reads all ones): nothing stored there or back, nothing owed; the switch still reaches host mode.
+  Model fault;
+  fault.guctl1Fault = true;
+  TestHal hf{fault};
+  const SwitchResult sf = hostSwitch(hf, HostPolicy{});
+  CHECK(sf.ok && !sf.resumeHsSet && sf.found.guctl1 == ~0u && storesTo(fault, kDwc3 + kGuctl1) == 0);
+  const BackResult bf = backToDevice(hf, sf, HostPolicy{});
+  CHECK(bf.ok && bf.hostBitsRestored && storesTo(fault, kDwc3 + kGuctl1) == 0);
+  CHECK(clean(fault));
+
+  // One store at the switch, the last one, carrying nothing but the bit: the two unrelated bits read as found.
+  Model one;
+  TestHal hn{one};
+  const SwitchResult sn = hostSwitch(hn, HostPolicy{});
+  CHECK(sn.ok && storesTo(one, kDwc3 + kGuctl1) == 1 && one.stores.back().first == kDwc3 + kGuctl1);
+  CHECK(one.stores.back().second == (0x81000000u | kGuctl1ResumeOpmodeHsHost));
+
+  // The return writes the word as the switch found it (the GUCTL rule), one store, whatever GUCTL1 reads then: a bit that changed
+  // during the loan, a register that ignores the store (reported: the device role is not refused), one that cannot be read.
+  Model other;
+  TestHal hr{other};
+  const SwitchResult sr = hostSwitch(hr, HostPolicy{});
+  other.guctl1 |= 1u << 16;
+  const size_t backFrom = other.stores.size();
+  const BackResult br = backToDevice(hr, sr, HostPolicy{});
+  CHECK(br.ok && br.hostBitsRestored && storesTo(other, kDwc3 + kGuctl1, backFrom) == 1 && other.guctl1 == sr.found.guctl1);
+  CHECK(other.stores[backFrom + 4].first == kDwc3 + kGuctl1 && other.stores[backFrom + 4].second == sr.found.guctl1);
+
+  Model stuck;
+  TestHal hs{stuck};
+  const SwitchResult st = hostSwitch(hs, HostPolicy{});
+  stuck.guctl1ReadOnly = true;
+  const BackResult bs = backToDevice(hs, st, HostPolicy{});
+  CHECK(bs.ok && !bs.hostBitsRestored && storesTo(stuck, kDwc3 + kGuctl1) == 2 && (stuck.guctl1 & kGuctl1ResumeOpmodeHsHost));
+  Model blind;
+  TestHal hb{blind};
+  const SwitchResult sb = hostSwitch(hb, HostPolicy{});
+  blind.guctl1Fault = true;
+  const BackResult bb = backToDevice(hb, sb, HostPolicy{});
+  CHECK(bb.ok && !bb.hostBitsRestored && storesTo(blind, kDwc3 + kGuctl1) == 2);
+  blind.guctl1Fault = false;
+  CHECK(blind.guctl1 == sb.found.guctl1);
+  CHECK(clean(stuck) && clean(blind));
 }
 
 void testGates()
@@ -832,6 +929,7 @@ int main()
   }
 
   testSwitch();
+  testResumeHs();
   testGates();
   testXhci();
   testXhciEdges();

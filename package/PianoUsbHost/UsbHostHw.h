@@ -73,6 +73,12 @@ constexpr uint32_t kGevntSizIntMask = 1u << 31;
 constexpr uint32_t kGuctlHstInAutoRetry = 1u << 14;
 constexpr uint32_t kDwc31Version190a = 0x3139302a;
 constexpr uint32_t kIpDwc3 = 0x5533, kIpDwc31 = 0x3331, kIpDwc32 = 0x3332;   // GSNPSID[31:16]
+// GUCTL1 (+0xc11c) bit 10 RESUME_OPMODE_HS_HOST (LNX core.h/core.c): in host mode the core drops TERMSEL, XCVRSEL and OPMODE
+// before a U3/L2 resume ends, so the first packets after it can go out with a bad CRC5 (a transaction error, a reset and a new
+// enumeration of the device); the bit keeps the high-speed terminations. dwc3's core init stores read | bit when the board's DT has
+// snps,resume-hs-terminations (the sm8750 USB node does: the controller is paired with the M31 eUSB2 PHY, whose host-mode USB 2
+// L1/L2 resume needs it); it is never cleared again, for neither role.
+constexpr uint32_t kGuctl1 = 0xc11c, kGuctl1ResumeOpmodeHsHost = 1u << 10;
 
 // ------------------------------------------------------------------------------------- host mode: xHCI side (XHCI 1.2, LNX)
 // Operational registers beyond the survey's (from CAPLENGTH): the command ring control, the device context base array, CONFIG.

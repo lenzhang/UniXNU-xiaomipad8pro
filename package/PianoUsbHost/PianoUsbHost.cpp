@@ -747,6 +747,14 @@ HostPolicy policy()
   return p;
 }
 
+// What the switch did about GUCTL1.RESUME_OPMODE_HS_HOST (a setting of the loan, read back; not a gate).
+const char *resumeHsWord(const SwitchResult &sw, const HostPolicy &policy)
+{
+  if (!policy.resumeHsTerminations) return "off (policy)";
+  if (!sw.resumeHsSet) return (sw.found.guctl1 & kGuctl1ResumeOpmodeHsHost) ? "set as found (kept)" : "not set";
+  return (sw.now.guctl1 & kGuctl1ResumeOpmodeHsHost) ? "set for the loan (clear as found)" : "stored, does not read back";
+}
+
 bool hostSwitchLogged(SwitchResult &sw)
 {
   if (!gHostDeadline || nowMs() >= gHostDeadline) {
@@ -757,15 +765,17 @@ bool hostSwitchLogged(SwitchResult &sw)
   sw = hostSwitch(gHal, policy());
   const CoreWords &f = sw.found, &n = sw.now;
   note("host switch: %s GSNPSID %08x GVERSION %08x; found GCTL %08x (PRTCAPDIR %u) DCTL %08x (run/stop %u, halted %u in %u us) GEVNTSIZ "
-       "%08x, override %u of 3, UTMI as PIPE %u; DCTL.CSFTRST %s in %u us, GCTL soft reset %s",
+       "%08x, GUCTL1 %08x, override %u of 3, UTMI as PIPE %u; DCTL.CSFTRST %s in %u us, GCTL soft reset %s",
        ipName(sw.gsnpsid), sw.gsnpsid, sw.gversion, f.gctl, prtcap(f.gctl), f.dctl, sw.wasRunning, sw.devHalted, sw.haltUs, f.gevntsiz,
+       f.guctl1,
        unsigned((f.qsHs & pianohw::kQsUtmiOtgVbusValid) != 0) + unsigned((f.qsHs & pianohw::kQsSwSessvldSel) != 0) +
            unsigned((f.qsSs & pianohw::kQsLane0PwrPresent) != 0),
        unsigned(utmiAsPipeBits(f.qsGeneral)), sw.csftrst ? "cleared" : "-", sw.csftrstUs, sw.gctlReset ? "pulsed 100 ms" : "not needed");
-  note("host switch: now GCTL %08x (PRTCAPDIR %u) GSTS %08x (CURMOD %u after %u us) GUSB2PHYCFG %08x GUSB3PIPECTL %08x GUCTL %08x; "
-       "QSCRATCH general %08x hs %08x ss %08x; %u stores (%u QSCRATCH, each after the clocks read on): %s",
-       n.gctl, prtcap(n.gctl), n.gsts, n.gsts & 3u, sw.curmodUs, n.gusb2, n.gusb3, n.guctl, n.qsGeneral, n.qsHs, n.qsSs, sw.stores,
-       sw.glueStores, sw.ok ? "host mode" : sw.why);
+  note("host switch: now GCTL %08x (PRTCAPDIR %u) GSTS %08x (CURMOD %u after %u us) GUSB2PHYCFG %08x GUSB3PIPECTL %08x GUCTL %08x "
+       "GUCTL1 %08x; QSCRATCH general %08x hs %08x ss %08x; %u stores (%u QSCRATCH, each after the clocks read on): %s",
+       n.gctl, prtcap(n.gctl), n.gsts, n.gsts & 3u, sw.curmodUs, n.gusb2, n.gusb3, n.guctl, n.guctl1, n.qsGeneral, n.qsHs, n.qsSs,
+       sw.stores, sw.glueStores, sw.ok ? "host mode" : sw.why);
+  note("host switch: GUCTL1.RESUME_OPMODE_HS_HOST %s", resumeHsWord(sw, policy()));
   if (!sw.ok) stage(-10, sw.why);
   return sw.ok;
 }
@@ -934,10 +944,11 @@ bool hostEnd(Probe *pr, const SwitchResult &sw, bool back)
   }
   stage(20, "back to device mode (piano-usbhost-back)");
   const BackResult b = backToDevice(gHal, sw, policy());
-  note("back: GCTL %08x (PRTCAPDIR %u) GUSB2PHYCFG %08x GUSB3PIPECTL %08x GUCTL %08x QSCRATCH hs %08x ss %08x; GCTL soft reset %u, "
-       "override restored %u; %u stores: %s",
-       b.now.gctl, prtcap(b.now.gctl), b.now.gusb2, b.now.gusb3, b.now.guctl, b.now.qsHs, b.now.qsSs, b.gctlReset, b.overrideRestored,
-       b.stores, b.ok ? "device role (PianoDwc3's takeover programs the rest)" : b.why);
+  note("back: GCTL %08x (PRTCAPDIR %u) GUSB2PHYCFG %08x GUSB3PIPECTL %08x GUCTL %08x GUCTL1 %08x QSCRATCH hs %08x ss %08x; GCTL soft "
+       "reset %u, override restored %u, the loan's host bits as found %u; %u stores: %s",
+       b.now.gctl, prtcap(b.now.gctl), b.now.gusb2, b.now.gusb3, b.now.guctl, b.now.guctl1, b.now.qsHs, b.now.qsSs, b.gctlReset,
+       b.overrideRestored, unsigned(b.hostBitsRestored), b.stores,
+       b.ok ? "device role (PianoDwc3's takeover programs the rest)" : b.why);
   if (!b.ok) stage(-20, b.why);
   return b.ok;
 }
