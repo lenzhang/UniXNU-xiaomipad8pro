@@ -577,9 +577,11 @@ def main():
                 assert (alternate_pad['rollback']['image'], alternate_pad['rollback']['sha256']) == (old_esp.name, old_pins['new'])
             else:
                 # The predecessor itself rolled back to its own installed predecessor (Step 3.6.27 on): the table's, or an
-                # earlier step's for a unit built with --predecessor-step (pad2's S36p29 rolls back to S36p26).
-                held = re.fullmatch(rf'esp-s36p(\d+)-{pad}-k[0-9a-f]{{8}}(-ci\d+)?(-pathb)?\.img', alternate_pad['rollback']['image'])
-                assert held and int(held[1]) <= PREDECESSOR_TABLE[int(alternate_step)], alternate_pad['rollback']['image']
+                # earlier step's for a unit built with --predecessor-step (pad2's S36p29 rolls back to S36p26), or, for a
+                # respin over its own step (pad2's S36p29b over S36p29), an image of that step under another KC tag.
+                held = re.fullmatch(rf'esp-s36p(\d+)-{pad}-(k[0-9a-f]{{8}}(?:-ci\d+)?)(-pathb)?\.img', alternate_pad['rollback']['image'])
+                assert held and (int(held[1]) <= PREDECESSOR_TABLE[int(alternate_step)] or
+                                 (held[1] == alternate_step and held[2] != alternate_pins['tag'])), alternate_pad['rollback']['image']
                 assert alternate_pins['tag'] != tag or alternate_step != str(args.step), 'a respin needs a new KC tag'
             old_pins['live_esps'][alternate_step] = {'image': alternate_esp.name, 'sha256': alternate_pad['new']}
         admissible = old_pins['live_esps'].values() if alternate else (
