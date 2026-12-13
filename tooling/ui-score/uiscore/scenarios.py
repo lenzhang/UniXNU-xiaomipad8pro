@@ -246,6 +246,8 @@ def stage_aerials(run, assets_dir):
     run.pad.run(f"/bin/mkdir -p {shlex.quote(vdir)}")
     for aid, fname in AERIAL_FILES.items():
         dst = f"{vdir}/{aid}.mov"
+        if dst in run.added_aerials:
+            continue
         if run.pad.run(f"/bin/test -e {shlex.quote(dst)}").returncode == 0:
             run.log(f"  aerial {aid} already on the pad: kept, not removed later")
             continue
