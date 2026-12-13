@@ -295,6 +295,44 @@ static int64_t driveUntil(Loop &l, int32_t t, uint64_t fromMs, uint32_t durMs, u
   CHECK(g.khz(g.limit()) == kClampKhz[d]);  // ordinary clamp restored after recovery
 }
 
+// Production ordering: both domains' inputs are available before c0 and c1 requests are planned.
+[[gnu::noinline]] static void testSameSampleCoupling(unsigned hot, int32_t t)
+{
+  static Governor g[2];
+  GovernorConfig gc;
+  ThermalInput in[2] = {{true, -100, -20, false, 850}, {true, -100, -20, false, 850}};
+  const unsigned cool = 1 - hot;
+  for (unsigned d = 0; d < 2; ++d) {
+    g[d].init(CpuMode::govern, gc, kOpp[d], 16, 15, 15);
+    g[d].setJunctionStages(kDefault);
+    g[d].setJunctionClampKhz(kClampKhz[d]);
+    g[d].setProportionalJunction(true);
+  }
+  const auto poll = [&](uint64_t ms) {
+    for (unsigned d = 0; d < 2; ++d) g[d].thermal(in[d], ms, &g[1 - d].junction());
+  };
+  in[hot] = {true, 29, 109, false, 979};
+  poll(0);
+  CHECK(g[cool].limit() == 15);
+  in[hot] = {true, t - 950, t - 870, false, t};
+  poll(5);
+  const uint32_t share = t >= kDefault.clampEnter ? kCriticalPermille : staticPermille(t);
+  const unsigned cap = ceilingLevel(kOpp[cool], 16, share, false, 0);
+  const unsigned ceiling = g[cool].ceiling(PowerSource::external);
+  bool snapped = false;
+  const unsigned target = schedutil::pollTarget(0, ceiling, true, 900, g[cool].limit() == 15, snapped);
+  std::printf("junction c%u at %d dC: c%u ceiling %u kHz, expected %u kHz, saturated target %u kHz\n",
+              hot, t, cool, g[cool].khz(ceiling), g[cool].khz(cap), g[cool].khz(target));
+  CHECK(ceiling == cap && g[cool].junctionPermille() == share);
+  CHECK(!snapped && target <= cap);
+  CHECK(g[cool].enforce(PowerSource::external, true) == cap);
+  poll(10);
+  CHECK(g[cool].limit() == cap);
+  in[cool].valid = false;
+  poll(15);
+  CHECK(g[cool].limit() == 0);
+}
+
 [[gnu::noinline]] static void testGovernor()
 {
   static Governor g, peer;
@@ -500,6 +538,8 @@ int main()
     for (bool cut : {false, true})
       for (bool already : {false, true})
         for (uint32_t poll : {5u, 100u}) testClampFault(d, cut, already, poll);
+  for (unsigned hot : {0u, 1u})
+    for (int32_t t : {980, 1010, 1030}) testSameSampleCoupling(hot, t);
   testPlant();
   std::printf("junction_host: %u checks, %u failures\n", checks, failures);
   return failures ? 1 : 0;
