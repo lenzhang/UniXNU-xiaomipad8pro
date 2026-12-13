@@ -142,22 +142,20 @@ void Summary::add(const Batch& batch, std::span<const uint64_t> ticks)
             return;
         }
     }
-    if (!delta(ticks.front(), ticks.back())) {
+    // The BR queue is ordered across IBs as well. A counter reset
+    // between submissions invalidates this IB and breaks the gap chain.
+    const auto gap_ticks = contiguous ? delta(previous_end, ticks.front()) : 0;
+    const auto duration = delta(ticks.front(), ticks.back());
+    if (!duration || gap_ticks >= period / 2) {
         contiguous = false;
         ++invalid;
         return;
     }
-    if (contiguous) {
-        const auto elapsed = delta(previous_end, ticks.front());
-        if (elapsed < period / 2) {
-            gap += elapsed;
-            span += elapsed;
-        }
-    }
     contiguous = true;
     ++ibs;
     previous_end = ticks.back();
-    span += delta(ticks.front(), ticks.back());
+    gap += gap_ticks;
+    span += gap_ticks + duration;
 
     size_t next = 0, first = 0;
     uint64_t group_ticks = 0;

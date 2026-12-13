@@ -104,6 +104,23 @@ static void aggregation()
     later.fill(0);
     s.add(group, later);
     CHECK(s.invalid == 2 && s.ibs == 2 && s.rows[a].launches == 4);
+
+    // Consecutive BR submissions share one counter timeline. A reset
+    // between two internally monotonic IBs must not look like a zero gap.
+    const timing::Batch single{{P::start, P::launch, P::issued, P::end}, {a}};
+    timing::Summary fifo;
+    fifo.add(single, std::array<uint64_t, 4>{period - 40, period - 30, period - 20, period - 10});
+    fifo.add(single, std::array<uint64_t, 4>{5, 10, 15, 20}); // valid wrap across IBs
+    fifo.add(single, std::array<uint64_t, 4>{20, 25, 30, 35}); // same tick
+    CHECK(fifo.ibs == 3 && fifo.invalid == 0 && fifo.span == 75 && fifo.gap == 15);
+    fifo.add(single, std::array<uint64_t, 4>{34, 39, 44, 49});
+    CHECK(fifo.ibs == 3 && fifo.invalid == 1 && fifo.span == 75 && fifo.gap == 15);
+    CHECK(fifo.rows[a].launches == 3 && fifo.shader == 40);
+    fifo.add(single, std::array<uint64_t, 4>{60, 65, 70, 75}); // no gap over rejected IB
+    CHECK(fifo.ibs == 4 && fifo.invalid == 1 && fifo.span == 90 && fifo.gap == 15);
+    const uint64_t ambiguous = 75 + period / 2;
+    fifo.add(single, std::array<uint64_t, 4>{ambiguous, ambiguous + 1, ambiguous + 2, ambiguous + 3});
+    CHECK(fifo.ibs == 4 && fifo.invalid == 2 && fifo.rows[a].launches == 4);
 }
 
 // The mock only publishes the ticks when the fence retires. Exercise a
