@@ -501,6 +501,12 @@ view. Hazard tracking shifts the GPU and host ranges together. Descriptor
 bounds, same-launch alias selection, resource retention, host publication
 and UCHE mapping history still use the original views.
 
+Unrolling a bounded reduction can expose adjacent shared-memory reads after
+ir3 has finished its normal vectorization pass. The compiler looks for these
+reads again after unrolling. It joins at most four contiguous, word-aligned
+32-bit components with no access flags. Strided reads remain separate and
+the arithmetic order and synchronization points stay intact.
+
 By default tile exchanges keep the five-word (20-byte) record stride.
 Set `PIANO_DIRECT_PACK_TILE_PAYLOAD=1` before process startup to try
 four-word records. Only the exact value `1` enables packing. The native

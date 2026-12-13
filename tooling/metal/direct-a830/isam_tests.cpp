@@ -33,6 +33,7 @@ struct Shader {
 struct Opcodes {
     unsigned isam = 0, ldib = 0, ldg = 0, stg = 0;
     unsigned fences = 0, barriers = 0, shared_loads = 0, mads = 0;
+    unsigned shared_scalar = 0, shared_quad = 0;
     unsigned half_adds = 0, half_products = 0;
     unsigned outstanding = 0, peak_reads = 0, load_branches = 0;
     unsigned global_atom = 0, xor_reads = 0, back_edges = 0;
@@ -70,6 +71,8 @@ Opcodes inspect(const piano_direct_shader& shader)
         op.fences += has("fence.");
         op.barriers += has("bar.g");
         op.shared_loads += has("ldl.");
+        op.shared_scalar += has("ldl.u32 ") && line.ends_with(", 1");
+        op.shared_quad += has("ldl.u32 ") && line.ends_with(", 4");
         op.mads += has("mad.f32");
         // Cat2 can convert the result. Check for an actual half source.
         const auto comma = line.find(',');
@@ -194,7 +197,11 @@ void check_air(std::span<const uint8_t> air, const Fixture& fixture,
         for (const auto& op : {cached, global}) {
             REQUIRE(op.fences == 1 && op.barriers == 1);
             REQUIRE(op.peak_reads >= 2 && !op.load_branches);
-            REQUIRE(op.mads > 1 && op.shared_loads == 2 * op.mads);
+            REQUIRE(op.mads == 8);
+            REQUIRE(op.shared_quad == 2);
+            REQUIRE(op.shared_scalar == 8);
+            REQUIRE(op.shared_loads == op.shared_scalar + op.shared_quad);
+            REQUIRE(op.shared_scalar + 4 * op.shared_quad == 2 * op.mads);
         }
     }
     if (fixture.read_slots) {

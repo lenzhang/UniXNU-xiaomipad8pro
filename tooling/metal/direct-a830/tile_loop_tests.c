@@ -279,6 +279,32 @@ count_ops(nir_builder *b, nir_intrinsic_op op)
    return count;
 }
 
+static void
+check_tile_vectors(unsigned words, unsigned stride, bool ordered, unsigned split, unsigned expected)
+{
+   nir_builder b = fixture();
+   nir_def *base = nir_ishl_imm(&b, nir_load_local_invocation_index(&b), 6);
+   nir_def *sum = nir_imm_int(&b, 0);
+   for (unsigned i = 0; i < words; ++i) {
+      if (i == split)
+         barrier(&b, nir_var_mem_shared);
+      nir_def *v = nir_load_shared(&b, 1, 32, base, .base = stride * i, .align_mul = 4,
+                                   .access = ordered ? ACCESS_VOLATILE : 0);
+      sum = nir_iadd(&b, sum, v);
+   }
+   nir_store_shared(&b, sum, base, .base = 8192, .align_mul = 4);
+   const nir_load_store_vectorize_options opts = {
+      .modes = nir_var_mem_shared,
+      .callback = can_join_tile_reads,
+   };
+   nir_opt_load_store_vectorize(b.shader, &opts);
+   nir_validate_shader(b.shader, "vectorized shared reads");
+   CHECK(count_ops(&b, nir_intrinsic_load_shared) == expected);
+   CHECK(count_ops(&b, nir_intrinsic_store_shared) == 1);
+   CHECK(count_ops(&b, nir_intrinsic_barrier) == (split < words));
+   ralloc_free(b.shader);
+}
+
 enum join_case { STRAIGHT_JOIN, EXIT_JOIN, BACKEDGE_JOIN, MERGED_JOIN, WITH_READ, WITH_WRITE,
                  WITH_VOTE, FIRST_GLOBAL, SECOND_GLOBAL, NO_FIRST };
 
@@ -2350,6 +2376,10 @@ int main(void)
    check_private(2, 65535, nir_op_ult, 16);
    check_chain(512, true);
    check_chain(511, false);
+   check_tile_vectors(8, 4, false, 8, 2);
+   check_tile_vectors(8, 32, false, 8, 8);
+   check_tile_vectors(4, 4, true, 4, 4);
+   check_tile_vectors(4, 4, false, 2, 2);
    for (enum active_case kind = EQUAL; kind <= WRONG_GUARD; ++kind)
       check_active(kind);
    for (enum frame_case kind = OFFSET; kind <= TAIL; ++kind)
