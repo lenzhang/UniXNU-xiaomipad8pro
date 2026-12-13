@@ -1492,3 +1492,57 @@ every status poll planned the Type-C class and the PD class in turn (charge curr
 decision reported the type's class and recomputed the ladder stage without a contract. A held decision now keeps the class
 and the stage of the decision whose limits it holds. The replay runs the captured order (`NineCaptured`) and the state after
 a withdrawal in the captured order; the input at 9 V is the request's own 1600 mA (14.4 W).
+
+### 31. A sample that could not be taken is no observation (2026-12-13; host-tested on a captured sequence, not run)
+
+Third capture, the same day (the first build whose 9 V session holds: 9.5 W in, the battery charging). Two defects, one rule.
+
+**The drop.** 45 s into the 9 V session one decision's safety sample did not read one byte: pack B's ISC alert
+(`buck-safety: seq=2034 valid=0x17`; the sample before and the one 9 ms later read `0x1f`; one miss in 2034 decisions, no
+alert). `GaugeAlerts::complete()` wanted all four alert bytes from the same sample, so `PIANO_CHG_SAFE_DTPT` was missing for
+that decision, the 9 V session's health gate closed (`fallback=2`) and the driver wrote 0x21018 = 5000 itself. 9 V was back
+after 15 s, the 1600 mA input after 29 s.
+
+**The plan going back and forth.** The PPM sends a notification for every command it completes, so four for each 5 s status
+poll of the observer, and the same notification is how it reports a connector change. Until the CCI read that follows
+(7-8 ms) the observer withholds its snapshot (`piano_contract_fresh`). Each such window forced a decision (eight per poll,
+each with its own safety sample: six times the chances of a miss) that saw no contract. In a steady session §22's hold
+covered it; in a transition (the 500 mA barrier before the second 9 V request) the decisions planned "DCP/QC 1500 mA" and
+"PD 500 mA" in turn, cancelled each other's writes, and the power source's adapter was published as "Rp" and "PD contract"
+in turn on every poll.
+
+| step | Ubuntu (`xiaomi_mca.c`, `ucsi.c`, `ucsi_glink.c`) | ours | verdict |
+|---|---|---|---|
+| a notification arrives | `pmic_glink_ucsi_notify` reads CCI, `ucsi_notify_common` acts on its connector field, else completes the pending command | `ChargeContract.h` `notify_pending`, the CCI read, `connector_event` | same |
+| what consumers see until the CCI read | unchanged: the connector status and the power supply keep their values until GET_CONNECTOR_STATUS answers (`ucsi_handle_connector_change`) | was: no contract. Now `piano_contract_held`: the last validated snapshot, for at most `PIANO_CONTRACT_NOTIFY_GRACE_MS` (1000 ms) | fixed; bounded where the reference is not |
+| class of the source | the firmware's type, the last successful read (`xiaomi_mca_read_usb`) | `ChargeLink::fill` from the held snapshot | fixed |
+| decision on a command completion | none (the 2 s poll and change notifications) | `checkContract` / `receiveContract`: none on a held, unchanged snapshot | fixed |
+| 9 V session exits | `xiaomi_mca_hv_step`: wet port, no 9 V in the list, the bus out of 7.6-10 V | those plus health, 15-45 degC, pump off, LPD, DTPT, verify, float | stricter, kept |
+| an alert byte that cannot be read | `xiaomi_mca_dtpt_poll`: level 0, "as in both stock getters", every 5 s | was: unknown, 9 V withdrawn in that decision. Now the field's last successful reading (clear or alarm) for 10 s (`GaugeAlerts::kKeepMs`), then unknown | fixed; stricter than both |
+| a confirmed alert | the cell rows at 8/10 (`xiaomi_mca_dtpt_ma`) | a fault: 9 V withdrawn | stricter, kept |
+| real detach, real change of contract | after the status read | the CCI read that names the connector ends the held snapshot at once (a new generation) | same |
+| class hysteresis | none (the class is the firmware's type) | none added | same |
+
+The rule, at both places a sample is taken: the last validated observation stands for a bounded time, and anything observed
+ends it at once.
+
+- `piano_contract_held` / `piano_contract_status_held` (`ChargeContract.h`): the snapshot across an unresolved notification.
+  A connector event, a command or transport error, quarantine and the snapshot's own 15 s age end it. Used by
+  `ChargeLink::fill`, `checkContract`, `receiveContract`, the adapter publication and the `buck-contract` line. The policy's
+  `contract_notify_pending` is set only for a notification that outlives the grace; §22's hold is the second line from
+  there. Still on the strict form: the mode 2 PPS revoke, the pump session, the MiPPS start, the AC-gone path.
+- `GaugeAlerts::sampled(readValid, nowMs)`: a field whose read failed keeps its last successful reading for 10 s (two stock
+  periods). A byte that was read and is no level (above 3, all-ones after its rereads) is an observation and is never held
+  over; a held field keeps its alarm; a confirmed alarm on another field shows through a miss. `SafetyValid` in the log
+  stays what the sample read; `SafetyHeld` / `SafetyHolds` in the registry say what stood in and how often. The pump's
+  control byte follows the same rule in `PianoPower::sampleSafety`.
+
+No limit, threshold or table changed; `ChargePolicy.c` is untouched.
+
+Host tests: `tests/xiaomi_orig_replay_host.cpp` (the rig now takes a safety sample per decision and can fail one): the
+missed read at 9 V writes nothing and the session stays; reads failing for good withdraw 9 V after the bound; 30 s of
+polls at 9 V take 12 decisions instead of 54 and never change what the adapter is published from; a poll inside the
+barrier on the way back to 9 V changes no class and cancels nothing (before: 14 class changes, 8 back-and-forth plans); a
+real detach and a real change to 5 V end the snapshot 5 ms after the event; a notification that is never resolved is held
+for the grace only. With the grace and the keep switched off the same scenarios fail 1101 of 2410 checks.
+`tests/contract_host.cpp` and `tests/power_host.cpp` hold the two helpers' own cases.
