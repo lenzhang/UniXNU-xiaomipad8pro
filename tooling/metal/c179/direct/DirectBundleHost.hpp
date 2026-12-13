@@ -13,6 +13,7 @@ struct DirectHostStats {
     unsigned icdLoads = 0, legacy = 0, compute = 0, dispatches = 0, renders = 0, blits = 0;
     unsigned waits = 0, busy = 0;
     unsigned boImports = 0, boMaps = 0;
+    uint64_t boAllocatedBytes = 0;
     unsigned retired = 0, draws = 0, binDraws = 0, tiles = 0, resolves = 0, importedWrites = 0;
     unsigned dependencyBarriers = 0, cachedReadDispatches = 0, pipelinedDispatches = 0;
     unsigned scratchDispatches = 0, scratchChanges = 0;

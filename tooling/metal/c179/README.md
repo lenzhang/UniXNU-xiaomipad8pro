@@ -147,6 +147,17 @@ roots. The separate backing line counts successful Metal allocations and
 imports, heap roots (included in creations), and child views. Making a view
 does not import or map memory.
 
+The installed hybrid sets the WindowServer image reserve to 53 MiB. A native
+3200×2136 RGBA16Float target takes 53,848 KiB on A830. Keeping one block
+lets the runtime reuse its memory when the image recycler evicts a target.
+The existing address-space cap, pressure release and ten-second expiry
+still apply. Turnip keeps its separate 8 MiB large and 16 MiB small BO caches.
+The host suite runs `spare-client spare-limited spare-native` for a hybrid
+next to its `installed-direct` release file. Pass these three case names
+explicitly for a relocated installed hybrid. The tests count successful BO
+allocation bytes as four widths rotate through the image recycler, check
+the 52 MiB control and verify ordinary client defaults.
+
 For attribution, enable `PIANO_DIRECT_TRACE_COMPUTE=1`. The encoder, command
 and sync lines report encoding and host calls. Compare the hexadecimal
 `requested` and `isam` masks on each dispatch. `range_loss` and `alias_loss`

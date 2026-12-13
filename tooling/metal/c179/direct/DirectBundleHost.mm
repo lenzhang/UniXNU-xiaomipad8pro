@@ -1874,6 +1874,50 @@ void icbShareableCase(id<MTLDevice> device, const char* genericLibrary)
     puts("Hybrid imported a bit-20 no-copy buffer and submitted an AS8 ICB compute pipeline through Turnip");
 }
 
+// Alternate four different descriptors with equal padded requirements. Two images fit
+// in the object recycler. The next one needs a spare block after the first eviction.
+void compositorSpareCase(id<MTLDevice> device, std::string_view scenario)
+{
+    const bool client = scenario == "spare-client";
+    const bool limited = scenario == "spare-limited";
+    auto setting = [](const char* key) -> std::string_view {
+        const char* value = getenv(key);
+        return value ? value : "";
+    };
+    require(setting("TU_DARWIN_BO_CACHE_MB") == (client ? "16" : "8") &&
+            setting("TU_DARWIN_BO_CACHE_SMALL_MB") == (client ? "8" : "16"),
+            "Turnip BO budgets changed");
+    const auto reserve = setting("METAL2VULKAN_IMAGE_SPARE_MIB");
+    if (client) {
+        require(reserve.empty(), "compositor image reserve leaked to an app");
+        return;
+    }
+    constexpr uint64_t pixels = 3200 * 2136;
+    constexpr uint64_t bytes = pixels * 8;
+    const auto initial = readStats().boAllocatedBytes;
+    uint64_t warm = 0;
+    for (NSUInteger i = 0; i < 14; ++i) {
+        if (i == 6)
+            warm = readStats().boAllocatedBytes;
+        @autoreleasepool {
+            const NSUInteger width = 3200 - i % 4;
+            auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                width:width height:2136 mipmapped:NO];
+            desc.storageMode = MTLStorageModeMemoryless;
+            desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            id<MTLTexture> image = [device newTextureWithDescriptor:desc];
+            require(image && image.width == width && image.height == 2136 &&
+                    image.storageMode == MTLStorageModeMemoryless && image.pixelFormat == desc.pixelFormat,
+                    "invalid secondary composite target");
+        }
+    }
+    const auto hot = readStats().boAllocatedBytes - warm;
+    printf("Compositor BO bytes: warmup %llu, next eight targets %llu\n", warm - initial, hot);
+    require(warm - initial >= 2 * bytes, "no cold target allocation observed");
+    require(limited ? hot >= 7 * bytes : hot < bytes, "unexpected hot target allocation");
+    require(reserve == (limited ? "52" : "53"), "wrong compositor spare bound or ignored override");
+}
+
 void cyclesCase(id<MTLDevice> device, bool hybrid, std::string_view process)
 {
     const bool blender = process == "Blender";
@@ -1978,11 +2022,16 @@ int main(int argc, char** argv)
             const bool scanout = scenario == "bgra" || scenario == "hdr" || scenario == "msaa";
             constexpr std::string_view cyclesPrefix = "cycles-";
             const bool cycles = scenario.starts_with(cyclesPrefix);
+            const bool spare = scenario == "spare-native" || scenario == "spare-limited" || scenario == "spare-client";
             const bool hybrid = [NSFileManager.defaultManager fileExistsAtPath:
                 [@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/libvulkan_freedreno.dylib"]];
             const bool legacy = scenario == "hybrid-master" || scenario == "hybrid-default" ||
                                 scenario == "hybrid-render-disabled" ||
-                                scenario == "icb-shareable" || (cycles && hybrid);
+                                scenario == "icb-shareable" || (cycles && hybrid) || spare;
+            if (spare) {
+                require(hybrid, "the compositor spare test requires the installed hybrid");
+                setprogname(scenario == "spare-client" ? "PianoGpuBench" : "WindowServer");
+            }
             if (cycles)
                 setprogname(argv[5] + cyclesPrefix.size());
             auto setup = symbol<decltype(&piano_phase3_host_setup)>("piano_phase3_host_setup");
@@ -2006,6 +2055,8 @@ int main(int argc, char** argv)
                 return 0;
             }
             require(device != nil, "open c179 bundle over fake PianoA830");
+            if (spare)
+                compositorSpareCase(device, scenario);
             if (cycles)
                 cyclesCase(device, hybrid, scenario.substr(cyclesPrefix.size()));
             if (scenario == "cycles-Blender")

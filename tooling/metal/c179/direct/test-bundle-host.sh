@@ -40,6 +40,9 @@ case $# in
     if [ -f "$bundle/Contents/MacOS/libvulkan_freedreno.dylib" ]; then
         set -- bgra hdr mesh msaa mixed source generic-private enqueue unsupported timeout hybrid-default hybrid-master \
             hybrid-single-switch hybrid-render-disabled
+        if [ "$(cat "$bundle/../release" 2>/dev/null || true)" = installed-direct ]; then
+            set -- "$@" spare-client spare-limited spare-native
+        fi
     else
         set -- bgra hdr mesh msaa mixed source generic-private enqueue unsupported timeout pure-default master linked
     fi
@@ -48,6 +51,7 @@ case $# in
 esac
 run_bundle_case() {
     env -u PIANO_DIRECT_UCHE_BARRIER -u PIANO_METAL_DIRECT -u PIANO_METAL_DIRECT_COMPUTE -u PIANO_METAL_DIRECT_RENDER -u NMB_DEVICE_BASE_NSOBJECT \
+        -u METAL2VULKAN_IMAGE_SPARE_MIB -u TU_DARWIN_BO_CACHE_MB -u TU_DARWIN_BO_CACHE_SMALL_MB \
         -u PIANO_DIRECT_PIPELINE_DISPATCHES -u PIANO_DIRECT_PIPELINE_PASSES -u PIANO_DIRECT_COALESCE_COMMANDS \
         -u PIANO_DIRECT_ISOLATE_KERNELS -u PIANO_DIRECT_COMPUTE_DEPTH -u PIANO_DIRECT_MERGE_PASSES -u PIANO_DIRECT_MAX_DISPATCHES -u PIANO_DIRECT_MAX_ENCODER_DISPATCHES -u PIANO_DIRECT_FENCE_TIMEOUT_MS \
         DYLD_INSERT_LIBRARIES="$out/phase3-iokit.dylib" \
@@ -95,7 +99,8 @@ for scenario; do
             fi ;;
         xr10|real-mtldevice|heaps|vector-triad-source|mps-convolution|mps-matrix|mps-edge|mps-depthwise|mps-super-resolution) options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1) ;;
         icb-shareable) options=(NMB_DEVICE_BASE_NSOBJECT=1) ;;
-        cycles-*) options=() ;;
+        cycles-*|spare-native|spare-client) options=() ;;
+        spare-limited) options=(METAL2VULKAN_IMAGE_SPARE_MIB=52) ;;
     esac
     echo "$arch ${PIANO_BUNDLE_SANITIZE:-none} $test_name"
     # Keep MPSGraph's pipeline cache separate for the two devices.
