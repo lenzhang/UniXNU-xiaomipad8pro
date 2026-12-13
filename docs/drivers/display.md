@@ -35,8 +35,8 @@ one underrun or one DMA4 cursor update that did not latch. Such an event costs i
 
 | Event | What happens now |
 | --- | --- |
-| A flush that does not latch within `piano-dpu-latch` ms | The frame is dropped (`kPianoDpuFlipLatch`), the frame before it stays on the panel. The registers are put back on that frame with one more bounded flush (the settle), and the next flip is served as any other. |
-| The flip back to the boot framebuffer does not latch | Tried once more at once (the caller holds the boot framebuffer as shown either way); two misses are a drop. |
+| A flush that does not latch within `piano-dpu-latch` ms | The frame is dropped (`kPianoDpuFlipLatch`), the frame before it stays on the panel. The registers are put back on that frame with one more bounded flush (the settle), and the next flip is served as any other. A settle whose own program does not read back is not a drop: as before, the boot framebuffer back, flips off for the boot. |
+| The flip back to the boot framebuffer does not latch | Tried once more at once (the caller holds the boot framebuffer as shown either way); two misses are a drop. The registers hold the boot framebuffer's program until a frame start takes it and the pipes the frame shown until then, so that surface's next flip is a flush, never a reshow (which would leave the panel a frame behind). |
 | A DMA4 cursor update does not latch | Dropped the same way; a removal is tried once more first, because a refresh or mode transaction needs the plane really off. |
 | An underrun at a latch | Counted; the frame latched and stays (`kPianoDpuFlipShown`). |
 | The watch finds an underrun while a surface is shown | Counted at the first check; the second check in a row with one gives flips up. |
@@ -45,7 +45,10 @@ one underrun or one DMA4 cursor update that did not latch. Such an event costs i
 **Both ways out are bounded.** Eight drops in a row (the last within 2 s of the first; the window grows with `piano-dpu-latch`, a
 drop takes up to two timeouts) give flips up: the boot framebuffer goes back, the windows are let go, and the caller copies until a
 flip latches again. That flip is let through 1 s after the give-up, 2 s after a re-arm flip that dropped, then 4 s. Three dropped
-re-arm flips, or the fourth give-up of the boot, end flips for the boot as the old revert did.
+re-arm flips, or the fourth give-up of the boot, end flips for the boot as the old revert did. A frame that latched with an underrun
+counts as a drop. Only a flush of the base pipes that latched without one ends a streak: a frame flip, the flip back to the boot
+framebuffer, the RGB scaler flip, a direct flip, a re-arm flip. A DMA4 cursor's own latch and a reshow (no flush goes out) end
+nothing, so frames that underrun one after another give flips up at the eighth whether or not the cursor moves between them.
 
 **Ownership is unchanged.** The old buffer is not released before the new one latched: the dropped frame's window and the glyph its
 flush staged are held (never taken for another frame, never unmapped) until a latch of those pipes has passed.
@@ -53,14 +56,17 @@ flush staged are held (never taken for another frame, never unmapped) until a la
 **On a tablet, look for:**
 - at the start of serving: `B1b: a latch that does not come, or an underrun, drops that frame: 8 in a row within 2000 ms give flips up ...`
 - per event: `recovery: dropped: a flip did not latch (flush 00000003 after 50000 us): the frame before it latched again in .... us; 1 in a row of 8`
-  (or `NOT settled: what the flush can still reach stays mapped`), `recovery: an underrun at a flip: the frame stays on the panel; 1 in a row of 8`
+  (or `NOT settled: what the flush can still reach stays mapped`, or `NOT sound: its program did not read back`, followed by
+  `revert: the settle of a dropped request did not read back: ...` and `B1b off for the boot`),
+  `recovery: an underrun at a flip: the frame stays on the panel; 1 in a row of 8`
 - a give-up and its end: `recovery: gave up flips (1): ...`, `recovery: done in .... us: the boot framebuffer on the panel, the windows
   acknowledged and released; copies until a flip latches again`, then `recovery: flips back: the re-arm flip latched in .... us`
 - the summary's last line `recovery: dropped N frames (cursor M), underrun K frames stayed, settled A unsettled B; gave up G, re-armed R; serving`
-- `B1b off for the boot` only after a memory fault, a give-up whose own flush did not latch, three dropped re-arm flips or the fourth give-up.
+- `B1b off for the boot` only after a memory fault or a program that does not read back (a flip's, the flip back's, a settle's),
+  a give-up whose own flush did not latch, three dropped re-arm flips or the fourth give-up.
 
 Host tests: `package/PianoDpu/tests/dpu_flip_host.cpp` (`testSafety`, `testRecovery`, `testRecoveryOwnership`, `testRecoveryCursor`,
-`testRecoveryDirectVictim`). [dpu.md](dpu.md) §4.2 item 5 and its `piano-dpu-latch` / `piano-dpu-underrun` rows still describe the old revert.
+`testRecoveryDirectVictim`, `testUbwcRecovery`). [dpu.md](dpu.md) §4.2 item 5 and its `piano-dpu-latch` / `piano-dpu-underrun` rows still describe the old revert.
 
 ## Display sleep
 
