@@ -47,10 +47,13 @@ The Wave 2 Category B set (every reader verified in this checkout; exact spellin
   piano-wifi-cal=1                  cold-boot WLAN calibration (PianoWifi.cpp:431, ==1)
   piano-thermal-sleep-mask=1        a system sleep also masks the thermal threshold interrupts
                                     (PianoThermal.cpp:198, 0/1)
-  piano-cpuidle=1                   the idle loop's ret through PSCI CPU_SUSPEND (patches/k27 0061, 1..3;
-                                    the reference retention state 0x00000004; REQUIRED with the -pd
-                                    token: 0061's piano_cpuidle_init reads piano-cpuidle-pd only after
-                                    its piano-cpuidle gate - without it the pd token is dead)
+  piano-cpuidle=0                   WFI-only idle (2026-12-13, ANALYSIS-cpu3-idle-hang-s36p28-1213.md): level 1's
+                                    ret through PSCI CPU_SUSPEND (patches/k27 0061, retention state 0x00000004)
+                                    lost CPU 3 under Gunyah (S36p28 boot loop on pad1: no SGI or timer resumed
+                                    it for 27.7 s). Level 0 makes 0061's piano_cpuidle_init return before any
+                                    CPU_SUSPEND; back to 1 only with a PSCI design matching the reference
+                                    (OS-initiated mode + domain hierarchy) proven on an installed cold-boot
+                                    series. The -pd token below is dead at level 0 (read after the gate)
   piano-cpuidle-pd=0                ret NOT as a PSCI power-down (patches/k27 0061: ==1 sets StateType
                                     bit 30; 0 is also the compiled default). Pinned explicit =0 since
                                     2026-12-07 (REA-early-boot-freeze): pd=1's warm-reset return path
@@ -111,7 +114,7 @@ CAT_B_WAVE2 = (
     'piano-video-enc=1', 'piano-video-vt-enc=1', 'piano-video-enc-hevc=1',
     'piano-policy-powerkey-action=1', 'piano-policy-lid-sleep-ac=1',
     'piano-audio-duplex-hold=1', 'piano-bt-esco-hci=1', 'piano-dpu-smmu=3', 'piano-wifi-cal=1',
-    'piano-thermal-sleep-mask=1', 'piano-cpuidle=1', 'piano-cpuidle-pd=0', 'native-ufs-suspend=1',
+    'piano-thermal-sleep-mask=1', 'piano-cpuidle=0', 'piano-cpuidle-pd=0', 'native-ufs-suspend=1',
     'piano-sensors-persist=1',
 )
 # The names this profile re-values on the M2 line (name -> (installed value, wave-2 value)); the

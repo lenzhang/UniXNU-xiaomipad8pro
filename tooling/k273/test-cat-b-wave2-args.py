@@ -180,8 +180,10 @@ class CatBWave2Args(unittest.TestCase):
         # Codex P1 2026-12-02: piano-cpuidle-pd was on the line without piano-cpuidle. 0061's
         # piano_cpuidle_init returns at `level == 0 && probe == 0` BEFORE the pd read, and the pd
         # request applies at level 1: pd alone never initializes the idle loop, so nothing ran.
-        self.assertEqual(self.names.get('piano-cpuidle'), ['1'],
-                         'the pd token requires piano-cpuidle=1 on the line (the 0061 gate)')
+        # 2026-12-13 (ANALYSIS-cpu3-idle-hang-s36p28-1213.md): the line runs WFI-only idle, piano-cpuidle=0
+        # exactly once; the pd token stays (dead behind the level-0 gate) so the line keeps its shape.
+        self.assertEqual(self.names.get('piano-cpuidle'), ['0'],
+                         'piano-cpuidle exactly once as =0 (WFI-only idle: CPU_SUSPEND lost CPU 3 under Gunyah)')
         # 2026-12-07 (REA-early-boot-freeze): the daily line pins pd=0, the compiled default. pd=1 asked
         # for ret as a power-down (StateType bit 30) and Gunyah's warm-reset return intermittently left
         # CPU 4 without interrupts at <=2 s uptime on both pads; the reference retention path stays on.
@@ -199,15 +201,17 @@ class CatBWave2Args(unittest.TestCase):
     def test_pd0_is_the_one_change(self):
         # 2026-12-07: the fix is ONE token. With pd=1 put back, the line must have the predecessor's
         # shape: same word count, same byte lengths, and piano-cpuidle-pd the only differing name
-        # (piano-cpuidle=1 and every other token unchanged, so no budget moves).
+        # (every other token unchanged, so no budget moves). Since 2026-12-13 the idle level is 0 as well
+        # (piano-cpuidle=1 -> =0, the same byte length): compared against the pd=1, level-1 line.
         self.assertIn('piano-cpuidle-pd=0', self.words)
-        self.assertIn('piano-cpuidle=1', self.words, 'piano-cpuidle=1 stays: the idle switch is not the fix')
-        before = ['piano-cpuidle-pd=1' if w == 'piano-cpuidle-pd=0' else w for w in self.words]
+        self.assertIn('piano-cpuidle=0', self.words, 'WFI-only idle since 2026-12-13')
+        before = ['piano-cpuidle-pd=1' if w == 'piano-cpuidle-pd=0' else 'piano-cpuidle=1' if w == 'piano-cpuidle=0' else w
+                  for w in self.words]
         self.assertEqual(len(before), len(self.words), 'the token count is unchanged')
         self.assertEqual(len(' '.join(before).encode()), len(' '.join(self.words).encode()),
                          'the merged byte length is unchanged (=1 -> =0)')
         changed = sorted(boot_args.name_of(a) for a, b in zip(before, self.words) if a != b)
-        self.assertEqual(changed, ['piano-cpuidle-pd'], 'only the pd token differs from the pd=1 line')
+        self.assertEqual(changed, ['piano-cpuidle', 'piano-cpuidle-pd'], 'only the two idle tokens differ')
 
     def test_forbidden_absent(self):
         for name in w2.FORBIDDEN:
