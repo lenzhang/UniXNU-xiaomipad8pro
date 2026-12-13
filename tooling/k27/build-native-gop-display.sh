@@ -80,5 +80,28 @@ then
 else
   echo "NativeGopDisplay: IOSurface layout accessors unavailable; rejecting unverified layouts for direct scanout" >&2
 fi
+# The flip trace names a surface by IOSurface's id when the target's IOSurface defines getSurfaceID once; else by its address' low word.
+IOSURFACE_ID=0
+if python3 -B - "$D/tooling/kc" "$KC_BASE" <<'PYTHON'
+from pathlib import Path
+from struct import error as StructError
+import sys
+
+sys.path.insert(0, sys.argv[1])
+try:
+    from fileset_kc import Kernelcache
+    kc = Kernelcache(Path(sys.argv[2]).read_bytes())
+    symbols = kc.symbols(kc.macho('com.apple.iokit.IOSurface'))
+except (ImportError, OSError, ValueError, KeyError, StructError):
+    sys.exit(1)
+defined = [name for name, kind, _, _, value in symbols if kind & 0xef == 0x0f and value]
+sys.exit(defined.count('__ZNK9IOSurface12getSurfaceIDEv') != 1)
+PYTHON
+then
+  IOSURFACE_ID=1
+else
+  echo "NativeGopDisplay: IOSurface getSurfaceID unavailable; the flip trace names a surface by its address" >&2
+fi
 python3 "$D/tooling/k27/build-native-kext.py" NativeGopDisplay "$P/NativeGopDisplay.cpp" "$P/NativeGOPPresenter.cpp" \
-  -I "$CACHE" -D "PIANO_GOP_IOSURFACE_LAYOUT=$IOSURFACE_LAYOUT" -D "NATIVE_GOP_IOMFB_ABI=$(cat "$CACHE/abi")" --extra-flag=-Wframe-larger-than=384 --obj "${K27_OBJ:-k27-native-obj}"
+  -I "$CACHE" -D "PIANO_GOP_IOSURFACE_LAYOUT=$IOSURFACE_LAYOUT" -D "PIANO_GOP_IOSURFACE_ID=$IOSURFACE_ID" \
+  -D "NATIVE_GOP_IOMFB_ABI=$(cat "$CACHE/abi")" --extra-flag=-Wframe-larger-than=384 --obj "${K27_OBJ:-k27-native-obj}"

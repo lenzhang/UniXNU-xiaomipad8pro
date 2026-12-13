@@ -501,6 +501,45 @@ and the console's `damage:` and `period` lines. A/B: the same image with `DESK_E
 before (every frame whole, the tick while on). Proof: kernel_task's %CPU on the still desktop against the 38-60 % of the desk-dev runs,
 the `damage:` line's frames from their regions and their mean area, the `period` line's ticks near 0 while still.
 
+## 5d. The flip trace (2026-12-14)
+
+**Why.** The wallpaper switch flickered with the hardware cursor plane on (pad1, S36p28b, 2026-12-13) and the period's counters could
+not place it: every swap flipped, 0 copies, 0 boot-framebuffer returns, 0 refusals. What they lack is per present. So the built-in
+display keeps a ring of its last 256 presents to PianoDpu, always on, and counts four suspicious events per period. Diagnostics only:
+nothing of it changes what is presented.
+
+**One entry per PianoDpu call that could latch** (a frame offered, the boot framebuffer asked back, a cursor update, the cursor
+plane's removal, a direct present), written by the copy thread: the time once the call returned, the swap whose job presented, the
+kind (`base`, `cursor`, `both`, `boot`, `hide`), layer 0's surface id as offered and the one the previous latch showed, the CTL bits
+PianoDpu flushed and INTF1's frame counter at the latch (two out fields `PianoDpuFlipRequest` grew: `flushMask`, `latchFrame`), the
+latch wait, the swap's layer mask and each slot's kind as WindowServer handed it over, the cursor op (`s` show, `h` hide, `m` move,
+`i` image), the two results, and the flags. A surface is named by `IOSurface::getSurfaceID` where the target's IOSurface defines it,
+else by its address' low word.
+
+**Flags:** `L` latched; `B` the base differs from the previous latch's; `F` with `B`, the frame counter did not move since the previous
+base latch (two bases in one vsync; never counted while the counter was not seen to move); `C` a cursor-only present or a hide that
+flushed more than the cursor pipe (the mixer stages, the CTL: a show or a hide); `Y` the swap's slots other than the cursor's hold
+other kinds than the previous swap with layer 0 (a second layer arrived; a cursor coming and going is not a change); `R` at the swap's
+completion the surface it replaced was still the one scanned (what WindowServer gets back to draw in: the candidate of the flicker);
+`O` its own frame was (how a flipped swap completes, by design).
+
+**Reading it.** `sudo sysctl machdep.native_gop_flip_trace` prints one line per present, oldest first, after a first line with the
+ring's position and the period's counters; the text is formatted from a copy of the ring, under no lock. In the 10 s block:
+```
+NativeGopDisplay: flip trace: N presents (N base, N cursor-only, N both, N back to the boot framebuffer, N hides; N not shown), N swap completions;
+                  suspicious: N a surface the swap replaced still scanned at its completion, N a second base latched in one frame,
+                  N a cursor flush that took the mixer, N a layer set change (machdep.native_gop_flip_trace)
+```
+A wallpaper switch with the cursor plane on is read as: the `base` entries around it and their `B`/`F`, whether a `cursor` or `hide`
+entry with `C` sits between two bases, a `Y` on the first present of a swap that brought another layer, and any `R`. The ring holds
+seconds of cursor moves; `sysctl` right after the switch, or the period lines when it was later.
+
+**Limits.** The copy thread is the one writer; the family's gate only notes the waiting swap, the work loop judges its completion
+(its flags are ORed into the job's last present). A swap that completes at once is counted, not marked. Power operations (the display
+off and on) and the DP and fake displays are not in the ring. The jobs' info is a table of eight by the job's serial (the class is at
+its allocation bound): a job eight swaps in the queue's past presents as no swap's. Host tests: `tests/gop_flip_trace_host.cpp` (the
+wrap, the text's bound, each counter on its own, the table, the period counters).
+
 ## 6. Risks
 
 1. **WindowServer needs a Metal device. Natively there is none, and this blocks the desktop, not the display.** In the
