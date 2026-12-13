@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sun, 13 Dec 2026 09:18:00 +0800
+Subject: [PATCH] k27 0163: map the ARM PFZ and qualify EL0 SPECRES on Piano
+
+Keep FIFO and TPIDR helpers private to the linked text page. Preserve the
+CPU and cluster fields, fill unused words with BRK and synchronize code
+through the physical aperture before the first exec.
+
+SPDX-License-Identifier: APSL-2.0
+
+---
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index 342909e..826cdd3 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -72,7 +72,7 @@
+ #  PARAVIRT_BASE =  [ ]
+ #  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_io_compression_stats phys_write_acct config_service_port_info PARAVIRT_BASE ]
+ #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
+-#  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace config_task_suspend_stats ]
++#  MACH_DEV =       [ MACH_BASE config_arm_pfz config_io_accounting importance_trace config_task_suspend_stats ]
+ #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]
+ #  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_taskwatch config_preadopt_tg ]
+ #  SCHED_RELEASE =  [ SCHED_BASE ]
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+index a1c0cf5..800517d 100644
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -52,6 +52,8 @@
+ #include <arm/cpu_capabilities_public.h>
+ #if defined(ARM64_BOARD_CONFIG_BCM2837)
+ #include <arm64/piano_perflevel_policy.h>
++#include <arm/caches_internal.h>
++#include <pexpert/pexpert.h>
+ #endif
+ #include <arm/misc_protos.h>
+ #include <arm/rtclock.h>
+@@ -274,19 +276,23 @@ commpage_text_populate(void)
+ 	if (size_of_commpage_text == 0) {
+ 		panic("ARM comm page text section %s,%s missing", COMMPAGE_TEXT_SEGMENT, COMMPAGE_TEXT_SECTION);
+ 	}
+-	assert(size_of_commpage_text <= PAGE_SIZE);
+-	assert(size_of_commpage_text > 0);
++	if (size_of_commpage_text > PAGE_SIZE || size_of_commpage_text % sizeof(uint32_t)) {
++		panic("invalid ARM commpage text size %zu", size_of_commpage_text);
++	}
+
+ 	/* Get the size of the PFZ half of the comm page text section. */
+ 	size_of_pfz = &commpage_text_preemptible_functions - commpage_text_start;
+
+-	// Copy the code segment of comm page text section into the PFZ
+-	memcpy((void *) _COMM_PAGE64_TEXT_START_ADDRESS, (void *) commpage_text_start, size_of_commpage_text);
+-
+-	// Make sure to populate the rest of it with brk 666 so that undefined code
+-	// doesn't get  run
+-	memset((char *) _COMM_PAGE64_TEXT_START_ADDRESS + size_of_commpage_text, BRK_666_OPCODE,
+-	    PAGE_SIZE - size_of_commpage_text);
++	uint32_t *text = (uint32_t *)_COMM_PAGE64_TEXT_START_ADDRESS;
++	memcpy(text, commpage_text_start, size_of_commpage_text);
++	/* memset would replicate only the low byte of the instruction. */
++	for (size_t i = size_of_commpage_text / sizeof(*text); i < PAGE_SIZE / sizeof(*text); i++) {
++		text[i] = BRK_666_OPCODE;
++	}
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	/* Clean the writable alias and synchronize instruction fetch at the user VA. */
++	InvalidatePoU_IcacheRegion((vm_offset_t)text, PAGE_SIZE);
++#endif
+ #endif
+ }
+
+diff --git a/osfmk/arm/commpage/commpage_asm.s b/osfmk/arm/commpage/commpage_asm.s
+index 4a74130..17108af 100644
+--- a/osfmk/arm/commpage/commpage_asm.s
++++ b/osfmk/arm/commpage/commpage_asm.s
+@@ -265,7 +265,7 @@ _jump_table:				// 32 entry jump table, only 3 are used
+  *
+  * Returns 0 on success and non-zero value on failure
+  */
+-	.globl _pfz_trylock_and_enqueue
++	.private_extern _pfz_trylock_and_enqueue
+ 	.align 2
+ _pfz_trylock_and_enqueue:
+ 	ARM64_STACK_PROLOG
+@@ -315,7 +315,7 @@ Ltrylock_enqueue_exit:
+  *
+  * Returns -1 on failure, and the pointer on success (can be NULL)
+  */
+-	.globl _pfz_trylock_and_dequeue
++	.private_extern _pfz_trylock_and_dequeue
+ 	.align 2
+ _pfz_trylock_and_dequeue:
+ 	ARM64_STACK_PROLOG
+@@ -367,7 +367,7 @@ Ltrylock_dequeue_exit:
+  * rmw non-atomically would lead into the wrong core/cluster ID being
+  * written back into TPIDR_EL0 if preempted at the wrong time.
+  */
+-	.globl	_pfz_do_tpidr_el0_update
++	.private_extern _pfz_do_tpidr_el0_update
+ 	.align 2
+ _pfz_do_tpidr_el0_update:
+ 	ARM64_STACK_PROLOG
+@@ -394,7 +394,7 @@ _commpage_text_preemptible_functions:
+  * x1 = pointer to new elem to enqueue
+  * x2 = offset of link field inside element
+  */
+-	.globl _pfz_enqueue
++	.private_extern _pfz_enqueue
+
+ 	.align 2
+ _pfz_enqueue:
+@@ -450,7 +450,7 @@ Lenqueue_success:
+  * This function is not in the PFZ but calls out to a helper which is in the PFZ
+  * (_pfz_trylock_and_dequeue)
+  */
+-	.globl	_pfz_dequeue
++	.private_extern _pfz_dequeue
+ 	.align 2
+ _pfz_dequeue:
+ 	ARM64_STACK_PROLOG
+@@ -511,12 +511,13 @@ Ldequeue_success:
+  * rmw non-atomically would lead into the wrong core/cluster ID being
+  * written back into TPIDR_EL0 if preempted at the wrong time.
+  */
+-	.globl	_pfz_tpidr_el0_update
++	.private_extern _pfz_tpidr_el0_update
+ 	.align 2
+ _pfz_tpidr_el0_update:
+ 	ARM64_STACK_PROLOG
+ 	PUSH_FRAME
+
++	mov		x15, xzr		// No delayed preemption on entry
+ 	bl		_pfz_do_tpidr_el0_update
+
+ 	PREEMPT_SELF_THEN Lout
+@@ -559,7 +560,7 @@ _preempt_self:
+  * x0 = lock address
+  */
+ 	.align 2
+-	.globl _backoff
++	.private_extern _backoff
+ _backoff:
+ 	ARM64_STACK_PROLOG
+ 	PUSH_FRAME
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 700ebb6..f5b2fe7 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -12179,7 +12179,9 @@ pmap_create_commpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *kern
+ 	 */
+ 	ro_data_pa = data_pa;
+ #if CONFIG_ARM_PFZ
+-	(void) pmap_pages_alloc_zeroed(&text_pa, PAGE_SIZE, 0);
++	if (pmap_pages_alloc_zeroed(&text_pa, PAGE_SIZE, 0) != KERN_SUCCESS) {
++		panic("cannot allocate ARM commpage text");
++	}
+ #endif
+
+ #endif /* XNU_MONITOR */
+diff --git a/osfmk/arm64/machine_machdep.h b/osfmk/arm64/machine_machdep.h
+index c8ab67c..7038452 100644
+--- a/osfmk/arm64/machine_machdep.h
++++ b/osfmk/arm64/machine_machdep.h
+@@ -47,7 +47,12 @@
+
+ /* Mask and count of bits that are CPU-dependent instead of being restored from thread state. */
+ #define MACHDEP_TPIDR_CPU_DATA_MASK     (MACHDEP_TPIDR_CPUNUM_MASK | MACHDEP_TPIDR_CLUSTERID_MASK)
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++/* PFZ updates and context switches must preserve all eight cluster bits. */
++#define MACHDEP_TPIDR_CPU_DATA_COUNT    (MACHDEP_TPIDR_CLUSTERID_SHIFT + 8)
++#else
+ #define MACHDEP_TPIDR_CPU_DATA_COUNT    MACHDEP_TPIDR_CLUSTERID_SHIFT
++#endif
+ /* Count of bits that are restored from thread state. */
+ #define MACHDEP_TPIDR_THREAD_DATA_COUNT (64 - MACHDEP_TPIDR_CPU_DATA_COUNT)
+
