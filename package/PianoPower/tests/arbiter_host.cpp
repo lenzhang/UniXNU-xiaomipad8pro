@@ -181,8 +181,12 @@ static void testEpochsAndPan()
   bad[12] = 1;
   CHECK(!a.pan(bad.data(), 32, now));
   bad = pan(1);
-  bad[4] = 2;
+  bad[4] = 3;
   CHECK(!a.pan(bad.data(), 32, now));
+  // PMIC_GLINK_NOTIFY (type 2), the frame the SM8750 firmware actually sends, is a PAN.
+  auto notify = pan(1);
+  notify[4] = 2;
+  CHECK(a.pan(notify.data(), 32, now));
   // Pins: A/B refused, D needs mux 3, lanes policy filters.
   Arbiter b;
   b.ucsi(sample(1, now, true, kCableUfp, false), now);

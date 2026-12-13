@@ -8,7 +8,9 @@ namespace pianodp {
 
 inline PortEvent decodeLivePortEvent(const uint8_t *data, uint32_t length)
 {
-  if (!data || length != kNotifyBytes || le32At(data + 4) != 1 ||
+  // pmic_glink header type 1 or 2 (PMIC_GLINK_NOTIFY, what the SM8750 firmware sends for PANs; Linux does not gate on it).
+  const uint32_t type = data ? le32At(data + 4) : 0;
+  if (!data || length != kNotifyBytes || (type != 1 && type != 2) ||
       (le32At(data + 8) & 0xffffu) != kPanNotify) return {};
   return decodePortEvent(data, length);
 }

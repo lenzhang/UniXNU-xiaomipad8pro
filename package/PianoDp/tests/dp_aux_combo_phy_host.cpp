@@ -1357,6 +1357,12 @@ void testLiveConnector()
   pan[14] = 2;
   pan[20] = 0x43;
   CHECK(activeDpRoute(decodeLivePortEvent(pan, sizeof pan)) == activeDpRoute(plug));
+  // The real pad1 dock frame (2026-12-13): pmic_glink type 2 (PMIC_GLINK_NOTIFY), pin D, HPD high.
+  const uint8_t wire[32]{0x0c, 0x80, 0, 0, 2, 0, 0, 0, 0x16, 0, 1, 0xff, 0, 0, 0x03, 0x94, 0x09, 0x21, 0x01, 0xff, 0x04};
+  CHECK(decodeLivePortEvent(wire, sizeof wire).valid);
+  pan[4] = 3;
+  CHECK(!decodeLivePortEvent(pan, sizeof pan).valid);
+  pan[4] = 1;
   UsbcDpPanGate gate;
   bool changed = false;
   const auto first = gate.receive(pan, sizeof pan, changed);
