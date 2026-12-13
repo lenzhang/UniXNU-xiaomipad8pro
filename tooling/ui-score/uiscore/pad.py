@@ -52,7 +52,12 @@ class Pad:
                      f"ControlPath={self.ctl}", "-o", "ControlPersist=900", f"{user}@{host}"]
 
     def run(self, cmd, input=None, timeout=120, check=False, binary=False):
-        r = subprocess.run(self.base + [cmd], input=input, capture_output=True, timeout=timeout, text=not binary)
+        try:
+            r = subprocess.run(self.base + [cmd], input=input, capture_output=True, timeout=timeout, text=not binary)
+        except subprocess.TimeoutExpired:
+            if check:
+                raise
+            return subprocess.CompletedProcess(cmd, 124, "" if not binary else b"", "timeout")
         if check and r.returncode != 0:
             raise RuntimeError(f"pad command failed rc={r.returncode}: {cmd[:120]}: {(r.stderr or '')[:300]}")
         return r
