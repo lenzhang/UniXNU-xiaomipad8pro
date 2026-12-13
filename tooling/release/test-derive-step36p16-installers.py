@@ -280,13 +280,13 @@ remote_command() {{
         table = GENERATOR['INSTALLED_PREDECESSOR']
         self.assertEqual(table[26], 25)
         # Step 3.6.27 (pad1) follows the installed Step 3.6.26, Step 3.6.28 the installed Step 3.6.27; nothing follows it yet.
-        self.assertEqual((table[27], table[28]), (26, 27))
-        self.assertNotIn(28, set(table.values()))
+        self.assertEqual((table[27], table[28], table[29]), (26, 27, 28))
+        self.assertNotIn(29, set(table.values()))
         self.assertEqual(GENERATOR['FORWARD_BOOT_STEP'], 26)
         compose = (Path(__file__).parent / 'compose-step36p16.py').read_text()
         self.assertIn(f"'25': '{STEP25_SUM}'", compose)
-        self.assertIn('25: 23, 26: 25, 27: 26, 28: 27}', compose)
-        self.assertIn('25: 25, 26: 26, 27: 27, 28: 28}.get(args.step, 17)', compose)
+        self.assertIn('25: 23, 26: 25, 27: 26, 28: 27, 29: 28}', compose)
+        self.assertIn('25: 25, 26: 26, 27: 27, 28: 28, 29: 29}.get(args.step, 17)', compose)
 
 
 # The CHECK_ESP block of install-s36p15.sh as rename() and the KC-and-trust rewrite leave it for Step 3.6.26 (the

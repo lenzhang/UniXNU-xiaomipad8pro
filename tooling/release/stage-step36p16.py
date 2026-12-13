@@ -34,6 +34,7 @@ DIRECT_SOURCE_26 = '556ad9a3e91b1f0a95ee72b9e20c8af812057c03'
 DIRECT_SOURCE_27 = DIRECT_SOURCE_26
 # Step 3.6.28 (pad1) changes only the kernel collection (PianoPower): it carries the same producer.
 DIRECT_SOURCE_28 = DIRECT_SOURCE_27
+DIRECT_SOURCE_29 = DIRECT_SOURCE_28   # Step 3.6.29 (pad1): kexts and regress rows only
 BUNDLE = 'NativeAdrenoMetal.bundle'
 GPU_UNIT = 'gpu-nativeadrenometal'
 MACHOS = ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib', 'libvulkan_freedreno.dylib')
@@ -77,6 +78,7 @@ UNIFIED_EXECUTABLES = {
 }
 UNIFIED_EXECUTABLES[27] = UNIFIED_EXECUTABLES[26]
 UNIFIED_EXECUTABLES[28] = UNIFIED_EXECUTABLES[27]
+UNIFIED_EXECUTABLES[29] = UNIFIED_EXECUTABLES[28]
 # The signed Direct dylib that both bundles of a step carry, by release step. The producers of Step 3.6.22 and
 # Step 3.6.23 stage it beside the bundles as well.
 DIRECT_DYLIBS = {
@@ -88,12 +90,13 @@ DIRECT_DYLIBS = {
 }
 DIRECT_DYLIBS[27] = DIRECT_DYLIBS[26]
 DIRECT_DYLIBS[28] = DIRECT_DYLIBS[27]
+DIRECT_DYLIBS[29] = DIRECT_DYLIBS[28]
 # {release step: installed predecessor step}. A release reads the installed trust through --step<N>, where N is this
 # table's entry: the kit's ul-s36p<N>/live and K-s36p<N>.macho.trustcache. Step 3.6.24 was held at NO-GO and never
 # installed, so Step 3.6.25 follows the installed Step 3.6.23 through the same --step23 as Step 3.6.24, not the step
 # before it. Step 3.6.26 follows the installed Step 3.6.25 (its Path B ESPs) through --step25, and Step 3.6.27 the installed
 # Step 3.6.26 through --step26; Step 3.6.28 the installed Step 3.6.27 through --step27.
-INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27}
+INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27, 29: 28}
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
@@ -378,7 +381,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('predecessor', 'bundle_stage', 'bench_stage', 'out'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28), default=16)
+    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29), default=16)
     parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
     parser.add_argument('--step19', type=Path, help='verified Step 3.6.19 predecessor kit for Step 3.6.20')
     parser.add_argument('--step20', type=Path, help='verified Step 3.6.20 predecessor kit for Step 3.6.21')
@@ -388,6 +391,7 @@ def main():
     parser.add_argument('--step25', type=Path, help='verified Step 3.6.25 predecessor kit for Step 3.6.26')
     parser.add_argument('--step26', type=Path, help='verified Step 3.6.26 predecessor kit for Step 3.6.27')
     parser.add_argument('--step27', type=Path, help='verified Step 3.6.27 predecessor kit for Step 3.6.28')
+    parser.add_argument('--step28', type=Path, help='verified Step 3.6.28 predecessor kit (the installed S36p28b) for Step 3.6.29')
     parser.add_argument('--fastrpc-stage', type=Path, metavar='DIR',
                         help=f'Step 3.6.{FASTRPC_STEP} on: the _modver=1.0 FastRPC userland (SHA256SUMS inside) '
                         f'installed under {FASTRPC_DEST}')
@@ -677,7 +681,7 @@ def main():
     provenance = {'merge': {16: MERGE_91, 18: MERGE_101, 19: MERGE_103, 20: MERGE_114,
                             21: MERGE_127, 22: MERGE_132, 23: DIRECT_SOURCE_23, 24: DIRECT_SOURCE_24,
                             25: DIRECT_SOURCE_25, 26: DIRECT_SOURCE_26, 27: DIRECT_SOURCE_27,
-                            28: DIRECT_SOURCE_28}[args.step],
+                            28: DIRECT_SOURCE_28, 29: DIRECT_SOURCE_29}[args.step],
                   'bundle_files': {name: digest(path) for name, path in bundle_files.items()},
                   'mach_o': macho, 'turnip': {'patches': {path.name: digest(path) for path in patches}}}
     if args.step >= 19:

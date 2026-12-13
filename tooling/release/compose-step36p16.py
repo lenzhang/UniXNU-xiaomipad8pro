@@ -43,13 +43,14 @@ PREDECESSOR_STAGE_SUMS = {
     '25': 'b957c7956518affef6cf9649a050aeac4ed377d5ad514f8dbe3c23774fe14c2f',
     '26': '328f636ba411848bdefa3913008dea50442e719fc2a3404f7a1ea6a098c90b58',
     '27': '7fed3d33628efc15cb12dd7272987587fdae3a71b1e54428c8f6deef831539f8',
+    '28': '7fed3d33628efc15cb12dd7272987587fdae3a71b1e54428c8f6deef831539f8',   # S36p28b carried S36p27's stage
 }
 # {release step: installed predecessor step}. A release admits the live stage and the ESP records of the step this
 # names beside the Step 3.6.15 rollback pairs, through --step<N>. Step 3.6.24 was held at NO-GO and never installed, so
 # Step 3.6.25 follows the installed Step 3.6.23 through the same --step23 as Step 3.6.24, not the step before it.
 # Step 3.6.26 follows the installed Step 3.6.25 through --step25: both units run its Path B ESPs. Step 3.6.27 follows the
 # installed Step 3.6.26 through --step26, Step 3.6.28 the installed Step 3.6.27 through --step27.
-INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27}
+INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27, 29: 28}
 # From Step 3.6.26 on the forward ESP also carries its own boot menu and ADT: the governed boot defaults (the static-if
 # validation_disables=0x800 on the two macOS lines; piano-oryon-prime-pull=1, piano-cpufreq-schedutil=1 and
 # piano-vm-mthp64k=<mode> in the ADT tail) and the unit's provisioned Path B NVRAM binding, re-staged from the ledger as
@@ -405,8 +406,8 @@ def main():
     sprite_flags(parser)
     for name in ('predecessor', 'out', 'ledger_root', 'avbtool', 'android_boot'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28), default=16)
-    parser.add_argument('--audited-kc-dir', type=Path, help='audited Step 3.6.17 or 3.6.20 through 3.6.28 KC inputs')
+    parser.add_argument('--step', type=int, choices=(16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29), default=16)
+    parser.add_argument('--audited-kc-dir', type=Path, help='audited Step 3.6.17 or 3.6.20 through 3.6.29 KC inputs')
     parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
     parser.add_argument('--step19', type=Path, help='verified Step 3.6.19 predecessor kit for Step 3.6.20')
     parser.add_argument('--step20', type=Path, help='verified Step 3.6.20 predecessor kit for Step 3.6.21')
@@ -416,6 +417,7 @@ def main():
     parser.add_argument('--step25', type=Path, help='verified Step 3.6.25 predecessor kit for Step 3.6.26')
     parser.add_argument('--step26', type=Path, help='verified Step 3.6.26 predecessor kit for Step 3.6.27')
     parser.add_argument('--step27', type=Path, help='verified Step 3.6.27 predecessor kit for Step 3.6.28')
+    parser.add_argument('--step28', type=Path, help='verified Step 3.6.28 predecessor kit (the installed S36p28b) for Step 3.6.29')
     parser.add_argument('--pads', default=','.join(PADS), help='the units this release is for (comma-separated; default all)')
     parser.add_argument('--unit-identity', action='append', default=[], metavar='PAD=FILE',
                         help=f'Step 3.6.{IDENTITY_STEP} on: the unit\'s Mac identity file, placed in its forward ADT')
@@ -510,7 +512,7 @@ def main():
     del sys.modules['release']
     if args.audited_kc_dir:
         copy_audited_kernels(args.audited_kc_dir, out, release,
-                             {20: 20, 21: 21, 22: 22, 23: 23, 24: 24, 25: 25, 26: 26, 27: 27, 28: 28}.get(args.step, 17))
+                             {20: 20, 21: 21, 22: 22, 23: 23, 24: 24, 25: 25, 26: 26, 27: 27, 28: 28, 29: 29}.get(args.step, 17))
     new_kernels = rebuilt_kernel_pins(out, release) if args.step >= 17 else {}
     old_tag = pins['tag']
     tag = f"k{new_kernels['kc_sha256'][:8]}" if new_kernels else old_tag

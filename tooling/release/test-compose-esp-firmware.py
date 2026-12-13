@@ -236,7 +236,7 @@ class Step26Options(unittest.TestCase):
             (['--step', '28', '--audited-kc-dir', 'k', '--step27', 'x', '--pads', 'pad1'],
              '--selector-v2 names the signed boot_a of every unit of --pads'),
             (['--step', '27', '--audited-kc-dir', 'k', '--step26', 'x', '--cpuidle', '0'], '--cpuidle is for Step 3.6.28 on'),
-            (['--step', '29'], "argument --step: invalid choice: '29'"),
+            (['--step', '30'], "argument --step: invalid choice: '30'"),
         ):
             with self.subTest(argv=argv):
                 result = self.compose(*argv)
@@ -260,7 +260,7 @@ class Step26Options(unittest.TestCase):
                          (26, 1, (0, 1, 3)))
         compose = COMPOSER.read_text()
         self.assertIn('args.mthp_mode = MTHP_DEFAULT', compose)
-        self.assertIn('25: 25, 26: 26, 27: 27, 28: 28}.get(args.step, 17)', compose)
+        self.assertIn('25: 25, 26: 26, 27: 27, 28: 28, 29: 29}.get(args.step, 17)', compose)
         self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][27], COMPOSE['PREDECESSOR_STAGE_SUMS']['26']),
                          (26, '328f636ba411848bdefa3913008dea50442e719fc2a3404f7a1ea6a098c90b58'))
         self.assertEqual((COMPOSE['INSTALLED_ROLLBACK_STEP'], COMPOSE['IDENTITY_STEP']), (27, 27))
