@@ -153,7 +153,12 @@ struct PianoDpuFlipRequest {
   uint32_t result;            // PianoDpuFlipResult
   uint32_t latchUs;           // flush to latch
   uint32_t workUs;            // the CPU time of the flip itself (map, clean, program)
-};
+  uint32_t flushMask;         // the CTL_FLUSH bits this request wrote (0: nothing went out; a refused request: its last flush)
+  uint32_t latchFrame;        // INTF1's FRAME_COUNT when the latch was observed (0: no flush went out). Both: the flip trace
+};                              // (docs/drivers/native-gop-display.md, "flip trace"). The request grew on 2026-12-14: both kexts of one kit.
+// CTL_FLUSH's bit of the cursor plane's own pipe (DMA4; DpuHw.h kPipes, pinned in DpuFlip.h against overlay::kCursorFlush). A cursor
+// request that flushed anything beside it re-latched the mixer stages or the CTL with it (a show, a hide): what the flip trace counts.
+constexpr uint32_t kPianoDpuCursorPipeFlush = 1u << 13;
 
 struct PianoDpuDirectRequest {
   PianoDpuFlipRequest flip;  // size == sizeof(PianoDpuDirectRequest); version == kPianoDpuDirectVersion
