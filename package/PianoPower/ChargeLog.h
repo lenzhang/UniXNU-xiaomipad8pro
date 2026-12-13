@@ -35,11 +35,11 @@ struct ChargeLog {
     line(verbose || linkChange, "buck: seq=%u gen=%u link=%u raw=%d effective=%d valid=%u connector=%u sink=%u pd=%u", seq, c.generation,
          mca.links, rawType, x.type, c.valid, c.connector, c.sink, c.pd);
     const bool contractChange = contract.changed(c.generation, c.rdo, c.protocol, c.mv, c.ma, c.last_error,
-         piano_contract_fresh(&c, now), piano_contract_status_fresh(&c, now), c.connected, c.sink, c.pd,
+         piano_contract_held(&c, now), piano_contract_status_held(&c, now), c.connected, c.sink, c.pd,
          c.stage, c.in_flight, c.quarantined, x.valid & PIANO_CHG_IN_PD_UNMAPPED, pdoCount, c.pdos);
     line(verbose || contractChange || c.last_error || c.quarantined, "buck-contract: gen=%u seq=%u rdo=%#x protocol=%u mv=%u ma=%u error=%d %s stage=%u inflight=%u quarantine=%u cci=%#x cmd=%#llx control=%#llx obj=%u unmapped=%u mca_pdos=%u",
          c.generation, c.seq, c.rdo, c.protocol, c.mv, c.ma, c.last_error,
-         piano_contract_fresh(&c, now) ? "validated" : !piano_contract_status_fresh(&c, now) ? "status unknown/stale" :
+         piano_contract_held(&c, now) ? "validated" : !piano_contract_status_held(&c, now) ? "status unknown/stale" :
          !c.connected ? "fresh disconnected status" : !c.sink ? "fresh source status" : !c.pd ? "fresh non-PD status" :
          c.last_error == PIANO_CONTRACT_NO_PDOS ? "fresh PD status/no source PDOs" : "fresh PD status/invalid RDO",
          c.stage, c.in_flight, c.quarantined, c.cci, c.command, c.control_readback, (c.rdo >> 28) & 15u,

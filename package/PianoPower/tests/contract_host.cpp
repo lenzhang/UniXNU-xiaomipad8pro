@@ -229,6 +229,17 @@ static void invalidation() {
     auto activeNotifyMs=active.c.notify_ms;
     assert(active.c.notify_pending && active.c.stage==PianoContractStatus && active.c.command==activeCommand);
     assert(active.c.valid && !piano_contract_fresh(&active.c,active.now));
+    // Charge round 3: the snapshot is held across that notification until its CCI read, for the grace at most.
+    assert(piano_contract_held(&active.c,active.now) && piano_contract_status_held(&active.c,active.now));
+    assert(piano_contract_held(&active.c,activeNotifyMs+PIANO_CONTRACT_NOTIFY_GRACE_MS));
+    assert(!piano_contract_held(&active.c,activeNotifyMs+PIANO_CONTRACT_NOTIFY_GRACE_MS+1) &&
+           !piano_contract_status_held(&active.c,activeNotifyMs+PIANO_CONTRACT_NOTIFY_GRACE_MS+1));
+    { PianoChargeContract old=active.c; old.updated_ms=0;   // the snapshot's own age is not extended
+      assert(!piano_contract_held(&old,PIANO_CONTRACT_FRESH_MS+1) && !piano_contract_held(&old,activeNotifyMs-1));
+      PianoChargeContract event=active.c; event.connector_event=1; assert(!piano_contract_held(&event,active.now));
+      PianoChargeContract held=active.c; held.quarantined=1; assert(!piano_contract_held(&held,active.now) && !piano_contract_status_held(&held,active.now));
+      PianoChargeContract invalid=active.c; invalid.valid=0;   // a held status without a contract (a non-PD source) is no contract
+      assert(!piano_contract_held(&invalid,active.now) && piano_contract_status_held(&invalid,active.now)); }
     assert(active.c.seq==activeSeq && active.c.generation==activeGen && active.c.updated_ms==activeUpdated);
     assert(active.step()==2); // next non-BUSY CCI resolves notification mid-GET
     assert(!active.c.notify_pending && active.c.stage==PianoContractAck && active.c.valid);
@@ -250,11 +261,15 @@ static void invalidation() {
     Ppm activeConnector; activeConnector.complete(); activeGen=activeConnector.c.generation;
     piano_contract_refresh(&activeConnector.c); assert(activeConnector.step()==1);
     assert(piano_contract_receive(&activeConnector.c,activeConnector.now,notify,24)==1);
+    assert(piano_contract_held(&activeConnector.c,activeConnector.now));   // held up to the CCI read that names the connector,
     activeConnector.cciConnector=1; assert(activeConnector.step()==2);
+    assert(!piano_contract_held(&activeConnector.c,activeConnector.now) && !piano_contract_status_held(&activeConnector.c,activeConnector.now));
     assert(!activeConnector.c.valid && !activeConnector.c.notify_pending && activeConnector.c.generation==activeGen+1);
     Ppm notifyError; notifyError.complete();
     assert(piano_contract_receive(&notifyError.c,notifyError.now,notify,24)==1);
+    assert(piano_contract_held(&notifyError.c,notifyError.now));
     notifyError.ucsiError=true; assert(notifyError.step()==-1);
+    assert(!piano_contract_held(&notifyError.c,notifyError.now) && !piano_contract_status_held(&notifyError.c,notifyError.now));
     assert(!notifyError.c.valid && !notifyError.c.status_valid && !notifyError.c.notify_pending && notifyError.c.last_error==PIANO_CONTRACT_CCI);
     Ppm notifyTimeout; notifyTimeout.complete(); previousGeneration=notifyTimeout.c.generation;
     assert(piano_contract_receive(&notifyTimeout.c,notifyTimeout.now,notify,24)==1);
@@ -262,6 +277,7 @@ static void invalidation() {
     notifyTimeout.now+=4000;
     assert(piano_contract_receive(&notifyTimeout.c,notifyTimeout.now,notify,24)==1);
     assert(notifyTimeout.c.notify_ms==firstNotify); // storms cannot extend unknown-state authorization suspension
+    assert(!piano_contract_held(&notifyTimeout.c,notifyTimeout.now)); // nor the grace of the first one
     assert(!piano_contract_next(&notifyTimeout.c,firstNotify+5000,request));
     assert(!notifyTimeout.c.valid && !notifyTimeout.c.status_valid && notifyTimeout.c.quarantined &&
            !notifyTimeout.c.notify_pending && notifyTimeout.c.last_error==PIANO_CONTRACT_TIMEOUT && notifyTimeout.c.generation==previousGeneration);

@@ -444,7 +444,14 @@ int main() {
     const auto requests=s.voltageRequests;const auto start=s.writes.size();
     // T-14b: the completion of our own GET in flight holds the limits in force (y10 dropped to 100 mA here, then the next fresh
     // snapshot armed the recheck barrier at 500 mA: the 0 / 1.5 A cycle seen live on 2026-11-23)
-    s.notify();s.decide();assert(s.icl==1600 && s.link.st.notify_holds==1 && s.voltageRequests==requests && !s.wrote5(start));
+    // Charge round 3: while the notification's CCI read is in flight the validated snapshot is the decision's (held, no hold
+    // counted, nothing pending for the policy); a notification that outlives PIANO_CONTRACT_NOTIFY_GRACE_MS unresolved is T-14b's.
+    s.notify();s.decide();
+    assert(s.icl==1600 && s.link.st.notify_holds==0 && (s.link.in.valid&PIANO_CHG_IN_CONTRACT) && !s.link.in.contract_notify_pending);
+    assert(s.link.in.contract_mv==9000 && s.voltageRequests==requests && !s.wrote5(start) && s.writes.size()==start);
+    s.now+=PIANO_CONTRACT_NOTIFY_GRACE_MS+1;
+    s.decide();assert(s.icl==1600 && s.link.st.notify_holds==1 && s.voltageRequests==requests && !s.wrote5(start));
+    assert(!(s.link.in.valid&PIANO_CHG_IN_CONTRACT) && s.link.in.contract_notify_pending);
     assert(s.wire()==2); // CCI says completion, not a connector event
     assert(!s.contract.notify_pending && s.contract.generation==gen && s.contract.seq==seq && s.contract.updated_ms==timestamp);
     if(active) {for(unsigned i=0;i<100 && s.contract.seq==seq;++i)assert(s.wire()>=0);}

@@ -2299,6 +2299,47 @@ static void testGaugeAlertRestore()
   a.isc[0] = 0; a.sampled(0);
   CHECK(a.active() && !a.complete());
   a.sampled(0x1e); CHECK(!a.active() && a.complete());
+  // Charge round 3 (2026-12-13, SafetyValid 0x17 once in 2034 decisions): a read that failed keeps the field's last reading
+  // for kKeepMs, clear or alarm; valid stays what the sample read.
+  {
+    GaugeAlerts k; k.sampled(0x1e, 1000);
+    CHECK(k.complete() && !k.held && !k.holds);
+    k.beginSample(); k.sampled(0x16, 1009);                      // pack B's ISC byte not read, 9 ms later
+    CHECK(k.valid == 0x16 && k.held == 0x08 && k.complete() && !k.active() && k.holds == 1);
+    k.beginSample(); k.sampled(0x1e, 1018);
+    CHECK(k.valid == 0x1e && !k.held && k.complete() && k.holds == 1);
+    k.beginSample(); k.sampled(0x16, 1018 + GaugeAlerts::kKeepMs);
+    CHECK(k.held == 0x08 && k.complete());                       // the bound counts from the field's last successful read,
+    k.beginSample(); k.sampled(0x16, 1019 + GaugeAlerts::kKeepMs);
+    CHECK(!k.held && !k.complete());                             // and is not renewed by a held sample
+    k.beginSample(); k.sampled(0x1e, 30000);
+    CHECK(k.complete());
+    k.beginSample(); k.sampled(0x16, 29999);                     // a clock that went back holds nothing
+    CHECK(!k.complete());
+    GaugeAlerts never; never.sampled(0x16, 5000);                // a field never read has nothing to stand on
+    CHECK(!never.held && !never.complete());
+    GaugeAlerts all; all.sampled(0x1e, 1000); all.beginSample(); all.sampled(0, 1005);   // a whole sample lost (the bus busy)
+    CHECK(all.valid == 0 && all.held == 0x1e && all.complete() && !all.active());
+    // a byte that was read and is no level is an observation: never held over an earlier clear
+    GaugeAlerts raw; raw.sampled(0x1e, 1000); raw.isc[1] = 0xff; raw.beginSample(); raw.sampled(0x1e, 1005);
+    CHECK(raw.valid == 0x16 && !raw.held && !raw.complete());
+    raw.isc[1] = 4; raw.beginSample(); raw.sampled(0x1e, 1010);
+    CHECK(!raw.held && !raw.complete());
+    // a held field keeps its alarm, and a confirmed alarm on another field shows through the miss
+    GaugeAlerts al; al.isc[1] = 3; al.sampled(0x1e, 1000);
+    CHECK(al.active() && al.alarms == 0x08);
+    al.isc[1] = 0; al.beginSample(); al.sampled(0x16, 1005);     // the failed read left no new byte: still the alarm
+    CHECK(al.active() && al.alarms == 0x08 && al.held == 0x08 && al.complete());
+    GaugeAlerts other; other.sampled(0x1e, 1000); other.soa[0] = 1; other.beginSample(); other.sampled(0x16, 1005);
+    CHECK(other.active() && other.alarms == 0x04 && other.held == 0x08);
+    // the untimed form (no clock) stays the strict one
+    GaugeAlerts strict; strict.sampled(0x1e, 1000); strict.sampled(0x16);
+    CHECK(!strict.held && !strict.complete());
+    // the pump's control byte (bit 0, PianoPower::sampleSafety) by the same rule
+    GaugeAlerts cp;
+    CHECK(cp.keep(1, 1, 1, 1000) == 0 && cp.keep(0, 0, 1, 1005) == 1 && cp.keep(0, 0, 1, 1001 + GaugeAlerts::kKeepMs) == 0);
+    CHECK(GaugeAlerts().keep(0, 0, 1, 1000) == 0);
+  }
   for (unsigned pack = 0; pack < 2; ++pack) {
     for (unsigned soa : {1u, 255u}) {
       GaugeAlerts s; s.soa[pack] = uint8_t(soa); s.sampled(4u << (2 * pack));

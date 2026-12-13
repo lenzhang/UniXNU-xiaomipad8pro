@@ -283,20 +283,25 @@ class ChargeLink {
       for (unsigned i = 0; i < x.pdos; ++i)
         for (unsigned k = 0; k < 3; ++k) x.pdo[i][k] = m.pdo[i][k];
     }
+    // Charge round 3 (2026-12-13): the snapshot of this decision is the last validated one, also while a notification's CCI
+    // read is in flight (piano_contract_held, ChargeContract.h: the PPM notifies once per command of our own 5 s status poll).
+    // A notification is the policy's business only once it has outlived that grace unresolved. Captured on the tablet: every
+    // poll took the contract away for four 8 ms windows, the decision in each planned the Type-C class ("DCP/QC", 1500 mA)
+    // against the contract's 500 mA barrier, and the power source's adapter went "Rp" and "PD contract" in turn.
+    const bool held = v.contract && piano_contract_status_held(v.contract, v.nowMs);
     if (v.contract) {
-      x.contract_notify_pending = v.contract->notify_pending;
+      x.contract_notify_pending = v.contract->notify_pending && !held;
       x.contract_notify_ms = v.contract->notify_ms;
     }
     // cfg.qc's evidence that the partner is no PD source: a fresh status of a connected sink in a non-PD operation mode
-    if (v.contract && piano_contract_status_fresh(v.contract, v.nowMs) && v.contract->connected && v.contract->sink &&
-        !v.contract->pd)
+    if (held && v.contract->connected && v.contract->sink && !v.contract->pd)
       x.valid |= PIANO_CHG_IN_NONPD;
     // charge/mipps2: a fresh PD sink status whose RDO does not decode against the firmware's list (a verified MiPPS adapter's vendor
     // object). 0x21011 is the firmware's own list, not the source's objects by position: cp-first2 had RDO object 7 with a 4-entry
     // list whose first slot was no 5000/5000 object, cp-first1 object 7 with 2 entries. So no position test here: any RDO object
     // 1-7 with this cycle's list read. Ubuntu's 5 V PD input (xiaomi_mca_5v_input, xiaomi_mca_pd_5v_ma) never looks at the RDO; the
     // buck policy gives the class's 5 V row from a 5000/5000 entry at any slot (else 500 mA).
-    if (v.contract && piano_contract_status_fresh(v.contract, v.nowMs) && v.contract->connected && v.contract->sink &&
+    if (held && v.contract->connected && v.contract->sink &&
         v.contract->pd && !v.contract->valid && (x.valid & PIANO_CHG_IN_PDOS) && x.pdos) {
       const unsigned object = piano_contract_unmapped_object(v.contract);
       if (object) {
@@ -308,7 +313,7 @@ class ChargeLink {
         v.contract->stage != PianoContractIdle &&
         (v.contract->last_error == PIANO_CONTRACT_OK || v.contract->last_error == PIANO_CONTRACT_CHANGED);
     // The buck's contract still requires the selected PDO and current RDO.
-    if (v.contract && piano_contract_fresh(v.contract, v.nowMs)) {
+    if (held && v.contract->valid) {
       const PianoChargeContract &c = *v.contract;
       x.valid |= PIANO_CHG_IN_CONTRACT | PIANO_CHG_IN_SOURCE;
       x.contract_generation = c.generation;
@@ -396,7 +401,7 @@ class ChargeLink {
     }
     if (v.port && v.port->ok && !v.port->attached && !v.port->sourceSeen)
       x.physical_detach = 1;
-    else if (!(x.valid & PIANO_CHG_IN_TYPEC) && v.contract && piano_contract_status_fresh(v.contract, v.nowMs)) {
+    else if (!(x.valid & PIANO_CHG_IN_TYPEC) && held) {
       if (!v.contract->connected) x.physical_detach = 1;
       else if (v.contract->sink) {
         const unsigned mode = (v.contract->status_flags >> 16) & 7;
@@ -571,10 +576,13 @@ class ChargeLink {
   // notification and its CCI read can arrive before the next decision.
   bool checkContract(PianoMca &m, const PianoChargeContract &c, uint64_t now)
   {
-    const bool fresh = piano_contract_fresh(&c, now);
+    // lost: the held snapshot (a notification whose CCI read is in flight takes nothing away, ChargeContract.h). The mode 2
+    // PPS session keeps its own, strict rule: any notification revokes it.
+    const bool fresh = piano_contract_held(&c, now);
     const bool lost = contractWasFresh_ && !fresh;
     const bool changed = contractGeneration_ != c.generation;
-    const bool revokePps = mode2Pps() && (c.notify_pending || c.connector_event || c.quarantined || (c.valid && !fresh));
+    const bool revokePps = mode2Pps() && (c.notify_pending || c.connector_event || c.quarantined ||
+                                          (c.valid && !piano_contract_fresh(&c, now)));
     const bool newlyRevoked = revokePps && !ppsContractRevoked_;
     contractWasFresh_ = fresh;
     contractGeneration_ = c.generation;
@@ -618,6 +626,7 @@ class ChargeLink {
     const bool valid = c.valid;
     const uint32_t generation = c.generation;
     const uint32_t seq = c.seq;
+    const bool wasHeld = piano_contract_status_held(&c, now);
     const int result = piano_contract_receive(&c, now, data, len);
     if (seq != c.seq && c.status_valid) {
       const bool sink = c.connected && c.sink;
@@ -631,7 +640,9 @@ class ChargeLink {
       cancelQueued(m);
       requestDecision();
     }
-    if (result == 2) requestDecision();
+    // A notification resolved on a snapshot that was held all along (the CCI read of one of our own command completions)
+    // changed nothing a decision could use; a new snapshot, or one that had gone unheld, is decided on.
+    if (result == 2 && (seq != c.seq || !wasHeld)) requestDecision();
     return result;
   }
 

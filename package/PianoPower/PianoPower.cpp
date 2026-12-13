@@ -806,6 +806,7 @@ class PianoPower : public IOService {
   int32_t fConfigError = 0;
   uint32_t fStatusSeq = 0;
   uint8_t fCpCtrl = 0;
+  bool fCpCtrlHeld = false;         // this sample's control-byte read failed; fCpCtrl is a reading younger than GaugeAlerts::kKeepMs
   void serviceCp(uint64_t now);
   void serviceSource(uint64_t now);
   // G3 (P7): the settle view the reverse gate and the observation's POWER_SETTLED flag share: no codec write, MiPPS work,
@@ -1246,7 +1247,8 @@ void PianoPower::sampleSafety(uint64_t now, I2cBus *cpBus)
   fAlerts.beginSample();
   for (unsigned i = 0; i < 2; ++i) {
     if (!i && cpBus) {
-      if (cpBus->readRegisterByte(PIANO_CP_ADDRESS, PIANO_CP_REG_CTRL2, &fCpCtrl) == I2cResult::ok) fSafetyValid |= 1;
+      uint8_t ctrl = 0;
+      if (cpBus->readRegisterByte(PIANO_CP_ADDRESS, PIANO_CP_REG_CTRL2, &ctrl) == I2cResult::ok) {fCpCtrl = ctrl; fSafetyValid |= 1;}
       fSafetyValid |= fAlerts.readPack(*cpBus, i);
       continue;
     }
@@ -1256,11 +1258,15 @@ void PianoPower::sampleSafety(uint64_t now, I2cBus *cpBus)
     const I2cIo io = {&b, busSda, busScl, busReadSda, busReadScl, busDelay};
     I2cBus bus(io);
     if (!i && gCpHook && !gSourcePower.gate.ownsHardware()) bus.setHook(cpHookFn, gCpHook);
-    if (!i && bus.readRegisterByte(0x6a, 0x0f, &fCpCtrl) == I2cResult::ok) fSafetyValid |= 1;
+    uint8_t ctrl = 0;
+    if (!i && bus.readRegisterByte(0x6a, 0x0f, &ctrl) == I2cResult::ok) {fCpCtrl = ctrl; fSafetyValid |= 1;}
     fSafetyValid |= fAlerts.readPack(bus, i);
     givePin(b.sda); givePin(b.scl);
   }
-  fAlerts.sampled(fSafetyValid);
+  // A failed read keeps the field's last reading for GaugeAlerts::kKeepMs (charge round 3): the alert bytes in sampled(), the
+  // pump's control byte here (fCpCtrl is only replaced by a successful read). fSafetyValid stays what this sample read.
+  fCpCtrlHeld = fAlerts.keep(fSafetyValid & 1, fSafetyValid, 1, now) != 0;
+  fAlerts.sampled(fSafetyValid, now);
   fSafetyValid = (fSafetyValid & 1) | fAlerts.valid;
   fSafetyMs = now;
 }
@@ -1416,6 +1422,7 @@ void PianoPower::publishCharge(uint64_t now, const piano_board_temps *board)
   n("LPDValid", piano_mca_has(&fMca, McaLpd) != 0); n("LPD", uint32_t(fMca.value[McaLpd]));
   n("DTPT", fAlerts.active()); n("SafetyAlarmMask", fAlerts.alarms);
   n("SafetyReobserved", fAlerts.retried); n("SafetyReobserveValid", fAlerts.retryValid); n("SafetyRereads", fAlerts.rereads);
+  n("SafetyHeld", fAlerts.held | (fCpCtrlHeld ? 1u : 0u)); n("SafetyHolds", fAlerts.holds);
   n("VBUS", uint32_t(x.bus_mv)); n("IBUS", uint32_t(x.ibus_ma));
   n("RequestedICL", p.icl_ma); n("AppliedICL", s.icl_set); n("ICLReadback", uint32_t(x.icl_ma)); n("AICL", uint32_t(x.aicl_ma));
   n("RequestedFCC", p.fcc_ma); n("AppliedFCC", s.fcc_set); n("FCCReadbackValid", 0); n("FVTarget", p.fv_mv ? p.fv_mv : 4400); n("FVValid", fvValid); n("FVRaw", uint32_t(x.fv_raw)); n("FV", fvMv);
@@ -2758,8 +2765,8 @@ void PianoPower::diagPortLine(char *line, size_t size, bool board)
   if (fPolicyOn) {
     const uint64_t now = nowMs();
     ucsi = !gArgs.ucsi ? "observer disabled" : fContract.quarantined ? "observer quarantined" :
-           piano_contract_fresh(&fContract, now) ? "observer PD valid" :
-           piano_contract_status_fresh(&fContract, now) ? "observer non-PD valid" : "observer querying/unknown";
+           piano_contract_held(&fContract, now) ? "observer PD valid" :
+           piano_contract_status_held(&fContract, now) ? "observer non-PD valid" : "observer querying/unknown";
   }
   if (!board) {
     snprintf(line, size,
@@ -2819,7 +2826,9 @@ void PianoPower::publishBattery(uint64_t t, const PortState *port)
     }
   }
   AdapterReal real;
-  if (fPolicyOn && piano_contract_fresh(&fContract, nowMs())) {
+  // the held snapshot (ChargeContract.h): the adapter published stays the validated contract's while a notification's CCI read
+  // is in flight; it went "Rp" and "PD contract" in turn four times per status poll (2026-12-13, charge round 3)
+  if (fPolicyOn && piano_contract_held(&fContract, nowMs())) {
     real.ok = real.pd = true;
     real.mv = int32_t(fContract.mv);
     real.ma = int32_t(fContract.ma);
@@ -2853,7 +2862,7 @@ void PianoPower::publishBattery(uint64_t t, const PortState *port)
     // 20261201-chg-stuck: 4971 mV held forever with the packs discharging), while the online flag is what Ubuntu trusts.
     // The USBIN rt plugin bit is only a cross-check: the one hardware view that flips on a detach (measured edge +0x10 11>04).
     const uint64_t now = nowMs();
-    const bool ucsiPower = piano_contract_status_fresh(&fContract, now) &&
+    const bool ucsiPower = piano_contract_status_held(&fContract, now) &&
                            fContract.connected && fContract.sink;
     const bool fwUsbOnline = piano_mca_usb_online(&fMca);
     const bool usbInPlugged = cxUsbInPlugged(fCxLast);
@@ -4540,7 +4549,7 @@ void PianoPower::stepPolicy(uint64_t now)
     // post-guard CTRL2 observation can replace the earlier on-state sample.
     const bool cpProvedOff = gArgs.cpMca && gCpSess && gCpSess->drv.stop_proven && gCpSess->drv.ctrl2_valid &&
                              !gCpSess->drv.switching && now >= gCpSess->sys.now_ms && now - gCpSess->sys.now_ms <= 1500;
-    v.cpOff = (cpProvedOff || ((fSafetyValid & 1) && !(fCpCtrl & PIANO_CP_CHG_EN))) &&
+    v.cpOff = (cpProvedOff || (((fSafetyValid & 1) || fCpCtrlHeld) && !(fCpCtrl & PIANO_CP_CHG_EN))) &&
               !(gCpSess && (gCpSess->plan.owns_volt || gCpSess->plan.handback)) &&
               !(gArgs.cpMca && gCpHook && gCpHook->stopPending());
     v.dtptValid = fAlerts.complete();

@@ -334,6 +334,32 @@ static inline int piano_contract_status_fresh(const PianoChargeContract *c, uint
     return c->status_valid && !c->quarantined && !c->notify_pending &&
            now_ms >= c->updated_ms && now_ms - c->updated_ms <= PIANO_CONTRACT_FRESH_MS;
 }
+/* The snapshot the charging decision stands on (charge round 3, 2026-12-13).
+ * The PPM sends one notification per command completion, so four for each
+ * status poll of ours, and the same notification is how it reports a connector
+ * change. Until the CCI read that follows tells which (about 8 ms on the
+ * tablet), nothing has been observed: the published snapshot is still the last
+ * validated one. Linux's UCSI core does the same (ucsi_notify_common reads CCI
+ * first; con->status and the power supply keep their values until
+ * GET_CONNECTOR_STATUS answers), and the Ubuntu port's charger keeps the last
+ * read between its polls. A snapshot is therefore held across an unresolved
+ * notification for PIANO_CONTRACT_NOTIFY_GRACE_MS. It ends at once when CCI
+ * names the connector (connector_event; the snapshot is invalidated there), on
+ * a transport or command failure (invalidated, quarantined) and with the
+ * snapshot's own age. piano_contract_fresh stays the strict form (no
+ * notification in flight) for the consumers that must not act in the window. */
+#define PIANO_CONTRACT_NOTIFY_GRACE_MS 1000u
+static inline int piano_contract_notify_grace(const PianoChargeContract *c, uint64_t now_ms) {
+    return c->notify_pending && !c->connector_event && !c->quarantined &&
+           now_ms >= c->notify_ms && now_ms - c->notify_ms <= PIANO_CONTRACT_NOTIFY_GRACE_MS;
+}
+static inline int piano_contract_status_held(const PianoChargeContract *c, uint64_t now_ms) {
+    return c->status_valid && !c->quarantined && (!c->notify_pending || piano_contract_notify_grace(c, now_ms)) &&
+           now_ms >= c->updated_ms && now_ms - c->updated_ms <= PIANO_CONTRACT_FRESH_MS;
+}
+static inline int piano_contract_held(const PianoChargeContract *c, uint64_t now_ms) {
+    return c->valid && piano_contract_status_held(c, now_ms);
+}
 /* A caller with a usable MCA list can recognize an unmapped vendor object
  * even if that list could not be used as a standard source table. */
 static inline unsigned piano_contract_unmapped_object(const PianoChargeContract *c) {
