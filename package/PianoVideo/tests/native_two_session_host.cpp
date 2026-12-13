@@ -1073,6 +1073,51 @@ static void loadRefusalTests()
   loadSums(live, &mbpf, &mbps);
   CHECK(mbpf == 162000ull && mbps == 5832000ull && loadAdmits(live) && refusedLoad == 2);
 }
+// ------------------------------------------------------------------------- the measured rate is a clock vote, not a share
+// pad1 2026-12-13 22:14 (aerial switch): two 3840x2160 240 fps Main10 aerials without a fixed clock (coded-rate 0/0). The
+// live one measured 7775144 MB/s of sample time and the kernel had made that its admission share, so the next aerial's
+// prepare summed 8747144/7776000 ("V9c cycle refused reason load", lease-pending, 1136 first-picture-not-IDR) and a window
+// with both live killed one mid-stream (stage 70 -16, 15078 refused dfrm). codec::LiveRate is what PianoVideo.cpp's
+// NativeOwner holds: liveWorkload sums share(), streamLoad votes clock().
+static void liveRateTests()
+{
+  codec::Config aerial = hevc4k(30000);
+  aerial.hevc.s.timing = hevc::Timing{};   // the aerial's SPS/VPS carry no fixed clock
+  const uint32_t admitted = uint32_t(codec::sessionMbps(aerial));
+  CHECK(admitted == 972000u && codec::sessionMbpf(aerial) == 32400u);
+  constexpr uint32_t measured240 = 7775144;   // the live session's window in the 22:14:16 refusal (8747144 - 972000)
+  codec::LiveRate a;
+  a.admitted = admitted;
+  CHECK(a.clock() == admitted && a.share() == admitted);
+  CHECK(a.measure(measured240, 0) && !a.measure(measured240, 0));   // a second identical window moves no vote
+  CHECK(a.clock() == measured240);    // DVFS still sees the 240 fps preroll
+  CHECK(a.share() == admitted);       // the admission share stays the admitted rate
+  // The next aerial's prepare (admitWorkload: the live shares plus the new session's sessionMbps) is admitted.
+  codec::Workload next;
+  next.add({codec::sessionMbpf(aerial), a.share()});
+  next.add({codec::sessionMbpf(aerial), admitted});
+  CHECK(next.fits() && next.mbps == 1944000u && next.mbpf == 64800u);
+  // Both live and both measuring 240 fps windows: the shares still fit, and the summed clock vote is above the core's
+  // rate, which oppForLoad turns into the top OPP. Nothing in a window refuses.
+  codec::LiveRate b;
+  b.admitted = admitted;
+  CHECK(b.measure(measured240, 0));
+  codec::Workload both;
+  both.add({codec::sessionMbpf(aerial), a.share()});
+  both.add({codec::sessionMbpf(aerial), b.share()});
+  CHECK(both.fits() && uint64_t(a.clock()) + b.clock() > codec::kCoreMbps);
+  // A fixed clock stays the floor of the vote and the share: a 4K60 stream measuring 30 fps still votes 1944000.
+  const auto c60 = hevc4k(60000);
+  codec::LiveRate fixed;
+  fixed.admitted = uint32_t(codec::sessionMbps(c60));
+  CHECK(fixed.measure(admitted, fixed.admitted) && fixed.clock() == 1944000u && fixed.share() == 1944000u);
+  // The capacity bounds still refuse: the ninth 4K aerial crosses MBPF (the DPB/arena bound; loadRefusalTests: its
+  // default-rate MBPS sum crosses too), and declared rates refuse by MBPS (loadRefusalTests: the fifth 4K60).
+  codec::Workload nine;
+  for (unsigned n = 0; n < 9; ++n) nine.add({codec::sessionMbpf(aerial), admitted});
+  CHECK(nine.mbpf > codec::kCoreMbpf && !nine.fits());
+  if (!failures) std::puts("Live rate PASS: a 240 fps aerial's measured demand moves the clock vote only; the next aerial is admitted beside it, the MBPF bound still refuses the ninth");
+}
 // ---------------------------------------------------------------------------------- IOVA and slot admission on a real core
 // The aperture admits 8 AVC 1080p or 10 HEVC8 1080p or two 4K Main10 (the third refused with no MMIO write and no change
 // to the two); the 16-slot bound refuses the 17th open with -16 while a shrunk layout proves the aperture could hold
@@ -1193,6 +1238,7 @@ int main()
   mixedTransactions();
   mixedAdmission();
   loadRefusalTests();
+  liveRateTests();
   admissionTests();
   if (!failures)
     std::puts("two native sessions PASS: two SelfTests on one core with the aerial 4K Main10 layouts (second straddles 0xC0000000), "

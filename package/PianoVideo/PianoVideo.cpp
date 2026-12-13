@@ -1410,8 +1410,7 @@ struct NativeOwner {
   // Raw fields, not AuSizeWindow: direct_fallback_host.py extracts this owner without VideoSurvey.h.
   uint32_t auSizes[60] = {}, auLargest = 0;
   unsigned auNext = 0, auCount = 0, auLastOpp = 0;
-  uint32_t mbps = 0;
-  unsigned overloadWindows = 0;
+  codec::LiveRate rate;   // the admitted share (load admission) and the measured media-clock demand (clock vote)
   uint64_t measuredToken = 0;
   bool measuredTokenValid = false;
   diagnostic::History history;
@@ -1555,9 +1554,9 @@ static LoadStream streamLoad(const NativeOwner &owner)
   s.mbColumns = (c.s.width + 15) / 16;
   s.mbRows = (c.s.height + 15) / 16;
   const uint32_t frame = codec::frameMacroblocks(c);
-  s.mbps = owner.mbps;
+  s.mbps = owner.rate.clock();
   // Round overhead terms up. The VPP and DDR terms use macroblocks/s directly.
-  s.fps = (owner.mbps + frame - 1) / frame;
+  s.fps = (s.mbps + frame - 1) / frame;
   s.stage2 = session::decoderStage(c.s.width, c.s.height) == 2;
   return s;
 }
@@ -1566,7 +1565,7 @@ static codec::Workload liveWorkload(const NativeOwner *except = nullptr)
 {
   codec::Workload load;
   for (const auto *owner : gNative.owner)
-    if (owner && owner != except) load.add({codec::sessionMbpf(owner->config), owner->mbps});
+    if (owner && owner != except) load.add({codec::sessionMbpf(owner->config), owner->rate.share()});
   for (const auto &slot : gNativeEncoders)
     if (slot.owner) {
       const auto &tx = slot.owner->tx;
@@ -2174,7 +2173,7 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
   auto *owner=new NativeOwner;
   if (!owner) return kErrNoMemory;
   const uint64_t prepareUs=nowUs();
-  owner->slot=slot;gNative.owner[slot]=owner;owner->config=*format;owner->mbps=uint32_t(sessionMbps);
+  owner->slot=slot;gNative.owner[slot]=owner;owner->config=*format;owner->rate.admitted=uint32_t(sessionMbps);
   note("V9c cycle begin reason session-format session %08x previous %08x previous-close %d previous-teardown %d",
        sid,gPreviousNative.sid,gPreviousNative.closeRc,gPreviousNative.teardownRc);
   owner->tx.timeoutObserver=nativeTimeoutSnapshot;owner->tx.observerContext=owner;
@@ -2301,27 +2300,14 @@ extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uin
   const int slot=gNative.find(sid);
   NativeOwner *owner=slot<0?nullptr:gNative.owner[slot];
   if(!owner || !owner->prepared || owner->error || !owner->config.same(*format))return -22;
-  // Each media-clock window updates the reservation under the core-op lock.
-  // A retry of the same AU after EBD backpressure is still the same window.
+  // Each media-clock window moves the clock vote under the core-op lock (codec::LiveRate: never a refusal, never the
+  // session's admission share). A retry of the same AU after EBD backpressure is still the same window.
   if (timing.mediaMbps && (!owner->measuredTokenValid || owner->measuredToken != token)) {
     owner->measuredTokenValid = true;
     owner->measuredToken = token;
     const auto coded = codec::admittedRate(owner->config);
     const uint32_t baseline = coded.num && coded.den ? uint32_t(codec::sessionMbps(owner->config)) : 0;
-    const uint32_t demand = timing.mediaMbps > baseline ? timing.mediaMbps : baseline;
-    const uint64_t aggregate = liveWorkload(owner).mbps + demand;
-    if (aggregate <= codec::kCoreMbps) {
-      owner->overloadWindows = 0;
-      if (owner->mbps != demand) {
-        owner->mbps = demand;
-        videoClockEvaluate();
-      }
-    } else if (++owner->overloadWindows == 2) {
-      __atomic_add_fetch(&gNativeRefusedLoad, 1ull, __ATOMIC_RELAXED);
-      note("V9c measured load refused mbps %llu/%u session %08x",
-           (unsigned long long)aggregate, codec::kCoreMbps, sid);
-      return -16;
-    }
+    if (owner->rate.measure(timing.mediaMbps, baseline)) videoClockEvaluate();
   }
   int rc=0;
   owner->tx.submission = timing;

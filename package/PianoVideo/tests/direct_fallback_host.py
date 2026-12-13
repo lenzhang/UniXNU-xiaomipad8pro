@@ -91,7 +91,7 @@ struct { template <class T> bool attach(unsigned, T &) { return true; } template
 namespace pianovideo {
 namespace enc { struct Geometry; }
 ''' + session_memory + '''
-namespace codec { struct Config {}; }
+namespace codec { struct Config {}; struct LiveRate { uint32_t admitted=0, measured=0; }; }
 namespace diagnostic { struct History {}; }
 namespace session {
 template<class Core> struct SelfTest {

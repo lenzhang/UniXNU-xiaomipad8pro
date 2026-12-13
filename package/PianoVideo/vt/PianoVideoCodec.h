@@ -203,6 +203,27 @@ struct Workload {
   bool fits() const { return mbpf <= kCoreMbpf && mbps <= kCoreMbps; }
   void add(Workload stream) { mbpf += stream.mbpf; mbps += stream.mbps; }
 };
+// A live decoder's two rates. Its share of the MBPS budget is the admitted rate (sessionMbps: the stream's fixed clock,
+// DEFAULT_FPS when it has none); the load admission sums the shares and a share never changes while the session lives.
+// The media-clock measurement (PianoVideoCadence.h: macroblocks per second of sample time) is the clock vote only.
+// Aerial switch, pad1 2026-12-13 22:14: a 3840x2160 240 fps aerial measures 7.77 M MB/s of sample time (a preroll
+// decodes every layer from the IDR) while the core, paced by the wallpaper's synchronous completion, decodes ~30
+// pictures/s. Counted as load, that measurement killed a live session mid-stream (stage 70 -16, then 15078 refused
+// dfrm) and refused the next session's prepare (lease-pending, then 1136 first-picture-not-IDR) although the core
+// decoded both. Linux iris refuses a decoder on MBPF alone (iris_check_session_supported); a demand above the core's
+// rate runs the core at its top OPP and late, which is no hazard, so nothing is refused for it.
+struct LiveRate {
+  uint32_t admitted = 0, measured = 0;
+  uint32_t share() const { return admitted; }
+  uint32_t clock() const { return measured ? measured : admitted; }
+  // One media-clock window; `baseline` is the fixed-clock rate (0 when the stream has none). True when the vote moved.
+  bool measure(uint32_t mediaMbps, uint32_t baseline) {
+    const uint32_t demand = mediaMbps > baseline ? mediaMbps : baseline;
+    if (demand == measured) return false;
+    measured = demand;
+    return true;
+  }
+};
 inline Workload encoderWorkload(uint32_t codedWidth, uint32_t codedHeight, uint32_t fps)
 {
   const uint64_t mbpf = macroblocks(codedWidth, codedHeight);
