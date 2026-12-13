@@ -425,5 +425,64 @@ class RealStep26Derivation(unittest.TestCase):
                                 0)
 
 
+class UnitScope(unittest.TestCase):
+    """Step 3.6.27 (pad1): the launcher refuses other units, --with-selector swaps the boot_a image, the wrapper removes
+    PianoMicNS after the userland apply."""
+    SELECTOR = {'signed': {'image': 'cand-signed.img', 'sha256': 'a' * 64, 'bytes': 100663296},
+                'unsigned': {'image': 'cand.img', 'sha256': 'b' * 64}}
+    LAUNCHER = """PAD=${1:?pad1|pad2}; ACTION=${2:?check|install|userland|verify|rollback}
+case $PAD in
+  pad1) BOOT_SHA=old;;
+esac
+BOOT=boot-piano-selector-s36p27-v12-$PAD-signed.img
+"""
+    WRAPPER = """#!/bin/bash
+KIT=$O3/inst-s36p27
+case "${1:---run}:$#" in
+    --check:1) exec /bin/bash "$KIT/chain-s36p27-pad1.sh" --check ;;
+    --run:0|--run:1) ;;
+    *) printf 'Usage: %s [--check | --run]\\n' "$0" >&2; exit 64 ;;
+esac
+/tmp/pssh.sh pad1 "sudo -S -p '' /bin/bash -c '
+apply
+'" < "$SECRET" | tee "$RUN_DIR/userland-apply.log"
+reboot
+echo "== $(date '+%F %T %Z') PAD1 STEP 3.6.27 DISK INSTALL + VERIFY PASS: $RUN_DIR =="
+"""
+
+    def launcher(self, selector=True):
+        pins = {'pads': {'pad1': {'selector_v2': self.SELECTOR} if selector else {}}}
+        return GENERATOR['bind_unit_scope'](self.LAUNCHER, pins, 27)
+
+    def run_launcher(self, body, pad, flag):
+        script = body + 'echo "BOOT=$BOOT BOOT_SHA=$BOOT_SHA"\n'
+        return subprocess.run(['/bin/bash', '-c', script, 'x', pad, 'check'], capture_output=True, text=True,
+                              env={**os.environ, 'PIANO_WITH_SELECTOR': flag})
+
+    def test_launcher(self):
+        body = self.launcher()
+        self.assertIn('BOOT=cand-signed.img', self.run_launcher(body, 'pad1', '1').stdout)
+        self.assertIn('BOOT=boot-piano-selector-s36p27-v12-pad1-signed.img BOOT_SHA=old',
+                      self.run_launcher(body, 'pad1', '0').stdout)
+        other = self.run_launcher(body, 'pad2', '0')
+        self.assertEqual(other.returncode, 2)
+        self.assertIn('a kit for pad1 only', other.stderr)
+        none = self.run_launcher(self.launcher(selector=False), 'pad1', '1')
+        self.assertEqual(none.returncode, 2)
+        self.assertIn('no candidate selector', none.stderr)
+
+    def test_wrapper(self):
+        wrapper = GENERATOR['bind_wrapper_scope'](self.WRAPPER, 'pad1', 's36p27', 27)
+        subprocess.run(['/bin/bash', '-n', '-c', wrapper], check=True)
+        self.assertIn('--with-selector) WITH_SELECTOR=1 ;;', wrapper)
+        self.assertIn('export PIANO_WITH_SELECTOR=$WITH_SELECTOR', wrapper)
+        self.assertNotIn('case "${1:---run}:$#" in', wrapper)
+        removal = wrapper.index('D=/Library/Audio/Plug-Ins/HAL/PianoMicNS.driver')
+        self.assertLess(wrapper.index('userland-apply.log'), removal)
+        self.assertLess(removal, wrapper.index('reboot'))
+        self.assertLess(wrapper.index("test ! -e /Library/Audio/Plug-Ins/HAL/PianoMicNS.driver'"),
+                        wrapper.index('DISK INSTALL + VERIFY PASS'))
+
+
 if __name__ == '__main__':
     unittest.main()
