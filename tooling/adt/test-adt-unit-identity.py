@@ -240,7 +240,7 @@ def adt(directory, env):
     check(make_adt(out, (*table, '--unit-identity', str(fake), '--serial-number', 'TESTSERIAL0'), env).returncode == 0,
           '--serial-number equal to the file\'s serial is accepted')
     r = make_adt(out, (*table, '--unit-identity', str(fake), '--serial-number', 'TESTSERIAL1'), env)
-    refused(r.stderr + r.stdout, 'two serial-numbers', 'TESTSERIAL1')
+    refused(r.stderr + r.stdout, 'PIANO_MACOS_SERIAL) and --unit-identity give two serial-numbers', 'TESTSERIAL1')
     for bad in ('TESTSERIA', 'TESTSERIAL01', 'TESTSERIA-L'):
         r = make_adt(out, (*table, '--serial-number', bad), env)
         refused(r.stderr + r.stdout, '10 or 11 alphanumeric', bad)
@@ -274,23 +274,34 @@ def plumbing():
             (home / name).mkdir(parents=True)
             (home / name / 'mac-identity.toml').touch()
 
-        def look(serial, with_home=True):
+        def look(hw=None, unit=None, with_home=True):
+            """The function under PIANO_HW_SERIAL=HW and PIANO_SERIAL=UNIT (None: the variable absent)."""
             env = {'PATH': os.environ['PATH']}
             if with_home:
                 env['HOME'] = str(home)
-            if serial is not None:
-                env['PIANO_HW_SERIAL'] = serial
+            if hw is not None:
+                env['PIANO_HW_SERIAL'] = hw
+            if unit is not None:
+                env['PIANO_SERIAL'] = unit
             return subprocess.run(['/bin/bash', '-euo', 'pipefail', '-c', 'set -f\n' + function.group(0) + '\nunit_identity_file'],
                                   capture_output=True, text=True, env=env)
 
-        for serial in (HW_SERIAL, HW_SERIAL.upper(), f' {HW_SERIAL}\n'):
-            r = look(serial)
-            check(r.returncode == 0 and r.stdout == f'{file}\n', 'unit_identity_file: the unit\'s file is found (any case, whitespace trimmed)')
-        for what, serial, with_home in (('no PIANO_HW_SERIAL', None, True), ('a serial that is not hex', 'a1b2c3g', True),
-                                        ('a serial with a path in it', '../a1b2c3d5', True), ('a 9-digit serial', 'a1b2c3d45', True),
-                                        ('a unit without a file', 'a1b2c3d6', True), ('no HOME', HW_SERIAL, False)):
-            r = look(serial, with_home)
+        def found(r, what):
+            check(r.returncode == 0 and r.stdout == f'{file}\n', f'unit_identity_file: {what}')
+
+        def nothing(r, what):
             check(r.returncode == 0 and r.stdout == '', f'unit_identity_file: nothing for {what}')
+
+        for serial in (HW_SERIAL, HW_SERIAL.upper(), f' {HW_SERIAL}\n'):
+            found(look(hw=serial), 'the unit\'s file is found (any case, whitespace trimmed)')
+        found(look(unit=HW_SERIAL), 'the unit known as PIANO_SERIAL alone is found')
+        found(look(hw='', unit=HW_SERIAL), 'an empty PIANO_HW_SERIAL falls back to PIANO_SERIAL')
+        found(look(hw=HW_SERIAL, unit='a1b2c3d6'), 'PIANO_HW_SERIAL names the unit before PIANO_SERIAL')
+        nothing(look(hw='a1b2c3d6', unit=HW_SERIAL), 'PIANO_HW_SERIAL naming a unit without a file, whatever PIANO_SERIAL says')
+        for what, hw, unit, with_home in (('no serial variable', None, None, True), ('a serial that is not hex', 'a1b2c3g', None, True),
+                                          ('a serial with a path in it', '../a1b2c3d5', None, True), ('a 9-digit serial', 'a1b2c3d45', None, True),
+                                          ('a unit without a file', 'a1b2c3d6', None, True), ('no HOME', HW_SERIAL, None, False)):
+            nothing(look(hw, unit, with_home), what)
         # The call itself, python3 and date stubbed: today's arguments, plus --unit-identity FILE only with a file.
         call = command.group(0).replace('\\\n', ' ').replace('> /dev/null', '')
         stubs = 'python3() { printf "%s\\n" "$@"; }\ndate() { printf "0\\n"; }\n'

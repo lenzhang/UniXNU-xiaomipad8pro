@@ -264,7 +264,7 @@ def main():
         except ValueError as error:
             raise SystemExit(str(error))   # names the file, the key and the rule, never the value
         if a.serial_number and a.serial_number != unit['serial-number']:
-            raise SystemExit('--serial-number and --unit-identity give two serial-numbers: pass one')
+            raise SystemExit('--serial-number (PIANO_MACOS_SERIAL) and --unit-identity give two serial-numbers: keep one')
         config['adt']['root']['string']['serial-number'] = unit['serial-number']
         config['adt']['root']['string']['mlb-serial-number'] = unit['mlb-serial-number']
         config['adt']['chosen']['string']['piano-unit-rom'] = unit['rom']

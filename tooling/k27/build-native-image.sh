@@ -133,12 +133,13 @@ fi
 # PIANO_RAM_WINDOW=BYTES: XNU's RAM window request of this build's ADT (else the universal ADT's old-FD fallback request,
 # tooling/adt/ram_profiles.py OldFdFallback: 5114 MiB, the one line an FD before 0006 serves on every capacity). It moves the
 # request only: the DRAM range and /pram stay the ADT's, and a 0006 FD replaces all of it from the live probe.
-# The unit's Mac identity (docs/identity.md section 10): when the unit being built (PIANO_HW_SERIAL, its 8-hex ABL serial) has
+# The unit's Mac identity (docs/identity.md section 10): when the unit being built has
 # ~/.config/piano/<hw-serial>/mac-identity.toml, make-piano-adt.py gets it as --unit-identity; without the file there is no such
-# argument and the ADT is what it always was. tooling/adt/test-adt-unit-identity.py runs this function.
+# argument and the ADT is what it always was. The unit is PIANO_HW_SERIAL (the serial --hw-serial takes), or else PIANO_SERIAL
+# (the per-unit variable of ~/.config/piano/env). tooling/adt/test-adt-unit-identity.py runs this function.
 unit_identity_file() {
-  local hw
-  hw=$(printf '%s' "${PIANO_HW_SERIAL:-}" | tr -d '[:space:]' | tr 'A-F' 'a-f')
+  local hw=${PIANO_HW_SERIAL:-${PIANO_SERIAL:-}}
+  hw=$(printf '%s' "$hw" | tr -d '[:space:]' | tr 'A-F' 'a-f')
   case $hw in
     [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
     *) return 0 ;;
