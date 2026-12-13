@@ -795,6 +795,7 @@ void test_forged_entries(const std::filesystem::path& root)
         {"old interval layout", [](FileHeader& h) { h.format_version = 3; }},
         {"pre-guard interval semantics", [](FileHeader& h) { h.format_version = 4; }},
         {"pre-vector prefix", [](FileHeader& h) { h.format_version = 6; }},
+        {"pre-native half", [](FileHeader& h) { h.format_version = 7; }},
         {"vector prefix on streaming binding", [](FileHeader& h) { h.isam_prefix_words[0] = 2; }},
         {"previous native lowering", [](FileHeader& h) { h.format_version = 5; }},
         {"interval count", [](FileHeader& h) { h.term_count = 255; }},

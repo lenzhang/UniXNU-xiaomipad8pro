@@ -182,3 +182,21 @@ The [legacy migration audit](legacy-bridge-audit.tsv) tracks source
 coverage against the 116 byte-pinned patches and records outstanding
 comparisons. The candidate uses the translator pin in `pins.txt`. Use the
 original release for side-by-side qualification.
+
+## Direct compute half precision
+
+Direct advertises ShaderFloat16, round-to-nearest-even, denormal preservation
+and signed zero, infinity and NaN preservation in `direct-a830/air/air.rs`.
+With those controls the pinned translator's `lower/arith/ops.rs` uses
+`f16_binary` for AIR half add, subtract and multiply. It narrows the held
+operands, executes a half instruction and widens the result. Keep the
+negative-zero addend of the non-contracting half product. This preserves
+the sign of a zero product. The controlled AIR test checks the modes and
+the actual SPIR-V result types.
+
+`OpQuantizeToF16` has a separate contract. Direct's `native_half.h` checks
+the unrounded magnitude before flushing tiny results to signed zero.
+Only proven half operands can move through a rounding boundary. A
+binary32 consumer of the same value keeps the original precision.
+The NIR tests check rounding and the decoded `ir3-native-half` test
+checks both widths in a single program.

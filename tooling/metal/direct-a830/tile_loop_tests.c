@@ -17,6 +17,7 @@
 #include "air_vectors.h"
 #include "dense_copy.h"
 #include "ushort.h"
+#include "native_half.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -1175,6 +1176,44 @@ check_adjacent(enum adjacent_case kind, unsigned n)
    ralloc_free(b.shader);
 }
 
+/* Evaluate the actual replacement with Mesa's constant folder. An extra
+ * wide use must survive even when the narrow use becomes a native ALU. */
+static void
+check_half_rounding(nir_op op, float x, float y, bool quantize, bool narrow, bool expect_half)
+{
+   nir_builder b = fixture();
+   b.fp_math_ctrl = nir_fp_no_fast_math;
+   nir_def *a = nir_f2f32(&b, nir_imm_float16(&b, x));
+   nir_def *c = narrow ? nir_f2f32(&b, nir_imm_float16(&b, y)) : nir_imm_float(&b, y);
+   nir_def *f = nir_build_alu2(&b, op, a, c);
+   nir_def *rounded = quantize ? nir_fquantize2f16(&b, f) : nir_f2f32(&b, nir_f2f16_rtne(&b, f));
+   nir_store_shared(&b, nir_vec2(&b, f, rounded), nir_imm_int(&b, 0), .align_mul = 4);
+   CHECK(nir_shader_alu_pass(b.shader, lower_native_half, nir_metadata_control_flow, NULL) ==
+         (quantize || expect_half));
+   unsigned count = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu && nir_instr_as_alu(instr)->op == op &&
+             nir_instr_as_alu(instr)->def.bit_size == 16)
+            count++;
+      }
+   }
+   CHECK(count == expect_half);
+   nir_validate_shader(b.shader, "native half rounding");
+   while (nir_opt_constant_folding(b.shader)) {}
+   nir_intrinsic_instr *store = nir_instr_as_intrinsic(nir_block_last_instr(nir_start_block(b.impl)));
+   float exact = op == nir_op_fmul ? x * y : op == nir_op_fadd ? x + y : x - y;
+   float result = quantize && fabsf(exact) < 0x1p-14f ? copysignf(0, exact) :
+                  _mesa_half_to_float(_mesa_float_to_half(exact));
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_scalar v = nir_scalar_resolved(store->src[0].ssa, i);
+      float expected = i ? result : exact;
+      CHECK(nir_scalar_is_const(v));
+      CHECK(isnan(expected) ? isnan(nir_scalar_as_float(v)) : nir_scalar_as_uint(v) == fui(expected));
+   }
+   ralloc_free(b.shader);
+}
+
 static void
 check_vector_bounds(bool cached, unsigned stride, bool same_offset)
 {
@@ -2218,6 +2257,17 @@ int main(void)
    check_adjacent(ADJ_OK, 3);
    check_adjacent(ADJ_OK, 4);
    check_adjacent(ADJ_REVERSED, 4);
+   check_half_rounding(nir_op_fadd, 1, 0x1p-11f, true, true, true);
+   check_half_rounding(nir_op_fadd, 0x1.004p0f, 0x1p-11f, false, true, true);
+   check_half_rounding(nir_op_fadd, 1, 0x1.001p-11f, true, false, false);
+   check_half_rounding(nir_op_fsub, 0, 0x1p-24f, true, true, true);
+   check_half_rounding(nir_op_fmul, -0.0f, 3, true, false, true);
+   check_half_rounding(nir_op_fmul, 0x1.ff8p-15f, 0x1.004p0f, true, true, false);
+   check_half_rounding(nir_op_fmul, 0x1.ff8p-15f, 0x1.004p0f, false, true, true);
+   check_half_rounding(nir_op_fmul, 0x1p-24f, 1, false, true, true);
+   check_half_rounding(nir_op_fmul, 65504, 3, true, false, true);
+   check_half_rounding(nir_op_fadd, INFINITY, -INFINITY, true, true, true);
+   check_half_rounding(nir_op_fadd, NAN, 1, true, true, true);
    check_vote_joins(false, false);
    check_vote_joins(true, false);
    check_vote_joins(false, true);

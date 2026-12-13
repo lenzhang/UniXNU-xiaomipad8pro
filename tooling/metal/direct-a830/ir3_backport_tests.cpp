@@ -9,6 +9,8 @@
 #include "freedreno/isa/ir3-isa.h"
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -229,13 +231,56 @@ void narrow_select(const char* path, bool print)
     std::cout << "narrow-select: " << checked << " compares read a widened 8-bit value\n";
 }
 
+// Check destinations as well as opcodes. Half registers are also used
+// for predicates and integers. The wide add and the product which can
+// round up across the quantize threshold must both remain binary32.
+void native_half(const char* path, bool print)
+{
+    Shader shader;
+    compile(path, shader);
+    const auto program = disassemble(shader.code, print);
+    auto has = [&](std::string_view opcode, char width) {
+        return std::any_of(program.begin(), program.end(), [&](const Instruction& i) {
+            return i.opcode == opcode && !i.dsts.empty() && i.dsts.front().front() == width;
+        });
+    };
+    REQUIRE(has("add.f", 'h') && has("mul.f", 'h'));
+    REQUIRE(has("add.f", 'r') && has("mul.f", 'r'));
+    REQUIRE(has("sel.b16", 'h') && has("sel.b32", 'r'));
+
+    // Cross-check the rounding identities for every half bit pattern
+    // against both signs of zero, ties, subnormals, extrema, Inf and NaN.
+    auto half = [](uint16_t bits) { return std::bit_cast<_Float16>(bits); };
+    auto flush = [](float f) { return std::fabs(f) < 0x1p-14f ? std::copysign(0.0f, f) : f; };
+    auto equal = [](_Float16 x, _Float16 y) {
+        return std::bit_cast<uint16_t>(x) == std::bit_cast<uint16_t>(y) ||
+               (std::isnan(float(x)) && std::isnan(float(y)));
+    };
+    for (unsigned i = 0; i < 65536; ++i) {
+        _Float16 x = half(i);
+        for (unsigned j : {0, 0x8000, 1, 0x83ff, 0x400, 0x1000, 0x3c00, 0x3c01,
+                           0xbc00, 0x7bff, 0xfbff, 0x7c00, 0xfc00, 0x7e01}) {
+            _Float16 y = half(j);
+            float sum = float(x) + float(y);
+            REQUIRE(equal(x + y, sum));
+            REQUIRE(equal(x - y, float(x) - float(y)));
+            REQUIRE(equal(x * y, float(x) * float(y)));
+            REQUIRE(equal(flush(_Float16(x + y)), flush(sum)));
+        }
+        REQUIRE(equal(flush(_Float16(x * half(0x4200))), flush(float(x) * 3.0f)));
+    }
+    float below = float(half(0x03ff)) * float(half(0x3c01));
+    REQUIRE(flush(below) == 0 && flush(_Float16(below)) == 0x1p-14f);
+    std::cout << "native-half: checked 65536 inputs and decoded both ALU widths\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv)
 try {
     if (argc != 3)
         throw std::invalid_argument("usage: piano-direct-ir3-tests "
-                                    "barrier-sync|mixed-width|signed-fold|narrow-select|dump SPIRV");
+                                    "barrier-sync|mixed-width|signed-fold|narrow-select|native-half|dump SPIRV");
     const std::string_view mode = argv[1];
     // Every check reads the decoded program. Report a Meson skip without it.
     if (std::getenv("PIANO_TEST_NO_DISASSEMBLY") && mode != "dump")
@@ -249,6 +294,8 @@ try {
         signed_fold(argv[2], print);
     else if (mode == "narrow-select")
         narrow_select(argv[2], print);
+    else if (mode == "native-half")
+        native_half(argv[2], print);
     else if (mode == "dump") {
         Shader shader;
         compile(argv[2], shader);
