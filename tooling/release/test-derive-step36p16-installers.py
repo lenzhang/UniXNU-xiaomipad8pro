@@ -479,7 +479,7 @@ echo "== $(date '+%F %T %Z') PAD1 STEP 3.6.27 DISK INSTALL + VERIFY PASS: $RUN_D
         self.assertNotIn('case "${1:---run}:$#" in', wrapper)
         removal = wrapper.index('D=/Library/Audio/Plug-Ins/HAL/PianoMicNS.driver')
         self.assertLess(wrapper.index('userland-apply.log'), removal)
-        self.assertLess(removal, wrapper.index('reboot'))
+        self.assertLess(removal, wrapper.index('\nreboot\n'))
         self.assertLess(wrapper.index("test ! -e /Library/Audio/Plug-Ins/HAL/PianoMicNS.driver'"),
                         wrapper.index('DISK INSTALL + VERIFY PASS'))
 
