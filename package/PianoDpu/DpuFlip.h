@@ -1438,8 +1438,7 @@ class Flipper {
       r.workUs = uint32_t(hw.nowUs() - t0);
       st.workUs += r.workUs;
       st.copyUs += r.copyUs ? r.copyUs : 39000;
-      if (rearm) rearmed(c);
-      else latchClean();
+      // No flush of the base pipes went out: a reshow ends no streak of drops or underruns and is no re-arm flip (latchClean).
       if (cfg.cleanSkip) summary(false);
       return r.result;
     }
@@ -1525,6 +1524,7 @@ class Flipper {
     if (state != State::ready || (slots.shown < 0 && !scalerStaged && !videoStaged && !yieldCursor)) return r.result;
     const overlay::CursorTarget hidden;
     const uint32_t mask = scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0;
+    const bool base = mask != 0 || slots.shown >= 0;   // a flush of the base pipes (else the cursor's bits alone)
     Latch l = flushTo(Target{}, mask, yieldCursor ? &hidden : nullptr);
     r.latchUs = l.us;
     bool late = false;
@@ -1547,7 +1547,7 @@ class Flipper {
         r.result = scalerStaged || videoStaged || quarantined() ? kPianoDpuFlipIndeterminate : kPianoDpuFlipLatch;
         return r.result;
       }
-    } else latchClean();
+    } else if (base) latchClean();
     // The boot framebuffer is on the panel: latched here, or by the give-up's own flush.
     slots.shown = slots.pending = -1;
     ++st.toBoot;
@@ -1585,10 +1585,7 @@ class Flipper {
     if (quarantined() || directUncertain) return false;
     const overlay::CursorTarget hidden;
     Latch l = present(nullptr, 0, false, &hidden, nullptr);
-    if (l.ok) {
-      latchClean();
-      return true;
-    }
+    if (l.ok) return true;   // the cursor's own latch: no word for the streaks (latchClean)
     if (directShown) {
       directUncertain = directFailed = true;
       return false;
@@ -1898,7 +1895,7 @@ class Flipper {
         }
         return refuseCursor(r.result);
       }
-      latchClean();
+      // Latched: the cursor's own flush, which says nothing of the base pipes (the streak stays, latchClean).
     }
     if (mask) {
       if (fsr() & smmu::kFsrFaults) {
@@ -2514,7 +2511,9 @@ class Flipper {
   // A suspended engine lets a request through once its quiet time passed: that request is the re-arm attempt.
   bool rearmDue(uint64_t now) const { return rec.suspended() && now - rec.silentSinceUs >= rearmWaitUs(cfg.rearmMs, rec.probes); }
 
-  // A request latched at its first flush with nothing to report: the streaks of drops end here.
+  // A flush of the base pipes latched with nothing to report: the streaks of drops and of underruns end here. Only that ends
+  // them: a cursor's own latch, or a reshow (no flush at all), says nothing of the base pipes. (Else every frame latching with an
+  // underrun, with the cursor moving between two of them, was a streak that never passed one.)
   void latchClean() { rec.streak = 0; watchUnderruns = 0; }
 
   // After a latch that did not come the registers hold a program software does not show, and the hardware takes it whenever

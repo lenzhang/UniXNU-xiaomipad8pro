@@ -1556,6 +1556,8 @@ static void testSafety()
 }
 
 static PianoDpuDirectRequest directRequest(Rig &r, FakeSurface *target);
+static bool readyCursor(Rig &r, bool firmware);
+static PianoDpuCursorRequest cursorReq(FakeSurface *glyph, int32_t x, int32_t y);
 
 // The display engine takes no flush until the request wrote `target` flushes in all (DpuFlip.h's Recovery: a storm that ends in a
 // give-up whose own flush to the boot framebuffer must latch). The hook clears with r.hw.beforeFrame = {}.
@@ -1589,6 +1591,48 @@ static void storm(Rig &r, unsigned streak, bool faultAtGiveUp = false)
   else CHECK(r.f.suspended() && r.f.state == State::ready && r.f.rec.streak == 0);
   r.hw.beforeFrame = {};
   r.dpu.latchNever = false;
+}
+
+// Every frame latches, with an underrun: the streak counts them as storm()'s misses, and the last gives flips up. between two of
+// them: 0 nothing, 1 a cursor-only update (its own flush latches clean), 2 the frame shown requested again (a reshow: no flush
+// goes out). Neither is a flush of the base pipes, so neither ends the streak: the give-up comes at the same frame, with the same
+// counts. (A cursor's latch or a reshow used to end the streak: underrunning frames then stayed for as long as the cursor moved.)
+static void underrunStorm(Rig &r, unsigned streak, unsigned between)
+{
+  using R = PianoDpuCursorResult;
+  FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800), c(0x8d4000000ull, 2136ull * 12800),
+             d(0x8e4000000ull, 2136ull * 12800);
+  FakeSurface *frames[] = {&a, &b, &c, &d};
+  FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536);
+  if (between == 1) {
+    CHECK(readyCursor(r, false));
+    auto show = cursorReq(&glyph, 100, 100);
+    CHECK(r.f.requestCursor(show) == R::shown);
+  } else {
+    CHECK(r.ready());
+  }
+  for (unsigned i = 0; i < streak; ++i) {
+    if (i && between == 1) {
+      auto move = cursorReq(&glyph, 100 + int32_t(i), 100);
+      const unsigned flushes = r.dpu.flushWrites;
+      CHECK(r.f.requestCursor(move) == R::shown && move.moved && r.dpu.flushWrites == flushes + 1);
+    }
+    if (i && between == 2) {
+      PianoDpuFlipRequest again = req(frames[(i - 1) % 4]);
+      const unsigned flushes = r.dpu.flushWrites;
+      CHECK(r.f.request(again) == kPianoDpuFlipShown && r.dpu.flushWrites == flushes);   // a reshow: nothing to latch
+    }
+    CHECK(r.f.rec.streak == i && !r.f.suspended());   // what came between the two frames ended nothing
+    r.dpu.underrunNext = true;
+    PianoDpuFlipRequest q = req(frames[i % 4]);
+    const bool last = i + 1 == streak;   // the frames before the last stay on the panel (Shown); the last is refused with the give-up
+    CHECK(r.f.request(q) == (last ? kPianoDpuFlipUnderrun : kPianoDpuFlipShown) && r.f.state == State::ready &&
+          r.f.st.underrunFrames == i + 1);
+    CHECK(r.f.suspended() == last && r.f.rec.streak == (last ? 0u : i + 1) && r.f.rec.gaveUp == (last ? 1u : 0u));
+  }
+  CHECK(r.f.st.reshows == (between == 2 ? streak - 1 : 0u) && r.f.st.dropped == 0 && r.f.st.gaveUps == 1);
+  CHECK(r.f.smmuOn && r.f.slots.shown == -1 && r.f.rec.held == 0 && r.f.rec.cursorHeld == -1 && !r.hw.liveCookies);
+  CHECK(!a.refs && !b.refs && !c.refs && !d.refs && !glyph.refs && r.hw.said("recovery: gave up flips (1)") && !r.hw.said("revert:"));
 }
 
 static void testRecovery()
@@ -1806,6 +1850,32 @@ static void testRecovery()
     q = req(nullptr);
     CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.suspended() && r.f.slots.shown == -1 && !a.refs);
     r.hw.beforeFrame = {};
+  }
+  {   // eight frames that each latch with an underrun give flips up at the eighth, with a cursor moving between them or the frame
+      // shown requested again, exactly as with nothing between them
+    for (unsigned between : {0u, 1u, 2u}) {
+      Rig r;
+      underrunStorm(r, 8, between);
+    }
+  }
+  {   // the watch's streak the same way: an underrun at one check, a cursor move (its latch clean), an underrun at the next check:
+      // that is the second in a row, and flips are given up
+    Rig r;
+    CHECK(readyCursor(r, false));
+    FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536), a(0x8d0000000ull, 2136ull * 12800);
+    auto move = cursorReq(&glyph, 100, 100);
+    CHECK(r.f.requestCursor(move) == PianoDpuCursorResult::shown);
+    PianoDpuFlipRequest q = req(&a);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.watching());
+    r.dpu.status |= 1u << 26;
+    r.f.watch();
+    CHECK(r.f.watchUnderruns == 1 && !r.f.suspended() && a.refs == 1 && glyph.refs == 1);
+    move = cursorReq(&glyph, 1701, 100);
+    CHECK(r.f.requestCursor(move) == PianoDpuCursorResult::shown && move.flushed && r.f.watchUnderruns == 1);
+    r.dpu.status |= 1u << 26;
+    r.f.watch();
+    CHECK(r.f.suspended() && r.f.state == State::ready && r.f.smmuOn && !a.refs && !glyph.refs && !r.hw.liveCookies);
+    CHECK(r.hw.said("recovery: gave up flips (1)") && !r.hw.said("revert:"));
   }
   std::puts("PianoDpu recovery: policy, single miss, storm, give-up, re-arm, bounded re-arms, boot framebuffer");
 }
@@ -3051,8 +3121,8 @@ static void testCursorRefusals()
     CHECK(!glyph.refs && !alt.refs && !r.hw.liveCookies);
   }
   std::puts("PianoDpu DMA4: 13 refusals preserve the direct frame or clear the legacy cursor");
-  {   // an underrun at a cursor swap is no refusal: the cursor latched and stays (counted like a dropped frame; the next clean
-      // swap ends the streak)
+  {   // an underrun at a cursor swap is no refusal: the cursor latched and stays (counted like a dropped frame). The next clean
+      // swap ends nothing of the streak (a cursor's latch says nothing of the base pipes); a frame flip that latches clean does
     Rig r;
     CHECK(readyCursor(r));
     FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536), alt(testram::kWindowStretch + 0x7000000, 65536);
@@ -3063,9 +3133,12 @@ static void testCursorRefusals()
     CHECK(r.f.st.underrunFrames == 1 && r.f.rec.streak == 1 && r.f.cursorVisible());
     checkCursorStage(r, true);
     next = cursorReq(&alt, 1702);
-    CHECK(r.f.requestCursor(next) == R::shown && r.f.rec.streak == 0);
+    CHECK(r.f.requestCursor(next) == R::shown && r.f.rec.streak == 1);
+    FakeSurface a(0x8d0000000ull, 2136ull * 12800);
+    PianoDpuFlipRequest q = req(&a);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.rec.streak == 0);
     r.f.revert("model done");
-    CHECK(!glyph.refs && !alt.refs && !r.hw.liveCookies);
+    CHECK(!glyph.refs && !alt.refs && !a.refs && !r.hw.liveCookies);
   }
   std::puts("PianoDpu DMA4: an underrun at a swap keeps the cursor on the panel");
 }
@@ -3098,10 +3171,13 @@ static void testRecoveryCursor()
     checkCursorStage(r, false);
     CHECK(!r.f.cursorVisible() && r.f.rec.cursorHeld == -1);   // a latch of the cursor's pipes took the pending words
     next = cursorReq(&alt, 1702);
-    CHECK(r.f.requestCursor(next) == R::shown && r.f.rec.streak == 0);
+    CHECK(r.f.requestCursor(next) == R::shown && r.f.rec.streak == 2);   // the cursor's latch: the two drops stay in the streak
     checkCursorStage(r, true);
+    FakeSurface frame(0x8d0000000ull, 2136ull * 12800);
+    PianoDpuFlipRequest q = req(&frame);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.rec.streak == 0);   // a frame's flush ends it
     r.f.revert("model done");
-    CHECK(!glyph.refs && !alt.refs && !r.hw.liveCookies);
+    CHECK(!glyph.refs && !alt.refs && !frame.refs && !r.hw.liveCookies);
   }
   {   // a cursor window an unanswered flush can reach is never taken for another glyph
     Rig r;
