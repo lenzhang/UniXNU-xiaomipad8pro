@@ -217,7 +217,7 @@ natively since 2026-11-11 07:15, charging.md).
 | DIO4485 | `dioo,dio4485` @0x42 on `i2c@a8c000` (QUP1 SE3, gpio44/45 with pull-ups), the connector's SBU endpoint; ID reg 0x00 = 0xf6; 0x04 enable (b7 device, b6:5 SBU, b4:3 USB, ...), 0x05 select; USB/safe state 0x04 = 0x98, 0x05 = 0x18; DP+USB 0xf8 (+0x78 select reversed); DP-only (pin C/E) switches USB off | DT; LNX fsa4480.c | verified (source); power-on defaults and whether D+/D- pass through it: unknown (inferred yes, FSA4480 family; device mode works with the firmware's state) |
 | VBUS for OTG | supplied by the DSP's charger firmware itself once it has the board configuration (CP_STATE 0x201c = 1 byte, OTG_CFG 0x201a = 16 bytes `0, 1, 0xffffffff, 0xffffffff`, CID_CFG 0x201b = 0x708, once per DSP generation); notification 10 hands the SC8541 to reverse (OTG), 3 boost; **Linux never enables VBUS itself**; 0x200d/0x200e boost/gate status, 0x21015 Type-C mode, 0x21020 OTG plug-in, 0x21022 sink/source mode (encodings not in the source) | LNX xiaomi_mca.c, sc8541; kernel.md §2.11 | verified (source), inferred (who switches VBUS) |
 | OTG config natively | **in PianoPower since image I** (charging.md §5e): `PianoMca.c board()` sends the stock board configuration on every charger generation before any policy write, at level 2 with writes (`piano-power=2`, `piano-power-board=1` the default; not with `piano-power-write=0`, image G2): 0x201c = 1, 0x201a = the 16-byte constant, 0x201b = 0x708, read back on the `diag board:` line; the allowlist takes these values only. The stock UEFI's PmicDxe VBUS function is empty (SUN) | repo; SUN | verified (source); the DSP sourcing VBUS after it: **needs-boot** (§8.3 H3) |
-| eUSB2 repeater | pmih0108 @0xfd00: host mode forces the 19.2 MHz clock (FORCE_EN_5 0xe8 b6, FORCE_VAL_5 0xed b6), device clears them; SUN: stock host tuning 0x51/54/56/57 = 0f/01/03/05 vs 0a/03/03 in device mode | LNX phy-qcom-eusb2-repeater.c; SUN | verified (source); the owner EE of the repeater's APID: needs-boot (survey) |
+| eUSB2 repeater | pmih0108 @0xfd00: host mode forces the 19.2 MHz clock (FORCE_EN_5 0xe8 b6, FORCE_VAL_5 0xed b6), device clears them; SUN: stock host tuning 0x51/54/56/57 = 0f/01/03/05 vs 0a/03/03 in device mode; **Linux's writes for this board** (the pm8550b table + the DT node): 0x57 06, 0x53 07, 0x51 0e, 0x52 01, 0x54 03, 0x56 untouched — a live loan applies them and restores what it found (§6.2c) | LNX phy-qcom-eusb2-repeater.c; sm8750-xiaomi-piano.dts; SUN | verified (source); the owner EE of the repeater's APID: needs-boot (survey) |
 | **Hazard K:7dffd78b342d** | a QSCRATCH VBUS-override write from the UCSI role switch while the glue clocks were off (s2idle) reset the SoC; Ubuntu defers it while suspended and shares one role lock with suspend and the Type-C clock updates (K:9834284b801f) | kernel.md §2.11 | verified |
 | SPI 133 | one line for both roles; our ArmCpu has `armcpu_spi_attach` (one handler per INTID) but no detach and no mask | power-irq.md §2.1 | verified |
 
@@ -428,7 +428,9 @@ mid-switch and the switch stops before the glue store). Order:
    on, b0+b3, b8 off, 100 µs apart), **before** the soft reset so the PIPE domain has a clock.
 4. DCTL.CSFTRST, self-clearing within 250 ms, then 50 ms; GCTL.CORESOFTRESET 100 ms by Linux's rule (`-csr=2`; DWC_usb3 or DWC_usb31
    before 1.90a; `-csr=1` always, 0 never).
-5. GUSB2PHYCFG SUSPHY/ENBLSLPM off, GUSB3PIPECTL SUSPHY off, GCTL.PRTCAPDIR = 1, GUCTL.HSTINAUTORETRY; GSTS.CURMOD = host ≤ 10 ms.
+5. GUSB2PHYCFG SUSPHY/ENBLSLPM off, GUSB3PIPECTL SUSPHY off, GCTL.PRTCAPDIR = 1 (one GCTL write, with GCTL.DSBLCLKGTNG when the
+   STAR 4846132 rule holds for this core), GUCTL.HSTINAUTORETRY, GUCTL1.RESUME_OPMODE_HS_HOST (the loan's two host bits, §6.2c);
+   GSTS.CURMOD = host ≤ 10 ms.
 6. xHCI (no xHCI store before PRTCAPDIR reads host): CNR clear ≤ 1 s; halt (RS 0, HCH ≤ 100 ms) if running; HCRST, 1 ms, HCRST and
    CNR clear ≤ 1 s each.
 7. One DMA region, physically contiguous, 64 KiB aligned, below 4 GiB when possible (then the 64-bit halves' order cannot matter),
@@ -443,13 +445,13 @@ mid-switch and the switch stops before the glue store). Order:
     bits acknowledged (only those set); later port status change events drained every period.
 11. The watch (`-watch`, or `-back` seconds): a line per PORTSC change (connect, disconnect, speed), resets of new USB 2 connections.
 12. End: RS 0, HCH, HCRST (the controller forgets the rings; the region stays allocated). `-back=S`: GCTL soft reset by the rule,
-    PRTCAPDIR = device, GUSB2PHYCFG/GUSB3PIPECTL/GUCTL and the override as found (the glue store behind its gate); the UTMI-as-PIPE
-    selection stays (PianoDwc3 selects it too). Else the core stays in the host role until the next boot.
+    PRTCAPDIR = device (in the same GCTL write the loan's DSBLCLKGTNG bit as found), GUSB2PHYCFG/GUSB3PIPECTL/GUCTL, GUCTL1 and the
+    override as found (the glue store behind its gate); the UTMI-as-PIPE selection stays (PianoDwc3 selects it too). Else the core
+    stays in the host role until the next boot.
 
-Not done at level 5 (on purpose): the eUSB2 repeater's host clock force (an SPMI write: owner check first; Linux's workaround for L2
-entry, not needed for a connection), SUN's other stock host values,
-GCTL.DSBLCLKGTNG (left as found), any interrupt, any role lock shared with other kexts (level 5 is the only writer: PianoDwc3 off or
-time-separated, §7).
+Not done at level 5 (on purpose): SUN's other stock host values (GSBUSCFG1, RXTHRCFG, the GUCTL1/GUCTL3 bits beyond the loan's), any
+interrupt, any role lock shared with other kexts (level 5 is the only writer: PianoDwc3 off or time-separated, §7). The repeater's
+host clock force and the board's tuning belong to a live loan (§6.2c), not to the level 5 switch itself.
 
 #### 6.2b SuperSpeed bring-up (`QmpPhy.h`, host-tested by `tests/qmp_host.cpp`, 2026-12-02)
 
@@ -480,6 +482,25 @@ a dead SuperSpeed port. The session holds the lease word's USB3 route (`claimUsb
 loan stays mutually exclusive. The survey gained the two observation words (`EXTRA_INP_REG`, the pipe mux) and the
 Supported-Protocol speed-ID parse (port 2's ID 4 = SuperSpeed from the capability, the five default IDs otherwise). The
 gadget/debug console, charging and `PianoDwc3` are untouched in both states; 10 Gbit/s is not claimed (G11).
+
+#### 6.2c The three Linux host-mode settings of a host loan (2026-12-13; host-tested, not yet run with a device)
+
+A live loan's switch and return now carry the three settings Linux applies around host mode on this board. Each is a **setting, not
+a gate**: it is read back and logged (`host switch: GUCTL1.RESUME_OPMODE_HS_HOST …; GCTL.DSBLCLKGTNG …`, `back: … the loan's host
+bits as found 1`), and an unconfirmed restore is reported; only the repeater's restore keeps its boot-guard rule (as before).
+Linux applies the first two at every core init (so for both roles) and never clears them; we scope them to the loan and give the
+firmware's words back, because our device mode is a borrowed interlude in the firmware's session, not a re-init.
+
+| Setting | Linux | Ours |
+|---|---|---|
+| GUCTL1 (0xc11c) b10 RESUME_OPMODE_HS_HOST — the core drops TERMSEL/XCVRSEL/OPMODE at the end of a host U3/L2 resume, so the first packets after it can carry a bad CRC5 (a transaction error, a reset, a re-enumeration); the bit keeps the high-speed terminations (the M31 eUSB2 PHY needs it) | `drivers/usb/dwc3/core.h:285` (the bit), `core.c:1552-1556` (set when `snps,resume-hs-terminations`), `core.c:1943` (the DT flag), `arch/arm64/boot/dts/qcom/sm8750.dtsi:3334` (the flag on this SoC's USB node; the piano DTB carries it) | `UsbHostHw.h:81` (the register and the bit), `XhciHost.h:260` (stored once PRTCAPDIR reads host, after both soft resets - a core reset gives GUCTL1 its reset value), `XhciHost.h:323` (the word as found at the return); the policy word `XhciHost.h:73`; tested by `tests/xhcihost_host.cpp` `testResumeHs` |
+| GCTL (0xc110) b0 DSBLCLKGTNG — STAR 4846132: a DWC_usb31 2.00a in host mode times a CSR read out when it coincides with a RAM clock-gating entry; clock gating off costs power and buys operation. The rule: GHWPARAMS1.EN_PWROPT ≠ none **and** GHWPARAMS0.MODE ≠ gadget-only **and** the IP (GSNPSID[31:16]) is DWC_usb31 **and** GVERSION = 2.00a | `drivers/usb/dwc3/core.h:276` (the bit), `core.h:1305-1348` (the IP/version words), `core.c:1159-1171` (the rule, the comment quotes the STAR); its other clock-gating rule (`core.c:1140-1145`, STAR 9000588375) is the DWC_usb3 IP's 2.10a-2.50a: not this core | `UsbHostHw.h:82-90` (the registers, masks and the version word), `XhciHost.h:83` (`needsDsblClkGtng`), `XhciHost.h:191-196` (the two GHWPARAMS words read once, before anything is stored), `XhciHost.h:254-257` (the bit rides in the one GCTL write that gives the host role), `XhciHost.h:316-318` (the bit as found in the return's role write); tested by `testClkGating` (each word of the rule decides on a real switch) |
+| The eUSB2 repeater's board host tuning — Linux writes it once at its PHY init: the pm8550b table (0x51 08, 0x54 03, 0x57 05) overridden by the board's DT node | `drivers/phy/qualcomm/phy-qcom-eusb2-repeater.c:77-81` (the pm8550b table), `:164-183` (the DT overrides, in the order preem → disc → amplitude → res-fsdif → squelch; `qcom,squelch-detector-bp` is an index into `:41-49`), `arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts:1739-1743` (the board's node: preem 06, disc 07, amplitude 0e, res-fsdif 01, squelch -3000 mV = index 3) | `UsbHostHw.h:274-282` (the tuning registers and `kRepHostTune`: 0x57 06, 0x53 07, 0x51 0e, 0x52 01, 0x54 03, Linux's order; 0x56 untouched), `Eusb2Repeater.h:42` (`tune`: every register read and kept as found, the board's value stored where it differs and read back; once per loan), `Eusb2Repeater.h:63` (`restore`: what was stored back to its as-found value, last stored first, before the clock-force bits), `PianoUsbHost.cpp:2356-2364` (the live loan applies it after the clock force, and logs `eUSB2 repeater: as found N register(s) owed: [57] 03>06 …`); tested by `tests/b7_loan_host.cpp` `testRepeaterTune` |
+
+The stock host values SUN saw on this board (0x51/54/57 = 0f/01/05 over the firmware's 0a/03/03) are **not** Linux's and not ours:
+Linux's writes for piano are the table above (the stock UEFI's differ; §2.4). Values that would matter on the tablet: GUCTL1's bit is
+the classic cause of a "device re-enumerates after every resume" host log; the repeater's amplitude/pre-emphasis shape the high-speed
+eye at the connector.
 
 #### 6.3 Orientation and lanes
 
@@ -749,8 +770,9 @@ PianoUsbHost: smmu: stream 0x40: through a bypass bank (non-coherent: our rings 
 …
 PianoUsbHost: role: the policy would choose device: … (levels 5 and 6 take the host role whatever the cable says)
 PianoUsbHost: stage 10: host switch: the device controller stopped, the glue (override off, UTMI as PIPE), soft reset, PRTCAPDIR host
-PianoUsbHost: host switch: DWC_usb31 GSNPSID 3331… GVERSION …; found GCTL …2… (PRTCAPDIR 2) DCTL 8… (run/stop 1, halted 1 in N us) GEVNTSIZ …, override 3 of 3, UTMI as PIPE 0|1; DCTL.CSFTRST cleared in N us, GCTL soft reset not needed
-PianoUsbHost: host switch: now GCTL …1… (PRTCAPDIR 1) GSTS …1 (CURMOD 1 after N us) GUSB2PHYCFG … GUSB3PIPECTL … GUCTL …; QSCRATCH general … hs … ss …; N stores (5 QSCRATCH, 2 if the UTMI clock was already the PIPE clock; each after the clocks read on): host mode
+PianoUsbHost: host switch: DWC_usb31 GSNPSID 3331… GVERSION …; found GCTL …2… (PRTCAPDIR 2) DCTL 8… (run/stop 1, halted 1 in N us) GEVNTSIZ …, GUCTL1 …, GHWPARAMS0 … 1 …, override 3 of 3, UTMI as PIPE 0|1; DCTL.CSFTRST cleared in N us, GCTL soft reset not needed
+PianoUsbHost: host switch: now GCTL …1… (PRTCAPDIR 1) GSTS …1 (CURMOD 1 after N us) GUSB2PHYCFG … GUSB3PIPECTL … GUCTL … GUCTL1 …; QSCRATCH general … hs … ss …; N stores (5 QSCRATCH, 2 if the UTMI clock was already the PIPE clock; each after the clocks read on): host mode
+PianoUsbHost: host switch: GUCTL1.RESUME_OPMODE_HS_HOST set for the loan (clear as found)|set as found (kept)|…; GCTL.DSBLCLKGTNG set for the loan (clear before)|not by the rule|…
 PianoUsbHost: stage 11: xHCI capabilities
 PianoUsbHost: xHCI version 1.10, caplength 0x20, S slots (8 used), P ports, N scratchpad buffers, ERST max M, AC64 1 CSZ … PPC …; doorbells 0x… runtime 0x…; protocols 2; region 0x… bytes
 PianoUsbHost: stage 12: DMA region
@@ -778,8 +800,9 @@ PianoUsbHost: done: N MMIO loads, M MMIO stores; P pages mapped, 0 map failures
 ```
 
 H5h adds `hand-off by time: host mode for 120 s from 20 s, back to device mode, PianoDwc3's takeover at 200 s (piano-usb-delay)`
-after `start:`, `stage 20: back to device mode (piano-usbhost-back)` and `back: GCTL …2… (PRTCAPDIR 2) … override restored 1; N
-stores: device role (PianoDwc3's takeover programs the rest)` before the summary (`| back to device`), then PianoDwc3's usual
+after `start:`, `stage 20: back to device mode (piano-usbhost-back)` and `back: GCTL …2… (PRTCAPDIR 2) … GUCTL1 …; override restored 1,
+the loan's host bits as found 1; N stores: device role (PianoDwc3's takeover programs the rest)` before the summary (`| back to
+device`), then PianoDwc3's usual
 takeover lines (`usb-device-debug.md`). H5c adds, per connected USB 2 port, `port 1: reset: PORTSC … -> … in N ms: enabled,
 high speed` (`full`/`low` for those devices) and `+T s:` lines in the watch.
 
@@ -920,7 +943,7 @@ PianoUsbHost: hand-off: host mode
 PianoUsbHost: ucsi: connector 1 status …: nothing attached …
 PianoUsbHost: role: device: UCSI: nothing connected (device mode stays armed for the debug cable)
 PianoUsbHost: hand-off: host session 1 ends after N s (M port changes): back to device mode
-PianoUsbHost: back: GCTL …2… (PRTCAPDIR 2) …; override restored 1; N stores: device role (PianoDwc3's takeover programs the rest)
+PianoUsbHost: back: GCTL …2… (PRTCAPDIR 2) … GUCTL1 …; override restored 1, the loan's host bits as found 1; N stores: device role (PianoDwc3's takeover programs the rest)
 PianoUsbHost: hand-off: PianoDwc3 reclaims the controller: device (PianoDwc3 runs the controller)
 PianoDwc3: hand-off: reclaim 1: the core is back from PianoUsbHost: the takeover again
 PianoDwc3: stage 10: takeover: power and clocks … stage 19: takeover: run
@@ -1015,8 +1038,9 @@ controller for its own device mode). Later, the role manager (H8) returns the co
 9. Does the identity-mapped stage 1 bank work under Gunyah on piano (only bypass banks are proven natively: NativeUfs, PianoDwc3),
    and does our level 5 probe still pass with the master coherent and our rings non-cacheable (mixed attributes)? → H6a's `smmu:`
    line and its probe; `-smmu=1` and `-probe=0` separate them.
-10. The IP revision decides GCTL.CORESOFTRESET (`-csr=2`): H1's GSNPSID/GVERSION; and does the core need SUN's other stock host
-    values (GSBUSCFG1, RXTHRCFG, GUCTL1, GUCTL3, DSBLCLKGTNG) for transfers (not for a No-Op)? → H5c/H6 with a device.
+10. The IP revision decides GCTL.CORESOFTRESET (`-csr=2`): H1's GSNPSID/GVERSION; GCTL.DSBLCLKGTNG now follows Linux's STAR 4846132
+    rule and GUCTL1 b10 the board's DT flag (§6.2c), both read back on the loan's lines; whether the core still needs SUN's other stock
+    host values (GSBUSCFG1, RXTHRCFG, the rest of GUCTL1/GUCTL3) for transfers (not for a No-Op) → H5c/H6 with a device.
 11. Does host mode need the eUSB2 repeater's 19.2 MHz clock force (Linux's host-mode workaround) for connection or only for L2? → H5c.
 12. A largest-first placement in the KC builder (k27 tree) would let PianoTouch stay in the stack build (§5.2a).
 13. Does the DSP's PPM notify command completions (or only connector changes), and does it take PPM_RESET from us with charging

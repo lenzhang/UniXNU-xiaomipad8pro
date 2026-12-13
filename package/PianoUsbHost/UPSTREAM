@@ -59,6 +59,13 @@ UsbConfigDxe host values (the others, GSBUSCFG1/RXTHRCFG/GUCTL1/GUCTL3 bits, are
 The piano boot DT (out/inputs/piano-boot.dtb, sha256 50636effb5f54306ec0ab9a3061cd163d7f003d8797e04585a33205918856840; the running
 Ubuntu DT): every address, pin, bus address and power domain of UsbHostHw.h.
 
+The Linux sm8750 tree on disk (linux-sm8750-piano, 7.4-rc2 + the piano board patches; GPL-2.0, read as a specification only, nothing
+copied): drivers/usb/dwc3/{core.c,core.c's dwc3_core_setup_global_control,core.h} for GUCTL1.RESUME_OPMODE_HS_HOST
+(snps,resume-hs-terminations) and GCTL.DSBLCLKGTNG (STAR 4846132 with its GHWPARAMS words), drivers/phy/qualcomm/
+phy-qcom-eusb2-repeater.c for the pm8550b table and the DT override order, arch/arm64/boot/dts/qcom/{sm8750.dtsi,
+sm8750-xiaomi-piano.dts} for the board's repeater tuning values (the same values the boot DTB carries); docs/drivers/usb-host.md
+section 6.2c lines them up against ours.
+
 Specifications only (no code, comment or table copied): the Ubuntu piano kernel (piano/dev, 7f8d6bedde479a01f4a05d6d0581b43c7fd20a01;
 GPL-2.0): drivers/usb/dwc3/{core.h,core.c,drd.c,host.c,dwc3-qcom.c}, drivers/usb/host/{xhci.c,xhci.h,xhci-mem.c,xhci-ring.c,
 xhci-hub.c,xhci-plat.c} (the reset, the rings, the port write-back mask, the 64-bit write order), drivers/phy/qualcomm/

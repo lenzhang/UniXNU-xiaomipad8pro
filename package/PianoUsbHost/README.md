@@ -113,6 +113,8 @@ Each boot argument defaults to `0`.
   after confirmed xHCI stop and device-mode return, then verifies the bank before
   restarting the gadget.
 - `piano-usbhost-repeater=1` uses the repeater's SPMI owner channel to force the
-  19.2 MHz clock after gadget release. The host verifies the force bits and
-  restores their pre-loan values before gadget reclaim. An unconfirmed restore
-  holds the loan for the boot guard.
+  19.2 MHz clock after gadget release, then applies the board's host tuning
+  (Linux's writes for piano: 0x57 06, 0x53 07, 0x51 0e, 0x52 01, 0x54 03; 0x56
+  untouched). The host verifies the force bits, and the return restores every
+  register the pass changed to its pre-loan value before gadget reclaim. An
+  unconfirmed restore holds the loan for the boot guard.
