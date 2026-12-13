@@ -120,8 +120,6 @@ def s4_scroll(run, seconds=8):
         run.quit_app("Safari")
         run.launch(m, "Finder", ["-a", "Finder", "/System/Library/Frameworks"], "list")
         time.sleep(1.0)
-        run.hid.key("cmd+2")   # list view
-        time.sleep(1.0)
         c = center_of(run, "Finder")
         if c:
             run.mouse_to(*c)

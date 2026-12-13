@@ -17,6 +17,13 @@ MEDIA = f"{PAD_DIR}/media"
 AERIAL_DIR = "Library/Application Support/com.apple.wallpaper/aerials/videos"   # under the console user's home
 STORE = "Library/Application Support/com.apple.wallpaper/Store/Index.plist"
 P60 = 1000.0 / 60
+# window owners are localized (zh: Finder = 访达): uiprobe matches windows by the bundle's running pids instead
+BUNDLES = {"Finder": "com.apple.finder", "Safari": "com.apple.Safari", "System Settings": "com.apple.systempreferences",
+           "Terminal": "com.apple.Terminal", "TextEdit": "com.apple.TextEdit", "Notes": "com.apple.Notes",
+           "Preview": "com.apple.Preview", "Photos": "com.apple.Photos", "Music": "com.apple.Music",
+           "QuickTime Player": "com.apple.QuickTimePlayerX", "Maps": "com.apple.Maps", "Calendar": "com.apple.iCal",
+           "Reminders": "com.apple.reminders", "Mail": "com.apple.mail", "App Store": "com.apple.AppStore",
+           "Photo Booth": "com.apple.PhotoBooth", "FaceTime": "com.apple.FaceTime"}
 
 
 class Measurement:
@@ -64,6 +71,11 @@ class Run:
         self.apps_present = []
         self.added_aerials = []
         self.store_orig = None
+        self.bundle_ids = dict(BUNDLES)
+        self.secret_path = None
+
+    def key(self, owner):
+        return self.bundle_ids.get(owner, owner)
 
     # ---------------------------------------------------------------------------------------------- pad reads
     def snap(self):
@@ -111,6 +123,32 @@ class Run:
         except Exception as e:
             return [f"unreadable: {e}"]
 
+    def locked(self):
+        """True when the GUI session shows the lock screen (None when it cannot be read)."""
+        out = self.probe("session")
+        if "locked=1" in out:
+            return True
+        if "locked=0" in out:
+            return False
+        return None
+
+    def unlock(self, secret_path):
+        """HID: wake, type the login secret into the lock screen's focused field, Return; True once unlocked."""
+        from pathlib import Path
+        for attempt in range(2):
+            self.ensure_lit()
+            self.hid.key("shift")
+            time.sleep(1.0)
+            self.hid.type_secret(Path(secret_path).read_text().splitlines()[0])
+            self.hid.key("return")
+            for _ in range(20):
+                time.sleep(1)
+                if self.locked() is False:
+                    self.log("  unlocked the lock screen (HID)")
+                    time.sleep(3)
+                    return True
+        return False
+
     def console_user(self):
         return self.pad.run("/usr/bin/stat -f %Su /dev/console").stdout.strip()
 
@@ -141,7 +179,7 @@ class Run:
 
     def windows(self, owner):
         out = []
-        for line in self.probe(f"wins {shlex.quote(owner)}").splitlines():
+        for line in self.probe(f"wins {shlex.quote(self.key(owner))}").splitlines():
             f = line.split()
             if len(f) == 6 and f[5] == "0":
                 out.append(tuple(int(float(v)) for v in f[:5]))
@@ -163,9 +201,9 @@ class Run:
     def launch(self, m, owner, open_args, label, timeout_ms=20000):
         args = " ".join(shlex.quote(a) for a in open_args)
         t0 = now_us()
-        out = self.probe(f"launch {shlex.quote(owner)} {timeout_ms} -- {args}", timeout=timeout_ms / 1000 + 30)
+        out = self.probe(f"launch {shlex.quote(self.key(owner))} {timeout_ms} -- {args}", timeout=timeout_ms / 1000 + 30)
         rec = P.parse_launch(out) or {"owner": owner, "result": "unparsed", "raw": out.strip()[:200]}
-        rec.update(label=label, host_us=t0)
+        rec.update(label=label, host_us=t0, owner=owner)
         m.launches.append(rec)
         self.log(f"  {m.sid}: launch {owner} {label}: window {rec.get('window_ms')} ms ({rec.get('result')})")
         return rec
@@ -195,6 +233,9 @@ class Run:
         self.log(f"{sid} {title}")
         m = Measurement(self, sid, list(procs), period_ms)
         lit0 = self.ensure_lit()
+        if self.locked() and self.secret_path:
+            self.unlock(self.secret_path)
+        locked0 = self.locked()
         before = self.snap()
         crash0 = self.crashes()
         self.clock.sync()
@@ -240,7 +281,8 @@ class Run:
                                                              "entries": entries}))
         meta = {"sid": sid, "title": title, "t_start_host_us": t_start, "t_end_host_us": t_end, "clock_offset": self.clock.offset,
                 "clock_half_rtt_us": self.clock.half_rtt, "events": m.events, "phases": m.phases, "launches": m.launches,
-                "notes": m.notes, "extra": m.extra, "error": err, "lit_at_start": lit0, "procs": m.procs,
+                "notes": m.notes, "extra": m.extra, "error": err, "lit_at_start": lit0, "locked_at_start": locked0,
+                "locked_at_end": self.locked(), "procs": m.procs,
                 "period_ms": m.period_ms}
         (d / "meta.json").write_text(json.dumps(meta, indent=1))
         self.results[sid] = compute(meta, before, after, samples_text, rings, log_text, crash0, crash1)
@@ -277,6 +319,10 @@ def compute(meta, before, after, samples_text, rings, log_text, crash0, crash1):
     disp = samples["display"]
     res["display_ok"] = bool(disp) and all(disp) and P.display_on(sb.get("idle_state", "")) and P.display_on(sa.get("idle_state", ""))
     res["display_samples"] = [len(disp), sum(1 for d in disp if d)]
+    res["locked"] = [meta.get("locked_at_start"), meta.get("locked_at_end")]
+    if meta.get("locked_at_start") or meta.get("locked_at_end"):
+        res["display_ok"] = False   # the lock screen, not the desktop: frame numbers are not the scenario's
+        res["notes"] = res["notes"] + ["lock screen shown: scenario VOID"]
     # GPU per frame
     wmean, worst, n = P.cp_exec_p95(samples)
     res["cp"] = {"p95_wmean_ms": wmean / 1000 if wmean else None, "p95_max_ms": worst / 1000 if worst else None, "n": n,
