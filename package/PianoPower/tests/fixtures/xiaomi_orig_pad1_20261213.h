@@ -65,5 +65,22 @@ constexpr uint64_t kFiveRenegAfterMs = 4667;
 // the observer, 8-9 ms apart), the charge current written 3000 and 1500 mA in turn.
 constexpr unsigned kCapturedClassFlips = 219 + 262;
 
+// ---- The third capture, 2026-12-13 20:52-20:56 (the same tablet and charger; the first build whose 9 V session holds).
+// 9 V in force from 20:52:50.918, the fixed contract 0x230280a0 read at 20:52:55.302, the input limit 1600 mA from 20:53:05,
+// "charging: in 1081 mA at 8874 mV (9.5 W), battery +414 mA" at 20:53:24. The observer's status poll every 5 s: eight
+// "buck-contract" lines 7-8 ms apart, "status unknown/stale ... inflight=17" and "validated ... inflight=0" in turn (a
+// notification per command, its CCI read), the power source line "adapter Rp" and "adapter PD contract" in turn with them.
+// 20:53:35.728, in the decision of such a notification:
+// "buck-fast: seq=2034 path=PD 5 V ... fallback=2", "buck-safety: seq=2034 valid=0x17 cp=0x2 lpd=0 dtpt=0",
+// "ladder: 5 V (object 255, contract object 0, MiPPS pending 0)"; the sample before and the one 9 ms later read valid=0x1f
+// (103 samples 0x1f and this one 0x17 between 20:20 and 20:56; no buck-pack and no buck-reobserve line: the byte was not read).
+// Bit 3 is pack B's ISC byte (GaugeAlerts::readPack, 2u << 2).
+constexpr uint32_t kSafetyValidMissed = 0x17u;
+// The way back: the bus at 5059 mV 335 ms later, "no PD contract ... generation 27" and the 5 V request 0x130280a0 at
+// 20:53:40.728-.761, the poll at 20:53:45.733-.799 planning "PD ... 500 mA (row)" and "DCP/QC ... 1500 mA (Rp, 3000 mA
+// advertised)" in turn (three times each, "ladder: 5 V" / "ladder: 5 V ready" with them, five input-limit writes),
+// 9 V asked at 20:53:45.854 and in force at 20:53:50.836; the input limit back at 1600 mA at 20:54:05.058 (29 s after the miss).
+constexpr unsigned kCapturedWayBackClassFlips = 6;
+
 }  // namespace xiaomi_orig_20261213
 #endif

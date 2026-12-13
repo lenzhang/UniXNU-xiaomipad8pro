@@ -76,6 +76,16 @@ struct Rig {
   std::vector<Decision> decisions;
   std::vector<Write> writes;      // as the firmware took them
   unsigned cancelled = 0;
+  // Round 3 (the third capture, fixtures: kSafetyValidMissed): the safety sample of each decision as PianoPower::sampleSafety
+  // takes it. alertReads is what the next samples read (0x1e all four alert bytes); alertMisses of them read alertMissReads.
+  uint32_t alertReads = 0x1e, alertMissReads = 0x1e;
+  unsigned alertMisses = 0, safetySamples = 0, missedSamples = 0;
+  bool portBlind = false;         // no PMIC Type-C reading (the UCSI observer alone tells a detach)
+  bool ppmSilent = false;         // the PPM stops answering reads (a notification's CCI read never resolves)
+  // What the power source's adapter would be published from, sampled every millisecond: the strict form went away four times
+  // per status poll (the captured "adapter Rp" / "adapter PD contract" lines), the held form may not.
+  unsigned freshFlips = 0, heldFlips = 0;
+  int wasFresh = -1, wasHeld = -1;
 
   explicit Rig(Nine answer) : nine(answer)
   {
@@ -192,6 +202,7 @@ struct Rig {
       ucsiNotify(now + 4);
       return;
     }
+    if (ppmSilent) return;
     r[12] = 0x10; r[13] = 1;
     put32(r + 16, cci | (connectorChange ? 1u << 1 : 0));
     put32(r + 20, uint32_t(control)); put32(r + 24, uint32_t(control >> 32));
@@ -258,15 +269,25 @@ struct Rig {
     v.nowMs = now; v.chargerPdUp = true; v.chargerPdUpMs = 1;
     v.contract = &contract; v.safetyFresh = true; v.cpOff = true; v.dtptValid = alerts.complete(); v.dtpt = alerts.active();
     v.packs = packs; v.packsFresh = true; v.packsMs = now; v.board = &board; v.skin = &skin;
-    port.ok = true; port.attached = port.sourceSeen = sourceMv != 0; port.cc = sourceMv ? 2 : 0; port.rpBits = sourceMv ? 0x2 : 0;
+    port.ok = !portBlind; port.attached = port.sourceSeen = sourceMv != 0; port.cc = sourceMv ? 2 : 0; port.rpBits = sourceMv ? 0x2 : 0;
     v.port = &port;   // "a source is attached (charger present) on CC2, Rp bits 0x2 (3000 mA)"
     v.mippsBusy = mippsBusy; v.mippsPending = mippsBusy; v.mippsCurrent = mippsCurrent; v.mippsFailed = mippsFailed;
     return v;
+  }
+  // PianoPower::stepPolicy: a decision that is due takes its own safety sample first (sampleSafety, GaugeAlerts::sampled).
+  void sampleSafety()
+  {
+    uint32_t reads = alertReads;
+    if (alertMisses) {--alertMisses; reads = alertMissReads; ++missedSamples;}
+    ++safetySamples;
+    alerts.beginSample();
+    alerts.sampled(reads, now);
   }
   void stepPolicy()
   {
     LinkOutcome o;
     const unsigned queued = m.queued;
+    if (plug && link.due(m, view())) sampleSafety();
     link.step(m, view(), o);
     if (!o.decided || !plug) return;
     (void)queued;
@@ -302,6 +323,12 @@ struct Rig {
       if (r == McaAnswer || r == McaCycleDone || r == McaWritten) requestDue = 0;
       if (r == McaWritten) link.answered(m, now);
       if (contract.pdo_fallback && (r == McaCycleDone || (r == McaAnswer && m.sent_property == PIANO_MCA_PDOS))) offer(r == McaCycleDone);
+    }
+    {
+      const int fresh = piano_contract_fresh(&contract, now) != 0, held = piano_contract_held(&contract, now) != 0;
+      if (wasFresh >= 0 && fresh != wasFresh) ++freshFlips;
+      if (wasHeld >= 0 && held != wasHeld) ++heldFlips;
+      wasFresh = fresh; wasHeld = held;
     }
     if (requestDue && now >= requestDue) {link.timeout(m); requestDue = 0;}
     if (now >= cycleDue) {piano_mca_refresh(&m); cycleDue = now + 5000;}
@@ -703,8 +730,232 @@ static void fiveAfterNineIsQuiet(bool blocked)
   r.limits();
 }
 
+// ---- Round 3: the third capture (2026-12-13 20:52-20:56, fixtures: "The third capture").
+
+// 9 V in force on the fixed contract, the observer polling every 5 s. One safety sample does not read pack B's ISC byte
+// (SafetyValid 0x17, captured once in 2034 decisions). The tablet withdrew 9 V in that decision (fallback 2) and needed 15 s
+// to be back. A read that failed is no observation: nothing is written, the session stays.
+static void missedAlertReadKeepsNine()
+{
+  Rig r(NineCaptured);
+  captured(r);
+  r.runTo(cap::kListVerifiedMs + 30000);
+  CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.contract.rdo == cap::kRdoFixed9 && r.props[PIANO_MCA_ICL] == 1600);
+  const size_t writes = r.writes.size(), decisions = r.decisions.size();
+  r.alertMissReads = cap::kSafetyValidMissed & 0x1e; r.alertMisses = 1;
+  r.link.requestDecision();
+  r.runTo(cap::kListVerifiedMs + 50000);
+  summary("one missed alert read at 9 V", r);
+  CHECK(r.missedSamples == 1 && r.alerts.holds == 1 && r.decisions.size() > decisions);   // the miss was sampled and decided on
+  for (size_t i = decisions; i < r.decisions.size(); ++i)
+    CHECK(r.decisions[i].hv == PIANO_CHG_HV_ON && r.decisions[i].fallback == PIANO_CHG_FALLBACK_NONE && r.decisions[i].icl == 1600);
+  CHECK(r.count(PIANO_MCA_PD_FIXED) == 1 && r.busMv >= 8000);   // the one 9 V request, no withdrawal
+  CHECK(r.writes.size() == writes);
+  CHECK(r.alerts.complete() && !r.alerts.held);                  // and the next sample read all four again
+  r.limits();
+}
+
+// The bound of that: reads that keep failing are unknown after GaugeAlerts::kKeepMs, and unknown is the gate it always was
+// (9 V withdrawn, fallback SAFETY). A confirmed alert during the failed reads of the other pack is an alert at once.
+static void failingAlertReadsStillGate()
+{
+  {
+    Rig r(NineCaptured);
+    captured(r);
+    r.runTo(cap::kListVerifiedMs + 30000);
+    CHECK(r.link.st.hv == PIANO_CHG_HV_ON);
+    r.alertMissReads = cap::kSafetyValidMissed & 0x1e; r.alertMisses = ~0u;
+    r.link.requestDecision();
+    r.runTo(cap::kListVerifiedMs + 30000 + GaugeAlerts::kKeepMs - 1000);
+    CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.count(PIANO_MCA_PD_FIXED) == 1);          // within the bound: held
+    r.runTo(cap::kListVerifiedMs + 30000 + GaugeAlerts::kKeepMs + 12000);
+    summary("pack B's alert byte unread for good", r);
+    CHECK(r.link.st.hv != PIANO_CHG_HV_ON && r.busMv < 6000 && r.firstWrite(PIANO_MCA_PD_FIXED, 5000) > 0);
+    CHECK(!r.alerts.complete());
+    r.limits();
+  }
+  {
+    Rig r(NineCaptured);
+    captured(r);
+    r.runTo(cap::kListVerifiedMs + 30000);
+    r.alertMissReads = cap::kSafetyValidMissed & 0x1e; r.alertMisses = ~0u;
+    r.alerts.isc[0] = 3;                                         // pack A reads level 3 while pack B's byte fails
+    r.link.requestDecision();
+    r.runTo(cap::kListVerifiedMs + 33000);
+    CHECK(r.alerts.active() && r.link.st.hv != PIANO_CHG_HV_ON && r.firstWrite(PIANO_MCA_PD_FIXED, 5000) > 0);
+    r.limits();
+  }
+}
+
+// The status polls (four notifications each, a CCI read 7-8 ms after every one) take nothing away from a validated snapshot:
+// what the adapter is published from never changes at 9 V, and no decision is taken for a notification.
+static void pollsKeepTheSnapshot()
+{
+  Rig r(NineCaptured);
+  captured(r);
+  r.runTo(cap::kListVerifiedMs + 30000);
+  CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.contract.rdo == cap::kRdoFixed9);
+  r.freshFlips = r.heldFlips = 0;
+  const size_t decisions = r.decisions.size();
+  const unsigned samples = r.safetySamples;
+  r.runTo(cap::kListVerifiedMs + 60000);
+  std::printf("  30 s of status polls at 9 V: strict snapshot %u changes, held snapshot %u; %zu decisions, %u safety samples\n",
+              r.freshFlips, r.heldFlips, r.decisions.size() - decisions, r.safetySamples - samples);
+  CHECK(r.freshFlips >= 6 * 8 - 8);   // the rig does produce the captured windows (six polls, four notifications each)
+  CHECK(r.heldFlips == 0);
+  // the 5 s cycle's own and one per new snapshot; the tablet took eight per poll (56 in 30 s, 20:53:54-20:54:24)
+  CHECK(r.decisions.size() - decisions <= 14);
+  for (size_t i = decisions; i < r.decisions.size(); ++i) CHECK(!r.decisions[i].notify && r.decisions[i].contract == 2);
+}
+
+// A real withdrawal (the pack passes 45 C for a while, then cools) and the way back to 9 V, as the tablet went after its false
+// one: the request read stays the 9 V one for 4.7 s at 5 V, a new generation with the 5 V request, then after HV_RENEG_MS the
+// 500 mA barrier and 9 V asked again. On the tablet a status poll of the observer fell into that barrier (20:53:45.733-.799):
+// "PD ... 500 mA (row)" and "DCP/QC ... 1500 mA (Rp, 3000 mA advertised)" planned in turn in its notification windows, six
+// ladder lines, five input-limit writes, each window's decision cancelling the barrier's queued writes. Here the poll is put
+// where the tablet had it (the moment the barrier starts). Judged from the 5 V contract read to the 9 V request: one class, no
+// plan that goes somewhere and straight back, nothing cancelled.
+static void wayBackToNineIsQuiet()
+{
+  Rig r(NineCaptured);
+  captured(r);
+  r.runTo(cap::kListVerifiedMs + 30000);
+  CHECK(r.link.st.hv == PIANO_CHG_HV_ON);
+  for (auto &g : r.packs) g.tempDeciC = 465;
+  r.board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 46500;
+  r.link.requestDecision();
+  r.runTo(cap::kListVerifiedMs + 31000);
+  const int64_t withdrawn = r.firstWrite(PIANO_MCA_PD_FIXED, 5000);
+  CHECK(withdrawn > 0);
+  for (auto &g : r.packs) g.tempDeciC = 446;
+  r.board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 44700;
+  // to the 5 V contract (the firmware's own renegotiation, a real change: decided on as before)
+  while (!(piano_contract_held(&r.contract, r.now) && r.contract.rdo == cap::kRdoBackAt5) && r.now < r.plug + 100000) {r.pass(); ++r.now;}
+  r.runTo(r.now - r.plug + 300);
+  const uint64_t from = r.now - r.plug;
+  // to the barrier before the second request, and the observer's poll right there
+  while (!(r.link.st.contract_transition && r.link.plan.fallback == PIANO_CHG_FALLBACK_READBACK) && r.now < r.plug + 100000) {r.pass(); ++r.now;}
+  const uint64_t barrier = r.now - r.plug;
+  const unsigned cancelledBefore = r.cancelled;
+  r.contractRefresh = r.now;
+  r.freshFlips = 0;
+  while (r.firstWrite(PIANO_MCA_PD_FIXED, 9000, uint64_t(withdrawn)) < 0 && r.now < r.plug + 100000) {r.pass(); ++r.now;}
+  const unsigned cancelledAfter = r.cancelled, pollWindows = r.freshFlips;
+  r.runTo(cap::kListVerifiedMs + 70000);
+  summary("the way back to 9 V after a withdrawal", r);
+  const int64_t again = r.firstWrite(PIANO_MCA_PD_FIXED, 9000, uint64_t(withdrawn));
+  CHECK(again > int64_t(barrier) && r.link.st.hv == PIANO_CHG_HV_ON && r.busMv >= 8000 && r.props[PIANO_MCA_ICL] == 1600);
+  const uint64_t to = uint64_t(again);
+  unsigned inBarrier = 0;
+  for (const Decision &d : r.decisions) inBarrier += d.ms >= barrier && d.ms < to;
+  std::printf("  the way back (%llu-%llu ms, barrier and poll at %llu): %u back-and-forth plans, %u class changes, %u decisions "
+              "in the barrier, the 9 V request %lld ms after it started\n", (unsigned long long)from, (unsigned long long)to,
+              (unsigned long long)barrier, r.thrash(from, to), r.clsFlips(from, to), inBarrier, (long long)(again - int64_t(barrier)));
+  CHECK(pollWindows >= 6);                   // the poll ran in the barrier (its notification windows)
+  CHECK(r.clsFlips(from, to) == 0);
+  CHECK(r.thrash(from, to) == 0);
+  CHECK(cancelledAfter == cancelledBefore);
+  CHECK(again - int64_t(barrier) <= 400);    // the barrier's two writes and the request, undisturbed
+  for (const Decision &d : r.decisions) if (d.ms >= from && d.ms < to) CHECK(!d.notify && d.contract == 1);
+  r.limits();
+}
+
+// A real detach at 9 V, told by the observer alone (no PMIC Type-C reading): the notification, the CCI read naming the
+// connector 3 ms later, the status. The held snapshot ends with the CCI read, not with its grace; nothing goes up meanwhile.
+static void realDetach()
+{
+  Rig r(NineCaptured);
+  captured(r);
+  r.runTo(cap::kListVerifiedMs + 30000);
+  CHECK(r.link.st.hv == PIANO_CHG_HV_ON && piano_contract_held(&r.contract, r.now));
+  r.portBlind = true;
+  const uint32_t generation = r.contract.generation;
+  const size_t writes = r.writes.size();
+  const uint64_t at = r.now - r.plug;
+  r.sourceMv = 0; r.props[PIANO_MCA_REAL_TYPE] = 0; r.props[PIANO_MCA_PD_STATE] = 0; r.setList(cap::kListAttach, 0);
+  r.connector(false, false, 0, 0x4000);
+  r.mcaNotify(r.now + 1, 0);
+  uint64_t gone = 0;
+  for (; r.now < r.plug + at + 200; ++r.now) {
+    r.pass();
+    if (!gone && !piano_contract_held(&r.contract, r.now)) gone = r.now - r.plug - at;
+  }
+  std::printf("  detach: the snapshot was held for %llu ms after the event\n", (unsigned long long)gone);
+  CHECK(gone && gone <= 20 && gone < PIANO_CONTRACT_NOTIFY_GRACE_MS);
+  CHECK(r.contract.generation != generation);
+  r.runTo(at + 8000);
+  CHECK(r.contract.status_valid && !r.contract.connected && !r.link.st.attached && r.link.st.hv == PIANO_CHG_HV_OFF);
+  for (size_t i = writes; i < r.writes.size(); ++i) {
+    if (r.writes[i].property == PIANO_MCA_ICL) CHECK(r.writes[i].value <= 500);
+    CHECK(r.writes[i].property != PIANO_MCA_PD_FIXED || r.writes[i].value == 5000);
+  }
+  for (const Decision &d : r.decisions) if (d.ms > at + 20) CHECK(!d.contract && d.hv != PIANO_CHG_HV_ON);
+  r.limits();
+}
+
+// A real change of contract: the source goes back to 5 V by itself (the captured 5 V request read). The 9 V snapshot is gone
+// with the CCI read that names the connector; the session follows as before (5 V asked, 9 V again after the pause).
+static void realChangeToFive()
+{
+  Rig r(NineCaptured);
+  captured(r);
+  r.runTo(cap::kListVerifiedMs + 30000);
+  CHECK(r.link.st.hv == PIANO_CHG_HV_ON);
+  const uint32_t generation = r.contract.generation;
+  const uint64_t at = r.now - r.plug;
+  r.dropToFive();
+  uint64_t gone = 0, five = 0;
+  for (; r.now < r.plug + at + 200; ++r.now) {
+    r.pass();
+    if (!gone && !(piano_contract_held(&r.contract, r.now) && r.contract.mv == 9000)) gone = r.now - r.plug - at;
+    if (!five && piano_contract_held(&r.contract, r.now) && r.contract.mv == 5000) five = r.now - r.plug - at;
+  }
+  std::printf("  change to 5 V: the 9 V snapshot ended %llu ms after the event, the 5 V contract was read at %llu ms\n",
+              (unsigned long long)gone, (unsigned long long)five);
+  CHECK(gone && gone <= 20 && five && five <= 100 && r.contract.generation != generation);
+  for (const Decision &d : r.decisions) if (d.ms > at + 20 && d.ms < at + 200) CHECK(d.hv != PIANO_CHG_HV_ON || d.icl <= 500);
+  r.runTo(at + 3000);
+  CHECK(r.firstWrite(PIANO_MCA_PD_FIXED, 5000, at) > 0 && r.link.st.hv == PIANO_CHG_HV_OFF);
+  r.runTo(at + 40000);
+  CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.busMv >= 8000);   // and back, as sourceLeavesNine()
+  r.limits();
+}
+
+// A notification whose CCI read is never answered: held for the grace, then not (the policy's own notification rules from
+// there), and the transport's 1.5 s bound quarantines the observer as before.
+static void unresolvedNotification()
+{
+  Rig r(NineCaptured);
+  captured(r);
+  r.runTo(cap::kListVerifiedMs + 30000);
+  while (r.contract.stage != PianoContractIdle || r.contract.notify_pending) {r.pass(); ++r.now;}
+  CHECK(piano_contract_held(&r.contract, r.now));
+  r.ppmSilent = true;
+  r.notifications = true; r.ucsiNotify(r.now);
+  const uint64_t at = r.now;
+  for (; r.now < at + PIANO_CONTRACT_NOTIFY_GRACE_MS - 5; ++r.now) {r.pass(); CHECK(piano_contract_held(&r.contract, r.now));}
+  for (; r.now < at + PIANO_CONTRACT_NOTIFY_GRACE_MS + 20; ++r.now) r.pass();
+  CHECK(!piano_contract_held(&r.contract, r.now) && !piano_contract_status_held(&r.contract, r.now));
+  for (; r.now < at + 2000; ++r.now) r.pass();
+  CHECK(r.contract.quarantined && !r.contract.valid);
+  r.runTo(r.now - r.plug + 20000);
+  CHECK(r.props[PIANO_MCA_ICL] <= 1600);
+  r.limits();
+}
+
 int main()
 {
+  if (std::getenv("XR_ROUND3")) {
+    missedAlertReadKeepsNine();
+    failingAlertReadsStillGate();
+    pollsKeepTheSnapshot();
+    wayBackToNineIsQuiet();
+    realDetach();
+    realChangeToFive();
+    unresolvedNotification();
+    std::printf("xiaomi_orig_replay_host (round 3): %u checks, %u failures\n", checks, failures);
+    return failures ? 1 : 0;
+  }
   capturedNine(false);
   capturedNine(true);
   sourceLeavesNine();
@@ -716,6 +967,13 @@ int main()
   nineVolts(NineIgnored, "9 V request ignored");
   nineVolts(NineRefused, "9 V request refused");
   safety();
+  missedAlertReadKeepsNine();
+  failingAlertReadsStillGate();
+  pollsKeepTheSnapshot();
+  wayBackToNineIsQuiet();
+  realDetach();
+  realChangeToFive();
+  unresolvedNotification();
   std::printf("xiaomi_orig_replay_host: %u checks, %u failures\n", checks, failures);
   return failures ? 1 : 0;
 }
