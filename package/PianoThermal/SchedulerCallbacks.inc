@@ -40,7 +40,7 @@ struct Scheduler {
 schedutil::CallbackGate gGate;
 Scheduler *gScheduler;  // valid only inside an admitted scope
 uint32_t gFcReady, gSchedutil;
-uint64_t gCswUpdates, gQuantumUpdates, gFcChanges;
+uint64_t gCswUpdates, gQuantumUpdates, gFcChanges, gSaturatedSnaps;
 
 ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread)
 {

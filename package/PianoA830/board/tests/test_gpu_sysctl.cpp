@@ -48,6 +48,14 @@ int main()
   for (int v = 0; v <= 6; ++v) CHECK(extInflightWriteError(v, 6) == 0);
   CHECK(extInflightWriteError(-1, 6) == EINVAL && extInflightWriteError(7, 6) == EINVAL);
   CHECK(extInflightWriteError(1 << 30, 6) == EINVAL && extInflightWriteError(3, 2) == EINVAL);
+  // The boot's depth (ext-inflight default 5): absent = 5; an explicit 0..6 as given (0 the one-job admission); above 6 = 5.
+  static_assert(kExtInflightDefault == 5, "the installed out-of-the-box depth");
+  CHECK(extInflightBoot(kExtInflightDefault, 6) == 5);
+  for (uint32_t v = 0; v <= 6; ++v) CHECK(extInflightBoot(v, 6) == v);
+  CHECK(extInflightBoot(7, 6) == 5 && extInflightBoot(UINT32_MAX, 6) == 5 && extInflightBoot(9, 2) == 2);
+  // WindowServer's seven exclusive shared slots: the external window is the newest max - 1 = 5 of the 12 shared, and a depth of
+  // 5 reaches the newest 4 of them, so at least 7 (here 8) shared slots are never an external range's.
+  CHECK(12u - (kExtInflightDefault - 1u) >= 7u && 12u - (6u - 1u) == 7u);
 
   // The exit-trace class behind the read path: !boot is the pre-start state, and each slot is
   // published exactly once — records past Capacity advance head() but never overwrite a slot, so
@@ -82,8 +90,10 @@ int main()
   // The ext-inflight handler bounds its write by the submit object's maximum (6, Adreno830Status.h).
   CHECK(count("pianogpu::extInflightWriteError(value,Adreno830ExtInflightMax)") == 1);
   CHECK(count("value<0 || value>2") == 0);
+  // The board boots the depth from piano-gpu-ext-inflight through the bounded reader, once.
+  CHECK(count("pianogpu::extInflightBoot(bootArg(\"piano-gpu-ext-inflight\", pianogpu::kExtInflightDefault), Adreno830ExtInflightMax)") == 1);
   std::ifstream status("../../adreno830/Adreno830Status.h");
   const std::string statusText{std::istreambuf_iterator<char>(status), std::istreambuf_iterator<char>()};
   CHECK(status.good() && statusText.find("enum : uint32_t {Adreno830ExtInflightMax=6};") != std::string::npos);
-  std::puts("PASS: structured GPU sysctl bounds, recovery counters, deterministic no-EAGAIN verdicts, and ext-inflight 0..6");
+  std::puts("PASS: structured GPU sysctl bounds, recovery counters, deterministic no-EAGAIN verdicts, ext-inflight 0..6 and its boot default 5");
 }

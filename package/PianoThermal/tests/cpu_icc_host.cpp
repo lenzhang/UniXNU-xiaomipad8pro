@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "../../PianoPower/CpuIcc.h"
+#include "Sm8750GpuLevels.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -122,9 +123,42 @@ static void testVoteAllowed()
     std::puts("PASS: SM8750 CPU ICC voteAllowed hard conditions and a steady top tier");
 }
 
+// piano-cpufreq-mem-bcm=1 under schedutil=1 (schedutil-snap, 2026-12-13): the CPU's DDR/LLCC vote follows the busiest core's busy
+// time, never its clock, so a schedutil-lowered clock cannot lower it while a c0 or c1 core works (a 1785 MHz core at 100 % busy
+// votes the top tier exactly as a 4320 MHz one), and its top tier is at or above every DDR level PianoA830 votes (the bus table's
+// top, 18,597,656 kBps). The two clients never fight: DRV-2 composes the CPU overlay over the GPU's word (Sm8750Rpmh.c
+// compose_word, peak = the higher, average = the sum; test_sm8750_rpmh.c), so either client's vote stands whatever the other's is.
+static void testSchedutilCoexistence()
+{
+    constexpr uint64_t ms = 1000000;
+    // Busy only: either cluster's busiest core at 50 % or more is the top tier at once; the fence waits of a schedutil CPU
+    // (busy under 20 %) end it only after the 960 ms down hold.
+    for (const int32_t c0 : {0, 500, 1000})
+        for (const int32_t c1 : {0, 500, 1000}) {
+            cpuicc::Demand demand;
+            const int32_t busiest = c0 > c1 ? c0 : c1;
+            const uint32_t want = demand.update(1 * ms, true, true, busiest, uint32_t(c0 + c1), false);
+            assert(want == (busiest >= 500 ? cpuicc::kPeakKBps[2] : 0u));
+        }
+    cpuicc::Demand demand;
+    assert(demand.update(1 * ms, true, true, 1000, 1000, false) == 19046400);
+    for (uint64_t t = 5; t < 960; t += 5) assert(demand.update(t * ms, true, true, 150, 150, false) == 19046400);
+    assert(demand.update(966 * ms, true, true, 150, 150, false) == 0);
+    // At or above every DDR level the GPU votes, in kBps and in the MC0/SH0 peak fields DRV-2 composes.
+    auto db = fixture(4800000, 64);
+    cpuicc::Path path;
+    assert(path.discover(*db) == 0);
+    for (unsigned level = 0; level < Sm8750DtDdrLevels; ++level) {
+        assert(cpuicc::kPeakKBps[2] >= Sm8750DtDdrKbps[level]);
+        for (const auto &r : path.resources) assert(r.peakField(cpuicc::kPeakKBps[2]) >= r.peakField(Sm8750DtDdrKbps[level]));
+    }
+    std::puts("PASS: CPU DDR/LLCC vote under schedutil: busy-driven (clock-independent) top tier for c0 or c1, at or above every GPU DDR level");
+}
+
 int main()
 {
     testCpuPath();
     testPeakFields();
     testVoteAllowed();
+    testSchedutilCoexistence();
 }

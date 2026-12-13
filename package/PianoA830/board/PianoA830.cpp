@@ -1400,12 +1400,12 @@ int sysctlGpuRefusals(struct sysctl_oid *,void *,int,struct sysctl_req *req)
   bool any=false;
   for(unsigned entry=0;entry<NativeAdrenoFailureEntries;++entry) {
     for(unsigned row=0;row<NativeAdrenoFailureRows;++row) {
-      char line[160];
-      const int count=native_adreno_failure_line(entry,row,line,sizeof(line)-1);
+      char failure[160];   // not the residency rows' line below (-Wshadow)
+      const int count=native_adreno_failure_line(entry,row,failure,sizeof(failure)-1);
       if(count<=0)break;
-      const size_t bytes=size_t(count)<sizeof(line)-1?size_t(count):sizeof(line)-2;
-      line[bytes]='\n';
-      const int error=SYSCTL_OUT(req,line,bytes+1);
+      const size_t bytes=size_t(count)<sizeof(failure)-1?size_t(count):sizeof(failure)-2;
+      failure[bytes]='\n';
+      const int error=SYSCTL_OUT(req,failure,bytes+1);
       if(error)return error;
       any=true;
     }
@@ -1519,9 +1519,10 @@ int sysctlGpuFenceEvent(struct sysctl_oid *oidp,void *,int,struct sysctl_req *re
             before,value?"the wakeup ends the wait, the 1 ms poll slice stays as the timeout step":"today's slices again");
   return 0;
 }
-// machdep.piano_gpu_ext_inflight (root): 0/1 one in-flight job per external range (today's admission control), 2..6 that many
+// machdep.piano_gpu_ext_inflight (root): 0/1 one in-flight job per external range (the old admission control), 2..6 that many
 // (the reserved slot and the newest N - 1 shared slots; the next submission waits its oldest fence as before; the seven oldest
-// shared slots stay WindowServer's). Above 6: EINVAL, unchanged. Live: read per submit. One line per change.
+// shared slots stay WindowServer's). Above 6: EINVAL, unchanged. Live: read per submit. One line per change. The boot's value is
+// piano-gpu-ext-inflight (default 5, pianogpu::kExtInflightDefault).
 int sysctlGpuExtInflight(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req)
 {
   int value=int(__atomic_load_n(&adreno830_ext_inflight,__ATOMIC_ACQUIRE));
@@ -1698,7 +1699,8 @@ int sysctlGpuIdleVotesState(struct sysctl_oid *, void *, int, struct sysctl_req 
   PianoTemporary<char[512]> textStorage;
   if(!textStorage)return ENOMEM;
   auto &text=textStorage.get();
-  // gpu-votes-follow: its fields after the idle votes' (their parsers keep working); reason = the DDR choice's
+  // gpu-votes-follow: its fields after the idle votes' (their parsers keep working); reason = the DDR choice's; gpu-ddr-burst-hold's
+  // two last (the GPU's burst carried the DDR need at the last look; burst holds since the boot)
   const int n = snprintf(text, sizeof text, "mode=%u mask=%u applied=%u down=%u blocked=%u downs=%u ups=%u failures=%u down_ms=%llu "
                          "cx_vlvl=%#x mx_vlvl=%#x ddr_kbps=%u follow=%u follow_cpu_mhz=%u follow_blocked=%u reason=%s "
                          "gpu_level=%u need_ddr_level=%u need_rails_top=%u cpu_mhz=%u follow_votes=%u follow_failures=%u",
@@ -1706,7 +1708,11 @@ int sysctlGpuIdleVotesState(struct sysctl_oid *, void *, int, struct sysctl_req 
                          s.failures, (unsigned long long)s.downMs, s.cxVlvl, s.mxVlvl, s.ddrKbps, s.follow, s.followCpuMhz,
                          s.followBlocked, followReasonName(s.followReason), s.followLevel, s.followDdrLevel, s.followRailsTop,
                          s.followCpuSeenMhz, s.followVotes, s.followFailures);
-  return SYSCTL_OUT(req, text, size_t(n < 0 ? 0 : n >= int(sizeof text) ? int(sizeof text) - 1 : n) + 1);
+  // a second call for the two last (one call with all of them passes the kext's 384-byte frame limit)
+  const int head = n < 0 ? 0 : n >= int(sizeof text) ? int(sizeof text) - 1 : n;
+  const int tail = snprintf(text + head, sizeof text - size_t(head), " gpu_burst=%u gpu_bursts=%u", s.followBurst, s.followBursts);
+  const int all = head + (tail < 0 ? 0 : tail);
+  return SYSCTL_OUT(req, text, size_t(all >= int(sizeof text) ? int(sizeof text) - 1 : all) + 1);
 }
 // gpu-votes-follow (2026-11-29, private GPU-VOTES-FOLLOW.md). Write (root): 0 off (the host votes as the idle votes leave them; what the
 // follow lowered goes back to the top at the next look), 1 the host votes follow need; EINVAL above 1, EBUSY outside piano-gpu-idle=1.
@@ -3095,6 +3101,11 @@ bool PianoA830::start(IOService *provider)
   registerGpuBusy();
   registerGpuLegacyBoard();
   __atomic_store_n(&adreno830_fence_event, bootArg("piano-gpu-fence-event", 1) == 1, __ATOMIC_RELEASE);
+  // ext-inflight default 5 (2026-12-13): an installed boot admits five in-flight jobs per external range out of the box (the
+  // qualified machdep.piano_gpu_ext_inflight=5); piano-gpu-ext-inflight=0..6 picks another depth, the sysctl still changes it live.
+  __atomic_store_n(&adreno830_ext_inflight,
+                   pianogpu::extInflightBoot(bootArg("piano-gpu-ext-inflight", pianogpu::kExtInflightDefault), Adreno830ExtInflightMax),
+                   __ATOMIC_RELEASE);
   registerGpuGap();
   registerGpuCacheBatch();
   registerGpuPaged();

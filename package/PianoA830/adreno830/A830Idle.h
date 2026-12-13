@@ -110,6 +110,8 @@ struct A830IdleVotesState {
     uint32_t followDdrLevel,followRailsTop;   /* the need's DDR bus level and whether the rails had to be at the top */
     uint32_t followCpuSeenMhz;      /* the CPU input at the last look (the highest cluster's MHz; 0 none) */
     uint32_t followVotes,followFailures;      /* host votes the follow sent, failed ones; since the boot */
+    /* gpu-ddr-burst-hold (below): the GPU's own burst carried the need at the last look; burst holds begun since the boot */
+    uint32_t followBurst,followBursts;
 };
 
 /* UniXNU-piano (gpu-votes-follow, 2026-11-29; private 20261129-idle-power/AERIAL-POWER.md fix 1, GPU-VOTES-FOLLOW.md): the host votes
@@ -144,15 +146,56 @@ enum A830FollowReason : uint8_t {
 };
 /* The switch's CPU value: 0 (no CPU input) or A830FollowCpuMinMhz..A830FollowCpuMaxMhz; false for anything else. */
 static inline bool A830FollowCpuValid(uint32_t mhz) {return !mhz || (mhz>=A830FollowCpuMinMhz && mhz<=A830FollowCpuMaxMhz);}
+
+/* UniXNU-piano (gpu-ddr-burst-hold, 2026-12-13; private 20261210-unleash/ANALYSIS-fn-a830-schedutil-ddr-hold-and-cache-passes-
+ * 20261213.md §1-§2): the top DDR level from the GPU's own activity. With machdep.piano_cpufreq_schedutil=1 the CPU threads that
+ * block on GPU fences clock down to 1785..2246 MHz, under the CPU step (followCpuMhz, 2400), so the CPU no longer carries the DDR
+ * vote while the GPU works; and between a burst's submissions the DCVS steps the GPU level down (or reports its floor), whose bus-min
+ * is below the top (900 MHz: 7 on the 14-level bins), so the need fell to the display's floor (level 5, 8.2 GB/s) in the gaps of
+ * sustained GPU work: bandwidth-bound GPU and CPU work and the CPU cache maintenance of the GPU's buffers then ran on half the DDR.
+ * The burst hold: once the GPU ran at A830FollowBurstKhz (900 MHz) or above, the need is the top level for as long as that level and
+ * the GPU's work (a submission, or work in flight) are both within the active window: the DCVS's own submission idle threshold under
+ * a floor, A830FollowBurstHoldMs (its FloorIdleMs, 410 ms) or machdep.piano_gpu_ac_idle_hold_ms when that is longer and the AC floor
+ * is on. Whatever the CPU clock. A GPU quiet past the window (an idle desktop), or one working below 900 MHz (the lock screen's
+ * Aerial at 832 MHz), gets what it got before: its bus-min, the CPU step, the display's floor; and the follow's 250 ms hold. */
+enum : uint32_t {A830FollowBurstKhz=900000,A830FollowBurstHoldMs=410,A830FollowBurstHoldMaxMs=2000};
+/* The active window in ms: A830FollowBurstHoldMs, or acIdleHoldMs (machdep.piano_gpu_ac_idle_hold_ms while the AC floor is on; 0 none)
+ * when longer, at most A830FollowBurstHoldMaxMs (the knob's own bound). */
+static inline uint32_t A830FollowBurstHold(uint32_t acIdleHoldMs)
+{
+    const uint32_t hold=acIdleHoldMs>A830FollowBurstHoldMs?acIdleHoldMs:uint32_t(A830FollowBurstHoldMs);
+    return hold>A830FollowBurstHoldMaxMs?uint32_t(A830FollowBurstHoldMaxMs):hold;
+}
+/* The burst state (the DCVS thread's). step: high = the GPU Active at a level of A830FollowBurstKhz or above at this look; activityNs =
+ * the GPU's newest work (now while work is in flight or held, else the newest submission; may be later than now; 0 never); holdMs =
+ * A830FollowBurstHold. Returns whether the burst holds the top now and names the look at which it ends in *next (unchanged when 0
+ * wanted or later). */
+struct A830FollowBurst {
+    uint64_t highAt=0;     /* the last look the GPU ran at A830FollowBurstKhz or above (0 never) */
+    bool step(uint64_t now,bool high,uint64_t activityNs,uint32_t holdMs,uint64_t *next)
+    {
+        if(high)highAt=now;
+        if(!highAt || !activityNs)return false;
+        const uint64_t since=activityNs<highAt?activityNs:highAt;   /* the older of the two closes the window */
+        const uint64_t end=since+uint64_t(holdMs)*1000000u;
+        if(now>=end)return false;
+        if(next && (!*next || end<*next))*next=end;
+        return true;
+    }
+    void reset() {highAt=0;}
+};
+
 struct A830FollowNeed {uint8_t ddrLevel;bool railsTop;uint8_t reason;};
 /* The need for one look. gmuLevel: the DCVS's (0 asleep); gxVlvl, busMin: that level's qcom,level and qcom,bus-min; floorLevel: the
  * display's; topLevel: the level S5 left (the follow never asks more); railVlvl: the idle rails (0 keeps them at the top); cpuMhz: the
- * busiest cluster's frequency now (0 unknown); cpuStepMhz: the threshold (0 no CPU input). */
+ * busiest cluster's frequency now (0 unknown); cpuStepMhz: the threshold (0 no CPU input); gpuBurst: A830FollowBurst::step's answer
+ * (the top, reason A830FollowGpu). */
 static inline A830FollowNeed A830FollowNeedOf(uint8_t gmuLevel,uint32_t gxVlvl,uint8_t busMin,uint8_t floorLevel,uint8_t topLevel,
-    uint32_t railVlvl,uint32_t cpuMhz,uint32_t cpuStepMhz)
+    uint32_t railVlvl,uint32_t cpuMhz,uint32_t cpuStepMhz,bool gpuBurst=false)
 {
     A830FollowNeed need{floorLevel,false,A830FollowDisplay};
     if(gmuLevel && busMin>need.ddrLevel) {need.ddrLevel=busMin;need.reason=A830FollowGpu;}
+    if(gpuBurst && topLevel>need.ddrLevel) {need.ddrLevel=topLevel;need.reason=A830FollowGpu;}
     if(cpuStepMhz && cpuMhz>=cpuStepMhz) {
         const uint8_t cpu=cpuMhz>=cpuStepMhz+A830FollowCpuTopMhz?topLevel:uint8_t(A830FollowCpuLevel);
         if(cpu>need.ddrLevel) {need.ddrLevel=cpu;need.reason=cpuMhz>=cpuStepMhz+A830FollowCpuTopMhz?A830FollowCpuTop:A830FollowCpu;}

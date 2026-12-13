@@ -58,6 +58,15 @@ inline int extInflightWriteError(int value, uint32_t max) {
   return value >= 0 && uint32_t(value) <= max ? 0 : EINVAL;
 }
 
+// The boot's external in-flight admission (ext-inflight default 5, 2026-12-13): absent piano-gpu-ext-inflight is
+// kExtInflightDefault, the depth Merge #205/#207 qualified on silicon (kIOReturnBusy retries 4,317 -> 0 with ext_inflight=5);
+// an explicit 0..max is taken as given (0/1 the one-job admission, 2..max the A/B depths); anything above max is the default.
+// The newest max - 1 shared slots stay the only ones an external range reaches, so the seven oldest stay WindowServer's.
+constexpr uint32_t kExtInflightDefault = 5;
+inline uint32_t extInflightBoot(uint32_t value, uint32_t max) {
+  return value <= max ? value : (kExtInflightDefault <= max ? kExtInflightDefault : max);
+}
+
 // snprintf returns the required size. A structured snapshot must fit in its entirety.
 inline size_t snapshotLength(int written, size_t capacity, bool withNul = false)
 {

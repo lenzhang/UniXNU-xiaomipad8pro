@@ -2995,9 +2995,13 @@ struct FollowState {
     uint8_t level=0;               /* A830DcvsOps::noteLevel, the DCVS thread's */
     uint32_t cpuMhz=0;uint64_t cpuAt=0;
     uint32_t votes=0,failures=0,periodVotes=0;
+    A830FollowBurst burst;         /* gpu-ddr-burst-hold (A830Idle.h) */
+    uint64_t activityNs=0;         /* the GPU's newest work at this look (dcvsIdleTick: now while not quiet, else the newest submission) */
+    bool burstOn=false;            /* the burst carried the need at the last look */
+    uint32_t bursts=0;             /* burst holds begun since the boot */
 } gFollow;
 /* What adreno830_idle_votes_state reads of it (any thread): each word stored whole by the DCVS thread at its look. */
-struct FollowStateWords {uint32_t blocked,reason,level,ddrLevel,railsTop,cpuMhz,votes,failures;} gFollowWords;
+struct FollowStateWords {uint32_t blocked,reason,level,ddrLevel,railsTop,cpuMhz,votes,failures,burst,bursts;} gFollowWords;
 void dcvsNoteLevel(void *,uint8_t level) {gFollow.level=level;}
 void followPublish()
 {
@@ -3010,6 +3014,8 @@ void followPublish()
     __atomic_store_n(&w.cpuMhz,f.cpuMhz,__ATOMIC_RELEASE);
     __atomic_store_n(&w.votes,f.votes,__ATOMIC_RELEASE);
     __atomic_store_n(&w.failures,f.failures,__ATOMIC_RELEASE);
+    __atomic_store_n(&w.burst,f.burstOn?1u:0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&w.bursts,f.bursts,__ATOMIC_RELEASE);
 }
 /* The DDR level the follow may not exceed: the one S5 left (gIdleDdrFloorKbps; level 11 on the daily line), or the highest below it. */
 uint8_t followTopLevel()
@@ -3048,7 +3054,14 @@ int followVotes(uint64_t now,bool fresh,uint64_t *next)
     const uint32_t gx=level?t.level[level-1].vlvl:0u;
     const uint8_t busMin=level?t.level[level-1].bus_min:uint8_t(0);
     const uint8_t top=followTopLevel();
-    f.need=A830FollowNeedOf(level,gx,busMin,gIdle.ddrLevel,top,gIdle.railVlvl,f.cpuMhz,cpuStep);
+    /* gpu-ddr-burst-hold: a GPU at 900 MHz or above within its active window holds the top, whatever the CPU clock */
+    const bool high=level && t.level[level-1].khz>=A830FollowBurstKhz;
+    const uint32_t holdMs=A830FollowBurstHold(g830.dcvs.acFloor()?g830.dcvs.acIdleHold():0u);
+    uint64_t burstEnd=0;   /* the look at the window's end: named once the votes went through */
+    const bool burst=f.burst.step(now,high,f.activityNs,holdMs,&burstEnd);
+    if(burst && !f.burstOn)++f.bursts;
+    f.burstOn=burst;
+    f.need=A830FollowNeedOf(level,gx,busMin,gIdle.ddrLevel,top,gIdle.railVlvl,f.cpuMhz,cpuStep,burst);
     uint32_t kbps=adreno830_ddr_kbps(f.need.ddrLevel);
     if(!kbps || kbps>gIdleDdrFloorKbps)kbps=gIdleDdrFloorKbps;
     const uint64_t hold=uint64_t(A830FollowHoldMs)*1000000u;
@@ -3063,6 +3076,7 @@ int followVotes(uint64_t now,bool fresh,uint64_t *next)
         if(!rc && railsChanged && !railsTop)rc=Sm8750RpmhHostRailsIdle(&g830.host,gIdle.railVlvl);
     }
     if(rc!=Sm8750RpmhOk) {followFail(rc,now);return rc;}
+    if(burstEnd && next && (!*next || burstEnd<*next))*next=burstEnd;
     f.lowered=f.ddr.held<gIdleDdrFloorKbps || !f.rails.held;
     if(ddrChanged || railsChanged) {   /* one followed change (the Sm8750Rpmh calls send nothing for a level already held) */
         ++f.votes;++f.periodVotes;
@@ -3183,6 +3197,7 @@ uint64_t dcvsIdleTick(void *,uint64_t now,bool quiet,uint64_t lastSubmit)
     const bool followActive=followOn && !gFollow.blocked;
     if(gIdle.mode<2 && !mask && !gIdleVotes.down && !p1Ms && !p1Unseen && !followActive && !gFollow.lowered)return 0;
     if(followActive)followSampleCpu(now);   /* the DCVS thread's alone; outside the host-vote mutex */
+    gFollow.activityNs=quiet?lastSubmit:now;   /* gpu-ddr-burst-hold: work in flight (or a holder, a recovery) is activity now */
     /* UniXNU-piano (A830Suspend.h): while a system suspend has the GPU (its gate shut), its votes are the suspend's: nothing here.
      * Looked at again under the host-vote mutex, so a vote of this tick and the suspend's never interleave. */
     HostVotes votes;
@@ -4136,6 +4151,8 @@ extern "C" void adreno830_idle_votes_state(A830IdleVotesState *state)
     state->followCpuSeenMhz=__atomic_load_n(&fw.cpuMhz,__ATOMIC_ACQUIRE);
     state->followVotes=__atomic_load_n(&fw.votes,__ATOMIC_ACQUIRE);
     state->followFailures=__atomic_load_n(&fw.failures,__ATOMIC_ACQUIRE);
+    state->followBurst=__atomic_load_n(&fw.burst,__ATOMIC_ACQUIRE);
+    state->followBursts=__atomic_load_n(&fw.bursts,__ATOMIC_ACQUIRE);
 }
 /* UniXNU-piano (gpu-votes-follow, A830Idle.h): the switch and the CPU threshold at run time. Any thread; the DCVS thread acts at its next
  * look (within its window, or its status second while the GPU idles); switched off, what the follow lowered goes back there. */

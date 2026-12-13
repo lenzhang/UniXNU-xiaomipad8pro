@@ -256,7 +256,7 @@ extern uint32_t adreno830_legacy_board_mode;  // atomic, machdep.piano_gpu_legac
  * 1 ms poll slice as the timeout step (a missed wakeup costs one poll slice: today's behaviour at most). Applies to
  * A830Fence::wait (NativeAdrenoPublish waitFence's sleep step) and NativeGopDisplay's GopFence wait, which asks for it with
  * callPlatformFunction("native-adreno-fence-event-wait"). adreno830_ext_inflight (machdep.piano_gpu_ext_inflight, root):
- * 0/1 one job per external range (today's admission control), 2..Adreno830ExtInflightMax (6) that many in-flight jobs per
+ * 0/1 one job per external range (the core's default; the piano board boots 5, piano-gpu-ext-inflight), 2..Adreno830ExtInflightMax (6) that many in-flight jobs per
  * external range, the reserved slot and the newest N - 1 shared slots (NativeAdrenoSubmit::slotLocked; the seven oldest shared
  * slots stay the render server's). The A/B's counters (relaxed; Adreno830Fence::wait and the submit path add them, the
  * board's machdep.piano_gpu_busy shows them since boot): waits that woke by the completion event, waits that only advanced

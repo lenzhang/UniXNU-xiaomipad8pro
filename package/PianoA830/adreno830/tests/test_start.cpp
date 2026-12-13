@@ -2897,28 +2897,39 @@ int main()
             const unsigned top1=called("rails-top"),idle1=called("rails-idle");
             note(nullptr,10);
             CHECK(ftick(nullptr,t,false,t)==0 && called("rails-idle")==idle1+1 && ddrVotes==std::vector<uint32_t>({10687500}));
+            /* gpu-ddr-burst-hold (2026-12-13): 900 MHz busy is a GPU burst: the rails to the top, then the DDR to the top (its bus-min
+             * is 7), whatever the CPU; the look at the active window's end (410 ms) named */
             note(nullptr,11);
-            CHECK(ftick(nullptr,t+8*ms,false,t+8*ms)==0 && called("rails-top")==top1+1 && ddrVotes.size()==1 &&
-                  trace.back()=="Sm8750RpmhHostRails");   /* the rails alone (900 MHz's bus-min is 7 too) */
+            CHECK(ftick(nullptr,t+8*ms,false,t+8*ms)==t+418*ms && called("rails-top")==top1+1 && ddrVotes.size()==2 &&
+                  ddrVotes[1]==18597656 && trace.back()=="Sm8750RpmhHostDdr");
             adreno830_idle_votes_state(&fs);
-            CHECK(fs.followRailsTop==1 && fs.followDdrLevel==7);
-            /* the CPU at its top step at the same time (the switch's threshold 1000 MHz here): the rails stay, the DDR goes up */
+            CHECK(fs.followRailsTop==1 && fs.followDdrLevel==11 && fs.followReason==A830FollowGpu && fs.followBurst==1 &&
+                  fs.followBursts==1);
+            /* the CPU at its top step at the same time (the switch's threshold 1000 MHz here): nothing more to send, the GPU's reason */
             CHECK(adreno830_votes_follow_cpu_set(1000)==0);
             testCpuMhz=1800;
-            CHECK(ftick(nullptr,t+9*ms,false,t+8*ms)==t+209*ms && ddrVotes.size()==2 && ddrVotes[1]==18597656 &&
-                  called("rails-top")==top1+1);
+            CHECK(ftick(nullptr,t+9*ms,false,t+8*ms)==t+209*ms && ddrVotes.size()==2 && called("rails-top")==top1+1);
+            adreno830_idle_votes_state(&fs);
+            CHECK(fs.followReason==A830FollowGpu && fs.followDdrLevel==11);
             CHECK(adreno830_votes_follow_cpu_set(0)==0);
             testCpuMhz=0;
-            /* down to 832 after the hold: the DDR first, then the rails back to idle */
+            /* down to 832 (still busy): the rails back to idle after the hold; the DDR stays at the top until the burst's window ends
+             * (410 ms after the last 900 MHz look, t+9), then the need (832 MHz: 7) after the follow's own 250 ms hold */
             note(nullptr,10);
             CHECK(ftick(nullptr,t+10*ms,false,t+10*ms)==t+260*ms);
-            CHECK(ftick(nullptr,t+260*ms,false,t+10*ms)==0 && ddrVotes.size()==3 && ddrVotes[2]==10687500 &&
-                  called("rails-idle")==idle1+2);
-            CHECK(trace[trace.size()-2]=="Sm8750RpmhHostDdr" && trace.back()=="Sm8750RpmhHostRailsIdle");
-            /* a failed vote: the top (rails, DDR), blocked for the boot, one line; nothing more */
+            CHECK(ftick(nullptr,t+260*ms,false,t+10*ms)==t+419*ms && ddrVotes.size()==2 && called("rails-idle")==idle1+2);
+            CHECK(trace.back()=="Sm8750RpmhHostRailsIdle");
+            adreno830_idle_votes_state(&fs);
+            CHECK(fs.followBurst==1 && fs.followDdrLevel==11 && !fs.followRailsTop);
+            CHECK(ftick(nullptr,t+419*ms,true,t+10*ms)==t+669*ms && ddrVotes.size()==2);
+            adreno830_idle_votes_state(&fs);
+            CHECK(fs.followBurst==0 && fs.followDdrLevel==7 && fs.followReason==A830FollowGpu);
+            CHECK(ftick(nullptr,t+669*ms,true,t+10*ms)==0 && ddrVotes.size()==3 && ddrVotes[2]==10687500);
+            CHECK(trace.back()=="Sm8750RpmhHostDdr");
+            /* a failed vote: the top (rails, DDR), blocked for the boot, one line; nothing more (no look named for the burst) */
             faults["Sm8750RpmhHostRails"]={kIOReturnTimeout,0,0,0};
             note(nullptr,11);
-            CHECK(ftick(nullptr,t+300*ms,false,t+300*ms)==0);
+            CHECK(ftick(nullptr,t+700*ms,false,t+700*ms)==0);
             faults.erase("Sm8750RpmhHostRails");
             CHECK(idleEvents.back().kind==A830IdleEventFollowFailed && idleEvents.back().result==Sm8750RpmhTimeout);
             CHECK(ddrVotes.back()==18597656);   /* the DDR back to the boot's although the rails failed */
@@ -2926,7 +2937,7 @@ int main()
             CHECK(fs.followBlocked==1 && fs.followFailures==1 && fs.followReason==A830FollowFailed && fs.ddrKbps==18597656);
             const size_t afterFail=ddrVotes.size();const unsigned railsAfter=called("rails-idle")+called("rails-top");
             note(nullptr,1);
-            CHECK(ftick(nullptr,t+900*ms,true,t+300*ms)==0 && ftick(nullptr,t+9000*ms,true,t+300*ms)==0 && ddrVotes.size()==afterFail &&
+            CHECK(ftick(nullptr,t+1300*ms,true,t+700*ms)==0 && ftick(nullptr,t+9000*ms,true,t+700*ms)==0 && ddrVotes.size()==afterFail &&
                   called("rails-idle")+called("rails-top")==railsAfter);
             ++followCases;
             /* the CPU step (piano-gpu-votes-follow-cpu=2400): any cluster at 2400 MHz lifts an idle GPU's DDR to level 8, at 3200 to the

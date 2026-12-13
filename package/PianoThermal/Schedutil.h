@@ -111,7 +111,29 @@ struct ThreadLoad {
 };
 
 static_assert(sizeof(ThreadLoad) <= 64 && alignof(ThreadLoad) <= 8, "XNU arm perfcontrol_state");
-constexpr unsigned kTargetPermille = 800, kBoostPermille = 900;
+// The saturated-core snap (schedutil-snap, 2026-12-13; private 20261210-unleash/ANALYSIS-fn-cpu-1795-to-2500-isa-commpage-and-
+// mthp-miss-20261213.md §4.3): a core busy at or above kSaturatedPermille is capacity-bound at any clock, so the domain goes to
+// its ceiling (Policy::ceiling: the thermal, power and perf caps) in one decision instead of climbing the table 1.25x per
+// convergence of the frequency-invariant signal. A fresh thread on the Prime table otherwise spends ~10 ms at 2841.6 MHz (its
+// 0.5 seed / 0.8) and seven more OPP writes reaching 4320 MHz ~44 ms later (each a FastChannel write the firmware may lag:
+// fw_under). Two inputs carry it: the PELT wall signal here (each callback), and the poll's busiest-core busy over its load
+// window (saturatedSnap, the polled governor's hispeed rule at 90 % that schedutil had replaced). An idle domain still drops
+// at once (Policy::target's hold needs an active core).
+constexpr unsigned kTargetPermille = 800, kSaturatedPermille = 850;
+
+// The poll's half of the snap: a load tick whose busiest core of the domain was at or above kSaturatedPermille, with the
+// thermal limit at the top of the table (no thermal step in force) and no cut.
+constexpr bool saturatedSnap(bool loadTick, int32_t busiestPermille, bool thermalHeadroom)
+{
+  return loadTick && thermalHeadroom && busiestPermille >= int32_t(kSaturatedPermille);
+}
+// The poll's level under schedutil: schedTarget's, or the ceiling for a saturated core (snapped tells which).
+constexpr unsigned pollTarget(unsigned schedLevel, unsigned ceiling, bool loadTick, int32_t busiestPermille, bool thermalHeadroom,
+                              bool &snapped)
+{
+  snapped = schedLevel < ceiling && saturatedSnap(loadTick, busiestPermille, thermalHeadroom);
+  return snapped ? ceiling : schedLevel;
+}
 
 // The domain lock protects all core snapshots in the shared clock domain.
 // Only the switching CPU accesses the thread's private perfcontrol state.
@@ -177,7 +199,7 @@ struct CoreLoad {
     if (!running || !maxKhz) return 0;
     const uint64_t f = remains(now > stamp ? now - stamp : 0, halfLife);
     const uint32_t busy = grow(wall, kUtilOne, f);
-    if (busy * 1000u >= kBoostPermille * kUtilOne) return maxKhz;
+    if (uint64_t(busy) * 1000u >= uint64_t(kSaturatedPermille) * kUtilOne) return maxKhz;
     const uint32_t projected = moveToward(fi, uint32_t(uint64_t(curKhz) * kUtilOne / maxKhz), f);
     const uint64_t invariant = uint64_t(projected > fi ? projected : fi) * maxKhz;
     const uint64_t current = uint64_t(busy) * curKhz;

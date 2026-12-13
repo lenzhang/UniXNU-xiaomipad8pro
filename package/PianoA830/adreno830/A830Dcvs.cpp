@@ -22,6 +22,7 @@ namespace {
 constexpr uint64_t NsPerMs=1000000,NsPerS=1000000000;
 // Leave one 10 ms KGSL window beyond the 400 ms gaps seen between frames.
 constexpr uint32_t FloorIdleMs=410;
+static_assert(FloorIdleMs==A830FollowBurstHoldMs,"gpu-ddr-burst-hold's active window is this submission idle threshold");
 A830Dcvs *gDcvs;
 // Low bit is enabled; the remaining bits invalidate queued work across toggles.
 uint64_t gDeadlineBoostGeneration=1;

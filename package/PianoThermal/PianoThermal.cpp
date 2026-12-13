@@ -811,11 +811,14 @@ int sysctlSchedutil(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
 
 int sysctlSched(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-  char line[192];
-  snprintf(line, sizeof line, "fc_ready=%u schedutil=%u csw_updates=%llu quantum_updates=%llu fc_level_changes=%llu",
+  char line[256];
+  // schedutil-snap's fields after the counters (their parsers keep working): the threshold and the poll's snaps to the ceiling
+  snprintf(line, sizeof line, "fc_ready=%u schedutil=%u csw_updates=%llu quantum_updates=%llu fc_level_changes=%llu "
+           "saturated_permille=%u saturated_snaps=%llu",
            __atomic_load_n(&gFcReady, __ATOMIC_ACQUIRE), __atomic_load_n(&gSchedutil, __ATOMIC_ACQUIRE),
            __atomic_load_n(&gCswUpdates, __ATOMIC_RELAXED), __atomic_load_n(&gQuantumUpdates, __ATOMIC_RELAXED),
-           __atomic_load_n(&gFcChanges, __ATOMIC_RELAXED));
+           __atomic_load_n(&gFcChanges, __ATOMIC_RELAXED), schedutil::kSaturatedPermille,
+           __atomic_load_n(&gSaturatedSnaps, __ATOMIC_RELAXED));
   return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
@@ -3065,6 +3068,12 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
       const schedutil::Policy policy{g.floorLevel(), ceiling, true};
       target = schedTarget(sched_, ds, policy, mach_absolute_time());
     });
+    // schedutil-snap (Schedutil.h): a saturated core takes the domain to its ceiling now while the thermal side has headroom:
+    // the thermal limit at the top of the table, fresh readings, no cut, every sensor under its trip (cpuWiden's conditions)
+    const bool headroom = g.limit() + 1u >= g.count() && thermal[d].valid && !thermal[d].cut && thermal[d].hotExcessDeci < 0;
+    bool snapped = false;
+    target = schedutil::pollTarget(target, ceiling, loadTick, maxCoreBusy, headroom, snapped);
+    if (snapped) __atomic_fetch_add(&gSaturatedSnaps, 1ull, __ATOMIC_RELAXED);
     g.setLevel(target);
   }
   gPd[d].ceilKhz = g.khz(ceiling);
