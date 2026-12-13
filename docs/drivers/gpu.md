@@ -708,3 +708,36 @@ time for the four guarded up-steps and at least 600 seconds of acknowledged leve
   xo, skin-unknown, hard, startup, permit, knob, boostcap), `why=` (`demand` when the governor votes below the cap) and `tab=`; its
   `cap=` is `A830Dcvs::ceiling()` (it could not exceed 7 before). `machdep.piano_gpu_state` (read only, once a second): `at_us lvl mhz
   cap cap_mhz why bind want table band step ext skin_dC skin_ok raw_dC filt_dC xo_dC latched high`.
+#### CP-side timing of a framed submission (machdep.piano_gpu_cp_timing, 2026-12-13)
+
+- **Why.** `machdep.piano_gpu_busy` is GMU powered time: about 25 ms per render-server submission is one span, and the queue
+  meter's `q-us` / `rs-us` are the same span seen from the host. Three `CP_ALWAYS_ON_COUNTER` stamps the CP writes inside each
+  framed submission's own framing split it (REA-a830-submit-timing-1213). `package/PianoA830/adreno830/A830CpTiming.h`; **on by
+  default**: 16 words and no wait, thread switch or fence per framed submission (every packet the framing had keeps its words, its
+  thread and its order; kernel and raw submissions are as before).
+- **The stamps** (`NativeAdrenoRing::emitPrologue` / `emitFramedFence`, on the BR thread the framing selects there): `start` after
+  the prologue's `CP_WAIT_FOR_IDLE`, before the threads and IFPC are set; `end` at the framed fence's BR selection, before the CCU
+  invalidates (the user words are issued); `done` after the BR wait on the BV fence (the full-surface `CACHE_CLEAN` writeback),
+  before the ring timestamp. Each is `CP_REG_TO_MEM` of the counter pair (header `703e8003`, control `400808e7`: REG `8e7`, CNT 2,
+  64B - the direct profiler's packet); a `CP_MEM_WRITE` of the seqno follows as the tag, so a CPU that reads it sees all three, and
+  everything stands before the fence's `CACHE_CLEAN|IRQ`. The slots are 64 x 32 bytes at `seqno & 63` in the kernel scratch page
+  (`0x302800`, above the S8 self-test's `0x300` bytes); the queue meter's accountant reads one per accounted framed seqno after
+  the fence acquire (`A830Fence::cpSample`). `CP_REG_TO_MEM` waits for the microengine, not the shaders: `cp-exec` is issue progress.
+- **The line** (five lines, microseconds, over the last 256 framed submissions; mean / p50 / p95 / max): `cp-timing samples seen
+  untimed invalid early slow jumps pending mach-per-tick`; `submit-to-start` = the host's stamp (before the WPTR write) to `start`;
+  `cp-exec` = `start` -> `end`; `fence-drain` = `end` -> `done` (the user words' residual work, the BV `CACHE_CLEAN`, the BR wait,
+  the BR `CACHE_CLEAN`); `signal` = `done` -> the interrupt noticing the fence. The counter is 19.2 MHz with 48 significant bits;
+  mach time is this boot's scaled timebase (`mach-per-tick` = 5/4 on the k27 line, 1/1 with `piano-native-timebase=1`), taken from
+  `nanoseconds_to_absolutetime` of one second. The relation `mach = counter + offset` is checked on every completion: the offset
+  is the quickest notice seen, so **`submit-to-start` carries that latency and `signal` is what a notice took beyond it** (their
+  sum, and `cp-exec` / `fence-drain`, are exact); a completion more than 2 ms from the relation is decided by the next one: `slow`
+  = it was a slow interrupt, `jumps` = the counter stopped or was reset (0 and 0 over a 30 s run: the counter ran on with mach
+  time). `polled` counts samples a poll noticed (upper bounds), `batched` ones seen behind a newer seqno (no `signal`), `early`
+  ones placed before their own stamp, `invalid` ones with a span no submission can have, `untimed` seqnos without stamps (the
+  kernel's own work).
+- **Read and reset.** `sysctl machdep.piano_gpu_cp_timing` (`none` before the GPU's fence started); root
+  `sysctl -w machdep.piano_gpu_cp_timing=reset` starts the window and the counters over (the relation stays).
+- **Host tests**: `test_a830cptiming` (packets, slots, the 5/4 - 1/1 - 625/12 conversion, the 48-bit rollover, a slow notice, a
+  jump, the window, the line), `test_ring` (the ring's timing cases), `test_a830fence` (the accountant), `test_start` (the S8
+  binding), `test_gpu_sysctl`. **Not yet run on the tablet**: read `slow` and `jumps` over 30 s first, then the four spans on the
+  CC-anim scene beside `busy_us / submits`.
