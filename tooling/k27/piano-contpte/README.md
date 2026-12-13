@@ -53,10 +53,10 @@ staged scale, decrementer and conversion routines with simulated register
 writes and the fixed CoreAudio and Swift arithmetic described in
 [the boot argument notes](../../../docs/k27-userland-args.md#mach-time-on-piano).
 
-## K-0160 production path
+## K-0164 production path
 
 Run `python3 tooling/k27/test-piano-mthp64k.py "$XNU"` on a staged Native4K
-tree including patches through 0160. The earlier experiments above still test
+tree including patches through 0164. The earlier experiments above still test
 individual writers in isolation. This test extracts the actual opt-in control,
 regular free queue entry, steal, removal and grab functions, VM transaction,
 descriptor construction, publication, reverse lookup, range removal, split and
@@ -64,6 +64,12 @@ TLBI operand code. It models the underlying colour lists and PV operations,
 lock ordering and barrier callbacks. It checks the placement of calls in the
 surrounding XNU functions separately. The executable and source mutations must
 both fail their checks.
+
+The watermark fixture supplies one complete run and varies the free count
+from 0 through 16,001 with and without waiters. It also crosses the count,
+minimum, reserve and target near zero and `UINT32_MAX`. A 64-bit oracle
+checks each admission, the `pressure` delta and the pages left on the queue.
+A separate unsigned overflow sanitizer pass covers the same cases.
 
 The default for `piano-vm-mthp64k` and `vm.piano_mthp64k` is 0. Mode 1 batches
 sixteen anonymous pages. Mode 3 also hints the translations. Mode changes

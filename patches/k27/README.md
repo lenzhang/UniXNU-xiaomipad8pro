@@ -329,3 +329,21 @@ does not prove common VM object ownership or stability. No PTE is changed.
 
 Run `python3 tooling/k27/test-piano-vmfault-census.py` for the control,
 row isolation and window fixtures in optimized and ASan/UBSan builds.
+
+### 64 KiB zero-fill watermarks
+
+[0164](0164-k27-piano-mthp64k-16gb-watermark.patch) lets `piano_grab_run()`
+claim 16 pages when the remaining free count would cover both
+`vm_page_free_min` and `vm_page_free_reserved`. Under the free queue lock,
+it checks the count before subtracting the larger watermark. Waiters take
+priority only below `vm_page_free_target`. Either refusal increments
+`pressure` once and leaves the run queued for a later attempt.
+
+With a minimum of 14,000 pages, a reserve of 6,928 and a target of
+16,000, a count of 14,016 permits a run without waiters. At 16,000
+the run can proceed even with waiters. The thresholds follow XNU on
+all memory sizes. Patch 0123's scaling and the default mode stay unchanged.
+
+Run `python3 tooling/k27/test-piano-mthp64k.py "$XNU"` on the staged
+tree through 0164. The [host fixture](../../tooling/k27/piano-contpte/README.md#k-0164-production-path)
+checks both waiter states, unsigned boundaries and queue accounting.
