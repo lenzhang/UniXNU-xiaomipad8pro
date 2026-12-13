@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Record the staged 0017/0025 draw path against a small PM4 emitter double. */
+/* Record the staged 0017/0025 draw path against a small PM4 emitter double, and the bandwidth a fetching draw adds (0025). */
 #include <atomic>
 #include <cassert>
 #include <cstdio>
@@ -11,6 +11,7 @@ enum chip { A6XX = 6, A7XX, A8XX };
 enum Debug { NO_FB_FLUSH = 1, FB_FLUSH_ALL = 2, A830_FB_COHERENT = 4, A830_FB_TRACE = 8 };
 static unsigned debug_flags;
 #define TU_DEBUG_START(flag) (debug_flags & (flag))
+#define MAX2(a, b) ((a) > (b) ? (a) : (b))
 
 enum { MESA_SHADER_FRAGMENT, TU_CMD_DIRTY_FS = 1 };
 enum {
@@ -32,14 +33,15 @@ struct tu_subpass {
    uint32_t resolve_count = 0;
    tu_subpass_attachment *resolve_attachments = nullptr;
 };
-struct tu_render_pass_attachment { VkSampleCountFlagBits samples; VkFormat format; };
+struct tu_render_pass_attachment { VkSampleCountFlagBits samples; VkFormat format; uint32_t cpp = 4; };
 struct tu_render_pass {
    uint32_t user_attachment_count;
    tu_render_pass_attachment *attachments;
+   uint32_t attachment_count = 0;
 };
 struct tu_shader {
    struct { bool dynamic_input_attachments_used = false; } fs;
-   struct Variant { uint32_t num_samp; } *variant;
+   struct Variant { int num_samp; } *variant;
 };
 struct tu_framebuffer { uint32_t layers = 1; };
 struct tu_device { bool darwin_a830_fb_coherent = true; };
@@ -67,6 +69,7 @@ struct tu_cmd_buffer {
       struct {
          bool fb_drain_after_clear = false;
          bool reads_own_attachments = false;
+         uint32_t drawcall_bandwidth_per_sample_sum = 0;
       } rp{};
    } state;
    tu_device *device;
@@ -139,7 +142,7 @@ struct Fixture {
       {VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_R8G8B8A8_UNORM},
    };
    VkAttachmentDescription2 descriptions[2]{};
-   tu_render_pass pass{2, attachments};
+   tu_render_pass pass{2, attachments, 2};
    tu_framebuffer framebuffer{};
    tu_shader::Variant variant{1};
    tu_shader shader{{}, &variant};
@@ -266,6 +269,39 @@ int main()
    cleared.join();
    unchanged_buffer.join();
    checks += 2;
+
+   /* 0025: the bytes a fetching draw reads from its input attachments join the autotuner's per-sample draw bandwidth (sysmem
+    * reads them from memory), whatever the drain policy; a draw that reads none adds nothing. */
+   auto bandwidth = [](unsigned flags, uint32_t expected, auto change) {
+      Fixture fixture;
+      change(fixture);
+      fixture.classify();
+      debug_flags = flags;
+      tu_cs cs{SYSMEM};
+      stream = &cs;
+      record_draw<A8XX>(&fixture.cmd, &cs);
+      assert(fixture.cmd.state.rp.drawcall_bandwidth_per_sample_sum == expected);
+      assert(fixture.cmd.state.rp.reads_own_attachments == (expected != 0));
+      ++checks;
+   };
+   bandwidth(0, 4, unchanged);                                        // one RGBA8 input read
+   bandwidth(NO_FB_FLUSH, 4, unchanged);                              // the drain's A/B switch does not hide the reads
+   bandwidth(scoped, 4, unchanged);                                   // nor does the coherent skip
+   bandwidth(0, 0, [](Fixture &f) { f.variant.num_samp = 0; });     // samples nothing: not a fetching draw
+   bandwidth(0, 4, [](Fixture &f) { f.inputs[1].attachment = 1; }); // only num_samp (1) inputs are read
+   bandwidth(0, 12, [](Fixture &f) {                                  // two inputs: RGBA8 + RGBA16F
+      f.variant.num_samp = 2;
+      f.inputs[1].attachment = 1;
+      f.attachments[1].cpp = 8;
+   });
+   bandwidth(0, 4, [](Fixture &f) {                                   // per sample: a 4x RGBA8 attachment is 16 cpp
+      f.attachments[0].samples = VK_SAMPLE_COUNT_4_BIT;
+      f.attachments[0].cpp = 16;
+   });
+   bandwidth(0, 4, [](Fixture &f) {                                   // unused and out-of-range inputs count nothing
+      f.variant.num_samp = 2;
+      f.inputs[1].attachment = 2;
+   });
 
    std::printf("PASS feedback-packets: %u cases\n", checks);
 }

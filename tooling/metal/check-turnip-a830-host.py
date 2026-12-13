@@ -185,7 +185,8 @@ def feedback_packet_test(stage, out):
         'tu_util.h': ['tu_get_fb_drain_policy'],
         'tu_pass.cc': ['tu_subpass_has_ordered_color_feedback'],
         'tu_cmd_buffer.cc': ['tu_flush_dynamic_input_attachments', 'tu_draw_reads_own_attachments',
-                             'tu_can_skip_fb_drain', 'tu_sysmem_feedback_flush', 'tu_draw_fb_drain'],
+                             'tu_draw_input_read_bytes_per_sample', 'tu_can_skip_fb_drain', 'tu_sysmem_feedback_flush',
+                             'tu_draw_fb_drain'],
     }
 
     def extract(pattern, source):
