@@ -141,6 +141,8 @@ case $PAD in {"|".join(pads)}) ;; *) echo "Step 3.6.{step} is a kit for {" and "
     {pad}) BOOT={s["signed"]["image"]}; BOOT_SHA={s["signed"]["sha256"]}
           UNSIGNED={s["unsigned"]["image"]}; UNSIGNED_SHA={s["unsigned"]["sha256"]};;''' for pad, s in sorted(selectors.items()))
     boot = re.search(r'^BOOT=boot-piano-selector-s36p\d+-v12-\$PAD-signed\.img$', body, re.MULTILINE)[0]
+    if step >= SELECTOR_INSTALLED_STEP and not selectors:
+        return body   # a unit that never took a selector (pad2 on Step 3.6.26): boot_a keeps its inherited signed image
     if step >= SELECTOR_INSTALLED_STEP:
         assert set(selectors) == set(pads) and all(s.get('installed') for s in selectors.values()), 'no installed selector'
         body = replace_once(body, '^' + re.escape(boot) + '$', boot + f'''
@@ -235,6 +237,8 @@ def main():
     live_sum = pins['predecessor_stage_sums_sha256']
     assert live_sum == prior['stage_sums_sha256']
     alternate_step = INSTALLED_PREDECESSOR.get(step)
+    if pins.get('live_predecessors'):   # the kit's own (compose --predecessor-step), else the table's
+        alternate_step = int(next(key for key in pins['live_predecessors'] if key != '15'))
     alternate_stage = None
     if alternate_step:
         assert previous == 15 and live_sum == pins['live_predecessors']['15']

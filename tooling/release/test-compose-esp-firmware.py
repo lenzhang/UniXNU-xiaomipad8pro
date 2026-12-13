@@ -236,6 +236,12 @@ class Step26Options(unittest.TestCase):
             (['--step', '28', '--audited-kc-dir', 'k', '--step27', 'x', '--pads', 'pad1'],
              '--selector-v2 names the signed boot_a of every unit of --pads'),
             (['--step', '27', '--audited-kc-dir', 'k', '--step26', 'x', '--cpuidle', '0'], '--cpuidle is for Step 3.6.28 on'),
+            (['--step', '28', '--audited-kc-dir', 'k', '--step27', 'x', '--pads', 'pad1', '--predecessor-step', '27'],
+             '--predecessor-step names an installed step, from Step 3.6.29 on'),
+            (['--step', '29', '--audited-kc-dir', 'k', '--step28', 'x', '--pads', 'pad2', '--predecessor-step', '26'],
+             '--step26 is required only for Step 3.6.27'),
+            (['--step', '29', '--audited-kc-dir', 'k', '--step26', 'x', '--pads', 'pad2', '--predecessor-step', '26',
+              '--selector-v2', 'pad2=s'], 'a unit on a line before Step 3.6.27 runs its inherited selector'),
             (['--step', '30'], "argument --step: invalid choice: '30'"),
         ):
             with self.subTest(argv=argv):

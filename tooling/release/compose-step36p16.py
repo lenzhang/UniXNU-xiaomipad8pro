@@ -51,6 +51,11 @@ PREDECESSOR_STAGE_SUMS = {
 # Step 3.6.26 follows the installed Step 3.6.25 through --step25: both units run its Path B ESPs. Step 3.6.27 follows the
 # installed Step 3.6.26 through --step26, Step 3.6.28 the installed Step 3.6.27 through --step27.
 INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27, 29: 28}
+PREDECESSOR_TABLE = dict(INSTALLED_PREDECESSOR)   # as released, never overridden
+# From Step 3.6.29 on a release can be built for a unit whose installed line is an earlier step than the table names
+# (--predecessor-step N, with --stepN: pad2 runs Step 3.6.26 while pad1 runs Step 3.6.28b). The same content, the unit's own
+# installed predecessor as the live stage the installer admits and as the recovery pair.
+UNIT_PREDECESSOR_STEP = 29
 # From Step 3.6.26 on the forward ESP also carries its own boot menu and ADT: the governed boot defaults (the static-if
 # validation_disables=0x800 on the two macOS lines; piano-oryon-prime-pull=1, piano-cpufreq-schedutil=1 and
 # piano-vm-mthp64k=<mode> in the ADT tail) and the unit's provisioned Path B NVRAM binding, re-staged from the ledger as
@@ -418,6 +423,8 @@ def main():
     parser.add_argument('--step26', type=Path, help='verified Step 3.6.26 predecessor kit for Step 3.6.27')
     parser.add_argument('--step27', type=Path, help='verified Step 3.6.27 predecessor kit for Step 3.6.28')
     parser.add_argument('--step28', type=Path, help='verified Step 3.6.28 predecessor kit (the installed S36p28b) for Step 3.6.29')
+    parser.add_argument('--predecessor-step', type=int, metavar='N',
+                        help='Step 3.6.29 on: the installed step of the unit(s) this kit is for, when not the table\'s')
     parser.add_argument('--pads', default=','.join(PADS), help='the units this release is for (comma-separated; default all)')
     parser.add_argument('--unit-identity', action='append', default=[], metavar='PAD=FILE',
                         help=f'Step 3.6.{IDENTITY_STEP} on: the unit\'s Mac identity file, placed in its forward ADT')
@@ -434,9 +441,14 @@ def main():
     args = parser.parse_args()
     if (args.step >= 18) != (args.audited_kc_dir is not None):
         parser.error('--audited-kc-dir is required only for Steps 3.6.18 through 3.6.26')
+    if args.predecessor_step is not None and (args.step < UNIT_PREDECESSOR_STEP or
+                                              args.predecessor_step not in set(INSTALLED_PREDECESSOR.values())):
+        parser.error(f'--predecessor-step names an installed step, from Step 3.6.{UNIT_PREDECESSOR_STEP} on')
+    if args.predecessor_step is not None:
+        INSTALLED_PREDECESSOR[args.step] = args.predecessor_step
     for prior_step in sorted(set(INSTALLED_PREDECESSOR.values())):
         followers = [step for step, prior in INSTALLED_PREDECESSOR.items() if prior == prior_step]
-        if (getattr(args, f'step{prior_step}') is not None) != (args.step in followers):
+        if (getattr(args, f'step{prior_step}') is not None) != (INSTALLED_PREDECESSOR.get(args.step) == prior_step):
             parser.error(f'--step{prior_step} is required only for Step 3.6.{followers[0]}'
                          + (f' and Step 3.6.{followers[-1]}' if len(followers) > 1 else ''))
     if args.firmware_dir is not None and (args.step < ESP_FIRMWARE_STEP or not args.firmware_dir.is_dir()):
@@ -464,8 +476,10 @@ def main():
     identities = {pad: unit_identity_values(path) for pad, path in
                   per_pad(args.unit_identity, '--unit-identity', IDENTITY_STEP).items()}
     selectors = per_pad(args.selector_v2, '--selector-v2', INSTALLED_ROLLBACK_STEP)
-    if args.step >= SELECTOR_INSTALLED_STEP and set(selectors) != set(pads):
+    if args.step >= SELECTOR_INSTALLED_STEP and set(selectors) != set(pads) and args.predecessor_step is None:
         parser.error(f'Step 3.6.{SELECTOR_INSTALLED_STEP} on: --selector-v2 names the signed boot_a of every unit of --pads')
+    if args.predecessor_step is not None and args.predecessor_step < SELECTOR_INSTALLED_STEP - 1 and selectors:
+        parser.error('--selector-v2: a unit on a line before Step 3.6.27 runs its inherited selector')
     assert digest(args.avbtool) == 'e5a664a38db623da00f080219bc0ee60a640a9dc4a872803616fae4938ac749b'
     out = args.out.resolve()
     prior = args.predecessor.resolve()
@@ -555,11 +569,11 @@ def main():
             assert alternate_meta['sha256'] == alternate_pad['new'] == digest(alternate_esp)
             assert alternate_meta['seed'] == old_meta['seed']
             assert alternate_pad['signed_boot']['sha256'] == old_pins['signed_boot']['sha256']
-            if args.step <= INSTALLED_ROLLBACK_STEP:
+            if int(alternate_step) < INSTALLED_ROLLBACK_STEP:
                 assert (alternate_pad['rollback']['image'], alternate_pad['rollback']['sha256']) == (old_esp.name, old_pins['new'])
             else:
                 # The predecessor itself rolled back to its own installed predecessor (Step 3.6.27 on).
-                assert alternate_pad['rollback']['image'].startswith(f"esp-s36p{INSTALLED_PREDECESSOR[int(alternate_step)]}-{pad}-")
+                assert alternate_pad['rollback']['image'].startswith(f"esp-s36p{PREDECESSOR_TABLE[int(alternate_step)]}-{pad}-")
             old_pins['live_esps'][alternate_step] = {'image': alternate_esp.name, 'sha256': alternate_pad['new']}
         admissible = old_pins['live_esps'].values() if alternate else (
             {'image': old_esp.name, 'sha256': old_pins['new']},)
