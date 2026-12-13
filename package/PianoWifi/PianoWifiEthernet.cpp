@@ -21,11 +21,13 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOBSD.h>   // kIOBSDNameKey
+#include <mach/mach_time.h>   // mach_absolute_time: the milliseconds of nowMs below
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/kpi_mbuf.h>
 #include <sys/sysctl.h>
 #include <net/kpi_interface.h>
+#include <net/if_private.h>   // IFNET_LQM_THRESH_*: the link quality's tiers, pinned to ours below
 #include <net/if.h>   // IFF_UP, IFF_RUNNING
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-anon-enum-enum-conversion"   // the family's headers mix anonymous enums
@@ -74,6 +76,14 @@ constexpr uint64_t kWaitNs = 2ULL * 1000 * 1000 * 1000;
 static_assert(pianowifi::kTxPullRingFull == ENOBUFS, "kTxPullRingFull is the full ring's answer (ENOBUFS)");
 static_assert(pianowifi::kTxPullQueueSlots >= pianowifi::kTxPullBatch);
 
+// The metric's tiers as the stack defines them (net/if_private.h) are the ones WifiLinkQuality.h names. The host tests compile
+// that header alone, so this is where the two are held together.
+static_assert(pianowifi::kLqmOff == IFNET_LQM_THRESH_OFF && pianowifi::kLqmUnknown == IFNET_LQM_THRESH_UNKNOWN &&
+              pianowifi::kLqmAbort == IFNET_LQM_THRESH_ABORT &&
+              pianowifi::kLqmMinimallyViable == IFNET_LQM_THRESH_MINIMALLY_VIABLE &&
+              pianowifi::kLqmPoor == IFNET_LQM_THRESH_POOR && pianowifi::kLqmGood == IFNET_LQM_THRESH_GOOD,
+              "the link quality tiers are the stack's");
+
 // The TX pull model's counters (WifiTxPull.h): file-statics so machdep.piano_wifi_tx_pull_state reads them without holding
 // on to a driver (PianoWifi.cpp's gNetSend* pattern). The family's output thread and PianoWifi's thread meet on them, so the
 // kext reaches every field with __atomic builtins; mode and configured are fixed before the attach lets callbacks in.
@@ -97,6 +107,14 @@ int sysctlTxPullState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   const size_t n = snapshot.format(line, sizeof line);
   if (req->newptr) return EPERM;
   return SYSCTL_OUT(req, line, n + 1);
+}
+
+// PianoWifi's thread measures in milliseconds this way (its nowMs); the link quality's publish gate is stamped with it.
+uint64_t nowMs()
+{
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+  return ns / 1000000;
 }
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -135,8 +153,9 @@ class PianoWifiEthernet : public IOEthernetController {
   // RX and link quality run on the radio thread. Stop waits for its callbacks.
   pianowifi::RxBatchStats fRxBatch;
   IONetworkStats *fNetworkStats = nullptr;
-  int fPreviousQuality = 0, fPublishedQuality = 0;
+  int fPreviousQuality = 0;   // the interface's metric before ours: put back when the publish switch goes off
   unsigned fQualityIfindex = 0;
+  pianowifi::LqmPublishGate fQualityGate;   // when the metric goes out again (WifiLinkQuality.h)
   // after boot 10f-c (the port open, en0 "link up", and not one frame of en0's ever handed to PianoWifi): why each output was
   // dropped, whether the stack brought the interface up at all, and the first frames each way (length, type, group bit)
   UInt64 fTxDown = 0, fTxSize = 0, fTxRefused = 0, fEnables = 0, fDisables = 0;
@@ -364,14 +383,19 @@ void PianoWifiEthernet::netBatchFinish(void *ctx, int enabled, int rssi)
   if (!index || (!enabled && !published)) return;
   const bool active = self->linkUp() && (ifnet_flags(ifp) & IFF_UP);
   const int metric = enabled ? pianowifi::linkQuality(active, rssi) : self->fPreviousQuality;
-  if (enabled && published && metric == self->fPublishedQuality) return;
+  // A tier the stack carries already goes out again at the period's end only, never once per poll.
+  const uint64_t now = nowMs();
+  if (enabled && published && !self->fQualityGate.due(now, metric)) return;
   const int previous = published ? self->fPreviousQuality : ifnet_link_quality(ifp);
   // XNU publishes KEV_DL_LINK_QUALITY_METRIC_CHANGED when the metric changes.
   if (!ifnet_set_link_quality(ifp, metric)) {
+    const bool changed = !published || metric != self->fQualityGate.metric;
     self->fPreviousQuality = previous;
-    self->fPublishedQuality = metric;
     self->fQualityIfindex = enabled ? index : 0;
-    note("WifiLink enabled=%d rssi=%d metric=%d", enabled, active ? rssi : 0, metric);
+    if (enabled) self->fQualityGate.taken(now, metric);
+    if (changed || !enabled) note("WifiLink enabled=%d rssi=%d metric=%d", enabled, active ? rssi : 0, metric);
+  } else if (enabled) {
+    self->fQualityGate.refused(now);   // the interface is not fully attached: asked for again in a second at the soonest
   }
 }
 
@@ -819,6 +843,7 @@ void PianoWifiEthernet::stop(IOService *provider)
     fRxBatch = {};
     fNetworkStats = nullptr;
     fQualityIfindex = 0;
+    fQualityGate = {};
     // The pull model's output thread is halted before the interface goes away (the mirror of the start in start()).
     if (gTxPull.active()) ifaceStopOutputThread(fInterface, 0);
     detachInterface(fInterface);
