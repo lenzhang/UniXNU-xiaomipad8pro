@@ -278,6 +278,52 @@ tile_vote_loop(nir_block *block, struct tile_vote *vote, nir_def **initial, nir_
    return loop && nir_loop_first_block(loop) == block ? loop : NULL;
 }
 
+/* An isolated vote is the only user of shared storage. Each vote
+ * publishes its clear at the first workgroup barrier and protects its
+ * final load with a trailing barrier. On every incoming edge to a vote
+ * loop, an additional shared-only barrier can therefore be subsumed by
+ * the clear's barrier. No observable work may move across that join.
+ * In particular, never cross a memory or subgroup operation, and keep
+ * every global/SSBO barrier in the body. */
+static bool
+fold_vote_entry_joins(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   unsigned bytes = nir->info.shared_size;
+   if (bytes < 4 || !impl->structured || !only_tile_votes(impl, bytes))
+      return false;
+   bool progress = false;
+   nir_foreach_block(block, impl) {
+      if (nir_block_num_preds(block) != 2)
+         continue;
+      nir_instr *first = nir_block_first_instr(block);
+      while (first && (first->type == nir_instr_type_phi || first->type == nir_instr_type_alu ||
+                       first->type == nir_instr_type_load_const))
+         first = nir_instr_next(first);
+      struct tile_vote vote;
+      nir_def *initial, *step;
+      if (!first || !match_tile_vote(first, bytes, &vote) ||
+          !tile_vote_loop(block, &vote, &initial, &step))
+         continue;
+      nir_foreach_pred(pred, block) {
+         if (pred->successors[1] || exec_list_is_empty(&pred->instr_list))
+            continue;
+         nir_instr *end = nir_block_last_instr(pred);
+         while (end && (end->type == nir_instr_type_alu || end->type == nir_instr_type_load_const))
+            end = nir_instr_prev(end);
+         if (!tile_barrier(end))
+            continue;
+         nir_instr *prior = nir_instr_prev(end);
+         if (prior && prior->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(prior)->intrinsic == nir_intrinsic_load_shared)
+            continue;
+         nir_instr_remove(end);
+         progress = true;
+      }
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
 /* Keep the visible clear and joins. The next round of constant
  * folding can expose another empty vote as a literal atomic OR(0). */
 static bool

@@ -230,15 +230,17 @@ merge_exports(nir_shader *nir, nir_block *pre, nir_if *branch, nir_if **edges, u
    nir_builder b = nir_builder_create(impl);
    nir_metadata_require(impl, nir_metadata_dominance | nir_metadata_block_index);
    bool nested = false;
-   unsigned loops = 0;
+   unsigned loops = 0, cost = 0;
    for (nir_block *p = nir_if_first_then_block(edges[0]); p != nir_if_first_else_block(edges[0]);
         p = nir_block_cf_tree_next(p)) {
       loops += nir_block_get_following_loop(p) != NULL;
-      nir_foreach_instr(i, p)
+      nir_foreach_instr(i, p) {
+         cost++;
          if (i->type == nir_instr_type_intrinsic &&
              nir_instr_as_intrinsic(i)->intrinsic == nir_intrinsic_store_global_offset &&
              p->cf_node.parent != &edges[0]->cf_node)
             nested = true;
+      }
    }
    /* Leave cheap, straight-line vectors to the existing DAG merge. */
    if (!nested && loops < 4)
@@ -262,7 +264,10 @@ merge_exports(nir_shader *nir, nir_block *pre, nir_if *branch, nir_if **edges, u
    if (!export_same(pre, branch, all, &exact))
       return false;
    nir_cf_node_remove(&all->cf_node);
-   if (single_group) {
+   /* Only roll large repeated guarded bodies for a single resident
+    * group. Keep their components straight-line to avoid a second
+    * loop and preserve dependencies between adjacent components. */
+   if (single_group && (!nested || cost < 64)) {
       /* No second resident workgroup can hide the index selects and
        * backedges. Share the same proven sequence without rolling it.
        * The empty blocks between edges guarantee that every predicate
@@ -280,7 +285,7 @@ merge_exports(nir_shader *nir, nir_block *pre, nir_if *branch, nir_if **edges, u
       nir_progress(true, impl, nir_metadata_none);
       nir_metadata_require(impl, nir_metadata_dominance | nir_metadata_block_index);
       nir_if *active = export_loop(nir, pre, edges, n, branch->condition.ssa);
-      if (!active || (nested && !roll_components(nir, active)))
+      if (!active || (nested && !single_group && !roll_components(nir, active)))
          return false;
    }
    nir_cf_node_remove(&branch->cf_node);

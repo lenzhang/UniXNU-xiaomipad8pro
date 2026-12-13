@@ -6,11 +6,9 @@
 /* The driver stores the original byte length in the third dword
  * of each storage argument, even for compacted descriptor indices. */
 static int
-air_size_slot(nir_def *bytes)
+air_raw_slot(nir_def *size)
 {
-   nir_def *size = tile_operand(bytes, nir_op_iand, 0);
-   if (!size || !nir_def_is_intrinsic(size) || size->num_components != 1 ||
-       !air_literal(tile_operand(bytes, nir_op_iand, 1), ~3u))
+   if (!size || !nir_def_is_intrinsic(size) || size->num_components != 1 || size->bit_size != 32)
       return -1;
    nir_intrinsic_instr *ubo = nir_def_as_intrinsic(size);
    uint32_t offset;
@@ -20,6 +18,13 @@ air_size_slot(nir_def *bytes)
        offset / 16 >= PIANO_DIRECT_BINDINGS)
       return -1;
    return offset / 16;
+}
+
+static int
+air_size_slot(nir_def *bytes)
+{
+   return air_literal(tile_operand(bytes, nir_op_iand, 1), ~3u) ?
+          air_raw_slot(tile_operand(bytes, nir_op_iand, 0)) : -1;
 }
 
 /* ISAM eligibility already guarantees the first complete word. */
@@ -34,6 +39,55 @@ fold_first_word(nir_builder *b, nir_alu_instr *alu, void *data)
       return false;
    b->cursor = nir_before_instr(&alu->instr);
    nir_def_replace(&alu->def, nir_imm_bool(b, alu->op == nir_op_uge));
+   return true;
+}
+
+/* A masked vector byte offset is either zero, or x with
+ * x <= (length & ~3) - width and (length & ~3) >= width.
+ * In both cases the second, unrounded length check is redundant
+ * when this variant requires the first width bytes of this same slot.
+ * Keep the original offset select and the result mask. */
+struct air_prefix {
+   uint32_t cached;
+   uint8_t *words;
+};
+
+static bool
+fold_vector_check(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_iand || alu->def.bit_size != 1 || alu->def.num_components != 1)
+      return false;
+   nir_def *enough = tile_operand(&alu->def, nir_op_iand, 0);
+   nir_def *fits = tile_operand(&alu->def, nir_op_iand, 1);
+   nir_def *size = tile_operand(enough, nir_op_uge, 0);
+   nir_def *end = tile_operand(fits, nir_op_uge, 0);
+   nir_def *address = tile_operand(fits, nir_op_uge, 1);
+   uint32_t width;
+   if (!size || !tile_literal(tile_operand(enough, nir_op_uge, 1), &width) ||
+       width < 8 || width > 16 || (width & 3) || tile_operand(end, nir_op_iadd, 0) != size ||
+       !air_literal(tile_operand(end, nir_op_iadd, 1), 0u - width) ||
+       !air_literal(tile_operand(address, nir_op_bcsel, 2), 0))
+      return false;
+
+   nir_def *guard = tile_operand(address, nir_op_bcsel, 0);
+   nir_def *offset = tile_operand(address, nir_op_bcsel, 1);
+   nir_def *full = tile_operand(guard, nir_op_iand, 0);
+   nir_def *valid = tile_operand(guard, nir_op_iand, 1);
+   nir_def *bytes = tile_operand(full, nir_op_uge, 0);
+   nir_def *last = tile_operand(valid, nir_op_uge, 0);
+   if (!offset || tile_operand(bytes, nir_op_iand, 0) != size ||
+       !air_literal(tile_operand(full, nir_op_uge, 1), width) ||
+       tile_operand(last, nir_op_iadd, 0) != bytes ||
+       !air_literal(tile_operand(last, nir_op_iadd, 1), 0u - width) ||
+       tile_operand(valid, nir_op_uge, 1) != offset)
+      return false;
+   struct air_prefix *prefix = data;
+   int slot = air_size_slot(bytes);
+   if (slot < 0 || !(prefix->cached & (1u << slot)))
+      return false;
+   prefix->words[slot] = MAX2(prefix->words[slot], width / 4);
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def_replace(&alu->def, nir_imm_true(b));
    return true;
 }
 
@@ -251,4 +305,64 @@ reuse_middle_word(nir_shader *nir, uint32_t cached)
       }
    }
    return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+/* Direct's per-slot prefix also proves comparisons on the original
+ * byte length or that length rounded down to a whole dword. */
+static bool
+fold_prefix_size(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_uge || alu->def.num_components != 1)
+      return false;
+   nir_def *bytes = tile_operand(&alu->def, nir_op_uge, 0);
+   uint32_t minimum;
+   if (!bytes || !tile_literal(tile_operand(&alu->def, nir_op_uge, 1), &minimum))
+      return false;
+   uint32_t decrement = 0;
+   if (tile_operand(bytes, nir_op_iadd, 0)) {
+      if (!tile_literal(tile_operand(bytes, nir_op_iadd, 1), &decrement))
+         return false;
+      decrement = 0u - decrement;
+      bytes = tile_operand(bytes, nir_op_iadd, 0);
+   }
+   int slot = air_size_slot(bytes);
+   if (slot < 0)
+      slot = air_raw_slot(bytes);
+   struct air_prefix *prefix = data;
+   if (slot < 0 || !prefix->words[slot] ||
+       (uint64_t)minimum + decrement > 4u * prefix->words[slot])
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def_replace(&alu->def, nir_imm_true(b));
+   return true;
+}
+
+static bool
+promote_prefix(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct air_prefix *prefix = data;
+   if (intr->intrinsic != nir_intrinsic_load_ssbo || intr->def.bit_size != 32 ||
+       nir_intrinsic_offset_shift(intr) || nir_intrinsic_access(intr) != (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER) ||
+       !nir_def_is_intrinsic(intr->src[0].ssa))
+      return false;
+   nir_intrinsic_instr *desc = nir_def_as_intrinsic(intr->src[0].ssa);
+   uint32_t idx, byte;
+   uint32_t mask = prefix->cached;
+   if (desc->intrinsic != nir_intrinsic_bindless_resource_ir3 ||
+       nir_intrinsic_desc_set(desc) != PIANO_DIRECT_STORAGE_SET ||
+       !tile_literal(desc->src[0].ssa, &idx) || idx >= util_bitcount(mask) ||
+       !tile_literal(intr->src[1].ssa, &byte) || (byte & 3))
+      return false;
+   for (unsigned k = 0; k < idx; k++)
+      mask &= mask - 1;
+   unsigned slot = ffs(mask) - 1;
+   if (slot >= PIANO_DIRECT_BINDINGS || byte / 4 + intr->def.num_components > UINT8_MAX)
+      return false;
+   prefix->words[slot] = MAX2(prefix->words[slot], byte / 4 + intr->def.num_components);
+   b->cursor = nir_before_block(nir_start_block(b->impl));
+   nir_def *root = nir_bindless_resource_ir3(b, 32, nir_imm_int(b, idx), .desc_set = PIANO_DIRECT_STORAGE_SET);
+   nir_def *load = nir_load_ssbo(b, intr->def.num_components, 32, root, nir_imm_int(b, byte),
+                                .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   nir_def_replace(&intr->def, load);
+   return true;
 }

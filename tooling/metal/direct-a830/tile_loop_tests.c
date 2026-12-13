@@ -525,6 +525,29 @@ vote_exit(nir_builder *b, nir_def *zero, nir_def *address, nir_def *live)
    nir_break_if(b, nir_ieq(b, result, zero));
 }
 
+static void
+check_vote_joins(bool global, bool other_shared)
+{
+   nir_builder b = fixture();
+   nir_def *init = nir_ult_imm(&b, nir_load_local_invocation_index(&b), 32);
+   nir_def *zero = nir_imm_int(&b, 0);
+   if (other_shared)
+      nir_load_shared(&b, 1, 32, zero, .align_mul = 4);
+   barrier(&b, global ? nir_var_mem_global : nir_var_mem_shared);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *live = counter(&b, loop, init);
+   vote_exit(&b, zero, zero, &live->def);
+   barrier(&b, global ? nir_var_mem_global : nir_var_mem_shared);
+   backedge(&b, loop, live, nir_imm_false(&b));
+   nir_pop_loop(&b, loop);
+   bool match = !global && !other_shared;
+   CHECK(fold_vote_entry_joins(b.shader) == match);
+   CHECK(count_ops(&b, nir_intrinsic_barrier) == (match ? 3 : 5));
+   CHECK(!fold_vote_entry_joins(b.shader));
+   nir_validate_shader(b.shader, "vote loop joins");
+   ralloc_free(b.shader);
+}
+
 enum trip_case { SHORT_TRIP, WIDE_TRIP, EMPTY_POSSIBLE, ZERO_LIMIT, LIMIT_WRAP, BAD_TRUNCATION,
                  NONZERO_START, SKIP_STEP, UNGUARDED_STEP, ENTRY_READ, LATCH_READ, HEADER_READ,
                  EXTRA_BREAK };
@@ -639,7 +662,7 @@ check_completion(enum completion_case kind)
 }
 
 enum export_case { MATCH_EXPORTS, WRONG_EXPORT_VALUE, WRONG_EXPORT_ADDRESS,
-                   WRONG_EXPORT_ACCESS, MISSING_EXPORT, EXPORT_FENCE, EXPORT_CARRY };
+                   WRONG_EXPORT_ACCESS, MISSING_EXPORT, EXPORT_FENCE, LARGE_EXPORT, EXPORT_CARRY };
 
 static void
 check_exports(enum export_case kind, bool single_group)
@@ -664,6 +687,9 @@ check_exports(enum export_case kind, bool single_group)
          for (unsigned k = 0; k < 4; ++k) {
             bool change = edge && j == 2 && k == 1;
             nir_def *x = nir_ixor(&b, kind == EXPORT_CARRY ? prev : inputs[j], nir_imm_int(&b, k));
+            if (kind == LARGE_EXPORT)
+               for (unsigned m = 0; m < 20; m++)
+                  x = nir_iadd(&b, x, lane);
             prev = x;
             nir_push_if(&b, nir_ult(&b, x, lane));
             nir_push_else(&b, NULL);
@@ -684,12 +710,13 @@ check_exports(enum export_case kind, bool single_group)
    nir_validate_shader(b.shader, "before export folding");
    /* A carry between components prevents rolling, but is preserved by
     * sharing the entire edge body in its original order. */
-   bool match = kind == MATCH_EXPORTS || (single_group && kind == EXPORT_CARRY);
+   bool rolled = kind == LARGE_EXPORT && single_group;
+   bool match = kind == MATCH_EXPORTS || kind == LARGE_EXPORT || (single_group && kind == EXPORT_CARRY);
    CHECK(compact_exports(b.shader, 32768) == match);
    nir_validate_shader(b.shader, "after export folding");
    b.impl = nir_shader_get_entrypoint(b.shader);
    CHECK(count_ops(&b, nir_intrinsic_store_global_offset) ==
-         (match ? (single_group ? 16 : 1) : kind == MISSING_EXPORT ? 31 : 32));
+         (match ? (rolled ? 4 : single_group ? 16 : 1) : kind == MISSING_EXPORT ? 31 : 32));
    unsigned loops = 0, edges = 0;
    nir_foreach_block(p, b.impl) {
       loops += nir_block_get_following_loop(p) != NULL;
@@ -699,8 +726,8 @@ check_exports(enum export_case kind, bool single_group)
          edges++;
       }
    }
-   CHECK(loops == (match && !single_group ? 2 : 0));
-   CHECK(edges == (match && single_group ? 4 : 0));
+   CHECK(loops == (rolled ? 1 : match && !single_group ? 2 : 0));
+   CHECK(edges == (match && single_group && !rolled ? 4 : 0));
    ralloc_free(b.shader);
 }
 
@@ -1145,6 +1172,34 @@ check_adjacent(enum adjacent_case kind, unsigned n)
          }
       }
    }
+   ralloc_free(b.shader);
+}
+
+static void
+check_vector_bounds(bool cached, unsigned stride, bool same_offset)
+{
+   nir_builder b = fixture();
+   nir_def *len = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, PIANO_DIRECT_AIR_STORAGE_UBO),
+                              nir_imm_int(&b, 40), .align_mul = 4, .range = 48);
+   nir_def *offset = nir_load_local_invocation_index(&b);
+   nir_def *bytes = nir_iand_imm(&b, len, ~3u);
+   nir_def *guard = nir_iand(&b, nir_uge_imm(&b, bytes, 16),
+                            nir_uge(&b, nir_iadd_imm(&b, bytes, -16), offset));
+   nir_def *masked = nir_bcsel(&b, guard, same_offset ? offset : nir_iadd_imm(&b, offset, 4),
+                               nir_imm_int(&b, 0));
+   nir_def *test = nir_iand(&b, nir_uge_imm(&b, len, 16),
+                           nir_uge(&b, nir_iadd_imm(&b, len, -(int)stride), masked));
+   nir_def *outside = nir_uge_imm(&b, nir_iadd_imm(&b, len, -16), 1);
+   nir_def *select = nir_bcsel(&b, test, offset, len);
+   uint8_t words[PIANO_DIRECT_BINDINGS] = {0};
+   struct air_prefix prefix = {cached ? 5u : 1u, words};
+   bool match = cached && stride == 16 && same_offset;
+   CHECK(nir_shader_alu_pass(b.shader, fold_vector_check, nir_metadata_control_flow, &prefix) == match);
+   CHECK(words[2] == (match ? 4 : 0));
+   CHECK(nir_shader_alu_pass(b.shader, fold_prefix_size, nir_metadata_control_flow, &prefix) == match);
+   CHECK(nir_def_is_const(tile_operand(select, nir_op_bcsel, 0)) == match);
+   CHECK(tile_operand(outside, nir_op_uge, 0));
+   nir_validate_shader(b.shader, "vector prefix");
    ralloc_free(b.shader);
 }
 
@@ -2163,6 +2218,13 @@ int main(void)
    check_adjacent(ADJ_OK, 3);
    check_adjacent(ADJ_OK, 4);
    check_adjacent(ADJ_REVERSED, 4);
+   check_vote_joins(false, false);
+   check_vote_joins(true, false);
+   check_vote_joins(false, true);
+   check_vector_bounds(true, 16, true);
+   check_vector_bounds(false, 16, true);
+   check_vector_bounds(true, 12, true);
+   check_vector_bounds(true, 16, false);
    check_first_word(true, true, 4, false);
    check_first_word(true, true, 4, true);
    check_first_word(true, true, 8, false);
