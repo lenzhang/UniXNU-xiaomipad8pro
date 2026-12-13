@@ -28,7 +28,12 @@ def verdict(value, target, cmp="<="):
 
 
 def row(rows, scen, metric, value, target, cmp, kind, note="", void=None):
-    v = verdict(value, target, cmp) if not void else f"VOID({void})"
+    if void:
+        v = f"VOID({void})"
+    elif target == "" and cmp == "":
+        v = "info"
+    else:
+        v = verdict(value, target, cmp)
     rows.append({"scenario": scen, "metric": metric, "value": value, "target": f"{cmp} {target}", "verdict": v, "kind": kind,
                  "note": note})
 
