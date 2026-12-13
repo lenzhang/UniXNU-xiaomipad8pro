@@ -703,6 +703,16 @@ static void vendorRdoAtFiveVolts() {
     b.pdosReadable = true;
     for (const uint32_t rdo : {0x7301f441u, 0x53026e3cu}) {
       b.rdo = rdo;
+      if (!pump) {
+        // 2026-12-13 (strict_list): the fixed-9 V buck with the stock table asks from the firmware's list when the request
+        // cannot be decoded (the reference's hv_step never reads it): one fixed request behind the barrier, never PPS
+        b.ticks(1);
+        CHECK(b.link.in.rdo_object == (rdo >> 28) || b.raises);
+        b.ticks(8);
+        CHECK(b.raises == 1 && b.bus == 9000 && !b.ppsWrites && b.link.st.hv_list && b.link.st.hv == PIANO_CHG_HV_ON);
+        CHECK(b.icl >= 500 && b.icl <= 1600);
+        break;
+      }
       b.ticks(4);
       CHECK(!b.contract.valid && b.contract.rdo == rdo && b.link.in.rdo_object == (rdo >> 28));
       CHECK(b.icl >= 500 && b.icl <= 3000 && b.bus == 5000 && !b.raises && !b.ppsWrites);

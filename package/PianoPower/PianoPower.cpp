@@ -2158,7 +2158,6 @@ void PianoPower::serviceCp(uint64_t now)
 bool PianoPower::mippsEligibleNow(uint64_t now) const
 {
   if (!gArgs.mipps || !gMippsKeys.count || !fLink.st.attached || fLink.st.generation != fMca.links) return false;
-  if (!fLink.authMayStart(fMca, now)) return false;   // the 5 V limits first: no policy write gets through during the exchange
   // MiPPS is an authentication over PD unstructured VDMs: it needs a live PD session. A fresh UCSI status of a
   // connected PD sink is that evidence; the firmware's 0x2000c alone is a cached classification and can say PD_PPS for
   // a plain 5 V source (2026-12-02 RCA A6): with PD=0 no attempt is started (the exchange can never be answered) and
@@ -2245,6 +2244,9 @@ void PianoPower::serviceMipps(uint64_t now)
   if (!gMippsActive) {
     // never a new attempt while the last one's 0x21002 = 0 is owed
     if (!pdUp || fMca.source_blocks_writes || fHandover.active() || fShutdownSeen || piano_mipps_cleanup_pending(&gMipps) || !mippsEligibleNow(now)) return;
+    // The 5 V limits first: on 2026-12-13 no policy write reached the firmware during the 28 s exchange (ChargeLink::authMayStart;
+    // 3 s at most, and only the start waits: eligibility itself, which the pump session reads, is unchanged).
+    if (!fLink.authMayStart(fMca, now)) return;
     uint8_t challenge[16];
     uint32_t pick = 0;
     read_random(challenge, sizeof challenge);
