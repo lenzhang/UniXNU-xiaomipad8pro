@@ -472,15 +472,13 @@ echo "== $(date '+%F %T %Z') PAD1 STEP 3.6.27 DISK INSTALL + VERIFY PASS: $RUN_D
         self.assertIn('no candidate selector', none.stderr)
 
     def test_step28_installed_selector(self):
-        # Step 3.6.28: the selector pad1 runs is the boot_a of every check; the install has no boot-a step.
+        # Step 3.6.28: the selector pad1 runs is the boot_a of every check (the boot-a step writes back the same bytes).
         actions = ('  --new-backup abl-check maint-boot map backup boot-a esp-final check maint-exit abl-final reboot\n'
                    '  --new-backup maint-boot map backup boot-a esp-final check maint-exit\n  rollback boot-a\n')
         pins = {'pads': {'pad1': {'selector_v2': dict(self.SELECTOR, installed=True)}}}
         body = GENERATOR['bind_unit_scope'](self.LAUNCHER + actions, pins, 28)
         self.assertIn('BOOT=cand-signed.img', self.run_launcher(body.replace(actions, ''), 'pad1', '0').stdout)
-        self.assertNotIn(' backup boot-a ', body)
-        self.assertIn('  rollback boot-a\n', body)
-        self.assertEqual(body.count(' map backup esp-final '), 2)
+        self.assertEqual(body.count(' map backup boot-a esp-final '), 2)
         with self.assertRaises(AssertionError):
             GENERATOR['bind_unit_scope'](self.LAUNCHER + actions, {'pads': {'pad1': {'selector_v2': self.SELECTOR}}}, 28)
         wrapper = GENERATOR['bind_wrapper_scope'](self.WRAPPER, 'pad1', 's36p28', 28)

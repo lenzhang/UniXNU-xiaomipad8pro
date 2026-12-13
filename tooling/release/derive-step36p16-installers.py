@@ -24,8 +24,9 @@ MENU = 'EFI/UniXNU/unixnu.toml'
 # directory is then deleted and its absence read back).
 UNIT_SCOPE_STEP = 27
 # From Step 3.6.28 on (compose-step36p16.py SELECTOR_INSTALLED_STEP) a unit's registered selector is the boot_a it runs: the
-# launcher takes it as BOOT unconditionally and the install's maintenance session leaves boot_a alone (no boot-a step); the
-# wrapper has no --with-selector.
+# launcher takes it as BOOT unconditionally, so the install's boot-a step writes back the same bytes (backup, write, whole-partition
+# read-back: the maintenance session's pair rule needs boot_a known before esp-final, and a dry run knows it only from that step);
+# the wrapper has no --with-selector.
 SELECTOR_INSTALLED_STEP = 28
 MICNS = '/Library/Audio/Plug-Ins/HAL/PianoMicNS.driver'
 
@@ -144,12 +145,9 @@ case $PAD in {"|".join(pads)}) ;; *) echo "Step 3.6.{step} is a kit for {" and "
         assert set(selectors) == set(pads) and all(s.get('installed') for s in selectors.values()), 'no installed selector'
         body = replace_once(body, '^' + re.escape(boot) + '$', boot + f'''
 # The unit runs its registered selector (written by Step 3.6.27 --with-selector): every boot_a check reads it, and the
-# install leaves boot_a's bytes as they are (no boot-a step below).
+# install's boot-a step writes back the same bytes.
 case $PAD in{rows}
 esac''')
-        for actions in (' map backup boot-a esp-final ', ):
-            assert body.count(actions) == 2, actions
-            body = body.replace(actions, ' map backup esp-final ')
         return body
     return replace_once(body, '^' + re.escape(boot) + '$', boot + f'''
 # --with-selector (the wrapper passes PIANO_WITH_SELECTOR=1): the install's maintenance session writes the unit's registered
