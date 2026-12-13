@@ -32,15 +32,22 @@ bool instrument(unsigned mode, GpuRange samples, std::span<const uint32_t> prima
                              CP_REG_TO_MEM_0_CNT(2) | CP_REG_TO_MEM_0_64B;
     output.clear();
     batch.points.clear();
+    size_t last_stamp = 0;
     auto stamp = [&](Point point) {
         const auto dst = samples.address + batch.points.size() * sizeof(uint64_t);
         batch.points.push_back(point);
         output.insert(output.end(), {pm4_pkt7_hdr(CP_REG_TO_MEM, 3), control, uint32_t(dst), uint32_t(dst >> 32)});
+        last_stamp = output.size();
     };
-    auto idle = [&] {
-        stamp(Point::before_idle);
+    auto boundary = [&] {
+        // Adjacent packets can share the same end/start reading.
+        if (last_stamp != output.size())
+            stamp(Point::boundary);
+    };
+    auto idle = [&](Point point = Point::idle) {
+        boundary();
         output.insert(output.end(), {pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0), pm4_pkt7_hdr(CP_BARRIER, 1), 1u});
-        stamp(Point::idle);
+        stamp(point);
     };
 
     // The preamble is normally a shared nested IB. Inline its validated
@@ -49,6 +56,12 @@ bool instrument(unsigned mode, GpuRange samples, std::span<const uint32_t> prima
     if (!read_packet(primary, packet) || packet.register_write || packet.id != CP_INDIRECT_BUFFER ||
         packet.payload.size() != 3 || packet.payload[2] != preamble.size())
         throw std::logic_error("missing compute preamble");
+    // NativeAdrenoRing::emitPrologue enables BOTH threads. Select BR
+    // before any timestamp writes so BV cannot race the same location.
+    const auto* control_start = preamble.data();
+    if (!read_packet(preamble, packet) || packet.register_write || packet.id != CP_THREAD_CONTROL)
+        throw std::logic_error("missing compute thread selection");
+    output.insert(output.end(), control_start, preamble.data());
     stamp(Point::start);
     bool running = false;
     size_t launches = 0;
@@ -60,7 +73,8 @@ bool instrument(unsigned mode, GpuRange samples, std::span<const uint32_t> prima
             const auto op = packet.register_write ? UINT32_MAX : packet.id;
             const bool event = op == CP_EVENT_WRITE7 && packet.payload.size() == 1;
             const bool flush = event && packet.payload[0] == CACHE_FLUSH7;
-            const bool cache = op == CP_CCHE_INVALIDATE || flush ||
+            const bool writeback = op == CP_EVENT_WRITE7 && packet.payload.size() == 4;
+            const bool cache = op == CP_CCHE_INVALIDATE || flush || writeback ||
                 (event && (packet.payload[0] == CACHE_CLEAN || packet.payload[0] == CACHE_INVALIDATE7));
             const bool launch = op == CP_EXEC_CS || op == CP_EXEC_CS_INDIRECT;
             if (op == CP_WAIT_FOR_IDLE) {
@@ -68,14 +82,13 @@ bool instrument(unsigned mode, GpuRange samples, std::span<const uint32_t> prima
                 running = false;
             } else {
                 // The production tail is FLUSH + CLEAN(writeback), without a
-                // WFI. Drain the last group here even in mode 1. Never move
-                // the completion writeback ahead of an outstanding CP store.
+                // WFI. Drain the last group separately from cache work.
                 if (flush && running) {
                     idle();
                     running = false;
                 }
                 if (cache)
-                    stamp(Point::before_cache);
+                    boundary();
                 if (launch)
                     stamp(Point::launch);
                 output.insert(output.end(), begin, stream.data());
@@ -89,9 +102,14 @@ bool instrument(unsigned mode, GpuRange samples, std::span<const uint32_t> prima
                     }
                 }
                 if (cache)
-                    stamp(flush ? Point::end : Point::cache);
-                if (flush)
+                    stamp(op == CP_CCHE_INVALIDATE ? Point::cche : Point::cache);
+                if (writeback) {
+                    // The kernel emits its own fence after all submitted
+                    // IBs. Drain the cache events, then order the final
+                    // counter store before returning to that fence.
+                    idle(Point::end);
                     output.push_back(pm4_pkt7_hdr(CP_WAIT_MEM_WRITES, 0));
+                }
             }
             if (output.size() > max_words || batch.points.size() > samples.bytes / sizeof(uint64_t))
                 return false;
@@ -143,15 +161,23 @@ void Summary::add(const Batch& batch, std::span<const uint64_t> ticks)
     for (size_t i = 1; i < ticks.size(); ++i) {
         const auto elapsed = delta(ticks[i - 1], ticks[i]);
         const auto point = batch.points[i];
-        if (point == Point::cache || point == Point::end)
+        if (point == Point::cache || point == Point::cche) {
             cache += elapsed;
-        else if (next != first)
+            if (point == Point::cche)
+                cche += elapsed;
+        } else if (next != first)
             group_ticks += elapsed;
         if (point == Point::launch) {
             ++rows[batch.shaders.at(next++)].launches;
-        } else if (point == Point::idle) {
+        } else if (point == Point::idle || point == Point::end) {
             if (next == first) {
-                idle += elapsed;
+                const auto prev = batch.points[i - 1];
+                if (prev == Point::cche || prev == Point::cache) {
+                    cache_wait += elapsed;
+                    cache += elapsed;
+                } else {
+                    idle += elapsed;
+                }
                 continue;
             }
             // A group has one observed completion. Charge its duration
@@ -176,9 +202,10 @@ void Summary::print(FILE* out, unsigned mode, uint64_t completed, size_t limit)
     fprintf(out, "direct-gpu-timing\tmode=%u\tib_count=%" PRIu64 "\tcompleted=%" PRIu64
             "\tinvalid=%" PRIu64 "\tskipped=%" PRIu64 "\tspan_ticks=%" PRIu64 "\tspan_ms=%.6f"
             "\tinter_ib_gap_ms=%.6f\tshader_ms=%.6f\tshader_drain_ms=%.6f\tcache_ms=%.6f"
-            "\tother_wfi_ms=%.6f\tattribution=%s\n",
+            "\tcche_issue_ms=%.6f\tcache_wait_ms=%.6f\tother_wfi_ms=%.6f\tattribution=%s\n",
             mode, ibs, completed, invalid, completed - ibs - invalid, span, ms(span), ms(gap),
-            ms(shader), ms(drain), ms(cache), ms(idle), mode == 2 ? "dispatch" : "group_last");
+            ms(shader), ms(drain), ms(cache), ms(cche), ms(cache_wait), ms(idle),
+            mode == 2 ? "dispatch" : "group_last");
     fprintf(out, "shader_hash\tunits\tregs\tshared_bytes\tlaunches\ttotal_gpu_ms\tmean_us\tp50_us"
                  "\tmax_us\tpipelined_group_launches\tmeasured_groups\tdrain_ms\n");
     std::vector<decltype(rows)::value_type*> sorted;

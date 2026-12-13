@@ -16,7 +16,7 @@ struct Shader {
 };
 
 enum class Point : uint8_t {
-    start, launch, issued, before_idle, idle, before_cache, cache, end
+    start, launch, issued, boundary, idle, cche, cache, end
 };
 
 struct Batch {
@@ -36,7 +36,7 @@ struct Row {
 
 struct Summary {
     uint64_t ibs = 0, invalid = 0, span = 0, gap = 0, shader = 0, drain = 0;
-    uint64_t cache = 0, idle = 0, previous_end = 0;
+    uint64_t cache = 0, cche = 0, cache_wait = 0, idle = 0, previous_end = 0;
     std::map<Shader, Row> rows;
 
     void add(const Batch&, std::span<const uint64_t> ticks);
