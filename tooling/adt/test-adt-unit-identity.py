@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import stat
+import string
 import subprocess
 import sys
 import tempfile
@@ -35,7 +36,7 @@ FAKE = {'serial-number': 'TESTSERIAL0', 'mlb-serial-number': 'TESTMLB000000000A'
         'platform-uuid': '00000000-0000-4000-8000-000000000001', 'rom': '0c0d0e0f1000'}
 # A value that breaks one rule per key.
 BAD = {'serial-number': ('TESTSERIA', 'TESTSERIAL01', 'TESTSERIA-L', 'TESTSERIAé'),
-       'mlb-serial-number': ('TESTMLB000000000', 'TESTMLB000000000AB', 'TESTMLB-000000000A'),
+       'mlb-serial-number': ('TESTMLB0000000', 'TESTMLB000000000', 'TESTMLB000000000AB', 'TESTMLB-000000000A'),
        'platform-uuid': ('00000000-0000-4000-8000-0000000000', 'not-a-uuid', '00000000-0000-4000-8000-00000000ZZZZ'),
        'rom': ('0c0d0e0f10', '0c0d0e0f100000', '0c0d0e0f100g', '0e0d0e0f1000', '0d0d0e0f1000')}   # short, long, not hex, locally administered, multicast
 HW_SERIAL = 'a1b2c3d4'   # a fake unit's ABL serial for the plumbing (never a real unit's)
@@ -112,12 +113,24 @@ def generator():
         r = write(first, 0o400)   # a umask that would take the file's owner-read bit (the directory stays writable)
         check(r.returncode == 0 and r.stdout == f'wrote {first}\n' and r.stderr == '', 'a new file is written and the only output is "wrote OUT"')
         check(stat.S_IMODE(first.stat().st_mode) == 0o600, 'the file is mode 0600 whatever the umask')
-        values = unit_identity.load(first)
+        try:
+            values = unit_identity.load(first)
+        except ValueError:
+            values = None
+            check(False, 'the generated file loads under its own rules')
+        if values is None:
+            return
         listed = [line.split(' =', 1)[0] for line in first.read_text().splitlines() if line and not line.startswith('#')]
         check(listed == list(unit_identity.KEYS) and tuple(values) == unit_identity.KEYS, 'the file holds the four keys, in order, as strings')
+        letters = set(string.ascii_uppercase + string.digits)
         serial, mlb, uuid, rom = (values[key] for key in unit_identity.KEYS)
-        check(len(serial) == 10 and all(c in unit_identity.SERIAL_ALPHABET for c in serial), 'serial-number: 10 characters of digits and uppercase consonants')
-        check(len(mlb) == 17 and all(c in unit_identity.MLB_ALPHABET for c in mlb), 'mlb-serial-number: 17 uppercase letters and digits')
+        check(len(serial) == 10 and set(serial) <= letters and not set(serial) & set('AEIOU'),
+              'serial-number: 10 uppercase letters and digits with no vowel')
+        check(len(unit_identity.SERIAL_ALPHABET) == 31 and set(unit_identity.SERIAL_ALPHABET) <= letters
+              and set(string.digits) <= set(unit_identity.SERIAL_ALPHABET) and set('AEIOU').isdisjoint(unit_identity.SERIAL_ALPHABET),
+              'the serial alphabet is the digits and the 21 uppercase consonants')
+        check(len(mlb) == 17 and set(mlb) <= letters and mlb == mlb.upper(), 'mlb-serial-number: 17 uppercase letters and digits')
+        check(len(unit_identity.MLB_ALPHABET) == 36 and set(unit_identity.MLB_ALPHABET) == letters, 'the MLB alphabet is the 26 letters and 10 digits')
         check(uuid == uuid.upper() and uuid[14] == '4' and uuid[19] in '89AB', 'platform-uuid: an uppercase version 4 UUID')
         check(rom == rom.lower() and int(rom[:2], 16) & 3 == 0, 'rom: 12 lowercase hex digits, unicast and not locally administered')
         check(not any(value in r.stdout + r.stderr for value in values.values()), 'the values are not printed')
