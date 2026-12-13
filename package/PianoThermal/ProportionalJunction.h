@@ -12,16 +12,20 @@
 // holds that deep level for as long as the zone stays in the release band. This loop instead maps the junction temperature to a
 // per-mille ceiling of the domain's top OPP on a continuous curve, so a sustained load settles where heat in matches heat out.
 //
-// Stages at piano-cpufreq-hot 95 C (hotDeci 950), on the hottest cpu-* zone of the domain (deci-C; release in brackets):
-//   Nominal   < 90.0 C                       1000 permille (4320 / 3532.8 MHz): a single-thread burst (79..88 C) is never cut;
-//   Fair      90.0 .. 94.0 C   (87.0 C)       1000 -> 880 permille, linear (Prime 4320 -> 3801.6 MHz);
-//   Serious   94.0 .. 98.0 C   (91.0 C)        880 -> 710 permille, linear (Prime 3801.6 -> 3072 MHz);
-//   Critical  98.0 .. 102.5 C  (94.5 C)        710 -> 450 permille, linear (Prime 3072 -> 1958.4 MHz), package-coupled: while
+// Stages at piano-cpufreq-hot 95 C (hotDeci 950 = kAnchorDeci: the step ladder's own trip), on the hottest cpu-* zone of the
+// domain (deci-C; release in brackets):
+//   Nominal   < 95.0 C                       1000 permille (4320 / 3532.8 MHz): a single-thread burst is never cut below 95 C;
+//   Fair      95.0 .. 98.0 C   (92.0 C)       1000 -> 880 permille, linear (Prime 4320 -> 3801.6 MHz);
+//   Serious   98.0 .. 101.0 C  (95.0 C)        880 -> 710 permille, linear (Prime 3801.6 -> 3072 MHz);
+//   Critical  101.0 .. 104.5 C (98.0 C)        710 -> 450 permille, linear (Prime 3072 -> 1958.4 MHz), package-coupled: while
 //                                              either domain is Critical both take the lower of the two ceilings;
-//   Clamp     >= 102.5 C       (99.5 C)       the domain's hard-clamp OPP (Governor::setJunctionClampKhz: 1017.6 / 748.8 MHz).
-// Another piano-cpufreq-hot shifts every threshold by clamp(hotDeci - 950, -15 C, +3.5 C); the clamp entry is never above
-// 106.0 C nor above the lowest stock passive trip of the domain's zones (105 C on both clusters). hotDeci 0 (the stock trips)
-// anchors on that passive trip.
+//   Clamp     >= 104.5 C       (101.5 C)       the domain's hard-clamp OPP (Governor::setJunctionClampKhz: 1017.6 / 748.8 MHz).
+// Nominal ends where the ladder trips, not 5 C under it (the 2026-12-14 Step 3.6.30 pad2 check: with Fair at 90 C a single
+// Prime thread sitting at 90..95 C was held to 3513..3801 MHz, 1672 -> 1582 Geekbench, where the ladder gave it 4320 MHz).
+// Another piano-cpufreq-hot shifts every threshold by clamp(hotDeci - 950, -15 C, +1.5 C; the up shift stops where the 104.5 C
+// clamp entry meets the 106.0 C it never passes); the clamp entry is never above 106.0 C nor above the lowest stock passive
+// trip of the domain's zones (105 C on both clusters), and Critical always starts under that trip, so no stage ever begins at or
+// above the next. hotDeci 0 (the stock trips) anchors on that passive trip.
 //
 // Dynamics, all on elapsed milliseconds, never on poll counts (the sensor poll runs every 5 ms near a trip, every 100 ms on the
 // governor's clock tier, 250 ms / 1 s cool):
@@ -49,11 +53,11 @@ inline const char *stageName(Stage s)
   return s == Stage::critical ? "critical" : s == Stage::serious ? "serious" : s == Stage::fair ? "fair" : "nominal";
 }
 
-constexpr int32_t kAnchorDeci = 950;                      // piano-cpufreq-hot's default: the table is written for it
-constexpr int32_t kShiftMinDeci = -150, kShiftMaxDeci = 35;
+constexpr int32_t kAnchorDeci = 950;                      // piano-cpufreq-hot's default, and the step ladder's trip: Nominal ends there
+constexpr int32_t kShiftMinDeci = -150, kShiftMaxDeci = 15;
 constexpr int32_t kClampMaxDeci = 1060;                   // the clamp entry never above 106.0 C
-constexpr int32_t kFairEnterDeci = 900, kFairReleaseDeci = 870, kSeriousEnterDeci = 940, kSeriousReleaseDeci = 910;
-constexpr int32_t kCriticalEnterDeci = 980, kCriticalReleaseDeci = 945, kClampEnterDeci = 1025, kClampHystDeci = 30;
+constexpr int32_t kFairEnterDeci = 950, kFairReleaseDeci = 920, kSeriousEnterDeci = 980, kSeriousReleaseDeci = 950;
+constexpr int32_t kCriticalEnterDeci = 1010, kCriticalReleaseDeci = 980, kClampEnterDeci = 1045, kClampHystDeci = 30;
 constexpr uint32_t kFullPermille = 1000, kFairPermille = 880, kSeriousPermille = 710, kCriticalPermille = 450;
 constexpr int32_t kRelaxDeadbandDeci = 30;
 constexpr uint32_t kCoolTauMs = 1000, kReleaseHoldMs = 400, kUpSlewPermillePerS = 400;
@@ -62,6 +66,12 @@ constexpr uint64_t kPeerStaleMs = 2000;                   // a peer domain's loo
 constexpr uint32_t kOppTolerancePermille = 5;             // an OPP within 0.5 % of the top above the point still counts
 constexpr int32_t kScale = 1000;                          // the control temperature in milli-deci-C
 
+// The shift moves every threshold by the same amount, so the order below holds for every piano-cpufreq-hot; the clamp entry
+// stays under 106.0 C and Critical under the cpu-* zones' 105 C stock passive trip, which caps the clamp entry (stagesFor).
+static_assert(kFairEnterDeci == kAnchorDeci, "Nominal ends at the step ladder's trip");
+static_assert(kFairReleaseDeci < kFairEnterDeci && kFairEnterDeci < kSeriousEnterDeci && kSeriousReleaseDeci < kSeriousEnterDeci &&
+              kSeriousEnterDeci < kCriticalEnterDeci && kCriticalReleaseDeci < kCriticalEnterDeci && kCriticalEnterDeci < kClampEnterDeci,
+              "each stage begins under the next");
 static_assert(kClampEnterDeci + kShiftMaxDeci <= kClampMaxDeci, "the clamp entry never above 106.0 C");
 static_assert(kCriticalEnterDeci + kShiftMaxDeci < 1050, "Critical starts under the cpu-* zones' 105 C stock passive trip");
 
