@@ -279,14 +279,14 @@ remote_command() {{
     def test_step26_follows_the_installed_step_3_6_25(self):
         table = GENERATOR['INSTALLED_PREDECESSOR']
         self.assertEqual(table[26], 25)
-        # Step 3.6.27 (pad1) follows the installed Step 3.6.26 in turn; nothing follows Step 3.6.27 yet.
-        self.assertEqual(table[27], 26)
-        self.assertNotIn(27, set(table.values()))
+        # Step 3.6.27 (pad1) follows the installed Step 3.6.26, Step 3.6.28 the installed Step 3.6.27; nothing follows it yet.
+        self.assertEqual((table[27], table[28]), (26, 27))
+        self.assertNotIn(28, set(table.values()))
         self.assertEqual(GENERATOR['FORWARD_BOOT_STEP'], 26)
         compose = (Path(__file__).parent / 'compose-step36p16.py').read_text()
         self.assertIn(f"'25': '{STEP25_SUM}'", compose)
-        self.assertIn('25: 23, 26: 25, 27: 26}', compose)
-        self.assertIn('25: 25, 26: 26, 27: 27}.get(args.step, 17)', compose)
+        self.assertIn('25: 23, 26: 25, 27: 26, 28: 27}', compose)
+        self.assertIn('25: 25, 26: 26, 27: 27, 28: 28}.get(args.step, 17)', compose)
 
 
 # The CHECK_ESP block of install-s36p15.sh as rename() and the KC-and-trust rewrite leave it for Step 3.6.26 (the
@@ -470,6 +470,22 @@ echo "== $(date '+%F %T %Z') PAD1 STEP 3.6.27 DISK INSTALL + VERIFY PASS: $RUN_D
         none = self.run_launcher(self.launcher(selector=False), 'pad1', '1')
         self.assertEqual(none.returncode, 2)
         self.assertIn('no candidate selector', none.stderr)
+
+    def test_step28_installed_selector(self):
+        # Step 3.6.28: the selector pad1 runs is the boot_a of every check; the install has no boot-a step.
+        actions = ('  --new-backup abl-check maint-boot map backup boot-a esp-final check maint-exit abl-final reboot\n'
+                   '  --new-backup maint-boot map backup boot-a esp-final check maint-exit\n  rollback boot-a\n')
+        pins = {'pads': {'pad1': {'selector_v2': dict(self.SELECTOR, installed=True)}}}
+        body = GENERATOR['bind_unit_scope'](self.LAUNCHER + actions, pins, 28)
+        self.assertIn('BOOT=cand-signed.img', self.run_launcher(body.replace(actions, ''), 'pad1', '0').stdout)
+        self.assertNotIn(' backup boot-a ', body)
+        self.assertIn('  rollback boot-a\n', body)
+        self.assertEqual(body.count(' map backup esp-final '), 2)
+        with self.assertRaises(AssertionError):
+            GENERATOR['bind_unit_scope'](self.LAUNCHER + actions, {'pads': {'pad1': {'selector_v2': self.SELECTOR}}}, 28)
+        wrapper = GENERATOR['bind_wrapper_scope'](self.WRAPPER, 'pad1', 's36p28', 28)
+        self.assertNotIn('--with-selector', wrapper)
+        self.assertIn('case "${1:---run}:$#" in', wrapper)
 
     def test_wrapper(self):
         wrapper = GENERATOR['bind_wrapper_scope'](self.WRAPPER, 'pad1', 's36p27', 27)
