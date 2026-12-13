@@ -288,7 +288,11 @@ class ChargeLink {
     // A notification is the policy's business only once it has outlived that grace unresolved. Captured on the tablet: every
     // poll took the contract away for four 8 ms windows, the decision in each planned the Type-C class ("DCP/QC", 1500 mA)
     // against the contract's 500 mA barrier, and the power source's adapter went "Rp" and "PD contract" in turn.
-    const bool held = v.contract && piano_contract_status_held(v.contract, v.nowMs);
+    // The PMIC's own Type-C reading is an observation too: when it sees no source on the port (a detach, or our own boost
+    // sourcing it) the snapshot is not held across a notification; the strict form decides, as before.
+    const bool noSource = v.port && v.port->ok && !v.port->sourceSeen;
+    const bool held = v.contract && (noSource ? piano_contract_status_fresh(v.contract, v.nowMs)
+                                              : piano_contract_status_held(v.contract, v.nowMs));
     if (v.contract) {
       x.contract_notify_pending = v.contract->notify_pending && !held;
       x.contract_notify_ms = v.contract->notify_ms;

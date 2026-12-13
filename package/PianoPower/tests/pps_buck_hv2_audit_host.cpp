@@ -308,7 +308,12 @@ static void ownBusBeforeSend() {
   b.bus = 5000;  // our own boost is now sourcing the port
   // UCSI still has no fresh status. No new charger cycle has completed.
   b.decide(false);
-  CHECK(b.link.plan.own_bus && !b.link.st.attached && !b.mca.queued);
+  // Nothing of the session is left queued. Charge round 3: the notification before the withdrawal no longer clamped the input
+  // to 100 mA (the snapshot is held until its CCI read), so the detach's own 100 mA may still be queued: a lowering, the only
+  // write allowed here.
+  CHECK(b.link.plan.own_bus && !b.link.st.attached && !b.queued(PIANO_MCA_PD_FIXED, 5000));
+  for (unsigned i = 0; i < b.mca.queued; ++i)
+    CHECK(b.mca.queue[i].property == PIANO_MCA_ICL && b.mca.queue[i].value == PIANO_CHG_ICL_DEFAULT);
   const size_t first = b.sent.size();
   b.readCci(0);
   b.run(20);
