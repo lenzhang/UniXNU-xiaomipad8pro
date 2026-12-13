@@ -165,7 +165,7 @@ def build(results, whole=None):
             if name.startswith(("video", "preview")):
                 row(rows, sid, f"{name} dropped frames (%)", r1(fs.get("missed_pct")), 1.0, "<", "proxy",
                     f"gaps on the content's frame grid ({r1(r.get('period_ms'))} ms); {r1(fs['rate_hz'])} latches/s; "
-                    f"vs own median {r1(fs.get('cadence_drop_pct'))}%", None if fs["latches"] >= 10 else "fewer than 10 latches")
+                    f"vs own median {r1(fs.get('cadence_drop_pct'))}%", video_void(fs, r.get("period_ms")))
             elif fs["active_intervals"] >= 10:
                 row(rows, sid, f"{name} frame p95 (ms)", r1(P.percentile(fs.get("intervals", []), 95)), 20.0, "<=", "direct",
                     f"{fs['latches']} latches, missed {r1(fs['missed_pct'])}%")
@@ -191,6 +191,15 @@ def build(results, whole=None):
         if x["verdict"] == "n/a" and x["target"].strip() in ("", " "):
             x["verdict"] = "info"
     return rows
+
+
+def video_void(fs, period_ms):
+    """A playback window whose latch rate is under half the content rate did not play (autoplay refused, page not loaded)."""
+    if fs["latches"] < 10:
+        return "fewer than 10 latches"
+    if period_ms and fs["rate_hz"] < 0.5 * 1000.0 / period_ms:
+        return f"not playing: {fs['rate_hz']:.1f} latches/s"
+    return None
 
 
 def split_reports(paths):
