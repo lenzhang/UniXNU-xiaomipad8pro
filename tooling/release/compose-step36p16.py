@@ -41,12 +41,14 @@ PREDECESSOR_STAGE_SUMS = {
     '22': '14614bcb7f89bfa23ee651972819d5083bc8e42987e374aeed03f5d90981b35a',
     '23': '826b6b0a7504fc139b84f33d8fec8a494795b602e2235bd84b92f64ea47d7618',
     '25': 'b957c7956518affef6cf9649a050aeac4ed377d5ad514f8dbe3c23774fe14c2f',
+    '26': '328f636ba411848bdefa3913008dea50442e719fc2a3404f7a1ea6a098c90b58',
 }
 # {release step: installed predecessor step}. A release admits the live stage and the ESP records of the step this
 # names beside the Step 3.6.15 rollback pairs, through --step<N>. Step 3.6.24 was held at NO-GO and never installed, so
 # Step 3.6.25 follows the installed Step 3.6.23 through the same --step23 as Step 3.6.24, not the step before it.
-# Step 3.6.26 follows the installed Step 3.6.25 through --step25: both units run its Path B ESPs.
-INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25}
+# Step 3.6.26 follows the installed Step 3.6.25 through --step25: both units run its Path B ESPs. Step 3.6.27 follows the
+# installed Step 3.6.26 through --step26.
+INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26}
 # From Step 3.6.26 on the forward ESP also carries its own boot menu and ADT: the governed boot defaults (the static-if
 # validation_disables=0x800 on the two macOS lines; piano-oryon-prime-pull=1, piano-cpufreq-schedutil=1 and
 # piano-vm-mthp64k=<mode> in the ADT tail) and the unit's provisioned Path B NVRAM binding, re-staged from the ledger as
@@ -58,6 +60,18 @@ VALIDATION_DISABLES = 'validation_disables=0x800'
 DISPLAY_ARG = 'piano-dpu-dyn-refresh=1'
 MTHP_MODES = (0, 1, 3)
 MTHP_DEFAULT = 1
+# From Step 3.6.27 on:
+# - the recovery pair is the installed predecessor (the --step<N> kit's ESP the ledger names, its live userland and the signed
+#   boot_a the unit runs), not Step 3.6.15's;
+# - a unit's Mac identity file (docs/identity.md section 10) can be placed in the forward ADT (--unit-identity PAD=FILE): the
+#   three properties make-piano-adt.py --unit-identity places (root serial-number and mlb-serial-number, /chosen
+#   piano-unit-rom), set on the carried ADT before the Path B handoff is staged. No value is printed or written to a record;
+# - a release can name the units it is for (--pads) and register a candidate signed selector for a unit (--selector-v2
+#   PAD=SIGNED_IMAGE): AVB-verified with the kit's key, footer-checked against the stock boot, paired with the forward ESP's
+#   ADT and FD and Path B check; the installer writes it to boot_a only when asked (its --with-selector).
+INSTALLED_ROLLBACK_STEP = 27
+IDENTITY_STEP = 27
+IDENTITY_KEYS = (('', 'serial-number'), ('', 'mlb-serial-number'), ('chosen', 'piano-unit-rom'))
 
 
 def sha(data):
@@ -263,6 +277,71 @@ def forward_menu(data):
     return new, lines_args
 
 
+def adt_prop(node, name):
+    found = [p for p in node[0] if p[0] == name]
+    if len(found) > 1:
+        raise SystemExit(f'the ADT has {len(found)} {name} properties')
+    return found[0] if found else None
+
+
+def unit_identity_values(path):
+    """The identity file's three ADT values ({(node, property): text}); a malformed file is refused without its values."""
+    sys.path.insert(0, str(REPO / 'tooling/identity'))
+    import unit_identity
+    if stat.S_IMODE(path.stat().st_mode) & 0o077:
+        raise SystemExit(f'{path}: a unit identity file is private (mode 0600)')
+    try:
+        unit = unit_identity.load(path)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    return {('', 'serial-number'): unit['serial-number'], ('', 'mlb-serial-number'): unit['mlb-serial-number'],
+            ('chosen', 'piano-unit-rom'): unit['rom']}
+
+
+def with_unit_identity(adt, values):
+    """ADT bytes with the unit identity VALUES as make-piano-adt.py --unit-identity places them: NUL-terminated strings, an
+    existing property replaced where it stands, a new one appended to its node. A placeholder (DarwinBoot fills it) is refused."""
+    root = boot_args.load(adt)
+    nodes = {'': root, 'chosen': boot_args.chosen(root)}
+    for (node, name), text in values.items():
+        value = text.encode('ascii') + b'\0'
+        found = adt_prop(nodes[node], name)
+        if found:
+            if found[1] & 0x80000000:
+                raise SystemExit(f'/{node}/{name}: a placeholder property (DarwinBoot fills it), not an identity value')
+            found[1], found[2] = len(value), value
+        else:
+            nodes[node][0].append([name, len(value), value, None])
+    return boot_args.serialize(root)
+
+
+def identity_record(adt, values, plain):
+    """Proof (lengths only) that ADT carries VALUES and differs from PLAIN, the same ADT made without them, in nothing else."""
+    root = boot_args.load(adt)
+    nodes = {'': root, 'chosen': boot_args.chosen(root)}
+    record = {}
+    for (node, name), text in values.items():
+        found = adt_prop(nodes[node], name)
+        if not found or found[2] != text.encode('ascii') + b'\0':
+            raise SystemExit(f'/{node}/{name}: the forward ADT does not carry the identity file\'s value')
+        record[f'/{node}/{name}'.replace('//', '/')] = {'present': True, 'bytes': len(found[2])}
+    base = boot_args.load(plain)
+    base_nodes = {'': base, 'chosen': boot_args.chosen(base)}
+    for (node, name), _ in values.items():
+        original = adt_prop(base_nodes[node], name)
+        found = adt_prop(nodes[node], name)
+        if original:
+            found[1], found[2] = original[1], original[2]
+        else:
+            nodes[node][0].remove(found)
+    if boot_args.serialize(root) != plain:
+        raise SystemExit('the forward ADT differs from the one made without the identity outside its three properties')
+    serial = adt_prop(base, 'serial-number')
+    record['/serial-number']['replaced_existing'] = serial is not None
+    record['other_bytes_identical'] = True
+    return record
+
+
 def forward_adt(adt, line, mthp_mode):
     """ADT bytes whose /chosen/piano-boot-args-<set of LINE> sets piano-oryon-prime-pull=1,
     piano-cpufreq-schedutil=1 and, for a non-zero MTHP_MODE, piano-vm-mthp64k=MTHP_MODE (mode 0 drops the key: the
@@ -315,8 +394,8 @@ def main():
     sprite_flags(parser)
     for name in ('predecessor', 'out', 'ledger_root', 'avbtool', 'android_boot'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26), default=16)
-    parser.add_argument('--audited-kc-dir', type=Path, help='audited Step 3.6.17 or 3.6.20 through 3.6.26 KC inputs')
+    parser.add_argument('--step', type=int, choices=(16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27), default=16)
+    parser.add_argument('--audited-kc-dir', type=Path, help='audited Step 3.6.17 or 3.6.20 through 3.6.27 KC inputs')
     parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
     parser.add_argument('--step19', type=Path, help='verified Step 3.6.19 predecessor kit for Step 3.6.20')
     parser.add_argument('--step20', type=Path, help='verified Step 3.6.20 predecessor kit for Step 3.6.21')
@@ -324,6 +403,13 @@ def main():
     parser.add_argument('--step22', type=Path, help='verified Step 3.6.22 predecessor kit for Step 3.6.23')
     parser.add_argument('--step23', type=Path, help='verified Step 3.6.23 predecessor kit for Steps 3.6.24 and 3.6.25')
     parser.add_argument('--step25', type=Path, help='verified Step 3.6.25 predecessor kit for Step 3.6.26')
+    parser.add_argument('--step26', type=Path, help='verified Step 3.6.26 predecessor kit for Step 3.6.27')
+    parser.add_argument('--pads', default=','.join(PADS), help='the units this release is for (comma-separated; default all)')
+    parser.add_argument('--unit-identity', action='append', default=[], metavar='PAD=FILE',
+                        help=f'Step 3.6.{IDENTITY_STEP} on: the unit\'s Mac identity file, placed in its forward ADT')
+    parser.add_argument('--selector-v2', action='append', default=[], metavar='PAD=SIGNED_IMAGE',
+                        help=f'Step 3.6.{INSTALLED_ROLLBACK_STEP} on: a candidate signed selector boot_a image registered for '
+                        'the unit (its unsigned pack beside it, NAME.img for NAME-signed.img); written only by --with-selector')
     parser.add_argument('--mthp-mode', type=int, choices=MTHP_MODES,
                         help=f'Step 3.6.{FORWARD_BOOT_STEP} on: the vm.piano_mthp64k boot default the forward ADT sets '
                         f'(piano-vm-mthp64k; 0 leaves it off; default {MTHP_DEFAULT})')
@@ -343,6 +429,23 @@ def main():
         parser.error(f'--mthp-mode is for Step 3.6.{FORWARD_BOOT_STEP} on')
     if args.step >= FORWARD_BOOT_STEP and args.mthp_mode is None:
         args.mthp_mode = MTHP_DEFAULT
+    pads = args.pads.split(',')
+    if not pads or len(set(pads)) != len(pads) or not set(pads) <= set(PADS):
+        parser.error(f'--pads: a comma-separated subset of {", ".join(PADS)}')
+
+    def per_pad(specs, option, first_step):
+        table = {}
+        for spec in specs:
+            pad, sep, value = spec.partition('=')
+            if not sep or pad not in pads or pad in table or not value:
+                parser.error(f'{option} PAD=VALUE with PAD one of --pads, once each')
+            table[pad] = Path(value)
+        if table and args.step < first_step:
+            parser.error(f'{option} is for Step 3.6.{first_step} on')
+        return table
+    identities = {pad: unit_identity_values(path) for pad, path in
+                  per_pad(args.unit_identity, '--unit-identity', IDENTITY_STEP).items()}
+    selectors = per_pad(args.selector_v2, '--selector-v2', INSTALLED_ROLLBACK_STEP)
     assert digest(args.avbtool) == 'e5a664a38db623da00f080219bc0ee60a640a9dc4a872803616fae4938ac749b'
     out = args.out.resolve()
     prior = args.predecessor.resolve()
@@ -389,7 +492,7 @@ def main():
     del sys.modules['release']
     if args.audited_kc_dir:
         copy_audited_kernels(args.audited_kc_dir, out, release,
-                             {20: 20, 21: 21, 22: 22, 23: 23, 24: 24, 25: 25, 26: 26}.get(args.step, 17))
+                             {20: 20, 21: 21, 22: 22, 23: 23, 24: 24, 25: 25, 26: 26, 27: 27}.get(args.step, 17))
     new_kernels = rebuilt_kernel_pins(out, release) if args.step >= 17 else {}
     old_tag = pins['tag']
     tag = f"k{new_kernels['kc_sha256'][:8]}" if new_kernels else old_tag
@@ -411,6 +514,8 @@ def main():
         write(record, {**read(record), **sprites})
 
     for pad, (serial, expected_seed) in PADS.items():
+        if pad not in pads:
+            continue
         old_pins = pins['pads'][pad]
         old_persist = old / 'persist' / pad
         old_esp = old_persist / f'esp-s36p15-{pad}-{old_tag}.img'
@@ -456,9 +561,21 @@ def main():
             binding = args.ledger_root / serial / 'nvram-binding.bin'
             if 'nvram_path_b_binding_sha256' in ledger:
                 assert digest(binding) == ledger['nvram_path_b_binding_sha256'], binding
-            new_adt, nvram_meta, handoff = stage_path_b(forward_adt(old_files[ROOT + '.adt'], line, args.mthp_mode),
-                                                        binding, old_meta['seed'], old_meta['store'], line,
-                                                        replacements[ROOT])
+            plain_adt = forward_adt(old_files[ROOT + '.adt'], line, args.mthp_mode)
+            identity_meta = None
+            if pad in identities:
+                identity_adt = with_unit_identity(plain_adt, identities[pad])
+                new_adt, nvram_meta, handoff = stage_path_b(identity_adt, binding, old_meta['seed'], old_meta['store'], line,
+                                                            replacements[ROOT])
+                staged_plain = stage_path_b(plain_adt, binding, old_meta['seed'], old_meta['store'], line,
+                                            replacements[ROOT])
+                identity_meta = identity_record(new_adt, identities[pad], staged_plain[0])
+                print(f'PASS {pad}: unit Mac identity in the forward ADT: ' + ', '.join(
+                    f'{name} {entry["bytes"]} bytes' for name, entry in identity_meta.items() if isinstance(entry, dict))
+                    + ' (values not shown); every other ADT byte is the identity-free forward ADT\'s', flush=True)
+            else:
+                new_adt, nvram_meta, handoff = stage_path_b(plain_adt, binding, old_meta['seed'], old_meta['store'], line,
+                                                            replacements[ROOT])
             if alternate:
                 # The installed Path B ADT carries this binding: the forward ADT re-stages the same 120 bytes.
                 carried = installed_handoff(subprocess.check_output(['mtype', '-i', alternate_esp,
@@ -505,6 +622,15 @@ def main():
 
         rollback = {'image': old_esp.name, 'sha256': old_pins['new']}
         rollback_boot = {'boot_a': old_selector.name, 'esp': old_esp.name, 'sha256': digest(old_selector)}
+        rollback_live = prior_live
+        if args.step >= INSTALLED_ROLLBACK_STEP:
+            # The unit returns to what it runs now: the installed predecessor's ESP (the ledger's image), its live userland and
+            # its signed boot_a (the same bytes as the inherited selector: asserted above against the predecessor's pins).
+            rollback = {'image': alternate_esp.name, 'sha256': alternate_pad['new']}
+            rollback_boot = {'boot_a': old_selector.name, 'esp': alternate_esp.name, 'sha256': digest(old_selector)}
+            rollback_live = alternate / f'ul-{alternate_release}/live'
+            assert (ledger['image'], ledger['sha256']) == (rollback['image'], rollback['sha256']), \
+                f'{pad}: the ledger does not name the installed predecessor ESP'
         (final / 'kernel.macho.adt').write_bytes(files[ROOT + '.adt'])
         (final / 'unixnu.toml').write_bytes(files[MENU])
         metadata = dict(old_meta, image=image.name, variant=f'step3.6.{args.step}', sha256=image_hash,
@@ -514,6 +640,8 @@ def main():
         metadata['adt'] = dict(old_meta['adt'], path=str(final / 'kernel.macho.adt'))
         if args.step >= FORWARD_BOOT_STEP:
             metadata.update(cmdlines=new_cmdlines, nvram_path_b=nvram_meta)
+            if identity_meta:
+                metadata['unit_identity'] = identity_meta
             metadata['adt'].update(bytes=len(files[ROOT + '.adt']), sha256=sha(files[ROOT + '.adt']))
             old_pins['menu_sha256'] = sha(files[MENU])
         metadata['step36'] = dict(old_meta['step36'], base_sha256=old_meta['sha256'],
@@ -542,25 +670,54 @@ def main():
         if alternate:
             for source in (alternate_esp, alternate_esp.with_suffix('.json')):
                 clone(source, local / source.name)
-        rollback_image = local / old_esp.name
+        rollback_image = local / rollback['image']
+        assert digest(rollback_image) == rollback['sha256'], rollback_image
         check_fat(rollback_image)
         os.chflags(rollback_image, stat.UF_IMMUTABLE)
-        print(f'PASS {pad}: rollback ESP fsck_msdos -n', flush=True)
+        print(f'PASS {pad}: rollback ESP {rollback["image"]} fsck_msdos -n', flush=True)
         boot_record = read(old_persist / 'boot-v12-s36p15.json')
         boot_record['images'][unsigned.name] = boot_record['images'].pop(unsigned.name.replace(release, 's36p15'))
         boot_record['signed'] = {selector.name: old_pins['signed_boot'], old_selector.name: old_pins['signed_boot']}
         boot_record.update(rollback=rollback_boot, status='AVB verified offline', **sprites)
+        if pad in selectors:
+            candidate = selectors[pad].resolve()
+            if not candidate.name.endswith('-signed.img'):
+                raise SystemExit(f'--selector-v2 {pad}: {candidate.name} is not a NAME-signed.img')
+            candidate_unsigned = candidate.with_name(candidate.name.removesuffix('-signed.img') + '.img')
+            source_dir = str(candidate.parent)
+            for source in (candidate, candidate_unsigned):   # verified from the kit's copies, never in the source folder
+                clone(source, local / source.name)
+            candidate, candidate_unsigned = local / candidate.name, local / candidate_unsigned.name
+            verify_boot(args.avbtool, args.android_boot, pubkey, candidate, candidate_unsigned, policy)
+            # The DarwinBoot of the candidate takes the forward ESP: the FD pair and the Path B loader receipts.
+            subprocess.run([sys.executable, '-I', REPO / 'tooling/persist/check-fastrpc-boot-pair.py',
+                            '--adt', final / 'kernel.macho.adt', '--fd', kit / 'fd' / f'fd-{release}.fd',
+                            '--boot-image', candidate], check=True)
+            subprocess.run(['/bin/sh', REPO / 'tooling/persist/qualify-nvram-pathb.sh', '--check', '--unit', pad,
+                            '--record', final / 'esp.json', '--esp', final / 'esp.img', '--firmware', candidate],
+                           check=True)
+            entry = {'bytes': candidate.stat().st_size, 'sha256': digest(candidate)}
+            boot_record['signed'][candidate.name] = entry
+            boot_record['images'][candidate_unsigned.name] = {'bytes': candidate_unsigned.stat().st_size,
+                                                              'sha256': digest(candidate_unsigned)}
+            old_pins['selector_v2'] = {'signed': {'image': candidate.name, **entry},
+                                       'unsigned': {'image': candidate_unsigned.name,
+                                                    'sha256': digest(candidate_unsigned)},
+                                       'source': source_dir}
+            print(f'PASS {pad}: candidate selector {candidate.name} {entry["sha256"]}: AVB, stock footer, FD pair and Path B '
+                  'with the forward ESP; registered, written only with --with-selector', flush=True)
         write(local / f'boot-v12-{release}.json', boot_record)
         old_pins.update(new=image_hash, rollback=rollback, rollback_boot=rollback_boot,
                         esp_allocated=image.stat().st_blocks * 512,
-                        rollback_allocated=(local / old_esp.name).stat().st_blocks * 512)
-        archive_rollback(prior_live, kit / 'rollback-userland' / pad, old_pins)
+                        rollback_allocated=rollback_image.stat().st_blocks * 512)
+        archive_rollback(rollback_live, kit / 'rollback-userland' / pad, old_pins)
         print(f'PASS {pad}: {len(hashes)} FAT files verified, ESP {image_hash}, cmp Data seed {expected_seed}',
               flush=True)
 
     shutil.copytree(old / 'pad-side', kit / 'pad-side')
     shutil.copy2(REPO / 'tooling/regress/checks.tsv', kit / 'checks.tsv')
     pins.update(new_kernels)
+    pins['pads'] = {pad: entry for pad, entry in pins['pads'].items() if pad in pads}
     pins.update(tag=tag, predecessor_stage_sums_sha256=pins['stage_sums_sha256'],
                 stage_sums_sha256=digest(live / 'staging/SHA256SUMS'),
                 trust_sha256=sha(trust), archive_sha256=status['archive_sha256'],
