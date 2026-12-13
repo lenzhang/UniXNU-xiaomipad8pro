@@ -44,6 +44,10 @@ class DpComboPhy {
   // The DIO4485 route of the next begin() in pin C/E (DpPort.h dioRoute). Set from the port worker between leases.
   void keepUsb2(bool on) { keepUsb2_ = on; }
   bool keepsUsb2() const { return keepUsb2_; }
+  // For the log: the checkpoint that refused the last begin() (nullptr after a successful one) and the one that keeps the
+  // current restore pending (nullptr once end() has verified everything and released the claim).
+  const char *failure() const { return failure_; }
+  const char *restoreFailure() const { return restoreFailure_; }
 
  private:
   friend class DpAuxEngine;
@@ -57,7 +61,18 @@ class DpComboPhy {
   uint32_t savedComPower_ = 0, savedComReset_ = 0, savedSwi_ = 0;
   DpComboMode requestedMode_ = DpComboMode::UsbOnly;
   DpLink link_{};
+  const char *failure_ = nullptr, *restoreFailure_ = nullptr;
 
+  bool fail(const char *why)
+  {
+    failure_ = why;
+    return false;
+  }
+  bool failRestore(const char *why)
+  {
+    restoreFailure_ = why;
+    return false;
+  }
   bool begin(unsigned level, const PinInfo &pin, bool reversed, const DpTrainingTicket *ticket);
   bool end();
   bool acquire(DpResource resource, const DpTrainingTicket *ticket, uint32_t hz = 0);

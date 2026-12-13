@@ -94,6 +94,11 @@ struct Fake {
   bool dropDuringPllWait = false;
   bool holdIdle = false, holdMainlink = false;
   bool usb3Running = true;
+  // SM8750's QMP window: 8-bit registers, a 32-bit load returns the byte in all four lanes (D1 survey: DP_COM mode 01010101,
+  // pd_ctl 78787878), a store keeps the low byte.
+  bool byteLanes = false;
+  static bool qmpWindow(uint64_t reg) { return reg >= kQmp && reg < kQmp + 0x4000; }
+  uint32_t qmpMask() const { return byteLanes ? 0xffu : ~0u; }
   uint8_t dioEnable = 0x98, dioSelect = 0x18, originalDioEnable = 0x98, originalDioSelect = 0x18;
   uint8_t segment = 0, offset = 0;
   uint32_t pendingIrq = 0, statusWord = 0, activeHz = 0;
@@ -183,7 +188,7 @@ struct Fake {
 
   void unclaim()
   {
-    CHECK(claimed && regs[kQmp] == 0x101 && regs[kQmp + 0x10] == 4 && regs[kQmp + 0x1c] == 0x30);
+    CHECK(claimed && (regs[kQmp] & qmpMask()) == (0x101 & qmpMask()) && regs[kQmp + 0x10] == 4 && regs[kQmp + 0x1c] == 0x30);
     CHECK(regs[kPhy + 0x18] == 2 && dioEnable == originalDioEnable && dioSelect == originalDioSelect);
     CHECK((regs[kPipe] & 0x109) == originalPipe);
     CHECK(std::none_of(votes.begin(), votes.end(), [](unsigned v) { return v; }));
@@ -264,6 +269,12 @@ struct Fake {
 
   uint32_t read(uint64_t reg)
   {
+    const uint32_t word = readWord(reg);
+    return byteLanes && qmpWindow(reg) ? (word & 0xff) * 0x01010101u : word;
+  }
+
+  uint32_t readWord(uint64_t reg)
+  {
     checkGate(reg);
     ++reads;
     if (reg == kAhbIrq && pendingIrq && us >= irqAt) {
@@ -294,6 +305,7 @@ struct Fake {
 
   void write(uint64_t reg, uint32_t value)
   {
+    if (byteLanes && qmpWindow(reg)) value &= 0xff;
     checkGate(reg);
     stores.emplace_back(reg, value);
     if (reg == kAhbIrq || reg == kAhbLinkIrq) {
@@ -2342,6 +2354,65 @@ void resumeAttached(bool hub)
 
 } // namespace
 
+// S36p28b (pad1, 2026-12-13): the VIA dock (pin D, USB 3 + DP 2 lanes) on a QMP window that returns each byte in all four lanes.
+// The full-word PD_CTL read-back refused the route ("D3: discovery 3 ... shared route restore pending") and the rollback's own
+// PD_CTL read-back refused the restore, so the DP claim stayed on the lease word (0x15) after the dock was gone and the USB host's
+// loan end was refused every pass. Replays the captured frames: attach, HPD high, USB retire while DP holds the route, the
+// mux-0 detach, a charger on the empty port, and the dock again.
+void testByteLaneDock()
+{
+  using namespace pianodock20261213;
+  Fake f;
+  f.byteLanes = true;
+  f.regs[kQmp] = 0x01;   // USB 3 only, as the survey reads it (01010101)
+  f.inherited[unsigned(DpResource::QmpDomain)] = 1;
+  f.inherited[unsigned(DpResource::QmpClocks)] = 1;
+  f.inherited[unsigned(DpResource::UsbGlue)] = 1;
+  prepareEdid(f, 1);
+  PianoUsbComboLease lease;
+  CHECK(lease.claimUsb3(false) && lease.publishUsb3(false) && lease.word() == 1);   // the USB 3 loan's route (lease 0x11 -> 0x1)
+  f.boardLease = &lease;
+  CHECK(f.read(kQmp) == 0x01010101u && f.read(kPhy + 0x18) == 0x02020202u);
+  DpComboPhy combo(f.ops());
+  DpAuxEngine engine(2, combo);
+  DpTrainingHpd hpd;
+  const PortEvent attach = decodeLivePortEvent(kPanAttach, sizeof kPanAttach);
+  const PortEvent high = decodeLivePortEvent(kPanHpdHigh, sizeof kPanHpdHigh);
+  const PortEvent gone = decodeLivePortEvent(kPanDetach, sizeof kPanDetach);
+  CHECK(attach.valid && high.valid && gone.valid && high.pin == 4 && pinInfo(high.pin).usb3 && !activeDpRoute(attach));
+  DpDiscovery result;
+  for (unsigned cycle = 0; cycle < 2; ++cycle) {
+    hpd.observe(attach);
+    DpTrainingTicket ticket{hpd, hpd.observe(high)};
+    ticket.usb3 = &lease;   // PianoDp::trainLink: a pin with USB 3 shares the route
+    CHECK(engine.trainingEvent(1, high, ticket, result) == DpDiscoveryStatus::Trained);
+    CHECK(!result.restorePending && combo.failure() == nullptr && combo.mode() == DpComboMode::Usb3PlusDp2Lane);
+    CHECK(lease.word() == 5 && f.read(kQmp) == 0x03030303u && f.dioEnable == 0xf8 && f.dioSelect == 0x18);
+    CHECK(result.edid.modeCount == 1 && result.training.link.lanes == 2);
+    if (cycle == 0) {
+      // The USB host's loan ends first (its role/unplug pass): it marks the route changing and must wait for DP.
+      CHECK(!lease.retireUsb3(false) && lease.word() == 0x15);
+      uint32_t generation = 0;
+      CHECK(engine.routeLost(generation));
+      CHECK(engine.close() && !engine.restorePending() && combo.restoreFailure() == nullptr);
+      CHECK(lease.word() == 0x11 && lease.retireUsb3(false));   // the loan end goes through on the next pass
+      // Then the mux-0 PAN: nothing left to close.
+      CHECK(engine.trainingEvent(1, gone, {hpd, hpd.observe(gone)}, result) == DpDiscoveryStatus::Ignored);
+    } else {
+      // The mux-0 PAN first: the route closes, the claim and the DP bit go.
+      CHECK(engine.trainingEvent(1, gone, {hpd, hpd.observe(gone)}, result) == DpDiscoveryStatus::Disconnected);
+      CHECK(!result.restorePending && combo.restoreFailure() == nullptr && lease.word() == 1 && lease.retireUsb3(false));
+    }
+    checkUsbRestored(f, combo);
+    CHECK(f.read(kPhy + 0x18) == 0x02020202u && f.read(kQmp) == 0x01010101u);   // the full words a 32-bit compare would have seen
+    CHECK(lease.releaseUsb3(false) && lease.word() == 0);
+    // A charger on the empty port: no DP, no USB 3 route; the next dock's loan may claim the route again.
+    CHECK(engine.trainingEvent(1, gone, {hpd, hpd.observe(gone)}, result) == DpDiscoveryStatus::Ignored && lease.word() == 0);
+    CHECK(lease.claimUsb3(false) && lease.publishUsb3(false) && lease.word() == 1);
+    engine.forget();
+  }
+}
+
 int main()
 {
   pianodpu::testram::bind();
@@ -2362,6 +2433,7 @@ int main()
   testTrainingGate();
   testLiveConnector();
   testDockCapture();
+  testByteLaneDock();
   const unsigned before = checks;
   testStreamLifecycle();
   std::printf("Phase 2D end-to-end: %u checks, 64 generations, 192 desktop swaps, 0 failures\n", checks - before);

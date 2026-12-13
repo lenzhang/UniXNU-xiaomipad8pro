@@ -846,9 +846,12 @@ bool PianoDp::trainLink(const PortEvent &e, DpAuxEngine &aux, const DpTrainingTi
   } else if (status == DpDiscoveryStatus::Disconnected) {
     note("D3: mainlink and AUX stopped, shared route restored");
   } else if (status != DpDiscoveryStatus::Ignored) {
-    note("D3: discovery %u (EDID read %u, parse %u, training %u, AUX %u, caps retries %u)%s", unsigned(status),
+    const char *refused = status == DpDiscoveryStatus::RouteError ? aux.routeFailure() : nullptr;
+    const char *held = result.restorePending ? aux.restoreFailure() : nullptr;
+    note("D3: discovery %u (EDID read %u, parse %u, training %u, AUX %u, caps retries %u)%s%s%s%s%s", unsigned(status),
          unsigned(result.edidRead), unsigned(result.edidParse), unsigned(result.training.status),
-         unsigned(result.training.auxStatus), unsigned(result.capsRetries), result.restorePending ? ", shared route restore pending" : "");
+         unsigned(result.training.auxStatus), unsigned(result.capsRetries), refused ? "; route refused at: " : "", refused ? refused : "",
+         result.restorePending ? ", shared route restore pending" : "", held ? " at: " : "", held ? held : "");
   }
   return aux.restorePending();
 }
@@ -888,8 +891,9 @@ void PianoDp::handle(const PianoPortEvent &raw)
       unsigned at = 0;
       for (unsigned i = 0; i < kStdModeCount && at + 16 < sizeof modes; ++i)
         if ((p.modes >> i) & 1u) at += unsigned(snprintf(modes + at, sizeof modes - at, "%s%s", at ? ", " : "", kStdModes[i].name));
-      note("port %u: plan (nothing written at level 1): DIO4485 enable %#04x select %#04x, QMP %s, DP %u lanes; at HBR2 8 bpc: %s",
-           e.port, p.dioEnable, p.dioSelect, pianousbhost::qmpModeName(p.qmpMode), p.lanes, modes[0] ? modes : "no standard mode");
+      note("port %u: plan (live dp level %u, boot piano-dp=%u): DIO4485 enable %#04x select %#04x, "
+           "QMP %s, DP %u lanes; at HBR2 8 bpc: %s", e.port, fAppliedLevel, gArgs.level, p.dioEnable, p.dioSelect, pianousbhost::qmpModeName(p.qmpMode),
+           p.lanes, modes[0] ? modes : "no standard mode");
     }
   }
   if (ch & kChHpdUp) {
@@ -1012,6 +1016,7 @@ void PianoDp::run()
   constexpr unsigned kRestoreRetries = 3, kRestoreRetryMs = 100;
   unsigned restoreRetries = 0;
   uint64_t restoreDue = 0;
+  const char *restoreLogged = nullptr;
   uint64_t cancelDue = 0;
   unsigned sleepEpoch = fSleep.epoch();
   for (;;) {
@@ -1159,7 +1164,15 @@ void PianoDp::run()
     if (restoreDue && nowMs() >= restoreDue) {
       const bool restored = aux.close();
       if (restoreRetries) --restoreRetries;
-      if (restored) note("D3: shared route restored on retry");
+      if (restored) {
+        note("D3: shared route restored on retry%s", restoreLogged ? " (the combo claim and the USB 3 route are free again)" : "");
+        restoreLogged = nullptr;
+      } else if (!restoreRetries && aux.restoreFailure() != restoreLogged) {
+        // Once per new checkpoint: the retry runs every second while the restore stays unverified (the claim is held meanwhile).
+        restoreLogged = aux.restoreFailure();
+        note("D3: shared route restore still pending at: %s; retried every second, the combo claim held until it verifies",
+             restoreLogged ? restoreLogged : "unknown");
+      }
       restoreDue = restored ? 0 : nowMs() + (restoreRetries ? kRestoreRetryMs : 1000);
     }
     // Sleep may arrive after ordinary restore retries were exhausted. Retry

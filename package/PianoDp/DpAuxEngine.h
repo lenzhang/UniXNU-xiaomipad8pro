@@ -76,6 +76,9 @@ class DpAuxEngine {
   bool quiesceVideo(); // DPU has acknowledged the external fetch halt.
 
   uint32_t lastAuxStatus() const { return lastAuxStatus_; }
+  // For the log: the combo PHY checkpoint that refused the last route (RouteError) and the one that keeps a restore pending.
+  const char *routeFailure() const { return combo_ ? combo_->failure() : nullptr; }
+  const char *restoreFailure() const { return combo_ ? combo_->restoreFailure() : nullptr; }
 
  private:
   struct TrainingIo;
