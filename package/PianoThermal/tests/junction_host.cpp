@@ -290,6 +290,9 @@ static int64_t driveUntil(Loop &l, int32_t t, uint64_t fromMs, uint32_t durMs, u
   CHECK(held);
   CHECK(bounded);
   CHECK(g.limit() == 15);
+  in.hottestDeci = 1030;
+  g.thermal(in, 4000 + pollMs);
+  CHECK(g.khz(g.limit()) == kClampKhz[d]);  // ordinary clamp restored after recovery
 }
 
 [[gnu::noinline]] static void testGovernor()

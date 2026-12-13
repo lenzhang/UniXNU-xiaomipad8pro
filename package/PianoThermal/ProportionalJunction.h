@@ -133,7 +133,7 @@ class Loop {
     carry_ = 0;
     holdUntilMs_ = lastMs_ = 0;
     stage_ = Stage::nominal;
-    clamp_ = init_ = false;
+    clamp_ = init_ = forced_ = false;
   }
 
   // One reading (the hottest cpu-* zone of the domain, deci-C) at nowMs.
@@ -181,7 +181,8 @@ class Loop {
     carry_ = units % 1000u;
     if (clamp_ && c < st.clampRelease) {
       clamp_ = false;
-      if (ceiling_ < kCriticalPermille) {   // out of the clamp straight to Critical's floor, as the reference does
+      // The ordinary clamp can jump to the Critical floor. A fault must slew from zero instead.
+      if (!forced_ && ceiling_ < kCriticalPermille) {
         const uint32_t jump = kCriticalPermille - ceiling_;
         ceiling_ = kCriticalPermille;
         budget = budget > jump ? budget - jump : 0u;
@@ -211,12 +212,14 @@ class Loop {
       if (downRaw > ceiling_ && budget) ceiling_ += downRaw - ceiling_ < budget ? downRaw - ceiling_ : budget;
       if (ceiling_ >= downRaw) anchorDeci_ = c;
     }
+    if (ceiling_ >= kCriticalPermille) forced_ = false;
   }
 
   // No usable reading or a cut: the caller takes the slowest level; the loop restarts from a zero ceiling and rises only at the
   // slew rate after the hold, from the next reading on.
   void force(uint64_t nowMs)
   {
+    forced_ = true;
     ceiling_ = 0;
     holdUntilMs_ = nowMs + kReleaseHoldMs;
     lastMs_ = nowMs;
@@ -226,6 +229,8 @@ class Loop {
   bool initialized() const { return init_; }
   Stage stage() const { return stage_; }
   bool clamped() const { return clamp_; }
+  // The Perf clamp OPP exceeds its slowest level. Keep the forced zero ceiling while the clamp holds.
+  bool useClampOpp() const { return clamp_ && !forced_; }
   uint32_t permille() const { return ceiling_; }
   uint64_t lastMs() const { return lastMs_; }
   int32_t controlDeci() const   // rounded up: never cooler than the filter
@@ -265,7 +270,7 @@ class Loop {
   uint32_t ceiling_ = kFullPermille, carry_ = 0;
   uint64_t holdUntilMs_ = 0, lastMs_ = 0;
   Stage stage_ = Stage::nominal;
-  bool clamp_ = false, init_ = false;
+  bool clamp_ = false, init_ = false, forced_ = false;
 };
 
 // Package coupling: while either Oryon domain is Critical, both take the lower ceiling (a clamped peer shares Critical's floor,

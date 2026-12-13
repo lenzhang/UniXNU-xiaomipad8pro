@@ -757,7 +757,7 @@ class Governor {
     }
     junction_.update(in.hottestDeci, stages_, nowMs);
     junctionPermille_ = coupling_.apply(junction_, peer, nowMs);
-    limit_ = uint8_t(junction::ceilingLevel(khz_, count_, junctionPermille_, junction_.clamped(), clampKhz_));
+    limit_ = uint8_t(junction::ceilingLevel(khz_, count_, junctionPermille_, junction_.useClampOpp(), clampKhz_));
     return limit_ != before;
   }
 };
