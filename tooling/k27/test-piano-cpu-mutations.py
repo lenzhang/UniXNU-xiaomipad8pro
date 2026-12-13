@@ -19,6 +19,12 @@ CLOCK = [
     ("+ ml_timebase_scale_num - 1", "+ 0"),
     ("return clock + timebase;", "return clock;"),
     ("return absolute + read1;", "return absolute;"),
+    ("native == 1", "native == 0"),
+    ('"CNTFRQ_EL0") == hardware', '"CNTFRQ_EL0") != hardware'),
+    (">= ID_AA64MMFR0_EL1_ECV_EN", "> ID_AA64MMFR0_EL1_ECV_EN"),
+    ("!(ctl & CNTKCTL_EL1_PL0VCTEN)", "!(ctl & CNTKCTL_EL1_PL0PCTEN)"),
+    ("commpage_limit_user_timebase(type);", "commpage_limit_user_timebase(2);"),
+    ("= rtclock_base_abstime;", "= rtclock_base_abstime + 1;"),
 ]
 DELIVERY = [
     ("kRetryTop = 8", "kRetryTop = 4"),

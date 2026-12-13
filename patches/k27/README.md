@@ -214,7 +214,12 @@ Keep [24 MHz with the stock system](../../docs/k27-userland-args.md#mach-time-on
 The kernel still handles the time trap. Measure any latency change separately
 from the PerfMax options.
 
-Run the arithmetic, epoch, SVC and mutation fixtures against a staged 0154 tree.
+[0161](0161-k27-piano-hotpath-strip-and-native-el0-timebase.patch) trims BCM2837
+DEVELOPMENT diagnostics and adds an opt-in native clock for RAM testing. The
+default remains the loader's policy. Read the [fixed-rate client limitations](../../docs/k27-userland-args.md#mach-time-on-piano)
+before trying it. Run the clock, epoch, SVC and mutation fixtures against a staged
+0161 tree. For a linked collection, pass `tooling/kc/k0161-fileset-features.json`
+alongside the Step 3.6.26 manifest to `check-fileset-features.py`.
 
 ```sh
 python3 tooling/k27/test-piano-timebase.py "$XNU"
