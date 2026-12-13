@@ -8,14 +8,63 @@ namespace pianowifi {
 
 constexpr bool validLinkRssi(int dbm) { return dbm >= -127 && dbm < 0; }
 
+// The link quality metric a driver hands the network stack (ifnet_set_link_quality), in the stack's own tiers
+// (bsd/net/if_private.h). The stack rounds any other number down to the next tier, so only these go out. They are that
+// header's values: PianoWifiEthernet.cpp asserts the two agree where it includes the header (the host tests build without it).
+constexpr int kLqmOff = -2;                // no association: the metric is off
+constexpr int kLqmUnknown = -1;            // associated, the signal not known yet
+constexpr int kLqmAbort = 10;              // never ours: at it the stack drops the interface's routes and TCP its connections
+constexpr int kLqmMinimallyViable = 20;
+constexpr int kLqmPoor = 50;
+constexpr int kLqmGood = 100;
+
+// The received signal, in dBm, where the tiers change. The stack has no tier between good and poor: a moderate signal is
+// published as poor and a poor one as minimally viable.
+constexpr int kLqmGoodDbm = -67;
+constexpr int kLqmPoorDbm = -80;
+
 constexpr int linkQuality(bool active, int dbm)
 {
-  if (!active) return -2;  // IFNET_LQM_THRESH_OFF
-  if (!validLinkRssi(dbm)) return -1;  // IFNET_LQM_THRESH_UNKNOWN
-  if (dbm >= -60) return 100;  // IFNET_LQM_THRESH_GOOD
-  // XNU's 10 tier can schedule TCP aborts. Keep weak links minimally viable.
-  return dbm >= -75 ? 50 : 20;
+  if (!active) return kLqmOff;
+  if (!validLinkRssi(dbm)) return kLqmUnknown;
+  if (dbm >= kLqmGoodDbm) return kLqmGood;
+  return dbm > kLqmPoorDbm ? kLqmPoor : kLqmMinimallyViable;
 }
+
+// How often, in ms, the link quality is followed: the firmware's beacon signal is asked for at this period while the port is
+// open, and a metric the stack carries already goes out again at it.
+constexpr uint64_t kLinkQualityPeriodMs = 10000;
+
+// When the metric goes to the stack: at once when the signal moves to another tier, otherwise again every period (the stack
+// ignores a value it carries, so that is only a check that it still does). One the stack refuses (the interface is not fully
+// attached) is asked for again no sooner than a second later: never once per poll.
+struct LqmPublishGate {
+  static constexpr uint64_t kRetryMs = 1000;
+
+  bool held = false;        // the stack carries `metric`
+  int metric = kLqmOff;
+  uint64_t at = 0;          // when it last went out (`tried` says whether it ever did)
+  bool tried = false;
+
+  bool due(uint64_t now, int next) const
+  {
+    if (!held) return !tried || now - at >= kRetryMs;
+    return next != metric || now - at >= kLinkQualityPeriodMs;
+  }
+  void taken(uint64_t now, int next)
+  {
+    held = true;
+    tried = true;
+    metric = next;
+    at = now;
+  }
+  void refused(uint64_t now)
+  {
+    held = false;
+    tried = true;
+    at = now;
+  }
+};
 
 // The interface counters under Skywalk (ported from the upstream fork's 813422a, BSD-2-Clause-Patent). On macOS 27 XNU attaches
 // a compatibility Skywalk netif nexus to an IOEthernetInterface (IFCAP_SKYWALK in its capabilities) and its input thread skips
