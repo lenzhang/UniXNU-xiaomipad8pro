@@ -133,10 +133,25 @@ fi
 # PIANO_RAM_WINDOW=BYTES: XNU's RAM window request of this build's ADT (else the universal ADT's old-FD fallback request,
 # tooling/adt/ram_profiles.py OldFdFallback: 5114 MiB, the one line an FD before 0006 serves on every capacity). It moves the
 # request only: the DRAM range and /pram stay the ADT's, and a 0006 FD replaces all of it from the live probe.
+# The unit's Mac identity (docs/identity.md section 10): when the unit being built (PIANO_HW_SERIAL, its 8-hex ABL serial) has
+# ~/.config/piano/<hw-serial>/mac-identity.toml, make-piano-adt.py gets it as --unit-identity; without the file there is no such
+# argument and the ADT is what it always was. tooling/adt/test-adt-unit-identity.py runs this function.
+unit_identity_file() {
+  local hw
+  hw=$(printf '%s' "${PIANO_HW_SERIAL:-}" | tr -d '[:space:]' | tr 'A-F' 'a-f')
+  case $hw in
+    [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+    *) return 0 ;;
+  esac
+  if [ -f "${HOME:-}/.config/piano/$hw/mac-identity.toml" ]; then
+    printf '%s\n' "${HOME:-}/.config/piano/$hw/mac-identity.toml"
+  fi
+}
+UNIT_IDENTITY=$(unit_identity_file)
 python3 tooling/adt/make-piano-adt.py "$ADT_OUT" --unique-chip-id "${UNIQUE_CHIP_ID:-47554e5941480001}" --data --trust \
   --clock-floor "$(date +%s)" \
   ${PIANO_SENSOR_PACK:+--addon} ${PIANO_VMM_PRESENT:+--vmm-present "$PIANO_VMM_PRESENT"} \
-  ${PIANO_RAM_WINDOW:+--ram-window "$PIANO_RAM_WINDOW"} > /dev/null
+  ${PIANO_RAM_WINDOW:+--ram-window "$PIANO_RAM_WINDOW"} ${UNIT_IDENTITY:+--unit-identity "$UNIT_IDENTITY"} > /dev/null
 # PIANO_IDENTITY=vma2|piano|k114c (docs/identity.md): the machine identity of this build's images. vma2 (the default) is
 # configs/k27-adt.toml's VirtualMac2,1; another is configs/k27-identity/NAME.toml applied by tooling/adt/set-identity.py to a copy,
 # out/adt/piano-k27-id-NAME.adt (the images in out/ram take it), so out/adt/piano-k27.adt, the one an ESP takes, keeps vma2
