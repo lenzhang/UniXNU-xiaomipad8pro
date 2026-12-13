@@ -44,6 +44,7 @@ PREDECESSOR_STAGE_SUMS = {
     '26': '328f636ba411848bdefa3913008dea50442e719fc2a3404f7a1ea6a098c90b58',
     '27': '7fed3d33628efc15cb12dd7272987587fdae3a71b1e54428c8f6deef831539f8',
     '28': '7fed3d33628efc15cb12dd7272987587fdae3a71b1e54428c8f6deef831539f8',   # S36p28b carried S36p27's stage
+    '29': 'f341775f8316967a958251c4e45fee5d513ac270a1296f9ff9ea344e1a04674c',   # S36p29 (pad2 installed)
 }
 # {release step: installed predecessor step}. A release admits the live stage and the ESP records of the step this
 # names beside the Step 3.6.15 rollback pairs, through --step<N>. Step 3.6.24 was held at NO-GO and never installed, so
@@ -423,6 +424,8 @@ def main():
     parser.add_argument('--step26', type=Path, help='verified Step 3.6.26 predecessor kit for Step 3.6.27')
     parser.add_argument('--step27', type=Path, help='verified Step 3.6.27 predecessor kit for Step 3.6.28')
     parser.add_argument('--step28', type=Path, help='verified Step 3.6.28 predecessor kit (the installed S36p28b) for Step 3.6.29')
+    parser.add_argument('--step29', type=Path, help='verified Step 3.6.29 kit a unit runs, for a Step 3.6.29 respin over it '
+                                                    '(--predecessor-step 29)')
     parser.add_argument('--predecessor-step', type=int, metavar='N',
                         help='Step 3.6.29 on: the installed step of the unit(s) this kit is for, when not the table\'s')
     parser.add_argument('--pads', default=','.join(PADS), help='the units this release is for (comma-separated; default all)')
@@ -442,7 +445,8 @@ def main():
     if (args.step >= 18) != (args.audited_kc_dir is not None):
         parser.error('--audited-kc-dir is required only for Steps 3.6.18 through 3.6.26')
     if args.predecessor_step is not None and (args.step < UNIT_PREDECESSOR_STEP or
-                                              args.predecessor_step not in set(INSTALLED_PREDECESSOR.values())):
+                                              (args.predecessor_step not in set(INSTALLED_PREDECESSOR.values())
+                                               and args.predecessor_step != args.step)):
         parser.error(f'--predecessor-step names an installed step, from Step 3.6.{UNIT_PREDECESSOR_STEP} on')
     if args.predecessor_step is not None:
         INSTALLED_PREDECESSOR[args.step] = args.predecessor_step
@@ -572,8 +576,11 @@ def main():
             if int(alternate_step) < INSTALLED_ROLLBACK_STEP:
                 assert (alternate_pad['rollback']['image'], alternate_pad['rollback']['sha256']) == (old_esp.name, old_pins['new'])
             else:
-                # The predecessor itself rolled back to its own installed predecessor (Step 3.6.27 on).
-                assert alternate_pad['rollback']['image'].startswith(f"esp-s36p{PREDECESSOR_TABLE[int(alternate_step)]}-{pad}-")
+                # The predecessor itself rolled back to its own installed predecessor (Step 3.6.27 on): the table's, or an
+                # earlier step's for a unit built with --predecessor-step (pad2's S36p29 rolls back to S36p26).
+                held = re.fullmatch(rf'esp-s36p(\d+)-{pad}-k[0-9a-f]{{8}}(-ci\d+)?(-pathb)?\.img', alternate_pad['rollback']['image'])
+                assert held and int(held[1]) <= PREDECESSOR_TABLE[int(alternate_step)], alternate_pad['rollback']['image']
+                assert alternate_pins['tag'] != tag or alternate_step != str(args.step), 'a respin needs a new KC tag'
             old_pins['live_esps'][alternate_step] = {'image': alternate_esp.name, 'sha256': alternate_pad['new']}
         admissible = old_pins['live_esps'].values() if alternate else (
             {'image': old_esp.name, 'sha256': old_pins['new']},)

@@ -103,7 +103,8 @@ DIRECT_DYLIBS[29] = DIRECT_DYLIBS[28]
 INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27, 29: 28}
 # From Step 3.6.29 on a release can be built for a unit whose installed line is an earlier step than the table names
 # (--predecessor-step N, with --stepN: pad2 runs Step 3.6.26 while pad1 runs Step 3.6.28b). The same content, the unit's own
-# installed predecessor as the live stage the installer admits and as the recovery pair.
+# installed predecessor as the live stage the installer admits and as the recovery pair. --predecessor-step may name the step
+# itself: a respin (S36p29b) over the installed kit of the same step (pad2's S36p29), with --step29 that kit.
 UNIT_PREDECESSOR_STEP = 29
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
@@ -400,6 +401,8 @@ def main():
     parser.add_argument('--step26', type=Path, help='verified Step 3.6.26 predecessor kit for Step 3.6.27')
     parser.add_argument('--step27', type=Path, help='verified Step 3.6.27 predecessor kit for Step 3.6.28')
     parser.add_argument('--step28', type=Path, help='verified Step 3.6.28 predecessor kit (the installed S36p28b) for Step 3.6.29')
+    parser.add_argument('--step29', type=Path, help='verified Step 3.6.29 kit a unit runs, for a Step 3.6.29 respin over it '
+                                                    '(--predecessor-step 29)')
     parser.add_argument('--predecessor-step', type=int, metavar='N',
                         help='Step 3.6.29 on: the installed step of the unit(s) this kit is for, when not the table\'s')
     parser.add_argument('--fastrpc-stage', type=Path, metavar='DIR',
@@ -435,7 +438,8 @@ def main():
         parser.error(f'pin the signed Step 3.6.{args.step} Unified and Pure executables and their Direct dylib '
                      '(UNIFIED_EXECUTABLES, DIRECT_DYLIBS) before staging it')
     if args.predecessor_step is not None and (args.step < UNIT_PREDECESSOR_STEP or
-                                              args.predecessor_step not in set(INSTALLED_PREDECESSOR.values())):
+                                              (args.predecessor_step not in set(INSTALLED_PREDECESSOR.values())
+                                               and args.predecessor_step != args.step)):
         parser.error(f'--predecessor-step names an installed step, from Step 3.6.{UNIT_PREDECESSOR_STEP} on')
     if args.predecessor_step is not None:
         INSTALLED_PREDECESSOR[args.step] = args.predecessor_step
