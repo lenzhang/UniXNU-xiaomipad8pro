@@ -397,6 +397,25 @@ FLIP_MODE = re.compile(r"flip mode: (\d+) swaps flipped .*?, (\d+) copied \(")
 FRAME_INFO = re.compile(r"frame info: mode \d+ phase -?\d+ us send \d+; .*?(\d+) swaps reported with their latch, (\d+) without one")
 
 
+DPU_FLIPS = re.compile(r"PianoDpu: flips: (\d+) in the last (\d+) s \((\d+) in all: .*?; (\d+) shown again; .*?refused: format (\d+) "
+                       r"planes (\d+) size (\d+) stride (\d+) align (\d+) memory (\d+) slots (\d+) clean (\d+) off (\d+);.*?state (.+)$")
+DPU_RECOVERY = re.compile(r"PianoDpu: recovery: dropped (\d+) frames \(cursor (\d+)\), underrun (\d+) frames stayed")
+
+
+def dpu_lines(text):
+    """PianoDpu's 60 s summary and its recovery line: [(flips in window, refused total, state)], last recovery (dropped,
+    underrun) or None."""
+    flips, rec = [], None
+    for line in (text or "").splitlines():
+        m = DPU_FLIPS.search(line)
+        if m:
+            flips.append((int(m.group(1)), sum(int(m.group(i)) for i in range(5, 14)), m.group(14).strip()))
+        m = DPU_RECOVERY.search(line)
+        if m:
+            rec = (int(m.group(1)), int(m.group(3)))
+    return flips, rec
+
+
 def log_counts(text):
     """Counts and the first/last cumulative values of the lines the scorecard reads from the window's log."""
     flips = [(int(m.group(1)), int(m.group(2))) for m in FLIP_MODE.finditer(text or "")]
@@ -425,6 +444,10 @@ def log_counts(text):
         "ws_starts": count(r"WindowServer.*Server is starting"),
         "not_responding": count(r"is not responding"),
         "lines": len(lines),
+        "dpu_summary_lines": len(dpu_lines(text)[0]),
+        "dpu_refused_last": dpu_lines(text)[0][-1][1] if dpu_lines(text)[0] else None,
+        "dpu_states": sorted({f[2] for f in dpu_lines(text)[0]}),
+        "dpu_recovery_last": dpu_lines(text)[1],
     }
 
 

@@ -10,6 +10,7 @@
 #                                      processes; every 2 s the cp timing line, then a reset (DIR/samples.txt)
 #   ui-collect.sh cpreset              reset the cp timing window
 #   ui-collect.sh log START END        kernel/WindowServer lines of interest between two "YYYY-mm-dd HH:MM:SS" wall times
+#   ui-collect.sh bootlines            the boot's last DPU recovery / flip-mode / flips lines
 #   ui-collect.sh crashes              crash, hang and spin reports (system and every user) with their mtimes
 #   ui-collect.sh asuser CMD...        CMD in the console user's GUI session, as that user
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
@@ -76,7 +77,11 @@ sampler)
   echo "END" >> "$out"
   ;;
 log)
-  /usr/bin/log show --style compact --start "$2" --end "$3" --predicate '(process == "kernel" AND (eventMessage CONTAINS "NativeGopDisplay: flip mode:" OR eventMessage CONTAINS "NativeGopDisplay: frame info:" OR eventMessage CONTAINS "NativeGopDisplay: flip refused" OR eventMessage CONTAINS "PianoVideoVT row66" OR eventMessage CONTAINS "PianoVideoVT start codec" OR eventMessage CONTAINS "dfrm refused" OR eventMessage CONTAINS "measured load refused" OR eventMessage CONTAINS "cycle refused" OR eventMessage CONTAINS "GPU RECOVER" OR eventMessage CONTAINS "gpu fault" OR eventMessage CONTAINS "PianoDpu: idle:" OR eventMessage CONTAINS "decodes this VT session in software" OR eventMessage CONTAINS "flicker")) OR (process == "WindowServer" AND (eventMessage CONTAINS "exit" OR eventMessage CONTAINS "Server is starting")) OR (process == "spindump") OR (eventMessage CONTAINS "is not responding")' 2>&1 | /usr/bin/grep -v '^Filtering\|^Timestamp' | /usr/bin/cut -c1-700
+  /usr/bin/log show --style compact --start "$2" --end "$3" --predicate '(process BEGINSWITH "kernel" AND (eventMessage CONTAINS "NativeGopDisplay: flip mode:" OR eventMessage CONTAINS "PianoDpu: flips:" OR eventMessage CONTAINS "PianoDpu: recovery:" OR eventMessage CONTAINS "NativeGopDisplay: frame info:" OR eventMessage CONTAINS "NativeGopDisplay: flip refused" OR eventMessage CONTAINS "PianoVideoVT row66" OR eventMessage CONTAINS "PianoVideoVT start codec" OR eventMessage CONTAINS "dfrm refused" OR eventMessage CONTAINS "measured load refused" OR eventMessage CONTAINS "cycle refused" OR eventMessage CONTAINS "GPU RECOVER" OR eventMessage CONTAINS "gpu fault" OR eventMessage CONTAINS "PianoDpu: idle:" OR eventMessage CONTAINS "decodes this VT session in software" OR eventMessage CONTAINS "flicker")) OR (process == "WindowServer" AND (eventMessage CONTAINS "exit" OR eventMessage CONTAINS "Server is starting")) OR (process == "spindump") OR (eventMessage CONTAINS "is not responding")' 2>&1 | /usr/bin/grep -v '^Filtering\|^Timestamp' | /usr/bin/cut -c1-700
+  ;;
+bootlines)
+  # the boot's last cumulative DPU recovery / flip-mode lines (the baseline of a run's deltas)
+  /usr/bin/log show --style compact --last boot --predicate 'process BEGINSWITH "kernel" AND (eventMessage CONTAINS "PianoDpu: recovery:" OR eventMessage CONTAINS "NativeGopDisplay: flip mode:" OR eventMessage CONTAINS "PianoDpu: flips:")' 2>&1 | /usr/bin/grep -v '^Filtering\|^Timestamp' | /usr/bin/cut -c1-700 | /usr/bin/tail -40
   ;;
 crashes)
   for d in /Library/Logs/DiagnosticReports /Users/*/Library/Logs/DiagnosticReports; do

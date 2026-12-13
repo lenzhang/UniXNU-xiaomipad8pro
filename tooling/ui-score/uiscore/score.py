@@ -79,19 +79,24 @@ def build(results, whole=None):
             f"n={cp['n']} worst 2 s chunk {r1(cp['p95_max_ms'])}", None if cp["n"] else "no cp samples")
     # ---- copies, flicker, underruns
     cop = (whole or {}).get("copied_delta")
-    row(rows, "run", "copy-path frames", cop, 0, "==", "direct", "'flip mode:' log lines (60 s cadence), whole run",
-        None if cop is not None else "fewer than 2 flip mode lines")
+    row(rows, "run", "copy-path frames", cop, 0, "==", "direct",
+        f"'flip mode:' cumulative copied, run end {(whole or {}).get('copied_last')} vs boot baseline {(whole or {}).get('baseline_copied_last')}",
+        None if cop is not None else "no flip mode lines")
+    whole = whole or {}
     ft = [r["flip_trace"] for r in R.values() if r.get("flip_trace") is not None]
     if ft:
         sus = sum(v for d in ft for k, v in d.items() if "flicker" in k or "suspect" in k)
         row(rows, "run", "flicker suspects", sus, 0, "==", "direct", "machdep.native_gop_flip_trace")
     else:
-        dropped = sum(r["dpu"].get("dropped", 0) for r in R.values())
         row(rows, "run", "flicker suspects", None, 0, "==", "n/a",
-            f"no flip trace on the image; proxy: PianoDpu recovery dropped frames delta = {dropped}")
+            f"no flip trace on the image; proxy: PianoDpu recovery dropped frames delta = {whole.get('dpu_dropped_delta')}")
     und = [r["dpu"].get("clean_underruns", 0) + r["dpu"].get("underrun_frames", 0) for r in R.values() if r["dpu"]]
-    row(rows, "run", "DPU underruns", sum(und) if und else None, 0, "==", "direct", "piano_dpu_snapshot clean/recovery counters",
-        None if und else "snapshot counters absent")
+    if und:
+        row(rows, "run", "DPU underruns", sum(und), 0, "==", "direct", "piano_dpu_snapshot clean/recovery counters")
+    else:
+        row(rows, "run", "DPU underruns", whole.get("dpu_underrun_delta"), 0, "==", "direct",
+            f"'PianoDpu: recovery:' cumulative line vs the boot baseline; {whole.get('dpu_summary_lines')} 60 s summaries "
+            f"(known positive), states {whole.get('dpu_states')}", None if whole.get("dpu_summary_lines") else "no PianoDpu summary line")
     # ---- input to photon
     for sid, kinds, tgt in (("S3", ["probe-drag"], 50.0), ("S4", ["probe-scroll"], 50.0), ("S6", ["probe-type"], 50.0),
                             ("A2", ["probe-key"], 50.0), ("A1", ["probe-scroll"], 50.0)):

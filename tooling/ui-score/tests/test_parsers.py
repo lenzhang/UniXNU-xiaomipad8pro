@@ -214,3 +214,20 @@ class TextTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DpuLineTests(unittest.TestCase):
+    LINE = ("2026-12-14 01:28:59.188 Df kernel.development[0:b8] (PianoDpu) PianoDpu: flips: 291 in the last 61 s (30094 in all: latch "
+            "mean 4381 us max 16007 us; 5 shown again; 55 maps mean 19953 us; 55 cleans mean 2861 us, 0 without; 0 back to the boot "
+            "framebuffer); refused: format 0 planes 0 size 0 stride 0 align 0 memory 0 slots 0 clean 2 off 1; copies avoided 30099, "
+            "CPU time saved ~1152710 ms (copies at 39000 us mean minus 21150 ms of flip work); vsync interrupts 185033 (live); state serving")
+    REC = ("2026-12-14 01:30:00.000 Df kernel.development[0:b8] (PianoDpu) PianoDpu: recovery: dropped 4 frames (cursor 1), underrun 2 "
+           "frames stayed, settled 3 unsettled 1; gave up 0, re-armed 0; serving, re-arm tries spent 0")
+
+    def test_lines(self):
+        flips, rec = P.dpu_lines(self.LINE + "\n" + self.REC + "\n")
+        self.assertEqual(flips, [(291, 3, "serving")])
+        self.assertEqual(rec, (4, 2))
+        c = P.log_counts(self.LINE + "\n")
+        self.assertEqual(c["dpu_summary_lines"], 1)
+        self.assertIsNone(c["dpu_recovery_last"])
