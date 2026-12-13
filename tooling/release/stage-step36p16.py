@@ -599,8 +599,12 @@ def main():
             data, checksum = probe_data, vtenc['sha256']
         if target in replacements:
             _, source, new = replacements.pop(target)
-            if kind != 'file':
-                raise SystemExit(f'{target}: only a file row is rebuilt or replaced, not a {kind}')
+            # A launchd row (daemon or agent) of a rebuilt unit must come out byte for byte as carried: its job definition is
+            # not something a rebuild may change behind the release's back. A file row takes the new bytes.
+            if kind != 'file' and (args.step < DROP_STEP or new != data):
+                raise SystemExit(f'{target}: only a file row is rebuilt or replaced, not a {kind}'
+                                 + (' (from Step 3.6.27 on a launchd row is rebuilt only to its carried bytes)'
+                                    if args.step >= DROP_STEP else ''))
             check_replacement(target, data, new)
             cdhashes = sorted(hashes(target, new))
             rebuilt.append({'unit': unit, 'dest': target, 'from_sha256': checksum, 'sha256': stage.sha(new),
