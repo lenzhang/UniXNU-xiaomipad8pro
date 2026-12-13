@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026 Leo Zhang.
+// Captured on the tablet, 2026-12-13 16:49 (installed system, the Xiaomi original charger, the keyboard cover docked): the
+// PianoPower log from the plug to the steady state and the buck-contract lines of the same boot. Every value below was read
+// from that capture; nothing here is derived from an assumption about the charger. Times are milliseconds after the first
+// decision that saw the source (the "charge-link: live link" line).
+//
+// What the capture does NOT hold, and the replay therefore models (xiaomi_orig_replay_host.cpp names each as a model):
+//  - raw GLINK frames (the UCSI connector status bytes other than the RDO; the per-command notification timing is taken
+//    from the 7-8 ms spacing of the buck-contract lines);
+//  - the firmware's answer to a fixed 9 V request from this state: no run has ever sent one.
+#ifndef PIANO_XIAOMI_ORIG_PAD1_20261213_H
+#define PIANO_XIAOMI_ORIG_PAD1_20261213_H
+#include <stdint.h>
+
+namespace xiaomi_orig_20261213 {
+
+// "ucsi: PD contract from the firmware's source list: object 1, fixed 5000 mV 3000 mA (source 3000 mA), RDO 0x1304b12c"
+constexpr uint32_t kRdoFixed5 = 0x1304b12cu;
+// "buck-contract: ... rdo=0x7301f441 ... error=6 fresh PD status/invalid RDO ... obj=7 unmapped=1 mca_pdos=4": the firmware's own
+// request after MiPPS (object position 7; as a PPS request 5000 mV 3250 mA). Position 7 indexes neither firmware list below.
+constexpr uint32_t kRdoAfterMipps = 0x7301f441u;
+
+// "ucsi: firmware source list offered (2 objects): 5000-5000 mV 3000 mA, 9000-9000 mV 3000 mA" (the list at the attach)
+constexpr uint32_t kListAttach[2][3] = {{5000, 5000, 3000}, {9000, 9000, 3000}};
+// "mca: the source's PDOs (4, unusable slots 0): #1 3.6-10 V 5000 mA, #2 3.6-11 V 5000 mA, #3 5.0-5 V 3000 mA, #4 9.0-9 V 3000 mA"
+constexpr uint32_t kListVerified[4][3] = {{3600, 10000, 5000}, {3600, 11000, 5000}, {5000, 5000, 3000}, {9000, 9000, 3000}};
+
+// The firmware's source type (0x2000c): unknown at the attach, "PD (10)" with the first list, "PD PPS (11)" with the second.
+// PD (verified) (12) was never reported, in this capture or any earlier one.
+constexpr int32_t kTypeAttach = 0, kTypePd = 10, kTypeVerified = 11;
+
+// The timeline.
+constexpr uint64_t kPdMs = 1253;          // type PD, the 2-object list, the fixed 5 V contract (16:49:14.417-.425)
+constexpr uint64_t kMippsStartMs = 1269;  // "MiPPS: authentication started" (16:49:14.433)
+constexpr uint64_t kRenegMs = 24436;      // MCA notifications 0 and 2, then "no PD contract ... error 7" (16:49:37.600-38.192)
+constexpr uint64_t kMippsDoneMs = 29298;  // "MiPPS: verified (adapter 0xa661)" (16:49:42.462)
+constexpr uint64_t kListVerifiedMs = 30325;   // the 4-object list and type PD PPS (16:49:43.489-.498)
+
+// The bus as the firmware reported it: at the attach, with 397 mA drawn (the input limit at 100 mA), with 2734 mA drawn (3000 mA).
+constexpr uint32_t kBusAttachMv = 5068, kBusLightMv = 5103, kBusLightMa = 397, kBusLoadedMv = 4628, kBusLoadedMa = 2734;
+
+// The packs and the firmware's battery reading at the plug: 44 %, 3786 mV, the gauges 44.6 C, 0x202a 42 C.
+constexpr int kSocPct = 44, kPackMv = 3786, kGaugeDeciC = 446, kTbatC = 42;
+
+// What the tablet did (the defects): 43 ladder lines alternating between input limit 500 and 100 mA in the 24 s of the MiPPS
+// exchange, the firmware's input limit at 100 mA for 30 s, and no voltage request in the whole capture.
+constexpr unsigned kCapturedLadderFlips = 43;
+
+}  // namespace xiaomi_orig_20261213
+#endif

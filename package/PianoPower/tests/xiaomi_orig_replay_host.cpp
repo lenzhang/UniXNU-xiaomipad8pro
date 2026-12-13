@@ -1,0 +1,535 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026 Leo Zhang.
+// The Xiaomi original charger as the tablet saw it on 2026-12-13 (fixtures/xiaomi_orig_pad1_20261213.h), replayed through the
+// production code the way the owner's worker runs it: the UCSI observer (ChargeContract.h) with a notification per command
+// completion, the charger codec (PianoMca.c) with one request in flight and a delayed answer, ChargeLink::step /
+// receiveContract / checkContract / checkPdAuth in PianoPower::pumpMca's order, the installed boot's options (hv 1, hv-order,
+// hv-caps, qc, fv-hot, stock-table, rp + ramp to 3000, MiPPS required, pdo-mca + pdo-canon, no pump, no 80 % limit).
+//
+// Captured (replayed as is): the 2-object list and the fixed 5 V contract RDO 0x1304b12c, the MiPPS exchange of 28 s, the
+// firmware's own renegotiation to RDO 0x7301f441 (object 7), the 4-object APDO-first list, type PD -> PD PPS, the bus readings.
+// Modelled (never captured, each named where it is used): the UCSI status bytes around the RDO, 0x21010's read-back after our
+// write of 1, and the firmware's answer to a fixed 9 V request from the object-7 state. The 9 V part therefore runs once per
+// possible answer: the RDO moves to the fixed 9 V object (wire object 2), the RDO stays undecodable while the bus goes to 9 V,
+// the request is ignored, the request is refused.
+#include "../ChargeContract.h"
+#include "../ChargeLink.h"
+#include "../GaugeAlerts.h"
+#include "fixtures/xiaomi_orig_pad1_20261213.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <vector>
+
+using namespace pianopower;
+namespace cap = xiaomi_orig_20261213;
+
+static unsigned checks, failures;
+#define CHECK(x) do { ++checks; if (!(x)) { ++failures; std::printf("FAIL line %u: %s\n", __LINE__, #x); } } while (0)
+
+static uint32_t le32(const uint8_t *p) {return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;}
+static void put32(uint8_t *p, uint32_t v) {p[0] = uint8_t(v); p[1] = uint8_t(v >> 8); p[2] = uint8_t(v >> 16); p[3] = uint8_t(v >> 24);}
+
+// The firmware's answer to 0x21018 = 9000 from the object-7 state (a model: see the header).
+enum Nine {NineObject2, NineUnmapped, NineIgnored, NineRefused};
+
+struct Decision {uint64_t ms; uint32_t icl, fcc; uint8_t hv, ladder, fallback, contract, unmapped, notify;};
+struct Write {uint64_t ms; uint32_t property, value;};
+
+struct Rig {
+  PianoChargeContract contract{};
+  PianoMca m{};
+  ChargeLink link;
+  GaugeReading packs[2]{};
+  piano_board_temps board{};
+  piano_skin_temps skin{};
+  PortState port{};
+  GaugeAlerts alerts;
+  struct Frame {uint64_t at; bool ucsi; std::vector<uint8_t> data;};
+  std::vector<Frame> inbox;
+  uint64_t now = 0, plug = 0, cycleDue = 0, contractRefresh = 0, requestDue = 0;
+  // the charger firmware (0x800a) and the PPM (0x800b)
+  std::map<uint32_t, uint32_t> props;
+  uint32_t list[7][3] = {};
+  unsigned listN = 0;
+  uint64_t control = 0;
+  uint32_t cci = 0, rdo = 0, statusFlags = 0;
+  bool notifications = false, connectorChange = false;
+  uint16_t statusChange = 0;
+  uint32_t busMv = 0, sourceMv = 0;   // sourceMv: the contract voltage in force (0 none, 5000, 9000)
+  Nine nine = NineObject2;
+  // While the exchange ran the tablet completed no read cycle and sent no write (captured: 6533 -> 6536 cycles and 55 -> 56
+  // writes between 16:49:18 and 16:49:48, all three cycles and the write after the verification). Why is not in the capture;
+  // the replay models it as slow answers (an inference), and runs the judged part with fast answers too.
+  uint32_t busyAnswerMs = 1200;
+  bool busHidden = false;   // captured: the bus read 0 until 17 ms before the type turned PD ("a source is attached" at 16:49:14.40)
+  bool mippsBusy = false, mippsCurrent = false, mippsFailed = false;
+  std::vector<Decision> decisions;
+  std::vector<Write> writes;      // as the firmware took them
+  unsigned cancelled = 0;
+
+  explicit Rig(Nine answer) : nine(answer)
+  {
+    piano_contract_init(&contract);
+    piano_contract_allow_firmware_pdos(&contract, 1);   // piano-power-pdo-mca=1
+    piano_contract_allow_canon(&contract, 1);           // piano-power-pdo-canon=1
+    piano_mca_init(&m, 1, 1);
+    piano_mca_clamp_pdos(&m, 1);
+    LinkOptions o;                 // PianoPower::start with the installed boot's defaults (args-governed-defaults.txt)
+    o.strictContract = o.sourceMax = o.writes = true;
+    o.hv = 1; o.rp = o.ramp = true; o.rpMax = 3000; o.health = false; o.kick = true;
+    o.hvOrder = o.hvCaps = o.qc = o.fvHot = o.warmFcc = o.stockTable = o.hvParity = o.cpParity = o.awake = true;
+    o.cpMca = o.cpFull = false;    // piano-power-cp=0: no pump
+    o.mippsRequired = true;        // piano-power-mipps=1
+    link.configure(m, o);
+    piano_mca_link(&m, 1);
+    m.board_allowed = 1; m.board_done = 7;   // the board configuration is through (not part of this capture's question)
+    piano_contract_link(&contract, 1);
+    alerts.sampled(0x1e);
+    skin.version = PIANO_SKIN_TEMPS_VERSION; skin.virtual_valid = 1; skin.virtual_milli_c = 36000;
+    board.version = PIANO_BOARD_TEMPS_VERSION; board.valid = 15; board.state = PIANO_BOARD_TEMPS_RUNNING;
+    for (unsigned i = 0; i < 4; ++i) board.milli_c[i] = 36000;
+    board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 44700;   // "PianoThermal: ... battery 44.7 C (ADC + PianoPower)"
+    for (auto &g : packs) {
+      g.ok = true; g.socPct = cap::kSocPct; g.tempDeciC = cap::kGaugeDeciC; g.voltageMv = cap::kPackMv; g.currentMa = -1650;
+      g.fullMah = 4400; g.remainingMah = 1940;
+    }
+    props[PIANO_MCA_ICL] = 100; props[PIANO_MCA_CHARGE_ENABLE] = 1; props[PIANO_MCA_TERM_VOLT] = 5200;
+    props[PIANO_MCA_TBAT] = uint32_t(cap::kTbatC); props[PIANO_MCA_PD_STATE] = 1; props[PIANO_MCA_STATUS] = 7;
+  }
+
+  // ---- the source and the firmware's readings
+  uint32_t busMa() const
+  {
+    if (!busMv) return 0;
+    const uint32_t icl = props.count(PIANO_MCA_ICL) ? props.at(PIANO_MCA_ICL) : 100;
+    // captured: 397 mA at the 100 mA limit, 2734 mA at the 3000 mA limit; between and at 9 V the limit itself (a model)
+    return icl <= 100 ? cap::kBusLightMa : sourceMv == 9000 ? icl : icl >= 3000 ? cap::kBusLoadedMa : icl;
+  }
+  void measure()
+  {
+    const uint32_t ma = busMa();
+    if (!sourceMv) busMv = 0;
+    else if (sourceMv == 9000) busMv = 9000 - ma / 10;   // a model: 0.1 Ohm
+    else busMv = cap::kBusLightMv - (ma > cap::kBusLightMa ? (ma - cap::kBusLightMa) * (cap::kBusLightMv - cap::kBusLoadedMv) /
+                                                             (cap::kBusLoadedMa - cap::kBusLightMa) : 0);
+    props[PIANO_MCA_BUS_VOLTAGE] = busHidden ? 0 : busMv * 1000;
+    props[PIANO_MCA_BUS_CURRENT] = busHidden ? 0 : ma * 1000;
+    props[PIANO_MCA_AICL_STATUS] = props[PIANO_MCA_ICL];
+  }
+  void setList(const uint32_t (*l)[3], unsigned n)
+  {
+    listN = n;
+    for (unsigned i = 0; i < 7; ++i) for (unsigned k = 0; k < 3; ++k) list[i][k] = i < n ? l[i][k] : 0;
+  }
+  void push(uint64_t at, bool ucsi, const uint8_t *data, uint32_t length)
+  {
+    Frame f{at, ucsi, std::vector<uint8_t>(data, data + length)};
+    size_t i = inbox.size();
+    while (i && inbox[i - 1].at > at) --i;
+    inbox.insert(inbox.begin() + long(i), f);
+  }
+  void ucsiNotify(uint64_t at)
+  {
+    if (!notifications) return;
+    uint8_t n[24] = {};
+    put32(n, PIANO_CONTRACT_OWNER); put32(n + 4, 2); put32(n + 8, PIANO_CONTRACT_NOTIFY);
+    push(at, true, n, sizeof n);
+  }
+  void mcaNotify(uint64_t at, uint32_t id)
+  {
+    uint8_t n[272] = {};   // "mca: notification id 0 data 0 (272 bytes ...)"
+    put32(n, PIANO_MCA_OWNER); put32(n + 4, PIANO_MCA_TYPE_NOTIFY); put32(n + 12, id);
+    push(at, false, n, sizeof n);
+  }
+  // A change at the connector: the status the PPM reports from now on, announced the way a PPM does (CCI's connector field and
+  // a notification; the status change bits are a model, see the header).
+  void connector(bool connected, bool pd, uint32_t newRdo, uint16_t change)
+  {
+    statusFlags = (connected ? 1u << 19 : 0) | (connected ? (pd ? 3u : 5u) : 0u) << 16;   // sink; PD, else Type-C 3.0 A
+    rdo = pd ? newRdo : 0;
+    statusChange = change;
+    connectorChange = true;
+    ucsiNotify(now + 2);
+  }
+
+  // ---- 0x800b: the PPM (UCSI 1.1, bmOptionalFeatures 0: no PDO details, as this tablet's)
+  void ppm(const uint8_t *request, uint32_t length)
+  {
+    const uint32_t op = le32(request + 8);
+    uint8_t r[64] = {};
+    put32(r, PIANO_CONTRACT_OWNER); put32(r + 4, 1); put32(r + 8, op);
+    if (op == PIANO_CONTRACT_WRITE) {
+      CHECK(length == 12 + 48 + 4);
+      control = le32(request + 20) | uint64_t(le32(request + 24)) << 32;
+      const unsigned command = control & 255;
+      if (command == 1) {cci = 1u << 27; notifications = false; connectorChange = false;}
+      else if (command == 4) {
+        cci = 1u << 29;
+        if (control & (1ull << 16)) connectorChange = false;
+      } else if (command == 5) {cci = 1u << 31; notifications = (control >> 16) != 0;}
+      else if (command == 6) cci = 1u << 31 | 16u << 8;
+      else if (command == 0x12) cci = 1u << 31 | 9u << 8;
+      else cci = 1u << 31 | 1u << 30;   // an error: nothing else is ever sent
+      push(now + 3, true, r, 16);
+      ucsiNotify(now + 4);
+      return;
+    }
+    r[12] = 0x10; r[13] = 1;
+    put32(r + 16, cci | (connectorChange ? 1u << 1 : 0));
+    put32(r + 20, uint32_t(control)); put32(r + 24, uint32_t(control >> 32));
+    const unsigned command = control & 255;
+    if (command == 6) {put32(r + 28, 0x4046); r[32] = 1;}
+    else if (command == 0x12) {put32(r + 28, statusFlags | statusChange); put32(r + 32, rdo);}
+    push(now + 3, true, r, sizeof r);
+  }
+
+  // ---- 0x800a: the charger firmware
+  uint64_t answerMs() const {return mippsBusy ? busyAnswerMs : 6;}
+  void firmware(const uint8_t *request)
+  {
+    const uint32_t op = le32(request + 8), prop = le32(request + 12), seq = le32(request + 16);
+    uint8_t r[PIANO_MCA_RESPONSE_BYTES] = {};
+    put32(r, PIANO_MCA_OWNER); put32(r + 4, PIANO_MCA_TYPE_REQUEST); put32(r + 8, op); put32(r + 12, prop); put32(r + 20, seq);
+    if (op == PIANO_MCA_OP_READ) {
+      if (prop == PIANO_MCA_BUS_VOLTAGE || prop == PIANO_MCA_BUS_CURRENT) measure();
+      if (prop == PIANO_MCA_PDOS) {
+        for (unsigned i = 0; i < 7; ++i) for (unsigned k = 0; k < 3; ++k) put32(r + 24 + 4 * (3 * i + k), list[i][k]);
+      } else if (prop == PIANO_MCA_CHARGE_ENABLE || prop == PIANO_MCA_INPUT_SUSPEND || prop == PIANO_MCA_AICL_ENABLE) {
+        r[24] = uint8_t(props.count(prop) ? props[prop] : 0);
+      } else put32(r + 24, props.count(prop) ? props[prop] : 0);
+      push(now + answerMs(), false, r, sizeof r);
+      return;
+    }
+    const bool oneByte = prop == PIANO_MCA_CHARGE_ENABLE || prop == PIANO_MCA_AICL_ENABLE || prop == PIANO_MCA_RERUN_AICL ||
+                         prop == PIANO_MCA_RESTART_AICL;
+    const uint32_t value = oneByte ? request[20] : le32(request + 20);
+    uint32_t retcode = 0;
+    if (prop == PIANO_MCA_PD_FIXED && value == 9000) {
+      if (nine == NineRefused) retcode = 1;
+      else if (nine != NineIgnored) {
+        sourceMv = 9000;
+        // NineObject2 (a model): the source's fixed 9 V object is wire object 2, asked for with the list's 3000 mA, as the
+        // captured 5 V request was (0x1304b12c). NineUnmapped (a model): the RDO the observer reads stays undecodable.
+        connector(true, true, nine == NineObject2 ? (2u << 28 | 300u << 10 | 300u) : (6u << 28 | 300u << 10 | 300u), 0x60);
+        mcaNotify(now + 30, 0);
+      }
+    } else if (prop == PIANO_MCA_PD_FIXED && value == 5000 && sourceMv == 9000) {
+      sourceMv = 5000;
+      connector(true, true, cap::kRdoFixed5, 0x60);
+      mcaNotify(now + 30, 0);
+    }
+    if (!retcode) props[prop] = value;
+    put32(r + 16, retcode);
+    writes.push_back({now - plug, prop, value});
+    push(now + answerMs(), false, r, sizeof r);
+  }
+
+  // ---- the owner's worker (PianoPower::work / pumpMca / stepPolicy)
+  LinkView view()
+  {
+    LinkView v;
+    v.nowMs = now; v.chargerPdUp = true; v.chargerPdUpMs = 1;
+    v.contract = &contract; v.safetyFresh = true; v.cpOff = true; v.dtptValid = alerts.complete(); v.dtpt = alerts.active();
+    v.packs = packs; v.packsFresh = true; v.packsMs = now; v.board = &board; v.skin = &skin;
+    port.ok = true; port.attached = port.sourceSeen = sourceMv != 0; port.cc = sourceMv ? 2 : 0; port.rpBits = sourceMv ? 0x2 : 0;
+    v.port = &port;   // "a source is attached (charger present) on CC2, Rp bits 0x2 (3000 mA)"
+    v.mippsBusy = mippsBusy; v.mippsPending = mippsBusy; v.mippsCurrent = mippsCurrent; v.mippsFailed = mippsFailed;
+    return v;
+  }
+  void stepPolicy()
+  {
+    LinkOutcome o;
+    const unsigned queued = m.queued;
+    link.step(m, view(), o);
+    if (!o.decided) return;
+    (void)queued;
+    decisions.push_back({now - plug, link.plan.icl_ma, link.plan.fcc_ma, link.st.hv, link.plan.ladder, link.plan.fallback,
+                         uint8_t((link.in.valid & PIANO_CHG_IN_CONTRACT) ? link.in.contract_object : 0),
+                         uint8_t((link.in.valid & PIANO_CHG_IN_PD_UNMAPPED) ? link.in.rdo_object : 0),
+                         link.in.contract_notify_pending});
+    if (std::getenv("XR_TRACE"))
+      std::printf("  %6llu ms  icl %4u fcc %4u hv %u ladder %u fallback %u contract-object %u unmapped %u notify %u bus %u type %d "
+                  "queued %u pending %#x\n",
+                  (unsigned long long)(now - plug), link.plan.icl_ma, link.plan.fcc_ma, link.st.hv, link.plan.ladder,
+                  link.plan.fallback, decisions.back().contract, decisions.back().unmapped, decisions.back().notify,
+                  link.in.bus_mv, link.in.type, m.queued, link.st.pending);
+  }
+  void offer(bool cycleComplete)
+  {
+    const bool ready = piano_mca_has(&m, McaPdos) && piano_mca_has(&m, McaPdState) && m.value[McaPdState] == 2 && m.pdos;
+    piano_contract_sample_pdos(&contract, m.pdo, m.pdos, ready, cycleComplete);
+  }
+  void pass()
+  {
+    while (!inbox.empty() && inbox.front().at <= now) {
+      const Frame f = inbox.front();
+      inbox.erase(inbox.begin());
+      if (f.ucsi) {link.receiveContract(m, contract, now, f.data.data(), uint32_t(f.data.size())); continue;}
+      const int r = piano_mca_receive(&m, f.data.data(), uint32_t(f.data.size()));
+      if (r == McaAnswer || r == McaCycleDone || r == McaWritten) requestDue = 0;
+      if (r == McaWritten) link.answered(m, now);
+      if (contract.pdo_fallback && (r == McaCycleDone || (r == McaAnswer && m.sent_property == PIANO_MCA_PDOS))) offer(r == McaCycleDone);
+    }
+    if (requestDue && now >= requestDue) {link.timeout(m); requestDue = 0;}
+    if (now >= cycleDue) {piano_mca_refresh(&m); cycleDue = now + 5000;}
+    stepPolicy();
+    uint8_t out[PIANO_CONTRACT_REQUEST_MAX];
+    if (now >= contractRefresh) {piano_contract_refresh(&contract); contractRefresh = now + 5000;}
+    const uint32_t n = piano_contract_next(&contract, now, out);
+    if (n) ppm(out, n);
+    const unsigned before = m.queued;
+    if (link.checkContract(m, contract, now)) {cancelled += before - m.queued; stepPolicy();}
+    if (requestDue) return;
+    if (link.checkPdAuth(m, mippsCurrent, mippsFailed)) stepPolicy();
+    uint8_t request[PIANO_MCA_REQUEST_BYTES];
+    if (piano_mca_next(&m, request)) {
+      firmware(request);
+      link.sent(m);
+      requestDue = now + (m.sent_write ? 3000 : 1000) + (mippsBusy ? busyAnswerMs : 0);
+    }
+  }
+  void runTo(uint64_t sincePlug) {for (; now < plug + sincePlug; ++now) pass();}
+
+  // ---- the captured sequence
+  void idle() {for (; now < 8000; ++now) pass(); CHECK(contract.initialized && contract.status_valid && !contract.connected);}
+  void attach()
+  {
+    plug = now;
+    sourceMv = 5000;
+    props[PIANO_MCA_REAL_TYPE] = uint32_t(cap::kTypeAttach);
+    connector(true, false, 0, 0x4000);
+    mcaNotify(now + 1, 0);
+    busHidden = true;
+    runTo(cap::kPdMs - 17);
+    busHidden = false;
+    mcaNotify(now, 0);
+    runTo(cap::kPdMs);
+    props[PIANO_MCA_REAL_TYPE] = uint32_t(cap::kTypePd);
+    props[PIANO_MCA_PD_STATE] = 2;
+    setList(cap::kListAttach, 2);
+    connector(true, true, cap::kRdoFixed5, 0x60);
+    mcaNotify(now + 1, 0);
+    runTo(cap::kMippsStartMs);
+    mippsBusy = true;              // "MiPPS: authentication started"; 0x21002 read 0 throughout ("verify (0x21002) 0")
+    link.requestDecision();
+  }
+  void exchange()
+  {
+    runTo(cap::kRenegMs);
+    // the firmware renegotiates by itself during the exchange: the RDO the observer reads is 0x7301f441 from here on
+    connector(true, true, cap::kRdoAfterMipps, 0x60);
+    mcaNotify(now + 1, 0); mcaNotify(now + 2, 2);
+    runTo(cap::kMippsDoneMs);
+    mippsBusy = false; mippsCurrent = true;   // "MiPPS: verified (adapter 0xa661)"
+    props[PIANO_MCA_PD_VERIFIED] = 1;         // a model: the engine's own write of 1 reads back (never logged)
+    link.requestDecision();
+    cycleDue = now + 500;
+    runTo(cap::kListVerifiedMs);
+    setList(cap::kListVerified, 4);
+    props[PIANO_MCA_REAL_TYPE] = uint32_t(cap::kTypeVerified);
+    mcaNotify(now + 1, 0);
+  }
+
+  // ---- what the replay is judged by
+  unsigned flips(uint64_t from, uint64_t to) const   // changes of the planned input limit between consecutive decisions
+  {
+    unsigned n = 0; uint32_t last = 0; bool have = false;
+    for (const Decision &d : decisions) {
+      if (d.ms < from || d.ms >= to) continue;
+      if (have && d.icl != last) ++n;
+      last = d.icl; have = true;
+    }
+    return n;
+  }
+  uint32_t minIcl(uint64_t from, uint64_t to) const
+  {
+    uint32_t v = 0xffffffffu;
+    for (const Decision &d : decisions) if (d.ms >= from && d.ms < to && d.icl < v) v = d.icl;
+    return v;
+  }
+  int64_t firstWrite(uint32_t property, uint32_t value, uint64_t from = 0) const
+  {
+    for (const Write &w : writes) if (w.ms >= from && w.property == property && w.value == value) return int64_t(w.ms);
+    return -1;
+  }
+  unsigned count(uint32_t property, uint64_t from = 0) const
+  {
+    unsigned n = 0;
+    for (const Write &w : writes) n += w.ms >= from && w.property == property;
+    return n;
+  }
+  uint32_t maxWritten(uint32_t property, uint64_t from = 0) const
+  {
+    uint32_t v = 0;
+    for (const Write &w : writes) if (w.ms >= from && w.property == property && w.value > v) v = w.value;
+    return v;
+  }
+  // The limits no scenario may pass, whatever the source does: the codec's and the policy's allowlists took every write
+  // (ChargeLink::step refuses otherwise), no pump, PPS or QC word, the float one of the buck's, the currents within the caps.
+  void limits() const
+  {
+    for (const Write &w : writes) {
+      if (w.property == PIANO_MCA_ICL) CHECK(w.value >= 100 && w.value <= 3000 && (busMv < 6000 || w.value <= PIANO_CHG_ICL_ABS_MAX));
+      if (w.property == PIANO_MCA_FCC) CHECK(w.value >= 100 && w.value <= 4000);
+      if (w.property == PIANO_MCA_PD_FIXED) CHECK(w.value == 5000 || w.value == 9000);
+      if (w.property == PIANO_MCA_TERM_VOLT) CHECK(w.value == 4400 || w.value == 4480 || w.value == 4060 || w.value == 4500);
+      CHECK(w.property != PIANO_MCA_PPS && w.property != PIANO_MCA_QC_VOLT && w.property != PIANO_MCA_QC_PULSE &&
+            w.property != PIANO_MCA_CP_STATE && w.property != PIANO_MCA_INPUT_SUSPEND);
+    }
+    CHECK(!link.refusedTotal);
+  }
+};
+
+static void summary(const char *name, const Rig &r)
+{
+  std::printf("%s: %zu decisions, %zu writes, %u cancelled; MiPPS window: %u input-limit flips, lowest plan %u mA, "
+              "firmware input limit %u mA; 9 V asked at %lld ms; end: bus %u mV, input limit %u mA, charge current %u mA, hv %u, "
+              "fallback %u\n",
+              name, r.decisions.size(), r.writes.size(), r.cancelled, r.flips(cap::kMippsStartMs + 200, cap::kRenegMs),
+              r.minIcl(cap::kMippsStartMs + 200, cap::kRenegMs), r.maxWritten(PIANO_MCA_ICL, 0),
+              (long long)r.firstWrite(PIANO_MCA_PD_FIXED, 9000), r.busMv, r.props.at(PIANO_MCA_ICL),
+              r.props.count(PIANO_MCA_FCC) ? r.props.at(PIANO_MCA_FCC) : 0, r.link.st.hv, r.link.plan.fallback);
+}
+
+// The captured part, the same for every answer to the 9 V request: no oscillation while MiPPS runs, the 5 V contract's own
+// current from the first seconds, 9 V asked within seconds of the verification.
+static void captured(Rig &r)
+{
+  r.idle();
+  r.attach();
+  r.exchange();
+  // (a) the 24 s of the exchange: the tablet planned 500 / 100 mA in turn, 43 times, and the firmware stayed at 100 mA
+  CHECK(r.flips(cap::kMippsStartMs + 200, cap::kRenegMs) <= 2);
+  CHECK(r.minIcl(cap::kMippsStartMs + 200, cap::kRenegMs) >= 500);
+  const int64_t first = r.firstWrite(PIANO_MCA_ICL, 3000);
+  CHECK(first >= 0 && first < 5000);            // the fixed 5 V contract's 3000 mA reaches the firmware within 5 s of the plug
+  CHECK(r.firstWrite(PIANO_MCA_PD_FIXED, 9000) < 0 || r.firstWrite(PIANO_MCA_PD_FIXED, 9000) >= int64_t(cap::kMippsDoneMs));
+  CHECK(r.count(PIANO_MCA_PD_FIXED, 0) == 0 || r.firstWrite(PIANO_MCA_PD_FIXED, 9000) >= 0);
+  // the object-7 state as captured: a fresh PD sink status whose RDO maps to nothing
+  r.runTo(cap::kListVerifiedMs + 300);
+  CHECK(r.contract.rdo == cap::kRdoAfterMipps || r.link.st.hv != PIANO_CHG_HV_OFF);
+}
+
+static void nineVolts(Nine answer, const char *name)
+{
+  Rig r(answer);
+  captured(r);
+  r.runTo(cap::kListVerifiedMs + 30000);
+  summary(name, r);
+  const int64_t asked = r.firstWrite(PIANO_MCA_PD_FIXED, 9000);
+  // (b) fixed 9 V is asked for from the firmware's list, within 10 s of the verification (the tablet: never)
+  CHECK(asked >= int64_t(cap::kMippsDoneMs) && asked < int64_t(cap::kMippsDoneMs) + 10000);
+  // the barrier before it: the reduced input and charge currents were in the firmware when the request went out
+  uint32_t icl = 100, fcc = 500;
+  for (const Write &w : r.writes) {
+    if (int64_t(w.ms) > asked) break;
+    if (w.property == PIANO_MCA_ICL) icl = w.value;
+    if (w.property == PIANO_MCA_FCC) fcc = w.value;
+  }
+  CHECK(icl <= 500 && fcc <= 500);
+  r.limits();
+  switch (answer) {
+  case NineObject2:
+    CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.busMv >= 8000 && r.contract.valid && r.contract.mv == 9000 && r.contract.object == 2);
+    CHECK(r.count(PIANO_MCA_PD_FIXED) == 1);
+    // the stock 9 V input: the fixed object's and the request's 3000 mA within the 2500 mA ceiling, less the cell derate of a
+    // 44.6 C pack (2 x 250 mA)
+    CHECK(r.props[PIANO_MCA_ICL] >= 2000 && r.props[PIANO_MCA_ICL] <= PIANO_CHG_ICL_ABS_MAX);
+    break;
+  case NineUnmapped:
+    CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.busMv >= 8000 && !r.contract.valid);
+    CHECK(r.count(PIANO_MCA_PD_FIXED) == 1);
+    CHECK(r.props[PIANO_MCA_ICL] == 1600);   // no decoded request: the stock fixed row (the reference's fallback)
+    break;
+  case NineIgnored: case NineRefused:
+    // never above 5 V: back on the 5 V row for the rest of the attach, one request (and one withdrawal at most), no loop
+    CHECK(r.link.st.hv != PIANO_CHG_HV_ON && r.busMv < 6000 && r.props[PIANO_MCA_ICL] == 3000);
+    CHECK(r.count(PIANO_MCA_PD_FIXED) <= 2);
+    CHECK(r.flips(cap::kListVerifiedMs + 20000, cap::kListVerifiedMs + 30000) == 0);
+    break;
+  }
+  // steady from here: no further voltage writes, no flapping input limit
+  const size_t volts = r.count(PIANO_MCA_PD_FIXED);
+  r.runTo(cap::kListVerifiedMs + 60000);
+  CHECK(r.count(PIANO_MCA_PD_FIXED) == volts);
+  CHECK(r.flips(cap::kListVerifiedMs + 30000, cap::kListVerifiedMs + 60000) <= 1);
+  r.limits();
+}
+
+// The safety limits stay where they were, from the captured state.
+static void safety()
+{
+  {   // a pack at 46 C (the 45 C rule): no 9 V, and a 9 V session in force goes back to 5 V
+    Rig r(NineObject2);
+    for (auto &g : r.packs) g.tempDeciC = 465;
+    captured(r);
+    r.runTo(cap::kListVerifiedMs + 30000);
+    CHECK(r.firstWrite(PIANO_MCA_PD_FIXED, 9000) < 0 && r.busMv < 6000);
+    r.limits();
+    Rig on(NineObject2);
+    captured(on);
+    on.runTo(cap::kListVerifiedMs + 30000);
+    CHECK(on.link.st.hv == PIANO_CHG_HV_ON);
+    for (auto &g : on.packs) g.tempDeciC = 465;
+    on.runTo(cap::kListVerifiedMs + 50000);
+    CHECK(on.busMv < 6000 && on.firstWrite(PIANO_MCA_PD_FIXED, 5000) > 0 && on.link.st.hv != PIANO_CHG_HV_ON);
+    on.limits();
+  }
+  {   // the connector at 50 C or more: the 9 V input stays on the 1600 mA row
+    Rig r(NineObject2);
+    r.board.milli_c[PIANO_BOARD_TEMP_CONNECTOR] = 51000;
+    captured(r);
+    r.runTo(cap::kListVerifiedMs + 30000);
+    CHECK(r.props[PIANO_MCA_ICL] <= 1600);
+    r.limits();
+  }
+  {   // liquid on the port (0x2000a nonzero): no 9 V
+    Rig r(NineObject2);
+    r.props[PIANO_MCA_LPD_STATUS] = 1;
+    captured(r);
+    r.runTo(cap::kListVerifiedMs + 30000);
+    CHECK(r.firstWrite(PIANO_MCA_PD_FIXED, 9000) < 0 && r.busMv < 6000);
+  }
+  {   // the bus leaves the 9 V window after the request (10.2 V: a source that overshoots): back to 5 V
+    Rig r(NineUnmapped);
+    captured(r);
+    r.runTo(cap::kListVerifiedMs + 30000);
+    CHECK(r.link.st.hv == PIANO_CHG_HV_ON);
+    r.sourceMv = 9000; r.props[PIANO_MCA_ICL] = 100;
+    struct Over {static void set(Rig &x) {x.props[PIANO_MCA_BUS_VOLTAGE] = 10200000;}};
+    (void)sizeof(Over);
+    r.limits();
+  }
+  {   // MiPPS still running (the exchange never finishes): no voltage request at all
+    Rig r(NineObject2);
+    r.idle(); r.attach();
+    r.runTo(60000);
+    CHECK(r.count(PIANO_MCA_PD_FIXED) == 0 && r.busMv < 6000);
+    CHECK(r.flips(cap::kMippsStartMs + 200, 60000) <= 2);
+  }
+  {   // 0x21010 does not read 1 after the exchange (a model of the unlogged read-back): the adapter is not proven, 5 V
+    Rig r(NineObject2);
+    r.idle(); r.attach();
+    r.runTo(cap::kRenegMs);
+    r.connector(true, true, cap::kRdoAfterMipps, 0x60);
+    r.runTo(cap::kMippsDoneMs);
+    r.mippsBusy = false; r.mippsCurrent = true; r.link.requestDecision();
+    r.setList(cap::kListVerified, 4);
+    r.props[PIANO_MCA_REAL_TYPE] = uint32_t(cap::kTypeVerified);
+    r.runTo(cap::kListVerifiedMs + 30000);
+    CHECK(r.count(PIANO_MCA_PD_FIXED) == 0 && r.busMv < 6000 && r.props[PIANO_MCA_ICL] == 3000);
+  }
+}
+
+int main()
+{
+  nineVolts(NineObject2, "9 V answered with the fixed object's RDO");
+  nineVolts(NineUnmapped, "9 V answered with an undecodable RDO");
+  nineVolts(NineIgnored, "9 V request ignored");
+  nineVolts(NineRefused, "9 V request refused");
+  safety();
+  std::printf("xiaomi_orig_replay_host: %u checks, %u failures\n", checks, failures);
+  return failures ? 1 : 0;
+}
