@@ -336,7 +336,7 @@ writes it once from the system's random source and prints only `wrote OUT`:
 | `serial-number` | 10 characters: digits and uppercase consonants, Apple's randomized-serial alphabet | root string `serial-number` |
 | `mlb-serial-number` | 17 uppercase letters and digits | root string `mlb-serial-number`: the device-tree root property a static read of 27.3's libMobileGestalt names for `MLBSerialNumber` (inferred: not yet seen on a boot) |
 | `platform-uuid` | a version 4 UUID | not placed (below) |
-| `rom` | 6 bytes as 12 hex digits, unicast and not locally administered | `/chosen` string `piano-unit-rom`; a later userland step writes the NVRAM ROM (`4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:ROM`) from it |
+| `rom` | 6 bytes as 12 hex digits, unicast and not locally administered | `/chosen` string `piano-unit-rom`; ARMPlatformStandIn copies it into NVRAM as `4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:ROM` at every boot (section 11) |
 
 The formats are in `tooling/identity/unit_identity.py`, shared by the generator, the ADT tool and the host test
 `tooling/adt/test-adt-unit-identity.py`. A malformed value is refused without being echoed.
@@ -359,4 +359,82 @@ before its store has keychain items, not part of the identity file.
 
 **Check on a unit built with the file** (the values stay unprinted): `ioreg -p IODeviceTree -r -d 1 | grep -c mlb-serial-number`
 and `ioreg -p IODeviceTree -n chosen -r -d 1 | grep -c piano-unit-rom` (expect 1 each; 0 today). Whether MobileGestalt and AuthKit
-then answer `MLBSerialNumber`, and whether Apple ID's SRP init returns a protocol, are the live checks that follow.
+then answer `MLBSerialNumber`, and whether Apple ID's SRP init returns a protocol, are the live checks that follow. The NVRAM side
+of the pair has its own checks (section 11).
+
+## 11. MLB and ROM in NVRAM (2026-12-13)
+
+Section 10 put the pair in the device tree. Apple's identity services read the board serial and the ROM from two NVRAM variables as
+well, `4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:MLB` and `:ROM`, which a Mac's boot firmware fills; the upstream review of 2026-12-13
+lists them first among the pieces of its Apple ID fix. Until today nothing consumed `/chosen piano-unit-rom`.
+
+**Where NVRAM is on this platform** (read in the k27 XNU source, xnu-12377, `iokit/Kernel`; the line numbers are that source's):
+
+- One object owns it. `IOPlatformExpertDevice::createNVRAM()` (`IOPlatformExpert.cpp:2247-2269`) makes the only `IODTNVRAM`, on the
+  device tree's `/options`, before any matching starts; XNU's own kernel-side writers reach it by that path (`IOHibernateIO.cpp:945-954`).
+  With ArmDTPlatform's `excludeList` fix (`patches/armdtplatform`, `PIANO_K27_ARMDT_OPTIONS=1`: the daily kernels and the Step
+  3.6.25 ones) `IODeviceTree:/options` is that object; without it a plain nub shadows it
+  ([the receiver](drivers/power-bh2-powerd-analysis.md#verified-platform-publication-site-armdtplatformexcludelist)).
+- **RAM, unless Path B is provisioned.** `IODTNVRAM::initImageFormat()` (`IONVRAM.cpp:1562-1621`) imports
+  `/chosen nvram-proxy-data` once: ours is one 8 KiB CHRP bank with a 2 KiB common partition and no system partition
+  (`logs/adt/piano-k27-adt.txt`), and a release kernel drops the property afterwards (`:1613-1617`). Every variable of the boot then
+  lives in the CHRP handler's dictionary. Only an `IONVRAMController` makes a write durable, and piano has one only on a Path B unit
+  (`package/NativeUfs/NvramController.h:318-372`, [Path B](nvram-path-b.md)); every other boot is volatile: a restart loses every
+  NVRAM change.
+- **A record has no GUID.** CHRP stores `name=value`. The import keys each common record with Apple's own GUID
+  (`IONVRAMCHRPHandler.cpp:560-564`) and the write-back emits the bare name (`:699`), so a variable under another GUID exists only
+  after a run-time set (`IONVRAM.cpp:1949-2119`), in that dictionary, for that boot. Neither can the proxy carry these two in, nor can
+  Path B keep them: its disk projection keeps reviewed names only (`package/include/PianoNvram.h:177-183`).
+- **Who may set one.** The kernel and root (`IONVRAM.cpp:645`, `:684`): a kext through `IODTNVRAM::setProperty`, root userland
+  through `IORegistryEntrySetCFProperty` on `IODeviceTree:/options` or `nvram(8)`. Both names are at XNU's default permission, full
+  access (`:354`): any process may read them and root may replace or delete them, as on a Mac. The kernel records a data write's name
+  and size in the system event log, never its bytes (`:2069`; a string's value would be recorded, `:2044`, and these two are data,
+  `:282`).
+
+So NVRAM can hold these two for a boot and cannot keep them. That is nothing to work around: the identity lives in the device tree
+(section 10) and NVRAM follows it at every boot.
+
+**The change.** `package/include/PianoUnitIdentity.h` holds the decision and `package/ARMPlatformStandIn/NvramIdentityStandIn.cpp`
+one more stand-in of the platform kext: `PianoNvramIdentityStandIn`, matched on `IOResources`/`IOKit`, no hardware. At its start it
+reads the root's `mlb-serial-number` and `/chosen piano-unit-rom` and, finding `IODTNVRAM`, sets the two variables as data (17 and 6
+bytes) through `IODTNVRAM::setProperty`, before any daemon asks. The rules are `tooling/identity/unit_identity.py`'s, repeated
+because the kernel cannot load it: 17 letters and digits; 12 hex digits, unicast and not locally administered.
+
+- The identity is the pair. A missing or malformed value sets nothing: the other one is held back, and a malformed one is refused
+  without being echoed.
+- A value NVRAM already holds byte for byte is not written again; another value is replaced. Every write is read back; one that was
+  not taken, or does not read back equal, is `refused`.
+- Nothing but verdicts leaves the component. One console line: `ARMPlatformStandIn: PianoNvramIdentityV1 MLB set (17 bytes), ROM set
+  (6 bytes)` on a boot that set them, `MLB already present (17 bytes), ROM already present (6 bytes)` for a second call in the same
+  boot, and on every image built without the identity file `nothing set: the device tree carries neither mlb-serial-number nor
+  piano-unit-rom`. The same words are on the service as `PianoNvramIdentityMLB` and `PianoNvramIdentityROM`, one of `set`, `present`,
+  `absent`, `malformed`, `held-back`, `no-nvram`, `refused`.
+- The host test is `package/include/tests/unit_identity_host.cpp` (in `package/include/tests/run.sh`; the stand-in's build wrapper
+  runs it before it compiles the kext): absent, present, already present, replaced, malformed, half a pair, no NVRAM, refused, and
+  that no line carries a value. 26 mutants of the header are killed, plain and under ASan/UBSan.
+
+**Path B.** On a provisioned unit the controller answers every sync of a boot with `kIOReturnUnsupported` once the pair is in the
+dictionary: a record outside the reviewed set that has a value makes the bank's fingerprint differ from the boot bank's
+(`PianoNvram.h:241-265`, `NvramController.h:203`). The reviewed values in the same snapshot are still queued and committed
+(`NvramController.h:200-202`, `:211-292`; [Path B](nvram-path-b.md): "Changes outside the reviewed set get Unsupported even when the
+same call also queues reviewed values"), and the two identity values never reach the disk: checked on the host with the codec itself,
+a bank that adds `MLB` and `ROM` to a reviewed `SystemAudioVolume` projects to one with the volume and neither of them. XNU takes the
+image as current whatever the write answered (`IONVRAMCHRPHandler.cpp:733-744`), so the battery history, the volume and the brightness
+keep persisting as before. Making that answer `Success` would mean putting the two names on the reviewed set: a Path B policy decision,
+not taken here.
+
+**What it does not do.** `nvram -c` by root removes both until the next boot: XNU's reset flushes the common partition
+(`IONVRAM.cpp:1814-1826`) and the stand-in runs once. On a kernel without the options routing it sets nothing, because
+`IODeviceTree:/options` is not `IODTNVRAM` there (both words `no-nvram`). Never boot a unit with its identity with `nvram-log=4`: XNU
+then prints every data write (`IONVRAM.cpp:202`, `:816-839`, `:2070`).
+
+**Check on a unit built with the file** (the values stay unprinted):
+
+| Check | Command | Pass |
+|---|---|---|
+| the console | the `PianoNvramIdentityV1` line | `MLB set (17 bytes), ROM set (6 bytes)`; never `malformed`, `held back`, `refused` or `no NVRAM` |
+| the verdicts | `ioreg -r -c PianoNvramIdentityStandIn -d 1 \| grep -E 'PianoNvramIdentity(MLB\|ROM)'` | both `set` on the first publish of the boot |
+| the variables are there | `nvram -p \| grep -c -E '^4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:(MLB\|ROM)'` | 2 (0 on an image built without the file); the count only, since `nvram -p` prints values |
+
+Whether akd and AuthKit read the two from there, and whether Apple ID's SRP init then returns a protocol, are the live checks that
+follow.
