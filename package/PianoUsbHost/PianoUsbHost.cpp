@@ -2296,11 +2296,29 @@ struct LiveHost {
 };
 LiveHost gLive;
 
+// What the loan's repeater pass left behind (the clock force, the board's tuning): what restore must undo.
+void noteRepeaterState(const Eusb2Repeater &rep)
+{
+  if (!rep.pending()) {
+    note("eUSB2 repeater: nothing owed");
+    return;
+  }
+  char line[128];
+  size_t n = size_t(snprintf(line, sizeof line, "eUSB2 repeater: as found %u register(s) owed:", unsigned(rep.readCount())));
+  for (unsigned i = 0; i < kRepHostTuneCount && n < sizeof line; ++i) {
+    const auto t = rep.tuned(i);
+    if (!t.stored) continue;
+    const size_t left = sizeof line - n;
+    if (left > 1 + 11) n += size_t(snprintf(line + n, left, " [%02x] %02x>%02x", t.reg, t.found, t.value));
+  }
+  note("%s", line);
+}
+
 bool liveRestoreRepeater(LiveHost &h)
 {
   if (!h.repeaterArmed) return true;
   if (!h.repeater.restore(h.repeaterBus)) {
-    note("eUSB2 repeater: pre-loan clock force unconfirmed; device reclaim forbidden");
+    note("eUSB2 repeater: pre-loan clock force or tuning unconfirmed; device reclaim forbidden");
     return false;
   }
   h.repeaterBus.close();
@@ -2335,6 +2353,15 @@ bool liveUp(LiveHost &h, HostStartWitness &witness)
     gReturnSafe = liveRestoreRepeater(h);
     return false;
   }
+  if (h.repeaterArmed && !h.repeater.tune(h.repeaterBus)) {
+    // The board's host tuning is a setting of the loan, not a gate: what was stored is owed its as-found value, and an
+    // unconfirmed restore (not this) is what holds the loan.
+    loanFailure("repeater-host-tune");
+    noteRepeaterState(h.repeater);
+    gReturnSafe = liveRestoreRepeater(h);
+    return false;
+  }
+  if (h.repeaterArmed) noteRepeaterState(h.repeater);
   if (!hostSwitchLogged(h.sw)) {
     loanFailure("dwc3-role-switch");
     gReturnSafe = h.sw.stores ? liveHostEnd(h) : liveRestoreRepeater(h);

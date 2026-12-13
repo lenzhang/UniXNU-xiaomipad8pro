@@ -268,5 +268,18 @@ constexpr uint8_t kModeDisabled = 1u << 0, kModeSinkOnly = 1u << 1, kModeSourceO
 // stock host overrides 0f/01/03/05 vs the device values 0a/03/03 seen after the firmware).
 constexpr uint8_t kRepStatus = 0x08, kRepEnable = 0x46, kRepForceEn5 = 0xe8, kRepForceVal5 = 0xed, kRepForce19p2 = 1u << 6;
 constexpr uint8_t kRepTune[] = {0x51, 0x54, 0x56, 0x57};
+// The tuning registers as LNX phy-qcom-eusb2-repeater.c names them: 0x50 crossover, 0x51 IUSB2 (the high-speed transmit
+// amplitude), 0x52 RES_FSDIF, 0x53 HSDISC (the disconnect threshold), 0x54 SQUELCH_U, 0x55/0x56 USB 2 slew/equaliser, 0x57 USB 2
+// pre-emphasis. The board's host tuning is what Linux writes for piano: its pm8550b table (0x51 08, 0x54 03, 0x57 05) overridden by
+// the DT node phy@fd00 (qcom,tune-usb2-preem 06, disc-thres 07, amplitude 0e, res-fsdif 01; squelch-detector-bp -3000 mV is
+// index 3, the table's value), in its store order. 0x56: nothing on this board.
+constexpr uint8_t kRepTuneAmplitude = 0x51, kRepTuneResFsdif = 0x52, kRepTuneHsDisc = 0x53, kRepTuneSquelch = 0x54,
+                  kRepTunePreem = 0x57;
+struct RepTune {
+  uint8_t reg, value;
+};
+constexpr RepTune kRepHostTune[] = {{kRepTunePreem, 0x06}, {kRepTuneHsDisc, 0x07}, {kRepTuneAmplitude, 0x0e},
+                                    {kRepTuneResFsdif, 0x01}, {kRepTuneSquelch, 0x03}};
+constexpr unsigned kRepHostTuneCount = sizeof kRepHostTune / sizeof kRepHostTune[0];
 
 }  // namespace pianousbhost
