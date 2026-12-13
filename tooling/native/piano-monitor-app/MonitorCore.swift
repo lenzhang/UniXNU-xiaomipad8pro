@@ -300,30 +300,56 @@ enum MonitorRead {
 
 /* ---- the menu-bar label ----------------------------------------------------------------------- */
 
-enum MenuLabel {
-  static let fallback = "Piano"
+struct MenuLabel: Equatable {
+  let text: String
+  private let widthSample: String
+  static let fallback = MenuLabel(text: "Piano", widthSample: "Piano")
 
   static func ghz(_ mhz: Double) -> String {
     mhz >= 1000 ? String(format: "%.1f GHz", mhz / 1000.0) : String(format: "%.0f MHz", mhz)
   }
 
-  static func text(sample: Sample, cpuMhz: Double?, defaults: UserDefaults) -> String {
+  static func reading(sample: Sample, cpuMhz: Double?, defaults: UserDefaults) -> MenuLabel {
     func show(_ key: String) -> Bool {
       defaults.object(forKey: key) == nil || defaults.bool(forKey: key)
     }
-    var parts: [String] = []
-    if sample.keyboardLinkFailed { parts.append("⌨⚠") }
+    var parts: [String] = [], widths: [String] = []
+    func append(_ part: String, reserving width: String) {
+      parts.append(part)
+      widths.append(width)
+    }
+    if sample.keyboardLinkFailed { append("⌨⚠", reserving: "⌨⚠") }
     if show("showCPU"), let cpuMhz {
-      parts.append("CPU \(ghz(cpuMhz))")
+      append("CPU \(ghz(cpuMhz))", reserving: "CPU 888 MHz")
     }
     if show("showGPU"), sample.gpu.have {
-      parts.append("GPU \(ghz(sample.gpu.mhz))")
+      append("GPU \(ghz(sample.gpu.mhz))", reserving: "GPU 888 MHz")
     }
     if show("showTemp"), let skin = sample.skinMC {
-      parts.append(String(format: "%.0f°C", skin / 1000.0))
+      append(String(format: "%.0f°C", skin / 1000.0), reserving: "88°C")
     }
-    if show("showPower") { parts.append(sample.battery.menuPower) }
-    return parts.isEmpty ? fallback : parts.joined(separator: " · ")
+    if show("showPower") { append(sample.battery.menuPower, reserving: "⚡−88.8 W") }
+    if parts.isEmpty { return fallback }
+    return MenuLabel(text: parts.joined(separator: " · "), widthSample: widths.joined(separator: " · "))
+  }
+
+  // MenuBarExtra sizes a text status item to its title even inside a fixed SwiftUI frame.
+  // Changing its intrinsic width animates the entire menu bar for ~400 ms. A template
+  // keeps the selected fields stable and lets AppKit draw at the display's scale and tint.
+  @MainActor func image() -> NSImage {
+    let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .regular)
+    let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
+    let title = NSAttributedString(string: text, attributes: attributes)
+    let natural = title.size()
+    let reserved = (widthSample as NSString).size(withAttributes: attributes)
+    let size = NSSize(width: ceil(max(natural.width, reserved.width)), height: ceil(max(natural.height, reserved.height)))
+    let icon = NSImage(size: size, flipped: false) { rect in
+      title.draw(at: NSPoint(x: floor(rect.midX - natural.width / 2), y: floor(rect.midY - natural.height / 2)))
+      return true
+    }
+    icon.isTemplate = true
+    icon.accessibilityDescription = text
+    return icon
   }
 }
 
@@ -357,7 +383,8 @@ final class MonitorModel {
   static let screenLocked = Notification.Name("com.apple.screenIsLocked")
   static let screenUnlocked = Notification.Name("com.apple.screenIsUnlocked")
 
-  private(set) var labelText = MenuLabel.fallback
+  private(set) var label = MenuLabel.fallback
+  var labelText: String { label.text }
   private(set) var sample = Sample()
   private(set) var history: [HistoryPoint] = []
   // the OS switch's boot flag (read through the piano-power-settings daemon; machdep.piano_bootflag is root-only both ways)
@@ -459,8 +486,8 @@ final class MonitorModel {
   private func tick() {
     let s = readSample()
     let cpuMhz = s.clusters.compactMap(\.nowMhz).max()
-    let text = MenuLabel.text(sample: s, cpuMhz: cpuMhz, defaults: defaults)
-    if labelText != text { labelText = text }
+    let next = MenuLabel.reading(sample: s, cpuMhz: cpuMhz, defaults: defaults)
+    if next != label { label = next }
     sample = s
     let now = ContinuousClock.now
     let cutoff = now - Self.historyDuration
@@ -676,7 +703,7 @@ enum MonitorSelfTest {
     for (file, menu, input, battery, system) in powerCases {
       guard let txt = read(file) else { expect(false, "\(file) missing"); continue }
       let b = MonitorParse.ioregBattery(txt)
-      expect(MenuLabel.text(sample: Sample(battery: b), cpuMhz: nil, defaults: labelDefaults) == menu, "\(file) menu \(menu)")
+      expect(MenuLabel.reading(sample: Sample(battery: b), cpuMhz: nil, defaults: labelDefaults).text == menu, "\(file) menu \(menu)")
       expect(b.inputDetail == input, "\(file) input \(input)")
       expect(b.batteryDetail == battery, "\(file) battery \(battery)")
       expect(b.systemDetail == system, "\(file) system \(system)")
@@ -734,6 +761,36 @@ enum MonitorSelfTest {
     return fail
   }
 
+  @MainActor private static func testMenuWidth(_ initial: Sample, defaults: UserDefaults,
+                                               expect: (Bool, String) -> Void) {
+    let low = MenuLabel.reading(sample: initial, cpuMhz: 384, defaults: defaults)
+    var changed = initial
+    changed.gpu.mhz = 1100
+    changed.skinMC = 51000
+    changed.battery.external = true
+    changed.battery.netMw = 21400
+    let high = MenuLabel.reading(sample: changed, cpuMhz: 3532, defaults: defaults)
+    let a = low.image(), b = high.image()
+    expect(low.text != high.text && high.text == "CPU 3.5 GHz · GPU 1.1 GHz · 51°C · ⚡+21.4 W",
+           "status: new frequencies, temperature and signed power reach the label")
+    expect(a.size == b.size && a.size.width > 0 && a.size.height > 0,
+           "status: changing digits, units and sign preserves the menu item extent")
+    expect(b.isTemplate && b.accessibilityDescription == high.text && a.accessibilityDescription == low.text,
+           "status: adaptive tint and current accessible text")
+    let pixels = a.tiffRepresentation
+    expect(pixels != nil && b.tiffRepresentation != nil && b.tiffRepresentation != pixels,
+           "status: equal-sized labels render different pixels")
+    changed.keyboardLinkFailed = true
+    let warning = MenuLabel.reading(sample: changed, cpuMhz: 3532, defaults: defaults)
+    expect(warning.image().size.width > b.size.width && warning.text.hasPrefix("⌨⚠ · "),
+           "status: reserve the cover warning when present")
+    defaults.set(false, forKey: "showGPU")
+    defer { defaults.removeObject(forKey: "showGPU") }
+    let cpu = MenuLabel.reading(sample: initial, cpuMhz: 384, defaults: defaults)
+    expect(!cpu.text.contains("GPU") && cpu.image().size.width < a.size.width,
+           "status: hiding a field releases its space")
+  }
+
   @MainActor private static func testSampling(_ initialSample: Sample, expect: (Bool, String) -> Void) {
     let suite = "com.unixnu.piano-monitor.selftest.\(UUID())"
     guard let defaults = UserDefaults(suiteName: suite) else {
@@ -743,6 +800,7 @@ enum MonitorSelfTest {
     defer { defaults.removePersistentDomain(forName: suite) }
     let workspace = NotificationCenter()
     let lock = NotificationCenter()
+    testMenuWidth(initialSample, defaults: defaults, expect: expect)
     var reading = initialSample
     var reads = 0
     let model = MonitorModel(defaults: defaults, readSample: {
@@ -755,7 +813,7 @@ enum MonitorSelfTest {
 
     var failedLink = initialSample
     failedLink.keyboardLinkFailed = true
-    expect(MenuLabel.text(sample: failedLink, cpuMhz: 3100, defaults: defaults) == "⌨⚠ · " + fullLabel,
+    expect(MenuLabel.reading(sample: failedLink, cpuMhz: 3100, defaults: defaults).text == "⌨⚠ · " + fullLabel,
            "failed pogo link is visible with the popover closed")
     let labelChanged = OSAllocatedUnfairLock(initialState: false)
     withObservationTracking {

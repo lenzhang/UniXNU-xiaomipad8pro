@@ -39,7 +39,7 @@ struct PianoMonitorApp: App {
         .background(PopoverVisibility(model: model))
         .onAppear { model.refreshBootFlag() }
     } label: {
-      Text(model.labelText)
+      Image(nsImage: model.label.image()).accessibilityLabel(Text(model.labelText))
     }
     .menuBarExtraStyle(.window)
   }
