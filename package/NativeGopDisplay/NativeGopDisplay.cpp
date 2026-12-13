@@ -55,6 +55,7 @@
 #include <PianoRam.h>
 #include "../PianoDp/DpFake.h"                 // D6: the second, RAM-backed test display (piano-dp-fake)
 #include "GopCompose.h"                        // the composition and the swap pipeline (portable, tests/gop_host.cpp)
+#include "GopFlipTrace.h"                      // the flip trace: the last presents (portable, tests/gop_flip_trace_host.cpp)
 #include "GopDirectScanout.h"
 #include "SwapChainTimeline.h"
 #include "../include/PianoTemporary.h"
@@ -290,6 +291,12 @@ IOMemoryDescriptor *ioSurfaceMemory(const IOSurface *) __asm("__ZNK9IOSurface19g
 uint32_t ioSurfacePlaneCount(const IOSurface *) __asm("__ZNK9IOSurface13getPlaneCountEv");
 uint64_t ioSurfaceBytesPerElement(const IOSurface *) __asm("__ZNK9IOSurface18getBytesPerElementEv");
 uint32_t ioSurfaceUnlockSeed(const IOSurface *) __asm("__ZNK9IOSurface13getUnlockSeedEv");
+#if PIANO_GOP_IOSURFACE_ID
+uint32_t ioSurfaceID(const IOSurface *) __asm("__ZNK9IOSurface12getSurfaceIDEv");   // the flip trace names a surface by its id
+#else
+// The target's IOSurface does not export getSurfaceID (build-native-gop-display.sh): a surface is named by its address' low word.
+static inline uint32_t ioSurfaceID(const IOSurface *surface) { return uint32_t(reinterpret_cast<uintptr_t>(surface)); }
+#endif
 #if PIANO_GOP_IOSURFACE_LAYOUT
 bool ioSurfaceIsTiled(IOSurface *) __asm("__ZN9IOSurface7isTiledEv");
 uint32_t ioSurfaceCompressionType(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface25getCompressionTypeOfPlaneEj");
@@ -499,7 +506,7 @@ private:
     enum class ScaledResult { fallback, shown, retry };
     ScaledResult runScaledJob(const Job &);
     uint32_t callScaler(pianodpu::overlay::BaseSize, uint32_t stride, uintptr_t kind);
-    bool restoreScaled();
+    bool __attribute__((noinline)) restoreScaled();
     bool watchPresentation();
     static void scalerEvent(OSObject *, IOInterruptEventSource *, int);
     IOReturn scaleRecovery(PianoDpuScaleRecovery);
@@ -820,15 +827,29 @@ private:
     // The switch is also machdep.native_gop_flip_lossless (root writes 0/1, flip mode only): one boot compares copied and flipped frames.
     bool fLosslessLayoutLogged;
     uint64_t fLosslessFlips;
-    bool dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request, bool producerComplete = false);
+    // The PianoDpu presents, the cursor plane's removal and the two restores are never inlined: each keeps a request by value, and
+    // since the flip trace grew the requests (two words) an inlined one pushes its caller's frame past the kext's 384-byte limit.
+    bool __attribute__((noinline)) dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request, bool producerComplete = false);
     IOMemoryDescriptor *fillFlip(IOSurface *, PianoDpuFlipRequest &, bool &normalized);
-    bool callCursor(PianoDpuCursorRequest &);
-    bool clearCursorPlane();
+    bool __attribute__((noinline)) callCursor(PianoDpuCursorRequest &);
+    bool __attribute__((noinline)) clearCursorPlane();
     void cursorRefusal(PianoDpuCursorResult, uint32_t routeReason = 0);
     static IOMemoryDescriptor *fillCursorGlyph(PianoDpuCursorRequest &, IOSurface *, const gopcompose::Overlay &);
     void recordCursor(const PianoDpuCursorRequest &, bool visible);
     bool runCursorJob(const Job &, IOSurface *, IOSurface *, const gopcompose::Overlay &, const Rect &, bool, bool &, bool leasedBase = false);
     bool findFlipService();
+    // The flip trace (GopFlipTrace.h): every PianoDpu present of the built-in display, and the swap's completion judged. The state is
+    // at file scope (gFlipTrace: the class is at its allocation bound); these only build the records, never inlined (frame limits).
+    void __attribute__((noinline)) traceRecord(gopcompose::fliptrace::Present &present) const;
+    void __attribute__((noinline)) traceFlip(const IOSurface *surface, const PianoDpuFlipRequest &request, bool answered) const;
+    void __attribute__((noinline)) traceCursor(const PianoDpuCursorRequest &cursor, bool shown) const;
+    void __attribute__((noinline)) traceDirect(const PianoDpuDirectRequest &request, const PianoDpuCursorRequest *cursor, bool latched) const;
+    void __attribute__((noinline)) traceSwap(uint32_t swapID, const gopcompose::SwapLayers &layers, const gopcompose::SlotKind *kinds);
+    void __attribute__((noinline)) traceJob(const Job &job, const gopcompose::LayerChange &change);
+    void __attribute__((noinline)) traceBegin(uint64_t serial);
+    void __attribute__((noinline)) traceComplete(const gopcompose::fliptrace::JobInfo &info, uint64_t entry) const;
+    static int flipTraceSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
+    void registerFlipTrace();
     bool fDirectEnabled = false;
     bool fScalerEnabled = false, fScalerGeometryLogged = false; // work loop
     bool fScalerRefusalLogged = false, fScaledPixels = false;  // worker, capture reads pixels flag atomically
@@ -863,7 +884,7 @@ private:
     struct sysctl_oid fDirectOid = {};
     void registerDirectStats();
     static int directStats(struct sysctl_oid *, void *, int, struct sysctl_req *);
-    uint32_t callDirect(PianoDpuDirectRequest &, PianoDpuCursorRequest * = nullptr);
+    uint32_t __attribute__((noinline)) callDirect(PianoDpuDirectRequest &, PianoDpuCursorRequest * = nullptr);
     uint32_t callDirectFrame(PianoDpuDirectRequest &, const Job &, IOSurface *);
     bool runDirectJob(const Job &, bool retired, bool covered, bool &flipped, bool *shown);
     bool runVideoJob(const Job &, bool &flipped, bool &settled);   // piano-dpu-yuv: the fullscreen 420v on the base VIG pair
@@ -873,7 +894,7 @@ private:
     bool directSourcesCurrent(const Job &);
     bool directLeaseCurrent();
     bool yieldDirectToDp();
-    bool restoreDirect();
+    bool __attribute__((noinline)) restoreDirect();
     bool pausePresentation(bool keepParkedOnFailure = false);
     void resumePresentation();
     // The PianoDpu callouts (docs/drivers/dpu.md §4.3-4.5), each off without its boot argument (and then nothing of this runs):
@@ -1006,6 +1027,10 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
 
     // Serialized by the family work loop.
     Job refresh, programmed, queued;
+    // The flip trace: what each job's swap handed over, by the job's serial (GopFlipTrace.h JobTable). Written under the gate when
+    // the job is programmed, read by the copy thread once it took the job; traceInfo is the swap being programmed.
+    gopcompose::fliptrace::JobTable trace;
+    gopcompose::fliptrace::JobInfo traceInfo;
     gopcompose::Admission admission;
     gopcompose::SwapLayers layers, composed, composedJob;
     uint64_t refused[unsigned(PianoDpuCursorResult::count)];
@@ -1071,6 +1096,16 @@ struct RouteRefusalCount {
     uint64_t count;    // atomic
 };
 RouteRefusalCount gPlaneRouteRefusals[kPlaneRouteRefusals] = {};
+
+// The flip trace (GopFlipTrace.h, 2026-12-14), the built-in display's: file scope like the route refusals above. The copy thread
+// records presents into the ring and names its job by gFlipTraceJob; the family's gate (the swap threads, the work loop) writes
+// gFlipTraceWait for the swap that waits; the copy thread notes the job's last present for the work loop, which judges the completion.
+gopcompose::fliptrace::Ring gFlipTrace;
+gopcompose::fliptrace::JobInfo gFlipTraceJob;
+gopcompose::fliptrace::JobInfo gFlipTraceWait;
+uint64_t gFlipTraceDoneEntry = gopcompose::fliptrace::kNoEntry;
+struct sysctl_oid gFlipTraceOid;
+bool gFlipTraceRegistered = false;
 
 bool cursorPlaneEnabled()
 {
@@ -2210,6 +2245,8 @@ bool NativeGopDisplay::startOnce(IOService *provider)
     }
     if (fDirectEnabled)
         registerDirectStats();
+    if (!fExternal && !fPhysical)
+        registerFlipTrace();   // machdep.native_gop_flip_trace: the built-in display's presents
     GOPLOG("started, display %ux%u at %u Hz, %ux%u mm, %s copies, thumbnail %s%u s (at most %u, 0: no limit)\n",
           display_width(), display_height(), __atomic_load_n(&fRefreshHz, __ATOMIC_RELAXED),
           fWidthMM, fHeightMM, fRefreshPolicy ? "with refresh" : "no refresh",
@@ -2254,6 +2291,10 @@ void NativeGopDisplay::stop(IOService *provider)
         }, this);
     if (fDirectOid.oid_name)
         sysctl_unregister_oid(&fDirectOid);
+    if (!fExternal && !fPhysical && gFlipTraceRegistered) {   // drains a running reader (it formats from its own copy)
+        sysctl_unregister_oid(&gFlipTraceOid);
+        gFlipTraceRegistered = false;
+    }
     if (fPipelineOid.oid_name) {
         sysctl_unregister_oid(&fPipelineOid);
         fPipelineOid = {};
@@ -3179,6 +3220,23 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                 fFlipLogNext = reportNow + 6 * tenSeconds;
             }
         }();
+        [&]() __attribute__((noinline)) {
+            // The flip trace's period (GopFlipTrace.h): the presents by kind and the suspicious events, the built-in display's.
+            if (fExternal || fPhysical)
+                return;
+            using C = gopcompose::fliptrace::Count;
+            uint64_t c[unsigned(C::count)];
+            gFlipTrace.take(c);
+            if (!c[unsigned(C::presents)])
+                return;
+            GOPLOG("flip trace: %llu presents (%llu base, %llu cursor-only, %llu both, %llu back to the boot framebuffer, %llu hides; "
+                   "%llu not shown), %llu swap completions; suspicious: %llu a surface the swap replaced still scanned at its "
+                   "completion, %llu a second base latched in one frame, %llu a cursor flush that took the mixer, %llu a layer set "
+                   "change (machdep.native_gop_flip_trace)\n",
+                   c[unsigned(C::presents)], c[unsigned(C::base)], c[unsigned(C::cursorOnly)], c[unsigned(C::both)], c[unsigned(C::boot)],
+                   c[unsigned(C::hide)], c[unsigned(C::refused)], c[unsigned(C::completions)], c[unsigned(C::retScanned)],
+                   c[unsigned(C::sameFrame)], c[unsigned(C::cursorMixer)], c[unsigned(C::layersChanged)]);
+        }();
         if (fCursorJobs)
             GOPLOG("cursor: %llu updates of its old and new rectangles, mean %llu us max %llu us, last at (%d, %d)\n", fCursorJobs,
                   fCursorNs / fCursorJobs / 1000, fCursorMaxNs / 1000, fCursorX, fCursorY);
@@ -3955,6 +4013,7 @@ void NativeGopDisplay::program_hardware_gated()
         }();
     }
     noteLayers(layers, swapID);
+    traceSwap(swapID, layers, kinds);
     if (fDpuIdle && !fDpuSwaps && fDpuSwapSymbol) {   // the idle refresh: any submitted swap is activity (refresh=auto: below)
         IOService *dpu = dpuService(false);
         if (dpu)
@@ -4077,6 +4136,7 @@ void NativeGopDisplay::prepareProgrammed(IOMFBSwapIORequest *swap, uint8_t rawCh
             job.scanoutFullscreen = gopdirect::fullPanel(src) && gopdirect::fullPanel(dst);
         }
     }
+    traceJob(job, change);
     admitProgrammed(swap, change);
 }
 
@@ -4146,8 +4206,10 @@ void NativeGopDisplay::admitProgrammed(IOMFBSwapIORequest *swap, const gopcompos
         fPipe.waitSerial = admission.waitSerial;
         fWaitingSwap = swap;
         fDeferStart = mach_absolute_time();
+        gFlipTraceWait = fSwapTimeline->trace.get(job.serial);   // the flip trace judges this swap at its completion
         return;
     }
+    traceComplete(fSwapTimeline->trace.get(job.serial), gopcompose::fliptrace::kNoEntry);   // completed at once: judged now
     completeDisplaySwap_gated(swap);
 }
 
@@ -4202,7 +4264,7 @@ IOMemoryDescriptor *NativeGopDisplay::fillFlip(IOSurface *surface, PianoDpuFlipR
     return memory;
 }
 
-bool NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request, bool producerComplete)
+bool __attribute__((noinline)) NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request, bool producerComplete)
 {
     if (!findFlipService())
         return false;
@@ -4216,6 +4278,7 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request,
         if (badLayout++ < 8)
             GOPLOG("flip refused (%s): %llux%llu row %llu IOSurface format %#x planes %u\n", pianoDpuFlipResultName(request->result),
                    request->width, request->height, request->rowBytes, ioSurfacePixelFormat(surface), request->planes);
+        traceFlip(surface, *request, false);
         return false;
     }
     void *handoff = producerComplete ? reinterpret_cast<void *>(kPianoDpuFlipProducerComplete) : nullptr;
@@ -4223,6 +4286,7 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request,
     OSSafeReleaseNULL(memory);
     if (result == kIOReturnOffline)
         markScaleTerminal();
+    traceFlip(surface, *request, result == kIOReturnSuccess);
     if (result != kIOReturnSuccess)
         return false;
     static unsigned refusals;
@@ -4234,7 +4298,7 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request,
     return request->result == kPianoDpuFlipShown;
 }
 
-bool NativeGopDisplay::callCursor(PianoDpuCursorRequest &cursor)
+bool __attribute__((noinline)) NativeGopDisplay::callCursor(PianoDpuCursorRequest &cursor)
 {
     if (!findFlipService()) return false;
     cursor.frame.size = sizeof cursor;
@@ -4243,10 +4307,12 @@ bool NativeGopDisplay::callCursor(PianoDpuCursorRequest &cursor)
                                                   reinterpret_cast<void *>(kPianoDpuFlipCursor), nullptr, nullptr);
     if (status == kIOReturnOffline)
         markScaleTerminal();
-    return status == kIOReturnSuccess && cursor.result == PianoDpuCursorResult::shown;
+    const bool shown = status == kIOReturnSuccess && cursor.result == PianoDpuCursorResult::shown;
+    traceCursor(cursor, shown);
+    return shown;
 }
 
-bool NativeGopDisplay::clearCursorPlane()
+bool __attribute__((noinline)) NativeGopDisplay::clearCursorPlane()
 {
     if (!fCursorPlaneShown) return true;
     PianoDpuCursorRequest cursor{};
@@ -4275,7 +4341,7 @@ void NativeGopDisplay::cursorRefusal(PianoDpuCursorResult result, uint32_t route
     }
 }
 
-uint32_t NativeGopDisplay::callDirect(PianoDpuDirectRequest &request, PianoDpuCursorRequest *cursor)
+uint32_t __attribute__((noinline)) NativeGopDisplay::callDirect(PianoDpuDirectRequest &request, PianoDpuCursorRequest *cursor)
 {
     request.flip.size = sizeof request;
     request.flip.version = kPianoDpuDirectVersion;
@@ -4285,7 +4351,193 @@ uint32_t NativeGopDisplay::callDirect(PianoDpuDirectRequest &request, PianoDpuCu
         reinterpret_cast<void *>(kPianoDpuFlipDirect), cursor, nullptr);
     if (status == kIOReturnOffline)
         markScaleTerminal();
-    return status == kIOReturnSuccess || status == kIOReturnOffline ? request.flip.result : kPianoDpuFlipOff;
+    const uint32_t result = status == kIOReturnSuccess || status == kIOReturnOffline ? request.flip.result : kPianoDpuFlipOff;
+    traceDirect(request, cursor, result == kPianoDpuFlipShown);
+    return result;
+}
+
+// --------------------------------------------------------------------------------------------------------- the flip trace
+// GopFlipTrace.h: the built-in display's last presents, one entry per PianoDpu call that could latch (a frame offered, the boot
+// framebuffer asked back, a cursor update, a hide, a direct present). The copy thread is the one writer; the family's gate writes
+// the waiting swap's info and the work loop judges its completion. Nothing here changes what is presented.
+namespace {
+// The cursor op of a cursor request as the copy thread sees it after the call: the plane's state before it is fCursorPlaneShown.
+uint8_t traceCursorOp(const PianoDpuCursorRequest &cursor, bool planeShown)
+{
+    uint8_t op = 0;
+    if (cursor.op == PianoDpuCursorOp::clear || !cursor.glyph.surface)
+        op |= gopcompose::fliptrace::kOpHide;
+    else if (cursor.glyph.surface && !planeShown)
+        op |= gopcompose::fliptrace::kOpShow;
+    if (cursor.moved)
+        op |= gopcompose::fliptrace::kOpMove;
+    if (cursor.imageChanged || cursor.newSurface || cursor.newSeed)
+        op |= gopcompose::fliptrace::kOpImage;
+    return op;
+}
+uint32_t traceID(const void *surface)
+{
+    return surface ? ioSurfaceID(static_cast<const IOSurface *>(surface)) : 0;
+}
+}  // namespace
+
+void __attribute__((noinline)) NativeGopDisplay::traceRecord(gopcompose::fliptrace::Present &present) const
+{
+    if (fExternal || fPhysical)
+        return;   // the built-in display's ring
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    gFlipTrace.record(present, gFlipTraceJob, ns);
+}
+
+// A frame offered to the DPU (surface) or the boot framebuffer asked back: dpuFlip's request after PianoDpu answered it, or the
+// refusal before the call (a layout PianoDpu does not take: answered false, the request's own result).
+void __attribute__((noinline)) NativeGopDisplay::traceFlip(const IOSurface *surface, const PianoDpuFlipRequest &request, bool answered) const
+{
+    if (fExternal || fPhysical)
+        return;
+    using namespace gopcompose::fliptrace;
+    Present present;
+    present.kind = surface ? Kind::base : Kind::boot;
+    present.baseID = traceID(surface);
+    present.flushMask = request.flushMask;
+    present.latchFrame = request.latchFrame;
+    present.latchUs = request.latchUs;
+    present.result = uint8_t(request.result < kPianoDpuFlipResults ? request.result : 0);
+    present.latched = answered && request.result == kPianoDpuFlipShown;
+    traceRecord(present);
+}
+
+// A cursor request as PianoDpu answered it: the cursor alone, its frame with it (flipFrame), or the plane's removal.
+void __attribute__((noinline)) NativeGopDisplay::traceCursor(const PianoDpuCursorRequest &cursor, bool shown) const
+{
+    if (fExternal || fPhysical)
+        return;
+    using namespace gopcompose::fliptrace;
+    Present present;
+    present.kind = cursor.op == PianoDpuCursorOp::clear ? Kind::hide : cursor.flipFrame ? Kind::both : Kind::cursorOnly;
+    present.baseID = cursor.flipFrame ? traceID(cursor.frame.surface) : 0;
+    present.flushMask = cursor.frame.flushMask;
+    present.latchFrame = cursor.frame.latchFrame;
+    present.latchUs = cursor.frame.latchUs;
+    present.cursorOp = traceCursorOp(cursor, fCursorPlaneShown);
+    present.result = uint8_t(cursor.frame.result < kPianoDpuFlipResults ? cursor.frame.result : 0);
+    present.cursorResult = uint8_t(cursor.result);
+    present.latched = shown;
+    traceRecord(present);
+}
+
+// A direct request (the base from its leased producer, the cursor with it, or the shadow back): callDirect's after the call.
+void __attribute__((noinline)) NativeGopDisplay::traceDirect(const PianoDpuDirectRequest &request, const PianoDpuCursorRequest *cursor, bool latched) const
+{
+    if (fExternal || fPhysical)
+        return;
+    using namespace gopcompose::fliptrace;
+    Present present;
+    present.kind = !request.flip.surface ? Kind::boot : cursor ? Kind::both : Kind::base;
+    present.baseID = traceID(request.flip.surface);
+    present.flushMask = request.flip.flushMask;
+    present.latchFrame = request.flip.latchFrame;
+    present.latchUs = request.flip.latchUs;
+    present.result = uint8_t(request.flip.result < kPianoDpuFlipResults ? request.flip.result : 0);
+    if (cursor) {
+        present.cursorOp = traceCursorOp(*cursor, fCursorPlaneShown);
+        present.cursorResult = uint8_t(cursor->result);
+    }
+    present.latched = latched;
+    traceRecord(present);
+}
+
+// The swap as WindowServer handed it over (program_hardware_gated, the family's gate): kept in the heap timeline until its job is
+// known (traceJob), then in the jobs' table by the job's serial.
+void __attribute__((noinline)) NativeGopDisplay::traceSwap(uint32_t swapID, const gopcompose::SwapLayers &layers, const gopcompose::SlotKind *kinds)
+{
+    using namespace gopcompose;
+    fliptrace::JobInfo &info = fSwapTimeline->traceInfo;
+    info = {};
+    info.swapID = swapID;
+    info.layers = uint8_t(layers.mask);
+    info.ownID = (layers.mask & 1) ? traceID(layers.surface[0]) : 0;
+    const bool roleMapped = fMaxLayers > 1;
+    for (unsigned i = 0; i < kSwapLayerCount; i++) {
+        if (!(layers.mask >> i & 1) || !layers.surface[i])
+            continue;
+        // One layer: the slots are the roles themselves (layer 0 the desktop, layer 1 the cursor, GopLayerRoles.h).
+        const unsigned kind = roleMapped ? unsigned(kinds[i]) & 7u : i == 0 ? unsigned(SlotKind::base) : i == 1 ? unsigned(SlotKind::cursor) : unsigned(SlotKind::other);
+        info.slotKinds |= uint16_t(kind << (3 * i));
+    }
+}
+
+// The job a swap needs is known (prepareProgrammed): with the surface it takes off the screen, the jobs' table has the trace's info.
+void __attribute__((noinline)) NativeGopDisplay::traceJob(const Job &job, const gopcompose::LayerChange &change)
+{
+    if (fExternal || fPhysical || job.kind == Job::kNone || !job.serial)
+        return;
+    gopcompose::fliptrace::JobInfo info = fSwapTimeline->traceInfo;
+    info.replacedID = traceID(change.released[0]);
+    fSwapTimeline->trace.put(job.serial, info);
+}
+
+// The copy thread takes a job (copyLoop): its presents name the swap whose info the jobs' table keeps for its serial.
+void __attribute__((noinline)) NativeGopDisplay::traceBegin(uint64_t serial)
+{
+    gFlipTraceJob = fExternal || fPhysical ? gopcompose::fliptrace::JobInfo{} : fSwapTimeline->trace.get(serial);
+}
+
+// A swap completed: a surface it handed back (the one it replaced) or its own frame is the one the DPU scans (the copy thread's
+// presents; their latches). entry: the sequence of the job's last present, for the flags (kNoEntry: the swap completed at once).
+void __attribute__((noinline)) NativeGopDisplay::traceComplete(const gopcompose::fliptrace::JobInfo &info, uint64_t entry) const
+{
+    if (fExternal || fPhysical || !info.swapID)
+        return;
+    gFlipTrace.complete(info, entry);
+}
+
+int NativeGopDisplay::flipTraceSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    using namespace gopcompose::fliptrace;
+    if (req->newptr)
+        return EPERM;
+    if (!kauth_cred_issuser(kauth_cred_get()))
+        return EPERM;   // root only
+    constexpr size_t kCopyBytes = size_t(kCapacity) * sizeof(Entry);
+    auto *text = static_cast<char *>(IOMallocData(kTextBytes + kCopyBytes));
+    if (!text)
+        return ENOMEM;
+    auto *copy = reinterpret_cast<Entry *>(text + kTextBytes);
+    // One read of the ring into the copy, under no lock (the writer never waits for a reader); the text is formatted from the copy.
+    uint64_t first = 0;
+    const uint32_t n = gFlipTrace.snapshot(copy, kCapacity, &first);
+    uint64_t counts[unsigned(Count::count)];
+    gFlipTrace.peek(counts);
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    const size_t used = formatAll(text, kTextBytes, copy, n, first, __atomic_load_n(&gFlipTrace.total, __ATOMIC_ACQUIRE), ns, counts);
+    const int err = SYSCTL_OUT(req, text, used + 1);
+    IOFreeData(text, kTextBytes + kCopyBytes);
+    return err;
+}
+
+// machdep.native_gop_flip_trace (root, read only): the panel's ring as text, once per boot (the first start of the built-in display).
+void NativeGopDisplay::registerFlipTrace()
+{
+    if (gFlipTraceRegistered)
+        return;
+    using namespace gopcompose::fliptrace;
+    struct sysctl_oid &o = gFlipTraceOid;
+    o.oid_parent = &sysctl__machdep_children;
+    o.oid_number = OID_AUTO;
+    o.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    o.oid_arg1 = nullptr;
+    o.oid_name = "native_gop_flip_trace";
+    o.oid_handler = flipTraceSysctl;
+    o.oid_fmt = "A";
+    o.oid_descr = "NativeGopDisplay: the last 256 presents to PianoDpu and the period's suspicious events (root, read only)";
+    o.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&o);
+    gFlipTraceRegistered = true;
+    GOPLOG("flip trace: machdep.native_gop_flip_trace registered (%u presents of %u bytes each, root, read only)\n", unsigned(kCapacity),
+           unsigned(sizeof(Entry)));
 }
 
 uint32_t NativeGopDisplay::callDirectFrame(PianoDpuDirectRequest &request, const Job &job, IOSurface *glyph)
@@ -4318,7 +4570,7 @@ uint32_t NativeGopDisplay::callDirectFrame(PianoDpuDirectRequest &request, const
     return result;
 }
 
-bool NativeGopDisplay::restoreDirect()
+bool __attribute__((noinline)) NativeGopDisplay::restoreDirect()
 {
     if (!fDirectNeedsShadow)
         return true;
@@ -4467,7 +4719,7 @@ void NativeGopDisplay::finishScaleQuarantine()
     GOPLOG("presentation offline after unconfirmed DPU scanout\n");
 }
 
-bool NativeGopDisplay::restoreScaled()
+bool __attribute__((noinline)) NativeGopDisplay::restoreScaled()
 {
     if (!fScaledPixels)
         return true;
@@ -4660,6 +4912,8 @@ void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *, 
                 ++display->fFrameInfoStats.held;
             display->fFrameInfoPending = {at<uint32_t>(swap, kSwapID), gopframeinfo::reported(send, latchTime, period, phase), absoluteLatch};
         }
+        // The flip trace: the swap completes now; was a surface it hands back still the one scanned?
+        display->traceComplete(gFlipTraceWait, __atomic_load_n(&gFlipTraceDoneEntry, __ATOMIC_ACQUIRE));
         display->completeDisplaySwap_gated(swap);
     }
     display->swap_begin_gated();
@@ -5853,6 +6107,7 @@ void NativeGopDisplay::copyLoop()
         fFrameInfoFlipTime = 0;
         if (fRelbufInfo)
             fRelbufInfoLatch = 0;
+        traceBegin(job.serial);   // the flip trace: what this job's presents name
         if (recoverNative) {
             settled = runNativeRecovery(job, retired);
             shown = settled;
@@ -5890,6 +6145,7 @@ void NativeGopDisplay::copyLoop()
                 fBusy = {};
                 IOLockUnlock(fCopyLock);
                 releaseJob(job);
+                gFlipTraceJob = gopcompose::fliptrace::JobInfo{};
                 IOLockLock(fCopyLock);
                 continue;
             }
@@ -5917,8 +6173,11 @@ void NativeGopDisplay::copyLoop()
             fFrameInfoJob = {done, flipped ? fFrameInfoFlipTime : 0, flipped && fRelbufInfo ? fRelbufInfoLatch : 0};
         if (fPhysical)
             fDpLatchedGeneration = flipped ? job.displayGeneration : 0;
+        if (signal)   // the flip trace: the job's last present is where its swap's completion is marked
+            __atomic_store_n(&gFlipTraceDoneEntry, __atomic_load_n(&gFlipTrace.lastSwapEntry, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
         IOLockUnlock(fCopyLock);
         releaseJob(job);
+        gFlipTraceJob = gopcompose::fliptrace::JobInfo{};   // no job runs: a present outside one names no swap
         if (signal && fJobDone)
             fJobDone->interruptOccurred(nullptr, nullptr, 0);
         IOLockLock(fCopyLock);
