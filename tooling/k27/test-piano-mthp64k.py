@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Exercise K-0160 from an applied Native4K tree, with instrumented host dependencies."""
+"""Exercise mthp64k through K-0164 from an applied Native4K tree with host dependencies."""
 import argparse
 from pathlib import Path
 import re
@@ -140,6 +140,19 @@ MUTATIONS = [
     ('vm_page_lookup(object, start + i * 4096)', 'false'),
     ('vm_page_free_count - floor < 16', 'false'),
     ('vm_page_free_queue_has_any_waiters()', 'false'),
+    # SPDX-SnippetBegin
+    # SPDX-License-Identifier: MIT
+    ('MAX(vm_page_free_min, vm_page_free_reserved)',
+     'MAX(vm_page_free_target, MAX(vm_page_free_min, vm_page_free_reserved))'),
+    ('vm_page_free_count - floor < 16', 'vm_page_free_count - floor < 15'),
+    ('vm_page_free_count - floor < 16', 'vm_page_free_count - floor <= 16'),
+    ('vm_page_free_queue_has_any_waiters() && vm_page_free_count < vm_page_free_target',
+     'vm_page_free_queue_has_any_waiters()'),
+    ('vm_page_free_count < vm_page_free_target', 'vm_page_free_count <= vm_page_free_target'),
+    ('vm_page_free_count <= floor || ', ''),
+    ('vm_page_free_count - floor < 16', 'vm_page_free_count < floor + 16'),
+    ('piano_mthp_count(MTHP_pressure);', '(void)0;'),
+    # SPDX-SnippetEnd
     ('m->vmp_q_state != VM_PAGE_ON_FREE_Q', 'false'),
     ('base & 15', 'base & 0'),
     ('bzero_phys(ptoa(VM_PAGE_GET_PHYS_PAGE(pages[0])), 65536)', 'bzero_phys(65536, 4096)'),
@@ -226,6 +239,10 @@ def main():
         (tmp / 'window.h').write_text(section(code, 'static pt_entry_t *\npiano_lock_window', 'bool\npiano_enter_run'))
         (tmp / 'fifo.h').write_text(section(code, '#define PIANO_RUN_CACHE', 'static void\nvm_page_free_queue_enter_options'))
         (tmp / 'split.h').write_text(code[:code.index('/* SPDX-License-Identifier:')] + split)
+        # UBSan alone permits unsigned wrap. Restrict this extra pass to the
+        # watermark cases since the PVH unlock loop intentionally uses i-- > 0.
+        run(code, ['-O1', '-DMTHP_WATERMARK_ONLY', '-fsanitize=unsigned-integer-overflow',
+                   '-fno-sanitize-recover=all'], 0)
         for flags in (['-O2'], ['-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']):
             run(code, flags, 0)
             subprocess.run(['clang', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-pthread',

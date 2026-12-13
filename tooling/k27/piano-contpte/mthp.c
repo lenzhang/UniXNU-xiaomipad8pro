@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Host dependencies for the extracted K-0160 transaction. No kernel or device access.
+// Host dependencies for the extracted mthp64k transaction. No kernel or device access.
 #include <errno.h>
 #include <setjmp.h>
 #include <stdbool.h>
@@ -422,12 +422,11 @@ static void admission(void) {
     reset(); map.type=PMAP_TYPE_NESTED; reject();
     reset(); suspended=true; reject();
     reset(); abort_on_lock=1; reject(); assert(!grabs);
-    reset(); waiters=true; reject();
+    reset(); waiters=true; vm_page_free_target=33; reject();
     reset(); free_locked=true; reject(); assert(free_locked);
     reset(); vm_page_free_count=31; reject();
     reset(); vm_page_free_reserved=33; reject();
     reset(); vm_page_free_min=17; reject();
-    reset(); vm_page_free_target=17; reject();
     reset(); vm_pages_count=15; reject(); vm_pages_count=16;
     reset(); vm_pages_first_pnum=17; for(int i=0;i<16;i++) pool[i].pn++;
     assert(!piano_claim_run(17,pages)); vm_pages_first_pnum=16;
@@ -604,6 +603,7 @@ static void supply(void) {
 }
 
 #define EVENTS(e) mthp_rows[0].events[MTHP_##e]
+#include "mthp-watermark.h"
 #define STALE (PP_ATTR_REFFAULT|PP_ATTR_MODFAULT|PP_ATTR_REFERENCED|PP_ATTR_MODIFIED|PP_ATTR_REUSABLE)
 static void recycle(void) {
     mode(1,0);
@@ -786,6 +786,10 @@ static void range_operand(void) {
 }
 
 int main(void) {
+    watermarks();
+#ifdef MTHP_WATERMARK_ONLY
+    return 0;
+#endif
     admission();
     occupancy_guards();
     fifo();
