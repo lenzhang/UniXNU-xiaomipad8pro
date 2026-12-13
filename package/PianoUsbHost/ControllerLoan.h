@@ -81,6 +81,37 @@ struct ControllerLoan {
   void retryAdmission() { if (phase == LoanPhase::device) latched = false; }
   void disconnected() {if (phase != LoanPhase::held && phase != LoanPhase::parked) latched = false;}
 };
+// The loan END lines of one loan: a return that is deferred (a DP claim still pins the shared USB 3 route) runs the END pass
+// again every ~100 ms. Log a reason once per loan (and again when it changes), the deferral once, and how many passes were
+// quiet when the return finally goes through (pad1 S36p28b 2026-12-13: ~600 END + strict lines a minute while DP held the route).
+struct LoanEndLog {
+  LoanEnd last = LoanEnd::none;
+  unsigned quiet = 0;
+  bool deferralNoted = false;
+  bool admit(LoanEnd e)
+  {
+    if (e == last) {
+      ++quiet;
+      return false;
+    }
+    last = e;
+    return true;
+  }
+  bool deferred()
+  {
+    if (deferralNoted) return false;
+    deferralNoted = true;
+    return true;
+  }
+  // The return went through (or the loan is gone): the passes that were not logged, and a fresh state for the next loan.
+  unsigned settle()
+  {
+    const unsigned n = quiet;
+    *this = {};
+    return n;
+  }
+};
+
 // Whether a loan's end bars its connection from another loan until the partner goes away (RoleSwitch::failedThisConnection): an
 // unplug (the Type-C partner gone, a real loan's) is the partner gone, the next connection a new one; a diagnostic loan's unplug
 // is its device on the root port, the cable may still be in (onepluspad-2pro-macos 6414644 loanEndBars, BSD-2-Clause-Patent).

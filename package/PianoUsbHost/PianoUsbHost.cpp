@@ -2731,6 +2731,7 @@ void portManager(IOService *self)
                                    // piano-usbhost-qmp-init=1, the USB3 route (the SuperSpeed PIPE, orientation recorded at
                                    // claim time; a refused release keeps the claim for the next pass)
   bool usb3ReleaseStuck = false;   // the release is refused while a DP claim pins the route: noted once, retried every pass
+  LoanEndLog endLog;               // one END line per loan and reason while a deferred return repeats the END pass
   uint32_t reportedHost = ~0u;
   uint64_t reportedEpoch = ~0ull;
   SourceLease source;
@@ -3012,8 +3013,10 @@ void portManager(IOService *self)
         gLoan.deadline = gHostDeadline = nowMs() + uint64_t(gSw.back ? gSw.back : 60) * 1000;
       }
       if (ending != LoanEnd::none) {
-        note("usb-a2b loan END reason %s present %u USBSTS %08x", loanEndName(ending), present, sts);
-        if (gSw.strict) note("usb-a2b strict loan end: PORTSC overcurrent bits %08x SMMU FSR %08x", liveFaults.portsc, liveFaults.fsr);
+        if (endLog.admit(ending)) {
+          note("usb-a2b loan END reason %s present %u USBSTS %08x", loanEndName(ending), present, sts);
+          if (gSw.strict) note("usb-a2b strict loan end: PORTSC overcurrent bits %08x SMMU FSR %08x", liveFaults.portsc, liveFaults.fsr);
+        }
         a = SwitchAction::toDevice;
       } else a = SwitchAction::none;
     }
@@ -3049,6 +3052,7 @@ void portManager(IOService *self)
         rs.defer(nowMs() + 2000);
       } else if (!hostSleeping() && gLoan.begin(nowMs(), gSw.back * 1000, diagnostic)) {
         loanRoute = route;
+        endLog.settle();   // a new loan logs its own END
         note("usb-a2b loan BEGIN budget-s %u diagnostic %u VBUS-witness %d power %s sinkhost %u host %u lease %#x epoch %llu mux %u "
              "[PianoUsbHost2V1]", gSw.back, diagnostic, v.vbus, powerName(v.vbus), gSw.sinkHost, gSw.host,
              piano_usbc_combo_lease.word(), (unsigned long long)route.epoch, route.mux);
@@ -3125,8 +3129,14 @@ void portManager(IOService *self)
       if (!voluntary) source.revoke();
       bool deferred = false;
       const bool stopped = liveDown(gLive, source, !voluntary, deferred);
-      if (deferred) gLoan.deferReturn();
-      else {
+      if (deferred) {
+        gLoan.deferReturn();
+        if (endLog.deferred())
+          note("usb-a2b loan end deferred (lease word %#x; bit 0x4 = a DP claim pins the USB 3 route): the return is retried every "
+               "pass, not logged again until it goes through", piano_usbc_combo_lease.word());
+      } else {
+        if (const unsigned quiet = endLog.settle())
+          note("usb-a2b loan end went through after %u unlogged deferred passes", quiet);
         __atomic_store_n(&gReleaseState, 0u, __ATOMIC_RELEASE);
         const bool safe = source.retire() && stopped;
         const auto reclaim = gSw.strict && gArgs.smmu == 2 ? pianousb::kAskReclaimFault : pianousb::kAskReclaim;

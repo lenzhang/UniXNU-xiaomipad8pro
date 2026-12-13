@@ -812,6 +812,26 @@ static void testOwnLeaseAndRetry()
   assert(loan.phase == LoanPhase::held && !loan.begin(10000, 3600000, false));   // a held controller never retries
 }
 
+// pad1 S36p28b 2026-12-13: a return deferred by the DP claim re-ran the END pass ~10 times a second, each with two lines (865 in
+// 9 s). One line per loan and reason, the deferral once, a count when it goes through, a new loan logs again.
+static void testLoanEndLog()
+{
+  LoanEndLog log;
+  unsigned lines = 0;
+  assert(log.admit(LoanEnd::role));
+  ++lines;
+  assert(log.deferred());
+  ++lines;
+  for (unsigned pass = 0; pass < 600; ++pass) {
+    if (log.admit(LoanEnd::unplug) || pass == 0) ++lines;   // the reason changes once: role -> unplug
+    assert(!log.deferred());
+  }
+  assert(lines == 3 && log.quiet == 599);
+  assert(log.settle() == 599 && log.last == LoanEnd::none && !log.deferralNoted);
+  // The next loan's same reason is logged again.
+  assert(log.admit(LoanEnd::unplug) && !log.admit(LoanEnd::unplug) && log.settle() == 1);
+}
+
 static void testStartDetachAndReadmission()
 {
   AppleStartWait starting{25000};
@@ -1014,6 +1034,7 @@ int main()
   testRepeaterTune();
   testSourceSettleAndDfp();
   testOwnLeaseAndRetry();
+  testLoanEndLog();
   testStartDetachAndReadmission();
   testHostSession();
   std::printf("b7_loan_host: host session at a UCSI-confirmed detach: %u checks\n", sessionChecks);
