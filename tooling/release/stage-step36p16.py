@@ -34,7 +34,7 @@ DIRECT_SOURCE_26 = '556ad9a3e91b1f0a95ee72b9e20c8af812057c03'
 DIRECT_SOURCE_27 = DIRECT_SOURCE_26
 # Step 3.6.28 (pad1) changes only the kernel collection (PianoPower): it carries the same producer.
 DIRECT_SOURCE_28 = DIRECT_SOURCE_27
-DIRECT_SOURCE_29 = DIRECT_SOURCE_28   # Step 3.6.29 (pad1): kexts and regress rows only
+DIRECT_SOURCE_29 = DIRECT_SOURCE_28   # Step 3.6.29 (pad1): the Direct producer of Step 3.6.26, the Hybrid ICD rebuilt
 BUNDLE = 'NativeAdrenoMetal.bundle'
 GPU_UNIT = 'gpu-nativeadrenometal'
 MACHOS = ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib', 'libvulkan_freedreno.dylib')
@@ -78,7 +78,11 @@ UNIFIED_EXECUTABLES = {
 }
 UNIFIED_EXECUTABLES[27] = UNIFIED_EXECUTABLES[26]
 UNIFIED_EXECUTABLES[28] = UNIFIED_EXECUTABLES[27]
-UNIFIED_EXECUTABLES[29] = UNIFIED_EXECUTABLES[28]
+# Step 3.6.29: the #207 producer with the Hybrid Turnip ICD rebuilt at claude/next 1463f97e7 (Mesa patch 0025 without its two
+# GMEM-forcing rules; build-turnip-a830.sh --icd-only on the s36p15 release Mesa base, which rebuilds the installed ICD 483089af
+# byte for byte at fa36699fb) and the Hybrid bundle re-signed: a new Hybrid executable, the same Pure one and Direct dylib.
+UNIFIED_EXECUTABLES[29] = {'hybrid': 'a95bbb15aab5847f1b65fe8d67976f739f7e15d0fbe60e2d06426f312afa2d1d',
+                           'pure-direct': UNIFIED_EXECUTABLES[28]['pure-direct']}
 # The signed Direct dylib that both bundles of a step carry, by release step. The producers of Step 3.6.22 and
 # Step 3.6.23 stage it beside the bundles as well.
 DIRECT_DYLIBS = {
