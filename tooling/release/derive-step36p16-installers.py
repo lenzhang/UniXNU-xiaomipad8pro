@@ -128,8 +128,8 @@ def bind_recovery(body, pins, alternate_step):
 def bind_unit_scope(body, pins, step):
     """The launcher of a kit for some units: refuse the others, and take the candidate selector on PIANO_WITH_SELECTOR=1."""
     pads = sorted(pins['pads'])
-    body = replace_once(body, r'^PAD=\$\{1:\?pad1\|pad2\}; ACTION=.*$', lambda_line := re.search(
-        r'^PAD=\$\{1:\?pad1\|pad2\}; ACTION=.*$', body, re.MULTILINE)[0] + f'''
+    line = re.search(r'^PAD=\$\{1:\?pad1\|pad2\}; ACTION=.*$', body, re.MULTILINE)[0]
+    body = replace_once(body, '^' + re.escape(line) + '$', line + f'''
 case $PAD in {"|".join(pads)}) ;; *) echo "Step 3.6.{step} is a kit for {" and ".join(pads)} only, not $PAD" >&2; exit 2;; esac''')
     selectors = {pad: entry['selector_v2'] for pad, entry in pins['pads'].items() if entry.get('selector_v2')}
     rows = ''.join(f'''
@@ -148,20 +148,8 @@ if [[ ${{PIANO_WITH_SELECTOR:-0}} == 1 ]]; then
 fi''')
 
 
-def bind_wrapper_scope(wrapper, pad, release, step, pins):
+def bind_wrapper_scope(wrapper, pad, release, step):
     """The wrapper's --with-selector flag and the PianoMicNS removal after the userland apply."""
-    wrapper = replace_once(wrapper, r'^case "\$\{1:---run\}:\$#" in\n.*?^esac\n', f'''MODE=--run; WITH_SELECTOR=0
-for arg in "$@"; do
-    case $arg in
-        --check|--run) MODE=$arg ;;
-        --with-selector) WITH_SELECTOR=1 ;;
-        *) printf 'Usage: %s [--check | --run] [--with-selector]\\n' "$0" >&2; exit 64 ;;
-    esac
-done
-# --with-selector: boot_a also gets the registered candidate selector (default off: boot_a keeps the unit's current image).
-export PIANO_WITH_SELECTOR=$WITH_SELECTOR
-[[ $MODE != --check ]] || exec /bin/bash "$KIT/chain-{release}-{pad}.sh" --check
-''') if False else wrapper
     block = re.search(r'^case "\$\{1:---run\}:\$#" in\n(?:.*\n)*?^esac\n', wrapper, re.MULTILINE)
     assert block, 'the wrapper has no argument block'
     wrapper = wrapper[:block.start()] + f'''MODE=--run; WITH_SELECTOR=0
@@ -190,10 +178,9 @@ test ! -e \\"\\$D\\"
 ''')
     final = re.search(r'^echo "== \$\(date \'\+%F %T %Z\'\) [^\n]*DISK INSTALL \+ VERIFY PASS: \$RUN_DIR =="$', wrapper, re.MULTILINE)
     assert final, 'the wrapper has no final PASS line'
-    wrapper = wrapper[:final.start()] + f'''if /tmp/pssh.sh {pad} 'test ! -e {MICNS}'; then echo "PianoMicNS.driver absent on the installed system"
+    return wrapper[:final.start()] + f'''if /tmp/pssh.sh {pad} 'test ! -e {MICNS}'; then echo "PianoMicNS.driver absent on the installed system"
 else echo "WARN: {MICNS} is present after the install ($RUN_DIR/pianomicns-remove.log)"; fi
 ''' + wrapper[final.start():]
-    return wrapper
 
 
 def shell_write(path, text):
@@ -300,7 +287,7 @@ esac
 [[ ${{PIANO_TEST_NO_REAL_DEVICE:-0}} != 1 ]] || {{ echo 'Host-only mode is active.' >&2; exit 1; }}''')
         wrapper = require_live_stage(wrapper, pad, previous, alternate_step)
         if step >= UNIT_SCOPE_STEP:
-            wrapper = bind_wrapper_scope(wrapper, pad, release, step, pins)
+            wrapper = bind_wrapper_scope(wrapper, pad, release, step)
         shell_write(wrapper_dir / f'run-{pad}-{release}-install.sh', wrapper)
 
 
