@@ -5938,6 +5938,7 @@ struct Level8 {
   uint32_t selectionTries = 0, selections = 0;
   uint64_t associatedAt = 0, authorizedAt = 0, disconnectGraceUntil = 0, firstRxAt = 0, firstEapolAt = 0, lastStatus = 0,
            nextPointers = 0;
+  uint64_t nextLinkStats = 0;   // the link quality's next ask for the firmware's signal (level8Turn)
   bool disconnectGraceLogged = false;
   uint32_t eapolLogged = 0, eapolToPort = 0, eapolDropped = 0, eapolNotFromAp = 0, eapolMsg[7] = {};
   uint32_t toEn0 = 0, en0Dropped = 0, keyCommands = 0, keyComplete = 0, keyTimeouts = 0;
@@ -6540,6 +6541,15 @@ void netLinkSnapshot(uint32_t state, bool txEapol, bool txData)
   IOLockUnlock(gNetLock);
 }
 
+// The signal the link quality is judged by (WifiLinkQuality.h): the firmware's own beacon RSSI once it answered for this
+// association, else what the join's scan measured. The ladder's thread reads it, the thread that owns both.
+int linkRssi()
+{
+  const VdevCounters &v = gVdevCounters;
+  if (v.beaconGeneration == gNetLink.generation && validLinkRssi(v.beaconRssi)) return v.beaconRssi;
+  return gSta.choice.rssi ? gSta.choice.rssi : gSta.choice.net.rssi;
+}
+
 // en0's link, told on the ladder's thread (and once by the attach itself).
 void netTellLink(bool up)
 {
@@ -6552,9 +6562,11 @@ void netTellLink(bool up)
   for (unsigned i = 0; i < 6; ++i) mac[i] = gNetLink.own[i];
   IOLockUnlock(gNetLock);
   if (attached && client.link) client.link(client.ctx, up ? 1 : 0, mac);
-  if (!up && attached && gNetRxBatch.finish) {
+  // The link quality goes with the link itself: the signal's tier as the port opens, off as the association ends (not first at
+  // the end of a receive poll). While associated it follows the signal there (level8FinishRxBatch).
+  if (attached && gNetRxBatch.finish) {
     const bool enabled = __atomic_load_n(&gNetRxBatchWanted, __ATOMIC_ACQUIRE) != 0;
-    if (enabled || gNetRxBatchTurn) gNetRxBatch.finish(client.ctx, enabled, 0);
+    if (enabled || gNetRxBatchTurn) gNetRxBatch.finish(client.ctx, enabled, up ? linkRssi() : 0);
   }
   gNetToldUp = up;
   gNetToldAny = true;
@@ -6913,10 +6925,10 @@ __attribute__((noinline)) void level8Rates(uint64_t now, const char *why)
     note("level 8 %s: the firmware's device counters: no answer yet (%u asked for)", why, v.asked);
 }
 
-// The firmware's device counters asked for (WMI_REQUEST_STATS, the device's kind) on the transport level 8 shares.
-__attribute__((noinline)) bool level8AskCounters(uint64_t now)
+// The firmware's device counters asked for (WMI_REQUEST_STATS, the device's kind) on the transport level 8 shares. Their
+// answer is level8Counters': among it the beacon signal the link quality is judged by (linkRssi).
+bool requestVdevStats()
 {
-  gRxReport.firmwareAttempt(now);
   WmiWriter w;
   wmiBegin(w, gL8Out, sizeof gL8Out, kWmiCmdRequestStats);
   uint8_t *cmd = wmiStruct(w, kWmiTagRequestStatsCmd, 5);
@@ -6930,6 +6942,13 @@ __attribute__((noinline)) bool level8AskCounters(uint64_t now)
   ++gVdevCounters.asked;
   gVdevCounters.requestedGeneration = gNetLink.generation;
   return true;
+}
+
+// The same ask on the receive report's own schedule (its pacing is the report's).
+__attribute__((noinline)) bool level8AskCounters(uint64_t now)
+{
+  gRxReport.firmwareAttempt(now);
+  return requestVdevStats();
 }
 
 // Their answer: the fixed structure's counts, then the byte array's records (the radio's first, then the devices'); ours by its
@@ -7214,12 +7233,7 @@ void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint64_
 void level8FinishRxBatch(bool enabled)
 {
   IOLockLock(gNetCallLock);
-  if (gNetAttached && gNetRxBatch.finish) {
-    const auto &v = gVdevCounters;
-    const int rssi = v.beaconGeneration == gNetLink.generation && validLinkRssi(v.beaconRssi)
-                     ? v.beaconRssi : (gSta.choice.rssi ? gSta.choice.rssi : gSta.choice.net.rssi);
-    gNetRxBatch.finish(gNetClient.ctx, enabled, rssi);
-  }
+  if (gNetAttached && gNetRxBatch.finish) gNetRxBatch.finish(gNetClient.ctx, enabled, linkRssi());
   IOLockUnlock(gNetCallLock);
 }
 
@@ -7657,6 +7671,14 @@ bool level8Turn(uint64_t now, bool stopping = false)
   level8Follow(now);   // the association's answer of this turn first: message 1 may be in the same turn's frames
   gConnMonitor.sync(__atomic_load_n(&gConnMonitorControl, __ATOMIC_ACQUIRE),
                     gL8.linkUpTold && gL8.txUp && gDp.txReady && gSta.authorized && staLinkLive(gSta) && scanPowerAvailable(), now);
+  // The signal behind the link quality (WifiLinkQuality.h): with the port open the firmware's beacon count is asked for every
+  // period, so the tier follows the signal and not the join's scan. Only while the publish switch is on: off, nothing is
+  // asked beyond what the status lines ask for.
+  if (gArgs.l8stats && gL8.linkUpTold && now >= gL8.nextLinkStats &&
+      __atomic_load_n(&gNetRxBatchWanted, __ATOMIC_ACQUIRE)) {
+    gL8.nextLinkStats = now + kLinkQualityPeriodMs;
+    requestVdevStats();
+  }
   const uint32_t acked = gDp.st.txUnicastAcked;
   const bool wasBatching = gNetRxBatchTurn;
   gNetRxBatchTurn = __atomic_load_n(&gNetRxBatchWanted, __ATOMIC_ACQUIRE) != 0;
