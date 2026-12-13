@@ -268,7 +268,8 @@ process_start() {
 quiesce() {
     local volume value pid start state command
     local indexing=()
-    local process='/Visual Studio Code[^/]*[.]app/Contents/|/Notes[.]app/Contents/|(^|/)(Code Helper[^/]*|ShipIt|copilot-runtime|WallpaperAerialsExt(ension)?|VTDecoderXPCService|Siri AI|Siri|SiriAIAgent|siriactionsd|assistantd|assistant_service|Weather|WeatherWidget|weatherd|replayd)([[:space:]]|$)'
+    # Media services must answer display-wake requests even during a benchmark.
+    local process='/Visual Studio Code[^/]*[.]app/Contents/|/Notes[.]app/Contents/|(^|/)(Code Helper[^/]*|ShipIt|copilot-runtime|Siri AI|Siri|SiriAIAgent|siriactionsd|assistantd|assistant_service|Weather|WeatherWidget|weatherd|replayd)([[:space:]]|$)'
     for volume in / /System/Volumes/Data; do
         value=$("$MDUTIL" -s "$volume") || return
         printf '%s\n' "$value" >> "$evidence/spotlight-before.txt"

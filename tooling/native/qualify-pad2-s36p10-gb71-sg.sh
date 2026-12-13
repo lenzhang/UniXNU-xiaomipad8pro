@@ -231,7 +231,8 @@ save_settings() {
 quiesce() {
     local volume value pid start state
     local indexing=()
-    local process='/Visual Studio Code[^/]*[.]app/Contents/|/Notes[.]app/Contents/|(^|/)(Code Helper[^/]*|ShipIt|copilot-runtime|WallpaperAerialsExtension|VTDecoderXPCService)([[:space:]]|$)'
+    # Media services must answer display-wake requests even during a benchmark.
+    local process='/Visual Studio Code[^/]*[.]app/Contents/|/Notes[.]app/Contents/|(^|/)(Code Helper[^/]*|ShipIt|copilot-runtime)([[:space:]]|$)'
     for volume in / /System/Volumes/Data; do
         value=$(/usr/bin/mdutil -s "$volume") || return
         printf '%s\n' "$value" >> "$evidence/spotlight-before.txt"

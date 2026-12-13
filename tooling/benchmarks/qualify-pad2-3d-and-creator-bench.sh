@@ -7,7 +7,7 @@
 #                                       Python script (no .blend download); the output PNG is checked for integrity.
 #   3. GravityMark 1.89                 flags found by static inspection of the binary; sustained FPS, 1 % low, GPU DVFS
 #                                       residency and GPU recovery events taken from the telemetry.
-# Around them it quiesces the known background load (VS Code, WallpaperAerialsExtension, Spotlight) with SIGSTOP,
+# Around them it quiesces the known background load (VS Code, Spotlight) with SIGSTOP,
 # samples machdep.piano_cpufreq_state and machdep.piano_gpu_state every 2 s, and on EXIT continues every process it
 # stopped, stops the sampler and the keep-awake helper, and checks that pmset -g custom did not drift. It changes no
 # power, thermal or policy setting (the daily defaults gate stays untouched) and never touches pad1, pad2 or the pad
@@ -159,7 +159,8 @@ quiesce_signal() {   # quiesce_signal STOP|CONT PID USE_SUDO
 quiesce_apply() {
     local spec kind pat pid comm sudo_used stopped=0 denied=0 pids
     : > "$quiesce_file"
-    for spec in 'f:/Visual Studio Code.app/' 'x:WallpaperAerialsExtension' 'x:mds' 'x:mds_stores' 'x:mdworker_shared'; do
+    # Suspending media services through wake can leave orphaned video players on display sleep.
+    for spec in 'f:/Visual Studio Code.app/' 'x:mds' 'x:mds_stores' 'x:mdworker_shared'; do
         kind=${spec%%:*}
         pat=${spec#*:}
         if [[ $kind == f ]]; then pids=$(pgrep -f -- "$pat" 2>/dev/null || true); else pids=$(pgrep -x -- "$pat" 2>/dev/null || true); fi
@@ -175,7 +176,7 @@ quiesce_apply() {
             stopped=$((stopped + 1))
         done
     done
-    record quiesce INFO "stopped=$stopped denied=$denied (VS Code, WallpaperAerialsExtension, Spotlight)"
+    record quiesce INFO "stopped=$stopped denied=$denied (VS Code, Spotlight)"
 }
 restore_from() {   # restore_from FILE: continue every listed process whose name still matches
     local pid comm sudo_used now n=0

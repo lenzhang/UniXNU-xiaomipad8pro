@@ -56,19 +56,19 @@ fake_mdutil() {
         rm -f "$file"
     fi
 }
-fake_pgrep() { printf '%s\n' 21 22 23 24 25 26 27 28 29; }
+fake_pgrep() { printf '%s\n' 21 22 23 24 25 26 27 28 29 30; }
 fake_ps() {
     local pid=$2 what=$4
     case $what in
         lstart=)
-            if [[ $pid == 22 && -f $spool/reused ]]; then
+            if [[ $pid == 24 && -f $spool/reused ]]; then
                 echo 'Thu Dec 10 10:05:00 2026'
             else
                 echo '  Thu Dec 10 10:00:00 2026'
             fi
             ;;
         comm=)
-            local names=(WallpaperAerialsExt VTDecoderXPCService 'Siri AI' Weather replayd WindowServer Weather NotificationCenter mds_stores)
+            local names=(WallpaperAerialsExt VTDecoderXPCService 'Siri AI' Weather replayd WindowServer Weather NotificationCenter mds_stores WallpaperAerialsExtension)
             printf '/System/Library/%s\n' "${names[pid-21]}"
             ;;
         state=)
@@ -96,7 +96,7 @@ bench_phase() {
     echo "$1" >> "$spool/phases"
     for setting in "${CPU_TUNABLES[@]}"; do expect "$setting"; done
     if [[ $scenario != old ]]; then expect "$PERF_MAX=1"; fi
-    [[ $(tail -7 "$spool/signals") == $'-STOP 21\n-STOP 22\n-STOP 23\n-STOP 24\n-STOP 25\n-STOP 28\n-STOP 29' ]] || exit 92
+    [[ $(tail -5 "$spool/signals") == $'-STOP 23\n-STOP 24\n-STOP 25\n-STOP 28\n-STOP 29' ]] || exit 92
     [[ -e $spool/processes.saved && -e $spool/spotlight.saved ]] || exit 93
     if [[ $1 == cpu ]]; then
         for setting in "${METAL_TUNABLES[@]}"; do expect "${setting%%=*}=7"; done
@@ -123,7 +123,7 @@ esac
 
 
 class BenchmarkLegs(unittest.TestCase):
-    QUIESCED = [21, 22, 23, 24, 25, 28, 29]
+    QUIESCED = [23, 24, 25, 28, 29]
 
     def run_scenario(self, scenario, status, phases, stopped, resumed):
         with tempfile.TemporaryDirectory(prefix='gb71-legs-') as temp:
@@ -156,9 +156,24 @@ class BenchmarkLegs(unittest.TestCase):
             if 'metal' not in phases:
                 self.assertNotIn('piano_gpu_', writes)
             if scenario == 'signal':
-                self.assertIn('Skipped SIGCONT for PID 22', restore)
+                self.assertIn('Skipped SIGCONT for PID 24', restore)
             if scenario == 'old':
                 self.assertIn('Running with the adaptive governor', (root / 'bench-conditions.txt').read_text())
+
+    def test_media_services_stay_runnable_in_all_benchmark_filters(self):
+        # During display changes those services must answer asynchronous acquire requests.
+        scripts = sorted(RUNNER.parent.glob("qualify-pad2-*-gb71-sg.sh"))
+        self.assertIn(RUNNER, scripts)
+        for script in scripts:
+            with self.subTest(script=script.name):
+                filters = [line for line in script.read_text().splitlines() if 'local process=' in line]
+                self.assertTrue(filters)
+                for line in filters:
+                    self.assertNotRegex(line, r'WallpaperAerials|VTDecoder')
+        creator = RUNNER.parents[1] / 'benchmarks' / 'qualify-pad2-3d-and-creator-bench.sh'
+        for line in creator.read_text().splitlines():
+            if 'for spec in' in line:
+                self.assertNotRegex(line, r'WallpaperAerials|VTDecoder')
 
     def test_cpu_then_metal(self):
         self.run_scenario('both', 0, ['cpu', 'metal'], self.QUIESCED, self.QUIESCED)
@@ -176,13 +191,13 @@ class BenchmarkLegs(unittest.TestCase):
         self.run_scenario('active_lease', 0, ['metal'], self.QUIESCED, self.QUIESCED)
 
     def test_sigterm_with_reused_pid(self):
-        self.run_scenario('signal', 143, ['cpu'], self.QUIESCED, [21, 23, 24, 25, 28, 29])
+        self.run_scenario('signal', 143, ['cpu'], self.QUIESCED, [23, 25, 28, 29])
 
     def test_abort(self):
         self.run_scenario('abort', 17, ['cpu'], self.QUIESCED, self.QUIESCED)
 
     def test_interrupted_while_stopping(self):
-        self.run_scenario('stopped_abort', 143, [], [21], [21])
+        self.run_scenario('stopped_abort', 143, [], [23], [23])
 
     def test_failed_cpu_still_restores_before_metal(self):
         self.run_scenario('failed_cpu', 1, ['cpu', 'metal'], self.QUIESCED, self.QUIESCED)
