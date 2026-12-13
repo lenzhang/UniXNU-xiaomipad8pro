@@ -508,6 +508,11 @@ class Flipper {
   smmu::Slots slots;
   uint64_t guardPa = 0;
   Target current;             // what the pipes fetch (latched)
+  // toBoot's flush did not latch (toBootDropped): the registers hold the boot framebuffer's program, waiting for a frame start,
+  // and the pipes until then the frame shown (slots.shown and current stay as true as they are). The caller holds the boot
+  // framebuffer as shown from here: so a flip of that surface is a flush, never a reshow of a frame that is not on the panel, and
+  // a settle writes the boot framebuffer's program. Ends at the next latch through flushTo.
+  bool bootPending = false;
   uint32_t intrEn = 0;        // TOP INTR_EN as this driver keeps it
   uint32_t baseEn = 0;        // bits enabled whenever we run (the underruns, when their status does not latch by itself)
   bool rawLatch = true;       // TOP INTR_STATUS latches the vsync with its enable off
@@ -915,6 +920,10 @@ class Flipper {
       scalerStaged = t.scale.scaled();
       videoStaged = t.video.scaled();
       ubwcStaged = t.ubwc;
+      if (bootPending) {   // the boot framebuffer's program is gone from the registers (taken, or written over): a caller sets shown after
+        bootPending = false;
+        slots.shown = slots.pending = -1;
+      }
       // The route check follows the program the pipes now hold (docs/drivers/dpu.md, increment 2): the staged video's, or the BGRA one.
       clearYuvBase();
       if (t.video.scaled()) {
@@ -1416,7 +1425,7 @@ class Flipper {
       t.base1 = smmu::slotIova(unsigned(s)) + uint32_t(ubwc->metaOffset);
       t.stride1 = uint32_t(ubwc->metaStride);
     }
-    if (s == slots.shown && current.video.scaled() == t.video.scaled() && current.ubwc == t.ubwc &&
+    if (s == slots.shown && !bootPending && current.video.scaled() == t.video.scaled() && current.ubwc == t.ubwc &&
         (!(cfg.cleanSkip || cursor || t.ubwc) || sameTarget(current, t))) {
       Latch c{};
       if (cursor) c = present(nullptr, 0, false, cursor, cursorResult);
@@ -2532,7 +2541,10 @@ class Flipper {
     }
     const overlay::CursorTarget *cursor = cursorStaged ? &cursorShown : nullptr;
     if (!frame) return present(nullptr, 0, false, cursor, nullptr);
-    return flushTo(current, scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0, cursor, nullptr);
+    // The boot framebuffer's program is what the registers hold and the caller holds as shown after a toBoot that did not latch:
+    // it is written again, never the frame that was on the panel before.
+    return flushTo(bootPending ? Target{} : current, scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0, cursor,
+                   nullptr);
   }
 
   // The streak takes one more drop (a suspended engine has none: its re-arm flips are counted apart).
@@ -2628,12 +2640,15 @@ class Flipper {
   // show the boot framebuffer. False: the give-up's own flush took it (flips suspended): the request stands.
   bool toBootDropped(const Latch &l)
   {
+    const char *what = "the flip back to the boot framebuffer did not latch";
     countDrop();
     char tail[56];
     tally(tail, sizeof tail);
     hw.note("recovery: the flip back to the boot framebuffer did not latch (flush %08x after %u us); %s", l.flush, l.us, tail);
-    if (rec.suspended()) return judged("the flip back to the boot framebuffer did not latch");
-    return rec.streak < missLimit() || !giveUp("the flip back to the boot framebuffer did not latch");
+    const bool stands = rec.suspended() ? judged(what) : rec.streak < missLimit() || !giveUp(what);
+    // The registers hold the boot framebuffer's program, not latched, and the pipes the frame shown until a frame start takes it.
+    bootPending = stands && state == State::ready;
+    return stands;
   }
 
   // The flip that took a suspended engine back latched.

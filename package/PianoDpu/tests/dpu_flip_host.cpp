@@ -1885,6 +1885,65 @@ static void testRecovery()
     CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.suspended() && r.f.slots.shown == -1 && !a.refs);
     r.hw.beforeFrame = {};
   }
+  {   // that flip did not latch twice: the registers hold the boot framebuffer's program and the pipes, until a frame start takes
+      // it, the frame shown. The caller holds the boot framebuffer as shown, so the next flip of that same surface is a flush
+      // (it was a reshow: Shown with nothing written, the panel a frame behind), and the settle of a later drop writes the boot
+      // framebuffer's program, never the frame that was on the panel before
+    Rig r;
+    CHECK(r.ready());
+    FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800), c(0x8d4000000ull, 2136ull * 12800);
+    PianoDpuFlipRequest q = req(&a);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.slots.shown == 0);
+    r.dpu.latchNever = true;
+    q = req(nullptr);
+    CHECK(r.f.request(q) == kPianoDpuFlipLatch && r.f.rec.streak == 1 && r.f.slots.shown == 0 && r.f.current.surface);
+    // a frame start takes the pending program: the boot framebuffer is on the panel. Software has not seen that latch: the
+    // window stays the one shown to it (never a victim), and the surface's next flip is a flush
+    r.dpu.latchNever = false;
+    r.hw.advance(9000);
+    CHECK(r.dpu.lastFetch[0] == kSplash && r.f.slots.shown == 0 && r.f.slots.victim(r.f.rec.held) != 0 && a.refs == 1);
+    unsigned flushes = r.dpu.flushWrites;
+    q = req(&a);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.dpu.flushWrites == flushes + 1 && r.f.st.reshows == 0 && r.f.rec.streak == 0);
+    CHECK(r.f.slots.shown == 0);
+    r.hw.advance(9000);
+    CHECK(r.dpu.lastFetch[0] == a.pages[0] && r.dpu.act(0, kSrc0Addr) == sm::slotIova(0) && !r.f.fsr());
+    // once more, with no frame start in between: the flip's program goes over the pending one, and a frame start shows the surface
+    r.dpu.latchNever = true;
+    q = req(nullptr);
+    CHECK(r.f.request(q) == kPianoDpuFlipLatch && r.f.rec.streak == 1);
+    r.dpu.latchNever = false;
+    flushes = r.dpu.flushWrites;
+    q = req(&a);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.dpu.flushWrites == flushes + 1 && r.f.rec.streak == 0);
+    r.hw.advance(9000);
+    CHECK(r.dpu.lastFetch[0] == a.pages[0] && !r.f.fsr());
+    // another surface after it is a flush as any other, and leaves nothing pending
+    q = req(&b);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.slots.shown == 1);
+    r.hw.advance(9000);
+    CHECK(r.dpu.lastFetch[0] == b.pages[0]);
+    // a flip back that does not latch, then a frame flip that does not either: its settle puts the boot framebuffer's program
+    // back (not b's); once it latches nothing is shown
+    r.dpu.latchNever = true;
+    q = req(nullptr);
+    CHECK(r.f.request(q) == kPianoDpuFlipLatch && r.f.rec.streak == 1);
+    r.dpu.latchNever = false;
+    r.f.cfg.missStreak = 4;
+    stallUntil(r, r.dpu.flushWrites + 2);   // the frame's flush is not taken, the settle's is
+    q = req(&c);
+    CHECK(r.f.request(q) == kPianoDpuFlipLatch && r.f.rec.streak == 2 && r.f.st.settled == 1 && r.f.rec.held == 0);
+    CHECK(!r.f.current.surface && r.f.slots.shown == -1 && r.f.slots.pending == -1);
+    r.hw.beforeFrame = {};
+    r.hw.advance(9000);
+    CHECK(r.dpu.lastFetch[0] == kSplash && !r.f.fsr());
+    q = req(&c);   // and c is flipped as any other frame: nothing of the pending program is left to take its place
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.slots.shown == 2);
+    r.hw.advance(9000);
+    CHECK(r.dpu.lastFetch[0] == c.pages[0] && !r.f.fsr());
+    r.f.revert("model done");
+    CHECK(!a.refs && !b.refs && !c.refs && !r.hw.liveCookies);
+  }
   {   // eight frames that each latch with an underrun give flips up at the eighth, with a cursor moving between them or the frame
       // shown requested again, exactly as with nothing between them
     for (unsigned between : {0u, 1u, 2u}) {
@@ -4128,6 +4187,35 @@ static void testUbwcRecovery()
     CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
     checkRestoredRgb(r, uint32_t(kSplash), true);
     CHECK(!data.refs && !rgb.refs);
+  }
+  {   // the flip back to the boot framebuffer does not latch, then a linear frame's flush does not either: the settle writes the
+      // boot framebuffer's program (what the caller holds as shown, never the compressed frame's). It latches with the decoder
+      // still on: the settle is not sound, the memory safety's (quarantined, off for the boot), not a drop that leaves flips on
+    Rig r;
+    r.f.cfg.ubwcScanout = true;
+    CHECK(r.ready());
+    const uint64_t vig1 = kMdp + kPipes[1].base;
+    FakeSurface surface(0x8d0000000ull, kUbwcBytes), linear(0x8e0000000ull, 2136ull * 12800);
+    auto u = ubwcRequest(&surface);
+    PianoDpuFlipRequest q;
+    CHECK(r.f.requestUbwc(u) == kPianoDpuFlipShown && r.f.ubwcStaged);
+    r.dpu.ignoredWrite = vig1 + kOpMode;   // the decoder's enable word is not taken from here on
+    r.dpu.latchNever = true;
+    q = req(nullptr);
+    CHECK(r.f.request(q) == kPianoDpuFlipLatch && r.f.ubwcStaged && r.f.rec.streak == 1);
+    r.dpu.latchNever = false;
+    stallUntil(r, r.dpu.flushWrites + 2);   // the frame's flush is not taken, the settle's is
+    q = req(&linear);
+    CHECK(r.f.request(q) == kPianoDpuFlipOff && r.f.state == State::failed && r.f.quarantined() && r.f.smmuOn);
+    CHECK(r.f.st.dropped == 1 && r.f.st.unsettled == 1 && r.f.rec.held == 0);
+    CHECK(r.hw.said("recovery: dropped: a flip did not latch") && r.hw.said("did not read back") && r.hw.said("B1b off for the boot"));
+    // quarantined: the revert's own flush found the decoder on too, so translation and windows stay until a latch confirms
+    CHECK(!r.hw.said("NOT settled") && surface.refs == 1 && linear.refs == 1);
+    r.hw.beforeFrame = {};
+    r.dpu.ignoredWrite = 0;
+    r.f.revert("model confirms a later latch");
+    CHECK(!surface.refs && !linear.refs && !r.hw.liveCookies && !r.f.smmuOn);
+    checkRestoredRgb(r, uint32_t(kSplash), true);
   }
 }
 
