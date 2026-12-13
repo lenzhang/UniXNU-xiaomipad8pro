@@ -71,6 +71,7 @@ struct HostPolicy {
   bool utmiAsPipe = true;       // QSCRATCH: the UTMI clock as the PIPE clock (high speed only; the QMP PHY stays off: H7)
   bool autoRetry = true;        // GUCTL.HSTINAUTORETRY (SUN's host session, after mainline dwc3's host/OTG init)
   bool resumeHsTerminations = true;   // GUCTL1.RESUME_OPMODE_HS_HOST for the loan (the board's snps,resume-hs-terminations)
+  bool hostField = true;              // GUCTL1[23:21] := 1 for the loan (Android dwc3-msm host value), for a DWC_usb31 above 1.70a
   bool clockGatingOff = true;         // GCTL.DSBLCLKGTNG for the loan when Linux's STAR 4846132 rule holds for this core
 };
 inline bool needsGctlSoftReset(uint32_t gsnpsid, uint32_t gversion)
@@ -84,6 +85,20 @@ inline bool needsDsblClkGtng(uint32_t gsnpsid, uint32_t gversion, uint32_t ghwpa
 {
   return (ghwparams1 & kGhwparams1PwrOptMask) != 0 && (ghwparams0 & kGhwparams0ModeMask) != kGhwparams0ModeGadget &&
          (gsnpsid >> 16) == kIpDwc31 && gversion == kDwc31Version200a;
+}
+// Android's gate for the GUCTL1 host-field write: GSNPSID family DWC_usb31 and GVERSION above 1.70a (0x31373029).
+inline bool needsGuctl1HostField(uint32_t gsnpsid, uint32_t gversion)
+{
+  return (gsnpsid >> 16) == kIpDwc31 && gversion > kDwc31Version170a;
+}
+// The word the host switch stores into GUCTL1: the loan's RESUME_OPMODE_HS_HOST bit when wanted, and GUCTL1[23:21] := 1 when the
+// gate holds; every other bit as read.
+inline uint32_t guctl1HostWord(uint32_t before, bool resumeBit, bool hostField)
+{
+  uint32_t v = before;
+  if (resumeBit) v |= kGuctl1ResumeOpmodeHsHost;
+  if (hostField) v = (v & ~kGuctl1HostFieldMask) | kGuctl1HostFieldValue;
+  return v;
 }
 inline bool knownIp(uint32_t gsnpsid)
 {
@@ -105,7 +120,7 @@ template <class Hal> bool setLoanBit(Hal &h, uint32_t off, uint32_t bit, unsigne
 
 struct CoreWords {
   uint32_t gctl = 0, gsts = 0, guctl = 0, gusb2 = 0, gusb3 = 0, gevntsiz = 0, dctl = 0, dsts = 0, qsGeneral = 0, qsHs = 0, qsSs = 0;
-  uint32_t guctl1 = 0;
+  uint32_t guctl1 = 0, guctl3 = 0;
 };
 template <class Hal> CoreWords readCoreWords(Hal &h)
 {
@@ -115,6 +130,7 @@ template <class Hal> CoreWords readCoreWords(Hal &h)
   w.gsts = h.rd(kDwc3 + kGsts);
   w.guctl = h.rd(kDwc3 + kGuctl);
   w.guctl1 = h.rd(kDwc3 + kGuctl1);
+  w.guctl3 = h.rd(kDwc3 + kGuctl3);
   w.gusb2 = h.rd(kDwc3 + kGusb2PhyCfg);
   w.gusb3 = h.rd(kDwc3 + kGusb3PipeCtl);
   w.gevntsiz = h.rd(kDwc3 + kGevntSiz);
@@ -135,6 +151,8 @@ struct SwitchResult {
   bool wasRunning = false, devHalted = false, csftrst = false, gctlReset = false, hostMode = false;
   bool ssOverrideCleared = false, hsOverrideCleared = false, utmiSelected = false, utmiPartial = false;
   bool resumeHsSet = false;      // GUCTL1.RESUME_OPMODE_HS_HOST read clear as found and was stored for the loan
+  bool hostFieldRule = false;    // GUCTL1[23:21]: Android's gate (DWC_usb31, GVERSION > 1.70a) holds for the words this core answered
+  bool hostFieldSet = false;     // ... and the switch stored the field (the return gives the whole word as found)
   bool clkGatingRule = false;    // GCTL.DSBLCLKGTNG: Linux's STAR 4846132 rule holds for the words this core answered
   bool clkGatingSet = false;     // ... and the switch stored the bit with the host role (the return gives the bit as found)
   uint32_t ghwparams0 = 0, ghwparams1 = 0;
@@ -169,7 +187,7 @@ template <class Hal> bool selectUtmiAsPipe(Hal &h, unsigned &stores, unsigned &g
 // PIPE domain has a clock); the device-side soft reset (DCTL.CSFTRST, as Linux's core init from a non-host role); GCTL.CORESOFTRESET
 // by the policy; the PHY suspend bits off; PRTCAPDIR = host (one GCTL write, with GCTL.DSBLCLKGTNG when Linux's STAR 4846132 rule
 // holds for this core: clear again at the return, where Linux's stays set for both roles) and HSTINAUTORETRY; GUCTL1.
-// RESUME_OPMODE_HS_HOST (the loan's bit, the same); GSTS.CURMOD read back as host.
+// RESUME_OPMODE_HS_HOST (the loan's bit, the same) and GUCTL1[23:21] := 1 (Android's host value; one GUCTL1 store); GSTS.CURMOD read back as host.
 template <class Hal> SwitchResult hostSwitch(Hal &h, const HostPolicy &policy)
 {
   using namespace pianohw;
@@ -256,8 +274,21 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, const HostPolicy &policy)
   r.clkGatingSet = r.clkGatingRule && policy.clockGatingOff && !(gctl & kGctlDsblClkGtng);
   wr(kGctl, (gctl & ~kGctlPrtcapMask) | kPrtcapHost << kGctlPrtcapShift | (r.clkGatingSet ? kGctlDsblClkGtng : 0));
   if (policy.autoRetry) wr(kGuctl, rd(kGuctl) | kGuctlHstInAutoRetry);
-  // After both soft resets (a core reset gives GUCTL1 its reset value) and with the core in the host role.
-  if (policy.resumeHsTerminations) r.resumeHsSet = setLoanBit(h, kGuctl1, kGuctl1ResumeOpmodeHsHost, r.stores);
+  // After both soft resets (a core reset gives GUCTL1 its reset value) and with the core in the host role. One store carries the
+  // loan's RESUME_OPMODE_HS_HOST bit and Android's GUCTL1[23:21] := 1 (a word that reads all ones, a bus fault, is never stored).
+  r.hostFieldRule = needsGuctl1HostField(r.gsnpsid, r.gversion);
+  {
+    const uint32_t before = rd(kGuctl1);
+    if (before != ~0u) {
+      const bool wantBit = policy.resumeHsTerminations && !(before & kGuctl1ResumeOpmodeHsHost);
+      const bool wantField = policy.hostField && r.hostFieldRule && (before & kGuctl1HostFieldMask) != kGuctl1HostFieldValue;
+      if (wantBit || wantField) {
+        wr(kGuctl1, guctl1HostWord(before, wantBit, wantField));
+        r.resumeHsSet = wantBit;
+        r.hostFieldSet = wantField;
+      }
+    }
+  }
   r.hostMode = waitBits(h, kDwc3 + kGsts, kGstsCurmodMask, 1, 10000, 100, &r.curmodUs);
   r.now = readCoreWords(h);
   if (prtcap(r.now.gctl) != kPrtcapHost) {
@@ -320,7 +351,7 @@ template <class Hal> BackResult backToDevice(Hal &h, const SwitchResult &sw, con
   wr(kGusb2PhyCfg, sw.found.gusb2);
   wr(kGusb3PipeCtl, sw.found.gusb3);
   wr(kGuctl, sw.found.guctl);
-  if (sw.resumeHsSet) wr(kGuctl1, sw.found.guctl1);
+  if (sw.resumeHsSet || sw.hostFieldSet) wr(kGuctl1, sw.found.guctl1);
   if (prtcap(rd(kGctl)) != kPrtcapDevice || !waitBits(h, kDwc3 + kGsts, kGstsCurmodMask, 0, 10000, 100, nullptr)) {
     b.why = "GCTL.PRTCAPDIR or GSTS.CURMOD does not read the device role";
     b.now = readCoreWords(h);

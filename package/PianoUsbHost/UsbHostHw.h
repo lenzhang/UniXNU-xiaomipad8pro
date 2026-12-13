@@ -79,6 +79,13 @@ constexpr uint32_t kIpDwc3 = 0x5533, kIpDwc31 = 0x3331, kIpDwc32 = 0x3332;   // 
 // snps,resume-hs-terminations (the sm8750 USB node does: the controller is paired with the M31 eUSB2 PHY, whose host-mode USB 2
 // L1/L2 resume needs it); it is never cleared again, for neither role.
 constexpr uint32_t kGuctl1 = 0xc11c, kGuctl1ResumeOpmodeHsHost = 1u << 10;
+// GUCTL1[23:21] (+0xc11c), Android dwc3-msm host value 1 (REA-android-usbhost-dock-1213.md section 1.2 step 13, dwc3-msm start_host: the
+// read-modify-write (GUCTL1 & 0xff1fffff) | 0x200000, run for a DWC_usb31 whose GVERSION is above 1.70a; the field's bit 21 is the park-mode
+// disable of this IP generation, mainline names only bits 16/17). GUCTL3 (+0xc60c, bit 16 = Android's USB2.0 retry disable, not written
+// here) is only read, so a live dump can score the second candidate of the REA.
+constexpr uint32_t kGuctl3 = 0xc60c;
+constexpr uint32_t kGuctl1HostFieldMask = 7u << 21, kGuctl1HostFieldValue = 1u << 21;
+constexpr uint32_t kDwc31Version170a = 0x31373029;   // the gate is GVERSION above this word (Android: > 0x31373029)
 // GCTL (+0xc110) bit 0 DSBLCLKGTNG (LNX core.c dwc3_core_setup_global_control, STAR 4846132): on a DWC_usb31 2.00a in host mode a
 // CSR read that coincides with a RAM clock-gating entry times out; clock gating off costs power and buys operation. dwc3 sets the
 // bit when GHWPARAMS1.EN_PWROPT is not "none", GHWPARAMS0.MODE is not "gadget only" (the hard-wired mode, not the role) and the

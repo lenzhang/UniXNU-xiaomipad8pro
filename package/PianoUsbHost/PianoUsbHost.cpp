@@ -763,6 +763,15 @@ const char *clkGatingWord(const SwitchResult &sw, const HostPolicy &policy)
   return (sw.now.gctl & kGctlDsblClkGtng) ? "set for the loan (clear before)" : "stored, does not read back";
 }
 
+// What the switch did about GUCTL1[23:21] (Android dwc3-msm host value 1; REA-android-usbhost-dock-1213.md; gated as Android gates it).
+const char *hostFieldWord(const SwitchResult &sw, const HostPolicy &policy)
+{
+  if (!policy.hostField) return "off (policy)";
+  if (!sw.hostFieldRule) return "not by the gate (family/version)";
+  if (!sw.hostFieldSet) return ((sw.now.guctl1 & kGuctl1HostFieldMask) == kGuctl1HostFieldValue) ? "1 as found (kept)" : "not set";
+  return ((sw.now.guctl1 & kGuctl1HostFieldMask) == kGuctl1HostFieldValue) ? "set to 1 for the loan" : "stored, does not read back";
+}
+
 bool hostSwitchLogged(SwitchResult &sw)
 {
   if (!gHostDeadline || nowMs() >= gHostDeadline) {
@@ -780,10 +789,11 @@ bool hostSwitchLogged(SwitchResult &sw)
            unsigned((f.qsSs & pianohw::kQsLane0PwrPresent) != 0),
        unsigned(utmiAsPipeBits(f.qsGeneral)), sw.csftrst ? "cleared" : "-", sw.csftrstUs, sw.gctlReset ? "pulsed 100 ms" : "not needed");
   note("host switch: now GCTL %08x (PRTCAPDIR %u) GSTS %08x (CURMOD %u after %u us) GUSB2PHYCFG %08x GUSB3PIPECTL %08x GUCTL %08x "
-       "GUCTL1 %08x; QSCRATCH general %08x hs %08x ss %08x; %u stores (%u QSCRATCH, each after the clocks read on): %s",
-       n.gctl, prtcap(n.gctl), n.gsts, n.gsts & 3u, sw.curmodUs, n.gusb2, n.gusb3, n.guctl, n.guctl1, n.qsGeneral, n.qsHs, n.qsSs,
+       "GUCTL1 %08x GUCTL3 %08x; QSCRATCH general %08x hs %08x ss %08x; %u stores (%u QSCRATCH, each after the clocks read on): %s",
+       n.gctl, prtcap(n.gctl), n.gsts, n.gsts & 3u, sw.curmodUs, n.gusb2, n.gusb3, n.guctl, n.guctl1, n.guctl3, n.qsGeneral, n.qsHs, n.qsSs,
        sw.stores, sw.glueStores, sw.ok ? "host mode" : sw.why);
-  note("host switch: GUCTL1.RESUME_OPMODE_HS_HOST %s; GCTL.DSBLCLKGTNG %s", resumeHsWord(sw, policy()), clkGatingWord(sw, policy()));
+  note("host switch: GUCTL1.RESUME_OPMODE_HS_HOST %s; GUCTL1[23:21] %s; GCTL.DSBLCLKGTNG %s", resumeHsWord(sw, policy()),
+       hostFieldWord(sw, policy()), clkGatingWord(sw, policy()));
   if (!sw.ok) stage(-10, sw.why);
   return sw.ok;
 }
