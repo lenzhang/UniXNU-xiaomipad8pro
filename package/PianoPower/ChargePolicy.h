@@ -294,6 +294,9 @@ typedef struct {
     uint64_t fcc_raise_ms;
     /* 9 V */
     uint8_t hv, hv_pps, hv_qc, hv_renegs, hv_checks;
+    /* the 9 V session in force (or being asked for, or withdrawn) stands on the firmware's source list and the measured bus, not on a
+     * decoded request: a PD source whose own request the observer cannot map (strict_list) */
+    uint8_t hv_list;
     /* charge/mipps2 ladder: the stage (PIANO_CHG_LAD_*), the source object position the voltage request in force was planned for
      * (0: none; the contract must confirm it), and requests refused because they named no advertised object (saturates) */
     uint8_t ladder, ladder_obj, ladder_refused;

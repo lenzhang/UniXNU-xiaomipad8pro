@@ -580,9 +580,36 @@ class ChargeLink {
     contractGeneration_ = c.generation;
     if (newlyRevoked) ppsContractRevoked_ = true;
     if (!lost && !changed && !newlyRevoked) return false;
-    cancelQueued(m);
+    // A notification alone (the PPM sends one per command completion, so four per status poll of ours) on an unchanged, still
+    // valid snapshot at 5 V: the decision that follows holds the session (ChargePolicy notify_hold) and step() drops any
+    // queued limit above its plan (unsafeBuckWrites). Cancelling here as well threw away every limit the last decision had
+    // queued whenever the firmware was slow to take it (captured 2026-12-13: 30 s at 100 mA beside a 3 A contract).
+    // A queued voltage request, a changed or lost snapshot and a session above 5 V are cancelled as before.
+    const bool notifyOnly = lost && !changed && !newlyRevoked && c.valid && c.notify_pending && !c.quarantined &&
+                            !c.connector_event && (m.source_aicl || cfg.hv_caps) && st.hv == PIANO_CHG_HV_OFF &&
+                            !queuedVoltage(m);
+    if (!notifyOnly) cancelQueued(m);
     requestDecision();
     return true;
+  }
+
+  bool queuedVoltage(const PianoMca &m) const
+  {
+    for (unsigned i = 0; i < m.queued; ++i) {
+      const auto &w = m.queue[i];
+      if (w.property == PIANO_MCA_PPS || w.property == PIANO_MCA_PD_FIXED || w.property == PIANO_MCA_QC_VOLT ||
+          w.property == PIANO_MCA_QC_PULSE) return true;
+    }
+    return false;
+  }
+
+  // MiPPS may start: the limits of the decision in force are in the firmware (nothing queued, in flight or unanswered), or
+  // 3 s have passed since the attach. The exchange keeps the firmware busy for 28 s (three captures, 2026-11-28 and 12-13)
+  // and on 12-13 no policy write got through in that time; what was not written before it started waited for its end.
+  bool authMayStart(const PianoMca &m, uint64_t now) const
+  {
+    if (!st.attached || now >= st.attach_ms + 3000) return true;
+    return decisions && !m.queued && !m.sent_write && !st.pending && st.icl_set && st.icl_set == plan.icl_ma;
   }
 
   int receiveContract(PianoMca &m, PianoChargeContract &c, uint64_t now, const uint8_t *data, uint32_t len)
@@ -622,7 +649,12 @@ class ChargeLink {
 
   static bool pdAuthenticated(const PianoMca &m, bool exchangeCurrent)
   {
-    return exchangeCurrent && piano_mca_has(&m, McaType) && m.value[McaType] == PIANO_CHG_T_PD_VERIFY &&
+    // The firmware's type after a passed exchange is PD PPS (11) on every capture of the Xiaomi original charger (2026-11-28,
+    // 2026-12-13); "PD verified" (12) was never reported. The proof is the exchange of this attachment and 0x21010 reading 1
+    // (Ubuntu: xiaomi_mca_authenticated has no type test, xiaomi_mca_adapter_verified adds the 0x21010 read); the type only has
+    // to be a PD one.
+    const int32_t type = piano_mca_has(&m, McaType) ? m.value[McaType] : -1;
+    return exchangeCurrent && (type == PIANO_CHG_T_PD || type == PIANO_CHG_T_PPS || type == PIANO_CHG_T_PD_VERIFY) &&
            piano_mca_has(&m, McaPdVerified) && m.value[McaPdVerified] == 1 &&
            piano_mca_has(&m, McaVerify) && m.value[McaVerify] == 0;
   }
@@ -678,6 +710,9 @@ class ChargeLink {
       } else {
         const int slot = piano_charge_write_slot(prop);
         if (slot >= 0) st.pending &= uint8_t(~(1u << slot));
+        // An unsent raise of the charge current is no raise in force: the next decision plans the row again, not one
+        // 300 mA thermal step per 30 s from the old value (fcc_target's dwell counts from a write that was planned).
+        if (prop == PIANO_MCA_FCC && m.queue[i].value > st.fcc_set) st.fcc_full = 0;
         // Cancellation is not a firmware refusal. An unsent stop alone
         // creates no right to lift a firmware-owned disable afterwards.
         if (prop == PIANO_CHG_ENABLE && !m.queue[i].value && !disableObligation_) st.disabled = 0;

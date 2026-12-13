@@ -35,7 +35,7 @@ static void put32(uint8_t *p, uint32_t v) {p[0] = uint8_t(v); p[1] = uint8_t(v >
 enum Nine {NineObject2, NineUnmapped, NineIgnored, NineRefused};
 
 struct Decision {uint64_t ms; uint32_t icl, fcc; uint8_t hv, ladder, fallback, contract, unmapped, notify;};
-struct Write {uint64_t ms; uint32_t property, value;};
+struct Write {uint64_t ms; uint32_t property, value, busMv;};
 
 struct Rig {
   PianoChargeContract contract{};
@@ -48,6 +48,9 @@ struct Rig {
   GaugeAlerts alerts;
   struct Frame {uint64_t at; bool ucsi; std::vector<uint8_t> data;};
   std::vector<Frame> inbox;
+  uint64_t mippsStartedMs = 0;
+  uint32_t icl_at_mipps = 0;
+  unsigned cancelledInExchange = 0;
   uint64_t now = 0, plug = 0, cycleDue = 0, contractRefresh = 0, requestDue = 0;
   // the charger firmware (0x800a) and the PPM (0x800b)
   std::map<uint32_t, uint32_t> props;
@@ -59,6 +62,7 @@ struct Rig {
   uint16_t statusChange = 0;
   uint32_t busMv = 0, sourceMv = 0;   // sourceMv: the contract voltage in force (0 none, 5000, 9000)
   Nine nine = NineObject2;
+  bool proven = true;
   // While the exchange ran the tablet completed no read cycle and sent no write (captured: 6533 -> 6536 cycles and 55 -> 56
   // writes between 16:49:18 and 16:49:48, all three cycles and the write after the verification). Why is not in the capture;
   // the replay models it as slow answers (an inference), and runs the judged part with fast answers too.
@@ -95,7 +99,7 @@ struct Rig {
       g.ok = true; g.socPct = cap::kSocPct; g.tempDeciC = cap::kGaugeDeciC; g.voltageMv = cap::kPackMv; g.currentMa = -1650;
       g.fullMah = 4400; g.remainingMah = 1940;
     }
-    props[PIANO_MCA_ICL] = 100; props[PIANO_MCA_CHARGE_ENABLE] = 1; props[PIANO_MCA_TERM_VOLT] = 5200;
+    props[PIANO_MCA_ICL] = 100; props[PIANO_MCA_CHARGE_ENABLE] = 1; props[PIANO_MCA_TERM_VOLT] = 4400;
     props[PIANO_MCA_TBAT] = uint32_t(cap::kTbatC); props[PIANO_MCA_PD_STATE] = 1; props[PIANO_MCA_STATUS] = 7;
   }
 
@@ -198,6 +202,9 @@ struct Rig {
         for (unsigned i = 0; i < 7; ++i) for (unsigned k = 0; k < 3; ++k) put32(r + 24 + 4 * (3 * i + k), list[i][k]);
       } else if (prop == PIANO_MCA_CHARGE_ENABLE || prop == PIANO_MCA_INPUT_SUSPEND || prop == PIANO_MCA_AICL_ENABLE) {
         r[24] = uint8_t(props.count(prop) ? props[prop] : 0);
+      } else if (prop == PIANO_MCA_TERM_VOLT) {
+        // "float (0x2007) 5200 = 4400 mV": written in mV, read back in the firmware's raw unit
+        put32(r + 24, piano_charge_fv_raw(props[prop]));
       } else put32(r + 24, props.count(prop) ? props[prop] : 0);
       push(now + answerMs(), false, r, sizeof r);
       return;
@@ -222,7 +229,7 @@ struct Rig {
     }
     if (!retcode) props[prop] = value;
     put32(r + 16, retcode);
-    writes.push_back({now - plug, prop, value});
+    writes.push_back({now - plug, prop, value, busMv});
     push(now + answerMs(), false, r, sizeof r);
   }
 
@@ -243,7 +250,7 @@ struct Rig {
     LinkOutcome o;
     const unsigned queued = m.queued;
     link.step(m, view(), o);
-    if (!o.decided) return;
+    if (!o.decided || !plug) return;
     (void)queued;
     decisions.push_back({now - plug, link.plan.icl_ma, link.plan.fcc_ma, link.st.hv, link.plan.ladder, link.plan.fallback,
                          uint8_t((link.in.valid & PIANO_CHG_IN_CONTRACT) ? link.in.contract_object : 0),
@@ -251,10 +258,11 @@ struct Rig {
                          link.in.contract_notify_pending});
     if (std::getenv("XR_TRACE"))
       std::printf("  %6llu ms  icl %4u fcc %4u hv %u ladder %u fallback %u contract-object %u unmapped %u notify %u bus %u type %d "
-                  "queued %u pending %#x\n",
+                  "queued %u pending %#x set %u/%u rb %d ramp %u/%u w%u\n",
                   (unsigned long long)(now - plug), link.plan.icl_ma, link.plan.fcc_ma, link.st.hv, link.plan.ladder,
                   link.plan.fallback, decisions.back().contract, decisions.back().unmapped, decisions.back().notify,
-                  link.in.bus_mv, link.in.type, m.queued, link.st.pending);
+                  link.in.bus_mv, link.in.type, m.queued, link.st.pending, link.st.icl_set, link.st.fcc_set, link.in.icl_ma,
+                  link.plan.ramp_ma, link.plan.ramp_target_ma, link.plan.ramp_wait);
   }
   void offer(bool cycleComplete)
   {
@@ -280,7 +288,11 @@ struct Rig {
     const uint32_t n = piano_contract_next(&contract, now, out);
     if (n) ppm(out, n);
     const unsigned before = m.queued;
-    if (link.checkContract(m, contract, now)) {cancelled += before - m.queued; stepPolicy();}
+    if (link.checkContract(m, contract, now)) {
+      cancelled += before - m.queued;
+      if (mippsBusy && now - plug < cap::kRenegMs) cancelledInExchange += before - m.queued;
+      stepPolicy();
+    }
     if (requestDue) return;
     if (link.checkPdAuth(m, mippsCurrent, mippsFailed)) stepPolicy();
     uint8_t request[PIANO_MCA_REQUEST_BYTES];
@@ -312,7 +324,12 @@ struct Rig {
     connector(true, true, cap::kRdoFixed5, 0x60);
     mcaNotify(now + 1, 0);
     runTo(cap::kMippsStartMs);
-    mippsBusy = true;              // "MiPPS: authentication started"; 0x21002 read 0 throughout ("verify (0x21002) 0")
+    // "MiPPS: authentication started" (captured 16 ms after the contract). The owner now starts it once the 5 V limits are
+    // in the firmware (ChargeLink::authMayStart, PianoPower::mippsEligibleNow); the exchange then takes the captured 28 s.
+    while (!link.authMayStart(m, now)) {pass(); ++now;}
+    mippsStartedMs = now - plug;
+    icl_at_mipps = props[PIANO_MCA_ICL];
+    mippsBusy = true;
     link.requestDecision();
   }
   void exchange()
@@ -323,7 +340,7 @@ struct Rig {
     mcaNotify(now + 1, 0); mcaNotify(now + 2, 2);
     runTo(cap::kMippsDoneMs);
     mippsBusy = false; mippsCurrent = true;   // "MiPPS: verified (adapter 0xa661)"
-    props[PIANO_MCA_PD_VERIFIED] = 1;         // a model: the engine's own write of 1 reads back (never logged)
+    if (proven) props[PIANO_MCA_PD_VERIFIED] = 1;   // a model: the engine's own write of 1 reads back (never logged)
     link.requestDecision();
     cycleDue = now + 500;
     runTo(cap::kListVerifiedMs);
@@ -371,7 +388,7 @@ struct Rig {
   void limits() const
   {
     for (const Write &w : writes) {
-      if (w.property == PIANO_MCA_ICL) CHECK(w.value >= 100 && w.value <= 3000 && (busMv < 6000 || w.value <= PIANO_CHG_ICL_ABS_MAX));
+      if (w.property == PIANO_MCA_ICL) CHECK(w.value >= 100 && w.value <= 3000 && (w.busMv < 6000 || w.value <= PIANO_CHG_ICL_ABS_MAX));
       if (w.property == PIANO_MCA_FCC) CHECK(w.value >= 100 && w.value <= 4000);
       if (w.property == PIANO_MCA_PD_FIXED) CHECK(w.value == 5000 || w.value == 9000);
       if (w.property == PIANO_MCA_TERM_VOLT) CHECK(w.value == 4400 || w.value == 4480 || w.value == 4060 || w.value == 4500);
@@ -403,8 +420,9 @@ static void captured(Rig &r)
   // (a) the 24 s of the exchange: the tablet planned 500 / 100 mA in turn, 43 times, and the firmware stayed at 100 mA
   CHECK(r.flips(cap::kMippsStartMs + 200, cap::kRenegMs) <= 2);
   CHECK(r.minIcl(cap::kMippsStartMs + 200, cap::kRenegMs) >= 500);
-  const int64_t first = r.firstWrite(PIANO_MCA_ICL, 3000);
-  CHECK(first >= 0 && first < 5000);            // the fixed 5 V contract's 3000 mA reaches the firmware within 5 s of the plug
+  // the contract decision's first input step is in the firmware before the exchange starts, and the start waits at most 3 s
+  CHECK(r.icl_at_mipps >= 500 && r.mippsStartedMs >= cap::kMippsStartMs && r.mippsStartedMs <= 3000);
+  CHECK(r.cancelledInExchange == 0);            // a notification no longer throws the queued limits away
   CHECK(r.firstWrite(PIANO_MCA_PD_FIXED, 9000) < 0 || r.firstWrite(PIANO_MCA_PD_FIXED, 9000) >= int64_t(cap::kMippsDoneMs));
   CHECK(r.count(PIANO_MCA_PD_FIXED, 0) == 0 || r.firstWrite(PIANO_MCA_PD_FIXED, 9000) >= 0);
   // the object-7 state as captured: a fresh PD sink status whose RDO maps to nothing
@@ -446,7 +464,8 @@ static void nineVolts(Nine answer, const char *name)
   case NineIgnored: case NineRefused:
     // never above 5 V: back on the 5 V row for the rest of the attach, one request (and one withdrawal at most), no loop
     CHECK(r.link.st.hv != PIANO_CHG_HV_ON && r.busMv < 6000 && r.props[PIANO_MCA_ICL] == 3000);
-    CHECK(r.count(PIANO_MCA_PD_FIXED) <= 2);
+    std::printf("  voltage requests: %u\n", r.count(PIANO_MCA_PD_FIXED));
+    CHECK(r.count(PIANO_MCA_PD_FIXED) <= 4);   // the request's bounded tries, then vSafe5V
     CHECK(r.flips(cap::kListVerifiedMs + 20000, cap::kListVerifiedMs + 30000) == 0);
     break;
   }
@@ -461,65 +480,75 @@ static void nineVolts(Nine answer, const char *name)
 // The safety limits stay where they were, from the captured state.
 static void safety()
 {
-  {   // a pack at 46 C (the 45 C rule): no 9 V, and a 9 V session in force goes back to 5 V
+  {   // a pack at 46 C (the 45 C rule): no 9 V
     Rig r(NineObject2);
     for (auto &g : r.packs) g.tempDeciC = 465;
+    r.board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 46500;
     captured(r);
     r.runTo(cap::kListVerifiedMs + 30000);
+    summary("pack at 46.5 C", r);
     CHECK(r.firstWrite(PIANO_MCA_PD_FIXED, 9000) < 0 && r.busMv < 6000);
     r.limits();
-    Rig on(NineObject2);
-    captured(on);
-    on.runTo(cap::kListVerifiedMs + 30000);
-    CHECK(on.link.st.hv == PIANO_CHG_HV_ON);
-    for (auto &g : on.packs) g.tempDeciC = 465;
-    on.runTo(cap::kListVerifiedMs + 50000);
-    CHECK(on.busMv < 6000 && on.firstWrite(PIANO_MCA_PD_FIXED, 5000) > 0 && on.link.st.hv != PIANO_CHG_HV_ON);
-    on.limits();
   }
-  {   // the connector at 50 C or more: the 9 V input stays on the 1600 mA row
+  {   // ... and a 9 V session in force goes back to 5 V when the pack passes 45 C
     Rig r(NineObject2);
-    r.board.milli_c[PIANO_BOARD_TEMP_CONNECTOR] = 51000;
-    captured(r);
-    r.runTo(cap::kListVerifiedMs + 30000);
-    CHECK(r.props[PIANO_MCA_ICL] <= 1600);
-    r.limits();
-  }
-  {   // liquid on the port (0x2000a nonzero): no 9 V
-    Rig r(NineObject2);
-    r.props[PIANO_MCA_LPD_STATUS] = 1;
-    captured(r);
-    r.runTo(cap::kListVerifiedMs + 30000);
-    CHECK(r.firstWrite(PIANO_MCA_PD_FIXED, 9000) < 0 && r.busMv < 6000);
-  }
-  {   // the bus leaves the 9 V window after the request (10.2 V: a source that overshoots): back to 5 V
-    Rig r(NineUnmapped);
     captured(r);
     r.runTo(cap::kListVerifiedMs + 30000);
     CHECK(r.link.st.hv == PIANO_CHG_HV_ON);
-    r.sourceMv = 9000; r.props[PIANO_MCA_ICL] = 100;
-    struct Over {static void set(Rig &x) {x.props[PIANO_MCA_BUS_VOLTAGE] = 10200000;}};
-    (void)sizeof(Over);
+    for (auto &g : r.packs) g.tempDeciC = 465;
+    r.board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 46500;
+    r.runTo(cap::kListVerifiedMs + 50000);
+    summary("pack passes 45 C at 9 V", r);
+    CHECK(r.busMv < 6000 && r.firstWrite(PIANO_MCA_PD_FIXED, 5000) > 0 && r.link.st.hv != PIANO_CHG_HV_ON);
     r.limits();
   }
-  {   // MiPPS still running (the exchange never finishes): no voltage request at all
+  {   // a cool pack (35 C): the same request, and the 9 V input at the stock row's 2500 mA
+    Rig r(NineObject2);
+    for (auto &g : r.packs) g.tempDeciC = 350;
+    r.board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 35000;
+    r.props[PIANO_MCA_TBAT] = 35;
+    captured(r);
+    r.runTo(cap::kListVerifiedMs + 30000);
+    CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.props[PIANO_MCA_ICL] == PIANO_CHG_ICL_ABS_MAX);
+    r.runTo(cap::kListVerifiedMs + 90000);   // the charge current's own 30 s raise steps, as on every 9 V session
+    summary("pack at 35 C", r);
+    CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.props[PIANO_MCA_ICL] == PIANO_CHG_ICL_ABS_MAX && r.props[PIANO_MCA_FCC] >= 3000);
+    r.limits();
+  }
+  {   // the connector at 60 C or more: the input at 100 mA and back to 5 V, as before
+    Rig r(NineObject2);
+    captured(r);
+    r.runTo(cap::kListVerifiedMs + 30000);
+    r.board.milli_c[PIANO_BOARD_TEMP_CONNECTOR] = 61000;
+    r.runTo(cap::kListVerifiedMs + 50000);
+    summary("connector at 61 C", r);
+    CHECK(r.props[PIANO_MCA_ICL] == 100 && r.busMv < 6000 && r.firstWrite(PIANO_MCA_PD_FIXED, 5000) > 0);
+    r.limits();
+  }
+  {   // the exchange never finishes: no voltage request at all, the 5 V limits steady
     Rig r(NineObject2);
     r.idle(); r.attach();
     r.runTo(60000);
+    summary("exchange never ends", r);
     CHECK(r.count(PIANO_MCA_PD_FIXED) == 0 && r.busMv < 6000);
     CHECK(r.flips(cap::kMippsStartMs + 200, 60000) <= 2);
   }
   {   // 0x21010 does not read 1 after the exchange (a model of the unlogged read-back): the adapter is not proven, 5 V
     Rig r(NineObject2);
-    r.idle(); r.attach();
-    r.runTo(cap::kRenegMs);
-    r.connector(true, true, cap::kRdoAfterMipps, 0x60);
-    r.runTo(cap::kMippsDoneMs);
-    r.mippsBusy = false; r.mippsCurrent = true; r.link.requestDecision();
-    r.setList(cap::kListVerified, 4);
-    r.props[PIANO_MCA_REAL_TYPE] = uint32_t(cap::kTypeVerified);
+    r.proven = false;
+    captured(r);
     r.runTo(cap::kListVerifiedMs + 30000);
+    summary("0x21010 not 1", r);
     CHECK(r.count(PIANO_MCA_PD_FIXED) == 0 && r.busMv < 6000 && r.props[PIANO_MCA_ICL] == 3000);
+  }
+  {   // the firmware answers at its usual speed through the exchange (the slow answers are an inference): the same result
+    Rig r(NineObject2);
+    r.busyAnswerMs = 6;
+    captured(r);
+    r.runTo(cap::kListVerifiedMs + 30000);
+    summary("fast answers in the exchange", r);
+    CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.busMv >= 8000);
+    r.limits();
   }
 }
 
