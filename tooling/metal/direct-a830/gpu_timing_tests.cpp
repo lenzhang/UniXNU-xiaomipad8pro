@@ -118,10 +118,12 @@ static void queue(std::span<const uint32_t> spirv, unsigned mode)
                       {UINT64_C(0x101000000), 128 << 20});
         auto pipeline = engine.compile(spirv);
         Engine::Batch batch;
-        for (unsigned i = 0; i < 3; ++i) {
+        // A timed primary outgrows the 2 KiB command slot. Bind data
+        // from that same slab and check it gets its own retention IB.
+        for (unsigned i = 0; i < 7; ++i) {
             Engine::Batch::Dispatch d{.pipeline = pipeline, .groups = {1, 1, 1}, .barrier_before = i == 2};
             for (unsigned j = 0; j < 3; ++j)
-                d.bindings.push_back({j, engine.allocate(4096), 0, 4096});
+                d.bindings.push_back({j, engine.allocate(2048), 0, 2048});
             batch.dispatches.push_back(std::move(d));
         }
         engine.submit(batch);
@@ -130,7 +132,9 @@ static void queue(std::span<const uint32_t> spirv, unsigned mode)
         CHECK(engine.queue_stats().backpressure == 1 && engine.wait(last));
         engine.submit(batch);
         CHECK(stats.ibs == 4 && stats.cche == 4 && stats.timestamps == 4);
-        CHECK(stats.idle == (mode == 1 ? 24u : mode == 2 ? 32u : 8u));
+        CHECK(stats.unretained_slabs == 0);
+        CHECK((primary.size() > 512) == bool(mode));
+        CHECK(stats.idle == (mode == 1 ? 24u : mode == 2 ? 48u : 8u));
         CHECK(bool(stats.counter_reads) == bool(mode));
         std::cout << engine.cache_stats().allocations << ' ' << stats.dwords << '\n';
         for (auto word : primary)

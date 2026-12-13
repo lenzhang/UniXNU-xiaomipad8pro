@@ -34,13 +34,13 @@ def run(setting, fold, directory):
     assert float(totals["inter_ib_gap_ms"]) == 0.33
     assert float(totals["span_ticks"]) / 19200 == float(totals["span_ms"])
     assert float(totals["cche_issue_ms"]) == 0.04
-    assert shader["launches"] == "12"
-    assert float(totals["shader_ms"]) == float(shader["total_gpu_ms"]) == 0.24
-    assert float(shader["p50_us"]) == 20
-    assert float(shader["mean_us"]) == (30 if mode == "1" else 20)
-    assert float(shader["max_us"]) == (40 if mode == "1" else 20)
-    assert int(shader["measured_groups"]) == (8 if mode == "1" else 12)
-    assert int(shader["pipelined_group_launches"]) == (8 if mode == "1" else 0)
+    assert shader["launches"] == "28"
+    assert float(totals["shader_ms"]) == float(shader["total_gpu_ms"]) == 0.56
+    assert float(shader["p50_us"]) == (40 if mode == "1" else 20)
+    assert float(shader["mean_us"]) == (70 if mode == "1" else 20)
+    assert float(shader["max_us"]) == (100 if mode == "1" else 20)
+    assert int(shader["measured_groups"]) == (8 if mode == "1" else 28)
+    assert int(shader["pipelined_group_launches"]) == (28 if mode == "1" else 0)
 
 
 with tempfile.TemporaryDirectory(dir=".") as tmp:
