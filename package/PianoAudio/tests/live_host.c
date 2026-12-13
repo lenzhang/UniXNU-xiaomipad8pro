@@ -73,6 +73,10 @@ struct World {
     int vote_on[4];                   // per hardware core: one owner (a second request of a held vote is a violation)
     unsigned prm_while_playing;       // duplex-hold1: PRM requests/releases of the VA clocks while the speaker stream graph runs
     int map_spk, map_mic;
+    // the live maps' extents [lo, hi) in the slice's physical addresses, per handle (0: H_SPK, 1: H_MIC). The ADSP refuses a MEM_MAP
+    // overlapping a live map with status 0x1 (pad1/pad2 2026-12-13: the Mic's whole-slice map, then every speaker map refused)
+    uint64_t map_lo[2], map_hi[2];
+    unsigned map_overlaps;
     // the speaker-protection pair (AudioSpkProt.h)
     int vi_open, vi_started, prot_dev_open, re25_sets, oob_cfgs;
     unsigned vbat_sets, live_gets;
@@ -353,6 +357,14 @@ static struct Answer *queue(uint64_t due_us, const GprPacket *r, const uint32_t 
     return a;
 }
 
+// The bytes [lo, lo + bytes) lie inside the live map of handle (the DSP reaches only what a live map of that handle covers).
+static int map_covers(uint32_t handle, uint64_t lo, uint32_t bytes)
+{
+    const int i = handle == H_SPK ? 0 : handle == H_MIC ? 1 : -1;
+    const int live_maps = i == 0 ? w.map_spk : i == 1 ? w.map_mic : 0;
+    return live_maps > 0 && lo >= w.map_lo[i] && lo + bytes <= w.map_hi[i];
+}
+
 // An out-of-band payload: the command header names an address in the slice (the region mapped at DMA_PHYS). Two parameter areas,
 // one per plan that stages before its first command names the payload: the speaker protection's and mic-ns1's own, each only with
 // its plan's map handle (H_SPK / H_MIC) — a payload of one in the other's area cannot be named.
@@ -373,6 +385,7 @@ static const uint8_t *oob_payload(const GprPacket *p)
         violate("an out-of-band payload outside its plan's parameter area or another map");
         return 0;
     }
+    if (!map_covers(handle, lo, bytes)) {violate("an out-of-band payload outside its handle's live map"); return 0;}
     return g_dma + (lo - DMA_PHYS);
 }
 
@@ -427,6 +440,7 @@ static void dsp_write(const GprPacket *p)
         violate("a WRITE of another buffer");
         return;
     }
+    if (!map_covers(H_SPK, address & 0xffffffffu, AUDIO_SPK_PERIOD_BYTES)) violate("a WRITE outside the speaker's live map");
     if (w.slot_busy[slot]) violate("a WRITE of a slot the DSP still has");
     w.slot_busy[slot] = 1;
     w.slot_offset[slot] = (uint32_t)offset;
@@ -491,6 +505,7 @@ static void dsp_read(const GprPacket *p)
         violate("a READ of another buffer");
         return;
     }
+    if (!map_covers(H_MIC, address & 0xffffffffu, period_bytes)) violate("a READ outside the Mic's live map");
     GprPacket r = {.dst_domain = GPR_DOMAIN_APPS, .src_domain = GPR_DOMAIN_ADSP, .src_port = p->dst_port, .dst_port = p->src_port,
                    .token = p->token, .opcode = AR_OP_READ_DONE};
     const uint32_t short_bytes[] = {1920, 1916, 960, 0, 4, 576};
@@ -555,6 +570,17 @@ static int dsp_send(void *ctx, const uint8_t *b, uint32_t n)
         w.failures_injected++;
         if (w.drop) return 0;   // lost: no answer will come
         status = w.fail_status;
+    }
+    if (!status && p.opcode == AR_OP_MEM_MAP) {
+        // the ADSP's own refusal of a region overlapping a live map (status 0x1, in milliseconds; pad2 2026-12-13 A/B)
+        const uint64_t lo = le32(p.payload + 8), hi = lo + le32(p.payload + 16);
+        for (int i = 0; i < 2; ++i)
+            if ((i ? w.map_mic : w.map_spk) > 0 && lo < w.map_hi[i] && w.map_lo[i] < hi) {
+                w.map_overlaps++;
+                violate("a MEM_MAP overlapping a live map (the ADSP refuses it with status 0x1)");
+                status = 1;
+                break;
+            }
     }
     if (!status) {
         if (!strcmp(line, "PRM REQ 0x202 6144000")) {
@@ -734,11 +760,16 @@ static int dsp_send(void *ctx, const uint8_t *b, uint32_t n)
     w.outstanding = 1;
     if (p.opcode == AR_OP_MEM_MAP && !status) {
         r.opcode = AR_OP_MEM_MAP_DONE;
-        // three maps from DMA_PHYS exist: the speaker periods (0x8000), the protection region (0x10000) — both H_SPK — and
-        // mic-ns1's slice map of the whole mapped slice (AUDIO_DMA_BYTES): H_MIC (payload: address lo/hi, then the bytes)
+        // two maps from DMA_PHYS exist: the speaker periods (0x8000) and the protection region (0x10000), both H_SPK (and the
+        // LPI speaker region's); every capture map (the periods at +64 KiB, mic-ns1's capture half) is H_MIC. The old mic-ns1 map of
+        // the whole slice (AUDIO_DMA_BYTES from DMA_PHYS) stays H_MIC, so the overlap check above names it (payload: address
+        // lo/hi, then the bytes)
         const uint32_t at = le32(p.payload + 8);
         const uint32_t h = (at == (uint32_t)DMA_PHYS && le32(p.payload + 16) != AUDIO_DMA_BYTES) ||
             at == (uint32_t)DMA_PHYS + AUDIO_DMA_LPI_SPEAKER ? H_SPK : H_MIC;
+        const int i = h == H_SPK ? 0 : 1;
+        if ((i ? w.map_mic : w.map_spk) > 0) violate("a second live map of one handle");
+        w.map_lo[i] = at; w.map_hi[i] = (uint64_t)at + le32(p.payload + 16);
         if (h == H_SPK) w.map_spk++; else w.map_mic++;
         queue(due, &r, &h, 1)->plan = 1;
         return 0;
@@ -2776,6 +2807,49 @@ static void testMicNsDuplex(void)
     CHECK(count_cmd("OPEN 0xb000003c", live_from()) == 1 && count_cmd("START 0xb000003c", live_from()) == 1);
     CHECK(logged("this start opens the Endfire device-pp") && logged("capture through the Endfire device-pp"));
 }
+// owner 12-13 (FINDINGS (9), pad2 A/B pad2-spk-ns-ab.txt): the Mic with the Endfire device-pp running FIRST, then a speaker start.
+// The device-pp plan maps only the capture half; the speaker's map (periods, or periods + protection parameter area) never overlaps
+// it, so the DSP model (which refuses an overlapping MEM_MAP with status 0x1, as the ADSP did) lets every speaker plan come up.
+static void mip_files(void);
+static int g_ns_spk_checked;
+static void ns_then_spk(uint32_t t)
+{
+    if (t == 100) device(0, 1);
+    w.amplitude = 10000;
+    if (t == 1500) device(1, 1);
+    w.sound_on = t >= 1500 && t < 8000;
+    if (t == 6000 && !g_ns_spk_checked) {   // the hook runs more than once per ms
+        CHECK(live.mic_state == LiveRunning && sh.mic_ns_active && live.spk_state == LiveRunning);
+        CHECK(w.map_spk == 1 && w.map_mic == 1);
+        // the two live maps: disjoint, the speaker's in the speaker half, the Mic's in the capture half
+        CHECK(w.map_hi[0] <= w.map_lo[1] || w.map_hi[1] <= w.map_lo[0]);
+        CHECK(w.map_lo[0] >= DMA_PHYS && w.map_hi[0] <= DMA_PHYS + AUDIO_DMA_MIC);
+        CHECK(w.map_lo[1] == DMA_PHYS + AUDIO_DMA_MIC && w.map_hi[1] == DMA_PHYS + AUDIO_DMA_BYTES);
+        g_ns_spk_checked++;
+    }
+    if (t == 8000) device(0, 1);
+    if (t == 9000) device(0, 0);
+}
+static void testMicNsThenSpeaker(void)
+{
+    for (int variant = 0; variant < 3; ++variant) {   // passthrough, protection, protection with MIPLAY
+        spk_reset();
+        if (variant) {spk_files(); g_spk = 1;}
+        if (variant == 2) {mip_files(); g_miplay = 1;}
+        ns_reset(); ns_files(); g_ns_on = 1;
+        g_ns_spk_checked = 0;
+        const struct Scenario sc = {10, 0, 0, 0, 11000, AudioPortsUbuntu, 1, ns_then_spk};
+        run(&sc);
+        CHECK(!w.violations && !w.map_overlaps && g_ns_spk_checked == 1);
+        CHECK(live.mic_starts == 1 && live.ns_starts == 1 && !live.ns_failed && live.spk_starts == 1);
+        CHECK(!live.prot_fallbacks && !live.mip_fallbacks && (variant ? live.prot_starts == 1 : !live.prot_starts));
+        CHECK(variant == 2 ? live.mip_starts == 1 : !live.mip_starts);
+        CHECK(w.sound_periods > 300 && w.mic_ok > 48000u * 5);
+        CHECK(!logged("status 0x1") && !logged("FALLBACK") && !logged("failure 1 of 3"));
+        ns_reset();
+        spk_reset();
+    }
+}
 static void ns_fallback(uint32_t t)
 {
     CHECK(!sh.mic_ns_active);   // no speculative activation even between the two START replies
@@ -4290,6 +4364,7 @@ int main(void)
     testMicClock();
     testMic();
     testMicNsDuplex();
+    testMicNsThenSpeaker();
     testMicNsFallback();
     testMicNsInstalled();
     testMicNsSwitch();

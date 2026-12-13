@@ -1252,8 +1252,10 @@ The new audio PD loader and graph transitions have host coverage. Hardware quali
   its PPTC store). The models ride out of band in the mapped parameter area (the MIPLAY way), the small tuning parameters go in
   band, packed into SET_CFGs (`spk_set_entries` reused); like `spk-prot.bin`, the file is pinned as PRIVATE at build time, staged
   by the image tools, never committed or printed.
-- **The plan**: the capture plan's shape with the device-pp inserted — map the audio slice (one MEM_MAP of the periods, the
-  parameter area and the capture periods; the sequence's single map handle stays the capture pump's), open mic device .. its
+- **The plan**: the capture plan's shape with the device-pp inserted — map the capture half (one MEM_MAP of
+  `[+64 KiB, +128 KiB)`: the capture periods and the device-pp parameter area; never the speaker half `[+0, +64 KiB)`, which the
+  speaker plans map themselves: the ADSP refuses a map overlapping a live one with status 0x1, which silenced every speaker start
+  while the Mic ran until 2026-12-13; the sequence's single map handle stays the capture pump's), open mic device .. its
   configuration and logger .. open device-pp (out of band) .. its parameters .. the MFC's format .. open capture stream (direct)
   .. its configuration and logger .. prepare mic, prepare device-pp, prepare capture .. the VA macro's DMIC route .. start mic,
   start device-pp, start capture; undone in exact reverse (the device-pp stopped and closed between the stream and the device).

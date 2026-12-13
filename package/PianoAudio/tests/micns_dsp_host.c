@@ -328,6 +328,12 @@ static uint32_t answer(const uint8_t *q, uint32_t n, uint8_t *out, uint32_t stat
                     mark_seen(le32(d + 16 + ats[b]), le32(d + 16 + ats[b] + 4), d + 16 + ats[b] + 16, sizes[b]);
         }
     }
+    if (p.opcode == AR_OP_MEM_MAP) {
+        // the capture half only: [+AUDIO_DMA_MIC, +AUDIO_DMA_BYTES), never the speaker half the speaker plans map while the Mic runs
+        const uint64_t at = le32(p.payload + 8) | (uint64_t)le32(p.payload + 12) << 32;
+        CHECK(at == g_dsp_base + AUDIO_DMA_MIC && le32(p.payload + 16) == AUDIO_DMA_BYTES - AUDIO_DMA_MIC);
+        CHECK(g_dsp_base + AUDIO_DMA_PARAM + AUDIO_DMA_PARAM_BYTES <= at);   // above the speaker protection's whole region
+    }
     if (p.opcode == AR_OP_MEM_MAP && !status) {r.opcode = AR_OP_MEM_MAP_DONE; w[0] = HANDLE; return gpr_encode(out, GPR_MAX_PACKET, &r, w, 4);}
     if (p.opcode == AR_OP_PRM_REQUEST) r.opcode = AR_OP_PRM_REQUEST_DONE;
     else if (p.opcode == AR_OP_PRM_RELEASE) r.opcode = AR_OP_PRM_RELEASE_DONE;
@@ -397,7 +403,7 @@ static void expected_up(char names[][128], unsigned *count)
     snprintf(names[n++], 128, "LPASS macro vote");
     snprintf(names[n++], 128, "LPASS digital codec vote");
     snprintf(names[n++], 128, "VA macro mclk 19.2 MHz (TX core mclk)");
-    snprintf(names[n++], 128, "map the audio slice (periods, parameter area, capture periods)");
+    snprintf(names[n++], 128, "map the capture half (capture periods, device-pp parameter area)");
     snprintf(names[n++], 128, "open mic device graph");
     snprintf(names[n++], 128, "mic device VA TX0 codec DMA");
     snprintf(names[n++], 128, "mic device logger");

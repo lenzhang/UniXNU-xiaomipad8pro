@@ -24,7 +24,7 @@
  * echo cancellation (the macOS side's VPIO substitutes, as without the device-pp).
  * Boot arg piano-audio-mic-ns (machdep.piano_audio_mic_ns), default 1 prefers hardware on the VA pair. =0 selects direct capture
  * (the same static ar_mic_live_steps, byte for byte; the rollback). =1 with a valid mic-ns.bin opens the device-pp subgraph
- * between the mic device and the capture stream: mapped slice (periods, parameter area, capture periods in one map), open mic
+ * between the mic device and the capture stream: the capture half mapped (capture periods and parameter area in one map), open mic
  * device .. its logger .. open device-pp (out of band) .. its parameters .. the MFC's format .. open capture stream (its open
  * payload carries no MIC_LOG link: the SPLITTER 0x46fb feeds its LOG 0x6020) .. prepare mic, prepare device-pp, prepare capture
  * .. the VA macro's DMIC route .. start mic, start device-pp, start capture; undone in reverse (the device-pp stopped between
@@ -99,8 +99,9 @@ typedef struct {
     ArMicPlan mic;                      /* ar_mic_defaults + the caller's geometry, owner and VA path (first: the sequence's
                                          * context casts to ArMicPlan, which the reused builders of AudioSequence.c read) */
     uint64_t dma_phys;                  /* the audio slice's physical base (the mic buffer's minus AUDIO_DMA_MIC) */
-    uint32_t dma_bytes;                 /* AUDIO_DMA_BYTES: one map covers the periods, the parameter area and the capture
-                                         * periods (the sequence has one map handle, the capture pump's) */
+    uint32_t dma_bytes;                 /* AUDIO_DMA_BYTES: one map covers the capture half [+AUDIO_DMA_MIC, +dma_bytes), the
+                                         * capture periods and the device-pp parameter area (the sequence has one map handle, the
+                                         * capture pump's); never the speaker half, which the speaker plans map themselves */
     const MicNs *ns;                    /* the parsed private file */
     uint32_t open_offset, open_bytes;   /* the device-pp GRAPH_OPEN payload in the parameter area */
     uint8_t order[MIC_NS_MAX_ENTRIES];

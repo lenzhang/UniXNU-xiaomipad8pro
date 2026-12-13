@@ -207,15 +207,17 @@ static uint32_t dcodec_on(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {r
 static uint32_t dcodec_off(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_vote(o, c, s->prm_port, t, AR_HW_DCODEC, 0);}
 static uint32_t mclk_on(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, AR_CLK_TX_CORE_MCLK, AR_VA_MCLK_HZ);}
 static uint32_t mclk_off(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, AR_CLK_TX_CORE_MCLK, 0);}
-/* the whole audio slice in one map (the sequence has one map handle: the capture pump's): the speaker's periods, the parameter
- * area and the mic's periods */
+/* the capture half of the slice in one map (the sequence has one map handle: the capture pump's): the mic's periods and the
+ * device-pp parameter area, [+AUDIO_DMA_MIC, +dma_bytes). Never the speaker half [+0, +AUDIO_DMA_MIC): the speaker plans map
+ * their own periods (and the protection's parameter area) there while the Mic runs, and the ADSP refuses a MEM_MAP that overlaps
+ * a live one with status 0x1 (2026-12-13: the Mic's old whole-slice map silenced every speaker start for the boot). */
 static uint32_t slice_map(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t)
 {
     const MicNsPlan *p = planp(s);
     uint64_t address;
     if (p->dma_phys % 4096u || p->dma_bytes < AUDIO_DMA_MIC_NS_PARAM + AUDIO_DMA_MIC_NS_PARAM_BYTES ||
-        ar_dsp_address(p->dma_phys, p->mic.stream_id, &address)) return 0;
-    return ar_map(o, c, s->port, t, address, p->dma_bytes);
+        ar_dsp_address(p->dma_phys + AUDIO_DMA_MIC, p->mic.stream_id, &address)) return 0;
+    return ar_map(o, c, s->port, t, address, p->dma_bytes - AUDIO_DMA_MIC);
 }
 static uint32_t slice_unmap(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return s->handle ? ar_unmap(o, c, s->port, t, s->handle) : 0;}
 #define GRAPH_CMD(name, op, sg) static uint32_t name(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, op, sg);}
@@ -293,6 +295,10 @@ int ar_mic_ns_plan_init(MicNsPlan *p, uint8_t *area, uint32_t area_bytes, const 
     if (p->mic.buffer_phys % 4096u || p->dma_phys % 4096u ||
         (uint64_t)p->dma_phys + AUDIO_DMA_MIC_NS_PARAM + AUDIO_DMA_MIC_NS_PARAM_BYTES > 0x100000000ull ||
         ar_dsp_address(p->dma_phys, p->mic.stream_id, &address)) return fail(why, "the slice is not DSP-addressable");
+    /* the capture periods inside the capture half's map, below the device-pp area (the map covers what the DSP reads into) */
+    if (p->dma_bytes < AUDIO_DMA_MIC_NS_PARAM + AUDIO_DMA_MIC_NS_PARAM_BYTES || p->mic.buffer_phys < p->dma_phys + AUDIO_DMA_MIC ||
+        p->mic.buffer_phys + p->mic.buffer_bytes > p->dma_phys + AUDIO_DMA_MIC_NS_PARAM)
+        return fail(why, "the capture periods are outside the capture half");
     mem_zero(p->chunk, sizeof p->chunk);
     p->chunks = p->oob_chunks = p->staged = 0;
     p->step_count = 0;
@@ -333,7 +339,7 @@ int ar_mic_ns_plan_init(MicNsPlan *p, uint8_t *area, uint32_t area_bytes, const 
     r |= add(p, "LPASS digital codec vote", dcodec_on, AR_OP_PRM_REQUEST, ArPrmDone, 0, dcodec_off, AR_OP_PRM_RELEASE, ArPrmDone, 0, 1, -1);
     r |= add(p, "VA macro mclk 19.2 MHz (TX core mclk)", mclk_on, AR_OP_PRM_REQUEST, ArPrmDone, 0, mclk_off, AR_OP_PRM_RELEASE,
              ArPrmDone, 0, 1, -1);
-    r |= add(p, "map the audio slice (periods, parameter area, capture periods)", slice_map, AR_OP_MEM_MAP, ArMapped, 0,
+    r |= add(p, "map the capture half (capture periods, device-pp parameter area)", slice_map, AR_OP_MEM_MAP, ArMapped, 0,
              slice_unmap, AR_OP_MEM_UNMAP, ArBasicResult, 0, 0, -1);
     r |= CMD_UNDO(p, "open mic device graph", open_mic, AR_OP_GRAPH_OPEN, close_mic, AR_OP_GRAPH_CLOSE);
     r |= CMD(p, "mic device VA TX0 codec DMA", mic_dev, AR_OP_SET_CFG);
