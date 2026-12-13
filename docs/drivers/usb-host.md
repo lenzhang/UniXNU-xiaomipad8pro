@@ -10,6 +10,40 @@ qualification. The native live loan currently uses USB 2. [Fix-image gate](#fix-
 default and was active on the November 27 disk check. The same day's `v131y12t-qual1` RAM check passed 66/66 exact transfers
 with zero driver drops. [Installed boot](../results-2026-11-27.md#installed-boot) · [RAM qualification](../results-2026-11-27.md#ram-qualification)
 
+## Ports suspended under their devices: the port power hold (2026-12-13; host-tested, not yet run with a device)
+
+**Symptom (a dock with a mouse, 2026-12-13, and every device since 2026-12-06).** The root ports connect and are reset, Address
+Device succeeds, and then the first `GET_DESCRIPTOR` fails: a 5 s timeout on the USB 2 port, a transaction error on the USB 3
+port, a Stop Endpoint command without an event, a host system error at the end. One second into the session both ports read
+enabled with the link in U3 (`PORTSC 0e000e63` and `0e001263`). The same USB 3 port reads U0 again (`0e001203`) once its device
+object has been destroyed. The SMMU, the rings and the PHY are fine: the No-Op self-test and Address Device pass.
+
+**Cause.** Apple's port resets its device with its power override on, then lifts the override and lowers its own request to its
+idle state (Suspended). By design the new `IOUSBHostDevice` has joined the power plane as a child of its port and asks for On, so
+the port stays On. Where a device lands in the power plane is the platform expert's `PMRegisterDevice`. This platform's expert has
+the base `IOPlatformExpert` behaviour: every device becomes a child of the root domain, whatever its nub (`ioreg -p IOPower` on
+the tablet is flat: every driver hangs directly below `IOPMrootDomain`). The port therefore has no power child, suspends the link
+a moment after the reset and is never asked for On again, while the device (On, below the root) starts its descriptor read.
+
+**Fix.** `PianoUsbHost` gives every `AppleUSBHostPort` below its nub (root ports and hub ports) one power child, `PianoUsbPortHold`,
+that asks for On with the input requirement an `IOUSBHostDevice` has (`kIOPMPowerOn`). It is registered from the port's publish
+notification, 100 ms or more before the first reset, in the order the device itself uses: `PMinit`, `port->addPowerChild`,
+`registerPowerDriver`, `changePowerStateToPriv`. The holds are dropped before the nub is terminated. [PortPowerHold.h](../../package/PianoUsbHost/PortPowerHold.h)
+
+| Step | Linux (`drivers/usb/core`) | Apple's stack on a Mac | Ours before | Ours now |
+|---|---|---|---|---|
+| Device joins power management | `usb_new_device`: runtime-active, usage count held, autosuspend disabled by default (`hub.c:2673-2681`) | the device is a power child of its port | the device is a child of the root domain | unchanged (the expert is not touched) |
+| Port after reset and enumeration start | stays resumed: no autosuspend unless user space enables it | stays On: the child asks for On | **falls to Suspended, U3 written** | stays On: the hold asks for On |
+| Port suspend | `usb_port_suspend` only from the device's own autosuspend (`hub.c:3519`) | when the device idles | under a device being enumerated | never while the loan runs (as Linux's default) |
+| Resume | `usb_port_resume` on demand | the device's request raises the port | never: nothing asks the port | not needed |
+
+Evidence on the tablet: one `port power hold: … kept On by a power child … [PianoUsbPortHoldV1]` line per port, `port power holds N`
+in the watch line, `PianoUsbPortHold` below each port in `ioreg -p IOPower`, both `PORTSC` words with the link state 0 while a
+device is connected, and no `SUSPENDED under its device` line. Not covered: the device objects' own idle policy still runs
+without a port below it in the power plane (a hub's device may count no active children); the ports stay in U0 regardless. The
+general alternative, a platform expert that builds Apple's power tree, changes the kernel and every driver's place in the
+plane; it stays a separate item.
+
 ## The source lease follows the firmware's VBUS (2026-12-06; host-tested)
 
 A UFP partner we power (an OTG adapter, a bus-powered hub) needs a source lease from PianoPower before PianoUsbHost releases

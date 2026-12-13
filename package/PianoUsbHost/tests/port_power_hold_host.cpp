@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // PortPowerHold.h: the port power state after an enumeration with and without a power child, on the real state table of this
 // collection's AppleUSBHostPort and the PORTSC values of the dock capture of 2026-12-13.
+//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. port_power_hold_host.cpp -o /tmp/port_power_hold_host && /tmp/port_power_hold_host
 #include "PortPowerHold.h"
 #include "../../include/tests/PianoUsbcDockCapture.h"
 #include <cassert>

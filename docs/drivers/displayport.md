@@ -15,6 +15,27 @@ keeps the port USB.
 The daily baseline uses PianoDpu flips, fixed 120 Hz dual-link panel scanout and Night Shift routing. Use those same panel
 and USB settings in the control and candidates. [Installed baseline](../results-2026-11-27.md#installed-v131y12u-esp-only-update-and-reboot-check) · [Support status](../STATUS.md)
 
+## The first real dock (2026-12-13): the port notifications carry pmic_glink type 2
+
+A dock with a monitor (DP alt mode, pin D: two DP lanes beside USB 3, mux 3) produced three notifications per plug: attach with
+HPD low, HPD high 1.8 s later, and a detach with mux 0. Every one has the pmic_glink header type 2 (`PMIC_GLINK_NOTIFY`). Four
+consumers accepted type 1 only, so nothing was admitted: the arbiter and `DpConnector` (fixed first), then the USB host's own PAN
+witness and PianoPower's PAN gate. The host matters for DP: once the arbiter records the PAN, the host's no-PAN admission closes,
+and without a PAN witness of its own the host loan was refused, which leaves pin D without the USB 3 route it shares.
+
+| Step | Linux | Ours before | Ours now |
+|---|---|---|---|
+| Dispatch a PAN | by owner and opcode only (`pmic_glink_altmode.c:631-649`) | header type 1 required in four places | types 1 and 2 everywhere |
+| Fields | orientation, mux, pin and HPD from the payload (`:580-617`) | same | same |
+| Mux 0 (no connection) | safe state, no route (`:471`, `:499`) | recorded as a PAN of the epoch | clears the plan's PAN: the next plain device is admitted |
+| Host role for a UFP partner | partner type alone (`ucsi.c:1346-1349`) | PAN path also wanted the USB flag | the flag, else the partner type |
+| QMP mode for pin D | `USB3DP`, with a USB PHY re-init when the mode changes (`phy-qcom-qmp-combo.c:4591`, `:5354`) | USB 3 first, DP joins live (mode 1 to 3, DP reset only) | unchanged: the end state is the same; the live step is unproven on the wire |
+| Acknowledge | `ALTMODE_PAN_ACK` per notification (`:508`) | same | same |
+
+Host tests replay the captured frames through the arbiter, the host gate, the PAN gate and the connector
+([fixture](../../package/include/tests/PianoUsbcDockCapture.h)). The wire stages after admission (the DIO4485 route, the DP PHY, AUX,
+training, the stream) are still unproven on hardware.
+
 ## Dock concurrency (stage C0, 2026-11-29; host-tested only)
 
 The DP live and stream profiles keep only their structural terms (`piano-dp=2 piano-dp-train=1 piano-dp-live=1`, no fake display; the
