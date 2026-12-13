@@ -2853,6 +2853,18 @@ static void testCursorRouteReasons()
   {
     Rig s;
     CHECK(readyCursor(s));
+    // A counter at the frame boundary reads total (2310 = 0x906 here): line 0 of the next frame, in lockstep with a slave at 0..12
+    // or at total itself; pad1 refused 316 cursor moves on exactly this read (2026-12-13).
+    const uint64_t line1 = kMdp + kIntfBase + kIntfStride + kIntfLineCount, line2 = kMdp + kIntfBase + 2 * kIntfStride + kIntfLineCount;
+    s.dpu.regs[line1] = 2310; s.dpu.regs[line2] = 2310;
+    CHECK(s.f.cursorRoute(&why));
+    s.dpu.regs[line2] = 3;
+    CHECK(s.f.cursorRoute(&why));
+    s.dpu.regs[line1] = 2309; s.dpu.regs[line2] = 2310;
+    CHECK(s.f.cursorRoute(&why));
+    s.dpu.regs[line2] = 2311;   // beyond the frame: still refused, named bond
+    CHECK(!s.f.cursorRoute(&why) && why.check == C::bond && why.read == 2311 && why.expected == 2310);
+    s.dpu.regs[line1] = s.dpu.regs[line2] = 0;
     s.dpu.lineGap = 100;   // both samples of the pair out of step: the route refuses, named bond
     CHECK(!s.f.cursorRoute(&why) && why.check == C::bond && why.read == 100 && why.expected == 0);
     s.dpu.lineGap = 0;

@@ -564,8 +564,11 @@ class Flipper {
     if (period % h) return fail(period, h);
     if (!(en & 1u)) return fail(en, 1);
     const unsigned total = period / h;
-    const unsigned a = intf(1, kIntfLineCount), b = intf(2, kIntfLineCount);
-    if (!(total > kPanelHeight && a < total && b < total)) return fail(a, total);
+    // A line counter reads 0..total inclusive: at the frame boundary it reads total (live pad1 2026-12-13: "bond: read 00000906
+    // expected 00000906", 316 cursor refusals, each a forced copy and a visible cursor flash). total is line 0 of the next frame.
+    const unsigned ra = intf(1, kIntfLineCount), rb = intf(2, kIntfLineCount);
+    if (!(total > kPanelHeight && ra <= total && rb <= total)) return fail(ra > total ? ra : rb, total);
+    const unsigned a = ra % total, b = rb % total;
     const unsigned phase = a >= b ? a - b : b - a;
     if (phase <= 12 || total - phase <= 12) return true;
     // The pair's counters advance one line every ~3.6 µs at 120 Hz, so one slow read pair (cpuidle
@@ -573,7 +576,9 @@ class Flipper {
     // these two reads past a few line times and tip the phase over the bound once. Like the
     // counter-stability double-read in DpuPanel.h, re-read the pair and refuse only if the second
     // sample is out of step too — the real lockstep bound is unchanged.
-    const unsigned a2 = intf(1, kIntfLineCount), b2 = intf(2, kIntfLineCount);
+    const unsigned ra2 = intf(1, kIntfLineCount), rb2 = intf(2, kIntfLineCount);
+    if (ra2 > total || rb2 > total) return fail(ra2 > total ? ra2 : rb2, total);
+    const unsigned a2 = ra2 % total, b2 = rb2 % total;
     const unsigned phase2 = a2 >= b2 ? a2 - b2 : b2 - a2;
     if (phase2 <= 12 || total - phase2 <= 12) return true;
     return fail(b2, a2);
