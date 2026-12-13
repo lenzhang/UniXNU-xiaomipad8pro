@@ -1499,6 +1499,8 @@ class PianoThermal : public IOService {
     bool perfMode, beyond, fullNow, highNow, envOn, clampNow, latchHolds, perfMax, loadTick, junctionTightened;
     int32_t busy[kDomains];
     ThermalInput thermal[kDomains];
+    unsigned limitBefore[kDomains];
+    BoostStep bootStep[kDomains];
   };
   struct CpuControlInputs {
     uint64_t inputNs, loadWindowNs;
@@ -1509,6 +1511,7 @@ class PianoThermal : public IOService {
     bool apply = false, bootBoost = false;
   };
   void cpuWiden(unsigned d, const CpuRequest &req, const CpuDomainPolicy &config);
+  void cpuThermalLimits(CpuDomainPolicy &config, const CpuControlInputs &inputs);
   CpuRequest cpuPlanDomain(unsigned d, const CpuDomainPolicy &config, const CpuControlInputs &inputs);
   void cpuControl(const Monitor &m, CpuDomainPolicy &config, const AndroidCpuInput &in,
                   const AndroidCpuSelection &selection, const CpuControlInputs &inputs);
@@ -3040,6 +3043,29 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   maxOptions_.bits = __atomic_load_n(&gPerfMaxOptions, __ATOMIC_ACQUIRE);
 }
 
+// Both clusters have been sampled. Resolve both junction ceilings before either request can use schedutil or a pin.
+[[clang::noinline]] void PianoThermal::cpuThermalLimits(CpuDomainPolicy &config, const CpuControlInputs &inputs)
+{
+  const uint64_t nowMs = config.now / 1000000ull;
+  const bool proportional = __atomic_load_n(&gPropJunction, __ATOMIC_ACQUIRE) != 0;
+  bool due[kDomains] = {};
+  for (unsigned d = 0; d < kDomains; ++d) {
+    if (!domainOk_[d]) continue;
+    Governor &g = governor_[d];
+    config.bootStep[d] = domain_[d].canSet
+        ? boostStep(nowMs, boostEndNs_ / 1000000ull, boostEnded_[d], boostClockReset_ || boostBackoff_.ended)
+        : BoostStep::none;
+    config.limitBefore[d] = g.limit();
+    g.setRiseMs(config.fullNow ? gArgs.fullRiseMs : gArgs.riseMs);
+    g.setProportionalJunction(proportional);
+    // A lower trip can require a step even between TSENS sweeps.
+    const bool overNewTrip = config.junctionTightened && config.thermal[d].hotExcessDeci >= 0;
+    due[d] = (inputs.sensorsDue || inputs.critical || overNewTrip) &&
+        (g.mode() >= CpuMode::fixed || config.bootStep[d] != BoostStep::none || boostRestore_[d]);
+  }
+  Governor::thermalPair(governor_, config.thermal, due, nowMs);
+}
+
 [[clang::noinline]] PianoThermal::CpuRequest PianoThermal::cpuPlanDomain(unsigned d, const CpuDomainPolicy &config,
                                                                         const CpuControlInputs &inputs)
 {
@@ -3051,17 +3077,8 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   Governor &g = governor_[d];
   // piano-cpufreq-boost: the sustained level (the thermal limit and the boost's own sticky thermal cap on top, in every mode)
   // until its end — its seconds, or the back-off's heat end, whichever is first — then once the mode's own
-  const BoostStep step = domain_[d].canSet
-      ? boostStep(nowMs, boostEndNs_ / 1000000ull, boostEnded_[d], boostClockReset_ || boostBackoff_.ended)
-      : BoostStep::none;
-  const unsigned limitBefore = g.limit();
-  g.setRiseMs(config.fullNow ? gArgs.fullRiseMs : gArgs.riseMs);
-  g.setProportionalJunction(__atomic_load_n(&gPropJunction, __ATOMIC_ACQUIRE) != 0);
-  // A lower trip can require a step now, even between TSENS polls. Only fresh polls can accrue cooling dwell.
-  const bool overNewTrip = config.junctionTightened && thermal[d].hotExcessDeci >= 0;
-  if ((inputs.sensorsDue || inputs.critical || overNewTrip) &&
-      (g.mode() >= CpuMode::fixed || step != BoostStep::none || boostRestore_[d]))
-    g.thermal(thermal[d], nowMs, &governor_[d ? 0u : 1u].junction());   // the other Oryon domain: package coupling
+  const BoostStep step = config.bootStep[d];
+  const unsigned limitBefore = config.limitBefore[d];
   publishJunction(d, g);
   if (step != BoostStep::none) {
     if (step == BoostStep::boost) {
@@ -3174,6 +3191,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   const uint64_t nowMs = now / 1000000ull;
   cpuJunctionInputs(m, config, critical);
   cpuUpdatePerfMax(config, nowMs, critical);
+  cpuThermalLimits(config, inputs);
   const auto power = config.power;
   const auto &busy = config.busy;
   const auto &thermal = config.thermal;
@@ -3289,7 +3307,8 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
 [[clang::noinline]] void PianoThermal::cpuConfigureDomain(unsigned d, const CpuDomainPolicy &config)
 {
   const auto &[now, launchNs, power, profile, pstate, scene, bk, battHeat, acFloorMhz, lpmCapMhz, boostLimitMilli,
-               perfMode, beyond, fullNow, highNow, envOn, clampNow, latchHolds, perfMax, loadTick, junctionTightened, busy, thermal] = config;
+               perfMode, beyond, fullNow, highNow, envOn, clampNow, latchHolds, perfMax, loadTick, junctionTightened, busy, thermal,
+               limitBefore, bootStep] = config;
   const uint64_t nowMs = now / 1000000ull;
   Governor &g = governor_[d];
   const perf::Skin &boostSkin = envOn ? envelopeSkin_ : skin_;

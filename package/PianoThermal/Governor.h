@@ -534,6 +534,24 @@ class Governor {
     return limit_ != before;
   }
 
+  // The two domains share one TSENS sweep. Update both local loops before either consumes a peer cap.
+  // A skipped domain accrues no cooling time. Faults and the uncoupled ladder keep their single-domain path.
+  [[gnu::noinline]] static void thermalPair(Governor (&g)[2], const ThermalInput (&in)[2], const bool (&due)[2], uint64_t nowMs)
+  {
+    bool couple[2] = {};
+    for (unsigned d = 0; d < 2; ++d) {
+      if (!due[d]) continue;
+      if (g[d].proportional_ && in[d].valid && !in[d].cut) {
+        g[d].junction_.update(in[d].hottestDeci, g[d].stages_, nowMs);
+        couple[d] = true;
+      } else {
+        g[d].thermal(in[d], nowMs);
+      }
+    }
+    for (unsigned d = 0; d < 2; ++d)
+      if (couple[d]) g[d].applyJunction(nowMs, &g[1 - d].junction_);
+  }
+
   // machdep.piano_cpufreq_prop_junction: the proportional loop (true) or the step-wise ladder (false). A switch starts the chosen
   // controller fresh from the current limit: the loop re-seeds on its next reading, the ladder steps from where the loop left it.
   void setProportionalJunction(bool on)
@@ -756,9 +774,14 @@ class Governor {
       return limit_ != before;
     }
     junction_.update(in.hottestDeci, stages_, nowMs);
+    applyJunction(nowMs, peer);
+    return limit_ != before;
+  }
+
+  void applyJunction(uint64_t nowMs, const junction::Loop *peer)
+  {
     junctionPermille_ = coupling_.apply(junction_, peer, nowMs);
     limit_ = uint8_t(junction::ceilingLevel(khz_, count_, junctionPermille_, junction_.useClampOpp(), clampKhz_));
-    return limit_ != before;
   }
 };
 

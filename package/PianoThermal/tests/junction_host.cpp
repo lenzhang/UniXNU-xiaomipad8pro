@@ -309,7 +309,7 @@ static int64_t driveUntil(Loop &l, int32_t t, uint64_t fromMs, uint32_t durMs, u
     g[d].setProportionalJunction(true);
   }
   const auto poll = [&](uint64_t ms) {
-    for (unsigned d = 0; d < 2; ++d) g[d].thermal(in[d], ms, &g[1 - d].junction());
+    Governor::thermalPair(g, in, {true, true}, ms);
   };
   in[hot] = {true, 29, 109, false, 979};
   poll(0);
@@ -329,8 +329,11 @@ static int64_t driveUntil(Loop &l, int32_t t, uint64_t fromMs, uint32_t durMs, u
   poll(10);
   CHECK(g[cool].limit() == cap);
   in[cool].valid = false;
+  in[hot].cut = true;
+  Governor::thermalPair(g, in, {false, false}, 12);
+  CHECK(g[cool].limit() == cap && g[hot].junction().lastMs() == 10);
   poll(15);
-  CHECK(g[cool].limit() == 0);
+  CHECK(g[cool].limit() == 0 && g[hot].limit() == 0);
 }
 
 [[gnu::noinline]] static void testGovernor()
@@ -457,12 +460,13 @@ static double clusterWatts(unsigned c, uint32_t khz, Load load)
     // the sustained load runs 8 s of every 10 (subtests and their gaps)
     const Load load = sustained == Load::all && ms % 10000 >= 8000 ? Load::idle : sustained;
     if (ms % pollMs == 0) {
+      ThermalInput in[2];
       for (unsigned c = 0; c < 2; ++c) {
-        ThermalInput in{true, 0, 0, false};
-        in.hottestDeci = int32_t(p.ts[c] * 10.0);
-        in.hotExcessDeci = in.hottestDeci - 950;
-        in.releaseExcessDeci = in.hottestDeci - 870;
-        g[c].thermal(in, ms, &g[c ? 0 : 1].junction());
+        const int32_t t = int32_t(p.ts[c] * 10.0);
+        in[c] = {true, t - 950, t - 870, false, t};
+      }
+      Governor::thermalPair(g, in, {true, true}, ms);
+      for (unsigned c = 0; c < 2; ++c) {
         if (g[c].limit() <= 3 && level[c] > 3 && c) ++r.floorTransitions;
         level[c] = g[c].limit();
       }
