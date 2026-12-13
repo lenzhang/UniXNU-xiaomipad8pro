@@ -14,9 +14,14 @@
  *   GATE     right before the SMC, with interrupts masked: work already handed to this CPU (its processor no longer idle), a signal
  *            already posted in its cpu_signal, or an interrupt already pending at its GIC CPU interface (ISR_EL1.I/F: what would end
  *            a WFI) sends it to WFI instead: WFI returns at once for those, which is the semantics the idle loop was built on.
- *   CEILING  a CPU_SUSPEND never waits longer than piano-cpuidle-ceiling-ms (100 ms) for its wake: when the CPU's next timer is
- *            further off, the virtual timer is armed at the ceiling for this one entry (XNU's timer_intr takes such an early pop
- *            and re-arms the real deadline). A wake lost inside CPU_SUSPEND then costs at most the ceiling instead of the boot.
+ *   CEILING  a CPU_SUSPEND never waits longer than piano-cpuidle-ceiling-ms (100 ms) for its wake: right before the SMC the
+ *            virtual timer is armed for this one entry at the ceiling, or at the CPU's next deadline when that comes sooner (XNU's
+ *            timer_intr takes such an early pop and re-arms the real deadline). A wake lost inside CPU_SUSPEND then costs at most
+ *            the ceiling instead of the boot. k27 0162: every entry arms it, a deadline already inside the ceiling, due or
+ *            absent included. On pad2 (K-0160, 2026-12-13) CPU 3's dispatch raced the gate's reading (state DISPATCHING,
+ *            SIGPdeferred posted with no IPI) while its deadline was inside the ceiling; 0150 left XNU's earlier arm alone and
+ *            that arm never woke the retained core (its timer count frozen 21.4 s, the boot guard's reset). A comparator written
+ *            right before the SMC is the only timer a CPU_SUSPEND counts on.
  *   BURST    ret only pays when the CPU stays idle for its min-residency (560 us E, 686 us P); a CPU woken again and again sooner
  *            (fork-join barriers, a dispatch storm) pays ret's 129-130 us exit on every wake. While at least
  *            piano-cpuidle-burst (5) of its last 8 idles were shorter than ret's residency, it idles in WFI.
@@ -39,6 +44,7 @@
 #define PIANO_IDLEWAKE_CEILING_MS_MAX       5000u   /* half the boot guard's 10 s tick */
 #define PIANO_IDLEWAKE_HISTORY              8u      /* idles remembered per CPU */
 #define PIANO_IDLEWAKE_BURST_DEFAULT        5u      /* of the last 8 shorter than ret's residency: WFI */
+#define PIANO_IDLEWAKE_MIN_TICKS            1u      /* k27 0162: the shortest ceiling armed (a deadline due or past) */
 
 /* piano_iw_gate's answers (the reason a CPU_SUSPEND became a WFI) */
 #define PIANO_IW_CLEAR      0   /* nothing pending: CPU_SUSPEND may go */
@@ -92,23 +98,31 @@ piano_iw_gate(bool not_idle, uint32_t signal, uint32_t sigp_disabled, uint64_t i
 }
 
 /*
- * The ceiling for one CPU_SUSPEND: the interval to arm the virtual timer with, or 0 to leave the timer as XNU armed it. HW_DEADLINE
- * is when the timer fires now (cpu_idle_pop when armed early for the idle latency, else rtcPop); CEILING the bound (0: none). A
- * deadline already inside the ceiling, or already due, is left alone.
+ * The ceiling for one CPU_SUSPEND (k27 0162): the interval to arm the virtual timer with right before the SMC, 0 only when no
+ * ceiling is configured (CEILING 0, the off switch). HW_DEADLINE is when XNU's timer fires now (cpu_idle_pop when armed early for
+ * the idle latency, else rtcPop; 0: none); MIN_TICK the shortest interval (0 is taken as 1). Always
+ * min(CEILING, max(MIN_TICK, HW_DEADLINE - NOW)): a deadline inside the ceiling is armed afresh at itself, one due or past at
+ * MIN_TICK (a new comparator edge at once), a zero one at the ceiling. Never past the deadline, never past the ceiling.
  */
 static inline uint64_t
-piano_iw_ceiling(uint64_t now, uint64_t hw_deadline, uint64_t ceiling)
+piano_iw_ceiling(uint64_t now, uint64_t hw_deadline, uint64_t ceiling, uint64_t min_tick)
 {
-	if (ceiling == 0 || hw_deadline <= now || hw_deadline - now <= ceiling) {
+	if (ceiling == 0) {
 		return 0;
 	}
-	return ceiling;
+	const uint64_t shortest = min_tick != 0 ? min_tick : 1u;
+	uint64_t interval = hw_deadline == 0 ? ceiling : hw_deadline > now ? hw_deadline - now : shortest;
+	if (interval < shortest) {
+		interval = shortest;
+	}
+	return interval < ceiling ? interval : ceiling;
 }
 
 /* What one bounded CPU_SUSPEND came back from */
 #define PIANO_IW_CEIL_NONE      0   /* no ceiling armed */
 #define PIANO_IW_CEIL_WOKEN     1   /* back before the ceiling: a real wake */
-#define PIANO_IW_CEIL_EXPIRED   2   /* the ceiling ended it with nothing waiting: an idle that would have gone on */
+#define PIANO_IW_CEIL_EXPIRED   2   /* the armed timer ended it with nothing waiting (the ceiling, or since k27 0162 also the CPU's
+                                     * own deadline armed afresh): the pop was taken */
 #define PIANO_IW_CEIL_RESCUED   3   /* the ceiling ended it with work waiting (a dispatch or a posted signal): a lost wake rescued */
 
 static inline int

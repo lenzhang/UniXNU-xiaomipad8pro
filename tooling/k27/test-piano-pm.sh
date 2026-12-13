@@ -15,6 +15,8 @@
 # k27 0087 changes the rpmh header (the wake set's commands ask for a response).
 # k27 0150 (piano_cpuidle_wake_policy.h: CPU_SUSPEND's wake guard: the gate before the SMC, the virtual-timer ceiling, the burst
 # hysteresis) the same way, and a check of the patch's kernel code (its mutants: tooling/k27/test-piano-cpuidle-wake.py).
+# k27 0162 changes that header (the ceiling arms the virtual timer on every CPU_SUSPEND, the pad2 K-0160 hang) and has its own
+# check of the patch (check-cpuidle-ceiling-patch.py; mutants in test-piano-cpuidle-wake.py).
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/piano-pm.XXXXXX")
@@ -30,7 +32,7 @@ for t in test_piano_pm_policy test_piano_s2idle_policy test_piano_sleep_next_pol
 done
 # (0062 adds the stray-SPI mask to 0061's header; 0086 adds piano_rpmh_sleep_policy.h, 0087 changes it: applied in order)
 for pair in 0061,0062:piano_pm_policy.h 0064:piano_s2idle_policy.h 0082:piano_sleep_next_policy.h 0086,0087:piano_rpmh_sleep_policy.h \
-    0088:piano_sleep_sched_policy.h 0140:piano_cpuidle_gate_policy.h 0150:piano_cpuidle_wake_policy.h; do
+    0088:piano_sleep_sched_policy.h 0140:piano_cpuidle_gate_policy.h 0150,0162:piano_cpuidle_wake_policy.h; do
   patches=()
   for n in $(echo "${pair%%:*}" | tr , ' '); do patches+=("$D"/patches/k27/"$n"-*.patch); done
   python3 "$D/tooling/k27/check-policy-header.py" "osfmk/arm64/${pair#*:}" "$S/${pair#*:}" "${patches[@]}"
@@ -40,6 +42,7 @@ done
 # the argument's level in force at once).
 python3 -I "$D/tooling/k27/check-cpuidle-gate-patch.py" "$D"/patches/k27/0140-*.patch
 python3 -I "$D/tooling/k27/check-cpuidle-wake-patch.py" "$D"/patches/k27/0150-*.patch
+python3 -I "$D/tooling/k27/check-cpuidle-ceiling-patch.py" "$D"/patches/k27/0162-*.patch
 # --kext: package/include/PianoPowerContract.h compiled as a kext (the k27 objects' recipe, -Werror), and with K27_KERNEL set
 # (a 0062 kernel) its imports resolved against that kernel.
 if [ "${1:-}" = --kext ]; then
