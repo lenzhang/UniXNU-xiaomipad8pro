@@ -221,6 +221,12 @@ before trying it. Run the clock, epoch, SVC and mutation fixtures against a stag
 0161 tree. For a linked collection, pass `tooling/kc/k0161-fileset-features.json`
 alongside the Step 3.6.26 manifest to `check-fileset-features.py`.
 
+Build new native kexts with the matching 0161 kernel recipes. Older
+[kext SDKs](../../tooling/k27/kext-sdk.md) carry their own signed-overflow
+instrumentation. Five private compatibility callbacks let those objects
+link and return on overflow without trapping. They are local section
+symbols, so an export-list comparison alone cannot verify them.
+
 ```sh
 python3 tooling/k27/test-piano-timebase.py "$XNU"
 python3 tooling/k27/test-piano-cpu-mutations.py "$XNU"
