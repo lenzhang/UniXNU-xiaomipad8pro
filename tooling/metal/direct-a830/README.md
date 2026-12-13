@@ -532,7 +532,11 @@ without introducing an index, input selects or backedges. Setting
 `PIANO_DIRECT_FOLD_TILE_EXPORTS=1` before startup opts large nested
 single-group bodies into one counted loop with straight-line components.
 Only the exact value `1` enables this. The native cache (v9) keys this
-option independently of payload packing. For multiple resident groups,
+option independently of payload packing. With folding off, an ISAM prefix
+can still promote a single-resident export from over the instruction
+cache limit to within it. Such an export retains its pre-promotion
+dispatch drain. Its instruction length and binary remain those of the
+selected shorter program. For multiple resident groups,
 when each edge differs only in available inputs, a counted loop selects
 those inputs and runs the original body
 for the interior or the corresponding active edge. A second closed
@@ -654,6 +658,61 @@ A prefix duration cannot identify one shader's execution time. The
 `dependencies` count excludes first launches. Its `explicit_barriers`
 subset includes boundaries requested by the encoder or a preceding blit.
 Logs missing the new fields contribute zero to these columns.
+
+## Hardware timing for Direct compute
+
+Set `PIANO_DIRECT_GPU_TIMING` before process startup. Unset, `0`, and
+unrecognized values use the ordinary IB, allocation and fence paths.
+The two diagnostic modes operate on validated primary compute IBs,
+including inline blit calls and both physical launches of a split grid.
+
+* `1` preserves the inter-dispatch waits and overlap. It measures the
+  group from its first launch to the next idle boundary. Each launch
+  contributes to the launch and issue counts. A group is charged once
+  to the last shader. Every participant in a multi-launch group counts
+  toward `pipelined_group_launches`. A row with zero measured groups
+  has no independent duration. Mean, lower median and maximum use the
+  measured groups, which can include multiple shader keys.
+* `2` also waits for idle immediately after every direct and indirect
+  launch. Use this mode for isolated launch-to-completion intervals.
+  It serializes the workload and changes overlap and cache behavior.
+
+On A830 the 19.2 MHz CP counter starts at dword register `0x08e7`.
+The 64-bit read uses two dwords and the 64B bit. See the pinned Mesa
+`a6xx.xml`, `adreno_pm4.xml` and `tu_query_pool.cc` counter barrier.
+A read waits for ME. Only an idle boundary followed by the Gen8
+`CP_BARRIER(1)` makes it a completion measurement. Both modes start
+after BR thread selection, inline the shared preamble, bracket its waits,
+time each EXEC and cache packet, and drain the final group and cache
+writeback. A CP memory-write wait precedes return to the kernel fence.
+Neither mode is suitable for scoring.
+
+The engine consumes only the contiguous prefix of verified retirements.
+Up to 24 MiB of mapped samples hold 3,145,728 counter reads. Smaller
+apertures or BO limits reduce capacity. A whole IB that would exceed
+sample or packet capacity ends recording. That IB and all later work
+use regular commands. The report lists skipped and invalid IBs.
+
+At exit the Metal singleton or standalone engine prints the top 30
+shader binaries to stderr. Set `PIANO_DIRECT_GPU_TIMING_OUT` to a
+writable path for the same summary with all rows as TSV. Use a separate
+file per process and engine. The key is the first 64 bits of the
+binary SHA-256 plus the reported resource fields. Times include packet
+and timestamp overhead. The inter-IB gap includes kernel framing and
+other work between samples. It cannot prove that other queues were idle.
+Shader drain and issue times are components of the shader interval.
+Cache time includes CCHE and cache-event issue plus idle waits directly
+following cache operations without active shaders. Asynchronous clean
+work can overlap a group drain in mode 1. Preamble and other state setup
+also contribute to the wall span.
+
+The host suite tests PM4, rollover, capped storage, grouping and output
+with simulated ticks. To run the optional native code size checks, set
+`PIANO_DIRECT_TEST_CAPTURE_DIR` to the local 1,944-call fixture directory.
+The four-digit numbered `.input` files use two length-prefixed header
+fields (chip, mask, grid part and reserved as four uint32 values, then
+a uint64 trap) followed by the AIR translation cache payload. These
+private compiler inputs are kept outside version control.
 
 ## NativeAdrenoMetal handoff
 

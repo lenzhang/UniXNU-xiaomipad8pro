@@ -1,0 +1,156 @@
+/* SPDX-License-Identifier: MIT */
+#include "GpuTiming.hpp"
+#include "PianoGpuInputs.h"
+#include "mock.hpp"
+#include "spirv_file.hpp"
+#include "RegisterPack.hpp"
+
+#include <algorithm>
+#include <cstdlib>
+#include <iostream>
+#include <stdexcept>
+
+using namespace piano::a830;
+using namespace piano::a830::detail;
+
+#define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (false)
+
+static void packets()
+{
+    const auto preamble = build_preamble();
+    // A minimal primary with a pipeline pair and a Turnip dependency.
+    // The end-to-end test below also uses the full dispatch encoder.
+    const std::vector<uint32_t> primary{
+        pm4_pkt7_hdr(CP_INDIRECT_BUFFER, 3), 0, 1, uint32_t(preamble.size()),
+        pm4_pkt7_hdr(CP_EXEC_CS, 4), 0, 1, 1, 1,
+        pm4_pkt7_hdr(CP_EXEC_CS, 4), 0, 2, 1, 1,
+        pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0), pm4_pkt7_hdr(CP_CCHE_INVALIDATE, 0),
+        pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0),
+        pm4_pkt7_hdr(CP_EXEC_CS_INDIRECT, 4), 0, 64, 2, 0,
+        pm4_pkt7_hdr(CP_EVENT_WRITE7, 1), CACHE_FLUSH7,
+        pm4_pkt7_hdr(CP_EVENT_WRITE7, 4), CACHE_CLEAN | CP_EVENT_WRITE7_0_WRITE_ENABLED, 0, 3, 1};
+    constexpr GpuRange memory{0x12fffffff8ull, 4096};
+    timing::Batch batch;
+    batch.shaders.resize(3);
+    auto result = primary;
+    CHECK(!timing::instrument(0, memory, primary, preamble, 4096, result, batch));
+    CHECK(result == primary && batch.points.empty());
+    for (unsigned mode : {1, 2}) {
+        CHECK(timing::instrument(mode, memory, primary, preamble, 4096, result, batch));
+        std::span<const uint32_t> stream(result);
+        std::vector<Packet> decoded;
+        while (!stream.empty())
+            CHECK(read_packet(stream, decoded.emplace_back()));
+        CHECK(decoded.front().id == CP_THREAD_CONTROL && decoded[1].id == CP_REG_TO_MEM);
+        CHECK(decoded.back().id == CP_WAIT_MEM_WRITES);
+        size_t reads = 0, waits = 0, launches = 0, cche = 0;
+        for (size_t i = 0; i < decoded.size(); ++i) {
+            const auto& p = decoded[i];
+            if (p.register_write)
+                continue;
+            if (p.id == CP_REG_TO_MEM) {
+                CHECK(p.payload.size() == 3 && p.payload[0] == (0x08e7u | (2u << 18) | (1u << 30)));
+                CHECK((p.payload[1] | (uint64_t(p.payload[2]) << 32)) == memory.address + 8 * reads);
+                ++reads;
+            } else if (p.id == CP_WAIT_FOR_IDLE) {
+                CHECK(decoded.at(i - 1).id == CP_REG_TO_MEM);
+                CHECK(decoded.at(i + 1).id == CP_BARRIER && decoded.at(i + 1).payload.size() == 1);
+                CHECK(decoded.at(i + 1).payload[0] == 1 && decoded.at(i + 2).id == CP_REG_TO_MEM);
+                ++waits;
+            } else if (p.id == CP_EXEC_CS || p.id == CP_EXEC_CS_INDIRECT) {
+                CHECK(decoded.at(i - 1).id == CP_REG_TO_MEM && decoded.at(i + 1).id == CP_REG_TO_MEM);
+                if (mode == 2 || launches == 0)
+                    CHECK((decoded.at(i + 2).id == CP_WAIT_FOR_IDLE) == (mode == 2));
+                ++launches;
+            } else if (p.id == CP_CCHE_INVALIDATE) {
+                CHECK(decoded.at(i - 1).id == CP_REG_TO_MEM && decoded.at(i + 1).id == CP_REG_TO_MEM);
+                ++cche;
+            }
+        }
+        CHECK(reads == batch.points.size() && cche == 1 && launches == 3);
+        CHECK(waits == (mode == 1 ? 6 : 8));
+        const auto total = result.size();
+        CHECK(timing::instrument(mode, {memory.address, reads * 8}, primary, preamble, total, result, batch));
+        CHECK(!timing::instrument(mode, {memory.address, reads * 8 - 1}, primary, preamble, total, result, batch));
+        CHECK(!timing::instrument(mode, {memory.address + 4, 4096}, primary, preamble, total, result, batch));
+        CHECK(!timing::instrument(mode, memory, primary, preamble, total - 1, result, batch));
+    }
+}
+
+static void aggregation()
+{
+    using P = timing::Point;
+    const timing::Shader a{5, 16, 8, 1024}, b{7, 12, 4, 0};
+    const timing::Batch group{{P::start, P::launch, P::issued, P::launch, P::issued, P::idle,
+                               P::cche, P::idle, P::launch, P::issued, P::idle, P::cache, P::end}, {a, b, a}};
+    constexpr uint64_t period = UINT64_C(1) << 48;
+    const std::array<uint64_t, 13> ticks{period - 384, period - 192, 0, 192, 384, 1728,
+                                         1920, 2112, 2304, 2496, 2688, 2880, 3072};
+    timing::Summary s;
+    s.add(group, ticks);
+    CHECK(s.span == 3456 && s.gap == 0 && s.ibs == 1 && s.invalid == 0);
+    CHECK(s.cache == 768 && s.cche == 192 && s.cache_wait == 384);
+    CHECK(s.shader == 2304 && s.drain == 1536);
+    CHECK(s.rows[a].launches == 2 && s.rows[a].pipelined == 1 && s.rows[a].ticks == 384);
+    CHECK(s.rows[a].issue == 384 && s.rows[b].issue == 192);
+    CHECK(s.rows[b].launches == 1 && s.rows[b].pipelined == 1 && s.rows[b].ticks == 1920);
+    auto later = ticks;
+    for (auto& t : later)
+        t = (t + 5376) % period;
+    s.add(group, later);
+    CHECK(s.span == 8832 && s.gap == 1920 && s.ibs == 2);
+    later[5] = later[4] - 1;
+    s.add(group, later);
+    later.fill(0);
+    s.add(group, later);
+    CHECK(s.invalid == 2 && s.ibs == 2 && s.rows[a].launches == 4);
+}
+
+// The mock only publishes the ticks when the fence retires. Exercise a
+// Busy retry and a shared tail wait, leaving the last IB for destruction.
+static void queue(std::span<const uint32_t> spirv, unsigned mode)
+{
+    MockPm4Stats stats;
+    std::vector<uint32_t> primary;
+    stats.capture = &primary;
+    {
+        Engine engine(make_counting_mock({.max_jobs = 2, .cached_coherent = true}, stats),
+                      {UINT64_C(0x101000000), 128 << 20});
+        auto pipeline = engine.compile(spirv);
+        Engine::Batch batch;
+        for (unsigned i = 0; i < 3; ++i) {
+            Engine::Batch::Dispatch d{.pipeline = pipeline, .groups = {1, 1, 1}, .barrier_before = i == 2};
+            for (unsigned j = 0; j < 3; ++j)
+                d.bindings.push_back({j, engine.allocate(4096), 0, 4096});
+            batch.dispatches.push_back(std::move(d));
+        }
+        engine.submit(batch);
+        engine.submit(batch);
+        auto last = engine.submit(batch);
+        CHECK(engine.queue_stats().backpressure == 1 && engine.wait(last));
+        engine.submit(batch);
+        CHECK(stats.ibs == 4 && stats.cche == 4 && stats.timestamps == 4);
+        CHECK(stats.idle == (mode == 1 ? 24u : mode == 2 ? 32u : 8u));
+        CHECK(bool(stats.counter_reads) == bool(mode));
+        std::cout << engine.cache_stats().allocations << ' ' << stats.dwords << '\n';
+        for (auto word : primary)
+            std::cout << std::hex << word << ' ';
+        std::cout << '\n';
+    }
+}
+
+int main(int argc, char** argv)
+{
+    try {
+        CHECK(argc == 4);
+        const auto mode = unsigned(std::atoi(argv[2]));
+        CHECK(timing::mode() == mode);
+        CHECK(piano_direct_fold_tile_exports_enabled() == (std::atoi(argv[3]) == 1));
+        packets();
+        aggregation();
+        queue(read_spirv(argv[1]), mode);
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

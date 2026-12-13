@@ -30,13 +30,14 @@ bool instrument(unsigned mode, GpuRange samples, std::span<const uint32_t> prima
                 std::vector<uint32_t>& output, Batch& batch);
 
 struct Row {
-    uint64_t launches = 0, pipelined = 0, ticks = 0, drain = 0;
+    uint64_t launches = 0, pipelined = 0, ticks = 0, drain = 0, issue = 0;
     std::vector<uint64_t> spans;
 };
 
 struct Summary {
     uint64_t ibs = 0, invalid = 0, span = 0, gap = 0, shader = 0, drain = 0;
     uint64_t cache = 0, cche = 0, cache_wait = 0, idle = 0, previous_end = 0;
+    bool contiguous = false;
     std::map<Shader, Row> rows;
 
     void add(const Batch&, std::span<const uint64_t> ticks);

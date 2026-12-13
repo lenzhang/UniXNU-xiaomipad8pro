@@ -137,21 +137,24 @@ void Summary::add(const Batch& batch, std::span<const uint64_t> ticks)
         throw std::logic_error("invalid timing sample range");
     for (size_t i = 1; i < ticks.size(); ++i) {
         if (delta(ticks[i - 1], ticks[i]) >= period / 2) {
+            contiguous = false;
             ++invalid;
             return;
         }
     }
     if (!delta(ticks.front(), ticks.back())) {
+        contiguous = false;
         ++invalid;
         return;
     }
-    if (ibs) {
+    if (contiguous) {
         const auto elapsed = delta(previous_end, ticks.front());
         if (elapsed < period / 2) {
             gap += elapsed;
             span += elapsed;
         }
     }
+    contiguous = true;
     ++ibs;
     previous_end = ticks.back();
     span += delta(ticks.front(), ticks.back());
@@ -169,6 +172,8 @@ void Summary::add(const Batch& batch, std::span<const uint64_t> ticks)
             group_ticks += elapsed;
         if (point == Point::launch) {
             ++rows[batch.shaders.at(next++)].launches;
+        } else if (point == Point::issued) {
+            rows[batch.shaders.at(next - 1)].issue += elapsed;
         } else if (point == Point::idle || point == Point::end) {
             if (next == first) {
                 const auto prev = batch.points[i - 1];
@@ -207,7 +212,7 @@ void Summary::print(FILE* out, unsigned mode, uint64_t completed, size_t limit)
             ms(shader), ms(drain), ms(cache), ms(cche), ms(cache_wait), ms(idle),
             mode == 2 ? "dispatch" : "group_last");
     fprintf(out, "shader_hash\tunits\tregs\tshared_bytes\tlaunches\ttotal_gpu_ms\tmean_us\tp50_us"
-                 "\tmax_us\tpipelined_group_launches\tmeasured_groups\tdrain_ms\n");
+                 "\tmax_us\tpipelined_group_launches\tmeasured_groups\tdrain_ms\tissue_ms\n");
     std::vector<decltype(rows)::value_type*> sorted;
     for (auto& entry : rows)
         sorted.push_back(&entry);
@@ -218,9 +223,9 @@ void Summary::print(FILE* out, unsigned mode, uint64_t completed, size_t limit)
         std::sort(spans.begin(), spans.end());
         const size_t n = spans.size();
         fprintf(out, "%016" PRIx64 "\t%u\t%u\t%u\t%" PRIu64 "\t%.6f\t%.3f\t%.3f\t%.3f\t%" PRIu64
-                     "\t%zu\t%.6f\n", key.hash, key.units, key.regs, key.shared, row.launches, ms(row.ticks),
+                     "\t%zu\t%.6f\t%.6f\n", key.hash, key.units, key.regs, key.shared, row.launches, ms(row.ticks),
                 n ? row.ticks / ticks_per_us / n : 0, n ? spans[(n - 1) / 2] / ticks_per_us : 0,
-                n ? spans.back() / ticks_per_us : 0, row.pipelined, n, ms(row.drain));
+                n ? spans.back() / ticks_per_us : 0, row.pipelined, n, ms(row.drain), ms(row.issue));
     }
 }
 
