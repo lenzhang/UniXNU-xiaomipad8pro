@@ -8,7 +8,7 @@ RAM window).
 
   make-piano-adt.py OUTPUT.adt --unique-chip-id HEX [--data] [--trust] [--addon] [--dtb-out FILE] [--psci-method smc|hvc] [--no-gop-display]
                     [--ram 8g|12g|16g] [--bt-address-file FILE | --no-bt-address] [--hw-serial HEX]
-                    [--wifi-address-file FILE | --no-wifi-address]
+                    [--wifi-address-file FILE | --no-wifi-address] [--unit-identity FILE]
 
 --ram NAMES selects only the legacy static line of that capacity (a fixture ADT, or the static values an FD before 0006 uses; 8g,
 12g, 16g). It does not select the memory a 0006 FD uses: the live FDT/UEFI probe replaces the static run, window request and /pram
@@ -39,11 +39,20 @@ probes and replaces them on a new FD, so only a new ADT on an old FD uses them, 
   piano-hw-serial (default env PIANO_HW_SERIAL; absent or empty: no property, PianoDwc3 keeps its legacy shared identity). PianoDwc3
   derives the gadget's USB serial "PIANO<serial>", the per-unit NCM MACs and (with the host tools) the /30 IPv4 from it
   (docs/drivers/usb-device-debug.md multi-unit section).
+--unit-identity FILE: a unit's Mac identity file (docs/identity.md section 10; tooling/identity/gen-unit-identity.py writes
+  ~/.config/piano/<hw-serial>/mac-identity.toml, never committed). The root string serial-number takes the file's (10 or 11 letters
+  and digits: Apple's randomized serials have 10; --serial-number has the same rule and must agree when both are given), the root
+  string mlb-serial-number its 17 (what libMobileGestalt reads for MLBSerialNumber), and /chosen string piano-unit-rom its 6
+  bytes as 12 hex digits (a later userland step writes the NVRAM ROM from it). A malformed value is refused without being echoed.
+  The file's platform-uuid is checked but not placed: IOPlatformUUID is no ADT property here. The kernel derives it from /chosen
+  unique-chip-id and chip-id (IOPlatformExpertDevice::generatePlatformUUID), and unique-chip-id also keys the key store's
+  wrapping and the NativeAES device keys, so it does not change. Without the flag the ADT is byte for byte what it was.
 Environment: UNIXNU_RESEARCH (default ~/Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research).
 """
 import argparse
 import contextlib
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -82,6 +91,7 @@ from adt_memory_plan import add_memory_plan_placeholders  # noqa: E402
 # osfmk/kern/debug.h). tooling/adt/test-adt-panic-pram.py audits all of this. With --ram the base is the SKU's
 # (its DDR run top less 2 MiB: ram_profiles.Profile.pram_base) and the arithmetic above holds per row.
 PRAM_BASE, PRAM_SIZE = 0xbffe00000, 0x100000
+SERIAL_NUMBER = re.compile(r'[A-Za-z0-9]{10,11}')   # --serial-number and the identity file's serial-number
 # dts/piano.dts memory@8c0000000: the 16 GB unit's hole-free run, reg = <address 2 cells, size 2 cells>.
 MEMORY_NODE = '/memory@8c0000000'
 DTS_REG = (0x8, 0xc0000000, 0x3, 0x40000000)
@@ -205,8 +215,11 @@ def main():
     p.add_argument('--root-volume-uuid', default=os.environ.get('PIANO_ROOT_VOLUME_UUID'))
     p.add_argument('--systemos-uuid', default=os.environ.get('PIANO_SYSTEMOS_UUID'))
     p.add_argument('--serial-number', default=os.environ.get('PIANO_MACOS_SERIAL'),
-                   help='the unit macOS serial for / (the identity table holds the line\'s shared make-up one; '
-                        'PIANO_MACOS_SERIAL is the per-serial env override, MULTICONFIG.md section 4.1)')
+                   help='the unit macOS serial for /, 10 or 11 alphanumeric characters (the identity table holds the line\'s '
+                        'shared make-up one; PIANO_MACOS_SERIAL is the per-serial env override, MULTICONFIG.md section 4.1)')
+    # A unit's Mac identity file (docs/identity.md section 10): its serial, MLB and ROM in the ADT. --unit-identity is also
+    # where the 10-character serial comes from; --serial-number above takes one too.
+    p.add_argument('--unit-identity', type=Path, help="a unit's Mac identity file (docs/identity.md section 10)")
     # The unit's ABL fastboot serial (the per-unit hardware id): /chosen piano-hw-serial, read by PianoDwc3 for its per-unit
     # USB serial and NCM MACs (docs/drivers/usb-device-debug.md multi-unit section). Empty or absent (PIANO_HW_SERIAL unset):
     # no property, the legacy shared identity, as always in the VM.
@@ -235,10 +248,26 @@ def main():
         config['payload']['adt']['root_match_volume_uuid'] = a.root_volume_uuid.upper()
     if a.systemos_uuid:
         config['adt']['chosen']['string']['owner-systemos-uuid'] = a.systemos_uuid.upper()
+    # 10 (Apple's randomized serials) or 11 letters and digits: tooling/identity/unit_identity.py's rule, repeated here because
+    # a tree may stage this script alone (tooling/adt/test-ram-profiles.py). The value is not echoed: it is a unit's serial.
+    if a.serial_number and not SERIAL_NUMBER.fullmatch(a.serial_number):
+        raise SystemExit('--serial-number: an IOPlatformSerialNumber is 10 or 11 alphanumeric characters')
     if a.serial_number:
-        if not (len(a.serial_number) == 11 and a.serial_number.isalnum()):
-            raise SystemExit(f'--serial-number {a.serial_number!r}: an IOPlatformSerialNumber is 11 alphanumeric characters')
         config['adt']['root']['string']['serial-number'] = a.serial_number
+    unit = None
+    if a.unit_identity:
+        # The formats live in tooling/identity/unit_identity.py, loaded only here for the same reason as above.
+        sys.path.insert(0, str(DEVICE / 'tooling/identity'))
+        import unit_identity
+        try:
+            unit = unit_identity.load(a.unit_identity)
+        except ValueError as error:
+            raise SystemExit(str(error))   # names the file, the key and the rule, never the value
+        if a.serial_number and a.serial_number != unit['serial-number']:
+            raise SystemExit('--serial-number and --unit-identity give two serial-numbers: pass one')
+        config['adt']['root']['string']['serial-number'] = unit['serial-number']
+        config['adt']['root']['string']['mlb-serial-number'] = unit['mlb-serial-number']
+        config['adt']['chosen']['string']['piano-unit-rom'] = unit['rom']
     if a.hw_serial is not None:
         a.hw_serial = a.hw_serial.strip().lower()
         if a.hw_serial:
@@ -292,6 +321,7 @@ def main():
           f'{", with universal memory-plan placeholders"}'
           f'{", with /chosen piano-extra-ram" if a.extra_ram else ""}'
           f'{f", with /chosen piano-hw-serial {a.hw_serial}" if a.hw_serial else ""}'
+          f'{", with the unit Mac identity (serial-number, mlb-serial-number, /chosen piano-unit-rom)" if unit else ""}'
           f'{f", with the RTC-invalid clock floor {a.clock_floor}" if a.clock_floor is not None else ""}')
     if profile.run != DTS_RUN:
         # 16g is the DTS's own geometry: its line stays as it always was; another SKU (or the universal ADT's old-FD fallback)
