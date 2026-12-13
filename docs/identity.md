@@ -420,8 +420,9 @@ dictionary: a record outside the reviewed set that has a value makes the bank's 
 same call also queues reviewed values"), and the two identity values never reach the disk: checked on the host with the codec itself,
 a bank that adds `MLB` and `ROM` to a reviewed `SystemAudioVolume` projects to one with the volume and neither of them. XNU takes the
 image as current whatever the write answered (`IONVRAMCHRPHandler.cpp:733-744`), so the battery history, the volume and the brightness
-keep persisting as before. Making that answer `Success` would mean putting the two names on the reviewed set: a Path B policy decision,
-not taken here.
+keep persisting as before, and the qualification kit is not misled: it accepts a command error from its `nvram -s` and judges by the
+controller's receipt (`tooling/persist/qualify_nvram_pathb.py:738-754`). Making that answer `Success` would mean putting the two
+names on the reviewed set: a Path B policy decision, not taken here.
 
 **What it does not do.** An NVRAM reset by root (`nvram -c`, which sets `ResetNVRam`) removes both until the next boot: XNU's reset
 flushes the common partition (`IONVRAM.cpp:1814-1826`) and the stand-in runs once. On a kernel without the options routing it sets
