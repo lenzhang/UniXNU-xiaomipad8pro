@@ -5,6 +5,7 @@
 #include "A830Recovery.h"
 #include "Adreno830Board.h"
 #include "Sm8750Tsens.h"
+#include <stddef.h>
 
 /* GPU frequency governor, thermal cap and the run-time service thread of the A830 (ARCHITECTURE 4.16, 5.3.6,
  * IMPLEMENTATION_PLAN M11; M13 d for the ACD ceiling).
@@ -401,6 +402,12 @@ uint32_t adreno830_dcvs_boost_requests(void);
 /* gpu-boost342c: out[0] GPU busy ns, out[1] busy ns at the lowest level, out[2] submissions, out[3] bursts begun, out[4] submissions
  * inside a burst at the lowest level, out[5] bursts sent to the top. 0 before the DCVS runs (out zeroed). */
 int adreno830_dcvs_busy(uint64_t out[6]);  /* a swap that missed its target TE by late_us */
+/* UniXNU-piano (2026-12-13, REA-a830-submit-timing-1213): machdep.piano_gpu_cp_timing. The line of the CP-side timing's window
+ * (A830CpTiming.h: submit-to-start, cp-exec, fence-drain and signal over the last 256 framed submissions, with the counter's
+ * relation to mach time): NUL-terminated in out, its length without the NUL; 0 before the fence started or when it does not fit.
+ * The reset starts the window and the counters over (the relation stays). Any thread. */
+size_t adreno830_cp_timing_line(char *out,size_t bytes);
+void adreno830_cp_timing_reset(void);
 void adreno830_dcvs_underruns(uint32_t total);     /* cumulative MDP INTF1 underruns (INTR_STATUS bit 26) */
 /* The submit path (NativeAdrenoUserClient/Submit): one call per submission, lock-free. */
 void adreno830_dcvs_submit(void);

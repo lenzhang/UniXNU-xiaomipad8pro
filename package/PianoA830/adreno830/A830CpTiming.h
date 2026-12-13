@@ -46,7 +46,7 @@ enum : uint32_t {
     StampWords=4,TagWords=4,                                               /* one stamp packet; the tag packet */
     PrologueWords=StampWords,FenceWords=2*StampWords+TagWords,             /* what a timed framed submission adds to each */
     SubmitWords=PrologueWords+FenceWords,
-    WindowSamples=256,CounterHz=19200000,StampBits=40,LimitSeconds=10,TextBytes=640
+    WindowSamples=256,CounterHz=19200000,StampBits=40,LimitSeconds=10,TextBytes=768
 };
 constexpr uint64_t kCounterMask=(uint64_t(1)<<48)-1;
 constexpr uint32_t kNone=UINT32_MAX;   /* a span a sample does not know */
@@ -152,6 +152,10 @@ struct Report {
     uint32_t num,den;        /* mach ticks per counter tick */
     Summary st,ex,dr,sg;     /* submit-to-start, cp-exec, fence-drain, signal */
 };
+/* Everything one read of the window needs beside the fence: the report, the sort scratch and the line (about 1.5 KiB: the
+ * reader's own record, never a stack frame of the kext). */
+struct Reader {Report report{};uint32_t scratch[WindowSamples];char text[TextBytes];};
+static_assert(TextBytes>=240+4*100,"the line's room: the window and the four spans at their widest (checked in test_a830cptiming)");
 
 /* The last WindowSamples recorded submissions, each span's mean, p50, p95 and max. Written by the queue meter's accountant
  * (one at a time), read and reset from any other thread: no lock, no allocation. */

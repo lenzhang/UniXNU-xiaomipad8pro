@@ -1903,6 +1903,37 @@ void registerGpuBusy()
   oid.oid_descr="GPU busy time (all, at the lowest level), submissions, bursts, burst submissions at the lowest level, bursts to the top";
   oid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid);
 }
+// UniXNU-piano (2026-12-13, REA-a830-submit-timing-1213): machdep.piano_gpu_cp_timing. What the ~25 ms a render-server submission
+// is "busy" (machdep.piano_gpu_busy) is made of, from three CP_ALWAYS_ON_COUNTER stamps the CP writes inside each framed
+// submission's own framing (A830CpTiming.h; 16 words and no wait per submission, on by default): submit-to-start (the host's
+// stamp before the WPTR write to the CP reaching the submission), cp-exec (its user words issued), fence-drain (to the
+// full-surface writeback complete) and signal (to the interrupt noticing the fence), each mean/p50/p95/max in microseconds over
+// the last 256 framed submissions; slow and jumps tell whether the counter ran on with mach time (0 and 0: it did). A write
+// (root, any value) starts the window and the counters over. Read: "none" before the GPU's fence started.
+int sysctlGpuCpTiming(struct sysctl_oid *,void *,int,struct sysctl_req *req)
+{
+  if(req->newptr && req->newlen) {
+    if(const int refused=pianogpu::cpTimingWriteError(kauth_cred_issuser(kauth_cred_get())))return refused;
+    adreno830_cp_timing_reset();
+    gpuLine("cp timing: the window and the counters start over (machdep.piano_gpu_cp_timing)");
+    return 0;
+  }
+  PianoTemporary<char[1024]> lineStorage;
+  if(!lineStorage)return ENOMEM;
+  auto &line=lineStorage.get();
+  const size_t n=adreno830_cp_timing_line(line,sizeof line);
+  if(!n)return SYSCTL_OUT(req,"none\n",6);
+  return SYSCTL_OUT(req,line,n+1);
+}
+void registerGpuCpTiming()
+{
+  static struct sysctl_oid oid;
+  oid.oid_parent=&sysctl__machdep_children;oid.oid_number=OID_AUTO;
+  oid.oid_kind=int(CTLTYPE_STRING|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  oid.oid_name="piano_gpu_cp_timing";oid.oid_handler=sysctlGpuCpTiming;oid.oid_fmt="A";
+  oid.oid_descr="GPU CP-side timing per framed submission: submit-to-start, cp-exec, fence-drain, signal (mean/p50/p95/max us, last 256); a write resets";
+  oid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid);
+}
 void registerGpuRefusals()
 {
   static struct sysctl_oid oid;
@@ -3099,6 +3130,7 @@ bool PianoA830::start(IOService *provider)
   }
   registerGlSurfaceClient();
   registerGpuBusy();
+  registerGpuCpTiming();   // the CP-side timing of every framed submission (on by default)
   registerGpuLegacyBoard();
   __atomic_store_n(&adreno830_fence_event, bootArg("piano-gpu-fence-event", 1) == 1, __ATOMIC_RELEASE);
   // ext-inflight default 5 (2026-12-13): an installed boot admits five in-flight jobs per external range out of the box (the

@@ -2360,6 +2360,14 @@ IOReturn selfTestPolled(Adreno830Device *d,A830SelfTest &test,const A830SelfTest
     return r;
 }
 void bindPower(Adreno830Device *d);
+/* UniXNU-piano (2026-12-13, REA-a830-submit-timing-1213): the CP-side timing's slots (A830CpTiming.h) live in the kernel scratch
+ * page above the S8 self-test's bytes: the ring's framed submissions write them, the fence's accountant reads them. */
+static_assert(+GpuPageBytes>=size_t(+a830cptiming::OffsetInScratch+a830cptiming::RingBytes) &&
+              +a830cptiming::OffsetInScratch>=+A830SelfTestScratchBytes,"the timing slots fit the scratch page above the self-test's");
+const volatile uint32_t *timingSlots(const Adreno830Device *d)
+{
+    return static_cast<const volatile uint32_t *>(d->buffers[GpuBufferScratch].cpu)+a830cptiming::OffsetInScratch/4;
+}
 IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
 {
     const Adreno830Board *b=d->board;
@@ -2386,16 +2394,24 @@ IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
 #ifdef ADRENO830_MACOS
     /* UniXNU-piano: piano-gpu-hang-ms (adreno830_board_hang_ms, 0: the 2000 ms default) for the fence watchdog, as for the recovery's. */
     const A830FenceConfig fence={static_cast<volatile uint32_t *>(const_cast<void *>(d->buffers[GpuBufferMemptrs].cpu)),&d->irq,
-                                 0,adreno830_board_hang_ms(),0,b->watchdog_bv};
+                                 0,adreno830_board_hang_ms(),0,b->watchdog_bv,timingSlots(d)};
 #else
     const A830FenceConfig fence={static_cast<volatile uint32_t *>(const_cast<void *>(d->buffers[GpuBufferMemptrs].cpu)),&d->irq,
-                                 0,0,0,b->watchdog_bv};
+                                 0,0,0,b->watchdog_bv,timingSlots(d)};
 #endif
+    /* UniXNU-piano (2026-12-13, REA-a830-submit-timing-1213): the CP-side timing (A830CpTiming.h) is on by default - 16 words and
+     * no wait per framed submission, read by the queue meter's accountant, printed by machdep.piano_gpu_cp_timing. Its slots start
+     * empty: a tag is 0 until the CP writes a seqno. */
+    memset(const_cast<uint32_t *>(timingSlots(d)),0,a830cptiming::RingBytes);
     if((r=d->fence.start(fence))!=kIOReturnSuccess)return refuse(f,A830S8StepStart,A830ReasonNoMemory,1,uint64_t(r),0,r);
     if(d->recovery.shutdownRequested())d->fence.shutdownWatchdog();
     /* The completion waits, and the queue meter's stamp of every fenced submission (ARCHITECTURE 4.13.5). */
     const NativeAdrenoRingWaiter waiter={&d->fence,A830Fence::ringWaiter,A830Fence::ringStamp};
     d->ring.setWaiter(&waiter);
+    /* ... and the ring's framed submissions write the three stamps and the tag into those slots (the scratch page: privileged
+     * read/write, above the S8 self-test's 0x300 bytes). */
+    if((r=d->ring.setTiming(uint64_t(GpuScratchIova)+a830cptiming::OffsetInScratch))!=kIOReturnSuccess)
+        return refuse(f,A830S8StepStart,A830ReasonArgument,GpuScratchIova,uint64_t(r),0,r);
     /* The GMU AO counter for GetTimestamp and the S8 counter comparison (1.3 #5). */
     adreno830_status_step(A830S8StepTimer);
     d->time_io={nullptr,timeRead};
@@ -3349,6 +3365,25 @@ void dcvsQueueRow(void *)
             h.level_acks[9],h.level_acks[10],h.level_acks[11],h.last_ack,h.vote_failures,g830.host.sent,g830.host.failures,g830.host.held,
             g830.host.mx_hlvl,g830.host.cx_hlvl,g830.host.ddr_kbps,g830.dcvs.thermal().peak_deci);
     }
+}
+/* UniXNU-piano (2026-12-13, REA-a830-submit-timing-1213): what machdep.piano_gpu_cp_timing reads (the board's sysctl): the
+ * CP-side timing's window (A830CpTiming.h) as its line. 0: no fence started yet, or the text does not fit; a write starts the
+ * window over. The report, the sort scratch and the text are one short-lived heap record, never a stack frame. */
+extern "C" size_t adreno830_cp_timing_line(char *out,size_t bytes)
+{
+    A830Fence *fence=A830Fence::instance();
+    PianoTemporary<a830cptiming::Reader> reader;
+    if(!fence || !out || !bytes || !reader)return 0;
+    a830cptiming::Reader &r=reader.get();
+    r.report=fence->cpTimingReport(r.scratch);
+    const size_t n=a830cptiming::Format(r.text,sizeof r.text,r.report);
+    if(!n || n>=bytes)return 0;
+    memcpy(out,r.text,n+1);
+    return n;
+}
+extern "C" void adreno830_cp_timing_reset(void)
+{
+    if(A830Fence *fence=A830Fence::instance())fence->cpTimingReset();
 }
 void qualificationVoteFault(void *,uint8_t requested,uint8_t bus,IOReturn error)
 {

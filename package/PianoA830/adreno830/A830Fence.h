@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef A830_FENCE_H
 #define A830_FENCE_H
+#include "A830CpTiming.h"
 #include "A830Sched.h"
 #include "A830BvProgress.h"
 #include <IOKit/IOTypes.h>
@@ -47,11 +48,18 @@ namespace pianodisplay { enum class FenceWake : uint32_t; }
  * (submitted, completed, missed, average and longest latency, completions above 16 ms, deepest ring; render-server service and
  * fw average and maximum, fw above 4 ms, external jobs and their service time, context entries) to the status rows once a second
  * and starts the next one. A recovery's forced fence (forceComplete, the orchestrator's CP restart) skips its seqnos (queueSkip)
- * instead of measuring the jobs it failed. */
+ * instead of measuring the jobs it failed.
+ *
+ * The CP-side timing (UniXNU-piano, 2026-12-13, A830CpTiming.h): with the timing slots bound (A830FenceConfig::timing) the
+ * accountant reads, for every framed seqno it accounts after the fence acquire, the slot seqno & 63 the CP filled (three
+ * CP_ALWAYS_ON_COUNTER stamps and the seqno tag) and hands it with the queue meter's stamp and the notice's time to the
+ * window machdep.piano_gpu_cp_timing prints. No lock, no MMIO, no allocation here either; a kernel seqno has no slot content
+ * of its own and counts as untimed. */
 
 class A830Irq;
 struct Adreno830StatusQueue;
 enum : uint32_t {A830FenceQueueStamps=64,A830FenceQueueSlowUs=16000,A830FenceQueueFwUs=4000};
+static_assert(+A830FenceQueueStamps==+a830cptiming::Slots,"the timing slots and the queue meter's stamps cover the same seqnos");
 
 struct A830FenceConfig {
     volatile uint32_t *memptrs;   /* CPU view of the memptrs page: +0 BR RPTR shadow, +4 BR fence, +8 BV RPTR, +12 BV fence */
@@ -60,6 +68,8 @@ struct A830FenceConfig {
     uint32_t hang_ms;             /* 0: 2000 */
     uint32_t slice_ms;            /* 0: 16 (A830_FENCE_WAIT_SLICE_US) */
     bool watchdog_bv=false;       /* count visibility-pipe progress while BR waits */
+    const volatile uint32_t *timing=nullptr;   /* the CP-side timing slots (a830cptiming::Slots of SlotBytes bytes, 8-byte
+                                                * aligned); null or misaligned: none */
 };
 /* How one wait went (optional output). */
 struct A830WaitStats {
@@ -121,6 +131,8 @@ class A830Fence final {
     uint32_t q_fw_over_=0;          /* that time above A830FenceQueueFwUs */
     uint64_t q_ext_=0;              /* external jobs measured << 48 | their service sum */
     uint64_t q_slow_abs_=0,q_fw_abs_=0;   /* A830FenceQueueSlowUs and A830FenceQueueFwUs as absolute time (start()) */
+    /* the CP-side timing's window (A830CpTiming.h): written by the accountant, read and reset from any thread */
+    a830cptiming::Window timing_;
     static void watchdogCall(void *param0,void *param1);
     bool polling() const;      /* no fence interrupt can wake a waiter: no A830Irq, 332 not attached, off, or polled */
     void signalDisplayWatch(bool force);
@@ -128,6 +140,8 @@ class A830Fence final {
     void armWatchdog();
     /* One accounting pass (q_busy_ held): queueSkip's seqno first, then every seqno up to the completed fence, in order. */
     void queuePass(uint64_t now);
+    /* The CP-side timing of one accounted seqno (the pass's stamp for it; newest: the pass's completed fence itself). */
+    void cpSample(uint32_t seq,uint64_t now,bool polled,uint64_t stamp,bool newest);
     /* The external service time ahead of a render-server job (stamped at stamped with depth), from the jobs accounted before it;
      * false when it cannot be known. */
     bool externalAhead(uint32_t seq,uint32_t depth,uint64_t stamped,uint64_t *ahead) const;
@@ -197,6 +211,10 @@ public:
     void takeQueue(Adreno830StatusQueue *out);
     void takeQueueAt(Adreno830StatusQueue *out,uint64_t now);
     uint32_t queueSeen() const {return __atomic_load_n(&q_seen_,__ATOMIC_ACQUIRE);}
+    /* The CP-side timing (A830CpTiming.h): the window's report (scratch: a830cptiming::WindowSamples words of the caller's) and
+     * the window's reset. Any thread, no lock; all zero before start() or without slots. */
+    a830cptiming::Report cpTimingReport(uint32_t *scratch) {return timing_.Make(scratch);}
+    void cpTimingReset() {timing_.Reset();}
     void *event() {return &event_;}
     /* The device's fence (set by start(); null before): for the publish shell, the submit path and recovery. */
     static A830Fence *instance();

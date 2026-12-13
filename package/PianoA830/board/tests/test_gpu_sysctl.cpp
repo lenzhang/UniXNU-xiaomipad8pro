@@ -48,6 +48,8 @@ int main()
   for (int v = 0; v <= 6; ++v) CHECK(extInflightWriteError(v, 6) == 0);
   CHECK(extInflightWriteError(-1, 6) == EINVAL && extInflightWriteError(7, 6) == EINVAL);
   CHECK(extInflightWriteError(1 << 30, 6) == EINVAL && extInflightWriteError(3, 2) == EINVAL);
+  // machdep.piano_gpu_cp_timing (cp timing, 2026-12-13): the reset write is root's; a refusal is terminal.
+  CHECK(cpTimingWriteError(false) == EPERM && cpTimingWriteError(false) != EAGAIN && cpTimingWriteError(true) == 0);
   // The boot's depth (ext-inflight default 5): absent = 5; an explicit 0..6 as given (0 the one-job admission); above 6 = 5.
   static_assert(kExtInflightDefault == 5, "the installed out-of-the-box depth");
   CHECK(extInflightBoot(kExtInflightDefault, 6) == 5);
@@ -89,6 +91,9 @@ int main()
   CHECK(count("pianogpu::dcvsInputFloorWriteError(adreno830_dcvs_set_input_floor(uint32_t(value)))") == 1);
   // The ext-inflight handler bounds its write by the submit object's maximum (6, Adreno830Status.h).
   CHECK(count("pianogpu::extInflightWriteError(value,Adreno830ExtInflightMax)") == 1);
+  // The CP-side timing's reset write goes through the same root check, once, and its handler adds no EAGAIN.
+  CHECK(count("pianogpu::cpTimingWriteError(kauth_cred_issuser(kauth_cred_get()))") == 1);
+  CHECK(count("oid_name=\"piano_gpu_cp_timing\"") == 1);
   CHECK(count("value<0 || value>2") == 0);
   // The board boots the depth from piano-gpu-ext-inflight through the bounded reader, once.
   CHECK(count("pianogpu::extInflightBoot(bootArg(\"piano-gpu-ext-inflight\", pianogpu::kExtInflightDefault), Adreno830ExtInflightMax)") == 1);

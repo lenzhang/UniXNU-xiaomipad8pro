@@ -578,6 +578,113 @@ void queueMeter()
     ++queueCases;
 }
 
+/* The CP-side timing (UniXNU-piano 2026-12-13, A830CpTiming.h): with the slots bound, every seqno a pass accounts takes the
+ * three stamps of its slot (the CP wrote the seqno tag) with the queue meter's own stamp and the notice's time; a kernel seqno
+ * has no stamps and counts untimed; only the pass's newest seqno has a latency of its own; the window reads and resets from
+ * outside while the counter's relation to mach time stays; a recovery's forced fence skips its seqnos; a view that is not
+ * 8-byte aligned binds nothing. Counter ticks are 19.2 MHz; mach time is the host double's nanoseconds (625/12). */
+unsigned timingChecks;
+void cpTiming()
+{
+    if(previous)previous->fence.stopWatchdog();
+    a830HostRunCalls(true);
+    adreno830_status_reset();
+    alignas(8) static volatile uint32_t slots[a830cptiming::RingBytes/4];
+    alignas(8) static volatile uint32_t skewed[a830cptiming::RingBytes/4+1];   /* +1: 4-byte aligned only */
+    for(size_t i=0;i<a830cptiming::RingBytes/4;++i)__atomic_store_n(&slots[i],0u,__ATOMIC_RELAXED);
+    for(size_t i=0;i<a830cptiming::RingBytes/4+1;++i)__atomic_store_n(&skewed[i],0u,__ATOMIC_RELAXED);
+    const uint64_t ms=1000000,off=7000000000000ull;   /* the model: mach (ns) = ticks x 625 / 12 + off */
+    auto mach=[&](uint64_t ticks) {return ticks*625/12+off;};
+    auto cpWrote=[&](uint32_t seq,uint64_t start,uint64_t end,uint64_t done) {
+        volatile uint32_t *slot=slots+a830cptiming::SlotWords*(seq&(a830cptiming::Slots-1));
+        const uint64_t stamps[3]={start,end,done};
+        for(unsigned k=0;k<3;++k) {
+            __atomic_store_n(slot+2*k,uint32_t(stamps[k]),__ATOMIC_RELAXED);
+            __atomic_store_n(slot+2*k+1,uint32_t(stamps[k]>>32),__ATOMIC_RELAXED);
+        }
+        __atomic_store_n(slot+a830cptiming::TagWord,seq,__ATOMIC_RELEASE);
+    };
+    uint32_t scratch[a830cptiming::WindowSamples];
+    const unsigned timingChecksFrom=checks;
+    Rig *skew=new Rig;
+    skew->publish(0);
+    A830FenceConfig fc{};
+    fc.memptrs=skew->memptrs;fc.watchdog_period_ms=3600000;fc.hang_ms=3600000;fc.timing=skewed+1;
+    previous=skew;
+    EXPECT(skew->fence.start(fc)==kIOReturnSuccess);
+    skew->fence.stopWatchdog();
+    cpWrote(1,10*19200,30*19200,33*19200);
+    skew->fence.queueSubmitted(1,mach(10*19200)-ms,NativeAdrenoRingSourceRender);
+    skew->publish(1);
+    skew->fence.queueCompleted(mach(33*19200)+ms,false);
+    a830cptiming::Report r=skew->fence.cpTimingReport(scratch);
+    EXPECT(r.samples==0 && !r.seen && !r.untimed);   /* nothing is bound: the aligned page is never looked at */
+    for(size_t i=0;i<a830cptiming::RingBytes/4;++i)__atomic_store_n(&slots[i],0u,__ATOMIC_RELAXED);
+    Rig *rig=new Rig;
+    rig->publish(1);   /* the meter starts at the fence the CP reached before start(): seqno 1 is not this fence's */
+    fc.memptrs=rig->memptrs;fc.timing=slots;
+    previous=rig;
+    EXPECT(rig->fence.start(fc)==kIOReturnSuccess);
+    rig->fence.stopWatchdog();
+    A830Fence &f=rig->fence;
+    /* a kernel seqno: no stamps of its own */
+    f.queueSubmitted(2,mach(40*19200)-ms,NativeAdrenoRingSourceKernel);
+    rig->publish(2);
+    f.queueCompleted(mach(40*19200)+ms,false);
+    r=f.cpTimingReport(scratch);
+    EXPECT(r.samples==0 && !r.seen && r.untimed==1 && r.num==625 && r.den==12);
+    /* a framed seqno: 1 ms from the host's stamp to the CP start, 20 ms of user words, 3 ms to its fence, noticed 200 us later */
+    const uint64_t s=50*19200,e=s+20*19200,d=e+3*19200;
+    cpWrote(3,s,e,d);
+    f.queueSubmitted(3,mach(s)-ms,NativeAdrenoRingSourceRender);
+    rig->publish(3);
+    f.queueCompleted(mach(d)+200000,false);
+    r=f.cpTimingReport(scratch);
+    EXPECT(r.samples==1 && r.seen==1 && r.untimed==1 && !r.jumps && !r.slow && !r.early && !r.invalid && !r.batched && !r.polled);
+    EXPECT(r.st.n==1 && r.st.mean==1200 && r.ex.n==1 && r.ex.mean==20000 && r.dr.mean==3000 && r.sg.n==1 && r.sg.mean==0);
+    /* two completions in one pass: the older has no latency of its own; the newer was noticed 0.5 ms after its fence */
+    cpWrote(4,s+100*19200,e+100*19200,d+100*19200);
+    cpWrote(5,s+200*19200,e+200*19200,d+200*19200);
+    f.queueSubmitted(4,mach(s+100*19200)-ms,NativeAdrenoRingSourceExternal);
+    f.queueSubmitted(5,mach(s+200*19200)-ms,NativeAdrenoRingSourceRender);
+    rig->publish(5);
+    f.queueCompleted(mach(d+200*19200)+500000,false);
+    r=f.cpTimingReport(scratch);
+    EXPECT(r.samples==3 && r.seen==3 && r.batched==1 && r.st.n==3 && r.st.mean==1200 && r.sg.n==2 && r.sg.mean==150 && r.sg.p95==300);
+    /* accounted without its stamp: no submit-to-start; noticed by a poll: counted */
+    cpWrote(6,s+300*19200,e+300*19200,d+300*19200);
+    cpWrote(67,s+400*19200,e+400*19200,d+400*19200);   /* the slot of 3, by another seqno (67 & 63) */
+    rig->publish(6);
+    f.queueCompleted(mach(d+300*19200)+200000,false);
+    r=f.cpTimingReport(scratch);
+    EXPECT(r.samples==4 && r.st.n==3 && r.ex.n==4);
+    f.queueSubmitted(67,mach(s+400*19200)-ms,NativeAdrenoRingSourceRender);
+    rig->publish(67);
+    f.queueCompleted(mach(d+400*19200)+200000,true);
+    r=f.cpTimingReport(scratch);
+    uint64_t held=0,end=0,done=0;
+    EXPECT(r.samples==5 && r.seen==5 && r.polled==1 && r.st.n==4 && r.st.max==1200 && !a830cptiming::Read(slots,3,&held,&end,&done) &&
+          a830cptiming::Read(slots,67,&held,&end,&done) && held==s+400*19200);
+    /* a recovery's forced fence: its seqnos are skipped, not sampled */
+    f.queueSubmitted(68,mach(s+500*19200)-ms,NativeAdrenoRingSourceRender);
+    f.forceComplete(68);
+    r=f.cpTimingReport(scratch);
+    EXPECT(f.queueSeen()==68 && r.samples==5 && r.seen==5 && r.untimed==61);   /* seqno 2 and the 60 seqnos 7..66 the pass
+                                                                               * took with 67: each looked, none stamped */
+    /* reset from outside: the window and the counters; the relation stays (no jump, the same bias) */
+    f.cpTimingReset();
+    r=f.cpTimingReport(scratch);
+    EXPECT(r.samples==0 && !r.seen && !r.untimed && !r.batched && !r.polled);
+    cpWrote(69,s+600*19200,e+600*19200,d+600*19200);
+    f.queueSubmitted(69,mach(s+600*19200)-ms,NativeAdrenoRingSourceRender);
+    rig->publish(69);
+    f.queueCompleted(mach(d+600*19200)+200000,false);
+    r=f.cpTimingReport(scratch);
+    EXPECT(r.samples==1 && r.seen==1 && !r.jumps && r.st.mean==1200);
+    EXPECT(f.cpTimingReport(nullptr).samples==1 && f.cpTimingReport(nullptr).st.n==0);
+    timingChecks=checks-timingChecksFrom;
+}
+
 /* Accounting contexts racing (two waiters, the CP side's interrupt after each completion, the take): every completion is counted
  * exactly once, and the last one is accounted when the last call returns, though that call may have found another at work (its
  * accountant passes again): nobody calls after it. */
@@ -920,8 +1027,13 @@ int main()
     queueAttribution();
     queueAttributionRacing();
     queueAttributionEdges();
+    cpTiming();
     a830HostRunCalls(true);
     a830HostShutdown();
+    std::printf("PASS: CP-side timing: %u checks (every accounted framed seqno takes its slot's three stamps with the queue "
+                "meter's stamp and the notice's time; a kernel seqno counts untimed; only a pass's newest seqno has a latency; "
+                "a stampless job, a poll, the slot's wrap, a recovery's skip; the window reads and resets from outside with the "
+                "counter's relation kept; a misaligned view binds nothing)\n",timingChecks);
     std::printf("PASS: job attribution: %u cases (service from the later of stamp and previous completion, external time ahead of "
                 "each render-server job without what the oldest had run by its stamp, n4 above 4 ms, external jobs and busy time, "
                 "several completions under one interrupt (fw high with the external job first, low behind the render server's), kernel "

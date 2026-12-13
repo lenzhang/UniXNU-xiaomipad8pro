@@ -58,6 +58,12 @@ inline int extInflightWriteError(int value, uint32_t max) {
   return value >= 0 && uint32_t(value) <= max ? 0 : EINVAL;
 }
 
+// machdep.piano_gpu_cp_timing writes (cp timing, 2026-12-13): root only; any value starts the CP-side timing's window over.
+// Deterministic: EPERM or 0, never EAGAIN.
+inline int cpTimingWriteError(bool root) {
+  return root ? 0 : EPERM;
+}
+
 // The boot's external in-flight admission (ext-inflight default 5, 2026-12-13): absent piano-gpu-ext-inflight is
 // kExtInflightDefault, the depth Merge #205/#207 qualified on silicon (kIOReturnBusy retries 4,317 -> 0 with ext_inflight=5);
 // an explicit 0..max is taken as given (0/1 the one-job admission, 2..max the A/B depths); anything above max is the default.

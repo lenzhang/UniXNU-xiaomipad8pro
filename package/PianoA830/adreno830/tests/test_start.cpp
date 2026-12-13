@@ -877,13 +877,23 @@ uint32_t A830Hfi::drainLate(uint32_t microseconds)
 }
 
 /* Ring, CP, ZAP. */
+/* The CP-side timing's binding (UniXNU-piano 2026-12-13, A830CpTiming.h): what S8 handed the ring and the fence, for the cases below. */
+uint64_t ringTimingIova;
+const volatile uint32_t *fenceTimingSlots;
 IOReturn NativeAdrenoRing::attach(const NativeAdrenoRingIo *io,const NativeAdrenoRingCache *,void *ring,size_t ring_bytes,
                                   uint64_t ring_iova,void *fence,size_t,uint64_t fence_iova,const NativeAdrenoRingRegs *)
 {
     CHECK(io && io->fence_status && ring && ring_bytes==GpuRingBytes && ring_iova==GpuRingIova && fence_iova==GpuMemptrsIova);
     if(IOReturn r=hit("NativeAdrenoRing::attach"))return r;
     ring_=static_cast<volatile uint32_t *>(ring);fence_=static_cast<volatile uint32_t *>(fence);attached_=true;
+    /* UniXNU-piano (2026-12-13): a run that stops before S8 leaves the CP-side timing (A830CpTiming.h) unbound */
+    ringTimingIova=0;fenceTimingSlots=nullptr;
     return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoRing::setTiming(uint64_t slots_iova)
+{
+    ringTimingIova=slots_iova;
+    return hit("NativeAdrenoRing::setTiming");
 }
 void NativeAdrenoRing::setWaiter(const NativeAdrenoRingWaiter *waiter)
 {
@@ -1022,6 +1032,7 @@ IOReturn A830Fence::start(const A830FenceConfig &config)
 {
     CHECK(config.memptrs && config.irq);
     testFence=this;config_=config;started_=true;
+    fenceTimingSlots=config.timing;
     return hit("A830Fence::start");
 }
 IOReturn A830Fence::ringWaiter(void *,uint32_t,uint32_t,uint32_t *) {return kIOReturnSuccess;}
@@ -1591,6 +1602,7 @@ int main()
     /* ---- A full run: every stage in order, Running, published once, the S10 bindings ------------------------------ */
     Adreno830Board b=board13t();
     b.knobs.status=2;
+    std::memset(buffers[GpuBufferScratch]+a830cptiming::OffsetInScratch,0xff,a830cptiming::RingBytes);
     CHECK(run(&b)==kIOReturnSuccess);
     CHECK(adreno830_status.stage==A830SRunning && adreno830_status.state==A830Done && adreno830_running());
     CHECK(overlay.back()[0].rfind("GPU RUN ",0)==0 && history.empty());
@@ -1613,6 +1625,16 @@ int main()
         if(at<=last) {std::fprintf(stderr,"%s at %ld, expected after %ld\n",name,at,last);return 1;}
         last=at;
     }
+    /* UniXNU-piano (2026-12-13): the CP-side timing is bound at S8: the fence gets the scratch page's slots (cleared), the ring
+     * their IOVA, after the fence started and before the timer; machdep.piano_gpu_cp_timing reads the window through it. */
+    CHECK(ringTimingIova==GpuScratchIova+0x800 && fenceTimingSlots==reinterpret_cast<const volatile uint32_t *>(buffers[GpuBufferScratch])+0x200 &&
+          position("A830Fence::start")<position("NativeAdrenoRing::setTiming") && position("NativeAdrenoRing::setTiming")<position("NativeAdrenoTimer::attach"));
+    for(size_t i=a830cptiming::OffsetInScratch;i<a830cptiming::OffsetInScratch+a830cptiming::RingBytes;++i)CHECK(buffers[GpuBufferScratch][i]==0);
+    char line[1024];   /* the orchestrator's double has an empty window: the line says so (the window itself: test_a830fence) */
+    const size_t lineBytes=adreno830_cp_timing_line(line,sizeof line);
+    CHECK(lineBytes>0 && line[lineBytes]==0 && !std::strncmp(line,"cp-timing samples=0 seen=0 untimed=0 ",37) &&
+          adreno830_cp_timing_line(line,8)==0 && adreno830_cp_timing_line(line,lineBytes)==0);
+    adreno830_cp_timing_reset();
     /* The once-per-boot rules and the defaults: the CX timer before the GMU firmware; rails at the table top, DDR level 11
      * at S2 and no floor vote (floor = boot level); START before OOB; KGSL dependency votes; LLCC and QMP off by default. */
     CHECK(called("a830CxTimerSeed")==1 && position("a830CxTimerSeed")<position("A830GmuFirmware::load"));
@@ -2040,7 +2062,7 @@ int main()
     b=board13t();faults.clear();faults["A830Gmu::coldBoot"]={kIOReturnTimeout,7,A830ReasonTimeout,0};
     CHECK(run(&b)==kIOReturnTimeout && called("A830Gmu::coldBoot")==3 && called("A830Gmu::forceOff")==2 &&
           adreno830_status.stage==A830SGmu && adreno830_status.step==7 && adreno830_status.reason==A830ReasonTimeout &&
-          adreno830_status.attempts==3 && called("A830Smmu::releaseAll")==1);
+          adreno830_status.attempts==3 && called("A830Smmu::releaseAll")==1 && ringTimingIova==0 && !fenceTimingSlots);
     b=board13t();faults.clear();faults["A830Hfi::start"]={kIOReturnIOError,0x18,A830ReasonGmuHostResource,0};
     CHECK(run(&b)==kIOReturnIOError && called("A830Gmu::coldBoot")==1 && !called("A830Gmu::forceOff") &&
           adreno830_status.reason==A830ReasonGmuHostResource && adreno830_status.step==0x18);

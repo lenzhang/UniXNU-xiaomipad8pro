@@ -51,6 +51,9 @@ IOReturn A830Fence::start(const A830FenceConfig &config)
     if(started_)return kIOReturnBusy;
     if(!config.memptrs)return kIOReturnBadArgument;
     config_=config;
+    /* UniXNU-piano (2026-12-13): the CP-side timing's slots must hold the 64-bit stamps aligned; the counter against this boot's mach time. */
+    if(config_.timing && (reinterpret_cast<uintptr_t>(config_.timing)&7))config_.timing=nullptr;
+    timing_.Start(a830NsToAbs(1000000000ull));
     if(!config_.watchdog_period_ms)config_.watchdog_period_ms=kWatchdogPeriodMs;
     if(!config_.hang_ms)config_.hang_ms=kHangMs;
     if(!config_.slice_ms)config_.slice_ms=kSliceUs/1000;
@@ -474,6 +477,8 @@ void A830Fence::queuePass(uint64_t now)
             }
         }
         q_done_at_=at;
+        /* UniXNU-piano (2026-12-13): the CP-side timing of this seqno, after the fence acquire above showed its work complete. */
+        if(config_.timing)cpSample(seq,now,polled,stamp,seq==done);
         if(seq==done)break;
     }
     __atomic_store_n(&q_seen_,done,__ATOMIC_RELEASE);
@@ -489,6 +494,16 @@ void A830Fence::queuePass(uint64_t now)
     if(fwOver)__atomic_fetch_add(&q_fw_over_,fwOver,__ATOMIC_RELAXED);
     if(ext)__atomic_fetch_add(&q_ext_,ext<<kSumBits|extSum,__ATOMIC_RELAXED);
     if(extLongest)atomicMax(&q_ext_max_,extLongest);
+}
+
+/* UniXNU-piano (2026-12-13): the CP-side timing of one accounted seqno (A830CpTiming.h). Its slot reads once the CP wrote the
+ * seqno tag, which stands before the fence's CACHE_CLEAN|IRQ: the fence acquire of the pass ordered it. The host's stamp is the
+ * queue meter's, the low 40 bits of mach time right before the WPTR write; only the pass's newest seqno was noticed on its own. */
+void A830Fence::cpSample(uint32_t seq,uint64_t now,bool polled,uint64_t stamp,bool newest)
+{
+    uint64_t start=0,end=0,done=0;
+    if(!a830cptiming::Read(config_.timing,seq,&start,&end,&done)) {timing_.Miss();return;}
+    timing_.Add(start,end,done,now,stampFor(stamp,seq),stamp&kStampTimeMask,newest,polled);
 }
 
 bool A830Fence::externalAhead(uint32_t seq,uint32_t depth,uint64_t stamped,uint64_t *ahead) const
