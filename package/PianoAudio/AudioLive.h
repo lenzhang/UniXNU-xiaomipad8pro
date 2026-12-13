@@ -59,6 +59,7 @@ extern "C" {
 #define AUDIO_LIVE_IDLE_MAX_MS 600000u
 #define AUDIO_LIVE_STATUS_MS 500u        /* the amplifiers' status while they play */
 #define AUDIO_LIVE_LATE_STOPS 3u         /* late stops before the path is off for the boot */
+#define AUDIO_LIVE_PLAN_FAILS 3u         /* consecutive undone plan failures before the speaker path is off for the boot */
 #define AUDIO_LIVE_LATE_RECOVERY_MS 60000u /* clean speaker playback before old late stops expire */
 #define AUDIO_LIVE_MIC_LATE_RECOVERY_MS 60000u /* mic-late1: clean capture before old Mic late stops expire (opt-in) */
 #define AUDIO_LIVE_MIC_RING 8192u        /* Mic FIFO, frames of two channels: center + batch + band + consumer phase need >4096.
@@ -321,6 +322,8 @@ typedef struct {
     int spk_primed;
     uint32_t prime_left;                 /* exclude the first four PCM periods from drift calibration */
     unsigned amp_bad, late_stops;
+    unsigned spk_plan_fails;              /* consecutive speaker plan failures that were fully undone (owner 12-13) */
+    int spk_wait_mic;                     /* the last one failed while the Mic ran: retry once the Mic is down */
     uint32_t late_clean_periods;          /* consecutive audible periods returned on time, capped at recovery */
     uint64_t late_clean_slots;            /* outstanding writes eligible for the recovery count */
     uint32_t spk_dma_offset, lpi_drain, lpi_interrupts;

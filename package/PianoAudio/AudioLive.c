@@ -1379,6 +1379,8 @@ static void stream_begin(AudioLive *l, uint32_t now)
 {
     uint64_t base = 0;
     (void)ar_dsp_address(l->speaker.buffer_phys, l->speaker.stream_id, &base);
+    if (l->spk_plan_fails) LOG(l, "live: speaker: up after %u failed plan%s", l->spk_plan_fails, l->spk_plan_fails > 1 ? "s" : "");
+    l->spk_plan_fails = 0;
     l->spk_mode = SpkPriming;
     l->spk_primed = 0;
     l->prime_left = AUDIO_LIVE_DEPTH;
@@ -1918,6 +1920,11 @@ static void spk_tick(AudioLive *l, uint32_t now)
         /* spk-probe1: an unexpired probe opens the gate without sound, a running device or an unmuted master */
         const int probe = probe_on(l, now);
         if (l->sleeping || l->held || l->aborting) return;
+        if (l->spk_wait_mic) {   /* the last start's buffer map was refused alongside the Mic: the sound flag stays until the Mic is down */
+            if (!path_idle(l->mic_state)) return;
+            l->spk_wait_mic = 0;
+            LOG(l, "live: speaker: the Mic is %s: the speaker tries again", audio_live_state(l->mic_state));
+        }
         const int playback = spk_playback_requested(l);
         if (!probe && !playback) return;
         int silent = 0;
@@ -1977,6 +1984,23 @@ static void spk_tick(AudioLive *l, uint32_t now)
             l->prot_fallbacks++;
             l->splan.active = 0;
             l->spk_state = LiveDown;
+            return;
+        }
+        if (down && l->splan.seq.error == ArSeqErrStatus && ++l->spk_plan_fails < AUDIO_LIVE_PLAN_FAILS) {   /* refused with a status, not lost */
+            /* everything the plan did is undone: down, not OFF (owner 12-13: a speaker start while the Mic ran had its period buffer
+             * map refused, and the speaker stayed silent until a reboot). Alongside the Mic it waits for the Mic to go down. */
+            l->spk_wait_mic = !path_idle(l->mic_state);
+            LOG(l, "live: speaker: the plan failed at %s (status %#x), everything it did is undone: down, failure %u of %u; it comes "
+                "back with the next sound%s", ar_seq_step_name(&l->splan.seq, l->splan.seq.failed_step), l->splan.seq.error_status,
+                l->spk_plan_fails, AUDIO_LIVE_PLAN_FAILS, l->spk_wait_mic ? " once the Mic is down" : "");
+            if (l->prot_failed || l->mip_failed) LOG(l, "live: speaker: the protection and MIPLAY fallbacks of this start are cleared");
+            l->prot_failed = l->mip_failed = 0;
+            l->splan.active = 0;
+            l->prot_active = 0;
+            l->mip_active = 0;
+            l->probe_only = l->probe_noamps = 0;
+            l->spk_state = LiveDown;
+            store(&l->sh->sound, 0);
             return;
         }
         LOG(l, "live: speaker: the plan failed at %s (status %#x): the speaker path is OFF for this boot",

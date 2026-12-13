@@ -1733,12 +1733,24 @@ static void testPlanFailures(void)
             const struct Scenario sc = {8, 0, 0, 0, 6000, AudioPortsUbuntu, 0, steady};
             g_fail = kSpkUp[k];
             g_drop = drop;
+            g_fail_limit = 100;   // refused every time: three undone failures, then OFF for the boot
             run(&sc);
             CHECK(!w.violations && live.spk_state == LiveOff && w.power_ups == 0);
             CHECK(logged("the speaker path is OFF for this boot"));
+            const int undone = logged("failure 1 of 3");
+            if (undone) CHECK(logged("failure 2 of 3") && live.spk_starts == 3);
+            g_fail_limit = 1;     // refused once (owner 12-13: the map refused alongside the Mic): down, the next sound plays
+            run(&sc);
+            if (undone) {
+                CHECK(!w.violations && live.spk_starts == 2 && w.sound_periods > 100);   // the run's own end then stops it
+                CHECK(logged("failure 1 of 3") && logged("up after 1 failed plan") && !logged("): the speaker path is OFF for this boot"));
+            } else {
+                CHECK(!w.violations && live.spk_state == LiveOff && w.power_ups == 0);   // not fully undone: still OFF
+            }
         }
     g_fail = 0;
     g_drop = 0;
+    g_fail_limit = 1;
 }
 
 // ---- level 10: the Mic, alone and with the speaker
@@ -1753,6 +1765,26 @@ static void both(uint32_t t)
     w.amplitude = 10000;
     w.sound_on = t >= 100 && t < 4000;
     if (t == 4000) device(0, 0);
+}
+// owner 12-13: a speaker start while the Mic runs has a step refused; the speaker waits for the Mic to go down, then plays.
+static void mic_then_spk(uint32_t t)
+{
+    if (t == 100) device(0, 1);
+    w.amplitude = 10000;
+    if (t == 800) device(1, 1);
+    w.sound_on = t >= 800 && t < 11000;
+    if (t == 3000) device(1, 0);
+    if (t == 11000) device(0, 0);
+}
+static void testSpkRefusedAlongsideMic(void)
+{
+    g_fail = "OPEN 0x4001"; g_fail_limit = 1; g_drop = 0;
+    const struct Scenario sc = {10, 0, 0, 0, 12000, AudioPortsUbuntu, 0, mic_then_spk};
+    run(&sc);
+    CHECK(!w.violations && w.failures_injected == 1 && live.mic_starts == 1 && live.spk_starts == 2);
+    CHECK(logged("failure 1 of 3; it comes back with the next sound once the Mic is down") && logged("the speaker tries again"));
+    CHECK(logged("up after 1 failed plan") && w.sound_periods > 100 && !logged("): the speaker path is OFF for this boot"));
+    g_fail = 0;
 }
 static void testMic(void)
 {
@@ -4132,12 +4164,13 @@ static void testFailedSpeakerCanPark(void)
     const char *failures[] = {"OPEN 0x4001", "START 0x4001"};
     for (unsigned i = 0; i < N(failures); ++i) {
         g_fail = failures[i];
-        g_fail_limit = 1;
+        g_fail_limit = 100;   /* refused every time: the path goes OFF after AUDIO_LIVE_PLAN_FAILS undone tries */
         failed_speaker_stage = 0;
         run(&sc);
-        CHECK(w.failures_injected == 1 && failed_speaker_stage == 3 && !live.sleep_failed && !w.violations);
+        CHECK(w.failures_injected == AUDIO_LIVE_PLAN_FAILS && failed_speaker_stage == 3 && !live.sleep_failed && !w.violations);
     }
     g_fail = 0;
+    g_fail_limit = 1;
 }
 
 static void lpi_config(AudioLiveConfig *c) {c->lpi_playback = 1;}
@@ -4253,6 +4286,7 @@ int main(void)
     testFaults();
     testLateRecovery();
     testPlanFailures();
+    testSpkRefusedAlongsideMic();
     testMicClock();
     testMic();
     testMicNsDuplex();
