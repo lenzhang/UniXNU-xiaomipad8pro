@@ -315,3 +315,48 @@ is the known-positive); the time to the first window drops by about 5 s; over th
 symptomsd-diag (one, the Wi-Fi address) and Apple's BlueTool (three, the Wi-Fi vendor), no `Could not get wifi address` outside
 symptomsd-diag; console `ARMPlatformStandIn: AppleDiagnosticDataAccessReadOnly registered`. `tooling/adt/check-syscfg.py ADT` checks
 an ADT file's two values on the host.
+
+## 10. The per-unit Mac identity file (2026-12-13)
+
+Owner decision 2026-12-13: each tablet carries its own generated Mac identity, never another device's values. Until now every
+unit reported the identity table's one shared 11-character `serial-number` (section 3 kept it because the Data seed was made
+with it) and had no MLB: an incomplete device identity for Apple ID's SRP init.
+
+**The file** is `~/.config/piano/<hw-serial>/mac-identity.toml`, one per unit. `<hw-serial>` is the unit's 8-hex ABL serial, the
+`PIANO_SERIAL` of `~/.config/piano/env` (or `PIANO_HW_SERIAL`, when a build sets it). It lives outside the repository and is never
+committed, never printed and never overwritten (mode 0600): a unit keeps the identity it signed in with. Keep a copy with the
+unit's records; without the file the next image is built without the identity.
+
+    tooling/identity/gen-unit-identity.py ~/.config/piano/<hw-serial>/mac-identity.toml
+
+writes it once from the system's random source and prints only `wrote OUT`:
+
+| Key | Value | In the ADT (`make-piano-adt.py --unit-identity`) |
+|---|---|---|
+| `serial-number` | 10 characters: digits and uppercase consonants, Apple's randomized-serial alphabet | root string `serial-number` |
+| `mlb-serial-number` | 17 uppercase letters and digits | root string `mlb-serial-number`: the device-tree root property a static read of 27.3's libMobileGestalt names for `MLBSerialNumber` (inferred: not yet seen on a boot) |
+| `platform-uuid` | a version 4 UUID | not placed (below) |
+| `rom` | 6 bytes as 12 hex digits, unicast and not locally administered | `/chosen` string `piano-unit-rom`; a later userland step writes the NVRAM ROM (`4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:ROM`) from it |
+
+The formats are in `tooling/identity/unit_identity.py`, shared by the generator, the ADT tool and the host test
+`tooling/adt/test-adt-unit-identity.py`. A malformed value is refused without being echoed.
+
+**The build:** `tooling/k27/build-native-image.sh` (through `tooling/k273/build-k273-image.sh`) hands the file to
+`tooling/adt/make-piano-adt.py` when it exists for the unit being built. Without it the ADT is byte for byte what it was. The
+per-unit `--serial-number` (`PIANO_MACOS_SERIAL`) takes 10 or 11 characters too, and two serials are refused: a unit whose env
+still carries `PIANO_MACOS_SERIAL` drops it when it adopts the file.
+
+**IOPlatformUUID is beyond the file's reach** (verified in the k27 XNU source). `IOStartIOKit.cpp` creates the root nub and calls
+`IOPlatformExpertDevice::configureDefaults()`, which publishes the serial string and calls `generatePlatformUUID()`
+(`iokit/Kernel/IOPlatformExpert.cpp`): on arm64 it hashes a fixed namespace with `/chosen unique-chip-id` (8 bytes) and `chip-id`
+(4 bytes) and forces the version and variant bits (the x86_64 branch takes `/efi/platform system-id`). No ADT property carries a
+platform UUID, so the file's `platform-uuid` is checked and left aside. The only input is `unique-chip-id`
+(`make-piano-adt.py --unique-chip-id`, `UNIQUE_CHIP_ID`), the build's default on every unit today: all units have the same
+IOPlatformUUID. A per-unit one needs a per-unit `UNIQUE_CHIP_ID`, and that value also keys the AppleKeyStoreState wrapping
+(`package/AppleKeyStoreState`: another identity makes every keychain item wrapped before it unreadable), the NativeAES device
+keys, PianoBluetooth's fallback address and the ECID `pexpert/arm/pe_init.c` reports: an owner decision for a unit, to take
+before its store has keychain items, not part of the identity file.
+
+**Check on a unit built with the file** (the values stay unprinted): `ioreg -p IODeviceTree -r -d 1 | grep -c mlb-serial-number`
+and `ioreg -p IODeviceTree -n chosen -r -d 1 | grep -c piano-unit-rom` (expect 1 each; 0 today). Whether MobileGestalt and AuthKit
+then answer `MLBSerialNumber`, and whether Apple ID's SRP init returns a protocol, are the live checks that follow.
