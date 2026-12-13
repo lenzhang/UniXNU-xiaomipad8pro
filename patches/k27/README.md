@@ -232,6 +232,28 @@ python3 tooling/k27/test-piano-timebase.py "$XNU"
 python3 tooling/k27/test-piano-cpu-mutations.py "$XNU"
 ```
 
+### PFZ and EL0 speculation restrictions
+
+[0163](0163-k27-piano-pfz-commpage-and-specres.patch) enables the ARM text
+commpage for BCM2837 DEVELOPMENT. Its three entry points implement FIFO
+enqueue, FIFO dequeue and a TPIDR_EL0 update. The PFZ preserves the low 20
+CPU and cluster bits.
+
+`piano-specres=1` is the default. Commpage bit 44 and the public SPECRES
+sysctls wait for every CPU to report the feature and read back SCTLR_EL1
+bit 10. A failed restore withdraws the feature until reboot. Use
+`piano-specres=0` if the hypervisor intercepts the EL0 operations.
+`piano-arm-isa-report=1` logs each CPU's initial EnRCTX and the boot
+CPU's pointer authentication fields. The shared ABI keeps PAuth and
+PACIMP clear because it also serves keys-off tasks.
+
+Run the patch checks without arguments. Add a staged source tree for the
+register model and a standalone kernel for the linked instruction audit.
+
+```sh
+python3 tooling/k27/test-piano-pfz-specres.py "$XNU" --kernel "$KERNEL"
+```
+
 ### VM fault census
 
 [0157](0157-k27-piano-vmfault-census.patch) starts with
