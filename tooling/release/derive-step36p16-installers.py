@@ -241,7 +241,9 @@ def main():
     if alternate_step:
         assert previous == 15 and live_sum == pins['live_predecessors']['15']
         other_live_sum = pins['live_predecessors'][str(alternate_step)]
-        assert other_live_sum != live_sum and other_live_sum != pins['stage_sums_sha256']
+        # From Step 3.6.28 on a release may carry its predecessor's userland byte for byte (a kernel-collection-only step):
+        # the installed stage is then the release's own and the apply re-runs it unchanged.
+        assert other_live_sum != live_sum and (other_live_sum != pins['stage_sums_sha256'] or step >= SELECTOR_INSTALLED_STEP)
         alternate_stage = (alternate_step, other_live_sum)
     live_pins = f'LIVE_SUMS={live_sum}'
     if alternate_stage:
