@@ -103,3 +103,15 @@ class ScoreTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WakeMarkTests(unittest.TestCase):
+    def test_marks(self):
+        from uiscore.scenarios import wake_marks
+        t = ("2026-12-14 02:04:39.806 Df kernel.development[0:7e] PMRD: requestUserActive from IOPMrootDomain for WakeTypeAlarm\n"
+             "2026-12-14 02:04:39.856 Df kernel.development[0:b5] (NativeGopDisplay) NativeGopDisplay: display on\n"
+             "2026-12-14 02:04:39.937 Df kernel.development[0:f9] (PianoBacklight) PianoBacklight: display power: system 1, WindowServer 1: on\n")
+        m = wake_marks(t, "+0800")
+        self.assertAlmostEqual(m["display_on_ms"], 50.0)
+        self.assertAlmostEqual(m["backlight_on_ms"], 131.0)
+        self.assertEqual(m["wake_epoch_us"], 1797185079806000.0)

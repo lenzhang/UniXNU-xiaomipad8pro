@@ -181,36 +181,80 @@ def run_media():
     return MEDIA
 
 
-def s9_sleep_wake(run, sleep_s=12, safety_s=50):
-    """pmset sleepnow with an RTC wake as the safety net; a HID key wakes it; wake -> first new latch, display on, WS answers."""
-    with run.measure("S9", title="sleep/wake: wake to usable desktop") as m:
+def s9_sleep_wake(run, safety_s=25):
+    """pmset sleepnow with an RTC wake (the HID port cannot wake it: PianoDwc3's gadget disconnects in system sleep, so the
+    host's input port is gone until the wake). Wake to display on / backlight on / first new latch from the kernel log's
+    wake markers and the flip ring, all on the pad's clocks (the mach clock pauses in sleep: only post-wake pairs map)."""
+    import datetime
+    with run.measure("S9", title="sleep/wake: RTC wake to lit display and first frame") as m:
+        t_sleep = run.pad.run("/bin/date '+%Y-%m-%d %H:%M:%S'").stdout.strip()
+        tz = run.pad.run("/bin/date '+%z'").stdout.strip()
         run.pad.root(f"/usr/bin/pmset relative wake {safety_s}")
         run.pad.root("/usr/bin/pmset sleepnow")
-        time.sleep(sleep_s)
-        t_wake = run.hid.key("shift", kind="wake")
+        m.extra["sleep_at"] = t_sleep
+        time.sleep(8)
         back = None
-        for _ in range(120):
-            r = run.pad.run("/usr/sbin/sysctl -n machdep.piano_dpu_idle_state", timeout=10)
-            if r.returncode == 0:
-                back = now_us()
+        for _ in range(90):   # up to ~6 min for the USB link and ssh
+            r = run.pad.run("/usr/sbin/sysctl -n machdep.piano_sleep", timeout=15)
+            if r.returncode == 0 and r.stdout:
+                back = time.time()
+                m.extra["sleep_line"] = r.stdout[:300]
                 break
-            time.sleep(0.5)
+            time.sleep(3)
+        if not back:
+            m.note("pad not back over ssh within 6 min of the RTC wake")
+            return
+        run.reopen_hid()
         run.clock.sync()
-        # host times after the wake map with the new offset (the pad's mach clock paused while asleep)
-        m.event(t_wake, "probe-wake")
-        m.extra["ssh_back_ms"] = (back - t_wake) / 1000 if back else None
-        lit = None
-        for _ in range(40):
-            if run.pad.run("/usr/sbin/sysctl -n machdep.piano_dpu_idle_state").stdout.find("display=on") >= 0:
-                lit = now_us()
-                break
-            time.sleep(0.25)
-        m.extra["display_on_ms"] = (lit - t_wake) / 1000 if lit else None
-        t0 = now_us()
-        front = run.probe("front")
-        m.extra["ws_answer_ms"] = (now_us() - t_wake) / 1000 if front.strip() else None
-        m.extra["sleep_line"] = run.pad.run("/usr/sbin/sysctl -n machdep.piano_sleep").stdout[:400]
-        time.sleep(2)
+        time.sleep(3)
+        logt = run.pad.root(f"/usr/bin/log show --style compact --start {shlex.quote(t_sleep)} --predicate "
+                            "'process BEGINSWITH \"kernel\" AND (eventMessage CONTAINS \"PMRD: requestUserActive\" OR "
+                            "eventMessage CONTAINS \"PianoInput: wake\" OR eventMessage CONTAINS \"NativeGopDisplay: display on\" OR "
+                            "eventMessage CONTAINS \"WindowServer 1: on\" OR eventMessage CONTAINS \"gpu resume\")' 2>&1 | "
+                            "/usr/bin/grep -v '^Filtering\\|^Timestamp' | /usr/bin/cut -c1-300", timeout=120).stdout
+        (run.out / "S9" / "wake-log.txt").write_text(logt)
+        marks = wake_marks(logt, tz)
+        m.extra.update({k: v for k, v in marks.items()})
+        pair = run.probe("clock").split()
+        ring = run.read_ring()
+        if ring and marks.get("wake_epoch_us") and len(pair) == 2:
+            off = int(pair[0]) - int(pair[1])   # post-wake mach - wall
+            from . import parsers as P
+            lat = sorted(P.latch_times_us(ring["entries"], ring["lines"], ring["hz"]))
+            wake_mach = marks["wake_epoch_us"] + off
+            first = P.first_after(lat, wake_mach)
+            m.extra["first_latch_ms"] = (first - wake_mach) / 1000 if first else None
+        m.extra["locked_after_wake"] = run.locked()
+
+
+def wake_marks(text, tz):
+    """Kernel log wake markers -> epoch microseconds of the wake and ms from it to display on / backlight on / GPU resume."""
+    import datetime
+    import re
+
+    def ts(line):
+        mm = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+)", line)
+        if not mm:
+            return None
+        dt = datetime.datetime.strptime(mm.group(1) + tz, "%Y-%m-%d %H:%M:%S.%f%z")
+        return dt.timestamp() * 1e6
+
+    out = {}
+    wake = None
+    for line in text.splitlines():
+        t = ts(line)
+        if t is None:
+            continue
+        if wake is None and ("PMRD: requestUserActive" in line or "PianoInput: wake" in line):
+            wake = t
+            out["wake_epoch_us"] = t
+            out["wake_line"] = line[:160]
+        elif wake is not None:
+            for key, pat in (("display_on_ms", "NativeGopDisplay: display on"), ("backlight_on_ms", "WindowServer 1: on"),
+                             ("gpu_resume_ms", "gpu resume")):
+                if pat in line and key not in out:
+                    out[key] = (t - wake) / 1000.0
+    return out
 
 
 # ------------------------------------------------------------------------------------------------------ wallpaper

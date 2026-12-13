@@ -149,6 +149,24 @@ class Run:
                     return True
         return False
 
+    def reopen_hid(self, wait_s=120):
+        """The HID port after a sleep (the gadget re-enumerates): wait for the node, open it again."""
+        from .pad import Hid
+        dev = self.hid.device
+        try:
+            self.hid.port.close()
+        except Exception:
+            pass
+        for _ in range(wait_s):
+            if os.path.exists(dev):
+                try:
+                    self.hid = Hid(dev)
+                    return True
+                except Exception:
+                    pass
+            time.sleep(1)
+        return False
+
     def console_user(self):
         return self.pad.run("/usr/bin/stat -f %Su /dev/console").stdout.strip()
 
@@ -254,7 +272,10 @@ class Run:
         except Exception as e:   # a scenario failure is recorded, the window still closes and is saved
             err = f"{type(e).__name__}: {e}"
             self.log(f"  {sid}: scenario error {err}")
-            self.hid.release()
+            try:
+                self.hid.release()
+            except Exception:
+                pass
         t_end = now_us()
         self.pad.root(f"/usr/bin/touch {pdir}/stop")
         for _ in range(40):

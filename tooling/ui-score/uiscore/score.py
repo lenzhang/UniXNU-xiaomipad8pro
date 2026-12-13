@@ -124,9 +124,11 @@ def build(results, whole=None):
     r = R.get("S9")
     if r:
         e = r["extra"]
-        v = e.get("display_on_ms")
-        row(rows, "S9", "wake to display on (s)", round(v / 1000, 2) if v else None, 3.0, "<=", "proxy",
-            f"HID key -> display=on (ssh poll); ssh back {r1(e.get('ssh_back_ms'))} ms, WS answers {r1(e.get('ws_answer_ms'))} ms")
+        v = e.get("first_latch_ms")
+        row(rows, "S9", "wake to first new frame (s)", round(v / 1000, 3) if v is not None else None, 3.0, "<=", "proxy",
+            f"RTC wake (kernel wake marker) -> first flip-ring latch; display on {r1(e.get('display_on_ms'))} ms, backlight "
+            f"(WindowServer on) {r1(e.get('backlight_on_ms'))} ms; lock screen after wake {e.get('locked_after_wake')}",
+            None if v is not None else "no wake marker or ring")
     # ---- aerial
     for sid in ("S8a", "S8b", "S2"):
         r = R.get(sid)
@@ -182,7 +184,7 @@ def build(results, whole=None):
     # ---- all scenarios: crashes, lit display
     for sid in sorted(R):
         r = R[sid]
-        if not r["display_ok"]:
+        if not r["display_ok"] and sid != "S9":
             row(rows, sid, "display lit through the window", f"{r['display_samples']}", "", "", "direct",
                 "every number of this scenario is VOID for frame metrics", "display off")
         if r.get("error"):

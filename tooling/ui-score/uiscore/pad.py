@@ -133,6 +133,7 @@ class Hid:
 
     def __init__(self, device, delay_ms=8):
         self.m = _load_input_module()
+        self.device = device
         self.port = self.m.Port(device, ack=True, delay=0)
         self.delay = delay_ms / 1000.0
         self.events = []   # (host_us, kind)
@@ -194,4 +195,7 @@ class Hid:
 
     def close(self):
         self.release()
-        self.port.close()
+        try:
+            self.port.close()
+        except Exception:
+            pass
