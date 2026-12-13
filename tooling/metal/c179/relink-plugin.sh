@@ -35,7 +35,7 @@ fi
 ARCH=${PIANO_BUNDLE_ARCH:-arm64e}
 case "$ARCH" in arm64|arm64e) ;; *) usage ;; esac
 SANITIZE=${PIANO_BUNDLE_SANITIZE:-none}
-case "$SANITIZE" in none|address|address,undefined) ;; *) usage ;; esac
+case "$SANITIZE" in none|address|address,undefined|thread) ;; *) usage ;; esac
 D=$S/work/piano
 P=$D/tooling/metal/turnip-a830
 U=$S/work/frontend
@@ -114,7 +114,9 @@ SANITIZER_LINK=()
 if [ "$SANITIZE" != none ]; then
   CXX+=(-fsanitize="$SANITIZE" -fno-omit-frame-pointer)
   runtime=$(xcrun clang++ --print-resource-dir)/lib/darwin
-  SANITIZER_LINK=("$runtime/libclang_rt.asan_osx_dynamic.dylib" -rpath "$runtime")
+  sanitizer_runtime=asan
+  if [ "$SANITIZE" = thread ]; then sanitizer_runtime=tsan; fi
+  SANITIZER_LINK=(-no_compact_unwind "$runtime/libclang_rt.${sanitizer_runtime}_osx_dynamic.dylib" -rpath "$runtime")
   if [ "$SANITIZE" = address,undefined ]; then
     CXX+=(-fsanitize-undefined-strip-path-components=100)
     SANITIZER_LINK+=("$runtime/libclang_rt.ubsan_osx_dynamic.dylib")
