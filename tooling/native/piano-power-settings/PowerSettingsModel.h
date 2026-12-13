@@ -251,7 +251,7 @@ static inline int ps_bootflag_decode(int byte, int *once, int *def)
 }
 
 enum ps_request_status { PS_REQ_OK, PS_REQ_BAD_OP, PS_REQ_BAD_KEY, PS_REQ_BAD_VALUE, PS_REQ_DENIED };
-enum ps_op { PS_OP_NONE, PS_OP_GET, PS_OP_SET, PS_OP_BF_GET, PS_OP_BF_SET };
+enum ps_op { PS_OP_NONE, PS_OP_GET, PS_OP_SET, PS_OP_BF_GET, PS_OP_BF_SET, PS_OP_RESTART };
 
 // A request as the Mach service decodes it: OP "get" / "set" / "bootflag" / "bootflag-set", KEY and VALUE strings (null when absent or
 // not a string). For "bootflag-set" VALUE is the boot-flag request number (a number); VALUE is unused by the read.
@@ -270,6 +270,10 @@ static inline enum ps_request_status ps_request_parse(const char *op, const char
   }
   if (!strcmp(op, "bootflag")) {   // read the raw byte (root-only; the daemon is root)
     out->op = PS_OP_BF_GET;
+    return PS_REQ_OK;
+  }
+  if (!strcmp(op, "restart")) {   // restart now, after the OS switch wrote its request: shutdown -r needs root, the client is a user
+    out->op = PS_OP_RESTART;
     return PS_REQ_OK;
   }
   if (!strcmp(op, "bootflag-set")) {   // write a request; the whitelist is checked against ps_bootflag_request_check by the daemon

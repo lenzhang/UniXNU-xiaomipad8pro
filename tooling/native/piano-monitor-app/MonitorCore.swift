@@ -550,16 +550,10 @@ enum BootFlagClient {
     return (ok, err)
   }
 
-  // the restart is the client's job (like piano-startup-disk): /sbin/shutdown -r now, no sudo, no sysctl
+  // the restart goes through the root daemon: /sbin/shutdown -r now as a user exits 1 (owner 2026-12-13, "shutdown status 1")
   static func shutdownNow() -> Int32 {
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/sbin/shutdown")
-    p.arguments = ["-r", "now"]
-    p.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C"]
-    p.standardOutput = FileHandle.nullDevice
-    p.standardError = FileHandle.nullDevice
-    do { try p.run(); p.waitUntilExit(); return p.terminationStatus }
-    catch { return -1 }
+    let r = request(op: "restart", value: nil)
+    return r.ok ? 0 : 1
   }
 }
 

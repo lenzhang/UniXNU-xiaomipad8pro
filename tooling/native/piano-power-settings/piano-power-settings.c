@@ -25,7 +25,7 @@
 //      root-only both ways, so the pane and PianoMonitor read it here); "bootflag-set" <request> writes it: the request number is checked
 //      against the whitelist first (1..8 valid, 9/10 reserved for the Windows tile, anything else refused) and only then written as root by
 //      sysctlbyname; the PianoDwc3 kext refuses every write unless piano-bootflag-write=1 (EPERM), and the daemon maps that and the other
-//      errno/kext refusals to a ps_bootflag_status for the client. The restart itself is the client's job (shutdown -r now).
+//      errno/kext refusals to a ps_bootflag_status for the client. "restart" then runs shutdown -r now as root (a user's shutdown fails).
 //   3. serves the power key's display-off request: PianoPolicy bumps the property piano-policy-display-sleep-requests on its service and
 //      sends kIOMessageServicePropertyChange; on a counter above the last handled one this runs /usr/bin/pmset displaysleepnow (the root
 //      daemon of piano-policy-agent does the same for the cover) and writes machdep.piano_policy_display_sleep_served. If the display
@@ -758,6 +758,15 @@ static void handle(xpc_connection_t peer, xpc_object_t msg)
     say("bootflag request %d from uid %u: %s", r.value, (unsigned)euid,
         outcome == PS_BF_OK ? "written" : ps_bootflag_status_text(outcome));
     xpc_connection_send_message(peer, reply);
+    return;
+  }
+  if (st == PS_REQ_OK && r.op == PS_OP_RESTART) {   // the OS switch's restart: the reply first, then shutdown -r now as root
+    xpc_dictionary_set_bool(reply, "ok", true);
+    xpc_connection_send_message(peer, reply);
+    say("restart requested by uid %u", (unsigned)euid);
+    char *const argv[] = {"/sbin/shutdown", "-r", "now", NULL};
+    pid_t pid;
+    if (!gSysctlDir && posix_spawn(&pid, argv[0], NULL, NULL, argv, environ)) say("restart: shutdown could not be started (%s)", strerror(errno));
     return;
   }
   if (st == PS_REQ_OK && (r.op == PS_OP_GET || r.op == PS_OP_BF_GET) && !gHaveSettings) apply("get");
