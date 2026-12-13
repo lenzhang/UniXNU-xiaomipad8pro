@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <thread>
 
 using namespace pianothermal;
@@ -287,11 +288,14 @@ void testSaturatedSnap()
   struct Run {
     unsigned topAtUs = 0, intermediate = 0, writes = 0;
   };
+  // The table and the scheduler live on the heap: the host build keeps the kext's 384-byte frame limit.
   auto run = [&](const uint32_t (&khz)[16], bool snap, bool headroom, unsigned ceiling) {
-    scmi::Domain table{};
+    const auto tStorage = std::make_unique<scmi::Domain>();
+    auto &table = *tStorage;
     table.canSet = true;
     for (unsigned i = 0; i < 16; ++i) scmi::addLevel(table, {i + 1, 0, khz[i], 0, 0});
-    Scheduler sched;
+    const auto sStorage = std::make_unique<Scheduler>();
+    auto &sched = *sStorage;
     sched.halfLife = halfLife;
     auto &ds = sched.domains[1];
     ds.table = &table;
@@ -344,10 +348,12 @@ void testSaturatedSnap()
   // Fast ramp-down: the snapped domain whose core goes idle drops to the floor at the next decision (no hold), and a poll whose
   // busiest core is under 85 % does not snap it back.
   {
-    scmi::Domain table{};
+    const auto tStorage = std::make_unique<scmi::Domain>();
+    auto &table = *tStorage;
     table.canSet = true;
     for (unsigned i = 0; i < 16; ++i) scmi::addLevel(table, {i + 1, 0, primeKhz[i], 0, 0});
-    Scheduler sched;
+    const auto sStorage = std::make_unique<Scheduler>();
+    auto &sched = *sStorage;
     sched.halfLife = halfLife;
     auto &ds = sched.domains[1];
     ds.table = &table;
