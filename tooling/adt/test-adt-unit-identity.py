@@ -36,7 +36,7 @@ FAKE = {'serial-number': 'TESTSERIAL0', 'mlb-serial-number': 'TESTMLB000000000A'
         'platform-uuid': '00000000-0000-4000-8000-000000000001', 'rom': '0c0d0e0f1000'}
 # A value that breaks one rule per key.
 BAD = {'serial-number': ('TESTSERIA', 'TESTSERIAL01', 'TESTSERIA-L', 'TESTSERIAé'),
-       'mlb-serial-number': ('TESTMLB0000000', 'TESTMLB000000000', 'TESTMLB000000000AB', 'TESTMLB-000000000A'),
+       'mlb-serial-number': ('TESTMLB000000', 'TESTMLB000000000', 'TESTMLB000000000AB', 'TESTMLB-000000000A'),
        'platform-uuid': ('00000000-0000-4000-8000-0000000000', 'not-a-uuid', '00000000-0000-4000-8000-00000000ZZZZ'),
        'rom': ('0c0d0e0f10', '0c0d0e0f100000', '0c0d0e0f100g', '0e0d0e0f1000', '0d0d0e0f1000')}   # short, long, not hex, locally administered, multicast
 HW_SERIAL = 'a1b2c3d4'   # a fake unit's ABL serial for the plumbing (never a real unit's)
@@ -71,7 +71,11 @@ def refused(message, what, *values):
 
 def formats():
     print('== the identity file\'s formats (tooling/identity/unit_identity.py)')
-    check(unit_identity.parse(text_of(), 'identity.toml') == FAKE, 'the four values of a well-formed file load unchanged')
+    try:
+        loaded = unit_identity.parse(text_of(), 'identity.toml')
+    except ValueError:
+        loaded = None
+    check(loaded == FAKE, 'the four values of a well-formed file load unchanged')
     check(unit_identity.serial_ok('testserial0') and unit_identity.serial_ok('TESTSERIAL'), 'a serial is 10 or 11 letters and digits, either case')
     # make-piano-adt.py repeats the serial rule so that a tree may stage it alone: the two must agree.
     rule = re.search(r"^SERIAL_NUMBER = re\.compile\(r?'(.+?)'\)", (TOOLS / 'make-piano-adt.py').read_text(), re.M)
