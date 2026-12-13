@@ -588,6 +588,7 @@ PianoNullEthernet, after checking that the TimeSync clock ID stays stable. The M
 | `piano-wifi-txerr=0` | 1 | PianoWifiEthernet: an output refused returns `kIOReturnOutputDropped` as up to 10r rather than its errno. With no output queue the family's `if_output` hands `outputPacket`'s value to the stack as an errno, and `kIOReturnOutputDropped` is 2 (ENOENT): TCP gave it to the writer, and every upload ended when PianoWifi's transmit queue first filled (10q, 10r: `nc` ended after 0.1-0.6 s; 3627 refused). ENOBUFS is a full queue to TCP (it backs off and goes on). The transmit queue is 128 frames since 10s (32) |
 | `piano-wifi-tx-pull=0` | 1 (since 2026-11-30) | PianoWifiEthernet: the TX output on IONetworkingFamily's pull model (§5.2 B) rather than the push `outputPacket`: `configureOutputPullModel(256)` at the attach, `outputStart` asks `piano_wifi_net_tx_room` before each dequeue and pulls while the 128-slot ring has room (no frame is dequeued to be dropped), no room stops it with `kIOReturnNoResources` (the classq keeps the rest and the sending socket gets the flow advisory a push interface never gives), and each transmit turn that freed a slot (PianoWifiNet.h v2's `sent`) calls `signalOutputThread` once. `machdep.piano_wifi_tx_pull_state` shows the counts. 0: the push model byte for byte (`piano-wifi-txerr` rules, ENOBUFS on a full ring, no flow advisory) |
 | `piano-wifi-crashtest=S` | 0 | a test: S s after the port first opens on a pass a restart began, the chip is asked once for its crash dump environment (MHI's SoC reset request, as the MHI host forces a dump), so that one unattended boot shows the restart after a crash |
+| `wifi-link-quality=0` | 1 at level 8 and above, 0 below | PianoWifiEthernet: hand the network stack the interface's link quality metric (`ifnet_set_link_quality`, §13.7) and batch the Ethernet input of one radio poll. `0`: neither, and a metric already published is put back as the interface had it. At run time `sysctl machdep.piano_wifi_link_quality` (0 or 1) |
 | `piano-wifi-rejoin=0` | 1 at level 8 | when an association ends (the access point's deauthentication or disassociation, a beacon miss, a kickout, the 802.1X client's `LEAVE`, our own leave) or a join fails, end the level (as before). By default level 7 joins again from the profile after 2, 5, 10, 20, 30, then 60 s (back to 2 s after a port that opened); never after a stop, a dead chip or no profile |
 | `piano-wifi-droptest=S` | 0 | a test: S s after the port first opens the station leaves its association once (our deauthentication), so that an unattended boot shows the rejoin |
 | `piano-wifi-clientwait=MS` | 30000 at level 8, 0 below | a WPA2 profile is handed to the join only once an 802.1X client is connected to the port, waited for up to MS on each join; then the join goes ahead anyway (its handshake is missed and the rejoin tries again). 0: no wait; none either when the port is not registered. The installed v3 boot of 2026-11-14 associated before its supplicant was connected and was dropped after 3.3 s (reason 15) |
@@ -2691,6 +2692,46 @@ calls `input` for every received frame that is not EAPOL, and `link(up, mac)` wh
 ends. The default station's address is its own `02:50:49:41:4e:04`; the en0 take-over uses `...:01`. The station never sees
 EAPOL frames by default (switch `0x08` adds them, for a BPF-based supplicant). Some driver counters still call this interface
 "en0" as a historical name, whatever its BSD name is.
+
+**The link quality metric (built 2026-12-05; the tiers, the follow of the signal and the rate of 2026-12-13; host-tested,
+compiled into both kexts, never run on a tablet).** A driver that never calls `ifnet_set_link_quality` leaves the stack's
+metric for its interface at *off* (-2), configd publishes that as the interface's `LinkQuality`, and apsd is then reported
+never to connect to the push service (no push token, so an Apple Account sign-in cannot finish). PianoWifiEthernet calls it from
+`netBatchFinish`, which PianoWifi's own thread reaches twice: from the link callback as the port opens and as the association
+ends, and at the end of every receive poll. That thread is the ladder's, never an interrupt, and the callback runs under the
+boundary's call lock (`piano_wifi_net_detach` waits on it). `package/PianoWifi/WifiLinkQuality.h` holds the policy:
+
+| Received signal | Metric | The stack's tier (`net/if_private.h`) |
+|---|---|---|
+| -67 dBm and stronger | 100 | good |
+| weaker than -67 down to -80 dBm | 50 | poor |
+| -81 dBm and weaker | 20 | minimally viable |
+| associated, no valid reading | -1 | unknown |
+| no association, or the interface not up | -2 | off |
+
+The stack rounds any other number down to the next tier and has none between good and poor, so a moderate signal is *poor*
+and a poor one *minimally viable*. The tier 10 (*abort*, the stack's *bad*) is never published: at it NECP drops the
+interface's routes and the TCP timers are told to end their connections (`bsd/net/dlil.c` `if_lqm_update`). The six values
+are the header's: `PianoWifiEthernet.cpp` asserts its constants against `IFNET_LQM_THRESH_*` at its compile (the host tests
+build the header alone).
+
+The signal is the firmware's own beacon RSSI once its device counters answered for this association (`level8Counters`), else
+the RSSI the join's scan measured (`linkRssi` in `PianoWifi.cpp`). While the port is open, and only with the publish switch
+on, the counters are asked for every 10 s (`requestVdevStats`; `piano-wifi-l8stats=0` asks for none and the scan's value
+stands).
+
+When it goes out (`LqmPublishGate`): at once on a change of tier, otherwise again every 10 s (the stack ignores a value it
+carries, so that only re-states it), and a call the stack refuses (the interface not fully attached: `ENXIO`) is made again no
+sooner than a second later, never once per poll. The metric the stack had before the first publish is remembered and put back
+when the switch is turned off. A change logs one line, `WifiLink enabled=1 rssi=-NN metric=NN`. The switch is `wifi-link-quality`
+(§6).
+
+Host test: `tests/wifi_link_quality_host.cpp` (7 scenarios: the tiers on each side of each boundary, the gate, the rate over
+ten minutes of polls, the refused rate, and the receive batches' own three). Nine mutants of the header (an unlimited period,
+a refusal taken as published, an immediate retry, each boundary moved by one, off as unknown, unknown as a tier, a waiting
+first publish, a 5 s period) each fail it. **Still waiting for the tablet:** after a join, `scutil` shows
+`State:/Network/Interface/en0/LinkQuality` as a live tier that follows the signal and as `off` after a leave, the
+`WifiLink` lines follow a walk away from the access point, and apsd holds its connection.
 
 **2. The 802.1X port (kernel <-> user space).** A kernel control socket named `com.unixnu.driver.PianoWifi.8021x`
 (`PF_SYSTEM`, `SOCK_DGRAM`, `SYSPROTO_CONTROL`; `CTLIOCGINFO` for its id, `connect` with `sc_unit` 0). Root only; one client at
