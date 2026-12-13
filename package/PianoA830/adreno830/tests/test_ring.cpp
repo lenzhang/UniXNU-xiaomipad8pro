@@ -537,6 +537,109 @@ int main()
         CHECK(r.submitFramed(one,1,&fence,E)==kIOReturnSuccess && fence==7 && stampFlags.back()==(E|C));   /* after a recovery */
         ++stampCases;
     }
+    /* The CP-side timing (A830CpTiming.h, UniXNU-piano 2026-12-13): a ring bound to the slots gives every framed submission three
+     * CP_REG_TO_MEM of CP_ALWAYS_ON_COUNTER and a CP_MEM_WRITE of its seqno, into the slot seqno & 63: the first stamp after the
+     * prologue's wait for idle (on BR, before the threads are set), the second at the framed fence's BR selection before the CCU
+     * invalidates, the third and the tag after the wait on the BV fence and before the ring timestamp. Every packet the framing
+     * had keeps its words, its thread and its order; kernel and raw submissions, and a ring without the binding, are as before. */
+    unsigned timingCases=0;
+    {
+        reset();NativeAdrenoRing r;CHECK(attach(r)==kIOReturnSuccess);
+        CHECK(!r.timing() && r.timingWords()==0 && r.timingSlot(5)==0);
+        CHECK(r.setTiming(0x302800)==kIOReturnSuccess && r.timing() && r.timingWords()==NativeAdrenoRingTimingWords &&
+              NativeAdrenoRing::framedWords(2,true)==11+28+2+31);   /* the static count leaves the timing out */
+        CHECK(r.setTiming(0x302804)==kIOReturnBadArgument && r.timingSlot(5)==0x302800+32*5);   /* misaligned: refused, kept */
+        const uint32_t words[2]={0xaaaa0001,0xaaaa0002};uint32_t fence=0;
+        r.useContext(7);
+        CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && fence==1);
+        CHECK(r.writeIndex()==11+28+2+31+NativeAdrenoRingTimingWords && r.timingSlot(1)==0x302820);
+        /* the prologue with the context entry: ..., CACHE_FLUSH7, CACHE_INVALIDATE7, WAIT_FOR_IDLE, the start stamp, BOTH, marker */
+        CHECK(op(ring[30])==0x46 && op(ring[32])==0x46 && op(ring[34])==0x26);
+        CHECK(op(ring[35])==0x3e && (ring[35]&0x3fffu)==3 && ring[36]==0x400808e7u && ring[37]==0x302820 && ring[38]==0);
+        CHECK(op(ring[39])==0x17 && ring[40]==3 && op(ring[41])==0x65 && ring[42]==0x101 && ring[43]==words[0] && ring[44]==words[1]);
+        const uint32_t g=45;   /* the framed fence: 43 words of prologue, the two user words */
+        CHECK(reg4(ring[g])==0x82c && ring[g+1]==1 && op(ring[g+2])==0x17 && ring[g+3]==1);
+        CHECK(op(ring[g+4])==0x3e && ring[g+5]==0x400808e7u && ring[g+6]==0x302828 && ring[g+7]==0);   /* end */
+        CHECK(op(ring[g+8])==0x46 && ring[g+9]==0x18 && op(ring[g+10])==0x46 && ring[g+11]==0x19 && op(ring[g+12])==0x17 && ring[g+13]==2);
+        CHECK(op(ring[g+14])==0x46 && ring[g+15]==0x08000031u && ring[g+16]==0x30000c && ring[g+18]==1 && op(ring[g+19])==0x17);
+        CHECK(ring[g+20]==1 && op(ring[g+21])==0x14 && ring[g+22]==0 && ring[g+23]==0x30000c && ring[g+25]==1);
+        CHECK(op(ring[g+26])==0x3e && ring[g+27]==0x400808e7u && ring[g+28]==0x302830 && ring[g+29]==0);   /* done */
+        CHECK(op(ring[g+30])==0x3d && (ring[g+30]&0x3fffu)==3 && ring[g+31]==0x302838 && ring[g+32]==0 && ring[g+33]==1);   /* the tag */
+        CHECK(op(ring[g+34])==0x46 && ring[g+35]==0x88000031u && ring[g+36]==0x300004 && ring[g+38]==1);
+        CHECK(op(ring[g+39])==0x17 && ring[g+40]==3 && op(ring[g+41])==0x65 && ring[g+42]==0x100);
+        ++timingCases;
+        /* without the context entry: 15 words before the user words, 43 after; the stamp after the idle boundary */
+        consume(1);
+        CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && fence==2 && r.writeIndex()==88+15+2+43);
+        const uint32_t second=88;
+        CHECK(op(ring[second+2])==0x46 && op(ring[second+4])==0x46 && op(ring[second+6])==0x26);
+        CHECK(op(ring[second+7])==0x3e && ring[second+9]==0x302840 && op(ring[second+11])==0x17 && ring[second+12]==3 &&
+              ring[second+15]==words[0]);
+        CHECK(lastThread(second,second+15)==A8XX_CP_THREAD_BOTH);
+        CHECK(reg4(ring[second+17])==0x82c && op(ring[second+21])==0x3e && ring[second+23]==0x302848);
+        CHECK(op(ring[second+43])==0x3e && ring[second+45]==0x302850 && op(ring[second+47])==0x3d && ring[second+48]==0x302858 &&
+              ring[second+50]==2);
+        ++timingCases;
+        /* the kernel's own work carries none of it */
+        const uint32_t one[1]={0x1234};
+        CHECK(r.submit(one,1,&fence)==kIOReturnSuccess && fence==3 && r.writeIndex()==88+60+1+7);
+        CHECK(reg4(ring[r.writeIndex()-7])==0x82c && ring[r.writeIndex()-6]==3 && op(ring[r.writeIndex()-5])==0x46 &&
+              ring[r.writeIndex()-4]==0x88000031u && ring[r.writeIndex()-3]==0x300004 && ring[r.writeIndex()-1]==3 &&
+              r.timingSlot(3)==0x302860);
+        ++timingCases;
+        /* the slot wraps with the seqno: 64 + 5 shares the slot of 5 */
+        consume(3);
+        for(uint32_t seq=4;seq<=69;++seq)CHECK(r.submitFramed(one,1,&fence)==kIOReturnSuccess && fence==seq);
+        const uint32_t at=r.writeIndex()-(11+a830cptiming::PrologueWords+1+NativeAdrenoRingFramedFenceWords+a830cptiming::FenceWords);
+        CHECK(r.timingSlot(69)==0x302800+32*5 && ring[at+9]==0x302800+32*5 && ring[at+8]==0x400808e7u);
+        ++timingCases;
+        /* a whole timed submission decodes, and every stamp lands where the thread in force is BR */
+        consume(69);
+        uint32_t ibHeader=0;   /* a parity-correct CP_INDIRECT_BUFFER, so the whole submission decodes */
+        CHECK(AdrenoPM4Type7(0x3f,3,&ibHeader)==AdrenoPM4Success);
+        const uint32_t ib[4]={ibHeader,0x12345000u,0x9u,0x40u};
+        const uint32_t third=r.writeIndex();
+        CHECK(r.submitFramed(ib,4,&fence)==kIOReturnSuccess && fence==70);
+        AdrenoPM4Packet plan[64];
+        size_t count=0,stamps=0;
+        CHECK(AdrenoPM4Plan(ring+third,15+4+43,plan,64,&count)==AdrenoPM4Success && count==22);
+        for(size_t i=0;i<count;++i) {
+            if(plan[i].type!=7 || plan[i].identifier!=0x3e)continue;
+            uint32_t thread=0xffffffffu;
+            for(size_t j=0;j<i;++j) {
+                const uint32_t w=uint32_t(plan[j].header_word);
+                if(plan[j].type==7 && ((ring[third+w]>>16)&0x7fu)==0x17u)thread=ring[third+w+1];
+            }
+            CHECK((thread&0xffu)==A8XX_CP_THREAD_BR);   /* the prologue's first selection carries SYNC_THREADS */
+            ++stamps;
+        }
+        CHECK(stamps==3);
+        ++timingCases;
+        /* the ring space the framing takes now includes the timing */
+        reset();NativeAdrenoRing s;CHECK(attach(s)==kIOReturnSuccess && s.setTiming(0x302800)==kIOReturnSuccess);
+        static uint32_t big[8192];
+        for(auto &w:big)w=0x5a5a5a5a;
+        CHECK(s.submitFramed(big,8192-8-(11+28+31+16)+1,&fence)==kIOReturnNoResources);
+        CHECK(s.submitFramed(big,8192-8-(11+28+31+16),&fence)==kIOReturnSuccess && s.writeIndex()==8184);
+        /* off again: the framing as before */
+        CHECK(s.setTiming(0)==kIOReturnSuccess && !s.timing() && s.timingWords()==0 && s.timingSlot(1)==0);
+        ++timingCases;
+        /* a replay takes the slot of its own fence; the binding takes the ring lock */
+        reset();NativeAdrenoRing q;CHECK(attach(q)==kIOReturnSuccess);q.setLock(&ringLock);
+        CHECK(q.setTiming(0x302800)==kIOReturnSuccess && peer.locks==1 && peer.unlocks==1);
+        uint32_t last=0;
+        q.useContext(3);
+        CHECK(q.submitFramed(one,1,&fence)==kIOReturnSuccess && fence==1 && q.recover(&last)==kIOReturnSuccess);
+        CHECK(q.replayFramed(one,1,1,0,NativeAdrenoRingSourceExternal)==kIOReturnSuccess);
+        /* the replayed job enters the context again: the entry, the start stamp, the user word, the fence with its two */
+        CHECK(ring[37]==0x302820 && ring[43]==one[0] && reg4(ring[44])==0x82c && ring[50]==0x302828);
+        CHECK(q.setTiming(0)==kIOReturnSuccess && peer.locks==5 && peer.unlocks==5 && peer.depth==0);   /* both bindings, submit, recover, replay */
+        ++timingCases;
+    }
+    std::printf("PASS: ring CP-side timing: %u cases (three CP_REG_TO_MEM of the counter and the seqno tag per framed submission, "
+                "after the idle boundary, at the fence's BR selection and after its wait on the BV fence, into the slot seqno & 63; "
+                "every other packet keeps its words, thread and order; kernel work and a ring without the binding as before)\n",
+                timingCases);
     std::printf("PASS: ring stamps for the queue meter: %u cases (kernel and framed submissions stamped once with their fence "
                 "between publication and the barrier, under the ring lock; raw packets, refusals and hook-less waiters never; "
                 "a dropped WPTR write re-stamped after the recovery; whose work it is (kernel, render server, external) and the "

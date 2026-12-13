@@ -10,7 +10,8 @@
  * bit 31), CP_SET_MARKER (0x65; 0x101 IFPC disable, 0x100 enable), CP_WAIT_TIMESTAMP (0x14), CP_RESET_CONTEXT_STATE (0x1f),
  * CP_WAIT_REG_MEM (0x3c, WRITE_EQ 3), CP_WAIT_FOR_IDLE (0x26), CCU_INVALIDATE_DEPTH 0x18 / COLOR 0x19, LRZ flush 0x26,
  * CACHE_FLUSH7 0x32 and CACHE_INVALIDATE7 0x33. The framing follows Linux a7xx_submit() and the A8XX branch of
- * a6xx_set_pagetable() (ARCHITECTURE 4.10). */
+ * a6xx_set_pagetable() (ARCHITECTURE 4.10). UniXNU-piano (2026-12-13): a ring with the CP-side timing (setTiming,
+ * A830CpTiming.h) gives every framed submission three CP_REG_TO_MEM (0x3e) of CP_ALWAYS_ON_COUNTER and one CP_MEM_WRITE (0x3d). */
 const NativeAdrenoRingRegs NativeAdrenoRingGen8Regs={
     A8XX_CP_RB_BASE,A8XX_CP_RB_CNTL,A8XX_CP_RB_RPTR_ADDR,A8XX_CP_RB_RPTR_ADDR_BV,
     A8XX_CP_RB_RPTR,A8XX_CP_RB_WPTR,A8XX_CP_RB_RPTR_BV,A8XX_CP_SCRATCH_GLOBAL(2),
@@ -79,6 +80,14 @@ void NativeAdrenoRing::setWaiter(const NativeAdrenoRingWaiter *waiter)
 void NativeAdrenoRing::setLock(const NativeAdrenoRingLock *lock)
 {
     lock_=lock && lock->lock && lock->unlock?*lock:NativeAdrenoRingLock{};
+}
+IOReturn NativeAdrenoRing::setTiming(uint64_t slots_iova)
+{
+    if(slots_iova && (slots_iova&7))return kIOReturnBadArgument;
+    enter();
+    timing_iova_=slots_iova;
+    leave();
+    return kIOReturnSuccess;
 }
 /* KGSL gen8_fenced_write (ARCHITECTURE 4.13.2): CP_RB_WPTR is behind the GMU AHB fence; a write that arrives while the GX
  * domain is not ready is dropped and flagged in WRITEDROPPED0. The write is then given again after 10 us, at most 200 times;
@@ -168,13 +177,13 @@ IOReturn NativeAdrenoRing::kick()
  * bit 0; then the cache flush/invalidate with a wait for idle, both threads and IFPC off around the user words. The thread the
  * user words run on must be BOTH, as Linux selects it (on the Gen8 A840 a BR-only thread stopped Turnip's first submission:
  * tu_init_hw needs BV to see its buffer). Independent of the bring-up profile (A830Profile.h). */
-IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,uint32_t waitFor,uint32_t *end)
+IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,uint32_t waitFor,uint32_t seq,uint32_t *end)
 {
     const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
-    uint32_t words[NativeAdrenoRingPrologueWords+NativeAdrenoRingResetWords]={0};
+    uint32_t words[NativeAdrenoRingPrologueWords+NativeAdrenoRingResetWords+NativeAdrenoRingTimingWords]={0};
     const uint32_t br=RingSyncThreads|RingThreadBr,syncBoth=RingSyncThreads|RingThreadBoth,both=RingThreadBoth,
         marker=A830_CP_SET_MARKER_IFPC_DISABLE;
-    const uint32_t count=NativeAdrenoRingPrologueWords+(reset?NativeAdrenoRingResetWords:0);
+    const uint32_t count=NativeAdrenoRingPrologueWords+(reset?NativeAdrenoRingResetWords:0)+(timing_iova_?a830cptiming::PrologueWords:0);
     size_t n=packet(words,0,RingThreadControl,&br,1);
     if(reset) {
         const uint64_t at4=fence_iova_+A830_MEMPTRS_FENCE;
@@ -197,6 +206,9 @@ IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,uint32_t waitFor,
     if(n)n=packet(words,n,RingFenceOpcode,&flush,1);
     if(n)n=packet(words,n,RingFenceOpcode,&invalidate7,1);
     if(n)n=packet(words,n,RingWaitForIdle,nullptr,0);
+    /* UniXNU-piano (2026-12-13): the CP-side timing's first stamp (A830CpTiming.h), on the BR thread the prologue runs on, after
+     * the idle boundary and before the user words: "the CP reached this submission". */
+    if(n && timing_iova_)n=a830cptiming::Stamp(words,sizeof words/sizeof words[0],n,timingSlot(seq)+a830cptiming::StartWord*4);
     if(n)n=packet(words,n,RingThreadControl,&both,1);
     if(n)n=packet(words,n,RingSetMarker,&marker,1);
     if(n!=count)return poison();
@@ -224,28 +236,37 @@ IOReturn NativeAdrenoRing::emitFence(uint32_t at,uint32_t seqno,uint32_t *end)
 IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end)
 {
     const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
-    uint32_t words[NativeAdrenoRingFramedFenceWords]={0};
+    uint32_t words[NativeAdrenoRingFramedFenceWords+NativeAdrenoRingTimingWords]={0};
     if(AdrenoPM4Type4(regs_.scratch,1,&words[0])!=AdrenoPM4Success)return poison();
     words[1]=seqno;
     const uint64_t at4=fence_iova_+A830_MEMPTRS_FENCE,bv=fence_iova_+NativeAdrenoRingFenceBvOffset;
+    /* the CP-side timing's second and third stamps and the tag (A830CpTiming.h), all on the BR thread the framed fence selects */
+    const uint64_t slot=timing_iova_?timingSlot(seqno):0;
     const uint32_t br=RingThreadBr,bvThread=RingThreadBv,both=RingThreadBoth,depth=RingCcuInvalidateDepth,
         color=RingCcuInvalidateColor,marker=A830_CP_SET_MARKER_IFPC_ENABLE;
     const uint32_t bvWrite[4]={RingFenceEvent|RingFenceEnable,(uint32_t)bv,(uint32_t)(bv>>32),seqno};
     const uint32_t bvWait[4]={0,(uint32_t)bv,(uint32_t)(bv>>32),seqno};
     const uint32_t fence[4]={RingFenceEvent|RingFenceEnable|RingFenceIrq,(uint32_t)at4,(uint32_t)(at4>>32),seqno};
     size_t n=packet(words,2,RingThreadControl,&br,1);
+    /* "end": the user words are issued (to the microengine), before the fence's drain. */
+    if(n && slot)n=a830cptiming::Stamp(words,sizeof words/sizeof words[0],n,slot+a830cptiming::EndWord*4);
     if(n)n=packet(words,n,RingFenceOpcode,&depth,1);
     if(n)n=packet(words,n,RingFenceOpcode,&color,1);
     if(n)n=packet(words,n,RingThreadControl,&bvThread,1);
     if(n)n=packet(words,n,RingFenceOpcode,bvWrite,4);
     if(n)n=packet(words,n,RingThreadControl,&br,1);
     if(n)n=packet(words,n,RingWaitTimestamp,bvWait,4);
+    /* "done": the full-surface writeback is complete; then the seqno, so a CPU that reads it sees all three stamps. */
+    if(n && slot) {
+        n=a830cptiming::Stamp(words,sizeof words/sizeof words[0],n,slot+a830cptiming::DoneWord*4);
+        if(n)n=a830cptiming::Tag(words,sizeof words/sizeof words[0],n,slot+a830cptiming::TagWord*4,seqno);
+    }
     if(n)n=packet(words,n,RingFenceOpcode,fence,4);
     if(n)n=packet(words,n,RingThreadControl,&both,1);
     if(n)n=packet(words,n,RingSetMarker,&marker,1);
-    if(n!=NativeAdrenoRingFramedFenceWords)return poison();
-    for(uint32_t i=0;i<NativeAdrenoRingFramedFenceWords;++i)ring_[(at+i)&mask]=words[i];
-    *end=(at+NativeAdrenoRingFramedFenceWords)&mask;return kIOReturnSuccess;
+    if(n!=NativeAdrenoRingFramedFenceWords+(slot?a830cptiming::FenceWords:0))return poison();
+    for(uint32_t i=0;i<n;++i)ring_[(at+i)&mask]=words[i];
+    *end=(at+uint32_t(n))&mask;return kIOReturnSuccess;
 }
 /* Write-combined ring memory needs only the barrier before WPTR; a cache-maintaining client cleans exactly what was written. */
 IOReturn NativeAdrenoRing::publish(uint32_t from,uint32_t to)
@@ -294,7 +315,7 @@ IOReturn NativeAdrenoRing::detach()
 }
 uint32_t NativeAdrenoRing::extraWords(bool framed,bool reset) const
 {
-    return framed?NativeAdrenoRingPrologueWords+(reset?NativeAdrenoRingResetWords:0)+NativeAdrenoRingFramedFenceWords:
+    return framed?NativeAdrenoRingPrologueWords+(reset?NativeAdrenoRingResetWords:0)+NativeAdrenoRingFramedFenceWords+timingWords():
         NativeAdrenoRingFenceWords;
 }
 IOReturn NativeAdrenoRing::submit(const uint32_t *words,size_t word_count,uint32_t *fence)
@@ -346,7 +367,7 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
         const uint32_t used=(next_-rptr)&mask;
         if(word_count+extra+NativeAdrenoRingGapWords>size_words-used) {status=kIOReturnBusy;break;}
         uint32_t at=next_;
-        if(framed && (status=emitPrologue(at,reset,waitFor,&at)))break;
+        if(framed && (status=emitPrologue(at,reset,waitFor,seq,&at)))break;
         for(size_t i=0;i<word_count;++i)ring_[(at+i)&mask]=words[i];
         at=(at+(uint32_t)word_count)&mask;
         uint32_t end=at;

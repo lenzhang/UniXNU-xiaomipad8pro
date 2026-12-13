@@ -612,14 +612,15 @@ IOReturn NativeAdrenoSubmit::plan(bool charge,NativeAdrenoSubmitPlan *out)
         for(uint32_t i=skip;i<n;++i)if(!jobs_[order[i]].kept && !jobs_[order[i]].cancelled)p.fallback=NativeAdrenoSubmitFallbackNoStore;
     }
     if(!p.fallback) {
-        /* The words the replay writes: as the ring frames them, a context entry for the first job and at each change of context. */
+        /* The words the replay writes: as the ring frames them, a context entry for the first job and at each change of context
+         * (and the CP-side timing's words when the ring carries it: NativeAdrenoRing::timingWords). */
         uint64_t words=0;
         uint32_t context=0;
         for(uint32_t i=skip;i<n;++i) {
             const Job &job=jobs_[order[i]];
             const bool reset=i==skip || (job.context && job.context!=context);
             if(job.context)context=job.context;
-            words+=NativeAdrenoRing::framedWords(job.cancelled?SubmitCancelledWords:job.word_count,reset);
+            words+=NativeAdrenoRing::framedWords(job.cancelled?SubmitCancelledWords:job.word_count,reset)+ring_->timingWords();
         }
         if(words+NativeAdrenoRingGapWords+SubmitReplayMarginWords>ring_->ringBytes()/4)p.fallback=NativeAdrenoSubmitFallbackRoom;
         else p.replay_words=uint32_t(words);

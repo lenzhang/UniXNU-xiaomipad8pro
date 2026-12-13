@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef NATIVE_ADRENO_RING_H
 #define NATIVE_ADRENO_RING_H
+#include "A830CpTiming.h"
 #include <IOKit/IOTypes.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -110,6 +111,8 @@ enum : uint32_t {
     NativeAdrenoRingResetWords = 28,         /* a6xx_set_pagetable()'s A8XX context entry (two SRAM init writes) */
     NativeAdrenoRingFenceWords = 7,          /* kernel submissions: CP_SCRATCH_GLOBAL[2] + CACHE_CLEAN|IRQ timestamp */
     NativeAdrenoRingFramedFenceWords = 31,   /* user submissions: scratch, BV timestamp, BR wait, ring timestamp */
+    NativeAdrenoRingTimingWords = a830cptiming::SubmitWords,   /* a framed submission with the CP-side timing (setTiming): three counter
+                                                stamps and the seqno tag (A830CpTiming.h: 4 in the prologue, 12 in the fence) */
     NativeAdrenoRingGapWords = 8,            /* never filled: a full ring is never mistaken for an empty one */
     NativeAdrenoRingWptrRetries = 200,       /* KGSL GMU_CORE_LONG_WAKEUP_RETRY_LIMIT */
     NativeAdrenoRingWptrSlowAfter = 100,     /* KGSL GMU_CORE_SHORT_WAKEUP_RETRY_LIMIT: recorded */
@@ -125,7 +128,7 @@ class NativeAdrenoRing final {
     NativeAdrenoRingWptrStats wptr_{};
     volatile uint32_t *ring_=nullptr,*fence_=nullptr;
     size_t ring_bytes_=0,fence_bytes_=0;
-    uint64_t ring_iova_=0,fence_iova_=0;
+    uint64_t ring_iova_=0,fence_iova_=0,timing_iova_=0;   /* timing: the CP-side timing slots' base IOVA (A830CpTiming.h), 0: none */
     uint32_t next_=0,rptr_shadow_=0,completed_=0,submissions_=0,replays_=0;
     uint64_t issued_=0;   /* low word is the ABI fence, high word counts wraps */
     bool attached_=false,poisoned_=false,reset_pending_=false;
@@ -135,8 +138,9 @@ class NativeAdrenoRing final {
     void leave() const;
     IOReturn writeWptr(uint32_t value);
     uint32_t readShadow();
-    /* wait: the fence a context entry waits for (the newest issued one; a replay's: the fence replayed before it). */
-    IOReturn emitPrologue(uint32_t at,bool reset,uint32_t wait,uint32_t *end);
+    /* wait: the fence a context entry waits for (the newest issued one; a replay's: the fence replayed before it); seq: the
+     * submission's own fence, which names its timing slot. */
+    IOReturn emitPrologue(uint32_t at,bool reset,uint32_t wait,uint32_t seq,uint32_t *end);
     IOReturn emitFence(uint32_t at,uint32_t seqno,uint32_t *end);
     IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end);
     IOReturn publish(uint32_t from,uint32_t to);
@@ -164,6 +168,19 @@ public:
     /* Optional hooks (copied; null clears). */
     void setWaiter(const NativeAdrenoRingWaiter *);
     void setLock(const NativeAdrenoRingLock *);
+    /* UniXNU-piano (2026-12-13, REA-a830-submit-timing-1213): the CP-side timing of framed submissions (A830CpTiming.h). With
+     * slots_iova (the base of a830cptiming::Slots slots of a830cptiming::SlotBytes bytes, 8-byte aligned, in memory the CP can
+     * write and the CPU read) every framed submission from here on carries NativeAdrenoRingTimingWords more: CP_REG_TO_MEM of
+     * CP_ALWAYS_ON_COUNTER after the prologue's wait for idle, at the framed fence's BR selection and after its wait on the BV
+     * fence, and CP_MEM_WRITE of its seqno last, all into the slot seqno & 63. No wait, thread switch or fence is added and
+     * kernel and raw submissions are as before. Zero ends it. kIOReturnBadArgument: a misaligned base (nothing changes). May be
+     * called before or after attach (it survives detach) and between submissions; never changes a submission already written. */
+    IOReturn setTiming(uint64_t slots_iova);
+    bool timing() const {return timing_iova_!=0;}
+    /* The words each framed submission carries for the timing (the static framedWords leaves them out). */
+    uint32_t timingWords() const {return timing()?NativeAdrenoRingTimingWords:0;}
+    /* The first stamp's destination of seq's submission (0 without the timing). */
+    uint64_t timingSlot(uint32_t seq) const {return timing_iova_?timing_iova_+a830cptiming::SlotBytes*(seq&(a830cptiming::Slots-1)):0;}
     /* Kernel command stream followed by the 7-word timestamp fence (CP_SCRATCH_GLOBAL[2], CP_EVENT_WRITE7 CACHE_CLEAN with
      * IRQ to memptrs+4), committed with one fenced WPTR update. Returns a nonzero fence on success. The words are copied.
      * kIOReturnBusy: the ring is full now (retry after a completion, see waitForSpace); kIOReturnNoResources: the stream can
@@ -210,7 +227,8 @@ public:
      * lastSubmitted()]. The numbering does not move (lastSubmitted() stays). */
     IOReturn replayFramed(const uint32_t *words,size_t word_count,uint32_t fence,uint32_t after,
         uint32_t source=NativeAdrenoRingSourceExternal);
-    /* The ring words one framed submission of word_count words takes (reset: with the context entry), without the gap. */
+    /* The ring words one framed submission of word_count words takes (reset: with the context entry), without the gap and
+     * without the timing (a ring with the timing adds timingWords()). */
     static uint32_t framedWords(size_t word_count,bool reset);
     uint32_t replays() const {return replays_;}
     size_t memptrsBytes() const {return fence_bytes_;}
