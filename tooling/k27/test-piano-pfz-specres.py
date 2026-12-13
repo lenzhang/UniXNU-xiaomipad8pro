@@ -153,6 +153,12 @@ def audit(disassembly):
             counts['svc'] == counts['msr'] == counts['mrs'] == counts['bfi'] == 1, 'PFZ instructions')
     for i, (pc, op, args) in enumerate(rows):
         require(pc == start + 4 * i, 'disassembly gap')
+        if i < labels['_pfz_enqueue']:
+            require(op not in ('wfe', 'svc', 'bl'), 'blocking operation or call in PFZ')
+        if op == 'pacibsp':
+            require(rows[i + 1][1:] == ('stp', 'x29, x30, [sp, #-0x10]!'), 'signed frame save')
+        if op == 'retab':
+            require(rows[i - 1][1:] == ('ldp', 'x29, x30, [sp], #0x10'), 'signed frame restore')
         if op in ('b', 'bl', 'b.ne', 'cbz', 'cbnz'):
             dest = args.split()[-1]
             target = start + 4 * labels[dest] if dest in labels else int(dest, 16)
@@ -171,17 +177,22 @@ def audit(disassembly):
 def linked(kernel):
     def output(*args):
         return subprocess.check_output([*args, kernel], text=True)
+    symbols = {name: int(addr, 16) for addr, name in
+               re.findall(r'^([0-9a-f]+) . (\w+)$', output('nm', '-n'), re.M)}
+    # otool may print either label at the first preemptible instruction.
+    boundary = '_commpage_text_preemptible_functions'
+    require(symbols[boundary] == symbols['_pfz_enqueue'], 'PFZ boundary alias')
     dis = output('otool', '-v', '-s', '__TEXT_EXEC', '__commpage_text')
+    dis = dis.replace(boundary, '_pfz_enqueue')
     start, n, split = audit(dis)
     section = output('otool', '-l').split('sectname __commpage_text')[1].split('flags')[0]
     require('segname __TEXT_EXEC' in section and re.search(r'nreloc 0\b', section) and
             int(section.split('size ')[1].split()[0], 16) == 4 * n, 'section bounds/relocations')
-    symbols = {name: int(addr, 16) for addr, name in
-               re.findall(r'^([0-9a-f]+) . (\w+)$', output('nm', '-n'), re.M)}
-    require(symbols['_commpage_text_preemptible_functions'] == start + split * 4, 'PFZ boundary')
+    require(symbols[boundary] == start + split * 4, 'PFZ boundary')
     caught = reject_changes(audit, dis, [('TPIDR_EL0', 'SCTLR_EL1'), ('#20, #44', '#12, #52'),
                                          ('_pfz_enqueue', '_pfz_dequeue'), ('#-0x3a', '#-0x39'),
-                                         ('\tcasa\t', '\tunknown\t')])
+                                         ('\tcasa\t', '\tunknown\t'), ('\tpacibsp', '\twfe'),
+                                         ('[sp], #0x10', '[sp], #0x20')])
     print(f'{n} instructions, {split * 4} PFZ bytes, {caught} disassembly mutants caught')
 
 
