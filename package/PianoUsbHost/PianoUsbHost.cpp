@@ -754,6 +754,14 @@ const char *resumeHsWord(const SwitchResult &sw, const HostPolicy &policy)
   if (!sw.resumeHsSet) return (sw.found.guctl1 & kGuctl1ResumeOpmodeHsHost) ? "set as found (kept)" : "not set";
   return (sw.now.guctl1 & kGuctl1ResumeOpmodeHsHost) ? "set for the loan (clear as found)" : "stored, does not read back";
 }
+// What the switch did about GCTL.DSBLCLKGTNG (Linux's STAR 4846132 rule for a DWC_usb31 2.00a; a setting of the loan, read back).
+const char *clkGatingWord(const SwitchResult &sw, const HostPolicy &policy)
+{
+  if (!policy.clockGatingOff) return "off (policy)";
+  if (!sw.clkGatingRule) return "not by the rule";
+  if (!sw.clkGatingSet) return (sw.now.gctl & kGctlDsblClkGtng) ? "set as found (kept)" : "not set";
+  return (sw.now.gctl & kGctlDsblClkGtng) ? "set for the loan (clear before)" : "stored, does not read back";
+}
 
 bool hostSwitchLogged(SwitchResult &sw)
 {
@@ -765,9 +773,9 @@ bool hostSwitchLogged(SwitchResult &sw)
   sw = hostSwitch(gHal, policy());
   const CoreWords &f = sw.found, &n = sw.now;
   note("host switch: %s GSNPSID %08x GVERSION %08x; found GCTL %08x (PRTCAPDIR %u) DCTL %08x (run/stop %u, halted %u in %u us) GEVNTSIZ "
-       "%08x, GUCTL1 %08x, override %u of 3, UTMI as PIPE %u; DCTL.CSFTRST %s in %u us, GCTL soft reset %s",
+       "%08x, GUCTL1 %08x, GHWPARAMS0 %08x 1 %08x, override %u of 3, UTMI as PIPE %u; DCTL.CSFTRST %s in %u us, GCTL soft reset %s",
        ipName(sw.gsnpsid), sw.gsnpsid, sw.gversion, f.gctl, prtcap(f.gctl), f.dctl, sw.wasRunning, sw.devHalted, sw.haltUs, f.gevntsiz,
-       f.guctl1,
+       f.guctl1, sw.ghwparams0, sw.ghwparams1,
        unsigned((f.qsHs & pianohw::kQsUtmiOtgVbusValid) != 0) + unsigned((f.qsHs & pianohw::kQsSwSessvldSel) != 0) +
            unsigned((f.qsSs & pianohw::kQsLane0PwrPresent) != 0),
        unsigned(utmiAsPipeBits(f.qsGeneral)), sw.csftrst ? "cleared" : "-", sw.csftrstUs, sw.gctlReset ? "pulsed 100 ms" : "not needed");
@@ -775,7 +783,7 @@ bool hostSwitchLogged(SwitchResult &sw)
        "GUCTL1 %08x; QSCRATCH general %08x hs %08x ss %08x; %u stores (%u QSCRATCH, each after the clocks read on): %s",
        n.gctl, prtcap(n.gctl), n.gsts, n.gsts & 3u, sw.curmodUs, n.gusb2, n.gusb3, n.guctl, n.guctl1, n.qsGeneral, n.qsHs, n.qsSs,
        sw.stores, sw.glueStores, sw.ok ? "host mode" : sw.why);
-  note("host switch: GUCTL1.RESUME_OPMODE_HS_HOST %s", resumeHsWord(sw, policy()));
+  note("host switch: GUCTL1.RESUME_OPMODE_HS_HOST %s; GCTL.DSBLCLKGTNG %s", resumeHsWord(sw, policy()), clkGatingWord(sw, policy()));
   if (!sw.ok) stage(-10, sw.why);
   return sw.ok;
 }

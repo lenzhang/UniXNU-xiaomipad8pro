@@ -36,6 +36,8 @@ struct Model {
            gusb3 = kGusb3PipeSusphy | 0x0100000, gevntsiz = 0x1000, dctl = kDctlRunStop, dsts = 0;
   uint32_t guctl1 = 0x81000000;   // two unrelated bits as Linux's core init leaves them; RESUME_OPMODE_HS_HOST clear
   bool guctl1Fault = false, guctl1ReadOnly = false;   // reads all ones (a bus fault); stores ignored
+  uint32_t ghwparams0 = 0x00001202, ghwparams1 = 0x01002000 | 1u << 24;   // dual-role (MODE 2), power optimisation "clock"
+  bool gctlDropDsbl = false, gctlForceDsbl = false;   // GCTL.DSBLCLKGTNG: stores dropped; reads set whatever is stored
   int csftrstReads = 0, haltReads = 0;
   bool deviceCanHalt = true, deviceRoleStuck = false;
   bool pipeClock = true;   // false: DCTL.CSFTRST never clears (no PIPE clock)
@@ -210,7 +212,10 @@ struct Model {
     if (pa == kDwc3 + kGusb2PhyCfg) return gusb2;
     if (pa == kDwc3 + kGusb3PipeCtl) return gusb3;
     if (pa == kDwc3 + kGevntSiz) return gevntsiz;
-    if (pa == kDwc3 + kGuctl1) return guctl1Fault ? ~0u : guctl1;
+    // GUCTL1 and the two GHWPARAMS at their addresses in the core (literal: the constants under test must name these).
+    if (pa == kDwc3 + 0xc11c) return guctl1Fault ? ~0u : guctl1;
+    if (pa == kDwc3 + 0xc140) return ghwparams0;
+    if (pa == kDwc3 + 0xc144) return ghwparams1;
     if (pa == kDwc3 + kDctl) {
       if ((dctl & kDctlCsftrst) && pipeClock && --csftrstReads <= 0) dctl &= ~kDctlCsftrst;
       return dctl;
@@ -273,13 +278,18 @@ struct Model {
       return;
     }
     if (pa == kDwc3 + kGctl) {
-      if (v & kGctlCoreSoftReset) guctl1 = 0;   // the core reset gives GUCTL1 its reset value
+      if (v & kGctlCoreSoftReset) {
+        guctl1 = 0;   // the core reset gives GUCTL1 its reset value
+        v &= ~kGctlDsblClkGtng;   // and GCTL's DSBLCLKGTNG (reset value 0)
+      }
+      if (gctlDropDsbl) v &= ~kGctlDsblClkGtng;
+      if (gctlForceDsbl) v |= kGctlDsblClkGtng;
       gctl = v;
       gsts = (gsts & ~kGstsCurmodMask) | (prtcap(v) == kPrtcapHost || deviceRoleStuck ? 1u : 0u);
       return;
     }
     if (pa == kDwc3 + kGuctl) { guctl = v; return; }
-    if (pa == kDwc3 + kGuctl1) {
+    if (pa == kDwc3 + 0xc11c) {
       if (!guctl1ReadOnly) guctl1 = v;
       return;
     }
@@ -469,6 +479,7 @@ void testSwitch()
   CHECK(!(m.gusb2 & (kGusb2PhySusphy | kGusb2PhyEnblslpm)) && (m.gusb2 & 0x1400) && !(m.gusb3 & kGusb3PipeSusphy));
   CHECK(m.guctl & kGuctlHstInAutoRetry);
   CHECK(m.guctl1 == (0x81000000u | kGuctl1ResumeOpmodeHsHost) && sw.resumeHsSet && sw.found.guctl1 == 0x81000000);
+  CHECK(sw.clkGatingRule && sw.clkGatingSet && (m.gctl & kGctlDsblClkGtng));
   CHECK(!(m.qsHs & kOverrideHs) && (m.qsHs & 0x10) && !(m.qsSs & kOverrideSs));
   CHECK(utmiAsPipeBits(m.qsGeneral) && !(m.qsGeneral & kQsPipeUtmiClkDis));
   CHECK(m.gevntsiz & kGevntSizIntMask);
@@ -486,12 +497,14 @@ void testSwitch()
     if (s.first == kDwc3 + kGuctl1) guctl1At = int(i);
   }
   CHECK(glue >= 0 && csftrst > glue && prtcapAt > csftrst && guctl1At > prtcapAt);
+  // One GCTL store, the host role with the loan's clock-gating bit in the same word.
+  CHECK(storesTo(m, kDwc3 + kGctl) == 1 && (m.stores[size_t(prtcapAt)].second & kGctlDsblClkGtng));
 
   // Back to device: PRTCAPDIR device, the PHY words, GUCTL, the loan's GUCTL1 bit and the override as found.
   const BackResult b = backToDevice(h, sw, HostPolicy{});
   CHECK(b.ok && b.overrideRestored && !b.gctlReset && b.hostBitsRestored);
   CHECK(prtcap(m.gctl) == kPrtcapDevice && m.gusb2 == sw.found.gusb2 && m.gusb3 == sw.found.gusb3 && m.guctl == sw.found.guctl);
-  CHECK(m.guctl1 == sw.found.guctl1);
+  CHECK(m.guctl1 == sw.found.guctl1 && (m.gctl & kGctlDsblClkGtng) == (sw.found.gctl & kGctlDsblClkGtng));
   CHECK((m.qsHs & kOverrideHs) == kOverrideHs && (m.qsSs & kOverrideSs));
   CHECK(clean(m));
 
@@ -549,6 +562,8 @@ void testSwitch()
 // and as found again at the return; a setting, never a gate.
 void testResumeHs()
 {
+  // The register and the bit as Linux names them (GUCTL1 0xc11c, RESUME_OPMODE_HS_HOST bit 10).
+  CHECK(kGuctl1 == 0xc11c && kGuctl1ResumeOpmodeHsHost == 0x400u);
   // Set as found (the firmware, or Linux before us, left it): no GUCTL1 store there or back; the unrelated bits stay.
   Model kept;
   kept.guctl1 = 0x81000000u | kGuctl1ResumeOpmodeHsHost;
@@ -611,6 +626,104 @@ void testResumeHs()
   blind.guctl1Fault = false;
   CHECK(blind.guctl1 == sb.found.guctl1);
   CHECK(clean(stuck) && clean(blind));
+}
+
+// GCTL.DSBLCLKGTNG: Linux's STAR 4846132 rule (a DWC_usb31 at 2.00a with a power optimisation, not a gadget-only core), read from
+// the core's own words; the bit rides in the role store there and in the role store back. A setting, never a gate.
+void testClkGating()
+{
+  // The words as Linux names them: GHWPARAMS0 0xc140, GHWPARAMS1 0xc144, GCTL.DSBLCLKGTNG bit 0, version 2.00a = "200*".
+  CHECK(kGhwparams0 == 0xc140 && kGhwparams1 == 0xc144 && kGctlDsblClkGtng == 1u && kDwc31Version200a == 0x3230302a);
+  CHECK(needsDsblClkGtng(0x3331ffff, 0x3230302a, 2, 1u << 24));
+  CHECK(needsDsblClkGtng(0x3331ffff, 0x3230302a, 1, 2u << 24));   // hibernation is a power optimisation too
+  // Not by the rule: another version, the DWC_usb3 or the DWC_usb32 IP, no power optimisation, a gadget-only core.
+  CHECK(!needsDsblClkGtng(0x3331ffff, 0x3139302a, 2, 1u << 24) && !needsDsblClkGtng(0x3331ffff, 0x3231302a, 2, 1u << 24));
+  CHECK(!needsDsblClkGtng(0x5533ffff, 0x3230302a, 2, 1u << 24) && !needsDsblClkGtng(0x3332ffff, 0x3230302a, 2, 1u << 24));
+  CHECK(!needsDsblClkGtng(0x3331ffff, 0x3230302a, 2, 0) && !needsDsblClkGtng(0x3331ffff, 0x3230302a, 0, 1u << 24));
+  // The fields are MODE 1:0 and EN_PWROPT 25:24: a bit outside them is not a mode or a power optimisation.
+  CHECK(!needsDsblClkGtng(0x3331ffff, 0x3230302a, 4, 1u << 24) && !needsDsblClkGtng(0x3331ffff, 0x3230302a, 0x10, 1u << 24));
+  CHECK(!needsDsblClkGtng(0x3331ffff, 0x3230302a, 2, 1u << 26) && !needsDsblClkGtng(0x3331ffff, 0x3230302a, 2, 1u << 23));
+
+  // The model's core (2.00a, dual-role, clock gating): one GCTL store at the switch (the host role and the bit in the same word),
+  // one at the return (the device role, the bit as found).
+  Model m;
+  TestHal h{m};
+  const SwitchResult sw = hostSwitch(h, HostPolicy{});
+  CHECK(sw.ok && sw.clkGatingRule && sw.clkGatingSet && (m.gctl & kGctlDsblClkGtng));
+  CHECK(sw.ghwparams0 == m.ghwparams0 && sw.ghwparams1 == m.ghwparams1 && storesTo(m, kDwc3 + kGctl) == 1);
+  const size_t backFrom = m.stores.size();
+  const BackResult b = backToDevice(h, sw, HostPolicy{});
+  CHECK(b.ok && b.hostBitsRestored && !(m.gctl & kGctlDsblClkGtng));
+  CHECK(storesTo(m, kDwc3 + kGctl, backFrom) == 1 && prtcap(m.stores[backFrom].second) == kPrtcapDevice &&
+        !(m.stores[backFrom].second & kGctlDsblClkGtng));
+  CHECK(clean(m));
+
+  // Each word of the rule decides on a real switch: no GCTL store there or back carries the bit.
+  const auto withBit = [](const Model &w) {
+    size_t n = 0;
+    for (const auto &s : w.stores) n += s.first == kDwc3 + kGctl && (s.second & kGctlDsblClkGtng);
+    return n;
+  };
+  struct Off { uint32_t gsnpsid, gversion, p0, p1; };
+  const Off off[] = {
+      {0x33310000, 0x3139302a, 0x1202, 1u << 24}, {0x33310000, 0x3231302a, 0x1202, 1u << 24},
+      {0x33310000, 0x3230302a, 0x1202, 0},        {0x33310000, 0x3230302a, 0x1200, 1u << 24},
+      {0x55330000, 0x3230302a, 0x1202, 1u << 24}, {0x33320000, 0x3230302a, 0x1202, 1u << 24}};
+  for (const Off &c : off) {
+    Model w;
+    w.gsnpsid = c.gsnpsid;
+    w.gversion = c.gversion;
+    w.ghwparams0 = c.p0;
+    w.ghwparams1 = c.p1;
+    TestHal hw{w};
+    const SwitchResult s = hostSwitch(hw, HostPolicy{});
+    CHECK(s.ok && !s.clkGatingRule && !s.clkGatingSet && !(w.gctl & kGctlDsblClkGtng) && withBit(w) == 0);
+    CHECK(backToDevice(hw, s, HostPolicy{}).hostBitsRestored && !(w.gctl & kGctlDsblClkGtng) && withBit(w) == 0);
+    CHECK(clean(w));
+  }
+  // The policy off: the rule holds, the bit is not stored.
+  Model policy;
+  TestHal hp{policy};
+  HostPolicy offPolicy;
+  offPolicy.clockGatingOff = false;
+  const SwitchResult sp = hostSwitch(hp, offPolicy);
+  CHECK(sp.ok && sp.clkGatingRule && !sp.clkGatingSet && !(policy.gctl & kGctlDsblClkGtng));
+  // Set as found (the firmware left it): kept for the loan, nothing to give back; still two role stores only.
+  Model kept;
+  kept.gctl |= kGctlDsblClkGtng;
+  TestHal hk{kept};
+  const SwitchResult sk = hostSwitch(hk, HostPolicy{});
+  const BackResult bk = backToDevice(hk, sk, HostPolicy{});
+  CHECK(sk.ok && sk.clkGatingRule && !sk.clkGatingSet && bk.ok && bk.hostBitsRestored);
+  CHECK((kept.gctl & kGctlDsblClkGtng) && storesTo(kept, kDwc3 + kGctl) == 2);
+
+  // A core reset on the way (the policy says always) takes a bit the firmware had set: the rule holds, so the role store sets
+  // it for the loan again, and the return's role store gives the firmware's bit back after the return's own reset.
+  Model reset;
+  reset.gctl |= kGctlDsblClkGtng;
+  TestHal hr{reset};
+  HostPolicy always;
+  always.coreSoftReset = 1;
+  const SwitchResult sr = hostSwitch(hr, always);
+  CHECK(sr.ok && sr.gctlReset && sr.clkGatingSet && (reset.gctl & kGctlDsblClkGtng));
+  const BackResult br = backToDevice(hr, sr, always);
+  CHECK(br.ok && br.gctlReset && br.hostBitsRestored && (reset.gctl & kGctlDsblClkGtng));
+
+  // The bit does not read back (the core drops it): reported; host mode and the device role are not refused.
+  Model drop;
+  drop.gctlDropDsbl = true;
+  TestHal hd{drop};
+  const SwitchResult sd = hostSwitch(hd, HostPolicy{});
+  const BackResult bd = backToDevice(hd, sd, HostPolicy{});
+  CHECK(sd.ok && sd.clkGatingSet && !(sd.now.gctl & kGctlDsblClkGtng) && bd.ok && bd.hostBitsRestored);
+  // Stuck set at the return: the device role is still given, the miss reported.
+  Model stuck;
+  TestHal hs{stuck};
+  const SwitchResult ss = hostSwitch(hs, HostPolicy{});
+  stuck.gctlForceDsbl = true;
+  const BackResult bs = backToDevice(hs, ss, HostPolicy{});
+  CHECK(bs.ok && !bs.hostBitsRestored && (stuck.gctl & kGctlDsblClkGtng));
+  CHECK(clean(drop) && clean(stuck));
 }
 
 void testGates()
@@ -930,6 +1043,7 @@ int main()
 
   testSwitch();
   testResumeHs();
+  testClkGating();
   testGates();
   testXhci();
   testXhciEdges();

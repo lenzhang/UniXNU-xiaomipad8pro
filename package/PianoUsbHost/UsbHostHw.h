@@ -79,6 +79,15 @@ constexpr uint32_t kIpDwc3 = 0x5533, kIpDwc31 = 0x3331, kIpDwc32 = 0x3332;   // 
 // snps,resume-hs-terminations (the sm8750 USB node does: the controller is paired with the M31 eUSB2 PHY, whose host-mode USB 2
 // L1/L2 resume needs it); it is never cleared again, for neither role.
 constexpr uint32_t kGuctl1 = 0xc11c, kGuctl1ResumeOpmodeHsHost = 1u << 10;
+// GCTL (+0xc110) bit 0 DSBLCLKGTNG (LNX core.c dwc3_core_setup_global_control, STAR 4846132): on a DWC_usb31 2.00a in host mode a
+// CSR read that coincides with a RAM clock-gating entry times out; clock gating off costs power and buys operation. dwc3 sets the
+// bit when GHWPARAMS1.EN_PWROPT is not "none", GHWPARAMS0.MODE is not "gadget only" (the hard-wired mode, not the role) and the
+// version is 2.00a (GVERSION "200*", the IP from GSNPSID[31:16]); at each core init, so for both roles. (Its other clock-gating
+// rule, STAR 9000588375, is the DWC_usb3 IP's 2.10a..2.50a: not this core.)
+constexpr uint32_t kGhwparams0 = 0xc140, kGhwparams1 = 0xc144;
+constexpr uint32_t kGhwparams0ModeMask = 3u, kGhwparams0ModeGadget = 0;   // GHWPARAMS0 MODE 1:0: 0 gadget only, 1 host only, 2 dual-role
+constexpr uint32_t kGhwparams1PwrOptShift = 24, kGhwparams1PwrOptMask = 3u << 24;   // EN_PWROPT 25:24: 0 none, 1 clock, 2 hibernation
+constexpr uint32_t kDwc31Version200a = 0x3230302a;
 
 // ------------------------------------------------------------------------------------- host mode: xHCI side (XHCI 1.2, LNX)
 // Operational registers beyond the survey's (from CAPLENGTH): the command ring control, the device context base array, CONFIG.
