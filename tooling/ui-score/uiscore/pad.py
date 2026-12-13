@@ -93,11 +93,27 @@ class Clock:
     'uiprobe clockd' session; the sample with the smallest round trip wins (error <= its half round trip)."""
 
     def __init__(self, pad):
-        self.p = subprocess.Popen(pad.base + [f"{PAD_DIR}/uiprobe clockd"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  text=True, bufsize=1)
+        self.pad = pad
         self.offset, self.half_rtt = None, None
+        self._start()
+
+    def _start(self):
+        self.p = subprocess.Popen(self.pad.base + [f"{PAD_DIR}/uiprobe clockd"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  text=True, bufsize=1)
 
     def sync(self, n=15):
+        """(Re)aligns; a clockd session that died (the pad slept, the link re-enumerated) is started again once."""
+        try:
+            return self._sync(n)
+        except (OSError, RuntimeError, ValueError, IndexError):
+            try:
+                self.p.kill()
+            except Exception:
+                pass
+            self._start()
+            return self._sync(n)
+
+    def _sync(self, n=15):
         samples = []
         for _ in range(n):
             t0 = now_us()
