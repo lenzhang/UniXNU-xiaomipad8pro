@@ -120,7 +120,7 @@ rm -f "$O/abi/NativeAdrenoABI.h.new"
 # 0020 (the CB continuation) stays out. The glob applies them in
 # numeric order; a missing or duplicate number is a staged-series mistake, so check both before applying.
 PATCHES=("$P"/mesa/*.patch)
-[[ ${#PATCHES[@]} -eq 31 ]] || { echo "expected 31 Mesa patches under $P/mesa, got ${#PATCHES[@]}" >&2; exit 1; }
+[[ ${#PATCHES[@]} -eq 32 ]] || { echo "expected 32 Mesa patches under $P/mesa, got ${#PATCHES[@]}" >&2; exit 1; }
 PATCH_NUMBERS=
 for p in "${PATCHES[@]}"; do
   number=${p##*/}; number=${number%%-*}

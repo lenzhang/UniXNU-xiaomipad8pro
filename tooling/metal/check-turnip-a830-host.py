@@ -137,10 +137,10 @@ def check_patch_series():
     duplicates = sorted({number for number in numbers if numbers.count(number) > 1})
     if duplicates:
         raise SystemExit(f'duplicate Mesa patch number(s): {duplicates}')
-    required = set(range(1, 20)) | set(range(21, 33))
+    required = set(range(1, 20)) | set(range(21, 34))
     if missing := sorted(required.difference(numbers)):
         raise SystemExit(f'missing Mesa patch number(s): {missing}')
-    print(f'PASS patch-series: {len(numbers)} unique patches including 0001-0019 and 0021-0032')
+    print(f'PASS patch-series: {len(numbers)} unique patches including 0001-0019 and 0021-0033')
 
 
 def compile_one(source, obj, flags, extra=()):
