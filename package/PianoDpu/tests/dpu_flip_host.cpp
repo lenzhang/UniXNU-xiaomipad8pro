@@ -3350,6 +3350,14 @@ static void testRecoveryCursor()
     r.f.revert("model done");
     CHECK(!glyph.refs && !r.hw.liveCookies);
   }
+  {   // PianoDpu not serving (flipFunction's gServing false): a cursor update is answered "off" (the caller copies), never the
+      // zero result "shown"; the serving path is the requestCursor checks around it
+    Rig r;
+    FakeSurface glyph(glyphs, 65536);
+    auto up = cursorReq(&glyph);
+    up.result = R::shown;   // the caller's zero-initialised request reads as shown
+    CHECK(decltype(r.f)::cursorNotServing(up) == R::off && up.result == R::off && !up.flushed && !up.moved && !glyph.refs);
+  }
   {   // suspended: no cursor before the quiet time; after it a cursor update is served over the boot framebuffer (a cursor alone
       // does not take flips back), and a frame flip does
     Rig r;

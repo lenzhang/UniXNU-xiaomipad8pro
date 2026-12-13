@@ -1842,6 +1842,14 @@ class Flipper {
     r.cacheMode = r.routeReason = 0;
   }
 
+  // A cursor update that reached PianoDpu while it is not serving (flipFunction's gServing is false): answered "off", like the plain
+  // flip path in that state, so the caller falls back to the copy path. The zero-initialised result reads as "shown".
+  static CursorResult cursorNotServing(PianoDpuCursorRequest &r)
+  {
+    resetCursorOutcome(r);
+    return r.result = CursorResult::off;
+  }
+
   CursorResult prepareCursor(PianoDpuCursorRequest &r, overlay::CursorTarget &next)
   {
     using R = CursorResult;

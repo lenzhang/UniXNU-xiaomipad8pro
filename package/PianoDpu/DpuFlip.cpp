@@ -1172,6 +1172,8 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *dire
       cursor.result = PianoDpuCursorResult::paused;
     else if (cursor.op != PianoDpuCursorOp::update || __atomic_load_n(&gServing, __ATOMIC_ACQUIRE))
       gFlipper.requestCursor(cursor);
+    else
+      flip::Flipper<KernelHw>::cursorNotServing(cursor);   // not serving: "off" (copy fallback), never the zero result "shown"
     if (dp::dpScanoutBlocksDirect() && !cursorYieldRequested()) IOLockWakeup(lock, &gFlipper, false);
     cursor.usingBoot = !gFlipper.quarantined() && !gFlipper.current.surface;
     const bool after = gFlipper.watching();
