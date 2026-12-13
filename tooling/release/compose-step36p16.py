@@ -540,7 +540,11 @@ def main():
             assert alternate_meta['sha256'] == alternate_pad['new'] == digest(alternate_esp)
             assert alternate_meta['seed'] == old_meta['seed']
             assert alternate_pad['signed_boot']['sha256'] == old_pins['signed_boot']['sha256']
-            assert (alternate_pad['rollback']['image'], alternate_pad['rollback']['sha256']) == (old_esp.name, old_pins['new'])
+            if args.step <= INSTALLED_ROLLBACK_STEP:
+                assert (alternate_pad['rollback']['image'], alternate_pad['rollback']['sha256']) == (old_esp.name, old_pins['new'])
+            else:
+                # The predecessor itself rolled back to its own installed predecessor (Step 3.6.27 on).
+                assert alternate_pad['rollback']['image'].startswith(f"esp-s36p{INSTALLED_PREDECESSOR[int(alternate_step)]}-{pad}-")
             old_pins['live_esps'][alternate_step] = {'image': alternate_esp.name, 'sha256': alternate_pad['new']}
         admissible = old_pins['live_esps'].values() if alternate else (
             {'image': old_esp.name, 'sha256': old_pins['new']},)
