@@ -223,10 +223,10 @@ index 0f250a6..8e1e083 100644
  	uint64_t arm_cntkctl = __builtin_arm_rsr64("CNTKCTL_EL1");
 diff --git a/osfmk/arm64/piano_dev_abi.c b/osfmk/arm64/piano_dev_abi.c
 new file mode 100644
-index 0000000..b0c0547
+index 0000000..ee1c00b
 --- /dev/null
 +++ b/osfmk/arm64/piano_dev_abi.c
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,49 @@
 +/* SPDX-License-Identifier: APSL-2.0 */
 +/* Retain the DEVELOPMENT symbol surface without collecting diagnostics. */
 +#include <pexpert/arm64/board_config.h>
@@ -243,6 +243,19 @@ index 0000000..b0c0547
 +#endif
 +
 +#if !CONFIG_UBSAN_MINIMAL
++/* Older native kext SDKs emit calls to these private, recoverable
++ * overflow handlers. Keep their link ABI without enabling a runtime
++ * or issuing a BRK that this configuration cannot handle. */
++#define PIANO_OVERFLOW_ABI(op) \
++	__attribute__((visibility("hidden"), used)) void __ubsan_handle_##op##_overflow_minimal(void); \
++	void __ubsan_handle_##op##_overflow_minimal(void) {}
++PIANO_OVERFLOW_ABI(add)
++PIANO_OVERFLOW_ABI(sub)
++PIANO_OVERFLOW_ABI(mul)
++PIANO_OVERFLOW_ABI(negate)
++PIANO_OVERFLOW_ABI(divrem)
++#undef PIANO_OVERFLOW_ABI
++
 +/* The single descriptor from san/memory/ubsan_minimal.c. */
 +struct ubsan_minimal_trap_desc {
 +	uint16_t id;
