@@ -670,6 +670,24 @@ static void testFallbacks()
     CHECK(gRecovery.recover(A830FaultGmu,1)==kIOReturnNotReady && gRecovery.lost());
     CHECK(gShell.plan.fallback==NativeAdrenoSubmitFallbackRoom && gShell.plan.restart==last && gShell.faults(WS)==1 &&
           gShell.faults(BENCH)==1 && W->submit.outstanding()==15);
+    /* UniXNU-piano (2026-12-13): the replay's room counts the CP-side timing's words too (NativeAdrenoRing::timingWords, 16 a
+     * job). The same frames with 8 IBs on the last job (7914 words) fit again as they are and, the ring bound to the timing (240
+     * words more for the fifteen jobs, 8154), do not. */
+    boot();
+    for(uint32_t i=0;i<1+NativeAdrenoSubmitSharedJobs;++i)submitJob(WS,NativeAdrenoSubmitMaxBuffers);
+    submitJob(BENCH,NativeAdrenoSubmitMaxBuffers);
+    submitJob(9,8);
+    CHECK(wptr()==7914 && wptr()+NativeAdrenoRingGapWords+256<=8192);   /* 256: the plan's replay margin */
+    CHECK(gRecovery.recover(A830FaultGmu,1)==kIOReturnSuccess && gShell.plan.mode==NativeAdrenoSubmitPlanReplay &&
+          gShell.plan.replay_jobs==15);
+    boot();CHECK(W->ring.setTiming(0x302800)==kIOReturnSuccess && W->ring.timingWords()==NativeAdrenoRingTimingWords);
+    for(uint32_t i=0;i<1+NativeAdrenoSubmitSharedJobs;++i)submitJob(WS,NativeAdrenoSubmitMaxBuffers);
+    submitJob(BENCH,NativeAdrenoSubmitMaxBuffers);
+    const uint32_t timedLast=submitJob(9,8);
+    CHECK(wptr()==7914+15*NativeAdrenoRingTimingWords && wptr()+NativeAdrenoRingGapWords+256>8192);
+    CHECK(gRecovery.recover(A830FaultGmu,1)==kIOReturnNotReady && gRecovery.lost() &&
+          gShell.plan.fallback==NativeAdrenoSubmitFallbackRoom && gShell.plan.restart==timedLast);
+    CHECK(W->ring.setTiming(0)==kIOReturnSuccess && !W->ring.timing());   /* the frames after are as before */
     /* The same frames with room to spare replay (thirteen of 32 IBs). */
     boot();
     for(uint32_t i=0;i<1+NativeAdrenoSubmitSharedJobs;++i)submitJob(WS,32);

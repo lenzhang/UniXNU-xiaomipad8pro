@@ -202,7 +202,8 @@ class Window {
         if(!r.newest)__atomic_add_fetch(&batched_,1u,__ATOMIC_RELAXED);
         return true;
     }
-    Summary Summarize(unsigned span,uint64_t head,uint32_t n,uint32_t *scratch) const
+    /* No inline (the kext's frames stay under 384 bytes): each of the three keeps its own small frame. */
+    __attribute__((noinline)) Summary Summarize(unsigned span,uint64_t head,uint32_t n,uint32_t *scratch) const
     {
         Summary s{};
         if(!scratch)return s;
@@ -269,7 +270,7 @@ public:
         clock_.ResetCounters();
     }
     /* scratch: WindowSamples words of the reader's. */
-    Report Make(uint32_t *scratch)
+    __attribute__((noinline)) Report Make(uint32_t *scratch)
     {
         Report r{};
         const uint64_t head=__atomic_load_n(&head_,__ATOMIC_ACQUIRE);
@@ -292,7 +293,7 @@ public:
 
 /* The line machdep.piano_gpu_cp_timing prints, without stdio: five lines, the first the window, then one per span. The text
  * fits bytes in its entirety with its NUL or nothing is written and 0 returns. */
-inline size_t Format(char *out,size_t bytes,const Report &r)
+__attribute__((noinline)) inline size_t Format(char *out,size_t bytes,const Report &r)
 {
     if(!out || !bytes)return 0;
     out[0]=0;
