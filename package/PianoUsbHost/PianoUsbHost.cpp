@@ -80,6 +80,7 @@
 #include "QmpPhy.h"           // the default QMP USB3 bring-up (piano-usbhost-qmp-init=1)
 #include "SmmuIdentity.h"
 #include "NubIrqGate.h"
+#include "PortPowerHold.h"    // why Apple's ports suspend under their devices here, and the hold against it
 #include "AppleDmaReadback.h"
 #include "SmmuStream.h"
 #include "ChargerPmic.h"
@@ -1226,10 +1227,143 @@ IOReturn PianoUsbHostNub::disableInterrupt(int source)
   return kIOReturnSuccess;
 }
 
+// The power child that keeps one port of Apple's host stack On (PortPowerHold.h has the whole reasoning): this platform's expert
+// registers every power child at the root domain, so an IOUSBHostDevice is not its port's power child, the port idles to Suspended
+// right after the reset and the device is enumerated on a link in U3. One of these per AppleUSBHostPort below our controller
+// stands in for the missing edge: PMinit, port->addPowerChild, registerPowerDriver, a request for On - the order and the input
+// requirement (kIOPMPowerOn) of IOUSBHostDevice's own registration. It owns no hardware: every state change is acknowledged at
+// once (the family's forcePower(Off) waits at most 1 s for the port, and the port waits for its children first).
+class PianoUsbPortHold : public IOService {
+  OSDeclareDefaultStructors(PianoUsbPortHold)
+
+ public:
+  IOReturn setPowerState(unsigned long, IOService *) override { return kIOPMAckImplied; }
+  IOReturn hold(IOService *port)
+  {
+    PMinit();
+    IOReturn r = port->addPowerChild(this);
+    if (r == kIOReturnSuccess) r = registerPowerDriver(this, pianopower::powerStates(), pianopower::kStateCount);
+    if (r == kIOReturnSuccess) r = changePowerStateToPriv(pianopower::kOn);
+    if (r != kIOReturnSuccess) PMstop();
+    return r;
+  }
+};
+OSDefineMetaClassAndStructors(PianoUsbPortHold, IOService)
+
 namespace {
 
 PianoUsbHostNub *gNub;
 IOService *gAppleXhci;   // retained once seen
+
+// The holds of the running loan. The publish notification of AppleUSBHostPort (root ports and hub ports are its subclasses; the
+// port's own registerService has done its PMinit before IOKit publishes it) adds one per port below our nub, 100 ms or more
+// before the port's first reset; a port that went away (a hub unplugged: its PMstop cut the hold loose) is reaped at the next
+// publication; the end of the loan drops them all BEFORE the nub is terminated, so that a stopping port lowers as freely as on
+// Apple's hardware, where its devices are gone by then.
+struct PortHolds {
+  IOLock *lock = nullptr;
+  IONotifier *notifier = nullptr;
+  bool open = false;
+  pianousbhost::PortHoldTable<IOService *, PianoUsbPortHold *> table;
+} gPortHolds;
+
+void portHoldDrop(IOService *port, PianoUsbPortHold *hold)
+{
+  hold->PMstop();
+  hold->release();
+  port->release();
+}
+
+// Under the lock.
+void portHoldAdd(IOService *port)
+{
+  auto &t = gPortHolds.table;
+  t.release([](IOService *, PianoUsbPortHold *hold) { return hold->getParentEntry(gIOPowerPlane) == nullptr; }, portHoldDrop);
+  auto *slot = t.reserve(port);
+  if (!slot) {
+    if (!t.has(port)) note("port power hold: no room for %s (%u held): this port may suspend under its device", port->getName(), t.held);
+    return;
+  }
+  PianoUsbPortHold *hold = OSTypeAlloc(PianoUsbPortHold);
+  if (!hold || !hold->init()) {
+    OSSafeReleaseNULL(hold);
+    note("port power hold: no hold object for %s", port->getName());
+    return;
+  }
+  hold->setName("usb-port-hold");
+  const IOReturn r = hold->hold(port);
+  if (r != kIOReturnSuccess) {
+    note("port power hold: %s refused its power child (%#x): this port may suspend under its device", port->getName(), r);
+    hold->release();
+    return;
+  }
+  port->retain();
+  t.commit(slot, port, hold);
+  note("port power hold: %s (%s) kept On by a power child, %u held [PianoUsbPortHoldV1]", port->getName(),
+       port->getMetaClass()->getClassName(), t.held);
+}
+
+bool portPublished(void *, void *, IOService *port, IONotifier *)
+{
+  IOLockLock(gPortHolds.lock);
+  bool ours = false;
+  for (IORegistryEntry *e = port; gPortHolds.open && gNub && e && !ours; e = e->getParentEntry(gIOServicePlane)) ours = e == gNub;
+  if (ours) portHoldAdd(port);
+  IOLockUnlock(gPortHolds.lock);
+  return true;
+}
+
+// Before the nub is registered (Apple's controller creates its root ports while it starts).
+void portHoldBegin()
+{
+  auto &h = gPortHolds;
+  if (!h.lock && !(h.lock = IOLockAlloc())) {
+    note("port power hold: no lock: ports are not held");
+    return;
+  }
+  IOLockLock(h.lock);
+  h.open = true;
+  const bool armed = h.notifier != nullptr;
+  IOLockUnlock(h.lock);
+  if (armed) return;
+  OSDictionary *match = IOService::serviceMatching("AppleUSBHostPort");
+  IONotifier *notifier = match ? IOService::addMatchingNotification(gIOPublishNotification, match, portPublished, nullptr, nullptr, 0) : nullptr;
+  OSSafeReleaseNULL(match);
+  IOLockLock(h.lock);
+  h.notifier = notifier;
+  IOLockUnlock(h.lock);
+  note("port power hold: %s (every AppleUSBHostPort below the nub gets a power child that keeps it On)",
+       notifier ? "armed" : "NOT armed: no notification");
+}
+
+// Before the nub is terminated, and again when the stack is down (idempotent).
+void portHoldEnd()
+{
+  auto &h = gPortHolds;
+  if (!h.lock) return;
+  IOLockLock(h.lock);
+  h.open = false;
+  IONotifier *notifier = h.notifier;
+  h.notifier = nullptr;
+  IOLockUnlock(h.lock);
+  if (notifier) notifier->remove();   // waits for a running handler, which finds the table closed
+  IOLockLock(h.lock);
+  const unsigned total = h.table.total, refused = h.table.refused;
+  const unsigned dropped = h.table.release([](IOService *, PianoUsbPortHold *) { return true; }, portHoldDrop);
+  h.table.total = h.table.refused = 0;
+  IOLockUnlock(h.lock);
+  if (total || refused) note("port power hold: released %u (%u ports held in this session, %u without room)", dropped, total, refused);
+}
+
+unsigned portHoldsHeld()
+{
+  auto &h = gPortHolds;
+  if (!h.lock) return 0;
+  IOLockLock(h.lock);
+  const unsigned held = h.table.held;
+  IOLockUnlock(h.lock);
+  return held;
+}
 
 // The nub, attached to the platform expert as QcomDwc3 does (the provider chain Apple's family sees above a PCI controller ends
 // at the platform too). Not registered yet.
@@ -1354,7 +1488,7 @@ IOService *attachDirect(PianoUsbHostNub *nub)
 }
 
 struct AppleState {
-  uint32_t usbcmd, usbsts, portsc[4], power, devices, vidPid;
+  uint32_t usbcmd, usbsts, portsc[4], power, devices, vidPid, holds;
   uint64_t dcbaap, erstba, erdp;
 };
 AppleState appleState(const Xhci &x)
@@ -1369,15 +1503,16 @@ AppleState appleState(const Xhci &x)
   s.erdp = rd64(gHal, at.rt + kRtIr0 + kIrErdp) & ~0xfull;
   s.power = gAppleXhci ? uint32_t(gAppleXhci->getPowerState()) : ~0u;
   s.devices = usbDevices(&s.vidPid);
+  s.holds = portHoldsHeld();
   return s;
 }
 void appleLine(const char *when, const AppleState &s)
 {
   const NubIrq &q = gNubIrq;
   note("Apple xHCI %s: USBCMD %08x USBSTS %08x PORTSC %08x %08x DCBAAP %#llx ERSTBA %#llx ERDP %#llx; power state %d; "
-       "USB devices %u (last %04x:%04x)",
+       "USB devices %u (last %04x:%04x); port power holds %u",
        when, s.usbcmd, s.usbsts, s.portsc[0], s.portsc[1], (unsigned long long)s.dcbaap, (unsigned long long)s.erstba,
-       (unsigned long long)s.erdp, int(s.power), s.devices, s.vidPid >> 16, s.vidPid & 0xffff);
+       (unsigned long long)s.erdp, int(s.power), s.devices, s.vidPid >> 16, s.vidPid & 0xffff, s.holds);
   note("xHCI IRQ %s: %s; interrupt %s: %llu entries %llu strays %llu polls, %llu enables %llu disables",
        when, ((s.dcbaap | s.erstba | s.erdp) >> 32) ? "64-bit addresses: the write order matters" : "below 4 GiB",
        q.polled ? "polled" : q.line.up ? "SPI 133" : "not registered",
@@ -1427,6 +1562,7 @@ bool appleUp()
     snprintf(what, sizeof what, "%s through its personality, then allocated by name if no client matched (one boot answers both)",
              controllerClass());
   stage(32, what);
+  if (gArgs.attach) portHoldBegin();
   if (gArgs.attach == 0) {
     note("attach: none (piano-usbhost-attach=0): the nub is not registered");
   } else if (!present) {
@@ -1498,7 +1634,12 @@ void appleTick(const Xhci &x, AppleWatch &w)
   const AppleState &last = w.last;
   const bool changed = s.usbcmd != last.usbcmd || (s.usbsts & ~kUsbStsEint) != (last.usbsts & ~kUsbStsEint) || s.portsc[0] != last.portsc[0] ||
                        s.portsc[1] != last.portsc[1] || s.dcbaap != last.dcbaap || s.erstba != last.erstba || s.power != last.power ||
-                       s.devices != last.devices || s.vidPid != last.vidPid;
+                       s.devices != last.devices || s.vidPid != last.vidPid || s.holds != last.holds;
+  // The fault the port power hold removes, should it ever show again: an enabled root port whose link is in U3.
+  for (unsigned i = 0; i < 2 && i < x.maxPorts; ++i)
+    if (pianousbhost::portSuspendedUnderDevice(s.portsc[i]) && !pianousbhost::portSuspendedUnderDevice(last.portsc[i]))
+      note("root port %u: enabled and in U3 (PORTSC %08x): SUSPENDED under its device, %u port power holds [PianoUsbPortHoldV1]",
+           i + 1, s.portsc[i], s.holds);
   if (changed || nowMs() - w.lastLine >= 30000) {
     char when[32];
     const uint64_t at = nowMs() - w.start;
@@ -1520,6 +1661,7 @@ void appleTerminate(void *arg, wait_result_t)
     nub->release();
     return;
   }
+  portHoldEnd();   // not on the deferred path above: a session that goes on keeps its ports held
   const IOOptionBits options = kIOServiceSynchronous | (gAppleForceStop ? kIOServiceRequired : 0);
   const bool ok = nub->terminate(options);
   __atomic_store_n(&gAppleTerminated, ok ? 1u : 2u, __ATOMIC_RELEASE);
@@ -1576,6 +1718,7 @@ bool appleDown(const Xhci &x, bool force = true, bool *deferred = nullptr,
   const StopResult st = xhciStop(gHal, x);
   note("xHCI stop: USBSTS %08x: %s", st.usbsts, st.ok ? "ok" : st.why);
   if (!st.ok) return false;
+  portHoldEnd();
   if (gNub) {
     note("usb-a2b nub terminated: Apple stop completed");
     OSSafeReleaseNULL(gNub);

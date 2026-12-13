@@ -23,7 +23,7 @@ constexpr uint8_t kPanDetach[32] = {0x0c, 0x80, 0x00, 0x00, 0x02, 0x00, 0x00, 0x
 constexpr uint32_t kPortscHsBeforeReset = 0x000206e1;   // CCS, PP, PLS 7 (polling), full-speed pre-reset, CSC
 constexpr uint32_t kPortscHsSuspended = 0x0e000e63;     // +1.0 s: CCS|PED, PLS 3 (U3), PP, high speed, WCE|WDE|WOE
 constexpr uint32_t kPortscSsSuspended = 0x0e001263;     // +1.0 s: CCS|PED, PLS 3 (U3), PP, SuperSpeed, WCE|WDE|WOE
-constexpr uint32_t kPortscSsAfterFailure = 0x0e001203;  // +17 s: the SS port after its enumeration failure (PED clear, U0)
+constexpr uint32_t kPortscSsAfterFailure = 0x0e001203;  // +17 s: the SS port once its device object was destroyed: CCS|PED, PLS 0 (U0)
 constexpr uint32_t kUsbCmdRunning = 0x0000040d, kUsbStsRunning = 0x00000018, kUsbStsHostError = 0x00001019;
 constexpr uint32_t kAddressDeviceTrb = 0x01002c01;      // slot 1, BSR 0
 constexpr uint32_t kStopEndpointTrb = 0x02013c01;       // slot 2, endpoint 1 (EP0): no event for 2001 ms on the suspended port

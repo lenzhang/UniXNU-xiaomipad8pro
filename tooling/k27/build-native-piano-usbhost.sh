@@ -17,7 +17,7 @@ D=$(cd "$(dirname "$0")/../.." && pwd)
 P=$D/package/PianoUsbHost; O=$D/out/native-kexts/PianoUsbHost
 INC=(-I "$P" -I "$D/package/PianoDwc3" -I "$D/package/PianoPower")
 mkdir -p "$O/host-tests"
-for t in usbhost_host xhcihost_host smmu_identity_host ucsi_host role_vbus_host nubirq_host b7_loan_host qmp_host; do
+for t in usbhost_host xhcihost_host smmu_identity_host ucsi_host role_vbus_host nubirq_host b7_loan_host qmp_host port_power_hold_host; do
   "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
     "${INC[@]}" "$P/tests/$t.cpp" -o "$O/host-tests/$t"
   "$O/host-tests/$t" || { echo "Error: PianoUsbHost host test $t failed" >&2; exit 1; }
