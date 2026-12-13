@@ -68,9 +68,9 @@ inline bool obuHeader(const uint8_t *p, uint32_t n, uint32_t at, ObuHead &h) {
 // sequence_header_obu() through color_config() to the OBU's padding bits (AV1 specification
 // 5.5.1), read for what the record repeats: seq_profile, seq_level_idx[0], the bit depth and
 // mono_chrome must equal the record's (Main 8-bit 4:2:0, the record having refused every other
-// profile and depth before the tail is read). A header this reader does not follow is refused,
-// never guessed at: decoder model info, more than one operating point, a header that ends early
-// or whose padding is not one '1' bit.
+// profile and depth before the tail is read). The timing info and the decoder model (5.5.3,
+// 5.5.4) are read in the specification's order and skipped, kept for nothing. More than one
+// operating point, a header that ends early or whose padding is not one '1' bit is refused.
 inline bool sequenceHeader(const uint8_t *p, uint32_t n, const Config &c) {
   if (!n || n > kMaxSequenceHeader) return false;
   uint32_t byte = 0, bit = 0;
@@ -88,6 +88,8 @@ inline bool sequenceHeader(const uint8_t *p, uint32_t n, const Config &c) {
   read(1);                                   // still_picture
   const bool reduced = read(1);
   if (!reduced) {
+    bool model = false;                      // decoder_model_info_present_flag
+    uint32_t delayBits = 0;                  // buffer_delay_length, once the decoder model is present
     if (read(1)) {                           // timing_info_present_flag
       read(32); read(32);                    // num_units_in_display_tick, time_scale
       if (read(1)) {                         // equal_picture_interval: disp_pt_offset is uvlc
@@ -95,13 +97,24 @@ inline bool sequenceHeader(const uint8_t *p, uint32_t n, const Config &c) {
         while (good && !read(1)) if (++zeros > 31) good = false;
         if (zeros) read(zeros);
       }
-      if (read(1)) return false;             // decoder_model_info_present_flag: not followed
+      model = read(1);                        // decoder_model_info_present_flag
+      if (model) {                           // decoder_model_info(): read, kept for nothing
+        delayBits = read(5) + 1;             // buffer_delay_length_minus_1
+        read(32);                            // num_units_in_decoding_tick
+        read(5); read(5);                    // buffer_removal_time_length_minus_1, frame_presentation_time_length_minus_1
+        // poc_threshold, or poc_threshold_for_layer[0..31] when the layers differ: 88 bits each
+        for (uint32_t i = 0, e = read(1) ? 1u : 32u; i < e; ++i) { read(32); read(32); read(24); }
+      }
     }
     const bool delay = read(1);              // initial_display_delay_present_flag
     if (read(5)) return false;               // operating_points_cnt_minus_1: one operating point
     read(12);                                // operating_point_idc[0]
     if (read(5) != c.level) return false;    // seq_level_idx[0]: the record's seq_level_idx_0
     if (c.level > 7) read(1);                // seq_tier[0], present above seq_level_idx 7
+    if (model && read(1)) {                  // decoder_model_present_for_this_op[0]
+      read(delayBits); read(delayBits);      // operating_parameters_info(): decoder_buffer_delay, encoder_buffer_delay
+      read(1);                               // low_delay_mode_flag
+    }
     if (delay && read(1)) read(4);           // initial_display_delay_present_for_this_op[0], _minus_1[0]
   }
   const uint32_t widthBits = read(4) + 1, heightBits = read(4) + 1;

@@ -2,10 +2,13 @@
 // Copyright (c) 2026 Leo Zhang.
 // The 8K (7680x4320, coded 4352) envelope: the four codecs at the VT boundary, the AVC/HEVC parsers on the byte-exact
 // configuration records of the 8K clips (EightKFixture.h), the level-6 rows, the core MBPS budget, the 8K surfaces and
-// layouts, and the av1C record with its configOBUs tail.
+// layouts, and the av1C record with its configOBUs tail (a sequence header carrying timing info and the decoder model
+// among them, written bit by bit).
 // c++ -std=c++20 -O1 -Wall -Wextra -Werror -I .. -I ../vt -I ../../include eightk_envelope_host.cpp -o /tmp/eightk && /tmp/eightk
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <string>
 #include <vector>
 #include "PianoVideoVTContract.h"
 #include "VideoArena.h"
@@ -319,6 +322,133 @@ void levels() {
   });
 }
 
+// A sequence-header bit writer (MSB first) for the av1C records below: bytes() appends the trailing one bit and the
+// zero padding; text keeps the bits written, to compare against a literal and to splice into a real header.
+struct Bits {
+  std::vector<uint8_t> out;
+  std::string text;
+  unsigned used = 0;                      // bits written to the last byte
+  void bit(unsigned value) {
+    if (!used) out.push_back(0);
+    out.back() = uint8_t(out.back() | ((value & 1) << (7 - used)));
+    used = (used + 1) & 7;
+    text.push_back((value & 1) ? '1' : '0');
+  }
+  void f(unsigned count, uint32_t value) { for (unsigned i = count; i--;) bit(value >> i); }
+  // The counted form of 5.5.3 (disp_pt_offset): n zeros, the stop bit, then the value on n bits.
+  void le(uint32_t value) {
+    unsigned zeros = 0;
+    for (uint32_t v = value; v; v >>= 1) ++zeros;
+    f(zeros, 0); bit(1); if (zeros) f(zeros, value);
+  }
+  void copy(const Bits &from, size_t at, size_t count) {
+    for (size_t i = at; i < at + count; ++i) bit(from.text[i] == '1');
+  }
+  void align() { while (used) bit(0); }   // zero padding up to the byte
+  std::vector<uint8_t> bytes() { bit(1); align(); return out; }   // the trailing one bit, then the padding
+};
+inline Bits bitsOf(const uint8_t *p, uint32_t n) {
+  Bits b;
+  for (uint32_t i = 0; i < n; ++i) b.f(8, p[i]);
+  return b;
+}
+// Which optional parts a written sequence header carries: timing_info() with its equal_picture_interval and
+// disp_pt_offset (AV1 specification 5.5.3), decoder_model_info() and the operating point's decoder operands (5.5.4).
+struct Model {
+  bool timing = true, equal = true, model = true, forThisOp = true, samePoc = true;
+  uint32_t offset = 1;                    // disp_pt_offset
+};
+// timing_info(), then decoder_model_info_present_flag and decoder_model_info(): 32-bit buffer delays, a 1000-tick
+// decoding clock, 88-bit thresholds.
+inline void timingInfo(Bits &b, const Model &m) {
+  if (!m.timing) return;
+  b.f(32, 1); b.f(32, 60);                // num_units_in_display_tick, time_scale
+  b.f(1, m.equal);                        // equal_picture_interval
+  if (m.equal) b.le(m.offset);            // disp_pt_offset
+  b.f(1, m.model);                        // decoder_model_info_present_flag
+  if (!m.model) return;
+  b.f(5, 31);                             // buffer_delay_length_minus_1: the buffer delays take 32 bits
+  b.f(32, 1000);                          // num_units_in_decoding_tick
+  b.f(5, 31); b.f(5, 31);                 // buffer_removal_time_length_minus_1, frame_presentation_time_length_minus_1
+  b.f(1, m.samePoc);                      // same_poc_threshold_for_all_layers
+  if (m.samePoc) { b.f(32, 0xdeadbeef); b.f(32, 0x01234567); b.f(24, 0x89abcd); }   // poc_threshold: 88 bits
+  else for (unsigned i = 0; i < 32; ++i) {   // poc_threshold_for_layer[0..31]: 88 bits each
+    b.f(32, 0xdeadbeef); b.f(32, 0x01234567); b.f(24, 0x89abcd);
+  }
+}
+// decoder_model_present_for_this_op[0] and, when set, operating_parameters_info(0).
+inline void operatingParameters(Bits &b, const Model &m) {
+  b.f(1, m.forThisOp);
+  if (!m.forThisOp) return;
+  b.f(32, 0xdeadbeef); b.f(32, 0x01234567);   // decoder_buffer_delay, encoder_buffer_delay
+  b.f(1, 1);                              // low_delay_mode_flag
+}
+// A whole sequence_header_obu() for a Main 8-bit stream of the given level: one operating point, 1920x1080 declared
+// on 16-bit fields, every tool on, BT.709 described, film grain allowed; Model picks the optional parts.
+inline Bits sequenceHeader(const Model &m, uint32_t level) {
+  Bits b;
+  b.f(3, 0); b.f(1, 0); b.f(1, 0);        // seq_profile, still_picture, reduced_still_picture_header
+  b.f(1, m.timing);                       // timing_info_present_flag
+  timingInfo(b, m);
+  b.f(1, 1);                              // initial_display_delay_present_flag
+  b.f(5, 0);                              // operating_points_cnt_minus_1
+  b.f(12, 0);                             // operating_point_idc[0]
+  b.f(5, level);                          // seq_level_idx[0]
+  if (level > 7) b.f(1, 0);               // seq_tier[0], present above seq_level_idx 7
+  if (m.timing && m.model) operatingParameters(b, m);
+  b.f(1, 1); b.f(4, 3);                   // initial_display_delay_present_for_this_op[0], _minus_1[0]
+  b.f(4, 15); b.f(4, 15);                 // frame_width_bits_minus_1, frame_height_bits_minus_1
+  b.f(16, 1919); b.f(16, 1079);           // max_frame_width_minus_1, max_frame_height_minus_1
+  b.f(1, 0);                              // frame_id_numbers_present_flag
+  b.f(3, 7);                              // use_128x128_superblock, enable_filter_intra, enable_intra_edge_filter
+  b.f(4, 15);                             // enable_interintra_compound, enable_masked_compound, enable_warped_motion, enable_dual_filter
+  b.f(1, 1); b.f(2, 3);                   // enable_order_hint, then enable_jnt_comp and enable_ref_frame_mvs
+  b.f(1, 0); b.f(1, 1);                   // seq_choose_screen_content_tools, seq_force_screen_content_tools
+  b.f(1, 0); b.f(1, 1);                   // seq_choose_integer_mv, seq_force_integer_mv
+  b.f(3, 7);                              // order_hint_bits_minus_1
+  b.f(3, 3);                              // enable_superres, enable_cdef, enable_restoration
+  b.f(1, 0); b.f(1, 0);                   // color_config(): high_bitdepth, mono_chrome
+  b.f(1, 1); b.f(8, 1); b.f(8, 13); b.f(8, 6);   // color_description_present_flag: primaries, transfer, matrix
+  b.f(1, 1); b.f(2, 0); b.f(1, 0);        // color_range, chroma_sample_position, separate_uv_delta_q
+  b.f(1, 1);                              // film_grain_params_present
+  b.bytes();
+  return b;
+}
+// The av1C for a sequence header payload: the record's four bytes (Main 8-bit 4:2:0), then the OBU and its leb128 size.
+inline std::vector<uint8_t> av1RecordOf(uint32_t level, const std::vector<uint8_t> &payload) {
+  std::vector<uint8_t> r = {0x81, uint8_t(level), 0x0c, 0x00, 0x0a};
+  uint32_t size = uint32_t(payload.size());
+  for (; size >= 128; size >>= 7) r.push_back(uint8_t((size & 0x7f) | 0x80));
+  r.push_back(uint8_t(size));
+  r.insert(r.end(), payload.begin(), payload.end());
+  return r;
+}
+// sequenceHeader(Model{}, 8) from seq_profile to the operating point's initial display delay: 306 bits set down by
+// hand in the specification's order (5.5.2-5.5.4; 8-bit groups are hex), so the writer - and so the parse - is
+// checked against the text and not against itself.
+const char *const kDecoderModelBits =
+    "000" "0" "0"                                  // seq_profile 0, still_picture 0, reduced_still_picture_header 0
+    "1"                                            // timing_info_present_flag
+    "00000000" "00000000" "00000000" "00000001"    // num_units_in_display_tick 1
+    "00000000" "00000000" "00000000" "00111100"    // time_scale 60
+    "1" "0" "1" "1"                                // equal_picture_interval 1; disp_pt_offset 1: zero, stop, value
+    "1"                                            // decoder_model_info_present_flag
+    "11111"                                        // buffer_delay_length_minus_1 31
+    "00000000" "00000000" "00000011" "11101000"    // num_units_in_decoding_tick 1000
+    "11111" "11111"                                // buffer_removal_time_length_minus_1, frame_presentation_time_length_minus_1
+    "1"                                            // same_poc_threshold_for_all_layers
+    "11011110" "10101101" "10111110" "11101111"    // poc_threshold 0xdeadbeef0123456789abcd: the high 32 bits
+    "00000001" "00100011" "01000101" "01100111"    //   the middle 32 bits
+    "10001001" "10101011" "11001101"               //   the low 24 bits
+    "1"                                            // initial_display_delay_present_flag
+    "00000"                                        // operating_points_cnt_minus_1
+    "00000000" "0000"                              // operating_point_idc[0]
+    "01000" "0"                                    // seq_level_idx[0] 8, seq_tier[0]
+    "1"                                            // decoder_model_present_for_this_op[0]
+    "11011110" "10101101" "10111110" "11101111"    // decoder_buffer_delay 0xdeadbeef
+    "00000001" "00100011" "01000101" "01100111"    // encoder_buffer_delay 0x01234567
+    "1"                                            // low_delay_mode_flag
+    "1" "0011";                                    // initial_display_delay_present_for_this_op[0], _minus_1[0] 3
 // AV1: the parser, then the av1C itself - the four header bytes plus the configOBUs every real MP4 carries (a
 // SEQUENCE_HEADER OBU, with or without a temporal delimiter or a metadata OBU). The record's profile, seq_level_idx and
 // bit depth must agree with that sequence header; anything else in the tail is refused.
@@ -387,6 +517,80 @@ void av1Record() {
     const auto av1 = formatMessage(cc("av01"), Width, Height, kAv1C8K, sizeof kAv1C8K);
     CHECK(ask(av1, report, config, true, false, false));
     CHECK(!std::strcmp(report.decision, "accept") && config.av1.level == 16);
+  });
+  GROUP("AV1C_DECODER_MODEL", {
+    codec::Config cfg;
+    // The writer against the literal: 306 bits from seq_profile to the operating point's display delay.
+    const Bits header = sequenceHeader(Model{}, 8);
+    CHECK(std::strlen(kDecoderModelBits) == 306 && header.text.compare(0, 306, kDecoderModelBits) == 0);
+    CHECK(header.out.size() == 50);
+    // The av1C is 56 bytes: the record, the OBU header and size, a 50-byte sequence header carrying timing info and
+    // the decoder model. Both are read in the specification's order and skipped; the config carries the record's
+    // profile, level, tier and depth as for any other record.
+    const Record full = av1RecordOf(8, header.out);
+    CHECK(full.size() == 56 && parses(full));
+    CHECK(codec::parseAv1(full.data(), uint32_t(full.size()), cfg) && cfg.av1.level == 8 && cfg.av1.profile == 0 &&
+          cfg.av1.bitDepth == 8 && !cfg.av1.tier && cfg.av1.chromaSamplePosition == 0);
+    // Each optional part left out, a wide disp_pt_offset, and the levels without and with seq_tier: each is a header.
+    for (const Model &m : {Model{.timing = false}, Model{.equal = false}, Model{.offset = 1080}, Model{.model = false},
+                           Model{.forThisOp = false}})
+      CHECK(parses(av1RecordOf(8, sequenceHeader(m, 8).out)));
+    CHECK(parses(av1RecordOf(5, sequenceHeader(Model{}, 5).out)) && parses(av1RecordOf(17, sequenceHeader(Model{}, 17).out)));
+    // The config admits 1080p, walks a key frame temporal unit, and starts a session through dsta.
+    cfg.av1.width = 1920; cfg.av1.height = 1080; cfg.s.width = 1920; cfg.s.height = 1080;
+    cfg.s.codedWidth = 1920; cfg.s.codedHeight = 1080;
+    codec::Picture pic;
+    const uint8_t keyTu[] = {0x12, 0x00, 0x0a, 0x04, 0x00, 0x01, 0x02, 0x03, 0x32, 0x03, 0x00, 0x09, 0x09};
+    CHECK(codec::accessUnit(keyTu, sizeof keyTu, cfg, &pic) && pic.idr && codec::nativeAdmitted(cfg));
+    CHECK(decision(formatMessage(cc("av01"), 1920, 1080, full.data(), uint32_t(full.size())), "accept", false, false, false));
+    // The record's own checks, with the model present: its seq_level_idx_0 is still the sequence header's, and the
+    // padding after the trailing one bit is still zero (397 bits written: two padding bits in the last byte).
+    CHECK(!parses(av1RecordOf(9, header.out)));
+    Record dirty = av1RecordOf(8, sequenceHeader(Model{.equal = false}, 8).out);
+    dirty.back() |= 1;
+    CHECK(!parses(dirty));
+    // Every cut of a record from its first tail byte on (the four header bytes alone are a record of their own), on
+    // exact-size buffers: how many parse. None may, and nothing may be read past the cut.
+    const auto cutsParsed = [](const Record &r) {
+      codec::Config c;
+      unsigned parsed = 0;
+      for (uint32_t n = 5; n < r.size(); ++n) {
+        const std::unique_ptr<uint8_t[]> cut(new uint8_t[n]);
+        std::memcpy(cut.get(), r.data(), n);
+        if (codec::parseAv1(cut.get(), n, c)) ++parsed;
+      }
+      return parsed;
+    };
+    CHECK(cutsParsed(full) == 0);
+    // The staging clips' real sequence headers with timing info and the decoder model spliced in where the
+    // specification puts them: after reduced_still_picture_header, and after seq_tier[0] the operating point's
+    // decoder operands. Every other bit is the clip's own, its padding bits included.
+    for (const auto &[clip, level] : {std::pair<const uint8_t *const, uint32_t>{kAv1C1080, 8}, {kAv1C8K, 16}}) {
+      const Bits real = bitsOf(clip + 6, clip[5]);   // the clip's OBU: 0x0a, its one-byte size, the payload
+      std::string idx;
+      for (int i = 4; i >= 0; --i) idx.push_back((level >> i) & 1 ? '1' : '0');
+      CHECK(clip[4] == 0x0a && clip[1] == level && real.text.compare(0, 6, "000000") == 0 &&   // no timing info
+            real.text.compare(24, 5, idx) == 0 && real.text[29] == '0');                      // seq_level_idx[0], main tier
+      Bits b;
+      b.copy(real, 0, 5);                  // seq_profile, still_picture, reduced_still_picture_header
+      b.bit(1);                            // timing_info_present_flag: the clip wrote 0
+      timingInfo(b, Model{});
+      b.copy(real, 6, 24);                 // initial_display_delay_present_flag through seq_tier[0]
+      operatingParameters(b, Model{});
+      b.copy(real, 30, real.text.size() - 30);   // the operating point's display delay through the padding bits
+      b.align();
+      const Record spliced = av1RecordOf(level, b.out);
+      CHECK(parses(spliced) && !parses(av1RecordOf(level + 1, b.out)) && cutsParsed(spliced) == 0);
+      if (level == 8)
+        CHECK(decision(formatMessage(cc("av01"), 1920, 1080, spliced.data(), uint32_t(spliced.size())), "accept", false, false, false));
+      else
+        CHECK(decision(formatMessage(cc("av01"), Width, Height, spliced.data(), uint32_t(spliced.size())), "accept", true, false, false));
+    }
+    // poc_threshold_for_layer[0..31] is 352 bytes on its own: no such sequence header fits the parser's 128-byte
+    // bound, so its record is refused there. Cut to fit inside the bound, the thresholds run past the OBU and it is
+    // refused for that instead - never read past the cut.
+    const Bits layers = sequenceHeader(Model{.samePoc = false}, 8);
+    CHECK(layers.out.size() == 391 && !parses(av1RecordOf(8, layers.out)) && cutsParsed(av1RecordOf(8, layers.out)) == 0);
   });
 }
 } // namespace
