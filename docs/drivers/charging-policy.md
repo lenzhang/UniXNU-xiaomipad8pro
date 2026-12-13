@@ -1441,3 +1441,42 @@ Ubuntu column: `linux-sm8750-piano/drivers/power/supply/xiaomi_mca.c` (the pinne
 | ITERM | `xiaomi_mca_pmic_iterm` `:2745-2750`: 100 (`:316`), 246 with the option | 100 / 246 (`:17-18`); written only under `cp_full` (`:406-408`, `:1746-1747`) | same values; **different** on this image: ours never writes ITERM, the firmware's own stands |
 | Hot and cold charge stops | 55 / −9 °C, release 53 / −7 (`:3999-4002`, `:4009-4012`) | `:1879-1885` with `stock_table` | same |
 | Restart margin | none (status 5 reasserts at ≤ 97 % raw SOC, [Android comparison](charging-android-parity.md)) | 30 mV below the float in force (`:94`, `fv_in_force` `:2143-2146`, `:2199`) | **missing on Ubuntu** (the port's restart); at 4371 mV it re-arms under 4480 (109 mV) and never did under 4400 (29 mV) |
+
+### 30. Fixed 9 V when the source's own request cannot be decoded (2026-12-13; host-tested on a captured sequence, not run)
+
+Captured on the tablet with the Xiaomi original charger: the attach gives a two-entry list (5 V 3 A, 9 V 3 A) and a decodable
+fixed 5 V request (RDO `0x1304b12c`). During the 28 s MiPPS exchange the firmware renegotiates by itself; afterwards the list
+has four entries, APDO first (3.6-10 V 5 A, 3.6-11 V 5 A, 5 V 3 A, 9 V 3 A), the type is PD PPS (11) and the request reads
+`0x7301f441` (object 7), which indexes nothing in that list. The session of §23/§24 asks for 9 V only from a decoded 5 V
+request, and its MiPPS proof wanted firmware type 12, which this charger never reports: 9 V was never requested. In the same
+capture the input limit alternated between 500 and 100 mA eight times per status poll for the whole exchange and no limit
+reached the firmware.
+
+The reference against ours (line numbers: `xiaomi_mca.c` of the Ubuntu port's kernel; ours at this change):
+
+| Ubuntu `xiaomi_mca.c` | ours before | mark | ours now |
+|---|---|---|---|
+| L5476 worker: authenticate, then the policy | MiPPS started 8 ms after the first PD decision, the 5 V limits queued behind it | different | `ChargeLink::authMayStart`: after the 5 V limits are answered, 3 s at most |
+| L851 `authenticated`: this attachment's result, no type test; L4128 adds 0x21010 == 1 | `pdAuthenticated`: type == 12, 0x21010 == 1, 0x21002 == 0 | different | PD types 10/11/12; the two reads kept |
+| L2234 `pd_9v_ma`: fixed 9000/9000 at any slot of 0x21011 | the decoded request's source list only | missing | `list_fixed9_ma` |
+| L2266 `request_volt`: 0x21018 = mV, never an object, never the RDO | asks only from a decoded 5 V request | different | `strict_list` asks from the list entry |
+| L2350 OFF: 0x21002 == 0, input to min(ma, 1600), request | input and charge current <= 500 mA answered and read back, request | different (lower) | the same barrier |
+| L2376 REQUESTED: on when VBUS is in 7.6-10.0 V; asks again otherwise | on only with a decoded 9 V request and 8.0-9.6 V; 15 s; then 5 V until a detach | different (stricter) | on when the request is answered, the bus is in 8.0-9.6 V and the status is a fresh PD sink; 15 s; 5 V until a detach kept |
+| L2393 ON: while the list offers 9 V and VBUS is in the window | a decoded 9 V request and the window | different | list, window, PD type; a status reread in flight (3 s) is no loss |
+| L2413 exit: 0x21018 = 5000, wait for VBUS < 6 V | the same, behind the transition barrier | same | same |
+| L2473 input at fixed 9 V: min3(list, request current or 1600, 2500) | stock row by class: PD 1600, PD PPS 2500 | different (lower) | decoded fixed 9 V request: min(list, request) within the type's stock row; not decoded: 1600 |
+| L2309 gates: enabled, not done, not wet | health, 15-45 degC, connector and charger thermistors, skin, CP off, LPD/DTPT, float | different (more) | the same gates |
+
+Every remaining difference is stricter than the reference. `strict_list` is fixed 9 V only: it never writes a PPS word or
+touches the pump. The limit flapping: a notification hold (T-14b, §22) now keeps the limit the last contract decision
+planned while its write is still pending, and a notification alone on an unchanged valid 5 V snapshot no longer cancels the
+queued limits (`step()` still drops any queued limit above the next plan). An unsent charge-current raise is no longer
+counted as a raise in force (it made the row climb 300 mA per 30 s).
+
+Host test: `tests/xiaomi_orig_replay_host.cpp` replays the captured sequence (fixture
+`tests/fixtures/xiaomi_orig_pad1_20261213.h`, captured values only) through the observer, the codec and `ChargeLink` in the
+worker's order. The firmware's answer to a 9 V request from the object-7 state was never captured, so the 9 V part runs
+once per possible answer: the request decodes afterwards (2500 mA; 2000 mA at a 44.6 degC pack), the bus rises and the
+request stays undecodable (1600 mA), the request is ignored, the request is refused (both: 5 V 3 A for the rest of the
+attach, no loop). Unchanged and checked there: no 9 V above a 45 degC pack, 100 mA and 5 V at a 60 degC connector, no request
+while the exchange runs or when 0x21010 does not read 1.
