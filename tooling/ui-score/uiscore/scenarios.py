@@ -52,6 +52,10 @@ def stage_media(run, local_dir):
 
 
 # ------------------------------------------------------------------------------------------------------ desktop
+# Note (pad2 S36p29b, 2026-12-14): on the desktop an aerial settles to a still frame after the switch (macOS plays aerials
+# on the lock screen and settles them on the desktop), so S2 measures a settled aerial; the decode checks come from S8.
+
+
 def s1_idle_static(run, seconds=25):
     with run.measure("S1", title="idle desktop, static wallpaper") as m:
         m.extra["providers"] = run.wallpaper_providers()
@@ -506,5 +510,5 @@ def a11_third_party(run, limit=5):
     names = run.third_party[:limit]
     with run.measure("A11", procs=names, title="third-party apps (launch)") as m:
         m.extra["third_party"] = run.third_party
-        for o in names:
-            run.cold_warm(m, o, ["-a", o])
+        for o in names:   # by bundle id: open -a misses names like "GravityMark_1.89" (status 256 on S36p29b)
+            run.cold_warm(m, o, ["-b", run.key(o)] if "." in run.key(o) else ["-a", o])
