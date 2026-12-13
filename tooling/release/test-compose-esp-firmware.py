@@ -227,7 +227,13 @@ class Step26Options(unittest.TestCase):
             (['--step', '26', '--audited-kc-dir', 'k', '--step25', 'x', '--mthp-mode', '2'],
              "argument --mthp-mode: invalid choice: '2'"),
             (['--step', '26'], '--audited-kc-dir is required only for Steps 3.6.18 through 3.6.26'),
-            (['--step', '27'], "argument --step: invalid choice: '27'"),
+            (['--step', '27', '--audited-kc-dir', 'k'], '--step26 is required only for Step 3.6.27'),
+            (['--step', '26', '--audited-kc-dir', 'k', '--step25', 'x', '--unit-identity', 'pad1=f'],
+             '--unit-identity is for Step 3.6.27 on'),
+            (['--step', '27', '--audited-kc-dir', 'k', '--step26', 'x', '--pads', 'pad1', '--selector-v2', 'pad2=s'],
+             '--selector-v2 PAD=VALUE with PAD one of --pads'),
+            (['--step', '27', '--audited-kc-dir', 'k', '--step26', 'x', '--pads', 'pad3'], '--pads: a comma-separated subset'),
+            (['--step', '28'], "argument --step: invalid choice: '28'"),
         ):
             with self.subTest(argv=argv):
                 result = self.compose(*argv)
@@ -251,7 +257,10 @@ class Step26Options(unittest.TestCase):
                          (26, 1, (0, 1, 3)))
         compose = COMPOSER.read_text()
         self.assertIn('args.mthp_mode = MTHP_DEFAULT', compose)
-        self.assertIn('25: 25, 26: 26}.get(args.step, 17)', compose)
+        self.assertIn('25: 25, 26: 26, 27: 27}.get(args.step, 17)', compose)
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][27], COMPOSE['PREDECESSOR_STAGE_SUMS']['26']),
+                         (26, '328f636ba411848bdefa3913008dea50442e719fc2a3404f7a1ea6a098c90b58'))
+        self.assertEqual((COMPOSE['INSTALLED_ROLLBACK_STEP'], COMPOSE['IDENTITY_STEP']), (27, 27))
         self.assertIn('replaced=sorted(pad_replacements)', compose)
         self.assertIn("qualify-nvram-pathb.sh', '--check'", compose)
         self.assertIn("check-fastrpc-boot-pair.py',", compose)
@@ -505,6 +514,52 @@ class RealPathB(unittest.TestCase):
                 merged, status = BOOT_ARGS.merged(line, staged)
                 self.assertEqual(status, 'appended')
                 self.assertLessEqual(len(merged), BOOT_ARGS.MERGED_MAX)
+
+
+class UnitIdentity(unittest.TestCase):
+    """Step 3.6.27: the unit Mac identity placed on the carried forward ADT, proven against the identity-free ADT."""
+    # made-up values of the file's formats (tooling/identity/unit_identity.py), not any unit's
+    VALUES = {('', 'serial-number'): 'C02XK1ZZQ9', ('', 'mlb-serial-number'): 'C02123400Q9ABCDEF',
+              ('chosen', 'piano-unit-rom'): '001122334455'}
+
+    def adt(self, serial=b'SHARED11CHR\0'):
+        boot_args = COMPOSE['boot_args']
+        root = boot_args.load(boot_args.tiny_adt())
+        root[0].append(['serial-number', len(serial), serial, None])
+        return boot_args.serialize(root)
+
+    def test_placed_and_nothing_else(self):
+        plain = self.adt()
+        placed = COMPOSE['with_unit_identity'](plain, self.VALUES)
+        record = COMPOSE['identity_record'](placed, self.VALUES, plain)
+        self.assertEqual(record['/serial-number'], {'present': True, 'bytes': 11, 'replaced_existing': True})
+        self.assertEqual(record['/mlb-serial-number'], {'present': True, 'bytes': 18})
+        self.assertEqual(record['/chosen/piano-unit-rom'], {'present': True, 'bytes': 13})
+        self.assertTrue(record['other_bytes_identical'])
+        self.assertNotIn('C02XK1ZZQ9', json.dumps(record))
+
+    def test_a_stray_change_is_refused(self):
+        plain = self.adt()
+        placed = COMPOSE['with_unit_identity'](self.adt(serial=b'OTHER000000\0'), self.VALUES)
+        placed = COMPOSE['with_unit_identity'](placed, {('chosen', 'stray'): 'x', **self.VALUES})
+        with self.assertRaises(SystemExit):
+            COMPOSE['identity_record'](placed, self.VALUES, plain)
+
+    def test_a_placeholder_is_refused(self):
+        boot_args = COMPOSE['boot_args']
+        root = boot_args.load(self.adt())
+        root[0].append(['mlb-serial-number', 0x80000000 | 18, bytes(18), None])
+        with self.assertRaises(SystemExit):
+            COMPOSE['with_unit_identity'](boot_args.serialize(root), self.VALUES)
+
+    def test_a_readable_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'mac-identity.toml'
+            path.write_text('serial-number = "C02XK1ZZQ9"\n')
+            path.chmod(0o644)
+            with self.assertRaises(SystemExit) as raised:
+                COMPOSE['unit_identity_values'](path)
+            self.assertIn('mode 0600', str(raised.exception))
 
 
 if __name__ == '__main__':
