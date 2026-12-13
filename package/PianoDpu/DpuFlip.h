@@ -2520,8 +2520,9 @@ class Flipper {
   // frames flow again. One more bounded flush with what software shows instead: the target current when a frame was in the
   // flush (frame), and the cursor cursorShown when the cursor was. A frame start between two of these writes takes a mix of the
   // dropped program and this one: that is why what the dropped one can reach stays mapped until a latch has taken this one.
-  // True: latched, nothing of the dropped request is left in the registers. False: still pending (the marks stay).
-  bool settle(bool frame)
+  // True: latched, nothing of the dropped request is left in the registers. False: still pending (the marks stay). readback: a
+  // word of it did not read back (or the UBWC decoder did not confirm off): the registers are not what software shows.
+  Latch settle(bool frame)
   {
     const uint64_t ctl = path.flushPa() - kCtlFlush;
     if (cursorStaged || rec.cursorHeld >= 0) {
@@ -2530,8 +2531,8 @@ class Flipper {
       overlay::cursorStage(hw, ctl, cursorShown.visible());
     }
     const overlay::CursorTarget *cursor = cursorStaged ? &cursorShown : nullptr;
-    if (!frame) return present(nullptr, 0, false, cursor, nullptr).ok;
-    return flushTo(current, scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0, cursor, nullptr).ok;
+    if (!frame) return present(nullptr, 0, false, cursor, nullptr);
+    return flushTo(current, scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0, cursor, nullptr);
   }
 
   // The streak takes one more drop (a suspended engine has none: its re-arm flips are counted apart).
@@ -2577,7 +2578,8 @@ class Flipper {
   uint32_t dropped(const char *what, const Latch &l, bool frame)
   {
     const uint64_t t1 = hw.nowUs();
-    const bool again = settle(frame);
+    const Latch s = settle(frame);
+    const bool again = s.ok;
     underruns();   // what the dropped frames underran is not the next frame's
     if (frame && again) slots.pending = -1;   // nothing waits to latch any more (else the window stays held with it)
     ++st.dropped;
@@ -2588,8 +2590,16 @@ class Flipper {
     char tail[48];
     tally(tail, sizeof tail);
     hw.note("recovery: dropped: %s (flush %08x after %u us): %s in %u us; %s", what, l.flush, l.us,
-            again ? "the frame before it latched again" : "NOT settled: what the flush can still reach stays mapped",
+            again ? "the frame before it latched again" : s.readback ? "NOT sound: its program did not read back"
+                                                                     : "NOT settled: what the flush can still reach stays mapped",
             unsigned(hw.nowUs() - t1), tail);
+    if (s.readback) {
+      // The settle's program is not what the registers hold: they are not what software shows, and cannot be put back (the
+      // marks went with a latch, or say nothing of a word refused). The memory safety's, as it is at a flip's own readback:
+      // the boot framebuffer back, off for the boot.
+      revert("the settle of a dropped request did not read back");
+      return kPianoDpuFlipOff;
+    }
     return judged(what) ? kPianoDpuFlipLatch : kPianoDpuFlipOff;
   }
 

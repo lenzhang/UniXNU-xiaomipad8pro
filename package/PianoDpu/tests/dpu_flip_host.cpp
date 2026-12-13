@@ -223,6 +223,7 @@ struct DpuModel {
   bool lineGapOnce = false;
   unsigned lineGapReads = 0;
   uint64_t ignoredWrite = 0;
+  uint64_t ignoredWriteOnce = 0;   // the next write to this address is not taken (then 0 again): a word that does not read back
   unsigned flushWrites = 0;
   // A decode error the next latch of this pipe's compressed program raises (UBWC_ERROR_STATUS; BIT(31) written clears it).
   uint64_t ubwcErrorPipe = 0;
@@ -256,6 +257,10 @@ struct DpuModel {
       latchPending(true);   // the frame start came before this word: what the registers hold now is on the panel
     }
     if (pa == ignoredWrite) return;
+    if (pa == ignoredWriteOnce) {
+      ignoredWriteOnce = 0;
+      return;
+    }
     if (pa == kFlush) {
       pendingFlush |= v;
       ++flushWrites;
@@ -1724,6 +1729,35 @@ static void testRecovery()
     r.f.revert("model done");
     CHECK(!a.refs && !b.refs && !c.refs && !r.hw.liveCookies);
   }
+  {   // the settle's program is not taken as written: the flip's flush is not taken, and the cursor shown that the settle puts
+      // back has its position word refused by the registers. The registers are then not what software shows and cannot be put
+      // back: the memory safety's (the boot framebuffer back, off for the boot), not a drop that leaves flips on
+    Rig r;
+    CHECK(readyCursor(r, false));
+    FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800);
+    FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536);
+    auto show = cursorReq(&glyph, 100, 100);
+    CHECK(r.f.requestCursor(show) == PianoDpuCursorResult::shown);
+    PianoDpuFlipRequest q = req(&a);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.rec.streak == 0);
+    const unsigned flushes = r.dpu.flushWrites;
+    r.hw.beforeFrame = [&] {
+      // the flip's own flush is never taken, the settle's (or the revert's) is
+      r.dpu.latchNever = r.dpu.flushWrites < flushes + 2;
+      if (r.dpu.flushWrites == flushes + 1) r.dpu.ignoredWriteOnce = overlay::kCursorSspp + kOutXy;   // armed while the flip waits
+    };
+    PianoDpuCursorRequest withFrame = cursorReq(&glyph, 1701, 100);
+    withFrame.flipFrame = true;
+    withFrame.frame = req(&b);
+    CHECK(r.f.requestCursor(withFrame) == PianoDpuCursorResult::latch && r.f.state == State::failed && !r.f.smmuOn);
+    CHECK(r.f.st.dropped == 1 && r.f.st.unsettled == 1 && r.f.rec.held == 0 && r.f.rec.cursorHeld == -1 && !r.f.quarantined());
+    CHECK(r.hw.said("recovery: dropped: a flip did not latch") && r.hw.said("did not read back") && r.hw.said("revert: done") &&
+          !r.hw.said("NOT settled"));
+    CHECK(!a.refs && !b.refs && !glyph.refs && !r.hw.liveCookies);
+    r.hw.beforeFrame = {};
+    r.hw.advance(9000);
+    CHECK(r.dpu.lastFetch[0] == kSplash && !r.f.fsr() && !r.f.watching());
+  }
   {   // a storm: eight drops in a row give flips up (the give-up's own flush latches): the boot framebuffer back, the windows
       // released, the translation left as it is, copies; nothing before "B1b off for the boot". A flip before the quiet time
       // is refused; the one after it latches and takes flips back
@@ -3178,6 +3212,27 @@ static void testRecoveryCursor()
     CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.rec.streak == 0);   // a frame's flush ends it
     r.f.revert("model done");
     CHECK(!glyph.refs && !alt.refs && !frame.refs && !r.hw.liveCookies);
+  }
+  {   // a cursor update whose flush is not taken, the removal it falls back to not either, and then a settle (the cursor shown
+      // put back at its old position) refused a word by the registers: not a drop that leaves flips on. The registers are not
+      // what software shows: the memory safety's
+    Rig r;
+    CHECK(readyCursor(r));
+    FakeSurface glyph(glyphs, 65536), alt(glyphs + 0x1000000, 65536);
+    auto show = cursorReq(&glyph), next = cursorReq(&alt, 1701);
+    CHECK(r.f.requestCursor(show) == R::shown);
+    const unsigned flushes = r.dpu.flushWrites;
+    r.hw.beforeFrame = [&] {
+      // the update's flush and the removal's two are never taken, the settle's (or the revert's) is
+      r.dpu.latchNever = r.dpu.flushWrites < flushes + 4;
+      if (r.dpu.flushWrites == flushes + 3) r.dpu.ignoredWriteOnce = overlay::kCursorSspp + kOutXy;   // armed while the second waits
+    };
+    CHECK(r.f.requestCursor(next) == R::latch && r.f.state == State::failed && !r.f.smmuOn);
+    CHECK(r.f.st.dropped == 2 && r.f.st.cursorDrops == 2 && r.f.st.unsettled == 1 && r.f.rec.cursorHeld == -1);
+    CHECK(r.hw.said("recovery: dropped: DMA4 cursor removal failed") && r.hw.said("did not read back") && r.hw.said("revert: done") &&
+          !r.hw.said("NOT settled") && !r.f.quarantined());
+    CHECK(!glyph.refs && !alt.refs && !r.hw.liveCookies);
+    r.hw.beforeFrame = {};
   }
   {   // a cursor window an unanswered flush can reach is never taken for another glyph
     Rig r;
