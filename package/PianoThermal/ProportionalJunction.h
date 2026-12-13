@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, Leo Zhang. All rights reserved.
+// Adapted from onepluspad-2pro-macos e96b233, drivers/soc/thermal/ThermalEnvelope.h (DomainEnvelope::update, lerpDownPermille,
+// rawStagePermille, packageCoupledPermille).
+// The CPU junction ceiling of one SCMI performance domain as a 4-stage proportional closed loop (machdep.piano_cpufreq_prop_junction
+// = 1, the default; 0 keeps Governor::thermal()'s step-wise ladder for A/B on one boot). Portable; host-tested by
+// tests/junction_host.cpp.
+//
+// Why: the step-wise ladder moves an OPP index one level per 50 ms down and one per riseMs up between a trip and a single release
+// point. Oryon's junction heats at ~200 C/s under an 8-core load (Cluster.h), and the TSENS hotspot keeps climbing for hundreds of
+// ms after each drop, so the ladder walks the whole table (4320 -> 1689.6 MHz is 12 levels, ~600 ms) before the zone turns, then
+// holds that deep level for as long as the zone stays in the release band. This loop instead maps the junction temperature to a
+// per-mille ceiling of the domain's top OPP on a continuous curve, so a sustained load settles where heat in matches heat out.
+//
+// Stages at piano-cpufreq-hot 95 C (hotDeci 950), on the hottest cpu-* zone of the domain (deci-C; release in brackets):
+//   Nominal   < 90.0 C                       1000 permille (4320 / 3532.8 MHz): a single-thread burst (79..88 C) is never cut;
+//   Fair      90.0 .. 94.0 C   (87.0 C)       1000 -> 880 permille, linear (Prime 4320 -> 3801.6 MHz);
+//   Serious   94.0 .. 98.0 C   (91.0 C)        880 -> 710 permille, linear (Prime 3801.6 -> 3072 MHz);
+//   Critical  98.0 .. 102.5 C  (94.5 C)        710 -> 450 permille, linear (Prime 3072 -> 1958.4 MHz), package-coupled: while
+//                                              either domain is Critical both take the lower of the two ceilings;
+//   Clamp     >= 102.5 C       (99.5 C)       the domain's hard-clamp OPP (Governor::setJunctionClampKhz: 1017.6 / 748.8 MHz).
+// Another piano-cpufreq-hot shifts every threshold by clamp(hotDeci - 950, -15 C, +3.5 C); the clamp entry is never above
+// 106.0 C nor above the lowest stock passive trip of the domain's zones (105 C on both clusters). hotDeci 0 (the stock trips)
+// anchors on that passive trip.
+//
+// Dynamics, all on elapsed milliseconds, never on poll counts (the sensor poll runs every 5 ms near a trip, every 100 ms on the
+// governor's clock tier, 250 ms / 1 s cool):
+//   - heating: the control temperature follows the reading at once and every lower ceiling applies in the same update
+//     (no slew, no hold on the way down);
+//   - cooling: the control temperature decays toward the reading with tau = 1 s (bilinear step 2 dt / (2 tau + dt), which
+//     compounds to the same 1 s tau at a 5 ms and a 100 ms poll; the reference's 100 ms tick and coolDecayDiv 10);
+//   - after any downward clamp the ceiling holds 400 ms; then it rises at most 400 permille/s, and inside a stage only once
+//     the control temperature is 3.0 C under the peak anchor (or under the stage's release point);
+//   - a stage steps down one at a time, under its release point and only once the ceiling reached that stage's top;
+//   - the package coupling's cap drops at once and rises at the same 400 permille/s when the other domain leaves Critical.
+// Deviations from the reference: the stage table above (its 80/88/95/102 C entries throttle a single-thread burst); a
+// stage escalation never raises the ceiling; time-based instead of 100 ms ticks; the coupling takes the lower ceiling whichever
+// domain is Critical and is slew-limited on release; the clamp may also be entered under criticalEnter when a zone's stock
+// passive trip forces it.
+#ifndef PIANO_THERMAL_PROPORTIONAL_JUNCTION_H
+#define PIANO_THERMAL_PROPORTIONAL_JUNCTION_H
+#include <stdint.h>
+
+namespace pianothermal::junction {
+
+enum class Stage : uint8_t { nominal = 0, fair = 1, serious = 2, critical = 3 };
+inline const char *stageName(Stage s)
+{
+  return s == Stage::critical ? "critical" : s == Stage::serious ? "serious" : s == Stage::fair ? "fair" : "nominal";
+}
+
+constexpr int32_t kAnchorDeci = 950;                      // piano-cpufreq-hot's default: the table is written for it
+constexpr int32_t kShiftMinDeci = -150, kShiftMaxDeci = 35;
+constexpr int32_t kClampMaxDeci = 1060;                   // the clamp entry never above 106.0 C
+constexpr int32_t kFairEnterDeci = 900, kFairReleaseDeci = 870, kSeriousEnterDeci = 940, kSeriousReleaseDeci = 910;
+constexpr int32_t kCriticalEnterDeci = 980, kCriticalReleaseDeci = 945, kClampEnterDeci = 1025, kClampHystDeci = 30;
+constexpr uint32_t kFullPermille = 1000, kFairPermille = 880, kSeriousPermille = 710, kCriticalPermille = 450;
+constexpr int32_t kRelaxDeadbandDeci = 30;
+constexpr uint32_t kCoolTauMs = 1000, kReleaseHoldMs = 400, kUpSlewPermillePerS = 400;
+constexpr uint32_t kMaxStepMs = 1000;                     // one update never advances the filter or the slew by more
+constexpr uint64_t kPeerStaleMs = 2000;                   // a peer domain's loop older than this does not couple
+constexpr uint32_t kOppTolerancePermille = 5;             // an OPP within 0.5 % of the top above the point still counts
+constexpr int32_t kScale = 1000;                          // the control temperature in milli-deci-C
+
+static_assert(kClampEnterDeci + kShiftMaxDeci <= kClampMaxDeci, "the clamp entry never above 106.0 C");
+static_assert(kCriticalEnterDeci + kShiftMaxDeci < 1050, "Critical starts under the cpu-* zones' 105 C stock passive trip");
+
+struct Stages {
+  int32_t fairEnter, fairRelease, seriousEnter, seriousRelease, criticalEnter, criticalRelease, clampEnter, clampRelease;
+};
+
+constexpr int32_t stageShiftDeci(int32_t hotDeci)
+{
+  const int32_t d = hotDeci - kAnchorDeci;
+  return d < kShiftMinDeci ? kShiftMinDeci : d > kShiftMaxDeci ? kShiftMaxDeci : d;
+}
+
+// hotDeci: piano-cpufreq-hot x 10 (0: the stock trips); passiveDeci: the lowest stock passive trip of the domain's zones (0: none)
+constexpr Stages stagesFor(int32_t hotDeci, int32_t passiveDeci)
+{
+  const int32_t s = stageShiftDeci(hotDeci > 0 ? hotDeci : passiveDeci > 0 ? passiveDeci : kClampMaxDeci);
+  int32_t clamp = kClampEnterDeci + s;   // <= kClampMaxDeci (static_assert below)
+  if (passiveDeci > 0 && clamp > passiveDeci) clamp = passiveDeci;
+  return {kFairEnterDeci + s, kFairReleaseDeci + s, kSeriousEnterDeci + s, kSeriousReleaseDeci + s,
+          kCriticalEnterDeci + s, kCriticalReleaseDeci + s, clamp, clamp - kClampHystDeci};
+}
+
+constexpr uint32_t lerpDownPermille(int32_t t, int32_t tStart, int32_t tEnd, uint32_t hi, uint32_t lo)
+{
+  if (t <= tStart) return hi;
+  if (t >= tEnd || tEnd <= tStart) return lo;
+  return hi - uint32_t(uint64_t(hi - lo) * uint64_t(t - tStart) / uint64_t(tEnd - tStart));
+}
+
+constexpr uint32_t rawPermille(Stage stage, bool clamp, int32_t t, const Stages &st)
+{
+  if (clamp) return 0;
+  switch (stage) {
+  case Stage::nominal: return kFullPermille;
+  case Stage::fair: return lerpDownPermille(t, st.fairEnter, st.seriousEnter, kFullPermille, kFairPermille);
+  case Stage::serious: return lerpDownPermille(t, st.seriousEnter, st.criticalEnter, kFairPermille, kSeriousPermille);
+  case Stage::critical: return lerpDownPermille(t, st.criticalEnter, st.clampEnter, kSeriousPermille, kCriticalPermille);
+  }
+  return kFullPermille;
+}
+// a stage's top (where its curve starts) and bottom
+constexpr uint32_t stageTopPermille(Stage s)
+{
+  return s == Stage::critical ? kSeriousPermille : s == Stage::serious ? kFairPermille : kFullPermille;
+}
+constexpr uint32_t stageLoPermille(Stage s)
+{
+  return s == Stage::critical ? kCriticalPermille : s == Stage::serious ? kSeriousPermille : s == Stage::fair ? kFairPermille
+                                                                                                             : kFullPermille;
+}
+constexpr bool belowRelease(Stage s, int32_t c, const Stages &st)
+{
+  return s == Stage::nominal || (s == Stage::fair && c < st.fairRelease) || (s == Stage::serious && c < st.seriousRelease) ||
+      (s == Stage::critical && c < st.criticalRelease);
+}
+
+constexpr uint32_t elapsedMs(uint64_t now, uint64_t last)
+{
+  return now <= last ? 0u : now - last >= kMaxStepMs ? kMaxStepMs : uint32_t(now - last);
+}
+
+class Loop {
+ public:
+  void reset()   // field by field: no temporary Loop in the caller's frame
+  {
+    control_ = anchorDeci_ = 0;
+    ceiling_ = kFullPermille;
+    carry_ = 0;
+    holdUntilMs_ = lastMs_ = 0;
+    stage_ = Stage::nominal;
+    clamp_ = init_ = false;
+  }
+
+  // One reading (the hottest cpu-* zone of the domain, deci-C) at nowMs.
+  [[gnu::noinline]] void update(int32_t tempDeci, const Stages &st, uint64_t nowMs)
+  {
+    const uint32_t dt = init_ ? elapsedMs(nowMs, lastMs_) : 0u;
+    lastMs_ = nowMs;
+    if (!init_) {
+      seed(tempDeci, st, nowMs);
+      return;
+    }
+    filter(tempDeci, dt);
+    const int32_t c = controlDeci();
+    Stage next = stage_;
+    if (c >= st.criticalEnter) next = Stage::critical;
+    else if (c >= st.seriousEnter && next < Stage::serious) next = Stage::serious;
+    else if (c >= st.fairEnter && next < Stage::fair) next = Stage::fair;
+    const bool nextClamp = clamp_ || c >= st.clampEnter;
+    if (nextClamp) next = Stage::critical;
+    const bool escalated = next > stage_ || (nextClamp && !clamp_);
+    const uint32_t raw = rawPermille(next, nextClamp, c, st);
+    // Downward: at once, no slew; an escalation only re-arms the hold (it never raises the ceiling).
+    if (escalated || raw < ceiling_) {
+      stage_ = next;
+      clamp_ = nextClamp;
+      if (raw < ceiling_) ceiling_ = raw;
+      anchorDeci_ = c;
+      holdUntilMs_ = nowMs + kReleaseHoldMs;
+      carry_ = 0;
+      return;
+    }
+    if (raw == ceiling_ && !clamp_ && !belowRelease(stage_, c, st)) {
+      if (c > anchorDeci_) anchorDeci_ = c;
+      carry_ = 0;
+      return;
+    }
+    if (nowMs < holdUntilMs_) {
+      carry_ = 0;
+      return;
+    }
+    // the slew accrues from the end of the hold, not over the part of this interval the hold covered
+    const uint32_t slewMs = holdUntilMs_ && nowMs - holdUntilMs_ < dt ? uint32_t(nowMs - holdUntilMs_) : dt;
+    const uint32_t units = kUpSlewPermillePerS * slewMs + carry_;
+    uint32_t budget = units / 1000u;
+    carry_ = units % 1000u;
+    if (clamp_ && c < st.clampRelease) {
+      clamp_ = false;
+      if (ceiling_ < kCriticalPermille) {   // out of the clamp straight to Critical's floor, as the reference does
+        const uint32_t jump = kCriticalPermille - ceiling_;
+        ceiling_ = kCriticalPermille;
+        budget = budget > jump ? budget - jump : 0u;
+      }
+    }
+    if (clamp_) {
+      carry_ = 0;
+      return;
+    }
+    const uint32_t stageRaw = rawPermille(stage_, false, c, st);
+    const bool relax = anchorDeci_ - c >= kRelaxDeadbandDeci || belowRelease(stage_, c, st) || ceiling_ < stageLoPermille(stage_);
+    if (relax && stageRaw > ceiling_ && budget) {
+      const uint32_t step = stageRaw - ceiling_ < budget ? stageRaw - ceiling_ : budget;
+      ceiling_ += step;
+      budget -= step;
+      if (ceiling_ >= stageRaw && !belowRelease(stage_, c, st)) anchorDeci_ = c;
+    } else if (!relax && c > anchorDeci_) {
+      anchorDeci_ = c;
+    }
+    // one stage down, under its release point, once the ceiling reached the stage's top
+    Stage down = stage_;
+    if (stage_ != Stage::nominal && belowRelease(stage_, c, st) && ceiling_ >= stageTopPermille(stage_))
+      down = Stage(uint8_t(stage_) - 1u);
+    if (down != stage_) {
+      stage_ = down;
+      const uint32_t downRaw = rawPermille(stage_, false, c, st);
+      if (downRaw > ceiling_ && budget) ceiling_ += downRaw - ceiling_ < budget ? downRaw - ceiling_ : budget;
+      if (ceiling_ >= downRaw) anchorDeci_ = c;
+    }
+  }
+
+  // No usable reading or a cut: the caller takes the slowest level; the loop restarts from a zero ceiling and rises only at the
+  // slew rate after the hold, from the next reading on.
+  void force(uint64_t nowMs)
+  {
+    ceiling_ = 0;
+    holdUntilMs_ = nowMs + kReleaseHoldMs;
+    lastMs_ = nowMs;
+    carry_ = 0;
+  }
+
+  bool initialized() const { return init_; }
+  Stage stage() const { return stage_; }
+  bool clamped() const { return clamp_; }
+  uint32_t permille() const { return ceiling_; }
+  uint64_t lastMs() const { return lastMs_; }
+  int32_t controlDeci() const   // rounded up: never cooler than the filter
+  {
+    return control_ >= 0 ? (control_ + kScale - 1) / kScale : -((-control_) / kScale);
+  }
+
+ private:
+  void seed(int32_t t, const Stages &st, uint64_t nowMs)
+  {
+    init_ = true;
+    control_ = t * kScale;
+    stage_ = t >= st.criticalEnter ? Stage::critical : t >= st.seriousEnter ? Stage::serious : t >= st.fairEnter ? Stage::fair
+                                                                                                                : Stage::nominal;
+    clamp_ = t >= st.clampEnter;
+    if (clamp_) stage_ = Stage::critical;
+    const uint32_t raw = rawPermille(stage_, clamp_, t, st);
+    if (raw < ceiling_) ceiling_ = raw;   // a force() before the first reading keeps its zero ceiling
+    anchorDeci_ = t;
+    holdUntilMs_ = stage_ > Stage::nominal ? nowMs + kReleaseHoldMs : holdUntilMs_;
+    carry_ = 0;
+  }
+  void filter(int32_t t, uint32_t dt)
+  {
+    const int32_t target = t * kScale;
+    if (target >= control_) {
+      control_ = target;
+      return;
+    }
+    const int64_t gap = int64_t(control_) - target;
+    int64_t step = gap * 2 * int64_t(dt) / (2 * int64_t(kCoolTauMs) + int64_t(dt));
+    if (dt && step < 1) step = 1;
+    control_ -= int32_t(step > gap ? gap : step);
+  }
+
+  int32_t control_ = 0, anchorDeci_ = 0;
+  uint32_t ceiling_ = kFullPermille, carry_ = 0;
+  uint64_t holdUntilMs_ = 0, lastMs_ = 0;
+  Stage stage_ = Stage::nominal;
+  bool clamp_ = false, init_ = false;
+};
+
+// Package coupling: while either Oryon domain is Critical, both take the lower ceiling (a clamped peer shares Critical's floor,
+// not its own clamp OPP). A peer that never read, or stopped reading, does not couple. peerShare is the peer's cap on this domain
+// (kFullPermille: none); coupledPermille the instantaneous result.
+inline uint32_t peerShare(const Loop &own, const Loop *peer, uint64_t nowMs)
+{
+  if (!peer || !peer->initialized() || nowMs > peer->lastMs() + kPeerStaleMs) return kFullPermille;
+  if (own.stage() != Stage::critical && peer->stage() != Stage::critical) return kFullPermille;
+  return peer->clamped() ? kCriticalPermille : peer->permille();
+}
+inline uint32_t coupledPermille(const Loop &own, const Loop *peer, uint64_t nowMs)
+{
+  const uint32_t share = peerShare(own, peer, nowMs);
+  return share < own.permille() ? share : own.permille();
+}
+
+// The coupling as the governor applies it: the peer's cap drops at once and rises at kUpSlewPermillePerS like the loop's own
+// ceiling, so a peer leaving Critical does not lift this domain in one step.
+class Coupling {
+ public:
+  void reset()
+  {
+    cap_ = kFullPermille;
+    lastMs_ = 0;
+    init_ = false;
+  }
+  uint32_t apply(const Loop &own, const Loop *peer, uint64_t nowMs)
+  {
+    const uint32_t share = peerShare(own, peer, nowMs);
+    const uint32_t dt = init_ ? elapsedMs(nowMs, lastMs_) : 0u;
+    init_ = true;
+    lastMs_ = nowMs;
+    if (share <= cap_) {
+      cap_ = share;
+    } else {
+      const uint32_t up = kUpSlewPermillePerS * dt / 1000u;
+      cap_ = share - cap_ <= up ? share : cap_ + up;
+    }
+    return own.permille() < cap_ ? own.permille() : cap_;
+  }
+  uint32_t cap() const { return cap_; }
+
+ private:
+  uint32_t cap_ = kFullPermille;
+  uint64_t lastMs_ = 0;
+  bool init_ = false;
+};
+
+// The level for a ceiling on a table of kHz, slowest first: the top at 1000 permille, the clamp level when clamped, else the
+// fastest level at or under permille (+ kOppTolerancePermille) of the top's kHz (the slowest when none is).
+inline unsigned ceilingLevel(const uint32_t *khz, unsigned count, uint32_t permille, bool clamped, uint32_t clampKhz)
+{
+  if (!count) return 0;
+  const unsigned top = count - 1u;
+  uint64_t cap;
+  if (clamped) cap = clampKhz;
+  else if (permille >= kFullPermille) return top;
+  else cap = uint64_t(khz[top]) * (permille + kOppTolerancePermille) / kFullPermille;
+  unsigned found = 0;
+  for (unsigned i = 0; i < count; ++i)
+    if (khz[i] <= cap) found = i;
+  return found;
+}
+
+}  // namespace pianothermal::junction
+
+#endif

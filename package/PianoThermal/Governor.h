@@ -14,7 +14,8 @@
 //   ceiling min(sustained (Linux: boost off), piano-cpufreq-cap0/1 when given, the power cap: Ubuntu's Power Saver caps on battery
 //           or when the power source is unknown (piano-cpufreq-bat0/1), its Balanced caps on external power (-ac0/1: 3532.8 /
 //           4089.6 MHz), the thermal limit); floor piano-cpufreq-min0/1. A ceiling that drops applies at once.
-// thermal limit (both modes; thermal() is called on every sensor poll): Linux's
+// thermal limit (both modes; thermal() is called on every sensor poll): with setProportionalJunction(true) (PianoThermal.cpp:
+//   machdep.piano_cpufreq_prop_junction, default 1) the 4-stage proportional closed loop of ProportionalJunction.h; else Linux's
 //   step_wise (Cluster.h), since 2026-11-12 on a hard ceiling under the stock trips: any of the cluster's cpu-* sensors at or over
 //   piano-cpufreq-hot (default 95 C; never above the zone's stock passive trip, 105 C or 118 C; 0 = the stock trips)
 //   -> one level down immediately, then at least 50 ms between steps; all under the release point (piano-cpufreq-release, default
@@ -26,6 +27,7 @@
 #ifndef PIANO_THERMAL_GOVERNOR_H
 #define PIANO_THERMAL_GOVERNOR_H
 #include <stdint.h>
+#include "ProportionalJunction.h"
 
 namespace pianothermal {
 
@@ -466,6 +468,9 @@ class ScmiReadback {
 
 class Governor {
  public:
+  // Out of line: the junction loop's state made the inlined member initialization grow the frames of callers that construct
+  // governors (make_unique in the host fixtures) past the 384-byte limit. Every member has its initializer below.
+  [[gnu::noinline]] Governor() {}
   // levels: kHz, slowest first; count >= 1; sustained: the index the firmware calls sustained; boot: the index found at start.
   void init(CpuMode mode, const GovernorConfig &config, const uint32_t *khz, unsigned count, unsigned sustained, unsigned boot)
   {
@@ -484,11 +489,14 @@ class Governor {
     steppedDown_ = false;
     bridgeReleaseBand_ = false;
     resetCooling();
+    resetJunction();
   }
 
-  // The thermal limit, from one poll of the sensors at nowMs. Returns true when the limit changed.
-  bool thermal(const ThermalInput &in, uint64_t nowMs)
+  // The thermal limit, from one poll of the sensors at nowMs. Returns true when the limit changed. peer: the other Oryon domain's
+  // proportional loop (package coupling; null: none).
+  bool thermal(const ThermalInput &in, uint64_t nowMs, const junction::Loop *peer = nullptr)
   {
+    if (proportional_) return thermalProportional(in, nowMs, peer);
     const uint8_t before = limit_;
     const unsigned top = count_ - 1u;
     const uint64_t bridgeMs = 2ull * (config_.stepMs > ActivityCadence::kHighPowerIdleMs
@@ -525,6 +533,25 @@ class Governor {
     }
     return limit_ != before;
   }
+
+  // machdep.piano_cpufreq_prop_junction: the proportional loop (true) or the step-wise ladder (false). A switch starts the chosen
+  // controller fresh from the current limit: the loop re-seeds on its next reading, the ladder steps from where the loop left it.
+  void setProportionalJunction(bool on)
+  {
+    if (on == proportional_) return;
+    proportional_ = on;
+    resetJunction();
+    steppedDown_ = false;
+    resetCooling();
+  }
+  bool proportionalJunction() const { return proportional_; }
+  // the loop's thresholds (junction::stagesFor: piano-cpufreq-hot and the cluster's lowest stock passive trip)
+  void setJunctionStages(const junction::Stages &stages) { stages_ = stages; }
+  // the loop's hard-clamp OPP: the fastest level at or under khz (0: the slowest)
+  void setJunctionClampKhz(uint32_t khz) { clampKhz_ = khz; }
+  const junction::Stages &junctionStages() const { return stages_; }
+  const junction::Loop &junction() const { return junction_; }
+  uint32_t junctionPermille() const { return junctionPermille_; }   // after package coupling
 
   // One load decision (governor), or the fixed level (fixed); report mode never moves. The level the domain should be at (the caller
   // sends LEVEL_SET only when it differs from what it set last).
@@ -702,6 +729,37 @@ class Governor {
   void clearDown() { lowTicks_ = pending_ = 0; lowTimeNs_ = 0; }
   uint64_t downAtMs_ = 0, coolSinceMs_ = 0, coolLastMs_ = 0;
   bool steppedDown_ = false, cooling_ = false, coolPaused_ = false, bridgeReleaseBand_ = false;
+  bool proportional_ = false;
+  junction::Loop junction_;
+  junction::Coupling coupling_;
+  junction::Stages stages_ = junction::stagesFor(junction::kAnchorDeci, 0);
+  uint32_t clampKhz_ = 0;
+  uint32_t junctionPermille_ = junction::kFullPermille;
+
+  // Out of line, as thermalProportional: init() is inlined into callers whose frames are at the 384-byte limit.
+  [[gnu::noinline]] void resetJunction()
+  {
+    junction_.reset();
+    coupling_.reset();
+    junctionPermille_ = junction::kFullPermille;
+  }
+
+  // The proportional loop's limit: the slowest level without a reading or at a cut (as the ladder), else the coupled ceiling.
+  // Out of line: the callers' frames stay as they were (the 384-byte limit).
+  [[gnu::noinline]] bool thermalProportional(const ThermalInput &in, uint64_t nowMs, const junction::Loop *peer)
+  {
+    const uint8_t before = limit_;
+    if (!in.valid || in.cut) {
+      limit_ = 0;
+      junction_.force(nowMs);
+      junctionPermille_ = 0;
+      return limit_ != before;
+    }
+    junction_.update(in.hottestDeci, stages_, nowMs);
+    junctionPermille_ = coupling_.apply(junction_, peer, nowMs);
+    limit_ = uint8_t(junction::ceilingLevel(khz_, count_, junctionPermille_, junction_.clamped(), clampKhz_));
+    return limit_ != before;
+  }
 };
 
 // The boot boost (piano-cpufreq-boost=S) of one domain at a poll at uptime nowMs: boost (send boostLevel) until endMs, then end
