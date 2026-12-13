@@ -301,11 +301,61 @@ index 0a8f828..898afe8 100644
  osfmk/arm64/piano_pm.c		standard
  osfmk/arm64/piano_vm_kpi.c		standard
  osfmk/arm64/machine_routines_asm.s	optional nos_arm_asm
+diff --git a/osfmk/kern/lock_rw_old.c b/osfmk/kern/lock_rw_old.c
+index 81e32ec..16a6e36 100644
+--- a/osfmk/kern/lock_rw_old.c
++++ b/osfmk/kern/lock_rw_old.c
+@@ -1480,7 +1480,9 @@ lck_rw_lock(
+ 	} else if (lck_rw_type == LCK_RW_TYPE_EXCLUSIVE) {
+ 		return lck_rw_lock_exclusive_internal(lck, __lck_rw_caller);
+ 	}
+-	_lck_rw_lock_type_panic(lck, lck_rw_type);
++	/* Preserve weak binding on the invalid-type path with ld-classic. */
++	static __typeof__(&_lck_rw_lock_type_panic) const volatile invalid_type = _lck_rw_lock_type_panic;
++	invalid_type(lck, lck_rw_type);
+ }
+
+ __attribute__((always_inline))
+@@ -1691,7 +1693,9 @@ lck_rw_try_lock(
+ 	} else if (lck_rw_type == LCK_RW_TYPE_EXCLUSIVE) {
+ 		return lck_rw_try_lock_exclusive_internal(lck, __lck_rw_caller);
+ 	}
+-	return _lck_rw_try_lock_type_panic(lck, lck_rw_type);
++	/* Preserve weak binding on the invalid-type path with ld-classic. */
++	static __typeof__(&_lck_rw_try_lock_type_panic) const volatile invalid_type = _lck_rw_try_lock_type_panic;
++	return invalid_type(lck, lck_rw_type);
+ }
+
+ /*
 diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
-index 2fb471d..54b5325 100644
+index 2fb471d..dcf0b05 100644
 --- a/osfmk/kern/zalloc.c
 +++ b/osfmk/kern/zalloc.c
-@@ -3560,8 +3560,8 @@ panic_display_zleaks(bool has_syms)
+@@ -3200,7 +3200,6 @@ zone_early_scramble_rr(zone_t zone, int cpu, zone_stats_t zs)
+ #define ZRECORDS_DEFAULT        (16u  << 10)
+ static TUNABLE(uint32_t, zrecs, "zrecs", 0);
+ static TUNABLE(uint32_t, zlsize, "zlsize", 4 * 1024);
+-static TUNABLE(uint32_t, zlfreq, "zlfreq", 8 * 1024);
+
+ __startup_func
+ static void
+@@ -3231,11 +3230,15 @@ zone_leaks_record_count(zone_t z)
+ 	return MIN(MAX(recs, ZRECORDS_DEFAULT), ZRECORDS_MAX);
+ }
+
++#if CONFIG_ZLEAKS
++static TUNABLE(uint32_t, zlfreq, "zlfreq", 8 * 1024);
++
+ static uint32_t
+ zone_leaks_sample_rate(zone_t z)
+ {
+ 	return zlfreq / zone_elem_inner_size(z);
+ }
++#endif
+
+ #if ZALLOC_ENABLE_LOGGING
+ /* Log allocations and frees to help debug a zone element corruption */
+@@ -3560,8 +3563,8 @@ panic_display_zleaks(bool has_syms)
  }
  #endif /* CONFIG_ZLEAKS */
 
