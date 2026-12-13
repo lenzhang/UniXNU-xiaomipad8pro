@@ -304,7 +304,7 @@ def compute(meta, before, after, samples_text, rings, log_text, crash0, crash1):
         entries, lost = P.merge_rings(rings)
         lat = P.latch_times_us(entries, rings[-1]["lines"], rings[-1]["hz"])
         ring_moved = any(start <= t < end for t in lat)
-    res = {"sid": meta["sid"], "title": meta["title"], "error": meta["error"], "notes": meta["notes"],
+    res = {"sid": meta["sid"], "title": meta["title"], "period_ms": meta["period_ms"], "error": meta["error"], "notes": meta["notes"],
            "clock_half_rtt_ms": (meta["clock_half_rtt_us"] or 0) / 1000.0, "ring_present": bool(rings), "ring_lost": lost,
            "ring_hz": rings[-1]["hz"] if rings else None}
     res["frames"] = P.frame_stats(lat, start, end, meta["period_ms"])

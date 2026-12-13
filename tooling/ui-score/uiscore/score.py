@@ -152,7 +152,9 @@ def build(results, whole=None):
         row(rows, "S10", "WindowServer restarts", max(0, len(ws["pids"]) - 1) + r["log"]["ws_starts"], 0, "==", "direct", f"pids {ws['pids']}")
         row(rows, "S10", "GPU recoveries", r["gpu_recoveries"], 0, "==", "direct", "machdep.piano_gpu_recovery recoveries delta",
             None if r["gpu_recoveries"] is not None else "recovery sysctl absent")
-        row(rows, "S10", "crash reports", len(r["crashes"]), 0, "==", "direct", "; ".join(c.rsplit("/", 1)[-1] for c in r["crashes"])[:200])
+        crashes, hangs, diags = split_reports(r["crashes"])
+        row(rows, "S10", "crash reports", len(crashes) + len(hangs), 0, "==", "direct",
+            "; ".join(c.rsplit("/", 1)[-1] for c in crashes + hangs)[:200] + (f" (+{len(diags)} .diag)" if diags else ""))
         row(rows, "S10", "WindowServer CPU mean (%)", r1(ws["pct"]), 30.0, "<", "direct", "ps cumulative CPU time")
     # ---- apps
     for sid in sorted(k for k in R if k.startswith("A")):
@@ -161,14 +163,15 @@ def build(results, whole=None):
             if name.startswith("null"):
                 continue
             if name.startswith(("video", "preview")):
-                row(rows, sid, f"{name} dropped frames (%)", r1(fs.get("cadence_drop_pct")), 1.0, "<", "proxy",
-                    f"{r1(fs['rate_hz'])} latches/s", None if fs["latches"] >= 10 else "fewer than 10 latches")
+                row(rows, sid, f"{name} dropped frames (%)", r1(fs.get("missed_pct")), 1.0, "<", "proxy",
+                    f"gaps on the content's frame grid ({r1(r.get('period_ms'))} ms); {r1(fs['rate_hz'])} latches/s; "
+                    f"vs own median {r1(fs.get('cadence_drop_pct'))}%", None if fs["latches"] >= 10 else "fewer than 10 latches")
             elif fs["active_intervals"] >= 10:
                 row(rows, sid, f"{name} frame p95 (ms)", r1(P.percentile(fs.get("intervals", []), 95)), 20.0, "<=", "direct",
                     f"{fs['latches']} latches, missed {r1(fs['missed_pct'])}%")
-        hangs = [c for c in r["crashes"] if c.endswith((".hang", ".spin"))]
-        row(rows, sid, "crashes / hangs", f"{len(r['crashes']) - len(hangs)} / {len(hangs) + r['log']['not_responding']}",
-            "0 / 0", "", "direct", "; ".join(c.rsplit("/", 1)[-1] for c in r["crashes"])[:200])
+        crashes, hangs, diags = split_reports(r["crashes"])
+        row(rows, sid, "crashes + hangs", len(crashes) + len(hangs) + r['log']['not_responding'], 0, "==", "direct", "; ".join(c.rsplit("/", 1)[-1] for c in crashes + hangs)[:200] +
+            (f" (+{len(diags)} diagnostic .diag reports, not crashes)" if diags else ""))
         if r["cpu"]:
             app = {k: r1(v["pct"]) for k, v in r["cpu"].items() if v["pct"] is not None}
             row(rows, sid, "CPU % (mean over window)", ", ".join(f"{k} {v}" for k, v in app.items()), "", "", "direct", "")
@@ -188,6 +191,16 @@ def build(results, whole=None):
         if x["verdict"] == "n/a" and x["target"].strip() in ("", " "):
             x["verdict"] = "info"
     return rows
+
+
+def split_reports(paths):
+    """Crash (.ips/.crash), hang (.hang/.spin) and diagnostic (.diag, autobugcapture performance) reports."""
+    hangs = [c for c in paths if c.endswith((".hang", ".spin"))]
+    diags = [c for c in paths if c.endswith(".diag")]
+    crashes = [c for c in paths if c not in hangs and c not in diags]
+    return crashes, hangs, diags
+
+
 
 
 def r1(v):
