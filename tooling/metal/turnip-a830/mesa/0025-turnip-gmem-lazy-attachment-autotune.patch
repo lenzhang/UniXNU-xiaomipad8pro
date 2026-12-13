@@ -1,11 +1,21 @@
 SPDX-License-Identifier: MIT
 Origin: MIT, adapted.
 
-turnip: autotune GMEM for Metal feedback and transient attachments
+turnip: autotune GMEM for transient attachments; framebuffer-fetch reads as bandwidth
 
-Normalize recreated lazy attachment history keys, prefer GMEM for input
-attachment feedback and unbacked memoryless targets, and let small
-clear/blend passes enter bandwidth autotuning when they can save traffic.
+Normalize recreated lazy attachment history keys, and let small clear/blend
+passes enter bandwidth autotuning when they can save traffic.
+
+Passes whose draws read their own attachments (Metal framebuffer fetch through
+input attachments) and passes with an unbacked memoryless attachment are no
+longer forced into GMEM (2026-12-13). Core Animation adds a never-written
+memoryless half-float colour target to every WindowServer pass and its glass,
+backdrop and vibrancy draws read their attachments, so both rules sent every
+composition pass through a full-screen GMEM load and store. Instead, the bytes
+a fetching draw reads from its input attachments are added to the pass's
+per-sample draw bandwidth (in sysmem they go to memory, in GMEM they stay in
+tile memory) and the autotuner chooses. Sysmem correctness for those draws is
+the per-draw feedback drain of 0007/0017, unchanged.
 
 --- a/src/freedreno/vulkan/tu_autotune.cc
 +++ b/src/freedreno/vulkan/tu_autotune.cc
@@ -44,45 +54,34 @@ clear/blend passes enter bandwidth autotuning when they can save traffic.
              .load = pass->attachments[i].load,
              .store = pass->attachments[i].store,
              .load_stencil = pass->attachments[i].load_stencil,
-@@ -1802,6 +1819,14 @@
+@@ -1801,6 +1818,14 @@
+     */
     if (rp_state->sysmem_single_prim_mode)
        return render_mode::GMEM;
- 
-+   /* 0046: On a7xx/a8xx (has_coherent_ubwc_flag_caches), tu6_emit_prim_mode_sysmem() is skipped so
-+    * sysmem_single_prim_mode stays false even when a draw reads the pass's attachments through
-+    * input attachments (Metal framebuffer fetch: Liquid Glass, backdrop, vibrancy, RenderBox).
-+    * Steer these passes into Adreno 830's 12 MB on-chip GMEM instead of SYSMEM DDR!
-+    */
-+   if (rp_state->reads_own_attachments)
-+      return render_mode::GMEM;
 +
++   /* A pass whose draws read its own attachments (Metal framebuffer fetch through input attachments: Core Animation's
++    * glass, backdrop and vibrancy, RenderBox) is not forced into GMEM. On a7xx/a8xx sysmem_single_prim_mode stays false
++    * for it (has_coherent_ubwc_flag_caches skips tu6_emit_prim_mode_sysmem), the Darwin per-draw feedback drain (0007,
++    * 0017) keeps sysmem correct, and the reads are counted in drawcall_bandwidth_per_sample_sum (tu_draw_fb_drain), so the
++    * autotuner below weighs them: a whole-screen WindowServer composition pass with small damaged regions costs far less
++    * in sysmem than a GMEM load and store of every tile.
++    */
+ 
     /* If the user is using a fragment density map, then this will cause less FS invocations with GMEM, which has a
      * hard-to-measure impact on performance because it depends on how heavy the FS is in addition to how many
-     * invocations there were and the density. Let's assume the user knows what they're doing when they added the map,
-@@ -1827,6 +1852,22 @@
+@@ -1827,6 +1852,11 @@
        const struct tu_render_pass_attachment *att = &pass->attachments[i];
        if (att->samples > 1 && !att->store && !att->store_stencil)
           return render_mode::GMEM;
-+      /* A lazily allocated transient attachment (Metal's MTLStorageModeMemoryless, including
-+       * single-sample targets) stays purely in GMEM when neither loaded nor stored and not used
-+       * for LRZ (matching tu_allocate_transient_attachments), whereas SYSMEM permanently
-+       * materializes a non-cacheable wired BO via tu_allocate_lazy_memory() and streams its
-+       * pixels to DDR. */
-+      const struct tu_image_view *iview =
-+         (cmd_state->attachments && framebuffer && i < framebuffer->attachment_count)
-+            ? cmd_state->attachments[i]
-+            : NULL;
-+      if (iview && !(iview->image->vk.create_flags &
-+                     VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
-+          iview->image->mem && !iview->image->mem->bo &&
-+          !att->load && !att->load_stencil &&
-+          !att->store && !att->store_stencil &&
-+          iview != cmd_state->lrz.image_view)
-+         return render_mode::GMEM;
++      /* An unbacked memoryless single-sample attachment (Metal's MTLStorageModeMemoryless) is not a reason for GMEM on its
++       * own: Core Animation puts one (a half-float colour target) in every WindowServer pass and never writes it, so forcing
++       * GMEM loaded and stored the whole screen through tile memory for every composition pass. Its draw writes, if any,
++       * are already in drawcall_bandwidth_per_sample_sum; the autotuner decides.
++       */
     }
  
     /* SYSMEM is always a safe default mode when we can't fully engage the autotuner. From testing, we know that for an
-@@ -1855,7 +1896,20 @@
+@@ -1855,7 +1885,20 @@
      *
      * Note: If we detect a small RP to be latency sensitive, we enable the autotuner for it anyway.
      */
@@ -103,7 +102,7 @@ clear/blend passes enter bandwidth autotuning when they can save traffic.
                            (!latency_info || !latency_info->seen_latency_spike);
  
     if (!enabled || simultaneous_use || ignore_small_rp)
-@@ -1943,7 +1997,8 @@
+@@ -1943,7 +1986,8 @@
     const struct tu_framebuffer *framebuffer = cmd_state->framebuffer;
     const struct tu_render_pass_state *rp_state = &cmd_state->rp;
  
@@ -123,7 +122,46 @@ clear/blend passes enter bandwidth autotuning when they can save traffic.
     dst->lrz_disable_for_next_rp |= src->lrz_disable_for_next_rp;
     dst->fb_drain_after_clear |= src->fb_drain_after_clear;
     dst->draw_cs_writes_to_cond_pred |= src->draw_cs_writes_to_cond_pred;
-@@ -8581,11 +8582,11 @@
+@@ -8527,7 +8528,38 @@
+       return "an attachment feedback loop (fbflushall)";
+    return NULL;
+ }
++
++/* The bytes per sample a draw that reads its own attachments fetches from them, for the autotuner's bandwidth estimate: in a
++ * sysmem pass each read goes to memory (through UCHE after the 0007 drain), in a GMEM pass it stays in tile memory. A classic
++ * subpass from metal2vulkan declares every colour attachment as an input attachment, and a fragment shader's non-bindless
++ * texture slots are the input attachments it reads (ir3's num_samp; see tu_draw_reads_own_attachments), so only the first
++ * num_samp of them count. A dynamic pass's remapped indices do not follow that order: count them all.
++ */
++static uint32_t
++tu_draw_input_read_bytes_per_sample(const struct tu_cmd_buffer *cmd)
++{
++   const struct tu_render_pass *pass = cmd->state.pass;
++   const struct tu_subpass *subpass = cmd->state.subpass;
++   const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
++   if (!pass || !subpass || !fs)
++      return 0;
+ 
++   uint32_t count = subpass->input_count;
++   if (!fs->fs.dynamic_input_attachments_used && fs->variant && fs->variant->num_samp >= 0 &&
++       (uint32_t) fs->variant->num_samp < count)
++      count = fs->variant->num_samp;
++
++   uint32_t bytes = 0;
++   for (uint32_t i = 0; i < count; i++) {
++      const uint32_t a = subpass->input_attachments[i].attachment;
++      if (a == VK_ATTACHMENT_UNUSED || a >= pass->attachment_count)
++         continue;
++      const struct tu_render_pass_attachment *att = &pass->attachments[a];
++      bytes += att->cpp / MAX2((uint32_t) att->samples, 1u);
++   }
++   return bytes;
++}
++
+ static bool
+ tu_can_skip_fb_drain(const struct tu_cmd_buffer *cmd)
+ {
+@@ -8581,12 +8613,13 @@
  {
     const auto policy = tu_get_fb_drain_policy(cmd->device->darwin_a830_fb_coherent);
     const bool trace = TU_DEBUG_START(A830_FB_TRACE);
@@ -132,12 +170,14 @@ clear/blend passes enter bandwidth autotuning when they can save traffic.
 -
     const char *why = tu_draw_reads_own_attachments(cmd, policy == TU_FB_DRAIN_ALL);
     if (!why)
-+      return;
-+   cmd->state.rp.reads_own_attachments = true;
-+   if (policy == TU_FB_DRAIN_OFF && !trace)
        return;
++   cmd->state.rp.reads_own_attachments = true;
++   cmd->state.rp.drawcall_bandwidth_per_sample_sum += tu_draw_input_read_bytes_per_sample(cmd);
++   if (policy == TU_FB_DRAIN_OFF && !trace)
++      return;
  
     const bool skip = policy == TU_FB_DRAIN_OFF ||
+                      (policy == TU_FB_DRAIN_A830_COHERENT && tu_can_skip_fb_drain(cmd));
 --- a/src/freedreno/vulkan/tu_cmd_buffer.h
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.h
 @@ -315,6 +315,7 @@
