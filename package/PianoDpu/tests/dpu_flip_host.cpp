@@ -1566,8 +1566,9 @@ static void stallUntil(Rig &r, unsigned target)
 }
 
 // A storm of cfg.missStreak drops: one frame shown, then the engine takes nothing. The first three dropped frames each hold a
-// window (their settle does not latch either), the ones after find every window held, and the last gives flips up, which latches.
-static void storm(Rig &r, unsigned streak)
+// window (their settle does not latch either), the ones after find every window held, and the last gives flips up, which latches
+// (faultAtGiveUp: that latch's fetch faults instead).
+static void storm(Rig &r, unsigned streak, bool faultAtGiveUp = false)
 {
   FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800), c(0x8d4000000ull, 2136ull * 12800),
              d(0x8e4000000ull, 2136ull * 12800), e(0x8d8000000ull, 2136ull * 12800);
@@ -1581,8 +1582,11 @@ static void storm(Rig &r, unsigned streak)
     CHECK(r.f.rec.streak == i + 1 && a.refs == 1);
   }
   stallUntil(r, r.dpu.flushWrites + 1);   // ... the give-up's flush to the boot framebuffer is taken
+  if (faultAtGiveUp) r.smmu.faultAfter = 1;
   q = req(&e);
-  CHECK(r.f.request(q) == kPianoDpuFlipSlots && r.f.suspended() && r.f.state == State::ready && r.f.rec.streak == 0);
+  CHECK(r.f.request(q) == (faultAtGiveUp ? kPianoDpuFlipOff : kPianoDpuFlipSlots));
+  if (faultAtGiveUp) CHECK(r.f.state == State::failed && !r.f.suspended() && !r.f.smmuOn && !r.hw.liveCookies);
+  else CHECK(r.f.suspended() && r.f.state == State::ready && r.f.rec.streak == 0);
   r.hw.beforeFrame = {};
   r.dpu.latchNever = false;
 }
@@ -1712,6 +1716,16 @@ static void testRecovery()
     CHECK(r.f.request(q) == kPianoDpuFlipShown && !r.f.suspended() && r.f.state == State::ready);
     CHECK(r.f.st.rearmed == 1 && r.f.rec.streak == 0 && r.f.slots.shown == 0 && r.f.rec.gaveUp == 1);
     CHECK(r.hw.said("recovery: flips back") && !r.f.fsr());
+  }
+  {   // a memory fault while a give-up puts the boot framebuffer back is the memory fault it is anywhere else: off for the boot,
+      // the translation back as found
+    Rig r;
+    CHECK(r.ready());
+    storm(r, 8, true);
+    CHECK(r.f.rec.gaveUp == 1 && r.f.rec.held == 0);
+    CHECK(r.hw.said("an SMMU fault at the give-up's flush") && r.hw.said("revert: done") && !r.hw.said("copies until a flip"));
+    r.hw.advance(9000);
+    CHECK(r.dpu.lastFetch[0] == kSplash && r.smmu.onlyBankWrites());
   }
   {   // the engine stays dead after a give-up: each re-arm flip after its quiet time drops (1 s, then 2 s, then 4 s); the third
       // ends flips for the boot
@@ -3132,6 +3146,10 @@ static void testRecoveryCursor()
     r.hw.advance(1000000);
     CHECK(r.f.requestCursor(move) == R::shown && r.f.suspended() && r.f.rec.probes == 0);
     checkCursorStage(r, true);
+    // a cursor swap that latched with an underrun is no re-arm flip either: no try spent, the suspension waits for a frame flip
+    r.dpu.underrunNext = true;
+    move = cursorReq(&glyph, 1701);
+    CHECK(r.f.requestCursor(move) == R::shown && r.f.suspended() && r.f.rec.probes == 0 && r.f.st.underrunFrames == 1);
     FakeSurface a(0x8d0000000ull, 2136ull * 12800);
     PianoDpuFlipRequest q = req(&a);
     CHECK(r.f.request(q) == kPianoDpuFlipShown && !r.f.suspended() && r.f.st.rearmed == 1 && r.f.rec.streak == 0);

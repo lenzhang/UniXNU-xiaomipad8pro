@@ -28,6 +28,40 @@ Native `gop-shot` captures are enabled. The November 26 root-only capture check 
 
 [November 26 RAM results](../results-2026-11-26.md#evening) · [November 27 RAM results](../results-2026-11-27.md#ram-qualification) · [Support status](../STATUS.md) · [Hardware backlog](../BACKLOG-hardware.md#2-backlog-b1b15)
 
+## A missed latch drops its frame
+
+The flip engine (`package/PianoDpu/DpuFlip.h`, `Recovery`) no longer turns flips off for the rest of the boot on one missed latch,
+one underrun or one DMA4 cursor update that did not latch. Such an event costs its frame only (host-tested, not yet on a tablet):
+
+| Event | What happens now |
+| --- | --- |
+| A flush that does not latch within `piano-dpu-latch` ms | The frame is dropped (`kPianoDpuFlipLatch`), the frame before it stays on the panel. The registers are put back on that frame with one more bounded flush (the settle), and the next flip is served as any other. |
+| The flip back to the boot framebuffer does not latch | Tried once more at once (the caller holds the boot framebuffer as shown either way); two misses are a drop. |
+| A DMA4 cursor update does not latch | Dropped the same way; a removal is tried once more first, because a refresh or mode transaction needs the plane really off. |
+| An underrun at a latch | Counted; the frame latched and stays (`kPianoDpuFlipShown`). |
+| The watch finds an underrun while a surface is shown | Counted at the first check; the second check in a row with one gives flips up. |
+| An SMMU fault, a UBWC decode error, a program that does not read back | As before: the boot framebuffer back, the translation as found, flips off for the boot. |
+
+**Both ways out are bounded.** Eight drops in a row (the last within 2 s of the first; the window grows with `piano-dpu-latch`, a
+drop takes up to two timeouts) give flips up: the boot framebuffer goes back, the windows are let go, and the caller copies until a
+flip latches again. That flip is let through 1 s after the give-up, 2 s after a re-arm flip that dropped, then 4 s. Three dropped
+re-arm flips, or the fourth give-up of the boot, end flips for the boot as the old revert did.
+
+**Ownership is unchanged.** The old buffer is not released before the new one latched: the dropped frame's window and the glyph its
+flush staged are held (never taken for another frame, never unmapped) until a latch of those pipes has passed.
+
+**On a tablet, look for:**
+- at the start of serving: `B1b: a latch that does not come, or an underrun, drops that frame: 8 in a row within 2000 ms give flips up ...`
+- per event: `recovery: dropped: a flip did not latch (flush 00000003 after 50000 us): the frame before it latched again in .... us; 1 in a row of 8`
+  (or `NOT settled: what the flush can still reach stays mapped`), `recovery: an underrun at a flip: the frame stays on the panel; 1 in a row of 8`
+- a give-up and its end: `recovery: gave up flips (1): ...`, `recovery: done in .... us: the boot framebuffer on the panel, the windows
+  acknowledged and released; copies until a flip latches again`, then `recovery: flips back: the re-arm flip latched in .... us`
+- the summary's last line `recovery: dropped N frames (cursor M), underrun K frames stayed, settled A unsettled B; gave up G, re-armed R; serving`
+- `B1b off for the boot` only after a memory fault, a give-up whose own flush did not latch, three dropped re-arm flips or the fourth give-up.
+
+Host tests: `package/PianoDpu/tests/dpu_flip_host.cpp` (`testSafety`, `testRecovery`, `testRecoveryOwnership`, `testRecoveryCursor`,
+`testRecoveryDirectVictim`). [dpu.md](dpu.md) §4.2 item 5 and its `piano-dpu-latch` / `piano-dpu-underrun` rows still describe the old revert.
+
 ## Display sleep
 
 `piano-gop-swapinfo-hold=1` is the default on IOMFB ABI 1. It holds WindowServer's swap-info notifications while the

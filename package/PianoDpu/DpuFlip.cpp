@@ -15,8 +15,9 @@
 //   piano-dpu-clean-skip=1  use the strict WC-only policy. A verified backing gets one whole-backing clean through the DRAM aperture.
 //                         absent default 1 at piano-dpu-flip=4; =0 keeps the full-clean control
 //   piano-dpu-flush=MASK  the CTL_FLUSH bits of a flip (default 0: the pipes' own bits)
-//   piano-dpu-underrun=0  an underrun does not revert (default 1)
-//   piano-dpu-latch=MS    the latch timeout (default 50, 10..500)
+//   piano-dpu-underrun=0  an underrun is not checked (default 1: counted per frame, the frame stays; a streak of frames with one
+//                         gives flips up like a streak of drops, and the watch's second check in a row with one does at once)
+//   piano-dpu-latch=MS    the latch timeout (default 50, 10..500): past it that frame is dropped (DpuFlip.h, Recovery)
 //   piano-dpu-latch-2stage=1  use adaptive polling when the vsync IRQ is unavailable (default 1)
 //   piano-dpu-clean-threads=N  the clean of a flip (the same DC CVAC over the same lines, then DSB) split over N threads, 1..8
 //                         (absent default 4, the installed value; 0 clamps to 1: the flip's thread alone, as before); a band whose
@@ -1255,8 +1256,9 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *dire
 }
 
 // K11 #6: the vsync clients' (dis)arm (PianoDpuVblankFunction). The transaction lock around the INTR_EN writes keeps
-// them ordered with the flipper's vsyncOn/vsyncOff; the caller's work loop may wait for a latch in flight (bounded by
-// the latch timeout). False from the arm when the vsync interrupt is not live: the caller keeps its software timer.
+// them ordered with the flipper's vsyncOn/vsyncOff; the caller's work loop may wait for a latch in flight (bounded by a
+// few latch timeouts: a request whose latch did not come settles, and a storm gives up, inside the same call). False
+// from the arm when the vsync interrupt is not live: the caller keeps its software timer.
 bool vblankFunction(void *p1, void *p2, void *p3, IOReturn *result)
 {
   auto *r = static_cast<PianoDpuVblankRequest *>(p1);

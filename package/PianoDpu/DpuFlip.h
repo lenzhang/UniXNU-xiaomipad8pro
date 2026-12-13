@@ -1259,6 +1259,9 @@ class Flipper {
     hw.note("B1b: serving flips (NativeGopDisplay with native-gop-display-flip=1): %u windows, clean %u, latch timeout %u ms, watch %u s, "
             "vsync %s; a window's surface is prepared with its own direction (read-only only when refused)", smmu::kSlots, cfg.clean,
             cfg.latchMs, cfg.watchS, hw.irqLive() ? "interrupt" : "polled");
+    hw.note("B1b: a latch that does not come, or an underrun, drops that frame: %u in a row within %u ms give flips up (the boot "
+            "framebuffer back, copies), a flip %u ms later takes them back, %u times a boot",
+            cfg.missStreak, missWindowMs(), cfg.rearmMs, cfg.rearms);
     return true;
   }
 
@@ -1336,7 +1339,7 @@ class Flipper {
       if (s < 0) {
         // On the panel, waiting, or held by a flush that did not latch: this frame cannot be shown either.
         if (!rec.held) return refuse(r, kPianoDpuFlipSlots);
-        troubled("every window is held by flushes that did not latch", "no window for this frame");
+        troubled("every window is held by flushes that did not latch", "no window for this frame", false);
         return refuse(r, state == State::ready ? kPianoDpuFlipSlots : kPianoDpuFlipOff);
       }
       if (slots.slot[s].key && !evict(unsigned(s))) return refuse(r, kPianoDpuFlipMemory);
@@ -1503,7 +1506,7 @@ class Flipper {
       // is back then: the frame is refused).
       ++st.underrunFrames;
       if (rearm) rearmed(l);   // the flip latched: the engine takes frames again
-      if (troubled("an underrun at a flip", "the frame stays on the panel")) return r.result;
+      if (troubled("an underrun at a flip", "the frame stays on the panel", true)) return r.result;
       return refuse(r, kPianoDpuFlipUnderrun);
     }
     if (rearm) rearmed(l);
@@ -1534,7 +1537,7 @@ class Flipper {
     }
     if (late) {
       // Flips off for the boot or suspended with the boot framebuffer on the panel: the request stands either way.
-      if (!troubled("the flip back to the boot framebuffer was late", "it latched at its second flush"))
+      if (!troubled("the flip back to the boot framebuffer was late", "it latched at its second flush", true))
         return r.result = quarantined() ? kPianoDpuFlipIndeterminate : r.result;
     } else if (!l.ok) {
       if (l.readback) revert("the flip back to the boot framebuffer did not read back");
@@ -1596,7 +1599,7 @@ class Flipper {
     // once more. Latched: off it is, the lateness counted.
     l = present(nullptr, 0, false, &hidden, nullptr);
     if (l.ok) {
-      troubled("DMA4 cursor removal was late", "the plane went off at its second flush");
+      troubled("DMA4 cursor removal was late", "the plane went off at its second flush", true);
       return true;
     }
     // Still pending: a request like any other (the stage registers go back to the cursor software shows), counted; the removal
@@ -1889,7 +1892,7 @@ class Flipper {
           if (next.visible()) rec.cursorHeld = next.slot;
           ++st.dropped;
           ++st.cursorDrops;
-          troubled("a DMA4 cursor update did not latch", "the update is refused, the frame under it stays");
+          troubled("a DMA4 cursor update did not latch", "the update is refused, the frame under it stays", false);
         }
         return refuseCursor(r.result);
       }
@@ -1906,7 +1909,7 @@ class Flipper {
         if (leased) directUncertain = directFailed = true;
         // The cursor latched and stays: counted, like a frame's underrun. Only a streak that gives flips up refuses it (the
         // cursor went off with them).
-        if (leased || !troubled("an underrun at a DMA4 cursor swap", "the cursor stays on the panel")) return refuseCursor(R::underrun);
+        if (leased || !troubled("an underrun at a DMA4 cursor swap", "the cursor stays on the panel", true)) return refuseCursor(R::underrun);
       }
     }
     r.flushed = mask != 0;
@@ -2589,16 +2592,23 @@ class Flipper {
     return judged(what) ? kPianoDpuFlipLatch : kPianoDpuFlipOff;
   }
 
-  // A frame that latched with an underrun and stays on the panel, or a request that could not be given a window or latched only
-  // at its second flush: the hardware is not keeping up. detail says which. True while flips go on as they were (nothing was
-  // given up: a frame that latched stays on the panel); false once flips were given up or are off for the boot.
-  bool troubled(const char *what, const char *detail)
+  // A frame that latched with an underrun and stays on the panel, a request that latched only at its second flush (latched), or
+  // one that could not be given a window: the hardware is not keeping up. detail says which. True while flips go on as they
+  // were (nothing was given up: a frame that latched stays on the panel); false once flips were given up or are off for the boot.
+  bool troubled(const char *what, const char *detail, bool latched)
   {
     countDrop();
     char tail[56];
     tally(tail, sizeof tail);
     hw.note("recovery: %s: %s; %s", what, detail, tail);
-    if (!rec.suspended() && rec.streak < missLimit()) return true;
+    if (rec.suspended()) {
+      // A suspension is taken back by a frame flip (flipSurface): a cursor swap or a removal that latched meanwhile is no
+      // re-arm flip and spends none of its tries.
+      if (latched) return true;
+      judged(what);
+      return false;
+    }
+    if (rec.streak < missLimit()) return true;
     judged(what);
     return false;
   }
@@ -2647,6 +2657,14 @@ class Flipper {
       if (scalerStaged || videoStaged || ubwcStaged || hasCursor) quarantine();
       hw.note("revert: the boot framebuffer did NOT latch (flush %08x after %u us): translation and windows left as they are", l.flush, l.us);
       fail(what);
+      return false;
+    }
+    const uint32_t f = fsr();
+    if (f & smmu::kFsrFaults) {
+      // A fault while the boot framebuffer went back is the memory fault it is anywhere else.
+      hw.note("flip: SMMU fault: fsr %08x far %08x%08x fsynr0 %08x", f, hw.smmuRd(plan.cb + smmu::kFarHi), hw.smmuRd(plan.cb + smmu::kFarLo),
+              hw.smmuRd(plan.cb + smmu::kFsynr0));
+      revert("an SMMU fault at the give-up's flush");
       return false;
     }
     underruns();   // the storm's bits are not the re-arm flip's

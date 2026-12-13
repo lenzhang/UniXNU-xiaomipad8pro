@@ -11,9 +11,13 @@
 //                        framebuffer fallback (the caller copies the frame there and asks for it back with surface = nullptr).
 //   surface == nullptr   back to the boot framebuffer (the caller has just copied a frame there): returns once latched, at once when it
 //                        is on the panel already. kPianoDpuFlipShown.
-// A failure on the hardware side (an SMMU fault, a missed latch, an underrun) puts the boot framebuffer back on the panel and the
+// A missed latch or an underrun costs its frame, not the boot: kPianoDpuFlipLatch (that frame is dropped, the one before it stays)
+// and kPianoDpuFlipUnderrun (only once a streak of them gave flips up) use the boot framebuffer fallback like any refusal, and the
+// next flip is served again. Flips given up answer kPianoDpuFlipOff until a later flip latches again (bounded); a memory fault (an
+// SMMU fault, a UBWC decode error, a program that does not read back) puts the boot framebuffer back on the panel and the
 // translation back as found, and every later request is refused (kPianoDpuFlipOff): the copy for the rest of the boot.
-// Blocking (a latch wait): call it from a thread, never with a command gate or a spinlock held, never from an interrupt.
+// Blocking (a latch wait; up to a few latch timeouts while latches are missing): call it from a thread, never with a command gate
+// or a spinlock held, never from an interrupt.
 // NativeGopDisplay calls it from its copy thread, after the GPU's fence wait (native-gop-display-flip=1).
 #ifndef PIANO_DPU_FLIP_CLIENT_H
 #define PIANO_DPU_FLIP_CLIENT_H
@@ -103,18 +107,20 @@ struct PianoDpuVblankRequest {
 
 enum PianoDpuFlipResult : uint32_t {
   kPianoDpuFlipShown = 0,     // latched: on the panel
-  kPianoDpuFlipOff,           // not serving: piano-dpu-flip below 4, not ready yet, or off for the boot after a failure
+  kPianoDpuFlipOff,           // not serving: piano-dpu-flip below 4, not ready yet, flips given up for a while (a later flip takes
+                               // them back), or off for the boot after a memory fault
   kPianoDpuFlipFormat,        // not 'BGRA' (8-bit): 'RGhA' half float, 'b3a8' and the rest are copied
   kPianoDpuFlipPlanes,        // a planar surface
   kPianoDpuFlipSize,          // smaller than the panel, or larger than a 32 MiB window
   kPianoDpuFlipStride,        // row bytes above 0xffff, below the panel's 12800, or not a multiple of 64
   kPianoDpuFlipAlign,         // the pixels' offset in the memory is not a multiple of 64
   kPianoDpuFlipMemory,        // the memory could not be prepared, listed (4 KiB pages inside XNU's RAM) or mapped
-  kPianoDpuFlipSlots,         // no window free (all are on screen or pending)
+  kPianoDpuFlipSlots,         // no window free (all are on screen, pending, or held by a flush that did not latch)
   kPianoDpuFlipClean,         // required pixel clean failed
-  kPianoDpuFlipLatch,         // the hardware did not latch: reverted, off for the boot
+  kPianoDpuFlipLatch,         // the hardware did not latch in time: this frame is dropped (the one before it stays; flips go on)
   kPianoDpuFlipFault,         // an SMMU fault: reverted, off for the boot
-  kPianoDpuFlipUnderrun,      // an underrun: reverted, off for the boot
+  kPianoDpuFlipUnderrun,      // the frames underran in a row and flips were given up: the boot framebuffer is back (one underrun
+                               // alone leaves the frame on the panel: kPianoDpuFlipShown)
   kPianoDpuFlipVersionMismatch,
   kPianoDpuFlipPaused,        // panel asleep or unsafe: keep the request and retry after wake
   kPianoDpuFlipPlan,          // unqualified crossbar or slot move
