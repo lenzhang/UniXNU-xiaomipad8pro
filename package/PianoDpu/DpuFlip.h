@@ -1336,8 +1336,8 @@ class Flipper {
       if (s < 0) {
         // On the panel, waiting, or held by a flush that did not latch: this frame cannot be shown either.
         if (!rec.held) return refuse(r, kPianoDpuFlipSlots);
-        return refuse(r, troubled("every window is held by flushes that did not latch", "no window for this frame")
-                             ? kPianoDpuFlipSlots : kPianoDpuFlipOff);
+        troubled("every window is held by flushes that did not latch", "no window for this frame");
+        return refuse(r, state == State::ready ? kPianoDpuFlipSlots : kPianoDpuFlipOff);
       }
       if (slots.slot[s].key && !evict(unsigned(s))) return refuse(r, kPianoDpuFlipMemory);
       const uint64_t length = hw.surfaceLength(r);
@@ -2533,10 +2533,18 @@ class Flipper {
   // The streak takes one more drop (a suspended engine has none: its re-arm flips are counted apart).
   void countDrop()
   {
-    if (!rec.suspended()) trouble(rec, hw.nowUs(), cfg.missStreak, cfg.missWindowMs);
+    if (!rec.suspended()) trouble(rec, hw.nowUs(), cfg.missStreak, missWindowMs());
   }
 
   uint32_t missLimit() const { return cfg.missStreak ? cfg.missStreak : 1u; }
+
+  // The streak's window: the configured one, unless the drops themselves cannot fit in it (a drop takes up to two latch
+  // timeouts, its flush and its settle): then that and half a second more.
+  uint32_t missWindowMs() const
+  {
+    const uint64_t own = uint64_t(missLimit()) * 2 * cfg.latchMs + 500;
+    return own > cfg.missWindowMs ? uint32_t(own) : cfg.missWindowMs;
+  }
 
   // The log's tail for a drop: the streak, or the re-arm try of a suspended engine.
   void tally(char *out, size_t size) const
@@ -2567,6 +2575,7 @@ class Flipper {
     const uint64_t t1 = hw.nowUs();
     const bool again = settle(frame);
     underruns();   // what the dropped frames underran is not the next frame's
+    if (frame && again) slots.pending = -1;   // nothing waits to latch any more (else the window stays held with it)
     ++st.dropped;
     if (!frame) ++st.cursorDrops;
     if (again) ++st.settled;

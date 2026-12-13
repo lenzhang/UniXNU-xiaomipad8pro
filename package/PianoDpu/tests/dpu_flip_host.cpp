@@ -324,7 +324,7 @@ struct DpuModel {
   // starts pass without one (forced: the frame start a test places between two words).
   void latchPending(bool forced = false)
   {
-    if (!pendingFlush || latchNever) return;
+    if (!pendingFlush || (latchNever && !forced)) return;
     if (stallFrames && !forced) {
       --stallFrames;
       return;
@@ -1555,6 +1555,299 @@ static void testSafety()
   }
 }
 
+static PianoDpuDirectRequest directRequest(Rig &r, FakeSurface *target);
+
+// The display engine takes no flush until the request wrote `target` flushes in all (DpuFlip.h's Recovery: a storm that ends in a
+// give-up whose own flush to the boot framebuffer must latch). The hook clears with r.hw.beforeFrame = {}.
+static void stallUntil(Rig &r, unsigned target)
+{
+  r.dpu.latchNever = true;
+  r.hw.beforeFrame = [target, &r] { r.dpu.latchNever = r.dpu.flushWrites < target; };
+}
+
+// A storm of cfg.missStreak drops: one frame shown, then the engine takes nothing. The first three dropped frames each hold a
+// window (their settle does not latch either), the ones after find every window held, and the last gives flips up, which latches.
+static void storm(Rig &r, unsigned streak)
+{
+  FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800), c(0x8d4000000ull, 2136ull * 12800),
+             d(0x8e4000000ull, 2136ull * 12800), e(0x8d8000000ull, 2136ull * 12800);
+  FakeSurface *frames[] = {&b, &c, &d, &e, &e, &e, &e, &e};
+  PianoDpuFlipRequest q = req(&a);
+  CHECK(r.f.request(q) == kPianoDpuFlipShown);
+  r.dpu.latchNever = true;
+  for (unsigned i = 0; i + 1 < streak; ++i) {
+    q = req(frames[i % 8]);
+    CHECK(r.f.request(q) == (i < 3 ? kPianoDpuFlipLatch : kPianoDpuFlipSlots) && r.f.state == State::ready && !r.f.suspended());
+    CHECK(r.f.rec.streak == i + 1 && a.refs == 1);
+  }
+  stallUntil(r, r.dpu.flushWrites + 1);   // ... the give-up's flush to the boot framebuffer is taken
+  q = req(&e);
+  CHECK(r.f.request(q) == kPianoDpuFlipSlots && r.f.suspended() && r.f.state == State::ready && r.f.rec.streak == 0);
+  r.hw.beforeFrame = {};
+  r.dpu.latchNever = false;
+}
+
+static void testRecovery()
+{
+  {   // the policy alone: a streak ages out of its window, a limit below 1 is 1, the re-arm's quiet time doubles five times
+    Recovery x;
+    for (unsigned i = 0; i < 7; ++i) CHECK(!trouble(x, i * 100000, 8, 2000));
+    CHECK(trouble(x, 700000, 8, 2000) && x.streak == 8);
+    CHECK(!trouble(x, 9000000, 8, 2000) && x.streak == 1);   // 8 s later: a new streak
+    CHECK(!trouble(x, 9200000, 8, 2000) && x.streak == 2);   // within 2 s of that one's first
+    CHECK(!trouble(x, 13000000, 8, 2000) && x.streak == 1);  // 4 s after it: another
+    CHECK(!trouble(x, 13000000 + 2000000, 8, 2000) && x.streak == 2);   // exactly the window later is still the same streak
+    CHECK(!trouble(x, 13000000 + 2000001, 8, 2000) && x.streak == 1);    // one microsecond more: the next
+    Recovery y;
+    CHECK(trouble(y, 0, 0, 0) && y.streak == 1);
+    CHECK(rearmWaitUs(1000, 0) == 1000000 && rearmWaitUs(1000, 1) == 2000000 && rearmWaitUs(1000, 3) == 8000000 &&
+          rearmWaitUs(1000, 5) == 32000000 && rearmWaitUs(1000, 9) == 32000000);
+    CHECK(!x.suspended());
+  }
+  {   // the window follows the latch timeout (piano-dpu-latch up to 500 ms: a drop takes up to a second): the storm still gives
+      // up; drops further apart than the window are not a storm
+    Rig r;
+    r.f.cfg.latchMs = 500;
+    CHECK(r.ready() && r.f.missWindowMs() == 8500);
+    storm(r, 8);
+    CHECK(r.f.suspended() && r.f.state == State::ready && r.f.rec.gaveUp == 1);
+    Rig slow;
+    CHECK(slow.ready() && slow.f.missWindowMs() == 2000);
+    slow.f.cfg.missStreak = 3;
+    FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800), c(0x8d4000000ull, 2136ull * 12800);
+    FakeSurface *frames[] = {&a, &b, &c};
+    slow.dpu.latchNever = true;
+    for (unsigned i = 0; i < 3; ++i) {
+      PianoDpuFlipRequest q = req(frames[i]);
+      CHECK(slow.f.request(q) == kPianoDpuFlipLatch && slow.f.rec.streak == 1 && !slow.f.suspended());
+      CHECK(slow.f.state == State::ready);
+      slow.hw.advance(3000000);
+    }
+    slow.dpu.latchNever = false;
+    slow.f.revert("model done");
+    CHECK(!a.refs && !b.refs && !c.refs);
+  }
+  {   // one missed latch (the engine takes no flush for a while): the frame is dropped, the frame before it settles again on the
+      // registers, flips stay on, the next flip is shown, and the summary says so
+    Rig r;
+    CHECK(r.ready());
+    FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800);
+    PianoDpuFlipRequest q = req(&a);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown);
+    r.dpu.stallFrames = 8;   // longer than the latch timeout; the settle's flush lands after it
+    q = req(&b);
+    CHECK(r.f.request(q) == kPianoDpuFlipLatch && r.f.state == State::ready && r.f.rec.streak == 1);
+    CHECK(r.f.st.dropped == 1 && r.f.st.cursorDrops == 0 && r.f.st.settled == 1 && r.f.st.unsettled == 0);
+    CHECK(r.f.rec.held == 0 && r.f.slots.shown == 0 && r.f.slots.pending == -1 && r.f.smmuOn && !r.f.quarantined());
+    CHECK(a.refs == 1 && b.refs == 1 && r.hw.said("recovery: dropped: a flip did not latch") && !r.hw.said("revert:"));
+    r.hw.advance(9000);
+    CHECK(r.dpu.act(0, kSrc0Addr) == sm::slotIova(0) && r.dpu.act(1, kSrc0Addr) == sm::slotIova(0));   // a, both pipes
+    CHECK(r.dpu.lastFetch.size() == 4 && !r.f.fsr());
+    q = req(&b);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.rec.streak == 0 && r.f.slots.shown == 1);
+    r.f.summary(true);
+    CHECK(r.hw.said("recovery: dropped 1 frames (cursor 0), underrun 0 frames stayed, settled 1 unsettled 0; gave up 0, re-armed 0; "
+                    "serving") && r.hw.said("state serving"));
+  }
+  {   // the settle does not latch either: the dropped window stays held with the shown one; the registers hold the frame shown, so
+      // once frames flow that is what the panel takes; the next flip back to the boot framebuffer (the caller copied the frame)
+      // latches and only then is a window releasable
+    Rig r;
+    CHECK(r.ready());
+    FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800), c(0x8d4000000ull, 2136ull * 12800);
+    PianoDpuFlipRequest q = req(&a);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown);
+    r.dpu.latchNever = true;
+    q = req(&b);
+    CHECK(r.f.request(q) == kPianoDpuFlipLatch && r.f.state == State::ready && r.f.rec.streak == 1 && r.f.rec.held == 2);
+    CHECK(r.f.st.unsettled == 1 && r.f.slots.shown == 0 && r.f.slots.pending == 1 && a.refs == 1 && b.refs == 1);
+    CHECK(r.f.slots.victim(r.f.rec.held) != 1);
+    r.dpu.latchNever = false;
+    r.hw.advance(9000);   // frames flow: the settle's program is what the panel takes
+    CHECK(r.dpu.act(0, kSrc0Addr) == sm::slotIova(0) && r.dpu.act(1, kSrc0Addr) == sm::slotIova(0) && !r.f.fsr());
+    CHECK(r.f.rec.held == 2 && b.refs == 1);   // software has not seen that latch yet: still held
+    q = req(nullptr);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.rec.held == 0 && r.f.rec.streak == 0);
+    CHECK(r.f.slots.shown == -1 && r.f.slots.pending == -1 && sameTarget(r.f.current, Target{}));
+    r.hw.advance(9000);
+    CHECK(r.dpu.lastFetch[0] == kSplash && !r.f.fsr());
+    q = req(&c);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown);
+    r.f.revert("model done");
+    CHECK(!a.refs && !b.refs && !c.refs && !r.hw.liveCookies);
+  }
+  {   // a storm: eight drops in a row give flips up (the give-up's own flush latches): the boot framebuffer back, the windows
+      // released, the translation left as it is, copies; nothing before "B1b off for the boot". A flip before the quiet time
+      // is refused; the one after it latches and takes flips back
+    Rig r;
+    CHECK(r.ready());
+    storm(r, 8);
+    CHECK(r.f.rec.gaveUp == 1 && r.f.rec.streak == 0 && r.f.st.gaveUps == 1 && r.f.st.dropped == 3 && r.f.rec.held == 0);
+    CHECK(r.f.st.settled == 0 && r.f.st.unsettled == 3);
+    CHECK(r.f.smmuOn && r.f.slots.shown == -1 && r.f.slots.pending == -1 && sameTarget(r.f.current, Target{}));
+    CHECK(!r.hw.liveCookies && !r.f.watching() && !r.f.quarantined());
+    CHECK(r.hw.said("recovery: gave up flips (1)") && r.hw.said("copies until a flip latches again"));
+    CHECK(!r.hw.said("B1b off for the boot") && !r.hw.said("revert:"));
+    r.hw.advance(9000);
+    CHECK(r.dpu.lastFetch[0] == kSplash && !r.f.fsr());
+    PianoDpuFlipRequest q = req(nullptr);
+    r.f.summary(true);
+    CHECK(r.hw.said("state gave up (copies until a flip latches again)") && r.hw.said("re-armed 0; suspended, re-arm tries spent 0"));
+    FakeSurface a(0x8d0000000ull, 2136ull * 12800);
+    q = req(&a);
+    CHECK(r.f.request(q) == kPianoDpuFlipOff && r.f.suspended());
+    q = req(nullptr);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown);
+    r.f.cfg.scaler = r.f.cfg.directScanout = true;
+    auto scale = req(nullptr);
+    scale.version = kPianoDpuScaleVersion;
+    CHECK(r.f.requestScale(scale, false) == kPianoDpuFlipOff);
+    auto direct = directRequest(r, &a);
+    CHECK(r.f.requestDirect(direct) == kPianoDpuFlipOff);
+    r.hw.advance(990000);   // 999 ms since the give-up
+    q = req(&a);
+    CHECK(r.f.request(q) == kPianoDpuFlipOff && r.f.suspended());
+    r.hw.advance(2000);
+    q = req(&a);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && !r.f.suspended() && r.f.state == State::ready);
+    CHECK(r.f.st.rearmed == 1 && r.f.rec.streak == 0 && r.f.slots.shown == 0 && r.f.rec.gaveUp == 1);
+    CHECK(r.hw.said("recovery: flips back") && !r.f.fsr());
+  }
+  {   // the engine stays dead after a give-up: each re-arm flip after its quiet time drops (1 s, then 2 s, then 4 s); the third
+      // ends flips for the boot
+    Rig r;
+    CHECK(r.ready());
+    storm(r, 8);
+    r.dpu.latchNever = true;
+    for (unsigned i = 0; i < 3; ++i) {
+      r.hw.advance(rearmWaitUs(1000, i) - 1);
+      FakeSurface a(0x8d0000000ull, 2136ull * 12800);
+      PianoDpuFlipRequest q = req(&a);
+      CHECK(r.f.request(q) == kPianoDpuFlipOff && r.f.rec.probes == i);
+      r.hw.advance(2);
+      q = req(&a);
+      CHECK(r.f.request(q) == (i < 2 ? kPianoDpuFlipLatch : kPianoDpuFlipOff) && r.f.rec.probes == i + 1);
+      CHECK(r.f.state == (i < 2 ? State::ready : State::failed));
+    }
+    CHECK(r.hw.said("re-arm flip did not latch either (3 tries)") && r.hw.said("B1b off for the boot") && r.f.smmuOn);
+    r.hw.beforeFrame = {};
+  }
+  {   // bounded: three give-ups of a boot are taken back, the fourth is the last (the revert: translation back as found)
+    Rig r;
+    CHECK(r.ready());
+    r.f.cfg.missStreak = 2;
+    r.f.cfg.rearmMs = 10;
+    FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800), c(0x8d4000000ull, 2136ull * 12800);
+    for (unsigned gaveUp = 0; gaveUp < 4; ++gaveUp) {
+      PianoDpuFlipRequest q = req(&a);
+      CHECK(r.f.request(q) == kPianoDpuFlipShown && !r.f.suspended() && r.f.rec.gaveUp == gaveUp);
+      stallUntil(r, r.dpu.flushWrites + 2);
+      q = req(&b);
+      CHECK(r.f.request(q) == kPianoDpuFlipLatch && r.f.rec.streak == 1);
+      stallUntil(r, r.dpu.flushWrites + 3);
+      q = req(&c);
+      if (gaveUp < 3) {
+        CHECK(r.f.request(q) == kPianoDpuFlipLatch && r.f.suspended() && r.f.state == State::ready && r.f.rec.gaveUp == gaveUp + 1);
+        CHECK(r.f.smmuOn && r.f.st.rearmed == gaveUp);
+      } else {
+        CHECK(r.f.request(q) == kPianoDpuFlipOff && r.f.state == State::failed && !r.f.suspended() && r.f.rec.gaveUp == 3);
+        CHECK(!r.f.smmuOn && r.hw.said("the boot's last give-up") && r.hw.said("revert: done"));
+      }
+      r.hw.beforeFrame = {};
+      r.dpu.latchNever = false;
+      r.hw.advance(20000);
+    }
+    CHECK(!a.refs && !b.refs && !c.refs && !r.hw.liveCookies && r.f.st.rearmed == 3);
+  }
+  {   // the flip back to the boot framebuffer: a first miss is tried once more at once (the caller holds the boot framebuffer as
+      // shown whatever the answer), so one is lateness and two are a drop; a storm of them gives flips up and the request stands
+    Rig r;
+    CHECK(r.ready());
+    FakeSurface a(0x8d0000000ull, 2136ull * 12800);
+    PianoDpuFlipRequest q = req(&a);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown);
+    r.dpu.latchNever = true;
+    q = req(nullptr);
+    CHECK(r.f.request(q) == kPianoDpuFlipLatch && r.f.state == State::ready && r.f.rec.streak == 1 && r.f.slots.shown == 0);
+    CHECK(r.hw.said("the flip back to the boot framebuffer did not latch") && r.f.current.surface);
+    r.dpu.latchNever = false;
+    q = req(nullptr);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.rec.streak == 0 && r.f.slots.shown == -1);
+    q = req(&a);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown);
+    stallUntil(r, r.dpu.flushWrites + 2);
+    q = req(nullptr);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.rec.streak == 1 && r.f.slots.shown == -1);
+    CHECK(r.hw.said("the flip back to the boot framebuffer was late"));
+    r.hw.beforeFrame = {};
+    r.f.cfg.missStreak = 3;
+    q = req(&a);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.rec.streak == 0);
+    r.dpu.latchNever = true;   // two flushes not taken: a drop
+    for (unsigned i = 0; i < 2; ++i) {
+      q = req(nullptr);
+      CHECK(r.f.request(q) == kPianoDpuFlipLatch && r.f.rec.streak == i + 1 && r.f.slots.shown == 0);
+    }
+    stallUntil(r, r.dpu.flushWrites + 3);   // two not taken, the give-up's taken
+    q = req(nullptr);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.suspended() && r.f.slots.shown == -1 && !a.refs);
+    r.hw.beforeFrame = {};
+  }
+  std::puts("PianoDpu recovery: policy, single miss, storm, give-up, re-arm, bounded re-arms, boot framebuffer");
+}
+
+static void testRecoveryOwnership()
+{
+  // What a flush that did not latch can still reach is never released early. The model's frame start between two words of the
+  // settle leaves one pipe on the dropped frame's window (a frame start never finds a whole program): that window is held, never a
+  // victim, never let go, and every fetch of it translates until a latch has taken the settle.
+  Rig r;
+  CHECK(r.ready());
+  FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800), c(0x8d4000000ull, 2136ull * 12800),
+             d(0x8e4000000ull, 2136ull * 12800), e(0x8d8000000ull, 2136ull * 12800);
+  PianoDpuFlipRequest q = req(&a);
+  CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.slots.shown == 0);
+  r.dpu.latchNever = true;
+  r.dpu.latchAtWrite = 9;   // the settle's fourth word: pipe 0 is back on the frame shown, pipe 1 still on the dropped one
+  q = req(&b);
+  CHECK(r.f.request(q) == kPianoDpuFlipLatch && r.f.state == State::ready && r.f.rec.held == 2 && r.f.st.unsettled == 1);
+  CHECK(r.dpu.latchAtWrite == -1 && r.f.slots.shown == 0 && r.f.slots.pending == 1);
+  CHECK(r.dpu.act(0, kSrc0Addr) == sm::slotIova(0) && r.dpu.act(1, kSrc0Addr) == sm::slotIova(1));
+  r.hw.advance(9000);
+  CHECK(r.dpu.lastFetch.size() == 4 && !r.f.fsr());
+  bool dropped = false;
+  for (uint32_t iova : r.dpu.fetchIova) dropped |= iova >= sm::slotIova(1) && iova < sm::slotIova(2);
+  CHECK(dropped);   // the panel fetches the dropped frame's window: it has to stay mapped
+  // More frames while the engine takes nothing: windows 2 and 3, then none (b's is held, not free).
+  q = req(&c);
+  CHECK(r.f.request(q) == kPianoDpuFlipLatch && r.f.rec.held == 0x6);
+  q = req(&d);
+  CHECK(r.f.request(q) == kPianoDpuFlipLatch && r.f.rec.held == 0xe);
+  q = req(&e);
+  CHECK(r.f.request(q) == kPianoDpuFlipSlots && r.f.slots.victim(r.f.rec.held) == -1 && !e.refs);
+  CHECK(a.refs == 1 && b.refs == 1 && c.refs == 1 && d.refs == 1 && r.hw.liveCookies == 4);
+  // The engine takes flushes again: the settle's program (the frame shown) latches by itself; software sees that at its next
+  // latch, and only then is a held window anybody's victim.
+  r.dpu.latchNever = false;
+  r.hw.advance(9000);
+  CHECK(r.dpu.act(0, kSrc0Addr) == sm::slotIova(0) && r.dpu.act(1, kSrc0Addr) == sm::slotIova(0) && !r.f.fsr());
+  CHECK(r.f.rec.held == 0xe && b.refs == 1);
+  q = req(nullptr);
+  CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.rec.held == 0 && b.refs == 1);
+  r.hw.advance(9000);
+  CHECK(r.dpu.lastFetch[0] == kSplash && !r.f.fsr());
+  // Least recently used first: a, then b (only now), while c and d are still cached.
+  FakeSurface f(0x8e8000000ull, 2136ull * 12800), g(0x8ec000000ull, 2136ull * 12800);
+  q = req(&f);
+  CHECK(r.f.request(q) == kPianoDpuFlipShown && a.refs == 0 && b.refs == 1);
+  q = req(&g);
+  CHECK(r.f.request(q) == kPianoDpuFlipShown && b.refs == 0 && c.refs == 1 && d.refs == 1);
+  CHECK(!(r.smmu.regs[r.smmu.cb() + sm::kFsr] & sm::kFsrFaults));   // no fetch ever reached an unmapped page
+  r.f.revert("model done");
+  CHECK(!c.refs && !d.refs && !e.refs && !f.refs && !g.refs && !r.hw.liveCookies);
+  std::puts("PianoDpu recovery: a window a pending flush can reach is held until a latch takes it");
+}
+
 static void testIrq()
 {
   DpuModel d;
@@ -2238,6 +2531,45 @@ static void testDirectScanout()
   CHECK(!a.refs && !b.refs && !r.hw.liveCookies && r.dpu.lastFetch.front() == kSplash);
 }
 
+// The direct lease's window choice avoids a held one too. Two settles latched by themselves (frames came back before software saw
+// a latch): to software those windows are still held, and a refused request for an older one made them the least recently used.
+static void testRecoveryDirectVictim()
+{
+  Rig r;
+  CHECK(r.ready());
+  directCrossbar(r);
+  r.f.cfg.directScanout = true;
+  const uint64_t bytes = kSplashStride * kPanelHeight;
+  FakeSurface a(0x8d0000000ull, bytes), d(0x8e0000000ull, bytes), b(0x8d4000000ull, bytes), c(0x8e4000000ull, bytes),
+             e(0x8d8000000ull, bytes);
+  for (FakeSurface *shown : {&a, &d}) {
+    PianoDpuFlipRequest q = req(shown);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown);
+  }
+  r.dpu.latchNever = true;
+  for (FakeSurface *frame : {&b, &c}) {
+    PianoDpuFlipRequest q = req(frame);
+    CHECK(r.f.request(q) == kPianoDpuFlipLatch);
+  }
+  CHECK(r.f.rec.held == 0xc && r.f.slots.shown == 1 && a.refs == 1 && b.refs == 1 && c.refs == 1 && d.refs == 1);
+  r.dpu.latchNever = false;
+  r.hw.advance(9000);   // frames came back: the last settle latched by itself; software has not seen a latch since
+  CHECK(r.dpu.pendingFlush == 0 && r.f.rec.held == 0xc);
+  r.f.cfg.clean = 2;
+  a.cleanable = false;
+  PianoDpuFlipRequest again = req(&a);
+  CHECK(r.f.request(again) == kPianoDpuFlipClean && r.f.rec.held == 0xc);   // used again, no latch: now the least recently used
+  CHECK(r.f.slots.victim(r.f.rec.held) == 0 && r.f.slots.victim() == 2);
+  auto direct = directRequest(r, &e);
+  CHECK(r.f.requestDirect(direct) == kPianoDpuFlipShown);
+  CHECK(a.refs == 0 && d.refs == 0 && b.refs == 1 && c.refs == 1);   // a made room, d (shown before) followed; the held windows stayed
+  CHECK(r.f.rec.held == 0 && r.f.slots.shown == 0 && e.lease.references == 1);
+  auto shadow = directRequest(r, nullptr);
+  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !e.lease.references);
+  r.f.revert("model done");
+  CHECK(!b.refs && !c.refs && !e.refs && !r.hw.liveCookies);
+}
+
 static void testDirectLeaseHandoff()
 {
   Rig r;
@@ -2721,6 +3053,92 @@ static void testCursorRefusals()
     r.f.revert("model done");
     CHECK(!glyph.refs && !alt.refs && !r.hw.liveCookies);
   }
+  std::puts("PianoDpu DMA4: an underrun at a swap keeps the cursor on the panel");
+}
+
+// The cursor's own requests through a latch that does not come: dropped and counted, the glyph a frame to come may still take
+// kept, the plane back on the cursor software shows, and the removal the slices need tried once more.
+static void testRecoveryCursor()
+{
+  using R = PianoDpuCursorResult;
+  const uint64_t glyphs = testram::kWindowStretch + 0x6000000;
+  {
+    Rig r;
+    CHECK(readyCursor(r));
+    FakeSurface glyph(glyphs, 65536), alt(glyphs + 0x1000000, 65536);
+    auto show = cursorReq(&glyph), next = cursorReq(&alt, 1701);
+    CHECK(r.f.requestCursor(show) == R::shown);
+    r.dpu.latchNever = true;
+    CHECK(r.f.requestCursor(next) == R::latch && r.f.state == State::ready && !r.f.suspended() && !r.f.quarantined());
+    // the update, then the removal the refusal falls back to: two drops
+    CHECK(r.f.rec.streak == 2 && r.f.st.dropped == 2 && r.f.st.cursorDrops == 2 && r.f.st.unsettled == 1);
+    // what a frame to come may still take stays mapped (the new glyph's window held, the shown one the shown cursor's), and the
+    // stage registers hold the cursor software shows
+    CHECK(glyph.refs == 1 && alt.refs == 1 && r.f.cursorVisible() && r.f.rec.cursorHeld == int(sm::kSlots) + 1);
+    CHECK(r.dpu.rd(cursorStagePa(0) + kLmFgSrcSel) == overlay::kCursorSource && !r.hw.said("revert:"));
+    CHECK(r.hw.said("a DMA4 cursor update did not latch") && r.hw.said("recovery: dropped: DMA4 cursor removal failed"));
+    // the engine latches again: the pending removal is finished first (the plane off), then the cursor is back
+    r.dpu.latchNever = false;
+    next = cursorReq(&alt, 1702);
+    CHECK(r.f.requestCursor(next) == R::readback);
+    checkCursorStage(r, false);
+    CHECK(!r.f.cursorVisible() && r.f.rec.cursorHeld == -1);   // a latch of the cursor's pipes took the pending words
+    next = cursorReq(&alt, 1702);
+    CHECK(r.f.requestCursor(next) == R::shown && r.f.rec.streak == 0);
+    checkCursorStage(r, true);
+    r.f.revert("model done");
+    CHECK(!glyph.refs && !alt.refs && !r.hw.liveCookies);
+  }
+  {   // a cursor window an unanswered flush can reach is never taken for another glyph
+    Rig r;
+    CHECK(readyCursor(r));
+    FakeSurface glyph(glyphs, 65536), alt(glyphs + 0x1000000, 65536);
+    auto show = cursorReq(&glyph);
+    CHECK(r.f.requestCursor(show) == R::shown && r.f.window(sm::kSlots).key == &glyph);
+    r.f.rec.cursorHeld = int(sm::kSlots) + 1;   // as a show that did not latch leaves it
+    auto next = cursorReq(&alt, 1701);
+    CHECK(r.f.requestCursor(next) == R::mapping && !alt.refs && glyph.refs == 1);
+    r.f.rec.cursorHeld = -1;
+    CHECK(r.f.requestCursor(next) == R::shown && alt.refs == 1 && r.f.window(sm::kSlots + 1).key == &alt);
+    r.f.revert("model done");
+    CHECK(!glyph.refs && !alt.refs && !r.hw.liveCookies);
+  }
+  {   // a removal whose flush is not taken at once: tried once more (a slice's transaction needs the plane really off); the
+      // lateness is counted, the plane is off and flips stay on
+    Rig r;
+    CHECK(readyCursor(r));
+    FakeSurface glyph(glyphs, 65536);
+    auto show = cursorReq(&glyph);
+    CHECK(r.f.requestCursor(show) == R::shown);
+    r.dpu.stallFrames = 8;
+    CHECK(r.f.clearCursor() && r.f.state == State::ready && !r.f.suspended() && !r.f.quarantined());
+    CHECK(!r.f.cursorVisible() && r.f.rec.streak == 1 && r.f.st.dropped == 0);
+    checkCursorStage(r, false);
+    CHECK(r.hw.said("DMA4 cursor removal was late"));
+    r.dpu.stallFrames = 0;
+    CHECK(r.f.clearCursor() && glyph.refs == 1);
+    r.f.revert("model done");
+    CHECK(!glyph.refs && !r.hw.liveCookies);
+  }
+  {   // suspended: no cursor before the quiet time; after it a cursor update is served over the boot framebuffer (a cursor alone
+      // does not take flips back), and a frame flip does
+    Rig r;
+    CHECK(readyCursor(r));
+    storm(r, 8);
+    CHECK(r.f.suspended() && r.f.rec.gaveUp == 1);
+    FakeSurface glyph(glyphs, 65536);
+    auto move = cursorReq(&glyph);
+    CHECK(r.f.requestCursor(move) == R::off && r.f.suspended() && !glyph.refs);
+    r.hw.advance(1000000);
+    CHECK(r.f.requestCursor(move) == R::shown && r.f.suspended() && r.f.rec.probes == 0);
+    checkCursorStage(r, true);
+    FakeSurface a(0x8d0000000ull, 2136ull * 12800);
+    PianoDpuFlipRequest q = req(&a);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && !r.f.suspended() && r.f.st.rearmed == 1 && r.f.rec.streak == 0);
+    r.f.revert("model done");
+    CHECK(!glyph.refs && !a.refs && !r.hw.liveCookies);
+  }
+  std::puts("PianoDpu DMA4 recovery: a cursor update or removal that does not latch drops, a held glyph window is never reused");
 }
 
 // The pads' bank 2 as r5u9n found it on pad1 (2026-12-08 09:17): TCR2 0x60 (TBI0/TBI1) read back 0x38061 after our write of 0x38001 (the
@@ -4008,6 +4426,8 @@ int main(int argc, char **argv)
   testBackingChangesDuringClean();
   testVariants();
   testSafety();
+  testRecovery();
+  testRecoveryOwnership();
   testIrq();
   testSharedPrepare();
   testCheckSurface();
@@ -4016,6 +4436,7 @@ int main(int argc, char **argv)
   testLatchTimer();
   testRgbScaler();
   testDirectScanout();
+  testRecoveryDirectVictim();
   testDirectLeaseHandoff();
   testDirectDpLease();
   testDirectTimeoutAndReset();
@@ -4025,6 +4446,7 @@ int main(int argc, char **argv)
   testCursorGeometry();
   testCursorFrameOrder();
   testCursorRefusals();
+  testRecoveryCursor();
   testTcr2Tbi();
   testCursorRouteReasons();
   testYuvCursorRoute();
