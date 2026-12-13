@@ -119,7 +119,9 @@ class UsbcDpPanGate {
         if (size < 13 || piano_contract_u32(data) != 0x800c || data[8] != 0x16 || data[12] != 0)
             return 0;
         uint32_t route = 0;
-        if (size == 32 && piano_contract_u32(data + 4) == 1 &&
+        // header type 1 or 2: the SM8750 firmware sends PMIC_GLINK_NOTIFY (2) for PANs (dock capture 2026-12-13)
+        const uint32_t type = size == 32 ? piano_contract_u32(data + 4) : 0;
+        if (size == 32 && (type == 1 || type == 2) &&
             piano_contract_u32(data + 8) == 0xff010016 && (data[20] & 0x40))
             route = uint32_t(data[13]) << 16 | uint32_t(data[14]) << 8 | (data[20] & 0x7f);
         if (route != route_) {

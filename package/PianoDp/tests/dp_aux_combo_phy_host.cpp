@@ -9,6 +9,7 @@
 #include "ControllerLoan.h"
 #include "PortRole.h"
 #include "QmpPhy.h"
+#include "../../include/tests/PianoUsbcDockCapture.h"
 
 #include <algorithm>
 #include <array>
@@ -1357,9 +1358,8 @@ void testLiveConnector()
   pan[14] = 2;
   pan[20] = 0x43;
   CHECK(activeDpRoute(decodeLivePortEvent(pan, sizeof pan)) == activeDpRoute(plug));
-  // The real pad1 dock frame (2026-12-13): pmic_glink type 2 (PMIC_GLINK_NOTIFY), pin D, HPD high.
-  const uint8_t wire[32]{0x0c, 0x80, 0, 0, 2, 0, 0, 0, 0x16, 0, 1, 0xff, 0, 0, 0x03, 0x94, 0x09, 0x21, 0x01, 0xff, 0x04};
-  CHECK(decodeLivePortEvent(wire, sizeof wire).valid);
+  // The real dock frames (2026-12-13) carry pmic_glink type 2 (PMIC_GLINK_NOTIFY): testDockCapture below.
+  CHECK(decodeLivePortEvent(pianodock20261213::kPanAttach, 32).valid);
   pan[4] = 3;
   CHECK(!decodeLivePortEvent(pan, sizeof pan).valid);
   pan[4] = 1;
@@ -1386,6 +1386,64 @@ void testLiveConnector()
   pan[4] = 1;
   pan[14] = 3;
   CHECK(!activeDpRoute(decodeLivePortEvent(pan, sizeof pan)));
+}
+
+// The real dock session of 2026-12-13 (include/tests/PianoUsbcDockCapture.h) through PianoPower's PAN gate and the DP connector:
+// pin D beside USB 3, plug normal (gpio61 low), partner "powered cable + UFP".
+void testDockCapture()
+{
+  using namespace pianodock20261213;
+  LiveConnector c;
+  witness = &c;
+  c.gpio = 0;
+  c.publish(true, true, 4);
+  UsbcDpPanGate gate;
+  bool changed = true;
+  PortEvent work;
+  DpTrainingTicket ticket;
+  const auto step = [&](const uint8_t *frame) {
+    const auto sequence = gate.receive(frame, 32, changed);
+    if (changed) c.owner.revoke();          // PianoPower::channelReceive
+    c.pan(decodeLivePortEvent(frame, 32));  // PianoDp::portEvent
+    gate.delivered(sequence);
+    c.publish(true, true, 4);               // the status read that follows every PAN
+    c.poll();
+  };
+  // PAN #1: alt mode entered, HPD low: decoded, no route yet.
+  const PortEvent attach = decodeLivePortEvent(kPanAttach, sizeof kPanAttach);
+  CHECK(attach.valid && attach.dp && attach.svid == 0xff01 && attach.vid == 0x2109 && attach.mux == kMuxUsb3Dp &&
+        attach.orientation == 0 && attach.pin == 4 && !attach.hpd && !attach.irq && !activeDpRoute(attach));
+  step(kPanAttach);
+  CHECK(!changed && !gate.pending() && !c.connector.take(work, ticket, currentWitness));
+  // The plan PianoDp logged for it: "DIO4485 enable 0xf8 select 0x18, QMP USB3 + DP (2 lanes), DP 2 lanes".
+  PortState port;
+  portStep(port, attach);
+  const PlugPlan plan = plugPlan(port);
+  CHECK(plan.drive && plan.dioEnable == 0xf8 && plan.dioSelect == 0x18 && plan.qmpMode == 3 && plan.lanes == 2 && plan.usb3);
+  // PAN #2: HPD high: a route edge at the gate (the witness is fenced until the next status), then one admitted training event
+  // whose ticket shares the USB 3 route.
+  const PortEvent high = decodeLivePortEvent(kPanHpdHigh, sizeof kPanHpdHigh);
+  CHECK(high.valid && high.hpd && high.pin == 4 && activeDpRoute(high) == ((4u << 1) | 0u) && pinInfo(high.pin).usb3 &&
+        pinInfo(high.pin).lanes == 2);
+  step(kPanHpdHigh);
+  CHECK(changed && !gate.pending());
+  CHECK(c.connector.take(work, ticket, currentWitness) && ticket.current() && activeDpRoute(work) == activeDpRoute(high));
+  // The wrong plug side would not pass: gpio61 must agree with the PAN's orientation.
+  CHECK(dpWitness(c.owner.get(), LiveConnector::now, 0, work.orientation) &&
+        !dpWitness(c.owner.get(), LiveConnector::now, 1, work.orientation));
+  // PAN #3: detach (mux 0): a route edge again; the admitted route is retired with a closing event.
+  const PortEvent gone = decodeLivePortEvent(kPanDetach, sizeof kPanDetach);
+  CHECK(gone.valid && gone.mux == kMuxNone && !gone.hpd && !activeDpRoute(gone));
+  step(kPanDetach);
+  CHECK(changed && !ticket.current());
+  CHECK(c.connector.take(work, ticket, currentWitness) && !activeDpRoute(work) && !c.connector.needsSample());
+  // A header type that is neither 1 nor 2 moves nothing.
+  uint8_t other[32];
+  std::copy(kPanHpdHigh, kPanHpdHigh + 32, other);
+  other[4] = 3;
+  UsbcDpPanGate fresh;
+  fresh.receive(other, 32, changed);
+  CHECK(!changed && !decodeLivePortEvent(other, 32).valid);
 }
 
 struct StreamFixture {
@@ -2303,6 +2361,7 @@ int main()
   testTrainingBranch();
   testTrainingGate();
   testLiveConnector();
+  testDockCapture();
   const unsigned before = checks;
   testStreamLifecycle();
   std::printf("Phase 2D end-to-end: %u checks, 64 generations, 192 desktop swaps, 0 failures\n", checks - before);

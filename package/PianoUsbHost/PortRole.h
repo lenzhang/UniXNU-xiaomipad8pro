@@ -134,7 +134,10 @@ struct PanWitness {
 inline PanWitness receivePan(const uint8_t *data, uint32_t length, uint32_t generation, uint64_t now)
 {
   using namespace pianoucsi;
-  if (!data || length != 32 || get32(data + 4) != kTypeRequest) return {};
+  // The pmic_glink header type is 1 or 2: the SM8750 firmware sends PMIC_GLINK_NOTIFY (2) for PANs (dock capture 2026-12-13);
+  // Linux dispatches by owner only (pmic_glink_altmode_callback). The arbiter and PianoDp take both as well.
+  const uint32_t type = data ? get32(data + 4) : 0;
+  if (!data || length != 32 || (type != kTypeRequest && type != kTypeNotify)) return {};
   const auto port = decodePort(data, length);
   if (!port.full || port.port != 0) return {};
   return {port, generation, now};
@@ -219,7 +222,11 @@ inline bool strictHostGate(bool fresh, PortWitnesses w, bool sinkHost, const Pan
     if (!generation || pan.generation != generation || pan.receivedMs < panAfter ||
         now < pan.receivedMs || (!loanActive && !epochCommitted && now - pan.receivedMs >= kPanFreshMs)) return false;
     if (!hostMuxAllowed(pan.port.mux)) return false;
-    if (!w.ucsiReady || !w.ucsi.valid || !(w.ucsi.partnerFlags & kPartnerFlagUsb)) return false;
+    // The USB data witness, as in the no-PAN branch below: the partner's USB flag, else the partner type itself (Linux
+    // ucsi_partner_change hosts a UFP / powered cable + UFP on the type alone; this firmware's flags byte is unreliable).
+    if (!w.ucsiReady || !w.ucsi.valid ||
+        (!(w.ucsi.partnerFlags & kPartnerFlagUsb) && w.ucsi.partnerType != kPartnerUfp && w.ucsi.partnerType != kPartnerCableUfp))
+      return false;
     w.pan = pan.port;
     w.panSeen = true;
     routeMux = pan.port.mux;

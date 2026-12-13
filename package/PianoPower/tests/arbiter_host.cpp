@@ -6,6 +6,7 @@
 // sleep. The invariant under test: a failure or end in one holder never revokes the other; only an epoch change ends both.
 #include "PianoUsbcArbiter.h"
 #include "PianoUsbComboLease.h"
+#include "../../include/tests/PianoUsbcDockCapture.h"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -404,6 +405,55 @@ static void dump(const Model &m)
   std::fprintf(stderr, "\n");
 }
 
+// The real dock session of 2026-12-13 (include/tests/PianoUsbcDockCapture.h): the firmware's own bytes, header type 2.
+static void testDockCapture()
+{
+  using namespace pianodock20261213;
+  Arbiter a;
+  PianoUsbcPolicy policy{};
+  policy.version = PIANO_USBC_POLICY_VERSION;
+  uint64_t now = 5000;
+  a.ucsi(sample(6, now, false), now);
+  now += 100; a.ucsi(sample(6, now, true, kCableUfp, true, false), now);   // powered cable + UFP, we source, no USB flag
+  const uint64_t epoch = a.epoch();
+  CHECK(a.plan().admitted == PIANO_USBC_FN_USB2HOST && !a.plan().pan);
+  // PAN #1: attach, pin D, HPD low.
+  CHECK(a.pan(kPanAttach, sizeof kPanAttach, now += 335));
+  CHECK(a.epoch() == epoch && a.plan().pan && a.plan().mux == 3 && a.plan().pin == 4 && a.plan().orientation == 0 &&
+        a.plan().dp_svid && !a.plan().hpd && a.plan().pans == 1);
+  CHECK(a.plan().admitted == PIANO_USBC_FN_USB2HOST);
+  // The host's SuperSpeed route (lease 0x11 while changing, 0x1 once published): USB2HOST is withheld beside it, DP waits for HPD.
+  a.refresh(0x11, policy);
+  CHECK(!a.plan().admitted);
+  a.refresh(0x1, policy);
+  // PAN #2: HPD high. Pin D beside the same-orientation USB3 route is admitted.
+  CHECK(a.pan(kPanHpdHigh, sizeof kPanHpdHigh, now += 1764));
+  CHECK(a.epoch() == epoch && a.plan().hpd && a.plan().pin == 4 && a.plan().mux == 3 && a.plan().admitted == PIANO_USBC_FN_DP);
+  a.refresh(0x5, policy);   // DP's claim beside the USB3 route
+  CHECK(a.plan().admitted == PIANO_USBC_FN_DP);
+  // PAN #3: detach (mux 0). The plan is back to "no PAN": nothing is admitted for DP.
+  CHECK(a.pan(kPanDetach, sizeof kPanDetach, now += 5345));
+  CHECK(!a.plan().pan && !a.plan().mux && !a.plan().pin && !a.plan().hpd && !a.plan().dp_svid && a.plan().orientation == 2 &&
+        !(a.plan().admitted & PIANO_USBC_FN_DP) && a.plan().pans == 3);
+  a.refresh(0, policy);
+  now += 1100; a.ucsi(sample(6, now, false), now);
+  CHECK(a.epoch() == epoch + 1 && !a.plan().admitted);
+
+  // The other order: the detach's UCSI status first, the mux-0 PAN after it, in the new epoch. A kept PAN there refused the next
+  // plain device (no alt mode, so no PAN ever) its USB2HOST admission: connecting does not open an epoch.
+  Arbiter b;
+  now = 5000;
+  b.ucsi(sample(6, now, true, kCableUfp, true, false), now);
+  CHECK(b.pan(kPanAttach, sizeof kPanAttach, now += 300) && b.pan(kPanHpdHigh, sizeof kPanHpdHigh, now += 1700));
+  now += 5000; b.ucsi(sample(6, now, false), now);
+  const uint64_t empty = b.epoch();
+  CHECK(!b.plan().pan);
+  CHECK(b.pan(kPanDetach, sizeof kPanDetach, now += 20));
+  CHECK(b.epoch() == empty && !b.plan().pan);
+  now += 3000; b.ucsi(sample(6, now, true, kUfp, true, false), now);       // a mouse on an OTG adapter
+  CHECK(b.epoch() == empty && !b.plan().pan && b.plan().admitted == PIANO_USBC_FN_USB2HOST);
+}
+
 static void testHolders()
 {
   // The plan's dock sequence (CONCURRENT.md section 4 A2): PD dock, mux 0 -> 1 -> 2, host and DP on, isolation both ways.
@@ -480,6 +530,7 @@ int main()
   testPolicy();
   testLease();
   testEpochsAndPan();
+  testDockCapture();
   testHolders();
   std::printf("arbiter_host: %u checks, %u failures\n", gChecks, gFailures);
   return gFailures ? 1 : 0;

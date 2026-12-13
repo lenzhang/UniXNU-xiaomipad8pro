@@ -46,7 +46,7 @@ inline Connector decodeConnector(const PianoUsbcObservation &status, const uint8
     default: return {};
   }
   const auto port = decodePort(pan, panBytes);
-  if (!port.full || port.port != 0 || get32(pan + 4) != kTypeRequest) return {};
+  if (!port.full || port.port != 0 || (get32(pan + 4) != kTypeRequest && get32(pan + 4) != kTypeNotify)) return {};
 
   const auto s = decodeStatus(status.status, status.status_bytes, version);
   if (!s.connected) {

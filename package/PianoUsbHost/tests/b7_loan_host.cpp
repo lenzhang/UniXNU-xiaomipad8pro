@@ -5,6 +5,7 @@
 #include "NubIrqGate.h"
 #include "PortRole.h"
 #include "UsbHandoff.h"
+#include "../../include/tests/PianoUsbcDockCapture.h"
 #include <array>
 #include <cassert>
 #include <cstdio>
@@ -159,8 +160,10 @@ static void testStrictGate()
     assert(!strictHostGate(true, w, false, receivePan(frame.data(), length, 5, 10), 5, 20, 0));
   }
   auto invalid = frame;
-  put32(invalid.data() + 4, 2);
+  put32(invalid.data() + 4, 3);
   assert(!receivePan(invalid.data(), 32, 5, 10).port.full);
+  put32(invalid.data() + 4, kTypeNotify);   // PMIC_GLINK_NOTIFY: what the SM8750 firmware really sends (testDockCapture)
+  assert(receivePan(invalid.data(), 32, 5, 10).port.full);
   invalid = frame;
   invalid[12] = 1;
   assert(!receivePan(invalid.data(), 32, 5, 10).port.full);
@@ -235,8 +238,12 @@ static void testStrictGate()
   assert(!strictHostGate(true, w, false, pan, 5, 20, 0));
   assert(strictHostGate(true, w, true, pan, 5, 20, 0, &later));
   assert(!original.matches(later));
+  // The USB data witness with a PAN is the no-PAN branch's: the USB flag, else the partner type (UFP, powered cable + UFP).
   w.ucsi.partnerFlags = kPartnerFlagAltMode;
-  assert(!strictHostGate(true, w, true, pan, 5, 20, 0));
+  assert(strictHostGate(true, w, true, pan, 5, 20, 0));
+  w.ucsi.partnerType = kPartnerCable;
+  assert(!strictHostGate(true, w, true, pan, 5, 20, 0));   // a powered cable alone: nothing to host
+  w.ucsi.partnerType = kPartnerCableUfp;
   assert(hostGate(true, portView(w), true)); // legacy admits this witness
 
   // The strict gate's no-PAN branch (USBHOST-GATE.md §5): this firmware sends PANs only on altmode events, so a plain non-PD OTG
@@ -323,6 +330,90 @@ static void testStrictGate()
     noPan = false;
     assert(strictHostGate(true, w, false, {}, 5, 20, 0, &again, false, false, 8, true, &plan, &noPan) && noPan);
   }
+}
+
+// The real dock session of 2026-12-13 (include/tests/PianoUsbcDockCapture.h): a VIA dock with a monitor and a mouse, DP alt mode pin
+// D. Its PANs carry pmic_glink type 2; the UCSI partner is "powered cable + UFP", we source VBUS, the plug is normal (gpio61 low).
+// Before the fix the host's own PAN witness refused every frame (type != 1): once the arbiter accepts the PAN (plan.pan) the no-PAN
+// branch closes, and with no PAN witness of its own the host was refused or its loan ended at the first PAN.
+static void testDockCapture()
+{
+  using namespace pianodock20261213;
+  PianoUsbcObservation status{};
+  status.version = PIANO_USBC_OBSERVATION_VERSION;
+  status.owned = status.ready = status.valid = 1;
+  status.connector = 1;
+  status.generation = 6;
+  status.updated_ms = 20;
+  status.expires_ms = 20000;
+  status.ucsi_version = kV1_2;
+  status.status_bytes = 9;
+  status.status[2] = kModeDefault | (1u << 3) | (1u << 4);   // connected, provider (we source), no partner flags at all
+  status.status[3] = kPartnerCableUfp << 5;
+  PortWitnesses w;
+  w.gpioRead = true;                                         // gpio61 low: normal
+  assert(observePort(w, status, 20));
+
+  PianoUsbcPlan plan{};
+  plan.version = PIANO_USBC_PLAN_VERSION;
+  plan.valid = plan.connected = 1;
+  plan.generation = 6;
+  plan.epoch = 5;
+  plan.partner = kPartnerCableUfp;
+  plan.power = 1;
+  plan.admitted = PIANO_USBC_FN_USB2HOST;
+
+  // 15:55:01.930: the no-PAN admit of the capture (plan epoch 5), before the first PAN.
+  HostRoute admitted, withPan, live;
+  bool noPan = false;
+  assert(strictHostGate(true, w, false, selectHostPan(plan, {}, 6, 0), 6, 30, 0, &admitted, false, false, 5, true, &plan, &noPan));
+  assert(noPan && admitted.orientation == 1 && admitted.epoch == 5);
+
+  // 15:55:02.265: PAN #1 (attach, pin D, HPD low). The arbiter takes it (plan.pan, mux 3), the host decodes the same frame.
+  const PanWitness attach = receivePan(kPanAttach, sizeof kPanAttach, 6, 400);
+  assert(attach.port.full && attach.port.mux == kMuxUsb3Dp && attach.port.orientation == 0 && attach.port.svid == 0xff01 &&
+         attach.port.vid == 0x2109 && attach.port.dp == 0x04);
+  plan.pan = 1;
+  plan.mux = kMuxUsb3Dp;
+  plan.orientation = 0;
+  plan.lease = 0x11;   // our own SuperSpeed claim (the capture's "lease 0x11"): the arbiter withholds USB2HOST beside it
+  plan.admitted = 0;
+  assert(planCommitsPan(plan, attach, 6));
+  // Without a PAN witness of its own (the old type-1 decode) the host is refused although nothing is wrong with the port ...
+  noPan = false;
+  assert(!strictHostGate(true, w, false, selectHostPan(plan, {}, 6, 0), 6, 500, 0, &withPan, false, true, 5, true, &plan, &noPan));
+  // ... with it, the PAN branch admits the same route (same epoch, orientation and power: the loan begun on it goes on).
+  assert(strictHostGate(true, w, false, selectHostPan(plan, attach, 6, 0), 6, 500, 0, &withPan, false, true, 5, true, &plan, &noPan));
+  assert(!noPan && withPan.mux == kMuxUsb3Dp && admitted.matches(withPan));
+
+  // 15:55:04.029: PAN #2 (HPD high) during the loan: a plan update, the live route still matches.
+  const PanWitness hpd = receivePan(kPanHpdHigh, sizeof kPanHpdHigh, 6, 2200);
+  assert(hpd.port.full && hpd.port.mux == kMuxUsb3Dp && hpd.port.dp == 0x44);
+  assert(planCommitsPan(plan, hpd, 6));
+  assert(strictHostGate(true, w, false, selectHostPan(plan, hpd, 6, 0), 6, 2300, 0, &live, true, true, 5, true, &plan));
+  assert(admitted.matches(live));
+
+  // 15:55:09.374: PAN #3 (detach: mux 0, orientation none): decoded, and it closes the gate.
+  const PanWitness detach = receivePan(kPanDetach, sizeof kPanDetach, 6, 7500);
+  assert(detach.port.full && detach.port.mux == kMuxNone && detach.port.orientation == 2);
+  assert(!strictHostGate(true, w, false, detach, 6, 7600, 0, &live, true, false, 5, true, &plan));
+  // The arbiter drops the PAN on mux 0 (arbiter_host testDockCapture): the next plain device of a later epoch has no stale PAN
+  // against it, the host's own old witness is not consulted (selectHostPan) and the no-PAN branch admits it.
+  plan.pan = plan.mux = 0;
+  plan.orientation = 2;
+  plan.lease = 0;
+  plan.epoch = 6;
+  plan.partner = kPartnerUfp;
+  plan.admitted = PIANO_USBC_FN_USB2HOST;
+  w.ucsi.partnerType = kPartnerUfp;
+  noPan = false;
+  assert(strictHostGate(true, w, false, selectHostPan(plan, detach, 6, 9000), 6, 9500, 9000, &live, false, false, 6, true, &plan,
+                        &noPan) && noPan && !admitted.matches(live));
+  // A header type that is neither request/response nor notify stays refused.
+  uint8_t other[32];
+  for (unsigned i = 0; i != 32; ++i) other[i] = kPanHpdHigh[i];
+  other[4] = 3;
+  assert(!receivePan(other, 32, 6, 2200).port.full);
 }
 
 static void testFaultReturn()
@@ -802,6 +893,7 @@ int main()
   testActiveEndpoints();
   testStorageAndSleep();
   testStrictGate();
+  testDockCapture();
   testFaultReturn();
   testRepeater();
   testSourceSettleAndDfp();

@@ -266,6 +266,17 @@ class Arbiter {
     {
         if (!d || length != 32 || le32(d) != 0x800cu || (le32(d + 4) != 1 && le32(d + 4) != 2) || (le32(d + 8) & 0xffu) != 0x16u || d[12] != 0) return false;
         PianoUsbcPlan n = plan_;
+        ++n.pans;
+        if (d[14] == 0) {
+            // Mux 0 (no connection) is the firmware's detach / safe-state notification (Linux pmic_glink_altmode: TYPEC_STATE_SAFE),
+            // not a route: the plan is back to "no PAN". It can arrive after the detach's UCSI status opened the next epoch, where
+            // a kept mux-0 PAN would refuse the next plain (no-PAN) device its host admission until yet another epoch.
+            n.pan = n.mux = n.pin = n.hpd = n.irq_hpd = n.dp_svid = 0;
+            n.orientation = 2;
+            n.pan_ms = now;
+            commit(n);
+            return true;
+        }
         n.pan = 1;
         n.pan_ms = now;
         n.orientation = d[13] <= 1 ? d[13] : 2;
@@ -275,7 +286,6 @@ class Arbiter {
         n.pin = n.dp_svid ? uint8_t(d[20] & 0x3f) : 0;
         n.hpd = n.dp_svid && (d[20] & 0x40);
         n.irq_hpd = n.dp_svid && (d[20] & 0x80);
-        ++n.pans;
         commit(n);
         return true;
     }

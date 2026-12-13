@@ -17,7 +17,7 @@ namespace pianoucsi {
 // mailbox (48 bytes for UCSI 1.x, 528 for 2.x) and a return code. A write request: the header, a whole mailbox image (the command in
 // CONTROL) and a reserved word; its answer the header and a return code. A notification (read the CCI now): the header and three
 // words (notification, receiver, reserved).
-constexpr uint32_t kOwner = 0x800b, kOwnerPort = 0x800c, kTypeRequest = 1;
+constexpr uint32_t kOwner = 0x800b, kOwnerPort = 0x800c, kTypeRequest = 1, kTypeNotify = 2;
 constexpr uint32_t kOpRead = 0x11, kOpWrite = 0x12, kOpNotify = 0x13, kOpPortNotify = 0x16;
 constexpr uint32_t kHeader = 12, kBufferV1 = 48, kBufferV2 = 528, kMaxRequest = kHeader + kBufferV2 + 4;
 
