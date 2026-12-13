@@ -344,8 +344,8 @@ class Options(unittest.TestCase):
             (('--step', '24'), refused),
             (('--step', '23', '--step22', 'x', '--step23', 'y'), refused),
             (('--step', '25', '--step24', 'x'), 'unrecognized arguments: --step24'),
-            (('--step', '30', '--step24', 'x'), "argument --step: invalid choice: '30' (choose from '16', '18', '19', "
-                                                  "'20', '21', '22', '23', '24', '25', '26', '27', '28', '29')"),
+            (('--step', '31', '--step24', 'x'), "argument --step: invalid choice: '31' (choose from '16', '18', '19', "
+                                                  "'20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '30')"),
             (('--step', '26', '--step25', 'x', '--fastrpc-stage', 'f', '--drop-unit', 'u'), '--drop-unit starts at Step 3.6.27'),
         ):
             with self.subTest(argv=argv):
@@ -386,7 +386,8 @@ class Options(unittest.TestCase):
         self.assertEqual(G['DIRECT_SOURCE_26'], '556ad9a3e91b1f0a95ee72b9e20c8af812057c03')
         merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_26'], 'HEAD'])
         self.assertEqual(merged.returncode, 0)
-        self.assertIn("26: DIRECT_SOURCE_26, 27: DIRECT_SOURCE_27,\n                            28: DIRECT_SOURCE_28, 29: DIRECT_SOURCE_29}[args.step]",
+        self.assertIn("26: DIRECT_SOURCE_26, 27: DIRECT_SOURCE_27,\n                            28: DIRECT_SOURCE_28, 29: DIRECT_SOURCE_29,\n"
+                      "                            30: DIRECT_SOURCE_30}[args.step]",
                       STAGER.read_text())
         # Step 3.6.27 (pad1) carries the Step 3.6.26 producer unchanged.
         self.assertEqual((G['UNIFIED_EXECUTABLES'][27], G['DIRECT_DYLIBS'][27], G['DIRECT_SOURCE_27']),
