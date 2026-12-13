@@ -423,10 +423,11 @@ image as current whatever the write answered (`IONVRAMCHRPHandler.cpp:733-744`),
 keep persisting as before. Making that answer `Success` would mean putting the two names on the reviewed set: a Path B policy decision,
 not taken here.
 
-**What it does not do.** `nvram -c` by root removes both until the next boot: XNU's reset flushes the common partition
-(`IONVRAM.cpp:1814-1826`) and the stand-in runs once. On a kernel without the options routing it sets nothing, because
-`IODeviceTree:/options` is not `IODTNVRAM` there (both words `no-nvram`). Never boot a unit with its identity with `nvram-log=4`: XNU
-then prints every data write (`IONVRAM.cpp:202`, `:816-839`, `:2070`).
+**What it does not do.** An NVRAM reset by root (`nvram -c`, which sets `ResetNVRam`) removes both until the next boot: XNU's reset
+flushes the common partition (`IONVRAM.cpp:1814-1826`) and the stand-in runs once. On a kernel without the options routing it sets
+nothing, because `IODeviceTree:/options` is not `IODTNVRAM` there (both words `no-nvram`); userland reaches NVRAM through that
+path. Never boot a unit with its identity with `nvram-log=4`: XNU then prints every data write (`IONVRAM.cpp:202`, `:816-839`,
+`:2070`).
 
 **Check on a unit built with the file** (the values stay unprinted):
 

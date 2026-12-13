@@ -2,15 +2,16 @@
 // PianoUnitIdentity.h: the unit's Mac identity in NVRAM — 4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:MLB (17 bytes) and :ROM (6 bytes)
 // — copied once per boot from the device tree the identity file filled (docs/identity.md sections 10 and 11).
 //
-// Why at boot, from the device tree. Apple's identity services read these two NVRAM variables besides the device tree's
-// serial-number and mlb-serial-number; a Mac gets them from its boot firmware. On this platform NVRAM is XNU's IODTNVRAM in the
-// CHRP format (xnu-12377, iokit/Kernel): one dictionary holds every variable of the boot. The boot's /chosen nvram-proxy-data is
-// imported into it once (IONVRAM.cpp IODTNVRAM::initImageFormat), and a CHRP record is a name and a value without a GUID:
-// IONVRAMCHRPHandler.cpp unserializeVariables keys every common record with Apple's own GUID and serializeVariables writes the bare
-// name back. So a variable under another GUID can only be set at run time (IODTNVRAM::setProperty, IONVRAM.cpp
-// setPropertyWithGUIDAndName), lives in that dictionary and is gone at the next boot: no proxy record can carry it in, and the
-// Path B controller's disk projection keeps reviewed names only (package/include/PianoNvram.h pn_keys). The device tree is the
-// authority and NVRAM follows it, every boot.
+// Why at boot, from the device tree. On a Mac the boot firmware fills these two variables and Apple's userland reads them beside the
+// device tree's serial-number and mlb-serial-number (the upstream review of 2026-12-13 ranks them first among the pieces of its
+// Apple ID fix; not yet seen on a boot here). On this platform NVRAM is XNU's IODTNVRAM in the CHRP format (xnu-12377,
+// iokit/Kernel): one dictionary holds every variable of the boot. The boot's /chosen nvram-proxy-data is imported into it once
+// (IONVRAM.cpp IODTNVRAM::initImageFormat), and a CHRP record is a name and a value without a GUID: IONVRAMCHRPHandler.cpp
+// unserializeVariables keys every common record with Apple's own GUID and serializeVariables writes the bare name back. So a
+// variable under another GUID can only be set at run time (IODTNVRAM::setProperty, IONVRAM.cpp setPropertyWithGUIDAndName), lives
+// in that dictionary and is gone at the next boot: no proxy record can carry it in, and the Path B controller's disk projection
+// keeps reviewed names only (package/include/PianoNvram.h pn_keys). The device tree is the authority and NVRAM follows it, every
+// boot.
 //
 // The rules (tooling/identity/unit_identity.py, repeated because the kernel cannot load it): MLB is 17 letters and digits; ROM is
 // 12 hex digits, unicast and not locally administered. The identity is the pair: when one of the two is missing or malformed,
@@ -28,7 +29,7 @@ namespace pianounitidentity {
 constexpr char kMlbKey[] = "4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:MLB";
 constexpr char kRomKey[] = "4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:ROM";
 constexpr unsigned kMlbBytes = 17, kRomBytes = 6, kMaxBytes = 17;
-constexpr size_t kTextBytes = 320;   // the console line and the property words fit
+constexpr size_t kTextBytes = 320;   // the longest verdict line fits
 
 // A device-tree property as the registry hands it out: its bytes and its length (a string may or may not carry its NUL).
 struct Property {
@@ -130,6 +131,7 @@ struct Report {
   unsigned writes;   // the values written this boot (0, 1 or 2)
 };
 
+// One variable: already there, or written and read back.
 inline Verdict follow(const char *key, const uint8_t *value, unsigned length, Store &store)
 {
   uint8_t current[kMaxBytes];
