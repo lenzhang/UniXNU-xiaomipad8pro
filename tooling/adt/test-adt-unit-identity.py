@@ -252,6 +252,10 @@ def plumbing():
         file = home / '.config/piano' / HW_SERIAL / 'mac-identity.toml'
         file.parent.mkdir(parents=True)
         file.touch()
+        # Canaries a lookup without the 8-hex gate would reach: one a "../" in the serial resolves to, one a 9-digit serial names.
+        for name in ('.config/a1b2c3d5', '.config/piano/a1b2c3d45'):
+            (home / name).mkdir(parents=True)
+            (home / name / 'mac-identity.toml').touch()
 
         def look(serial, with_home=True):
             env = {'PATH': os.environ['PATH']}
@@ -265,9 +269,9 @@ def plumbing():
         for serial in (HW_SERIAL, HW_SERIAL.upper(), f' {HW_SERIAL}\n'):
             r = look(serial)
             check(r.returncode == 0 and r.stdout == f'{file}\n', 'unit_identity_file: the unit\'s file is found (any case, whitespace trimmed)')
-        for what, serial, with_home in (('no PIANO_HW_SERIAL', None, True), ('a serial that is not 8 hex digits', 'a1b2c3d', True),
-                                        ('a serial with a path in it', f'../{HW_SERIAL}', True), ('a unit without a file', 'a1b2c3d5', True),
-                                        ('no HOME', HW_SERIAL, False)):
+        for what, serial, with_home in (('no PIANO_HW_SERIAL', None, True), ('a serial that is not hex', 'a1b2c3g', True),
+                                        ('a serial with a path in it', '../a1b2c3d5', True), ('a 9-digit serial', 'a1b2c3d45', True),
+                                        ('a unit without a file', 'a1b2c3d6', True), ('no HOME', HW_SERIAL, False)):
             r = look(serial, with_home)
             check(r.returncode == 0 and r.stdout == '', f'unit_identity_file: nothing for {what}')
         # The call itself, python3 and date stubbed: today's arguments, plus --unit-identity FILE only with a file.
