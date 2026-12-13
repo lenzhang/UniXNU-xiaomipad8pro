@@ -235,6 +235,7 @@ class Step26Options(unittest.TestCase):
             (['--step', '27', '--audited-kc-dir', 'k', '--step26', 'x', '--pads', 'pad3'], '--pads: a comma-separated subset'),
             (['--step', '28', '--audited-kc-dir', 'k', '--step27', 'x', '--pads', 'pad1'],
              '--selector-v2 names the signed boot_a of every unit of --pads'),
+            (['--step', '27', '--audited-kc-dir', 'k', '--step26', 'x', '--cpuidle', '0'], '--cpuidle is for Step 3.6.28 on'),
             (['--step', '29'], "argument --step: invalid choice: '29'"),
         ):
             with self.subTest(argv=argv):
@@ -402,6 +403,14 @@ class ForwardAdt(unittest.TestCase):
         new = COMPOSE['forward_adt'](adt(b'piano-cpufreq-schedutil=0 a830-x=1 piano-cpufreq-schedutil\0'), LINE, 1)
         self.assertEqual(self.tail(new), ['piano-cpufreq-schedutil=1', 'a830-x=1', 'piano-oryon-prime-pull=1',
                                           'piano-vm-mthp64k=1'])
+
+    def test_cpuidle(self):
+        # Step 3.6.28 --cpuidle 0: piano-cpuidle=1 becomes 0 where it stands, once; no level leaves the set as carried.
+        tail = b'piano-cpuidle=1 piano-cpuidle-pd=0 a830-x=1 piano-cpuidle=1\0'
+        new = COMPOSE['forward_adt'](adt(tail), LINE, 1, 0)
+        self.assertEqual(self.tail(new), ['piano-cpuidle=0', 'piano-cpuidle-pd=0', 'a830-x=1', 'piano-oryon-prime-pull=1',
+                                          'piano-cpufreq-schedutil=1', 'piano-vm-mthp64k=1'])
+        self.assertIn('piano-cpuidle=1', self.tail(COMPOSE['forward_adt'](adt(tail), LINE, 1)))
 
     def test_refusals(self):
         with self.assertRaisesRegex(SystemExit, 'selects no piano-boot-args set'):

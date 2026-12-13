@@ -75,6 +75,10 @@ IDENTITY_STEP = 27
 # From Step 3.6.28 on a unit's --selector-v2 image is the signed boot_a it runs (pad1 took it with Step 3.6.27's
 # --with-selector): the forward boot_a and the rollback boot_a are that image, so the install leaves boot_a's bytes as they are.
 SELECTOR_INSTALLED_STEP = 28
+# From Step 3.6.28 on --cpuidle LEVEL sets the forward ADT's piano-cpuidle (ANALYSIS-cpu3-idle-hang-s36p28-1213.md: level 1's PSCI
+# CPU_SUSPEND lost CPU 3 under Gunyah; 0 is WFI-only idle). The kit's tag then carries -ci<LEVEL>, so its ESP image never shares
+# a name with an earlier ESP of the same KC.
+CPUIDLE_STEP = 28
 IDENTITY_KEYS = (('', 'serial-number'), ('', 'mlb-serial-number'), ('chosen', 'piano-unit-rom'))
 
 
@@ -346,10 +350,11 @@ def identity_record(adt, values, plain):
     return record
 
 
-def forward_adt(adt, line, mthp_mode):
+def forward_adt(adt, line, mthp_mode, cpuidle=None):
     """ADT bytes whose /chosen/piano-boot-args-<set of LINE> sets piano-oryon-prime-pull=1,
     piano-cpufreq-schedutil=1 and, for a non-zero MTHP_MODE, piano-vm-mthp64k=MTHP_MODE (mode 0 drops the key: the
-    kernel's default is off). A key already in the set is replaced where it stands, never repeated."""
+    kernel's default is off), and with CPUIDLE (Step 3.6.28 on, --cpuidle) piano-cpuidle=CPUIDLE. A key already in the set is
+    replaced where it stands, never repeated."""
     set_name = boot_args.selector(line.split())
     if set_name in (None, '0'):
         raise SystemExit('the macOS line selects no piano-boot-args set')
@@ -358,6 +363,8 @@ def forward_adt(adt, line, mthp_mode):
         raise SystemExit(f'the ADT has no /chosen/{boot_args.prop_name(set_name)}')
     wanted = {'piano-oryon-prime-pull': '1', 'piano-cpufreq-schedutil': '1',
               'piano-vm-mthp64k': str(mthp_mode) if mthp_mode else None}
+    if cpuidle is not None:
+        wanted['piano-cpuidle'] = str(cpuidle)
     words, placed = [], set()
     for word in current.split():
         name = boot_args.name_of(word)
@@ -415,6 +422,8 @@ def main():
     parser.add_argument('--selector-v2', action='append', default=[], metavar='PAD=SIGNED_IMAGE',
                         help=f'Step 3.6.{INSTALLED_ROLLBACK_STEP} on: a candidate signed selector boot_a image registered for '
                         'the unit (its unsigned pack beside it, NAME.img for NAME-signed.img); written only by --with-selector')
+    parser.add_argument('--cpuidle', type=int, choices=(0, 1),
+                        help=f'Step 3.6.{CPUIDLE_STEP} on: the piano-cpuidle the forward ADT sets (default: as carried)')
     parser.add_argument('--mthp-mode', type=int, choices=MTHP_MODES,
                         help=f'Step 3.6.{FORWARD_BOOT_STEP} on: the vm.piano_mthp64k boot default the forward ADT sets '
                         f'(piano-vm-mthp64k; 0 leaves it off; default {MTHP_DEFAULT})')
@@ -432,6 +441,8 @@ def main():
         parser.error(f'--firmware-dir is a directory, from Step 3.6.{ESP_FIRMWARE_STEP} on')
     if args.mthp_mode is not None and args.step < FORWARD_BOOT_STEP:
         parser.error(f'--mthp-mode is for Step 3.6.{FORWARD_BOOT_STEP} on')
+    if args.cpuidle is not None and args.step < CPUIDLE_STEP:
+        parser.error(f'--cpuidle is for Step 3.6.{CPUIDLE_STEP} on')
     if args.step >= FORWARD_BOOT_STEP and args.mthp_mode is None:
         args.mthp_mode = MTHP_DEFAULT
     pads = args.pads.split(',')
@@ -503,6 +514,8 @@ def main():
     new_kernels = rebuilt_kernel_pins(out, release) if args.step >= 17 else {}
     old_tag = pins['tag']
     tag = f"k{new_kernels['kc_sha256'][:8]}" if new_kernels else old_tag
+    if args.cpuidle is not None:
+        tag += f'-ci{args.cpuidle}'
     replacements = {ROOT + '.trustcache': trust}
     if new_kernels:
         replacements[ROOT] = (out / f'KC-{release}-beta1.bin').read_bytes()
@@ -572,7 +585,7 @@ def main():
             binding = args.ledger_root / serial / 'nvram-binding.bin'
             if 'nvram_path_b_binding_sha256' in ledger:
                 assert digest(binding) == ledger['nvram_path_b_binding_sha256'], binding
-            plain_adt = forward_adt(old_files[ROOT + '.adt'], line, args.mthp_mode)
+            plain_adt = forward_adt(old_files[ROOT + '.adt'], line, args.mthp_mode, args.cpuidle)
             identity_meta = None
             if pad in identities:
                 identity_adt = with_unit_identity(plain_adt, identities[pad])
@@ -594,7 +607,8 @@ def main():
                 assert carried in (None, handoff), f'{pad}: the staged Path B handoff is not the installed one'
             pad_replacements.update({ROOT + '.adt': new_adt, MENU: new_menu})
             print(f'PASS {pad}: forward menu ({VALIDATION_DISABLES}), ADT piano-oryon-prime-pull=1 '
-                  f'piano-cpufreq-schedutil=1 piano-vm-mthp64k={args.mthp_mode}, Path B handoff {len(handoff)} bytes '
+                  f'piano-cpufreq-schedutil=1 piano-vm-mthp64k={args.mthp_mode}'
+                  + (f' piano-cpuidle={args.cpuidle}' if args.cpuidle is not None else '') + f', Path B handoff {len(handoff)} bytes '
                   f'(binding {nvram_meta["binding_sha256"][:16]})', flush=True)
         layout, extents, unchanged = replace(Fat32Image, old_esp, image, old_meta['files'], pad_replacements)
         added = {}
@@ -653,6 +667,8 @@ def main():
             metadata.update(cmdlines=new_cmdlines, nvram_path_b=nvram_meta)
             if identity_meta:
                 metadata['unit_identity'] = identity_meta
+            if args.cpuidle is not None:
+                metadata['piano_cpuidle'] = args.cpuidle
             metadata['adt'].update(bytes=len(files[ROOT + '.adt']), sha256=sha(files[ROOT + '.adt']))
             old_pins['menu_sha256'] = sha(files[MENU])
         metadata['step36'] = dict(old_meta['step36'], base_sha256=old_meta['sha256'],
