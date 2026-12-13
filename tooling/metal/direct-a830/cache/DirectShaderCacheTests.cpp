@@ -426,6 +426,9 @@ void test_key_sensitivity(const std::filesystem::path&)
     changed.max_threads = 256;
     distinct(changed);
     changed = base;
+    changed.fold_tile_exports = true;
+    distinct(changed);
+    changed = base;
     changed.pack_tile_payload = true;
     distinct(changed);
     changed = base;
@@ -795,6 +798,7 @@ void test_forged_entries(const std::filesystem::path& root)
         {"old interval layout", [](FileHeader& h) { h.format_version = 3; }},
         {"pre-guard interval semantics", [](FileHeader& h) { h.format_version = 4; }},
         {"pre-vector prefix", [](FileHeader& h) { h.format_version = 6; }},
+        {"unconditional single-group folding", [](FileHeader& h) { h.format_version = 8; }},
         {"pre-native half", [](FileHeader& h) { h.format_version = 7; }},
         {"vector prefix on streaming binding", [](FileHeader& h) { h.isam_prefix_words[0] = 2; }},
         {"previous native lowering", [](FileHeader& h) { h.format_version = 5; }},

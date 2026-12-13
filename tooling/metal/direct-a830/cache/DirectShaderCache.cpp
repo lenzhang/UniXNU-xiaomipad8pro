@@ -563,6 +563,7 @@ std::optional<DirectShaderKey> make_direct_shader_key(const DirectShaderKeyInput
     }
     put_u32(material, input.allowed_isam);
     put_u32(material, input.pack_tile_payload ? 1 : 0);
+    put_u32(material, input.fold_tile_exports ? 1 : 0);
     put_u32(material, input.bindings);
     put_u32(material, input.writes);
     put_u32(material, input.root_offset);

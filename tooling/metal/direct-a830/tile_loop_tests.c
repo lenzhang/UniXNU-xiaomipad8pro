@@ -666,7 +666,7 @@ enum export_case { MATCH_EXPORTS, WRONG_EXPORT_VALUE, WRONG_EXPORT_ADDRESS,
                    WRONG_EXPORT_ACCESS, MISSING_EXPORT, EXPORT_FENCE, LARGE_EXPORT, EXPORT_CARRY };
 
 static void
-check_exports(enum export_case kind, bool single_group)
+check_exports(enum export_case kind, bool single_group, bool fold)
 {
    nir_builder b = fixture();
    b.shader->info.shared_size = 16384 + (single_group ? 4 : 0);
@@ -711,9 +711,9 @@ check_exports(enum export_case kind, bool single_group)
    nir_validate_shader(b.shader, "before export folding");
    /* A carry between components prevents rolling, but is preserved by
     * sharing the entire edge body in its original order. */
-   bool rolled = kind == LARGE_EXPORT && single_group;
+   bool rolled = kind == LARGE_EXPORT && single_group && fold;
    bool match = kind == MATCH_EXPORTS || kind == LARGE_EXPORT || (single_group && kind == EXPORT_CARRY);
-   CHECK(compact_exports(b.shader, 32768) == match);
+   CHECK(compact_exports(b.shader, 32768, fold) == match);
    nir_validate_shader(b.shader, "after export folding");
    b.impl = nir_shader_get_entrypoint(b.shader);
    CHECK(count_ops(&b, nir_intrinsic_store_global_offset) ==
@@ -2288,8 +2288,10 @@ int main(void)
    check_coordinates();
    check_offset_select();
    for (enum export_case kind = MATCH_EXPORTS; kind <= EXPORT_CARRY; ++kind) {
-      check_exports(kind, false);
-      check_exports(kind, true);
+      check_exports(kind, false, false);
+      check_exports(kind, false, true);
+      check_exports(kind, true, false);
+      check_exports(kind, true, true);
    }
    for (enum remainder_case kind = SAME_NEST; kind <= OTHER_BACKEDGE; ++kind)
       check_remainder(kind);

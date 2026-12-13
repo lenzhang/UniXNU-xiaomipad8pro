@@ -224,7 +224,7 @@ roll_components(nir_shader *nir, nir_if *active)
 
 static bool
 merge_exports(nir_shader *nir, nir_block *pre, nir_if *branch, nir_if **edges, unsigned n,
-              bool single_group)
+              bool single_group, bool fold_single_group)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_builder b = nir_builder_create(impl);
@@ -267,7 +267,7 @@ merge_exports(nir_shader *nir, nir_block *pre, nir_if *branch, nir_if **edges, u
    /* Only roll large repeated guarded bodies for a single resident
     * group. Keep their components straight-line to avoid a second
     * loop and preserve dependencies between adjacent components. */
-   if (single_group && (!nested || cost < 64)) {
+   if (single_group && (!fold_single_group || !nested || cost < 64)) {
       /* No second resident workgroup can hide the index selects and
        * backedges. Share the same proven sequence without rolling it.
        * The empty blocks between edges guarantee that every predicate
@@ -293,7 +293,7 @@ merge_exports(nir_shader *nir, nir_block *pre, nir_if *branch, nir_if **edges, u
 }
 
 static bool
-compact_exports(nir_shader *nir, unsigned shared_limit)
+compact_exports(nir_shader *nir, unsigned shared_limit, bool fold_single_group)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_if *edges[8];
@@ -318,7 +318,7 @@ compact_exports(nir_shader *nir, unsigned shared_limit)
          continue;
       /* Match ir3's 1 KiB shared allocation granularity. */
       bool single_group = ALIGN_POT(nir->info.shared_size, 1024) > shared_limit / 2;
-      if (merge_exports(copy, p, branch, edges, n, single_group)) {
+      if (merge_exports(copy, p, branch, edges, n, single_group, fold_single_group)) {
          nir_validate_shader(copy, "merged exports");
          nir_shader_replace(nir, copy);
          return true;

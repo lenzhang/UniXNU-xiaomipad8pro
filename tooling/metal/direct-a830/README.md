@@ -528,7 +528,11 @@ It checks the complete control flow, operands, phi predecessors and
 memory effects on a clone. If the shared allocation leaves room for only
 one resident workgroup, the compiler keeps the edges in order and ORs
 the interior predicate into each edge guard. This shares the bodies
-without introducing an index, input selects or backedges. Otherwise,
+without introducing an index, input selects or backedges. Setting
+`PIANO_DIRECT_FOLD_TILE_EXPORTS=1` before startup opts large nested
+single-group bodies into one counted loop with straight-line components.
+Only the exact value `1` enables this. The native cache (v9) keys this
+option independently of payload packing. For multiple resident groups,
 when each edge differs only in available inputs, a counted loop selects
 those inputs and runs the original body
 for the interior or the corresponding active edge. A second closed
