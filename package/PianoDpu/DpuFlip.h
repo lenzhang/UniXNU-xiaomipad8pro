@@ -507,11 +507,12 @@ class Flipper {
   smmu::Tables tables;
   smmu::Slots slots;
   uint64_t guardPa = 0;
-  Target current;             // what the pipes fetch (latched)
+  Target current;             // what the pipes fetch (latched); the boot framebuffer's from a toBootDropped on (bootPending)
   // toBoot's flush did not latch (toBootDropped): the registers hold the boot framebuffer's program, waiting for a frame start,
-  // and the pipes until then the frame shown (slots.shown and current stay as true as they are). The caller holds the boot
-  // framebuffer as shown from here: so a flip of that surface is a flush, never a reshow of a frame that is not on the panel, and
-  // a settle writes the boot framebuffer's program. Ends at the next latch through flushTo.
+  // and the pipes until then the frame shown (slots.shown stays: that window is never a victim and stays watched). current is
+  // the boot framebuffer's from here, as the caller holds it as shown and as the route checks read the registers: so a flip of
+  // that surface is a flush, never a reshow of a frame that is not on the panel, and a settle writes the boot framebuffer's
+  // program. Ends at the next latch through flushTo.
   bool bootPending = false;
   uint32_t intrEn = 0;        // TOP INTR_EN as this driver keeps it
   uint32_t baseEn = 0;        // bits enabled whenever we run (the underruns, when their status does not latch by itself)
@@ -2541,10 +2542,7 @@ class Flipper {
     }
     const overlay::CursorTarget *cursor = cursorStaged ? &cursorShown : nullptr;
     if (!frame) return present(nullptr, 0, false, cursor, nullptr);
-    // The boot framebuffer's program is what the registers hold and the caller holds as shown after a toBoot that did not latch:
-    // it is written again, never the frame that was on the panel before.
-    return flushTo(bootPending ? Target{} : current, scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0, cursor,
-                   nullptr);
+    return flushTo(current, scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0, cursor, nullptr);
   }
 
   // The streak takes one more drop (a suspended engine has none: its re-arm flips are counted apart).
@@ -2648,6 +2646,7 @@ class Flipper {
     const bool stands = rec.suspended() ? judged(what) : rec.streak < missLimit() || !giveUp(what);
     // The registers hold the boot framebuffer's program, not latched, and the pipes the frame shown until a frame start takes it.
     bootPending = stands && state == State::ready;
+    if (bootPending) current = Target{};
     return stands;
   }
 

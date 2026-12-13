@@ -1861,7 +1861,8 @@ static void testRecovery()
     r.dpu.latchNever = true;
     q = req(nullptr);
     CHECK(r.f.request(q) == kPianoDpuFlipLatch && r.f.state == State::ready && r.f.rec.streak == 1 && r.f.slots.shown == 0);
-    CHECK(r.hw.said("the flip back to the boot framebuffer did not latch") && r.f.current.surface);
+    // the caller holds the boot framebuffer as shown (current), the pipes until a frame start the window shown
+    CHECK(r.hw.said("the flip back to the boot framebuffer did not latch") && !r.f.current.surface && r.f.slots.shown == 0);
     r.dpu.latchNever = false;
     q = req(nullptr);
     CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.rec.streak == 0 && r.f.slots.shown == -1);
@@ -1886,9 +1887,9 @@ static void testRecovery()
     r.hw.beforeFrame = {};
   }
   {   // that flip did not latch twice: the registers hold the boot framebuffer's program and the pipes, until a frame start takes
-      // it, the frame shown. The caller holds the boot framebuffer as shown, so the next flip of that same surface is a flush
-      // (it was a reshow: Shown with nothing written, the panel a frame behind), and the settle of a later drop writes the boot
-      // framebuffer's program, never the frame that was on the panel before
+      // it, the frame shown. The caller holds the boot framebuffer as shown (current), so the next flip of that same surface is
+      // a flush (it was a reshow: Shown with nothing written, the panel a frame behind), and the settle of a later drop writes the
+      // boot framebuffer's program, never the frame that was on the panel before
     Rig r;
     CHECK(r.ready());
     FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800), c(0x8d4000000ull, 2136ull * 12800);
@@ -1896,7 +1897,7 @@ static void testRecovery()
     CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.slots.shown == 0);
     r.dpu.latchNever = true;
     q = req(nullptr);
-    CHECK(r.f.request(q) == kPianoDpuFlipLatch && r.f.rec.streak == 1 && r.f.slots.shown == 0 && r.f.current.surface);
+    CHECK(r.f.request(q) == kPianoDpuFlipLatch && r.f.rec.streak == 1 && r.f.slots.shown == 0 && !r.f.current.surface);
     // a frame start takes the pending program: the boot framebuffer is on the panel. Software has not seen that latch: the
     // window stays the one shown to it (never a victim), and the surface's next flip is a flush
     r.dpu.latchNever = false;
@@ -2486,6 +2487,31 @@ static void testRgbScaler()
   stuck.dpu.latchNever = true;
   CHECK(stuck.f.requestScale(up, false) == kPianoDpuFlipIndeterminate && stuck.f.quarantined());
   CHECK(!stuck.f.current.scale.scaled() && stuck.dpu.act(0, scaler::kMode) == 0);
+
+  // The flip back from the scaled splash does not latch: the registers hold the boot framebuffer's program and software holds the
+  // boot framebuffer as shown (current). The shortcut of a repeated geometry no longer reads the scaler words over that program
+  // and finds them lost (that was a revert): the scaler's route check refuses while the flush is pending, and the next present
+  // after a frame start took it is a flush again.
+  Rig pending;
+  directCrossbar(pending);
+  CHECK(pending.ready());
+  pending.f.cfg.scaler = true;
+  auto again = request({3600, 2400});
+  CHECK(pending.f.requestScale(again, false) == kPianoDpuFlipShown && pending.f.current.scale.scaled());
+  pending.dpu.latchNever = true;
+  auto back = req(nullptr);
+  CHECK(pending.f.request(back) == kPianoDpuFlipIndeterminate && pending.f.rec.streak == 1 && pending.f.scalerStaged);
+  CHECK(!pending.f.current.scale.scaled() && pending.f.state == State::ready && !pending.f.quarantined());
+  pending.dpu.latchNever = false;
+  CHECK(pending.f.requestScale(again, false) == kPianoDpuFlipPlan && pending.f.state == State::ready && !pending.f.quarantined());
+  CHECK(pending.f.rec.streak == 1 && pending.f.bootPending && !pending.hw.said("the active RGB scaler state was lost"));
+  pending.hw.advance(9000);   // a frame start takes the pending program
+  CHECK(pending.dpu.lastFetch[0] == kSplash && pending.f.current.scale == overlay::BaseSize{});
+  const auto flushes = pending.dpu.flushWrites;
+  CHECK(pending.f.requestScale(again, false) == kPianoDpuFlipShown && pending.dpu.flushWrites == flushes + 1);
+  CHECK(pending.f.state == State::ready && !pending.f.quarantined() && !pending.f.bootPending && pending.f.current.scale.scaled());
+  CHECK(pending.dpu.act(0, kYStride0) == again.rowBytes && !pending.hw.said("the active RGB scaler state was lost"));
+  pending.f.revert("model done");
 
   // CTL accepts at the next edge. Bonded scanout needs the edge after that.
   for (bool underrun : {false, true}) {
