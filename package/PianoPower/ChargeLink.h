@@ -584,10 +584,11 @@ class ChargeLink {
     // valid snapshot at 5 V: the decision that follows holds the session (ChargePolicy notify_hold) and step() drops any
     // queued limit above its plan (unsafeBuckWrites). Cancelling here as well threw away every limit the last decision had
     // queued whenever the firmware was slow to take it (captured 2026-12-13: 30 s at 100 mA beside a 3 A contract).
-    // A queued voltage request, a changed or lost snapshot and a session above 5 V are cancelled as before.
+    // A queued voltage request, a changed or lost snapshot and a session above 5 V are cancelled as before. A session blocked
+    // at 5 V is a 5 V session like any other.
     const bool notifyOnly = lost && !changed && !newlyRevoked && c.valid && c.notify_pending && !c.quarantined &&
-                            !c.connector_event && (m.source_aicl || cfg.hv_caps) && st.hv == PIANO_CHG_HV_OFF &&
-                            !queuedVoltage(m);
+                            !c.connector_event && (m.source_aicl || cfg.hv_caps) &&
+                            (st.hv == PIANO_CHG_HV_OFF || st.hv == PIANO_CHG_HV_BLOCKED) && !queuedVoltage(m);
     if (!notifyOnly) cancelQueued(m);
     requestDecision();
     return true;

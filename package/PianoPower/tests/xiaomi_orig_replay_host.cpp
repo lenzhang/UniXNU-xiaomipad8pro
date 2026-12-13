@@ -32,9 +32,11 @@ static uint32_t le32(const uint8_t *p) {return uint32_t(p[0]) | uint32_t(p[1]) <
 static void put32(uint8_t *p, uint32_t v) {p[0] = uint8_t(v); p[1] = uint8_t(v >> 8); p[2] = uint8_t(v >> 16); p[3] = uint8_t(v >> 24);}
 
 // The firmware's answer to 0x21018 = 9000 from the object-7 state (a model: see the header).
-enum Nine {NineObject2, NineUnmapped, NineIgnored, NineRefused};
+// NineCaptured is no model: the answer as the second capture of 2026-12-13 holds it (the bus at 9 V with the request the
+// observer reads unchanged, a connector change 4 s later, then the fixed 9 V request 0x230280a0).
+enum Nine {NineObject2, NineUnmapped, NineIgnored, NineRefused, NineCaptured};
 
-struct Decision {uint64_t ms; uint32_t icl, fcc; uint8_t hv, ladder, fallback, contract, unmapped, notify;};
+struct Decision {uint64_t ms; uint32_t icl, fcc; uint8_t hv, ladder, fallback, contract, unmapped, notify, cls;};
 struct Write {uint64_t ms; uint32_t property, value, busMv;};
 
 struct Rig {
@@ -62,6 +64,8 @@ struct Rig {
   uint16_t statusChange = 0;
   uint32_t busMv = 0, sourceMv = 0;   // sourceMv: the contract voltage in force (0 none, 5000, 9000)
   Nine nine = NineObject2;
+  uint64_t renegAt = 0;   // NineCaptured: the firmware's own later renegotiation
+  uint32_t renegRdo = 0;
   bool proven = true;
   // While the exchange ran the tablet completed no read cycle and sent no write (captured: 6533 -> 6536 cycles and 55 -> 56
   // writes between 16:49:18 and 16:49:48, all three cycles and the write after the verification). Why is not in the capture;
@@ -158,6 +162,14 @@ struct Rig {
     ucsiNotify(now + 2);
   }
 
+  // The source back at 5 V by itself (a model), the request then read as the capture's 5 V one (0x130280a0).
+  void dropToFive()
+  {
+    sourceMv = 5000; renegAt = 0;
+    connector(true, true, cap::kRdoBackAt5, 0x60);
+    mcaNotify(now + 1, 0);
+  }
+
   // ---- 0x800b: the PPM (UCSI 1.1, bmOptionalFeatures 0: no PDO details, as this tablet's)
   void ppm(const uint8_t *request, uint32_t length)
   {
@@ -215,13 +227,19 @@ struct Rig {
     uint32_t retcode = 0;
     if (prop == PIANO_MCA_PD_FIXED && value == 9000) {
       if (nine == NineRefused) retcode = 1;
-      else if (nine != NineIgnored) {
+      else if (nine == NineCaptured) {
+        sourceMv = 9000;
+        renegAt = now + answerMs() + cap::kNineRenegAfterMs; renegRdo = cap::kRdoFixed9;
+      } else if (nine != NineIgnored) {
         sourceMv = 9000;
         // NineObject2 (a model): the source's fixed 9 V object is wire object 2, asked for with the list's 3000 mA, as the
         // captured 5 V request was (0x1304b12c). NineUnmapped (a model): the RDO the observer reads stays undecodable.
         connector(true, true, nine == NineObject2 ? (2u << 28 | 300u << 10 | 300u) : (6u << 28 | 300u << 10 | 300u), 0x60);
         mcaNotify(now + 30, 0);
       }
+    } else if (prop == PIANO_MCA_PD_FIXED && value == 5000 && sourceMv == 9000 && nine == NineCaptured) {
+      sourceMv = 5000;
+      renegAt = now + answerMs() + cap::kFiveRenegAfterMs; renegRdo = cap::kRdoBackAt5;
     } else if (prop == PIANO_MCA_PD_FIXED && value == 5000 && sourceMv == 9000) {
       sourceMv = 5000;
       connector(true, true, cap::kRdoFixed5, 0x60);
@@ -255,7 +273,7 @@ struct Rig {
     decisions.push_back({now - plug, link.plan.icl_ma, link.plan.fcc_ma, link.st.hv, link.plan.ladder, link.plan.fallback,
                          uint8_t((link.in.valid & PIANO_CHG_IN_CONTRACT) ? link.in.contract_object : 0),
                          uint8_t((link.in.valid & PIANO_CHG_IN_PD_UNMAPPED) ? link.in.rdo_object : 0),
-                         link.in.contract_notify_pending});
+                         link.in.contract_notify_pending, link.plan.cls});
     if (std::getenv("XR_TRACE"))
       std::printf("  %6llu ms  icl %4u fcc %4u hv %u ladder %u fallback %u contract-object %u unmapped %u notify %u bus %u type %d "
                   "queued %u pending %#x set %u/%u rb %d ramp %u/%u w%u\n",
@@ -271,6 +289,11 @@ struct Rig {
   }
   void pass()
   {
+    if (renegAt && now >= renegAt) {
+      renegAt = 0;
+      connector(true, true, renegRdo, 0x60);
+      mcaNotify(now + 1, 0);
+    }
     while (!inbox.empty() && inbox.front().at <= now) {
       const Frame f = inbox.front();
       inbox.erase(inbox.begin());
@@ -357,6 +380,40 @@ struct Rig {
       if (d.ms < from || d.ms >= to) continue;
       if (have && d.icl != last) ++n;
       last = d.icl; have = true;
+    }
+    return n;
+  }
+  unsigned clsFlips(uint64_t from, uint64_t to) const   // changes of the planned class
+  {
+    unsigned n = 0; uint8_t last = 0; bool have = false;
+    for (const Decision &d : decisions) {
+      if (d.ms < from || d.ms >= to) continue;
+      if (have && d.cls != last) ++n;
+      last = d.cls; have = true;
+    }
+    return n;
+  }
+  unsigned ladderFlips(uint64_t from, uint64_t to) const
+  {
+    unsigned n = 0; uint8_t last = 0; bool have = false;
+    for (const Decision &d : decisions) {
+      if (d.ms < from || d.ms >= to) continue;
+      if (have && d.ladder != last) ++n;
+      last = d.ladder; have = true;
+    }
+    return n;
+  }
+  // A plan that goes somewhere and straight back: the limits or the class of a decision differ from the one before and
+  // equal the one before that (what the tablet did on every status poll).
+  unsigned thrash(uint64_t from, uint64_t to) const
+  {
+    unsigned n = 0;
+    for (size_t i = 2; i < decisions.size(); ++i) {
+      const Decision &a = decisions[i - 2], &b = decisions[i - 1], &d = decisions[i];
+      if (a.ms < from || d.ms >= to) continue;
+      const bool ab = a.icl != b.icl || a.fcc != b.fcc || a.cls != b.cls;
+      const bool ad = a.icl != d.icl || a.fcc != d.fcc || a.cls != d.cls;
+      n += ab && !ad;
     }
     return n;
   }
@@ -468,6 +525,7 @@ static void nineVolts(Nine answer, const char *name)
     CHECK(r.count(PIANO_MCA_PD_FIXED) <= 4);   // the request's bounded tries, then vSafe5V
     CHECK(r.flips(cap::kListVerifiedMs + 20000, cap::kListVerifiedMs + 30000) == 0);
     break;
+  case NineCaptured: break;   // judged by capturedNine()
   }
   // steady from here: no further voltage writes, no flapping input limit
   const size_t volts = r.count(PIANO_MCA_PD_FIXED);
@@ -552,8 +610,107 @@ static void safety()
   }
 }
 
+// The second capture: what the firmware really answers. 9 V holds through the firmware's own renegotiation (the tablet: "9 V
+// not reached, lost or refused: 5 V until the source is detached" 28 ms before the fixed 9 V request was read), and the
+// observer's status polls change nothing afterwards.
+static void capturedNine(bool cool)
+{
+  Rig r(NineCaptured);
+  if (cool) {   // the second capture's pack: "battery 34.4 C (ADC + PianoPower)", "tbat 32 C"
+    for (auto &g : r.packs) g.tempDeciC = 344;
+    r.board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 34400;
+    r.props[PIANO_MCA_TBAT] = 32;
+  }
+  captured(r);
+  r.runTo(cap::kListVerifiedMs + 60000);
+  summary(cool ? "9 V as captured, the pack at 34.4 C" : "9 V as captured (request unchanged 4 s, connector change, fixed 9 V request)", r);
+  const int64_t asked = r.firstWrite(PIANO_MCA_PD_FIXED, 9000);
+  CHECK(asked >= int64_t(cap::kMippsDoneMs) && asked < int64_t(cap::kMippsDoneMs) + 10000);
+  // the captured order was replayed: a decision at 9 V with no request at all (the emptied snapshot), then the decoded one
+  bool emptied = false, decoded = false;
+  for (const Decision &d : r.decisions) {
+    if (int64_t(d.ms) <= asked) continue;
+    if (d.hv == PIANO_CHG_HV_ON && !d.contract && !d.unmapped && !d.notify) emptied = true;
+    if (emptied && d.contract == 2) decoded = true;
+    CHECK(d.hv != PIANO_CHG_HV_BLOCKED && d.hv != PIANO_CHG_HV_OFF);   // never "lost", never latched
+    if (int64_t(d.ms) > asked + 1000) CHECK(d.hv == PIANO_CHG_HV_ON && d.icl >= 500);
+  }
+  CHECK(emptied && decoded);
+  CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.busMv >= 8000);
+  CHECK(r.contract.valid && r.contract.rdo == cap::kRdoFixed9 && r.contract.mv == 9000 && r.contract.ma == 1600 && r.contract.object == 2);
+  CHECK(r.count(PIANO_MCA_PD_FIXED) == 1);          // one request, no withdrawal
+  CHECK(r.props[PIANO_MCA_ICL] == 1600);            // the request's own 1600 mA (and the stock fixed row)
+  if (cool) CHECK(r.props[PIANO_MCA_FCC] >= 3000);  // the stock 9 V charge current (2 x the input), no warm row
+  // the observer's polls (four notifications each, every 5 s) at 9 V: no change of class, input limit or charge current
+  CHECK(r.clsFlips(uint64_t(asked) + 1000, cap::kListVerifiedMs + 60000) == 0);
+  CHECK(r.ladderFlips(uint64_t(asked) + 1000, cap::kListVerifiedMs + 60000) == 0);
+  CHECK(r.flips(uint64_t(asked) + 1000, cap::kListVerifiedMs + 60000) == 0);
+  CHECK(r.count(PIANO_MCA_ICL, uint64_t(asked) + 10000) == 0);
+  r.limits();
+}
+
+// A 9 V session the source leaves by itself (a model: the bus back at 5 V and the captured 5 V request 0x130280a0 read) is a
+// transition, not the end: 5 V is asked for, and 9 V again after the pause (the reference: OFF and re-evaluate).
+static void sourceLeavesNine()
+{
+  Rig r(NineCaptured);
+  captured(r);
+  r.runTo(cap::kListVerifiedMs + 20000);
+  CHECK(r.link.st.hv == PIANO_CHG_HV_ON);
+  r.dropToFive();
+  r.runTo(cap::kListVerifiedMs + 28000);
+  CHECK(r.link.st.hv == PIANO_CHG_HV_OFF && r.busMv < 6000);   // not blocked
+  CHECK(r.firstWrite(PIANO_MCA_PD_FIXED, 5000) > 0);
+  r.runTo(cap::kListVerifiedMs + 60000);
+  summary("the source leaves 9 V by itself once", r);
+  CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.busMv >= 8000 && r.props[PIANO_MCA_ICL] == 1600);
+  CHECK(r.count(PIANO_MCA_PD_FIXED) == 3);   // 9 V, 5 V, 9 V
+  r.limits();
+}
+
+// The state the tablet was left in: 9 V withdrawn, and the firmware's requests after it in the captured order (the 9 V request
+// still read for 4.7 s at 5 V, then a new generation with the 5 V request 0x130280a0). The tablet then planned the Type-C
+// class and the PD class in turn on every status poll of the observer (219 + 262 policy lines, the charge current written
+// 3000 and 1500 mA in turn). The withdrawal here is the pack passing 45 C (the tablet's was the false loss, which no longer
+// happens); judged over 30 s of polls: one class, one ladder stage, no plan that goes somewhere and straight back.
+static void fiveAfterNineIsQuiet(bool blocked)
+{
+  Rig r(NineCaptured);
+  captured(r);
+  r.runTo(cap::kListVerifiedMs + 20000);
+  CHECK(r.link.st.hv == PIANO_CHG_HV_ON);
+  if (blocked) {r.nine = NineIgnored; r.dropToFive();}   // (a model) the source leaves 9 V and ignores the next request
+  else {
+    for (auto &g : r.packs) g.tempDeciC = 465;
+    r.board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 46500;
+  }
+  r.runTo(cap::kListVerifiedMs + 70000);
+  CHECK(r.link.st.hv == (blocked ? PIANO_CHG_HV_BLOCKED : PIANO_CHG_HV_OFF) && r.busMv < 6000);
+  CHECK(r.contract.valid && r.contract.rdo == cap::kRdoBackAt5 && r.contract.ma == 1600);
+  const size_t writes = r.writes.size();
+  const unsigned cancelledBefore = r.cancelled;
+  const uint64_t from = cap::kListVerifiedMs + 70000, to = cap::kListVerifiedMs + 100000;
+  r.runTo(to);
+  summary(blocked ? "9 V blocked at the captured 5 V contract" : "9 V withdrawn to the captured 5 V contract", r);
+  std::printf("  30 s of status polls: %u back-and-forth plans, %u class changes, %u ladder changes, %zu writes\n",
+              r.thrash(from, to), r.clsFlips(from, to), r.ladderFlips(from, to), r.writes.size() - writes);
+  CHECK(r.clsFlips(from, to) == 0);
+  CHECK(r.ladderFlips(from, to) == 0);
+  // (an input step whose two writes are answered across a poll may plan the charge current once more: at most two a step)
+  CHECK(r.thrash(from, to) <= (blocked ? 6u : 0u));
+  CHECK(r.writes.size() - writes <= 8);    // the input steps' own writes
+  CHECK(r.cancelled == cancelledBefore);   // and no poll throws one away
+  r.limits();
+}
+
 int main()
 {
+  capturedNine(false);
+  capturedNine(true);
+  sourceLeavesNine();
+  fiveAfterNineIsQuiet(false);
+  fiveAfterNineIsQuiet(true);
+  if (std::getenv("XR_ONLY")) return failures ? 1 : 0;
   nineVolts(NineObject2, "9 V answered with the fixed object's RDO");
   nineVolts(NineUnmapped, "9 V answered with an undecodable RDO");
   nineVolts(NineIgnored, "9 V request ignored");

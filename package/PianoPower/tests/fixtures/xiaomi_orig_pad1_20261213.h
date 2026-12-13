@@ -47,5 +47,23 @@ constexpr int kSocPct = 44, kPackMv = 3786, kGaugeDeciC = 446, kTbatC = 42;
 // exchange, the firmware's input limit at 100 mA for 30 s, and no voltage request in the whole capture.
 constexpr unsigned kCapturedLadderFlips = 43;
 
+// ---- The second capture, 2026-12-13 18:27-18:40 (the same tablet and charger, the first build that asks for fixed 9 V).
+// "mca: write PD fixed request (0x21018) = 9000: ok (0)" at 18:28:17.357, "policy: the bus is at 8949 mV: 9 V on" 17 ms later
+// with 391 mA drawn. The request the observer read stayed 0x7301f441 (generation 9) until 18:28:21.393; then
+// "buck-contract: gen=10 ... rdo=0 ... error=7 status unknown/stale" (a connector change, bus 8936 mV) and, 32 ms later,
+// "ucsi: PD contract from the firmware's source list: object 2, fixed 9000 mV 1600 mA (source 3000 mA), RDO 0x230280a0".
+constexpr uint32_t kRdoFixed9 = 0x230280a0u;
+constexpr uint32_t kNineOnMv = 8949, kNineOnMa = 391, kNineRenegMv = 8936;
+constexpr uint64_t kNineRenegAfterMs = 4028;   // from the request's answer to the connector change (17.357 -> 21.385)
+// After "mca: write PD fixed request (0x21018) = 5000: ok (0)" (18:28:21.723) the bus read 5106 mV 16 ms later, the request
+// read stayed the 9 V one until 18:28:26.390 ("no PD contract ... generation 11"), then
+// "PD contract ... object 1, fixed 5000 mV 1600 mA (source 3000 mA), RDO 0x130280a0, generation 11".
+constexpr uint32_t kRdoBackAt5 = 0x130280a0u;
+constexpr uint64_t kFiveRenegAfterMs = 4667;
+// What the tablet did (the defects of that build): "policy: 9 V not reached, lost or refused: 5 V until the source is detached"
+// 28 ms before the fixed 9 V contract was read; afterwards 219 "DCP/QC" and 262 "PD" policy lines in turn (every status poll of
+// the observer, 8-9 ms apart), the charge current written 3000 and 1500 mA in turn.
+constexpr unsigned kCapturedClassFlips = 219 + 262;
+
 }  // namespace xiaomi_orig_20261213
 #endif

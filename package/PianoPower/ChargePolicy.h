@@ -318,6 +318,7 @@ typedef struct {
     uint8_t contract_mode, contract_transition, contract_mode_change, contract_recheck;
     uint8_t contract_notify_seen, voltage_observe_hold;
     uint8_t contract_ok, notify_holds;   /* T-14b: the last decision had a valid contract; notification holds in a row */
+    uint8_t contract_cls;                /* ... and the class it planned (what a hold shows; 0 none) */
     uint64_t contract_notify_since;
     uint32_t transition_ma;
     uint8_t handover_fault;       /* refusal/timeout is not successful hardware handover */
@@ -489,6 +490,7 @@ typedef struct {
     uint8_t kick_stage, kick_count;
     int32_t kick_ibat_ma, kick_spare_ma;
     uint8_t own_bus;       /* cfg.own_bus and PIANO_CHG_IN_OWN_BUS: this decision took the bus as our own (nothing attached) */
+    uint8_t notify_held;   /* T-14b: this decision only held the limits in force through a UCSI notification (no new judgment) */
 } PianoChargePlan;
 
 void piano_charge_init(PianoChargeState *s);
