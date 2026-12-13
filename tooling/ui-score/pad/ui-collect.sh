@@ -62,7 +62,7 @@ sampler)
     echo "I $(/usr/sbin/sysctl -n machdep.piano_dpu_idle_state 2>/dev/null | /usr/bin/cut -c1-120)" >> "$out"
     /bin/ps -axo pid=,time=,comm= > "$dir/ps.tmp"
     for n in WindowServer "$@"; do
-      /usr/bin/awk -v n="$n" '{c=$0; sub(/^ *[0-9]+ +[^ ]+ +/, "", c); m=c; sub(/.*\//, "", m); if (m == n) print "P " n " " $1 " " $2}' "$dir/ps.tmp" >> "$out"
+      /usr/bin/awk -v n="$n" '{c=$0; sub(/^ *[0-9]+ +[^ ]+ +/, "", c); m=c; sub(/.*\//, "", m); if (m == n) {o = n; gsub(/ /, "_", o); print "P " o " " $1 " " $2}}' "$dir/ps.tmp" >> "$out"
     done
     if [ $((i % 2)) -eq 1 ]; then
       echo "C $(/usr/sbin/sysctl -n machdep.piano_gpu_cp_timing 2>/dev/null | /usr/bin/tr '\n' '|')" >> "$out"

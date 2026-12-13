@@ -370,7 +370,7 @@ def parse_samples(text):
 def cpu_percent(samples, name):
     """Mean CPU % of a process over the sampler window from its cumulative CPU time; a pid change (restart) is
     reported and the time of each pid is summed. Returns (percent or None, pids seen)."""
-    rows = samples["proc"].get(name, [])
+    rows = samples["proc"].get(name.replace(" ", "_"), [])
     clock = samples["clock"]
     if len(rows) < 2 or len(clock) < 2:
         return None, sorted({r[1] for r in rows})
