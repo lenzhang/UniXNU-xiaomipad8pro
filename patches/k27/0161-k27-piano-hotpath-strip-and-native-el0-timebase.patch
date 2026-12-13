@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sun, 13 Dec 2026 08:20:00 +0800
+Subject: [PATCH] k27 0161: trim BCM2837 development instrumentation and opt in to native Mach time
+
+Keep the development KPI, dynamic signing and precise accounting. Disable
+both the minimal sanitizer runtime and compiler instrumentation. Keep
+the legacy clock policy by default. Only opt in on a matching 19.2 MHz
+counter. Stock CoreAudio and some Swift deadlines still assume 24 MHz.
+
+SPDX-License-Identifier: APSL-2.0
+
+---
+diff --git a/bsd/sys/user.h b/bsd/sys/user.h
+index 9516e4f..6d06203 100644
+--- a/bsd/sys/user.h
++++ b/bsd/sys/user.h
+@@ -323,7 +323,8 @@ struct uthread {
+ 	unsigned int uu_kevent_index;
+ #endif
+ 	int             uu_proc_refcount;
+-#if PROC_REF_DEBUG
++#if PROC_REF_DEBUG || (defined(ARM64_BOARD_CONFIG_BCM2837) && DEVELOPMENT)
++	/* Keep the development uthread layout even without trace allocation. */
+ 	struct uthread_proc_ref_info *uu_proc_ref_info;
+ #endif
+ 
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index e7416e0..3ade84a 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -24,7 +24,7 @@
+ #  ARM_EXTRAS_BASE = [ config_pmap_ppl ]
+ #  KERNEL_BASE =    [ arm64 nos_arm_asm nos_arm_pmap medium msgb_large config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE release ]
+-#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
++#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost config_proc_resource_limits config_ext_paniclog ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
+ #  BSD_EXTRAS_BASE = [ ]
+ #  BSD_EXTRAS_DEV = [ config_coredump config_ucoredump ]
+@@ -66,7 +66,7 @@
+ 
+ #  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp CPU_COUNTERS_BASE kperf PERF_EXTRAS_BASE ]
+ #  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
+-#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace alternate_debugger config_debug_syscall_rejection PERF_EXTRAS_DEV config_memory_microstackshot ]
+ #  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEBUG config_memory_microstackshot ]
+ #  PERF_DBG_KASAN = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]
+ #  PARAVIRT_BASE =  [ ]
+@@ -90,7 +90,7 @@
+ #endif /* MASTER_CONFIG_ENABLE_KERNEL_TAG && MASTER_CONFIG_ENABLE_SPTM */
+ #  VM_BASE =        [ vps_dynamic_prio vm_pressure_events jetsam freeze memorystatus config_code_decryption phantom_cache config_secluded_memory config_cs_validation_bitmap config_deferred_reclaim config_map_ranges VM_EXTRA ]
+ #  VM_RELEASE =     [ VM_BASE ]
+-#  VM_DEV =         [ VM_BASE dynamic_codesigning ubsan_minimal VM_EXTRA_DEV ]
++#  VM_DEV =         [ VM_BASE dynamic_codesigning VM_EXTRA_DEV ]
+ #  VM_DEBUG =       [ VM_BASE dynamic_codesigning ubsan_minimal VM_EXTRA_DEV ]
+ #  VM_KASAN =       [ VM_BASE dynamic_codesigning config_kasan config_ubsan config_kcov config_ksancov kernel_tagging kernel_tbi]
+ #  SECURITY_BASE =    [ config_macf config_audit kernel_integrity config_csr config_csr_from_dt config_secure_bsd_root config_supplemental_signatures second_static_trust_cache reslide_shared_cache ]
+@@ -101,8 +101,8 @@
+ #  RELEASE =        [ BASE KERNEL_RELEASE BSD_RELEASE FILESYS_RELEASE             SKYWALK_RELEASE NETWORKING_RELEASE PF_RELEASE IOKIT_RELEASE LIBKERN_RELEASE PERF_DBG_RELEASE MACH_RELEASE SCHED_RELEASE VM_RELEASE SECURITY_RELEASE ]
+ #  DEVELOPMENT =    [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     SKYWALK_DEV     NETWORKING_DEV     PF_DEV     IOKIT_DEV     LIBKERN_DEV     PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_DEV     SECURITY_DEV     ]
+ #  DEBUG =          [ BASE KERNEL_DEBUG   BSD_DEBUG   FILESYS_DEBUG   SKYWALK_DEBUG   NETWORKING_DEBUG   PF_DEBUG   IOKIT_DEBUG   LIBKERN_DEBUG   PERF_DBG_DEBUG   MACH_DEBUG   SCHED_DEBUG   VM_DEBUG   SECURITY_DEBUG   ]
+-#  KASAN =          [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     SKYWALK_DEV     NETWORKING_DEV     PF_DEV     IOKIT_DEV     LIBKERN_DEV     PERF_DBG_KASAN   MACH_DEV     SCHED_DEV     VM_KASAN   SECURITY_DEV     ]
+-#  SPTM =           [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     SKYWALK_DEV     NETWORKING_DEV     PF_DEV     IOKIT_DEV     LIBKERN_DEV     PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_DEV     SECURITY_DEV     ]
++#  KASAN =          [ BASE KERNEL_DEV proc_ref_debug BSD_DEV FILESYS_DEV SKYWALK_DEV NETWORKING_DEV PF_DEV IOKIT_DEV LIBKERN_DEV PERF_DBG_KASAN   MACH_DEV     SCHED_DEV     VM_KASAN   SECURITY_DEV     ]
++#  SPTM =           [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     SKYWALK_DEV     NETWORKING_DEV     PF_DEV     IOKIT_DEV     LIBKERN_DEV     PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_DEV     SECURITY_DEV proc_ref_debug lock_stats zleaks config_iotrace ubsan_minimal ]
+ #
+ ######################################################################
+ #
+@@ -111,7 +111,7 @@ machine		"arm64"						# <arm64>
+ makeoptions	OSFMK_MACHINE = "arm64"				# <mach>
+ 
+ options		COUNT_SYSCALLS		# count bsd system calls 	# <countcalls>
+-options     TRASH_VFP_ON_SAVE   # <debug,trash_vfp>
++options     TRASH_VFP_ON_SAVE   # <debug>
+ options		ALTERNATE_DEBUGGER	# <alternate_debugger>
+ 
+ options   CONFIG_VNODES=1024		# <xsmall>
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index 21cfcf0..320e932 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -778,7 +778,12 @@ ifeq ($(PLATFORM),iPhoneOS)
+ # CFLAGS_DEVELOPMENT is folded into CFLAGS_KASAN. For the time being we leave this check here,
+ # as we work (independently) to both break the CFLAGS direct dependency and commonize the
+ # sanitizer runtimes.
++# BCM2837 DEVELOPMENT has no minimal runtime. Keep DEBUG instrumented.
++ifeq ($(CURRENT_MACHINE_CONFIG),BCM2837)
++UBSAN_MINIMAL_RUNTIME := DEBUG
++else
+ UBSAN_MINIMAL_RUNTIME := DEVELOPMENT DEBUG
++endif
+ ifneq ($(filter $(CURRENT_KERNEL_CONFIG), $(UBSAN_MINIMAL_RUNTIME)),)
+ 
+ # This is (unfortunately) intentional. Currently the "kasan" denylist, which folds both
+diff --git a/osfmk/arm64/piano_dev_abi.c b/osfmk/arm64/piano_dev_abi.c
+new file mode 100644
+index 0000000..b0c0547
+--- /dev/null
++++ b/osfmk/arm64/piano_dev_abi.c
+@@ -0,0 +1,36 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/* Retain the DEVELOPMENT symbol surface without collecting diagnostics. */
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && DEVELOPMENT
++#include <kern/percpu.h>
++#include <kern/thread.h>
++#include <kern/trap_telemetry.h>
++
++#if !CONFIG_IOTRACE
++volatile int mmiotrace_enabled;
++uint32_t iotrace_entries_per_cpu;
++uint32_t PERCPU_DATA(iotrace_next);
++void *PERCPU_DATA(iotrace_ring);
++#endif
++
++#if !CONFIG_UBSAN_MINIMAL
++/* The single descriptor from san/memory/ubsan_minimal.c. */
++struct ubsan_minimal_trap_desc {
++	uint16_t id;
++	uint32_t flags;
++	char str[16];
++} ubsan_traps[] = {
++	{ UBSAN_SOFT_TRAP_SIGNED_OF, 0, "signed-overflow" },
++};
++#endif
++
++#if !PROC_REF_DEBUG
++/* In-tree callers retain thread.h's no-op macros. */
++#undef uthread_init_proc_refcount
++#undef uthread_destroy_proc_refcount
++#undef uthread_assert_zero_proc_refcount
++void uthread_init_proc_refcount(struct uthread *uth __unused) {}
++void uthread_destroy_proc_refcount(struct uthread *uth __unused) {}
++void uthread_assert_zero_proc_refcount(struct uthread *uth __unused) {}
++#endif
++#endif
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index 0a8f828..898afe8 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -69,6 +69,7 @@ osfmk/arm/machine_cpuid.c	standard
+ osfmk/arm/machine_routines_common.c		standard
+ osfmk/arm64/lock_ticket_pv.c		optional config_pv_ticket
+ osfmk/arm64/machine_routines.c		standard
++osfmk/arm64/piano_dev_abi.c		standard
+ osfmk/arm64/piano_pm.c		standard
+ osfmk/arm64/piano_vm_kpi.c		standard
+ osfmk/arm64/machine_routines_asm.s	optional nos_arm_asm
