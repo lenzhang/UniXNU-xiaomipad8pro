@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sun, 13 Dec 2026 09:40:00 +0800
+Subject: [PATCH] k27 0164: admit mthp64k runs above the VM minimum and reserve
+
+Keep a full run above the larger of the minimum and reserve. Give
+free-queue waiters priority below the pageout target. At or above the
+target a transient waiter can coexist with a batch.
+
+SPDX-License-Identifier: APSL-2.0
+
+---
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -5692,9 +5692,11 @@ piano_grab_run(vm_page_t *pages)
+ 		piano_mthp_count(MTHP_busy);
+ 		return false;
+ 	}
+-	unsigned floor = MAX(vm_page_free_target, MAX(vm_page_free_min, vm_page_free_reserved));
++	/* Leave the minimum and reserve intact after taking all 16 pages.
++	 * The pageout target only matters while waiters need priority. */
++	unsigned floor = MAX(vm_page_free_min, vm_page_free_reserved);
+ 	if (vm_page_free_count <= floor || vm_page_free_count - floor < 16 ||
+-	    vm_page_free_queue_has_any_waiters()) {
++	    (vm_page_free_queue_has_any_waiters() && vm_page_free_count < vm_page_free_target)) {
+ 		vm_free_page_unlock();
+ 		piano_mthp_count(MTHP_pressure);
+ 		return false;
