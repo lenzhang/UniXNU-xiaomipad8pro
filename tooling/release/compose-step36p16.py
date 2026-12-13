@@ -42,13 +42,14 @@ PREDECESSOR_STAGE_SUMS = {
     '23': '826b6b0a7504fc139b84f33d8fec8a494795b602e2235bd84b92f64ea47d7618',
     '25': 'b957c7956518affef6cf9649a050aeac4ed377d5ad514f8dbe3c23774fe14c2f',
     '26': '328f636ba411848bdefa3913008dea50442e719fc2a3404f7a1ea6a098c90b58',
+    '27': '7fed3d33628efc15cb12dd7272987587fdae3a71b1e54428c8f6deef831539f8',
 }
 # {release step: installed predecessor step}. A release admits the live stage and the ESP records of the step this
 # names beside the Step 3.6.15 rollback pairs, through --step<N>. Step 3.6.24 was held at NO-GO and never installed, so
 # Step 3.6.25 follows the installed Step 3.6.23 through the same --step23 as Step 3.6.24, not the step before it.
 # Step 3.6.26 follows the installed Step 3.6.25 through --step25: both units run its Path B ESPs. Step 3.6.27 follows the
-# installed Step 3.6.26 through --step26.
-INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26}
+# installed Step 3.6.26 through --step26, Step 3.6.28 the installed Step 3.6.27 through --step27.
+INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27}
 # From Step 3.6.26 on the forward ESP also carries its own boot menu and ADT: the governed boot defaults (the static-if
 # validation_disables=0x800 on the two macOS lines; piano-oryon-prime-pull=1, piano-cpufreq-schedutil=1 and
 # piano-vm-mthp64k=<mode> in the ADT tail) and the unit's provisioned Path B NVRAM binding, re-staged from the ledger as
@@ -71,6 +72,9 @@ MTHP_DEFAULT = 1
 #   ADT and FD and Path B check; the installer writes it to boot_a only when asked (its --with-selector).
 INSTALLED_ROLLBACK_STEP = 27
 IDENTITY_STEP = 27
+# From Step 3.6.28 on a unit's --selector-v2 image is the signed boot_a it runs (pad1 took it with Step 3.6.27's
+# --with-selector): the forward boot_a and the rollback boot_a are that image, so the install leaves boot_a's bytes as they are.
+SELECTOR_INSTALLED_STEP = 28
 IDENTITY_KEYS = (('', 'serial-number'), ('', 'mlb-serial-number'), ('chosen', 'piano-unit-rom'))
 
 
@@ -394,8 +398,8 @@ def main():
     sprite_flags(parser)
     for name in ('predecessor', 'out', 'ledger_root', 'avbtool', 'android_boot'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27), default=16)
-    parser.add_argument('--audited-kc-dir', type=Path, help='audited Step 3.6.17 or 3.6.20 through 3.6.27 KC inputs')
+    parser.add_argument('--step', type=int, choices=(16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28), default=16)
+    parser.add_argument('--audited-kc-dir', type=Path, help='audited Step 3.6.17 or 3.6.20 through 3.6.28 KC inputs')
     parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
     parser.add_argument('--step19', type=Path, help='verified Step 3.6.19 predecessor kit for Step 3.6.20')
     parser.add_argument('--step20', type=Path, help='verified Step 3.6.20 predecessor kit for Step 3.6.21')
@@ -404,6 +408,7 @@ def main():
     parser.add_argument('--step23', type=Path, help='verified Step 3.6.23 predecessor kit for Steps 3.6.24 and 3.6.25')
     parser.add_argument('--step25', type=Path, help='verified Step 3.6.25 predecessor kit for Step 3.6.26')
     parser.add_argument('--step26', type=Path, help='verified Step 3.6.26 predecessor kit for Step 3.6.27')
+    parser.add_argument('--step27', type=Path, help='verified Step 3.6.27 predecessor kit for Step 3.6.28')
     parser.add_argument('--pads', default=','.join(PADS), help='the units this release is for (comma-separated; default all)')
     parser.add_argument('--unit-identity', action='append', default=[], metavar='PAD=FILE',
                         help=f'Step 3.6.{IDENTITY_STEP} on: the unit\'s Mac identity file, placed in its forward ADT')
@@ -446,6 +451,8 @@ def main():
     identities = {pad: unit_identity_values(path) for pad, path in
                   per_pad(args.unit_identity, '--unit-identity', IDENTITY_STEP).items()}
     selectors = per_pad(args.selector_v2, '--selector-v2', INSTALLED_ROLLBACK_STEP)
+    if args.step >= SELECTOR_INSTALLED_STEP and set(selectors) != set(pads):
+        parser.error(f'Step 3.6.{SELECTOR_INSTALLED_STEP} on: --selector-v2 names the signed boot_a of every unit of --pads')
     assert digest(args.avbtool) == 'e5a664a38db623da00f080219bc0ee60a640a9dc4a872803616fae4938ac749b'
     out = args.out.resolve()
     prior = args.predecessor.resolve()
@@ -492,7 +499,7 @@ def main():
     del sys.modules['release']
     if args.audited_kc_dir:
         copy_audited_kernels(args.audited_kc_dir, out, release,
-                             {20: 20, 21: 21, 22: 22, 23: 23, 24: 24, 25: 25, 26: 26, 27: 27}.get(args.step, 17))
+                             {20: 20, 21: 21, 22: 22, 23: 23, 24: 24, 25: 25, 26: 26, 27: 27, 28: 28}.get(args.step, 17))
     new_kernels = rebuilt_kernel_pins(out, release) if args.step >= 17 else {}
     old_tag = pins['tag']
     tag = f"k{new_kernels['kc_sha256'][:8]}" if new_kernels else old_tag
@@ -704,8 +711,16 @@ def main():
                                        'unsigned': {'image': candidate_unsigned.name,
                                                     'sha256': digest(candidate_unsigned)},
                                        'source': source_dir}
-            print(f'PASS {pad}: candidate selector {candidate.name} {entry["sha256"]}: AVB, stock footer, FD pair and Path B '
-                  'with the forward ESP; registered, written only with --with-selector', flush=True)
+            if args.step >= SELECTOR_INSTALLED_STEP:
+                # The unit runs this image: it is the forward boot_a and the recovery pair's boot_a.
+                old_pins['selector_v2']['installed'] = True
+                rollback_boot = {'boot_a': candidate.name, 'esp': rollback['image'], 'sha256': entry['sha256']}
+                boot_record['rollback'] = rollback_boot
+                print(f'PASS {pad}: installed selector {candidate.name} {entry["sha256"]}: AVB, stock footer, FD pair and '
+                      'Path B with the forward ESP; the forward and the rollback boot_a (bytes unchanged)', flush=True)
+            else:
+                print(f'PASS {pad}: candidate selector {candidate.name} {entry["sha256"]}: AVB, stock footer, FD pair and '
+                      'Path B with the forward ESP; registered, written only with --with-selector', flush=True)
         write(local / f'boot-v12-{release}.json', boot_record)
         old_pins.update(new=image_hash, rollback=rollback, rollback_boot=rollback_boot,
                         esp_allocated=image.stat().st_blocks * 512,

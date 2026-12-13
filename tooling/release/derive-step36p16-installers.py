@@ -12,7 +12,7 @@ REPO = Path(__file__).resolve().parents[2]
 # whose ESP records the installer ledger check admits. Step 3.6.24 was held at NO-GO and never installed, so Step 3.6.25
 # follows the installed Step 3.6.23 as Step 3.6.24 does, not the step before it. Step 3.6.26 follows the installed
 # Step 3.6.25 (the Path B ESPs its pins name); Step 3.6.27 the installed Step 3.6.26.
-INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26}
+INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27}
 # From Step 3.6.26 on the forward ESP replaces its ADT and boot menu as well (compose-step36p16.py FORWARD_BOOT_STEP):
 # the installer's ESP check takes the four replaced payloads and the menu digests the composer pinned per unit.
 FORWARD_BOOT_STEP = 26
@@ -23,6 +23,10 @@ MENU = 'EFI/UniXNU/unixnu.toml'
 # the PianoMicNS HAL plug-in the release no longer stages (its receipt rows are retired by the userland apply; the bundle
 # directory is then deleted and its absence read back).
 UNIT_SCOPE_STEP = 27
+# From Step 3.6.28 on (compose-step36p16.py SELECTOR_INSTALLED_STEP) a unit's registered selector is the boot_a it runs: the
+# launcher takes it as BOOT unconditionally and the install's maintenance session leaves boot_a alone (no boot-a step); the
+# wrapper has no --with-selector.
+SELECTOR_INSTALLED_STEP = 28
 MICNS = '/Library/Audio/Plug-Ins/HAL/PianoMicNS.driver'
 
 
@@ -136,6 +140,17 @@ case $PAD in {"|".join(pads)}) ;; *) echo "Step 3.6.{step} is a kit for {" and "
     {pad}) BOOT={s["signed"]["image"]}; BOOT_SHA={s["signed"]["sha256"]}
           UNSIGNED={s["unsigned"]["image"]}; UNSIGNED_SHA={s["unsigned"]["sha256"]};;''' for pad, s in sorted(selectors.items()))
     boot = re.search(r'^BOOT=boot-piano-selector-s36p\d+-v12-\$PAD-signed\.img$', body, re.MULTILINE)[0]
+    if step >= SELECTOR_INSTALLED_STEP:
+        assert set(selectors) == set(pads) and all(s.get('installed') for s in selectors.values()), 'no installed selector'
+        body = replace_once(body, '^' + re.escape(boot) + '$', boot + f'''
+# The unit runs its registered selector (written by Step 3.6.27 --with-selector): every boot_a check reads it, and the
+# install leaves boot_a's bytes as they are (no boot-a step below).
+case $PAD in{rows}
+esac''')
+        for actions in (' map backup boot-a esp-final ', ):
+            assert body.count(actions) == 2, actions
+            body = body.replace(actions, ' map backup esp-final ')
+        return body
     return replace_once(body, '^' + re.escape(boot) + '$', boot + f'''
 # --with-selector (the wrapper passes PIANO_WITH_SELECTOR=1): the install's maintenance session writes the unit's registered
 # candidate selector to boot_a (backup first, whole-partition read-back) instead of its current signed boot_a; every boot_a
@@ -149,26 +164,16 @@ fi''')
 
 
 def bind_wrapper_scope(wrapper, pad, release, step):
-    """The wrapper's --with-selector flag and the PianoMicNS removal after the userland apply."""
+    """The wrapper's --with-selector flag (Step 3.6.27 only) and the PianoMicNS removal after the userland apply."""
     block = re.search(r'^case "\$\{1:---run\}:\$#" in\n(?:.*\n)*?^esac\n', wrapper, re.MULTILINE)
     assert block, 'the wrapper has no argument block'
-    wrapper = wrapper[:block.start()] + f'''MODE=--run; WITH_SELECTOR=0
-for arg in "$@"; do
-    case $arg in
-        --check|--run) MODE=$arg ;;
-        --with-selector) WITH_SELECTOR=1 ;;
-        *) printf 'Usage: %s [--check | --run] [--with-selector]\\n' "$0" >&2; exit 64 ;;
-    esac
-done
-# --with-selector: boot_a also gets the registered candidate selector (default off: boot_a keeps the unit's current image).
-export PIANO_WITH_SELECTOR=$WITH_SELECTOR
-[[ $MODE != --check ]] || exec /bin/bash "$KIT/chain-{release}-{pad}.sh" --check
-''' + wrapper[block.end():]
+    if step < SELECTOR_INSTALLED_STEP:
+        wrapper = with_selector_flag(wrapper, block, pad, release)
     applied = '\'" < "$SECRET" | tee "$RUN_DIR/userland-apply.log"\n'
     assert wrapper.count(applied) == 1, 'the wrapper has no userland apply'
     wrapper = wrapper.replace(applied, applied + f'''
-# Step 3.6.{step} no longer stages the PianoMicNS HAL plug-in: the apply above retired its receipt rows; the bundle directory goes
-# too, and its absence is read back (the reboot below restarts coreaudiod without it).
+# From Step 3.6.27 on the PianoMicNS HAL plug-in is not staged: the apply above retired its receipt rows; the bundle directory
+# goes too, and its absence is read back (the reboot below restarts coreaudiod without it).
 /tmp/pssh.sh {pad} "sudo -S -p '' /bin/bash -c '
 set -euo pipefail
 D={MICNS}
@@ -181,6 +186,22 @@ test ! -e \\"\\$D\\"
     return wrapper[:final.start()] + f'''if /tmp/pssh.sh {pad} 'test ! -e {MICNS}'; then echo "PianoMicNS.driver absent on the installed system"
 else echo "WARN: {MICNS} is present after the install ($RUN_DIR/pianomicns-remove.log)"; fi
 ''' + wrapper[final.start():]
+
+
+def with_selector_flag(wrapper, block, pad, release):
+    """Step 3.6.27: the wrapper's --with-selector flag (PIANO_WITH_SELECTOR=1 for the launcher)."""
+    return wrapper[:block.start()] + f'''MODE=--run; WITH_SELECTOR=0
+for arg in "$@"; do
+    case $arg in
+        --check|--run) MODE=$arg ;;
+        --with-selector) WITH_SELECTOR=1 ;;
+        *) printf 'Usage: %s [--check | --run] [--with-selector]\\n' "$0" >&2; exit 64 ;;
+    esac
+done
+# --with-selector: boot_a also gets the registered candidate selector (default off: boot_a keeps the unit's current image).
+export PIANO_WITH_SELECTOR=$WITH_SELECTOR
+[[ $MODE != --check ]] || exec /bin/bash "$KIT/chain-{release}-{pad}.sh" --check
+''' + wrapper[block.end():]
 
 
 def shell_write(path, text):
