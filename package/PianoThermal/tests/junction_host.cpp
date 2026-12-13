@@ -254,6 +254,44 @@ static int64_t driveUntil(Loop &l, int32_t t, uint64_t fromMs, uint32_t durMs, u
   CHECK(perf.limit() == 15 && perf.junction().stage() == Stage::nominal);
 }
 
+// Unlike Prime, the Perf clamp is two levels above the slowest OPP. A fault overrides that clamp through
+// the hold and subsequent recovery, including when the first good reading is itself in the clamp.
+[[gnu::noinline]] static void testClampFault(unsigned d, bool cut, bool alreadyClamped, uint32_t pollMs)
+{
+  static Governor g;
+  GovernorConfig gc;
+  g.init(CpuMode::govern, gc, kOpp[d], 16, 15, 15);
+  g.setJunctionStages(kDefault);
+  g.setJunctionClampKhz(kClampKhz[d]);
+  g.setProportionalJunction(true);
+  ThermalInput in{true, 80, 160, false};
+  in.hottestDeci = alreadyClamped ? 1030 : 950;
+  g.thermal(in, 0);
+  if (alreadyClamped) CHECK(g.khz(g.limit()) == kClampKhz[d]);
+  const ThermalInput fault{cut, 0, 0, cut};
+  g.thermal(fault, 100);
+  CHECK(g.limit() == 0);
+  in.hottestDeci = 1030;
+  g.thermal(in, 100 + pollMs);
+  CHECK(g.junction().clamped() && g.limit() == 0);
+  // A second fault restarts the hold. Cool below the clamp release before the hold ends.
+  g.thermal(fault, 400);
+  in.hottestDeci = 800;
+  bool held = true, bounded = true;
+  for (uint64_t ms = 400 + pollMs; ms <= 4000; ms += pollMs) {
+    g.thermal(in, ms);
+    const unsigned level = g.enforce(PowerSource::external, true);
+    if (ms <= 400 + kReleaseHoldMs) held &= level == 0;
+    else {
+      const auto allowed = uint32_t((ms - 400 - kReleaseHoldMs) * kUpSlewPermillePerS / 1000);
+      bounded &= level <= ceilingLevel(kOpp[d], 16, allowed, false, 0);
+    }
+  }
+  CHECK(held);
+  CHECK(bounded);
+  CHECK(g.limit() == 15);
+}
+
 [[gnu::noinline]] static void testGovernor()
 {
   static Governor g, peer;
@@ -455,6 +493,10 @@ int main()
   testCoupling();
   testGovernor();
   testGovernorLost();
+  for (unsigned d : {0u, 1u})
+    for (bool cut : {false, true})
+      for (bool already : {false, true})
+        for (uint32_t poll : {5u, 100u}) testClampFault(d, cut, already, poll);
   testPlant();
   std::printf("junction_host: %u checks, %u failures\n", checks, failures);
   return failures ? 1 : 0;
