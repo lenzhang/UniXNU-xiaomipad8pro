@@ -29,6 +29,9 @@ DIRECT_SOURCE_25 = '3e1b9ff2b56babf81f1d4e7292958c587e002f62'
 # The unified Merge #207 producer of Step 3.6.26, built at Merge #208 (BUILD-s36p26-metal-m207.md), pinned by its signed
 # bytes below.
 DIRECT_SOURCE_26 = '556ad9a3e91b1f0a95ee72b9e20c8af812057c03'
+# Step 3.6.27 (pad1) carries the Step 3.6.26 Direct Metal producer unchanged: its release changes kexts, two userland units and
+# the ADT, not the GPU userland.
+DIRECT_SOURCE_27 = DIRECT_SOURCE_26
 BUNDLE = 'NativeAdrenoMetal.bundle'
 GPU_UNIT = 'gpu-nativeadrenometal'
 MACHOS = ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib', 'libvulkan_freedreno.dylib')
@@ -70,6 +73,7 @@ UNIFIED_EXECUTABLES = {
         'pure-direct': 'a674c3153fb2f5ffd35813efc47199c9e51c0a1b8a3953a423fd2d9bce87ddee',
     },
 }
+UNIFIED_EXECUTABLES[27] = UNIFIED_EXECUTABLES[26]
 # The signed Direct dylib that both bundles of a step carry, by release step. The producers of Step 3.6.22 and
 # Step 3.6.23 stage it beside the bundles as well.
 DIRECT_DYLIBS = {
@@ -79,11 +83,13 @@ DIRECT_DYLIBS = {
     25: 'b70037ad452030078d937f974b178d9928739d70279d3987fe6dc845463ec7dc',
     26: '7a8dcbf30ade8711655badd621a4eca2067e94eb62cb1c5a37c5f12ff2910ddf',
 }
+DIRECT_DYLIBS[27] = DIRECT_DYLIBS[26]
 # {release step: installed predecessor step}. A release reads the installed trust through --step<N>, where N is this
 # table's entry: the kit's ul-s36p<N>/live and K-s36p<N>.macho.trustcache. Step 3.6.24 was held at NO-GO and never
 # installed, so Step 3.6.25 follows the installed Step 3.6.23 through the same --step23 as Step 3.6.24, not the step
-# before it. Step 3.6.26 follows the installed Step 3.6.25 (its Path B ESPs) through --step25.
-INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25}
+# before it. Step 3.6.26 follows the installed Step 3.6.25 (its Path B ESPs) through --step25, and Step 3.6.27 the installed
+# Step 3.6.26 through --step26.
+INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26}
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
@@ -111,6 +117,10 @@ ADDON_SOURCES = {
 # the stager owns outright; the carried vtenc-probe row only has its bytes swapped, so it stays under the gate.
 STAGER_OWNED = (GPU_UNIT, 'piano-direct-pure', 'piano-direct-metal', FASTRPC_UNIT)
 STAGER_UNITS = (*STAGER_OWNED, 'vtenc-probe')
+# From Step 3.6.27 on a carried unit can be dropped (--drop-unit): its rows leave the manifest, so the pad's userland installer
+# retires its receipt-tracked files (tooling/userland/install.sh: a receipt row the manifest no longer lists is retired when
+# unchanged). The first such unit is audio-pianomicns, the PianoMicNS HAL plug-in (owner 2026-12-13: removed).
+DROP_STEP = 27
 
 
 def unit_sources(manifest):
@@ -364,7 +374,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('predecessor', 'bundle_stage', 'bench_stage', 'out'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21, 22, 23, 24, 25, 26), default=16)
+    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27), default=16)
     parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
     parser.add_argument('--step19', type=Path, help='verified Step 3.6.19 predecessor kit for Step 3.6.20')
     parser.add_argument('--step20', type=Path, help='verified Step 3.6.20 predecessor kit for Step 3.6.21')
@@ -372,6 +382,7 @@ def main():
     parser.add_argument('--step22', type=Path, help='verified Step 3.6.22 predecessor kit for Step 3.6.23')
     parser.add_argument('--step23', type=Path, help='verified Step 3.6.23 predecessor kit for Steps 3.6.24 and 3.6.25')
     parser.add_argument('--step25', type=Path, help='verified Step 3.6.25 predecessor kit for Step 3.6.26')
+    parser.add_argument('--step26', type=Path, help='verified Step 3.6.26 predecessor kit for Step 3.6.27')
     parser.add_argument('--fastrpc-stage', type=Path, metavar='DIR',
                         help=f'Step 3.6.{FASTRPC_STEP} on: the _modver=1.0 FastRPC userland (SHA256SUMS inside) '
                         f'installed under {FASTRPC_DEST}')
@@ -381,6 +392,8 @@ def main():
                         help='Step 3.6.23 on: replace a carried signed bundle unit with DIR (a build.json beside it)')
     parser.add_argument('--accept-stale', action='append', default=[], metavar='UNIT=REASON',
                         help='Step 3.6.23 on: carry a unit whose sources changed, with the reason recorded')
+    parser.add_argument('--drop-unit', action='append', default=[], metavar='UNIT',
+                        help=f'Step 3.6.{DROP_STEP} on: leave a carried unit out of the release (its installed files are retired)')
     parser.add_argument('--carried-freeze', help='the commit the carried rows were built from '
                         '(default: the predecessor manifest\'s source_freeze)')
     args = parser.parse_args()
@@ -389,8 +402,14 @@ def main():
         parser.error(f'--rebuild-unit, --replace-bundle, --accept-stale and --carried-freeze start at Step 3.6.{FRESH_STEP}')
     replace_bundles = dict(split_pair(spec, '--replace-bundle') for spec in args.replace_bundle)
     accepted = dict(split_pair(spec, '--accept-stale') for spec in args.accept_stale)
-    overlap = (set(args.rebuild_unit) & set(replace_bundles)) | ((set(args.rebuild_unit) | set(replace_bundles)) & set(accepted))
-    if overlap or len(set(args.rebuild_unit)) != len(args.rebuild_unit):
+    if args.drop_unit and args.step < DROP_STEP:
+        parser.error(f'--drop-unit starts at Step 3.6.{DROP_STEP}')
+    dropped_units = set(args.drop_unit)
+    if dropped_units & set(STAGER_OWNED):
+        parser.error(f'--drop-unit: the stager owns {sorted(dropped_units & set(STAGER_OWNED))}')
+    overlap = (set(args.rebuild_unit) & set(replace_bundles)) | ((set(args.rebuild_unit) | set(replace_bundles)) & set(accepted)) \
+        | (dropped_units & (set(args.rebuild_unit) | set(replace_bundles) | set(accepted)))
+    if overlap or len(set(args.rebuild_unit)) != len(args.rebuild_unit) or len(dropped_units) != len(args.drop_unit):
         parser.error(f'a unit is rebuilt, replaced or accepted once: {sorted(overlap) or args.rebuild_unit}')
     if args.step >= 22 and (args.step not in UNIFIED_EXECUTABLES or args.step not in DIRECT_DYLIBS):
         # Several candidate producers can sit side by side in the staging volume: the release names its own.
@@ -534,6 +553,16 @@ def main():
     fastrpc_stage_rows, fastrpc_tools = fastrpc_rows(args.fastrpc_stage) if args.fastrpc_stage else ([], {})
     kept = [row for row in rows if not row[8].startswith((base + '/', f'{stage.GPU_ADDONS}/{BUNDLE}/'))
             and not (fastrpc_stage_rows and row[8].startswith(FASTRPC_DEST + '/'))]
+    dropped = {}
+    for row in kept:
+        if row[0] in dropped_units:
+            dropped.setdefault(row[0], []).append(row[8])
+    missing = sorted(dropped_units - set(dropped))
+    if missing:
+        parser.error(f'--drop-unit: no carried row has the unit {", ".join(missing)}')
+    kept = [row for row in kept if row[0] not in dropped_units]
+    for unit, dests in sorted(dropped.items()):
+        print(f'dropped {unit}: {len(dests)} carried row(s) leave the manifest: {", ".join(sorted(dests))}')
     by_unit = {}
     for row in kept:
         by_unit.setdefault(row[0], []).append(row[8])
@@ -638,7 +667,7 @@ def main():
     patches = sorted((REPO / 'tooling/metal/turnip-a830/mesa').glob('*.patch'))
     provenance = {'merge': {16: MERGE_91, 18: MERGE_101, 19: MERGE_103, 20: MERGE_114,
                             21: MERGE_127, 22: MERGE_132, 23: DIRECT_SOURCE_23, 24: DIRECT_SOURCE_24,
-                            25: DIRECT_SOURCE_25, 26: DIRECT_SOURCE_26}[args.step],
+                            25: DIRECT_SOURCE_25, 26: DIRECT_SOURCE_26, 27: DIRECT_SOURCE_27}[args.step],
                   'bundle_files': {name: digest(path) for name, path in bundle_files.items()},
                   'mach_o': macho, 'turnip': {'patches': {path.name: digest(path) for path in patches}}}
     if args.step >= 19:
@@ -674,6 +703,8 @@ def main():
                              **({'carried_freshness': report, 'rebuilt_carried': rebuilt}
                                 if args.step >= FRESH_STEP else {}),
                              **({'fastrpc_m197_tools': fastrpc_tools} if fastrpc_tools else {}),
+                             **({'dropped_carried': {unit: sorted(dests) for unit, dests in dropped.items()}}
+                                if args.step >= DROP_STEP else {}),
                              'untrusted': untrusted, 'untrusted_as_installed': len(untrusted),
                              'trust': {'path': 'kernel.macho.trustcache', 'sha256': stage.sha(trust),
                                        'predecessor_count': len(prior_hashes), 'count': len(installed),
