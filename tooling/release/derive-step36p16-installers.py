@@ -11,12 +11,19 @@ REPO = Path(__file__).resolve().parents[2]
 # {release step: installed predecessor step}: the step whose live stage the wrappers accept beside Step 3.6.15's and
 # whose ESP records the installer ledger check admits. Step 3.6.24 was held at NO-GO and never installed, so Step 3.6.25
 # follows the installed Step 3.6.23 as Step 3.6.24 does, not the step before it. Step 3.6.26 follows the installed
-# Step 3.6.25 (the Path B ESPs its pins name).
-INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25}
+# Step 3.6.25 (the Path B ESPs its pins name); Step 3.6.27 the installed Step 3.6.26.
+INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26}
 # From Step 3.6.26 on the forward ESP replaces its ADT and boot menu as well (compose-step36p16.py FORWARD_BOOT_STEP):
 # the installer's ESP check takes the four replaced payloads and the menu digests the composer pinned per unit.
 FORWARD_BOOT_STEP = 26
 MENU = 'EFI/UniXNU/unixnu.toml'
+# From Step 3.6.27 on (compose-step36p16.py INSTALLED_ROLLBACK_STEP): a kit may be for some units only (its pins name them; the
+# launcher refuses the others), a unit may carry a registered candidate selector that the wrapper's --with-selector writes to
+# boot_a in the install's maintenance session (default: the unit's current signed boot_a, as before), and the wrapper removes
+# the PianoMicNS HAL plug-in the release no longer stages (its receipt rows are retired by the userland apply; the bundle
+# directory is then deleted and its absence read back).
+UNIT_SCOPE_STEP = 27
+MICNS = '/Library/Audio/Plug-Ins/HAL/PianoMicNS.driver'
 
 
 def replace_once(text, pattern, value):
@@ -34,7 +41,7 @@ def bind_forward_boot(body, pins, step, previous):
     body = replace_once(body, r'^assert record\["step36"\]\["replaced"\] == \[root, root \+ "\.trustcache"\]$',
                         'assert record["step36"]["replaced"] == sorted([root, root + ".adt", root + ".trustcache", '
                         f'"{MENU}"])')
-    menus = {pad: pins['pads'][pad]['menu_sha256'] for pad in ('pad1', 'pad2')}
+    menus = {pad: pins['pads'][pad]['menu_sha256'] for pad in sorted(pins['pads'])}
     body = replace_once(body, r'^assert record\["files"\]\["EFI/UniXNU/unixnu\.toml"\] == '
                         r'\{[^\n]*\}\[record\["pad"\]\]$',
                         f'assert record["files"]["{MENU}"] == {menus!r}[record["pad"]]')
@@ -118,6 +125,77 @@ def bind_recovery(body, pins, alternate_step):
     return body
 
 
+def bind_unit_scope(body, pins, step):
+    """The launcher of a kit for some units: refuse the others, and take the candidate selector on PIANO_WITH_SELECTOR=1."""
+    pads = sorted(pins['pads'])
+    body = replace_once(body, r'^PAD=\$\{1:\?pad1\|pad2\}; ACTION=.*$', lambda_line := re.search(
+        r'^PAD=\$\{1:\?pad1\|pad2\}; ACTION=.*$', body, re.MULTILINE)[0] + f'''
+case $PAD in {"|".join(pads)}) ;; *) echo "Step 3.6.{step} is a kit for {" and ".join(pads)} only, not $PAD" >&2; exit 2;; esac''')
+    selectors = {pad: entry['selector_v2'] for pad, entry in pins['pads'].items() if entry.get('selector_v2')}
+    rows = ''.join(f'''
+    {pad}) BOOT={s["signed"]["image"]}; BOOT_SHA={s["signed"]["sha256"]}
+          UNSIGNED={s["unsigned"]["image"]}; UNSIGNED_SHA={s["unsigned"]["sha256"]};;''' for pad, s in sorted(selectors.items()))
+    boot = re.search(r'^BOOT=boot-piano-selector-s36p\d+-v12-\$PAD-signed\.img$', body, re.MULTILINE)[0]
+    return replace_once(body, '^' + re.escape(boot) + '$', boot + f'''
+# --with-selector (the wrapper passes PIANO_WITH_SELECTOR=1): the install's maintenance session writes the unit's registered
+# candidate selector to boot_a (backup first, whole-partition read-back) instead of its current signed boot_a; every boot_a
+# check of the preflight then reads the candidate. Default (0): boot_a keeps the bytes the unit runs.
+if [[ ${{PIANO_WITH_SELECTOR:-0}} == 1 ]]; then
+  case $PAD in{rows}
+    *) echo "--with-selector: no candidate selector is registered for $PAD in this kit" >&2; exit 2;;
+  esac
+  echo "boot_a: candidate selector $BOOT (${{BOOT_SHA:0:16}}), --with-selector"
+fi''')
+
+
+def bind_wrapper_scope(wrapper, pad, release, step, pins):
+    """The wrapper's --with-selector flag and the PianoMicNS removal after the userland apply."""
+    wrapper = replace_once(wrapper, r'^case "\$\{1:---run\}:\$#" in\n.*?^esac\n', f'''MODE=--run; WITH_SELECTOR=0
+for arg in "$@"; do
+    case $arg in
+        --check|--run) MODE=$arg ;;
+        --with-selector) WITH_SELECTOR=1 ;;
+        *) printf 'Usage: %s [--check | --run] [--with-selector]\\n' "$0" >&2; exit 64 ;;
+    esac
+done
+# --with-selector: boot_a also gets the registered candidate selector (default off: boot_a keeps the unit's current image).
+export PIANO_WITH_SELECTOR=$WITH_SELECTOR
+[[ $MODE != --check ]] || exec /bin/bash "$KIT/chain-{release}-{pad}.sh" --check
+''') if False else wrapper
+    block = re.search(r'^case "\$\{1:---run\}:\$#" in\n(?:.*\n)*?^esac\n', wrapper, re.MULTILINE)
+    assert block, 'the wrapper has no argument block'
+    wrapper = wrapper[:block.start()] + f'''MODE=--run; WITH_SELECTOR=0
+for arg in "$@"; do
+    case $arg in
+        --check|--run) MODE=$arg ;;
+        --with-selector) WITH_SELECTOR=1 ;;
+        *) printf 'Usage: %s [--check | --run] [--with-selector]\\n' "$0" >&2; exit 64 ;;
+    esac
+done
+# --with-selector: boot_a also gets the registered candidate selector (default off: boot_a keeps the unit's current image).
+export PIANO_WITH_SELECTOR=$WITH_SELECTOR
+[[ $MODE != --check ]] || exec /bin/bash "$KIT/chain-{release}-{pad}.sh" --check
+''' + wrapper[block.end():]
+    applied = '\'" < "$SECRET" | tee "$RUN_DIR/userland-apply.log"\n'
+    assert wrapper.count(applied) == 1, 'the wrapper has no userland apply'
+    wrapper = wrapper.replace(applied, applied + f'''
+# Step 3.6.{step} no longer stages the PianoMicNS HAL plug-in: the apply above retired its receipt rows; the bundle directory goes
+# too, and its absence is read back (the reboot below restarts coreaudiod without it).
+/tmp/pssh.sh {pad} "sudo -S -p '' /bin/bash -c '
+set -euo pipefail
+D={MICNS}
+if [[ -e \\$D || -L \\$D ]]; then /bin/rm -rf -- \\"\\$D\\"; echo \\"removed \\$D\\"; else echo \\"\\$D was absent\\"; fi
+test ! -e \\"\\$D\\"
+'" < "$SECRET" | tee "$RUN_DIR/pianomicns-remove.log"
+''')
+    final = re.search(r'^echo "== \$\(date \'\+%F %T %Z\'\) [^\n]*DISK INSTALL \+ VERIFY PASS: \$RUN_DIR =="$', wrapper, re.MULTILINE)
+    assert final, 'the wrapper has no final PASS line'
+    wrapper = wrapper[:final.start()] + f'''if /tmp/pssh.sh {pad} 'test ! -e {MICNS}'; then echo "PianoMicNS.driver absent on the installed system"
+else echo "WARN: {MICNS} is present after the install ($RUN_DIR/pianomicns-remove.log)"; fi
+''' + wrapper[final.start():]
+    return wrapper
+
+
 def shell_write(path, text):
     path.write_text(text)
     subprocess.run(['/bin/bash', '-n', path], check=True)
@@ -162,7 +240,7 @@ def main():
         live_pins += f'; LIVE_SUMS_{alternate_step}={other_live_sum}'
     body, count = re.subn(r'LIVE_SUMS=[0-9a-f]{64}[^\n]*',
                          live_pins, body)
-    assert count == len(pins['pads'])
+    assert count == len(prior['pads'])
     payloads = 'trust' if step == 16 else 'KC and trust'
     body = replace_once(body, r'Step 3\.6\.\d+ (?:KC and )?trust over the pinned Step 3\.6\.\d+ ESP',
                         f'Step 3.6.{step} {payloads} over the pinned Step 3.6.{previous} ESP')
@@ -197,6 +275,8 @@ def main():
     if alternate_step:
         body = bind_recovery(body, pins, alternate_step)
         body = body.replace('${LIVE_SUMS:0:16}', '${LIVE_SUMS:0:16}' + f' or ${{LIVE_SUMS_{alternate_step}:0:16}}')
+    if step >= UNIT_SCOPE_STEP:
+        body = bind_unit_scope(body, pins, step)
     shell_write(kit / f'install-{release}.sh', body)
 
     wrapper_dir = out / 'scripts'
@@ -219,6 +299,8 @@ case "${{1:---run}}:$#" in
 esac
 [[ ${{PIANO_TEST_NO_REAL_DEVICE:-0}} != 1 ]] || {{ echo 'Host-only mode is active.' >&2; exit 1; }}''')
         wrapper = require_live_stage(wrapper, pad, previous, alternate_step)
+        if step >= UNIT_SCOPE_STEP:
+            wrapper = bind_wrapper_scope(wrapper, pad, release, step, pins)
         shell_write(wrapper_dir / f'run-{pad}-{release}-install.sh', wrapper)
 
 
