@@ -378,6 +378,8 @@ public:
     QueueStats queue_stats() const;
     // Nonblocking for process exit, including when a GPU wait is stuck.
     std::optional<ComputeStats> try_compute_stats() const;
+    // Process-lifetime Metal singletons have no Engine destructor at exit.
+    void report_gpu_timing() const;
 
 private:
     explicit Engine(std::unique_ptr<detail::EngineState> state);

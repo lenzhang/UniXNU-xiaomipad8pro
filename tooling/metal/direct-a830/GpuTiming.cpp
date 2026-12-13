@@ -1,0 +1,200 @@
+/* SPDX-License-Identifier: MIT */
+#include "GpuTiming.hpp"
+#include "RegisterPack.hpp"
+
+#include <algorithm>
+#include <cinttypes>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+
+namespace piano::a830::detail::timing {
+
+unsigned mode()
+{
+    static const unsigned value = [] {
+        const char* option = std::getenv("PIANO_DIRECT_GPU_TIMING");
+        return option && !strcmp(option, "1") ? 1u : option && !strcmp(option, "2") ? 2u : 0u;
+    }();
+    return value;
+}
+
+bool instrument(unsigned mode, GpuRange samples, std::span<const uint32_t> primary,
+                std::span<const uint32_t> preamble, size_t max_words,
+                std::vector<uint32_t>& output, Batch& batch)
+{
+    if (!mode)
+        return false;
+    // Mesa cecc0e96d, tu_query_pool.cc (CmdWriteTimestamp2 and
+    // emit_counter_barrier). REG_TO_MEM waits for ME, not for the SPs.
+    // The A830 register is a dword index, 0x8e7 rather than A6/7's 0x980.
+    const uint32_t control = CP_REG_TO_MEM_0_REG(__CP_ALWAYS_ON_COUNTER<A8XX>({}).reg) |
+                             CP_REG_TO_MEM_0_CNT(2) | CP_REG_TO_MEM_0_64B;
+    output.clear();
+    batch.points.clear();
+    auto stamp = [&](Point point) {
+        const auto dst = samples.address + batch.points.size() * sizeof(uint64_t);
+        batch.points.push_back(point);
+        output.insert(output.end(), {pm4_pkt7_hdr(CP_REG_TO_MEM, 3), control, uint32_t(dst), uint32_t(dst >> 32)});
+    };
+    auto idle = [&] {
+        stamp(Point::before_idle);
+        output.insert(output.end(), {pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0), pm4_pkt7_hdr(CP_BARRIER, 1), 1u});
+        stamp(Point::idle);
+    };
+
+    // The preamble is normally a shared nested IB. Inline its validated
+    // contents here so that each of its waits gets private destinations.
+    Packet packet{};
+    if (!read_packet(primary, packet) || packet.register_write || packet.id != CP_INDIRECT_BUFFER ||
+        packet.payload.size() != 3 || packet.payload[2] != preamble.size())
+        throw std::logic_error("missing compute preamble");
+    stamp(Point::start);
+    bool running = false;
+    size_t launches = 0;
+    for (auto stream : {preamble, primary}) {
+        while (!stream.empty()) {
+            const auto* begin = stream.data();
+            if (!read_packet(stream, packet))
+                throw std::logic_error("invalid packet in timing stream");
+            const auto op = packet.register_write ? UINT32_MAX : packet.id;
+            const bool event = op == CP_EVENT_WRITE7 && packet.payload.size() == 1;
+            const bool flush = event && packet.payload[0] == CACHE_FLUSH7;
+            const bool cache = op == CP_CCHE_INVALIDATE || flush ||
+                (event && (packet.payload[0] == CACHE_CLEAN || packet.payload[0] == CACHE_INVALIDATE7));
+            const bool launch = op == CP_EXEC_CS || op == CP_EXEC_CS_INDIRECT;
+            if (op == CP_WAIT_FOR_IDLE) {
+                idle();
+                running = false;
+            } else {
+                // The production tail is FLUSH + CLEAN(writeback), without a
+                // WFI. Drain the last group here even in mode 1. Never move
+                // the completion writeback ahead of an outstanding CP store.
+                if (flush && running) {
+                    idle();
+                    running = false;
+                }
+                if (cache)
+                    stamp(Point::before_cache);
+                if (launch)
+                    stamp(Point::launch);
+                output.insert(output.end(), begin, stream.data());
+                if (launch) {
+                    ++launches;
+                    stamp(Point::issued);
+                    running = true;
+                    if (mode == 2) {
+                        idle();
+                        running = false;
+                    }
+                }
+                if (cache)
+                    stamp(flush ? Point::end : Point::cache);
+                if (flush)
+                    output.push_back(pm4_pkt7_hdr(CP_WAIT_MEM_WRITES, 0));
+            }
+            if (output.size() > max_words || batch.points.size() > samples.bytes / sizeof(uint64_t))
+                return false;
+        }
+    }
+    if (batch.points.back() != Point::end || launches != batch.shaders.size())
+        throw std::logic_error("incomplete compute timing stream");
+    return samples.contains(samples.address, batch.points.size() * sizeof(uint64_t), 8);
+}
+
+namespace {
+constexpr double ticks_per_us = 19.2;
+double ms(uint64_t ticks) { return ticks / (1000 * ticks_per_us); }
+
+// Turnip exposes 48 significant bits. Accept wrap but never turn a
+// reset/backwards sample into a multi-month shader or idle interval.
+constexpr uint64_t period = UINT64_C(1) << 48;
+uint64_t delta(uint64_t a, uint64_t b) { return (b - a) & (period - 1); }
+}
+
+void Summary::add(const Batch& batch, std::span<const uint64_t> ticks)
+{
+    if (ticks.size() != batch.points.size() || ticks.empty() ||
+        batch.points.front() != Point::start || batch.points.back() != Point::end)
+        throw std::logic_error("invalid timing sample range");
+    for (size_t i = 1; i < ticks.size(); ++i) {
+        if (delta(ticks[i - 1], ticks[i]) >= period / 2) {
+            ++invalid;
+            return;
+        }
+    }
+    if (!delta(ticks.front(), ticks.back())) {
+        ++invalid;
+        return;
+    }
+    if (ibs) {
+        const auto elapsed = delta(previous_end, ticks.front());
+        if (elapsed < period / 2) {
+            gap += elapsed;
+            span += elapsed;
+        }
+    }
+    ++ibs;
+    previous_end = ticks.back();
+    span += delta(ticks.front(), ticks.back());
+
+    size_t next = 0, first = 0;
+    uint64_t group_ticks = 0;
+    for (size_t i = 1; i < ticks.size(); ++i) {
+        const auto elapsed = delta(ticks[i - 1], ticks[i]);
+        const auto point = batch.points[i];
+        if (point == Point::cache || point == Point::end)
+            cache += elapsed;
+        else if (next != first)
+            group_ticks += elapsed;
+        if (point == Point::launch) {
+            ++rows[batch.shaders.at(next++)].launches;
+        } else if (point == Point::idle) {
+            if (next == first) {
+                idle += elapsed;
+                continue;
+            }
+            // A group has one observed completion. Charge its duration
+            // once to the final shader and flag every participant.
+            if (next - first > 1)
+                for (size_t j = first; j < next; ++j)
+                    ++rows[batch.shaders[j]].pipelined;
+            auto& row = rows[batch.shaders[next - 1]];
+            row.spans.push_back(group_ticks);
+            row.ticks += group_ticks;
+            row.drain += elapsed;
+            shader += group_ticks;
+            drain += elapsed;
+            first = next;
+            group_ticks = 0;
+        }
+    }
+}
+
+void Summary::print(FILE* out, unsigned mode, uint64_t completed, size_t limit)
+{
+    fprintf(out, "direct-gpu-timing\tmode=%u\tib_count=%" PRIu64 "\tcompleted=%" PRIu64
+            "\tinvalid=%" PRIu64 "\tskipped=%" PRIu64 "\tspan_ticks=%" PRIu64 "\tspan_ms=%.6f"
+            "\tinter_ib_gap_ms=%.6f\tshader_ms=%.6f\tshader_drain_ms=%.6f\tcache_ms=%.6f"
+            "\tother_wfi_ms=%.6f\tattribution=%s\n",
+            mode, ibs, completed, invalid, completed - ibs - invalid, span, ms(span), ms(gap),
+            ms(shader), ms(drain), ms(cache), ms(idle), mode == 2 ? "dispatch" : "group_last");
+    fprintf(out, "shader_hash\tunits\tregs\tshared_bytes\tlaunches\ttotal_gpu_ms\tmean_us\tp50_us"
+                 "\tmax_us\tpipelined_group_launches\tmeasured_groups\tdrain_ms\n");
+    std::vector<decltype(rows)::value_type*> sorted;
+    for (auto& entry : rows)
+        sorted.push_back(&entry);
+    std::stable_sort(sorted.begin(), sorted.end(), [](auto a, auto b) { return a->second.ticks > b->second.ticks; });
+    for (size_t i = 0; i < std::min(limit, sorted.size()); ++i) {
+        auto& [key, row] = *sorted[i];
+        auto& spans = row.spans;
+        std::sort(spans.begin(), spans.end());
+        const size_t n = spans.size();
+        fprintf(out, "%016" PRIx64 "\t%u\t%u\t%u\t%" PRIu64 "\t%.6f\t%.3f\t%.3f\t%.3f\t%" PRIu64
+                     "\t%zu\t%.6f\n", key.hash, key.units, key.regs, key.shared, row.launches, ms(row.ticks),
+                n ? row.ticks / ticks_per_us / n : 0, n ? spans[(n - 1) / 2] / ticks_per_us : 0,
+                n ? spans.back() / ticks_per_us : 0, row.pipelined, n, ms(row.drain));
+    }
+}
+
+} // namespace piano::a830::detail::timing

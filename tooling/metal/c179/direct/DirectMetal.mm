@@ -68,6 +68,9 @@ extern "C" id native_bridge_metal_open_direct(io_service_t service, uint64_t reg
             if (!state->device)
                 return nil;
             gDirectDeviceState = state.release();
+            const char* timing = std::getenv("PIANO_DIRECT_GPU_TIMING");
+            if (timing && (!strcmp(timing, "1") || !strcmp(timing, "2")))
+                std::atexit([] { gDirectDeviceState->backend->compute->report_gpu_timing(); });
             const char* stats = std::getenv("PIANO_METAL_DIRECT_STATS");
             gDirectDeviceState->statsEnabled = stats && strcmp(stats, "1") == 0;
             if (gDirectDeviceState->statsEnabled) {
