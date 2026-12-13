@@ -61,7 +61,7 @@ PrivateMemoryLayout private_memory_layout(uint8_t item_units);
 // private scratch, ray queries and CP indirect parameter reads.
 inline bool can_pipeline(const piano_direct_shader& shader, bool indirect)
 {
-    return !indirect && !shader.private_item_units && !shader.uses_ray_intersection &&
+    return !indirect && !shader.drain_tile_exports && !shader.private_item_units && !shader.uses_ray_intersection &&
            !shader.blas_slots && !shader.tlas_slots &&
            shader.instruction_units <= shader.instruction_cache_units;
 }

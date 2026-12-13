@@ -129,6 +129,7 @@ Shader make_shader(uint32_t seed, size_t bytes)
     meta.bindless_samplers = 1;
     meta.bindless_images = 1;
     meta.partition_axis = 3;
+    meta.drain_tile_exports = 1;
     meta.intervals.count = 3;
     meta.intervals.root[7] = 3;
     meta.intervals.root[2] = UINT8_MAX;
@@ -143,7 +144,8 @@ Shader make_shader(uint32_t seed, size_t bytes)
 // Every field of the metadata; binary is compared by the caller.
 bool same_meta(const piano_direct_shader& a, const piano_direct_shader& b)
 {
-    return a.partition_axis == b.partition_axis && a.unused_bindings == b.unused_bindings &&
+    return a.drain_tile_exports == b.drain_tile_exports &&
+           a.partition_axis == b.partition_axis && a.unused_bindings == b.unused_bindings &&
            !std::memcmp(a.isam_prefix_words, b.isam_prefix_words, sizeof(a.isam_prefix_words)) &&
            !std::memcmp(&a.intervals, &b.intervals, sizeof(a.intervals)) &&
            a.binary_bytes == b.binary_bytes && a.instruction_units == b.instruction_units &&
