@@ -99,11 +99,19 @@ IboTable pack_ibo_table(const Dispatch& dispatch);
 RootTable pack_roots(const Dispatch& dispatch);
 std::vector<uint32_t> build_preamble();
 std::vector<uint32_t> build_dispatch(const Dispatch& dispatch);
-void append_dispatch(std::vector<uint32_t>& words, const Dispatch& dispatch, DispatchFraming framing);
+// Packed values from one ordinary direct CS launch in this primary IB.
+// No descriptor contents, UBOs or launch dimensions are inherited.
+struct ComputeState {
+    std::array<uint64_t, 17> values{};
+    bool valid = false;
+};
+ComputeState append_dispatch(std::vector<uint32_t>& words, const Dispatch& dispatch, DispatchFraming framing,
+                             const ComputeState& previous = {});
 void append_blit_call(std::vector<uint32_t>& words, GpuRange ib, GpuRange preamble,
                       GpuRange writeback, uint32_t tag, DispatchFraming framing);
 bool validate_preamble(std::span<const uint32_t> words);
 bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& dispatch,
-                       std::span<const uint32_t> argument_table, DispatchFraming framing = {});
+                       std::span<const uint32_t> argument_table, DispatchFraming framing = {},
+                       const ComputeState& previous = {});
 
 } // namespace piano::a830::detail

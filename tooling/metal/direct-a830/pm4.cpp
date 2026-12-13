@@ -134,7 +134,6 @@ auto shader_registers(const Dispatch& d)
                             v.local[1] % 4 == 0 ? 5 :
                             v.local[1] % 2 == 0 ? 9 : 17;
     return std::array{
-        SP_UPDATE_CNTL(A8XX, .cs_state = true),
         SP_CS_CONST_CONFIG(A8XX, .constlen = v.constlen, .enabled = true),
         A6XX_SP_CS_CONFIG(.bindless_tex = bool(v.bindless_textures),
                           .bindless_samp = bool(v.bindless_samplers),
@@ -542,7 +541,8 @@ void append_blit_call(std::vector<uint32_t>& words, GpuRange ib, GpuRange preamb
         end_batch_work(out, writeback, tag);
 }
 
-void append_dispatch(std::vector<uint32_t>& words, const Dispatch& d, DispatchFraming framing)
+ComputeState append_dispatch(std::vector<uint32_t>& words, const Dispatch& d, DispatchFraming framing,
+                             const ComputeState& previous)
 {
     if (!valid_layout(d))
         throw std::invalid_argument("A830 dispatch dimensions or GPU addresses are out of range");
@@ -556,13 +556,22 @@ void append_dispatch(std::vector<uint32_t>& words, const Dispatch& d, DispatchFr
     }
     const bool pipelined = framing.pipelined(d);
     begin_batch_work(out, d.preamble, framing, pipelined);
-    // Turnip programs SP_MODE_CNTL at init. For adjacent independent CS
-    // launches leave it unchanged and start with tu6_emit_cs_config's
-    // SP_UPDATE_CNTL.cs_state. Reload the CS registers, roots and constants.
     if (!pipelined)
         out.reg(compute_mode());
-    for (auto reg : shader_registers(d))
-        out.reg(reg);
+    // A8XX SP_UPDATE_CNTL clears pending LOAD_STATE6 loads (a6xx.xml).
+    // Always issue it. tu6_emit_cs_config binds ordinary context registers
+    // separately from tu_dispatch's per-launch constants and NDRANGE.
+    // Compare the packed fields, including both halves of each address.
+    out.reg(SP_UPDATE_CNTL(A8XX, .cs_state = true));
+    ComputeState next;
+    next.valid = !framing.last && can_pipeline(d.shader, d.indirect.address != 0);
+    const auto regs = shader_registers(d);
+    static_assert(regs.size() == next.values.size());
+    for (size_t i = 0; i < regs.size(); ++i) {
+        next.values[i] = regs[i].value;
+        if (!pipelined || !previous.valid || previous.values[i] != regs[i].value)
+            out.reg(regs[i]);
+    }
     if (d.descriptors.address)
         append_bindless_root(words, tex::BindPoint::Compute, 0, d.descriptors);
 
@@ -623,10 +632,12 @@ void append_dispatch(std::vector<uint32_t>& words, const Dispatch& d, DispatchFr
 
     if (framing.last)
         end_batch_work(out, d.writeback, d.tag);
+    return next;
 }
 
 bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d,
-                       std::span<const uint32_t> argument_table, DispatchFraming framing)
+                       std::span<const uint32_t> argument_table, DispatchFraming framing,
+                       const ComputeState& previous)
 {
     if (!valid_layout(d) ||
         !std::ranges::equal(argument_table, pack_arguments(d)))
@@ -656,9 +667,15 @@ bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d,
     }
     if (!framing.pipelined(d) && !in.reg(compute_mode()))
         return false;
-    for (auto reg : shader_registers(d))
-        if (!in.reg(reg))
+    if (!in.reg(SP_UPDATE_CNTL(A8XX, .cs_state = true)))
+        return false;
+    const auto regs = shader_registers(d);
+    for (size_t i = 0; i < regs.size(); ++i) {
+        if (framing.pipelined(d) && previous.valid && regs[i].value == previous.values[i])
+            continue;
+        if (!in.reg(regs[i]))
             return false;
+    }
     if (d.descriptors.address && !in.reg(bindless_root(tex::BindPoint::Compute, 0, d.descriptors.address)))
         return false;
 
