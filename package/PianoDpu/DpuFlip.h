@@ -1540,8 +1540,10 @@ class Flipper {
       if (!troubled("the flip back to the boot framebuffer was late", "it latched at its second flush", true))
         return r.result = quarantined() ? kPianoDpuFlipIndeterminate : r.result;
     } else if (!l.ok) {
-      if (l.readback) revert("the flip back to the boot framebuffer did not read back");
-      else if (toBootDropped(l)) {
+      if (l.readback) {
+        revert("the flip back to the boot framebuffer did not read back");
+        if (quarantined()) return r.result = kPianoDpuFlipIndeterminate;   // the boot framebuffer is not known to be on the panel
+      } else if (toBootDropped(l)) {
         r.result = scalerStaged || videoStaged || quarantined() ? kPianoDpuFlipIndeterminate : kPianoDpuFlipLatch;
         return r.result;
       }
