@@ -2,10 +2,11 @@
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // ProportionalJunction.h and Governor's proportional path: the stage table anchored on the step ladder's 95 C trip and its
 // piano-cpufreq-hot shift, the curve on both Oryon OPP tables, the dynamics on elapsed time (a tau 1 s EMA of the reading in
-// both directions, 400 ms hold, 400 permille/s slew, 3 C deadband) at a 5 ms and a 100 ms poll, package coupling, a lost
-// reading, the A/B switch, the 74 <-> 99 C swing of one Prime thread as the pad2 trace showed it and sustained heat (Serious,
-// the clamp), and a plant model of the SoC: an 8-core sustained load (~200 C/s junction self-heating, a lagging TSENS reading)
-// under the step-wise ladder and the loop, and a single-thread burst under 95 C.
+// both directions for Fair and Serious; the reading itself at once from Critical's entry, and on a ramp from Fair's entry; a
+// 400 ms hold, 400 permille/s slew, 3 C deadband) at a 5 ms and a 100 ms poll, package coupling, a lost reading, the A/B
+// switch, the 74 <-> 99 C swing of one Prime thread as the pad2 trace showed it, sustained heat (Serious, the clamp in the
+// same update as the reading) and a ramp, and a plant model of the SoC: an 8-core sustained load (~200 C/s junction
+// self-heating, a lagging TSENS reading) under the step-wise ladder and the loop, and a single-thread burst under 95 C.
 #include "Cluster.h"
 #include "Schedutil.h"
 #include <cstdio>

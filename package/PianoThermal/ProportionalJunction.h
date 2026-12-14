@@ -29,23 +29,30 @@
 //
 // Dynamics, all on elapsed milliseconds, never on poll counts (the sensor poll runs every 5 ms near a trip, every 100 ms on the
 // governor's clock tier, 250 ms / 1 s cool):
-//   - the control temperature follows the reading with tau = 1 s in both directions, a true EMA (bilinear step
-//     2 dt / (2 tau + dt), which compounds to the same 1 s tau at a 5 ms and a 100 ms poll; the reference's 100 ms tick and
-//     coolDecayDiv 10). It does not snap to a spike: the hottest cpu-* zone of one Prime thread swings 74 <-> 99 C within 0.5 s
-//     (the 2026-12-14 Step 3.6.31 pad2 trace), and with heating at once the control sat peak-held at 92-99 C, in Fair, where
-//     the release could not reach it (Geekbench CPU 1598/5948 against the ladder's 1664/6548 in the same boot, the ladder
+//   - for Fair and Serious the control temperature follows the reading with tau = 1 s in both directions, a true EMA (bilinear
+//     step 2 dt / (2 tau + dt), which compounds to the same 1 s tau at a 5 ms and a 100 ms poll; the reference's 100 ms tick
+//     and coolDecayDiv 10). It does not snap to a spike: the hottest cpu-* zone of one Prime thread swings 74 <-> 99 C within
+//     0.5 s (the 2026-12-14 Step 3.6.31 pad2 trace), and with heating at once the control sat peak-held at 92-99 C, in Fair,
+//     where the release could not reach it (Geekbench CPU 1598/5948 against the ladder's 1664/6548 in the same boot, the ladder
 //     comparing the same raw reading with a trip it never reached). Tracked with tau = 1 s the control sits near the swing's
-//     mean (850..881 C on that swing as a square wave). The price is a slower first cut on a fast all-core ramp (the plant
-//     model of tests/junction_host.cpp);
+//     mean (849..881 deci-C, 84.9..88.1 C, on that swing as a square wave);
+//   - Critical and the Clamp are on the raw reading at once: from Critical's entry up the control is the reading itself in the
+//     same update (the EMA and the reading, whichever is hotter), decaying from that peak with the same tau, so a reading at or
+//     over 101.0 / 104.5 C cuts in that update, no slew and no tau behind a fast ramp. An 8-core load heats the junction at
+//     ~200 C/s: on the EMA alone the plant model of tests/junction_host.cpp read 129.4 C before the first cut, and with the
+//     reading taken from Critical's entry alone still 105.5 C and the clamp OPP (the EMA sat 23 C behind while the reading
+//     crossed Fair and Serious in 75 ms). So a ramp takes the reading from Fair's entry as well, where the step ladder's own
+//     trip is: a reading that has risen for 300 ms with no flat spell of 100 ms is an all-core ramp, not a burst (the swing
+//     steps up within a poll and holds or falls back), and the model turns under the clamp entry again (104.0 C, no clamp);
 //   - every lower ceiling applies in the same update as the control temperature's rise (no slew, no hold on the way down);
 //   - after any downward clamp the ceiling holds 400 ms; then it rises at most 400 permille/s, and inside a stage only once
 //     the control temperature is 3.0 C under the peak anchor (or under the stage's release point);
 //   - a stage steps down one at a time, under its release point and only once the ceiling reached that stage's top;
 //   - the package coupling's cap drops at once and rises at the same 400 permille/s when the other domain leaves Critical.
-// Deviations from the reference: the stage table above (its 80/88/95/102 C entries throttle a single-thread burst); a
-// stage escalation never raises the ceiling; time-based instead of 100 ms ticks; the coupling takes the lower ceiling whichever
-// domain is Critical and is slew-limited on release; the clamp may also be entered under criticalEnter when a zone's stock
-// passive trip forces it.
+// Deviations from the reference: the stage table above (its 80/88/95/102 C entries throttle a single-thread burst); the control
+// is an EMA under Critical's entry and the reading itself from there; a stage escalation never raises the ceiling; time-based
+// instead of 100 ms ticks; the coupling takes the lower ceiling whichever domain is Critical and is slew-limited on release;
+// the clamp may also be entered under criticalEnter when a zone's stock passive trip forces it.
 #ifndef PIANO_THERMAL_PROPORTIONAL_JUNCTION_H
 #define PIANO_THERMAL_PROPORTIONAL_JUNCTION_H
 #include <stdint.h>
