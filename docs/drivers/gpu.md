@@ -300,7 +300,10 @@ and the switch off (`machdep.piano_surface_fence=0`, boot arg `piano-surface-fen
 the table never saw or an unmanifested clients' fence leave the ring's newest fence (or the ticket) exactly as before. Its counters:
 the display's period line `surface fence: <hits> ... <unknown surfaces> ... <kept>` beside the unchanged GPU-wait line
 (`fGpuWaitMaxNs`, `fGpuTimeouts`), and the GPU's `machdep.piano_gpu_busy` line `surface fence: <switch> records .. unmanifested ..
-queries .. matched .. raised ..`, so one RAM boot reads the before and after with the sysctl as the A/B arm. Host tests:
+queries .. matched .. raised ..`, so one RAM boot reads the before and after with the sysctl as the A/B arm. At flip time, each
+hit-picked job re-queries the same surface page (`NativeAdrenoSurfaceFenceCheck`) and appends `check: early .. (max distance ..)
+advanced .. unknown ..` to that period line (plus one `surface fence EARLY:` line per period if any unretired pre-PROGRAM writer
+appears) to verify no early flips without a camera. Host tests:
 `SurfaceFenceTests.h` (`test_userclient --surface-fence`), `gop_surface_fence_host.cpp`, `test_gop_surface_fence.py`. Not yet proved on
 the tablet.
 
