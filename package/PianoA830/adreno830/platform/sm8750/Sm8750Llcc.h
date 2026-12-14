@@ -120,6 +120,14 @@ typedef struct {
     void (*surveyed)(void *cookie, const Sm8750Llcc *llcc);  /* optional, before any mutation */
 } Sm8750LlccIo;
 
+/* The read-only audit maps this block's window instead of `block`. The broadcast-AND window (0x26c00000) is not granted to
+ * the piano guest: its first load aborted pad2 (2026-12-14). An AND-view request is served from the broadcast-OR word at the same
+ * offset, so the OR==AND admission passes on the alias; the real AND view stays with EnableGpu's ACT_COMPLETE polls. */
+static inline unsigned Sm8750LlccReadbackBlock(unsigned block)
+{
+    return block == Sm8750LlccBroadcastAnd ? Sm8750LlccBroadcastOr : block;
+}
+
 /* Read-only first-use evidence. Uses the same offsets and admission checks as EnableGpu and never grants routing. */
 Sm8750LlccStatus Sm8750LlccInspectGpu(const Sm8750LlccIo *, Sm8750Llcc *);
 

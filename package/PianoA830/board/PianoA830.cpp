@@ -1046,8 +1046,15 @@ int gpuLlccRead(void *cookie, unsigned block, uint32_t offset, uint32_t *value)
   if (stopped) return 1;
   constexpr uint64_t bases[] = {Sm8750LlccChannel0Phys, Sm8750LlccBroadcastOrPhys, Sm8750LlccBroadcastAndPhys};
   if (block >= Sm8750LlccBlocks || offset >= Sm8750LlccWindowBytes || (offset & 3)) return 1;
-  const uint64_t pa = bases[block] + offset;
+  // The broadcast-AND window (0x26c00000) is not granted to this guest: its first load aborted pad2
+  // (REA-llcc-readback-crash-1214). An AND-view request reads the broadcast-OR word at the same offset and says so.
+  const unsigned served = Sm8750LlccReadbackBlock(block);
+  const char *const view = served == block ? "" : " and=or-served";
+  const uint64_t pa = bases[served] + offset;
   const uint64_t page = pa & ~0xfffull;
+  // Stage-2 access can fault before the load returns. Keep the attempted word in the console, before the map too, so a death
+  // anywhere in the access names the address.
+  IOLog("PianoA830: GPU LLCC readback PRE pa=%#llx%s\n", (unsigned long long)pa, view);
   IODeviceMemory *memory = IODeviceMemory::withRange(page, 0x1000);
   IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
   OSSafeReleaseNULL(memory);
@@ -1057,12 +1064,10 @@ int gpuLlccRead(void *cookie, unsigned block, uint32_t offset, uint32_t *value)
     stopped = true;
     return 1;
   }
-  // Stage-2 access can fault before the load returns. Keep the last attempted word in the console.
-  IOLog("PianoA830: GPU LLCC readback PRE pa=%#llx\n", (unsigned long long)pa);
   const uintptr_t word = va + (pa - page);
   __asm__ volatile("ldr %w0, [%1]" : "=r"(*value) : "r"(word) : "memory");
   map->release();
-  IOLog("PianoA830: GPU LLCC readback POST pa=%#llx value=%08x\n", (unsigned long long)pa, *value);
+  IOLog("PianoA830: GPU LLCC readback POST pa=%#llx value=%08x%s\n", (unsigned long long)pa, *value, view);
   return 0;
 }
 
@@ -1085,7 +1090,7 @@ int sysctlGpuLlccReadback(struct sysctl_oid *oid, void *, int, struct sysctl_req
       gGpuLlccReadback = status == Sm8750LlccOk ? GpuReadback::passed : GpuReadback::failed;
       const auto &t = evidence.trace;
       IOLog("PianoA830: GPU LLCC readback result=%u version=%#x banks=%u active=%#x unknown=%#x "
-            "step=%u slice=%u view=%u offset=%#x found=%#x expected=%#x\n",
+            "step=%u slice=%u view=%u offset=%#x found=%#x expected=%#x and=or-served\n",
             unsigned(status), evidence.version, evidence.banks, evidence.active, evidence.unknown,
             t.step, t.slice, t.block, t.offset, t.value, t.expect);
       if (status != Sm8750LlccOk) error = EIO;
