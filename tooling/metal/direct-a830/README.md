@@ -217,6 +217,23 @@ and completed lanes. When the live set can only shrink, its complement
 accumulates exactly the retiring lanes and the only exit requires an
 empty live set, the final completed mask equals the starting mask.
 
+`widen_coop_tile_fill` in `tile_loops.h` handles a Metal SIMD group that copies
+tiles into shared memory while the other groups wait at the threadgroup barrier.
+The rank and stride come from `simd_prefix_exclusive_sum(1u)` and `simd_sum(1u)`,
+so ir3 sees getone loops, a global fence per column step and a store guard it
+cannot fold. It runs only on a static one-dimensional workgroup of at most 128
+threads and a multiple of the 64-lane wave. The entry branch must be uniform
+within each group, the fill the region's only effect (shared stores of a
+power-of-two column width; read-only loads) and a workgroup barrier must follow
+it. The compiler evaluates the collectives for the known entering lanes, checks
+that every column is written once, that every (row, column) cell is one dword
+of the allocation and that the tiles of one region never meet. Only then
+does every thread take column `t % W` and rows `t / W` stepping by `T / W`; the
+bounds test, the subgroup barriers and the entry branch go. Loads behind a
+guard may become selects only when they are descriptor reads. Any other shape
+(lane-dependent addresses, shared loads, live-out values, a missing barrier, an
+unprovable cover, ragged trip counts) stays as written.
+
 `tile_induction.h` narrows a zero-extended counter only if each update
 checks the counter itself and the largest successful increment still
 fits in 32 bits. It also recognizes fixed-trip child loops whose parent

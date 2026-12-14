@@ -34,6 +34,8 @@ struct Opcodes {
     unsigned isam = 0, ldib = 0, ldg = 0, stg = 0;
     unsigned fences = 0, barriers = 0, shared_loads = 0, shared_stores = 0, mads = 0;
     unsigned global_fences = 0, guarded_stores = 0, getone = 0;
+    // Global fences between the first and the last workgroup barrier: a loop's own.
+    unsigned fences_between_barriers = 0;
     unsigned shared_scalar = 0, shared_quad = 0;
     unsigned half_adds = 0, half_products = 0;
     unsigned outstanding = 0, peak_reads = 0, load_branches = 0;
@@ -58,7 +60,10 @@ Opcodes inspect(const piano_direct_shader& shader)
     Opcodes op;
     // A store between predt and prede carries the shared-memory bounds guard.
     bool predicated = false;
+    unsigned lines = 0, first_barrier = 0, last_barrier = 0;
+    std::vector<unsigned> global_fence_lines;
     while (!program.empty()) {
+        ++lines;
         const auto newline = program.find('\n');
         const auto line = program.substr(0, newline);
         // These are Mesa's Gen8 mnemonics for OPC_ISAM, OPC_LDIB(_B),
@@ -74,6 +79,12 @@ Opcodes inspect(const piano_direct_shader& shader)
         op.load_branches += has("brao ");
         op.fences += has("fence.");
         op.global_fences += has("fence.g.");
+        if (has("fence.g."))
+            global_fence_lines.push_back(lines);
+        if (has("bar.g")) {
+            first_barrier = first_barrier ? first_barrier : lines;
+            last_barrier = lines;
+        }
         op.barriers += has("bar.g");
         op.shared_loads += has("ldl.");
         op.shared_stores += has("stl.");
@@ -101,6 +112,8 @@ Opcodes inspect(const piano_direct_shader& shader)
             break;
         program.remove_prefix(newline + 1);
     }
+    for (const unsigned at : global_fence_lines)
+        op.fences_between_barriers += at > first_barrier && at < last_barrier;
     return op;
 }
 
@@ -205,7 +218,14 @@ void check_tiers(std::span<const uint8_t> air)
     // A tiled product whose one SIMD group copies both operand tiles into
     // threadgroup memory with an opaque rank and stride. The numbers cover
     // the whole shader: the fill is the only shared-memory writer.
-    for (const char* entry : {"tier_coop_fill_16x16", "tier_coop_fill_32x32", "tier_coop_fill_64x32"}) {
+    struct CoopFill {
+        const char* entry;
+        unsigned expected_stl, max_units, max_regs;
+    };
+    // One store per 128 threads' share of the A and B tiles: R / (128 / 16) each: 4, 8 and 12 stores.
+    for (const auto& [entry, expected_stl, max_units, max_regs] :
+         {CoopFill{"tier_coop_fill_16x16", 4, 60, 19}, CoopFill{"tier_coop_fill_32x32", 8, 240, 48},
+          CoopFill{"tier_coop_fill_64x32", 12, 65, 32}}) {
         Result result;
         char error[1024]{};
         if (piano_direct_translate_linked_air(air.data(), air.size(), entry, threads.data(), false,
@@ -221,6 +241,15 @@ void check_tiers(std::span<const uint8_t> air)
                   << ", stl " << op.shared_stores << " (" << op.guarded_stores << " guarded), isam "
                   << op.isam << ", peak reads " << op.peak_reads << ", shfl " << op.shuffles
                   << ", back edges " << op.back_edges << '\n';
+        // The widened fill: every thread's loads in flight before one wait,
+        // the shared stores unguarded, no ballot loops, and no global fence
+        // between the fill's barrier and the loop-closing one.
+        REQUIRE(shader.linear_dispatch);
+        REQUIRE(op.getone <= 1);
+        REQUIRE(op.fences_between_barriers == 0);
+        REQUIRE(op.shared_stores == expected_stl && !op.guarded_stores);
+        REQUIRE(op.peak_reads >= 4);
+        REQUIRE(shader.instruction_units <= max_units && shader.full_regs <= max_regs);
     }
 }
 

@@ -2274,6 +2274,507 @@ check_lane_limit(void)
    ralloc_free(b.shader);
 }
 
+
+/* ---- Cooperative tile fill ----
+ *
+ * A NIR interpreter over the invocations of a 128-thread workgroup. Every
+ * value is an integer; a buffer read answers a hash of (descriptor,
+ * offset), so the same address always yields the same value, and every
+ * shared store is recorded as (address, value). A collective needs the
+ * lanes that reach it: a first pass runs every thread to collect those
+ * sets, a second pass reads them. */
+
+enum { COOP_UBO_M, COOP_UBO_K0, COOP_UBO_LDA, COOP_UBO_K, COOP_UBO_COUNT };
+
+struct interp {
+   nir_function_impl *impl;
+   struct {
+      bool set;
+      uint64_t value;
+   } *values;
+   const nir_instr *collectives[4];
+   uint32_t reached[4][4];
+   unsigned collective_count;
+   bool measure;
+   unsigned lane, budget;
+   nir_block *pred;
+   bool broke;
+   uint64_t uniforms[COOP_UBO_COUNT];
+   FILE *stores;
+};
+
+static uint64_t
+interp_value(struct interp *run, nir_scalar s)
+{
+   if (nir_scalar_is_const(s))
+      return nir_scalar_as_uint(s);
+   CHECK(s.def->index * 4 + s.comp < run->impl->ssa_alloc * 4);
+   CHECK(run->values[s.def->index * 4 + s.comp].set);
+   return run->values[s.def->index * 4 + s.comp].value;
+}
+
+static void
+interp_set(struct interp *run, nir_def *def, unsigned comp, uint64_t value)
+{
+   run->values[def->index * 4 + comp].set = true;
+   run->values[def->index * 4 + comp].value = value;
+}
+
+/* Whether lane of the measured run reached a collective. The first pass
+ * records the reach of every lane; later passes only read. */
+static unsigned
+interp_reached(struct interp *run, const nir_instr *instr, unsigned lane)
+{
+   if (run->measure) {
+      unsigned i;
+      for (i = 0; i < run->collective_count && run->collectives[i] != instr; ++i)
+         ;
+      CHECK(i < ARRAY_SIZE(run->collectives));
+      if (i == run->collective_count)
+         run->collectives[run->collective_count++] = instr;
+      run->reached[i][run->lane / 32] |= 1u << (run->lane % 32);
+      return 0;
+   }
+   for (unsigned i = 0; i < run->collective_count; ++i)
+      if (run->collectives[i] == instr)
+         return (run->reached[i][lane / 32] >> (lane % 32)) & 1;
+   CHECK(!"collective without a measured reach");
+   return 0;
+}
+
+static bool
+interp_instr(struct interp *run, nir_instr *instr)
+{
+   CHECK(run->budget--);
+   uint64_t v[3] = {0};
+   switch (instr->type) {
+   case nir_instr_type_load_const: {
+      nir_load_const_instr *c = nir_instr_as_load_const(instr);
+      for (unsigned i = 0; i < c->def.num_components; ++i)
+         interp_set(run, &c->def, i, nir_const_value_as_uint(c->value[i], c->def.bit_size));
+      return true;
+   }
+   case nir_instr_type_phi: {
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      nir_foreach_phi_src(src, phi)
+         if (src->pred == run->pred) {
+            interp_set(run, &phi->def, 0, interp_value(run, nir_get_scalar(src->src.ssa, 0)));
+            return true;
+         }
+      CHECK(!"phi without a source for the predecessor");
+   }
+   case nir_instr_type_alu: {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      CHECK(alu->def.num_components == 1);
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
+         v[i] = interp_value(run, (nir_scalar){alu->src[i].src.ssa, alu->src[i].swizzle[0]});
+      const unsigned bits = alu->def.bit_size == 64 ? 64 : 32;
+      const uint64_t mask = bits == 64 ? ~0ull : 0xffffffffu, sign = 1ull << (bits - 1);
+      const int64_t a = (v[0] ^ sign) - sign, b = (v[1] ^ sign) - sign;
+      switch (alu->op) {
+      case nir_op_iadd: v[0] = (v[0] + v[1]) & mask; break;
+      case nir_op_isub: v[0] = (v[0] - v[1]) & mask; break;
+      case nir_op_imul: v[0] = (v[0] * v[1]) & mask; break;
+      case nir_op_ishl: v[0] = (v[0] << (v[1] & (bits - 1))) & mask; break;
+      case nir_op_ushr: v[0] = v[0] >> (v[1] & (bits - 1)); break;
+      case nir_op_iand: v[0] &= v[1]; break;
+      case nir_op_ior: v[0] |= v[1]; break;
+      case nir_op_ixor: v[0] ^= v[1]; break;
+      case nir_op_inot: v[0] = !v[0]; break;
+      case nir_op_mov: break;
+      case nir_op_ine: v[0] = v[0] != v[1]; break;
+      case nir_op_ieq: v[0] = v[0] == v[1]; break;
+      case nir_op_ult: v[0] = v[0] < v[1]; break;
+      case nir_op_uge: v[0] = v[0] >= v[1]; break;
+      case nir_op_ilt: v[0] = a < b; break;
+      case nir_op_ige: v[0] = a >= b; break;
+      case nir_op_bcsel: v[0] = v[0] ? v[1] : v[2]; break;
+      case nir_op_u2u64: case nir_op_u2u32: v[0] &= mask; break;
+      case nir_op_u2u1: v[0] = v[0] != 0; break;
+      case nir_op_b2i32: case nir_op_b2i64: v[0] = v[0] ? 1 : 0; break;
+      default:
+         fprintf(stderr, "interpreter: alu op %s\n", nir_op_infos[alu->op].name);
+         CHECK(!"unsupported alu");
+      }
+      interp_set(run, &alu->def, 0, v[0]);
+      return true;
+   }
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      for (unsigned i = 0; i < nir_intrinsic_infos[intr->intrinsic].num_srcs; ++i)
+         v[i] = interp_value(run, nir_get_scalar(intr->src[i].ssa, 0));
+      const unsigned subgroup = (run->lane / 64) * 64;
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_local_invocation_index:
+      case nir_intrinsic_load_local_invocation_id:
+         v[0] = run->lane;
+         break;
+      case nir_intrinsic_load_subgroup_invocation: v[0] = run->lane % 64; break;
+      case nir_intrinsic_load_subgroup_id: v[0] = run->lane / 64; break;
+      case nir_intrinsic_load_subgroup_size: v[0] = 64; break;
+      case nir_intrinsic_load_workgroup_id: v[0] = 0; break;
+      case nir_intrinsic_load_ubo:
+         CHECK(v[0] == 0 && !(v[1] & 3) && v[1] / 4 < COOP_UBO_COUNT);
+         v[0] = run->uniforms[v[1] / 4];
+         break;
+      case nir_intrinsic_bindless_resource_ir3:
+         break;
+      case nir_intrinsic_load_ssbo:
+         v[0] = ((v[1] ^ (v[0] << 3)) * 0x9e3779b1u) & 0xffffffffu;
+         break;
+      case nir_intrinsic_ballot: {
+         /* The words of the calling invocation's 64-lane subgroup. */
+         uint64_t words[4] = {0};
+         for (unsigned i = 0; i < 64; ++i)
+            words[i / 32] |= (uint64_t)interp_reached(run, instr, subgroup + i) << (i % 32);
+         for (unsigned i = 0; i < 4; ++i)
+            interp_set(run, &intr->def, i, words[i]);
+         return true;
+      }
+      case nir_intrinsic_reduce: {
+         CHECK(nir_intrinsic_cluster_size(intr) == 32 &&
+               nir_intrinsic_reduction_op(intr) == nir_op_iadd);
+         /* The lanes of the calling invocation's cluster that reach it. */
+         const unsigned cluster = subgroup + (run->lane % 64) / 32 * 32;
+         unsigned live = 0;
+         for (unsigned i = 0; i < 32; ++i)
+            live += interp_reached(run, instr, cluster + i);
+         v[0] *= run->measure ? 32 : live;
+         break;
+      }
+      case nir_intrinsic_store_shared:
+         if (!run->measure)
+            CHECK(fprintf(run->stores, "%llu %llu\n",
+                          (unsigned long long)(v[1] + nir_intrinsic_base(intr)),
+                          (unsigned long long)(v[0] & 0xffffffffu)) > 0);
+         return true;
+      case nir_intrinsic_load_shared:
+         /* The consumer's view: the comparison covers the recorded image. */
+         v[0] = 0x100 + v[0];
+         break;
+      case nir_intrinsic_barrier:
+         return true;
+      default:
+         fprintf(stderr, "interpreter: intrinsic %s\n", nir_intrinsic_infos[intr->intrinsic].name);
+         CHECK(!"unsupported intrinsic");
+      }
+      if (intr->def.num_components)
+         interp_set(run, &intr->def, 0, v[0]);
+      return true;
+   }
+   case nir_instr_type_undef:
+      interp_set(run, &nir_instr_as_undef(instr)->def, 0, 0);
+      return true;
+   case nir_instr_type_jump:
+      CHECK(nir_instr_as_jump(instr)->type == nir_jump_break);
+      run->broke = true;
+      return true;
+   default:
+      fprintf(stderr, "interpreter: instruction type %d\n", instr->type);
+      CHECK(!"unsupported instruction");
+   }
+   return false;
+}
+
+/* Runs a control-flow list; true when a break is pending. */
+static bool
+interp_list(struct interp *run, struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, block)
+            interp_instr(run, instr);
+         run->pred = block;
+         if (run->broke)
+            return true;
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *branch = nir_cf_node_as_if(node);
+         struct exec_list *arm = interp_value(run, nir_get_scalar(branch->condition.ssa, 0))
+                                    ? &branch->then_list : &branch->else_list;
+         if (interp_list(run, arm))
+            return true;
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         while (!interp_list(run, &loop->body))
+            ;
+         run->broke = false;
+         break;
+      }
+      default:
+         CHECK(!"unsupported node");
+      }
+   }
+   return false;
+}
+
+static int
+compare_stores(const void *a, const void *b)
+{
+   return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* Every shared store of every thread as a sorted set of "address value"
+ * lines, so the order threads write in does not matter. */
+static char **
+interp_shader(nir_shader *shader, unsigned threads, const uint64_t *uniforms, size_t *count)
+{
+   struct interp run = {0};
+   run.impl = nir_shader_get_entrypoint(shader);
+   char *text = NULL;
+   size_t bytes = 0;
+   FILE *stream = open_memstream(&text, &bytes);
+   CHECK(stream);
+   for (unsigned pass = 0; pass < 2; ++pass) {
+      run.measure = !pass;
+      for (run.lane = 0; run.lane < threads; ++run.lane) {
+         run.values = calloc(run.impl->ssa_alloc * 4, sizeof(*run.values));
+         CHECK(run.values);
+         memcpy(run.uniforms, uniforms, sizeof(run.uniforms));
+         run.budget = 1 << 20;
+         run.broke = false;
+         run.stores = stream;
+         CHECK(!interp_list(&run, &run.impl->body));
+         free(run.values);
+      }
+   }
+   CHECK(fclose(stream) == 0);
+   char **lines = NULL;
+   *count = 0;
+   for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n")) {
+      lines = realloc(lines, (*count + 1) * sizeof(*lines));
+      CHECK(lines);
+      lines[(*count)++] = line;
+   }
+   qsort(lines, *count, sizeof(*lines), compare_stores);
+   return lines;
+}
+
+static bool
+same_stores(char **a, size_t na, char **b, size_t nb)
+{
+   if (na != nb)
+      return false;
+   for (size_t i = 0; i < na; ++i)
+      if (strcmp(a[i], b[i]))
+         return false;
+   return true;
+}
+
+static unsigned
+count_instructions(nir_shader *shader)
+{
+   unsigned count = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(shader))
+      nir_foreach_instr(instr, block)
+         count++;
+   return count;
+}
+
+/* Word lane >> 5 of the ballot, as the translator selects it. */
+static nir_def *
+coop_word(nir_builder *b, nir_def *ballot, nir_def *lane)
+{
+   nir_def *word = nir_ushr_imm(b, lane, 5);
+   nir_def *high = nir_bcsel(b, nir_ult_imm(b, word, 3), nir_channel(b, ballot, 2), nir_channel(b, ballot, 3));
+   return nir_bcsel(b, nir_ult_imm(b, word, 1), nir_channel(b, ballot, 0),
+                    nir_bcsel(b, nir_ult_imm(b, word, 2), nir_channel(b, ballot, 1), high));
+}
+
+/* The translator's Cluster32 prefix sum of the constant 1: the popcount of
+ * the entering lanes below the calling lane, summed bit by bit. */
+static nir_def *
+coop_rank(nir_builder *b, nir_def *lane)
+{
+   nir_def *word = coop_word(b, nir_ballot(b, 4, 32, nir_imm_true(b)), lane);
+   nir_def *below = nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), lane), -1);
+   nir_def *include = nir_iand(b, below, word);
+   nir_def *acc = nir_imm_int(b, 0);
+   for (unsigned k = 0; k < 32; ++k)
+      acc = nir_iadd(b, acc, nir_iand_imm(b, nir_ushr_imm(b, include, k), 1));
+   return acc;
+}
+
+static void
+coop_barrier(nir_builder *b, unsigned scope)
+{
+   nir_barrier(b, .execution_scope = scope, .memory_scope = scope,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = scope == SCOPE_WORKGROUP ? nir_var_mem_shared
+                                                        : nir_var_mem_shared | nir_var_mem_ssbo);
+}
+
+enum coop_case {
+   COOP_OK, COOP_PARTIAL, COOP_LANE_ADDRESS, COOP_LIVE_OUT, COOP_LOAD_SHARED,
+   COOP_NO_BARRIER, COOP_DUPLICATE, COOP_MISSING, COOP_RAGGED_ROWS, COOP_OVERLAP
+};
+
+struct coop_shape {
+   unsigned rows_a, rows_b;
+   bool wide, ballot, guard, tail_barrier;
+};
+
+/* A 128-thread group whose SIMD group 0 copies two R x 16 tiles of a
+ * matrix product into shared memory from the rank its collectives give
+ * each lane, with a bounds test on every load and store, the other SIMD
+ * groups waiting at the threadgroup barrier. */
+static nir_shader *
+coop_fixture(const struct coop_shape *shape, enum coop_case kind)
+{
+   static const nir_shader_compiler_options options = {0};
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "coop");
+   b.shader->info.workgroup_size_variable = false;
+   b.shader->info.workgroup_size[0] = 128;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 8192;
+   const unsigned bits = shape->wide ? 64 : 32;
+   nir_def *zero = nir_imm_intN_t(&b, 0, bits), *one = nir_imm_intN_t(&b, 1, bits);
+   nir_def *thread = nir_load_local_invocation_index(&b);
+   nir_def *group = nir_ushr_imm(&b, thread, 5);
+   nir_def *lane = nir_load_subgroup_invocation(&b);
+   nir_def *m = test_ubo(&b, 0, 0, 1), *k0 = test_ubo(&b, 0, 4, 1);
+   nir_def *lda = test_ubo(&b, 0, 8, 1), *kmax = test_ubo(&b, 0, 12, 1);
+   nir_def *left = nir_bindless_resource_ir3(&b, 32, nir_imm_int(&b, 0), .desc_set = 1);
+   nir_def *enter = nir_ieq_imm(&b, group, 0);
+   if (!shape->guard)
+      enter = nir_iand(&b, enter, nir_ult_imm(&b, lane, 16));
+   if (kind == COOP_PARTIAL)
+      enter = nir_iand(&b, enter, nir_ult_imm(&b, lane, 20));
+   if (kind == COOP_MISSING)
+      enter = nir_iand(&b, enter, nir_ult_imm(&b, lane, 10));
+   nir_def *rank32 = NULL;
+   nir_push_if(&b, enter);
+   {
+      rank32 = shape->ballot ? coop_rank(&b, lane)
+                             : nir_iand_imm(&b, lane, kind == COOP_DUPLICATE ? 15 : 31);
+      nir_def *rank = shape->wide ? nir_u2u64(&b, rank32) : rank32;
+      nir_def *stride;
+      if (shape->ballot) {
+         stride = nir_reduce(&b, nir_imm_int(&b, 1), .reduction_op = nir_op_iadd, .cluster_size = 32);
+         if (shape->wide)
+            stride = nir_u2u64(&b, stride);
+      } else {
+         stride = nir_imm_intN_t(&b, 32, bits);
+      }
+      nir_def *inside = nir_ult_imm(&b, rank32, 16);
+      const unsigned rows[2] = {shape->rows_a, shape->rows_b};
+      for (unsigned tile = 0; tile < 2; ++tile) {
+         /* The second tile starts one row early when the fills must meet. */
+         const unsigned base = tile ? (shape->rows_a - (kind == COOP_OVERLAP)) * 64 : 0;
+         nir_loop *loop = nir_push_loop(&b);
+         nir_phi_instr *row = counter(&b, loop, zero);
+         nir_def *row32 = shape->wide ? nir_u2u32(&b, &row->def) : &row->def;
+         nir_def *line = nir_iadd(&b, nir_channel(&b, nir_load_workgroup_id(&b), 0), row32);
+         if (shape->guard)
+            nir_push_if(&b, inside);
+         {
+            nir_loop *cols = nir_push_loop(&b);
+            nir_phi_instr *col = counter(&b, cols, rank);
+            nir_def *c32 = shape->wide ? nir_u2u32(&b, &col->def) : &col->def;
+            nir_def *k = nir_iadd(&b, k0, c32);
+            nir_def *address = nir_iadd(&b, nir_imul(&b, k, lda), line);
+            if (kind == COOP_LANE_ADDRESS)
+               address = nir_iadd(&b, address, group);
+            nir_def *stored = nir_imm_int(&b, 0);
+            nir_push_if(&b, nir_iand(&b, nir_ult(&b, line, m), nir_ult(&b, k, kmax)));
+            stored = nir_load_ssbo(&b, 1, 32, left, nir_ishl_imm(&b, address, 2),
+                                   .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER, .align_mul = 4);
+            nir_pop_if(&b, NULL);
+            nir_def *value = nir_if_phi(&b, stored, nir_imm_int(&b, 0));
+            nir_def *row16 = nir_ishl_imm(&b, &row->def, 4);
+            nir_def *offset = nir_ishl_imm(&b, nir_iadd(&b, c32, shape->wide ? nir_u2u32(&b, row16) : row16), 2);
+            coop_barrier(&b, SCOPE_SUBGROUP);
+            if (kind == COOP_LOAD_SHARED)
+               nir_load_shared(&b, 1, 32, offset, .align_mul = 4);
+            nir_push_if(&b, nir_uge(&b, nir_imm_int(&b, 8188), nir_iadd_imm(&b, offset, base)));
+            nir_store_shared(&b, value, offset, .base = base, .align_mul = 4);
+            nir_pop_if(&b, NULL);
+            nir_def *next = nir_iadd(&b, &col->def, stride);
+            nir_break_if(&b, nir_uge_imm(&b, next, 16));
+            backedge(&b, cols, col, next);
+            nir_pop_loop(&b, cols);
+         }
+         if (shape->guard)
+            nir_pop_if(&b, NULL);
+         if (shape->tail_barrier)
+            coop_barrier(&b, SCOPE_SUBGROUP);
+         nir_def *next = nir_iadd(&b, &row->def, one);
+         nir_break_if(&b, nir_uge_imm(&b, &row->def, rows[tile] - 1));
+         backedge(&b, loop, row, next);
+         nir_pop_loop(&b, loop);
+      }
+   }
+   nir_pop_if(&b, NULL);
+   if (kind == COOP_LIVE_OUT) {
+      /* A value of the region read after it. */
+      nir_def *escaped = nir_if_phi(&b, rank32, nir_imm_int(&b, 0));
+      nir_store_shared(&b, escaped, nir_imm_int(&b, 4096), .align_mul = 4);
+   }
+   if (kind != COOP_NO_BARRIER)
+      barrier(&b, nir_var_mem_shared);
+   nir_def *read = nir_load_shared(&b, 1, 32, nir_ishl_imm(&b, thread, 2), .align_mul = 4);
+   nir_store_shared(&b, read, nir_iadd_imm(&b, nir_ishl_imm(&b, thread, 2), 3072), .align_mul = 4);
+   return b.shader;
+}
+
+/* The original and the widened fill write the same shared cells with the
+ * same values, raw and after the cleanups the compiler runs; a fill the
+ * proof does not cover stays as it was. */
+static void
+check_coop(const struct coop_shape *shape, enum coop_case kind, bool widened)
+{
+   /* Ragged bounds: rows from 20 and columns from 50 read as zero. */
+   const uint64_t uniforms[COOP_UBO_COUNT] = {20, 0, 64, 50};
+   nir_shader *shader = coop_fixture(shape, kind);
+   size_t count;
+   char **before = interp_shader(shader, 128, uniforms, &count);
+   /* Two tiles and the consumer's readback; a duplicated rank stores every
+    * cell of the 32 entering lanes twice, a missing one stores 10 columns. */
+   const size_t tile_rows = shape->rows_a + shape->rows_b;
+   const size_t tile_cells = tile_rows * (kind == COOP_DUPLICATE ? 32 : kind == COOP_MISSING ? 10 : 16);
+   const size_t cells = tile_cells + 128 + (kind == COOP_LIVE_OUT ? 128 : 0);
+   CHECK(count == cells);
+   nir_shader *copy = nir_shader_clone(NULL, shader);
+   const unsigned instructions = count_instructions(copy);
+   CHECK(widen_coop_tile_fill(copy, 64) == widened);
+   if (widened) {
+      size_t raw;
+      char **stores = interp_shader(copy, 128, uniforms, &raw);
+      CHECK(same_stores(before, count, stores, raw));
+      NIR_PASS(_, copy, nir_opt_copy_prop);
+      NIR_PASS(_, copy, nir_opt_dce);
+      NIR_PASS(_, copy, nir_opt_dead_cf);
+      NIR_PASS(_, copy, nir_opt_loop_unroll);
+      NIR_PASS(_, copy, nir_opt_dce);
+      free(stores);
+      stores = interp_shader(copy, 128, uniforms, &raw);
+      CHECK(same_stores(before, count, stores, raw));
+      /* Straight-line fills: the collectives, the subgroup barriers and
+       * the bounds tests are gone. */
+      nir_foreach_block(block, nir_shader_get_entrypoint(copy))
+         nir_foreach_instr(instr, block) {
+            CHECK(instr->type != nir_instr_type_intrinsic ||
+                  (nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_reduce &&
+                   nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_ballot));
+         }
+      free(stores);
+   } else {
+      CHECK(count_instructions(copy) == instructions);
+      size_t after;
+      char **stores = interp_shader(copy, 128, uniforms, &after);
+      CHECK(same_stores(before, count, stores, after));
+      free(stores);
+   }
+   ralloc_free(copy);
+   ralloc_free(shader);
+}
+
 int main(void)
 {
    glsl_type_singleton_init_or_ref();
@@ -2489,7 +2990,27 @@ int main(void)
    check_modular(16, 2, 65535, false);
    check_modular(3, 16, 65535, false);
    check_modular(3, 2, 255, false);
+   /* rows A, rows B, 64-bit counters, ballot rank, hoisted guard, tail barrier */
+   const struct coop_shape coop_shapes[] = {
+      {16, 16, false, false, true, true},
+      {16, 16, true, true, true, false},
+      {32, 32, true, true, true, true},
+      {64, 16, true, true, true, false},
+      {64, 32, true, true, true, true},
+      {16, 32, false, true, false, false},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(coop_shapes); ++i)
+      check_coop(&coop_shapes[i], COOP_OK, true);
+   check_coop(&coop_shapes[1], COOP_PARTIAL, true);
+   check_coop(&coop_shapes[0], COOP_LANE_ADDRESS, false);
+   check_coop(&coop_shapes[1], COOP_LIVE_OUT, false);
+   check_coop(&coop_shapes[1], COOP_LOAD_SHARED, false);
+   check_coop(&coop_shapes[1], COOP_NO_BARRIER, false);
+   check_coop(&coop_shapes[0], COOP_DUPLICATE, false);
+   check_coop(&coop_shapes[0], COOP_MISSING, false);
+   check_coop(&(struct coop_shape){20, 16, true, true, true, true}, COOP_RAGGED_ROWS, false);
+   check_coop(&coop_shapes[1], COOP_OVERLAP, false);
    glsl_type_singleton_decref();
-   puts("Shared fill, bounds and private array proofs passed");
+   puts("Shared fill, bounds, cooperative tile fill and private array proofs passed");
    return 0;
 }
