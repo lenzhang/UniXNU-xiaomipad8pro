@@ -43,7 +43,9 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoWifiEthernet "$D/package/Pian
 # (20261130-gap-wifi-bands) widened RegulatorySnapshot::Channel with maxBwMhz (58 channels, +6 B each): the ioctl path's
 # local snapshot copies grew filterIoctl's worst chain 3056 -> 3744 (zz-c17-merge merge bisect, commit 225c6040), still
 # 12.3 KiB free above on the 16 KiB stack.
-for entry in filterIoctl attachTick scanDoneTick associationTick reportTick sysctlAccept netBatchInput netBatchFinish; do
+for entry in filterIoctl attachTick scanDoneTick associationTick reportTick sysctlAccept netBatchInput netBatchFinish \
+    PianoWifiAwdl7request PianoWifiAwdlUc14externalMethod PianoWifiAwdlInterface14performCommand PianoWifiAwdl15drainNodeEvents \
+    PianoWifiAwdl5start; do
   python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoWifiEthernet.o" "$entry" --max 4096 --brief --indirect userIn,userOut >&2
 done
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \
@@ -53,3 +55,10 @@ done
   --library-prefix __ZNK19IOEthernetInterface --library-prefix __ZTV18IONetworkInterface \
   --library-prefix __ZTV19IOEthernetInterface --library-prefix __ZTV19IONetworkController \
   --library-prefix __ZTV20IOEthernetController --library-prefix _piano_wifi_net_ --library-prefix _piano_wifi_assoc_ --library-prefix _piano_wifi_user_control | cut -c1-160 >&2
+# awdl0 (docs/drivers/wifi-awdl.md): the layouts the KC link's vtable check (tooling/k27/kext/PianoWifiEthernet.json) compares with the
+# family's — IOEthernetInterface's 346 slots, IOEthernetController's 400 — and the one thing a slot count cannot show: the subclass
+# may name only the family's still-reserved IONetworkInterface slots 11..15 (27.3 exports no 5..10; sync-ionetworkinterface-188.py).
+python3 "$D/tooling/k27/check-kext-vtable-slots.py" "$O/PianoWifiEthernet.o" PianoWifiAwdlInterface=346 PianoWifiAwdl=400
+if nm -m "$O/PianoWifiEthernet.o" | grep '(undefined).*_RESERVEDIONetworkInterface' | grep -v 'RESERVEDIONetworkInterface1[1-5]Ev$'; then
+  echo "Error: the object names a reserved IONetworkInterface slot the 27.3 family does not export (header sync)" >&2; exit 1
+fi
