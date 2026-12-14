@@ -1056,6 +1056,8 @@ Tablet read-back for this change. None of it has run on a pad: the branch is hel
   or AV1, or `machdep.piano_video_direct=0`) is not judged by the 32 MiB: its line names its RAW views. The row's healthy line is
   the host's form; no pad has printed it, so it is UNVERIFIED on the pad until a run does.
 
+**Direct-output slot physical identity (2026-12-15).** `piano_video_native_output_arm` previously keyed direct RAW slots by `(surfaceID, bytes)`, so a VT pool that assigns a fresh `IOSurface` ID to recycled physical pages missed every frame: each frame took the fresh-install path (`createMappingInTask`, SMMU retarget, TLB sync, and full-plane `cleanToPoc` over an unpopulated kernel mapping, triggering one translation fault per page). `directKey` now fingerprints the destination's byte length and full physical page list instead of `surfaceID`, and reuse verifies the 4-page sample prefilter plus every page against the slot's installed SMMU level-3 leaves (`directTable`). Matching physical layouts reuse the slot's wired descriptor, kernel mapping and VPU leaves without re-mapping or re-cleaning in mode 2 (mode 1 still cleans on every arm), while any differing page (including interior pages whose 4 samples match) installs fresh; refusal, LRU eviction, busy-slot and restore paths are unchanged. Host-tested in `tests/direct_identity_reuse_host.py`; tablet lock-screen aerial verification (`machdep.piano_video_direct_state` installs vs reuses, CPU share and spindump) is pending.
+
 ### 18. E1 bounded native H.264 encode self-test
 
 E1 exercises the native Iris encoder once with synthetic frames. It requires one literal
