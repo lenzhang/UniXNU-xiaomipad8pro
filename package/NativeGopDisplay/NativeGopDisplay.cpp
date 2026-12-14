@@ -54,6 +54,7 @@
 #include "../PianoDpu/DpuModes.h"
 #include <PianoRam.h>
 #include "../PianoDp/DpFake.h"                 // D6: the second, RAM-backed test display (piano-dp-fake)
+#include "../PianoA830/adreno830/NativeAdrenoSurfaceFence.h"   // the per-surface GPU fence: the provider's reply and the pick (tests/gop_surface_fence_host.cpp)
 #include "GopCompose.h"                        // the composition and the swap pipeline (portable, tests/gop_host.cpp)
 #include "GopFlipTrace.h"                      // the flip trace: the last presents (portable, tests/gop_flip_trace_host.cpp)
 #include "GopDirectScanout.h"
@@ -714,6 +715,10 @@ private:
     bool fGpuFences;
     IOService *fGpu;                  // retained once found (written once, by the swap path)
     const OSSymbol *fGpuFenceSymbol;
+    // Per-surface GPU fence (NativeAdrenoSurfaceFence.h): PianoA830's "native-adreno-surface-fences" answers with the fence of the work that
+    // wrote the swap's surface; machdep.piano_surface_fence on the GPU is the live off-control. Counted per period next to the GPU wait.
+    const OSSymbol *fSurfaceFenceSymbol = nullptr;
+    uint64_t fSurfFenceHits = 0, fSurfFenceMisses = 0, fSurfFenceKept = 0, fSurfFenceSaved = 0;
     const OSSymbol *fGpuFenceEventSymbol = nullptr;   // gpu-gap A: the fence wait on PianoA830's completion event
     uint64_t fGpuLookupNext;          // mach time of the next lookup while none was found
     uint64_t fGpuWaits, fGpuWaitNs, fGpuWaitMaxNs, fGpuTimeouts;
@@ -958,6 +963,7 @@ private:
     uint64_t fReadOnlyPrepares = 0, fMapFailures = 0;
     uint64_t fRefreshSkipped, fInvalidateNs, fInvalidates;
     bool gpuFence(uint32_t *fence, pianodisplay::Fence *direct = nullptr);
+    void pickSurfaceFence(const gopcompose::SwapLayers &layers, bool &fenced, uint32_t &fence);
     bool waitGpuFence(uint32_t fence, bool *answered);
     bool gpuRetired(uint32_t fence);
     gopswapinfo::Ring<SwapInfo, kSwapInfoRing> fSwapInfo;
@@ -1827,6 +1833,7 @@ bool NativeGopDisplay::startOnce(IOService *provider)
         fTimedEstimate = timedPresent == 2;
         fTimedPresent = timedPresent == 1 || fTimedEstimate;
         fGpuFenceSymbol = OSSymbol::withCStringNoCopy("native-adreno-fences");
+        fSurfaceFenceSymbol = OSSymbol::withCStringNoCopy("native-adreno-surface-fences");
         if (!__atomic_load_n(&gGpuDeadlineSymbol, __ATOMIC_ACQUIRE)) {
             const OSSymbol *deadline = OSSymbol::withCStringNoCopy("piano-gpu-fence-deadline");
             const OSSymbol *expected = nullptr;
@@ -2381,6 +2388,7 @@ void NativeGopDisplay::releaseDisplayResources()
     OSSafeReleaseNULL(fDpuVblankSymbol);
     OSSafeReleaseNULL(fGpu);
     OSSafeReleaseNULL(fGpuFenceSymbol);
+    OSSafeReleaseNULL(fSurfaceFenceSymbol);
     OSSafeReleaseNULL(fGpuFenceEventSymbol);
     OSSafeReleaseNULL(fGpuBoostSymbol);
     OSSafeReleaseNULL(fDpu);
@@ -3369,6 +3377,12 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                   "slice %llu (completed fence waits by IRQ wake or safety poll)\n", fGpuWaits,
                   fGpuWaitNs / fGpuWaits / 1000, fGpuWaitMaxNs / 1000, fGpuTimeouts, fGpuFenceWaitMs, fGpuEventWakes,
                   fGpuSliceWakes);
+        if (fSurfFenceHits || fSurfFenceMisses || fSurfFenceKept)
+            GOPLOG("surface fence: %llu swaps waited for their own surface's fence (mean %llu fences earlier than the ring's newest), %llu "
+                   "surfaces the GPU never saw written, %llu kept the ring's newest (switch machdep.piano_surface_fence off, GPU not answering "
+                   "or no surface page)\n", fSurfFenceHits, fSurfFenceHits ? fSurfFenceSaved / fSurfFenceHits : 0, fSurfFenceMisses,
+                   fSurfFenceKept);
+        fSurfFenceHits = fSurfFenceMisses = fSurfFenceKept = fSurfFenceSaved = 0;
         if (!fExternal) {
             const auto watchWakes = __atomic_exchange_n(&gGpuWatchWakes, 0, __ATOMIC_RELAXED);
             const auto watchTimeouts = __atomic_exchange_n(&gGpuWatchTimeouts, 0, __ATOMIC_RELAXED);
@@ -4181,6 +4195,11 @@ void NativeGopDisplay::prepareProgrammed(IOMFBSwapIORequest *swap, uint8_t rawCh
         if (videoEdge)
             GOPLOG("yuv: swap %u: the fullscreen video %s (slot %u)\n", swapID, up ? "starts" : "ends", up ? videoSlot : 0u);
     }
+    // Per-surface fence: the flip waits for the work that wrote its own surface, not for everything the ring handed out. Only the flip of the
+    // internal panel's desktop alone; everything else keeps the rule above (the ring's newest fence or the ticket) bit for bit.
+    if (fFlipMode && fGpuFences && fenced && !fExternal && !fDirectEnabled && !detachedOther && videoSlot == gopcompose::LayerRoles::kNoSlot &&
+        !videoEdge)
+        pickSurfaceFence(composedJob, fenced, fence);
     gopcompose::LayerChange change;
     auto &job = fSwapTimeline->programmed;
     job = fPipe.swapJob(composedJob, fenced, fence, fFlipMode, &change, videoSlot, videoEdge);
@@ -5910,6 +5929,38 @@ bool NativeGopDisplay::gpuFence(uint32_t *fence, pianodisplay::Fence *direct)
     }
     uint32_t retired = 0;
     return fGpu->callPlatformFunction(fGpuFenceSymbol, false, fence, &retired, nullptr, nullptr) == kIOReturnSuccess;
+}
+
+// The per-surface pick (NativeAdrenoSurfaceFencePickFence, host-tested in tests/gop_surface_fence_host.cpp): ask PianoA830 for the fence of the
+// work that wrote the desktop surface of this swap, by the physical address of its first page. A matched answer replaces `fence`; every other
+// outcome (switch off, GPU not answering, no page, a page the GPU never saw written) leaves today's choice untouched.
+void NativeGopDisplay::pickSurfaceFence(const gopcompose::SwapLayers &layers, bool &fenced, uint32_t &fence)
+{
+    uint32_t answer = NativeAdrenoSurfaceFenceAnswerNoPage;
+    NativeAdrenoSurfaceFenceReply reply = {};
+    IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
+    const auto *surface = (layers.mask & 1u) ? static_cast<const IOSurface *>(layers.surface[0]) : nullptr;
+    IOMemoryDescriptor *memory = surface ? ioSurfaceMemory(surface) : nullptr;
+    if (gpu && fSurfaceFenceSymbol && memory) {
+        IOByteCount length = 0;
+        uint64_t firstPa = memory->getPhysicalSegment(ioSurfaceBaseOffset(surface), &length, kIOMemoryMapperNone);
+        if (firstPa) {
+            const IOReturn status = gpu->callPlatformFunction(fSurfaceFenceSymbol, false, &firstPa, &reply, nullptr, nullptr);
+            answer = status == kIOReturnSuccess ? NativeAdrenoSurfaceFenceAnswerReply
+                   : status == kIOReturnUnsupported ? NativeAdrenoSurfaceFenceAnswerOff : NativeAdrenoSurfaceFenceAnswerNotReady;
+        }
+    }
+    const NativeAdrenoSurfaceFencePick pick = NativeAdrenoSurfaceFencePickFence(answer, reply, fenced, fence);
+    fenced = pick.fenced;
+    fence = pick.fence;
+    if (pick.kind == NativeAdrenoSurfaceFenceHit) {
+        fSurfFenceHits++;
+        fSurfFenceSaved += pick.saved;
+    } else if (pick.kind == NativeAdrenoSurfaceFenceMiss) {
+        fSurfFenceMisses++;
+    } else {
+        fSurfFenceKept++;
+    }
 }
 
 bool NativeGopDisplay::readDirectFence(pianodisplay::Fence &fence)
