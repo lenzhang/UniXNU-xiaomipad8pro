@@ -1,0 +1,82 @@
+plugin: WindowServer's CoreAnimation pacing ON by default (triple-buffered latency, free wakeup)
+
+Both constructors waited for the VM-era boot arguments ca-triple-buffer=1 / ca-free-wakeup=1, which no native profile carries (they were
+retired from the boot lines on 2026-11-11), so neither ever ran natively. They now run in WindowServer without an argument. The
+triple-buffer option is found by name (CAGetDebugOptionEnvVariableName): the hard-coded 198 is CA_PRINT_HIT_TEST_SECURITY_ANALYSIS in
+27.3 26C5035r's QuartzCore, where CA_FORCE_TRIPLE_BUFFERED_LATENCY is 201. /private/var/ngpu/debug/no-ca-triple-buffer and
+no-ca-free-wakeup turn one off for a same-boot A/B (read when WindowServer starts).
+
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -492,24 +492,45 @@
+ }
+ @end
+ 
+-// The kernel boot argument ca-triple-buffer=1 sets WindowServer's CA_FORCE_TRIPLE_BUFFERED_LATENCY (QuartzCore's debug option 198,
+-// read by IOMFBDisplay::can_update_): CoreAnimation then renders a frame ahead (a frame of presentation latency) instead of starting
+-// each frame only after the last one's buffer came back, which it otherwise does whenever a frame took longer than a refresh. A window
+-// drag of the heavy window went from 56-60 to 61-67 frames a second (kc253).
+-__attribute__((constructor)) static void tripleBufferFromBootArgs() {
+- char args[1024]={};size_t size=sizeof(args)-1;
+- if(strcmp(getprogname(),"WindowServer") || sysctlbyname("kern.bootargs",args,&size,nullptr,0) || !strstr(args,"ca-triple-buffer=1"))return;
++// WindowServer's CoreAnimation pacing (2026-12-14, ON by default; it used to wait for ca-triple-buffer=1 / ca-free-wakeup=1, VM-era
++// arguments no native profile carries, so neither ran natively). The files /private/var/ngpu/debug/no-ca-triple-buffer and
++// no-ca-free-wakeup turn one off for a same-boot A/B (read when WindowServer starts, like no-encode-thread).
++static bool caPacingOff(const char *name) {
++ char path[96];snprintf(path,sizeof path,"/private/var/ngpu/debug/%s",name);
++ return access(path,F_OK)==0;
++}
++
++// CA_FORCE_TRIPLE_BUFFERED_LATENCY (read by IOMFBDisplay::can_update_): CoreAnimation then renders a frame ahead (a frame of presentation
++// latency) instead of starting each frame only after the last one's buffer came back, which it otherwise does whenever a frame took
++// longer than a refresh. A window drag of the heavy window went from 56-60 to 61-67 frames a second (kc253, VM). The option's index
++// moves between QuartzCore builds (198 in the VM-era build, 201 in 27.3 26C5035r, where 198 is CA_PRINT_HIT_TEST_SECURITY_ANALYSIS):
++// it is found by name.
++static int caDebugOptionIndex(const char *wanted) {
++ auto optionName=reinterpret_cast<const char *(*)(unsigned)>(dlsym(RTLD_DEFAULT,"CAGetDebugOptionEnvVariableName"));
++ if(!optionName)return -1;
++ for(unsigned i=0;i<1024;i++) {
++  const char *name=optionName(i);
++  if(!name)break;
++  if(!strcmp(name,wanted))return (int)i;
++ }
++ return -1;
++}
++__attribute__((constructor)) static void tripleBufferInWindowServer() {
++ if(strcmp(getprogname(),"WindowServer"))return;
++ if(caPacingOff("no-ca-triple-buffer")){fprintf(stderr,"NativeAdrenoMetal: CA_FORCE_TRIPLE_BUFFERED_LATENCY off (no-ca-triple-buffer)\n");return;}
+  auto setOption=reinterpret_cast<void(*)(unsigned,bool)>(dlsym(RTLD_DEFAULT,"CASetDebugOption"));
+- if(setOption)setOption(198,true);
+- fprintf(stderr,"NativeAdrenoMetal: CA_FORCE_TRIPLE_BUFFERED_LATENCY %s\n",setOption?"set":"not found");
++ const int index=caDebugOptionIndex("CA_FORCE_TRIPLE_BUFFERED_LATENCY");
++ if(setOption && index>=0)setOption((unsigned)index,true);
++ fprintf(stderr,"NativeAdrenoMetal: CA_FORCE_TRIPLE_BUFFERED_LATENCY %s (option %d)\n",setOption && index>=0?"set":"not found",index);
+ }
+ 
+-// The kernel boot argument ca-free-wakeup=1: SkyLight starts each WindowServer update at -[CAWindowServerDisplay nextWakeupTime], which
++// Free wakeup: SkyLight starts each WindowServer update at -[CAWindowServerDisplay nextWakeupTime], which
+ // QuartzCore's IOMFBServer::next_wakeup_time puts on the refresh grid (the last VBL plus a frame): an update that took 13 ms is
+ // followed by one at 16.7 ms. This answers the earlier of that and max(now, the last update's start + a refresh), the start being the
+ // last -beginExternalUpdate:usingSoftwareRenderer:; DroidVMDisplay shows a swap when it comes, not at a VBL. Without an update in the
+-// last second the grid's answer stands. The refresh is droidvm-display-hz's (120 by default). A heavy window drag went from 60 frames
+-// a second (updates 16.6 ms apart, kc283) to 96 (10.4 ms, kc282), its input to GPU end from 18.7 to 14.7 ms (medians).
++// last second the grid's answer stands. The refresh is droidvm-display-hz's when the boot line has one, else 120 (the panel's mode, which
++// macOS reports natively). A heavy window drag went from 60 frames a second (updates 16.6 ms apart, kc283) to 96 (10.4 ms, kc282), its
++// input to GPU end from 18.7 to 14.7 ms (medians; VM).
+ static std::atomic<uint64_t> gUpdateBegan{0},gLastAsk{0};
+ static double hostSeconds(uint64_t t) {
+  static mach_timebase_info_data_t base;if(!base.denom)mach_timebase_info(&base);
+@@ -519,9 +540,11 @@
+  static mach_timebase_info_data_t base;if(!base.denom)mach_timebase_info(&base);
+  return (uint64_t)(seconds*1e9*base.denom/base.numer);
+ }
+-__attribute__((constructor)) static void freeWakeupFromBootArgs() {
++__attribute__((constructor)) static void freeWakeupInWindowServer() {
++ if(strcmp(getprogname(),"WindowServer"))return;
++ if(caPacingOff("no-ca-free-wakeup")){fprintf(stderr,"NativeAdrenoMetal: free wakeup off (no-ca-free-wakeup)\n");return;}
+  char args[1024]={};size_t size=sizeof(args)-1;
+- if(strcmp(getprogname(),"WindowServer") || sysctlbyname("kern.bootargs",args,&size,nullptr,0) || !strstr(args,"ca-free-wakeup=1"))return;
++ if(sysctlbyname("kern.bootargs",args,&size,nullptr,0))args[0]=0;
+  const char *hz=strstr(args,"droidvm-display-hz=");
+  const double refresh=1.0/(hz && atoi(hz+19)>=30 && atoi(hz+19)<=240?atoi(hz+19):120);
+  Class display=objc_getClass("CAWindowServerDisplay");
