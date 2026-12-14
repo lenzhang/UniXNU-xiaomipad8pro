@@ -28,7 +28,7 @@ Both are `B` rows (kept on the line) in `tooling/k27/args-governed-defaults.txt`
 | `package/PianoWifi/WifiAwdlCore.h` | the ~55 AWDL/P2P IOCTL dispatcher, EV 46/48/195 formatters, D2D-v1 -> AWDL TLV re-compressor, node-presence tracker (adapted copy, UniXNU-sheng `25d8b33`) |
 | `package/PianoWifi/WifiAwdlIoucRing.h` | the 48-byte IO80211 event-pipe record writer, 64 KiB ring + 16 KiB state (verbatim copy, UniXNU-sheng `25d8b33`) |
 | `package/PianoWifi/PianoWifiAwdlAbi.h` | our own small ABI the core needs (channel helpers, status structs); replaces `nw_abi.h`, which has no licence header and is not used |
-| `package/PianoWifi/awdl/nw_awdl_proto.{h,c}`, `nw_p2p_awdl.{h,c}` | the protocol and P2P/ROC engines (verbatim copies, Ath12kWifi `9f32a5e`); **not built in M0** (no RF entry point is called; they are M1's) |
+| `package/PianoWifi/awdl/nw_awdl_proto.{h,c}`, `nw_p2p_awdl.{h,c}` | the protocol and P2P/ROC engines (verbatim copies, Ath12kWifi `9f32a5e`); compiled and linked into the kext (`-fapple-kext`, `signed-integer-overflow` sanitizer off for `nw_*` so no new ubsan import) and host-compiled with `-Wall -Wextra -Werror` + ASan/UBSan, but no entry point is called in M0 (they are M1's); `tooling/k27/kext-shim/errno.h` maps the verbatim `<errno.h>` onto xnu's `<sys/errno.h>` |
 | `tooling/k27/sync-ionetworkinterface-188.py` | derives the IONetworkingFamily-188 form of `IONetworkInterface.h` into `out/native-kexts/PianoWifiEthernet/inc-net-188` (ahead of the SDK in `-I`) |
 | `tooling/k27/check-kext-vtable-slots.py` | host-side vtable slot count of the new classes (346 / 400) |
 | `package/PianoWifi/tests/awdl_core_host.cpp`, `awdl_ring_host.cpp`, `apple80211_host.cpp` (`testAwdlParentHooks`) | host tests (ASan/UBSan) |
