@@ -94,6 +94,10 @@ UNIFIED_EXECUTABLES[29] = {'hybrid': 'a95bbb15aab5847f1b65fe8d67976f739f7e15d0fb
 # (sha256 0596879d); the benchmark set is the same direct-a830 build.
 UNIFIED_EXECUTABLES[30] = {'hybrid': 'b6e97198b9295d84fefcdb835f3dfc2454de22d57d6067b2336748d30da90007',
                            'pure-direct': '5035a31ebeec1f01f0b54b070af0fa3e2ba273026189312446628e91add00853'}
+# Step 3.6.31 (pad2): both bundles relinked at 0e7927172 (DIRECT_SOURCE_31: frontend 0161 in the Hybrid one), the same Mesa 0033
+# ICD 0596879d; the Direct dylib rebuilt (NativeAdrenoPublish.h of the LLCC readback change), the benchmark set its @rpath copy.
+UNIFIED_EXECUTABLES[31] = {'hybrid': 'fd7e85e11ec8e26eed94c7c23c0aa52e93aaca109b27cdcdd16f521446484a4a',
+                           'pure-direct': 'faaac73b670e5db8b4c761114e34c74ffd9ff78f945eb922c8fea056f246cc30'}
 # The signed Direct dylib that both bundles of a step carry, by release step. The producers of Step 3.6.22 and
 # Step 3.6.23 stage it beside the bundles as well.
 DIRECT_DYLIBS = {
@@ -107,6 +111,7 @@ DIRECT_DYLIBS[27] = DIRECT_DYLIBS[26]
 DIRECT_DYLIBS[28] = DIRECT_DYLIBS[27]
 DIRECT_DYLIBS[29] = DIRECT_DYLIBS[28]
 DIRECT_DYLIBS[30] = '3f6702592dc03ab1b580599391905cde6b79f2e3cd7da2de5d55d85e5cf1d247'
+DIRECT_DYLIBS[31] = '6b6137708fe822918b3773144a74a60489f1a51abc4d2d90da7a2da33b5e5d68'   # NativeAdrenoPublish.h (d89e1977a)
 # {release step: installed predecessor step}. A release reads the installed trust through --step<N>, where N is this
 # table's entry: the kit's ul-s36p<N>/live and K-s36p<N>.macho.trustcache. Step 3.6.24 was held at NO-GO and never
 # installed, so Step 3.6.25 follows the installed Step 3.6.23 through the same --step23 as Step 3.6.24, not the step
