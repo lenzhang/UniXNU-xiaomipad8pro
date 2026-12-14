@@ -171,7 +171,7 @@ struct air_window {
    unsigned slot;
    uint32_t byte, limit_lo, enough, span;
    uint64_t limit_end;
-   bool raw_size, strict_ult, pure_guard, dom_guard;
+   bool raw_size, strict_ult, pure_guard, dom_guard, remask;
 };
 
 static uint32_t
@@ -406,10 +406,31 @@ air_window_guard(nir_def *guard, unsigned slot, nir_def *base, uint32_t byte,
 }
 
 static bool
+air_word_shift_tautology(nir_def *cond)
+{
+   nir_def *sh = NULL;
+   if (air_literal(tile_operand(cond, nir_op_uge, 0), UINT32_MAX >> 2))
+      sh = tile_operand(cond, nir_op_uge, 1);
+   else if (air_literal(tile_operand(cond, nir_op_ult, 1), (UINT32_MAX >> 2) + 1))
+      sh = tile_operand(cond, nir_op_ult, 0);
+   if (sh && tile_operand(sh, nir_op_bcsel, 1) && air_literal(tile_operand(sh, nir_op_bcsel, 2), 0))
+      sh = tile_operand(sh, nir_op_bcsel, 1);
+   return sh && sh->bit_size == 32 && air_literal(tile_operand(sh, nir_op_ushr, 1), 2);
+}
+
+static bool
 air_pure_word_guard(nir_def *guard, unsigned slot, nir_def *offset, bool dom_raw)
 {
    if (!guard || guard->bit_size != 1 || guard->num_components != 1)
       return false;
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_def *a = tile_operand(guard, nir_op_iand, i);
+      nir_def *b = tile_operand(guard, nir_op_iand, 1 - i);
+      if (a && b && air_word_shift_tautology(a)) {
+         guard = b;
+         break;
+      }
+   }
    if (tile_operand(guard, nir_op_ult, 0) == offset) {
       nir_def *lim = tile_operand(guard, nir_op_ult, 1);
       bool raw = false;
@@ -472,17 +493,29 @@ air_window_word(nir_intrinsic_instr *load, uint32_t cached, struct air_window *o
     * runtime address when tile_reads selected address clamping. */
    nir_def *outer_guard = tile_operand(address, nir_op_bcsel, 0);
    nir_def *inner_addr = tile_operand(address, nir_op_bcsel, 1);
+   bool merged_mask = false;
    if (outer_guard && inner_addr && air_literal(tile_operand(address, nir_op_bcsel, 2), 0) &&
        tile_operand(inner_addr, nir_op_bcsel, 0) &&
-       air_pure_word_guard(outer_guard, (unsigned)slot, inner_addr, true) &&
-       air_result_guard(&load->def) == outer_guard) {
-      nir_foreach_use(use, &load->def) {
-         nir_alu_instr *sel = nir_instr_as_alu(nir_src_use_instr(use));
-         if (sel->def.num_components == 1 && sel->instr.block == load->instr.block) {
-            address = inner_addr;
-            replace = &sel->def;
+       air_pure_word_guard(outer_guard, (unsigned)slot, inner_addr, true)) {
+      nir_def *inner_guard = tile_operand(inner_addr, nir_op_bcsel, 0);
+      nir_def *res_guard = air_result_guard(&load->def);
+      bool exact_outer = res_guard == outer_guard;
+      bool combined = !exact_outer && res_guard &&
+                      ((tile_operand(res_guard, nir_op_iand, 0) == inner_guard &&
+                        tile_operand(res_guard, nir_op_iand, 1) == outer_guard) ||
+                       (tile_operand(res_guard, nir_op_iand, 0) == outer_guard &&
+                        tile_operand(res_guard, nir_op_iand, 1) == inner_guard));
+      if (exact_outer || combined) {
+         nir_foreach_use(use, &load->def) {
+            nir_alu_instr *sel = nir_instr_as_alu(nir_src_use_instr(use));
+            if (sel->def.num_components == 1 && sel->instr.block == load->instr.block &&
+                (!combined || air_literal(tile_operand(&sel->def, nir_op_bcsel, 2), 0))) {
+               address = inner_addr;
+               replace = &sel->def;
+               merged_mask = combined;
+            }
+            break;
          }
-         break;
       }
    }
 
@@ -496,7 +529,7 @@ air_window_word(nir_intrinsic_instr *load, uint32_t cached, struct air_window *o
       nir_def *value = replace ? replace : &load->def;
       struct air_window cand = {0};
       if (air_window_guard(guard, (unsigned)slot, base, byte, &cand) &&
-          air_result_masked(value, guard)) {
+          (merged_mask || air_result_masked(value, guard))) {
          cand.load = load;
          cand.base = base;
          cand.guard = guard;
@@ -504,6 +537,7 @@ air_window_word(nir_intrinsic_instr *load, uint32_t cached, struct air_window *o
          cand.slot = (unsigned)slot;
          cand.byte = byte;
          cand.dom_guard = false;
+         cand.remask = merged_mask;
          *out = cand;
          return true;
       }
@@ -689,8 +723,11 @@ join_adjacent_words(nir_shader *nir, uint32_t cached, uint8_t *prefix)
                                             .align_mul = 4,
                                             .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
                for (unsigned k = 0; k < n; ++k) {
+                  nir_def *ch = nir_channel(&b, vec, k);
+                  if (run[k]->remask)
+                     ch = nir_bcsel(&b, runtime[first].guard, ch, nir_imm_int(&b, 0));
                   nir_def *value = run[k]->replace ? run[k]->replace : &run[k]->load->def;
-                  nir_def_rewrite_uses(value, nir_channel(&b, vec, k));
+                  nir_def_rewrite_uses(value, ch);
                   run[k]->load = NULL;
                }
                progress = true;
