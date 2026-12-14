@@ -30,10 +30,11 @@
 //                    Its own thermal back-off (2026-11-15, ufs5r3): the hottest CPU sensor at -step C (88) steps the boost one
 //                    level down every piano-thermal-fast-ms — never up again in this boot — and at -end C (90) the boost is over
 //                    at once (Governor.h BoostBackoff; the ufs5 rerun peaked at 97.3 C against the 92 C line without it).
-// The thermal limit of modes 2 and 3: by default (piano-cpufreq-prop-junction=1, live as root's machdep.piano_cpufreq_prop_junction)
+// The thermal limit of modes 2 and 3: by default (piano-cpufreq-prop-junction=0 since 2026-12-14: the loop lost GB7.1 CPU to the
+// ladder on three pad2 images, Step 3.6.30-32; live as root's machdep.piano_cpufreq_prop_junction) the step-wise ladder below; with 1
 // the 4-stage proportional closed loop of ProportionalJunction.h on the hottest cpu-* zone (full speed under 95 C, a linear
 // per-mille ceiling through Fair / Serious / Critical to 104.5 C, the hard-clamp OPP from there; the thresholds move with
-// piano-cpufreq-hot, the Critical ceiling is shared by both clusters); with 0 the step-wise ladder (Cluster.h): one level down per
+// piano-cpufreq-hot, the Critical ceiling is shared by both clusters); the step-wise ladder (Cluster.h, Android's step_wise shape): one level down per
 // 50 ms or fast poll interval, whichever is longer, while any cpu-* sensor of the cluster is at piano-cpufreq-hot (default 95 C,
 // c17.2 governance; never above the zone's stock passive trip; 0 = the stock trips), independent of the piano-thermal mode.
 // machdep.piano_cpufreq_hot accepts 85..105 C from root. The critical cut still applies immediately in both.
@@ -345,7 +346,7 @@ void readArgs()
   if (gArgs.hotC && gArgs.hotC < 40) gArgs.hotC = 40;
   __atomic_store_n(&gCpuHotC, gArgs.hotC, __ATOMIC_RELEASE);
   // The junction controller (ProportionalJunction.h): 1 the proportional closed loop, 0 the step-wise ladder (A/B on one boot)
-  gArgs.propJunction = bootArg("piano-cpufreq-prop-junction", 1) ? 1 : 0;
+  gArgs.propJunction = bootArg("piano-cpufreq-prop-junction", 0) ? 1 : 0;   // default the ladder: Step 3.6.30-32 same-boot GB7.1 A/B, loop -4..-6 % SC, -9 % MC
   __atomic_store_n(&gPropJunction, gArgs.propJunction, __ATOMIC_RELEASE);
   gArgs.releaseC = clampU(bootArg("piano-cpufreq-release", 0), 0, 118);
   gArgs.cutC = clampU(bootArg("piano-cpufreq-cut", 0), 0, 125);
