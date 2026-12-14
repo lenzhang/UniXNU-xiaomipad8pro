@@ -178,9 +178,11 @@ bool bootArgument(void *, const char *name, uint32_t *value)
     return true;
   }
   if (!strcmp(name, pianollcc::kGpuReadbackArg)) {
-    // The GPU ACT/clear stores and GBIF-to-DPU visibility still need board evidence. The public knob arms
-    // the mode-4-backed readback, never the generic driver's write transaction on this board.
-    *value = 0;
+    // The route is the GBIF-only tag (Adreno830Start.cpp cpStartOnce): SCID 9 in the two GBIF SCACHE words, read back, and
+    // no LLCC MMIO on any boot (the AND window's first load aborted pad2 on 2026-12-14). On when the argument is absent;
+    // piano-gpu-llcc=0 is the off-switch. The argument itself still arms the OR-only readback (PianoA830.cpp reads it raw).
+    if (PE_parse_boot_argn(name, value, sizeof *value)) return true;
+    *value = 1;
     return true;
   }
   if (PE_parse_boot_argn(name, value, sizeof *value)) {

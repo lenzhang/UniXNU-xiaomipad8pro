@@ -2099,35 +2099,42 @@ int main()
     b=board13t();b.knobs.acd=1;faults["Sm8750AossQmpSendAcdState"]={kIOReturnTimeout,0,0,0};
     CHECK(run(&b)==kIOReturnSuccess && !called("start-acd") && !lastDcvs.acd && adreno830_status.qmp==A830QmpTimeout);
     faults.clear();
-    /* LLCC off leaves all six windows unmapped, with no helper or release callback. */
+    /* piano-gpu-llcc=0 (the off-switch; the knob table's own default) leaves all six windows unmapped, with no helper or release callback. */
     b=board13t();
     CHECK(run(&b)==kIOReturnSuccess && lastHwInit.llcc_scid==0 && !called("Sm8750LlccEnableGpu") && !powerOps.releaseLlcc);
     for(const auto &window:b.llcc)CHECK(!windows.count(window.phys));
-    /* The LLCC helper is re-run before 9a on restart. A clean cold rollback allows the default path. */
+    /* GPU LLCC is the GBIF-only tag (REA-gpu-llcc-gbif-scid-1214, 2026-12-15): the board's default (PianoA830Board.cpp answers
+     * piano-gpu-llcc with 1 when the argument is absent; the generic default above stays 0) reaches hwInit with SCID 9 and no
+     * LLCC transaction is made on any start: EnableGpu and CommitGpu are never called, the six windows stay mapped with no
+     * store through any of them, the release hook is bound and is a no-op (nothing is owned), and a restart asks for SCID 9
+     * again. The helper's own faults are never reached. Before: CommitGpu after 9a, EnableGpu re-run on restart, a failed
+     * EnableGpu refusing the start or rolling back to SCID 0, DisableGpu on release. */
     b=board13t();b.knobs.llcc=1;
-    CHECK(run(&b)==kIOReturnSuccess && lastHwInit.llcc_scid==9 && called("Sm8750LlccCommitGpu")==1);
-    CHECK(powerOps.releaseLlcc && powerOps.releaseLlcc(powerOps.context)==kIOReturnSuccess &&
-          called("Sm8750LlccDisableGpu")==1);
+    CHECK(run(&b)==kIOReturnSuccess && lastHwInit.llcc_scid==9 && !called("Sm8750LlccEnableGpu") && !called("Sm8750LlccCommitGpu"));
+    for(const auto &window:b.llcc) {const auto at=windows.find(window.phys);CHECK(at!=windows.end());for(const uint8_t byte:at->second)CHECK(!byte);}
+    CHECK(powerOps.releaseLlcc && powerOps.releaseLlcc(powerOps.context)==kIOReturnSuccess && !called("Sm8750LlccDisableGpu"));
     uint16_t llccStep=0;
     CHECK(powerOps.cpStart(powerOps.context,41,&llccStep)==kIOReturnSuccess && lastHwInit.llcc_scid==9 &&
-          called("Sm8750LlccEnableGpu")==2 && called("Sm8750LlccCommitGpu")==2);
+          called("A830Cp::hwInit")==2 && !called("Sm8750LlccEnableGpu") && !called("Sm8750LlccCommitGpu"));
     faults["Sm8750LlccEnableGpu"]={kIOReturnTimeout,0,0,0};
-    CHECK(powerOps.cpStart(powerOps.context,41,&llccStep)==kIOReturnIOError && llccStep==A830S6StepLlcc &&
-          called("A830Cp::hwInit")==2);
+    CHECK(powerOps.cpStart(powerOps.context,41,&llccStep)==kIOReturnSuccess && lastHwInit.llcc_scid==9 &&
+          called("A830Cp::hwInit")==3 && !called("Sm8750LlccEnableGpu") && !called("LlccRollback"));
     faults.clear();
     CHECK(run(&b)==kIOReturnSuccess);
     faults["A830Gmu::gxOffProven"]={kIOReturnNotReady,0,0,1};
     CHECK(powerOps.gmuForceOff(powerOps.context)==kIOReturnNotReady && !called("Sm8750LlccDisableGpu"));
-    CHECK(powerOps.gmuForceOff(powerOps.context)==kIOReturnSuccess && called("Sm8750LlccDisableGpu")==1);
+    CHECK(powerOps.gmuForceOff(powerOps.context)==kIOReturnSuccess && !called("Sm8750LlccDisableGpu"));   /* nothing owned: nothing released */
     faults.clear();
     b=board13t();b.knobs.llcc=1;faults["Sm8750LlccEnableGpu"]={kIOReturnTimeout,0,0,0};
-    CHECK(run(&b)==kIOReturnSuccess && lastHwInit.llcc_scid==0 && called("LlccRollback")==1);
+    CHECK(run(&b)==kIOReturnSuccess && lastHwInit.llcc_scid==9 && called("A830Cp::hwInit")==1 && !called("LlccRollback"));
     faults["LlccRollback"]={kIOReturnTimeout,0,0,0};
-    CHECK(run(&b)==kIOReturnIOError && adreno830_status.step==A830S6StepLlcc && !called("A830Cp::hwInit"));
+    CHECK(run(&b)==kIOReturnSuccess && lastHwInit.llcc_scid==9 && called("A830Cp::hwInit")==1 && !called("LlccRollback"));
     faults.clear();
+    /* A failed 9a read-back after the GBIF tag: the CP-init rollback runs the helper's abort once (a no-op: nothing was changed
+     * or owned), the commit is never reached and the CP is not started. */
     faults["A830Cp::hwInit"]={kIOReturnIOError,A830CpStepScache,A830ReasonReadback,1};
     CHECK(run(&b)==kIOReturnIOError && adreno830_status.step==A830CpStepScache && called("Sm8750LlccAbortGpu")==1 &&
-          !called("Sm8750LlccCommitGpu") && !called("A830Cp::startCp"));
+          !called("Sm8750LlccEnableGpu") && !called("Sm8750LlccCommitGpu") && !called("A830Cp::startCp"));
     faults.clear();
     /* The host votes of the experiments (M11): LOW_SVS rails, DDR boot level 2, floor 0 after the first M9 answer. */
     b=board13t();b.knobs.rails=0;b.knobs.ddr_boot=2;b.knobs.ddr_floor=0;
