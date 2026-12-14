@@ -8,6 +8,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from . import pace as _pace
+
 REPO = Path(__file__).resolve().parents[3]
 PAD_DIR = "/tmp/ui-score"
 
@@ -167,7 +169,7 @@ class Hid:
             t1 = now_us()
             if mid is None:
                 mid = (t0 + t1) / 2
-            time.sleep(self.delay if pace is None else pace)
+            _pace.wait(self.delay if pace is None else pace)
         self.events.append((mid, kind))
         return mid
 
@@ -187,7 +189,7 @@ class Hid:
         for ch in text:
             for line in self.m.text_lines(ch):
                 self.port.send(line)
-                time.sleep(self.delay)
+                _pace.wait(self.delay)
 
     def move(self, dx, dy, steps=1, kind="move"):
         return self._send(self.m.move_lines(dx, dy, steps), kind)

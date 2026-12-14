@@ -7,6 +7,7 @@ import shlex
 import time
 
 from . import content
+from . import pace
 from . import parsers as P
 from .pad import PAD_DIR, now_us
 from .runner import MEDIA, P60, AERIAL_DIR, STORE
@@ -29,7 +30,7 @@ def scroll_block(run, m, seconds, notch=-1, every=0.016, kind="scroll"):
     end = time.time() + seconds
     while time.time() < end:
         m.event(run.hid.scroll(notch, kind=kind), kind)
-        time.sleep(every)
+        pace.wait(every)
 
 
 def scroll_probes(run, m, count=15, gap=0.45, notch=-1):
@@ -79,7 +80,7 @@ def finder_drag(run, m, seconds):
         run.hid.button(True)
         for _ in range(8):
             run.hid.drag_step(5, 0)
-            time.sleep(0.01)
+            pace.wait(0.01)
         run.hid.button(False)
         time.sleep(0.4)
         w2 = run.windows("Finder")
@@ -102,7 +103,7 @@ def finder_drag(run, m, seconds):
             dx = int(round(160 * (math.cos(a1) - math.cos(a0))))
             dy = int(round(160 * (math.sin(a1) - math.sin(a0))))
             m.event(run.hid.drag_step(dx, dy, kind="drag"), "drag")
-            time.sleep(0.008)
+            pace.wait(0.008)
             k += 1
     m.extra["drag_pad"].append(run.pad.run(pad_date).stdout.strip())
     with m.phase("null-drag-hold"):
@@ -392,7 +393,7 @@ def s10_soak(run, minutes):
                 while time.time() < end:
                     a0, a1 = 2 * math.pi * j / 90, 2 * math.pi * (j + 1) / 90
                     run.hid.move(int(round(120 * (math.cos(a1) - math.cos(a0)))), int(round(120 * (math.sin(a1) - math.sin(a0)))))
-                    time.sleep(0.008)
+                    pace.wait(0.008)
                     j += 1
             # periodic S4: Safari scroll 10 s
             if k % 2 == 0:
@@ -534,7 +535,7 @@ def a6_maps(run):
             run.hid.button(True)
             for i in range(300):
                 run.hid.drag_step(4 if (i // 75) % 2 == 0 else -4, 2 if (i // 150) == 0 else -2)
-                time.sleep(0.008)
+                pace.wait(0.008)
             run.hid.button(False)
         with m.phase("zoom"):
             scroll_block(run, m, 4, 1, every=0.03)
