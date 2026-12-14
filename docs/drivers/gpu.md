@@ -452,9 +452,15 @@ reserved ways). PianoA830 owns the LLCC, so `board/PianoLlccIsland.h`:
   `piano-llcc-island-ok=1` (the kernel's boot line still says what the boot found; its later lines say `now reserved`).
 
 **GPU LLCC readback.** `piano-gpu-llcc=1` exposes `machdep.piano_gpu_llcc_readback` after a successful ADSP-owned
-`piano-llcc-island=4` transaction. The root-only diagnostic performs one readback when written with `1`. It logs both broadcast views
-of the SCID 9 and 11 attributes and activation status, and the shared WRS and algorithm words. A complete readback is evidence of
-read access and bank policy. GPU routing remains off pending exact Gunyah store permissions and GPU-to-display visibility evidence.
+`piano-llcc-island=4` transaction. The root-only diagnostic performs one readback when written with `1`: 42 requests over the 22
+Linux-read words (channel 0 STATUS0, broadcast-OR HW_INFO, TRP_STATUS 9/11, the SCID 9/11 attributes, the ten shared WRS and
+algorithm words), each 32-bit aligned inside its DT window. It never maps the broadcast-AND window (0x26c00000): that window's
+first load aborted pad2 on 2026-12-14 (`REA-llcc-readback-crash-1214`), so an AND-view request reads the OR word at the same
+offset and its line says `and=or-served` (the result line ends with it too). The OR==AND admission passes on the alias; the real
+bank-skew check stays with the activation transaction's ACT_COMPLETE poll (`Adreno830Start`, which maps all three windows).
+`GPU LLCC readback PRE pa=` names the physical address before every map and load, `POST pa= value=` follows it, so a death in the
+readback leaves the faulting address in the console ring and its pstore mirror. A complete readback is evidence of read access
+and bank policy. GPU routing remains off pending exact Gunyah store permissions and GPU-to-display visibility evidence.
 
 **Ceiling slots (2026-11-11, `../policy.md` §5.3).** `callPlatformFunction("piano-gpu-ceiling", false, (void *)kHz, (void *)client)`:
 one slot per caller, client 0 (param2 null: PianoThermal's passive trip and every caller before the slots), 1 the power profile
