@@ -405,12 +405,12 @@ void buildTrips()
              st.clampEnter % 10, gArgs.hotC ? gArgs.hotC : 105u,
              gArgs.cutC ? gArgs.cutC : 125 - gArgs.marginC);
   } else if (gTrips.hotDeci)
-    snprintf(gTripsText, sizeof gTripsText, "one level down per %u ms at %u C (the stock 105/118 C if lower), up per 1 s under %u C, "
-             "slowest at %u C", passiveStepMs(gArgs.fastMs), gArgs.hotC, gArgs.releaseC ? gArgs.releaseC : gArgs.hotC - 5,
+    snprintf(gTripsText, sizeof gTripsText, "step_wise per poll at %u C (stock 105/118 C if lower): down rising/+5 C, up falling, "
+             "clear under %u C, slowest at %u C", gArgs.hotC, gArgs.releaseC ? gArgs.releaseC : gArgs.hotC - 5,
              gArgs.cutC ? gArgs.cutC : 125 - gArgs.marginC);
   else
-    snprintf(gTripsText, sizeof gTripsText, "stock trips (cpu-* passive 105/118 C, hysteresis 5/8 C): one level down per %u ms, up "
-             "per 1 s, slowest at %u C", passiveStepMs(gArgs.fastMs), gArgs.cutC ? gArgs.cutC : 125 - gArgs.marginC);
+    snprintf(gTripsText, sizeof gTripsText, "step_wise per poll on stock trips (105/118 C, hyst 5/8 C): down rising/+5 C, up "
+             "falling, slowest at %u C", gArgs.cutC ? gArgs.cutC : 125 - gArgs.marginC);
 }
 
 ClusterTrips liveJunctionTrips(bool fullOpp, uint32_t hotC)
@@ -738,6 +738,7 @@ struct PerfDomain {
   int32_t step;
   uint32_t limitKhz;   // the thermal limit's level (energy-e23: a ceiling under a mode's cap is told apart from the cap)
   int32_t hotDeci;     // the cluster's hottest cpu zone at the last tick (0.1 C; -9999 no valid reading)
+  uint32_t ladDn, ladUp, ladClr, ladTrip;   // step_wise ladder counters and tripped flag
   // the full table (Perf.h fullopp): the scene's step and cap, the sweep pin, the firmware's level (LEVEL_GET) and the times it
   // differed from ours, the WALT-like demand of the last decision (kHz-equivalent)
   int32_t sceneStep;
@@ -1100,7 +1101,7 @@ char gLimitLine[kDomains][192], gOtherDomains[256];  // extra domains are logged
 int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;
-  constexpr size_t size = 3840 + sizeof gBoardLine + sizeof gTransitionLine;
+  constexpr size_t size = 3840 + 128 + sizeof gBoardLine + sizeof gTransitionLine;   // allow for the ladder counters
   if (!req->oldptr) return SYSCTL_OUT(req, nullptr, size);
   auto *buf = static_cast<char *>(IOMallocData(size));
   if (!buf) return ENOMEM;
@@ -1134,7 +1135,10 @@ int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
       at = catf(buf, size, at, "%s%u:%llu", i ? "," : "", pd.khz[i] / 1000, (unsigned long long)(ns / 1000000ull));
     }
     // appended after the residency list, so the parsers of the fields before it keep working
-    at = catf(buf, size, at, " limit_mhz=%u hot_dC=%d", pd.limitKhz / 1000, pd.hotDeci);
+    at = catf(buf, size, at, " limit_mhz=%u hot_dC=%d lad_dn=%u lad_up=%u lad_clr=%u lad_trip=%u",
+              pd.limitKhz / 1000, pd.hotDeci,
+              __atomic_load_n(&pd.ladDn, __ATOMIC_RELAXED), __atomic_load_n(&pd.ladUp, __ATOMIC_RELAXED),
+              __atomic_load_n(&pd.ladClr, __ATOMIC_RELAXED), __atomic_load_n(&pd.ladTrip, __ATOMIC_RELAXED));
     if (fullFields)   // the full table's fields after the older ones (their parsers keep working)
       at = catf(buf, size, at, " scene_step=%d scene_mhz=%u sweep_mhz=%u fw_mhz=%u fw_checks=%u fw_mismatch=%u demand_mhz=%u"
                 " pin_limited_ms=%llu pin_cancels=%u fw_under=%u fw_over=%u",
@@ -3356,6 +3360,10 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   gPd[d].perfKhz = g.perfKhz();
   gPd[d].limitKhz = g.khz(g.limit());
   gPd[d].hotDeci = thermal[d].valid ? thermal[d].hottestDeci : -9999;
+  __atomic_store_n(&gPd[d].ladDn, g.ladderDown(), __ATOMIC_RELAXED);
+  __atomic_store_n(&gPd[d].ladUp, g.ladderUp(), __ATOMIC_RELAXED);
+  __atomic_store_n(&gPd[d].ladClr, g.ladderClears(), __ATOMIC_RELAXED);
+  __atomic_store_n(&gPd[d].ladTrip, g.ladderTripped() ? 1u : 0u, __ATOMIC_RELAXED);
   gPd[d].step = config.envOn ? envCaps_[d].step() : skinCaps_[d].step(config.scene);
   gPd[d].bursts = burst_[d].windows();
   gPd[d].burstMs = burst_[d].openMs(nowMs);

@@ -15,13 +15,14 @@
 //           or when the power source is unknown (piano-cpufreq-bat0/1), its Balanced caps on external power (-ac0/1: 3532.8 /
 //           4089.6 MHz), the thermal limit); floor piano-cpufreq-min0/1. A ceiling that drops applies at once.
 // thermal limit (both modes; thermal() is called on every sensor poll): with setProportionalJunction(true) (PianoThermal.cpp:
-//   machdep.piano_cpufreq_prop_junction, default 1) the 4-stage proportional closed loop of ProportionalJunction.h; else Linux's
-//   step_wise (Cluster.h), since 2026-11-12 on a hard ceiling under the stock trips: any of the cluster's cpu-* sensors at or over
-//   piano-cpufreq-hot (default 105 C; never above the zone's stock passive trip, 105 C or 118 C; 0 = the stock trips)
-//   -> one level down immediately, then at least 50 ms between steps; all under the release point (piano-cpufreq-release, default
-//   5 C under the ceiling) -> one level up per riseMs (1 s); in between
-//   held; at the critical threshold (125 C - piano-thermal-margin), without a reading, or in PianoThermal's critical state ->
-//   the slowest level at once. The ceiling holds at every piano-thermal level (piano-cpufreq implies the level 1 readout).
+//   machdep.piano_cpufreq_prop_junction, default 0) the 4-stage proportional closed loop of ProportionalJunction.h; else a
+//   step_wise ladder (Cluster.h) per poll on the trend of hottestDeci against the previous call: tripped is set at
+//   hotExcessDeci >= 0 (piano-cpufreq-hot, 105 C on AC or in battery High Power and 95 C otherwise by default;
+//   never above a zone's stock passive trip, 105/118 C; 0 = stock trips)
+//   and cleared only when under the release point (87 C full-OPP, 92 C cool recovery) and falling (limit -> top). At/over the
+//   trip: first crossing, unknown trend, rising, or >= trip + 5 C backstop -> one level down; falling -> one level up (never
+//   above top-1); stable -> hold. Tripped under the trip: falling -> one level up to top (in band) or clear (under release);
+//   rising/stable -> hold. Not tripped -> top. At most one level per call; invalid reading or cut -> slowest at once, tripped.
 // busy is the active ticks without PianoThermal's own work (busyPermilleActive), averaged over CoreLoad's trailing 50 ms at the 5 ms
 // poll (30 ms for a sustained heavy burst); a window with the per-core clock measurement in it is dropped.
 #ifndef PIANO_THERMAL_GOVERNOR_H
@@ -486,9 +487,9 @@ class Governor {
     level_ = uint8_t(boot < count_ ? boot : 0);
     limit_ = uint8_t(count_ - 1);
     clearDown();
-    steppedDown_ = false;
-    bridgeReleaseBand_ = false;
-    resetCooling();
+    ladderTripped_ = false;
+    ladderLastDeci_ = kNoLastDeci;
+    ladderDown_ = ladderUp_ = ladderClears_ = 0;
     resetJunction();
   }
 
@@ -499,37 +500,44 @@ class Governor {
     if (proportional_) return thermalProportional(in, nowMs, peer);
     const uint8_t before = limit_;
     const unsigned top = count_ - 1u;
-    const uint64_t bridgeMs = 2ull * (config_.stepMs > ActivityCadence::kHighPowerIdleMs
-                                     ? config_.stepMs : ActivityCadence::kHighPowerIdleMs);
     if (!in.valid || in.cut) {
       limit_ = 0;
-      resetCooling();
-    } else if (in.hotExcessDeci >= 0) {
-      if (limit_ > 0 && (!steppedDown_ || nowMs < downAtMs_ || nowMs - downAtMs_ >= passiveStepMs(config_.stepMs))) {
-        --limit_;
-        steppedDown_ = true;
-        downAtMs_ = nowMs;
+      ladderTripped_ = true;
+      ladderLastDeci_ = in.valid ? in.hottestDeci : kNoLastDeci;
+      return limit_ != before;
+    }
+    const bool hasPrev = ladderLastDeci_ != kNoLastDeci;
+    const bool rising = hasPrev && in.hottestDeci > ladderLastDeci_;
+    const bool falling = hasPrev && in.hottestDeci < ladderLastDeci_;
+    ladderLastDeci_ = in.hottestDeci;
+    if (in.hotExcessDeci >= 0) {
+      const bool first = !ladderTripped_;
+      ladderTripped_ = true;
+      if (in.hotExcessDeci >= kLadderBackstopDeci || first || !hasPrev || rising) {
+        if (limit_ > 0) {
+          --limit_;
+          ++ladderDown_;
+        }
+      } else if (falling) {
+        const unsigned maxLimit = top > 0 ? top - 1u : 0u;
+        if (limit_ < maxLimit) {
+          ++limit_;
+          ++ladderUp_;
+        }
       }
-      resetCooling();
-    } else if (in.releaseExcessDeci < 0 && limit_ < top) {
-      if (!cooling_ || nowMs < coolLastMs_) {
-        cooling_ = true;
-        coolSinceMs_ = nowMs;
-      } else if (coolPaused_) {
-        const uint64_t gap = nowMs - coolLastMs_;
-        // Exclude the entire gap from the cool dwell. Longer excursions restart it.
-        coolSinceMs_ = gap <= bridgeMs ? coolSinceMs_ + gap : nowMs;
+    } else if (!ladderTripped_) {
+      limit_ = uint8_t(top);
+    } else if (in.releaseExcessDeci < 0) {
+      if (falling) {
+        limit_ = uint8_t(top);
+        ladderTripped_ = false;
+        ++ladderClears_;
       }
-      coolPaused_ = false;
-      coolLastMs_ = nowMs;
-      if (nowMs - coolSinceMs_ >= config_.riseMs) {
+    } else if (falling) {
+      if (limit_ < top) {
         ++limit_;
-        coolSinceMs_ = nowMs;
+        ++ladderUp_;
       }
-    } else if (bridgeReleaseBand_ && cooling_ && nowMs >= coolLastMs_ && nowMs - coolLastMs_ < bridgeMs) {
-      coolPaused_ = true;
-    } else {
-      resetCooling();
     }
     return limit_ != before;
   }
@@ -559,8 +567,10 @@ class Governor {
     if (on == proportional_) return;
     proportional_ = on;
     resetJunction();
-    steppedDown_ = false;
-    resetCooling();
+    if (!on) {
+      ladderTripped_ = limit_ < count_ - 1u;
+      ladderLastDeci_ = kNoLastDeci;
+    }
   }
   bool proportionalJunction() const { return proportional_; }
   // the loop's thresholds (junction::stagesFor: piano-cpufreq-hot and the cluster's lowest stock passive trip)
@@ -669,14 +679,14 @@ class Governor {
   {
     if (khz && (!perfKhz_ || khz < perfKhz_)) perfKhz_ = khz;
   }
-  // the thermal limit's release rate (one level up per riseMs under the release point; the full table's Android rule: faster)
+  // Retained for callers and the proportional path; the step_wise ladder does not use riseMs, bridge band or cooling dwell.
   void setRiseMs(uint32_t ms) { config_.riseMs = ms ? ms : 1; }
-  void setBridgeReleaseBand(bool allowed)
-  {
-    if (!allowed && coolPaused_) resetCooling();
-    bridgeReleaseBand_ = allowed;
-  }
-  void resetCooling() { cooling_ = coolPaused_ = false; }
+  void setBridgeReleaseBand(bool) {}
+  void resetCooling() {}
+  uint32_t ladderDown() const { return ladderDown_; }
+  uint32_t ladderUp() const { return ladderUp_; }
+  uint32_t ladderClears() const { return ladderClears_; }
+  bool ladderTripped() const { return ladderTripped_; }
   void resetLoadHistory() { rawWant_ = 0; clearDown(); }
   unsigned rawWant() const { return rawWant_; }
   uint32_t perfKhz() const { return perfKhz_; }
@@ -745,8 +755,11 @@ class Governor {
   uint32_t lowTicks_ = 0;
   uint64_t lowTimeNs_ = 0;
   void clearDown() { lowTicks_ = pending_ = 0; lowTimeNs_ = 0; }
-  uint64_t downAtMs_ = 0, coolSinceMs_ = 0, coolLastMs_ = 0;
-  bool steppedDown_ = false, cooling_ = false, coolPaused_ = false, bridgeReleaseBand_ = false;
+  static constexpr int32_t kNoLastDeci = INT32_MIN;
+  static constexpr int32_t kLadderBackstopDeci = 50;
+  int32_t ladderLastDeci_ = kNoLastDeci;
+  uint32_t ladderDown_ = 0, ladderUp_ = 0, ladderClears_ = 0;
+  bool ladderTripped_ = false;
   bool proportional_ = false;
   junction::Loop junction_;
   junction::Coupling coupling_;
