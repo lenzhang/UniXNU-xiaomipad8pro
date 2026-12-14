@@ -99,23 +99,48 @@ static inline bool native_adreno_direct_rt_requested()
     return native_adreno_direct_master_enabled() && value && std::strcmp(value, "1") == 0;
 }
 
+// Shipped default for Direct compute when neither PIANO_METAL_DIRECT_COMPUTE
+// nor the boot arg says anything (direct_defaults.h row 1). Measured: every
+// lane GB Metal compute score ran with this on. It stays inside this header
+// because the header is copied alone into the Mesa and stage trees. 1 = on.
+#define PIANO_DIRECT_DEFAULT_COMPUTE 1
+// The compositor keeps compute off by default: its own compute (vibrancy blur,
+// CoreImage) moves only after its drag A/B. PIANO_METAL_DIRECT_COMPUTE=1 or
+// the boot arg =1 still turns it on there. A scope limit, not a refusal.
+inline constexpr char native_adreno_direct_compute_default_off_program[] = "WindowServer";
+
+static inline std::string_view native_adreno_direct_program_name()
+{
+    const char *name = getprogname();
+    return name ? std::string_view(name) : std::string_view();
+}
+
+static inline bool native_adreno_direct_compute_default(std::string_view program)
+{
+    return PIANO_DIRECT_DEFAULT_COMPUTE && program != native_adreno_direct_compute_default_off_program;
+}
+
+// A set environment value decides alone: "1" is on, anything else is off. Else
+// the last boot-arg token PIANO_METAL_DIRECT_COMPUTE=value decides ("1" on,
+// anything else off). Else the shipped default for this process applies.
 static inline bool native_adreno_direct_compute_enabled(
-    std::optional<std::string_view> environment, std::string_view boot_args)
+    std::optional<std::string_view> environment, std::string_view boot_args,
+    std::string_view program = native_adreno_direct_program_name())
 {
     if (environment)
         return *environment == "1";
     constexpr std::string_view whitespace = " \t\n\r\v\f";
     constexpr std::string_view knob = native_adreno_direct_compute_knob;
-    bool opt_in = false;
+    std::optional<bool> requested;
     while (true) {
         const auto start = boot_args.find_first_not_of(whitespace);
         if (start == std::string_view::npos)
-            return opt_in;
+            return requested.value_or(native_adreno_direct_compute_default(program));
         boot_args.remove_prefix(start);
         const auto token = boot_args.substr(0, boot_args.find_first_of(whitespace));
         if (token.size() > knob.size() && token.compare(0, knob.size(), knob) == 0 &&
             token[knob.size()] == '=')
-            opt_in = token.substr(knob.size() + 1) == "1";
+            requested = token.substr(knob.size() + 1) == "1";
         boot_args.remove_prefix(token.size());
     }
 }
@@ -127,14 +152,17 @@ static inline bool native_adreno_direct_compute_requested()
     if (const char *value = std::getenv(native_adreno_direct_compute_knob))
         return native_adreno_direct_compute_enabled(std::string_view(value), {});
 
+    // An unreadable boot-arg sysctl says nothing: the shipped default applies.
+    std::string args;
     size_t bytes = 0;
-    if (sysctlbyname("kern.bootargs", nullptr, &bytes, nullptr, 0) != 0 || !bytes)
-        return false;
-    std::string args(bytes, '\0');
-    if (sysctlbyname("kern.bootargs", args.data(), &bytes, nullptr, 0) != 0)
-        return false;
-    return native_adreno_direct_compute_enabled(
-        std::nullopt, std::string_view(args.data(), strnlen(args.data(), bytes)));
+    if (sysctlbyname("kern.bootargs", nullptr, &bytes, nullptr, 0) == 0 && bytes) {
+        args.assign(bytes, '\0');
+        if (sysctlbyname("kern.bootargs", args.data(), &bytes, nullptr, 0) == 0)
+            args.resize(strnlen(args.data(), bytes));
+        else
+            args.clear();
+    }
+    return native_adreno_direct_compute_enabled(std::nullopt, args);
 }
 
 static inline bool native_adreno_direct_requested()

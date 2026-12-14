@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include "direct_defaults.h"
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -235,19 +236,10 @@
         [_residency addObject:resource];
     }
 }
+static_assert(native::direct_defaults::encoder_capacity == native::encoder_dispatch_limit);
 static size_t directMaxDispatches()
 {
-    static const size_t limit = []() -> size_t {
-        const char* value = std::getenv("PIANO_DIRECT_MAX_DISPATCHES");
-        if (value) {
-            unsigned parsed = 0;
-            const char* end = value + std::strlen(value);
-            const auto result = std::from_chars(value, end, parsed);
-            if (result.ec == std::errc{} && result.ptr == end && parsed >= 1 && parsed <= 256)
-                return parsed;
-        }
-        return 16;
-    }();
+    static const size_t limit = native::direct_defaults::resolve_max_dispatches(std::getenv("PIANO_DIRECT_MAX_DISPATCHES"));
     return limit;
 }
 
@@ -269,17 +261,15 @@ static bool directMergePasses()
     return merge;
 }
 
-// Opt in separately from within-pass pipelining. Direct AIR buffer and
-// image bindings have access masks and ranges. Opaque residency and scene
-// references still require the conservative pass boundary.
+// On by default, separately from within-pass pipelining (PIANO_DIRECT_PIPELINE_PASSES=0
+// turns it off). Direct AIR buffer and image bindings have access masks and ranges.
+// Opaque residency and scene references still require the conservative pass boundary.
+// Needs pipelined dispatches and merged passes.
 static bool directPipelinePasses()
 {
-    static const bool enabled = [] {
-        const char* passes = std::getenv("PIANO_DIRECT_PIPELINE_PASSES");
-        const char* launches = std::getenv("PIANO_DIRECT_PIPELINE_DISPATCHES");
-        return passes && std::strcmp(passes, "1") == 0 &&
-               launches && std::strcmp(launches, "1") == 0 && directMergePasses();
-    }();
+    static const bool enabled = native::direct_defaults::resolve_pipeline_passes(
+        std::getenv("PIANO_DIRECT_PIPELINE_PASSES"), std::getenv("PIANO_DIRECT_PIPELINE_DISPATCHES"),
+        directMergePasses());
     return enabled;
 }
 
@@ -314,16 +304,9 @@ static size_t directChunkLimit(const native::Engine::Batch& batch)
     const auto ordinary = directMaxDispatches();
     if (!batch.single_encoder || !batch.blits.empty() || !directMergePasses() || directCoalesceCommands())
         return ordinary;
-    static const size_t limit = []() -> size_t {
-        const char* value = std::getenv("PIANO_DIRECT_MAX_ENCODER_DISPATCHES");
-        if (!value)
-            return std::getenv("PIANO_DIRECT_MAX_DISPATCHES") ? directMaxDispatches() : native::encoder_dispatch_limit;
-        unsigned parsed = 0;
-        const char* end = value + std::strlen(value);
-        const auto result = std::from_chars(value, end, parsed);
-        return result.ec == std::errc{} && result.ptr == end && parsed && parsed <= native::encoder_dispatch_limit ?
-            parsed : directMaxDispatches();
-    }();
+    static const size_t limit = native::direct_defaults::resolve_encoder_dispatches(
+        std::getenv("PIANO_DIRECT_MAX_ENCODER_DISPATCHES"), std::getenv("PIANO_DIRECT_MAX_DISPATCHES") != nullptr,
+        directMaxDispatches());
     return limit;
 }
 
