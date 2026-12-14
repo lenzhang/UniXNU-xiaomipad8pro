@@ -2,6 +2,7 @@
 """Assemble the Direct Metal live overlay and additive static trust cache."""
 import argparse
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import shutil
@@ -428,6 +429,13 @@ def fastrpc_rows(stage_dir):
     return rows, record
 
 
+# From Step 3.6.36 on a producer stages the Turnip ICD's input record (tooling/metal/turnip_icd_key.py) beside its bundles.
+ICD_KEY_STEP = 36
+_icd_key_spec = importlib.util.spec_from_file_location('turnip_icd_key', REPO / 'tooling/metal/turnip_icd_key.py')
+icd_key = importlib.util.module_from_spec(_icd_key_spec)
+_icd_key_spec.loader.exec_module(icd_key)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('predecessor', 'bundle_stage', 'bench_stage', 'out'):
@@ -776,6 +784,12 @@ def main():
             provenance['link_bridge_sha256'] = digest(args.bundle_stage / 'bridge-direct.a')
     if args.step >= 23:
         provenance['benchmark_direct_dylib'] = bench_direct
+    if args.step >= ICD_KEY_STEP:
+        # The Hybrid ICD compiles the ABI headers build-turnip-a830.sh stages (NativeAdrenoDirectShared.h gates Mesa 0032's Direct
+        # partition): the producer carries the ICD's input record, and it must name this tree's inputs, or the ICD is rebuilt.
+        provenance['turnip'].update(icd_key.release_check(REPO, args.bundle_stage / icd_key.RECORD_NAME,
+                                                          bundle / 'Contents/MacOS/libvulkan_freedreno.dylib'))
+        print(f"PASS the Hybrid ICD's input record names this tree's inputs (key {provenance['turnip']['icd_key'][:16]})")
     if args.step == 16 or args.step >= 19:
         dump(out / 'metal-provenance.json', provenance)
     dump(live / 'live.json', {**old_record, 'files': files, 'archive_sha256': stage.sha(archive),

@@ -213,6 +213,13 @@ if stale "$TURNIP" "$LIB" "$0" || [ "$(cat "$O/bind.src" 2>/dev/null)" != "$BIND
   printf '%s\n' "$BIND_ID" > "$O/bind.src"
 fi
 
+# The ICD's input record (tooling/metal/turnip_icd_key.py): every repository file this ICD compiles or follows (the headers staged
+# into $O/abi above, NativeAdrenoDirectShared.h among them: Mesa 0032 reserves the Direct partition on its say; the Mesa patches; this
+# script) and the verified external inputs. A release producer stages it beside its bundles as turnip-icd.inputs.json, and the
+# release stager refuses an ICD whose record names other inputs than the release tree: a header change rebuilds the ICD.
+python3 -B "$D/tooling/metal/turnip_icd_key.py" write "$TURNIP.inputs.json" --repo "$D" --abi "$ABI" \
+  --mesa-digest "$MESA_DIGEST" --bind-digest "$BIND_ID" --arch "$ICD_ARCH" --icd "$TURNIP"
+
 if [ "$MODE" = --icd-only ]; then
   python3 "$D/tooling/metal/check-bundle-paths.py" "$TURNIP" --checkout "$D" --checkout "$SRC" --checkout "$O"
   printf '%s\n' "$TURNIP"
