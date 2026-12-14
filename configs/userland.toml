@@ -10,7 +10,8 @@
 #                is a command-line tool and is always installed (default_on must be true).
 # [[unit.file]]  one installed file:
 #   dest         its path on the tablet: /Library/LaunchDaemons/<Label>.plist, /Library/LaunchAgents/<Label>.plist (a launchd job,
-#                root:wheel 0644: launchd refuses any other), /usr/local/bin/<name> (commands), /usr/local/libexec/<name> (helpers),
+#                root:wheel 0644: launchd refuses any other), /Library/Preferences/<domain>.plist (root-owned preference plist,
+#                root:wheel 0644, no CDHash), /usr/local/bin/<name> (commands), /usr/local/libexec/<name> (helpers),
 #                /usr/local/share/piano/wallpaper/<name> (the still wallpaper's data files)
 #   owner, mode  default "root:wheel"; mode in octal ("0755" programs and scripts, "0644" job files)
 #   build        "copy": `source` as it is
@@ -991,3 +992,15 @@ mode = "0755"
 source = "tooling/userland/login-items/com.unixnu.piano-first-login.plist"
 dest = "/Library/LaunchDaemons/com.unixnu.piano-first-login.plist"
 mode = "0644"
+
+[[unit]]
+name = "piano-airplay-420"
+about = "AirPlay 4:2:0 preferences (/Library/Preferences/com.apple.airplay.plist, root:wheel 0644, no CDHash): SM8750 Qualcomm Iris VPU supports 4:2:0 only and rejects 4-tile 4:4:4 HEVC ('444f') with -12910 (kVTVideoDecoderUnsupportedDataFormatErr); sets receiverSupports444, AVConfBasedMirroringReceiverAllowAllDevices and AVConfBasedMirroringSenderAllowAllDevices to false so AirPlay IN/OUT negotiate 4:2:0 without binary patches"
+default_on = true
+
+[[unit.file]]
+source = "tooling/userland/com.apple.airplay.plist"
+build = "copy"
+dest = "/Library/Preferences/com.apple.airplay.plist"
+mode = "0644"
+trust = false

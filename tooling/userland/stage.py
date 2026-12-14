@@ -152,6 +152,8 @@ CAMERA_BUNDLE_FILE = re.compile(
     r'(?:Library/SystemExtensions/com\.unixnu\.PianoCamera\.Extension\.systemextension/Contents/)?'
     r'(?:Info\.plist|PkgInfo|MacOS/[A-Za-z0-9._-]+|_CodeSignature/CodeResources)')
 BUNDLED_AGENT = re.compile(re.escape(AGENT_DIR) + r'com\.unixnu\.piano-[a-z0-9-]+\.plist')
+# System-wide root-owned preference plists (plain config files, no CDHash, root:wheel 0644; e.g. unit piano-airplay-420).
+PREFS_FILE = re.compile(r'/Library/Preferences/[A-Za-z0-9][A-Za-z0-9._-]*\.plist')
 
 
 def has_login_item(files):
@@ -331,7 +333,7 @@ def dest_kind(dest):
     return DIRS.get(parent) or ('file' if GPU_BUNDLE_FILE.fullmatch(dest) or HAL_BUNDLE_FILE.fullmatch(dest) or
                                 CAMERA_BUNDLE_FILE.fullmatch(dest) or PREFPANE_FILE.fullmatch(dest) or SETTINGS_APP_FILE.fullmatch(dest) or
                                 REMOTE_APP_FILE.fullmatch(dest) or BUNDLED_AGENT.fullmatch(dest) or
-                                dest in BT_DATA or dest in NPU_DATA else None)
+                                PREFS_FILE.fullmatch(dest) or dest in BT_DATA or dest in NPU_DATA else None)
 
 
 # cc arch for a bundle code that must load in an arm64e host (System Settings' legacy loader) and in an arm64 one: both slices, one
@@ -350,7 +352,8 @@ def check_file(f, unit, problems):
     base = dest.rpartition('/')[2]
     kind = dest_kind(dest)
     if not kind:
-        problems.append(f'{where}: dest must be a file directly in {", ".join(DIRS)}, or a Metal plugin bundle\'s '
+        problems.append(f'{where}: dest must be a file directly in {", ".join(DIRS)}, or a system preference plist '
+                        f'(/Library/Preferences/<domain>.plist), or a Metal plugin bundle\'s '
                         f'({GPU_BUNDLES}/<name>.bundle/Contents/Info.plist, MacOS/<file>, Resources/<file>), or a HAL plug-in\'s '
                         f'({HAL_PLUGINS}/<name>.driver/Contents/Info.plist, MacOS/<file>, Resources/<file>, _CodeSignature/<file>), or a '
                         f'preference pane\'s (/Library/PreferencePanes/<name>.prefPane/Contents/...) or the settings app\'s or the '
@@ -364,6 +367,14 @@ def check_file(f, unit, problems):
     if kind != 'file' or BUNDLED_AGENT.fullmatch(dest):
         if not base.endswith('.plist') or mode != '0644' or owner != 'root:wheel':
             problems.append(f'{where}: a launchd job is <Label>.plist, root:wheel 0644 (launchd refuses any other)')
+    pref = bool(PREFS_FILE.fullmatch(dest))
+    if pref:
+        if mode != '0644' or owner != 'root:wheel':
+            problems.append(f'{where}: a system preference plist must be root:wheel 0644')
+        if f.get('trust') is True:
+            problems.append(f'{where}: a system preference plist has no CDHash (omit trust or set trust = false)')
+        if f.get('build', 'copy') == 'cc':
+            problems.append(f'{where}: a system preference plist cannot use build cc')
     build = f.get('build', 'copy')
     sources = [f['source']] if 'source' in f else list(f.get('sources', []))
     if build in ('copy', 'cc'):
@@ -391,7 +402,7 @@ def check_file(f, unit, problems):
             'staged': staged,
             'sources': sources, 'arch': f.get('arch', 'arm64'), 'min_os': f.get('min_os', '14.0'), 'cflags': list(f.get('cflags', [])),
             'frameworks': list(f.get('frameworks', [])), 'command': list(f.get('command', [])), 'output': f.get('output'),
-            'inputs': list(f.get('inputs', [])), 'trust': f.get('trust', True)}
+            'inputs': list(f.get('inputs', [])), 'trust': f.get('trust', not pref)}
 
 
 BUNDLE_KINDS = {
@@ -956,6 +967,26 @@ def check_jobs(plan, built):
         raise SystemExit('launchd jobs:\n  ' + '\n  '.join(problems))
 
 
+def check_prefs(built):
+    """Each system preference plist (/Library/Preferences/<domain>.plist) must parse as a plist dictionary and never be a Mach-O."""
+    problems = []
+    for f, data in built:
+        if not PREFS_FILE.fullmatch(f['dest']):
+            continue
+        if data[:4] in (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca'):
+            problems.append(f'{f["dest"]}: a preference plist cannot be a Mach-O')
+            continue
+        try:
+            doc = plistlib.loads(data)
+        except Exception as e:  # noqa: BLE001 (plistlib raises several types)
+            problems.append(f'{f["dest"]}: not a property list ({e})')
+            continue
+        if not isinstance(doc, dict):
+            problems.append(f'{f["dest"]}: preference plist root must be a dictionary')
+    if problems:
+        raise SystemExit('preference plists:\n  ' + '\n  '.join(problems))
+
+
 def plan_unit_pinned(plan, f):
     """True for a file of a pinned unit (the Bluetooth runtime: staged exactly as its build report records)."""
     return any(u.get('pinned') for u in plan['units'] if u['name'] == f['unit'])
@@ -1086,6 +1117,7 @@ def build_all(plan, build_dir):
             f['cdhash'] = cdhash if f['trust'] else None
             built.append((f, data))
     check_jobs(plan, built)
+    check_prefs(built)
     scripts = {f['dest']: data.partition(b'\n')[0] for f, data in built
                if data.startswith(b'#!') and int(f['mode'], 8) & 0o111}
     out = []
