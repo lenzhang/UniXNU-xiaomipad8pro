@@ -32,9 +32,6 @@ static Sm8750LlccStatus read_word(const Sm8750LlccIo *io, Sm8750LlccTrace *trace
     if (io->read32(io->cookie, Sm8750LlccBroadcastOr, offset, &word->any))
         return fail(trace, Sm8750LlccIoError, step, slice, Sm8750LlccBroadcastOr, offset, 0, 0);
     word->valid = 1;
-    if (io->read32(io->cookie, Sm8750LlccBroadcastAnd, offset, &word->all))
-        return fail(trace, Sm8750LlccIoError, step, slice, Sm8750LlccBroadcastAnd, offset, 0, 0);
-    word->valid = 3;
     return Sm8750LlccOk;
 }
 
@@ -53,11 +50,8 @@ static Sm8750LlccStatus write_checked(const Sm8750LlccIo *io, Sm8750LlccTrace *t
     Sm8750LlccStatus status = write_word(io, trace, step, slice, offset, want);
     if (status == Sm8750LlccOk)
         status = read_word(io, trace, step, slice, offset, seen);
-    if (status == Sm8750LlccOk && (seen->any != want || seen->all != want)) {
-        const int or_mismatch = seen->any != want;
-        status = fail(trace, Sm8750LlccReadback, step, slice, or_mismatch ? Sm8750LlccBroadcastOr : Sm8750LlccBroadcastAnd,
-                      offset, or_mismatch ? seen->any : seen->all, want);
-    }
+    if (status == Sm8750LlccOk && seen->any != want)
+        status = fail(trace, Sm8750LlccReadback, step, slice, Sm8750LlccBroadcastOr, offset, seen->any, want);
     return status;
 }
 
@@ -73,7 +67,7 @@ static uint32_t ctrl_offset(unsigned i)
 
 static int in_state(const Sm8750LlccWord *status, uint32_t state)
 {
-    return status->valid == 3 && (status->all & StateMask) == state && (status->any & StateMask) == state;
+    return status->valid == 1 && (status->any & StateMask) == state;
 }
 
 static void record_state(Sm8750Llcc *llcc, unsigned i, const Sm8750LlccWord *status)
@@ -116,7 +110,7 @@ static Sm8750LlccStatus validate(Sm8750Llcc *llcc, const Sm8750LlccSnapshot *sna
         for (unsigned a = 0; a < 4; a++) {
             const Sm8750LlccWord *word = &snapshot->attr[i][a];
             const uint32_t want = attrs[i][a];
-            if (word->valid != 3 || word->any != word->all || (word->any != want && (word->any || active)))
+            if (word->valid != 1 || (word->any != want && (word->any || active)))
                 return fail(&llcc->trace, status, Sm8750LlccStepAttributes, slices[i], Sm8750LlccBroadcastOr,
                             attr_offset(i, a), word->any, want);
         }
@@ -127,8 +121,7 @@ static Sm8750LlccStatus validate(Sm8750Llcc *llcc, const Sm8750LlccSnapshot *sna
         const int wrs = i <= Sm8750LlccSharedWrsCacheable;
         const uint32_t allowed = wrs ? GpuBit : 0;
         const uint32_t required = wrs && (llcc->active & GpuBit) ? GpuBit : 0;
-        if (word->valid != 3 || (word->any & (Sm8750LlccGpuMask & ~allowed)) ||
-            ((word->any ^ word->all) & (wrs && !(word->any & GpuBit) ? UINT32_MAX : Sm8750LlccGpuMask)) ||
+        if (word->valid != 1 || (word->any & (Sm8750LlccGpuMask & ~allowed)) ||
             (word->any & required) != required)
             return fail(&llcc->trace, status, Sm8750LlccStepShared, 0, Sm8750LlccBroadcastOr, shared_offsets[i],
                         word->any, required);
@@ -157,7 +150,7 @@ static Sm8750LlccStatus configure(const Sm8750LlccIo *io, Sm8750Llcc *llcc)
         Sm8750LlccStatus status = read_word(io, &llcc->trace, Sm8750LlccStepShared, 0, shared_offsets[i], &current);
         if (status != Sm8750LlccOk)
             return status;
-        if (current.any != before || current.all != before)
+        if (current.any != before)
             return fail(&llcc->trace, Sm8750LlccPolicy, Sm8750LlccStepShared, 0, Sm8750LlccBroadcastOr,
                         shared_offsets[i], current.any, before);
         llcc->changed |= 1u << (8 + i);
@@ -207,18 +200,18 @@ static Sm8750LlccStatus change_state(const Sm8750LlccIo *io, Sm8750LlccTrace *tr
     if (status == Sm8750LlccOk)
         status = write_word(io, trace, Sm8750LlccStepTrigger, slice, ctrl, opcode);
     if (status == Sm8750LlccOk)
-        status = poll(io, trace, Sm8750LlccStepComplete, slice, Sm8750LlccBroadcastAnd, reg,
+        status = poll(io, trace, Sm8750LlccStepComplete, slice, Sm8750LlccBroadcastOr, reg,
                       Sm8750LlccStatusActComplete, Sm8750LlccStatusActComplete);
     if (status == Sm8750LlccOk)
         status = poll(io, trace, Sm8750LlccStepState, slice, Sm8750LlccBroadcastOr, reg, opposite, 0);
     if (status == Sm8750LlccOk)
-        status = poll(io, trace, Sm8750LlccStepState, slice, Sm8750LlccBroadcastAnd, reg, want, want);
+        status = poll(io, trace, Sm8750LlccStepState, slice, Sm8750LlccBroadcastOr, reg, want, want);
     if (status == Sm8750LlccOk)
         status = write_word(io, trace, Sm8750LlccStepClear, slice, ctrl + Sm8750LlccActClearOffset, Sm8750LlccActClear);
     if (status == Sm8750LlccOk)
         status = poll(io, trace, Sm8750LlccStepClear, slice, Sm8750LlccBroadcastOr, reg, Sm8750LlccStatusActComplete, 0);
 
-    /* Even a failed command may have changed hardware state. Capture both views for the caller. */
+    /* Even a failed command may have changed hardware state. Capture the OR view for the caller. */
     const Sm8750LlccStatus read = read_word(io, trace, Sm8750LlccStepState, slice, reg, seen);
     if (status == Sm8750LlccOk)
         status = read;
@@ -274,11 +267,6 @@ static void restore_words(const Sm8750LlccIo *io, Sm8750Llcc *llcc)
         Sm8750LlccWord current;
         if (read_word(io, &llcc->rollback, Sm8750LlccStepShared, 0, shared_offsets[i], &current))
             continue;
-        if ((current.any ^ current.all) & ~((uint32_t)GpuBit)) {
-            fail(&llcc->rollback, Sm8750LlccPolicy, Sm8750LlccStepShared, 0, Sm8750LlccBroadcastOr,
-                 shared_offsets[i], current.any, current.all);
-            continue;
-        }
         /* Only bit 9 was changed. Restore that bit while preserving the current unrelated bits. */
         if (write_checked(io, &llcc->rollback, Sm8750LlccStepShared, 0, shared_offsets[i], current.any & ~((uint32_t)GpuBit),
                           &llcc->post.shared[i]) == Sm8750LlccOk)

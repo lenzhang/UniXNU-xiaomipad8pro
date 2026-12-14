@@ -6,8 +6,9 @@
 extern "C" {
 #endif
 
-/* SM8750 v6 LLCC, following Linux llcc-qcom.c. Bank 0 supplies the bank count. Reads from the broadcast aliases
- * aggregate all banks with OR or AND. Writes through OR reach every bank. Only the opt-in GPU path uses this API.
+/* SM8750 v6 LLCC, following Linux llcc-qcom.c. Bank 0 supplies the bank count. Reads from the broadcast-OR alias
+ * aggregate all banks with OR and writes through OR reach every bank. The broadcast-AND window (0x26c00000) is not
+ * granted to the piano guest and is never accessed; its enum value and physical constant remain for DT/audit callers.
  * An EL2-denied raw MMIO access can abort the guest. The callback status only covers errors returned to the caller. */
 enum {Sm8750LlccChannel0, Sm8750LlccBroadcastOr, Sm8750LlccBroadcastAnd, Sm8750LlccBlocks};
 
@@ -83,8 +84,8 @@ typedef struct {
 } Sm8750LlccTrace;
 
 typedef struct {
-    uint32_t any, all;   /* OR and AND views */
-    unsigned valid;     /* bit 0: OR read succeeded, bit 1: AND read succeeded */
+    uint32_t any, all;   /* OR view (`all` stays 0; the broadcast-AND window is never read) */
+    unsigned valid;     /* bit 0: OR read succeeded; bit 1: unused (AND never read) */
 } Sm8750LlccWord;
 
 enum {
@@ -121,8 +122,8 @@ typedef struct {
 } Sm8750LlccIo;
 
 /* The read-only audit maps this block's window instead of `block`. The broadcast-AND window (0x26c00000) is not granted to
- * the piano guest: its first load aborted pad2 (2026-12-14). An AND-view request is served from the broadcast-OR word at the same
- * offset, so the OR==AND admission passes on the alias; the real AND view stays with EnableGpu's ACT_COMPLETE polls. */
+ * the piano guest: its first load aborted pad2 (2026-12-14). Neither InspectGpu nor EnableGpu requests the AND block; this
+ * helper stays as a guard so the board readback never maps or loads 0x26c00000 even if asked. */
 static inline unsigned Sm8750LlccReadbackBlock(unsigned block)
 {
     return block == Sm8750LlccBroadcastAnd ? Sm8750LlccBroadcastOr : block;

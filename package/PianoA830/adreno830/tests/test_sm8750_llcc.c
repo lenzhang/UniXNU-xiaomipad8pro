@@ -41,14 +41,15 @@ typedef struct {
     int pending[Slices];                      /* polls left until the operation completes, -1 none */
     uint32_t pending_opcode[Slices];
     uint32_t version, banks;
-    int latency;                              /* status polls (AND view) before completion */
-    int timeout_slice;                        /* bank 3 never sets ACT_COMPLETE on activation */
-    int missing_active_slice;                 /* bank 3 has neither state bit after activation */
+    int latency;                              /* status polls (OR/AND view) before completion */
+    int timeout_slice;                        /* slice never sets ACT_COMPLETE on activation */
+    int missing_active_slice;                 /* slice clears DEACTIVE without setting ACTIVE on activation */
     int stuck_deactivate_slice;               /* deactivation leaves the old state */
     uint32_t fail_write_once;
     uint32_t ignore_offset;                   /* OR writes to this offset are dropped by the hypervisor, 0 none */
     unsigned ignore_bank;                     /* ... on this bank only (Banks = every bank) */
     uint32_t fail_read_block, fail_read_offset;   /* read that fails, offset 0 = none */
+    unsigned fail_read_skip, fail_read_count;     /* skip N matching reads before failing; count 0 = fail every time */
     unsigned delays, surveyed;
     Access log[MaxLog];
     unsigned count;
@@ -118,7 +119,7 @@ static uint32_t bank_value(unsigned b, int kind, uint32_t slice)
     }
 }
 
-/* An operation in flight completes once the AND view has been polled `latency` times. */
+/* An operation in flight completes once STATUS has been polled `latency` times. */
 static void advance(uint32_t s)
 {
     if (g.pending[s] < 0)
@@ -130,14 +131,13 @@ static void advance(uint32_t s)
     g.pending[s] = -1;
     const int activate = g.pending_opcode[s] == Sm8750LlccOpcodeActivate;
     for (unsigned b = 0; b < g.banks; b++) {
-        const int last_bank = b == Banks - 1;
-        if (!activate || !last_bank || (int)s != g.timeout_slice)
+        if (!activate || (int)s != g.timeout_slice)
             g.state[b][s] |= Sm8750LlccStatusActComplete;
         if (!activate && (int)s == g.stuck_deactivate_slice)
             continue;
         const uint32_t state = activate ? Sm8750LlccStatusActive : Sm8750LlccStatusDeactive;
         g.state[b][s] = (g.state[b][s] & Sm8750LlccStatusActComplete) |
-                        (activate && last_bank && (int)s == g.missing_active_slice ? 0 : state);
+                        (activate && (int)s == g.missing_active_slice ? 0 : state);
     }
 }
 
@@ -146,11 +146,24 @@ static int model_read(void *cookie, unsigned block, uint32_t offset, uint32_t *v
     (void)cookie;
     CHECK(block < Sm8750LlccBlocks && !(offset & 3), "read block %u offset %#x", block, offset);
     log_access(block, offset, 0, 0);
-    if (g.fail_read_offset && block == g.fail_read_block && offset == g.fail_read_offset)
-        return -1;
+    if (g.fail_read_offset && block == g.fail_read_block && offset == g.fail_read_offset) {
+        if (g.fail_read_skip)
+            g.fail_read_skip--;
+        else {
+            if (g.fail_read_count && --g.fail_read_count == 0)
+                g.fail_read_offset = 0;
+            return -1;
+        }
+    }
     if (block == Sm8750LlccChannel0) {
-        CHECK(offset == Sm8750LlccCommonStatus0, "channel 0 read of %#x", offset);
-        *value = g.banks << 28 | 0x00a5;
+        if (offset == Sm8750LlccCommonStatus0) {
+            *value = g.banks << 28 | 0x00a5;
+            return 0;
+        }
+        uint32_t slice;
+        const int kind = decode(offset, &slice);
+        CHECK(kind == 7, "channel 0 read of %#x", offset);
+        *value = bank_value(0, kind, slice);
         return 0;
     }
     uint32_t slice;
@@ -169,6 +182,8 @@ static int model_read(void *cookie, unsigned block, uint32_t offset, uint32_t *v
         *value = g.version;
         return 0;
     }
+    if (kind == 7)
+        advance(slice);
     uint32_t v = 0;
     for (unsigned b = 0; b < g.banks; b++)
         v |= bank_value(b, kind, slice);
@@ -318,18 +333,39 @@ static void check_no_and_window(void)
     }
 }
 
-/* Every surveyed word carries the OR value in both views (the AND view is the OR word served for it). */
+/* Every surveyed word carries only the broadcast-OR view (`valid == 1`, `all == 0`). */
 static void check_or_only(const Sm8750LlccSnapshot *s)
 {
     for (unsigned i = 0; i < 2; i++) {
         const Sm8750LlccWord *words[5] = {&s->trp[i], &s->attr[i][0], &s->attr[i][1], &s->attr[i][2], &s->attr[i][3]};
         for (unsigned w = 0; w < 5; w++)
-            CHECK(words[w]->valid == 3 && words[w]->any == words[w]->all, "slice %u word %u: OR %#x AND %#x valid %u", i, w,
+            CHECK(words[w]->valid == 1 && words[w]->all == 0, "slice %u word %u: OR %#x AND %#x valid %u", i, w,
                   words[w]->any, words[w]->all, words[w]->valid);
     }
     for (unsigned i = 0; i < Sm8750LlccSharedCount; i++)
-        CHECK(s->shared[i].valid == 3 && s->shared[i].any == s->shared[i].all, "shared word %u: OR %#x AND %#x valid %u", i,
+        CHECK(s->shared[i].valid == 1 && s->shared[i].all == 0, "shared word %u: OR %#x AND %#x valid %u", i,
               s->shared[i].any, s->shared[i].all, s->shared[i].valid);
+}
+
+/* Every ATTR/WRS configuration write precedes the first ACT_CTRL write, and slice 9 activates before slice 11. */
+static void check_attr_before_act(void)
+{
+    const int first_ctrl9 = first_index(Sm8750LlccBroadcastOr, 0x9000, 1);
+    const int first_ctrl11 = first_index(Sm8750LlccBroadcastOr, 0xb000, 1);
+    CHECK(first_ctrl9 >= 0 && first_ctrl11 > first_ctrl9, "ACT_CTRL order: ctrl9=%d ctrl11=%d", first_ctrl9, first_ctrl11);
+    unsigned attr_writes = 0;
+    for (unsigned i = 0; i < g.count; i++) {
+        if (!g.log[i].write)
+            continue;
+        uint32_t slice;
+        const int kind = decode(g.log[i].offset, &slice);
+        if (kind >= 0 && kind <= 5) {
+            CHECK((int)i < first_ctrl9, "config write kind=%d offset=%#x at %u not before first ACT_CTRL at %d",
+                  kind, g.log[i].offset, i, first_ctrl9);
+            attr_writes += kind <= 3;
+        }
+    }
+    CHECK(attr_writes > 0, "expected attribute writes before ACT");
 }
 
 static void check_inactive(void)
@@ -360,11 +396,12 @@ int main(void)
         g.version = wrong_versions[i];
         CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccUnsupported && llcc.version == g.version &&
               llcc.trace.step == Sm8750LlccStepVersion && g.count == 1, "unsupported register layout");
+        check_no_and_window();
     }
 
     const Sm8750LlccIo read_only = {0, readback_read, 0, 0, 0};
     /* REA-llcc-readback-crash-1214 §8, the safe set by physical address, in InspectGpu's read order: the 22 Linux-read words,
-     * channel 0 and broadcast OR only. The readback asks 42 times (each surveyed word in both views); every access must land here. */
+     * channel 0 and broadcast OR only. InspectGpu reads each word once (22 loads, 0 AND requests). */
     static const uint64_t safe_pa[] = {
         0x26864000, 0x2486400c, 0x26809004,
         0x26841240, 0x26841248, 0x26841250, 0x26841254, 0x2680b004, 0x268412c0, 0x268412c8, 0x268412d0, 0x268412d4,
@@ -374,18 +411,19 @@ int main(void)
     reset_model();
     g.version = 0x06010001;
     CHECK(Sm8750LlccInspectGpu(&read_only, &llcc) == Sm8750LlccOk && llcc.banks == Banks &&
-          llcc.version == g.version && g.count == 42 && !g.delays && !llcc.owned && !llcc.ready &&
+          llcc.version == g.version && g.count == safe_count && !g.delays && !llcc.owned && !llcc.ready &&
           Sm8750LlccGpuScid(&llcc) == -1, "v6 readback is evidence only");
     check_no_writes();
     check_no_and_window();
     check_or_only(&llcc.pre);
-    CHECK(safe_count == 22 && g_servedFromOr == 20, "AND views served from the OR word: %u", g_servedFromOr);
+    CHECK(safe_count == 22 && g_servedFromOr == 0, "InspectGpu never requests the AND view: %u", g_servedFromOr);
     CHECK(access_pa(&g.log[0]) == safe_pa[0] && access_pa(&g.log[1]) == safe_pa[1], "identity words first: %#llx %#llx",
           (unsigned long long)access_pa(&g.log[0]), (unsigned long long)access_pa(&g.log[1]));
     for (unsigned k = 2; k < safe_count; k++) {
-        const Access *direct = &g.log[2 * k - 2], *alias = &g.log[2 * k - 1];
-        CHECK(access_pa(direct) == safe_pa[k] && access_pa(alias) == safe_pa[k], "word %u: OR %#llx, AND view %#llx, expected %#llx",
-              k, (unsigned long long)access_pa(direct), (unsigned long long)access_pa(alias), (unsigned long long)safe_pa[k]);
+        const Access *direct = &g.log[k];
+        CHECK(direct->block == Sm8750LlccBroadcastOr && access_pa(direct) == safe_pa[k],
+              "word %u: block %u pa %#llx, expected %#llx", k, direct->block, (unsigned long long)access_pa(direct),
+              (unsigned long long)safe_pa[k]);
         uint32_t slice;
         const int kind = decode(direct->offset, &slice);
         CHECK(kind == 4 || kind == 5 || kind == 10 || ((kind < 4 || kind == 7) && (slice == 9 || slice == 11)),
@@ -395,7 +433,8 @@ int main(void)
     for (unsigned b = 0; b < Banks; b++)
         g.algo[b][7] = 0xffffefffu;  /* Mode 4 clears only SCID12. GPU bits remain unqualified. */
     CHECK(Sm8750LlccInspectGpu(&read_only, &llcc) == Sm8750LlccPolicy && llcc.trace.offset == Sm8750LlccAlloc3 &&
-          llcc.pre.shared[Sm8750LlccSharedAlloc3].all == 0xffffefffu && !llcc.ready, "mode-4 ALLOC3 witness");
+          llcc.pre.shared[Sm8750LlccSharedAlloc3].any == 0xffffefffu &&
+          llcc.pre.shared[Sm8750LlccSharedAlloc3].valid == 1 && !llcc.ready, "mode-4 ALLOC3 witness");
     check_no_writes();
     check_no_and_window();
     reset_model();
@@ -405,11 +444,21 @@ int main(void)
           llcc.trace.offset == g.fail_read_offset && llcc.pre.trp[1].valid == 0 && !llcc.ready, "exact failed readback");
     check_no_writes();
     check_no_and_window();
+    /* Board readback guard: Sm8750LlccReadbackBlock still redirects an AND request to OR and keeps the model AND-free. */
     reset_model();
+    uint32_t ch_status = 0;
+    CHECK(Sm8750LlccReadbackBlock(Sm8750LlccChannel0) == Sm8750LlccChannel0 &&
+          Sm8750LlccReadbackBlock(Sm8750LlccBroadcastOr) == Sm8750LlccBroadcastOr &&
+          Sm8750LlccReadbackBlock(Sm8750LlccBroadcastAnd) == Sm8750LlccBroadcastOr, "readback block guard");
+    CHECK(readback_read(NULL, Sm8750LlccBroadcastAnd, ctrl11 + Sm8750LlccStatusOffset, &ch_status) == 0 &&
+          ch_status == Sm8750LlccStatusDeactive && g_servedFromOr == 1, "board guard serves AND from OR");
     g_failServedOffset = ctrl11 + Sm8750LlccStatusOffset;
-    CHECK(Sm8750LlccInspectGpu(&read_only, &llcc) == Sm8750LlccIoError && llcc.trace.block == Sm8750LlccBroadcastAnd &&
-          llcc.trace.offset == g_failServedOffset && llcc.pre.trp[1].valid == 1 && !llcc.ready,
-          "a failed served read names the requested view; its PRE line names the OR address");
+    CHECK(readback_read(NULL, Sm8750LlccBroadcastAnd, g_failServedOffset, &ch_status) == -1 && g_servedFromOr == 2,
+          "board guard fails closed without touching AND");
+    /* Channel 0 answers bank-0 TRP_STATUS so the per-bank route stays testable in the model. */
+    g.state[0][9] = Sm8750LlccStatusActive;
+    CHECK(model_read(NULL, Sm8750LlccChannel0, ctrl9 + Sm8750LlccStatusOffset, &ch_status) == 0 &&
+          ch_status == Sm8750LlccStatusActive, "channel 0 per-bank TRP_STATUS");
     check_no_writes();
     check_no_and_window();
 
@@ -420,6 +469,7 @@ int main(void)
     g.algo[0][7] = 1u << 30;
     CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccOk && !writes_to(Sm8750LlccWrsEn) && !writes_to(Sm8750LlccAlloc3),
           "unrelated skew is safe when the shared registers do not need writes");
+    check_no_and_window();
     for (unsigned banks = 0; banks <= 15; banks++) {
         if (banks == Banks)
             continue;
@@ -427,6 +477,7 @@ int main(void)
         g.banks = banks;
         CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccUnsupported && llcc.banks == banks &&
               llcc.trace.step == Sm8750LlccStepBanks && g.count == 2, "exact bank count gate");
+        check_no_and_window();
     }
 
     for (unsigned slice = 9; slice <= 11; slice += 2) {
@@ -438,13 +489,16 @@ int main(void)
                   llcc.trace.offset == offsets[a] + 64 * slice &&
                   llcc.pre.attr[(slice - 9) / 2][a].any == 1, "unapproved attribute");
             check_no_writes();
+            check_no_and_window();
         }
     }
     reset_model();
-    g.attr[0][11][1] = 0xffffffffu;   /* OR appears exact */
+    g.attr[0][11][2] = 0x1000;   /* single-bank non-matching ATTR visible in OR */
     CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccPolicy &&
-          llcc.pre.attr[1][1].any == 0xffffffffu && !llcc.pre.attr[1][1].all, "reject hidden ATTR skew");
+          llcc.pre.attr[1][2].any == 0x1000 && llcc.pre.attr[1][2].valid == 1 && !llcc.pre.attr[1][2].all,
+          "reject OR-visible single-bank ATTR mismatch");
     check_no_writes();
+    check_no_and_window();
 
     for (unsigned i = 0; i < 8; i++) {
         reset_model();
@@ -453,33 +507,51 @@ int main(void)
         CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccPolicy &&
               llcc.trace.offset == Sm8750LlccStaleEn + 8 * i, "reject non-Linux GPU ALGO policy");
         check_no_writes();
+        check_no_and_window();
     }
     reset_model();
+    for (unsigned b = 0; b < Banks; b++) {
+        g.state[b][9] = Sm8750LlccStatusActive;
+        g.attr[b][9][1] = 0xffffffffu;
+        g.attr[b][9][2] = 0x1100;
+        g.attr[b][9][3] = 0x5800;
+    }
     g.wrs[0][0] = island_bit;
     CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccPolicy && llcc.trace.offset == Sm8750LlccWrsEn,
-          "reject unrelated shared-bank skew");
+          "reject active GPU slice missing WRS_EN bit");
     check_no_writes();
+    check_no_and_window();
     reset_model();
-    g.wrs_cacheable[0][0] = gpu_bit;
+    for (unsigned b = 0; b < Banks; b++) {
+        g.state[b][9] = Sm8750LlccStatusActive;
+        g.attr[b][9][1] = 0xffffffffu;
+        g.attr[b][9][2] = 0x1100;
+        g.attr[b][9][3] = 0x5800;
+        g.wrs[b][0] = gpu_bit;
+    }
     CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccPolicy && llcc.trace.offset == Sm8750LlccWrsCacheableEn,
-          "reject partial WRS enable");
+          "reject active GPU slice missing WRS_CACHEABLE_EN bit");
     check_no_writes();
+    check_no_and_window();
     reset_model();
     for (unsigned b = 0; b < Banks; b++)
         g.wrs[b][0] = 1u << 11;
     CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccPolicy, "reject unexpected SCID 11 WRS bit");
     check_no_writes();
+    check_no_and_window();
 
     reset_model();
     g.state[0][9] = Sm8750LlccStatusActive;
     CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccPolicy && llcc.unknown == gpu_bit, "reject partial active slice");
     check_no_writes();
+    check_no_and_window();
     reset_model();
     for (unsigned b = 0; b < Banks; b++)
         g.state[b][9] = Sm8750LlccStatusActive;
     CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccPolicy && llcc.active == gpu_bit && !llcc.owned,
           "reject active firmware slice with unprogrammed attributes");
     check_no_writes();
+    check_no_and_window();
 
     reset_model();
     for (unsigned b = 0; b < Banks; b++) {
@@ -491,34 +563,43 @@ int main(void)
     }
     CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccOk && Sm8750LlccGpuScid(&llcc) == 9 &&
           llcc.active == Sm8750LlccGpuMask && llcc.owned == Sm8750LlccGpuMask && !llcc.unknown, "joint activation");
-    CHECK(llcc.pre.shared[Sm8750LlccSharedWrs].all == island_bit && llcc.pre.shared[Sm8750LlccSharedAlloc3].all == 1u << 30 &&
-          llcc.post.shared[Sm8750LlccSharedWrs].all == (island_bit | gpu_bit) &&
-          llcc.post.shared[Sm8750LlccSharedWrsCacheable].all == (island_bit | gpu_bit), "survey and exact shared readback");
-    CHECK(llcc.post.attr[0][3].all == 0x5800 && llcc.post.attr[1][3].all == 0x800 &&
-          llcc.post.trp[0].all == Sm8750LlccStatusActive && llcc.post.trp[1].all == Sm8750LlccStatusActive, "post evidence");
+    check_no_and_window();
+    check_or_only(&llcc.pre);
+    check_or_only(&llcc.post);
+    CHECK(llcc.pre.shared[Sm8750LlccSharedWrs].any == island_bit && llcc.pre.shared[Sm8750LlccSharedAlloc3].any == 1u << 30 &&
+          llcc.post.shared[Sm8750LlccSharedWrs].any == (island_bit | gpu_bit) &&
+          llcc.post.shared[Sm8750LlccSharedWrsCacheable].any == (island_bit | gpu_bit), "survey and exact shared readback");
+    CHECK(llcc.post.attr[0][3].any == 0x5800 && llcc.post.attr[1][3].any == 0x800 &&
+          llcc.post.trp[0].any == Sm8750LlccStatusActive && llcc.post.trp[1].any == Sm8750LlccStatusActive, "post evidence");
     check_slice_attrs(9, 0, 0xffffffffu, 0x1100, 0x5800);
     check_slice_attrs(11, 0, 0xffffffffu, 0x1100, 0x0800);
     check_slice_attrs(12, 0x7fffffff, 0, 0, 0);
     CHECK(!writes_to(Sm8750LlccAlloc3) && !writes_to(offsets[2] + 64 * 11) && g.delays == 4, "owned words only");
-    CHECK(first_index(Sm8750LlccBroadcastAnd, offsets[3] + 64 * 11, 0) <
-          first_index(Sm8750LlccBroadcastOr, offsets[1] + 64 * 9, 1), "both SCT rows surveyed before any configuration");
+    CHECK(first_index(Sm8750LlccBroadcastOr, offsets[3] + 64 * 11, 0) >= 0 &&
+          first_index(Sm8750LlccBroadcastOr, Sm8750LlccAlloc2, 0) >= 0 &&
+          first_index(Sm8750LlccBroadcastOr, Sm8750LlccAlloc2, 0) <
+          first_index(Sm8750LlccBroadcastOr, offsets[1] + 64 * 9, 1), "full OR survey before any configuration");
     CHECK(first_index(Sm8750LlccBroadcastOr, ctrl9, 1) < first_index(Sm8750LlccBroadcastOr, ctrl11, 1), "pair order");
+    check_attr_before_act();
     Sm8750LlccCommitGpu(&llcc);
     CHECK(Sm8750LlccDisableGpu(&io, &llcc) == Sm8750LlccOk, "quiesced release");
+    check_no_and_window();
     check_inactive();
     check_slice_attrs(9, 0, 0xffffffffu, 0x1100, 0x5800);
     CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccOk && g.surveyed == 2 &&
           writes_to(ctrl9) == 6 && writes_to(ctrl11) == 6, "revalidate and reacquire on restart");
+    check_no_and_window();
     Sm8750LlccCommitGpu(&llcc);
 
     reset_model();
     g.ignore_offset = offsets[3] + 64 * 11;
-    g.ignore_bank = Banks - 1;
-    CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccReadback && llcc.trace.block == Sm8750LlccBroadcastAnd &&
-          llcc.trace.slice == 11 && !writes_to(ctrl9) && !writes_to(ctrl11), "partial write detected before either trigger");
+    g.ignore_bank = Banks;
+    CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccReadback && llcc.trace.block == Sm8750LlccBroadcastOr &&
+          llcc.trace.slice == 11 && !writes_to(ctrl9) && !writes_to(ctrl11), "ignored write detected before either trigger");
     check_slice_attrs(9, 0, 0, 0, 0);
     check_slice_attrs(11, 0, 0, 0, 0);
     CHECK(llcc.rollback_count == 1 && !llcc.changed, "configuration restored");
+    check_no_and_window();
 
     for (unsigned fault = 0; fault < 3; fault++) {
         reset_model();
@@ -527,14 +608,14 @@ int main(void)
         if (fault == 0)
             g.timeout_slice = 11;
         else if (fault == 1)
-            g.missing_active_slice = 11;   /* OR DEACTIVE clears but AND ACTIVE never sets */
+            g.missing_active_slice = 11;   /* OR DEACTIVE clears but OR ACTIVE never sets */
         else
             g.fail_write_once = ctrl11 + Sm8750LlccActClearOffset;
         CHECK(Sm8750LlccEnableGpu(&io, &llcc) == (fault == 2 ? Sm8750LlccIoError : Sm8750LlccTimeout) &&
               llcc.trace.slice == 11, "SCID 11 fails after SCID 9 activates");
         if (fault == 1)
-            CHECK(llcc.trace.step == Sm8750LlccStepState && llcc.trace.block == Sm8750LlccBroadcastAnd &&
-                  llcc.trace.expect == Sm8750LlccStatusActive, "positive AND ACTIVE test");
+            CHECK(llcc.trace.step == Sm8750LlccStepState && llcc.trace.block == Sm8750LlccBroadcastOr &&
+                  llcc.trace.expect == Sm8750LlccStatusActive, "positive OR ACTIVE test");
         CHECK(llcc.rollback_count == 1 && llcc.rollback_slices == Sm8750LlccGpuMask &&
               llcc.rollback_status[0] == Sm8750LlccOk && llcc.rollback_status[1] == Sm8750LlccOk &&
               writes_to(ctrl9) == 4 && writes_to(ctrl11) == 4 && !llcc.changed, "both attempted votes rolled back");
@@ -543,13 +624,52 @@ int main(void)
         check_slice_attrs(11, 0, 0, 0, 0);
         for (unsigned b = 0; b < Banks; b++)
             CHECK(g.wrs[b][0] == island_bit && !g.wrs_cacheable[b][0], "restore only owned WRS bits");
+        check_no_and_window();
     }
 
     reset_model();
     g.missing_active_slice = 9;
-    CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccTimeout && !writes_to(ctrl11) &&
-          llcc.rollback_slices == gpu_bit, "stop on first slice failure");
+    CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccTimeout && llcc.trace.block == Sm8750LlccBroadcastOr &&
+          !writes_to(ctrl11) && llcc.rollback_slices == gpu_bit, "stop on first slice failure");
     check_inactive();
+    check_no_and_window();
+
+    /* Fail-closed: a refused OR poll read ends as Sm8750LlccIoError with rollback and never leaves ready=1. */
+    reset_model();
+    for (unsigned b = 0; b < Banks; b++)
+        g.wrs[b][0] = island_bit;
+    g.fail_read_block = Sm8750LlccBroadcastOr;
+    g.fail_read_offset = ctrl11 + Sm8750LlccStatusOffset;
+    g.fail_read_skip = 1;    /* allow survey to pass; refuse the ACT_COMPLETE poll read */
+    g.fail_read_count = 1;   /* allow rollback to complete and prove both votes rolled back */
+    CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccIoError && llcc.trace.step == Sm8750LlccStepComplete &&
+          llcc.trace.slice == 11 && llcc.trace.block == Sm8750LlccBroadcastOr &&
+          llcc.trace.offset == ctrl11 + Sm8750LlccStatusOffset && !llcc.ready &&
+          llcc.rollback_count == 1 && llcc.rollback_slices == Sm8750LlccGpuMask &&
+          llcc.rollback_status[0] == Sm8750LlccOk && llcc.rollback_status[1] == Sm8750LlccOk &&
+          writes_to(ctrl9) == 4 && writes_to(ctrl11) == 4 && !llcc.changed,
+          "refused OR poll fails closed with full rollback");
+    check_inactive();
+    check_slice_attrs(9, 0, 0, 0, 0);
+    check_slice_attrs(11, 0, 0, 0, 0);
+    for (unsigned b = 0; b < Banks; b++)
+        CHECK(g.wrs[b][0] == island_bit && !g.wrs_cacheable[b][0], "restore only owned WRS bits on poll IoError");
+    check_no_and_window();
+
+    /* Persistent refused OR poll read: rolls back slice 9, retains slice 11 unknown/owned, never ready, blocks retries. */
+    reset_model();
+    g.fail_read_block = Sm8750LlccBroadcastOr;
+    g.fail_read_offset = ctrl11 + Sm8750LlccStatusOffset;
+    g.fail_read_skip = 1;
+    CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccIoError && !llcc.ready && Sm8750LlccGpuScid(&llcc) == -1 &&
+          llcc.rollback_count == 1 && llcc.rollback_slices == Sm8750LlccGpuMask &&
+          llcc.rollback_status[0] == Sm8750LlccOk && llcc.rollback_status[1] == Sm8750LlccIoError &&
+          llcc.owned == (1u << 11) && llcc.unknown == (1u << 11),
+          "persistent refused OR poll fails closed and keeps unresolved vote");
+    check_no_and_window();
+    CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccPolicy && !llcc.ready && llcc.rollback_count == 1,
+          "unresolved poll IoError blocks retries");
+    check_no_and_window();
 
     reset_model();
     g.timeout_slice = 11;
@@ -559,7 +679,9 @@ int main(void)
           llcc.rollback_status[1] == Sm8750LlccOk && llcc.rollback.slice == 9 && llcc.changed &&
           Sm8750LlccGpuScid(&llcc) == -1, "failed rollback retains live/unknown vote and separate error");
     check_slice_attrs(9, 0, 0xffffffffu, 0x1100, 0x5800);
+    check_no_and_window();
     CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccPolicy && llcc.rollback_count == 1, "unresolved transaction blocks retries");
+    check_no_and_window();
 
     reset_model();
     for (unsigned b = 0; b < Banks; b++) {
@@ -573,19 +695,24 @@ int main(void)
     CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccTimeout && llcc.active == gpu_bit && !llcc.owned &&
           llcc.rollback_slices == 1u << 11 && !writes_to(ctrl9) && Sm8750LlccGpuScid(&llcc) == -1,
           "never release a pre-existing vote on pair failure");
+    check_no_and_window();
     g.timeout_slice = -1;
     CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccOk && Sm8750LlccGpuScid(&llcc) == 9, "reuse validated firmware vote");
+    check_no_and_window();
     Sm8750LlccAbortGpu(&io, &llcc);  /* e.g. CP GBIF failure */
     CHECK(llcc.active == gpu_bit && !llcc.owned && !writes_to(ctrl9) && !llcc.changed, "abort preserves firmware vote");
+    check_no_and_window();
 
     reset_model();
     g.fail_read_offset = offsets[2] + 64 * 11;
-    g.fail_read_block = Sm8750LlccBroadcastAnd;
-    CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccIoError && llcc.pre.attr[1][2].valid == 1, "failed preflight read");
+    g.fail_read_block = Sm8750LlccBroadcastOr;
+    CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccIoError && llcc.trace.block == Sm8750LlccBroadcastOr &&
+          llcc.pre.attr[1][2].valid == 0 && !llcc.ready, "failed preflight read");
     check_no_writes();
+    check_no_and_window();
     CHECK(Sm8750LlccEnableGpu(NULL, &llcc) == Sm8750LlccArgument && Sm8750LlccEnableGpu(&io, NULL) == Sm8750LlccArgument,
           "invalid API arguments");
-    puts("PASS Sm8750Llcc: exact identity, SCT and ALGO/WRS policy, all-bank state and readback, an OR-only readback audit, "
-         "ownership and rollback");
+    puts("PASS Sm8750Llcc: exact identity, SCT and ALGO/WRS policy, OR-only activation/polls/readback (zero AND accesses), "
+         "ATTR-before-ACT order, fail-closed rollback and ownership");
     return 0;
 }
