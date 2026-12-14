@@ -465,16 +465,23 @@ void av1Record() {
   });
   GROUP("AV1C_RECORD", {
     codec::Config cfg;
-    // The 1080p record (18 bytes) and the 10-bit one, refused by its header byte.
-    CHECK(codec::parseAv1(kAv1C1080, sizeof kAv1C1080, cfg) && cfg.av1.level == 8);
-    CHECK(!codec::parseAv1(kAv1C1080Ten, sizeof kAv1C1080Ten, cfg));
-    // The four header bytes alone stay admitted, and the 18-byte record starts a 1080p session.
+    // The 1080p 8-bit and 10-bit records (18 bytes) are both admitted; twelve_bit stays refused.
+    CHECK(codec::parseAv1(kAv1C1080, sizeof kAv1C1080, cfg) && cfg.av1.level == 8 && cfg.av1.bitDepth == 8 && cfg.pixelFormat() == cc("420v"));
+    CHECK(codec::parseAv1(kAv1C1080Ten, sizeof kAv1C1080Ten, cfg) && cfg.av1.level == 8 && cfg.av1.bitDepth == 10 &&
+          cfg.depth == 10 && cfg.av1.pixelFormat() == cc("x420") && cfg.pixelFormat() == cc("x420"));
+    // The four header bytes alone stay admitted, and the 18-byte records start 1080p sessions (8-bit NV12 and 10-bit P010).
     CHECK(codec::parseAv1(kAv1C1080, 4, cfg) && cfg.av1.level == 8 && codec::parseAv1(kAv1C8K, 4, cfg) && cfg.av1.level == 16);
     CHECK(decision(formatMessage(cc("av01"), 1920, 1080, kAv1C1080, sizeof kAv1C1080), "accept", false, false, false));
-    CHECK(decision(formatMessage(cc("av01"), 1920, 1080, kAv1C1080Ten, sizeof kAv1C1080Ten), "av1C-configuration", false, false, false));
-    // A record whose header disagrees with its sequence header: bit depth, profile, seq_level_idx, monochrome.
+    CHECK(decision(formatMessage(cc("av01"), 1920, 1080, kAv1C1080Ten, sizeof kAv1C1080Ten), "accept", false, false, false));
+    Record twelve = record(kAv1C1080Ten, sizeof kAv1C1080Ten);
+    twelve[2] = 0x6c;
+    CHECK(!parses(twelve) && decision(formatMessage(cc("av01"), 1920, 1080, twelve.data(), uint32_t(twelve.size())), "av1C-configuration", false, false, false));
+    // A record whose header disagrees with its sequence header: bit depth (both ways), profile, seq_level_idx, monochrome.
     Record lie = record(kAv1C1080Ten, sizeof kAv1C1080Ten);
     lie[2] = 0x0c;
+    CHECK(!parses(lie));
+    lie = record(kAv1C1080, sizeof kAv1C1080);
+    lie[2] = 0x4c;
     CHECK(!parses(lie));
     lie = record(kAv1C1080, sizeof kAv1C1080); lie[6] |= 0x20;
     CHECK(!parses(lie));
@@ -512,6 +519,16 @@ void av1Record() {
     session::Av1Geometry g;
     CHECK(g.configure(Width, CodedHeight, 8));
     CHECK(session::roundedArenaBytes(span) == 0 && session::roundedSpanBytes(span) != 0);
+    // 8K 10-bit AV1 layout and VT layout contract: DPB covers the TP10-UBWC footprint and x420 layout passes.
+    session::Av1Geometry g10;
+    CHECK(g10.configure(Width, CodedHeight, 10) && g10.dpb >= g10.tp10UbwcShape(Width, CodedHeight).bytes());
+    {
+      native::Layout l10;
+      l10.width = Width; l10.height = Height; l10.codedWidth = g10.width; l10.codedHeight = g10.height;
+      l10.stride = g10.stride; l10.scanlines = g10.scanlines; l10.yOffset = 0; l10.uvOffset = g10.uvOffset;
+      l10.bytes = g10.raw; l10.codec = cc("av01"); l10.bitdepth = 10; l10.format = cc("x420");
+      CHECK(vtcontract::layout(l10, l10.bytes) && !vtcontract::layout(l10, l10.bytes - 1));
+    }
     vtcontract::FormatReport report;
     codec::Config config;
     const auto av1 = formatMessage(cc("av01"), Width, Height, kAv1C8K, sizeof kAv1C8K);

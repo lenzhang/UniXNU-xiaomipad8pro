@@ -821,6 +821,71 @@ static void av1ProtocolTests(uint32_t width, uint32_t height, unsigned firmwareM
   CHECK(layout.find(Bin, 0)->released && layout.find(Comv, 0)->released && layout.find(Line, 0)->released &&
         layout.find(Partial, 0)->released && !layout.find(Bin, 1)->released && !layout.find(Partial, 1)->released);
 }
+// AV1 Main 10-bit 4:2:0 into the existing P010 lane: color format 3 (P010), linear pixel stride
+// halved from P010 byte stride, PSC depth 0x000a000a, TP10-UBWC DPB capacity covering the QC10C
+// footprint, and the RAW-port UBWC stride/scanline quad carrying the QC10C/TP10 shapes.
+static void av1TenBitProtocolTests(uint32_t width, uint32_t height, unsigned firmwareMinimum) {
+  Peer p;
+  p.av1 = true;
+  p.depth = 10;
+  p.firmwareMinimum = firmwareMinimum;
+  p.av1Level = 4;
+  const uint32_t codedHeight = (height + 31) & ~31u;
+  p.av1CropBottom = codedHeight - height;
+  CHECK(p.ag.configure(width, codedHeight, 10));
+  Layout layout;
+  CHECK(layout.initAv1(width, codedHeight, 10));
+  p.arena.resize(layout.arenaBytes());
+  p.dma.arena = p.arena.data();
+  SelfTest<Peer> tx(p, layout);
+  tx.streaming = true;
+  tx.activeWidth = width; tx.activeHeight = height;
+  tx.expectedProfile = 0; tx.expectedLevel = 4; tx.expectedDepth = 10; tx.expectedTier = 0;
+  tx.psc.resolution = (width << 16) | codedHeight; tx.psc.crop[0] = 0; tx.psc.crop[1] = p.av1CropBottom;
+  tx.psc.depth = 0x000a000a; tx.psc.profile = 0; tx.psc.level = 4; tx.psc.tier = 0; tx.psc.n = 11;
+  tx.initialPsc = tx.psc;
+  tx.sessionId = 0x5639abcd; tx.checkGolden = false; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
+  CHECK(tx.prepareInput() == 0 && p.inputCount == 0 && !p.raw && tx.ledger.pending == 0);
+  const std::vector<uint8_t> keyTu = av1KeyTu();
+  codec::Config av1Cfg;
+  {
+    const uint8_t av1C[4] = {0x81, 4, 0x4c, 0};
+    CHECK(codec::parseAv1(av1C, sizeof av1C, av1Cfg) && av1Cfg.depth == 10 && av1Cfg.pixelFormat() == 0x78343230u);
+    av1Cfg.av1.width = width; av1Cfg.av1.height = height;
+  }
+  CHECK(codec::accessUnit(keyTu.data(), uint32_t(keyTu.size()), av1Cfg));
+  p.expectedInput = keyTu;
+  CHECK(tx.nativeInput(0x5639abcd, keyTu.data(), uint32_t(keyTu.size()), kTimestamp));
+  CHECK(tx.transaction() == 0 && tx.pump() == 0);
+  CHECK(tx.psc.n == firmwareMinimum && tx.r.psc == 1 && tx.r.decoded == 1);
+  CHECK(p.dpbs == firmwareMinimum && p.raws.size() == firmwareMinimum);
+  const uint32_t yStride = uint32_t(Av1Geometry::align(uint64_t(p.ag.width) * 4 / 3, 256));
+  const uint32_t yScanlines = uint32_t(Av1Geometry::align(p.ag.height, 16));
+  const uint32_t uvScanlines = uint32_t(Av1Geometry::align(Av1Geometry::ceilDiv(p.ag.height, 2), 16));
+  const uint32_t metaY0 = uint32_t(Av1Geometry::align(Av1Geometry::ceilDiv(p.ag.width, 48), 64));
+  const uint32_t metaY1 = uint32_t(Av1Geometry::align(Av1Geometry::ceilDiv(p.ag.height, 4), 16));
+  const uint32_t metaUv0 = uint32_t(Av1Geometry::align(Av1Geometry::ceilDiv(p.ag.width / 2, 24), 64));
+  const uint32_t metaUv1 = uint32_t(Av1Geometry::align(Av1Geometry::ceilDiv(p.ag.height / 2, 4), 16));
+  const uint64_t tp10Bytes = Av1Geometry::align(uint64_t(metaY0) * metaY1, 4096) +
+    Av1Geometry::align(uint64_t(yStride) * yScanlines, 4096) +
+    Av1Geometry::align(uint64_t(metaUv0) * metaUv1, 4096) +
+    Av1Geometry::align(uint64_t(yStride) * uvScanlines, 4096);
+  CHECK(layout.dpbBytes() >= tp10Bytes && layout.find(Dpb, 0)->capacity >= tp10Bytes);
+  bool codec7 = false, format10 = false, stride = false, ubwc = false;
+  for (const auto &v : p.properties) {
+    if (v[0] == 0x03000100) codec7 = v[3] == 7;
+    if (v[0] == 0x03000101) format10 = v[3] == 3;   // HFI_COLOR_FMT_P010
+    if (v[0] == 0x03000104) stride = v[3] == (((p.ag.stride / 2) << 16) | p.ag.scanlines);
+    if (v[0] == 0x03000190 && v[1] == 2 && v[2] == 11)
+      ubwc = v[3] == ((yStride << 16) | yScanlines) && v[4] == ((yStride << 16) | uvScanlines) &&
+             v[5] == ((metaY0 << 16) | metaY1) && v[6] == ((metaUv0 << 16) | metaUv1);
+  }
+  CHECK(codec7 && format10 && stride && ubwc);
+  SelfTest<Peer>::OutputFrame output;
+  CHECK(tx.popOutput(output) && output.token == kTimestamp && output.bytes == p.ag.raw);
+  CHECK(tx.releaseOutput(output.index, output.token) == 0 && tx.ledger.loansEmpty());
+  CHECK(tx.shutdown() == 0 && tx.r.stopRaw && tx.r.stopInput && tx.r.closed && !tx.r.close);
+}
 // The SETTINGS_CHANGE replay: a mid-stream SETTINGS_CHANGE on a running AV1 session re-sends the
 // input configuration with the harvested film-grain/super-block values and resumes input; a
 // geometry change inside one is refused fail-closed.
@@ -928,6 +993,19 @@ static void av1GeometryTests() {
   CHECK(layout.find(Partial, 0)->capacity == 1433600 && layout.find(Partial, 1)->capacity == 1433600);
   CHECK(tx.pscSupported() && tx.adoptPscGeometry());
   CHECK(layout.scratchSize(3, 11) == 1433600 && layout.arenaBytes() == span && layout.find(Partial, 1)->iova() == iova);
+  // Depth-10 PSC gate: 0x000a000a accepted, 0x00080008 refused, coded height shrink (384 -> 360) stays inside DPB capacity.
+  CHECK(layout.initAv1(640, 384, 10));
+  tx.activeWidth = 640; tx.activeHeight = 360;
+  tx.expectedDepth = 10; tx.expectedLevel = 4;
+  tx.psc.resolution = (640u << 16) | 384; tx.psc.crop[0] = 0; tx.psc.crop[1] = 24;
+  tx.psc.depth = 0x000a000a; tx.psc.level = 4; tx.psc.n = 11;
+  CHECK(tx.pscSupported());
+  tx.psc.depth = 0x00080008; CHECK(!tx.pscSupported()); tx.psc.depth = 0x000a000a;
+  tx.psc.resolution = (640u << 16) | 360; tx.psc.crop[1] = 0;
+  CHECK(tx.pscSupported() && tx.adoptPscGeometry());
+  CHECK(layout.av1Geometry.height == 360 && layout.av1Geometry.bitDepth == 10);
+  CHECK(layout.find(Dpb, 0)->capacity >= Av1Geometry::tp10UbwcShape(640, 360).bytes() &&
+        layout.find(Dpb, 0)->size == Av1Geometry::tp10UbwcShape(640, 360).bytes());
 }
 static void arenaDecayTests()
 {
@@ -964,6 +1042,9 @@ int main()
   av1ProtocolTests(1280, 720, 11, 337920, 1998848);
   av1ProtocolTests(1920, 1080, 11, 760320, 4628480);
   av1ProtocolTests(3840, 2160, 9, 2872320, 16818176);
+  av1TenBitProtocolTests(640, 360, 11);
+  av1TenBitProtocolTests(1920, 1080, 11);
+  av1TenBitProtocolTests(3840, 2160, 9);
   av1DrcTests();
   av1GeometryTests();
   hevcProtocolTests();

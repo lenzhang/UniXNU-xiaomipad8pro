@@ -346,12 +346,15 @@ void accounting()
   for (const Direct &d : {Direct{"HEVC Main10 4K", 3840, 2176, 10, 1}, Direct{"HEVC Main 4K", 3840, 2176, 8, 1},
                           Direct{"AVC 4K", 3840, 2160, 8, 0}, Direct{"AVC 4096 wide", 4096, 2176, 8, 0},
                           Direct{"VP9 4K", 3840, 2176, 8, 2}, Direct{"AV1 4K", 3840, 2176, 8, 3},
+                          Direct{"AV1 10-bit 360p", 640, 384, 10, 3}, Direct{"AV1 10-bit 1080p", 1920, 1088, 10, 3},
+                          Direct{"AV1 10-bit 4K", 3840, 2176, 10, 3},
                           Direct{"AVC 8K", 7680, 4352, 8, 0}, Direct{"HEVC Main 8K", 7680, 4320, 8, 1},
                           Direct{"VP9 8K", 7680, 4352, 8, 2}, Direct{"AV1 8K", 7680, 4352, 8, 3}}) {
     Layout wide;
     const bool ok = d.kind == 0 ? wide.init(d.width, d.height) : d.kind == 1 ? wide.initHevc(d.width, d.height, d.depth) :
                     d.kind == 2 ? wide.initVp9(d.width, d.height, d.depth) : wide.initAv1(d.width, d.height, d.depth);
     CHECK(ok && !wide.find(Bitstream, 2) && viewBytes(wide, false) == 2 * wide.inputBytes() && viewBytes(wide, false) <= 32 * kMiB);
+    if (d.kind == 3 && d.depth == 10) CHECK(wide.dpbBytes() >= Av1Geometry::tp10UbwcShape(d.width, d.height).bytes());
     CHECK(viewBytes(wide, true) == viewBytes(wide, false) + wide.maxN() * wide.rawBytes());
     CHECK(wide.used <= unsigned(kViews));
   }
@@ -544,6 +547,7 @@ void placing()
   struct Shape { const char *name; unsigned kind; uint32_t width, height, depth; bool two; };
   for (const Shape &s : {Shape{"HEVC Main10 4K", 1, 3840, 2176, 10, false}, Shape{"AVC 4096 wide", 0, 4096, 2176, 8, false},
                          Shape{"VP9 4K", 2, 3840, 2176, 8, false}, Shape{"AV1 4K", 3, 3840, 2176, 8, false},
+                         Shape{"AV1 10-bit 1080p", 3, 1920, 1088, 10, false}, Shape{"AV1 10-bit 4K", 3, 3840, 2176, 10, false},
                          Shape{"AVC 8K", 0, 7680, 4352, 8, true}, Shape{"HEVC Main 8K", 1, 7680, 4320, 8, true},
                          Shape{"VP9 8K", 2, 7680, 4352, 8, false}, Shape{"AV1 8K", 3, 7680, 4352, 8, true}}) {
     Ledger g;
@@ -593,6 +597,12 @@ void placing()
   pages.release();
   CHECK(!large.live && !large.liveBytes && large.freed == pas.size());
   CHECK(bank.releaseLayout(wide));
+  // Wide envelope edge AV1 10-bit (7680x4352 and 8192x4352): split-bank placement and DPB >= TP10-UBWC footprint.
+  for (const uint32_t w : {7680u, 8192u}) {
+    Layout av1Wide;
+    CHECK(av1Wide.initAv1(w, 4352, 10) && av1Wide.dpbBytes() >= Av1Geometry::tp10UbwcShape(w, 4352).bytes());
+    CHECK(av1Wide.splitBanks(true) && bank.placeLayout(av1Wide) && bank.releaseLayout(av1Wide));
+  }
 }
 
 void eightFourKPageLists()

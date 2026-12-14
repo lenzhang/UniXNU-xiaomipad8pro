@@ -263,12 +263,20 @@ int main() {
   { uint8_t bad[4] = {0x81, 0x12, 0, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // level 18
   { uint8_t bad[4] = {0x81, 0x1f, 0, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // level 31
   { uint8_t bad[4] = {0x81, 0, 0x80, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // high tier
-  { uint8_t bad[4] = {0x81, 0, 0x40, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // high_bitdepth
+  { uint8_t bad[4] = {0x81, 0, 0x40, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // 10-bit 4:4:4 (non-4:2:0)
+  { uint8_t ok[4] = {0x81, 0, 0x4c, 0}; CHECK(codec::parseAv1(ok, sizeof ok, c) && c.av1.bitDepth == 10 && c.depth == 10 &&
+                                              c.av1.pixelFormat() == cc("x420") && c.pixelFormat() == cc("x420")); } // 10-bit 4:2:0 admitted
   { uint8_t bad[4] = {0x81, 0, 0x20, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // twelve_bit
+  { uint8_t bad[4] = {0x81, 0, 0x2c, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // twelve_bit 4:2:0
+  { uint8_t bad[4] = {0x81, 0, 0x6c, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // high_bitdepth + twelve_bit 4:2:0
   { uint8_t bad[4] = {0x81, 0, 0x10, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // monochrome
+  { uint8_t bad[4] = {0x81, 0, 0x1c, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // monochrome 4:2:0
+  { uint8_t bad[4] = {0x81, 0, 0x5c, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // 10-bit monochrome 4:2:0
   { uint8_t bad[4] = {0x81, 0, 0x0c, 0}; CHECK(codec::parseAv1(bad, sizeof bad, c)); }   // 4:2:0 (x=y=1)
   { uint8_t bad[4] = {0x81, 0, 0x04, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // subs x=0 (4:2:2)
   { uint8_t bad[4] = {0x81, 0, 0x08, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // subs y=0
+  { uint8_t bad[4] = {0x81, 0, 0x44, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // 10-bit subs x=0 (4:2:2)
+  { uint8_t bad[4] = {0x81, 0, 0x48, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // 10-bit subs y=0
   { uint8_t bad[4] = {0x81, 0, 0x03, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // x=y=0 (4:4:4), whatever csp says
   { uint8_t bad[4] = {0x81, 0, 0x0e, 0}; CHECK(codec::parseAv1(bad, sizeof bad, c)); }   // csp colocated ok
   // A reserved chroma_sample_position (3) rides on a 4:2:0 record that stays admitted: the position is never
@@ -407,6 +415,10 @@ int main() {
   { Seq q; q.dirtyPadding = true; CHECK(!std::strcmp(reasonOf(seqRecord(q)), "seq-trailing")); }
   { Seq q; q.profileLie = true; CHECK(!std::strcmp(reasonOf(seqRecord(q)), "seq-profile")); }
   { Seq q; q.high = true; CHECK(!std::strcmp(reasonOf(seqRecord(q)), "seq-bitdepth")); }      // a lying header: 10-bit
+  { Seq q; CHECK(!std::strcmp(reasonOf(av1Record(0, obuEx(1, sequenceHeader(q)), 0x4c)), "seq-bitdepth")); } // lying 8-bit header vs 10-bit record
+  { Seq q; q.high = true; const auto r = av1Record(0, obuEx(1, sequenceHeader(q)), 0x4c); codec::Config c10;
+    CHECK(!*reasonOf(r) && parses(r, c10) && c10.av1.bitDepth == 10 && c10.depth == 10 &&
+          c10.av1.pixelFormat() == cc("x420") && c10.pixelFormat() == cc("x420")); }
   { Seq q; q.mono = true; CHECK(!std::strcmp(reasonOf(seqRecord(q)), "seq-mono")); }
   { Seq q; q.level = 4; CHECK(!std::strcmp(reasonOf(av1Record(5, obuEx(1, sequenceHeader(q)))), "seq-level")); }
   { Seq q; q.transfer = 13; q.matrix = 0; CHECK(!std::strcmp(reasonOf(seqRecord(q)), "seq-srgb")); }   // sRGB identity
@@ -451,6 +463,12 @@ int main() {
     { auto r = seqRecord(Seq{}); r[2] = 0x40; CHECK(!std::strcmp(reasonOf(r), "bitdepth-or-chroma")); }
     { auto r = seqRecord(Seq{}); r[2] = 0x20; CHECK(!std::strcmp(reasonOf(r), "bitdepth-or-chroma")); }
     { auto r = seqRecord(Seq{}); r[2] = 0x0a; CHECK(!std::strcmp(reasonOf(r), "bitdepth-or-chroma")); }
+    { auto r = seqRecord(Seq{.high = true}); r[2] = 0x6c; CHECK(!std::strcmp(reasonOf(r), "bitdepth-or-chroma")); } // twelve_bit 4:2:0
+    { auto r = seqRecord(Seq{.high = true}); r[2] = 0x2c; CHECK(!std::strcmp(reasonOf(r), "bitdepth-or-chroma")); } // twelve_bit alone
+    { auto r = seqRecord(Seq{.high = true}); r[2] = 0x5c; CHECK(!std::strcmp(reasonOf(r), "bitdepth-or-chroma")); } // 10-bit mono 4:2:0
+    { auto r = seqRecord(Seq{}); r[2] = 0x1c; CHECK(!std::strcmp(reasonOf(r), "bitdepth-or-chroma")); }             // 8-bit mono 4:2:0
+    { auto r = seqRecord(Seq{.high = true}); r[2] = 0x44; CHECK(!std::strcmp(reasonOf(r), "bitdepth-or-chroma")); } // 10-bit 4:2:2
+    { auto r = seqRecord(Seq{.high = true}); r[2] = 0x48; CHECK(!std::strcmp(reasonOf(r), "bitdepth-or-chroma")); } // 10-bit subsY=0
     { const std::vector<uint8_t> payload = sequenceHeader(Seq{});
       for (uint32_t type : {3u, 4u, 6u, 7u, 8u}) { const auto r = av1Record(0, join({obuEx(1, payload), obuEx(type, {1})}));
         CHECK(!std::strcmp(reasonOf(r), "obu-frame-in-config")); } }
@@ -546,24 +564,91 @@ int main() {
     CHECK(vtcontract::formatRequest(wide.data(), uint32_t(wide.size()), report, &config, true) && !std::strcmp(report.decision, "accept") && config.av1.level == 12);
     CHECK(!vtcontract::formatRequest(wide.data(), uint32_t(wide.size()), report, &config, false) &&
           !std::strcmp(report.decision, "av1-native-envelope") && report.declinedEnvelope && !report.av1Reason);
-    // A 10-bit record, the policy refusal the refused-av1C line is for: decision av1C-configuration, the branch
-    // named in the report, and the line's pure half showing the record's bytes.
+    // Main 10-bit 4:2:0 records are now admitted into the existing P010 (x420) lane: both kAv1C1080Ten (previously
+    // refused as bitdepth-or-chroma) and the live Chrome YouTube 640x360 10-bit record (20 bytes, level 4, byte2 0x4c).
     const std::vector<uint8_t> ten(kAv1C1080Ten, kAv1C1080Ten + sizeof kAv1C1080Ten);
     const auto hdr = dstaMessage(1920, 1080, ten);
-    CHECK(!vtcontract::formatRequest(hdr.data(), uint32_t(hdr.size()), report, &config) && !std::strcmp(report.decision, "av1C-configuration") &&
-          !std::strcmp(report.av1Reason, "bitdepth-or-chroma") && report.avcBytes == 18 && report.av1ConfigBytes == 18 &&
-          report.av1Config == hdr.data() + vtwire::HeaderBytes + 16 + 94);   // the record, in the caller's message
-    // The line is a refused dsta's alone: the same record asked by a dcan, or admitted by a dsta, earns none.
     vtcontract::Av1Refusal refused;
-    CHECK(vtcontract::av1RefusalOf(hdr.data(), uint32_t(hdr.size()), report, refused) && !std::strcmp(refused.reason, "bitdepth-or-chroma"));
-    const auto dcan = dstaMessage(1920, 1080, ten, cc("dcan"));
+    CHECK(vtcontract::formatRequest(hdr.data(), uint32_t(hdr.size()), report, &config) && !std::strcmp(report.decision, "accept") &&
+          !report.av1Reason && !report.av1Config && report.avcBytes == 18 && config.av1.level == 8 && config.av1.bitDepth == 10 &&
+          config.depth == 10 && config.av1.pixelFormat() == cc("x420") && config.pixelFormat() == cc("x420") &&
+          config.valid() && codec::nativeAdmitted(config) &&
+          !vtcontract::av1RefusalOf(hdr.data(), uint32_t(hdr.size()), report, refused));
+    CHECK(codec::accessUnit(keyTu.data(), uint32_t(keyTu.size()), config, &pic) && pic.idr && pic.reference);
+    const auto dcanTen = dstaMessage(1920, 1080, ten, cc("dcan"));
+    CHECK(vtcontract::formatRequest(dcanTen.data(), uint32_t(dcanTen.size()), report, &config) && !report.av1Config &&
+          !vtcontract::av1RefusalOf(dcanTen.data(), uint32_t(dcanTen.size()), report, refused));
+    // Live Chrome YouTube AV1 Main 10-bit 4:2:0 640x360 record (20 bytes: 81044c00 0a0e00000024c4ff6736be3424402410).
+    const std::vector<uint8_t> liveTen = {
+      0x81, 0x04, 0x4c, 0x00, 0x0a, 0x0e, 0x00, 0x00, 0x00, 0x24,
+      0xc4, 0xff, 0x67, 0x36, 0xbe, 0x34, 0x24, 0x40, 0x24, 0x10,
+    };
+    const auto liveReq = dstaMessage(640, 360, liveTen);
+    codec::Config liveCfg;
+    CHECK(vtcontract::formatRequest(liveReq.data(), uint32_t(liveReq.size()), report, &liveCfg) &&
+          !std::strcmp(report.decision, "accept") && report.bytes == 136 && report.avcBytes == 20 && !report.av1Reason &&
+          !report.av1Config && liveCfg.av1.profile == 0 && liveCfg.av1.level == 4 && liveCfg.av1.bitDepth == 10 &&
+          liveCfg.depth == 10 && !liveCfg.av1.tier && liveCfg.av1.valid() && liveCfg.valid() &&
+          liveCfg.av1.pixelFormat() == cc("x420") && liveCfg.pixelFormat() == cc("x420") &&
+          liveCfg.s.width == 640 && liveCfg.s.height == 360 && codec::nativeAdmitted(liveCfg));
+    CHECK(codec::accessUnit(keyTu.data(), uint32_t(keyTu.size()), liveCfg, &pic) && pic.idr && pic.reference);
+    // The ten-bit VT layout and x420 surface path for av01 (640x360, 1080p, 4K, 8K) and 8-bit control unchanged.
+    struct Dim { uint32_t w, h, cw, ch; };
+    for (const Dim &d : {Dim{640, 360, 640, 384}, Dim{1920, 1080, 1920, 1088}, Dim{3840, 2160, 3840, 2176},
+                         Dim{7680, 4320, 7680, 4352}, Dim{8192, 4352, 8192, 4352}}) {
+      const uint32_t w = d.w, h = d.h, cw = d.cw, ch = d.ch;
+      for (const bool isTen : {false, true}) {
+        session::Av1Geometry ag;
+        CHECK(ag.configure(cw, ch, isTen ? 10 : 8));
+        native::Layout l;
+        l.width = w; l.height = h; l.codedWidth = ag.width; l.codedHeight = ag.height;
+        l.stride = ag.stride; l.scanlines = ag.scanlines; l.yOffset = 0; l.uvOffset = ag.uvOffset;
+        l.bytes = ag.raw; l.codec = cc("av01"); l.bitdepth = isTen ? 10 : 8; l.format = cc(isTen ? "x420" : "420v");
+        CHECK(vtcontract::layout(l, l.bytes) && !vtcontract::layout(l, l.bytes - 1));
+        if (isTen) {
+          native::Layout wrongFmt = l; wrongFmt.format = cc("420v"); CHECK(!vtcontract::layout(wrongFmt, wrongFmt.bytes));
+          native::Layout avcTen = l; avcTen.codec = cc("avc1"); CHECK(!vtcontract::layout(avcTen, avcTen.bytes));
+        }
+        const uint64_t row = uint64_t(w) * (isTen ? 2 : 1);
+        vtcontract::Surface s;
+        s.base = 0x1000; s.id = 9; s.format = cc(isTen ? "x420" : "420v"); s.planes = 2;
+        s.plane[0] = {w, h, 0, row, 0}; s.plane[1] = {w / 2, h / 2, row * h, row, 0};
+        s.size = row * h * 3 / 2;
+        CHECK(vtcontract::surface(s, w, h, cc(isTen ? "x420" : "420v")));
+        CHECK(!vtcontract::surface(s, w, h, cc(isTen ? "420v" : "x420")));
+      }
+    }
+    // 10-bit dfrm fdsc agrees with the 10-bit session and refuses an 8-bit record as a format change.
+    {
+      const auto body10 = av1Fdsc(640, 360, {namedEntry("av1C", cc("datv"), dataPlist(liveTen))});
+      vtwire::Atom fdsc10{cc("fdsc"), body10.data(), uint32_t(body10.size())};
+      codec::Config incoming10;
+      CHECK(vtcontract::sampleFormat(fdsc10, liveCfg, incoming10) && incoming10.same(liveCfg) &&
+            incoming10.depth == 10 && incoming10.av1.bitDepth == 10);
+      const auto body8 = av1Fdsc(640, 360, {namedEntry("av1C", cc("datv"), dataPlist(record))});
+      vtwire::Atom fdsc8{cc("fdsc"), body8.data(), uint32_t(body8.size())};
+      CHECK(!vtcontract::sampleFormat(fdsc8, liveCfg, incoming10));
+    }
+    // A 12-bit record, still a bitdepth-or-chroma policy refusal for the refused-av1C line: decision av1C-configuration,
+    // the branch named in the report, and the line's pure half showing the record's bytes.
+    std::vector<uint8_t> twelve(kAv1C1080Ten, kAv1C1080Ten + sizeof kAv1C1080Ten);
+    twelve[2] = 0x6c;   // high_bitdepth + twelve_bit + 4:2:0
+    const auto refusedDsta = dstaMessage(1920, 1080, twelve);
+    CHECK(!vtcontract::formatRequest(refusedDsta.data(), uint32_t(refusedDsta.size()), report, &config) &&
+          !std::strcmp(report.decision, "av1C-configuration") && !std::strcmp(report.av1Reason, "bitdepth-or-chroma") &&
+          report.avcBytes == 18 && report.av1ConfigBytes == 18 &&
+          report.av1Config == refusedDsta.data() + vtwire::HeaderBytes + 16 + 94);   // the record, in the caller's message
+    // The line is a refused dsta's alone: the same record asked by a dcan, or admitted by a dsta, earns none.
+    CHECK(vtcontract::av1RefusalOf(refusedDsta.data(), uint32_t(refusedDsta.size()), report, refused) &&
+          !std::strcmp(refused.reason, "bitdepth-or-chroma"));
+    const auto dcan = dstaMessage(1920, 1080, twelve, cc("dcan"));
     CHECK(!vtcontract::formatRequest(dcan.data(), uint32_t(dcan.size()), report, &config) && report.av1Config &&
           !vtcontract::av1RefusalOf(dcan.data(), uint32_t(dcan.size()), report, refused));
     CHECK(vtcontract::formatRequest(request.data(), uint32_t(request.size()), report, &config) && !report.av1Config &&
           !vtcontract::av1RefusalOf(request.data(), uint32_t(request.size()), report, refused));
-    vtcontract::av1Refusal(ten.data(), uint32_t(ten.size()), refused);
+    vtcontract::av1Refusal(twelve.data(), uint32_t(twelve.size()), refused);
     CHECK(refused.bytes == 18 && refused.shown == 18 && !std::strcmp(refused.reason, "bitdepth-or-chroma") &&
-          !std::strcmp(refused.hex, "81084c000a0c02000042955dfe1b805f0808"));
+          !std::strcmp(refused.hex, "81086c000a0c02000042955dfe1b805f0808"));
     // Bounded to a long record's first 64 bytes; the length is still the record's.
     std::vector<uint8_t> longRecord = {0x81, 0, 0x0c, 0};
     longRecord.insert(longRecord.end(), 96, 0xab);
