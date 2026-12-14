@@ -52,6 +52,8 @@ struct IOService {
     }
 };
 
+static const OSSymbol *gSurfaceFenceSymbol = nullptr;   // production: a file-static interned once (NativeGopDisplay is at 16 KiB)
+
 struct NativeGopDisplay {
     struct SwapState {
         struct SurfFenceCheck {
@@ -59,12 +61,13 @@ struct NativeGopDisplay {
             uint32_t maxDist = 0;
             uint32_t earlySwap = 0, earlyPicked = 0, earlyWriter = 0, earlyGlobal = 0;
         } surfFenceCheck;
+        struct SurfFencePick {
+            uint64_t hits = 0, misses = 0, kept = 0, saved = 0;
+        } surfFencePick;
     };
     SwapState swapState{};
     SwapState *fSwapTimeline = &swapState;
     IOService *fGpu = nullptr;
-    const OSSymbol *fSurfaceFenceSymbol = nullptr;
-    uint64_t fSurfFenceHits = 0, fSurfFenceMisses = 0, fSurfFenceKept = 0, fSurfFenceSaved = 0;
     void pickSurfaceFence(const gopcompose::SwapLayers &layers, bool &fenced, uint32_t &fence, uint32_t *globalAtProgram = nullptr);
     void checkSurfaceFence(const Job &job, uint32_t swapID);
 };
@@ -77,7 +80,7 @@ int main()
     IOService gpu;
     NativeGopDisplay d;
     d.fGpu = &gpu;
-    d.fSurfaceFenceSymbol = &symbol;
+    gSurfaceFenceSymbol = &symbol;
     IOSurface surface;
     surface.memory.pa = 0x40001000;
     gopcompose::SwapLayers layers;
@@ -97,7 +100,7 @@ int main()
     gpu.reply = {1000, 900, 901, 1, 0, {}};
     surface.baseOffset = 0;
     pick(true, 1000, &f, &n);
-    CHECK(f && n == 901 && d.fSurfFenceHits == 1 && d.fSurfFenceSaved == 99 && d.fSurfFenceMisses == 0 && d.fSurfFenceKept == 0);
+    CHECK(f && n == 901 && d.swapState.surfFencePick.hits == 1 && d.swapState.surfFencePick.saved == 99 && d.swapState.surfFencePick.misses == 0 && d.swapState.surfFencePick.kept == 0);
     CHECK(gpu.calls == 1 && gpu.lastName == &symbol && !gpu.lastWait && gpu.lastPa == 0x40001000 && surface.memory.lastOffset == 0);
     // The surface starts inside its descriptor: that offset is asked.
     surface.baseOffset = 0x4000;
@@ -107,28 +110,28 @@ int main()
     // Not matched: today's fence exactly.
     gpu.reply = {1000, 900, 1000, 0, 0, {}};
     pick(true, 1000, &f, &n);
-    CHECK(f && n == 1000 && d.fSurfFenceMisses == 1 && d.fSurfFenceHits == 2);
+    CHECK(f && n == 1000 && d.swapState.surfFencePick.misses == 1 && d.swapState.surfFencePick.hits == 2);
     // The switch off (Unsupported) and the GPU not ready: unchanged, counted as kept.
     gpu.status = kIOReturnUnsupported;
     pick(true, 1000, &f, &n);
-    CHECK(f && n == 1000 && d.fSurfFenceKept == 1);
+    CHECK(f && n == 1000 && d.swapState.surfFencePick.kept == 1);
     gpu.status = kIOReturnNotReady;
     pick(true, 1000, &f, &n);
-    CHECK(f && n == 1000 && d.fSurfFenceKept == 2);
+    CHECK(f && n == 1000 && d.swapState.surfFencePick.kept == 2);
     gpu.status = kIOReturnSuccess;
     // No fence to begin with: unchanged.
     gpu.reply = {1000, 900, 901, 1, 0, {}};
     pick(false, 0, &f, &n);
-    CHECK(!f && n == 0 && d.fSurfFenceKept == 3);
+    CHECK(!f && n == 0 && d.swapState.surfFencePick.kept == 3);
     // No surface page: the GPU is not asked.
     const unsigned calls = gpu.calls;
     surface.memory.pa = 0;
     pick(true, 1000, &f, &n);
-    CHECK(f && n == 1000 && gpu.calls == calls && d.fSurfFenceKept == 4);
+    CHECK(f && n == 1000 && gpu.calls == calls && d.swapState.surfFencePick.kept == 4);
     surface.memory.pa = 0x40001000;
     layers.mask = 0;
     pick(true, 1000, &f, &n);
-    CHECK(f && n == 1000 && gpu.calls == calls && d.fSurfFenceKept == 5);
+    CHECK(f && n == 1000 && gpu.calls == calls && d.swapState.surfFencePick.kept == 5);
     layers.mask = 1;
     layers.surface[0] = nullptr;
     pick(true, 1000, &f, &n);
@@ -139,11 +142,11 @@ int main()
     pick(true, 1000, &f, &n);
     CHECK(f && n == 1000 && gpu.calls == calls);
     d.fGpu = &gpu;
-    d.fSurfaceFenceSymbol = nullptr;
+    gSurfaceFenceSymbol = nullptr;
     pick(true, 1000, &f, &n);
     CHECK(f && n == 1000 && gpu.calls == calls);
     // A ticket older than the surface's own fence: the surface's need wins (it was written after the ticket was taken).
-    d.fSurfaceFenceSymbol = &symbol;
+    gSurfaceFenceSymbol = &symbol;
     gpu.reply = {1000, 900, 901, 1, 0, {}};
     pick(true, 880, &f, &n);
     CHECK(f && n == 901);

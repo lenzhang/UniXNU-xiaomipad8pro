@@ -717,8 +717,7 @@ private:
     const OSSymbol *fGpuFenceSymbol;
     // Per-surface GPU fence (NativeAdrenoSurfaceFence.h): PianoA830's "native-adreno-surface-fences" answers with the fence of the work that
     // wrote the swap's surface; machdep.piano_surface_fence on the GPU is the live off-control. Counted per period next to the GPU wait.
-    const OSSymbol *fSurfaceFenceSymbol = nullptr;
-    uint64_t fSurfFenceHits = 0, fSurfFenceMisses = 0, fSurfFenceKept = 0, fSurfFenceSaved = 0;
+    // Its symbol (gSurfaceFenceSymbol) and pick counters (SwapState::surfFencePick) live outside the class: 16 KiB bound.
     const OSSymbol *fGpuFenceEventSymbol = nullptr;   // gpu-gap A: the fence wait on PianoA830's completion event
     uint64_t fGpuLookupNext;          // mach time of the next lookup while none was found
     uint64_t fGpuWaits, fGpuWaitNs, fGpuWaitMaxNs, fGpuTimeouts;
@@ -1063,6 +1062,10 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
         uint32_t maxDist = 0;
         uint32_t earlySwap = 0, earlyPicked = 0, earlyWriter = 0, earlyGlobal = 0;
     } surfFenceCheck;
+    // Program-time picks (pickSurfaceFence, the swap path), read and reset per period by swap_begin_gated like the class fields they were.
+    struct SurfFencePick {
+        uint64_t hits = 0, misses = 0, kept = 0, saved = 0;
+    } surfFencePick;
 
     // Only copyLoop and synchronous calls from it use this section.
     Job current, retry, shadow;
@@ -1085,6 +1088,8 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
 // PianoA830's "piano-gpu-fence-deadline" (PR #19's VSYNC fence deadline boost). Kept out of the class: NativeGopDisplay sits
 // at its 16 KiB size bound (OSDefineMetaClassAndStructors). Interned once by the first start, shared by both heads, never released.
 static const OSSymbol *gGpuDeadlineSymbol;
+// PianoA830's "native-adreno-surface-fences" (per-surface GPU fence), out of the class for the same reason; interned like the one above.
+static const OSSymbol *gSurfaceFenceSymbol;
 
 OSDefineMetaClassAndStructors(NativeGopDisplay, IOMobileFramebufferLegacy)
 
@@ -1842,7 +1847,13 @@ bool NativeGopDisplay::startOnce(IOService *provider)
         fTimedEstimate = timedPresent == 2;
         fTimedPresent = timedPresent == 1 || fTimedEstimate;
         fGpuFenceSymbol = OSSymbol::withCStringNoCopy("native-adreno-fences");
-        fSurfaceFenceSymbol = OSSymbol::withCStringNoCopy("native-adreno-surface-fences");
+        if (!__atomic_load_n(&gSurfaceFenceSymbol, __ATOMIC_ACQUIRE)) {
+            const OSSymbol *surfaceFence = OSSymbol::withCStringNoCopy("native-adreno-surface-fences");
+            const OSSymbol *expected = nullptr;
+            if (surfaceFence && !__atomic_compare_exchange_n(&gSurfaceFenceSymbol, &expected, surfaceFence, false, __ATOMIC_ACQ_REL,
+                                                             __ATOMIC_ACQUIRE))
+                surfaceFence->release();
+        }
         if (!__atomic_load_n(&gGpuDeadlineSymbol, __ATOMIC_ACQUIRE)) {
             const OSSymbol *deadline = OSSymbol::withCStringNoCopy("piano-gpu-fence-deadline");
             const OSSymbol *expected = nullptr;
@@ -2397,7 +2408,6 @@ void NativeGopDisplay::releaseDisplayResources()
     OSSafeReleaseNULL(fDpuVblankSymbol);
     OSSafeReleaseNULL(fGpu);
     OSSafeReleaseNULL(fGpuFenceSymbol);
-    OSSafeReleaseNULL(fSurfaceFenceSymbol);
     OSSafeReleaseNULL(fGpuFenceEventSymbol);
     OSSafeReleaseNULL(fGpuBoostSymbol);
     OSSafeReleaseNULL(fDpu);
@@ -3391,7 +3401,10 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         [&]() __attribute__((noinline)) {
             uint64_t checkEarly = 0, checkAdvanced = 0, checkUnknown = 0;
             uint32_t checkMaxDist = 0, earlySwap = 0, earlyPicked = 0, earlyWriter = 0, earlyGlobal = 0;
+            SwapState::SurfFencePick picks;
             if (fSwapTimeline) {
+                picks = fSwapTimeline->surfFencePick;
+                fSwapTimeline->surfFencePick = {};
                 auto &c = fSwapTimeline->surfFenceCheck;
                 const uint64_t earlySeen = __atomic_load_n(&c.early, __ATOMIC_ACQUIRE);
                 if (earlySeen) {
@@ -3411,14 +3424,14 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                     earlyGlobal = __atomic_load_n(&c.earlyGlobal, __ATOMIC_RELAXED);
                 }
             }
-            if (fSurfFenceHits || fSurfFenceMisses || fSurfFenceKept || checkEarly || checkAdvanced || checkUnknown) {
+            if (picks.hits || picks.misses || picks.kept || checkEarly || checkAdvanced || checkUnknown) {
                 GOPLOG("surface fence: %llu swaps waited for their own surface's fence (mean %llu fences earlier than the ring's newest), %llu "
                        "surfaces the GPU never saw written, %llu kept the ring's newest (switch machdep.piano_surface_fence off, GPU not answering "
                        "or no surface page); check: early %llu (max distance %u) advanced %llu unknown %llu\n",
-                       static_cast<unsigned long long>(fSurfFenceHits),
-                       static_cast<unsigned long long>(fSurfFenceHits ? fSurfFenceSaved / fSurfFenceHits : 0),
-                       static_cast<unsigned long long>(fSurfFenceMisses),
-                       static_cast<unsigned long long>(fSurfFenceKept),
+                       static_cast<unsigned long long>(picks.hits),
+                       static_cast<unsigned long long>(picks.hits ? picks.saved / picks.hits : 0),
+                       static_cast<unsigned long long>(picks.misses),
+                       static_cast<unsigned long long>(picks.kept),
                        static_cast<unsigned long long>(checkEarly), checkMaxDist,
                        static_cast<unsigned long long>(checkAdvanced),
                        static_cast<unsigned long long>(checkUnknown));
@@ -3426,7 +3439,6 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                     GOPLOG("surface fence EARLY: swap %u picked %u later writer %u global-at-program %u\n",
                            earlySwap, earlyPicked, earlyWriter, earlyGlobal);
             }
-            fSurfFenceHits = fSurfFenceMisses = fSurfFenceKept = fSurfFenceSaved = 0;
         }();
         if (!fExternal) {
             const auto watchWakes = __atomic_exchange_n(&gGpuWatchWakes, 0, __ATOMIC_RELAXED);
@@ -5992,11 +6004,12 @@ void NativeGopDisplay::pickSurfaceFence(const gopcompose::SwapLayers &layers, bo
     IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
     const auto *surface = (layers.mask & 1u) ? static_cast<const IOSurface *>(layers.surface[0]) : nullptr;
     IOMemoryDescriptor *memory = surface ? ioSurfaceMemory(surface) : nullptr;
-    if (gpu && fSurfaceFenceSymbol && memory) {
+    const OSSymbol *surfaceFenceSymbol = __atomic_load_n(&gSurfaceFenceSymbol, __ATOMIC_ACQUIRE);
+    if (gpu && surfaceFenceSymbol && memory) {
         IOByteCount length = 0;
         uint64_t firstPa = memory->getPhysicalSegment(ioSurfaceBaseOffset(surface), &length, kIOMemoryMapperNone);
         if (firstPa) {
-            const IOReturn status = gpu->callPlatformFunction(fSurfaceFenceSymbol, false, &firstPa, &reply, nullptr, nullptr);
+            const IOReturn status = gpu->callPlatformFunction(surfaceFenceSymbol, false, &firstPa, &reply, nullptr, nullptr);
             answer = status == kIOReturnSuccess ? NativeAdrenoSurfaceFenceAnswerReply
                    : status == kIOReturnUnsupported ? NativeAdrenoSurfaceFenceAnswerOff : NativeAdrenoSurfaceFenceAnswerNotReady;
         }
@@ -6004,14 +6017,16 @@ void NativeGopDisplay::pickSurfaceFence(const gopcompose::SwapLayers &layers, bo
     const NativeAdrenoSurfaceFencePick pick = NativeAdrenoSurfaceFencePickFence(answer, reply, fenced, fence);
     fenced = pick.fenced;
     fence = pick.fence;
+    if (pick.kind == NativeAdrenoSurfaceFenceHit && globalAtProgram) *globalAtProgram = reply.global;
+    if (!fSwapTimeline) return;
+    auto &counts = fSwapTimeline->surfFencePick;
     if (pick.kind == NativeAdrenoSurfaceFenceHit) {
-        fSurfFenceHits++;
-        fSurfFenceSaved += pick.saved;
-        if (globalAtProgram) *globalAtProgram = reply.global;
+        counts.hits++;
+        counts.saved += pick.saved;
     } else if (pick.kind == NativeAdrenoSurfaceFenceMiss) {
-        fSurfFenceMisses++;
+        counts.misses++;
     } else {
-        fSurfFenceKept++;
+        counts.kept++;
     }
 }
 
@@ -6027,11 +6042,12 @@ void NativeGopDisplay::checkSurfaceFence(const Job &job, uint32_t swapID)
     IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
     const auto *surface = static_cast<const IOSurface *>(job.base);
     IOMemoryDescriptor *memory = surface ? ioSurfaceMemory(surface) : nullptr;
-    if (gpu && fSurfaceFenceSymbol && memory) {
+    const OSSymbol *surfaceFenceSymbol = __atomic_load_n(&gSurfaceFenceSymbol, __ATOMIC_ACQUIRE);
+    if (gpu && surfaceFenceSymbol && memory) {
         IOByteCount length = 0;
         uint64_t firstPa = memory->getPhysicalSegment(ioSurfaceBaseOffset(surface), &length, kIOMemoryMapperNone);
         if (firstPa)
-            status = gpu->callPlatformFunction(fSurfaceFenceSymbol, false, &firstPa, &reply, nullptr, nullptr);
+            status = gpu->callPlatformFunction(surfaceFenceSymbol, false, &firstPa, &reply, nullptr, nullptr);
     }
     const bool matched = status == kIOReturnSuccess && reply.matched != 0;
     const bool t2Retired = matched && NativeAdrenoSurfaceFenceRetired(reply.target, reply.retired);
