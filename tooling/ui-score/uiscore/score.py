@@ -62,6 +62,9 @@ def build(results, whole=None):
     void = None if iv else "no latches in S3-S5"
     if iv and not lit:
         void = "display not lit"
+    starved = input_starved(R.get("S3"))
+    if iv and not void and starved:
+        void = starved
     for p, tgt in ((50, 16.7), (95, 20.0), (99, 33.0)):
         row(rows, "S3-S5", f"presented frame p{p} (ms)", r1(P.percentile(iv, p)), tgt, "<=", "direct", "flip ring latches", void)
     row(rows, "S3-S5", "missed frames (%)", r1(100.0 * missed / shown) if shown else None, 2.0, "<", "proxy",
@@ -74,6 +77,9 @@ def build(results, whole=None):
         row(rows, sid, "presented p95 / missed% / latches/s",
             f"{r1(P.percentile(ivs, 95))} / {r1(100.0 * ms / sh) if sh else '-'} / {r1(r['frames']['rate_hz'])}", "", "", "direct",
             r.get("title", ""))
+        for kind, d in sorted((r.get("input") or {}).items()):
+            row(rows, sid, f"injected {kind} events/s (ack step p50 ms)", f"{d.get('per_s')} ({d.get('step_p50_ms')})", "", "", "direct",
+                "known-positive for the frame numbers: under 60 drag events/s the input sets the rate")
     busy_drag(rows, R)
     # ---- GPU per frame
     for sid in ("S2", "S3", "S3B", "S4", "S5"):
@@ -201,6 +207,18 @@ def build(results, whole=None):
     return rows
 
 
+MIN_DRAG_EVENTS_PER_S = 60.0   # the drag loop sends one report per ~12 ms (88/s); under 60/s the input, not the desktop, sets the rate
+
+
+def input_starved(r):
+    """VOID reason when a drag scenario's injected events ran under MIN_DRAG_EVENTS_PER_S (each report waits for the pad's ack), else
+    None. Old metrics without the input record are not judged."""
+    d = ((r or {}).get("input") or {}).get("drag") or {}
+    if d.get("per_s") is not None and d["per_s"] < MIN_DRAG_EVENTS_PER_S:
+        return f"input-starved: {d['per_s']} drag events/s (ack step p50 {d.get('step_p50_ms')} ms)"
+    return None
+
+
 def busy_drag(rows, R):
     """S3B (drag over a busy GPU window): its own rows, never pooled into S3-S5, so the desktop score stays comparable. The load
     (uigpuload) is the known-positive: without its summary or with no frames the rows are VOID, not a drag without load."""
@@ -217,6 +235,8 @@ def busy_drag(rows, R):
     iv, missed, shown, _ = pooled_intervals(R, [("S3B", ["drag"])])
     if not iv and not void:
         void = "no latches in the drag"
+    if not void:
+        void = input_starved(r)
     for p, tgt in ((50, 16.7), (95, 20.0), (99, 33.0)):
         row(rows, "S3B", f"presented frame p{p} (ms), drag over GPU load", r1(P.percentile(iv, p)), tgt, "<=", "direct",
             "flip ring latches (the load also composites every frame)", void)

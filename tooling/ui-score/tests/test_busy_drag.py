@@ -13,6 +13,7 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 from uiscore import parsers as P  # noqa: E402
 from uiscore import score as SC  # noqa: E402
+from uiscore import runner as RN  # noqa: E402
 from test_score import scenario  # noqa: E402
 
 LOAD_LOG = """gpuload calibrate t=0.5 iters=9 gpu_ms_p50=2.700
@@ -138,6 +139,46 @@ class GpuloadBinary(unittest.TestCase):
             self.assertEqual(g["result"], "ok", r.stdout + r.stderr)
             self.assertEqual(g["done"]["frames"], 30)
             self.assertGreater(g["done"]["gpu_ms_p50"], 0)
+
+
+class InputStarvation(unittest.TestCase):
+    """The injected drag is the known-positive of every drag number: each HID report waits for the pad's ack, and 12-15 pad1 arms ran
+    at 18-25 drag events/s (ack 35-55 ms) while every other run sent ~88/s; such a run measures the input, not the desktop."""
+
+    def test_input_rates(self):
+        ev = [(1_000_000 + 12_000 * k, "drag") for k in range(100)] + [(5_000_000, "probe-drag")]
+        d = RN.input_rates(ev)["drag"]
+        self.assertEqual(d["n"], 100)
+        self.assertAlmostEqual(d["per_s"], 84.2, places=1)
+        self.assertAlmostEqual(d["step_p50_ms"], 12.0, places=1)
+        self.assertNotIn("probe-drag", RN.input_rates(ev))
+        self.assertEqual(RN.input_rates([(0, "drag"), (10, "drag")]), {})   # too few to judge
+
+    def test_compute_records_input(self):
+        self.assertEqual(scenario("S3")["input"], {})   # the fixture injects probes only: recorded, nothing to judge
+
+    def starved(self, per_step_us):
+        r = scenario("S3")
+        r["input"] = RN.input_rates([(1_000_000 + per_step_us * k, "drag") for k in range(200)])
+        return r
+
+    def test_starved_s3_voids_the_pooled_rows(self):
+        by = {(x["scenario"], x["metric"]): x for x in SC.build({"S3": self.starved(45_000)})}
+        v = by[("S3-S5", "presented frame p95 (ms)")]["verdict"]
+        self.assertTrue(v.startswith("VOID(input-starved: 22.3 drag events/s"), v)
+        self.assertEqual(by[("S3", "injected drag events/s (ack step p50 ms)")]["value"], "22.3 (45.0)")
+
+    def test_full_rate_s3_is_judged(self):
+        by = {(x["scenario"], x["metric"]): x for x in SC.build({"S3": self.starved(12_000)})}
+        self.assertEqual(by[("S3-S5", "presented frame p95 (ms)")]["verdict"], "PASS")
+
+    def test_starved_s3b_voids(self):
+        r = busy()
+        r["input"] = RN.input_rates([(1_000_000 + 50_000 * k, "drag") for k in range(100)])
+        by = {(x["scenario"], x["metric"]): x for x in SC.build({"S3B": r})}
+        v = by[("S3B", "presented frame p95 (ms), drag over GPU load")]["verdict"]
+        self.assertTrue(v.startswith("VOID(input-starved"), v)
+        self.assertEqual(SC.input_starved({"input": {}}), None)
 
 
 if __name__ == "__main__":

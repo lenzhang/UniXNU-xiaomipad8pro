@@ -312,6 +312,19 @@ class Run:
 
 
 # -------------------------------------------------------------------------------------------------- metrics
+
+def input_rates(events, kinds=("drag", "scroll", "move")):
+    """{kind: {"n", "per_s", "step_p50_ms"}} for the injected HID events of each kind (host clock, us)."""
+    out = {}
+    for kind in kinds:
+        ts = sorted(t for t, k in events if k == kind)
+        if len(ts) < 3:
+            continue
+        steps = sorted((b - a) / 1000.0 for a, b in zip(ts, ts[1:]))
+        out[kind] = {"n": len(ts), "per_s": round(len(ts) / ((ts[-1] - ts[0]) / 1e6), 1) if ts[-1] > ts[0] else None,
+                     "step_p50_ms": round(steps[len(steps) // 2], 1)}
+    return out
+
 def compute(meta, before, after, samples_text, rings, log_text, crash0, crash1):
     sb, sa = P.sections(before), P.sections(after)
     samples = P.parse_samples(samples_text)
@@ -378,6 +391,9 @@ def compute(meta, before, after, samples_text, rings, log_text, crash0, crash1):
         if name.startswith("null") and a and b:
             nw = P.null_wait(lat, a + off, b + off)
             res["i2p"].setdefault("null", {})[name] = {"p50_ms": P.percentile(nw, 50), "n": len(nw)}
+    # the injected input itself (known-positive for every drag/scroll number): events/s and the median step per kind. Each HID report
+    # waits for the pad's "ok" (PianoDwc3 answers after IOHIDDevice::handleReport), so a slow pad-side dispatch starves the input.
+    res["input"] = input_rates(meta["events"])
     res["launches"] = [{k: v for k, v in l.items() if k in ("owner", "label", "window_ms", "pid_ms", "open_ms", "result")}
                        for l in meta["launches"]]
     res["extra"] = meta["extra"]
