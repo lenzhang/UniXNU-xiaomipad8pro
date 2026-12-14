@@ -12,8 +12,13 @@ struct NGPTransfer {uint64_t sequence,bytes;};
 // (selector 2: the frame's pages are mapped read/write into the caller, at address), lets the GPU copy it into the scanout mapping (client
 // memory type 1, writable) and then completes it (selector 3), which retires the swap. Nothing here copies pixels.
 enum { NGP_METHOD_MODE=0,NGP_METHOD_PRESENT=1,NGP_METHOD_WAIT_SWAP=2,NGP_METHOD_COMPLETE_SWAP=3,NGP_MEMORY_SCANOUT_RW=1 };
+// Display hold (UniXNU-piano 2026-12-14, GopDisplayHold.h): selector 6 takes a hold for the calling task (in ticket 0, out its ticket) or
+// ends the caller's own ticket (in and out that ticket). A swap submitted while a hold taken before it is outstanding is programmed only
+// once the hold ended: WindowServer's frontend commits without waiting for the scheduling. 4 and 5 are PianoA830's BAND and WAIT_SWAP2.
+enum { NGP_METHOD_HOLD=6 };
+struct NGPHold {uint64_t ticket;};
 struct NGPWait {uint64_t timeout_ms;};
 struct NGPSwap {uint64_t sequence,address,bytes,stride;uint32_t width,height,format,reserved;};
 struct NGPComplete {uint64_t sequence;uint32_t status,reserved;};
-static_assert(sizeof(NGPWait)==8 && sizeof(NGPSwap)==48 && sizeof(NGPComplete)==16,"GOP hand-off ABI");
+static_assert(sizeof(NGPWait)==8 && sizeof(NGPSwap)==48 && sizeof(NGPComplete)==16 && sizeof(NGPHold)==8,"GOP hand-off ABI");
 static_assert(sizeof(NGPMode)==40 && sizeof(NGPPresent)==32 && sizeof(NGPTransfer)==16,"GOP transfer ABI");

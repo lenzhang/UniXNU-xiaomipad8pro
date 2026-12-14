@@ -15,7 +15,7 @@
 using IOReturn = int;
 enum {
     kIOReturnSuccess, kIOReturnNotReady, kIOReturnExclusiveAccess, kIOReturnBusy, kIOReturnAborted,
-    kIOReturnTimeout, kIOReturnNoMemory, kIOReturnNotFound, kIOReturnBadArgument, kIOReturnUnsupported
+    kIOReturnTimeout, kIOReturnNoMemory, kIOReturnNotFound, kIOReturnBadArgument, kIOReturnUnsupported, kIOReturnNoResources
 };
 enum { kIODirectionOut, kIOMapAnywhere };
 constexpr uint64_t PAGE_MASK = 16383;

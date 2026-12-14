@@ -533,6 +533,8 @@ private:
     static void releaseJob(const Job &);
     void noteLayers(const gopcompose::SwapLayers &, uint32_t swapID);
     static void jobDoneAction(OSObject *, IOInterruptEventSource *, int);
+    static void holdKickAction(OSObject *, IOInterruptEventSource *, int);
+    bool holdDefers(IOMFBSwapIORequest *swap);
     bool createDisplayAttributes();
     bool publishLayerLimit(unsigned count);
     void drawBars();
@@ -1024,6 +1026,16 @@ struct NativeGopDisplay::BandWorker {
 struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
     unsigned submitting = 0;
     uint64_t timeouts = 0;
+    // Display holds (GopDisplayHold.h, 2026-12-14; here, not in the class, which is at its 16 KiB limit): WindowServer's frontend commits
+    // a frame without waiting for its scheduling and holds the swap instead; swap_begin_gated leaves a queued swap queued while a hold
+    // taken before it is outstanding (holdDefers), and the hold's end fires kick (an event source of the family work loop, registered
+    // with the presenter's table) to run swap_begin_gated again. swapID: the swap the last deferral counted (each swap counted once).
+    struct Hold {
+        IOInterruptEventSource *kick = nullptr;
+        bool kickRegistered = false;
+        uint32_t swapID = 0;
+        uint64_t deferredSwaps = 0, deferrals = 0, expired = 0, reported = 0;
+    } hold;
 
     // Serialized by the family work loop.
     Job refresh, programmed, queued;
@@ -2375,6 +2387,8 @@ void NativeGopDisplay::releaseDisplayResources()
     OSSafeReleaseNULL(fDpuFlipSymbol);
     OSSafeReleaseNULL(fScaleEvent);
     OSSafeReleaseNULL(fJobDone);
+    if (fSwapTimeline)
+        OSSafeReleaseNULL(fSwapTimeline->hold.kick);
     OSSafeReleaseNULL(fDpuSlices);
     OSSafeReleaseNULL(fDpuSwapSymbol);
     OSSafeReleaseNULL(fDpuIdleDisplaySymbol);
@@ -2480,6 +2494,16 @@ bool NativeGopDisplay::start_hardware()
             return false;
         }
     }
+    // The display holds' kick (GopDisplayHold.h). Without the source or a free registration slot nothing is held back here: a hold's swap
+    // is then still checked at each tick (holdDefers), only without the prompt run at the hold's end.
+    {
+        auto &hold = fSwapTimeline->hold;
+        hold.kick = IOInterruptEventSource::interruptEventSource(this, holdKickAction);
+        if (!hold.kick || getWorkLoop()->addEventSource(hold.kick) != kIOReturnSuccess)
+            OSSafeReleaseNULL(hold.kick);
+        else
+            hold.kickRegistered = gophold::registerKick(hold.kick);
+    }
     if (NATIVE_GOP_IOMFB_ABI == 2 && !fExternal) {
         unsigned relbufInfo = 1;
         PE_parse_boot_argn("gop-relbufinfo", &relbufInfo, sizeof(relbufInfo));
@@ -2565,6 +2589,13 @@ IOReturn NativeGopDisplay::stop_hardware_gated()
         getWorkLoop()->removeEventSource(fScaleEvent);
     if (fJobDone)   // released in stop(), once the copy thread (which fires it) has ended
         getWorkLoop()->removeEventSource(fJobDone);
+    if (fSwapTimeline && fSwapTimeline->hold.kick) {   // unregistered first: no hold's end fires it once it left the work loop
+        auto &hold = fSwapTimeline->hold;
+        if (hold.kickRegistered)
+            gophold::unregisterKick(hold.kick);
+        hold.kickRegistered = false;
+        getWorkLoop()->removeEventSource(hold.kick);   // released in stop()
+    }
     if (fPlugTimer) {   // released in stop()
         fPlugTimer->cancelTimeout();
         getWorkLoop()->removeEventSource(fPlugTimer);
@@ -3000,6 +3031,40 @@ bool NativeGopDisplay::clean_queue_gated()
     return at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr;
 }
 
+// GopDisplayHold.h: whether the queue's head waits for a display hold taken before it was submitted (its frame's command buffer not
+// scheduled yet). The submission time is the one swap_submit recorded (0 when it has none: every outstanding hold counts). The hang guard
+// is the GPU fence wait's (native-gop-display-gpu-fence-ms): a hold that old no longer holds the display.
+bool NativeGopDisplay::holdDefers(IOMFBSwapIORequest *swap)
+{
+    const uint32_t swapID = at<uint32_t>(swap, kSwapID);
+    const uint64_t now = mach_absolute_time();
+    uint64_t guard = 0;
+    nanoseconds_to_absolutetime(uint64_t(fGpuFenceWaitMs ? fGpuFenceWaitMs : 1000) * 1000000ull, &guard);
+    switch (gophold::check(fSubmitTimes.peek(swapID), now, guard)) {
+    case gophold::Verdict::go:
+        return false;
+    case gophold::Verdict::expired:
+        fSwapTimeline->hold.expired++;
+        return false;
+    case gophold::Verdict::wait:
+        break;
+    }
+    auto &h = fSwapTimeline->hold;
+    h.deferrals++;
+    if (swapID != h.swapID) {
+        h.swapID = swapID;
+        h.deferredSwaps++;
+    }
+    return true;
+}
+
+void NativeGopDisplay::holdKickAction(OSObject *owner, IOInterruptEventSource *, int)
+{
+    auto *display = static_cast<NativeGopDisplay *>(owner);
+    if (display->fHardwareAttached && display->presentationOnline())
+        display->swap_begin_gated();
+}
+
 bool NativeGopDisplay::deferTimedPresent(IOMFBSwapIORequest *swap)
 {
     if (!fVblankArmed || !fTimedPhase.anchor || at<uint32_t>(swap, kSwapLayers) != 1 ||
@@ -3050,7 +3115,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
     const uint64_t pacedPeriod = softwarePaced() ? refreshAbsoluteTime(goprefresh::periodNs(fRefreshHz)) : 0;
     uint64_t pacedWake = 0;
     uint64_t frames = fFrames;
-    bool waitingForTime = false;
+    bool waitingForTime = false, waitingForHold = false;
     while (clean_queue_gated()) {
         const uint64_t now = pacedPeriod ? mach_absolute_time() : 0;
         if (pacedPeriod && (pacedWake = fPresentationPace.deferUntil(now)))
@@ -3060,6 +3125,10 @@ IOReturn NativeGopDisplay::swap_begin_gated()
             dropSwap_gated(swap, false);
             ++fDropped;
             continue;
+        }
+        if (holdDefers(swap)) {   // its frame is not scheduled yet: programmed (and its fence read) once the hold ends
+            waitingForHold = true;
+            break;
         }
         if (fTimedPresent && deferTimedPresent(swap)) {
             waitingForTime = true;
@@ -3105,7 +3174,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         fBehind++;
         break;
     case gopcompose::QueueTick::Stalled:
-        if (!waitingForTime)
+        if (!waitingForTime && !waitingForHold)
             fStalled++;
         break;
     case gopcompose::QueueTick::Idle:
@@ -3173,6 +3242,17 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         if (fCopiesSkipped)
             GOPLOG("%llu copies skipped for newer ones\n", fCopiesSkipped);
         GOPLOG("at most %llu frames in a second\n", fPeakFps);
+        [&]() __attribute__((noinline)) {
+            unsigned held = 0;
+            const gophold::Stats holds = gophold::snapshot(&held);
+            auto &h = fSwapTimeline->hold;
+            if (holds.taken + holds.expired + h.expired == h.reported)
+                return;   // nothing new since the last line
+            h.reported = holds.taken + holds.expired + h.expired;
+            GOPLOG("display holds: %llu taken, %llu ended, %llu refused, %llu strays, %llu dropped, %llu expired, %u out; %llu swaps waited "
+                   "(%llu checks), %llu went on expired holds%s\n", holds.taken, holds.ended, holds.refused, holds.strays, holds.dropped,
+                   holds.expired, held, h.deferredSwaps, h.deferrals, h.expired, h.kickRegistered ? "" : " (no kick: ticks only)");
+        }();
         [&]() __attribute__((noinline)) {
             const bool cursorPlane = cursorPlaneEnabled();
             const uint64_t planeSwaps = __atomic_load_n(&fPlaneSwaps, __ATOMIC_RELAXED);

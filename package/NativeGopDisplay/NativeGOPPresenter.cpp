@@ -97,6 +97,15 @@ void expire(uint64_t now)
     }
 }
 
+// The display holds' counters (GopDisplayHold.h) after the hand-off's: their own frame, readStats is at the stack limit.
+__attribute__((noinline)) int appendHolds(char *out, size_t size)
+{
+    unsigned held = 0;
+    const gophold::Stats holds = gophold::snapshot(&held);
+    return snprintf(out, size, " holds_taken=%llu holds_ended=%llu holds_refused=%llu holds_strays=%llu holds_dropped=%llu "
+        "holds_expired=%llu holds_out=%u", holds.taken, holds.ended, holds.refused, holds.strays, holds.dropped, holds.expired, held);
+}
+
 int readStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     PianoTemporary<Stats> snapshotStorage;
@@ -111,10 +120,10 @@ int readStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     const auto count = [&](Result r) { return snapshot.fallbacks[unsigned(r)]; };
     const auto mean = snapshot.completions ? snapshot.totalNs / snapshot.completions : 0;
     const auto median = snapshot.p50();
-    PianoTemporary<char[512]> bufStorage;
+    PianoTemporary<char[768]> bufStorage;
     if(!bufStorage)return ENOMEM;
     auto &buf=bufStorage.get();
-    const int length = snprintf(buf, sizeof(buf),
+    int length = snprintf(buf, sizeof(buf),
         "offered=%llu gpu_frames=%llu cpu_fallbacks=%llu no_client=%llu incompatible=%llu "
         "map_error=%llu client_error=%llu cpu_timeout=%llu disconnected=%llu quarantined=%llu "
         "timeouts=%llu late=%llu completions=%llu mean_ms=%llu.%03llu max_ms=%llu.%03llu p50_ms=%llu.%03llu",
@@ -123,8 +132,11 @@ int readStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         count(Result::quarantined), snapshot.timeouts, snapshot.late, snapshot.completions,
         mean / 1000000ull, mean / 1000ull % 1000ull, snapshot.maxNs / 1000000ull, snapshot.maxNs / 1000ull % 1000ull,
         median / 1000000ull, median / 1000ull % 1000ull);
-    if (length < 0)
+    if (length < 0 || size_t(length) >= sizeof(buf))
         return EINVAL;
+    if (appendHolds(buf + length, sizeof(buf) - size_t(length)) < 0)
+        return EINVAL;
+    length = int(strlen(buf));
     const size_t bytes = static_cast<size_t>(length) + 1;
     return SYSCTL_OUT(req, buf, bytes < sizeof(buf) ? bytes : sizeof(buf));
 }
@@ -137,7 +149,7 @@ void registerStats()
     statsOid.oid_name = "native_gop_gpu_presenter";
     statsOid.oid_handler = readStats;
     statsOid.oid_fmt = "A";
-    statsOid.oid_descr = "NativeGopDisplay scanout GPU hand-off counters and offer-to-COMPLETE latency";
+    statsOid.oid_descr = "NativeGopDisplay scanout GPU hand-off counters, offer-to-COMPLETE latency and display holds";
     statsOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&statsOid);
 }
@@ -385,6 +397,118 @@ bool needsRepair(IOMemoryMap *scanout, bool consume)
 
 } // namespace gopgpu
 
+namespace gophold {
+namespace {
+
+IOLock *holdLock;
+Table table;
+constexpr unsigned kKicks = 4;
+IOInterruptEventSource *kicks[kKicks];
+bool swapWaits;   // a check answered wait since the last kick: the next end or drop fires the displays' sources
+
+void kickLocked()
+{
+    if (!swapWaits)
+        return;
+    swapWaits = false;
+    for (IOInterruptEventSource *kick : kicks)
+        if (kick)
+            kick->interruptOccurred(nullptr, nullptr, 0);
+}
+
+} // namespace
+
+Verdict check(uint64_t submittedAt, uint64_t now, uint64_t guard)
+{
+    if (!holdLock)
+        return Verdict::go;
+    IOLockLock(holdLock);
+    const Verdict verdict = table.check(submittedAt, now, guard);
+    if (verdict == Verdict::wait)
+        swapWaits = true;
+    IOLockUnlock(holdLock);
+    return verdict;
+}
+
+Stats snapshot(unsigned *outstanding)
+{
+    if (!holdLock) {
+        if (outstanding)
+            *outstanding = 0;
+        return {};
+    }
+    IOLockLock(holdLock);
+    const Stats copy = table.stats;
+    if (outstanding)
+        *outstanding = table.outstanding();
+    IOLockUnlock(holdLock);
+    return copy;
+}
+
+bool registerKick(IOInterruptEventSource *kick)
+{
+    if (!holdLock || !kick)
+        return false;
+    bool registered = false;
+    IOLockLock(holdLock);
+    for (IOInterruptEventSource *&slot : kicks)
+        if (!slot) {
+            slot = kick;
+            registered = true;
+            break;
+        }
+    IOLockUnlock(holdLock);
+    return registered;
+}
+
+void unregisterKick(IOInterruptEventSource *kick)
+{
+    if (!holdLock || !kick)
+        return;
+    IOLockLock(holdLock);
+    for (IOInterruptEventSource *&slot : kicks)
+        if (slot == kick)
+            slot = nullptr;
+    IOLockUnlock(holdLock);
+}
+
+// NGP_METHOD_HOLD: in ticket 0 takes a hold for task (out its ticket; NoResources when every slot is in use, and the caller waits for
+// the scheduling as before); in a ticket ends task's own hold (out the same ticket; NotFound for anything else).
+IOReturn call(task_t task, const void *in, size_t inSize, void *out, size_t outSize)
+{
+    if (!holdLock)
+        return kIOReturnNotReady;
+    if (!in || inSize != sizeof(NGPHold) || !out || outSize != sizeof(NGPHold))
+        return kIOReturnBadArgument;
+    NGPHold hold;
+    memcpy(&hold, in, sizeof(hold));
+    const bool taking = hold.ticket == 0;
+    IOLockLock(holdLock);
+    if (taking)
+        hold.ticket = table.take(task, mach_absolute_time());
+    else if (table.end(task, hold.ticket))
+        kickLocked();
+    else
+        hold.ticket = 0;
+    IOLockUnlock(holdLock);
+    if (!hold.ticket)
+        return taking ? kIOReturnNoResources : kIOReturnNotFound;
+    memcpy(out, &hold, sizeof(hold));
+    return kIOReturnSuccess;
+}
+
+void dropTask(task_t task)
+{
+    if (!holdLock)
+        return;
+    IOLockLock(holdLock);
+    if (table.drop(task))
+        kickLocked();
+    IOLockUnlock(holdLock);
+}
+
+} // namespace gophold
+
 extern "C" __attribute__((visibility("default"))) IOReturn
 native_gop_handoff_call(uint32_t op, task_t task, const void *in, size_t inSize, void *out, size_t outSize)
 {
@@ -412,6 +536,8 @@ native_gop_handoff_call(uint32_t op, task_t task, const void *in, size_t inSize,
         memcpy(&complete, in, sizeof(complete));
         return completeSwap(task, complete);
     }
+    case NGP_METHOD_HOLD:
+        return gophold::call(task, in, inSize, out, outSize);
     default:
         return kIOReturnUnsupported;
     }
@@ -435,6 +561,7 @@ extern "C" __attribute__((visibility("default"))) void native_gop_handoff_closed
     using namespace gopgpu;
     if (!presenterLock || !task)
         return;
+    gophold::dropTask(task);   // a task without a connection to the GPU schedules nothing: its holds end
     Detached old[6];
     IOLockLock(presenterLock);
     if (client != task) {
@@ -457,6 +584,7 @@ extern "C" kern_return_t native_kext_start(kmod_info_t *, void *)
 {
     using namespace gopgpu;
     presenterLock = IOLockAlloc();
+    gophold::holdLock = IOLockAlloc();
     if (presenterLock)
         registerStats();
     return KERN_SUCCESS;
@@ -469,6 +597,10 @@ extern "C" kern_return_t native_kext_stop(kmod_info_t *, void *)
         sysctl_unregister_oid(&statsOid);
         IOLockFree(presenterLock);
         presenterLock = nullptr;
+    }
+    if (gophold::holdLock) {
+        IOLockFree(gophold::holdLock);
+        gophold::holdLock = nullptr;
     }
     return KERN_SUCCESS;
 }

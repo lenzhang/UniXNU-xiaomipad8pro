@@ -11,7 +11,8 @@ using namespace std::chrono_literals;
 
 static_assert(NGP_VERSION == 1 && NGP_BGRX8888 == 1 && NGP_RGBA16F_LINEAR == 2 && NGP_RGBA16F_ENCODED == 3);
 static_assert(NGP_METHOD_MODE == 0 && NGP_METHOD_PRESENT == 1 && NGP_METHOD_WAIT_SWAP == 2 &&
-              NGP_METHOD_COMPLETE_SWAP == 3 && NGP_MEMORY_SCANOUT_RW == 1);
+              NGP_METHOD_COMPLETE_SWAP == 3 && NGP_METHOD_HOLD == 6 && NGP_MEMORY_SCANOUT_RW == 1);
+static_assert(sizeof(NGPHold) == 8 && offsetof(NGPHold, ticket) == 0);
 static_assert(offsetof(NGPMode, version) == 0 && offsetof(NGPMode, format) == 4 && offsetof(NGPMode, width) == 8 &&
               offsetof(NGPMode, height) == 16 && offsetof(NGPMode, stride) == 24 && offsetof(NGPMode, bytes) == 32);
 static_assert(offsetof(NGPPresent, address) == 0 && offsetof(NGPPresent, bytes) == 8 && offsetof(NGPPresent, width) == 16 &&
@@ -85,10 +86,56 @@ struct Fixture {
     }
 };
 
+static IOReturn hold(task_t task, uint64_t in, uint64_t *out)
+{
+    const NGPHold request{in};
+    NGPHold reply{~0ull};
+    const IOReturn status = native_gop_handoff_call(NGP_METHOD_HOLD, task, &request, sizeof(request), &reply, sizeof(reply));
+    if (out)
+        *out = reply.ticket;
+    return status;
+}
+
+// NGP_METHOD_HOLD (GopDisplayHold.h): take and end through the hand-off entry, owner-checked; a waiting swap's check arms the kick, the
+// end fires every registered display's source once; the hand-off connection's close drops the task's holds; nothing fires an
+// unregistered source.
+static void testHolds(Fixture &f)
+{
+    IOInterruptEventSource panel, external;
+    CHECK(gophold::registerKick(&panel) && gophold::registerKick(&external));
+    uint64_t ticket = 0, echoed = 0;
+    CHECK(native_gop_handoff_call(NGP_METHOD_HOLD, &f.owner, nullptr, 0, &ticket, sizeof(ticket)) == kIOReturnBadArgument);
+    CHECK(hold(&f.owner, 0, &ticket) == kIOReturnSuccess && ticket);
+    const uint64_t submitted = mach_absolute_time();
+    CHECK(gophold::check(submitted, submitted, ~0ull) == gophold::Verdict::wait);
+    CHECK(hold(&f.stranger, ticket, &echoed) == kIOReturnNotFound && panel.interrupts == 0);
+    CHECK(hold(&f.owner, ticket, &echoed) == kIOReturnSuccess && echoed == ticket);
+    CHECK(panel.interrupts == 1 && external.interrupts == 1);
+    CHECK(gophold::check(submitted, mach_absolute_time(), ~0ull) == gophold::Verdict::go);
+    CHECK(hold(&f.owner, ticket, &echoed) == kIOReturnNotFound);
+    // An end while no swap waits fires nothing.
+    CHECK(hold(&f.owner, 0, &ticket) == kIOReturnSuccess && hold(&f.owner, ticket, nullptr) == kIOReturnSuccess);
+    CHECK(panel.interrupts == 1);
+    // A full table refuses; the closed connection's drop ends the owner's holds and fires the waiting displays.
+    for (unsigned i = 0; i < gophold::kSlots; ++i)
+        CHECK(hold(&f.owner, 0, &ticket) == kIOReturnSuccess);
+    CHECK(hold(&f.owner, 0, &ticket) == kIOReturnNoResources);
+    CHECK(gophold::check(0, mach_absolute_time(), ~0ull) == gophold::Verdict::wait);
+    gophold::unregisterKick(&external);
+    native_gop_handoff_closed(&f.owner);
+    CHECK(panel.interrupts == 2 && external.interrupts == 1);
+    unsigned outstanding = 99;
+    const gophold::Stats stats = gophold::snapshot(&outstanding);
+    CHECK(outstanding == 0 && stats.taken == 2 + gophold::kSlots && stats.ended == 2 && stats.refused == 1 &&
+          stats.strays == 2 && stats.dropped == gophold::kSlots);
+    gophold::unregisterKick(&panel);
+}
+
 int main()
 {
     Fixture f;
     CHECK(native_kext_start(nullptr, nullptr) == KERN_SUCCESS && registeredOid);
+    testHolds(f);
     NGPMode mode{};
     taskInCall = &f.owner;
     CHECK(f.modeFor(&f.owner, mode) == kIOReturnNotReady && !native_gop_handoff_memory());
@@ -184,7 +231,9 @@ int main()
     CHECK(registeredOid->oid_handler(registeredOid, nullptr, 0, &report) == 0);
     for (const char *field : {"offered=8", "gpu_frames=1", "cpu_fallbacks=10", "no_client=2", "incompatible=1", "map_error=1",
                               "client_error=1", "cpu_timeout=3", "disconnected=1", "quarantined=1",
-                              "timeouts=3", "late=1", "completions=2", "mean_ms=", "max_ms=", "p50_ms="})
+                              "timeouts=3", "late=1", "completions=2", "mean_ms=", "max_ms=", "p50_ms=",
+                              "holds_taken=10", "holds_ended=2", "holds_refused=1", "holds_strays=2", "holds_dropped=8",
+                              "holds_expired=0", "holds_out=0"})
         CHECK(report.value.find(field) != std::string::npos);
     Stats latency;
     for (uint64_t i = 1; i <= 257; ++i)
