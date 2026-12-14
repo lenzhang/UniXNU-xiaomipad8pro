@@ -38,3 +38,13 @@ of commits 4763145b5f379654ba907ced8ec02c44cde39418 and
 scanReqInfo/scanAskProbes/scanEndKind, WifiScanRefresh.h requestNamed,
 PianoWifi.cpp nameScanTurn). Only BSD-2-Clause-Patent files of that repository
 were read for them.
+
+The AWDL (Apple Wireless Direct Link) software engine files are copied from two
+BSD-2-Clause-Patent repositories with their SPDX headers retained:
+package/PianoWifi/awdl/nw_awdl_proto.{h,c} and nw_p2p_awdl.{h,c} are verbatim
+copies of zus12873/Ath12kWifi commit 9f32a5e (include/ and src/);
+WifiAwdlIoucRing.h is a verbatim copy and WifiAwdlCore.h an adapted copy (its
+nw_abi.h/WifiScan.h includes replaced by PianoWifiAwdlAbi.h, our own ABI) of
+zus12873/UniXNU-sheng commit 25d8b33 (package/). Nothing from the GPL-2.0
+tools/patches of Ath12kWifi or from QcaBluetooth, and nothing from nw_abi.h
+(no SPDX header), was read into the code; only hardware facts were used.

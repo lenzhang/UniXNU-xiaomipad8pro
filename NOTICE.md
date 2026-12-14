@@ -109,6 +109,8 @@ Every directory with an `UPSTREAM` provenance file:
 | `package/PianoVideo/` | BSD-2-Clause-Patent | our own code (QcomIris / Sm8550VideoCc used as read-only comparisons only, not vendored; mixed provenance — see the exceptions above) |
 | `package/PianoVideo/vt/` | BSD-2-Clause-Patent | UniXNU-droidvm-piano `706338e309b410a1f04d87eb3ae009612577aedf` (3-file VT frontend, the DEC1745 carve-out) |
 | `package/PianoWifi/` | BSD-2-Clause-Patent | UniXNU-sheng `00ba90984e831e4c6ce30ec3d8a56e6434e9f1af` (SM8550 + WCN7850 path) + our own |
+| `package/PianoWifi/awdl/` (`nw_awdl_proto.{h,c}`, `nw_p2p_awdl.{h,c}`) | BSD-2-Clause-Patent | zus12873/Ath12kWifi `9f32a5e` (verbatim copies, SPDX headers retained) |
+| `package/PianoWifi/` (`WifiAwdlIoucRing.h` verbatim; `WifiAwdlCore.h` adapted: `nw_abi.h`/`WifiScan.h` replaced by `PianoWifiAwdlAbi.h`) | BSD-2-Clause-Patent | zus12873/UniXNU-sheng `25d8b33` (AWDL control-plane files only, SPDX headers retained) |
 | `package/PianoXhciHost/` | GPL-2.0-or-later | our own code |
 | `package/SoftwareAES/` | BSD-2-Clause-Patent | UniXNU/SoftwareAES `4a45326da5c2cd6fe6813d79ee43db20805628af` |
 | `tooling/native/fastrpc/` (FastRPC public API headers) | BSD-3-Clause | qualcomm/fastrpc `8f59273` (`LICENSE` and `UPSTREAM` included) |
