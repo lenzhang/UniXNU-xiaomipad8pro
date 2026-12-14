@@ -213,7 +213,7 @@ struct Bench {
   }
   for (int32_t t = kHotDeci; t <= 1050; ++t) {
     const auto r = b.step(t);
-    const unsigned limit = kTopLevel - std::min(kTopLevel, 1 + unsigned(t - kHotDeci) * kTickMs / kMinPassiveStepMs);
+    const unsigned limit = kTopLevel - std::min(kTopLevel, 1 + unsigned(t - kHotDeci));
     CHECK(r.limits == Pair{limit, limit} && r.caps == Pair{kLevels[0][limit], kLevels[1][limit]});
     CHECK(r.protection.after == (t == 1050 ? State::passive : State::warm) && !b.halts);
     CHECK(pollPeriodMs(pollTier(b.monitor, {kHotDeci, kReleaseDeci}, limit < kTopLevel, false, 700),
@@ -221,20 +221,24 @@ struct Bench {
   }
   for (unsigned i = 0; i < 120; ++i) {
     const auto r = b.step(1050);
-    const unsigned limit = kTopLevel - std::min(kTopLevel, 1 + (101 + i) * kTickMs / kMinPassiveStepMs);
-    CHECK(r.limits == Pair{limit, limit} && r.protection.gpuLimited() && !r.protection.criticalPending && !b.halts);
+    CHECK(r.limits == Pair{0u, 0u} && r.protection.gpuLimited() && !r.protection.criticalPending && !b.halts);
   }
   for (int32_t t = 1049; t >= kReleaseDeci; --t) {
     const auto r = b.step(t);
-    CHECK(r.caps == kFloor && r.protection.gpuLimited() == (t >= 1000));
+    // >= trip + 5 C (1000 dC): backstop holds at 0; falling 999..950 rises up to top-1; falling in band rises to top, tripped stays set.
+    const unsigned limit = t >= kHotDeci + 50 ? 0u
+                         : t >= kHotDeci ? std::min(kTopLevel - 1, unsigned(kHotDeci + 49 - t) + 1u)
+                                         : kTopLevel;
+    CHECK(r.limits == Pair{limit, limit} && r.caps == Pair{kLevels[0][limit], kLevels[1][limit]});
+    CHECK(b.cpu[0].ladderTripped() && b.cpu[1].ladderTripped());
+    CHECK(r.protection.gpuLimited() == (t >= 1000));
   }
-  // A short dip followed by equality at the release point must restart the dwell.
-  for (unsigned i = 0; i < kRiseMs / kTickMs; ++i) CHECK(b.step(869).caps == kFloor);
-  CHECK(b.step(870).caps == kFloor);
+  // Falling under the release point clears tripped (row 8); equality at 870 above left tripped set.
+  CHECK(b.step(869).caps == kTop && !b.cpu[0].ladderTripped() && !b.cpu[1].ladderTripped());
+  CHECK(b.step(870).caps == kTop && !b.cpu[0].ladderTripped() && !b.cpu[1].ladderTripped());
   for (int32_t t = kReleaseDeci - 1; t >= 400; --t) {
     const auto r = b.step(t);
-    const unsigned limit = std::min(kTopLevel, unsigned(kReleaseDeci - 1 - t) * kTickMs / kRiseMs);
-    CHECK(r.limits == Pair{limit, limit} && r.caps == Pair{kLevels[0][limit], kLevels[1][limit]});
+    CHECK(r.limits == Pair{kTopLevel, kTopLevel} && r.caps == kTop);
     CHECK(r.protection.after == (t >= 800 ? State::warm : State::normal));
   }
   CHECK(b.ticks >= 1000 && !b.halts);
@@ -341,7 +345,8 @@ struct Bench {
           CHECK(!r.protection.criticalPending && !b.halts);
           for (unsigned d = 0; d < 2; ++d) {
             const bool affected = all || (c == d && s >= kMap[d].cpuFirst && s <= kMap[d].cpuLast);
-            CHECK(r.caps[d] == (affected ? kFloor[d] : kLevels[d][kTopLevel - 1]));
+            // Unaffected cluster sees a valid falling 105 -> 40 C reading under release and clears to top immediately.
+            CHECK(r.caps[d] == (affected ? kFloor[d] : kTop[d]));
           }
         }
         CHECK(!b.monitor.usable(all ? 0 : c, s));
@@ -448,16 +453,19 @@ static Modes packet(unsigned id)
       for (unsigned i = 0; i < 2400; ++i) {
         const unsigned id = (i * 5 + i / 12) % 12;  // Each block visits all combinations of Energy Mode, LPM and source.
         const bool hot = i >= 1200;
-        const unsigned limit = hot ? kTopLevel - std::min(1 + (i - 1200) * kTickMs / kMinPassiveStepMs, kTopLevel) : kTopLevel;
-        verify(b, id, hot ? 950 : 400, limit, false);
-        verify(reversed, 11 - id, hot ? 950 : 400, limit, false);
+        const unsigned step = hot ? std::min(1u + (i - 1200u), kTopLevel) : 0u;
+        const int32_t deci = hot ? 950 + int32_t(step - 1) : 400;  // rising 95.0..96.4 C steps down to 0, then holds at 96.4 C
+        const unsigned limit = kTopLevel - step;
+        verify(b, id, deci, limit, false);
+        verify(reversed, 11 - id, deci, limit, false);
       }
-      for (unsigned i = 0; i < 12; ++i) verify(b, i, 950, 0, true);
+      for (unsigned i = 0; i < 12; ++i) verify(b, i, 964, 0, true);
       b.publishBoard(30000);
-      for (unsigned i = 0; i <= kTopLevel * (kRiseMs / kTickMs); ++i) {
-        const unsigned limit = i * kTickMs / kRiseMs;
-        const auto cap = verify(b, 8, 400, limit, false);
-        CHECK(cap == verify(reversed, 8, 400, limit, false));
+      // Falling through the band steps up one level per poll across every intermediate limit; falling under release clears.
+      for (unsigned step = 1; step <= kTopLevel; ++step) {
+        const int32_t deci = 949 - int32_t(step);
+        const auto cap = verify(b, 8, deci, step, false);
+        CHECK(cap == verify(reversed, 8, deci, step, false));
       }
       for (unsigned i = 0; i < 12; ++i) CHECK(verify(b, i, 400, kTopLevel, false) == verify(reversed, i, 400, kTopLevel, false));
       for (unsigned i = 0; i < 12; ++i) verify(b, i, 400, kTopLevel, true);

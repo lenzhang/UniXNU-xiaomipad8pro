@@ -1035,10 +1035,10 @@ static const uint32_t kNcc1[16] = {1017600, 1228800, 1440000, 1651200, 1862400, 
 }
 
 static TickInput tick(uint32_t busy, PowerSource p = PowerSource::battery) { return {busy, p}; }
-static ThermalInput cool() { return {true, -300, -250, false}; }        // 75 C on a 105 C trip
-static ThermalInput hot() { return {true, 0, 50, false}; }             // at the trip
-static ThermalInput between() { return {true, -20, 30, false}; }       // 103 C: under the trip, over the release point
-static ThermalInput cut() { return {true, 150, 200, true}; }
+static ThermalInput cool(int32_t d = 0) { return {true, -300 + d, -250 + d, false, 750 + d}; }     // 75 C on a 105 C trip
+static ThermalInput hot(int32_t d = 0) { return {true, d, 50 + d, false, 1050 + d}; }              // at/over the trip
+static ThermalInput between(int32_t d = 0) { return {true, -20 + d, 30 + d, false, 1030 + d}; }    // 103 C: under the trip, over release
+static ThermalInput cut() { return {true, 150, 200, true, 1200}; }
 
 // P9 (2026-11-12): the load window leaves PianoThermal's own time out, and the window with the clock measurement makes no decision.
 [[gnu::noinline]] static void testLoadWindow()
@@ -1329,32 +1329,30 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   // fixed: the fastest level <= 1958 MHz (1862.4 here), whatever the load or the power source
   g.init(CpuMode::fixed, gc, kNcc1, 16, 14, 15);
   CHECK(g.tick(tick(0)) == 4 && g.tick(tick(1000, PowerSource::external)) == 4 && g.enforce(PowerSource::battery) == 4);
-  // The thermal limit steps once at the trip, then once per 50 ms. Recovery takes 1 s per step.
+  // Step_wise: one level down at first crossing or rising over trip (stable holds), up on falling in band, clear under release.
   uint64_t t = 1000;
-  CHECK(g.thermal(hot(), t) && g.limit() == 14);
-  CHECK(!g.thermal(hot(), t + 49) && g.limit() == 14);
+  CHECK(g.thermal(hot(0), t) && g.limit() == 14);
+  CHECK(!g.thermal(hot(0), t + 49) && g.limit() == 14);   // stable at trip holds
   t += 50;
-  for (int i = 0; i < 9; ++i, t += 50) g.thermal(hot(), t);
+  for (int i = 1; i <= 9; ++i, t += 5) g.thermal(hot(i), t);
   CHECK(g.limit() == 5 && g.enforce(PowerSource::battery) == 4);
-  g.thermal(hot(), t);
-  t += 50;
-  g.thermal(hot(), t);
+  g.thermal(hot(10), t);
+  t += 5;
+  g.thermal(hot(11), t);
   CHECK(g.limit() == 3 && g.enforce(PowerSource::battery) == 3);
-  CHECK(!g.thermal(between(), t += 20) && g.limit() == 3);     // in between: held
-  CHECK(!g.thermal(cool(), t += 20) && g.limit() == 3);        // the cool spell starts
-  CHECK(!g.thermal(cool(), t += 500) && g.limit() == 3);
-  CHECK(g.thermal(cool(), t += 500) && g.limit() == 4 && g.enforce(PowerSource::battery) == 4);
-  CHECK(!g.thermal(between(), t += 20));                        // the spell breaks: the next rise is 1 s after the next cool
-  CHECK(!g.thermal(cool(), t += 20) && !g.thermal(cool(), t += 990) && g.thermal(cool(), t += 10) && g.limit() == 5);
+  CHECK(g.thermal(between(), t += 5) && g.limit() == 4 && g.enforce(PowerSource::battery) == 4 && g.ladderTripped());  // falling in band +1
+  CHECK(!g.thermal(between(), t += 5) && g.limit() == 4);                                                              // stable in band holds
+  CHECK(!g.thermal(between(5), t += 5) && g.limit() == 4);                                                             // rising in band holds
+  CHECK(g.thermal(cool(), t += 5) && g.limit() == 15 && !g.ladderTripped() && g.enforce(PowerSource::battery) == 4);   // falling under release clears
   CHECK(g.thermal(cut(), t += 1) && g.limit() == 0 && g.enforce(PowerSource::battery) == 0);
   ThermalInput none{false, 0, 0, false};
-  g.thermal(cool(), t += 2000);
-  g.thermal(cool(), t += 2000);
+  g.thermal(between(), t += 5);
   CHECK(g.limit() == 1 && g.thermal(none, t += 1) && g.limit() == 0);   // no reading: the slowest at once
-  CHECK(!g.thermal(cool(), t += 20));
-  g.resetCooling();   // A cool poll before sleep does not start the post-wake dwell.
-  CHECK(!g.thermal(cool(), t += 1000) && !g.thermal(cool(), t += 999));
-  CHECK(g.thermal(cool(), t += 1) && g.limit() == 1);
+  CHECK(!g.thermal(cool(), t += 20));                                   // first valid after invalid: unknown trend holds
+  g.resetCooling();                                                     // resetCooling preserves limit and tripped state
+  CHECK(g.limit() == 0 && g.ladderTripped());
+  CHECK(!g.thermal(cool(), t += 1000) && g.limit() == 0);               // stable under release holds
+  CHECK(g.thermal(cool(-1), t += 5) && g.limit() == 15 && !g.ladderTripped());  // falling under release clears to top
   // report: never moves
   g.init(CpuMode::report, gc, kNcc1, 16, 14, 15);
   g.thermal(cut(), 5000);
@@ -1401,17 +1399,18 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   CHECK(g.tick(tick(0)) == 2);
   for (int i = 0; i < 5; ++i) g.tick(tick(0));
   CHECK(g.level() == 2);
-  // The thermal limit steps down every 50 ms under full load. Cut at once and recover one level per second.
+  // The thermal limit steps down on rising polls over the trip. Cut at once; recover on falling polls.
   g.init(CpuMode::govern, gv, kNcc1, 16, 14, 0);
   for (int i = 0; i < 5; ++i) g.tick(tick(1000, PowerSource::external));
   CHECK(g.level() == 14);
   uint64_t t = 50000;
-  for (int i = 0; i < 10; ++i, t += 50) g.thermal(hot(), t);
+  for (int i = 0; i < 10; ++i, t += 5) g.thermal(hot(i), t);
   CHECK(g.limit() == 5 && g.enforce(PowerSource::external) == 5 && g.tick(tick(1000, PowerSource::external)) == 5);
   CHECK(g.thermal(cut(), t) && g.enforce(PowerSource::external) == 0);
-  g.thermal(cool(), t += 20);
-  g.thermal(cool(), t += 1000);
+  g.thermal(between(), t += 5);
   CHECK(g.limit() == 1 && g.tick(tick(1000, PowerSource::external)) == 1);
+  g.thermal(cool(), t += 5);
+  CHECK(g.limit() == 15 && !g.ladderTripped());
   // a refused level: the bookkeeping follows the caller
   g.setLevel(0);
   CHECK(g.level() == 0);
@@ -1513,10 +1512,9 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   CHECK(boostStep(10, 100, true, true) == BoostStep::none);
   CHECK(g.thermal(cut(), 110));
   CHECK(g.boostRestoreLevel(5) == 0 && retry.shouldRequest(4, 0, 0, 100));
-  CHECK(!g.thermal(cool(), 120));
-  CHECK(!g.thermal(cool(), 10));                                      // a clock jump cannot release a hot cap
-  CHECK(!g.thermal(cool(), 1009));
-  CHECK(g.thermal(cool(), 1010) && g.boostRestoreLevel(5) == 1);
+  CHECK(g.thermal(between(), 120) && g.boostRestoreLevel(5) == 1);      // falling in band: +1
+  CHECK(!g.thermal(between(), 10) && g.boostRestoreLevel(5) == 1);      // stable across a clock jump holds
+  CHECK(g.thermal(cool(), 1010) && g.boostRestoreLevel(5) == 5);        // falling under release clears to top
 
   perf::BurstConfig bc{levels[6], 100, 50, 48000};
   perf::Burst burst;
@@ -1583,9 +1581,9 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   CHECK(g.boostLevel(capKhz(3000)) == 9 && g.boostLevel(capKhz(1000)) == 0);   // 2918.4 MHz; under the slowest: the slowest
   CHECK(g.tick(tick(1000)) == 0 && g.enforce(PowerSource::external) == 0);   // report mode itself never moves
   uint64_t t = 1000;
-  g.thermal(hot(), t);
+  g.thermal(hot(0), t);
   CHECK(g.limit() == 14 && g.boostLevel(0) == 14);
-  for (int i = 0; i < 4; ++i) g.thermal(hot(), t += 50);
+  for (int i = 1; i <= 4; ++i) g.thermal(hot(i), t += 5);
   CHECK(g.limit() == 10 && g.boostLevel(0) == 10 && g.boostLevel(capKhz(2100)) == 5);   // the thermal limit wins
   g.thermal(cut(), t += 1);
   CHECK(g.boostLevel(0) == 0);
@@ -1626,13 +1624,11 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   cg.init(CpuMode::report, GovernorConfig{}, kNcc1, 16, 14, 0);
   CHECK(cg.boostLevel(0) == cg.boostLevel(0, 15) && cg.boostLevel(0, 10) == 10);   // no cap given: the same; else the cap's level
   CHECK(cg.boostLevel(capKhz(3000), 20) == 9 && cg.boostLevel(capKhz(3000), 5) == 5);   // the tighter of -cap and the cap
-  cg.thermal(hot(), 1000);
-  for (int i = 0; i < 9; ++i) cg.thermal(hot(), 1050 + i * 50);
+  cg.thermal(hot(0), 1000);
+  for (int i = 1; i <= 9; ++i) cg.thermal(hot(i), 1000 + i * 5);
   CHECK(cg.limit() == 5 && cg.boostLevel(0, 10) == 5);       // the thermal limit below the cap still wins
   uint64_t ct = 100000;
   cg.thermal(cool(), ct);
-  cg.thermal(cool(), ct + 1000);
-  cg.thermal(cool(), ct + 2000);
   CHECK(cg.limit() > 5 && cg.boostLevel(0, 6) == 6);         // the limit released; the sticky cap holds the boost at 6
   // cpuHottest (Cluster.h): the CPU zones of BOTH clusters, never the GPU/NSP ones; false when none is usable
   const auto modelStorage = std::unique_ptr<TsensModel>(new TsensModel{});
@@ -1847,7 +1843,7 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   CHECK(sensorHot(kMap[1].sensors[1], own) == 900 && sensorRelease(kMap[1].sensors[1], own) == 870);
   own.releaseDeci = 950;                                              // a release point at or above the trip: the zone's hysteresis
   CHECK(sensorRelease(kMap[1].sensors[1], own) == 850);
-  // A cluster at the ceiling with a sensor at 91 C steps down every 50 ms despite 10 ms TSENS polls.
+  // A cluster at the ceiling holds on stable 91 C after the first crossing and steps down one level per rising poll.
   GovernorConfig gv;
   gv.externalKhz = capKhz(3532);
   gv.stepMs = 10;
@@ -1859,6 +1855,12 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   m.poll(model.io());
   uint64_t t = 10000;
   for (int i = 0; i <= 20; ++i, t += 10) g.thermal(clusterThermal(m, 1, ceiling, false), t);
+  CHECK(g.limit() == 14);
+  for (int i = 1; i <= 4; ++i, t += 10) {
+    model.status[1][2] = statusWord(910 + i, true);
+    m.poll(model.io());
+    g.thermal(clusterThermal(m, 1, ceiling, false), t);
+  }
   CHECK(g.limit() == 10 && g.enforce(PowerSource::external) == 10);
   // with the stock trips the same reading changes nothing (the old behaviour)
   auto oldStorage = std::make_unique<Governor>();
@@ -1951,9 +1953,11 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
     scene.model.mapped[0] = true;
   }
   CHECK(!scene.step(0, 1, 450).gpuLimited());
-  CHECK(!g.thermal(clusterThermal(scene.m, 0, {}, false), scene.now));
-  CHECK(!g.thermal(clusterThermal(scene.m, 0, {}, false), scene.now + 999));
-  CHECK(g.thermal(clusterThermal(scene.m, 0, {}, false), scene.now + 1000) && g.limit() == 1);
+  CHECK(!g.thermal(clusterThermal(scene.m, 0, {}, false), scene.now));          // first valid after fault: unknown trend holds
+  CHECK(!g.thermal(clusterThermal(scene.m, 0, {}, false), scene.now + 999));    // stable holds
+  scene.model.all(449);
+  scene.m.poll(scene.model.io());
+  CHECK(g.thermal(clusterThermal(scene.m, 0, {}, false), scene.now + 1000) && g.limit() == 15 && !g.ladderTripped());
 
   auto hotStorage = std::make_unique<Scene>();
   auto &hot = *hotStorage;
@@ -2227,11 +2231,11 @@ static void printMap()
   for (int i = 0; i < 4; ++i) CHECK(g.khz(g.tick({0, PowerSource::external})) == 3072000);
   CHECK(g.khz(g.tick({0, PowerSource::external})) == 1017600);
   // the thermal limit stays on top of the burst
-  ThermalInput hot{true, 1, 1, false};
+  ThermalInput hot{true, 1, 1, false, 951};
   g.setRuntimeCaps(false, 0, capKhz(4089));
   g.thermal(hot, 1000);
   CHECK(g.limit() == 14 && g.khz(g.ceiling(PowerSource::external)) == 4089600);   // limit 14 = 4204.8 >= sustained: no change yet
-  for (uint64_t ms = 1010; ms <= 1100; ms += 10) g.thermal(hot, ms);
+  for (int i = 1; i <= 3; ++i) g.thermal({true, 1 + i, 1 + i, false, 951 + i}, 1000 + uint64_t(i) * 10);
   CHECK(g.khz(g.ceiling(PowerSource::external)) < 4089600);
   // mode 2: over sustained only while asked, still under the power cap and the thermal limit
   GovernorConfig g2c = gc;
@@ -2274,7 +2278,7 @@ static void printMap()
   h.setRuntimeCaps(true, capKhz(2438), capKhz(4320), true);
   CHECK(h.khz(h.ceiling(hpPower)) == 2438400);   // a hard cap given still wins
   h.setRuntimeCaps(false, 0, capKhz(4320), true);
-  for (uint64_t ms = 6000; ms < 6200; ms += 10) h.thermal(hot, ms);
+  for (int i = 0; i < 4; ++i) h.thermal({true, 1 + i, 1 + i, false, 951 + i}, 6000 + uint64_t(i) * 10);
   CHECK(h.khz(h.ceiling(hpPower)) < 4089600 && h.khz(h.enforce(hpPower)) < 4089600);   // the thermal limit acts on High Power too
   const uint32_t ncc0[] = {384000, 556800, 748800, 960000, 1152000, 1363200, 1555200, 1785600, 1996800, 2227200, 2400000, 2745600,
                            2918400, 3072000, 3321600, 3532800};
@@ -2364,10 +2368,9 @@ static void printMap()
   g.setDownTicks(2);
   CHECK(g.khz(g.tick({0, PowerSource::external})) == 1689600);
   CHECK(g.khz(g.tick({0, PowerSource::external})) == 1017600);            // without the floor it falls after the hold
-  ThermalInput hot{true, 1, 1, false};
   g.setBoostFloor(4089000);
   g.setRuntimeCaps(false, 0, capKhz(4089));
-  for (uint64_t ms = 0; ms <= 100; ms += 10) g.thermal(hot, ms);
+  for (int i = 0; i < 4; ++i) g.thermal({true, 1 + i, 1 + i, false, 951 + i}, uint64_t(i) * 10);
   CHECK(g.khz(g.enforce(PowerSource::external)) == g.khz(g.limit()) && g.limit() < 13);   // the thermal limit caps the pin
   auto legacyStorage = std::make_unique<Governor>();
   auto &legacy = *legacyStorage;
@@ -2433,18 +2436,18 @@ static void printMap()
   CHECK(g.khz(g.tick({950, PowerSource::external, 800000})) == 1958400);   // >= 90 % busy: at least hispeed (1800 -> 1958.4)
   CHECK(g.khz(g.tick({1000, PowerSource::external, 4320000})) == 4320000);  // the full table: over sustained, to the top
   CHECK(g.khz(g.tick({0, PowerSource::external, 0})) == 1017600);           // no demand: the busy path (0 % -> the slowest)
-  // the release rate: the stock rule's faster release (riseMs 100) against the 1 s default
+  // step_wise release: falling in band steps up one level per poll; falling under release clears to top (setRiseMs kept for callers)
   auto rStorage = std::make_unique<Governor>();
   auto &r = *rStorage;
   r.init(CpuMode::govern, gc, ncc1, 16, 13, 15);
-  ThermalInput hot{true, 1, 1, false}, cool{true, -100, -10, false};
-  for (uint64_t ms = 10; ms <= 210; ms += 10) r.thermal(hot, ms);
+  for (int i = 0; i < 5; ++i) r.thermal({true, 1 + i, 81 + i, false, 951 + i}, 10 + uint64_t(i) * 10);
   const unsigned low = r.limit();
   CHECK(low == 10);
   r.setRiseMs(100);
-  r.thermal(cool, 250);
-  CHECK(!r.thermal(cool, 300) && r.thermal(cool, 350) && r.limit() == low + 1);
-  CHECK(r.thermal(cool, 450) && r.limit() == low + 2);
+  CHECK(r.thermal({true, -10, 70, false, 940}, 250) && r.limit() == low + 1 && r.ladderTripped());
+  CHECK(!r.thermal({true, -10, 70, false, 940}, 300) && r.limit() == low + 1);
+  CHECK(r.thermal({true, -15, 65, false, 935}, 350) && r.limit() == low + 2 && r.ladderTripped());
+  CHECK(r.thermal({true, -100, -10, false, 850}, 450) && r.limit() == 15 && !r.ladderTripped());
   // the sweep pin: floor = ceiling = the level (over sustained when asked), the thermal limit on top, the power cap on top
   auto pStorage = std::make_unique<Governor>();
   auto &p = *pStorage;
@@ -2455,7 +2458,7 @@ static void printMap()
   p.setBoostFloor(2438400);
   p.setRuntimeCaps(false, 0, 2438400, false);
   CHECK(p.khz(p.enforce(PowerSource::external)) == 2438400 && p.khz(p.tick({1000, PowerSource::external})) == 2438400);
-  for (uint64_t ms = 10; ms <= 460; ms += 10) p.thermal(hot, ms);
+  for (int i = 0; i < 10; ++i) p.thermal({true, 1 + i, 81 + i, false, 951 + i}, 10 + uint64_t(i) * 10);
   CHECK(p.khz(p.enforce(PowerSource::external)) == p.khz(p.limit()) && p.khz(p.limit()) < 2438400);   // 95 C still wins over the pin
   GovernorConfig saver = gc;
   saver.batteryKhz = capKhz(1958);
@@ -2483,13 +2486,18 @@ constexpr unsigned kPolls = unsigned(kEndMs / kPollMs);
 enum class Heat { none, oneStep, severalSteps, sustained, cut };
 [[gnu::noinline]] inline ThermalInput heatAt(Heat h, uint64_t ms)
 {
-  const ThermalInput hot{true, 5, 85, false}, between{true, -30, 50, false}, cool{true, -150, -70, false};
+  const ThermalInput cool{true, -150, -70, false, 800};
+  const auto over = [](int32_t d) { return ThermalInput{true, d - 950, d - 870, false, d}; };
   const int64_t t = int64_t(ms) - int64_t(kT0);
   switch (h) {
-    case Heat::oneStep: return t >= 400 && t < 405 ? hot : t >= 405 && t < 900 ? between : cool;            // 4320 -> 4204.8
-    case Heat::severalSteps: return t >= 250 && t < 475 ? hot : t >= 475 && t < 700 ? between : cool;       // -> 3283.2, released
-    case Heat::sustained: return t >= 400 && t < 1200 ? hot : t >= 1200 && t < 1600 ? between : cool;        // -> the slowest, held
-    case Heat::cut: return t >= 500 && t < 1600 ? ThermalInput{true, -100, -20, true} : cool;               // the critical cut
+    case Heat::oneStep: return t >= 400 && t < 900 ? over(955) : cool;                                      // 4320 -> 4204.8, held stable, cleared at 900
+    case Heat::severalSteps:
+      if (t >= 250 && t < 275) return over(951 + int32_t((t - 250) / kPollMs));                             // 5 rising steps -> 3283.2
+      return t >= 275 && t < 700 ? over(955) : cool;                                                        // held stable, cleared at 700
+    case Heat::sustained:
+      if (t >= 400 && t < 475) return over(951 + int32_t((t - 400) / kPollMs));                             // 15 rising steps -> slowest
+      return t >= 475 && t < 1600 ? over(965) : cool;                                                       // held at slowest, cleared at 1600
+    case Heat::cut: return t >= 500 && t < 1600 ? ThermalInput{true, -100, -20, true, 850} : cool;          // the critical cut
     default: return cool;
   }
 }
@@ -2670,18 +2678,18 @@ inline bool sameTrace(const Run &a, const Run &b)
   CHECK(g.thermal(clusterThermal(monitor, 1, trips, false), 55));
   CHECK(g.khz(g.enforce(external)) == 4204800);
   CHECK(g.khz(g.tick({1000, external})) == 4204800);
-  CHECK(!g.thermal(clusterThermal(monitor, 1, trips, false), 104));
-  CHECK(g.thermal(clusterThermal(monitor, 1, trips, false), 105));
+  CHECK(!g.thermal(clusterThermal(monitor, 1, trips, false), 104));   // stable 95.0 C holds
+  model.status[1][1] = statusWord(951, true);
+  monitor.poll(model.io());
+  CHECK(g.thermal(clusterThermal(monitor, 1, trips, false), 105));    // rising over trip steps down
   CHECK(g.khz(g.tick({1000, external})) == 4089600);
   model.status[1][1] = statusWord(870, true);
   monitor.poll(model.io());
-  CHECK(!g.thermal(clusterThermal(monitor, 1, trips, false), 200) && g.limit() == 13);
+  CHECK(g.thermal(clusterThermal(monitor, 1, trips, false), 200) && g.limit() == 14 && g.ladderTripped());  // falling in band +1, still tripped
   model.status[1][1] = statusWord(869, true);
   monitor.poll(model.io());
-  CHECK(!g.thermal(clusterThermal(monitor, 1, trips, false), 205));
-  CHECK(!g.thermal(clusterThermal(monitor, 1, trips, false), 304));
-  CHECK(g.thermal(clusterThermal(monitor, 1, trips, false), 305));
-  CHECK(g.khz(g.tick({1000, external})) == 4204800);
+  CHECK(g.thermal(clusterThermal(monitor, 1, trips, false), 205) && !g.ladderTripped());                    // falling under release clears to top
+  CHECK(g.khz(g.tick({1000, external})) == 4320000);
   model.status[1][1] = statusWord(0, false);
   monitor.poll(model.io());
   CHECK(g.thermal(clusterThermal(monitor, 1, trips, false), 310));
@@ -2767,7 +2775,7 @@ inline bool sameTrace(const Run &a, const Run &b)
     const auto &b = *bStorage;
     CHECK(a.limitAt(kT0 + 500) == 4204800 && a.at(kT0 + 500) == 4089600 && a.windowMsAt[1] >= 1490 && a.windowMsAt[0] == 0);
     CHECK(a.pinLimitedMs == 0 && a.cancels == 0 && !a.aboveLimit);
-    CHECK(b.at(kT0 + 500) == 1401600 && b.cancels == 1 && b.windowMsAt[0] >= 550 && b.windowMsAt[0] <= 650);
+    CHECK(b.at(kT0 + 500) == 1401600 && b.cancels == 1 && b.windowMsAt[0] >= 450 && b.windowMsAt[0] <= 550);
     CHECK(b.at(kT0 + 1100) == 4089600);   // off: the limit back at its top re-pins (the saw-tooth)
   }
   // several steps (-> 3283.2), released inside the window: clamp = min(4089.6, the limit), back to 4089.6, never the skin step
@@ -2779,8 +2787,8 @@ inline bool sameTrace(const Run &a, const Run &b)
     const auto &b = *bStorage;
     CHECK(a.limitAt(kT0 + 500) == 3283200 && a.at(kT0 + 500) == 3283200);
     CHECK(a.at(kT0 + 1050) == 4089600 && a.at(kT0 + 1490) == 4089600 && a.windowMsAt[0] == 0 && !a.aboveLimit);
-    CHECK(a.pinLimitedMs == 650 && a.cancels == 0);
-    CHECK(b.at(kT0 + 500) == 1401600 && b.cancels == 1 && b.windowMsAt[0] >= 900 && b.pinLimitedMs == 0);
+    CHECK(a.pinLimitedMs == 440 && a.cancels == 0);
+    CHECK(b.at(kT0 + 500) == 1401600 && b.cancels == 1 && b.windowMsAt[0] >= 400 && b.pinLimitedMs == 0);
     // the .appex launch (a System Settings pane) the same; appex off or an XPC service: no launch, the skin step
     auto xStorage = std::make_unique<Opt>(on);
     auto &x = *xStorage;

@@ -270,16 +270,19 @@ static uint32_t orTop(unsigned cluster, uint32_t khz) { return khz ? khz : kTop[
       config.riseMs = 100;
       g.init(CpuMode::govern, config, levels, 16, 15, 15);
       const auto sample = [&](int32_t junction, uint64_t ms, bool valid = true) {
-        return g.thermal({valid, junction - sensorHot(sensor, trips), junction - sensorRelease(sensor, trips), false}, ms);
+        return g.thermal({valid, junction - sensorHot(sensor, trips), junction - sensorRelease(sensor, trips), false, junction}, ms);
       };
       CHECK(!sample(849, 5) && !sample(949, 10) && g.limit() == 15);
       CHECK(sample(950, 15) && g.limit() == 14);
-      CHECK(!sample(951, 20) && g.limit() == 14);
-      CHECK(sample(951, 65) && g.limit() == 13);
-      CHECK(!sample(920, 70) && !sample(920, 125) && g.limit() == 13);
-      CHECK(!sample(919, 130));
-      CHECK(sample(905, 230) == highPower);
-      CHECK(g.limit() == (highPower ? 14u : 13u));
+      CHECK(sample(951, 20) && g.limit() == 13);        // rising at/over trip: immediate step, no 50 ms minimum
+      CHECK(!sample(951, 65) && g.limit() == 13);       // stable at/over trip: hold
+      CHECK(sample(952, 70) && g.limit() == 12);        // rising again: one level down
+      CHECK(sample(920, 75) && !sample(920, 125) && g.limit() == 13 && g.ladderTripped());  // falling in band +1, stable holds
+      CHECK(sample(919, 130));
+      // Cool High Power (92 C release): falling under 920 clears tripped & restores top at once; ordinary 87 C steps +1 in band.
+      CHECK(g.limit() == (highPower ? 15u : 14u) && g.ladderTripped() == !highPower);
+      CHECK(sample(905, 230) == !highPower);
+      CHECK(g.limit() == 15u && g.ladderTripped() == !highPower);
       CHECK(sample(850, 235, false) && g.limit() == 0);
     }
   }
@@ -338,7 +341,8 @@ static uint32_t orTop(unsigned cluster, uint32_t khz) { return khz ? khz : kTop[
 // heats the cpu zone past the trip, the thermally limited cluster falls under the release point; the real Governor (step 50 ms,
 // rise 100 ms) polls the real sensorHot()/sensorRelease() numbers with a small deterministic noise on every sample.
 struct CycleResult {
-  unsigned polls = 0, flips = 0, stepDowns = 0, recoveries = 0;   // limited/unlimited flips; step down / level up
+  unsigned polls = 0, flips = 0, stepDowns = 0, recoveries = 0, clears = 0;
+  bool tripped = false;
 };
 static CycleResult runCoolRecoveryCycle(const ClusterTrips &trips)
 {
@@ -357,35 +361,36 @@ static CycleResult runCoolRecoveryCycle(const ClusterTrips &trips)
   for (uint64_t ms = 0; ms < 240 * 5ull; ms += 5) {
     lcg = lcg * 1103515245u + 12345u;
     const int32_t noise = int32_t((lcg >> 16) % 10u);   // 0..9 deci-C, the same sequence every run
-    // At the top OPP the load crosses the step-down point; limited, the zone hovers under the release point.
+    // At the top OPP the load crosses the step-down point; limited, the zone hovers at 91.0..91.9 C.
     const int32_t junction = (g.limit() == top ? hot + 10 : 910) + noise;
     const unsigned before = g.limit();
-    g.thermal({true, junction - hot, junction - release, false}, ms);
+    g.thermal({true, junction - hot, junction - release, false, junction}, ms);
     const unsigned after = g.limit();
     ++r.polls;
     r.stepDowns += after < before;
     r.recoveries += after > before;
     r.flips += (before == top) != (after == top);
   }
+  r.clears = g.ladderClears();
+  r.tripped = g.ladderTripped();
   return r;
 }
 
 [[gnu::noinline]] static void testCoolRecoveryLimitCycle()
 {
   const Sensor &sensor = kMap[1].sensors[kMap[1].cpuFirst];
-  // The old rule at 93 C: step down at 93, full-OPP recovery under 92: 1 C of hysteresis with noise and the load that follows
-  // every recovery; the model flips the limited/unlimited state 21 times over the 240 polls.
+  // Under step_wise the release point governs tripped clearing (row 8) while falling under the trip steps up to top (row 6):
+  // a 1 C margin (93/92 C) clears tripped repeatedly at 91.0..91.9 C; the 3 C cool-recovery margin (93/90 C) keeps tripped latched.
   const ClusterTrips oldTrips{930, 920};
   CHECK(sensorHot(sensor, oldTrips) == 930 && sensorRelease(sensor, oldTrips) == 920);
   const CycleResult old = runCoolRecoveryCycle(oldTrips);
-  CHECK(old.polls == 240 && old.flips == 21 && old.stepDowns == 11 && old.recoveries == 10);
-  // At a 93 C trip, 90 C release leaves the same samples settled after the first step-down.
+  CHECK(old.polls == 240 && old.stepDowns == 120 && old.recoveries == 120 && old.clears == 120 && !old.tripped);
   const Skin cool{true, 40499, kSkinMask};
   const ClusterTrips newTrips = junctionEnvelope({930, 870}, true, cool, BatteryHeat::normal);
   const int32_t newRelease = sensorRelease(sensor, newTrips);
   CHECK(newRelease == 900 && newRelease == 930 - kCoolRecoveryMarginDeci);
   const CycleResult settled = runCoolRecoveryCycle(newTrips);
-  CHECK(settled.flips == 1 && settled.stepDowns == 1 && settled.recoveries == 0);
+  CHECK(settled.polls == 240 && settled.clears == 0 && settled.tripped);
   const ClusterTrips trips94 = junctionEnvelope({940, 870}, true, cool, BatteryHeat::normal);
   CHECK(sensorRelease(sensor, trips94) == 910);
 }
@@ -406,21 +411,22 @@ static CycleResult runCoolRecoveryCycle(const ClusterTrips &trips)
   governor->setBridgeReleaseBand(trips.coolRecovery);
   const auto &zone = kMap[cluster].sensors[kMap[cluster].cpuFirst];
   const auto sample = [&](int32_t junction, uint64_t poll) {
-    governor->thermal({true, junction - sensorHot(zone, trips), junction - sensorRelease(zone, trips), false}, 5 + poll * tick);
+    governor->thermal({true, junction - sensorHot(zone, trips), junction - sensorRelease(zone, trips), false, junction}, 5 + poll * tick);
     return governor->tick({1000, power, kTop[cluster]});
   };
   CHECK(tick == 20);
-  CHECK(sample(1000, 0) == 14 && sample(1001, 1) == 14 && sample(1001, 2) == 14);
-  CHECK(sample(1000, 3) == 13);
-  CHECK(sample(880, 4) == 13 && sample(960, 5) == 13 && sample(950, 6) == 13);
-  CHECK(sample(970, 7) == 13 && sample(960, 8) == 13);  // 40 ms excluded from dwell
-  CHECK(sample(960, 9) == 13 && sample(930, 10) == 13 && sample(960, 11) == 14);
-  for (uint64_t poll = 12; poll < 16; ++poll) CHECK(sample(960, poll) == 14);
-  CHECK(sample(960, 16) == 15 && governor->khz(governor->level()) == kTop[cluster]);
+  CHECK(sample(1000, 0) == 14 && sample(1001, 1) == 13 && sample(1001, 2) == 13);   // first, rising, stable hold
+  CHECK(sample(1000, 3) == 14 && governor->ladderTripped());                         // falling at trip -> up to top-1
+  CHECK(sample(880, 4) == 15 && !governor->ladderTripped());                         // falling under 97 C release -> clear
+  CHECK(sample(1000, 5) == 14 && sample(1002, 6) == 13);
+  CHECK(sample(990, 7) == 14 && sample(995, 8) == 14 && governor->ladderTripped());  // falling in band +1, rising in band holds
+  CHECK(sample(980, 9) == 15 && governor->ladderTripped());                          // falling in band reaches top, still tripped
+  CHECK(sample(960, 10) == 15 && !governor->ladderTripped() && governor->khz(governor->level()) == kTop[cluster]);
   trips = junctionEnvelope({1000, 870}, true, {true, 40500, kSkinMask}, normal);
   governor->setBridgeReleaseBand(trips.coolRecovery);
-  CHECK(sample(1000, 17) == 14);
-  CHECK(sample(940, 18) == 14 && sample(940, 24) == 14);  // Explicit 87 C release while cool recovery is inactive.
+  CHECK(sample(1000, 17) == 14 && governor->ladderTripped());
+  CHECK(sample(940, 18) == 15 && governor->ladderTripped());                         // falling in band reaches top; 87 C release keeps tripped
+  CHECK(sample(940, 24) == 15 && governor->ladderTripped());
 }
 
 [[gnu::noinline]] static void testBatteryGuard()

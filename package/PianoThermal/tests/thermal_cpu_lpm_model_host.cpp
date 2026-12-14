@@ -299,16 +299,15 @@ struct CpuLadder {
 
       die.mapped[d] = true;
       die.all(850);
-      pollCpu(cpu, die, 2000);  // equality at release never starts recovery
-      CHECK(cpu.governor[d].limit() == 0);
-      die.all(849);
-      die.capture(d, 849, 3);
-      pollCpu(cpu, die, 3000);
-      die.capture(d, 849, 4);
-      pollCpu(cpu, die, 3999);
+      pollCpu(cpu, die, 2000);  // first valid reading after fault (unknown trend) and equality at release hold at 0
+      CHECK(cpu.governor[d].limit() == 0 && cpu.governor[d].ladderTripped());
+      die.capture(d, 850, 3);
+      pollCpu(cpu, die, 2500);  // stable at release holds at 0
       CHECK(die.monitor.fresh(d, kMap[d].cpuFirst) && cpu.governor[d].limit() == 0);
-      pollCpu(cpu, die, 4000);
-      CHECK(cpu.governor[d].limit() == 1 && cpu.ceilings(kAc)[d] == kLevels[d][1]);
+      die.all(849);
+      die.capture(d, 849, 4);
+      pollCpu(cpu, die, 3000);  // falling under release clears immediately (row 8)
+      CHECK(cpu.governor[d].limit() == 15 && !cpu.governor[d].ladderTripped() && cpu.ceilings(kAc)[d] == kLevels[d][15]);
     }
   }
 }
@@ -574,9 +573,9 @@ struct AndroidSession {
   session.poll(7020, die.poll(), cool);
   CHECK(session.active && session.fw.frequencies() == kNext);
 
-  die.all(900);
   for (unsigned step = 1; step <= 9; ++step) {
     const uint64_t now = 7030 + (step - 1) * kMinPassiveStepMs;
+    die.all(900 + int32_t(step - 1));  // rising at/over trip steps down one level; stable holds at now + 9
     session.poll(now, die.poll(), cool);
     for (const auto &g : session.cpu.governor) CHECK(g.limit() == 15 - step);
     session.poll(now + 9, die.poll(), cool);

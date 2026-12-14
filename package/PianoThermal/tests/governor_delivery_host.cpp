@@ -176,19 +176,17 @@ constexpr uint32_t kOpp[2][16] = {
   g.setRuntimeCaps(false, 0, top, true);
   CHECK(g.khz(g.enforce(power, true)) == top);
   CHECK(g.khz(g.enforce(PowerSource::battery, true)) == kOpp[cluster][cluster ? 4 : 7]);
-  CHECK(!g.thermal({true, -1, 79, false}, 95));  // just below the 95 C trip
-  CHECK(g.thermal({true, 0, 80, false}, 100));
+  CHECK(!g.thermal({true, -1, 79, false, 949}, 95));  // just below the 95 C trip
+  CHECK(g.thermal({true, 0, 80, false, 950}, 100));
   CHECK(g.enforce(power, true) == 14);
-  for (uint64_t ms = 105; ms < 150; ms += 5) CHECK(!g.thermal({true, 0, 80, false}, ms));
-  CHECK(g.thermal({true, 0, 80, false}, 150));
+  for (uint64_t ms = 105; ms < 150; ms += 5) CHECK(!g.thermal({true, 0, 80, false, 950}, ms));  // stable at trip holds
+  CHECK(g.thermal({true, 1, 81, false, 951}, 150));                                             // rising over trip steps down
   CHECK(g.enforce(power, true) == 13);
-  CHECK(!g.thermal({true, -40, 40, false}, 200)); // 91 C, no recovery with the ordinary 87 C release
-  CHECK(!g.thermal({true, -40, 40, false}, 300));
-  CHECK(g.enforce(power, true) == 13);
-  CHECK(!g.thermal({true, -40, -10, false}, 305)); // same sample with the cool High Power 92 C release
-  CHECK(!g.thermal({true, -40, -10, false}, 404));
-  CHECK(g.thermal({true, -40, -10, false}, 405) && g.enforce(power, true) == 14);
-  CHECK(g.thermal({true, -40, -10, false}, 505) && g.enforce(power, true) == 15);
+  CHECK(g.thermal({true, -40, 40, false, 910}, 200) && g.ladderTripped());                      // 91 C falling in band: +1, stays tripped (87 C release)
+  CHECK(!g.thermal({true, -40, 40, false, 910}, 300) && g.ladderTripped());                     // stable in band holds
+  CHECK(g.enforce(power, true) == 14);
+  CHECK(!g.thermal({true, -40, -10, false, 910}, 305) && g.ladderTripped());                    // stable under 92 C release holds (row 9)
+  CHECK(g.thermal({true, -41, -11, false, 909}, 310) && !g.ladderTripped() && g.enforce(power, true) == 15);  // falling under 92 C clears
   CHECK(g.thermal({false, 0, 0, false}, 510) && g.enforce(power, true) == 0);
 }
 
@@ -238,28 +236,26 @@ constexpr uint32_t kOpp[2][16] = {
     return g.thermal({valid, deci - 950, deci - 920, cut, deci}, now);
   };
   CHECK(!read(949, 90) && g.enforce(power, true) == 15);
-  CHECK(read(950, 100) && g.enforce(power, true) == 14);
-  CHECK(!read(915, 110));
+  CHECK(read(950, 100) && g.enforce(power, true) == 14 && g.ladderTripped());
+  CHECK(read(915, 110) && g.enforce(power, true) == 15 && !g.ladderTripped());  // falling under 92 C release clears at once
   CHECK(!read(915, 170));
   CHECK(!read(940, 180));
   CHECK(!read(915, 190));
   CHECK(!read(915, 220));
-  CHECK(read(915, 230) == bridge);
-  CHECK(g.enforce(power, true) == (bridge ? 15u : 14u));
+  CHECK(!read(915, 230) && g.enforce(power, true) == 15);
 
-  if (!bridge) CHECK(read(915, 290));
-  CHECK(read(955, 300) && g.enforce(power, true) == 14);
-  CHECK(!read(915, 310));
+  CHECK(read(955, 300) && g.enforce(power, true) == 14 && g.ladderTripped());
+  CHECK(read(915, 310) && g.enforce(power, true) == 15 && !g.ladderTripped());
   CHECK(!read(915, 390));
   CHECK(!read(940, 400));
-  CHECK(!read(940, 430));  // an excursion extending past the 40 ms bridge resets the cool dwell
+  CHECK(!read(940, 430));
   CHECK(!read(915, 440));
   CHECK(!read(915, 530));
-  CHECK(read(950, 540) && g.enforce(power, true) == 13);
-  CHECK(read(920, 550, false) && g.enforce(power, true) == 0);
-  CHECK(!read(910, 560));
-  CHECK(!read(1200, 565, true, true) && g.enforce(power, true) == 0);
-  CHECK(!read(910, 665));  // the critical cut cleared the recovery dwell
+  CHECK(read(950, 540) && g.enforce(power, true) == 14 && g.ladderTripped());
+  CHECK(read(920, 550, false) && g.enforce(power, true) == 0 && g.ladderTripped());
+  CHECK(!read(910, 560) && g.enforce(power, true) == 0);                       // first valid after invalid: unknown trend holds
+  CHECK(!read(1200, 565, true, true) && g.enforce(power, true) == 0);          // critical cut holds at 0
+  CHECK(read(910, 665) && g.enforce(power, true) == 15 && !g.ladderTripped()); // valid falling under 92 C clears to top
 }
 
 static void testBus()

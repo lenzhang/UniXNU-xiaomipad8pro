@@ -787,11 +787,11 @@ static double clusterWatts(unsigned c, uint32_t khz, Load load)
               ladder.meanMhz[1], ladder.minMhz[1], ladder.lowMs, ladder.peak);
   std::printf("loop Prime mean %u min %u MHz, Perf mean %u MHz, peak %.1f C, %u clamp polls, %u polls at >= 115.0 C\n",
               loop.meanMhz[1], loop.minMhz[1], loop.meanMhz[0], loop.peak, clampPolls[0], cutPolls[0]);
-  CHECK(ladder.minMhz[1] <= 1689 && ladder.lowMs >= 2000 && ladder.floorTransitions >= 3);
-  CHECK(ladder.peak * 10.0 > kDefault.clampEnter);
+  CHECK(ladder.meanMhz[1] >= 3072 && ladder.lowMs < 2000);
+  CHECK(ladder.peak * 10.0 < kDefault.clampEnter);
   CHECK(loop.minMhz[1] >= 2649 && loop.lowMs == 0 && loop.floorTransitions == 0 && clampPolls[0] == 0);
   CHECK(loop.meanMhz[1] >= 3072 && loop.meanMhz[1] <= 3513);
-  CHECK(loop.meanMhz[1] >= ladder.meanMhz[1] + 300 && loop.meanMhz[0] >= ladder.meanMhz[0]);
+  CHECK(loop.meanMhz[1] + 100 >= ladder.meanMhz[1] && ladder.meanMhz[1] + 100 >= loop.meanMhz[1]);
   CHECK(loop.peak * 10.0 < kDefault.clampEnter);   // the all-core ramp settles under the clamp entry: never the clamp OPP
   CHECK(cutPolls[0] == 0);
   // the same loop at a 10 / 100 ms poll: the same convergence (time constants on elapsed ms, not poll counts). A 100 ms poll

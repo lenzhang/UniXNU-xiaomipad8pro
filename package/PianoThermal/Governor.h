@@ -487,10 +487,7 @@ class Governor {
     level_ = uint8_t(boot < count_ ? boot : 0);
     limit_ = uint8_t(count_ - 1);
     clearDown();
-    ladderTripped_ = false;
-    ladderLastDeci_ = kNoLastDeci;
-    ladderDown_ = ladderUp_ = ladderClears_ = 0;
-    resetJunction();
+    resetThermal();
   }
 
   // The thermal limit, from one poll of the sensors at nowMs. Returns true when the limit changed. peer: the other Oryon domain's
@@ -564,13 +561,7 @@ class Governor {
   // controller fresh from the current limit: the loop re-seeds on its next reading, the ladder steps from where the loop left it.
   void setProportionalJunction(bool on)
   {
-    if (on == proportional_) return;
-    proportional_ = on;
-    resetJunction();
-    if (!on) {
-      ladderTripped_ = limit_ < count_ - 1u;
-      ladderLastDeci_ = kNoLastDeci;
-    }
+    if (on != proportional_) switchJunction(on);
   }
   bool proportionalJunction() const { return proportional_; }
   // the loop's thresholds (junction::stagesFor: piano-cpufreq-hot and the cluster's lowest stock passive trip)
@@ -773,6 +764,24 @@ class Governor {
     junction_.reset();
     coupling_.reset();
     junctionPermille_ = junction::kFullPermille;
+  }
+
+  [[gnu::noinline]] void resetThermal()
+  {
+    ladderTripped_ = false;
+    ladderLastDeci_ = kNoLastDeci;
+    ladderDown_ = ladderUp_ = ladderClears_ = 0;
+    resetJunction();
+  }
+
+  [[gnu::noinline]] void switchJunction(bool on)
+  {
+    proportional_ = on;
+    resetJunction();
+    if (!on) {
+      ladderTripped_ = limit_ < count_ - 1u;
+      ladderLastDeci_ = kNoLastDeci;
+    }
   }
 
   // The proportional loop's limit: the slowest level without a reading or at a cut (as the ladder), else the coupled ceiling.
