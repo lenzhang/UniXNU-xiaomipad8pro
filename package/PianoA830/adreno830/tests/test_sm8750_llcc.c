@@ -176,6 +176,25 @@ static int model_read(void *cookie, unsigned block, uint32_t offset, uint32_t *v
     return 0;
 }
 
+/* board/PianoA830.cpp gpuLlccRead, the sysctl readback's only read path: it never maps the broadcast-AND window (its first load
+ * aborted pad2, REA-llcc-readback-crash-1214); an AND-view request is served from the OR word. The model is the hardware: the
+ * readback must never bring it an AND-window access, not even when a served read is made to fail. */
+static unsigned g_servedFromOr, g_failServedOffset;
+static int readback_read(void *cookie, unsigned block, uint32_t offset, uint32_t *value)
+{
+    const unsigned served = Sm8750LlccReadbackBlock(block);
+    if (served == block)
+        return model_read(cookie, block, offset, value);
+    g_servedFromOr++;
+    return offset == g_failServedOffset ? -1 : model_read(cookie, served, offset, value);
+}
+
+static uint64_t access_pa(const Access *a)
+{
+    static const uint64_t bases[] = {Sm8750LlccChannel0Phys, Sm8750LlccBroadcastOrPhys, Sm8750LlccBroadcastAndPhys};
+    return bases[a->block] + a->offset;
+}
+
 static int model_write(void *cookie, unsigned block, uint32_t offset, uint32_t value)
 {
     (void)cookie;
@@ -250,6 +269,7 @@ static void reset_model(void)
     g.banks = Banks;
     g.latency = 2;
     g.timeout_slice = g.missing_active_slice = g.stuck_deactivate_slice = -1;
+    g_servedFromOr = g_failServedOffset = 0;
     for (unsigned s = 0; s < Slices; s++) {
         g.pending[s] = -1;
         for (unsigned b = 0; b < Banks; b++)
@@ -287,6 +307,31 @@ static void check_no_writes(void)
         CHECK(!g.log[i].write, "write before policy validation: %#x", g.log[i].offset);
 }
 
+/* No access of the log lies in the broadcast-AND window (0x26c00000, 2 MiB), as a block or as a physical address. */
+static void check_no_and_window(void)
+{
+    for (unsigned i = 0; i < g.count; i++) {
+        const uint64_t pa = access_pa(&g.log[i]);
+        CHECK(g.log[i].block != Sm8750LlccBroadcastAnd, "the model was read through the AND block at %#x", g.log[i].offset);
+        CHECK(pa < Sm8750LlccBroadcastAndPhys || pa >= Sm8750LlccBroadcastAndPhys + Sm8750LlccWindowBytes,
+              "broadcast-AND window access at %#llx", (unsigned long long)pa);
+    }
+}
+
+/* Every surveyed word carries the OR value in both views (the AND view is the OR word served for it). */
+static void check_or_only(const Sm8750LlccSnapshot *s)
+{
+    for (unsigned i = 0; i < 2; i++) {
+        const Sm8750LlccWord *words[5] = {&s->trp[i], &s->attr[i][0], &s->attr[i][1], &s->attr[i][2], &s->attr[i][3]};
+        for (unsigned w = 0; w < 5; w++)
+            CHECK(words[w]->valid == 3 && words[w]->any == words[w]->all, "slice %u word %u: OR %#x AND %#x valid %u", i, w,
+                  words[w]->any, words[w]->all, words[w]->valid);
+    }
+    for (unsigned i = 0; i < Sm8750LlccSharedCount; i++)
+        CHECK(s->shared[i].valid == 3 && s->shared[i].any == s->shared[i].all, "shared word %u: OR %#x AND %#x valid %u", i,
+              s->shared[i].any, s->shared[i].all, s->shared[i].valid);
+}
+
 static void check_inactive(void)
 {
     for (unsigned b = 0; b < Banks; b++)
@@ -317,18 +362,32 @@ int main(void)
               llcc.trace.step == Sm8750LlccStepVersion && g.count == 1, "unsupported register layout");
     }
 
-    const Sm8750LlccIo read_only = {0, model_read, 0, 0, 0};
+    const Sm8750LlccIo read_only = {0, readback_read, 0, 0, 0};
+    /* REA-llcc-readback-crash-1214 §8, the safe set by physical address, in InspectGpu's read order: the 22 Linux-read words,
+     * channel 0 and broadcast OR only. The readback asks 42 times (each surveyed word in both views); every access must land here. */
+    static const uint64_t safe_pa[] = {
+        0x26864000, 0x2486400c, 0x26809004,
+        0x26841240, 0x26841248, 0x26841250, 0x26841254, 0x2680b004, 0x268412c0, 0x268412c8, 0x268412d0, 0x268412d4,
+        0x26842080, 0x26842088, 0x26842040, 0x26842008, 0x26842010, 0x26842018, 0x26842020, 0x26842028, 0x26842030, 0x26842038,
+    };
+    const unsigned safe_count = sizeof(safe_pa) / sizeof(safe_pa[0]);
     reset_model();
     g.version = 0x06010001;
     CHECK(Sm8750LlccInspectGpu(&read_only, &llcc) == Sm8750LlccOk && llcc.banks == Banks &&
           llcc.version == g.version && g.count == 42 && !g.delays && !llcc.owned && !llcc.ready &&
           Sm8750LlccGpuScid(&llcc) == -1, "v6 readback is evidence only");
     check_no_writes();
-    for (unsigned i = 2; i < g.count; i += 2) {
-        CHECK(g.log[i].block == Sm8750LlccBroadcastOr && g.log[i+1].block == Sm8750LlccBroadcastAnd &&
-              g.log[i].offset == g.log[i+1].offset, "both aliases at each candidate word");
+    check_no_and_window();
+    check_or_only(&llcc.pre);
+    CHECK(safe_count == 22 && g_servedFromOr == 20, "AND views served from the OR word: %u", g_servedFromOr);
+    CHECK(access_pa(&g.log[0]) == safe_pa[0] && access_pa(&g.log[1]) == safe_pa[1], "identity words first: %#llx %#llx",
+          (unsigned long long)access_pa(&g.log[0]), (unsigned long long)access_pa(&g.log[1]));
+    for (unsigned k = 2; k < safe_count; k++) {
+        const Access *direct = &g.log[2 * k - 2], *alias = &g.log[2 * k - 1];
+        CHECK(access_pa(direct) == safe_pa[k] && access_pa(alias) == safe_pa[k], "word %u: OR %#llx, AND view %#llx, expected %#llx",
+              k, (unsigned long long)access_pa(direct), (unsigned long long)access_pa(alias), (unsigned long long)safe_pa[k]);
         uint32_t slice;
-        const int kind = decode(g.log[i].offset, &slice);
+        const int kind = decode(direct->offset, &slice);
         CHECK(kind == 4 || kind == 5 || kind == 10 || ((kind < 4 || kind == 7) && (slice == 9 || slice == 11)),
               "no SCID12, ACT_CTRL or ACT_CLEAR access");
     }
@@ -338,12 +397,21 @@ int main(void)
     CHECK(Sm8750LlccInspectGpu(&read_only, &llcc) == Sm8750LlccPolicy && llcc.trace.offset == Sm8750LlccAlloc3 &&
           llcc.pre.shared[Sm8750LlccSharedAlloc3].all == 0xffffefffu && !llcc.ready, "mode-4 ALLOC3 witness");
     check_no_writes();
+    check_no_and_window();
     reset_model();
-    g.fail_read_block = Sm8750LlccBroadcastAnd;
+    g.fail_read_block = Sm8750LlccBroadcastOr;
     g.fail_read_offset = ctrl11 + Sm8750LlccStatusOffset;
-    CHECK(Sm8750LlccInspectGpu(&read_only, &llcc) == Sm8750LlccIoError && llcc.trace.block == Sm8750LlccBroadcastAnd &&
-          llcc.trace.offset == g.fail_read_offset && llcc.pre.trp[1].valid == 1 && !llcc.ready, "exact failed readback");
+    CHECK(Sm8750LlccInspectGpu(&read_only, &llcc) == Sm8750LlccIoError && llcc.trace.block == Sm8750LlccBroadcastOr &&
+          llcc.trace.offset == g.fail_read_offset && llcc.pre.trp[1].valid == 0 && !llcc.ready, "exact failed readback");
     check_no_writes();
+    check_no_and_window();
+    reset_model();
+    g_failServedOffset = ctrl11 + Sm8750LlccStatusOffset;
+    CHECK(Sm8750LlccInspectGpu(&read_only, &llcc) == Sm8750LlccIoError && llcc.trace.block == Sm8750LlccBroadcastAnd &&
+          llcc.trace.offset == g_failServedOffset && llcc.pre.trp[1].valid == 1 && !llcc.ready,
+          "a failed served read names the requested view; its PRE line names the OR address");
+    check_no_writes();
+    check_no_and_window();
 
     reset_model();
     for (unsigned b = 0; b < Banks; b++)
@@ -517,6 +585,7 @@ int main(void)
     check_no_writes();
     CHECK(Sm8750LlccEnableGpu(NULL, &llcc) == Sm8750LlccArgument && Sm8750LlccEnableGpu(&io, NULL) == Sm8750LlccArgument,
           "invalid API arguments");
-    puts("PASS Sm8750Llcc: exact identity, SCT and ALGO/WRS policy, all-bank state and readback, ownership and rollback");
+    puts("PASS Sm8750Llcc: exact identity, SCT and ALGO/WRS policy, all-bank state and readback, an OR-only readback audit, "
+         "ownership and rollback");
     return 0;
 }
