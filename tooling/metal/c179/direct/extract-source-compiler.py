@@ -21,6 +21,11 @@ def main():
     for line in telemetry:
         compiler = compiler.replace(line + "\n", "")
     compiler = "\n".join(line for line in compiler.split("\n") if "GLOG(" not in line)
+    if "[[clang::no_destroy]] static std::mutex lock;" not in compiler:
+        lock_decl = " static std::mutex lock;\n"
+        if compiler.count(lock_decl) != 1:
+            raise RuntimeError(f"expected 1 codeGenRequest mutex declaration, found {compiler.count(lock_decl)}")
+        compiler = compiler.replace(lock_decl, " [[clang::no_destroy]] static std::mutex lock;\n", 1)
     begin = text.index("static NSData *metallibFunctionBitcode(")
     end = text.index("static NSData *functionBitcode(", begin)
     output.write_text(compiler + "\n" + text[begin:end])

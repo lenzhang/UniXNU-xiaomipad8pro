@@ -61,7 +61,7 @@ static NAMDirectAccelerationStructure* directStructure(id<MTLAccelerationStructu
 
 static bvh::GpuBvhBuilder& nativeBvhBuilder()
 {
-    static auto builder = [] {
+    [[clang::no_destroy]] static auto builder = [] {
         Dl_info image{};
         if (!dladdr(reinterpret_cast<const void*>(&nativeBvhBuilder), &image) || !image.dli_fname)
             throw std::runtime_error("cannot locate Direct BVH resources");

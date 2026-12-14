@@ -66,7 +66,7 @@ struct APIs {
     void (*eraseNamedMetadata)(void *) = nullptr;
 };
 
-static APIs a;
+[[clang::no_destroy]] static APIs a;
 static dispatch_once_t compilerOnce;
 static void initializeCompiler() {
     a.llvm = dlopen(llvmPath, RTLD_NOW | RTLD_LOCAL);
@@ -195,7 +195,7 @@ static int compareInputs(void *module, const char *stage, NSData *description, s
     return differing ? 1 : 0;
 }
 
-static std::mutex conversionMutex;
+[[clang::no_destroy]] static std::mutex conversionMutex;
 static NSData *convert(NSData *ir, dispatch_data_t inputs, NSData *variant, NSUInteger stage,
                        NSData **info, NSString **reason) {
     // The API is process-global. Keep the dedicated thread's one compile at a time explicit as well.
