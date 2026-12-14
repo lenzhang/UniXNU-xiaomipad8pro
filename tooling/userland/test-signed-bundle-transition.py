@@ -39,6 +39,17 @@ def stage_bundle(source, target, bundle, *, side_by_side=False):
     (target / 'manifest.tsv').write_text('\n'.join(rows) + '\n')
 
 
+def bundle_members(source):
+    """The paths inside the installed bundle (relative to BUNDLE) that the stage SOURCE's manifest installs."""
+    members = set()
+    for line in (source / 'manifest.tsv').read_text().splitlines():
+        if line and not line.startswith('#'):
+            dest = line.split('\t')[8]
+            if dest.startswith(BUNDLE + '/'):
+                members.add(dest[len(BUNDLE) + 1:])
+    return members
+
+
 def apply(rig, source, installer, bundle, *, mode='--live', refused=None, side_by_side=False):
     stage = rig.tmp / 'stage'
     shutil.rmtree(stage)
@@ -97,20 +108,26 @@ def exercise_coinstalled(root, old, new, rollback):
 
 def exercise(root, old, new, rollback, bundle):
     install = HERE / 'install.sh'
-    old_helper = bundle + '/Contents/MacOS/nam-gl-compiler'
-    direct_dylib = bundle + '/Contents/MacOS/libpiano_a830_direct.dylib'
+    # The members only one side's bundle has: the forward install retires the old-only ones and installs the new-only
+    # ones, the rollback the converse (Step 3.6.37's Pure bundle drops the ICD and nam-gl-compiler; earlier transitions
+    # added the Direct dylib and retired nam-gl-compiler).
+    old_members, new_members = bundle_members(old), bundle_members(new)
+    old_only = [bundle + '/' + name for name in sorted(old_members - new_members)]
+    new_only = [bundle + '/' + name for name in sorted(new_members - old_members)]
+    assert old_only, 'the transition retires nothing from the bundle'
     rig = ts.Rig(root / 'clean', '/bin/sh')
     apply(rig, old, install, bundle, mode='--boot')
     apply(rig, new, install, bundle)
-    assert rig.root(direct_dylib).is_file() and not rig.root(old_helper).exists()
-    print('PASS clean forward with deep strict verification')
+    assert all(rig.root(path).is_file() for path in new_only) and not any(rig.root(path).exists() for path in old_only)
+    print(f'PASS clean forward with deep strict verification (retired {len(old_only)}, added {len(new_only)})')
     apply(rig, old, rollback, bundle)
-    assert rig.root(old_helper).is_file() and not rig.root(direct_dylib).exists()
+    assert all(rig.root(path).is_file() for path in old_only) and not any(rig.root(path).exists() for path in new_only)
     print('PASS clean rollback with deep strict verification')
 
+    retirees = (old_only[0], new_only[0] if new_only else None)
     for name, initial, target, retiree, installer in (
-        ('forward', old, new, old_helper, install),
-        ('rollback', new, old, direct_dylib, rollback),
+        ('forward', old, new, retirees[0], install),
+        *((('rollback', new, old, retirees[1], rollback),) if retirees[1] else ()),
     ):
         rig = ts.Rig(root / name, '/bin/sh')
         apply(rig, initial, install, bundle, mode='--boot')
