@@ -577,12 +577,14 @@ each specialization and version 7 metadata for intervals, the partition axis and
 
 ### A830 intra-IB compute barriers
 
-Set `PIANO_DIRECT_UCHE_BARRIER=turnip` before starting the process to test
-UCHE retention. The first batch reads the option once. `full`, an unset
-variable and every unrecognized value keep the original framing.
+UCHE retention (`turnip`) is the shipped default. Set
+`PIANO_DIRECT_UCHE_BARRIER=full` before starting the process to restore the
+original framing. The first batch reads the option once. An unset variable
+and every unrecognized value select the default
+(`PIANO_DIRECT_DEFAULT_UCHE_TURNIP` in `direct_defaults.h`).
 For a controlled comparison use the same signed binary in separate processes
 with `PIANO_DIRECT_COMPUTE_DEPTH=2 PIANO_DIRECT_MAX_DISPATCHES=128` on both
-sides. Change only the barrier option. The scheduling defaults are unchanged.
+sides. Change only the barrier option.
 
 | Boundary | `full` | `turnip` |
 | --- | --- | --- |
@@ -623,17 +625,41 @@ old storage pinned through the last submitted fence that references it.
 
 ## Direct Metal scheduling and diagnostics
 
-The c179 Direct worker merges compute passes, limits chunks to 16 logical
-dispatches and submits up to two chunks before waiting for the tail. The following
-process options are independent unless kernel isolation is requested.
+The c179 Direct worker merges compute passes, limits chunks to 64 logical
+dispatches and submits up to four chunks before waiting for the tail. These
+are the shipped defaults: a plain launch gets the measured Geekbench Metal
+compute profile with no environment. The table below, including the Direct
+compute row, lives in `direct_defaults.h` (the compute row in
+`NativeAdrenoDirectShared.h`, which is copied alone into the Mesa and stage
+trees), each with its evidence. Every option below stays as an override. The
+following process options are independent unless kernel isolation is requested.
+
+| Shipped default | Value | Override |
+| --- | --- | --- |
+| Direct compute in the hybrid Turnip frontend | on, except in `WindowServer` | `PIANO_METAL_DIRECT_COMPUTE=0` or boot arg `PIANO_METAL_DIRECT_COMPUTE=0` off; `=1` on (also for `WindowServer`) |
+| UCHE barrier | `turnip` | `PIANO_DIRECT_UCHE_BARRIER=full\|turnip` |
+| Pipelined dispatches | on | `PIANO_DIRECT_PIPELINE_DISPATCHES=0` |
+| Pipelined passes | on (needs pipelined dispatches and merged passes) | `PIANO_DIRECT_PIPELINE_PASSES=0` |
+| Compute depth | 4 | `PIANO_DIRECT_COMPUTE_DEPTH=1..6` |
+| Dispatches per chunk | 64 | `PIANO_DIRECT_MAX_DISPATCHES=1..256` |
+| Dispatches per single-encoder chunk | 64 | `PIANO_DIRECT_MAX_ENCODER_DISPATCHES=1..320` |
+
+Unchanged and still off: the Direct render frontend
+(`PIANO_METAL_DIRECT_RENDER`/`PIANO_METAL_DIRECT=1`: unsupported encoder
+operations become Metal command-buffer errors), RT ray queries
+(`PIANO_METAL_DIRECT_RT=1`: static geometry builds only), command joins and
+grid partition. `PIANO_METAL_DIRECT=0` still disables Direct entirely.
+The compositor keeps compute off by default until its own drag A/B: its
+vibrancy blur and CoreImage compute move only after that. Run
+`direct-defaults` (suite `piano-direct-a830`) to check the table.
 
 | Option | Effect |
 | --- | --- |
 | `PIANO_DIRECT_MAX_DISPATCHES=N` | Set the ordinary chunk limit from 1 through 256. Remainder regions can add physical launches. |
-| `PIANO_DIRECT_MAX_ENCODER_DISPATCHES=N` | Override that limit for one compute encoder without blits when pass merging is enabled and command joins are off. Accepts 1 through 320. Defaults to the explicit ordinary limit or 320 when both are unset. |
+| `PIANO_DIRECT_MAX_ENCODER_DISPATCHES=N` | Override that limit for one compute encoder without blits when pass merging is enabled and command joins are off. Accepts 1 through 320. Defaults to the explicit ordinary limit or 64 when both are unset. |
 | `PIANO_DIRECT_MERGE_PASSES=0` | Split at encoder and explicit barrier boundaries. The default (1) keeps the selected barriers inside the IB. |
-| `PIANO_DIRECT_COMPUTE_DEPTH=1` | Wait after each chunk. At the default (2), adjacent committed single-IB compute buffers on the same queue can also pair. A Busy response retires the oldest accepted work before retry. |
-| `PIANO_DIRECT_PIPELINE_DISPATCHES=1` | Experimentally skip the idle and ME waits between independent direct launches. Both shaders must fit in instruction cache and use neither scratch nor ray queries. Dependencies, indirect work, blits and isolation keep their selected barriers. Trace records include `dependency` and `pipelined`. |
+| `PIANO_DIRECT_COMPUTE_DEPTH=1` | Wait after each chunk. At the default (4), adjacent committed single-IB compute buffers on the same queue can also pair. A Busy response retires the oldest accepted work before retry. |
+| `PIANO_DIRECT_PIPELINE_DISPATCHES=0` | Set 0 to keep the idle and ME waits between independent direct launches; the default (1) skips them. Both shaders must fit in instruction cache and use neither scratch nor ray queries. Dependencies, indirect work, blits and isolation keep their selected barriers. Trace records include `dependency` and `pipelined`. |
 | `PIANO_DIRECT_ISOLATE_KERNELS=name1,name2` | Cut before and after each listed AIR entry. A nonempty list forces depth one and disables merging for the process. |
 | `PIANO_METAL_DIRECT_STATS=1` | Report cumulative compute counts and timings at exit when the engine lock is available. Failed blocking waits also print the outstanding launch candidates, tagged by kernel fence and IB. |
 | `PIANO_DIRECT_TRACE_COMPUTE=1` | Log pipeline masks, launch shapes, IB totals and retirement prefixes. This can materially perturb timing. |
@@ -723,7 +749,7 @@ private compiler inputs are kept outside version control.
 ## NativeAdrenoMetal handoff
 
 `NBDirectComputeEngine` exposes the in-memory pipeline and encoder API.
-The frontend can select it with `PIANO_METAL_DIRECT_COMPUTE=1`. A standalone
+The frontend selects it by default (every process except `WindowServer`; `PIANO_METAL_DIRECT_COMPUTE=0` turns it off). A standalone
 device lets the engine open and close its IOKit connection. A hybrid device
 reserves an exclusive subrange of the IOVA aperture and supplies its open
 connection or a callback table to `create_if_enabled`. The owner keeps the

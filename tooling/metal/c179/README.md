@@ -68,13 +68,14 @@ passes record into the command buffer. Its worker submits and retires
 bounded compute chunks in order. Pass merging keeps explicit barriers inside
 the IB and preserves the order of small ordinary BO blits. Set
 `PIANO_DIRECT_MERGE_PASSES=0` to split at barriers instead. The default
-mixed-pass limit is 16 dispatches per chunk (`PIANO_DIRECT_MAX_DISPATCHES=1..256`).
+mixed-pass limit is 64 dispatches per chunk (`PIANO_DIRECT_MAX_DISPATCHES=1..256`).
 With merging enabled and command joins disabled, a batch from one compute
-encoder without blits can use up to 320 dispatches. An explicit mixed-pass
-limit applies here too unless `PIANO_DIRECT_MAX_ENCODER_DISPATCHES=1..320`
-overrides it. The extended window counts rectangular remainder regions.
+encoder without blits uses the same 64 when neither variable is set, and up to
+320 with `PIANO_DIRECT_MAX_ENCODER_DISPATCHES=1..320`. An explicit mixed-pass
+limit applies here too unless that variable overrides it. The extended window
+counts rectangular remainder regions.
 The engine validates each dispatch and the primary IB before submission.
-The default depth is two (`PIANO_DIRECT_COMPUTE_DEPTH=1..6`). The default
+The default depth is four (`PIANO_DIRECT_COMPUTE_DEPTH=1..6`). The default
 client wait per fence is 30,000 ms (`PIANO_DIRECT_FENCE_TIMEOUT_MS`).
 
 With merging and a depth above one, `PIANO_DIRECT_COALESCE_COMMANDS=1`
@@ -84,10 +85,17 @@ with queued single-IB followers. Its chunks stay separate and are issued
 only once. The worker never waits for new followers. A queue hole, event,
 presentation, explicit residency or other task ends the group. Render
 staging and blits that require a separate manifest retain their boundaries.
-`PIANO_DIRECT_PIPELINE_DISPATCHES=1` allows eligible independent launches
-to omit state waits. Also set `PIANO_DIRECT_PIPELINE_PASSES=1` to apply
-the GPU and host range checks across compute encoders. Explicit barriers
-and overlapping writes retain their dependencies.
+Pipelined dispatches allow eligible independent launches to omit state waits.
+Pipelined passes apply the GPU and host range checks across compute encoders.
+Both are on by default and need merged passes; `PIANO_DIRECT_PIPELINE_DISPATCHES=0`
+or `PIANO_DIRECT_PIPELINE_PASSES=0` turns them off. Explicit barriers and
+overlapping writes retain their dependencies.
+
+The defaults above, the UCHE barrier (`turnip` by default,
+`PIANO_DIRECT_UCHE_BARRIER=full` restores the original framing) and Direct
+compute below form the shipped Direct profile: a plain app launch gets it
+without any environment. See "Direct Metal scheduling and diagnostics" in
+`tooling/metal/direct-a830/README.md` for the table and the overrides.
 
 The frontend publishes drawables after GPU retirement.
 The display owns DPU flip and lease decisions and can offer an IOSurface to
@@ -97,10 +105,14 @@ Unsupported Direct encoder operations produce a Metal command-buffer error.
 The hybrid default selects the c179 Turnip frontend. Setting
 `PIANO_METAL_DIRECT_RENDER=0` also selects that frontend when the master switch is on.
 In that frontend,
-`PIANO_METAL_DIRECT_COMPUTE=1` routes supported dispatches through Direct and
-`PIANO_METAL_DIRECT_RT=1` enables compute ray queries on a device with the
-raytracing fuse. The Metal pipeline and device execution widths report 32 for
-the G13 framework ABI.
+supported compute dispatches go through Direct by default in every process except
+`WindowServer` (the compositor moves only after its own drag A/B).
+`PIANO_METAL_DIRECT_COMPUTE=0`, or the boot arg `PIANO_METAL_DIRECT_COMPUTE=0`,
+turns that off; `=1` turns it on, also for `WindowServer`. The Direct render
+frontend (`PIANO_METAL_DIRECT_RENDER=1`) and compute ray queries
+(`PIANO_METAL_DIRECT_RT=1`, on a device with the raytracing fuse) stay off by
+default. The Metal pipeline and device execution widths report 32 for the G13
+framework ABI.
 
 For a pure Direct bundle, prepare a fresh c179 build directory and relink with
 the Direct library alone.

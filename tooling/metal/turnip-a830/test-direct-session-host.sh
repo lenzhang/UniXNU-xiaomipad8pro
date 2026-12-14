@@ -28,6 +28,7 @@ host_env=(env -u PIANO_METAL_DIRECT -u PIANO_METAL_DIRECT_COMPUTE -u PIANO_METAL
 host="$out/direct-session-host"
 on=(PIANO_METAL_DIRECT_COMPUTE=1)
 "${host_env[@]}" "${on[@]}" "$host" "$1"
+"${host_env[@]}" "$host" "$1" # shipped default: compute on without any knob
 "${host_env[@]}" PIANO_METAL_DIRECT_COMPUTE=0 PIANO_METAL_DIRECT_RT=1 "$host" "$1"
 "${host_env[@]}" "${on[@]}" "$host" "$1" --connection-slot
 glslangValidator -V "$root/tooling/metal/direct-a830/kernels/vector-add.comp" -o "$out/vector-add.spv"
@@ -75,7 +76,8 @@ if [ "$#" = 5 ]; then
       "$host" "$bundle_icd" "$executable" "$out/cache-shareable" "$generic" --shareable-no-copy
   fi
 fi
-run_disabled default
+# Direct compute is the shipped default now: a plain run is the enabled case (above). The old
+# default-off fixture is the explicit override below.
 run_disabled compute-off PIANO_METAL_DIRECT_COMPUTE=0
 run_disabled compute-and-rt-off PIANO_METAL_DIRECT_COMPUTE=0 PIANO_METAL_DIRECT_RT=0
 run_disabled master-off PIANO_METAL_DIRECT=0 PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RT=1

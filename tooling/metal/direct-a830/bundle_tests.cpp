@@ -4,6 +4,7 @@
 
 #include "NBDirectComputeEngine.hpp"
 #include "NativeAdrenoDirectShared.h"
+#include "direct_defaults.h"
 #include "gb71_fixture.hpp"
 #include "texture.hpp"
 #include "mock.hpp"
@@ -290,8 +291,8 @@ static void verify_routing(const Fixture& fixture, NSData *air, bool image_depen
     require(ordered.native_steps == 1 && dispatched == 0, "native work did not stay batched until submit");
     ordered.finish();
     require(dispatched == fixture.steps.size(), "one fence did not retire every GB7.1 dispatch");
-    const char* mode = std::getenv("PIANO_DIRECT_UCHE_BARRIER");
-    const bool turnip = mode && std::string_view(mode) == "turnip";
+    // Env unset means the shipped default; the PM4 expectation follows the mode the engine resolved.
+    const bool turnip = piano::a830::direct_defaults::resolve_uche_turnip(std::getenv("PIANO_DIRECT_UCHE_BARRIER"));
     const auto& pm4 = session.packets;
     const size_t dependencies = std::ranges::count(fixture.steps, true, &Step::dependency);
     require(pm4.ibs == 1 && pm4.flush == 1 && pm4.timestamps == 1, "missing IB epilogue");
