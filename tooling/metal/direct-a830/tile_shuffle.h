@@ -6,14 +6,24 @@
 /* Metal tile multiplies read a row or column at (lane & keep) | fixed.
  * ir3 otherwise serializes a varying shuffle in a loop over all distinct
  * relative indices. Recognize lane-wise bit operations after NIR folding.
- * Evaluating at zero and all ones gives the two possible outputs per bit. */
+ * Evaluating at zero and all ones gives the two possible outputs per bit.
+ *
+ * A block the translator cannot prove whole-subgroup guards each read as
+ * bcsel(on, idx, lane): on is idx's ballot bit, a clear bit reads the invoking
+ * lane's own value, and an undefined leaf value is discarded by the bcsel. */
+static bool
+is_lane(nir_def *def)
+{
+   return nir_def_is_intrinsic(def) &&
+          nir_def_as_intrinsic(def)->intrinsic == nir_intrinsic_load_subgroup_invocation;
+}
+
 static bool
 lane_bits(nir_def *def, unsigned depth, uint32_t *zero, uint32_t *ones)
 {
    if (!depth || def->num_components != 1 || def->bit_size != 32)
       return false;
-   if (nir_def_is_intrinsic(def) &&
-       nir_def_as_intrinsic(def)->intrinsic == nir_intrinsic_load_subgroup_invocation) {
+   if (is_lane(def)) {
       *zero = 0;
       *ones = UINT32_MAX;
       return true;
@@ -73,8 +83,22 @@ lower_tile_shuffle(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (intr->intrinsic != nir_intrinsic_shuffle || intr->def.bit_size != 32 ||
        intr->def.num_components != 1)
       return false;
+   /* The guard names the invoking lane in the arm the index is not in. */
+   nir_def *guard = NULL, *index = intr->src[1].ssa;
+   bool index_first = false;
+   if (nir_def_is_alu(index)) {
+      nir_alu_instr *sel = nir_def_as_alu(index);
+      if (sel->op == nir_op_bcsel && !sel->src[0].swizzle[0] &&
+          !sel->src[1].swizzle[0] && !sel->src[2].swizzle[0]) {
+         index_first = is_lane(sel->src[2].src.ssa);
+         if (index_first || is_lane(sel->src[1].src.ssa)) {
+            guard = sel->src[0].src.ssa;
+            index = sel->src[index_first ? 1 : 2].src.ssa;
+         }
+      }
+   }
    uint32_t zero, ones;
-   if (!lane_bits(intr->src[1].ssa, 5, &zero, &ones))
+   if (!lane_bits(index, 5, &zero, &ones))
       return false;
    /* AND/OR cannot invert a bit. A constant bit is one even at zero,
     * or zero even at all ones. Change at most three bits inside one
@@ -99,6 +123,9 @@ lower_tile_shuffle(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *result = select_lane(b, ex, nir_load_subgroup_invocation(b),
                                  bits, zero, 0);
+   if (guard)
+      result = nir_bcsel(b, guard, index_first ? result : value,
+                         index_first ? value : result);
    nir_def_replace(&intr->def, result);
    return true;
 }
