@@ -78,6 +78,17 @@ The engine validates each dispatch and the primary IB before submission.
 The default depth is four (`PIANO_DIRECT_COMPUTE_DEPTH=1..6`). The default
 client wait per fence is 30,000 ms (`PIANO_DIRECT_FENCE_TIMEOUT_MS`).
 
+At every compute depth of two or more, the window's depth gate retires only
+the preceding prefix (`engine.wait(previous)`) and keeps the most recently
+submitted IB queued while the CPU encodes the next chunk, bounding in-flight
+work to the configured depth. Depth one keeps the full per-chunk drain
+(`engine.wait(tail)`), since there is nothing to overlap. The final window
+drain, FIFO completion order, per-IB writeback tag verification, timeout
+abandonment and once-per-IB `nativeDispatches`/`nativeBlits` accounting
+remain unchanged across all depths; `depth1-drain`, `depth2-prefix`,
+`depth2-prefix-timeout` and `depth4-default-stream` cover these paths in
+`direct/test-bundle-host.sh`.
+
 With merging and a depth above one, `PIANO_DIRECT_COALESCE_COMMANDS=1`
 can join adjacent committed single-IB compute commands behind full GPU
 dependencies. A split compute command can also share its final fence wait
