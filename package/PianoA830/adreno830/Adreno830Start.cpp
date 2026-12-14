@@ -190,6 +190,7 @@ struct Adreno830Device {
     Sm8750LlccIo llcc_io;
     Sm8750Llcc llcc;
     uint32_t llcc_scid;
+    bool llcc_route_attempted;
     A830Zap zap;
     /* S8 */
     A830Irq irq;
@@ -929,7 +930,7 @@ int powerWrite(void *,unsigned block,uint32_t offset,uint32_t value)
     return 0;
 }
 int powerDelay(void *,unsigned us) {os().delay_us(us);return 0;}
-/* LLCC (Sm8750LlccIo): channel 0, broadcast OR, broadcast AND. */
+/* LLCC (Sm8750LlccIo): channel 0 and broadcast OR only; the broadcast-AND window is never mapped or accessed. */
 unsigned llccWindow(unsigned block)
 {
     return block==Sm8750LlccChannel0?A830WinLlcc0:block==Sm8750LlccBroadcastOr?A830WinLlccOr:A830WinLlccAnd;
@@ -937,7 +938,7 @@ unsigned llccWindow(unsigned block)
 int llccRead(void *,unsigned block,uint32_t offset,uint32_t *value)
 {
     const unsigned id=llccWindow(block);
-    if(block>=Sm8750LlccBlocks || !mapped(id) || uint64_t(offset)+4>g830.win[id].bytes)return 1;
+    if((block!=Sm8750LlccChannel0 && block!=Sm8750LlccBroadcastOr) || !mapped(id) || uint64_t(offset)+4>g830.win[id].bytes)return 1;
     *value=rd(id,offset,A830S6StepLlcc);
     return 0;
 }
@@ -1509,7 +1510,7 @@ IOReturn mapPowerWindows(Adreno830Device *d,Adreno830Failure *f)
     if(b->tsens_tm.phys)mapWindow(A830WinTsensTm,b->tsens_tm,&ignored,0);
     if(b->knobs.llcc)
         for(unsigned i=0;i<Adreno830LlccWindows;++i)
-            if(b->llcc[i].phys)mapWindow(A830WinLlcc0+i,b->llcc[i],&ignored,0);
+            if(A830WinLlcc0+i!=A830WinLlccAnd && b->llcc[i].phys)mapWindow(A830WinLlcc0+i,b->llcc[i],&ignored,0);
     return kIOReturnSuccess;
 }
 #ifdef ADRENO830_MACOS
@@ -2123,13 +2124,18 @@ IOReturn cpStartOnce(Adreno830Device *d,Adreno830Failure *f,bool cold)
     const Adreno830Board *b=d->board;
     d->llcc_scid=0;
     if(b->knobs.llcc) {
-        /* GBIF-only tag (REA-gpu-llcc-gbif-scid-1214): SCID 9 goes to hwInit's 9a (CNTL1 then CNTL0, strict read-back) and no
-         * LLCC transaction is made. Sm8750LlccEnableGpu surveys and polls through the broadcast-AND window, whose first load
-         * aborted pad2 on 2026-12-14: with nothing enabled, owned or changed, the release hook and the CP-init rollback below
-         * are no-ops, and no LLCC address is read or written on any boot, whatever the grant is. */
+        /* OR-view-only slice 9 + 11 activation (fn-rea-llcc-or-activation-1215): gate on channel 0 and broadcast OR only;
+         * the broadcast-AND window (0x26c00000) is never mapped, read or written. */
         if(cold)adreno830_status_step(A830S6StepLlcc);
+        const bool available=mapped(A830WinLlcc0) && mapped(A830WinLlccOr);
         d->llcc_io={nullptr,llccRead,llccWrite,llccDelay,llccLogSurvey};
-        d->llcc_scid=Sm8750LlccSliceGpu;
+        const auto status=available?Sm8750LlccEnableGpu(&d->llcc_io,&d->llcc):Sm8750LlccUnsupported;
+        llccLogResult("enable",status,d->llcc);
+        if(status==Sm8750LlccOk) {
+            d->llcc_scid=uint32_t(Sm8750LlccGpuScid(&d->llcc));
+            llccLogSnapshot("post",d->llcc,d->llcc.post);
+        } else if(d->llcc_route_attempted || d->llcc.active || d->llcc.owned || d->llcc.unknown || d->llcc.changed)
+            return refuse(f,A830S6StepLlcc,A830ReasonUnexpectedState,0,status,Sm8750LlccOk,kIOReturnIOError);
     }
     if(cold)adreno830_status_step(A830CpStepClearHalt);
     A830HwInitConfig config=A830HwInitDefaults();
@@ -2137,6 +2143,7 @@ IOReturn cpStartOnce(Adreno830Device *d,Adreno830Failure *f,bool cold)
     config.gmem_base=A830_GMEM_BASE;config.uche_trap_base=A830_UCHE_TRAP_ADDR;config.llcc_scid=d->llcc_scid;
     IOReturn r=d->cp.hwInit(config);
     if(config.llcc_scid) {
+        d->llcc_route_attempted=true;
 #ifndef ADRENO830_HOST_TEST
         const auto &readback=d->cp.record();
         IOLog("A830 LLCC GBIF CNTL1=%08x CNTL0=%08x valid=%u hw_init=%x\n",
@@ -2154,6 +2161,7 @@ IOReturn cpStartOnce(Adreno830Device *d,Adreno830Failure *f,bool cold)
         }
         return cpFailure(f,r);
     }
+    if(config.llcc_scid)Sm8750LlccCommitGpu(&d->llcc);
     uint32_t fence=0;
     if((r=d->cp.startCp(GpuPwrupIova,&fence))!=kIOReturnSuccess) {
         d->cp.dumpStall(&adreno830_status);
