@@ -5,7 +5,8 @@ and producers (app backing stores, CoreAnimation's surface pools) pick another b
 that only for two-plane YCbCr surfaces (piano-frontend-patch.py); every IOSurface a WindowServer command buffer binds is now counted
 from -submit to -finish. The whole-life count (countUse, backboardd's) stays off for WindowServer: it keeps a texture of every surface
 it composed, and a life-long count held a video decoder's pool in use (grey frames). /private/var/ngpu/debug/no-ws-surface-use turns it
-off for a same-boot A/B (read when WindowServer starts). The other backboardd gates stay as they are: the encode thread and its
+off for a same-boot A/B (read when WindowServer starts); its first count logs "native-metal: WindowServer counts each command
+buffer's surfaces in use until it completes". The other backboardd gates stay as they are: the encode thread and its
 priority 79 already cover WindowServer (piano-frontend-patch.py, 0008); the display hold (0161) was dropped; GPU-loss restart, the
 frame trace and texture/source logs are recovery or diagnostics, not pacing.
 
@@ -27,12 +28,14 @@ frame trace and texture/source logs are recovery or diagnostics, not pacing.
  // A no-copy import keeps its pages until the runtime frees it, which can be after the buffer object goes (a command buffer still using
  // it). The owner's release (Metal's deallocator, an IOSurface's mapping) waits for that, as Metal's does: run earlier, the owner could
  // unmap or reuse pages the GPU still reads or writes.
-@@ -6826,8 +6835,8 @@
+@@ -6826,8 +6835,10 @@
  - (void)submit {
   if(!self.encodeFailure) {
    flushSurfaces(_surfaces);
 -  if(getenv("METAL2VULKAN_YCBCR_PLANES_ONLY"))for(NBTexture *texture in _surfaces)
 -   if(texture.surface && (texture.descriptor.format==500 || texture.descriptor.format==505)) {
++  if(gCountsSurfaceInFlight){static std::atomic<bool> said{false};
++   if(!said.exchange(true))os_log(OS_LOG_DEFAULT,"native-metal: WindowServer counts each command buffer's surfaces in use until it completes");}
 +  if(gCountsSurfaceInFlight || getenv("METAL2VULKAN_YCBCR_PLANES_ONLY"))for(NBTexture *texture in _surfaces)
 +   if(texture.surface && (gCountsSurfaceInFlight || texture.descriptor.format==500 || texture.descriptor.format==505)) {
      if(!_surfacesInUse)_surfacesInUse=[NSMutableArray array];

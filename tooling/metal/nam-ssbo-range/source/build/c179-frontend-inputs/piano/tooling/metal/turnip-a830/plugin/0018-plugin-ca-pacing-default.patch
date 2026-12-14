@@ -4,11 +4,22 @@ Both constructors waited for the VM-era boot arguments ca-triple-buffer=1 / ca-f
 retired from the boot lines on 2026-11-11), so neither ever ran natively. They now run in WindowServer without an argument. The
 triple-buffer option is found by name (CAGetDebugOptionEnvVariableName): the hard-coded 198 is CA_PRINT_HIT_TEST_SECURITY_ANALYSIS in
 27.3 26C5035r's QuartzCore, where CA_FORCE_TRIPLE_BUFFERED_LATENCY is 201. /private/var/ngpu/debug/no-ca-triple-buffer and
-no-ca-free-wakeup turn one off for a same-boot A/B (read when WindowServer starts).
+no-ca-free-wakeup turn one off for a same-boot A/B (read when WindowServer starts). Each line also goes to the unified log
+("NativeAdrenoMetal: CA_FORCE_TRIPLE_BUFFERED_LATENCY set (option 201)", "NativeAdrenoMetal: free wakeup on (8.33 ms)"): WindowServer's
+stderr reaches no log on the installed system.
 
 --- a/NativeAdrenoMetalPlugin.mm
 +++ b/NativeAdrenoMetalPlugin.mm
-@@ -492,24 +492,45 @@
+@@ -14,6 +14,8 @@
+ #include <mach/mach_time.h>
+ #include <objc/runtime.h>
+ #include <objc/message.h>
++#include <os/log.h>
++#include <stdarg.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <sys/stat.h>
+@@ -492,24 +494,51 @@
  }
  @end
  
@@ -25,6 +36,12 @@ no-ca-free-wakeup turn one off for a same-boot A/B (read when WindowServer start
 +static bool caPacingOff(const char *name) {
 + char path[96];snprintf(path,sizeof path,"/private/var/ngpu/debug/%s",name);
 + return access(path,F_OK)==0;
++}
++// WindowServer's stderr reaches no log on the installed system: each line also goes to the unified log (the read-back of what ran).
++__attribute__((format(printf,1,2))) static void caPacingSay(const char *format,...) {
++ char line[160];va_list args;va_start(args,format);vsnprintf(line,sizeof line,format,args);va_end(args);
++ fprintf(stderr,"NativeAdrenoMetal: %s\n",line);
++ os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal: %{public}s",line);
 +}
 +
 +// CA_FORCE_TRIPLE_BUFFERED_LATENCY (read by IOMFBDisplay::can_update_): CoreAnimation then renders a frame ahead (a frame of presentation
@@ -44,13 +61,13 @@ no-ca-free-wakeup turn one off for a same-boot A/B (read when WindowServer start
 +}
 +__attribute__((constructor)) static void tripleBufferInWindowServer() {
 + if(strcmp(getprogname(),"WindowServer"))return;
-+ if(caPacingOff("no-ca-triple-buffer")){fprintf(stderr,"NativeAdrenoMetal: CA_FORCE_TRIPLE_BUFFERED_LATENCY off (no-ca-triple-buffer)\n");return;}
++ if(caPacingOff("no-ca-triple-buffer")){caPacingSay("CA_FORCE_TRIPLE_BUFFERED_LATENCY off (no-ca-triple-buffer)");return;}
   auto setOption=reinterpret_cast<void(*)(unsigned,bool)>(dlsym(RTLD_DEFAULT,"CASetDebugOption"));
 - if(setOption)setOption(198,true);
 - fprintf(stderr,"NativeAdrenoMetal: CA_FORCE_TRIPLE_BUFFERED_LATENCY %s\n",setOption?"set":"not found");
 + const int index=caDebugOptionIndex("CA_FORCE_TRIPLE_BUFFERED_LATENCY");
 + if(setOption && index>=0)setOption((unsigned)index,true);
-+ fprintf(stderr,"NativeAdrenoMetal: CA_FORCE_TRIPLE_BUFFERED_LATENCY %s (option %d)\n",setOption && index>=0?"set":"not found",index);
++ caPacingSay("CA_FORCE_TRIPLE_BUFFERED_LATENCY %s (option %d)",setOption && index>=0?"set":"not found",index);
  }
  
 -// The kernel boot argument ca-free-wakeup=1: SkyLight starts each WindowServer update at -[CAWindowServerDisplay nextWakeupTime], which
@@ -66,17 +83,32 @@ no-ca-free-wakeup turn one off for a same-boot A/B (read when WindowServer start
  static std::atomic<uint64_t> gUpdateBegan{0},gLastAsk{0};
  static double hostSeconds(uint64_t t) {
   static mach_timebase_info_data_t base;if(!base.denom)mach_timebase_info(&base);
-@@ -519,9 +540,11 @@
+@@ -519,16 +548,18 @@
   static mach_timebase_info_data_t base;if(!base.denom)mach_timebase_info(&base);
   return (uint64_t)(seconds*1e9*base.denom/base.numer);
  }
 -__attribute__((constructor)) static void freeWakeupFromBootArgs() {
 +__attribute__((constructor)) static void freeWakeupInWindowServer() {
 + if(strcmp(getprogname(),"WindowServer"))return;
-+ if(caPacingOff("no-ca-free-wakeup")){fprintf(stderr,"NativeAdrenoMetal: free wakeup off (no-ca-free-wakeup)\n");return;}
++ if(caPacingOff("no-ca-free-wakeup")){caPacingSay("free wakeup off (no-ca-free-wakeup)");return;}
   char args[1024]={};size_t size=sizeof(args)-1;
 - if(strcmp(getprogname(),"WindowServer") || sysctlbyname("kern.bootargs",args,&size,nullptr,0) || !strstr(args,"ca-free-wakeup=1"))return;
 + if(sysctlbyname("kern.bootargs",args,&size,nullptr,0))args[0]=0;
   const char *hz=strstr(args,"droidvm-display-hz=");
   const double refresh=1.0/(hz && atoi(hz+19)>=30 && atoi(hz+19)<=240?atoi(hz+19):120);
   Class display=objc_getClass("CAWindowServerDisplay");
+  static SEL wakeSel=sel_registerName("nextWakeupTime"),beginSel=sel_registerName("beginExternalUpdate:usingSoftwareRenderer:");
+  Method wake=display?class_getInstanceMethod(display,wakeSel):nullptr,begin=display?class_getInstanceMethod(display,beginSel):nullptr;
+  if(!wake || !begin || method_getTypeEncoding(wake)[0]!='d' || method_getNumberOfArguments(begin)!=4) {
+-  fprintf(stderr,"NativeAdrenoMetal: free wakeup: CAWindowServerDisplay lacks %s\n",!wake?"nextWakeupTime":"beginExternalUpdate:usingSoftwareRenderer:");
++  caPacingSay("free wakeup: CAWindowServerDisplay lacks %s",!wake?"nextWakeupTime":"beginExternalUpdate:usingSoftwareRenderer:");
+   return;
+  }
+  static auto wakeGrid=reinterpret_cast<double(*)(id,SEL)>(method_getImplementation(wake));
+@@ -557,5 +588,5 @@
+   if(now<due)return due<grid?due:grid;
+   return now>ahead?now:ahead;
+  }));
+- fprintf(stderr,"NativeAdrenoMetal: free wakeup on (%.2f ms)\n",refresh*1e3);
++ caPacingSay("free wakeup on (%.2f ms)",refresh*1e3);
+ }
