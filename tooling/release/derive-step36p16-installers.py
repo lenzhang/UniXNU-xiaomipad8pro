@@ -23,7 +23,7 @@ MENU = 'EFI/UniXNU/unixnu.toml'
 # the PianoMicNS HAL plug-in the release no longer stages (its receipt rows are retired by the userland apply; the bundle
 # directory is then deleted and its absence read back).
 UNIT_SCOPE_STEP = 27
-# Harness rule 2026-12-15 (kernel lane experiment E, private/host-checks/20261214-kernel-cpuperf): a RAM boot started 8-15 s after
+# Harness rule 2026-12-15 (kernel lane experiment E, its private notes): a RAM boot started 8-15 s after
 # the installed system came up fails, even with the installed kernel. From Step 3.6.36 the wrapper waits until the installed uptime
 # is >= 120 s before its park reset into the maintenance RAM boot (/tmp/installed-uptime-gate.sh, the shared harness helper).
 UPTIME_GATE_STEP = 36

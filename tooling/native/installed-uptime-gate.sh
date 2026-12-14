@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Source of the harness copy /tmp/installed-uptime-gate.sh (the release install wrappers from Step 3.6.36 and tabletrun.sh call it).
 # installed-uptime-gate.sh SSH-CMD...  e.g.  installed-uptime-gate.sh /tmp/pssh.sh pad1   |   installed-uptime-gate.sh /tmp/tssh
-# Harness rule 2026-12-15 (kernel lane experiment E, private/host-checks/20261214-kernel-cpuperf): a RAM boot started 8-15 s
+# Harness rule 2026-12-15 (kernel lane experiment E, its private notes): a RAM boot started 8-15 s
 # after the installed system came up fails, even with the installed kernel. Call this right before any 'reset fastboot' that
 # leads to a RAM boot: it waits until the running system's uptime is >= MIN_UPTIME_S (default 120) s. Best effort: when ssh
 # does not answer (tablet already in ABL, not booted yet, no USB network) it does not wait.

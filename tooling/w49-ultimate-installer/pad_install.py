@@ -49,7 +49,7 @@ PAD1_GPT = "the private evidence notes"
 PAD1_EXPECT = SSD / "c177final-release/pad1/esp-pad1-0a0b00c3-c178-exact.json"
 NVMEM = "/sys/bus/nvmem/devices/spmi_sdam1/nvmem"
 REBOOT_SSH_LOSS_TIMEOUT = 60
-# Kernel lane experiment E (2026-12-15, private/host-checks/20261214-kernel-cpuperf): a RAM boot started 8-15 s after the
+# Kernel lane experiment E (2026-12-15, the kernel lane's private notes): a RAM boot started 8-15 s after the
 # installed system came up fails, even with the installed kernel. A console reset into ABL (a maintenance RAM boot follows)
 # waits until the running system's uptime is at least this many seconds.
 RESET_MIN_UPTIME = 120
