@@ -371,10 +371,10 @@ struct DirectComputeWindow {
         size_t first = 0, firstBlit = 0;
         do {
             if (pending == directComputeDepth()) {
-                // At depth 3+ leave one IB queued while the CPU prepares the
+                // At depth 2+ leave one IB queued while the CPU prepares the
                 // next prefix. Busy may already have retired previous. Its
                 // fence remains waitable and the engine verifies every tag.
-                if (pending > 2) {
+                if (pending >= 2) {
                     if (!engine.wait(previous))
                         throw std::runtime_error("Direct compute prefix timed out");
                     pending = 1;
