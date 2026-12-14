@@ -15,19 +15,9 @@ namespace {
 pipe_format mesa_format(PixelFormat format)
 {
     switch (format) {
-    case PixelFormat::bgr10_xr: return PIPE_FORMAT_B10G10R10A2_UNORM;
-    case PixelFormat::bgra10_xr: return PIPE_FORMAT_R16G16B16A16_UNORM;
-    case PixelFormat::rgba8_unorm: return PIPE_FORMAT_R8G8B8A8_UNORM;
-    case PixelFormat::bgra8_unorm: return PIPE_FORMAT_B8G8R8A8_UNORM;
-    case PixelFormat::r32_float: return PIPE_FORMAT_R32_FLOAT;
-    case PixelFormat::rgba16_float: return PIPE_FORMAT_R16G16B16A16_FLOAT;
-    case PixelFormat::rgba32_float: return PIPE_FORMAT_R32G32B32A32_FLOAT;
-    case PixelFormat::r32_uint: return PIPE_FORMAT_R32_UINT;
-    case PixelFormat::r32_sint: return PIPE_FORMAT_R32_SINT;
-    case PixelFormat::r16_float: return PIPE_FORMAT_R16_FLOAT;
-    case PixelFormat::r16_uint: return PIPE_FORMAT_R16_UINT;
-    case PixelFormat::rg16_float: return PIPE_FORMAT_R16G16_FLOAT;
-    case PixelFormat::rgba8_uint: return PIPE_FORMAT_R8G8B8A8_UINT;
+#define DIRECT_FORMAT(name, metal, id, pipe, ...) case PixelFormat::name: return PIPE_FORMAT_##pipe;
+#include "tex/DirectFormats.inc"
+#undef DIRECT_FORMAT
     }
     throw std::invalid_argument("unsupported compute texture format");
 }
@@ -62,10 +52,10 @@ std::shared_ptr<const ImageLayout> image_layout(uint32_t chip, PixelFormat forma
                                                 uint64_t max_bo_bytes)
 {
     const auto fmt = mesa_format(format);
-    const uint64_t minimum = uint64_t(width) * util_format_get_blocksize(fmt);
+    const uint64_t minimum = uint64_t(util_format_get_nblocksx(fmt, width)) * util_format_get_blocksize(fmt);
     if (!width || !height || width > 16384 || height > 16384 ||
         (row_bytes && row_bytes < minimum) ||
-        std::max<uint64_t>(minimum, row_bytes) * height > max_bo_bytes)
+        std::max<uint64_t>(minimum, row_bytes) * util_format_get_nblocksy(fmt, height) > max_bo_bytes)
         throw std::invalid_argument("compute texture dimensions or pitch are out of range");
 
     const fd_dev_id id{.chip_id = chip};
@@ -123,27 +113,26 @@ uint32_t sampler_state(const Sampler& sampler)
 
 uint32_t texture_sample_type(PixelFormat format)
 {
-    if (format == PixelFormat::r32_uint || format == PixelFormat::r16_uint ||
-        format == PixelFormat::rgba8_uint)
-        return PIANO_DIRECT_TEX_UINT;
-    if (format == PixelFormat::r32_sint)
-        return PIANO_DIRECT_TEX_SINT;
+    const auto fmt = mesa_format(format);
+    if (util_format_is_pure_uint(fmt)) return PIANO_DIRECT_TEX_UINT;
+    if (util_format_is_pure_sint(fmt)) return PIANO_DIRECT_TEX_SINT;
     return PIANO_DIRECT_TEX_FLOAT;
 }
 
 bool texture_has_alpha(PixelFormat format)
 {
-    return util_format_get_nr_components(mesa_format(format)) == 4;
+    return util_format_has_alpha(mesa_format(format));
 }
 
 uint32_t texture_integer_channels(PixelFormat format)
 {
-    // AIR packs (32 - channel width) into each byte for integer saturation.
-    switch (format) {
-    case PixelFormat::r16_uint: return 0x10101010;
-    case PixelFormat::rgba8_uint: return 0x18181818;
-    default: return 0;
-    }
+    if (texture_sample_type(format) == PIANO_DIRECT_TEX_FLOAT)
+        return 0;
+    const auto* desc = util_format_description(mesa_format(format));
+    uint32_t result = 0;
+    for (unsigned c = 0; c < 4; ++c)
+        result |= (32u - desc->channel[c % desc->nr_channels].size) << (8 * c);
+    return result;
 }
 
 } // namespace piano::a830::detail

@@ -184,8 +184,9 @@ struct ThreadgroupMemory {
 };
 
 enum class PixelFormat {
-    rgba8_unorm, bgra8_unorm, r32_float, rgba16_float, rgba32_float, r32_uint, r32_sint,
-    r16_float, r16_uint, rg16_float, rgba8_uint, bgr10_xr, bgra10_xr,
+#define DIRECT_FORMAT(name, ...) name,
+#include "tex/DirectFormats.inc"
+#undef DIRECT_FORMAT
 };
 
 class Texture2D {

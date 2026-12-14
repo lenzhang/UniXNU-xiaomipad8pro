@@ -6,15 +6,51 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
 
 namespace piano::a830::tex {
 
-enum class Format {
-    r8_unorm, rg8_unorm, rgba8_unorm, rgba8_srgb, bgra8_unorm, bgra8_srgb,
-    r16_float, rg16_float, rgba16_float, r32_float, rg32_float, rgba32_float,
-    r32_uint, r32_sint, depth32_float, bgr10a2_unorm, r16_uint, rgba8_uint,
-    bgr10_xr, bgra10_xr,
+enum class Format : uint32_t {
+#define DIRECT_FORMAT(name, metal, id, ...) name = id,
+#include "DirectFormats.inc"
+#undef DIRECT_FORMAT
 };
+
+enum class Numeric { Unorm, Srgb, Snorm, Uint, Sint, Float, XR, Depth, Stencil };
+
+struct FormatInfo {
+    Format format;
+    uint32_t bytes, hw_format, swap;
+    Numeric numeric;
+    uint32_t channels, block_width, block_height;
+
+    constexpr bool integer() const { return numeric == Numeric::Uint || numeric == Numeric::Sint ||
+                                           numeric == Numeric::Stencil; }
+    constexpr bool blocked() const { return block_width > 1; }
+    constexpr bool depth_stencil() const { return numeric == Numeric::Depth || numeric == Numeric::Stencil; }
+    constexpr bool buffer_only() const { return bytes % 3 == 0; }
+    constexpr bool color() const { return !blocked() && !buffer_only() && !depth_stencil() && numeric != Numeric::XR; }
+    constexpr bool blend() const { return color() && !integer(); }
+    constexpr bool storage() const { return color() && !(bytes == 2 && channels > 2); }
+    constexpr bool ubwc() const { return !blocked() && !buffer_only() && bytes > 1 && format != Format::rgb9e5_float; }
+    constexpr uint32_t rb() const { return hw_format == 0x36 ? 0x37 : hw_format; }
+    constexpr bool rg8() const { return bytes == 2 && channels == 2; }
+};
+
+inline constexpr FormatInfo format_table[] = {
+#define DIRECT_FORMAT(name, metal, id, pipe, bytes, hw, swap, kind, n, w, h) \
+    {Format::name, bytes, hw, swap, Numeric::kind, n, w, h},
+#include "DirectFormats.inc"
+#undef DIRECT_FORMAT
+};
+
+constexpr const FormatInfo& format_info(Format format)
+{
+    for (const auto& row : format_table)
+        if (row.format == format)
+            return row;
+    throw std::invalid_argument("unknown texture format");
+}
 
 enum class TextureType { d1, d2, d2_array, d3, cube, cube_array, d1_array };
 enum class LayoutMode { linear, tiled, ubwc };

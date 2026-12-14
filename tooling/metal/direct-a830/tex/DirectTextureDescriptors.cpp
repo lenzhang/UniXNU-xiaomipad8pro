@@ -20,32 +20,6 @@ constexpr uint32_t max_volume_dimension = 2048;
 constexpr uint32_t linear_mip_threshold = 16;
 constexpr float max_lod = 4095.0f / 256;
 
-struct FormatInfo {
-    uint32_t bytes;
-    uint32_t hw_format;
-    bool srgb = false;
-    bool swap_rb = false;
-    bool swizzle_rb = false;
-};
-
-// fd6_format_table.c texture encodings, in Format order.
-constexpr std::array<FormatInfo, 20> formats{{
-    {1, 0x03}, {2, 0x0f}, {4, 0x30}, {4, 0x30, true},
-    {4, 0x30, false, true}, {4, 0x30, true, true},
-    {2, 0x17}, {4, 0x45}, {8, 0x62}, {4, 0x4a}, {8, 0x67}, {16, 0x82},
-    {4, 0x4b}, {4, 0x4c}, {4, 0x4a}, {4, 0x36, false, true}, {2, 0x18}, {4, 0x33},
-    // XR10 uses linear UNORM fetches. Graphics shaders decode the filtered values.
-    {4, 0x36, false, true}, {8, 0x60, false, false, true},
-}};
-
-const FormatInfo& format_info(Format format)
-{
-    const auto index = static_cast<unsigned>(format);
-    if (index >= formats.size())
-        throw std::invalid_argument("unknown texture format");
-    return formats[index];
-}
-
 constexpr uint64_t align_up(uint64_t value, uint32_t alignment)
 {
     return (value + alignment - 1) & ~(uint64_t(alignment) - 1);
@@ -77,7 +51,7 @@ struct Block {
 
 constexpr Block flag_block(const TextureSpec& spec, uint32_t cpp)
 {
-    if (spec.format == Format::rg8_unorm && spec.samples == 1 && !spec.mutable_format)
+    if (format_info(spec.format).rg8() && spec.samples == 1 && !spec.mutable_format)
         return {16, 8};
     if (spec.samples > 1 && cpp / spec.samples <= 2)
         return {16 / spec.samples, 4};
@@ -116,12 +90,12 @@ uint32_t format_word(const FormatInfo& format, bool swap_rb, const ComponentMapp
 {
     // Gen8 uses X/Y/Z/W = 3/4/5/6 and ZERO/ONE = 1/2.
     constexpr std::array encodings{3u, 4u, 5u, 6u, 1u, 2u};
-    uint32_t word = format.hw_format | (uint32_t(swap_rb && format.swap_rb) << 8);
+    uint32_t word = format.hw_format | ((swap_rb ? format.swap : 0u) << 8);
     for (unsigned i = 0; i < components.size(); ++i) {
         auto component = static_cast<unsigned>(components[i]);
         // A wide XR plane is RGBA16_UNORM with B and R interchanged.
         // Compose that mapping with the caller's view, including gathers.
-        if (format.swizzle_rb && (component == 0 || component == 2))
+        if (format.numeric == Numeric::XR && format.bytes == 8 && (component == 0 || component == 2))
             component = 2 - component;
         if (component >= encodings.size())
             throw std::invalid_argument("unknown texture swizzle");
@@ -174,11 +148,11 @@ TextureLayout TextureLayout::create(const TextureSpec& spec)
     const auto cpp = format_bytes * spec.samples;
     const bool volume = spec.type == TextureType::d3;
     const bool depth = spec.format == Format::depth32_float;
-    const bool rg8 = spec.format == Format::rg8_unorm && spec.samples == 1 && !spec.mutable_format;
+    const bool rg8 = format_info(spec.format).rg8() && spec.samples == 1 && !spec.mutable_format;
     const bool tiled = depth || (spec.mode != LayoutMode::linear && !is_1d(spec.type) &&
                                  spec.width >= linear_mip_threshold);
     // A830 lacks 8-bpp UBWC. FDL also disables UBWC for mipmapped volumes with Z > 1.
-    const bool ubwc = tiled && spec.mode == LayoutMode::ubwc && format_bytes > 1 && cpp <= 32 &&
+    const bool ubwc = tiled && spec.mode == LayoutMode::ubwc && format_info(spec.format).ubwc() && cpp <= 32 &&
                       spec.width >= linear_mip_threshold && (spec.depth == 1 || spec.mip_levels == 1);
 
     TextureLayout layout;
@@ -189,14 +163,15 @@ TextureLayout TextureLayout::create(const TextureSpec& spec)
     const uint32_t tile_height = rg8 || cpp == 1 ? 32 : 16;
     layout.row_alignment_ = tiled ? pitch_per_tile : 64 * cpp;
 
-    // Only sampled XR10 imports can omit the 16x4 GMEM store padding.
-    const bool sampled_xr = spec.linear_import &&
-        (spec.format == Format::bgr10_xr || spec.format == Format::bgra10_xr);
+    // IOSurface luma/chroma planes can end immediately after their last row.
+    // GMEM validates its own store padding before using such an import.
+    const auto& info = format_info(spec.format);
+    const bool exact_rows = spec.linear_import && (info.numeric == Numeric::XR || info.channels <= 2);
     uint64_t import_offset = 0;
     uint32_t pitch0 = uint32_t(align_up(spec.width * cpp, layout.row_alignment_));
     if (spec.linear_import) {
         const auto& imported = *spec.linear_import;
-        layout.row_alignment_ = sampled_xr ? 64 : std::max(64u, 16 * cpp);
+        layout.row_alignment_ = exact_rows ? 64 : std::max(64u, 16 * cpp);
         if (tiled || spec.mode != LayoutMode::linear || spec.type != TextureType::d2 || spec.mip_levels != 1 ||
             imported.row_pitch < spec.width * cpp || imported.row_pitch % layout.row_alignment_ ||
             imported.row_pitch >= (1u << 21) || imported.offset % layout.base_alignment_ ||
@@ -227,7 +202,7 @@ TextureLayout TextureLayout::create(const TextureSpec& spec)
 
         // GMEM stores can overfetch the last level in 16x4 tiles.
         const uint32_t height_alignment = tiled_level ? tile_height :
-            (!sampled_xr && level + 1 == spec.mip_levels ? 4 : 1);
+            (!exact_rows && level + 1 == spec.mip_levels ? 4 : 1);
         const uint64_t rows_bytes = align_up(mip.height, height_alignment) * mip.row_pitch;
         mip.offset = import_offset + color_bytes;
         if (!volume) {
@@ -316,7 +291,7 @@ TextureDescriptors pack_texture(const TextureLayout& layout, const TextureView& 
     d[1] = uint32_t(base >> 32) | (hw_type << 17) | ((cube ? layers / 6 : layers) << 20);
     d[2] = mip.width | (mip.height << 15) | (uint32_t(std::countr_zero(spec.samples)) << 30);
     d[3] = format_word(format, !tiled_layout || spec.mutable_format, view.swizzle);
-    d[4] = (tiled_mip ? 3u : 0u) | (uint32_t(layout.tile_all()) << 4) | (uint32_t(format.srgb) << 5);
+    d[4] = (tiled_mip ? 3u : 0u) | (uint32_t(layout.tile_all()) << 4) | (uint32_t(format.numeric == Numeric::Srgb) << 5);
     d[5] = uint32_t(spec.mutable_format && tiled_mip) << 31;
     d[6] = (mip.row_pitch * 8) | ((uint32_t(std::countr_zero(layout.row_alignment())) - 6u) << 24) | ((levels - 1) << 28);
     d[7] = uint32_t(stride / page);
@@ -367,7 +342,7 @@ TextureDescriptor pack_typed_buffer(const TypedBufferView& view, GpuAllocation a
     words[1] = uint32_t(base >> 32) | (4u << 17) | (view.structure_texels << 20);
     words[2] = view.element_count;
     words[3] = format_word(format, true, view.swizzle);
-    words[4] = uint32_t(format.srgb) << 5;
+    words[4] = uint32_t(format.numeric == Numeric::Srgb) << 5;
     return words;
 }
 

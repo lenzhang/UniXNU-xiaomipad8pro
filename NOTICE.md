@@ -166,3 +166,12 @@ decision of 2026-11-12); they keep their GPL-2.0-only terms
 - `tooling/camera/extension/` is our code based on UniXNU-piano `87bc68f2` (BSD-2-Clause-Patent); it carries this repository's GPL-2.0-or-later.
 - Boot-picker sprites and icons are generated from neutral self-drawn art committed in this repository; the picker's font masks are derived from rasterizations of the Apple system font.
 - Toolchain outputs are built with Apple's Xcode/KDK toolchain; no Apple binary payload is committed to or distributed by this repository.
+
+## Direct A830 image formats
+
+The format encodings and layout and view rules in
+`tooling/metal/direct-a830/tex/` are adapted from Mesa
+`src/freedreno/fdl/{fd6_format_table.c,fd6_layout.c,fd6_view.cc}` at
+`cecc0e96d7193c72356a31abb0cc589e4fc0415e` under the MIT license.
+Copyright © 2016, 2018 Rob Clark, © 2018–2019 Google, Inc.,
+© 2016 Red Hat, © 2016 Bas Nieuwenhuizen and © 2021 Valve Corporation.

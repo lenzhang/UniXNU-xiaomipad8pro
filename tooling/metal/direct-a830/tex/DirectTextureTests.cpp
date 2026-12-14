@@ -158,6 +158,40 @@ void against_fdl(TextureSpec spec, pipe_format format, TextureView view = {})
     check_words(desc.storage, view_oracle.storage_descriptor, "storage IBO");
 }
 
+void format_vectors()
+{
+    // fd6_layout.c fdl6_layout_image: 65x17, linear. Round 65 columns
+    // to 128, the final 17 rows to 20 and the layer to 4096 bytes.
+    struct Vector {
+        Format format;
+        pipe_format mesa;
+        uint32_t code, pitch, bytes;
+        bool srgb = false;
+    };
+    constexpr Vector vectors[] = {
+        {Format::a8_unorm, PIPE_FORMAT_A8_UNORM, 0x02, 128, 4096},
+        {Format::r8_srgb, PIPE_FORMAT_R8_SRGB, 0x03, 128, 4096, true},
+        {Format::rg8_srgb, PIPE_FORMAT_R8G8_SRGB, 0x0f, 256, 8192, true},
+        {Format::r16_unorm, PIPE_FORMAT_R16_UNORM, 0x15, 256, 8192},
+        {Format::rg16_unorm, PIPE_FORMAT_R16G16_UNORM, 0x43, 512, 12288},
+        {Format::rgba16_unorm, PIPE_FORMAT_R16G16B16A16_UNORM, 0x60, 1024, 20480},
+        {Format::rgb10a2_unorm, PIPE_FORMAT_R10G10B10A2_UNORM, 0x36, 512, 12288},
+        {Format::rg11b10_float, PIPE_FORMAT_R11G11B10_FLOAT, 0x42, 512, 12288},
+        {Format::rgb9e5_float, PIPE_FORMAT_R9G9B9E5_FLOAT, 0x35, 512, 12288},
+    };
+    for (auto v : vectors) {
+        const TextureSpec spec{.format = v.format, .width = 65, .height = 17};
+        against_fdl(spec, v.mesa);
+        const auto layout = TextureLayout::create(spec);
+        check(layout.size_bytes() == v.bytes && layout.mips()[0].row_pitch == v.pitch, "linear geometry");
+        const auto words = pack_texture(layout, {}, {iova, v.bytes}).sampled;
+        check((words[3] & 1023) == v.code && words[4] == uint32_t(v.srgb) * 32 &&
+              (words[6] & 0xffffff) == v.pitch * 8, "format, swap, sRGB and pitch");
+        const auto& info = format_info(v.format);
+        check(info.color() && info.blend() && info.storage(), "normalized and float capabilities");
+    }
+}
+
 void layouts()
 {
     against_fdl({.format = Format::bgr10_xr, .width = 32, .height = 32}, PIPE_FORMAT_B10G10R10A2_UNORM);
@@ -355,6 +389,7 @@ int main(int argc, char** argv)
             throw std::runtime_error("expected a texture test scenario");
         const std::string_view name = argv[1];
         if (name == "layouts") layouts();
+        else if (name == "formats") format_vectors();
         else if (name == "views") views();
         else if (name == "typed-buffer") typed_buffer();
         else if (name == "samplers") samplers();

@@ -451,6 +451,51 @@ id<MTLTexture> makeTarget(id<MTLDevice> device, const PixelSurface& surface)
 @end
 
 namespace {
+void planeCase(id<MTLDevice> device)
+{
+    for (const bool wide : {false, true}) {
+        const unsigned element = wide ? 2 : 1;
+        const auto plane = [](unsigned w, unsigned h, unsigned bytes, unsigned offset) {
+            return @{(__bridge NSString*)kIOSurfacePlaneWidth: @(w),
+                     (__bridge NSString*)kIOSurfacePlaneHeight: @(h),
+                     (__bridge NSString*)kIOSurfacePlaneBytesPerRow: @128,
+                     (__bridge NSString*)kIOSurfacePlaneBytesPerElement: @(bytes),
+                     (__bridge NSString*)kIOSurfacePlaneOffset: @(offset),
+                     (__bridge NSString*)kIOSurfacePlaneSize: @(128 * h)};
+        };
+        auto properties = @{(__bridge NSString*)kIOSurfaceWidth: @64,
+                            (__bridge NSString*)kIOSurfaceHeight: @34,
+                            (__bridge NSString*)kIOSurfacePixelFormat: @(wide ? 'x420' : '420v'),
+                            (__bridge NSString*)kIOSurfaceAllocSize: @16384,
+                            (__bridge NSString*)kIOSurfacePlaneInfo:
+                                @[plane(64, 34, element, 0), plane(32, 17, 2 * element, 8192)]};
+        auto surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+        require(surface && IOSurfaceGetPlaneCount(surface) == 2, "allocate two-plane IOSurface");
+        id<MTLTexture> views[2];
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto format = wide ? (i ? MTLPixelFormatRG16Unorm : MTLPixelFormatR16Unorm)
+                                     : (i ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm);
+            auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                 width:64 >> i height:34 >> i mipmapped:NO];
+            desc.storageMode = MTLStorageModeShared;
+            desc.usage = MTLTextureUsageShaderRead;
+            auto t = views[i] = [device newTextureWithDescriptor:desc iosurface:surface plane:i];
+            require(t && t.iosurface == surface && t.iosurfacePlane == i &&
+                    t.bufferOffset == i * 8192 && t.bufferBytesPerRow == 128, "preserve plane geometry");
+            const uint32_t pixel = 0xffc08040;
+            const auto bytes = element << i;
+            [t replaceRegion:MTLRegionMake2D(t.width - 1, t.height - 1, 1, 1) mipmapLevel:0
+                   withBytes:&pixel bytesPerRow:bytes];
+            auto* last = static_cast<uint8_t*>(IOSurfaceGetBaseAddressOfPlane(surface, i)) +
+                         128 * (t.height - 1) + bytes * (t.width - 1);
+            require(!memcmp(last, &pixel, bytes), "plane view aliases the last texel");
+        }
+        require(views[0].buffer.gpuAddress == views[1].buffer.gpuAddress, "share one IOSurface mapping");
+        CFRelease(surface);
+    }
+    finish([[device newCommandQueue] commandBuffer]);
+}
+
 void xrCase(id<MTLDevice> device, id<MTLLibrary> shaders)
 {
     require(![(id)device supportsExtendedXR10Formats], "XR10 sampling must keep SDR device capabilities");
@@ -2557,6 +2602,8 @@ int main(int argc, char** argv)
             } else if (scenario == "real-mtldevice") {
                 registrationCase(device);
                 finish([[device newCommandQueue] commandBuffer]);
+            } else if (scenario == "video-planes") {
+                planeCase(device);
             } else if (scenario == "xr10") {
                 xrCase(device, library(device, argv[2]));
             } else if (scenario == "drawable") {

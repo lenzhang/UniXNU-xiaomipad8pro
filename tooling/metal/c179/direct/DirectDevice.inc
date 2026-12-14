@@ -584,6 +584,12 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
         const auto offset = uintptr_t(start) - uintptr_t(address);
         if (!address || !start || offset >= allocation || !pitch || desc.width > width || desc.height > height)
             throw std::invalid_argument("Direct IOSurface texture exceeds its plane");
+        // Validate the physical row span without depending on a particular
+        // fourcc. The same R/RG views serve both full and video range planes.
+        const auto footprint = directTextureLayout(desc, offset, u32(pitch));
+        if (footprint.size_bytes() > allocation ||
+            (planes && footprint.size_bytes() - offset > uint64_t(pitch) * height))
+            throw std::invalid_argument("Direct texture storage exceeds its IOSurface plane");
         auto* buffer = [NAMDirectBuffer new];
         buffer.device = self;
         buffer.length = allocation;

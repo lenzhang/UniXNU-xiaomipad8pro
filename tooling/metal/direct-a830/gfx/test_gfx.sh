@@ -53,7 +53,7 @@ source="$out/mesa/src/piano-direct-a830"
 mkdir -p "$source/tex" "$source/tiler" "$source/gfx" "$out/air"
 rsync --checksum "$here/meson.build" \
     "$root"/package/PianoA830/kits/AdrenoPM4/AdrenoPM4.{c,h} "$source/"
-rsync --checksum "$here/../tex"/DirectTextureDescriptors.{cpp,hpp} "$source/tex/"
+rsync --checksum "$here/../tex"/DirectTextureDescriptors.{cpp,hpp} "$here/../tex/DirectFormats.inc" "$source/tex/"
 rsync --checksum "$here/../tiler"/DirectGmemTiler.{hpp,cpp} "$here/../tiler"/{DirectGmemPm4.cpp,GmemPass.hpp} "$source/tiler/"
 rsync --checksum "$here"/DirectGraphics* "$here/air.h" "$source/gfx/"
 rsync --checksum "$here/air.rs" "$here/../air/"Cargo.{lock,toml} "$out/air/"

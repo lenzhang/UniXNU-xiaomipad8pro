@@ -81,31 +81,8 @@ struct DirectFormat {
 
 static DirectFormat directFormat(MTLPixelFormat format)
 {
-    using T = tex::Format;
-    using C = native::PixelFormat;
-    switch (format) {
-    case MTLPixelFormatR8Unorm: return {T::r8_unorm, 1};
-    case MTLPixelFormatR16Uint: return {T::r16_uint, 2, C::r16_uint};
-    case MTLPixelFormatR16Float: return {T::r16_float, 2, C::r16_float};
-    case MTLPixelFormatRG8Unorm: return {T::rg8_unorm, 2};
-    case MTLPixelFormatR32Uint: return {T::r32_uint, 4, C::r32_uint};
-    case MTLPixelFormatR32Sint: return {T::r32_sint, 4, C::r32_sint};
-    case MTLPixelFormatR32Float: return {T::r32_float, 4, C::r32_float};
-    case MTLPixelFormatRG16Float: return {T::rg16_float, 4, C::rg16_float};
-    case MTLPixelFormatRGBA8Unorm: return {T::rgba8_unorm, 4, C::rgba8_unorm};
-    case MTLPixelFormatRGBA8Unorm_sRGB: return {T::rgba8_srgb, 4};
-    case MTLPixelFormatRGBA8Uint: return {T::rgba8_uint, 4, C::rgba8_uint};
-    case MTLPixelFormatBGRA8Unorm: return {T::bgra8_unorm, 4, C::bgra8_unorm};
-    case MTLPixelFormatBGRA8Unorm_sRGB: return {T::bgra8_srgb, 4};
-    case MTLPixelFormatBGR10A2Unorm: return {T::bgr10a2_unorm, 4};
-    case MTLPixelFormatBGR10_XR: return {T::bgr10_xr, 4, C::bgr10_xr};
-    case MTLPixelFormatBGRA10_XR: return {T::bgra10_xr, 8, C::bgra10_xr};
-    case MTLPixelFormatRG32Float: return {T::rg32_float, 8};
-    case MTLPixelFormatRGBA16Float: return {T::rgba16_float, 8, C::rgba16_float};
-    case MTLPixelFormatRGBA32Float: return {T::rgba32_float, 16, C::rgba32_float};
-    case MTLPixelFormatDepth32Float: return {T::depth32_float, 4};
-    default: throw std::invalid_argument("unsupported Direct texture pixel format");
-    }
+    const auto& info = tex::format_info(tex::Format(u32(format)));
+    return {info.format, info.bytes, native::PixelFormat(&info - tex::format_table)};
 }
 
 @interface NAMDirectObject : NSObject
