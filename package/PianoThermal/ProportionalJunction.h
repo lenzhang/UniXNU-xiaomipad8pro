@@ -35,7 +35,7 @@
 //     (the 2026-12-14 Step 3.6.31 pad2 trace), and with heating at once the control sat peak-held at 92-99 C, in Fair, where
 //     the release could not reach it (Geekbench CPU 1598/5948 against the ladder's 1664/6548 in the same boot, the ladder
 //     comparing the same raw reading with a trip it never reached). Tracked with tau = 1 s the control sits near the swing's
-//     mean (849..881 C on that swing as a square wave). The price is a slower first cut on a fast all-core ramp (the plant
+//     mean (850..881 C on that swing as a square wave). The price is a slower first cut on a fast all-core ramp (the plant
 //     model of tests/junction_host.cpp);
 //   - every lower ceiling applies in the same update as the control temperature's rise (no slew, no hold on the way down);
 //   - after any downward clamp the ceiling holds 400 ms; then it rises at most 400 permille/s, and inside a stage only once
