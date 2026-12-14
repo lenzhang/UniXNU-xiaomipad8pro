@@ -1274,18 +1274,21 @@ coop_entering(const nir_if *region, unsigned wave, unsigned threads, struct hash
 static void
 coop_redirect(nir_def *counter, nir_def *value, nir_instr *const *keep, unsigned kept)
 {
-   nir_src *uses[128];
-   unsigned count = 0;
+   /* Every use: a bounded array would leave the uses past its end reading
+    * the counter that the caller removes next. */
+   struct util_dynarray uses;
+   util_dynarray_init(&uses, NULL);
    nir_foreach_use_including_if(src, counter)
-      if (count < ARRAY_SIZE(uses) && !nir_src_is_if(src)) {
+      if (!nir_src_is_if(src)) {
          bool skip = false;
          for (unsigned i = 0; i < kept && !skip; ++i)
             skip |= nir_src_use_instr(src) == keep[i];
          if (!skip)
-            uses[count++] = src;
+            util_dynarray_append(&uses, src);
       }
-   for (unsigned i = 0; i < count; ++i)
-      nir_src_rewrite(uses[i], value);
+   util_dynarray_foreach(&uses, nir_src *, use)
+      nir_src_rewrite(*use, value);
+   util_dynarray_fini(&uses);
 }
 
 /* Select a loaded value instead of branching to it: the load itself is
