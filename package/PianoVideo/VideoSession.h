@@ -1349,16 +1349,10 @@ public:
       return r.error;
     if (layout.av1) {
       // The AV1-only RAW-port UBWC stride/scanline quad (iris_hfi_gen2_command.c
-      // set_ubwc_stride_scanline), the QC08C shapes of the reserved geometry: the DPB
+      // set_ubwc_stride_scanline): QC08C at depth 8, QC10C/TP10 at depth 10. The DPB
       // reference pictures are the session's one UBWC surface (the CPU-visible output is linear).
-      const Av1Geometry &g = layout.av1Geometry;
-      const uint32_t uvScanlines = uint32_t(session::Av1Geometry::align(Av1Geometry::ceilDiv(g.height, 2), 32));
-      const uint32_t metaY[2] = {uint32_t(session::Av1Geometry::align(Av1Geometry::ceilDiv(g.width, 32), 64)),
-                                 uint32_t(session::Av1Geometry::align(Av1Geometry::ceilDiv(g.height, 8), 16))};
-      const uint32_t metaUv[2] = {uint32_t(session::Av1Geometry::align(Av1Geometry::ceilDiv(g.width / 2, 16), 64)),
-                                  uint32_t(session::Av1Geometry::align(Av1Geometry::ceilDiv(g.height / 2, 8), 16))};
-      const uint32_t ubwc[4] = {(g.stride << 16) | g.scanlines, (g.stride << 16) | uvScanlines,
-                                (metaY[0] << 16) | metaY[1], (metaUv[0] << 16) | metaUv[1]};
+      uint32_t ubwc[4] = {};
+      layout.av1Geometry.ubwcShape(expectedDepth).pack(ubwc);
       if (quad(kAv1UbwcStride, ubwc, 2))
         return r.error;
     }

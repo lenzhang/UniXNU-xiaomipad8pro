@@ -203,8 +203,8 @@ struct Vp9Geometry {
 private:
   static uint32_t max3(uint32_t a, uint32_t b, uint32_t c) { return a > b ? (a > c ? a : c) : (b > c ? b : c); }
 };
-// Four-pipe VPU35 AV1 (Main, 8-bit NV12 only). References use QC08C and the
-// CPU-visible output is linear NV12 exactly as HEVC's/VP9's (the HevcGeometry
+// Four-pipe VPU35 AV1 (Main, 8/10-bit NV12/P010). References use QC08C/QC10C
+// and the CPU-visible output is linear NV12/P010 exactly as HEVC's/VP9's (the HevcGeometry
 // formulas, reused verbatim). The AV1-specific sizes, from the pinned
 // iris_vpu_buffer.c: hfi_buffer_bin_av1d (the hw bin buffer, hdr/res 2/2),
 // hfi_buffer_comv_av1d (2*ALIGN(max(lcu64*512, lcu128*2816),256) per unit),
@@ -224,9 +224,47 @@ struct Av1Geometry {
   uint32_t bin = 0, comvPerUnit = 0, line = 0, partial = 0, partialCapacity = 0;
   static constexpr uint64_t align(uint64_t x, uint64_t n) { return (x + n - 1) / n * n; }
   static constexpr uint32_t ceilDiv(uint32_t x, uint32_t n) { return (x + n - 1) / n; }
+  struct UbwcShape {
+    uint32_t yStride = 0, yScanlines = 0, uvStride = 0, uvScanlines = 0;
+    uint32_t metaYStride = 0, metaYScanlines = 0, metaUvStride = 0, metaUvScanlines = 0;
+    uint64_t bytes() const {
+      return align(uint64_t(metaYStride) * metaYScanlines, 4096) +
+             align(uint64_t(yStride) * yScanlines, 4096) +
+             align(uint64_t(metaUvStride) * metaUvScanlines, 4096) +
+             align(uint64_t(uvStride) * uvScanlines, 4096);
+    }
+    void pack(uint32_t out[4]) const {
+      out[0] = (yStride << 16) | yScanlines;
+      out[1] = (uvStride << 16) | uvScanlines;
+      out[2] = (metaYStride << 16) | metaYScanlines;
+      out[3] = (metaUvStride << 16) | metaUvScanlines;
+    }
+  };
+  static UbwcShape nv12UbwcShape(uint32_t w, uint32_t h) {
+    const uint32_t yStride = uint32_t(align(w, 128)), yScanlines = uint32_t(align(h, 32));
+    const uint32_t uvScanlines = uint32_t(align(ceilDiv(h, 2), 32));
+    const uint32_t metaYStride = uint32_t(align(ceilDiv(w, 32), 64));
+    const uint32_t metaYScanlines = uint32_t(align(ceilDiv(h, 8), 16));
+    const uint32_t metaUvStride = uint32_t(align(ceilDiv(w / 2, 16), 64));
+    const uint32_t metaUvScanlines = uint32_t(align(ceilDiv(h / 2, 8), 16));
+    return {yStride, yScanlines, yStride, uvScanlines, metaYStride, metaYScanlines, metaUvStride, metaUvScanlines};
+  }
+  static UbwcShape tp10UbwcShape(uint32_t w, uint32_t h) {
+    const uint32_t yStride = uint32_t(align(uint64_t(w) * 4 / 3, 256));
+    const uint32_t yScanlines = uint32_t(align(h, 16));
+    const uint32_t halfH = ceilDiv(h, 2), uvScanlines = uint32_t(align(halfH, 16));
+    const uint32_t metaYStride = uint32_t(align(ceilDiv(w, 48), 64));
+    const uint32_t metaYScanlines = uint32_t(align(ceilDiv(h, 4), 16));
+    const uint32_t metaUvStride = uint32_t(align(ceilDiv(ceilDiv(w, 2), 24), 64));
+    const uint32_t metaUvScanlines = uint32_t(align(ceilDiv(halfH, 4), 16));
+    return {yStride, yScanlines, yStride, uvScanlines, metaYStride, metaYScanlines, metaUvStride, metaUvScanlines};
+  }
+  UbwcShape ubwcShape(uint32_t depth) const {
+    return depth == 10 ? tp10UbwcShape(width, height) : nv12UbwcShape(width, height);
+  }
   bool configure(uint32_t w, uint32_t h, uint32_t depth) {
     *this = Av1Geometry{};
-    if (!w || !h || (w & 1) || (h & 1) || w > kMaxDecodeWidth || h > kMaxDecodeHeight || depth != 8) return false;   // codec::kAv1WideWidth / kAv1WideCodedHeight
+    if (!w || !h || (w & 1) || (h & 1) || w > kMaxDecodeWidth || h > kMaxDecodeHeight || (depth != 8 && depth != 10)) return false;   // codec::kAv1WideWidth / kAv1WideCodedHeight
     HevcGeometry base;
     if (!base.configure(w, h, depth)) return false;
     stride = base.stride; scanlines = base.scanlines; uvOffset = base.uvOffset;
@@ -297,9 +335,9 @@ struct Av1Geometry {
   // slots, PERSIST, two scratch generations of MaxN and MaxN DPB/RAW pairs, each buffer 16 KiB
   // aligned with its 16 KiB invalid guard, the whole 2 MiB aligned (Layout::arenaBytes). The wide
   // AV1 admission checks this span against the firmware's IOVA aperture.
-  static uint64_t arenaBytes(uint32_t w, uint32_t h, unsigned n) {
+  static uint64_t arenaBytes(uint32_t w, uint32_t h, unsigned n, uint32_t depth = 8) {
     Av1Geometry g;
-    if (!g.configure(w, h, 8) || !n || n > MaxN) return 0;
+    if (!g.configure(w, h, depth) || !n || n > MaxN) return 0;
     uint64_t total = 0;
     const auto add = [&](uint64_t capacity) {
       total = ((total + 16383) & ~16383ull) + ((capacity + 16383) & ~16383ull) + 16384;
