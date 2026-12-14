@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Mon, 14 Dec 2026 23:10:00 +0800
+Subject: [PATCH] k27 0166: global shared-region TLB entries in the native kernel
+
+Keep shared-region TLB entries global in the native kernel, and stop
+counting idle entries without pc-sample.
+
+XNU_VM_GUEST_TLB (k27-baseline 0050) made every nested shared-region PTE
+non-global for the crosvm guest, whose proxy-scheduled vCPUs move between
+physical CPUs without a TLB flush. The native kernel (XNU_VM_GUEST=0) is
+Gunyah's primary VM. Its vCPUs keep one physical CPU each, which Linux
+and Android also need for their core-local ASID-rollover flush. The
+native kernel now takes stock XNU's global shared-region entries, which
+pmap_switch() flushes when the nested pmap changes. HAS_16BIT_ASID stays
+on in every build.
+
+cpu_idle() took two timebase reads and four shared atomics on every WFI
+for pc-sample's report. They now run only with pc-sample=N.
+machdep.piano_idle_proximate_returns keeps counting.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ osfmk/arm64/cpu.c               | 18 +++++++++++++-----
+ pexpert/pexpert/arm64/BCM2837.h | 13 ++++++++++---
+ 2 files changed, 23 insertions(+), 8 deletions(-)
+
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 4bcbb9e..d5d1769 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -170,6 +170,9 @@ uint32_t idle_wfe_poll = IDLE_WFE_POLL_DEFAULT;
+ 
+ /* bring-up (pc-sample): the idle loop's WFI and its blocking time, summed over all CPUs */
+ uint64_t virt_idle_entries, virt_wfi_entries, virt_wfi_ticks;
++/* piano (k27 0166): only pc-sample's report reads the WFI counters above and virt_idle_exit[3]; without pc-sample=N the WFI path
++ * does not take two timebase reads and four shared atomics (one cache line all CPUs write) on every idle entry. */
++static TUNABLE(uint32_t, virt_idle_stats_period, "pc-sample", 0);
+ /* bring-up (pc-sample): how each cpu_idle() entry leaves - 0 disallowed, 1 WFE-recommendation, 2 proximate timer, 3 WFI */
+ uint64_t virt_idle_exit[4];
+ /* bring-up (pc-sample): which of the two idle_disallowed reasons held - 0 idle_enable false, 1 SIGPdisabled */
+@@ -646,13 +649,16 @@ cpu_idle(void)
+ 			/* bring-up (pc-sample): how long WFI actually blocks and how often the idle loop reaches it. A WFI that returns
+ 			 * at once on a vCPU that reports itself idle means the hypervisor does not block the vCPU in it. */
+ 			extern uint64_t virt_idle_entries, virt_wfi_ticks, virt_wfi_entries;
+-			uint64_t before = mach_absolute_time();
++			const bool idle_stats = virt_idle_stats_period != 0;   /* k27 0166 */
++			uint64_t before = idle_stats ? mach_absolute_time() : 0;
+ #if defined(XNU_VM_GUEST)
+ 			piano_hb_idle_enter(cpu_data_ptr);   /* k27 0141: the boot guard's heartbeat record */
+ #endif
+-			os_atomic_inc(&virt_wfi_entries, relaxed);
+-			os_atomic_inc(&virt_idle_entries, relaxed);
+-			os_atomic_inc(&virt_idle_exit[3], relaxed);
++			if (idle_stats) {
++				os_atomic_inc(&virt_wfi_entries, relaxed);
++				os_atomic_inc(&virt_idle_entries, relaxed);
++				os_atomic_inc(&virt_idle_exit[3], relaxed);
++			}
+ #if HAS_RETENTION_STATE
+ 			arm64_retention_wfi();
+ #else
+@@ -667,7 +673,9 @@ cpu_idle(void)
+ #if defined(XNU_VM_GUEST)
+ 			piano_hb_idle_exit(cpu_data_ptr);   /* k27 0141 */
+ #endif
+-			os_atomic_add(&virt_wfi_ticks, mach_absolute_time() - before, relaxed);
++			if (idle_stats) {
++				os_atomic_add(&virt_wfi_ticks, mach_absolute_time() - before, relaxed);
++			}
+ 		}
+ 
+ #if defined(APPLETYPHOON)
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index 43912d4..9d662fc 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -21,12 +21,19 @@
+  * TLB invalidation then: 16-bit ASIDs, one per address space and broadcast-flushed before reuse (with 8-bit ones address spaces
+  * share an ASID, told apart by per-CPU bookkeeping and core-local flushes: processes read each other's pages after a migration),
+  * and non-global shared-region mappings (pmap.c), whose global entries were also only flushed core-locally. */
++/* piano (k27 0166): the native kernel (XNU_VM_GUEST=0, tooling/kernel/native-make.sh) is Gunyah's primary VM (the HLOS), whose
++ * vCPUs keep one physical CPU each, as Linux/Android rely on for their core-local TLB maintenance (the per-CPU ASID-rollover
++ * flush). Its shared-region entries stay global as on a real Mac, flushed by pmap_switch() when the nested pmap changes. The
++ * VM kernel (crosvm guest, proxy-scheduled vCPUs) keeps the non-global ones. */
+ #ifndef XNU_VM_GUEST_TLB
+-#define XNU_VM_GUEST_TLB 1   /* the piano's k27 is only ever such a guest; here, so assembly (TCR_EL1.AS) agrees with C */
++#if defined(XNU_VM_GUEST) && !XNU_VM_GUEST
++#define XNU_VM_GUEST_TLB 0
++#else
++#define XNU_VM_GUEST_TLB 1
+ #endif
+-#if XNU_VM_GUEST_TLB
+-#define HAS_16BIT_ASID 1
+ #endif
++/* 16-bit ASIDs in every build: one per address space, broadcast-flushed before reuse; here, so assembly (TCR_EL1.AS) agrees with C */
++#define HAS_16BIT_ASID 1
+ #define ARM_ARCH_TIMER
+ #define __ARM_RANGE_TLBI__ 1
+ 
+-- 
+2.55.0
+
