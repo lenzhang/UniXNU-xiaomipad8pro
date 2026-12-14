@@ -482,3 +482,39 @@ def clock_offset(samples):
     Returns (offset such that pad = host + offset, half round trip us)."""
     best = min(samples, key=lambda s: s[2] - s[0])
     return best[1] - (best[0] + best[2]) / 2.0, (best[2] - best[0]) / 2.0
+
+
+# uigpuload (pad/uigpuload.m) log: per-second rows, calibration steps and the summary ("gpuload done ...").
+GPULOAD_RE = re.compile(r"^gpuload (done|calibrate|t=)(.*)$")
+
+
+def _kv(text):
+    out = {}
+    for k, v in re.findall(r"(\w+)=(\S+)", text):
+        try:
+            out[k] = int(v)
+        except ValueError:
+            try:
+                out[k] = float(v)
+            except ValueError:
+                out[k] = v
+    return out
+
+
+def parse_gpuload(text):
+    """{'done': summary dict or None, 'calibrate': [...], 'seconds': [...]} from uigpuload's log; result 'absent' without a summary."""
+    res = {"done": None, "calibrate": [], "seconds": []}
+    for line in (text or "").splitlines():
+        m = GPULOAD_RE.match(line.strip())
+        if not m:
+            continue
+        kind, rest = m.group(1), m.group(2)
+        if kind == "done":
+            res["done"] = _kv(rest)
+        elif kind == "calibrate":
+            res["calibrate"].append(_kv(rest))
+        else:
+            res["seconds"].append(_kv("t=" + rest))
+    res["result"] = res["done"].get("result", "?") if res["done"] else "absent"
+    res["iters"] = (res["done"] or {}).get("iters") or (res["seconds"][-1].get("iters") if res["seconds"] else None)
+    return res

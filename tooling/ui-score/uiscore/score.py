@@ -74,8 +74,9 @@ def build(results, whole=None):
         row(rows, sid, "presented p95 / missed% / latches/s",
             f"{r1(P.percentile(ivs, 95))} / {r1(100.0 * ms / sh) if sh else '-'} / {r1(r['frames']['rate_hz'])}", "", "", "direct",
             r.get("title", ""))
+    busy_drag(rows, R)
     # ---- GPU per frame
-    for sid in ("S2", "S3", "S4", "S5"):
+    for sid in ("S2", "S3", "S3B", "S4", "S5"):
         r = R.get(sid)
         if not r:
             continue
@@ -103,7 +104,7 @@ def build(results, whole=None):
             f"'PianoDpu: recovery:' cumulative line vs the boot baseline; {whole.get('dpu_summary_lines')} 60 s summaries "
             f"(known positive), states {whole.get('dpu_states')}", None if whole.get("dpu_summary_lines") else "no PianoDpu summary line")
     # ---- input to photon
-    for sid, kinds, tgt in (("S3", ["probe-drag"], 50.0), ("S4", ["probe-scroll"], 50.0), ("S6", ["probe-type"], 50.0),
+    for sid, kinds, tgt in (("S3", ["probe-drag"], 50.0), ("S3B", ["probe-drag"], 50.0), ("S4", ["probe-scroll"], 50.0), ("S6", ["probe-type"], 50.0),
                             ("A2", ["probe-key"], 50.0), ("A1", ["probe-scroll"], 50.0)):
         r = R.get(sid)
         if not r:
@@ -198,6 +199,39 @@ def build(results, whole=None):
         if x["verdict"] == "n/a" and x["target"].strip() in ("", " "):
             x["verdict"] = "info"
     return rows
+
+
+def busy_drag(rows, R):
+    """S3B (drag over a busy GPU window): its own rows, never pooled into S3-S5, so the desktop score stays comparable. The load
+    (uigpuload) is the known-positive: without its summary or with no frames the rows are VOID, not a drag without load."""
+    r = R.get("S3B")
+    if not r:
+        return
+    load = (r.get("extra") or {}).get("load") or {}
+    done = load.get("done") or {}
+    void = None
+    if load.get("result") != "ok" or not done.get("frames"):
+        void = f"no GPU load (uigpuload {load.get('result', 'absent')})"
+    elif not r["display_ok"]:
+        void = "display not lit"
+    iv, missed, shown, _ = pooled_intervals(R, [("S3B", ["drag"])])
+    if not iv and not void:
+        void = "no latches in the drag"
+    for p, tgt in ((50, 16.7), (95, 20.0), (99, 33.0)):
+        row(rows, "S3B", f"presented frame p{p} (ms), drag over GPU load", r1(P.percentile(iv, p)), tgt, "<=", "direct",
+            "flip ring latches (the load also composites every frame)", void)
+    row(rows, "S3B", "missed frames (%), drag over GPU load", r1(100.0 * missed / shown) if shown else None, 2.0, "<", "proxy",
+        "60 Hz grid gaps inside active segments", void)
+    alone = r["phases"].get("null-load-only") or {}
+    row(rows, "S3B", "load fps / GPU ms p50 / p95 / iters / latches/s load only",
+        f"{r1(done.get('fps'))} / {r1(done.get('gpu_ms_p50'))} / {r1(done.get('gpu_ms_p95'))} / {done.get('iters', '-')} / "
+        f"{r1(alone.get('rate_hz'))}", "", "", "direct", "uigpuload summary; pass --gpuload-iters to repeat the same work", void)
+    s3 = R.get("S3")
+    if s3 and not void:
+        iv3, _, _, _ = pooled_intervals(R, [("S3", ["drag"])])
+        if iv3:
+            row(rows, "S3B", "drag p95 over load minus S3 p95 (ms)", r1(P.percentile(iv, 95) - P.percentile(iv3, 95)), "", "", "direct",
+                "the cost of the busy window (REVIEW #7)")
 
 
 def video_void(fs, period_ms):

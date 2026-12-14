@@ -7,7 +7,8 @@ import shlex
 import time
 
 from . import content
-from .pad import now_us
+from . import parsers as P
+from .pad import PAD_DIR, now_us
 from .runner import MEDIA, P60, AERIAL_DIR, STORE
 
 AERIAL_A = "4C108785-A7BA-422E-9C79-B0129F1D5550"   # Tahoe Day
@@ -63,51 +64,84 @@ def s1_idle_static(run, seconds=25):
             time.sleep(seconds)
 
 
+def finder_drag(run, m, seconds):
+    """S3's drag: a Finder window grabbed by its title bar, circles for `seconds` (phase "drag"), a hold, 15 probe drags, closed."""
+    rec = run.launch(m, "Finder", ["-a", "Finder", "/System/Library"], "window")
+    time.sleep(1.5)
+    w = run.windows("Finder")
+    if not w:
+        m.note("no Finder window")
+        return
+    _, x, y, ww, hh = w[0]
+    grabbed = False
+    for fx, dy in ((0.5, 12), (0.62, 12), (0.5, 26), (0.3, 8)):
+        run.mouse_to(x + int(ww * fx), y + dy)
+        run.hid.button(True)
+        for _ in range(8):
+            run.hid.drag_step(5, 0)
+            time.sleep(0.01)
+        run.hid.button(False)
+        time.sleep(0.4)
+        w2 = run.windows("Finder")
+        if w2 and (w2[0][1], w2[0][2]) != (x, y):
+            grabbed = True
+            _, x, y, ww, hh = w2[0]
+            m.extra["grab_point"] = [fx, dy]
+            break
+    m.extra["grabbed"] = grabbed
+    if not grabbed:
+        m.note("could not grab a Finder title bar; drag phase measures pointer drags only")
+    run.hid.button(True)
+    with m.phase("drag"):
+        t_end = time.time() + seconds
+        k = 0
+        while time.time() < t_end:
+            a0, a1 = 2 * math.pi * k / 90, 2 * math.pi * (k + 1) / 90
+            dx = int(round(160 * (math.cos(a1) - math.cos(a0))))
+            dy = int(round(160 * (math.sin(a1) - math.sin(a0))))
+            m.event(run.hid.drag_step(dx, dy, kind="drag"), "drag")
+            time.sleep(0.008)
+            k += 1
+    with m.phase("null-drag-hold"):
+        time.sleep(1.5)
+    for i in range(15):
+        m.event(run.hid.drag_step(14 if i % 2 == 0 else -14, 0, kind="probe-drag"), "probe-drag")
+        time.sleep(0.4)
+    run.hid.button(False)
+    run.hid.key("cmd+w")
+
+
 def s3_window_drag(run, seconds=20):
     with run.measure("S3", procs=["Finder"], title="window drag (Finder, circles)") as m:
-        rec = run.launch(m, "Finder", ["-a", "Finder", "/System/Library"], "window")
-        time.sleep(1.5)
-        w = run.windows("Finder")
-        if not w:
-            m.note("no Finder window")
-            return
-        _, x, y, ww, hh = w[0]
-        grabbed = False
-        for fx, dy in ((0.5, 12), (0.62, 12), (0.5, 26), (0.3, 8)):
-            run.mouse_to(x + int(ww * fx), y + dy)
-            run.hid.button(True)
-            for _ in range(8):
-                run.hid.drag_step(5, 0)
-                time.sleep(0.01)
-            run.hid.button(False)
-            time.sleep(0.4)
-            w2 = run.windows("Finder")
-            if w2 and (w2[0][1], w2[0][2]) != (x, y):
-                grabbed = True
-                _, x, y, ww, hh = w2[0]
-                m.extra["grab_point"] = [fx, dy]
-                break
-        m.extra["grabbed"] = grabbed
-        if not grabbed:
-            m.note("could not grab a Finder title bar; drag phase measures pointer drags only")
-        run.hid.button(True)
-        with m.phase("drag"):
-            t_end = time.time() + seconds
-            k = 0
-            while time.time() < t_end:
-                a0, a1 = 2 * math.pi * k / 90, 2 * math.pi * (k + 1) / 90
-                dx = int(round(160 * (math.cos(a1) - math.cos(a0))))
-                dy = int(round(160 * (math.sin(a1) - math.sin(a0))))
-                m.event(run.hid.drag_step(dx, dy, kind="drag"), "drag")
-                time.sleep(0.008)
-                k += 1
-        with m.phase("null-drag-hold"):
-            time.sleep(1.5)
-        for i in range(15):
-            m.event(run.hid.drag_step(14 if i % 2 == 0 else -14, 0, kind="probe-drag"), "probe-drag")
-            time.sleep(0.4)
-        run.hid.button(False)
-        run.hid.key("cmd+w")
+        finder_drag(run, m, seconds)
+
+
+GPULOAD = "uigpuload"
+
+
+def s3b_busy_drag(run, seconds=20, iters=0, target_ms=6.0, passes=2, fraction=0.85):
+    """S3B: S3's drag over a busy GPU window (private REVIEW 20261214 #7: a flip that waits for the GPU's newest fence also waits
+    for other clients' work). uigpuload (pad/uigpuload.m) draws a window of `fraction` of the screen every frame, calibrated in its
+    first 2 s to `target_ms` of GPU time per frame (iters 0) or with fixed `iters`; Finder opens over it and is dragged as in S3.
+    The load's own fps / GPU ms / iters go to extra['load']; without its window the scenario still runs and says so."""
+    log = f"{PAD_DIR}/gpuload-S3B.log"
+    with run.measure("S3B", procs=["Finder", GPULOAD], title="window drag over a busy GPU window (Finder over uigpuload)") as m:
+        run.quit_app(GPULOAD)
+        run.pad.asuser(f"/bin/rm -f {log}; /usr/bin/nohup {PAD_DIR}/{GPULOAD} run {int(seconds) + 25} {log} {passes} {iters} "
+                       f"{fraction} {target_ms} </dev/null >/dev/null 2>&1 &")
+        rec = P.parse_launch(run.probe(f"waitwin {GPULOAD} 15000", timeout=45)) or {"result": "unparsed"}
+        m.extra["load_window"] = rec
+        if rec.get("result") != "ok":
+            m.note(f"no {GPULOAD} window (result {rec.get('result')}): the drag runs without the load")
+        time.sleep(2.5)   # the load's calibration (2 s)
+        with m.phase("null-load-only"):
+            time.sleep(2.0)
+        finder_drag(run, m, seconds)
+        run.quit_app(GPULOAD)
+        load = P.parse_gpuload(run.pad.run(f"/bin/cat {log} 2>/dev/null").stdout)
+        m.extra["load"] = load
+        if load["result"] != "ok":
+            m.note(f"{GPULOAD} summary: {load['result']}")
 
 
 def s4_scroll(run, seconds=8):
