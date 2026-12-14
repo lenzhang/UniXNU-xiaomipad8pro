@@ -544,6 +544,14 @@ static void odd_offsets(void)
            "doublewords)\n", arena_accesses, arena_bytes[1], arena_bytes[4], arena_bytes[8]);
 }
 
+/* The child ends its own fault: a caught signal exits at once. An uncaught one becomes a crash, and the crash goes through the
+ * host's crash reporter before the parent's waitpid returns; on 2026-12-15 two KC lanes waited 50 min on a child parked in that
+ * delivery (ReportCrash restarting). */
+static void child_signal(int sig)
+{
+    _exit(128 + sig);
+}
+
 /* The checks themselves catch what they are for: a direct read of the arena faults, an unaligned word is refused. */
 static int child_fails(void (*body)(void))
 {
@@ -554,6 +562,10 @@ static int child_fails(void (*body)(void))
     if (!pid) {
         FILE *quiet = freopen("/dev/null", "w", stderr);
         (void)quiet;
+        static const int faults[] = {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGABRT, SIGFPE};
+        for (size_t i = 0; i < sizeof faults / sizeof faults[0]; i++) {
+            signal(faults[i], child_signal);
+        }
         body();
         _exit(0);
     }

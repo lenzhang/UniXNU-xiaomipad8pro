@@ -33,6 +33,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -56,8 +57,25 @@ def build(out, name, sources, extra=()):
     return exe
 
 
+# A host test binary that does not finish within this time fails instead of holding its caller (a KC lane) forever.
+TEST_TIMEOUT = int(os.environ.get('PIANO_HOST_TEST_TIMEOUT', '900'))
+
+
 def run(exe, *args):
-    result = subprocess.run([str(exe), *map(str, args)], capture_output=True, text=True)
+    # Own process group: a timeout ends the binary and every child it forked (a child keeps the output pipes open).
+    process = subprocess.Popen([str(exe), *map(str, args)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                               start_new_session=True)
+    try:
+        stdout, stderr = process.communicate(timeout=TEST_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout, stderr = process.communicate()
+        print((stdout + stderr).strip())
+        sys.exit(f'FAIL: {exe.name} timed out after {TEST_TIMEOUT} s')
+    result = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
     text = (result.stdout + result.stderr).strip()
     print(text)
     if result.returncode or not text or not text.splitlines()[-1].startswith('PASS'):
