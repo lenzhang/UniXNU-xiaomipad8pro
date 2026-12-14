@@ -1,14 +1,14 @@
 # AWDL on PianoWifi: milestone M0, the `awdl0` control plane
 
 Status: M0 is host-built and host-tested; no tablet run yet (the RAM boot with `piano-wifi-awdl=1` is the next gate).
-Design authority: `private/host-checks/20261215-apple-services/REA-awdl-port-design-1215-agy.md` (sections 1, 2.1, 2.3, 3, 4).
+Design authority: the AWDL port design analysis of 2026-12-15 (kept with the maintainer's host-check notes; sections 1, 2.1, 2.3, 3, 4 and the M0 definition in 4c).
 M1 (on-air discovery: P2P_DEVICE vdev, ROC, PSF/MIF, MO RX) and M2 (unicast data, 5 GHz escalation, BT channel-6 clamp) are not here.
 
 ## Why
 
 Stock `wifip2pd`/`sharingd`/`mDNSResponder` on macOS 27.3 need a BSD interface `awdl0` that is an Apple80211 *virtual interface*
 (`IO80211VirtualInterfaceRole = "AirLink"`, not `"AWDL"`: `IO80211SkywalkInterface::setInterfaceRole`, role 6) with the IOUC event pipe.
-Without it `sharingd` logs `Failed to initialize nw_interface, defaulting to loopback` (`host-checks/20261210-unleash/owner-fb-20261213-155708/pad1-airdrop.txt`).
+Without it `sharingd` logs `Failed to initialize nw_interface, defaulting to loopback` (the pad1 AirDrop capture of 2026-12-13).
 M0 brings that control plane up with a loopback RF stub: it answers the daemons, posts the sync-state and channel-sequence events, and sends nothing on the air.
 
 ## Switch
