@@ -1164,6 +1164,27 @@ stock skin steps of §14/§15 as the limiting skin curve; the silicon rules stay
   The GPU pack cap steps at 50/52/54/56/58 °C and composes with the skin cap in every Energy Mode.
   [Profile selection, GPU rungs and stock comparison](gpu-dvfs-thermal.md#docked-and-mobile-skin-bands)
 
+### CPU junction ladder = step_wise (2026-12-15)
+
+`Governor::thermal`'s ladder path (both CPU clusters; the default when `machdep.piano_cpufreq_prop_junction=0`, with the proportional loop unchanged) now mirrors Linux/Android `step_wise` per sensor poll instead of trend-blind 50 ms step-downs and `riseMs`/bridge-band cool dwells. Per-domain telemetry appends `lad_dn`, `lad_up`, `lad_clr`, and `lad_trip` right after `hot_dC` in `machdep.piano_cpufreq_state`. Host coverage: [stepwise_host.cpp](../../package/PianoThermal/tests/stepwise_host.cpp).
+
+| # | Linux / Android (`drivers/thermal`, behaviour only) | PianoThermal (`package/PianoThermal`) | Before | Decision |
+|---|---|---|---|---|
+| 1 | 95 °C trip, 8 °C hysteresis (Android DT cpu0/cpu6 emergency trips) | Trip 95 °C (`Cluster.h:33`), release 87 °C (`Cluster.h:33,:41`) or 92 °C cool recovery (`Cluster.h:53`) | same / justified | Unchanged |
+| 2 | Throttled at/over threshold; threshold is trip before crossing, trip − hysteresis after (`thermal_core.c:376-388`, `gov_step_wise.c:83`) | Tripped state set at `hotExcessDeci >= 0`, cleared only by row 8 (`Governor.h:509-531`) | different | Adopted |
+| 3 | Per-poll trend from current vs previous zone temperature: rising, falling, or stable (`thermal_helpers.c:25-40`) | Trend of `ThermalInput::hottestDeci` against the governor's previous valid poll; none = unknown (`Governor.h:505-508`) | missing | Adopted |
+| 4 | First evaluation over threshold steps down one cooling state regardless of trend (`gov_step_wise.c:46-51`) | First trip crossing or unknown trend at/over trip steps one level down (`Governor.h:510-516`) | same | Kept |
+| 5 | Throttled and rising steps down one state per poll (`gov_step_wise.c:53-55`) | At/over trip (`hotExcessDeci >= 0`) and rising: one level down per poll, no 50 ms minimum; tripped under the trip and rising: hold (`Governor.h:512-516`) | different | Adopted over trip; hold under trip (deliberate: trip stays the bound under bursty light load) |
+| 5b | None in `step_wise` (Android relies on LMh and a 105 °C daemon trip behind it) | Backstop at `hotExcessDeci >= 50` (trip + 5 °C): one level down per poll regardless of trend (`Governor.h:512-516`) | missing | Added (prevents sensor noise stalling above the trip; never stacks with row 5) |
+| 6 | Throttled and falling steps up one state per poll while keeping at least one state of throttling (`gov_step_wise.c:63-66`) | Tripped and falling (at/over release): one level up per poll, capped at `top - 1` at/over the trip and up to `top` under the trip (`Governor.h:517-523,:532-537`) | missing | Adopted; band rises to `top` (deliberate: plateaus under 95 °C stay uncapped; release point only clears tripped) |
+| 7 | Throttled and stable holds (`gov_step_wise.c:76`) | Tripped and stable holds (`Governor.h:509-537`) | different | Adopted |
+| 8 | Below threshold and falling clears the cap at once (`gov_step_wise.c:67-73`) | Tripped, `releaseExcessDeci < 0`, and falling: restore `top` and clear tripped at once (`Governor.h:526-531`) | different | Adopted (replaces `riseMs` cool dwell and bridge band) |
+| 9 | Below threshold and rising/stable keeps target (`gov_step_wise.c:76`) | Tripped, under release, rising/stable/unknown: hold until the next falling poll clears (`Governor.h:526-531`) | different | Adopted |
+| 10 | 4 ms passive polling while crossed (`thermal_core.c:291-294`) | 5 ms fast poll within 10 °C of a trip or while limited (`Cluster.h:168-176`) | same | Unchanged (one step per `thermal()` call) |
+| 11 | Per-zone instances; cooling device takes deepest target (`thermal_helpers.c:166-178`) | One ladder per cluster on the hottest `cpu-*` sensor (`Cluster.h:60-80`) | different, justified | Unchanged |
+| 12 | Cooling state *n* maps to the *n*-th OPP below top (`cpufreq_cooling.c:473-488`) | One OPP level per step (`Governor.h:514,:520,:534`) | same | Unchanged |
+| 13 | Critical/hot trips handled outside `step_wise` (`gov_step_wise.c:132-135`) | Invalid reading or cut forces slowest level at once (`Governor.h:499-504`) with tripped kept set for rows 6/8 recovery | same intent | Kept |
+
 ## Fix-image gate
 
 **HOLD (OWNER-1037).** The audit is host-only. Live System Settings propagation on AC and battery, ADC and TSENS recovery on
