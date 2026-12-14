@@ -156,7 +156,10 @@ echo "plugin: $P/plugin/NativeAdrenoMetalPlugin.mm + ${#PLUGIN_PATCHES[@]} patch
 
 EXTRA_OBJECTS=()
 if [ ${#DIRECT_LINK[@]} -gt 0 ]; then
-  cp "$DIRECT"/*.inc "$DIRECT/DirectMetal.mm" "$O/plugin/"
+  cp "$DIRECT"/*.inc "$DIRECT/DirectMetal.mm" "$DIRECT/DirectFailureAccounting.hpp" "$DIRECT/DirectFailureAccounting.cpp" "$O/plugin/"
+  compile_file "$O/plugin/DirectFailureAccounting.cpp" "$O/plugin/direct-failure-accounting.o" \
+    -Wexit-time-destructors -Werror=exit-time-destructors
+  EXTRA_OBJECTS+=("$O/plugin/direct-failure-accounting.o")
   python3 "$DIRECT/extract-source-compiler.py" "$U/NativeBridgeMetalFrontend.mm" "$O/plugin/DirectSourceCompiler.inc"
   compile_file "$O/plugin/DirectMetal.mm" "$O/plugin/direct-metal.o" \
     -Wno-protocol -Wno-incomplete-implementation -Wno-objc-protocol-property-synthesis -Wno-objc-protocol-method-implementation
