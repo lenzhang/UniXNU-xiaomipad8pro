@@ -2466,7 +2466,24 @@ extern "C" int piano_video_native_frame_release(uint32_t sid,native::Frame *fram
 }
 // ------------------------------------------------------------------------------------------------ direct output (VideoDirect.h)
 namespace {
-uint64_t directKey(uint32_t surfaceID, uint64_t bytes) { return (uint64_t(surfaceID) << 32 | uint32_t(bytes >> 12)) | 1ull << 63; }
+uint64_t directKey(const uint64_t *pages, unsigned count, uint64_t bytes)
+{
+  uint64_t h = 0xcbf29ce484222325ull ^ bytes;
+  h *= 0x9e3779b185ebca87ull;
+  h ^= uint64_t(count);
+  h *= 0x9e3779b185ebca87ull;
+  for (unsigned i = 0; i < count; ++i) {
+    h ^= pages[i] + 0x9e3779b97f4a7c15ull;
+    h = (h << 13) | (h >> 51);
+    h *= 0x9e3779b185ebca87ull;
+  }
+  h ^= h >> 30;
+  h *= 0xbf58476d1ce4e5b9ull;
+  h ^= h >> 27;
+  h *= 0x94d049bb133111ebull;
+  h ^= h >> 31;
+  return h | (1ull << 63);
+}
 void directDrop(DirectTarget &t)
 {
   if (t.map) t.map->release();
@@ -2638,35 +2655,59 @@ extern "C" int piano_video_native_output_arm(uint32_t sid, uint64_t token, IOMem
     memory->retain();
     if (memory->prepare() != kIOReturnSuccess) { memory->release(); ++gDirectStats.refusedMemory; break; }
     const unsigned pages = unsigned(bytes / 4096);
+    bool ok = pages != 0;
+    for (unsigned i = 0; ok && i < pages; ) {
+      IOByteCount length = 0;
+      const uint64_t pa = memory->getPhysicalSegment(uint64_t(i) * 4096, &length, kIOMemoryMapperNone);
+      if (length < 4096 || (pa & 4095)) { ok = false; break; }
+      const uint64_t segPages = length / 4096;
+      const unsigned run = segPages < pages - i ? unsigned(segPages) : pages - i;
+      for (unsigned j = 0; j < run; ++j) o.directPages[i + j] = pa + uint64_t(j) * 4096;
+      i += run;
+    }
+    if (!ok) { memory->complete(); memory->release(); ++gDirectStats.refusedMemory; break; }
     uint64_t sample[4];
     const unsigned at[4] = {0, pages / 3, 2 * (pages / 3), pages - 1};
-    for (unsigned i = 0; i < 4; ++i) sample[i] = memory->getPhysicalSegment(uint64_t(at[i]) * 4096, nullptr, kIOMemoryMapperNone);
-    const uint64_t key = directKey(surfaceID, bytes);
+    for (unsigned i = 0; i < 4; ++i) sample[i] = o.directPages[at[i]];
+    const uint64_t key = directKey(o.directPages, pages, bytes);
     const int chosen = o.slots.choose(key, slots, busy);
     if (chosen < 0) { memory->complete(); memory->release(); ++gDirectStats.refusedMemory; break; }
     DirectTarget &t = o.targets[chosen];
+    session::Buffer *b = l.find(session::Raw, unsigned(chosen));
+    auto &table = directTable(o);
+    // Slot identity is the physical layout (not surfaceID): 4 samples prefilter, then every page must match the slot's leaves.
+    bool same = o.slots.identity[chosen] == key && t.memory && t.bytes == bytes && t.pages == pages &&
+                b && table.cpu && !memcmp(t.sample, sample, sizeof sample);
+    if (same) {
+      const unsigned leafStart = table.leaf(b->iova());
+      const unsigned leafCap = table.pageCount * 512;
+      if (leafStart > leafCap || pages > leafCap - leafStart) {
+        same = false;
+      } else {
+        for (unsigned i = 0; i < pages; ++i) {
+          const uint64_t pa = o.directPages[i];
+          if (!pa || (pa & ~vsmmu::kOutMask) || table.cpu[leafStart + i] != vsmmu::pageDesc(pa)) {
+            same = false;
+            break;
+          }
+        }
+      }
+    }
     bool fresh = false;
-    if (o.slots.identity[chosen] == key && t.memory && t.bytes == bytes && !memcmp(t.sample, sample, sizeof sample)) {
-      // The same destination again (a pool reuses a few surfaces): its frames are already under this slot and wired.
+    if (same) {
+      // The same physical layout again (pool-recycled frames, even under a new surfaceID): already mapped, wired and clean.
       memory->complete(); memory->release();
       ++gDirectStats.reuses;
     } else {
-      bool ok = true;
-      for (unsigned i = 0; ok && i < pages; ++i) {
-        IOByteCount length = 0;
-        o.directPages[i] = memory->getPhysicalSegment(uint64_t(i) * 4096, &length, kIOMemoryMapperNone);
-        ok = length >= 4096 && !(o.directPages[i] & 4095);
-      }
-      session::Buffer *b = l.find(session::Raw, unsigned(chosen));
       unsigned first = 0, leaves = 0;
-      IOMemoryMap *map = ok ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
+      IOMemoryMap *map = b ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
       if (!map || map->getLength() < bytes || !b) {
         if (map) map->release();
         memory->complete(); memory->release();
         ++gDirectStats.refusedMemory;
         break;
       }
-      const bool retargeted = session::retargetRaw(directTable(o), l, *b, o.mem.arena.arenaPages, o.directPages, pages, &first, &leaves);
+      const bool retargeted = session::retargetRaw(table, l, *b, o.mem.arena.arenaPages, o.directPages, pages, &first, &leaves);
       if (!leaves) {
         // Validation failed before touching the table. The old mapping is still valid.
         map->release(); memory->complete(); memory->release();
