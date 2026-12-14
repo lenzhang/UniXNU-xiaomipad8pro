@@ -657,7 +657,8 @@ def main():
             pad_replacements.update({ROOT + '.adt': new_adt, MENU: new_menu})
             print(f'PASS {pad}: forward menu ({VALIDATION_DISABLES}), ADT piano-oryon-prime-pull=1 '
                   f'piano-cpufreq-schedutil=1 piano-vm-mthp64k={args.mthp_mode}'
-                  + (f' piano-cpuidle={args.cpuidle}' if args.cpuidle is not None else '') + f', Path B handoff {len(handoff)} bytes '
+                  + (f' piano-cpuidle={args.cpuidle}' if args.cpuidle is not None else '')
+                  + ''.join(f' {k}={v}' for k, v in (SWEEP_ARGS.items() if args.step >= SWEEP_STEP else ())) + f', Path B handoff {len(handoff)} bytes '
                   f'(binding {nvram_meta["binding_sha256"][:16]})', flush=True)
         layout, extents, unchanged = replace(Fat32Image, old_esp, image, old_meta['files'], pad_replacements)
         added = {}
