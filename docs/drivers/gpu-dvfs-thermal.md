@@ -158,12 +158,14 @@ soak expiry, but retains the short heartbeat lease and sticky fault latch.
 
 | Fullopp die/XO condition | Action in the guard |
 | --- | --- |
-| Raw GPU ≥ 95 °C or filtered GPU ≥ 95 °C, while running and healthy | Step down one GMU level per ≥ 500 ms, down to level 3. Filter update is one-quarter of the difference at each eligible round. A late round does not catch up with multiple drops. |
+| Filtered GPU ≥ 95 °C, while running and healthy | Step down one GMU level per ≥ 500 ms, down to level 3. The filter takes one quarter of the difference to the reading, rounded toward it, at each eligible round. A late round does not catch up with multiple drops. |
 | Healthy, running, valid skin, raw < 95 °C and filtered ≤ 90 °C | Recover one level after 2 s continuously cool, up to the qualified top, still under skin/external limits. |
 | Raw GPU ≥ 100 °C; incomplete/implausible GPU sample; stale/invalid msm or quiet; expired heartbeat | Revoke high operation; sensor/temperature faults use the low transaction and sticky qualification path. Cooling alone does not re-arm high levels for that boot. |
 | Any valid raw GPU zone ≥ 105 °C | Independent unsafe exit, before board lookup/filter/HFI. It is not the ordinary soft ladder. |
 | XO ≥ 78 °C / release < 70 °C | Cap to level 9/734 MHz or a lower skin/die cap. |
 | Valid XO ≥ 90 °C | Hard guard exit. Legacy msm 62/65 °C and quiet 37/40 °C hold/exit thresholds do not apply in fullopp. |
+
+Since 2026-12-15 the fullopp soft ladder enters on the filtered value alone, and the filter rounds toward its reading. Before, the down-step also took a single raw round (`raw ≥ 95 °C || filtered ≥ 95 °C`) while the release needs the filter at or below 90 °C for 2 s, and the truncating quarter-step froze 3/16 °C short of a steady reading (15197 under 950 × 16 at 95.0 °C, 14403 over 900 × 16 at 90.0 °C). In the four Geekbench 7.1 Metal runs behind the change the filter reached 95.0 °C in 0 of 904 guard samples (maximum 94.8 °C), yet 88 of them sat at 1050 or 967 MHz with `why=ladder`: 100–200 ms raw spikes of 95–98 °C stepped the ladder down and the filtered release held it there for the rest of the workload. Now a 1- or 2-round spike of 97.2 °C from a settled 92.0 °C peaks at 93.3–94.3 °C in the filter and steps nothing; a sustained 95.0 °C converges to 950 × 16 exactly and steps on that round, then once per 500 ms; a sustained 90.0 °C converges to 900 × 16 exactly and the ladder recovers after the 2 s dwell. The non-fullopp R3b-607 line keeps its raw entry, and the hard exits stay raw and single-sample whatever the filter holds: 100.0 °C is the guard exit and 105.0 °C the halt. Host coverage: `softLadderIgnoresTransientRawSpikeAndConverges` in [test_a830r3b.cpp](../../package/PianoA830/adreno830/tests/test_a830r3b.cpp) and `testSoftLadderFiltered` in [test_gpu_dvfs_thermal.cpp](../../package/PianoA830/board/tests/test_gpu_dvfs_thermal.cpp).
 
 These are software conditions, not guaranteed physical response deadlines. The daily path explicitly disables the
 qualification-only five-second protection-deadline unsafe exit (`A830Qualification::deadlineMissed`); the raw-105 exit
