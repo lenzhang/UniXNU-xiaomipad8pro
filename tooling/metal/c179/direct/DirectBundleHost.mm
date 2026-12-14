@@ -1034,6 +1034,480 @@ void windowCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view s
             done.dependencyBarriers == after.dependencyBarriers + 441, "sliding prefix or WAW barrier lost");
 }
 
+uint32_t expectedChainAcc(uint32_t seed, uint32_t steps)
+{
+    uint32_t acc = seed;
+    for (uint32_t i = 0; i < steps; ++i)
+        acc = acc * 1664525u + (i ^ 0x9e3779b9u) + 1013904223u;
+    return acc;
+}
+
+uint64_t fnv1aHost(const uint8_t* bytes, size_t count)
+{
+    uint64_t hash = UINT64_C(0xcbf29ce484222325);
+    for (size_t i = 0; i < count; ++i)
+        hash = (hash ^ bytes[i]) * UINT64_C(0x100000001b3);
+    return hash;
+}
+
+std::vector<DirectHostFenceEvent> readFenceEvents()
+{
+    auto fn = symbol<decltype(&piano_phase3_host_events)>("piano_phase3_host_events");
+    const size_t n = fn(nullptr, 0);
+    std::vector<DirectHostFenceEvent> out(n);
+    if (n)
+        fn(out.data(), n);
+    return out;
+}
+
+void depthPrefixCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view scenario)
+{
+    const bool depth1 = scenario == "depth1-drain";
+    const bool depth2 = scenario == "depth2-prefix";
+    const bool depth2Timeout = scenario == "depth2-prefix-timeout";
+    const bool depth4Default = scenario == "depth4-default-stream";
+    auto queue = [device newCommandQueue];
+    auto pipeline = [device newComputePipelineStateWithFunction:[shaders newFunctionWithName:@"gb_fluid"] error:nil];
+    require(pipeline != nil, "create gb_fluid pipeline for depth prefix test");
+    auto recordStream = symbol<decltype(&piano_phase3_host_record_stream)>("piano_phase3_host_record_stream");
+    auto setCompletion = symbol<decltype(&piano_phase3_host_completion)>("piano_phase3_host_completion");
+
+    constexpr unsigned chunkSize = 64;
+    if (depth2Timeout) {
+        auto releases = std::make_shared<std::atomic<unsigned>>(0);
+        auto cb = [queue commandBuffer];
+        @autoreleasepool {
+            void* pages = mmap(nullptr, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            require(pages != MAP_FAILED, "allocate depth-2 timeout import");
+            auto imported = [device newBufferWithBytesNoCopy:pages length:16384 options:shared
+                deallocator:^(void* ptr, NSUInteger len) {
+                    ++*releases;
+                    munmap(ptr, len);
+                }];
+            auto dst = [device newBufferWithLength:512 options:shared];
+            require(imported && dst, "depth-2 timeout buffers");
+            auto encoder = [cb computeCommandEncoder];
+            [encoder setComputePipelineState:pipeline];
+            [encoder setBuffer:imported offset:0 atIndex:0];
+            [encoder setBuffer:dst offset:0 atIndex:1];
+            for (unsigned i = 0; i < 3 * chunkSize; ++i)
+                [encoder dispatchThreadgroups:MTLSizeMake(i + 1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [encoder endEncoding];
+        }
+        const auto before = readStats();
+        recordStream(true);
+        [cb commit];
+        [cb waitUntilCompleted];
+        const auto events = readFenceEvents();
+        recordStream(false);
+        const auto after = readStats();
+        require(cb.status == MTLCommandBufferStatusError, "depth-2 prefix timeout did not fail command buffer");
+        require(cb.error && [cb.error.localizedDescription containsString:@"Direct compute prefix timed out"],
+                "depth-2 prefix timeout did not report prefix wait timeout");
+        require(events.size() == 3 && !events[0].isWait && !events[1].isWait &&
+                events[2].isWait && events[2].timedOut &&
+                events[2].fence == events[0].fence && events[2].tailFence == events[1].fence &&
+                events[2].fence != events[2].tailFence &&
+                events[2].inFlightBefore == 2 && events[2].inFlightAfter == 2 && events[2].retired == 0,
+                "depth-2 prefix timeout did not wait on previous fence before IB3");
+        require(after.compute == before.compute + 2 && after.waits == before.waits + 1 &&
+                after.retired == before.retired && after.peakInFlight == 2 && releases->load() == 0,
+                "depth-2 prefix timeout submitted IB3 or released unretired import");
+        auto follow = [queue commandBuffer];
+        auto enc = [follow computeCommandEncoder];
+        [enc setComputePipelineState:pipeline];
+        [enc setBuffer:[device newBufferWithLength:512 options:shared] offset:0 atIndex:0];
+        [enc setBuffer:[device newBufferWithLength:512 options:shared] offset:0 atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc endEncoding];
+        [follow commit];
+        [follow waitUntilCompleted];
+        require(follow.status == MTLCommandBufferStatusError && readStats().compute == after.compute,
+                "depth-2 prefix timeout did not latch connection loss");
+        puts("Depth-2 prefix wait timed out on previous fence, retained import and latched connection loss");
+        return;
+    }
+
+    static std::vector<unsigned> gChainExec;
+    static bool gChainCheckDep = false;
+    auto installChain = [&](unsigned steps, bool checkDep) {
+        gChainExec.assign(steps, 0);
+        gChainCheckDep = checkDep;
+        setCompletion(+[](const detail::MockDispatch& dispatch) {
+            require(dispatch.groups[0] >= 1, "missing dependent step id");
+            const uint32_t step = dispatch.groups[0] - 1;
+            require(step < gChainExec.size(), "dependent step id out of range");
+            require(gChainExec[step] == 0, "dependent dispatch executed more than once");
+            ++gChainExec[step];
+            require(dispatch.arguments[0].bytes.size() >= 8 && dispatch.arguments[1].bytes.size() >= 8,
+                    "dependent chain buffer too small");
+            uint32_t inWords[2]{};
+            std::memcpy(inWords, dispatch.arguments[0].bytes.data(), sizeof(inWords));
+            require(inWords[1] == step, "dependent dispatch ran out of FIFO order");
+            uint32_t outWords[2]{
+                inWords[0] * 1664525u + (step ^ 0x9e3779b9u) + 1013904223u,
+                step + 1,
+            };
+            std::memcpy(dispatch.arguments[1].bytes.data(), outWords, sizeof(outWords));
+            if (gChainCheckDep && (step % chunkSize) != 0)
+                require(dispatch.dependency_barrier && !dispatch.pipelined,
+                        "dependent serial chain lost dependency barrier");
+        });
+    };
+
+    auto initPair = [&](id<MTLBuffer> bufA, id<MTLBuffer> bufB, uint32_t seed) {
+        std::memset(bufA.contents, 0, bufA.length);
+        std::memset(bufB.contents, 0, bufB.length);
+        auto* words = static_cast<uint32_t*>(bufA.contents);
+        words[0] = seed;
+        words[1] = 0;
+    };
+
+    auto encodeRange = [&](id<MTLComputeCommandEncoder> enc, id<MTLBuffer> bufA, id<MTLBuffer> bufB,
+                           unsigned firstStep, unsigned count) {
+        [enc setComputePipelineState:pipeline];
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned step = firstStep + i;
+            id<MTLBuffer> src = (step % 2 == 0) ? bufA : bufB;
+            id<MTLBuffer> dst = (step % 2 == 0) ? bufB : bufA;
+            [enc setBuffer:src offset:0 atIndex:0];
+            [enc setBuffer:dst offset:0 atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake(step + 1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
+    };
+
+    auto checkChainOutput = [&](id<MTLBuffer> finalBuf, uint32_t seed, unsigned steps, const char* msg) {
+        for (unsigned i = 0; i < steps; ++i)
+            require(gChainExec[i] == 1, "dependent step did not execute exactly once");
+        uint32_t words[2]{};
+        std::memcpy(words, finalBuf.contents, sizeof(words));
+        require(words[0] == expectedChainAcc(seed, steps) && words[1] == steps, msg);
+    };
+
+    auto bufA = [device newBufferWithLength:512 options:shared];
+    auto bufB = [device newBufferWithLength:512 options:shared];
+    auto mirror = [device newBufferWithLength:512 options:shared];
+    require(bufA && bufB && mirror, "allocate depth prefix test buffers");
+
+    if (depth4Default) {
+        recordStream(true);
+        // Part 1: 8 IBs (512 dependent dispatches) at default depth 4 -> waits on f3, f6, f8.
+        constexpr uint32_t seed1 = 0x13572468u;
+        constexpr unsigned steps1 = 8 * chunkSize;
+        initPair(bufA, bufB, seed1);
+        installChain(steps1, true);
+        auto cb1 = [queue commandBuffer];
+        auto enc1 = [cb1 computeCommandEncoder];
+        encodeRange(enc1, bufA, bufB, 0, steps1);
+        [enc1 endEncoding];
+        finish(cb1);
+        setCompletion(nullptr);
+        checkChainOutput(bufA, seed1, steps1, "depth-4 default 8-IB chain output mismatch");
+
+        const auto ev1 = readFenceEvents();
+        require(ev1.size() == 11, "depth-4 default 8-IB expected 8 submits and 3 waits");
+        for (size_t i : {0u, 1u, 2u, 3u, 5u, 6u, 7u, 9u})
+            require(!ev1[i].isWait && ev1[i].ibBytes > 0, "expected submit with captured PM4 IB");
+        require(ev1[4].isWait && ev1[4].fence == ev1[2].fence && ev1[4].tailFence == ev1[3].fence &&
+                ev1[4].inFlightBefore == 4 && ev1[4].retired == 3 && ev1[4].inFlightAfter == 1,
+                "depth-4 default first prefix wait did not retire f1..f3");
+        require(ev1[8].isWait && ev1[8].fence == ev1[6].fence && ev1[8].tailFence == ev1[7].fence &&
+                ev1[8].inFlightBefore == 4 && ev1[8].retired == 3 && ev1[8].inFlightAfter == 1,
+                "depth-4 default second prefix wait did not retire f4..f6");
+        require(ev1[10].isWait && ev1[10].fence == ev1[9].fence && ev1[10].tailFence == ev1[9].fence &&
+                ev1[10].inFlightBefore == 2 && ev1[10].retired == 2 && ev1[10].inFlightAfter == 0,
+                "depth-4 default final drain did not retire f7..f8");
+
+        // Part 2: 4 IBs (256 dependent dispatches) + 3 ordered inline blits -> 1 final drain wait.
+        constexpr uint32_t seed2 = 0x24681357u;
+        constexpr unsigned steps2 = 4 * chunkSize;
+        initPair(bufA, bufB, seed2);
+        std::memset(mirror.contents, 0, mirror.length);
+        installChain(steps2, true);
+        auto cb2 = [queue commandBuffer];
+        for (unsigned c = 0; c < 4; ++c) {
+            auto enc = [cb2 computeCommandEncoder];
+            encodeRange(enc, bufA, bufB, c * chunkSize, chunkSize);
+            [enc endEncoding];
+            if (c < 3) {
+                auto blit = [cb2 blitCommandEncoder];
+                [blit copyFromBuffer:bufA sourceOffset:0 toBuffer:mirror destinationOffset:c * 16 size:16];
+                [blit endEncoding];
+            }
+        }
+        finish(cb2);
+        setCompletion(nullptr);
+        checkChainOutput(bufA, seed2, steps2, "depth-4 default 4-IB compute+blit output mismatch");
+        for (unsigned c = 0; c < 3; ++c) {
+            uint32_t snap[2]{};
+            std::memcpy(snap, static_cast<const uint8_t*>(mirror.contents) + c * 16, sizeof(snap));
+            require(snap[0] == expectedChainAcc(seed2, (c + 1) * chunkSize) && snap[1] == (c + 1) * chunkSize,
+                    "depth-4 default inline blit snapshot mismatch");
+        }
+
+        const auto allEvents = readFenceEvents();
+        require(allEvents.size() == 16, "depth-4 default expected 12 submits and 4 waits total");
+        require(allEvents[15].isWait && allEvents[15].fence == allEvents[14].fence &&
+                allEvents[15].tailFence == allEvents[14].fence && allEvents[15].inFlightBefore == 4 &&
+                allEvents[15].retired == 4 && allEvents[15].inFlightAfter == 0,
+                "depth-4 default 4-IB compute+blit did not retire in one tail drain");
+
+        auto readStream = symbol<decltype(&piano_phase3_host_command_stream)>("piano_phase3_host_command_stream");
+        const size_t streamLen = readStream(nullptr, 0);
+        require(streamLen > 0, "depth-4 default captured empty command stream");
+        std::vector<uint8_t> stream(streamLen);
+        readStream(stream.data(), streamLen);
+        recordStream(false);
+        if (const char* outPath = std::getenv("PIANO_PHASE3_HOST_STREAM_OUT"); outPath && *outPath) {
+            FILE* f = std::fopen(outPath, "wb");
+            require(f != nullptr, "open PIANO_PHASE3_HOST_STREAM_OUT");
+            const size_t written = std::fwrite(stream.data(), 1, stream.size(), f);
+            std::fclose(f);
+            require(written == stream.size(), "write PIANO_PHASE3_HOST_STREAM_OUT");
+        }
+        const auto stats = readStats();
+        require(stats.compute == 12 && stats.retired == 12 && stats.waits == 4 &&
+                stats.peakInFlight == 4 && stats.busy == 0 && stats.dispatches == 768 && stats.inlineBlits == 3,
+                "depth-4 default host stats mismatch");
+        printf("depth4-stream bytes=%zu fnv1a=%016llx submits=%u waits=%u peak_in_flight=%u\n",
+               stream.size(), (unsigned long long)fnv1aHost(stream.data(), stream.size()),
+               stats.compute, stats.waits, stats.peakInFlight);
+        return;
+    }
+
+    require(depth1 || depth2, "unexpected depth prefix scenario");
+    // Part 1: 5-IB dependent serial chain (320 dispatches).
+    constexpr uint32_t seed1 = 0x13572468u;
+    constexpr unsigned steps1 = 5 * chunkSize;
+    initPair(bufA, bufB, seed1);
+    installChain(steps1, true);
+    recordStream(true);
+    {
+        auto cb = [queue commandBuffer];
+        auto enc = [cb computeCommandEncoder];
+        encodeRange(enc, bufA, bufB, 0, steps1);
+        [enc endEncoding];
+        finish(cb);
+    }
+    setCompletion(nullptr);
+    const auto ev1 = readFenceEvents();
+    checkChainOutput(bufA, seed1, steps1, "5-IB dependent chain output mismatch");
+    if (depth2) {
+        // 5 submits + 3 prefix waits (f1, f2, f3) + 1 final drain (f5) = 9 events.
+        require(ev1.size() == 9, "depth-2 5-IB expected 5 submits and 4 waits");
+        for (size_t i : {0u, 1u, 3u, 5u, 7u})
+            require(!ev1[i].isWait && ev1[i].inFlightAfter <= 2, "depth-2 exceeded 2 IBs in flight");
+        // Gate wait #1 before IB3: wait(f1), tail is f2, leaves f2 queued.
+        require(ev1[2].isWait && ev1[2].fence == ev1[0].fence && ev1[2].tailFence == ev1[1].fence &&
+                ev1[2].fence != ev1[2].tailFence && ev1[2].inFlightBefore == 2 &&
+                ev1[2].retired == 1 && ev1[2].inFlightAfter == 1,
+                "depth-2 gate #1 did not wait on previous fence");
+        // Gate wait #2 before IB4: wait(f2), tail is f3, leaves f3 queued.
+        require(ev1[4].isWait && ev1[4].fence == ev1[1].fence && ev1[4].tailFence == ev1[3].fence &&
+                ev1[4].fence != ev1[4].tailFence && ev1[4].inFlightBefore == 2 &&
+                ev1[4].retired == 1 && ev1[4].inFlightAfter == 1,
+                "depth-2 gate #2 did not wait on previous fence");
+        // Gate wait #3 before IB5: wait(f3), tail is f4, leaves f4 queued.
+        require(ev1[6].isWait && ev1[6].fence == ev1[3].fence && ev1[6].tailFence == ev1[5].fence &&
+                ev1[6].fence != ev1[6].tailFence && ev1[6].inFlightBefore == 2 &&
+                ev1[6].retired == 1 && ev1[6].inFlightAfter == 1,
+                "depth-2 gate #3 did not wait on previous fence");
+        // Final drain: wait(f5), retires f4 and f5.
+        require(ev1[8].isWait && ev1[8].fence == ev1[7].fence && ev1[8].tailFence == ev1[7].fence &&
+                ev1[8].inFlightBefore == 2 && ev1[8].retired == 2 && ev1[8].inFlightAfter == 0,
+                "depth-2 5-IB final drain did not retire remaining 2 IBs");
+    } else {
+        // Depth 1: 5 submits + 5 full drains = 10 events, alternating S, W.
+        require(ev1.size() == 10, "depth-1 5-IB expected 5 submits and 5 drains");
+        for (unsigned k = 0; k < 5; ++k) {
+            const auto& sub = ev1[2 * k];
+            const auto& wt = ev1[2 * k + 1];
+            require(!sub.isWait && sub.inFlightBefore == 0 && sub.inFlightAfter == 1,
+                    "depth-1 submit exceeded 1 IB in flight");
+            require(wt.isWait && wt.fence == sub.fence && wt.tailFence == sub.fence &&
+                    wt.inFlightBefore == 1 && wt.retired == 1 && wt.inFlightAfter == 0,
+                    "depth-1 wait did not drain the single queued IB");
+        }
+    }
+    uint32_t res1[2]{};
+    std::memcpy(res1, bufA.contents, sizeof(res1));
+
+    // Part 2: 4-IB dependent compute + 3 inline blits (256 dispatches, 3 blits).
+    constexpr uint32_t seed2 = 0x24681357u;
+    constexpr unsigned steps2 = 4 * chunkSize;
+    initPair(bufA, bufB, seed2);
+    std::memset(mirror.contents, 0, mirror.length);
+    installChain(steps2, true);
+    recordStream(true);
+    {
+        auto cb = [queue commandBuffer];
+        for (unsigned c = 0; c < 4; ++c) {
+            auto enc = [cb computeCommandEncoder];
+            encodeRange(enc, bufA, bufB, c * chunkSize, chunkSize);
+            [enc endEncoding];
+            if (c < 3) {
+                auto blit = [cb blitCommandEncoder];
+                [blit copyFromBuffer:bufA sourceOffset:0 toBuffer:mirror destinationOffset:c * 16 size:16];
+                [blit endEncoding];
+            }
+        }
+        finish(cb);
+    }
+    setCompletion(nullptr);
+    const auto ev2 = readFenceEvents();
+    checkChainOutput(bufA, seed2, steps2, "4-IB compute+blit chain output mismatch");
+    uint32_t snaps[6]{};
+    for (unsigned c = 0; c < 3; ++c) {
+        std::memcpy(&snaps[2 * c], static_cast<const uint8_t*>(mirror.contents) + c * 16, 8);
+        require(snaps[2 * c] == expectedChainAcc(seed2, (c + 1) * chunkSize) &&
+                snaps[2 * c + 1] == (c + 1) * chunkSize, "inline blit snapshot mismatch");
+    }
+    if (depth2) {
+        require(ev2.size() == 7, "depth-2 4-IB compute+blit expected 4 submits and 3 waits");
+        require(ev2[2].isWait && ev2[2].fence == ev2[0].fence && ev2[2].tailFence == ev2[1].fence &&
+                ev2[2].inFlightAfter == 1 && ev2[2].retired == 1, "depth-2 blit gate #1 did not prefix-retire");
+        require(ev2[4].isWait && ev2[4].fence == ev2[1].fence && ev2[4].tailFence == ev2[3].fence &&
+                ev2[4].inFlightAfter == 1 && ev2[4].retired == 1, "depth-2 blit gate #2 did not prefix-retire");
+        require(ev2[6].isWait && ev2[6].fence == ev2[5].fence && ev2[6].tailFence == ev2[5].fence &&
+                ev2[6].inFlightAfter == 0 && ev2[6].retired == 2, "depth-2 blit final drain mismatch");
+    } else {
+        require(ev2.size() == 8, "depth-1 4-IB compute+blit expected 4 submits and 4 drains");
+    }
+    uint32_t res2[2]{};
+    std::memcpy(res2, bufA.contents, sizeof(res2));
+
+    // Part 3: Pre-submit validation rejection on IB3 right after prefix wait,
+    // followed by a valid 3-IB dependent chain executing every IB exactly once.
+    constexpr uint32_t seed3 = 0x55aa33ccu;
+    initPair(bufA, bufB, seed3);
+    std::memset(mirror.contents, 0, mirror.length);
+    installChain(2 * chunkSize, true);
+    recordStream(true);
+    {
+        auto bad = [queue commandBuffer];
+        auto enc0 = [bad computeCommandEncoder];
+        encodeRange(enc0, bufA, bufB, 0, chunkSize);
+        [enc0 endEncoding];
+        auto blit = [bad blitCommandEncoder];
+        [blit copyFromBuffer:bufA sourceOffset:0 toBuffer:mirror destinationOffset:0 size:16];
+        [blit endEncoding];
+        auto enc1 = [bad computeCommandEncoder];
+        encodeRange(enc1, bufA, bufB, chunkSize, chunkSize);
+        [enc1 endEncoding];
+        auto encBad = [bad computeCommandEncoder];
+        [encBad setComputePipelineState:pipeline];
+        [encBad setBuffer:bufA offset:0 atIndex:0];
+        [encBad setBuffer:bufB offset:0 atIndex:1];
+        [encBad dispatchThreadgroups:MTLSizeMake(UINT32_MAX, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [encBad endEncoding];
+        require(!bad.error, "invalid grid on chunk 3 must reach submit validation");
+        [bad commit];
+        [bad waitUntilCompleted];
+        require(bad.status == MTLCommandBufferStatusError, "chunk-3 validation failure did not fail CB");
+    }
+    setCompletion(nullptr);
+    const auto ev3a = readFenceEvents();
+    checkChainOutput(bufA, seed3, 2 * chunkSize, "accepted prefix before chunk-3 failure lost work");
+    uint32_t badSnap[2]{};
+    std::memcpy(badSnap, mirror.contents, sizeof(badSnap));
+    require(badSnap[0] == expectedChainAcc(seed3, chunkSize) && badSnap[1] == chunkSize,
+            "inline blit before chunk-3 failure mismatch");
+    if (depth2) {
+        // IB1 submit, IB2 submit, prefix wait(f1), then chunk-3 throw drains f2.
+        require(ev3a.size() == 4 && !ev3a[0].isWait && !ev3a[1].isWait &&
+                ev3a[2].isWait && ev3a[2].fence == ev3a[0].fence && ev3a[2].tailFence == ev3a[1].fence &&
+                ev3a[2].inFlightAfter == 1 &&
+                ev3a[3].isWait && ev3a[3].fence == ev3a[1].fence && ev3a[3].tailFence == ev3a[1].fence &&
+                ev3a[3].inFlightAfter == 0,
+                "depth-2 chunk-3 validation throw did not prefix-retire then drain tail");
+    } else {
+        require(ev3a.size() == 4 && ev3a[1].isWait && ev3a[1].inFlightAfter == 0 &&
+                ev3a[3].isWait && ev3a[3].inFlightAfter == 0, "depth-1 chunk-3 drains mismatch");
+    }
+
+    constexpr uint32_t seed4 = 0x77119933u;
+    constexpr unsigned steps4 = 3 * chunkSize;
+    initPair(bufA, bufB, seed4);
+    installChain(steps4, true);
+    recordStream(true);
+    {
+        auto good = [queue commandBuffer];
+        auto enc = [good computeCommandEncoder];
+        encodeRange(enc, bufA, bufB, 0, steps4);
+        [enc endEncoding];
+        finish(good);
+    }
+    setCompletion(nullptr);
+    const auto ev3b = readFenceEvents();
+    checkChainOutput(bufA, seed4, steps4, "recovery 3-IB chain after chunk-3 rejection mismatch");
+    if (depth2) {
+        require(ev3b.size() == 5 && ev3b[2].isWait && ev3b[2].fence == ev3b[0].fence &&
+                ev3b[2].tailFence == ev3b[1].fence && ev3b[2].inFlightAfter == 1 &&
+                ev3b[4].isWait && ev3b[4].fence == ev3b[3].fence && ev3b[4].inFlightAfter == 0,
+                "depth-2 recovery 3-IB chain did not prefix-retire and drain");
+    } else {
+        require(ev3b.size() == 6, "depth-1 recovery 3-IB chain expected 3 submits and 3 drains");
+    }
+    uint32_t res4[2]{};
+    std::memcpy(res4, bufA.contents, sizeof(res4));
+
+    // Part 4: Queued single-IB followers with a rejected middle CB execute valid neighbors once in FIFO order.
+    constexpr uint32_t seed5 = 0xdeadbeefu;
+    initPair(bufA, bufB, seed5);
+    installChain(2, false);
+    recordStream(false);
+    __block unsigned cbOrder = 0;
+    auto cbFirst = [queue commandBuffer];
+    auto cbBad = [queue commandBuffer];
+    auto cbLast = [queue commandBuffer];
+    {
+        auto enc = [cbFirst computeCommandEncoder];
+        encodeRange(enc, bufA, bufB, 0, 1);
+        [enc endEncoding];
+    }
+    {
+        auto enc = [cbBad computeCommandEncoder];
+        [enc setComputePipelineState:pipeline];
+        [enc setBuffer:bufA offset:0 atIndex:0];
+        [enc setBuffer:bufB offset:0 atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake(UINT32_MAX, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc endEncoding];
+        require(!cbBad.error, "invalid follower grid must reach submit validation");
+    }
+    {
+        auto enc = [cbLast computeCommandEncoder];
+        encodeRange(enc, bufA, bufB, 1, 1);
+        [enc endEncoding];
+    }
+    [cbFirst addCompletedHandler:^(id<MTLCommandBuffer>) { cbOrder = cbOrder * 10 + 1; }];
+    [cbBad addCompletedHandler:^(id<MTLCommandBuffer>) { cbOrder = cbOrder * 10 + 2; }];
+    [cbLast addCompletedHandler:^(id<MTLCommandBuffer>) { cbOrder = cbOrder * 10 + 3; }];
+    [cbFirst enqueue];
+    [cbBad enqueue];
+    [cbLast commit];
+    [cbBad commit];
+    [cbFirst commit];
+    [cbLast waitUntilCompleted];
+    [cbBad waitUntilCompleted];
+    [cbFirst waitUntilCompleted];
+    setCompletion(nullptr);
+    require(cbFirst.status == MTLCommandBufferStatusCompleted && cbBad.status == MTLCommandBufferStatusError &&
+            cbLast.status == MTLCommandBufferStatusCompleted && cbOrder == 123,
+            "queued follower validation rejection broke FIFO order or neighbor status");
+    checkChainOutput(bufA, seed5, 2, "valid neighbors around rejected follower did not execute once");
+    uint32_t res5[2]{};
+    std::memcpy(res5, bufA.contents, sizeof(res5));
+
+    const auto stats = readStats();
+    require(stats.compute == 16 && stats.retired == 16 && stats.dispatches == 898 &&
+            stats.inlineBlits == 4 && stats.busy == 0 &&
+            stats.peakInFlight == (depth2 ? 2u : 1u) && stats.waits == (depth2 ? 13u : 16u),
+            "depth prefix/drain aggregate host stats mismatch");
+    printf("depth-chain-result p1=%08x:%u p2=%08x:%u snaps=%08x,%08x,%08x p3=%08x:%u p4=%08x:%u\n",
+           res1[0], res1[1], res2[0], res2[1], snaps[0], snaps[2], snaps[4],
+           res4[0], res4[1], res5[0], res5[1]);
+}
+
 void heapOffsetCase(id<MTLDevice> device, id<MTLLibrary> shaders)
 {
     auto desc = [MTLHeapDescriptor new];
@@ -2041,6 +2515,7 @@ int main(int argc, char** argv)
                   scenario == "timeout" || scenario.ends_with("-timeout") ? DirectHostMode::timeout :
                   scenario == "pipeline-busy" || scenario == "window-busy" || scenario == "window-joined-busy" ?
                       DirectHostMode::single_slot :
+                  scenario == "depth2-prefix" ? DirectHostMode::two_slot :
                   scenario == "batched" || scenario == "pipeline" || scenario == "window" ||
                   scenario == "window-joined" ? DirectHostMode::hold_fence : DirectHostMode::native);
             NSString* executable = [@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetal"];
@@ -2105,6 +2580,9 @@ int main(int argc, char** argv)
                            scenario == "hazard-serial" ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent);
             } else if (scenario.starts_with("window")) {
                 windowCase(device, library(device, argv[4]), scenario);
+            } else if (scenario == "depth2-prefix" || scenario == "depth1-drain" ||
+                       scenario == "depth2-prefix-timeout" || scenario == "depth4-default-stream") {
+                depthPrefixCase(device, library(device, argv[3]), scenario);
             } else if (scenario.starts_with("pipeline")) {
                 pipelinedCase(device, library(device, argv[4]), scenario);
             } else if (scenario == "batched") {

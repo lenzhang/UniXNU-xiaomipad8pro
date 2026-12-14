@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 inline constexpr uint32_t hostService = 0x1000;
@@ -23,9 +24,22 @@ struct DirectHostStats {
     unsigned swaps = 0, scanoutSuccess = 0;
     uint32_t pixel = 0;
     uint64_t order = 0; // Four-bit operation IDs, appended at fence retirement.
+    unsigned peakInFlight = 0;
 };
 
-enum class DirectHostMode : unsigned { native, scanout, legacy, timeout, hold_fence, single_slot, benchmark, no_rt, coherent_benchmark };
+struct DirectHostFenceEvent {
+    uint64_t fence = 0;
+    uint64_t tailFence = 0;
+    uint32_t inFlightBefore = 0;
+    uint32_t inFlightAfter = 0;
+    uint32_t retired = 0;
+    uint32_t ibBytes = 0;
+    uint64_t ibHash = 0;
+    uint8_t isWait = 0;
+    uint8_t timedOut = 0;
+};
+
+enum class DirectHostMode : unsigned { native, scanout, legacy, timeout, hold_fence, single_slot, two_slot, benchmark, no_rt, coherent_benchmark };
 enum class DirectHostOp : unsigned { compute = 1, blit = 2, render = 3 };
 
 extern "C" void piano_phase3_host_setup(DirectHostMode);
@@ -34,6 +48,9 @@ extern "C" void piano_phase3_host_offer(const void*, uint64_t, uint64_t, uint32_
 extern "C" bool piano_phase3_host_second_open_refused();
 extern "C" bool piano_phase3_host_wait_for_fence();
 extern "C" void piano_phase3_host_release_fence();
+extern "C" void piano_phase3_host_record_stream(bool);
+extern "C" size_t piano_phase3_host_events(DirectHostFenceEvent*, size_t);
+extern "C" size_t piano_phase3_host_command_stream(uint8_t*, size_t);
 
 namespace piano::a830::detail { struct MockDispatch; }
 using DirectHostCompletion = void (*)(const piano::a830::detail::MockDispatch&);

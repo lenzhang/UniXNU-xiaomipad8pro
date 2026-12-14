@@ -46,7 +46,7 @@ case $# in
     else
         set -- bgra hdr mesh msaa mixed source generic-private enqueue unsupported timeout pure-default master linked
     fi
-    set -- "$@" xr10 rt rt-fuse real-mtldevice drawable large-buffer heaps batched pipeline pipeline-busy pipeline-timeout window window-busy window-timeout window-joined window-joined-busy window-joined-timeout window-joined-split-timeout hazard-serial hazard-concurrent hazard-offset uche-full uche-turnip uche-128 scratch isolate binding-reuse binding-heap vector-triad-source subgroup-budget \
+    set -- "$@" xr10 rt rt-fuse real-mtldevice drawable large-buffer heaps batched pipeline pipeline-busy pipeline-timeout depth1-drain depth2-prefix depth2-prefix-timeout depth4-default-stream window window-busy window-timeout window-joined window-joined-busy window-joined-timeout window-joined-split-timeout hazard-serial hazard-concurrent hazard-offset uche-full uche-turnip uche-128 scratch isolate binding-reuse binding-heap vector-triad-source subgroup-budget \
         mps-convolution mps-matrix mps-edge mps-depthwise mps-super-resolution cycles-Blender cycles-geekbench_aarch64 cycles-WindowServer cycles-PianoGpuBench cycles-Blender-helper ;;
 esac
 run_bundle_case() {
@@ -93,6 +93,10 @@ for scenario; do
             options+=(PIANO_DIRECT_MAX_DISPATCHES=16 PIANO_DIRECT_MAX_ENCODER_DISPATCHES=320
                 PIANO_DIRECT_COMPUTE_DEPTH=2 PIANO_DIRECT_PIPELINE_DISPATCHES=0
                 PIANO_DIRECT_PIPELINE_PASSES=0 PIANO_DIRECT_UCHE_BARRIER=full) ;;
+        depth1-drain) options+=(PIANO_DIRECT_COMPUTE_DEPTH=1 PIANO_METAL_DIRECT_STATS=1) ;;
+        depth2-prefix) options+=(PIANO_DIRECT_COMPUTE_DEPTH=2 PIANO_METAL_DIRECT_STATS=1) ;;
+        depth2-prefix-timeout) options+=(PIANO_DIRECT_COMPUTE_DEPTH=2) ;;
+        depth4-default-stream) options+=(PIANO_METAL_DIRECT_STATS=1) ;;
         # Keep a serial control.
         # The capacity-split check counts 16-dispatch chunks: the previous default, now an override.
         batched) options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1 PIANO_DIRECT_COMPUTE_DEPTH=1 PIANO_DIRECT_MERGE_PASSES=0 PIANO_DIRECT_MAX_DISPATCHES=16) ;;
@@ -203,6 +207,52 @@ for scenario; do
                 ' "$trace" >"$trace.groups" || { tail -30 "$trace"; exit 1; }
                 diff -u "$out/$test_name-unset.log.groups" "$trace.groups"
             done ;;
+        depth1-drain|depth2-prefix|depth4-default-stream)
+            trace="$out/$test_name.log"
+            run_bundle_case >"$trace" 2>&1 || { tail -40 "$trace"; exit 1; }
+            awk -v name="$test_name" '
+                /^native-metal compute: / {
+                    seen_compute = 1
+                    for (i = 3; i <= NF; ++i) {
+                        split($i, f, "=")
+                        c[f[1]] = f[2] + 0
+                    }
+                }
+                /^native-metal direct: / {
+                    seen_direct = 1
+                    for (i = 3; i <= NF; ++i) {
+                        if ($i ~ /=/) {
+                            split($i, f, "=")
+                            d[f[1]] = f[2] + 0
+                        }
+                    }
+                }
+                END {
+                    if (!seen_compute || !seen_direct) exit 1
+                    if (name == "depth4-default-stream") {
+                        ok = c["fence_waits"] == 4 && c["busy_retries"] == 0 && c["peak_in_flight"] == 4 &&
+                             d["command_buffers"] == 2 && d["batched_command_buffers"] == 2 &&
+                             d["compute_submits"] == 12 && d["native_dispatches"] == 768 &&
+                             d["native_blits"] == 3 && d["command_buffer_errors"] == 0
+                    } else {
+                        want_peak = (name == "depth2-prefix") ? 2 : 1
+                        want_waits = (name == "depth2-prefix") ? 13 : 16
+                        ok = c["fence_waits"] == want_waits && c["busy_retries"] == 0 && c["peak_in_flight"] == want_peak &&
+                             d["command_buffers"] == 5 && d["batched_command_buffers"] == 3 &&
+                             d["compute_submits"] == 16 && d["native_dispatches"] == 898 &&
+                             d["native_blits"] == 4 && d["command_buffer_errors"] == 2
+                        printf "cb=%d batched=%d submits=%d dispatches=%d blits=%d errors=%d\n",
+                               d["command_buffers"], d["batched_command_buffers"], d["compute_submits"],
+                               d["native_dispatches"], d["native_blits"], d["command_buffer_errors"] > "/dev/stdout"
+                    }
+                    exit !ok
+                }
+            ' "$trace" >"$trace.counters" || { tail -40 "$trace"; exit 1; }
+            if [ "$test_name" = depth2-prefix ] && [ -f "$out/depth1-drain.log" ]; then
+                diff -u <(grep '^depth-chain-result ' "$out/depth1-drain.log") <(grep '^depth-chain-result ' "$trace")
+                diff -u "$out/depth1-drain.log.counters" "$trace.counters"
+            fi
+            grep -E '^(depth-chain-result|depth4-stream|native-metal (compute|direct):)' "$trace" ;;
         *) run_bundle_case ;;
     esac
     passed=$((passed + 1))
