@@ -8,6 +8,9 @@
 #include "../VideoEncode.h"
 #include "../VideoFixture.h"
 #include "PianoVideoCodec.h"
+#ifdef KERNEL
+#include <IOKit/IOLib.h>   // IOLog: the refused-av1C line
+#endif
 namespace pianovideo { namespace vtcontract {
 constexpr uint32_t kMaxAuBytes = 1u << 20;
 constexpr uint32_t kMaxAuBytesWide = 4u << 20;   // G16: piano-video-au-4m
@@ -235,6 +238,9 @@ inline bool vp9Configuration(const uint8_t *p,uint32_t n,codec::Config &incoming
 // The av01 shape of the same walk (the SampleDescriptionExtensionAtoms dictionary carries no
 // pinned av1C index either): the one datv entry whose bplist payload parses as an admitted
 // av1C (its four header bytes plus the configOBUs tail, Main 8-bit 4:2:0, level <= 6.1). A second parseable entry is refused.
+// A key that names its entry must name av1C. Each entry parses into a candidate apart from incoming, as the vp09
+// walk does: a later entry that is not an av1C (colr, pasp, clli...) used to zero incoming on its way to being skipped,
+// and the sample then failed as a format change.
 inline bool av1Configuration(const uint8_t *p,uint32_t n,codec::Config &incoming,
                              const uint8_t *&bytes,uint32_t &count) {
   if (!atoms(p,n)) return false;
@@ -244,12 +250,18 @@ inline bool av1Configuration(const uint8_t *p,uint32_t n,codec::Config &incoming
     const uint8_t *q=item.body,*e=q+item.size;vtwire::Atom key,value;
     if (!vtwire::next(q,e,key) || !vtwire::next(q,e,value) || q!=e) return false;
     if (value.type!=vtwire::cc("datv")) continue;
+    if (key.type==vtwire::cc("strk")) {
+      char text[128];
+      if (!vtwire::plistString(key.body,key.size,text,sizeof text)) return false;
+      if (strcmp(text,"av1C")) continue;
+    }
     const uint8_t *raw=nullptr;uint32_t rawBytes=0;
-    if (!plistData(value.body,value.size,raw,rawBytes) || !codec::parseAv1(raw,rawBytes,incoming)) continue;
+    av1::Config candidate;
+    if (!plistData(value.body,value.size,raw,rawBytes) || !av1::parseAv1C(raw,rawBytes,candidate)) continue;
     if (found) return false;
     found=true;bytes=raw;count=rawBytes;
   }
-  return found;
+  return found && codec::parseAv1(bytes,count,incoming);
 }
 inline bool exceedsWideHevcSize(uint32_t width, uint32_t height) {
   // The same hardware dimensions as the format request.
@@ -395,7 +407,47 @@ struct FormatReport {
   codec::Rate rate;
   bool terminalZero = false, declinedEnvelope = false;
   const char *decision = "missing-fds";
+  // The av1C the parser refused, and the branch that refused it: the record itself, still in the caller's message.
+  const char *av1Reason = nullptr;
+  const uint8_t *av1Config = nullptr;
+  uint32_t av1ConfigBytes = 0;
 };
+// A refused av1C, once per refused dsta (a session's one format request; never per frame): its first 64 bytes
+// as hex and the parser branch that refused it, so the next refusal names its own cause instead of a byte
+// count. An av1C is codec parameters only - profile, level, chroma, the sequence header OBU - no identity,
+// URL or pixel content. av1Refusal is the pure half, read by the host tests; the kext logs it.
+constexpr uint32_t kAv1RefusalBytes = 64;
+struct Av1Refusal { uint32_t bytes = 0, shown = 0; const char *reason = "none"; char hex[2 * kAv1RefusalBytes + 1] = {}; };
+inline void av1Refusal(const uint8_t *p, uint32_t n, Av1Refusal &out) {
+  out = Av1Refusal{};
+  out.bytes = n;
+  out.shown = n < kAv1RefusalBytes ? n : kAv1RefusalBytes;
+  constexpr char digits[] = "0123456789abcdef";
+  for (uint32_t i = 0; i < out.shown; ++i) { out.hex[2 * i] = digits[p[i] >> 4]; out.hex[2 * i + 1] = digits[p[i] & 15]; }
+  av1::Config again;
+  const char *reason = nullptr;
+  av1::parseAv1C(p, n, again, &reason);   // the same bytes refuse the same way; this time for the branch's name
+  out.reason = reason ? reason : "none";
+}
+// Whether a refused format request earns the line: a dsta whose av1C the parser refused. A dcan asks about a
+// format as often as the client likes (per frame, for some), so it stays silent. Fills the line when it does.
+inline bool av1RefusalOf(const uint8_t *message, uint32_t bytes, const FormatReport &r, Av1Refusal &out) {
+  vtwire::Header head;
+  if (!r.av1Config || !vtwire::header(message, bytes, head) || head.type != vtwire::cc("dsta")) return false;
+  av1Refusal(r.av1Config, r.av1ConfigBytes, out);
+  return true;
+}
+// The kext's one line per refused dsta; its own frame keeps the hex buffer off the format parser's stack.
+__attribute__((noinline)) inline void logAv1Refusal(const uint8_t *message, uint32_t bytes, const FormatReport &r) {
+#ifdef KERNEL
+  Av1Refusal refused;
+  if (av1RefusalOf(message, bytes, r, refused))
+    IOLog("PianoVideoVT AV1: av1C refused size %ux%u bytes %u shown %u reason %s hex %s\n",
+          r.width, r.height, refused.bytes, refused.shown, refused.reason, refused.hex);
+#else
+  (void)message; (void)bytes; (void)r;
+#endif
+}
 // QuickTime ImageDescription extensions alone may end in a zero u32. The
 // native CM bridge includes it in the declared size. Recognize it only at an
 // atom boundary and at the exact end; message/sample atoms remain strict.
@@ -420,6 +472,9 @@ inline bool formatParsed(const vtwire::ImageDescription &d, FormatReport *report
   FormatReport &r = report ? *report : local;
   r.codec = d.codec; r.width = d.width; r.height = d.height; r.extensionBytes = d.extensionsSize;
   r.avcBytes = 0;
+  r.av1Reason = nullptr;
+  r.av1Config = nullptr;
+  r.av1ConfigBytes = 0;
   r.declinedEnvelope = false;
   r.decision = "extension-layout";
   if (!imageExtensions(d.extensions, d.extensionsSize, r.atomBytes, r.terminalZero)) return false;
@@ -436,7 +491,12 @@ inline bool formatParsed(const vtwire::ImageDescription &d, FormatReport *report
   r.avcBytes = parameter.size;
   r.decision = av1?"av1C-configuration":vp9?"vpcC-configuration":hevc?"hvcC-configuration":"avcC-configuration";
   if (av1) {
-    if (!codec::parseAv1(parameter.body,parameter.size,parsed)) return false;
+    if (!codec::parseAv1(parameter.body,parameter.size,parsed)) {
+      av1::Config again;
+      av1::parseAv1C(parameter.body,parameter.size,again,&r.av1Reason);   // the same bytes refuse the same way: for the branch's name
+      r.av1Config = parameter.body; r.av1ConfigBytes = parameter.size;
+      return false;
+    }
     parsed.av1.width = d.width; parsed.av1.height = d.height;
     parsed.s.width = d.width; parsed.s.height = d.height;
     parsed.s.codedWidth = d.width; parsed.s.codedHeight = d.height;
@@ -516,7 +576,9 @@ inline bool formatDescription(const uint8_t *m, uint32_t n, FormatReport &r, vtw
 inline bool formatRequest(const uint8_t *m, uint32_t n, FormatReport &r, codec::Config *config = nullptr, bool wide = false,
                           bool wideAvc = false, bool hevcL61 = false) {
   vtwire::ImageDescription d;
-  return formatDescription(m,n,r,d) && format(d, &r, config, wide, wideAvc, hevcL61);
+  const bool ok = formatDescription(m,n,r,d) && format(d, &r, config, wide, wideAvc, hevcL61);
+  if (!ok) logAv1Refusal(m,n,r);
+  return ok;
 }
 inline bool extent(uint64_t offset, uint64_t stride, uint64_t rows, uint64_t width, uint64_t size) {
   return enc::planeFits(offset, stride, rows, width, size);
