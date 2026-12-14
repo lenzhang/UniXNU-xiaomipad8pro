@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Mon, 14 Dec 2026 23:15:00 +0800
+Subject: [PATCH] k27 0167: finish the BCM2837 DEVELOPMENT config strip
+
+Finish the BCM2837 DEVELOPMENT trim that 0161 started. Drop iokitstats
+and iotracking (IOKIT_DEV, LIBKERN_DEV), config_memory_microstackshot
+and importance_trace. Add config_skip_precise_user_kernel_time, as in
+MACH_RELEASE. The kernel then stops tracking every IOKit allocation and
+mapping, and stops timestamping each user/kernel transition. Kexts see
+the RELEASE layouts they were built for. zalloc.c's zone_leaks() calls
+zone_leaks_scan() only with IOTRACKING, as IOKitDebug.cpp defines it.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ config/MASTER.arm64.bcm2837 | 8 ++++----
+ osfmk/kern/zalloc.c         | 5 +++++
+ 2 files changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index 826cdd3..bd00e16 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -52,11 +52,11 @@
+ #  MULTIPATH =      [ multipath mptcp ]
+ #  IOKIT_BASE =     [ iokit iokitcpp no_kernel_hid config_sleep ]
+ #  IOKIT_RELEASE =  [ IOKIT_BASE ]
+-#  IOKIT_DEV =      [ IOKIT_BASE iokitstats iotracking ]
++#  IOKIT_DEV =      [ IOKIT_BASE ]
+ #  IOKIT_DEBUG =    [ IOKIT_BASE iokitstats iotracking]
+ #  LIBKERN_BASE =   [ libkerncpp config_blocks config_kec_fips zlib crypto_sha2 config_img4 ]
+ #  LIBKERN_RELEASE =[ LIBKERN_BASE ]
+-#  LIBKERN_DEV =    [ LIBKERN_BASE iotracking ]
++#  LIBKERN_DEV =    [ LIBKERN_BASE ]
+ #  LIBKERN_DEBUG =  [ LIBKERN_BASE iotracking ]
+ 
+ #  CPU_COUNTERS_BASE = [ ]
+@@ -66,13 +66,13 @@
+ 
+ #  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp CPU_COUNTERS_BASE kperf PERF_EXTRAS_BASE ]
+ #  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
+-#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace alternate_debugger config_debug_syscall_rejection PERF_EXTRAS_DEV config_memory_microstackshot ]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace alternate_debugger config_debug_syscall_rejection PERF_EXTRAS_DEV ]
+ #  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEBUG config_memory_microstackshot ]
+ #  PERF_DBG_KASAN = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]
+ #  PARAVIRT_BASE =  [ ]
+ #  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_io_compression_stats phys_write_acct config_service_port_info PARAVIRT_BASE ]
+ #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
+-#  MACH_DEV =       [ MACH_BASE config_arm_pfz config_io_accounting importance_trace config_task_suspend_stats ]
++#  MACH_DEV =       [ MACH_BASE config_arm_pfz config_skip_precise_user_kernel_time config_io_accounting config_task_suspend_stats ]
+ #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]
+ #  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_taskwatch config_preadopt_tg ]
+ #  SCHED_RELEASE =  [ SCHED_BASE ]
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+index dcf0b05..a4f9fbb 100644
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -10406,8 +10406,13 @@ zone_leaks(const char * zoneName, uint32_t nameLen, leak_site_proc proc)
+ 
+ 	zone_unlock(zone);
+ 
++#if IOTRACKING   /* k27 0167: IOKitDebug.cpp defines the scan only with IOKit tracking */
+ 	zone_leaks_scan(array, count, (uint32_t)zone_elem_outer_size(zone), &found);
+ 	assert(found <= count);
++#else
++	found = 0;
++	(void)found;
++#endif
+ 
+ 	for (idx = 0; idx < count; idx++) {
+ 		element = array[idx];
+-- 
+2.55.0
+
