@@ -2119,7 +2119,9 @@ int sysctlGpuBusy(struct sysctl_oid *,void *,int,struct sysctl_req *req)
     if(ge)return ge;
   }
   const NativeAdrenoSurfaceFenceStats &sf=native_adreno_surface_fence_table.stats;
-  char surf[256];
+  PianoTemporary<char[256]> surfStorage;   // off the stack: the kext build caps frames at 384 bytes
+  if(!surfStorage)return ENOMEM;
+  auto &surf=surfStorage.get();
   const int sn=snprintf(surf,sizeof surf,
       "surface fence: %u records %llu unmanifested %llu queries %llu matched %llu raised %llu contended %llu evictions %llu recoveries %llu\n",
       __atomic_load_n(&native_adreno_surface_fence_enabled,__ATOMIC_ACQUIRE),
