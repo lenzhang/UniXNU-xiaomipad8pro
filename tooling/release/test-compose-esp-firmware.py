@@ -240,13 +240,13 @@ class Step26Options(unittest.TestCase):
              '--predecessor-step names an installed step, from Step 3.6.29 on'),
             (['--step', '29', '--audited-kc-dir', 'k', '--step28', 'x', '--pads', 'pad2', '--predecessor-step', '29'],
              '--step29 is required only for Step 3.6.29'),
-            (['--step', '29', '--audited-kc-dir', 'k', '--step28', 'x', '--pads', 'pad2', '--predecessor-step', '31'],
+            (['--step', '29', '--audited-kc-dir', 'k', '--step28', 'x', '--pads', 'pad2', '--predecessor-step', '32'],
              '--predecessor-step names an installed step, from Step 3.6.29 on'),
             (['--step', '29', '--audited-kc-dir', 'k', '--step28', 'x', '--pads', 'pad2', '--predecessor-step', '26'],
              '--step26 is required only for Step 3.6.27'),
             (['--step', '29', '--audited-kc-dir', 'k', '--step26', 'x', '--pads', 'pad2', '--predecessor-step', '26',
               '--selector-v2', 'pad2=s'], 'a unit on a line before Step 3.6.27 runs its inherited selector'),
-            (['--step', '32'], "argument --step: invalid choice: '32'"),
+            (['--step', '33'], "argument --step: invalid choice: '33'"),
         ):
             with self.subTest(argv=argv):
                 result = self.compose(*argv)
@@ -270,7 +270,7 @@ class Step26Options(unittest.TestCase):
                          (26, 1, (0, 1, 3)))
         compose = COMPOSER.read_text()
         self.assertIn('args.mthp_mode = MTHP_DEFAULT', compose)
-        self.assertIn('25: 25, 26: 26, 27: 27, 28: 28, 29: 29, 30: 30, 31: 31}.get(args.step, 17)', compose)
+        self.assertIn('25: 25, 26: 26, 27: 27, 28: 28, 29: 29, 30: 30, 31: 31, 32: 32}.get(args.step, 17)', compose)
         self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][27], COMPOSE['PREDECESSOR_STAGE_SUMS']['26']),
                          (26, '328f636ba411848bdefa3913008dea50442e719fc2a3404f7a1ea6a098c90b58'))
         self.assertEqual((COMPOSE['INSTALLED_ROLLBACK_STEP'], COMPOSE['IDENTITY_STEP']), (27, 27))
