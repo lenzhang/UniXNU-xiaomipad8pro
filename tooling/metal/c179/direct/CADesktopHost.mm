@@ -1,0 +1,634 @@
+/* SPDX-License-Identifier: MIT */
+// CADesktopHost (from the wsdrag workload): a WindowServer-shaped Core Animation scene rendered by CARenderer.
+//
+// A desktop-like layer tree (wallpaper image, menu bar with text, a dock with icons and a backdrop blur, four windows with
+// shadows, rounded corners, title bars, image content and text lines) is rendered into an IOSurface texture, frame after frame,
+// while the front window moves a few points per frame, as a window drag does. Per frame it measures the wall time from the layer
+// change to the GPU's completion and the CPU time of every thread by name.
+//
+// usage: CADesktopHost [frames=240] [warmup=30] [W=1280] [H=800]
+// env: WSDRAG_STATIC=1 leaves the window in place (an unchanged frame), WSDRAG_NOBLUR=1 drops the dock's backdrop blur,
+//      WSDRAG_SURFACES=1 backs each window with an IOSurface (as client windows are), WSDRAG_WINDOWS=N windows (4),
+//      WSDRAG_CENSUS=1 counts every Metal call and state Core Animation asks for, attributed to the calling image
+//      (census lines at exit; WSDRAG_CENSUS_STREAM=1 also prints each first sighting at once),
+//      WSDRAG_DEVICE_BUNDLE=<NativeAdrenoMetal.bundle> renders on that bundle's Direct device over the fake PianoA830 of
+//      DirectBundleInterposer.cpp (DYLD_INSERT_LIBRARIES; see test-ca-desktop-host.sh),
+//      WSDRAG_SIGSHIM=1 (with the census, Direct device) lends Direct objects the signature of a selector they lack from the
+//      host's real Metal class, so a run lists every missing selector instead of ending at the first,
+//      WSDRAG_LIBPROBE=<metallib> only loads that library on the device and prints the outcome.
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <IOSurface/IOSurface.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <objc/runtime.h>
+#include <objc/message.h>
+#include <pthread.h>
+#include <atomic>
+#include <map>
+#include <string>
+#include <vector>
+#include <algorithm>
+
+static std::atomic<uint64_t> gDraws{0};
+static IMP gOrig[4];
+static void cnt0(id s, SEL c, MTLPrimitiveType t, NSUInteger a, NSUInteger b) { gDraws++; ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger))gOrig[0])(s, c, t, a, b); }
+static void cnt1(id s, SEL c, MTLPrimitiveType t, NSUInteger a, NSUInteger b, NSUInteger n) { gDraws++; ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger))gOrig[1])(s, c, t, a, b, n); }
+static void cnt2(id s, SEL c, MTLPrimitiveType t, NSUInteger n, MTLIndexType it, id ib, NSUInteger o) { gDraws++; ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger))gOrig[2])(s, c, t, n, it, ib, o); }
+static void cnt3(id s, SEL c, MTLPrimitiveType t, NSUInteger n, MTLIndexType it, id ib, NSUInteger o, NSUInteger k) { gDraws++; ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger, NSUInteger))gOrig[3])(s, c, t, n, it, ib, o, k); }
+
+static void swizzleDraws(Class ec) {
+    struct { SEL s; IMP f; } m[4] = {
+        {@selector(drawPrimitives:vertexStart:vertexCount:), (IMP)cnt0},
+        {@selector(drawPrimitives:vertexStart:vertexCount:instanceCount:), (IMP)cnt1},
+        {@selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:), (IMP)cnt2},
+        {@selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:), (IMP)cnt3},
+    };
+    for (int i = 0; i < 4; i++) {
+        Method me = class_getInstanceMethod(ec, m[i].s);
+        if (me) gOrig[i] = method_setImplementation(me, m[i].f);
+    }
+}
+
+
+// ---- census (WSDRAG_CENSUS=1): every Metal call Core Animation makes through the queue it was given, with the state it asks for.
+// The queue handed to CARenderer is a forwarding proxy; so are the device, command buffers and encoders it hands out (never
+// resources, which go back into real calls). Each call is counted by kind and selector; descriptors, textures and functions are
+// summarised into unique strings with counts. Printed as `census <kind> <count> <what>` lines at exit.
+#include <mutex>
+#include <set>
+#include <execinfo.h>
+#include <dlfcn.h>
+static std::mutex gCensusLock;
+static std::map<std::string, uint64_t> gCensus;
+// Each key's first sighting is printed at once (a run that aborts still shows how far it got); the counts come at exit.
+static void note(const std::string &k) {
+    std::lock_guard<std::mutex> l(gCensusLock);
+    if (gCensus[k]++ == 0 && getenv("WSDRAG_CENSUS_STREAM")) fprintf(stderr, "census-first %s\n", k.c_str());
+}
+static const char *fmtName(MTLPixelFormat f) {
+    switch (f) {
+#define F(x) case MTLPixelFormat##x: return #x;
+    F(Invalid) F(A8Unorm) F(R8Unorm) F(R8Unorm_sRGB) F(RG8Unorm) F(R16Float) F(RG16Float) F(RGBA16Float) F(R32Float) F(RG32Float) F(RGBA32Float)
+    F(RGBA8Unorm) F(RGBA8Unorm_sRGB) F(BGRA8Unorm) F(BGRA8Unorm_sRGB) F(BGR10A2Unorm) F(RGB10A2Unorm) F(RG11B10Float) F(RGB9E5Float)
+    F(BGR10_XR) F(BGR10_XR_sRGB) F(BGRA10_XR) F(BGRA10_XR_sRGB) F(Depth16Unorm) F(Depth32Float) F(Stencil8) F(Depth24Unorm_Stencil8)
+    F(Depth32Float_Stencil8) F(R16Unorm) F(RG16Unorm) F(RGBA16Unorm) F(R8Uint) F(R16Uint) F(R32Uint) F(RGBA8Uint) F(GBGR422) F(BGRG422)
+#undef F
+    default: { static thread_local char b[24]; snprintf(b, sizeof b, "fmt%lu", (unsigned long)f); return b; }
+    }
+}
+static std::string fourcc(uint32_t v) { char s[5] = {(char)(v >> 24), (char)(v >> 16), (char)(v >> 8), (char)v, 0}; for (int i = 0; i < 4; i++) if (s[i] < 32 || s[i] > 126) s[i] = '?'; return s; }
+static std::string texSummary(id<MTLTexture> t) {
+    if (!t) return "nil";
+    char b[256];
+    IOSurfaceRef s = t.iosurface;
+    snprintf(b, sizeof b, "tex(%s type=%lu %lux%lu mips=%lu samples=%lu usage=0x%lx storage=%lu ios=%s%s%s)", fmtName(t.pixelFormat),
+             (unsigned long)t.textureType, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.mipmapLevelCount,
+             (unsigned long)t.sampleCount, (unsigned long)t.usage, (unsigned long)t.storageMode,
+             s ? fourcc(IOSurfaceGetPixelFormat(s)).c_str() : "-", s ? (" plane=" + std::to_string(t.iosurfacePlane)).c_str() : "",
+             t.parentTexture ? " view" : (t.buffer ? " buffer-backed" : ""));
+    // sizes vary per window: keep the class of texture, not its size
+    std::string r = b; size_t x = r.find(' ', r.find("type=")); size_t y = r.find(' ', x + 1); r.erase(x, y - x); return r;
+}
+static std::string blendSummary(MTLRenderPipelineColorAttachmentDescriptor *c) {
+    char b[160];
+    snprintf(b, sizeof b, "%s blend=%d rgb(%lu:%lu,%lu) a(%lu:%lu,%lu) mask=%lx", fmtName(c.pixelFormat), (int)c.blendingEnabled,
+             (unsigned long)c.rgbBlendOperation, (unsigned long)c.sourceRGBBlendFactor, (unsigned long)c.destinationRGBBlendFactor,
+             (unsigned long)c.alphaBlendOperation, (unsigned long)c.sourceAlphaBlendFactor, (unsigned long)c.destinationAlphaBlendFactor,
+             (unsigned long)c.writeMask);
+    return b;
+}
+static std::string fnSummary(id<MTLFunction> f) {
+    if (!f) return "-";
+    std::string s = f.name.UTF8String;
+    NSDictionary *cs = f.functionConstantsDictionary;
+    if (cs.count) s += "{" + std::to_string(cs.count) + " consts}";
+    return s;
+}
+static std::string pipeSummary(MTLRenderPipelineDescriptor *d) {
+    std::string s = "vs=" + fnSummary(d.vertexFunction) + " fs=" + fnSummary(d.fragmentFunction);
+    for (int i = 0; i < 8; i++) if (d.colorAttachments[i].pixelFormat != MTLPixelFormatInvalid) s += " c" + std::to_string(i) + "=" + blendSummary(d.colorAttachments[i]);
+    if (d.depthAttachmentPixelFormat) s += std::string(" depth=") + fmtName(d.depthAttachmentPixelFormat);
+    if (d.stencilAttachmentPixelFormat) s += std::string(" stencil=") + fmtName(d.stencilAttachmentPixelFormat);
+    if (d.rasterSampleCount > 1) s += " samples=" + std::to_string(d.rasterSampleCount);
+    if (d.alphaToCoverageEnabled) s += " a2c";
+    if (!d.rasterizationEnabled) s += " norast";
+    if (d.vertexDescriptor) { int n = 0; for (int i = 0; i < 31; i++) if (d.vertexDescriptor.attributes[i].format) n++; if (n) s += " vattrs=" + std::to_string(n); }
+    if (d.inputPrimitiveTopology) s += " topo=" + std::to_string(d.inputPrimitiveTopology);
+    return s;
+}
+static std::string passSummary(MTLRenderPassDescriptor *d) {
+    std::string s;
+    for (int i = 0; i < 8; i++) {
+        auto *c = d.colorAttachments[i];
+        if (!c.texture) continue;
+        s += " c" + std::to_string(i) + "=" + texSummary(c.texture) + " load=" + std::to_string(c.loadAction) + " store=" + std::to_string(c.storeAction);
+        if (c.resolveTexture) s += " resolve=" + texSummary(c.resolveTexture);
+        if (c.level || c.slice) s += " sub";
+    }
+    if (d.depthAttachment.texture) s += " depth=" + texSummary(d.depthAttachment.texture) + " load=" + std::to_string(d.depthAttachment.loadAction) + " store=" + std::to_string(d.depthAttachment.storeAction);
+    if (d.stencilAttachment.texture) s += " stencil=" + texSummary(d.stencilAttachment.texture) + " load=" + std::to_string(d.stencilAttachment.loadAction) + " store=" + std::to_string(d.stencilAttachment.storeAction);
+    if (d.renderTargetArrayLength > 1) s += " layers=" + std::to_string(d.renderTargetArrayLength);
+    if (d.visibilityResultBuffer) s += " visibility";
+    if (d.rasterizationRateMap) s += " ratemap";
+    if (d.imageblockSampleLength || d.threadgroupMemoryLength || d.tileWidth) s += " tile/imageblock";
+    if (d.defaultRasterSampleCount > 1) s += " defaultSamples";
+    return s;
+}
+static std::string samplerSummary(MTLSamplerDescriptor *d) {
+    char b[200];
+    snprintf(b, sizeof b, "min=%lu mag=%lu mip=%lu s=%lu t=%lu r=%lu norm=%d aniso=%lu cmp=%lu border=%lu lod=[%g,%g] argbuf=%d",
+             (unsigned long)d.minFilter, (unsigned long)d.magFilter, (unsigned long)d.mipFilter, (unsigned long)d.sAddressMode,
+             (unsigned long)d.tAddressMode, (unsigned long)d.rAddressMode, (int)d.normalizedCoordinates, (unsigned long)d.maxAnisotropy,
+             (unsigned long)d.compareFunction, (unsigned long)d.borderColor, d.lodMinClamp, d.lodMaxClamp, (int)d.supportArgumentBuffers);
+    return b;
+}
+// Each Metal object class CA meets (device, queue, command buffer, every encoder kind) gets each of its methods routed through
+// forwardInvocation: (its IMP set to _objc_msgForward, the original kept under census_<sel>), so the real objects keep their identity.
+static void inspect(NSInvocation *inv, const std::string &kind);
+static std::map<Class, IMP> gOrigForward;
+static std::map<Class, std::string> gKinds;
+static std::set<std::string> gSkip = {"retain", "release", "autorelease", "dealloc", "retainCount", "class", "hash", "isEqual:", "description",
+    "debugDescription", "respondsToSelector:", "conformsToProtocol:", "isKindOfClass:", "isMemberOfClass:", "methodSignatureForSelector:",
+    "forwardInvocation:", "forwardingTargetForSelector:", "self", "zone", "superclass", "isProxy", "allowsWeakReference", "retainWeakReference",
+    "performSelector:", "init", "copy", "mutableCopy", "copyWithZone:", "_tryRetain", "_isDeallocating"};
+static SEL aliasOf(SEL s) { return sel_registerName((std::string("census_") + sel_getName(s)).c_str()); }
+// The image that made the call: the first frame outside the forwarding machinery (libobjc, CoreFoundation, this tool).
+static thread_local const char *gCaller = "?";
+static const char *callerImage() {
+    void *frames[12]; int n = backtrace(frames, 12);
+    static const void *self_base = nullptr;
+    if (!self_base) { Dl_info me; dladdr((void *)&callerImage, &me); self_base = me.dli_fbase; }
+    for (int i = 1; i < n; i++) {
+        Dl_info d; if (!dladdr(frames[i], &d) || !d.dli_fname) continue;
+        if (d.dli_fbase == self_base) continue;
+        const char *b = strrchr(d.dli_fname, '/'); b = b ? b + 1 : d.dli_fname;
+        if (!strcmp(b, "libobjc.A.dylib") || !strcmp(b, "CoreFoundation") || !strcmp(b, "Foundation")) continue;
+        return b;
+    }
+    return "?";
+}
+static void censusForward(id self, SEL _cmd, NSInvocation *inv) {
+    Class c = object_getClass(self);
+    gCaller = callerImage();
+    SEL alias = aliasOf(inv.selector);
+    for (Class k = c; k; k = class_getSuperclass(k)) {
+        auto it = gKinds.find(k);
+        if (it != gKinds.end() && class_getInstanceMethod(k, alias)) {
+            inspect(inv, it->second);
+            // Core Animation's command buffers: a completed one in error is counted with its error (the render server's frames
+            // that would come out black or stale).
+            if (it->second == "cmdbuf" && inv.selector == @selector(commit) && strcmp(gCaller, "QuartzCore") == 0) {
+                void (*add)(id, SEL, MTLCommandBufferHandler) = (void (*)(id, SEL, MTLCommandBufferHandler))
+                    method_getImplementation(class_getInstanceMethod(k, aliasOf(@selector(addCompletedHandler:))) ?:
+                                             class_getInstanceMethod(k, @selector(addCompletedHandler:)));
+                add(self, @selector(addCompletedHandler:), ^(id<MTLCommandBuffer> b) {
+                    if (b.status == MTLCommandBufferStatusError)
+                        note(std::string("ca-command-buffer-error ") + (b.error.localizedDescription.UTF8String ?: "?"));
+                });
+            }
+            inv.selector = alias;
+            [inv invokeWithTarget:self];
+            return;
+        }
+    }
+    for (Class k = c; k; k = class_getSuperclass(k)) {
+        auto it = gKinds.find(k);
+        if (it != gKinds.end()) { note("unanswered " + it->second + " " + sel_getName(inv.selector) + " <" + gCaller + ">"); break; }
+    }
+    for (Class k = c; k; k = class_getSuperclass(k)) {
+        auto it = gOrigForward.find(k);
+        if (it != gOrigForward.end()) { ((void (*)(id, SEL, NSInvocation *))it->second)(self, _cmd, inv); return; }
+    }
+    [self doesNotRecognizeSelector:inv.selector];
+}
+static void censusClass(Class c, const char *kind) {
+    if (!c || gKinds.count(c)) return;
+    gKinds[c] = kind;
+    gOrigForward[c] = class_getMethodImplementation(c, @selector(forwardInvocation:));
+    int n = 0;
+    std::set<std::string> done;
+    for (Class k = c; k && k != [NSObject class]; k = class_getSuperclass(k)) {
+        unsigned count = 0;
+        Method *ms = class_copyMethodList(k, &count);
+        for (unsigned i = 0; i < count; i++) {
+            SEL s = method_getName(ms[i]);
+            std::string name = sel_getName(s);
+            if (name[0] == '_' || name[0] == '.' || gSkip.count(name) || done.count(name) || name.rfind("census_", 0) == 0) continue;
+            const char *types = method_getTypeEncoding(ms[i]);
+            if (!types || strpbrk(types, "!b[(")) continue;   // vectors, bitfields, arrays, unions: NSInvocation cannot carry them
+            @try { if (![NSMethodSignature signatureWithObjCTypes:types]) continue; } @catch (id) { continue; }
+            done.insert(name);
+            Method live = class_getInstanceMethod(c, s);
+            class_addMethod(c, aliasOf(s), method_getImplementation(live), types);
+            class_replaceMethod(c, s, _objc_msgForward, types);
+            n++;
+        }
+        free(ms);
+    }
+    class_replaceMethod(c, @selector(forwardInvocation:), (IMP)censusForward, "v@:@");
+    note(std::string("class ") + kind + " " + class_getName(c) + " methods=" + std::to_string(n));
+}
+static void inspect(NSInvocation *inv, const std::string &kind) {
+    const char *sel = sel_getName(inv.selector);
+    // Only Core Animation's own calls (and other outside callers) count; the Metal framework's and the driver's calls into
+    // themselves (super implementations, internal bookkeeping) are tallied apart.
+    const bool internal = !strcmp(gCaller, "Metal") || !strncmp(gCaller, "AGX", 3) || !strcmp(gCaller, "IOGPU") ||
+                          !strcmp(gCaller, "NativeAdrenoMetal") || !strcmp(gCaller, "libpiano_a830_direct.dylib");
+    if (internal) { note(std::string("internal ") + gCaller + " " + kind + " " + sel); return; }
+    note("call " + kind + " " + sel + " <" + gCaller + ">");
+    NSMethodSignature *sig = inv.methodSignature;
+    for (NSUInteger i = 2; i < sig.numberOfArguments; i++) {
+        const char *ty = [sig getArgumentTypeAtIndex:i];
+        if (ty[0] == '@') {
+            __unsafe_unretained id a = nil; [inv getArgument:&a atIndex:i];
+            if (!a) continue;
+            if ([a isKindOfClass:[MTLRenderPipelineDescriptor class]]) note("pipeline " + pipeSummary(a));
+            else if ([a isKindOfClass:[MTLRenderPassDescriptor class]]) note("pass" + passSummary(a));
+            else if ([a isKindOfClass:[MTLSamplerDescriptor class]]) note("sampler " + samplerSummary(a));
+            else if ([a isKindOfClass:[MTLDepthStencilDescriptor class]]) { MTLDepthStencilDescriptor *d = a; note("depthstencil cmp=" + std::to_string(d.depthCompareFunction) + " write=" + std::to_string(d.depthWriteEnabled) + " front_stencil=" + std::to_string(d.frontFaceStencil != nil) + " back_stencil=" + std::to_string(d.backFaceStencil != nil)); }
+            else if ([a isKindOfClass:[MTLComputePipelineDescriptor class]]) note("compute-pipeline " + fnSummary(((MTLComputePipelineDescriptor *)a).computeFunction));
+            else if ([a conformsToProtocol:@protocol(MTLFunction)] && strstr(sel, "ompute")) note("compute-pipeline " + fnSummary(a));
+            else if ([a isKindOfClass:[MTLTextureDescriptor class]]) { MTLTextureDescriptor *d = a; note(std::string("texdesc ") + fmtName(d.pixelFormat) + " type=" + std::to_string(d.textureType) + " usage=" + std::to_string(d.usage) + " storage=" + std::to_string(d.storageMode) + " samples=" + std::to_string(d.sampleCount) + " mips=" + std::to_string(d.mipmapLevelCount > 1) + " " + sel); }
+            else if ([a conformsToProtocol:@protocol(MTLTexture)]) note(kind + " " + sel + " arg " + texSummary(a));
+            else if ([a isKindOfClass:[NSString class]] && strstr(sel, "unction")) note(std::string("function ") + sel + " " + [(NSString *)a UTF8String]);
+            else if ([a isKindOfClass:[MTLFunctionConstantValues class]]) note(std::string("constants ") + sel);
+            else if ([a isKindOfClass:[NSURL class]] || [a isKindOfClass:[NSBundle class]] || [a isKindOfClass:[NSData class]]) note(std::string("library ") + sel + " " + class_getName(object_getClass(a)));
+            else if (strstr(sel, "ibrary")) note(std::string("library-arg ") + sel + " " + class_getName(object_getClass(a)));
+        } else if (ty[0] == '^' && strstr(ty, "IOSurface")) {
+            IOSurfaceRef s = nullptr; [inv getArgument:&s atIndex:i];
+            if (s) note(std::string("iosurface ") + sel + " " + fourcc(IOSurfaceGetPixelFormat(s)) + " planes=" + std::to_string(IOSurfaceGetPlaneCount(s)));
+        } else if ((strstr(sel, "drawPrimitives") || strstr(sel, "drawIndexedPrimitives")) && i == 2) {
+            NSUInteger p = 0; [inv getArgument:&p atIndex:i]; note(std::string("draw ") + sel + " prim=" + std::to_string(p));
+        } else if (strstr(sel, "Bytes:length:") && i == 3) {
+            NSUInteger n = 0; [inv getArgument:&n atIndex:i]; note(std::string("bytes ") + sel + " len<=" + std::to_string(n <= 256 ? 256 : n <= 4096 ? 4096 : n));
+        }
+    }
+}
+// WSDRAG_SIGSHIM=1 (Direct runs): a selector a Direct object has no signature for (an SPI one outside the public protocols) would
+// end the process in doesNotRecognizeSelector:. Its signature is taken from the host's real Metal class of the same kind, so the
+// call reaches the Direct object's own forwardInvocation: (its "unsupported" handler, a zero return) and one run lists them all.
+static std::map<std::string, Class> gRealKinds;
+static std::map<Class, IMP> gOrigSignature;
+static NSMethodSignature *shimSignature(id self, SEL _cmd, SEL sel) {
+    for (Class k = object_getClass(self); k; k = class_getSuperclass(k)) {
+        auto it = gOrigSignature.find(k);
+        if (it == gOrigSignature.end()) continue;
+        NSMethodSignature *s = ((NSMethodSignature * (*)(id, SEL, SEL))it->second)(self, _cmd, sel);
+        if (s) return s;
+        auto kind = gKinds.find(k);
+        auto real = kind == gKinds.end() ? gRealKinds.end() : gRealKinds.find(kind->second);
+        if (real != gRealKinds.end()) {
+            s = [real->second instanceMethodSignatureForSelector:sel];
+            if (s) note("shimmed " + kind->second + " " + sel_getName(sel) + " <" + callerImage() + ">");
+        }
+        return s;
+    }
+    return nil;
+}
+static void realKinds() {
+    id<MTLDevice> d = MTLCreateSystemDefaultDevice();
+    if (!d) return;
+    id<MTLCommandQueue> q = [d newCommandQueue];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:16 height:16 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModePrivate;
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = [d newTextureWithDescriptor:td]; rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    gRealKinds["device"] = object_getClass(d); gRealKinds["queue"] = object_getClass(q); gRealKinds["cmdbuf"] = object_getClass(cb);
+    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp]; gRealKinds["render"] = object_getClass(re); [re endEncoding];
+    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder]; gRealKinds["blit"] = object_getClass(be); [be endEncoding];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder]; gRealKinds["compute"] = object_getClass(ce); [ce endEncoding];
+    [cb commit]; [cb waitUntilCompleted];
+}
+static void shimClasses() {
+    realKinds();
+    for (auto &kv : gKinds) {
+        if (strncmp(class_getName(kv.first), "NAMDirect", 9) != 0) continue;
+        gOrigSignature[kv.first] = class_getMethodImplementation(kv.first, @selector(methodSignatureForSelector:));
+        class_replaceMethod(kv.first, @selector(methodSignatureForSelector:), (IMP)shimSignature, "@24@0:8:16");
+    }
+}
+static void censusDiscover(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLTexture> target) {
+    censusClass(object_getClass(device), "device");
+    censusClass(object_getClass(q), "queue");
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    censusClass(object_getClass(cb), "cmdbuf");
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = target; rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp]; censusClass(object_getClass(re), "render"); [re endEncoding];
+    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder]; censusClass(object_getClass(be), "blit"); [be endEncoding];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder]; censusClass(object_getClass(ce), "compute"); [ce endEncoding];
+    id<MTLParallelRenderCommandEncoder> pe = [cb parallelRenderCommandEncoderWithDescriptor:rp]; censusClass(object_getClass(pe), "parallel"); [pe endEncoding];
+    [cb commit]; [cb waitUntilCompleted];
+    if (getenv("WSDRAG_SIGSHIM")) shimClasses();
+    std::lock_guard<std::mutex> l(gCensusLock); gCensus.clear();   // discovery's own calls are not Core Animation's
+    gCensus["discovered"] = 1;
+}
+static void printCensus() {
+    std::lock_guard<std::mutex> l(gCensusLock);
+    std::vector<std::pair<std::string, uint64_t>> v(gCensus.begin(), gCensus.end());
+    std::sort(v.begin(), v.end());
+    for (auto &e : v) printf("census %llu %s\n", (unsigned long long)e.second, e.first.c_str());
+}
+
+
+// WSDRAG_DEVICE_BUNDLE=<NativeAdrenoMetal.bundle>: the Direct device of that bundle over the host harness's fake PianoA830
+// (run with DYLD_INSERT_LIBRARIES=<phase3-iokit.dylib>, as tooling/metal/c179/direct/test-bundle-host.sh does), so Core
+// Animation's real renderer drives the Direct frontend on this Mac: what it asks of Direct and what Direct refuses.
+@interface NSObject (WsdragDirectInit)
+- (instancetype)initWithAcceleratorPort:(uint32_t)port;
+@end
+static id<MTLDevice> directHostDevice(const char *bundle) {
+    auto setup = (void (*)(unsigned))dlsym(RTLD_DEFAULT, "piano_phase3_host_setup");
+    if (!setup) { puts("FAIL: piano_phase3_host_setup missing (DYLD_INSERT_LIBRARIES phase3-iokit.dylib)"); exit(1); }
+    setup(0);   // DirectHostMode::native
+    NSString *exe = [@(bundle) stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetal"];
+    void *h = dlopen(exe.fileSystemRepresentation, RTLD_LOCAL | RTLD_NOW);
+    if (!h) { printf("FAIL: dlopen %s\n", dlerror()); exit(1); }
+    Class principal = NSClassFromString(@"NativeAdrenoMetalDevice");
+    if (!principal) { puts("FAIL: no NativeAdrenoMetalDevice"); exit(1); }
+    return [[principal alloc] initWithAcceleratorPort:0x1000u];   // an init-family call, so ARC hands over the allocation
+}
+struct HostStats { unsigned v[64]; };
+static void printHostStats() {
+    auto stats = (void (*)(void *))dlsym(RTLD_DEFAULT, "piano_phase3_host_stats");
+    if (!stats) return;
+    // DirectBundleHost.hpp's DirectHostStats: the leading unsigned counters.
+    struct { unsigned openAttempts, opens, closes, icdLoads, legacy, compute, dispatches, renders, blits, waits, busy, boImports, boMaps; uint64_t boAllocatedBytes;
+             unsigned retired, draws, binDraws, tiles, resolves, importedWrites; unsigned rest[64]; } s{};
+    stats(&s);
+    printf("host_stats opens=%u compute=%u dispatches=%u renders=%u blits=%u draws=%u binDraws=%u tiles=%u resolves=%u imports=%u importedWrites=%u retired=%u\n",
+           s.opens, s.compute, s.dispatches, s.renders, s.blits, s.draws, s.binDraws, s.tiles, s.resolves, s.boImports, s.importedWrites, s.retired);
+}
+
+static double nowMs() {
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    return (double)mach_absolute_time() * tb.numer / tb.denom / 1e6;
+}
+
+static double processCpuMs() {
+    task_thread_times_info_data_t live; mach_msg_type_number_t c = TASK_THREAD_TIMES_INFO_COUNT;
+    task_info(mach_task_self(), TASK_THREAD_TIMES_INFO, (task_info_t)&live, &c);
+    task_basic_info_64_data_t dead; mach_msg_type_number_t d = TASK_BASIC_INFO_64_COUNT;
+    task_info(mach_task_self(), TASK_BASIC_INFO_64, (task_info_t)&dead, &d);
+    return (live.user_time.seconds + dead.user_time.seconds + live.system_time.seconds + dead.system_time.seconds) * 1e3 +
+           (live.user_time.microseconds + dead.user_time.microseconds + live.system_time.microseconds + dead.system_time.microseconds) / 1e3;
+}
+
+// CPU ms by thread name (threads of one name summed); unnamed threads are keyed by their index.
+static std::map<std::string, double> threadCpu() {
+    std::map<std::string, double> out;
+    thread_act_array_t a; mach_msg_type_number_t n = 0;
+    if (task_threads(mach_task_self(), &a, &n) != KERN_SUCCESS) return out;
+    for (unsigned i = 0; i < n; i++) {
+        thread_basic_info_data_t bi; mach_msg_type_number_t c = THREAD_BASIC_INFO_COUNT; char name[64] = "";
+        if (thread_info(a[i], THREAD_BASIC_INFO, (thread_info_t)&bi, &c) == KERN_SUCCESS) {
+            pthread_t pt = pthread_from_mach_thread_np(a[i]);
+            if (pt) pthread_getname_np(pt, name, sizeof name);
+            std::string key = name[0] ? name : (i == 0 ? "main" : "(unnamed)");
+            out[key] += bi.user_time.seconds * 1e3 + bi.user_time.microseconds / 1e3 + bi.system_time.seconds * 1e3 + bi.system_time.microseconds / 1e3;
+        }
+        mach_port_deallocate(mach_task_self(), a[i]);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)a, n * sizeof *a);
+    return out;
+}
+
+static CGColorRef rgb(double r, double g, double b, double a) {
+    static NSMutableArray *keep = [NSMutableArray new];
+    CGColorRef c = CGColorCreateGenericRGB(r, g, b, a);
+    [keep addObject:(__bridge_transfer id)c];
+    return c;
+}
+
+// A W x H image: a two-colour gradient with a few bands, so it is a real texture, not a flat colour.
+static id image(int w, int h, double r, double g, double b) {
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(nullptr, w, h, 8, 0, cs, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    for (int y = 0; y < h; y += 4) {
+        double t = (double)y / h;
+        CGContextSetRGBFillColor(ctx, r * (1 - t) + 0.2 * t, g * (1 - t) + 0.4 * t, b * (1 - t) + 0.7 * t, 1);
+        CGContextFillRect(ctx, CGRectMake(0, y, w, 4));
+    }
+    CGImageRef img = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    CGColorSpaceRelease(cs);
+    return (__bridge_transfer id)img;
+}
+
+static CATextLayer *text(NSString *s, CGRect f, double size, CGColorRef color) {
+    CATextLayer *t = [CATextLayer layer];
+    t.frame = f;
+    t.string = s;
+    t.fontSize = size;
+    t.foregroundColor = color;
+    t.contentsScale = 2;
+    return t;
+}
+
+static CALayer *window(CGRect f, NSString *title, id content) {
+    CALayer *w = [CALayer layer];
+    w.frame = f;
+    w.cornerRadius = 10;
+    w.backgroundColor = rgb(0.97, 0.97, 0.97, 1);
+    w.shadowOpacity = 0.45;
+    w.shadowRadius = 18;
+    w.shadowOffset = CGSizeMake(0, 8);
+    w.shadowPath = (__bridge CGPathRef)CFBridgingRelease(CGPathCreateWithRoundedRect(CGRectMake(0, 0, f.size.width, f.size.height), 10, 10, nullptr));
+    CALayer *clip = [CALayer layer];
+    clip.frame = w.bounds;
+    clip.cornerRadius = 10;
+    clip.masksToBounds = YES;
+    [w addSublayer:clip];
+    CALayer *bar = [CALayer layer];
+    bar.frame = CGRectMake(0, 0, f.size.width, 28);
+    bar.backgroundColor = rgb(0.90, 0.90, 0.91, 1);
+    [clip addSublayer:bar];
+    const double lights[3][3] = {{1, 0.37, 0.34}, {1, 0.75, 0.2}, {0.15, 0.78, 0.25}};
+    for (int i = 0; i < 3; i++) {
+        CALayer *l = [CALayer layer];
+        l.frame = CGRectMake(10 + i * 20, 8, 12, 12);
+        l.cornerRadius = 6;
+        l.backgroundColor = rgb(lights[i][0], lights[i][1], lights[i][2], 1);
+        [bar addSublayer:l];
+    }
+    [bar addSublayer:text(title, CGRectMake(80, 6, f.size.width - 160, 18), 13, rgb(0.2, 0.2, 0.2, 1))];
+    // WSDRAG_SURFACES=1: the window's backing store is an IOSurface, as a client window's is in the render server: the
+    // whole content area shows a surface of its own (filled once), which Core Animation binds as a surface texture each frame.
+    if (getenv("WSDRAG_SURFACES")) {
+        NSDictionary *sp = @{(id)kIOSurfaceWidth: @((int)f.size.width), (id)kIOSurfaceHeight: @((int)f.size.height - 28),
+                             (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA')};
+        IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)sp);
+        IOSurfaceLock(s, 0, nullptr);
+        uint8_t *px = (uint8_t *)IOSurfaceGetBaseAddress(s);
+        for (size_t y = 0; y < IOSurfaceGetHeight(s); y++)
+            memset(px + y * IOSurfaceGetBytesPerRow(s), (int)(0x40 + (y * 3) % 0x80), IOSurfaceGetBytesPerRow(s));
+        IOSurfaceUnlock(s, 0, nullptr);
+        CALayer *back = [CALayer layer];
+        back.frame = CGRectMake(0, 28, f.size.width, f.size.height - 28);
+        back.contents = (__bridge_transfer id)s;
+        [clip addSublayer:back];
+    }
+    CALayer *pic = [CALayer layer];
+    pic.frame = CGRectMake(12, 40, f.size.width * 0.4, f.size.height - 52);
+    pic.contents = content;
+    pic.cornerRadius = 6;
+    pic.masksToBounds = YES;
+    [clip addSublayer:pic];
+    for (int i = 0; i < 8; i++)
+        [clip addSublayer:text([NSString stringWithFormat:@"Line %d of the document, some words to set", i + 1],
+                               CGRectMake(f.size.width * 0.4 + 24, 44 + i * 22, f.size.width * 0.6 - 36, 18), 12, rgb(0.1, 0.1, 0.1, 1))];
+    return w;
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        const int frames = argc > 1 ? atoi(argv[1]) : 240, warm = argc > 2 ? atoi(argv[2]) : 30;
+        const int W = argc > 3 ? atoi(argv[3]) : 1280, H = argc > 4 ? atoi(argv[4]) : 800;
+        const double t0 = nowMs(), c0 = processCpuMs();
+        id<MTLDevice> device = getenv("WSDRAG_DEVICE_BUNDLE") ? directHostDevice(getenv("WSDRAG_DEVICE_BUNDLE")) : MTLCreateSystemDefaultDevice();
+        if (!device) { puts("FAIL: no device"); return 1; }
+        if (const char *lib = getenv("WSDRAG_LIBPROBE")) {   // load one metallib and print why it fails, then exit
+            NSError *err = nil; const double a = nowMs();
+            id<MTLLibrary> l = [device newLibraryWithURL:[NSURL fileURLWithPath:@(lib)] error:&err];
+            printf("libprobe %s ms=%.0f lib=%s functions=%lu error=%s\n", lib, nowMs() - a, l ? "ok" : "nil", (unsigned long)l.functionNames.count,
+                   err ? err.description.UTF8String : "-");
+            if (l && getenv("WSDRAG_LIBPROBE_NAMES")) for (NSString *n in l.functionNames) printf("fn %s\n", n.UTF8String);
+            return l ? 0 : 1;
+        }
+        id<MTLCommandQueue> q = [device newCommandQueue];
+        printf("device %s\n", device.name.UTF8String);
+        NSDictionary *props = @{(id)kIOSurfaceWidth: @(W), (id)kIOSurfaceHeight: @(H), (id)kIOSurfaceBytesPerElement: @4,
+                                (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA')};
+        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> target = [device newTextureWithDescriptor:td iosurface:surface plane:0];
+        if (!target) { puts("FAIL: target"); return 1; }
+        // The render encoder's class, to count draws.
+        {
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = target;
+            rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+            swizzleDraws(object_getClass(e));
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        root.geometryFlipped = YES;
+        CALayer *wall = [CALayer layer];
+        wall.frame = root.bounds;
+        wall.contents = image(W, H, 0.1, 0.5, 0.6);
+        [root addSublayer:wall];
+        CALayer *menu = [CALayer layer];
+        menu.frame = CGRectMake(0, 0, W, 24);
+        menu.backgroundColor = rgb(0.95, 0.95, 0.95, 0.8);
+        [root addSublayer:menu];
+        NSArray *items = @[@"Finder", @"File", @"Edit", @"View", @"Go", @"Window", @"Help"];
+        for (NSUInteger i = 0; i < items.count; i++)
+            [menu addSublayer:text(items[i], CGRectMake(16 + i * 62, 4, 60, 16), 13, rgb(0, 0, 0, 1))];
+        [menu addSublayer:text(@"Mon 06:30", CGRectMake(W - 100, 4, 90, 16), 13, rgb(0, 0, 0, 1))];
+        NSMutableArray *wins = [NSMutableArray array];
+        id pic = image(256, 256, 0.8, 0.3, 0.2);
+        const int nwin = getenv("WSDRAG_WINDOWS") ? atoi(getenv("WSDRAG_WINDOWS")) : 4;
+        for (int i = 0; i < nwin; i++) {
+            CALayer *w = window(CGRectMake(80 + (i % 6) * 110, 70 + (i % 5) * 50, 560, 380), [NSString stringWithFormat:@"Window %d", i + 1], pic);
+            [root addSublayer:w];
+            [wins addObject:w];
+        }
+        CALayer *dock = [CALayer layer];
+        dock.frame = CGRectMake(W / 2 - 330, H - 84, 660, 76);
+        dock.cornerRadius = 18;
+        dock.backgroundColor = rgb(1, 1, 1, 0.25);
+        if (!getenv("WSDRAG_NOBLUR")) {
+            CALayer *bd = [objc_getClass("CABackdropLayer") layer];
+            bd.frame = dock.frame;
+            bd.cornerRadius = 18;
+            bd.masksToBounds = YES;
+            id blur = ((id (*)(id, SEL, id))objc_msgSend)(objc_getClass("CAFilter"), sel_registerName("filterWithType:"), @"gaussianBlur");
+            if (blur) { [blur setValue:@20 forKey:@"inputRadius"]; bd.filters = @[blur]; [root addSublayer:bd]; }
+        }
+        [root addSublayer:dock];
+        id icon = image(64, 64, 0.3, 0.6, 0.9);
+        for (int i = 0; i < 12; i++) {
+            CALayer *ic = [CALayer layer];
+            ic.frame = CGRectMake(12 + i * 54, 10, 50, 50);
+            ic.contents = icon;
+            ic.cornerRadius = 11;
+            ic.masksToBounds = YES;
+            [dock addSublayer:ic];
+        }
+        [CATransaction commit];
+        [CATransaction flush];
+
+        const bool census = getenv("WSDRAG_CENSUS") && atoi(getenv("WSDRAG_CENSUS")) > 0;
+        if (census) censusDiscover(device, q, target);
+        CARenderer *r = [CARenderer rendererWithMTLTexture:target options:@{kCARendererMetalCommandQueue: q}];
+        if (!r) { puts("FAIL: renderer"); return 1; }
+        r.layer = root;
+        r.bounds = CGRectMake(0, 0, W, H);
+        CALayer *front = wins.lastObject;
+        const CGPoint p0 = front.position;
+        const bool moving = !getenv("WSDRAG_STATIC");
+        std::vector<double> wall_ms;
+        std::vector<uint64_t> draws;
+        std::map<std::string, double> th0;
+        double cpuStart = 0, tStart = 0;
+        bool failed = false;
+        printf("startup_ms=%.1f startup_cpu_ms=%.1f\n", nowMs() - t0, processCpuMs() - c0);
+        for (int f = 0; f < warm + frames; f++) {
+            if (f == warm) { th0 = threadCpu(); cpuStart = processCpuMs(); tStart = nowMs(); }
+            const double a = nowMs();
+            const uint64_t d0 = gDraws.load();
+            if (moving) {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                front.position = CGPointMake(p0.x + (f % 120) * 4, p0.y + (f % 120) * 2);
+                [CATransaction commit];
+                [CATransaction flush];
+            }
+            [r beginFrameAtTime:CACurrentMediaTime() timeStamp:nullptr];
+            [r addUpdateRect:CGRectMake(0, 0, W, H)];
+            [r render];
+            [r endFrame];
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) failed = true;
+            if (f >= warm) { wall_ms.push_back(nowMs() - a); draws.push_back(gDraws.load() - d0); }
+        }
+        const double span = nowMs() - tStart, cpu = processCpuMs() - cpuStart;
+        std::map<std::string, double> th1 = threadCpu();
+        std::vector<double> s = wall_ms;
+        std::sort(s.begin(), s.end());
+        auto pct = [&](double p) { return s.empty() ? 0 : s[std::min(s.size() - 1, (size_t)(p * s.size()))]; };
+        std::vector<uint64_t> ds = draws;
+        std::sort(ds.begin(), ds.end());
+        printf("frames=%d warmup=%d moving=%d wall_p50=%.2f wall_p90=%.2f wall_max=%.2f fps_span=%.1f cpu_ms_per_frame=%.2f draws_per_frame_p50=%llu status=%s\n",
+               frames, warm, moving, pct(0.5), pct(0.9), s.empty() ? 0 : s.back(), frames * 1e3 / span, cpu / frames,
+               ds.empty() ? 0ull : (unsigned long long)ds[ds.size() / 2], failed ? "FAIL" : "OK");
+        std::vector<std::pair<double, std::string>> per;
+        for (auto &kv : th1) {
+            double was = th0.count(kv.first) ? th0[kv.first] : 0;
+            if (kv.second - was > 0.05 * frames / 100) per.push_back({(kv.second - was) / frames, kv.first});
+        }
+        std::sort(per.rbegin(), per.rend());
+        for (auto &p : per) printf("thread_cpu_ms_per_frame %.3f %s\n", p.first, p.second.c_str());
+        if (census) printCensus();
+        if (getenv("WSDRAG_DEVICE_BUNDLE")) printHostStats();
+        CFRelease(surface);
+        return failed ? 1 : 0;
+    }
+}

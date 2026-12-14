@@ -22,7 +22,9 @@ static piano_render_shader shader(id<MTLFunction> function, MTLFunctionType type
     if (!function || function.functionType != type)
         throw std::invalid_argument("missing Direct render shader");
     auto* fn = (NAMDirectFunction*)function;
-    return {fn.libraryBytes.bytes, fn.libraryBytes.length, fn.name.UTF8String, nullptr, 0};
+    // A specialized function (newFunctionWithDescriptor: with a specializedName, as Core Animation makes all of its
+    // shaders) keeps its library entry in entryName; name is the caller's label for the specialization.
+    return {fn.libraryBytes.bytes, fn.libraryBytes.length, (fn.entryName ?: fn.name).UTF8String, nullptr, 0};
 }
 
 static id<MTLRenderPipelineState> makeRenderPipeline(id<MTLDevice> device, MTLRenderPipelineDescriptor* desc)

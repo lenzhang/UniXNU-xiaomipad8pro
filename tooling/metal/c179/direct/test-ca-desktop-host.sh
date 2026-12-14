@@ -1,0 +1,82 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Core Animation's own renderer on the Direct device, on this Mac: CADesktopHost.mm draws a desktop-shaped layer tree (wallpaper,
+# menu bar text, windows with shadows, rounded corners and title bars, a dock with a backdrop blur) with CARenderer into an IOSurface
+# texture of BUNDLE's Direct device, over the fake PianoA830 of DirectBundleInterposer.cpp + DirectRenderMock.cpp (the setup of
+# test-bundle-host.sh). This is the path the render server takes on the tablet: QuartzCore's universal default.metallib, its
+# specialized shaders, its command-buffer SPI, its pipelines, passes and IOSurface textures. The mock runs no shaders, so this checks
+# that every Metal call Core Animation makes is answered (no abort, no unrecognized selector, no "unsupported", no command-buffer or
+# pipeline error, draws reach the engine), not the pixels.
+#
+# usage: test-ca-desktop-host.sh BUNDLE DIRECT-A830-BUILD OUTPUT-DIR [VARIANT ...]
+#   VARIANT: base (default set: base surf static noblur), surf (IOSurface-backed windows), static (an unchanged frame), noblur.
+# Prints one line per variant and a final "CA-DESKTOP PASS" or "CA-DESKTOP FAIL <variant>: <first reason>"; exit 0 only on PASS.
+# CA_DESKTOP_FRAMES (default 6) frames after 2 warm-up frames.
+set -uo pipefail
+if [ "$#" -lt 3 ]; then
+    echo "usage: $0 BUNDLE DIRECT-A830-BUILD OUTPUT-DIR [VARIANT ...]" >&2
+    exit 2
+fi
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../../../.." && pwd)
+bundle=$(cd "$1" && pwd)
+build=$(cd "$2" && pwd)
+mkdir -p "$3"
+out=$(cd "$3" && pwd)
+shift 3
+[ "$#" -gt 0 ] || set -- base surf static noblur
+direct="$root/tooling/metal/direct-a830"
+source="$(dirname "$build")/mesa"
+library="$bundle/Contents/MacOS/libpiano_a830_direct.dylib"
+arch=$(xcrun lipo -archs "$library")
+flags=(-target "$arch-apple-macos14.0" -O2 -std=c++20 -DHAVE_PTHREAD -DHAVE_STRUCT_TIMESPEC
+    -I "$direct" -I "$root/package/PianoA830/adreno830" -I "$root/package/PianoA830/kits/AdrenoPM4"
+    -I "$root/package/NativeGopDisplay"
+    -I "$source/include" -I "$source/src" -I "$source/src/freedreno/common"
+    -I "$build/src/freedreno/registers/adreno" -I "$root/tooling/metal/turnip-a830/frontend")
+mkdir -p "$out/home/Library/Preferences" "$out/tmp"
+xcrun clang++ "${flags[@]}" -dynamiclib -Wl,-headerpad_max_install_names "$here/DirectBundleInterposer.cpp" "$direct/render/DirectRenderMock.cpp" \
+    "$library" -framework IOKit -framework CoreFoundation -o "$out/phase3-iokit.dylib" || { echo "CA-DESKTOP FAIL build: interposer"; exit 1; }
+xcrun install_name_tool -change @loader_path/libpiano_a830_direct.dylib "$library" "$out/phase3-iokit.dylib"
+codesign --force --sign - --timestamp=none "$out/phase3-iokit.dylib" 2>/dev/null
+xcrun clang++ -target "$arch-apple-macos14.0" -O2 -std=c++17 -fobjc-arc "$here/CADesktopHost.mm" -framework Foundation -framework Metal \
+    -framework QuartzCore -framework CoreGraphics -framework IOSurface -framework CoreText -o "$out/ca-desktop-host" ||
+    { echo "CA-DESKTOP FAIL build: CADesktopHost"; exit 1; }
+codesign --force --sign - --timestamp=none "$out/ca-desktop-host" 2>/dev/null
+frames=${CA_DESKTOP_FRAMES:-6}
+first_fail=
+for variant; do
+    case $variant in
+        base) env_variant=() ;;
+        surf) env_variant=(WSDRAG_SURFACES=1) ;;
+        static) env_variant=(WSDRAG_STATIC=1) ;;
+        noblur) env_variant=(WSDRAG_NOBLUR=1) ;;
+        *) echo "unknown variant $variant" >&2; exit 2 ;;
+    esac
+    log="$out/$variant.log"
+    rm -rf "$out/tmp" && mkdir -p "$out/tmp"
+    env -u PIANO_METAL_DIRECT -u NMB_DEVICE_BASE_NSOBJECT -u PIANO_METAL_DIRECT_RENDER -u PIANO_METAL_DIRECT_COMPUTE \
+        DYLD_INSERT_LIBRARIES="$out/phase3-iokit.dylib" PIANO_PHASE3_HOST_TMP="$out/tmp/" CFFIXED_USER_HOME="$out/home" TMPDIR="$out/tmp/" \
+        NATIVE_METAL_NO_SHADER_CACHE=1 PIANO_METAL_DIRECT_STATS=1 PIANO_DIRECT_RENDER_MODE=auto TU_DARWIN_VIRTGPU=0 PIANO_METAL_DIRECT_RT=0 \
+        WSDRAG_DEVICE_BUNDLE="$bundle" WSDRAG_CENSUS=1 WSDRAG_CENSUS_STREAM=1 ${env_variant[@]+"${env_variant[@]}"} \
+        timeout "${CA_DESKTOP_TIMEOUT_S:-600}" "$out/ca-desktop-host" "$frames" 2 640 400 > "$log" 2>&1
+    rc=$?
+    reason=
+    unsupported=$(grep -c 'native-metal direct: unsupported\|census-first unanswered' "$log")
+    cberr=$(sed -n 's/.*command_buffer_errors=\([0-9]*\).*/\1/p' "$log" | tail -1)
+    plerr=$(sed -n 's/.*pipeline_errors=\([0-9]*\).*/\1/p' "$log" | tail -1)
+    draws=$(sed -n 's/^host_stats .* draws=\([0-9]*\).*/\1/p' "$log" | tail -1)
+    caerr=$(sed -n 's/^census \([0-9]*\) ca-command-buffer-error.*/\1/p' "$log" | awk '{s+=$1} END {print s+0}')
+    status=$(sed -n 's/^frames=.* status=\([A-Z]*\).*/\1/p' "$log" | tail -1)
+    if [ "$rc" != 0 ]; then reason="exit $rc: $(grep -m1 -E 'Terminating|abort|reason|invalid descriptor|FAIL' "$log" | cut -c1-200)"
+    elif [ "$unsupported" != 0 ]; then reason="$unsupported unsupported: $(grep -m1 'native-metal direct: unsupported' "$log")"
+    elif [ "${cberr:-x}" != 0 ] || [ "${plerr:-x}" != 0 ] || [ "$caerr" != 0 ]; then reason="errors: command_buffer=${cberr:-?} pipeline=${plerr:-?} ca=$caerr"
+    elif [ "$status" != OK ]; then reason="frame status ${status:-missing}"
+    elif [ "${draws:-0}" = 0 ]; then reason="no draws reached the engine"
+    fi
+    pipelines=$(grep -c '^census [0-9]* pipeline ' "$log")
+    echo "$variant: rc=$rc unsupported=$unsupported command_buffer_errors=${cberr:-?} pipeline_errors=${plerr:-?} ca_errors=$caerr engine_draws=${draws:-0} pipelines=$pipelines ${reason:+FAIL $reason}"
+    [ -z "$reason" ] || [ -n "$first_fail" ] || first_fail="$variant: $reason"
+done
+if [ -n "$first_fail" ]; then echo "CA-DESKTOP FAIL $first_fail"; exit 1; fi
+echo "CA-DESKTOP PASS ($*; logs $out)"
