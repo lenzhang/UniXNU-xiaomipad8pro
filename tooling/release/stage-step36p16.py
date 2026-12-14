@@ -39,6 +39,9 @@ DIRECT_SOURCE_29 = DIRECT_SOURCE_28   # Step 3.6.29 (pad1): the Direct producer 
 # f5e11a390, the compositor's native-resolution image block 65e94b9cd) with the Turnip ICD of Mesa patch 0033 (WindowServer
 # prefer_sysmem), the recipe of the S36p26 m207 producer.
 DIRECT_SOURCE_30 = 'b82d1307ead1f6c987c79b969198c620cefc67fc'
+# Step 3.6.31 (pad2): the same recipe at claude/next 0e7927172, which adds frontend patch 0161 (WindowServer's ws_main_thread
+# takes NativeGopDisplay's display hold, 5e39b1644); Direct and Turnip sources are unchanged since b82d1307e.
+DIRECT_SOURCE_31 = '0e792717282f67d0d1865d8977c316a2ec3eefd7'
 BUNDLE = 'NativeAdrenoMetal.bundle'
 GPU_UNIT = 'gpu-nativeadrenometal'
 MACHOS = ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib', 'libvulkan_freedreno.dylib')
@@ -109,7 +112,7 @@ DIRECT_DYLIBS[30] = '3f6702592dc03ab1b580599391905cde6b79f2e3cd7da2de5d55d85e5cf
 # installed, so Step 3.6.25 follows the installed Step 3.6.23 through the same --step23 as Step 3.6.24, not the step
 # before it. Step 3.6.26 follows the installed Step 3.6.25 (its Path B ESPs) through --step25, and Step 3.6.27 the installed
 # Step 3.6.26 through --step26; Step 3.6.28 the installed Step 3.6.27 through --step27.
-INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27, 29: 28, 30: 29}
+INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27, 29: 28, 30: 29, 31: 30}
 # From Step 3.6.29 on a release can be built for a unit whose installed line is an earlier step than the table names
 # (--predecessor-step N, with --stepN: pad2 runs Step 3.6.26 while pad1 runs Step 3.6.28b). The same content, the unit's own
 # installed predecessor as the live stage the installer admits and as the recovery pair. --predecessor-step may name the step
@@ -399,7 +402,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('predecessor', 'bundle_stage', 'bench_stage', 'out'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30), default=16)
+    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31), default=16)
     parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
     parser.add_argument('--step19', type=Path, help='verified Step 3.6.19 predecessor kit for Step 3.6.20')
     parser.add_argument('--step20', type=Path, help='verified Step 3.6.20 predecessor kit for Step 3.6.21')
@@ -412,6 +415,8 @@ def main():
     parser.add_argument('--step28', type=Path, help='verified Step 3.6.28 predecessor kit (the installed S36p28b) for Step 3.6.29')
     parser.add_argument('--step29', type=Path, help='verified Step 3.6.29 kit a unit runs, for Step 3.6.30 or a Step 3.6.29 '
                                                     'respin over it (--predecessor-step 29)')
+    parser.add_argument('--step30', type=Path, help='verified Step 3.6.30 kit a unit runs (pad2\'s installed S36p30), '
+                                                    'for Step 3.6.31')
     parser.add_argument('--predecessor-step', type=int, metavar='N',
                         help='Step 3.6.29 on: the installed step of the unit(s) this kit is for, when not the table\'s')
     parser.add_argument('--fastrpc-stage', type=Path, metavar='DIR',
@@ -710,7 +715,7 @@ def main():
                             21: MERGE_127, 22: MERGE_132, 23: DIRECT_SOURCE_23, 24: DIRECT_SOURCE_24,
                             25: DIRECT_SOURCE_25, 26: DIRECT_SOURCE_26, 27: DIRECT_SOURCE_27,
                             28: DIRECT_SOURCE_28, 29: DIRECT_SOURCE_29,
-                            30: DIRECT_SOURCE_30}[args.step],
+                            30: DIRECT_SOURCE_30, 31: DIRECT_SOURCE_31}[args.step],
                   'bundle_files': {name: digest(path) for name, path in bundle_files.items()},
                   'mach_o': macho, 'turnip': {'patches': {path.name: digest(path) for path in patches}}}
     if args.step >= 19:
