@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
-// Independently implemented, bounded AV1 Main 8-bit av1C admission.
+// Independently implemented, bounded AV1 Main 8/10-bit av1C admission.
 // AV1 has no parameter sets either: the configuration and active dimensions come
 // from the av1C/ImageDescription at dsta, and the firmware's PSC re-checks them. An
 // av1C is its four header bytes plus configOBUs, the sequence header OBU among them.
@@ -20,12 +20,12 @@ constexpr uint32_t kMaxLevel = 17;
 struct Config {
   uint32_t profile = 0, level = 0, bitDepth = 8, tier = 0, chromaSamplePosition = 0;
   uint32_t width = 0, height = 0;   // the active dimensions from the ImageDescription
-  bool valid() const { return width && height && profile == 0 && bitDepth == 8 && !tier; }
+  bool valid() const { return width && height && profile == 0 && (bitDepth == 8 || bitDepth == 10) && !tier; }
   bool same(const Config &c) const { return profile == c.profile && level == c.level && bitDepth == c.bitDepth &&
     tier == c.tier && chromaSamplePosition == c.chromaSamplePosition && width == c.width && height == c.height; }
   uint32_t parameterBytes() const { return 0; }   // a TU goes to the bitstream slot unchanged
   uint32_t format() const { return 0x61763031u; } // av01
-  uint32_t pixelFormat() const { return 0x34323076u; } // 420v (8-bit NV12 only)
+  uint32_t pixelFormat() const { return bitDepth == 10 ? 0x78343230u : 0x34323076u; } // x420 / 420v
   uint32_t hfiProfile() const { return profile; }      // V4L2 av1_profile MAIN = 0
   uint32_t hfiLevel() const { return level; }          // the V4L2 av1_level menu index
   uint32_t hfiTier() const { return tier; }            // the TIER_AV1 cap: main tier 0
@@ -71,7 +71,7 @@ inline bool obuHeader(const uint8_t *p, uint32_t n, uint32_t at, ObuHead &h, con
 }
 // sequence_header_obu() through color_config() to the OBU's padding bits (AV1 specification 5.5.1-5.5.2),
 // read in the specification's order for what the record repeats: seq_profile, seq_level_idx[0], the bit depth
-// and mono_chrome must equal the record's (Main 8-bit 4:2:0, the record having refused every other profile and
+// and mono_chrome must equal the record's (Main 8/10-bit 4:2:0, the record having refused every other profile and
 // depth before the tail is read). The timing info and the decoder model (5.5.3, 5.5.4) are read and skipped,
 // kept for nothing; so are the operating points beyond the first. A header that ends early or whose padding is
 // not one '1' bit is refused.
@@ -140,7 +140,7 @@ inline bool sequenceHeader(const uint8_t *p, uint32_t n, const Config &c, const 
   }
   read(3);                                   // enable_superres, enable_cdef, enable_restoration
   // color_config(): high_bitdepth is the bit depth for Main (8 or 10), then mono_chrome. Both
-  // must be what the record says: 8-bit, not monochrome.
+  // must be what the record says: 8- or 10-bit, not monochrome.
   const bool high = read(1);
   if ((high ? 10u : 8u) != c.bitDepth) return refuse("seq-bitdepth");
   if (read(1)) return refuse("seq-mono");
@@ -198,7 +198,8 @@ inline bool parseAv1C(const uint8_t *p, uint32_t n, Config &c, const char **reas
   if (c.profile != 0) return refuse("profile");       // the hardware lane is Main
   if (c.level > kMaxLevel) return refuse("level");    // the firmware's LEVEL_AV1 menu ends at 6.1
   if (c.tier) return refuse("tier");                  // main tier only
-  if (high || twelve || mono || !subsX || !subsY) return refuse("bitdepth-or-chroma");   // 8-bit 4:2:0 only
+  if (twelve || mono || !subsX || !subsY) return refuse("bitdepth-or-chroma");   // 8/10-bit 4:2:0 only
+  c.bitDepth = high ? 10u : 8u;
   return n == 4 || configObus(p + 4, n - 4, c, reason);
 }
 struct Picture {

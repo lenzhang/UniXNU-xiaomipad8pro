@@ -595,7 +595,7 @@ inline bool layout(const native::Layout &l, uint64_t length) {
   // AVC's coded height here is its widest syntax (480 macroblock rows): the native side only reports admitted geometries.
   const uint32_t maxCodedHeight=av1?codec::kAv1WideCodedHeight:vp9?vp9CodedHeight:session::kWideHevcCodedHeight;
   const uint32_t expectedStride=((l.codedWidth*sampleBytes+(ten?255:127))&~(ten?255u:127u));
-  return (hevc||vp9||av1||l.codec==vtwire::cc("avc1")) && (!ten||hevc||vp9) && (l.bitdepth==8||ten) &&
+  return (hevc||vp9||av1||l.codec==vtwire::cc("avc1")) && (!ten||hevc||vp9||av1) && (l.bitdepth==8||ten) &&
     l.width >= 96 && l.height >= 96 && l.width <= maxWidth && l.height <= maxHeight && !((l.width|l.height)&1) &&
     l.codedWidth >= l.width && l.codedWidth <= maxWidth && l.codedHeight >= l.height && l.codedHeight <= maxCodedHeight &&
     !((l.codedWidth|l.codedHeight|l.cropLeft|l.cropTop)&1) &&
