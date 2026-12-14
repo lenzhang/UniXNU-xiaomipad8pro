@@ -88,7 +88,9 @@ lower_tile_shuffle(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    bool index_first = false;
    if (nir_def_is_alu(index)) {
       nir_alu_instr *sel = nir_def_as_alu(index);
-      if (sel->op == nir_op_bcsel && !sel->src[0].swizzle[0] &&
+      /* A scalar condition only: the guard is reused as the new bcsel's. */
+      if (sel->op == nir_op_bcsel && sel->src[0].src.ssa->num_components == 1 &&
+          !sel->src[0].swizzle[0] &&
           !sel->src[1].swizzle[0] && !sel->src[2].swizzle[0]) {
          index_first = is_lane(sel->src[2].src.ssa);
          if (index_first || is_lane(sel->src[1].src.ssa)) {
