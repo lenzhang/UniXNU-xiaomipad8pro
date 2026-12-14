@@ -8,7 +8,7 @@
 //   cache_fallback_host PLUGIN_EXECUTABLE [--expect-no-device]
 //   cache_fallback_host --shader-cache-env CACHE_ROOT
 //
-// The second form is the ir3 disk cache's directory guard alone (frontend/ShaderCacheEnv.h, the header frontend 0027/0163 call before
+// The second form is the ir3 disk cache's directory guard alone (frontend/ShaderCacheEnv.h, the header frontend 0027/0164 call before
 // the first device open), over the real header and no plugin: it prints the two Mesa variables it left in the environment
 // (`ENV MESA_SHADER_CACHE_DIR=...`, `ENV MESA_SHADER_CACHE_DISABLE=...`, `(unset)` when absent) and the verdict line.
 // The first form prints the same two lines after its open, which is what Turnip's disk cache would have read.

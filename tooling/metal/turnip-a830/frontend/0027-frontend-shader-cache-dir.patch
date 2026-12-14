@@ -10,7 +10,7 @@ ShaderCacheEnv.h makes <cache root>/ir3 in the cache root the plugin probed, onl
 SANDBOX_FILTER_PATH and SANDBOX_CHECK_NO_REPORT) allows it, and sets MESA_SHADER_CACHE_DIR to it; else MESA_SHADER_CACHE_DISABLE=true,
 so Mesa never probes $HOME/.cache. A value the environment already holds stands. One line on the unified log says which.
 
-The installed series carries the same change as 0163 (its open path is nativeBridgeOpenWithLegacyCache behind the same
+The installed series carries the same change as 0164 (its open path is nativeBridgeOpenWithLegacyCache behind the same
 entry point); ShaderCacheEnv.h is in both frontend directories.
 Host check: tooling/metal/turnip-a830/test-cache-fallback-host.sh (the guard's cases over the real header, and the plugin's own
 device path).

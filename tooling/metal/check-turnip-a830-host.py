@@ -13,7 +13,7 @@ used and no shader runs: the software CP retires every submission at once.
     check-turnip-a830-host.py [--library DYLIB] [--out DIR] [--no-plugin-smoke] [--feedback-regressions]
 
 Runs, each must pass:
-  0. shader-cache (the on-disk ir3 cache, frontend 0027/0163): the recipe builds Turnip with -Dshader-cache=enabled and a build id
+  0. shader-cache (the on-disk ir3 cache, frontend 0027/0164): the recipe builds Turnip with -Dshader-cache=enabled and a build id
      of the build's identity (not the VM build's static forty '1', which would serve a stale cache after a compiler change); the
      staged meson build reports shader-cache enabled with that id; the dylib carries Mesa's disk cache (disk_cache_create and
      disk_cache_put, which the disabled build's inline stubs leave out: `nm | grep disk_cache` alone also matches ir3's stubs) and

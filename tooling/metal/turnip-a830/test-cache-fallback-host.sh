@@ -18,7 +18,7 @@
 #               runtime writes, fall through to the next candidate, and leave the read-only directory as it found it;
 #   halfdeny:   the same refusal from a profile (deny file-write* at m2v/v1 only) with nothing pre-made: the plugin makes m2v,
 #               is refused at v1, removes the empty m2v it made, and opens on the next candidate.
-#   ir3 cache (frontend 0027 / 0163, tooling/metal/turnip-a830/frontend/ShaderCacheEnv.h): the directory Turnip's on-disk shader cache
+#   ir3 cache (frontend 0027 / 0164, tooling/metal/turnip-a830/frontend/ShaderCacheEnv.h): the directory Turnip's on-disk shader cache
 #               is given, read from the environment after the plugin's open (the helper prints MESA_SHADER_CACHE_DIR and
 #               MESA_SHADER_CACHE_DISABLE): sandboxed -> DISABLE=true, no DIR, no ir3 directory made, and nothing under $HOME/.cache (HOME
 #               is a fresh directory per run); writable -> DIR=<the m2v directory the device opened on>/ir3, made 0700, and Turnip (built with
