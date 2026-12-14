@@ -86,8 +86,16 @@ for scenario; do
             options+=(PIANO_DIRECT_COMPUTE_DEPTH=4 PIANO_DIRECT_MAX_DISPATCHES=64 PIANO_DIRECT_PIPELINE_DISPATCHES=1)
             if [[ "$scenario" == window-joined* ]]; then options+=(PIANO_DIRECT_COALESCE_COMMANDS=1); fi ;;
         scratch) options+=(PIANO_DIRECT_COMPUTE_DEPTH=2 PIANO_DIRECT_MAX_DISPATCHES=1) ;;
-        # Pipeline, Busy and timeout cases exercise the defaults. Keep a serial control.
-        batched) options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1 PIANO_DIRECT_COMPUTE_DEPTH=1 PIANO_DIRECT_MERGE_PASSES=0) ;;
+        # The pipeline cases count 16-dispatch chunks, depth-two waits, full barriers and the
+        # 320-dispatch encoder limit: the previous defaults, now explicit overrides. The shipped
+        # profile is exercised by the window and hazard cases and by the unset-env default run.
+        pipeline|pipeline-busy|pipeline-timeout)
+            options+=(PIANO_DIRECT_MAX_DISPATCHES=16 PIANO_DIRECT_MAX_ENCODER_DISPATCHES=320
+                PIANO_DIRECT_COMPUTE_DEPTH=2 PIANO_DIRECT_PIPELINE_DISPATCHES=0
+                PIANO_DIRECT_PIPELINE_PASSES=0 PIANO_DIRECT_UCHE_BARRIER=full) ;;
+        # Keep a serial control.
+        # The capacity-split check counts 16-dispatch chunks: the previous default, now an override.
+        batched) options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1 PIANO_DIRECT_COMPUTE_DEPTH=1 PIANO_DIRECT_MERGE_PASSES=0 PIANO_DIRECT_MAX_DISPATCHES=16) ;;
         master|hybrid-master) options+=(PIANO_METAL_DIRECT=0) ;;
         pure-default|hybrid-default) options=() ;;
         hybrid-single-switch) options=(PIANO_METAL_DIRECT=1) ;;
