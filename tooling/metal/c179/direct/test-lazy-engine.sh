@@ -65,5 +65,15 @@ for mode in $modes; do
     fi
     "${run_env[@]}" "$mode_dir/lazy-session-tests" \
         "$mode_dir/lazy-fake-icd.dylib" "$metallib" "$mode_dir/scratch"
+
+    echo "=== exit-safety-tests ($arch sanitize=$mode lib=$(basename "$(dirname "$(dirname "$(dirname "$lib_for_mode")")")")) ==="
+    xcrun clang++ "${flags[@]}" "${includes[@]}" -Wexit-time-destructors -Werror=exit-time-destructors \
+        -x objective-c++ -fobjc-arc "$here/exit_safety_tests.mm" -x none \
+        "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
+        -framework Foundation -framework Metal -framework IOKit -framework CoreFoundation \
+        -o "$mode_dir/exit-safety-tests"
+    "${run_env[@]}" "$mode_dir/exit-safety-tests" \
+        "$mode_dir/lazy-fake-icd.dylib" "$metallib" "$mode_dir/scratch" \
+        "${PIANO_EXIT_SAFETY_ITERS:-100}"
 done
-echo "PASS lazy-session-tests ($modes)"
+echo "PASS lazy-session-tests + exit-safety-tests ($modes)"
