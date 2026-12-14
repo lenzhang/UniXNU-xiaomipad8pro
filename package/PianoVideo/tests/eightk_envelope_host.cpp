@@ -451,7 +451,7 @@ const char *const kDecoderModelBits =
     "1" "0011";                                    // initial_display_delay_present_for_this_op[0], _minus_1[0] 3
 // AV1: the parser, then the av1C itself - the four header bytes plus the configOBUs every real MP4 carries (a
 // SEQUENCE_HEADER OBU, with or without a temporal delimiter or a metadata OBU). The record's profile, seq_level_idx and
-// bit depth must agree with that sequence header; anything else in the tail is refused.
+// bit depth must agree with that sequence header; frame/tile data and malformed OBUs in the tail are refused.
 void av1Record() {
   using Record = std::vector<uint8_t>;
   const auto record = [](const uint8_t *bytes, uint32_t n) { return Record(bytes, bytes + n); };
@@ -489,15 +489,27 @@ void av1Record() {
     CHECK(!parses(lie));
     lie = record(kAv1C1080, sizeof kAv1C1080); lie[16] |= 0x04;  // a monochrome sequence header
     CHECK(!parses(lie));
-    // A temporal delimiter and a metadata OBU may accompany the sequence header; metadata alone may not stand in for it.
+    // A temporal delimiter and a metadata OBU may accompany the sequence header or appear alone in configOBUs
+    // (AV1-ISOBMFF 2.3.3: zero or more OBUs, zero or one sequence header); tile data alone, an empty sequence header,
+    // or a truncated metadata OBU stay refused.
     Record withTd = record(kAv1C1080, 4), withMeta = record(kAv1C1080, 4), meta = record(kAv1C1080, 4);
+    Record tileOnly = record(kAv1C1080, 4), emptySeq = record(kAv1C1080, 4), shortMeta = record(kAv1C1080, 4);
     const Record seq = tail(record(kAv1C1080, sizeof kAv1C1080));
     const uint8_t td[] = {0x12, 0x00}, metadata[] = {0x2a, 0x01, 0x00}, frame[] = {0x32, 0x02, 0x00, 0x00};
+    const uint8_t tile[] = {0x22, 0x01, 0x00}, noSeqBody[] = {0x0a, 0x00}, truncMeta[] = {0x2a, 0x02, 0x00};
     withTd.insert(withTd.end(), std::begin(td), std::end(td)); withTd.insert(withTd.end(), seq.begin(), seq.end());
     withMeta.insert(withMeta.end(), seq.begin(), seq.end()); withMeta.insert(withMeta.end(), std::begin(metadata), std::end(metadata));
     meta.insert(meta.end(), std::begin(metadata), std::end(metadata));
-    CHECK(parses(withTd) && parses(withMeta) && !parses(meta));
-    // Frame data, a trailing byte, a dirty padding bit, a wrong or truncated size, a reserved OBU bit: all refused.
+    tileOnly.insert(tileOnly.end(), std::begin(tile), std::end(tile));
+    emptySeq.insert(emptySeq.end(), std::begin(noSeqBody), std::end(noSeqBody));
+    shortMeta.insert(shortMeta.end(), std::begin(truncMeta), std::end(truncMeta));
+    CHECK(parses(withTd) && parses(withMeta) && parses(meta));
+    CHECK(!parses(tileOnly) && !parses(emptySeq) && !parses(shortMeta));
+    // obu_reserved_1bit is ignored by a decoder (AV1 6.2.2). Frame data, a trailing garbage byte, a dirty padding bit,
+    // a short or oversize leb128 size, a shifted sizeless header, the forbidden OBU bit, a truncated extension header,
+    // and an unsized reserved tail byte: all refused.
+    Record reservedBit = record(kAv1C1080, sizeof kAv1C1080); reservedBit[4] = 0x0b;
+    CHECK(parses(reservedBit));                            // obu_reserved_1bit ignored (AV1 6.2.2)
     Record bad = record(kAv1C1080, sizeof kAv1C1080);
     bad.insert(bad.end(), std::begin(frame), std::end(frame));
     CHECK(!parses(bad));                                   // frame data
@@ -508,11 +520,15 @@ void av1Record() {
     bad = record(kAv1C1080, sizeof kAv1C1080); bad[5] = 4;
     CHECK(!parses(bad));                                   // obu_size short of its payload
     bad = record(kAv1C1080, sizeof kAv1C1080); bad[4] = 0x08;
-    CHECK(!parses(bad));                                   // an OBU without a size field
-    bad = record(kAv1C1080, sizeof kAv1C1080); bad[4] = 0x0b;
-    CHECK(!parses(bad));                                   // the reserved OBU bit
+    CHECK(!parses(bad));                                   // sizeless flag with the size byte still present
+    bad = record(kAv1C1080, sizeof kAv1C1080); bad[4] = 0x8a;
+    CHECK(!parses(bad));                                   // obu_forbidden_bit set (AV1 5.3.2)
+    const uint8_t overLeb[] = {0x81, 0x08, 0x0c, 0x00, 0x0a, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00};
+    CHECK(!parses(record(overLeb, sizeof overLeb)));       // oversize leb128 (> 8 bytes)
+    const uint8_t truncExt[] = {0x81, 0x08, 0x0c, 0x00, 0x0e};
+    CHECK(!parses(record(truncExt, sizeof truncExt)));     // extension flag set without extension byte
     const uint8_t five[] = {0x81, 0x08, 0x0c, 0x00, 0x00};
-    CHECK(!parses(record(five, sizeof five)));             // one tail byte is never a header plus a size
+    CHECK(!parses(record(five, sizeof five)));             // unsized reserved type 0 (trailing garbage byte)
     // The 8K record through dsta: the av1C is accepted, and the layout is placed as two runs (VideoArena.h placeLayout):
     // it exceeds one IOVA range, its pixel run fits one, its span fits the window.
     const uint64_t span = session::Av1Geometry::arenaBytes(Width, CodedHeight, session::Av1Geometry::MaxN);
