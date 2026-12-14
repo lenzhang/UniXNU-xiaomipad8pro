@@ -254,6 +254,31 @@ register model and a standalone kernel for the linked instruction audit.
 python3 tooling/k27/test-piano-pfz-specres.py "$XNU" --kernel "$KERNEL"
 ```
 
+### CPU hot paths (0164-0167)
+
+[0164](0164-k27-piano-user-ssbs-default.patch) starts user threads with
+PSTATE.SSBS=1 when ID_AA64PFR1_EL1 reports FEAT_SSBS. SM8750 reports
+FEAT_SSBS2 on all eight CPUs. Real Macs and Linux do the same. The kernel
+keeps SSBS as before. `machdep.piano_user_ssbs` (default 1) applies to
+threads created afterwards, so one boot can A/B a benchmark.
+
+[0165](0165-k27-piano-inner-shareable-normal-memory.patch) maps normal
+cacheable memory and the table walks Inner Shareable, as Linux does on
+this SoC. Write-combined, uncached and device mappings do not change.
+
+[0166](0166-k27-piano-native-global-shared-region-tlb.patch) keeps
+shared-region TLB entries global in the native kernel (`XNU_VM_GUEST=0`),
+as on a real Mac. Gunyah gives the primary VM's vCPUs one physical CPU
+each. The crosvm guest keeps baseline 0050's non-global entries.
+16-bit ASIDs stay on in every build. The WFI path counts idle entries
+only with `pc-sample=N`.
+
+[0167](0167-k27-piano-development-config-strip.patch) finishes 0161's
+DEVELOPMENT trim. It drops iokitstats, iotracking, memory
+microstackshots and importance tracing, and skips precise user/kernel
+time as RELEASE does. `python3 tooling/k27/test-piano-cpuperf.py "$XNU"`
+checks a staged tree for all four.
+
 ### VM fault census
 
 [0157](0157-k27-piano-vmfault-census.patch) starts with

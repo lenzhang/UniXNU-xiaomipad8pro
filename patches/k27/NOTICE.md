@@ -8,6 +8,8 @@ Patch 0101 adapts the idle CPU selector and validates SM8750 affinities from Uni
 
 Patches 0130-0134 import the discontiguous-physical-memory set that [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) runs on the same SoC and the same XNU (xnu-12377.121.6, the same droidvm and k27 baseline series): each diff is unchanged, its author and date are kept, and the source revisions are listed below. The first, second, fourth and fifth are rponeawa's contributions to UniXNU/UniXNU under BSD-2-Clause-Patent (their XNU-derived code is APSL-2.0, as this series); the third is that repository's own patch (BSD-2-Clause-Patent; XNU-derived code APSL-2.0).
 
+Patches 0164 and 0165 adapt [sqlsec/Snapdragon-Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh) `7ad4c76`, `patches/xnu-x1e/0032-x1e-user-ssbs-default.patch` and `patches/xnu-x1e/0034-x1e-inner-shareable-normal-memory.patch`. That project is MIT licensed (Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors); its XNU patches are APSL-2.0, as this series.
+
 Copyright (c) 2026, UniXNU contributors. All rights reserved.
 
 SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -77,3 +79,5 @@ POSSIBILITY OF SUCH DAMAGE.
 - 0132 Retain split outside-memory ranges from the loader (16 to 128 runs). [onepluspad-2pro-macos `0824648`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/08246480dbe0814dc4caf16e157fcc8b06a7b502), `kernel/patches/xnu-12377.121.6/local/fix-retain-split-outside-memory-ranges-from-the-loader.patch`: UniXNU [`0a78e874`](https://github.com/UniXNU/UniXNU/commit/0a78e874bd41308621b15c78d1adb6ba9c0213bd).
 - 0133 Probe every page in loader-listed outside memory. [onepluspad-2pro-macos `0824648`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/08246480dbe0814dc4caf16e157fcc8b06a7b502), `kernel/patches/xnu-12377.121.6/local/vm-probe-every-page-in-loader-listed-outside-memory.patch`: UniXNU [`0282fdd9`](https://github.com/UniXNU/UniXNU/commit/0282fdd9322527e8ceb39e68151504b3a59a8e47).
 - 0134 Distinguish DDR banks, reserved holes and allocated outside pages. [onepluspad-2pro-macos `0824648`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/08246480dbe0814dc4caf16e157fcc8b06a7b502), `kernel/patches/xnu-12377.121.6/local/arm64-distinguish-DDR-banks-reserved-holes-and-allocated-out.patch` (the repository's own patch of 2026-11-26).
+- 0164 Start EL0 threads with PSTATE.SSBS=1. sqlsec/Snapdragon-Hackintosh [`7ad4c76`](https://github.com/sqlsec/Snapdragon-Hackintosh/commit/7ad4c767de76f00c24f1a2bb7c5a42847626f017), `patches/xnu-x1e/0032-x1e-user-ssbs-default.patch`.
+- 0165 Map normal memory Inner Shareable. sqlsec/Snapdragon-Hackintosh [`7ad4c76`](https://github.com/sqlsec/Snapdragon-Hackintosh/commit/7ad4c767de76f00c24f1a2bb7c5a42847626f017), `patches/xnu-x1e/0034-x1e-inner-shareable-normal-memory.patch`.
