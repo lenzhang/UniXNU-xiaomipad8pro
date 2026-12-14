@@ -66,7 +66,12 @@ enum bucket {
 	TH_BUCKET_RUN,
 };
 
+typedef struct task { int id; } *task_t;
+static struct task kernel_task_storage, user_task_storage;
+static task_t kernel_task = &kernel_task_storage;
+
 typedef struct thread {
+	task_t task;
 	int sched_pri;
 	unsigned state;
 	processor_t bound_processor;
@@ -74,6 +79,8 @@ typedef struct thread {
 	void *affinity_set;
 	enum bucket th_sched_bucket;
 } *thread_t;
+
+static task_t get_threadtask(thread_t thread) { return thread->task; }
 
 static struct pset base, prime;
 static struct processor processors[8];
@@ -334,6 +341,71 @@ test_bypasses(struct thread thread)
 	CHECK(piano_oryon_preferred_pset(&thread) == NULL);
 }
 
+/* k27 0168: kernel_task threads prefer the base pset (stock sched_amp keeps them off the P cluster). */
+static void
+test_kernel_task_base(struct thread thread)
+{
+	struct thread kernel = thread;
+	kernel.task = kernel_task;
+	CHECK(piano_oryon_kernel_base == 1);
+	for (enum bucket bucket = TH_BUCKET_FIXPRI; bucket < TH_BUCKET_RUN; ++bucket) {
+		kernel.th_sched_bucket = bucket;
+		thread.th_sched_bucket = bucket;
+		CHECK(piano_oryon_preferred_pset(&kernel) == &base);
+		const bool background = bucket == TH_BUCKET_SHARE_UT || bucket == TH_BUCKET_SHARE_BG;
+		CHECK(piano_oryon_preferred_pset(&thread) == (background ? &base : &prime));
+	}
+	kernel.th_sched_bucket = TH_BUCKET_FIXPRI;
+	thread.th_sched_bucket = TH_BUCKET_FIXPRI;
+
+	load_idle(0xff);
+	CHECK(pick(&kernel, &prime) == 0);   /* a base CPU, not cpu7 */
+	CHECK(pick(&thread, &base) == 7);    /* a user FIXPRI thread still goes Prime-first */
+	load_idle(0xc0);
+	CHECK(pick(&kernel, &base) == 7);    /* no idle base CPU: spill to an idle Prime CPU */
+	load_idle(0x00);
+	CHECK(pick(&kernel, &base) == -1);   /* nothing idle: the generic AMP path decides */
+
+	/* A spilled kernel thread on Prime goes back to base at the slice boundary when base has an idle CPU. */
+	load_idle(cpu_bit(2));
+	processors[7].first_timeslice = true;
+	CHECK(!avoid_for_prime_policy(&processors[7], &kernel));
+	processors[7].first_timeslice = false;
+	CHECK(avoid_for_prime_policy(&processors[7], &kernel));
+	CHECK(!avoid_for_prime_policy(&processors[2], &kernel));
+	load_idle(cpu_bit(6));
+	CHECK(!avoid_for_prime_policy(&processors[2], &kernel));   /* a kernel thread is not pulled to Prime */
+	CHECK(avoid_for_prime_policy(&processors[2], &thread));    /* a user thread still is */
+
+	/* Bypasses still win over the kernel_task rule. */
+	kernel.sched_pri = BASEPRI_RTQUEUES;
+	CHECK(piano_oryon_preferred_pset(&kernel) == NULL);
+	kernel.sched_pri = 81;
+	kernel.bound_processor = &processors[7];
+	CHECK(piano_oryon_preferred_pset(&kernel) == NULL);
+	kernel.bound_processor = NULL;
+	kernel.th_bound_pset_id = 1;
+	CHECK(piano_oryon_preferred_pset(&kernel) == NULL);
+	kernel.th_bound_pset_id = THREAD_BOUND_PSET_NONE;
+	kernel.affinity_set = &prime;
+	CHECK(piano_oryon_preferred_pset(&kernel) == NULL);
+	kernel.affinity_set = NULL;
+	kernel.state = TH_IDLE;
+	CHECK(piano_oryon_preferred_pset(&kernel) == NULL);
+	kernel.state = 0;
+	piano_oryon_prime_first = 0;
+	CHECK(piano_oryon_preferred_pset(&kernel) == NULL);
+	piano_oryon_prime_first = 1;
+
+	/* The A/B sysctl restores 0147's Prime-first for kernel threads. */
+	piano_oryon_kernel_base = 0;
+	CHECK(piano_oryon_preferred_pset(&kernel) == &prime);
+	load_idle(0xff);
+	CHECK(pick(&kernel, &base) == 7);
+	piano_oryon_kernel_base = 1;
+	load_idle(0xff);
+}
+
 int
 main(void)
 {
@@ -347,7 +419,7 @@ main(void)
 	register_pset(&prime);
 	CHECK(piano_oryon_base_pset == &base && piano_prime_pset == &prime);
 	CHECK(piano_prime_cpumask == (cpu_bit(6) | cpu_bit(7)));
-	struct thread thread = {.sched_pri = 31, .th_bound_pset_id = THREAD_BOUND_PSET_NONE,
+	struct thread thread = {.task = &user_task_storage, .sched_pri = 31, .th_bound_pset_id = THREAD_BOUND_PSET_NONE,
 	    .th_sched_bucket = TH_BUCKET_SHARE_DF};
 	test_bypasses(thread);
 	test_default_placement(thread);
@@ -355,6 +427,7 @@ main(void)
 	test_rebalance(thread);
 	test_contention_and_masks(thread);
 	test_all_idle_maps(thread);
+	test_kernel_task_base(thread);
 	printf("Oryon Prime-first (CONFIG_SCHED_CLUTCH=%d): %u checks passed\n", CONFIG_SCHED_CLUTCH, checks);
 	return 0;
 }

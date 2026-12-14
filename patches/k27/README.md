@@ -254,7 +254,7 @@ register model and a standalone kernel for the linked instruction audit.
 python3 tooling/k27/test-piano-pfz-specres.py "$XNU" --kernel "$KERNEL"
 ```
 
-### CPU hot paths (0164-0167)
+### CPU hot paths (0164-0168)
 
 [0164](0164-k27-piano-user-ssbs-default.patch) starts user threads with
 PSTATE.SSBS=1 when ID_AA64PFR1_EL1 reports FEAT_SSBS. SM8750 reports
@@ -278,6 +278,14 @@ DEVELOPMENT trim. It drops iokitstats, iotracking, memory
 microstackshots and importance tracing, and skips precise user/kernel
 time as RELEASE does. `python3 tooling/k27/test-piano-cpuperf.py "$XNU"`
 checks a staged tree for all four.
+
+[0168](0168-k27-piano-oryon-kernel-task-base.patch) sends kernel_task
+threads to the base (gold) pset first, as stock `sched_amp` keeps them off
+the P cluster. 0147 had mapped their fixed-priority bucket to the two Prime
+CPUs, so driver workloops and thread calls took cpu7 from a blocked
+single-thread worker. They still spill to an idle Prime CPU when base is
+busy. `machdep.piano_oryon_kernel_base` (default 1) gives a one-boot A/B;
+`tooling/k27/test-piano-oryon-prime-first.sh` covers it.
 
 ### VM fault census
 

@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Tue, 15 Dec 2026 02:30:00 +0800
+Subject: [PATCH] k27 0168: kernel_task threads prefer the base (gold) pset
+
+k27 0147 (Prime-first) maps TH_BUCKET_FIXPRI to the Prime pset. Every
+kernel_task thread starts in TH_MODE_FIXED (sched_amp_initial_thread_sched_mode)
+and so lands in TH_BUCKET_FIXPRI: IOKit workloops, thread calls and driver
+poll threads were all steered to the two Prime CPUs. On pad1 S36p22 that was
+~700 Prime picks/s against ~24 context switches/s of the Geekbench
+single-thread worker; kernel threads took cpu7 whenever the worker blocked,
+pushing it to cpu6 (cold L1/TLB) or gold, most in Text Processing.
+
+Stock sched_amp keeps kernel_task off the P cluster (recommended_pset_type()).
+Do the same here: kernel_task threads prefer the base pset and still spill to
+an idle Prime CPU when no base CPU is idle; the slice-boundary rebalance of
+0147 returns them to base. User threads are unchanged. Bound, RT, idle and
+affinity threads keep bypassing the policy. machdep.piano_oryon_kernel_base
+(default 1) sets 0 for an A/B on one boot.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ bsd/dev/arm64/sysctl.c | 24 ++++++++++++++++++++++++
+ osfmk/kern/sched_amp.c | 12 ++++++++++++
+ 2 files changed, 36 insertions(+)
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 4d98486..05ab3f5 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -443,6 +443,30 @@ SYSCTL_QUAD(_machdep, OID_AUTO, piano_prime_pset_picks, CTLFLAG_RD | CTLFLAG_LOC
+     &piano_prime_pset_picks, "Prime-first dispatches to an idle Prime CPU");
+ SYSCTL_QUAD(_machdep, OID_AUTO, piano_prime_spill_picks, CTLFLAG_RD | CTLFLAG_LOCKED,
+     &piano_prime_spill_picks, "Prime-first dispatches that used an idle CPU in the other pset");
++
++/* piano (k27 0168): kernel_task threads prefer the base pset (default 1); 0 restores Prime-first for them. */
++extern uint32_t piano_oryon_kernel_base;
++static int
++sysctl_piano_oryon_kernel_base SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	int value = os_atomic_load(&piano_oryon_kernel_base, relaxed) != 0;
++	int new_value = value, changed = 0;
++	int error = sysctl_io_number(req, value, sizeof(int), &new_value, &changed);
++	if (error || !changed) {
++		return error;
++	}
++	if (new_value != 0 && new_value != 1) {
++		return EINVAL;
++	}
++	os_atomic_store(&piano_oryon_kernel_base, (uint32_t)new_value, relaxed);
++	return 0;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_oryon_kernel_base,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_oryon_kernel_base, "I",
++    "kernel_task threads prefer the base (gold) pset, as stock sched_amp keeps them off the P cluster");
+ #endif
+ 
+ /* piano (k27 0136): the memory KPI (osfmk/arm64/piano_vm_kpi.c) and what k27 0130/0131 told the VM, readable without
+diff --git a/osfmk/kern/sched_amp.c b/osfmk/kern/sched_amp.c
+index 9ecf80a..6244d1b 100644
+--- a/osfmk/kern/sched_amp.c
++++ b/osfmk/kern/sched_amp.c
+@@ -193,6 +193,14 @@ SECURITY_READ_ONLY_LATE(static processor_set_t) piano_prime_pset;
+ SECURITY_READ_ONLY_LATE(static uint64_t) piano_prime_cpumask;
+ uint64_t piano_prime_pset_picks;
+ uint64_t piano_prime_spill_picks;
++/*
++ * piano (k27 0168): kernel_task threads (TH_MODE_FIXED, so TH_BUCKET_FIXPRI) prefer the base pset. Stock
++ * sched_amp keeps kernel_task off the P cluster (recommended_pset_type()); without this, every IOKit workloop,
++ * thread call and driver poll thread is steered to the two Prime CPUs, wakes them in idle gaps and takes cpu7
++ * from a blocked single-thread worker. They still spill to an idle Prime CPU when all base CPUs are busy.
++ * machdep.piano_oryon_kernel_base (default 1) turns it off for an A/B on one boot.
++ */
++uint32_t piano_oryon_kernel_base = 1;
+ 
+ static processor_set_t
+ piano_oryon_preferred_pset(thread_t thread)
+@@ -206,6 +214,10 @@ piano_oryon_preferred_pset(thread_t thread)
+ 		return PROCESSOR_SET_NULL;
+ 	}
+ 
++	if (os_atomic_load(&piano_oryon_kernel_base, relaxed) && get_threadtask(thread) == kernel_task) {
++		return piano_oryon_base_pset;
++	}
++
+ 	switch (thread->th_sched_bucket) {
+ 	case TH_BUCKET_FIXPRI:
+ 	case TH_BUCKET_SHARE_FG:

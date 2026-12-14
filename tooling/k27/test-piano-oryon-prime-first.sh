@@ -32,6 +32,39 @@ git -C "$scratch" --git-dir=/dev/null apply --include='*/piano_prime_idle.h' "$i
   printf '\treturn 0;\n}\n'
 } > "$scratch/prime-policy.h"
 
+# k27 0168 edits the same function: apply its sched_amp.c hunks to the extracted policy (context matched by text,
+# trimmed at the outer ends where 0147's extract lacks lines of later patches).
+python3 - "$repo/patches/k27/0168-k27-piano-oryon-kernel-task-base.patch" "$scratch/prime-policy.h" <<'PY'
+import sys
+patch, header = sys.argv[1:]
+text = open(header).read()
+hunks, cur, infile = [], None, False
+for line in open(patch).read().split('\n'):
+    if line.startswith('diff --git '):
+        infile = line.endswith('osfmk/kern/sched_amp.c')
+        cur = None
+    elif infile and line.startswith('@@'):
+        cur = []; hunks.append(cur)
+    elif infile and cur is not None and line[:1] in (' ', '+', '-'):
+        cur.append(line)
+assert len(hunks) == 2, hunks
+for h in hunks:
+    lo, hi = 0, len(h)
+    while True:
+        old = ''.join(l[1:] + '\n' for l in h[lo:hi] if l[0] != '+')
+        new = ''.join(l[1:] + '\n' for l in h[lo:hi] if l[0] != '-')
+        if text.count(old) == 1:
+            text = text.replace(old, new)
+            break
+        assert h[lo][0] == ' ' or h[hi - 1][0] == ' ', 'hunk does not apply'
+        if h[lo][0] == ' ':
+            lo += 1
+        if text.count(''.join(l[1:] + '\n' for l in h[lo:hi] if l[0] != '+')) != 1 and h[hi - 1][0] == ' ':
+            hi -= 1
+open(header, 'w').write(text)
+PY
+grep -q 'piano_oryon_kernel_base' "$scratch/prime-policy.h"
+
 for clutch in 0 1; do
   "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
     -DCONFIG_SCHED_CLUTCH="$clutch" -I "$scratch" -I "$scratch/osfmk/kern" \
