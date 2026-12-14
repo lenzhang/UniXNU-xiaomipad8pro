@@ -191,7 +191,10 @@ struct A830R3bThermal {
         }
         if(gpu && (!last || now-last>=Period)) {
             if(!filterValid) {filter16=raw*16;filterValid=true;trendRef=filter16;trendAt=now;}
-            else filter16+=(raw*16-filter16)/4;
+            /* gpu-soft-ladder (2026-12-15, GB 7.1 Metal clock residency): the quarter-step rounds toward its target. The truncating
+             * update froze 3/16 deci-C short of a sustained reading (15197 under 950*16 at 95.0 C, 14403 over 900*16 at 90.0 C), so
+             * a steady 95.0 C never reached the ladder's line and a steady 90.0 C never released it. */
+            else {const int32_t err=raw*16-filter16;filter16+=err>0?(err+3)/4:(err-3)/4;}
             if(now-trendAt>=500000000) {
                 const int32_t delta=filter16-trendRef;
                 trend=delta>32?1:delta<-32?-1:0;trendAt=now;trendRef=filter16;
@@ -200,7 +203,12 @@ struct A830R3bThermal {
         if(!running || !healthy || boardCap || (android && !skinValid) || raw>=softDeci || filter16>coolDeci*16)coolSince=0;
         else if(!coolSince)coolSince=now;
         else if(now-coolSince>=2000000000ull && step<top) {++step;++ups;events|=1;coolSince=now;}
-        if(running && healthy && (raw>=softDeci || filter16>=softDeci*16) && (!downAt || now-downAt>=500000000)) {
+        /* gpu-soft-ladder: on the android (fullopp) path the soft die ladder enters on the filtered value alone. The single-sample raw
+         * entry let a 100-200 ms hotspot spike drop a level while the filter never reached 95 C (0 of 904 GB samples), and the 2 s
+         * filtered release then held it there. Without android the R3b-607 rules keep the raw entry. The hard exits (raw >= hardDeci,
+         * the 105 C halt) read raw and are not this ladder. */
+        const bool softHot=android?filter16>=softDeci*16:(raw>=softDeci || filter16>=softDeci*16);
+        if(running && healthy && softHot && (!downAt || now-downAt>=500000000)) {
             if(step>3) {--step;++downs;events|=2;}
             downAt=now; // a late window never catches up by dropping several levels
         }
