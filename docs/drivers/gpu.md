@@ -460,7 +460,25 @@ offset and its line says `and=or-served` (the result line ends with it too). The
 bank-skew check stays with the activation transaction's ACT_COMPLETE poll (`Adreno830Start`, which maps all three windows).
 `GPU LLCC readback PRE pa=` names the physical address before every map and load, `POST pa= value=` follows it, so a death in the
 readback leaves the faulting address in the console ring and its pstore mirror. A complete readback is evidence of read access
-and bank policy. GPU routing remains off pending exact Gunyah store permissions and GPU-to-display visibility evidence.
+and bank policy. The GPU's own LLCC transaction (ACT/CLEAR stores, exact Gunyah store permissions, GPU-to-display visibility
+through LLCC write-back) stays off; the GPU route is the GBIF-only tag of the next paragraph.
+
+**GPU LLCC route: the GBIF-only tag (2026-12-15, `REA-gpu-llcc-gbif-scid-1214`; host-tested, not run on the tablet).** The board's
+shim passes `piano-gpu-llcc` through and answers 1 when the argument is absent: the route is on by default,
+`piano-gpu-llcc=0` is the A/B off-switch, and the argument's own value still arms the read-only diagnostic above
+(`PianoA830.cpp` reads it raw). On, `cpStartOnce` hands hwInit SCID 9 (`Sm8750LlccSliceGpu`) without an LLCC transaction:
+`Sm8750LlccEnableGpu`/`CommitGpu` are never called, so the GPU route reads or writes no LLCC address on any boot, whatever the
+grant is (the broadcast-AND window's first load aborted pad2; the island audit and the readback above are the board's own,
+OR-only); the slumber release hook stays bound and is a no-op, nothing being
+owned. Step 9a programs `GBIF_SCACHE_CNTL1` (0x3c02) = 0x09249249 then `GBIF_SCACHE_CNTL0` (0x3c01) = 0x02492500 (SCID 9 in
+their fields, CNTL0 bit 8 the route enable: Linux `a8xx_llc_activate`, KGSL), reads both back strictly (a mismatch refuses the
+start: `A830CpStepScache`, `Readback`) and prints `A830 LLCC GBIF CNTL1=09249249 CNTL0=02492500 valid=3 hw_init=0` on every
+start, the line a default boot must show. Nothing in our boot chain activates slice 9 (no Android kernel; the ABL logo is
+MDSS), so the gain waits on the readback's `POST pa=0x26809004`: bit 0 set, the tag is live; 0x2, the slice is inactive, the tag
+allocates nothing (LLCC passes the requests to DDR, the traffic of today) and the OR-view activation is the next work package.
+Host tests: `test_start` (the default board reaches hwInit with SCID 9 and no helper call, the six windows mapped with no
+store, the restart asks for SCID 9 again, the helper's faults never reached), `test_a830cp` (the two words, their order and the
+read-back, unchanged).
 
 **Ceiling slots (2026-11-11, `../policy.md` §5.3).** `callPlatformFunction("piano-gpu-ceiling", false, (void *)kHz, (void *)client)`:
 one slot per caller, client 0 (param2 null: PianoThermal's passive trip and every caller before the slots), 1 the power profile
