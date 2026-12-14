@@ -233,4 +233,34 @@ constexpr NativeAdrenoSurfaceFencePick NativeAdrenoSurfaceFencePickFence(uint32_
     return {true, reply.target, NativeAdrenoSurfaceFenceHit, saved};
 }
 
+/* Whether `fence` is retired at CP completion watermark `retired` (fence 0 is "none", always retired; wrap-safe). */
+constexpr bool NativeAdrenoSurfaceFenceRetired(uint32_t fence, uint32_t retired)
+{
+    return !NativeAdrenoSurfaceFenceNewer(fence, retired);
+}
+
+/* Flip-time check for a Hit-picked job (NativeGopDisplay::checkSurfaceFence; portable so tests/gop_surface_fence_host.cpp runs
+ * the same code): after the job's fence wait, the display re-queries the provider for the same surface page.
+ *  - early: matched with a non-zero t2 newer than picked and not newer than globalAtProgram (a write issued before PROGRAM but
+ *    recorded after the pick, or any missed writer) and t2 is not yet retired; distance = t2 - picked (mod 2^32).
+ *  - advanced: globalAtProgram is not retired at flip time (the old newest-fence rule would still be waiting).
+ *  - unknown: the re-query did not match (NotReady / off / evicted / zero target).
+ * Fence 0 is "none": picked == 0 or globalAtProgram == 0 yields neither early, advanced nor unknown. */
+struct NativeAdrenoSurfaceFenceCheckResult {
+    bool early;
+    bool advanced;
+    bool unknown;
+    uint32_t distance;
+};
+constexpr NativeAdrenoSurfaceFenceCheckResult NativeAdrenoSurfaceFenceCheck(
+    uint32_t picked, uint32_t globalAtProgram, uint32_t t2, bool matched, bool t2Retired, bool globalRetired)
+{
+    if (!picked || !globalAtProgram) return {false, false, false, 0};
+    if (!matched || !t2) return {false, false, true, 0};
+    const bool laterWriter = NativeAdrenoSurfaceFenceNewer(t2, picked) && !NativeAdrenoSurfaceFenceNewer(t2, globalAtProgram);
+    const bool early = laterWriter && !t2Retired;
+    const bool advanced = !globalRetired;
+    return {early, advanced, false, early ? uint32_t(t2 - picked) : 0u};
+}
+
 #endif

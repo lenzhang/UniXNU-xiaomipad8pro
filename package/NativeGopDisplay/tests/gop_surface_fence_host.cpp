@@ -234,12 +234,189 @@ int drag()
     return 0;
 }
 
+int checkDecision()
+{
+    // Early: t2 newer than picked, not newer than globalAtProgram, and t2 not yet retired.
+    {
+        const auto r = NativeAdrenoSurfaceFenceCheck(901, 1000, 905, true, false, false);
+        CHECK(r.early && r.advanced && !r.unknown && r.distance == 4);
+    }
+    // Boundary t2 == globalAtProgram is still "not newer than globalAtProgram".
+    {
+        const auto r = NativeAdrenoSurfaceFenceCheck(901, 1000, 1000, true, false, false);
+        CHECK(r.early && r.advanced && !r.unknown && r.distance == 99);
+    }
+    // Later writer already retired before flip: not early, still advanced if global is not retired.
+    {
+        const auto r = NativeAdrenoSurfaceFenceCheck(901, 1000, 905, true, true, false);
+        CHECK(!r.early && r.advanced && !r.unknown && r.distance == 0);
+    }
+    // Write issued AFTER PROGRAM (t2 newer than globalAtProgram): not early.
+    {
+        const auto r = NativeAdrenoSurfaceFenceCheck(901, 1000, 1001, true, false, false);
+        CHECK(!r.early && r.advanced && !r.unknown && r.distance == 0);
+    }
+    // Older t2 than picked: not early.
+    {
+        const auto r = NativeAdrenoSurfaceFenceCheck(905, 1000, 901, true, false, false);
+        CHECK(!r.early && r.advanced && !r.unknown && r.distance == 0);
+    }
+    // Advanced (the intended gain): t2 == picked, retired, while globalAtProgram is still in flight.
+    {
+        const auto r = NativeAdrenoSurfaceFenceCheck(901, 1000, 901, true, true, false);
+        CHECK(!r.early && r.advanced && !r.unknown && r.distance == 0);
+    }
+    // Both retired (neither early nor advanced nor unknown).
+    {
+        const auto a = NativeAdrenoSurfaceFenceCheck(901, 1000, 901, true, true, true);
+        CHECK(!a.early && !a.advanced && !a.unknown && a.distance == 0);
+        const auto b = NativeAdrenoSurfaceFenceCheck(901, 1000, 950, true, true, true);
+        CHECK(!b.early && !b.advanced && !b.unknown && b.distance == 0);
+        const auto c = NativeAdrenoSurfaceFenceCheck(1000, 1000, 1000, true, true, true);
+        CHECK(!c.early && !c.advanced && !c.unknown && c.distance == 0);
+    }
+    // Unmatched (unknown): regardless of retired flags or t2 value.
+    {
+        const auto a = NativeAdrenoSurfaceFenceCheck(901, 1000, 0, false, false, false);
+        CHECK(!a.early && !a.advanced && a.unknown && a.distance == 0);
+        const auto b = NativeAdrenoSurfaceFenceCheck(901, 1000, 950, false, false, false);
+        CHECK(!b.early && !b.advanced && b.unknown && b.distance == 0);
+        const auto c = NativeAdrenoSurfaceFenceCheck(901, 1000, 1000, false, true, true);
+        CHECK(!c.early && !c.advanced && c.unknown && c.distance == 0);
+    }
+    // Wrap-around fences across 0xffffffff -> 1.
+    {
+        const auto earlyWrap = NativeAdrenoSurfaceFenceCheck(0xfffffffeu, 5u, 2u, true, false, false);
+        CHECK(earlyWrap.early && earlyWrap.advanced && !earlyWrap.unknown && earlyWrap.distance == 4u);
+        const auto earlyEdge = NativeAdrenoSurfaceFenceCheck(0xffffffffu, 2u, 1u, true, false, false);
+        CHECK(earlyEdge.early && earlyEdge.advanced && !earlyEdge.unknown && earlyEdge.distance == 2u);
+        const auto earlyPreZero = NativeAdrenoSurfaceFenceCheck(0xfffffffeu, 1u, 0xffffffffu, true, false, false);
+        CHECK(earlyPreZero.early && earlyPreZero.advanced && !earlyPreZero.unknown && earlyPreZero.distance == 1u);
+        const auto afterGlobalWrap = NativeAdrenoSurfaceFenceCheck(0xfffffffeu, 1u, 2u, true, false, false);
+        CHECK(!afterGlobalWrap.early && afterGlobalWrap.advanced && !afterGlobalWrap.unknown && afterGlobalWrap.distance == 0);
+        const auto olderWrap = NativeAdrenoSurfaceFenceCheck(2u, 5u, 0xfffffffeu, true, false, false);
+        CHECK(!olderWrap.early && olderWrap.advanced && !olderWrap.unknown && olderWrap.distance == 0);
+        const auto advancedWrap = NativeAdrenoSurfaceFenceCheck(0xfffffffeu, 2u, 0xfffffffeu, true, true, false);
+        CHECK(!advancedWrap.early && advancedWrap.advanced && !advancedWrap.unknown && advancedWrap.distance == 0);
+        const auto retiredWrap = NativeAdrenoSurfaceFenceCheck(0xfffffffeu, 2u, 0xfffffffeu, true, true, true);
+        CHECK(!retiredWrap.early && !retiredWrap.advanced && !retiredWrap.unknown && retiredWrap.distance == 0);
+    }
+    // Retirement watermark helper across wrap and fence 0.
+    CHECK(NativeAdrenoSurfaceFenceRetired(901, 901) && NativeAdrenoSurfaceFenceRetired(901, 902));
+    CHECK(!NativeAdrenoSurfaceFenceRetired(901, 900));
+    CHECK(!NativeAdrenoSurfaceFenceRetired(1, 0) && !NativeAdrenoSurfaceFenceRetired(0x80000001u, 0));
+    CHECK(NativeAdrenoSurfaceFenceRetired(0, 0) && NativeAdrenoSurfaceFenceRetired(0, 10));
+    CHECK(NativeAdrenoSurfaceFenceRetired(0xffffffffu, 1u) && !NativeAdrenoSurfaceFenceRetired(1u, 0xffffffffu));
+    // Fence 0 ("none") in each position.
+    {
+        const auto noPicked = NativeAdrenoSurfaceFenceCheck(0, 1000, 905, true, false, false);
+        CHECK(!noPicked.early && !noPicked.advanced && !noPicked.unknown && noPicked.distance == 0);
+        const auto noGlobal = NativeAdrenoSurfaceFenceCheck(901, 0, 905, true, false, false);
+        CHECK(!noGlobal.early && !noGlobal.advanced && !noGlobal.unknown && noGlobal.distance == 0);
+        const auto noT2 = NativeAdrenoSurfaceFenceCheck(901, 1000, 0, true, false, false);
+        CHECK(!noT2.early && !noT2.advanced && noT2.unknown && noT2.distance == 0);
+        const auto allZero = NativeAdrenoSurfaceFenceCheck(0, 0, 0, false, false, false);
+        CHECK(!allZero.early && !allZero.advanced && !allZero.unknown && allZero.distance == 0);
+        const auto allZeroMatched = NativeAdrenoSurfaceFenceCheck(0, 0, 0, true, false, false);
+        CHECK(!allZeroMatched.early && !allZeroMatched.advanced && !allZeroMatched.unknown && allZeroMatched.distance == 0);
+    }
+    return 0;
+}
+
+int checkModel()
+{
+    // End-to-end flip-time check over the ring and surface-fence table:
+    //  - Normal exclusion: advanced, not early.
+    //  - Record-after-issue window: a write issued before PROGRAM is recorded after the pick and is still unretired at flip -> early.
+    //  - Later write after PROGRAM: not early.
+    //  - Eviction / switch off / NotReady before flip: unknown.
+    //  - Global already retired by flip: neither early nor advanced.
+    Ring ring;
+    ring.jobs.reserve(1100);
+    for (uint32_t i = 0; i < 900; ++i) ring.submit(0, 1);
+    const uint32_t own = ring.submit(2 * kMs, kMs);                         // 901: retires at 3 ms
+    const uint32_t lateWriter = ring.submit(3 * kMs, 10 * kMs);             // 902: retires at 13 ms (issued before PROGRAM!)
+    const uint32_t background = ring.submit(3 * kMs, 40 * kMs);             // 903: retires at 53 ms
+    const uint64_t programAt = 5 * kMs;                                     // 901 retired, 902 and 903 still running
+    CHECK(own == 901 && lateWriter == 902 && background == 903);
+
+    const auto runCheck = [](Provider &provider, const Ring &r, uint64_t flipAt, uint64_t pa,
+                             uint32_t picked, uint32_t globalAtProgram) {
+        NativeAdrenoSurfaceFenceReply reply{};
+        const uint32_t ans = provider.answer(pa, r, flipAt, &reply);
+        const bool matched = ans == NativeAdrenoSurfaceFenceAnswerReply && reply.matched != 0;
+        const bool t2Retired = matched && NativeAdrenoSurfaceFenceRetired(reply.target, reply.retired);
+        const bool globalRetired = ans == NativeAdrenoSurfaceFenceAnswerReply &&
+            NativeAdrenoSurfaceFenceRetired(globalAtProgram, reply.retired);
+        return NativeAdrenoSurfaceFenceCheck(picked, globalAtProgram, reply.target, matched, t2Retired, globalRetired);
+    };
+
+    // 1. Clean exclusion: 901 wrote kSurface; 902/903 wrote kBackground. Flip at 5 ms -> advanced, not early.
+    Provider base;
+    const uint64_t surfPa[1] = {kSurface}, bgPa[1] = {kBackground};
+    base.table.record(surfPa, 1, true, own);
+    base.table.record(bgPa, 1, true, lateWriter);
+    base.table.record(bgPa, 1, true, background);
+    NativeAdrenoSurfaceFenceReply pickReply{};
+    CHECK(base.answer(kSurface, ring, programAt, &pickReply) == NativeAdrenoSurfaceFenceAnswerReply);
+    const auto pick = NativeAdrenoSurfaceFencePickFence(NativeAdrenoSurfaceFenceAnswerReply, pickReply, true, pickReply.global);
+    CHECK(pick.kind == NativeAdrenoSurfaceFenceHit && pick.fence == own && pickReply.global == background);
+    const auto clean = runCheck(base, ring, programAt, kSurface, pick.fence, pickReply.global);
+    CHECK(!clean.early && clean.advanced && !clean.unknown && clean.distance == 0);
+
+    // 2. Both retired by 60 ms -> neither early nor advanced.
+    const auto bothDone = runCheck(base, ring, 60 * kMs, kSurface, pick.fence, pickReply.global);
+    CHECK(!bothDone.early && !bothDone.advanced && !bothDone.unknown);
+
+    // 3. Record-after-issue race: 902 actually wrote kSurface but was recorded AFTER the pick, before flip at 5 ms.
+    Provider raced = base;
+    raced.table.record(surfPa, 1, true, lateWriter);
+    const auto early = runCheck(raced, ring, programAt, kSurface, pick.fence, pickReply.global);
+    CHECK(early.early && early.distance == lateWriter - own && early.advanced && !early.unknown);
+    // Once 902 retired (at 15 ms, while 903 still runs), it is no longer early.
+    const auto retiredLate = runCheck(raced, ring, 15 * kMs, kSurface, pick.fence, pickReply.global);
+    CHECK(!retiredLate.early && retiredLate.advanced && !retiredLate.unknown);
+
+    // 4. Write issued AFTER PROGRAM (904 > globalAtProgram=903): not early.
+    Ring ringAfter = ring;
+    const uint32_t afterProgram = ringAfter.submit(6 * kMs, 10 * kMs);      // 904
+    Provider after = base;
+    after.table.record(surfPa, 1, true, afterProgram);
+    const auto post = runCheck(after, ringAfter, 7 * kMs, kSurface, pick.fence, pickReply.global);
+    CHECK(!post.early && post.advanced && !post.unknown);
+
+    // 5. Eviction between pick and flip: fill all 4 ways of kSurface's set with other pages -> unmatched -> unknown.
+    Provider evicted = base;
+    const uint32_t targetSet = NativeAdrenoSurfaceFenceTable::setFor(kSurface);
+    uint32_t inserted = 0;
+    for (uint64_t pa = 0x60000000ull; inserted < NativeAdrenoSurfaceFenceWays; pa += 4096) {
+        if (NativeAdrenoSurfaceFenceTable::setFor(pa) == targetSet) {
+            evicted.table.record(&pa, 1, true, background);
+            ++inserted;
+        }
+    }
+    const auto unkEvicted = runCheck(evicted, ring, programAt, kSurface, pick.fence, pickReply.global);
+    CHECK(!unkEvicted.early && !unkEvicted.advanced && unkEvicted.unknown);
+
+    // 6. Provider turned off or NotReady between pick and flip -> unknown.
+    Provider off = base;
+    off.enabled = false;
+    const auto unkOff = runCheck(off, ring, programAt, kSurface, pick.fence, pickReply.global);
+    CHECK(!unkOff.early && !unkOff.advanced && unkOff.unknown);
+    Provider notReady = base;
+    notReady.ready = false;
+    const auto unkNotReady = runCheck(notReady, ring, programAt, kSurface, pick.fence, pickReply.global);
+    CHECK(!unkNotReady.early && !unkNotReady.advanced && unkNotReady.unknown);
+    return 0;
+}
+
 }  // namespace
 
 int main()
 {
-    if (exclusion() || bitForBit() || drag()) return 1;
+    if (exclusion() || bitForBit() || drag() || checkDecision() || checkModel()) return 1;
     std::puts("GOP surface fence: exclusion (proceeds at once on the surface's own retired fence while the app's newest is outstanding; switch off, "
-              "unknown page, NotReady, no global read and unmanifested all keep today's wait), 200000 bit-for-bit pick cases, 120 Hz drag model");
+              "unknown page, NotReady, no global read and unmanifested all keep today's wait), 200000 bit-for-bit pick cases, 120 Hz drag model, "
+              "flip-time check decision and ring model");
     return 0;
 }
