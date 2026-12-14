@@ -468,7 +468,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(len(root), 4)   # root rows: flips-over-copies-while-lit, pmset-defaults-no-override,
         # lw-quiet-active-resumed-at-login and prexnu-stage-byte-handoff
         self.assertTrue(all(call["stdin"] == CREDENTIAL + "\n" for call in root))
-        self.assertTrue(any("log show --last 3m" in call["command"] and "flip mode:" in call["command"] for call in root))
+        self.assertTrue(any("log show --start" in call["command"] and "kern.boottime" in call["command"]
+                            and "flip mode:" in call["command"] for call in root))
         self.assertTrue(any("/private/var/db/piano-userland/pmset-defaults" in call["command"] for call in root))
         self.assertTrue(any("launchctl print system/com.unixnu.piano-lw-quiet" in call["command"] for call in root))
         self.assertTrue(any("machdep.piano_sdam_survey" in call["command"] for call in root))

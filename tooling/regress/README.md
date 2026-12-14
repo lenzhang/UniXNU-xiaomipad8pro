@@ -42,7 +42,8 @@ row failed, 1 when any row FAILed, timed out or errored, 2 when the checks file,
 A FAIL is the truth about the image, not a harness fault. On 2026-12-09: `clock-boot-calendar` (ledger row 24, open) FAILs on
 every kernel that takes its calendar from the build time instead of the RTC (the K2 line) and passes from the kernel that
 reads the RTC first. `flips-over-copies-while-lit` (rows 14 and 28) FAILed on pad1's r5u9u-K2 (every swap copied) and
-passes from r5u9w on. `smmu-translation-on` FAILs on the same KCs. `boot-quiet-r1-not-disabled` (new, 2026-12-09) FAILs on
+passes from r5u9w on. Its log window starts at the later of now-3m and `kern.boottime` (2026-12-15): run shortly after a reboot,
+`--last 3m` took its first line from the previous boot and read a falling flip counter (542 then 308) as a FAIL. `smmu-translation-on` FAILs on the same KCs. `boot-quiet-r1-not-disabled` (new, 2026-12-09) FAILs on
 every system whose `piano-boot-quiet` helper still lists the eight R1 jobs, and PASSes from the first boot of the helper
 that re-enables them. The installer integration is in [INTEGRATION.md](INTEGRATION.md).
 
