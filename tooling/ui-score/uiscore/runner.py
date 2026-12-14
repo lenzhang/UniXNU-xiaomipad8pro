@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from . import content
+from . import pace
 from . import parsers as P
 from .pad import PAD_DIR, now_us
 
@@ -73,6 +74,7 @@ class Run:
         self.store_orig = None
         self.bundle_ids = dict(BUNDLES)
         self.secret_path = None
+        self.host_timer = None
 
     def key(self, owner):
         return self.bundle_ids.get(owner, owner)
@@ -248,6 +250,10 @@ class Run:
     def measure(self, sid, procs=(), period_ms=P60, title=""):
         d = self.out / sid
         d.mkdir(parents=True, exist_ok=True)
+        if self.host_timer is None:
+            self.host_timer = pace.probe_timer_slack()
+            self.log(f"host timer: sleep({self.host_timer['gap_ms']} ms) p50 {self.host_timer['p50_ms']} ms "
+                     f"p90 {self.host_timer['p90_ms']} ms max {self.host_timer['max_ms']} ms")
         self.log(f"{sid} {title}")
         m = Measurement(self, sid, list(procs), period_ms)
         lit0 = self.ensure_lit()
@@ -304,7 +310,7 @@ class Run:
                 "clock_half_rtt_us": self.clock.half_rtt, "events": m.events, "phases": m.phases, "launches": m.launches,
                 "notes": m.notes, "extra": m.extra, "error": err, "lit_at_start": lit0, "locked_at_start": locked0,
                 "locked_at_end": self.locked(), "procs": m.procs,
-                "period_ms": m.period_ms}
+                "period_ms": m.period_ms, "host_timer": self.host_timer}
         (d / "meta.json").write_text(json.dumps(meta, indent=1))
         self.results[sid] = compute(meta, before, after, samples_text, rings, log_text, crash0, crash1)
         (d / "metrics.json").write_text(json.dumps(self.results[sid], indent=1))
@@ -397,6 +403,8 @@ def compute(meta, before, after, samples_text, rings, log_text, crash0, crash1):
     res["launches"] = [{k: v for k, v in l.items() if k in ("owner", "label", "window_ms", "pid_ms", "open_ms", "result")}
                        for l in meta["launches"]]
     res["extra"] = meta["extra"]
+    if meta.get("host_timer") is not None:
+        res["host_timer"] = meta["host_timer"]
     res["known_positive"] = {"ring_moved": ring_moved, "cp_samples": n, "ws_cpu_rows": len(samples["proc"].get("WindowServer", [])),
                              "log_lines": res["log"]["lines"], "sampler_ended": samples["ended"]}
     return res

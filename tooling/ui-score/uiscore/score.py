@@ -109,6 +109,17 @@ def build(results, whole=None):
         row(rows, "run", "DPU underruns", whole.get("dpu_underrun_delta"), 0, "==", "direct",
             f"'PianoDpu: recovery:' cumulative line vs the boot baseline; {whole.get('dpu_summary_lines')} 60 s summaries "
             f"(known positive), states {whole.get('dpu_states')}", None if whole.get("dpu_summary_lines") else "no PianoDpu summary line")
+    ht = host_timer_info(R, whole)
+    if ht and ht.get("p50_ms") is not None:
+        gap = ht.get("gap_ms", 8.0)
+        gap_s = int(gap) if float(gap).is_integer() else r1(gap)
+        detail = ", ".join(p for p in (
+            f"p90 {r1(ht['p90_ms'])} ms" if ht.get("p90_ms") is not None else "",
+            f"max {r1(ht['max_ms'])} ms" if ht.get("max_ms") is not None else "",
+            f"n={ht['n']}" if ht.get("n") is not None else "",
+        ) if p)
+        note = "pacing busy-waits; informational" + (f" ({detail})" if detail else "")
+        row(rows, "run", "host timer", f"sleep({gap_s} ms) p50 {r1(ht['p50_ms'])} ms", "", "", "direct", note)
     # ---- input to photon
     for sid, kinds, tgt in (("S3", ["probe-drag"], 50.0), ("S3B", ["probe-drag"], 50.0), ("S4", ["probe-scroll"], 50.0), ("S6", ["probe-type"], 50.0),
                             ("A2", ["probe-key"], 50.0), ("A1", ["probe-scroll"], 50.0)):
@@ -216,6 +227,18 @@ def input_starved(r):
     d = ((r or {}).get("input") or {}).get("drag") or {}
     if d.get("per_s") is not None and d["per_s"] < MIN_DRAG_EVENTS_PER_S:
         return f"input-starved: {d['per_s']} drag events/s (ack step p50 {d.get('step_p50_ms')} ms)"
+    return None
+
+
+def host_timer_info(results, whole=None):
+    """Host timer-slack probe recorded at run start (meta['host_timer'] -> metrics['host_timer']), else None."""
+    if (whole or {}).get("host_timer"):
+        return whole["host_timer"]
+    for sid in sorted(results):
+        r = results[sid] or {}
+        ht = r.get("host_timer") or (r.get("extra") or {}).get("host_timer")
+        if ht:
+            return ht
     return None
 
 
