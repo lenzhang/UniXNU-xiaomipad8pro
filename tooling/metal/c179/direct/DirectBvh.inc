@@ -20,8 +20,8 @@ struct DirectASHeap {
     std::map<size_t, size_t> used;
 };
 
-static std::mutex gASLock;
-static std::vector<std::weak_ptr<DirectASHeap>> gASPools;
+[[clang::no_destroy]] static std::mutex gASLock;
+[[clang::no_destroy]] static std::vector<std::weak_ptr<DirectASHeap>> gASPools;
 
 DirectASPlacement::~DirectASPlacement()
 {

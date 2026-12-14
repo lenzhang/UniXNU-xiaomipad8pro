@@ -248,7 +248,7 @@ static size_t directMaxDispatches()
 // fence so the failed-wait diagnostic identifies a single launch.
 static std::string_view directIsolationList()
 {
-    static const std::string names = std::getenv("PIANO_DIRECT_ISOLATE_KERNELS") ?: "";
+    [[clang::no_destroy]] static const std::string names = std::getenv("PIANO_DIRECT_ISOLATE_KERNELS") ?: "";
     return names;
 }
 

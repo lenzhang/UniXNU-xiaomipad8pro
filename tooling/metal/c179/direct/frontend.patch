@@ -1,18 +1,141 @@
 --- a/frontend.mm
 +++ b/frontend.mm
-@@ -48,6 +48,7 @@
+@@ -48,11 +48,12 @@
  #include <sys/stat.h>
  #include "bridge/NativeMetalObjects.h"
  #include "NativeBridgeMetalFrontend.h"
 +#include "DirectSession.inc"
-
+ 
  extern "C" void sys_dcache_flush(void *start, size_t length);
-
-@@ -1436,3 +1437,3 @@
+ 
+ static NmbDevice *gDevice;
+-static std::string gLoaderPath;   // the Turnip library the runtime loaded (its own handle is local to it)
++[[clang::no_destroy]] static std::string gLoaderPath;   // the Turnip library the runtime loaded (its own handle is local to it)
+ static id gDeviceObject;
+ 
+ // DEBUG (the guest's memory corruption, 2026-10-26): with NATIVE_METAL_ABORT_PROBE=1 in its environment, a process that aborts
+@@ -318,9 +319,9 @@
+  TraceRec rec={};rec.type=10;rec.a=id;memcpy(&rec.t0,field,32);memcpy(&rec.b,field+32,28);tracePush(rec);
+ }
+ static void sampleEmitTrace(uint32_t &consumed) {
+- static std::unordered_map<uint64_t,uint32_t> addressId;
+- static std::unordered_map<std::string,uint32_t> nameId;
+- static std::vector<std::pair<uint32_t,std::string>> defined;   // every definition, repeated every 15 s: the writer drops the oldest records when the ring laps
++ [[clang::no_destroy]] static std::unordered_map<uint64_t,uint32_t> addressId;
++ [[clang::no_destroy]] static std::unordered_map<std::string,uint32_t> nameId;
++ [[clang::no_destroy]] static std::vector<std::pair<uint32_t,std::string>> defined;   // every definition, repeated every 15 s: the writer drops the oldest records when the ring laps
+  static uint64_t definedAt=0;
+  const uint32_t head=gSampleHead.load();
+  if(head-consumed>8000)consumed=head-8000;
+@@ -590,7 +591,7 @@
+   if(seen==lr){gWaitCallers[i].n++;gWaitCallers[i].us+=us;return;}
+  }
+ }
+-static std::mutex gCommitLock;
++[[clang::no_destroy]] static std::mutex gCommitLock;
+ // Command buffers committed in the last windowUs microseconds (at most the ring's 32): shader priming waits while the render server animates.
+ extern "C" unsigned native_bridge_metal_recent_commits(uint64_t windowUs) {
+  const uint64_t now=nowUs();unsigned n=0;
+@@ -598,7 +599,7 @@
+  for(const CommitRecord &r: gCommitRing)if(r.index && r.committedUs<=now && now-r.committedUs<=windowUs)n++;
+  return n;
+ }
+-static std::mutex gProblemLock;
++[[clang::no_destroy]] static std::mutex gProblemLock;
+ static char gLastProblems[2][200];
+ // The process's first problem, kept: a client process has no telemetry table, and its first refusal is usually the cause of the rest.
+ static char gFirstProblem[200];
+@@ -853,11 +854,11 @@
+ }
+ static dispatch_queue_t gXpcQueue;
+ // The lock discipline (see the 0021 note above): the XPC event handler never waits, so the event barrier can never deadlock.
+-static std::mutex gXpcLock;                          // guards gXpcConn/gXpcConnGen/gXpcDead; taken briefly, NEVER held across the send
+-static std::mutex gXpcExchangeLock;                  // one request at a time; held across the send; never taken in the event handler
++[[clang::no_destroy]] static std::mutex gXpcLock;                          // guards gXpcConn/gXpcConnGen/gXpcDead; taken briefly, NEVER held across the send
++[[clang::no_destroy]] static std::mutex gXpcExchangeLock;                  // one request at a time; held across the send; never taken in the event handler
+ static xpc_connection_t gXpcConn;                    // the live connection (strong)
+ static std::atomic<uint64_t> gXpcConnGen{0};         // monotonic, bumped at every connection creation: a failure names its connection
+-static std::shared_ptr<std::atomic<bool>> gXpcDead;  // the live connection's dead flag - the only thing the event handler touches
++[[clang::no_destroy]] static std::shared_ptr<std::atomic<bool>> gXpcDead;  // the live connection's dead flag - the only thing the event handler touches
+ static std::atomic<bool> gInProcCompiler{false};     // this process compiles in-process: ONLY the explicit NATIVE_METAL_INPROC_COMPILER=1 opt-in
+ static const uint64_t kConnectionIdSeed=(uint64_t)getpid()%64;    // the service's connection index base, 0..63: it indexes its
+                                                                   // connection table with it ("Invalid connection index") and
+@@ -956,7 +957,7 @@
+  static void *service;
+  static void (*build)(void *,void *,uint32_t,const void *,size_t,NBCodeGenReply);
+  static dispatch_once_t once;
+- static std::mutex lock;
++ [[clang::no_destroy]] static std::mutex lock;
+  dispatch_once(&once,^{
+   static const char kFramework[]="/System/Library/PrivateFrameworks/MTLCompiler.framework";
+   // The top-level path, then the version the framework's own Current link names (macOS), then the highest version directory: iOS 27
+@@ -1250,8 +1251,8 @@
+ // The render pipeline journal: one line per render pipeline creation (when, on which thread, how long, the outcome, both functions with
+ // every constant value, the attachments, blending and vertex descriptor) appended to pipelines.log in the runtime's cache directory, which
+ // the board log exports with the caches (CacheExport.h): every pipeline a boot made, or was refused, can be made again on the host.
+-static std::mutex gJournalLock;
+-static std::string gJournalPath;
++[[clang::no_destroy]] static std::mutex gJournalLock;
++[[clang::no_destroy]] static std::string gJournalPath;
+ static uint64_t gJournalBegan;
+ static void journal(const std::string &line) {
+  if(gJournalPath.empty())return;
+@@ -1263,7 +1264,7 @@
+ // once as a no-op returning nil/0, and noted once, instead of the NSInvalidArgumentException that ended the render server. respondsToSelector:
+ // still answers NO, so a caller that asks first keeps its own fallback.
+ static NSMethodSignature *missingSignature(id self,SEL selector) {
+- static std::mutex lock;static std::unordered_set<std::string> seen;
++ [[clang::no_destroy]] static std::mutex lock;[[clang::no_destroy]] static std::unordered_set<std::string> seen;
+  std::string key=std::string(class_getName(object_getClass(self)))+" "+sel_getName(selector);
+  {std::lock_guard<std::mutex> hold(lock);if(!seen.insert(key).second)return [NSMethodSignature signatureWithObjCTypes:"@@:"];}
+  if(gMissing)gMissing(class_getName(object_getClass(self)),sel_getName(selector));
+@@ -1316,8 +1317,8 @@
+ static void noteAsked(unsigned kind,int64_t bytes){if(!bytes)return;gAskedBytes[kind]+=bytes;gAskedCount[kind]+=bytes>0?1:-1;}
+ // The counted textures and buffers themselves, for the largest of them (nmb_memory_top): bytes and what the texture is.
+ struct AskedRecord {uint64_t bytes;NmbTextureDescriptor texture;bool isTexture;};
+-static std::mutex gAskedLock;
+-static std::unordered_map<const void *,AskedRecord> gAskedLive;
++[[clang::no_destroy]] static std::mutex gAskedLock;
++[[clang::no_destroy]] static std::unordered_map<const void *,AskedRecord> gAskedLive;
+ // Kept only while /private/var/ngpu/debug/client-mem exists when the process starts (the plugin's memory writer reads them).
+ static const bool gKeepAsked=access("/private/var/ngpu/debug/client-mem",F_OK)==0;
+ static void keepAsked(const void *object,const AskedRecord &record){
+@@ -1385,7 +1386,7 @@
+  char args[4096]={};size_t size=sizeof(args)-1;
+  return !sysctlbyname("kern.bootargs",args,&size,nullptr,0) && SurfaceResidencyEnabled(args);}();
+ static NSHashTable<NBTexture *> *gResidentTextures;
+-static std::mutex gResidentTexturesLock;
++[[clang::no_destroy]] static std::mutex gResidentTexturesLock;
+ static std::atomic<uint64_t> gResidencyEvicted,gResidencyRestored,gResidencyRefused;
+ static void trimIdleSurfaceTextures() {
+  if(!gSurfaceResidency)return;
+@@ -1434,7 +1435,7 @@
+ // mapping, allocation identity or size needs a separate import; ordinary
+ // caller-owned no-copy buffers do not enter this cache.
  static NSMapTable<NSValue *,NBBuffer *> *gSurfaceImports;
 -static std::mutex gSurfaceImportLock;
 +[[clang::no_destroy]] static std::mutex gSurfaceImportLock; // The idle timer can trim the held cache during exit.
  // The held cache owns only an optional NBBuffer retain. Eviction never changes a live texture/command's
+ // references, IOSurface use counts, mappings or fences. 64 MiB is a cache ceiling, not a GPU working-set
+ // promise/reservation; imports bigger than it still work and simply are not held between uses.
+@@ -1499,7 +1500,7 @@
+  NSString *error=nil;
+  SurfaceImportFlight(){dispatch_group_enter(done);}
+ };
+-static std::map<ImportKey,std::shared_ptr<SurfaceImportFlight>> gSurfaceImportFlights;
++[[clang::no_destroy]] static std::map<ImportKey,std::shared_ptr<SurfaceImportFlight>> gSurfaceImportFlights;
+ static std::atomic<uint64_t> gGpuReclaimRequested,gGpuReclaimDelivered,gGpuReclaimRuns,gGpuReclaimFreed,gGpuReclaimBlocks;
+ static std::atomic<uint64_t> gCapacityFailures,gCapacityRetries,gCapacityRecovered,gCapacityRetryFailures;
+ static NSUInteger gSurfaceImportsPruned=64;
+@@ -2037,7 +2038,7 @@
+ // Textures over host pages whose rows or offset are not whole 64-byte steps, which no linear image of this GPU lays out (fd6_layout: a
+ // linear pitch of 64 bytes): the runtime keeps them as shadows and copies their bytes in. Count, bytes, and the largest one's size and
+ // caller, for the telemetry's TB row.
+-static std::mutex gUnalignedLock;
++[[clang::no_destroy]] static std::mutex gUnalignedLock;
+ static uint64_t gUnalignedCount,gUnalignedBytes,gUnalignedLargest,gUnalignedCaller;
+ static uint32_t gUnalignedSize[3];
+ static char gUnalignedImage[24];
 @@ -2075,7 +2076,13 @@
  // ---- libraries, functions, states ----
  // An argument encoder over the runtime's, or nil with the reason logged (defined with NBArgumentEncoder).
@@ -100,15 +223,24 @@
  - (NSUInteger)threadExecutionWidth {return 32;}
  - (BOOL)supportIndirectCommandBuffers {return _indirectCommandBuffers;}
  - (BOOL)supportsIndirectCommandBuffers {return self.supportIndirectCommandBuffers;}
-@@ -2877,6 +2882,8 @@
- @implementation NBDepthStencil
+@@ -2878,6 +2883,8 @@
  - (void)dealloc {nmb_depth_stencil_release(_handle);}
  @end
-+
+ 
 +#include "DirectCompute.inc"
-
++
  // ---- argument encoders ----
  // MTLArgumentEncoder over the runtime's (nmb_argument_encoder_*): each argument is the 8 bytes a program could write itself (a buffer's
+ // address plus the offset, any other object's gpuResourceID), written through the argument buffer's mapping at once, as Metal's encoder
+@@ -3030,7 +3037,7 @@
+ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
+  static std::atomic<int64_t> seen{0};
+  static std::atomic<int> left{0};
+- static std::mutex lock;
++ [[clang::no_destroy]] static std::mutex lock;
+  static NSMutableSet *written;
+  struct stat trigger;
+  if(stat("/private/var/ngpu/debug/dump-now",&trigger)!=0)return;
 @@ -3120,7 +3127,11 @@
  @property(nonatomic,strong) NSMutableArray<NSString *> *dumpLog;   // its passes and first draws, as encoded (NBEncoder dumpDraw:)
  - (void)refuse:(NSString *)what;
@@ -122,6 +254,42 @@
  @property(nonatomic) NmbEncoder *handle;
  @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
  @property(nonatomic,strong) NSMutableArray *dumpEntries;   // its NATIVE_METAL_DUMP_CB targets, given its label at endEncoding
+@@ -3450,7 +3461,7 @@
+ // The last commit that returned before its submission. The next one waits for it to be submitted: a frame's runtime work overlaps
+ // the next frame's CoreAnimation work, and no more (without it the display thread went on a frame each refresh while the encoding
+ // thread fell further behind).
+-static std::mutex gDeferredLock;
++[[clang::no_destroy]] static std::mutex gDeferredLock;
+ static NBCommandBuffer *gDeferred;
+ }
+ // The GPU's IOSurface accesses, for the kernel (the board's DroidVMVirtioGpu3D.cpp, surfaceAccess): a command buffer that uses
+@@ -3518,7 +3529,7 @@
+ static void end(std::atomic<uint64_t> &ticket) {if(const uint64_t t=ticket.exchange(0))call(t,nullptr,0);}
+ }
+ // Held while a resource wait reads an in-flight command buffer's runtime handle and while a locally refused command buffer frees it.
+-static std::mutex gRuntimeHandleLock;
++[[clang::no_destroy]] static std::mutex gRuntimeHandleLock;
+ static void waitForResource(id resource) {
+  encodeDrain();   // every committed command buffer's uses recorded
+  const uint64_t began=nowUs();
+@@ -3549,7 +3560,7 @@
+ // Which pipeline formats draw into which pass targets (telemetry DF rows): a pass key (colour 0 format, load action, a surface, a big target)
+ // with the bound pipeline's colour 0 format, counted at each pipeline bind. A state format that is not its target's is the case plain Metal
+ // stores with the target's byte order (BGRA8 exchanges bytes 0 and 2).
+-static std::mutex gPassFormatLock;
++[[clang::no_destroy]] static std::mutex gPassFormatLock;
+ static struct {uint64_t key,n;} gPassFormatRows[32];
+ static unsigned gPassFormatCount;
+ static void noteFormats(uint64_t key) {
+@@ -3563,7 +3574,7 @@
+ static std::atomic<uint64_t> gDSMasks[1024],gDSDraws,gDSRebinds;
+ static uint64_t hashBytes(const void *bytes,size_t length) {return bytes?hashSource((const uint8_t *)bytes,length)^length:0;}
+ static void writeDrawStats() {
+- static std::mutex lock;std::lock_guard<std::mutex> guard(lock);
++ [[clang::no_destroy]] static std::mutex lock;std::lock_guard<std::mutex> guard(lock);
+  std::vector<std::pair<uint64_t,uint32_t>> masks;
+  for(uint32_t m=0;m<1024;m++)if(uint64_t n=gDSMasks[m].load())masks.push_back({n,m});
+  std::sort(masks.rbegin(),masks.rend());
 @@ -3582,6 +3593,10 @@
   std::unique_ptr<DrawStateNote> _drawNote;
  }
@@ -195,20 +363,18 @@
          [self check:update?nmb_encoder_update_fence(self->_handle,handle,stages):nmb_encoder_wait_fence(self->_handle,handle,stages)
                 what:update?"updateFence":"waitForFence"]);
  }
-@@ -3751,17 +3774,44 @@
+@@ -3751,18 +3774,45 @@
   id bound=_dumpBound[@(stage<<8|(uint32_t)index)];
   if(gDrawStats)[self noteState:kDSOffset key:stage<<8|(uint32_t)index object:nullptr value:offset];
   if([bound isKindOfClass:[NSArray class]])[self dumpBind:@[bound[0],@(offset)] index:index stage:stage];
 - ENCODE([self check:nmb_encoder_set_buffer_offset(self->_handle,stage,offset,(uint32_t)index) what:"setBufferOffset"]);
--}
--@end
 + ENCODE(if(stage==0 && index<direct::buffer_slots)if(auto *d=[self nativeCompute])d->buffers[index].offset=offset;
 +        [self check:nmb_encoder_set_buffer_offset(self->_handle,stage,offset,(uint32_t)index) what:"setBufferOffset"]);
-+}
-+@end
-+
+ }
+ @end
+ 
 +#include "DirectAcceleration.inc"
-
++
  @interface NBComputeEncoder : NBEncoder
  @end
  @implementation NBComputeEncoder
@@ -231,7 +397,7 @@
 + ENCODE(NBComputePipeline *pipeline=(NBComputePipeline *)state;
 +        if(auto *d=[self nativeCompute])d->pipeline=pipeline;
 +        if(pipeline.handle)[self check:nmb_compute_set_pipeline(self.handle,pipeline.handle) what:"setComputePipelineState"]);
-+}
+ }
 +- (void)setAccelerationStructure:(id<MTLAccelerationStructure>)structure atBufferIndex:(NSUInteger)index {
 + if(!directRayTracing() || !directEngine() || index>=direct::buffer_slots ||
 +    (structure && ![(id)structure isKindOfClass:[NBAccelerationStructure class]])) {
@@ -241,9 +407,10 @@
 +        auto view=structure?[(NBAccelerationStructure *)structure nativeView]:DirectASView{};
 +        d->buffers[index]={nil,nil,0,std::move(view.structure)};
 +        [self check:nmb_encoder_set_buffer(self.handle,0,nullptr,0,(uint32_t)index) what:"acceleration structure binding"]);
- }
++}
  - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:0];}
  - (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {[self offset:o index:i stage:0];}
+ - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {
 @@ -3782,7 +3832,8 @@
   for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] lodMin:a[k] max:b[k] index:r.location+k stage:0];
  }
@@ -291,10 +458,11 @@
  - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
   NmbCommandBuffer *handle=_handle;
   return [self encoder:[NBComputeEncoder new] make:^{return nmb_compute_encoder_new(handle);} what:@"computeCommandEncoder"];
-@@ -5624,6 +5687,32 @@
+@@ -5624,7 +5687,33 @@
  @interface NBDeviceMethods : NSObject
  @end
  @implementation NBDeviceMethods
+-- (NSString *)name {return gName;}
 +- (BOOL)supportsRaytracing {return directRayTracing();}
 +- (BOOL)supportsRaytracingFromRender {return NO;}
 +- (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
@@ -317,7 +485,6 @@
 +- (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
 + return [self newAccelerationStructureWithSize:[self accelerationStructureSizesWithDescriptor:descriptor].accelerationStructureSize];
 +}
--- (NSString *)name {return gName;}
 +// Cycles 5.3 admits Apple-named unified-memory devices. M4 avoids its M1/M2/M3 MetalRT defaults.
 +- (NSString *)name {
 + const char *process=getprogname();
@@ -325,6 +492,7 @@
 +}
  // MPSCore reads the GPU core count of every Apple GPU family (no count: no MPS device, and its image cache is nil); the Adreno's
  // shader processors count as eight cores, which only sizes MPS's kernel choices.
+ - (NSUInteger)gpuCoreCount {return 8;}
 @@ -6241,6 +6330,7 @@
    if(error)*error=nbError(@"foreign function");return nil;
   }
@@ -385,7 +553,38 @@
   if(error)*error=nil;return (id<MTLComputePipelineState>)state;
  }
  // iPadOS 27's QuartzCore builds its backdrop compute pipelines (Liquid Glass luma, backdrop capture) with this short form: unanswered, the
-@@ -6655,9 +6761,16 @@
+@@ -6426,14 +6532,14 @@
+ // and installed only where the device has an answer of its own; one with an argument asks the runtime once per argument and keeps the answer
+ // (every answer is a fixed property of the device; QuartzCore asks thousands a second while the screen moves), and a refusal answers 0/NO
+ // with the reason logged once.
+-static std::unordered_map<SEL,uint64_t> gAnswers;
++[[clang::no_destroy]] static std::unordered_map<SEL,uint64_t> gAnswers;
+ static NSUInteger countAnswer(id,SEL cmd) {return (NSUInteger)gAnswers.at(cmd);}
+ static BOOL flagAnswer(id,SEL cmd) {return gAnswers.at(cmd)!=0;}
+ // Diagnostic A/B switch, read when the process starts: ask the runtime on every call again.
+ static const bool gNoAnswerCache=access("/private/var/ngpu/debug/no-answer-cache",F_OK)==0;
+ static uint64_t askAnswer(SEL cmd,NSUInteger arg) {
+- static std::mutex lock;
+- static std::unordered_map<SEL,std::unordered_map<NSUInteger,uint64_t>> kept;
++ [[clang::no_destroy]] static std::mutex lock;
++ [[clang::no_destroy]] static std::unordered_map<SEL,std::unordered_map<NSUInteger,uint64_t>> kept;
+  if(!gNoAnswerCache) {std::lock_guard<std::mutex> hold(lock);
+   auto answers=kept.find(cmd);
+   if(answers!=kept.end()){auto answer=answers->second.find(arg);if(answer!=answers->second.end())return answer->second;}}
+@@ -6534,8 +6640,8 @@
+ // QuartzCore's pixel-format queries ask supportsFamily: for every surface it makes (a masked corner, a backdrop, a blur's mips) and every
+ // IOSurface it checks -- the render server's display thread spent 15% of its running time in that search during page swipes.
+ static FamilyCaller familyCaller(void *address) {
+- static std::mutex lock;
+- static std::unordered_map<void *,FamilyCaller> known;
++ [[clang::no_destroy]] static std::mutex lock;
++ [[clang::no_destroy]] static std::unordered_map<void *,FamilyCaller> known;
+  {std::lock_guard<std::mutex> hold(lock);auto found=known.find(address);if(found!=known.end())return found->second;}
+  Dl_info caller;
+  FamilyCaller kind=FamilyCallerOther;
+@@ -6653,11 +6759,18 @@
+ 
+ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint64_t registryID,void (*missing)(const char *,const char *)) {
   if(gDeviceObject)return gDeviceObject;
 + if(id direct=native_bridge_metal_open_direct(IO_OBJECT_NULL,registryID))return direct;
 + if(piano_render_enabled())
@@ -422,3 +621,12 @@
  }
  extern "C" bool native_bridge_metal_shader_cache_stats(NmbShaderCacheStats *out) {
   return gDevice && nmb_device_shader_cache_stats(gDevice,out);
+@@ -6732,7 +6849,7 @@
+  return n>0?(size_t)n:0;
+ }
+ // The benchmark's rows (native_bridge_metal_benchmark), kept for the telemetry table.
+-static std::mutex gBenchLock;
++[[clang::no_destroy]] static std::mutex gBenchLock;
+ static char gBench[4][96];
+ static std::atomic<unsigned> gBenchRuns;
+ extern "C" size_t native_bridge_metal_benchmark(id device,const char *metallib,unsigned pairs,char *out,size_t size) {

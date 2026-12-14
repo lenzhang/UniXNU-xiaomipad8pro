@@ -8,12 +8,149 @@
  
  extern "C" bool nmb_buffer_make_aliasable(const NmbBuffer *);
  extern "C" bool nmb_buffer_is_aliasable(const NmbBuffer *);
-@@ -1736,3 +1737,3 @@
+@@ -86,7 +87,7 @@
+ extern "C" void sys_dcache_flush(void *start, size_t length);
+ 
+ static NmbDevice *gDevice;
+-static std::string gLoaderPath;   // the Turnip library the runtime loaded (its own handle is local to it)
++[[clang::no_destroy]] static std::string gLoaderPath;   // the Turnip library the runtime loaded (its own handle is local to it)
+ static id gDeviceObject;
+ 
+ // DEBUG (the guest's memory corruption, 2026-10-26): with NATIVE_METAL_ABORT_PROBE=1 in its environment, a process that aborts
+@@ -352,9 +353,9 @@
+  TraceRec rec={};rec.type=10;rec.a=id;memcpy(&rec.t0,field,32);memcpy(&rec.b,field+32,28);tracePush(rec);
+ }
+ static void sampleEmitTrace(uint32_t &consumed) {
+- static std::unordered_map<uint64_t,uint32_t> addressId;
+- static std::unordered_map<std::string,uint32_t> nameId;
+- static std::vector<std::pair<uint32_t,std::string>> defined;   // every definition, repeated every 15 s: the writer drops the oldest records when the ring laps
++ [[clang::no_destroy]] static std::unordered_map<uint64_t,uint32_t> addressId;
++ [[clang::no_destroy]] static std::unordered_map<std::string,uint32_t> nameId;
++ [[clang::no_destroy]] static std::vector<std::pair<uint32_t,std::string>> defined;   // every definition, repeated every 15 s: the writer drops the oldest records when the ring laps
+  static uint64_t definedAt=0;
+  const uint32_t head=gSampleHead.load();
+  if(head-consumed>8000)consumed=head-8000;
+@@ -624,7 +625,7 @@
+   if(seen==lr){gWaitCallers[i].n++;gWaitCallers[i].us+=us;return;}
+  }
+ }
+-static std::mutex gCommitLock;
++[[clang::no_destroy]] static std::mutex gCommitLock;
+ // Command buffers committed in the last windowUs microseconds (at most the ring's 32): shader priming waits while the render server animates.
+ extern "C" unsigned native_bridge_metal_recent_commits(uint64_t windowUs) {
+  const uint64_t now=nowUs();unsigned n=0;
+@@ -632,7 +633,7 @@
+  for(const CommitRecord &r: gCommitRing)if(r.index && r.committedUs<=now && now-r.committedUs<=windowUs)n++;
+  return n;
+ }
+-static std::mutex gProblemLock;
++[[clang::no_destroy]] static std::mutex gProblemLock;
+ static char gLastProblems[2][200];
+ // The process's first problem, kept: a client process has no telemetry table, and its first refusal is usually the cause of the rest.
+ static char gFirstProblem[200];
+@@ -975,11 +976,11 @@
+ }
+ static dispatch_queue_t gXpcQueue;
+ // The lock discipline (see the 0021 note above): the XPC event handler never waits, so the event barrier can never deadlock.
+-static std::mutex gXpcLock;                          // guards gXpcConn/gXpcConnGen/gXpcDead; taken briefly, NEVER held across the send
+-static std::mutex gXpcExchangeLock;                  // one request at a time; held across the send; never taken in the event handler
++[[clang::no_destroy]] static std::mutex gXpcLock;                          // guards gXpcConn/gXpcConnGen/gXpcDead; taken briefly, NEVER held across the send
++[[clang::no_destroy]] static std::mutex gXpcExchangeLock;                  // one request at a time; held across the send; never taken in the event handler
+ static xpc_connection_t gXpcConn;                    // the live connection (strong)
+ static std::atomic<uint64_t> gXpcConnGen{0};         // monotonic, bumped at every connection creation: a failure names its connection
+-static std::shared_ptr<std::atomic<bool>> gXpcDead;  // the live connection's dead flag - the only thing the event handler touches
++[[clang::no_destroy]] static std::shared_ptr<std::atomic<bool>> gXpcDead;  // the live connection's dead flag - the only thing the event handler touches
+ static std::atomic<bool> gInProcCompiler{false};     // this process compiles in-process: ONLY the explicit NATIVE_METAL_INPROC_COMPILER=1 opt-in
+ static const uint64_t kConnectionIdSeed=(uint64_t)getpid()%64;    // the service's connection index base, 0..63: it indexes its
+                                                                   // connection table with it ("Invalid connection index") and
+@@ -1078,7 +1079,7 @@
+  static void *service;
+  static void (*build)(void *,void *,uint32_t,const void *,size_t,NBCodeGenReply);
+  static dispatch_once_t once;
+- static std::mutex lock;
++ [[clang::no_destroy]] static std::mutex lock;
+  dispatch_once(&once,^{
+   static const char kFramework[]="/System/Library/PrivateFrameworks/MTLCompiler.framework";
+   // The top-level path, then the version the framework's own Current link names (macOS), then the highest version directory: iOS 27
+@@ -1424,8 +1425,8 @@
+ // The render pipeline journal: one line per render pipeline creation (when, on which thread, how long, the outcome, both functions with
+ // every constant value, the attachments, blending and vertex descriptor) appended to pipelines.log in the runtime's cache directory, which
+ // the board log exports with the caches (CacheExport.h): every pipeline a boot made, or was refused, can be made again on the host.
+-static std::mutex gJournalLock;
+-static std::string gJournalPath;
++[[clang::no_destroy]] static std::mutex gJournalLock;
++[[clang::no_destroy]] static std::string gJournalPath;
+ static uint64_t gJournalBegan;
+ static void journal(const std::string &line) {
+  if(gJournalPath.empty())return;
+@@ -1482,8 +1483,8 @@
+ static void logMissing(id self,SEL selector) {
+  const char *receiver=object_getClassName(self),*name=sel_getName(selector);
+  const std::string key=std::string(receiver)+" "+name;
+- static std::mutex lock;
+- static std::unordered_set<std::string> seen;
++ [[clang::no_destroy]] static std::mutex lock;
++ [[clang::no_destroy]] static std::unordered_set<std::string> seen;
+  {std::lock_guard<std::mutex> hold(lock);if(!seen.insert(key).second)return;}
+  if(gMissing)gMissing(receiver,name);
+  NSString *line=[NSString stringWithFormat:@"native-metal: missing %s",key.c_str()];
+@@ -1526,7 +1527,7 @@
+ // These objects keep their state in NAM. A Metal implementation reached by
+ // inheritance may access Apple storage, even when the selector looks like a
+ // simple property. Interpose on the subclass only and keep the original ABI.
+-static std::unordered_set<SEL> gDeviceMetalFallbacks;
++[[clang::no_destroy]] static std::unordered_set<SEL> gDeviceMetalFallbacks;
+ static void guardMetalSuperclass(Class cls,std::unordered_set<SEL> *fallbacks=nullptr) {
+  Class root=objc_getClass("NSObject");
+  for(Class base=class_getSuperclass(cls);base && base!=root;base=class_getSuperclass(base)) {
+@@ -1598,8 +1599,8 @@
+ static void noteAsked(unsigned kind,int64_t bytes){if(!bytes)return;gAskedBytes[kind]+=bytes;gAskedCount[kind]+=bytes>0?1:-1;}
+ // The counted textures and buffers themselves, for the largest of them (nmb_memory_top): bytes and what the texture is.
+ struct AskedRecord {uint64_t bytes;NmbTextureDescriptor texture;bool isTexture;};
+-static std::mutex gAskedLock;
+-static std::unordered_map<const void *,AskedRecord> gAskedLive;
++[[clang::no_destroy]] static std::mutex gAskedLock;
++[[clang::no_destroy]] static std::unordered_map<const void *,AskedRecord> gAskedLive;
+ // Kept only while /private/var/ngpu/debug/client-mem exists when the process starts (the plugin's memory writer reads them).
+ static const bool gKeepAsked=access("/private/var/ngpu/debug/client-mem",F_OK)==0;
+ static void keepAsked(const void *object,const AskedRecord &record){
+@@ -1670,7 +1671,7 @@
+  char args[4096]={};size_t size=sizeof(args)-1;
+  return !sysctlbyname("kern.bootargs",args,&size,nullptr,0) && SurfaceResidencyEnabled(args);}();
+ static NSHashTable<NBTexture *> *gResidentTextures;
+-static std::mutex gResidentTexturesLock;
++[[clang::no_destroy]] static std::mutex gResidentTexturesLock;
+ static std::atomic<uint64_t> gResidencyEvicted,gResidencyRestored,gResidencyRefused;
+ static void trimIdleSurfaceTextures() {
+  if(!gSurfaceResidency)return;
+@@ -1743,7 +1744,7 @@
+ // mapping, allocation identity or size needs a separate import; ordinary
+ // caller-owned no-copy buffers do not enter this cache.
  static NSMapTable<NSValue *,NBBuffer *> *gSurfaceImports;
 -static std::mutex gSurfaceImportLock;
 +[[clang::no_destroy]] static std::mutex gSurfaceImportLock; // The idle timer can trim the held cache during exit.
  // The held cache owns only an optional NBBuffer retain. Eviction never changes a live texture/command's
-@@ -2510,7 +2511,13 @@
+ // references, IOSurface use counts, mappings or fences. 64 MiB is a cache ceiling, not a GPU working-set
+ // promise/reservation; imports bigger than it still work and simply are not held between uses.
+@@ -1808,7 +1809,7 @@
+  NSString *error=nil;
+  SurfaceImportFlight(){dispatch_group_enter(done);}
+ };
+-static std::map<ImportKey,std::shared_ptr<SurfaceImportFlight>> gSurfaceImportFlights;
++[[clang::no_destroy]] static std::map<ImportKey,std::shared_ptr<SurfaceImportFlight>> gSurfaceImportFlights;
+ static std::atomic<uint64_t> gGpuReclaimRequested,gGpuReclaimDelivered,gGpuReclaimRuns,gGpuReclaimFreed,gGpuReclaimBlocks;
+ static std::atomic<uint64_t> gCapacityFailures,gCapacityRetries,gCapacityRecovered,gCapacityRetryFailures;
+ static NSUInteger gSurfaceImportsPruned=64;
+@@ -2470,7 +2471,7 @@
+ // Textures over host pages whose rows or offset are not whole 64-byte steps, which no linear image of this GPU lays out (fd6_layout: a
+ // linear pitch of 64 bytes): the runtime keeps them as shadows and copies their bytes in. Count, bytes, and the largest one's size and
+ // caller, for the telemetry's TB row.
+-static std::mutex gUnalignedLock;
++[[clang::no_destroy]] static std::mutex gUnalignedLock;
+ static uint64_t gUnalignedCount,gUnalignedBytes,gUnalignedLargest,gUnalignedCaller;
+ static uint32_t gUnalignedSize[3];
+ static char gUnalignedImage[24];
+@@ -2519,7 +2520,13 @@
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),handler);
  }
  extern "C" bool nmb_function_set_options(NmbFunction *,uint64_t);
@@ -27,7 +164,7 @@
  @property(nonatomic) NmbLibrary *handle;
  @property(nonatomic) BOOL openCLSource;
  @property(nonatomic,strong) id storage;          // what keeps the metallib's bytes mapped: its functions' bitcode, for stitching
-@@ -2520,6 +2527,7 @@
+@@ -2529,6 +2536,7 @@
                                      error:(NSError **)error;
  @end
  @interface NBFunction : NBObject
@@ -35,7 +172,7 @@
  @property(nonatomic,copy) NSString *bitcodeName;   // original metallib entry name when the function is renamed
  @property(nonatomic,strong) NSData *specializedBitcode; // compiler AIR, populated on first stitch
  @property(nonatomic) NmbFunction *handle;
-@@ -3176,7 +3184,17 @@
+@@ -3185,7 +3193,17 @@
    if(error)*error=nbError([NSString stringWithFormat:@"specialized function: %@",lastError()]);return nil;
   }
   NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);
@@ -54,7 +191,7 @@
  }
  - (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {
   if(!handler)return;
-@@ -3616,7 +3634,10 @@
+@@ -3625,7 +3643,10 @@
  
  extern "C" uint64_t nmb_compute_pipeline_static_threadgroup_memory(const NmbComputePipeline *);
  extern "C" uint64_t nmb_device_max_compute_threads(const NmbDevice *);
@@ -65,7 +202,7 @@
  @property(nonatomic) BOOL indirectCommandBuffers;
  @property(nonatomic) NmbComputePipeline *handle;
  @property(nonatomic) BOOL openCLDirect;
-@@ -3627,7 +3648,7 @@
+@@ -3636,7 +3657,7 @@
  }
  - (void)dealloc {nmb_compute_pipeline_release(_handle);}
  - (MTLResourceID)gpuResourceID {MTLResourceID id_;id_._impl=nmb_compute_pipeline_resource_id(_handle);return id_;}
@@ -74,16 +211,34 @@
  - (NSUInteger)threadExecutionWidth {return 32;}
  - (BOOL)supportIndirectCommandBuffers {return _indirectCommandBuffers;}
  - (BOOL)supportsIndirectCommandBuffers {return self.supportIndirectCommandBuffers;}
-@@ -3771,6 +3792,8 @@
- @implementation NBDepthStencil
+@@ -3781,6 +3802,8 @@
  - (void)dealloc {nmb_depth_stencil_release(_handle);}
  @end
-+
-+#include "DirectCompute.inc"
  
++#include "DirectCompute.inc"
++
  // ---- argument encoders ----
  // MTLArgumentEncoder over the runtime's (nmb_argument_encoder_*): each argument is the 8 bytes a program could write itself (a buffer's
-@@ -4491,7 +4514,11 @@
+ // address plus the offset, any other object's gpuResourceID), written through the argument buffer's mapping at once, as Metal's encoder
+@@ -4099,7 +4122,7 @@
+ // WindowServer sends our own event's port back to the same process. The receive right belongs to the event; the table
+ // does not retain it, so an event's dealloc removes the last route back to it. A port this process did not make is not
+ // a cross-process timeline (the runtime has none) and is refused below.
+-static std::mutex gSharedEventPortLock;
++[[clang::no_destroy]] static std::mutex gSharedEventPortLock;
+ static NSMapTable<NSNumber *,NBSharedEvent *> *gSharedEventPorts;
+ static void notified(void *context,uint64_t value);
+ @implementation NBSharedEvent
+@@ -4321,7 +4344,7 @@
+ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
+  static std::atomic<int64_t> seen{0};
+  static std::atomic<int> left{0};
+- static std::mutex lock;
++ [[clang::no_destroy]] static std::mutex lock;
+  static NSMutableSet *written;
+  struct stat trigger;
+  if(stat("/private/var/ngpu/debug/dump-now",&trigger)!=0)return;
+@@ -4500,7 +4523,11 @@
  - (void)invalidateCounterRange:(NSRange)range {nmb_counter_samples_invalidate(_handle,range.location,range.length);}
  @end
  
@@ -96,7 +251,43 @@
  @property(nonatomic,copy) NSArray *timestampEnds;
  - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)buffer atSampleIndex:(NSUInteger)index withBarrier:(BOOL)barrier;
  @property(nonatomic) NmbEncoder *handle;
-@@ -4991,6 +5018,10 @@
+@@ -4846,7 +4873,7 @@
+ // The last commit that returned before its submission. The next one waits for it to be submitted: a frame's runtime work overlaps
+ // the next frame's CoreAnimation work, and no more (without it the display thread went on a frame each refresh while the encoding
+ // thread fell further behind).
+-static std::mutex gDeferredLock;
++[[clang::no_destroy]] static std::mutex gDeferredLock;
+ static NBCommandBuffer *gDeferred;
+ }
+ // The GPU's IOSurface accesses, for the kernel (the board's DroidVMVirtioGpu3D.cpp, surfaceAccess): a command buffer that uses
+@@ -4914,7 +4941,7 @@
+ static void end(std::atomic<uint64_t> &ticket) {if(const uint64_t t=ticket.exchange(0))call(t,nullptr,0);}
+ }
+ // Held while a resource wait reads an in-flight command buffer's runtime handle and while a locally refused command buffer frees it.
+-static std::mutex gRuntimeHandleLock;
++[[clang::no_destroy]] static std::mutex gRuntimeHandleLock;
+ static bool textureWriteComplete(NBTexture *texture) {
+  encodeDrain();
+  auto lease=[texture residentLease];
+@@ -4957,7 +4984,7 @@
+ // Which pipeline formats draw into which pass targets (telemetry DF rows): a pass key (colour 0 format, load action, a surface, a big target)
+ // with the bound pipeline's colour 0 format, counted at each pipeline bind. A state format that is not its target's is the case plain Metal
+ // stores with the target's byte order (BGRA8 exchanges bytes 0 and 2).
+-static std::mutex gPassFormatLock;
++[[clang::no_destroy]] static std::mutex gPassFormatLock;
+ static struct {uint64_t key,n;} gPassFormatRows[32];
+ static unsigned gPassFormatCount;
+ static void noteFormats(uint64_t key) {
+@@ -4971,7 +4998,7 @@
+ static std::atomic<uint64_t> gDSMasks[1024],gDSDraws,gDSRebinds;
+ static uint64_t hashBytes(const void *bytes,size_t length) {return bytes?hashSource((const uint8_t *)bytes,length)^length:0;}
+ static void writeDrawStats() {
+- static std::mutex lock;std::lock_guard<std::mutex> guard(lock);
++ [[clang::no_destroy]] static std::mutex lock;std::lock_guard<std::mutex> guard(lock);
+  std::vector<std::pair<uint64_t,uint32_t>> masks;
+  for(uint32_t m=0;m<1024;m++)if(uint64_t n=gDSMasks[m].load())masks.push_back({n,m});
+  std::sort(masks.rbegin(),masks.rend());
+@@ -5000,6 +5027,10 @@
   NSMutableArray<NSString *> *_debugGroups,*_signposts;
  }
  - (void)dealloc {if(_handle)nmb_encoder_discard(_handle);}
@@ -107,7 +298,7 @@
  // A setter of `kind` at `key` (UINT32_MAX: one not compared) binding `object` with `value`, for the draw-stats tally.
  - (void)noteState:(uint32_t)kind key:(uint32_t)key object:(const void *)object value:(uint64_t)value {
   if(!_drawNote)_drawNote.reset(new DrawStateNote);
-@@ -5048,7 +5079,8 @@
+@@ -5057,7 +5088,8 @@
                             (unsigned long)([run[2] unsignedIntegerValue]+[run[3] unsignedIntegerValue]-1),run[0],run[1]]);
   ENCODE(NmbEncoder *handle=self->_handle;self->_handle=nullptr;
          if(!handle){[self->_commandBuffer refuse:@"endEncoding twice"];return;}
@@ -117,7 +308,7 @@
   encodeFlush();
  }
  - (void)debugMarker:(NSString *)text {
-@@ -5135,7 +5167,9 @@
+@@ -5144,7 +5176,9 @@
   if(buffer)[_commandBuffer.resourceOwners addObject:buffer];
   if(gDrawStats)[self noteState:kDSBuffer key:stage<<8|(uint32_t)index object:(__bridge const void *)buffer value:offset];
   if(dumpMaybe(_commandBuffer))[self dumpBind:buffer?@[buffer,@(offset)]:nil index:index stage:stage];
@@ -128,7 +319,7 @@
    if(stride==MTLAttributeStrideStatic) {
     [self check:nmb_encoder_set_buffer(self->_handle,stage,handle,offset,(uint32_t)index) what:"setBuffer"];
    } else {
-@@ -5162,7 +5196,9 @@
+@@ -5171,7 +5205,9 @@
   }
   if(texture && gWatchSources)[_commandBuffer watchTexture:(NBTexture *)texture];
   ENCODE(NmbTexture *handle=[self.commandBuffer readTexture:(NBTexture *)texture];
@@ -139,7 +330,7 @@
  }
  // useResource:usage:(stages:): a buffer or texture the encoder's later work reaches through an argument buffer (WebGPU's bind groups,
  // an app's argument buffers), made resident by the runtime and kept alive with the command buffer as a bound one is.
-@@ -5198,7 +5234,8 @@
+@@ -5207,7 +5243,8 @@
   if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
   [self dumpBind:sampler index:index stage:stage+16];
   if(gDrawStats)[self noteState:kDSSampler key:stage<<8|(uint32_t)index object:(__bridge const void *)sampler value:0];
@@ -149,7 +340,7 @@
  }
  - (void)sampler:(id<MTLSamplerState>)sampler lodMin:(float)lodMin max:(float)lodMax index:(NSUInteger)index stage:(uint32_t)stage {
   [self sampler:sampler lodMin:lodMin max:lodMax bias:0 index:index stage:stage];
-@@ -5223,10 +5260,11 @@
+@@ -5232,10 +5269,11 @@
     [self check:nmb_render_set_vertex_bytes_with_stride(self->_handle,data,length,stride,(uint32_t)index)
            what:"setVertexBytes:length:attributeStride:atIndex:"];
   };
@@ -165,7 +356,7 @@
  }
  - (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)icb atIndex:(NSUInteger)index {
   if(icb && ![(id)icb isKindOfClass:[NBIndirectCommandBuffer class]]){[_commandBuffer refuse:@"foreign ICB binding"];return;}
-@@ -5261,7 +5299,8 @@
+@@ -5270,7 +5308,8 @@
  }
  - (void)fence:(id<MTLFence>)fence stages:(uint64_t)stages update:(bool)update {
   if(![(id)fence isKindOfClass:[NBFence class]]){[_commandBuffer refuse:@"foreign fence"];return;}
@@ -175,7 +366,7 @@
          [self check:update?nmb_encoder_update_fence(self->_handle,handle,stages):nmb_encoder_wait_fence(self->_handle,handle,stages)
                 what:update?"updateFence":"waitForFence"]);
  }
-@@ -5274,7 +5313,9 @@
+@@ -5283,7 +5322,9 @@
   id bound=_dumpBound[@(stage<<8|(uint32_t)index)];
   if(gDrawStats)[self noteState:kDSOffset key:stage<<8|(uint32_t)index object:nullptr value:offset];
   if([bound isKindOfClass:[NSArray class]])[self dumpBind:@[bound[0],@(offset)] index:index stage:stage];
@@ -186,7 +377,7 @@
     [self check:nmb_encoder_set_buffer_offset(self->_handle,stage,offset,(uint32_t)index) what:"setBufferOffset"];
    } else {
     [self check:nmb_render_set_vertex_buffer_offset_with_stride(self->_handle,offset,stride,(uint32_t)index)
-@@ -5283,6 +5324,8 @@
+@@ -5292,6 +5333,8 @@
  }
  @end
  
@@ -195,7 +386,7 @@
  @interface NBComputeEncoder : NBEncoder
  @property(nonatomic) MTLDispatchType dispatchType;
  @property(nonatomic) NSUInteger bufferIndexBias;
-@@ -5296,17 +5339,40 @@
+@@ -5305,17 +5348,40 @@
                  withBufferRange:(NSRange)range {
   [self bindVisibleTables:tables range:range stage:0];
  }
@@ -237,7 +428,7 @@
  }
  - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {
   for(NSUInteger k=0;k<r.length;k++)[self setBuffer:b[k] offset:o[k] atIndex:r.location+k];
-@@ -5333,7 +5399,8 @@
+@@ -5342,7 +5408,8 @@
   for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] lodMin:a[k] max:b[k] index:r.location+k stage:0];
  }
  - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {
@@ -247,7 +438,7 @@
  }
  - (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
   ENCODE(NSString *what=[NSString stringWithFormat:@"setImageblockWidth:height: %lux%lu",(unsigned long)width,(unsigned long)height];
-@@ -5345,7 +5412,8 @@
+@@ -5354,7 +5421,8 @@
    [self dumpDraw:[NSString stringWithFormat:@"dispatch %lux%lux%lu %s %lux%lux%lu",(unsigned long)size.width,(unsigned long)size.height,
                    (unsigned long)size.depth,threads?"threads":"groups",(unsigned long)group.width,(unsigned long)group.height,(unsigned long)group.depth]];
   const std::array<uint64_t,3> s={size.width,size.height,size.depth},g={group.width,group.height,group.depth};
@@ -257,7 +448,7 @@
  }
  - (void)dispatchThreads:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:true];}
  - (void)dispatchThreadgroups:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:false];}
-@@ -5354,7 +5422,8 @@
+@@ -5363,7 +5431,8 @@
   [self.commandBuffer.resourceOwners addObject:buffer];
   gDispatches++;self.commandBuffer->encodedWork.dispatches++;
   const std::array<uint64_t,3> g={group.width,group.height,group.depth};
@@ -267,7 +458,7 @@
  }
  - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {[self useResourceObject:r usage:u stages:0];}
  - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u {
-@@ -6466,6 +6535,16 @@
+@@ -6523,6 +6592,16 @@
    [_dumpTargets addObjectsFromArray:_dumpPending];encoder.dumpEntries=_dumpPending;_dumpPending=nil;
   }
   return encoder;
@@ -284,7 +475,7 @@
  }
  - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
   NmbCommandBuffer *handle=_handle;
-@@ -8693,6 +8772,28 @@
+@@ -8752,6 +8831,28 @@
   return process && strcmp(process,"Blender")==0 ? @"Apple M4 (Adreno (TM) 830)" : gName;
  }
  - (BOOL)hasUnifiedMemory {return YES;}
@@ -313,7 +504,7 @@
  // MPSCore reads the GPU core count of every Apple GPU family (no count: no MPS device, and its image cache is nil); the Adreno's
  // shader processors count as eight cores, which only sizes MPS's kernel choices.
  - (NSUInteger)gpuCoreCount {return 8;}
-@@ -8768,8 +8869,6 @@
+@@ -8827,8 +8928,6 @@
  // Metal's zero answer on both spellings of the legacy query.
  - (uint64_t)maxTransferRate {return 0;}
  - (uint64_t)maximumTransferRate {return [self maxTransferRate];}
@@ -322,7 +513,7 @@
  - (BOOL)supportsPrimitiveMotionBlur {return NO;}
  - (BOOL)supportsPullModelInterpolation {return NO;}
  // The sparse region helpers work on caller-supplied extents without querying the device.
-@@ -9636,6 +9735,8 @@
+@@ -9695,6 +9794,8 @@
    if(error)*error=nbError(@"foreign function");return nil;
   }
   const NmbPipelineOptions creation={(uint64_t)options,nullptr,0};
@@ -331,7 +522,7 @@
   const uint64_t pipelineBegan=nowUs();
   NmbComputePipeline *handle=nmb_compute_pipeline_new_with_options(gDevice,[(NBFunction *)function handle],&creation);
   NBFunction *built=(NBFunction *)function;
-@@ -9644,6 +9745,11 @@
+@@ -9703,6 +9804,11 @@
   }
   gTimePipeline.add(pipelineBegan);
   if(!handle) {
@@ -343,7 +534,7 @@
    nbNotePipeline(false,true,nowUs()-pipelineBegan,0,0,0,((NBFunction *)function).name.UTF8String,"-",lastError().UTF8String);
    computeRefused(function,lastError());
    return computeFailure(error);
-@@ -9653,7 +9759,7 @@
+@@ -9712,7 +9818,7 @@
    *reflection=(MTLComputePipelineReflection *)computeReflection(&p,function);
   }
   nbNotePipeline(true,true,nowUs()-pipelineBegan,0,0,0,((NBFunction *)function).name.UTF8String,"-","");
@@ -352,7 +543,7 @@
   gPipelines++;if(error)*error=nil;return (id<MTLComputePipelineState>)state;
  }
  - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)options
-@@ -9664,6 +9770,10 @@
+@@ -9723,6 +9829,10 @@
   std::vector<NmbBinaryArchive *> archives;
   if(!pipelineArchives(d.binaryArchives,archives,error))return nil;
   const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
@@ -363,7 +554,7 @@
   const uint64_t pipelineBegan=nowUs();
   const auto binaries=p.binaryLinks();
   NmbComputePipeline *handle=nmb_compute_pipeline_new_with_binaries(gDevice,&p,&creation,&binaries);
-@@ -9674,11 +9784,17 @@
+@@ -9733,11 +9843,17 @@
   }
   gTimePipeline.add(pipelineBegan);
   if(!handle) {
@@ -382,7 +573,25 @@
   state.openCLDirect=((NBFunction *)d.computeFunction).openCLDirect;gPipelines++;
   if(error)*error=nil;return (id<MTLComputePipelineState>)state;
  }
-@@ -10337,11 +10453,18 @@
+@@ -10166,14 +10282,14 @@
+ // and installed only where the device has an answer of its own; one with an argument asks the runtime once per argument and keeps the answer
+ // (every answer is a fixed property of the device; QuartzCore asks thousands a second while the screen moves), and a refusal answers 0/NO
+ // with the reason logged once.
+-static std::unordered_map<SEL,uint64_t> gAnswers;
++[[clang::no_destroy]] static std::unordered_map<SEL,uint64_t> gAnswers;
+ static NSUInteger countAnswer(id,SEL cmd) {return (NSUInteger)gAnswers.at(cmd);}
+ static BOOL flagAnswer(id,SEL cmd) {return gAnswers.at(cmd)!=0;}
+ // Diagnostic A/B switch, read when the process starts: ask the runtime on every call again.
+ static const bool gNoAnswerCache=access("/private/var/ngpu/debug/no-answer-cache",F_OK)==0;
+ static uint64_t askAnswer(SEL cmd,NSUInteger arg) {
+- static std::mutex lock;
+- static std::unordered_map<SEL,std::unordered_map<NSUInteger,uint64_t>> kept;
++ [[clang::no_destroy]] static std::mutex lock;
++ [[clang::no_destroy]] static std::unordered_map<SEL,std::unordered_map<NSUInteger,uint64_t>> kept;
+  if(!gNoAnswerCache) {std::lock_guard<std::mutex> hold(lock);
+   auto answers=kept.find(cmd);
+   if(answers!=kept.end()){auto answer=answers->second.find(arg);if(answer!=answers->second.end())return answer->second;}}
+@@ -10403,11 +10519,18 @@
  id nativeBridgeOpenWithLegacyCache(const char *loader,const char *cache,const char *legacy,
                                    uint64_t registryID,void (*missing)(const char *,const char *)) {
   if(gDeviceObject)return gDeviceObject;
@@ -401,7 +610,7 @@
   watchImportPressure();watchIdleMemory();
   if(cache && logGpuOn()){gJournalPath=std::string(cache)+"/pipelines.log";gJournalBegan=nowUs();}
   char name[128]={};nmb_device_name(gDevice,name,sizeof name);gName=[NSString stringWithUTF8String:name];gRegistryID=registryID;
-@@ -10396,6 +10519,8 @@
+@@ -10462,6 +10585,8 @@
   if(Protocol *spi=objc_getProtocol("MTLDeviceSPI"))class_addProtocol(cls,spi);
  {// Clients check the object protocols (MPSCommandBufferImageCache's init returns nil for a command buffer that is not an MTLCommandBuffer).
    static const char *const conformances[][2]={
@@ -410,7 +619,7 @@
     {"NBBuffer","MTLBuffer"},{"NBTexture","MTLTexture"},{"NBLibrary","MTLLibrary"},{"NBFunction","MTLFunction"},
     {"NBComputePipeline","MTLComputePipelineState"},{"NBRenderPipeline","MTLRenderPipelineState"},{"NBSampler","MTLSamplerState"},
     {"NBDepthStencil","MTLDepthStencilState"},{"NBEvent","MTLEvent"},{"NBSharedEvent","MTLSharedEvent"},{"NBFence","MTLFence"},
-@@ -10421,7 +10546,9 @@
+@@ -10487,7 +10612,9 @@
  // Bare AIR bitcode (no metallib wrapper), which Metal itself refuses: for the bridge's own fixtures only.
  extern "C" id native_bridge_metal_library_with_air(const void *bytes,size_t length) {
   NmbLibrary *handle=gDevice?nmb_library_new(gDevice,bytes,length,true):nullptr;if(!handle)return nil;
@@ -421,3 +630,12 @@
  }
  extern "C" bool native_bridge_metal_shader_cache_stats(NmbShaderCacheStats *out) {
   return gDevice && nmb_device_shader_cache_stats(gDevice,out);
+@@ -10509,7 +10636,7 @@
+  return n>0?(size_t)n:0;
+ }
+ // The benchmark's rows (native_bridge_metal_benchmark), kept for the telemetry table.
+-static std::mutex gBenchLock;
++[[clang::no_destroy]] static std::mutex gBenchLock;
+ static char gBench[4][96];
+ static std::atomic<unsigned> gBenchRuns;
+ extern "C" size_t native_bridge_metal_benchmark(id device,const char *metallib,unsigned pairs,char *out,size_t size) {
