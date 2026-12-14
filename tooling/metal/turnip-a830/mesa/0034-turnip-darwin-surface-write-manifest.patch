@@ -1,0 +1,170 @@
+SPDX-License-Identifier: MIT
+Origin: MIT, UniXNU-piano (clean-room; design from private host-checks fn-rea-per-surface-fence-1214, section 6)
+
+turnip: darwin submits declare the pages they may write (Method 19), for the kernel's per-surface GPU fence
+
+The kernel (PianoA830, NativeAdrenoSurfaceFence.h) keeps, per physical page, the newest fence of a submit that declared a write to it, and
+NativeGopDisplay's flip waits for the fence of its own surface instead of the newest fence of the whole ring (every client's work). A
+submit sent as Method 5 declares nothing, so the kernel must assume it may have written anywhere: the mechanism stays inert, and the flip
+keeps today's rule, until the client sends manifests.
+
+What a submit may write is over-approximated, which is sound: the memory a display scans is a caller's pages (an IOSurface's) that the GPU
+reached through BoImport (VK_EXT_external_memory_host), never a BO of the driver's own. So every submit of the connection declares each import
+mapped read-write as a Write access over its whole size, and the manifest is Complete while all of them are listed. A connection without
+imports declares Complete with no writes. More imports than the manifest holds (60) or one under a page leaves the manifest without the
+Complete flag (the kernel then treats the submit as unmanifested: today's rule). The list follows BoImport / the BO's last unreference.
+
+A refused Method 19 (a kernel without the extension, an import freed in between, a wire the tunnel does not carry) goes on as Method 5 for
+that submit; Unsupported once, or eight refusals in a row, stop manifests for the process. TU_DARWIN_SURFACE_MANIFEST=0 sends Method 5 as
+before. A ring-full Busy of Method 19 is retried like Method 5's and is not logged.
+
+Precision is the follow-up, not the soundness: a WindowServer submit also lists the imports it only reads, so its surfaces' fences are
+those of its newest submit, never of another process's work.
+
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -190,7 +190,8 @@
+ dw_note_failure(uint32_t method, kern_return_t kr)
+ {
+    if ((method == NativeAdrenoMethodWaitFence && kr == kIOReturnTimeout) ||
+-       ((method == NativeAdrenoMethodSubmit || method == NativeAdrenoMethodBoFree) && kr == kIOReturnBusy) ||
++       ((method == NativeAdrenoMethodSubmit || method == NativeAdrenoMethodSubmitManifest || method == NativeAdrenoMethodBoFree) &&
++        kr == kIOReturnBusy) ||
+        (method == NativeAdrenoMethodGetStatus && kr == kIOReturnUnsupported))
+       return;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+@@ -1347,8 +1348,61 @@
+       TU_RMV(resource_name, dev, bo, name);
+    }
+    return VK_SUCCESS;
++}
++
++/* Per-surface GPU fence (kernel: NativeAdrenoSurfaceFence.h, PianoA830). The display's flip used to wait for the newest fence the ring
++ * had handed out, every client's work. The kernel now remembers, per physical page, the newest fence of a submit that declared a write
++ * to it (Method 19, a manifest of Write accesses), and the flip waits for the fence of its own surface.
++ *
++ * What a submit may write is over-approximated here, which is sound: the memory a display can scan is a caller's pages (an IOSurface's)
++ * that the GPU reached through BoImport; a BO of the driver's own is private to this process and is never scanned. So the write set
++ * of every submit of this connection is each import the GPU may write (mapped read-write), whatever the command streams touch, and the
++ * manifest is Complete while every such import is listed. A connection without imports (a compute client, an app's offscreen work)
++ * declares Complete with no writes: its submits never delay another surface's flip. An import that could not be listed (more than the
++ * manifest holds, under a page) leaves the manifest without the Complete flag: the kernel then treats the submit as one that may have
++ * written anywhere, which is today's rule. TU_DARWIN_SURFACE_MANIFEST=0 sends Method 5 as before. Guarded by dw.lock. */
++static struct {
++   uint64_t handle[NativeAdrenoAbiMaxManifestLegacyAccesses];
++   uint32_t pages[NativeAdrenoAbiMaxManifestLegacyAccesses];
++   unsigned count;      /* listed */
++   unsigned untracked;  /* writable imports alive that are not listed */
++   uint64_t seq;
++   unsigned refused;    /* Method 19 refusals in a row */
++   bool disabled;
++} dw_writes;
++
++static void
++darwin_writes_add(uint64_t handle, uint64_t size)
++{
++   pthread_mutex_lock(&dw.lock);
++   if (dw_writes.count < ARRAY_SIZE(dw_writes.handle) && (size >> 12) && (size >> 12) <= 0x3fffffffu) {
++      dw_writes.handle[dw_writes.count] = handle;
++      dw_writes.pages[dw_writes.count] = (uint32_t)(size >> 12);
++      dw_writes.count++;
++   } else {
++      dw_writes.untracked++;
++   }
++   pthread_mutex_unlock(&dw.lock);
+ }
+ 
++static void
++darwin_writes_remove(uint64_t handle)
++{
++   pthread_mutex_lock(&dw.lock);
++   for (unsigned i = 0; i < dw_writes.count; i++) {
++      if (dw_writes.handle[i] == handle) {
++         dw_writes.count--;
++         dw_writes.handle[i] = dw_writes.handle[dw_writes.count];
++         dw_writes.pages[i] = dw_writes.pages[dw_writes.count];
++         pthread_mutex_unlock(&dw.lock);
++         return;
++      }
++   }
++   if (dw_writes.untracked)
++      dw_writes.untracked--;
++   pthread_mutex_unlock(&dw.lock);
++}
++
+ /* VK_EXT_external_memory_host: the kernel pins the caller's pages (an IOSurface's) as a BO, which is then mapped into the GPU like any
+  * other. The CPU keeps the caller's own mapping, so there is no CPU-map token and the BO is "mapped" at the caller's pointer. */
+ static VkResult
+@@ -1395,6 +1449,7 @@
+    bo->darwin_token = 0;
+    bo->map = pointer;
+    bo->never_unmap = true;
++   darwin_writes_add(reply.handle, size);
+    tu_dump_bo_init(dev, bo);
+    TU_RMV(bo_allocate, dev, bo);
+    *out_bo = bo;
+@@ -1521,6 +1576,8 @@
+    if (bo->map && bo->darwin_token)
+       TU_RMV(bo_unmap, dev, bo);
+    TU_RMV(bo_destroy, dev, bo);
++   if (bo->never_unmap && !bo->darwin_token)
++      darwin_writes_remove(bo->darwin_handle);
+ 
+    struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
+    pthread_mutex_lock(&retire->lock);
+@@ -1774,6 +1831,46 @@
+    }
+    dw.inflight[dw.inflight_count++] = fence;
+    dw.last_fence = fence;
++}
++
++/* One kernel call for a submission: Method 19 with this connection's write set (darwin_writes_add), else Method 5. A refusal of the
++ * manifest (the kernel without the extension, an import freed since, a wire the tunnel does not carry) is never the submission's
++ * failure: it goes on as Method 5, the kernel then records it as one that may have written anywhere. Eight refusals in a row, or
++ * Unsupported once, stop manifests for the process. */
++static kern_return_t
++darwin_submit_call(const NativeAdrenoAbiSubmit *req, NativeAdrenoAbiSubmitReply *reply)
++{
++   static const bool wanted = debug_get_bool_option("TU_DARWIN_SURFACE_MANIFEST", true);
++   pthread_mutex_lock(&dw.lock);
++   const bool use = wanted && !dw.virtgpu && (dw.params.flags & NativeAdrenoParamsSubmitManifest) && !dw_writes.disabled;
++   pthread_mutex_unlock(&dw.lock);
++   if (!use)
++      return dw_call(NativeAdrenoMethodSubmit, req, sizeof(*req), reply, sizeof(*reply));
++
++   NativeAdrenoAbiSubmitManifest manifest;
++   memset(&manifest, 0, sizeof(manifest));
++   manifest.base = *req;
++   NativeAdrenoAbiSubmitAccessLegacy *access = (NativeAdrenoAbiSubmitAccessLegacy *)manifest.accesses;
++   pthread_mutex_lock(&dw.lock);
++   for (unsigned i = 0; i < dw_writes.count; i++)
++      access[i] = (NativeAdrenoAbiSubmitAccessLegacy) {
++         .handle = dw_writes.handle[i], .offset_pages = 0, .pages_and_flags = dw_writes.pages[i] | NativeAdrenoAccessFlagWrite};
++   manifest.access_count = dw_writes.count;
++   manifest.manifest_flags = NativeAdrenoManifestFlagHasManifest | (dw_writes.untracked ? 0u : NativeAdrenoManifestFlagComplete);
++   manifest.manifest_seq = ++dw_writes.seq;
++   pthread_mutex_unlock(&dw.lock);
++
++   kern_return_t kr = dw_call(NativeAdrenoMethodSubmitManifest, &manifest, sizeof(manifest), reply, sizeof(*reply));
++   pthread_mutex_lock(&dw.lock);
++   if (kr == KERN_SUCCESS || kr == kIOReturnBusy) {
++      dw_writes.refused = 0;
++      pthread_mutex_unlock(&dw.lock);
++      return kr;
++   }
++   if (kr == kIOReturnUnsupported || ++dw_writes.refused >= 8)
++      dw_writes.disabled = true;
++   pthread_mutex_unlock(&dw.lock);
++   return dw_call(NativeAdrenoMethodSubmit, req, sizeof(*req), reply, sizeof(*reply));
+ }
+ 
+ /* One kernel submission of up to NativeAdrenoAbiMaxBuffers indirect buffers; while the kernel's ring has no room (kIOReturnBusy, as msm
+@@ -1797,7 +1894,7 @@
+ #endif
+    for (;;) {
+       NativeAdrenoAbiSubmitReply reply = {};
+-      kern_return_t kr = dw_call(NativeAdrenoMethodSubmit, &req, sizeof(req), &reply, sizeof(reply));
++      kern_return_t kr = darwin_submit_call(&req, &reply);
+       if (kr == KERN_SUCCESS) {
+          *fence = (uint32_t)reply.fence;
+          return VK_SUCCESS;
