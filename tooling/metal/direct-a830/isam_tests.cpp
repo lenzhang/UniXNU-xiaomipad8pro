@@ -36,7 +36,7 @@ struct Opcodes {
     unsigned shared_scalar = 0, shared_quad = 0;
     unsigned half_adds = 0, half_products = 0;
     unsigned outstanding = 0, peak_reads = 0, load_branches = 0;
-    unsigned global_atom = 0, xor_reads = 0, back_edges = 0;
+    unsigned global_atom = 0, xor_reads = 0, back_edges = 0, shuffles = 0;
 };
 
 Opcodes inspect(const piano_direct_shader& shader)
@@ -83,6 +83,7 @@ Opcodes inspect(const piano_direct_shader& shader)
         op.ldg += has("ldg.");
         op.stg += has("stg.");
         op.xor_reads += has("shfl.xor.");
+        op.shuffles += has("shfl.");
         op.back_edges += has("jump #-");
         op.global_atom += has("atomic.g.");
         if (newline == std::string_view::npos)
@@ -132,6 +133,46 @@ void check_tile(std::span<const uint8_t> air)
         REQUIRE(op.xor_reads && op.xor_reads <= 20 && !op.back_edges);
         std::cout << op.xor_reads << " constant XOR reads, " << shader.instruction_units << " units\n";
     }
+}
+
+// Simdgroup kernels must keep the native subgroup (32-lane clusters) on Gen8:
+// the Emulated tier exchanges through threadgroup memory behind workgroup
+// barriers (bar.g), which made MPS simdgroup-matrix GEMMs barrier-bound.
+void check_tiers(std::span<const uint8_t> air)
+{
+    struct Result {
+        Shader shader;
+        const char* error = nullptr;
+    };
+    const auto consume = +[](void* opaque, const uint32_t* words, size_t count, const char* entry,
+                             const piano_direct_air_abi* abi) {
+        auto& r = *static_cast<Result*>(opaque);
+        return piano_direct_compile_air_spirv(PIANO_GPU_CHIP_ID, 0, words, count, entry, abi,
+                                               &r.shader.code, &r.error);
+    };
+    const auto caps = piano_direct_compute_capabilities(PIANO_GPU_CHIP_ID);
+    REQUIRE(caps.native_subgroup_size == 64);
+    const Size threads{128, 1, 1};
+    std::vector<Opcodes> results;
+    for (const char* entry : {"tier_accumulate", "tier_lockstep"}) {
+        Result result;
+        char error[1024]{};
+        if (piano_direct_translate_linked_air(air.data(), air.size(), entry, threads.data(), false,
+                                              nullptr, 0, nullptr, 0, caps, consume, &result, error,
+                                              sizeof(error)))
+            throw std::runtime_error(result.error ? result.error : error);
+        const auto op = inspect(result.shader.code);
+        std::cout << entry << ": " << op.barriers << " workgroup barriers, " << op.shuffles << " shuffles, "
+                  << op.shared_loads << " shared loads, " << result.shader.code.instruction_units << " units\n";
+        results.push_back(op);
+    }
+    // Emulated (before 12-14): accumulate 13 bar.g + 17 ldl and no shfl, lockstep 3 bar.g.
+    // Cluster32: the exchange is shfl; the one workgroup barrier left in accumulate orders its
+    // device-memory stores at a threadgroup-uniform place and is outside the K loop.
+    const auto& accumulate = results[0];
+    REQUIRE(accumulate.shuffles && !accumulate.shared_loads && accumulate.barriers <= 1 && accumulate.mads);
+    const auto& lockstep = results[1];
+    REQUIRE(lockstep.shuffles && !lockstep.barriers);
 }
 
 void check_air(std::span<const uint8_t> air, const Fixture& fixture,
@@ -409,6 +450,12 @@ int main(int argc, char** argv)
     try {
         if (argc == 2) {
             check_tile(load(argv[1]));
+            return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "tiers") {
+            if (std::getenv("PIANO_TEST_NO_DISASSEMBLY"))
+                return 0;
+            check_tiers(load(argv[2]));
             return 0;
         }
         if (argc != 5 && argc != 6)
