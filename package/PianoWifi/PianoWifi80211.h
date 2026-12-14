@@ -90,6 +90,12 @@ class PianoWifi80211 : public IO80211Controller {
   unsigned fAttachTries = 0;
   bool fSubtypeTaken = false, fRegistered = false, fSysctl = false;
   IOService *fAwdl = nullptr;   // piano-wifi-awdl=1: awdl0's controller (retained)
+  // The interface grant list: airportd and wifip2pd always; the AWDL clients (sharingd, wifivelocityd, rapportd) only while
+  // awdl0 runs (piano-wifi-awdl=1 and a successful spawn), so en0 is unchanged with the switch off.
+  const char *awdlGrantList() const
+  {
+    return (fState && fState->awdl) ? "airportd,wifip2pd,sharingd,wifivelocityd,rapportd" : "airportd,wifip2pd";
+  }
   int fAirportdPid = 0;
   int fDriverAvailablePosted = -1;   // last DRIVER_AVAILABLE value attempted (-1: none yet); guarded by fSyncLock
   uint64_t fRegulatoryNotified = 0;   // guarded by fSyncLock
@@ -487,6 +493,8 @@ bool PianoWifi80211::start(IOService *provider)
     // awdl0: a second controller under this one, with its own interface and user client; a refusal leaves en0 untouched.
     fAwdl = PianoWifiAwdl::spawn(this, fAddress.bytes);
     note80211("piano-wifi-awdl=1: awdl0's control plane %s", fAwdl ? "started (loopback RF stub)" : "FAILED to start");
+    // A failed spawn leaves en0 as with piano-wifi-awdl=0: no caps bit 32, IOC 94/95/450 refused, the two-process grant list.
+    if (!fAwdl) fState->awdl = false;
   }
   return true;
 }
@@ -1221,13 +1229,13 @@ void PianoWifi80211::applyInterfaceBinding(bool on)
     setProperty("IO80211InterfaceRole", "Infrastructure");
     if (fIfName[0]) setProperty("IOInterfaceName", fIfName);
     setProperty("IOInterfaceNamePrefix", "en");
-    setProperty("NativeSandboxGrantProcess", "airportd,wifip2pd,sharingd,wifivelocityd,rapportd");
+    setProperty("NativeSandboxGrantProcess", awdlGrantList());
     if (fNetif) {
       fNetif->setProperty(kIOPrimaryInterface, true);
       fNetif->setProperty("IO80211InterfaceRole", "Infrastructure");
       fNetif->setProperty("IOInterfaceNamePrefix", "en");
       fNetif->setProperty("IOClassNameOverride", "IO80211Interface");
-      fNetif->setProperty("NativeSandboxGrantProcess", "airportd,wifip2pd,sharingd,wifivelocityd,rapportd");
+      fNetif->setProperty("NativeSandboxGrantProcess", awdlGrantList());
       if (fUcMode & pianowifi::a80211::kUcOffer)
         fNetif->setProperty("IOUserClientClass", "PianoWifi80211Uc");
     }
