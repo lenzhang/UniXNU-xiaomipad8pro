@@ -13,6 +13,11 @@ used and no shader runs: the software CP retires every submission at once.
     check-turnip-a830-host.py [--library DYLIB] [--out DIR] [--no-plugin-smoke] [--feedback-regressions]
 
 Runs, each must pass:
+  0. shader-cache (the on-disk ir3 cache, frontend 0027/0163): the recipe builds Turnip with -Dshader-cache=enabled and a build id
+     of the build's identity (not the VM build's static forty '1', which would serve a stale cache after a compiler change); the
+     staged meson build reports shader-cache enabled with that id; the dylib carries Mesa's disk cache (disk_cache_create and
+     disk_cache_put, which the disabled build's inline stubs leave out: `nm | grep disk_cache` alone also matches ir3's stubs) and
+     the id as built. The cache directory the process gives it is tooling/metal/turnip-a830/test-cache-fallback-host.sh's.
   1. vulkan_smoke (Adreno830 tests/hostsim/vulkan_smoke.c): instance, the one physical device (Adreno 830, chip 0x44050001),
      memory types, vkCreateDevice, a 1 MiB host-visible BO mapped through the kernel's descriptor, a fill submitted and its fence
      retired, every kernel object gone after vkDestroyDevice. Twice: with the Mac's 16 KiB pages and with the tablet's 4 KiB
@@ -52,6 +57,7 @@ Runs, each must pass:
 Sources are read from this repository's package/PianoA830/adreno830 (or ADRENO830_TREE), ADRENOMETAL_TREE and the kits below, never
 changed; everything built goes to out/turnip-a830/hostsim."""
 import argparse
+import json
 import os
 import re
 import shutil
@@ -143,6 +149,46 @@ def check_patch_series():
     print(f'PASS patch-series: {len(numbers)} unique patches including 0001-0019 and 0021-0033')
 
 
+# Mesa's disk cache functions, defined only when it is compiled in (disk_cache.h has inline stubs without it).
+DISK_CACHE_SYMBOLS = ('_disk_cache_create', '_disk_cache_put', '_disk_cache_get')
+STATIC_BUILD_ID = '1' * 40   # the VM build's placeholder: the same for every compiler
+
+
+def check_shader_cache(stage, library):
+    """Turnip's on-disk shader cache is built in and keyed on the build, not on a placeholder (ANALYSIS fn-rea-ws-bo-pool-preempt-1214,
+    item (c)). Fails before the pre-change build's options (shader-cache=disabled, the static build id) as well as its dylib."""
+    problems = []
+    script = (D / 'tooling/metal/build-turnip-a830.sh').read_text()
+    if '-Dshader-cache=enabled' not in script or '-Dshader-cache=disabled' in script:
+        problems.append('build-turnip-a830.sh does not build with -Dshader-cache=enabled')
+    if "printf '1%.0s'" in script or '-Dtu-build-id=$BUILD_ID' not in script:
+        problems.append('build-turnip-a830.sh keys the cache on a static tu-build-id (want -Dtu-build-id=$BUILD_ID, from the build)')
+    options_file = stage / 'build/meson-info/intro-buildoptions.json'
+    build_id = None
+    try:
+        options = {o['name']: o['value'] for o in json.loads(options_file.read_text())}
+    except (OSError, ValueError, KeyError):
+        problems.append(f'{options_file}: no meson build options (build it first: tooling/metal/build-turnip-a830.sh)')
+        options = {}
+    if options:
+        if options.get('shader-cache') != 'enabled':
+            problems.append(f"the staged meson build has shader-cache={options.get('shader-cache')!r}, not 'enabled'")
+        build_id = options.get('tu-build-id', '')
+        if not re.fullmatch(r'[0-9a-f]{40}', build_id) or build_id == STATIC_BUILD_ID:
+            problems.append(f'the staged meson build has tu-build-id={build_id!r}: not a 40-digit id of the build, or the static placeholder')
+    symbols = run(['nm', '-m', library]).stdout
+    missing = [name for name in DISK_CACHE_SYMBOLS if not re.search(rf' {re.escape(name)}$', symbols, re.M)]
+    if missing:
+        problems.append(f'{library.name} lacks Mesa disk cache symbols {missing} (built with shader-cache=disabled?)')
+    # The id is folded to bytes at compile time (the hex text is not kept, and the compiler splits the last four off the first sixteen),
+    # so look for the first 16 of its 20 bytes.
+    if build_id and re.fullmatch(r'[0-9a-f]{40}', build_id) and bytes.fromhex(build_id)[:16] not in library.read_bytes():
+        problems.append(f'{library.name} does not carry the staged build\'s tu-build-id {build_id}: not the library that build made')
+    if problems:
+        raise SystemExit('FAIL shader-cache:\n  ' + '\n  '.join(problems))
+    print(f'PASS shader-cache: Turnip built with shader-cache=enabled, tu-build-id {build_id}, disk cache symbols linked in')
+
+
 def compile_one(source, obj, flags, extra=()):
     if stale(obj, source, *extra):
         compiler = 'clang' if source.suffix == '.c' else 'clang++'
@@ -229,6 +275,7 @@ def main():
     library = (a.library or a.stage / 'NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib').resolve()
     if not library.is_file():
         raise SystemExit(f'{library}: build it first (tooling/metal/build-turnip-a830.sh)')
+    check_shader_cache(a.stage, library)
     out = a.out
     out.mkdir(parents=True, exist_ok=True)
     if a.feedback_regressions:

@@ -6,6 +6,12 @@
 // plugin's lines.
 //
 //   cache_fallback_host PLUGIN_EXECUTABLE [--expect-no-device]
+//   cache_fallback_host --shader-cache-env CACHE_ROOT
+//
+// The second form is the ir3 disk cache's directory guard alone (frontend/ShaderCacheEnv.h, the header frontend 0027/0163 call before
+// the first device open), over the real header and no plugin: it prints the two Mesa variables it left in the environment
+// (`ENV MESA_SHADER_CACHE_DIR=...`, `ENV MESA_SHADER_CACHE_DISABLE=...`, `(unset)` when absent) and the verdict line.
+// The first form prints the same two lines after its open, which is what Turnip's disk cache would have read.
 //
 // It dlopens the plugin, asks the plugin's class for a device, prints `device: NAME` (or `no device`), and with a device makes a
 // compute pipeline from the bridge's fixture library twice (the second from the runtime's in-memory memo) and dispatches it, which
@@ -19,9 +25,16 @@
 #include <string.h>
 #include <vector>
 
+#include "ShaderCacheEnv.h"
+
 using LibraryWithAir = id (*)(const void *, size_t);
 using FixtureAir = const void *(*)(size_t *);
 static unsigned gFailures;
+static void printMesaEnv()
+{
+    for (const char *name : {"MESA_SHADER_CACHE_DIR", "MESA_SHADER_CACHE_DISABLE"})
+        printf("ENV %s=%s\n", name, getenv(name) ?: "(unset)");
+}
 #define CHECK(cond, ...) do { if (!(cond)) { ++gFailures; printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
 
 int main(int argc, char **argv)
@@ -29,6 +42,15 @@ int main(int argc, char **argv)
     @autoreleasepool {
         if (argc < 2)
             return 2;
+        if (!strcmp(argv[1], "--shader-cache-env")) {
+            if (argc < 3)
+                return 2;
+            const char *why = "";
+            const bool on = piano_shader_cache::configure(argv[2], &why);
+            printMesaEnv();
+            printf("cache %s: %s\n", on ? "on" : "off", why);
+            return 0;
+        }
         const bool expectNone = argc > 2 && !strcmp(argv[2], "--expect-no-device");
         void *plugin = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
         if (!plugin) {
@@ -45,6 +67,7 @@ int main(int argc, char **argv)
         // As Metal's plugin loader: alloc the principal class, then -initWithAcceleratorPort: (port 0 on the host: registry ID 0).
         id raw = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
         id<MTLDevice> device = ((id (*)(id, SEL, unsigned))objc_msgSend)(raw, sel_registerName("initWithAcceleratorPort:"), 0u);
+        printMesaEnv();
         if (!device) {
             printf("no device\n");
             printf(expectNone ? "RESULT PASS\n" : "RESULT FAIL\n");
