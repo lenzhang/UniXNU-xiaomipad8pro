@@ -275,6 +275,12 @@ void testConcurrentInFlightWakeup()
 
     uint64_t observedVblank = 0;
     uint64_t observedTsNs = 0;
+    // The poster follows the waiter instead of sleeping: each event is posted only once the waiter is blocked in its wait
+    // (blocks counts those), so no fixed sleep has to fit inside the 25 ms in-flight budget. On a loaded host two 2 ms sleeps
+    // took longer than that (timer coalescing) and the KC lane failed 6 of 10 runs on 12-15 with observedVblank 0.
+    std::condition_variable blockedCv;
+    unsigned blocks = 0;
+    bool waiterDone = false;
 
     std::thread waiter([&] {
         std::unique_lock<std::mutex> g(lock);
@@ -293,22 +299,35 @@ void testConcurrentInFlightWakeup()
                 deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(decision.waitBudgetNs);
                 hasDeadline = true;
             }
-            if (cv.wait_until(g, deadline) == std::cv_status::timeout)
+            blocks++;
+            blockedCv.notify_all();
+            // A timed-out wait re-checks once under the lock before it gives up: the VBlank that completes swap 42 may land
+            // between the deadline and the lock coming back.
+            if (cv.wait_until(g, deadline) == std::cv_status::timeout) {
+                const auto last = tl.evaluate(42u, kSwapWaitForVblank | kSwapWaitCompleted, 0, entryVbl, queueActive);
+                if (last.verdict == WaitVerdict::CompleteNow) {
+                    observedVblank = last.vblankCount;
+                    observedTsNs = last.vblankTimestampNs;
+                }
                 break;
+            }
         }
+        waiterDone = true;
+        blockedCv.notify_all();
     });
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
     {
-        std::lock_guard<std::mutex> g(lock);
+        // VBlank 101 retires swap 41 only: the waiter must wake, find 42 still in flight and block again.
+        std::unique_lock<std::mutex> g(lock);
+        blockedCv.wait_for(g, std::chrono::seconds(5), [&] { return blocks >= 1 || waiterDone; });
         tl.noteVblank(101, 808333333ULL);
         tl.noteComplete(41u, 808333333ULL);
     }
     cv.notify_all();
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
     {
-        std::lock_guard<std::mutex> g(lock);
+        std::unique_lock<std::mutex> g(lock);
+        blockedCv.wait_for(g, std::chrono::seconds(5), [&] { return blocks >= 2 || waiterDone; });
         tl.noteVblank(102, 816666666ULL);
         tl.noteComplete(42u, 816666666ULL);
         queueActive = false;
