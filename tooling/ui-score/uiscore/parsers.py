@@ -518,3 +518,18 @@ def parse_gpuload(text):
     res["result"] = res["done"].get("result", "?") if res["done"] else "absent"
     res["iters"] = (res["done"] or {}).get("iters") or (res["seconds"][-1].get("iters") if res["seconds"] else None)
     return res
+
+
+def gpuload_summary(load):
+    """The load's summary: its own 'done' line, or (a load ended by a signal before it wrote one, or an older uigpuload) one rebuilt
+    from the per-second rows after calibration: frames, mean fps, median of the rows' GPU p50 / p95, last iters. None: no load."""
+    load = load or {}
+    if load.get("done") and load["done"].get("result") == "ok":
+        return dict(load["done"], source="summary")
+    rows = [r for r in load.get("seconds") or [] if r.get("t", 0) >= 2.0 and r.get("fps") is not None]
+    if not rows:
+        return None
+    med = lambda v: sorted(v)[(len(v) - 1) // 2]
+    return {"frames": rows[-1].get("frames"), "fps": sum(r["fps"] for r in rows) / len(rows),
+            "gpu_ms_p50": med([r["gpu_ms_p50"] for r in rows]), "gpu_ms_p95": med([r["gpu_ms_p95"] for r in rows]),
+            "iters": rows[-1].get("iters"), "result": "ok", "source": f"{len(rows)} per-second rows (no summary line)"}

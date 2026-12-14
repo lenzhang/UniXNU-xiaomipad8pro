@@ -208,9 +208,9 @@ def busy_drag(rows, R):
     if not r:
         return
     load = (r.get("extra") or {}).get("load") or {}
-    done = load.get("done") or {}
+    done = P.gpuload_summary(load) or {}
     void = None
-    if load.get("result") != "ok" or not done.get("frames"):
+    if not done.get("frames"):
         void = f"no GPU load (uigpuload {load.get('result', 'absent')})"
     elif not r["display_ok"]:
         void = "display not lit"
@@ -225,7 +225,8 @@ def busy_drag(rows, R):
     alone = r["phases"].get("null-load-only") or {}
     row(rows, "S3B", "load fps / GPU ms p50 / p95 / iters / latches/s load only",
         f"{r1(done.get('fps'))} / {r1(done.get('gpu_ms_p50'))} / {r1(done.get('gpu_ms_p95'))} / {done.get('iters', '-')} / "
-        f"{r1(alone.get('rate_hz'))}", "", "", "direct", "uigpuload summary; pass --gpuload-iters to repeat the same work", void)
+        f"{r1(alone.get('rate_hz'))}", "", "", "direct",
+        f"uigpuload {done.get('source', 'summary')}; pass --gpuload-iters to repeat the same work", void)
     s3 = R.get("S3")
     if s3 and not void:
         iv3, _, _, _ = pooled_intervals(R, [("S3", ["drag"])])

@@ -143,8 +143,8 @@ def s3b_busy_drag(run, seconds=20, iters=0, target_ms=6.0, passes=2, fraction=0.
         run.quit_app(GPULOAD)
         load = P.parse_gpuload(run.pad.run(f"/bin/cat {log} 2>/dev/null").stdout)
         m.extra["load"] = load
-        if load["result"] != "ok":
-            m.note(f"{GPULOAD} summary: {load['result']}")
+        if not P.gpuload_summary(load):
+            m.note(f"{GPULOAD} ran no frames (summary: {load['result']})")
 
 
 def s4_scroll(run, seconds=8):

@@ -18,6 +18,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -87,6 +88,10 @@ static id<MTLCommandBuffer> encodeFrame(const Load *l, id<MTLTexture> target, fl
   }
   return cb;
 }
+
+// SIGTERM/SIGINT (ui-score's quit_app: pkill -x): the render loop ends early and still writes its summary.
+static volatile sig_atomic_t gStop;
+static void onStop(int sig) { (void)sig; gStop = 1; }
 
 // Per-frame GPU times (ms), filled by completion handlers.
 #define MAX_SAMPLES 65536
@@ -209,6 +214,8 @@ static int runWindow(double seconds, const char *logPath, int passes, int fixedI
 
   // The render thread: nextDrawable paces it at the display's rate (or slower when the GPU is the limit).
   const CFTimeInterval t0 = CACurrentMediaTime();
+  signal(SIGTERM, onStop);
+  signal(SIGINT, onStop);
   [NSThread detachNewThreadWithBlock:^{
     unsigned lastFrames = 0, lastGpu = 0, calibGpu = 0;
     CFTimeInterval lastSay = t0, lastCalib = t0;
@@ -216,7 +223,7 @@ static int runWindow(double seconds, const char *logPath, int passes, int fixedI
     for (;;) {
       @autoreleasepool {
         const CFTimeInterval now = CACurrentMediaTime();
-        if (now - t0 >= seconds) break;
+        if (now - t0 >= seconds || gStop) break;
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         if (!drawable) continue;
         // Calibration: every 0.5 s of the first 2 s, scale ITERS by target / measured GPU time (p50 of that half second).
@@ -252,8 +259,8 @@ static int runWindow(double seconds, const char *logPath, int passes, int fixedI
     double p50, p95;
     percentiles(0, atomic_load(&gGpuCount), &p50, &p95);
     const unsigned f = atomic_load(&gFrames);
-    fprintf(log, "gpuload done frames=%u seconds=%.2f fps=%.1f gpu_ms_p50=%.3f gpu_ms_p95=%.3f passes=%d iters=%d size=%dx%d result=ok\n", f,
-            total, f / total, p50, p95, passes, iters, width, height);
+    fprintf(log, "gpuload done frames=%u seconds=%.2f fps=%.1f gpu_ms_p50=%.3f gpu_ms_p95=%.3f passes=%d iters=%d size=%dx%d result=ok%s\n", f,
+            total, f / total, p50, p95, passes, iters, width, height, gStop ? " stopped=signal" : "");
     fflush(log);
     exit(0);
   }];

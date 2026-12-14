@@ -49,6 +49,25 @@ class GpuloadParser(unittest.TestCase):
         self.assertEqual(g["result"], "no-library")
 
 
+class GpuloadSummary(unittest.TestCase):
+    def test_rebuilt_from_rows_when_killed(self):
+        rows = "\n".join(l for l in LOAD_LOG.splitlines() if not l.startswith("gpuload done"))
+        g = P.parse_gpuload(rows)
+        self.assertEqual(g["result"], "absent")
+        s = P.gpuload_summary(g)
+        self.assertEqual(s["result"], "ok")
+        self.assertEqual(s["frames"], 236)   # only rows from t >= 2 s (after calibration)
+        self.assertEqual(s["iters"], 11)
+        self.assertIn("per-second rows", s["source"])
+        self.assertIsNone(P.gpuload_summary(P.parse_gpuload("")))
+        self.assertEqual(P.gpuload_summary(P.parse_gpuload(LOAD_LOG))["source"], "summary")
+
+    def test_killed_load_scores(self):
+        rows = "\n".join(l for l in LOAD_LOG.splitlines() if not l.startswith("gpuload done"))
+        by = {(x["scenario"], x["metric"]): x for x in SC.build({"S3B": busy(rows)})}
+        self.assertFalse(by[("S3B", "presented frame p95 (ms), drag over GPU load")]["verdict"].startswith("VOID"))
+
+
 class BusyDragRows(unittest.TestCase):
     def rows(self, res):
         return {(x["scenario"], x["metric"]): x for x in SC.build(res)}
