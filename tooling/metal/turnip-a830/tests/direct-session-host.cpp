@@ -35,7 +35,7 @@ struct FakeKernel {
     std::atomic<unsigned> opens{0}, closes{0};
     std::atomic<unsigned> open_attempts{0}, direct_loads{0}, waits{0};
     std::atomic<HostFault> fault{HostFault::none};
-    std::atomic<unsigned> legacy_submits{0}, native_submits{0}, native_dispatches{0};
+    std::atomic<unsigned> legacy_submits{0}, native_submits{0}, native_dispatches{0}, direct_maps{0};
     std::atomic<uint64_t> last_legacy{0}, last_native{0};
     uint64_t va_start = 0, va_size = 0;
     std::vector<NativeAdrenoAbiBoMap> maps;
@@ -177,6 +177,8 @@ kern_return_t call(io_connect_t connection, uint32_t selector, const void *input
     if (status == kIOReturnSuccess && method == NativeAdrenoMethodBoMap) {
         NativeAdrenoAbiBoMap mapped{};
         std::memcpy(&mapped, payload, sizeof(mapped));
+        if (direct_base && mapped.iova >= direct_base)
+            ++test.direct_maps;
         test.maps.push_back(mapped);
     }
     return status;
@@ -577,6 +579,22 @@ void verify_bundle(FakeKernel& test, const char *icd_path, const char *bundle, c
         if (direct) {
             require(test.direct_loads == 1 && session(&native) && native.connection == connection_port &&
                     test.opens == 1 && test.closes == 0, "c179 bundle did not borrow Turnip's original connection");
+            // Lazy Direct engine: device open, session/RT queries, and blit-only work
+            // must not instantiate NBDirectComputeEngine or map Direct BOs.
+            const char *rt_env = getenv("PIANO_METAL_DIRECT_RT");
+            const bool rt_expected = rt_env && !strcmp(rt_env, "1");
+            require(bool(device.supportsRaytracing) == rt_expected && !device.supportsRaytracingFromRender,
+                    "c179 pre-compute RT capability disagreed with hardware fuse");
+            id<MTLBuffer> blit_buf = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> blit_cb = [[device newCommandQueue] commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [blit_cb blitCommandEncoder];
+            require(blit_buf && blit, "c179 pre-compute blit encoder");
+            [blit fillBuffer:blit_buf range:NSMakeRange(0, 256) value:0];
+            [blit endEncoding];
+            [blit_cb commit];
+            [blit_cb waitUntilCompleted];
+            require(piano_direct_connection() == IO_OBJECT_NULL && test.direct_maps == 0,
+                    "c179 bundle eagerly created the Direct engine before compute");
         } else {
             require(!session(&native) && test.opens == test.closes + 1, "Turnip-only bundle needs a live connection");
         }
@@ -729,7 +747,9 @@ void verify_bundle(FakeKernel& test, const char *icd_path, const char *bundle, c
                     structure.gpuResourceID._impl >= native.direct_base,
                     "RT resource did not use the reserved acceleration structure heap");
         }
-        require(direct ? test.opens == 1 && test.closes == 0 : test.opens == test.closes + 1,
+        require(direct ? test.opens == 1 && test.closes == 0 &&
+                         piano_direct_connection() == connection_port && test.direct_maps > 0
+                       : test.opens == test.closes + 1 && piano_direct_connection() == IO_OBJECT_NULL,
                 "c179 compute left an unexpected number of GPU connections open");
         std::cout << "11/11 Geekbench-shaped Metal fixtures submitted through "
                   << (direct ? "Direct (one ordered native IB each)" : "Turnip")

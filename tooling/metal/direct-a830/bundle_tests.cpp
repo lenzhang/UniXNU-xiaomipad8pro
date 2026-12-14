@@ -12,10 +12,14 @@
 #include <cstdlib>
 
 #include <algorithm>
+#include <atomic>
+#include <barrier>
 #include <functional>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 
 namespace direct = piano::a830;
 using namespace piano::a830;
@@ -139,10 +143,49 @@ static bool directImage(uint64_t raw, NativeAdrenoDirectImage *out)
 static auto gDirectImage = directImage;
 static NBDirectComputeEngine *gDirect;
 static bool gDirectCompute = true, gDirectRT = true;
-static NBDirectComputeEngine *directEngine() { return gDirect; }
-static bool directSessionAvailable() { return gDirect != nullptr; }
+static std::mutex gLazyLock;
+static std::atomic<bool> gLazyMode{false}, gLazyAvailable{false};
+static bool gLazyAttempted = false;
+static std::atomic<NBDirectComputeEngine *> gLazyEngine{nullptr};
+static std::function<std::unique_ptr<NBDirectComputeEngine>()> gLazyFactory;
+static std::unique_ptr<NBDirectComputeEngine> gLazyOwned;
+
+static NBDirectComputeEngine *directEngine()
+{
+    if (!gLazyMode.load(std::memory_order_acquire))
+        return gDirect;
+    if (auto *existing = gLazyEngine.load(std::memory_order_acquire))
+        return existing;
+    if (!gLazyAvailable.load(std::memory_order_acquire))
+        return nullptr;
+    std::lock_guard lock(gLazyLock);
+    if (auto *existing = gLazyEngine.load(std::memory_order_relaxed))
+        return existing;
+    if (gLazyAttempted || !gLazyFactory)
+        return nullptr;
+    gLazyAttempted = true;
+    try {
+        auto created = gLazyFactory();
+        if (created) {
+            auto *raw = created.get();
+            gLazyOwned = std::move(created);
+            gLazyEngine.store(raw, std::memory_order_release);
+            return raw;
+        }
+    } catch (const std::exception&) {
+    }
+    gLazyAvailable.store(false, std::memory_order_release);
+    return nullptr;
+}
+
+static bool directSessionAvailable()
+{
+    return gLazyMode.load(std::memory_order_acquire)
+        ? gLazyAvailable.load(std::memory_order_acquire)
+        : gDirect != nullptr;
+}
 static bool directComputeEnabled() { return gDirectCompute; }
-static bool directRayTracing() { return gDirect && gDirectRT; }
+static bool directRayTracing() { return directSessionAvailable() && gDirectRT; }
 static bool directImageLookup(uint64_t raw, NativeAdrenoDirectImage *out)
 {
     return gDirectImage && gDirectImage(raw, out);
@@ -410,6 +453,163 @@ static void verify_mixed(NSData *air)
     require(retired == 3 && *at(end) == 25 && *at(source) == 24, "mixed buffer content was corrupted");
 }
 
+static void verify_lazy(NSData *air)
+{
+    const auto fixture = make_fixture("background-blur");
+    const auto& step = fixture.steps.front();
+
+    auto run_cycle = [&](bool fail_create, bool concurrent) {
+        detail::MockLedger ledger{};
+        std::atomic<unsigned> created{0}, retired{0}, direct_allocs{0}, direct_frees{0};
+        detail::MockPm4Stats packets{};
+        auto io = detail::make_counting_mock({
+            .context = &retired,
+            .complete = +[](void *ctx, const detail::MockDispatch&) {
+                ++*static_cast<std::atomic<unsigned> *>(ctx);
+            },
+            .ledger = &ledger,
+        }, packets);
+        NativeAdrenoAbiDeviceInfo info{};
+        require(io->query(NativeAdrenoMethodGetDeviceInfo, info) == kIOReturnSuccess, "lazy device info");
+        uint64_t base = 0, bytes = 0;
+        require(native_adreno_direct_partition(info.va_start, info.va_size, 16384, &base, &bytes),
+                "lazy VA partition");
+        SharedTransport legacyCb{io.get(),
+            +[](void *ctx, unsigned m, const void *in, size_t n, void *out, size_t *on) {
+                return static_cast<detail::Transport *>(ctx)->call(m, in, n, out, on);
+            },
+            +[](void *ctx, unsigned t, bool c, uintptr_t *a, size_t *n) {
+                return static_cast<detail::Transport *>(ctx)->map_cpu(t, c, *a, *n);
+            },
+            +[](void *ctx, unsigned t, uintptr_t a) {
+                return static_cast<detail::Transport *>(ctx)->unmap_cpu(t, a);
+            }, io};
+        auto legacy = std::make_unique<Engine>(legacyCb, IovaWindow{info.va_start, base - info.va_start});
+
+        struct DirectCtx {
+            std::shared_ptr<detail::Transport> io;
+            std::atomic<unsigned> *allocs, *frees;
+        };
+        auto directCtx = std::make_shared<DirectCtx>(DirectCtx{io, &direct_allocs, &direct_frees});
+        SharedTransport directCb{directCtx.get(),
+            +[](void *ptr, unsigned m, const void *in, size_t n, void *out, size_t *on) {
+                auto *c = static_cast<DirectCtx *>(ptr);
+                auto s = c->io->call(m, in, n, out, on);
+                if (s == kIOReturnSuccess && m == NativeAdrenoMethodBoAlloc)
+                    ++*c->allocs;
+                if (s == kIOReturnSuccess && m == NativeAdrenoMethodBoFree)
+                    ++*c->frees;
+                return s;
+            },
+            +[](void *ptr, unsigned t, bool coh, uintptr_t *a, size_t *n) {
+                return static_cast<DirectCtx *>(ptr)->io->map_cpu(t, coh, *a, *n);
+            },
+            +[](void *ptr, unsigned t, uintptr_t a) {
+                return static_cast<DirectCtx *>(ptr)->io->unmap_cpu(t, a);
+            }, directCtx};
+
+        {
+            std::lock_guard lock(gLazyLock);
+            gLazyOwned.reset();
+            gLazyEngine.store(nullptr, std::memory_order_release);
+            gLazyAttempted = false;
+            gLazyFactory = [&, directCb, base, bytes]() -> std::unique_ptr<NBDirectComputeEngine> {
+                ++created;
+                if (fail_create)
+                    throw std::runtime_error("simulated lazy failure");
+                return NBDirectComputeEngine::create_if_enabled(directCb, {base, bytes});
+            };
+            gLazyAvailable.store(true, std::memory_order_release);
+            gLazyMode.store(true, std::memory_order_release);
+        }
+
+        // Open + non-compute work: zero Direct BOs and no engine.
+        require(created == 0 && direct_allocs == 0 && gLazyEngine.load() == nullptr,
+                "lazy session created engine before compute");
+        @autoreleasepool {
+            NSMutableArray<NBBuffer *> *buffers = [NSMutableArray array];
+            for (const auto& input : fixture.buffers) {
+                auto *obj = [NBBuffer new];
+                obj->resource.buffer = legacy->allocate(input.size());
+                std::ranges::copy(input.initial, obj->resource.buffer.contents().begin());
+                [buffers addObject:obj];
+            }
+            require(created == 0 && direct_allocs == 0, "legacy buffer allocation created Direct engine");
+
+            auto make_work = [&](DirectEncoder& enc, NBComputePipeline *p) {
+                enc.pipeline = p;
+                for (unsigned slot = 0; slot < step.buffers.size(); ++slot)
+                    if (step.buffers[slot] >= 0)
+                        enc.buffers[slot].buffer = buffers[step.buffers[slot]];
+                for (const auto& amount : step.shared)
+                    enc.threadgroup[amount.index] = amount.length;
+            };
+
+            if (concurrent) {
+                auto *p1 = pipeline(air, step);
+                auto *p2 = pipeline(air, step);
+                std::barrier start(2);
+                std::atomic<int> r1{0}, r2{0};
+                NmbEncoder o1, o2;
+                auto worker = [&](NBComputePipeline *p, NmbEncoder& o, std::atomic<int>& r) {
+                    @autoreleasepool {
+                        DirectEncoder d;
+                        make_work(d, p);
+                        start.arrive_and_wait();
+                        r.store(d.dispatch(&o, dispatch_size(step.groups), dispatch_size(step.local), false),
+                                std::memory_order_release);
+                    }
+                };
+                std::thread t1(worker, p1, std::ref(o1), std::ref(r1));
+                std::thread t2(worker, p2, std::ref(o2), std::ref(r2));
+                t1.join();
+                t2.join();
+                require(created == 1 && r1 == 1 && r2 == 1, "concurrent lazy dispatches failed");
+                o1.finish();
+                o2.finish();
+                require(retired == 2, "concurrent lazy dispatches did not retire");
+            } else {
+                auto *p = pipeline(air, step);
+                NmbEncoder ordered;
+                for (unsigned i = 0; i < 6; ++i) {
+                    DirectEncoder d;
+                    make_work(d, p);
+                    const int route = d.dispatch(&ordered, dispatch_size(step.groups),
+                                                 dispatch_size(step.local), false);
+                    require(route == (fail_create ? 0 : 1), "unexpected lazy dispatch route");
+                    require(created == 1, "lazy engine creation attempted more than once");
+                }
+                if (!fail_create) {
+                    ordered.finish();
+                    require(retired == 6, "lazy dispatches did not retire");
+                } else {
+                    require(ordered.native_steps == 0 && !directSessionAvailable(),
+                            "failed lazy create did not stay disabled");
+                }
+            }
+        }
+
+        // Release engine and legacy device: all mock counters balance.
+        {
+            std::lock_guard lock(gLazyLock);
+            gLazyMode.store(false, std::memory_order_release);
+            gLazyAvailable.store(false, std::memory_order_release);
+            gLazyEngine.store(nullptr, std::memory_order_release);
+            gLazyFactory = nullptr;
+            gLazyOwned.reset();
+        }
+        legacy.reset();
+        require(direct_allocs == direct_frees && ledger.objects == 0 &&
+                ledger.leases == 0 && ledger.cpu_maps == 0 && ledger.misuse == 0,
+                "lazy release left leaked Direct BOs or leases");
+    };
+
+    run_cycle(false, false);
+    run_cycle(true, false);
+    for (unsigned i = 0; i < 16; ++i)
+        run_cycle(false, true);
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -422,6 +622,8 @@ int main(int argc, char **argv)
                 verify_partition();
             else if (test == "mixed")
                 verify_mixed(air);
+            else if (test == "lazy")
+                verify_lazy(air);
             else {
                 auto fixture = make_fixture(test);
                 verify_routing(fixture, air);

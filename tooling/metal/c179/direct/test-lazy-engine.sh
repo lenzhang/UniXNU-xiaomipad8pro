@@ -1,0 +1,69 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Host test driver for the lazy Direct compute engine lifecycle in DirectSession.inc
+# and DirectCompute.inc. Runs plain, ASan, and TSan builds with PIANO_TEST_NO_REAL_DEVICE=1.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../../../.." && pwd)
+direct_build=${1:-"$root/out/direct-a830/arm64"}
+out=${2:-"$root/out/lazy-engine-host"}
+modes=${PIANO_LAZY_TEST_MODES:-"none address thread"}
+
+library="$direct_build/src/piano-direct-a830/libpiano_a830_direct.dylib"
+metallib="$direct_build/src/piano-direct-a830/vector_add.metallib"
+if [ ! -f "$library" ] || [ ! -f "$metallib" ]; then
+    echo "missing arm64 direct-a830 build under $direct_build (run DIRECT_A830_ARCH=arm64 tooling/metal/direct-a830/build.sh --test first)" >&2
+    exit 1
+fi
+arch=$(xcrun lipo -archs "$library")
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+
+includes=(
+    -I"$here"
+    -I"$root/tooling/metal/direct-a830"
+    -I"$root/tooling/metal/turnip-a830/frontend"
+    -I"$root/package/PianoA830/adreno830"
+)
+
+for mode in $modes; do
+    mode_dir="$out/$mode"
+    mkdir -p "$mode_dir/scratch"
+    flags=(-target "$arch-apple-macos14.0" -std=c++20 -O2 -Wall -Wextra
+           -Wno-unused-function -Wno-missing-field-initializers)
+    lib_for_mode="$library"
+    if [ "$mode" != none ]; then
+        flags+=(-fsanitize="$mode" -fno-omit-frame-pointer)
+        # Use a matching sanitized direct library if present; otherwise link the plain library.
+        case "$mode" in
+            thread) cand="$(dirname "$direct_build")/${arch}-tsan/src/piano-direct-a830/libpiano_a830_direct.dylib" ;;
+            address) cand="$(dirname "$direct_build")/${arch}-asan/src/piano-direct-a830/libpiano_a830_direct.dylib" ;;
+            *) cand="" ;;
+        esac
+        if [ -n "$cand" ] && [ -f "$cand" ]; then
+            lib_for_mode="$cand"
+        fi
+    fi
+
+    echo "=== lazy-session-tests ($arch sanitize=$mode lib=$(basename "$(dirname "$(dirname "$(dirname "$lib_for_mode")")")")) ==="
+    xcrun clang++ "${flags[@]}" "${includes[@]}" -DPIANO_LAZY_FAKE_ICD -dynamiclib \
+        -x c++ "$here/lazy_session_tests.mm" \
+        -framework IOKit -framework CoreFoundation \
+        -o "$mode_dir/lazy-fake-icd.dylib"
+    xcrun clang++ "${flags[@]}" "${includes[@]}" -x objective-c++ -fobjc-arc \
+        "$here/lazy_session_tests.mm" -x none \
+        "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
+        -framework Foundation -framework Metal -framework IOKit -framework CoreFoundation \
+        -o "$mode_dir/lazy-session-tests"
+
+    run_env=(env PIANO_TEST_NO_REAL_DEVICE=1)
+    if [ "$mode" = address ]; then
+        run_env+=(ASAN_OPTIONS="detect_leaks=0:halt_on_error=1")
+    elif [ "$mode" = thread ]; then
+        run_env+=(TSAN_OPTIONS="halt_on_error=1")
+    fi
+    "${run_env[@]}" "$mode_dir/lazy-session-tests" \
+        "$mode_dir/lazy-fake-icd.dylib" "$metallib" "$mode_dir/scratch"
+done
+echo "PASS lazy-session-tests ($modes)"
