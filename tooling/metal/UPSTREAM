@@ -204,10 +204,11 @@ Frontend (MIT): UniXNU-turnip drivers/AdrenoMetal (NativeMetal fb063de per the V
   0026-frontend-cycles-name-admission.patch (MIT as the file): report Apple M4 (Adreno (TM) 830) to the Blender process
   for Cycles 5.3, and retain the runtime name for every other process. Require the explicit unified-memory answer.
   The installed frontend counterpart, 0159, restores that answer.
-  RenderStateCache.h (MIT, UniXNU/AdrenoMetal PR #78; community PR #20) has a standalone ASan/UBSan test in
-  test-metal-host.py. It is not included by the frontend yet: the upstream render-state deduplication and surface-import
-  orphan-grace frontend hunks fail strict -F 0 application on the available c179 frontend snapshot after 0023. The staged
-  frontend series ends at 0026.
+  RenderStateCache.h (MIT, UniXNU/AdrenoMetal PR #78; community PR #20) is wired into NBRenderEncoder by installed
+  frontend 0163 (rebased by hand onto the installed c179 frontend series; always on, per-encoder cache with no
+  cross-encoder deduplication) and verified by both the standalone ASan/UBSan unit test and the frontend-level
+  NBRenderEncoder replay in test-metal-host.py. The upstream surface-import orphan-grace frontend hunks remain out,
+  and the staged public frontend series ends at 0026.
   frontend/runtime/0001-piano-native-bo-purgeability.patch (GPL-2.0-or-later OR LGPL-3.0-or-later): applies to the c179
   metal2vulkan runtime at 624bab3918de plus the recorded c179 patches. Existing Metal resource eligibility precedes an
   optional Turnip callback for exclusive private storage; the normal upstream state path serves shared and imported storage.
