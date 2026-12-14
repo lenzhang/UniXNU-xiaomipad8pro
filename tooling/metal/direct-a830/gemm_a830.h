@@ -294,6 +294,7 @@ struct gp_ctx {
    const nir_variable *active[8]; /* locals being resolved */
    bool cyclic[8];                /* its own value reached it again: loop carried, so opaque */
    unsigned depth;
+   unsigned guard_depth;
 };
 
 static bool
@@ -859,6 +860,20 @@ gp_weaken_min(struct gp_ctx *ctx, struct gp_poly *limit)
 static void
 gp_bounds_of(struct gp_ctx *ctx, nir_def *cond, struct gp_access *acc)
 {
+   /* A guard kept in a local bool that one store assigns (the translator's
+    * execution-mask form) reads as the condition it was assigned. */
+   if (nir_def_is_intrinsic(cond) && nir_def_as_intrinsic(cond)->intrinsic == nir_intrinsic_load_deref &&
+       cond->num_components == 1 && ctx->guard_depth < 8) {
+      nir_deref_instr *d = nir_src_as_deref(nir_def_as_intrinsic(cond)->src[0]);
+      nir_scalar stored;
+      if (d && d->deref_type == nir_deref_type_var && d->var->data.mode == nir_var_function_temp &&
+          gp_single_store(ctx->impl, d->var, 0, &stored) && stored.def != cond) {
+         ctx->guard_depth++;
+         gp_bounds_of(ctx, stored.def, acc);
+         ctx->guard_depth--;
+      }
+      return;
+   }
    if (!nir_def_is_alu(cond))
       return;
    nir_alu_instr *alu = nir_def_as_alu(cond);
