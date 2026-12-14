@@ -47,11 +47,11 @@ enum : int32_t {
   kAssociate = 20, kAssociateResult = 21, kDisassociate = 22, kStatusDevName = 23, kSupportedChannels = 27, kLocale = 28,
   kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kRsnIe = 46, kCountryCode = 51, kRadioInfo = 54,
   kGuardInterval = 55, kMcs = 57, kRsnConf = 77,
-  kPmkCache = 83, kScanReqMultiple = 86, kVirtualIfRole = 96, kScanCacheClear = 90, kCurrentNetwork = 103, kLinkChangedEventData = 156, kOffloadRsn = 177,
+  kPmkCache = 83, kScanReqMultiple = 86, kVirtualIfCreate = 94, kVirtualIfDelete = 95, kVirtualIfRole = 96, kScanCacheClear = 90, kCurrentNetwork = 103, kLinkChangedEventData = 156, kOffloadRsn = 177,
   kMcsVht = 195, kTxNss = 196, kChannelsInfo = 207,
   kHwSupportedChannels = 254, kMaxNssForAp = 259, kLqmConfig = 337, kNss = 353, kScanControl = 360, kCurPmk = 376,
   kLqmSummary = 386,
-  kRsnXe = 457, kInfraEnumerated = 512, kHeCapability = 570,
+  kGatewayAddress = 450, kRsnXe = 457, kInfraEnumerated = 512, kHeCapability = 570,
   kSuspendInterface = 606, kAggressiveEdca = 607,
 };
 
@@ -94,6 +94,9 @@ inline const char *requestName(int32_t type)
   case kPmkCache: return "PMK_CACHE";
   case kScanReqMultiple: return "SCAN_REQ_MULTIPLE";
   case kScanCacheClear: return "SCANCACHE_CLEAR";
+  case kVirtualIfCreate: return "VIRTUAL_IF_CREATE";
+  case kVirtualIfDelete: return "VIRTUAL_IF_DELETE";
+  case kGatewayAddress: return "GATEWAY_ADDRESS";
   case kVirtualIfRole: return "VIRTUAL_IF_ROLE";
   case kCurrentNetwork: return "CURRENT_NETWORK";
   case kLinkChangedEventData: return "LINK_CHANGED_EVENT_DATA";
@@ -446,15 +449,21 @@ constexpr CapBit kCapBits[] = {
     {kCapScanDoneEvent, "scan-done event", false}, {48, "MFP capable", true}, {52, "MFP required", true},
     {75, "WPA3-SAE", true}};
 constexpr uint32_t kCapBytes = 23;
+// APPLE80211_CAP_AWDL (byte 4 bit 0): advertised exactly while the awdl0 control plane runs (piano-wifi-awdl=1, State::awdl);
+// the NAN capability (bit 72) is never set, and the NAN requests stay refused (docs/drivers/wifi-awdl.md).
+constexpr uint8_t kCapAwdl = 32, kCapNan = 72;
+constexpr uint32_t kVirtualRoleAwdl = 6;   // APPLE80211_VIF_AWDL (the registry string for it is "AirLink")
 static_assert(kCapBytes * 8 > 75 && kCapWpa / 8 == 1 && kCapWpa2 / 8 == 1 && 48 / 8 == 6 && 52 / 8 == 6 && 75 / 8 == 9,
               "a capability's number is its index in the bitmap");
 
 // The advertised bitmap: every bit of the table, the SAE lane's three only while `sae` (the lane's switch). Returns kCapBytes.
-inline uint32_t fillCapabilities(uint8_t *out, bool sae)
+inline uint32_t fillCapabilities(uint8_t *out, bool sae, bool awdl = false)
 {
   for (uint32_t i = 0; i < kCapBytes; ++i) out[i] = 0;
   for (const CapBit &c : kCapBits)
     if (!c.sae || sae) out[c.bit / 8] |= uint8_t(1u << (c.bit % 8));
+  if (awdl) out[kCapAwdl / 8] |= uint8_t(1u << (kCapAwdl % 8));
+  out[kCapNan / 8] &= uint8_t(~(1u << (kCapNan % 8)));   // never advertised
   return kCapBytes;
 }
 
@@ -1114,6 +1123,7 @@ struct State {
   uint32_t accept = kAcceptDefault;   // kAccept*: how requests without a layout of ours are answered (a runtime switch, M1b)
   uint32_t acceptedUnknown = 0;   // requests answered only because of `accept`
   uint32_t sheng = 0;             // kSheng*: the UniXNU-sheng binding bits above (a runtime switch)
+  bool awdl = false;             // piano-wifi-awdl=1: this en0 is the parent of awdl0 (caps bit 32, VIRTUAL_IF_CREATE/DELETE, GATEWAY_ADDRESS)
   bool sae = false;              // the SAE lane's switch (piano-wifi-sae), read before each request: the three capability bits
                                  // marked for the lane (kCapBits) are advertised exactly while it is on
   uint64_t nowNs = 0;             // the request's time (mach_continuous_time in ns): the scan records' TIMESTAMP
@@ -1476,6 +1486,23 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
   uint32_t *w = reinterpret_cast<uint32_t *>(scratch);
   if (set) {
     switch (rq.type) {
+    case kVirtualIfCreate:   // awdl0's parent (piano-wifi-awdl=1): wifip2pd asks for role 6 (AWDL), which exists already
+    case kVirtualIfDelete:
+    case kGatewayAddress:
+      if (!s.awdl) { a.error = kErrUnsupported; return a; }
+      a.accepted = true;
+      ++s.acceptedUnknown;
+      if (rq.type == kVirtualIfCreate) {
+        // The role rides at +12 of the 16-byte create record, else in req_val (the layout wifip2pd's request has used).
+        uint32_t role = uint32_t(rq.value);
+        if (rq.length >= 16) {
+          uint32_t rec[4];
+          if ((a.error = copyIn(rq, io, rec, sizeof rec))) return a;
+          role = rec[3];
+        }
+        a.error = role == kVirtualRoleAwdl ? 0 : kErrUnsupported;
+      }
+      return a;
     case kPower: {
       Power p;
       if (rq.length < sizeof p) { a.error = kErrInval; return a; }
@@ -1594,7 +1621,7 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
     return a;
   }
   case kCardCapabilities: {
-    fillCapabilities(scratch, s.sae);   // the table kCapBits (22 and 46 always); its three SAE-lane bits follow the lane
+    fillCapabilities(scratch, s.sae, s.awdl);   // the table kCapBits (22 and 46 always); its three SAE-lane bits follow the lane
     a.error = bytes(rq, io, scratch, kCapBytes, a);
     return a;
   }

@@ -1092,8 +1092,50 @@ static void testScanAsks()
   CHECK(ready.current == 1 && !c.pending());
 }
 
+// piano-wifi-awdl=1: en0 is awdl0's parent (CARD_CAPABILITIES bit 32, VIRTUAL_IF_CREATE role 6, VIRTUAL_IF_DELETE, GATEWAY_ADDRESS);
+// with the bit off (the default) none of it changes: no bit 32, the three requests stay unsupported. NAN (bit 72) is never set.
+static void testAwdlParentHooks()
+{
+  {
+    Rig r;   // default: awdl off
+    Answer a = r.ask(false, kCardCapabilities, 23);
+    CHECK(a.error == 0 && !(r.at(0)[kCapAwdl / 8] & (1u << (kCapAwdl % 8))));
+    CHECK(r.ask(true, kVirtualIfCreate, 0, false).error == kErrUnsupported);
+    CHECK(r.ask(true, kVirtualIfDelete, 0, false).error == kErrUnsupported);
+    CHECK(r.ask(true, kGatewayAddress, 0, false).error == kErrUnsupported);
+  }
+  {
+    Rig r;
+    r.st.awdl = true;
+    Answer a = r.ask(false, kCardCapabilities, 23);
+    CHECK(a.error == 0 && a.wrote == 23);
+    CHECK(r.at(0)[4] == 0x01 && r.at(0)[9] == 0 && !(r.at(0)[kCapNan / 8] & (1u << (kCapNan % 8))));   // bit 32 set, 72 clear
+    // the rest of the bitmap is what it was (byte 0..3 and 5..22)
+    const uint8_t plain[23] = {0x4e, 0x66, 0x4a, 0, 0x01, 0x40};
+    CHECK(std::memcmp(r.at(0), plain, 23) == 0);
+    // CREATE with role 6 in the 16-byte record (+12): accepted; another role: EOPNOTSUPP; req_val form when no record
+    for (uint32_t off = 0; off < 16; off += 4) r.put32(off, 0);
+    r.put32(12, kVirtualRoleAwdl);
+    CHECK(r.ask(true, kVirtualIfCreate, 16).error == 0);
+    r.put32(12, 7);
+    CHECK(r.ask(true, kVirtualIfCreate, 16).error == kErrUnsupported);
+    r.put32(12, kVirtualRoleAwdl);
+    CHECK(r.ask(true, kVirtualIfCreate, 0, false).error == kErrUnsupported);   // role 0 in req_val
+    CHECK(r.ask(true, kVirtualIfDelete, 0, false).error == 0);
+    CHECK(r.ask(true, kGatewayAddress, 0, false).error == 0);
+    CHECK(r.ask(false, kVirtualIfRole, 0, false).error == kErrUnsupported);   // en0 itself is not virtual (role stays refused)
+  }
+  // The bitmap helper: bit 32 only when asked, never bit 72; the SAE lane does not touch either.
+  uint8_t caps[23];
+  fillCapabilities(caps, true, false);
+  CHECK(caps[4] == 0 && caps[9] == 0x08);   // WPA3-SAE is bit 75 = byte 9 bit 3
+  fillCapabilities(caps, true, true);
+  CHECK(caps[4] == 0x01 && (caps[9] & 0x01) == 0);
+}
+
 int main()
 {
+  testAwdlParentHooks();
   testCallers();
   testScanAsks();
   testSleepAwareScanResults();
