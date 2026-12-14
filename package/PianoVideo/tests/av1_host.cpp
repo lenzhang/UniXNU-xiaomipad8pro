@@ -378,11 +378,12 @@ int main() {
     CHECK(codec::parseAv1(kAv1C8K, sizeof kAv1C8K, cfg) && cfg.av1.level == 16);
   }
   // Chrome/YouTube's shapes: timing info absent, initial display delay absent, one operating point, order hint
-  // on, color described (24 bits), a sized SEQUENCE_HEADER OBU. 89 fixed bits with the frame size fields and the
-  // tier bit above level 3.3: 108/108/110/112 bits (14 bytes) at 360p/480p/720p/1080p, 114 (15 bytes) at 2160p,
-  // so a 20-byte record at the first four and a 21-byte one at 4K - the counts pad1 refused as "avcC 20"/"21".
-  // seq_force_screen_content_tools is f(1) (AV1 5.5.1): the tools chosen and the tools disabled are the same two
-  // bits, and every spelling of them parses to the record's level.
+  // on, color described (24 bits), a sized SEQUENCE_HEADER OBU. 89 fixed bits (the trailing one included) plus
+  // the frame size fields (4 + 4 + width + height) and the tier bit above level 3.3: 108/108/110/112 bits (14
+  // bytes) at 360p/480p/720p/1080p, 114 (15 bytes) at 2160p, so a 20-byte record at the first four and a 21-byte
+  // one at 4K - the counts pad1 refused as "avcC 20"/"21". seq_force_screen_content_tools is f(1) (AV1 5.5.1):
+  // the tools chosen and the tools disabled are the same two bits, and every spelling of them parses to the
+  // record's level.
   {
     struct Shape { uint32_t width, height, level, bytes; };
     for (const Shape &s : {Shape{640, 360, 0, 20}, Shape{854, 480, 4, 20}, Shape{1280, 720, 5, 20}, Shape{1920, 1080, 8, 20}, Shape{3840, 2160, 12, 21}}) {
