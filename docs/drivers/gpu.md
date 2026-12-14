@@ -289,6 +289,21 @@ retired it; since 2026-11-12 a frame the GPU has not finished is never copied (t
 (native-gop-display.md §5a; before: at most 50 ms, then copied anyway); `native-gop-display-gpu-fence=0` turns it off. Its 10 s line
 reports the waits.
 
+**The per-surface fence (2026-12-15).** That rule waits for everything the ring handed out, every client's work, not the work that
+wrote the scanout surface (measured on a plain drag: a flip's GPU wait 3.2 ms mean, 8.2 ms with a busy app). A submit that declares its
+writes (ABI method 19, the manifest's Write accesses; the Turnip patch 0034 sends them) is recorded in `NativeAdrenoSurfaceFence.h`'s
+table, keyed by the physical page of each BO base and first page with the fence the ring issued; any other submit (method 5, an
+incomplete manifest, an unresolved handle) raises an unmanifested high-water that every answer is raised to, and a recovery epoch
+raises it to everything issued. NativeGopDisplay asks `callPlatformFunction("native-adreno-surface-fences")` by the physical address of
+its desktop surface's first byte (flip mode, internal panel, no video or detached layer); a matched answer becomes the job's fence,
+and the switch off (`machdep.piano_surface_fence=0`, boot arg `piano-surface-fence`, default 1), a GPU that does not answer, a page
+the table never saw or an unmanifested clients' fence leave the ring's newest fence (or the ticket) exactly as before. Its counters:
+the display's period line `surface fence: <hits> ... <unknown surfaces> ... <kept>` beside the unchanged GPU-wait line
+(`fGpuWaitMaxNs`, `fGpuTimeouts`), and the GPU's `machdep.piano_gpu_busy` line `surface fence: <switch> records .. unmanifested ..
+queries .. matched .. raised ..`, so one RAM boot reads the before and after with the sysctl as the A/B arm. Host tests:
+`SurfaceFenceTests.h` (`test_userclient --surface-fence`), `gop_surface_fence_host.cpp`, `test_gop_surface_fence.py`. Not yet proved on
+the tablet.
+
 **The session's GPU events (2026-11-11).** Besides the status rows (since then at most every 10 s once the GPU runs, at once when row
 0's state, fault or hang count changes) and the minute's meter line, the publish shell prints `PianoA830: gpu ...` lines whatever
 `piano-gpu-trace` says, the first time and then every 10th, 100th, ...: `call failed: <proc>[pid] slot N <ABI method> -> 0x...`, `open
