@@ -332,7 +332,7 @@ row isolation and window fixtures in optimized and ASan/UBSan builds.
 
 ### 64 KiB zero-fill watermarks
 
-[0164](0164-k27-piano-mthp64k-16gb-watermark.patch) lets `piano_grab_run()`
+[0169](0169-k27-piano-mthp64k-16gb-watermark.patch) lets `piano_grab_run()`
 claim 16 pages when the remaining free count would cover both
 `vm_page_free_min` and `vm_page_free_reserved`. Under the free queue lock,
 it checks the count before subtracting the larger watermark. Waiters take
@@ -345,5 +345,5 @@ the run can proceed even with waiters. The thresholds follow XNU on
 all memory sizes. Patch 0123's scaling and the default mode stay unchanged.
 
 Run `python3 tooling/k27/test-piano-mthp64k.py "$XNU"` on the staged
-tree through 0164. The [host fixture](../../tooling/k27/piano-contpte/README.md#k-0164-production-path)
+tree through 0169. The [host fixture](../../tooling/k27/piano-contpte/README.md#k-0169-production-path)
 checks both waiter states, unsigned boundaries and queue accounting.

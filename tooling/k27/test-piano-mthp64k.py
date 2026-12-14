@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Exercise mthp64k through K-0164 from an applied Native4K tree with host dependencies."""
+"""Exercise mthp64k through K-0169 from an applied Native4K tree with host dependencies."""
 import argparse
 from pathlib import Path
 import re

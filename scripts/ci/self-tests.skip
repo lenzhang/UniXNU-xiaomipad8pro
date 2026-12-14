@@ -127,7 +127,7 @@ tooling/k27/test-k27-ui-critical-groups.py              # INPUT: takes a local r
 tooling/k27/test-k27-volfs.py                           # INPUT: takes a local read-only XNU tree argument
 tooling/k27/test-k27-volgrp-ids.py                      # INPUT: takes a local read-only XNU tree argument
 tooling/k27/test-piano-contpte.py                       # INPUT: extracts leaf writers from a local staged XNU tree
-tooling/k27/test-piano-mthp64k.py                      # INPUT: extracts K-0164 from an applied XNU tree
+tooling/k27/test-piano-mthp64k.py                      # INPUT: extracts K-0169 from an applied XNU tree
 tooling/k27/test-piano-timebase.py                      # INPUT: extracts clock routines from a local staged XNU tree
 tooling/k27/test-piano-rpmh-sleep.py                    # INPUT: takes a local read-only XNU tree argument
 tooling/k27/test-piano-sleep-next.py                    # INPUT: takes a local read-only XNU tree argument

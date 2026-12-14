@@ -53,10 +53,10 @@ staged scale, decrementer and conversion routines with simulated register
 writes and the fixed CoreAudio and Swift arithmetic described in
 [the boot argument notes](../../../docs/k27-userland-args.md#mach-time-on-piano).
 
-## K-0164 production path
+## K-0169 production path
 
 Run `python3 tooling/k27/test-piano-mthp64k.py "$XNU"` on a staged Native4K
-tree including patches through 0164. The earlier experiments above still test
+tree including patches through 0169. The earlier experiments above still test
 individual writers in isolation. This test extracts the actual opt-in control,
 regular free queue entry, steal, removal and grab functions, VM transaction,
 descriptor construction, publication, reverse lookup, range removal, split and
