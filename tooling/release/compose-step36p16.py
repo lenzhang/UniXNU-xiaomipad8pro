@@ -92,6 +92,10 @@ SELECTOR_INSTALLED_STEP = 28
 # CPU_SUSPEND lost CPU 3 under Gunyah; 0 is WFI-only idle). The kit's tag then carries -ci<LEVEL>, so its ESP image never shares
 # a name with an earlier ESP of the same KC.
 CPUIDLE_STEP = 28
+# From Step 3.6.36 on the forward ADT also carries piano-cpufreq-sweep=1 (kernel lane, 2026-12-15): it only arms the root-written
+# cluster pins machdep.piano_cpufreq_sweep0/1 (0 = off, nothing pinned at boot), so one installed boot can A/B the Prime clock.
+SWEEP_STEP = 36
+SWEEP_ARGS = {'piano-cpufreq-sweep': '1'}
 IDENTITY_KEYS = (('', 'serial-number'), ('', 'mlb-serial-number'), ('chosen', 'piano-unit-rom'))
 
 
@@ -363,11 +367,11 @@ def identity_record(adt, values, plain):
     return record
 
 
-def forward_adt(adt, line, mthp_mode, cpuidle=None):
+def forward_adt(adt, line, mthp_mode, cpuidle=None, extra=None):
     """ADT bytes whose /chosen/piano-boot-args-<set of LINE> sets piano-oryon-prime-pull=1,
     piano-cpufreq-schedutil=1 and, for a non-zero MTHP_MODE, piano-vm-mthp64k=MTHP_MODE (mode 0 drops the key: the
-    kernel's default is off), and with CPUIDLE (Step 3.6.28 on, --cpuidle) piano-cpuidle=CPUIDLE. A key already in the set is
-    replaced where it stands, never repeated."""
+    kernel's default is off), and with CPUIDLE (Step 3.6.28 on, --cpuidle) piano-cpuidle=CPUIDLE, and every EXTRA name=value
+    (Step 3.6.36 on: SWEEP_ARGS). A key already in the set is replaced where it stands, never repeated."""
     set_name = boot_args.selector(line.split())
     if set_name in (None, '0'):
         raise SystemExit('the macOS line selects no piano-boot-args set')
@@ -378,6 +382,7 @@ def forward_adt(adt, line, mthp_mode, cpuidle=None):
               'piano-vm-mthp64k': str(mthp_mode) if mthp_mode else None}
     if cpuidle is not None:
         wanted['piano-cpuidle'] = str(cpuidle)
+    wanted.update(extra or {})
     words, placed = [], set()
     for word in current.split():
         name = boot_args.name_of(word)
@@ -628,7 +633,8 @@ def main():
             binding = args.ledger_root / serial / 'nvram-binding.bin'
             if 'nvram_path_b_binding_sha256' in ledger:
                 assert digest(binding) == ledger['nvram_path_b_binding_sha256'], binding
-            plain_adt = forward_adt(old_files[ROOT + '.adt'], line, args.mthp_mode, args.cpuidle)
+            plain_adt = forward_adt(old_files[ROOT + '.adt'], line, args.mthp_mode, args.cpuidle,
+                                    SWEEP_ARGS if args.step >= SWEEP_STEP else None)
             identity_meta = None
             if pad in identities:
                 identity_adt = with_unit_identity(plain_adt, identities[pad])

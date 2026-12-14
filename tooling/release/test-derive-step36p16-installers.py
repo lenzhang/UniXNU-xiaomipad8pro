@@ -347,6 +347,28 @@ class ParkUptimeGate(unittest.TestCase):
         self.assertEqual(GENERATOR['UPTIME_GATE_STEP'], 36)
 
 
+class BoottimeParse(unittest.TestCase):
+    """From Step 3.6.36 the derived scripts' settle loops parse kern.boottime's '{ sec = N,' (the greedy form took usec)."""
+
+    LOOP = ('    up=$(/tmp/pssh.sh pad1 \'echo $(( $(date +%s) - $(sysctl -n kern.boottime | sed -E "s/.*sec = ([0-9]+).*/\\1/") ))\' '
+            '2>/dev/null || echo 0)\n')
+
+    def test_the_fixed_loop_reads_sec(self):
+        fixed = GENERATOR['fix_boottime_parse'](self.LOOP)
+        self.assertNotIn(GENERATOR['GREEDY_BOOTTIME'], fixed)
+        self.assertEqual(fixed.count(GENERATOR['BOOTTIME']), 1)
+        sed = re.search(r'sed -E "([^"]+)"', fixed)[1]
+        for usec in ('123456', '99999999999'):
+            with self.subTest(usec=usec):
+                line = f'{{ sec = 1797280150, usec = {usec} }} Tue Dec 15 04:29:10 2026\n'
+                out = subprocess.run(['/usr/bin/sed', '-E', sed], input=line, capture_output=True, text=True, check=True)
+                self.assertEqual(out.stdout.strip(), '1797280150')
+        greedy = subprocess.run(['/usr/bin/sed', '-E', re.search(r'sed -E "([^"]+)"', self.LOOP)[1]],
+                                input='{ sec = 1797280150, usec = 123456 } x\n', capture_output=True, text=True)
+        self.assertEqual(greedy.stdout.strip(), '123456')   # the bug this replaces
+        self.assertEqual(GENERATOR['fix_boottime_parse'](fixed), fixed)
+
+
 class ForwardBootCheck(unittest.TestCase):
     """Step 3.6.26's installer ESP check: the four replaced payloads and the menu digests the composer pinned."""
 

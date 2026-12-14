@@ -422,6 +422,18 @@ class ForwardAdt(unittest.TestCase):
                                           'piano-cpufreq-schedutil=1', 'piano-vm-mthp64k=1'])
         self.assertIn('piano-cpuidle=1', self.tail(COMPOSE['forward_adt'](adt(tail), LINE, 1)))
 
+    def test_sweep_from_step_36(self):
+        # Step 3.6.36: piano-cpufreq-sweep=1 appended once (a carried token is replaced where it stands); before, nothing.
+        self.assertEqual((COMPOSE['SWEEP_STEP'], COMPOSE['SWEEP_ARGS']), (36, {'piano-cpufreq-sweep': '1'}))
+        new = COMPOSE['forward_adt'](adt(), LINE, 1, 0, COMPOSE['SWEEP_ARGS'])
+        self.assertEqual(self.tail(new)[-1], 'piano-cpufreq-sweep=1')
+        self.assertEqual(COMPOSE['forward_adt'](new, LINE, 1, 0, COMPOSE['SWEEP_ARGS']), new)
+        carried = COMPOSE['forward_adt'](adt(b'piano-cpufreq-sweep=0 a830-x=1\0'), LINE, 1, None, COMPOSE['SWEEP_ARGS'])
+        self.assertEqual(self.tail(carried)[:2], ['piano-cpufreq-sweep=1', 'a830-x=1'])
+        self.assertNotIn('piano-cpufreq-sweep=1', self.tail(COMPOSE['forward_adt'](adt(), LINE, 1, 0)))
+        compose = (Path(__file__).with_name('compose-step36p16.py')).read_text()
+        self.assertIn('SWEEP_ARGS if args.step >= SWEEP_STEP else None', compose)
+
     def test_refusals(self):
         with self.assertRaisesRegex(SystemExit, 'selects no piano-boot-args set'):
             COMPOSE['forward_adt'](adt(), LINE.replace('piano-boot-args=macos', ''), 3)

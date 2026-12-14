@@ -49,6 +49,10 @@ PAD1_GPT = "the private evidence notes"
 PAD1_EXPECT = SSD / "c177final-release/pad1/esp-pad1-0a0b00c3-c178-exact.json"
 NVMEM = "/sys/bus/nvmem/devices/spmi_sdam1/nvmem"
 REBOOT_SSH_LOSS_TIMEOUT = 60
+# Kernel lane experiment E (2026-12-15, private/host-checks/20261214-kernel-cpuperf): a RAM boot started 8-15 s after the
+# installed system came up fails, even with the installed kernel. A console reset into ABL (a maintenance RAM boot follows)
+# waits until the running system's uptime is at least this many seconds.
+RESET_MIN_UPTIME = 120
 MAILBOX_SIZE = 0x700000
 # The maintenance-image mailbox reader is built from read-xnu-mailbox.S (build-read-xnu-mailbox.sh), never committed.
 MAILBOX_READER_SHA256 = "51db9596c031a48854bed9100bb6d555a5d380e2c102a64df76c90cceb072fe0"
@@ -1023,6 +1027,7 @@ class Install:
         if self.abl():
             self.log(f"{self.args.pad} is already in ABL fastboot for {purpose}")
             return True
+        self.settle_before_reset(purpose, log_dir)
         self.log(f"Sending 'reset fastboot' to {self.args.pad} over the USB console for {purpose}")
         self.command([*self.console, "--device", self.console_path, "--send", "reset fastboot",
                       "--capture", "8", "--log-dir", log_dir],
@@ -1033,6 +1038,20 @@ class Install:
                 return True
             time.sleep(self.poll)
         return False
+
+    def settle_before_reset(self, purpose, log_dir):
+        """Wait until the running system's uptime is >= RESET_MIN_UPTIME s before the console reset (experiment E). A system
+        that does not answer SSH (hung, parked, not booted) is not waited for; the wait never exceeds RESET_MIN_UPTIME s."""
+        identity = self.boot_identity(log_dir.with_suffix(".uptime.log"), 10)
+        if identity is None:
+            return
+        uptime = int(time.time()) - identity.epoch
+        if uptime >= RESET_MIN_UPTIME:
+            return
+        wait = min(RESET_MIN_UPTIME, RESET_MIN_UPTIME - uptime + 2)
+        self.log(f"{self.args.pad} uptime {uptime} s < {RESET_MIN_UPTIME} s: waiting {wait} s before 'reset fastboot' "
+                 f"for {purpose} (a RAM boot right after a boot fails)")
+        time.sleep(wait)
 
     def check_boot_fastboot(self):
         if self.abl():

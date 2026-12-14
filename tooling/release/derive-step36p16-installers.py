@@ -28,6 +28,11 @@ UNIT_SCOPE_STEP = 27
 # is >= 120 s before its park reset into the maintenance RAM boot (/tmp/installed-uptime-gate.sh, the shared harness helper).
 UPTIME_GATE_STEP = 36
 UPTIME_GATE = '/tmp/installed-uptime-gate.sh'
+# The settle loops' kern.boottime parse ('{ sec = 1797280150, usec = 123456 } ...'): a greedy 's/.*sec = N.*/' takes usec,
+# so every 'uptime >= 120 s' wait built on it passed at once (harness agent, 2026-12-15). From Step 3.6.36 the derived
+# installer, chain and wrapper parse '{ sec = N,' only.
+GREEDY_BOOTTIME = 's/.*sec = ([0-9]+).*/\\1/'
+BOOTTIME = 's/.*\\{ sec = ([0-9]+),.*/\\1/'
 # From Step 3.6.28 on (compose-step36p16.py SELECTOR_INSTALLED_STEP) a unit's registered selector is the boot_a it runs: the
 # launcher takes it as BOOT unconditionally, so the install's boot-a step writes back the same bytes (backup, write, whole-partition
 # read-back: the maintenance session's pair rule needs boot_a known before esp-final, and a dry run knows it only from that step);
@@ -106,6 +111,11 @@ echo "pre-install {pad}: stage_sums=$LIVE_SUM"
     echo "STOP: unexpected pre-install {pad} userland SHA256SUMS $LIVE_SUM. Boot {stage} first." >&2
     exit 1
 }}''')
+
+
+def fix_boottime_parse(text):
+    """TEXT with every greedy kern.boottime parse replaced by the '{ sec = N,' one."""
+    return text.replace(GREEDY_BOOTTIME, BOOTTIME)
 
 
 def gate_park_uptime(wrapper, pad):
@@ -304,12 +314,16 @@ def main():
         body = body.replace('${LIVE_SUMS:0:16}', '${LIVE_SUMS:0:16}' + f' or ${{LIVE_SUMS_{alternate_step}:0:16}}')
     if step >= UNIT_SCOPE_STEP:
         body = bind_unit_scope(body, pins, step)
+    if step >= UPTIME_GATE_STEP:
+        body = fix_boottime_parse(body)
     shell_write(kit / f'install-{release}.sh', body)
 
     wrapper_dir = out / 'scripts'
     wrapper_dir.mkdir(exist_ok=True)
     for pad in pins['pads']:
         chain = rename((old_kit / f'chain-{old_release}-{pad}.sh').read_text(), previous, step)
+        if step >= UPTIME_GATE_STEP:
+            chain = fix_boottime_parse(chain)
         shell_write(kit / f'chain-{release}-{pad}.sh', chain)
         wrapper = rename((args.old_wrappers / f'run-{pad}-{old_release}-install.sh').read_text(), previous, step)
         wrapper = replace_once(wrapper, r'^O3=.*$', f'O3={shlex.quote(str(out))}')
@@ -327,7 +341,7 @@ esac
 [[ ${{PIANO_TEST_NO_REAL_DEVICE:-0}} != 1 ]] || {{ echo 'Host-only mode is active.' >&2; exit 1; }}''')
         wrapper = require_live_stage(wrapper, pad, previous, alternate_step)
         if step >= UPTIME_GATE_STEP:
-            wrapper = gate_park_uptime(wrapper, pad)
+            wrapper = fix_boottime_parse(gate_park_uptime(wrapper, pad))
         if step >= UNIT_SCOPE_STEP:
             wrapper = bind_wrapper_scope(wrapper, pad, release, step)
         shell_write(wrapper_dir / f'run-{pad}-{release}-install.sh', wrapper)
