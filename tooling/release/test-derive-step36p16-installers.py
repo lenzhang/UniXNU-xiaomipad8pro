@@ -326,6 +326,27 @@ def esp_record(pad, menu, replaced=None):
             'kc': {'kernel': {'uuid': UUID}}}
 
 
+class ParkUptimeGate(unittest.TestCase):
+    """From Step 3.6.36 the park reset waits for an installed uptime >= 120 s (experiment E, 2026-12-15)."""
+
+    def test_gate_precedes_the_park_once(self):
+        gate = GENERATOR['gate_park_uptime']
+        for pad in ('pad1', 'pad2'):
+            with self.subTest(pad=pad):
+                wrapper = REQUIRE_LIVE_STAGE(BIND(wrapper_fixture(pad), LIVE_SUM, EXPECTED), pad, 15)
+                gated = gate(wrapper, pad)
+                line = f'/tmp/installed-uptime-gate.sh /tmp/pssh.sh {pad}\n'
+                self.assertEqual(gated.count(line), 1)
+                self.assertLess(gated.index(line), gated.index(f"/tmp/pssh.sh {pad} '/bin/sync' || true"))
+                self.assertLess(gated.index(line), gated.index('    park\n'))
+                self.assertEqual(gate(gated, pad), gated)
+                # the gated wrapper still installs from a live predecessor (the gate itself a no-op here)
+                result, called, _ = StageTransition.run_wrapper(
+                    self, gated.replace('/tmp/installed-uptime-gate.sh', 'true'), LIVE_SUM, NEW_STAGE)
+                self.assertEqual((result.returncode, called), (0, True), result.stderr)
+        self.assertEqual(GENERATOR['UPTIME_GATE_STEP'], 36)
+
+
 class ForwardBootCheck(unittest.TestCase):
     """Step 3.6.26's installer ESP check: the four replaced payloads and the menu digests the composer pinned."""
 

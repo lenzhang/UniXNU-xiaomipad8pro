@@ -23,6 +23,11 @@ MENU = 'EFI/UniXNU/unixnu.toml'
 # the PianoMicNS HAL plug-in the release no longer stages (its receipt rows are retired by the userland apply; the bundle
 # directory is then deleted and its absence read back).
 UNIT_SCOPE_STEP = 27
+# Harness rule 2026-12-15 (kernel lane experiment E, private/host-checks/20261214-kernel-cpuperf): a RAM boot started 8-15 s after
+# the installed system came up fails, even with the installed kernel. From Step 3.6.36 the wrapper waits until the installed uptime
+# is >= 120 s before its park reset into the maintenance RAM boot (/tmp/installed-uptime-gate.sh, the shared harness helper).
+UPTIME_GATE_STEP = 36
+UPTIME_GATE = '/tmp/installed-uptime-gate.sh'
 # From Step 3.6.28 on (compose-step36p16.py SELECTOR_INSTALLED_STEP) a unit's registered selector is the boot_a it runs: the
 # launcher takes it as BOOT unconditionally, so the install's boot-a step writes back the same bytes (backup, write, whole-partition
 # read-back: the maintenance session's pair rule needs boot_a known before esp-final, and a dry run knows it only from that step);
@@ -101,6 +106,16 @@ echo "pre-install {pad}: stage_sums=$LIVE_SUM"
     echo "STOP: unexpected pre-install {pad} userland SHA256SUMS $LIVE_SUM. Boot {stage} first." >&2
     exit 1
 }}''')
+
+
+def gate_park_uptime(wrapper, pad):
+    """The installed uptime gate right before the park sync and reset (once: a wrapper derived from a gated one keeps its gate)."""
+    if UPTIME_GATE in wrapper:
+        return wrapper
+    return replace_once(wrapper, rf"^/tmp/pssh\.sh {pad} '/bin/sync' \|\| true\n",
+                        '# installed uptime >= 120 s before the park reset into the maintenance RAM boot (experiment E, 2026-12-15)\n'
+                        f'{UPTIME_GATE} /tmp/pssh.sh {pad}\n'
+                        f"/tmp/pssh.sh {pad} '/bin/sync' || true\n")
 
 
 def bind_recovery(body, pins, alternate_step):
@@ -311,6 +326,8 @@ case "${{1:---run}}:$#" in
 esac
 [[ ${{PIANO_TEST_NO_REAL_DEVICE:-0}} != 1 ]] || {{ echo 'Host-only mode is active.' >&2; exit 1; }}''')
         wrapper = require_live_stage(wrapper, pad, previous, alternate_step)
+        if step >= UPTIME_GATE_STEP:
+            wrapper = gate_park_uptime(wrapper, pad)
         if step >= UNIT_SCOPE_STEP:
             wrapper = bind_wrapper_scope(wrapper, pad, release, step)
         shell_write(wrapper_dir / f'run-{pad}-{release}-install.sh', wrapper)
