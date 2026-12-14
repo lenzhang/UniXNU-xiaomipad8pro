@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "DirectBuildTag.h"
+#include "NativeAdrenoDirectShared.h"
 #include "DirectRenderTransport.hpp"
 #include "../gfx/DirectGraphicsXR.h"
 #include "DirectScanoutPresenter.hpp"
@@ -1159,13 +1160,11 @@ std::shared_ptr<const Pipeline> texture_variant(Device& device, const Pipeline& 
 
 } // namespace
 
+// Row 2 of direct_defaults.h: on by default except in WindowServer; the
+// resolver order lives in NativeAdrenoDirectShared.h.
 bool enabled() noexcept
 {
-    const auto* setting = std::getenv("PIANO_METAL_DIRECT_RENDER");
-    const auto* master = std::getenv("PIANO_METAL_DIRECT");
-    const std::string_view render = setting ? setting : "";
-    const std::string_view direct = master ? master : "";
-    return direct != "0" && render != "0" && (direct == "1" || render == "1");
+    return native_adreno_direct_render_requested();
 }
 
 Mode environment_mode() noexcept

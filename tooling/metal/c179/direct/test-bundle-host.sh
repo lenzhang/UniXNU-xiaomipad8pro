@@ -110,9 +110,11 @@ for scenario; do
                 options=(PIANO_METAL_DIRECT=1)
             fi ;;
         xr10|real-mtldevice|heaps|vector-triad-source|mps-convolution|mps-matrix|mps-edge|mps-depthwise|mps-super-resolution) options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1) ;;
-        icb-shareable) options=(NMB_DEVICE_BASE_NSOBJECT=1) ;;
-        cycles-*|spare-native|spare-client) options=() ;;
-        spare-limited) options=(METAL2VULKAN_IMAGE_SPARE_MIB=52) ;;
+        # The Vulkan-device cases pin render off: since row 2 (direct_defaults.h) the hybrid's default is the Direct
+        # device for every program except WindowServer. hybrid-default checks that new default.
+        icb-shareable) options=(NMB_DEVICE_BASE_NSOBJECT=1 PIANO_METAL_DIRECT_RENDER=0) ;;
+        cycles-*|spare-native|spare-client) options=(PIANO_METAL_DIRECT_RENDER=0) ;;
+        spare-limited) options=(METAL2VULKAN_IMAGE_SPARE_MIB=52 PIANO_METAL_DIRECT_RENDER=0) ;;
     esac
     echo "$arch ${PIANO_BUNDLE_SANITIZE:-none} $test_name"
     # Keep MPSGraph's pipeline cache separate for the two devices.

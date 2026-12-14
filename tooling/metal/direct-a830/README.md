@@ -707,12 +707,17 @@ following process options are independent unless kernel isolation is requested.
 | Compute depth | 4 | `PIANO_DIRECT_COMPUTE_DEPTH=1..6` |
 | Dispatches per chunk | 64 | `PIANO_DIRECT_MAX_DISPATCHES=1..256` |
 | Dispatches per single-encoder chunk | 64 | `PIANO_DIRECT_MAX_ENCODER_DISPATCHES=1..320` |
+| Direct device (render frontend) | on, except WindowServer | `PIANO_METAL_DIRECT_RENDER=0\|1` (env or boot arg) |
+| RT ray queries | on, except WindowServer (needs the device's ray-tracing fuse) | `PIANO_METAL_DIRECT_RT=0\|1` (env or boot arg) |
 
-Unchanged and still off: the Direct render frontend
-(`PIANO_METAL_DIRECT_RENDER`/`PIANO_METAL_DIRECT=1`: unsupported encoder
-operations become Metal command-buffer errors), RT ray queries
-(`PIANO_METAL_DIRECT_RT=1`: static geometry builds only), command joins and
-grid partition. `PIANO_METAL_DIRECT=0` still disables Direct entirely.
+The Direct device and RT ship on (owner 12-15, Direct-first; GB7.1 Metal
+9249 on the Direct device vs 4712 for a plain launch on the hybrid's Vulkan
+device): in the hybrid bundle every process except WindowServer opens the
+Direct device; unsupported encoder operations become Metal command-buffer
+errors. `PIANO_METAL_DIRECT=1` also selects the Direct device,
+`PIANO_METAL_DIRECT=0` still disables Direct entirely. The pure bundle
+(`-DPIANO_NO_VULKAN_ICD`) opens the Direct device everywhere. Still off:
+command joins and grid partition.
 The compositor keeps compute off by default until its own drag A/B: its
 vibrancy blur and CoreImage compute move only after that. Run
 `direct-defaults` (suite `piano-direct-a830`) to check the table.

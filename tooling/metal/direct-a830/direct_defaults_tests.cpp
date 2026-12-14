@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 // Host test for the shipped Direct defaults (direct_defaults.h and the compute
-// default in NativeAdrenoDirectShared.h). No device, no library: pure resolvers.
+// default in NativeAdrenoDirectShared.h, rows 2 and 3 there too). No device, no library: pure resolvers.
 #include "NativeAdrenoDirectShared.h"
 #include "direct_defaults.h"
 
@@ -121,15 +121,14 @@ static void window_server()
     REQUIRE(native_adreno_direct_compute_enabled(nullopt, "", ""));
 }
 
+static bool host_boot_args_name(const char *knob)
+{
+    return native_adreno_direct_boot_args().find(knob) != std::string::npos;
+}
+
 static bool host_boot_args_name_the_knob()
 {
-    size_t bytes = 0;
-    if (sysctlbyname("kern.bootargs", nullptr, &bytes, nullptr, 0) != 0 || !bytes)
-        return false;
-    std::string args(bytes, '\0');
-    if (sysctlbyname("kern.bootargs", args.data(), &bytes, nullptr, 0) != 0)
-        return false;
-    return args.find(native_adreno_direct_compute_knob) != std::string::npos;
+    return host_boot_args_name(native_adreno_direct_compute_knob);
 }
 
 // The process-level reader follows the same order: master off, environment, boot arg, default.
@@ -150,12 +149,80 @@ static void process_reader()
     REQUIRE(!native_adreno_direct_requested());
     unsetenv("PIANO_METAL_DIRECT");
     unsetenv(native_adreno_direct_compute_knob);
-    // RT stays off by default and needs its own opt-in.
-    unsetenv("PIANO_METAL_DIRECT_RT");
+    // Rows 2 and 3: RT and the Direct device ship on (this test is not WindowServer).
+    unsetenv(native_adreno_direct_rt_knob);
+    unsetenv(native_adreno_direct_render_knob);
+    if (!host_boot_args_name(native_adreno_direct_rt_knob))
+        REQUIRE(native_adreno_direct_rt_requested());
+    if (!host_boot_args_name(native_adreno_direct_render_knob))
+        REQUIRE(native_adreno_direct_render_requested());
+    setenv(native_adreno_direct_rt_knob, "0", 1);
     REQUIRE(!native_adreno_direct_rt_requested());
-    setenv("PIANO_METAL_DIRECT_RT", "1", 1);
+    setenv(native_adreno_direct_rt_knob, "1", 1);
     REQUIRE(native_adreno_direct_rt_requested());
-    unsetenv("PIANO_METAL_DIRECT_RT");
+    setenv(native_adreno_direct_render_knob, "0", 1);
+    REQUIRE(!native_adreno_direct_render_requested());
+    setenv(native_adreno_direct_render_knob, "1", 1);
+    REQUIRE(native_adreno_direct_render_requested());
+    // The master switch still wins over both.
+    setenv("PIANO_METAL_DIRECT", "0", 1);
+    REQUIRE(!native_adreno_direct_rt_requested());
+    REQUIRE(!native_adreno_direct_render_requested());
+    // PIANO_METAL_DIRECT=1 is an explicit request for the Direct device; an explicit render value still decides.
+    setenv("PIANO_METAL_DIRECT", "1", 1);
+    unsetenv(native_adreno_direct_render_knob);
+    REQUIRE(native_adreno_direct_render_requested());
+    setenv(native_adreno_direct_render_knob, "0", 1);
+    REQUIRE(!native_adreno_direct_render_requested());
+    unsetenv("PIANO_METAL_DIRECT");
+    unsetenv(native_adreno_direct_rt_knob);
+    unsetenv(native_adreno_direct_render_knob);
+}
+
+// (d) Rows 2 and 3 resolve like row 1, and WindowServer keeps the Vulkan path unless asked.
+static void render_and_rt()
+{
+    REQUIRE(PIANO_DIRECT_DEFAULT_RENDER == 1);
+    REQUIRE(PIANO_DIRECT_DEFAULT_RT == 1);
+    for (const char *program : {"Safari", "geekbench_aarch64", "Finder", "WindowServerX", ""}) {
+        REQUIRE(native_adreno_direct_rt_enabled(nullopt, "", program));
+        REQUIRE(native_adreno_direct_render_enabled(nullopt, nullopt, "debug=0x14e", program));
+    }
+    constexpr auto compositor = "WindowServer";
+    REQUIRE(!native_adreno_direct_rt_enabled(nullopt, "", compositor));
+    REQUIRE(!native_adreno_direct_render_enabled(nullopt, nullopt, "", compositor));
+    REQUIRE(native_adreno_direct_rt_enabled("1", "", compositor));
+    REQUIRE(native_adreno_direct_render_enabled(nullopt, "1", "", compositor));
+    REQUIRE(native_adreno_direct_rt_enabled(nullopt, "PIANO_METAL_DIRECT_RT=1", compositor));
+    REQUIRE(native_adreno_direct_render_enabled(nullopt, nullopt, "PIANO_METAL_DIRECT_RENDER=1", compositor));
+    REQUIRE(native_adreno_direct_render_enabled("1", nullopt, "", compositor));
+
+    // A set environment value decides alone: "1" on, anything else off.
+    REQUIRE(!native_adreno_direct_rt_enabled("0", "PIANO_METAL_DIRECT_RT=1", "Safari"));
+    REQUIRE(!native_adreno_direct_rt_enabled("", "", "Safari"));
+    REQUIRE(!native_adreno_direct_rt_enabled("yes", "", "Safari"));
+    REQUIRE(native_adreno_direct_rt_enabled("1", "PIANO_METAL_DIRECT_RT=0", "Safari"));
+    REQUIRE(!native_adreno_direct_render_enabled(nullopt, "0", "PIANO_METAL_DIRECT_RENDER=1", "Safari"));
+    REQUIRE(!native_adreno_direct_render_enabled(nullopt, "junk", "", "Safari"));
+    REQUIRE(native_adreno_direct_render_enabled(nullopt, "1", "PIANO_METAL_DIRECT_RENDER=0", "Safari"));
+
+    // Boot arg: the last token of the exact knob wins; other knobs and prefixes say nothing.
+    REQUIRE(!native_adreno_direct_rt_enabled(nullopt, "PIANO_METAL_DIRECT_RT=0", "Safari"));
+    REQUIRE(!native_adreno_direct_rt_enabled(nullopt, "PIANO_METAL_DIRECT_RT=1 PIANO_METAL_DIRECT_RT=0", "Safari"));
+    REQUIRE(native_adreno_direct_rt_enabled(nullopt, "PIANO_METAL_DIRECT_RT=0 PIANO_METAL_DIRECT_RT=1", "Safari"));
+    REQUIRE(native_adreno_direct_rt_enabled(nullopt, "X_PIANO_METAL_DIRECT_RT=0", "Safari"));
+    REQUIRE(!native_adreno_direct_rt_enabled(nullopt, "PIANO_METAL_DIRECT_RT=", "Safari"));
+    REQUIRE(native_adreno_direct_rt_enabled(nullopt, "PIANO_METAL_DIRECT_RENDER=0", "Safari"));
+    REQUIRE(!native_adreno_direct_render_enabled(nullopt, nullopt, "PIANO_METAL_DIRECT_RENDER=0", "Safari"));
+    REQUIRE(native_adreno_direct_render_enabled(nullopt, nullopt, "PIANO_METAL_DIRECT_RT=0", "Safari"));
+    REQUIRE(!native_adreno_direct_render_enabled(nullopt, nullopt, "PIANO_METAL_DIRECT_RENDER=2", "Safari"));
+
+    // The master switch: "0" off before anything else, "1" an explicit Direct-device request.
+    REQUIRE(!native_adreno_direct_render_enabled("0", "1", "PIANO_METAL_DIRECT_RENDER=1", "Safari"));
+    REQUIRE(native_adreno_direct_render_enabled("1", nullopt, "PIANO_METAL_DIRECT_RENDER=0", "Safari"));
+    REQUIRE(!native_adreno_direct_render_enabled("1", "0", "", "Safari"));
+    REQUIRE(native_adreno_direct_render_enabled("2", nullopt, "", "Safari"));
+    REQUIRE(!native_adreno_direct_render_enabled("2", nullopt, "", compositor));
 }
 
 int main()
@@ -164,6 +231,7 @@ int main()
     overrides();
     window_server();
     process_reader();
+    render_and_rt();
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

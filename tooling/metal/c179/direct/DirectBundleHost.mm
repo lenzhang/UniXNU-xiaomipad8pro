@@ -2499,7 +2499,8 @@ int main(int argc, char** argv)
             const bool spare = scenario == "spare-native" || scenario == "spare-limited" || scenario == "spare-client";
             const bool hybrid = [NSFileManager.defaultManager fileExistsAtPath:
                 [@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/libvulkan_freedreno.dylib"]];
-            const bool legacy = scenario == "hybrid-master" || scenario == "hybrid-default" ||
+            // hybrid-default: rows 2/3 ship the Direct device for every program but WindowServer.
+            const bool legacy = scenario == "hybrid-master" ||
                                 scenario == "hybrid-render-disabled" ||
                                 scenario == "icb-shareable" || (cycles && hybrid) || spare;
             if (spare) {
@@ -2562,9 +2563,10 @@ int main(int argc, char** argv)
                 drawableCase(device);
             } else if (scenario == "large-buffer") {
                 largeBufferCase(device);
-            } else if (scenario == "pure-default") {
+            } else if (scenario == "pure-default" || scenario == "hybrid-default") {
                 finish([[device newCommandQueue] commandBuffer]);
-                puts("Pure Direct opened without opt-in environment variables");
+                puts(scenario == "pure-default" ? "Pure Direct opened without opt-in environment variables"
+                                                : "Hybrid opened the Direct device without opt-in environment variables");
             } else if (scenario == "source") {
                 sourceCase(device);
             } else if (scenario == "subgroup-budget") {

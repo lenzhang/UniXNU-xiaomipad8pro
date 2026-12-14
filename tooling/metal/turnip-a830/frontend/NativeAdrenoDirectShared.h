@@ -93,12 +93,6 @@ static inline bool native_adreno_direct_master_enabled()
     return !value || std::strcmp(value, "0") != 0;
 }
 
-static inline bool native_adreno_direct_rt_requested()
-{
-    const char *value = std::getenv("PIANO_METAL_DIRECT_RT");
-    return native_adreno_direct_master_enabled() && value && std::strcmp(value, "1") == 0;
-}
-
 // Shipped default for Direct compute when neither PIANO_METAL_DIRECT_COMPUTE
 // nor the boot arg says anything (direct_defaults.h row 1). Measured: every
 // lane GB Metal compute score ran with this on. It stays inside this header
@@ -145,14 +139,10 @@ static inline bool native_adreno_direct_compute_enabled(
     }
 }
 
-static inline bool native_adreno_direct_compute_requested()
+// The boot arguments, or nothing when the sysctl cannot be read (an unreadable
+// boot-arg sysctl says nothing: the shipped default applies).
+static inline std::string native_adreno_direct_boot_args()
 {
-    if (!native_adreno_direct_master_enabled())
-        return false;
-    if (const char *value = std::getenv(native_adreno_direct_compute_knob))
-        return native_adreno_direct_compute_enabled(std::string_view(value), {});
-
-    // An unreadable boot-arg sysctl says nothing: the shipped default applies.
     std::string args;
     size_t bytes = 0;
     if (sysctlbyname("kern.bootargs", nullptr, &bytes, nullptr, 0) == 0 && bytes) {
@@ -162,7 +152,101 @@ static inline bool native_adreno_direct_compute_requested()
         else
             args.clear();
     }
-    return native_adreno_direct_compute_enabled(std::nullopt, args);
+    return args;
+}
+
+static inline bool native_adreno_direct_compute_requested()
+{
+    if (!native_adreno_direct_master_enabled())
+        return false;
+    if (const char *value = std::getenv(native_adreno_direct_compute_knob))
+        return native_adreno_direct_compute_enabled(std::string_view(value), {});
+    return native_adreno_direct_compute_enabled(std::nullopt, native_adreno_direct_boot_args());
+}
+
+// Rows 2 and 3 (direct_defaults.h): the Direct device (render frontend) and RT
+// ray queries ship ON for every process except WindowServer, which stays on the
+// Vulkan path until Direct render covers the compositor (a scope limit, not a
+// refusal). Measured: GB7.1 Metal 9249 on the Direct device vs 4712 for a plain
+// launch on the hybrid Vulkan device with Direct compute (owner 12-15: Direct-first).
+#define PIANO_DIRECT_DEFAULT_RENDER 1
+#define PIANO_DIRECT_DEFAULT_RT 1
+inline constexpr char native_adreno_direct_render_knob[] = "PIANO_METAL_DIRECT_RENDER";
+inline constexpr char native_adreno_direct_rt_knob[] = "PIANO_METAL_DIRECT_RT";
+
+// The same order as row 1: a set environment value decides alone ("1" on,
+// anything else off); else the last boot-arg token KNOB=value ("1" on, anything
+// else off); else the shipped default, which WindowServer does not get.
+static inline bool native_adreno_direct_knob_enabled(
+    std::string_view knob, bool shipped_default, std::optional<std::string_view> environment,
+    std::string_view boot_args, std::string_view program)
+{
+    if (environment)
+        return *environment == "1";
+    constexpr std::string_view whitespace = " \t\n\r\v\f";
+    std::optional<bool> requested;
+    while (true) {
+        const auto start = boot_args.find_first_not_of(whitespace);
+        if (start == std::string_view::npos)
+            return requested.value_or(shipped_default && program != native_adreno_direct_compute_default_off_program);
+        boot_args.remove_prefix(start);
+        const auto token = boot_args.substr(0, boot_args.find_first_of(whitespace));
+        if (token.size() > knob.size() && token.compare(0, knob.size(), knob) == 0 && token[knob.size()] == '=')
+            requested = token.substr(knob.size() + 1) == "1";
+        boot_args.remove_prefix(token.size());
+    }
+}
+
+static inline bool native_adreno_direct_rt_enabled(
+    std::optional<std::string_view> environment, std::string_view boot_args,
+    std::string_view program = native_adreno_direct_program_name())
+{
+    return native_adreno_direct_knob_enabled(native_adreno_direct_rt_knob, PIANO_DIRECT_DEFAULT_RT, environment,
+                                             boot_args, program);
+}
+
+// PIANO_METAL_DIRECT=1 is an explicit request for the Direct device too (the
+// lane runners' profile set it), so it turns render on before the boot arg and
+// the default; PIANO_METAL_DIRECT=0 turns everything off.
+static inline bool native_adreno_direct_render_enabled(
+    std::optional<std::string_view> master, std::optional<std::string_view> environment, std::string_view boot_args,
+    std::string_view program = native_adreno_direct_program_name())
+{
+    if (master && *master == "0")
+        return false;
+    if (environment)
+        return *environment == "1";
+    if (master && *master == "1")
+        return true;
+    return native_adreno_direct_knob_enabled(native_adreno_direct_render_knob, PIANO_DIRECT_DEFAULT_RENDER,
+                                             std::nullopt, boot_args, program);
+}
+
+static inline std::optional<std::string_view> native_adreno_direct_env(const char *name)
+{
+    const char *value = std::getenv(name);
+    return value ? std::optional<std::string_view>(value) : std::nullopt;
+}
+
+static inline bool native_adreno_direct_rt_requested()
+{
+    if (!native_adreno_direct_master_enabled())
+        return false;
+    if (auto value = native_adreno_direct_env(native_adreno_direct_rt_knob))
+        return native_adreno_direct_rt_enabled(value, {});
+    return native_adreno_direct_rt_enabled(std::nullopt, native_adreno_direct_boot_args());
+}
+
+static inline bool native_adreno_direct_render_requested()
+{
+    const auto master = native_adreno_direct_env("PIANO_METAL_DIRECT");
+    if (master && *master == "0")
+        return false;
+    if (auto value = native_adreno_direct_env(native_adreno_direct_render_knob))
+        return native_adreno_direct_render_enabled(master, value, {});
+    if (master && *master == "1")
+        return true;
+    return native_adreno_direct_render_enabled(master, std::nullopt, native_adreno_direct_boot_args());
 }
 
 static inline bool native_adreno_direct_requested()

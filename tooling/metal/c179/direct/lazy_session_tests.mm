@@ -582,7 +582,8 @@ void testOpenBlitRenderOnly(const char *icdPath, FakeIcdHandle& icd, NSData *air
     NativeAdrenoDirectSession snap{};
     require(native_bridge_metal_direct_session(&snap) && snap.connection == 0x2000 &&
             snap.direct_bytes > 0, "native_bridge_metal_direct_session failed before engine creation");
-    require(!directRayTracing(), "RT should be off by default");
+    // Row 3 ships RT on (this test process is not WindowServer) and the harness fuse is set.
+    require(directRayTracing(), "RT should follow the shipped default (on) and the fuse");
     require(gDirectState.engine.load() == nullptr && gHarness.factory_calls == 0,
             "session/RT query forced engine creation");
 
@@ -640,6 +641,9 @@ void testOpenBlitRenderOnly(const char *icdPath, FakeIcdHandle& icd, NSData *air
         clearEnvOverrides();
         gHarness.reset(true, MockHarness::FailMode::none);
         setenv(knob, "0", 1);
+        // Row 3 ships RT on: switching compute off alone leaves the RT session; pin RT off for "completely".
+        if (!strcmp(knob, "PIANO_METAL_DIRECT_COMPUTE"))
+            setenv("PIANO_METAL_DIRECT_RT", "0", 1);
         icd.reset(gHarness.va_start, gHarness.va_size,
                   NativeAdrenoDeviceClientIova | NativeAdrenoDeviceRaytracing, false);
         openHybridDevice(icdPath, icd, true);

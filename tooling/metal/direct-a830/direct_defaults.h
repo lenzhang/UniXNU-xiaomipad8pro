@@ -14,11 +14,19 @@
  * (PIANO_METAL_DIRECT_COMPUTE=0 or boot arg =0 turns it off, =1 turns it on
  * also for WindowServer).
  *
- * Rows 2 and 3 stay off and are not part of this table: the Direct render
- * frontend (PIANO_METAL_DIRECT_RENDER, an unsupported encoder operation
- * becomes a Metal command-buffer error, tooling/metal/c179/README.md) and RT
- * ray queries (PIANO_METAL_DIRECT_RT, static geometry builds only, same
- * README).
+ * Rows 2 and 3 (12-15, owner: Direct-first) also live in
+ * NativeAdrenoDirectShared.h (PIANO_DIRECT_DEFAULT_RENDER/_RT) and ship ON for
+ * every process except WindowServer, which keeps the Vulkan path of the
+ * hybrid bundle until Direct render covers the compositor: row 2 is the
+ * Direct device itself (PIANO_METAL_DIRECT_RENDER; an unsupported encoder
+ * operation is a Metal command-buffer error, tooling/metal/c179/README.md),
+ * row 3 is RT ray queries (PIANO_METAL_DIRECT_RT, still gated by the device's
+ * ray-tracing fuse). Measured: GB7.1 Metal 9249 on the Direct device vs 4712
+ * for a plain launch on the hybrid Vulkan device. Same override order as
+ * row 1: environment, then the last boot-arg token, then this default;
+ * PIANO_METAL_DIRECT=0 turns everything off, =1 also selects the Direct device.
+ * The pure bundle (-DPIANO_NO_VULKAN_ICD) opens the Direct device in every
+ * process, WindowServer included; there rows 2/3 only decide RT.
  */
 
 /* Row 4. UCHE barrier mode in engine.cpp: 1 = turnip, 0 = full. Measured
