@@ -11,6 +11,9 @@ struct DirectPipeline {
 
     direct::Pipeline variant(direct::Size local)
     {
+        auto *engine = directEngine();
+        if (!engine)
+            return {};
         std::lock_guard guard(lock);
         auto [found, inserted] = variants.try_emplace(local);
         if (inserted) {
@@ -18,9 +21,9 @@ struct DirectPipeline {
             for (const auto& constant : constants)
                 values.push_back({constant.index, constant.type, constant.bytes, constant.name});
             try {
-                auto pipeline = gDirect->new_pipeline({(const std::byte *)air.bytes, air.length},
+                auto pipeline = engine->new_pipeline({(const std::byte *)air.bytes, air.length},
                                                      entry, local, values);
-                if (pipeline.uses_ray_intersection() ? gDirectRT : gDirectCompute)
+                if (pipeline.uses_ray_intersection() ? directRayTracing() : directComputeEnabled())
                     found->second = std::move(pipeline);
             } catch (const std::exception&) {
                 // Archive-only and unsupported AIR still have their Vulkan pipeline.
@@ -32,7 +35,7 @@ struct DirectPipeline {
 
 static std::shared_ptr<DirectPipeline> directPipeline(NBFunction *function)
 {
-    if (!gDirect || function.functionType != MTLFunctionTypeKernel)
+    if (!directSessionAvailable() || function.functionType != MTLFunctionTypeKernel)
         return {};
     NSData *air = function.library.rawAir ?: functionBitcode(function);
     const char *entry = (function.bitcodeName ?: function.name).UTF8String;
@@ -52,12 +55,13 @@ static std::shared_ptr<const void> directOwner(id object)
 
 static direct::Buffer directBuffer(NBBuffer *buffer)
 {
-    if (!buffer)
+    auto *engine = directEngine();
+    if (!engine || !buffer)
         return {};
     const uint64_t address = nmb_buffer_direct_address(buffer.handle);
     if (!address)
         return {};
-    return gDirect->borrow_buffer(address, [(id<MTLBuffer>)buffer length], directOwner(buffer));
+    return engine->borrow_buffer(address, [(id<MTLBuffer>)buffer length], directOwner(buffer));
 }
 
 static std::optional<direct::PixelFormat> directFormat(MTLPixelFormat format)
@@ -81,14 +85,17 @@ static std::optional<direct::PixelFormat> directFormat(MTLPixelFormat format)
 
 static direct::Texture2D directTexture(NBTexture *texture)
 {
+    auto *engine = directEngine();
+    if (!engine || !texture || texture.pvrtc)
+        return {};
     const auto format = directFormat((MTLPixelFormat)texture.descriptor.format);
     NativeAdrenoDirectImage image{};
-    if (!texture || !format || texture.pvrtc || !gDirectImage ||
-        !gDirectImage(nmb_texture_direct_image(texture.handle), &image) ||
+    if (!format ||
+        !directImageLookup(nmb_texture_direct_image(texture.handle), &image) ||
         image.metal_format != texture.descriptor.format ||
         image.width != texture.descriptor.width || image.height != texture.descriptor.height)
         return {};
-    return gDirect->borrow_texture_2d(*format, image, directOwner(texture));
+    return engine->borrow_texture_2d(*format, image, directOwner(texture));
 }
 
 static std::optional<direct::SamplerAddress> directAddress(uint64_t address)
@@ -160,7 +167,8 @@ struct DirectEncoder {
         auto next = std::make_shared<direct::Engine::Batch>();
         next->dispatches.push_back(std::move(dispatch));
         const int queued = enqueueDirect(encoder, [next] {
-            return gDirect->wait(gDirect->submit(*next));
+            auto *engine = directEngine();
+            return engine && engine->wait(engine->submit(*next));
         });
         if (queued == 1)
             batch = std::move(next);
@@ -173,6 +181,9 @@ struct DirectEncoder {
     {
         auto candidate = pipeline.directSource;
         if (!candidate)
+            return 0;
+        auto *engine = directEngine();
+        if (!engine)
             return 0;
 
         try {
@@ -205,7 +216,7 @@ struct DirectEncoder {
                 }
                 direct::Buffer buffer;
                 if (slot.bytes.length) {
-                    buffer = gDirect->new_buffer(slot.bytes.length);
+                    buffer = engine->new_buffer(slot.bytes.length);
                     memcpy(buffer.contents().data(), slot.bytes.bytes, slot.bytes.length);
                 } else if (slot.buffer) {
                     buffer = directBuffer(slot.buffer);
@@ -236,7 +247,7 @@ struct DirectEncoder {
                     return 0;
                 work.indirect_offset = indirect_offset;
             }
-            gDirect->validate(work);
+            engine->validate(work);
             return append(encoder, std::move(work));
         } catch (const std::exception&) {
             // No native work was submitted. Keep the original Vulkan dispatch.

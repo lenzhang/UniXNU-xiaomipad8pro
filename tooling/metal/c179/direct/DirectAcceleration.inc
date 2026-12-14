@@ -1,7 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 
+static direct::NBDirectComputeEngine& requireDirectEngine()
+{
+    if (auto *engine = directEngine())
+        return *engine;
+    throw std::runtime_error("direct GPU session unavailable");
+}
+
 using DirectBuildBuffer = NBBuffer;
-static direct::Heap allocateBvhHeap(size_t bytes) { return gDirect->new_heap(bytes); }
+static direct::Heap allocateBvhHeap(size_t bytes) { return requireDirectEngine().new_heap(bytes); }
 
 static NBBuffer *nativeBuffer(id<MTLBuffer> object)
 {
@@ -45,7 +52,7 @@ static bvh::GpuBvhBuilder& directBvhBuilder()
         NSData *air = [NSData dataWithContentsOfFile:@(path.c_str())];
         if (!air)
             throw std::runtime_error("gpu_bvh.metallib is missing from the bundle resources");
-        return gDirect->new_gpu_bvh_builder({(const std::byte *)air.bytes, air.length}).release();
+        return requireDirectEngine().new_gpu_bvh_builder({(const std::byte *)air.bytes, air.length}).release();
     }();
     return *builder;
 }
@@ -77,7 +84,7 @@ static bvh::GpuBvhBuilder& directBvhBuilder()
 
         const size_t scratchSize = refit ? sizes.refit_scratch_bytes : sizes.build_scratch_bytes;
         auto temporary = scratch ? bvhView(directBuffer(nativeBuffer(scratch)), offset)
-                                 : bvhView(gDirect->new_buffer(scratchSize));
+                                 : bvhView(requireDirectEngine().new_buffer(scratchSize));
         auto input = bvhView(directBuffer(build.input));
         auto out = bvhView(placement->buffer);
         std::vector<std::shared_ptr<const bvh::AccelerationStructure>> children;
@@ -86,7 +93,7 @@ static bvh::GpuBvhBuilder& directBvhBuilder()
             std::shared_ptr<DirectASHeap> pool;
             if (!build.instances.index_count)
                 throw std::invalid_argument("native instances require bottom-level acceleration structures");
-            auto table = gDirect->new_buffer(size_t(build.instances.index_count) * sizeof(uint64_t));
+            auto table = requireDirectEngine().new_buffer(size_t(build.instances.index_count) * sizeof(uint64_t));
             for (id<MTLAccelerationStructure> child in build.children) {
                 if (![(id)child isKindOfClass:[NBAccelerationStructure class]])
                     throw std::invalid_argument("native instances require native bottom-level acceleration structures");
@@ -116,7 +123,7 @@ static bvh::GpuBvhBuilder& directBvhBuilder()
                 fence = builder.gpu_refit_blas(build.geometry, input, indices, temporary, out);
             else
                 fence = builder.gpu_build_blas(build.geometry, input, indices, temporary, out);
-            return gDirect->wait(fence) && structure->compacted_size() != 0;
+            return requireDirectEngine().wait(fence) && structure->compacted_size() != 0;
         });
         if (queued == 1)
             destination.nativeView = std::move(view);
@@ -170,7 +177,7 @@ static bvh::GpuBvhBuilder& directBvhBuilder()
             if (!view.structure->compacted_size() || view.structure->compacted_size() > to.bytes)
                 return false;
             auto fence = directBvhBuilder().gpu_copy_as(from, to);
-            return gDirect->wait(fence) && finished->compacted_size() != 0;
+            return requireDirectEngine().wait(fence) && finished->compacted_size() != 0;
         });
         if (queued == 1)
             dst.nativeView = std::move(out);

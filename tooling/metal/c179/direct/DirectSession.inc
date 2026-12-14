@@ -1,8 +1,15 @@
 /* SPDX-License-Identifier: MIT */
+#include "NativeAdrenoABI.h"
 #include "NativeAdrenoDirectShared.h"
 #include "NBDirectComputeEngine.hpp"
 #include "render/DirectRenderC.h"
 
+#include <atomic>
+#include <cstdio>
+#include <dlfcn.h>
+#include <exception>
+#include <memory>
+#include <mutex>
 #include <optional>
 
 namespace direct = piano::a830;
@@ -12,24 +19,127 @@ extern "C" int nmb_compute_direct(NmbEncoder *, uintptr_t,
 extern "C" size_t nmb_function_constant_size(uint64_t);
 extern "C" uint64_t nmb_buffer_direct_address(const NmbBuffer *);
 extern "C" uint64_t nmb_texture_direct_image(const NmbTexture *);
+#ifdef __OBJC__
 extern "C" id native_bridge_metal_open_direct(io_service_t, uint64_t);
+#endif
 
-static direct::NBDirectComputeEngine *gDirect;
-static bool gDirectCompute, gDirectRT;
-static NativeAdrenoDirectSession gDirectSession;
-static decltype(&piano_gpu_direct_image) gDirectImage;
 static io_service_t gDirectService;
+
+using DirectEngineFactory = std::unique_ptr<direct::NBDirectComputeEngine> (*)(
+    const NativeAdrenoDirectSession&);
+
+static std::unique_ptr<direct::NBDirectComputeEngine> createDefaultDirectEngine(
+    const NativeAdrenoDirectSession& session)
+{
+    return direct::NBDirectComputeEngine::create_if_enabled(
+        session.connection, {session.direct_base, session.direct_bytes});
+}
+
+namespace {
+struct DirectSessionState {
+    std::mutex mutex;
+    std::atomic<direct::NBDirectComputeEngine *> engine{nullptr};
+    std::atomic<bool> available{false};
+    std::atomic<bool> compute{false};
+    std::atomic<bool> raytracing{false};
+    std::atomic<decltype(&piano_gpu_direct_image)> image{nullptr};
+    std::unique_ptr<direct::NBDirectComputeEngine> owned;
+    bool rt_requested = false;
+    bool attempted = false;
+    NativeAdrenoDirectSession session{};
+    DirectEngineFactory factory = createDefaultDirectEngine;
+};
+
+// The frontend and its Rust device are process singletons: avoid running C++
+// static destructors during exit while Turnip or GCD may still be winding down.
+// releaseDirectSession() destroys the owned engine explicitly when a device is
+// released.
+[[clang::no_destroy]] DirectSessionState gDirectState;
+} // namespace
 
 extern "C" void native_bridge_metal_direct_service(io_service_t service)
 {
     gDirectService = service;
 }
 
+static bool directSessionAvailable()
+{
+    return gDirectState.available.load(std::memory_order_acquire);
+}
+
+static bool directComputeEnabled()
+{
+    return gDirectState.compute.load(std::memory_order_acquire);
+}
+
+static bool directRayTracing()
+{
+    return gDirectState.raytracing.load(std::memory_order_acquire);
+}
+
+static bool directImageLookup(uint64_t handle, NativeAdrenoDirectImage *out)
+{
+    const auto lookup = gDirectState.image.load(std::memory_order_acquire);
+    return lookup && lookup(handle, out);
+}
+
+static direct::NBDirectComputeEngine *directEngine()
+{
+    if (auto *existing = gDirectState.engine.load(std::memory_order_acquire))
+        return existing;
+    if (!gDirectState.available.load(std::memory_order_acquire))
+        return nullptr;
+
+    std::lock_guard lock(gDirectState.mutex);
+    if (auto *existing = gDirectState.engine.load(std::memory_order_relaxed))
+        return existing;
+    if (gDirectState.attempted || !gDirectState.session.connection)
+        return nullptr;
+    gDirectState.attempted = true;
+    try {
+        auto created = gDirectState.factory(gDirectState.session);
+        if (created) {
+            const bool rt = gDirectState.rt_requested && created->supports_raytracing();
+            gDirectState.raytracing.store(rt, std::memory_order_release);
+            auto *raw = created.get();
+            gDirectState.owned = std::move(created);
+            gDirectState.engine.store(raw, std::memory_order_release);
+            return raw;
+        }
+    } catch (const std::exception& error) {
+        fprintf(stderr, "native-metal: direct GPU session unavailable: %s\n", error.what());
+    }
+    gDirectState.raytracing.store(false, std::memory_order_release);
+    gDirectState.available.store(false, std::memory_order_release);
+    return nullptr;
+}
+
+static void releaseDirectSession()
+{
+    std::unique_ptr<direct::NBDirectComputeEngine> released;
+    {
+        std::lock_guard lock(gDirectState.mutex);
+        gDirectState.available.store(false, std::memory_order_release);
+        gDirectState.raytracing.store(false, std::memory_order_release);
+        gDirectState.engine.store(nullptr, std::memory_order_release);
+        gDirectState.compute.store(false, std::memory_order_release);
+        gDirectState.image.store(nullptr, std::memory_order_release);
+        gDirectState.rt_requested = false;
+        gDirectState.attempted = false;
+        gDirectState.session = {};
+        released = std::move(gDirectState.owned);
+    }
+    released.reset();
+}
+
 extern "C" bool native_bridge_metal_direct_session(NativeAdrenoDirectSession *out)
 {
-    if (!out || !gDirect)
+    if (!out || !directSessionAvailable())
         return false;
-    *out = gDirectSession;
+    std::lock_guard lock(gDirectState.mutex);
+    if (!gDirectState.available.load(std::memory_order_relaxed) || !gDirectState.session.connection)
+        return false;
+    *out = gDirectState.session;
     return true;
 }
 
@@ -65,19 +175,18 @@ public:
             !obtained.connection || connection() != obtained.connection ||
             reserve(obtained.direct_base, obtained.direct_bytes) != kIOReturnSuccess)
             return;
-        try {
-            auto engine = direct::NBDirectComputeEngine::create_if_enabled(
-                obtained.connection, {obtained.direct_base, obtained.direct_bytes});
-            if (!engine)
-                return;
-            gDirectSession = obtained;
-            gDirectImage = symbol<decltype(&piano_gpu_direct_image)>("piano_gpu_direct_image");
-            gDirectRT = gDirectRT && engine->supports_raytracing();
-            // The frontend and its Rust device are process singletons.
-            gDirect = engine.release();
-        } catch (const std::exception& error) {
-            fprintf(stderr, "native-metal: direct GPU session unavailable: %s\n", error.what());
-        }
+        const auto image = symbol<decltype(&piano_gpu_direct_image)>("piano_gpu_direct_image");
+        std::lock_guard lock(gDirectState.mutex);
+        if (gDirectState.session.connection)
+            return;
+        gDirectState.session = obtained;
+        gDirectState.image.store(image, std::memory_order_release);
+        gDirectState.attempted = false;
+        gDirectState.engine.store(nullptr, std::memory_order_release);
+        gDirectState.raytracing.store(
+            gDirectState.rt_requested && (obtained.device_flags & NativeAdrenoDeviceRaytracing) != 0,
+            std::memory_order_release);
+        gDirectState.available.store(true, std::memory_order_release);
     }
 
 private:
@@ -92,8 +201,13 @@ private:
 
 static void prepareDirectOpen(std::optional<DirectOpen>& open, const char *loader)
 {
-    gDirectCompute = direct::NBDirectComputeEngine::compute_requested();
-    gDirectRT = direct::NBDirectComputeEngine::raytracing_requested();
-    if (loader && (gDirectCompute || gDirectRT))
+    const bool compute = direct::NBDirectComputeEngine::compute_requested();
+    const bool rt = direct::NBDirectComputeEngine::raytracing_requested();
+    {
+        std::lock_guard lock(gDirectState.mutex);
+        gDirectState.compute.store(compute, std::memory_order_release);
+        gDirectState.rt_requested = rt;
+    }
+    if (loader && (compute || rt))
         open.emplace(loader);
 }

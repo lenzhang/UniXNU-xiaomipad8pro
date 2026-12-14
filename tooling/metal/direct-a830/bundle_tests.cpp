@@ -139,6 +139,14 @@ static bool directImage(uint64_t raw, NativeAdrenoDirectImage *out)
 static auto gDirectImage = directImage;
 static NBDirectComputeEngine *gDirect;
 static bool gDirectCompute = true, gDirectRT = true;
+static NBDirectComputeEngine *directEngine() { return gDirect; }
+static bool directSessionAvailable() { return gDirect != nullptr; }
+static bool directComputeEnabled() { return gDirectCompute; }
+static bool directRayTracing() { return gDirect && gDirectRT; }
+static bool directImageLookup(uint64_t raw, NativeAdrenoDirectImage *out)
+{
+    return gDirectImage && gDirectImage(raw, out);
+}
 
 #include "DirectCompute.inc"
 

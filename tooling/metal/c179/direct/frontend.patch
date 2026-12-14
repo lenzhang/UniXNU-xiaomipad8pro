@@ -68,7 +68,7 @@
   NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);
 - function.constantsText=text;function.library=self;function.constantValues=snapshot;if(error)*error=nil;return (id<MTLFunction>)function;
 + function.constantsText=text;function.library=self;function.constantValues=snapshot;
-+ if(gDirect && !zeroRest) {
++ if(directSessionAvailable() && !zeroRest && function.functionType==MTLFunctionTypeKernel) {
 +  std::vector<DirectConstant> native;
 +  for(const auto &constant:constants) {
 +   const auto *bytes=static_cast<const std::byte *>(constant.bytes);
@@ -127,7 +127,7 @@
  }
  - (void)dealloc {if(_handle)nmb_encoder_discard(_handle);}
 +- (DirectEncoder *)nativeCompute {
-+ if(gDirect && !_directWork)_directWork=std::make_unique<DirectEncoder>();
++ if(directSessionAvailable() && !_directWork)_directWork=std::make_unique<DirectEncoder>();
 + return _directWork.get();
 +}
  // A setter of `kind` at `key` (UINT32_MAX: one not compared) binding `object` with `value`, for the draw-stats tally.
@@ -182,7 +182,7 @@
 - if(!gEncodeThread){[self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];return;}
 - const std::vector<uint8_t> copy((const uint8_t *)bytes,(const uint8_t *)bytes+(bytes?length:0));   // the caller's bytes are its own again
 - ENCODE([self check:nmb_encoder_set_bytes(self->_handle,stage,copy.empty()?nullptr:copy.data(),length,(uint32_t)index) what:"setBytes"]);
-+ if(!gEncodeThread && !gDirect){[self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];return;}
++ if(!gEncodeThread && !(stage==0 && directSessionAvailable())){[self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];return;}
 + NSData *copy=bytes?[NSData dataWithBytes:bytes length:length]:nil;
 + ENCODE(if(stage==0 && index<direct::buffer_slots)if(auto *d=[self nativeCompute])d->buffers[index]={nil,copy,0,{}};
 +        [self check:nmb_encoder_set_bytes(self->_handle,stage,copy.bytes,length,(uint32_t)index) what:"setBytes"]);
@@ -233,11 +233,11 @@
 +        if(pipeline.handle)[self check:nmb_compute_set_pipeline(self.handle,pipeline.handle) what:"setComputePipelineState"]);
 +}
 +- (void)setAccelerationStructure:(id<MTLAccelerationStructure>)structure atBufferIndex:(NSUInteger)index {
-+ if(!gDirect || !gDirectRT || index>=direct::buffer_slots ||
++ if(!directRayTracing() || !directEngine() || index>=direct::buffer_slots ||
 +    (structure && ![(id)structure isKindOfClass:[NBAccelerationStructure class]])) {
 +  [self.commandBuffer refuse:@"unsupported acceleration structure binding"];return;
 + }
-+ ENCODE(auto *d=[self nativeCompute];
++ ENCODE(auto *d=[self nativeCompute]; if(!d){[self.commandBuffer refuse:@"unsupported acceleration structure binding"];return;}
 +        auto view=structure?[(NBAccelerationStructure *)structure nativeView]:DirectASView{};
 +        d->buffers[index]={nil,nil,0,std::move(view.structure)};
 +        [self check:nmb_encoder_set_buffer(self.handle,0,nullptr,0,(uint32_t)index) what:"acceleration structure binding"]);
@@ -279,7 +279,7 @@
   return encoder;
  }
 +- (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
-+ if(!gDirect || !gDirectRT)return nil;
++ if(!directRayTracing() || !directEngine())return nil;
 + NmbCommandBuffer *handle=_handle;
 + return [self encoder:[NBAccelerationEncoder new] make:^{return nmb_compute_encoder_new(handle);}
 +                 what:@"accelerationStructureCommandEncoder"];
@@ -295,17 +295,17 @@
  @interface NBDeviceMethods : NSObject
  @end
  @implementation NBDeviceMethods
-+- (BOOL)supportsRaytracing {return gDirect && gDirectRT;}
++- (BOOL)supportsRaytracing {return directRayTracing();}
 +- (BOOL)supportsRaytracingFromRender {return NO;}
 +- (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
-+ if(gDirect && gDirectRT)try {
++ if(directRayTracing())try {
 +  const auto sizes=directASSizes(describeDirectBuild(descriptor));
 +  return {sizes.acceleration_structure_bytes,sizes.build_scratch_bytes,sizes.refit_scratch_bytes};
 + } catch(const std::exception &error) {NBLOG(@"native-metal: acceleration structure sizes: %s",error.what());}
 + return {};
 +}
 +- (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size {
-+ if(gDirect && gDirectRT)try {
++ if(directRayTracing() && directEngine())try {
 +  if(auto placement=allocateDirectAS(size)) {
 +   auto *structure=[NBAccelerationStructure new];
 +   structure.placement=std::move(placement);structure.size=size;
@@ -417,7 +417,7 @@
   NmbLibrary *handle=gDevice?nmb_library_new(gDevice,bytes,length,true):nullptr;if(!handle)return nil;
 - NBLibrary *library=[NBLibrary new];library.handle=handle;return library;
 + NBLibrary *library=[NBLibrary new];library.handle=handle;
-+ if(gDirect)library.rawAir=[NSData dataWithBytes:bytes length:length];
++ if(directSessionAvailable())library.rawAir=[NSData dataWithBytes:bytes length:length];
 + return library;
  }
  extern "C" bool native_bridge_metal_shader_cache_stats(NmbShaderCacheStats *out) {
