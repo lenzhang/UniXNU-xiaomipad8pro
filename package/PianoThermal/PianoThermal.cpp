@@ -31,8 +31,8 @@
 //                    level down every piano-thermal-fast-ms — never up again in this boot — and at -end C (90) the boost is over
 //                    at once (Governor.h BoostBackoff; the ufs5 rerun peaked at 97.3 C against the 92 C line without it).
 // The thermal limit of modes 2 and 3: by default (piano-cpufreq-prop-junction=1, live as root's machdep.piano_cpufreq_prop_junction)
-// the 4-stage proportional closed loop of ProportionalJunction.h on the hottest cpu-* zone (full speed under 90 C, a linear
-// per-mille ceiling through Fair / Serious / Critical to 102.5 C, the hard-clamp OPP from there; the thresholds move with
+// the 4-stage proportional closed loop of ProportionalJunction.h on the hottest cpu-* zone (full speed under 95 C, a linear
+// per-mille ceiling through Fair / Serious / Critical to 104.5 C, the hard-clamp OPP from there; the thresholds move with
 // piano-cpufreq-hot, the Critical ceiling is shared by both clusters); with 0 the step-wise ladder (Cluster.h): one level down per
 // 50 ms or fast poll interval, whichever is longer, while any cpu-* sensor of the cluster is at piano-cpufreq-hot (default 95 C,
 // c17.2 governance; never above the zone's stock passive trip; 0 = the stock trips), independent of the piano-thermal mode.
@@ -2371,10 +2371,10 @@ void PianoThermal::cpuStart()
     fill(gCpuHotOid, "piano_cpufreq_hot", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2, sysctlCpuHot, 0, "I",
          "CPU junction passive trip in C (85..105, root writes); per-zone passive and critical trips still apply");
     fill(gPropJunctionOid, "piano_cpufreq_prop_junction", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2, sysctlPropJunction,
-         0, "I", "CPU junction controller: 1 the 4-stage proportional closed loop (90/94/98/102.5 C at hot 95), 0 the step-wise "
+         0, "I", "CPU junction controller: 1 the 4-stage proportional closed loop (95/98/101/104.5 C at hot 95), 0 the step-wise "
          "ladder; root writes 0/1");
     note("cpufreq: junction controller (machdep.piano_cpufreq_prop_junction, piano-cpufreq-prop-junction) now %u: 1 = full speed "
-         "under 90 C, 1000 -> 880 -> 710 -> 450 per mille through 90 / 94 / 98 / 102.5 C (releases 87 / 91 / 94.5 / 99.5 C), the "
+         "under 95 C, 1000 -> 880 -> 710 -> 450 per mille through 95 / 98 / 101 / 104.5 C (releases 92 / 95 / 98 / 101.5 C), the "
          "hard-clamp OPP above, Critical shared by both clusters, shifted with piano_cpufreq_hot; 0 = the step-wise ladder",
          gArgs.propJunction);
   }

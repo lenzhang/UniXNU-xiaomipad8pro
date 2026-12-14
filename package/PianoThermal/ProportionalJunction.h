@@ -29,10 +29,15 @@
 //
 // Dynamics, all on elapsed milliseconds, never on poll counts (the sensor poll runs every 5 ms near a trip, every 100 ms on the
 // governor's clock tier, 250 ms / 1 s cool):
-//   - heating: the control temperature follows the reading at once and every lower ceiling applies in the same update
-//     (no slew, no hold on the way down);
-//   - cooling: the control temperature decays toward the reading with tau = 1 s (bilinear step 2 dt / (2 tau + dt), which
-//     compounds to the same 1 s tau at a 5 ms and a 100 ms poll; the reference's 100 ms tick and coolDecayDiv 10);
+//   - the control temperature follows the reading with tau = 1 s in both directions, a true EMA (bilinear step
+//     2 dt / (2 tau + dt), which compounds to the same 1 s tau at a 5 ms and a 100 ms poll; the reference's 100 ms tick and
+//     coolDecayDiv 10). It does not snap to a spike: the hottest cpu-* zone of one Prime thread swings 74 <-> 99 C within 0.5 s
+//     (the 2026-12-14 Step 3.6.31 pad2 trace), and with heating at once the control sat peak-held at 92-99 C, in Fair, where
+//     the release could not reach it (Geekbench CPU 1598/5948 against the ladder's 1664/6548 in the same boot, the ladder
+//     comparing the same raw reading with a trip it never reached). Tracked with tau = 1 s the control sits near the swing's
+//     mean (849..881 C on that swing as a square wave). The price is a slower first cut on a fast all-core ramp (the plant
+//     model of tests/junction_host.cpp);
+//   - every lower ceiling applies in the same update as the control temperature's rise (no slew, no hold on the way down);
 //   - after any downward clamp the ceiling holds 400 ms; then it rises at most 400 permille/s, and inside a stage only once
 //     the control temperature is 3.0 C under the peak anchor (or under the stage's release point);
 //   - a stage steps down one at a time, under its release point and only once the ceiling reached that stage's top;
@@ -60,7 +65,7 @@ constexpr int32_t kFairEnterDeci = 950, kFairReleaseDeci = 920, kSeriousEnterDec
 constexpr int32_t kCriticalEnterDeci = 1010, kCriticalReleaseDeci = 980, kClampEnterDeci = 1045, kClampHystDeci = 30;
 constexpr uint32_t kFullPermille = 1000, kFairPermille = 880, kSeriousPermille = 710, kCriticalPermille = 450;
 constexpr int32_t kRelaxDeadbandDeci = 30;
-constexpr uint32_t kCoolTauMs = 1000, kReleaseHoldMs = 400, kUpSlewPermillePerS = 400;
+constexpr uint32_t kCoolTauMs = 1000, kReleaseHoldMs = 400, kUpSlewPermillePerS = 400;   // kCoolTauMs: heating and cooling
 constexpr uint32_t kMaxStepMs = 1000;                     // one update never advances the filter or the slew by more
 constexpr uint64_t kPeerStaleMs = 2000;                   // a peer domain's loop older than this does not couple
 constexpr uint32_t kOppTolerancePermille = 5;             // an OPP within 0.5 % of the top above the point still counts
@@ -263,17 +268,15 @@ class Loop {
     holdUntilMs_ = stage_ > Stage::nominal ? nowMs + kReleaseHoldMs : holdUntilMs_;
     carry_ = 0;
   }
+  // A true EMA: the reading is tracked with tau = kCoolTauMs in both directions (bilinear step 2 dt / (2 tau + dt), truncated
+  // toward zero, at least 1 milli-deci per update while a gap remains). Heating does not land at once: the hottest-zone reading
+  // is spiky, and a control that took each spike sat at the peaks, above the Fair release, for as long as the bursts ran.
   void filter(int32_t t, uint32_t dt)
   {
-    const int32_t target = t * kScale;
-    if (target >= control_) {
-      control_ = target;
-      return;
-    }
-    const int64_t gap = int64_t(control_) - target;
+    const int64_t gap = int64_t(t) * kScale - control_;
     int64_t step = gap * 2 * int64_t(dt) / (2 * int64_t(kCoolTauMs) + int64_t(dt));
-    if (dt && step < 1) step = 1;
-    control_ -= int32_t(step > gap ? gap : step);
+    if (dt && step > -1 && step < 1) step = gap > 0 ? 1 : gap < 0 ? -1 : 0;
+    control_ += int32_t(step);
   }
 
   int32_t control_ = 0, anchorDeci_ = 0;
