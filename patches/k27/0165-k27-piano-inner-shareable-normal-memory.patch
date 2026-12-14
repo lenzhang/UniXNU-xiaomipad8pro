@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Mon, 14 Dec 2026 23:05:00 +0800
+Subject: [PATCH] k27 0165: map normal memory Inner Shareable
+
+Map normal cacheable memory Inner Shareable and walk tables Inner
+Shareable: SH_OUTER_MEMORY 0x2 -> 0x3, TCR_EL1.SH0/SH1 OUTER -> INNER.
+Linux and Android map all normal memory Inner Shareable on the same SoC,
+DMA-coherent devices included. Normal Non-cacheable and Device memory
+are Outer Shareable regardless of the field.
+
+Adapted from sqlsec/Snapdragon-Hackintosh patches/xnu-x1e/0034
+(MIT/APSL-2.0, patches/k27/NOTICE.md).
+
+SPDX-License-Identifier: APSL-2.0
+---
+ osfmk/arm64/proc_reg.h | 21 ++++++++++++++++-----
+ 1 file changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index bf53fa2..f1c39d8 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -1166,19 +1166,23 @@
+ #else
+ #define T0SZ_HW 17ULL
+ #endif
++/*
++ * piano (k27 0165): page-table walks are Inner Shareable (TCR_EL1.SH0/SH1 = 3), as Linux and Android configure them on the
++ * same SM8750 (and on every arm64 SoC); see SH_OUTER_MEMORY below.
++ */
+ #define TCR_EL1_BASE \
+-	(TCR_IPS_VALUE | TCR_SH0_OUTER | TCR_ORGN0_WRITEBACK |         \
++	(TCR_IPS_VALUE | TCR_SH0_INNER | TCR_ORGN0_WRITEBACK |         \
+ 	 TCR_IRGN0_WRITEBACK | (T0SZ_HW << TCR_T0SZ_SHIFT) |          \
+-	 TCR_SH1_OUTER | TCR_ORGN1_WRITEBACK | \
++	 TCR_SH1_INNER | TCR_ORGN1_WRITEBACK | \
+ 	 TCR_IRGN1_WRITEBACK | (TCR_TG1_GRANULE_SIZE) |                 \
+ 	 TCR_TBI0_TOPBYTE_IGNORED | (TCR_TBID0_ENABLE) | TCR_E0PD_VALUE | \
+ 	 TCR_EL1_DTBI | TCR_EL1_ASID | TCR_EL1_EXTRA)
+ 
+ #if __ARM64_PMAP_SUBPAGE_L1__ && CONFIG_SPTM
+ #define TCR_EL1_BASE_BOOT \
+-	(TCR_IPS_VALUE | TCR_SH0_OUTER | TCR_ORGN0_WRITEBACK |         \
++	(TCR_IPS_VALUE | TCR_SH0_INNER | TCR_ORGN0_WRITEBACK |         \
+ 	 TCR_IRGN0_WRITEBACK | (T0SZ_EARLY_BOOT << TCR_T0SZ_SHIFT) |          \
+-	 TCR_SH1_OUTER | TCR_ORGN1_WRITEBACK | \
++	 TCR_SH1_INNER | TCR_ORGN1_WRITEBACK | \
+ 	 TCR_IRGN1_WRITEBACK | (TCR_TG1_GRANULE_SIZE) |                 \
+ 	 TCR_TBI0_TOPBYTE_IGNORED | (TCR_TBID0_ENABLE) | TCR_E0PD_VALUE | \
+ 	 TCR_EL1_DTBI | TCR_EL1_ASID | TCR_EL1_EXTRA)
+@@ -1858,7 +1862,14 @@
+ #define SH_NONE         0x0 /* Non shareable  */
+ #define SH_NONE         0x0 /* Device shareable */
+ #define SH_DEVICE       0x2 /* Normal memory Inner non shareable - Outer non shareable */
+-#define SH_OUTER_MEMORY 0x2 /* Normal memory Inner shareable - Outer shareable */
++/*
++ * piano (k27 0165): normal cacheable memory is mapped Inner Shareable (0x3) instead of Outer Shareable (0x2). All CPUs of
++ * the SoC are in the Inner Shareable domain; Linux/Android on the same SM8750 map all normal memory Inner Shareable
++ * (PTE_SHARED) and run DMA-coherent devices that way. Normal Non-cacheable and Device memory are Outer Shareable
++ * whatever the field says, so write-combined and uncached mappings do not change. The name stays, so the pmap,
++ * arm_vm_init and bootstrap-table call sites (and their PTE comparisons) keep one value.
++ */
++#define SH_OUTER_MEMORY 0x3 /* piano: Normal memory Inner shareable (was 0x2, Outer shareable) */
+ #define SH_INNER_MEMORY 0x3 /* Normal memory Inner shareable - Outer non shareable */
+ 
+ #if HAS_MTE
+-- 
+2.55.0
+
