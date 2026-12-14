@@ -160,12 +160,22 @@ fi
   for k in c_link_args cpp_link_args objc_link_args; do echo "$k = $LINK_FLAGS"; done
 } > "$O/cross.ini.new"
 put "$O/cross.ini.new" "$O/cross.ini"; rm -f "$O/cross.ini.new"
-OPTS=(-Dgallium-drivers= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=darwin "-Dtu-darwin-abi-dir=$O/abi"
+# The on-disk shader cache (Mesa's disk_cache, the ir3 object cache) is compiled in: shader-cache=enabled. Turnip keys it on the build id
+# it reports in its pipeline-cache UUID, so the id must change whenever the compiler can: it is the hash of the verified Mesa tree with
+# the whole patch series (MESA_ID), the ABI headers it is built against, the architecture and every option but the checkout-dependent
+# abi directory. The first 40 hex digits, as the 20 bytes Mesa's override takes. A static id (the VM build's forty '1') would serve ir3
+# objects of an older compiler after any Mesa change. The ir3 directory itself is chosen at run time, by the NAM frontend before the
+# first device open (tooling/metal/turnip-a830/frontend/ShaderCacheEnv.h): MESA_SHADER_CACHE_DIR where the process may write,
+# MESA_SHADER_CACHE_DISABLE=true where it may not, never $HOME/.cache.
+OPTS_COMMON=(-Dgallium-drivers= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=darwin
       -Dplatforms=macos -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled
-      -Dgles2=disabled -Dllvm=disabled -Dshared-glapi=disabled -Dxmlconfig=disabled -Dshader-cache=disabled
+      -Dgles2=disabled -Dllvm=disabled -Dshared-glapi=disabled -Dxmlconfig=disabled -Dshader-cache=enabled
       -Dtools= -Dbuild-tests=false -Dvideo-codecs= -Dvulkan-layers= -Dlibunwind=disabled -Dlmsensors=disabled
       -Dvalgrind=disabled -Dexpat=disabled -Dzstd=disabled -Dbuildtype=release -Db_ndebug=true
-      "-Dtu-builtin-source-id=$(printf '0%.0s' {1..64})" -Dtu-builtin-pack-header= "-Dtu-build-id=$(printf '1%.0s' {1..40})")
+      "-Dtu-builtin-source-id=$(printf '0%.0s' {1..64})" -Dtu-builtin-pack-header=)
+BUILD_ID=$( { echo "$MESA_ID"; echo "$ICD_ARCH"; printf '%s\n' "${OPTS_COMMON[@]}"
+              cat "$ABI" "$P/NativeAdrenoABICompat.h" "$P/DroidVMVirtgpuABI.h" "$P/frontend/NativeAdrenoDirectShared.h"; } | shasum -a 256 | cut -c1-40)
+OPTS=("${OPTS_COMMON[@]}" "-Dtu-darwin-abi-dir=$O/abi" "-Dtu-build-id=$BUILD_ID")
 for v in $(env | grep -oE '^(IR3_|FD_MESA_|NIR_|MESA_SHADER_|TU_)[A-Za-z0-9_]*' || true); do unset "$v"; done
 export PATH="/opt/homebrew/opt/bison/bin:$O/venv/bin:/opt/homebrew/bin:$PATH" CC=$(tool clang) CXX=$(tool clang++) CFLAGS= CXXFLAGS= CPPFLAGS= LDFLAGS=
 # Mesa's Python generators iterate sets in places: a fixed hash seed makes two cold builds byte for byte the same (the staged seed's
