@@ -12,7 +12,8 @@ modes=${PIANO_LAZY_TEST_MODES:-"none address thread"}
 
 library="$direct_build/src/piano-direct-a830/libpiano_a830_direct.dylib"
 metallib="$direct_build/src/piano-direct-a830/vector_add.metallib"
-if [ ! -f "$library" ] || [ ! -f "$metallib" ]; then
+gpu_bvh_metallib="$direct_build/src/piano-direct-a830/gpu_bvh.metallib"
+if [ ! -f "$library" ] || [ ! -f "$metallib" ] || [ ! -f "$gpu_bvh_metallib" ]; then
     echo "missing arm64 direct-a830 build under $direct_build (run DIRECT_A830_ARCH=arm64 tooling/metal/direct-a830/build.sh --test first)" >&2
     exit 1
 fi
@@ -75,5 +76,24 @@ for mode in $modes; do
     "${run_env[@]}" "$mode_dir/exit-safety-tests" \
         "$mode_dir/lazy-fake-icd.dylib" "$metallib" "$mode_dir/scratch" \
         "${PIANO_EXIT_SAFETY_ITERS:-100}"
+
+    echo "=== exit-safety-part2-tests ($arch sanitize=$mode lib=$(basename "$(dirname "$(dirname "$(dirname "$lib_for_mode")")")")) ==="
+    python3 "$here/extract-source-compiler.py" \
+        "$root/tooling/metal/c179/adapter/NativeBridgeMetalFrontend.mm" \
+        "$mode_dir/DirectSourceCompiler.inc"
+    part2_bundle="$mode_dir/part2-bundle/Contents"
+    mkdir -p "$part2_bundle/MacOS" "$part2_bundle/Resources"
+    cp "$gpu_bvh_metallib" "$part2_bundle/Resources/gpu_bvh.metallib"
+    xcrun clang++ "${flags[@]}" -I"$mode_dir" "${includes[@]}" \
+        -I"$root/tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/frontend" \
+        -Wexit-time-destructors -Werror=exit-time-destructors \
+        -x objective-c++ -fobjc-arc \
+        "$here/exit_safety_part2_tests.mm" \
+        "$root/tooling/metal/nam-ssbo-range/host/glcoreir/GLCoreIRInProcess.mm" \
+        -x none "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
+        -framework Foundation -framework Metal -framework IOKit -framework CoreFoundation \
+        -o "$part2_bundle/MacOS/exit-safety-part2-tests"
+    "${run_env[@]}" "$part2_bundle/MacOS/exit-safety-part2-tests" \
+        "$mode_dir/scratch" "${PIANO_EXIT_SAFETY_ITERS:-100}"
 done
-echo "PASS lazy-session-tests + exit-safety-tests ($modes)"
+echo "PASS lazy-session-tests + exit-safety-tests + exit-safety-part2-tests ($modes)"

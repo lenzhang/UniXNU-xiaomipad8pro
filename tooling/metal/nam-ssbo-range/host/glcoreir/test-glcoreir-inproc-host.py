@@ -152,7 +152,8 @@ def main():
         checked(common + [str(HERE / 'nam-gl-compiler.mm'), '-o', str(worker)])
         inprocess = HERE / 'GLCoreIRInProcess.mm'
         sources = [str(generated)] + ([str(inprocess)] if inprocess.exists() else [])
-        checked(common + ['-Wno-unused-function', '-x', 'objective-c++'] + sources + ['-o', str(driver)])
+        checked(common + ['-Wno-unused-function', '-Wexit-time-destructors', '-Werror=exit-time-destructors',
+                          '-x', 'objective-c++'] + sources + ['-o', str(driver)])
         # sandbox-exec applies the profile before its initial exec. Permit that one exact path only;
         # the adjacent nam-gl-compiler remains covered by both denial rules.
         initial_exec = f'(allow process-exec (literal "{driver}"))'
