@@ -85,13 +85,17 @@ class Wiring(unittest.TestCase):
     def test_scenario_registered(self):
         src = (HERE.parent / "ui-score.py").read_text()
         self.assertIn('ORDER = ["S1", "S3", "S3B", "S4",', src)
-        self.assertIn('"S3B": lambda: S.s3b_busy_drag(run, iters=a.gpuload_iters, target_ms=a.gpuload_ms)', src)
+        self.assertIn('"S3B": lambda: S.s3b_busy_drag(run, seconds=a.drag_seconds, iters=a.gpuload_iters, target_ms=a.gpuload_ms)', src)
+        self.assertIn('"S3": lambda: S.s3_window_drag(run, seconds=a.drag_seconds)', src)
         self.assertIn('pad.push(str(build_gpuload()), f"{PAD_DIR}/{S.GPULOAD}", mode="755")', src)
         from uiscore import scenarios as S
         import inspect
         s3 = inspect.getsource(S.s3_window_drag)
         self.assertIn('run.measure("S3", procs=["Finder"], title="window drag (Finder, circles)")', s3)
         self.assertIn("finder_drag(run, m, seconds)", s3)
+        fd = inspect.getsource(S.finder_drag)
+        self.assertLess(fd.index('m.extra["drag_pad"] = ['), fd.index('with m.phase("drag")'))
+        self.assertLess(fd.index('with m.phase("drag")'), fd.index('m.extra["drag_pad"].append('))
         s3b = inspect.getsource(S.s3b_busy_drag)
         self.assertLess(s3b.index("waitwin"), s3b.index("finder_drag(run, m, seconds)"))   # the load is up before Finder opens over it
         self.assertLess(s3b.index("finder_drag(run, m, seconds)"), s3b.rindex("run.quit_app(GPULOAD)"))

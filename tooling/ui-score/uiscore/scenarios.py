@@ -92,6 +92,8 @@ def finder_drag(run, m, seconds):
     if not grabbed:
         m.note("could not grab a Finder title bar; drag phase measures pointer drags only")
     run.hid.button(True)
+    pad_date = "/bin/date '+%Y-%m-%d %H:%M:%S'"
+    m.extra["drag_pad"] = [run.pad.run(pad_date).stdout.strip()]   # the drag in the pad's log clock (whole seconds)
     with m.phase("drag"):
         t_end = time.time() + seconds
         k = 0
@@ -102,6 +104,7 @@ def finder_drag(run, m, seconds):
             m.event(run.hid.drag_step(dx, dy, kind="drag"), "drag")
             time.sleep(0.008)
             k += 1
+    m.extra["drag_pad"].append(run.pad.run(pad_date).stdout.strip())
     with m.phase("null-drag-hold"):
         time.sleep(1.5)
     for i in range(15):
