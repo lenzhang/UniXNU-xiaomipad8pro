@@ -803,8 +803,10 @@ private compiler inputs are kept outside version control.
 `NBDirectComputeEngine` exposes the in-memory pipeline and encoder API.
 The frontend selects it by default (every process except `WindowServer`; `PIANO_METAL_DIRECT_COMPUTE=0` turns it off). A standalone
 device lets the engine open and close its IOKit connection. A hybrid device
-reserves an exclusive subrange of the IOVA aperture and supplies its open
-connection or a callback table to `create_if_enabled`. The owner keeps the
+reserves an exclusive subrange of the IOVA aperture at device open (VA-only,
+zero physical memory) and defers `create_if_enabled` until the first compute or
+RT use so render/blit-only processes never allocate Direct BOs or scan the
+Direct shader cache. The owner keeps the
 connection and partition alive through teardown of all direct resources.
 On an ambiguous transport failure the engine quarantines its mappings. The
 owner should release that partition after closing the failed connection.

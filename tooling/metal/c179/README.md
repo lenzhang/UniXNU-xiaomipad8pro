@@ -118,6 +118,11 @@ The hybrid default selects the c179 Turnip frontend. Setting
 In that frontend,
 supported compute dispatches go through Direct by default in every process except
 `WindowServer` (the compositor moves only after its own drag A/B).
+Device open keeps only Turnip's VA-only aperture partition and session snapshot;
+`NBDirectComputeEngine` (its IOKit tunnel probe, shader-cache scan, and physically
+backed preamble/ring BOs) is created lazily on the first compute or RT need through
+`directEngine()` with failure remembered so processes that only render or blit pay
+zero Direct engine cost.
 `PIANO_METAL_DIRECT_COMPUTE=0`, or the boot arg `PIANO_METAL_DIRECT_COMPUTE=0`,
 turns that off; `=1` turns it on, also for `WindowServer`. The Direct render
 frontend (`PIANO_METAL_DIRECT_RENDER=1`) and compute ray queries
@@ -199,6 +204,8 @@ both the relink and the host harness and pass the matching Direct library.
 The host suite exercises the bundle and ICD using a simulated kernel
 connection. Pass the ICD, direct dylib, prepared Mesa source directory, a
 scratch output directory, and the optional bundle to
-`tooling/metal/turnip-a830/test-direct-session-host.sh`. Set
-`PIANO_HOST_ASAN=1` and pass the arm64e ASan direct dylib to instrument the
-harness and direct library.
+`tooling/metal/turnip-a830/test-direct-session-host.sh`. Set `PIANO_HOST_ASAN=1` and pass the arm64e ASan direct dylib to instrument the
+harness and direct library. `tooling/metal/c179/direct/test-lazy-engine.sh`
+exercises `DirectSession.inc` and `DirectCompute.inc` against a mock ICD and
+mock kernel ledger under plain, ASan, and TSan builds with
+`PIANO_TEST_NO_REAL_DEVICE=1`.
