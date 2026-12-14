@@ -112,6 +112,18 @@ can reuse the two existing endpoint words, including their zero fallback.
 The compiler compares the assembled candidate with the original and
 keeps the original on a register, occupancy, scratch or size regression.
 
+In the same pass, `air_adjacent.h` also joins two to four consecutive
+read-only dwords in one basic block that share an immutable descriptor, a
+runtime base SSA value and consecutive constant byte offsets when a single
+monotone, wrap-free window guard (or an enclosing `then` branch guard)
+proves the entire joined span lies within that slot's byte limit. Each
+joined run is emitted at the lowest offset before the earliest load in the
+run, updates `isam_prefix_words[slot]` for the zero-offset fallback and
+preserves masked results. Runs with holes, intervening branches,
+non-monotone guards, differing per-site predicates, mismatched bases or
+windows that straddle the proven limit stay scalar. `DirectShaderCache`
+uses `format_version` 10 to invalidate older entries.
+
 For a nested branch with a constant vector table, a packed reduction
 or matching taps in both arms, `air_packed.h` can issue a guarded word
 read ahead of the entry test. This overlaps the fetch with independent
