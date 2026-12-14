@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "NativeAdrenoStatus.h"
+#include "NativeAdrenoSurfaceFence.h"
 
 /* The C entry points of the ABI shell (NativeAdrenoPublish.cpp, NativeAdrenoAccelerator.cpp), ARCHITECTURE 2.2, 3.3, 6. The
  * device-level fault hooks (page-fault attribution, global loss, recovery, retire) are in NativeAdrenoStatus.h. */
@@ -818,6 +819,11 @@ uint32_t native_adreno_coherent_imports(void);
  * "native-adreno-fence-event-wait" runs it). kIOReturnUnsupported with the switch off or before the fence started. */
 IOReturn native_adreno_fence_event_wait(uint32_t seq,uint64_t timeout_ns,pianodisplay::FenceWake *wake=nullptr);
 IOReturn native_adreno_display_fence_watch(uint32_t seq,uint64_t timeout_ns,pianodisplay::FenceWake *wake=nullptr);
+/* Per-surface GPU fence (NativeAdrenoSurfaceFence.h, NativeAdrenoPublish.cpp; the board's callPlatformFunction
+ * "native-adreno-surface-fences": param1 = uint64_t *firstPa, param2 = NativeAdrenoSurfaceFenceReply *). machdep.piano_surface_fence
+ * (native_adreno_surface_fence_enabled, default 1) is the live off-control. */
+extern "C" volatile uint32_t native_adreno_surface_fence_enabled;
+extern "C" IOReturn native_adreno_surface_fences(uint64_t firstPa,NativeAdrenoSurfaceFenceReply *reply);
 /* The promise behind the plugin's seed rule (AdrenoMetal SurfaceMaintenance.h, METAL2VULKAN_SURFACE_CLEAN=seed), a property of the accelerator and
  * the published service, value 1: NativeAdrenoVm's map path cleans a non-coherent import through its physical pages, invalidating
  * writable imports too, after the pin and before the GPU can see them (ARCHITECTURE 4.14.1). This describes the initial mapping.

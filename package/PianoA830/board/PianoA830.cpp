@@ -1641,9 +1641,30 @@ int sysctlGpuExtInflight(struct sysctl_oid *oidp,void *,int,struct sysctl_req *r
             value>=2?"jobs past the reserved one in the newest shared slots":"one job per external range");
   return 0;
 }
+extern "C" NativeAdrenoSurfaceFenceTable native_adreno_surface_fence_table;   // NativeAdrenoUserClient.cpp
+// machdep.piano_surface_fence (root): 1 the display waits for the fence of its own surface's writes (NativeAdrenoSurfaceFence.h; a
+// page the table never saw, or an unmanifested submit, keeps today's newest-fence rule), 0 today's rule only. Live: read per query.
+// The boot's value is piano-surface-fence (default 1). One line per change.
+int sysctlSurfaceFence(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req)
+{
+  int value=int(__atomic_load_n(&native_adreno_surface_fence_enabled,__ATOMIC_ACQUIRE));
+  const int err=sysctl_handle_int(oidp,&value,0,req);
+  if(err || !req->newptr)return err;
+  if(value!=0 && value!=1)return EINVAL;
+  const uint32_t before=__atomic_exchange_n(&native_adreno_surface_fence_enabled,uint32_t(value),__ATOMIC_ACQ_REL);
+  if(before!=uint32_t(value))
+    gpuLine("surface fence %s (machdep.piano_surface_fence; was %u): %s",value?"on":"off",before,
+            value?"the flip waits for its own surface's writes":"the flip waits for the ring's newest fence again");
+  return 0;
+}
 void registerGpuGap()
 {
-  static struct sysctl_oid fenceOid,inflightOid;
+  static struct sysctl_oid fenceOid,inflightOid,surfaceOid;
+  surfaceOid.oid_parent=&sysctl__machdep_children;surfaceOid.oid_number=OID_AUTO;
+  surfaceOid.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  surfaceOid.oid_name="piano_surface_fence";surfaceOid.oid_handler=sysctlSurfaceFence;surfaceOid.oid_fmt="I";
+  surfaceOid.oid_descr="per-surface GPU fence: the flip waits for its own surface's writes (0 the ring's newest fence)";
+  surfaceOid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&surfaceOid);
   fenceOid.oid_parent=&sysctl__machdep_children;fenceOid.oid_number=OID_AUTO;
   fenceOid.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
   fenceOid.oid_name="piano_gpu_fence_event";fenceOid.oid_handler=sysctlGpuFenceEvent;fenceOid.oid_fmt="I";
@@ -2093,7 +2114,21 @@ int sysctlGpuBusy(struct sysctl_oid *,void *,int,struct sysctl_req *req)
       (unsigned long long)__atomic_load_n(&adreno830_gap_wait_max_us,__ATOMIC_RELAXED),
       __atomic_load_n(&adreno830_gap_jobs_peak,__ATOMIC_RELAXED));
   if(g<=0)return EIO;
-  return SYSCTL_OUT(req,gap,size_t(g)<sizeof gap?size_t(g)+1:sizeof gap);
+  {
+    const int ge=SYSCTL_OUT(req,gap,size_t(g)<sizeof gap?size_t(g)+1:sizeof gap);
+    if(ge)return ge;
+  }
+  const NativeAdrenoSurfaceFenceStats &sf=native_adreno_surface_fence_table.stats;
+  char surf[256];
+  const int sn=snprintf(surf,sizeof surf,
+      "surface fence: %u records %llu unmanifested %llu queries %llu matched %llu raised %llu contended %llu evictions %llu recoveries %llu\n",
+      __atomic_load_n(&native_adreno_surface_fence_enabled,__ATOMIC_ACQUIRE),
+      (unsigned long long)__atomic_load_n(&sf.records,__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&sf.unmanifested_records,__ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&sf.queries,__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&sf.matched,__ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&sf.fallbacks,__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&sf.contended,__ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&sf.evictions,__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&sf.recoveries,__ATOMIC_RELAXED));
+  if(sn<=0)return EIO;
+  return SYSCTL_OUT(req,surf,size_t(sn)<sizeof surf?size_t(sn)+1:sizeof surf);
 }
 void registerGpuBusy()
 {
@@ -3341,6 +3376,7 @@ bool PianoA830::start(IOService *provider)
   registerGpuCpTiming();   // the CP-side timing of every framed submission (on by default)
   registerGpuLegacyBoard();
   __atomic_store_n(&adreno830_fence_event, bootArg("piano-gpu-fence-event", 1) == 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&native_adreno_surface_fence_enabled, bootArg("piano-surface-fence", 1) == 1, __ATOMIC_RELEASE);
   // ext-inflight default 5 (2026-12-13): an installed boot admits five in-flight jobs per external range out of the box (the
   // qualified machdep.piano_gpu_ext_inflight=5); piano-gpu-ext-inflight=0..6 picks another depth, the sysctl still changes it live.
   __atomic_store_n(&adreno830_ext_inflight,
@@ -3489,6 +3525,12 @@ IOReturn PianoA830::callPlatformFunction(const OSSymbol *functionName, bool wait
   if (functionName && functionName->isEqualTo("piano-gpu-fence-deadline")) {
     adreno830_dcvs_fence_deadline(uint32_t(uintptr_t(param1)), uint64_t(uintptr_t(param2)));
     return kIOReturnSuccess;
+  }
+  // Per-surface GPU fence (NativeAdrenoSurfaceFence.h): param1 = uint64_t *firstPa of the scanout surface, param2 = the reply. Unsupported
+  // with machdep.piano_surface_fence=0, NotReady before S9 / after a loss / while recovering: the caller keeps today's fence rule.
+  if (functionName && functionName->isEqualTo("native-adreno-surface-fences")) {
+    if (!param1 || !param2) return kIOReturnBadArgument;
+    return native_adreno_surface_fences(*static_cast<const uint64_t *>(param1), static_cast<NativeAdrenoSurfaceFenceReply *>(param2));
   }
   if (functionName && functionName->isEqualTo("native-adreno-fences")) {
     if (!param1 || !param2) return kIOReturnBadArgument;

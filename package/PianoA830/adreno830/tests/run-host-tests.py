@@ -316,6 +316,7 @@ def main():
             runner.check(name, binary, expected)
             if name == 'test_userclient':
                 runner.check(name, binary, None, ['--abi-extensions'], label='test_userclient (ABI extensions)')
+                runner.check(name, binary, None, ['--surface-fence'], label='test_userclient (surface fence)')
             continue
         runner.check(name, binary, 'PASS: 4 FIPS vectors; no firmware path supplied', label='test_sha256 (vectors)')
         if not args.firmware:

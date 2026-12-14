@@ -473,10 +473,12 @@ static void testRenderServerReopenAfterHang()
 }
 
 #include "AbiExtensionsTests.h"
+#include "SurfaceFenceTests.h"
 
 int main(int argc,char **argv)
 {
     if(argc==2 && !strcmp(argv[1],"--abi-extensions"))return abiExtensionsTests();
+    if(argc==2 && !strcmp(argv[1],"--surface-fence"))return surfaceFenceTests();
     testZeroRecoveryAdmission();
     testRenderServerBootOrder();
     concurrentClientExit();

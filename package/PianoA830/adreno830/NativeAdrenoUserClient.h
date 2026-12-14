@@ -6,6 +6,7 @@
 #include "NativeAdrenoTimer.h"
 #include "NativeAdrenoStatus.h"
 #include "NativeAdrenoHandleIndex.h"
+#include "NativeAdrenoSurfaceFence.h"
 class IOMemoryDescriptor;
 
 /* Kernel-side body of the Adreno user client (one per connection), deliberately free of IOKit so it can be exercised on a host. The
@@ -37,6 +38,8 @@ extern "C" volatile uint32_t native_adreno_wc_enabled;
 /* {count, last size KiB, last end MiB} of the BoMaps refused for falling outside the client's window, one row per submit range (the
  * publish shell's connection slot); the shell's once-a-second tick sums the counts for the ramoops meter line (M14 P0). */
 extern "C" volatile uint32_t native_adreno_window_overflow[NativeAdrenoSubmitRanges][3];
+/* Per-surface GPU fence (NativeAdrenoSurfaceFence.h): the write sets of every client's submits; PianoA830's "native-adreno-surface-fences" reads it. */
+extern "C" NativeAdrenoSurfaceFenceTable native_adreno_surface_fence_table;
 /* The display hand-off scanout (memory type 0x5343) as one task maps it (M9, ARCHITECTURE 5.3.2): [start, start + bytes) in task,
  * backed by memory (the presenter's IODeviceMemory; outside the XNU memory window, so its pages cannot be wired as user pages). */
 struct NativeAdrenoScanoutMapping {
@@ -179,6 +182,12 @@ class NativeAdrenoUserClient final {
     NativeAdrenoAbiPriority priority_{1,3};
     NativeAdrenoSubmitBuffer submit_buffers_[NativeAdrenoAbiMaxBuffers]{};   /* submit()'s list: too large for the kernel stack */
     NativeAdrenoAbiSubmit submit_request_{};   /* the submit request as copied in, for the same reason */
+    /* The write set of the manifest being submitted (submitManifest fills it, submit() records it with the fence and clears it).
+     * surface_manifest_ false: a plain method-5 submit, recorded as unmanifested. */
+    uint64_t surface_pas_[NativeAdrenoSurfaceFenceMaxWrites]{};
+    uint32_t surface_count_=0;
+    bool surface_manifest_=false,surface_complete_=false;
+    static bool pageAddress(const NativeAdrenoMemory &memory,uint64_t offset,uint64_t *physical);
     IOReturn submitManifest(const void *,NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *);
     uint32_t retry_fence_=0;   /* after a submit answered NativeAdrenoSubmitRetry: the fence to sleep on */
     uint64_t window_start_=0,window_bytes_=0,window_peak_=0;

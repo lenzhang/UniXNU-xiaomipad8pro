@@ -26,6 +26,8 @@ extern "C" {volatile uint32_t native_adreno_map_fail[6][2];}
 /* {count, last size KiB, last end MiB} of the mappings that fell outside each client window (one row per submit range, which is the
  * publish shell's connection slot). */
 extern "C" {volatile uint32_t native_adreno_window_overflow[NativeAdrenoSubmitRanges][3];}
+/* UniXNU-piano (2026-12-15, per-surface GPU fence): every client's write sets, one table (NativeAdrenoSurfaceFence.h). */
+extern "C" {NativeAdrenoSurfaceFenceTable native_adreno_surface_fence_table;}
 extern "C" int proc_selfpid(void);
 /* Adreno740 a8a41de (MIT): bounded per-kind rows of {word count, caller PID, payload}. Allocate on first use. */
 extern "C" {
@@ -859,6 +861,11 @@ IOReturn NativeAdrenoUserClient::submitManifest(const void *input,NativeAdrenoAb
         return kIOReturnBadArgument;
     const size_t stride=tagged?sizeof(NativeAdrenoAbiSubmitAccess):sizeof(NativeAdrenoAbiSubmitAccessLegacy);
     const uint8_t *accesses=wire+offsetof(NativeAdrenoAbiSubmitManifest,accesses);
+    /* The write set for the per-surface fence: the page of every Write access's BO base (the identity a display asks by) and of
+     * its first page when that differs. A write that cannot be resolved, or does not fit, makes the manifest incomplete: that
+     * submit is then recorded as unmanifested (any write anywhere). */
+    surface_count_=0;
+    bool resolved=true;
     for(uint32_t i=0;i<count;++i) {
         /* Both encodings have the same prefix. Keep the payload and IB array off the stack. */
         NativeAdrenoAbiSubmitAccessLegacy access{};
@@ -869,10 +876,40 @@ IOReturn NativeAdrenoUserClient::submitManifest(const void *input,NativeAdrenoAb
         if(!entry || !entry->mapped_state || !bytes || !(access.pages_and_flags&(NativeAdrenoAccessFlagRead|NativeAdrenoAccessFlagWrite)) ||
            offset>entry->memory.bytes() || bytes>entry->memory.bytes()-offset)
             return kIOReturnBadArgument;
+        if(access.pages_and_flags&NativeAdrenoAccessFlagWrite) {
+            uint64_t base=0,first=0;
+            if(!pageAddress(entry->memory,0,&base) || !pageAddress(entry->memory,offset,&first) ||
+               surface_count_+2>NativeAdrenoSurfaceFenceMaxWrites)resolved=false;
+            else {
+                surface_pas_[surface_count_++]=base;
+                if(first!=base)surface_pas_[surface_count_++]=first;
+            }
+        }
     }
-    /* Access declarations are hints. The shared VM keeps method 5's cache maintenance and BO lifetime rules. */
+    /* Access declarations are hints for the VM: it keeps method 5's cache maintenance and BO lifetime rules. The write set is
+     * recorded with the fence once the ring issued it (submit()). */
     memcpy(&submit_request_,wire,sizeof(submit_request_));
-    return submit(&submit_request_,reply,clock);
+    surface_complete_=resolved && (flags&NativeAdrenoManifestFlagHasManifest) && (flags&NativeAdrenoManifestFlagComplete);
+    surface_manifest_=true;
+    const IOReturn status=submit(&submit_request_,reply,clock);
+    surface_manifest_=false;surface_count_=0;
+    return status;
+}
+/* The physical address of the page holding `offset` of the object, from the spans its allocation or import recorded. */
+bool NativeAdrenoUserClient::pageAddress(const NativeAdrenoMemory &memory,uint64_t offset,uint64_t *physical)
+{
+    const NativeAdrenoPhysicalSpan *spans=memory.spans();
+    size_t low=0,high=memory.spanCount();
+    if(!spans || !high || offset>=memory.bytes())return false;
+    while(low<high) {   /* the span with the greatest offset <= the page's */
+        const size_t mid=low+(high-low)/2;
+        if(spans[mid].offset<=offset)low=mid+1;else high=mid;
+    }
+    if(!low)return false;
+    const NativeAdrenoPhysicalSpan &span=spans[low-1];
+    if(offset-span.offset>=span.bytes)return false;
+    *physical=(span.physical+(offset-span.offset))&~uint64_t(4095);
+    return true;
 }
 IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
     NativeAdrenoAbiSubmitReply *reply,const NativeAdrenoRingClock *)
@@ -928,6 +965,9 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
 #endif
     if(status)return status;
     reply->fence=fence;
+    /* Per-surface fence: a manifest's write set with this fence; any other submit may have written anywhere. */
+    if(surface_manifest_)native_adreno_surface_fence_table.record(surface_pas_,surface_count_,surface_complete_,fence);
+    else native_adreno_surface_fence_table.record(nullptr,0,false,fence);
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoUserClient::attachTimer(const NativeAdrenoTimer *timer)

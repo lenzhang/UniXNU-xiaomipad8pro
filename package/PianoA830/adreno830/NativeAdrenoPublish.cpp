@@ -3050,6 +3050,24 @@ extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired)
     *retired=written;
     return true;
 }
+/* UniXNU-piano (2026-12-15, per-surface GPU fence; NativeAdrenoSurfaceFence.h): the fence of the work that wrote ONE surface, not of
+ * everything the ring handed out. `firstPa` is the physical address of the surface's first page (the display's own view of the
+ * pages WindowServer renders into). On success the reply carries global (what native_adreno_fences reads: today's rule), retired, and
+ * target: the newest fence of a submit that declared a write to that page, raised to the newest unmanifested submit (one that
+ * declared no or an incomplete write set), matched=1; a page the table never saw answers target=global, matched=0. Lock-free apart
+ * from the rare recovery epoch update. kIOReturnUnsupported with machdep.piano_surface_fence=0; kIOReturnNotReady before S9, after a
+ * device loss and while recovering (the caller then keeps today's rule). */
+volatile uint32_t native_adreno_surface_fence_enabled=1;
+extern "C" IOReturn native_adreno_surface_fences(uint64_t firstPa,NativeAdrenoSurfaceFenceReply *reply)
+{
+    if(!reply)return kIOReturnBadArgument;
+    *reply={};
+    if(!__atomic_load_n(&native_adreno_surface_fence_enabled,__ATOMIC_ACQUIRE))return kIOReturnUnsupported;
+    if(recovering() || !native_adreno_fences(&reply->global,&reply->retired))return kIOReturnNotReady;
+    native_adreno_surface_fence_table.recordRecovery(__atomic_load_n(&adreno830_status.recoveries,__ATOMIC_RELAXED),reply->global);
+    native_adreno_surface_fence_table.query(firstPa,reply->global,reply);
+    return kIOReturnSuccess;
+}
 /* A whole-ring barrier for the display copy worker and lease acquisition.
  * The surface-ready event still belongs to IOMFB. */
 extern "C" bool native_adreno_display_fence(pianodisplay::Fence *out)
