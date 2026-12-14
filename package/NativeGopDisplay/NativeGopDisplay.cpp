@@ -963,7 +963,8 @@ private:
     uint64_t fReadOnlyPrepares = 0, fMapFailures = 0;
     uint64_t fRefreshSkipped, fInvalidateNs, fInvalidates;
     bool gpuFence(uint32_t *fence, pianodisplay::Fence *direct = nullptr);
-    void pickSurfaceFence(const gopcompose::SwapLayers &layers, bool &fenced, uint32_t &fence);
+    void pickSurfaceFence(const gopcompose::SwapLayers &layers, bool &fenced, uint32_t &fence, uint32_t *globalAtProgram = nullptr);
+    __attribute__((noinline)) void checkSurfaceFence(const Job &job, uint32_t swapID);
     bool waitGpuFence(uint32_t fence, bool *answered);
     bool gpuRetired(uint32_t fence);
     gopswapinfo::Ring<SwapInfo, kSwapInfoRing> fSwapInfo;
@@ -1054,6 +1055,14 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
     gopcompose::SwapLayers layers, composed, composedJob;
     uint64_t refused[unsigned(PianoDpuCursorResult::count)];
     char refusals[512];
+
+    // Flip-time per-surface fence check (NativeAdrenoSurfaceFenceCheck): written by the copy worker (checkSurfaceFence),
+    // read and reset per period by swap_begin_gated. Kept in SwapState so NativeGopDisplay stays under its 16 KiB bound.
+    struct SurfFenceCheck {
+        uint64_t early = 0, advanced = 0, unknown = 0;
+        uint32_t maxDist = 0;
+        uint32_t earlySwap = 0, earlyPicked = 0, earlyWriter = 0, earlyGlobal = 0;
+    } surfFenceCheck;
 
     // Only copyLoop and synchronous calls from it use this section.
     Job current, retry, shadow;
@@ -2811,6 +2820,8 @@ bool NativeGopDisplay::runDpJob(const Job &job, bool retired)
 {
     if (!retired || !job.displayGeneration || job.displayGeneration != dpGeneration())
         return false;
+    if (job.surfaceFenceGlobal)
+        checkSurfaceFence(job, gFlipTraceJob.swapID);
     auto *base = static_cast<IOSurface *>(const_cast<void *>(job.base));
     auto *cursor = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
     const uint32_t width = uint32_t(fVideo.v_width), height = uint32_t(fVideo.v_height);
@@ -3377,12 +3388,46 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                   "slice %llu (completed fence waits by IRQ wake or safety poll)\n", fGpuWaits,
                   fGpuWaitNs / fGpuWaits / 1000, fGpuWaitMaxNs / 1000, fGpuTimeouts, fGpuFenceWaitMs, fGpuEventWakes,
                   fGpuSliceWakes);
-        if (fSurfFenceHits || fSurfFenceMisses || fSurfFenceKept)
-            GOPLOG("surface fence: %llu swaps waited for their own surface's fence (mean %llu fences earlier than the ring's newest), %llu "
-                   "surfaces the GPU never saw written, %llu kept the ring's newest (switch machdep.piano_surface_fence off, GPU not answering "
-                   "or no surface page)\n", fSurfFenceHits, fSurfFenceHits ? fSurfFenceSaved / fSurfFenceHits : 0, fSurfFenceMisses,
-                   fSurfFenceKept);
-        fSurfFenceHits = fSurfFenceMisses = fSurfFenceKept = fSurfFenceSaved = 0;
+        [&]() __attribute__((noinline)) {
+            uint64_t checkEarly = 0, checkAdvanced = 0, checkUnknown = 0;
+            uint32_t checkMaxDist = 0, earlySwap = 0, earlyPicked = 0, earlyWriter = 0, earlyGlobal = 0;
+            if (fSwapTimeline) {
+                auto &c = fSwapTimeline->surfFenceCheck;
+                const uint64_t earlySeen = __atomic_load_n(&c.early, __ATOMIC_ACQUIRE);
+                if (earlySeen) {
+                    earlySwap = __atomic_load_n(&c.earlySwap, __ATOMIC_RELAXED);
+                    earlyPicked = __atomic_load_n(&c.earlyPicked, __ATOMIC_RELAXED);
+                    earlyWriter = __atomic_load_n(&c.earlyWriter, __ATOMIC_RELAXED);
+                    earlyGlobal = __atomic_load_n(&c.earlyGlobal, __ATOMIC_RELAXED);
+                }
+                checkEarly = __atomic_exchange_n(&c.early, 0, __ATOMIC_ACQ_REL);
+                checkMaxDist = checkEarly ? __atomic_exchange_n(&c.maxDist, 0, __ATOMIC_RELAXED) : 0;
+                checkAdvanced = __atomic_exchange_n(&c.advanced, 0, __ATOMIC_RELAXED);
+                checkUnknown = __atomic_exchange_n(&c.unknown, 0, __ATOMIC_RELAXED);
+                if (checkEarly && !earlySeen) {
+                    earlySwap = __atomic_load_n(&c.earlySwap, __ATOMIC_RELAXED);
+                    earlyPicked = __atomic_load_n(&c.earlyPicked, __ATOMIC_RELAXED);
+                    earlyWriter = __atomic_load_n(&c.earlyWriter, __ATOMIC_RELAXED);
+                    earlyGlobal = __atomic_load_n(&c.earlyGlobal, __ATOMIC_RELAXED);
+                }
+            }
+            if (fSurfFenceHits || fSurfFenceMisses || fSurfFenceKept || checkEarly || checkAdvanced || checkUnknown) {
+                GOPLOG("surface fence: %llu swaps waited for their own surface's fence (mean %llu fences earlier than the ring's newest), %llu "
+                       "surfaces the GPU never saw written, %llu kept the ring's newest (switch machdep.piano_surface_fence off, GPU not answering "
+                       "or no surface page); check: early %llu (max distance %u) advanced %llu unknown %llu\n",
+                       static_cast<unsigned long long>(fSurfFenceHits),
+                       static_cast<unsigned long long>(fSurfFenceHits ? fSurfFenceSaved / fSurfFenceHits : 0),
+                       static_cast<unsigned long long>(fSurfFenceMisses),
+                       static_cast<unsigned long long>(fSurfFenceKept),
+                       static_cast<unsigned long long>(checkEarly), checkMaxDist,
+                       static_cast<unsigned long long>(checkAdvanced),
+                       static_cast<unsigned long long>(checkUnknown));
+                if (checkEarly)
+                    GOPLOG("surface fence EARLY: swap %u picked %u later writer %u global-at-program %u\n",
+                           earlySwap, earlyPicked, earlyWriter, earlyGlobal);
+            }
+            fSurfFenceHits = fSurfFenceMisses = fSurfFenceKept = fSurfFenceSaved = 0;
+        }();
         if (!fExternal) {
             const auto watchWakes = __atomic_exchange_n(&gGpuWatchWakes, 0, __ATOMIC_RELAXED);
             const auto watchTimeouts = __atomic_exchange_n(&gGpuWatchTimeouts, 0, __ATOMIC_RELAXED);
@@ -4197,12 +4242,15 @@ void NativeGopDisplay::prepareProgrammed(IOMFBSwapIORequest *swap, uint8_t rawCh
     }
     // Per-surface fence: the flip waits for the work that wrote its own surface, not for everything the ring handed out. Only the flip of the
     // internal panel's desktop alone; everything else keeps the rule above (the ring's newest fence or the ticket) bit for bit.
+    uint32_t surfFenceGlobal = 0;
     if (fFlipMode && fGpuFences && fenced && !fExternal && !fDirectEnabled && !detachedOther && videoSlot == gopcompose::LayerRoles::kNoSlot &&
         !videoEdge)
-        pickSurfaceFence(composedJob, fenced, fence);
+        pickSurfaceFence(composedJob, fenced, fence, &surfFenceGlobal);
     gopcompose::LayerChange change;
     auto &job = fSwapTimeline->programmed;
     job = fPipe.swapJob(composedJob, fenced, fence, fFlipMode, &change, videoSlot, videoEdge);
+    if (surfFenceGlobal && job.kind != Job::kNone)
+        job.surfaceFenceGlobal = surfFenceGlobal;
     if (!fExternal && fenced && job.kind != Job::kNone && fGpu && __atomic_load_n(&gGpuDeadlineSymbol, __ATOMIC_ACQUIRE)) {
         const uint64_t nowAbs = mach_absolute_time();
         uint64_t nowNs = 0;
@@ -5397,6 +5445,8 @@ bool NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
     case gopcompose::Verdict::Draw:
         break;
     }
+    if (job.surfaceFenceGlobal)
+        checkSurfaceFence(job, gFlipTraceJob.swapID);
     if (job.scaledWidth || job.scaledHeight) {
         if (cursorPlaneEnabled() && fCursorMode && !job.refresh && (job.overlay || job.overlayChanged || fCursorPlaneShown))
             cursorRefusal(PianoDpuCursorResult::scaled);
@@ -5932,10 +5982,11 @@ bool NativeGopDisplay::gpuFence(uint32_t *fence, pianodisplay::Fence *direct)
 }
 
 // The per-surface pick (NativeAdrenoSurfaceFencePickFence, host-tested in tests/gop_surface_fence_host.cpp): ask PianoA830 for the fence of the
-// work that wrote the desktop surface of this swap, by the physical address of its first page. A matched answer replaces `fence`; every other
-// outcome (switch off, GPU not answering, no page, a page the GPU never saw written) leaves today's choice untouched.
-void NativeGopDisplay::pickSurfaceFence(const gopcompose::SwapLayers &layers, bool &fenced, uint32_t &fence)
+// work that wrote the desktop surface of this swap, by the physical address of its first page. A matched answer replaces `fence` (and stores
+// `reply.global` into `*globalAtProgram` for the flip-time check); every other outcome leaves today's choice untouched.
+void NativeGopDisplay::pickSurfaceFence(const gopcompose::SwapLayers &layers, bool &fenced, uint32_t &fence, uint32_t *globalAtProgram)
 {
+    if (globalAtProgram) *globalAtProgram = 0;
     uint32_t answer = NativeAdrenoSurfaceFenceAnswerNoPage;
     NativeAdrenoSurfaceFenceReply reply = {};
     IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
@@ -5956,10 +6007,56 @@ void NativeGopDisplay::pickSurfaceFence(const gopcompose::SwapLayers &layers, bo
     if (pick.kind == NativeAdrenoSurfaceFenceHit) {
         fSurfFenceHits++;
         fSurfFenceSaved += pick.saved;
+        if (globalAtProgram) *globalAtProgram = reply.global;
     } else if (pick.kind == NativeAdrenoSurfaceFenceMiss) {
         fSurfFenceMisses++;
     } else {
         fSurfFenceKept++;
+    }
+}
+
+// Flip-time check for a Hit-picked job (NativeAdrenoSurfaceFenceCheck, host-tested in tests/gop_surface_fence_host.cpp and
+// test_gop_surface_fence.py): after the job's fence wait, re-query the same surface page (lock-free, no sleep) to count whether the flip
+// beat the program-time global fence (advanced), missed a later writer issued before PROGRAM (early), or could not verify (unknown).
+void NativeGopDisplay::checkSurfaceFence(const Job &job, uint32_t swapID)
+{
+    if (!job.surfaceFenceGlobal || !job.fenced || !job.fence || !fSwapTimeline)
+        return;
+    NativeAdrenoSurfaceFenceReply reply = {};
+    IOReturn status = kIOReturnNotReady;
+    IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
+    const auto *surface = static_cast<const IOSurface *>(job.base);
+    IOMemoryDescriptor *memory = surface ? ioSurfaceMemory(surface) : nullptr;
+    if (gpu && fSurfaceFenceSymbol && memory) {
+        IOByteCount length = 0;
+        uint64_t firstPa = memory->getPhysicalSegment(ioSurfaceBaseOffset(surface), &length, kIOMemoryMapperNone);
+        if (firstPa)
+            status = gpu->callPlatformFunction(fSurfaceFenceSymbol, false, &firstPa, &reply, nullptr, nullptr);
+    }
+    const bool matched = status == kIOReturnSuccess && reply.matched != 0;
+    const bool t2Retired = matched && NativeAdrenoSurfaceFenceRetired(reply.target, reply.retired);
+    const bool globalRetired = status == kIOReturnSuccess && NativeAdrenoSurfaceFenceRetired(job.surfaceFenceGlobal, reply.retired);
+    const NativeAdrenoSurfaceFenceCheckResult check = NativeAdrenoSurfaceFenceCheck(
+        job.fence, job.surfaceFenceGlobal, reply.target, matched, t2Retired, globalRetired);
+    auto &c = fSwapTimeline->surfFenceCheck;
+    if (check.unknown) {
+        __atomic_fetch_add(&c.unknown, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    if (check.advanced)
+        __atomic_fetch_add(&c.advanced, 1, __ATOMIC_RELAXED);
+    if (check.early) {
+        if (!__atomic_load_n(&c.early, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&c.earlySwap, swapID, __ATOMIC_RELAXED);
+            __atomic_store_n(&c.earlyPicked, job.fence, __ATOMIC_RELAXED);
+            __atomic_store_n(&c.earlyWriter, reply.target, __ATOMIC_RELAXED);
+            __atomic_store_n(&c.earlyGlobal, job.surfaceFenceGlobal, __ATOMIC_RELAXED);
+        }
+        uint32_t curMax = __atomic_load_n(&c.maxDist, __ATOMIC_RELAXED);
+        while (check.distance > curMax &&
+               !__atomic_compare_exchange_n(&c.maxDist, &curMax, check.distance, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            {}
+        __atomic_fetch_add(&c.early, 1, __ATOMIC_RELEASE);
     }
 }
 

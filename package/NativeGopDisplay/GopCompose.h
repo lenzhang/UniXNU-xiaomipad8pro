@@ -446,13 +446,14 @@ struct Job {
   bool last = false;      // the countdown's last refresh (tick 30): it runs even after a fence-covered frame
   bool fenced = false;    // wait for the GPU's fence first
   uint32_t fence = 0;
-  bool flip = false;      // flip mode: a full job may be shown by the DPU itself
+  uint32_t surfaceFenceGlobal = 0;   // per-surface fence Hit only: program-time global fence for flip-time check
   // What of layer 0 the job must compose (damage, 2026-11-12): frameAll, the whole panel (a frame without a dirty region, layer 0
   // off, a forced refresh); else only frameDamage (a frame's dirty region, possibly empty; a cursor job's is empty). A refresh of the
   // countdown has neither: the copy thread recomposes what it drew since its last whole composition, or the whole panel (planJob).
+  Rect frameDamage;
+  bool flip = false;      // flip mode: a full job may be shown by the DPU itself
   bool frameAll = true;
   bool video = false;     // piano-dpu-yuv: a fullscreen 420v holds the base pipes (the surface itself is the display's, not the job's)
-  Rect frameDamage;
   bool overlayChanged = false;   // layer 1 was shown, moved, given another image or hidden (a damage plan then redraws its rectangles)
   const void *base = nullptr;      // layer 0 (nullptr: black)
   const void *overlay = nullptr;   // layer 1 (nullptr: hidden)

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Host doubles for NativeGopDisplay::pickSurfaceFence, which test_gop_surface_fence.py extracts from the production source.
+// Host doubles for NativeGopDisplay::pickSurfaceFence and checkSurfaceFence, which test_gop_surface_fence.py extracts from production.
 #include "../GopCompose.h"
 #include "../../PianoA830/adreno830/NativeAdrenoSurfaceFence.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+using gopcompose::Job;
 
 using IOReturn = int;
 using IOByteCount = uint64_t;
@@ -51,10 +53,20 @@ struct IOService {
 };
 
 struct NativeGopDisplay {
+    struct SwapState {
+        struct SurfFenceCheck {
+            uint64_t early = 0, advanced = 0, unknown = 0;
+            uint32_t maxDist = 0;
+            uint32_t earlySwap = 0, earlyPicked = 0, earlyWriter = 0, earlyGlobal = 0;
+        } surfFenceCheck;
+    };
+    SwapState swapState{};
+    SwapState *fSwapTimeline = &swapState;
     IOService *fGpu = nullptr;
     const OSSymbol *fSurfaceFenceSymbol = nullptr;
     uint64_t fSurfFenceHits = 0, fSurfFenceMisses = 0, fSurfFenceKept = 0, fSurfFenceSaved = 0;
-    void pickSurfaceFence(const gopcompose::SwapLayers &layers, bool &fenced, uint32_t &fence);
+    void pickSurfaceFence(const gopcompose::SwapLayers &layers, bool &fenced, uint32_t &fence, uint32_t *globalAtProgram = nullptr);
+    void checkSurfaceFence(const Job &job, uint32_t swapID);
 };
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (0)
@@ -135,6 +147,116 @@ int main()
     gpu.reply = {1000, 900, 901, 1, 0, {}};
     pick(true, 880, &f, &n);
     CHECK(f && n == 901);
-    std::puts("GOP surface fence pick (production method): 9 cases passed");
+
+    // Program-time global fence is returned ONLY on a Hit (cleared to 0 on every non-Hit outcome).
+    uint32_t globalAtProgram = 0xdeadbeefu;
+    f = true; n = 1000;
+    gpu.reply = {1010, 900, 905, 1, 0, {}};
+    d.pickSurfaceFence(layers, f, n, &globalAtProgram);
+    CHECK(f && n == 905 && globalAtProgram == 1010);
+    // Miss clears globalAtProgram.
+    gpu.reply = {1010, 900, 1010, 0, 0, {}};
+    f = true; n = 1000;
+    d.pickSurfaceFence(layers, f, n, &globalAtProgram);
+    CHECK(f && n == 1000 && globalAtProgram == 0);
+    // Off / NotReady / unfenced / NoPage all clear globalAtProgram.
+    globalAtProgram = 99; gpu.status = kIOReturnUnsupported;
+    f = true; n = 1000;
+    d.pickSurfaceFence(layers, f, n, &globalAtProgram);
+    CHECK(globalAtProgram == 0);
+    globalAtProgram = 99; gpu.status = kIOReturnNotReady;
+    f = true; n = 1000;
+    d.pickSurfaceFence(layers, f, n, &globalAtProgram);
+    CHECK(globalAtProgram == 0);
+    gpu.status = kIOReturnSuccess;
+    gpu.reply = {1010, 900, 905, 1, 0, {}};
+    globalAtProgram = 99; f = false; n = 0;
+    d.pickSurfaceFence(layers, f, n, &globalAtProgram);
+    CHECK(globalAtProgram == 0);
+    globalAtProgram = 99; surface.memory.pa = 0; f = true; n = 1000;
+    d.pickSurfaceFence(layers, f, n, &globalAtProgram);
+    CHECK(globalAtProgram == 0);
+    surface.memory.pa = 0x40001000;
+
+    // Flip-time checkSurfaceFence (production method):
+    auto &c = d.swapState.surfFenceCheck;
+    Job job{};
+    job.base = &surface;
+    job.fenced = true;
+    job.fence = 901;
+    // Non-Hit job (surfaceFenceGlobal == 0): provider is NOT queried, counters unchanged.
+    const unsigned callsBeforeCheck = gpu.calls;
+    d.checkSurfaceFence(job, 10);
+    CHECK(gpu.calls == callsBeforeCheck && c.early == 0 && c.advanced == 0 && c.unknown == 0);
+
+    // Advanced flip (with non-zero baseOffset): t2 == picked retired, globalAtProgram not retired.
+    job.surfaceFenceGlobal = 1000;
+    surface.baseOffset = 0x4000;
+    gpu.reply = {1005, 905, 901, 1, 0, {}};
+    d.checkSurfaceFence(job, 41);
+    CHECK(gpu.calls == callsBeforeCheck + 1 && gpu.lastName == &symbol && !gpu.lastWait && gpu.lastPa == 0x40001000 &&
+          surface.memory.lastOffset == 0x4000);
+    CHECK(c.early == 0 && c.maxDist == 0 && c.advanced == 1 && c.unknown == 0);
+    surface.baseOffset = 0;
+
+    // Both retired (neither early nor advanced nor unknown).
+    gpu.reply = {1005, 1000, 901, 1, 0, {}};
+    d.checkSurfaceFence(job, 42);
+    CHECK(c.early == 0 && c.maxDist == 0 && c.advanced == 1 && c.unknown == 0);
+
+    // Early flip: later writer 910 <= global 1000 is not retired at flip time (retired 905).
+    gpu.reply = {1005, 905, 910, 1, 0, {}};
+    d.checkSurfaceFence(job, 77);
+    CHECK(c.early == 1 && c.maxDist == 9 && c.advanced == 2 && c.unknown == 0);
+    CHECK(c.earlySwap == 77 && c.earlyPicked == 901 && c.earlyWriter == 910 && c.earlyGlobal == 1000);
+
+    // Second early flip with larger distance (30): maxDist grows, first early sample stays intact.
+    job.fence = 920; job.surfaceFenceGlobal = 1020;
+    gpu.reply = {1025, 920, 950, 1, 0, {}};
+    d.checkSurfaceFence(job, 78);
+    CHECK(c.early == 2 && c.maxDist == 30 && c.advanced == 3 && c.unknown == 0);
+    CHECK(c.earlySwap == 77 && c.earlyPicked == 901 && c.earlyWriter == 910 && c.earlyGlobal == 1000);
+
+    // Third early flip with smaller distance (2): maxDist stays 30.
+    job.fence = 920; job.surfaceFenceGlobal = 1020;
+    gpu.reply = {1025, 920, 922, 1, 0, {}};
+    d.checkSurfaceFence(job, 79);
+    CHECK(c.early == 3 && c.maxDist == 30 && c.advanced == 4 && c.unknown == 0);
+
+    // Write after globalAtProgram (1021 > 1020): not early.
+    gpu.reply = {1025, 920, 1021, 1, 0, {}};
+    d.checkSurfaceFence(job, 80);
+    CHECK(c.early == 3 && c.maxDist == 30 && c.advanced == 5 && c.unknown == 0);
+
+    // Unmatched, Off, NotReady, zero PA and missing GPU each increment unknown.
+    gpu.reply = {1025, 920, 1025, 0, 0, {}};
+    d.checkSurfaceFence(job, 81);
+    CHECK(c.unknown == 1);
+    gpu.status = kIOReturnUnsupported;
+    d.checkSurfaceFence(job, 82);
+    CHECK(c.unknown == 2);
+    gpu.status = kIOReturnNotReady;
+    d.checkSurfaceFence(job, 83);
+    CHECK(c.unknown == 3);
+    gpu.status = kIOReturnSuccess;
+    gpu.reply = {1025, 920, 920, 1, 0, {}};
+    surface.memory.pa = 0;
+    d.checkSurfaceFence(job, 84);
+    CHECK(c.unknown == 4);
+    surface.memory.pa = 0x40001000;
+    d.fGpu = nullptr;
+    d.checkSurfaceFence(job, 85);
+    CHECK(c.unknown == 5);
+    d.fGpu = &gpu;
+
+    // Wrap-around early flip (0xfffffffe -> 2, distance 4; reset period first to verify fresh sample).
+    c = {};
+    job.fence = 0xfffffffeu; job.surfaceFenceGlobal = 5u;
+    gpu.reply = {6u, 0xffffffffu, 2u, 1, 0, {}};
+    d.checkSurfaceFence(job, 99);
+    CHECK(c.early == 1 && c.maxDist == 4 && c.advanced == 1 && c.unknown == 0);
+    CHECK(c.earlySwap == 99 && c.earlyPicked == 0xfffffffeu && c.earlyWriter == 2u && c.earlyGlobal == 5u);
+
+    std::puts("GOP surface fence pick & check (production methods): 20 cases passed");
     return 0;
 }
