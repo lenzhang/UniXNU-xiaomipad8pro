@@ -1148,7 +1148,8 @@ check_options(enum option_case kind)
 }
 
 enum adjacent_case { ADJ_OK, ADJ_REVERSED, ADJ_SLOT, ADJ_LIMIT, ADJ_GAP, ADJ_SHORT,
-                     ADJ_MISALIGNED, ADJ_VOLATILE, ADJ_UNCACHED, ADJ_TOO_FAR, ADJ_BRANCH };
+                     ADJ_MISALIGNED, ADJ_VOLATILE, ADJ_UNCACHED, ADJ_TOO_FAR, ADJ_BRANCH,
+                     ADJ_MONOTONE, ADJ_PREDICATE, ADJ_LIMIT_STRADDLE, ADJ_BASE };
 
 static void
 check_adjacent(enum adjacent_case kind, unsigned n)
@@ -1199,6 +1200,243 @@ check_adjacent(enum adjacent_case kind, unsigned n)
          }
       }
    }
+   ralloc_free(b.shader);
+}
+
+static nir_def *
+make_window_guard(nir_builder *b, nir_def *bytes, nir_def *base, uint32_t enough, uint32_t span)
+{
+   return nir_iand(b, nir_uge_imm(b, bytes, enough),
+                   nir_uge(b, nir_iadd_imm(b, bytes, 0u - span), base));
+}
+
+static void
+check_adjacent_window(enum adjacent_case kind, unsigned n, unsigned variant)
+{
+   nir_builder b = fixture();
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *other_lane = nir_channel(&b, nir_load_workgroup_id(&b), 0);
+   nir_def *base = nir_imul_imm(&b, lane, 48);
+   nir_def *other_base = nir_imul_imm(&b, other_lane, 48);
+   nir_def *ubo = nir_imm_int(&b, PIANO_DIRECT_AIR_STORAGE_UBO);
+   nir_def *len = nir_load_ubo(&b, 1, 32, ubo, nir_imm_int(&b, kind == ADJ_LIMIT ? 24 : 40),
+                              .align_mul = 4, .range = 48);
+   nir_def *bytes = nir_iand_imm(&b, len, ~3u);
+   nir_def *extra = nir_ine_imm(&b, lane, 0);
+
+   uint32_t span = 4u * n;
+   uint32_t enough = kind == ADJ_SHORT ? 4u : span;
+   nir_def *guard_base = (kind == ADJ_BASE && variant == 1) ? other_base : base;
+   if (kind == ADJ_LIMIT_STRADDLE && variant == 0) {
+      span = 48;
+      enough = 48;
+   } else if (kind == ADJ_LIMIT_STRADDLE && (variant == 1 || variant == 3)) {
+      guard_base = nir_iadd_imm(&b, base, 4);
+   } else if (kind == ADJ_LIMIT_STRADDLE && variant == 2) {
+      span = 12;
+      enough = 12;
+   }
+
+   nir_def *shared_guard = make_window_guard(&b, bytes, guard_base, enough, span);
+   if (kind == ADJ_OK && variant == 2) {
+      shared_guard = nir_iand(&b, extra, shared_guard);
+   } else if (kind == ADJ_OK && variant == 3) {
+      shared_guard = nir_iand(&b, nir_uge_imm(&b, bytes, span - 4),
+                              nir_ult(&b, guard_base, nir_iadd_imm(&b, bytes, 0u - (span - 4))));
+   } else if (kind == ADJ_OK && variant == 4) {
+      nir_def *end = nir_iadd_imm(&b, guard_base, span);
+      shared_guard = nir_iand(&b, nir_uge(&b, end, guard_base), nir_uge(&b, bytes, end));
+   } else if (kind == ADJ_MONOTONE) {
+      switch (variant) {
+      case 0:
+         shared_guard = nir_ior(&b, shared_guard, extra);
+         break;
+      case 1:
+         shared_guard = nir_inot(&b, shared_guard);
+         break;
+      case 2:
+         shared_guard = nir_ixor(&b, shared_guard, extra);
+         break;
+      case 3:
+         shared_guard = nir_iand(&b, nir_uge_imm(&b, bytes, enough),
+                                 nir_ige(&b, nir_iadd_imm(&b, bytes, 0u - span), guard_base));
+         break;
+      case 4:
+         shared_guard = nir_uge(&b, bytes, nir_iadd_imm(&b, guard_base, span));
+         break;
+      default:
+         shared_guard = nir_iand(&b, nir_uge_imm(&b, bytes, enough),
+                                 nir_uge(&b, guard_base, nir_iadd_imm(&b, bytes, 0u - span)));
+         break;
+      }
+   }
+
+   nir_def *sum = nir_imm_int(&b, 0);
+   for (unsigned i = 0; i < n; ++i) {
+      uint32_t byte = kind == ADJ_REVERSED ? (n - 1 - i) * 4u : i * 4u;
+      if (kind == ADJ_GAP)
+         byte *= 2u;
+      if (kind == ADJ_MISALIGNED)
+         byte += 2u;
+      if (kind == ADJ_LIMIT_STRADDLE && variant == 0)
+         byte = 44u + i * 4u;
+      nir_def *site_base = (kind == ADJ_BASE && variant == 0 && i) ? other_base : base;
+      nir_def *off = byte ? nir_iadd_imm(&b, site_base, byte) : site_base;
+      nir_def *guard = shared_guard;
+      if (kind == ADJ_OK && variant == 1)
+         guard = make_window_guard(&b, bytes, guard_base, enough, span);
+      else if (kind == ADJ_PREDICATE && variant == 0 && i)
+         guard = nir_iand(&b, shared_guard, nir_ine_imm(&b, lane, i));
+      else if (kind == ADJ_PREDICATE && variant == 1)
+         guard = nir_iand(&b, shared_guard, i ? nir_ine_imm(&b, lane, i) : extra);
+      else if (kind == ADJ_PREDICATE && variant == 3)
+         guard = make_window_guard(&b, bytes, off, 4, 4);
+
+      if (kind == ADJ_BRANCH && i)
+         nir_push_if(&b, guard);
+      nir_def *addr = nir_bcsel(&b, guard, off, nir_imm_int(&b, 0));
+      nir_def *desc = nir_bindless_resource_ir3(&b, 32, nir_imm_int(&b, kind == ADJ_SLOT && i ? 0 : 1),
+                                               .desc_set = PIANO_DIRECT_STORAGE_SET);
+      nir_def *v = nir_load_ssbo(&b, 1, 32, desc, addr, .align_mul = 4,
+                                .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                                          (kind == ADJ_VOLATILE ? ACCESS_VOLATILE : 0));
+      if (kind == ADJ_BRANCH && i) {
+         nir_pop_if(&b, NULL);
+         sum = nir_iadd(&b, sum, nir_if_phi(&b, v, nir_imm_int(&b, 0)));
+      } else if (kind == ADJ_PREDICATE && variant == 4) {
+         sum = nir_iadd(&b, sum, v);
+      } else {
+         nir_def *res_guard = (kind == ADJ_PREDICATE && variant == 2 && i) ? extra : guard;
+         sum = nir_iadd(&b, sum, nir_bcsel(&b, res_guard, v, nir_imm_int(&b, 0)));
+      }
+   }
+   nir_store_shared(&b, sum, nir_imm_int(&b, 0), .align_mul = 4);
+   uint8_t prefix[PIANO_DIRECT_BINDINGS] = {0};
+   bool joined = join_adjacent_words(b.shader, kind == ADJ_UNCACHED ? 1 : 5, prefix);
+   nir_validate_shader(b.shader, "adjacent window");
+   if (kind == ADJ_LIMIT_STRADDLE && (variant == 2 || variant == 3)) {
+      /* Guard proves only three of the four dwords; the straddling word must
+       * stay scalar and never widen into a v4 load. */
+      CHECK(joined);
+      CHECK(prefix[2] == 3);
+      nir_opt_dce(b.shader);
+      CHECK(count_ops(&b, nir_intrinsic_load_ssbo) == 2);
+      unsigned v3 = 0, v1 = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_ssbo) {
+               CHECK(intr->def.num_components != 4);
+               v3 += intr->def.num_components == 3;
+               v1 += intr->def.num_components == 1;
+            }
+         }
+      }
+      CHECK(v3 == 1 && v1 == 1);
+      ralloc_free(b.shader);
+      return;
+   }
+   bool expect = kind <= ADJ_REVERSED;
+   CHECK(joined == expect);
+   CHECK(prefix[2] == (expect ? n : 0));
+   nir_opt_dce(b.shader);
+   CHECK(count_ops(&b, nir_intrinsic_load_ssbo) == (expect ? 1 : n));
+   if (expect) {
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_ssbo) {
+               CHECK(intr->def.num_components == n);
+               nir_def *a = intr->src[1].ssa;
+               CHECK(tile_operand(a, nir_op_bcsel, 1) == base &&
+                     air_literal(tile_operand(a, nir_op_bcsel, 2), 0));
+            }
+         }
+      }
+   }
+   ralloc_free(b.shader);
+}
+
+static void
+check_adjacent_bvh_node(unsigned mode)
+{
+   static const unsigned order_fwd[12] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+   static const unsigned order_rev[12] = {11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0};
+   static const unsigned order_mix[12] = {1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10};
+   const unsigned *order = mode == 1 ? order_rev : mode == 2 ? order_mix : order_fwd;
+
+   nir_builder b = fixture();
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *base = nir_imul_imm(&b, lane, 48);
+   nir_def *ubo = nir_imm_int(&b, PIANO_DIRECT_AIR_STORAGE_UBO);
+   nir_def *len = nir_load_ubo(&b, 1, 32, ubo, nir_imm_int(&b, 40), .align_mul = 4, .range = 48);
+   nir_def *bytes = nir_iand_imm(&b, len, ~3u);
+   nir_def *guard = make_window_guard(&b, bytes, base, 48, 48);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *desc = nir_bindless_resource_ir3(&b, 32, nir_imm_int(&b, 1),
+                                            .desc_set = PIANO_DIRECT_STORAGE_SET);
+
+   nir_if *branch = mode == 3 ? nir_push_if(&b, guard) : NULL;
+   nir_def *sum = zero;
+   for (unsigned i = 0; i < 12; ++i) {
+      uint32_t byte = order[i] * 4u;
+      nir_def *off = byte ? nir_iadd_imm(&b, base, byte) : base;
+      nir_def *v;
+      if (mode == 3) {
+         nir_def *wg = make_window_guard(&b, bytes, off, 4, 4);
+         nir_def *addr = nir_bcsel(&b, wg, off, zero);
+         nir_def *raw = nir_load_ssbo(&b, 1, 32, desc, addr, .align_mul = 4,
+                                      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         v = nir_bcsel(&b, wg, raw, zero);
+      } else if (mode == 4) {
+         nir_def *inner = nir_bcsel(&b, guard, off, zero);
+         nir_def *inb = make_window_guard(&b, len, inner, 4, 4);
+         nir_def *safe = nir_bcsel(&b, inb, inner, zero);
+         nir_def *raw = nir_load_ssbo(&b, 1, 32, desc, safe, .align_mul = 4,
+                                      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         v = nir_bcsel(&b, guard, nir_bcsel(&b, inb, raw, zero), zero);
+      } else {
+         nir_def *addr = nir_bcsel(&b, guard, off, zero);
+         nir_def *raw = nir_load_ssbo(&b, 1, 32, desc, addr, .align_mul = 4,
+                                      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         v = nir_bcsel(&b, guard, raw, zero);
+      }
+      sum = nir_ixor(&b, sum, v);
+   }
+   if (branch) {
+      nir_pop_if(&b, branch);
+      sum = nir_if_phi(&b, sum, zero);
+   }
+   nir_store_shared(&b, sum, zero, .align_mul = 4);
+
+   uint8_t prefix[PIANO_DIRECT_BINDINGS] = {0};
+   CHECK(join_adjacent_words(b.shader, 5, prefix));
+   CHECK(prefix[2] == 4);
+   nir_validate_shader(b.shader, "adjacent bvh node");
+   nir_opt_dce(b.shader);
+   CHECK(count_ops(&b, nir_intrinsic_load_ssbo) == 3);
+   unsigned seen = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_ssbo)
+            continue;
+         CHECK(intr->def.num_components == 4);
+         nir_def *off = mode == 3 ? intr->src[1].ssa : tile_operand(intr->src[1].ssa, nir_op_bcsel, 1);
+         nir_def *got_base = NULL;
+         uint32_t got_byte = UINT32_MAX;
+         CHECK(air_base_offset(off, &got_base, &got_byte) && got_base == base);
+         CHECK(got_byte == 0 || got_byte == 16 || got_byte == 32);
+         seen |= 1u << (got_byte / 16);
+      }
+   }
+   CHECK(seen == 7u);
    ralloc_free(b.shader);
 }
 
@@ -2784,6 +3022,26 @@ int main(void)
    check_adjacent(ADJ_OK, 3);
    check_adjacent(ADJ_OK, 4);
    check_adjacent(ADJ_REVERSED, 4);
+   for (unsigned v = 0; v <= 4; ++v)
+      for (unsigned n = 2; n <= 4; ++n)
+         check_adjacent_window(ADJ_OK, n, v);
+   for (unsigned n = 2; n <= 4; ++n)
+      check_adjacent_window(ADJ_REVERSED, n, 0);
+   for (enum adjacent_case kind = ADJ_SLOT; kind <= ADJ_BRANCH; ++kind)
+      if (kind != ADJ_TOO_FAR)
+         check_adjacent_window(kind, 4, 0);
+   for (unsigned v = 0; v <= 5; ++v)
+      check_adjacent_window(ADJ_MONOTONE, 4, v);
+   for (unsigned v = 0; v <= 4; ++v)
+      check_adjacent_window(ADJ_PREDICATE, 4, v);
+   check_adjacent_window(ADJ_LIMIT_STRADDLE, 4, 0);
+   check_adjacent_window(ADJ_LIMIT_STRADDLE, 2, 1);
+   check_adjacent_window(ADJ_LIMIT_STRADDLE, 4, 2);
+   check_adjacent_window(ADJ_LIMIT_STRADDLE, 4, 3);
+   check_adjacent_window(ADJ_BASE, 4, 0);
+   check_adjacent_window(ADJ_BASE, 4, 1);
+   for (unsigned mode = 0; mode <= 4; ++mode)
+      check_adjacent_bvh_node(mode);
    check_half_rounding(nir_op_fadd, 1, 0x1p-11f, true, true, true);
    check_half_rounding(nir_op_fadd, 0x1.004p0f, 0x1p-11f, false, true, true);
    check_half_rounding(nir_op_fadd, 1, 0x1.001p-11f, true, false, false);

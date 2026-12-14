@@ -385,7 +385,7 @@ air_window_guard(nir_def *guard, unsigned slot, nir_def *base, uint32_t byte,
 
       nir_def *gbase;
       uint32_t gbyte;
-      if (!air_base_offset(check, &gbase, &gbyte) || gbase != base)
+      if (span < 8 || !air_base_offset(check, &gbase, &gbyte) || gbase != base)
          continue;
       uint64_t end = (uint64_t)gbyte + span;
       if (gbyte > byte || (uint64_t)byte + 4 > end)
