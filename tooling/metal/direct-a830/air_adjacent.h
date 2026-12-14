@@ -100,29 +100,36 @@ struct air_word {
    nir_def *guard;
 };
 
-static bool
-air_constant_word(nir_intrinsic_instr *load, uint32_t cached, struct air_word *out)
+static int
+air_cached_slot(nir_intrinsic_instr *load, uint32_t cached)
 {
    if (load->intrinsic != nir_intrinsic_load_ssbo || load->def.bit_size != 32 ||
        load->def.num_components != 1 || nir_intrinsic_offset_shift(load) ||
        nir_intrinsic_access(load) != (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER) ||
        nir_intrinsic_align_mul(load) < 4 || (nir_intrinsic_align_offset(load) & 3) ||
        !nir_def_is_intrinsic(load->src[0].ssa))
-      return false;
+      return -1;
    nir_intrinsic_instr *desc = nir_def_as_intrinsic(load->src[0].ssa);
    uint32_t idx;
    if (desc->intrinsic != nir_intrinsic_bindless_resource_ir3 ||
        nir_intrinsic_desc_set(desc) != PIANO_DIRECT_STORAGE_SET ||
        !tile_literal(desc->src[0].ssa, &idx) || idx >= util_bitcount(cached))
-      return false;
+      return -1;
    while (idx--)
       cached &= cached - 1;
    unsigned slot = ffs(cached) - 1;
-   if (slot >= PIANO_DIRECT_BINDINGS)
+   return slot < PIANO_DIRECT_BINDINGS ? (int)slot : -1;
+}
+
+static bool
+air_constant_word(nir_intrinsic_instr *load, uint32_t cached, struct air_word *out)
+{
+   int slot = air_cached_slot(load, cached);
+   if (slot < 0)
       return false;
    nir_def *address = load->src[1].ssa;
    if (air_literal(address, 0)) {
-      *out = (struct air_word){load, slot, 0, NULL};
+      *out = (struct air_word){load, (unsigned)slot, 0, NULL};
       return true;
    }
 
@@ -147,10 +154,417 @@ air_constant_word(nir_intrinsic_instr *load, uint32_t cached, struct air_word *o
           !air_literal(tile_operand(fits, nir_op_uge, 1), byte))
          return false;
    }
-   if (air_size_slot(bytes) != (int)slot)
+   if (air_size_slot(bytes) != slot)
       return false;
-   *out = (struct air_word){load, slot, byte, guard};
+   *out = (struct air_word){load, (unsigned)slot, byte, guard};
    return true;
+}
+
+/* Match a guarded runtime-base dword load whose guard proves a monotone,
+ * wrap-free byte window [limit_lo, limit_end) on the same descriptor slot
+ * and runtime base SSA. False lanes fall back to word zero, so every
+ * consumer must mask the result with the same guard unless an enclosing
+ * then-branch already proves the window for every executing lane. */
+struct air_window {
+   nir_intrinsic_instr *load;
+   nir_def *base, *guard, *replace;
+   unsigned slot;
+   uint32_t byte, limit_lo, enough, span;
+   uint64_t limit_end;
+   bool raw_size, strict_ult, pure_guard, dom_guard;
+};
+
+static uint32_t
+air_zero_low_bits(nir_def *def)
+{
+   uint32_t k;
+   if (tile_literal(tile_operand(def, nir_op_ishl, 1), &k) && k < 32)
+      return k ? (1u << k) - 1u : 0u;
+   for (unsigned i = 0; i < 2; ++i) {
+      if (tile_literal(tile_operand(def, nir_op_imul, i), &k) && k)
+         return (k & (0u - k)) - 1u;
+      if (tile_literal(tile_operand(def, nir_op_iand, i), &k))
+         return ~k;
+   }
+   return 0;
+}
+
+static bool
+air_base_offset(nir_def *expr, nir_def **base, uint32_t *byte)
+{
+   if (!expr || expr->bit_size != 32 || expr->num_components != 1)
+      return false;
+   uint64_t total = 0;
+   nir_def *cur = expr;
+   for (unsigned depth = 0; depth < 4; ++depth) {
+      nir_def *next = NULL;
+      uint32_t c = 0;
+      if (nir_def_is_alu(cur)) {
+         nir_op op = nir_def_as_alu(cur)->op;
+         if (op == nir_op_iadd) {
+            for (unsigned i = 0; i < 2; ++i) {
+               if (tile_literal(tile_operand(cur, nir_op_iadd, i), &c)) {
+                  next = tile_operand(cur, nir_op_iadd, 1 - i);
+                  break;
+               }
+            }
+         } else if (op == nir_op_ior) {
+            for (unsigned i = 0; i < 2; ++i) {
+               if (tile_literal(tile_operand(cur, nir_op_ior, i), &c)) {
+                  nir_def *cand = tile_operand(cur, nir_op_ior, 1 - i);
+                  if (cand && !(c & ~air_zero_low_bits(cand))) {
+                     next = cand;
+                     break;
+                  }
+               }
+            }
+         }
+      }
+      if (!next || total + c > UINT32_MAX)
+         break;
+      total += c;
+      cur = next;
+   }
+   if (total % 4 || nir_def_is_const(cur))
+      return false;
+   *base = cur;
+   *byte = (uint32_t)total;
+   return true;
+}
+
+static bool
+air_limit_kind(nir_def *lim, unsigned slot, bool *raw_size)
+{
+   if (air_size_slot(lim) == (int)slot) {
+      *raw_size = false;
+      return true;
+   }
+   if (air_raw_slot(lim) == (int)slot) {
+      *raw_size = true;
+      return true;
+   }
+   return false;
+}
+
+static bool
+air_result_masked(nir_def *value, nir_def *guard)
+{
+   bool seen = false;
+   nir_foreach_use_including_if(src, value) {
+      if (nir_src_is_if(src) || nir_src_use_instr(src)->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *sel = nir_instr_as_alu(nir_src_use_instr(src));
+      if (sel->op != nir_op_bcsel || sel->def.num_components != 1 ||
+          src != &sel->src[1].src || tile_operand(&sel->def, nir_op_bcsel, 0) != guard)
+         return false;
+      seen = true;
+   }
+   return seen;
+}
+
+static bool
+air_window_guard(nir_def *guard, unsigned slot, nir_def *base, uint32_t byte,
+                 struct air_window *out)
+{
+   if (!guard || guard->bit_size != 1 || guard->num_components != 1)
+      return false;
+   nir_def *conj[16], *stack[16];
+   unsigned nconj = 0, sp = 0;
+   stack[sp++] = guard;
+   while (sp) {
+      nir_def *cur = stack[--sp];
+      nir_def *lhs = tile_operand(cur, nir_op_iand, 0);
+      nir_def *rhs = tile_operand(cur, nir_op_iand, 1);
+      if (lhs && rhs && sp + 2 <= ARRAY_SIZE(stack) && nconj + sp + 2 <= ARRAY_SIZE(conj)) {
+         stack[sp++] = rhs;
+         stack[sp++] = lhs;
+      } else if (nconj < ARRAY_SIZE(conj)) {
+         conj[nconj++] = cur;
+      } else {
+         return false;
+      }
+   }
+
+   uint32_t enough_bytes = 0, enough_raw = 0;
+   uint32_t exact_bytes = 0, exact_raw = 0;
+   for (unsigned i = 0; i < nconj; ++i) {
+      nir_def *lim = tile_operand(conj[i], nir_op_uge, 0);
+      uint32_t e = 0;
+      if (lim && tile_literal(tile_operand(conj[i], nir_op_uge, 1), &e)) {
+         bool raw = false;
+         if (air_limit_kind(lim, slot, &raw)) {
+            enough_raw = MAX2(enough_raw, e);
+            enough_bytes = MAX2(enough_bytes, raw ? (e & ~3u) : e);
+            if (raw)
+               exact_raw = MAX2(exact_raw, e);
+            else
+               exact_bytes = MAX2(exact_bytes, e);
+         }
+      } else if (tile_literal(tile_operand(conj[i], nir_op_ult, 0), &e) && e < UINT32_MAX) {
+         lim = tile_operand(conj[i], nir_op_ult, 1);
+         bool raw = false;
+         if (air_limit_kind(lim, slot, &raw)) {
+            uint32_t min_e = e + 1;
+            enough_raw = MAX2(enough_raw, min_e);
+            enough_bytes = MAX2(enough_bytes, raw ? (min_e & ~3u) : min_e);
+            if (raw)
+               exact_raw = MAX2(exact_raw, min_e);
+            else
+               exact_bytes = MAX2(exact_bytes, min_e);
+         }
+      }
+   }
+
+   bool found = false;
+   for (unsigned i = 0; i < nconj; ++i) {
+      nir_def *c = conj[i];
+      bool strict = false, raw = false;
+      nir_def *last = NULL, *check = NULL;
+      if ((last = tile_operand(c, nir_op_uge, 0)) != NULL &&
+          (check = tile_operand(c, nir_op_uge, 1)) != NULL) {
+         strict = false;
+      } else if ((check = tile_operand(c, nir_op_ult, 0)) != NULL &&
+                 (last = tile_operand(c, nir_op_ult, 1)) != NULL) {
+         strict = true;
+      } else {
+         continue;
+      }
+
+      nir_def *lim = NULL;
+      uint32_t neg_w = 0, span = 0;
+      for (unsigned k = 0; k < 2; ++k) {
+         if (tile_literal(tile_operand(last, nir_op_iadd, k), &neg_w) && neg_w) {
+            nir_def *cand = tile_operand(last, nir_op_iadd, 1 - k);
+            if (cand && air_limit_kind(cand, slot, &raw)) {
+               lim = cand;
+               break;
+            }
+         }
+      }
+      if (lim) {
+         uint32_t d = 0u - neg_w;
+         uint32_t min_lim = raw ? enough_raw : enough_bytes;
+         if (min_lim < d)
+            continue;
+         if (!strict) {
+            span = d;
+         } else if (!raw && !(d % 4) && (air_zero_low_bits(base) & 3u) == 3u &&
+                    d <= UINT32_MAX - 4) {
+            span = d + 4;
+         } else if (d < UINT32_MAX) {
+            span = d + 1;
+         } else {
+            continue;
+         }
+      } else if (!strict && air_limit_kind(last, slot, &raw)) {
+         nir_def *inner = NULL;
+         uint32_t w = 0;
+         for (unsigned k = 0; k < 2; ++k) {
+            if (tile_literal(tile_operand(check, nir_op_iadd, k), &w) && w) {
+               inner = tile_operand(check, nir_op_iadd, 1 - k);
+               break;
+            }
+         }
+         if (!inner)
+            continue;
+         bool nowrap = false;
+         for (unsigned j = 0; j < nconj; ++j) {
+            if (tile_operand(conj[j], nir_op_uge, 0) == check &&
+                tile_operand(conj[j], nir_op_uge, 1) == inner) {
+               nowrap = true;
+               break;
+            }
+         }
+         if (!nowrap)
+            continue;
+         check = inner;
+         span = w;
+      } else {
+         continue;
+      }
+
+      nir_def *gbase;
+      uint32_t gbyte;
+      if (!air_base_offset(check, &gbase, &gbyte) || gbase != base)
+         continue;
+      uint64_t end = (uint64_t)gbyte + span;
+      if (gbyte > byte || (uint64_t)byte + 4 > end)
+         continue;
+      if (!found || end > out->limit_end) {
+         uint32_t exact = raw ? exact_raw : exact_bytes;
+         out->limit_lo = gbyte;
+         out->limit_end = end;
+         out->enough = raw ? enough_raw : enough_bytes;
+         out->span = span;
+         out->raw_size = raw;
+         out->strict_ult = strict;
+         out->pure_guard = (nconj == 2 && lim != NULL && exact == out->enough);
+         found = true;
+      }
+   }
+   return found;
+}
+
+static bool
+air_pure_word_guard(nir_def *guard, unsigned slot, nir_def *offset, bool dom_raw)
+{
+   if (!guard || guard->bit_size != 1 || guard->num_components != 1)
+      return false;
+   if (tile_operand(guard, nir_op_ult, 0) == offset) {
+      nir_def *lim = tile_operand(guard, nir_op_ult, 1);
+      bool raw = false;
+      return air_limit_kind(lim, slot, &raw) && (raw || !dom_raw);
+   }
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_def *enough = tile_operand(guard, nir_op_iand, i);
+      nir_def *fits = tile_operand(guard, nir_op_iand, 1 - i);
+      if (!enough || !fits)
+         continue;
+      nir_def *lim = tile_operand(enough, nir_op_uge, 0);
+      nir_def *last = tile_operand(fits, nir_op_uge, 0);
+      bool raw = false;
+      if (!lim || !air_literal(tile_operand(enough, nir_op_uge, 1), 4) ||
+          !air_limit_kind(lim, slot, &raw) || (!raw && dom_raw) ||
+          tile_operand(fits, nir_op_uge, 1) != offset)
+         continue;
+      for (unsigned k = 0; k < 2; ++k) {
+         if (tile_operand(last, nir_op_iadd, k) == lim &&
+             air_literal(tile_operand(last, nir_op_iadd, 1 - k), ~3u))
+            return true;
+      }
+   }
+   return false;
+}
+
+static nir_def *
+air_enclosing_window(nir_block *block, unsigned slot, nir_def *base, uint32_t byte,
+                     struct air_window *out)
+{
+   for (nir_cf_node *node = &block->cf_node;
+        node->parent && node->parent->type != nir_cf_node_function;
+        node = node->parent) {
+      if (node->parent->type != nir_cf_node_if)
+         continue;
+      nir_if *branch = nir_cf_node_as_if(node->parent);
+      bool in_then = false;
+      foreach_list_typed(nir_cf_node, child, node, &branch->then_list) {
+         if (child == node) {
+            in_then = true;
+            break;
+         }
+      }
+      if (in_then && air_window_guard(branch->condition.ssa, slot, base, byte, out))
+         return branch->condition.ssa;
+   }
+   return NULL;
+}
+
+static bool
+air_window_word(nir_intrinsic_instr *load, uint32_t cached, struct air_window *out)
+{
+   int slot = air_cached_slot(load, cached);
+   if (slot < 0)
+      return false;
+   nir_def *address = load->src[1].ssa;
+   nir_def *replace = NULL;
+
+   /* Unwrap Direct's redundant four-byte storage check around a masked
+    * runtime address when tile_reads selected address clamping. */
+   nir_def *outer_guard = tile_operand(address, nir_op_bcsel, 0);
+   nir_def *inner_addr = tile_operand(address, nir_op_bcsel, 1);
+   if (outer_guard && inner_addr && air_literal(tile_operand(address, nir_op_bcsel, 2), 0) &&
+       tile_operand(inner_addr, nir_op_bcsel, 0) &&
+       air_pure_word_guard(outer_guard, (unsigned)slot, inner_addr, true) &&
+       air_result_guard(&load->def) == outer_guard) {
+      nir_foreach_use(use, &load->def) {
+         nir_alu_instr *sel = nir_instr_as_alu(nir_src_use_instr(use));
+         if (sel->def.num_components == 1 && sel->instr.block == load->instr.block) {
+            address = inner_addr;
+            replace = &sel->def;
+         }
+         break;
+      }
+   }
+
+   nir_def *guard = tile_operand(address, nir_op_bcsel, 0);
+   nir_def *offset = tile_operand(address, nir_op_bcsel, 1);
+   if (guard && offset && air_literal(tile_operand(address, nir_op_bcsel, 2), 0)) {
+      nir_def *base;
+      uint32_t byte;
+      if (!air_base_offset(offset, &base, &byte))
+         return false;
+      nir_def *value = replace ? replace : &load->def;
+      struct air_window cand = {0};
+      if (air_window_guard(guard, (unsigned)slot, base, byte, &cand) &&
+          air_result_masked(value, guard)) {
+         cand.load = load;
+         cand.base = base;
+         cand.guard = guard;
+         cand.replace = replace;
+         cand.slot = (unsigned)slot;
+         cand.byte = byte;
+         cand.dom_guard = false;
+         *out = cand;
+         return true;
+      }
+      if (!replace) {
+         nir_def *dom = air_enclosing_window(load->instr.block, (unsigned)slot, base, byte, &cand);
+         if (dom && air_pure_word_guard(guard, (unsigned)slot, offset, cand.raw_size)) {
+            nir_def *sel_def = NULL;
+            if (air_result_guard(&load->def) == guard) {
+               nir_foreach_use(use, &load->def) {
+                  nir_alu_instr *sel = nir_instr_as_alu(nir_src_use_instr(use));
+                  if (sel->def.num_components == 1 && sel->instr.block == load->instr.block)
+                     sel_def = &sel->def;
+                  break;
+               }
+            }
+            cand.load = load;
+            cand.base = base;
+            cand.guard = dom;
+            cand.replace = sel_def;
+            cand.slot = (unsigned)slot;
+            cand.byte = byte;
+            cand.dom_guard = true;
+            *out = cand;
+            return true;
+         }
+      }
+      return false;
+   }
+
+   if (replace)
+      return false;
+   nir_def *base;
+   uint32_t byte;
+   struct air_window cand = {0};
+   if (!air_base_offset(address, &base, &byte))
+      return false;
+   nir_def *dom = air_enclosing_window(load->instr.block, (unsigned)slot, base, byte, &cand);
+   if (!dom)
+      return false;
+   cand.load = load;
+   cand.base = base;
+   cand.guard = dom;
+   cand.replace = NULL;
+   cand.slot = (unsigned)slot;
+   cand.byte = byte;
+   cand.dom_guard = true;
+   *out = cand;
+   return true;
+}
+
+static bool
+air_same_guard(const struct air_window *a, const struct air_window *b)
+{
+   if (a->dom_guard != b->dom_guard)
+      return false;
+   if (a->guard == b->guard)
+      return true;
+   return a->pure_guard && b->pure_guard &&
+          a->raw_size == b->raw_size && a->strict_ult == b->strict_ult &&
+          a->enough == b->enough && a->span == b->span &&
+          a->limit_lo == b->limit_lo && a->limit_end == b->limit_end;
 }
 
 /* Keep runs in one basic block. Use the earliest descriptor so the new
@@ -164,12 +578,18 @@ join_adjacent_words(nir_shader *nir, uint32_t cached, uint8_t *prefix)
    bool progress = false;
    nir_foreach_block(block, impl) {
       struct air_word words[64];
-      unsigned count = 0;
+      struct air_window runtime[64];
+      unsigned count = 0, rcount = 0;
       nir_foreach_instr(instr, block) {
-         if (instr->type == nir_instr_type_intrinsic &&
-             air_constant_word(nir_instr_as_intrinsic(instr), cached, &words[count]) &&
-             ++count == ARRAY_SIZE(words))
-            break;
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (count < ARRAY_SIZE(words) && air_constant_word(intr, cached, &words[count])) {
+            ++count;
+         } else if (rcount < ARRAY_SIZE(runtime) &&
+                    air_window_word(intr, cached, &runtime[rcount])) {
+            ++rcount;
+         }
       }
       /* Prefer the widest runs even when fields were read backwards. */
       for (unsigned width = 4; width >= 2; --width) {
@@ -212,6 +632,71 @@ join_adjacent_words(nir_shader *nir, uint32_t cached, uint8_t *prefix)
                run[k]->load = NULL;
             }
             progress = true;
+         }
+
+         /* Join guarded runtime-base runs starting from the lowest unconsumed
+          * word of each contiguous group so scrambled order stays aligned. */
+         bool merged = true;
+         while (merged) {
+            merged = false;
+            for (unsigned i = 0; i < rcount; ++i) {
+               if (!runtime[i].load)
+                  continue;
+               uint64_t start = runtime[i].byte;
+               if (start < runtime[i].limit_lo || start + 4ull * width > runtime[i].limit_end)
+                  continue;
+               bool has_prev = false;
+               for (unsigned j = 0; j < rcount; ++j) {
+                  if (runtime[j].load && runtime[j].slot == runtime[i].slot &&
+                      runtime[j].base == runtime[i].base &&
+                      (uint64_t)runtime[j].byte + 4ull == start &&
+                      runtime[j].limit_lo == runtime[i].limit_lo &&
+                      runtime[j].limit_end == runtime[i].limit_end &&
+                      air_same_guard(&runtime[i], &runtime[j])) {
+                     has_prev = true;
+                     break;
+                  }
+               }
+               if (has_prev)
+                  continue;
+               struct air_window *run[4] = {&runtime[i]};
+               unsigned n = 1, first = i;
+               for (; n < width; ++n) {
+                  for (unsigned j = 0; j < rcount; ++j) {
+                     if (runtime[j].load && runtime[j].slot == runtime[i].slot &&
+                         runtime[j].base == runtime[i].base &&
+                         (uint64_t)runtime[j].byte == start + 4ull * n &&
+                         air_same_guard(&runtime[i], &runtime[j])) {
+                        first = MIN2(first, j);
+                        run[n] = &runtime[j];
+                        break;
+                     }
+                  }
+                  if (!run[n])
+                     break;
+               }
+               if (n < width)
+                  continue;
+               unsigned slot = runtime[i].slot;
+               prefix[slot] = MAX2(prefix[slot], n);
+               b.cursor = nir_before_instr(&runtime[first].load->instr);
+               nir_def *off = runtime[i].byte ? nir_iadd_imm(&b, runtime[i].base, runtime[i].byte)
+                                              : runtime[i].base;
+               nir_def *addr = runtime[i].dom_guard
+                                  ? off
+                                  : nir_bcsel(&b, runtime[first].guard, off, nir_imm_int(&b, 0));
+               nir_def *vec = nir_load_ssbo(&b, n, 32, runtime[first].load->src[0].ssa, addr,
+                                            .align_mul = 4,
+                                            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+               for (unsigned k = 0; k < n; ++k) {
+                  nir_def *value = run[k]->replace ? run[k]->replace : &run[k]->load->def;
+                  nir_def_rewrite_uses(value, nir_channel(&b, vec, k));
+                  run[k]->load = NULL;
+               }
+               progress = true;
+               merged = true;
+               break;
+            }
          }
       }
    }
