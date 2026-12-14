@@ -533,19 +533,158 @@ void testHardFaults()
   expectHardFallback(sensors, A830QualBoardHot);
 }
 
+// The soft die ladder enters on the filtered value (gpu-soft-ladder, 2026-12-15): from a settled 706 the filter crosses 950*16 on
+// the 7th tick of 999 and the first step lands on that tick, never on the first raw sample; the 500 ms cadence puts the next steps
+// 5 ticks apart, on ticks whose raw is already 949 (the filter alone holds the ladder). 14 -> 13 -> 12 -> 11 as before.
 void testFilteredDieStep()
 {
   boot();
   Sensors sensors;
   sensors.warmup(22000);
+  expectThermalVote(14);
   sensors.die = 999;
-  for (unsigned i = 0; i < 10; ++i) sensors.tick();
-  expectThermalVote(12);
+  for (unsigned tick = 1; tick <= 6; ++tick) {
+    sensors.tick();
+    CHECK(guard.thermal().filter16 < 950 * 16 && guard.thermal().step == 14 && !guard.thermal().downs && guard.high());
+  }
+  sensors.tick();  // tick 7: the filter reaches 15360 and steps
+  CHECK(guard.thermal().raw == 999 && guard.thermal().filter16 >= 950 * 16 && guard.thermal().downs == 1);
+  CHECK(guard.thermal().step == 13 && guard.high());
+  expectThermalVote(13);
+  for (unsigned tick = 8; tick <= 10; ++tick) {
+    sensors.tick();
+    CHECK(guard.thermal().step == 13 && guard.thermal().downs == 1);
+  }
   sensors.die = 949;
-  sensors.tick();
+  sensors.tick();  // tick 11: raw under the line, the filter still over it, 400 ms since the step
+  CHECK(guard.thermal().raw < 950 && guard.thermal().filter16 >= 950 * 16 && guard.thermal().downs == 1);
+  sensors.tick();  // tick 12: 500 ms since the step, the filtered value alone steps down
   CHECK(guard.thermal().raw < 950 && guard.thermal().filter16 >= 950 * 16);
-  CHECK(guard.thermal().downs == 3 && guard.high());
+  CHECK(guard.thermal().downs == 2 && guard.thermal().step == 12 && guard.high());
+  expectThermalVote(12);
+  for (unsigned tick = 13; tick <= 17; ++tick) {
+    sensors.tick();
+    CHECK(guard.thermal().step == (tick == 17 ? 11 : 12) && guard.thermal().filter16 >= 950 * 16 && guard.high());
+  }
+  CHECK(guard.thermal().downs == 3 && guard.thermal().raw < 950);
   expectThermalVote(11);
+}
+
+// gpu-soft-ladder (2026-12-15, the GB 7.1 Metal clock-residency analysis, item #4): the fullopp soft die ladder enters on the
+// filtered value alone and the filter rounds toward its target. Across the four runs' 904 GS samples the filter never reached
+// 95.0 C (max 94.8 C), yet a 100-200 ms raw spike at 95-98 C dropped a level, and the 2 s filtered release then held it there.
+//   - a 1-tick and a 2-tick spike of 97.2 C from a settled 92.0 C peak at 93.3 / 94.3 C in the filter: no step, no exit;
+//   - 3 consecutive ticks (300 ms) cross 95.0 C in the filter, and the step lands on that tick;
+//   - a sustained 95.0 C converges to 950*16 exactly (the truncating update froze at 15197) 8 ticks after a settled 94.9 C, the
+//     step lands on that tick, then one level per 500 ms;
+//   - a sustained 90.0 C converges to 900*16 exactly (the old update froze at 14403, above the release line) and the ladder
+//     recovers after the 2 s dwell;
+//   - the hard exits stay raw: one sample of 100.0 C is the guard exit, one of 105.0 C the halt.
+void testSoftLadderFiltered()
+{
+  const auto settle = [](Sensors &s, int16_t die, unsigned ticks) {
+    s.die = die;
+    for (unsigned i = 0; i < ticks; ++i) {
+      if (i % 50 == 0) s.refreshAdc(22000);  // the ADC round every 5 s as in warmup: the board inputs stay fresh
+      s.tick();
+    }
+  };
+  const auto coolAt14 = [&] {
+    CHECK(guard.thermal().step == 14 && !guard.thermal().downs && !guard.reason() && guard.high());
+    expectThermalVote(14);
+  };
+  // 1. a transient spike never steps the ladder
+  boot();
+  Sensors sensors;
+  sensors.warmup(22000);
+  coolAt14();
+  settle(sensors, 920, 40);
+  CHECK(guard.thermal().filter16 == 920 * 16);  // settled: the filter converges to 920*16
+  coolAt14();
+  settle(sensors, 972, 1);
+  CHECK(guard.thermal().filter16 == 14928);  // 93.3 C in the filter
+  coolAt14();
+  settle(sensors, 920, 40);
+  CHECK(guard.thermal().filter16 == 920 * 16);
+  coolAt14();
+  settle(sensors, 972, 2);
+  CHECK(guard.thermal().filter16 == 15084);  // 94.3 C in the filter
+  coolAt14();
+  settle(sensors, 920, 40);
+  CHECK(guard.thermal().filter16 == 920 * 16);
+  coolAt14();
+  settle(sensors, 972, 1);
+  settle(sensors, 920, 1);
+  settle(sensors, 972, 1);
+  CHECK(guard.thermal().filter16 == 15045);  // 94.0 C: a spike, a cool tick, a spike
+  coolAt14();
+  settle(sensors, 920, 40);
+  CHECK(guard.thermal().filter16 == 920 * 16);
+  coolAt14();
+  // 2. a sustained hotspot crosses the filter on its third tick and the step lands on it
+  settle(sensors, 972, 2);
+  CHECK(guard.thermal().filter16 == 15084 && guard.thermal().step == 14 && !guard.thermal().downs && !guard.reason());
+  sensors.tick();
+  CHECK(guard.thermal().filter16 >= 950 * 16 && guard.thermal().step == 13 && guard.thermal().downs == 1 && guard.high());
+  expectThermalVote(13);
+  // separately, from a settled 94.9 C: a sustained 95.0 C reaches 950*16 exactly at tick 8, the step on that tick, then every 500 ms
+  boot();
+  sensors = {};
+  sensors.warmup(22000);
+  coolAt14();
+  settle(sensors, 949, 40);
+  CHECK(guard.thermal().filter16 == 949 * 16 && guard.thermal().downs == 0);
+  coolAt14();
+  settle(sensors, 950, 7);
+  CHECK(guard.thermal().filter16 == 15199 && guard.thermal().downs == 0);
+  coolAt14();
+  sensors.tick();  // tick 8: 950*16 exactly, the step on it
+  CHECK(guard.thermal().filter16 == 950 * 16 && guard.thermal().step == 13 && guard.thermal().downs == 1 && guard.high());
+  expectThermalVote(13);
+  settle(sensors, 950, 4);
+  CHECK(guard.thermal().step == 13 && guard.thermal().downs == 1);
+  expectThermalVote(13);
+  sensors.tick();  // tick 13: 500 ms after the step
+  CHECK(guard.thermal().step == 12 && guard.thermal().downs == 2 && guard.high());
+  expectThermalVote(12);
+  // 3. an exact 90.0 C converges to 900*16 exactly: the release line is reached (14403 never was), then the 2 s dwell
+  boot();
+  sensors = {};
+  sensors.warmup(22000);
+  settle(sensors, 949, 40);
+  settle(sensors, 950, 8);
+  const unsigned ups = guard.thermal().ups;  // the climb's own steps: the recovery below is exactly one more
+  CHECK(guard.thermal().filter16 == 950 * 16 && guard.thermal().step == 13 && guard.thermal().downs == 1 && guard.thermal().ups == ups);
+  settle(sensors, 900, 20);
+  CHECK(guard.thermal().filter16 == 14401 && guard.thermal().step == 13 && !guard.thermal().coolSince && guard.thermal().ups == ups);
+  expectThermalVote(13);
+  sensors.tick();  // tick 21: 900*16 exactly, the cooling dwell starts
+  CHECK(guard.thermal().filter16 == 900 * 16 && guard.thermal().step == 13 && guard.thermal().coolSince == gEnv.now);
+  settle(sensors, 900, 19);
+  CHECK(guard.thermal().filter16 == 900 * 16 && guard.thermal().step == 13 && guard.thermal().ups == ups);
+  sensors.tick();  // tick 41: 2.0 s cool
+  CHECK(guard.thermal().step == 14 && guard.thermal().ups == ups + 1 && guard.thermal().downs == 1 && guard.high() && !guard.reason());
+  expectThermalVote(14);
+  settle(sensors, 900, 4);  // 45 ticks of 90.0 C in all
+  CHECK(guard.thermal().filter16 == 900 * 16 && guard.thermal().step == 14 && guard.thermal().ups == ups + 1);
+  // 4. the hard exits stay raw: one sample of 100.0 C is the guard exit, one of 105.0 C the halt
+  boot();
+  sensors = {};
+  sensors.warmup(22000);
+  settle(sensors, 920, 40);
+  coolAt14();
+  sensors.die = 1000;
+  expectHardFallback(sensors, A830QualGpuHot);  // the single raw sample: the guard exit, no halt
+  boot();
+  sensors = {};
+  sensors.warmup(22000);
+  settle(sensors, 920, 40);
+  coolAt14();
+  sensors.die = 1050;
+  sensors.tick();
+  CHECK(guard.thermal().halt && unsafeExits == 1 && !guard.high() && power.qualificationLatched());
+  CHECK(guard.reason() == A830QualGpuHot && lowVotes == 0 && !recovery.pending());
+  expectThermalVote(1);
 }
 
 pianopolicy::Config energyConfig()
@@ -874,9 +1013,15 @@ void testSustain()
   sensors.die = 949;
   sensors.tick();
   CHECK(guard.thermal().step == 14 && !guard.thermal().downs);
+  // Sustained 95.0 C (gpu-soft-ladder): the filter (84.1 C a moment ago, 13885 after the 949 tick) reaches 950*16 exactly on the
+  // 23rd tick and the first step lands on that tick; the old update stalled at 15197 and never stepped at all.
   sensors.die = 950;
-  sensors.tick();
-  CHECK(guard.thermal().step == 13 && guard.thermal().downs == 1);
+  for (unsigned tick = 1; tick <= 22; ++tick) {
+    sensors.tick();
+    CHECK(guard.thermal().filter16 < 950 * 16 && guard.thermal().step == 14 && !guard.thermal().downs && guard.high());
+  }
+  sensors.tick();  // tick 23: 950*16 exactly
+  CHECK(guard.thermal().filter16 == 950 * 16 && guard.thermal().step == 13 && guard.thermal().downs == 1);
   expectThermalVote(12);
   for (uint8_t step = 13; step >= 3; --step) {
     for (unsigned tick = 1; tick <= 5; ++tick) {
@@ -889,6 +1034,9 @@ void testSustain()
   }
   CHECK(guard.thermal().downs == 11 && guard.thermal().cause == A830R3bThermal::CauseLadder);
 
+  // The filtered entry took 22 ticks (2.2 s) more than the raw one: a fresh ADC round keeps the board inputs inside their window.
+  sensors.refreshAdc(44999);
+  sensors.refreshSkin();
   // Recovery needs filtered die at or below 90 C and two continuously cool seconds with valid skin.
   sensors.die = 901;
   for (unsigned i = 0; i < 30; ++i) {
@@ -1522,6 +1670,7 @@ int main()
   testAdvancingAdcRounds();
   testHardFaults();
   testFilteredDieStep();
+  testSoftLadderFiltered();
   testEnergyModes();
   testEnergyModeSkinTransitions();
   testSimultaneousTripAndModeChange();
