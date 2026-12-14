@@ -160,24 +160,15 @@ static int64_t driveUntil(Loop &l, int32_t t, uint64_t fromMs, uint32_t durMs, u
   l.reset();
   l.update(800, kDefault, 0);
   CHECK(l.stage() == Stage::nominal && l.permille() == 1000);
-  // heating: the control temperature follows the reading with the same ~1 s tau (103 C read from 80 C: 103 - 23/e ~ 94.6 C
-  // after 1 s; Critical's 101.0 C entry at ~2.4 s), and every lower point of its curve applies in the same update: no slew, no
-  // hold on the way down
-  uint64_t ms = 0;
-  int32_t criticalMs = -1;
-  for (ms = pollMs; ms <= 3000; ms += pollMs) {
-    l.update(1030, kDefault, ms);
-    CHECK(l.permille() == staticPermille(l.controlDeci()));
-    if (ms == 1000) CHECK(l.controlDeci() >= 940 && l.controlDeci() <= 950);
-    if (criticalMs < 0 && l.stage() == Stage::critical) criticalMs = int32_t(ms);
-  }
-  CHECK(criticalMs >= 2300 && criticalMs <= 2550 && l.controlDeci() >= 1016);
+  // heating: from Critical's entry the control is the reading itself, in the same update (103 C: 2 C into Critical), and every
+  // lower point applies at once, no slew
+  l.update(1030, kDefault, pollMs);
+  CHECK(l.stage() == Stage::critical && l.permille() == staticPermille(1030) && l.controlDeci() == 1030);
   const uint32_t clampedAt = l.permille();
-  CHECK(clampedAt == staticPermille(l.controlDeci()) && clampedAt < staticPermille(1010));
-  // 400 ms hold from the last cut (the control's last whole deci-C of the ramp, ~50 ms before its end): a cooler reading
-  // (92 C) cannot lift the ceiling before it
+  // 400 ms hold: a cooler reading (92 C, 3 C+ under the anchor) cannot lift the ceiling before it
+  uint64_t ms = pollMs;
   bool rose = false;
-  for (ms += pollMs; ms < 3300; ms += pollMs) {
+  for (ms += pollMs; ms < pollMs + kReleaseHoldMs; ms += pollMs) {
     l.update(920, kDefault, ms);
     rose |= l.permille() > clampedAt;
   }
@@ -192,7 +183,7 @@ static int64_t driveUntil(Loop &l, int32_t t, uint64_t fromMs, uint32_t durMs, u
   }
   CHECK(l.permille() == 1000 && l.stage() == Stage::nominal);
   // cooling: the control temperature decays with ~1 s tau whatever the poll (100 C -> 80 C: 80 + 20/e ~ 87.4 C after 1 s);
-  // heating: the same tau (80 C -> 100 C: 100 - 20/e ~ 92.6 C after 1 s)
+  // heating below Critical's entry: the same tau (80 C -> 100 C: 100 - 20/e ~ 92.6 C after 1 s; a single step, not a ramp)
   l.reset();
   l.update(1000, kDefault, 0);
   for (ms = pollMs; ms <= 1000; ms += pollMs) l.update(800, kDefault, ms);
@@ -314,8 +305,7 @@ static int64_t driveUntil(Loop &l, int32_t t, uint64_t fromMs, uint32_t durMs, u
 }
 
 // Unlike Prime, the Perf clamp is two levels above the slowest OPP. A fault overrides that clamp through
-// the hold and subsequent recovery, including when the first good reading is itself in the clamp (the control already at the
-// clamp entry: latched from a clamped start, or 0.1 C under it, which a 105 C reading covers inside the fault's hold).
+// the hold and subsequent recovery, including when the first good reading is itself in the clamp (the reading at once).
 [[gnu::noinline]] static void testClampFault(unsigned d, bool cut, bool alreadyClamped, uint32_t pollMs)
 {
   static Governor g;
@@ -325,21 +315,20 @@ static int64_t driveUntil(Loop &l, int32_t t, uint64_t fromMs, uint32_t durMs, u
   g.setJunctionClampKhz(kClampKhz[d]);
   g.setProportionalJunction(true);
   ThermalInput in{true, 80, 160, false};
-  in.hottestDeci = alreadyClamped ? 1050 : kDefault.clampEnter - 1;
+  in.hottestDeci = alreadyClamped ? 1050 : 950;
   g.thermal(in, 0);
   if (alreadyClamped) CHECK(g.khz(g.limit()) == kClampKhz[d]);
   const ThermalInput fault{cut, 0, 0, cut};
   g.thermal(fault, 100);
   CHECK(g.limit() == 0);
   in.hottestDeci = 1050;
-  uint64_t ms = 100 + pollMs;
-  for (; ms < 100 + kReleaseHoldMs && !g.junction().clamped(); ms += pollMs) g.thermal(in, ms);
+  g.thermal(in, 100 + pollMs);
   CHECK(g.junction().clamped() && g.limit() == 0);
   // A second fault restarts the hold. Cool below the clamp release before the hold ends.
   g.thermal(fault, 400);
   in.hottestDeci = 800;
   bool held = true, bounded = true;
-  for (ms = 400 + pollMs; ms <= 4000; ms += pollMs) {
+  for (uint64_t ms = 400 + pollMs; ms <= 4000; ms += pollMs) {
     g.thermal(in, ms);
     const unsigned level = g.enforce(PowerSource::external, true);
     if (ms <= 400 + kReleaseHoldMs) held &= level == 0;
@@ -352,9 +341,8 @@ static int64_t driveUntil(Loop &l, int32_t t, uint64_t fromMs, uint32_t durMs, u
   CHECK(bounded);
   CHECK(g.limit() == 15);
   in.hottestDeci = 1050;
-  // the ordinary clamp is restored once the control has followed the 105 C reading to its entry (~4 s from the 80 C reading)
-  for (ms = 4000 + pollMs; ms < 10000 && !g.junction().clamped(); ms += pollMs) g.thermal(in, ms);
-  CHECK(g.junction().clamped() && g.khz(g.limit()) == kClampKhz[d]);
+  g.thermal(in, 4000 + pollMs);
+  CHECK(g.khz(g.limit()) == kClampKhz[d]);  // ordinary clamp restored after recovery, in the same update as the reading
 }
 
 // Production ordering: both domains' inputs are available before c0 and c1 requests are planned.
@@ -377,32 +365,26 @@ static int64_t driveUntil(Loop &l, int32_t t, uint64_t fromMs, uint32_t durMs, u
   poll(0);
   CHECK(g[cool].limit() == 15);
   in[hot] = {true, t - 950, t - 870, false, t};
-  // the control follows the reading with tau 1 s: Critical's entry is 0.1 C away (the first poll), 102.5 C is 1.6 C (~2.8 s),
-  // the clamp at 105.0 C 4.1 C (~2.1 s)
-  uint64_t ms = 5;
-  for (; ms < 8000; ms += 5) {
-    poll(ms);
-    if (g[hot].junction().controlDeci() >= t || g[hot].junction().clamped()) break;
-  }
-  const junction::Loop &hotLoop = g[hot].junction();
-  const uint32_t share = hotLoop.clamped() ? kCriticalPermille : staticPermille(hotLoop.controlDeci());
+  // from Critical's entry the reading is the control in the same update: the first poll, whatever the EMA sits at
+  poll(5);
+  const uint32_t share = t >= kDefault.clampEnter ? kCriticalPermille : staticPermille(t);
+  CHECK(g[hot].junction().controlDeci() == t);
   const unsigned cap = ceilingLevel(kOpp[cool], 16, share, false, 0);
   const unsigned ceiling = g[cool].ceiling(PowerSource::external);
   bool snapped = false;
   const unsigned target = schedutil::pollTarget(0, ceiling, true, 900, g[cool].limit() == 15, snapped);
-  std::printf("junction c%u at %d dC (control %d, %llu ms): c%u ceiling %u kHz, expected %u kHz, saturated target %u kHz\n",
-              hot, t, hotLoop.controlDeci(), (unsigned long long)ms, cool, g[cool].khz(ceiling), g[cool].khz(cap),
-              g[cool].khz(target));
+  std::printf("junction c%u at %d dC: c%u ceiling %u kHz, expected %u kHz, saturated target %u kHz\n",
+              hot, t, cool, g[cool].khz(ceiling), g[cool].khz(cap), g[cool].khz(target));
   CHECK(ceiling == cap && g[cool].junctionPermille() == share);
   CHECK(!snapped && target <= cap);
   CHECK(g[cool].enforce(PowerSource::external, true) == cap);
-  poll(ms + 5);
+  poll(10);
   CHECK(g[cool].limit() == cap);
   in[cool].valid = false;
   in[hot].cut = true;
-  Governor::thermalPair(g, in, {false, false}, ms + 7);
-  CHECK(g[cool].limit() == cap && g[hot].junction().lastMs() == ms + 5);
-  poll(ms + 10);
+  Governor::thermalPair(g, in, {false, false}, 12);
+  CHECK(g[cool].limit() == cap && g[hot].junction().lastMs() == 10);
+  poll(15);
   CHECK(g[cool].limit() == 0 && g[hot].limit() == 0);
 }
 
@@ -424,36 +406,27 @@ static int64_t driveUntil(Loop &l, int32_t t, uint64_t fromMs, uint32_t durMs, u
   CHECK(g.limit() == 15 && g.limit() + 1u >= g.count() && g.junctionPermille() == 1000);
   bool snapped = false;
   CHECK(schedutil::pollTarget(9, g.limit(), true, 900, g.limit() + 1u >= g.count(), snapped) == 15 && snapped);
-  in.hottestDeci = 1010;   // Critical's entry: 710 permille, once the control has followed a 101 C reading there (~5 s from 85 C)
-  uint64_t ms = 0;
-  for (ms = 5; ms < 8000; ms += 5) {
-    g.thermal(in, ms);
-    if (g.junction().stage() == Stage::critical) break;
-  }
+  in.hottestDeci = 1010;   // Critical's entry: 710 permille, in the same update as the reading
+  g.thermal(in, 5);
   CHECK(g.khz(g.limit()) == 3072000 && g.limit() + 1u < g.count());
   // the ceiling composes under every other cap: the lower wins
   g.setRuntimeCaps(false, 0, 2438400);
   CHECK(g.khz(g.ceiling(PowerSource::external)) == 2438400);
   g.setRuntimeCaps(false, 0, 0);
   CHECK(g.khz(g.ceiling(PowerSource::external)) == 3072000);
-  // the clamp OPP (the control at 105 C: ~2 s on), then a lost reading takes the slowest level and climbs back at the slew
-  // rate only
+  // the clamp OPP, then a lost reading takes the slowest level and climbs back at the slew rate only
   in.hottestDeci = 1050;
-  for (ms += 5; ms < 15000; ms += 5) {
-    g.thermal(in, ms);
-    if (g.junction().clamped()) break;
-  }
+  g.thermal(in, 10);
   CHECK(g.khz(g.limit()) == 1017600);
   const ThermalInput lost{false, 0, 0, false};
-  const uint64_t lostAt = ms;
-  g.thermal(lost, lostAt + 5);
+  g.thermal(lost, 15);
   CHECK(g.limit() == 0 && g.junctionPermille() == 0);
   in.hottestDeci = 800;
-  for (uint64_t t = lostAt + 10; t < lostAt + 400; t += 5) g.thermal(in, t);
+  for (uint64_t ms = 20; ms < 400; ms += 5) g.thermal(in, ms);
   CHECK(g.limit() == 0);
-  for (uint64_t t = lostAt + 400; t < lostAt + 1400; t += 5) g.thermal(in, t);
+  for (uint64_t ms = 400; ms < 1400; ms += 5) g.thermal(in, ms);
   CHECK(g.limit() > 0 && g.limit() < 15);
-  for (uint64_t t = lostAt + 1400; t < lostAt + 4000; t += 5) g.thermal(in, t);
+  for (uint64_t ms = 1400; ms < 4000; ms += 5) g.thermal(in, ms);
   CHECK(g.limit() == 15);
   in.hottestDeci = 800;
   // package coupling through the governors
@@ -462,23 +435,19 @@ static int64_t driveUntil(Loop &l, int32_t t, uint64_t fromMs, uint32_t durMs, u
   peer.setJunctionStages(kDefault);
   peer.setProportionalJunction(true);
   ThermalInput hot = in;
-  hot.hottestDeci = 1020;   // Critical: the lower ceiling on both (the control at its 101.0 C entry: ~3 s from 80 C)
-  uint64_t t;
-  for (t = lostAt + 4005; t < lostAt + 12000; t += 5) {
-    g.thermal(hot, t, &peer.junction());
-    if (g.junction().stage() == Stage::critical) break;
-  }
+  hot.hottestDeci = 1020;   // Critical: the lower ceiling on both, at once
+  g.thermal(hot, 5000, &peer.junction());
   in.hottestDeci = 965;     // Fair on the Perf cluster
-  peer.thermal(in, t, &g.junction());
+  peer.thermal(in, 5000, &g.junction());
   CHECK(peer.junctionPermille() == g.junctionPermille() && peer.junctionPermille() < peer.junction().permille());
   // the peer leaves Critical: the coupled cap comes back at the slew rate, not in one step
   const uint32_t coupledAt = peer.junctionPermille();
   hot.hottestDeci = 800;
   uint32_t widest = 0;   // the peer's own ceiling over the coupled one once g left Critical: what one step would have jumped
-  for (uint64_t u = t + 5; u <= t + 4000; u += 5) {
-    g.thermal(hot, u, &peer.junction());
+  for (uint64_t ms = 5005; ms <= 9000; ms += 5) {
+    g.thermal(hot, ms, &peer.junction());
     const uint32_t before = peer.junctionPermille();
-    peer.thermal(in, u, &g.junction());
+    peer.thermal(in, ms, &g.junction());
     CHECK(peer.junctionPermille() <= before + 2u);
     if (g.junction().stage() != Stage::critical && peer.junction().permille() - peer.junctionPermille() > widest)
       widest = peer.junction().permille() - peer.junctionPermille();
@@ -490,7 +459,7 @@ static int64_t driveUntil(Loop &l, int32_t t, uint64_t fromMs, uint32_t durMs, u
   const unsigned before = g.limit();
   g.setProportionalJunction(false);
   ThermalInput over{true, 5, 50, false};
-  g.thermal(over, t + 4005);
+  g.thermal(over, 6000);
   CHECK(g.limit() + 1u == before);
 }
 
@@ -537,10 +506,11 @@ static int64_t driveUntil(Loop &l, int32_t t, uint64_t fromMs, uint32_t durMs, u
   }
   poll(kDefault.fairEnter);
   CHECK(g[1].junction().permille() == kFullPermille && g[1].limit() == 15 && g[1].khz(g[1].limit()) == 4320000);
-  // the cut begins just above the trip, where the ladder's would: a reading held at 95.2 C takes the control there with
-  // tau 1 s (from the band: under 8 s at either poll), and past 95.1 C the ceiling leaves 1000
+  // the cut begins just above the trip, where the ladder's would: the band rose a deci a poll, so 95.2 C ends a ramp and the
+  // control takes it at once (inside 500 ms at a 5 ms poll, the first poll at 100 ms), not a tau later; past 95.1 C the
+  // ceiling leaves 1000
   bool fair = false;
-  for (uint32_t i = 0; i < 8000 / pollMs && g[1].junction().controlDeci() < kDefault.fairEnter + 2; ++i) {
+  for (uint32_t i = 0; i < 500u / pollMs && g[1].junction().controlDeci() < kDefault.fairEnter + 2; ++i) {
     poll(kDefault.fairEnter + 2);
     fair |= g[1].junction().stage() == Stage::fair;
   }
@@ -627,7 +597,8 @@ struct Swing {
   }
 }
 
-// Sustained heat still cuts, only tau later: the clamp on a reading held over its entry, Serious on a steady 99 C zone.
+// Hard heat is never a tau behind: the clamp in the same update as the first reading at or over its entry, from a cool seed
+// with the EMA at 85 C, at either poll; and a true steady 99 C zone (no dip) is still Serious on the EMA.
 [[gnu::noinline]] static void testSustainedHeat()
 {
   static Governor g;
@@ -637,19 +608,21 @@ struct Swing {
   ThermalInput in{true, -100, -50, false};
   for (const int32_t hot : {1050, 950}) {
     const int32_t reading = hot == 1050 ? 1055 : 1046;   // 0.5 C / 0.1 C over the clamp entry
-    const uint32_t limit = hot == 1050 ? 5000u : 6000u;
-    g.init(CpuMode::govern, gc, kOpp[1], 16, 15, 15);
-    g.setJunctionClampKhz(kClampKhz[1]);
-    g.setJunctionStages(stagesFor(hot, 1050));
-    g.setProportionalJunction(true);
-    in.hottestDeci = 850;
-    g.thermal(in, 0);   // a cool seed
-    in.hottestDeci = reading;
-    uint32_t ms = 5;
-    for (; ms <= limit && !g.junction().clamped(); ms += 5) g.thermal(in, ms);
-    std::printf("junction clamp at hot %d: reading %d dC from an 85 C seed, clamped at %u ms or not at all (limit %u)\n", hot,
-                reading, ms - 5u, limit);
-    CHECK(ms <= limit && g.junction().clamped() && g.khz(g.limit()) == kClampKhz[1] && g.limit() == 0);
+    for (const uint32_t poll : {5u, 100u}) {
+      g.init(CpuMode::govern, gc, kOpp[1], 16, 15, 15);
+      g.setJunctionClampKhz(kClampKhz[1]);
+      g.setJunctionStages(stagesFor(hot, 1050));
+      g.setProportionalJunction(true);
+      in.hottestDeci = 850;
+      g.thermal(in, 0);   // a cool seed
+      in.hottestDeci = reading;
+      g.thermal(in, poll);   // the first reading over the entry: clamped in that update, not seconds later
+      std::printf("junction clamp at hot %d: reading %d dC from an 85 C seed, %u ms poll: control %d dC, %s, %u kHz\n", hot,
+                  reading, poll, g.junction().controlDeci(), g.junction().clamped() ? "clamped" : "not clamped",
+                  g.khz(g.limit()));
+      CHECK(g.junction().clamped() && g.junction().controlDeci() == reading && g.khz(g.limit()) == kClampKhz[1]);
+      CHECK(g.limit() == 0);
+    }
   }
   // a true steady 99 C zone: the reading rises to 99.0 C without a dip and stays there; Serious (824 permille at 99.0 C)
   g.init(CpuMode::govern, gc, kOpp[1], 16, 15, 15);
@@ -664,6 +637,45 @@ struct Swing {
   }
   CHECK(g.junction().stage() == Stage::serious && g.junction().controlDeci() >= 989 && !g.junction().clamped());
   CHECK(g.junction().permille() >= kSeriousPermille && g.junction().permille() <= 850 && g.khz(g.limit()) <= 3513600);
+}
+
+// A ramp is turned where the step ladder turns it, at the trip, and a burst is not. From Fair's entry the control takes the
+// reading at once once it has risen for 300 ms with no flat spell of 100 ms (the plant's all-core ramp, which the EMA alone
+// trails by 23 C). The swing's step and hold never rises that long, and a drop starts the count over.
+[[gnu::noinline]] static void testRamp()
+{
+  static Loop l;
+  for (const uint32_t pollMs : {5u, 100u}) {
+    const int32_t step = pollMs == 5 ? 1 : 20;   // 20 C/s at a 5 ms poll, 200 C/s at a 100 ms poll
+    l.reset();
+    l.update(850, kDefault, 0);
+    uint64_t ms = 0;
+    int32_t ctlAtTrip = -1;
+    for (int32_t t = 850 + step; t <= 990; t += step) {
+      l.update(t, kDefault, ms += pollMs);
+      if (ctlAtTrip < 0 && t >= kDefault.fairEnter) ctlAtTrip = l.controlDeci();
+    }
+    std::printf("junction ramp, %d deci-C a poll at a %u ms poll: control %d dC at 95.0 C, %d dC at 99.0 C\n", step, pollMs,
+                ctlAtTrip, l.controlDeci());
+    CHECK(ctlAtTrip == kDefault.fairEnter);   // the reading itself, where the ladder's trip is
+    CHECK(l.controlDeci() == 990 && l.stage() == Stage::serious && l.permille() == staticPermille(990));
+    // the swing's step and hold is not a ramp: the control stays the EMA, under the trip, nothing cut
+    l.reset();
+    l.update(740, kDefault, 0);
+    for (ms = pollMs; ms <= 300; ms += pollMs) l.update(990, kDefault, ms);
+    CHECK(l.controlDeci() < kDefault.fairEnter && l.stage() == Stage::nominal && l.permille() == 1000);
+  }
+  // a drop breaks the rise: the count starts over, and the reading is taken 300 ms later (5 ms poll)
+  l.reset();
+  l.update(850, kDefault, 0);
+  uint64_t ms = 0;
+  int32_t t;
+  for (t = 851; t <= 910; ++t) l.update(t, kDefault, ms += 5);
+  l.update(909, kDefault, ms += 5);
+  for (t = 910; t <= 968; ++t) l.update(t, kDefault, ms += 5);
+  CHECK(l.controlDeci() < 968);   // 290 ms of rises: not yet a ramp, the control is the EMA
+  l.update(969, kDefault, ms += 5);
+  CHECK(l.controlDeci() == 969);   // 300 ms: the reading again
 }
 
 // ------------------------------------------------------------------------------------------- the plant
@@ -759,12 +771,12 @@ static double clusterWatts(unsigned c, uint32_t khz, Load load)
   // the model's Prime junction under the 8-core load at the top heats at ~200 C/s from the package temperature
   const double slope = kJunctionCPerW[1] * clusterWatts(1, kOpp[1][15], Load::all) / kJunctionTauS;
   CHECK(slope >= 180.0 && slope <= 240.0);
-  // the 8-core sustained load, 5 ms fast poll: the ladder plunges to 1689.6 MHz and below and dwells there; the loop settles
-  // near 3100 MHz, a higher Prime mean than the ladder's. The control follows the reading with tau = 1 s on the way up as well
-  // (2026-12-14), so the first cut comes one tau later and the cold-start ramp is no longer turned under the clamp entry: the
-  // model's zone peaks at 129.4 C with the clamp OPP for 666 polls and the raw reading at or over the 115.0 C cut line for
-  // 1713 polls, 8.6 s of 60 (with heating at once: 104.0 C, 0 and 0; the ladder 109.6 C). Printed, not held to: the price
-  // of the symmetric filter on a fast all-core ramp, for the pad2 gate to weigh against the swing it fixes.
+  // the 8-core sustained load, 5 ms fast poll: the ladder plunges to 1689.6 MHz and below and dwells there; the loop converges
+  // around 3300 MHz with no 4320 -> 1689.6 walk. Its first cut is the ladder's own 95 C trip (the ramp takes the reading at
+  // once from Fair's entry), so the reading overshoots further than it did under a 90 C Fair entry (101.3 C), but the all-core
+  // ramp still turns under the 104.5 C clamp entry: never the clamp OPP, and never the 115.0 C cut line (the stock critical
+  // trip less its margin; with the reading taken from Critical's entry alone: 105.5 C and 131 polls of the clamp OPP, on the
+  // EMA alone 129.4 C and 1713 polls at or over the cut line)
   static uint32_t clampPolls[3], cutPolls[3];   // static: this frame sits near the 384-byte limit as well
   const SimResult ladder = simulate(false, 5, Load::all, 72.0, 60);
   const SimResult loop = simulate(true, 5, Load::all, 72.0, 60);
@@ -776,9 +788,15 @@ static double clusterWatts(unsigned c, uint32_t khz, Load load)
               loop.meanMhz[1], loop.minMhz[1], loop.meanMhz[0], loop.peak, clampPolls[0], cutPolls[0]);
   CHECK(ladder.minMhz[1] <= 1689 && ladder.lowMs >= 2000 && ladder.floorTransitions >= 3);
   CHECK(ladder.peak * 10.0 > kDefault.clampEnter);
+  CHECK(loop.minMhz[1] >= 2649 && loop.lowMs == 0 && loop.floorTransitions == 0 && clampPolls[0] == 0);
   CHECK(loop.meanMhz[1] >= 3072 && loop.meanMhz[1] <= 3513);
-  CHECK(loop.meanMhz[1] >= ladder.meanMhz[1] + 300);
-  // the same loop at a 10 / 100 ms poll: the same settling (time constants on elapsed ms, not poll counts)
+  CHECK(loop.meanMhz[1] >= ladder.meanMhz[1] + 300 && loop.meanMhz[0] >= ladder.meanMhz[0]);
+  CHECK(loop.peak * 10.0 < kDefault.clampEnter);   // the all-core ramp settles under the clamp entry: never the clamp OPP
+  CHECK(cutPolls[0] == 0);
+  // the same loop at a 10 / 100 ms poll: the same convergence (time constants on elapsed ms, not poll counts). A 100 ms poll
+  // samples the cold-start transient too sparsely to turn it before the clamp entry (105.9 C, 6 polls of the clamp OPP, as
+  // before the EMA); near a trip the 5 ms tier polls, so only the 5 / 10 ms tiers are held to the clamp, every tier to the cut
+  // line
   const SimResult loop10 = simulate(true, 10, Load::all, 72.0, 60);
   clampPolls[1] = simClampPolls;
   cutPolls[1] = simCutPolls;
@@ -788,8 +806,11 @@ static double clusterWatts(unsigned c, uint32_t khz, Load load)
   std::printf("junction plant, 8 cores: loop Prime mean %u MHz at 10 ms, %u MHz at 100 ms (peak %.1f / %.1f C, ",
               loop10.meanMhz[1], loop100.meanMhz[1], loop10.peak, loop100.peak);
   std::printf("%u / %u clamp polls, %u / %u polls at >= 115.0 C)\n", clampPolls[1], clampPolls[2], cutPolls[1], cutPolls[2]);
-  CHECK(loop10.meanMhz[1] + 40 >= loop.meanMhz[1] && loop.meanMhz[1] + 40 >= loop10.meanMhz[1]);
+  CHECK(loop10.meanMhz[1] + 40 >= loop.meanMhz[1] && loop.meanMhz[1] + 40 >= loop10.meanMhz[1] &&
+        loop10.peak * 10.0 < kDefault.clampEnter && clampPolls[1] == 0);
   CHECK(loop100.meanMhz[1] * 100 >= loop.meanMhz[1] * 95 && loop.meanMhz[1] * 100 >= loop100.meanMhz[1] * 95);
+  CHECK(loop100.lowMs == 0 && loop100.minMhz[1] > 1689);
+  CHECK(loop100.peak <= 106.0 && cutPolls[1] == 0 && cutPolls[2] == 0);   // no tier above the pre-EMA peak, nor at the cut line
   // a single Prime thread from a warm desktop peaks in the 80s: full 4320 MHz throughout, at either poll, under either
   // controller, the loop's mean OPP within 2 % of the ladder's on both clusters
   for (const uint32_t poll : {5u, 100u}) {
@@ -824,6 +845,7 @@ int main()
   for (const uint32_t poll : {5u, 100u}) testSingleThreadUnderTrip(poll);
   testSwingReplay();
   testSustainedHeat();
+  testRamp();
   testPlant();
   std::printf("junction_host: %u checks, %u failures\n", checks, failures);
   return failures ? 1 : 0;

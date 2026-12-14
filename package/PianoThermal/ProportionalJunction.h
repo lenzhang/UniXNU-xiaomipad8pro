@@ -66,6 +66,9 @@ constexpr int32_t kCriticalEnterDeci = 1010, kCriticalReleaseDeci = 980, kClampE
 constexpr uint32_t kFullPermille = 1000, kFairPermille = 880, kSeriousPermille = 710, kCriticalPermille = 450;
 constexpr int32_t kRelaxDeadbandDeci = 30;
 constexpr uint32_t kCoolTauMs = 1000, kReleaseHoldMs = 400, kUpSlewPermillePerS = 400;   // kCoolTauMs: heating and cooling
+constexpr uint32_t kRampMs = 300, kRampPolls = 3, kRampFlatMs = 100;   // a ramp: the reading rose for this long over at
+                                                          // least these many polls with no flat spell as long as kRampFlatMs
+                                                          // (rising()); a burst of one thread never rises that long
 constexpr uint32_t kMaxStepMs = 1000;                     // one update never advances the filter or the slew by more
 constexpr uint64_t kPeerStaleMs = 2000;                   // a peer domain's loop older than this does not couple
 constexpr uint32_t kOppTolerancePermille = 5;             // an OPP within 0.5 % of the top above the point still counts
@@ -143,10 +146,10 @@ class Loop {
  public:
   void reset()   // field by field: no temporary Loop in the caller's frame
   {
-    control_ = anchorDeci_ = 0;
+    control_ = anchorDeci_ = lastDeci_ = 0;
     ceiling_ = kFullPermille;
-    carry_ = 0;
-    holdUntilMs_ = lastMs_ = 0;
+    carry_ = riseMs_ = risePolls_ = 0;
+    holdUntilMs_ = lastMs_ = lastIncMs_ = 0;
     stage_ = Stage::nominal;
     clamp_ = init_ = forced_ = false;
   }
@@ -160,7 +163,9 @@ class Loop {
       seed(tempDeci, st, nowMs);
       return;
     }
+    const bool ramp = rising(tempDeci, dt, nowMs);
     filter(tempDeci, dt);
+    takeReadingAtOnce(tempDeci, st, ramp);
     const int32_t c = controlDeci();
     Stage next = stage_;
     if (c >= st.criticalEnter) next = Stage::critical;
@@ -239,6 +244,8 @@ class Loop {
     holdUntilMs_ = nowMs + kReleaseHoldMs;
     lastMs_ = nowMs;
     carry_ = 0;
+    riseMs_ = risePolls_ = 0;   // the chain of readings is broken: the next one is a first poll
+    lastIncMs_ = nowMs - kRampFlatMs - 1u;
   }
 
   bool initialized() const { return init_; }
@@ -258,6 +265,9 @@ class Loop {
   {
     init_ = true;
     control_ = t * kScale;
+    lastDeci_ = t;
+    riseMs_ = risePolls_ = 0;
+    lastIncMs_ = nowMs - kRampFlatMs - 1u;   // a first reading that repeats it is not a rise
     stage_ = t >= st.criticalEnter ? Stage::critical : t >= st.seriousEnter ? Stage::serious : t >= st.fairEnter ? Stage::fair
                                                                                                                 : Stage::nominal;
     clamp_ = t >= st.clampEnter;
@@ -278,10 +288,39 @@ class Loop {
     if (dt && step > -1 && step < 1) step = gap > 0 ? 1 : gap < 0 ? -1 : 0;
     control_ += int32_t(step);
   }
+  // From Critical's entry up, and on a ramp from Fair's entry, the control is the reading itself, in the same update: the EMA
+  // and the reading, whichever is hotter. It then decays from that peak with the same tau, so Critical, the clamp and their
+  // curves are never a tau behind a fast ramp: an 8-core load heats the junction at ~200 C/s, and on the EMA alone the plant
+  // model of tests/junction_host.cpp read 129.4 C before the first cut (105.5 C and the clamp with the reading taken from
+  // Critical's entry alone: the EMA sat 23 C behind the ramp while the reading crossed Fair and Serious in 75 ms; 104.0 C and
+  // no clamp once a ramp takes the reading from Fair's entry as well). Under those the EMA alone stands: the 74 <-> 99 C swing
+  // never reaches Critical's entry and is never a ramp.
+  void takeReadingAtOnce(int32_t t, const Stages &st, bool ramp)
+  {
+    if ((t >= st.criticalEnter || (ramp && t >= st.fairEnter)) && t * kScale > control_) control_ = t * kScale;
+  }
+  // A ramp: at no poll in the last kRampMs has the reading stood still for kRampFlatMs, over at least kRampPolls polls. The
+  // spiky zone of one thread steps up within a poll and holds or falls back (the 2026-12-14 Step 3.6.31 pad2 trace: 74 <-> 99 C
+  // within 0.5 s; a burst on a zone at 78-87 C read 14 C more one poll later), so its rises never last that long, while an
+  // all-core load's reading rises for hundreds of ms. The flat spell is tolerated because a deci-C reading rises by 0 or 1 a
+  // poll on a 20 C/s ramp; the poll count keeps one or two polls of a 250 ms / 1 s tier from reading as a ramp.
+  bool rising(int32_t t, uint32_t dt, uint64_t nowMs)
+  {
+    if (t > lastDeci_) lastIncMs_ = nowMs;
+    const bool up = t >= lastDeci_ && nowMs - lastIncMs_ <= kRampFlatMs;
+    lastDeci_ = t;
+    if (!up) {
+      riseMs_ = 0;
+      risePolls_ = 0;
+      return false;
+    }
+    riseMs_ += dt;
+    return ++risePolls_ >= kRampPolls && riseMs_ >= kRampMs;
+  }
 
-  int32_t control_ = 0, anchorDeci_ = 0;
-  uint32_t ceiling_ = kFullPermille, carry_ = 0;
-  uint64_t holdUntilMs_ = 0, lastMs_ = 0;
+  int32_t control_ = 0, anchorDeci_ = 0, lastDeci_ = 0;
+  uint32_t ceiling_ = kFullPermille, carry_ = 0, riseMs_ = 0, risePolls_ = 0;
+  uint64_t holdUntilMs_ = 0, lastMs_ = 0, lastIncMs_ = 0;
   Stage stage_ = Stage::nominal;
   bool clamp_ = false, init_ = false, forced_ = false;
 };
