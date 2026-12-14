@@ -138,12 +138,18 @@ DIRECT_DYLIBS[34] = '7706ce6656831f38762d2bd2318f15d3047fe8005f63d975af4afc6dace
 UNIFIED_EXECUTABLES[35] = {'hybrid': '74989b527154675d46c7d5e6f4ee5b001e166be0a5ee4b3344f77998c80cb093',
                            'pure-direct': 'e83def293a9a0d6571a5afce00e4015cb24d8a941b830d025cda14273269cfd3'}
 DIRECT_DYLIBS[35] = '3e3614e515f1355a301d01007e971c926916b7808c1cd9d581f194ce027a939c'
+# Step 3.6.36: the S36p35 Metal producer unchanged (no Metal input changed from e25f89d3e to the release commit; the
+# kernel k27 0164-0168 and the ICD input key landed); its Hybrid ICD rebuilt at the release tree reproduced 0596879d,
+# and the producer carries that build's input record (ICD_KEY_STEP).
+DIRECT_SOURCE_36 = DIRECT_SOURCE_35
+UNIFIED_EXECUTABLES[36] = dict(UNIFIED_EXECUTABLES[35])
+DIRECT_DYLIBS[36] = DIRECT_DYLIBS[35]
 # {release step: installed predecessor step}. A release reads the installed trust through --step<N>, where N is this
 # table's entry: the kit's ul-s36p<N>/live and K-s36p<N>.macho.trustcache. Step 3.6.24 was held at NO-GO and never
 # installed, so Step 3.6.25 follows the installed Step 3.6.23 through the same --step23 as Step 3.6.24, not the step
 # before it. Step 3.6.26 follows the installed Step 3.6.25 (its Path B ESPs) through --step25, and Step 3.6.27 the installed
 # Step 3.6.26 through --step26; Step 3.6.28 the installed Step 3.6.27 through --step27.
-INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27, 29: 28, 30: 29, 31: 30, 32: 31, 33: 32, 34: 33, 35: 34}
+INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27, 29: 28, 30: 29, 31: 30, 32: 31, 33: 32, 34: 33, 35: 34, 36: 35}
 # From Step 3.6.29 on a release can be built for a unit whose installed line is an earlier step than the table names
 # (--predecessor-step N, with --stepN: pad2 runs Step 3.6.26 while pad1 runs Step 3.6.28b). The same content, the unit's own
 # installed predecessor as the live stage the installer admits and as the recovery pair. --predecessor-step may name the step
@@ -440,7 +446,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('predecessor', 'bundle_stage', 'bench_stage', 'out'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35), default=16)
+    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36), default=16)
     parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
     parser.add_argument('--step19', type=Path, help='verified Step 3.6.19 predecessor kit for Step 3.6.20')
     parser.add_argument('--step20', type=Path, help='verified Step 3.6.20 predecessor kit for Step 3.6.21')
@@ -463,6 +469,8 @@ def main():
                                                     'for Step 3.6.34')
     parser.add_argument('--step34', type=Path, help='verified Step 3.6.34 kit a unit runs (pad1\'s or pad2\'s installed '
                                                     'S36p34), for Step 3.6.35')
+    parser.add_argument('--step35', type=Path, help='verified Step 3.6.35 kit a unit runs (pad1\'s or pad2\'s installed '
+                                                    'S36p35), for Step 3.6.36')
     parser.add_argument('--predecessor-step', type=int, metavar='N',
                         help='Step 3.6.29 on: the installed step of the unit(s) this kit is for, when not the table\'s')
     parser.add_argument('--fastrpc-stage', type=Path, metavar='DIR',
@@ -762,7 +770,8 @@ def main():
                             25: DIRECT_SOURCE_25, 26: DIRECT_SOURCE_26, 27: DIRECT_SOURCE_27,
                             28: DIRECT_SOURCE_28, 29: DIRECT_SOURCE_29,
                             30: DIRECT_SOURCE_30, 31: DIRECT_SOURCE_31,
-                            32: DIRECT_SOURCE_32, 33: DIRECT_SOURCE_33, 34: DIRECT_SOURCE_34, 35: DIRECT_SOURCE_35}[args.step],
+                            32: DIRECT_SOURCE_32, 33: DIRECT_SOURCE_33, 34: DIRECT_SOURCE_34, 35: DIRECT_SOURCE_35,
+                            36: DIRECT_SOURCE_36}[args.step],
                   'bundle_files': {name: digest(path) for name, path in bundle_files.items()},
                   'mach_o': macho, 'turnip': {'patches': {path.name: digest(path) for path in patches}}}
     if args.step >= 19:
