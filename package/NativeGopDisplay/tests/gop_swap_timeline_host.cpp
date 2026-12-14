@@ -133,6 +133,8 @@ void testWraparoundAndRollback()
 
 void testAbortSwapAndDrainedQueueReconciliation()
 {
+    // An aborted swap was never shown: it retires only when a later swap is shown (completedSwapID passes it) or when nothing is
+    // left in flight (the idle answer). It never retires at the abort itself (ANALYSIS-display-hold-fix-1214).
     SwapChainTimeline tl;
     tl.noteSubmit(10u);
     tl.noteComplete(10u, 10000ULL);
@@ -140,66 +142,87 @@ void testAbortSwapAndDrainedQueueReconciliation()
     tl.noteSubmit(12u);
     tl.noteSubmit(13u);
 
-    // 1. Abort middle swap (12) while 11 (in kCurrentSwap) and 13 (in kFenceQueueFirst) remain active:
-    //    swap 12 immediately retires without stalling 25 ms, while 11 and 13 remain in-flight!
-    tl.onAbortSwap(12u, /*queueStillActive=*/true);
+    // 1. Abort middle swap (12) while 11 (in kCurrentSwap) and 13 (in kFenceQueueFirst) remain active: 12 stays in flight.
+    tl.onAbortSwap(12u);
+    CHECK(tl.isAborted(12u) && tl.completedSwapID == 10u);
     CHECK(tl.evaluate(12u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict ==
-          WaitVerdict::CompleteNow);
-    CHECK(tl.evaluate(12u, kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::CompleteNow);
+          WaitVerdict::NonBlockingBusy);
+    CHECK(tl.evaluate(12u, kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::BlockForRetirement);
     CHECK(tl.evaluate(11u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict ==
           WaitVerdict::NonBlockingBusy);
-    CHECK(tl.evaluate(13u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict ==
+    // 11 latches: 12 is still not passed (nothing after it was shown yet).
+    tl.noteComplete(11u, 18333ULL);
+    CHECK(tl.evaluate(12u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict ==
           WaitVerdict::NonBlockingBusy);
+    // 13, the swap that superseded 12, latches: 12 retires (a later frame is on the screen), and the abort record goes.
+    tl.noteComplete(13u, 26666ULL);
+    CHECK(tl.evaluate(12u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::CompleteNow);
+    CHECK(!tl.isAborted(12u));
 
-    // 2. Abort newest swap (13) while 11 remains active. Only 13 retires.
-    tl.onAbortSwap(13u, /*queueStillActive=*/true);
-    CHECK(tl.evaluate(13u, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, true).verdict ==
-          WaitVerdict::CompleteNow);
-    CHECK(tl.evaluate(11u, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, true).verdict ==
+    // 2. Abort the newest swap (15) while 14 remains active: 15 waits for the queue to go idle (14 retires, nothing follows).
+    tl.noteSubmit(14u);
+    tl.noteSubmit(15u);
+    tl.onAbortSwap(15u);
+    CHECK(tl.evaluate(15u, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, true).verdict ==
           WaitVerdict::NonBlockingBusy);
+    tl.noteComplete(14u, 35000ULL);
+    CHECK(tl.evaluate(15u, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, /*queueActive=*/false).verdict ==
+          WaitVerdict::CompleteNow);
+    CHECK(tl.completedSwapID == 14u);   // the idle answer retires nothing as shown
 
-    // 3. Abort last remaining swap (11), draining all queues (kCurrentSwap / kSwapQueueFirst / kFenceQueueFirst empty):
-    //    both swap_wait(11) and swap_wait(0, kSwapWaitAllCompleted) succeed immediately without getting stuck Busy.
-    tl.onAbortSwap(11u, /*queueStillActive=*/false);
-    CHECK(tl.hasCompleted && tl.completedSwapID == tl.submittedSwapID);
-    CHECK(tl.evaluate(11u, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, false).verdict ==
-          WaitVerdict::CompleteNow);
-    CHECK(tl.evaluate(0u, kSwapWaitNonBlocking | kSwapWaitAllCompleted, 0, 0, false).verdict ==
-          WaitVerdict::CompleteNow);
+    // 3. Abort the last remaining swap, draining all queues: every wait, incl. swap_wait(0, AllCompleted), succeeds at once.
+    tl.noteSubmit(16u);
+    tl.onAbortSwap(16u);
+    CHECK(tl.evaluate(16u, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, false).verdict == WaitVerdict::CompleteNow);
+    CHECK(tl.evaluate(0u, kSwapWaitNonBlocking | kSwapWaitAllCompleted, 0, 0, false).verdict == WaitVerdict::CompleteNow);
     CHECK(tl.evaluate(0u, kSwapWaitAllCompleted, 0, 0, false).verdict == WaitVerdict::CompleteNow);
+    CHECK(tl.completedSwapID == 14u);
 
-    // 4. Even if an untracked queue drop left submittedSwapID > completedSwapID, !queueActive prevents permanent Busy.
+    // 4. An untracked queue drop left submittedSwapID > completedSwapID: !queueActive still prevents a permanent Busy.
     tl.noteSubmit(20u);
     CHECK(tl.evaluate(20u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, /*queueActive=*/false).verdict ==
           WaitVerdict::CompleteNow);
     CHECK(tl.evaluate(0u, kSwapWaitNonBlocking | kSwapWaitAllCompleted, 0, 0, /*queueActive=*/false).verdict ==
           WaitVerdict::CompleteNow);
+    // A later submission makes the queue active again: the dropped IDs below it wait for its latch (bounded), not "shown" now.
+    tl.noteSubmit(21u);
+    const auto d = tl.evaluate(20u, kSwapWaitCompleted, 0, 0, true);
+    CHECK(d.verdict == WaitVerdict::BlockForRetirement && d.waitBudgetNs == kMaxInFlightWaitNs);
+    tl.noteComplete(21u, 50000ULL);
+    CHECK(tl.evaluate(20u, kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::CompleteNow);
 
-    // Before the first completion there is no completed ID to roll back to.
+    // Before the first completion: an aborted tail swap is in flight while 41 is, and retires when the queue is idle.
     SwapChainTimeline fresh;
     fresh.noteSubmit(41);
     fresh.noteSubmit(42);
-    fresh.onAbortSwap(42, true);
-    CHECK(fresh.evaluate(42, kSwapWaitNonBlocking, 0, 0, true).verdict == WaitVerdict::CompleteNow);
+    fresh.onAbortSwap(42);
+    CHECK(!fresh.hasCompleted);
+    CHECK(fresh.evaluate(42, kSwapWaitNonBlocking, 0, 0, true).verdict == WaitVerdict::NonBlockingBusy);
     CHECK(fresh.evaluate(41, kSwapWaitNonBlocking, 0, 0, true).verdict == WaitVerdict::NonBlockingBusy);
     fresh.noteSubmit(43);
-    CHECK(fresh.evaluate(42, kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::CompleteNow);
+    CHECK(fresh.isAborted(42) && fresh.evaluate(42, kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::BlockForRetirement);
     CHECK(fresh.evaluate(43, kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::BlockForRetirement);
+    fresh.noteComplete(43, 1000ULL);
+    CHECK(fresh.evaluate(42, kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::CompleteNow);
+    CHECK(fresh.evaluate(41, kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::CompleteNow);
 
-    // 5. Wraparound abort at UINT32_MAX -> 1 boundary.
+    // An abort of an already retired ID is not recorded.
+    fresh.onAbortSwap(40);
+    CHECK(!fresh.isAborted(40));
+
+    // 5. Wraparound abort at the UINT32_MAX -> 1 boundary.
     tl.reset();
     tl.noteSubmit(0xffffffffu);
     tl.noteComplete(0xffffffffu, 20000ULL);
     tl.noteSubmit(1u);
     tl.noteSubmit(2u);
-    tl.onAbortSwap(1u, /*queueStillActive=*/true);   // oldest in-flight across wraparound
-    CHECK(tl.completedSwapID == 1u);
-    CHECK(tl.evaluate(1u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict ==
-          WaitVerdict::CompleteNow);
-    CHECK(tl.evaluate(2u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict ==
-          WaitVerdict::NonBlockingBusy);
-    tl.onAbortSwap(2u, /*queueStillActive=*/false);
+    tl.onAbortSwap(1u);   // oldest in flight across the wrap: not retired
+    CHECK(tl.completedSwapID == 0xffffffffu);
+    CHECK(tl.evaluate(1u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::NonBlockingBusy);
+    tl.noteComplete(2u, 28333ULL);
     CHECK(tl.completedSwapID == 2u);
+    CHECK(tl.evaluate(1u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::CompleteNow);
+    CHECK(tl.evaluate(2u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::CompleteNow);
 }
 
 void testOptionsAndBudgetBounds()

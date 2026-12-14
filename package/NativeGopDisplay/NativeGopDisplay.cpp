@@ -3234,12 +3234,14 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         }
         GOPLOG("%llu swaps submitted, %llu shown, %llu dropped, %llu ticks stalled (current %p), last frame %llu.%llu%% "
               "non-black mean #%06llx centre #%06llx; %llu copies mean %llu us (prepare %llu read %llu convert %llu write %llu) max %llu us, "
-              "%llu waits released\n",
+              "%llu waits released (%llu timed out; %llu waits for a dropped swap: %llu to a later latch, %llu to an idle queue, "
+              "%llu timed out)\n",
               fSubmitted, fFrames, fDropped, fStalled, at<IOMFBSwapIORequest *>(this, kCurrentSwap), fLastLitPerMille / 10,
               fLastLitPerMille % 10, fLastMean, fLastCenter,
               fCopies, fCopies ? fCopyNs / fCopies / 1000 : 0, fCopies ? fPrepareNs / fCopies / 1000 : 0,
               fCopies ? fReadNs / fCopies / 1000 : 0, fCopies ? fConvertNs / fCopies / 1000 : 0, fCopies ? fWriteNs / fCopies / 1000 : 0,
-              fCopyMaxNs / 1000, fWaitReleased);
+              fCopyMaxNs / 1000, fWaitReleased, fSwapTimeline->timeouts, fSwapTimeline->droppedWaits.waits,
+              fSwapTimeline->droppedWaits.latched, fSwapTimeline->droppedWaits.idle, fSwapTimeline->droppedWaits.timedOut);
         uint64_t reportNs=0;
         absolutetime_to_nanoseconds(reportNow, &reportNs);
         [&]() __attribute__((noinline)) {
@@ -3514,11 +3516,10 @@ void NativeGopDisplay::swapChanged_gated(uint32_t aborted)
     if (!fModeGateAttached || fModeClosing || fExternal)
         return;
     fSwapTimeline->syncCompleted(at<uint32_t>(this, kLastCompletedSwap));
-    const bool busy = swapActive_gated();
+    // An aborted swap (dropObsoleteSwaps_gated drops a held, never programmed one) is not retired: its waiter wakes here and waits on
+    // for a later swap's latch or an idle queue (SwapChainTimeline::evaluate), never answered "shown" for a frame that was not.
     if (aborted)
-        fSwapTimeline->onAbortSwap(aborted, busy);
-    else if (!busy)
-        fSwapTimeline->reconcileIdleQueue();
+        fSwapTimeline->onAbortSwap(aborted);
     fModeGate->commandWakeup(&fSwapTimeline, false);
 }
 
@@ -3553,6 +3554,9 @@ void NativeGopDisplay::swapEdge_gated(uint64_t now)
 IOReturn NativeGopDisplay::waitForSwap_gated(uint32_t id, uint32_t options, uint64_t deadline)
 {
     const uint64_t entry = fSwapTimeline->vblankCount;
+    auto &dropped = fSwapTimeline->droppedWaits;
+    const bool droppedTarget = fSwapTimeline->isAborted(id);
+    dropped.waits += droppedTarget;
     for (;;) {
         if (!fModeGateAttached || fModeClosing || !presentationOnline() ||
             ((at<uint8_t>(this, kHardwareStarted) & 1u) && !at<uint32_t>(this, kHardwarePowered)))
@@ -3562,10 +3566,15 @@ IOReturn NativeGopDisplay::waitForSwap_gated(uint32_t id, uint32_t options, uint
             return kIOReturnBusy;
         fSwapTimeline->syncCompleted(at<uint32_t>(this, kLastCompletedSwap));
         const bool active = swapActive_gated();
-        if (!active)
-            fSwapTimeline->reconcileIdleQueue();
         const auto d = fSwapTimeline->evaluate(id, options, 0, entry, active);
         if (d.verdict == gopswap::WaitVerdict::CompleteNow) {
+            if (droppedTarget) {
+                const auto &tl = *fSwapTimeline;
+                if (tl.hasCompleted && gopswap::seqAtLeast(tl.completedSwapID, id))
+                    ++dropped.latched;
+                else
+                    ++dropped.idle;
+            }
             ++fWaitReleased;
             return kIOReturnSuccess;
         }
@@ -3574,6 +3583,7 @@ IOReturn NativeGopDisplay::waitForSwap_gated(uint32_t id, uint32_t options, uint
         const uint64_t now = mach_absolute_time();
         if (now >= deadline) {
             ++fSwapTimeline->timeouts;
+            dropped.timedOut += droppedTarget;
             return kIOReturnTimeout;
         }
         // An idle panel normally has no tick. Arm a single edge on demand.

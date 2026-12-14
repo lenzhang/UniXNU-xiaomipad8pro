@@ -57,10 +57,19 @@ struct SwapChainTimeline {
     uint32_t completedSwapID = 0;
     uint64_t vblankCount = 0;
     uint64_t lastVblankTimestampNs = 0;
+    // The last swaps the family aborted (dropObsoleteSwaps_gated, swap_cancel*): diagnostics only. An aborted swap was never shown,
+    // so it never retires by itself: its wait ends once a later swap latched (completedSwapID passes it), once the queue is idle, or
+    // at the wait's budget (evaluate). It used to retire at the abort; with the display hold (2026-12-14) that answered WindowServer
+    // "shown" for a held swap the family dropped before it was ever programmed (ANALYSIS-display-hold-fix-1214).
     uint32_t abortedIDs[4]{};
     uint8_t abortedWrite = 0;
     bool hasSubmitted = false;
     bool hasCompleted = false;
+    // Waits whose target the family had aborted, and how each ended (waitForSwap_gated): latched (a later swap was shown), idle
+    // (nothing left in flight), timedOut (the budget). Diagnostics for the periodic queue line.
+    struct DroppedWaits {
+        uint64_t waits = 0, latched = 0, idle = 0, timedOut = 0;
+    } droppedWaits;
 
     constexpr void reset()
     {
@@ -118,39 +127,13 @@ struct SwapChainTimeline {
         }
     }
 
-    constexpr void reconcileIdleQueue()
+    // swap_cancel / swap_cancel_all / abort_swap_gated removals from kSwapQueueFirst or kFenceQueueFirst do not invoke
+    // swap_complete_gated or advance kLastCompletedSwap, and they retire nothing here either: completedSwapID moves only with a real
+    // completion (the latch), so a swap retires as shown only once it, or a later swap, was shown. The abort is only remembered.
+    constexpr void onAbortSwap(uint32_t abortedID)
     {
-        if (hasSubmitted && (!hasCompleted || seqAfter(submittedSwapID, completedSwapID))) {
-            completedSwapID = submittedSwapID;
-            hasCompleted = true;
-        }
-        for (uint32_t &id : abortedIDs)
-            id = 0;
-    }
-
-    // Reconcile swap_cancel / swap_cancel_all / abort_swap_gated removals from kSwapQueueFirst or kFenceQueueFirst,
-    // which do not invoke swap_complete_gated or advance kLastCompletedSwap.
-    constexpr void onAbortSwap(uint32_t abortedID, bool queueStillActive)
-    {
-        if (!queueStillActive) {
-            if (hasSubmitted)
-                reconcileIdleQueue();
-            else if (abortedID)
-                syncCompleted(abortedID);
-            return;
-        }
-        if (!abortedID)
-            return;
-        const uint32_t nextAfterCompleted =
-            hasCompleted ? (completedSwapID == UINT32_MAX ? 1u : completedSwapID + 1u) : 0u;
-        if (hasCompleted && abortedID == nextAfterCompleted) {
-            syncCompleted(abortedID);
-            return;
-        }
-        // Preserve the submitted high-water mark. The newest cancellation
-        // must stay retired both before the first completion and after a later
-        // submit, without treating earlier queued surfaces as complete.
-        abortedIDs[abortedWrite++ & 3u] = abortedID;
+        if (abortedID && !isAborted(abortedID) && !(hasCompleted && seqAtLeast(completedSwapID, abortedID)))
+            abortedIDs[abortedWrite++ & 3u] = abortedID;
     }
 
     constexpr void noteComplete(uint32_t swapID, uint64_t latchTimestampNs = 0)
@@ -195,8 +178,9 @@ struct SwapChainTimeline {
         const uint32_t mode = options & kSwapWaitModeMask;
 
         if (targetSwapID != 0) {
-            // Any retired or aborted swapID succeeds at once across all SkyLight option modes and flag bits.
-            if ((hasCompleted && seqAtLeast(completedSwapID, targetSwapID)) || isAborted(targetSwapID)) {
+            // A retired swapID (it or a later swap was shown) succeeds at once across all SkyLight option modes and flag bits. An
+            // aborted one is not retired: it stays in flight until a later swap is shown or the queue is idle.
+            if (hasCompleted && seqAtLeast(completedSwapID, targetSwapID)) {
                 out.verdict = WaitVerdict::CompleteNow;
                 return out;
             }

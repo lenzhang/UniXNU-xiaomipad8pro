@@ -81,6 +81,55 @@ int main()
     d.gate.sleeps=0;
     d.gate.onSleep=[](OSObject *o){static_cast<NativeGopDisplay *>(o)->fModeClosing=true;};
     assert(d.swap_wait(nullptr,13,1,1)==kIOReturnOffline);
+    {
+        // A held swap the family dropped as obsolete (dropObsoleteSwaps_gated before holdDefers) was never shown: its wait is not
+        // answered at the abort but when the swap that superseded it latches, within the budget (ANALYSIS-display-hold-fix-1214).
+        NativeGopDisplay h;
+        IOMFBSwapIORequest dropped{21}, newer{22};
+        h.lastCompleted=20;
+        h.timeline.noteSubmit(20);
+        h.timeline.noteComplete(20);
+        h.timeline.noteSubmit(21);
+        h.timeline.noteSubmit(22);
+        h.queue=&newer;   // 22 stays queued (held), 21 is aborted out of the queue
+        assert(!h.abort_swap_gated(&dropped,nullptr,8) && h.gate.wakes==1);
+        assert(h.timeline.completedSwapID==20 && h.timeline.isAborted(21));
+        assert(h.swap_wait(nullptr,21,highBit|1u,0)==kIOReturnBusy && !h.gate.sleeps && !h.fWaitReleased);
+        assert(h.swap_wait(nullptr,21,highBit|0u,0)==kIOReturnBusy);   // buffer-released polls too: not shown yet
+        h.gate.onSleep=[](OSObject *o){
+            auto &g=*static_cast<NativeGopDisplay *>(o);
+            if(g.gate.sleeps<3)return;   // the hold ends, 22 is programmed, then latches at the third edge
+            g.queue=nullptr;
+            g.lastCompleted=22;
+            assert(!g.swap_complete_gated());
+        };
+        assert(!h.swap_wait(nullptr,21,1,0) && h.gate.sleeps==3);
+        assert(h.timeline.droppedWaits.waits==3 && h.timeline.droppedWaits.latched==1 && h.fWaitReleased==1);   // two busy polls, one wait
+        assert(!h.timeline.isAborted(21));
+
+        // Dropped, then nothing left in flight (the queue went idle, e.g. swap_cancel_all at the connection's close): at once.
+        IOMFBSwapIORequest tail{23};
+        h.timeline.noteSubmit(23);
+        h.gate.sleeps=0;
+        h.gate.onSleep=nullptr;
+        assert(!h.abort_swap_gated(&tail,nullptr,8));
+        assert(!h.swap_wait(nullptr,23,1,0) && !h.gate.sleeps);
+        assert(h.timeline.droppedWaits.idle==1 && h.timeline.completedSwapID==22);
+
+        // Dropped while a later swap never latches (the display went dark, a GPU that never retires): the budget ends the wait.
+        IOMFBSwapIORequest gone{24}, stuck{25};
+        h.timeline.noteSubmit(24);
+        h.timeline.noteSubmit(25);
+        h.queue=&stuck;
+        assert(!h.abort_swap_gated(&gone,nullptr,8));
+        assert(h.swap_wait(nullptr,24,1,3)==kIOReturnTimeout && h.gate.sleeps==3);
+        assert(h.timeline.droppedWaits.timedOut==1 && h.timeline.droppedWaits.waits==5);
+
+        // ... and the connection closing ends it at once.
+        h.gate.sleeps=0;
+        h.gate.onSleep=[](OSObject *o){static_cast<NativeGopDisplay *>(o)->fModeClosing=true;};
+        assert(h.swap_wait(nullptr,24,1,0)==kIOReturnOffline && h.gate.sleeps==1);
+    }
     std::puts("NativeGopDisplay swap_wait retirement cases passed");
     return 0;
 }
