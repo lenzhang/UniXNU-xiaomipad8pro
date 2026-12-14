@@ -37,6 +37,7 @@ struct Opcodes {
     unsigned half_adds = 0, half_products = 0;
     unsigned outstanding = 0, peak_reads = 0, load_branches = 0;
     unsigned global_atom = 0, xor_reads = 0, back_edges = 0, shuffles = 0;
+    unsigned rdown = 0, ballots = 0;
 };
 
 Opcodes inspect(const piano_direct_shader& shader)
@@ -84,6 +85,8 @@ Opcodes inspect(const piano_direct_shader& shader)
         op.stg += has("stg.");
         op.xor_reads += has("shfl.xor.");
         op.shuffles += has("shfl.");
+        op.rdown += has("shfl.rdown");
+        op.ballots += has("movmsk"); // ballot(true), the live-lane guard's source
         op.back_edges += has("jump #-");
         op.global_atom += has("atomic.g.");
         if (newline == std::string_view::npos)
@@ -107,7 +110,17 @@ std::vector<uint8_t> load(const char* path)
     return data;
 }
 
-void check_tile(std::span<const uint8_t> air)
+struct Tile {
+    const char* entry;
+    bool guarded;
+};
+
+// tile_product: one 8x8 product per Metal SIMD group in a block every lane
+// executes. tile_product_guarded: the product sits in a branch the translator
+// cannot prove whole-subgroup, so every tile shuffle carries its live-lane
+// guard, bcsel(on, idx, lane). The guard must not send the shuffle into ir3's
+// per-index waterfall loops (shfl.rdown and a jump back per distinct index).
+void check_tile(std::span<const uint8_t> air, const Tile& tile)
 {
     struct Result {
         Shader shader;
@@ -122,16 +135,23 @@ void check_tile(std::span<const uint8_t> air)
     const Size threads{64, 1, 1};
     char error[1024]{};
     const auto caps = piano_direct_compute_capabilities(PIANO_GPU_CHIP_ID);
-    if (piano_direct_translate_linked_air(air.data(), air.size(), "tile_product", threads.data(), false,
+    if (piano_direct_translate_linked_air(air.data(), air.size(), tile.entry, threads.data(), false,
                                           nullptr, 0, nullptr, 0, caps, consume, &result, error, sizeof(error)))
         throw std::runtime_error(result.error ? result.error : error);
     const auto& shader = result.shader.code;
     REQUIRE(shader.physical_spirv && shader.uses_root_table && shader.root_dwords && !shader.argument_dwords);
-    REQUIRE(shader.isam_bindings == 3 && shader.writes == 4 && !shader.private_item_units);
+    // The guarded kernel's limits buffer is a fourth read slot.
+    REQUIRE(shader.isam_bindings == (tile.guarded ? 0xBu : 3u) && shader.writes == 4 && !shader.private_item_units);
     if (!std::getenv("PIANO_TEST_NO_DISASSEMBLY")) {
         const auto op = inspect(shader);
+        std::cout << tile.entry << ": " << op.xor_reads << " constant XOR reads, " << op.rdown
+                  << " shfl.rdown, " << op.back_edges << " back edges, " << op.ballots << " ballots, "
+                  << shader.instruction_units << " units\n";
         REQUIRE(op.xor_reads && op.xor_reads <= 20 && !op.back_edges);
-        std::cout << op.xor_reads << " constant XOR reads, " << shader.instruction_units << " units\n";
+        // The guard (a ballot bit extract per read) is in the shader, and no
+        // guarded shuffle fell into a waterfall loop.
+        if (tile.guarded)
+            REQUIRE(op.ballots && !op.rdown);
     }
 }
 
@@ -449,7 +469,11 @@ int main(int argc, char** argv)
 {
     try {
         if (argc == 2) {
-            check_tile(load(argv[1]));
+            check_tile(load(argv[1]), {"tile_product", false});
+            return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "guarded") {
+            check_tile(load(argv[2]), {"tile_product_guarded", true});
             return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "tiers") {
