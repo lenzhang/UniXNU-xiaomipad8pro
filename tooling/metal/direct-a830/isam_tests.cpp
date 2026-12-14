@@ -32,7 +32,8 @@ struct Shader {
 
 struct Opcodes {
     unsigned isam = 0, ldib = 0, ldg = 0, stg = 0;
-    unsigned fences = 0, barriers = 0, shared_loads = 0, mads = 0;
+    unsigned fences = 0, barriers = 0, shared_loads = 0, shared_stores = 0, mads = 0;
+    unsigned global_fences = 0, guarded_stores = 0, getone = 0;
     unsigned shared_scalar = 0, shared_quad = 0;
     unsigned half_adds = 0, half_products = 0;
     unsigned outstanding = 0, peak_reads = 0, load_branches = 0;
@@ -55,6 +56,8 @@ Opcodes inspect(const piano_direct_shader& shader)
     std::unique_ptr<char, decltype(&std::free)> assembly(text, std::free);
     std::string_view program(text, bytes);
     Opcodes op;
+    // A store between predt and prede carries the shared-memory bounds guard.
+    bool predicated = false;
     while (!program.empty()) {
         const auto newline = program.find('\n');
         const auto line = program.substr(0, newline);
@@ -70,8 +73,13 @@ Opcodes inspect(const piano_direct_shader& shader)
         }
         op.load_branches += has("brao ");
         op.fences += has("fence.");
+        op.global_fences += has("fence.g.");
         op.barriers += has("bar.g");
         op.shared_loads += has("ldl.");
+        op.shared_stores += has("stl.");
+        op.guarded_stores += has("stl.") && predicated;
+        predicated = has("predt") || (predicated && !has("prede"));
+        op.getone += has("getone");
         op.shared_scalar += has("ldl.u32 ") && line.ends_with(", 1");
         op.shared_quad += has("ldl.u32 ") && line.ends_with(", 4");
         op.mads += has("mad.f32");
@@ -193,6 +201,27 @@ void check_tiers(std::span<const uint8_t> air)
     REQUIRE(accumulate.shuffles && !accumulate.shared_loads && accumulate.barriers <= 1 && accumulate.mads);
     const auto& lockstep = results[1];
     REQUIRE(lockstep.shuffles && !lockstep.barriers);
+
+    // A tiled product whose one SIMD group copies both operand tiles into
+    // threadgroup memory with an opaque rank and stride. The numbers cover
+    // the whole shader: the fill is the only shared-memory writer.
+    for (const char* entry : {"tier_coop_fill_16x16", "tier_coop_fill_32x32", "tier_coop_fill_64x32"}) {
+        Result result;
+        char error[1024]{};
+        if (piano_direct_translate_linked_air(air.data(), air.size(), entry, threads.data(), false,
+                                              nullptr, 0, nullptr, 0, caps, consume, &result, error,
+                                              sizeof(error)))
+            throw std::runtime_error(result.error ? result.error : error);
+        const auto& shader = result.shader.code;
+        const auto op = inspect(shader);
+        std::cout << entry << ": " << shader.instruction_units << " units, " << shader.full_regs
+                  << " regs, " << shader.shared_bytes << " B shared, linear "
+                  << unsigned(shader.linear_dispatch) << ", getone " << op.getone << ", fence.g "
+                  << op.global_fences << " of " << op.fences << " fences, bar.g " << op.barriers
+                  << ", stl " << op.shared_stores << " (" << op.guarded_stores << " guarded), isam "
+                  << op.isam << ", peak reads " << op.peak_reads << ", shfl " << op.shuffles
+                  << ", back edges " << op.back_edges << '\n';
+    }
 }
 
 void check_air(std::span<const uint8_t> air, const Fixture& fixture,
