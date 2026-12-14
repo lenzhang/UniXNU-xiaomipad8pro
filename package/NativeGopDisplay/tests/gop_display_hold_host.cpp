@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. gop_display_hold_host.cpp -o /tmp/gop_display_hold_host && /tmp/gop_display_hold_host
+//
+// GopDisplayHold.h: the hold table's rules, and a model of WindowServer's frame loop on pad2 (S36p30 drag profile, 2026-12-14: the
+// frame thread ~22 ms of CoreAnimation work, the encode thread ~16 ms of lowering per frame of which ~6 ms overlaps the frame's own
+// recording, a 120 Hz tick) with and without holds. The model checks the invariant the hold must keep -- no swap is programmed before
+// the frame's command buffer was scheduled -- and what the overlap changes. Its rates are properties of the model, not measurements.
+#include "GopDisplayHold.h"
+
+#include <cassert>
+#include <cstdio>
+
+using namespace gophold;
+
+static int ownerA, ownerB;
+
+static void testTable()
+{
+    Table t;
+    const uint64_t guard = 1000;
+    assert(t.check(0, 10, guard) == Verdict::go);   // nothing held
+    const uint64_t a = t.take(&ownerA, 100);
+    assert(a && t.outstanding() == 1);
+    // A swap submitted after the hold waits; one submitted before it (the previous frame's) does not.
+    assert(t.check(150, 160, guard) == Verdict::wait);
+    assert(t.check(100, 160, guard) == Verdict::wait);   // taken at the submission's own time counts
+    assert(t.check(99, 160, guard) == Verdict::go);
+    // Unknown submission time: every outstanding hold counts.
+    assert(t.check(0, 160, guard) == Verdict::wait);
+    // A submission time from the future (clock skew) is taken as now.
+    assert(t.check(500, 160, guard) == Verdict::wait);
+    // Another owner cannot end it; the owner can, once.
+    assert(!t.end(&ownerB, a) && t.stats.strays == 1);
+    assert(t.end(&ownerA, a) && !t.end(&ownerA, a) && t.stats.strays == 2);
+    assert(t.check(150, 160, guard) == Verdict::go && t.outstanding() == 0);
+    assert(!t.end(&ownerA, 0));   // 0 is never a ticket
+
+    // Tickets are unique and never 0; a full table refuses, and frees a slot on end.
+    uint64_t tickets[kSlots];
+    for (unsigned i = 0; i < kSlots; ++i) {
+        tickets[i] = t.take(&ownerA, 200 + i);
+        assert(tickets[i] && (i == 0 || tickets[i] > tickets[i - 1]));
+    }
+    assert(!t.take(&ownerA, 300) && t.stats.refused == 1);
+    assert(!t.take(nullptr, 300) && t.stats.refused == 2);
+    assert(t.end(&ownerA, tickets[3]) && t.take(&ownerB, 301));
+    // drop ends one owner's holds only.
+    assert(t.drop(&ownerA) == kSlots - 1 && t.outstanding() == 1 && t.stats.dropped == kSlots - 1);
+    assert(t.drop(&ownerB) == 1 && t.outstanding() == 0);
+
+    // The hang guard: a hold at least guard old is removed and reported once; a younger one still waits.
+    Table g;
+    const uint64_t old = g.take(&ownerA, 0);
+    const uint64_t young = g.take(&ownerA, 900);
+    assert(old && young);
+    assert(g.check(950, 1000, guard) == Verdict::wait && g.stats.expired == 1 && g.outstanding() == 1);
+    assert(!g.end(&ownerA, old) && g.end(&ownerA, young));
+    const uint64_t lone = g.take(&ownerA, 2000);
+    assert(lone && g.check(2500, 3000, guard) == Verdict::expired && g.outstanding() == 0 && g.stats.expired == 2);
+    assert(g.check(2500, 3000, guard) == Verdict::go);
+}
+
+// The frame loop. Times in microseconds. Main: a frame starts on a 120 Hz tick, records for kMain us (CA work; draws reach the encode
+// thread during the last kRecord us), commits, then (without holds) waits until the encode thread lowered the frame and the scheduler
+// submitted it, then submits the swap. With holds main submits the swap at once and the next frame's commit waits for this frame's
+// scheduling (the frontend's deferred wait). The display programs a swap once no hold taken before it is outstanding.
+struct Model {
+    static constexpr uint64_t kTick = 8333, kMain = 22000, kRecord = 6000, kEncode = 16000, kSchedule = 500;
+    uint64_t frames = 0, unscheduledPrograms = 0, lastStart = 0, total = 0;
+
+    void run(bool holds, uint64_t until)
+    {
+        Table table;
+        const uint64_t guard = 1000000;
+        uint64_t mainFree = 0, encodeFree = 0, prevScheduled = 0;
+        for (;;) {
+            const uint64_t start = (mainFree + kTick - 1) / kTick * kTick;   // the next tick
+            if (start > until)
+                break;
+            const uint64_t recordStart = start + kMain - kRecord, commit = start + kMain;
+            const uint64_t lowered = (encodeFree > recordStart ? encodeFree : recordStart) + kEncode;
+            encodeFree = lowered;
+            const uint64_t scheduled = lowered + kSchedule;
+            uint64_t swapAt, programmed;
+            if (holds) {
+                const uint64_t ticket = table.take(&ownerA, commit);   // before the commit
+                assert(ticket);
+                swapAt = prevScheduled > commit ? prevScheduled : commit;   // the deferred wait: the previous frame's scheduling
+                if (scheduled <= swapAt) {   // scheduled already: the hold ended before the swap came
+                    assert(table.end(&ownerA, ticket));
+                    assert(table.check(swapAt, swapAt, guard) == Verdict::go);
+                    programmed = swapAt;
+                } else {   // the swap waits in the queue until the scheduler ends the hold
+                    assert(table.check(swapAt, swapAt, guard) == Verdict::wait);
+                    assert(table.end(&ownerA, ticket));
+                    assert(table.check(swapAt, scheduled, guard) == Verdict::go);
+                    programmed = scheduled;
+                }
+            } else {
+                swapAt = programmed = scheduled;   // commitAndWaitUntilSubmitted waited for the scheduling
+            }
+            mainFree = swapAt;
+            if (programmed < scheduled)
+                ++unscheduledPrograms;
+            prevScheduled = scheduled;
+            if (frames)
+                total += start - lastStart;
+            lastStart = start;
+            ++frames;
+        }
+    }
+    double fps() const { return frames > 1 ? 1e6 * double(frames - 1) / double(total) : 0; }
+};
+
+static void testModel()
+{
+    Model serial, held;
+    serial.run(false, 6000000);
+    held.run(true, 6000000);
+    // Neither programs a swap before its frame was scheduled.
+    assert(serial.unscheduledPrograms == 0 && held.unscheduledPrograms == 0);
+    // Serial: 22 ms of CA work plus a ~10.5 ms lowering tail -> 4 ticks (33.3 ms, 30 fps). Held: the tail overlaps the next frame's
+    // CA work -> 3 ticks (25 ms, 40 fps).
+    std::printf("model: serial %.1f fps, held %.1f fps\n", serial.fps(), held.fps());
+    assert(serial.fps() > 29.5 && serial.fps() < 30.5);
+    assert(held.fps() > 39.5 && held.fps() < 40.5);
+}
+
+int main()
+{
+    testTable();
+    testModel();
+    std::printf("GopDisplayHold: table and frame-loop model OK\n");
+    return 0;
+}
