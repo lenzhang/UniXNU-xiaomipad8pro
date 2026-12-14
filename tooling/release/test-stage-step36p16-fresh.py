@@ -344,8 +344,8 @@ class Options(unittest.TestCase):
             (('--step', '24'), refused),
             (('--step', '23', '--step22', 'x', '--step23', 'y'), refused),
             (('--step', '25', '--step24', 'x'), 'unrecognized arguments: --step24'),
-            (('--step', '37', '--step24', 'x'), "argument --step: invalid choice: '37' (choose from '16', '18', '19', "
-                                                  "'20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '30', '31', '32', '33', '34', '35', '36')"),
+            (('--step', '38', '--step24', 'x'), "argument --step: invalid choice: '38' (choose from '16', '18', '19', "
+                                                  "'20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '30', '31', '32', '33', '34', '35', '36', '37')"),
             (('--step', '26', '--step25', 'x', '--fastrpc-stage', 'f', '--drop-unit', 'u'), '--drop-unit starts at Step 3.6.27'),
         ):
             with self.subTest(argv=argv):
@@ -377,6 +377,20 @@ class Options(unittest.TestCase):
         self.assertEqual(caught.exception.code, 2)
         self.assertIn('pin the signed Step 3.6.26', stderr.getvalue())
 
+    def test_step_37_ships_no_vulkan(self):
+        # Owner 2026-12-15 "remove Vulkan outright": from Step 3.6.37 the GPU unit is the Pure Direct bundle (no Hybrid,
+        # no Turnip ICD, no nam-gl-compiler, no separate direct-pure copy, no ICD input record).
+        self.assertEqual(G['NO_VULKAN_STEP'], 37)
+        self.assertEqual(set(G['UNIFIED_EXECUTABLES'][37]), {'pure-direct'})
+        self.assertEqual(G['MACHOS'][:2], ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib'))
+        source = (Path(__file__).parent / 'stage-step36p16.py').read_text()
+        self.assertIn("source = args.bundle_stage / ('pure-direct' if no_vulkan else 'hybrid' if args.step >= 19 else '') / BUNDLE",
+                      source)
+        self.assertIn("    if 19 <= args.step < NO_VULKAN_STEP:\n        pure = out / 'metal/pure-direct' / BUNDLE", source)
+        self.assertIn("provenance['turnip'] = {'icd': None, 'no_vulkan_step': NO_VULKAN_STEP}", source)
+        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_37'], 'HEAD'])
+        self.assertEqual(merged.returncode, 0)
+
     def test_step_26_producers_are_pinned_to_the_merge_207_producer(self):
         # BUILD-s36p26-metal-m207.md: the unified Merge #207 producer built at Merge #208.
         self.assertEqual(G['UNIFIED_EXECUTABLES'][26], {
@@ -389,7 +403,7 @@ class Options(unittest.TestCase):
         self.assertIn("26: DIRECT_SOURCE_26, 27: DIRECT_SOURCE_27,\n                            28: DIRECT_SOURCE_28, 29: DIRECT_SOURCE_29,\n"
                       "                            30: DIRECT_SOURCE_30, 31: DIRECT_SOURCE_31,\n"
                       "                            32: DIRECT_SOURCE_32, 33: DIRECT_SOURCE_33, 34: DIRECT_SOURCE_34, 35: DIRECT_SOURCE_35,\n"
-                      "                            36: DIRECT_SOURCE_36}[args.step]",
+                      "                            36: DIRECT_SOURCE_36, 37: DIRECT_SOURCE_37}[args.step]",
                       STAGER.read_text())
         # Step 3.6.32 (pad2) carries the Step 3.6.31 producer unchanged.
         self.assertEqual((G['UNIFIED_EXECUTABLES'][32], G['DIRECT_DYLIBS'][32], G['DIRECT_SOURCE_32']),

@@ -144,12 +144,21 @@ DIRECT_DYLIBS[35] = '3e3614e515f1355a301d01007e971c926916b7808c1cd9d581f194ce027
 DIRECT_SOURCE_36 = DIRECT_SOURCE_35
 UNIFIED_EXECUTABLES[36] = dict(UNIFIED_EXECUTABLES[35])
 DIRECT_DYLIBS[36] = DIRECT_DYLIBS[35]
+# Step 3.6.37 (owner 2026-12-15, "remove Vulkan outright"): no Vulkan in the userland. The GPU unit installs the Pure Direct
+# bundle (relink-plugin.sh --no-vulkan-icd: no translator bridge, no Turnip ICD, -DPIANO_NO_VULKAN_ICD=1, so every process,
+# WindowServer included, opens the Direct device) at the app-library path and its addons links; nam-gl-compiler (the Hybrid
+# frontend's GLCoreIR helper) and the separate /private/var/piano/direct-pure copy leave the manifest, so the pad's userland
+# installer retires their files. The producer stages pure-direct/ only: no Hybrid, no ICD and no ICD input record.
+NO_VULKAN_STEP = 37
+DIRECT_SOURCE_37 = 'f227c80225127e0efd1ce129842ab4978c7e8097'
+UNIFIED_EXECUTABLES[37] = {'pure-direct': '44442e1d3f0610f4f9a5ebcb3c02dc822b2b1f0e453661c3a554b633d9f4fd68'}
+DIRECT_DYLIBS[37] = '9da81db177aa0a8a973cf0a561eb3fce26c5f3d6845bd13bd9926d109f9666ee'
 # {release step: installed predecessor step}. A release reads the installed trust through --step<N>, where N is this
 # table's entry: the kit's ul-s36p<N>/live and K-s36p<N>.macho.trustcache. Step 3.6.24 was held at NO-GO and never
 # installed, so Step 3.6.25 follows the installed Step 3.6.23 through the same --step23 as Step 3.6.24, not the step
 # before it. Step 3.6.26 follows the installed Step 3.6.25 (its Path B ESPs) through --step25, and Step 3.6.27 the installed
 # Step 3.6.26 through --step26; Step 3.6.28 the installed Step 3.6.27 through --step27.
-INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27, 29: 28, 30: 29, 31: 30, 32: 31, 33: 32, 34: 33, 35: 34, 36: 35}
+INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27, 29: 28, 30: 29, 31: 30, 32: 31, 33: 32, 34: 33, 35: 34, 36: 35, 37: 36}
 # From Step 3.6.29 on a release can be built for a unit whose installed line is an earlier step than the table names
 # (--predecessor-step N, with --stepN: pad2 runs Step 3.6.26 while pad1 runs Step 3.6.28b). The same content, the unit's own
 # installed predecessor as the live stage the installer admits and as the recovery pair. --predecessor-step may name the step
@@ -446,7 +455,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('predecessor', 'bundle_stage', 'bench_stage', 'out'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36), default=16)
+    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37), default=16)
     parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
     parser.add_argument('--step19', type=Path, help='verified Step 3.6.19 predecessor kit for Step 3.6.20')
     parser.add_argument('--step20', type=Path, help='verified Step 3.6.20 predecessor kit for Step 3.6.21')
@@ -471,6 +480,8 @@ def main():
                                                     'S36p34), for Step 3.6.35')
     parser.add_argument('--step35', type=Path, help='verified Step 3.6.35 kit a unit runs (pad1\'s or pad2\'s installed '
                                                     'S36p35), for Step 3.6.36')
+    parser.add_argument('--step36', type=Path, help='verified Step 3.6.36 kit a unit runs (pad1\'s or pad2\'s installed '
+                                                    'S36p36), for Step 3.6.37')
     parser.add_argument('--predecessor-step', type=int, metavar='N',
                         help='Step 3.6.29 on: the installed step of the unit(s) this kit is for, when not the table\'s')
     parser.add_argument('--fastrpc-stage', type=Path, metavar='DIR',
@@ -529,7 +540,8 @@ def main():
 
     subprocess.run(['/usr/bin/shasum', '-a', '256', '-c', 'SHA256SUMS'],
                    cwd=args.bundle_stage, check=True)
-    source = args.bundle_stage / ('hybrid' if args.step >= 19 else '') / BUNDLE
+    no_vulkan = args.step >= NO_VULKAN_STEP
+    source = args.bundle_stage / ('pure-direct' if no_vulkan else 'hybrid' if args.step >= 19 else '') / BUNDLE
     if args.step == 16:
         for name, wanted in EXPECTED.items():
             assert digest(source / name) == wanted, name
@@ -555,9 +567,14 @@ def main():
     gpu_rows.append((file_row(GPU_UNIT, f'{base}/{seal}', seal, seal_data), seal_data))
     subprocess.run([sys.executable, REPO / 'tooling/metal/check-bundle-paths.py',
                     bundle, '--checkout', REPO], check=True)
-    macho_names = (*MACHOS, 'nam-gl-compiler') if args.step >= 20 else MACHOS
+    if no_vulkan:
+        macho_names = MACHOS[:2]
+        assert {path.name for path in (bundle / 'Contents/MacOS').iterdir()} == set(macho_names), 'not the Pure Direct bundle'
+        assert not (args.bundle_stage / 'hybrid').exists() and not (args.bundle_stage / icd_key.RECORD_NAME).exists()
+    else:
+        macho_names = (*MACHOS, 'nam-gl-compiler') if args.step >= 20 else MACHOS
     macho = {name: identity(bundle / 'Contents/MacOS' / name) for name in macho_names}
-    assert all(macho[name]['architectures'] == ['arm64e'] for name in MACHOS)
+    assert all(macho[name]['architectures'] == ['arm64e'] for name in macho_names if name != 'nam-gl-compiler')
     linkage = subprocess.check_output(['/usr/bin/otool', '-L', bundle / 'Contents/MacOS/NativeAdrenoMetal'],
                                       text=True)
     assert any(line.strip().startswith('@loader_path/libpiano_a830_direct.dylib (')
@@ -566,7 +583,8 @@ def main():
     bundles = [(bundle, [row for row, _ in gpu_rows if row['dest'].startswith(base + '/')])]
     pure_rows = []
     pure_provenance = {}
-    if args.step >= 19:
+    pure = bundle   # from Step 3.6.37 the GPU unit's bundle is the Pure one
+    if 19 <= args.step < NO_VULKAN_STEP:
         pure = out / 'metal/pure-direct' / BUNDLE
         shutil.copytree(args.bundle_stage / 'pure-direct' / BUNDLE, pure, dirs_exist_ok=True)
         verify(pure, '--deep')
@@ -771,7 +789,7 @@ def main():
                             28: DIRECT_SOURCE_28, 29: DIRECT_SOURCE_29,
                             30: DIRECT_SOURCE_30, 31: DIRECT_SOURCE_31,
                             32: DIRECT_SOURCE_32, 33: DIRECT_SOURCE_33, 34: DIRECT_SOURCE_34, 35: DIRECT_SOURCE_35,
-                            36: DIRECT_SOURCE_36}[args.step],
+                            36: DIRECT_SOURCE_36, 37: DIRECT_SOURCE_37}[args.step],
                   'bundle_files': {name: digest(path) for name, path in bundle_files.items()},
                   'mach_o': macho, 'turnip': {'patches': {path.name: digest(path) for path in patches}}}
     if args.step >= 19:
@@ -793,7 +811,10 @@ def main():
             provenance['link_bridge_sha256'] = digest(args.bundle_stage / 'bridge-direct.a')
     if args.step >= 23:
         provenance['benchmark_direct_dylib'] = bench_direct
-    if args.step >= ICD_KEY_STEP:
+    if no_vulkan:
+        provenance['turnip'] = {'icd': None, 'no_vulkan_step': NO_VULKAN_STEP}
+        print('PASS no Vulkan: the Pure Direct bundle, no Turnip ICD and no translator bridge', flush=True)
+    elif args.step >= ICD_KEY_STEP:
         # The Hybrid ICD compiles the ABI headers build-turnip-a830.sh stages (NativeAdrenoDirectShared.h gates Mesa 0032's Direct
         # partition): the producer carries the ICD's input record, and it must name this tree's inputs, or the ICD is rebuilt.
         provenance['turnip'].update(icd_key.release_check(REPO, args.bundle_stage / icd_key.RECORD_NAME,
