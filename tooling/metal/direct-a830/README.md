@@ -195,6 +195,41 @@ products against a CPU reference. The c179 bundle harness also runs
 `mps-super-resolution`, a 192×192 convolution, ReLU and 2× resize, through
 MPSGraph and the simulated Direct transport.
 
+## MPS matrix multiply replacement
+
+The two MetalPerformanceShaders FP32 products, `NDArrayMatrixMultiplyNNA14` and
+`NDArrayMatrixMultiplyNNA14_EdgeCase`, run on a register-blocked A830 kernel
+(`gemm_a830.h`) instead of the translated simdgroup-matrix shader, whatever
+application calls them. Only a compile that carries the Metal function name
+(`AirSource::metal_entry`, passed through `compile_native`) is considered, and
+`piano_gemm_recognize` must then prove from the translated NIR that it is the
+same product: buffers 26/28/29 read and 27 written only, FP32 `fmul`/`fadd`/`ffma`
+with no constant that could be an alpha or bias and no read of C, parameter
+words limited to M, N, K, the three row strides and the three batch strides,
+A and B addressed as `batch*wg.z + ld*(tile*wg.axis + index) + k` with k
+bounded by K and the other index by M or N (so k is the contiguous axis of
+both operands, the NT layout every observed pipeline has), C as
+`batch*wg.z + ldC*(tileM*wg.y + m) + tileN*wg.x + n`, tiles of 16 to 128 on 128
+or 256 threads. M, N, K, the strides and the batch offsets come from the
+runtime parameter block, so ragged shapes and padded strides take the same
+code; cells outside M x N are never written. The multiply accumulates
+`acc = mad(a[m,k], b[n,k], acc)` in increasing k from zero (each tile stages 16
+k values through shared memory, zero-filled past M, N and K), which is the
+straightforward K-ordered sum: against a double product the error stays
+within K * 2^-24 * sum|a*b|. Anything not proved (a transposed A, the NN
+layout of B, alpha/beta, half operands, other tiles) keeps the translated
+shader; `PIANO_DIRECT_MPS_GEMM=0` does the same for A/B runs and is part of the
+native cache key. `PIANO_DIRECT_TRACE=1` prints one line per MPS compile saying
+replaced or why not. The NN layout needs a pad2 mpsprobe trace first (see the
+TODO in `gemm_a830.h`).
+
+The host suite interprets the emitted NIR over whole dispatch grids against a
+CPU reference (`gemm_a830_tests.c`: 1x1x1 to 257-row and K = 1280 shapes, padded
+strides, batches, threadgroup race and out-of-bounds checks) and disassembles
+the clean-room `mps_gemm_abi.metal` fixture (`isam_tests.cpp gemm`: no
+shuffles, no global fences, wide shared reads, isam reads, and negative
+controls that must stay on the translated shader).
+
 ## Cooperative tile loops
 
 After specialization, `tile_loops.h` recognizes a zero-based unit counter
