@@ -1035,6 +1035,7 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
         bool kickRegistered = false;
         uint32_t swapID = 0;
         uint64_t deferredSwaps = 0, deferrals = 0, expired = 0, reported = 0;
+        uint64_t unticketed = 0;   // piano-dpu-pipeline: queue sights of a held swap, no ticket captured (observeTickets)
     } hold;
 
     // Serialized by the family work loop.
@@ -3013,8 +3014,16 @@ void NativeGopDisplay::observeTickets()
     gopticket::Seen seen[gopticket::kSlots];
     unsigned count = 0;
     IOMFBSwapIORequest *swap = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst);
-    for (; swap && count < gopticket::kSlots; swap = at<IOMFBSwapIORequest *>(swap, kSwapNext))
-        seen[count++] = {swap, at<uint32_t>(swap, kSwapID), at<uint32_t>(swap, kSwapLayers), at<uint32_t>(swap, kSwapFenceReady)};
+    // A swap a display hold defers gets no ticket while held (its frame's commit is not on the ring yet; GopDisplayHold.h).
+    uint64_t guard = 0;
+    nanoseconds_to_absolutetime(uint64_t(fGpuFenceWaitMs ? fGpuFenceWaitMs : 1000) * 1000000ull, &guard);
+    const uint64_t now = mach_absolute_time();
+    for (; swap && count < gopticket::kSlots; swap = at<IOMFBSwapIORequest *>(swap, kSwapNext)) {
+        const uint32_t swapID = at<uint32_t>(swap, kSwapID);
+        const bool held = gophold::check(fSubmitTimes.peek(swapID), now, guard) == gophold::Verdict::wait;
+        seen[count++] = {swap, swapID, at<uint32_t>(swap, kSwapLayers), at<uint32_t>(swap, kSwapFenceReady), held};
+        fSwapTimeline->hold.unticketed += held;
+    }
     fTickets.observe(seen, count, swap != nullptr, ticketNowUs(), [this](uint32_t *sequence) { return gpuFence(sequence, nullptr); });
 }
 
@@ -3250,8 +3259,9 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                 return;   // nothing new since the last line
             h.reported = holds.taken + holds.expired + h.expired;
             GOPLOG("display holds: %llu taken, %llu ended, %llu refused, %llu strays, %llu dropped, %llu expired, %u out; %llu swaps waited "
-                   "(%llu checks), %llu went on expired holds%s\n", holds.taken, holds.ended, holds.refused, holds.strays, holds.dropped,
-                   holds.expired, held, h.deferredSwaps, h.deferrals, h.expired, h.kickRegistered ? "" : " (no kick: ticks only)");
+                   "(%llu checks), %llu went on expired holds, %llu held sights unticketed%s\n", holds.taken, holds.ended, holds.refused,
+                   holds.strays, holds.dropped, holds.expired, held, h.deferredSwaps, h.deferrals, h.expired, h.unticketed,
+                   h.kickRegistered ? "" : " (no kick: ticks only)");
         }();
         [&]() __attribute__((noinline)) {
             const bool cursorPlane = cursorPlaneEnabled();

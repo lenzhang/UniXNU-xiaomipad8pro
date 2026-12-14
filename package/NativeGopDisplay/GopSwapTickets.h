@@ -31,11 +31,14 @@ constexpr bool enabled(uint32_t arg, unsigned abi, bool internal, bool flip, boo
 }
 
 // One request of the family's finalized queue as swap_begin_gated sees it. layers and ready are the raw 32-bit words of the
-// request (diagnostics only: which of them the family's own readiness rule would have passed).
+// request (diagnostics only: which of them the family's own readiness rule would have passed). held: a display hold
+// (GopDisplayHold.h) taken before the swap's submission is outstanding, so its frame's commit is not on the ring yet: no ticket
+// is captured for it (the ring's newest would not cover its frame); it gets one when first seen unheld.
 struct Seen {
     const void *request = nullptr;
     uint32_t swapID = 0;
     uint32_t layers = 0, ready = 0;
+    bool held = false;
 };
 
 enum class Source : uint8_t {
@@ -122,6 +125,7 @@ struct Table {
         for (unsigned i = 0; i < count; i++) {
             const Seen &s = queue[i];
             if (!s.request || find(s.request, s.swapID)) continue;
+            if (s.held) continue;   // captured at its first unheld sight (NativeGopDisplay counts these: SwapState::hold)
             Ticket *free = nullptr;
             for (Ticket &t : tickets)
                 if (!t.live && !free) free = &t;

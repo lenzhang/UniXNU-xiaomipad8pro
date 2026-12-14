@@ -381,9 +381,44 @@ static int model()
     return 0;
 }
 
+// Display holds (GopDisplayHold.h) with the pipeline on: a swap queued while a hold taken before it is outstanding gets no
+// ticket; once the hold ends (its frame's commit on the ring) the first unheld sight captures, and PROGRAM's fence covers the
+// held commit, never the ring's earlier sequence (regression: a ticket captured while held flipped an unrendered frame).
+static int heldSwaps()
+{
+    int a, b;
+    Table t;
+    uint32_t ring = 200;   // the newest sequence before the held frame's commit reaches the ring
+    const auto read = [&](uint32_t *s) { *s = ring; return true; };
+    Seen held[] = {{&a, 7, 1, 1, true}};
+    t.observe(held, 1, false, 1000, read);
+    t.observe(held, 1, false, 2000, read);   // still held at the next tick
+    CHECK(t.live() == 0 && t.stats.captured == 0 && t.stats.failed == 0);
+    ring = 201;   // the hold ended at the runtime's scheduling: the held frame's commit is sequence 201
+    Seen unheld[] = {{&a, 7, 1, 1, false}};
+    t.observe(unheld, 1, false, 3000, read);
+    CHECK(t.live() == 1 && t.find(&a, 7)->fence == 201);
+    Selection s = t.select(&a, 7, 3000, true, true, ring);
+    CHECK(s.fenced && s.fence == 201 && s.source == Source::Ticket);
+
+    // A held successor behind an unheld head: the head is ticketed, the successor not until its own hold ends; a ticket taken
+    // before (an unheld sight) is kept while a later look reports it held (it never chases newer work).
+    ring = 300;
+    Seen pair[] = {{&a, 8, 1, 1, false}, {&b, 9, 1, 1, true}};
+    t.observe(pair, 2, false, 4000, read);
+    CHECK(t.find(&a, 8) && t.find(&a, 8)->fence == 300 && !t.find(&b, 9));
+    ring = 301;
+    Seen later[] = {{&a, 8, 1, 1, true}, {&b, 9, 1, 1, false}};
+    t.observe(later, 2, false, 5000, read);
+    CHECK(t.find(&a, 8)->fence == 300 && t.find(&b, 9)->fence == 301);
+    s = t.select(&b, 9, 5000, true, true, ring);
+    CHECK(s.fence == 301 && s.source == Source::Ticket);
+    return 0;
+}
+
 int main()
 {
-    if (tableRules() || model()) return 1;
+    if (tableRules() || heldSwaps() || model()) return 1;
     std::printf("gop_swap_tickets_host: PASS\n");
     return 0;
 }
