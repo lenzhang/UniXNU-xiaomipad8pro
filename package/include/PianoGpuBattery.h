@@ -24,4 +24,11 @@ struct PackLadder {
 // piano-gpu-power-state param4: CPU heat in the original low two bits, GPU rung above it.
 constexpr unsigned packReport(unsigned heat, unsigned rung) { return heat | (rung << 2); }
 constexpr bool packReportValid(uintptr_t report) { return (report >> 2) <= packBandsCount; }
+
+// Optional PowerState column in param4 above the existing two heat and
+// three rung bits. Zero means an older sender, with no column attached.
+constexpr unsigned kKnobStateShift = 5;
+constexpr unsigned powerReport(unsigned pack, unsigned column) { return pack | ((column + 1) << kKnobStateShift); }
+constexpr uintptr_t packFromPowerReport(uintptr_t report) { return report & ((1u << kKnobStateShift) - 1); }
+constexpr uintptr_t knobStateCode(uintptr_t report) { return report >> kKnobStateShift; }
 }  // namespace pianogpu

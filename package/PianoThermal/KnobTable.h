@@ -91,7 +91,7 @@ class Table {
     for (auto &column : rows_[i].values) column = value;
   }
 
-  bool replace(const char *p)
+  __attribute__((noinline)) bool replace(const char *p)
   {
     Row rows[N];
     for (unsigned i = 0; i < N; ++i) rows[i] = rows_[i];
@@ -113,13 +113,18 @@ class Table {
   }
 
   // Rows are space-separated so sysctl(8) shows the whole table on one line.
-  size_t format(char *buffer, size_t size) const
+  __attribute__((noinline)) size_t format(char *buffer, size_t size, bool withState = false) const
   {
     size_t at = 0;
     for (unsigned i = 0; i < N; ++i) {
       const auto &v = rows_[i].values;
       const int n = snprintf(buffer + at, size - at, "%s%s=%u,%u,%u,%u,%u,%u", i ? " " : "", specs_[i].name,
                              v[0], v[1], v[2], v[3], v[4], v[5]);
+      if (n < 0 || size_t(n) >= size - at) return 0;
+      at += size_t(n);
+    }
+    if (withState) {
+      const int n = snprintf(buffer + at, size - at, " knob_state=%s", perf::powerStateName(state_));
       if (n < 0 || size_t(n) >= size - at) return 0;
       at += size_t(n);
     }

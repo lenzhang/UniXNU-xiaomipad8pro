@@ -239,6 +239,8 @@ uint32_t measuredSocId(uint32_t *found)
 }
 }  // namespace
 
+uint32_t pianoGpuInputFloorMhz();
+
 extern "C" IOReturn piano_a830_board_start(unsigned level)
 {
   static bool started;
@@ -258,8 +260,7 @@ extern "C" IOReturn piano_a830_board_start(unsigned level)
     board.knobs.irq = 1;
     board.flags |= 1u << Adreno830KnobIrq;
   }
-  board.input_floor_mhz = 607;
-  bootArgument(nullptr, "piano-gpu-input-floor", &board.input_floor_mhz);
+  board.input_floor_mhz = pianoGpuInputFloorMhz();
   // GH6 (a), read once: the RSC completion rule this driver shares with the other DRV-2 users (PianoRpmhIrqOnly.h).
   uint32_t irqOnly = 1;
   bootArgument(nullptr, PIANO_RPMH_IRQ_ONLY_ARG, &irqOnly);

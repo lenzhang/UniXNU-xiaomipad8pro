@@ -976,7 +976,7 @@ boot default `piano-cpufreq-fullopp`, 1 since 2026-11-24 gpu/throttle1), acting 
   (87 °C by default, with earlier recovery in §16) one level per `piano-cpufreq-fullopp-rise-ms` (100; §14's policies keep `piano-cpufreq-rise-ms`,
   1000); no temperature gate on bursts and boosts beyond the thermal limit itself (`piano-cpufreq-fullopp-gate=1` keeps §14's). The
   critical cut (125 C - margin) and the protection policy stay as they are.
-- **Launch clamp** (2026-11-29, `machdep.piano_cpufreq_launch_clamp`, root 0/1, boot default `piano-cpufreq-launch-clamp`, 1; host
+- **Launch clamp** (2026-11-29, `machdep.piano_cpufreq_launch_clamp`, root 0/1, see Knob table for defaults; host
   tests `thermal_host` testLaunchClamp): the launch pin (cpu0-5 2745.6, cpu6-7 4089.6 MHz, floor = cap, 1.5 s after an app or
   app-extension exec) is held under the thermal limit instead of being cancelled at its first step: the Governor keeps floor and
   ceiling under the 95 C limit, so cpu6-7 run at min(4089.6, the limit's level) and return to 4089.6 when the limit releases inside
@@ -1081,6 +1081,33 @@ boot default `piano-cpufreq-fullopp`, 1 since 2026-11-24 gpu/throttle1), acting 
   launch_clamp= boost_latch=` and a last segment `| power_state= charger_mw= ac_released= ac_floor= ac_floor0= ac_floor_on=
   lpm_cap= lpm_cap0= lpm_cap_on= soc_pct= battery_strict_pct= battery_strict= battery_ma= battery_mean_ma= battery_mean_valid=
   ac_return_ms= ac_hold_pct= ac_drop_pct=`.
+
+#### Knob table
+
+PianoThermal selects one column per governor tick from its existing power state, including the battery guards. The columns follow
+the order in `perf::PowerState`. Startup uses `battery-auto` until the first power-state decision.
+
+| Row | ac-strong | ac-weak | battery-high | battery-auto | low-power | battery-low |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `hot` (°C) | 105 | 105 | 105 | 105 | 105 | 105 |
+| `launch_clamp` | 0 | 0 | 0 | 1 | 1 | 1 |
+| `perf_tick_ms` | 5 | 5 | 5 | 5 | 5 | 5 |
+| `schedutil` | 1 | 1 | 1 | 1 | 1 | 1 |
+| `fullopp` | 1 | 1 | 1 | 1 | 1 | 1 |
+| `perf_max` | 0 | 0 | 0 | 0 | 0 | 0 |
+
+- `machdep.piano_knob_table` reads all rows followed by `knob_state=<state>`. Root writes space-separated rows such as
+  `hot=105 launch_clamp=0,0,0,1,1,1`. Supply one value to fill a row or six values in column order. Writes clamp values to each
+  row's bounds. A malformed write leaves the entire table intact and logs one line.
+- Writing an existing `machdep.piano_cpufreq_<row>` sysctl sets an override across all states. `machdep.piano_knob_auto` reads the
+  override count. Root writes `1` to clear the overrides. `machdep.piano_cpufreq_state` appends `knob_state` and each selected row as
+  `name=value(t)` for a table value or `name=value(o)` for an override.
+- `piano-knob-<row>=<values>` sets a boot row and takes precedence over an explicit legacy `piano-cpufreq-<row-with-hyphens>=N`,
+  which sets all six columns. The legacy `piano-cpufreq-hot` boot argument also accepts `0` for the DT passive trips.
+- `perf_max` keeps its guard and lease duration. A newly selected nonzero table value requests one lease when the guard admits
+  it. `1` requests 1800 seconds and larger values specify seconds up to 1800. A successful sysctl write retains override precedence
+  after the lease ends, and the existing sysctl read reports whether the lease is active.
+
 
 ### 16. The hardware safety envelope: `machdep.piano_cpufreq_skin_policy`, `machdep.piano_cpufreq_battery_guard` (2026-11-29)
 

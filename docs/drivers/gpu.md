@@ -221,6 +221,25 @@ kernel side must provide (2026-11-11).
 | `piano-metal-report=0/1/2` | 1 | the plugin's abort reporter: off / the desktop's system processes / every process that loads the plugin (userspace, read through kern.bootargs) |
 | `native-gop-display-gpu-fence=0/1` | 1 | NativeGopDisplay waits for the GPU's fence before a swap's copy (§8) |
 
+#### Knob table
+
+PianoA830 takes its column from PianoThermal's power-state report. It starts in `battery-auto` and also accepts reports from older
+PianoThermal builds. The GPU's floor, Low Power ceiling and pack-temperature policy still use the report's power and thermal fields.
+
+| Row | ac-strong | ac-weak | battery-high | battery-auto | low-power | battery-low |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `input_floor` (MHz) | 607 | 607 | 607 | 607 | 607 | 607 |
+| `ac_floor` (MHz) | 607 | 607 | 607 | 607 | 607 | 607 |
+| `idle_votes` | 3 | 3 | 3 | 3 | 3 | 3 |
+
+- `machdep.piano_gpu_knob_table` reads all rows followed by `knob_state=<state>`. Root writes space-separated `name=value` or
+  `name=v0,v1,v2,v3,v4,v5` rows. A single value fills the row. Floor values accept zero (off) or clamp to 160–1100 MHz for
+  `input_floor` and 222–1100 MHz for `ac_floor`. `idle_votes` clamps to 0–3. Malformed input leaves the table intact and logs one line.
+- Successful writes to `machdep.piano_gpu_input_floor`, `machdep.piano_gpu_ac_floor` and `machdep.piano_gpu_idle_votes` override
+  the chosen row in every state. `machdep.piano_gpu_knob_auto` reads the override count. Root writes `1` to clear the overrides.
+- `piano-knob-input_floor`, `piano-knob-ac_floor` and `piano-knob-idle_votes` accept one or six boot values and take precedence
+  over their existing single-value `piano-gpu-*` arguments.
+
 ### 7. Kernel archive / component
 
 Native kext `com.unixnu.driver.PianoA830` (`tooling/k27/kext/PianoA830.json`, objects `@OUT@/native-kexts/PianoA830/objects.json`).

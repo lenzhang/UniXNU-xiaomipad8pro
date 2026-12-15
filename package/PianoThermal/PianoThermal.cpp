@@ -949,8 +949,7 @@ int sysctlKnobTable(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   char text[256];
   {
     pianoknobctl::Lock lock(gCpuKnobLock);
-    const size_t at = gCpuKnobs.format(text, sizeof text);
-    catf(text, sizeof text, int(at), " knob_state=%s", perf::powerStateName(gCpuKnobs.state()));
+    gCpuKnobs.format(text, sizeof text, true);
   }
   const int status = SYSCTL_OUT(req, text, strlen(text) + 1);
   if (status || !req->newptr) return status;
@@ -1457,7 +1456,7 @@ IOReturn gpuCeiling(uint32_t khz)
 // battery-strict rule (machdep.piano_gpu_battery_strict_pct). The levels and their switches are PianoA830's (machdep.piano_gpu_ac_floor,
 // machdep.piano_gpu_lpm_cap). The battery guard (Envelope.h, machdep.piano_cpufreq_battery_guard; heat is normal with it off) goes on top
 // (Envelope.h gpuPowerStateGuarded): warm and up no floor. Param4 also carries the independent pack GPU rung.
-[[clang::noinline]] void gpuPowerStateReport(perf::PowerState modeState, perf::BatteryHeat heat, unsigned packRung, PowerSource measured, Profile profile, uint32_t inputMw,
+[[clang::noinline]] void gpuPowerStateReport(perf::PowerState modeState, perf::PowerState knobState, perf::BatteryHeat heat, unsigned packRung, PowerSource measured, Profile profile, uint32_t inputMw,
                          bool released, uint64_t now)
 {
   static int sentKey = -1;
@@ -1467,7 +1466,8 @@ IOReturn gpuCeiling(uint32_t khz)
   const int state = int(perf::darkGpuPowerState(guarded, cpuDark()));   // piano-dark-idle bit 2
   const int battery = measured == PowerSource::battery;
   const int socCode = soc >= 0 && soc <= 100 ? soc + 1 : 0;
-  const unsigned report = pianogpu::packReport(unsigned(heat), packRung);
+  const unsigned pack = pianogpu::packReport(unsigned(heat), packRung);
+  const unsigned report = pianogpu::powerReport(pack, unsigned(knobState));
   const int key = state | battery << 4 | int(report) << 5 | socCode << 16;
   if (key == sentKey && now < next) return;
   next = now + 10000000000ull;
@@ -1475,10 +1475,13 @@ IOReturn gpuCeiling(uint32_t khz)
   IOService *gpu = match ? IOService::copyMatchingService(match) : nullptr;
   OSSafeReleaseNULL(match);
   if (!gpu) return;
-  const IOReturn r = gpu->callPlatformFunction("piano-gpu-power-state", false, reinterpret_cast<void *>(uintptr_t(state)),
-                                               reinterpret_cast<void *>(uintptr_t(socCode)),
-                                               reinterpret_cast<void *>(uintptr_t(battery)),
-                                               reinterpret_cast<void *>(uintptr_t(report)));
+  const auto send = [&](unsigned payload) {
+    return gpu->callPlatformFunction("piano-gpu-power-state", false, reinterpret_cast<void *>(uintptr_t(state)),
+                                     reinterpret_cast<void *>(uintptr_t(socCode)), reinterpret_cast<void *>(uintptr_t(battery)),
+                                     reinterpret_cast<void *>(uintptr_t(payload)));
+  };
+  IOReturn r = send(report);
+  if (r == kIOReturnBadArgument) r = send(pack);   // old GPU kexts accept the original payload
   gpu->release();
   if (r != kIOReturnSuccess) return;   // asked again in 10 s
   if ((key & 0x6f) != (sentKey & 0x6f))   // the state or the battery guard's level changed (sentKey -1: the first report)
@@ -3039,7 +3042,7 @@ void PianoThermal::cpuUpdateSocLimit()
   gpuPowerStateReport(batteryStrict ? perf::powerState(power_ == PowerSource::external, power_ == PowerSource::battery, inputStrong,
                                                       profile == Profile::saver, highNow, false)
                                     : pstate,
-                      battHeat, packRung, power_, profile, inputMw_, inputStrong, now);
+                      pstate, battHeat, packRung, power_, profile, inputMw_, inputStrong, now);
 }
 
 void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sensorsDue, uint64_t loadWindowNs)

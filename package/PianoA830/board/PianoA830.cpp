@@ -83,6 +83,8 @@
 #include "PianoGpuIdle.h"
 #include "PianoGpuQualificationLog.h"
 #include "PianoGpuSysctl.h"
+#include "PianoGpuKnobs.h"
+#include <PianoKnobSysctl.h>
 #include "../../include/PianoGpuQualificationDisplay.h"
 
 extern "C" int adreno830_qual607_control(int);
@@ -817,6 +819,63 @@ extern "C" uint32_t adreno830_board_cpu_mhz(void)
   return mhz;
 }
 
+namespace {
+namespace knobs = pianothermal::knobs;
+namespace perf = pianothermal::perf;
+
+knobs::Table gGpuKnobs(pianogpu::kGpuKnobs);
+IOLock *gGpuKnobLock;
+uint32_t gGpuInputFloorMhz, gGpuIdleVotes;
+volatile uint32_t gAcFloorMhz;  // requested floor of kPowerFloor
+
+void publishGpuKnobs()
+{
+  __atomic_store_n(&gGpuInputFloorMhz, gGpuKnobs.effective(pianogpu::inputFloor), __ATOMIC_RELEASE);
+  __atomic_store_n(&gAcFloorMhz, gGpuKnobs.effective(pianogpu::acFloor), __ATOMIC_RELEASE);
+  __atomic_store_n(&gGpuIdleVotes, gGpuKnobs.effective(pianogpu::idleVotes), __ATOMIC_RELEASE);
+}
+
+void readGpuKnobs()
+{
+  uint32_t value;
+  if (PE_parse_boot_argn("piano-gpu-input-floor", &value, sizeof value))
+    gGpuKnobs.fillRow(pianogpu::inputFloor, pianogpu::kGpuKnobs[pianogpu::inputFloor].clamp(value));
+  if (PE_parse_boot_argn("piano-gpu-ac-floor", &value, sizeof value)) {
+    if (!pianogpu::acFloorValid(value)) {
+      piano_a830_note("power policy: piano-gpu-ac-floor=%u is not 0 or %u..%u MHz: off", value, pianogpu::kAcFloorMinMhz,
+                      pianogpu::kAcFloorMaxMhz);
+      value = 0;
+    }
+    gGpuKnobs.fillRow(pianogpu::acFloor, value);
+  }
+  if (PE_parse_boot_argn("piano-gpu-idle-votes", &value, sizeof value))
+    gGpuKnobs.fillRow(pianogpu::idleVotes, value <= A830IdleVotesAll ? value : 0);
+
+  const char *const args[] = {"piano-knob-input_floor", "piano-knob-ac_floor", "piano-knob-idle_votes"};
+  static_assert(sizeof args / sizeof args[0] == pianogpu::knobCount);
+  for (unsigned i = 0; i < pianogpu::knobCount; ++i)
+    if (!pianoknobctl::readBootRow(gGpuKnobs, i, args[i])) piano_a830_note("knob table: malformed %s", args[i]);
+  publishGpuKnobs();
+}
+
+// Bring-up consumes the published values. Reconcile writes that raced with
+// DCVS startup, and avoid restarting a live floor when its value is unchanged.
+[[clang::noinline]] void applyGpuLiveKnobs()
+{
+  const uint32_t input = gGpuKnobs.effective(pianogpu::inputFloor);
+  if (adreno830_dcvs_input_floor() != input) adreno830_dcvs_set_input_floor(input);
+  A830IdleVotesState live = {};
+  adreno830_idle_votes_state(&live);
+  const uint32_t idle = gGpuKnobs.effective(pianogpu::idleVotes);
+  if (live.mode == 1 && live.mask != idle) adreno830_idle_votes_set(idle);
+}
+}  // namespace
+
+uint32_t pianoGpuInputFloorMhz()
+{
+  return __atomic_load_n(&gGpuInputFloorMhz, __ATOMIC_ACQUIRE);
+}
+
 // The GPU's idle policy (adreno830/A830Idle.h):
 //   piano-gpu-idle=0|1|2 (default 1): 0 as before; 1 the stretched DCVS idle window; 2 + the idle votes and slumber;
 //   piano-gpu-idle-ms=<ms> (1000, 100..60000): quiet this long -> the idle votes and slumber;
@@ -846,8 +905,7 @@ extern "C" void adreno830_board_idle(A830IdleConfig *config)
   config->railVlvl = bootArg("piano-gpu-idle-rails", 0x140);
   // args governance: absent piano-gpu-idle-votes is the installed 3 (all live votes on the daily line); an explicit 0 still
   // means no live votes; the mode 1 gate stays.
-  const uint32_t liveVotes = bootArg("piano-gpu-idle-votes", 3);
-  config->liveVotes = config->mode == 1 && liveVotes <= A830IdleVotesAll ? uint8_t(liveVotes) : 0;
+  config->liveVotes = config->mode == 1 ? uint8_t(__atomic_load_n(&gGpuIdleVotes, __ATOMIC_ACQUIRE)) : 0;
   // gpu-slumber (2026-11-29): mode 1's CX-keeping slumber from the boot (0 off, 1 after piano-gpu-idle-ms, 100..60000 ms); a value the
   // switch refuses is off. The strict R3b line refuses it later (adreno830 bindPower), as the run-time switch does.
   uint32_t p1Ms = 0;
@@ -1438,8 +1496,13 @@ int sysctlGpuInputFloor(struct sysctl_oid *oidp,void *,int,struct sysctl_req *re
   const int err=sysctl_handle_int(oidp,&value,0,req);
   if(err || !req->newptr)return err;
   if(value<0)return EINVAL;
-  const int error=pianogpu::dcvsInputFloorWriteError(adreno830_dcvs_set_input_floor(uint32_t(value)));
-  if(error)return error;
+  {
+    pianoknobctl::Lock lock(gGpuKnobLock);
+    const int error = pianogpu::dcvsInputFloorWriteError(adreno830_dcvs_set_input_floor(uint32_t(value)));
+    if (error) return error;
+    gGpuKnobs.setOverride(pianogpu::inputFloor, uint32_t(value));
+    publishGpuKnobs();
+  }
   gpuLine("input floor %d MHz (machdep.piano_gpu_input_floor; hold 80 ms after each submission)",value);
   return 0;
 }
@@ -1596,7 +1659,6 @@ void registerGpuCacheBatch()
 }
 // ---- the power policy: floor and Low Power cap (PianoGpuCeiling.h; machdep.piano_gpu_ac_floor, _lpm_cap, _power_state) -------------
 IOReturn ceilingSet(uintptr_t client, uintptr_t khz);
-volatile uint32_t gAcFloorMhz;       // the floor of kPowerFloor: 0 off, 222..1100 (default 607)
 volatile uint32_t gLowCapMhz;        // the ceiling of kPowerLowCap: 0 off, 160..1100 (default 342)
 volatile uint32_t gPowerState;       // PianoThermal's last report (pianogpu::kPowerGovernor / kPowerFloor / kPowerLowCap)
 volatile uint32_t gBatteryStrictPct; // battery-strict threshold in percent (default 30, 0 off)
@@ -1628,6 +1690,91 @@ void powerPolicyApply(const char *why)
             heat == pianogpu::kBatteryWarm ? "warm (no floor)" : "normal");
   __atomic_store_n(&gPowerStateInForce, state | uint32_t(strict) << 8 | (heat & 3u) << 9, __ATOMIC_RELEASE);
 }
+int sysctlGpuKnobAuto(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+  if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  if (req->newptr && req->newlen != sizeof(int)) return EINVAL;
+  int value;
+  {
+    pianoknobctl::Lock lock(gGpuKnobLock);
+    value = int(gGpuKnobs.overrideCount());
+  }
+  const int error = sysctl_handle_int(oid, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value != 1) return EINVAL;
+  pianoknobctl::Lock lock(gGpuKnobLock);
+  gGpuKnobs.clearOverrides();
+  publishGpuKnobs();
+  powerPolicyApply("knob auto");
+  applyGpuLiveKnobs();
+  return 0;
+}
+
+int sysctlGpuKnobTable(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  char text[208];
+  {
+    pianoknobctl::Lock lock(gGpuKnobLock);
+    gGpuKnobs.format(text, sizeof text, true);
+  }
+  const int status = SYSCTL_OUT(req, text, strlen(text) + 1);
+  if (status || !req->newptr) return status;
+  const int error = pianoknobctl::readTableWrite(req, text, sizeof text);
+  if (error && error != EINVAL) return error;
+  if (!error) {
+    pianoknobctl::Lock lock(gGpuKnobLock);
+    if (gGpuKnobs.replace(text)) {
+      publishGpuKnobs();
+      powerPolicyApply("knob table");
+      applyGpuLiveKnobs();
+      return 0;
+    }
+  }
+  gpuLine("knob table: malformed machdep.piano_gpu_knob_table write");
+  return EINVAL;
+}
+
+void registerGpuKnobs()
+{
+  static struct sysctl_oid table, automatic;
+  table.oid_parent = automatic.oid_parent = &sysctl__machdep_children;
+  table.oid_number = automatic.oid_number = OID_AUTO;
+  table.oid_version = automatic.oid_version = SYSCTL_OID_VERSION;
+  constexpr unsigned rw = CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+  table.oid_kind = int(CTLTYPE_STRING | rw);
+  table.oid_name = "piano_gpu_knob_table";
+  table.oid_handler = sysctlGpuKnobTable;
+  table.oid_fmt = "A";
+  table.oid_descr = "GPU knob rows and power state; root writes space-separated name=values rows";
+  automatic.oid_kind = int(CTLTYPE_INT | rw);
+  automatic.oid_name = "piano_gpu_knob_auto";
+  automatic.oid_handler = sysctlGpuKnobAuto;
+  automatic.oid_fmt = "I";
+  automatic.oid_descr = "GPU knob override count; root writes 1 to clear all";
+  sysctl_register_oid(&table);
+  sysctl_register_oid(&automatic);
+}
+
+// Called under the knob lock by the power-state report, after its pack cap.
+bool selectGpuKnobs(perf::PowerState state)
+{
+  if (state == gGpuKnobs.state()) return false;
+  const auto previous = gGpuKnobs.state();
+  uint32_t before[pianogpu::knobCount];
+  for (unsigned i = 0; i < pianogpu::knobCount; ++i) before[i] = gGpuKnobs.effective(i);
+  gGpuKnobs.select(state);
+  publishGpuKnobs();
+  char changes[96] = {};
+  size_t at = 0;
+  for (unsigned i = 0; i < pianogpu::knobCount; ++i)
+    if (before[i] != gGpuKnobs.effective(i))
+      at += size_t(snprintf(changes + at, sizeof changes - at, " %s=%u", pianogpu::kGpuKnobs[i].name, gGpuKnobs.effective(i)));
+  gpuLine("knob state %s -> %s:%s", perf::powerStateName(previous), perf::powerStateName(state),
+          at ? changes : " no value changes");
+  return true;
+}
+
 int sysctlGpuPowerMhz(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
   auto *target = static_cast<volatile uint32_t *>(arg1);
@@ -1636,7 +1783,13 @@ int sysctlGpuPowerMhz(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysc
   if (err || !req->newptr) return err;
   if (value < 0 || !(arg2 == 2 ? pianogpu::batteryStrictValid(uintptr_t(value)) :
                      arg2 ? pianogpu::lowCapValid(uintptr_t(value)) : pianogpu::acFloorValid(uintptr_t(value)))) return EINVAL;
-  __atomic_store_n(target, uint32_t(value), __ATOMIC_RELEASE);
+  pianoknobctl::Lock lock(gGpuKnobLock);
+  if (!arg2) {
+    gGpuKnobs.setOverride(pianogpu::acFloor, uint32_t(value));
+    publishGpuKnobs();
+  } else {
+    __atomic_store_n(target, uint32_t(value), __ATOMIC_RELEASE);
+  }
   powerPolicyApply("sysctl");
   return 0;
 }
@@ -1692,7 +1845,12 @@ int sysctlGpuIdleVotes(struct sysctl_oid *oidp, void *, int, struct sysctl_req *
   const int err = sysctl_handle_int(oidp, &value, 0, req);
   if (err || !req->newptr) return err;
   if (value < 0 || uint32_t(value) > A830IdleVotesAll) return EINVAL;
-  if (adreno830_idle_votes_set(uint32_t(value))) return EBUSY;
+  {
+    pianoknobctl::Lock lock(gGpuKnobLock);
+    if (adreno830_idle_votes_set(uint32_t(value))) return EBUSY;
+    gGpuKnobs.setOverride(pianogpu::idleVotes, uint32_t(value));
+    publishGpuKnobs();
+  }
   gpuLine("idle: machdep.piano_gpu_idle_votes=%d (was %u): %s%s while the GPU is quiet %s", value, state.mask,
           value & 1 ? "host CX/MX to the idle level" : "", value == 3 ? ", " : "", value & 2 ? "host DDR to the display's floor" :
           value ? "" : "host votes kept (as before)");
@@ -2907,6 +3065,10 @@ void run(void *, wait_result_t)
   }
   runPhase(RunBringUp);
   const IOReturn result = piano_a830_board_start(2);
+  {
+    pianoknobctl::Lock lock(gGpuKnobLock);
+    applyGpuLiveKnobs();
+  }
   __atomic_store_n(&gSyncSince, mach_absolute_time(), __ATOMIC_RELAXED);
   __atomic_store_n(&gSyncState, 3u, __ATOMIC_RELEASE);
   runPhase(RunReport);
@@ -3086,6 +3248,13 @@ bool PianoA830::start(IOService *provider)
     piano_a830_note("FAILED: no ceiling lock");
     return false;
   }
+  gGpuKnobLock = IOLockAlloc();
+  if (!gGpuKnobLock) {
+    IOLockFree(gCeilingLock);
+    gCeilingLock = nullptr;
+    return false;
+  }
+  readGpuKnobs();
   started = true;
   piano_halt_set_gpu_shutdown(adreno830_shutdown_watchdogs);
   // Board parsing happens later on the bring-up thread; allocate before its first qualification record, under S10's own rule
@@ -3108,19 +3277,12 @@ bool PianoA830::start(IOService *provider)
   registerGpuDisplayBound();
   registerGpuBoost();
   {
-    uint32_t acFloor = bootArg("piano-gpu-ac-floor", pianogpu::kAcFloorDefaultMhz);
     uint32_t lowCap = bootArg("piano-gpu-lpm-cap", pianogpu::kLowCapDefaultMhz);
-    if (!pianogpu::acFloorValid(acFloor)) {
-      piano_a830_note("power policy: piano-gpu-ac-floor=%u is not 0 or %u..%u MHz: off", acFloor, pianogpu::kAcFloorMinMhz,
-                      pianogpu::kAcFloorMaxMhz);
-      acFloor = 0;
-    }
     if (!pianogpu::lowCapValid(lowCap)) {
       piano_a830_note("power policy: piano-gpu-lpm-cap=%u is not 0 or %u..%u MHz: off", lowCap, pianogpu::kLowCapMinMhz,
                       pianogpu::kLowCapMaxMhz);
       lowCap = 0;
     }
-    __atomic_store_n(&gAcFloorMhz, acFloor, __ATOMIC_RELEASE);
     __atomic_store_n(&gLowCapMhz, lowCap, __ATOMIC_RELEASE);
     uint32_t strictPct = bootArg("piano-gpu-battery-strict-pct", pianogpu::kBatteryStrictDefaultPct);
     if (!pianogpu::batteryStrictValid(strictPct)) strictPct = pianogpu::kBatteryStrictDefaultPct;
@@ -3128,12 +3290,14 @@ bool PianoA830::start(IOService *provider)
     piano_a830_note("power policy: battery-strict under %u %% on battery (leaves at +3): the Low Power ceiling whatever the Energy "
                     "Mode (machdep.piano_gpu_battery_strict_pct, 0 off)", strictPct);
     registerGpuPowerPolicy();
+    registerGpuKnobs();
     registerGpuIdleVotes();
     registerGpuIdleP1();
     piano_a830_note("power policy: floor piano-gpu-ac-floor=%u MHz (external power while the battery is not draining, PianoThermal's ac-strong; "
                     "or High Power on battery), Low Power ceiling "
                     "piano-gpu-lpm-cap=%u MHz, else the governor alone; PianoThermal reports the state; every other ceiling wins "
-                    "(machdep.piano_gpu_ac_floor, machdep.piano_gpu_lpm_cap, machdep.piano_gpu_power_state)", acFloor, lowCap);
+                    "(machdep.piano_gpu_ac_floor, machdep.piano_gpu_lpm_cap, machdep.piano_gpu_power_state)",
+                    __atomic_load_n(&gAcFloorMhz, __ATOMIC_ACQUIRE), lowCap);
   }
   registerGlSurfaceClient();
   registerGpuBusy();
@@ -3310,20 +3474,26 @@ IOReturn PianoA830::callPlatformFunction(const OSSymbol *functionName, bool wait
   // hold in ms (0 = the touch hold). From the input kexts and the CPU agent's boost policy; every ceiling still wins. Only with
   // piano-gpu-boost=1 (machdep.piano_gpu_boost switches it at run time); otherwise unsupported, so senders stop asking.
   // The power policy state from PianoThermal (param1: pianogpu::kPowerGovernor / kPowerFloor / kPowerLowCap; param2: the state of
-  // charge + 1, 0 none; param3: 1 on battery; param4: pianogpu::packReport(heat, rung)),
+  // charge + 1, 0 none; param3: 1 on battery; param4: pack heat/rung and optional knob column),
   // on a change and every 10 s.
   if (functionName && functionName->isEqualTo("piano-gpu-power-state")) {
     if (!pianogpu::powerStateValid(uintptr_t(param1))) return kIOReturnBadArgument;
-    if (uintptr_t(param2) > 101 || uintptr_t(param3) > 1 || !pianogpu::packReportValid(uintptr_t(param4))) return kIOReturnBadArgument;
-    const unsigned rung = unsigned(uintptr_t(param4) >> 2);
+    const uintptr_t pack = pianogpu::packFromPowerReport(uintptr_t(param4));
+    const uintptr_t column = pianogpu::knobStateCode(uintptr_t(param4));
+    if (uintptr_t(param2) > 101 || uintptr_t(param3) > 1 || !pianogpu::packReportValid(pack) || column > knobs::kStates)
+      return kIOReturnBadArgument;
+    pianoknobctl::Lock lock(gGpuKnobLock);
+    const unsigned rung = unsigned(pack >> 2);
     const uint32_t packKhz = rung ? Adreno830FulloppMhz[pianogpu::packLevel(rung)] * 1000u : 0;
     const IOReturn result = ceilingSet(pianogpu::kCeilingPack, packKhz);
     if (result != kIOReturnSuccess) return result;
     __atomic_store_n(&gPowerState, uint32_t(uintptr_t(param1)), __ATOMIC_RELEASE);
     __atomic_store_n(&gPowerSoc, int32_t(uintptr_t(param2)) - 1, __ATOMIC_RELEASE);
     __atomic_store_n(&gPowerBattery, uint32_t(uintptr_t(param3)), __ATOMIC_RELEASE);
-    __atomic_store_n(&gPowerBatteryHeat, uint32_t(uintptr_t(param4) & 3), __ATOMIC_RELEASE);
+    __atomic_store_n(&gPowerBatteryHeat, uint32_t(pack & 3), __ATOMIC_RELEASE);
+    const bool changed = column && selectGpuKnobs(perf::PowerState(column - 1));
     powerPolicyApply("PianoThermal");
+    if (changed) applyGpuLiveKnobs();
     return kIOReturnSuccess;
   }
   if (functionName && functionName->isEqualTo("piano-gpu-boost"))
