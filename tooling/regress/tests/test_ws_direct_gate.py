@@ -133,7 +133,9 @@ class FakeTransport:
             return 0, self.desktop(0), 1, 0
         if what == "marker":
             return 0, f"now={self.now + 302}\n", 1, 0
-        return 0, self.desktop(1) + f"ws_ips={self.ips}\nlogshow_rc=0\ntotal={len(self.body.splitlines())}\n== log\n{self.body}", 1, 0
+        return 0, (self.desktop(1) + f"ws_ips={self.ips}\nlogshow_rc=0\ntotal={len(self.body.splitlines())}\n"
+                   "direct-bytes: 0123456789abcdef /private/var/ngpu/addons/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal\n"
+                   f"== log\n{self.body}"), 1, 0
 
 
 class Flow(unittest.TestCase):
@@ -154,6 +156,12 @@ class Flow(unittest.TestCase):
         self.assertIn('--start "$(date -r 99900 ', command)            # the Dock's start: now - 100 s
         self.assertIn("-newermt", command)
         self.assertIn(G["predicate"](MARK), command)
+        self.assertIn(G["DIRECT_BYTES"], command)
+        with tempfile.TemporaryDirectory() as tmp:
+            status, why, graded = G["gate"](FakeTransport("01:40", DISPLAY + MARKER), 300, Path(tmp), sleep=lambda s: None, nonce="0123456789ab")
+            self.assertEqual(graded["direct_bytes"], ["0123456789abcdef /private/var/ngpu/addons/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"])
+            self.assertEqual(G["report"](status, why, graded, Path(tmp)), 0)
+            self.assertIn("direct bytes 0123456789abcdef", (Path(tmp) / "ws-direct-gate.txt").read_text())
 
     def test_old_desktop_window_is_bounded(self):
         transport = FakeTransport("3:00:00", DISPLAY + MARKER)

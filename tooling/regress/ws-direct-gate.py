@@ -167,6 +167,13 @@ DESKTOP = ('cu=$(stat -f %Su /dev/console); echo "console=$cu"; echo "now=$(date
            'echo "ws_runs=$(launchctl print system/com.apple.WindowServer 2>/dev/null | sed -n "s/^[[:space:]]*runs = //p" | head -n 1)"; true')
 
 
+# The Direct bytes the window ran on, so a PASS names what it qualified (a kit built from other bytes needs its own PASS).
+DIRECT_BYTES = ("for f in /Library/Application\\ Support/MetalDrivers/NativeAdrenoMetal.bundle/Contents/MacOS/* "
+                "/private/var/ngpu/addons/NativeAdrenoMetal.bundle/Contents/MacOS/* "
+                "/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/*; do "
+                '[ -f "$f" ] && [ ! -L "$f" ] && echo "direct-bytes: $(shasum -a 256 "$f" | cut -c1-16) $f"; done')
+
+
 def facts_of(output):
     return dict(line.split("=", 1) for line in output.splitlines() if "=" in line and not line.startswith(" "))
 
@@ -202,7 +209,7 @@ def gate(transport, min_desktop_s, out, sleep=time.sleep, nonce=None, max_window
     command = (DESKTOP + "; "
             f"echo \"ws_ips=$(find /Library/Logs/DiagnosticReports -name 'WindowServer*.ips' -newermt {stamp} 2>/dev/null | wc -l | tr -d ' ')\"; "
             f"/usr/bin/log show --info --style compact --start {stamp} --predicate '{pred}' > {tmp} 2>&1; "
-            f"echo \"logshow_rc=$?\"; echo \"total=$(wc -l < {tmp} | tr -d ' ')\"; echo '== log'; "
+            f"echo \"logshow_rc=$?\"; echo \"total=$(wc -l < {tmp} | tr -d ' ')\"; {DIRECT_BYTES}; echo '== log'; "
             f"head -n {HEAD_LINES} {tmp} | cut -c1-400; rm -f {tmp}")
     code, output, _, _ = read("log show", command, 300, sudo=True)
     head, _, body = output.partition("\n== log\n")
@@ -221,6 +228,7 @@ def gate(transport, min_desktop_s, out, sleep=time.sleep, nonce=None, max_window
     if first.get("ws") != last.get("ws"):
         ws["up_s"] = min(ws["up_s"] or 0, int(last["now"]) - int(first["now"]))   # a new WindowServer pid: restarted
     status, why = verdict(graded, window_s, min_desktop_s, total, min(len(lines), HEAD_LINES), ws)
+    graded["direct_bytes"] = [line[len("direct-bytes: "):] for line in head.splitlines() if line.startswith("direct-bytes: ")]
     why += (f" (console {first['console']}, Dock {first['dock']}, WindowServer {last.get('ws')} up {last.get('ws_etime')}, "
             f"runs {ws['runs'][1]})")
     return status, why, graded
@@ -232,8 +240,11 @@ def report(status, why, graded, out):
         for name, _, _, _ in PATTERNS:
             print(f"  {name}={graded['counts'][name]}" + "".join(f"\n    {s}" for s in graded["samples"][name]))
         print(f"  known-positive {KNOWN_POSITIVE}={graded['display']} marker={graded['markers']}")
+        for entry in graded.get("direct_bytes", []):
+            print(f"  direct bytes {entry}")
     if out:
-        (out / "ws-direct-gate.txt").write_text(f"WS-DIRECT-GATE {status}: {why}\n")
+        (out / "ws-direct-gate.txt").write_text(f"WS-DIRECT-GATE {status}: {why}\n" + "".join(
+            f"direct bytes {entry}\n" for entry in (graded or {}).get("direct_bytes", [])))
     return {"PASS": 0, "FAIL": 1}.get(status, 2)
 
 

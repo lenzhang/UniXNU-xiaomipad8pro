@@ -153,6 +153,24 @@ Two are attended (`owner-free = no`): `passd-owner-state-recorded`, read after t
 exited (`caffeinate=none`): during an install the installer's own hold is in force by design, so this one can never be an
 owner-free row of a run the installer itself starts.
 
+## The WindowServer-on-Direct gate (2026-12-15, HARD)
+
+`python3 tooling/regress/ws-direct-gate.py PAD --out DIR` (exit 0 PASS, 1 FAIL, 2 VOID; the caller holds the pad lock and
+counts VOID as FAIL). Run it on every pad whose WindowServer renders through Direct: in the post check of every install of a
+whole-system Direct kit, and after every live apply of a Direct, Core Animation or WindowServer change, before a kit that
+carries the change is built. A FAIL is an install FAIL, never a GUI-only waiver.
+
+Over at least 300 s of desktop (it waits; the window reaches back over the desktop's life, at most 900 s), one root
+`log show` must hold none of: Core Animation Metal "Failed to allocate" (MTLTexture, surface texture, Metal buffer),
+"nil linear texture", "SYSMEM pass build failed", "render aperture exhausted", "missing render BO range", "used_mask names
+components", "MTLTexture creation failed", "Direct timeout site=", RenderBox "unable to create texture" (all in any
+process), and SkyLight's "Detected command buffer completion failure" (WindowServer). WindowServer must not crash
+(no WindowServer*.ips newer than the window start) or restart (launchd runs unchanged, its process older than the
+window). Known-positives, both required: PianoA830's kernel "R3b DISPLAY" line and a `logger` marker written in the
+window. The verdict file lists the sha256 of the Direct binaries the window ran on. `--count LOGFILE MARKER` grades a
+saved compact log. Why: on 12-15 pad1 S36p38 logged tens of thousands of these (no wallpaper, no menu bar, a capture
+abort) while runs=1, the timeout counters and the CA host all passed.
+
 ## Tests
 
 `python3 scripts/ci/self-tests.py --only tooling/regress` runs [tests/test_run_regress.py](tests/test_run_regress.py) with no
