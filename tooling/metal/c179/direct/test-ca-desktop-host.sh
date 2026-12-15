@@ -66,14 +66,13 @@ for variant; do
         timeout "${CA_DESKTOP_TIMEOUT_S:-600}" "$out/ca-desktop-host" "$frames" 2 640 400 > "$log" 2>&1
     rc=$?
     reason=
-    unsupported=$(grep -c 'native-metal direct: unsupported\|census-first unanswered' "$log")
+    unsupported=$(grep -Ec 'native-metal direct: unsupported |census-first unanswered' "$log")
     formats=$(sed -En 's/.*unsupported pixel format ([0-9]+) .*/\1/p' "$log" |
         sort -n | uniq -c | awk '{printf " %s=%s", $2, $1}')
-    echo "formats-unsupported:$formats"
     shipping_formats=$(awk '
         NR == FNR { if ($1 ~ /^[0-9]+$/) shipping[$1] = 1; next }
         { for (i = 1; i <= NF; i++) { split($i, format, "="); if (format[1] in shipping) printf " %s", $i } }
-        ' "$here/ws-stack-formats.txt" <<< "$formats")
+        ' "$here/ws-stack-formats.txt" - <<< "$formats")
     cberr=$(sed -n 's/.*command_buffer_errors=\([0-9]*\).*/\1/p' "$log" | tail -1)
     plerr=$(sed -n 's/.*pipeline_errors=\([0-9]*\).*/\1/p' "$log" | tail -1)
     draws=$(sed -n 's/^host_stats .* draws=\([0-9]*\).*/\1/p' "$log" | tail -1)
@@ -84,12 +83,13 @@ for variant; do
         [ "$rc" = 0 ] && [ "${missing:-x}" = 0 ] || reason="${missing:-?} WindowServer-stack selectors missing: $(grep -m1 -E '^selector-missing|FAIL|Terminating' "$log" | cut -c1-200)"
         if [ -n "$shipping_formats" ]; then reason="unsupported WindowServer-stack formats:$shipping_formats"; fi
         echo "$variant: rc=$rc $(grep -m1 '^selectors rows=' "$log")"
+        echo "formats-unsupported:$formats"
         [ -z "$reason" ] || [ -n "$first_fail" ] || first_fail="$variant: $reason"
         continue
     fi
     if [ -n "$shipping_formats" ]; then reason="unsupported WindowServer-stack formats:$shipping_formats"
     elif [ "$rc" != 0 ]; then reason="exit $rc: $(grep -m1 -E 'Terminating|abort|reason|invalid descriptor|FAIL' "$log" | cut -c1-200)"
-    elif [ "$unsupported" != 0 ]; then reason="$unsupported unsupported: $(grep -m1 'native-metal direct: unsupported' "$log")"
+    elif [ "$unsupported" != 0 ]; then reason="$unsupported unsupported: $(grep -m1 'native-metal direct: unsupported ' "$log")"
     elif [ "${cberr:-x}" != 0 ] || [ "${plerr:-x}" != 0 ] || [ "$caerr" != 0 ]; then reason="errors: command_buffer=${cberr:-?} pipeline=${plerr:-?} ca=$caerr"
     elif [ "$status" != OK ]; then reason="frame status ${status:-missing}"
     # An unchanged frame draws nothing (Core Animation skips it, on Apple's GPU too); every other variant draws.
@@ -97,6 +97,7 @@ for variant; do
     fi
     pipelines=$(grep -c '^census [0-9]* pipeline ' "$log")
     echo "$variant: rc=$rc unsupported=$unsupported command_buffer_errors=${cberr:-?} pipeline_errors=${plerr:-?} ca_errors=$caerr engine_draws=${draws:-0} pipelines=$pipelines ${reason:+FAIL $reason}"
+    echo "formats-unsupported:$formats"
     [ -z "$reason" ] || [ -n "$first_fail" ] || first_fail="$variant: $reason"
 done
 if [ -n "$first_fail" ]; then echo "CA-DESKTOP FAIL $first_fail"; exit 1; fi
