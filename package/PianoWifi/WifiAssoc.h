@@ -932,11 +932,12 @@ struct MgmtTx {
   uint32_t bytes = 0;
 };
 
-inline uint32_t assocBuildMgmtTx(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const MgmtTx &tx)
+inline uint32_t assocBuildTxFrame(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t commandId, uint32_t structTag,
+                                  const MgmtTx &tx)
 {
-  wmiBegin(w, buffer, capacity, kWmiCmdMgmtTxSend);
+  wmiBegin(w, buffer, capacity, commandId);
   const uint32_t inlineBytes = tx.bytes < kWmiMgmtTxInlineMax ? tx.bytes : kWmiMgmtTxInlineMax;
-  uint8_t *cmd = wmiStruct(w, kWmiTagMgmtTxSendCmd, kWmiMgmtTxWords);
+  uint8_t *cmd = wmiStruct(w, structTag, kWmiMgmtTxWords);
   if (cmd) {
     wmiPut(cmd, 0, tx.vdevId);
     wmiPut(cmd, 1, tx.descId);
@@ -954,23 +955,45 @@ inline uint32_t assocBuildMgmtTx(WmiWriter &w, uint8_t *buffer, uint32_t capacit
   return wmiEnd(w);
 }
 
+inline uint32_t assocBuildMgmtTx(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const MgmtTx &tx)
+{
+  return assocBuildTxFrame(w, buffer, capacity, kWmiCmdMgmtTxSend, kWmiTagMgmtTxSendCmd, tx);
+}
+
+// Unicast off-channel 802.11 Data TX on a P2P_DEVICE vdev (AWDL M2): identical 8-word fixed TLV + up to 64 B inline bytes,
+// sent with WMI_OFFCHAN_DATA_TX_SEND_CMDID (0x07009) and WMI_TAG_OFFCHAN_DATA_TX_SEND_CMD (0x283).
+inline uint32_t assocBuildOffchanDataTx(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const MgmtTx &tx)
+{
+  return assocBuildTxFrame(w, buffer, capacity, kWmiCmdOffchanDataTxSend, kWmiTagOffchanDataTxSendCmd, tx);
+}
+
 struct MgmtTxComplete {
   bool seen = false;
   uint32_t descId = 0, status = 0, pdevId = 0;
   int32_t ackRssi = 0;
 };
 
-inline bool assocParseMgmtTxComplete(MgmtTxComplete &out, const uint8_t *payload, uint32_t length)
+inline bool assocParseTxComplete(MgmtTxComplete &out, const uint8_t *payload, uint32_t length, uint32_t eventTag)
 {
   uint32_t size = 0;
-  const uint8_t *ev = wmiFind(payload, length, kWmiTagMgmtTxComplEvent, &size);
+  const uint8_t *ev = wmiFind(payload, length, eventTag, &size);
   if (!ev || size < 3 * 4) return false;
   out.seen = true;
   out.descId = wmiGet(ev, 0);
   out.status = wmiGet(ev, 1);
   out.pdevId = wmiGet(ev, 2);
-  if (size >= 5 * 4) out.ackRssi = int32_t(wmiGet(ev, 4));
+  out.ackRssi = size >= 5 * 4 ? int32_t(wmiGet(ev, 4)) : 0;
   return true;
+}
+
+inline bool assocParseMgmtTxComplete(MgmtTxComplete &out, const uint8_t *payload, uint32_t length)
+{
+  return assocParseTxComplete(out, payload, length, kWmiTagMgmtTxComplEvent);
+}
+
+inline bool assocParseOffchanDataTxComplete(MgmtTxComplete &out, const uint8_t *payload, uint32_t length)
+{
+  return assocParseTxComplete(out, payload, length, kWmiTagOffchanDataTxComplEvent);
 }
 
 }  // namespace pianowifi

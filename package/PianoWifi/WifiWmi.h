@@ -138,7 +138,9 @@ struct WmiServiceReady {
   uint32_t fwBuild = 0, phyCapability = 0, rfChains = 0, htCaps = 0, vhtCaps = 0, sysCaps = 0, memRequests = 0,
            scanChannels = 0, boardId = 0, supportedMacs = 0, dbsHwModes = 0, chainMask = 0, defaultHwMode = 0;
   uint32_t serviceBitmap[4] = {};
+  uint32_t linearServiceBitmap[4] = {};   // bits 0..127 (32 bits/word; decoded from 32-word nibble wire form when >= 128 B)
   bool bitmapSeen = false;
+  bool rawNibbleBitmap = false;
 };
 
 // The fields this level needs, read by their place in the structure (a firmware that sends a shorter one is not a failure: what
@@ -167,8 +169,82 @@ inline bool wmiParseServiceReady(WmiServiceReady &out, const uint8_t *payload, u
   if (bitmap && bitmapSize >= 16) {
     for (unsigned i = 0; i < 4; ++i) out.serviceBitmap[i] = wmiGet(bitmap, i);
     out.bitmapSeen = true;
+    for (unsigned i = 0; i < 4; ++i) out.linearServiceBitmap[i] = 0;
+    if (bitmapSize >= kWmiServiceRawBaseWords * 4) {
+      // Real Qualcomm WMI_SERVICE_READY carries 32 u32 words with 4 service bits in bits 3:0 of each word.
+      out.rawNibbleBitmap = true;
+      for (uint32_t j = 0; j < kWmiServiceBaseBits; ++j)
+        if ((wmiGet(bitmap, j / 4) >> (j % 4)) & 1u) out.linearServiceBitmap[j / 32] |= 1u << (j % 32);
+    } else {
+      out.rawNibbleBitmap = false;
+      for (unsigned i = 0; i < 4; ++i) out.linearServiceBitmap[i] = out.serviceBitmap[i];
+    }
   }
   return true;
+}
+
+// WMI_SERVICE_AVAILABLE_EVENTID (0x00003): extended service bits 128..511.
+//   TLV 0x22f (wmi_service_available_event): segmentOffset (word 0) + 4 words of 32 bits each (bits 128..255).
+//   TLV 0x010 (WMI_TAG_ARRAY_UINT32): optional ext2 bitmap words (bits 256..511, 32 bits/word).
+struct WmiServiceAvailable {
+  bool seen = false;
+  uint32_t segmentOffset = 0;
+  uint32_t extBitmap[kWmiServiceExtMaxWords] = {};
+  uint32_t extWords = 0;
+};
+
+inline bool wmiParseServiceAvailable(WmiServiceAvailable &out, const uint8_t *payload, uint32_t length)
+{
+  const uint8_t *at = payload;
+  uint32_t left = length;
+  WmiTlvRef tlv;
+  bool seenFixed = false;
+  uint32_t offset = 0, words = 0;
+  uint32_t bits[kWmiServiceExtMaxWords] = {};
+  while (wmiNext(at, left, tlv)) {
+    if (tlv.tag == kWmiTagServiceAvailableEvent) {
+      if (tlv.length < (1u + kWmiServiceExtSegmentWords) * 4) return false;
+      seenFixed = true;
+      offset = wmiGet(tlv.value, 0);
+      for (uint32_t i = 0; i < kWmiServiceExtSegmentWords; ++i) bits[i] = wmiGet(tlv.value, 1u + i);
+      if (words < kWmiServiceExtSegmentWords) words = kWmiServiceExtSegmentWords;
+    } else if (tlv.tag == kWmiTagArrayUint32) {
+      const uint32_t count = tlv.length / 4;
+      const uint32_t limit = kWmiServiceExtMaxWords - kWmiServiceExtSegmentWords;
+      const uint32_t take = count < limit ? count : limit;
+      for (uint32_t i = 0; i < take; ++i) bits[kWmiServiceExtSegmentWords + i] = wmiGet(tlv.value, i);
+      if (kWmiServiceExtSegmentWords + take > words) words = kWmiServiceExtSegmentWords + take;
+    }
+  }
+  if (!seenFixed) return false;
+  out.seen = true;
+  out.segmentOffset = offset;
+  out.extWords = words;
+  for (uint32_t i = 0; i < kWmiServiceExtMaxWords; ++i) out.extBitmap[i] = bits[i];
+  return true;
+}
+
+inline bool wmiServiceBit(const WmiServiceReady &ready, const WmiServiceAvailable &avail, uint32_t service)
+{
+  if (service < kWmiServiceBaseBits)
+    return ready.bitmapSeen && ((ready.linearServiceBitmap[service / 32] >> (service % 32)) & 1u) != 0;
+  const uint32_t bit = service - kWmiServiceBaseBits;
+  return avail.seen && (bit / 32) < avail.extWords && ((avail.extBitmap[bit / 32] >> (bit % 32)) & 1u) != 0;
+}
+
+constexpr uint8_t kWmiOffchanSvcTxWmi = 1u << 0, kWmiOffchanSvcDataTid = 1u << 1;
+
+inline uint8_t wmiOffchanDataTxServices(const WmiServiceReady &ready, const WmiServiceAvailable &avail)
+{
+  uint8_t mask = 0;
+  if (wmiServiceBit(ready, avail, kWmiServiceOffchanTxWmi)) mask |= kWmiOffchanSvcTxWmi;
+  if (wmiServiceBit(ready, avail, kWmiServiceOffchanDataTidSupport)) mask |= kWmiOffchanSvcDataTid;
+  return mask;
+}
+
+inline bool wmiSupportsOffchanDataTx(const WmiServiceReady &ready, const WmiServiceAvailable &avail)
+{
+  return wmiOffchanDataTxServices(ready, avail) != 0;
 }
 
 // ------------------------------------------------------------------- the firmware's MAC configuration (piano-wifi-sbs)

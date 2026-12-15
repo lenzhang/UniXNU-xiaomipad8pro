@@ -682,13 +682,18 @@ constexpr uint32_t kWmiScanId = 0xa000, kWmiScanRequestorId = 1;
 // firmware reads a zero there, and so does this driver (the same wire bytes).
 constexpr uint32_t kWmiScanPriorityZero = 0;
 constexpr uint32_t kWmiScanFlagPassive = 0x1, kWmiScanFlagChanStatEvent = 0x10, kWmiScanFlagFilterProbeReq = 0x20,
-                   kWmiScanFlagPromisc = 0x100u, kWmiScanFlagOffchanMgmtTx = 0x2000u;
-// AWDL ROC scan IDs (0xb000..0xbfff, disjoint from STA's 0xa000..0xafff) and WMI_MGMT_TX descriptor IDs
+                   kWmiScanFlagPromisc = 0x100u, kWmiScanFlagOffchanMgmtTx = 0x2000u, kWmiScanFlagOffchanDataTx = 0x4000u;
+// AWDL ROC scan IDs (0xb000..0xbfff, disjoint from STA's 0xa000..0xafff) and WMI TX descriptor IDs
 // (0x1c0..0x1ff = 448..511, disjoint from STA 1..255, BA 256..319, ConnProbe 320..383, SAQ 384..447, and < 512).
+// Within 0x1c0..0x1ff: 0x1c0..0x1cf (16 ids) carry mgmt/action slots; 0x1d0..0x1ff (48 ids) carry offchan/mcast data slots.
 constexpr uint32_t kAwdlScanIdBase = 0xb000u, kAwdlScanIdMask = 0xfffff000u;
 constexpr uint32_t kAwdlDescBase = 0x1c0u, kAwdlDescMask = 0xffffffc0u;
+constexpr uint32_t kAwdlMgmtDescCount = 16u, kAwdlDataDescBase = 0x1d0u, kAwdlDataDescCount = 48u;
 static_assert(kAwdlDescBase + ~kAwdlDescMask < 512u && kAwdlDescBase % 64u == 0,
               "AWDL management TX descriptor ids stay below 512");
+static_assert(kAwdlDataDescBase == kAwdlDescBase + kAwdlMgmtDescCount &&
+                  kAwdlMgmtDescCount + kAwdlDataDescCount == (~kAwdlDescMask + 1u),
+              "AWDL mgmt and data TX descriptor subranges partition 0x1c0..0x1ff");
 constexpr uint32_t kWmiScanDwellActiveMs = 50, kWmiScanDwellPassiveMs = 150, kWmiScanMinRestMs = 50,
                    kWmiScanMaxRestMs = 500, kWmiScanProbeDelayMs = 5, kWmiScanMaxTimeMs = 20000;
 // The per-band dwell times of the same structure's last words: none for the 2.4 GHz band (it takes the general one) and
@@ -839,12 +844,13 @@ constexpr uint32_t kWmiStatsEventWords = 11, kWmiPdevStatsWords = 44, kWmiPdevSt
 enum WmiStaCommand : uint32_t {
   kWmiCmdVdevStart = 0x05003, kWmiCmdVdevUp = 0x05005, kWmiCmdVdevStop = 0x05006, kWmiCmdVdevDown = 0x05007,
   kWmiCmdVdevSetParam = 0x05008, kWmiCmdVdevInstallKey = 0x05009, kWmiCmdPeerCreate = 0x06001, kWmiCmdPeerDelete = 0x06002,
-  kWmiCmdPeerSetParam = 0x06004, kWmiCmdPeerAssoc = 0x06005, kWmiCmdMgmtTxSend = 0x07008, kWmiCmdStaPowersaveMode = 0x09001,
+  kWmiCmdPeerSetParam = 0x06004, kWmiCmdPeerAssoc = 0x06005, kWmiCmdMgmtTxSend = 0x07008,
+  kWmiCmdOffchanDataTxSend = 0x07009, kWmiCmdStaPowersaveMode = 0x09001,
 };
 enum WmiStaEvent : uint32_t {
   kWmiEvtVdevStartResp = 0x05001, kWmiEvtVdevStopped = 0x05002, kWmiEvtVdevInstallKeyComplete = 0x05003,
   kWmiEvtPeerStaKickout = 0x06001, kWmiEvtPeerAssocConf = 0x06006, kWmiEvtPeerDeleteResp = 0x06007,
-  kWmiEvtMgmtTxCompletion = 0x07006,
+  kWmiEvtMgmtTxCompletion = 0x07006, kWmiEvtOffchanDataTxCompletion = 0x07009,
 };
 enum WmiStaTag : uint32_t {
   kWmiTagVdevStartRespEvent = 0x028, kWmiTagVdevStoppedEvent = 0x029, kWmiTagPeerStaKickoutEvent = 0x02b,
@@ -860,11 +866,22 @@ enum WmiStaTag : uint32_t {
   // wifi6-he: the HE rate set inside the peer association's first array of structures (reference wmi.h enum wmi_tlv_tag,
   // counted 645 = 0x285 between the VHT rate set at 102 and it, no explicit assignment between; pinned by the host test's
   // firmware model), and the MAC/PHY capabilities entry of the service-ready-ext event's arrays (0x210, same enum).
+  // Off-channel data TX completion (642 = 0x282) and command (643 = 0x283) sit immediately before TX_SEND_PARAMS (0x284)
+  // and HE_RATE_SET (0x285) in the same enum wmi_tlv_tag (ath12k wmi.h).
+  kWmiTagOffchanDataTxComplEvent = 0x282, kWmiTagOffchanDataTxSendCmd = 0x283,
   kWmiTagHeRateSet = 0x285, kWmiTagMacPhyCapabilities = 0x210,
 };
 // 11d offload (piano-wifi-reg-11d, WifiReg11d.h): the firmware's own country scan. The service bit is the bit's position in
 // the service-ready event's bitmap (the array of words behind it).
+// Off-channel data TX service bits (ath12k wmi.h enum wmi_tlv_service):
+//   WMI_TLV_SERVICE_OFFCHAN_TX_WMI = 123 (in WMI_SERVICE_READY_EVENTID, bits 0..127)
+//   WMI_TLV_SERVICE_OFFCHAN_DATA_TID_SUPPORT = 144 (in WMI_SERVICE_AVAILABLE_EVENTID, bits 128..255).
+// (Note: the AWDL design REA draft listed 140/233; in the pinned WCN7860 ath12k wmi.h 140 is THERM_THROT and 233 is
+// unassigned, whereas 123/144 are the actual WMI_TLV_SERVICE_OFFCHAN_* bit indices across ath10k/ath11k/ath12k.)
 constexpr uint32_t kWmiService11dOffload = 118;
+constexpr uint32_t kWmiServiceOffchanTxWmi = 123, kWmiServiceOffchanDataTidSupport = 144;
+constexpr uint32_t kWmiServiceBaseBits = 128, kWmiServiceRawBaseWords = 32;
+constexpr uint32_t kWmiServiceExtSegmentWords = 4, kWmiServiceExtMaxWords = 12;
 // The regulatory event (both forms begin with the same fourteen words: status, radio, country (two characters in the low half),
 // radios, country number, domain, radar region, radio bitmap, the two bands' least and largest bandwidths, the two bands' rule
 // counts); the extended form follows them with its 6 GHz words. Then one array of rules: the 2.4 GHz band's first, then the
@@ -1240,8 +1257,11 @@ constexpr uint32_t kDpReoBufTypeLinkDesc = 1u << 0, kDpReoPushShift = 1, kDpReoE
 // info14 (at 128: the decryption status 12:10, MSDU done 31); mpdu_start's tag at 140, its info2 at 148 (the TID 18:15), info4
 // at 176, the software peer at 186 and address 2 at 210; the 802.11 header's TLV at 264.
 constexpr uint32_t kRxDescBytes = 392, kRxDescInfo5 = 46, kRxDescInfo10 = 76, kRxDescInfo11 = 80, kRxDescInfo13 = 124,
-                   kRxDescInfo14 = 128, kRxDescMpduInfo2 = 148, kRxDescMpduInfo4 = 176, kRxDescPeerId = 186, kRxDescAddr2 = 210;
-constexpr uint32_t kRxDescAddr2Valid = 1u << 3;
+                   kRxDescInfo14 = 128, kRxDescMpduInfo2 = 148, kRxDescMpduInfo4 = 176, kRxDescPeerId = 186,
+                   kRxDescFrameCtrl = 200, kRxDescAddr2 = 210, kRxDescSeqCtrl = 222;
+constexpr uint32_t kRxDescAddr2Valid = 1u << 3, kRxDescSeqCtrlValid = 1u << 6;
+constexpr uint32_t kRxDescInfo4FragShift = 10, kRxDescInfo4FragMask = 0xfu, kRxDescInfo4SeqNumShift = 20,
+                   kRxDescInfo4SeqNumMask = 0xfffu;
 constexpr uint32_t kRxDescMsduEndTag = 0, kRxDescMpduStartTag = 140, kRxDescPktHdr = 264;
 constexpr uint32_t kRxDescL3PadShift = 10, kRxDescL3PadMask = 0x3, kRxDescFirstMsdu = 1u << 12, kRxDescLastMsdu = 1u << 13;
 constexpr uint32_t kRxDescMsduLenMask = 0x3fff, kRxDescDecapShift = 8, kRxDescDecapMask = 0x3;
@@ -1266,7 +1286,11 @@ constexpr uint32_t kHttRxSelMgmtActionAll =
     kHttRxSelMgmtActionFp | kHttRxSelMgmtActionMo | kHttRxSelMgmtActionMd |
     kHttRxSelMgmtActionNoAckFp | kHttRxSelMgmtActionNoAckMo | kHttRxSelMgmtActionNoAckMd;
 constexpr uint32_t kHttRxSelCtrlBar = 1u << 24;
-constexpr uint32_t kHttRxSelDataMcast = 1u << 18, kHttRxSelDataUcast = 1u << 21, kHttRxSelDataNull = 1u << 24;
+constexpr uint32_t kHttRxSelDataMcast = 1u << 18, kHttRxSelDataMcastMd = 1u << 19, kHttRxSelDataMcastMo = 1u << 20,
+                   kHttRxSelDataUcast = 1u << 21, kHttRxSelDataUcastMd = 1u << 22, kHttRxSelDataUcastMo = 1u << 23,
+                   kHttRxSelDataNull = 1u << 24;
+constexpr uint32_t kHttRxSelDataAwdlMoMd =
+    kHttRxSelDataMcastMd | kHttRxSelDataMcastMo | kHttRxSelDataUcastMd | kHttRxSelDataUcastMo;
 constexpr uint32_t kHttRxSelTlvs = (1u << 0) | (1u << 2) | (1u << 3);
 // Monitor status: MPDU start and PPDU start/end, user statistics (both), status done. Word 0 bit 24 swaps bytes.
 constexpr uint32_t kHttRxSelMonStatusTlvs = 1u | (0x1fu << 8);

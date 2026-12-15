@@ -224,6 +224,7 @@ struct Link {
   Htc htc;
   LinkOptions options;
   WmiServiceReady caps;
+  WmiServiceAvailable services;
   WmiReady ready;
   WmiHeCaps he;                    // wifi6-he: the chip's own HE words from the service-ready-ext event (read-only)
   WmiScanRequest request;
@@ -1118,6 +1119,8 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
   case kWmiEvtPdevSetMacConfigResp:
     return;                     // read by observeMac, acted on by no step
   case kWmiEvtServiceAvailable:
+    if (!wmiParseServiceAvailable(link.services, payload, payloadLength)) ++link.badMessages;
+    return;
   case kWmiEvtVdevDeleteResp:
   case kWmiEvtDebugMessage:
   case kWmiEvtDiag:

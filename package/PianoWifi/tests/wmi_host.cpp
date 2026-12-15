@@ -2562,7 +2562,7 @@ static void testAwdlWmiPrimitives()
   uint32_t delVdev = 99;
   CHECK(wmiParseVdevDeleteResp(delVdev, evBuf + kWmiCmdHeaderBytes, evLen - kWmiCmdHeaderBytes) && delVdev == 1);
 
-  // ROC start-scan with extraFlags & extraEventMask, and vdev-scoped stop-scan.
+  // ROC start-scan with extraFlags & extraEventMask (including M2 offchan_data_tx), and vdev-scoped stop-scan.
   WmiScanRequest req;
   req.scanId = kAwdlScanIdBase | 7u;
   req.requestorId = kWmiScanRequestorId;
@@ -2570,7 +2570,7 @@ static void testAwdlWmiPrimitives()
   req.passive = true;
   req.dwellPassiveMs = 48;
   req.maxScanTimeMs = 548;
-  req.extraFlags = kWmiScanFlagPromisc | kWmiScanFlagOffchanMgmtTx;
+  req.extraFlags = kWmiScanFlagPromisc | kWmiScanFlagOffchanMgmtTx | kWmiScanFlagOffchanDataTx;
   req.extraEventMask = kWmiScanEvPreempted | kWmiScanEvStartFailed | kWmiScanEvForeignChannelExit;
   const uint32_t nScan = wmiBuildStartScan(w, buf, sizeof buf, req, 5745);
   CHECK(nScan > kWmiCmdHeaderBytes);
@@ -2578,13 +2578,67 @@ static void testAwdlWmiPrimitives()
   CHECK(cmd && sz == kWmiStartScanWords * 4);
   CHECK(wmiGet(cmd, 0) == (kAwdlScanIdBase | 7u) && wmiGet(cmd, 2) == 1 && wmiGet(cmd, 6) == 48 && wmiGet(cmd, 16) == 1);
   CHECK((wmiGet(cmd, 4) & kWmiScanEvForeignChannelExit) != 0 && (wmiGet(cmd, 4) & kWmiScanEvPreempted) != 0);
-  CHECK(wmiGet(cmd, 14) == 0x2111u);
+  CHECK(wmiGet(cmd, 14) == 0x6111u);
 
   const uint32_t nStop = wmiBuildStopScanForVdev(w, buf, sizeof buf, kWmiScanRequestorId, req.scanId, 1);
   CHECK(nStop > kWmiCmdHeaderBytes);
   cmd = wmiFind(buf + kWmiCmdHeaderBytes, nStop - kWmiCmdHeaderBytes, kWmiTagStopScanCmd, &sz);
   CHECK(cmd && sz == 5 * 4 && wmiGet(cmd, 0) == kWmiScanRequestorId && wmiGet(cmd, 1) == req.scanId &&
         wmiGet(cmd, 2) == kWmiStopScanOne && wmiGet(cmd, 3) == 1);
+
+  // WMI_SERVICE_READY 32-word nibble-encoded base bitmap (real Qualcomm wire form: 4 bits/word) +
+  // WMI_SERVICE_AVAILABLE extended bitmap (tag 0x22f bits 128..255 + tag 0x010 ext2 bits 256..).
+  uint8_t svcRdy[512] = {};
+  wmiBegin(w, svcRdy, sizeof svcRdy, kWmiEvtServiceReady);
+  uint8_t *srFixed = wmiStruct(w, kWmiTagServiceReadyEvent, 31);
+  CHECK(srFixed != nullptr);
+  uint8_t *srBm = wmiTlv(w, kWmiTagArrayUint32, kWmiServiceRawBaseWords * 4);
+  CHECK(srBm != nullptr);
+  wmiPut(srBm, kWmiService11dOffload / 4, 1u << (kWmiService11dOffload % 4));
+  wmiPut(srBm, kWmiServiceOffchanTxWmi / 4, 1u << (kWmiServiceOffchanTxWmi % 4));
+  const uint32_t srLen = wmiEnd(w);
+  WmiServiceReady rdy;
+  CHECK(wmiParseServiceReady(rdy, svcRdy + kWmiCmdHeaderBytes, srLen - kWmiCmdHeaderBytes));
+  CHECK(rdy.bitmapSeen && rdy.rawNibbleBitmap);
+  WmiServiceAvailable noAvail;
+  CHECK(wmiServiceBit(rdy, noAvail, kWmiService11dOffload));
+  CHECK(wmiServiceBit(rdy, noAvail, kWmiServiceOffchanTxWmi));
+  CHECK(!wmiServiceBit(rdy, noAvail, kWmiServiceOffchanTxWmi - 1));
+  CHECK(wmiOffchanDataTxServices(rdy, noAvail) == kWmiOffchanSvcTxWmi);
+  CHECK(wmiSupportsOffchanDataTx(rdy, noAvail));
+
+  // WMI_SERVICE_AVAILABLE: segment offset 128, bit 144 (OFFCHAN_DATA_TID_SUPPORT) in word 0 bit 16,
+  // plus ext2 array setting bit 281 (REG_CC_EXT) and bit 361 (WMSK_COMPACTION).
+  uint8_t svcAvail[128] = {};
+  wmiBegin(w, svcAvail, sizeof svcAvail, kWmiEvtServiceAvailable);
+  uint8_t *saFixed = wmiStruct(w, kWmiTagServiceAvailableEvent, 1u + kWmiServiceExtSegmentWords);
+  CHECK(saFixed != nullptr);
+  wmiPut(saFixed, 0, kWmiServiceBaseBits);
+  wmiPut(saFixed, 1, 1u << (kWmiServiceOffchanDataTidSupport - kWmiServiceBaseBits));
+  wmiPut(saFixed, 4, 1u << (233u - 224u));
+  uint8_t *saExt2 = wmiTlv(w, kWmiTagArrayUint32, 4 * 4);
+  CHECK(saExt2 != nullptr);
+  wmiPut(saExt2, (281u - 256u) / 32, 1u << ((281u - 256u) % 32));
+  wmiPut(saExt2, (361u - 256u) / 32, 1u << ((361u - 256u) % 32));
+  const uint32_t saLen = wmiEnd(w);
+  WmiServiceAvailable avail;
+  CHECK(wmiParseServiceAvailable(avail, svcAvail + kWmiCmdHeaderBytes, saLen - kWmiCmdHeaderBytes));
+  CHECK(avail.seen && avail.segmentOffset == 128 && avail.extWords == 8);
+  CHECK(wmiServiceBit(rdy, avail, kWmiServiceOffchanDataTidSupport));
+  CHECK(wmiServiceBit(rdy, avail, 233u));
+  CHECK(wmiServiceBit(rdy, avail, 281u));
+  CHECK(wmiServiceBit(rdy, avail, 361u));
+  CHECK(!wmiServiceBit(rdy, avail, 145u));
+  CHECK(!wmiServiceBit(rdy, avail, 511u));
+  CHECK(wmiOffchanDataTxServices(rdy, avail) == (kWmiOffchanSvcTxWmi | kWmiOffchanSvcDataTid));
+  WmiServiceReady emptyRdy;
+  CHECK(wmiOffchanDataTxServices(emptyRdy, avail) == kWmiOffchanSvcDataTid);
+  CHECK(wmiSupportsOffchanDataTx(emptyRdy, avail));
+  // Truncated SERVICE_AVAILABLE TLV must be rejected cleanly without mutating output.
+  uint8_t badSa[24] = {};
+  put32(badSa, 16u | uint32_t(kWmiTagServiceAvailableEvent) << kWmiTlvTagShift);
+  WmiServiceAvailable badOut;
+  CHECK(!wmiParseServiceAvailable(badOut, badSa, 20) && !badOut.seen);
 }
 
 int main()
