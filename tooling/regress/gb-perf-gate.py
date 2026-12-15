@@ -43,6 +43,18 @@ workloads) still has to be within limits. A bounded uniform row (`--kind cpu --c
 --open`, coordinator 12-15 18:4x: SC and the other MC workloads -5 %, lead c1 never at 4320 MHz) excuses a CPU section
 down to -BOUND % only (after the workload row, on the other workloads); worse is still a FAIL. Kits listed in the
 reference's `no_raise_kits` never raise a reference.
+FLOOR rows (owner 12-15 20:58 "注意不要再回退了，确保每个迭代在改善"): besides the best-known reference, each pad keeps a FLOOR = the
+last VALID cold score of the installed kit for EVERY row: CPU SC, MC, each SC and MC workload, the GPU total and each GPU
+workload. A kit FAILs when any row is below floor x (1 - band); the band is per row (`floor-band`, from repeat runs of the same
+code: BAND_K x the repeat range, clamped to BAND_MIN..BAND_MAX), FLOOR_BAND (3 %) where no repeat data exists. A PASSing kit
+raises every row it beat by more than its band (`run`, `grade --raise`); a floor never falls without the owner's word
+(`floor-set --owner-word`). Floor failures are never excused by a known row.
+MEMORY row: after each attempt that ran the Metal part, `run` waits --mem-delay (120 s) and reads wired memory and
+WindowServer's Direct residency (machdep.piano_gpu_refusals) into ATTEMPT.mem.json; a kit FAILs when wired or the WindowServer
+resident set exceeds the pad's memory ceiling (the previous kit's, `mem-set`) by more than its band. A PASSing kit lowers the
+ceiling when it is lower beyond the band; it rises only with the owner's word. A failed read is a FAIL (harness), never skipped.
+No known rows from S36p42 on: `known-add` refuses a kit >= S36p42 and existing rows never apply to it (a culprit is reverted,
+not excused). `ab-verdict` writes the landing line for a single-change A/B (LAND / REJECT / REVERT-CULPRIT) into AB-VERDICTS.md.
 Prints one line `GB-PERF-GATE PASS|FAIL|FAIL-KNOWN|VOID: why` (VOID only from `grade` while a rerun is still due).
 Exit 0 PASS, 1 FAIL, 2 VOID, 3 usage or harness error, 4 FAIL-KNOWN.
 
@@ -73,6 +85,11 @@ PLAIN = ("PIANO_IOKIT_COHERENCY=- PIANO_METAL_DIRECT=- PIANO_METAL_DIRECT_COMPUT
 CPU_TOL = 3.0
 GPU_TOL = 5.0
 SPIN_PCT = 20.0
+FLOOR_BAND = 3.0       # per-row noise band where no repeat data exists (coordinator 12-15 21:0x)
+BAND_K, BAND_MIN, BAND_MAX = 1.5, 2.0, 10.0   # floor-band: K x the repeat range of the same code, clamped
+MEM_BAND = 10.0        # memory ceiling band (no repeat data yet)
+NO_KNOWN_FROM = 42     # owner 12-15 20:58: no known rows (KNOWN-OPEN / KNOWN-FIXED-IN) apply from S36p42 on
+MEM_DELAY_S = 120      # the memory row is read this long after the Metal attempt's runner ends
 RUNNER_STOP_S = 180     # a stopped runner's EXIT trap restores the pad (sysctls, charge hold, mds); give it time
 EXIT = {"PASS": 0, "FAIL": 1, "VOID": 2, "FAIL-KNOWN": 4}
 
@@ -184,10 +201,11 @@ def runner_record(d):
     return f"RUNNER-RC {rc}"
 
 
-def run_part(d, kind, spin_pct=SPIN_PCT):
-    """kind cpu|gpu -> dict(valid, why, scores, evidence) for the first run of that kind in folder d."""
+def run_part(d, kind, spin_pct=SPIN_PCT, tag=None):
+    """kind cpu|gpu -> dict(valid, why, scores, evidence) for the first run of that kind in folder d (only the arm
+    `tag`, e.g. PF41_def, when given: an A/B folder holds one scored run per arm)."""
     pat = "score-cpu1-" if kind == "cpu" else "score1-"
-    ups = sorted(glob.glob(os.path.join(d, f"[0-9][0-9]b-gb71-{pat}*-upload.bin")))
+    ups = sorted(glob.glob(os.path.join(d, f"[0-9][0-9]b-gb71-{pat}{tag + '-' if tag else ''}*upload.bin")))
     driver = _read(os.path.join(d, "00-driver.log"))
     res = {"dir": d, "kind": kind, "valid": False, "why": [], "scores": None, "evidence": {}}
     rstate = runner_record(d)
@@ -401,6 +419,158 @@ def maybe_raise(ref_all, pad, cpu, gpu, kit, gpu_fails, out):
     return raised
 
 
+def kit_seq(kit):
+    """S36p41 -> 41 (also S41); None for other labels."""
+    m = re.match(r"S36p(\d+)", kit or "") or re.match(r"S(\d+)(?!\d)", kit or "")
+    return int(m.group(1)) if m else None
+
+
+def flat_rows(kind, scores):
+    """Every floor row of a part: cpu:sc, cpu:mc, cpu:sc:<workload>, cpu:mc:<workload>; gpu:score, gpu:<workload>."""
+    if not scores:
+        return {}
+    if kind == "cpu":
+        rows = {"cpu:sc": scores["sc"], "cpu:mc": scores["mc"]}
+        for sec in ("sc", "mc"):
+            rows.update({f"cpu:{sec}:{n}": v for n, v in scores.get(f"{sec}_workloads", {}).items()})
+        return rows
+    rows = {"gpu:score": scores["score"]}
+    rows.update({f"gpu:{n}": v for n, v in scores["workloads"].items()})
+    return rows
+
+
+def band_of(floor, key):
+    return float((floor or {}).get("band", {}).get(key, FLOOR_BAND))
+
+
+def grade_floor(part, floor):
+    """FAIL every row of this part below floor x (1 - band). A row the floor has and the run lacks FAILs too."""
+    fails, lines = [], []
+    if not floor or not floor.get("values"):
+        return fails, ["floor: none for this pad"]
+    new = flat_rows(part["kind"], part["scores"])
+    rows = {k: v for k, v in floor["values"].items() if k.startswith(part["kind"] + ":")}
+    for key, fv in sorted(rows.items()):
+        b = band_of(floor, key)
+        v = new.get(key)
+        if v is None:
+            fails.append(f"FLOOR {key} missing in the run (floor {fv}, {floor.get('label')})")
+        elif v < fv * (1 - b / 100.0):
+            fails.append(f"FLOOR {key} {v} is {pct(v, fv):+.1f} % vs floor {fv} ({floor.get('label')}, band {b:g} %)")
+    lines.append(f"floor {part['kind']} ({floor.get('label')}): {len(rows)} rows, {len(fails)} below floor - band")
+    return fails, lines
+
+
+def mem_path(d):
+    return d.rstrip("/") + ".mem.json"
+
+
+def parse_mem(text):
+    """wired bytes and WindowServer's Direct residency from `sysctl -n hw.pagesize vm.page_wire_count;
+    sysctl machdep.piano_gpu_refusals` output."""
+    nums = re.findall(r"^\s*(\d+)\s*$", text, re.M)
+    if len(nums) < 2:
+        raise ValueError("no hw.pagesize / vm.page_wire_count")
+    rec = {"wired": int(nums[0]) * int(nums[1])}
+    m = re.search(r"name=WindowServer\b[^\n]*?\bresident=(\d+)[^\n]*?\bimports=(\d+)", text)
+    rec["ws_resident"] = int(m.group(1)) if m else 0
+    rec["ws_imports"] = int(m.group(2)) if m else 0
+    rec["ws_seen"] = bool(m)
+    return rec
+
+
+def read_mem(args, d, log):
+    """The memory row: --mem-delay after the Metal attempt's runner ended, wired + WindowServer residency (3 tries)."""
+    import time
+    time.sleep(max(0, args.mem_delay))
+    cmd = [args.mem_ssh, args.pad, "sysctl -n hw.pagesize vm.page_wire_count; sysctl machdep.piano_gpu_refusals"]
+    rec, err = None, "not read"
+    for _ in range(3):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=45, stdin=subprocess.DEVNULL)
+            rec = parse_mem(r.stdout)
+            rec["raw"] = r.stdout[-3000:]
+            break
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            err = f"{e.__class__.__name__}: {e}"[:200]
+            time.sleep(5)
+    if rec is None:
+        rec = {"error": err}
+    rec.update({"t": f"{datetime.datetime.now():%F %T}", "delay_s": args.mem_delay})
+    with open(mem_path(d), "w") as f:
+        json.dump(rec, f, indent=1)
+    log.write(f"== {rec['t']} memory row: " + (f"wired {rec['wired']} WS resident {rec['ws_resident']} imports "
+                                               f"{rec['ws_imports']}" if "error" not in rec else rec["error"]) + "\n")
+    log.flush()
+    return rec
+
+
+def grade_mem(d, ceiling):
+    """FAIL when wired or WindowServer's resident set exceeds the ceiling x (1 + band); a failed read FAILs (harness)."""
+    if not ceiling:
+        return [], ["mem: no ceiling for this pad"]
+    try:
+        with open(mem_path(d)) as f:
+            rec = json.load(f)
+    except (OSError, ValueError):
+        return [], [f"mem: not recorded for {os.path.basename(d)} (a run without the memory read)"]
+    if "error" in rec:
+        return [f"MEM not measured (harness: {rec['error']})"], []
+    b = float(ceiling.get("band", MEM_BAND))
+    fails, lines = [], []
+    for key, name in (("wired", "wired"), ("ws_resident", "WindowServer resident")):
+        cv, v = ceiling.get(key), rec.get(key)
+        if cv is None or v is None:
+            continue
+        lines.append(f"mem {name} {v / 1e9:.2f} GB vs ceiling {cv / 1e9:.2f} GB ({ceiling.get('label')}, +{b:g} %)"
+                     + (f", imports {rec.get('ws_imports')}" if key == "ws_resident" else ""))
+        if v > cv * (1 + b / 100.0):
+            fails.append(f"MEM {name} {v / 1e9:.2f} GB is {pct(v, cv):+.1f} % above the ceiling {cv / 1e9:.2f} GB "
+                         f"({ceiling.get('label')}, band {b:g} %)")
+    return fails, lines
+
+
+def raise_floor(ref_all, pad, cpu, gpu, kit, gpu_dir, out):
+    """A PASSing kit: every floor row beaten by more than its band moves up to the new value; the memory ceiling moves
+    down when the new reading is lower by more than its band. Never the other way (owner's word: floor-set/mem-set)."""
+    padref = ref_all.setdefault(pad, {})
+    floor, changed = padref.get("floor"), False
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    if floor and floor.get("values"):
+        moved = {}
+        for part in (cpu, gpu):
+            if not part or not part["valid"]:
+                continue
+            for key, v in flat_rows(part["kind"], part["scores"]).items():
+                fv = floor["values"].get(key)
+                if fv is not None and v > fv * (1 + band_of(floor, key) / 100.0):
+                    moved[key] = fv
+                    floor["values"][key] = v
+        if moved:
+            floor.setdefault("history", []).append({"set": stamp, "kit": kit, "raised_from": moved})
+            out.append(f"FLOOR-RAISED {pad} by {kit}: " + ", ".join(f"{k} {o}->{floor['values'][k]}"
+                                                                     for k, o in sorted(moved.items())))
+            changed = True
+    ceiling = padref.get("mem")
+    if ceiling and gpu_dir:
+        try:
+            with open(mem_path(gpu_dir)) as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            rec = {"error": "none"}
+        b = float(ceiling.get("band", MEM_BAND))
+        low = {k: ceiling[k] for k in ("wired", "ws_resident")
+               if "error" not in rec and ceiling.get(k) and rec.get(k) is not None and rec[k] < ceiling[k] * (1 - b / 100.0)}
+        if low:
+            ceiling.setdefault("history", []).append({"set": stamp, "kit": kit, "lowered_from": low})
+            for k in low:
+                ceiling[k] = rec[k]
+            ceiling["label"] = kit
+            out.append(f"MEM-CEILING-LOWERED {pad} by {kit}: " + ", ".join(f"{k} {low[k]}->{ceiling[k]}" for k in low))
+            changed = True
+    return changed
+
+
 def pick(parts):
     """The first valid part, else the last attempt's (VOID) part."""
     for p in parts:
@@ -413,6 +583,9 @@ def known_rows(padref, kit):
     """Known-pending code FAILs for this kit: [(kind, workload, cond, fixed_in, reason)]. An entry applies only to
     the kits it names, so it can never hide the same failure on a later kit."""
     rows = []
+    seq = kit_seq(kit)
+    if seq is not None and seq >= NO_KNOWN_FROM:
+        return rows     # owner 12-15 20:58: from S36p42 a culprit is reverted, not excused
     for k in padref.get("known", []):
         if kit in k.get("kits", []):
             rows.append((k["kind"], k["workload"], k["cond"], k["fixed_in"], k["reason"], k.get("section", ""),
@@ -435,7 +608,7 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
     cpu = pick([run_part(d, "cpu", spin_pct) for d in dirs])
     gpu = pick([run_part(d, "gpu", spin_pct) for d in dirs])
     fails, voids, known_hit = [], [], []
-    gpu_fails = []
+    gpu_fails, floor_fails = [], []
 
     def is_known(text):
         if text.startswith("KNOWN-"):       # already labelled by grade_cpu (a KNOWN-OPEN CPU row)
@@ -470,6 +643,8 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
                 add(f"GPU {n} = 0 (in a VOID run: a 0 is not thermal)" for n in zero)
                 gpu_fails = gpu_fails + zero
             continue
+        ff, flines = grade_floor(part, padref.get("floor"))
+        floor_fails.extend(ff)
         if part["kind"] == "cpu":
             f, lines = grade_cpu(part, padref.get("cpu"), cpu_tol,
                                  [{"section": sec, "workload": wl, "cond": c, "bound": b, "label": known_label(fi, rs)}
@@ -477,8 +652,17 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
         else:
             f, lines = grade_gpu(part, padref.get("gpu"), gpu_tol)
             gpu_fails = f
-        out.extend("  " + ln for ln in lines)
+        out.extend("  " + ln for ln in lines + flines)
+        out.extend("  " + t for t in ff)
         add(f)
+    if gpu["valid"]:
+        mf, mlines = grade_mem(gpu["dir"], padref.get("mem"))
+        out.extend(mlines)
+        floor_fails.extend(mf)
+    seq = kit_seq(kit)
+    if seq is not None and seq >= NO_KNOWN_FROM and any(kit in k.get("kits", []) for k in padref.get("known", [])):
+        out.append(f"known rows naming {kit} ignored: none apply from S36p{NO_KNOWN_FROM} on (revert the culprit)")
+    fails.extend(floor_fails)
     for k in ("cpu", "gpu"):
         r = padref.get(k)
         out.append(f"ref {k}: " + (f"{r.get('label')} " + (f"{r['sc']}/{r['mc']}" if k == "cpu" else f"{r['score']}")
@@ -502,6 +686,9 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
                f" (refs: CPU {padref['cpu']['sc']}/{padref['cpu']['mc']}, GPU {padref['gpu']['score']})")
     if do_raise and verdict != "VOID":
         raised = maybe_raise(ref_all, pad, cpu, gpu, kit, gpu_fails, out)
+        if verdict == "PASS" and kit not in ref_all.get("no_raise_kits", []) and \
+                raise_floor(ref_all, pad, cpu, gpu, kit, gpu["dir"] if gpu["valid"] else None, out):
+            raised.append("floor")
         if raised:
             save_ref(ref_path, ref_all)
         summary["raised"] = raised
@@ -516,6 +703,11 @@ def cmd_known_add(args):
         return 3
     if args.cond == "uniform" and (args.kind != "cpu" or not args.bound or args.bound <= 0):
         print("known-add: --cond uniform is a CPU row and needs --bound PCT (> 0)")
+        return 3
+    late = [k for k in args.kits.split(",") if (kit_seq(k) or 0) >= NO_KNOWN_FROM]
+    if late:
+        print(f"known-add: refused for {','.join(late)}: no known rows from S36p{NO_KNOWN_FROM} on (owner 12-15 20:58): "
+              "revert the culprit instead")
         return 3
     fixed_in = "OPEN" if args.open else args.fixed_in
     if not fixed_in:
@@ -636,6 +828,7 @@ def cmd_run(args):
         print(f"GB-PERF-GATE FAIL: harness: no CPU+GPU reference for {args.pad} in {args.ref}")
         return 3
     os.makedirs(args.out, exist_ok=True)
+    want_mem = bool(ref_all.get(args.pad, {}).get("mem"))
     started = f"{datetime.datetime.now():%F %T}"
     # Provisional verdict first: a gate killed from here on leaves VOID, never an empty or missing file.
     write_verdict(args.out, f"GB-PERF-GATE VOID: harness: gate started {started}, no final verdict (killed or running)",
@@ -647,6 +840,8 @@ def cmd_run(args):
             d1 = os.path.join(args.out, "attempt1")
             dirs.append(d1)
             run_attempt(args, d1, 1, 1, log)
+            if want_mem:
+                read_mem(args, d1, log)
             verdict, why, out, summary = grade(args.pad, dirs, args.ref, args.kit, args.cpu_tol, args.gpu_tol,
                                                args.spin_pct, final=False)
             if verdict == "VOID" and not args.no_rerun:
@@ -655,6 +850,8 @@ def cmd_run(args):
                 d2 = os.path.join(args.out, "attempt2")
                 dirs.append(d2)
                 run_attempt(args, d2, 1 if cpu_void else 0, 1 if gpu_void else 0, log)
+                if want_mem and gpu_void:
+                    read_mem(args, d2, log)
     except GateKilled as e:
         line = (f"GB-PERF-GATE VOID: harness: gate killed by {e} during {os.path.basename(dirs[-1]) if dirs else 'start'}"
                 f" (runner stopped, its restore ran); rerun the gate")
@@ -724,10 +921,170 @@ def cmd_ref_set(args):
     return 0
 
 
+def _scores_of(upload):
+    doc = load_doc(upload)
+    return ("cpu", cpu_scores(doc)) if doc.get("multicore_score") else ("gpu", gpu_scores(doc))
+
+
+def cmd_floor_set(args):
+    """Seed or replace a pad's floor rows from VALID cold uploads of the installed kit. Lowering any existing row needs
+    --owner-word (quoted with the change in the floor's history)."""
+    ref_all = load_ref(args.ref)
+    padref = ref_all.setdefault(args.pad, {})
+    floor = padref.setdefault("floor", {"values": {}, "band": {}})
+    new, sources = {}, []
+    for up in filter(None, (args.cpu_upload, args.gpu_upload)):
+        kind, sc = _scores_of(up)
+        new.update(flat_rows(kind, sc))
+        sources.append(up)
+    lower = {k: (floor["values"][k], v) for k, v in new.items() if k in floor["values"] and v < floor["values"][k]}
+    if lower and not args.owner_word:
+        print(f"floor-set: refused: {len(lower)} rows would fall (e.g. "
+              + ", ".join(f"{k} {o}->{v}" for k, (o, v) in sorted(lower.items())[:4])
+              + "); a floor never falls without the owner's word (--owner-word TEXT)")
+        return 3
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    floor.setdefault("history", []).append({"set": stamp, "kit": args.label, "replaced": {
+        k: floor["values"][k] for k in new if k in floor["values"]}, **({"owner_word": args.owner_word} if lower else {})})
+    floor["values"].update(new)
+    floor.update({"label": args.label, "source": sources, "set": stamp})
+    save_ref(args.ref, ref_all)
+    print(f"{args.pad} floor = {args.label}: {len(new)} rows from {len(sources)} uploads"
+          + (f" ({len(lower)} rows lowered on the owner's word)" if lower else ""))
+    return 0
+
+
+def cmd_floor_band(args):
+    """Per-row noise bands from repeat runs of the SAME code: each --group is a comma list of uploads; band =
+    BAND_K x (max - min) / mean, clamped to BAND_MIN..BAND_MAX, the widest over the groups. Rows without data keep
+    FLOOR_BAND."""
+    ref_all = load_ref(args.ref)
+    floor = ref_all.setdefault(args.pad, {}).setdefault("floor", {"values": {}, "band": {}})
+    bands, noisy = {}, []
+    for grp in args.group:
+        ups = [u for u in grp.split(",") if u]
+        if len(ups) < 2:
+            print(f"floor-band: a group needs >= 2 uploads of the same code: {grp}")
+            return 3
+        rows = [flat_rows(*_scores_of(u)) for u in ups]
+        for key in set.intersection(*(set(r) for r in rows)):
+            vals = [r[key] for r in rows]
+            mean = sum(vals) / len(vals)
+            if mean <= 0:
+                continue
+            spread = (max(vals) - min(vals)) * 100.0 / mean
+            if BAND_K * spread > BAND_MAX:
+                noisy.append(f"{key} {spread:.1f} %")
+            b = round(min(BAND_MAX, max(BAND_MIN, BAND_K * spread)), 1)
+            bands[key] = max(b, bands.get(key, 0.0))
+    floor.setdefault("band", {}).update(bands)
+    floor.setdefault("band_sources", []).append({"set": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+                                                 "groups": args.group, "note": args.note or ""})
+    save_ref(args.ref, ref_all)
+    print(f"{args.pad} floor bands: {len(bands)} rows from {len(args.group)} groups: "
+          + ", ".join(f"{k}={v:g}" for k, v in sorted(bands.items())))
+    if noisy:
+        print("NOISY (repeat range x K above the band cap, capped at "
+              f"{BAND_MAX:g} %: a measurement problem, not noise): " + "; ".join(noisy))
+    return 0
+
+
+def cmd_mem_set(args):
+    """The pad's memory ceiling (wired, WindowServer resident at GB end + 2 min). Raising it needs --owner-word."""
+    ref_all = load_ref(args.ref)
+    padref = ref_all.setdefault(args.pad, {})
+    old = padref.get("mem") or {}
+    up = [k for k, v in (("wired", args.wired), ("ws_resident", args.ws_resident)) if old.get(k) and v > old[k]]
+    if up and not args.owner_word:
+        print(f"mem-set: refused: {', '.join(up)} would rise; the ceiling rises only on the owner's word (--owner-word)")
+        return 3
+    entry = {"wired": args.wired, "ws_resident": args.ws_resident, "label": args.label, "source": args.source,
+             "band": args.band, "set": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+             "history": old.get("history", []) + ([{k: old.get(k) for k in ("wired", "ws_resident", "label", "set")}
+                                                   | ({"owner_word": args.owner_word} if up else {})] if old else [])}
+    padref["mem"] = entry
+    save_ref(args.ref, ref_all)
+    print(f"{args.pad} mem ceiling = {args.label}: wired {args.wired / 1e9:.2f} GB, WindowServer resident "
+          f"{args.ws_resident / 1e9:.2f} GB (+{args.band:g} %)")
+    return 0
+
+
+def ab_verdict(ctrl, arm, floor, targets, mode):
+    """(VERDICT, detail dict) for one single-change A/B: arm vs control, same kind, both VALID.
+    land:   LAND when no row is worse than the control beyond its band and every target row improved beyond its band
+            (no targets: neutral is enough); else REJECT.
+    revert: the arm is the control minus a suspect commit: REVERT-CULPRIT when every target row recovers beyond its band
+            (the revert ships unless a proven fix is ready); else REJECT (not the culprit)."""
+    if not ctrl["valid"] or not arm["valid"]:
+        return "VOID", {"why": [f"control: {', '.join(ctrl['why'])}" if not ctrl["valid"] else "",
+                                f"arm: {', '.join(arm['why'])}" if not arm["valid"] else ""]}
+    c, a = flat_rows(ctrl["kind"], ctrl["scores"]), flat_rows(arm["kind"], arm["scores"])
+    worse, better = [], []
+    for key, cv in sorted(c.items()):
+        av = a.get(key)
+        b = band_of(floor, key)
+        if av is None or (cv > 0 and av < cv * (1 - b / 100.0)):
+            worse.append((key, av, cv))
+        elif av > cv * (1 + b / 100.0) or (cv == 0 and av > 0):
+            better.append((key, av, cv))
+    tkeys = [t if ":" in t else f"{ctrl['kind']}:{t}" for t in targets]
+    improved = [k for k in tkeys if k in {b[0] for b in better}]
+    if mode == "revert":
+        verdict = "REVERT-CULPRIT" if tkeys and len(improved) == len(tkeys) else "REJECT"
+    else:
+        verdict = "LAND" if not worse and len(improved) == len(tkeys) else "REJECT"
+    return verdict, {"worse": worse, "better": better, "targets": tkeys, "improved": improved}
+
+
+def _fmt_rows(rows):
+    return ", ".join(f"{k.split(':', 1)[1]} {a} vs {c} ({pct(a or 0, c):+.1f} %)" for k, a, c in rows) or "none"
+
+
+def cmd_ab_verdict(args):
+    ref_all = load_ref(args.ref)
+    floor = ref_all.get(args.pad, {}).get("floor")
+    ctrl = run_part(args.control, args.kind, args.spin_pct, args.control_tag)
+    arm = run_part(args.arm, args.kind, args.spin_pct, args.arm_tag)
+    targets = [t.strip() for t in (args.target or "").split(",") if t.strip()]
+    verdict, d = ab_verdict(ctrl, arm, floor, targets, args.mode)
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    if verdict == "VOID":
+        line = f"- {stamp} {args.pad} {args.name} vs {args.control_name}: VOID ({'; '.join(w for w in d['why'] if w)})"
+    else:
+        tot = f"{args.kind}:score" if args.kind == "gpu" else "cpu:mc"
+        line = (f"- {stamp} {args.pad} {args.name} vs {args.control_name} ({args.mode}, cold): **{verdict}** | targets "
+                f"{', '.join(t.split(':', 1)[1] for t in d['targets']) or 'none'}: improved "
+                f"{', '.join(t.split(':', 1)[1] for t in d['improved']) or 'none'} | worse beyond band: "
+                f"{_fmt_rows(d['worse'])} | better beyond band: {_fmt_rows(d['better'])} | total "
+                f"{flat_rows(arm['kind'], arm['scores']).get(tot)} vs {flat_rows(ctrl['kind'], ctrl['scores']).get(tot)}"
+                f" | arm {arm['evidence'].get('upload')} control {ctrl['evidence'].get('upload')}"
+                + (f" | {args.note}" if args.note else ""))
+    print(line)
+    if args.md and verdict != "VOID":
+        new = not os.path.exists(args.md)
+        with open(args.md, "a") as f:
+            if new:
+                f.write("# Single-change A/B landing verdicts (gb-perf-gate.py ab-verdict; owner 12-15 20:58)\n\n"
+                        "LAND = no row worse than the control beyond its band and every target improved; "
+                        "REVERT-CULPRIT = the revert recovers the targets (S36p42 ships the revert unless a proven fix "
+                        "is ready); REJECT otherwise. Triage sends READY-TO-LAND for a perf-path change only on a LAND "
+                        "line.\n\n")
+            f.write(line + "\n")
+    return {"LAND": 0, "REVERT-CULPRIT": 0, "REJECT": 1, "VOID": 2}[verdict]
+
+
 def cmd_ref_show(args):
     ref_all = load_ref(args.ref)
     for pad, kinds in sorted(ref_all.items()):
         for k, r in sorted(kinds.items()):
+            if k == "floor":
+                print(f"{pad} floor: {r.get('label')} {len(r.get('values', {}))} rows, {len(r.get('band', {}))} measured "
+                      f"bands (default {FLOOR_BAND:g} %), set {r.get('set')}")
+                continue
+            if k == "mem":
+                print(f"{pad} mem ceiling: {r.get('label')} wired {r['wired'] / 1e9:.2f} GB, WindowServer resident "
+                      f"{r['ws_resident'] / 1e9:.2f} GB (+{r.get('band', MEM_BAND):g} %), {r.get('source')}")
+                continue
             if k == "known":
                 for row in r:
                     print(f"{pad} known: GPU {row['workload']} {row['cond']} on {','.join(row['kits'])} -> "
@@ -759,6 +1116,8 @@ def main(argv=None):
     p.add_argument("--no-rerun", action="store_true")
     p.add_argument("--no-raise", dest="do_raise", action="store_false")
     p.add_argument("--timeout", type=int, default=7200, help="per runner attempt, seconds")
+    p.add_argument("--mem-delay", type=int, default=MEM_DELAY_S, help="memory row: seconds after the Metal attempt")
+    p.add_argument("--mem-ssh", default="/tmp/pssh.sh", help="memory row: ssh wrapper called as WRAPPER PAD CMD")
     common(p)
     p.set_defaults(func=cmd_run)
 
@@ -792,6 +1151,51 @@ def main(argv=None):
     p.add_argument("--reason", required=True)
     p.add_argument("--ref", default=None)
     p.set_defaults(func=cmd_known_add)
+
+    p = sub.add_parser("floor-set", help="seed/replace the pad's floor rows from VALID cold uploads of the installed kit")
+    p.add_argument("pad", choices=["pad1", "pad2"])
+    p.add_argument("--cpu-upload", default=None)
+    p.add_argument("--gpu-upload", default=None)
+    p.add_argument("--label", required=True)
+    p.add_argument("--owner-word", default=None, help="required when any row would fall (quote the owner)")
+    p.add_argument("--ref", default=None)
+    p.set_defaults(func=cmd_floor_set)
+
+    p = sub.add_parser("floor-band", help="per-row noise bands from repeat uploads of the same code")
+    p.add_argument("pad", choices=["pad1", "pad2"])
+    p.add_argument("--group", action="append", required=True, help="comma list of uploads of the SAME code (repeatable)")
+    p.add_argument("--note", default=None)
+    p.add_argument("--ref", default=None)
+    p.set_defaults(func=cmd_floor_band)
+
+    p = sub.add_parser("mem-set", help="the pad's memory ceiling (raising it needs --owner-word)")
+    p.add_argument("pad", choices=["pad1", "pad2"])
+    p.add_argument("--wired", type=int, required=True, help="bytes")
+    p.add_argument("--ws-resident", type=int, required=True, help="bytes")
+    p.add_argument("--label", required=True)
+    p.add_argument("--source", required=True)
+    p.add_argument("--band", type=float, default=MEM_BAND)
+    p.add_argument("--owner-word", default=None)
+    p.add_argument("--ref", default=None)
+    p.set_defaults(func=cmd_mem_set)
+
+    p = sub.add_parser("ab-verdict", help="landing verdict of a single-change A/B (LAND / REJECT / REVERT-CULPRIT)")
+    p.add_argument("pad", choices=["pad1", "pad2"])
+    p.add_argument("--control", required=True, help="runner folder of the control arm")
+    p.add_argument("--arm", required=True, help="runner folder of the change arm")
+    p.add_argument("--control-tag", default=None, help="arm tag in the control folder, e.g. S41_def")
+    p.add_argument("--arm-tag", default=None)
+    p.add_argument("--control-name", default="S41")
+    p.add_argument("--name", required=True, help="the change, e.g. 'NARROW41 (768fb6e9d)'")
+    p.add_argument("--kind", choices=["gpu", "cpu"], default="gpu")
+    p.add_argument("--target", default=None, help="comma list of workloads the change must improve (land) or recover "
+                                                   "(revert); prefix cpu:/gpu: optional")
+    p.add_argument("--mode", choices=["land", "revert"], default="land")
+    p.add_argument("--md", default=None, help="append the line to this AB-VERDICTS.md")
+    p.add_argument("--note", default=None)
+    p.add_argument("--spin-pct", type=float, default=SPIN_PCT)
+    p.add_argument("--ref", default=None)
+    p.set_defaults(func=cmd_ab_verdict)
 
     p = sub.add_parser("check", help="the verdict a finished run left in DIR (missing/provisional = VOID)")
     p.add_argument("dir")

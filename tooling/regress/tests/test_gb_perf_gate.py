@@ -521,5 +521,219 @@ class FailClosedTests(Base):
         self.assertIn("rc=killed-SIGHUP", open(os.path.join(out, "attempt1.runner")).read())
 
 
+class FloorTests(Base):
+    """Owner 12-15 20:58: floor rows per workload, bands, ratchet up only, memory ceiling, no known rows from S36p42."""
+
+    def setUp(self):
+        super().setUp()
+        self.cpu_up = os.path.join(self.root, "floor-cpu.bin")
+        self.gpu_up = os.path.join(self.root, "floor-gpu.bin")
+        upload(self.cpu_up, cpu_doc(2280, 7330, MCW))
+        upload(self.gpu_up, gpu_doc(9330, WL))
+        self.main("floor-set", "pad1", "--cpu-upload", self.cpu_up, "--gpu-upload", self.gpu_up, "--label", "S36p41")
+
+    def main(self, *a):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = gbgate.main(list(a) + ["--ref", self.ref])
+        return rc, buf.getvalue()
+
+    def refj(self):
+        return json.load(open(self.ref))
+
+    def g(self, dirs, kit="S36p42", do_raise=False):
+        return gbgate.grade("pad1", dirs, self.ref, kit, do_raise=do_raise)
+
+    def test_floor_rows_cover_every_workload(self):
+        vals = self.refj()["pad1"]["floor"]["values"]
+        self.assertEqual(vals["cpu:mc:Photo Editor"], 5733)
+        self.assertEqual(vals["gpu:Video Filter"], 17964)
+        self.assertIn("cpu:sc", vals)
+        self.assertIn("gpu:score", vals)
+
+    def test_one_workload_below_floor_fails_even_when_reference_passes(self):
+        mcw = dict(MCW, **{"Photo Editor": int(5733 * 0.96)})     # -4 %: inside the reference's MC -3 % total
+        v, why, out, _ = self.g([folder(self.root, "a", cpu=(2280, 7330), mcw=mcw)])
+        self.assertEqual(v, "FAIL", why)
+        self.assertIn("FLOOR cpu:mc:Photo Editor", why)
+
+    def test_within_band_passes_and_measured_band_applies(self):
+        wl = dict(WL, **{"RAW": int(17344 * 0.975)})               # -2.5 % < default 3 % band
+        v, why, _, _ = self.g([folder(self.root, "a", gpu=wl, mcw=MCW)])
+        self.assertEqual(v, "PASS", why)
+        r = self.refj()
+        r["pad1"]["floor"]["band"]["gpu:RAW"] = 2.0
+        json.dump(r, open(self.ref, "w"))
+        v, why, _, _ = self.g([folder(self.root, "b", gpu=wl, mcw=MCW)])
+        self.assertEqual(v, "FAIL", why)
+        self.assertIn("FLOOR gpu:RAW", why)
+
+    def test_floor_failure_not_excused_by_known_rows(self):
+        r = self.refj()
+        r["pad1"]["known"] = [{"kind": "gpu", "workload": "Video Filter", "cond": "below", "kits": ["S36p41"],
+                               "fixed_in": "OPEN", "reason": "x"}]
+        json.dump(r, open(self.ref, "w"))
+        wl = dict(WL, **{"Video Filter": 5600})
+        v, why, _, _ = self.g([folder(self.root, "a", gpu=wl, mcw=MCW)], kit="S36p41")
+        self.assertEqual(v, "FAIL", why)
+        self.assertIn("FLOOR gpu:Video Filter", why)
+
+    def test_known_rows_never_apply_from_s36p42(self):
+        r = self.refj()
+        r["pad1"]["known"] = [{"kind": "gpu", "workload": "Path Tracer", "cond": "zero", "kits": ["S36p42"],
+                               "fixed_in": "OPEN", "reason": "x"}]
+        del r["pad1"]["floor"]
+        json.dump(r, open(self.ref, "w"))
+        wl = dict(WL, **{"Path Tracer": 0})
+        v, why, out, _ = self.g([folder(self.root, "a", gpu=wl)], kit="S36p42")
+        self.assertEqual(v, "FAIL", why)
+        self.assertTrue(any("ignored" in ln for ln in out), out)
+        r["pad1"]["known"][0]["kits"] = ["S36p41"]
+        json.dump(r, open(self.ref, "w"))
+        v, why, _, _ = gbgate.grade("pad1", [folder(self.root, "b", gpu=wl)], self.ref, "S36p41")
+        self.assertEqual(v, "FAIL-KNOWN", why)      # a row still applies to the kit it names below S36p42
+
+    def test_known_add_refused_from_s36p42(self):
+        rc, text = self.main("known-add", "pad1", "Path Tracer", "--kits", "S36p41,S36p42", "--open", "--reason", "x")
+        self.assertEqual(rc, 3, text)
+        self.assertIn("refused", text)
+        rc, text = self.main("known-add", "pad1", "Path Tracer", "--kits", "S36p41", "--open", "--reason", "x")
+        self.assertEqual(rc, 0, text)
+
+    def test_floor_raises_only_on_pass_and_beyond_band(self):
+        wl = dict(WL, **{"Video Filter": int(17964 * 1.10), "RAW": int(17344 * 1.02)})
+        v, why, out, _ = self.g([folder(self.root, "a", gpu=wl, mcw=MCW)], do_raise=True)
+        self.assertEqual(v, "PASS", why)
+        vals = self.refj()["pad1"]["floor"]["values"]
+        self.assertEqual(vals["gpu:Video Filter"], int(17964 * 1.10))
+        self.assertEqual(vals["gpu:RAW"], 17344)                     # +2 % is inside the band: unchanged
+        wl2 = dict(WL, **{"Feature Matching": int(11444 * 1.2), "Fluid Simulation": 100})
+        v, why, _, _ = self.g([folder(self.root, "b", gpu=wl2, mcw=MCW)], do_raise=True)
+        self.assertEqual(v, "FAIL", why)
+        self.assertEqual(self.refj()["pad1"]["floor"]["values"]["gpu:Feature Matching"], 11444)
+
+    def test_floor_never_falls_without_owner_word(self):
+        low = os.path.join(self.root, "low.bin")
+        upload(low, gpu_doc(9000, dict(WL, **{"RAW": 6300})))
+        rc, text = self.main("floor-set", "pad1", "--gpu-upload", low, "--label", "S36p42")
+        self.assertEqual(rc, 3, text)
+        self.assertEqual(self.refj()["pad1"]["floor"]["values"]["gpu:RAW"], 17344)
+        rc, text = self.main("floor-set", "pad1", "--gpu-upload", low, "--label", "S36p42", "--owner-word", "ok 21:30")
+        self.assertEqual(rc, 0, text)
+        r = self.refj()["pad1"]["floor"]
+        self.assertEqual(r["values"]["gpu:RAW"], 6300)
+        self.assertEqual(r["history"][-1]["owner_word"], "ok 21:30")
+
+    def test_floor_band_from_repeats(self):
+        ups = []
+        for i, raw in enumerate((17000, 17344, 16500)):
+            u = os.path.join(self.root, f"rep{i}.bin")
+            upload(u, gpu_doc(9330, dict(WL, **{"RAW": raw})))
+            ups.append(u)
+        rc, text = self.main("floor-band", "pad1", "--group", ",".join(ups))
+        self.assertEqual(rc, 0, text)
+        band = self.refj()["pad1"]["floor"]["band"]
+        self.assertAlmostEqual(band["gpu:RAW"], round(1.5 * (17344 - 16500) * 100 / ((17000 + 17344 + 16500) / 3), 1))
+        self.assertEqual(band["gpu:Video Filter"], 2.0)              # identical repeats: BAND_MIN
+
+    def mem_folder(self, name, wired, ws, error=None):
+        d = folder(self.root, name, mcw=MCW)
+        rec = {"error": error} if error else {"wired": wired, "ws_resident": ws, "ws_imports": 300}
+        json.dump(rec, open(d + ".mem.json", "w"))
+        return d
+
+    def test_memory_row(self):
+        rc, text = self.main("mem-set", "pad1", "--wired", str(5_800_000_000), "--ws-resident", str(4_200_000_000),
+                             "--label", "S36p41", "--source", "13-mem.txt")
+        self.assertEqual(rc, 0, text)
+        v, why, _, _ = self.g([self.mem_folder("a", 6_000_000_000, 4_300_000_000)])
+        self.assertEqual(v, "PASS", why)                              # within +10 %
+        v, why, _, _ = self.g([self.mem_folder("b", 6_000_000_000, 6_900_000_000)])
+        self.assertEqual(v, "FAIL", why)
+        self.assertIn("MEM WindowServer resident", why)
+        v, why, _, _ = self.g([self.mem_folder("c", 0, 0, error="ssh timeout")])
+        self.assertEqual(v, "FAIL", why)
+        self.assertIn("MEM not measured", why)
+        v, why, _, _ = self.g([self.mem_folder("d", 1_700_000_000, 380_000_000)], do_raise=True)
+        self.assertEqual(v, "PASS", why)
+        self.assertEqual(self.refj()["pad1"]["mem"]["ws_resident"], 380_000_000)   # ceiling follows a better kit down
+        rc, text = self.main("mem-set", "pad1", "--wired", str(5_800_000_000), "--ws-resident", str(4_200_000_000),
+                             "--label", "x", "--source", "y")
+        self.assertEqual(rc, 3, text)                                 # rising needs the owner's word
+
+    def test_run_reads_memory_after_the_metal_attempt(self):
+        r = self.refj()
+        del r["pad1"]["floor"]           # the fake runner's CPU upload has no per-workload rows
+        json.dump(r, open(self.ref, "w"))
+        self.main("mem-set", "pad1", "--wired", str(5_800_000_000), "--ws-resident", str(4_200_000_000),
+                  "--label", "S36p41", "--source", "x")
+        ssh = os.path.join(self.root, "fake-ssh.sh")
+        with open(ssh, "w") as f:
+            f.write("#!/bin/bash\necho 16384\necho 300000\n"
+                    "echo 'machdep.piano_gpu_refusals: residency slot=0 connection=1 pid=169 name=WindowServer "
+                    "state=live window=1 resident=400000000 peak-resident=1 imports=314 peak-imports=1'\n")
+        os.chmod(ssh, 0o755)
+        runner = os.path.join(self.root, "runner.sh")
+        with open(runner, "w") as f:
+            f.write(FAKE_RUNNER)
+        os.chmod(runner, 0o755)
+        os.environ["GBTEST"] = os.path.abspath(__file__)
+        out = os.path.join(self.root, "gate")
+        rc, text = self.main("run", "pad1", "--out", out, "--runner", runner, "--kit", "S36p42", "--no-raise",
+                             "--mem-delay", "0", "--mem-ssh", ssh)
+        self.assertTrue(os.path.exists(os.path.join(out, "attempt1.mem.json")), text)
+        rec = json.load(open(os.path.join(out, "attempt2.mem.json")))
+        self.assertEqual(rec["wired"], 16384 * 300000)
+        self.assertEqual(rec["ws_resident"], 400000000)
+        self.assertIn("mem WindowServer resident 0.40 GB", text)
+
+
+class AbVerdictTests(Base):
+    def ab(self, ctrl_wl, arm_wl, *extra):
+        c = folder(self.root, "ctrl", cpu=None, gpu=ctrl_wl)
+        a = folder(self.root, "arm", cpu=None, gpu=arm_wl)
+        md = os.path.join(self.root, "AB-VERDICTS.md")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = gbgate.main(["ab-verdict", "pad1", "--control", c, "--arm", a, "--name", "X", "--md", md,
+                              "--ref", self.ref, *extra])
+        return rc, buf.getvalue(), md
+
+    def test_land_needs_no_worse_row_and_target_up(self):
+        rc, line, md = self.ab(WL, dict(WL, **{"Fluid Simulation": 9407 * 2}), "--target", "Fluid Simulation")
+        self.assertIn("**LAND**", line)
+        self.assertEqual(rc, 0)
+        self.assertIn("**LAND**", open(md).read())
+
+    def test_any_worse_row_rejects(self):
+        rc, line, _ = self.ab(WL, dict(WL, **{"Fluid Simulation": 9407 * 2, "RAW": 15000}), "--target",
+                              "Fluid Simulation")
+        self.assertIn("**REJECT**", line)
+        self.assertIn("RAW 15000 vs 17344", line)
+        self.assertEqual(rc, 1)
+
+    def test_neutral_change_without_target_lands(self):
+        rc, line, _ = self.ab(WL, dict(WL, **{"RAW": int(17344 * 0.98)}))
+        self.assertIn("**LAND**", line)
+
+    def test_revert_culprit(self):
+        ctrl = dict(WL, **{"Video Filter": 5680, "Feature Matching": 4233})
+        rc, line, _ = self.ab(ctrl, WL, "--mode", "revert", "--target", "Video Filter,Feature Matching")
+        self.assertIn("**REVERT-CULPRIT**", line)
+        rc, line, _ = self.ab(ctrl, dict(ctrl), "--mode", "revert", "--target", "Video Filter,Feature Matching")
+        self.assertIn("**REJECT**", line)
+
+    def test_void_arm_writes_no_line(self):
+        c = folder(self.root, "ctrl", cpu=None)
+        a = folder(self.root, "arm", cpu=None, gpu_kw={"chill": "TIMEOUT"})
+        md = os.path.join(self.root, "AB-VERDICTS.md")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = gbgate.main(["ab-verdict", "pad1", "--control", c, "--arm", a, "--name", "X", "--md", md,
+                              "--ref", self.ref])
+        self.assertEqual(rc, 2, buf.getvalue())
+        self.assertFalse(os.path.exists(md))
+
+
 if __name__ == "__main__":
     unittest.main()
