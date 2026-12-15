@@ -218,6 +218,45 @@ class GradeTests(Base):
         self.assertEqual(v, "PASS", why)
 
 
+class KnownTests(Base):
+    def setUp(self):
+        super().setUp()
+        with redirect_stdout(io.StringIO()):
+            gbgate.main(["known-add", "pad1", "Path Tracer", "--cond", "zero", "--kits", "S36p40",
+                         "--fixed-in", "S36p41", "--reason", "ICB texture slot 0 unbound", "--ref", self.ref])
+
+    def g(self, dirs, kit, final=True):
+        return gbgate.grade("pad1", dirs, self.ref, kit, final=final)
+
+    def test_known_zero_only_is_fail_known_for_named_kit_only(self):
+        d = folder(self.root, "a", gpu=dict(WL, **{"Path Tracer": 0}))
+        v, why, out, s = self.g([d], "S36p40")
+        self.assertEqual(v, "FAIL-KNOWN", why)
+        self.assertTrue(any(ln.startswith("KNOWN-FIXED-IN S36p41 ICB texture slot 0 unbound") for ln in out))
+        v, why, _, _ = self.g([d], "S36p41")   # never hides the same failure on a later kit
+        self.assertEqual(v, "FAIL")
+        self.assertIn("Path Tracer = 0", why)
+
+    def test_known_plus_other_failure_fails(self):
+        d = folder(self.root, "a", cpu=(2276, 7000), gpu=dict(WL, **{"Path Tracer": 0}))
+        v, why, _, _ = self.g([d], "S36p40")
+        self.assertEqual(v, "FAIL")
+        self.assertIn("CPU MC", why)
+        self.assertIn("KNOWN-FIXED-IN S36p41", why)
+
+    def test_known_zero_in_void_run_still_reruns(self):
+        d = folder(self.root, "a", gpu=dict(WL, **{"Path Tracer": 0}), gpu_kw={"latch": 3})
+        v, why, _, _ = self.g([d], "S36p40", final=False)
+        self.assertEqual(v, "VOID", why)
+
+    def test_main_exit_code_4(self):
+        d = folder(self.root, "a", gpu=dict(WL, **{"Path Tracer": 0}))
+        with redirect_stdout(io.StringIO()) as buf:
+            rc = gbgate.main(["grade", "pad1", d, "--ref", self.ref, "--kit", "S36p40"])
+        self.assertEqual(rc, 4)
+        self.assertTrue(buf.getvalue().startswith("GB-PERF-GATE FAIL-KNOWN"))
+
+
 FAKE_RUNNER = r"""#!/bin/bash
 set -eu
 env | grep -E '^(PAD|VA|VB|ARM_ENV_inst|SLICES|CPU_RUNS|SCORE_PAIRS|SCORE_ARMS|SETTLE_HOT_DC|SETTLE_MAX_S|CHILL_DIE_C|LOCK_PREHELD|KEEP_LOCK)=' | sort > "$RUN_DIR.env"

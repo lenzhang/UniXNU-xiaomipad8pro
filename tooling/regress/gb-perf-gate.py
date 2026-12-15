@@ -32,8 +32,11 @@ checkout's git-ignored host-check notes):
         reference when SC and MC are both >= 2 % higher; the GPU reference when the total is >= 2 % higher and no
         workload failed, each workload keeping its old value unless the new one is more than 3 % higher (a ratchet
         to one lucky run would FAIL later kits on noise). The replaced values go to the reference's history.
-Prints one line `GB-PERF-GATE PASS|FAIL|VOID: why` (VOID only from `grade` while a rerun is still due).
-Exit 0 PASS, 1 FAIL, 2 VOID, 3 usage or harness error.
+Known-pending code FAILs (coordinator 12-15 17:0x, Path Tracer=0 on S36p40 with its fix in S36p41): `known-add` writes a
+row for named kits only; a matching failure is logged `KNOWN-FIXED-IN <kit> <reason>` and does not count; when only
+known rows fail the verdict is FAIL-KNOWN (the next kit is not blocked if it carries the fix). Never for later kits.
+Prints one line `GB-PERF-GATE PASS|FAIL|FAIL-KNOWN|VOID: why` (VOID only from `grade` while a rerun is still due).
+Exit 0 PASS, 1 FAIL, 2 VOID, 3 usage or harness error, 4 FAIL-KNOWN.
 """
 import argparse
 import datetime
@@ -294,16 +297,42 @@ def pick(parts):
     return parts[-1]
 
 
+def known_rows(padref, kit):
+    """Known-pending code FAILs for this kit: [(kind, workload, cond, fixed_in, reason)]. An entry applies only to
+    the kits it names, so it can never hide the same failure on a later kit."""
+    rows = []
+    for k in padref.get("known", []):
+        if kit in k.get("kits", []):
+            rows.append((k["kind"], k["workload"], k["cond"], k["fixed_in"], k["reason"]))
+    return rows
+
+
 def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=SPIN_PCT, final=True, do_raise=False):
     """Returns (verdict, why, report lines, summary dict). final=False: a part VOID in every attempt is VOID (rerun
-    due); final=True: it is a FAIL."""
+    due); final=True: it is a FAIL. A failure listed as known-pending for this kit (reference "known" rows) is logged
+    as `KNOWN-FIXED-IN <kit> <reason>` and does not count; when it is the only failure the verdict is FAIL-KNOWN."""
     ref_all = load_ref(ref_path)
     padref = ref_all.get(pad, {})
+    known = known_rows(padref, kit)
     out = [f"# gb-perf-gate {pad} kit={kit} attempts={len(dirs)} ref={ref_path}"]
     cpu = pick([run_part(d, "cpu", spin_pct) for d in dirs])
     gpu = pick([run_part(d, "gpu", spin_pct) for d in dirs])
-    fails, voids = [], []
+    fails, voids, known_hit = [], [], []
     gpu_fails = []
+
+    def is_known(text):
+        for kind, wl, cond, fixed_in, reason in known:
+            if kind == "gpu" and cond == "zero" and text.startswith(f"GPU {wl} = 0"):
+                return f"KNOWN-FIXED-IN {fixed_in} {reason} ({text})"
+            if kind == "gpu" and cond == "below" and text.startswith(f"GPU {wl} ") and " % vs " in text:
+                return f"KNOWN-FIXED-IN {fixed_in} {reason} ({text})"
+        return None
+
+    def add(texts):
+        for t in texts:
+            k = is_known(t)
+            (known_hit.append(k) if k else fails.append(t))
+
     for part in (cpu, gpu):
         ev = part["evidence"]
         out.append(f"{part['kind']}: {'VALID' if part['valid'] else 'VOID ' + ', '.join(part['why'])} "
@@ -319,7 +348,7 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
                 out.append(f"  (VOID run, information only) gpu score {s['score']}: "
                            + " ".join(f"{n.split()[0]}={v}" for n, v in s["workloads"].items()))
                 zero = [n for n, v in s["workloads"].items() if v == 0]
-                fails.extend(f"GPU {n} = 0 (in a VOID run: a 0 is not thermal)" for n in zero)
+                add(f"GPU {n} = 0 (in a VOID run: a 0 is not thermal)" for n in zero)
                 gpu_fails = gpu_fails + zero
             continue
         if part["kind"] == "cpu":
@@ -328,18 +357,24 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
             f, lines = grade_gpu(part, padref.get("gpu"), gpu_tol)
             gpu_fails = f
         out.extend("  " + ln for ln in lines)
-        fails.extend(f)
+        add(f)
     for k in ("cpu", "gpu"):
         r = padref.get(k)
         out.append(f"ref {k}: " + (f"{r.get('label')} " + (f"{r['sc']}/{r['mc']}" if k == "cpu" else f"{r['score']}")
                                    + f" ({r.get('source')})" if r else "none"))
+    out.extend(known_hit)
     if voids and final:
         fails.extend(v + " in every attempt (counts as FAIL)" for v in voids)
-    summary = {"pad": pad, "kit": kit, "attempts": dirs, "cpu": cpu, "gpu": gpu, "fails": fails, "voids": voids}
+    summary = {"pad": pad, "kit": kit, "attempts": dirs, "cpu": cpu, "gpu": gpu, "fails": fails, "voids": voids,
+               "known": known_hit}
     if fails:
-        verdict, why = "FAIL", "; ".join(fails)
+        verdict, why = "FAIL", "; ".join(fails + known_hit)
     elif voids:
         verdict, why = "VOID", "; ".join(voids) + " (rerun once cold)"
+    elif known_hit:
+        verdict = "FAIL-KNOWN"
+        why = ("only known-pending code FAILs: " + "; ".join(known_hit)
+               + f"; rest within limits (CPU {cpu['scores']['sc']}/{cpu['scores']['mc']}, GPU {gpu['scores']['score']})")
     else:
         verdict = "PASS"
         why = (f"CPU {cpu['scores']['sc']}/{cpu['scores']['mc']}, GPU {gpu['scores']['score']} on {kit}"
@@ -350,6 +385,18 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
             save_ref(ref_path, ref_all)
         summary["raised"] = raised
     return verdict, why, out, summary
+
+
+def cmd_known_add(args):
+    ref_all = load_ref(args.ref)
+    padref = ref_all.setdefault(args.pad, {})
+    row = {"kind": "gpu", "workload": args.workload, "cond": args.cond, "kits": args.kits.split(","),
+           "fixed_in": args.fixed_in, "reason": args.reason,
+           "set": datetime.datetime.now().strftime("%Y-%m-%d %H:%M")}
+    padref.setdefault("known", []).append(row)
+    save_ref(args.ref, ref_all)
+    print(f"{args.pad} known: GPU {args.workload} {args.cond} on {args.kits} -> KNOWN-FIXED-IN {args.fixed_in}")
+    return 0
 
 
 # --- runner --------------------------------------------------------------------------------------------------------
@@ -429,7 +476,7 @@ def finish(args, dirs):
             f.write(line + "\n" + "\n".join(out) + "\n")
         with open(os.path.join(args.out, "gb-perf-gate.json"), "w") as f:
             json.dump({"verdict": verdict, "why": why, **summary}, f, indent=1, default=str)
-    return {"PASS": 0, "FAIL": 1, "VOID": 2}[verdict]
+    return {"PASS": 0, "FAIL": 1, "VOID": 2, "FAIL-KNOWN": 4}[verdict]
 
 
 def cmd_grade(args):
@@ -461,6 +508,11 @@ def cmd_ref_show(args):
     ref_all = load_ref(args.ref)
     for pad, kinds in sorted(ref_all.items()):
         for k, r in sorted(kinds.items()):
+            if k == "known":
+                for row in r:
+                    print(f"{pad} known: GPU {row['workload']} {row['cond']} on {','.join(row['kits'])} -> "
+                          f"KNOWN-FIXED-IN {row['fixed_in']} {row['reason']}")
+                continue
             v = f"{r['sc']}/{r['mc']}" if k == "cpu" else f"{r['score']} " + " ".join(
                 f"{n.split()[0]}={s}" for n, s in r["workloads"].items())
             print(f"{pad} {k}: {r['label']} {v} (set {r['set']}, {r['source']})")
@@ -506,6 +558,16 @@ def main(argv=None):
     p.add_argument("--label", required=True)
     p.add_argument("--ref", default=None)
     p.set_defaults(func=cmd_ref_set)
+
+    p = sub.add_parser("known-add", help="a known-pending code FAIL for named kits (logged KNOWN-FIXED-IN)")
+    p.add_argument("pad", choices=["pad1", "pad2"])
+    p.add_argument("workload", help='GPU workload name, e.g. "Path Tracer"')
+    p.add_argument("--cond", choices=["zero", "below"], default="zero")
+    p.add_argument("--kits", required=True, help="comma list of kit labels it applies to (never later kits)")
+    p.add_argument("--fixed-in", required=True)
+    p.add_argument("--reason", required=True)
+    p.add_argument("--ref", default=None)
+    p.set_defaults(func=cmd_known_add)
 
     p = sub.add_parser("ref-show")
     p.add_argument("--ref", default=None)

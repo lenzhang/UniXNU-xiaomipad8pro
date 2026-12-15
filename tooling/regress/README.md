@@ -191,6 +191,9 @@ to 2043/5495 and Metal Path Tracer 0 (S36p39) while every other gate stayed gree
   `ref-set` / `ref-show` manage it. A valid run raises a reference only beyond noise: CPU when SC and MC are both
   >= 2 % higher, GPU when the total is >= 2 % higher, each workload keeping its old value unless > 3 % higher (old values
   kept as history).
+- Known-pending code FAILs: `known-add PAD WORKLOAD --kits KIT --fixed-in NEXTKIT --reason TEXT` (named kits only). A
+  matching failure is logged `KNOWN-FIXED-IN NEXTKIT reason` and does not count; when it is the only failure the verdict
+  is FAIL-KNOWN (exit 4): the next kit is not blocked if it carries the fix and a host GB rerun shows it.
 - A FAIL blocks the next kit. The lead classifies it code or env with evidence; a code FAIL gets the pre-built
   single-change variants and a hash-diff bisect, and the pad stays on the better of the two kits.
 
