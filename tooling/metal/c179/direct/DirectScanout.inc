@@ -56,9 +56,8 @@ void serveScanout(const NGPMode& mode)
     auto& compute = *gDirectDeviceState->backend->compute;
     const auto target = render::unwrap(storage.get()).compute_binding(compute, false, false);
     const native::present::Scanout scanout{uint32_t(mode.width), uint32_t(mode.height), mode.stride, mode.bytes};
-    native::present::DirectScanoutPresenter presenter(compute,
-        {static_cast<const std::byte*>(kernels.bytes), size_t(kernels.length)});
-    auto* worker = &presenter;
+    auto presenter = std::make_shared<native::present::DirectScanoutPresenter>(compute,
+        std::span(static_cast<const std::byte*>(kernels.bytes), size_t(kernels.length)));
     auto& io = *mapping->transport;
 
     // The kernel chooses the direct DPU flip before it offers a copy here.
@@ -80,30 +79,43 @@ void serveScanout(const NGPMode& mode)
             IOReturn completed = kIOReturnBadArgument;
             if (plan.action != native::present::Action::kRefused && (half || frame.format == NGP_BGRX8888) &&
                 frame.address && frame.bytes && !(frame.address % gpuPage) && !(frame.bytes % gpuPage)) {
-                __block IOReturn result = kIOReturnError;
-                __block bool unretired = false;
-                dispatch_sync(gDirectDeviceState->worker, ^{
-                    if (gDirectDeviceState->lost) {
-                        unretired = true;
+                // Only the side that claims the frame may complete the lease.
+                // An already running copy keeps its presenter and mapping
+                // alive and sends COMPLETE_SWAP itself even if we time out.
+                auto claimed = std::make_shared<std::atomic<bool>>(false);
+                auto group = dispatch_group_create();
+                __block bool delivered = false;
+                dispatch_group_async(group, gDirectDeviceState->worker, ^{
+                    if (claimed->exchange(true) || gDirectDeviceState->lost)
                         return;
-                    }
+                    IOReturn result = kIOReturnError;
                     try {
                         auto* pages = reinterpret_cast<void*>(frame.address);
                         // The display owns these pages through COMPLETE_SWAP.
                         auto source = importMetal(pages, frame.bytes, 0,
                             std::shared_ptr<const void>(pages, [](const void*) {}));
-                        worker->execute(plan, surface, {render::unwrap(source.get())}, target);
+                        presenter->execute(plan, surface, {render::unwrap(source.get())}, target);
                         result = kIOReturnSuccess;
                     } catch (const std::exception& error) {
                         fprintf(stderr, "native-metal direct: scanout: %s\n", error.what());
-                        unretired = compute.has_unretired_work();
-                        if (unretired)
+                        if (compute.has_unretired_work()) {
+                            gDirectDeviceState->scanoutFence.timeout();
                             directLoseDevice();
+                            return;
+                        }
                     }
+                    const NGPComplete done{frame.sequence, uint32_t(result), 0};
+                    delivered = mapping->transport->send(handoffBase + NGP_METHOD_COMPLETE_SWAP, done) == kIOReturnSuccess;
                 });
-                if (unretired)
+                if (!dispatch_group_wait(group, directDeadline())) {
+                    if (!delivered)
+                        return;
+                    continue;
+                }
+                gDirectDeviceState->scanoutWorker.timeout();
+                if (claimed->exchange(true))
                     return;
-                completed = result;
+                completed = kIOReturnTimeout;
             }
             const NGPComplete done{frame.sequence, uint32_t(completed), 0};
             if (io.send(handoffBase + NGP_METHOD_COMPLETE_SWAP, done) != kIOReturnSuccess)

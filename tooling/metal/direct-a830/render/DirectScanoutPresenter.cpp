@@ -58,7 +58,7 @@ void DirectScanoutPresenter::execute(const Plan& plan, const Surface& surface,
         bindings.push_back({2, table, 0, table.size()});
     }
     const auto completion = engine_.dispatch(pipeline, bindings, dispatch.groups);
-    if (!engine_.wait(completion))
+    if (!engine_.wait(completion, std::chrono::seconds(2)))
         throw std::runtime_error("direct scanout conversion did not retire");
 }
 

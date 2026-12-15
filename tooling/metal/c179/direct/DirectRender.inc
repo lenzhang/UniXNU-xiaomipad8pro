@@ -566,6 +566,8 @@ static PassHandle makeRenderPass(NAMDirectCommandBuffer* commands, MTLRenderPass
         DrawList commands(raw, piano_render_commands_destroy);
         const auto status = piano_render_submit(engine, commands.get(), nullptr, nullptr);
         if (status != PIANO_RENDER_OK) {
+            if (status == PIANO_RENDER_TIMEOUT)
+                gDirectDeviceState->renderFence.timeout();
             if (render::unwrap(engine).lost())
                 directLoseDevice();
             checkedRender(status);
