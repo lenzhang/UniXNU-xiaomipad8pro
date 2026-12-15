@@ -46,6 +46,11 @@ void projections()
         require(plane.has_value(), "resolve a named Metal projection");
         checkSample(expected, *plane);
     }
+    const auto xr = tex::planeProjection('&w4a', 0, tex::Aspect::all);
+    const auto packedXR = tex::planeProjection('w30r', 0, tex::Aspect::all);
+    require(xr && packedXR && xr->physical == tex::Format::bgra10_xr && xr->bits == 10 && xr->lsb == 6 &&
+            packedXR->physical == tex::Format::bgr10_xr && packedXR->bits == 10 && !packedXR->lsb,
+            "XR surface aliases retain their distinct physical carriers");
     const auto p010 = tex::planeProjection('P010', 0, tex::Aspect::all);
     const auto p012 = tex::planeProjection('P012', 0, tex::Aspect::all);
     const auto chroma = tex::planeProjection('P010', 1, tex::Aspect::all);

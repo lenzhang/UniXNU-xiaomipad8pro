@@ -383,6 +383,9 @@ constexpr std::optional<Projection> formatProjection(Format format, Aspect aspec
     else if (physical == Format::x24_stencil8) {
         bits = 8;
         lsb = 24;
+    } else if (row.numeric == Numeric::XR) {
+        bits = 10;
+        lsb = row.bytes == 8 ? 6 : 0;
     } else if (row.numeric == Numeric::Depth)
         bits = physical == Format::depth24_stencil8 ? 24 : uint8_t(row.bytes * 8);
     else if (!bits && row.channels == 1)
@@ -391,6 +394,19 @@ constexpr std::optional<Projection> formatProjection(Format format, Aspect aspec
     return project({encoding.code, uint8_t(encoding.plane), mask}, requireCaps(physical),
                    {physical, bits, lsb, encoding.x_shift, encoding.y_shift, uint8_t(row.channels),
                     uint8_t(row.numeric), {uint8_t(map[0]), uint8_t(map[1]), uint8_t(map[2]), uint8_t(map[3])}});
+}
+
+constexpr std::optional<Format> surfaceKey(uint32_t code) noexcept
+{
+    switch (code) {
+    case 'BGRA': return Format::bgra8_unorm;
+    case 'RGhA': return Format::rgba16_float;
+    case 'l10r': return Format::bgr10a2_unorm;
+    case 'l64r': return Format::rgba16_unorm;
+    case 'w30r': case '&w3r': return Format::bgr10_xr;
+    case 'w40a': case '&w4a': return Format::bgra10_xr;
+    default: return metalKey(code);
+    }
 }
 
 constexpr std::optional<Projection> planeProjection(uint32_t surfaceCode, uint32_t plane,
@@ -405,7 +421,7 @@ constexpr std::optional<Projection> planeProjection(uint32_t surfaceCode, uint32
                                   : (wide ? Format::r16_unorm : Format::r8_unorm);
         return formatProjection(format, aspect, encoding);
     }
-    if (const auto format = metalKey(surfaceCode)) {
+    if (const auto format = surfaceKey(surfaceCode)) {
         if (*format == Format::depth32_stencil8) {
             const auto selected = plane ? Aspect::stencil : Aspect::depth;
             if (aspect != Aspect::all && aspect != selected)
