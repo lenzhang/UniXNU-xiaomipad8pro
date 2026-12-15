@@ -162,6 +162,28 @@ static MTLResourceID directArgumentID(NAMDirectObject* object)
 
 static native::Buffer directResidentHeap(id<MTLHeap> heap);
 
+static native::Sampler directArgumentSampler(MTLSamplerDescriptor* desc)
+{
+    auto reduction = native::SamplerReduction::weighted_average;
+    if (@available(macOS 26.0, iOS 26.0, *))
+        reduction = native::SamplerReduction(desc.reductionMode);
+    return {
+        .min_filter = native::SamplerFilter(desc.minFilter),
+        .mag_filter = native::SamplerFilter(desc.magFilter),
+        .address_s = native::SamplerAddress(desc.sAddressMode),
+        .address_t = native::SamplerAddress(desc.tAddressMode),
+        .normalized_coordinates = bool(desc.normalizedCoordinates),
+        .border_color = native::SamplerBorderColor(desc.borderColor),
+        .compare = native::SamplerCompare(desc.compareFunction),
+        .reduction = reduction,
+        .mip_filter = native::SamplerMipFilter(desc.mipFilter),
+        .min_lod = desc.lodMinClamp,
+        .max_lod = desc.lodMaxClamp,
+        .address_r = native::SamplerAddress(desc.rAddressMode),
+        .max_anisotropy = u32(desc.maxAnisotropy),
+    };
+}
+
 static void directArgumentResources(native::Engine::Batch::Dispatch& dispatch, NSSet* residency,
                                     native::Engine& engine)
 {
@@ -195,8 +217,7 @@ static void directArgumentResources(native::Engine::Batch::Dispatch& dispatch, N
                         piano_argument_texture_flags(u32(texture.pixelFormat))});
             } else if (samplers && [object isKindOfClass:NAMDirectSampler.class]) {
                 auto* desc = ((NAMDirectSampler*)object).descriptor;
-                args->samplers.push_back({[object globalTraceObjectID],
-                    computeSampler(desc, desc.lodMinClamp, desc.lodMaxClamp)});
+                args->samplers.push_back({[object globalTraceObjectID], directArgumentSampler(desc)});
             }
         }
     }
@@ -240,17 +261,10 @@ static void directRenderArgumentResources(NAMDirectRenderEncoder* encoder)
                         piano_argument_texture_flags(u32(texture.pixelFormat))});
                 } else if ([object isKindOfClass:NAMDirectSampler.class]) {
                     auto* desc = ((NAMDirectSampler*)object).descriptor;
-                    const auto state = samplerState(desc, desc.lodMinClamp, desc.lodMaxClamp);
-                    tex::SamplerSpec spec{.min_filter = tex::Filter(state.min_filter),
-                        .mag_filter = tex::Filter(state.mag_filter), .mip_filter = tex::MipFilter(state.mip_filter),
-                        .s = tex::AddressMode(state.s), .t = tex::AddressMode(state.t), .r = tex::AddressMode(state.r),
-                        .max_anisotropy = state.max_anisotropy, .depth_compare = tex::Compare(state.depth_compare),
-                        .min_lod = state.min_lod, .max_lod = state.max_lod,
-                        .normalized_coordinates = bool(state.normalized_coordinates)};
-                    const uint32_t word = !desc.normalizedCoordinates | (u32(desc.minFilter) << 1) |
-                        (u32(desc.magFilter) << 2) | (u32(desc.mipFilter) << 3) |
-                        (u32(desc.sAddressMode) << 5) | (u32(desc.tAddressMode) << 8);
-                    args->samplers.push_back({[object globalTraceObjectID], tex::sampler_slot(tex::pack_sampler(spec)), word});
+                    const auto sampler = directArgumentSampler(desc);
+                    const auto word = native::sampler_word(sampler);
+                    args->samplers.push_back({[object globalTraceObjectID],
+                        tex::sampler_slot(tex::pack_sampler(word, false, &sampler)), word});
                 }
             }
             if (!args->buffers.empty() || !args->images.empty() || !args->samplers.empty())

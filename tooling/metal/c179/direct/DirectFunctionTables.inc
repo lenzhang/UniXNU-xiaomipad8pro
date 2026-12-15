@@ -95,12 +95,10 @@ static NAMDirectFunctionHandle* directHandle(id<MTLDevice> device, id pipeline, 
 }
 - (void)setFunction:(id<MTLFunctionHandle>)function atIndex:(NSUInteger)index
 {
-    if (!function) {
+    if (![function isKindOfClass:NAMDirectFunctionHandle.class] || function.device != self.device) {
         [self writeWord:0 atIndex:index];
         return;
     }
-    if (![function isKindOfClass:NAMDirectFunctionHandle.class] || function.device != self.device)
-        return;
     auto* handle = (NAMDirectFunctionHandle*)function;
     // A device handle has no stage-specific word until installed.
     const auto word = handle.pipeline == _pipeline && handle.stage == _stage ?
