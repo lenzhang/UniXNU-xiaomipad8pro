@@ -59,6 +59,8 @@ struct Blit {
     BufferView source, destination;
     uint32_t row_bytes, rows = 1, source_pitch = 0, destination_pitch = 0;
     uint8_t fill = 0; // Only used when source is absent.
+    bool byte_granular = false;
+    bool needs_byte_copy() const;
 };
 
 struct SurfaceFlags {

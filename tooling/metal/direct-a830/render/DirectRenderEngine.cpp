@@ -1532,10 +1532,45 @@ uint64_t DirectRenderEngine::blit(const Blit& operation)
     return blit(std::span(&operation, 1));
 }
 
+bool Blit::needs_byte_copy() const
+{
+    if (!byte_granular || !source.buffer || !row_bytes || !rows)
+        return false;
+    const auto src = source.buffer.gpu_address() + source.offset;
+    const auto dst = destination.buffer.gpu_address() + destination.offset;
+    return (src | dst | row_bytes | source_pitch | destination_pitch) % 4 ||
+           source_pitch > a830::blit::kMaxPitch || destination_pitch > a830::blit::kMaxPitch;
+}
+
 uint64_t DirectRenderEngine::blit(std::span<const Blit> operations)
 {
     auto commands = std::make_shared<detail::Commands>();
     commands->device = device_;
+    struct ByteCopy {
+        std::shared_ptr<detail::Commands> preceding;
+        std::span<const std::byte> source;
+        std::span<std::byte> destination;
+        uint32_t row_bytes, rows, src_pitch, dst_pitch;
+
+        void execute() const
+        {
+            const auto src = reinterpret_cast<uintptr_t>(source.data());
+            const auto dst = reinterpret_cast<uintptr_t>(destination.data());
+            const bool alias = src <= dst ? dst - src < source.size() : src - dst < destination.size();
+            // Snapshot overlapping rows before writing, including separate imports of the same host bytes.
+            std::vector<std::byte> snapshot;
+            if (alias) {
+                snapshot.resize(uint64_t(row_bytes) * rows);
+                for (uint64_t y = 0; y < rows; ++y)
+                    std::memcpy(snapshot.data() + y * row_bytes, source.data() + y * src_pitch, row_bytes);
+            }
+            for (uint64_t y = 0; y < rows; ++y) {
+                const auto* row = alias ? snapshot.data() + y * row_bytes : source.data() + y * src_pitch;
+                std::memcpy(destination.data() + y * dst_pitch, row, row_bytes);
+            }
+        }
+    };
+    std::vector<ByteCopy> byte_copies;
     std::shared_ptr<Allocation> writeback;
     std::vector<Access> accesses;
     std::vector<a830::blit::BlitOp> copies;
@@ -1584,10 +1619,22 @@ uint64_t DirectRenderEngine::blit(std::span<const Blit> operations)
             (!copy && operation.rows != 1))
             throw std::invalid_argument("direct blit exceeds its buffer view");
 
-        if (!writeback)
-            writeback = device_->allocate(sizeof(uint32_t));
         auto destination = commands->access(operation.destination, write);
         auto source = copy ? commands->access(operation.source, read) : Access{};
+        if (operation.needs_byte_copy()) {
+            flush();
+            const auto src_bytes = uint64_t(operation.rows - 1) * src_pitch + operation.row_bytes;
+            const auto dst_bytes = uint64_t(operation.rows - 1) * dst_pitch + operation.row_bytes;
+            byte_copies.push_back({std::move(commands),
+                operation.source.buffer.contents().subspan(operation.source.offset, src_bytes),
+                operation.destination.buffer.contents().subspan(operation.destination.offset, dst_bytes),
+                operation.row_bytes, operation.rows, src_pitch, dst_pitch});
+            commands = std::make_shared<detail::Commands>();
+            commands->device = device_;
+            continue;
+        }
+        if (!writeback)
+            writeback = device_->allocate(sizeof(uint32_t));
         auto adds = [&](const Access& access) {
             return access.allocation && std::ranges::find(accesses, access.allocation, &Access::allocation) == accesses.end();
         };
@@ -1614,7 +1661,15 @@ uint64_t DirectRenderEngine::blit(std::span<const Blit> operations)
     }
     flush();
     std::lock_guard order(device_->presentation_order);
-    return device_->execute(commands);
+    uint64_t fence = 0;
+    for (const auto& copy : byte_copies) {
+        // GPU retirement publishes imported writes before the CPU reads them.
+        if (const auto completed = device_->execute(copy.preceding))
+            fence = completed;
+        copy.execute();
+    }
+    const auto completed = device_->execute(commands);
+    return completed ? completed : fence;
 }
 
 bool DirectRenderEngine::lost() const
