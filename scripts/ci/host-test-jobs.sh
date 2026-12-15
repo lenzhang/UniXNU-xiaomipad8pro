@@ -38,15 +38,19 @@ run_host_jobs() {
     while (( $(jobs -pr | wc -l) >= limit )); do
       sleep 0.1
     done
-    ( "$run" "${tests[i]}" ) > "$scratch/job-$i.log" 2>&1 &
+    # Each task records its own exit status: bash 3.2 can forget a reaped task, and 'wait PID' then answers 127
+    # ("not a child of this shell") for a task that passed (PianoVideo suite 2026-12-15: hevc_host, then
+    # native_two_session_host, each with an all-PASS log). The EXIT trap keeps set -e's abort-on-first-failure.
+    ( trap 'echo $? > "$scratch/job-$i.rc"' EXIT; "$run" "${tests[i]}" ) > "$scratch/job-$i.log" 2>&1 &
     pids[i]=$!
   done
   # Wait for every task before the caller removes its scratch directory. Replay each diagnostic intact.
   for i in "${!tests[@]}"; do
-    if wait "${pids[i]}"; then
+    wait "${pids[i]}" 2>/dev/null || true
+    status=$(cat "$scratch/job-$i.rc" 2>/dev/null || echo 125)
+    if [ "$status" = 0 ]; then
       cat "$scratch/job-$i.log"
     else
-      status=$?
       printf '%s failed (exit %d)\n' "${tests[i]}" "$status" >&2
       cat "$scratch/job-$i.log" >&2
       if (( failed == 0 )); then failed=$status; fi
