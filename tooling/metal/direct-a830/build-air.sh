@@ -106,10 +106,14 @@ built="$CARGO_TARGET_DIR/$target/release/libpiano_a830_air.a"
 # stores those member names and the Direct build tag hashes the archive bytes,
 # so the linked dylib would differ between build paths. Zero the unit-hash
 # token in the inline member-name table: the archive then hashes identically.
-python3 - "$built" <<'PY'
-import re, sys
-path = sys.argv[1]
-data = bytearray(open(path, 'rb').read())
+normalized=$(mktemp "$archive.XXXXXXXX")
+trap 'rm -f "$normalized"' EXIT
+python3 - "$built" "$normalized" <<'PY'
+import os, re, stat, sys
+path, normalized = sys.argv[1:]
+with open(path, 'rb') as source:
+    data = bytearray(source.read())
+    mode = stat.S_IMODE(os.fstat(source.fileno()).st_mode)
 assert data[:8] == b'!<arch>\n', path
 off = 8
 while off < len(data) - 60:
@@ -124,9 +128,10 @@ while off < len(data) - 60:
         fixed = re.sub(rb'(?<=-)[0-9a-f]{16}(?=\.)', b'0' * 16, bytes(region))
         data[off + 60:off + 60 + m] = fixed
     off += 60 + size + (size & 1)
-open(path, 'wb').write(data)
+with open(normalized, 'wb') as output:
+    output.write(data)
+    os.fchmod(output.fileno(), mode)
 PY
-if ! cmp -s "$built" "$archive"; then
-  cp "$built" "$archive.new"
-  mv "$archive.new" "$archive"
+if ! cmp -s "$normalized" "$archive"; then
+  mv -f "$normalized" "$archive"
 fi
