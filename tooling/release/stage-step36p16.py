@@ -153,13 +153,6 @@ NO_VULKAN_STEP = 37
 DIRECT_SOURCE_37 = 'd5638705863308e24806d5f4ef3486731fcfbd0c'
 UNIFIED_EXECUTABLES[37] = {'pure-direct': '26a487501779c5a1364ebf81909c972c04b6159d93036c7befb8c250887a7dc2'}
 DIRECT_DYLIBS[37] = 'ae6b1af183884e7926974eb2e9726f8f8b843c42fba1b316c40c105d5637784b'
-# Step 3.6.38 (2026-12-15): pad1's re-roll over its installed Step 3.6.37, which carried the 5bf1e1d04 producer and with it
-# the unset-function-constant P0 of the wsd-fat-metallib review (every unset constant zeroed, so is_function_constant_defined
-# defaults broke). The Step 3.6.37 producer as pinned above (b224564e6, claude/next d56387058): the same userland pad2's
-# Step 3.6.37 carries.
-DIRECT_SOURCE_38 = DIRECT_SOURCE_37
-UNIFIED_EXECUTABLES[38] = dict(UNIFIED_EXECUTABLES[37])
-DIRECT_DYLIBS[38] = DIRECT_DYLIBS[37]
 # {release step: installed predecessor step}. A release reads the installed trust through --step<N>, where N is this
 # table's entry: the kit's ul-s36p<N>/live and K-s36p<N>.macho.trustcache. Step 3.6.24 was held at NO-GO and never
 # installed, so Step 3.6.25 follows the installed Step 3.6.23 through the same --step23 as Step 3.6.24, not the step
@@ -171,6 +164,13 @@ INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23,
 # installed predecessor as the live stage the installer admits and as the recovery pair. --predecessor-step may name the step
 # itself: a respin (S36p29b) over the installed kit of the same step (pad2's S36p29), with --step29 that kit.
 UNIT_PREDECESSOR_STEP = 29
+# Step 3.6.38 (2026-12-15): pad1's re-roll over its installed Step 3.6.37, which carried the 5bf1e1d04 producer and with it
+# the unset-function-constant P0 of the wsd-fat-metallib review (every unset constant zeroed, so is_function_constant_defined
+# defaults broke). The Step 3.6.37 producer as pinned above (b224564e6, claude/next d56387058): the same userland pad2's
+# Step 3.6.37 carries.
+DIRECT_SOURCE_38 = DIRECT_SOURCE_37
+UNIFIED_EXECUTABLES[38] = dict(UNIFIED_EXECUTABLES[37])
+DIRECT_DYLIBS[38] = DIRECT_DYLIBS[37]
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
