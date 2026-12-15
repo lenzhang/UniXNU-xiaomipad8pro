@@ -188,7 +188,9 @@ to 2043/5495 and Metal Path Tracer 0 (S36p39) while every other gate stayed gree
 - VOID (WARM-START, STILL-LATCHED, SETTLE-TIMEOUT, VOID-LATCH, QUIET-FAIL, SPIN of a process other than WindowServer,
   NO-RESULT): that part is rerun once cold in a fresh folder; VOID twice = FAIL. WindowServer load is measured, not VOID.
 - References: one JSON file per checkout (`GB-PERF-REFERENCE.json` in the git-ignored host-check notes; each pad only against its own);
-  `ref-set` / `ref-show` manage it, and a valid run that beats a reference raises it (old values kept as history).
+  `ref-set` / `ref-show` manage it. A valid run raises a reference only beyond noise: CPU when SC and MC are both
+  >= 2 % higher, GPU when the total is >= 2 % higher, each workload keeping its old value unless > 3 % higher (old values
+  kept as history).
 - A FAIL blocks the next kit. The lead classifies it code or env with evidence; a code FAIL gets the pre-built
   single-change variants and a hash-diff bisect, and the pad stays on the better of the two kits.
 

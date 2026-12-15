@@ -28,9 +28,10 @@ checkout's git-ignored host-check notes):
   FAIL  CPU single-core or multi-core more than --cpu-tol (3 %) below the reference;
   FAIL  any GPU workload scoring 0, or more than --gpu-tol (5 %) below its reference workload;
   FAIL  a part VOID in both attempts;
-  PASS  otherwise. A valid run that beats a reference raises it (`run`, and `grade --raise`): the CPU reference when
-        both SC and MC are >= and one is higher, the GPU reference when the total is higher and no workload failed;
-        the replaced values go to the reference's history.
+  PASS  otherwise. A valid run that beats a reference beyond noise raises it (`run`, and `grade --raise`): the CPU
+        reference when SC and MC are both >= 2 % higher; the GPU reference when the total is >= 2 % higher and no
+        workload failed, each workload keeping its old value unless the new one is more than 3 % higher (a ratchet
+        to one lucky run would FAIL later kits on noise). The replaced values go to the reference's history.
 Prints one line `GB-PERF-GATE PASS|FAIL|VOID: why` (VOID only from `grade` while a rerun is still due).
 Exit 0 PASS, 1 FAIL, 2 VOID, 3 usage or harness error.
 """
@@ -245,13 +246,21 @@ def grade_gpu(part, ref, tol):
     return fails, lines
 
 
+RAISE_PCT = 2.0      # a reference moves only on a gain beyond run-to-run noise (GB lane 12-15: GPU total +-0.4 %,
+WORKLOAD_KEEP_PCT = 3.0  # CPU +-1..2 %, single GPU workloads 3..5 %); a workload keeps its old value unless 3 % higher
+
+
 def maybe_raise(ref_all, pad, cpu, gpu, kit, gpu_fails, out):
-    """Raise the pad's references that a valid run beat; returns the list of raised kinds."""
+    """Raise the pad's references that a valid run beat beyond noise; returns the list of raised kinds.
+
+    CPU: only when SC and MC are both >= RAISE_PCT above the reference (both values move). GPU: only when the total is
+    >= RAISE_PCT above and no workload failed; each workload then keeps its old value unless the new one is more than
+    WORKLOAD_KEEP_PCT higher, so the per-workload bar never sits at one run's lucky maximum."""
     raised = []
     padref = ref_all.setdefault(pad, {})
     if cpu and cpu["valid"]:
         r, s = padref.get("cpu"), cpu["scores"]
-        if r and s["sc"] >= r["sc"] and s["mc"] >= r["mc"] and (s["sc"], s["mc"]) != (r["sc"], r["mc"]):
+        if r and pct(s["sc"], r["sc"]) >= RAISE_PCT and pct(s["mc"], r["mc"]) >= RAISE_PCT:
             hist = r.pop("history", [])
             hist.append({k: r[k] for k in ("label", "source", "set", "sc", "mc")})
             padref["cpu"] = ref_entry("cpu", s, kit, cpu["evidence"]["upload"])
@@ -259,10 +268,16 @@ def maybe_raise(ref_all, pad, cpu, gpu, kit, gpu_fails, out):
             raised.append("cpu")
     if gpu and gpu["valid"] and not gpu_fails:
         r, s = padref.get("gpu"), gpu["scores"]
-        if r and s["score"] > r["score"]:
+        if r and pct(s["score"], r["score"]) >= RAISE_PCT:
             hist = r.pop("history", [])
-            hist.append({k: r[k] for k in ("label", "source", "set", "score")})
-            padref["gpu"] = ref_entry("gpu", s, kit, gpu["evidence"]["upload"])
+            hist.append({k: r[k] for k in ("label", "source", "set", "score", "workloads")})
+            wl = {}
+            for name, old in r["workloads"].items():
+                new = s["workloads"].get(name, old)
+                wl[name] = new if pct(new, old) > WORKLOAD_KEEP_PCT else old
+            for name, new in s["workloads"].items():
+                wl.setdefault(name, new)
+            padref["gpu"] = ref_entry("gpu", {"score": s["score"], "workloads": wl}, kit, gpu["evidence"]["upload"])
             padref["gpu"]["history"] = hist
             raised.append("gpu")
     for k in raised:

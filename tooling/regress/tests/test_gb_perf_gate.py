@@ -168,22 +168,54 @@ class GradeTests(Base):
         self.assertEqual(v, "VOID")
         self.assertIn("QUIET-FAIL", why)
 
-    def test_raise_on_beat(self):
-        d = folder(self.root, "a", cpu=(2300, 7400), gpu_score=9400)
-        v, why, out, s = self.grade([d], do_raise=True)
-        self.assertEqual(v, "PASS", why)
-        self.assertEqual(sorted(s["raised"]), ["cpu", "gpu"])
-        ref = json.load(open(self.ref))
-        self.assertEqual((ref["pad1"]["cpu"]["sc"], ref["pad1"]["cpu"]["mc"]), (2300, 7400))
-        self.assertEqual(ref["pad1"]["cpu"]["history"][0]["sc"], 2276)
-        self.assertEqual(ref["pad1"]["gpu"]["score"], 9400)
-
-    def test_no_raise_when_only_one_cpu_score_higher(self):
-        d = folder(self.root, "a", cpu=(2300, 7300), gpu_score=9300)
-        v, why, out, s = self.grade([d], do_raise=True)
-        self.assertEqual(v, "PASS", why)
-        self.assertEqual(s["raised"], [])
+    def test_raise_needs_2pct_on_both_cpu_scores(self):
+        # +1.5 % on both: noise, no raise
+        _, _, _, s = self.grade([folder(self.root, "a", cpu=(2310, 7431))], do_raise=True)
+        self.assertNotIn("cpu", s["raised"])
+        # SC +3 %, MC +1 %: no raise
+        _, _, _, s = self.grade([folder(self.root, "b", cpu=(2345, 7395))], do_raise=True)
+        self.assertNotIn("cpu", s["raised"])
         self.assertEqual(json.load(open(self.ref))["pad1"]["cpu"]["sc"], 2276)
+        # both >= +2 %: raised, old values in the history
+        _, _, _, s = self.grade([folder(self.root, "c", cpu=(2325, 7470))], do_raise=True)
+        self.assertIn("cpu", s["raised"])
+        ref = json.load(open(self.ref))["pad1"]["cpu"]
+        self.assertEqual((ref["sc"], ref["mc"]), (2325, 7470))
+        self.assertEqual(ref["history"][0]["sc"], 2276)
+
+    def test_raise_needs_2pct_on_gpu_total(self):
+        _, _, _, s = self.grade([folder(self.root, "a", gpu_score=9500)], do_raise=True)   # +1.8 %
+        self.assertNotIn("gpu", s["raised"])
+        self.assertEqual(json.load(open(self.ref))["pad1"]["gpu"]["score"], 9329)
+
+    def test_raise_keeps_workloads_unless_3pct_higher(self):
+        g = dict(WL)
+        g["Path Tracer"] = int(8838 * 1.05)        # +5 %: taken
+        g["Fluid Simulation"] = int(9407 * 1.025)  # +2.5 %: old value kept
+        g["Particle Physics"] = int(7561 * 0.97)   # -3 %: old value kept
+        _, why, _, s = self.grade([folder(self.root, "a", gpu=g, gpu_score=9600)], do_raise=True)
+        self.assertIn("gpu", s["raised"], why)
+        ref = json.load(open(self.ref))["pad1"]["gpu"]
+        self.assertEqual(ref["score"], 9600)
+        self.assertEqual(ref["workloads"]["Path Tracer"], int(8838 * 1.05))
+        self.assertEqual(ref["workloads"]["Fluid Simulation"], 9407)
+        self.assertEqual(ref["workloads"]["Particle Physics"], 7561)
+        self.assertEqual(ref["history"][0]["score"], 9329)
+
+    def test_no_gpu_raise_when_a_workload_fails(self):
+        g = dict(WL, **{"RAW": int(17344 * 0.90)})
+        v, _, _, s = self.grade([folder(self.root, "a", gpu=g, gpu_score=9700)], do_raise=True)
+        self.assertEqual(v, "FAIL")
+        self.assertNotIn("gpu", s["raised"])
+
+    def test_thresholds_unchanged_after_raise(self):
+        # a raise does not move the FAIL thresholds: -3 % CPU, -5 % per workload against the (kept) values
+        self.grade([folder(self.root, "a", cpu=(2325, 7470))], do_raise=True)
+        v, why, _, _ = self.grade([folder(self.root, "b", cpu=(2325, int(7470 * 0.965)))])
+        self.assertEqual(v, "FAIL")
+        self.assertIn("CPU MC", why)
+        v, why, _, _ = self.grade([folder(self.root, "c", cpu=(2325, int(7470 * 0.975)))])
+        self.assertEqual(v, "PASS", why)
 
 
 FAKE_RUNNER = r"""#!/bin/bash
