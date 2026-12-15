@@ -90,7 +90,7 @@ void serveScanout(const NGPMode& mode)
                         return;
                     IOReturn result = kIOReturnError;
                     try {
-                        directResyncRender();
+                        directResyncWork();
                         auto* pages = reinterpret_cast<void*>(frame.address);
                         // The display owns these pages through COMPLETE_SWAP.
                         auto source = importMetal(pages, frame.bytes, 0,
@@ -100,10 +100,10 @@ void serveScanout(const NGPMode& mode)
                     } catch (const std::exception& error) {
                         fprintf(stderr, "native-metal direct: scanout: %s\n", error.what());
                         gDirectDeviceState->scanoutFence.observe(error);
-                        if (compute.has_unretired_work()) {
+                        if (compute.lost())
                             directLoseDevice();
+                        if (compute.has_unretired_work())
                             return;
-                        }
                     }
                     const NGPComplete done{frame.sequence, uint32_t(result), 0};
                     delivered = mapping->transport->send(handoffBase + NGP_METHOD_COMPLETE_SWAP, done) == kIOReturnSuccess;
