@@ -417,6 +417,20 @@ native code and storage fallbacks. After an arm64 host test build, run
 process-restart and memory trials. It times the real compiler and mock BO
 uploads using the built fixtures and two generated branching SPIR-V modules.
 
+The Direct Metal device (c179/direct) implements `MTLResidencySet` as pure
+bookkeeping: Direct pins sysmem and BO allocations at creation and keeps every
+resource wired for the life of the device, so queue `add`/`removeResidencySet`
+and command-buffer `useResidencySet` declarations are accepted no-ops, while the
+set itself keeps Metal's pending-add and pending-remove commit semantics for
+membership and the footprint measured at the last commit. The device also
+implements `MTLBinaryArchive`, which never holds Apple GPU binaries: adding
+pipeline functions compiles them through Direct's normal pipeline path so this
+on-disk cache holds the real code, and `serializeToURL:` writes a small manifest
+of function names and SHA-256 digests of the library bytes that a later load
+re-warms through the same cache. Pipeline descriptors accept `binaryArchives`,
+and `MTLPipelineOptionFailOnBinaryArchiveMiss` succeeds only when one of the
+supplied archives contains the pipeline's functions.
+
 Large nonoverlapping dword copies use CP_MEMCPY packets of at most 1 MiB.
 Directional copies preserve overlap ordering. The encoder still requires
 dword-aligned copy addresses and lengths.
