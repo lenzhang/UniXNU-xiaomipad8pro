@@ -290,6 +290,10 @@ PreparedStage prepare_stage(const Commands& commands, const RenderPass& pass,
         binds.indirect[1] = resources.indirect->samplers;
     }
     result.upload = pipeline.prepare(program, binds);
+    if (resources.indirect && result.upload.root_dword != UINT32_MAX) {
+        for (const auto& buffer : resources.indirect->buffers)
+            merge_access(result.accesses, commands.access(buffer, read | write));
+    }
     if (resources.indirect && !result.upload.directories.empty()) {
         for (const auto& image : resources.indirect->images) {
             merge_access(result.accesses, commands.access(image.texture.storage, read));
@@ -511,7 +515,11 @@ DrawScan inspect_draw(Device& device, const Commands& commands, const RenderPass
                                             vertex ? draw.vertex : draw.fragment, draw.command,
                                             {0x1000, blob_size});
         result.feedback |= prepared.feedback;
-        result.shader_writes |= prepared.upload.written_buffers != 0;
+        // Indirect pointers can alias other buffers. Keep such draws ordered
+        // and avoid replaying any vertex stores during binning.
+        const bool indirect = prepared.upload.root_dword != UINT32_MAX;
+        result.shader_writes |= indirect || prepared.upload.written_buffers != 0;
+        result.vertex_writes |= vertex && indirect;
         result.vertex_writes |= vertex && prepared.upload.written_buffers != 0;
         for (const auto& access : prepared.accesses)
             merge_access(result.accesses, access);
@@ -623,6 +631,35 @@ public:
         return view;
     }
 
+    uint64_t roots(const StageResources& resources, uint32_t bindings)
+    {
+        namespace compute = piano::a830::detail;
+        using Table = compute::RootTable;
+        piano_direct_shader shader{};
+        shader.bindings = bindings;
+        compute::Dispatch dispatch{.shader = shader};
+        std::vector<compute::GpuRange> ranges;
+        if (resources.indirect) {
+            for (const auto& view : resources.indirect->buffers) {
+                const auto buffer = range(view);
+                ranges.push_back({buffer.iova, buffer.bytes});
+            }
+        }
+        const size_t extra = ranges.empty() ? 0 : (ranges.size() + buffer_slots) * sizeof(Table::Entry);
+        auto view = allocate(sizeof(Table) + extra, 32, read | write);
+        auto* memory = current_->cpu + (view.iova - current_->address);
+        dispatch.root_table = {view.iova, view.bytes};
+        for (size_t slot = 0; slot < resources.buffers.size(); ++slot) {
+            const auto buffer = range(resources.buffers[slot]);
+            dispatch.arguments[slot] = {buffer.iova, buffer.bytes};
+        }
+        auto table = compute::pack_roots(dispatch);
+        if (extra)
+            compute::append_resident_ranges(table, ranges, memory + sizeof(Table));
+        std::memcpy(memory, &table, sizeof(table));
+        return view.iova;
+    }
+
     gfx::GpuRange allocate(uint64_t bytes, uint32_t alignment, uint32_t flags)
     {
         if (!bytes)
@@ -676,6 +713,14 @@ public:
         feedback |= prepared.feedback;
         depth_feedback |= prepared.depth_feedback;
         auto bound = resident;
+        if (prepared.upload.root_dword != UINT32_MAX) {
+            const uint64_t root = uploads_.roots(fragment ? draw.fragment : draw.vertex, prepared.upload.buffer_mask);
+            std::memcpy(prepared.upload.data.data() + prepared.upload.root_dword, &root, sizeof(root));
+        }
+        if (prepared.upload.status_dword != UINT32_MAX) {
+            const uint64_t status = uploads_.copy(std::array<std::byte, 32>{}, 32, read | write).iova;
+            std::memcpy(prepared.upload.data.data() + prepared.upload.status_dword, &status, sizeof(status));
+        }
         for (const auto& directory : prepared.upload.directories) {
             const auto buffer = uploads_.copy(std::as_bytes(std::span(directory.rows)), 16);
             auto* record = prepared.upload.data.data() + directory.dword;

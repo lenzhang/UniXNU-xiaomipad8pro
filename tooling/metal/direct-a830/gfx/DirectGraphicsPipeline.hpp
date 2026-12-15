@@ -113,6 +113,7 @@ struct StageUpload {
     };
     std::vector<Directory> directories;
     std::vector<uint32_t> null_images;
+    uint32_t root_dword = UINT32_MAX, status_dword = UINT32_MAX;
     uint32_t buffer_mask = 0;
     uint32_t written_buffers = 0;
 };

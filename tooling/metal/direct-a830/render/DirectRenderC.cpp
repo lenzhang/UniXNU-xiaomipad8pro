@@ -352,8 +352,8 @@ int piano_render_set_buffer(piano_render_encoder* encoder, uint32_t id, uint32_t
     return result([&] { stage(encoder, id).buffers.at(slot) = view(buffer); });
 }
 
-void piano::a830::render::set_argument_textures(piano_render_encoder* encoder, unsigned id,
-                                                std::shared_ptr<const ArgumentTextures> arguments)
+void piano::a830::render::set_indirect_resources(piano_render_encoder* encoder, unsigned id,
+                                                std::shared_ptr<const IndirectResources> arguments)
 {
     stage(encoder, id).indirect = std::move(arguments);
 }

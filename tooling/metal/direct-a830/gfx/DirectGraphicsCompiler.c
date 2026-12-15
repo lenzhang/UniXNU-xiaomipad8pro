@@ -117,7 +117,8 @@ lower_data(nir_builder *b, nir_intrinsic_instr *intr, void *state)
     }
 
     if (slot == GFX_ARGUMENT_SLOT) {
-        if (store || query || intr->def.bit_size != 32) {
+        const bool address = intr->def.bit_size == 64 && intr->def.num_components == 1;
+        if (store || query || (!address && intr->def.bit_size != 32)) {
             lower->unsupported = true;
             return false;
         }
@@ -128,12 +129,14 @@ lower_data(nir_builder *b, nir_intrinsic_instr *intr, void *state)
         }
         uint64_t byte = nir_scalar_as_uint(offset) + (push ? nir_intrinsic_base(intr) : 0);
         const unsigned max_dwords = push ? GFX_PUSH_DWORDS : GFX_MAX_UBO_DWORDS - GFX_ARGUMENT_START;
-        if (byte % 4 || byte > 4u * (max_dwords - intr->def.num_components)) {
+        unsigned components = address ? 2 : intr->def.num_components;
+        if (byte % 4 || byte > 4u * (max_dwords - components)) {
             lower->unsupported = true;
             return false;
         }
         unsigned dword = (push ? GFX_PUSH_START : GFX_ARGUMENT_START) + byte / 4;
-        nir_def_replace(&intr->def, ir3_load_driver_ubo(b, intr->def.num_components, lower->data, dword));
+        nir_def *words = ir3_load_driver_ubo(b, components, lower->data, dword);
+        nir_def_replace(&intr->def, address ? nir_pack_64_2x32(b, words) : words);
         return true;
     }
 
@@ -252,6 +255,7 @@ valid_variables(const nir_shader *nir, const struct gfx_air_stage *air)
         case nir_var_shader_out:
         case nir_var_system_value:
         case nir_var_shader_temp:
+        case nir_var_mem_global:
         case nir_var_mem_constant:
         case nir_var_mem_push_const:
             break;
@@ -299,6 +303,7 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
         .environment = NIR_SPIRV_VULKAN,
         .ssbo_addr_format = nir_address_format_vec2_index_32bit_offset,
         .ubo_addr_format = nir_address_format_vec2_index_32bit_offset,
+        .phys_ssbo_addr_format = nir_address_format_64bit_global,
         .push_const_addr_format = nir_address_format_32bit_offset,
         .min_ssbo_alignment = 4,
         .min_ubo_alignment = 16,
@@ -343,6 +348,10 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
     }
 
     NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const, nir_address_format_32bit_offset);
+    NIR_PASS(_, nir, nir_convert_address_format, nir_var_mem_global,
+             nir_address_format_64bit_global, nir_address_format_64bit_global_32bit_offset);
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
+             nir_address_format_64bit_global_32bit_offset);
     NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo,
              nir_address_format_vec2_index_32bit_offset);
     nir->info.num_ubos = 0;

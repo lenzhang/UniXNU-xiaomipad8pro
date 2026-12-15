@@ -764,6 +764,26 @@ void constant_budget(std::span<const uint8_t> library)
     require(!pair.program(gfx::Program::BinningVertex).binary.empty(), "budgeted VS has binning variant");
 }
 
+void argument_pointers(std::span<const uint8_t> library)
+{
+    Fixture f;
+    RenderPass pass{.width = 64, .height = 32, .latency_sensitive = true};
+    pass.colors[0] = color(f.engine.allocate(8192), 256);
+    RenderEncoder encoder(pass);
+    auto descriptor = pipeline(library, "quad_vs", "pointer_fs", rop::PixelFormat::BGRA8Unorm);
+    const auto program = f.engine.create_render_pipeline(descriptor);
+    f.bind(encoder, program);
+    encoder.vertex().buffers[1] = {buffer(f.engine, std::array{0.f, 0.f, 0.f, 0.f})};
+    const auto colors = buffer(f.engine, std::array{1.f, 0.f, 0.f, 1.f, 0.f, 0.f, 1.f, 1.f});
+    encoder.fragment().buffers[4] = {buffer(f.engine, colors.gpu_address())};
+    auto args = std::make_shared<IndirectResources>();
+    args->buffers.push_back({colors});
+    encoder.fragment().indirect = args;
+    encoder.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+    const auto commands = f.engine.encode(encoder);
+    require(has_op(commands.streams().front().rendering, CP_LOAD_STATE6_FRAG), "fragment physical root upload");
+}
+
 void argument_textures(std::span<const uint8_t> library)
 {
     Fixture f;
@@ -777,7 +797,7 @@ void argument_textures(std::span<const uint8_t> library)
     encoder.fragment().buffers[4] = {buffer(f.engine, std::array<uint64_t,3>{117, 38, 0x3f800000})};
     const auto texture = tex::TextureLayout::create({.width = 16, .height = 4});
     const auto pixels = f.engine.allocate(texture.size_bytes());
-    auto args = std::make_shared<ArgumentTextures>();
+    auto args = std::make_shared<IndirectResources>();
     args->images.push_back({117, {{pixels}, texture, {}}, 0});
     args->samplers.push_back({38, tex::sampler_slot(tex::pack_sampler({})), 0});
     encoder.fragment().indirect = args;
@@ -1209,6 +1229,7 @@ int main(int argc, char* argv[])
             else if (scenario == "msaa") msaa(library);
             else if (scenario == "mrt") mrt(library);
             else if (scenario == "constant-budget") constant_budget(library);
+            else if (scenario == "argument-pointers") argument_pointers(library);
             else if (scenario == "argument-textures") argument_textures(library);
             else if (scenario == "function-tables") function_tables(library);
             else if (scenario == "warm") warm(library);

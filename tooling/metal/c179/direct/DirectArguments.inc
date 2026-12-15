@@ -206,6 +206,7 @@ static void directArgumentResources(native::Engine::Batch::Dispatch& dispatch, N
 // Residency is additive within one render encoder. Keep the declarations
 // alongside the recorded commands. The render pass takes its own references
 // before submitting the draw list, including any heap-backed image views.
+static render::BufferView directRenderResidentHeap(id<MTLHeap> heap);
 static char directStageResources;
 static void directRenderArgumentResources(NAMDirectRenderEncoder* encoder)
 {
@@ -215,11 +216,17 @@ static void directRenderArgumentResources(NAMDirectRenderEncoder* encoder)
         NSHashTable* objects = directArgumentObjects();
         NSArray* snapshot;
         @synchronized(objects) { snapshot = objects.allObjects; }
-        if (!snapshot.count)
+        if (!snapshot.count && !declared[0].count && !declared[1].count)
             return;
         for (unsigned stage = 0; stage < 2; ++stage) {
-            auto args = std::make_shared<render::ArgumentTextures>();
+            auto args = std::make_shared<render::IndirectResources>();
             NSSet* residency = declared[stage];
+            for (id object in residency) {
+                if ([object isKindOfClass:NAMDirectBuffer.class])
+                    args->buffers.push_back([(NAMDirectBuffer*)object viewAt:0 length:0]);
+                else if ([object conformsToProtocol:@protocol(MTLHeap)])
+                    args->buffers.push_back(directRenderResidentHeap(object));
+            }
             for (NAMDirectObject* object in snapshot) {
                 if ([object isKindOfClass:NAMDirectTexture.class]) {
                     auto* texture = (NAMDirectTexture*)object;
@@ -246,8 +253,8 @@ static void directRenderArgumentResources(NAMDirectRenderEncoder* encoder)
                     args->samplers.push_back({[object globalTraceObjectID], tex::sampler_slot(tex::pack_sampler(spec)), word});
                 }
             }
-            if (!args->images.empty() || !args->samplers.empty())
-                render::set_argument_textures(pass, stage, std::move(args));
+            if (!args->buffers.empty() || !args->images.empty() || !args->samplers.empty())
+                render::set_indirect_resources(pass, stage, std::move(args));
         }
     }];
 }

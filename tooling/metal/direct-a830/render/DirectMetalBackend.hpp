@@ -23,8 +23,8 @@ int create_linked_pipeline(piano_render_engine* engine, const piano_render_pipel
                            piano_render_pipeline** out, std::span<const LinkedAirFunction> vertex,
                            std::span<const LinkedAirFunction> fragment);
 
-void set_argument_textures(piano_render_encoder* encoder, unsigned stage,
-                           std::shared_ptr<const ArgumentTextures> arguments);
+void set_indirect_resources(piano_render_encoder* encoder, unsigned stage,
+                           std::shared_ptr<const IndirectResources> arguments);
 
 RenderBuffer unwrap(const piano_render_buffer* buffer);
 piano_render_buffer* wrap(RenderBuffer buffer);

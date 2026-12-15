@@ -731,6 +731,17 @@ StageUpload DirectGraphicsPipeline::prepare(Program program, const StageBindings
             const unsigned dword = start + field.offset / 4;
             if (dword >= upload.data.size())
                 continue;
+            if (field.kind == GFX_ROOT_ADDRESS || field.kind == GFX_STATUS_ADDRESS || field.kind == GFX_GUEST_BASE) {
+                if (dword + 1 >= upload.data.size())
+                    throw std::invalid_argument("truncated graphics address field");
+                if (field.kind == GFX_GUEST_BASE) {
+                    const auto address = bindings.buffers.at(field.slot).iova;
+                    std::memcpy(upload.data.data() + dword, &address, sizeof(address));
+                } else {
+                    (field.kind == GFX_ROOT_ADDRESS ? upload.root_dword : upload.status_dword) = dword;
+                }
+                continue;
+            }
             if (field.kind == GFX_BASE_VERTEX_INSTANCE) {
                 upload.data[dword] = bindings.base_vertex;
                 if (dword + 1 < upload.data.size())
