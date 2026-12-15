@@ -513,7 +513,7 @@ size_t format_iosurface_refusal_stats(char *buf, size_t cap) noexcept
             if (n > 0)
                 used += std::min(size_t(n), cap - used - 1);
         };
-        append("iosurface-formats-refused:");
+        append("%s", "iosurface-formats-refused:");
         for (const auto& row : gAccounting.surfaces) {
             if (!row.count) break;
             append(" %s=%llu", row.fourcc, static_cast<unsigned long long>(row.count));

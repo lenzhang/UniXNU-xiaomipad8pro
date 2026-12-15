@@ -6,11 +6,67 @@
 #include "../GpuTiming.hpp"
 
 #include <libkern/OSCacheControl.h>
+#include <os/lock.h>
+#include <os/log.h>
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
+
+namespace {
+struct ImportResidency {
+    os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    uint64_t count = 0, bytes = 0, window = 0;
+    unsigned high_water = 0;
+};
+ImportResidency imports;
+
+void count_import(uint64_t bytes, uint64_t window)
+{
+    os_unfair_lock_lock(&imports.lock);
+    ++imports.count;
+    imports.bytes += bytes;
+    imports.window = window;
+    const uint64_t total = imports.bytes, count = imports.count;
+    const unsigned previous = imports.high_water;
+    if (window && total >= window / 2)
+        imports.high_water = std::max(imports.high_water, 50u);
+    if (window && total >= window - window / 5)
+        imports.high_water = 80;
+    const unsigned reached = imports.high_water;
+    os_unfair_lock_unlock(&imports.lock);
+    for (const auto threshold : {50u, 80u}) {
+        if (previous >= threshold || reached < threshold)
+            continue;
+        char line[200];
+        std::snprintf(line, sizeof(line), "native-metal direct: import_threshold=%u import_count=%llu "
+            "import_bytes=%llu va_window_bytes=%llu", threshold, (unsigned long long)count,
+            (unsigned long long)total, (unsigned long long)window);
+        static os_log_t log = os_log_create("com.unixnu.piano.direct", "residency");
+        os_log(log, "%{public}s", line);
+        std::fprintf(stderr, "%s\n", line);
+    }
+}
+
+void release_import(uint64_t bytes)
+{
+    os_unfair_lock_lock(&imports.lock);
+    --imports.count;
+    imports.bytes -= bytes;
+    os_unfair_lock_unlock(&imports.lock);
+}
+} // namespace
+
+extern "C" void piano_render_import_stats(uint64_t* count, uint64_t* bytes, uint64_t* window)
+{
+    os_unfair_lock_lock(&imports.lock);
+    *count = imports.count;
+    *bytes = imports.bytes;
+    *window = imports.window;
+    os_unfair_lock_unlock(&imports.lock);
+}
 
 namespace piano::a830::render::detail {
 namespace {
@@ -62,6 +118,9 @@ Memory::Memory(std::shared_ptr<a830::detail::Transport> io, IovaWindow aperture)
         throw std::invalid_argument("invalid PianoA830 render ABI or IOVA aperture");
     max_bo_bytes = std::min(params.max_bo_bytes, aperture.bytes) & ~(page - 1);
     free_ranges.emplace(aperture.base, aperture.bytes);
+    os_unfair_lock_lock(&imports.lock);
+    imports.window = advertised.bytes;
+    os_unfair_lock_unlock(&imports.lock);
 }
 
 uint64_t Memory::reserve(uint64_t length, bool single_ib)
@@ -118,6 +177,8 @@ Allocation::~Allocation()
         }
         if (handle && io.send(NativeAdrenoMethodBoFree, NativeAdrenoAbiBoFree{handle}) != kIOReturnSuccess)
             return; // An unsuccessful free must never make the IOVA reusable.
+        if (handle && imported)
+            release_import(mapped);
         if (address)
             memory->release(address - (host ? host->head : 0), mapped);
     } catch (...) {
@@ -170,6 +231,8 @@ std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte
     if (!result.handle)
         throw std::runtime_error("PianoA830 returned an empty render BO handle");
     bo->handle = result.handle;
+    if (imported)
+        count_import(mapped, memory->gpu.va_size);
     NativeAdrenoAbiBoMapReply map{};
     check(io.request(NativeAdrenoMethodBoMap,
                      NativeAdrenoAbiBoMap{bo->handle, base, read_only ? 1u : 3u,
