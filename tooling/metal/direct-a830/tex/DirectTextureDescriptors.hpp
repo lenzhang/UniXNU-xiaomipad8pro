@@ -57,7 +57,7 @@ constexpr const FormatInfo& format_info(Format format)
     throw std::invalid_argument("unknown texture format");
 }
 
-enum class TextureType { d1, d2, d2_array, d3, cube, cube_array, d1_array };
+enum class TextureType { d1, d2, d2_array, d3, cube, cube_array, d1_array, buffer };
 enum class LayoutMode { linear, tiled, ubwc };
 enum class Swizzle { red, green, blue, alpha, zero, one };
 using ComponentMapping = std::array<Swizzle, 4>;

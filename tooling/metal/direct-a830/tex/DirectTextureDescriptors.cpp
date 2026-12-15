@@ -143,6 +143,7 @@ uint32_t texture_type(TextureType type)
     case TextureType::cube:
     case TextureType::cube_array: return 2;
     case TextureType::d3: return 3;
+    case TextureType::buffer: return 4;
     }
     throw std::invalid_argument("unknown texture view type");
 }
@@ -151,8 +152,28 @@ uint32_t texture_type(TextureType type)
 
 TextureLayout TextureLayout::create(const TextureSpec& spec)
 {
-    validate_spec(spec);
     const auto& info = format_info(spec.format);
+    if (spec.type == TextureType::buffer) {
+        const auto base = spec.linear_import.value_or(LinearImport{0});
+        const uint64_t bytes = uint64_t(spec.width) * info.bytes;
+        const unsigned alignment = std::min(4u, info.bytes & -info.bytes);
+        if (!spec.width || spec.width > max_typed_buffer_elements || spec.height != 1 || spec.depth != 1 ||
+            spec.mip_levels != 1 || spec.samples != 1 || spec.layers != 1 || info.blocked() ||
+            info.depth_stencil() || base.offset % alignment || base.offset > address_limit - bytes)
+            throw std::invalid_argument("invalid typed buffer geometry");
+        TextureLayout layout;
+        layout.spec_ = spec;
+        layout.base_alignment_ = layout.row_alignment_ = alignment;
+        layout.layer_stride_ = bytes;
+        layout.size_ = base.offset + bytes;
+        layout.mips_[0] = {.width = spec.width, .height = 1, .depth = 1,
+            .row_pitch = base.row_pitch ? base.row_pitch : uint32_t(std::min<uint64_t>(bytes, UINT32_MAX)),
+            .offset = base.offset, .slice_bytes = bytes, .mode = LayoutMode::linear};
+        return layout;
+    }
+    validate_spec(spec);
+    if (info.buffer_only())
+        throw std::invalid_argument("three-component format requires a typed buffer");
     if (info.blocked() && spec.samples != 1)
         throw std::invalid_argument("block formats cannot be multisampled");
     const auto format_bytes = info.bytes;
@@ -292,6 +313,14 @@ TextureDescriptors pack_texture(const TextureLayout& layout, const TextureView& 
 {
     const auto& spec = layout.spec();
     const auto type = view.type.value_or(spec.type);
+    if (spec.type == TextureType::buffer || type == TextureType::buffer) {
+        if (type != spec.type || view.base_layer || view.base_mip ||
+            range_count(0, view.layer_count, 1) != 1 || range_count(0, view.mip_count, 1) != 1)
+            throw std::invalid_argument("invalid typed buffer view");
+        const auto words = pack_typed_buffer({.format = spec.format, .offset = layout.mips()[0].offset,
+            .element_count = spec.width, .swizzle = view.swizzle}, allocation);
+        return {words, words};
+    }
     const auto hw_type = texture_type(type);
     const auto levels = range_count(view.base_mip, view.mip_count, spec.mip_levels);
     const auto& mip = layout.mips()[view.base_mip];
@@ -369,7 +398,7 @@ TextureDescriptor pack_typed_buffer(const TypedBufferView& view, GpuAllocation a
     if (format.blocked() || !view.element_count || view.element_count > max_typed_buffer_elements ||
         !view.structure_texels || view.structure_texels >= (1u << 12))
         throw std::invalid_argument("typed buffer element count or structure size is out of range");
-    validate_span(allocation, view.offset, uint64_t(view.element_count) * format.bytes, std::min(format.bytes, 4u));
+    validate_span(allocation, view.offset, uint64_t(view.element_count) * format.bytes, std::min(format.bytes & -format.bytes, 4u));
     const auto base = allocation.iova + view.offset;
     TextureDescriptor words{};
     words[0] = uint32_t(base); // INSTANCE_DESC_BASE_LO keeps the intra-cache-line bits.

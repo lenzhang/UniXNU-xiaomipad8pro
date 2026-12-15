@@ -143,4 +143,18 @@ DIRECT_FORMAT(bc6h_rgbfloat, BC6H_RGBFloat, 150, BPTC_RGB_FLOAT, 16, 0xbf, 0, Fl
 DIRECT_FORMAT(bc6h_rgbufloat, BC6H_RGBUfloat, 151, BPTC_RGB_UFLOAT, 16, 0xbe, 0, Float, 3, 4, 4)
 DIRECT_FORMAT(gbgr422, GBGR422, 240, G8B8_G8R8_UNORM, 4, 0x8d, 0, Unorm, 3, 2, 1)
 DIRECT_FORMAT(bgrg422, BGRG422, 241, B8G8_R8G8_UNORM, 4, 0x8c, 0, Unorm, 3, 2, 1)
+
+// Metal RGB texel buffers have no corresponding power-of-two image layout.
+DIRECT_FORMAT(rgb8_unorm, RGB8Unorm, 45, R8G8B8_UNORM, 3, 0x21, 0, Unorm, 3, 1, 1)
+DIRECT_FORMAT(rgb8_snorm, RGB8Snorm, 46, R8G8B8_SNORM, 3, 0x22, 0, Snorm, 3, 1, 1)
+DIRECT_FORMAT(rgb8_uint, RGB8Uint, 47, R8G8B8_UINT, 3, 0x23, 0, Uint, 3, 1, 1)
+DIRECT_FORMAT(rgb8_sint, RGB8Sint, 48, R8G8B8_SINT, 3, 0x24, 0, Sint, 3, 1, 1)
+DIRECT_FORMAT(rgb16_unorm, RGB16Unorm, 95, R16G16B16_UNORM, 6, 0x58, 0, Unorm, 3, 1, 1)
+DIRECT_FORMAT(rgb16_snorm, RGB16Snorm, 96, R16G16B16_SNORM, 6, 0x59, 0, Snorm, 3, 1, 1)
+DIRECT_FORMAT(rgb16_uint, RGB16Uint, 97, R16G16B16_UINT, 6, 0x5b, 0, Uint, 3, 1, 1)
+DIRECT_FORMAT(rgb16_sint, RGB16Sint, 98, R16G16B16_SINT, 6, 0x5c, 0, Sint, 3, 1, 1)
+DIRECT_FORMAT(rgb16_float, RGB16Float, 99, R16G16B16_FLOAT, 6, 0x5a, 0, Float, 3, 1, 1)
+DIRECT_FORMAT(rgb32_uint, RGB32Uint, 120, R32G32B32_UINT, 12, 0x72, 0, Uint, 3, 1, 1)
+DIRECT_FORMAT(rgb32_sint, RGB32Sint, 121, R32G32B32_SINT, 12, 0x73, 0, Sint, 3, 1, 1)
+DIRECT_FORMAT(rgb32_float, RGB32Float, 122, R32G32B32_FLOAT, 12, 0x74, 0, Float, 3, 1, 1)
 #undef DIRECT_COLOR

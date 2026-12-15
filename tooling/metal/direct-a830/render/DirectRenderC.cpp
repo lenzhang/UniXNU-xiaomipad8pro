@@ -355,10 +355,11 @@ int piano_render_set_texture(piano_render_encoder* encoder, uint32_t id, uint32_
         if (desc->mode > 2)
             throw std::invalid_argument("invalid direct texture layout mode");
         tex::TextureSpec spec{.format = texture_format(desc->format),
-            .type = desc->layers > 1 ? tex::TextureType::d2_array : tex::TextureType::d2,
+            .type = desc->type ? tex::TextureType(desc->type - 1) :
+                    (desc->layers > 1 ? tex::TextureType::d2_array : tex::TextureType::d2),
             .mode = tex::LayoutMode(desc->mode), .width = desc->width, .height = desc->height,
-            .layers = desc->layers, .mip_levels = desc->levels, .samples = desc->samples};
-        if (desc->row_pitch)
+            .depth = desc->depth ? desc->depth : 1, .layers = desc->layers, .mip_levels = desc->levels, .samples = desc->samples};
+        if (desc->row_pitch || spec.type == tex::TextureType::buffer)
             spec.linear_import = tex::LinearImport{desc->row_pitch, desc->plane_offset};
         tex::TextureView region{.base_mip = desc->base_mip,
             .mip_count = desc->mip_count ? desc->mip_count : tex::remaining,

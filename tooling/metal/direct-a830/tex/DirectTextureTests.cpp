@@ -86,6 +86,7 @@ fdl_view_type mesa_type(TextureType type)
     case TextureType::d2:
     case TextureType::d2_array: return FDL_VIEW_TYPE_2D;
     case TextureType::d3: return FDL_VIEW_TYPE_3D;
+    case TextureType::buffer: return FDL_VIEW_TYPE_BUFFER;
     case TextureType::cube:
     case TextureType::cube_array: return FDL_VIEW_TYPE_CUBE;
     }
@@ -382,6 +383,27 @@ void layouts()
 
 void views()
 {
+    // fd6_layout.c: RGBA8 8x8, linear pitch 256. Array levels
+    // share a 4 KiB stride, volumes use independent 4 KiB Z planes.
+    struct Shape { TextureType type; unsigned h, depth, layers, hw, sampled, bytes, level1; };
+    for (const auto v : {
+            Shape{TextureType::d1, 1, 1, 1, 0, 1, 4096, 256},
+            Shape{TextureType::d1_array, 1, 1, 3, 0, 3, 12288, 256},
+            Shape{TextureType::d2, 8, 1, 1, 1, 1, 4096, 2048},
+            Shape{TextureType::d2_array, 8, 1, 2, 1, 2, 8192, 2048},
+            Shape{TextureType::cube, 8, 1, 6, 2, 1, 24576, 2048},
+            Shape{TextureType::cube_array, 8, 1, 12, 2, 2, 49152, 2048},
+            Shape{TextureType::d3, 8, 4, 1, 3, 4, 24576, 16384}}) {
+        const TextureSpec spec{.type = v.type, .width = 8, .height = v.h, .depth = v.depth,
+                               .layers = v.layers, .mip_levels = 2};
+        against_fdl(spec, PIPE_FORMAT_R8G8B8A8_UNORM);
+        const auto layout = TextureLayout::create(spec);
+        const auto words = pack_texture(layout, {}, {iova, v.bytes});
+        check(layout.size_bytes() == v.bytes && layout.mips()[1].offset == v.level1 &&
+              layout.layer_stride(1) == 4096, "layer and volume offsets");
+        check(((words.sampled[1] >> 17) & 7) == v.hw && (words.sampled[1] >> 20) == v.sampled &&
+              (words.storage[1] >> 20) == std::max(v.depth, v.layers), "sample and store extent");
+    }
     TextureSpec cube{.format = Format::bgra8_srgb, .type = TextureType::cube_array,
                      .mode = LayoutMode::ubwc, .width = 128, .height = 128,
                      .layers = 18, .mip_levels = 8, .mutable_format = true};
@@ -406,6 +428,34 @@ void views()
 
 void typed_buffer()
 {
+    // fd6_view.cc fdl6_buffer_view_init: exact base, type 4, one
+    // texel per structure, 29-bit element count and no line pitch.
+    constexpr uint8_t identity[4]{0, 1, 2, 3};
+    struct Triple { Format format; pipe_format pipe; unsigned code, bytes; };
+    for (const auto v : {
+            Triple{Format::rgb8_unorm, PIPE_FORMAT_R8G8B8_UNORM, 0x21, 3},
+            Triple{Format::rgb8_snorm, PIPE_FORMAT_R8G8B8_SNORM, 0x22, 3},
+            Triple{Format::rgb8_uint, PIPE_FORMAT_R8G8B8_UINT, 0x23, 3},
+            Triple{Format::rgb8_sint, PIPE_FORMAT_R8G8B8_SINT, 0x24, 3},
+            Triple{Format::rgb16_unorm, PIPE_FORMAT_R16G16B16_UNORM, 0x58, 6},
+            Triple{Format::rgb16_snorm, PIPE_FORMAT_R16G16B16_SNORM, 0x59, 6},
+            Triple{Format::rgb16_uint, PIPE_FORMAT_R16G16B16_UINT, 0x5b, 6},
+            Triple{Format::rgb16_sint, PIPE_FORMAT_R16G16B16_SINT, 0x5c, 6},
+            Triple{Format::rgb16_float, PIPE_FORMAT_R16G16B16_FLOAT, 0x5a, 6},
+            Triple{Format::rgb32_uint, PIPE_FORMAT_R32G32B32_UINT, 0x72, 12},
+            Triple{Format::rgb32_sint, PIPE_FORMAT_R32G32B32_SINT, 0x73, 12},
+            Triple{Format::rgb32_float, PIPE_FORMAT_R32G32B32_FLOAT, 0x74, 12}}) {
+        const auto layout = TextureLayout::create({.format = v.format, .type = TextureType::buffer,
+            .width = 65537, .linear_import = LinearImport{0, 64}});
+        TextureDescriptor oracle;
+        fdl6_buffer_view_init<A8XX>(oracle.data(), v.pipe, identity, iova + 64, 65537 * v.bytes, 1,
+                                    FDL_SSBO_EMULATION_DISABLED);
+        const auto packed = pack_texture(layout, {}, {iova, layout.size_bytes()});
+        check_words(packed.sampled, oracle, "RGB buffer view");
+        check(layout.size_bytes() == 64 + 65537 * v.bytes && packed.sampled[2] == 65537 &&
+              (packed.sampled[3] & 255) == v.code && !packed.sampled[6], "RGB buffer extent");
+        check(!format_info(v.format).storage() && !format_info(v.format).color(), "RGB buffer usage");
+    }
     constexpr uint8_t swiz[4]{PIPE_SWIZZLE_Z, PIPE_SWIZZLE_0, PIPE_SWIZZLE_X, PIPE_SWIZZLE_1};
     for (const auto [format, mesa] : formats) {
         for (uint32_t count : {1u, (1u << 15) + 9, (1u << 24) + 7}) {

@@ -114,6 +114,7 @@ struct piano_render_texture_desc {
     uint64_t plane_offset;
     uint32_t base_mip, base_layer, mip_count, layer_count; /* Zero count selects all remaining. */
     uint32_t format_word; /* Translator's runtime texel-format word, when applicable. */
+    uint32_t type, depth; /* tex::TextureType + 1. Zero retains the original 2D/array default. */
 };
 
 struct piano_render_texel_buffer_desc {
