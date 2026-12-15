@@ -10,7 +10,7 @@ void piano_render_cache_write(const void *data, size_t length);
 void piano_render_cache_miss(void);
 struct gfx_native *piano_render_compile_native(const struct gfx_air_stage *vs,
                                                const struct gfx_air_stage *fs,
-                                               const uint32_t xr[2], const char **error);
+                                               const uint64_t xr[2], const char **error);
 
 enum { render_cache_schema = 1, max_variant_bytes = 16u << 20 };
 
@@ -147,7 +147,7 @@ store(const struct gfx_native *native)
 
 struct gfx_native *
 piano_render_compile_native(const struct gfx_air_stage *vs, const struct gfx_air_stage *fs,
-                            const uint32_t xr[2], const char **error)
+                            const uint64_t xr[2], const char **error)
 {
     size_t length = 0;
     const void *cached = piano_render_cache_read(&length);

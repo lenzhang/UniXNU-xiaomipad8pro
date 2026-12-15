@@ -80,7 +80,7 @@ ImageDescriptor image_descriptor(const ImageLayout& image, uint64_t address, boo
     fdl_view_args args{.iova = address, .level_count = 1, .layer_count = 1,
                              .swiz = {PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W},
                              .format = layout->format, .type = FDL_VIEW_TYPE_2D};
-    if (image.format == PixelFormat::bgra10_xr)
+    if (image.format == PixelFormat::bgra10_xr || image.format == PixelFormat::bgra10_xr_srgb)
         std::swap(args.swiz[0], args.swiz[2]);
     fdl6_view view{};
     fdl6_view_init<A8XX>(&view, &layout, &args, true);

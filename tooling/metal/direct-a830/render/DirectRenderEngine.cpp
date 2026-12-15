@@ -1136,17 +1136,20 @@ cached_pipeline(Device& device, DirectShaderKey digest, bool native_only, Compil
     return found->second.pipeline;
 }
 
-uint32_t texture_classes(const StageResources& stage, uint32_t mask)
+uint64_t texture_classes(const StageResources& stage, uint64_t mask)
 {
-    uint32_t result = 0;
+    uint64_t result = 0;
     for (size_t i = 0; mask; ++i, mask >>= 2) {
         if (!(mask & 3) || !stage.textures[i])
             continue;
         const auto& resource = *stage.textures[i];
         const auto* image = std::get_if<SampledTexture>(&resource);
         const auto format = image ? image->layout.spec().format : std::get<SampledTexelBuffer>(resource).view.format;
-        const auto xr = format == tex::Format::bgr10_xr ? GFX_XR_BGR :
-                        format == tex::Format::bgra10_xr ? GFX_XR_BGRA : GFX_XR_NONE;
+        using F = tex::Format;
+        const auto xr = format == F::bgr10_xr || format == F::bgr10_xr_srgb ? GFX_XR_BGR :
+                        format == F::bgra10_xr || format == F::bgra10_xr_srgb ? GFX_XR_BGRA : GFX_XR_NONE;
+        if (format == F::bgr10_xr_srgb || format == F::bgra10_xr_srgb)
+            result |= UINT64_C(1) << (32 + i);
         result |= uint32_t(xr) << (2 * i);
     }
     return result;
@@ -1163,8 +1166,10 @@ std::shared_ptr<const Pipeline> texture_variant(Device& device, const Pipeline& 
     CacheKey key;
     key.name("sampled-xr10");
     key.bytes(std::as_bytes(std::span(base.key.bytes)));
-    key.word(classes[0]);
-    key.word(classes[1]);
+    for (const auto bits : classes) {
+        key.word(uint32_t(bits));
+        key.word(uint32_t(bits >> 32));
+    }
     auto variant = std::make_shared<Pipeline>(base);
     variant->shaders = cached_pipeline(device, key.get(device.memory->gpu), true, [&] {
         return base.shaders->specialize_textures(classes);

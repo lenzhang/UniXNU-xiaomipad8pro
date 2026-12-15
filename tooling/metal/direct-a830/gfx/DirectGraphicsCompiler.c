@@ -30,7 +30,7 @@ struct lowering {
     const struct gfx_air_stage *air;
     struct ir3_driver_ubo *data;
     unsigned heap_set;
-    uint32_t xr;
+    uint64_t xr;
     bool unsupported;
 };
 
@@ -212,7 +212,8 @@ lower_texture(nir_builder *b, nir_instr *instr, void *state)
             continue;
         }
         if (!sampler && resource->texture < GFX_TEXTURE_SLOTS)
-            xr = (enum gfx_xr_class)((lower->xr >> (2 * resource->texture)) & 3);
+            xr = (enum gfx_xr_class)(((lower->xr >> (2 * resource->texture)) & 3) |
+                                     (((lower->xr >> (32 + resource->texture)) & 1) << 2));
         unsigned slot = resource->heap_index + (sampler && resource->kind == GFX_COMBINED);
         nir_def *handle = nir_bindless_resource_ir3(b, 32, nir_imm_int(b, slot),
                                                     .desc_set = lower->heap_set);
@@ -254,7 +255,7 @@ valid_variables(const nir_shader *nir)
 
 static nir_shader *
 import_stage(struct gfx_native *native, enum gfx_stage stage,
-             const struct gfx_air_stage *air, uint32_t xr, const char **error)
+             const struct gfx_air_stage *air, uint64_t xr, const char **error)
 {
     struct nir_spirv_specialization *spec = NULL;
     if (air->spec_count) {
@@ -355,7 +356,7 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
 
 struct gfx_native *
 gfx_compile_native(const struct gfx_air_stage *vs, const struct gfx_air_stage *fs,
-                   const uint32_t xr[2], const char **error)
+                   const uint64_t xr[2], const char **error)
 {
     struct gfx_native *native = calloc(1, sizeof(*native));
     if (!native) {

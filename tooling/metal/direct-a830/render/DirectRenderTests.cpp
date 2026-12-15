@@ -24,6 +24,7 @@
 #include <system_error>
 
 void xr_reference(const char* path);
+extern "C" bool piano_test_xr_fold(gfx_xr_class, float*, unsigned);
 
 using namespace piano::a830;
 using namespace piano::a830::render;
@@ -333,6 +334,31 @@ void textured(std::span<const uint8_t> library, bool coherent)
         }};
     f.submit(commands, &present);
     require(swapped && f.transport->stats().imported_writes == 1, "render-target import in manifest");
+}
+
+void xr_srgb(std::span<const uint8_t> library)
+{
+    const auto desc = pipeline(library, "xr_vs", "xr_fs", rop::PixelFormat::BGRA8Unorm);
+    auto base = gfx::DirectGraphicsPipeline::compile(desc.vertex, desc.fragment, desc.formats);
+    for (const auto type : {GFX_XR_BGR_SRGB, GFX_XR_BGRA_SRGB}) {
+        const uint64_t bits = (type & 3) << 6;
+        auto linear = base.specialize_textures({0, bits});
+        auto srgb = base.specialize_textures({0, bits | (UINT64_C(1) << 35)});
+        require(!std::ranges::equal(linear.program(gfx::Program::Fragment).binary,
+                                    srgb.program(gfx::Program::Fragment).binary), "ir3 XR sRGB variant");
+        const bool packed = type == GFX_XR_BGR_SRGB;
+        for (unsigned code = 0; code <= 1023; ++code) {
+            const float v = packed ? code / 1023.f : code * 64 / 65535.f;
+            float channels[4]{v, v, v, v};
+            require(piano_test_xr_fold(type, channels, 1), "fold extended sRGB transfer");
+            const double x = (double(code) - 384) / 510;
+            const double expected = std::abs(x) <= .04045 ? x / 12.92 :
+                std::copysign(std::pow((std::abs(x) + .055) / 1.055, 2.4), x);
+            for (unsigned c = 0; c < 3; ++c)
+                require(std::abs(channels[c] - expected) < .00001, "extended sRGB code");
+            require(std::abs(channels[3] - (packed ? 1 : std::clamp(x, 0., 1.))) < .00001, "linear XR alpha");
+        }
+    }
 }
 
 void xr_draws(std::span<const uint8_t> library)
@@ -1028,6 +1054,7 @@ int main(int argc, char* argv[])
                 for (bool coherent : {false, true})
                     textured(library, coherent);
             }
+            else if (scenario == "xr10-srgb") xr_srgb(library);
             else if (scenario == "xr10") {
                 xr_reference(argv[2]);
                 xr_draws(library);
