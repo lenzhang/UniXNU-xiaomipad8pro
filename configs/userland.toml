@@ -10,8 +10,7 @@
 #                is a command-line tool and is always installed (default_on must be true).
 # [[unit.file]]  one installed file:
 #   dest         its path on the tablet: /Library/LaunchDaemons/<Label>.plist, /Library/LaunchAgents/<Label>.plist (a launchd job,
-#                root:wheel 0644: launchd refuses any other), /Library/Preferences/<domain>.plist (root-owned preference plist,
-#                root:wheel 0644, no CDHash), /usr/local/bin/<name> (commands), /usr/local/libexec/<name> (helpers),
+#                root:wheel 0644: launchd refuses any other), /usr/local/bin/<name> (commands), /usr/local/libexec/<name> (helpers),
 #                /usr/local/share/piano/wallpaper/<name> (the still wallpaper's data files)
 #   owner, mode  default "root:wheel"; mode in octal ("0755" programs and scripts, "0644" job files)
 #   build        "copy": `source` as it is
