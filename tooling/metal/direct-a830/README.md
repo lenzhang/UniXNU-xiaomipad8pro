@@ -524,6 +524,15 @@ rows `system-metal`.
   and clamp-to-edge, repeat, mirror-repeat and clamp-to-zero addressing.
   Inline MSL constexpr samplers supply their descriptors without a host slot.
 
+Direct Metal texture views retain the parent and share its allocation, including
+buffer and IOSurface imports. A 2D or 2D-array view keeps the selected mips'
+physical offsets, pitches and layer stride. Its compatible pixel format and
+channel swizzle feed the A830 compute texture descriptor. Render attachments
+and blits use the same view-relative subresources, and the graphics sampler
+can bind a single linear subresource through its explicit pitch and offset.
+Graphics sampling of swizzled views and general mip and slice ranges requires
+passing the view layout through the render binding.
+
 An encoder snapshots bindings when it records a dispatch. Commit emits one
 Gen8 indirect buffer for the recorded commands. The preamble waits for the
 cache invalidate before programming SP state. The tail flushes and writes
