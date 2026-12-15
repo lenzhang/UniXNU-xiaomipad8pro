@@ -19,6 +19,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import <ImageIO/ImageIO.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <IOSurface/IOSurface.h>
 #include <mach/mach.h>
@@ -566,6 +567,31 @@ int main(int argc, char **argv) {
         const double t0 = nowMs(), c0 = processCpuMs();
         id<MTLDevice> device = getenv("WSDRAG_DEVICE_BUNDLE") ? directHostDevice(getenv("WSDRAG_DEVICE_BUNDLE")) : MTLCreateSystemDefaultDevice();
         if (!device) { puts("FAIL: no device"); return 1; }
+        if (getenv("WSDRAG_IOSPROBE")) {   // IOSurface/linear texture creation matrix: which (size, format, usage) the Direct device refuses
+            struct Fmt { MTLPixelFormat mtl; OSType fourcc; int bpe; const char *name; };
+            const Fmt fmts[] = {{MTLPixelFormatBGRA8Unorm, 'BGRA', 4, "BGRA8"}, {MTLPixelFormatRGBA16Float, 'RGhA', 8, "RGBA16F"},
+                                {MTLPixelFormatBGR10A2Unorm, 'l10r', 4, "BGR10A2"}, {MTLPixelFormatRGBA16Unorm, 'l64r', 8, "RGBA16U"}};
+            const int sizes[][2] = {{3200, 2136}, {3200, 2144}, {384, 384}, {640, 400}, {3200, 72}, {1, 1}};
+            const MTLTextureUsage usages[] = {MTLTextureUsageShaderRead, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget,
+                                              MTLTextureUsageRenderTarget, MTLTextureUsageUnknown};
+            for (const auto &f : fmts) for (const auto &s : sizes) for (auto u : usages) {
+                NSDictionary *props = @{(id)kIOSurfaceWidth: @(s[0]), (id)kIOSurfaceHeight: @(s[1]), (id)kIOSurfaceBytesPerElement: @(f.bpe),
+                                        (id)kIOSurfacePixelFormat: @(f.fourcc)};
+                IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+                MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f.mtl width:s[0] height:s[1] mipmapped:NO];
+                d.usage = u; d.storageMode = MTLStorageModeShared;
+                id<MTLTexture> tx = surf ? [device newTextureWithDescriptor:d iosurface:surf plane:0] : nil;
+                const size_t bpr = surf ? IOSurfaceGetBytesPerRow(surf) : 0, alloc = surf ? IOSurfaceGetAllocSize(surf) : 0;
+                // CA's buffer-backed image path: a shared buffer of exactly rows*bpr, then a linear texture.
+                const size_t pitch = (size_t)s[0] * f.bpe, len = pitch * s[1];
+                id<MTLBuffer> b = [device newBufferWithLength:len options:MTLResourceStorageModeShared];
+                id<MTLTexture> lt = b ? [b newTextureWithDescriptor:d offset:0 bytesPerRow:pitch] : nil;
+                printf("iosprobe %-7s %4dx%-4d usage=%lu iosurface=%s (bpr %zu alloc %zu) linear=%s (pitch %zu len %zu)\n", f.name, s[0], s[1], (unsigned long)u,
+                       tx ? "ok" : "NIL", bpr, alloc, lt ? "ok" : "NIL", pitch, len);
+                if (surf) CFRelease(surf);
+            }
+            return 0;
+        }
         if (const char *lib = getenv("WSDRAG_LIBPROBE")) {   // load one metallib and print why it fails, then exit
             NSError *err = nil; const double a = nowMs();
             id<MTLLibrary> l = [device newLibraryWithURL:[NSURL fileURLWithPath:@(lib)] error:&err];
@@ -606,6 +632,18 @@ int main(int argc, char **argv) {
         CALayer *wall = [CALayer layer];
         wall.frame = root.bounds;
         wall.contents = image(W, H, 0.1, 0.5, 0.6);
+        if (const char *path = getenv("WSDRAG_WALLPAPER")) {
+            // The pad's pinned wallpaper file (a large JPEG/HEIC), decoded the way an image layer gets it, aspect-filled.
+            CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:@(path)], nullptr);
+            CGImageRef img = src ? CGImageSourceCreateImageAtIndex(src, 0, nullptr) : nullptr;
+            if (src) CFRelease(src);
+            if (!img) { printf("FAIL: wallpaper %s\n", path); return 1; }
+            printf("wallpaper %zux%zu bpc=%zu bpp=%zu alpha=%d\n", CGImageGetWidth(img), CGImageGetHeight(img), CGImageGetBitsPerComponent(img),
+                   CGImageGetBitsPerPixel(img), (int)CGImageGetAlphaInfo(img));
+            wall.contents = (__bridge_transfer id)img;
+            wall.contentsGravity = kCAGravityResizeAspectFill;
+            wall.masksToBounds = YES;
+        }
         [root addSublayer:wall];
         CALayer *menu = [CALayer layer];
         menu.frame = CGRectMake(0, 0, W, 24);

@@ -43,7 +43,7 @@ xcrun clang++ "${flags[@]}" -dynamiclib -Wl,-headerpad_max_install_names "$here/
 xcrun install_name_tool -change @loader_path/libpiano_a830_direct.dylib "$library" "$out/phase3-iokit.dylib"
 codesign --force --sign - --timestamp=none "$out/phase3-iokit.dylib" 2>/dev/null
 xcrun clang++ -target "$arch-apple-macos14.0" -O2 -std=c++17 -fobjc-arc "$here/CADesktopHost.mm" -framework Foundation -framework Metal \
-    -framework QuartzCore -framework CoreGraphics -framework IOSurface -framework CoreText -o "$out/ca-desktop-host" ||
+    -framework QuartzCore -framework CoreGraphics -framework IOSurface -framework CoreText -framework ImageIO -o "$out/ca-desktop-host" ||
     { echo "CA-DESKTOP FAIL build: CADesktopHost"; exit 1; }
 codesign --force --sign - --timestamp=none "$out/ca-desktop-host" 2>/dev/null
 frames=${CA_DESKTOP_FRAMES:-6}
@@ -54,7 +54,9 @@ for variant; do
         surf) env_variant=(WSDRAG_SURFACES=1) ;;
         static) env_variant=(WSDRAG_STATIC=1) ;;
         noblur) env_variant=(WSDRAG_NOBLUR=1) ;;
+        wallpaper) env_variant=(WSDRAG_WALLPAPER="${CA_DESKTOP_WALLPAPER:-/System/Library/Wallpapers/.default/DefaultAerial.jpg}") ;;
         selectors) env_variant=(WSDRAG_SELREQUIRE="$here/ws-stack-selectors.txt") ;;
+        iosprobe) env_variant=(WSDRAG_IOSPROBE=1) ;;
         *) echo "unknown variant $variant" >&2; exit 2 ;;
     esac
     log="$out/$variant.log"
@@ -63,7 +65,7 @@ for variant; do
         DYLD_INSERT_LIBRARIES="$out/phase3-iokit.dylib" PIANO_PHASE3_HOST_TMP="$out/tmp/" CFFIXED_USER_HOME="$out/home" TMPDIR="$out/tmp/" \
         NATIVE_METAL_NO_SHADER_CACHE=1 PIANO_METAL_DIRECT_STATS=1 PIANO_DIRECT_RENDER_MODE=auto TU_DARWIN_VIRTGPU=0 PIANO_METAL_DIRECT_RT=0 \
         WSDRAG_DEVICE_BUNDLE="$bundle" WSDRAG_CENSUS=1 WSDRAG_CENSUS_STREAM=1 ${env_variant[@]+"${env_variant[@]}"} \
-        timeout "${CA_DESKTOP_TIMEOUT_S:-600}" "$out/ca-desktop-host" "$frames" 2 640 400 > "$log" 2>&1
+        timeout "${CA_DESKTOP_TIMEOUT_S:-600}" "$out/ca-desktop-host" "$frames" 2 ${CA_DESKTOP_SIZE:-640 400} > "$log" 2>&1
     rc=$?
     reason=
     unsupported=$(grep -Ec 'native-metal direct: unsupported |census-first unanswered' "$log")
