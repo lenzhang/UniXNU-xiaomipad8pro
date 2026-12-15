@@ -846,10 +846,15 @@ keeps both hooks off the compile and submission hot paths at zero cost:
   (`DirectRdDump.{h,c}`, emitting `RD_CHIP_ID`, `RD_CMD`, `RD_TEST`
   submit marker with `<key>`s, non-overlapping `RD_GPUADDR` +
   `RD_BUFFER_CONTENTS` for every BO referenced by the IB, and
-  `RD_CMDSTREAM_ADDR` per IB) so Mesa's `cffdump` and `rddecompiler`
-  decode it directly. `PIANO_DIRECT_RD_DUMP_MAX_MB` bounds total on-disk
+  `RD_CMDSTREAM_ADDR` per primary and retention IB). As with Turnip full
+  captures, this waits for earlier submits before reading GPU-written data.
+  A timeout skips the snapshot. Borrowed GPU-only views without a CPU
+  mapping have an address record only. `PIANO_DIRECT_RD_DUMP_MAX_MB` bounds total on-disk
   output per process (default `512` MiB) and stops cleanly at the cap
   without leaving partial `.rd` files.
+
+Both hooks resolve relative paths on first use. Use directories without
+parent components or symlinks. Captures can contain application data.
 
 Run `capture-hooks` (suite `piano-direct-a830`) to verify both hooks,
 the size cap, warm-cache key joining, and unset-env zero overhead; set

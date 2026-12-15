@@ -70,7 +70,7 @@ struct piano_rd_cmdstream {
 bool piano_capture_path(char path[PATH_MAX], const char *dir);
 int piano_capture_open_dir(const char *path);
 
-/* Returns true when PIANO_DIRECT_RD_DUMP is set to a non-empty directory. */
+/* Returns true while RD capture is enabled and below the size cap. */
 bool piano_direct_rd_enabled(void);
 
 /* Writes one Direct submit to DIR/<pid>-<n>.rd (gzip-compressed freedreno rd

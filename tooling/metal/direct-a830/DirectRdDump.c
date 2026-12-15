@@ -29,7 +29,7 @@ static pthread_once_t rd_env_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t rd_mutex = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t rd_total_bytes;
 static uint32_t rd_submit_seq;
-static bool rd_capped;
+static _Atomic bool rd_capped;
 
 static uint64_t
 parse_max_mb(const char *value)
@@ -59,7 +59,7 @@ bool
 piano_direct_rd_enabled(void)
 {
    pthread_once(&rd_env_once, rd_env_init_once);
-   return rd_dir_path[0] != 0;
+   return rd_dir_path[0] != 0 && rd_max_bytes && !rd_capped;
 }
 
 bool

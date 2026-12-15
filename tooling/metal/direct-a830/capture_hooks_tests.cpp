@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 // Host tests for PIANO_DIRECT_DUMP_ISA, PIANO_DIRECT_RD_DUMP(+_MAX_MB),
 // and the shared variant key join with PIANO_DIRECT_GPU_TIMING(_OUT).
-#include "DirectRdDump.h"
+// Decode against the pinned Mesa section numbers, independently of the writer.
+#include "freedreno/common/redump.h"
 #include "PianoGpuInputs.h"
 #include "RegisterPack.hpp"
 #include "mock.hpp"
@@ -15,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <future>
 #include <fstream>
@@ -106,7 +108,7 @@ struct ParsedRd {
         uint64_t iova = 0;
         uint32_t dwords = 0;
     };
-    std::vector<CmdStream> cmdstreams;
+    std::vector<CmdStream> cmdstreams, retention;
 
     const Buffer* find_buffer(uint64_t addr, uint64_t need_bytes) const
     {
@@ -193,7 +195,16 @@ ParsedRd parse_rd_file(const fs::path& path)
             uint32_t words[3]{};
             std::memcpy(words, payload.data(), size_t(sz));
             const uint64_t iova = uint64_t(words[0]) | (sz > 8 ? uint64_t(words[2]) << 32 : 0);
-            rd.cmdstreams.push_back({iova, words[1]});
+            if (rd.cmdstreams.empty()) {
+                rd.cmdstreams.push_back({iova, words[1]});
+            } else {
+                // The remaining wire IBs must be exactly the two-word retention NOP.
+                const std::array expected{anchor_header(), uint32_t(0)};
+                const auto* ib = rd.find_buffer(iova, sizeof(expected));
+                CHECK(words[1] == expected.size() && ib);
+                CHECK(std::memcmp(ib->bytes.data() + (iova - ib->iova), expected.data(), sizeof(expected)) == 0);
+                rd.retention.push_back({iova, words[1]});
+            }
             pending_addr = false;
             break;
         }
@@ -450,6 +461,72 @@ void child_warm_cache(const fs::path& metallib_path)
     CHECK(engine.wait(fence));
 }
 
+void child_chain(const fs::path& spv_path, const fs::path& dir)
+{
+    struct Wire final : Transport {
+        std::shared_ptr<Transport> io;
+        std::vector<NativeAdrenoAbiSubmit> requests;
+        IOReturn call(unsigned method, const void* in, size_t bytes, void* out, size_t* size) override
+        {
+            const auto status = io->call(method, in, bytes, out, size);
+            if (method == NativeAdrenoMethodSubmit && status == kIOReturnSuccess)
+                requests.push_back(*static_cast<const NativeAdrenoAbiSubmit*>(in));
+            return status;
+        }
+        IOReturn map_cpu(unsigned token, bool coherent, uintptr_t& address, size_t& bytes) override
+        {
+            return io->map_cpu(token, coherent, address, bytes);
+        }
+        IOReturn unmap_cpu(unsigned token, uintptr_t address) override
+        {
+            return io->unmap_cpu(token, address);
+        }
+    };
+    MockLedger ledger;
+    auto wire = std::make_shared<Wire>();
+    wire->io = make_mock({.complete = +[](void*, const MockDispatch& launch) {
+        launch.arguments[2].bytes.front() = std::byte{0x5a};
+    }, .ledger = &ledger});
+    alignas(64) std::array<std::byte, 320> storage{};
+    uint64_t imported;
+    {
+        Engine engine(wire, {UINT64_C(0x101000000), 128 << 20});
+        const auto pipeline = engine.compile(read_spirv(spv_path));
+        auto a = engine.allocate(256), b = engine.allocate(256);
+        auto staged = engine.import_host_buffer(storage.data() + 4, 256);
+        imported = staged.gpu_address();
+        const std::array<Binding, 3> bindings{{{0, a, 0, 256}, {1, b, 0, 256}, {2, staged, 0, 256}}};
+        auto first = engine.dispatch(pipeline, bindings, {1, 1, 1});
+        // Submit without a CPU wait. The next dump must observe the first write.
+        Engine::Batch batch;
+        batch.dispatches.resize(64, Engine::Batch::Dispatch{
+            .pipeline = pipeline, .bindings = {{0, staged, 0, 256}, {1, b, 0, 256}, {2, a, 0, 256}},
+            .groups = {1, 1, 1}});
+        auto second = engine.submit(batch);
+        CHECK(engine.wait(second) && engine.wait(first));
+    }
+    CHECK(!ledger.objects && !ledger.leases && !ledger.cpu_maps && !ledger.misuse);
+    CHECK(ledger.map_calls > 0 && ledger.map_calls == ledger.unmap_calls);
+    auto files = list_files(dir);
+    CHECK(files.size() == 2 && wire->requests.size() == 2);
+    for (size_t i = 0; i < files.size(); ++i) {
+        const auto rd = parse_rd_file(files[i]);
+        const auto& req = wire->requests[i];
+        CHECK(rd.cmdstreams.size() == 1 && !rd.retention.empty());
+        CHECK(1 + rd.retention.size() == req.buffer_count);
+        for (size_t j = 0; j < req.buffer_count; ++j) {
+            const auto& cs = j ? rd.retention[j - 1] : rd.cmdstreams.front();
+            CHECK(cs.iova == req.buffers[j].iova && cs.dwords * 4 == req.buffers[j].bytes);
+        }
+        const auto* buffer = rd.find_buffer(imported, 256);
+        CHECK(buffer && buffer->bytes[imported - buffer->iova] == (i ? 0x5a : 0));
+        const auto launches = i ? 64u : 1u;
+        CHECK(decode_rd_cmdstream(rd, 0).exec_cs == launches);
+        const auto keys = rd.test_marker.substr(rd.test_marker.find("keys=") + 5);
+        CHECK(keys.size() == launches * 17 - 1 && std::ranges::count(keys, ',') == launches - 1);
+    }
+}
+
 void child_paths(const fs::path& root, const fs::path& spv_path, const std::string& key)
 {
     const auto spv = read_spirv(spv_path);
@@ -479,6 +556,13 @@ void child_paths(const fs::path& root, const fs::path& spv_path, const std::stri
     CHECK(!fs::exists(index) && fs::is_symlink(isa_tmp) && fs::is_symlink(rd_tmp));
     fs::remove(isa_tmp);
     fs::remove(rd_tmp);
+    auto open_fds = [] {
+        int n = 0;
+        for (int fd = 0; fd < 256; ++fd)
+            n += fcntl(fd, F_GETFD) >= 0;
+        return n;
+    };
+    const int before = open_fds();
 
     // Both hooks must retain the original directory and retry failed writes.
     fs::current_path(outside);
@@ -499,6 +583,7 @@ void child_paths(const fs::path& root, const fs::path& spv_path, const std::stri
     fs::create_directory_symlink(outside, dir);
     run();
     CHECK(list_files(outside).size() == 1);
+    CHECK(open_fds() == before);
 }
 
 void child_concurrent(const fs::path& metallib_path)
@@ -704,6 +789,10 @@ void orchestrate(const char* exe, const fs::path& metallib_path, const fs::path&
     maybe_run_cffdump(rd0_path);
     maybe_run_cffdump(rd1_path);
 
+    CHECK(spawn_self(exe, {"child-chain", spv_path.string(), (root / "chain").string()},
+                     {{"PIANO_DIRECT_SHADER_CACHE", "0"},
+                      {"PIANO_DIRECT_RD_DUMP", (root / "chain").string()}}, clean_env) == 0);
+
     const auto key_pos = rd1.test_marker.find("keys=");
     CHECK(key_pos != std::string::npos);
     const auto spv_key = rd1.test_marker.substr(key_pos + 5);
@@ -815,6 +904,9 @@ int main(int argc, char** argv)
         } else if (mode == "child-rd-cap") {
             CHECK(argc == 4);
             child_rd_cap(argv[2], argv[3]);
+        } else if (mode == "child-chain") {
+            CHECK(argc == 4);
+            child_chain(argv[2], argv[3]);
         } else if (mode == "child-paths") {
             CHECK(argc == 5);
             child_paths(argv[2], argv[3], argv[4]);
