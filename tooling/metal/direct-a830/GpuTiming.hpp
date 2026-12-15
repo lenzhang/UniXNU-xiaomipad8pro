@@ -2,6 +2,7 @@
 #pragma once
 
 #include "pm4.hpp"
+#include <IOKit/IOReturn.h>
 #include <atomic>
 #include <cstdio>
 #include <map>
@@ -16,6 +17,11 @@ uint64_t counter_delta(uint64_t begin, uint64_t end);
 // The host mock models the same always-on clock without changing its IB decoder.
 uint64_t mock_counter_now();
 double mach_seconds(uint64_t ticks);
+struct ClockSample {
+    uint64_t mach = 0, gpu = 0;
+};
+IOReturn sample_clock(Transport&, ClockSample&);
+double correlated_seconds(ClockSample, uint64_t gpu_tick);
 
 // Always-on Metal endpoints are independent of the opt-in profiler below.
 // The profiler's packets and sample layout stay unchanged; endpoint

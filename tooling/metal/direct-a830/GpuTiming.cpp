@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "GpuTiming.hpp"
+#include "transport.hpp"
 #include "RegisterPack.hpp"
 
 #include <algorithm>
@@ -51,6 +52,26 @@ double mach_seconds(uint64_t ticks)
         return static_cast<long double>(timebase.numer) / timebase.denom / 1'000'000'000;
     }();
     return double(ticks * scale);
+}
+
+IOReturn sample_clock(Transport& transport, ClockSample& pair)
+{
+    pair = {};
+    const auto before = mach_absolute_time();
+    NativeAdrenoAbiTimestamp gpu{};
+    const auto status = transport.query(NativeAdrenoMethodGetTimestamp, gpu);
+    const auto after = mach_absolute_time();
+    if (status == kIOReturnSuccess)
+        pair = {before + (after - before) / 2, gpu.ticks};
+    return status;
+}
+
+double correlated_seconds(ClockSample pair, uint64_t gpu_tick)
+{
+    const auto forward = counter_delta(pair.gpu, gpu_tick);
+    const auto offset = forward < counter_period / 2 ? int64_t(forward)
+                                                     : int64_t(forward) - int64_t(counter_period);
+    return mach_seconds(pair.mach) + double(offset) / counter_frequency;
 }
 
 namespace {

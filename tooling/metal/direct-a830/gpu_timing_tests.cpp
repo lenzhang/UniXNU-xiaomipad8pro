@@ -183,6 +183,19 @@ static void composed_primary(std::span<const uint32_t> spirv, unsigned mode)
     }
 }
 
+static void clock_correlation()
+{
+    const timing::ClockSample pair{timing::counter_frequency, 3};
+    const auto origin = timing::mach_seconds(pair.mach);
+    const auto before_wrap = timing::correlated_seconds(pair, timing::counter_period - 7);
+    const auto after_wrap = timing::correlated_seconds(pair, 13);
+    CHECK(std::abs((origin - before_wrap) * timing::counter_frequency - 10) < 0.01);
+    CHECK(std::abs((after_wrap - origin) * timing::counter_frequency - 10) < 0.01);
+    const auto early = timing::correlated_seconds(pair, 20);
+    const auto late = timing::correlated_seconds(pair, 23);
+    CHECK(early < late);
+}
+
 static void aggregation()
 {
     using P = timing::Point;
@@ -281,6 +294,7 @@ int main(int argc, char** argv)
         packets();
         endpoints();
         aggregation();
+        clock_correlation();
         timed_submissions(read_spirv(argv[1]));
         queue(read_spirv(argv[1]), mode);
 
