@@ -108,7 +108,7 @@ Captured run_pair(Engine& engine, std::vector<Event>& events,
     capture.begin();
     Engine::Batch batch;
     batch.dispatches = {a, b};
-    REQUIRE(engine->wait(engine->submit(batch)));
+    REQUIRE(engine.wait(engine.submit(batch)));
     auto captured = capture.end();
     REQUIRE(events.size() == 2);
     REQUIRE(captured.lines.size() == 2);
