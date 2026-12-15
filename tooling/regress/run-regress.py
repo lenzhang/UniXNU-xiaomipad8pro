@@ -46,6 +46,7 @@ HERE = Path(__file__).resolve().parent
 INSTALLER = HERE.parent / "w49-ultimate-installer"
 COLUMNS = ("id", "ledger", "command", "expected", "known_positive", "needs", "owner_free", "verified", "opts")
 ANCHOR = "REGRESS-RC="
+REMOTE_RC = re.compile(rf"^[ \t]*{ANCHOR}(\d+)[ \t]*\r?$", re.M)
 # The installer's own codes for "no destination" and "timed out"; 255 is ssh's own connection failure.
 NO_TARGET, TIMED_OUT, SSH_LOST = 69, 124, 255
 # A transport failure, not an answer: the read is tried again after a settle (12-15: both pads timed out in the banner
@@ -62,6 +63,7 @@ HARMLESS = ("2>/dev/null", "2>&1", ">/dev/null")
 READONLY_LAUNCHCTL = re.compile(
     r"\blaunchctl (?:print-disabled (?:system|gui/[0-9]+|user/[0-9]+)|print system/com\.unixnu\.piano-lw-quiet)(?![\w./-])")
 ID = re.compile(r"[a-z0-9][a-z0-9-]*")
+CLOCK_READ = "/usr/sbin/sysctl -n kern.boottime; /bin/date +%s"
 # The one SSH command that reads every need (key=value lines).
 PROBE = (
     'echo "uuid=$(/usr/sbin/sysctl -n kern.uuid)"; '
@@ -184,7 +186,13 @@ def grade(check, text, host_now):
             if clause.kind == "count":
                 names = {"n": sum(1 for _ in clause.pattern.finditer(text))}
             elif found:
-                names = {key: number(value) for key, value in found.groupdict().items()}
+                samples = found.groupdict()
+                if check.command == CLOCK_READ and samples.get("boot") and samples.get("now"):
+                    # The clock rule captures both samples from this attempt, including after any SSH settle.
+                    missing = [need for need in check.needs if need.startswith("uptime") and need_missing(need, samples)]
+                    if missing:
+                        return "SKIP", "needs: " + ", ".join(missing)
+                names = {key: number(value) for key, value in samples.items()}
             else:
                 return "FAIL", f"the output does not match {clause.pattern.pattern[:120]!r}: {text.strip()[:160]!r}"
             names.update(FUNCTIONS, host_now=host_now)
@@ -249,24 +257,25 @@ class Regress:
         return result.returncode, result.stdout
 
     def settled(self, what, command, timeout, sudo=False):
-        """ssh, tried again after a settle while it fails in transport (exit 69 or 255 with a connection message)."""
+        """Return SSH's exit, output, attempt count and the host time when the last attempt was sent."""
         tries = 1 if self.gone else self.tries
         for attempt in range(1, tries + 1):
+            host_now = int(time.time())
             code, output = self.ssh(command, timeout, sudo=sudo)
-            if code not in (NO_TARGET, SSH_LOST) or not TRANSPORT.search(output):
+            if code not in (NO_TARGET, SSH_LOST) or not TRANSPORT.search(output) or REMOTE_RC.search(output):
                 self.gone = False
                 if attempt > 1:
                     self.retried.append((what, attempt, True))
-                return code, output, attempt
+                return code, output, attempt, host_now
             if attempt < tries:
                 time.sleep(self.settle)
         self.gone = True
         self.retried.append((what, tries, False))
-        return code, output, tries
+        return code, output, tries, host_now
 
     def facts(self):
         """Every need of this boot, as the PROBE command's key=value lines."""
-        code, output, _ = self.settled("need read", PROBE, 30)
+        code, output, _, _ = self.settled("need read", PROBE, 30)
         if code != 0 or "uuid=" not in output:
             raise ConfigError(f"the tablet did not answer the need read (exit {code}): {output.strip()[-200:]!r}")
         return dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
@@ -274,21 +283,23 @@ class Regress:
     def read(self, check):
         """Run one row: its command, then the exit line the remote shell appends."""
         command = check.command[5:] if check.root else check.command
-        host_now, started = int(time.time()), time.monotonic()
-        code, output, tries = self.settled(check.id, command + f'; echo "{ANCHOR}$?"', check.timeout, sudo=check.root)
+        started = time.monotonic()
+        code, output, tries, host_now = self.settled(check.id, command + f'; echo "{ANCHOR}$?"', check.timeout, sudo=check.root)
         seconds = round(time.monotonic() - started, 1)
+        markers = list(REMOTE_RC.finditer(output))
+        if markers:
+            # SSH diagnostics can follow the remote shell's exit line in the merged stream.
+            marker = markers[-1]
+            status, detail = grade(check, output[:marker.start()], host_now)
+            if status == "PASS" and int(marker[1]) not in (0, 1):
+                return "FAIL", f"the command exited {marker[1]} ({detail[:120]})", seconds
+            return status, detail, seconds
         if code == TIMED_OUT:
             return "TIMEOUT", f"no answer in {check.timeout:.0f} s", seconds
         if code in (NO_TARGET, SSH_LOST):
             after = f" ({tries} tries)" if tries > 1 else ""
             return "ERROR", f"ssh exit {code}{after}: {output.strip()[-200:]}", seconds
-        lines = output.rstrip("\n").split("\n")
-        if not lines or not re.fullmatch(ANCHOR + r"\d+", lines[-1].strip()):
-            return "ERROR", f"the remote shell did not report (exit {code}): {output.strip()[-200:]!r}", seconds
-        status, detail = grade(check, "\n".join(lines[:-1]) + "\n", host_now)
-        if status == "PASS" and int(lines[-1].strip()[len(ANCHOR):]) not in (0, 1):
-            return "FAIL", f"the command exited {lines[-1].strip()[len(ANCHOR):]} ({detail[:120]})", seconds
-        return status, detail, seconds
+        return "ERROR", f"the remote shell did not report (exit {code}): {output.strip()[-200:]!r}", seconds
 
     def sleep_once(self, facts):
         """The ledger's owner-free sleep read-back: pmset sleepnow with a timer wake 90 s out. The pad must suspend
@@ -350,8 +361,9 @@ def main(argv=None):
             if regress.exercise(facts):
                 facts = regress.facts()
         for check in selected:
-            if any(need.startswith("uptime<=") for need in check.needs):
-                facts = regress.facts()   # the uptime a row bounds is read right before the row
+            uptime_prefix = "uptime" if check.command == CLOCK_READ else "uptime<="
+            if any(need.startswith(uptime_prefix) for need in check.needs):
+                facts = regress.facts()   # preflight before opening the row's SSH connection
             missing = [need for need in check.needs if need_missing(need, facts)]
             if "slept" in check.needs and "another boot" in regress.sleep_note:
                 status, detail, seconds = "FAIL", regress.sleep_note, 0.0

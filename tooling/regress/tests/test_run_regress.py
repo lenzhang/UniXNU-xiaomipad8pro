@@ -4,9 +4,9 @@
 (tests/fake_ssh.py) whose answers are lines captured on the installed systems (the menu-join row's are the code's format:
 no boot has printed its accepted SET 20 line yet, and its command is run here with stubs)."""
 import importlib.util
+import io
 import json
 import os
-from pathlib import Path
 import re
 import shlex
 import shutil
@@ -15,6 +15,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -242,6 +245,23 @@ SLEEP_PROBE = "kern.bootsessionuuid) $("
 NEED_READ = ("uuid=$(", SLEEP_PROBE)   # the two reads that carry no exit line
 
 
+class SettleClock:
+    """Let the runner's retry delay advance time without waiting on the test host."""
+
+    def __init__(self, now):
+        self.now = now
+        self.elapsed = 0
+
+    def time(self):
+        return self.now + self.elapsed
+
+    def monotonic(self):
+        return self.elapsed
+
+    def sleep(self, seconds):
+        self.elapsed += seconds
+
+
 class Rig:
     """run-regress.py against fake_ssh.py: the entries answer the remote commands; a row's answer ends with the exit line
     the tablet's shell would append."""
@@ -259,7 +279,7 @@ class Rig:
         path.chmod(mode)
         return path
 
-    def run(self, entries=HEALTHY, *args, checks=CHECKS, pad="pad1", secret=True, extra=None):
+    def run(self, entries=HEALTHY, *args, checks=CHECKS, pad="pad1", secret=True, extra=None, clock=None):
         self.count += 1   # a run of its own: the entries' TIMES counts and the calls start fresh
         self.calls = self.root / f"calls-{self.count}.jsonl"
         script = [[key, out if key in NEED_READ or rc or "REGRESS-RC=" in out else out + "\nREGRESS-RC=0", rc, sleep, times]
@@ -276,8 +296,16 @@ class Rig:
             env["PAD_INSTALL_SUDO_SECRET"] = str(self.write("sudo.secret", CREDENTIAL + "\n"))
         env.update(extra or {})
         self.out = self.root / "out"
-        self.result = subprocess.run([sys.executable, str(HERE.parent / "run-regress.py"), pad, "--checks", str(checks),
-                                      "--out", str(self.out), *args], env=env, capture_output=True, text=True, timeout=300)
+        argv = [pad, "--checks", str(checks), "--out", str(self.out), *args]
+        if clock is None:
+            self.result = subprocess.run([sys.executable, str(HERE.parent / "run-regress.py"), *argv],
+                                         env=env, capture_output=True, text=True, timeout=300)
+        else:
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with (mock.patch.dict(os.environ, env, clear=True), mock.patch.object(regress, "time", clock),
+                  redirect_stdout(stdout), redirect_stderr(stderr)):
+                code = regress.main(argv)
+            self.result = subprocess.CompletedProcess(argv, code, stdout.getvalue(), stderr.getvalue())
         self.calls = [json.loads(line) for line in self.calls.read_text().splitlines()] if self.calls.exists() else []
         self.rows = {}
         if (self.out / "regress.tsv").exists():
@@ -300,7 +328,7 @@ BROKEN = [  # (key, the installed systems' broken form): every fix read back in 
     ["hw.activecpu hw.ncpu", "1\n8"],
     ["machdep.piano_cpuidle", CPUIDLE.format(level=1)],
     ['] rtc: "', RTC_WRONG],
-    ["kern.boottime; /bin/date +%s", "{ sec = {ago:60360}, usec = 621429 } Tue Dec  9 06:46:40 2026\n{ago:60330}"],
+    ["kern.boottime; /bin/date +%s", "{ sec = {ago:63930}, usec = 621429 } Tue Dec  9 06:46:40 2026\n{ago:60330}"],
     ["piano-backlight-lit", "display=off\n" + '    | | |   "piano-backlight-lit" = Yes'],
     ["piano-backlight-(ambient-valid", '"piano-backlight-ambient-valid" = Yes\n"piano-backlight-auto-active" = No\n'
      '"piano-backlight-auto-fault" = No\n'],
@@ -450,6 +478,49 @@ class RunnerTests(unittest.TestCase):
         for what in ("need read", "wifi-ps-sae-defaults", "flips-over-copies-while-lit"):
             self.assertIn(f"ssh-retry {what}: answered on try 2", result.stdout)
         self.assertEqual(sum("machdep.piano_wifi_ps" in call["command"] for call in self.rig.calls), 2)
+
+    def test_a_completed_row_is_graded_even_when_ssh_resets_after_its_exit_line(self):
+        key = "machdep.piano_wifi_ps"
+        reset = "ssh: read from remote host: Connection reset by peer"
+        for answer, expected in (("0\n1\nREGRESS-RC=2", "FAIL"), ("1\n1\nREGRESS-RC=0", "PASS")):
+            with self.subTest(expected=expected):
+                entries = before(HEALTHY, key, [key, f"{answer}\n{reset}\n", 255, 0, 1])
+                result = self.rig.run(entries, "--only", "wifi-ps-sae-defaults")
+                self.assertEqual(sum(key in call["command"] for call in self.rig.calls), 1)
+                self.assertEqual(self.rig.rows["wifi-ps-sae-defaults"][0], expected)
+                self.assertEqual(result.returncode, int(expected == "FAIL"))
+                self.assertNotIn("ssh-retry", result.stdout)
+
+    def test_clock_retry_is_graded_against_the_host_time_of_its_own_attempt(self):
+        key = "kern.boottime; /bin/date +%s"
+        now = 1_800_000_000
+        clock = SettleClock(now)
+        sample = f"{{ sec = {now - 3600}, usec = 0 }}\n{now + 15 - 310}"
+        entries = swap(HEALTHY, key, sample)
+        entries = before(entries, key, [key, "Connection timed out during banner exchange", 255, 0, 1])
+        result = self.rig.run(entries, "--only", "clock-wall-after-sync", clock=clock,
+                              extra={"REGRESS_SSH_SETTLE_S": "15"})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.rig.rows["clock-wall-after-sync"][0], "FAIL")
+        self.assertIn(f"host_now={now + 15}", self.rig.rows["clock-wall-after-sync"][1])
+        self.assertEqual(clock.elapsed, 15)
+        self.assertIn("ssh-retry clock-wall-after-sync: answered on try 2", result.stdout)
+
+    def test_clock_early_boot_retry_cannot_use_a_sample_after_sixty_seconds(self):
+        key = "kern.boottime; /bin/date +%s"
+        boot = 1_800_000_000
+        for uptime, expected in ((60, "PASS"), (65, "SKIP")):
+            with self.subTest(uptime=uptime):
+                clock = SettleClock(boot + 50)
+                entries = swap(HEALTHY, "uuid=$(", probe(boot=str(boot), now=str(boot + uptime)))
+                entries = before(entries, "uuid=$(", ["uuid=$(", probe(boot=str(boot), now=str(boot + 50)), 0, 0, 2])
+                entries = swap(entries, key, f"{{ sec = {boot}, usec = 0 }}\n{boot + uptime}")
+                entries = before(entries, key, [key, "Connection timed out during banner exchange", 255, 0, 1])
+                result = self.rig.run(entries, "--only", "clock-early-boot", clock=clock,
+                                      extra={"REGRESS_SSH_SETTLE_S": str(uptime - 50)})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.rig.rows["clock-early-boot"][0], expected)
+                self.assertIn("ssh-retry clock-early-boot: answered on try 2", result.stdout)
 
     def test_an_answer_is_never_tried_again_and_a_gone_pad_gets_one_try_per_read(self):
         # a failing command (its shell answered) and a sudo refusal are answers, not transport: one call each
