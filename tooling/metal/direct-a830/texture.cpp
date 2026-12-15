@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "texture.hpp"
+#include "tex/DirectTextureIO.hpp"
 
 #include "compiler.h"
 
@@ -7,7 +8,10 @@
 #include "a8xx_descriptors.xml.h"
 
 #include <algorithm>
+#include <bit>
+#include <cstring>
 #include <stdexcept>
+#include <vector>
 
 namespace piano::a830::detail {
 namespace {
@@ -141,11 +145,6 @@ uint32_t texture_integer_channels(PixelFormat format)
 }
 
 } // namespace piano::a830::detail
-
-#include "tex/DirectTextureIO.hpp"
-#include <bit>
-#include <cstring>
-#include <vector>
 
 namespace piano::a830::tex {
 namespace {
