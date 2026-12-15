@@ -143,10 +143,10 @@ def check_patch_series():
     duplicates = sorted({number for number in numbers if numbers.count(number) > 1})
     if duplicates:
         raise SystemExit(f'duplicate Mesa patch number(s): {duplicates}')
-    required = set(range(1, 20)) | set(range(21, 34))
+    required = set(range(1, 20)) | set(range(21, 35))
     if missing := sorted(required.difference(numbers)):
         raise SystemExit(f'missing Mesa patch number(s): {missing}')
-    print(f'PASS patch-series: {len(numbers)} unique patches including 0001-0019 and 0021-0033')
+    print(f'PASS patch-series: {len(numbers)} unique patches including 0001-0019 and 0021-0034')
 
 
 # Mesa's disk cache functions, defined only when it is compiled in (disk_cache.h has inline stubs without it).
