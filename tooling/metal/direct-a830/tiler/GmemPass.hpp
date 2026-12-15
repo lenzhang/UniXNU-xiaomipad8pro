@@ -2,6 +2,7 @@
 #pragma once
 
 #include "DirectGmemTiler.hpp"
+#include "../tex/DirectTextureDescriptors.hpp"
 
 namespace piano::a830::tiler::pass_detail {
 
@@ -23,6 +24,9 @@ constexpr FormatInfo format_info(Format format)
     case Format::Depth32Float: return {4, 0x4a, 0};
     case Format::Stencil8:    return {1, 0x05, 0};
     }
+    for (const auto& info : tex::format_table)
+        if (uint32_t(info.format) == metal_color(format) && info.color())
+            return {info.bytes, info.rb(), info.rb_swap()};
     return {0, 0xff, 0};
 }
 

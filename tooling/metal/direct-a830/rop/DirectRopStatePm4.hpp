@@ -96,22 +96,29 @@ enum class BlendFactor : uint8_t {
 enum class SampleCount : uint8_t { Count1 = 1, Count2 = 2, Count4 = 4 };
 enum class PixelFormat : uint16_t {
     Invalid = 0,
-    R8Unorm = 10, R8Uint = 13, R8Sint = 14,
-    R16Float = 25,
-    RG8Unorm = 30, RG8Uint = 33, RG8Sint = 34,
-    R32Uint = 53, R32Sint = 54, R32Float = 55,
-    RG16Float = 65,
-    RGBA8Unorm = 70, RGBA8Unorm_sRGB = 71, RGBA8Uint = 73, RGBA8Sint = 74,
-    BGRA8Unorm = 80, BGRA8Unorm_sRGB = 81,
-    BGR10A2Unorm = 94,
-    RG32Float = 105,
-    RGBA16Uint = 113, RGBA16Sint = 114, RGBA16Float = 115,
-    RGBA32Uint = 123, RGBA32Sint = 124, RGBA32Float = 125,
+    // Preserve the original closed ROP enum's reserved IDs, including 1
+    // and 40. The Metal C boundary translates those to extension values.
+#define DIRECT_FORMAT(...)
+#define DIRECT_COLOR(name, metal, id, ...) metal = (id == 1 || id == 40 ? 0x8000 | id : id),
+#include "../tex/DirectFormats.inc"
+#undef DIRECT_FORMAT
     Depth16Unorm = 250, Depth32Float = 252, Stencil8 = 253,
     Depth32Float_Stencil8 = 260
 };
 
-enum class FormatClass : uint8_t { None = 0, Unorm, Srgb, Float, Uint, Sint };
+constexpr PixelFormat from_metal(uint32_t metal)
+{
+    if (metal == 1) return PixelFormat::A8Unorm;
+    if (metal == 40) return PixelFormat::B5G6R5Unorm;
+    return PixelFormat(metal);
+}
+
+constexpr uint32_t to_metal(PixelFormat format)
+{
+    return uint32_t(format) & 0x7fff;
+}
+
+enum class FormatClass : uint8_t { None = 0, Unorm, Srgb, Float, Uint, Sint, Snorm };
 
 // What the device answers about blending. The A830 supports both: Turnip
 // answers independentBlend and dualSrcBlend true for it (tu_device.cc).

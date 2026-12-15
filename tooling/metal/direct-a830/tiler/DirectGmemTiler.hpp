@@ -38,7 +38,11 @@ constexpr Carve carve(bool sysmem = false)
             pos, attr, bv_pos, sizes};
 }
 
-enum class Format : uint8_t { RGBA8, BGRA8, BGR10A2, RGBA16Float, RGBA32Float, Depth32Float, Stencil8 };
+enum class Format : uint16_t { RGBA8, BGRA8, BGR10A2, RGBA16Float, RGBA32Float, Depth32Float, Stencil8 };
+
+// Keep the original plan IDs. Additional colors use a disjoint Metal range.
+constexpr Format color_format(uint32_t metal) { return Format(0x400 + metal); }
+constexpr uint32_t metal_color(Format format) { return uint32_t(format) - 0x400; }
 enum class LoadAction : uint8_t { DontCare, Load, Clear };
 enum class StoreAction : uint8_t { DontCare, Store, MultisampleResolve, StoreAndMultisampleResolve };
 

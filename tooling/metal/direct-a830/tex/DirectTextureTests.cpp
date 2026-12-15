@@ -167,6 +167,7 @@ void format_vectors()
         pipe_format mesa;
         uint32_t code, pitch, bytes;
         bool srgb = false;
+        bool blend = true, storage = true;
     };
     constexpr Vector vectors[] = {
         {Format::a8_unorm, PIPE_FORMAT_A8_UNORM, 0x02, 128, 4096},
@@ -179,7 +180,38 @@ void format_vectors()
         {Format::rg11b10_float, PIPE_FORMAT_R11G11B10_FLOAT, 0x42, 512, 12288},
         {Format::rgb9e5_float, PIPE_FORMAT_R9G9B9E5_FLOAT, 0x35, 512, 12288},
     };
+    constexpr Vector additional[] = {
+        {Format::b5g6r5_unorm, PIPE_FORMAT_B5G6R5_UNORM, 0x10e, 256, 8192, false, true, false},
+        {Format::a1bgr5_unorm, PIPE_FORMAT_A1B5G5R5_UNORM, 0x10c, 256, 8192, false, true, false},
+        {Format::abgr4_unorm, PIPE_FORMAT_A4B4G4R4_UNORM, 0x308, 256, 8192, false, true, false},
+        {Format::bgr5a1_unorm, PIPE_FORMAT_B5G5R5A1_UNORM, 0x10a, 256, 8192, false, true, false},
+        {Format::rgb10a2_uint, PIPE_FORMAT_R10G10B10A2_UINT, 0x3a, 512, 12288, false, false, true},
+        {Format::r8_snorm, PIPE_FORMAT_R8_SNORM, 0x04, 128, 4096, false, true, true},
+        {Format::r8_uint, PIPE_FORMAT_R8_UINT, 0x05, 128, 4096, false, false, true},
+        {Format::r8_sint, PIPE_FORMAT_R8_SINT, 0x06, 128, 4096, false, false, true},
+        {Format::rg8_snorm, PIPE_FORMAT_R8G8_SNORM, 0x10, 256, 8192, false, true, true},
+        {Format::rg8_uint, PIPE_FORMAT_R8G8_UINT, 0x11, 256, 8192, false, false, true},
+        {Format::rg8_sint, PIPE_FORMAT_R8G8_SINT, 0x12, 256, 8192, false, false, true},
+        {Format::rgba8_snorm, PIPE_FORMAT_R8G8B8A8_SNORM, 0x32, 512, 12288, false, true, true},
+        {Format::rgba8_sint, PIPE_FORMAT_R8G8B8A8_SINT, 0x34, 512, 12288, false, false, true},
+        {Format::r16_snorm, PIPE_FORMAT_R16_SNORM, 0x16, 256, 8192, false, true, true},
+        {Format::r16_sint, PIPE_FORMAT_R16_SINT, 0x19, 256, 8192, false, false, true},
+        {Format::rg16_snorm, PIPE_FORMAT_R16G16_SNORM, 0x44, 512, 12288, false, true, true},
+        {Format::rg16_uint, PIPE_FORMAT_R16G16_UINT, 0x46, 512, 12288, false, false, true},
+        {Format::rg16_sint, PIPE_FORMAT_R16G16_SINT, 0x47, 512, 12288, false, false, true},
+        {Format::rgba16_snorm, PIPE_FORMAT_R16G16B16A16_SNORM, 0x61, 1024, 20480, false, true, true},
+        {Format::rgba16_uint, PIPE_FORMAT_R16G16B16A16_UINT, 0x63, 1024, 20480, false, false, true},
+        {Format::rgba16_sint, PIPE_FORMAT_R16G16B16A16_SINT, 0x64, 1024, 20480, false, false, true},
+        {Format::rg32_uint, PIPE_FORMAT_R32G32_UINT, 0x68, 1024, 20480, false, false, true},
+        {Format::rg32_sint, PIPE_FORMAT_R32G32_SINT, 0x69, 1024, 20480, false, false, true},
+        {Format::rgba32_uint, PIPE_FORMAT_R32G32B32A32_UINT, 0x83, 2048, 40960, false, false, true},
+        {Format::rgba32_sint, PIPE_FORMAT_R32G32B32A32_SINT, 0x84, 2048, 40960, false, false, true},
+    };
     for (auto v : vectors) {
+        const auto& info = format_info(v.format);
+        check(info.color() && info.blend() && info.storage(), "normalized and float capabilities");
+    }
+    const auto test = [](Vector v) {
         const TextureSpec spec{.format = v.format, .width = 65, .height = 17};
         against_fdl(spec, v.mesa);
         const auto layout = TextureLayout::create(spec);
@@ -188,8 +220,10 @@ void format_vectors()
         check((words[3] & 1023) == v.code && words[4] == uint32_t(v.srgb) * 32 &&
               (words[6] & 0xffffff) == v.pitch * 8, "format, swap, sRGB and pitch");
         const auto& info = format_info(v.format);
-        check(info.color() && info.blend() && info.storage(), "normalized and float capabilities");
-    }
+        check(info.color() && info.blend() == v.blend && info.storage() == v.storage, "color capabilities");
+    };
+    for (auto v : vectors) test(v);
+    for (auto v : additional) test(v);
 }
 
 void layouts()

@@ -5,6 +5,7 @@
  * enum table for the Mesa XML cross-check (check_rop_xml.py).
  */
 #include "DirectRopStatePm4.hpp"
+#include "DirectClear.hpp"
 
 #include "AdrenoPM4.h"
 
@@ -1780,6 +1781,29 @@ const FormatRow kFormatRows[] = {
 
 void test_formats()
 {
+    using F = piano::a830::tex::Format;
+    for (const auto& row : piano::a830::tex::format_table) {
+        if (!row.color()) continue;
+        const auto format = from_metal(uint32_t(row.format));
+        const auto result = format_info(format);
+        REQUIRE(result.blendable == row.blend());
+        REQUIRE(result.adreno_format == row.rb());
+        REQUIRE(result.color_swap == row.rb_swap());
+        REQUIRE(result.bytes_per_pixel == row.bytes);
+        REQUIRE(pack_clear(row.format, {}) == ClearWords{});
+        REQUIRE(pack_clear(row.format, {1, 1, 1, 1})[0] != 0);
+    }
+    REQUIRE(pack_clear(F::a8_unorm, {0, 0, 0, .5})[0] == 128);
+    REQUIRE(pack_clear(F::rg8_srgb, {.5, 1})[0] == 0xffbc);
+    REQUIRE(pack_clear(F::rg16_unorm, {1, .5})[0] == 0x8000ffff);
+    REQUIRE(pack_clear(F::rgba16_snorm, {0, 0, -1, 1})[1] == 0x7fff8001);
+    REQUIRE(pack_clear(F::rgb10a2_uint, {1, 2, 3, 8})[0] == 0xc0300801);
+    REQUIRE(pack_clear(F::rgba8_sint, {-129, 256, -1, 0})[0] == 0xff7f80);
+    REQUIRE(pack_clear(F::b5g6r5_unorm, {1, 1, 0})[0] == 0x7ff);
+    REQUIRE(pack_clear(F::a1bgr5_unorm, {1, 0, 0, 1})[0] == 0x801f);
+    REQUIRE(pack_clear(F::abgr4_unorm, {1, 0, 1, 0})[0] == 0xf0f);
+    REQUIRE(pack_clear(F::rg11b10_float, {1, 0, 0})[0] == 0x3c0);
+    REQUIRE(pack_clear(F::rgb9e5_float, {1, 0, 0})[0] == 0x80000100);
     for (const FormatRow& row : kFormatRows) {
         const FormatInfo info = format_info(row.format);
         same(info.adreno_format, row.adreno, row.mesa);

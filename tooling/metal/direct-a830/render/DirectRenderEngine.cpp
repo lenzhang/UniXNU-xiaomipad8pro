@@ -64,7 +64,8 @@ bool overlap(gfx::GpuRange a, gfx::GpuRange b)
 
 bool srgb(rop::PixelFormat format)
 {
-    return format == rop::PixelFormat::RGBA8Unorm_sRGB ||
+    return format == rop::PixelFormat::R8Unorm_sRGB || format == rop::PixelFormat::RG8Unorm_sRGB ||
+           format == rop::PixelFormat::RGBA8Unorm_sRGB ||
            format == rop::PixelFormat::BGRA8Unorm_sRGB;
 }
 
@@ -80,7 +81,10 @@ tiler::Format native_format(rop::PixelFormat format)
     case P::RGBA32Float: return F::RGBA32Float;
     case P::Depth32Float: case P::Depth32Float_Stencil8: return F::Depth32Float;
     case P::Stencil8: return F::Stencil8;
-    default: throw std::invalid_argument("attachment format is outside the direct pass builders");
+    default:
+        if (tex::format_info(tex::Format(rop::to_metal(format))).color())
+            return tiler::color_format(rop::to_metal(format));
+        throw std::invalid_argument("attachment format is outside the direct pass builders");
     }
 }
 
@@ -360,7 +364,7 @@ rop::RopState rop_state(const Draw& draw, const RenderPass& pass, const Pipeline
         throw std::invalid_argument("render pipeline sample count or depth format differs from the pass");
     for (unsigned i = 0; i < pass.colors.size(); ++i) {
         const auto format = pass.colors[i] ? pass.colors[i]->format : rop::PixelFormat::Invalid;
-        if (uint32_t(format) != pipeline.formats.color_formats[i])
+        if (rop::to_metal(format) != pipeline.formats.color_formats[i])
             throw std::invalid_argument("render pipeline color format differs from the pass");
         if (pass.colors[i]) {
             state.color_formats[i] = format;
@@ -963,7 +967,13 @@ pipe_format spill_format(tiler::Format format)
     case F::Depth32Float: return PIPE_FORMAT_Z32_FLOAT;
     case F::Stencil8: return PIPE_FORMAT_S8_UINT;
     }
-    throw std::invalid_argument("unsupported GMEM spill format");
+    switch (tiler::metal_color(format)) {
+#define DIRECT_FORMAT(...)
+#define DIRECT_COLOR(name, metal, id, pipe, ...) case id: return PIPE_FORMAT_##pipe;
+#include "../tex/DirectFormats.inc"
+#undef DIRECT_FORMAT
+    default: throw std::invalid_argument("unsupported GMEM spill format");
+    }
 }
 
 std::array<std::optional<Surface>, 10> spill_surfaces(

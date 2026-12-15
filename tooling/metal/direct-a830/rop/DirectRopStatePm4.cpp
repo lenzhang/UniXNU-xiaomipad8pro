@@ -6,6 +6,7 @@
  * package/PianoA830/kits/AdrenoPM4 decodes.
  */
 #include "DirectRopStatePm4.hpp"
+#include "../tex/DirectTextureDescriptors.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -193,31 +194,12 @@ struct FormatRow {
 };
 
 constexpr FormatRow kFormats[] = {
-    {PixelFormat::R8Unorm, 0x03, 0, 1, FormatClass::Unorm, 0, false, "R8Unorm"},
-    {PixelFormat::R8Uint, 0x05, 0, 1, FormatClass::Uint, 0, false, "R8Uint"},
-    {PixelFormat::R8Sint, 0x06, 0, 1, FormatClass::Sint, 0, false, "R8Sint"},
-    {PixelFormat::R16Float, 0x17, 0, 2, FormatClass::Float, 0, false, "R16Float"},
-    {PixelFormat::RG8Unorm, 0x0f, 0, 2, FormatClass::Unorm, 0, false, "RG8Unorm"},
-    {PixelFormat::RG8Uint, 0x11, 0, 2, FormatClass::Uint, 0, false, "RG8Uint"},
-    {PixelFormat::RG8Sint, 0x12, 0, 2, FormatClass::Sint, 0, false, "RG8Sint"},
-    {PixelFormat::R32Uint, 0x4b, 0, 4, FormatClass::Uint, 0, false, "R32Uint"},
-    {PixelFormat::R32Sint, 0x4c, 0, 4, FormatClass::Sint, 0, false, "R32Sint"},
-    {PixelFormat::R32Float, 0x4a, 0, 4, FormatClass::Float, 0, false, "R32Float"},
-    {PixelFormat::RG16Float, 0x45, 0, 4, FormatClass::Float, 0, false, "RG16Float"},
-    {PixelFormat::RG32Float, 0x67, 0, 8, FormatClass::Float, 0, false, "RG32Float"},
-    {PixelFormat::RGBA8Unorm, 0x30, 0, 4, FormatClass::Unorm, 0, false, "RGBA8Unorm"},
-    {PixelFormat::RGBA8Unorm_sRGB, 0x30, 0, 4, FormatClass::Srgb, 0, false, "RGBA8Unorm_sRGB"},
-    {PixelFormat::RGBA8Uint, 0x33, 0, 4, FormatClass::Uint, 0, false, "RGBA8Uint"},
-    {PixelFormat::RGBA8Sint, 0x34, 0, 4, FormatClass::Sint, 0, false, "RGBA8Sint"},
-    {PixelFormat::BGRA8Unorm, 0x30, 1, 4, FormatClass::Unorm, 0, false, "BGRA8Unorm"},
-    {PixelFormat::BGRA8Unorm_sRGB, 0x30, 1, 4, FormatClass::Srgb, 0, false, "BGRA8Unorm_sRGB"},
-    {PixelFormat::BGR10A2Unorm, 0x37, 1, 4, FormatClass::Unorm, 0, false, "BGR10A2Unorm"},
-    {PixelFormat::RGBA16Uint, 0x63, 0, 8, FormatClass::Uint, 0, false, "RGBA16Uint"},
-    {PixelFormat::RGBA16Sint, 0x64, 0, 8, FormatClass::Sint, 0, false, "RGBA16Sint"},
-    {PixelFormat::RGBA16Float, 0x62, 0, 8, FormatClass::Float, 0, false, "RGBA16Float"},
-    {PixelFormat::RGBA32Uint, 0x83, 0, 16, FormatClass::Uint, 0, false, "RGBA32Uint"},
-    {PixelFormat::RGBA32Sint, 0x84, 0, 16, FormatClass::Sint, 0, false, "RGBA32Sint"},
-    {PixelFormat::RGBA32Float, 0x82, 0, 16, FormatClass::Float, 0, false, "RGBA32Float"},
+#define DIRECT_FORMAT(...)
+#define DIRECT_COLOR(name, metal, id, pipe, bytes, hw, swap, kind, ...) \
+    {PixelFormat::metal, tex::format_info(tex::Format::name).rb(), tex::format_info(tex::Format::name).rb_swap(), \
+     bytes, FormatClass::kind, 0, false, #metal},
+#include "../tex/DirectFormats.inc"
+#undef DIRECT_FORMAT
     {PixelFormat::Depth16Unorm, 1, 0, 0, FormatClass::None, 16, false, "Depth16Unorm"},
     {PixelFormat::Depth32Float, 4, 0, 0, FormatClass::None, 32, false, "Depth32Float"},
     {PixelFormat::Stencil8, 4, 0, 0, FormatClass::None, 0, true, "Stencil8"},

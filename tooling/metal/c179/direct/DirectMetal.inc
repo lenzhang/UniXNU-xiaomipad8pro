@@ -5,6 +5,7 @@
 #import <objc/runtime.h>
 
 #include "render/DirectMetalBackend.hpp"
+#include "rop/DirectClear.hpp"
 #include "NativeAdrenoDirectShared.h"
 #include "transport.hpp"
 #include <algorithm>
@@ -83,6 +84,13 @@ static DirectFormat directFormat(MTLPixelFormat format)
 {
     const auto& info = tex::format_info(tex::Format(u32(format)));
     return {info.format, info.bytes, native::PixelFormat(&info - tex::format_table)};
+}
+
+[[maybe_unused]] static void directColorClear(piano_render_attachment& attachment, MTLClearColor color)
+{
+    const auto words = native::rop::pack_clear(tex::Format(attachment.format),
+        {color.red, color.green, color.blue, color.alpha});
+    std::copy(words.begin(), words.end(), attachment.clear);
 }
 
 @interface NAMDirectObject : NSObject

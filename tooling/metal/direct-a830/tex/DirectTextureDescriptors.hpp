@@ -33,7 +33,12 @@ struct FormatInfo {
     constexpr bool blend() const { return color() && !integer(); }
     constexpr bool storage() const { return color() && !(bytes == 2 && channels > 2); }
     constexpr bool ubwc() const { return !blocked() && !buffer_only() && bytes > 1 && format != Format::rgb9e5_float; }
-    constexpr uint32_t rb() const { return hw_format == 0x36 ? 0x37 : hw_format; }
+    constexpr uint32_t rb() const
+    {
+        if (format == Format::a1bgr5_unorm) return 0x0a;
+        return hw_format == 0x36 ? 0x37 : hw_format;
+    }
+    constexpr uint32_t rb_swap() const { return format == Format::a1bgr5_unorm ? 3 : swap; }
     constexpr bool rg8() const { return bytes == 2 && channels == 2; }
 };
 

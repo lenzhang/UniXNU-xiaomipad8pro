@@ -90,7 +90,9 @@ uint32_t format_word(const FormatInfo& format, bool swap_rb, const ComponentMapp
 {
     // Gen8 uses X/Y/Z/W = 3/4/5/6 and ZERO/ONE = 1/2.
     constexpr std::array encodings{3u, 4u, 5u, 6u, 1u, 2u};
-    uint32_t word = format.hw_format | ((swap_rb ? format.swap : 0u) << 8);
+    // Linear 1555 has its own sampler code. Tiled reads use canonical 5551.
+    uint32_t word = (!swap_rb && format.format == Format::a1bgr5_unorm ? 0x0a : format.hw_format) |
+                    ((swap_rb ? format.swap : 0u) << 8);
     for (unsigned i = 0; i < components.size(); ++i) {
         auto component = static_cast<unsigned>(components[i]);
         // A wide XR plane is RGBA16_UNORM with B and R interchanged.

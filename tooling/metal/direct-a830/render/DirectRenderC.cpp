@@ -82,7 +82,7 @@ std::optional<Attachment> attachment(const piano_render_attachment& input)
         return std::nullopt;
     if (input.load > 2 || input.store > 3 || input.format > UINT16_MAX)
         throw std::invalid_argument("unrepresentable Metal attachment state");
-    return Attachment{rop::PixelFormat(input.format), tiler::LoadAction(input.load),
+    return Attachment{rop::from_metal(input.format), tiler::LoadAction(input.load),
                       tiler::StoreAction(input.store), surface(input.backing), surface(input.resolve),
                       {input.clear[0], input.clear[1], input.clear[2], input.clear[3]}};
 }
