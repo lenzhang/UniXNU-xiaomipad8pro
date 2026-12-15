@@ -32,6 +32,7 @@ constexpr const char *kReasonNames[kFailureReasonCount] = {
     "present_failed",
     "device_open_failed",
     "counter_range_invalid",
+    "texture_span_invalid",
 };
 
 static_assert(sizeof(kReasonNames) / sizeof(kReasonNames[0]) == kFailureReasonCount);
@@ -427,7 +428,8 @@ void record_failure(FailureReason reason, const char *detail) noexcept
     bool fault;
     const auto key_count = count_key(reason, clean, fault);
     gAccounting.total_events.fetch_add(1, std::memory_order_acq_rel);
-    if (key_count == 1 || key_count == 10 || key_count == 100 || key_count == 1000 || key_count == 10000) {
+    const bool milestone = key_count == 10 || key_count == 100 || key_count == 1000 || key_count == 10000;
+    if (key_count == 1 || (milestone && reason != FailureReason::texture_span_invalid)) {
         char line[1280];
         std::snprintf(line, sizeof(line), "direct-failure %s reason=%s count=%llu%s%s",
                       key_count == 1 ? "first" : "milestone", kReasonNames[idx],

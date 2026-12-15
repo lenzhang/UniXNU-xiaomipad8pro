@@ -2,6 +2,14 @@
 
 namespace dm07Fixture {
 
+std::optional<tex::TextureLayout>& textureLayout(id<MTLTexture> texture)
+{
+    const auto ivar = class_getInstanceVariable(object_getClass(texture), "layout");
+    require(ivar, "find Direct texture layout for the host fixture");
+    auto* bytes = static_cast<std::byte*>((__bridge void*)texture);
+    return *reinterpret_cast<std::optional<tex::TextureLayout>*>(bytes + ivar_getOffset(ivar));
+}
+
 void verifyAttachment(uint64_t sequence, uint64_t base, uint64_t offset, std::optional<uint64_t> flagOffset)
 {
     const auto pitch = REG_A6XX_RB_MRT_PITCH(0);
@@ -79,10 +87,8 @@ void attachments(id<MTLDevice> device, id<MTLLibrary> shaders)
         const auto compressed = tex::TextureLayout::create({.format = tex::Format::bgra8_unorm,
             .type = tex::TextureType::d2_array, .mode = tex::LayoutMode::ubwc,
             .width = 64, .height = 17, .layers = 3, .mip_levels = 4});
-        const auto ivar = class_getInstanceVariable(object_getClass(root), "layout");
-        require(ivar && base && root.allocatedSize >= compressed.size_bytes(), "fit UBWC geometry in mock storage");
-        auto* bytes = static_cast<std::byte*>((__bridge void*)root);
-        *reinterpret_cast<std::optional<tex::TextureLayout>*>(bytes + ivar_getOffset(ivar)) = compressed;
+        require(base && root.allocatedSize >= compressed.size_bytes(), "fit UBWC geometry in mock storage");
+        textureLayout(root) = compressed;
 
         auto parent = [root newTextureViewWithPixelFormat:format textureType:MTLTextureType2DArray
                                                   levels:NSMakeRange(1, 3) slices:NSMakeRange(1, 2)];
@@ -256,6 +262,56 @@ void iosurfacePlane(id<MTLDevice> device)
             "plane aliases share storage and preserve independent byte bounds");
 }
 
+void invalidSpans(id<MTLDevice> device)
+{
+    auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                  width:64 height:128 mipmapped:NO];
+    desc.textureType = MTLTextureType2DArray;
+    desc.arrayLength = 2;
+    desc.storageMode = MTLStorageModePrivate;
+    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+    auto root = [device newTextureWithDescriptor:desc];
+    auto view = [root newTextureViewWithPixelFormat:desc.pixelFormat];
+    require(root && view, "allocate a root and alias for the invalid span fixtures");
+
+    const auto requireEmpty = [](id<MTLTexture> texture, const char* message) {
+        const auto surface = [(id)texture renderSurface:0 slice:0];
+        require(!texture.bufferOffset && !texture.bufferBytesPerRow && !surface.memory.buffer &&
+                !surface.memory.offset && !surface.memory.length && !surface.row_pitch && !surface.flags.buffer,
+                message);
+    };
+    const auto backingSize = root.allocatedSize;
+    auto& layout = textureLayout(root);
+    layout.reset();
+    requireEmpty(root, "a missing texture layout returns neutral getters and an empty attachment");
+    requireEmpty(view, "a missing root layout returns neutral getters and an empty attachment");
+
+    // Keep the alias's color aspect and install a root that requires a depth or stencil selection.
+    layout = tex::TextureLayout::create({.format = tex::Format::depth32_stencil8,
+        .type = tex::TextureType::d2_array, .mode = tex::LayoutMode::tiled,
+        .width = 64, .height = 17, .layers = 2});
+    requireEmpty(view, "an invalid aspect returns neutral getters and an empty attachment");
+
+    layout = tex::TextureLayout::create({.format = tex::Format::bgra8_unorm,
+        .type = tex::TextureType::d2_array, .mode = tex::LayoutMode::ubwc,
+        .width = 64, .height = 17, .layers = 2});
+    auto& mip = const_cast<tex::MipLayout&>(layout->mips().front());
+    require(mip.flag_slice_bytes && layout->flag_layer_stride() && layout->size_bytes() <= backingSize,
+            "fit UBWC data and flags in the fixture backing before moving the flags");
+    const auto requireNoFlags = [&](NSUInteger slice) {
+        const auto surface = [(id)root renderSurface:0 slice:slice];
+        require(surface.memory.buffer && surface.memory.length && surface.tiled && !surface.flags.buffer &&
+                !surface.flags.offset && !surface.flags.length && !surface.flag_layer_stride && !surface.flag_row_pitch,
+                "an out-of-backing UBWC range leaves the data surface and omits the flags");
+    };
+    // The first face's flags fit at the end of the span, but those for the second face overrun it.
+    mip.flag_offset = layout->size_bytes() - mip.flag_slice_bytes;
+    requireNoFlags(0);
+    mip.flag_offset = backingSize;
+    requireNoFlags(1);
+    puts("Invalid view spans returned neutral values and omitted out-of-backing UBWC flags");
+}
+
 } // namespace dm07Fixture
 
 static void dm07(id<MTLDevice> device, char** argv)
@@ -266,5 +322,6 @@ static void dm07(id<MTLDevice> device, char** argv)
     dm07Fixture::attachments(device, graphics);
     dm07Fixture::volume(device);
     dm07Fixture::bufferAndStencil(device);
+    dm07Fixture::invalidSpans(device);
     dm07Fixture::iosurfacePlane(device);
 }
