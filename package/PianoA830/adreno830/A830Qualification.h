@@ -50,8 +50,8 @@ public:
     uint8_t top() const {return top_;}
     /* gpu/fullopp1: Android's thermal table in the guard (A830R3bThermal::useAndroid) and tops up to 14. Before setTop(). */
     void fullopp() {fullopp_=true;thermal_.useAndroid();}
-    /* gpu-soft-floor (2026-12-15): the android soft-ladder's stop level (A830R3bThermal::stopLevel, default 13 = 1050 MHz;
-     * 3 restores the old floor). Clamped to the GMU level range [1, 14]; a stop above the top means no soft down-step at all (the
+    /* gpu-soft-floor (2026-12-15): the android soft-ladder's stop level (A830R3bThermal::stopLevel, default 3 = the old floor;
+     * 13 = 1050 MHz, Android's held level). Clamped to the GMU level range [1, 14]; a stop above the top means no soft down-step at all (the
      * ladder's step never exceeds the top), so the top needs no clamp of its own. The non-android path keeps its floor of 3
      * whatever this says. */
     void setSoftFloorLevel(uint8_t level) {thermal_.stopLevel=level<1?1:(level>TopMaxFull?TopMaxFull:level);}

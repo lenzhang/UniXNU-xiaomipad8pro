@@ -540,6 +540,7 @@ void testHardFaults()
 void testFilteredDieStep()
 {
   boot();
+  guard.setSoftFloorLevel(13);   // the 1050 MHz stop under test (the default is 3 since 2026-12-16)
   Sensors sensors;
   sensors.warmup(22000);
   expectThermalVote(14);
@@ -596,6 +597,7 @@ void testSoftLadderFiltered()
   };
   // 1. a transient spike never steps the ladder
   boot();
+  guard.setSoftFloorLevel(13);   // the 1050 MHz stop under test (the default is 3 since 2026-12-16)
   Sensors sensors;
   sensors.warmup(22000);
   coolAt14();
@@ -629,8 +631,9 @@ void testSoftLadderFiltered()
   CHECK(guard.thermal().filter16 >= 950 * 16 && guard.thermal().step == 13 && guard.thermal().downs == 1 && guard.high());
   expectThermalVote(13);
   // separately, from a settled 94.9 C: a sustained 95.0 C reaches 950*16 exactly at tick 8, the step on that tick; the stop level
-  // (gpu-soft-floor, default 13 = 1050 MHz) then holds it there (the walk below 13 is testSoftFloorStopLevel's control arm)
+  // (gpu-soft-floor, set to 13 = 1050 MHz) then holds it there (the walk below 13 is testSoftFloorStopLevel's control arm)
   boot();
+  guard.setSoftFloorLevel(13);   // the 1050 MHz stop under test (the default is 3 since 2026-12-16)
   sensors = {};
   sensors.warmup(22000);
   coolAt14();
@@ -651,6 +654,7 @@ void testSoftLadderFiltered()
   expectThermalVote(13);
   // 3. an exact 90.0 C converges to 900*16 exactly: the release line is reached (14403 never was), then the 2 s dwell
   boot();
+  guard.setSoftFloorLevel(13);   // the 1050 MHz stop under test (the default is 3 since 2026-12-16)
   sensors = {};
   sensors.warmup(22000);
   settle(sensors, 949, 40);
@@ -671,6 +675,7 @@ void testSoftLadderFiltered()
   CHECK(guard.thermal().filter16 == 900 * 16 && guard.thermal().step == 14 && guard.thermal().ups == ups + 1);
   // 4. the hard exits stay raw: one sample of 100.0 C is the guard exit, one of 105.0 C the halt
   boot();
+  guard.setSoftFloorLevel(13);   // the 1050 MHz stop under test (the default is 3 since 2026-12-16)
   sensors = {};
   sensors.warmup(22000);
   settle(sensors, 920, 40);
@@ -678,6 +683,7 @@ void testSoftLadderFiltered()
   sensors.die = 1000;
   expectHardFallback(sensors, A830QualGpuHot);  // the single raw sample: the guard exit, no halt
   boot();
+  guard.setSoftFloorLevel(13);   // the 1050 MHz stop under test (the default is 3 since 2026-12-16)
   sensors = {};
   sensors.warmup(22000);
   settle(sensors, 920, 40);
@@ -690,7 +696,7 @@ void testSoftLadderFiltered()
 }
 
 // gpu-soft-floor (2026-12-15, the kernel lane's GB 7.1 second-half clock ladder): on the android (fullopp) path the soft
-// die ladder's down-step stops at the stop level (default 13 = 1050 MHz, Android's held level) instead of walking to 342.
+// die ladder's down-step stops at the stop level (13 = 1050 MHz, Android's held level; default 3) instead of walking to 342.
 //   - sustained filter >= 95 C: the ladder stops at 13 (one step down from 14, then no more);
 //   - the stop level is the same-boot control arm: set to 3 (machdep.piano_gpu_soft_floor_level) and the ladder still
 //     walks to 342, one level per 500 ms;
@@ -711,6 +717,8 @@ void testSoftFloorStopLevel()
   // (a) under sustained filter >= 95 C the ladder stops at 13 (1050 MHz): the filter converges the way the
   // gpu-soft-ladder test pins it (settled 94.9 C, 950*16 exactly at tick 8), and the step lands on that tick.
   boot();
+  CHECK(guard.softFloorLevel() == 3);   // the default (2026-12-16: stop 13 cost GB RAW -30 % on pad2)
+  guard.setSoftFloorLevel(13);   // the 1050 MHz stop under test (the default is 3 since 2026-12-16)
   Sensors sensors;
   sensors.warmup(22000);
   settle(sensors, 949, 40);
@@ -733,6 +741,7 @@ void testSoftFloorStopLevel()
   expectThermalVote(3);
   // (c) the hard exits still cap to 1 while the floor is 13 (one raw sample of 100.0 C)
   boot();
+  guard.setSoftFloorLevel(13);   // the 1050 MHz stop under test (the default is 3 since 2026-12-16)
   sensors = {};
   sensors.warmup(22000);
   settle(sensors, 949, 40);
@@ -743,6 +752,7 @@ void testSoftFloorStopLevel()
   // (d) the release still climbs from 13 to the top after the filter is at or below 90.0 C for 2 s (the exact
   // 900*16 convergence the gpu-soft-ladder test pins: the dwell starts there, 2 s later the step up)
   boot();
+  guard.setSoftFloorLevel(13);   // the 1050 MHz stop under test (the default is 3 since 2026-12-16)
   sensors = {};
   sensors.warmup(22000);
   settle(sensors, 949, 40);
@@ -779,6 +789,7 @@ void testSoftFloorStopLevel()
   // (f) a top below the stop: no soft down-step at all (the caps still come from skinCap/boardCap/hard), and a skin rung
   // under the top still caps (protection not removed by the stop)
   boot(1100, 1);
+  guard.setSoftFloorLevel(13);   // the 1050 MHz stop under test (the default is 3 since 2026-12-16)
   guard.setTop(9);   // the qualified ceiling 734: below the default stop of 13
   sensors = {};
   {   // warmup's rounds (its own final check wants 14): the cool climb ends at this top

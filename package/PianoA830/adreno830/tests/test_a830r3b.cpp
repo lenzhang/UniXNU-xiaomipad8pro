@@ -87,6 +87,9 @@ static void bootFull(uint8_t top=14,uint32_t mhz=1100) {
     ops.qualificationGxOff=[](void *) {return true;};
     dcvs=A830Dcvs{};boot(ops);qual=A830Qualification{};qual.init(&power,&recovery,true,halt,false);
     qual.fullopp();CHECK(qual.isFullopp() && qual.setTop(top) && qual.top()==top);
+    /* The default stop is 3 (2026-12-16: stop 13 cost GB RAW -30 % on pad2); these cases were written for the 1050 MHz stop,
+     * so they set it the way machdep.piano_gpu_soft_floor_level=13 would. */
+    CHECK(qual.softFloorLevel()==3);qual.setSoftFloorLevel(13);
     A830DcvsConfig c;c.qualification607=true;c.qualificationR3b=true;c.maxLevel=top;c.maxMhz=mhz;c.maxGiven=true;c.acd=true;
     c.sustainKhz=0;c.initialLevel=1;c.initialBus=2;A830DcvsOps o=gDcvsOps;
     o.qualificationFault=voteFault;o.qualificationService=lease;o.qualificationSample=sample;o.qualificationThermal=snapshot;
@@ -136,15 +139,16 @@ static void androidProfile() {
     driveF(20,740,&cool);CHECK(dcvs.level()==14 && !qual.reason());
     /* silicon: below tj 95 C nothing; at 95 C one level down per 500 ms; up again once below 90 C. The ladder enters on the filtered
      * value (gpu-soft-ladder): from 74.0 C a sustained 94.9 C settles the filter at 949*16 (tick 26); 95.0 C then reaches 950*16
-     * exactly at tick 8 (never the 15197 truncation stall) and the step lands on that tick. The default stop level (gpu-soft-floor,
-     * 13 = 1050 MHz) then holds it there; the 500 ms windows keep running without stepping */
+     * exactly at tick 8 (never the 15197 truncation stall) and the step lands on that tick. A stop level of 13 (gpu-soft-floor,
+     * 1050 MHz, set by bootFull; the default is 3, the old floor) then holds it there; the 500 ms windows keep running without stepping */
+    CHECK(qual.softFloorLevel()==13);   /* bootFull set the 1050 MHz stop (the default is 3) */
     driveF(40,949,&cool);CHECK(qual.thermal().step==14 && qual.thermal().filter16==949*16 && !qual.reason());
     driveF(7,950,&cool);CHECK(qual.thermal().step==14 && qual.thermal().filter16<950*16 && !qual.reason());
     driveF(1,950,&cool);CHECK(qual.thermal().step==13 && qual.thermal().filter16==950*16 && !qual.reason());
     driveF(4,950,&cool);CHECK(qual.thermal().step==13);
     driveF(1,950,&cool);CHECK(qual.thermal().step==13 && qual.thermal().downs==1 && dcvs.level()==13);
     driveF(4,950,&cool);CHECK(qual.thermal().step==13 && qual.thermal().downs==1);
-    /* gpu-soft-floor: machdep.piano_gpu_soft_floor_level's write is the same-boot control arm: 3 restores the old floor and the
+    /* gpu-soft-floor: machdep.piano_gpu_soft_floor_level's write: 3 (the default) restores the old floor and the
      * walk continues one level per 500 ms from 13 */
     qual.setSoftFloorLevel(3);CHECK(qual.softFloorLevel()==3);
     driveF(5,950,&cool);CHECK(qual.thermal().step==12 && qual.thermal().downs==2 && dcvs.level()==12 && qual.thermal().cause==A830R3bThermal::CauseLadder);
@@ -152,7 +156,7 @@ static void androidProfile() {
     driveF(5,950,&cool);CHECK(qual.thermal().step==10 && qual.thermal().downs==4 && dcvs.level()==10);
     qual.setSoftFloorLevel(10);CHECK(qual.softFloorLevel()==10);
     driveF(10,950,&cool);CHECK(qual.thermal().step==10 && qual.thermal().downs==4);   /* two more windows: the stop now holds 10 */
-    qual.setSoftFloorLevel(13);CHECK(qual.softFloorLevel()==13);   /* back to the default */
+    qual.setSoftFloorLevel(13);CHECK(qual.softFloorLevel()==13);   /* back to the 1050 MHz stop */
     driveF(100,850,&cool);   /* four levels from 10: the filter under 90 C, then 2 s per level */
     CHECK(qual.thermal().step==14 && dcvs.level()==14);   /* the filter falls under 90 C, then 2 s per level */
     /* exits: GPU raw 100 C */

@@ -2559,7 +2559,7 @@ int sysctlGpuSkinProfile(struct sysctl_oid *oid, void *, int, struct sysctl_req 
   return 0;
 }
 // gpu-soft-floor (2026-12-15): machdep.piano_gpu_soft_floor_level (root): the android soft-ladder's down-step stop level
-// (13 = 1050 MHz by default, Android's held level; 3 restores the old floor). The valid GMU level range 1..14 (a stop above the top: no soft step);
+// (3 by default, the old floor; 13 = 1050 MHz, Android's held level). The valid GMU level range 1..14 (a stop above the top: no soft step);
 // a tuning value, not a feature gate. Reads back the level in force.
 int sysctlGpuSoftFloor(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
 {
@@ -2621,8 +2621,8 @@ void registerGpuThrottle()
   softFloor.oid_parent = &sysctl__machdep_children; softFloor.oid_number = OID_AUTO;
   softFloor.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
   softFloor.oid_name = "piano_gpu_soft_floor_level"; softFloor.oid_handler = sysctlGpuSoftFloor; softFloor.oid_fmt = "I";
-  softFloor.oid_descr = "GPU soft-ladder stop level of the fullopp guard (root): GMU level the android down-step stops at (13 = "
-                        "1050 MHz default; 3 the old floor); 1..14";
+  softFloor.oid_descr = "GPU soft-ladder stop level of the fullopp guard (root): GMU level the android down-step stops at (3 = "
+                        "the old floor, default; 13 = 1050 MHz); 1..14";
   softFloor.oid_version = SYSCTL_OID_VERSION; sysctl_register_oid(&softFloor);
   profile.oid_parent = &sysctl__machdep_children; profile.oid_number = OID_AUTO;
   profile.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
