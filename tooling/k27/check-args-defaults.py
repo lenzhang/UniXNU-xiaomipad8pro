@@ -41,6 +41,7 @@ archived revisions carry such rows (prove-args-defaults.py --base reads the gove
 line's revision); the checked-in file has none, and tooling/k27/test-args-defaults-bytext.py holds it to that.
 """
 import argparse
+import importlib.util
 from bisect import bisect_left
 from functools import lru_cache
 import re
@@ -290,14 +291,128 @@ def self_test():
     print('check-args-defaults.py: self-test passed')
 
 
+# -- knob-row flattening (2026-12-15) -----------------------------------------------------------------------------------
+# PianoThermal's readCpuKnobs: an explicit boot argument such as piano-cpufreq-hot fills its WHOLE per-power-state knob row
+# (gCpuKnobs.fillRow), so one value replaces CpuKnobs.h's row in every state - hot=105 on a line raises battery-auto,
+# low-power and battery-low from 95 to 105 C without anyone choosing it. Such an argument on a line FAILs unless the line
+# marks it intended with a comment naming every power state whose row value it changes:
+#     # intended piano-cpufreq-hot: battery-auto low-power battery-low (why)
+# (a line file's comment line; a profile module's INTENDED_KNOB_ARGS {name: comment}; build-k273-esp.py --intended-knob-arg).
+KNOB_STATES = ('ac-strong', 'ac-weak', 'battery-high', 'battery-auto', 'low-power', 'battery-low')
+KNOB_READER = 'package/PianoThermal/PianoThermal.cpp'
+KNOB_TABLE = 'package/PianoThermal/CpuKnobs.h'
+
+
+def knob_rows(repo):
+    """{boot argument: (knob row name, [value per KNOB_STATES], boolean)} from readCpuKnobs and CpuKnobs.h."""
+    table = (repo / KNOB_TABLE).read_text()
+    enum = re.search(r'enum\s+CpuKnob\s*\{([^}]*)\}', table)
+    order = [x.strip() for x in enum.group(1).split(',') if x.strip()]
+    specs = re.findall(r'\{\s*"(\w+)"\s*,[^{]*\{\{([^}]*)\}\}\s*\}', table)
+    if len(specs) != order.index('cpuKnobCount'):
+        raise SystemExit(f'{KNOB_TABLE}: {len(specs)} knob rows for {order.index("cpuKnobCount")} CpuKnob entries')
+    reader = (repo / KNOB_READER).read_text()
+    out = {}
+    for arg, knob, expr in re.findall(r'PE_parse_boot_argn\("([^"]+)",[^;]*\)\)\s*gCpuKnobs\.fillRow\(knobs::(\w+),\s*([^;]*)\);',
+                                      reader):
+        name, values = specs[order.index(knob)]
+        vals = [int(v) for v in values.split(',')]
+        if len(vals) != len(KNOB_STATES):
+            raise SystemExit(f'{KNOB_TABLE}: row {name} has {len(vals)} values for {len(KNOB_STATES)} power states')
+        out[arg] = (name, vals, '!= 0' in expr)
+    if 'piano-cpufreq-hot' not in out:
+        raise SystemExit(f'{KNOB_READER}: readCpuKnobs no longer fills the hot row from piano-cpufreq-hot: update this check')
+    return out
+
+
+def knob_flatten_failures(repo, words, intended, where):
+    """[problem] for every row-filling argument in WORDS whose value differs from its row in some power state and whose
+    INTENDED comment ({name: text}) does not name each such state."""
+    problems = []
+    for arg, (row, vals, boolean) in knob_rows(repo).items():
+        for word in words:
+            name, eq, value = word.partition('=')
+            if name != arg:
+                continue
+            try:
+                v = int(value, 0) if eq else 1
+            except ValueError:
+                problems.append(f'{where}: {word}: not a number')
+                continue
+            if boolean:
+                v = int(v != 0)
+            affected = [st for st, rv in zip(KNOB_STATES, vals) if v != rv or (row == 'hot' and v == 0)]
+            if not affected:
+                continue
+            note = intended.get(arg, '')
+            missing = [st for st in affected if not re.search(r'(?<![\w-])' + re.escape(st) + r'(?![\w-])', note)]
+            if missing:
+                problems.append(f'{where}: {word} replaces the whole {row} knob row ({KNOB_TABLE}: '
+                                f'{dict(zip(KNOB_STATES, vals))}); it changes {", ".join(affected)}: mark it intended '
+                                f'(# intended {arg}: <those states> (why)) or leave it off the line'
+                                + (f' (the mark lacks {", ".join(missing)})' if note else ''))
+    return problems
+
+
+def line_file(path):
+    """(words, intended) of a line file: argument words on non-comment lines, '# intended NAME: text' marks."""
+    words, intended = [], {}
+    for raw in path.read_text().splitlines():
+        m = re.match(r'\s*#\s*intended\s+(\S+?)\s*:\s*(.*)$', raw)
+        if m:
+            intended[m.group(1)] = m.group(2)
+        elif not raw.lstrip().startswith('#'):
+            words += raw.split()
+    return words, intended
+
+
+def profile_lines(repo):
+    """[(where, words, intended)] of the boot-argument profiles this checkout composes (the M2 deep-sleep profile)."""
+    out = []
+    m2_path = repo / 'tooling/k273/m2-sleep-args.py'
+    if m2_path.is_file():
+        spec = importlib.util.spec_from_file_location('m2_sleep_args', m2_path)
+        m2 = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m2)
+        line = m2.build()[0]
+        out.append((str(m2_path.relative_to(repo)), line.split(), dict(getattr(m2, 'INTENDED_KNOB_ARGS', {}))))
+    return out
+
+
+def knob_self_test(repo):
+    hot = knob_rows(repo)['piano-cpufreq-hot']
+    assert hot[0] == 'hot' and len(hot[1]) == len(KNOB_STATES)
+    top, low = max(hot[1]), min(hot[1])
+    assert knob_flatten_failures(repo, ['piano-smc=1'], {}, 't') == []
+    fail = knob_flatten_failures(repo, [f'piano-cpufreq-hot={top}'], {}, 't')
+    assert len(fail) == 1 and 'low-power' in fail[0], fail
+    changed = ' '.join(st for st, rv in zip(KNOB_STATES, hot[1]) if rv != top)
+    assert knob_flatten_failures(repo, [f'piano-cpufreq-hot={top}'], {'piano-cpufreq-hot': changed + ' (test)'}, 't') == []
+    partial = knob_flatten_failures(repo, [f'piano-cpufreq-hot={top}'], {'piano-cpufreq-hot': 'low-power'}, 't')
+    assert len(partial) == 1 and 'the mark lacks' in partial[0], partial
+    assert knob_flatten_failures(repo, [f'piano-cpufreq-hot={low}'], {}, 't')   # 95 changes the AC rows
+    assert len(knob_flatten_failures(repo, ['piano-cpufreq-hot=0'], {'piano-cpufreq-hot': 'ac-strong'}, 't')) == 1
+    if 'piano-cpufreq-fullopp' in knob_rows(repo) and len(set(knob_rows(repo)['piano-cpufreq-fullopp'][1])) == 1:
+        assert knob_flatten_failures(repo, ['piano-cpufreq-fullopp=1'], {}, 't') == []   # a uniform row: nothing changes
+    with tempfile.TemporaryDirectory() as tmp:
+        f = Path(tmp) / 'line'
+        f.write_text(f'# intended piano-cpufreq-hot: {changed} (self-test)\npiano-smc=1 piano-cpufreq-hot={top}\n')
+        words, intended = line_file(f)
+        assert words == ['piano-smc=1', f'piano-cpufreq-hot={top}'] and knob_flatten_failures(repo, words, intended, 't') == []
+    print('check-args-defaults.py: knob-row self-test passed')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('repo', nargs='?', type=Path, default=Path(__file__).resolve().parents[2],
                    help='the checkout the reader paths are relative to (default: this one)')
     p.add_argument('--self-test', action='store_true')
+    p.add_argument('--line', type=Path, action='append', default=[], metavar='FILE',
+                   help='also check a boot-argument line file for row-filling knob arguments (# intended NAME: states marks)')
     a = p.parse_args()
     if a.self_test:
         self_test()
+        knob_self_test(a.repo.resolve())
         return
     parsed = rows(GOVERNED.read_text())
     checked = failures = 0
@@ -311,6 +426,13 @@ def main():
             failures += 1
     print(f'args-governed-defaults: {checked} governed defaults checked, {failures} failed, '
           f'{len(parsed) - checked} rows kept on the line or documented (B/C/D/X and the reader-less V rows)')
+    repo = a.repo.resolve()
+    lines = profile_lines(repo) + [(str(f), *line_file(f)) for f in a.line]
+    for where, words, intended in lines:
+        for problem in knob_flatten_failures(repo, words, intended, where):
+            print(problem, file=sys.stderr)
+            failures += 1
+    print(f'knob rows: {len(lines)} line(s) checked for row-filling arguments ({", ".join(sorted(knob_rows(repo)))})')
     if failures:
         raise SystemExit(1)
 

@@ -135,7 +135,18 @@ STAGE2 = ('piano-sleep-state=3', 'piano-sleep-rpmh=1', 'piano-llcc-island-live=1
           'piano-gpu-sleep-ddr=1', 'piano-wcn-sleep-release=1', 'piano-sleep-usb=0', 'piano-dark-idle=15',
           'piano-sleep-sched=1')
 
-CPU_OVERRIDES = ('piano-cpufreq-hot=105', 'piano-cpufreq-walt=1', 'piano-cpufreq-sweep=1')
+CPU_OVERRIDES = ('piano-cpufreq-walt=1', 'piano-cpufreq-sweep=1')
+
+# Base tokens this profile leaves out on purpose although the leaving changes a value (so neither the value-neutral prune
+# nor RETIRED's row-less rule covers them); the builder gets them as --drop-arg. piano-cpufreq-hot: the pinned c17 value 95
+# (and the 12-11 override 105) filled PianoThermal's whole per-power-state hot row; without it CpuKnobs.h's row decides
+# (105 C on AC and battery High Power, 95 C in battery-auto / low-power / battery-low). check-args-defaults.py refuses a
+# row-filling argument on a line that does not mark it intended.
+CPU_DROPS = ('piano-cpufreq-hot',)
+
+# Row-filling knob arguments this profile carries on purpose ({name: '# intended' comment naming the power states it
+# changes}); check-args-defaults.py reads it. None today.
+INTENDED_KNOB_ARGS = {}
 
 # Tokens that leave the profile because their reader's default is now the design's choice. Unlike the prune this is a
 # change of value, not a value-neutral drop (IMPL-WP8): the record names them under 'retired'.
@@ -228,7 +239,7 @@ def pruned_names():
     (prove-args-defaults.py allowed_to_drop) would never remove a retained token and the prune must not
     claim it either."""
     on_line = {name_of(x) for x in base_tokens()}
-    return sorted(droppable_names() & on_line - KEEP)
+    return sorted(droppable_names() & on_line - KEEP - set(CPU_DROPS))
 
 
 def build():
@@ -248,9 +259,10 @@ def build():
     if conflicts:
         raise SystemExit(f'the governed prune conflicts with M2 profile edits: {sorted(conflicts)}')
 
-    excluded = edit_names | set(drop) | RETIRED | {boot_args.PROP}
+    excluded = edit_names | set(drop) | RETIRED | set(CPU_DROPS) | {boot_args.PROP}
     kept = [x for x in base if name_of(x) not in excluded]
     retired = sorted(RETIRED & set(names))
+    cpu_drops = sorted(set(CPU_DROPS) & set(names))
     line = ' '.join(kept + edits)
     words = line.split()
     names = [name_of(x) for x in words]
@@ -275,12 +287,12 @@ def build():
                  'line_bytes': len(BASE_LINE.encode()), 'tail_bytes': len(BASE_TAIL.encode()),
                  'merged_bytes': len(base_merged.encode()), 'tokens': len(base)},
         'stage2': list(STAGE2),
-        'drop': drop, 'retired': retired, 'keep_pins': sorted(KEEP),
+        'drop': drop, 'retired': retired, 'cpu_drops': cpu_drops, 'keep_pins': sorted(KEEP),
         'line_bytes': len(loader.encode()), 'tail_bytes': len(tail_text.encode()), 'merged_bytes': merged_bytes,
         'tokens': len(words),
         'budgets': {'merged_max': boot_args.MERGED_MAX, 'target': 3900,
                     'line_max': boot_args.line_max(kept_loader)},
-        'builder': {'--drop-args-file': 'tooling/k273/m2-sleep-drop.txt', '--arg': edits,
+        'builder': {'--drop-args-file': 'tooling/k273/m2-sleep-drop.txt', '--drop-arg': list(CPU_DROPS), '--arg': edits,
                     '--split': True},
     }
     return line, loader, tail_text, record

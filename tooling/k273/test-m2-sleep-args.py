@@ -136,17 +136,24 @@ class M2SleepArgs(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn([name, 'E', value], rows)
                 self.assertNotIn(name, self.names, 'the daily profile must use this compiled default')
-        # the compiled default is CpuKnobs.h's hot row (105 C on AC / High Power, a62ad26c2 + c62f49724); the M2 base keeps
-        # the pinned c17 value 95 and CPU_OVERRIDES sets 105 on the line
+        # piano-cpufreq-hot fills PianoThermal's whole per-power-state hot row (readCpuKnobs), so the profile carries none:
+        # CpuKnobs.h's row decides (105 C on AC / battery High Power, 95 C otherwise; pinned by the E row). The pinned c17
+        # base value 95 leaves the line by name (CPU_DROPS -> the builder's --drop-arg), and no retention row keeps it.
         self.assertIn(['piano-cpufreq-hot', 'E', '105'], rows)
+        self.assertNotIn('piano-cpufreq-hot', {r[0] for r in rows if len(r) > 1 and r[1] in 'BCDX'})
         self.assertIn(['piano-cpufreq-walt', 'E', '0'], rows)
         self.assertIn('piano-cpufreq-hot=95', self.base)
         self.assertIn('piano-cpufreq-walt=0', self.base)
-        self.assertEqual(self.names.get('piano-cpufreq-hot'), ['105'])
+        self.assertNotIn('piano-cpufreq-hot', self.names, 'an explicit hot flattens the per-state knob row')
+        self.assertEqual(m2.CPU_DROPS, ('piano-cpufreq-hot',))
+        self.assertEqual(m2.INTENDED_KNOB_ARGS, {})
+        self.assertEqual(self.record['cpu_drops'], ['piano-cpufreq-hot'])
+        self.assertEqual(self.record['builder']['--drop-arg'], ['piano-cpufreq-hot'])
+        self.assertNotIn('piano-cpufreq-hot', self.drop, 'a value-changing drop is not the value-neutral prune')
         self.assertEqual(self.names.get('piano-cpufreq-walt'), ['1'])
         self.assertEqual(self.names.get('piano-cpufreq-sweep'), ['1'])
         self.assertEqual(self.record['builder']['--arg'],
-                         [*m2.STAGE2, 'piano-cpufreq-hot=105', 'piano-cpufreq-walt=1', 'piano-cpufreq-sweep=1'])
+                         [*m2.STAGE2, 'piano-cpufreq-walt=1', 'piano-cpufreq-sweep=1'])
 
     def test_preset_coupled_gpu_tokens_retained(self):
         base = {boot_args.name_of(x): x.partition('=')[2] for x in self.base}
@@ -208,7 +215,7 @@ class M2SleepArgs(unittest.TestCase):
 
     def test_daily_defaults_survive(self):
         edits = {boot_args.name_of(x) for x in (*m2.STAGE2, *m2.CPU_OVERRIDES)}
-        excluded = self.drop | m2.RETIRED | edits | {boot_args.PROP}
+        excluded = self.drop | m2.RETIRED | set(m2.CPU_DROPS) | edits | {boot_args.PROP}
         for token in self.base:
             name = boot_args.name_of(token)
             if name in excluded:

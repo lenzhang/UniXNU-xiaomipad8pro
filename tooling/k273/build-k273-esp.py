@@ -67,6 +67,9 @@ spec.loader.exec_module(boot_args)
 spec = importlib.util.spec_from_file_location('build_esp', D / 'tooling/persist/build-esp.py')
 build_esp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(build_esp)
+spec = importlib.util.spec_from_file_location('args_defaults', D / 'tooling/k27/check-args-defaults.py')
+args_defaults = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(args_defaults)
 
 ROOT = 'EFI/UniXNU/'
 TOML = ROOT + 'unixnu.toml'
@@ -245,6 +248,9 @@ def main():
     p.add_argument('--arg', action='append', default=[], type=common.boot_arg_edit, metavar='NAME=VALUE',
                    help='one more argument for the entry (replaces NAME); piano-long-boot-args=1 opts into the 1008-byte layout')
     p.add_argument('--drop-arg', action='append', default=[], metavar='NAME', help='an argument of the base line left out')
+    p.add_argument('--intended-knob-arg', action='append', default=[], metavar='"NAME: STATES (why)"',
+                   help='a row-filling knob argument (piano-cpufreq-hot ...) kept on the line on purpose; the comment names '
+                        'every power state whose row value it changes (check-args-defaults.py knob rows)')
     p.add_argument('--drop-args-file', type=Path, metavar='FILE',
                    help='bare names to drop, or governance rows that match the installed value '
                         '(tooling/k27/args-governed-defaults.txt, checked by tooling/k27/check-args-defaults.py)')
@@ -482,6 +488,15 @@ def build(a, base_json, base, base_img, image):
         # A carried profile must enable both the legacy and the renamed ArmCpu selector.
         line = ' '.join(boot_args.with_smp_compatibility(line.split()))
         args = line.split()
+        # A row-filling knob argument (piano-cpufreq-hot: readCpuKnobs fills the whole per-power-state row) changes the
+        # thermal policy of states nobody named: refused unless --intended-knob-arg names them (check-args-defaults.py).
+        intended = {}
+        for mark in a.intended_knob_arg:
+            name, _, text = mark.partition(':')
+            intended[name.strip()] = text.strip()
+        knob_problems = args_defaults.knob_flatten_failures(D, args, intended, f'{a.entry}\'s line')
+        if knob_problems:
+            raise SystemExit('\n'.join(knob_problems))
         named = dict(x.split('=', 1) for x in args if '=' in x)
         # Carry the base values for build-time storage and clock validation when
         # the emitted line omits a derived token. The mailbox tokens stay explicit.
