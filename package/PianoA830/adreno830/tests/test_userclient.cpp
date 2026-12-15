@@ -464,7 +464,8 @@ static void testRenderServerReopenAfterHang()
 
     p.execbuf.resume();
     complete(tail);
-    CHECK(!p.execbuf.wait(liveFence,&ringclock,0) && !p.execbuf.wait(tail,&ringclock,0));
+    CHECK(!p.execbuf.wait(liveFence,&ringclock,0));
+    CHECK(p.execbuf.wait(tail,&ringclock,0)==NativeAdrenoAbiFenceDiscarded);
     CHECK(!p.client.releaseAll(&ringclock,0) && !live.releaseAll(&ringclock,0));
     CHECK(!p.execbuf.outstanding() && !p.vm.objectCount() && !p.vm.mappedBytes());
     CHECK(!p.tables.retireAfterQuiescence() && !p.tables.release());

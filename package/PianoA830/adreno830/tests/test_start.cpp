@@ -1150,6 +1150,7 @@ IOReturn NativeAdrenoTimer::read(uint64_t *ticks) const {*ticks=0x100000003ull;r
 uint32_t NativeAdrenoTimer::gmuLowOffset() {return 0x47100;}
 
 /* Publication, power state, recovery, DCVS. */
+NativeAdrenoSubmit::~NativeAdrenoSubmit()=default; // The attach double never allocates recovery history.
 IOReturn NativeAdrenoSubmit::attach(NativeAdrenoVm *vm,NativeAdrenoRing *ring) {CHECK(vm && ring);return hit("NativeAdrenoSubmit::attach");}
 bool NativeAdrenoSubmit::hasCancelledJobs() {return false;}
 static NativeAdrenoAbiDeviceInfo publishedInfo;
