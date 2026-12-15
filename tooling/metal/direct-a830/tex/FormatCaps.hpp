@@ -1,0 +1,204 @@
+/* SPDX-License-Identifier: MIT */
+#pragma once
+
+#include "DirectTextureDescriptors.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
+#include <optional>
+#include <utility>
+
+namespace piano::a830::tex {
+
+// Operation projection of the canonical format rows. CX2's DirectFormats.inc
+// and tex::format_table stay the only format list; everything here derives
+// per-operation facts from those rows. FormatCaps carries no encoding of its
+// own beyond sp, rb and r2d, and 0xffff marks an absent hardware encoding
+// that permits lowering. The aspect mask is distinct from CX2's tex::Aspect
+// selector in DirectTextureIO.hpp and never redeclares it.
+
+enum class AspectMask : uint8_t { color = 1, depth = 2, stencil = 4 };
+
+enum class Path : uint8_t { none, native, shader, staged };
+
+struct FormatCaps {
+    Format key;
+    uint16_t viewClass, copyClass;
+    uint8_t bw, bh, bytes, aspects;
+    bool srgb, integer, swapRB, swizzleRB;
+    uint16_t sp, rb, r2d;
+    Path sample, filter, store, render, blend, blit;
+};
+
+// Aspect projection over the depth/stencil family. CX2's rows carry no aspect
+// column, so the split and packed depth/stencil formats are the only rows
+// whose mask differs from the color default. This classifies existing rows;
+// it is not a second format list.
+constexpr uint8_t aspect_of(Format format)
+{
+    switch (format) {
+    case Format::depth24_stencil8:
+    case Format::depth32_stencil8:
+        return uint8_t(AspectMask::depth) | uint8_t(AspectMask::stencil);
+    case Format::depth32_float:
+    case Format::depth16_unorm:
+        return uint8_t(AspectMask::depth);
+    case Format::stencil8:
+    case Format::x32_stencil8:
+    case Format::x24_stencil8:
+        return uint8_t(AspectMask::stencil);
+    default:
+        return uint8_t(AspectMask::color);
+    }
+}
+
+// The single derivation of operation facts from row facts. Genuine limits:
+// bytes fits uint8_t, block dimensions fit the 4-bit class fields (at most
+// 15; the largest blocked format is 12x12) and the view class carries at
+// most 31 bytes per block and 7 channels. swap is the CX2 linear swap code:
+// 0 none, 1 an R/B channel swap, 3 a full swizzle. Numeric class and transfer
+// function stay separate: srgb is the transfer function, integer the numeric
+// class. shader and staged are reserved for a defined conversion and are
+// never advertised for a missing fast path.
+constexpr FormatCaps project_caps(Format key, uint8_t bytes, uint16_t sp, uint16_t rb, uint16_t r2d,
+                                  uint8_t channels, uint8_t bw, uint8_t bh, Numeric numeric,
+                                  uint8_t swap) noexcept
+{
+    const bool integer = numeric == Numeric::Uint || numeric == Numeric::Sint || numeric == Numeric::Stencil;
+    // The CX2 buffer-only rule (FormatInfo::buffer_only): three-byte texel
+    // formats have no image layout, so no image sample, store or render path.
+    const bool buffer_only = bytes % 3 == 0;
+    const bool blocked = bw > 1 || bh > 1;
+    FormatCaps caps{};
+    caps.key = key;
+    caps.bw = bw;
+    caps.bh = bh;
+    caps.bytes = bytes;
+    caps.aspects = aspect_of(key);
+    caps.srgb = numeric == Numeric::Srgb;
+    caps.integer = integer;
+    caps.swapRB = swap == 1;
+    caps.swizzleRB = swap == 3;
+    caps.sp = sp;
+    caps.rb = rb;
+    caps.r2d = r2d;
+    // Raw copies move encoded bytes, so sRGB and XR pairs share the copy
+    // class. A view additionally depends on the channel count; the R/B swap
+    // stays in swapRB/swizzleRB because a raw reinterpretation preserves
+    // every original byte.
+    caps.copyClass = uint16_t(bytes) | uint16_t(bw) << 8 | uint16_t(bh) << 12;
+    caps.viewClass = uint16_t(bytes) | uint16_t(channels) << 5 | uint16_t(bw) << 8 | uint16_t(bh) << 12;
+    const bool sampleable = sp != 0xffff && !buffer_only;
+    caps.sample = sampleable ? Path::native : Path::none;
+    // Linear filtering is native for every non-integer format; integer
+    // formats have no native filter and no native blend.
+    caps.filter = sampleable && !integer ? Path::native : Path::none;
+    caps.store = rb != 0xffff && !buffer_only ? Path::native : Path::none;
+    caps.render = rb != 0xffff && !buffer_only &&
+                  (caps.aspects & (uint8_t(AspectMask::color) | uint8_t(AspectMask::depth)))
+                    ? Path::native
+                    : Path::none;
+    caps.blend = !integer && !buffer_only && (caps.aspects & uint8_t(AspectMask::color)) && !blocked &&
+                 numeric != Numeric::XR && rb != 0xffff
+                    ? Path::native
+                    : Path::none;
+    // Blocked formats route through the retained-shadow staging path; native
+    // block blits are added where the R2D support is proven.
+    caps.blit = blocked ? Path::staged : (buffer_only ? Path::none : Path::native);
+    return caps;
+}
+
+namespace caps_detail {
+
+template<std::size_t... Index>
+constexpr std::array<FormatCaps, sizeof...(Index)> build(std::index_sequence<Index...>)
+{
+    return {project_caps(format_table[Index].format,
+                         static_cast<uint8_t>(format_table[Index].bytes),
+                         static_cast<uint16_t>(format_table[Index].hw_format),
+                         static_cast<uint16_t>(format_table[Index].rb()),
+                         0xffff,
+                         static_cast<uint8_t>(format_table[Index].channels),
+                         static_cast<uint8_t>(format_table[Index].block_width),
+                         static_cast<uint8_t>(format_table[Index].block_height),
+                         format_table[Index].numeric,
+                         static_cast<uint8_t>(format_table[Index].swap))...};
+}
+
+} // namespace caps_detail
+
+// A derived projection of the canonical rows, not a second format list: every
+// entry comes from tex::format_table through project_caps. CX2's rows carry
+// no R2D encoding, so r2d stays 0xffff until a follow-up binds it.
+inline constexpr auto caps_table =
+    caps_detail::build(std::make_index_sequence<std::size(format_table)>{});
+
+constexpr const FormatCaps* caps(Format format) noexcept
+{
+    for (const auto& row : caps_table)
+        if (row.key == format)
+            return &row;
+    return nullptr;
+}
+
+// Bytes one row covers at a width, in 64-bit ceil division over blocks.
+constexpr uint64_t rowBytes(const FormatCaps& row, uint32_t width)
+{
+    const uint64_t blocks = (uint64_t(width) + row.bw - 1) / row.bw;
+    return blocks * row.bytes;
+}
+
+struct PlaneKey {
+    uint32_t surfaceCode;
+    uint8_t plane, aspect;
+};
+
+// physical carries the row's format; bits, lsb, xShift, yShift, channels,
+// numeric and map carry the caller's physical facts. numeric is the
+// tex::Numeric ordinal and map the tex::Swizzle ordinals of the component
+// order from the canonical surface mapping.
+struct Projection {
+    Format physical;
+    uint8_t bits, lsb, xShift, yShift, channels, numeric, map[4];
+};
+
+// Number of physical planes a surface code carries. The chroma codes keep one
+// luma and one chroma plane; every other code is single-plane.
+constexpr uint8_t plane_count(uint32_t surface_code)
+{
+    switch (surface_code) {
+    case '420v': case '420f': case 'NV12': case 'x420': case 'xf20': case 'P010': case 'P012':
+        return 2;
+    default:
+        return 1;
+    }
+}
+
+// Validate caller-supplied physical facts against the row's block geometry
+// and the selected aspect, and return the retained projection. bits and lsb
+// describe the component's valid bits and shift inside the plane container:
+// for a single-component plane the container is the whole block, and for
+// packed formats the bound is the block's total bits, because per-component
+// widths are inherent to the physical format and the plane facts are the
+// trailing optional ones. YUV range and matrix stay runtime arguments.
+constexpr std::optional<Projection> project(PlaneKey key, const FormatCaps& row, Projection facts) noexcept
+{
+    if (!key.aspect || (key.aspect & (key.aspect - 1)) || !(key.aspect & row.aspects))
+        return std::nullopt;
+    if (key.plane >= plane_count(key.surfaceCode))
+        return std::nullopt;
+    if (!facts.channels || facts.channels > 4)
+        return std::nullopt;
+    if (uint32_t(facts.bits) + facts.lsb > uint32_t(row.bytes) * 8)
+        return std::nullopt;
+    if (facts.numeric > 8)
+        return std::nullopt;
+    for (std::size_t index = 0; index < 4; ++index)
+        if (facts.map[index] > 5)
+            return std::nullopt;
+    return facts;
+}
+
+} // namespace piano::a830::tex
