@@ -182,6 +182,21 @@ for mode in $modes; do
         -o "$mode_dir/sharedevent-tests"
     "${run_env[@]}" "$mode_dir/sharedevent-tests"
 
+    echo "=== ws-sharedevent-verify-tests ($arch sanitize=$mode lib=$(basename "$(dirname "$(dirname "$(dirname "$lib_for_mode")")")")) ==="
+    xcrun clang++ "${flags[@]}" -DHAVE_PTHREAD -DHAVE_STRUCT_TIMESPEC "${includes[@]}" \
+        -I"$mode_dir" -I"$root/tooling/metal/direct-a830/render" \
+        -I"$root/out/direct-a830/mesa/include" -I"$root/out/direct-a830/mesa/src" \
+        -I"$root/out/direct-a830/mesa/src/freedreno/common" \
+        -I"$root/out/direct-a830/mesa/src/piano-direct-a830/piano" \
+        -I"$root/out/direct-a830/$arch/src/freedreno/registers/adreno" \
+        -Wexit-time-destructors -Werror=exit-time-destructors \
+        -x objective-c++ -fobjc-arc "$here/ws_sharedevent_verify_tests.mm" -x none \
+        "$mode_dir/direct-failure-accounting.o" "$mode_dir/DirectRenderMock.o" \
+        "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
+        -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation \
+        -o "$mode_dir/ws-sharedevent-verify-tests"
+    "${run_env[@]}" "$mode_dir/ws-sharedevent-verify-tests"
+
     echo "=== exit-safety-tests ($arch sanitize=$mode lib=$(basename "$(dirname "$(dirname "$(dirname "$lib_for_mode")")")")) ==="
     xcrun clang++ "${flags[@]}" "${includes[@]}" -Wexit-time-destructors -Werror=exit-time-destructors \
         -x objective-c++ -fobjc-arc "$here/exit_safety_tests.mm" -x none \
@@ -209,4 +224,4 @@ for mode in $modes; do
     "${run_env[@]}" "$part2_bundle/MacOS/exit-safety-part2-tests" \
         "$mode_dir/scratch" "${PIANO_EXIT_SAFETY_ITERS:-100}"
 done
-echo "PASS lazy-session-tests + failure-accounting-tests + pure-failure-accounting-tests + sharedevent-tests + exit-safety-tests + exit-safety-part2-tests ($modes)"
+echo "PASS lazy-session-tests + failure-accounting-tests + pure-failure-accounting-tests + sharedevent-tests + ws-sharedevent-verify-tests + exit-safety-tests + exit-safety-part2-tests ($modes)"
