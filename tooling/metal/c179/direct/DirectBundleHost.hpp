@@ -41,7 +41,10 @@ struct DirectHostFenceEvent {
     uint8_t timedOut = 0;
 };
 
-enum class DirectHostMode : unsigned { native, scanout, legacy, timeout, hold_fence, single_slot, two_slot, benchmark, no_rt, coherent_benchmark };
+enum class DirectHostMode : unsigned {
+    native, scanout, legacy, timeout, hold_fence, single_slot, two_slot, benchmark, no_rt, coherent_benchmark,
+    timeout_once, offline
+};
 enum class DirectHostOp : unsigned { compute = 1, blit = 2, render = 3 };
 
 extern "C" bool dmHostSetup(DirectHostMode mode, unsigned rejectOn, bool loss);

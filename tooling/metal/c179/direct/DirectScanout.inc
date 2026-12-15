@@ -90,6 +90,7 @@ void serveScanout(const NGPMode& mode)
                         return;
                     IOReturn result = kIOReturnError;
                     try {
+                        directResyncRender();
                         auto* pages = reinterpret_cast<void*>(frame.address);
                         // The display owns these pages through COMPLETE_SWAP.
                         auto source = importMetal(pages, frame.bytes, 0,
