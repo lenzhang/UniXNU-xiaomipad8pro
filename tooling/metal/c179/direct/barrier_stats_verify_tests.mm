@@ -24,7 +24,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <map>
+#include <spawn.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
