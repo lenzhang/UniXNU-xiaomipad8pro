@@ -359,10 +359,15 @@ static void testEventPortContract(id<MTLDevice> device)
 // setSignaledValue:, not through the Direct event timeline.
 @interface NAMHostForeignSharedEvent : NSObject <MTLSharedEvent> {
 @public
+    struct ForeignNotification {
+        uint64_t target;
+        dispatch_queue_t queue;
+        MTLSharedEventNotificationBlock block;
+    };
     std::mutex mutex;
     std::condition_variable changed;
     uint64_t value;
-    std::vector<std::pair<uint64_t, MTLSharedEventNotificationBlock>> notifications;
+    std::vector<ForeignNotification> notifications;
 }
 @property(nonatomic, weak) id<MTLDevice> device;
 @end
@@ -381,13 +386,13 @@ static void testEventPortContract(id<MTLDevice> device)
             return;
         value = next;
         for (auto it = notifications.begin(); it != notifications.end();) {
-            auto block = it->second;
-            const uint64_t reached = next;
-            if (it->first <= next)
-                it = notifications.erase(it);
-            else
+            if (it->target > next) {
                 ++it;
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ block(self, reached); });
+                continue;
+            }
+            auto block = it->block;
+            dispatch_async(it->queue, ^{ block(self, next); });
+            it = notifications.erase(it);
         }
     }
     changed.notify_all();
@@ -397,12 +402,12 @@ static void testEventPortContract(id<MTLDevice> device)
     if (!block)
         return;
     std::lock_guard lock(mutex);
+    auto queue = listener.dispatchQueue ?: dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
     if (target <= value) {
         const uint64_t reached = value;
-        dispatch_async(listener.dispatchQueue ?: dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
-                       ^{ block(self, reached); });
+        dispatch_async(queue, ^{ block(self, reached); });
     } else {
-        notifications.emplace_back(target, [block copy]);
+        notifications.push_back({target, queue, [block copy]});
     }
 }
 - (MTLSharedEventHandle*)newSharedEventHandle { return nil; }
@@ -496,6 +501,57 @@ static void testForeignEventEncoding(id<MTLDevice> device)
     require(wrapper.signaledValue >= 100, "foreign signal did not land on completion");
     require(failuresOf(FailureReason::command_buffer_failed) == 0, "foreign-event encoding failed a command buffer");
     puts("PASS foreign MTLSharedEvent: signal and wait encode without failing the buffer");
+}
+
+static void testForeignSharedEventWait(id<MTLDevice> device)
+{
+    id<MTLCommandQueue> consumer = [device newCommandQueue];
+    id<MTLCommandQueue> producer = [device newCommandQueue];
+    auto* event = [NAMHostForeignSharedEvent new];
+    auto source = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    auto destination = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    require(source && destination, "allocate foreign event blit buffers");
+    std::memset(source.contents, 0, 64);
+    std::memset(destination.contents, 0, 64);
+    auto encodeConsumer = [&](uint64_t value) {
+        auto buffer = [consumer commandBuffer];
+        [buffer encodeWaitForEvent:event value:value];
+        auto blit = [buffer blitCommandEncoder];
+        [blit copyFromBuffer:source sourceOffset:0 toBuffer:destination destinationOffset:0 size:64];
+        [blit endEncoding];
+        return buffer;
+    };
+    auto read = encodeConsumer(1);
+    [read commit];
+    [read waitUntilScheduled];
+
+    auto write = [producer commandBuffer];
+    auto blit = [write blitCommandEncoder];
+    [blit fillBuffer:source range:NSMakeRange(0, 64) value:0x5a];
+    [blit endEncoding];
+    [write encodeSignalEvent:event value:1];
+    [write commit];
+    [write waitUntilCompleted];
+    [read waitUntilCompleted];
+    require(write.status == MTLCommandBufferStatusCompleted && read.status == MTLCommandBufferStatusCompleted,
+            "cross-queue foreign shared event did not complete");
+    for (size_t i = 0; i < 64; ++i)
+        require(static_cast<const uint8_t*>(destination.contents)[i] == 0x5a,
+                "foreign shared event consumer copied before its producer signaled");
+
+    std::memset(destination.contents, 0, 64);
+    auto timedOut = encodeConsumer(2);
+    [timedOut commit];
+    [timedOut waitUntilCompleted];
+    require(timedOut.status == MTLCommandBufferStatusError &&
+            [timedOut.error.localizedDescription isEqualToString:@"Direct event wait timed out"],
+            "unsignaled foreign event did not report a timeout");
+    event.signaledValue = 2;
+    dispatch_sync(gDirectDeviceState->worker, ^{});
+    for (size_t i = 0; i < 64; ++i)
+        require(static_cast<const uint8_t*>(destination.contents)[i] == 0,
+                "expired foreign event wait executed its dependent blit");
+    puts("PASS foreign shared event: later queue produces before the copy, timeout skips the copy");
 }
 
 // ============================================================================
@@ -593,6 +649,7 @@ int main()
         testEventPortContract(device);
         testWindowServerReplay(device);
         testForeignEventEncoding(device);
+        testForeignSharedEventWait(device);
         testMisuseStillFails(device);
         puts("RESULT PASS");
         return 0;
