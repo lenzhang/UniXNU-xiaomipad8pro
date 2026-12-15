@@ -145,12 +145,14 @@ struct AwdlDataQueue {
   }
 };
 
-// Lightweight 16-slot (sa, seq_ctrl) retry dedup for 802.11 AWDL Data RX frames to awdl0.
+// Only a Retry can repeat a recent delivery in the same 802.11 sequence space.
 struct AwdlDataRxDedup {
   static constexpr uint32_t kSlots = 16u;
   struct Entry {
     uint8_t sa[6] = {};
     uint16_t seqCtrl = 0;
+    uint64_t seenMs = 0;
+    uint8_t tid = 0;
     bool valid = false;
   } slot[kSlots] = {};
   uint32_t cursor = 0;
@@ -161,11 +163,16 @@ struct AwdlDataRxDedup {
     cursor = 0;
   }
 
-  bool isDuplicate(const uint8_t sa[6], uint16_t seqCtrl)
+  bool isDuplicate(const uint8_t sa[6], uint16_t seqCtrl, uint8_t tid, bool retry, uint64_t nowMs)
   {
-    for (uint32_t i = 0; i < kSlots; ++i) {
-      if (slot[i].valid && slot[i].seqCtrl == seqCtrl && memcmp(slot[i].sa, sa, 6) == 0) return true;
+    if (retry) {
+      for (const auto &e : slot) {
+        if (e.valid && e.seqCtrl == seqCtrl && e.tid == tid && nowMs >= e.seenMs &&
+            nowMs - e.seenMs <= DpRxDedup::kWindowMs && memcmp(e.sa, sa, 6) == 0) return true;
+      }
     }
+    slot[cursor].seenMs = nowMs;
+    slot[cursor].tid = tid;
     memcpy(slot[cursor].sa, sa, 6);
     slot[cursor].seqCtrl = seqCtrl;
     slot[cursor].valid = true;
@@ -436,7 +443,9 @@ struct AwdlEngine {
       return false;
     }
     const uint16_t seqCtrl = uint16_t(frame[22] | (uint16_t(frame[23]) << 8));
-    if (dataRxDedup.isDuplicate(decapBuf + 6, seqCtrl)) {
+    // Decap validated a three-address header and the optional QoS control.
+    const uint8_t tid = (frame[0] & NW_IEEE80211_STYPE_QOS_DATA) ? (frame[24] & 15u) : 16;
+    if (dataRxDedup.isDuplicate(decapBuf + 6, seqCtrl, tid, (frame[1] & 0x08u) != 0, us / 1000)) {
       ++rxDataDedup;
       return false;
     }

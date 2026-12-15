@@ -552,6 +552,7 @@ static void dataDecapAndEscalation()
   CHECK(delivered.size() == 1 && delivered[0] == tcpSyn);
   CHECK(f->e.proto.stats.rx_data == 1 && nw_awdl_proto_is_escalated(&f->e.proto, 1002));
   // Retry with identical (sa, seq_ctrl) is dropped by AWDL data RX dedup.
+  dot11[1] |= 0x08;
   CHECK(!f->e.receiveData(dot11, uint32_t(dlen + 4), true, 1002100, ev));
   CHECK(delivered.size() == 1 && f->e.rxDataDedup == 1);
 
@@ -599,6 +600,20 @@ static void dataDecapAndEscalation()
   CHECK(f->e.proto.stats.rx_data_dropped == 1);
   CHECK(delivered.size() == 3);
 
+  // A fresh original may reuse a sequence immediately. A retry after idle also
+  // reaches the stack, then arms the cache for the next retry.
+  rfc[1] = 0;
+  CHECK(f->e.receiveData(rfc.data(), uint32_t(rfc.size()), false, 1006000, ev));
+  rfc[1] = 0x08;
+  CHECK(!f->e.receiveData(rfc.data(), uint32_t(rfc.size()), false, 1007000, ev));
+  qos[1] = 0x08;
+  qos[22] = rfc[22];
+  CHECK(f->e.receiveData(qos.data(), uint32_t(qos.size()), false, 1008000, ev));
+  qos[24] = 5;
+  CHECK(f->e.receiveData(qos.data(), uint32_t(qos.size()), false, 1009000, ev));
+  CHECK(!f->e.receiveData(qos.data(), uint32_t(qos.size()), false, 1010000, ev));
+  CHECK(delivered.size() == 6);
+
   // 5. 5 GHz escalation switches active chanseq & allows non-social 5 GHz channel (ch 36 = 5180 MHz) when permitted.
   pw_awdl_status st;
   f->e.status(st, 1002);
@@ -606,6 +621,11 @@ static void dataDecapAndEscalation()
   // Expiry after NW_AWDL_ESCALATION_HOLD_MS (1200 ms) reverts back to idle chanseq (slots 1, 9 == 0).
   f->e.status(st, 2300);
   CHECK(st.escalated == 0 && st.chanseq[1] == 0 && st.chanseq[9] == 0);
+  CHECK(f->e.receiveData(dot11, uint32_t(dlen + 4), true, 9000000, ev));
+  CHECK(!f->e.receiveData(dot11, uint32_t(dlen + 4), true, 9001000, ev));
+  dot11[1] &= ~0x08;
+  CHECK(f->e.receiveData(dot11, uint32_t(dlen + 4), true, 9002000, ev));
+  CHECK(delivered.size() == 8 && delivered.back() == tcpSyn);
   // Non-social 5 GHz channel 36 (5180 MHz) permitted when active in ChanList, blocked when DFS/passive.
   CHECK(AwdlEngine::permitted(5180, f->channels));
   f->channels.entry[1].info = kWmiChanInfoDfs;
