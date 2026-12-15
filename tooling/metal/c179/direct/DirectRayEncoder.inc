@@ -25,6 +25,14 @@
                                        : bvhView(engine.allocate(sizes.build_scratch_bytes));
         const auto input = directBuildView(build.input);
         const auto out = bvhView(target.placement->buffer);
+        [self.commandBuffer trackRange:[target directRange] write:true];
+        if (scratch)
+            [self.commandBuffer trackRange:[(NAMDirectBuffer*)scratch directRange].region(offset, sizes.build_scratch_bytes)
+                                     write:true];
+        if (build.input)
+            [self.commandBuffer trackRange:[build.input directRange] write:false];
+        if (build.indices)
+            [self.commandBuffer trackRange:[build.indices directRange] write:false];
         auto scene = std::make_shared<DirectScene>();
         scene->placement = target.placement;
         scene->top = build.top;
@@ -39,6 +47,7 @@
                 if (!ref || ref->top || (pool && pool != ref->placement->pool))
                     throw std::invalid_argument("Direct TLAS requires bottom-level structures in one GPU heap");
                 pool = ref->placement->pool;
+                [self.commandBuffer trackRange:ref->range() write:false];
                 const uint64_t address = ref->structure->gpu_resource_id();
                 std::memcpy(table.contents().data() + scene->children.size() * sizeof(address), &address, sizeof(address));
                 scene->children.push_back(std::move(ref));

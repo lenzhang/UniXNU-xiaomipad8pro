@@ -133,8 +133,9 @@ static void colorClear(piano_render_attachment& attachment, MTLClearColor color)
     }
 }
 
-static PassHandle makeRenderPass(id<MTLDevice> device, MTLRenderPassDescriptor* descriptor)
+static PassHandle makeRenderPass(NAMDirectCommandBuffer* commands, MTLRenderPassDescriptor* descriptor)
 {
+    auto device = commands.device;
     if (!descriptor || descriptor.visibilityResultBuffer || descriptor.rasterizationRateMap ||
         descriptor.imageblockSampleLength || descriptor.threadgroupMemoryLength ||
         descriptor.stencilAttachment.texture)
@@ -167,6 +168,9 @@ static PassHandle makeRenderPass(id<MTLDevice> device, MTLRenderPassDescriptor* 
         output.load = u32(input.loadAction);
         output.store = u32(input.storeAction);
         output.backing = [texture renderSurface:input.level slice:input.slice];
+        if (texture->backing)
+            [commands trackRange:[texture directRange].region(output.backing.memory.offset, mip.slice_bytes, pass.layers)
+                           write:true];
         if (input.resolveTexture) {
             auto* resolve = (NAMDirectTexture*)input.resolveTexture;
             verifyObject(resolve, [NAMDirectTexture class], device);
@@ -178,6 +182,8 @@ static PassHandle makeRenderPass(id<MTLDevice> device, MTLRenderPassDescriptor* 
             if (resolvedMip.width < pass.width || resolvedMip.height < pass.height)
                 throw std::invalid_argument("Direct resolve attachment is smaller than the render area");
             output.resolve = [resolve renderSurface:input.resolveLevel slice:input.resolveSlice];
+            [commands trackRange:[resolve directRange].region(output.resolve.memory.offset, resolvedMip.slice_bytes, pass.layers)
+                           write:true];
         }
     };
     for (NSUInteger i = 0; i < std::size(pass.colors); ++i) {
@@ -234,6 +240,9 @@ static PassHandle makeRenderPass(id<MTLDevice> device, MTLRenderPassDescriptor* 
     }
     auto* owned = (NAMDirectBuffer*)buffer;
     _buffers[stage][index] = owned;
+    // Graphics shader write masks are only resolved on the worker.
+    if (owned && offset < owned.length)
+        [self.commandBuffer trackRange:[owned directRange].region(offset, owned.length - offset) write:true];
     [self record:^(piano_render_encoder* encoder) {
         const auto view = owned ? [owned viewAt:offset length:0] : render::BufferView{};
         checkedRender(piano_render_set_buffer(encoder, stage, uint32_t(index),
@@ -289,6 +298,8 @@ static PassHandle makeRenderPass(id<MTLDevice> device, MTLRenderPassDescriptor* 
         return;
     }
     auto* owned = (NAMDirectTexture*)texture;
+    if (owned)
+        [self.commandBuffer trackRange:[owned directRange] write:false];
     [self record:^(piano_render_encoder* encoder) {
         piano_render_texture_desc desc{};
         if (owned) {
@@ -365,11 +376,10 @@ static PassHandle makeRenderPass(id<MTLDevice> device, MTLRenderPassDescriptor* 
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage
 {
-    (void)usage;
     if (resource && resource.device != self.device)
         [self fail:@"foreign Direct render resource"];
     else if (resource)
-        [self.commandBuffer retainResource:resource];
+        [self.commandBuffer retainResource:resource usage:usage];
 }
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages
 {
@@ -497,6 +507,11 @@ static PassHandle makeRenderPass(id<MTLDevice> device, MTLRenderPassDescriptor* 
                   indexBuffer:(id<MTLBuffer>)indices indexBufferOffset:(NSUInteger)offset instanceCount:(NSUInteger)instances
                     baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance
 {
+    if (count && instances && [indices isKindOfClass:NAMDirectBuffer.class]) {
+        const size_t element = type == MTLIndexTypeUInt16 ? 2 : 4;
+        if (offset <= indices.length && count <= (indices.length - offset) / element)
+            [self.commandBuffer trackRange:[(NAMDirectBuffer*)indices directRange].region(offset, count * element) write:false];
+    }
     [self record:^(piano_render_encoder* e) {
         if (!count || !instances)
             return;

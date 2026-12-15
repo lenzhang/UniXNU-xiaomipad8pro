@@ -31,6 +31,8 @@ struct DirectScene {
     std::vector<std::shared_ptr<const DirectScene>> children;
     bool top;
 
+    DirectRange range() const { return {placement->buffer.gpu_address(), 0, 0, placement->buffer.size()}; }
+
     void checkReady() const
     {
         if (placement->completed.lock() != structure)
@@ -48,6 +50,7 @@ using DirectSceneRef = std::shared_ptr<const DirectScene>;
 @end
 
 @implementation NAMDirectAccelerationStructure
+- (DirectRange)directRange { return {_placement->buffer.gpu_address(), 0, 0, self.size}; }
 - (NSUInteger)allocatedSize { return _placement->buffer.size(); }
 - (MTLResourceID)gpuResourceID { return {_placement->buffer.gpu_address()}; }
 @end
