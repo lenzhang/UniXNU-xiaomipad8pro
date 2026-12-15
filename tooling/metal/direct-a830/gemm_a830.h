@@ -636,9 +636,15 @@ gp_scalar_poly(struct gp_ctx *ctx, nir_scalar s)
    if (nir_scalar_is_alu(s)) {
       const nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(s.def));
       const unsigned comp = s.comp;
+      /* The instruction's source array is sized by the opcode's input count:
+       * a one- or two-input ALU has no src[2], and a one-input one has no
+       * src[1], so only the sources the opcode actually declares are read. */
+      const unsigned inputs = nir_op_infos[alu->op].num_inputs;
       nir_scalar sa = { alu->src[0].src.ssa, alu->src[0].swizzle[comp] };
-      nir_scalar sb = { alu->src[1].src.ssa, alu->src[1].swizzle[comp] };
-      nir_scalar sc = { alu->src[2].src.ssa, alu->src[2].swizzle[comp] };
+      nir_scalar sb = inputs > 1
+         ? (nir_scalar){ alu->src[1].src.ssa, alu->src[1].swizzle[comp] } : (nir_scalar){ NULL, 0 };
+      nir_scalar sc = inputs > 2
+         ? (nir_scalar){ alu->src[2].src.ssa, alu->src[2].swizzle[comp] } : (nir_scalar){ NULL, 0 };
       switch (alu->op) {
       case nir_op_iadd:
       case nir_op_isub: {
