@@ -43,7 +43,7 @@ struct DirectHostFenceEvent {
 
 enum class DirectHostMode : unsigned {
     native, scanout, legacy, timeout, hold_fence, single_slot, two_slot, benchmark, no_rt, coherent_benchmark,
-    timeout_once, offline
+    timeout_once, offline, discard_first_compute
 };
 enum class DirectHostOp : unsigned { compute = 1, blit = 2, render = 3 };
 
