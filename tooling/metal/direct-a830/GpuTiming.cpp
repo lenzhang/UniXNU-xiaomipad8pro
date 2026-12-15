@@ -107,9 +107,9 @@ void append_counter(std::vector<uint32_t>& output, uint64_t destination)
 
 bool instrument_endpoints(GpuRange samples, std::span<const uint32_t> primary,
                           std::span<const uint32_t> preamble, size_t max_words,
-                          std::vector<uint32_t>& output)
+                          std::vector<uint32_t>& output, std::span<const size_t> boundaries)
 {
-    if (!samples.contains(samples.address, 2 * sizeof(uint64_t), 8) || primary.empty())
+    if (!samples.contains(samples.address, 2 * sizeof(uint64_t) * (boundaries.size() + 1), 8) || primary.empty())
         return false;
     output.clear();
     auto rest = primary;
@@ -126,11 +126,20 @@ bool instrument_endpoints(GpuRange samples, std::span<const uint32_t> primary,
     }
     // Select BR before either destination is written. A profiled primary has
     // already inlined its preamble; an ordinary primary keeps its nested call.
-    append_counter(output, samples.address);
+    uint64_t destination = samples.address;
+    append_counter(output, destination);
+    for (const auto offset : boundaries) {
+        const auto* boundary = primary.data() + offset;
+        output.insert(output.end(), rest.data(), boundary);
+        rest = primary.subspan(offset);
+        append_completion_barrier(output);
+        append_counter(output, destination += sizeof(uint64_t));
+        append_counter(output, destination += sizeof(uint64_t));
+    }
     output.insert(output.end(), rest.begin(), rest.end());
     // REG_TO_MEM orders the microengine. Drain SP and cache work first.
     append_completion_barrier(output);
-    append_counter(output, samples.address + sizeof(uint64_t));
+    append_counter(output, destination + sizeof(uint64_t));
     output.push_back(pm4_pkt7_hdr(CP_WAIT_MEM_WRITES, 0));
     if (output.size() > max_words) {
         output.clear();
@@ -141,7 +150,7 @@ bool instrument_endpoints(GpuRange samples, std::span<const uint32_t> primary,
 
 bool instrument(unsigned mode, GpuRange samples, std::span<const uint32_t> primary,
                 std::span<const uint32_t> preamble, size_t max_words,
-                std::vector<uint32_t>& output, Batch& batch)
+                std::vector<uint32_t>& output, Batch& batch, std::span<size_t> boundaries)
 {
     if (!mode)
         return false;
@@ -171,6 +180,7 @@ bool instrument(unsigned mode, GpuRange samples, std::span<const uint32_t> prima
     // The preamble is normally a shared nested IB. Inline its validated
     // contents here so that each of its waits gets private destinations.
     Packet packet{};
+    const auto* original = primary.data();
     if (!read_packet(primary, packet) || packet.register_write || packet.id != CP_INDIRECT_BUFFER ||
         packet.payload.size() != 3 || packet.payload[2] != preamble.size())
         throw std::logic_error("missing compute preamble");
@@ -183,9 +193,14 @@ bool instrument(unsigned mode, GpuRange samples, std::span<const uint32_t> prima
     stamp(Point::start);
     bool running = false;
     size_t launches = 0;
-    for (auto stream : {preamble, primary}) {
+    for (const auto* part : {&preamble, &primary}) {
+        auto stream = *part;
         while (!stream.empty()) {
             const auto* begin = stream.data();
+            if (part == &primary && !boundaries.empty() && begin == original + boundaries.front()) {
+                boundaries.front() = output.size();
+                boundaries = boundaries.subspan(1);
+            }
             if (!read_packet(stream, packet))
                 throw std::logic_error("invalid packet in timing stream");
             const auto op = packet.register_write ? UINT32_MAX : packet.id;

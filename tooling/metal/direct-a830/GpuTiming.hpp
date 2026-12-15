@@ -26,18 +26,22 @@ double correlated_seconds(ClockSample, uint64_t gpu_tick);
 // Always-on Metal endpoints are independent of the opt-in profiler below.
 // The profiler's packets and sample layout stay unchanged; endpoint
 // instrumentation adds its own begin/end samples and completion ordering.
-constexpr size_t endpoint_words = 12;
+constexpr size_t endpoint_words = 12, boundary_words = 11;
 bool instrument_endpoints(GpuRange samples, std::span<const uint32_t> primary,
                           std::span<const uint32_t> preamble, size_t max_words,
-                          std::vector<uint32_t>& output);
+                          std::vector<uint32_t>& output, std::span<const size_t> boundaries = {});
 
 struct SubmitTiming {
-    std::atomic<uint64_t> begin{0}, end{0}, host_end{0};
+    struct Ticks { uint64_t begin, end; };
+    std::array<Ticks, max_compute_depth> ticks{};
+    unsigned active = 0;
+    uint64_t host_end = 0;
     std::atomic<bool> completed{false};
 };
 struct TimedSubmission {
     Fence fence;
     std::shared_ptr<SubmitTiming> timing;
+    unsigned logical = 0;
 };
 struct SubmissionTimes {
     uint64_t begin, end, host_end;
@@ -46,7 +50,8 @@ struct SubmissionTimes {
 // A timed fence keeps its endpoint record alive after the engine ring slot is
 // recycled. The engine publishes values only after verified fence retirement.
 TimedSubmission submit(Engine&, std::span<const Engine::Batch::Dispatch>,
-                       std::span<const Engine::Batch::Blit>, size_t first_dispatch);
+                       std::span<const Engine::Batch::Blit>, size_t first_dispatch,
+                       std::span<const size_t> logical_starts = {});
 std::optional<SubmissionTimes> timestamps(const TimedSubmission&);
 
 struct EndpointRecords {
@@ -54,7 +59,7 @@ struct EndpointRecords {
 
     void append(const TimedSubmission& submission) noexcept
     {
-        if (!submission.timing)
+        if (!submission.timing || !(submission.timing->active & (1u << submission.logical)))
             return;
         if (!first.timing)
             first = submission;
@@ -80,7 +85,7 @@ struct Batch {
 // Re-encode only a validated primary. On capacity exhaustion leave it untouched.
 bool instrument(unsigned mode, GpuRange samples, std::span<const uint32_t> primary,
                 std::span<const uint32_t> preamble, size_t max_words,
-                std::vector<uint32_t>& output, Batch& batch);
+                std::vector<uint32_t>& output, Batch& batch, std::span<size_t> boundaries = {});
 
 struct Row {
     uint64_t launches = 0, pipelined = 0, ticks = 0, drain = 0, issue = 0;

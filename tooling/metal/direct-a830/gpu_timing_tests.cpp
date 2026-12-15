@@ -193,6 +193,51 @@ static void composed_primary(std::span<const uint32_t> spirv, unsigned mode)
     }
 }
 
+static void logical_endpoints(std::span<const uint32_t> spirv)
+{
+    constexpr std::array<uint64_t, 10> ticks{10, 20, 23, 39, 50, 60, 70, 80, 90, 100};
+    MockPm4Stats stats;
+    auto io = make_counting_mock({.max_jobs = 1, .execute_endpoints = true, .endpoint_ticks = ticks}, stats);
+    Engine engine(io, {UINT64_C(0x101000000), 128 << 20});
+    const auto pipeline = engine.compile(spirv);
+    Engine::Batch::Dispatch a{.pipeline = pipeline, .groups = {1, 1, 1}};
+    for (unsigned i = 0; i < 3; ++i)
+        a.bindings.push_back({i, engine.allocate(16), 0, 16});
+    auto b = a;
+    b.barrier_before = true;
+    auto empty = b;
+    empty.groups = {};
+    const std::array work{a, empty, b};
+    const auto joined = timing::submit(engine, work, {}, 0, std::array<size_t, 2>{1, 2});
+    const timing::TimedSubmission hole{joined.fence, joined.timing, 1};
+    const timing::TimedSubmission last{joined.fence, joined.timing, 2};
+    CHECK(!timing::timestamps(joined) && !timing::timestamps(last) && stats.ibs == 1);
+    // One busy suffix transparently retires the joined prefix.
+    const auto suffix = timing::submit(engine, std::span(work).last(1), {}, 2);
+    CHECK(engine.queue_stats().backpressure == 1 && !timing::timestamps(suffix));
+    const auto firstTimes = timing::timestamps(joined);
+    const auto lastTimes = timing::timestamps(last);
+    CHECK(firstTimes && firstTimes->begin == 10 && firstTimes->end == 20);
+    CHECK(lastTimes && lastTimes->begin == 23 && lastTimes->end == 39);
+    CHECK(!timing::timestamps(hole));
+
+    auto invalid = a;
+    invalid.bindings.clear();
+    bool rejected = false;
+    try {
+        timing::submit(engine, std::span(&invalid, 1), {}, 0);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    CHECK(rejected && stats.ibs == 2 && engine.wait(suffix.fence));
+    const auto suffixTimes = timing::timestamps(suffix);
+    CHECK(suffixTimes && suffixTimes->begin == 50 && suffixTimes->end == 60);
+    auto prefix = timing::submit(engine, std::span(&a, 1), {}, 0);
+    auto marked = timing::submit(engine, std::span(&b, 1), {}, 1);
+    CHECK(stats.ibs == 4 && engine.wait(marked.fence));
+    CHECK(timing::timestamps(prefix)->end == 80 && timing::timestamps(marked)->begin == 90);
+}
+
 static void clock_correlation()
 {
     const auto transient = make_mock({.execute_endpoints = true, .timestamp_error = kIOReturnIOError,
@@ -308,6 +353,7 @@ int main(int argc, char** argv)
         if (argc == 5) {
             CHECK(std::string_view(argv[4]) == "composition");
             composed_primary(read_spirv(argv[1]), mode);
+            logical_endpoints(read_spirv(argv[1]));
             return 0;
         }
         packets();
