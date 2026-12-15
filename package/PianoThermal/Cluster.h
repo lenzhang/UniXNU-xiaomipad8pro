@@ -4,10 +4,10 @@
 //
 // The cluster's sensors are the zones with a CPU cooling map in the stock DT: cpu-0-* (tsens0 sensors 1..12) cool cpu0's policy,
 // cpu-1-* (tsens1 sensors 1..4) cpu6's (cpuss-* are monitoring only). Each sensor counts against the CPU ceiling (piano-cpufreq-hot,
-// default 95 C) but never above its own zone's stock passive trip (105 C or 118 C), with the release point
+// selected by the power-state knob row) capped at its own zone's stock passive trip (105 C or 118 C), with the release point
 // piano-cpufreq-release (default 5 C under the ceiling; with the stock trips each zone's hysteresis, 5 or 8 C), and against the
 // critical threshold (125 C - piano-thermal-margin, or piano-cpufreq-cut). hotDeci 0 is the stock trips (the old behaviour).
-// With the proportional junction loop (ProportionalJunction.h, the default) the Governor reads only hottestDeci, valid and cut from
+// With the optional proportional junction loop (ProportionalJunction.h) the Governor reads only hottestDeci, valid and cut from
 // this input and its thresholds from clusterJunctionStages(); the trip / release excesses drive the step-wise ladder.
 // Ubuntu's history: one prime-core load heats a zone at ~200 C/s, so Linux polls these zones every 10 ms while passive;
 // PianoThermal's poll tiers are pollTier() below.

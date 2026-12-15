@@ -19,7 +19,7 @@
 //   step_wise ladder (Cluster.h) per poll on the trend of hottestDeci against the previous call: tripped is set at
 //   hotExcessDeci >= 0 (piano-cpufreq-hot, 105 C on AC or in battery High Power and 95 C otherwise by default;
 //   never above a zone's stock passive trip, 105/118 C; 0 = stock trips)
-//   and cleared only when under the release point (87 C full-OPP, 92 C cool recovery) and falling (limit -> top). At/over the
+//   and cleared only when under the active release point and falling (limit -> top). At/over the
 //   trip: first crossing, unknown trend, rising, or >= trip + 5 C backstop -> one level down; falling -> one level up (never
 //   above top-1); stable -> hold. Tripped under the trip: falling -> one level up to top (in band) or clear (under release);
 //   rising/stable -> hold. Not tripped -> top. At most one level per call; invalid reading or cut -> slowest at once, tripped.

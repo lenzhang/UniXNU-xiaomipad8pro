@@ -1115,13 +1115,13 @@ The owner's direction of 2026-11-29 13:3x: macOS draws more power than Android, 
 comfort limits as long as the hardware temperatures stay safe. `Envelope.h` (portable, host tests `envelope_host`) replaces the
 stock skin steps of §14/§15 as the limiting skin curve; the silicon rules stay as they are.
 
-- **Junction**. `piano-cpufreq-hot` defaults to 105 °C (since 2026-12-15; 95 °C before), accepts explicit 40–105 °C settings, and uses the stock 105/118 °C DT
-  passive trips when set to `0`. In High Power with `perf=1`, `fullopp=1`, the safety-envelope policy, valid skin under 40.5 °C
-  and a normal battery, the governor recovers one OPP per configured recovery interval below 92 °C. That 92 °C release applies
-  with the stock trips or a `piano-cpufreq-hot` ceiling of at least 95 °C, 3 °C above it; an explicit 93 or 94 °C ceiling keeps the
+- **Junction**. `piano-cpufreq-hot` defaults to 105 °C on AC and in battery High Power, and to 95 °C otherwise. Explicit settings
+  accept 40–105 °C, and `0` selects the stock 105/118 °C DT passive trips. In High Power with `perf=1`, `fullopp=1`, the
+  safety-envelope policy, valid skin under 40.5 °C and a normal battery, the ladder clears on a falling poll below 92 °C.
+  That 92 °C release applies with the stock trips or a `piano-cpufreq-hot` ceiling of at least 95 °C, 3 °C above it. An explicit 93 or 94 °C ceiling keeps the
   ordinary release (5 °C under the ceiling, or `piano-cpufreq-release`), never recovering under its own step-down point. An explicit
   `piano-cpufreq-fullopp-release` also takes priority. `machdep.piano_cpufreq_state` reports whether the 92 °C release is
-  selected as `cool_recovery`. Changing the selection resets the recovery timer. Emergency trips remain in force.
+  selected as `cool_recovery`. Emergency trips remain in force.
   Why 105 °C (2026-12-15): Android's live `cpu-1-*` zones carry passive trips 95/105/120 °C and the stock system runs at
   104–105 °C under sustained load (never above 105.5 °C); our TSENS `PT_CPU105` zones are passive 105, hot 120, critical 125 °C.
   The step-down backstop (hot + 5 = 110 °C) stays 10 °C under the hot trip and 15 °C under critical. On the installed line the
@@ -1176,7 +1176,7 @@ stock skin steps of §14/§15 as the limiting skin curve; the silicon rules stay
 | 4 | First evaluation over threshold steps down one cooling state regardless of trend (`gov_step_wise.c:46-51`) | First trip crossing or unknown trend at/over trip steps one level down (`Governor.h:510-516`) | same | Kept |
 | 5 | Throttled and rising steps down one state per poll (`gov_step_wise.c:53-55`) | At/over trip (`hotExcessDeci >= 0`) and rising: one level down per poll, no 50 ms minimum; tripped under the trip and rising: hold (`Governor.h:512-516`) | different | Adopted over trip; hold under trip (deliberate: trip stays the bound under bursty light load) |
 | 5b | None in `step_wise` (Android relies on LMh and a 105 °C daemon trip behind it) | Backstop at `hotExcessDeci >= 50` (trip + 5 °C): one level down per poll regardless of trend (`Governor.h:512-516`) | missing | Added (prevents sensor noise stalling above the trip; never stacks with row 5) |
-| 6 | Throttled and falling steps up one state per poll while keeping at least one state of throttling (`gov_step_wise.c:63-66`) | Tripped and falling (at/over release): one level up per poll, capped at `top - 1` at/over the trip and up to `top` under the trip (`Governor.h:517-523,:532-537`) | missing | Adopted; band rises to `top` (deliberate: plateaus under 95 °C stay uncapped; release point only clears tripped) |
+| 6 | Throttled and falling steps up one state per poll while keeping at least one state of throttling (`gov_step_wise.c:63-66`) | Tripped and falling (at/over release): one level up per poll, capped at `top - 1` at/over the trip and up to `top` under the trip (`Governor.h:517-523,:532-537`) | missing | Adopted; the band can rise to `top`, while the release point clears the tripped state |
 | 7 | Throttled and stable holds (`gov_step_wise.c:76`) | Tripped and stable holds (`Governor.h:509-537`) | different | Adopted |
 | 8 | Below threshold and falling clears the cap at once (`gov_step_wise.c:67-73`) | Tripped, `releaseExcessDeci < 0`, and falling: restore `top` and clear tripped at once (`Governor.h:526-531`) | different | Adopted (replaces `riseMs` cool dwell and bridge band) |
 | 9 | Below threshold and rising/stable keeps target (`gov_step_wise.c:76`) | Tripped, under release, rising/stable/unknown: hold until the next falling poll clears (`Governor.h:526-531`) | different | Adopted |

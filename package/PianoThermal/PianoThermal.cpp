@@ -34,10 +34,10 @@
 // ladder on three pad2 images, Step 3.6.30-32; live as root's machdep.piano_cpufreq_prop_junction) the step-wise ladder below; with 1
 // the 4-stage proportional closed loop of ProportionalJunction.h on the hottest cpu-* zone (full speed under 95 C, a linear
 // per-mille ceiling through Fair / Serious / Critical to 104.5 C, the hard-clamp OPP from there; the thresholds move with
-// piano-cpufreq-hot, the Critical ceiling is shared by both clusters); the step-wise ladder (Cluster.h, Android's step_wise shape): one level down per
-// 50 ms or fast poll interval, whichever is longer, while any cpu-* sensor of the cluster is at piano-cpufreq-hot (default 105 C,
-// c17.2 governance; never above the zone's stock passive trip; 0 = the stock trips), independent of the piano-thermal mode.
-// machdep.piano_cpufreq_hot accepts 85..105 C from root. The critical cut still applies immediately in both.
+// piano-cpufreq-hot, the Critical ceiling is shared by both clusters). The step-wise ladder (Governor.h) takes at most one step
+// per poll: down on crossing the trip, rising above it, or reaching the +5 C backstop, and up when falling within the tripped band.
+// A falling sample below release clears the limit. The hot row is 105 C on AC and battery High Power, 95 C otherwise, bounded by
+// each zone's stock passive trip. A boot value of 0 uses the stock trips. The critical cut applies immediately in both controllers.
 // piano-cpufreq >= 1 implies the level 1 readout (its thermal input). An opt-in CPU bandwidth vote goes through
 // the shared APPS RPMh voter (PianoCpuIcc.cpp).
 // Suspend hooks (piano_thermal_suspend_prepare/finish, below): the threshold interrupt masks across system suspend, the only TSENS
@@ -363,9 +363,8 @@ void readArgs()
   gArgs.clockMs = clampU(bootArg("piano-thermal-clock-ms", 100), 5, 100);
   gArgs.gpuMhz = clampU(bootArg("piano-thermal-gpu-mhz", 160), 100, 1100);   // the GPU ceiling at passive (160: the A830's floor)
   // The cluster thermal limit's thresholds (Cluster.h): the ceiling piano-cpufreq-hot, absolute degrees C for every cpu-* zone,
-  // default 105 C (2026-12-15, the owner's keep-what-scores rule: Android's own second passive trip and operating point, GB7.1 SC
-  // +4.5 % over 95 C on the installed line; the backstop moves to 110 C, hot 120 / critical 125 C unchanged), with each zone's DT
-  // passive trip (105 C or 118 C) as its upper bound. Zero uses the DT trips and hysteresis.
+  // from the power-state knob row (105 C on AC and battery High Power, 95 C otherwise), with each zone's DT passive trip
+  // (105 C or 118 C) as its upper bound. Zero uses the DT trips and hysteresis.
   // The release point is piano-cpufreq-release (default: 5 C under a configured ceiling). The critical point is 125 C - margin
   // unless piano-cpufreq-cut is given.
   readCpuKnobs();
