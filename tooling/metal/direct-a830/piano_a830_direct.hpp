@@ -218,6 +218,10 @@ struct Sampler {
     SamplerAddress address_s = SamplerAddress::clamp_to_edge;
     SamplerAddress address_t = SamplerAddress::clamp_to_edge;
     bool normalized_coordinates = true;
+    SamplerAddress address_r = SamplerAddress::clamp_to_edge;
+    unsigned mip_filter = 0;
+    float min_lod = 0, max_lod = 4095.0f / 256;
+    unsigned max_anisotropy = 1;
 };
 
 struct TextureBinding {

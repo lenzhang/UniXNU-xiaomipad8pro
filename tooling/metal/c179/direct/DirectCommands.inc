@@ -1083,7 +1083,7 @@ static piano_render_sampler_desc samplerState(MTLSamplerDescriptor* desc, float 
 static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, float max)
 {
     const auto state = samplerState(desc, min, max);
-    if (state.max_anisotropy > 1 || state.depth_compare != MTLCompareFunctionNever ||
+    if (state.max_anisotropy > 16 || state.depth_compare != MTLCompareFunctionNever ||
         state.mip_filter > 2)
         throw std::invalid_argument("unsupported Direct compute sampler state");
     native::Sampler sampler;
@@ -1096,6 +1096,11 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
     };
     sampler.address_s = address(state.s);
     sampler.address_t = address(state.t);
+    sampler.address_r = address(state.r);
+    sampler.mip_filter = state.mip_filter;
+    sampler.max_anisotropy = state.max_anisotropy;
+    sampler.min_lod = state.mip_filter ? state.min_lod : 0;
+    sampler.max_lod = state.max_lod;
     sampler.normalized_coordinates = state.normalized_coordinates;
     return sampler;
 }
@@ -1204,7 +1209,8 @@ static void directArgumentResources(native::Engine::Batch::Dispatch&, NSSet*, na
 }
 - (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index
 {
-    [self setSamplerState:sampler lodMinClamp:0 lodMaxClamp:0 atIndex:index];
+    auto desc = [sampler isKindOfClass:NAMDirectSampler.class] ? ((NAMDirectSampler*)sampler).descriptor : nil;
+    [self setSamplerState:sampler lodMinClamp:desc.lodMinClamp lodMaxClamp:desc.lodMaxClamp atIndex:index];
 }
 - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained[])samplers withRange:(NSRange)range
 {
