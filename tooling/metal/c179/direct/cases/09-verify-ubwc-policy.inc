@@ -173,18 +173,20 @@ static void dm09(id<MTLDevice> device, char** argv)
     require(!isUbwc(tiny) && !hasFlags(tiny), "sub-threshold width silently downgrades to linear");
 
     // Heap-placed and buffer-backed textures stay non-UBWC.
-    auto* heapDesc = [MTLHeapDescriptor new];
-    heapDesc.size = 4 * 1024 * 1024;
-    heapDesc.type = MTLHeapTypePlacement;
-    auto heap = [device newHeapWithDescriptor:heapDesc];
     auto* placedDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                                           width:128 height:128 mipmapped:NO];
     placedDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     placedDesc.storageMode = storage;
-    auto placed = [heap newTextureWithDescriptor:placedDesc offset:0 alignment:65536];
+    const auto placement = [device heapTextureSizeAndAlignWithDescriptor:placedDesc];
+    auto* heapDesc = [MTLHeapDescriptor new];
+    heapDesc.storageMode = storage;
+    heapDesc.type = MTLHeapTypePlacement;
+    heapDesc.size = placement.size + placement.align;
+    auto heap = [device newHeapWithDescriptor:heapDesc];
+    auto placed = [heap newTextureWithDescriptor:placedDesc offset:placement.align];
     require(placed != nil && !isUbwc(placed) && !hasFlags(placed), "heap-placed texture is not UBWC");
     auto backing = [device newBufferWithLength:128 * 128 * 4 options:shared];
-    auto bufferTexture = [device newTextureWithDescriptor:placedDesc buffer:backing bytesPerRow:128 * 4];
+    auto bufferTexture = [backing newTextureWithDescriptor:placedDesc offset:0 bytesPerRow:128 * 4];
     require(bufferTexture != nil && !hasFlags(bufferTexture), "buffer-backed texture is not UBWC");
 
     // IOSurface imports stay linear (WindowServer/CA read them directly).
@@ -223,5 +225,3 @@ static void dm09(id<MTLDevice> device, char** argv)
 
     printf("dm-09: UBWC policy verified for private/Shared color textures and every ineligible class.\n");
 }
-
-} // namespace
