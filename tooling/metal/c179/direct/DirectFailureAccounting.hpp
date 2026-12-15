@@ -29,6 +29,7 @@ enum class FailureReason : uint32_t {
 };
 
 inline constexpr size_t kFailureReasonCount = static_cast<size_t>(FailureReason::count);
+inline constexpr size_t kFailureKeyLimit = 64;
 inline constexpr uint64_t kFailureSummaryIntervalNs = 10'000'000'000ULL;
 
 struct FailureLogEvent {
@@ -49,9 +50,9 @@ const char *heap_type_name(uint64_t heap_type) noexcept;
 
 void classify_variant_failure(const char *what, char *out, size_t cap) noexcept;
 
-// Lock-free hot path: updates atomic counters, logs first occurrence at FAULT
-// level to com.unixnu.piano.direct / failure, and emits a rate-limited summary
-// (<= 1 per 10 s, only when counts changed). Performs no heap allocation.
+// Counts all refusals and logs milestones for up to kFailureKeyLimit distinct
+// (reason, site, cause) keys. The first of each reason uses FAULT. The existing
+// rate-limited process summary includes events beyond the key limit.
 void record_failure(FailureReason reason, const char *detail) noexcept;
 // The missing-selector logger owns diagnostics for forwarded invocations.
 void count_forwarded_selector() noexcept;
@@ -62,6 +63,7 @@ uint64_t total_failure_count() noexcept;
 
 // Formats "direct_failures=<total>[ <reason>=<count>...]" into buf.
 size_t format_failure_stats(char *buf, size_t cap) noexcept;
+size_t format_iosurface_refusal_stats(char *buf, size_t cap) noexcept;
 void print_failure_stats(FILE *stream) noexcept;
 
 // Host-test hooks (nullptr restores the default monotonic clock and os_log only).

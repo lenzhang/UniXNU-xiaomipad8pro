@@ -9,7 +9,7 @@
 //      the command buffer with MTLCommandBufferErrorDomain + reason, 0 Vulkan
 //      dispatches, exact-once counting, first-occurrence FAULT log once,
 //      10 s summary rate limit, PIANO_METAL_DIRECT_STATS stderr line, and
-//      multi-threaded TSan-clean lock-free counter updates.
+//      multi-threaded TSan-clean counter updates.
 //   2. -DPIANO_TEST_PURE_DIRECT: includes DirectMetal.mm directly over a mock
 //      transport/DirectRenderEngine to exercise every pure Direct device path
 //      (open failure, heap/buffer/texture/AS creation refusals, selector
@@ -227,9 +227,64 @@ std::string runChildCaptureStderr(const std::vector<std::string> &args,
     return captured;
 }
 
+void testDistinctFailureKeys()
+{
+    constexpr auto reason = FailureReason::creation_texture_refused;
+    reset_failure_accounting_for_tests();
+    gLogCapture.clear();
+    set_failure_test_hooks(&testClockNowNs, &testLogSink);
+
+    for (unsigned i = 1; i <= 10001; ++i) {
+        char detail[256];
+        std::snprintf(detail, sizeof(detail),
+                      "op=newTextureIOSurface fourcc=%s surface=%u bpr=64 alloc=64 plane=0 detail=short by %u at 0x%x",
+                      i == 1 ? "BGRA" : "RGhA", i, i, i);
+        record_failure(reason, detail);
+    }
+    record_failure(reason, "op=newTextureIOSurface fourcc=BGRA plane=1 detail=missing plane 1");
+    record_failure(reason, "op=buffer_newTexture detail=short by 5 at 0xff");
+    require(gLogCapture.events.size() == 7, "detail numbers or descriptor fields split a key");
+    const uint64_t milestones[] = {1, 10, 100, 1000, 10000, 1, 1};
+    for (size_t i = 0; i < std::size(milestones); ++i)
+        require(gLogCapture.events[i].count == milestones[i], "wrong per-key milestone");
+    require(gLogCapture.faultCount(reason) == 1, "only the first reason may log a fault");
+    requireContains(gLogCapture.events.front().message, "fourcc=BGRA surface=1 bpr=64 alloc=64 plane=0",
+                    "first log preserves descriptor and IOSurface details");
+    requireContains(gLogCapture.events[1].message, "surface=10", "milestone preserves current detail");
+    char census[2048];
+    piano::direct::format_iosurface_refusal_stats(census, sizeof(census));
+    requireContains(census, "BGRA=2 RGhA=10000", "exact fourcc counts across keys and milestones");
+
+    reset_failure_accounting_for_tests();
+    gLogCapture.clear();
+    for (size_t i = 0; i < piano::direct::kFailureKeyLimit + 5; ++i) {
+        char detail[128];
+        std::snprintf(detail, sizeof(detail), "site=placement_%zu detail=invalid range 32", i);
+        record_failure(reason, detail);
+    }
+    for (unsigned i = 0; i < 9; ++i)
+        record_failure(reason, "site=placement_0 detail=invalid range 64");
+    require(gLogCapture.events.size() == piano::direct::kFailureKeyLimit + 1, "distinct key cap was not enforced");
+    require(gLogCapture.events.back().count == 10, "old key stopped counting at capacity");
+    require(failure_count(reason) == piano::direct::kFailureKeyLimit + 14, "overflow events lost from totals");
+    set_failure_test_hooks(nullptr, nullptr);
+    std::cout << "PASS refusal keys, milestones, capacity and IOSurface census\n";
+}
+
 } // namespace
 
-#ifndef PIANO_TEST_PURE_DIRECT
+#if defined(PIANO_TEST_FAILURE_KEYS_ONLY)
+int main()
+{
+    try {
+        testDistinctFailureKeys();
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: " << error.what() << "\n";
+        return 1;
+    }
+}
+#elif !defined(PIANO_TEST_PURE_DIRECT)
 
 // ============================================================================
 // Mode 1: Hybrid compute path + core accounting + rate-limit + TSan stress
@@ -1223,6 +1278,7 @@ int main(int argc, char **argv)
             testHybridFallbacksBecomeHardErrors(vectorAddAir, texturesAir, rtAir);
             testSummaryRateLimitAndFormat();
             testConcurrentCountersTSan();
+            testDistinctFailureKeys();
 
             // Verify PIANO_METAL_DIRECT_STATS=1 stderr line via spawned child.
             const std::string stderrOut = runChildCaptureStderr(
@@ -1445,7 +1501,7 @@ static void testPureDirectPaths(NSData *vectorAddAir)
         auto *d3d = [MTLTextureDescriptor new];
         d3d.textureType = MTLTextureType3D;
         d3d.pixelFormat = MTLPixelFormatRGBA8Unorm;
-        d3d.width = 8;
+        d3d.width = 4096;
         d3d.height = 8;
         d3d.depth = 4;
         d3d.usage = MTLTextureUsageShaderRead;
@@ -1455,7 +1511,7 @@ static void testPureDirectPaths(NSData *vectorAddAir)
         requireContains(gLogCapture.firstFaultMessage(FailureReason::creation_texture_refused),
                         "type=3d", "texture detail");
 
-        auto *badFmt = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth24Unorm_Stencil8
+        auto *badFmt = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormat(160)
                                                                           width:16 height:16 mipmapped:NO];
         require([device newTextureWithDescriptor:badFmt] == nil, "unsupported pixel format accepted");
         require(failure_count(FailureReason::creation_texture_refused) == 2, "bad format not counted once");
@@ -1624,6 +1680,7 @@ int main(int argc, char **argv)
             require(vectorAddAir && vectorAddAir.length > 0, "missing vector_add.metallib");
 
             testPureDirectPaths(vectorAddAir);
+            testDistinctFailureKeys();
 
             const std::string stderrOut = runChildCaptureStderr(
                 {argv[0], "--pure-stats-child"},

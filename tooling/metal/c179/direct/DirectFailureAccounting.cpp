@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 #include "DirectFailureAccounting.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
+#include <os/lock.h>
 #include <os/log.h>
 #include <time.h>
 
@@ -32,6 +35,18 @@ constexpr const char *kReasonNames[kFailureReasonCount] = {
 
 static_assert(sizeof(kReasonNames) / sizeof(kReasonNames[0]) == kFailureReasonCount);
 
+struct FailureKey {
+    FailureReason reason = FailureReason::count;
+    char site[128]{};
+    char cause[512]{};
+    uint64_t count = 0;
+};
+
+struct IOSurfaceRefusals {
+    char fourcc[5]{};
+    uint64_t count = 0;
+};
+
 struct AccountingState {
     std::array<std::atomic<uint64_t>, kFailureReasonCount> counts{};
     std::atomic<uint64_t> total_events{0};
@@ -39,6 +54,11 @@ struct AccountingState {
     std::atomic<uint64_t> last_summary_ns{0};
     std::atomic<FailureClockFn> clock_hook{nullptr};
     std::atomic<FailureLogSinkFn> sink_hook{nullptr};
+    os_unfair_lock key_lock = OS_UNFAIR_LOCK_INIT;
+    std::array<FailureKey, kFailureKeyLimit> keys{};
+    std::array<IOSurfaceRefusals, kFailureKeyLimit> surfaces{};
+    uint64_t surface_overflow = 0;
+    bool report_surfaces_at_exit = false;
 };
 
 // Process-lifetime singleton with trivial atomics; explicitly marked no_destroy
@@ -73,6 +93,111 @@ void copy_sanitized(char *dst, size_t cap, const char *src) noexcept
         dst[out] = (c < 0x20 || c == 0x7f) ? ' ' : static_cast<char>(c);
     }
     dst[out] = '\0';
+}
+
+const char* field(const char* line, const char* name) noexcept
+{
+    const size_t length = std::strlen(name);
+    for (const char* p = line; (p = std::strstr(p, name)); p += length) {
+        if ((p == line || p[-1] == ' ') && p[length] == '=')
+            return p + length + 1;
+    }
+    return nullptr;
+}
+
+void copy_token(char* out, size_t cap, const char* token) noexcept
+{
+    if (!token)
+        token = "";
+    const size_t length = std::min(cap - 1, std::strcspn(token, " "));
+    std::memcpy(out, token, length);
+    out[length] = '\0';
+}
+
+bool decimal(char c) noexcept { return c >= '0' && c <= '9'; }
+bool hex(char c) noexcept { return decimal(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+
+void normalize_cause(char* out, size_t cap, const char* cause) noexcept
+{
+    size_t n = 0;
+    while (*cause && n + 1 < cap) {
+        if (decimal(*cause)) {
+            out[n++] = '#';
+            if (cause[0] == '0' && (cause[1] == 'x' || cause[1] == 'X') && hex(cause[2])) {
+                cause += 2;
+                while (hex(*cause)) ++cause;
+            } else {
+                while (decimal(*cause)) ++cause;
+            }
+        } else {
+            out[n++] = *cause++;
+        }
+    }
+    out[n] = '\0';
+}
+
+void emit_iosurface_census() noexcept
+{
+    char line[2048];
+    if (format_iosurface_refusal_stats(line, sizeof(line))) {
+        os_log_error(gFailureLog, "%{public}s", line);
+        std::fprintf(stderr, "%s\n", line);
+    }
+}
+
+uint64_t count_key(FailureReason reason, const char* detail, bool& first_reason) noexcept
+{
+    FailureKey key{.reason = reason};
+    const char* site = field(detail, "op");
+    if (!site) site = field(detail, "site");
+    if (!site) site = field(detail, "selector");
+    copy_token(key.site, sizeof(key.site), site);
+    if (const char* cause = field(detail, "cause")) {
+        char token[512];
+        copy_token(token, sizeof(token), cause);
+        normalize_cause(key.cause, sizeof(key.cause), token);
+    } else {
+        const char* message = field(detail, "detail");
+        normalize_cause(key.cause, sizeof(key.cause), message ? message : site ? "" : detail);
+    }
+
+    os_unfair_lock_lock(&gAccounting.key_lock);
+    first_reason = gAccounting.counts[static_cast<size_t>(reason)].fetch_add(1, std::memory_order_relaxed) == 0;
+    if (reason == FailureReason::creation_texture_refused && !std::strcmp(key.site, "newTextureIOSurface")) {
+        char fourcc[5];
+        copy_token(fourcc, sizeof(fourcc), field(detail, "fourcc"));
+        if (std::strlen(fourcc) == 4) {
+            auto* end = gAccounting.surfaces.end();
+            auto* row = gAccounting.surfaces.begin();
+            while (row != end && row->count && std::strcmp(row->fourcc, fourcc))
+                ++row;
+            if (row != end) {
+                std::memcpy(row->fourcc, fourcc, sizeof(fourcc));
+                ++row->count;
+            } else {
+                ++gAccounting.surface_overflow;
+            }
+            if (!gAccounting.report_surfaces_at_exit) {
+                const char* stats = std::getenv("PIANO_METAL_DIRECT_STATS");
+                if (stats && !std::strcmp(stats, "1"))
+                    std::atexit(emit_iosurface_census);
+                gAccounting.report_surfaces_at_exit = true;
+            }
+        }
+    }
+    uint64_t count = 0;
+    for (auto& entry : gAccounting.keys) {
+        if (!entry.count) {
+            entry = key;
+        } else if (entry.reason != key.reason || std::strcmp(entry.site, key.site) ||
+                   std::strcmp(entry.cause, key.cause)) {
+            continue;
+        }
+        count = ++entry.count;
+        break;
+    }
+    os_unfair_lock_unlock(&gAccounting.key_lock);
+    return count;
 }
 
 bool contains_ci(const char *haystack, const char *needle) noexcept
@@ -156,6 +281,7 @@ void emit_summary_if_due(uint64_t now_ns) noexcept
     }
 
     os_log_error(gFailureLog, "%{public}s", line);
+    std::fprintf(stderr, "%s\n", line);
     if (auto *sink = gAccounting.sink_hook.load(std::memory_order_acquire))
         sink(FailureLogEvent{false, true, FailureReason::count, snap_total, line});
 }
@@ -289,25 +415,23 @@ void record_failure(FailureReason reason, const char *detail) noexcept
     if (idx >= kFailureReasonCount)
         return;
 
-    const uint64_t count = gAccounting.counts[idx].fetch_add(1, std::memory_order_relaxed) + 1;
+    char clean[1024];
+    copy_sanitized(clean, sizeof(clean), detail);
+    bool fault;
+    const auto key_count = count_key(reason, clean, fault);
     gAccounting.total_events.fetch_add(1, std::memory_order_acq_rel);
-
-    // The increment elects the first caller. A separate flag could let a
-    // later caller publish its own detail and count in the first FAULT.
-    if (count == 1) {
-        char clean[256];
-        copy_sanitized(clean, sizeof(clean), detail);
-        char line[384];
-        if (clean[0] != '\0') {
-            std::snprintf(line, sizeof(line), "direct-failure first reason=%s count=%llu %s",
-                          kReasonNames[idx], static_cast<unsigned long long>(count), clean);
-        } else {
-            std::snprintf(line, sizeof(line), "direct-failure first reason=%s count=%llu",
-                          kReasonNames[idx], static_cast<unsigned long long>(count));
-        }
-        os_log_fault(gFailureLog, "%{public}s", line);
+    if (key_count == 1 || key_count == 10 || key_count == 100 || key_count == 1000 || key_count == 10000) {
+        char line[1280];
+        std::snprintf(line, sizeof(line), "direct-failure %s reason=%s count=%llu%s%s",
+                      key_count == 1 ? "first" : "milestone", kReasonNames[idx],
+                      static_cast<unsigned long long>(key_count), clean[0] ? " " : "", clean);
+        if (fault)
+            os_log_fault(gFailureLog, "%{public}s", line);
+        else
+            os_log_error(gFailureLog, "%{public}s", line);
+        std::fprintf(stderr, "%s\n", line);
         if (auto *sink = gAccounting.sink_hook.load(std::memory_order_acquire))
-            sink(FailureLogEvent{true, false, reason, count, line});
+            sink(FailureLogEvent{fault, false, reason, key_count, line});
     }
 
     emit_summary_if_due(monotonic_now_ns());
@@ -377,6 +501,32 @@ void print_failure_stats(FILE *stream) noexcept
     std::fprintf(stream, "native-metal direct-failures: %s\n", buf);
 }
 
+size_t format_iosurface_refusal_stats(char *buf, size_t cap) noexcept
+{
+    if (!buf || !cap)
+        return 0;
+    os_unfair_lock_lock(&gAccounting.key_lock);
+    size_t used = 0;
+    if (gAccounting.surfaces.front().count) {
+        const auto append = [&](const char* format, auto... args) {
+            const auto n = std::snprintf(buf + used, cap - used, format, args...);
+            if (n > 0)
+                used += std::min(size_t(n), cap - used - 1);
+        };
+        append("iosurface-formats-refused:");
+        for (const auto& row : gAccounting.surfaces) {
+            if (!row.count) break;
+            append(" %s=%llu", row.fourcc, static_cast<unsigned long long>(row.count));
+        }
+        if (gAccounting.surface_overflow)
+            append(" overflow=%llu", static_cast<unsigned long long>(gAccounting.surface_overflow));
+    } else {
+        buf[0] = '\0';
+    }
+    os_unfair_lock_unlock(&gAccounting.key_lock);
+    return used;
+}
+
 void set_failure_test_hooks(FailureClockFn clock_fn, FailureLogSinkFn sink_fn) noexcept
 {
     gAccounting.clock_hook.store(clock_fn, std::memory_order_release);
@@ -391,6 +541,11 @@ void reset_failure_accounting_for_tests() noexcept
     gAccounting.total_events.store(0, std::memory_order_release);
     gAccounting.last_summary_total.store(0, std::memory_order_release);
     gAccounting.last_summary_ns.store(0, std::memory_order_release);
+    os_unfair_lock_lock(&gAccounting.key_lock);
+    gAccounting.keys = {};
+    gAccounting.surfaces = {};
+    gAccounting.surface_overflow = 0;
+    os_unfair_lock_unlock(&gAccounting.key_lock);
 }
 
 } // namespace piano::direct
