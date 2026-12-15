@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoWifi's own small AWDL ABI: the plain-C types and Apple channel helpers that WifiAwdlCore.h (the control plane's
-// Apple80211 IOCTL engine, docs/drivers/wifi-awdl.md) needs from its host. Written for this tree (the reference engine's
-// nw_abi.h carries no licence header and is not used); the values follow what PianoWifi already advertises on en0
-// (WifiApple80211.h kChan*/kPhy*, host-checked in tests/awdl_core_host.cpp). Milestone M0 fills pw_awdl_status from the
-// loopback RF stub; M1 will fill it from the real engine.
+// PianoWifi's own small AWDL ABI: the plain-C types, channel helpers, and PianoWifi <-> PianoWifiEthernet boundary that
+// WifiAwdlCore.h (awdl0 control plane) and WifiAwdlEngine.h (WMI/HTT/DP RF engine) share (docs/drivers/wifi-awdl.md).
+// Written for this tree (the reference engine's nw_abi.h carries no licence header and is not used); the values follow what
+// PianoWifi already advertises on en0 (WifiApple80211.h kChan*/kPhy*, host-checked in tests/awdl_core_host.cpp).
 #ifndef PIANO_WIFI_AWDL_ABI_H
 #define PIANO_WIFI_AWDL_ABI_H
 
@@ -50,7 +49,6 @@ struct pw_awdl_peer_info {
   uint32_t age_ms;
 };
 
-// What the RF engine reports; zero in M0 apart from `enabled` and the stub's chanseq (no RF, no peers).
 struct pw_awdl_status {
   uint8_t  enabled;
   uint8_t  is_master;
@@ -62,6 +60,39 @@ struct pw_awdl_status {
   uint32_t peer_count;
   struct pw_awdl_peer_info peers[PW_AWDL_MAX_PEERS];
 };
+
+// Election parameters plumbed from IOC 122 (ELECTION_ID), IOC 126 (ELECTION_METRIC), and IOC 155 (ELECTION_PARAMS).
+struct pw_awdl_election_params {
+  uint32_t has_id;
+  uint32_t election_id;
+  uint32_t has_metric;
+  uint32_t self_metric;
+  uint32_t has_counter;
+  uint32_t master_counter;
+};
+
+// Callbacks from PianoWifi (RF/WMI/DP engine) up to PianoWifiEthernet (awdl0 control plane & IOUC ring).
+// Always invoked outside PianoWifi's leaf AWDL lock so awdl0 may acquire its own lock safely.
+struct pw_awdl_events {
+  void *ctx;
+  void (*action_rx)(void *ctx, const struct pw_awdl_action_meta *meta, const uint8_t *action_body, size_t len);
+  void (*state_changed)(void *ctx, const struct pw_awdl_status *status);
+  void (*chanseq_changed)(void *ctx);
+};
+
+// Inter-kext boundary exported by PianoWifi and called by PianoWifiEthernet (PianoWifiAwdl.h).
+// Inert (no-op / zero status) whenever piano-wifi-awdl=0.
+int  piano_wifi_awdl_attach(const struct pw_awdl_events *ev);
+void piano_wifi_awdl_detach(void *ctx);
+int  piano_wifi_awdl_configure(int enable, uint32_t oper_mode, const uint8_t *mac);
+int  piano_wifi_awdl_set_chanseq(const uint16_t *freqs_mhz, size_t count);
+int  piano_wifi_awdl_set_election_params(const struct pw_awdl_election_params *params);
+int  piano_wifi_awdl_set_service_tlvs(const uint8_t *tlvs, size_t len);
+int  piano_wifi_awdl_tx_action(const uint8_t *dst_mac, uint32_t freq_mhz, const uint8_t *action_body, size_t len);
+void piano_wifi_awdl_status_get(struct pw_awdl_status *out);
+void piano_wifi_awdl_country_get(char cc[3]);
+void piano_wifi_awdl_sleep_quiesce(void);
+void piano_wifi_awdl_wake_worker(void);
 
 // 2.4 GHz 1..13, 5 GHz 36..177 (5000 + 5 ch), channel 14; 0 for anything else.
 static inline uint32_t pw_awdl_channel_number(uint32_t mhz) {

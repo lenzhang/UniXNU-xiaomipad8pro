@@ -510,6 +510,8 @@ struct sheng_awdl_ops {
   int (*set_service_tlvs)(void *ctx, const uint8_t *tlvs, size_t len);
   /* APPLE80211_IOC_POST_PRESENCE_DONE: wifip2pd has posted this peer (see struct sheng_awdl_nodes). */
   void (*presence_done)(void *ctx, const uint8_t mac[6]);
+  /* Optional (M1): plumb IOC 122 / 126 / 155 election parameters into the RF engine. */
+  int (*set_election_params)(void *ctx, const struct pw_awdl_election_params *params);
 };
 
 /* ---- IPv6 neighbours on awdl0 ----
@@ -1686,14 +1688,53 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
       if (ops->wake_worker) ops->wake_worker(ops->ctx);
       return 0;
     }
-    case SHENG_A80211_AWDL_ELECTION_ID:
+    case SHENG_A80211_AWDL_ELECTION_ID: {
       st->election_id = (uint32_t)(*req_val);
       if (buf && len >= 8u) memcpy(&st->election_id, buf + 4, 4);
+      if (ops->set_election_params) {
+        struct pw_awdl_election_params ep;
+        memset(&ep, 0, sizeof(ep));
+        ep.has_id = 1u;
+        ep.election_id = st->election_id;
+        (void)ops->set_election_params(ops->ctx, &ep);
+      }
       return 0;
-    case SHENG_A80211_AWDL_ELECTION_METRIC:
+    }
+    case SHENG_A80211_AWDL_ELECTION_METRIC: {
       st->election_metric = (uint32_t)(*req_val);
       if (buf && len >= 8u) memcpy(&st->election_metric, buf + 4, 4);
+      if (ops->set_election_params) {
+        struct pw_awdl_election_params ep;
+        memset(&ep, 0, sizeof(ep));
+        ep.has_metric = 1u;
+        ep.self_metric = st->election_metric;
+        (void)ops->set_election_params(ops->ctx, &ep);
+      }
       return 0;
+    }
+    case SHENG_A80211_AWDL_ELECTION_PARAMS: {
+      /* 56-byte apple80211_awdl_election_params matching GET 155:
+       * +0 version, +4 dist_to_master, +8 master_counter, +12 self_metric, +16 master_metric, +20 is_master. */
+      if (buf && len >= 16u) {
+        uint32_t w[4] = { 0u, 0u, 0u, 0u };
+        memcpy(w, buf, sizeof(w));
+        struct pw_awdl_election_params ep;
+        memset(&ep, 0, sizeof(ep));
+        if (w[2] != 0u) {
+          ep.has_counter = 1u;
+          ep.master_counter = w[2];
+        }
+        if (w[3] != 0u) {
+          st->election_metric = w[3];
+          ep.has_metric = 1u;
+          ep.self_metric = w[3];
+        }
+        if (ops->set_election_params && (ep.has_counter || ep.has_metric)) {
+          (void)ops->set_election_params(ops->ctx, &ep);
+        }
+      }
+      return 0;
+    }
     case SHENG_A80211_AWDL_GUARD_TIME:
       st->guard_time = (uint32_t)(*req_val);
       if (buf && len >= 8u) memcpy(&st->guard_time, buf + 4, 4);
@@ -1744,7 +1785,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
         SHENG_A80211_CHANNEL, SHENG_A80211_AWDL_SYNC_PARAMS,
         SHENG_A80211_AWDL_EXT_SM_PARAMS, SHENG_A80211_AWDL_CONT_ELECTION,
         SHENG_A80211_AWDL_BSSID, SHENG_A80211_AWDL_AW_AP_ALIGN,
-        SHENG_A80211_AWDL_ELECTION_RSSI_THRESH, SHENG_A80211_AWDL_ELECTION_PARAMS,
+        SHENG_A80211_AWDL_ELECTION_RSSI_THRESH,
         SHENG_A80211_GET_DEBUG_INFO, SHENG_A80211_RESET_CHIP,
       };
       if (sheng_awdl_in_u16_list(req_type, kSetLowNoop, sizeof(kSetLowNoop) / sizeof(kSetLowNoop[0]))) {
