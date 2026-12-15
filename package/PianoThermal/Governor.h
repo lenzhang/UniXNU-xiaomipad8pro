@@ -17,7 +17,7 @@
 // thermal limit (both modes; thermal() is called on every sensor poll): with setProportionalJunction(true) (PianoThermal.cpp:
 //   machdep.piano_cpufreq_prop_junction, default 1) the 4-stage proportional closed loop of ProportionalJunction.h; else Linux's
 //   step_wise (Cluster.h), since 2026-11-12 on a hard ceiling under the stock trips: any of the cluster's cpu-* sensors at or over
-//   piano-cpufreq-hot (default 95 C; never above the zone's stock passive trip, 105 C or 118 C; 0 = the stock trips)
+//   piano-cpufreq-hot (default 105 C; never above the zone's stock passive trip, 105 C or 118 C; 0 = the stock trips)
 //   -> one level down immediately, then at least 50 ms between steps; all under the release point (piano-cpufreq-release, default
 //   5 C under the ceiling) -> one level up per riseMs (1 s); in between
 //   held; at the critical threshold (125 C - piano-thermal-margin), without a reading, or in PianoThermal's critical state ->

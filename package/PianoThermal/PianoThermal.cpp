@@ -35,7 +35,7 @@
 // the 4-stage proportional closed loop of ProportionalJunction.h on the hottest cpu-* zone (full speed under 95 C, a linear
 // per-mille ceiling through Fair / Serious / Critical to 104.5 C, the hard-clamp OPP from there; the thresholds move with
 // piano-cpufreq-hot, the Critical ceiling is shared by both clusters); the step-wise ladder (Cluster.h, Android's step_wise shape): one level down per
-// 50 ms or fast poll interval, whichever is longer, while any cpu-* sensor of the cluster is at piano-cpufreq-hot (default 95 C,
+// 50 ms or fast poll interval, whichever is longer, while any cpu-* sensor of the cluster is at piano-cpufreq-hot (default 105 C,
 // c17.2 governance; never above the zone's stock passive trip; 0 = the stock trips), independent of the piano-thermal mode.
 // machdep.piano_cpufreq_hot accepts 85..105 C from root. The critical cut still applies immediately in both.
 // piano-cpufreq >= 1 implies the level 1 readout (its thermal input). An opt-in CPU bandwidth vote goes through
@@ -339,10 +339,12 @@ void readArgs()
   gArgs.clockMs = clampU(bootArg("piano-thermal-clock-ms", 100), 5, 100);
   gArgs.gpuMhz = clampU(bootArg("piano-thermal-gpu-mhz", 160), 100, 1100);   // the GPU ceiling at passive (160: the A830's floor)
   // The cluster thermal limit's thresholds (Cluster.h): the ceiling piano-cpufreq-hot, absolute degrees C for every cpu-* zone,
-  // default 95 C, with each zone's DT passive trip (105 C or 118 C) as its upper bound. Zero uses the DT trips and hysteresis.
+  // default 105 C (2026-12-15, the owner's keep-what-scores rule: Android's own second passive trip and operating point, GB7.1 SC
+  // +4.5 % over 95 C on the installed line; the backstop moves to 110 C, hot 120 / critical 125 C unchanged), with each zone's DT
+  // passive trip (105 C or 118 C) as its upper bound. Zero uses the DT trips and hysteresis.
   // The release point is piano-cpufreq-release (default: 5 C under a configured ceiling). The critical point is 125 C - margin
   // unless piano-cpufreq-cut is given.
-  gArgs.hotC = clampU(bootArg("piano-cpufreq-hot", 95), 0, perf::kMaxJunctionC);
+  gArgs.hotC = clampU(bootArg("piano-cpufreq-hot", 105), 0, perf::kMaxJunctionC);
   if (gArgs.hotC && gArgs.hotC < 40) gArgs.hotC = 40;
   __atomic_store_n(&gCpuHotC, gArgs.hotC, __ATOMIC_RELEASE);
   // The junction controller (ProportionalJunction.h): 1 the proportional closed loop, 0 the step-wise ladder (A/B on one boot)

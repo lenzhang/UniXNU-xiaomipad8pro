@@ -65,7 +65,7 @@ inline const char *stageName(Stage s)
   return s == Stage::critical ? "critical" : s == Stage::serious ? "serious" : s == Stage::fair ? "fair" : "nominal";
 }
 
-constexpr int32_t kAnchorDeci = 950;                      // piano-cpufreq-hot's default, and the step ladder's trip: Nominal ends there
+constexpr int32_t kAnchorDeci = 950;                      // the stock 95 C trip (piano-cpufreq-hot's default until 12-15): Nominal ends there
 constexpr int32_t kShiftMinDeci = -150, kShiftMaxDeci = 15;
 constexpr int32_t kClampMaxDeci = 1060;                   // the clamp entry never above 106.0 C
 constexpr int32_t kFairEnterDeci = 950, kFairReleaseDeci = 920, kSeriousEnterDeci = 980, kSeriousReleaseDeci = 950;
