@@ -265,6 +265,11 @@ extern volatile uint32_t adreno830_fence_event,adreno830_ext_inflight;
 enum : uint32_t {Adreno830ExtInflightMax=6};   /* NativeAdrenoSubmitMaxExtInflight (NativeAdrenoSubmit.cpp asserts it) */
 extern volatile uint64_t adreno830_gap_event_wakes,adreno830_gap_slice_wakes,adreno830_gap_wait_max_us;
 extern volatile uint32_t adreno830_gap_jobs_peak;
+/* fix-waitfence-timer-1215: the WaitFence round trip split from the GPU execution, counted by the publish shell's waitFence
+ * (NativeAdrenoPublish.cpp) with nowUs(); native_adreno_wait_split's slots are NativeAdrenoMeter.h's, and
+ * native_adreno_fence_notice_us is the retire path's stamp of the latest completion (one relaxed store there, the fence
+ * interrupt's own stamp not reachable from the shell). Since boot and never reset, like the gap family. */
+extern volatile uint64_t native_adreno_wait_split[6],native_adreno_fence_notice_us;
 /* The overlay hooks of PD/drivers/BootProgress; this repository links weak empty defaults. */
 void boot_progress_gpu_rows(const char (*rows)[Adreno830StatusRowBytes],unsigned count);
 void boot_progress_display_status(const char *detail,uint64_t value);

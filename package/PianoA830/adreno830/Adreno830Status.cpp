@@ -10,6 +10,8 @@ Adreno830Status adreno830_status={.magic=Adreno830StatusMagic,.version=Adreno830
 volatile uint32_t adreno830_fence_event,adreno830_ext_inflight;
 volatile uint64_t adreno830_gap_event_wakes,adreno830_gap_slice_wakes,adreno830_gap_wait_max_us;
 volatile uint32_t adreno830_gap_jobs_peak;
+/* fix-waitfence-timer-1215: the WaitFence split's counters, since boot and never reset (Adreno830Status.h). */
+volatile uint64_t native_adreno_wait_split[6],native_adreno_fence_notice_us;
 /* Weak empty defaults for boards without the boot overlay or before the publish shell provides the registry property and
  * the user-space report page; PD/drivers/BootProgress and NativeAdrenoPublish.cpp supply the strong definitions. A
  * statically linked kernel refuses undefined weak references, so the defaults are definitions, not weak imports. */

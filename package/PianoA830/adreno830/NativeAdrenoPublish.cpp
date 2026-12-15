@@ -1763,12 +1763,14 @@ IOReturn AGXDeviceUserClient::waitFence(const void *input,size_t input_size,void
     const uint64_t began=nowUs();
     native_adreno_wait_outer[0]=native_adreno_wait_outer[0]+1;
     adreno830_status_add64(&adreno830_status.waits,1);
+    NativeAdrenoWaitSplitCall split;   /* fix-waitfence-timer-1215: this call's figures of the round trip (NativeAdrenoMeter.h) */
     auto pollClient=[&]() -> IOReturn {
         if(lost())return NativeAdrenoReturnNotResponding;
         if(recovering())return kIOReturnTimeout;
         return locked(NativeAdrenoMethodWaitFence,&poll,sizeof(poll),nullptr,0);
     };
     IOReturn status=pollClient();
+    if(status==kIOReturnSuccess)split.fast();   /* the fence had already passed: no sleep at all */
     const uint64_t limit_us=request.timeout_ns/1000+(request.timeout_ns%1000!=0);
     while(status==kIOReturnTimeout) {
         if(lost()) {native_adreno_wait_outer[5]=native_adreno_wait_outer[5]+1;status=NativeAdrenoReturnNotResponding;break;}
@@ -1781,12 +1783,14 @@ IOReturn AGXDeviceUserClient::waitFence(const void *input,size_t input_size,void
         native_adreno_wait_outer[2]=native_adreno_wait_outer[2]+1;
         A830Fence *fence=A830Fence::instance();
         IOReturn slept=kIOReturnTimeout;
+        const uint64_t sleep_began=nowUs();
         if(fence)slept=fence->waitNs(uint32_t(request.fence),uint64_t(slice)*1000,nullptr,&closing_,&g.gate.recovering);
         else {
             const auto observed=g.ring->observeFence(uint32_t(request.fence),&g.clock,slice,nullptr);
             if(observed==NativeAdrenoRingFenceComplete)slept=kIOReturnSuccess;
             else if(observed==NativeAdrenoRingFenceLost)slept=NativeAdrenoReturnNotResponding;
         }
+        split.slept(sleep_began,nowUs());
         status=pollClient();
         if(closing()) {status=NativeAdrenoReturnAborted;break;}
         if(lost() || slept==NativeAdrenoReturnNotResponding) {status=NativeAdrenoReturnNotResponding;break;}
@@ -1794,7 +1798,9 @@ IOReturn AGXDeviceUserClient::waitFence(const void *input,size_t input_size,void
         /* Not yet complete after a sleep that ended: the deadline passed or a signal interrupted it (THREAD_ABORTSAFE): Timeout. */
         if(slept!=kIOReturnSuccess)break;
     }
-    const uint64_t waited=nowUs()-began;
+    const uint64_t now=nowUs();
+    const uint64_t waited=now-began;
+    split.finished(now,__atomic_load_n(&native_adreno_fence_notice_us,__ATOMIC_RELAXED));
     if(NativeAdrenoKoptOn(NativeAdrenoKoptMeter))NativeAdrenoMeterRaise(&native_adreno_meter_fence,waited);
     native_adreno_wait_outer[1]=native_adreno_wait_outer[1]+waited;
     if(waited>native_adreno_wait_outer[3])native_adreno_wait_outer[3]=waited;
@@ -2630,6 +2636,11 @@ extern "C" void native_adreno_recovery_end(bool recovered,uint8_t cause,const A8
 }
 extern "C" void native_adreno_retire_completed(void)
 {
+    /* fix-waitfence-timer-1215: the notice of the latest completion for the WaitFence split (native_adreno_fence_notice_us,
+     * [4]/[5]'s start). The retire pass runs on every fence interrupt with one pending (A830Irq's thread call, after the wakeup)
+     * and on the DCVS tick while the interrupt is off, so this is the completion's notice to the driver: one relaxed store, no
+     * lock, no per-call logging. The fence interrupt's own stamp (A830Irq's last_fence_irq) is not reachable from here. */
+    __atomic_store_n(&native_adreno_fence_notice_us,nowUs(),__ATOMIC_RELAXED);
     if(g.published && g.submit)(void)g.submit->retireCompleted();
 }
 /* Once a second (Adreno830Start's memory row on the DCVS thread). First the orphans: a closed connection whose jobs had not completed
