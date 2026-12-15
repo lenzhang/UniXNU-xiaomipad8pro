@@ -1363,6 +1363,11 @@ def cmd_ref_show(args):
                 print(f"{pad} mem ceiling{' (PROVISIONAL)' if r.get('provisional') else ''}: {r.get('label')} wired {r['wired'] / 1e9:.2f} GB, WindowServer resident "
                       f"{r['ws_resident'] / 1e9:.2f} GB (+{r.get('band', MEM_BAND):g} %), {r.get('source')}")
                 continue
+            if k == "direct":
+                print(f"{pad} direct client row: {r.get('label')}; allowances "
+                      + (", ".join(f"{a}={n}" for a, n in sorted((r.get("allow") or {}).items())) or "none (all graded reasons 0)")
+                      + f", set {r.get('set')}")
+                continue
             if k == "recovery":
                 for row in r:
                     print(f"{pad} recovery: {row['row']} {row['kind']} by {row['owner']} until {row['until']}: {row['plan']}")

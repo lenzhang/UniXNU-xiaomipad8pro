@@ -707,6 +707,9 @@ class FloorTests(Base):
         self.assertEqual(v, "PASS", why)
         rc, text = self.main("direct-set", "pad1", "--label", "x", "--allow", "WindowServer:creation_texture_refused=3")
         self.assertEqual(rc, 3, text)                                  # only graded reasons take an allowance
+        rc, text = self.main("ref-show")
+        self.assertEqual(rc, 0, text)
+        self.assertIn("pad1 direct client row: baseline; allowances loginwindow:dispatch_variant_failed=100", text)
 
     def test_parse_direct_needs_finished_read_and_known_positive(self):
         def ndj(proc, pid, msg, sub="com.unixnu.piano.direct", cat="failure", boot="B1"):
