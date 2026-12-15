@@ -39,6 +39,10 @@ for c in nw_awdl_proto nw_p2p_awdl; do
   "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -c "$P/awdl/$c.c" -o "$O/host-tests/$c.o" \
     || { echo "Error: PianoWifiEthernet host compile failed ($c.c)" >&2; exit 1; }
 done
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I "$P" -I "$D/package/include" "$P/tests/awdl_engine_host.cpp" "$O/host-tests/nw_awdl_proto.o" "$O/host-tests/nw_p2p_awdl.o" \
+  -o "$O/host-tests/awdl_engine_host"
+"$O/host-tests/awdl_engine_host"
 python3 -I "$D/tooling/k27/sync-ionetworkinterface-188.py" "$K27_HEADER_ROOT/inc-net-piano" "$O/inc-net-188" >&2
 python3 "$D/tooling/k27/build-native-kext.py" PianoWifiEthernet "$D/package/PianoWifi/PianoWifiEthernet.cpp" \
   "$D/tooling/k27/NativeKextGlue.cpp" "$P/awdl/nw_awdl_proto.c" "$P/awdl/nw_p2p_awdl.c" --extra-flag-for "nw_*" -fno-sanitize=signed-integer-overflow -I "$D/tooling/k27/kext-shim" -I "$O/inc-net-188" -I "$K27_HEADER_ROOT/inc-net-piano" --obj "${K27_OBJ:-k27-native-obj}"
