@@ -272,7 +272,12 @@ void hold(id<MTLDevice> device)
         auto encoder = [command computeCommandEncoder];
         require(encoder != nil, "create dm08 hold encoder");
         [encoder setComputePipelineState:pipeline];
+        // The sink reads and writes all three slots; the engine refuses a slot
+        // the shader uses but leaves unbound. Park the fence on one submit with
+        // every used slot bound (the mock never executes the ISA).
         [encoder setBuffer:buffer offset:0 atIndex:0];
+        [encoder setBuffer:buffer offset:0 atIndex:1];
+        [encoder setBuffer:buffer offset:0 atIndex:2];
         [encoder useResource:buffer usage:MTLResourceUsageWrite];
         [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
         [encoder endEncoding];
