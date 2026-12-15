@@ -51,6 +51,12 @@ struct GpuRange {
     uint64_t bytes = 0;
 };
 
+struct FlagSurface {
+    GpuRange range;
+    uint32_t row_pitch = 0;
+    uint64_t layer_stride = 0;
+};
+
 struct Surface {
     // Uncompressed, same format as the attachment. Multisample backing
     // includes all samples. A resolve view is single-sample.
@@ -58,6 +64,7 @@ struct Surface {
     uint32_t row_pitch = 0;
     uint64_t layer_stride = 0; // zero for a single layer, or an explicit byte stride
     bool tiled = false;       // fdl6 TILE6_3, required for depth and stencil
+    std::optional<FlagSurface> flags;
 };
 
 struct Attachment {

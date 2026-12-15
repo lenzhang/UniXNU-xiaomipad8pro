@@ -149,7 +149,7 @@ BuildError validate_resources(const Pass& pass, const Plan& plan, const Resource
 
     struct Access { GpuRange range; bool write; };
     std::vector<Access> accesses;
-    accesses.reserve(24);
+    accesses.reserve(44);
     accesses.push_back({draw, false});
     if (plan.hw_binning) {
         accesses.push_back({binning, false});
@@ -164,6 +164,25 @@ BuildError validate_resources(const Pass& pass, const Plan& plan, const Resource
         if (!att)
             continue;
         const auto cpp = format_info(att->format).cpp;
+        const auto add_flags = [&](const Surface& surface, uint32_t samples, bool write) {
+            if (!surface.flags)
+                return true;
+            const auto& flags = *surface.flags;
+            const auto pixel_bytes = cpp * samples;
+            const auto block_width = pixel_bytes <= 4 ? 16u : std::max(4u, 64u / pixel_bytes);
+            const auto block_height = pixel_bytes == 32 ? 2u : 4u;
+            const uint64_t bytes = align_up(flags.row_pitch *
+                align_up(align_up(pass.height, block_height) / block_height, 16), 4096);
+            if (id >= depth_id || pixel_bytes > 32 || !surface.tiled ||
+                !valid_range(flags.range, 4096) || flags.row_pitch % 64 ||
+                flags.row_pitch / 64 > 0x7ff || flags.row_pitch < align_up(pass.width, block_width) / block_width ||
+                bytes > flags.range.bytes || flags.layer_stride % 4096 ||
+                (pass.layers > 1 && (flags.layer_stride < bytes ||
+                    flags.layer_stride > (flags.range.bytes - bytes) / (pass.layers - 1))))
+                return false;
+            accesses.push_back({{flags.range.iova, flags.layer_stride * (pass.layers - 1) + bytes}, write});
+            return true;
+        };
         if (uses_backing(*att)) {
             const auto range = surface_access(att->backing, pass, cpp, pass.samples);
             if (!range || (id >= depth_id && !att->backing.tiled))
@@ -176,12 +195,16 @@ BuildError validate_resources(const Pass& pass, const Plan& plan, const Resource
                     return BuildError::InvalidSurface;
             }
             accesses.push_back({*range, stores(att->store)});
+            if (!add_flags(att->backing, pass.samples, stores(att->store)))
+                return BuildError::InvalidSurface;
         }
         if (resolves(att->store)) {
             const auto range = surface_access(att->resolve, pass, cpp, 1);
             if (!range || (id >= depth_id && !att->resolve.tiled))
                 return BuildError::InvalidSurface;
             accesses.push_back({*range, true});
+            if (!add_flags(att->resolve, 1, true))
+                return BuildError::InvalidSurface;
         }
     }
     for (size_t i = 0; i < accesses.size(); ++i)
@@ -423,6 +446,13 @@ a3xx_msaa_samples msaa(uint32_t samples)
     return a3xx_msaa_samples(std::countr_zero(samples));
 }
 
+void blit_flags(Writer& out, uint32_t reg, const Surface& surface, uint32_t layer)
+{
+    const auto& flags = surface.flags;
+    const uint64_t base = flags ? flags->range.iova + layer * flags->layer_stride : 0;
+    out.registers(reg, {lo(base), hi(base), flags ? flags->row_pitch / 64 : 0});
+}
+
 // event_blit_setup/run, tu7_generic_layer_clear and tu_emit_resolve_group.
 // Close each group before reusing BUFFER_ID (including on another layer).
 void transfer(Writer& out, const Attachment& att, uint32_t id, const Plane& plane,
@@ -441,11 +471,11 @@ void transfer(Writer& out, const Attachment& att, uint32_t id, const Plane& plan
                                     .clear_mask = type == BLIT_EVENT_CLEAR ? att.clear_mask : 0u, .buffer_id = id));
     // The event uses sysmem format metadata even for a GMEM-only clear.
     const auto sys_info = A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO(
-        .tile_mode = surface.tiled ? TILE6_3 : TILE6_LINEAR, .samples = msaa(surface_samples),
+        .tile_mode = surface.tiled ? TILE6_3 : TILE6_LINEAR, .flags = surface.flags.has_value(), .samples = msaa(surface_samples),
         .color_swap = swap, .color_format = a6xx_format(info.rb));
     const uint64_t base = surface.range.iova + surface.layer_stride * layer;
     out.registers(sys_info.reg, {lo(sys_info.value), lo(base), hi(base), surface.row_pitch / 64});
-    out.registers(REG_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE, {0, 0, 0});
+    blit_flags(out, REG_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE, surface, layer);
 
     // No ABI GMEM IOVA participates in this sum on CHIP.A8XX.
     const uint32_t offset = plane.offset + layer * plane.layer_stride;
@@ -485,10 +515,11 @@ void resolve_color(Writer& out, const tex::FormatInfo& f, const Surface& dst,
     out.reg(SP_A2D_OUTPUT_INFO(A8XX, .half_precision = half, .ifmt_type = type,
                                .color_format = fmt, .srgb = srgb, .mask = 15));
     out.reg(A6XX_RB_A2D_DEST_BUFFER_INFO(.color_format = fmt, .tile_mode = dst.tiled ? TILE6_3 : TILE6_LINEAR,
-                                        .color_swap = dst.tiled ? WZYX : a3xx_color_swap(f.rb_swap()), .srgb = srgb));
+                                        .color_swap = dst.tiled ? WZYX : a3xx_color_swap(f.rb_swap()),
+                                        .flags = dst.flags.has_value(), .srgb = srgb));
     const auto address = dst.range.iova + layer * dst.layer_stride;
     out.registers(REG_A6XX_RB_A2D_DEST_BUFFER_BASE, {lo(address), hi(address), dst.row_pitch / 64});
-    out.registers(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, {0, 0, 0});
+    blit_flags(out, REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst, layer);
     out.reg(TPL1_A2D_SRC_TEXTURE_INFO(A8XX, .color_format = a6xx_format(f.hw_format),
         .tile_mode = TILE6_2, .color_swap = WZYX, .srgb = srgb, .samples = msaa(pass.samples),
         .samples_average = !f.integer(), .unk20 = true, .unk22 = true));

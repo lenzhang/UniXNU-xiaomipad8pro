@@ -27,7 +27,8 @@ Engine::Batch tiled_mipmaps(Engine& engine, const Pipeline& pipeline,
     case F::bgr10_xr: encoding = 3; break;
     default: break;
     }
-    const auto destination = encoding == 1 ? tex::TextureLayout::create(spec) : layout;
+    const auto destination = encoding == 1 ?
+        layout.subview(spec.format, {.type = spec.type, .swizzle = layout.swizzle()}) : layout;
     const tex::GpuAllocation allocation{backing.gpu_address(), backing.size()};
     auto image = [&](uint32_t level, uint32_t slice, bool write) {
         const auto& mip = layout.mips()[level];

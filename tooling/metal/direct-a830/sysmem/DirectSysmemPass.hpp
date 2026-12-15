@@ -3,6 +3,8 @@
 
 #include "../tiler/DirectGmemTiler.hpp"
 
+namespace piano::a830::tex { struct FormatInfo; }
+
 namespace piano::a830::sysmem {
 
 inline constexpr uint32_t max_pm4_ib_words = 0xfffff;
@@ -52,5 +54,11 @@ struct CommandStream {
 // Empty render areas with an empty draw IB succeed without emitting words.
 // An opaque draw IB can have non-raster side effects in such an area.
 CommandStream build(const tiler::Pass& pass, const Resources& resources);
+
+// Copy a single-sample color rectangle between non-overlapping allocations.
+CommandStream copy_color(const tiler::Surface& source, tiler::Rect src,
+                         const tiler::Surface& destination, tiler::Rect dst,
+                         uint32_t source_width, uint32_t source_height,
+                         const tex::FormatInfo& format, uint32_t gmem_capacity);
 
 } // namespace piano::a830::sysmem

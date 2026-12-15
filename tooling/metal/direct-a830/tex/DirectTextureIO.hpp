@@ -9,6 +9,14 @@ constexpr bool xr_srgb(Format f)
     return f == Format::bgr10_xr_srgb || f == Format::bgra10_xr_srgb;
 }
 
+// The 2D copy path transfers these formats without numeric conversion.
+// In particular, an sRGB view copies using the same physical UNORM format.
+constexpr bool ubwc_transfer_format(const FormatInfo& info)
+{
+    return info.color() && ((info.bytes == 4 && info.channels == 4 && info.hw_format == 0x30) ||
+           (info.bytes >= 4 && info.integer() && info.format != Format::rgb10a2_uint));
+}
+
 // Materialize every mip before the sampler applies spatial or mip filtering.
 TextureLayout xr_linear_layout(const TextureLayout& source);
 void linearize_xr(const TextureLayout& source, const std::byte* raw,
@@ -21,6 +29,9 @@ struct Transfer {
         uint64_t offset, stride;
         uint32_t pitch;
         bool tiled;
+        uint64_t flag_offset = 0, flag_bytes = 0, flag_stride = 0;
+        uint32_t flag_pitch = 0;
+        uint32_t width = 0, height = 0;
     };
     Plane main, stencil{};
     Aspect aspect;
