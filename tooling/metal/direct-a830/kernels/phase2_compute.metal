@@ -85,3 +85,10 @@ kernel void phase2_particle_atomics(
                                               memory_order_relaxed, memory_order_relaxed);
     }
 }
+
+kernel void phase2_bounded_copy(
+    device const uint* input [[buffer(3)]],
+    device uint* output [[buffer(7)]])
+{
+    output[2] = input[2] + 1;
+}
