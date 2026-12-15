@@ -136,6 +136,24 @@ fn device() -> Result<Device, String> {
     let sampled = F::SAMPLED_IMAGE | F::SAMPLED_IMAGE_FILTER_LINEAR;
     let color = sampled | F::COLOR_ATTACHMENT | F::COLOR_ATTACHMENT_BLEND;
     for format in [
+        T::A2R10G10B10_UNORM_PACK32,
+        T::B10G11R11_UFLOAT_PACK32,
+        T::E5B9G9R9_UFLOAT_PACK32,
+        T::R8_SNORM,
+        T::R8G8_SNORM,
+        T::R8G8B8A8_SNORM,
+        T::R16_UNORM,
+        T::R16_SNORM,
+        T::R16G16_UNORM,
+        T::R16G16_SNORM,
+        T::R16G16B16A16_UNORM,
+        T::R16G16B16A16_SNORM,
+        T::R8_SRGB,
+        T::R8G8_SRGB,
+        T::B5G6R5_UNORM_PACK16,
+        T::A1R5G5B5_UNORM_PACK16,
+        T::B5G5R5A1_UNORM_PACK16,
+        T::R4G4B4A4_UNORM_PACK16,
         T::R8_UNORM,
         T::R8G8_UNORM,
         T::R8G8B8A8_UNORM,
@@ -156,6 +174,15 @@ fn device() -> Result<Device, String> {
         );
     }
     for format in [
+        T::A2B10G10R10_UINT_PACK32,
+        T::R8_UINT,
+        T::R8_SINT,
+        T::R8G8_UINT,
+        T::R8G8_SINT,
+        T::R16G16_UINT,
+        T::R16G16_SINT,
+        T::R16G16B16A16_UINT,
+        T::R16G16B16A16_SINT,
         T::R8G8B8A8_UINT,
         T::R8G8B8A8_SINT,
         T::R16_UINT,
@@ -187,6 +214,10 @@ fn device() -> Result<Device, String> {
                 })
                 .buffer |= vk::FormatFeatureFlags2::VERTEX_BUFFER;
         }
+    }
+    for format in [T::D16_UNORM, T::D24_UNORM_S8_UINT, T::D32_SFLOAT_S8_UINT, T::S8_UINT] {
+        desc.formats.formats.insert(format, FormatProperties::from_legacy(
+            F::empty(), F::SAMPLED_IMAGE | F::DEPTH_STENCIL_ATTACHMENT, F::empty()));
     }
     desc.formats.formats.insert(
         T::D32_SFLOAT,
