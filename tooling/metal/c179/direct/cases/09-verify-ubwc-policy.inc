@@ -202,16 +202,16 @@ static void dm09(id<MTLDevice> device, char** argv)
     CFRelease(surface);
 
     // 4. Views: a parent that may be reinterpreted is not made UBWC; a UBWC
-    // parent keeps a valid flag plane for a same-class view and refuses a
-    // view whose hardware format differs.
+    // parent keeps a valid flag plane for a same-hardware-format view and
+    // refuses a view whose hardware format differs even when byte sizes match.
     auto* viewParentDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                                              width:128 height:128 mipmapped:NO];
     viewParentDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
     auto viewParent = [device newTextureWithDescriptor:viewParentDesc];
     require(viewParent != nil && !isUbwc(viewParent), "PixelFormatView parent is not made UBWC");
     auto bgraView = [viewParent newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
-    auto r8View = [viewParent newTextureViewWithPixelFormat:MTLPixelFormatR8Unorm];
-    require(bgraView != nil && r8View != nil, "linear parent serves both view classes");
+    auto uintView = [viewParent newTextureViewWithPixelFormat:MTLPixelFormatR32Uint];
+    require(bgraView != nil && uintView != nil, "linear parent serves same-byte view classes");
 
     auto ubwcParent = makeRgba8(device, 128, 128, 1, 1, MTLTextureUsageShaderRead,
                                 MTLStorageModePrivate);
@@ -220,7 +220,7 @@ static void dm09(id<MTLDevice> device, char** argv)
     require(sameClassView != nil && isUbwc(sameClassView) &&
             layoutOf(sameClassView)->subresource(0, 0).flag_bytes != 0,
             "a same-class view of a UBWC texture keeps the flag plane valid");
-    auto foreignView = [ubwcParent newTextureViewWithPixelFormat:MTLPixelFormatR8Unorm];
+    auto foreignView = [ubwcParent newTextureViewWithPixelFormat:MTLPixelFormatR32Uint];
     require(foreignView == nil, "a different hardware format is refused on UBWC memory");
 
     printf("dm-09: UBWC policy verified for private/Shared color textures and every ineligible class.\n");
