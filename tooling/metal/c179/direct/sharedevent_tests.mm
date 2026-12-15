@@ -504,7 +504,6 @@ static void testForeignEventEncoding(id<MTLDevice> device)
 
 static void testMisuseStillFails(id<MTLDevice> device)
 {
-    gCapture.clear();
     id<MTLCommandQueue> queue = [device newCommandQueue];
     id<MTLSharedEvent> event = [device newSharedEvent];
     id<MTLTexture> texture = [device newTextureWithDescriptor:
@@ -515,59 +514,67 @@ static void testMisuseStillFails(id<MTLDevice> device)
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
 
-    const auto beforeSignal = failuresOf(FailureReason::command_buffer_failed);
+    // Each case records one failure with its own (op, class) accounting key, but
+    // the accounting forwards to the sink only at key_count 1, 10, ... — so reset
+    // the counters and the capture before every case, and judge the recorded
+    // detail (the fail text itself is never in the message when a detail is set).
     {
+        reset_failure_accounting_for_tests();
+        gCapture.clear();
         id<MTLCommandBuffer> buffer = [queue commandBuffer];
         [buffer renderCommandEncoderWithDescriptor:pass];
         [buffer encodeSignalEvent:event value:1];
         [buffer commit];
         [buffer waitUntilCompleted];
         require(buffer.status == MTLCommandBufferStatusError, "signal with an open encoder did not fail");
+        require(failuresOf(FailureReason::command_buffer_failed) == 1,
+                "signal with an open encoder was not counted once");
+        requireContains(gCapture.firstMessage("op=command_buffer"), "reason=encoder_active",
+                        "encoder-active signal detail");
     }
-    require(failuresOf(FailureReason::command_buffer_failed) == beforeSignal + 1,
-            "signal with an open encoder was not counted once");
-    requireContains(gCapture.firstMessage("Invalid Direct shared event signal"), "reason=encoder_active",
-                    "encoder-active signal detail");
 
-    const auto beforeWait = failuresOf(FailureReason::command_buffer_failed);
     {
+        reset_failure_accounting_for_tests();
+        gCapture.clear();
         id<MTLCommandBuffer> buffer = [queue commandBuffer];
         [buffer renderCommandEncoderWithDescriptor:pass];
         [buffer encodeWaitForEvent:event value:1];
         [buffer commit];
         [buffer waitUntilCompleted];
         require(buffer.status == MTLCommandBufferStatusError, "wait with an open encoder did not fail");
+        require(failuresOf(FailureReason::command_buffer_failed) == 1,
+                "wait with an open encoder was not counted once");
+        requireContains(gCapture.firstMessage("op=command_buffer"), "reason=encoder_active",
+                        "encoder-active wait detail");
     }
-    require(failuresOf(FailureReason::command_buffer_failed) == beforeWait + 1,
-            "wait with an open encoder was not counted once");
-    requireContains(gCapture.firstMessage("Invalid Direct shared event wait"), "reason=encoder_active",
-                    "encoder-active wait detail");
 
-    const auto beforeCommitSignal = failuresOf(FailureReason::command_buffer_failed);
     {
+        reset_failure_accounting_for_tests();
+        gCapture.clear();
         id<MTLCommandBuffer> buffer = [queue commandBuffer];
         [buffer commit];
         [buffer waitUntilCompleted];
         [buffer encodeSignalEvent:event value:2];
         require(buffer.error != nil, "after-commit signal did not fail the buffer");
+        require(failuresOf(FailureReason::command_buffer_failed) == 1,
+                "after-commit signal was not counted once");
+        requireContains(gCapture.firstMessage("op=command_buffer"), "reason=committed",
+                        "committed signal detail");
     }
-    require(failuresOf(FailureReason::command_buffer_failed) == beforeCommitSignal + 1,
-            "after-commit signal was not counted once");
-    requireContains(gCapture.firstMessage("Invalid Direct shared event signal"), "reason=committed",
-                    "committed signal detail");
 
-    const auto beforeCommitWait = failuresOf(FailureReason::command_buffer_failed);
     {
+        reset_failure_accounting_for_tests();
+        gCapture.clear();
         id<MTLCommandBuffer> buffer = [queue commandBuffer];
         [buffer commit];
         [buffer waitUntilCompleted];
         [buffer encodeWaitForEvent:event value:2];
         require(buffer.error != nil, "after-commit wait did not fail the buffer");
+        require(failuresOf(FailureReason::command_buffer_failed) == 1,
+                "after-commit wait was not counted once");
+        requireContains(gCapture.firstMessage("op=command_buffer"), "reason=committed",
+                        "committed wait detail");
     }
-    require(failuresOf(FailureReason::command_buffer_failed) == beforeCommitWait + 1,
-            "after-commit wait was not counted once");
-    requireContains(gCapture.firstMessage("Invalid Direct shared event wait"), "reason=committed",
-                    "committed wait detail");
     puts("PASS misuse: open encoder and after-commit still fail with named reasons");
 }
 
