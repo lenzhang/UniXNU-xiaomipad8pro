@@ -433,6 +433,7 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
 {
     if (_batch.dispatches.empty())
         return;
+    gDirectDeviceState->replayDrains.fetch_add(1, std::memory_order_relaxed);
     [self.commandBuffer checkIndirectScenes];
     _batch.single_encoder = true;
     DirectComputeWindow window;
@@ -448,6 +449,7 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
 - (void)replayIndirectCommands:(NAMDirectIndirectCommandBuffer*)icb range:(NSRange)range
 {
     const auto entries = [icb snapshot:range];
+    const bool previousReplay = std::exchange(_inReplay, true);
     for (const auto& entry : entries) {
         const auto& r = entry.record;
         const auto& refs = entry.resources;
@@ -457,8 +459,10 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
             continue;
         if (r.type != MTLIndirectCommandTypeConcurrentDispatch && r.type != MTLIndirectCommandTypeConcurrentDispatchThreads)
             throw std::invalid_argument("invalid Direct indirect dispatch type");
-        if (r.barrier)
+        if (r.barrier) {
+            gDirectDeviceState->replayBarrierDrains.fetch_add(1, std::memory_order_relaxed);
             [self drainIndirectDispatches];
+        }
         if (!icb.descriptor.inheritPipelineState)
             _pipeline = refs.pipeline;
         if (!icb.descriptor.inheritBuffers) {
@@ -479,6 +483,8 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
             throw std::invalid_argument(error.localizedDescription.UTF8String);
     }
     [self drainIndirectDispatches];
+    if (!previousReplay)
+        _inReplay = false;
 }
 - (void)executeIndirect:(id<MTLIndirectCommandBuffer>)buffer range:(NSRange)range
                indirect:(id<MTLBuffer>)indirect offset:(NSUInteger)offset
@@ -493,6 +499,7 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
         auto* replay = [NAMDirectComputeEncoder new];
         replay.device = self.device;
         replay.dispatchType = self.dispatchType;
+        gDirectDeviceState->replayRanges.fetch_add(1, std::memory_order_relaxed);
         replay->_indirectResources = _indirectResources;
         replay->_textures = _textures;
         replay->_samplers = _samplers;
