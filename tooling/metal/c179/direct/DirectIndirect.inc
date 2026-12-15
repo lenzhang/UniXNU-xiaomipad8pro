@@ -10,15 +10,23 @@ struct DirectICBRecord {
     uint32_t strides[native::buffer_slots];
     uint32_t threadgroup[native::buffer_slots];
     MTLSize grid, local;
+    MTLRegion stageIn;
+    NSUInteger imageWidth, imageHeight;
     MTLPrimitiveType primitive;
     MTLIndexType indexType;
     NSUInteger start, count, instances, baseInstance, indexOffset;
     NSInteger baseVertex;
+    MTLCullMode cull;
+    MTLWinding winding;
+    MTLTriangleFillMode fill;
+    MTLDepthClipMode clip;
+    float bias, scale, clamp;
 };
 static_assert(std::is_trivially_copyable_v<DirectICBRecord>);
 
 struct DirectICBResources {
     id pipeline;
+    id<MTLDepthStencilState> depth;
     NAMDirectBuffer* indices;
     std::vector<NAMDirectBuffer*> buffers[2];
     NSString* error;
@@ -87,6 +95,11 @@ static bool directICBRange(NSRange range, NSUInteger size)
 }
 - (NSUInteger)size { return _resources.size(); }
 - (NSUInteger)allocatedSize { return _directCommandStorage.allocatedSize; }
+- (kern_return_t)setOwnerWithIdentity:(task_id_token_t)identity
+{
+    (void)identity;
+    return KERN_NOT_SUPPORTED; // The Direct allocation belongs to the creating task.
+}
 // Argument encoders can retain directCommandStorage and use this address.
 // GPU-authored resource IDs will need resolution against resident objects.
 - (MTLResourceID)gpuResourceID { return {_directCommandStorage.gpuAddress}; }
@@ -240,6 +253,19 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
             r.threadgroup[index] = uint32_t(length);
     }];
 }
+// Preserve stage-in and imageblock state across edits and copies. The current
+// Direct compute ABI has no stage-in fetch or explicit imageblock operand.
+- (void)setStageInRegion:(MTLRegion)region
+{
+    [self edit:^(DirectICBRecord& r, DirectICBResources&) { r.stageIn = region; }];
+}
+- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height
+{
+    [self edit:^(DirectICBRecord& r, DirectICBResources&) {
+        r.imageWidth = width;
+        r.imageHeight = height;
+    }];
+}
 - (void)concurrentDispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)local
 {
     [self edit:^(DirectICBRecord& r, DirectICBResources&) {
@@ -262,6 +288,39 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline
 {
     [self pipeline:pipeline type:objc_getClass("NAMDirectRenderPipeline")];
+}
+- (void)setDepthStencilState:(id<MTLDepthStencilState>)depth
+{
+    [self edit:^(DirectICBRecord&, DirectICBResources& refs) {
+        if (depth && (![depth isKindOfClass:objc_getClass("NAMDirectDepthStencil")] || depth.device != self.owner.device))
+            refs.error = @"foreign Direct indirect depth state";
+        else
+            refs.depth = depth;
+    }];
+}
+- (void)setDepthBias:(float)bias slopeScale:(float)scale clamp:(float)clamp
+{
+    [self edit:^(DirectICBRecord& r, DirectICBResources&) {
+        r.bias = bias;
+        r.scale = scale;
+        r.clamp = clamp;
+    }];
+}
+- (void)setCullMode:(MTLCullMode)mode
+{
+    [self edit:^(DirectICBRecord& r, DirectICBResources&) { r.cull = mode; }];
+}
+- (void)setDepthClipMode:(MTLDepthClipMode)mode
+{
+    [self edit:^(DirectICBRecord& r, DirectICBResources&) { r.clip = mode; }];
+}
+- (void)setFrontFacingWinding:(MTLWinding)winding
+{
+    [self edit:^(DirectICBRecord& r, DirectICBResources&) { r.winding = winding; }];
+}
+- (void)setTriangleFillMode:(MTLTriangleFillMode)mode
+{
+    [self edit:^(DirectICBRecord& r, DirectICBResources&) { r.fill = mode; }];
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
@@ -317,6 +376,17 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
 // encoders and the current prefix before it. Keep the original encoder live
 // for subsequent dispatches/blits, with its bindings and pipeline unchanged.
 @implementation NAMDirectCommandBuffer (IndirectCommands)
+- (void)checkIndirectScenes
+{
+    // record: retains only the scene generations the selected pipelines use.
+    // Prior and subsequent direct batches have their own lists in flushCompute.
+    std::vector<DirectSceneRef> scenes;
+    @synchronized(self) {
+        scenes.swap(_scenes);
+    }
+    for (const auto& scene : scenes)
+        scene->checkReady();
+}
 - (void)recordIndirectTask:(dispatch_block_t)task afterCompute:(native::Engine::Batch*)compute
                      blits:(std::vector<render::Blit>*)blits
 {
@@ -348,6 +418,7 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
 {
     if (_batch.dispatches.empty())
         return;
+    [self.commandBuffer checkIndirectScenes];
     _batch.single_encoder = true;
     DirectComputeWindow window;
     try {
@@ -416,9 +487,6 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
             auto selected = indirect ? directICBExecutionRange(icb.device, indirect, offset) : range;
             replay.commandBuffer = owner;
             @try {
-                for (const auto& slot : replay->_buffers)
-                    if (slot.scene)
-                        slot.scene->checkReady();
                 [replay replayIndirectCommands:icb range:selected];
             } @finally {
                 replay.commandBuffer = nil;
@@ -476,6 +544,14 @@ using DirectIndirectDraw = void (^)(id<MTLRenderCommandEncoder>);
                     beforeStages:MTLRenderStageVertex | MTLRenderStageFragment];
             if (!desc.inheritPipelineState)
                 [encoder setRenderPipelineState:refs.pipeline];
+            if (@available(macOS 26, *)) {
+                if (!desc.inheritDepthStencilState) [encoder setDepthStencilState:refs.depth];
+                if (!desc.inheritDepthBias) [encoder setDepthBias:r.bias slopeScale:r.scale clamp:r.clamp];
+                if (!desc.inheritDepthClipMode) [encoder setDepthClipMode:r.clip];
+                if (!desc.inheritCullMode) [encoder setCullMode:r.cull];
+                if (!desc.inheritFrontFacingWinding) [encoder setFrontFacingWinding:r.winding];
+                if (!desc.inheritTriangleFillMode) [encoder setTriangleFillMode:r.fill];
+            }
             if (!desc.inheritBuffers) {
                 for (NSUInteger i = 0; i < native::buffer_slots; ++i) {
                     auto* vertex = i < refs.buffers[0].size() ? refs.buffers[0][i] : nil;
