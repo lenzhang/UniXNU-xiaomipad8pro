@@ -267,8 +267,7 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
             r.threadgroup[index] = uint32_t(length);
     }];
 }
-// Preserve stage-in and imageblock state across edits and copies. The current
-// Direct compute ABI has no stage-in fetch or explicit imageblock operand.
+// Preserve stage-in state across edits and copies for the compute stage-input path.
 - (void)setStageInRegion:(MTLRegion)region
 {
     [self edit:^(DirectICBRecord& r, DirectICBResources&) { r.stageIn = region; }];
@@ -467,6 +466,7 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
         }
         for (unsigned i = 0; i < _threadgroup.size(); ++i)
             _threadgroup[i] = r.threadgroup[i];
+        [self setImageblockWidth:r.imageWidth height:r.imageHeight];
         [self record:r.grid local:r.local threads:r.type == MTLIndirectCommandTypeConcurrentDispatchThreads
              indirect:nil offset:0];
         // record: reports failures to the enclosing command buffer. Stop
