@@ -346,6 +346,30 @@ class KnownOpenTests(Base):
         self.assertEqual(v, "FAIL", why)
         self.assertIn("still beyond the limit", why)
 
+    def add_uniform(self):
+        with redirect_stdout(io.StringIO()):
+            rc = gbgate.main(["known-add", "pad1", "*", "--kind", "cpu", "--section", "all", "--cond", "uniform",
+                              "--bound", "7", "--kits", "S36p40,S36p41", "--open",
+                              "--reason", "CPU uniform -5 % (lead: c1 never at 4320 MHz)", "--ref", self.ref])
+        self.assertEqual(rc, 0)
+
+    def test_uniform_bounded_row(self):
+        self.add_uniform()
+        d = folder(self.root, "u5", cpu=(2162, 5913),
+                   mcw={n: (1472 if n == "Photo Editor" else round(v * 0.951)) for n, v in MCW.items()})
+        v, why, _, _ = self.g([d], "S36p41")           # the S40 shape: SC -5 %, PE -74 %, the rest -4.9 %
+        self.assertEqual(v, "FAIL-KNOWN", why)
+        self.assertIn("KNOWN-OPEN Photo Editor MC -74 % since S38/39 userland + KNOWN-OPEN CPU uniform -5 %", why)
+        self.assertIn("KNOWN-OPEN CPU uniform -5 % (lead: c1 never at 4320 MHz) (CPU SC 2162", why)
+        v, why, _, _ = self.g([d], "S36p42")           # both rows expire at S36p42
+        self.assertEqual(v, "FAIL", why)
+        self.assertNotIn("KNOWN-OPEN", why)
+        d8 = folder(self.root, "u8", cpu=(2090, 5800),  # SC -8.2 %: beyond the -7 % bound
+                    mcw={n: (1472 if n == "Photo Editor" else round(v * 0.92)) for n, v in MCW.items()})
+        v, why, _, _ = self.g([d8], "S36p41")
+        self.assertEqual(v, "FAIL", why)
+        self.assertIn("beyond the known-open bound -7 %", why)
+
     def test_no_raise_kits(self):
         d = self.run_folder(1.0, gpu_score=9800)        # GPU total +5 %: would raise
         with open(self.ref) as f:

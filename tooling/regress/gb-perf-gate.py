@@ -39,7 +39,10 @@ known rows fail the verdict is FAIL-KNOWN (the next kit is not blocked if it car
 KNOWN-OPEN rows (coordinator 12-15 18:3x, Photo Editor MC -74 % since the S36p38/39 userland, open, expires at S36p42): `known-add
 --kind cpu --section mc --open` for one CPU workload: the CPU MC limit is then judged on the geomean of the OTHER MC workloads
 against the reference's (the collapsed workload logged `KNOWN-OPEN <reason>`); the rest of the CPU (SC, the other MC
-workloads) still has to be within limits. Kits listed in the reference's `no_raise_kits` never raise a reference.
+workloads) still has to be within limits. A bounded uniform row (`--kind cpu --cond uniform --bound 7 --section all
+--open`, coordinator 12-15 18:4x: SC and the other MC workloads -5 %, lead c1 never at 4320 MHz) excuses a CPU section
+down to -BOUND % only (after the workload row, on the other workloads); worse is still a FAIL. Kits listed in the
+reference's `no_raise_kits` never raise a reference.
 Prints one line `GB-PERF-GATE PASS|FAIL|FAIL-KNOWN|VOID: why` (VOID only from `grade` while a rerun is still due).
 Exit 0 PASS, 1 FAIL, 2 VOID, 3 usage or harness error, 4 FAIL-KNOWN.
 
@@ -277,8 +280,9 @@ def pct(new, old):
 
 
 def grade_cpu(part, ref, tol, known=()):
-    """known: [(section, workload, label)] KNOWN-OPEN CPU rows for this kit. A section that fails only because of its
-    known workload (the geomean of its other workloads is within the limit) is reported as the known label instead."""
+    """known: KNOWN-OPEN CPU rows for this kit, dicts with section (sc|mc|all), workload, cond (below|uniform), bound,
+    label. A failing section is excused when (1) its collapsed known workload explains it (the geomean of its other
+    workloads is within the limit), or (2) a bounded uniform row covers what remains (down to -bound %). Else FAIL."""
     fails, lines = [], []
     if not ref:
         return ["no CPU reference for this pad"], lines
@@ -289,9 +293,10 @@ def grade_cpu(part, ref, tol, known=()):
         if d >= -tol:
             continue
         text = f"CPU {name} {s[k]} is {d:+.1f} % vs {ref[k]} (limit -{tol:g} %)"
-        for sec, wl, label in known:
-            if sec != k:
-                continue
+        mine = [r for r in known if r.get("section") in (k, "all")]
+        eff, labels, notes = d, [], []
+        for r in (r for r in mine if r.get("cond") == "below"):
+            wl = r["workload"]
             new, old = s.get(f"{k}_workloads", {}), ref_cpu_workloads(ref, k)
             if wl not in new or wl not in old:
                 lines.append(f"  known-open {name} {wl}: no per-workload score in the run or the reference; not applied")
@@ -300,12 +305,24 @@ def grade_cpu(part, ref, tol, known=()):
             rest = geomean_pct(new, old, wl)
             lines.append(f"  {name} {wl} {new[wl]} vs {old[wl]} ({wd:+.1f} %); the other {name} workloads "
                          + (f"{rest:+.1f} % (geomean)" if rest is not None else "n/a"))
-            if wd < -tol and rest is not None and rest >= -tol:
-                text = f"{label} ({text}; {wl} {wd:+.1f} %, the other {name} workloads {rest:+.1f} %)"
+            if wd < -tol and rest is not None:
+                eff = rest
+                labels.append(r["label"])
+                notes.append(f"{wl} {wd:+.1f} %, the other {name} workloads {rest:+.1f} %")
                 break
-            if rest is not None:
-                text += f" [without the known-open {wl}: {rest:+.1f} %, still beyond the limit]"
-        fails.append(text)
+        uni = [r for r in mine if r.get("cond") == "uniform"]
+        if eff < -tol and uni:
+            bound = min(float(r.get("bound") or 0) for r in uni)
+            if eff >= -bound:
+                labels.append(uni[0]["label"])
+                notes.append(f"{name} {eff:+.1f} % within the known-open bound -{bound:g} %")
+                eff = 0.0
+            else:
+                notes.append(f"{name} {eff:+.1f} % is beyond the known-open bound -{bound:g} %")
+        if labels and eff >= -tol:
+            fails.append(f"{' + '.join(labels)} ({text}; {'; '.join(notes)})")
+        else:
+            fails.append(text + (f" [{'; '.join(notes)}: still beyond the limit]" if notes else ""))
     return fails, lines
 
 
@@ -387,7 +404,8 @@ def known_rows(padref, kit):
     rows = []
     for k in padref.get("known", []):
         if kit in k.get("kits", []):
-            rows.append((k["kind"], k["workload"], k["cond"], k["fixed_in"], k["reason"], k.get("section", "")))
+            rows.append((k["kind"], k["workload"], k["cond"], k["fixed_in"], k["reason"], k.get("section", ""),
+                         k.get("bound")))
     return rows
 
 
@@ -411,7 +429,7 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
     def is_known(text):
         if text.startswith("KNOWN-"):       # already labelled by grade_cpu (a KNOWN-OPEN CPU row)
             return text
-        for kind, wl, cond, fixed_in, reason, _sec in known:
+        for kind, wl, cond, fixed_in, reason, _sec, _bound in known:
             if kind == "gpu" and cond == "zero" and text.startswith(f"GPU {wl} = 0"):
                 return f"{known_label(fixed_in, reason)} ({text})"
             if kind == "gpu" and cond == "below" and text.startswith(f"GPU {wl} ") and " % vs " in text:
@@ -443,7 +461,8 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
             continue
         if part["kind"] == "cpu":
             f, lines = grade_cpu(part, padref.get("cpu"), cpu_tol,
-                                 [(sec, wl, known_label(fi, rs)) for kd, wl, _c, fi, rs, sec in known if kd == "cpu"])
+                                 [{"section": sec, "workload": wl, "cond": c, "bound": b, "label": known_label(fi, rs)}
+                                  for kd, wl, c, fi, rs, sec, b in known if kd == "cpu"])
         else:
             f, lines = grade_gpu(part, padref.get("gpu"), gpu_tol)
             gpu_fails = f
@@ -481,8 +500,11 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
 def cmd_known_add(args):
     ref_all = load_ref(args.ref)
     padref = ref_all.setdefault(args.pad, {})
-    if args.kind == "cpu" and args.section not in ("sc", "mc"):
-        print("known-add: --kind cpu needs --section sc|mc")
+    if args.kind == "cpu" and args.section not in ("sc", "mc", "all"):
+        print("known-add: --kind cpu needs --section sc|mc|all")
+        return 3
+    if args.cond == "uniform" and (args.kind != "cpu" or not args.bound or args.bound <= 0):
+        print("known-add: --cond uniform is a CPU row and needs --bound PCT (> 0)")
         return 3
     fixed_in = "OPEN" if args.open else args.fixed_in
     if not fixed_in:
@@ -493,6 +515,8 @@ def cmd_known_add(args):
            "set": datetime.datetime.now().strftime("%Y-%m-%d %H:%M")}
     if args.kind == "cpu":
         row["section"] = args.section
+    if args.cond == "uniform":
+        row["bound"] = args.bound
     padref.setdefault("known", []).append(row)
     save_ref(args.ref, ref_all)
     print(f"{args.pad} known: {args.kind.upper()} {args.section + ' ' if args.kind == 'cpu' else ''}{args.workload} "
@@ -747,12 +771,13 @@ def main(argv=None):
     p = sub.add_parser("known-add", help="a known-pending code FAIL for named kits (logged KNOWN-FIXED-IN)")
     p.add_argument("pad", choices=["pad1", "pad2"])
     p.add_argument("workload", help='GPU workload name, e.g. "Path Tracer"')
-    p.add_argument("--cond", choices=["zero", "below"], default="zero")
+    p.add_argument("--cond", choices=["zero", "below", "uniform"], default="zero")
     p.add_argument("--kits", required=True, help="comma list of kit labels it applies to (never later kits)")
     p.add_argument("--fixed-in", default=None)
     p.add_argument("--open", action="store_true", help="KNOWN-OPEN: no fix yet (the kits list is its expiry)")
     p.add_argument("--kind", choices=["gpu", "cpu"], default="gpu")
-    p.add_argument("--section", choices=["sc", "mc"], default=None, help="CPU rows: the section of the workload")
+    p.add_argument("--section", choices=["sc", "mc", "all"], default=None, help="CPU rows: sc, mc or all")
+    p.add_argument("--bound", type=float, default=None, help="uniform rows: excuse down to -BOUND %% only")
     p.add_argument("--reason", required=True)
     p.add_argument("--ref", default=None)
     p.set_defaults(func=cmd_known_add)
