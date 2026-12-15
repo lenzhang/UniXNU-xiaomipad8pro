@@ -2,6 +2,7 @@
 // Included in the graphics AIR module of the unified crate. The graphics
 // compiler's callback ABI stays the same as in its standalone host harness.
 
+use metal2vulkan::error::{Error, RuntimeInput};
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use std::cell::RefCell;
 
@@ -78,6 +79,43 @@ extern "C" fn piano_render_gfx_clear_specialization() {
     let _ = SPECIALIZATION.take();
 }
 
+/// Sets every constant `function` declares and its caller left unset to zero (false for a bool).
+fn zero_unset_constants(function: &mut FunctionDescriptor) -> Result<(), String> {
+    let declared: Vec<_> = function.function.info().constants.to_vec();
+    for constant in declared {
+        let (Some(index), Some(ty)) = (constant.index, constant.ty) else { continue };
+        if function.constants.by_name.contains_key(&constant.name) || function.constants.by_index.contains_key(&index) {
+            continue;
+        }
+        let bytes = constant_bytes(ty.as_raw());
+        if bytes == 0 {
+            return Err(format!("function constant {} of type {} takes no value", constant.name, ty.as_raw()));
+        }
+        function.constants.by_index.insert(index, FunctionConstantValue::new(ty, vec![0u8; bytes]));
+    }
+    Ok(())
+}
+
+/// Packed bytes of a function constant's `MTLDataType`: each scalar family numbers its 1- to 4-lane types consecutively.
+fn constant_bytes(raw: u32) -> usize {
+    let (first, scalar) = match raw {
+        3..=6 => (3, 4),
+        16..=19 => (16, 2),
+        29..=32 => (29, 4),
+        33..=36 => (33, 4),
+        37..=40 => (37, 2),
+        41..=44 => (41, 2),
+        45..=48 => (45, 1),
+        49..=52 => (49, 1),
+        53..=56 => (53, 1),
+        81..=84 => (81, 8),
+        85..=88 => (85, 8),
+        121..=124 => (121, 2),
+        _ => return 0,
+    };
+    (raw - first + 1) as usize * scalar
+}
+
 fn translate_with_constants(
     vs: &[u8],
     fs: &[u8],
@@ -130,7 +168,22 @@ fn translate_with_constants(
         );
     }
     descriptor.raster_sample_count = options.samples;
-    let pipeline = device()?.compile_render_pipeline(&descriptor, &budget).map_err(|e| e.to_string())?;
+    let pipeline = match device()?.compile_render_pipeline(&descriptor, &budget) {
+        // Metal accepts a function whose code reads a constant the caller left unset (Core Animation's
+        // generic fixed_frag_lph_cpf, spec Xgc, reads constants only its other specializations set);
+        // the translator needs a value, and zero is what such a read yields. As the translator
+        // bridge does (nmb_function_new_specialized_zero_rest), retry once with every declared
+        // constant the caller did not set at zero; set constants keep their values.
+        Err(Error::NeedsInput(RuntimeInput::FunctionConstant { .. })) => {
+            for stage in [&mut descriptor.vertex, descriptor.fragment.as_mut().ok_or("no fragment")?] {
+                if let StageSource::Function(function) = stage {
+                    zero_unset_constants(function)?;
+                }
+            }
+            device()?.compile_render_pipeline(&descriptor, &budget).map_err(|e| e.to_string())?
+        }
+        other => other.map_err(|e| e.to_string())?,
+    };
     let [vs, fs] = pipeline.stages.as_slice() else {
         return Err("direct render requires linked VS and FS stages".into());
     };

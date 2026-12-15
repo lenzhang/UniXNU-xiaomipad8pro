@@ -125,6 +125,13 @@ fn device() -> Result<Device, String> {
     limits.max_image_dimension_3d = 2048;
     limits.max_image_dimension_cube = 16384;
     limits.max_image_array_layers = 2048;
+    // Gen8's signed five-bit constant texture offsets, as Turnip exposes them (the compute profile in
+    // air/air.rs carries the same). Core Animation's fixed-function fragment shaders (fixed_frag_*)
+    // sample with constant offsets; without these limits the translator refuses them.
+    limits.min_texel_offset = -16;
+    limits.max_texel_offset = 15;
+    limits.min_texel_gather_offset = -32;
+    limits.max_texel_gather_offset = 31;
     let samples = vk::SampleCountFlags::from_raw(1 | 2 | 4);
     limits.framebuffer_color_sample_counts = samples;
     limits.framebuffer_integer_color_sample_counts = samples;
