@@ -45,10 +45,8 @@ inline bool parseValues(const char *&p, const Spec &spec, Row &row)
     // Saturate while consuming all digits, including numbers too large for an integer.
     uint32_t value = 0;
     do {
-      if (value <= spec.max) {
-        const uint64_t next = uint64_t(value) * 10 + unsigned(*p - '0');
-        value = next > spec.max ? spec.max : uint32_t(next);
-      }
+      const uint64_t next = uint64_t(value) * 10 + unsigned(*p - '0');
+      value = next > spec.max ? spec.max : uint32_t(next);
       ++p;
     } while (*p >= '0' && *p <= '9');
     row.values[count++] = spec.clamp(negative ? -int64_t(value) : value);
@@ -71,7 +69,7 @@ class Table {
   void select(PowerState state) { state_ = state; }
   uint32_t effective(unsigned i) const { return overridden(i) ? overrides_[i] : rows_[i].values[unsigned(state_)]; }
   bool overridden(unsigned i) const { return mask_ & (1u << i); }
-  unsigned overrideCount() const { return __builtin_popcount(mask_); }
+  unsigned overrideCount() const { return unsigned(__builtin_popcount(mask_)); }
   void setOverride(unsigned i, uint32_t value)
   {
     overrides_[i] = value;
