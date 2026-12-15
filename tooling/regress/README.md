@@ -174,6 +174,24 @@ reads, the spinners' CPU share. `--count FILE.ndjson --boot --start --end --mark
 pad1 S36p38 logged tens of thousands of these (no wallpaper, no menu bar, a capture abort) while runs=1, the timeout
 counters and the CA host all passed.
 
+## The GB score gate (2026-12-15, HARD)
+
+`python3 tooling/regress/gb-perf-gate.py run PAD --out DIR --runner RUNNER --kit LABEL [--lock-held]` (exit 0 PASS,
+1 FAIL; the install chain runs it after the WindowServer-on-Direct gate). Why: pad1 went from GB7.1 CPU 2276/7322 (S36p36)
+to 2043/5495 and Metal Path Tracer 0 (S36p39) while every other gate stayed green; none measured the owner's goal.
+
+- One GB7.1 CPU run and one GB7.1 Metal run on the INSTALLED kit through the GB lane's runner (run-gb71-ab.sh): every
+  PIANO_* launch variable and PIANO_ALT_NAM_EXEC removed, so Geekbench loads the system bundle; charge hold per run,
+  chill to die <= 42 C, quiet check, settle to max cpufreq hot_dC <= 60 C (both clusters) after the HID login.
+- FAIL: SC or MC more than 3 % below the pad's reference; any Metal workload 0 or more than 5 % below its reference
+  workload. A workload at 0 FAILs even a VOID run (a 0 is not thermal).
+- VOID (WARM-START, STILL-LATCHED, SETTLE-TIMEOUT, VOID-LATCH, QUIET-FAIL, SPIN of a process other than WindowServer,
+  NO-RESULT): that part is rerun once cold in a fresh folder; VOID twice = FAIL. WindowServer load is measured, not VOID.
+- References: one JSON file per checkout (`GB-PERF-REFERENCE.json` in the git-ignored host-check notes; each pad only against its own);
+  `ref-set` / `ref-show` manage it, and a valid run that beats a reference raises it (old values kept as history).
+- A FAIL blocks the next kit. The lead classifies it code or env with evidence; a code FAIL gets the pre-built
+  single-change variants and a hash-diff bisect, and the pad stays on the better of the two kits.
+
 ## Tests
 
 `python3 scripts/ci/self-tests.py --only tooling/regress` runs [tests/test_run_regress.py](tests/test_run_regress.py) with no

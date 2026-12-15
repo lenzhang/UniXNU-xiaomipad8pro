@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""HARD score gate for an installed kit: GB7.1 CPU and GB7.1 Metal against the pad's best-known reference.
+
+    python3 tooling/regress/gb-perf-gate.py run PAD --out DIR --runner RUNNER [--kit LABEL] [--ref FILE] [--lock-held]
+    python3 tooling/regress/gb-perf-gate.py grade PAD DIR [DIR2] [--kit LABEL] [--ref FILE]
+    python3 tooling/regress/gb-perf-gate.py ref-set PAD cpu|gpu UPLOAD.bin --label TEXT [--ref FILE]
+    python3 tooling/regress/gb-perf-gate.py ref-show [--ref FILE]
+
+Why (coordinator 12-15 16:2x, owner "怎么越迭代，还越差了"): pad1 went from CPU 2259/7117 (S36p36) to 2043/5495 and GPU
+Path Tracer 0 (S36p39) while every install gate stayed green: none of them measured the owner's goal. This one does, as a
+HARD step of every install chain, after ws-direct-gate.
+
+`run` drives the GB lane's runner (run-gb71-ab.sh, passed with --runner or GB_PERF_RUNNER) on the INSTALLED kit: both
+arms are the installed-defaults profile (every PIANO_* launch variable and PIANO_ALT_NAM_EXEC removed, so Geekbench loads
+the system NativeAdrenoMetal bundle), SLICES=0, CPU_RUNS=1, SCORE_PAIRS=1, SCORE_ARMS=A = one CPU run and one Metal run.
+The runner's own rules apply: charge hold per run, chill to die <= 42 C, quiet check, settle to max cpufreq hot_dC <= 60 C
+(both clusters) after the HID login. A part that is VOID is rerun once in a fresh folder after a fresh chill; VOID again
+counts as FAIL.
+
+Validity per run (VOID = not measured): WARM-START (chill timed out), STILL-LATCHED (the GPU latch did not clear before
+the start), SETTLE-TIMEOUT, VOID-LATCH (a GPU hard-latch sample during the run), QUIET-FAIL (never started), SPIN (a
+process other than WindowServer above --spin-pct in the pre-run TOP5), NO-RESULT (no upload document). WindowServer
+load is NOT a VOID: an idle WindowServer that burns CPU is the kit's own behaviour and is measured with it (printed).
+
+Verdict (each pad only against its own reference; references in one JSON file, default GB-PERF-REFERENCE.json in the main
+checkout's git-ignored host-check notes):
+  FAIL  CPU single-core or multi-core more than --cpu-tol (3 %) below the reference;
+  FAIL  any GPU workload scoring 0, or more than --gpu-tol (5 %) below its reference workload;
+  FAIL  a part VOID in both attempts;
+  PASS  otherwise. A valid run that beats a reference raises it (`run`, and `grade --raise`): the CPU reference when
+        both SC and MC are >= and one is higher, the GPU reference when the total is higher and no workload failed;
+        the replaced values go to the reference's history.
+Prints one line `GB-PERF-GATE PASS|FAIL|VOID: why` (VOID only from `grade` while a rerun is still due).
+Exit 0 PASS, 1 FAIL, 2 VOID, 3 usage or harness error.
+"""
+import argparse
+import datetime
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+
+PLAIN = ("PIANO_IOKIT_COHERENCY=- PIANO_METAL_DIRECT=- PIANO_METAL_DIRECT_COMPUTE=- PIANO_METAL_DIRECT_RENDER=- "
+         "PIANO_METAL_DIRECT_RT=- PIANO_DIRECT_UCHE_BARRIER=- PIANO_DIRECT_MERGE_PASSES=- "
+         "PIANO_DIRECT_PIPELINE_DISPATCHES=- PIANO_DIRECT_PIPELINE_PASSES=- PIANO_DIRECT_COALESCE_COMMANDS=- "
+         "PIANO_DIRECT_GRID_PARTITION=- PIANO_DIRECT_PACK_TILE_PAYLOAD=- PIANO_DIRECT_COMPUTE_DEPTH=- "
+         "PIANO_DIRECT_MAX_DISPATCHES=- PIANO_DIRECT_MAX_ENCODER_DISPATCHES=- PIANO_DIRECT_SHADER_CACHE=- "
+         "PIANO_DIRECT_SHADER_CACHE_DIR=- TU_DARWIN_VIRTGPU=- PIANO_ALT_NAM_EXEC=- PIANO_METAL_DIRECT_STATS=1")
+CPU_TOL = 3.0
+GPU_TOL = 5.0
+SPIN_PCT = 20.0
+
+
+def main_checkout():
+    here = os.path.dirname(os.path.abspath(__file__))
+    try:
+        common = subprocess.run(["git", "-C", here, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                capture_output=True, text=True, check=True).stdout.strip()
+        return os.path.dirname(common)
+    except (OSError, subprocess.CalledProcessError):
+        return os.path.normpath(os.path.join(here, "..", ".."))
+
+
+def default_ref():
+    return os.path.join(main_checkout(), "private", "host-checks", "GB-PERF-REFERENCE.json")
+
+
+# --- Geekbench 7.1 upload documents -------------------------------------------------------------------------------
+
+def load_doc(path):
+    """The result JSON of a GB7.1 upload body (multipart field "document")."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    first = raw.lstrip().split(b"\n", 1)[0].strip()
+    boundary = first if first.startswith(b"--") else b"--0xKhTmLbOuNdArY"
+    for part in raw.split(boundary):
+        if b'name="document"' not in part:
+            continue
+        sep = b"\r\n\r\n" if b"\r\n\r\n" in part else b"\n\n"
+        return json.loads(part.split(sep, 1)[1].strip())
+    raise ValueError(f"{path}: no document field")
+
+
+def cpu_scores(doc):
+    return {"sc": int(doc.get("score") or 0), "mc": int(doc.get("multicore_score") or 0)}
+
+
+def gpu_scores(doc):
+    wl = {}
+    for sec in doc.get("sections", []):
+        for w in sec.get("workloads", []):
+            wl[w["name"]] = int(w.get("score") or 0)
+    return {"score": int(doc.get("score") or 0), "workloads": wl}
+
+
+# --- one attempt folder of the runner ------------------------------------------------------------------------------
+
+def _read(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def top5(text):
+    """[(process, pct)] from the last TOP5 line of a quiet-check file."""
+    lines = [ln for ln in text.splitlines() if "TOP5" in ln]
+    if not lines:
+        return []
+    out = []
+    for item in lines[-1].split("TOP5", 1)[1].split(";"):
+        m = re.match(r"\s*(.+?)\s+(-?[\d.]+)\s*$", item)
+        if m:
+            out.append((m.group(1).strip(), float(m.group(2))))
+    return out
+
+
+def run_part(d, kind, spin_pct=SPIN_PCT):
+    """kind cpu|gpu -> dict(valid, why, scores, evidence) for the first run of that kind in folder d."""
+    pat = "score-cpu1-" if kind == "cpu" else "score1-"
+    ups = sorted(glob.glob(os.path.join(d, f"[0-9][0-9]b-gb71-{pat}*-upload.bin")))
+    driver = _read(os.path.join(d, "00-driver.log"))
+    res = {"dir": d, "kind": kind, "valid": False, "why": [], "scores": None, "evidence": {}}
+    if not ups:
+        m = re.search(rf"QUIET-FAIL ({re.escape(pat)}\S*)", driver)
+        res["why"].append("QUIET-FAIL" if m else "NO-RESULT")
+        return res
+    up = ups[0]
+    nn = os.path.basename(up)[:2]
+    tag = os.path.basename(up)[len(nn) + len("b-gb71-"):-len("-upload.bin")]
+    res["evidence"]["upload"] = up
+    try:
+        doc = load_doc(up)
+    except (OSError, ValueError) as e:
+        res["why"].append(f"NO-RESULT ({e})")
+        return res
+    res["scores"] = cpu_scores(doc) if kind == "cpu" else gpu_scores(doc)
+    if (kind == "cpu" and not res["scores"]["sc"]) or (kind == "gpu" and not res["scores"]["score"]):
+        res["why"].append("NO-RESULT (score 0)")
+    chill = _read(os.path.join(d, f"{nn}-chill-{tag}.txt"))
+    m = re.search(r"\[chill:\S+\] (REACHED|TIMEOUT) elapsed=(\d+)s (.*)", chill)
+    res["evidence"]["chill"] = m.group(0).strip()[:200] if m else "no chill line"
+    if not m:
+        res["why"].append("NO-CHILL-RECORD")
+    elif m.group(1) == "TIMEOUT":
+        res["why"].append("WARM-START")
+    if "STILL-LATCHED" in chill:
+        res["why"].append("STILL-LATCHED")
+    if re.search(r"^SETTLE-TIMEOUT ", chill, re.M):
+        res["why"].append("SETTLE-TIMEOUT")
+    elif not re.search(r"^SETTLE ", chill, re.M):
+        res["evidence"]["settle"] = "no settle line (runner without settle, or SETTLE_MAX_S=0)"
+    if "QUIET-WAIVED" in chill or "QUIET-WAIVED" in driver:
+        res["why"].append("QUIET-WAIVED")
+    m = re.search(r"^SETTLE[^\n]*", chill, re.M)
+    if m:
+        res["evidence"]["settle"] = m.group(0)[:160]
+    m = re.search(r"^POST-TEMPS[^\n]*", chill, re.M)
+    if m:
+        res["evidence"]["post_temps"] = m.group(0)[:160]
+    t5 = top5(_read(os.path.join(d, f"{nn}-quiet-{tag}.txt")))
+    res["evidence"]["top5"] = "; ".join(f"{p} {v:g}" for p, v in t5) or "no TOP5"
+    ws = max([v for p, v in t5 if p == "WindowServer"] or [0.0])
+    res["evidence"]["windowserver_pct"] = ws
+    spinners = [(p, v) for p, v in t5 if p not in ("WindowServer", "kernel_task") and v > spin_pct]
+    if spinners:
+        res["why"].append("SPIN " + ",".join(f"{p}={v:g}%" for p, v in spinners))
+    cpt = _read(os.path.join(d, f"{nn}c-cp-timing-{tag}.log"))
+    gs = [ln for ln in cpt.splitlines() if ln.startswith("GS ")]
+    hard = sum(1 for ln in gs if " latched=1" in ln or " why=hard" in ln)
+    res["evidence"]["gs_samples"] = len(gs)
+    res["evidence"]["latch_samples"] = hard
+    if hard:
+        res["why"].append(f"VOID-LATCH ({hard} samples)")
+    elif kind == "gpu" and not gs:
+        res["why"].append("NO-THERMAL-DATA")
+    power = _read(os.path.join(d, f"{nn}-power-{tag}.txt")).replace("\n", " ").strip()
+    res["evidence"]["power"] = power[:160]
+    res["valid"] = not res["why"]
+    return res
+
+
+# --- references ----------------------------------------------------------------------------------------------------
+
+def load_ref(path):
+    if not os.path.exists(path):
+        return {}
+    with open(path) as f:
+        return json.load(f)
+
+
+def save_ref(path, ref):
+    tmp = path + ".new"
+    with open(tmp, "w") as f:
+        json.dump(ref, f, indent=1, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def ref_entry(kind, scores, label, source):
+    e = {"label": label, "source": source, "set": datetime.datetime.now().strftime("%Y-%m-%d %H:%M")}
+    e.update(scores)
+    return e
+
+
+def pct(new, old):
+    return (new - old) * 100.0 / old if old else 0.0
+
+
+def grade_cpu(part, ref, tol):
+    fails, lines = [], []
+    if not ref:
+        return ["no CPU reference for this pad"], lines
+    s = part["scores"]
+    for k, name in (("sc", "SC"), ("mc", "MC")):
+        d = pct(s[k], ref[k])
+        lines.append(f"cpu {name} {s[k]} vs {ref[k]} ({d:+.1f} %)")
+        if d < -tol:
+            fails.append(f"CPU {name} {s[k]} is {d:+.1f} % vs {ref[k]} (limit -{tol:g} %)")
+    return fails, lines
+
+
+def grade_gpu(part, ref, tol):
+    fails, lines = [], []
+    if not ref:
+        return ["no GPU reference for this pad"], lines
+    s = part["scores"]
+    lines.append(f"gpu score {s['score']} vs {ref['score']} ({pct(s['score'], ref['score']):+.1f} %)")
+    for name, rv in ref["workloads"].items():
+        v = s["workloads"].get(name)
+        if v is None:
+            fails.append(f"GPU {name} missing")
+            lines.append(f"gpu {name:<18} missing vs {rv}")
+            continue
+        d = pct(v, rv)
+        lines.append(f"gpu {name:<18} {v:>6} vs {rv:>6} ({d:+.1f} %)")
+        if v == 0:
+            fails.append(f"GPU {name} = 0")
+        elif d < -tol:
+            fails.append(f"GPU {name} {v} is {d:+.1f} % vs {rv} (limit -{tol:g} %)")
+    return fails, lines
+
+
+def maybe_raise(ref_all, pad, cpu, gpu, kit, gpu_fails, out):
+    """Raise the pad's references that a valid run beat; returns the list of raised kinds."""
+    raised = []
+    padref = ref_all.setdefault(pad, {})
+    if cpu and cpu["valid"]:
+        r, s = padref.get("cpu"), cpu["scores"]
+        if r and s["sc"] >= r["sc"] and s["mc"] >= r["mc"] and (s["sc"], s["mc"]) != (r["sc"], r["mc"]):
+            hist = r.pop("history", [])
+            hist.append({k: r[k] for k in ("label", "source", "set", "sc", "mc")})
+            padref["cpu"] = ref_entry("cpu", s, kit, cpu["evidence"]["upload"])
+            padref["cpu"]["history"] = hist
+            raised.append("cpu")
+    if gpu and gpu["valid"] and not gpu_fails:
+        r, s = padref.get("gpu"), gpu["scores"]
+        if r and s["score"] > r["score"]:
+            hist = r.pop("history", [])
+            hist.append({k: r[k] for k in ("label", "source", "set", "score")})
+            padref["gpu"] = ref_entry("gpu", s, kit, gpu["evidence"]["upload"])
+            padref["gpu"]["history"] = hist
+            raised.append("gpu")
+    for k in raised:
+        out.append(f"RAISED {pad} {k} reference to {kit}: "
+                   + (f"{padref[k]['sc']}/{padref[k]['mc']}" if k == "cpu" else f"{padref[k]['score']}"))
+    return raised
+
+
+def pick(parts):
+    """The first valid part, else the last attempt's (VOID) part."""
+    for p in parts:
+        if p["valid"]:
+            return p
+    return parts[-1]
+
+
+def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=SPIN_PCT, final=True, do_raise=False):
+    """Returns (verdict, why, report lines, summary dict). final=False: a part VOID in every attempt is VOID (rerun
+    due); final=True: it is a FAIL."""
+    ref_all = load_ref(ref_path)
+    padref = ref_all.get(pad, {})
+    out = [f"# gb-perf-gate {pad} kit={kit} attempts={len(dirs)} ref={ref_path}"]
+    cpu = pick([run_part(d, "cpu", spin_pct) for d in dirs])
+    gpu = pick([run_part(d, "gpu", spin_pct) for d in dirs])
+    fails, voids = [], []
+    gpu_fails = []
+    for part in (cpu, gpu):
+        ev = part["evidence"]
+        out.append(f"{part['kind']}: {'VALID' if part['valid'] else 'VOID ' + ', '.join(part['why'])} "
+                   f"({os.path.basename(part['dir'])}) chill: {ev.get('chill', '-')}")
+        out.append(f"  settle: {ev.get('settle', '-')} | latch samples {ev.get('latch_samples', '-')}"
+                   f" of {ev.get('gs_samples', '-')} | WindowServer pre-run {ev.get('windowserver_pct', '-')} %")
+        out.append(f"  TOP5: {ev.get('top5', '-')} | power: {ev.get('power', '-')}")
+        if not part["valid"]:
+            voids.append(f"{part['kind']} VOID ({', '.join(part['why'])})")
+            if part["kind"] == "gpu" and part["scores"]:
+                # A workload at 0 is broken, not slow: no thermal state explains it, so it FAILs a VOID run too.
+                s = part["scores"]
+                out.append(f"  (VOID run, information only) gpu score {s['score']}: "
+                           + " ".join(f"{n.split()[0]}={v}" for n, v in s["workloads"].items()))
+                zero = [n for n, v in s["workloads"].items() if v == 0]
+                fails.extend(f"GPU {n} = 0 (in a VOID run: a 0 is not thermal)" for n in zero)
+                gpu_fails = gpu_fails + zero
+            continue
+        if part["kind"] == "cpu":
+            f, lines = grade_cpu(part, padref.get("cpu"), cpu_tol)
+        else:
+            f, lines = grade_gpu(part, padref.get("gpu"), gpu_tol)
+            gpu_fails = f
+        out.extend("  " + ln for ln in lines)
+        fails.extend(f)
+    for k in ("cpu", "gpu"):
+        r = padref.get(k)
+        out.append(f"ref {k}: " + (f"{r.get('label')} " + (f"{r['sc']}/{r['mc']}" if k == "cpu" else f"{r['score']}")
+                                   + f" ({r.get('source')})" if r else "none"))
+    if voids and final:
+        fails.extend(v + " in every attempt (counts as FAIL)" for v in voids)
+    summary = {"pad": pad, "kit": kit, "attempts": dirs, "cpu": cpu, "gpu": gpu, "fails": fails, "voids": voids}
+    if fails:
+        verdict, why = "FAIL", "; ".join(fails)
+    elif voids:
+        verdict, why = "VOID", "; ".join(voids) + " (rerun once cold)"
+    else:
+        verdict = "PASS"
+        why = (f"CPU {cpu['scores']['sc']}/{cpu['scores']['mc']}, GPU {gpu['scores']['score']} on {kit}"
+               f" (refs: CPU {padref['cpu']['sc']}/{padref['cpu']['mc']}, GPU {padref['gpu']['score']})")
+    if do_raise and verdict != "VOID":
+        raised = maybe_raise(ref_all, pad, cpu, gpu, kit, gpu_fails, out)
+        if raised:
+            save_ref(ref_path, ref_all)
+        summary["raised"] = raised
+    return verdict, why, out, summary
+
+
+# --- runner --------------------------------------------------------------------------------------------------------
+
+def runner_env(pad, run_dir, cpu_runs, score_pairs, lock_held):
+    env = dict(os.environ)
+    env.update({
+        "PAD": pad, "RUN_DIR": run_dir, "VA": "DL@inst", "VB": "DL@inst2",
+        "ARM_ENV_inst": PLAIN, "ARM_ENV_inst2": PLAIN,
+        "SLICES": "0", "WARM": "0", "CPU_RUNS": str(cpu_runs), "SCORE_PAIRS": str(score_pairs), "SCORE_ARMS": "A",
+        "CHILL_DIE_C": "42.0", "SETTLE_HOT_DC": "600", "SETTLE_MAX_S": "300",
+    })
+    if lock_held:
+        env.update({"LOCK_PREHELD": "1", "KEEP_LOCK": "1"})
+    return env
+
+
+def run_attempt(args, run_dir, cpu_runs, score_pairs, log):
+    lock = f"/tmp/{args.pad}.lock"
+    if args.lock_held and not os.path.isdir(lock):
+        # The caller's lock went away (the runner drops a pre-held lock when the pad does not answer): take it again.
+        try:
+            os.mkdir(lock)
+        except FileExistsError:
+            pass
+    env = runner_env(args.pad, run_dir, cpu_runs, score_pairs, args.lock_held)
+    log.write(f"== {datetime.datetime.now():%F %T} runner {args.runner} RUN_DIR={run_dir} CPU_RUNS={cpu_runs} "
+              f"SCORE_PAIRS={score_pairs}\n")
+    log.flush()
+    try:
+        p = subprocess.run(["/bin/bash", args.runner], env=env, stdin=subprocess.DEVNULL, stdout=log,
+                           stderr=subprocess.STDOUT, timeout=args.timeout)
+        rc = p.returncode
+    except subprocess.TimeoutExpired:
+        rc = "timeout"
+    log.write(f"== {datetime.datetime.now():%F %T} runner rc={rc}\n")
+    log.flush()
+    return rc
+
+
+def cmd_run(args):
+    runner = args.runner or os.environ.get("GB_PERF_RUNNER")
+    if not runner or not os.path.isfile(runner):
+        print("GB-PERF-GATE FAIL: harness: no runner (--runner or GB_PERF_RUNNER)")
+        return 3
+    args.runner = runner
+    ref_all = load_ref(args.ref)
+    if not ref_all.get(args.pad, {}).get("cpu") or not ref_all.get(args.pad, {}).get("gpu"):
+        print(f"GB-PERF-GATE FAIL: harness: no CPU+GPU reference for {args.pad} in {args.ref}")
+        return 3
+    os.makedirs(args.out, exist_ok=True)
+    dirs = []
+    with open(os.path.join(args.out, "gate-runner.log"), "a") as log:
+        d1 = os.path.join(args.out, "attempt1")
+        run_attempt(args, d1, 1, 1, log)
+        dirs.append(d1)
+        verdict, why, out, summary = grade(args.pad, dirs, args.ref, args.kit, args.cpu_tol, args.gpu_tol,
+                                           args.spin_pct, final=False)
+        if verdict == "VOID" and not args.no_rerun:
+            cpu_void = not summary["cpu"]["valid"]
+            gpu_void = not summary["gpu"]["valid"]
+            d2 = os.path.join(args.out, "attempt2")
+            run_attempt(args, d2, 1 if cpu_void else 0, 1 if gpu_void else 0, log)
+            dirs.append(d2)
+    return finish(args, dirs)
+
+
+def finish(args, dirs):
+    verdict, why, out, summary = grade(args.pad, dirs, args.ref, args.kit, args.cpu_tol, args.gpu_tol, args.spin_pct,
+                                       final=not getattr(args, "not_final", False), do_raise=args.do_raise)
+    line = f"GB-PERF-GATE {verdict}: {why}"
+    print(line)
+    print("\n".join(out))
+    if getattr(args, "out", None):
+        os.makedirs(args.out, exist_ok=True)
+        with open(os.path.join(args.out, "gb-perf-gate.txt"), "w") as f:
+            f.write(line + "\n" + "\n".join(out) + "\n")
+        with open(os.path.join(args.out, "gb-perf-gate.json"), "w") as f:
+            json.dump({"verdict": verdict, "why": why, **summary}, f, indent=1, default=str)
+    return {"PASS": 0, "FAIL": 1, "VOID": 2}[verdict]
+
+
+def cmd_grade(args):
+    for d in args.dirs:
+        if not os.path.isdir(d):
+            print(f"GB-PERF-GATE FAIL: harness: no folder {d}")
+            return 3
+    return finish(args, args.dirs)
+
+
+def cmd_ref_set(args):
+    doc = load_doc(args.upload)
+    ref_all = load_ref(args.ref)
+    scores = cpu_scores(doc) if args.kind == "cpu" else gpu_scores(doc)
+    old = ref_all.setdefault(args.pad, {}).get(args.kind)
+    entry = ref_entry(args.kind, scores, args.label, args.upload)
+    if old:
+        hist = old.pop("history", [])
+        hist.append({k: v for k, v in old.items() if k != "workloads"})
+        entry["history"] = hist
+    ref_all[args.pad][args.kind] = entry
+    save_ref(args.ref, ref_all)
+    print(f"{args.pad} {args.kind} reference = {args.label}: "
+          + (f"{scores['sc']}/{scores['mc']}" if args.kind == "cpu" else f"{scores['score']}"))
+    return 0
+
+
+def cmd_ref_show(args):
+    ref_all = load_ref(args.ref)
+    for pad, kinds in sorted(ref_all.items()):
+        for k, r in sorted(kinds.items()):
+            v = f"{r['sc']}/{r['mc']}" if k == "cpu" else f"{r['score']} " + " ".join(
+                f"{n.split()[0]}={s}" for n, s in r["workloads"].items())
+            print(f"{pad} {k}: {r['label']} {v} (set {r['set']}, {r['source']})")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def common(p):
+        p.add_argument("--ref", default=None, help="reference JSON (default: GB-PERF-REFERENCE.json in the main "
+                                                   "checkout's git-ignored host-check notes)")
+        p.add_argument("--kit", default="kit", help="label of the installed kit (for the report and a raise)")
+        p.add_argument("--cpu-tol", type=float, default=CPU_TOL)
+        p.add_argument("--gpu-tol", type=float, default=GPU_TOL)
+        p.add_argument("--spin-pct", type=float, default=SPIN_PCT)
+
+    p = sub.add_parser("run")
+    p.add_argument("pad", choices=["pad1", "pad2"])
+    p.add_argument("--out", required=True)
+    p.add_argument("--runner", default=None)
+    p.add_argument("--lock-held", action="store_true", help="the caller holds /tmp/PAD.lock (LOCK_PREHELD+KEEP_LOCK)")
+    p.add_argument("--no-rerun", action="store_true")
+    p.add_argument("--no-raise", dest="do_raise", action="store_false")
+    p.add_argument("--timeout", type=int, default=7200, help="per runner attempt, seconds")
+    common(p)
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("grade")
+    p.add_argument("pad", choices=["pad1", "pad2"])
+    p.add_argument("dirs", nargs="+")
+    p.add_argument("--out", default=None)
+    p.add_argument("--raise", dest="do_raise", action="store_true")
+    p.add_argument("--not-final", action="store_true", help="a part VOID in every given attempt is VOID, not FAIL")
+    common(p)
+    p.set_defaults(func=cmd_grade)
+
+    p = sub.add_parser("ref-set")
+    p.add_argument("pad", choices=["pad1", "pad2"])
+    p.add_argument("kind", choices=["cpu", "gpu"])
+    p.add_argument("upload")
+    p.add_argument("--label", required=True)
+    p.add_argument("--ref", default=None)
+    p.set_defaults(func=cmd_ref_set)
+
+    p = sub.add_parser("ref-show")
+    p.add_argument("--ref", default=None)
+    p.set_defaults(func=cmd_ref_show)
+
+    args = ap.parse_args(argv)
+    if args.ref is None:
+        args.ref = default_ref()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

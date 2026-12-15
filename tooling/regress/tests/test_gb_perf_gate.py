@@ -1,0 +1,231 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Host tests for tooling/regress/gb-perf-gate.py (synthetic runner folders, no tablet)."""
+import importlib.util
+import io
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("gbgate", os.path.join(HERE, "..", "gb-perf-gate.py"))
+gbgate = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gbgate)
+
+WL = {"Background Blur": 5520, "Face Tracking": 5379, "Super Resolution": 19279, "Horizon Detection": 5522,
+      "Photo Filter": 6575, "Video Filter": 17964, "RAW": 17344, "Feature Matching": 11444, "Path Tracer": 8838,
+      "Particle Physics": 7561, "Fluid Simulation": 9407}
+
+
+def upload(path, doc):
+    body = (b"--0xKhTmLbOuNdArY\r\nContent-Disposition: form-data; name=\"document\"\r\n\r\n"
+            + json.dumps(doc).encode() + b"\r\n--0xKhTmLbOuNdArY--\r\n")
+    with open(path, "wb") as f:
+        f.write(body)
+
+
+def cpu_doc(sc, mc):
+    return {"score": sc, "multicore_score": mc, "sections": [{"name": "Single-Core", "workloads": []}]}
+
+
+def gpu_doc(score, wl):
+    return {"score": score, "sections": [{"name": "GPU", "workloads": [{"name": n, "score": s} for n, s in wl.items()]}]}
+
+
+def part(d, nn, tag, doc, chill="REACHED", settle="SETTLE", top5="WindowServer 3.1;top 8.0 ;kernel_task 6.0",
+         latch=0):
+    os.makedirs(d, exist_ok=True)
+    if doc is not None:
+        upload(os.path.join(d, f"{nn}b-gb71-{tag}-upload.bin"), doc)
+    with open(os.path.join(d, f"{nn}-chill-{tag}.txt"), "w") as f:
+        f.write(f"[chill:{tag}] {chill} elapsed=120s die_max_C=41.0 gpu_raw_C=36.0 gpu_filt_C=36.0 batt_C=32.0 "
+                f"skin_C=32.0\n")
+        if settle == "SETTLE":
+            f.write(f"SETTLE {tag}: max cpufreq hot_dC=590 <= 600 after 40 s\n")
+        elif settle:
+            f.write(f"SETTLE-TIMEOUT {tag}: max cpufreq hot_dC=640 after 300 s (run continues, WARM label)\n")
+        f.write(f"POST-TEMPS {tag} die_max_C=70.0\n")
+    with open(os.path.join(d, f"{nn}-quiet-{tag}.txt"), "w") as f:
+        f.write(f"[quiet 16:00:00] 3.   TOP5 {top5}\n[quiet 16:00:00] 3. QUIET: start the test\n")
+    with open(os.path.join(d, f"{nn}c-cp-timing-{tag}.log"), "w") as f:
+        for i in range(20):
+            f.write(f"GS at_us={i} lvl=5 mhz=443 why=demand latched={1 if i < latch else 0}\n")
+    with open(os.path.join(d, f"{nn}-power-{tag}.txt"), "w") as f:
+        f.write("AC attached; not charging\n")
+
+
+def folder(root, name, cpu=(2280, 7330), gpu=None, **kw):
+    d = os.path.join(root, name)
+    os.makedirs(d, exist_ok=True)
+    open(os.path.join(d, "00-driver.log"), "w").close()
+    if cpu is not None:
+        part(d, "04", "score-cpu1-DL_inst", cpu_doc(*cpu), **kw.get("cpu_kw", {}))
+    g = dict(WL) if gpu is None else gpu
+    if g is not False:
+        part(d, "05", "score1-DL_inst", gpu_doc(kw.get("gpu_score", 9330), g), **kw.get("gpu_kw", {}))
+    return d
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        self.ref = os.path.join(self.root, "ref.json")
+        ref = {"pad1": {"cpu": {"label": "S36p36", "source": "x", "set": "t", "sc": 2276, "mc": 7322},
+                        "gpu": {"label": "V4B", "source": "y", "set": "t", "score": 9329, "workloads": dict(WL)}}}
+        with open(self.ref, "w") as f:
+            json.dump(ref, f)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def grade(self, dirs, final=True, do_raise=False):
+        return gbgate.grade("pad1", dirs, self.ref, "KIT", final=final, do_raise=do_raise)
+
+
+class GradeTests(Base):
+    def test_clean_pass(self):
+        v, why, out, _ = self.grade([folder(self.root, "a")])
+        self.assertEqual(v, "PASS", why)
+
+    def test_cpu_mc_below_3pct_fails(self):
+        v, why, _, _ = self.grade([folder(self.root, "a", cpu=(2276, 7050))])
+        self.assertEqual(v, "FAIL")
+        self.assertIn("CPU MC 7050", why)
+
+    def test_cpu_within_3pct_passes(self):
+        v, why, _, _ = self.grade([folder(self.root, "a", cpu=(2220, 7110))])
+        self.assertEqual(v, "PASS", why)
+
+    def test_gpu_workload_zero_fails(self):
+        g = dict(WL, **{"Path Tracer": 0})
+        v, why, _, _ = self.grade([folder(self.root, "a", gpu=g)])
+        self.assertEqual(v, "FAIL")
+        self.assertIn("Path Tracer = 0", why)
+
+    def test_gpu_workload_6pct_fails_4pct_passes(self):
+        v, why, _, _ = self.grade([folder(self.root, "a", gpu=dict(WL, **{"RAW": int(17344 * 0.94)}))])
+        self.assertEqual(v, "FAIL")
+        self.assertIn("GPU RAW", why)
+        v, why, _, _ = self.grade([folder(self.root, "b", gpu=dict(WL, **{"RAW": int(17344 * 0.96)}))])
+        self.assertEqual(v, "PASS", why)
+
+    def test_missing_workload_fails(self):
+        g = dict(WL)
+        del g["Fluid Simulation"]
+        v, why, _, _ = self.grade([folder(self.root, "a", gpu=g)])
+        self.assertEqual(v, "FAIL")
+        self.assertIn("Fluid Simulation missing", why)
+
+    def test_warm_start_void_then_fail(self):
+        d = folder(self.root, "a", gpu_kw={"chill": "TIMEOUT"})
+        v, why, _, _ = self.grade([d], final=False)
+        self.assertEqual(v, "VOID")
+        self.assertIn("WARM-START", why)
+        v, why, _, _ = self.grade([d], final=True)
+        self.assertEqual(v, "FAIL")
+        self.assertIn("counts as FAIL", why)
+
+    def test_settle_timeout_and_latch_are_void(self):
+        v, why, _, _ = self.grade([folder(self.root, "a", cpu_kw={"settle": "TIMEOUT"})], final=False)
+        self.assertEqual(v, "VOID")
+        self.assertIn("SETTLE-TIMEOUT", why)
+        v, why, _, _ = self.grade([folder(self.root, "b", gpu_kw={"latch": 3})], final=False)
+        self.assertEqual(v, "VOID")
+        self.assertIn("VOID-LATCH", why)
+
+    def test_void_rerun_valid_passes(self):
+        a = folder(self.root, "a", gpu_kw={"latch": 2})
+        b = folder(self.root, "b", cpu=None)
+        v, why, _, s = self.grade([a, b])
+        self.assertEqual(v, "PASS", why)
+        self.assertEqual(s["cpu"]["dir"], a)
+        self.assertEqual(s["gpu"]["dir"], b)
+
+    def test_zero_in_void_run_fails_at_once(self):
+        a = folder(self.root, "a", gpu=dict(WL, **{"Path Tracer": 0}), gpu_kw={"latch": 5})
+        v, why, _, _ = self.grade([a], final=False)
+        self.assertEqual(v, "FAIL")
+        self.assertIn("a 0 is not thermal", why)
+
+    def test_spinner_void_windowserver_measured(self):
+        v, why, _, _ = self.grade([folder(self.root, "a", cpu_kw={"top5": "mds_stores 45.0;WindowServer 3"})],
+                                  final=False)
+        self.assertEqual(v, "VOID")
+        self.assertIn("SPIN mds_stores=45%", why)
+        v, why, out, s = self.grade([folder(self.root, "b", cpu_kw={"top5": "WindowServer 38.5;top 8"})])
+        self.assertEqual(v, "PASS", why)
+        self.assertEqual(s["cpu"]["evidence"]["windowserver_pct"], 38.5)
+
+    def test_quiet_fail_is_void(self):
+        d = folder(self.root, "a", cpu=None)
+        with open(os.path.join(d, "00-driver.log"), "w") as f:
+            f.write("QUIET-FAIL score-cpu1-DL_inst: test not started\n")
+        v, why, _, _ = self.grade([d], final=False)
+        self.assertEqual(v, "VOID")
+        self.assertIn("QUIET-FAIL", why)
+
+    def test_raise_on_beat(self):
+        d = folder(self.root, "a", cpu=(2300, 7400), gpu_score=9400)
+        v, why, out, s = self.grade([d], do_raise=True)
+        self.assertEqual(v, "PASS", why)
+        self.assertEqual(sorted(s["raised"]), ["cpu", "gpu"])
+        ref = json.load(open(self.ref))
+        self.assertEqual((ref["pad1"]["cpu"]["sc"], ref["pad1"]["cpu"]["mc"]), (2300, 7400))
+        self.assertEqual(ref["pad1"]["cpu"]["history"][0]["sc"], 2276)
+        self.assertEqual(ref["pad1"]["gpu"]["score"], 9400)
+
+    def test_no_raise_when_only_one_cpu_score_higher(self):
+        d = folder(self.root, "a", cpu=(2300, 7300), gpu_score=9300)
+        v, why, out, s = self.grade([d], do_raise=True)
+        self.assertEqual(v, "PASS", why)
+        self.assertEqual(s["raised"], [])
+        self.assertEqual(json.load(open(self.ref))["pad1"]["cpu"]["sc"], 2276)
+
+
+FAKE_RUNNER = r"""#!/bin/bash
+set -eu
+env | grep -E '^(PAD|VA|VB|ARM_ENV_inst|SLICES|CPU_RUNS|SCORE_PAIRS|SCORE_ARMS|SETTLE_HOT_DC|SETTLE_MAX_S|CHILL_DIE_C|LOCK_PREHELD|KEEP_LOCK)=' | sort > "$RUN_DIR.env"
+python3 - "$RUN_DIR" "$CPU_RUNS" "$SCORE_PAIRS" <<'PY'
+import sys, importlib.util, os
+spec = importlib.util.spec_from_file_location("t", os.environ["GBTEST"])
+t = importlib.util.module_from_spec(spec); spec.loader.exec_module(t)
+d, cpu, gpu = sys.argv[1], sys.argv[2] == "1", sys.argv[3] == "1"
+first = not os.path.exists(os.path.join(os.path.dirname(d), "attempt1.done"))
+t.folder(os.path.dirname(d), os.path.basename(d), cpu=(2280, 7330) if cpu else None,
+         gpu=None if gpu else False, gpu_kw={"latch": 4} if first else {})
+open(os.path.join(os.path.dirname(d), "attempt1.done"), "w").close()
+PY
+"""
+
+
+class RunTests(Base):
+    def test_run_reruns_void_gpu_only(self):
+        runner = os.path.join(self.root, "runner.sh")
+        with open(runner, "w") as f:
+            f.write(FAKE_RUNNER)
+        os.chmod(runner, os.stat(runner).st_mode | stat.S_IEXEC)
+        out = os.path.join(self.root, "gate")
+        os.environ["GBTEST"] = os.path.abspath(__file__)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = gbgate.main(["run", "pad1", "--out", out, "--runner", runner, "--ref", self.ref, "--kit", "S36p40"])
+        self.assertEqual(rc, 0, buf.getvalue())
+        env1 = open(os.path.join(out, "attempt1.env")).read()
+        env2 = open(os.path.join(out, "attempt2.env")).read()
+        self.assertIn("PIANO_ALT_NAM_EXEC=-", env1)
+        self.assertIn("SETTLE_HOT_DC=600", env1)
+        self.assertIn("SCORE_ARMS=A", env1)
+        self.assertIn("CPU_RUNS=1", env1)
+        self.assertIn("CPU_RUNS=0", env2)
+        self.assertIn("SCORE_PAIRS=1", env2)
+        self.assertNotIn("LOCK_PREHELD", env1)
+        self.assertTrue(buf.getvalue().startswith("GB-PERF-GATE PASS"))
+        self.assertTrue(os.path.exists(os.path.join(out, "gb-perf-gate.json")))
+
+
+if __name__ == "__main__":
+    unittest.main()
