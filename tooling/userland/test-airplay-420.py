@@ -1,21 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
-"""Host tests for the piano-airplay-420 userland preference plist unit (offline, no tablet).
+"""Offline host tests for the AirPlay 4:2:0 LaunchDaemon and defaults merge."""
 
-Verifies:
-1. tooling/userland/com.apple.airplay.plist parses with plistlib and plutil -lint and holds
-   exactly the three 4:2:0 boolean keys set to false.
-2. configs/userland.toml + stage.py stage piano-airplay-420 default-ON at
-   /Library/Preferences/com.apple.airplay.plist (root:wheel 0644, kind file, no CDHash)
-   and refuse malformed preference destinations/metadata/payloads.
-3. install.sh installs, checks, repairs and rolls back the preference plist cleanly on a
-   scratch root under /bin/sh (and /bin/dash when present) with zero launchctl calls.
-"""
-import hashlib
-import os
+import importlib.util
 import plistlib
-import shutil
+import shlex
 import stat
 import subprocess
 import sys
@@ -25,241 +15,184 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-sys.path.insert(0, str(HERE))
-import stage  # noqa: E402
+spec = importlib.util.spec_from_file_location('test_stage', HERE / 'test-stage.py')
+ts = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ts)
+stage = ts.stage
 
 UNIT = 'piano-airplay-420'
-SOURCE = ROOT / 'tooling/userland/com.apple.airplay.plist'
-DEST = '/Library/Preferences/com.apple.airplay.plist'
-STAGED = f'files/{UNIT}/com.apple.airplay.plist'
-EXPECTED_KEYS = {
+LABEL = f'com.unixnu.{UNIT}'
+SCRIPT = HERE / f'{UNIT}.sh'
+DAEMON = HERE / f'{LABEL}.plist'
+SCRIPT_DEST = f'/usr/local/libexec/{UNIT}'
+DAEMON_DEST = f'/Library/LaunchDaemons/{DAEMON.name}'
+DOMAIN = '/Library/Preferences/com.apple.airplay'
+FILES = {
+    SCRIPT_DEST: (SCRIPT, '0755', 'file', '-'),
+    DAEMON_DEST: (DAEMON, '0644', 'daemon', LABEL),
+}
+DEFAULTS = {
     'receiverSupports444': False,
     'AVConfBasedMirroringReceiverAllowAllDevices': False,
     'AVConfBasedMirroringSenderAllowAllDevices': False,
 }
-SHELLS = [s for s in ('/bin/sh', '/bin/dash') if Path(s).exists()]
-BASE_TOML = 'format = 1\nstaging = "/private/var/piano/userland"\n'
 
 
-def sha256(data):
-    return hashlib.sha256(data).hexdigest()
+def airplay_plan():
+    plan = stage.load_manifest(ROOT / 'configs/userland.toml')
+    return dict(plan, units=[u for u in plan['units'] if u['name'] == UNIT])
 
 
-def make_scratch_root(tmp):
-    for d in ('stage', 'root', 'bin', 'launchd'):
-        (tmp / d).mkdir(parents=True, exist_ok=True)
-    launchctl = tmp / 'bin/launchctl'
-    launchctl.write_text('#!/bin/sh\necho "$*" >> "$LAUNCHD/calls"\nexit 113\n')
-    launchctl.chmod(0o755)
-    logger = tmp / 'bin/logger'
-    logger.write_text('#!/bin/sh\nexit 0\n')
-    logger.chmod(0o755)
-    (tmp / 'root/dev').mkdir(parents=True, exist_ok=True)
-    (tmp / 'root/dev/console').write_text('')
-    env = {
-        **os.environ,
-        'PATH': f'{tmp / "bin"}:{os.environ["PATH"]}',
-        'LAUNCHD': str(tmp / 'launchd'),
-        'PIANO_USERLAND_ROOT': str(tmp / 'root'),
-        'PIANO_USERLAND_NOCHOWN': '1',
-    }
-    return env
-
-
-def run_installer(shell, tmp, env, mode='--boot'):
-    calls = tmp / 'launchd/calls'
-    calls.write_text('')
-    result = subprocess.run(
-        [shell, str(tmp / 'stage/install.sh'), mode],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    return result.returncode, result.stdout + result.stderr, calls.read_text().splitlines()
-
-
-class AirPlay420PlistTests(unittest.TestCase):
-    def assertExactAirPlayPrefs(self, data, path=None):
-        parsed = plistlib.loads(data)
-        self.assertIsInstance(parsed, dict)
-        self.assertEqual(set(parsed.keys()), set(EXPECTED_KEYS.keys()))
-        for key, expected in EXPECTED_KEYS.items():
-            self.assertIs(type(parsed[key]), bool, f'{key} must be a bool')
-            self.assertIs(parsed[key], expected, f'{key} must be False')
-        if path is not None and Path('/usr/bin/plutil').exists():
-            res = subprocess.run(['/usr/bin/plutil', '-lint', str(path)],
+class AirPlay420Tests(unittest.TestCase):
+    def test_source_daemon_parses_and_runs_once(self):
+        self.assertTrue(DAEMON.is_file() and not DAEMON.is_symlink())
+        job = plistlib.loads(DAEMON.read_bytes())
+        self.assertEqual(job['Label'], LABEL)
+        self.assertEqual(job['ProgramArguments'], ['/bin/sh', SCRIPT_DEST])
+        self.assertIs(job['RunAtLoad'], True)
+        self.assertIs(job['LaunchOnlyOnce'], True)
+        if Path('/usr/bin/plutil').exists():
+            res = subprocess.run(['/usr/bin/plutil', '-lint', str(DAEMON)],
                                  capture_output=True, text=True, timeout=30)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
-    def test_source_plist_parses_and_has_exact_three_false_bools(self):
-        self.assertTrue(SOURCE.is_file() and not SOURCE.is_symlink())
-        self.assertExactAirPlayPrefs(SOURCE.read_bytes(), SOURCE)
-
     def test_manifest_and_plan_include_unit_default_on(self):
-        plan = stage.load_manifest(ROOT / 'configs/userland.toml')
-        units = {u['name']: u for u in plan['units']}
-        self.assertIn(UNIT, units)
-        unit = units[UNIT]
+        [unit] = airplay_plan()['units']
         self.assertTrue(unit['on'])
         self.assertTrue(unit['default_on'])
         self.assertFalse(unit['planned'])
-        self.assertEqual(len(unit['files']), 1)
-        entry = unit['files'][0]
-        self.assertEqual(entry['dest'], DEST)
-        self.assertEqual(entry['owner'], 'root:wheel')
-        self.assertEqual(entry['mode'], '0644')
-        self.assertEqual(entry['kind'], 'file')
-        self.assertEqual(entry['build'], 'copy')
-        self.assertFalse(entry['trust'])
-        self.assertEqual(entry['sources'], ['tooling/userland/com.apple.airplay.plist'])
+        self.assertCountEqual([entry['dest'] for entry in unit['files']], FILES.keys())
+        for entry in unit['files']:
+            source, mode, kind, _ = FILES[entry['dest']]
+            self.assertEqual(entry['owner'], 'root:wheel')
+            self.assertEqual(entry['mode'], mode)
+            self.assertEqual(entry['kind'], kind)
+            self.assertEqual(entry['build'], 'copy')
+            self.assertEqual(entry['sources'], [str(source.relative_to(ROOT))])
+        self.assertIsNone(stage.dest_kind(f'{DOMAIN}.plist'))
 
         res = subprocess.run(
             [sys.executable, '-B', str(HERE / 'stage.py'), '--plan', '--no-npu-runtime'],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=60,
+            cwd=ROOT, capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn(f'{UNIT} [on]:', res.stdout)
-        self.assertIn(f'  {DEST}  root:wheel 0644  file  copy of tooling/userland/com.apple.airplay.plist', res.stdout)
+        for dest, (source, mode, kind, _) in FILES.items():
+            self.assertIn(f'  {dest}  root:wheel {mode}  {kind}  copy of {source.relative_to(ROOT)}', res.stdout)
 
     def test_stage_tree_carries_exact_bytes_and_no_cdhash(self):
-        plan = stage.load_manifest(ROOT / 'configs/userland.toml')
-        unit = next(u for u in plan['units'] if u['name'] == UNIT)
-        scoped = dict(plan, units=[unit])
+        plan = airplay_plan()
         with tempfile.TemporaryDirectory(prefix='airplay-stage-') as tmp:
-            built = stage.build_all(scoped, Path(tmp) / 'build')
-            self.assertEqual(len(built), 1)
-            f, data = built[0]
-            self.assertEqual(data, SOURCE.read_bytes())
+            built = stage.build_all(plan, Path(tmp) / 'build')
+            tree = stage.staging_tree(plan, built)
+
+        self.assertCountEqual([f['dest'] for f, _ in built], FILES.keys())
+        expected_rows = []
+        for dest, (source, mode, kind, label) in FILES.items():
+            f, data = next((f, data) for f, data in built if f['dest'] == dest)
+            self.assertEqual(data, source.read_bytes())
             self.assertIsNone(f['cdhash'])
             self.assertFalse(f.get('slice_cdhashes'))
-            self.assertExactAirPlayPrefs(data)
-            tree = stage.staging_tree(scoped, built)
-            self.assertIn(STAGED, tree)
-            self.assertEqual(tree[STAGED], (data, 0o644))
-            rows = [line.split('\t') for line in tree['manifest.tsv'][0].decode().splitlines()
-                    if line and not line.startswith('#')]
-            self.assertEqual(rows, [[UNIT, 'file', '1', '0644', 'root', 'wheel', sha256(data), STAGED, DEST, '-']])
-            sums = tree['SHA256SUMS'][0].decode()
-            self.assertIn(f'{sha256(data)}  {STAGED}\n', sums)
+            staged = f'files/{UNIT}/{Path(dest).name}'
+            sha = ts.sha(data)
+            self.assertEqual(tree[staged], (data, int(mode, 8)))
+            expected_rows.append([UNIT, kind, '1', mode, 'root', 'wheel', sha, staged, dest, label])
+            self.assertIn(f'{sha}  {staged}\n', tree['SHA256SUMS'][0].decode())
+        rows = [line.split('\t') for line in tree['manifest.tsv'][0].decode().splitlines()
+                if line and not line.startswith('#')]
+        self.assertCountEqual(rows, expected_rows)
 
-    def test_stage_refuses_bad_preference_dests_metadata_and_payloads(self):
-        self.assertEqual(stage.dest_kind(DEST), 'file')
-        for bad_dest in (
-            '/Library/Preferences/com.apple.airplay',
-            '/Library/Preferences/.hidden.plist',
-            '/Library/Preferences/sub/com.apple.airplay.plist',
-            '/Library/Preferences/com.apple.airplay.plist/extra',
-        ):
-            self.assertIsNone(stage.dest_kind(bad_dest), bad_dest)
+    @unittest.skipUnless(Path('/usr/bin/defaults').is_file(), 'requires macOS defaults')
+    def test_merge_preserves_existing_values_and_is_idempotent_with_errexit(self):
+        cases = {
+            'missing keys': {'customPriorKey': {'keep': True}},
+            'owner values': {'receiverSupports444': True, 'AVConfBasedMirroringReceiverAllowAllDevices': ''},
+        }
+        for name, initial in cases.items():
+            # cfprefsd can write to /tmp even when the per-user temp directory is restricted.
+            with self.subTest(case=name), tempfile.TemporaryDirectory(prefix='airplay-prefs-', dir='/tmp') as tmp:
+                domain = Path(tmp).resolve() / 'com.apple.airplay'
+                prefs = Path(f'{domain}.plist')
+                prefs.write_bytes(plistlib.dumps(initial))
+                script = SCRIPT.read_text()
+                self.assertIn(f'\nD={DOMAIN}\n', script)
+                script = script.replace(f'\nD={DOMAIN}\n', f'\nD={shlex.quote(str(domain))}\n')
+                script = script.replace('/usr/bin/logger -t piano-airplay-420', 'echo')
+                command = ['/bin/bash', '-e', '-c', script]
+                first = subprocess.run(command, capture_output=True, text=True, timeout=30)
+                self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+                missing = DEFAULTS.keys() - initial.keys()
+                self.assertCountEqual(first.stdout.splitlines(), [f'{key}: unset -> false' for key in missing])
+                merged = prefs.read_bytes()
+                values = plistlib.loads(merged)
+                self.assertEqual(values, {**DEFAULTS, **initial})
+                for key in missing:
+                    self.assertIs(values[key], False)
 
-        with tempfile.TemporaryDirectory(prefix='airplay-refuse-') as tmp:
-            t = Path(tmp)
-            cases = [
-                ('mode 0755', f'dest = "{DEST}"\nmode = "0755"\nsource = "{SOURCE}"\n', 'root:wheel 0644'),
-                ('owner nobody', f'dest = "{DEST}"\nmode = "0644"\nowner = "nobody:wheel"\nsource = "{SOURCE}"\n', 'root:wheel 0644'),
-                ('trust true', f'dest = "{DEST}"\nmode = "0644"\ntrust = true\nsource = "{SOURCE}"\n', 'no CDHash'),
-                ('build cc', f'dest = "{DEST}"\nmode = "0644"\nbuild = "cc"\nsource = "{SOURCE}"\n', 'build cc'),
-            ]
-            for label, fields, match in cases:
-                with self.subTest(case=label):
-                    m = t / 'userland.toml'
-                    m.write_text(f'{BASE_TOML}\n[[unit]]\nname = "p"\nabout = "t"\ndefault_on = true\n[[unit.file]]\n{fields}')
-                    with self.assertRaisesRegex(SystemExit, match):
-                        stage.load_manifest(m)
+                mtime = prefs.stat().st_mtime_ns
+                second = subprocess.run(command, capture_output=True, text=True, timeout=30)
+                self.assertEqual(second.returncode, 0, second.stderr)
+                self.assertEqual(second.stdout, '')
+                self.assertEqual(prefs.read_bytes(), merged)
+                self.assertEqual(prefs.stat().st_mtime_ns, mtime)
 
-            with self.subTest(case='default_on false'):
-                m = t / 'userland.toml'
-                m.write_text(f'{BASE_TOML}\n[[unit]]\nname = "p"\nabout = "t"\ndefault_on = false\n'
-                             f'[[unit.file]]\ndest = "{DEST}"\nmode = "0644"\nsource = "{SOURCE}"\n')
-                with self.assertRaisesRegex(SystemExit, 'needs a launchd job'):
-                    stage.load_manifest(m)
-
-            for label, bad_bytes, match in (
-                ('invalid xml', b'not a plist', 'not a property list'),
-                ('array root', plistlib.dumps(['a', 'b']), 'must be a dictionary'),
-                ('macho bytes', b'\xcf\xfa\xed\xfe' + b'\x00' * 32, 'cannot be a Mach-O'),
-            ):
-                with self.subTest(payload=label):
-                    f = {'dest': DEST}
-                    with self.assertRaisesRegex(SystemExit, match):
-                        stage.check_prefs([(f, bad_bytes)])
-
-    def test_install_sh_dry_run_check_repair_and_rollback(self):
-        plan = stage.load_manifest(ROOT / 'configs/userland.toml')
-        unit = next(u for u in plan['units'] if u['name'] == UNIT)
-        scoped = dict(plan, units=[unit])
+    def test_install_sh_check_repair_and_rollback(self):
+        plan = airplay_plan()
         empty_plan = stage.load_manifest(ROOT / 'configs/userland-none.toml')
+        for shell in ts.SHELLS:
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory(prefix='airplay-install-') as tmp:
+                rig = ts.Rig(Path(tmp), shell)
+                staging = rig.tmp / 'stage'
+                tree = stage.staging_tree(plan, stage.build_all(plan, rig.tmp / 'build'))
+                empty_tree = stage.staging_tree(empty_plan, stage.build_all(empty_plan, rig.tmp / 'build-empty'))
+                stage.sync_tree(staging, tree)
+                original_prefs = plistlib.dumps({'receiverSupports444': True})
+                prefs = ts.write(rig.root(f'{DOMAIN}.plist'), original_prefs)
+                state = rig.root('/private/var/db/piano-userland')
 
-        for shell in SHELLS:
-            with self.subTest(shell=shell), tempfile.TemporaryDirectory(prefix='airplay-install-') as tmp_str:
-                tmp = Path(tmp_str)
-                env = make_scratch_root(tmp)
-                built = stage.build_all(scoped, tmp / 'build')
-                tree = stage.staging_tree(scoped, built)
-                stage.sync_tree(tmp / 'stage', tree)
-
-                # 1. Fresh boot install places the plist at the right path and mode with zero launchctl calls.
-                rc, out, calls = run_installer(shell, tmp, env, '--boot')
+                rc, out = rig.run('--boot')
                 self.assertEqual(rc, 0, out)
-                self.assertEqual(calls, [])
-                installed = tmp / 'root' / DEST.lstrip('/')
-                self.assertTrue(installed.is_file() and not installed.is_symlink())
-                self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o644)
-                self.assertEqual(installed.read_bytes(), SOURCE.read_bytes())
-                self.assertExactAirPlayPrefs(installed.read_bytes(), installed)
-                receipt = (tmp / 'root/private/var/db/piano-userland/receipt.tsv').read_text()
-                self.assertIn(f'{UNIT}\tfile\t1\t0644\troot\twheel\t{sha256(SOURCE.read_bytes())}\t{STAGED}\t{DEST}\t-\n', receipt)
+                self.assertIn(f'bootstrap system {rig.root(DAEMON_DEST)}', rig.calls)
+                self.assertEqual(rig.loaded(), {f'system/{LABEL}'})
+                self.assertEqual(prefs.read_bytes(), original_prefs)
+                for dest, (source, mode, _, _) in FILES.items():
+                    installed = rig.root(dest)
+                    self.assertFalse(installed.is_symlink())
+                    self.assertEqual(installed.read_bytes(), source.read_bytes())
+                    self.assertEqual(stat.S_IMODE(installed.stat().st_mode), int(mode, 8))
+                manifest = tree['manifest.tsv'][0].decode().splitlines()[1:]
+                self.assertCountEqual((state / 'receipt.tsv').read_text().splitlines(), manifest)
 
-                # 2. Second run is a no-op and --check passes.
-                rc, out, calls = run_installer(shell, tmp, env, '--live')
+                rc, out = rig.run('--live')
                 self.assertEqual(rc, 0, out)
                 self.assertIn('--live done: ok (changed:)', out)
-                self.assertEqual(calls, [])
-                rc, out, _ = run_installer(shell, tmp, env, '--check')
+                self.assertFalse(any(call.startswith(('bootstrap ', 'bootout ', 'kickstart ')) for call in rig.calls))
+                rc, out = rig.run('--check')
                 self.assertEqual(rc, 0, out)
 
-                # 3. Tampering with mode or content is detected by --check and repaired by --live.
+                installed = rig.root(SCRIPT_DEST)
                 installed.chmod(0o600)
-                rc, out, _ = run_installer(shell, tmp, env, '--check')
+                rc, out = rig.run('--check')
                 self.assertEqual(rc, 1, out)
-                installed.write_bytes(plistlib.dumps({'receiverSupports444': True}))
-                rc, out, _ = run_installer(shell, tmp, env, '--check')
+                installed.chmod(0o755)
+                installed.write_bytes(b'#!/bin/sh\nexit 1\n')
+                rc, out = rig.run('--check')
                 self.assertEqual(rc, 1, out)
-                rc, out, _ = run_installer(shell, tmp, env, '--live')
+                rc, out = rig.run('--live')
                 self.assertEqual(rc, 0, out)
-                self.assertEqual(installed.read_bytes(), SOURCE.read_bytes())
-                self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o644)
-                rc, out, _ = run_installer(shell, tmp, env, '--check')
+                self.assertEqual(installed.read_bytes(), SCRIPT.read_bytes())
+                self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
+                rc, out = rig.run('--check')
                 self.assertEqual(rc, 0, out)
 
-                # 4. Empty layer removes an untouched installed plist.
-                empty_tree = stage.staging_tree(empty_plan, stage.build_all(empty_plan, tmp / 'build-empty'))
-                stage.sync_tree(tmp / 'stage', empty_tree)
-                rc, out, _ = run_installer(shell, tmp, env, '--live')
+                stage.sync_tree(staging, empty_tree)
+                rc, out = rig.run('--live')
                 self.assertEqual(rc, 0, out)
-                self.assertFalse(installed.exists())
-
-                # 5. Pre-existing plist is backed up on takeover and restored on empty-layer rollback.
-                prior = plistlib.dumps({'customPriorKey': True}, fmt=plistlib.FMT_XML)
-                installed.parent.mkdir(parents=True, exist_ok=True)
-                installed.write_bytes(prior)
-                installed.chmod(0o644)
-                stage.sync_tree(tmp / 'stage', tree)
-                rc, out, _ = run_installer(shell, tmp, env, '--live')
-                self.assertEqual(rc, 0, out)
-                self.assertEqual(installed.read_bytes(), SOURCE.read_bytes())
-                saved_prev = tmp / 'root/private/var/db/piano-userland/prev' / DEST.lstrip('/')
-                self.assertTrue(saved_prev.is_file())
-                self.assertEqual(saved_prev.read_bytes(), prior)
-
-                stage.sync_tree(tmp / 'stage', empty_tree)
-                rc, out, _ = run_installer(shell, tmp, env, '--live')
-                self.assertEqual(rc, 0, out)
-                self.assertEqual(installed.read_bytes(), prior)
+                self.assertIn(f'bootout system/{LABEL}', rig.calls)
+                self.assertEqual(rig.loaded(), set())
+                for dest in FILES:
+                    self.assertFalse(rig.root(dest).exists())
+                self.assertEqual(prefs.read_bytes(), original_prefs)
 
 
 if __name__ == '__main__':
