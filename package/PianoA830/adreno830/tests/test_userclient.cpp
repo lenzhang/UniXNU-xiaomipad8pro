@@ -335,6 +335,149 @@ static void importParkResume()
     CHECK(!vm.objectCount() && !vm.detach() && !vm.releasePaged());
     std::puts("PASS: the WindowServer import parks under the reclaim pass (idle: parked and unwired, in-flight and scanout: kept, resume: the same pages)");
 }
+/* A second, independent pass over the same spec (REA-ws-import-residency.md section 6 item 2): repeated park/resume cycles through
+ * the reclaim pass with no accounting drift anywhere (import bytes, the CP's TLB activity, the complete/prepare calls and the leaf
+ * values pinned per cycle), both pages of the import unwired and rewired identically, and the free of a parked import leaving every
+ * import count at zero. Same rig as the block above (paged VM over the SMMU model, the CP driven by hand, fences[1] the completed
+ * fence); the assertions below are written from the spec, not copied from it. */
+static void importParkCycles()
+{
+    static A830SmmuModel model;
+    model.boot(120);
+    static int cookie;
+    const ArmSmmu4KStream routes[2]={{0,0},{3,1}};
+    constexpr uint64_t aperture=UINT64_C(64)<<30,base=0x100000000,page=4096;
+    NativeAdrenoVm vm;
+    uint64_t root=0;
+    NativeAdrenoVmPagedConfig pagedConfig;
+    pagedConfig.input_bits=36;pagedConfig.output_bits=36;pagedConfig.aperture=aperture;
+    CHECK(!vm.preparePaged(pagedConfig,&root) && root);
+    const size_t leaves=size_t(aperture/4096);
+    const ArmSmmu4KConfig pool={36,36,root,leaves};
+    const ArmSmmu4KResult rootTables={root,0xff44,1,0,4u-(36u-12u+8u)/9u,0};
+    ArmSmmu4KContextConfig smmuContext={.lower=&pool,.upper=nullptr,.lower_tables=&rootTables,.upper_tables=nullptr,
+        .id0=0,.id2=0,.asid=1,.coherent_walk=1,.stall_on_fault=0,.continue_after_fault=1};
+    const NativeAdrenoSmmuProgrammer programmer={&cookie,&model.io,0x4C017E18,0x40000015,0x5511,
+        [](void *,unsigned,const ArmSmmu4KStream *) {return kIOReturnSuccess;},
+        [](void *,unsigned,const ArmSmmu4KContextImage *,uint64_t,NativeAdrenoSmmuProgramReport *) {return kIOReturnSuccess;},
+        [](void *,unsigned,const ArmSmmu4KStream *) {return kIOReturnSuccess;},
+        [](void *,unsigned,const ArmSmmu4KStream *,size_t) {return kIOReturnSuccess;},
+        [](void *,unsigned,const ArmSmmu4KStream *,size_t) {return kIOReturnSuccess;},
+        [](void *,unsigned) {return kIOReturnSuccess;},false};
+    const NativeAdrenoSmmuBinding binding{&programmer,&smmuContext,0,A830SmmuModel::cb(0),routes,2};
+    CHECK(!vm.attachPaged(binding,1000));
+    CHECK(!vm.reserveWindow(0,0x100000) && !vm.reserveWindow(0x4000000,0xC00000));
+    NativeAdrenoRing ring;
+    NativeAdrenoSubmit submit;
+    uint32_t regs[0x1000]{},ringmem[8192]{},fences[1024]{};
+    const NativeAdrenoRingIo io{regs,
+        [](void *cookie,uint32_t reg,uint32_t value) {static_cast<uint32_t *>(cookie)[reg]=value;return 0;},
+        [](void *cookie,uint32_t reg,uint32_t *value) {*value=static_cast<uint32_t *>(cookie)[reg];return 0;},
+        [](void *) {return 0;},nullptr,nullptr,nullptr};
+    const NativeAdrenoRingCache cache{nullptr,[](void *,const volatile uint32_t *,size_t) {return 0;},
+        [](void *,volatile uint32_t *,size_t) {return 0;}};
+    const NativeAdrenoRingClock clock{nullptr,[](void *) {return uint64_t(0);},[](void *) {return 0;}};
+    CHECK(!ring.attach(&io,&cache,ringmem,sizeof ringmem,0x100000,fences,sizeof fences,0x108000));
+    vm.setFenceSource(&fences[1]);
+    CHECK(!submit.attach(&vm,&ring));
+    NativeAdrenoUserClient client;
+    CHECK(!client.open(NativeAdrenoAbiVersion,&vm,&submit,&ring,36,36,NativeAdrenoClientMinObjects));
+    CHECK(!client.setScope(0,base,64*page));
+    /* The task import, both of its pages mapped, both leaves captured for the same-page checks. */
+    void *task=reinterpret_cast<void *>(0x91);
+    const uint64_t iova=base+8*page;
+    NativeAdrenoAbiBoImport request{0x21000000,2*page};
+    NativeAdrenoAbiBoAllocReply imported{};
+    const unsigned beforeLive=fixture.imports_live;
+    CHECK(!client.importBo(&request,task,&imported) && imported.handle);
+    CHECK(fixture.imports_live==beforeLive+1);
+    NativeAdrenoAbiBoMap map{imported.handle,iova,3,0,2,0};
+    NativeAdrenoAbiBoMapReply mapped{};
+    CHECK(!client.mapBo(&map,&mapped) && mapped.iova==iova);
+    const uint64_t leaf0=vm.pagedLeaf(iova),leaf1=vm.pagedLeaf(iova+page);
+    CHECK(leaf0 && leaf1 && leaf0!=leaf1);
+    /* The scanout import: written by the GPU, never a reclaim candidate. */
+    void *stranger=reinterpret_cast<void *>(0x92);
+    IOMemoryDescriptor *scanout=IOMemoryDescriptor::withAddressRange(0x7e000000,0x10000,kIOMemoryMapperNone,stranger);
+    CHECK(scanout);
+    const NativeAdrenoScanoutMapping scanMapping{stranger,0x50000000,0x10000,scanout};
+    client.setScanout(&scanMapping);
+    NativeAdrenoAbiBoImport scanRequest{0x50001000,0x2000};
+    NativeAdrenoAbiBoAllocReply scanImported{};
+    CHECK(!client.importBo(&scanRequest,stranger,&scanImported) && scanImported.handle);
+    CHECK(client.memoryOf(scanImported.handle)->scanout());
+    NativeAdrenoAbiBoMap scanMap{scanImported.handle,base+24*page,3,0,2,0};
+    NativeAdrenoAbiBoMapReply scanMapped{};
+    CHECK(!client.mapBo(&scanMap,&scanMapped) && scanMapped.iova==base+24*page);
+    client.setScanout(nullptr);
+    const uint64_t scanLeaf=vm.pagedLeaf(base+24*page);
+    CHECK(scanLeaf);
+    uint64_t poolBytes=0,otherBytes=0,importBytes=0;
+    /* Three full cycles: idle park, job resume, in-flight refusal, retire. Every figure is pinned per pass. */
+    for(unsigned cycle=0;cycle<3;++cycle) {
+        /* The idle pass: the import is parked, both of its leaves go, the scanout keeps its, the import accounting stays whole. */
+        CHECK(!client.ownRangeOutstanding());
+        const unsigned completed=fixture.completed,prepared=fixture.prepared,syncs=model.tlbsync,asids=model.tlbiasid;
+        client.reclaim(false);
+        CHECK(client.memoryOf(imported.handle)->parked() && !client.memoryOf(scanImported.handle)->parked());
+        CHECK(!vm.pagedLeaf(iova) && !vm.pagedLeaf(iova+page) && vm.pagedLeaf(base+24*page)==scanLeaf);
+        CHECK(fixture.completed==completed+1 && fixture.prepared==prepared);   /* one complete() unwired, nothing prepared */
+        CHECK(model.tlbsync==syncs+1 && model.tlbiasid==asids+1);              /* the unmap's one TLBI round */
+        CHECK(client.memoryOf(imported.handle)->deviceReferences()==0 && client.memoryOf(scanImported.handle)->deviceReferences()==1);
+        CHECK(client.memoryOf(imported.handle)->spanCount()==0 && client.memoryOf(imported.handle)->bytes()==2*page);
+        client.usage(&poolBytes,&otherBytes,&importBytes);
+        CHECK(importBytes==2*page+0x2000);   /* the wired bytes dropped, the import bytes did not move */
+#ifdef ADRENO830_MACOS
+        const auto parkedNow=client.residencyUsage();
+        CHECK(parkedNow.resident_bytes==0x2000 && parkedNow.import_bytes==2*page+0x2000 && parkedNow.imports==2);
+#endif
+        /* A job naming the parked import resumes it before the buffer lookup: the same two leaves come back. */
+        NativeAdrenoAbiSubmit job{};
+        job.buffer_count=1;
+        job.buffers[0]={imported.handle,iova,16};
+        NativeAdrenoAbiSubmitReply jr{};
+        CHECK(!client.submit(&job,&jr,&clock));
+        CHECK(vm.pagedLeaf(iova)==leaf0 && vm.pagedLeaf(iova+page)==leaf1);
+        CHECK(!client.memoryOf(imported.handle)->parked() && client.memoryOf(imported.handle)->spanCount()==2);
+        CHECK(client.memoryOf(imported.handle)->deviceReferences()==2);   /* the mapping and the job */
+        CHECK(fixture.prepared==prepared+1);
+        /* In flight: the pass runs and parks nothing — the job's pages stay wired and mapped. */
+        CHECK(client.ownRangeOutstanding());
+        client.reclaim(false);
+        CHECK(vm.pagedLeaf(iova)==leaf0 && !client.memoryOf(imported.handle)->parked());
+        CHECK(fixture.completed==completed+1 && fixture.prepared==prepared+1);
+        CHECK(model.tlbsync==syncs+1 && model.tlbiasid==asids+1);   /* the refused pass unmapped nothing */
+        CHECK(client.memoryOf(imported.handle)->deviceReferences()==2);
+        /* The CP completes the fence and consumes the words: idle again for the next cycle. */
+        fences[1]=jr.fence;
+        fences[0]=ring.writeIndex();
+        CHECK(!submit.retireCompleted() && !client.ownRangeOutstanding());
+    }
+    /* Release after park: the pass parks the import once more, the free gives the pages and the whole import accounting back. */
+    client.reclaim(false);
+    CHECK(client.memoryOf(imported.handle)->parked() && !vm.pagedLeaf(iova));
+    NativeAdrenoAbiBoFree freeImported{imported.handle};
+    CHECK(!client.freeBo(&freeImported) && !client.memoryOf(imported.handle));
+    NativeAdrenoAbiBoFree freeScan{scanImported.handle};
+    CHECK(!client.freeBo(&freeScan) && !client.memoryOf(scanImported.handle));
+    scanout->release();
+    CHECK(fixture.imports_live==beforeLive);
+    uint32_t liveImports=0;NativeAdrenoMemory::usage(nullptr,nullptr,&liveImports);CHECK(!liveImports);
+    client.usage(&poolBytes,&otherBytes,&importBytes);
+    CHECK(importBytes==0);
+#ifdef ADRENO830_MACOS
+    const auto afterFree=client.residencyUsage();
+    CHECK(!afterFree.resident_bytes && !afterFree.import_bytes && !afterFree.imports);
+    CHECK(afterFree.peak_imports==2 && afterFree.peak_import_bytes==2*page+0x2000);
+    CHECK(afterFree.peak_resident_bytes==2*page+0x2000);
+#endif
+    CHECK(!model.violations && !model.aborts && client.liveObjects()==0);
+    CHECK(!client.releaseAll(&clock,0));   /* releaseAll frees what is left and closes: the park/free bookkeeping is balanced */
+    CHECK(!submit.detach());
+    CHECK(!vm.objectCount() && !vm.detach() && !vm.releasePaged());
+    std::puts("PASS: three reclaim-pass cycles park and resume the same pages with no drift, the in-flight pass parks nothing, "
+        "the scanout never parks, and the free of a parked import zeroes the live imports");
+}
 static void concurrentClientExit()
 {
     Path p;
@@ -653,6 +796,7 @@ int main(int argc,char **argv)
     testClientExitDrain();
     testRenderServerReopenAfterHang();
     importParkResume();
+    importParkCycles();
     unsigned blocks=0,koptBlocks=0;
     /* Both named and mapped allocations must agree with the S8 CPU/GPU cache profile.
      * BoMap can predate the CPU lease and legacy clients can send a zero WB hint. */

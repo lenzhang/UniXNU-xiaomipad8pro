@@ -310,6 +310,105 @@ static void physicalBatchDispatch()
     std::puts("PASS: scattered import uses legacy physical calls at default and after rollback, and propagates a batch failure when enabled");
 }
 
+/* Task-import park/resume, written from the fix spec (REA-ws-import-residency.md section 6 item 2): an idle task import parks and
+ * its wired pages go back with one complete(); a device reference (a job's hold) keeps it unparked; a scanout import never parks;
+ * a resume re-wires the same physical pages (the span layout is identical to the one the import laid out); repeated park/resume
+ * cycles leave no accounting drift (import bytes and the parked/volatile totals move exactly as before the first park); releasing
+ * a parked import returns every live-import count. The fixture scatters the user range one page per span. */
+static void importParkCycle()
+{
+    reset();
+    const auto before=NativeAdrenoMemory::backingTotals();
+    const unsigned liveBefore=fixture.imports_live;
+    constexpr size_t page=4096,bytes=4*page;
+    NativeAdrenoMemory memory;
+    CHECK(memory.importTask(reinterpret_cast<void *>(2),0x20000000,bytes,36,bytes)==kIOReturnSuccess);
+    CHECK(memory.imported() && !memory.scanout() && memory.spanCount()==4 && memory.bytes()==bytes);
+    uint32_t imports=0;NativeAdrenoMemory::usage(nullptr,nullptr,&imports);CHECK(imports==1);
+    CHECK(fixture.imports_live==liveBefore+1 && fixture.prepared==1 && !fixture.completed);
+    CHECK(memory.parkable() && !memory.parked());
+    /* Capture the wired layout: a resume must map these same pages again. */
+    NativeAdrenoPhysicalSpan layout[4];
+    for(size_t i=0;i<4;++i)layout[i]=memory.spans()[i];
+
+    /* In flight: a device reference keeps the pages wired, the park is refused, nothing is unwired. */
+    CHECK(memory.holdForDevice()==kIOReturnSuccess && memory.deviceReferences()==1);
+    CHECK(memory.park()==kIOReturnBusy && !fixture.completed && !memory.parked() && memory.spanCount()==4);
+    CHECK(memory.retireAfterQuiescence()==kIOReturnSuccess && !memory.deviceReferences());
+
+    /* Idle: the park unwires with exactly one complete(), drops the spans, keeps the import bytes accounted. */
+    CHECK(memory.park()==kIOReturnSuccess && memory.parked() && !memory.spanCount());
+    CHECK(fixture.completed==1 && fixture.released==0 && fixture.imports_live==liveBefore+1);
+    CHECK(memory.bytes()==bytes && memory.imported());
+    CHECK(NativeAdrenoMemory::backingTotals().imports==before.imports+bytes);   /* import bytes stay: the accounting follows the import's life */
+    CHECK(NativeAdrenoMemory::backingTotals().parked==before.parked && NativeAdrenoMemory::backingTotals().volatile_bytes==before.volatile_bytes);
+    CHECK(memory.holdForDevice()==kIOReturnNotReady);   /* parked: no spans to hold a device against */
+    CHECK(memory.park()==kIOReturnBusy);               /* a parked import parks again only after a job resumes it */
+    NativeAdrenoMemory::usage(nullptr,nullptr,&imports);CHECK(imports==1);
+
+    /* The display lease holds the mapping too: never parkable while the presenter keeps it. */
+    CHECK(memory.displayLease().begin());
+    CHECK(!memory.parkable() && memory.park()==kIOReturnBusy);
+    memory.displayLease().end();
+
+    /* The resume re-wires and maps the same pages: identical span layout, accounting restored exactly. */
+    const unsigned preparedBefore=fixture.prepared,completedBefore=fixture.completed;
+    CHECK(memory.resume(36)==kIOReturnSuccess && !memory.parked() && memory.spanCount()==4);
+    for(size_t i=0;i<4;++i) {const auto &s=memory.spans()[i];CHECK(s.offset==layout[i].offset && s.physical==layout[i].physical && s.bytes==layout[i].bytes);}
+    CHECK(fixture.prepared==preparedBefore+1 && fixture.completed==completedBefore);
+    CHECK(NativeAdrenoMemory::backingTotals().imports==before.imports+bytes);
+
+    /* A resume whose re-wire fails leaves the import parked: the same pages stay unwired, no partial span list. */
+    CHECK(memory.park()==kIOReturnSuccess);
+    fixture.prepare_fail=true;
+    CHECK(memory.resume(36)==kIOReturnIOError && memory.parked() && !memory.spanCount());
+    CHECK(fixture.prepared==preparedBefore+2);
+    fixture.prepare_fail=false;
+    CHECK(memory.resume(36)==kIOReturnSuccess && !memory.parked() && memory.spanCount()==4);
+    for(size_t i=0;i<4;++i) {const auto &s=memory.spans()[i];CHECK(s.offset==layout[i].offset && s.physical==layout[i].physical && s.bytes==layout[i].bytes);}
+
+    /* Repeated cycles: three more park/resume pairs, each unwiring with one complete() and rewiring with one prepare(),
+     * the same pages every time, no import-byte or parked-total drift anywhere. */
+    const unsigned cycleCompleted=fixture.completed,cyclePrepared=fixture.prepared;
+    for(unsigned cycle=0;cycle<3;++cycle) {
+        CHECK(memory.park()==kIOReturnSuccess && fixture.completed==cycleCompleted+1+cycle);
+        CHECK(memory.parked() && !memory.spanCount());
+        CHECK(memory.resume(36)==kIOReturnSuccess && fixture.prepared==cyclePrepared+1+cycle);
+        CHECK(!memory.parked() && memory.spanCount()==4);
+        for(size_t i=0;i<4;++i) {const auto &s=memory.spans()[i];CHECK(s.offset==layout[i].offset && s.physical==layout[i].physical && s.bytes==layout[i].bytes);}
+        CHECK(NativeAdrenoMemory::backingTotals().imports==before.imports+bytes);
+        CHECK(NativeAdrenoMemory::backingTotals().parked==before.parked);
+        NativeAdrenoMemory::usage(nullptr,nullptr,&imports);CHECK(imports==1);
+    }
+
+    /* A scanout import never parks, however idle: the GPU writes it and the presenter's device reference holds it. */
+    IOMemoryDescriptor *scanout=IOMemoryDescriptor::withAddressRange(0x7f000000,0x10000,kIOMemoryMapperNone,reinterpret_cast<void *>(2));
+    CHECK(scanout && fixture.imports_live==liveBefore+2);
+    NativeAdrenoMemory scan;
+    CHECK(scan.importDevice(scanout,0,2*page)==kIOReturnSuccess && scan.scanout() && !scan.imported());
+    CHECK(scan.spanCount()==2 && scan.deviceReferences()==0);
+    CHECK(!scan.parkable() && !scan.parked() && scan.park()==kIOReturnBusy);
+    CHECK(scan.holdForDevice()==kIOReturnSuccess && scan.park()==kIOReturnBusy && !scan.parked());
+    CHECK(scan.retireAfterQuiescence()==kIOReturnSuccess);
+    CHECK(!scan.parkable() && scan.park()==kIOReturnBusy && scan.spanCount()==2);   /* still no park, spans intact */
+
+    /* Release after park: every live-import count goes back, the descriptor is given up without a second complete(). */
+    CHECK(memory.park()==kIOReturnSuccess);
+    const unsigned releasedBefore=fixture.released,completedNow=fixture.completed;
+    CHECK(memory.release()==kIOReturnSuccess && fixture.imports_live==liveBefore+1);   /* the scanout descriptor still lives */
+    CHECK(fixture.completed==completedNow && fixture.released==releasedBefore);         /* already unwired: release does not complete again */
+    NativeAdrenoMemory::usage(nullptr,nullptr,&imports);CHECK(imports==1);             /* only the scanout import counts now */
+    CHECK(NativeAdrenoMemory::backingTotals().imports==before.imports+2*page);
+    CHECK(scan.release()==kIOReturnSuccess);
+    scanout->release();
+    CHECK(fixture.imports_live==liveBefore);
+    NativeAdrenoMemory::usage(nullptr,nullptr,&imports);CHECK(!imports);
+    CHECK(NativeAdrenoMemory::backingTotals().imports==before.imports);
+    CHECK(!fixture.metadata.size());
+    std::puts("PASS: task-import park/resume: idle parks and unwires, job and scanout and lease keep it, resume maps the same pages, "
+        "cycles leave no drift, release after park zeroes the live imports");
+}
+
 static void pageableLifecycle()
 {
     reset();
@@ -383,7 +482,7 @@ static void pageableLifecycle()
 
 int main()
 {
-    pageableLifecycle();unmappedBacking();importFailureStages();physicalBatchDispatch();
+    pageableLifecycle();importParkCycle();unmappedBacking();importFailureStages();physicalBatchDispatch();
     auto profiles=successes(),failure_controls=failures(),argument_controls=arguments();reset();
     const unsigned scanout=scanoutImports(),runs=maintenanceRuns();
     std::printf("PASS: %u scanout/device-import controls and %u cache maintenance run controls\n",scanout,runs);
