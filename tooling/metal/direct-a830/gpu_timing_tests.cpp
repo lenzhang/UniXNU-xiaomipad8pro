@@ -158,6 +158,27 @@ static void timed_submissions(std::span<const uint32_t> spirv)
     CHECK(tick && timing::mock_counter_now() >= tick && timing::mach_seconds(last->host_end) > 0);
 }
 
+static void composed_primary(std::span<const uint32_t> spirv, unsigned mode)
+{
+    MockPm4Stats stats;
+    Engine engine(make_counting_mock({.execute_endpoints = true}, stats),
+                  {UINT64_C(0x101000000), 128 << 20});
+    auto pipeline = engine.compile(spirv);
+    Engine::Batch batch;
+    batch.dispatches.push_back({.pipeline = pipeline, .groups = {1, 1, 1}});
+    for (unsigned i = 0; i < 3; ++i)
+        batch.dispatches.front().bindings.push_back({i, engine.allocate(16), 0, 16});
+    for (size_t count : {1, 7, 24}) {
+        batch.dispatches.resize(count, batch.dispatches.front());
+        const auto before = stats.counter_reads;
+        const auto submission = timing::submit(engine, batch.dispatches, {}, 0);
+        CHECK(engine.wait(submission.fence));
+        CHECK((stats.counter_reads - before > 2) == bool(mode));
+        const auto times = timing::timestamps(submission);
+        CHECK(times && times->end > times->begin);
+    }
+}
+
 static void aggregation()
 {
     using P = timing::Point;
@@ -244,15 +265,21 @@ static void queue(std::span<const uint32_t> spirv, unsigned mode)
 int main(int argc, char** argv)
 {
     try {
-        CHECK(argc == 4);
+        CHECK(argc == 4 || argc == 5);
         const auto mode = unsigned(std::atoi(argv[2]));
         CHECK(timing::mode() == mode);
         CHECK(piano_direct_fold_tile_exports_enabled() == (std::atoi(argv[3]) == 1));
+        if (argc == 5) {
+            CHECK(std::string_view(argv[4]) == "composition");
+            composed_primary(read_spirv(argv[1]), mode);
+            return 0;
+        }
         packets();
         endpoints();
         aggregation();
         timed_submissions(read_spirv(argv[1]));
         queue(read_spirv(argv[1]), mode);
+
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

@@ -49,3 +49,9 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
     assert default == run("0", "0", directory) == run("invalid", "yes", directory)
     run("1", "1", directory)
     run("2", "0", directory)
+
+    # Exercise the native-style endpoint stream for short and growing IBs.
+    for mode in ("0", "1", "2"):
+        env = dict(os.environ, PIANO_DIRECT_GPU_TIMING=mode, PIANO_DIRECT_FOLD_TILE_EXPORTS="0")
+        subprocess.run([*sys.argv[1:], mode, "0", "composition"], env=env, check=True,
+                       capture_output=True, text=True)
