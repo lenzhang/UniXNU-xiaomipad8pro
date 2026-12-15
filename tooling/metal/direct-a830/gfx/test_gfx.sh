@@ -48,6 +48,10 @@ esac
 
 stage_source mesa "$mesa_pin" https://github.com/Droid-VM/mesa.git "${DIRECT_A830_MESA_GIT:-}"
 stage_source translator "$air_pin" https://github.com/steelbrain/metal2vulkan.git "${DIRECT_A830_TRANSLATOR_GIT:-}"
+standalone_patch="$here/../render/standalone-stage.patch"
+if ! patch -s -f -F 0 -R -C -d "$out/translator" -p1 < "$standalone_patch" >/dev/null 2>&1; then
+    patch -s -f -F 0 -d "$out/translator" -p1 < "$standalone_patch"
+fi
 
 source="$out/mesa/src/piano-direct-a830"
 mkdir -p "$source/tex" "$source/tiler" "$source/gfx" "$out/air"

@@ -6,11 +6,12 @@
  * Kernels go through piano_direct_translate_linked_air
  * (the engine's compute entry) with the consumer calling
  * piano_direct_compile_air_spirv (chip PIANO_GPU_CHIP_ID, uche trap 0,
- * default threadgroup 32x1x1, no function-constant values, no links).
+ * default threadgroup 32x1x1, no links).
  * Vertex and fragment functions use gfx_translate_stage_air and
  * gfx_compile_native_stage under the neutral single-sample profile. The
  * graphics front end synthesises the vertex descriptor from the function's
- * stage_in attributes. Each stage runs in a forked child with a 10 second
+ * stage_in attributes. Both paths specialize declared constants to typed
+ * zeros. Each stage runs in a forked child with a 10 second
  * timeout so one bad shader cannot stop the batch.
  * One TSV line is written per function:
  *   metallib  function  stage  result  failing-layer  error  metrics
@@ -32,6 +33,9 @@
 
 extern bool piano_air_functions(const void *bytes, size_t length, void *context,
                                 void (*visit)(void *, const uint8_t *, size_t, uint32_t));
+extern bool piano_air_constant_indices_typed(const void *bytes, size_t length, const char *entry,
+                                             void *context,
+                                             void (*visit)(void *, uint32_t, uint32_t, size_t));
 
 static FILE *out;
 static const char *metallib_path;
@@ -100,10 +104,36 @@ static const char *classify(const char *message)
 
 struct compile_ctx {
    enum gfx_stage graphics_stage;
+   struct piano_direct_function_constant *constants;
+   size_t constant_count, constant_capacity;
+   bool constant_error;
    bool failed;
    char message[2048];
    char metrics[256];
 };
+
+static void collect_zero_constant(void *context, uint32_t index, uint32_t type, size_t size)
+{
+   static const uint8_t zero[32] = {0};
+   struct compile_ctx *ctx = context;
+   if (ctx->constant_error || size > sizeof(zero)) {
+      ctx->constant_error = true;
+      return;
+   }
+   if (ctx->constant_count == ctx->constant_capacity) {
+      size_t capacity = ctx->constant_capacity ? ctx->constant_capacity * 2 : 8;
+      void *values = realloc(ctx->constants, capacity * sizeof(*ctx->constants));
+      if (!values) {
+         ctx->constant_error = true;
+         return;
+      }
+      ctx->constants = values;
+      ctx->constant_capacity = capacity;
+   }
+   ctx->constants[ctx->constant_count++] = (struct piano_direct_function_constant){
+      .index = index, .metal_data_type = type, .bytes = zero, .length = size,
+   };
+}
 
 /* The compute consumer: SPIR-V -> NIR -> ir3 through
  * piano_direct_compile_air_spirv, the call the engine's program builder
@@ -140,7 +170,8 @@ static int compile_compute(struct compile_ctx *ctx, const char *function,
    char error[2048] = {0};
    struct piano_direct_compute_caps caps = piano_direct_compute_capabilities(PIANO_GPU_CHIP_ID);
    if (piano_direct_translate_linked_air(lib_bytes, lib_len, function, local, raytracing,
-                                          NULL, 0, NULL, 0, caps, compute_consume, ctx,
+                                          ctx->constants, ctx->constant_count,
+                                          NULL, 0, caps, compute_consume, ctx,
                                           error, sizeof(error))) {
       if (ctx->failed) {
          emit(function, stage_name(stage), "FAIL", classify(ctx->message), ctx->message, NULL);
@@ -183,6 +214,7 @@ static int compile_graphics(struct compile_ctx *ctx, const char *function, uint3
    ctx->graphics_stage = stage == 1 ? GFX_VERTEX : GFX_FRAGMENT;
    char error[2048] = {0};
    if (gfx_translate_stage_air(lib_bytes, lib_len, function, ctx->graphics_stage,
+                               ctx->constants, ctx->constant_count,
                                gfx_consume, ctx, error, sizeof(error))) {
       const char *message = ctx->failed ? ctx->message : error;
       const char *note = stage == 1 && (strstr(message, "vertex attribute") ||
@@ -261,6 +293,11 @@ static void run_function(const char *name, uint32_t stage)
    }
    if (pid == 0) {
       int ok;
+      if (!piano_air_constant_indices_typed(lib_bytes, lib_len, name, ctx, collect_zero_constant) ||
+          ctx->constant_error) {
+         emit(name, stage_name(stage), "FAIL", "driver", "could not collect function constants", NULL);
+         _exit(1);
+      }
       switch (stage) {
       case 3: ok = compile_compute(ctx, name, stage, true); break;
       case 1:

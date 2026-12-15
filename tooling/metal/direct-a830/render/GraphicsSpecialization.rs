@@ -100,7 +100,7 @@ fn zero_unset_constant(stage: &mut StageSource, index: u32) -> Result<bool, Stri
 }
 
 /// Packed bytes of a function constant's `MTLDataType`: each scalar family numbers its 1- to 4-lane types consecutively.
-fn constant_bytes(raw: u32) -> usize {
+pub(super) fn constant_bytes(raw: u32) -> usize {
     let (first, scalar) = match raw {
         3..=6 => (3, 4),
         16..=19 => (16, 2),
@@ -117,6 +117,30 @@ fn constant_bytes(raw: u32) -> usize {
         _ => return 0,
     };
     (raw - first + 1) as usize * scalar
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gfx_translate_stage_air(
+    bytes: *const u8,
+    length: usize,
+    entry: *const c_char,
+    stage: u32,
+    constants: *const super::compute::FunctionConstant,
+    constant_count: usize,
+    consume: unsafe extern "C" fn(*mut c_void, *const AirStage) -> i32,
+    context: *mut c_void,
+    error: *mut c_char,
+    capacity: usize,
+) -> i32 {
+    let result = catch_unwind(|| {
+        let entry = unsafe { CStr::from_ptr(entry) }
+            .to_str()
+            .map_err(|error| error.to_string())?;
+        let bytes = unsafe { slice::from_raw_parts(bytes, length) };
+        let constants = unsafe { super::compute::constant_values(constants, constant_count) }?;
+        translate_stage(bytes, entry, stage, constants, |stage| unsafe { consume(context, stage) })
+    });
+    finish_translation(result, error, capacity)
 }
 
 fn translate_with_constants(

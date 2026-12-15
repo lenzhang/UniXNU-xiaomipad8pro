@@ -393,8 +393,8 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
 }
 
 static struct gfx_native *
-compile_native(const struct gfx_air_stage *const air[2], const uint64_t xr[2],
-               const char **error)
+compile_native(const struct gfx_air_stage *const air[2], unsigned stages,
+               const uint64_t xr[2], const char **error)
 {
     struct gfx_native *native = calloc(1, sizeof(*native));
     if (!native) {
@@ -420,7 +420,7 @@ compile_native(const struct gfx_air_stage *const air[2], const uint64_t xr[2],
         return NULL;
     }
     for (unsigned i = 0; i < ARRAY_SIZE(native->stages); ++i) {
-        if (!air[i])
+        if (!(stages & BITFIELD_BIT(i)))
             continue;
         struct gfx_native_stage *target = &native->stages[i];
         target->data.idx = -1;
@@ -473,7 +473,7 @@ gfx_compile_native(const struct gfx_air_stage *vs, const struct gfx_air_stage *f
                    const uint64_t xr[2], const char **error)
 {
     const struct gfx_air_stage *air[] = {vs, fs};
-    return compile_native(air, xr, error);
+    return compile_native(air, BITFIELD_BIT(GFX_VERTEX) | BITFIELD_BIT(GFX_FRAGMENT), xr, error);
 }
 
 struct gfx_native *
@@ -483,7 +483,7 @@ gfx_compile_native_stage(enum gfx_stage stage, const struct gfx_air_stage *input
     const struct gfx_air_stage *air[2] = {0};
     const uint64_t xr[2] = {0, 0};
     air[stage] = input;
-    return compile_native(air, xr, error);
+    return compile_native(air, BITFIELD_BIT(stage), xr, error);
 }
 
 void
