@@ -1008,18 +1008,20 @@ boot default `piano-cpufreq-fullopp`, 1 since 2026-11-24 gpu/throttle1), acting 
     doubles the next return hold (up to 5 min), 5 min released resets it.
   - **Performance floor** (`machdep.piano_cpufreq_ac_floor`, root, 0 = off or cpu6-7's floor in MHz up to 3072; boot default
     `piano-cpufreq-ac-floor`, 1958; cpu0-5 `piano-cpufreq-ac-floor0`, 1555): in `ac-strong` (Automatic and High Power;
-    `piano-cpufreq-ac-floor-auto=0` keeps it to High Power) and in `battery-high`. The values are the hispeed levels (1958.4 / 1555.2 MHz,
-    the level one busy load decision jumps to anyway), so an interaction starts there instead of climbing from 1017.6 / 384
-    MHz. `battery-high` also keeps the launch pin, clamped as on power. Cost: idle power while the floor holds (both clusters
-    at a higher operating point while idle; DESCRIBE_LEVELS rates a busy cpu6-7 core at 116018 at 1958.4 MHz vs 44022 at
-    1017.6 MHz, a relative figure, not a watt model), paid on external power only while the battery is not draining.
+    `piano-cpufreq-ac-floor-auto=0` keeps it to High Power), in `ac-weak` with High Power (the GPU's rule: a weak charger keeps
+    the floor, as unplugged does; not when the battery is warm or hotter — the guard reads the demoted `ac-weak` with the High
+    Power leg off) and in `battery-high`. The values are the hispeed levels (1958.4 / 1555.2 MHz, the level one busy load decision
+    jumps to anyway), so an interaction starts there instead of climbing from 1017.6 / 384 MHz. `battery-high` also keeps the launch
+    pin, clamped as on power. Cost: idle power while the floor holds (both clusters at a higher operating point while idle;
+    DESCRIBE_LEVELS rates a busy cpu6-7 core at 116018 at 1958.4 MHz vs 44022 at 1017.6 MHz, a relative figure, not a watt model),
+    paid on external power only while the battery is not draining.
   - **Low Power cap** (`machdep.piano_cpufreq_lpm_cap`, root, 0 = the Power Saver caps alone or cpu6-7's cap in MHz, 1017..4320;
     boot default `piano-cpufreq-lpm-cap`, 1958; cpu0-5 `piano-cpufreq-lpm-cap0`, 1555), on top of the Power Saver caps (1785.6 /
     1958.4) in `low-power`, applied last so no pin or burst lifts above it; Low Power keeps no boosts. cpu6-7 1958.4 is the stock
     daily scene's cap at 37-39 C, where a System Settings pane measured about 1.0 s; cpu0-5 1555.2 is its cap at 41-44 C.
     `battery-low` takes the same cap in every mode (the Power Saver caps when the switch is 0), no floor, and no launch pin above
     the cap.
-  - `ac-weak` and `battery-auto` keep the policy as it was. In Automatic the normal scene's skin steps stay on top of the floor. Every floor is a Governor floor (never
+  - `battery-auto` and `ac-weak` in Automatic keep the policy as it was; `ac-weak` with High Power takes the floor above. In Automatic the normal scene's skin steps stay on top of the floor. Every floor is a Governor floor (never
     above the ceiling) and every cap a minimum, so the 95 C limit, the scene's skin steps (nolimits 51 C: 748.8 / 1017.6), the
     battery limit and the hard caps always win.
 - **WALT-like demand** (`machdep.piano_cpufreq_walt`, boot default `piano-cpufreq-walt`, 0; perf policy >= 1): each core's window
