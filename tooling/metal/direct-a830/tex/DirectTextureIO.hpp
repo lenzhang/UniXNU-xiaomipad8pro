@@ -17,6 +17,7 @@ struct Transfer {
     Aspect aspect;
     uint32_t x, y, columns, rows, images, row_bytes;
     uint64_t pitch, image_pitch, size;
+    uint32_t samples = 1;
 
     static Transfer region(const TextureLayout&, uint32_t level, uint32_t slice,
                            uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d,
