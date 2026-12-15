@@ -273,7 +273,7 @@ static int pmap_enter_pv(pmap_t p,pt_entry_t *pte,unsigned i,int opt,int mode,pv
     heads[i]=(pv_entry_t *)pte;
     return 0;
 }
-static pt_entry_t wimg(unsigned bits,pmap_paddr_t pa) { return 2u<<8; }
+static pt_entry_t wimg(unsigned bits,pmap_paddr_t pa);
 static struct { pt_entry_t (*wimg_to_pte)(unsigned,pmap_paddr_t); } ops={wimg};
 #define pmap_get_pt_ops(p) (&ops)
 static struct {
@@ -318,6 +318,8 @@ static void barrier(void) {
     for (int j=0;j<16;j++) assert(!table[j]); tlbi++; \
 } while (0)
 #include "kernel.h"
+
+static pt_entry_t wimg(unsigned bits,pmap_paddr_t pa) { return ARM_PTE_SH(SH_OUTER_MEMORY); }
 
 static void pmap_remove_pv(pmap_t p,pt_entry_t *pte,unsigned i,bool async,bool *internal,bool *alt) {
     assert(exclusive && i>=16 && i<32 && (locks&(1u<<(i-16))) && !*pte);
