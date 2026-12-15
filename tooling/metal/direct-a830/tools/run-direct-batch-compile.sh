@@ -13,7 +13,7 @@
 # MPS. Builds the host tools and the stub pair when they are missing.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$here/../../.." && pwd)
+root=$(cd "$here/../../../.." && pwd)
 out="$root/out/direct-a830"
 arch=${DIRECT_A830_ARCH:-arm64}
 build="$out/$arch"
