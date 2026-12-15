@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-// Regression checks for the upstream ir3 backports in mesa-ir3/. Each case
-// compiles a GLSL fixture through the production Direct compiler and checks
-// the decoded A830 program for the shape the upstream fix repairs.
+// Regression checks that compile shader fixtures through the production
+// Direct compiler and inspect the decoded A830 program.
 #include "PianoGpuInputs.h"
 #include "compiler.h"
 #include "spirv_file.hpp"
@@ -13,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <regex>
@@ -274,13 +274,62 @@ void native_half(const char* path, bool print)
     std::cout << "native-half: checked 65536 inputs and decoded both ALU widths\n";
 }
 
+void gather_offset(const char* path, bool print)
+{
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    REQUIRE(input && input.tellg() > 0);
+    std::vector<uint8_t> air(static_cast<size_t>(input.tellg()));
+    input.seekg(0);
+    REQUIRE(input.read(reinterpret_cast<char*>(air.data()), air.size()));
+
+    struct Result {
+        Shader shader;
+        const char* error = nullptr;
+    } result;
+    const auto consume = +[](void* context, const uint32_t* words, size_t count,
+                             const char* entry, const piano_direct_air_abi* abi) {
+        auto& r = *static_cast<Result*>(context);
+        return piano_direct_compile_air_spirv(PIANO_GPU_CHIP_ID, 0, words, count, entry, abi,
+                                             &r.shader.code, &r.error);
+    };
+    const uint32_t local[] = {32, 1, 1};
+    char error[2048]{};
+    if (piano_direct_translate_air(air.data(), air.size(), "gather_offset", local, false,
+                                   nullptr, 0, consume, &result, error, sizeof(error)))
+        throw std::runtime_error(result.error ? result.error : error);
+
+    const auto program = disassemble(result.shader.code, print);
+    const auto gather = std::find_if(program.begin(), program.end(), [](const Instruction& instr) {
+        return starts(instr, "gather4r.o");
+    });
+    REQUIRE(gather != program.end() && gather->srcs.size() >= 2);
+
+    // The second source is the first component of the consecutive offset registers.
+    const std::string& x = gather->srcs[1];
+    std::string y = x;
+    if (y.back() == 'w') {
+        const size_t number = y.front() == 'h' ? 2 : 1;
+        y = y.substr(0, number) + std::to_string(std::stoi(y.substr(number)) + 1) + ".x";
+    } else {
+        constexpr std::string_view components = "xyzw";
+        y.back() = components[components.find(y.back()) + 1];
+    }
+    const size_t index = gather - program.begin();
+    const auto* x_writer = writer(program, index, x);
+    const auto* y_writer = writer(program, index, y);
+    REQUIRE(x_writer && (x_writer->text.ends_with(", (0xfffffff8)") ||
+                         x_writer->text.ends_with(", 0xfffffff8")));
+    REQUIRE(y_writer && (y_writer->text.ends_with(", (0x7)") || y_writer->text.ends_with(", 7")));
+    std::cout << "gather-offset: " << gather->opcode << " reads offsets (-8, 7)\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv)
 try {
     if (argc != 3)
         throw std::invalid_argument("usage: piano-direct-ir3-tests "
-                                    "barrier-sync|mixed-width|signed-fold|narrow-select|native-half|dump SPIRV");
+                                    "barrier-sync|mixed-width|signed-fold|narrow-select|native-half|gather-offset|dump INPUT");
     const std::string_view mode = argv[1];
     // Every check reads the decoded program. Report a Meson skip without it.
     if (std::getenv("PIANO_TEST_NO_DISASSEMBLY") && mode != "dump")
@@ -296,6 +345,8 @@ try {
         narrow_select(argv[2], print);
     else if (mode == "native-half")
         native_half(argv[2], print);
+    else if (mode == "gather-offset")
+        gather_offset(argv[2], print);
     else if (mode == "dump") {
         Shader shader;
         compile(argv[2], shader);

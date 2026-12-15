@@ -8,12 +8,12 @@ A830 ray tracing enabled, and an empty linked-functions list. Both paths receive
 typed zeros for declared indexed function constants. The pinned metal2vulkan
 revision is `624bab3918de5b978e1101517abca2b4fa426565`, with the Direct build patches.
 
-## Per-library counts
+## Initial per-library counts
 
 The run produced **2,972 OK, 745 FAIL, and 6,711 SKIP** across 10,428 rows.
 SKIP comprises 6,702 visible entries and 9 containers that yielded no parsable AIR.
 The 745 failures include 651 reported by the AIR translation entry and 94 by
-SPIR-V-to-NIR lowering. The results are in `out/syslib-results/`.
+SPIR-V-to-NIR lowering.
 
 | Library | Functions | OK | FAIL | SKIP | Reason for SKIP |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -63,10 +63,10 @@ beginning with `crates/` refer to the pinned Direct translator sources.
    (`crates/metal2vulkan/src/lower/fragment/color.rs:274`), and the Direct
    graphics profile advertises neither (`tooling/metal/direct-a830/gfx/air.rs:87`).
 2. **Compute texel-gather offset limits — 134 kernels.**
-   MPSImage accounts for 130 and CoreImage-default for 4. The compute profile
-   sets ordinary texel offset limits and leaves the gather range at zero
-   (`tooling/metal/direct-a830/air/air.rs:272`). Sampling lowering compares
-   gather operands against that range
+   MPSImage accounts for 130 and CoreImage-default for 4. The initial compute
+   profile set ordinary texel offset limits and left the gather range at zero
+   (`tooling/metal/direct-a830/air/air.rs`). Sampling lowering compared gather
+   operands against that range
    (`crates/metal2vulkan/src/lower/sampler/select.rs:871`).
 3. **Unsupported sampler lowering — 122 kernels.**
    MPSNeuralNetwork accounts for 121 and MPSCore for 1. Diagnostics report
@@ -148,6 +148,35 @@ measure missing input to this run. The translator reports the missing symbol at
   default `xcrun` Metal toolchain lookup. With the installed Metal toolchain
   selected for the rerun, both suites had 117 passes, the same 12 reference
   device failures, and 10 skips.
+
+## Gather offset rerun
+
+The merged arm64 host build uses the pinned Turnip gather limits of −32 and 31
+from `src/freedreno/vulkan/tu_device.cc`. Both Direct profiles expose that range.
+The `ir3-gather-offset` test compiles a Metal kernel and verifies that the
+decoded `gather4r.o` reads both offset components, −8 and 7. A separate SPIR-V
+probe verified that ir3 also passes −32 and 31 to the gather instruction.
+
+The filtered batch rerun wrote the two library TSVs and their combined
+`all.tsv` to `out/syslib-results/`. Rows were matched to the initial inventory
+by function and stage within each library.
+
+| Library | Functions | OK | FAIL | SKIP | Former gather-limit refusals now OK |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MPSImage-default | 1,837 | 1,833 | 4 | 0 | 128/130 |
+| CoreImage-default | 60 | 60 | 0 | 0 | 4/4 |
+| **Total** | **1,897** | **1,893** | **4** | **0** | **132/134** |
+
+The two remaining gather kernels, `ExtractFeaturePoints` and
+`ExtractFeaturePointsAndOrientationFused`, reach a dynamic offset check that
+requires `Maintenance8` and `ShaderImageGatherExtended`. The other MPSImage
+refusals are the unsupported block-read intrinsic and the missing
+`color_conversion` link from the initial run. The six MPSImage kernels that
+previously failed on compute push-data reads also compiled on the merged branch.
+
+The arm64 host suite added one passing test and matched the merged baseline
+for every existing test. With the installed Metal toolchain selected, the suite
+reported 121 passes, 12 Apple reference device failures, and 10 skips.
 
 ## Re-run
 
