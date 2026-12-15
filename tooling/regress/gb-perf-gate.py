@@ -54,7 +54,8 @@ WindowServer's Direct residency (machdep.piano_gpu_refusals) into ATTEMPT.mem.js
 resident set exceeds the pad's memory ceiling (the previous kit's, `mem-set`) by more than its band. A PASSing kit lowers the
 ceiling when it is lower beyond the band; it rises only with the owner's word. A failed read is a FAIL (harness), never skipped.
 No known rows from S36p42 on: `known-add` refuses a kit >= S36p42 and existing rows never apply to it (a culprit is reverted,
-not excused). `ab-verdict` writes the landing line for a single-change A/B (LAND / REJECT / REVERT-CULPRIT) into AB-VERDICTS.md.
+not excused). `ab-verdict` writes the landing line for a single-change A/B (LAND / REJECT / REVERT-CULPRIT) into AB-VERDICTS.md;
+those lines decide what goes into an installed kit (a REJECT or culprit is reverted before the kit is composed).
 Prints one line `GB-PERF-GATE PASS|FAIL|FAIL-KNOWN|VOID: why` (VOID only from `grade` while a rerun is still due).
 Exit 0 PASS, 1 FAIL, 2 VOID, 3 usage or harness error, 4 FAIL-KNOWN.
 
@@ -1067,8 +1068,9 @@ def cmd_ab_verdict(args):
                 f.write("# Single-change A/B landing verdicts (gb-perf-gate.py ab-verdict; owner 12-15 20:58)\n\n"
                         "LAND = no row worse than the control beyond its band and every target improved; "
                         "REVERT-CULPRIT = the revert recovers the targets (S36p42 ships the revert unless a proven fix "
-                        "is ready); REJECT otherwise. Triage sends READY-TO-LAND for a perf-path change only on a LAND "
-                        "line.\n\n")
+                        "is ready); REJECT otherwise. Confirmed branches merge to claude/next at once (owner 12-15); these "
+                        "lines decide what goes into an installed kit: a REJECT or a culprit becomes a revert commit "
+                        "before the kit is composed.\n\n")
             f.write(line + "\n")
     return {"LAND": 0, "REVERT-CULPRIT": 0, "REJECT": 1, "VOID": 2}[verdict]
 
@@ -1076,6 +1078,9 @@ def cmd_ab_verdict(args):
 def cmd_ref_show(args):
     ref_all = load_ref(args.ref)
     for pad, kinds in sorted(ref_all.items()):
+        if not isinstance(kinds, dict):
+            print(f"{pad}: {kinds}")
+            continue
         for k, r in sorted(kinds.items()):
             if k == "floor":
                 print(f"{pad} floor: {r.get('label')} {len(r.get('values', {}))} rows, {len(r.get('band', {}))} measured "
