@@ -3,7 +3,7 @@
  * Batch-compile every function of an Apple system metallib through the same
  * Direct entries the Metal object layer uses.
  *
- * Kernels and visible functions go through piano_direct_translate_linked_air
+ * Kernels go through piano_direct_translate_linked_air
  * (the engine's compute entry) with the consumer calling
  * piano_direct_compile_air_spirv (chip PIANO_GPU_CHIP_ID, uche trap 0,
  * default threadgroup 32x1x1, no function-constant values, no links).
@@ -158,7 +158,7 @@ static int compute_consume(void *context, const uint32_t *words, size_t count,
 
 /* One compute attempt. The engine passes the device's ray-tracing flag to
  * every compute entry; the A830 host device carries the lit RT fuse, so
- * kernels and visible functions alike compile with raytracing true. */
+ * kernels compile with raytracing true. */
 static int compile_compute(struct compile_ctx *ctx, const char *function,
                            uint32_t stage, bool raytracing)
 {
@@ -287,6 +287,11 @@ static uint8_t *read_file(const char *path, size_t *length)
  * lines. */
 static void run_function(const char *name, uint32_t stage)
 {
+   if (stage == 5) {
+      emit(name, stage_name(stage), "SKIP", "stage",
+           "function-table entry, not a stage", NULL);
+      return;
+   }
    struct compile_ctx *ctx = calloc(1, sizeof(*ctx));
    if (!ctx) {
       emit(name, stage_name(stage), "FAIL", "driver", "out of memory", NULL);
@@ -302,15 +307,14 @@ static void run_function(const char *name, uint32_t stage)
    if (pid == 0) {
       int ok;
       switch (stage) {
-      case 3:
-      case 5: ok = compile_compute(ctx, name, stage, true); break;
+      case 3: ok = compile_compute(ctx, name, stage, true); break;
       case 1: ok = compile_pair(ctx, name, stage, lib_bytes, lib_len, name,
                                 stub_bytes, stub_len, stub_entries[STUB_FRAGMENT]); break;
       case 2: ok = compile_pair(ctx, name, stage, stub_bytes, stub_len,
                                 stub_entries[STUB_VERTEX], lib_bytes, lib_len, name); break;
       default:
          emit(name, stage_name(stage), "SKIP", "stage",
-              "stage outside the batch driver's kernel/visible/vertex/fragment set", NULL);
+              "stage outside the batch driver's kernel/vertex/fragment set", NULL);
          _exit(0);
       }
       if (ok == 0)
