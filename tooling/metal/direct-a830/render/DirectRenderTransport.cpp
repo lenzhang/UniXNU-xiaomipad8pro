@@ -17,7 +17,7 @@ namespace {
 
 constexpr uint64_t page = 4096;
 constexpr uint64_t va_limit = UINT64_C(1) << 48;
-constexpr uint64_t wait_ns = 2'000'000'000;
+constexpr uint64_t wait_ns = 5'000'000'000;
 constexpr uint64_t anchor_bytes = 8;
 
 void check(IOReturn status, const char* action)

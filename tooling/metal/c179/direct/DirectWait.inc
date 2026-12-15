@@ -7,7 +7,14 @@
 #include <chrono>
 #include <cstdio>
 
+// CPU-side dependency waits (submission, events, fences, resource and handler waits): these are the ones that can form a
+// cycle with the caller, so they give up fast and the timeout counter names the path.
 constexpr auto directWaitLimit = std::chrono::milliseconds(2000);
+// Waits for the GPU to retire work already submitted: long kernels are legitimate, so these keep the engine's
+// previous 5 s bound (a hung GPU still ends, as before).
+constexpr auto directGpuWaitLimit = std::chrono::milliseconds(5000);
+// Runtime source compilation (newLibraryWithSource and friends): large shaders take seconds; bounded, not short.
+constexpr auto directCompileWaitLimit = std::chrono::milliseconds(60000);
 
 struct DirectWaitSite {
     const char* name;
@@ -35,7 +42,7 @@ struct DirectWaitSite {
     template<class Engine, class Fence>
     bool wait(Engine& engine, const Fence& fence)
     {
-        if (engine.wait(fence, directWaitLimit))
+        if (engine.wait(fence, directGpuWaitLimit))
             return true;
         timeout();
         return false;

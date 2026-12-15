@@ -12,8 +12,8 @@ static void* runCompilerBlock(void* context)
 
 static bool onLargeStack(std::timed_mutex& lock, dispatch_block_t body)
 {
-    const auto until = std::chrono::steady_clock::now() + directWaitLimit;
-    const auto deadline = dispatch_time(DISPATCH_TIME_NOW, directWaitLimit.count() * NSEC_PER_MSEC);
+    const auto until = std::chrono::steady_clock::now() + directCompileWaitLimit;
+    const auto deadline = dispatch_time(DISPATCH_TIME_NOW, directCompileWaitLimit.count() * NSEC_PER_MSEC);
     auto done = dispatch_semaphore_create(0);
     __block bool ran = false;
     dispatch_block_t job = ^{
