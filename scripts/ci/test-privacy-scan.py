@@ -3,6 +3,7 @@
 """Known positives and negatives of scripts/ci/privacy-scan.py's pattern classes (the samples are assembled at run time, so this
 file itself stays clean for the scan)."""
 import importlib.util
+import os
 import shutil
 import subprocess
 import sys
@@ -11,6 +12,8 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+# The class lists below are the public ones: keep a maintainer's local private inventory out of them.
+os.environ['PIANO_PRIVACY_INVENTORY'] = '/nonexistent'
 spec = importlib.util.spec_from_file_location('privacy_scan', HERE / 'privacy-scan.py')
 ps = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ps)
@@ -23,6 +26,34 @@ def classes(line, path='docs/x.md', diff=True):
 
 
 J = ''.join
+
+
+class PrivateInventory(unittest.TestCase):
+    """A local private literal list: added lines and messages only, case-insensitive, never printed."""
+
+    def test_inventory_classes(self):
+        literal = J(['zq', '7x', 'w9'])
+        with tempfile.TemporaryDirectory() as tmp:
+            inv = Path(tmp) / 'inventory.regex'
+            inv.write_text('# comment\n\n' + literal + '\n' + J(['192', r'\.168', r'\.[0-9]+', r'\.[0-9]+']) + '\n')
+            os.environ['PIANO_PRIVACY_INVENTORY'] = str(inv)
+            try:
+                extra = ps.private_classes()
+            finally:
+                os.environ['PIANO_PRIVACY_INVENTORY'] = '/nonexistent'
+        self.assertEqual([c[0] for c in extra], ['private inventory #3*', 'private inventory #4*'])
+        saved = list(ps.CLASSES)
+        ps.CLASSES[:] = saved + extra
+        try:
+            self.assertIn('private inventory #3*', classes('serial = ' + literal.upper()))
+            self.assertEqual(classes('serial = ' + literal, diff=False), [])
+            self.assertNotIn('private inventory #4*', classes('maint ' + J(['192.', '168.88.2'])))
+            self.assertIn('private inventory #4*', classes('ssh ' + J(['192.', '168.4.3'])))
+        finally:
+            ps.CLASSES[:] = saved
+
+    def test_missing_inventory_adds_nothing(self):
+        self.assertEqual(ps.private_classes(), [])
 
 
 class Positives(unittest.TestCase):

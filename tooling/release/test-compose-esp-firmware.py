@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 COMPOSE = runpy.run_path(str(Path(__file__).with_name('compose-step36p16.py')), run_name='compose_tests')
@@ -211,7 +212,11 @@ class InstalledPredecessor(unittest.TestCase):
         # pad2's installed S36p37 carries the userland pad1 installed as S36p38, not pad1's S36p37: Step 3.6.41 for pad2
         # (--predecessor-step 37) admits pad2's live stage; pad1's S36p38 (--step37) keeps the table's.
         self.assertEqual(COMPOSE['UNIT_PREDECESSOR_STAGE_SUMS'],
-                         {('37', 'pad2'): '93ae5567694d0420f0e44d592b2a142d80627653f52f76521e44a2eba04b08f5'})
+                         {('37', 'pad2'): '93ae5567694d0420f0e44d592b2a142d80627653f52f76521e44a2eba04b08f5',
+                          ('55', 'pad2'): '4a54ac3027e0d6f2edc5decebacdd3df8c87539a9be041b253b95508c0bcb04b'})
+        # pad2's Step 3.6.75 (--predecessor-step 55) admits pad2's own S36p55 live stage; pad1's kits keep the table's.
+        self.assertEqual(COMPOSE['PREDECESSOR_STAGE_SUMS']['55'],
+                         'ace15bcdd063cba66208ad58b277b0d485cb99ca2feb85927aba1f2e31befd7a')
         self.assertEqual(COMPOSE['PREDECESSOR_STAGE_SUMS']['37'],
                          '646851086eefca24690ef6955a179a0000030abee415ad3a905d7d4508149968')
         compose = COMPOSER.read_text()
@@ -251,13 +256,23 @@ class Step26Options(unittest.TestCase):
              '--predecessor-step names an installed step, from Step 3.6.29 on'),
             (['--step', '29', '--audited-kc-dir', 'k', '--step28', 'x', '--pads', 'pad2', '--predecessor-step', '29'],
              '--step29 is required only for Step 3.6.29'),
-            (['--step', '29', '--audited-kc-dir', 'k', '--step28', 'x', '--pads', 'pad2', '--predecessor-step', '41'],
+            (['--step', '29', '--audited-kc-dir', 'k', '--step28', 'x', '--pads', 'pad2', '--predecessor-step', '47'],
              '--predecessor-step names an installed step, from Step 3.6.29 on'),
             (['--step', '29', '--audited-kc-dir', 'k', '--step28', 'x', '--pads', 'pad2', '--predecessor-step', '26'],
              '--step26 is required only for Step 3.6.27'),
             (['--step', '29', '--audited-kc-dir', 'k', '--step26', 'x', '--pads', 'pad2', '--predecessor-step', '26',
               '--selector-v2', 'pad2=s'], 'a unit on a line before Step 3.6.27 runs its inherited selector'),
-            (['--step', '42'], "argument --step: invalid choice: '42'"),
+            (['--step', '92', '--audited-kc-dir', 'k', '--installed-kit', 'x'],
+             '--installed-kit needs --installed-stage-sum'),
+            (['--step', '92', '--audited-kc-dir', 'k', '--installed-kit', 'x', '--installed-stage-sum', '0000000000000000000000000000000000000000000000000000000000000000', '--step91', 'y'],
+             '--installed-kit is a respin over this step'),
+            (['--step', '92', '--audited-kc-dir', 'k', '--installed-kit', 'x', '--installed-stage-sum', '0000000000000000000000000000000000000000000000000000000000000000',
+              '--predecessor-step', '91'], '--installed-kit is a respin over this step'),
+            (['--step', '91', '--audited-kc-dir', 'k', '--installed-kit', 'x', '--installed-stage-sum', '0000000000000000000000000000000000000000000000000000000000000000'],
+             '--installed-stage-sum differs from the pinned Step 3.6.91 stage sum 6c49068a'),
+            (['--step', '92', '--audited-kc-dir', 'k', '--installed-stage-sum', '0000000000000000000000000000000000000000000000000000000000000000'],
+             '--installed-stage-sum goes with --installed-kit'),
+            (['--step', '93'], "argument --step: invalid choice: '93'"),
         ):
             with self.subTest(argv=argv):
                 result = self.compose(*argv)
@@ -281,7 +296,90 @@ class Step26Options(unittest.TestCase):
                          (26, 1, (0, 1, 3)))
         compose = COMPOSER.read_text()
         self.assertIn('args.mthp_mode = MTHP_DEFAULT', compose)
-        self.assertIn('25: 25, 26: 26, 27: 27, 28: 28, 29: 29, 30: 30, 31: 31, 32: 32, 33: 33, 34: 33, 35: 35, 36: 36, 37: 36, 38: 36, 39: 36, 40: 36, 41: 36}.get(args.step, 17)', compose)
+        self.assertIn('25: 25, 26: 26, 27: 27, 28: 28, 29: 29, 30: 30, 31: 31, 32: 32, 33: 33, 34: 33, 35: 35, 36: 36, 37: 36, 38: 36, 39: 36, 40: 36, 41: 36, 42: 36, 43: 43, 44: 44, 45: 44, 46: 44, 47: 47, 48: 48, 49: 49, 50: 49, 51: 49, 52: 49, 53: 49, 54: 54, 55: 54, 56: 56, 57: 54, 58: 56, 59: 54, 60: 54, 61: 54, 62: 54, 63: 54, 64: 54, 65: 65, 66: 65, 67: 65, 68: 65, 69: 65, 70: 65, 71: 65, 72: 65, 73: 65, 74: 65, 75: 65, 76: 65, 77: 65, 78: 78, 79: 78, 80: 78, 81: 78, 82: 78, 83: 78, 84: 78, 85: 78, 86: 78, 87: 78, 88: 78, 89: 78, 90: 78, 91: 78, 92: 78}.get(args.step, 17)', compose)
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][92], COMPOSE['PREDECESSOR_STAGE_SUMS']['91']),
+                         (91, '6c49068a2eb26b6712b5f7d3d4f1b23b96f87867b87190e3fefc728b93711904'))
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][91], COMPOSE['PREDECESSOR_STAGE_SUMS']['90']),
+                         (90, '886a86b995cfae87f3f72763029b57fad99ec6d7995da2b3f8ba0d6bcdee817e'))
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][90], COMPOSE['PREDECESSOR_STAGE_SUMS']['89']),
+                         (89, '44146fde23bebf95547d2d1877d1338b02aa43cffd448b9372e75ab16a5c5c1e'))
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][89], COMPOSE['PREDECESSOR_STAGE_SUMS']['88']),
+                         (88, '44146fde23bebf95547d2d1877d1338b02aa43cffd448b9372e75ab16a5c5c1e'))
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][88], COMPOSE['PREDECESSOR_STAGE_SUMS']['87']),
+                         (87, '44146fde23bebf95547d2d1877d1338b02aa43cffd448b9372e75ab16a5c5c1e'))
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][87], COMPOSE['PREDECESSOR_STAGE_SUMS']['86']),
+                         (86, '44146fde23bebf95547d2d1877d1338b02aa43cffd448b9372e75ab16a5c5c1e'))
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][86], COMPOSE['PREDECESSOR_STAGE_SUMS']['85']),
+                         (85, '156f175c0f402f319395103cdff4f54b1aa714107bf49d99b9e84ffa92ab5c4a'))
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][85], COMPOSE['PREDECESSOR_STAGE_SUMS']['84']),
+                         (84, '156f175c0f402f319395103cdff4f54b1aa714107bf49d99b9e84ffa92ab5c4a'))
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][84], COMPOSE['PREDECESSOR_STAGE_SUMS']['83']),
+                         (83, '4253fbb6520bb2f7d6fcd29a24a8ead1abded05abf0bac531a2f633b2598a911'))
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][83], COMPOSE['PREDECESSOR_STAGE_SUMS']['82']),
+                         (82, '0070eba0ddae2f50a7603ce4e5a39ceaeedae51c476c650baafd037a308fe944'))
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][82], COMPOSE['PREDECESSOR_STAGE_SUMS']['81']),
+                         (81, '4fb7c29fc65e0fd8103dee715c6b43f412d96158ec6226b8f6f389819bbaf676'))
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][81], COMPOSE['PREDECESSOR_STAGE_SUMS']['80']),
+                         (80, '3f94213e96a4460f7e9a742f09faa4de022c44803c8a148188471909b6b3724c'))
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][80], COMPOSE['PREDECESSOR_STAGE_SUMS']['79']),
+                         (79, '284c3743130df2b4e1ff9181e871ae419e268cd093b93c037cc964068335ef2e'))
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][79], COMPOSE['PREDECESSOR_STAGE_SUMS']['78']),
+                         (78, '72e43832c7d4f8f8ad8ee7d7c5c436a19b3176979789a29a69ecb953380add79'))
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][78], COMPOSE['PREDECESSOR_STAGE_SUMS']['77']),
+                         (77, '5561c031e26f6680c161eef5f2c39ae9e4dc423ce83b5356454dbe2815f37abe'))
+        self.assertIn("if 'kc_26c60_sha256' not in new_kernels:", compose)
+        self.assertIn("for name in ('kc_26c60_sha256', 'kernel_26c60'):", compose)
+        self.assertIn("pins.pop(name, None)", compose)
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][77], COMPOSE['PREDECESSOR_STAGE_SUMS']['76']),
+                         (76, 'bc10b094e209320b4ff94b6d0665b3be689849dfdaadf9cb07ee2b568029a1b6'))
+        self.assertIn("if 'kc_26c60_sha256' not in new_kernels:", compose)
+        self.assertIn("for name in ('kc_26c60_sha256', 'kernel_26c60'):", compose)
+        self.assertIn("pins.pop(name, None)", compose)
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][76], COMPOSE['PREDECESSOR_STAGE_SUMS']['75']),
+                         (75, 'f8b6e4650bba9485f80de51658f70ecbcfbabb59a493ba2473b75cfde8f40b3e'))
+        self.assertIn("if 'kc_26c60_sha256' not in new_kernels:", compose)
+        self.assertIn("for name in ('kc_26c60_sha256', 'kernel_26c60'):", compose)
+        self.assertIn("pins.pop(name, None)", compose)
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][75], COMPOSE['PREDECESSOR_STAGE_SUMS']['74']),
+                         (74, '4e80d68a9e3cf435225b2f8d3a40ad62c2453f11e6a4e7b1f6001ce5e9be3020'))
+        self.assertIn("if 'kc_26c60_sha256' not in new_kernels:", compose)
+        self.assertIn("for name in ('kc_26c60_sha256', 'kernel_26c60'):", compose)
+        self.assertIn("pins.pop(name, None)", compose)
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][74], COMPOSE['PREDECESSOR_STAGE_SUMS']['73']),
+                         (73, '1a8966c9ffc8b982524e7cd52ec48adcab2226b08703df1932d48007b19b0b5a'))
+        self.assertIn("if 'kc_26c60_sha256' not in new_kernels:", compose)
+        self.assertIn("for name in ('kc_26c60_sha256', 'kernel_26c60'):", compose)
+        self.assertIn("pins.pop(name, None)", compose)
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][73], COMPOSE['PREDECESSOR_STAGE_SUMS']['72']),
+                         (72, '88b0d19015dcaf03fa7941779ef3027e4f74cf6481d5d8c067a55580076e840a'))
+        self.assertIn("if 'kc_26c60_sha256' not in new_kernels:", compose)
+        self.assertIn("for name in ('kc_26c60_sha256', 'kernel_26c60'):", compose)
+        self.assertIn("pins.pop(name, None)", compose)
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][72], COMPOSE['PREDECESSOR_STAGE_SUMS']['71']),
+                         (71, '71d42126490be533932f3ae4d1fd323e286bfaf886a5b2aea50c8c06fd5f13c7'))
+        self.assertIn("if 'kc_26c60_sha256' not in new_kernels:", compose)
+        self.assertIn("for name in ('kc_26c60_sha256', 'kernel_26c60'):", compose)
+        self.assertIn("pins.pop(name, None)", compose)
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][71], COMPOSE['PREDECESSOR_STAGE_SUMS']['70']),
+                         (70, 'dc963b0a7fff2d2833e9774b69e701f543499ad3c3bd82da625a7e7789bd71ff'))
+        self.assertIn("if 'kc_26c60_sha256' not in new_kernels:", compose)
+        self.assertIn("for name in ('kc_26c60_sha256', 'kernel_26c60'):", compose)
+        self.assertIn("pins.pop(name, None)", compose)
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][70], COMPOSE['PREDECESSOR_STAGE_SUMS']['69']),
+                         (69, '915c8753a8cb2bcba8f4d891dfe7c4297b638b17c3de37009bce994dac24e19b'))
+        self.assertIn("if 'kc_26c60_sha256' not in new_kernels:", compose)
+        self.assertIn("pins.pop(name, None)", compose)
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][69], COMPOSE['PREDECESSOR_STAGE_SUMS']['68']),
+                         (68, 'f992d8c9327e22d898773d7c66aef06bad33d1e6b7654dd10b403c3a0593d0c1'))
+        self.assertIn("pins.pop(name, None)", compose)
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][68], COMPOSE['PREDECESSOR_STAGE_SUMS']['67']),
+                         (67, '624e5cb130a10969cfa5f91b4f75113b972c8cf87da1bc8a201ddf813459a6a0'))
+        self.assertIn("for name in ('kc_26c60_sha256', 'kernel_26c60'):", compose)
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][67], COMPOSE['PREDECESSOR_STAGE_SUMS']['66']),
+                         (66, 'a51f6420eed04afd3dd1c3b623bd7d35d7a6bb418b26a43118a5a46dbef1ed77'))
+        self.assertIn("if 'kc_26c60_sha256' not in new_kernels:", compose)
+        self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][66], COMPOSE['PREDECESSOR_STAGE_SUMS']['65']),
+                         (65, '560df46149c296488578e3093e666a98ca5a7096fcd1d90da51f3aea2b5e774f'))
         self.assertEqual((COMPOSE['INSTALLED_PREDECESSOR'][27], COMPOSE['PREDECESSOR_STAGE_SUMS']['26']),
                          (26, '328f636ba411848bdefa3913008dea50442e719fc2a3404f7a1ea6a098c90b58'))
         self.assertEqual((COMPOSE['INSTALLED_ROLLBACK_STEP'], COMPOSE['IDENTITY_STEP']), (27, 27))
@@ -350,21 +448,29 @@ def menu(main=LINE, diag=DIAG, timeout=0, drop=()):
 
 
 class ForwardMenu(unittest.TestCase):
-    """forward_menu: validation_disables=0x800 leads the two macOS lines; nothing else in the menu changes."""
+    """forward_menu: validation_disables=0x800 leads the two macOS lines, [boot] timeout becomes 3; nothing else changes."""
 
-    def test_only_the_two_macos_lines_change(self):
+    def test_only_the_two_macos_lines_and_timeout_change(self):
         old = menu()
         new, lines = COMPOSE['forward_menu'](old)
         self.assertEqual(lines, {'macos-27.3': f'validation_disables=0x800 {LINE}',
                                  'macos-27.3-diag': f'validation_disables=0x800 {DIAG}'})
         changed = [(a, b) for a, b in zip(old.decode().split('\n'), new.decode().split('\n')) if a != b]
-        self.assertEqual(changed, [(f'args = "{LINE}"', f'args = "validation_disables=0x800 {LINE}"'),
+        self.assertEqual(changed, [('timeout = 0', 'timeout = 3'),
+                                   (f'args = "{LINE}"', f'args = "validation_disables=0x800 {LINE}"'),
                                    (f'args = "{DIAG}"', f'args = "validation_disables=0x800 {DIAG}"')])
         self.assertIn(f'args = "{FASTBOOT}"', new.decode())
         parsed = COMMON.toml_loads(new.decode())
-        self.assertEqual((parsed['boot']['timeout'], parsed['boot']['default']), (0, 'macos-27.3'))
-        # Idempotent: a menu that already leads with the key is left as it is.
+        self.assertEqual((parsed['boot']['timeout'], parsed['boot']['default']), (3, 'macos-27.3'))
+        # Idempotent: a menu that already has timeout = 3 and leads with the key is left as it is.
         self.assertEqual(COMPOSE['forward_menu'](new), (new, lines))
+        self.assertEqual(COMPOSE['forward_menu'](menu(timeout=3))[0], new)
+
+    def test_other_boot_fields_are_kept(self):
+        old = menu().replace(b'timeout = 0\n', b'timeout = 0\nconnect_all = true\n')
+        new, _ = COMPOSE['forward_menu'](old)
+        boot = COMMON.toml_loads(new.decode())['boot']
+        self.assertEqual((boot['timeout'], boot['connect_all'], boot['default']), (3, True, 'macos-27.3'))
 
     def test_refusals(self):
         for data, message in (
@@ -372,7 +478,7 @@ class ForwardMenu(unittest.TestCase):
             (menu(main='validation_disables=0x0 ' + LINE), 'another validation_disables'),
             (menu(diag=DIAG.replace(' piano-dpu-dyn-refresh=1', '')), 'lacks piano-dpu-dyn-refresh=1'),
             (menu(main=LINE + ' x' * 440), 'over 1023'),
-            (menu(timeout=5), 'timeout = 0'),
+            (menu(timeout=5), 'timeout = 3'),
             (menu(drop=('macos-27.3-diag',)), 'expected one args line'),
         ):
             with self.subTest(message=message):
@@ -519,10 +625,19 @@ class PathB(unittest.TestCase):
 PERSISTENT = Path(os.environ.get('PIANO_RELEASE_LEDGER_ROOT', '/nonexistent'))
 STEP15 = Path(os.environ.get('PIANO_RELEASE_STEP15_KIT', '/nonexistent')) / 'inst-s36p15'
 ROOT = COMPOSE['ROOT']
-REAL = {'pad1': 'private:pad1', 'pad2': 'private:pad2'}
+# The unit serials (the ledger folder names) are private: PIANO_PAD1_SERIAL / PIANO_PAD2_SERIAL from the environment or
+# ~/.config/piano/env, read by the compose script's own unit_serial(); without them this real-records test is skipped.
+def real_units():
+    try:
+        return {pad: COMPOSE['unit_serial'](pad) for pad in ('pad1', 'pad2')}
+    except SystemExit:
+        return {}
 
 
-@unittest.skipUnless(shutil.which('mtype') and STEP15.is_dir() and all(
+REAL = real_units()
+
+
+@unittest.skipUnless(shutil.which('mtype') and STEP15.is_dir() and REAL and all(
     (PERSISTENT / serial / f'esp-s36p25-{pad}-k407eba08-pathb.img').is_file() for pad, serial in REAL.items()),
     'PIANO_RELEASE_STEP15_KIT and PIANO_RELEASE_LEDGER_ROOT name the real records')
 class RealPathB(unittest.TestCase):
@@ -563,8 +678,10 @@ class RealPathB(unittest.TestCase):
 class UnitIdentity(unittest.TestCase):
     """Step 3.6.27: the unit Mac identity placed on the carried forward ADT, proven against the identity-free ADT."""
     # made-up values of the file's formats (tooling/identity/unit_identity.py), not any unit's
-    VALUES = {('', 'serial-number'): 'C02XK1ZZQ9', ('', 'mlb-serial-number'): 'C02123400Q9ABCDEF',
-              ('chosen', 'piano-unit-rom'): '001122334455'}
+    VALUES = {('', 'serial-number'): b'C02XK1ZZQ9\0', ('', 'mlb-serial-number'): b'C02123400Q9ABCDEF\0',
+              ('chosen', 'piano-unit-rom'): b'001122334455\0'}
+    FILE = ('serial-number = "C02XK1ZZQ9"\nmlb-serial-number = "C02123400Q9ABCDEF"\n'
+            'platform-uuid = "00000000-0000-4000-8000-000000000001"\nrom = "001122334455"\n')
 
     def adt(self, serial=b'SHARED11CHR\0'):
         boot_args = COMPOSE['boot_args']
@@ -585,7 +702,7 @@ class UnitIdentity(unittest.TestCase):
     def test_a_stray_change_is_refused(self):
         plain = self.adt()
         placed = COMPOSE['with_unit_identity'](self.adt(serial=b'OTHER000000\0'), self.VALUES)
-        placed = COMPOSE['with_unit_identity'](placed, {('chosen', 'stray'): 'x', **self.VALUES})
+        placed = COMPOSE['with_unit_identity'](placed, {('chosen', 'stray'): b'x\0', **self.VALUES})
         with self.assertRaises(SystemExit):
             COMPOSE['identity_record'](placed, self.VALUES, plain)
 
@@ -596,6 +713,45 @@ class UnitIdentity(unittest.TestCase):
         with self.assertRaises(SystemExit):
             COMPOSE['with_unit_identity'](boot_args.serialize(root), self.VALUES)
 
+    def test_a_new_unit_gets_its_own_chip_identity_and_an_installed_one_keeps_it(self):
+        boot_args = COMPOSE['boot_args']
+        root = boot_args.load(self.adt())
+        shared = (0x47554e5941480001).to_bytes(8, 'little')
+        boot_args.chosen(root)[0].append(['unique-chip-id', 8, shared, None])
+        plain = boot_args.serialize(root)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'mac-identity.toml'
+            for text, expected in ((self.FILE, shared), (self.FILE + 'unique-chip-id = "0123456789abcdef"\n',
+                                                         bytes.fromhex('efcdab8967452301'))):
+                path.write_text(text)
+                path.chmod(0o600)
+                values = COMPOSE['unit_identity_values'](path)
+                placed = COMPOSE['with_unit_identity'](plain, values)
+                chip = COMPOSE['adt_prop'](boot_args.chosen(boot_args.load(placed)), 'unique-chip-id')
+                self.assertEqual((chip[1], chip[2]), (8, expected))
+                record = COMPOSE['identity_record'](placed, values, plain)
+                self.assertTrue(record['other_bytes_identical'])
+                self.assertNotIn('0123456789abcdef', json.dumps(record))
+
+    def test_a_carried_adt_gains_the_board_facts(self):
+        boot_args = COMPOSE['boot_args']
+        facts = COMPOSE['BOARD_FACTS']
+        self.assertIn(('product', 'udid-version', 2), facts)
+        with open(Path(COMPOSE['__file__']).parents[2] / 'configs/k273-adt.toml', 'rb') as f:
+            config = tomllib.load(f)['adt']
+        root = boot_args.load(self.adt())
+        with self.assertRaises(SystemExit):
+            COMPOSE['with_board_facts'](boot_args.serialize(root))   # no /product: not a tablet's ADT
+        nodes = {name: [[['name', len(name) + 1, name.encode() + b'\0', None], ['other', 4, b'\1\0\0\0', None]], []]
+                 for name, _, _ in facts}
+        root[1].extend(nodes.values())
+        plain = boot_args.serialize(root)
+        for name, key, number in facts:
+            self.assertEqual(config[name]['u32'][key], number)
+            nodes[name][0].append([key, 4, number.to_bytes(4, 'little'), None])
+        self.assertEqual(COMPOSE['with_board_facts'](plain), boot_args.serialize(root))
+        self.assertEqual(COMPOSE['with_board_facts'](boot_args.serialize(root)), boot_args.serialize(root))
+
     def test_a_readable_file_is_refused(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'mac-identity.toml'
@@ -604,6 +760,330 @@ class UnitIdentity(unittest.TestCase):
             with self.assertRaises(SystemExit) as raised:
                 COMPOSE['unit_identity_values'](path)
             self.assertIn('mode 0600', str(raised.exception))
+
+
+# ---- the loader kit (Step 3.6.BOOT_LOGO_STEP on): the logo on the forward ESP, the loader's firmware volume ------------------
+import base64
+import re
+import zlib
+
+BOOT_LOGO = COMPOSE.get('boot_logo')
+LOGO_FILE = COMPOSE.get('logo_file')
+LOGO_PATH = COMPOSE.get('BOOT_LOGO_PATH', 'EFI/UniXNU/boot-logo.bin')
+LOGO_STEP = COMPOSE.get('BOOT_LOGO_STEP', 0)
+
+
+def pblg(width=7, height=5, pixels=None, **field):
+    """A made-up PBLG bitmap in generate-boot-logo.js's format (a white frame): no one's artwork. FIELD overrides a header
+    field of the same name."""
+    if pixels is None:
+        pixels = bytes(255 if x in (0, width - 1) or y in (0, height - 1) else 0
+                       for y in range(height) for x in range(width))
+    header = dict(magic=b'PBLG', version=1, width=width, height=height, fmt=1, stride=width,
+                  length=len(pixels), crc=zlib.crc32(pixels))
+    header.update(field)
+    return struct.pack('<4s7I', *(header[name] for name in
+                                  ('magic', 'version', 'width', 'height', 'fmt', 'stride', 'length', 'crc'))) + pixels
+
+
+def esp_image(path, files):
+    """An 80 MiB FAT32 image at PATH holding FILES ({ESP path: bytes}), as the fixtures above are made."""
+    with path.open('wb') as stream:
+        stream.truncate(80 << 20)
+    subprocess.run(['mformat', '-i', path, '-F', '-c', '1', '::'], check=True)
+    made = set()
+    for name, data in files.items():
+        parts = Path(name).parts
+        for depth in range(1, len(parts)):
+            folder = '/'.join(parts[:depth])
+            if folder not in made:
+                subprocess.run(['mmd', '-i', path, f'::/{folder}'], check=True)
+                made.add(folder)
+        source = path.with_name(path.name + '.' + parts[-1])
+        source.write_bytes(data)
+        subprocess.run(['mcopy', '-i', path, source, f'::/{name}'], check=True)
+        source.unlink()
+    return path
+
+
+class BootLogoFile(unittest.TestCase):
+    """boot_logo: the record of the file generate-boot-logo.js writes; pad_install.py's validator and the composer agree."""
+
+    def test_the_record(self):
+        logo = pblg(153, 188)
+        self.assertEqual(BOOT_LOGO(logo), {'path': LOGO_PATH, 'sha256': hashlib.sha256(logo).hexdigest(),
+                                           'bytes': 32 + 153 * 188, 'width': 153, 'height': 188})
+        self.assertEqual((COMPOSE.get('BOOT_LOGO_BYTES'), COMPOSE.get('FD_NAME')), (32 + 1024 * 1024, 'piano-uefi-A-bundled.fd'))
+        self.assertEqual(COMPOSE.get('FD_STAMPS'), ('ram-payload-first', 'ram-window', 'memory-plan'))
+
+    def test_the_installer_stager_agrees_on_every_file(self):
+        try:
+            sys.path.insert(0, str(COMPOSE['REPO'] / 'tooling/w49-ultimate-installer'))
+            import pad_install
+        except ImportError as error:
+            self.skipTest(f'pad_install.py does not import here: {error}')
+        wide = pblg(1024, 1)
+        for good, logo in enumerate((pblg(), wide, pblg(1, 1, b'\xff')), 1):
+            with self.subTest(logo=good):
+                self.assertEqual(BOOT_LOGO(logo)['sha256'], hashlib.sha256(logo).hexdigest())
+                sent = f'BOOT_LOGO {hashlib.sha256(logo).hexdigest()}\n{base64.b64encode(logo).decode()}\nBOOT_LOGO_END\n'
+                self.assertEqual(pad_install.boot_logo_result(sent), (logo, BOOT_LOGO(logo)['sha256']))
+        refused = {'format': pblg(fmt=2), 'stride': pblg(stride=8), 'crc': pblg(crc=0), 'version': pblg(version=2),
+                   'magic': pblg(magic=b'XBLG'), 'length': pblg(length=3), 'truncated': pblg()[:-1], 'header only': b'PBLG',
+                   'empty': b'', 'too wide': pblg(1025, 1), 'too tall': pblg(1, 1025)}
+        for name, logo in refused.items():
+            with self.subTest(logo=name):
+                with self.assertRaises(SystemExit):
+                    BOOT_LOGO(logo)
+                with self.assertRaises(ValueError):
+                    pad_install.boot_logo_result(
+                        f'BOOT_LOGO {hashlib.sha256(logo).hexdigest()}\n{base64.b64encode(logo).decode()}\nBOOT_LOGO_END\n')
+
+
+@unittest.skipUnless(shutil.which('mformat') and shutil.which('mcopy') and shutil.which('mtype'), 'mtools')
+class BootLogoOnEsp(unittest.TestCase):
+    """From the loader step on the forward ESP carries EFI/UniXNU/boot-logo.bin beside the pinned firmware additions."""
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.directory)
+        self.image = self.directory / 'esp.img'
+        self.payload = b'kernel fixture\n'
+        esp_image(self.image, {'EFI/UniXNU/Payloads/k273/kernel.macho': self.payload})
+        self.logo = pblg()
+
+    def files(self):
+        read = COMMON.fat32_read(self.image)
+        self.assertEqual(read['problems'], [])
+        return read['files']
+
+    def test_added_with_the_firmware_and_read_back(self):
+        before = self.files()
+        self.assertEqual(LOGO_FILE(before), (None, None))
+        ADD(self.image, {f'{ESP}/PianoAudio/mic-ns.bin': PRIVATE, LOGO_PATH: self.logo})
+        after = self.files()
+        self.assertEqual(after, {**before, f'{ESP}/PianoAudio/mic-ns.bin': PRIVATE, LOGO_PATH: self.logo})
+        self.assertEqual(LOGO_FILE(after), (LOGO_PATH, self.logo))
+        self.assertEqual(BOOT_LOGO(LOGO_FILE(after)[1])['sha256'], hashlib.sha256(self.logo).hexdigest())
+        read = subprocess.run(['mtype', '-i', self.image, '::/' + LOGO_PATH], capture_output=True, check=True)
+        self.assertEqual(read.stdout, self.logo)
+        check = subprocess.run(['/sbin/fsck_msdos', '-n', self.image], capture_output=True, text=True)
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertNotIn('MODIFIED', check.stdout + check.stderr)
+        # The logo is written once: a forward ESP never carries two of them.
+        with self.assertRaises(AssertionError):
+            ADD(self.image, {LOGO_PATH: pblg(3, 3)})
+
+
+@unittest.skipUnless(shutil.which('mformat') and shutil.which('mcopy'), 'mtools')
+class LogoDerivative(unittest.TestCase):
+    """The ledger may name a logo ESP: an admissible installed ESP plus the boot logo and nothing else (the 2026-12-17 writes)."""
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.directory)
+        self.payload = b'kernel fixture\n'
+        self.base = esp_image(self.directory / 'esp-s36p76-pad1-k11111111.img',
+                              {'EFI/UniXNU/Payloads/k273/kernel.macho': self.payload,
+                               'EFI/UniXNU/unixnu.toml': b'# menu\n'})
+        self.admissible = [{'image': self.base.name, 'sha256': hashlib.sha256(self.base.read_bytes()).hexdigest()}]
+        self.logo = pblg()
+        self.ledger = {'image': 'esp-s36p76-pad1-k11111111-logo.img', 'sha256': '0' * 64}
+
+    def derivative(self, changed=None, logo=None):
+        """(image, record): a copy of the base with the logo (LOGO) mcopy'd in, and files of CHANGED ({path: bytes}) replaced;
+        the record beside it as the 2026-12-17 writes left it."""
+        logo = self.logo if logo is None else logo
+        image = self.directory / self.ledger['image']
+        shutil.copyfile(self.base, image)
+        source = self.directory / 'staged'
+        for name, data in {LOGO_PATH: logo, **(changed or {})}.items():
+            source.write_bytes(data)
+            subprocess.run(['mcopy', '-o', '-i', image, source, f'::/{name}'], check=True)
+        self.ledger['sha256'] = hashlib.sha256(image.read_bytes()).hexdigest()
+        record = dict(self.ledger, files={}, boot_logo={'base': dict(self.admissible[0]),
+                                                        'sha256': hashlib.sha256(logo).hexdigest()})
+        return image, record
+
+    def check(self, image, record, ledger=None):
+        return COMPOSE['check_logo_derivative'](image, ledger or self.ledger, record, self.base)
+
+    def test_the_record_is_admitted_over_its_base(self):
+        image, record = self.derivative()
+        found = COMPOSE['logo_derivative'](record, self.ledger, self.admissible + [{'image': 'older.img', 'sha256': 'a' * 64}])
+        self.assertEqual(found, (self.admissible[0], record['boot_logo']['sha256']))
+        # pad_install.py's own record shape: the base's SHA-256 and directory, no image name, the image called esp.img.
+        ledger = dict(self.ledger, image='esp.img')
+        pad_install = dict(record, image='esp.img', boot_logo={'base': {'directory': '/x', 'sha256': self.admissible[0]['sha256']},
+                                                               'sha256': record['boot_logo']['sha256']})
+        self.assertEqual(COMPOSE['logo_derivative'](pad_install, ledger, self.admissible)[0], self.admissible[0])
+
+    def test_the_image_holds_the_base_and_the_logo_and_nothing_else(self):
+        image, record = self.derivative()
+        self.assertEqual(self.check(image, record), self.logo)
+        image, record = self.derivative(changed={'EFI/UniXNU/Payloads/k273/kernel.macho': b'another kernel\n'})
+        with self.assertRaisesRegex(SystemExit, 'files other than'):
+            self.check(image, record)
+        image, record = self.derivative(logo=pblg(3, 3))
+        self.assertEqual(self.check(image, record), pblg(3, 3))   # the logo the record names, whatever it is
+        record['boot_logo']['sha256'] = hashlib.sha256(self.logo).hexdigest()
+        with self.assertRaisesRegex(SystemExit, 'is not the logo its build record names'):
+            self.check(image, record)
+        with self.assertRaisesRegex(SystemExit, 'differs from its record'):
+            self.check(image, record, dict(self.ledger, sha256='f' * 64))
+
+    def test_refusals(self):
+        _, record = self.derivative()
+        with self.assertRaisesRegex(SystemExit, 'does not describe'):
+            COMPOSE['logo_derivative'](record, dict(self.ledger, sha256='f' * 64), self.admissible)
+        with self.assertRaisesRegex(SystemExit, 'does not describe'):
+            COMPOSE['logo_derivative'](dict(record, image='another-name.img'), self.ledger, self.admissible)
+        with self.assertRaisesRegex(SystemExit, 'not an installed ESP this kit admits'):
+            COMPOSE['logo_derivative'](record, self.ledger, [{'image': 'other.img', 'sha256': 'b' * 64}])
+        for not_logo in ({}, {'boot_logo': 'x'}, {'boot_logo': {'sha256': 'c' * 64}}, {'boot_logo': {'base': {}, 'sha256': 'c' * 64}},
+                         dict(record, boot_logo={'sha256': 'short'}), dict(record, boot_logo=None)):
+            with self.subTest(record=not_logo):
+                self.assertIsNone(COMPOSE['logo_derivative'](not_logo, self.ledger, self.admissible))
+
+
+class FirmwareVolume(unittest.TestCase):
+    """The kit's firmware volume is the loader's: its build directory (the FD and the three stamps naming its SHA-256)."""
+
+    def folder(self, drop=(), **stamps):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        source = folder / 'piano-uefi-A-bundled.fd'
+        source.write_bytes(b'firmware volume fixture\n' * 64)
+        checksum = hashlib.sha256(source.read_bytes()).hexdigest()
+        for name, text in {'ram-payload-first': f'{checksum}\n', 'ram-window': f'{checksum} 0x340000000\n',
+                           'memory-plan': f'{checksum} 1\n', **stamps}.items():
+            if name not in drop:
+                (folder / f'{source.name}.{name}').write_text(text)
+        return folder, source, checksum
+
+    def test_the_record(self):
+        folder, source, checksum = self.folder()
+        self.assertEqual(COMPOSE['firmware_volume'](folder), (source, {
+            'sha256': checksum, 'memory_plan': True, 'ram_payload_first': True, 'ram_window': 0x340000000,
+            'path': str(source)}))
+
+    def test_refusals(self):
+        for drop, stamps, message in (
+            ((), {'memory-plan': '0' * 64 + ' 1\n'}, 'does not name the FD'),
+            (('ram-window',), {}, 'is not a firmware volume build directory'),
+            ((), {'ram-window': '0' * 64 + ' 1\n'}, 'does not name the FD'),
+        ):
+            with self.subTest(drop=drop, stamps=stamps):
+                folder, _, _ = self.folder(drop, **stamps)
+                with self.assertRaisesRegex(SystemExit, message):
+                    COMPOSE['firmware_volume'](folder)
+        folder, source, _ = self.folder()
+        with self.assertRaisesRegex(SystemExit, 'is not a firmware volume build directory'):
+            COMPOSE['firmware_volume'](source)
+        with self.assertRaisesRegex(SystemExit, 'is not a firmware volume build directory'):
+            COMPOSE['firmware_volume'](folder / 'missing')
+
+
+class LoaderKitOptions(unittest.TestCase):
+    """The composer's gate from the loader step on: every unit names its signed loader, and the kit's FD is the loader's."""
+
+    def step(self, step, *argv):
+        """--step STEP with what its table row needs besides (--audited-kc-dir, the installed predecessor's --stepN)."""
+        prior = COMPOSE['INSTALLED_PREDECESSOR'].get(step)
+        return ['--step', str(step), '--audited-kc-dir', 'k'] + ([f'--step{prior}', 'x'] if prior and prior != 15 else []) + list(argv)
+
+    def compose(self, *argv):
+        return subprocess.run([sys.executable, '-B', str(COMPOSER), *argv, 'p', 'o', 'l', 'a', 'b'],
+                              capture_output=True, text=True)
+
+    def test_before_the_loader_step_the_options_are_refused(self):
+        # The step before the loader's (registered in every lineage) with all a kit of it needs.
+        before = ['--pads', 'pad1', '--selector-v2', 'pad1=s']
+        for option in (['--boot-logo', 'pad1=l'], ['--selector-key', 'pad1=k'], ['--firmware-volume', 'd']):
+            with self.subTest(option=option[0]):
+                result = self.compose(*self.step(LOGO_STEP - 1, *before, *option))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(f'{option[0]} is for Step 3.6.{LOGO_STEP} on', result.stderr)
+
+    def test_the_loader_step_needs_its_loader_and_its_firmware_volume(self):
+        # loader_gate as the option gate calls it: the step need not be registered in this lineage's tables.
+        gate = COMPOSE['loader_gate']
+        self.assertGreaterEqual(LOGO_STEP, COMPOSE['SELECTOR_INSTALLED_STEP'])
+        text = f'Step 3.6.{LOGO_STEP} on: '
+        no_loader = text + '--selector-v2 names the signed loader boot_a of every unit of --pads'
+        no_volume = text + "--firmware-volume names the loader's FD build directory"
+        for step, pads, selectors, volume, message in (
+            (LOGO_STEP, ['pad1'], {}, Path('d'), no_loader),
+            (LOGO_STEP, ['pad1'], {}, None, no_loader),
+            (LOGO_STEP, ['pad1'], {'pad1': 's'}, None, no_volume),
+            (LOGO_STEP + 1, ['pad1', 'pad2'], {'pad1': 's'}, Path('d'), no_loader),
+            (LOGO_STEP, ['pad1', 'pad2'], {'pad2': 's'}, Path('d'), no_loader),
+            (LOGO_STEP, ['pad1'], {'pad2': 's'}, Path('d'), no_loader),
+        ):
+            with self.subTest(step=step, pads=pads, selectors=sorted(selectors), volume=volume):
+                self.assertEqual(gate(step, pads, selectors, volume), message)
+        for step in range(16, LOGO_STEP):
+            self.assertIsNone(gate(step, ['pad1'], {}, None))
+        self.assertIsNone(gate(LOGO_STEP, ['pad1'], {'pad1': 's'}, Path('d')))
+        self.assertIsNone(gate(LOGO_STEP + 1, ['pad1', 'pad2'], {'pad1': 's', 'pad2': 't'}, Path('d')))
+
+    def test_the_options_refuse_a_unit_outside_pads(self):
+        for option in (['--boot-logo', 'pad3=l'], ['--selector-key', 'pad3=k']):
+            with self.subTest(option=option[0]):
+                result = self.compose(*self.step(LOGO_STEP - 1, '--pads', 'pad1', '--selector-v2', 'pad1=s', *option))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(f'{option[0]} PAD=VALUE with PAD one of --pads', result.stderr)
+
+    def test_the_gate_is_bound(self):
+        compose = COMPOSER.read_text()
+        for bound in ('refusal = loader_gate(args.step, pads, selectors, args.firmware_volume)',
+                      'if args.step >= FORWARD_BOOT_STEP and fd_entry is None:', 'added[BOOT_LOGO_PATH] = logo',
+                      'verify_boot(args.avbtool, args.android_boot, keys[pad].resolve() if pad in keys else pubkey, candidate,',
+                      "old_pins['selector_v2']['previous'] = previous", "pins['fd_sha256'] = fd_entry['sha256']",
+                      'logo, source = carried_logo, f\'the installed ESP {ledger["image"]}\'',
+                      'installed_image = args.ledger_root / serial / ledger[\'image\']'):
+            self.assertIn(bound, compose)
+
+    @unittest.skipUnless(str(LOGO_STEP) in re.search(r"--step', type=int, choices=\(([^)]*)\)", COMPOSER.read_text())[1].split(', '),
+                         f'Step 3.6.{LOGO_STEP} is not registered in this lineage (the step\'s register script adds it)')
+    def test_the_gate_passes_with_the_loader_its_volume_and_its_logo(self):
+        result = self.compose(*self.step(LOGO_STEP, '--pads', 'pad1', '--selector-v2', 'pad1=s', '--firmware-volume', 'd',
+                                         '--boot-logo', 'pad1=l', '--selector-key', 'pad1=k'))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn('is for Step 3.6.', result.stderr)
+        self.assertNotIn(f'Step 3.6.{LOGO_STEP} on: ', result.stderr)
+        self.assertIn('FileNotFoundError', result.stderr)
+
+        compose = COMPOSER.read_text()
+        for bound in ('if args.step >= FORWARD_BOOT_STEP and fd_entry is None:', 'added[BOOT_LOGO_PATH] = logo',
+                      'verify_boot(args.avbtool, args.android_boot, keys[pad].resolve() if pad in keys else pubkey, candidate,',
+                      "old_pins['selector_v2']['previous'] = previous", "pins['fd_sha256'] = fd_entry['sha256']",
+                      'logo, source = carried_logo, f\'the installed ESP {ledger["image"]}\''):
+            self.assertIn(bound, compose)
+
+
+class CarriedLogoName(unittest.TestCase):
+    """The rehearsal on the real Step 77 release tree (2026-12-19) found `carried`, the logo read out of a ledger logo ESP,
+    overwritten by the Path B handoff code's own `carried`: the 120-byte NVRAM handoff was validated as the boot logo."""
+
+    def test_the_logo_a_ledger_esp_carries_has_a_name_of_its_own(self):
+        import ast
+        main = next(node for node in ast.parse(COMPOSER.read_text()).body if isinstance(node, ast.FunctionDef) and node.name == 'main')
+        targets = {}
+        for node in ast.walk(main):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    names = [target] if isinstance(target, ast.Name) else [e for e in getattr(target, 'elts', []) if isinstance(e, ast.Name)]
+                    for name in names:
+                        targets.setdefault(name.id, []).append(node)
+        fed = {name for name, nodes in targets.items()
+               if any(isinstance(n.value, ast.Call) and getattr(n.value.func, 'id', '') == 'check_logo_derivative' for n in nodes)}
+        self.assertEqual(len(fed), 1, fed)
+        for name in fed:
+            # assigned from check_logo_derivative once, and from nothing else except its None default
+            others = [n for n in targets[name] if not (isinstance(n.value, ast.Call) and getattr(n.value.func, 'id', '') == 'check_logo_derivative')
+                      and not (isinstance(n.value, ast.Tuple) or (isinstance(n.value, ast.Constant) and n.value.value is None))]
+            self.assertEqual(others, [], f'{name} is assigned elsewhere in main(): the carried logo would be overwritten')
 
 
 if __name__ == '__main__':

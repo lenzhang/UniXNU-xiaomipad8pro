@@ -56,6 +56,36 @@ CLASSES = [
      lambda m, line, path: '[REDACTED]' not in m.group(0)),
 ]
 
+
+# The maintainer's private literal list is never in this repository. On the maintainer's machines a local file holds it
+# (one regular expression per line; PIANO_PRIVACY_INVENTORY, default ~/.config/piano/privacy-inventory.regex: the same
+# list the local pre-push and pre-commit hooks use). When present, each line is a case-insensitive class checked on added
+# lines and commit messages ('*': --diff and --staged), and its hits print as the entry number only, never the text, not
+# even with --show. CI runners have no such file and skip it.
+PRIVATE_PREFIX = 'private inventory #'
+_ALLOWED_ENDPOINT = re.compile(r'192\.168\.88\.(?:2|10)(?![0-9])')
+
+
+def private_classes():
+    path = Path(os.environ.get('PIANO_PRIVACY_INVENTORY') or Path.home() / '.config/piano/privacy-inventory.regex')
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return []
+    out = []
+    for n, raw in enumerate(lines, 1):
+        if not raw.strip() or raw.lstrip().startswith('#'):
+            continue
+        try:
+            rx = re.compile(raw, re.I)
+        except re.error:
+            continue
+        out.append((f'{PRIVATE_PREFIX}{n}*', rx, lambda m, line, path: not _ALLOWED_ENDPOINT.fullmatch(m.group(0))))
+    return out
+
+
+CLASSES += private_classes()
+
 # file types that would be Apple payloads, encrypted blobs or build outputs (a PR adding one fails)
 BAD_FILES = ['*.ipsw', '*.dmg', '*.aea', '*.kc', '*.macho', '*.img', '*.fd', '*.enc', '*.zst', '*.p12', '*.mobileprovision',
              '*.kdk', 'out/*', '*/out/*', '*.secret', '*.psk', '*.pem', '*.key']
@@ -211,7 +241,8 @@ def main():
     else:
         scan_worktree(allow, hits)
     for path, n, name, text in hits:
-        print(f'{path}:{n}: {name}: {text if a.show else redact(text)}')
+        shown = '<private>' if name.startswith(PRIVATE_PREFIX) else text if a.show else redact(text)
+        print(f'{path}:{n}: {name}: {shown}')
     for f in bad:
         print(f'{f}: file type not allowed in the public repository (Apple payload, encrypted blob or build output)')
     suffix = f' (lines added since {a.diff})' if a.diff else ' (staged changes)' if a.staged else ''
