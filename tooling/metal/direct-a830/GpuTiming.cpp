@@ -38,9 +38,14 @@ static long double mach_to_counter()
     return ratio;
 }
 
+static uint64_t mock_counter(uint64_t mach)
+{
+    return uint64_t(static_cast<long double>(mach) * mach_to_counter()) & (counter_period - 1);
+}
+
 uint64_t mock_counter_now()
 {
-    return uint64_t(static_cast<long double>(mach_absolute_time()) * mach_to_counter()) & (counter_period - 1);
+    return mock_counter(mach_absolute_time());
 }
 
 double mach_seconds(uint64_t ticks)
@@ -57,12 +62,24 @@ double mach_seconds(uint64_t ticks)
 IOReturn sample_clock(Transport& transport, ClockSample& pair)
 {
     pair = {};
-    const auto before = mach_absolute_time();
-    NativeAdrenoAbiTimestamp gpu{};
-    const auto status = transport.query(NativeAdrenoMethodGetTimestamp, gpu);
-    const auto after = mach_absolute_time();
-    if (status == kIOReturnSuccess)
-        pair = {before + (after - before) / 2, gpu.ticks};
+    if (transport.synthetic_clock()) {
+        const auto mach = mach_absolute_time();
+        pair = {mach, mock_counter(mach)};
+        return kIOReturnSuccess;
+    }
+    IOReturn status = kIOReturnError;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        const auto before = mach_absolute_time();
+        NativeAdrenoAbiTimestamp gpu{};
+        status = transport.query(NativeAdrenoMethodGetTimestamp, gpu);
+        const auto after = mach_absolute_time();
+        if (status == kIOReturnSuccess) {
+            pair = {before + (after - before) / 2, gpu.ticks};
+            break;
+        }
+        if (status != kIOReturnIOError && status != kIOReturnNotReady && status != kIOReturnBusy)
+            break;
+    }
     return status;
 }
 

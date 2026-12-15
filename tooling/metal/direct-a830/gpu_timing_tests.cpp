@@ -165,8 +165,12 @@ static void timed_submissions(std::span<const uint32_t> spirv)
 static void composed_primary(std::span<const uint32_t> spirv, unsigned mode)
 {
     MockPm4Stats stats;
-    Engine engine(make_counting_mock({.execute_endpoints = true}, stats),
-                  {UINT64_C(0x101000000), 128 << 20});
+    const auto transport = make_counting_mock({.execute_endpoints = true,
+        .timestamp_error = kIOReturnUnsupported, .timestamp_failures = 1}, stats);
+    Engine engine(transport, {UINT64_C(0x101000000), 128 << 20});
+    timing::ClockSample sample{1, 2};
+    CHECK(timing::sample_clock(*transport, sample) == kIOReturnUnsupported);
+    CHECK(!sample.mach && !sample.gpu);
     auto pipeline = engine.compile(spirv);
     Engine::Batch batch;
     batch.dispatches.push_back({.pipeline = pipeline, .groups = {1, 1, 1}});
@@ -185,6 +189,15 @@ static void composed_primary(std::span<const uint32_t> spirv, unsigned mode)
 
 static void clock_correlation()
 {
+    const auto transient = make_mock({.execute_endpoints = true, .timestamp_error = kIOReturnIOError,
+                                      .timestamp_failures = 2});
+    timing::ClockSample sampled;
+    CHECK(timing::sample_clock(*transient, sampled) == kIOReturnSuccess && sampled.mach && sampled.gpu);
+    const auto failed = make_mock({.execute_endpoints = true, .timestamp_error = kIOReturnIOError,
+                                  .timestamp_failures = 3});
+    CHECK(timing::sample_clock(*failed, sampled) == kIOReturnIOError && !sampled.mach && !sampled.gpu);
+    CHECK(timing::sample_clock(*make_mock(), sampled) == kIOReturnSuccess && sampled.mach && sampled.gpu);
+
     const timing::ClockSample pair{timing::counter_frequency, 3};
     const auto origin = timing::mach_seconds(pair.mach);
     const auto before_wrap = timing::correlated_seconds(pair, timing::counter_period - 7);
