@@ -81,6 +81,8 @@
         [self fail:@(error.what())];
     }
 }
+- (void)updateFence:(id<MTLFence>)fence { [self verifyFence:fence]; }
+- (void)waitForFence:(id<MTLFence>)fence { [self verifyFence:fence]; }
 - (void)endEncoding
 {
     if (![self finish])
