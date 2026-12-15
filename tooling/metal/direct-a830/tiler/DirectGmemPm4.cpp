@@ -414,12 +414,13 @@ void transfer(Writer& out, const Attachment& att, uint32_t id, const Plane& plan
 {
     const auto info = format_info(att.format);
     const bool depth_stencil = id >= depth_id;
+    const bool integer = info.numeric == tex::Numeric::Uint || info.numeric == tex::Numeric::Sint;
     const auto swap = surface.tiled ? WZYX : a3xx_color_swap(info.swap);
     if (type == BLIT_EVENT_CLEAR)
         out.registers(REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0, att.clear);
     out.reg(A6XX_RB_RESOLVE_GMEM_BUFFER_INFO(msaa(samples)));
     out.reg(A6XX_RB_RESOLVE_CNTL_0(0));
-    out.reg(A6XX_RB_RESOLVE_OPERATION(.type = type, .sample_0 = depth_stencil, .depth = depth_stencil,
+    out.reg(A6XX_RB_RESOLVE_OPERATION(.type = type, .sample_0 = depth_stencil || integer, .depth = depth_stencil,
                                     .clear_mask = type == BLIT_EVENT_CLEAR ? att.clear_mask : 0u, .buffer_id = id));
     // The event uses sysmem format metadata even for a GMEM-only clear.
     const auto sys_info = A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO(

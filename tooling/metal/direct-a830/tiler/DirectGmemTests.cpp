@@ -500,6 +500,18 @@ void packets()
     }
     check(seen == 3, "both integer GMEM exports programmed");
 
+    for (uint32_t format : {10u, 13u, 14u}) {
+        Pass resolve{.width = 64, .height = 32, .samples = 4};
+        resolve.colors[0] = Attachment{.format = color_format(format), .load = LoadAction::Clear,
+            .store = StoreAction::MultisampleResolve, .resolve = surface(1, 64, 32, base)};
+        const auto stream = build(resolve, {});
+        check(stream.error == BuildError::None && !stream.words.empty(), "R8 resolve encoded");
+        const auto events = decode(stream.words, stream.layout, {});
+        const auto& store = events.tiles.at(0).after_draw.at(0);
+        check(store.gmem_samples == 4 && store.sys_samples == 1 &&
+              store.sample_zero == (format != 10), "only integer R8 selects sample zero");
+    }
+
     // A masked generic clear into GMEM must restore the untouched aspect first.
     for (uint8_t mask : {1, 2, 3}) {
         Pass packed{.width = 64, .height = 32};
