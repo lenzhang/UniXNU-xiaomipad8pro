@@ -381,7 +381,9 @@ void set_attachments(Writer& out, const Pass& pass, const Resources& resources, 
                                 .losslesscompen = flags[i].has_value()));
         set_surface(out, REG_A6XX_RB_MRT_PITCH(i), surface);
         set_flags(out, REG_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(i), resources.color_flags[i], flags[i]);
-        out.reg(A6XX_SP_PS_MRT_REG(i, .color_format = a6xx_format(info.rb)));
+        out.reg(A6XX_SP_PS_MRT_REG(i, .color_format = a6xx_format(info.rb),
+                                    .color_sint = info.numeric == tex::Numeric::Sint,
+                                    .color_uint = info.numeric == tex::Numeric::Uint));
     }
 
     const auto format = !pass.depth ? DEPTH6_NONE :

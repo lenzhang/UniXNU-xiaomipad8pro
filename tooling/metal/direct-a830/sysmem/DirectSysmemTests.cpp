@@ -826,8 +826,21 @@ void scanout_draw()
     check(model.pixel(0, 1, 0)[0] == 0xff112233, "draw preserves the neighboring BGRA clear");
 }
 
+size_t reg_word(std::span<const AdrenoPM4Packet> packets, uint32_t reg);
+
 void all_mrts()
 {
+    Pass integers{.width = 64, .height = 32};
+    for (uint32_t i = 0; i < 2; ++i)
+        integers.colors[i] = Attachment{.format = color_format(13 + i), .store = StoreAction::Store,
+            .backing = {{data_base + 4096 * i, 2048}, 64}};
+    const auto stream = sysmem::build(integers, {});
+    check(stream.error == sysmem::BuildError::None, "integer SYSMEM stream");
+    const auto packets = decode(stream.words);
+    for (uint32_t i = 0; i < 2; ++i)
+        check(stream.words.at(reg_word(packets, REG_A6XX_SP_PS_MRT_REG(i))) == (i ? 0x106 : 0x205),
+              "signed and unsigned SYSMEM exports");
+
     using F = piano::a830::tiler::Format;
     auto input = layered();
     auto& [pass, resources] = input;

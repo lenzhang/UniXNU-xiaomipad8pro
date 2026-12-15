@@ -247,7 +247,9 @@ void set_attachments(Writer& out, const Pass& pass, const Plan& plan)
         // registers. Clear the sysmem bases and UBWC state from earlier passes.
         out.registers(REG_A6XX_RB_MRT_PITCH(i), {0, 0, 0, 0, plan.planes[i].offset});
         out.registers(REG_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(i), {0, 0, 0});
-        out.reg(A6XX_SP_PS_MRT_REG(i, .color_format = a6xx_format(info.rb)));
+        out.reg(A6XX_SP_PS_MRT_REG(i, .color_format = a6xx_format(info.rb),
+                                    .color_sint = info.numeric == tex::Numeric::Sint,
+                                    .color_uint = info.numeric == tex::Numeric::Uint));
         out.reg(RB_MRT_GMEM_DIMENSION_REG(A8XX, i, .width = w, .height = h));
     }
     const auto depth_format = !pass.depth ? DEPTH6_NONE :

@@ -482,6 +482,24 @@ void verify_transfers(const Pass& pass, const Plan& plan, const Execution& execu
 
 void packets()
 {
+    Pass integers{.width = 64, .height = 32};
+    integers.colors[0] = Attachment{.format = color_format(13)};
+    integers.colors[1] = Attachment{.format = color_format(14)};
+    const auto exports = build(integers, {});
+    std::span<const uint32_t> mrt_words(exports.words);
+    Packet mrt;
+    unsigned seen = 0;
+    while (!mrt_words.empty()) {
+        check(read_packet(mrt_words, mrt), "decode integer targets");
+        if (!mrt.register_write) continue;
+        for (unsigned i = 0; i < 2; ++i) {
+            if (mrt.id != REG_A6XX_SP_PS_MRT_REG(i)) continue;
+            check(mrt.payload[0] == (i ? 0x106 : 0x205), "signed and unsigned GMEM exports");
+            seen |= 1u << i;
+        }
+    }
+    check(seen == 3, "both integer GMEM exports programmed");
+
     // A masked generic clear into GMEM must restore the untouched aspect first.
     for (uint8_t mask : {1, 2, 3}) {
         Pass packed{.width = 64, .height = 32};

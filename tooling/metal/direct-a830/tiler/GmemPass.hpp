@@ -10,6 +10,7 @@ inline constexpr uint32_t depth_id = 8, stencil_id = 9;
 
 struct FormatInfo {
     uint32_t cpp, rb, swap;
+    tex::Numeric numeric = tex::Numeric::Unorm;
 };
 
 constexpr FormatInfo format_info(Format format)
@@ -28,7 +29,7 @@ constexpr FormatInfo format_info(Format format)
     }
     for (const auto& info : tex::format_table)
         if (uint32_t(info.format) == metal_color(format) && info.color())
-            return {info.bytes, info.rb(), info.rb_swap()};
+            return {info.bytes, info.rb(), info.rb_swap(), info.numeric};
     return {0, 0xff, 0};
 }
 
