@@ -1258,8 +1258,9 @@ constexpr uint32_t kDpReoBufTypeLinkDesc = 1u << 0, kDpReoPushShift = 1, kDpReoE
 // at 176, the software peer at 186 and address 2 at 210; the 802.11 header's TLV at 264.
 constexpr uint32_t kRxDescBytes = 392, kRxDescInfo5 = 46, kRxDescInfo10 = 76, kRxDescInfo11 = 80, kRxDescInfo13 = 124,
                    kRxDescInfo14 = 128, kRxDescMpduInfo2 = 148, kRxDescMpduInfo4 = 176, kRxDescPeerId = 186, kRxDescMpduInfo3 = 188,
-                   kRxDescFrameCtrl = 200, kRxDescAddr2 = 210, kRxDescSeqCtrl = 222;
+                   kRxDescFrameCtrl = 200, kRxDescAddr1 = 204, kRxDescAddr2 = 210, kRxDescSeqCtrl = 222;
 constexpr uint32_t kRxDescAstValid = 1u << 13;  // MPDU start info3: SW peer ID is valid
+constexpr uint32_t kRxDescFrameCtrlValid = 1u, kRxDescAddr1Valid = 1u << 2;
 constexpr uint32_t kRxDescAddr2Valid = 1u << 3, kRxDescSeqCtrlValid = 1u << 6, kRxDescQosCtrlValid = 1u << 7;
 constexpr uint32_t kRxDescInfo4FragShift = 10, kRxDescInfo4FragMask = 0xfu, kRxDescInfo4SeqNumShift = 20,
                    kRxDescInfo4SeqNumMask = 0xfffu;

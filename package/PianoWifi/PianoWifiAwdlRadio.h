@@ -228,10 +228,11 @@ __attribute__((noinline)) void awdlPollMo(AwdlPass &pass, bool active, const pw_
   auto &a = pass.engine;
   const uint64_t us = nowUs();
   const uint64_t ms = us / 1000;
-  const bool reinject = a.en0ReinjectActive(ms, gL8.live);
+  const DpRxAssociation en0{gSta.bssid, gSta.env.ownMac, gSta.peerId, gSta.peerMapped};
+  const bool reinject = a.en0ReinjectActive(ms, gL8.live && staLinkLive(gSta));
   DpRxDedup *const dedup = pass.dedupActive(ms) ? &pass.en0Dedup : nullptr;
   uint32_t reinjectedNow = 0;
-  dpPollAwdlMo(gDp, gChipIo, a.mo, active && a.ready(), reinject, a.roc.target_freq_mhz, us, dedup,
+  dpPollAwdlMo(gDp, gChipIo, a.mo, active && a.ready(), reinject ? &en0 : nullptr, a.roc.target_freq_mhz, us, dedup,
                [&](const uint8_t *p, uint32_t n, bool raw, int8_t rssi, uint32_t freq, uint64_t ts) {
                  return a.receive(p, n, raw, rssi, freq, ts);
                },

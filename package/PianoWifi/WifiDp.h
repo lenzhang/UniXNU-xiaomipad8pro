@@ -24,6 +24,7 @@
 // buffer is dropped. Nothing here allocates, maps or sleeps.
 #pragma once
 #include <stdint.h>
+#include <string.h>
 #include "WifiCe.h"
 #include "WifiHtt.h"
 #include "WifiHw.h"
@@ -1177,7 +1178,7 @@ inline bool dpDrain(Poll poll, Stopping stopping)
 
 // ---- AWDL DP RXDMA Monitor-Other (MO) Action + Data RX tap & diverted-en0 reinjection (kHttStatus0..1 + kHttErrDst) ----
 // Only active when HttRx::moOwned is set (piano-wifi-awdl=1 + level 8). Recycles every status buffer, refill buffer, and
-// WBM link descriptor even when deliverActive and en0ReinjectActive are false. The return ring is shared with en0.
+// WBM link descriptor even when both delivery paths are off. The return ring is shared with en0.
 // Note: whether WCN7860 requires a WMI_VDEV_TYPE_MONITOR vdev during ROC for MO MPDU payload DMA into kHttErrDst is NOT
 // assumed here and must be verified on hardware in the RAM boot (REA §2.3).
 struct DpAwdlMoStats {
@@ -1221,8 +1222,30 @@ inline bool scanMonStatusRssi(const uint8_t *va, int8_t &rssiOut)
 }
 }  // namespace dpdetail
 
+struct DpRxAssociation {
+  const uint8_t *bssid, *own;
+  uint32_t peerId;
+  bool peerMapped;
+
+  bool accepts(const uint8_t *va, const uint8_t *frame) const
+  {
+    using namespace dpdetail;
+    constexpr uint32_t required = kRxDescFrameCtrlValid | kRxDescAddr1Valid | kRxDescAddr2Valid;
+    if ((get32(va + kRxDescMpduInfo4) & required) != required ||
+        (get16(va + kRxDescFrameCtrl) & 0x030fu) != 0x0208u || // Data, FromDS only
+        memcmp(va + kRxDescAddr2, bssid, 6)) return false;
+    if (peerMapped && (!(get16(va + kRxDescMpduInfo3) & kRxDescAstValid) ||
+                       get16(va + kRxDescPeerId) != peerId)) return false;
+    // An AP also transmits to other stations. Check both RA and the decapped
+    // DA (which can come from an A-MSDU subframe) before learning a dedup key.
+    if (!(va[kRxDescAddr1] & 1) && memcmp(va + kRxDescAddr1, own, 6)) return false;
+    if (!(frame[0] & 1) && memcmp(frame, own, 6)) return false;
+    return frame[12] != 0x88 || frame[13] != 0x8e || !memcmp(frame + 6, bssid, 6);
+  }
+};
+
 template <class DeliverAction, class DeliverData, class DeliverEn0>
-inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool deliverActive, bool en0ReinjectActive,
+inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool deliverActive, const DpRxAssociation *en0,
                              uint32_t rocFreqMhz, uint64_t nowUs, DpRxDedup *en0Dedup,
                              DeliverAction deliverAction, DeliverData deliverData, DeliverEn0 deliverEn0)
 {
@@ -1280,7 +1303,7 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
   }
   const uint32_t releaseHead = release.ours;
 
-  auto inspectAndRecycle = [&](const uint8_t *info, bool complete) {
+  auto inspectAndRecycle = [&](const uint8_t *info, bool complete, bool routed) {
     const uint64_t bus = addrOf(info);
     if (!bus) return;
     const uint32_t cookie = cookieOf(info);
@@ -1289,7 +1312,8 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
       return;
     }
     ++st.errMsdus;
-    if ((deliverActive || en0ReinjectActive) && complete && rx->refillVa[cookie]) {
+    const bool reinject = en0 && routed;
+    if ((deliverActive || reinject) && complete && rx->refillVa[cookie]) {
       RxBufferView buffer{rx->refillVa[cookie], rx->refillCache};
       buffer.syncThrough(kRxDescBytes);
       const uint8_t *va = buffer.va;
@@ -1317,13 +1341,14 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
         } else {
           ++st.errDropped;
         }
-      } else if (doneOk && en0ReinjectActive && decap == kRxDecapEthernet &&
+      } else if (doneOk && reinject && decap == kRxDecapEthernet &&
                  !(info13 & kRxDescNullData) && length >= 14) {
         buffer.syncThrough(kRxDescBytes + pad + length);
         const uint8_t *frame = va + kRxDescBytes + pad;
-        const bool duplicate = en0Dedup && rxDuplicate(*en0Dedup, va, info5, nowUs / 1000,
-                                                        en0Dedup->amsduActiveMo, en0Dedup->amsduDropMo);
-        if (duplicate) {
+        if (!en0->accepts(va, frame)) {
+          ++st.errDropped;
+        } else if (en0Dedup && rxDuplicate(*en0Dedup, va, info5, nowUs / 1000,
+                                          en0Dedup->amsduActiveMo, en0Dedup->amsduDropMo)) {
           ++st.errEn0DedupDropped;
         } else {
           const bool eapol = frame[12] == 0x88 && frame[13] == 0x8e;
@@ -1380,8 +1405,11 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
     ++seen;
     ++rx->errorsSeen;
     ++st.errEntries;
+    // REO entrance info1[1:0] applies to the whole MPDU, including every link.
+    // Only routing instruction (1) is delivery, never error (0) or flush (2).
+    const bool routed = (get32(e + 24) & 3u) == 1u;
     if (!isLink) {
-      inspectAndRecycle(e, true);
+      inspectAndRecycle(e, true, routed);
       continue;
     }
     bool chained = false;
@@ -1392,7 +1420,7 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
       for (uint32_t m = 0; buffers && m < kDpMsdusPerLink; ++m, --buffers) {
         const uint8_t *info = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
         const bool more = get32(info + 8) & kDpMsduContinuation;
-        inspectAndRecycle(info, !chained && !more);
+        inspectAndRecycle(info, !chained && !more, routed);
         chained = more;
       }
       uint8_t *command = release.va + release.ours * release.words * 4;
@@ -1425,7 +1453,7 @@ template <class DeliverAction>
 inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool deliverActive, uint32_t rocFreqMhz,
                              uint64_t nowUs, DeliverAction deliverAction)
 {
-  return dpPollAwdlMo(dp, io, st, deliverActive, false, rocFreqMhz, nowUs, nullptr, deliverAction,
+  return dpPollAwdlMo(dp, io, st, deliverActive, nullptr, rocFreqMhz, nowUs, nullptr, deliverAction,
                       [](const uint8_t *, uint32_t, bool, int8_t, uint32_t, uint64_t) { return false; },
                       [](uint32_t, const uint8_t *, uint32_t) {});
 }

@@ -1150,6 +1150,7 @@ int main()
       CHECK(!act && !drp);
 
       // End-to-end MO Data RX routing + en0 reinjection + cross-ring REO2SW1 <-> kHttErrDst dedup.
+      const DpRxAssociation en0{kAp, kOwn, 11, true};
       auto stampKey = [&](uint32_t cookie, uint16_t peerId, uint8_t tid, uint16_t seqCtrl, bool validFlag) {
         uint8_t *va = mrx.refillVa[cookie];
         put32(va + kRxDescMpduInfo3, kRxDescAstValid);
@@ -1164,6 +1165,11 @@ int main()
           put32(va + kRxDescMpduInfo4,
                 (uint32_t(seqCtrl >> 4) << kRxDescInfo4SeqNumShift) | (uint32_t(seqCtrl & 0xfu) << kRxDescInfo4FragShift));
         }
+        put32(va + kRxDescMpduInfo4, dpdetail::get32(va + kRxDescMpduInfo4) |
+              kRxDescFrameCtrlValid | kRxDescAddr1Valid | kRxDescAddr2Valid);
+        put32(va + kRxDescFrameCtrl, 0x0208);
+        memcpy(va + kRxDescAddr1, kOwn, 6);
+        memcpy(va + kRxDescAddr2, kAp, 6);
       };
 
       dedup.reset();
@@ -1195,6 +1201,7 @@ int main()
 
       for (unsigned k = 0; k < 4; ++k) {
         std::memset(slot(7 + k), 0, err.entryWords * 4);
+        put32(slot(7 + k) + 24, 1);
         httdetail::putBuffer(slot(7 + k), mrx.refillBus[12 + k], kRxBufRbmSw1, 12 + k);
       }
       *err.head = 11 * err.entryWords;
@@ -1202,7 +1209,7 @@ int main()
       dedup.reset();
       uint32_t dataSeen = 0, en0EthSeen = 0, en0EapolSeen = 0;
       const uint32_t m2Polled = dpPollAwdlMo(
-          mdp, mio, moStats, true, true, 5745, 5000000ULL, &dedup,
+          mdp, mio, moStats, true, &en0, 5745, 5000000ULL, &dedup,
           [](const uint8_t *, uint32_t, bool, int8_t, uint32_t, uint64_t) {
             CHECK(false);   // none of these 4 are Action frames
             return false;
@@ -1243,9 +1250,10 @@ int main()
       // Reverse direction: cookie 17's (11, 0, 0x0240) now appears on kHttErrDst at t=5200 (100 ms later) -> dropped,
       // and when en0ReinjectActive=false, even a fresh Ethernet frame on kHttErrDst is NOT reinjected.
       std::memset(slot(11), 0, err.entryWords * 4);
+      put32(slot(11) + 24, 1);
       httdetail::putBuffer(slot(11), mrx.refillBus[17], kRxBufRbmSw1, 17);
       *err.head = 12 * err.entryWords;
-      dpPollAwdlMo(mdp, mio, moStats, false, true, 5745, 5200000ULL, &dedup,
+      dpPollAwdlMo(mdp, mio, moStats, false, &en0, 5745, 5200000ULL, &dedup,
                    [](const uint8_t *, uint32_t, bool, int8_t, uint32_t, uint64_t) { return false; },
                    [](const uint8_t *, uint32_t, bool, int8_t, uint32_t, uint64_t) { return false; },
                    [&](uint32_t, const uint8_t *, uint32_t) { CHECK(false); });
@@ -1255,13 +1263,43 @@ int main()
       fillRx(mrx, 18, en0Ip, 0, 0, true, kRxDecapEthernet);
       stampKey(18, 11, 0, 0x0250, true);
       std::memset(slot(12), 0, err.entryWords * 4);
+      put32(slot(12) + 24, 1);
       httdetail::putBuffer(slot(12), mrx.refillBus[18], kRxBufRbmSw1, 18);
       *err.head = 13 * err.entryWords;
-      dpPollAwdlMo(mdp, mio, moStats, false, false, 5745, 5300000ULL, &dedup,
+      dpPollAwdlMo(mdp, mio, moStats, false, nullptr, 5745, 5300000ULL, &dedup,
                    [](const uint8_t *, uint32_t, bool, int8_t, uint32_t, uint64_t) { return false; },
                    [](const uint8_t *, uint32_t, bool, int8_t, uint32_t, uint64_t) { return false; },
                    [&](uint32_t, const uint8_t *, uint32_t) { CHECK(false); });
       CHECK(moStats.errEn0Reinjected == 2 && moStats.errEn0DedupDropped == 1);
+
+      // Neither foreign Ethernet/EAPOL nor RXDMA errors/flushes can poison
+      // the key for the valid tail packet following them.
+      dedup.reset();
+      *mrx.ring[kHttRefill].tail = 40 * mrx.ring[kHttRefill].entryWords;
+      for (unsigned i = 0; i < 10; ++i) {
+        const unsigned cookie = 19 + i;
+        fillRx(mrx, cookie, i == 6 ? en0Eapol : en0Ip, 0);
+        stampKey(cookie, 11, 0, 0x0260, true);
+        auto *va = mrx.refillVa[cookie];
+        auto *e = slot(13 + i);
+        httdetail::putBuffer(e, mrx.refillBus[cookie], kRxBufRbmSw1, cookie);
+        put32(e + 24, i == 0 ? 4 : i == 1 ? 2 : 1);
+        if (i == 2) va[kRxDescAddr1] ^= 2;
+        if (i == 3) va[kRxDescAddr2] ^= 2;
+        if (i == 4) va[kRxDescPeerId]++;
+        if (i == 5) put32(va + kRxDescMpduInfo4, 0);
+        if (i == 6) va[kRxDescBytes + 6] ^= 2;
+        if (i == 7) va[kRxDescBytes] ^= 2;
+        if (i == 8) va[kRxDescFrameCtrl + 1] = 0;
+      }
+      *err.head = 23 * err.entryWords;
+      CHECK(dpPollAwdlMo(mdp, mio, moStats, false, &en0, 5745, 5400000ULL, &dedup,
+                         [](const uint8_t *, uint32_t, bool, int8_t, uint32_t, uint64_t) { return false; },
+                         [](const uint8_t *, uint32_t, bool, int8_t, uint32_t, uint64_t) { return false; },
+                         [&](uint32_t kind, const uint8_t *p, uint32_t) {
+                           CHECK(kind == kDpRxEthernet && p == mrx.refillVa[28] + kRxDescBytes);
+                         }) == 10);
+      CHECK(dedup.cursor == 1 && moStats.errEn0Reinjected == 3 && moStats.errEn0DedupDropped == 1);
     }
     std::free(mw);
   }
