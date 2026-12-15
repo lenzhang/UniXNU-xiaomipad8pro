@@ -437,9 +437,10 @@ class Options(unittest.TestCase):
                 self.assertIn(message, result.stderr)
 
     def test_step_41_is_pad1s_reroll_over_step_40(self):
-        # Step 3.6.41: the claude/next 808acf4b0 producer (S36p40's eed0a4859 + writable slots/VFT, dm05 + residency, the
-        # syslib harness, generateMipmaps, dm46 counter sets/heaps) over pad1's Step 3.6.40, through --step40.
-        self.assertEqual(G['DIRECT_SOURCE_41'], '808acf4b04c8db47966b6d8df9fe3b9fa9efd6a8')
+        # Step 3.6.41: the claude/next c9f8d9a24 producer (S36p40's eed0a4859 + writable slots/VFT, dm05 + residency, the
+        # syslib harness, generateMipmaps, dm46 counter sets/heaps (no-throw), the PT unbound-slot defaults) over pad1's Step
+        # 3.6.40, through --step40.
+        self.assertEqual(G['DIRECT_SOURCE_41'], 'c9f8d9a2458cfda6e1b9fca8f1e57609f1150134')
         self.assertEqual(G['INSTALLED_PREDECESSOR'][41], 40)
         self.assertGreaterEqual(41, G['NO_VULKAN_STEP'])
         self.assertNotEqual(G['UNIFIED_EXECUTABLES'][41], G['UNIFIED_EXECUTABLES'][40])

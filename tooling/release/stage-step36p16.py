@@ -184,12 +184,14 @@ DIRECT_DYLIBS[39] = 'b90a89d4d027715dbf6928b6e4f1da539dadcf2b9e4f48ebd7a47f0325b
 DIRECT_SOURCE_40 = 'eed0a4859082bdced1bbcdfcf51c2f1322e789ef'
 UNIFIED_EXECUTABLES[40] = {'pure-direct': '973145589ac10d6cd3e349a10d95cb0144c1380a1f39450e8ebac215e37b267f'}
 DIRECT_DYLIBS[40] = 'b3e2cb37447513a7509b6ba2c13fa4e7d68c365c42a4811c63588eb8ffdad241'
-# Step 3.6.41 (2026-12-15): pad1's re-roll over Step 3.6.40. The producer claude/next 808acf4b0: S36p40's eed0a4859 plus the
+# Step 3.6.41 (2026-12-15): pad1's re-roll over Step 3.6.40 and pad2's over its Step 3.6.37 (--predecessor-step 37). The
+# producer claude/next c9f8d9a24: S36p40's eed0a4859 plus the
 # writable slots / VFT (2b7d53134), dm05 + residency (f11a51411), the syslib harness (fa7e2972e) and Direct generateMipmaps
-# (a66d42eac, the Apple-measured odd-level filter), Direct counter sets/heaps (ab9686aa6) and the GB7.1 perf-gate tooling.
-DIRECT_SOURCE_41 = '808acf4b04c8db47966b6d8df9fe3b9fa9efd6a8'
-UNIFIED_EXECUTABLES[41] = {'pure-direct': '5c5760fd1577a4edef5ed9e23aed0d4c6af138f5d72fae9700e3f1b08d0c5e47'}
-DIRECT_DYLIBS[41] = '1c5e6bf8bf201be92e26f221a0c12282b9d321741ddec32ebbd5eccd1bbf2125'
+# (a66d42eac, the Apple-measured odd-level filter), Direct counter sets/heaps (ab9686aa6) that never throw (c9f8d9a24), the Path
+# Tracer unbound-slot defaults (35e6f880b), rust-repro (bcb311765) and the GB7.1 perf-gate tooling.
+DIRECT_SOURCE_41 = 'c9f8d9a2458cfda6e1b9fca8f1e57609f1150134'
+UNIFIED_EXECUTABLES[41] = {'pure-direct': '0d57293a6acf55879b71fc648b1fdee28c171735161e6e339d66f67648dea5d6'}
+DIRECT_DYLIBS[41] = 'da38c635f66d7dfab384f416e0e411bc299ca17fe7b7e594fc1196e07c7703bc'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
