@@ -147,7 +147,7 @@ struct FunctionConstant {
     std::string_view name{};
 };
 
-enum class LinkedAirVisibility : uint32_t { public_function, private_function, binary_function };
+enum class LinkedAirVisibility : uint32_t { public_function, private_function, binary_function, dynamic_library };
 
 struct LinkedAirFunction {
     std::span<const std::byte> air;

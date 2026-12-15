@@ -965,6 +965,7 @@ static native::Size nativeSize(MTLSize value) { return {u32(value.width), u32(va
 @property(nonatomic,copy) NSArray<NAMDirectFunction*>* linkedFunctions;
 @property(nonatomic,copy) NSArray<NAMDirectFunction*>* privateFunctions;
 @property(nonatomic,copy) NSArray<NAMDirectFunction*>* binaryFunctions;
+@property(nonatomic,copy) NSArray<NAMDirectDynamicLibrary*>* preloadedLibraries;
 @property(nonatomic) native::ComputePipelineInfo computeInfo;
 - (void)queryInfoWithMaxThreads:(uint32_t)maxThreads;
 - (native::Pipeline)variant:(native::Size)local fullThreadgroups:(bool)fullThreadgroups;
@@ -1001,7 +1002,11 @@ static auto withComputeAir(NAMDirectComputePipeline* pipeline, auto consume)
     const auto constants = computeConstants(pipeline.function);
     const char* entry = (pipeline.function.entryName ?: pipeline.function.name).UTF8String;
     return withDirectLinks(pipeline.linkedFunctions, pipeline.privateFunctions, pipeline.binaryFunctions,
-        [&](const auto& links) { return consume(bytes, entry, constants, links); });
+        [&](auto& links) {
+            directAppendLibraries(links, pipeline.preloadedLibraries);
+            directAppendLibraries(links, pipeline.function.dependencies);
+            return consume(bytes, entry, constants, links);
+        });
 }
 
 static bool directIsolatedKernel(NAMDirectComputePipeline* pipeline)
