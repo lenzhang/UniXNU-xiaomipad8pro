@@ -257,7 +257,7 @@ lower_texture(nir_builder *b, nir_instr *instr, void *state)
 }
 
 static bool
-valid_variables(const nir_shader *nir, const struct gfx_air_stage *air)
+valid_variables(const nir_shader *nir, const struct gfx_air_stage *air, bool *input_attachments)
 {
     nir_foreach_variable_in_shader(var, nir) {
         switch (var->data.mode) {
@@ -269,6 +269,14 @@ valid_variables(const nir_shader *nir, const struct gfx_air_stage *air)
         case nir_var_mem_constant:
         case nir_var_mem_push_const:
             break;
+        case nir_var_image: {
+            const struct gfx_air_resource *resource =
+                find_resource(air, var->data.descriptor_set, var->data.binding);
+            if (!resource || resource->kind != GFX_INPUT_ATTACHMENT || glsl_type_is_array(var->type))
+                return false;
+            *input_attachments = true;
+            break;
+        }
         case nir_var_uniform: {
             const struct gfx_air_resource *resource =
                 find_resource(air, var->data.descriptor_set, var->data.binding);
@@ -351,12 +359,13 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
     }
     NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_all,
              &(nir_remove_dead_variables_options){0});
-    if (!valid_variables(nir, air)) {
+    bool input_attachments = false;
+    if (!valid_variables(nir, air, &input_attachments)) {
         *error = "graphics SPIR-V uses an unsupported memory or resource mode";
         ralloc_free(nir);
         return NULL;
     }
-    if (stage == GFX_FRAGMENT) {
+    if (input_attachments) {
         const nir_input_attachment_options attachments = {0};
         NIR_PASS(_, nir, nir_lower_input_attachments, &attachments);
     }
@@ -387,7 +396,7 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
         return NULL;
     }
     NIR_PASS(_, nir, nir_opt_dce);
-    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_uniform | nir_var_mem_ubo | nir_var_mem_ssbo |
+    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_uniform | nir_var_image | nir_var_mem_ubo | nir_var_mem_ssbo |
              nir_var_mem_push_const, &(nir_remove_dead_variables_options){0});
     nir->info.num_ubos = 0;
     nir->info.num_ssbos = 0;

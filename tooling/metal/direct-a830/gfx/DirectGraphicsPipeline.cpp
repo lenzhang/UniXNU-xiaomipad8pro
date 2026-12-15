@@ -114,7 +114,8 @@ uint64_t private_total(const ir3_shader_variant& shader, const struct fd_dev_inf
     return private_per_sp(shader, info) * info.num_sp_cores;
 }
 
-void validate_variant(const ir3_shader_variant& shader, const struct fd_dev_info& info)
+void validate_variant(const ir3_shader_variant& shader, const struct fd_dev_info& info,
+                      unsigned input_count = 0)
 {
     if (!shader.bin || !shader.info.size || shader.info.size % 128 ||
         !shader.instrlen || uint64_t(shader.instrlen) * 128 > shader.info.size ||
@@ -125,11 +126,13 @@ void validate_variant(const ir3_shader_variant& shader, const struct fd_dev_info
         throw std::runtime_error("ir3 produced unrepresentable graphics program state");
 
     const auto& cs = *ir3_const_state(&shader);
+    // ir3 counts non-bindless textures in num_samp and marks subpass loads
+    // as framebuffer fetches. Direct supplies that state for reflected inputs.
     if (cs.num_driver_params || cs.driver_params_ubo.size ||
         shader.bindless_ubo || shader.bindless_ibo || ir3_shader_num_uavs(&shader) ||
-        shader.num_samp || shader.stream_output.num_outputs ||
+        unsigned(shader.num_samp) > input_count || shader.stream_output.num_outputs ||
         shader.multi_pos_output || shader.dual_src_blend || shader.color0_mrt ||
-        (shader.type == MESA_SHADER_FRAGMENT && shader.fs.uses_fbfetch_output) ||
+        (shader.type == MESA_SHADER_FRAGMENT && shader.fs.uses_fbfetch_output && !input_count) ||
         (shader.type == MESA_SHADER_VERTEX && shader.attr_in > 16))
         throw std::runtime_error("ir3 requires state outside the direct VS/FS interface");
     if (cs.consts_ubo.idx >= 0 &&
@@ -311,7 +314,8 @@ uint32_t stage_config(const ir3_shader_variant& shader)
 {
     return A6XX_SP_VS_CONFIG_ENABLED |
            (shader.bindless_tex ? A6XX_SP_VS_CONFIG_BINDLESS_TEX : 0) |
-           (shader.bindless_samp ? A6XX_SP_VS_CONFIG_BINDLESS_SAMP : 0);
+           (shader.bindless_samp ? A6XX_SP_VS_CONFIG_BINDLESS_SAMP : 0) |
+           A6XX_SP_VS_CONFIG_NTEX(shader.num_samp) | A6XX_SP_VS_CONFIG_NSAMP(shader.num_samp);
 }
 
 a6xx_threadsize wave(const ir3_shader_variant& shader)
@@ -575,8 +579,10 @@ struct DirectGraphicsPipeline::Impl {
         const auto& render_vs = variant(Program::RenderingVertex);
         const auto& bin_vs = variant(Program::BinningVertex);
         const auto& fragment_shader = variant(Program::Fragment);
-        for (const auto* shader : {&render_vs, &bin_vs, &fragment_shader})
-            validate_variant(*shader, *gfx_device(native.get()));
+        const auto& info = *gfx_device(native.get());
+        validate_variant(render_vs, info);
+        validate_variant(bin_vs, info);
+        validate_variant(fragment_shader, info, std::bit_width(input_attachments));
         render = link_pass(render_vs, &fragment_shader);
         bin = link_pass(bin_vs, nullptr);
     }
