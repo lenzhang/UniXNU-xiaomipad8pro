@@ -26,6 +26,7 @@
 #     file) is made 0755 root:wheel when it is not, also on an unchanged file;
 #     --check reports such a directory.
 #   - A receipt-tracked file dropped from the manifest is retired if unchanged.
+#     A still-staged .bundle keeps its staged layout. Saved originals from partial retirement are restored when that bundle drops out.
 #     A changed file within a signed bundle blocks retirement and leaves the prior receipt in place.
 #   - Extra entries in a staged signed .bundle are moved to a private sibling quarantine before sealing the receipt.
 #   - kind link (LT-B3, gpu/cryptex2): DEST is a symbolic link; the staged file holds its absolute target (no newline) and the
@@ -510,12 +511,36 @@ EOF
   return "$FAILED"
 }
 
+# Stage publication takes the same lock as receipt updates. Read the manifest only after acquiring it.
+if [ "$MODE" != --check ]; then
+  safe_parents /private/var/db/piano-userland && [ ! -L "$STATE" ] || { say 'installer state has a symbolic link in its path'; exit 1; }
+  mkdir -p "$STATE" || exit 1
+  if [ "${PIANO_USERLAND_LOCK_HELD:-}" != "$STATE/install.lock" ]; then
+    exec 9>> "$STATE/install.lock"
+  fi
+  /usr/bin/lockf -s -t 0 9 || { say 'installer state is unavailable or another install is active'; exit 1; }
+fi
 [ -f "$S/manifest.tsv" ] || { say "no manifest at $S/manifest.tsv"; exit 1; }
 valid_rows "$S/manifest.tsv" || { say 'manifest has malformed or duplicate rows'; exit 1; }
 SIGNED_BUNDLES=$(staged_signed_bundles) || exit 1
-# Every bundle the manifest still stages rows in (its outermost .bundle, lower case). The kit's layout is authoritative there.
-STAGED_BUNDLES=$(awk -F '\t' '!/^#/ { d=tolower($9); i=index(d, ".bundle/"); if (i) { r=substr(d, 1, i+6); if (!seen[r]++) print r } }' \
+# Use the outermost .bundle and preserve the manifest's path spelling.
+STAGED_BUNDLES=$(LC_ALL=C awk -F '\t' '!/^#/ && match($9, /\.[bB][uU][nN][dD][lL][eE]\//) {
+  root=substr($9, 1, RSTART+RLENGTH-2)
+  if (!seen[root]++) print root
+}' \
   "$S/manifest.tsv") || exit 1
+
+in_staged_bundle() {
+  local bundle
+  while IFS= read -r bundle; do
+    [ -n "$bundle" ] || continue
+    case "$1" in "$bundle"/*) return 0 ;; esac
+  done <<EOF
+$STAGED_BUNDLES
+EOF
+  return 1
+}
+
 # A persistent policy and its rollback require both files from one coherent unit.
 policy_unit_on() {
   awk -F '\t' -v unit="$1" -v helper="$2" -v job="$3" -v kind="$4" '
@@ -547,12 +572,6 @@ boot_quiet_on=$(policy_unit_on piano-boot-quiet "$BOOT_QUIET" "$BOOT_QUIET_DAEMO
 swap_vm_on=$(policy_unit_on piano-swap-vm "$SWAP_VM" "$SWAP_VM_DAEMON" daemon) ||
   { say 'swap vm: incomplete or invalid unit; hook refused'; exit 1; }
 if [ "$MODE" != --check ]; then
-  safe_parents /private/var/db/piano-userland && [ ! -L "$STATE" ] || { say 'installer state has a symbolic link in its path'; exit 1; }
-  mkdir -p "$STATE" || exit 1
-  if [ "${PIANO_USERLAND_LOCK_HELD:-}" != "$STATE/install.lock" ]; then
-    exec 9>> "$STATE/install.lock"
-  fi
-  /usr/bin/lockf -s -t 0 9 || { say 'installer state is unavailable or another install is active'; exit 1; }
   for rows in receipt.tsv pending.tsv; do
     if [ -e "$STATE/$rows" ]; then
       valid_rows "$STATE/$rows" || { say "$rows has malformed or duplicate rows"; exit 1; }
@@ -591,6 +610,23 @@ mark_pending() {
   receipt_row >> "$STATE/pending.tsv" || exit 1
 }
 
+restore_saved_original() {
+  local sig
+  sig=$(fingerprint "$original") || return 1
+  case "$sig" in *unknown|*' ') return 1 ;; esac
+  if [ -e "$stamp" ] && [ "$(cat "$stamp")" != "$sig" ]; then return 1; fi
+  if [ "$1" = deferred ] && { [ -e "$dst" ] || [ -L "$dst" ]; }; then
+    # An interrupted restore may already have put the original back.
+    [ "$(fingerprint "$dst")" = "$sig" ] || return 1
+  else
+    mkdirs "$(dirname "$dst")" && rm -f "$dst.piano-prev" &&
+      cp -pPR "$original" "$dst.piano-prev" && [ "$(fingerprint "$dst.piano-prev")" = "$sig" ] &&
+      mv -fh "$dst.piano-prev" "$dst" && [ "$(fingerprint "$dst")" = "$sig" ] || return 1
+  fi
+  printf '%s\n' "$dest" >> "$STATE/retired.tsv.new" || exit 1
+  say "$dest: no longer in the manifest: the file it had replaced is back"
+}
+
 restore_original() {
   # A replacement seal describes the new layout. Keep saved originals in prev
   # for rollback, since restoring them into the updated bundle would break its seal.
@@ -606,19 +642,12 @@ restore_original() {
 $SIGNED_BUNDLES
 EOF
   esac
-  # A bundle the kit still ships keeps only the kit's layout: an entry dropped from it is retired, never put back from prev
-  # (pad2 S36p37 12-15: the S36p36 kit had adopted the seed's 12-02 libvulkan_freedreno.dylib link in the addons bundle, and
-  # dropping the row put that link back after "remove Vulkan outright"). A bundle dropped as a whole still gets its earlier
-  # copy back (the base seed's plugin). The snapshot stays in $STATE/prev either way.
-  case "$dest" in *.[bB][uU][nN][dD][lL][eE]/*)
-    bundle_root=$(printf '%s' "$dest" | tr '[:upper:]' '[:lower:]')
-    bundle_root=${bundle_root%%.bundle/*}.bundle
-    case "$NL$STAGED_BUNDLES$NL" in *"$NL$bundle_root$NL"*)
-      rm -f "$dst" || return 1
-      say "$dest: retired from the staged bundle (no longer in its layout)"
-      return 0 ;;
-    esac ;;
-  esac
+  # Keep the snapshot in prev while the kit still stages the bundle.
+  if in_staged_bundle "$dest"; then
+    rm -f "$dst" || return 1
+    say "$dest: retired from the staged bundle (no longer in its layout)"
+    return 0
+  fi
   case "$dest" in /Library/LaunchAgents/com.unixnu.piano-*.plist)
     if { [ "${dest##*/}" = com.unixnu.piano-monitor.plist ] && [ -f "$R$FIRST_LOGIN" ]; } ||
        [ -f "$R$LOGIN_JOB_DIR/${dest##*/}" ]; then
@@ -644,18 +673,40 @@ EOF
       fi ;;
   esac
   if [ -e "$original" ] || [ -L "$original" ] || [ -e "$stamp" ]; then
-    sig=$(fingerprint "$original") || return 1
-    case "$sig" in *unknown|*' ') return 1 ;; esac
-    if [ -e "$stamp" ] && [ "$(cat "$stamp")" != "$sig" ]; then return 1; fi
-    mkdirs "$(dirname "$dst")" && rm -f "$dst.piano-prev" &&
-      cp -pPR "$original" "$dst.piano-prev" && [ "$(fingerprint "$dst.piano-prev")" = "$sig" ] &&
-      mv -fh "$dst.piano-prev" "$dst" && [ "$(fingerprint "$dst")" = "$sig" ] || return 1
-    printf '%s\n' "$dest" >> "$STATE/retired.tsv.new" || exit 1
-    say "$dest: no longer in the manifest: the file it had replaced is back"
+    restore_saved_original tracked
   else
     rm -f "$dst" || return 1
     say "$dest: removed (no longer in the manifest)"
   fi
+}
+
+restore_deferred_bundle_originals() {
+  local paths managed saved_path dest dst original stamp
+  [ -d "$STATE/prev-sha256" ] || return 0
+  paths=$(cd "$STATE/prev-sha256" && LC_ALL=C find -P . -path '*.[bB][uU][nN][dD][lL][eE]/*' -type f -print) || return 1
+  [ -n "$paths" ] || return 0
+  set -- "$S/manifest.tsv" "$STATE/receipt.tsv.new"
+  [ ! -f "$STATE/receipt.tsv" ] || set -- "$@" "$STATE/receipt.tsv"
+  managed=$(cut -f9 "$@") || return 1
+  while IFS= read -r saved_path; do
+    case "$saved_path" in ./*) dest=${saved_path#.} ;; *) continue ;; esac
+    case "$NL$managed$NL" in *"$NL$dest$NL"*) continue ;; esac
+    in_staged_bundle "$dest" && continue
+    dst=$R$dest
+    original=$STATE/prev$dest
+    stamp=$STATE/prev-sha256$dest
+    case "$dest" in *.new)
+      # Skip a temporary stamp from a save that had not published it yet.
+      if [ ! -e "$original" ] && [ ! -L "$original" ] && [ ! -e "${stamp%.new}" ] &&
+         { [ -e "${original%.new}" ] || [ -L "${original%.new}" ]; }; then continue; fi ;;
+    esac
+    if ! safe_parents "$dest" || ! restore_saved_original deferred; then
+      say "$dest: rollback failed; saved original kept for retry"
+      FAILED=1
+    fi
+  done <<EOF
+$paths
+EOF
 }
 
 # A smaller/older layer may retire the owner bundle. It must still exist when
@@ -840,6 +891,9 @@ if [ "$MODE" != --check ]; then
     done < "$STATE/receipt.tsv"
   fi
   if [ "$BUNDLE_FAILED" = 0 ]; then
+    # Partial retirement dropped the receipt row. Discover those saved originals
+    # from their fingerprints, including saves made by earlier installers.
+    restore_deferred_bundle_originals || { say 'could not read saved bundle originals'; FAILED=1; }
     quarantine_bundle_extras after-retirement || { FAILED=1; BUNDLE_FAILED=1; }
   fi
   verify_bundle_seals

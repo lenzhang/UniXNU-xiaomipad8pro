@@ -1241,7 +1241,23 @@ def link_tests(tmp):
           sum(1 for n in tree if n.startswith(f'files/{unit}/')) == 5,
           'the staging: the three bundle files once (shared by both trees) and the two link targets')
     refused(stage.gpu_app2_layer, unit, 'NativeAdrenoMetal', [('Contents/Info.plist', info)], match='no Mach-O')
-    for shell in [s for s in ('/bin/sh', '/bin/dash') if Path(s).exists()]:
+    no_vk = [(f, d) for f, d in app2 if not f['dest'].endswith('/libvulkan_freedreno.dylib')]
+    without_vk = stage.staging_tree({'staging': '/private/var/piano/userland'}, no_vk)
+    empty = stage.staging_tree({'staging': '/private/var/piano/userland'}, [])
+    locales = set(sh(['/usr/bin/locale', '-a'], capture_output=True, text=True, check=True).stdout.splitlines())
+    vk_dest = f'{base}/Contents/MacOS/libvulkan_freedreno.dylib'
+    vk_target = f'{view}/Contents/MacOS/libvulkan_freedreno.dylib'
+    state = '/private/var/db/piano-userland'
+
+    def seed_bundle(path, shell):
+        seeded = Rig(path, shell)
+        link = seeded.root(vk_dest)
+        link.parent.mkdir(parents=True)
+        link.symlink_to(vk_target)
+        stage.sync_tree(path / 'stage', tree)
+        return seeded, link
+
+    for shell in SHELLS:
         tag = Path(shell).name
         rig = Rig(tmp / tag, shell)
 
@@ -1321,18 +1337,13 @@ def link_tests(tmp):
               f'{tag}: the unit taken out: the kept file is back, the other link removed\n{out}')
         # a row dropped from a bundle the kit still ships: retired, never put back from prev (pad2 S36p37 12-15: the seed's 12-02
         # Vulkan ICD link, adopted by S36p36, came back after "remove Vulkan outright"); the bundle dropped whole still restores
-        rig3 = Rig(tmp / (tag + '-seed'), shell)
-        seed_vk = rig3.root(f'{base}/Contents/MacOS/libvulkan_freedreno.dylib')
-        seed_vk.parent.mkdir(parents=True)
-        os.symlink(f'{view}/Contents/MacOS/libvulkan_freedreno.dylib', seed_vk)
-        stage.sync_tree(rig3.tmp / 'stage', stage.staging_tree({'staging': '/private/var/piano/userland'}, app2))
+        rig3, seed_vk = seed_bundle(tmp / (tag + '-seed'), shell)
         code, out = rig3.run()
-        prev_vk = rig3.root(f'/private/var/db/piano-userland/prev{base}/Contents/MacOS/libvulkan_freedreno.dylib')
+        prev_vk = rig3.root(f'{state}/prev{vk_dest}')
         check(code == 0 and seed_vk.is_symlink() and prev_vk.is_symlink(),
               f'{tag}: seed link: the seed\'s Vulkan link is taken over, its snapshot kept in prev/\n{out}')
-        no_vk = [(f, d) for f, d in app2 if not f['dest'].endswith('/libvulkan_freedreno.dylib')]
         check(len(no_vk) == len(app2) - 2, 'seed link: both Vulkan rows (app-library file, addons link) dropped')
-        stage.sync_tree(rig3.tmp / 'stage', stage.staging_tree({'staging': '/private/var/piano/userland'}, no_vk))
+        stage.sync_tree(rig3.tmp / 'stage', without_vk)
         code, out = rig3.run('--live')
         check(code == 0 and not seed_vk.exists() and not seed_vk.is_symlink() and
               not rig3.root(f'{app}/Contents/MacOS/libvulkan_freedreno.dylib').exists() and
@@ -1343,6 +1354,55 @@ def link_tests(tmp):
               f'{tag}: seed link: the plugin link stays, the seed link\'s snapshot stays in prev/ for rollback')
         code, out = rig3.run('--check')
         check(code == 0, f'{tag}: seed link: --check passes after the retirement\n{out}')
+
+        stage.sync_tree(rig3.tmp / 'stage', empty)
+        code, out = rig3.run('--live')
+        check(code == 0 and seed_vk.is_symlink() and os.readlink(seed_vk) == vk_target and
+              not os.path.lexists(prev_vk) and not rig3.root(f'{state}/prev-sha256{vk_dest}').exists() and
+              rig3.root(f'{state}/receipt.tsv').read_bytes() == b'',
+              f'{tag}: dropping the rest of the bundle restores the partially retired seed link and consumes its snapshot\n{out}')
+
+        for locale in ('zh_HK.Big5HKSCS', 'kk_KZ.PT154'):
+            if locale not in locales:
+                continue
+            localized, seed_vk = seed_bundle(tmp / f'{tag}-{locale}', shell)
+            adopted, _ = localized.run()
+            stage.sync_tree(localized.tmp / 'stage', without_vk)
+            localized.env['LC_ALL'] = locale
+            code, out = localized.run('--live')
+            check(adopted == code == 0 and not os.path.lexists(seed_vk) and
+                  localized.root(f'{state}/prev{vk_dest}').is_symlink(),
+                  f'{tag}: {locale}: a still-staged bundle keeps the seed Vulkan link retired\n{out}')
+
+        raced, seed_vk = seed_bundle(tmp / f'{tag}-stage-swap', shell)
+        adopted, _ = raced.run()
+        active = raced.tmp / 'stage'
+        incoming = raced.tmp / 'incoming'
+        stage.sync_tree(incoming, empty)
+        # Try publishing the empty stage after the final policy preflight read.
+        # The publisher uses its own lock descriptor, just as apply-update.sh does.
+        write(raced.tmp / 'bin/awk', r'''#!/bin/sh
+/usr/bin/awk "$@"
+status=$?
+if [ "${4:-}" = unit=piano-swap-vm ] && [ -d "$INCOMING" ]; then
+    /usr/bin/lockf -kns -t 0 "$PIANO_USERLAND_ROOT/private/var/db/piano-userland/install.lock" \
+        /bin/sh -c 'mv "$1" "$1.prev" && mv "$2" "$1"' sh "$ACTIVE" "$INCOMING"
+    printf '%s\n' "$?" > "$ACTIVE.swap-status"
+fi
+exit "$status"
+''', 0o755)
+        raced.env.update(ACTIVE=str(active), INCOMING=str(incoming))
+        preflight_code, out = raced.run()
+        code = preflight_code
+        attempt = active.with_suffix('.swap-status')
+        swap_status = attempt.read_text().strip() if attempt.is_file() else ''
+        if swap_status == '75':
+            active.rename(active.with_suffix('.prev'))
+            incoming.rename(active)
+            code, out = raced.run()
+        check(adopted == preflight_code == code == 0 and swap_status in ('0', '75') and seed_vk.is_symlink() and
+              os.readlink(seed_vk) == vk_target and raced.root(f'{state}/receipt.tsv').read_bytes() == b'',
+              f'{tag}: a stage swap at preflight cannot make whole-bundle rollback discard the seed link\n{out}')
 
 
 def pmset_tests(tmp):
