@@ -210,6 +210,16 @@ static void censusClass(Class c, const char *kind) {
     gOrigForward[c] = class_getMethodImplementation(c, @selector(forwardInvocation:));
     int n = 0;
     std::set<std::string> done;
+    // A Direct device method whose IMP several selectors share is the missing-selector logging trampoline (it answers
+    // with the _MTLDevice base implementation and resolves it by the selector it was sent). Aliasing it under
+    // census_<sel> would make it resolve census_<sel> and report a base-answered call as unanswered, so leave it alone.
+    std::map<IMP, int> impUses;
+    {
+        unsigned count = 0;
+        Method *own = class_copyMethodList(c, &count);
+        for (unsigned i = 0; i < count; i++) impUses[method_getImplementation(own[i])]++;
+        free(own);
+    }
     for (Class k = c; k && k != [NSObject class]; k = class_getSuperclass(k)) {
         unsigned count = 0;
         Method *ms = class_copyMethodList(k, &count);
@@ -222,6 +232,7 @@ static void censusClass(Class c, const char *kind) {
             @try { if (![NSMethodSignature signatureWithObjCTypes:types]) continue; } @catch (id) { continue; }
             done.insert(name);
             Method live = class_getInstanceMethod(c, s);
+            if (impUses[method_getImplementation(live)] >= 3) continue;
             class_addMethod(c, aliasOf(s), method_getImplementation(live), types);
             class_replaceMethod(c, s, _objc_msgForward, types);
             n++;
