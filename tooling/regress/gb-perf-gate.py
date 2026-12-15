@@ -230,8 +230,19 @@ def run_part(d, kind, spin_pct=SPIN_PCT):
     m = re.search(r"^POST-TEMPS[^\n]*", chill, re.M)
     if m:
         res["evidence"]["post_temps"] = m.group(0)[:160]
-    t5 = top5(_read(os.path.join(d, f"{nn}-quiet-{tag}.txt")))
+    quiet = _read(os.path.join(d, f"{nn}-quiet-{tag}.txt"))
+    t5 = top5(quiet)
     res["evidence"]["top5"] = "; ".join(f"{p} {v:g}" for p, v in t5) or "no TOP5"
+    # Apple's XProtect scanners (12-15: XProtectRemediatorAdload at a full core on an idle S41 desktop). Recorded from the quiet
+    # check's XPROTECT line ("<sum %CPU> <procs> <busiest>"); above --spin-pct it is a spinner like any other (never killed).
+    xp = [ln for ln in quiet.splitlines() if "XPROTECT " in ln]
+    m = re.search(r"XPROTECT\s+([\d.]+)\s+(\d+)\s*(\S*)", xp[-1]) if xp else None
+    if m:
+        res["evidence"]["xprotect"] = f"{float(m.group(1)):g} % ({m.group(2)} proc{', ' + m.group(3) if m.group(3) not in ('', '-') else ''})"
+        if float(m.group(1)) > spin_pct and not any("XProtect" in p for p, _ in t5):
+            res["why"].append(f"SPIN XProtect={float(m.group(1)):g}%")
+    else:
+        res["evidence"]["xprotect"] = "not recorded"
     ws = max([v for p, v in t5 if p == "WindowServer"] or [0.0])
     res["evidence"]["windowserver_pct"] = ws
     spinners = [(p, v) for p, v in t5 if p not in ("WindowServer", "kernel_task") and v > spin_pct]
@@ -447,7 +458,7 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
                    f"({os.path.basename(part['dir'])}) chill: {ev.get('chill', '-')}")
         out.append(f"  settle: {ev.get('settle', '-')} | latch samples {ev.get('latch_samples', '-')}"
                    f" of {ev.get('gs_samples', '-')} | WindowServer pre-run {ev.get('windowserver_pct', '-')} %")
-        out.append(f"  TOP5: {ev.get('top5', '-')} | power: {ev.get('power', '-')}")
+        out.append(f"  TOP5: {ev.get('top5', '-')} | XProtect pre-run: {ev.get('xprotect', '-')} | power: {ev.get('power', '-')}")
         if not part["valid"]:
             voids.append(f"{part['kind']} VOID ({', '.join(part['why'])})")
             if part["kind"] == "gpu" and part["scores"]:

@@ -42,7 +42,7 @@ def gpu_doc(score, wl):
 
 
 def part(d, nn, tag, doc, chill="REACHED", settle="SETTLE", top5="WindowServer 3.1;top 8.0 ;kernel_task 6.0",
-         latch=0):
+         latch=0, xprotect=None):
     os.makedirs(d, exist_ok=True)
     if doc is not None:
         upload(os.path.join(d, f"{nn}b-gb71-{tag}-upload.bin"), doc)
@@ -55,7 +55,10 @@ def part(d, nn, tag, doc, chill="REACHED", settle="SETTLE", top5="WindowServer 3
             f.write(f"SETTLE-TIMEOUT {tag}: max cpufreq hot_dC=640 after 300 s (run continues, WARM label)\n")
         f.write(f"POST-TEMPS {tag} die_max_C=70.0\n")
     with open(os.path.join(d, f"{nn}-quiet-{tag}.txt"), "w") as f:
-        f.write(f"[quiet 16:00:00] 3.   TOP5 {top5}\n[quiet 16:00:00] 3. QUIET: start the test\n")
+        f.write(f"[quiet 16:00:00] 3.   TOP5 {top5}\n")
+        if xprotect is not None:
+            f.write(f"[quiet 16:00:00] 3.   XPROTECT {xprotect}\n")
+        f.write("[quiet 16:00:00] 3. QUIET: start the test\n")
     with open(os.path.join(d, f"{nn}c-cp-timing-{tag}.log"), "w") as f:
         for i in range(20):
             f.write(f"GS at_us={i} lvl=5 mhz=443 why=demand latched={1 if i < latch else 0}\n")
@@ -165,6 +168,27 @@ class GradeTests(Base):
         v, why, out, s = self.grade([folder(self.root, "b", cpu_kw={"top5": "WindowServer 38.5;top 8"})])
         self.assertEqual(v, "PASS", why)
         self.assertEqual(s["cpu"]["evidence"]["windowserver_pct"], 38.5)
+
+    def test_xprotect_recorded_and_full_core_is_spin(self):
+        # Recorded when idle (PASS), "not recorded" from an older quiet check, VOID when Apple's scanner holds a core
+        # outside TOP5's view (12-15: XProtectRemediatorAdload 99.9 % on an idle S41 desktop); never killed, only marked.
+        v, why, out, s = self.grade([folder(self.root, "a", cpu_kw={"xprotect": "0.0 6 -"})])
+        self.assertEqual(v, "PASS", why)
+        self.assertEqual(s["cpu"]["evidence"]["xprotect"], "0 % (6 proc)")
+        self.assertIn("XProtect pre-run: 0 % (6 proc)", "\n".join(out))
+        v, why, _, s = self.grade([folder(self.root, "b")])
+        self.assertEqual(v, "PASS", why)
+        self.assertEqual(s["cpu"]["evidence"]["xprotect"], "not recorded")
+        v, why, _, _ = self.grade([folder(self.root, "c", cpu_kw={"xprotect": "99.9 7 XProtectRemediatorAdload"})],
+                                  final=False)
+        self.assertEqual(v, "VOID")
+        self.assertIn("SPIN XProtect=99.9%", why)
+        # Already a TOP5 spinner: one SPIN reason, not two.
+        v, why, _, _ = self.grade([folder(self.root, "d", cpu_kw={"top5": "XProtectRemediatorAdload 99.0;WindowServer 3",
+                                                                  "xprotect": "99.9 7 XProtectRemediatorAdload"})],
+                                  final=False)
+        self.assertEqual(v, "VOID")
+        self.assertEqual(why.count("SPIN"), 1, why)
 
     def test_quiet_fail_is_void(self):
         d = folder(self.root, "a", cpu=None)
