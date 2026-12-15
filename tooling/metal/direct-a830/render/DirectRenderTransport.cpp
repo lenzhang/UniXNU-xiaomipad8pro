@@ -397,9 +397,7 @@ void Device::finish_chunk(Chunk& chunk, std::span<const uint32_t> words)
 
 uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
 {
-    PendingSubmission retired;
     std::lock_guard guard(queue);
-    resync_pending(retired);
     if (!commands || commands->device.lock().get() != this)
         throw std::invalid_argument("render commands belong to a different engine");
     auto& io = *memory->transport;
@@ -446,8 +444,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
                 lose();
             throw;
         }
-        // The caller and its scope also own this chunk. Any earlier
-        // submission is held in retired until after the queue unlocks.
+        // The caller and its scope also own this chunk.
         PendingSubmission retired_chunk;
         const auto waited = wait_pending(retired_chunk, wait_ns);
         check(waited, waited == NativeAdrenoAbiFenceDiscarded ?
@@ -501,6 +498,7 @@ IOReturn Device::wait_pending(PendingSubmission& retired, uint64_t timeout_ns)
 
 void Device::resync_pending(PendingSubmission& retired)
 {
+    std::lock_guard guard(queue);
     if (lost)
         throw std::runtime_error("PianoA830 render queue is lost");
     if (pending.commands) {
