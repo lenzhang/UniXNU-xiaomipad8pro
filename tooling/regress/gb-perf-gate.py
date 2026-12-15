@@ -6,6 +6,7 @@
     python3 tooling/regress/gb-perf-gate.py grade PAD DIR [DIR2] [--kit LABEL] [--ref FILE]
     python3 tooling/regress/gb-perf-gate.py ref-set PAD cpu|gpu UPLOAD.bin --label TEXT [--ref FILE]
     python3 tooling/regress/gb-perf-gate.py ref-show [--ref FILE]
+    python3 tooling/regress/gb-perf-gate.py check DIR        (the verdict a finished `run --out DIR` left; else VOID)
 
 Why (coordinator 12-15 16:2x, owner "怎么越迭代，还越差了"): pad1 went from CPU 2259/7117 (S36p36) to 2043/5495 and GPU
 Path Tracer 0 (S36p39) while every install gate stayed green: none of them measured the owner's goal. This one does, as a
@@ -37,6 +38,14 @@ row for named kits only; a matching failure is logged `KNOWN-FIXED-IN <kit> <rea
 known rows fail the verdict is FAIL-KNOWN (the next kit is not blocked if it carries the fix). Never for later kits.
 Prints one line `GB-PERF-GATE PASS|FAIL|FAIL-KNOWN|VOID: why` (VOID only from `grade` while a rerun is still due).
 Exit 0 PASS, 1 FAIL, 2 VOID, 3 usage or harness error, 4 FAIL-KNOWN.
+
+Fail-closed (coordinator 12-15 17:5x, after S36p40's gate was HUP'd mid-Metal when Terminal.app quit and the post logged
+`exit rc=0 gate=0` over an empty verdict file): `run` writes a provisional VOID verdict before the first attempt, so a
+killed gate leaves VOID, never an empty file; SIGHUP/SIGTERM/SIGINT stop the runner (its own process group gets SIGTERM,
+so its EXIT trap restores the pad), then write VOID and exit 2; each attempt's runner record (ATTEMPT.runner beside the
+folder) must end with rc=0, else every part of that attempt is VOID (RUNNER-KILLED / RUNNER-RC / RUNNER-INCOMPLETE).
+A missing part (no upload) is VOID (NO-RESULT). `check DIR` reads the verdict files and answers VOID for a missing,
+provisional or inconsistent verdict: callers PASS only on `check` PASS.
 """
 import argparse
 import datetime
@@ -44,6 +53,7 @@ import glob
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 
@@ -56,6 +66,8 @@ PLAIN = ("PIANO_IOKIT_COHERENCY=- PIANO_METAL_DIRECT=- PIANO_METAL_DIRECT_COMPUT
 CPU_TOL = 3.0
 GPU_TOL = 5.0
 SPIN_PCT = 20.0
+RUNNER_STOP_S = 180     # a stopped runner's EXIT trap restores the pad (sysctls, charge hold, mds); give it time
+EXIT = {"PASS": 0, "FAIL": 1, "VOID": 2, "FAIL-KNOWN": 4}
 
 
 def main_checkout():
@@ -123,12 +135,33 @@ def top5(text):
     return out
 
 
+def runner_record(d):
+    """The VOID reason from the attempt's runner record (written by `run` beside the folder), or None. A folder
+    without a record (graded by hand) has none. rc=0 is the only clean end: a signal, a timeout, any other rc or a
+    record without an rc line (the gate itself was killed while the runner ran) voids every part of that attempt."""
+    rec = _read(d.rstrip("/") + ".runner")
+    if not rec:
+        return None
+    m = re.findall(r"^rc=(\S+)", rec, re.M)
+    if not m:
+        return "RUNNER-INCOMPLETE (no rc: the gate or the runner was killed)"
+    rc = m[-1]
+    if rc == "0":
+        return None
+    if rc.startswith("killed") or rc == "timeout" or (rc.lstrip("-").isdigit() and (int(rc) < 0 or int(rc) >= 128)):
+        return f"RUNNER-KILLED (rc={rc})"
+    return f"RUNNER-RC {rc}"
+
+
 def run_part(d, kind, spin_pct=SPIN_PCT):
     """kind cpu|gpu -> dict(valid, why, scores, evidence) for the first run of that kind in folder d."""
     pat = "score-cpu1-" if kind == "cpu" else "score1-"
     ups = sorted(glob.glob(os.path.join(d, f"[0-9][0-9]b-gb71-{pat}*-upload.bin")))
     driver = _read(os.path.join(d, "00-driver.log"))
     res = {"dir": d, "kind": kind, "valid": False, "why": [], "scores": None, "evidence": {}}
+    rstate = runner_record(d)
+    if rstate:
+        res["why"].append(rstate)
     if not ups:
         m = re.search(rf"QUIET-FAIL ({re.escape(pat)}\S*)", driver)
         res["why"].append("QUIET-FAIL" if m else "NO-RESULT")
@@ -414,6 +447,37 @@ def runner_env(pad, run_dir, cpu_runs, score_pairs, lock_held):
     return env
 
 
+class GateKilled(Exception):
+    pass
+
+
+def _on_signal(signum, _frame):
+    raise GateKilled(signal.Signals(signum).name)
+
+
+def _stop_runner(p, log, why):
+    """SIGTERM the runner's process group (its EXIT trap restores the pad), wait for the restore, then SIGKILL."""
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    try:
+        p.wait(timeout=RUNNER_STOP_S)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        p.wait()
+    log.write(f"== {datetime.datetime.now():%F %T} runner stopped ({why}), rc={p.returncode}\n")
+    log.flush()
+
+
+def _record(run_dir, text):
+    with open(run_dir.rstrip("/") + ".runner", "a") as f:
+        f.write(text + "\n")
+
+
 def run_attempt(args, run_dir, cpu_runs, score_pairs, log):
     lock = f"/tmp/{args.pad}.lock"
     if args.lock_held and not os.path.isdir(lock):
@@ -426,15 +490,36 @@ def run_attempt(args, run_dir, cpu_runs, score_pairs, log):
     log.write(f"== {datetime.datetime.now():%F %T} runner {args.runner} RUN_DIR={run_dir} CPU_RUNS={cpu_runs} "
               f"SCORE_PAIRS={score_pairs}\n")
     log.flush()
+    _record(run_dir, f"start {datetime.datetime.now():%F %T} CPU_RUNS={cpu_runs} SCORE_PAIRS={score_pairs}")
+    # Own session: a hangup of the caller's terminal reaches the gate, not the runner; the gate stops it cleanly.
+    p = subprocess.Popen(["/bin/bash", args.runner], env=env, stdin=subprocess.DEVNULL, stdout=log,
+                         stderr=subprocess.STDOUT, start_new_session=True)
     try:
-        p = subprocess.run(["/bin/bash", args.runner], env=env, stdin=subprocess.DEVNULL, stdout=log,
-                           stderr=subprocess.STDOUT, timeout=args.timeout)
-        rc = p.returncode
+        p.wait(timeout=args.timeout)
+        rc = str(p.returncode) if p.returncode >= 0 else f"killed-{signal.Signals(-p.returncode).name}"
     except subprocess.TimeoutExpired:
+        _stop_runner(p, log, "timeout")
         rc = "timeout"
+    except GateKilled as e:
+        for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, signal.SIG_IGN)
+        _stop_runner(p, log, f"gate got {e}")
+        _record(run_dir, f"rc=killed-{e}")
+        raise
+    _record(run_dir, f"rc={rc}")
     log.write(f"== {datetime.datetime.now():%F %T} runner rc={rc}\n")
     log.flush()
     return rc
+
+
+def write_verdict(out, line, lines, data):
+    os.makedirs(out, exist_ok=True)
+    for name, body in (("gb-perf-gate.txt", line + "\n" + "\n".join(lines) + "\n"),
+                       ("gb-perf-gate.json", json.dumps(data, indent=1, default=str))):
+        tmp = os.path.join(out, name + ".tmp")
+        with open(tmp, "w") as f:
+            f.write(body)
+        os.replace(tmp, os.path.join(out, name))
 
 
 def cmd_run(args):
@@ -448,19 +533,35 @@ def cmd_run(args):
         print(f"GB-PERF-GATE FAIL: harness: no CPU+GPU reference for {args.pad} in {args.ref}")
         return 3
     os.makedirs(args.out, exist_ok=True)
+    started = f"{datetime.datetime.now():%F %T}"
+    # Provisional verdict first: a gate killed from here on leaves VOID, never an empty or missing file.
+    write_verdict(args.out, f"GB-PERF-GATE VOID: harness: gate started {started}, no final verdict (killed or running)",
+                  [], {"verdict": "VOID", "incomplete": True, "started": started, "pad": args.pad, "kit": args.kit})
+    old = {sig: signal.signal(sig, _on_signal) for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)}
     dirs = []
-    with open(os.path.join(args.out, "gate-runner.log"), "a") as log:
-        d1 = os.path.join(args.out, "attempt1")
-        run_attempt(args, d1, 1, 1, log)
-        dirs.append(d1)
-        verdict, why, out, summary = grade(args.pad, dirs, args.ref, args.kit, args.cpu_tol, args.gpu_tol,
-                                           args.spin_pct, final=False)
-        if verdict == "VOID" and not args.no_rerun:
-            cpu_void = not summary["cpu"]["valid"]
-            gpu_void = not summary["gpu"]["valid"]
-            d2 = os.path.join(args.out, "attempt2")
-            run_attempt(args, d2, 1 if cpu_void else 0, 1 if gpu_void else 0, log)
-            dirs.append(d2)
+    try:
+        with open(os.path.join(args.out, "gate-runner.log"), "a") as log:
+            d1 = os.path.join(args.out, "attempt1")
+            dirs.append(d1)
+            run_attempt(args, d1, 1, 1, log)
+            verdict, why, out, summary = grade(args.pad, dirs, args.ref, args.kit, args.cpu_tol, args.gpu_tol,
+                                               args.spin_pct, final=False)
+            if verdict == "VOID" and not args.no_rerun:
+                cpu_void = not summary["cpu"]["valid"]
+                gpu_void = not summary["gpu"]["valid"]
+                d2 = os.path.join(args.out, "attempt2")
+                dirs.append(d2)
+                run_attempt(args, d2, 1 if cpu_void else 0, 1 if gpu_void else 0, log)
+    except GateKilled as e:
+        line = (f"GB-PERF-GATE VOID: harness: gate killed by {e} during {os.path.basename(dirs[-1]) if dirs else 'start'}"
+                f" (runner stopped, its restore ran); rerun the gate")
+        print(line)
+        write_verdict(args.out, line, [], {"verdict": "VOID", "killed": str(e), "started": started, "attempts": dirs,
+                                           "pad": args.pad, "kit": args.kit})
+        return 2
+    finally:
+        for sig, h in old.items():
+            signal.signal(sig, h)
     return finish(args, dirs)
 
 
@@ -471,12 +572,28 @@ def finish(args, dirs):
     print(line)
     print("\n".join(out))
     if getattr(args, "out", None):
-        os.makedirs(args.out, exist_ok=True)
-        with open(os.path.join(args.out, "gb-perf-gate.txt"), "w") as f:
-            f.write(line + "\n" + "\n".join(out) + "\n")
-        with open(os.path.join(args.out, "gb-perf-gate.json"), "w") as f:
-            json.dump({"verdict": verdict, "why": why, **summary}, f, indent=1, default=str)
-    return {"PASS": 0, "FAIL": 1, "VOID": 2, "FAIL-KNOWN": 4}[verdict]
+        write_verdict(args.out, line, out, {"verdict": verdict, "why": why, **summary})
+    return EXIT[verdict]
+
+
+def cmd_check(args):
+    """The verdict a finished `run --out DIR` left. Missing, provisional (incomplete/killed) or inconsistent files are
+    VOID (exit 2): a caller PASSes only on PASS here, never on an exit code alone."""
+    js, tx = os.path.join(args.dir, "gb-perf-gate.json"), os.path.join(args.dir, "gb-perf-gate.txt")
+    try:
+        with open(js) as f:
+            data = json.load(f)
+        with open(tx) as f:
+            first = f.readline().strip()
+    except (OSError, ValueError) as e:
+        print(f"GB-PERF-GATE VOID: harness: no verdict in {args.dir} ({e.__class__.__name__}): the gate did not finish")
+        return 2
+    v = data.get("verdict")
+    if data.get("incomplete") or data.get("killed") or v not in EXIT or not first.startswith(f"GB-PERF-GATE {v}:"):
+        print(f"GB-PERF-GATE VOID: harness: no final verdict in {args.dir} ({first[:200] or 'empty verdict line'})")
+        return 2
+    print(first)
+    return EXIT[v]
 
 
 def cmd_grade(args):
@@ -568,6 +685,11 @@ def main(argv=None):
     p.add_argument("--reason", required=True)
     p.add_argument("--ref", default=None)
     p.set_defaults(func=cmd_known_add)
+
+    p = sub.add_parser("check", help="the verdict a finished run left in DIR (missing/provisional = VOID)")
+    p.add_argument("dir")
+    p.add_argument("--ref", default=None)
+    p.set_defaults(func=cmd_check)
 
     p = sub.add_parser("ref-show")
     p.add_argument("--ref", default=None)

@@ -196,6 +196,11 @@ to 2043/5495 and Metal Path Tracer 0 (S36p39) while every other gate stayed gree
   is FAIL-KNOWN (exit 4): the next kit is not blocked if it carries the fix and a host GB rerun shows it.
 - A FAIL blocks the next kit. The lead classifies it code or env with evidence; a code FAIL gets the pre-built
   single-change variants and a hash-diff bisect, and the pad stays on the better of the two kits.
+- Fail-closed: `run` writes a provisional VOID verdict first; SIGHUP/SIGTERM/SIGINT stop the runner's process group
+  (its EXIT trap restores the pad) and leave VOID (exit 2); an attempt whose runner did not end with rc=0 (signal,
+  timeout, other rc, or no rc because the gate was killed) is VOID in every part; a missing part is VOID (NO-RESULT).
+  Callers PASS only when `check DIR` prints PASS (a missing, provisional or inconsistent verdict is VOID). Run the gate
+  and its chain in detached tmux, never bound to a Terminal window.
 
 ## Tests
 

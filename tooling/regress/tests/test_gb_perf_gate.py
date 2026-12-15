@@ -4,9 +4,12 @@ import importlib.util
 import io
 import json
 import os
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 
@@ -296,6 +299,121 @@ class RunTests(Base):
         self.assertNotIn("LOCK_PREHELD", env1)
         self.assertTrue(buf.getvalue().startswith("GB-PERF-GATE PASS"))
         self.assertTrue(os.path.exists(os.path.join(out, "gb-perf-gate.json")))
+
+
+# --- fail-closed (coordinator 12-15 17:5x: S36p40's gate was HUP'd mid-Metal and the post logged a clean exit) --------
+
+GATE = os.path.join(HERE, "..", "gb-perf-gate.py")
+
+FULL_RUNNER = r"""#!/bin/bash
+python3 - "$RUN_DIR" <<'PY'
+import sys, importlib.util, os
+spec = importlib.util.spec_from_file_location("t", os.environ["GBTEST"])
+t = importlib.util.module_from_spec(spec); spec.loader.exec_module(t)
+d = sys.argv[1]
+t.folder(os.path.dirname(d), os.path.basename(d), cpu=None if os.environ.get("NO_CPU") else (2280, 7330),
+         gpu=False if os.environ.get("NO_GPU") else None)
+PY
+[ -n "${SELF_HUP:-}" ] && kill -HUP $$
+exit 0
+"""
+
+HANG_RUNNER = r"""#!/bin/bash
+trap 'echo restored > "$RUN_DIR.restored"; exit 143' TERM
+mkdir -p "$RUN_DIR"; echo started > "$RUN_DIR.started"
+for i in $(seq 1 600); do sleep 0.1; done
+"""
+
+
+class FailClosedTests(Base):
+    def runner(self, body):
+        path = os.path.join(self.root, "runner.sh")
+        with open(path, "w") as f:
+            f.write(body)
+        os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
+        os.environ["GBTEST"] = os.path.abspath(__file__)
+        return path
+
+    def run_gate(self, runner, *extra):
+        buf = io.StringIO()
+        out = os.path.join(self.root, "gate")
+        with redirect_stdout(buf):
+            rc = gbgate.main(["run", "pad1", "--out", out, "--runner", runner, "--ref", self.ref, "--kit", "K",
+                              "--no-raise", *extra])
+        return rc, buf.getvalue(), out
+
+    def check(self, out):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = gbgate.main(["check", out, "--ref", self.ref])
+        return rc, buf.getvalue()
+
+    def test_missing_verdict_is_void(self):
+        out = os.path.join(self.root, "never-ran")
+        os.makedirs(out)
+        rc, text = self.check(out)
+        self.assertEqual(rc, 2, text)
+        self.assertTrue(text.startswith("GB-PERF-GATE VOID: harness: no verdict"), text)
+        # an empty verdict line with a PASS json (the S36p40 shape: empty 10-gb-perf-gate.txt) is VOID too
+        with open(os.path.join(out, "gb-perf-gate.json"), "w") as f:
+            json.dump({"verdict": "PASS"}, f)
+        open(os.path.join(out, "gb-perf-gate.txt"), "w").close()
+        rc, text = self.check(out)
+        self.assertEqual(rc, 2, text)
+        self.assertIn("empty verdict line", text)
+
+    def test_missing_arm_is_void_never_pass(self):
+        d = folder(self.root, "a1", gpu=False)
+        v, why, _, _ = self.grade([d], final=False)
+        self.assertEqual(v, "VOID")
+        self.assertIn("gpu VOID (NO-RESULT)", why)
+        os.environ["NO_GPU"] = "1"
+        try:
+            rc, text, out = self.run_gate(self.runner(FULL_RUNNER))
+        finally:
+            del os.environ["NO_GPU"]
+        self.assertEqual(rc, 1, text)            # VOID in both attempts = FAIL, never PASS
+        self.assertIn("gpu VOID (NO-RESULT) in every attempt", text)
+        self.assertEqual(self.check(out)[0], 1)
+
+    def test_hupped_runner_is_void(self):
+        os.environ["SELF_HUP"] = "1"
+        try:
+            rc, text, out = self.run_gate(self.runner(FULL_RUNNER), "--no-rerun")
+        finally:
+            del os.environ["SELF_HUP"]
+        self.assertNotEqual(rc, 0, text)          # complete uploads, but the runner died of SIGHUP: not a result
+        self.assertIn("RUNNER-KILLED (rc=killed-SIGHUP)", text)
+        self.assertIn("RUNNER-KILLED", gbgate.runner_record(os.path.join(out, "attempt1")))
+        v, _, _, _ = self.grade([os.path.join(out, "attempt1")], final=False)
+        self.assertEqual(v, "VOID")
+        with open(os.path.join(out, "attempt1.runner"), "w") as f:      # the gate itself killed: no rc line
+            f.write("start 2026-12-15 17:05:52 CPU_RUNS=1 SCORE_PAIRS=1\n")
+        self.assertIn("RUNNER-INCOMPLETE", gbgate.runner_record(os.path.join(out, "attempt1")))
+
+    def test_gate_hup_mid_run_stops_runner_and_writes_void(self):
+        runner = self.runner(HANG_RUNNER)
+        out = os.path.join(self.root, "gate")
+        p = subprocess.Popen([sys.executable, GATE, "run", "pad1", "--out", out, "--runner", runner, "--ref", self.ref,
+                              "--kit", "K", "--no-raise"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        started = os.path.join(out, "attempt1.started")
+        for _ in range(200):
+            if os.path.exists(started):
+                break
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(started))
+        rc, text = self.check(out)                # while it runs: the provisional verdict is VOID
+        self.assertEqual(rc, 2, text)
+        self.assertIn("no final verdict", text)
+        p.send_signal(signal.SIGHUP)
+        so, _ = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 2, so)
+        self.assertTrue(so.startswith("GB-PERF-GATE VOID: harness: gate killed by SIGHUP during attempt1"), so)
+        self.assertTrue(os.path.exists(os.path.join(out, "attempt1.restored")))   # the runner's restore trap ran
+        with open(os.path.join(out, "gb-perf-gate.txt")) as f:
+            self.assertTrue(f.readline().startswith("GB-PERF-GATE VOID: harness: gate killed by SIGHUP"))
+        self.assertEqual(self.check(out)[0], 2)
+        self.assertIn("rc=killed-SIGHUP", open(os.path.join(out, "attempt1.runner")).read())
 
 
 if __name__ == "__main__":
