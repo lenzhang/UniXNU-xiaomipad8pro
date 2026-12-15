@@ -3033,7 +3033,9 @@ void PianoThermal::cpuUpdateSocLimit()
   const auto battHeat = config.battHeat;
   const auto acFloorMhz = config.acFloorMhz, lpmCapMhz = config.lpmCapMhz;
   const bool inputStrong = acReleased_, perfMode = config.perfMode, highNow = config.highNow;
-  const bool acOn = perf::perfFloorKhz(1, acFloorMhz, gArgs.acFloor0, pstate, highNow, gArgs.acFloorAuto, releaseCpuFloor()) != 0;
+  // the floor's High Power leg under the battery guard (Envelope.h gpuPowerStateGuarded): warm and above the ac-weak floor stays off
+  const bool acOn = perf::perfFloorKhz(1, acFloorMhz, gArgs.acFloor0, pstate, highNow && battHeat == perf::BatteryHeat::normal,
+                                       gArgs.acFloorAuto, releaseCpuFloor()) != 0;
   const bool lpmOn = perf::lowPowerCapMhz(1, lpmCapMhz, gArgs.lpmCap0, pstate, gArgs.bat[1], gArgs.bat[0]) != 0;
   if (perfMode && gArgs.cpufreq == 3 && (uint32_t(pstate) != powerStateSeen_ || uint32_t(acOn) != acFloorSeen_ ||
                                          uint32_t(lpmOn) != lpmCapSeen_)) {
@@ -3563,7 +3565,10 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     pinLimited = boostCap && g.limit() < g.fastestAtMost(boostCap);
     pinRefused = bk == perf::BoostKind::launch && fb.gateRefused;
     boostOn_[d] = boostFloor != 0;
-    const uint32_t floorKhz = perf::perfFloorKhz(d, acFloorMhz, gArgs.acFloor0, pstate, highNow, gArgs.acFloorAuto, releaseCpuFloor());
+    // the floor's High Power leg under the battery guard (Envelope.h gpuPowerStateGuarded): warm and above the ac-weak floor stays off
+    const uint32_t floorKhz =
+        perf::perfFloorKhz(d, acFloorMhz, gArgs.acFloor0, pstate, highNow && battHeat == perf::BatteryHeat::normal, gArgs.acFloorAuto,
+                           releaseCpuFloor());
     g.setBoostFloor(boostFloor > floorKhz ? boostFloor : floorKhz);
     g.setDownTicks(perf::downTicksFor(gArgs.perfDownMs, policyTick));
     uint32_t perfKhz = burst_[d].open() && burstKhz > capNow ? burstKhz : capNow;
@@ -3588,7 +3593,10 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
       if (bk == perf::BoostKind::launch) boostCap = capKhz(mhz);
     }
     boostOn_[d] = boostFloor != 0;
-    const uint32_t floorKhz = perf::perfFloorKhz(d, acFloorMhz, gArgs.acFloor0, pstate, high, gArgs.acFloorAuto, releaseCpuFloor());
+    // the floor's High Power leg under the battery guard (Envelope.h gpuPowerStateGuarded): warm and above the ac-weak floor stays off
+    const uint32_t floorKhz =
+        perf::perfFloorKhz(d, acFloorMhz, gArgs.acFloor0, pstate, high && battHeat == perf::BatteryHeat::normal, gArgs.acFloorAuto,
+                           releaseCpuFloor());
     g.setBoostFloor(boostFloor > floorKhz ? boostFloor : floorKhz);
     g.setDownTicks(perf::downTicksFor(gArgs.perfDownMs, policyTick));
     const perf::HighPowerCap hp = perf::highPowerCap(capKhz(gArgs.hpmTop[d]), gAboveRefused[d]);

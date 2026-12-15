@@ -608,7 +608,9 @@ inline GpuPowerState gpuPowerState(PowerState s, bool highPower = false)
 
 // The performance floor (machdep.piano_cpufreq_ac_floor: root, 0 off, else cpu6-7's floor in MHz, at most kAcFloorMaxMhz; boot
 // default piano-cpufreq-ac-floor, 1958; cpu0-5's piano-cpufreq-ac-floor0, 1555) in ac-strong with High Power (and Automatic with
-// autoToo: piano-cpufreq-ac-floor-auto, default 1) and in battery-high. The values are the hispeed levels (piano-cpufreq-hispeed1/0 1800 / 1500 MHz -> the slowest level
+// autoToo: piano-cpufreq-ac-floor-auto, default 1), in ac-weak with High Power (the GPU's rule, gpuPowerState: a weak charger on
+// external power keeps the floor; a call site under the battery guard passes heat != normal's highPower off, so a demoted ac-weak
+// never floors) and in battery-high. The values are the hispeed levels (piano-cpufreq-hispeed1/0 1800 / 1500 MHz -> the slowest level
 // at or above: 1958.4 / 1555.2), the level one busy load decision jumps to anyway: an interaction starts there instead of
 // climbing from 1017.6 / 384 MHz, a light load does not sink under it. The upper bound is the stock daily scene's cpu6-7 cap
 // below its first trigger (3072 MHz).
@@ -619,7 +621,8 @@ inline uint32_t perfFloorKhz(unsigned cluster, uint32_t pMhz, uint32_t eMhz, Pow
                              bool dark = false)
 {
   if (!pMhz || dark) return 0;
-  const bool on = s == PowerState::batteryHigh || (s == PowerState::acStrong && (highPower || autoToo));
+  const bool on = s == PowerState::batteryHigh || (s == PowerState::acStrong && (highPower || autoToo)) ||
+                  (s == PowerState::acWeak && highPower);
   return on ? (cluster ? pMhz : eMhz) * 1000u : 0;
 }
 
