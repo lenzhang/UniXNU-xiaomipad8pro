@@ -1701,6 +1701,25 @@ void PianoBluetooth::pump()
     return;
   }
   flushRx();
+  // Use the disabled interval after a successful scan disable, before
+  // dequeuing a possible re-enable. A partial host packet always goes first.
+  {
+    const bool ch6 = __atomic_load_n(&piano_wcn_wifi_ch6_coex, __ATOMIC_ACQUIRE) != 0;
+    if (fEscoHci.txIdle() && fObserved == p.rawHave) {
+      uint8_t replay[H4LeScanClamp::kMaxSaved];
+      const size_t rlen = fLeScanClamp.nextReplay(ch6, replay, sizeof replay);
+      if (rlen) {
+        const int rc = portSend(p, replay, uint32_t(rlen), 1000, [](void *context) {
+          static_cast<PianoBluetooth *>(context)->flushRx();
+        }, this);
+        if (rc && rc != kBtCancelled) {
+          transportFault(rc);
+          return;
+        }
+        if (!rc) flushRx();
+      }
+    }
+  }
   // A synthetic command owns the wire until its answer. Keep arriving host
   // bytes in the tty FIFO so even a same-opcode write cannot race that answer.
   const uint32_t n = fLeScanClamp.hostTxReady() ? qbt_transport_tx_take(gTransportTx, sizeof gTransportTx) : 0;
@@ -1752,23 +1771,6 @@ void PianoBluetooth::pump()
       return;
     }
     if (!rc) flushRx();
-  }
-  {
-    const bool ch6 = __atomic_load_n(&piano_wcn_wifi_ch6_coex, __ATOMIC_ACQUIRE) != 0;
-    if (fEscoHci.txIdle() && fObserved == p.rawHave && !qbt_transport_tx_pending()) {
-      uint8_t replay[H4LeScanClamp::kMaxSaved];
-      const size_t rlen = fLeScanClamp.nextReplay(ch6, replay, sizeof replay);
-      if (rlen) {
-        const int rc = portSend(p, replay, uint32_t(rlen), 1000, [](void *context) {
-          static_cast<PianoBluetooth *>(context)->flushRx();
-        }, this);
-        if (rc && rc != kBtCancelled) {
-          transportFault(rc);
-          return;
-        }
-        if (!rc) flushRx();
-      }
-    }
   }
   if (nowUs() >= fNextStats) {
     fNextStats = nowUs() + 5000000;

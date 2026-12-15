@@ -1389,6 +1389,7 @@ class H4LeScanClamp {
  public:
   static constexpr uint16_t kOpSetScanParams = 0x200b;
   static constexpr uint16_t kOpSetExtScanParams = 0x2041;
+  static constexpr uint16_t kOpSetScanEnable = 0x200c, kOpSetExtScanEnable = 0x2042;
   static constexpr uint16_t kOpReset = 0x0c03;
   static constexpr uint16_t kMinWindow = 4;              // 2.5 ms (4 * 0.625 ms)
   static constexpr uint16_t kMaxWindow = 16;             // 10.0 ms (16 * 0.625 ms)
@@ -1425,7 +1426,7 @@ class H4LeScanClamp {
   }
 
   // Host -> controller: copies in[0..n) to out (cap >= outCap(n)), clamping 0x200B/0x2041 when ch6Active is true and
-  // always saving the host's original unclamped command. Returns bytes written to out.
+  // saving the original only on a successful completion. Returns bytes written to out.
   template <class Sink> size_t host(const uint8_t *in, size_t n, uint8_t *out, size_t cap, bool ch6Active, Sink &&sink)
   {
     size_t w = 0;
@@ -1462,23 +1463,19 @@ class H4LeScanClamp {
           const uint8_t plen = tHdr_[2];
           // Host Number Of Completed Packets uses neither a command credit nor
           // a completion. All other host commands own their replies until CC/CS.
-          if (op != 0x0c35) {
-            if (hostCount_ < 255) hostOps_[hostCount_++] = op;
-            if (credits_) --credits_;
-          }
-          if (op == kOpReset && plen == 0) {
-            savedLen_ = 0;
-            savedOpcode_ = 0;
-            controllerClamped_ = false;
-          } else if ((op == kOpSetScanParams && plen == 7) ||
-                     (op == kOpSetExtScanParams && plen >= 8 && size_t(4) + plen <= kMaxSaved)) {
+          if (op != 0x0c35 && credits_) --credits_;
+          const bool params = (op == kOpSetScanParams && plen == 7) ||
+                              (op == kOpSetExtScanParams && plen >= 8 && size_t(4) + plen <= kMaxSaved);
+          if (params || (op == kOpSetScanEnable && plen == 2) || (op == kOpSetExtScanEnable && plen == 6)) {
             tCap_ = true;
-            tClamp_ = ch6Active;
+            tClamp_ = params && ch6Active;
             tCapBuf_[0] = kH4Command;
             tCapBuf_[1] = tHdr_[0];
             tCapBuf_[2] = tHdr_[1];
             tCapBuf_[3] = plen;
             tCapLen_ = 4;
+          } else if (op != 0x0c35) {
+            recordHost(op);
           }
         }
         if (!tRemain_) tType_ = 0;
@@ -1494,20 +1491,22 @@ class H4LeScanClamp {
         if (tCap_) {
           const uint16_t op = le16(tCapBuf_ + 1);
           const uint8_t plen = tCapBuf_[3];
-          if (validCommand(op, tCapBuf_ + 4, plen)) {
-            for (size_t k = 0; k < tCapLen_; ++k) saved_[k] = tCapBuf_[k];
-            savedLen_ = tCapLen_;
-            savedOpcode_ = op;
+          HostCommand *pending = recordHost(op);
+          const bool params = validCommand(op, tCapBuf_ + 4, plen);
+          if (pending && tCapLen_ <= sizeof pending->original &&
+              (params || op == kOpSetScanEnable || op == kOpSetExtScanEnable)) {
+            pending->len = uint8_t(tCapLen_);
+            for (size_t k = 0; k < tCapLen_; ++k) pending->original[k] = tCapBuf_[k];
+          }
+          if (params) {
             Seen seen;
             seen.opcode = op;
             ++stats_.commands;
             if (tClamp_) {
               seen.clamped = clampFrame(tCapBuf_, tCapLen_);
-              controllerClamped_ = seen.clamped;
               if (seen.clamped) ++stats_.clamped;
-            } else {
-              controllerClamped_ = false;
             }
+            if (pending) pending->clamped = seen.clamped;
             sink(seen);
           }
           if (tClamp_) {
@@ -1528,6 +1527,9 @@ class H4LeScanClamp {
   // True when a ch6Active transition needs a synthetic replay (clamped on 0 -> 1, original on 1 -> 0).
   bool needsReplay(bool ch6Active) const
   {
+    // Parameter changes are legal only while scanning is disabled. Wait
+    // for another confirmed transition on rejection instead of spinning.
+    if (scanning_ || waitForDisable_) return false;
     if (!savedLen_ || !txIdle() || !rxIdle() || hostCount_ || !credits_ || suppressPending_) return false;
     if (ch6Active) {
       if (controllerClamped_) return false;
@@ -1548,7 +1550,7 @@ class H4LeScanClamp {
       clampFrame(out, savedLen_);
       ++stats_.clamped;
     }
-    controllerClamped_ = ch6Active;
+    replayClamped_ = ch6Active;
     --credits_;
     suppressPending_ = 1;
     suppressOpcode_ = savedOpcode_;
@@ -1666,6 +1668,7 @@ class H4LeScanClamp {
       if (rType_ == kH4Event) {
         const uint8_t code = rHdr_[0], plen = rHdr_[1];
         const size_t pos = plen - rRemain_;
+        if (code == 0x3e && plen == 1 && b == 0x11) scanning_ = waitForDisable_ = false; // LE Scan Timeout
         if (pos < 4 && ((code == kEvCommandComplete && plen >= 3) || (code == kEvCommandStatus && plen == 4))) {
           rBuf_[3 + pos] = b;
           if (pos == 3 || (pos == 2 && plen == 3)) commandReply(code, plen, rBuf_ + 3);
@@ -1692,7 +1695,7 @@ class H4LeScanClamp {
     tCap_ = tClamp_ = false;
     savedLen_ = 0;
     savedOpcode_ = 0;
-    controllerClamped_ = false;
+    controllerClamped_ = replayClamped_ = scanning_ = waitForDisable_ = false;
     rHave_ = rRemain_ = rBufLen_ = rFlushPos_ = rPayPos_ = rNeedOpPos_ = 0;
     rHold_ = rFlushing_ = rDrop_ = rEndAfterFlush_ = false;
     suppressPending_ = 0;
@@ -1702,6 +1705,25 @@ class H4LeScanClamp {
   }
 
  private:
+  struct HostCommand {
+    uint16_t opcode;
+    uint8_t len;
+    bool clamped;
+    // Only 1M and Coded are scanning PHYs. Keep just the largest legal
+    // command per credit so PianoBluetooth fits XNU's 16 KiB class limit.
+    uint8_t original[4 + 3 + 2 * 5];
+  };
+
+  HostCommand *recordHost(uint16_t op)
+  {
+    if (hostCount_ == 255) return nullptr;
+    auto &cmd = hostOps_[hostCount_++];
+    cmd.opcode = op;
+    cmd.len = 0;
+    cmd.clamped = false;
+    return &cmd;
+  }
+
   // CC carries [credits, opcode, status...], CS [status, credits, opcode].
   // Opcode zero is a credit update only. A host completion is never hidden.
   bool commandReply(uint8_t code, uint8_t plen, const uint8_t *p)
@@ -1711,21 +1733,39 @@ class H4LeScanClamp {
     credits_ = p[cc ? 0 : 1];
     if (credits_) awaitCredit_ = false;
     if (!op) return false;
-    if (cc && op == kOpReset && plen == 4 && !p[3]) {
+    const bool success = cc && plen == 4 && p[3] == 0;
+    if (op == kOpReset && success) {
       hostCount_ = suppressPending_ = 0;
+      savedLen_ = 0;
+      controllerClamped_ = scanning_ = waitForDisable_ = false;
       return false;
     }
     if (suppressPending_ && op == suppressOpcode_ && plen == 4) {
       suppressPending_ = 0;
       awaitCredit_ = !credits_;
+      if (success) controllerClamped_ = replayClamped_;
+      else waitForDisable_ = true;
       ++stats_.suppressed;
       return true;
     }
     for (unsigned i = 0; i < hostCount_; ++i) {
       // The synchronous enhancer remaps converted replies before this filter.
-      const uint16_t sent = hostOps_[i];
+      const auto &cmd = hostOps_[i];
+      const uint16_t sent = cmd.opcode;
       if (sent != op && !(sent == H4SyncEnhancer::kEnhancedSetup && op == H4SyncEnhancer::kSetup) &&
           !(sent == H4SyncEnhancer::kEnhancedAccept && op == H4SyncEnhancer::kAccept)) continue;
+      if (success && cmd.len) {
+        if (op == kOpSetScanEnable || op == kOpSetExtScanEnable) {
+          scanning_ = cmd.original[4] != 0;
+        } else {
+          savedOpcode_ = op;
+          savedLen_ = cmd.len;
+          for (size_t k = 0; k < savedLen_; ++k) saved_[k] = cmd.original[k];
+          controllerClamped_ = cmd.clamped;
+          scanning_ = false; // successful parameter write also confirms scan off
+        }
+        if (!scanning_) waitForDisable_ = false;
+      }
       for (++i; i < hostCount_; ++i) hostOps_[i - 1] = hostOps_[i];
       --hostCount_;
       break;
@@ -1806,10 +1846,10 @@ class H4LeScanClamp {
   uint8_t tType_ = 0;
   size_t tHeader_ = 0, tHave_ = 0, tRemain_ = 0, tCapLen_ = 0, savedLen_ = 0;
   uint16_t savedOpcode_ = 0;
-  uint16_t hostOps_[255] = {}; // Num_HCI_Command_Packets is one byte
+  HostCommand hostOps_[255] = {}; // Num_HCI_Command_Packets is one byte
   unsigned hostCount_ = 0;
   uint8_t credits_ = 0;
-  bool awaitCredit_ = false;
+  bool awaitCredit_ = false, replayClamped_ = false, scanning_ = false, waitForDisable_ = false;
   bool tCap_ = false, tClamp_ = false, controllerClamped_ = false;
   // Controller -> host suppression state
   uint8_t rHdr_[4] = {}, rBuf_[8] = {};

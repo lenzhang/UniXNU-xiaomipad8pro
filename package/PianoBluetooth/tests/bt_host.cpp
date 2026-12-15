@@ -1884,6 +1884,16 @@ static void testLeScanClamp()
     return out;
   };
 
+  const std::vector<uint8_t> evNocp = {0x04, 0x13, 0x05, 0x01, 0x0b, 0x00, 0x01, 0x00};
+  const std::vector<uint8_t> evCcOther = {0x04, 0x0e, 0x04, 0x01, 0x01, 0x20, 0x00};
+  const std::vector<uint8_t> evCcLeg = {0x04, 0x0e, 0x04, 0x01, 0x0b, 0x20, 0x00};
+  const std::vector<uint8_t> evCcExt = {0x04, 0x0e, 0x04, 0x01, 0x41, 0x20, 0x00};
+  const std::vector<uint8_t> evAdv = {0x04, 0x3e, 0x04, 0x02, 0x01, 0x00, 0xc0};
+  auto acknowledgeStream = [&](H4LeScanClamp &c) {
+    CHECK(!c.hasSaved() && !c.controllerClamped());
+    for (const auto *event : {&evCcLeg, &evCcExt, &evCcExt, &evCcLeg, &evCcLeg, &evCcExt})
+      CHECK(runCtrl(c, *event, {3, 6}, 1) == *event);
+  };
   // 2. Mixed TX stream at every split cut: ch6=false is byte-for-byte identity; ch6=true clamps only valid 0x200B/0x2041.
   std::vector<uint8_t> stream, wantClamped;
   for (const auto *p : {static_cast<const std::vector<uint8_t> *>(&aclDecoy), &sco, &badLeg, &badExtMismatch, &badExtZeroPhy}) {
@@ -1903,8 +1913,10 @@ static void testLeScanClamp()
     H4LeScanClamp off, on;
     std::vector<H4LeScanClamp::Seen> sOff, sOn;
     CHECK(runHost(off, stream, false, {cut}, &sOff) == stream);
+    acknowledgeStream(off);
     CHECK(sOff.size() == 3 && off.stats().commands == 3 && off.stats().clamped == 0 && off.hasSaved() && !off.controllerClamped());
     CHECK(runHost(on, stream, true, {cut}, &sOn) == wantClamped);
+    acknowledgeStream(on);
     CHECK(sOn.size() == 3 && on.stats().commands == 3 && on.stats().clamped == 3 && on.hasSaved() && on.controllerClamped() &&
           on.txIdle());
   }
@@ -1916,11 +1928,6 @@ static void testLeScanClamp()
   }
 
   // 3. Transition replay 0 -> 1 -> 0 and single Command Complete suppression (including 1-byte reads and cap=3 backpressure).
-  const std::vector<uint8_t> evNocp = {0x04, 0x13, 0x05, 0x01, 0x0b, 0x00, 0x01, 0x00};
-  const std::vector<uint8_t> evCcOther = {0x04, 0x0e, 0x04, 0x01, 0x01, 0x20, 0x00};
-  const std::vector<uint8_t> evCcLeg = {0x04, 0x0e, 0x04, 0x01, 0x0b, 0x20, 0x00};
-  const std::vector<uint8_t> evCcExt = {0x04, 0x0e, 0x04, 0x01, 0x41, 0x20, 0x00};
-  const std::vector<uint8_t> evAdv = {0x04, 0x3e, 0x04, 0x02, 0x01, 0x00, 0xc0};
   for (size_t cut = 0; cut <= evNocp.size() + evCcOther.size() + 2 * evCcLeg.size() + evAdv.size(); ++cut) {
     H4LeScanClamp c;
     CHECK(runHost(c, legAct, false, {}, nullptr) == legAct);
@@ -1930,7 +1937,7 @@ static void testLeScanClamp()
     uint8_t rep[H4LeScanClamp::kMaxSaved];
     const size_t r1 = c.nextReplay(true, rep, sizeof rep);
     CHECK(r1 == legActWant.size() && std::equal(legActWant.begin(), legActWant.end(), rep));
-    CHECK(c.controllerClamped() && c.suppressPending() == 1 && c.stats().replays == 1);
+    CHECK(!c.controllerClamped() && c.suppressPending() == 1 && c.stats().replays == 1);
     CHECK(c.nextReplay(true, rep, sizeof rep) == 0);   // at most one in-flight replay
     std::vector<uint8_t> rxIn, rxWant;
     for (const auto *p : {&evNocp, &evCcOther, &evCcLeg, &evCcLeg, &evAdv}) rxIn.insert(rxIn.end(), p->begin(), p->end());
@@ -1939,14 +1946,14 @@ static void testLeScanClamp()
     const size_t cap = (cut % 3 == 0) ? 3u : 64u;
     CHECK(runCtrl(c, rxIn, {cut}, cap) == rxWant && c.suppressPending() == 0 && c.stats().suppressed == 1 && c.rxIdle());
     // Clear ch6 (1 -> 0): exact original unclamped command replayed and its single CC suppressed.
-    CHECK(c.needsReplay(false));
+    CHECK(c.controllerClamped() && c.needsReplay(false));
     const size_t r2 = c.nextReplay(false, rep, sizeof rep);
     CHECK(r2 == legAct.size() && std::equal(legAct.begin(), legAct.end(), rep));
-    CHECK(!c.controllerClamped() && c.suppressPending() == 1 && c.stats().replays == 2);
+    CHECK(c.controllerClamped() && c.suppressPending() == 1 && c.stats().replays == 2);
     std::vector<uint8_t> rxIn2 = evCcLeg;
     rxIn2.insert(rxIn2.end(), evAdv.begin(), evAdv.end());
     CHECK(runCtrl(c, rxIn2, {cut < rxIn2.size() ? cut : 2u}, cap) == evAdv && c.suppressPending() == 0 &&
-          c.stats().suppressed == 2 && c.rxIdle());
+          c.stats().suppressed == 2 && c.rxIdle() && !c.controllerClamped());
   }
 
   // A free credit does not imply ownership. Unrelated replies, a partial
@@ -2002,6 +2009,57 @@ static void testLeScanClamp()
     CHECK(r2 == extDual.size() && std::equal(extDual.begin(), extDual.end(), rep) && c.suppressPending() == 1);
     const std::vector<uint8_t> evCsExt = {0x04, 0x0f, 0x04, 0x0c, 0x01, 0x41, 0x20};
     CHECK(runCtrl(c, evCsExt, {3}, 4).empty() && c.suppressPending() == 0 && c.stats().suppressed == 2);
+    CHECK(c.controllerClamped() && !c.nextReplay(false, rep, sizeof rep));
+  }
+
+  // Both command families must wait for a successful scan disable. Rejected
+  // activation and restore leave the previous duty cycle intact.
+  for (bool extended : {false, true}) {
+    H4LeScanClamp c;
+    uint8_t rep[H4LeScanClamp::kMaxSaved];
+    const auto &params = extended ? extDual : legAct;
+    const auto &clamped = extended ? extDualWant : legActWant;
+    const auto &cc = extended ? evCcExt : evCcLeg;
+    auto rejected = cc;
+    rejected[6] = 0x0c;
+    std::vector<uint8_t> enable = {1, uint8_t(extended ? 0x42 : 0x0c), 0x20, uint8_t(extended ? 6 : 2), 1, 0};
+    if (extended) enable.resize(10);
+    auto ccEnable = cc;
+    ccEnable[4] = enable[1];
+    auto scan = [&](bool on, uint8_t status) {
+      enable[4] = on;
+      ccEnable[6] = status;
+      CHECK(runHost(c, enable, true, {3, 4, 5}, nullptr) == enable);
+      CHECK(!c.nextReplay(true, rep, sizeof rep) && !c.nextReplay(false, rep, sizeof rep));
+      CHECK(runCtrl(c, ccEnable, {2, 6}, 1) == ccEnable);
+    };
+    CHECK(runHost(c, params, false, {}, nullptr) == params);
+    CHECK(runCtrl(c, cc, {}) == cc);
+    scan(true, 0);
+    CHECK(!c.nextReplay(true, rep, sizeof rep));
+    scan(false, 0x0c);
+    CHECK(!c.nextReplay(true, rep, sizeof rep));
+    scan(false, 0);
+    CHECK(c.nextReplay(true, rep, sizeof rep) == clamped.size() && !c.controllerClamped());
+    CHECK(runCtrl(c, rejected, {1, 5, 6}, 1).empty() && !c.controllerClamped());
+    CHECK(!c.nextReplay(true, rep, sizeof rep)); // no rejection loop
+    scan(false, 0);
+    CHECK(c.nextReplay(true, rep, sizeof rep) == clamped.size() && std::equal(clamped.begin(), clamped.end(), rep));
+    CHECK(runCtrl(c, cc, {3}, 1).empty() && c.controllerClamped());
+    scan(true, 0);
+    CHECK(!c.nextReplay(false, rep, sizeof rep));
+    if (extended) {
+      const std::vector<uint8_t> timeout = {4, 0x3e, 1, 0x11};
+      CHECK(runCtrl(c, timeout, {2}, 1) == timeout);
+    } else scan(false, 0);
+    CHECK(c.nextReplay(false, rep, sizeof rep) == params.size() && c.controllerClamped());
+    CHECK(runCtrl(c, rejected, {6}, 1).empty() && c.controllerClamped());
+    CHECK(!c.nextReplay(false, rep, sizeof rep));
+    scan(false, 0);
+    CHECK(c.nextReplay(false, rep, sizeof rep) == params.size() && std::equal(params.begin(), params.end(), rep));
+    CHECK(runCtrl(c, cc, {6}, 1).empty() && !c.controllerClamped());
+    CHECK(runHost(c, params, true, {}, nullptr) == clamped);
+    CHECK(runCtrl(c, rejected, {}) == rejected && !c.controllerClamped());
   }
 
   // 5. Already-compliant command needs no replay on 0 -> 1, and HCI Reset clears saved & pending state.
@@ -2009,15 +2067,17 @@ static void testLeScanClamp()
     H4LeScanClamp c;
     const std::vector<uint8_t> compliant = {0x01, 0x0b, 0x20, 7, 0x00, 0xc8, 0x00, 0x10, 0x00, 0x00, 0x00};
     CHECK(runHost(c, compliant, false, {}, nullptr) == compliant);
+    CHECK(runCtrl(c, evCcLeg, {}) == evCcLeg && c.hasSaved());
     uint8_t rep[H4LeScanClamp::kMaxSaved];
     CHECK(!c.needsReplay(true) && c.nextReplay(true, rep, sizeof rep) == 0 && c.stats().replays == 0);
     // Non-compliant followed by host HCI Reset clears saved state.
-    CHECK(runHost(c, legAct, true, {}, nullptr) == legActWant && c.hasSaved() && c.controllerClamped());
+    CHECK(runHost(c, legAct, true, {}, nullptr) == legActWant && !c.controllerClamped());
+    CHECK(runCtrl(c, evCcLeg, {}) == evCcLeg && c.hasSaved() && c.controllerClamped());
     const std::vector<uint8_t> hciReset = {0x01, 0x03, 0x0c, 0};
-    CHECK(runHost(c, hciReset, true, {}, nullptr) == hciReset && !c.hasSaved() && !c.controllerClamped());
+    CHECK(runHost(c, hciReset, true, {}, nullptr) == hciReset && c.hasSaved() && c.controllerClamped());
     // Pending replay cleared (not dropped) by controller HCI Reset Command Complete.
     const std::vector<uint8_t> ccReset = {0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00};
-    CHECK(runCtrl(c, ccReset, {4}) == ccReset);
+    CHECK(runCtrl(c, ccReset, {4}) == ccReset && !c.hasSaved() && !c.controllerClamped());
     CHECK(runHost(c, legAct, false, {}, nullptr) == legAct);
     CHECK(runCtrl(c, evCcLeg, {}) == evCcLeg);
     CHECK(c.nextReplay(true, rep, sizeof rep) == legActWant.size() && c.suppressPending() == 1);
