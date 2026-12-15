@@ -732,6 +732,8 @@ vibrancy blur and CoreImage compute move only after that. Run
 | `PIANO_DIRECT_ISOLATE_KERNELS=name1,name2` | Cut before and after each listed AIR entry. A nonempty list forces depth one and disables merging for the process. |
 | `PIANO_METAL_DIRECT_STATS=1` | Report cumulative compute counts and timings at exit when the engine lock is available. Failed blocking waits also print the outstanding launch candidates, tagged by kernel fence and IB. |
 | `PIANO_DIRECT_TRACE_COMPUTE=1` | Log pipeline masks, launch shapes, IB totals and retirement prefixes. This can materially perturb timing. |
+| `PIANO_DIRECT_DUMP_ISA=DIR` | Dump each compiled ir3 compute variant to `DIR/<key>.isa` (ir3 disassembly), `DIR/<key>.stats` (ir3 stats, options and optional passes) and append one row to `DIR/index.tsv`. Unset = zero cost. |
+| `PIANO_DIRECT_RD_DUMP=DIR` | Dump each Direct compute submit to `DIR/<pid>-<n>.rd` in Mesa's gzip freedreno `.rd` format (`cffdump` / `rddecompiler` compatible). Bounded by `PIANO_DIRECT_RD_DUMP_MAX_MB` (default `512`). Unset = zero cost. |
 
 Waits remain mandatory before CPU-visible completion and other host work.
 Every retired tag must match. An indeterminate submission or failed drain
@@ -797,8 +799,10 @@ use regular commands. The report lists skipped and invalid IBs.
 At exit the Metal singleton or standalone engine prints the top 30
 shader binaries to stderr. Set `PIANO_DIRECT_GPU_TIMING_OUT` to a
 writable path for the same summary with all rows as TSV. Use a separate
-file per process and engine. The key is the first 64 bits of the
-binary SHA-256 plus the reported resource fields. Times include packet
+file per process and engine. The key is the 64-bit variant key shared
+with `PIANO_DIRECT_DUMP_ISA` and `PIANO_DIRECT_RD_DUMP` (first 64 bits
+of the SHA-256 over the compile inputs and local workgroup size) plus
+the reported resource fields. Times include packet
 and timestamp overhead. The inter-IB gap includes kernel framing and
 other work between samples. It cannot prove that other queues were idle.
 Shader drain and issue times are components of the shader interval.
@@ -806,6 +810,42 @@ Cache time includes CCHE and cache-event issue plus idle waits directly
 following cache operations without active shaders. Asynchronous clean
 work can overlap a group drain in mode 1. Preamble and other state setup
 also contribute to the wall span.
+
+## ISA and command-stream capture hooks
+
+Set these environment variables before process startup; leaving them unset
+keeps both hooks off the compile and submission hot paths at zero cost:
+
+* `PIANO_DIRECT_DUMP_ISA=DIR`: for every ir3 compute variant compiled in
+  `compiler.c`, bypasses native shader-cache hits and writes:
+  - `DIR/<key>.isa` — ir3's own `ir3_shader_disasm` output (matching
+    Turnip's `IR3_SHADER_DEBUG=disasm`, including UBO/const layout and
+    instruction stats footer).
+  - `DIR/<key>.stats` — key/value shader stats (instruction, nop, `(ss)`,
+    `(sy)`, stall, full/half register, `max_waves`, `constlen`,
+    `branchstack`, local size, UBO/const dwords, ir3 options and Direct
+    optional passes in effect).
+  - `DIR/index.tsv` — one TSV row per variant (`key`, `label`, `local`,
+    and the stats columns).
+  `<key>` is the 16-hex-digit deterministic hash of the compile input
+  (SPIR-V, entry, AIR ABI/specializations, ISAM mask, grid partition and
+  local size), matching the `shader_hash` column of
+  `PIANO_DIRECT_GPU_TIMING_OUT` and the `keys=` list in `.rd` submit
+  markers so all three captures join directly.
+* `PIANO_DIRECT_RD_DUMP=DIR`: writes each Direct compute submit to
+  `DIR/<pid>-<n>.rd` using the Mesa-adapted gzip freedreno `.rd` writer
+  (`DirectRdDump.{h,c}`, emitting `RD_CHIP_ID`, `RD_CMD`, `RD_TEST`
+  submit marker with `<key>`s, non-overlapping `RD_GPUADDR` +
+  `RD_BUFFER_CONTENTS` for every BO referenced by the IB, and
+  `RD_CMDSTREAM_ADDR` per IB) so Mesa's `cffdump` and `rddecompiler`
+  decode it directly. `PIANO_DIRECT_RD_DUMP_MAX_MB` bounds total on-disk
+  output per process (default `512` MiB) and stops cleanly at the cap
+  without leaving partial `.rd` files.
+
+Run `capture-hooks` (suite `piano-direct-a830`) to verify both hooks,
+the size cap, warm-cache key joining, and unset-env zero overhead; set
+`PIANO_DIRECT_CFFDUMP=/path/to/cffdump` to also run Mesa's `cffdump` on
+each mock `.rd` file.
 
 The host suite tests PM4, rollover, capped storage, grouping and output
 with simulated ticks. To run the optional native code size checks, set
