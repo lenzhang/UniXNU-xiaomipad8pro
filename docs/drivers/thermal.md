@@ -1108,7 +1108,6 @@ the order in `perf::PowerState`. Startup uses `battery-auto` until the first pow
   it. `1` requests 1800 seconds and larger values specify seconds up to 1800. A successful sysctl write retains override precedence
   after the lease ends, and the existing sysctl read reports whether the lease is active.
 
-
 ### 16. The hardware safety envelope: `machdep.piano_cpufreq_skin_policy`, `machdep.piano_cpufreq_battery_guard` (2026-11-29)
 
 The owner's direction of 2026-11-29 13:3x: macOS draws more power than Android, so performance may be released beyond the stock

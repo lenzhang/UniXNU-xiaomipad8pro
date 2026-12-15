@@ -144,11 +144,9 @@ struct Args {
   uint32_t perf, perfDownMs, legacyCap[2], burst[2], burstMax[2], burstMs, burstGapMs, skin, skinLimitC, hpmTop[2];
   // the launch and input boosts (Perf.h; 2026-11-22 01:02) and the silicon gate of bursts and boosts
   uint32_t boosts, launchAppex, launchMhz[2], launchMs, inputMhz[2], inputMs, gpuLaunchMhz, gpuLaunchCapMhz, gpuInputMhz, launchWatch, gateOpenC, gateEndC, gateQuietMs;
-  // the full table (Perf.h fullopp; 2026-11-22 22:43): boot default of machdep.piano_cpufreq_fullopp / _walt, the thermal limit's
-  // release rate (every policy) and the full table's Android rule (release point, rate, no temperature gate), the test-only sweep
+  // Full-table release point and rate, temperature gate, WALT demand and the test-only sweep.
   uint32_t walt, riseMs, fullRiseMs, fullReleaseC, fullGate, sweep, fwCheckMs;
-  // the launch clamp (Perf.h, 2026-11-29 skin-bands): boot default of machdep.piano_cpufreq_launch_clamp; the power states (Perf.h
-  // PowerState, owner 2026-11-29): the performance floor (machdep.piano_cpufreq_ac_floor: cpu6-7 MHz, 0 off; cpu0-5's), the floor
+  // Power states (Perf.h): the performance floor (machdep.piano_cpufreq_ac_floor: cpu6-7 MHz, 0 off; cpu0-5's), the floor
   // in Automatic on a strong source too, the Low Power cap (machdep.piano_cpufreq_lpm_cap: cpu6-7 MHz, 0 off; cpu0-5's), the input
   // gate (on / off mW, hold ms)
   uint32_t acFloor, acFloor0, acFloorAuto, lpmCap, lpmCap0, batteryStrictPct;
@@ -331,8 +329,6 @@ void readArgs()
   gArgs.fullReleaseC = bootArg("piano-cpufreq-fullopp-release", 0);
   if (gArgs.fullReleaseC) gArgs.fullReleaseC = clampU(gArgs.fullReleaseC, 40, 118);
   gArgs.fullGate = bootArg("piano-cpufreq-fullopp-gate", 0) ? 1 : 0;
-  // 2026-11-29 (skin-bands): the full table's launch pin held under the thermal limit (clamped, not cancelled at its first step) and
-  // Android's boost_limit latch (normal 48 / 45 C, nolimits 51 / 49 C) on bursts and boosts; 0 = the rule before (Perf.h)
   // owner 2026-11-29 (Perf.h PowerState): the performance floor (the hispeed levels 1958.4 / 1555.2 MHz) in ac-strong (Automatic
   // and High Power; -ac-floor-auto=0: High Power only) and in battery-high; the Low Power cap 1555.2 / 1958.4 MHz in low-power;
   // ac-strong = a charger that can deliver >= -floor-on-mw (10 W; Perf.h chargerCapabilityMw) for -floor-hold-ms (5 s), until it
@@ -873,7 +869,7 @@ void applyPerfMaxDefault()
 }
 
 struct CpuKnobSnapshot {
-  uint32_t hot;
+  uint32_t hot, tickMs;
   bool fullopp, launchClamp, schedutil;
 };
 
@@ -896,8 +892,9 @@ struct CpuKnobSnapshot {
         if (before[i] != gCpuKnobs.effective(i))
           at = catf(changes, sizeof changes, at, " %s=%u", knobs::kCpuKnobs[i].name, gCpuKnobs.effective(i));
     }
-    result = {gCpuKnobs.effective(knobs::hot), gCpuKnobs.effective(knobs::fullopp) != 0,
-              gCpuKnobs.effective(knobs::launchClamp) != 0, gCpuKnobs.effective(knobs::schedutil) != 0};
+    result = {gCpuKnobs.effective(knobs::hot), gCpuKnobs.effective(knobs::perfTickMs),
+              gCpuKnobs.effective(knobs::fullopp) != 0, gCpuKnobs.effective(knobs::launchClamp) != 0,
+              gCpuKnobs.effective(knobs::schedutil) != 0};
   }
   if (previous) note("knob state %s -> %s:%s", previous, perf::powerStateName(state), changes[0] ? changes : " no value changes");
   return result;
@@ -1222,7 +1219,7 @@ int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   if (domains > kDomains) at = catf(buf, size, at, "%s", gOtherDomains);
   at = catf(buf, size, at, " | perf_max_options=%u", __atomic_load_n(&gPerfMaxOptions, __ATOMIC_ACQUIRE));
   at = catf(buf, size, at, " | perf_max=%u", unsigned(gPerfMax.active(now / 1000000ull)));
-  {
+  if (gCpuKnobLock) {
     pianoknobctl::Lock lock(gCpuKnobLock);
     at = catf(buf, size, at, " | knob_state=%s", perf::powerStateName(gCpuKnobs.state()));
     for (unsigned i = 0; i < knobs::cpuKnobCount; ++i)
@@ -1456,8 +1453,9 @@ IOReturn gpuCeiling(uint32_t khz)
 // battery-strict rule (machdep.piano_gpu_battery_strict_pct). The levels and their switches are PianoA830's (machdep.piano_gpu_ac_floor,
 // machdep.piano_gpu_lpm_cap). The battery guard (Envelope.h, machdep.piano_cpufreq_battery_guard; heat is normal with it off) goes on top
 // (Envelope.h gpuPowerStateGuarded): warm and up no floor. Param4 also carries the independent pack GPU rung.
-[[clang::noinline]] void gpuPowerStateReport(perf::PowerState modeState, perf::PowerState knobState, perf::BatteryHeat heat, unsigned packRung, PowerSource measured, Profile profile, uint32_t inputMw,
-                         bool released, uint64_t now)
+[[clang::noinline]] void gpuPowerStateReport(perf::PowerState modeState, perf::PowerState knobState, perf::BatteryHeat heat,
+                                            unsigned packRung, PowerSource measured, Profile profile, uint32_t inputMw,
+                                            bool released, uint64_t now)
 {
   static int sentKey = -1;
   static uint64_t next;
@@ -1640,7 +1638,7 @@ class PianoThermal : public IOService {
     perf::Scene scene;
     perf::BoostKind bk;
     perf::BatteryHeat battHeat;
-    uint32_t hotC, acFloorMhz, lpmCapMhz;
+    uint32_t hotC, tickMs, acFloorMhz, lpmCapMhz;
     int32_t boostLimitMilli;
     bool perfMode, beyond, fullNow, highNow, envOn, clampNow, latchHolds, perfMax, loadTick, junctionTightened, schedutil;
     int32_t busy[kDomains];
@@ -2020,19 +2018,22 @@ bool PianoThermal::start(IOService *provider)
     setProperty("piano-thermal-profile", 0ull, 32);
     setProperty("piano-thermal-profiles", uint64_t(kProfileMax), 32);   // mode 3 (High Power) is taken
   }
-  gCpuKnobLock = IOLockAlloc();
-  if (!gCpuKnobLock) return false;
   gThermalLogLock = IOLockAlloc();
+  sleepLock_ = IOLockAlloc();
+  // The poll runs outside this lock. Knob writes release it before kicking
+  // the poll or copying sysctl results to userspace.
+  gCpuKnobLock = sleepLock_;
   applyCpuKnobs();
   applyPerfMaxDefault();
-  constexpr unsigned knobFlags = CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
-  fill(gKnobTableOid, "piano_knob_table", CTLTYPE_STRING | knobFlags, sysctlKnobTable, 0, "A",
-       "CPU knob rows and current power state; root writes space-separated name=values rows");
-  fill(gKnobAutoOid, "piano_knob_auto", CTLTYPE_INT | knobFlags, sysctlKnobAuto, 0, "I",
-       "CPU knob override count; root writes 1 to clear all");
+  if (gCpuKnobLock) {
+    constexpr unsigned knobFlags = CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    fill(gKnobTableOid, "piano_knob_table", CTLTYPE_STRING | knobFlags, sysctlKnobTable, 0, "A",
+         "CPU knob rows and current power state; root writes space-separated name=values rows");
+    fill(gKnobAutoOid, "piano_knob_auto", CTLTYPE_INT | knobFlags, sysctlKnobAuto, 0, "I",
+         "CPU knob override count; root writes 1 to clear all");
+  }
   fill(gPerfStateOid, "piano_cpufreq_state", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2, sysctlPerfState, 0, "A",
        "CPU policy state: mode, tick, skin, per cluster level/ceiling and residency per level since boot (ms)");
-  sleepLock_ = IOLockAlloc();
   // piano-thermal-irq=1 uses the threshold interrupts, so a sleep masks them (the hooks: lower only while it is live, as Linux)
   sleep_ = SleepPlan(gArgs.sleepMask != 0 || irq::hookLevel() != 0);
   registerService();
@@ -3173,6 +3174,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   const uint32_t lpmCapMhz = perfMode ? __atomic_load_n(&gLpmCapMhz, __ATOMIC_ACQUIRE) : 0u;
   config.now = now;
   config.hotC = knobsNow.hot;
+  config.tickMs = perfMode ? knobsNow.tickMs : gArgs.tickMs;
   config.schedutil = knobsNow.schedutil;
   config.profile = profile;
   config.pstate = pstate;
@@ -3478,10 +3480,11 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
 
 [[clang::noinline]] void PianoThermal::cpuConfigureDomain(unsigned d, const CpuDomainPolicy &config)
 {
-  const auto &[now, launchNs, power, profile, pstate, scene, bk, battHeat, hotC, acFloorMhz, lpmCapMhz, boostLimitMilli,
+  const auto &[now, launchNs, power, profile, pstate, scene, bk, battHeat, hotC, tickMs, acFloorMhz, lpmCapMhz, boostLimitMilli,
                perfMode, beyond, fullNow, highNow, envOn, clampNow, latchHolds, perfMax, loadTick, junctionTightened, schedutilOn, busy, thermal,
                limitBefore, bootStep] = config;
   const uint64_t nowMs = now / 1000000ull;
+  const uint32_t policyTick = pianodark::cpuTickMs(tickMs, cpuDark(), !responsiveCpuLoad(profile, perfMax));
   Governor &g = governor_[d];
   const perf::Skin &boostSkin = envOn ? envelopeSkin_ : skin_;
   g.setHispeedKhz(effectiveHispeedKhz(d, profile == Profile::performance && fullNow));
@@ -3511,7 +3514,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     burst_[d].cancel(nowMs);
     boostOn_[d] = false;
     g.setBoostFloor(pin);
-    g.setDownTicks(perf::downTicksFor(gArgs.perfDownMs, curTickMs()));
+    g.setDownTicks(perf::downTicksFor(gArgs.perfDownMs, policyTick));
     g.setRuntimeCaps(false, 0, pin, pin > g.khz(g.sustained()) && !gAboveRefused[d]);
     gPd[d].sweepKhz = pin;
   } else if (perfMode && fullNow) {
@@ -3537,7 +3540,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     boostOn_[d] = boostFloor != 0;
     const uint32_t floorKhz = perf::perfFloorKhz(d, acFloorMhz, gArgs.acFloor0, pstate, highNow, gArgs.acFloorAuto, releaseCpuFloor());
     g.setBoostFloor(boostFloor > floorKhz ? boostFloor : floorKhz);
-    g.setDownTicks(perf::downTicksFor(gArgs.perfDownMs, curTickMs()));
+    g.setDownTicks(perf::downTicksFor(gArgs.perfDownMs, policyTick));
     uint32_t perfKhz = burst_[d].open() && burstKhz > capNow ? burstKhz : capNow;
     if (boostCap > perfKhz) perfKhz = boostCap;
     // the Low Power cap last: nothing (a pin, a burst) lifts the ceiling over it
@@ -3562,7 +3565,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     boostOn_[d] = boostFloor != 0;
     const uint32_t floorKhz = perf::perfFloorKhz(d, acFloorMhz, gArgs.acFloor0, pstate, high, gArgs.acFloorAuto, releaseCpuFloor());
     g.setBoostFloor(boostFloor > floorKhz ? boostFloor : floorKhz);
-    g.setDownTicks(perf::downTicksFor(gArgs.perfDownMs, curTickMs()));
+    g.setDownTicks(perf::downTicksFor(gArgs.perfDownMs, policyTick));
     const perf::HighPowerCap hp = perf::highPowerCap(capKhz(gArgs.hpmTop[d]), gAboveRefused[d]);
     uint32_t perfKhz = high ? perf::fullCapKhz(hp.khz, skinKhz)
                      : beyond && !skinKhz ? (burst_[d].open() ? burstKhz : 0) : perf::perfCapKhz(skinKhz, burst_[d].open(), burstKhz);

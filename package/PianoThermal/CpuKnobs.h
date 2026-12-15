@@ -8,7 +8,7 @@
 namespace pianothermal::knobs {
 
 enum CpuKnob { hot, launchClamp, perfTickMs, schedutil, fullopp, perfMax, cpuKnobCount };
-constexpr uint32_t kPerfTickDefaultMs = 5, kPerfTickMinMs = 4, kPerfTickMaxMs = 1000;
+constexpr uint32_t kPerfTickMinMs = 4, kPerfTickMaxMs = 1000;
 
 // acStrong, acWeak, batteryHigh, batteryAuto, lowPower, batteryLow.
 constexpr Spec kCpuKnobs[cpuKnobCount] = {
