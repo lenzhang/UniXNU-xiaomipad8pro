@@ -520,8 +520,8 @@ int PianoWifiAwdl::request(bool set, int32_t type, int32_t *val, uint32_t *lengt
   };
   ops.set_service_tlvs = [](void *, const uint8_t *p, size_t n) { return piano_wifi_awdl_set_service_tlvs(p, n); };
   ops.set_election_params = [](void *, const pw_awdl_election_params *p) { return piano_wifi_awdl_set_election_params(p); };
-  ops.presence_done = [](void *ctx, const uint8_t mac[6]) {
-    sheng_awdl_nodes_ppp_done(static_cast<PianoWifiAwdl *>(ctx)->fNodes, mac);
+  ops.presence_done = [](void *ctx, const uint8_t mac[6], const pw_awdl_status *status) {
+    sheng_awdl_nodes_ppp_done(static_cast<PianoWifiAwdl *>(ctx)->fNodes, mac, status);
   };
   const sheng_awdl_errnos err = {EINVAL, EOPNOTSUPP};
   IOLockLock(fLock);

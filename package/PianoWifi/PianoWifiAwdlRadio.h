@@ -357,11 +357,19 @@ __attribute__((noinline)) void awdlEnd()
        a.mo.errEn0Reinjected, a.mo.errEn0DedupDropped);
   nw_awdl_rx_hook_unbind(&a.rx);
   gTransport->htt.moOwned = false;
-  awdlControl([](AwdlControl &c) {
-    memset(&c.status, 0, sizeof c.status);
-    awdlAcknowledge(c);
-    return 0;
-  });
+  // A dead transport may skip the normal final turn. Publish the withdrawal
+  // through the same callback barrier, without holding the settings lock.
+  auto &c = *gAwdlControl;
+  IOLockLock(c.calls);
+  IOLockLock(c.lock);
+  const pw_awdl_events sink = c.sink;
+  auto &st = gAwdlPass->snapshot;
+  memset(&st, 0, sizeof st);
+  c.status = st;
+  awdlAcknowledge(c);
+  IOLockUnlock(c.lock);
+  if (sink.state_changed) sink.state_changed(sink.ctx, &st);
+  IOLockUnlock(c.calls);
   IOFree(gAwdlPass, sizeof *gAwdlPass);
   gAwdlPass = nullptr;
   if (gBgScan != kBgScanSent) gLink.hook = nullptr;

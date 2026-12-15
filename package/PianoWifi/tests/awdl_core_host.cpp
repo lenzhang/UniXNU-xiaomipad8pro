@@ -32,6 +32,7 @@ struct Mock {
   int links = 0, lastLink = -1, wakes = 0, txCalls = 0, presence = 0; uint8_t presenceMac[6] = {};
   int sleepQuiesce = 0;
   pw_awdl_status hw{};
+  sheng_awdl_nodes *nodes = nullptr;
 };
 int mConfigure(void *c, int en, uint32_t mode, const uint8_t *) { auto *m = (Mock *)c; m->configures++; m->lastEnable = en; m->lastMode = mode; return 0; }
 int mChanseq(void *c, const uint16_t *f, size_t n) { auto *m = (Mock *)c; m->chanseqCalls++; m->freqCount = n; for (size_t i = 0; i < n && i < 16; i++) m->freqs[i] = f[i]; return 0; }
@@ -47,7 +48,12 @@ void mLink(void *c, int up) { auto *m = (Mock *)c; m->links++; m->lastLink = up;
 void mWake(void *c) { ((Mock *)c)->wakes++; }
 int mTx(void *c, const uint8_t *, uint32_t, const uint8_t *, size_t) { ((Mock *)c)->txCalls++; return 0; }
 int mSvc(void *, const uint8_t *, size_t) { return 0; }
-void mPresence(void *c, const uint8_t mac[6]) { auto *m = (Mock *)c; m->presence++; memcpy(m->presenceMac, mac, 6); }
+void mPresence(void *c, const uint8_t mac[6], const pw_awdl_status *status) {
+  auto *m = (Mock *)c;
+  m->presence++;
+  memcpy(m->presenceMac, mac, 6);
+  sheng_awdl_nodes_ppp_done(m->nodes, mac, status);
+}
 
 sheng_awdl_ops makeOps(Mock *m) {
   sheng_awdl_ops o{};
@@ -164,7 +170,7 @@ void testPresenceAndTraffic() {
   sheng_awdl_nodes_init(n);
   const uint8_t mac[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
   const uint8_t mac2[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
-  sheng_awdl_nodes_ppp_done(n, mac);
+  sheng_awdl_nodes_ppp_done(n, mac, nullptr);
   sheng_awdl_node_event ev[8];
   uint32_t k = sheng_awdl_nodes_take_events(n, ev, 8);
   CHECK(k == 1 && ev[0].kind == SHENG_AWDL_NODE_PRESENT && memcmp(ev[0].mac, mac, 6) == 0);
@@ -192,11 +198,27 @@ void testPresenceAndTraffic() {
   CHECK(sdl.sdl_family == 18 && sdl.sdl_type == 6 && sdl.sdl_alen == 6 && sdl.sdl_index == 12);
   CHECK(memcmp(LLADDR(&sdl), mac, 6) == 0 && PW_AWDL_NODE_LQM_GOOD == 100 && PW_AWDL_NODE_NPM_GOOD == 100);
   // Second posted peer + AWDL disable clears both with ABSENT notices.
-  sheng_awdl_nodes_ppp_done(n, mac2);
+  sheng_awdl_nodes_ppp_done(n, mac2, &s);
   CHECK(sheng_awdl_nodes_take_events(n, ev, 8) == 1);
   s.enabled = 0; sheng_awdl_nodes_update(n, &s);
   k = sheng_awdl_nodes_take_events(n, ev, 8);
   CHECK(k == 2 && ev[0].kind == SHENG_AWDL_NODE_ABSENT && ev[1].kind == SHENG_AWDL_NODE_ABSENT);
+  // Discovery before the ioctl. No further publication until the peer expires.
+  mk.nodes = n;
+  mk.hw = s;
+  mk.hw.enabled = 1;
+  sheng_awdl_nodes_update(n, &mk.hw);
+  CHECK(ioctl(st, o, true, SHENG_A80211_AWDL_PEER_PRESENCE, ppp, sizeof ppp) == 0);
+  CHECK(sheng_awdl_nodes_take_events(n, ev, 8) == 1 && ev[0].kind == SHENG_AWDL_NODE_PRESENT && ev[0].rssi == -34);
+  mk.hw.peer_count = 0;
+  sheng_awdl_nodes_update(n, &mk.hw);
+  CHECK(sheng_awdl_nodes_take_events(n, ev, 8) == 1 && ev[0].kind == SHENG_AWDL_NODE_ABSENT);
+  mk.hw.peer_count = 1;
+  sheng_awdl_nodes_update(n, &mk.hw);
+  mk.hw = {}; // final disabled snapshot even on abrupt pass end
+  sheng_awdl_nodes_update(n, &mk.hw);
+  CHECK(sheng_awdl_nodes_take_events(n, ev, 8) == 2 && ev[0].kind == SHENG_AWDL_NODE_PRESENT &&
+        ev[1].kind == SHENG_AWDL_NODE_ABSENT);
   std::free(n);
   std::free(st);
 }

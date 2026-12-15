@@ -509,7 +509,7 @@ struct sheng_awdl_ops {
                    const uint8_t *action_body, size_t len);
   int (*set_service_tlvs)(void *ctx, const uint8_t *tlvs, size_t len);
   /* APPLE80211_IOC_POST_PRESENCE_DONE: wifip2pd has posted this peer (see struct sheng_awdl_nodes). */
-  void (*presence_done)(void *ctx, const uint8_t mac[6]);
+  void (*presence_done)(void *ctx, const uint8_t mac[6], const struct pw_awdl_status *status);
   /* Optional (M1): plumb IOC 122 / 126 / 155 election parameters into the RF engine. */
   int (*set_election_params)(void *ctx, const struct pw_awdl_election_params *params);
 };
@@ -573,7 +573,8 @@ static inline void sheng_awdl_nodes_clear(struct sheng_awdl_nodes *n) {
   }
 }
 
-static inline void sheng_awdl_nodes_ppp_done(struct sheng_awdl_nodes *n, const uint8_t mac[6]) {
+static inline void sheng_awdl_nodes_ppp_done(struct sheng_awdl_nodes *n, const uint8_t mac[6],
+                                             const struct pw_awdl_status *status) {
   if (!n || !mac) return;
   struct sheng_awdl_node *e = NULL;
   for (size_t i = 0; i < SHENG_AWDL_MAX_NODES && !e; i++) {
@@ -594,6 +595,16 @@ static inline void sheng_awdl_nodes_ppp_done(struct sheng_awdl_nodes *n, const u
     e->in_use = 1u;
     memcpy(e->mac, mac, 6);
     e->serial = ++n->serial;
+  }
+  /* The first publication may have preceded POST_PRESENCE_DONE. The next
+   * change callback could be this peer's expiry. */
+  if (status && status->enabled) {
+    for (size_t i = 0; i < status->peer_count && i < PW_AWDL_MAX_PEERS; ++i) {
+      if (memcmp(status->peers[i].mac, mac, 6)) continue;
+      e->seen = 1u;
+      e->rssi = (int8_t)status->peers[i].rssi_dbm;
+      break;
+    }
   }
   if (!e->announced) {
     e->announced = 1u;
@@ -1354,7 +1365,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
       if (req_type == SHENG_A80211_AWDL_PEER_PRESENCE) {
         /* 26C5035r setPOST_PRESENCE_DONE: exactly 12 B, else EINVAL; the peer address is at +4. */
         if (!buf || len != SHENG_AWDL_PPP_DONE_BYTES) return err->err_inval;
-        if (ops->presence_done) ops->presence_done(ops->ctx, buf + 4u);
+        if (ops->presence_done) ops->presence_done(ops->ctx, buf + 4u, &hw);
         return 0;
       }
       if (req_type == SHENG_A80211_AWDL_OOB_SEC_PAYLOAD) {
