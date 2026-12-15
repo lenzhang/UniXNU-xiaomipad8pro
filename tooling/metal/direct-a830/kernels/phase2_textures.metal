@@ -87,3 +87,10 @@ kernel void phase2_mip_count(texture2d<float, access::write> target [[texture(2)
 {
     target.write(float4(target.get_num_mip_levels()), uint2(0));
 }
+
+kernel void phase2_lod_clamp(texture2d<float> source [[texture(0)]],
+                             texture2d<float, access::write> target [[texture(2)]])
+{
+    constexpr sampler s(filter::linear, mip_filter::linear, lod_clamp(2.0f, 2.5f));
+    target.write(source.sample(s, float2(0.5f), level(0.0f)), uint2(0));
+}

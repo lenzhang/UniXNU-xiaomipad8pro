@@ -167,6 +167,8 @@ void put_descriptor(std::vector<std::byte>& out, const piano_direct_descriptor& 
     put_u32(out, descriptor.sample_type);
     put_u32(out, descriptor.sampler_slot);
     put_u32(out, descriptor.sampler_state);
+    put_u32(out, descriptor.min_lod_bits);
+    put_u32(out, descriptor.max_lod_bits);
 }
 
 void put_push_word(std::vector<std::byte>& out, const piano_direct_push_word& word)
