@@ -203,6 +203,7 @@ private:
     RenderPass pass_;
     Draw state_;
     std::vector<Draw> draws_;
+    friend class DirectRenderEngine;
 };
 
 struct PipelineCacheStats {
@@ -253,6 +254,9 @@ public:
     RenderBuffer import(std::span<std::byte> pages, std::shared_ptr<const void> owner,
                         bool read_only = false, uint64_t cpu_tag = 0);
     RenderBuffer import_linear_image(std::span<std::byte> bytes, std::shared_ptr<const void> owner);
+    // Prepare an exact-tail A8 sample. The caller executes the returned copy
+    // after producer retirement and before sampling the replacement view.
+    std::optional<Blit> stage_a8(SampledTexture& texture);
     RenderPipeline create_render_pipeline(const PipelineDescriptor& descriptor);
     PipelineCacheStats cache_stats() const;
     PipelineCacheStats try_cache_stats() const;
@@ -267,6 +271,7 @@ public:
     bool lost() const;
 
 private:
+    uint64_t blit_locked(std::span<const Blit> operations);
     RenderCommands encode_pass(const RenderEncoder& encoder, bool allow_binning);
     std::shared_ptr<detail::Device> device_;
 };
