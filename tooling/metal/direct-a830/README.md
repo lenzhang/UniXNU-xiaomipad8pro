@@ -987,19 +987,16 @@ unchanged.
 
 ## System-metallib batch inventory
 
-`tools/direct-batch-compile.c` batch-compiles every function of an Apple
-system metallib through the same entries the Metal object layer calls:
-`piano_direct_translate_linked_air` plus `piano_direct_compile_air_spirv` for
-kernels and visible functions (default threadgroup 32x1x1, chip
-`PIANO_GPU_CHIP_ID`, uche trap 0, the device ray-tracing flag the A830 host
-device carries), and `piano_render_cached_translate_air`
-plus `piano_render_compile_native` for vertex/fragment functions paired with
-the in-house position-only and constant-colour stubs in
-`tools/stub-shaders.metal` under a neutral pipeline (one BGRA8Unorm colour
-attachment, no depth, one sample). Every function runs in a forked child with
-a 10 s timeout; one TSV line per function carries the metallib, function,
-stage, result, failing layer, exact error and, on success, the ir3 size and
-registers. `tools/run-direct-batch-compile.sh` rebuilds the host tools and
-the stub pair when missing, runs SkyLight, QuartzCore, CoreImage and MPS in
+`tools/direct-batch-compile.c` inventories the functions of an Apple system
+metallib. Kernels use `piano_direct_translate_linked_air` and
+`piano_direct_compile_air_spirv` with a 32x1x1 threadgroup, chip
+`PIANO_GPU_CHIP_ID`, uche trap 0 and the A830 ray-tracing flag. Each vertex
+and fragment function uses `gfx_translate_stage_air` and
+`gfx_compile_native_stage` under the neutral single-sample profile. Visible
+function-table entries are recorded as SKIP. Each compile runs in a forked
+child with a 10 s timeout. The TSV records the function's stage, result,
+failing layer and error or, on success, the ir3 size and registers.
+`tools/run-direct-batch-compile.sh` builds the host tools when missing, runs
+SkyLight, QuartzCore, CoreImage and MPS in
 that order and writes `results/<name>.tsv` plus `results/all.tsv`; archives
 the AIR front end refuses (GPU binaries only) are recorded per file as SKIP.

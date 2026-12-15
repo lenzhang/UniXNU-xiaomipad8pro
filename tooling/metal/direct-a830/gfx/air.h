@@ -63,6 +63,11 @@ typedef int (*gfx_air_consumer)(void *, const struct gfx_air_stage *, const stru
 int gfx_translate_air(const uint8_t *, size_t, const uint8_t *, size_t, const char *, const char *,
                       const struct gfx_air_options *, gfx_air_consumer, void *, char *, size_t);
 
+/* Stage data is borrowed for the callback. Intended for host compile-only use. */
+typedef int (*gfx_air_stage_consumer)(void *, const struct gfx_air_stage *);
+int gfx_translate_stage_air(const uint8_t *, size_t, const char *, uint32_t stage,
+                            gfx_air_stage_consumer, void *, char *, size_t);
+
 #ifdef __cplusplus
 }
 #endif

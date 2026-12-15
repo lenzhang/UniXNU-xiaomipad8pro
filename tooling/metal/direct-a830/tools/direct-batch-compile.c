@@ -7,16 +7,11 @@
  * (the engine's compute entry) with the consumer calling
  * piano_direct_compile_air_spirv (chip PIANO_GPU_CHIP_ID, uche trap 0,
  * default threadgroup 32x1x1, no function-constant values, no links).
- * Vertex and fragment functions are paired with an in-house stub stage on
- * the opposite side (tools/stub-shaders.metal: position-only vertex,
- * constant-colour fragment) and compiled through
- * piano_render_cached_translate_air plus piano_render_compile_native with a
- * neutral pipeline description (one BGRA8Unorm colour attachment, no depth,
- * one sample, ordinary texture classes). The graphics front end
- * synthesises the vertex descriptor from the function's stage_in
- * attributes; failures that name a vertex attribute are annotated as
- * needing that synthesised descriptor. Every function runs in a forked
- * child with a 10 second timeout so one bad shader cannot stop the batch.
+ * Vertex and fragment functions use gfx_translate_stage_air and
+ * gfx_compile_native_stage under the neutral single-sample profile. The
+ * graphics front end synthesises the vertex descriptor from the function's
+ * stage_in attributes. Each stage runs in a forked child with a 10 second
+ * timeout so one bad shader cannot stop the batch.
  * One TSV line is written per function:
  *   metallib  function  stage  result  failing-layer  error  metrics
  */
@@ -35,35 +30,13 @@
 #include <sys/wait.h>
 #include <time.h>
 
-/* Exported by libpiano_a830_direct.dylib (the AIR crate, the render cache
- * and the graphics compiler): the same entries the Metal object layer
- * calls (c179 DirectMetal.inc / DirectCompute.inc / DirectRender.inc). */
 extern bool piano_air_functions(const void *bytes, size_t length, void *context,
                                 void (*visit)(void *, const uint8_t *, size_t, uint32_t));
-extern int piano_render_cached_translate_air(const uint8_t *vs, size_t vs_bytes,
-                                             const uint8_t *fs, size_t fs_bytes,
-                                             const char *vertex, const char *fragment,
-                                             const struct gfx_air_options *options,
-                                             gfx_air_consumer consume, void *context,
-                                             char *error, size_t capacity);
-extern struct gfx_native *piano_render_compile_native(const struct gfx_air_stage *vs,
-                                                      const struct gfx_air_stage *fs,
-                                                      const uint32_t xr[2],
-                                                      const char **error);
-
-/* Entry names from tools/stub-shaders.metal. */
-enum { STUB_VERTEX = 0, STUB_FRAGMENT = 1 };
-static const char *const stub_entries[2] = {"stub_vertex", "stub_fragment"};
-
-/* MTLPixelFormatBGRA8Unorm from the macOS Metal SDK headers. */
-enum { NEUTRAL_COLOR_FORMAT = 80 };
 
 static FILE *out;
 static const char *metallib_path;
 static uint8_t *lib_bytes;
 static size_t lib_len;
-static uint8_t *stub_bytes;
-static size_t stub_len;
 
 struct func_list {
    char **names;
@@ -126,6 +99,7 @@ static const char *classify(const char *message)
 }
 
 struct compile_ctx {
+   enum gfx_stage graphics_stage;
    bool failed;
    char message[2048];
    char metrics[256];
@@ -177,65 +151,46 @@ static int compile_compute(struct compile_ctx *ctx, const char *function,
    }
    return 0;
 }
-/* The graphics consumer: NIR -> ir3 for both stages through
- * piano_render_compile_native (ordinary texture classes, xr = {0, 0}),
- * reporting the ir3 size and register counts of all three variants. */
-static int gfx_consume(void *context, const struct gfx_air_stage *vs,
-                       const struct gfx_air_stage *fs)
+/* Compile the translated stage with the same import and ir3 passes as render. */
+static int gfx_consume(void *context, const struct gfx_air_stage *stage)
 {
    struct compile_ctx *ctx = context;
-   const uint32_t xr[2] = {0, 0};
    const char *error = NULL;
-   struct gfx_native *native = piano_render_compile_native(vs, fs, xr, &error);
+   struct gfx_native *native = gfx_compile_native_stage(ctx->graphics_stage, stage, &error);
    if (!native) {
       ctx->failed = true;
       snprintf(ctx->message, sizeof(ctx->message), "%s",
                error ? error : "graphics compile failed");
       return -1;
    }
-   const struct ir3_shader_variant *rvs = gfx_vertex(native, 0);
-   const struct ir3_shader_variant *bvs = gfx_vertex(native, 1);
-   const struct ir3_shader_variant *ps = gfx_fragment(native);
-   if (!rvs || !bvs || !ps) {
-      gfx_free_native(native);
-      ctx->failed = true;
-      snprintf(ctx->message, sizeof(ctx->message), "%s",
-               "graphics compile produced no variant");
-      return -1;
+   if (ctx->graphics_stage == GFX_VERTEX) {
+      const struct ir3_shader_variant *vs = gfx_vertex(native, 0);
+      const struct ir3_shader_variant *bin = gfx_vertex(native, 1);
+      snprintf(ctx->metrics, sizeof(ctx->metrics), "vs=%uB/%d/%d;bin_vs=%uB/%d/%d",
+               vs->info.size, vs->info.max_reg, vs->info.max_half_reg,
+               bin->info.size, bin->info.max_reg, bin->info.max_half_reg);
+   } else {
+      const struct ir3_shader_variant *fs = gfx_fragment(native);
+      snprintf(ctx->metrics, sizeof(ctx->metrics), "fs=%uB/%d/%d",
+               fs->info.size, fs->info.max_reg, fs->info.max_half_reg);
    }
-   snprintf(ctx->metrics, sizeof(ctx->metrics),
-            "vs=%uB/%d/%d;bin_vs=%uB/%d/%d;fs=%uB/%d/%d",
-            rvs->info.size, rvs->info.max_reg, rvs->info.max_half_reg,
-            bvs->info.size, bvs->info.max_reg, bvs->info.max_half_reg,
-            ps->info.size, ps->info.max_reg, ps->info.max_half_reg);
    gfx_free_native(native);
    return 0;
 }
 
-/* Compile one graphics stage against the stub on the opposite side. The
- * front end synthesises the vertex descriptor from the vertex function's
- * stage_in attributes; a failure that names such an attribute is annotated
- * as needing the synthesised descriptor. */
-static int compile_pair(struct compile_ctx *ctx, const char *function, uint32_t stage,
-                        const uint8_t *vs_bytes, size_t vs_len, const char *vs_entry,
-                        const uint8_t *fs_bytes, size_t fs_len, const char *fs_entry)
+static int compile_graphics(struct compile_ctx *ctx, const char *function, uint32_t stage)
 {
-   struct gfx_air_options options = {0};
-   options.samples = 1;
-   options.color_formats[0] = NEUTRAL_COLOR_FORMAT; /* BGRA8Unorm; no depth */
+   ctx->graphics_stage = stage == 1 ? GFX_VERTEX : GFX_FRAGMENT;
    char error[2048] = {0};
-   if (piano_render_cached_translate_air(vs_bytes, vs_len, fs_bytes, fs_len,
-                                          vs_entry, fs_entry, &options, gfx_consume, ctx,
-                                          error, sizeof(error))) {
-      const char *note = (stage == 1 && (strstr(ctx->failed ? ctx->message : error, "vertex attribute") ||
-                                         strstr(ctx->failed ? ctx->message : error, "graphics attribute") ||
-                                         strstr(ctx->failed ? ctx->message : error, "attribute location")))
+   if (gfx_translate_stage_air(lib_bytes, lib_len, function, ctx->graphics_stage,
+                               gfx_consume, ctx, error, sizeof(error))) {
+      const char *message = ctx->failed ? ctx->message : error;
+      const char *note = stage == 1 && (strstr(message, "vertex attribute") ||
+                                       strstr(message, "graphics attribute") ||
+                                       strstr(message, "attribute location"))
                          ? "needs-vertex-descriptor" : NULL;
-      if (ctx->failed) {
-         emit(function, stage_name(stage), "FAIL", classify(ctx->message), ctx->message, note);
-         return 1;
-      }
-      emit(function, stage_name(stage), "FAIL", "AIR->SPIR-V", error, note);
+      emit(function, stage_name(stage), "FAIL", ctx->failed ? classify(message) : "AIR->SPIR-V",
+           message, note);
       return 1;
    }
    return 0;
@@ -308,10 +263,8 @@ static void run_function(const char *name, uint32_t stage)
       int ok;
       switch (stage) {
       case 3: ok = compile_compute(ctx, name, stage, true); break;
-      case 1: ok = compile_pair(ctx, name, stage, lib_bytes, lib_len, name,
-                                stub_bytes, stub_len, stub_entries[STUB_FRAGMENT]); break;
-      case 2: ok = compile_pair(ctx, name, stage, stub_bytes, stub_len,
-                                stub_entries[STUB_VERTEX], lib_bytes, lib_len, name); break;
+      case 1:
+      case 2: ok = compile_graphics(ctx, name, stage); break;
       default:
          emit(name, stage_name(stage), "SKIP", "stage",
               "stage outside the batch driver's kernel/vertex/fragment set", NULL);
@@ -350,8 +303,8 @@ static void run_function(const char *name, uint32_t stage)
 
 int main(int argc, char **argv)
 {
-   if (argc != 4) {
-      fprintf(stderr, "usage: %s <input.metallib> <out.tsv> <stub.metallib>\n", argv[0]);
+   if (argc != 3) {
+      fprintf(stderr, "usage: %s <input.metallib> <out.tsv>\n", argv[0]);
       return 2;
    }
    metallib_path = argv[1];
@@ -361,9 +314,8 @@ int main(int argc, char **argv)
       return 1;
    }
    lib_bytes = read_file(argv[1], &lib_len);
-   stub_bytes = read_file(argv[3], &stub_len);
-   if (!lib_bytes || !stub_bytes) {
-      fprintf(stderr, "cannot read input or stub metallib\n");
+   if (!lib_bytes) {
+      fprintf(stderr, "cannot read input metallib\n");
       return 1;
    }
    fputs("metallib\tfunction\tstage\tresult\tlayer\terror\tmetrics\n", out);

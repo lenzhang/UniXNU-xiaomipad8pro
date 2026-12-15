@@ -10,7 +10,7 @@
 #
 # Writes results/<name>.tsv per metallib and concatenates every row into
 # results/all.tsv (one header). Order: SkyLight, QuartzCore, CoreImage,
-# MPS. Builds the host tools and the stub pair when they are missing.
+# MPS. Builds the host tools when they are missing.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../../.." && pwd)
@@ -20,20 +20,11 @@ build="$out/$arch"
 driver="$build/src/piano-direct-a830/piano-direct-batch-compile"
 raw=${DIRECT_FIRST_RAW:?set DIRECT_FIRST_RAW to the extracted IPSW root}
 results=${DIRECT_FIRST_RESULTS:?set DIRECT_FIRST_RESULTS to the TSV output directory}
-stub="$out/stub-shaders.metallib"
-
 if [ ! -x "$driver" ]; then
   echo "== building the host tools ($arch)" >&2
-  DIRECT_A830_MESA_GIT="$out/mesa.git" DIRECT_A830_ARCH="$arch" \
+  DIRECT_A830_ARCH="$arch" \
     "$root/tooling/metal/direct-a830/build.sh" >&2
   ninja -C "$build" src/piano-direct-a830/piano-direct-batch-compile >&2
-fi
-
-if [ ! -f "$stub" ] || [ "$here/stub-shaders.metal" -nt "$stub" ]; then
-  echo "== building the stub pair" >&2
-  xcrun -sdk macosx metal -std=metal3.1 -mmacosx-version-min=14.0 \
-    -c "$here/stub-shaders.metal" -o "$out/stub-shaders.air"
-  xcrun -sdk macosx metallib "$out/stub-shaders.air" -o "$stub"
 fi
 
 inputs=()
@@ -71,7 +62,7 @@ for entry in ${inputs[@]+"${inputs[@]}"}; do
   fi
   tsv="$results/$name.tsv"
   echo "== $name: $path" >&2
-  "$driver" "$path" "$tsv" "$stub"
+  "$driver" "$path" "$tsv"
   tail -n +2 "$tsv" >> "$results/all.tsv"
   ok=$(awk -F '\t' '$4 == "OK"' "$tsv" | wc -l | tr -d ' ')
   fail=$(awk -F '\t' '$4 == "FAIL"' "$tsv" | wc -l | tr -d ' ')

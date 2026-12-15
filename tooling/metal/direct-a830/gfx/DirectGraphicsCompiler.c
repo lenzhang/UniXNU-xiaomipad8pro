@@ -392,9 +392,9 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
     return nir;
 }
 
-struct gfx_native *
-gfx_compile_native(const struct gfx_air_stage *vs, const struct gfx_air_stage *fs,
-                   const uint64_t xr[2], const char **error)
+static struct gfx_native *
+compile_native(const struct gfx_air_stage *const air[2], const uint64_t xr[2],
+               const char **error)
 {
     struct gfx_native *native = calloc(1, sizeof(*native));
     if (!native) {
@@ -419,8 +419,9 @@ gfx_compile_native(const struct gfx_air_stage *vs, const struct gfx_air_stage *f
         free(native);
         return NULL;
     }
-    const struct gfx_air_stage *air[] = {vs, fs};
     for (unsigned i = 0; i < ARRAY_SIZE(native->stages); ++i) {
+        if (!air[i])
+            continue;
         struct gfx_native_stage *target = &native->stages[i];
         target->data.idx = -1;
         nir_shader *nir = import_stage(native, i, air[i], xr[i], error);
@@ -465,6 +466,24 @@ gfx_compile_native(const struct gfx_air_stage *vs, const struct gfx_air_stage *f
         }
     }
     return native;
+}
+
+struct gfx_native *
+gfx_compile_native(const struct gfx_air_stage *vs, const struct gfx_air_stage *fs,
+                   const uint64_t xr[2], const char **error)
+{
+    const struct gfx_air_stage *air[] = {vs, fs};
+    return compile_native(air, xr, error);
+}
+
+struct gfx_native *
+gfx_compile_native_stage(enum gfx_stage stage, const struct gfx_air_stage *input,
+                         const char **error)
+{
+    const struct gfx_air_stage *air[2] = {0};
+    const uint64_t xr[2] = {0, 0};
+    air[stage] = input;
+    return compile_native(air, xr, error);
 }
 
 void

@@ -23,6 +23,8 @@ struct gfx_native;
 struct gfx_native *gfx_compile_native(const struct gfx_air_stage *,
                                       const struct gfx_air_stage *, const uint64_t xr[2],
                                       const char **error);
+struct gfx_native *gfx_compile_native_stage(enum gfx_stage, const struct gfx_air_stage *,
+                                            const char **error);
 void gfx_free_native(struct gfx_native *);
 const struct fd_dev_info *gfx_device(const struct gfx_native *);
 const struct ir3_shader_variant *gfx_vertex(const struct gfx_native *, int binning);
