@@ -7,7 +7,7 @@
 
 const void *piano_render_cache_read(size_t *length);
 void piano_render_cache_write(const void *data, size_t length);
-void piano_render_cache_miss(void);
+bool piano_render_cache_miss(void);
 struct gfx_native *piano_render_compile_native(const struct gfx_air_stage *vs,
                                                const struct gfx_air_stage *fs,
                                                const uint64_t xr[2], const char **error);
@@ -157,7 +157,10 @@ piano_render_compile_native(const struct gfx_air_stage *vs, const struct gfx_air
             return native;
     }
 
-    piano_render_cache_miss();
+    if (!piano_render_cache_miss()) {
+        *error = "Direct render binary archive native artifact is unavailable";
+        return NULL;
+    }
     struct gfx_native *native = gfx_compile_native(vs, fs, xr, error);
     if (native)
         store(native);

@@ -417,19 +417,22 @@ native code and storage fallbacks. After an arm64 host test build, run
 process-restart and memory trials. It times the real compiler and mock BO
 uploads using the built fixtures and two generated branching SPIR-V modules.
 
-The Direct Metal device (c179/direct) implements `MTLResidencySet` as pure
-bookkeeping: Direct pins sysmem and BO allocations at creation and keeps every
-resource wired for the life of the device, so queue `add`/`removeResidencySet`
-and command-buffer `useResidencySet` declarations are accepted no-ops, while the
-set itself keeps Metal's pending-add and pending-remove commit semantics for
-membership and the footprint measured at the last commit. The device also
-implements `MTLBinaryArchive`, which never holds Apple GPU binaries: adding
-pipeline functions compiles them through Direct's normal pipeline path so this
-on-disk cache holds the real code, and `serializeToURL:` writes a small manifest
-of function names and SHA-256 digests of the library bytes that a later load
-re-warms through the same cache. Pipeline descriptors accept `binaryArchives`,
-and `MTLPipelineOptionFailOnBinaryArchiveMiss` succeeds only when one of the
-supplied archives contains the pipeline's functions.
+Direct tracks `MTLResidencySet` membership and measures its footprint at each
+commit. Membership queries include pending additions and report removals after
+commit. Queues retain attached sets and each submitted command buffer keeps its
+declared sets and a snapshot of the queue's attachments through retirement.
+`requestResidency` and `endResidency` leave the pinned sysmem and BO mappings alone.
+
+`MTLBinaryArchive` records Direct shader-cache keys for render pipelines and for
+the compute pipeline information available before dispatch. Direct specializes
+compute binaries for the threadgroup sizes supplied at dispatch. Standalone
+visible or intersection functions return an `NSError` because Direct compiles
+them as part of linked pipelines. `serializeToURL:` writes the keys as a local
+cache manifest. With `MTLPipelineOptionFailOnBinaryArchiveMiss`, pipeline creation
+requires both a listed key for the exact compile inputs and a usable cache
+artifact. Restarts can reuse archives while the matching shader cache entries
+remain available. A stale entry or an older function-only manifest reports an
+error. Pipeline creation without the miss option can compile on demand.
 
 Large nonoverlapping dword copies use CP_MEMCPY packets of at most 1 MiB.
 Directional copies preserve overlap ordering. The encoder still requires

@@ -8,7 +8,7 @@ namespace piano::a830::artifact {
 
 // Translation and pipeline queries have separate key namespaces. Their
 // payloads use the same checksummed container as native binaries.
-inline void store_payload(DirectShaderCache& cache, const DirectShaderKey& key, std::span<std::byte> bytes)
+inline bool store_payload(DirectShaderCache& cache, const DirectShaderKey& key, std::span<std::byte> bytes)
 {
     piano_direct_shader envelope{};
     envelope.binary = bytes.data();
@@ -16,7 +16,7 @@ inline void store_payload(DirectShaderCache& cache, const DirectShaderKey& key, 
     envelope.local[0] = envelope.local[1] = envelope.local[2] = 1;
     envelope.subgroup_size = 64;
     envelope.region_offset = UINT32_MAX;
-    cache.store(key, envelope);
+    return cache.store(key, envelope);
 }
 
 // The AIR result must survive specialization after a disk hit. Serialize the

@@ -4,6 +4,7 @@
 #include "../cache/Artifact.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -151,6 +152,10 @@ extern "C" int piano_render_cached_translate_air(
         // A malformed/unavailable cache entry follows normal AIR translation.
     }
     active_cache->native = {};
+    if (active_cache->require_hit) {
+        std::snprintf(error, capacity, "Direct render binary archive artifact is unavailable");
+        return -1;
+    }
     active_cache->translated = true;
     Callback callback{consume, context};
     return piano_render_translate_air(vs, vs_bytes, fs, fs_bytes, vertex, fragment, options,
@@ -165,10 +170,13 @@ extern "C" const void* piano_render_cache_read(size_t* length) noexcept
     return active_cache->native.data();
 }
 
-extern "C" void piano_render_cache_miss() noexcept
+extern "C" bool piano_render_cache_miss() noexcept
 {
+    if (active_cache && active_cache->require_hit)
+        return false;
     if (active_cache)
         active_cache->compiled = true;
+    return true;
 }
 
 extern "C" void piano_render_cache_write(const void* bytes, size_t length) noexcept

@@ -21,6 +21,7 @@ public:
     void publish() noexcept;
 
     const bool native_only;
+    bool require_hit = false;
     bool compiled = false, translated = false;
     std::vector<std::byte> air, compiled_native;
     std::span<const std::byte> native;

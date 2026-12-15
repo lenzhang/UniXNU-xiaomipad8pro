@@ -17,6 +17,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -80,6 +81,13 @@ struct DirectShaderKeyInput {
 struct DirectShaderKey {
     std::array<uint8_t, 32> bytes{};
     bool operator==(const DirectShaderKey&) const = default;
+};
+
+// Archive lookups use the same keys as compilation. With a matcher, an
+// unlisted key or a missing artifact fails before compilation.
+struct DirectShaderArchiveAccess {
+    std::function<bool(const DirectShaderKey&)> contains;
+    DirectShaderKey* recorded = nullptr;
 };
 
 // nullopt for input the compiler refuses: duplicate specialization IDs or no build tag.
