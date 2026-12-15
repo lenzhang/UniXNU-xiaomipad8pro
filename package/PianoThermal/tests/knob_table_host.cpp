@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // c++ -std=c++20 -O2 -Wall -Wextra -Werror knob_table_host.cpp -o /tmp/knob_table_host && /tmp/knob_table_host
 #include "../CpuKnobs.h"
+#include "../Cluster.h"
 #include <assert.h>
 #include <string.h>
 
@@ -114,9 +115,45 @@ static void checkFirstFullOppTick()
   assert(poll.reads == 2 && poll.limit.khz(1) == 1401600);
 }
 
+static void checkPerfMaxTableWriteDuringTick()
+{
+  using namespace pianothermal;
+  static Table table(kCpuKnobs);
+  table.select(PowerState::acStrong);
+  PerfMaxLease lease;
+  lease.permit(PerfMaxLease::awake, true);
+  bool pending = false;
+  uint32_t revision = 0;
+  const auto finishTick = [&](uint32_t hotC, uint32_t snapshotRevision, uint64_t nowMs) {
+    const auto trips = cpuJunctionTrips({}, hotC, true, 0);
+    const auto &sensor = kMap[1].sensors[kMap[1].cpuFirst];
+    constexpr int32_t temperature = 1000;
+    const ThermalInput thermal{true, temperature - sensorHot(sensor, trips),
+                               temperature - sensorRelease(sensor, trips), false, temperature};
+    lease.updateGuard(true, false, false, thermal, thermal);
+    if (pending && snapshotRevision == revision && lease.set(table.effective(perfMax), nowMs)) pending = false;
+    return thermal.hotExcessDeci;
+  };
+
+  const uint32_t hotBefore = table.effective(hot);
+  const uint32_t revisionBefore = revision;
+  assert(hotBefore == 105 && !table.effective(perfMax));
+  // A single table write lands after the snapshot and before admission.
+  assert(table.replace("hot=95 perf_max=60"));
+  ++revision;
+  pending = true;
+  assert(finishTick(hotBefore, revisionBefore, 100) == -50);
+  assert(pending && !lease.active(100));
+
+  assert(finishTick(table.effective(hot), revision, 105) == 50);
+  assert(!pending && lease.active(105));
+  assert(lease.active(60104) && !lease.active(60105));
+}
+
 int main()
 {
   checkRows();
   checkStates();
   checkFirstFullOppTick();
+  checkPerfMaxTableWriteDuringTick();
 }

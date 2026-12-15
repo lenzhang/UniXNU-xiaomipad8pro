@@ -843,6 +843,7 @@ struct sysctl_oid gSchedOid, gSchedutilOid;
 
 struct sysctl_oid gKnobTableOid, gKnobAutoOid;
 bool gPerfMaxTablePending;
+uint32_t gCpuKnobRevision;
 
 uint32_t *const gCpuKnobSlots[] = {&gCpuHotC, &gLaunchClamp, &gPerfTickMs, &gSchedutil, &gFullopp};
 static_assert(sizeof gCpuKnobSlots / sizeof gCpuKnobSlots[0] == knobs::perfMax);
@@ -851,6 +852,7 @@ static_assert(sizeof gCpuKnobSlots / sizeof gCpuKnobSlots[0] == knobs::perfMax);
 // callbacks use their original atomic and never acquire this lock.
 void applyCpuKnobs()
 {
+  ++gCpuKnobRevision;
   const bool disable = __atomic_load_n(&gSchedutil, __ATOMIC_ACQUIRE) && !gCpuKnobs.effective(knobs::schedutil);
   for (unsigned i = 0; i < knobs::perfMax; ++i)
     __atomic_store_n(gCpuKnobSlots[i], gCpuKnobs.effective(i), __ATOMIC_RELEASE);
@@ -867,7 +869,7 @@ void applyPerfMaxDefault()
 }
 
 struct CpuKnobSnapshot {
-  uint32_t hot, tickMs;
+  uint32_t hot, tickMs, revision;
   bool fullopp, launchClamp, schedutil;
 };
 
@@ -890,7 +892,7 @@ struct CpuKnobSnapshot {
         if (before[i] != gCpuKnobs.effective(i))
           at = catf(changes, sizeof changes, at, " %s=%u", knobs::kCpuKnobs[i].name, gCpuKnobs.effective(i));
     }
-    result = {gCpuKnobs.effective(knobs::hot), gCpuKnobs.effective(knobs::perfTickMs),
+    result = {gCpuKnobs.effective(knobs::hot), gCpuKnobs.effective(knobs::perfTickMs), gCpuKnobRevision,
               gCpuKnobs.effective(knobs::fullopp) != 0, gCpuKnobs.effective(knobs::launchClamp) != 0,
               gCpuKnobs.effective(knobs::schedutil) != 0};
   }
@@ -1646,6 +1648,7 @@ class PianoThermal : public IOService {
   };
   struct CpuControlInputs {
     uint64_t inputNs, loadWindowNs;
+    uint32_t knobRevision;
     bool slow, sensorsDue, critical, walt;
   };
   struct CpuRequest {
@@ -1666,7 +1669,7 @@ class PianoThermal : public IOService {
   void cpuUpdateSkin(bool perfMode, bool fullNow, bool envOn, bool clampNow, perf::Scene scene);
   void cpuConfigureDomain(unsigned d, const CpuDomainPolicy &config);
   void cpuJunctionInputs(const Monitor &m, CpuDomainPolicy &config, bool critical);
-  void cpuUpdatePerfMax(CpuDomainPolicy &config, uint64_t nowMs, bool critical);
+  void cpuUpdatePerfMax(CpuDomainPolicy &config, uint64_t nowMs, const CpuControlInputs &inputs);
   void cpuPowerReport(const CpuDomainPolicy &config, bool batteryStrict, unsigned packRung);
   void cpuTick(const Monitor &m, bool slow, bool loadTick, bool sensorsDue, uint64_t loadWindowNs);
   void cpuApply(unsigned d, unsigned want, uint64_t now, unsigned ceiling, bool reassert = false);
@@ -3214,17 +3217,19 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   config.clampNow = clampNow;
   config.latchHolds = latchHolds;
   config.loadTick = loadTick;
-  cpuControl(m, config, in, selection, {inputNs, loadWindowNs, slow, sensorsDue, critical, waltNow});
+  cpuControl(m, config, in, selection, {inputNs, loadWindowNs, knobsNow.revision, slow, sensorsDue, critical, waltNow});
 }
 
-[[clang::noinline]] void PianoThermal::cpuUpdatePerfMax(CpuDomainPolicy &config, uint64_t nowMs, bool critical)
+[[clang::noinline]] void PianoThermal::cpuUpdatePerfMax(CpuDomainPolicy &config, uint64_t nowMs, const CpuControlInputs &inputs)
 {
   const bool settable = domainOk_[0] && domainOk_[1] && domain_[0].canSet && domain_[1].canSet;
-  gPerfMax.updateGuard(settable, critical, batteryGuard_.level() == perf::BatteryHeat::critical,
+  gPerfMax.updateGuard(settable, inputs.critical, batteryGuard_.level() == perf::BatteryHeat::critical,
                        config.thermal[0], config.thermal[1]);
   {
     pianoknobctl::Lock lock(gCpuKnobLock);
-    if (gPerfMaxTablePending && gPerfMax.set(gCpuKnobs.effective(knobs::perfMax), nowMs)) gPerfMaxTablePending = false;
+    // A pending table lease needs junction inputs from the same knob revision.
+    if (gPerfMaxTablePending && inputs.knobRevision == gCpuKnobRevision &&
+        gPerfMax.set(gCpuKnobs.effective(knobs::perfMax), nowMs)) gPerfMaxTablePending = false;
     config.perfMax = gPerfMax.active(nowMs);
   }
   maxOptions_.bits = __atomic_load_n(&gPerfMaxOptions, __ATOMIC_ACQUIRE);
@@ -3377,7 +3382,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   const auto now = config.now;
   const uint64_t nowMs = now / 1000000ull;
   cpuJunctionInputs(m, config, critical);
-  cpuUpdatePerfMax(config, nowMs, critical);
+  cpuUpdatePerfMax(config, nowMs, inputs);
   cpuThermalLimits(config, inputs);
   const auto power = config.power;
   const auto &busy = config.busy;
