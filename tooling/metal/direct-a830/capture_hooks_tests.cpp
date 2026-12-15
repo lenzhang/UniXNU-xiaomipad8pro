@@ -352,12 +352,13 @@ int spawn_self(const char* exe, const std::vector<std::string>& args,
 }
 
 // Child mode 1: run mock compile + submit with unset env; print allocations and dwords.
-void child_unset(const fs::path& metallib_path)
+void child_unset(const fs::path& metallib_path, const fs::path& dir)
 {
+    const auto air = read_bytes(metallib_path);
+    fs::current_path(dir);
     MockPm4Stats stats;
     Engine engine(make_counting_mock({.cached_coherent = true}, stats),
                   {UINT64_C(0x101000000), 128 << 20});
-    const auto air = read_bytes(metallib_path);
     auto pipe = engine.compile_air(air, "vector_add", {64, 1, 1});
     auto a = engine.allocate(80 * sizeof(float));
     auto b = engine.allocate(80 * sizeof(float));
@@ -365,6 +366,9 @@ void child_unset(const fs::path& metallib_path)
     const std::array<Binding, 3> bindings{{{0, a, 0, a.size()}, {1, b, 0, b.size()}, {2, out, 0, out.size()}}};
     auto fence = engine.dispatch_threads(pipe, bindings, {80, 1, 1});
     CHECK(engine.wait(fence));
+    // Baseline for the two-region vector_add fixture without instrumentation.
+    CHECK(engine.cache_stats().allocations == 23);
+    CHECK(stats.dwords == 156 && stats.ibs == 1);
     std::cout << engine.cache_stats().allocations << ' ' << stats.dwords << ' ' << stats.ibs << '\n';
 }
 
@@ -615,9 +619,9 @@ void orchestrate(const char* exe, const fs::path& metallib_path, const fs::path&
     const fs::path unset_dir = root / "unset";
     fs::create_directories(unset_dir);
     std::string unset_out, empty_out;
-    CHECK(spawn_self(exe, {"child-unset", metallib_path.string()},
+    CHECK(spawn_self(exe, {"child-unset", metallib_path.string(), unset_dir.string()},
                      {{"PIANO_DIRECT_SHADER_CACHE", "0"}}, clean_env, &unset_out) == 0);
-    CHECK(spawn_self(exe, {"child-unset", metallib_path.string()},
+    CHECK(spawn_self(exe, {"child-unset", metallib_path.string(), unset_dir.string()},
                      {{"PIANO_DIRECT_SHADER_CACHE", "0"},
                       {"PIANO_DIRECT_DUMP_ISA", ""},
                       {"PIANO_DIRECT_RD_DUMP", ""}}, clean_env, &empty_out) == 0);
@@ -803,8 +807,8 @@ int main(int argc, char** argv)
             CHECK(argc == 4);
             orchestrate(argv[0], argv[2], argv[3]);
         } else if (mode == "child-unset") {
-            CHECK(argc == 3);
-            child_unset(argv[2]);
+            CHECK(argc == 4);
+            child_unset(argv[2], argv[3]);
         } else if (mode == "child-capture") {
             CHECK(argc == 5);
             child_capture(argv[2], argv[3], argv[4]);
