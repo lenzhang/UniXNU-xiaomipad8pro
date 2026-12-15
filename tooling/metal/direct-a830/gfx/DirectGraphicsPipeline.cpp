@@ -515,6 +515,7 @@ struct DirectGraphicsPipeline::Impl {
     TextureClasses mask{};
     LinkedPass render, bin;
     uint32_t samples = 1;
+    uint32_t input_attachments = 0;
     std::exception_ptr exception;
     const char* compile_error = nullptr;
 
@@ -543,9 +544,12 @@ struct DirectGraphicsPipeline::Impl {
                 stage.bindings = air.bindings;
                 stage.writes = air.writes;
                 stage.descriptors = air.heap_slots;
-                for (const auto& r : stage.resources)
+                for (const auto& r : stage.resources) {
                     if ((r.kind == GFX_TEXTURE || r.kind == GFX_COMBINED) && r.texture < GFX_TEXTURE_SLOTS)
                         self.mask[i] |= 3u << (2 * r.texture);
+                    if (i == GFX_FRAGMENT && r.kind == GFX_INPUT_ATTACHMENT && r.texture < GFX_COLOR_SLOTS)
+                        self.input_attachments |= 1u << r.texture;
+                }
             }
             if (self.mask != TextureClasses{}) {
                 for (unsigned i = 0; i < source.size(); ++i) {
@@ -632,6 +636,7 @@ DirectGraphicsPipeline DirectGraphicsPipeline::specialize_textures(TextureClasse
     auto impl = std::make_shared<Impl>();
     impl->samples = impl_->samples;
     impl->stages = impl_->stages;
+    impl->input_attachments = impl_->input_attachments;
     impl->mask = impl_->mask;
     const auto vs = (*impl->stages)[GFX_VERTEX].compiler_input();
     const auto fs = (*impl->stages)[GFX_FRAGMENT].compiler_input();
@@ -694,6 +699,8 @@ std::span<const uint8_t> DirectGraphicsPipeline::constant_blob(Program program) 
 }
 
 bool DirectGraphicsPipeline::can_bin() const { return !(*impl_->stages)[GFX_VERTEX].writes; }
+
+uint32_t DirectGraphicsPipeline::input_attachment_mask() const { return impl_->input_attachments; }
 
 StageUpload DirectGraphicsPipeline::prepare(Program program, const StageBindings& bindings) const
 {
@@ -855,8 +862,13 @@ std::vector<uint32_t> DirectGraphicsPipeline::emit(Pass pass, const ResidentStag
         collect(scratch, resident.private_memory, private_total(shader, info), 32, "private memory");
     };
     verify(GFX_VERTEX, vs, vertex);
-    if (fs)
+    const unsigned input_count = fs ? std::bit_width(impl_->input_attachments) : 0;
+    if (fs) {
         verify(GFX_FRAGMENT, *fs, fragment);
+        require_range(fragment.input_attachments, input_count * heap_stride, heap_stride, "input attachments");
+        if (input_count)
+            immutable.push_back({fragment.input_attachments.iova, input_count * heap_stride});
+    }
 
     if (fs && overlaps({vertex.binary.iova, vs.info.size}, {fragment.binary.iova, fs->info.size}))
         throw std::invalid_argument("graphics shader binaries overlap");
@@ -902,6 +914,14 @@ std::vector<uint32_t> DirectGraphicsPipeline::emit(Pass pass, const ResidentStag
         shader_state(w, *fs, info, fragment);
         stage_data(w, false, *fs, fragment, gfx_data_words(impl_->native.get(), GFX_FRAGMENT),
                    gfx_data_slot(impl_->native.get(), GFX_FRAGMENT));
+        if (input_count) {
+            const auto base = fragment.input_attachments.iova;
+            w.packet(CP_LOAD_STATE6_FRAG, {CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
+                     CP_LOAD_STATE6_0_STATE_SRC(SS6_INDIRECT) | CP_LOAD_STATE6_0_STATE_BLOCK(SB6_FS_TEX) |
+                     CP_LOAD_STATE6_0_NUM_UNIT(input_count), uint32_t(base), uint32_t(base >> 32)});
+            w.reg(pack_A6XX_SP_PS_TEXMEMOBJ_BASE({.qword = base}));
+            w.reg(A6XX_SP_PS_TSIZE(input_count));
+        }
     } else {
         w.reg(A6XX_SP_PS_CONFIG(0));
         w.reg(SP_PS_CONST_CONFIG(A8XX, 0));

@@ -11,12 +11,12 @@ extern "C" {
 enum gfx_stage { GFX_VERTEX, GFX_FRAGMENT };
 enum gfx_resource_kind { GFX_BUFFER, GFX_BLOB, GFX_TEXTURE, GFX_SAMPLER, GFX_COMBINED,
                          GFX_ARGUMENTS, GFX_IMAGE_IDS, GFX_SAMPLER_IDS,
-                         GFX_IMAGE_HEAP, GFX_SAMPLER_HEAP };
+                         GFX_IMAGE_HEAP, GFX_SAMPLER_HEAP, GFX_INPUT_ATTACHMENT };
 enum gfx_word_kind { GFX_ZERO, GFX_BASE_VERTEX_INSTANCE, GFX_TEXTURE_LEVELS, GFX_SAMPLER_WORD,
                      GFX_TEXTURE_ALPHA, GFX_TEXTURE_SWIZZLE, GFX_TEXTURE_FORMAT,
                      GFX_ROOT_ADDRESS, GFX_STATUS_ADDRESS, GFX_GUEST_BASE };
 enum { GFX_UNUSED = UINT32_MAX, GFX_PUSH_DWORDS = 32, GFX_BUFFER_SLOTS = 31,
-       GFX_TEXTURE_SLOTS = 16, GFX_MAX_UBO_DWORDS = 16383 * 4 };
+       GFX_TEXTURE_SLOTS = 16, GFX_COLOR_SLOTS = 8, GFX_MAX_UBO_DWORDS = 16383 * 4 };
 
 struct gfx_air_options {
     uint32_t samples;
@@ -26,7 +26,7 @@ struct gfx_air_options {
 
 struct gfx_air_resource {
     uint32_t set, binding, kind;
-    uint32_t buffer, texture, sampler, sampler_word;
+    uint32_t buffer, texture, sampler, sampler_word; /* texture is the MRT index for an input attachment. */
     uint32_t heap_index;
     float min_lod, max_lod, lod_bias;
     uint32_t anisotropy;

@@ -123,6 +123,7 @@ struct ResidentStage {
     GpuRange data;
     GpuRange descriptors;
     GpuRange private_memory;
+    GpuRange input_attachments;
 };
 
 struct DrawState {
@@ -150,6 +151,7 @@ public:
     std::span<const uint8_t> constant_blob(Program program) const;
     StageUpload prepare(Program program, const StageBindings& bindings) const;
     bool can_bin() const;
+    uint32_t input_attachment_mask() const;
 
     // Returns pipeline state for the caller's binning_ib or draw_ib. Append
     // fetch state and the draw command in the same IB. The selected pass must

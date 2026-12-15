@@ -214,6 +214,16 @@ lower_texture(nir_builder *b, nir_instr *instr, void *state)
         nir_deref_instr *root = indexed ? nir_deref_instr_parent(deref) : deref;
         if (root && root->deref_type == nir_deref_type_var)
             resource = find_resource(lower->air, root->var->data.descriptor_set, root->var->data.binding);
+        if (!sampler && !indexed && resource && resource->kind == GFX_INPUT_ATTACHMENT &&
+            resource->texture < GFX_COLOR_SLOTS &&
+            (tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS || tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS_MS)) {
+            /* Turnip places subpass reads in the non-bindless FS texture table. */
+            nir_src_rewrite(&tex->src[i].src, nir_imm_int(b, resource->texture));
+            tex->src[i].src_type = nir_tex_src_texture_offset;
+            BITSET_SET(b->shader->info.textures_used, resource->texture);
+            found = true;
+            continue;
+        }
         const unsigned expected = indexed ? (sampler ? GFX_SAMPLER_HEAP : GFX_IMAGE_HEAP) :
                                             (sampler ? GFX_SAMPLER : GFX_TEXTURE);
         if (!resource || (resource->kind != expected && (indexed || resource->kind != GFX_COMBINED))) {
@@ -345,6 +355,10 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
         *error = "graphics SPIR-V uses an unsupported memory or resource mode";
         ralloc_free(nir);
         return NULL;
+    }
+    if (stage == GFX_FRAGMENT) {
+        const nir_input_attachment_options attachments = {0};
+        NIR_PASS(_, nir, nir_lower_input_attachments, &attachments);
     }
 
     NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const, nir_address_format_32bit_offset);
