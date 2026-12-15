@@ -79,9 +79,8 @@
                     throw std::runtime_error("Direct GPU rejected BVH input");
                 scene->placement->completed = scene->structure;
             } catch (...) {
-                gDirectDeviceState->lost = gpu.has_unretired_work();
-                if (gDirectDeviceState->lost)
-                    gDirectDeviceState->backend->transport->abandon();
+                if (gpu.has_unretired_work())
+                    directLoseDevice();
                 throw;
             }
         } copy]];

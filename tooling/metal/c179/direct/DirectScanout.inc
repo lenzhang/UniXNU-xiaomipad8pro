@@ -96,9 +96,9 @@ void serveScanout(const NGPMode& mode)
                         result = kIOReturnSuccess;
                     } catch (const std::exception& error) {
                         fprintf(stderr, "native-metal direct: scanout: %s\n", error.what());
-                        unretired = gDirectDeviceState->lost = compute.has_unretired_work();
+                        unretired = compute.has_unretired_work();
                         if (unretired)
-                            gDirectDeviceState->backend->transport->abandon();
+                            directLoseDevice();
                     }
                 });
                 if (unretired)
