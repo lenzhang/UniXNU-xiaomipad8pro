@@ -140,10 +140,13 @@ static void timed_submissions(std::span<const uint32_t> spirv)
     batch.dispatches.push_back({.pipeline = pipeline, .groups = {1, 1, 1}});
     for (unsigned i = 0; i < 3; ++i)
         batch.dispatches.front().bindings.push_back({i, engine.allocate(16), 0, 16});
+    timing::EndpointRecords endpoints;
+    static_assert(noexcept(endpoints.append(timing::TimedSubmission{})));
     std::array<timing::TimedSubmission, 3> submissions;
     for (auto& submission : submissions) {
         submission = timing::submit(engine, batch.dispatches, batch.blits, 0);
         CHECK(submission.fence && submission.timing && !timing::timestamps(submission));
+        endpoints.append(submission);
     }
     CHECK(engine.wait(submissions.back().fence));
     uint64_t previous = 0;
@@ -157,6 +160,9 @@ static void timed_submissions(std::span<const uint32_t> spirv)
     const auto first = timing::timestamps(submissions.front());
     const auto last = timing::timestamps(submissions.back());
     CHECK(first && last && first->begin <= last->end && last->host_end >= first->host_end);
+    CHECK(endpoints.first.timing == submissions.front().timing && endpoints.last.timing == submissions.back().timing);
+    endpoints.append({});
+    CHECK(endpoints.last.timing == submissions.back().timing);
     CHECK(timing::counter_frequency == 19'200'000);
     const auto tick = timing::mock_counter_now();
     CHECK(tick && timing::mock_counter_now() >= tick && timing::mach_seconds(last->host_end) > 0);

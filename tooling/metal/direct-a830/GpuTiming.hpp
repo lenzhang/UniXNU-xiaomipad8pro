@@ -49,6 +49,19 @@ TimedSubmission submit(Engine&, std::span<const Engine::Batch::Dispatch>,
                        std::span<const Engine::Batch::Blit>, size_t first_dispatch);
 std::optional<SubmissionTimes> timestamps(const TimedSubmission&);
 
+struct EndpointRecords {
+    TimedSubmission first, last;
+
+    void append(const TimedSubmission& submission) noexcept
+    {
+        if (!submission.timing)
+            return;
+        if (!first.timing)
+            first = submission;
+        last = submission;
+    }
+};
+
 struct Shader {
     uint64_t hash;
     uint32_t units, regs, shared;
