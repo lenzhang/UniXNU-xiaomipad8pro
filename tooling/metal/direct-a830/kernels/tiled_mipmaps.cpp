@@ -8,10 +8,10 @@ namespace piano::a830 {
 
 Pipeline compile_tiled_mipmaps(Engine& engine)
 {
-    alignas(4) static constexpr unsigned char air[] = {
-#include "tiled_mipmaps_air.h"
+    alignas(4) static constexpr unsigned char library[] = {
+#include "tiled_mipmaps_metallib.h"
     };
-    return engine.compile_air(std::as_bytes(std::span(air)), "tiled_mipmaps", {8, 8, 1});
+    return engine.compile_air(std::as_bytes(std::span(library)), "tiled_mipmaps", {8, 8, 1});
 }
 
 Engine::Batch tiled_mipmaps(Engine& engine, const Pipeline& pipeline,
