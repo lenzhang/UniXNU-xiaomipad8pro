@@ -2118,6 +2118,22 @@ int sysctlGpuBusy(struct sysctl_oid *,void *,int,struct sysctl_req *req)
     const int ge=SYSCTL_OUT(req,gap,size_t(g)<sizeof gap?size_t(g)+1:sizeof gap);
     if(ge)return ge;
   }
+  /* fix-waitfence-export-1216: the WaitFence round trip split from the GPU execution on a third line (native_adreno_wait_split,
+   * counted by the publish shell since boot: Adreno830Status.h). Relaxed reads, no lock, nothing per call. The buffer above serves
+   * again (its SYSCTL_OUT has returned), for this handler stays at the kext build's 384-byte frame cap. */
+  const int wn=snprintf(line,sizeof line,
+      "waitsplit: calls %llu fast_hits %llu sleep_sum_us %llu sleep_max_us %llu notice_sum_us %llu notice_max_us %llu\n",
+      (unsigned long long)__atomic_load_n(&native_adreno_wait_split[0],__ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&native_adreno_wait_split[1],__ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&native_adreno_wait_split[2],__ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&native_adreno_wait_split[3],__ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&native_adreno_wait_split[4],__ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&native_adreno_wait_split[5],__ATOMIC_RELAXED));
+  if(wn<=0)return EIO;
+  {
+    const int we=SYSCTL_OUT(req,line,size_t(wn)<sizeof line?size_t(wn)+1:sizeof line);
+    if(we)return we;
+  }
   const NativeAdrenoSurfaceFenceStats &sf=native_adreno_surface_fence_table.stats;
   PianoTemporary<char[256]> surfStorage;   // off the stack: the kext build caps frames at 384 bytes
   if(!surfStorage)return ENOMEM;
