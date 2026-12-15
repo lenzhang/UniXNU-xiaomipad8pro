@@ -22,6 +22,7 @@ patches=(
   "$lineage/stitching-signature-relax-realpair-tests-installed.patch"
   "$lineage/air-mps-linked-pipeline-installed.patch"
   "$here/air/0012-translator-Keep-fallback-function-constants-undefined.patch"
+  "$here/air/0013-translator-loop-unroll-request-to-OpLoopMerge.patch"
   "$lineage/air-buffer-table-vector-offsets-installed.patch"
 )
 standalone_patch="$here/render/standalone-stage.patch"
