@@ -50,6 +50,17 @@ def bundle_members(source):
     return members
 
 
+def bundle_bytes(source, bundle=BUNDLE):
+    """{member: sha256} of the bundle rows the stage SOURCE's manifest installs (field 7: the row's sha256)."""
+    rows = {}
+    for line in (source / 'manifest.tsv').read_text().splitlines():
+        if line and not line.startswith('#'):
+            fields = line.split('\t')
+            if fields[8].startswith(BUNDLE + '/'):
+                rows[fields[8][len(BUNDLE) + 1:]] = fields[6]
+    return rows
+
+
 def apply(rig, source, installer, bundle, *, mode='--live', refused=None, side_by_side=False):
     stage = rig.tmp / 'stage'
     shutil.rmtree(stage)
@@ -110,11 +121,12 @@ def exercise(root, old, new, rollback, bundle):
     install = HERE / 'install.sh'
     # The members only one side's bundle has: the forward install retires the old-only ones and installs the new-only
     # ones, the rollback the converse (Step 3.6.37's Pure bundle drops the ICD and nam-gl-compiler; earlier transitions
-    # added the Direct dylib and retired nam-gl-compiler).
+    # added the Direct dylib and retired nam-gl-compiler). A transition with the same members (Step 3.6.38: rebuilt bytes only)
+    # retires and adds nothing: the clean forward and rollback still run with deep strict verification.
     old_members, new_members = bundle_members(old), bundle_members(new)
     old_only = [bundle + '/' + name for name in sorted(old_members - new_members)]
     new_only = [bundle + '/' + name for name in sorted(new_members - old_members)]
-    assert old_only, 'the transition retires nothing from the bundle'
+    assert old_only or new_only or bundle_bytes(old, bundle) != bundle_bytes(new, bundle), 'the transition changes nothing in the bundle'
     rig = ts.Rig(root / 'clean', '/bin/sh')
     apply(rig, old, install, bundle, mode='--boot')
     apply(rig, new, install, bundle)
@@ -124,9 +136,9 @@ def exercise(root, old, new, rollback, bundle):
     assert all(rig.root(path).is_file() for path in old_only) and not any(rig.root(path).exists() for path in new_only)
     print('PASS clean rollback with deep strict verification')
 
-    retirees = (old_only[0], new_only[0] if new_only else None)
+    retirees = (old_only[0] if old_only else None, new_only[0] if new_only else None)
     for name, initial, target, retiree, installer in (
-        ('forward', old, new, retirees[0], install),
+        *((('forward', old, new, retirees[0], install),) if retirees[0] else ()),
         *((('rollback', new, old, retirees[1], rollback),) if retirees[1] else ()),
     ):
         rig = ts.Rig(root / name, '/bin/sh')
