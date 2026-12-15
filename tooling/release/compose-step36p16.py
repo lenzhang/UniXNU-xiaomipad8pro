@@ -57,6 +57,12 @@ PREDECESSOR_STAGE_SUMS = {
     '39': 'a80407254ccaed0adf65ccbad11083b03b533f2e5cdd30160aade0d778109dbd',   # S36p39 (pad1 installed, producer 5cf181e12)
     '40': '19b1a5b3942bb5c9cbda8b92fbe046da22ec5fccd014ece11fd3d0e2984ad63f',   # S36p40 (pad1, producer eed0a4859)
 }
+# {(step, unit): live stage} where the two units installed different builds of one step and the unit's own differs from
+# the table's. pad2's installed S36p37 is its last re-roll (ESP 1ac3bcab, kit manifest 2b4ffd1d): its userland is the one
+# pad1 installed as S36p38, not pad1's S36p37 (producer 5bf1e1d04) that PREDECESSOR_STAGE_SUMS['37'] names.
+UNIT_PREDECESSOR_STAGE_SUMS = {
+    ('37', 'pad2'): '93ae5567694d0420f0e44d592b2a142d80627653f52f76521e44a2eba04b08f5',
+}
 # {release step: installed predecessor step}. A release admits the live stage and the ESP records of the step this
 # names beside the Step 3.6.15 rollback pairs, through --step<N>. Step 3.6.24 was held at NO-GO and never installed, so
 # Step 3.6.25 follows the installed Step 3.6.23 through the same --step23 as Step 3.6.24, not the step before it.
@@ -554,7 +560,9 @@ def main():
         alternate_release = f's36p{alternate_step}'
         alternate_kit = alternate / f'inst-{alternate_release}'
         alternate_pins = read(alternate_kit / 'pins.json')
-        pins['live_predecessors'] = {step: PREDECESSOR_STAGE_SUMS[step] for step in ('15', alternate_step)}
+        unit_sums = {UNIT_PREDECESSOR_STAGE_SUMS.get((alternate_step, pad), PREDECESSOR_STAGE_SUMS[alternate_step]) for pad in pads}
+        assert len(unit_sums) == 1, f'the units of --pads run different Step 3.6.{alternate_step} builds: compose them apart'
+        pins['live_predecessors'] = {'15': PREDECESSOR_STAGE_SUMS['15'], alternate_step: unit_sums.pop()}
         assert pins['stage_sums_sha256'] == pins['live_predecessors']['15']
         assert (digest(alternate / f'ul-{alternate_release}/live/staging/SHA256SUMS') ==
                 alternate_pins['stage_sums_sha256'] == pins['live_predecessors'][alternate_step])

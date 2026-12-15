@@ -207,6 +207,17 @@ class InstalledPredecessor(unittest.TestCase):
         self.assertEqual(COMPOSE['PREDECESSOR_STAGE_SUMS']['23'],
                          '826b6b0a7504fc139b84f33d8fec8a494795b602e2235bd84b92f64ea47d7618')
 
+    def test_a_unit_that_installed_another_build_of_a_step_uses_its_own_live_stage(self):
+        # pad2's installed S36p37 carries the userland pad1 installed as S36p38, not pad1's S36p37: Step 3.6.41 for pad2
+        # (--predecessor-step 37) admits pad2's live stage; pad1's S36p38 (--step37) keeps the table's.
+        self.assertEqual(COMPOSE['UNIT_PREDECESSOR_STAGE_SUMS'],
+                         {('37', 'pad2'): '93ae5567694d0420f0e44d592b2a142d80627653f52f76521e44a2eba04b08f5'})
+        self.assertEqual(COMPOSE['PREDECESSOR_STAGE_SUMS']['37'],
+                         '646851086eefca24690ef6955a179a0000030abee415ad3a905d7d4508149968')
+        compose = COMPOSER.read_text()
+        self.assertIn('UNIT_PREDECESSOR_STAGE_SUMS.get((alternate_step, pad), PREDECESSOR_STAGE_SUMS[alternate_step]) for pad in pads', compose)
+        self.assertIn("pins['live_predecessors'] = {'15': PREDECESSOR_STAGE_SUMS['15'], alternate_step: unit_sums.pop()}", compose)
+
 
 class Step26Options(unittest.TestCase):
     """The composer's gate for Step 3.6.26: the installed Step 3.6.25 kit (--step25) and the mTHP boot default."""
