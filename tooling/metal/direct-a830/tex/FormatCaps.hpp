@@ -82,7 +82,11 @@ constexpr FormatCaps project_caps(Format key, uint8_t bytes, uint16_t sp, uint16
     caps.swapRB = swap == 1;
     caps.swizzleRB = swap == 3;
     caps.sp = sp;
-    caps.rb = rb;
+    // The Mesa color table (fd6_format_table.c at dbfb907dbf0) gives every
+    // blocked row - all compressed formats and both 4:2:2 formats - a NONE
+    // rb field. The RB encoding is therefore absent (0xffff); the SP
+    // encoding stays because the texture table does carry it.
+    caps.rb = blocked ? uint16_t(0xffff) : rb;
     caps.r2d = r2d;
     // Raw copies move encoded bytes, so sRGB and XR pairs share the copy
     // class. A view additionally depends on the channel count; the R/B swap
@@ -95,8 +99,8 @@ constexpr FormatCaps project_caps(Format key, uint8_t bytes, uint16_t sp, uint16
     // Linear filtering is native for every non-integer format; integer
     // formats have no native filter and no native blend.
     caps.filter = sampleable && !integer ? Path::native : Path::none;
-    caps.store = rb != 0xffff && !buffer_only ? Path::native : Path::none;
-    caps.render = rb != 0xffff && !buffer_only &&
+    caps.store = caps.rb != 0xffff && !buffer_only ? Path::native : Path::none;
+    caps.render = caps.rb != 0xffff && !buffer_only &&
                   (caps.aspects & (uint8_t(AspectMask::color) | uint8_t(AspectMask::depth)))
                     ? Path::native
                     : Path::none;
