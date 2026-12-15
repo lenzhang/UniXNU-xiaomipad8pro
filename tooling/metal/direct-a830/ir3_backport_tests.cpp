@@ -3,6 +3,7 @@
 // Direct compiler and inspect the decoded A830 program.
 #include "PianoGpuInputs.h"
 #include "compiler.h"
+#include "piano_a830_direct.hpp"
 #include "spirv_file.hpp"
 
 #include "freedreno/isa/ir3-isa.h"
@@ -19,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #define REQUIRE(test) do { if (!(test)) throw std::runtime_error(#test); } while (false)
@@ -44,7 +46,8 @@ std::vector<std::string> registers(std::string_view operands)
     return out;
 }
 
-std::vector<Instruction> disassemble(const piano_direct_shader& shader, bool print)
+std::vector<Instruction> disassemble(const piano_direct_shader& shader, bool print,
+                                     std::unordered_map<std::string, size_t>* labels = nullptr)
 {
     char* text = nullptr;
     size_t bytes = 0;
@@ -53,6 +56,9 @@ std::vector<Instruction> disassemble(const piano_direct_shader& shader, bool pri
     isa_decode_options options{};
     options.gpu_id = 800;
     options.show_errors = true;
+    // Label branch targets so a check can locate loop bodies. The label lines
+    // the pre-pass adds are skipped by the instruction parser.
+    options.branch_labels = true;
     const auto code_bytes = shader.constant_data_offset ? shader.constant_data_offset : shader.binary_bytes;
     ir3_isa_disasm(shader.binary, code_bytes, stream, &options);
     REQUIRE(fclose(stream) == 0);
@@ -61,6 +67,7 @@ std::vector<Instruction> disassemble(const piano_direct_shader& shader, bool pri
         std::cout << std::string_view(text, bytes);
 
     static const std::regex flags(R"(^((?:\([a-z0-9]+\)\s*)*)([a-z][a-z0-9_.]*)\s*(.*)$)");
+    static const std::regex label_def(R"(^(l\d+):$)");
     std::vector<Instruction> program;
     std::string_view rest(text, bytes);
     while (!rest.empty()) {
@@ -68,8 +75,18 @@ std::vector<Instruction> disassemble(const piano_direct_shader& shader, bool pri
         std::string line(rest.substr(0, newline));
         rest.remove_prefix(newline == rest.npos ? rest.size() : newline + 1);
         line.erase(0, line.find_first_not_of(" \t"));
+        if (line.empty())
+            continue;
         std::smatch m;
-        if (line.empty() || line.back() == ':' || !std::regex_match(line, m, flags))
+        if (line.back() == ':') {
+            // Record label definitions so a later check can locate loop bodies.
+            // Comment trailers also end in ':' (for example "; CL: outputs:"),
+            // so only the label form is recorded.
+            if (labels && std::regex_match(line, m, label_def))
+                (*labels)[m[1]] = program.size();
+            continue;
+        }
+        if (!std::regex_match(line, m, flags))
             continue;
         Instruction instr;
         instr.text = line;
@@ -323,13 +340,113 @@ void gather_offset(const char* path, bool print)
     std::cout << "gather-offset: " << gather->opcode << " reads offsets (-8, 7)\n";
 }
 
+struct LoopRegion {
+    size_t start, end;   // program indices of the loop body [start, end)
+    unsigned isams, nops;
+};
+
+std::vector<LoopRegion> back_edge_regions(const std::vector<Instruction>& program,
+                                          const std::unordered_map<std::string, size_t>& labels)
+{
+    // A branch to a label defined earlier in the program closes a loop; the
+    // instructions between the label and the branch form its body.
+    static const std::regex target(R"(#(l\d+))");
+    std::vector<LoopRegion> regions;
+    for (size_t i = 0; i < program.size(); ++i) {
+        std::smatch m;
+        if (!std::regex_search(program[i].text, m, target))
+            continue;
+        const auto label = labels.find(m[1]);
+        if (label == labels.end() || label->second >= i)
+            continue;
+        LoopRegion region{label->second, i, 0, 0};
+        for (size_t j = region.start; j < region.end; ++j) {
+            region.isams += starts(program[j], "isam");
+            region.nops += is_nop(program[j]);
+        }
+        regions.push_back(region);
+    }
+    return regions;
+}
+
+bool has_offset_add(const std::vector<Instruction>& program, const LoopRegion& region)
+{
+    // The strengthened entry condition adds (factor - 1) * stride to the
+    // induction before comparing it against the bound. The fixture's stride
+    // is 32 and its factor is 4, so the signature is an add.u of 96.
+    static const std::regex offset(R"(,\s*96\b)");
+    for (size_t j = region.start; j < region.end; ++j)
+        if (starts(program[j], "add.u") && std::regex_search(program[j].text, offset))
+            return true;
+    return false;
+}
+
+// The particle scan shape with and without the source unroll hint. The
+// hinted fixture must show the x4 main loop (four load groups per back-edge,
+// entry condition strengthened by three strides) plus the untouched
+// single-iteration remainder loop after it; the unhinted fixture must stay
+// a single-iteration loop comparing the induction directly against the
+// bound. The four-load body amortizes the control and latency NOPs over
+// four elements, so its NOP density is below both single-load loops.
+//
+// "Same results on the mock": the mock engine verifies PM4 encoding and
+// fence retirement, not ISA execution (the transport never interprets
+// shader ISA), so both variants are additionally compiled, dispatched and
+// retired through the mock backend.
+void unroll(const char* hinted_path, const char* plain_path, bool print)
+{
+    using namespace piano::a830;
+    Shader hinted, plain;
+    compile(hinted_path, hinted);
+    compile(plain_path, plain);
+    std::unordered_map<std::string, size_t> hinted_labels, plain_labels;
+    const auto hinted_program = disassemble(hinted.code, print, &hinted_labels);
+    const auto plain_program = disassemble(plain.code, print, &plain_labels);
+
+    const auto hinted_regions = back_edge_regions(hinted_program, hinted_labels);
+    const auto plain_regions = back_edge_regions(plain_program, plain_labels);
+
+    REQUIRE(hinted_regions.size() == 2);
+    const LoopRegion* main_loop = nullptr;
+    const LoopRegion* remainder = nullptr;
+    for (const auto& region : hinted_regions) {
+        if (region.isams == 4)
+            main_loop = &region;
+        else if (region.isams == 1)
+            remainder = &region;
+    }
+    REQUIRE(main_loop && remainder);
+    REQUIRE(remainder->start > main_loop->end);
+    REQUIRE(has_offset_add(hinted_program, *main_loop));
+
+    REQUIRE(plain_regions.size() == 1);
+    REQUIRE(plain_regions[0].isams == 1);
+    REQUIRE(!has_offset_add(plain_program, plain_regions[0]));
+
+    REQUIRE(main_loop->nops * remainder->isams < remainder->nops * main_loop->isams);
+    REQUIRE(main_loop->nops * plain_regions[0].isams < plain_regions[0].nops * main_loop->isams);
+
+    Engine engine(Backend::mock);
+    for (const char* path : {hinted_path, plain_path}) {
+        const auto pipeline = engine.compile(read_spirv(path));
+        std::vector<Binding> args;
+        for (unsigned index = 0; index < 3; ++index)
+            args.push_back({index, engine.allocate(4096), 0, 4096});
+        REQUIRE(engine.wait(engine.dispatch(pipeline, args, {1, 1, 1})));
+    }
+    std::cout << "unroll: main loop " << main_loop->isams << " load groups, "
+              << main_loop->nops << " NOPs; remainder " << remainder->nops
+              << " NOPs; mock dispatch retired\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv)
 try {
-    if (argc != 3)
+    if (argc != 3 && !(argc == 4 && std::string_view(argv[1]) == "unroll"))
         throw std::invalid_argument("usage: piano-direct-ir3-tests "
-                                    "barrier-sync|mixed-width|signed-fold|narrow-select|native-half|gather-offset|dump INPUT");
+                                    "barrier-sync|mixed-width|signed-fold|narrow-select|native-half|"
+                                    "gather-offset|dump INPUT or unroll HINTED NOHINT");
     const std::string_view mode = argv[1];
     // Every check reads the decoded program. Report a Meson skip without it.
     if (std::getenv("PIANO_TEST_NO_DISASSEMBLY") && mode != "dump")
@@ -347,6 +464,8 @@ try {
         native_half(argv[2], print);
     else if (mode == "gather-offset")
         gather_offset(argv[2], print);
+    else if (mode == "unroll")
+        unroll(argv[2], argv[3], print);
     else if (mode == "dump") {
         Shader shader;
         compile(argv[2], shader);
