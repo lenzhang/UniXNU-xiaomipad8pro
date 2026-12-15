@@ -1,9 +1,11 @@
-# AWDL on PianoWifi, milestone M1 discovery
+# AWDL on PianoWifi, milestones M0–M2
 
-M0 supplied the `awdl0` control plane. M1 connects it to discovery on the level 8 radio.
-The evidence so far is from host tests, native builds and a local 27.3 kernel collection link.
-RF behavior, real discovery and en0 throughput still require a RAM boot.
-Off-channel data, channel escalation and the Bluetooth coexistence clamp belong to M2.
+M0 supplied the `awdl0` control plane. M1 connected it to on-air discovery on the level 8 radio.
+M2 adds the off-channel data plane (`WMI_SERVICE_AVAILABLE` extended service bitmap + `WMI_OFFCHAN_DATA_TX_SEND_CMDID`),
+RXDMA Monitor-Other (MO) Data decap to `awdl0` with optional `en0` reinjection and 64-slot 250 ms dedup,
+real-peer `ifnet_notice_node_presence/absence`, 5 GHz channel escalation, and the Bluetooth channel-6 LE scan clamp.
+The evidence so far is from host tests (ASan/UBSan, `-Wall -Wextra -Werror`) and native kext builds/gates.
+RF behavior, real AirDrop/AirPlay transfers, WCN7860 live service bits, coexistence, and sleep/wake timing still require a RAM boot.
 
 ## Why
 
@@ -30,12 +32,14 @@ Both are `B` rows (kept on the line) in `tooling/k27/args-governed-defaults.txt`
 | `package/PianoWifi/WifiAwdlIoucRing.h` | the 48-byte IO80211 event-pipe record writer, 64 KiB ring + 16 KiB state (verbatim copy, UniXNU-sheng `25d8b33`) |
 | `package/PianoWifi/PianoWifiAwdlAbi.h` | our own small ABI the core needs (channel helpers, status structs); replaces `nw_abi.h`, which has no licence header and is not used |
 | `package/PianoWifi/awdl/nw_awdl_proto.{h,c}`, `nw_p2p_awdl.{h,c}` | Protocol and P2P/ROC engines from M0, unchanged copies of Ath12kWifi `9f32a5e` |
-| `package/PianoWifi/WifiAwdlEngine.h` | Channel selection, vdev and ROC lifecycle, PSF/MIF scheduling, Action frame TX/RX, peer state and HTT filter updates |
-| `package/PianoWifi/PianoWifiAwdlRadio.h`, `PianoWifi.cpp` | Settings, callback lifetime, radio worker, power changes and en0 arbitration |
-| `package/PianoWifi/WifiWmi.h`, `WifiHw.h`, `WifiDmaLayout.h`, `WifiHtt.h`, `WifiDp.h` | Command fields, DMA pool, RXDMA and monitor status |
+| `package/PianoWifi/WifiAwdlEngine.h` | Channel selection (social + 5 GHz escalation), vdev and ROC lifecycle, PSF/MIF scheduling, Action + off-channel Data TX/RX, peer state, 3-mode HTT filter updates, and ch-6 coex state |
+| `package/PianoWifi/PianoWifiAwdlRadio.h`, `PianoWifi.cpp` | Settings, data TX queue, callback lifetime, radio worker, `en0` reinjection/dedup wiring, power changes, and `en0` arbitration |
+| `package/PianoWifi/WifiWmi.h`, `WifiAssoc.h`, `WifiLink.h`, `WifiHw.h`, `WifiDmaLayout.h`, `WifiHtt.h`, `WifiDp.h` | Extended WMI service bitmap (`WMI_SERVICE_READY` + `WMI_SERVICE_AVAILABLE`), `WMI_OFFCHAN_DATA_TX_SEND_CMDID` + completion, 16x2 KiB data TX DMA pool, 3-mode HTT RX selection, RXDMA MO Data decap + 64-slot 250 ms `DpRxDedup` |
+| `package/PianoA830/board/PianoA830.cpp`, `package/include/PianoWcnRails.h` | Shared atomic word `piano_wcn_wifi_ch6_coex` linking `PianoWifi` and `PianoBluetooth` without a cross-radio kext dependency |
+| `package/PianoBluetooth/HciH4.h`, `PianoBluetooth.cpp` | Clean-room `H4LeScanClamp` (`0x200B`/`0x2041` window/duty clamp, transition replay, single Command Complete suppression) and `piano_bt_set_wifi_ch6_coex` |
 | `tooling/k27/sync-ionetworkinterface-188.py` | derives the IONetworkingFamily-188 form of `IONetworkInterface.h` into `out/native-kexts/PianoWifiEthernet/inc-net-188` (ahead of the SDK in `-I`) |
 | `tooling/k27/check-kext-vtable-slots.py` | host-side vtable slot count of the new classes (346 / 400) |
-| `package/PianoWifi/tests/awdl_core_host.cpp`, `awdl_ring_host.cpp`, `awdl_engine_host.cpp`, `dp_host.cpp`, `dma_layout_host.cpp`, `wmi_host.cpp`, `apple80211_host.cpp` (`testAwdlParentHooks`) | host tests (ASan/UBSan) |
+| `package/PianoWifi/tests/{awdl_core_host,awdl_ring_host,awdl_engine_host,dp_host,dma_layout_host,wmi_host,assoc_host,apple80211_host}.cpp`, `package/PianoBluetooth/tests/bt_host.cpp` | host tests (ASan/UBSan) |
 
 NOTICE entries (repo + commit) are in `package/PianoWifi/NOTICE` and the root `NOTICE.md`.
 
@@ -72,14 +76,21 @@ A connection with recent traffic gets shorter visits. Bulk traffic, connection p
 Active scheduling uses monotonic microseconds with waits capped at 4 ms. A power transition wakes the worker and waits up to 45 ms for quiescence.
 If the transport stalls, the worker keeps the shutdown request pending and logs a timeout.
 
-Every FOREIGN_CHAN notification reinstalls the Action and Action No-Ack filters on both radios and both monitor status rings.
-A cancel, exit, terminal event or timeout restores the en0 data and BAR filters with RXMON disabled and clears the status filters.
+Every FOREIGN_CHAN notification reinstalls the HTT RXDMA filter on both radios and both monitor status rings (mode 1 = MO Action + Action No-Ack during discovery, mode 2 = mode 1 + MD/MO MCAST/UCAST Data whenever a peer or queued data frame is present).
+A cancel, exit, terminal event or timeout restores mode 0 (`en0` FP data and BAR filters with RXMON disabled) and clears the status filters.
 A busy transport resumes at the unsent command. A new visit waits for the restore to finish.
 
 The protocol builders write PSF and MIF frames into four dedicated 2 KiB DMA buffers. Each WMI management command supplies the ROC frequency and up to 64 inline bytes.
 Only the matching completion frees a slot while the radio is live. WMI management RX and RXDMA Monitor Other (MO) feed the same Action classifier and duplicate filter.
 The worker checks the RXDMA address, cookie, descriptor, padding and length before reading a payload. It returns buffers and WBM links even outside a visit.
 Accepted frames update election, sync and peer state. The IOUC receives EV 48 with the Action body and peer metadata. EV 46 and 195 report sync and sequence changes.
+
+## M2 data plane, presence, escalation and BT coexistence
+
+* **Extended service bitmap & off-channel Data TX**: `WifiWmi.h` decodes both `WMI_SERVICE_READY_EVENTID` (bits 0..127, supporting firmware's 32-word nibble-packed array and compact 4-word arrays) and `WMI_SERVICE_AVAILABLE_EVENTID` (`0x00003`, tag `0x22f` bits 128..255 + `0x010` array bits 256..511). Against pinned `linux-sm8750-piano` `ath12k/wmi.h`, `WMI_TLV_SERVICE_OFFCHAN_TX_WMI` is bit **123** (base bitmap) and `WMI_TLV_SERVICE_OFFCHAN_DATA_TID_SUPPORT` is bit **144** (`extBitmap[0]` bit 16) — correcting the design note's draft numbers 140/233; all raw words and bits 123/144 are logged at pass start for RAM-boot verification on WCN7860. Unicast `awdl0` Ethernet frames are encapsulated via `nw_awdl_data_encap` into a 16x2 KiB DMA pool (`WifiDmaLayout.h`, allocated only when `piano-wifi-awdl=1`) and sent via `WMI_OFFCHAN_DATA_TX_SEND_CMDID` (`0x07009`, tag `0x283`) when firmware advertises either off-channel service bit (with a counted `WMI_MGMT_TX_SEND_CMDID` fallback otherwise) and completed on `WMI_OFFCHAN_DATA_TX_COMPLETION_EVENTID` (`0x07009`, tag `0x282`). Multicast/broadcast data frames use `WMI_MGMT_TX_SEND_CMDID`. ROC scans include `WMI_SCAN_OFFCHAN_DATA_TX` (`0x4000`).
+* **MO Data decap, `en0` reinjection and 64-slot 250 ms dedup**: In HTT mode 2, `dpPollAwdlMo` routes RAW/Native-WiFi 802.11 Data frames through `nw_awdl_data_decap` (AWDL LLC/SNAP `aa:aa:03 00:17:f2 08:00` + RFC 1042 fallback, filtering self-SA, foreign unicast DA, and 16-slot 802.11 retry duplicates) into `PianoWifiAwdl::dataRx` (`inputPacket` + Skywalk RX counters). Only while the monitor path is active (plus a 250 ms exit tail), diverted `en0` Ethernet/EAPOL frames in `kHttErrDst` are reinjected through `level8Deliver`, deduplicated against REO `dpPoll` via a 64-slot `(peer_id, tid, seq_ctrl)` 250 ms table (`DpRxDedup`, A-MSDU first/last subframe aware). When `piano-wifi-awdl=0` or idle outside monitor mode, `en0Dedup` is `nullptr`.
+* **5 GHz escalation & peer presence**: `WifiAwdlEngine::permitted` allows any supported AWDL channel (`nw_awdl_is_supported_channel`) that is active and non-passive/non-DFS in the current regulatory channel list so `nw_awdl_proto` can escalate onto non-social 5 GHz channels (e.g. 149/44/36/40/48/153/157/161) when active data traffic is flowing, reporting the active escalated channel sequence in `status()`. `PianoWifiAwdl::stateChanged` drives `sheng_awdl_nodes_update` / `drainNodeEvents` to invoke `ifnet_notice_node_presence` (LQM/NPM 100) and `ifnet_notice_node_absence` with `AF_LINK` `sockaddr_dl` for real peers and clears all nodes on disable/quiesce/stop.
+* **BT 2.4 GHz channel-6 coexistence clamp**: `WifiAwdlEngine` updates `piano_wcn_wifi_ch6_coex` (defined in `PianoA830`, declared in `PianoWcnRails.h`, cleared unconditionally on disable/sleep/shutdown). `PianoBluetooth` exports `piano_bt_set_wifi_ch6_coex(bool)` and runs `H4LeScanClamp` (`package/PianoBluetooth/HciH4.h`): while active, outgoing HCI `LE_Set_Scan_Parameters` (`0x200B`) and `LE_Set_Extended_Scan_Parameters` (`0x2041`) are clamped to scan window `[4, 16]` (`2.5..10 ms`), passive duty `<= 10 %` (`interval >= 10 * window`), and active duty `<= 20 %` (`interval >= 5 * window`). Unclamped commands are saved and replayed on `0 -> 1` (clamped) and `1 -> 0` (exact original restored), suppressing only the single matching controller `Command Complete`/`Status` event for each synthetic replay. When `piano-wifi-awdl=0`, `piano_wcn_wifi_ch6_coex` stays `0` and the H4 stream is untouched.
 
 ## Header sync (IONetworkingFamily-188)
 
@@ -113,9 +124,10 @@ vtable check PianoWifiAwdl vs IOEthernetController: 0 problem slots
 
 The RAM boot still needs to establish the exact `ifnet_set_eflags` verdict (logged), whether InterfaceNamer keeps the preassigned `awdl0`, the payload shape of EV 46/195 beyond the core's (a state word / empty), and the AF_LINK form of `ifnet_notice_node_presence`.
 
-## M1 checks for the RAM boot
+## M1 & M2 checks for the RAM boot (NOT verified on hardware yet)
 
-1. Verify RF visits and actual PSF/MIF transmission and reception, including the EV 48 payload seen by the daemon.
-2. Verify on hardware in the RAM boot whether the WCN7860 requires a monitor vdev. No monitor vdev is assumed. Compare the pass-end MO status count with the candidate and accepted payload counts.
-3. Check that a nearby device appears in the AirDrop sheet. M1 covers discovery only.
-4. Compare en0 throughput and association with the switch off and on. Exercise scan, rejoin, radio toggle, sleep and wake during a visit and verify the filter restore and quiesce timing.
+1. Verify RF visits and actual PSF/MIF transmission and reception, including the EV 48 payload seen by the daemon, and nearby peer appearance in the AirDrop sheet.
+2. Verify WCN7860 live `WMI_SERVICE_READY` / `WMI_SERVICE_AVAILABLE` bitmaps (bits 123/144), `WMI_OFFCHAN_DATA_TX_SEND_CMDID` completion status, and whether WCN7860 requires a `WMI_VDEV_TYPE_MONITOR` vdev for MO payload delivery (`mo.statusPpdus` vs `errActionCandidates` / `errDataCandidates`).
+3. Verify real end-to-end AirDrop file transfer and AirPlay over `awdl0`, including 5 GHz channel escalation and `ifnet_notice_node_presence/absence` (`AF_LINK` `sockaddr_dl`) IPv6 ND6ALT neighbor behavior.
+4. Compare `en0` throughput and association with `piano-wifi-awdl=0` and `piano-wifi-awdl=1`, and exercise Wi-Fi/BT 2.4 GHz channel-6 coexistence (`piano-bt-wifi-ch6-coex`).
+5. Exercise scan, rejoin, radio toggle, and system sleep/wake during an active ROC visit and verify mode-0 filter restore and synchronous sleep quiesce ack `< 50 ms`.
