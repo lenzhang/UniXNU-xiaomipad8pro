@@ -1,9 +1,10 @@
 --- a/plugin.mm
 +++ b/plugin.mm
-@@ -20,8 +20,15 @@
+@@ -22,8 +22,16 @@
  #include <sys/sysctl.h>
  #include <unistd.h>
  #include "NativeBridgeMetalFrontend.h"
++#include "DirectFailureAccounting.hpp"
 +#include "render/DirectRenderC.h"
 +#include <initializer_list>
 +
@@ -16,7 +17,7 @@
  
  @interface IOGPUMetalDevice : NSObject
  @end
-@@ -35,6 +42,7 @@
+@@ -37,6 +45,7 @@
      fprintf(stderr, "NativeAdrenoMetal: %s: missing %s %s\n", getprogname(), cls, selector);
  }
  
@@ -24,16 +25,16 @@
  // Turnip travels beside this executable (Contents/MacOS/libvulkan_freedreno.dylib).
  static bool turnipPath(char *path, size_t size)
  {
-@@ -48,6 +56,8 @@
-     snprintf(slash + 1, size - size_t(slash + 1 - path), "libvulkan_freedreno.dylib");
+@@ -51,6 +60,8 @@
      return access(path, R_OK) == 0;
  }
-+
-+#endif
  
++#endif
++
  // What +[IOGPUMetalDevice registerAcceleratorService:] and its clients take from an IOGPUMetalDevice, which the frontend's device (an _MTLDevice)
  // is not: registration hands it the accelerator's service object (-_setAcceleratorService:, kept like IOGPU's ivar), Metal's wrappers set
-@@ -258,7 +268,6 @@
+ // themselves (-_setDeviceWrapper:, weak; -_deviceWrapper is the device itself without one, over _MTLDevice's nil, which made
+@@ -260,7 +271,6 @@
      };
      Class cls = object_getClass(device);
      addMethods(cls, deviceMethods, sizeof deviceMethods / sizeof *deviceMethods);
@@ -41,7 +42,7 @@
      static const MethodSpec queueMethods[] = {
          {"getGPUPriority", (IMP)getGPUPriority, "Q16@0:8", false},
          {"getBackgroundGPUPriority", (IMP)getBackgroundGPUPriority, "Q16@0:8", false},
-@@ -266,15 +275,16 @@
+@@ -268,15 +278,16 @@
          {"setGPUPriority:offset:", (IMP)setGPUPriorityOffset, "B32@0:8Q16Q24", false},
          {"_setGPUPriority:backgroundPriority:", (IMP)setBothGPUPriorities, "B32@0:8Q16Q24", false},
      };
@@ -61,7 +62,7 @@
      for (const char *name : resources)
          if (Class resource = objc_getClass(name))
              addMethods(resource, resourceMethods, sizeof resourceMethods / sizeof *resourceMethods);
-@@ -286,8 +296,14 @@
+@@ -288,8 +299,14 @@
      };
      if (Class function = objc_getClass("NBFunction"))
          addMethods(function, functionMethods, sizeof functionMethods / sizeof *functionMethods);
@@ -78,7 +79,7 @@
      // The frontend's classes declare no Metal protocols, and clients check them: MPSCommandBufferImageCache's init returns nil for a
      // command buffer that does not conform to MTLCommandBuffer, and MPSAutoCache reads through it (WindowServer after login).
      static const char *const conformances[][2] = {
-@@ -311,6 +327,7 @@
+@@ -313,6 +330,7 @@
          class_addMethod(object_getClass(object), @selector(resolveInstanceMethod:), (IMP)resolveStub, "B24@0:8:16");
  }
  
@@ -86,7 +87,7 @@
  // Resolve Darwin's per-user directories without accepting a truncated or relative path.
  static NSString *userDirectory(int key)
  {
-@@ -373,6 +390,101 @@
+@@ -375,6 +393,101 @@
  id nativeBridgeOpenWithLegacyCache(const char *, const char *, const char *, uint64_t,
                                     void (*)(const char *, const char *));
  
@@ -188,7 +189,7 @@
  static id deviceForPort(io_service_t port)
  {
      static id device;
-@@ -381,98 +493,30 @@
+@@ -383,98 +496,36 @@
          if (tried)
              return device;
          tried = true;
@@ -214,12 +215,18 @@
 -            }
 -            setenv("METAL2VULKAN_BLOCK_MIB", text[0] ? text : "16", 0);
 +#ifdef PIANO_NO_VULKAN_ICD
++        if (!port)
++            piano::direct::record_failure(piano::direct::FailureReason::device_open_failed,
++                                          "op=plugin_open_direct cause=null_port");
 +        device = native_bridge_metal_open_direct(port, registryID);
 +#else
 +        const bool direct = piano_render_enabled();
-+        if (direct)
++        if (direct) {
++            if (!port)
++                piano::direct::record_failure(piano::direct::FailureReason::device_open_failed,
++                                              "op=plugin_open_direct cause=null_port");
 +            device = native_bridge_metal_open_direct(port, registryID);
-+        else {
++        } else {
 +            disableSurfaceCompression();
 +            device = openTurnip(port, registryID);
          }

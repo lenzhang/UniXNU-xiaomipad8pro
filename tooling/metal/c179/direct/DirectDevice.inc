@@ -201,14 +201,27 @@ static native::Buffer directHeapView(id<MTLHeap> heap, const BufferHandle& view)
 - (id<MTLBuffer>)bufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
                       placement:(std::optional<NSUInteger>)placement
 {
-    return makeMetal<id<MTLBuffer>>(nullptr, MTLCommandBufferErrorDomain, [&]() -> id<MTLBuffer> {
-        if (![self matchesOptions:options])
+    const uint64_t storage = (options >> MTLResourceStorageModeShift) & 0xf;
+    char context[160];
+    std::snprintf(context, sizeof(context), "op=heap_newBuffer storage=%s size=%lu",
+                  piano::direct::storage_mode_name(storage), (unsigned long)length);
+    return makeMetal<id<MTLBuffer>>(nullptr, MTLCommandBufferErrorDomain,
+                                    piano::direct::FailureReason::creation_buffer_refused, context, [&]() -> id<MTLBuffer> {
+        if (![self matchesOptions:options]) {
+            char detail[224];
+            std::snprintf(detail, sizeof(detail), "%s cause=options_mismatch", context);
+            piano::direct::record_failure(piano::direct::FailureReason::creation_buffer_refused, detail);
             return nil;
+        }
         const auto allocation = [self.device heapBufferSizeAndAlignWithLength:length options:options];
         auto* buffer = [NAMDirectBuffer new];
         buffer->backing = [self suballocate:allocation placement:placement resource:buffer];
-        if (!buffer->backing)
+        if (!buffer->backing) {
+            char detail[224];
+            std::snprintf(detail, sizeof(detail), "%s cause=suballocate_failed", context);
+            piano::direct::record_failure(piano::direct::FailureReason::creation_buffer_refused, detail);
             return nil;
+        }
         buffer.device = self.device;
         buffer.resourceOptions = options;
         buffer.heap = self;
@@ -226,19 +239,34 @@ static native::Buffer directHeapView(id<MTLHeap> heap, const BufferHandle& view)
 }
 - (id<MTLTexture>)textureWithDescriptor:(MTLTextureDescriptor*)desc placement:(std::optional<NSUInteger>)placement
 {
-    return makeMetal<id<MTLTexture>>(nullptr, MTLCommandBufferErrorDomain, [&]() -> id<MTLTexture> {
-        if (!desc || bool(placement) != (self.type == MTLHeapTypePlacement))
+    char context[192];
+    formatDirectTextureDetail(context, sizeof(context), "heap_newTexture", desc);
+    return makeMetal<id<MTLTexture>>(nullptr, MTLCommandBufferErrorDomain,
+                                     piano::direct::FailureReason::creation_texture_refused, context, [&]() -> id<MTLTexture> {
+        if (!desc || bool(placement) != (self.type == MTLHeapTypePlacement)) {
+            char detail[256];
+            std::snprintf(detail, sizeof(detail), "%s cause=placement_or_null_desc", context);
+            piano::direct::record_failure(piano::direct::FailureReason::creation_texture_refused, detail);
             return nil;
+        }
         const bool memoryless = desc.storageMode == MTLStorageModeMemoryless;
-        if (memoryless ? bool(placement) : ![self matchesOptions:desc.resourceOptions])
+        if (memoryless ? bool(placement) : ![self matchesOptions:desc.resourceOptions]) {
+            char detail[256];
+            std::snprintf(detail, sizeof(detail), "%s cause=options_mismatch", context);
+            piano::direct::record_failure(piano::direct::FailureReason::creation_texture_refused, detail);
             return nil;
+        }
         auto layout = directTextureLayout(desc);
         auto* texture = [NAMDirectTexture new];
         if (!memoryless) {
             const MTLSizeAndAlign allocation{heapAlign(layout.size_bytes(), heapTextureAlignment), heapTextureAlignment};
             texture->backing = [self suballocate:allocation placement:placement resource:texture];
-            if (!texture->backing)
+            if (!texture->backing) {
+                char detail[256];
+                std::snprintf(detail, sizeof(detail), "%s cause=suballocate_failed", context);
+                piano::direct::record_failure(piano::direct::FailureReason::creation_texture_refused, detail);
                 return nil;
+            }
         }
         texture.heap = self;
         texture.device = self.device;
@@ -359,15 +387,27 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
         try {
             const auto sizes = directASSizes(describeDirectBuild(descriptor));
             return {sizes.acceleration_structure_bytes, sizes.build_scratch_bytes, 0};
-        } catch (const std::exception&) {}
+        } catch (const std::exception& error) {
+            char detail[256];
+            std::snprintf(detail, sizeof(detail), "op=accelStructSizes detail=%.210s", error.what());
+            piano::direct::record_failure(piano::direct::FailureReason::creation_accel_struct_refused, detail);
+        }
     }
     return {};
 }
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size
 {
-    if (!directRayTracing() || !size)
+    if (!directRayTracing() || !size) {
+        char detail[160];
+        std::snprintf(detail, sizeof(detail), "op=newAccelStruct size=%lu cause=%s",
+                      (unsigned long)size, !directRayTracing() ? "rt_disabled" : "zero_size");
+        piano::direct::record_failure(piano::direct::FailureReason::creation_accel_struct_refused, detail);
         return nil;
-    return makeMetal<id<MTLAccelerationStructure>>(nullptr, MTLCommandBufferErrorDomain, [&] {
+    }
+    char context[128];
+    std::snprintf(context, sizeof(context), "op=newAccelStruct size=%lu", (unsigned long)size);
+    return makeMetal<id<MTLAccelerationStructure>>(nullptr, MTLCommandBufferErrorDomain,
+                                                   piano::direct::FailureReason::creation_accel_struct_refused, context, [&] {
         auto* result = [NAMDirectAccelerationStructure new];
         result.device = self;
         result.size = size;
@@ -380,8 +420,21 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
 }
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor*)descriptor
 {
-    return [self newAccelerationStructureWithSize:
-        [self accelerationStructureSizesWithDescriptor:descriptor].accelerationStructureSize];
+    if (!directRayTracing()) {
+        piano::direct::record_failure(piano::direct::FailureReason::creation_accel_struct_refused,
+                                      "op=newAccelStructWithDescriptor cause=rt_disabled");
+        return nil;
+    }
+    NSUInteger size = 0;
+    try {
+        size = directASSizes(describeDirectBuild(descriptor)).acceleration_structure_bytes;
+    } catch (const std::exception& error) {
+        char detail[256];
+        std::snprintf(detail, sizeof(detail), "op=newAccelStructWithDescriptor detail=%.190s", error.what());
+        piano::direct::record_failure(piano::direct::FailureReason::creation_accel_struct_refused, detail);
+        return nil;
+    }
+    return [self newAccelerationStructureWithSize:size];
 }
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTierNone; }
@@ -460,8 +513,19 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
 }
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor*)descriptor
 {
+    char context[192];
+    if (descriptor) {
+        std::snprintf(context, sizeof(context), "op=newHeap type=%s(%lu) storage=%s size=%lu",
+                      piano::direct::heap_type_name(static_cast<uint64_t>(descriptor.type)),
+                      (unsigned long)descriptor.type,
+                      piano::direct::storage_mode_name(static_cast<uint64_t>(descriptor.storageMode)),
+                      (unsigned long)descriptor.size);
+    } else {
+        std::snprintf(context, sizeof(context), "op=newHeap desc=null");
+    }
     NSError* error = nil;
-    auto heap = makeMetal<id<MTLHeap>>(&error, MTLCommandBufferErrorDomain, [&] {
+    auto heap = makeMetal<id<MTLHeap>>(&error, MTLCommandBufferErrorDomain,
+                                       piano::direct::FailureReason::creation_heap_refused, context, [&] {
         if (!descriptor || (descriptor.type != MTLHeapTypeAutomatic && descriptor.type != MTLHeapTypePlacement) ||
             (descriptor.storageMode != MTLStorageModeShared && descriptor.storageMode != MTLStorageModePrivate) ||
             !descriptor.size || descriptor.size > self.maxBufferLength)
@@ -479,8 +543,13 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
 }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
 {
+    const uint64_t storage = (options >> MTLResourceStorageModeShift) & 0xf;
+    char context[160];
+    std::snprintf(context, sizeof(context), "op=newBuffer storage=%s size=%lu",
+                  piano::direct::storage_mode_name(storage), (unsigned long)length);
     NSError* error = nil;
-    auto buffer = makeMetal<id<MTLBuffer>>(&error, MTLCommandBufferErrorDomain, [&] {
+    auto buffer = makeMetal<id<MTLBuffer>>(&error, MTLCommandBufferErrorDomain,
+                                           piano::direct::FailureReason::creation_buffer_refused, context, [&] {
         if (((options >> MTLResourceStorageModeShift) & 0xf) == MTLStorageModeMemoryless)
             throw std::invalid_argument("Metal buffers cannot be memoryless");
         auto* buffer = [NAMDirectBuffer new];
@@ -495,8 +564,14 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
 }
 - (id<MTLBuffer>)newBufferWithBytes:(const void*)bytes length:(NSUInteger)length options:(MTLResourceOptions)options
 {
-    if (!bytes && length)
+    if (!bytes && length) {
+        const uint64_t storage = (options >> MTLResourceStorageModeShift) & 0xf;
+        char detail[160];
+        std::snprintf(detail, sizeof(detail), "op=newBufferWithBytes storage=%s size=%lu cause=null_bytes",
+                      piano::direct::storage_mode_name(storage), (unsigned long)length);
+        piano::direct::record_failure(piano::direct::FailureReason::creation_buffer_refused, detail);
         return nil;
+    }
     auto* buffer = (NAMDirectBuffer*)[self newBufferWithLength:length options:options];
     if (buffer && length)
         std::memcpy(piano_render_buffer_contents(buffer->backing.get()), bytes, length);
@@ -505,8 +580,13 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
 - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void*)address length:(NSUInteger)length options:(MTLResourceOptions)options
                            deallocator:(void (^)(void*, NSUInteger))deallocator
 {
+    const uint64_t storage = (options >> MTLResourceStorageModeShift) & 0xf;
+    char context[160];
+    std::snprintf(context, sizeof(context), "op=newBufferNoCopy storage=%s size=%lu",
+                  piano::direct::storage_mode_name(storage), (unsigned long)length);
     NSError* error = nil;
-    auto buffer = makeMetal<id<MTLBuffer>>(&error, MTLCommandBufferErrorDomain, [&] {
+    auto buffer = makeMetal<id<MTLBuffer>>(&error, MTLCommandBufferErrorDomain,
+                                           piano::direct::FailureReason::creation_buffer_refused, context, [&] {
         const auto pointer = reinterpret_cast<uintptr_t>(address);
         if (!pointer || !length || length > UINTPTR_MAX - pointer)
             throw std::invalid_argument("invalid Direct no-copy host range");
@@ -531,7 +611,12 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
                                   descriptor:(MTLTextureDescriptor*)descriptor
                                  deallocator:(void (^)(void*, NSUInteger))deallocator
 {
-    return makeMetal<id<MTLTexture>>(nullptr, MTLCommandBufferErrorDomain, [&] {
+    char base[144];
+    formatDirectTextureDetail(base, sizeof(base), "newTextureNoCopy", descriptor);
+    char context[192];
+    std::snprintf(context, sizeof(context), "%s size=%lu", base, (unsigned long)length);
+    return makeMetal<id<MTLTexture>>(nullptr, MTLCommandBufferErrorDomain,
+                                     piano::direct::FailureReason::creation_texture_refused, context, [&] {
         if (!address || !length || length > UINTPTR_MAX - uintptr_t(address))
             throw std::invalid_argument("invalid Direct no-copy image range");
         // No explicit bytesPerRow in this selector. Use Direct's native
@@ -563,13 +648,21 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor*)descriptor
 {
-    return makeMetal<id<MTLTexture>>(nullptr, MTLCommandBufferErrorDomain, [&] {
+    char context[160];
+    formatDirectTextureDetail(context, sizeof(context), "newTexture", descriptor);
+    return makeMetal<id<MTLTexture>>(nullptr, MTLCommandBufferErrorDomain,
+                                     piano::direct::FailureReason::creation_texture_refused, context, [&] {
         return metalTexture(self, descriptor, nil, 0, 0, nullptr, 0);
     });
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor*)desc iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane
 {
-    return makeMetal<id<MTLTexture>>(nullptr, MTLCommandBufferErrorDomain, [&] {
+    char base[144];
+    formatDirectTextureDetail(base, sizeof(base), "newTextureIOSurface", desc);
+    char context[192];
+    std::snprintf(context, sizeof(context), "%s plane=%lu", base, (unsigned long)plane);
+    return makeMetal<id<MTLTexture>>(nullptr, MTLCommandBufferErrorDomain,
+                                     piano::direct::FailureReason::creation_texture_refused, context, [&] {
         if (!desc || !surface)
             throw std::invalid_argument("missing Direct IOSurface texture descriptor");
         const auto planes = IOSurfaceGetPlaneCount(surface);
@@ -665,6 +758,13 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
     NSString* failure = nil;
     NSData* library = compileDirectDAG(dag, functions, &failure);
     if (!library.length) {
+        char classified[240];
+        piano::direct::classify_variant_failure(
+            failure ? failure.UTF8String : "Metal stitch compiler returned no library",
+            classified, sizeof(classified));
+        char detail[300];
+        std::snprintf(detail, sizeof(detail), "op=newLibraryWithDAG %s", classified);
+        piano::direct::record_failure(piano::direct::FailureReason::dispatch_variant_failed, detail);
         if (error) *error = directError(failure ?: @"Metal stitch compiler returned no library", MTLLibraryErrorDomain);
         return nil;
     }
@@ -691,6 +791,8 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
 - (id<MTLLibrary>)newLibraryWithSource:(NSString*)source options:(MTLCompileOptions*)options error:(NSError**)error
 {
     if (!source || options.libraryType == MTLLibraryTypeDynamic) {
+        piano::direct::record_failure(piano::direct::FailureReason::dispatch_variant_failed,
+                                      "op=newLibraryWithSource class=compiler_error feature=dynamic_or_empty_source");
         if (error) *error = directError(@"Direct Metal requires source for an executable library", MTLLibraryErrorDomain);
         return nil;
     }
@@ -698,6 +800,13 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
     NSString* failure = nil;
     NSData* metallib = compileMetalSource(source, compileArguments(options), &warnings, &failure);
     if (!metallib) {
+        char classified[240];
+        piano::direct::classify_variant_failure(
+            failure ? failure.UTF8String : "Metal source compilation failed",
+            classified, sizeof(classified));
+        char detail[300];
+        std::snprintf(detail, sizeof(detail), "op=newLibraryWithSource %s", classified);
+        piano::direct::record_failure(piano::direct::FailureReason::dispatch_variant_failed, detail);
         if (error) *error = directError(failure ?: @"Metal source compilation failed", MTLLibraryErrorDomain);
         return nil;
     }
@@ -726,7 +835,12 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
          options:(MTLPipelineOption)options reflection:(MTLAutoreleasedComputePipelineReflection*)reflection error:(NSError**)error
 {
     if (reflection) *reflection = nil;
-    auto result = makeMetal<id<MTLComputePipelineState>>(error, MTLLibraryErrorDomain, [&] {
+    char context[128];
+    NSString* fnName = descriptor.computeFunction.name;
+    std::snprintf(context, sizeof(context), "op=newComputePipeline entry=%.64s",
+                  fnName ? fnName.UTF8String : "unknown");
+    auto result = makeMetal<id<MTLComputePipelineState>>(error, MTLLibraryErrorDomain,
+                                                         piano::direct::FailureReason::dispatch_variant_failed, context, [&] {
         auto* function = descriptor.computeFunction;
         verifyObject((NAMDirectObject*)function, [NAMDirectFunction class], self);
         if (!function || function.functionType != MTLFunctionTypeKernel || descriptor.preloadedLibraries.count ||
@@ -774,7 +888,9 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
          options:(MTLPipelineOption)options reflection:(MTLAutoreleasedRenderPipelineReflection*)reflection error:(NSError**)error
 {
     if (reflection) *reflection = nil;
-    auto result = makeMetal<id<MTLRenderPipelineState>>(error, MTLLibraryErrorDomain, [&] {
+    auto result = makeMetal<id<MTLRenderPipelineState>>(error, MTLLibraryErrorDomain,
+                                                        piano::direct::FailureReason::dispatch_variant_failed,
+                                                        "op=newRenderPipeline", [&] {
         if (unsupportedPipelineOptions(options, reflection != nullptr))
             throw std::invalid_argument("Direct render pipeline reflection or archive options are unavailable");
         return makeRenderPipeline(self, descriptor);

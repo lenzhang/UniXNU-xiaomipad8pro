@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
 
+#include "DirectFailureAccounting.hpp"
 #include "render/DirectMetalBackend.hpp"
 #include "rop/DirectClear.hpp"
 #include "NativeAdrenoDirectShared.h"
@@ -74,6 +75,50 @@ static Result makeMetal(NSError** error, NSString* domain, Fn&& fn)
     }
 }
 
+template<typename Result, typename Fn>
+static Result makeMetal(NSError** error, NSString* domain,
+                        piano::direct::FailureReason reason, const char* context, Fn&& fn)
+{
+    try {
+        auto result = fn();
+        if (error)
+            *error = nil;
+        return result;
+    } catch (const std::exception& e) {
+        char detail[320];
+        if (reason == piano::direct::FailureReason::dispatch_variant_failed) {
+            char classified[240];
+            piano::direct::classify_variant_failure(e.what(), classified, sizeof(classified));
+            if (context && *context)
+                std::snprintf(detail, sizeof(detail), "%s %s", context, classified);
+            else
+                std::snprintf(detail, sizeof(detail), "%s", classified);
+        } else if (context && *context) {
+            std::snprintf(detail, sizeof(detail), "%s detail=%.180s", context, e.what());
+        } else {
+            std::snprintf(detail, sizeof(detail), "detail=%.240s", e.what());
+        }
+        piano::direct::record_failure(reason, detail);
+        if (error)
+            *error = directError(@(e.what()), domain);
+        return nil;
+    }
+}
+
+static void formatDirectTextureDetail(char* buf, size_t cap, const char* op, MTLTextureDescriptor* desc)
+{
+    if (!desc) {
+        std::snprintf(buf, cap, "op=%s desc=null", op);
+        return;
+    }
+    std::snprintf(buf, cap, "op=%s type=%s format=%lu usage=0x%lx storage=%s",
+                  op,
+                  piano::direct::texture_type_name(static_cast<uint64_t>(desc.textureType)),
+                  (unsigned long)desc.pixelFormat,
+                  (unsigned long)desc.usage,
+                  piano::direct::storage_mode_name(static_cast<uint64_t>(desc.storageMode)));
+}
+
 struct DirectFormat {
     tex::Format texture;
     uint32_t bytes;
@@ -132,7 +177,13 @@ static NSMethodSignature* directProtocolSignature(id object, SEL selector)
 
 static void forwardUnsupportedDirectInvocation(NSInvocation* invocation)
 {
-    fprintf(stderr, "native-metal direct: unsupported %s\n", sel_getName(invocation.selector));
+    const char* selector = sel_getName(invocation.selector);
+    id target = invocation.target;
+    char detail[256];
+    std::snprintf(detail, sizeof(detail), "class=%.96s selector=%.110s source=direct_forward",
+                  target ? object_getClassName(target) : "?", selector ?: "?");
+    piano::direct::record_failure(piano::direct::FailureReason::selector_fallthrough, detail);
+    fprintf(stderr, "native-metal direct: unsupported %s\n", selector);
     std::vector<std::byte> zero(invocation.methodSignature.methodReturnLength);
     if (!zero.empty())
         [invocation setReturnValue:zero.data()];
@@ -169,7 +220,12 @@ static uint64_t traceObjectID()
 }
 - (void)unsupported:(SEL)selector
 {
-    fprintf(stderr, "native-metal direct: unsupported %s\n", sel_getName(selector));
+    const char* name = sel_getName(selector);
+    char detail[256];
+    std::snprintf(detail, sizeof(detail), "class=%.96s selector=%.110s source=direct_unsupported",
+                  object_getClassName(self), name ?: "?");
+    piano::direct::record_failure(piano::direct::FailureReason::selector_fallthrough, detail);
+    fprintf(stderr, "native-metal direct: unsupported %s\n", name);
 }
 @end
 
@@ -416,7 +472,13 @@ static native::Buffer directHeapView(id<MTLHeap> heap, const BufferHandle& view)
 - (void)didModifyRange:(NSRange)range { (void)range; }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor*)desc offset:(NSUInteger)offset bytesPerRow:(NSUInteger)pitch
 {
-    return makeMetal<id<MTLTexture>>(nullptr, MTLCommandBufferErrorDomain, [&] {
+    char context[192];
+    char base[140];
+    formatDirectTextureDetail(base, sizeof(base), "buffer_newTexture", desc);
+    std::snprintf(context, sizeof(context), "%s offset=%lu pitch=%lu",
+                  base, (unsigned long)offset, (unsigned long)pitch);
+    return makeMetal<id<MTLTexture>>(nullptr, MTLCommandBufferErrorDomain,
+                                     piano::direct::FailureReason::creation_texture_refused, context, [&] {
         if (!pitch || offset >= self.length)
             throw std::invalid_argument("invalid Direct linear texture offset or pitch");
         return metalTexture(self.device, desc, self, offset, u32(pitch), nullptr, 0);
@@ -640,7 +702,11 @@ static std::vector<native::FunctionConstant> computeConstants(NAMDirectFunction*
 }
 - (id<MTLFunction>)newFunctionWithName:(NSString*)name constantValues:(MTLFunctionConstantValues*)values error:(NSError**)error
 {
-    return makeMetal<id<MTLFunction>>(error, MTLLibraryErrorDomain, [&] {
+    char context[128];
+    std::snprintf(context, sizeof(context), "op=newFunctionWithConstants entry=%.80s",
+                  name ? name.UTF8String : "null");
+    return makeMetal<id<MTLFunction>>(error, MTLLibraryErrorDomain,
+                                      piano::direct::FailureReason::dispatch_variant_failed, context, [&] {
         auto* function = (NAMDirectFunction*)[self newFunctionWithName:name];
         if (!function)
             throw std::invalid_argument("Metal function was not found");
@@ -715,6 +781,8 @@ static id<MTLLibrary> metalLibrary(id<MTLDevice> device, NSData* bytes, NSError*
                 if (name)
                     entries[name] = @(kind);
             })) {
+        piano::direct::record_failure(piano::direct::FailureReason::dispatch_no_air_source,
+                                      "op=newLibrary cause=invalid_metallib");
         if (error) *error = directError(@"Invalid Metal library", MTLLibraryErrorDomain);
         return nil;
     }

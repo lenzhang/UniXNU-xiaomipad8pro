@@ -68,6 +68,7 @@
 @interface NAMDirectCommandBuffer : NAMDirectObject <MTLCommandBuffer>
 @property(nonatomic,strong) NAMDirectQueue* queue;
 - (void)fail:(NSString*)reason;
+- (void)fail:(NSString*)reason accounting:(piano::direct::FailureReason)kind detail:(const char*)detail;
 - (BOOL)singleCompute;
 - (void)markScheduled;
 - (void)finishExecution;
@@ -204,17 +205,40 @@
 - (BOOL)retainedReferences { return YES; }
 - (MTLCommandBufferStatus)status { @synchronized(self) { return _status; } }
 - (NSError*)error { @synchronized(self) { return _error; } }
-- (void)fail:(NSString*)reason
+- (void)fail:(NSString*)reason accounting:(piano::direct::FailureReason)kind detail:(const char*)detail
 {
+    bool recorded = false;
     @synchronized(self) {
         if (!_error) {
             _error = directError(reason);
+            recorded = true;
             if (gDirectDeviceState->statsEnabled && gDirectDeviceState->reportedErrors.fetch_add(1) < 8)
                 fprintf(stderr, "native-metal direct: command buffer failed: %s\n", reason.UTF8String);
         }
     }
+    if (recorded) {
+        if (detail && *detail) {
+            piano::direct::record_failure(kind, detail);
+        } else {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "op=command_buffer detail=%.220s",
+                          reason ? reason.UTF8String : "unknown");
+            piano::direct::record_failure(kind, buf);
+        }
+    }
 }
-- (void)unsupported:(SEL)selector { [self fail:@(sel_getName(selector))]; }
+- (void)fail:(NSString*)reason
+{
+    [self fail:reason accounting:piano::direct::FailureReason::command_buffer_failed detail:nullptr];
+}
+- (void)unsupported:(SEL)selector
+{
+    const char* name = sel_getName(selector);
+    char detail[256];
+    std::snprintf(detail, sizeof(detail), "class=%.96s selector=%.110s source=direct_command_buffer",
+                  object_getClassName(self), name ?: "?");
+    [self fail:@(name) accounting:piano::direct::FailureReason::selector_fallthrough detail:detail];
+}
 - (BOOL)beginEncoder
 {
     @synchronized(self) {
@@ -768,7 +792,11 @@ struct DirectComputeWindow {
                         dispatch_async(gDirectDeviceState->presentation, ^{
                             @try { present(); }
                             @catch (NSException* exception) {
-                                fprintf(stderr, "native-metal direct: present: %s\n", exception.reason.UTF8String);
+                                const char* why = exception.reason ? exception.reason.UTF8String : "present exception";
+                                char detail[256];
+                                std::snprintf(detail, sizeof(detail), "op=present detail=%.220s", why);
+                                piano::direct::record_failure(piano::direct::FailureReason::present_failed, detail);
+                                fprintf(stderr, "native-metal direct: present: %s\n", why);
                             }
                         });
                     }
@@ -887,6 +915,7 @@ struct DirectComputeWindow {
 @property(nonatomic,readonly) BOOL ended;
 - (BOOL)finish;
 - (void)fail:(NSString*)reason;
+- (void)fail:(NSString*)reason accounting:(piano::direct::FailureReason)kind detail:(const char*)detail;
 @end
 @implementation NAMDirectEncoder {
     BOOL _ended;
@@ -902,7 +931,18 @@ struct DirectComputeWindow {
     return YES;
 }
 - (void)fail:(NSString*)reason { [self.commandBuffer fail:reason]; }
-- (void)unsupported:(SEL)selector { [self fail:@(sel_getName(selector))]; }
+- (void)fail:(NSString*)reason accounting:(piano::direct::FailureReason)kind detail:(const char*)detail
+{
+    [self.commandBuffer fail:reason accounting:kind detail:detail];
+}
+- (void)unsupported:(SEL)selector
+{
+    const char* name = sel_getName(selector);
+    char detail[256];
+    std::snprintf(detail, sizeof(detail), "class=%.96s selector=%.110s source=direct_encoder",
+                  object_getClassName(self), name ?: "?");
+    [self fail:@(name) accounting:piano::direct::FailureReason::selector_fallthrough detail:detail];
+}
 - (void)insertDebugSignpost:(NSString*)label { (void)label; }
 - (void)pushDebugGroup:(NSString*)label { (void)label; }
 - (void)popDebugGroup {}
@@ -1212,6 +1252,7 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
 {
     if (self.ended || self.commandBuffer.error)
         return;
+    bool inVariant = false;
     try {
         if (!_pipeline)
             throw std::invalid_argument("Direct dispatch has no pipeline");
@@ -1224,7 +1265,9 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
         // A partial edge may shrink a wave even if the nominal group is full.
         const bool fullThreadgroups = !threads || (group[0] && group[1] && group[2] &&
             grid[0] % group[0] == 0 && grid[1] % group[1] == 0 && grid[2] % group[2] == 0);
+        inVariant = true;
         dispatch.pipeline = [_pipeline variant:group fullThreadgroups:fullThreadgroups];
+        inVariant = false;
         dispatch.groups = grid;
         dispatch.threads = threads;
         dispatch.indirect_offset = offset;
@@ -1284,7 +1327,17 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
         if ([message containsString:@"AddressSpace("])
             message = [message stringByAppendingString:
                 @". Supported AIR pointer spaces: Thread Device Constant Threadgroup ThreadgroupImageblock ObjectData MeshOutput Generic (private provenance)."];
-        [self fail:message];
+        if (inVariant) {
+            char classified[240];
+            piano::direct::classify_variant_failure(error.what(), classified, sizeof(classified));
+            char detail[320];
+            std::snprintf(detail, sizeof(detail), "op=variant entry=%.64s %.230s",
+                          _pipeline.function.name ? _pipeline.function.name.UTF8String : "unknown",
+                          classified);
+            [self fail:message accounting:piano::direct::FailureReason::dispatch_variant_failed detail:detail];
+        } else {
+            [self fail:message];
+        }
     }
 }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope { _barrier |= scope != 0; }

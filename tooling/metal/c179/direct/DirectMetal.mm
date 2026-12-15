@@ -50,11 +50,19 @@ extern "C" id native_bridge_metal_open_direct(io_service_t service, uint64_t reg
     @synchronized(NAMDirectDeviceMethods.class) {
         if (gDirectDeviceState)
             return gDirectDeviceState->device;
-        if (!service || !native_adreno_direct_master_enabled())
+        if (!service)
             return nil;
+        if (!native_adreno_direct_master_enabled()) {
+            piano::direct::record_failure(piano::direct::FailureReason::device_open_failed,
+                                          "op=open_direct cause=master_disabled");
+            return nil;
+        }
         static const Class cls = directDeviceClass();
-        if (!cls)
+        if (!cls) {
+            piano::direct::record_failure(piano::direct::FailureReason::device_open_failed,
+                                          "op=open_direct cause=class_alloc_failed");
             return nil;
+        }
         try {
             auto state = std::make_unique<DirectDeviceState>();
             state->backend = std::make_unique<render::MetalBackend>(service);
@@ -65,8 +73,11 @@ extern "C" id native_bridge_metal_open_direct(io_service_t service, uint64_t reg
             state->port = service;
             state->registryID = registryID;
             state->device = [[cls alloc] initWithAcceleratorPort:service];
-            if (!state->device)
+            if (!state->device) {
+                piano::direct::record_failure(piano::direct::FailureReason::device_open_failed,
+                                              "op=open_direct cause=device_init_failed");
                 return nil;
+            }
             gDirectDeviceState = state.release();
             const char* timing = std::getenv("PIANO_DIRECT_GPU_TIMING");
             if (timing && (!strcmp(timing, "1") || !strcmp(timing, "2")))
@@ -92,23 +103,29 @@ extern "C" id native_bridge_metal_open_direct(io_service_t service, uint64_t reg
                         (unsigned long long)state.heapBindings.load(), (unsigned long long)state.heapViews.load());
                     const auto cache = state.backend->compute->shader_cache_stats();
                     const auto graphics = render::unwrap(state.backend->render).try_cache_stats();
+                    char failures[1024];
+                    piano::direct::format_failure_stats(failures, sizeof(failures));
                     fprintf(stderr, "native-metal direct: device=\"Piano A830 Direct\" class=NAMDirectDevice "
                         "compiled_pipelines=%llu command_buffers=%llu batched_command_buffers=%llu "
                         "compute_submits=%llu native_dispatches=%llu native_blits=%llu "
                         "binding_requests=%llu binding_creations=%llu command_buffer_errors=%u pipeline_errors=%u "
-                        "cache_hits=%llu cache_misses=%llu\n",
+                        "cache_hits=%llu cache_misses=%llu %s\n",
                         (unsigned long long)state.compiledPipelines.load(), (unsigned long long)state.commandBuffers.load(),
                         (unsigned long long)state.batchedCommandBuffers.load(), (unsigned long long)state.computeSubmits.load(),
                         (unsigned long long)state.nativeDispatches.load(), (unsigned long long)state.nativeBlits.load(),
                         (unsigned long long)state.bindingRequests.load(), (unsigned long long)state.bindingCreations.load(),
                         state.reportedErrors.load(), state.pipelineErrors.load(),
                         (unsigned long long)(cache.hits + graphics.hits),
-                        (unsigned long long)(cache.misses + graphics.compilations));
+                        (unsigned long long)(cache.misses + graphics.compilations),
+                        failures);
                 });
             }
             startScanout();
             return gDirectDeviceState->device;
         } catch (const std::exception& error) {
+            char detail[256];
+            std::snprintf(detail, sizeof(detail), "op=open_direct detail=%.210s", error.what());
+            piano::direct::record_failure(piano::direct::FailureReason::device_open_failed, detail);
             fprintf(stderr, "native-metal direct: cannot open the accelerator: %s\n", error.what());
             return nil;
         }

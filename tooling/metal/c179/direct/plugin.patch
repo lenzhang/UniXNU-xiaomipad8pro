@@ -1,9 +1,10 @@
 --- a/plugin.mm
 +++ b/plugin.mm
-@@ -18,7 +18,14 @@
+@@ -18,7 +18,15 @@
  #include <sys/sysctl.h>
  #include <unistd.h>
  #include "NativeBridgeMetalFrontend.h"
++#include "DirectFailureAccounting.hpp"
 +#include "render/DirectRenderC.h"
 +#include <initializer_list>
 +
@@ -15,7 +16,7 @@
  
  @interface IOGPUMetalDevice : NSObject
  @end
-@@ -32,6 +39,7 @@
+@@ -32,6 +40,7 @@
      fprintf(stderr, "NativeAdrenoMetal: %s: missing %s %s\n", getprogname(), cls, selector);
  }
  
@@ -23,7 +24,7 @@
  // Turnip travels beside this executable (Contents/MacOS/libvulkan_freedreno.dylib).
  static bool turnipPath(char *path, size_t size)
  {
-@@ -46,6 +54,8 @@
+@@ -46,6 +55,8 @@
      return access(path, R_OK) == 0;
  }
  
@@ -32,7 +33,7 @@
  // What +[IOGPUMetalDevice registerAcceleratorService:] and its clients take from an IOGPUMetalDevice, which the frontend's device (an _MTLDevice)
  // is not: registration hands it the accelerator's service object (-_setAcceleratorService:, kept like IOGPU's ivar), Metal's wrappers set
  // themselves (-_setDeviceWrapper:, weak; -_deviceWrapper is the device itself without one, over _MTLDevice's nil, which made
-@@ -238,7 +248,6 @@
+@@ -238,7 +249,6 @@
      };
      Class cls = object_getClass(device);
      addMethods(cls, deviceMethods, sizeof deviceMethods / sizeof *deviceMethods);
@@ -40,7 +41,7 @@
      static const MethodSpec queueMethods[] = {
          {"getGPUPriority", (IMP)getGPUPriority, "Q16@0:8", false},
          {"getBackgroundGPUPriority", (IMP)getBackgroundGPUPriority, "Q16@0:8", false},
-@@ -246,15 +255,16 @@
+@@ -246,15 +256,16 @@
          {"setGPUPriority:offset:", (IMP)setGPUPriorityOffset, "B32@0:8Q16Q24", false},
          {"_setGPUPriority:backgroundPriority:", (IMP)setBothGPUPriorities, "B32@0:8Q16Q24", false},
      };
@@ -60,7 +61,7 @@
      for (const char *name : resources)
          if (Class resource = objc_getClass(name))
              addMethods(resource, resourceMethods, sizeof resourceMethods / sizeof *resourceMethods);
-@@ -266,8 +276,14 @@
+@@ -266,8 +277,14 @@
      };
      if (Class function = objc_getClass("NBFunction"))
          addMethods(function, functionMethods, sizeof functionMethods / sizeof *functionMethods);
@@ -77,7 +78,7 @@
      // The frontend's classes declare no Metal protocols, and clients check them: MPSCommandBufferImageCache's init returns nil for a
      // command buffer that does not conform to MTLCommandBuffer, and MPSAutoCache reads through it (WindowServer after login).
      static const char *const conformances[][2] = {
-@@ -299,13 +313,21 @@
+@@ -299,13 +316,27 @@
          if (tried)
              return device;
          tried = true;
@@ -85,11 +86,17 @@
 +        IORegistryEntryGetRegistryEntryID(port, &registryID);
 +
 +#ifdef PIANO_NO_VULKAN_ICD
++        if (!port)
++            piano::direct::record_failure(piano::direct::FailureReason::device_open_failed,
++                                          "op=plugin_open_direct cause=null_port");
 +        device = native_bridge_metal_open_direct(port, registryID);
 +#else
-+        if (piano_render_enabled())
++        if (piano_render_enabled()) {
++            if (!port)
++                piano::direct::record_failure(piano::direct::FailureReason::device_open_failed,
++                                              "op=plugin_open_direct cause=null_port");
 +            device = native_bridge_metal_open_direct(port, registryID);
-+        else {
++        } else {
          char turnip[1024];
          if (!turnipPath(turnip, sizeof turnip)) {
              fprintf(stderr, "NativeAdrenoMetal: %s: no Turnip beside the plugin\n", getprogname());
@@ -101,7 +108,7 @@
          // Turnip's darwin backend opens the accelerator itself, by class (its default is the iOS IOAcceleratorES) with the plugin's type.
          setenv("TU_DARWIN_SERVICE", "AGXAccelerator", 1);
          // The runtime's pooled blocks (the board's patches/metal2vulkan/0019): 16 MiB, not the runtime's 64, unless
-@@ -340,10 +362,6 @@
+@@ -340,10 +371,6 @@
              setenv("METAL2VULKAN_YCBCR_PLANES_ONLY", "1", 0);
          // The frontend's refusals (a texture it does not make, with the reason) on stderr too, where stderr-log=1 shows them.
          setenv("NMB_LOG_STDERR", "1", 1);
@@ -112,7 +119,7 @@
          // The runtime needs a writable shader-cache directory. First where Metal itself keeps one, the user cache directory's
          // com.apple.metal/<bundle or program> -- every system sandbox profile allows METAL_CACHE_PATH (iconservicesagent's allows
          // neither the cache directory itself nor the process's folder in it: every write there was denied, icons came out empty) --
-@@ -431,13 +449,20 @@
+@@ -431,13 +458,20 @@
                  fprintf(stderr, "NativeAdrenoMetal: %s: without a disk cache refused: %.160s\n", getprogname(), kind ? kind : error ? error : "");
              }
          }
