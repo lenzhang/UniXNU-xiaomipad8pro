@@ -1152,11 +1152,12 @@ int main()
       // End-to-end MO Data RX routing + en0 reinjection + cross-ring REO2SW1 <-> kHttErrDst dedup.
       auto stampKey = [&](uint32_t cookie, uint16_t peerId, uint8_t tid, uint16_t seqCtrl, bool validFlag) {
         uint8_t *va = mrx.refillVa[cookie];
+        put32(va + kRxDescMpduInfo3, kRxDescAstValid);
         va[kRxDescPeerId] = uint8_t(peerId);
         va[kRxDescPeerId + 1] = uint8_t(peerId >> 8);
         put32(va + kRxDescMpduInfo2, uint32_t(tid & kRxDescTidMask) << kRxDescTidShift);
         if (validFlag) {
-          put32(va + kRxDescMpduInfo4, kRxDescSeqCtrlValid);
+          put32(va + kRxDescMpduInfo4, kRxDescSeqCtrlValid | kRxDescQosCtrlValid);
           va[kRxDescSeqCtrl] = uint8_t(seqCtrl);
           va[kRxDescSeqCtrl + 1] = uint8_t(seqCtrl >> 8);
         } else {
@@ -1164,6 +1165,17 @@ int main()
                 (uint32_t(seqCtrl >> 4) << kRxDescInfo4SeqNumShift) | (uint32_t(seqCtrl & 0xfu) << kRxDescInfo4FragShift));
         }
       };
+
+      dedup.reset();
+      auto duplicate = [&]() { return dpdetail::rxDuplicate(dedup, mrx.refillVa[12], 0, 4000, act, drp); };
+      stampKey(12, 11, 0, 0x1234, false);
+      CHECK(!duplicate() && !duplicate() && dedup.cursor == 0); // invalid even with nonzero info4 seq and fragment
+      stampKey(12, 11, 0, 0x1234, true);
+      CHECK(!duplicate() && duplicate());
+      put32(mrx.refillVa[12] + kRxDescMpduInfo4, kRxDescSeqCtrlValid);
+      CHECK(!duplicate() && duplicate()); // non-QoS is independent of TID 0
+      put32(mrx.refillVa[12] + kRxDescMpduInfo3, 0);
+      CHECK(!duplicate() && dedup.cursor == 2);
 
       // Reserve enough room in the refill ring tail for 6 more buffers (cookies 12..17).
       *mrx.ring[kHttRefill].tail = 20 * mrx.ring[kHttRefill].entryWords;
@@ -1179,7 +1191,7 @@ int main()
       fillRx(mrx, 14, en0Ip, 0, 0, true, kRxDecapEthernet);
       stampKey(14, 11, 0, 0x0220, true);
       fillRx(mrx, 15, en0Eapol, 0, 0, true, kRxDecapEthernet);
-      stampKey(15, 11, 6, 0x0230, false);   // exercises info4 seq/frag fallback
+      stampKey(15, 11, 6, 0x0230, false);   // invalid seq/frag still delivers, without recording a key
 
       for (unsigned k = 0; k < 4; ++k) {
         std::memset(slot(7 + k), 0, err.entryWords * 4);
@@ -1209,6 +1221,8 @@ int main()
           });
       CHECK(m2Polled == 4 && dataSeen == 2 && moStats.errDataCandidates == 2 && moStats.errDataDelivered == 2);
       CHECK(en0EthSeen == 1 && en0EapolSeen == 1 && moStats.errEn0Reinjected == 2 && moStats.errEn0DedupDropped == 0);
+
+      CHECK(dedup.cursor == 1 && !dedup.checkAndRecord(11, 6, 0x0230, 5000));
 
       // Cross-ring dedup: en0Ip (peer 11, tid 0, seq 0x0220) now also arrives on REO2SW1 within 250 ms -> dropped!
       fillRx(mrx, 16, en0Ip, 0, 0, true, kRxDecapEthernet);

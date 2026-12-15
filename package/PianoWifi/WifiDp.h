@@ -763,12 +763,12 @@ struct DpRxDedup {
   // A-MSDU aware dedup: subframes of one MPDU share (peer_id, tid, seq_ctrl). Check on the first MSDU (or a lone
   // MSDU without first/last place bits when not inside an A-MSDU), and propagate that verdict across remaining subframes.
   bool checkMsdu(uint16_t peerId, uint8_t tid, uint16_t seqCtrl, uint32_t info5, uint64_t nowMs,
-                 bool &amsduActive, bool &amsduDrop)
+                 bool &amsduActive, bool &amsduDrop, bool validKey = true)
   {
     const bool first = (info5 & kRxDescFirstMsdu) != 0;
     const bool last = (info5 & kRxDescLastMsdu) != 0;
     if (first || (!last && !amsduActive)) {
-      const bool dup = checkAndRecord(peerId, tid, seqCtrl, nowMs);
+      const bool dup = validKey && checkAndRecord(peerId, tid, seqCtrl, nowMs);
       amsduActive = first && !last;
       amsduDrop = amsduActive && dup;
       return dup;
@@ -783,23 +783,21 @@ struct DpRxDedup {
       return dup;
     }
     // Single MSDU with only last bit set (no active A-MSDU).
-    return checkAndRecord(peerId, tid, seqCtrl, nowMs);
+    return validKey && checkAndRecord(peerId, tid, seqCtrl, nowMs);
   }
 };
 
 namespace dpdetail {
-inline void rxSeqKey(const uint8_t *va, uint16_t &peerId, uint8_t &tid, uint16_t &seqCtrl)
+inline bool rxDuplicate(DpRxDedup &dedup, const uint8_t *va, uint32_t info5, uint64_t nowMs, bool &active, bool &drop)
 {
-  peerId = uint16_t(get16(va + kRxDescPeerId));
-  tid = uint8_t((get32(va + kRxDescMpduInfo2) >> kRxDescTidShift) & kRxDescTidMask);
   const uint32_t info4 = get32(va + kRxDescMpduInfo4);
-  if (info4 & kRxDescSeqCtrlValid) {
-    seqCtrl = uint16_t(get16(va + kRxDescSeqCtrl));
-  } else {
-    const uint32_t seq = (info4 >> kRxDescInfo4SeqNumShift) & kRxDescInfo4SeqNumMask;
-    const uint32_t frag = (info4 >> kRxDescInfo4FragShift) & kRxDescInfo4FragMask;
-    seqCtrl = uint16_t((seq << 4) | frag);
-  }
+  const uint16_t peer = uint16_t(get16(va + kRxDescPeerId));
+  // The info4 sequence/fragment fields share seq_ctrl's validity bit. Keep the
+  // A-MSDU boundaries even when the first MSDU cannot supply a key.
+  const bool valid = (info4 & kRxDescSeqCtrlValid) && (get16(va + kRxDescMpduInfo3) & kRxDescAstValid) && peer != 0xffff;
+  const uint8_t tid = (info4 & kRxDescQosCtrlValid)
+      ? uint8_t((get32(va + kRxDescMpduInfo2) >> kRxDescTidShift) & kRxDescTidMask) : 16; // non-QoS
+  return dedup.checkMsdu(peer, tid, uint16_t(get16(va + kRxDescSeqCtrl)), info5, nowMs, active, drop, valid);
 }
 
 // RX buffers are read-only on the CPU, so no dirty lines can survive a repost. After completion, make only the bytes the CPU
@@ -869,12 +867,8 @@ inline bool deliverBuffer(Dp &dp, RxBufferView &buffer, bool continuation, bool 
   } else if (!validLength) {
     ++dp.st.rxTooLong;
   } else {
-    if (dedup && amsduActive && amsduDrop) {
-      uint16_t keyPeer = 0, keySeq = 0;
-      uint8_t keyTid = 0;
-      rxSeqKey(va, keyPeer, keyTid, keySeq);
-      if (dedup->checkMsdu(keyPeer, keyTid, keySeq, info5, nowMs, *amsduActive, *amsduDrop)) return false;
-    }
+    if (dedup && amsduActive && amsduDrop && rxDuplicate(*dedup, va, info5, nowMs, *amsduActive, *amsduDrop))
+      return false;
     const bool eapol = frame[12] == 0x88 && frame[13] == 0x8e;
     ++dp.st.rxFrames;
     dp.st.rxBytes += length;
@@ -1327,14 +1321,8 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
                  !(info13 & kRxDescNullData) && length >= 14) {
         buffer.syncThrough(kRxDescBytes + pad + length);
         const uint8_t *frame = va + kRxDescBytes + pad;
-        bool duplicate = false;
-        if (en0Dedup) {
-          uint16_t keyPeer = 0, keySeq = 0;
-          uint8_t keyTid = 0;
-          rxSeqKey(va, keyPeer, keyTid, keySeq);
-          duplicate = en0Dedup->checkMsdu(keyPeer, keyTid, keySeq, info5, nowUs / 1000,
-                                          en0Dedup->amsduActiveMo, en0Dedup->amsduDropMo);
-        }
+        const bool duplicate = en0Dedup && rxDuplicate(*en0Dedup, va, info5, nowUs / 1000,
+                                                        en0Dedup->amsduActiveMo, en0Dedup->amsduDropMo);
         if (duplicate) {
           ++st.errEn0DedupDropped;
         } else {
