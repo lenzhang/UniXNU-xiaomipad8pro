@@ -43,6 +43,48 @@ struct DirectHostFenceEvent {
 enum class DirectHostMode : unsigned { native, scanout, legacy, timeout, hold_fence, single_slot, two_slot, benchmark, no_rt, coherent_benchmark };
 enum class DirectHostOp : unsigned { compute = 1, blit = 2, render = 3 };
 
+extern "C" bool dmHostSetup(DirectHostMode mode, unsigned rejectOn, bool loss);
+extern "C" bool dmNotifyLoss();
+
+struct DMTrace {
+    uint64_t seq, handle, offset, length;
+    uint32_t engine, method, tag, kind;
+};
+
+enum class DMTraceKind : uint32_t { attempt = 1, acceptance, completion, ib, upload, manifest, layout, slot, limit };
+enum DMTraceFlags : uint32_t {
+    DMTraceCaptureLimit = 1, DMTraceUnmapped = 2, DMTraceMalformed = 4, DMTraceCycle = 8, DMTraceShortBuffer = 16
+};
+
+struct DMTracePayload {
+    uint32_t version, headerBytes, flags;
+    int32_t status;
+    uint64_t logicalID, fence, iova, cpuTag;
+    uint64_t parent, parentOffset; // Parent record's one-based index and the referencing packet's byte offset.
+    uint64_t capturedBytes;
+    uint32_t manifestFlags, pagesAndFlags;
+    uint64_t generation, dataAddress, dataHandle, dataOffset, dataBytes;
+    uint64_t flagAddress, flagHandle, flagOffset, flagBytes;
+    uint32_t root, bind, stage, set, slot, slotKind;
+};
+
+// Returns the available payload size (header and copied bytes), or zero at EOF.
+// A larger return than capacity signals a short destination. Header flags
+// distinguish that from a capture limit or a reference with no live CPU map.
+extern "C" size_t dmTrace(size_t index, DMTrace*, void*, size_t capacity);
+
+struct DMLayoutKey {
+    uint64_t submission, generation; // Zero submission selects the next attempt.
+    uint32_t root, bind, stage, set;  // Bind is zero-based, UINT32_MAX matches every bind.
+    bool sentinel;
+};
+extern "C" void dmExpectLayout(uint32_t root, uint32_t count, const uint8_t* kinds);
+extern "C" bool dmExpectLayoutKeyed(const DMLayoutKey*, uint32_t count, const uint8_t* kinds);
+inline bool dmExpectLayout(const DMLayoutKey& key, uint32_t count, const uint8_t* kinds)
+{
+    return dmExpectLayoutKeyed(&key, count, kinds);
+}
+
 extern "C" void piano_phase3_host_setup(DirectHostMode);
 extern "C" void piano_phase3_host_stats(DirectHostStats*);
 extern "C" void piano_phase3_host_offer(const void*, uint64_t, uint64_t, uint32_t);
