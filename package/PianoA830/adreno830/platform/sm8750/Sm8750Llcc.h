@@ -141,6 +141,28 @@ void Sm8750LlccAbortGpu(const Sm8750LlccIo *, Sm8750Llcc *);
 Sm8750LlccStatus Sm8750LlccDisableGpu(const Sm8750LlccIo *, Sm8750Llcc *);
 int Sm8750LlccGpuScid(const Sm8750Llcc *);
 
+typedef enum {
+    Sm8750LlccCpussUnavailable,
+    Sm8750LlccCpussOk,
+    Sm8750LlccCpussFirmwareActive,
+    Sm8750LlccCpussTimeout,
+    Sm8750LlccCpussMismatch,
+} Sm8750LlccCpussResult;
+
+typedef struct {
+    uint32_t trp_status, attr[4], wrs;
+    uint32_t algo;  /* SCID 1 bits packed in ascending register order, stale enable in bit 0 */
+    Sm8750LlccCpussResult result;
+} Sm8750LlccCpuss;
+
+typedef void (*Sm8750LlccLog)(const char *format, ...) __attribute__((format(printf, 1, 2)));
+
+/* Once on the four-bank SM8750. Serialize access to the shared LLCC words with the GPU transactions.
+ * The optional log is synchronous and receives the PRE evidence before any configuration write. */
+void Sm8750LlccEnableCpuss(const Sm8750LlccIo *, Sm8750LlccCpuss *, Sm8750LlccLog);
+Sm8750LlccStatus Sm8750LlccSetCpussWrs(const Sm8750LlccIo *, Sm8750LlccCpuss *, int enable);
+const char *Sm8750LlccCpussResultName(Sm8750LlccCpussResult);
+
 #ifdef __cplusplus
 }
 #endif

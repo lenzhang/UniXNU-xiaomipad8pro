@@ -1185,7 +1185,7 @@
 #define SM8750_LLCC_ATTR2_FIXED_SIZE    (1u << 8)
 #define SM8750_LLCC_ATTR2_PRIORITY(p)   (((uint32_t)(p) & 7u) << 12)
 #define SM8750_LLCC_ATTR3_MAX_CAP(kib, banks) (((uint32_t)(kib) * 1024u / (uint32_t)(banks)) >> 6)
-#define SM8750_LLCC_SCID_CPUSS          1u              /* 5120 KiB，固件 activate_on_init（只读看状态） */
+#define SM8750_LLCC_SCID_CPUSS          1u              /* 5120 KiB, priority 1, activate on init */
 #define SM8750_LLCC_SCID_GPU            9u              /* 5632 KiB，prio 1，fixed，bonus 全开，write_scid(_cacheable)_en */
 #define SM8750_LLCC_SCID_GPUHTW         11u             /* 512 KiB，prio 1，fixed，bonus 全开 */
 #define SM8750_LLCC_SCID_WRCACHE        31u

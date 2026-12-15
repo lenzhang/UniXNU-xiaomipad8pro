@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "Sm8750Llcc.h"
+#include "../../A830Regs.h"
 
 enum {GpuBit = 1u << Sm8750LlccSliceGpu, StateMask = Sm8750LlccStatusActive | Sm8750LlccStatusDeactive};
 static const uint32_t slices[] = {Sm8750LlccSliceGpu, Sm8750LlccSliceGpuHtw};
@@ -178,10 +179,10 @@ static Sm8750LlccStatus poll(const Sm8750LlccIo *io, Sm8750LlccTrace *trace, Sm8
     }
 }
 
-static Sm8750LlccStatus change_state(const Sm8750LlccIo *io, Sm8750LlccTrace *trace, unsigned i, int activate,
+static Sm8750LlccStatus change_state(const Sm8750LlccIo *io, Sm8750LlccTrace *trace, uint32_t slice, int activate,
                                      Sm8750LlccWord *seen)
 {
-    const uint32_t ctrl = ctrl_offset(i), reg = ctrl + Sm8750LlccStatusOffset, slice = slices[i];
+    const uint32_t ctrl = Sm8750LlccActCtrlStride * slice, reg = ctrl + Sm8750LlccStatusOffset;
     const uint32_t opcode = activate ? Sm8750LlccOpcodeActivate : Sm8750LlccOpcodeDeactivate;
     const uint32_t want = activate ? Sm8750LlccStatusActive : Sm8750LlccStatusDeactive;
     const uint32_t opposite = StateMask ^ want;
@@ -227,7 +228,7 @@ static Sm8750LlccStatus drop_votes(const Sm8750LlccIo *io, Sm8750Llcc *llcc, Sm8
         const uint32_t bit = 1u << slices[i];
         if (!(llcc->owned & bit))
             continue;
-        const Sm8750LlccStatus status = change_state(io, trace, i, 0, &llcc->post.trp[i]);
+        const Sm8750LlccStatus status = change_state(io, trace, slices[i], 0, &llcc->post.trp[i]);
         record_state(llcc, i, &llcc->post.trp[i]);
         if (rollback) {
             llcc->rollback_slices |= bit;
@@ -345,7 +346,7 @@ Sm8750LlccStatus Sm8750LlccEnableGpu(const Sm8750LlccIo *io, Sm8750Llcc *llcc)
         if (llcc->active & bit)
             continue;
         llcc->owned |= bit;   /* even a failed trigger or poll can leave a vote live */
-        status = change_state(io, &llcc->trace, i, 1, &llcc->post.trp[i]);
+        status = change_state(io, &llcc->trace, slices[i], 1, &llcc->post.trp[i]);
         record_state(llcc, i, &llcc->post.trp[i]);
     }
     if (status == Sm8750LlccOk) {
@@ -386,4 +387,137 @@ Sm8750LlccStatus Sm8750LlccDisableGpu(const Sm8750LlccIo *io, Sm8750Llcc *llcc)
 int Sm8750LlccGpuScid(const Sm8750Llcc *llcc)
 {
     return llcc && llcc->ready ? Sm8750LlccSliceGpu : -1;
+}
+
+enum {
+    Cpuss = SM8750_LLCC_SCID_CPUSS,
+    CpussBit = 1u << Cpuss,
+    CpussTrpStatus = Sm8750LlccActCtrlStride * Cpuss + Sm8750LlccStatusOffset,
+    /* Linux v6 stores capacity in 64-byte lines per bank. SM8750 has four banks. */
+    CpussCapacity = SM8750_LLCC_ATTR3_MAX_CAP(5120u, Sm8750LlccBankCount),
+};
+
+static const uint32_t cpuss_algo_offsets[] = {
+    Sm8750LlccStaleEn, Sm8750LlccStaleCapEn, Sm8750LlccMru0, Sm8750LlccMru1,
+    Sm8750LlccAlloc0, Sm8750LlccAlloc1, Sm8750LlccAlloc2, Sm8750LlccAlloc3,
+};
+
+static Sm8750LlccStatus cpuss_read(const Sm8750LlccIo *io, uint32_t offset, uint32_t *value)
+{
+    return io->read32(io->cookie, Sm8750LlccBroadcastOr, offset, value) ? Sm8750LlccIoError : Sm8750LlccOk;
+}
+
+static Sm8750LlccStatus cpuss_write_checked(const Sm8750LlccIo *io, uint32_t offset, uint32_t want, uint32_t *value)
+{
+    Sm8750LlccTrace trace = {0};
+    Sm8750LlccWord seen;
+    const Sm8750LlccStatus status = write_checked(io, &trace, Sm8750LlccStepShared, Cpuss, offset, want, &seen);
+    if (seen.valid)
+        *value = seen.any;
+    return status;
+}
+
+static Sm8750LlccStatus cpuss_update_bit(const Sm8750LlccIo *io, uint32_t offset, uint32_t bit, uint32_t *value)
+{
+    const uint32_t want = (*value & ~(uint32_t)CpussBit) | bit;
+    return *value == want ? Sm8750LlccOk : cpuss_write_checked(io, offset, want, value);
+}
+
+static Sm8750LlccCpussResult cpuss_enable(const Sm8750LlccIo *io, Sm8750LlccCpuss *state, Sm8750LlccLog log)
+{
+    uint32_t version, cacheable, algo[sizeof(cpuss_algo_offsets) / sizeof(cpuss_algo_offsets[0])];
+    if (!io_valid(io) || cpuss_read(io, Sm8750LlccCommonHwInfo, &version) ||
+        (version & 0xff000000u) != Sm8750LlccVersion6)
+        return Sm8750LlccCpussMismatch;
+
+    /* A denied EL2 load may abort before the snapshot can be printed. Name the first SCID 1 load on the console. */
+    if (log)
+        log("llcc-cpuss PRE read trp_status_pa=0x%08x\n", Sm8750LlccBroadcastOrPhys + (uint32_t)CpussTrpStatus);
+    const Sm8750LlccStatus trp_read = cpuss_read(io, CpussTrpStatus, &state->trp_status);
+    int answered = trp_read == Sm8750LlccOk;
+    for (unsigned i = 0; i < 4; i++)
+        answered &= cpuss_read(io, attr_bases[i] + Sm8750LlccAttrStride * Cpuss, &state->attr[i]) == Sm8750LlccOk;
+    answered &= cpuss_read(io, Sm8750LlccWrsEn, &state->wrs) == Sm8750LlccOk;
+    answered &= cpuss_read(io, Sm8750LlccWrsCacheableEn, &cacheable) == Sm8750LlccOk;
+    for (unsigned i = 0; i < sizeof(algo) / sizeof(algo[0]); i++) {
+        algo[i] = 0;
+        answered &= cpuss_read(io, cpuss_algo_offsets[i], &algo[i]) == Sm8750LlccOk;
+        if (algo[i] & CpussBit)
+            state->algo |= 1u << i;
+    }
+    if (log)
+        log("llcc-cpuss PRE trp_status=0x%08x attr0=0x%08x attr1=0x%08x attr2=0x%08x attr3=0x%08x wrs=0x%08x algo=0x%08x\n",
+            state->trp_status, state->attr[0], state->attr[1], state->attr[2], state->attr[3], state->wrs, state->algo);
+    if (!answered)
+        return Sm8750LlccCpussMismatch;
+
+    const uint32_t trp = state->trp_status & StateMask;
+    if (trp & Sm8750LlccStatusActive) {
+        const uint32_t before = state->wrs;
+        if (cpuss_update_bit(io, Sm8750LlccWrsEn, CpussBit, &state->wrs))
+            return Sm8750LlccCpussMismatch;
+        if (log)
+            log("llcc-cpuss firmware-active wrs=0x%08x->0x%08x\n", before, state->wrs);
+        return Sm8750LlccCpussFirmwareActive;
+    }
+    if (trp != Sm8750LlccStatusDeactive || (state->trp_status & Sm8750LlccStatusActComplete))
+        return Sm8750LlccCpussMismatch;
+
+    /* SCID 1's normal, variable-size slice: reserved ways 0, all bonus ways, priority 1. */
+    const uint32_t attr[] = {0, 0xffffffffu, SM8750_LLCC_ATTR2_PRIORITY(1), CpussCapacity};
+    for (unsigned i = 0; i < sizeof(attr) / sizeof(attr[0]); i++)
+        if (cpuss_write_checked(io, attr_bases[i] + Sm8750LlccAttrStride * Cpuss, attr[i], &state->attr[i]))
+            return Sm8750LlccCpussMismatch;
+    if (cpuss_update_bit(io, Sm8750LlccWrsEn, CpussBit, &state->wrs) ||
+        cpuss_update_bit(io, Sm8750LlccWrsCacheableEn, 0, &cacheable))
+        return Sm8750LlccCpussMismatch;
+    for (unsigned i = 0; i < sizeof(algo) / sizeof(algo[0]); i++) {
+        const Sm8750LlccStatus status = cpuss_update_bit(io, cpuss_algo_offsets[i], 0, &algo[i]);
+        if (!(algo[i] & CpussBit))
+            state->algo &= ~(1u << i);
+        if (status != Sm8750LlccOk)
+            return Sm8750LlccCpussMismatch;
+    }
+
+    Sm8750LlccTrace trace = {0};
+    Sm8750LlccWord seen;
+    const Sm8750LlccStatus status = change_state(io, &trace, Cpuss, 1, &seen);
+    if (seen.valid)
+        state->trp_status = seen.any;
+    if (status == Sm8750LlccOk)
+        return Sm8750LlccCpussOk;
+    return status == Sm8750LlccTimeout ? Sm8750LlccCpussTimeout : Sm8750LlccCpussMismatch;
+}
+
+void Sm8750LlccEnableCpuss(const Sm8750LlccIo *io, Sm8750LlccCpuss *state, Sm8750LlccLog log)
+{
+    *state = (Sm8750LlccCpuss){0};
+    state->result = cpuss_enable(io, state, log);
+    if (log)
+        log("llcc-cpuss POST trp_status=0x%08x wrs=0x%08x result=%s\n",
+            state->trp_status, state->wrs, Sm8750LlccCpussResultName(state->result));
+}
+
+Sm8750LlccStatus Sm8750LlccSetCpussWrs(const Sm8750LlccIo *io, Sm8750LlccCpuss *state, int enable)
+{
+    if (enable != 0 && enable != 1)
+        return Sm8750LlccArgument;
+    if (state->result != Sm8750LlccCpussOk && state->result != Sm8750LlccCpussFirmwareActive)
+        return Sm8750LlccPolicy;
+    const Sm8750LlccStatus status = cpuss_read(io, Sm8750LlccWrsEn, &state->wrs);
+    if (status != Sm8750LlccOk)
+        return status;
+    /* Existing cache lines remain active and can write back with allocation disabled. */
+    return cpuss_update_bit(io, Sm8750LlccWrsEn, enable ? CpussBit : 0, &state->wrs);
+}
+
+const char *Sm8750LlccCpussResultName(Sm8750LlccCpussResult result)
+{
+    switch (result) {
+    case Sm8750LlccCpussOk: return "ok";
+    case Sm8750LlccCpussFirmwareActive: return "firmware-active";
+    case Sm8750LlccCpussTimeout: return "timeout";
+    case Sm8750LlccCpussMismatch: return "mismatch";
+    default: return "unavailable";
+    }
 }

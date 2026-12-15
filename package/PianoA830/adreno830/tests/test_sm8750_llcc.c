@@ -1,15 +1,16 @@
 /* SPDX-License-Identifier: MIT */
 /* host-test: platform/sm8750/Sm8750Llcc.c */
 /* Model of the SM8750 LLCC v6 as Linux llcc-qcom.c drives it: four banks behind three windows. A write to the
- * broadcast OR window reaches every bank, a read returns the OR of the banks; a read of the broadcast AND window
- * returns the AND; channel 0 answers the common status (bank count). Slice (de)activation starts on ACT_CTRL written
+ * broadcast OR window reaches every bank, a read returns the OR of the banks; channel 0 answers the common status
+ * (bank count). Slice (de)activation starts on ACT_CTRL written
  * with TRIG and then without it, completes after a configurable number of status polls (ACT_COMPLETE on each bank,
  * the state bits flip), and ACT_CLEAR drops ACT_COMPLETE. Any access outside the registers the sequence may touch
- * (ALGO writes, writes to the AND window or channel 0, other slices) aborts the test. Faults: failed reads,
+ * (AND accesses, writes to channel 0, other slices) aborts the test. Faults: failed reads,
  * writes the hypervisor ignores, banks that never complete, a state bit that never clears. The constants are checked
  * against A830Regs.h. */
 #include "../platform/sm8750/Sm8750Llcc.h"
 #include "../A830Regs.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,7 +42,7 @@ typedef struct {
     int pending[Slices];                      /* polls left until the operation completes, -1 none */
     uint32_t pending_opcode[Slices];
     uint32_t version, banks;
-    int latency;                              /* status polls (OR/AND view) before completion */
+    int latency;                              /* OR status polls before completion */
     int timeout_slice;                        /* slice never sets ACT_COMPLETE on activation */
     int missing_active_slice;                 /* slice clears DEACTIVE without setting ACTIVE on activation */
     int stuck_deactivate_slice;               /* deactivation leaves the old state */
@@ -57,6 +58,9 @@ typedef struct {
 
 static Model g;
 static Sm8750Llcc llcc;   /* the board's object: static storage, zero until the first probe */
+static int cpuss_test;
+static unsigned cpuss_lines;
+static char cpuss_log[4][160];
 
 static void log_access(unsigned block, uint32_t offset, uint32_t value, int write)
 {
@@ -144,7 +148,14 @@ static void advance(uint32_t s)
 static int model_read(void *cookie, unsigned block, uint32_t offset, uint32_t *value)
 {
     (void)cookie;
-    CHECK(block < Sm8750LlccBlocks && !(offset & 3), "read block %u offset %#x", block, offset);
+    CHECK(block < Sm8750LlccBlocks && block != Sm8750LlccBroadcastAnd && !(offset & 3),
+          "read block %u offset %#x", block, offset);
+    if (cpuss_test) {
+        CHECK(block == Sm8750LlccBroadcastOr, "CPUSS read outside the OR window");
+        if (offset == 0x1004)
+            CHECK(cpuss_lines && !strcmp(cpuss_log[0], "llcc-cpuss PRE read trp_status_pa=0x26801004\n"),
+                  "console marker before the first SCID 1 status read");
+    }
     log_access(block, offset, 0, 0);
     if (g.fail_read_offset && block == g.fail_read_block && offset == g.fail_read_offset) {
         if (g.fail_read_skip)
@@ -169,15 +180,6 @@ static int model_read(void *cookie, unsigned block, uint32_t offset, uint32_t *v
     uint32_t slice;
     const int kind = decode(offset, &slice);
     CHECK(kind >= 0 && kind != 6 && kind != 8, "read of %#x", offset);
-    if (block == Sm8750LlccBroadcastAnd) {
-        if (kind == 7)
-            advance(slice);
-        uint32_t v = 0xffffffffu;
-        for (unsigned b = 0; b < g.banks; b++)
-            v &= bank_value(b, kind, slice);
-        *value = v;
-        return 0;
-    }
     if (kind == 9) {                  /* common register: one value, whatever the bank count says */
         *value = g.version;
         return 0;
@@ -217,13 +219,14 @@ static int model_write(void *cookie, unsigned block, uint32_t offset, uint32_t v
     log_access(block, offset, value, 1);
     uint32_t slice;
     const int kind = decode(offset, &slice);
-    CHECK(g.surveyed && kind >= 0 && kind != 7 && kind < 9, "write of %#x", offset);
+    CHECK(g.surveyed && kind >= 0 && kind != 7 && (kind < 9 || (cpuss_test && kind == 10)), "write of %#x", offset);
     if (offset == g.fail_write_once) {
         g.fail_write_once = 0;
         return -1;
     }
     if (kind == 6) {
-        CHECK(slice == Sm8750LlccSliceGpu || slice == Sm8750LlccSliceGpuHtw, "ACT_CTRL of slice %u", slice);
+        CHECK(cpuss_test ? slice == 1 && (value == 3 || value == 2) :
+              slice == Sm8750LlccSliceGpu || slice == Sm8750LlccSliceGpuHtw, "ACT_CTRL of slice %u", slice);
         if (value & Sm8750LlccActTrig) {
             g.armed[slice] = 1;
         } else {
@@ -243,7 +246,8 @@ static int model_write(void *cookie, unsigned block, uint32_t offset, uint32_t v
         return 0;
     }
     if (kind <= 3)
-        CHECK(slice == Sm8750LlccSliceGpu || slice == Sm8750LlccSliceGpuHtw, "attribute write to slice %u", slice);
+        CHECK(cpuss_test ? slice == 1 : slice == Sm8750LlccSliceGpu || slice == Sm8750LlccSliceGpuHtw,
+              "attribute write to slice %u", slice);
     for (unsigned b = 0; b < g.banks; b++) {
         if (offset == g.ignore_offset && (g.ignore_bank == Banks || g.ignore_bank == b))
             continue;
@@ -251,6 +255,7 @@ static int model_write(void *cookie, unsigned block, uint32_t offset, uint32_t v
         case 0: case 1: case 2: case 3: g.attr[b][slice][kind] = value; break;
         case 4: g.wrs[b][slice] = value; break;
         case 5: g.wrs_cacheable[b][slice] = value; break;
+        case 10: g.algo[b][slice] = value; break;
         default: break;
         }
     }
@@ -285,6 +290,8 @@ static void reset_model(void)
     g.latency = 2;
     g.timeout_slice = g.missing_active_slice = g.stuck_deactivate_slice = -1;
     g_servedFromOr = g_failServedOffset = 0;
+    cpuss_test = 0;
+    cpuss_lines = 0;
     for (unsigned s = 0; s < Slices; s++) {
         g.pending[s] = -1;
         for (unsigned b = 0; b < Banks; b++)
@@ -374,6 +381,131 @@ static void check_inactive(void)
         CHECK(g.state[b][9] == Sm8750LlccStatusDeactive && g.state[b][11] == Sm8750LlccStatusDeactive,
               "bank %u has an active or pending vote", b);
     CHECK(!llcc.owned && !llcc.active && !llcc.unknown && Sm8750LlccGpuScid(&llcc) == -1, "software agrees");
+}
+
+static void record_cpuss_log(const char *format, ...)
+{
+    CHECK(cpuss_lines < sizeof(cpuss_log) / sizeof(cpuss_log[0]), "extra CPUSS line");
+    va_list args;
+    va_start(args, format);
+    const int len = vsnprintf(cpuss_log[cpuss_lines], sizeof(cpuss_log[0]), format, args);
+    va_end(args);
+    CHECK(len > 0 && (size_t)len < sizeof(cpuss_log[0]), "complete CPUSS line");
+    if (!strncmp(cpuss_log[cpuss_lines], "llcc-cpuss PRE trp_status=", 25)) {
+        static const uint32_t reads[] = {
+            0x64000, 0x1004, 0x41040, 0x41048, 0x41050, 0x41054, 0x42080, 0x42088,
+            0x42008, 0x42010, 0x42018, 0x42020, 0x42028, 0x42030, 0x42038, 0x42040,
+        };
+        CHECK(cpuss_lines == 1 && g.count == sizeof(reads) / sizeof(reads[0]), "PRE reads");
+        for (unsigned i = 0; i < g.count; i++)
+            CHECK(!g.log[i].write && g.log[i].offset == reads[i], "PRE read order index %u", i);
+        g.surveyed++;
+    }
+    cpuss_lines++;
+}
+
+static void test_cpuss(void)
+{
+    const uint32_t other = (1u << 9) | (1u << 12);
+    const uint32_t cpuss_bit = 2;
+    Sm8750LlccCpuss state;
+    reset_model();
+    cpuss_test = 1;
+    for (unsigned b = 0; b < Banks; b++) {
+        g.attr[b][1][0] = 0xaa;
+        g.wrs[b][0] = other;
+        g.wrs_cacheable[b][0] = other | cpuss_bit;
+        for (unsigned i = 0; i < 8; i++)
+            g.algo[b][i] = other | cpuss_bit;
+    }
+    Sm8750LlccEnableCpuss(&io, &state, record_cpuss_log);
+    CHECK(state.result == Sm8750LlccCpussOk && state.trp_status == 1 && state.wrs == (other | cpuss_bit) && state.algo == 0,
+          "activated state");
+    CHECK(cpuss_lines == 3 && !strcmp(cpuss_log[1], "llcc-cpuss PRE trp_status=0x00000002 attr0=0x000000aa "
+          "attr1=0x00000000 attr2=0x00000000 attr3=0x00000000 wrs=0x00001200 algo=0x000000ff\n") &&
+          !strcmp(cpuss_log[2], "llcc-cpuss POST trp_status=0x00000001 wrs=0x00001202 result=ok\n"), "exact boot evidence");
+    static const uint32_t writes[][2] = {
+        {0x41040, 0}, {0x41048, 0xffffffffu}, {0x41050, 0x1000}, {0x41054, 0x5000},
+        {0x42080, 0x1202}, {0x42088, 0x1200},
+        {0x42008, 0x1200}, {0x42010, 0x1200}, {0x42018, 0x1200}, {0x42020, 0x1200},
+        {0x42028, 0x1200}, {0x42030, 0x1200}, {0x42038, 0x1200}, {0x42040, 0x1200},
+        {0x1000, 3}, {0x1000, 2}, {0x1008, 1},
+    };
+    unsigned index = 0;
+    for (unsigned i = 0; i < g.count; i++) {
+        if (!g.log[i].write)
+            continue;
+        CHECK(index < sizeof(writes) / sizeof(writes[0]) && g.log[i].offset == writes[index][0] &&
+              g.log[i].value == writes[index][1], "CPUSS write %u: offset %#x, value %#x", index, g.log[i].offset, g.log[i].value);
+        if (g.log[i].offset == 0x1008)
+            CHECK(i > 0 && !g.log[i-1].write && g.log[i-1].offset == 0x1004, "poll before ACT_CLEAR");
+        index++;
+    }
+    CHECK(index == sizeof(writes) / sizeof(writes[0]) && g.delays == 2, "trigger and bounded OR poll");
+    check_slice_attrs(1, 0, 0xffffffffu, 0x1000, 0x5000);
+
+    /* Use the same WRS setter as the sysctl. A GPU change since boot must survive the RMW. */
+    for (unsigned b = 0; b < Banks; b++)
+        g.wrs[b][0] |= 1u << 11;
+    for (int enable = 0; enable <= 1; enable++) {
+        g.count = 0;
+        const uint32_t before = g.wrs[0][0];
+        CHECK(Sm8750LlccSetCpussWrs(&io, &state, enable) == Sm8750LlccOk && g.count == 3 &&
+              !g.log[0].write && g.log[1].write && !g.log[2].write, "one WRS RMW plus readback");
+        for (unsigned i = 0; i < g.count; i++)
+            CHECK(g.log[i].offset == 0x42080, "runtime only touches WRS");
+        CHECK((state.wrs ^ before) == cpuss_bit && !!(state.wrs & cpuss_bit) == enable && state.trp_status == 1,
+              "only CPUSS WRS bit changed");
+    }
+    g.count = 0;
+    CHECK(Sm8750LlccSetCpussWrs(&io, &state, 1) == Sm8750LlccOk && g.count == 1, "idempotent runtime write");
+    CHECK(Sm8750LlccSetCpussWrs(&io, &state, 2) == Sm8750LlccArgument && g.count == 1, "invalid runtime value");
+
+    for (unsigned enabled = 0; enabled <= 1; enabled++) {
+        reset_model();
+        cpuss_test = 1;
+        for (unsigned b = 0; b < Banks; b++) {
+            g.state[b][1] = Sm8750LlccStatusActive;
+            g.attr[b][1][0] = 19;
+            g.algo[b][7] = cpuss_bit;
+            g.wrs[b][0] = other | (enabled * cpuss_bit);
+        }
+        Sm8750LlccEnableCpuss(&io, &state, record_cpuss_log);
+        CHECK(state.result == Sm8750LlccCpussFirmwareActive && state.attr[0] == 19 && state.algo == 0x80 && cpuss_lines == 4,
+              "firmware state preserved");
+        CHECK(!strcmp(cpuss_log[2], enabled ? "llcc-cpuss firmware-active wrs=0x00001202->0x00001202\n" :
+              "llcc-cpuss firmware-active wrs=0x00001200->0x00001202\n") &&
+              !strcmp(cpuss_log[3], "llcc-cpuss POST trp_status=0x00000001 wrs=0x00001202 result=firmware-active\n"),
+              "firmware evidence");
+        for (unsigned i = 0; i < g.count; i++)
+            CHECK(!g.log[i].write || (g.log[i].offset == 0x42080 && g.log[i].value == (other | cpuss_bit)), "firmware WRS only");
+        CHECK(writes_to(0x42080) == 1 - enabled && g.delays == 0, "firmware activation untouched");
+    }
+
+    reset_model();
+    cpuss_test = 1;
+    g.timeout_slice = 1;
+    Sm8750LlccEnableCpuss(&io, &state, record_cpuss_log);
+    CHECK(state.result == Sm8750LlccCpussTimeout && g.delays == Sm8750LlccPollUs && writes_to(0x1000) == 2 && !writes_to(0x1008) &&
+          cpuss_lines == 3 && !strcmp(cpuss_log[2], "llcc-cpuss POST trp_status=0x00000001 wrs=0x00000002 result=timeout\n"),
+          "timeout logged once without a retry");
+    g.count = 0;
+    CHECK(Sm8750LlccSetCpussWrs(&io, &state, 0) == Sm8750LlccPolicy && g.count == 0, "runtime waits for proven activation");
+
+    reset_model();
+    cpuss_test = 1;
+    g.ignore_offset = 0x41054;
+    g.ignore_bank = Banks;
+    Sm8750LlccEnableCpuss(&io, &state, record_cpuss_log);
+    CHECK(state.result == Sm8750LlccCpussMismatch && !writes_to(0x1000) && writes_to(0x41054) == 1 &&
+          cpuss_lines == 3 && !strcmp(cpuss_log[2], "llcc-cpuss POST trp_status=0x00000002 wrs=0x00000000 result=mismatch\n"),
+          "attribute mismatch stops before activation");
+
+    reset_model();
+    cpuss_test = 1;
+    g.version = 0x05000000;
+    Sm8750LlccEnableCpuss(&io, &state, record_cpuss_log);
+    CHECK(g.count == 1 && !g.log[0].write && state.result == Sm8750LlccCpussMismatch && cpuss_lines == 1, "v6 gate");
 }
 
 int main(void)
@@ -712,7 +844,8 @@ int main(void)
     check_no_and_window();
     CHECK(Sm8750LlccEnableGpu(NULL, &llcc) == Sm8750LlccArgument && Sm8750LlccEnableGpu(&io, NULL) == Sm8750LlccArgument,
           "invalid API arguments");
+    test_cpuss();
     puts("PASS Sm8750Llcc: exact identity, SCT and ALGO/WRS policy, OR-only activation/polls/readback (zero AND accesses), "
-         "ATTR-before-ACT order, fail-closed rollback and ownership");
+         "GPU rollback and ownership, CPUSS PRE/POST, firmware path, bounded timeout, mismatch and WRS-only A/B");
     return 0;
 }
