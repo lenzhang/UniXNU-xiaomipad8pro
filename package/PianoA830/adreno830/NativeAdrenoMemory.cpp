@@ -653,6 +653,20 @@ IOReturn NativeAdrenoMemory::completeUser()
 
 IOReturn NativeAdrenoMemory::walkUserSpans(uint64_t limit)
 {
+    if(imported_) {   /* The task import's own walk, as importTask laid the spans out: page by page over the descriptor, contiguous
+                      * segments coalesced. A resume re-walks the same physical segments, so the remapped leaves are identical. */
+        if(imported_->getLength()!=bytes_)return kIOReturnUnsupported;
+        for(size_t offset=0;offset<bytes_;offset+=4096) {
+            IOByteCount length=0;
+            const addr64_t physical=imported_->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
+            if(!physical || (physical&4095) || length<4096 || physical>=limit || 4096>limit-physical)
+                return kIOReturnUnsupported;
+            if(span_count_ && physical==spans_[span_count_-1].physical+spans_[span_count_-1].bytes)
+                spans_[span_count_-1].bytes+=4096;
+            else spans_[span_count_++]={offset,physical,4096};
+        }
+        return kIOReturnSuccess;
+    }
     size_t base=0;
     const unsigned count=parts_?part_count_:1;
     for(unsigned i=0;i<count;++i) {
@@ -676,6 +690,13 @@ IOReturn NativeAdrenoMemory::walkUserSpans(uint64_t limit)
 IOReturn NativeAdrenoMemory::park()
 {
     if(!parkable() || device_references_)return kIOReturnBusy;
+    if(imported_) {   /* The task import's descriptor is not a kernel allocation: complete() returns its wired pages alone, and
+                      * ownedParked stays untouched (release() subtracts that only under accounted_, which imports never set). */
+        const IOReturn status=imported_->complete();
+        if(status) {quarantine();return status;}
+        prepared_=false;span_count_=0;
+        return kIOReturnSuccess;
+    }
     const IOReturn status=completeUser();
     if(status)return status;
     park_accounted_=true;
@@ -688,6 +709,14 @@ IOReturn NativeAdrenoMemory::resume(unsigned bits,const uint32_t *cancel)
     if(quarantined_ || volatileBacking())return kIOReturnNotReady;
     if(!parked())return prepared_?kIOReturnSuccess:kIOReturnNotReady;
     if(!outputWidth(bits))return kIOReturnBadArgument;
+    if(imported_) {   /* Rewire the task's pages and re-walk them; a failed walk gives the wiring back at once. */
+        const IOReturn status=imported_->prepare();
+        if(status)return status;
+        const IOReturn walked=walkUserSpans(UINT64_C(1)<<bits);
+        if(walked) {(void)imported_->complete();span_count_=0;return walked;}
+        prepared_=true;
+        return kIOReturnSuccess;
+    }
     IOBufferMemoryDescriptor **list=parts_?parts_:&descriptor_;
     const unsigned count=parts_?part_count_:1;
     IOReturn results[NativeAdrenoWireMaxParts];

@@ -182,8 +182,10 @@ public:
     static NativeAdrenoBackingTotals backingTotals();
     NativeAdrenoMemoryFailure lastFailure() const {return failure_;}
     bool unmapped() const {return unmapped_;}
-    bool parkable() const {return unmapped_ && prepared_ && !quarantined_ && !display_lease_.held();}
-    bool parked() const {return unmapped_ && !prepared_ && !quarantined_ && !volatileBacking();}
+    /* A task import (imported_ without device_) parks like an own BO when idle: its pages are wired by prepare() and go back with
+     * complete(). A scanout import (device_) never parks: the GPU writes it non-cacheable and the presenter's device reference holds it. */
+    bool parkable() const {return (unmapped_ || (imported_ && !device_)) && prepared_ && !quarantined_ && !display_lease_.held();}
+    bool parked() const {return (unmapped_ || imported_) && !prepared_ && !quarantined_ && !volatileBacking();}
     bool volatileBacking() const {return volatile_;}
     IOReturn park();
     IOReturn resume(unsigned output_bits,const uint32_t *cancel=nullptr);
