@@ -59,6 +59,7 @@ typedef struct {
 static Model g;
 static Sm8750Llcc llcc;   /* the board's object: static storage, zero until the first probe */
 static int cpuss_test;
+static int cpuss_island_update;
 static unsigned cpuss_lines;
 static char cpuss_log[4][160];
 
@@ -291,6 +292,7 @@ static void reset_model(void)
     g.timeout_slice = g.missing_active_slice = g.stuck_deactivate_slice = -1;
     g_servedFromOr = g_failServedOffset = 0;
     cpuss_test = 0;
+    cpuss_island_update = 0;
     cpuss_lines = 0;
     for (unsigned s = 0; s < Slices; s++) {
         g.pending[s] = -1;
@@ -400,6 +402,9 @@ static void record_cpuss_log(const char *format, ...)
         for (unsigned i = 0; i < g.count; i++)
             CHECK(!g.log[i].write && g.log[i].offset == reads[i], "PRE read order index %u", i);
         g.surveyed++;
+        if (cpuss_island_update)
+            for (unsigned b = 0; b < Banks; b++)
+                g.algo[b][7] &= ~(1u << 12);
     }
     cpuss_lines++;
 }
@@ -411,6 +416,7 @@ static void test_cpuss(void)
     Sm8750LlccCpuss state;
     reset_model();
     cpuss_test = 1;
+    cpuss_island_update = 1;
     for (unsigned b = 0; b < Banks; b++) {
         g.attr[b][1][0] = 0xaa;
         g.wrs[b][0] = other;
@@ -428,7 +434,7 @@ static void test_cpuss(void)
         {0x41040, 0}, {0x41048, 0xffffffffu}, {0x41050, 0x1000}, {0x41054, 0x5000},
         {0x42080, 0x1202}, {0x42088, 0x1200},
         {0x42008, 0x1200}, {0x42010, 0x1200}, {0x42018, 0x1200}, {0x42020, 0x1200},
-        {0x42028, 0x1200}, {0x42030, 0x1200}, {0x42038, 0x1200}, {0x42040, 0x1200},
+        {0x42028, 0x1200}, {0x42030, 0x1200}, {0x42038, 0x1200}, {0x42040, 0x0200},
         {0x1000, 3}, {0x1000, 2}, {0x1008, 1},
     };
     unsigned index = 0;

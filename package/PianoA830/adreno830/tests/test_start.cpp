@@ -2135,6 +2135,8 @@ int main()
     CHECK(run(&b)==kIOReturnSuccess && called("Sm8750LlccEnableCpuss")==1 &&
           adreno830_llcc_cpuss_state().result==Sm8750LlccCpussTimeout && adreno830_llcc_cpuss_set_wrs(0)==Sm8750LlccPolicy);
     faults.clear();
+    b.llcc[4]=b.llcc[5];
+    CHECK(run(&b)==kIOReturnSuccess && !windows.count(Sm8750LlccBroadcastAndPhys) && !called("Sm8750LlccEnableCpuss"));
     /* GPU LLCC OR-view-only activation (fn-rea-llcc-or-activation-1215, 2026-12-15): cpStartOnce gates on Channel 0 and
      * Broadcast OR only (the broadcast-AND window 0x26c00000 is never mapped, read or written), runs EnableGpu before 9a and
      * CommitGpu after ring start, releases owned votes on quiesced slumber, and re-runs EnableGpu on restart. A clean cold

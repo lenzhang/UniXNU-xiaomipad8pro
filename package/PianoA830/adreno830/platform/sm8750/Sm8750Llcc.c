@@ -419,6 +419,9 @@ static Sm8750LlccStatus cpuss_write_checked(const Sm8750LlccIo *io, uint32_t off
 
 static Sm8750LlccStatus cpuss_update_bit(const Sm8750LlccIo *io, uint32_t offset, uint32_t bit, uint32_t *value)
 {
+    const Sm8750LlccStatus status = cpuss_read(io, offset, value);
+    if (status != Sm8750LlccOk)
+        return status;
     const uint32_t want = (*value & ~(uint32_t)CpussBit) | bit;
     return *value == want ? Sm8750LlccOk : cpuss_write_checked(io, offset, want, value);
 }
@@ -504,9 +507,6 @@ Sm8750LlccStatus Sm8750LlccSetCpussWrs(const Sm8750LlccIo *io, Sm8750LlccCpuss *
         return Sm8750LlccArgument;
     if (state->result != Sm8750LlccCpussOk && state->result != Sm8750LlccCpussFirmwareActive)
         return Sm8750LlccPolicy;
-    const Sm8750LlccStatus status = cpuss_read(io, Sm8750LlccWrsEn, &state->wrs);
-    if (status != Sm8750LlccOk)
-        return status;
     /* Existing cache lines remain active and can write back with allocation disabled. */
     return cpuss_update_bit(io, Sm8750LlccWrsEn, enable ? CpussBit : 0, &state->wrs);
 }

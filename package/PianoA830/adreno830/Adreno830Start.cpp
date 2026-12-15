@@ -970,7 +970,7 @@ struct LlccLock {
 const Sm8750LlccIo cpussIo={nullptr,llccRead<false>,llccWrite<false>,llccDelay,nullptr};
 void startCpussLlcc()
 {
-    if(!mapped(A830WinLlccOr))return;
+    if(!mapped(A830WinLlccOr) || g830.win[A830WinLlccOr].phys!=Sm8750LlccBroadcastOrPhys)return;
     void *mutex=os().mutex_alloc?os().mutex_alloc():nullptr;
 #ifdef ADRENO830_HOST_TEST
     Sm8750LlccEnableCpuss(&cpussIo,&g830.llcc_cpuss,nullptr);
@@ -1543,7 +1543,7 @@ IOReturn mapPowerWindows(Adreno830Device *d,Adreno830Failure *f)
             if(A830WinLlcc0+i!=A830WinLlccAnd && b->llcc[i].phys)mapWindow(A830WinLlcc0+i,b->llcc[i],&ignored,0);
     } else {
         const auto &window=b->llcc[A830WinLlccOr-A830WinLlcc0];
-        if(window.phys)mapWindow(A830WinLlccOr,window,&ignored,0);
+        if(window.phys==Sm8750LlccBroadcastOrPhys)mapWindow(A830WinLlccOr,window,&ignored,0);
     }
     return kIOReturnSuccess;
 }
