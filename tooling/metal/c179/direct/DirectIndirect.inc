@@ -441,3 +441,61 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
         [self executeIndirect:buffer range:NSMakeRange(0, 0) indirect:indirect offset:offset];
 }
 @end
+
+// Take this snapshot on the worker at the position of the execute operation.
+// Each block owns one draw and its resources. The render lane supplies a live
+// replay encoder with the parent state and restores that state afterwards.
+using DirectIndirectDraw = void (^)(id<MTLRenderCommandEncoder>);
+
+@implementation NAMDirectIndirectCommandBuffer (IndirectDraws)
+- (NSArray<DirectIndirectDraw>*)directDrawsInRange:(NSRange)range indirectBuffer:(id<MTLBuffer>)indirect
+                                           offset:(NSUInteger)offset
+{
+    if (self.compute)
+        throw std::invalid_argument("Direct compute ICB used for rendering");
+    if (indirect)
+        range = directICBExecutionRange(self.device, indirect, offset);
+    auto* desc = self.descriptor;
+    auto* draws = [NSMutableArray<DirectIndirectDraw> array];
+    for (auto& item : [self snapshot:range]) {
+        if (item.resources.error)
+            throw std::invalid_argument(item.resources.error.UTF8String);
+        if (!item.record.type)
+            continue;
+        if ((item.record.type != MTLIndirectCommandTypeDraw && item.record.type != MTLIndirectCommandTypeDrawIndexed) ||
+            (!desc.inheritPipelineState && !item.resources.pipeline))
+            throw std::invalid_argument("invalid Direct indirect draw");
+        // Capture a value, not a reference into the temporary snapshot.
+        auto entry = std::move(item);
+        [draws addObject:[^(id<MTLRenderCommandEncoder> encoder) {
+            const auto& r = entry.record;
+            const auto& refs = entry.resources;
+            if (r.barrier)
+                [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
+                    afterStages:MTLRenderStageVertex | MTLRenderStageFragment
+                    beforeStages:MTLRenderStageVertex | MTLRenderStageFragment];
+            if (!desc.inheritPipelineState)
+                [encoder setRenderPipelineState:refs.pipeline];
+            if (!desc.inheritBuffers) {
+                for (NSUInteger i = 0; i < native::buffer_slots; ++i) {
+                    auto* vertex = i < refs.buffers[0].size() ? refs.buffers[0][i] : nil;
+                    auto* fragment = i < refs.buffers[1].size() ? refs.buffers[1][i] : nil;
+                    if (vertex && desc.supportDynamicAttributeStride && r.strides[i] != UINT32_MAX)
+                        [encoder setVertexBuffer:vertex offset:r.offsets[0][i] attributeStride:r.strides[i] atIndex:i];
+                    else
+                        [encoder setVertexBuffer:vertex offset:r.offsets[0][i] atIndex:i];
+                    [encoder setFragmentBuffer:fragment offset:r.offsets[1][i] atIndex:i];
+                }
+            }
+            if (r.type == MTLIndirectCommandTypeDrawIndexed)
+                [encoder drawIndexedPrimitives:r.primitive indexCount:r.count indexType:r.indexType
+                    indexBuffer:refs.indices indexBufferOffset:r.indexOffset instanceCount:r.instances
+                    baseVertex:r.baseVertex baseInstance:r.baseInstance];
+            else
+                [encoder drawPrimitives:r.primitive vertexStart:r.start vertexCount:r.count
+                    instanceCount:r.instances baseInstance:r.baseInstance];
+        } copy]];
+    }
+    return [draws copy];
+}
+@end

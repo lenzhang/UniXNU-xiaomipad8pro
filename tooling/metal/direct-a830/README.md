@@ -689,8 +689,14 @@ Check numerical output and performance on A830 before enabling by default.
 
 The compiler supports 32-bit integer atomics and the unsigned 64-bit global
 operations exercised by the logical SPIR-V fixtures. Signed 64-bit min/max,
-texture arrays and mip chains, depth samplers, image atomics and indirect
-command buffers remain outside this ABI. The ordered BR compute stream reuses
+texture arrays and mip chains, depth samplers, image atomics and GPU-authored
+indirect commands remain outside this ABI. The c179 Direct device stores
+CPU-encoded indirect commands in a Metal buffer and retains their resources.
+At execution the worker reads the selected range after earlier work retires,
+replays compute commands through ordinary dispatch, and drains the compute
+window before a command marked with `setBarrier`. Blit copies and resets run
+in command order. Optimization is a hint. The render replay helper returns
+ordered draw blocks for the render encoder to issue. The ordered BR compute stream reuses
 one private scratch reservation per layout. A growing reservation leaves its
 old storage pinned through the last submitted fence that references it.
 
