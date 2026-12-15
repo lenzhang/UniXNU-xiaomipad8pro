@@ -18,9 +18,24 @@ entry:
   ret void
 }
 
+; Two read/write word pointers. Only the first is accessed as bytes.
+define void @narrow_update(ptr addrspace(1) %bytes, ptr addrspace(1) %words, i32 %lane) {
+entry:
+  %i = zext i32 %lane to i64
+  %a = getelementptr i8, ptr addrspace(1) %bytes, i64 %i
+  %b = getelementptr i32, ptr addrspace(1) %words, i64 %i
+  %byte = load i8, ptr addrspace(1) %a, align 1
+  %word = load i32, ptr addrspace(1) %b, align 4
+  %x = add i8 %byte, 1
+  %y = add i32 %word, 1
+  store i8 %x, ptr addrspace(1) %a, align 1
+  store i32 %y, ptr addrspace(1) %b, align 4
+  ret void
+}
+
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!2}
+!air.kernel = !{!2, !10}
 !0 = !{i32 2, i32 8, i32 0}
 !1 = !{!"Metal", i32 3, i32 1, i32 0}
 !2 = !{ptr @narrow_copy, !3, !4}
@@ -31,3 +46,8 @@ entry:
 !7 = !{i32 2, !"air.buffer", !"air.location_index", i32 5, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"uchar", !"air.arg_name", !"dst8"}
 !8 = !{i32 3, !"air.buffer", !"air.location_index", i32 7, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"ushort", !"air.arg_name", !"dst16"}
 !9 = !{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"lane"}
+!10 = !{ptr @narrow_update, !3, !11}
+!11 = !{!12, !13, !14}
+!12 = !{i32 0, !"air.buffer", !"air.location_index", i32 5, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"bytes"}
+!13 = !{i32 1, !"air.buffer", !"air.location_index", i32 7, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"words"}
+!14 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"lane"}

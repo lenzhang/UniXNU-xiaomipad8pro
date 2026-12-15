@@ -12,16 +12,21 @@ import tempfile
 
 def check_isa(directory):
     observed = set()
+    mixed = False
     for path in directory.glob("*.isa"):
         isa = path.read_text()
         counts = {op: isa.count(op) for op in ("atomic.g.and", "atomic.g.or", "stg.u8", "stg.u16")}
+        assert counts["atomic.g.and"] == counts["atomic.g.or"] == 0
+        if "label=narrow_update" in isa:
+            assert counts["stg.u8"] == 1 and "stg.u32" in isa and "ldg.u8" in isa
+            mixed = True
+            continue
         cached = "isam.v.base1 (u16)" in isa
         print("narrow_copy", "cached" if cached else "streaming", counts)
-        assert counts["atomic.g.and"] == counts["atomic.g.or"] == 0
         assert counts["stg.u8"] == counts["stg.u16"] == 1
         assert "ldg.u8" in isa and (cached or "ldg.u16" in isa)
         observed.add(cached)
-    assert observed == {True, False}
+    assert mixed and observed == {True, False}
 
 
 BINARY = {"iadd": operator.add, "iand": operator.and_, "ishl": operator.lshift,
@@ -147,11 +152,16 @@ def main(directory):
     check_isa(directory)
     observed = set()
     for shader in result.stdout.replace("MESA: info: ", "").split("shader: MESA_SHADER_COMPUTE")[1:]:
-        if "piano_direct_air_storage" in shader and "flrp_lowered: true" not in shader:
-            body = shader.split("impl main {", 1)[1].split("\n}", 1)[0]
-            cached = "@load_ssbo" in body
-            check_copy(body.splitlines(), cached)
-            observed.add(cached)
+        # The copy uses descriptors exclusively. Take the first NIR stage
+        # after Direct storage lowering, before ir3 rewrites the operations.
+        if "piano_direct_air_storage" not in shader or "piano_direct_air_roots" in shader:
+            continue
+        if "flrp_lowered: true" in shader:
+            continue
+        body = shader.split("impl main {", 1)[1].split("\n}", 1)[0]
+        cached = "@load_ssbo" in body
+        check_copy(body.splitlines(), cached)
+        observed.add(cached)
     assert observed == {True, False}
 
 
