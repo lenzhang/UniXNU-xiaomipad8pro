@@ -75,7 +75,7 @@ device supportsSampleCount:
 device tileSizeWithSparsePageSize:textureType:pixelFormat:sampleCount:
 device unmapShaderSampleBuffer
 event initWithDevice: n/a an initializer or coder method of a class SkyLight allocates itself, never sent to a Direct object
-event supportsRollbacknative-metal
+event supportsRollback
 queue addPerfSampleHandler:
 queue formattedDescription:
 queue initWithDevice: n/a an initializer or coder method of a class SkyLight allocates itself, never sent to a Direct object
