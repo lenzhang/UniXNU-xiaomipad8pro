@@ -995,12 +995,17 @@ mode = "0644"
 
 [[unit]]
 name = "piano-airplay-420"
-about = "AirPlay 4:2:0 preferences (/Library/Preferences/com.apple.airplay.plist, root:wheel 0644, no CDHash): SM8750 Qualcomm Iris VPU supports 4:2:0 only and rejects 4-tile 4:4:4 HEVC ('444f') with -12910 (kVTVideoDecoderUnsupportedDataFormatErr); sets receiverSupports444, AVConfBasedMirroringReceiverAllowAllDevices and AVConfBasedMirroringSenderAllowAllDevices to false so AirPlay IN/OUT negotiate 4:2:0 without binary patches"
+about = "the three AirPlay 4:2:0 preferences merged with defaults at boot into /Library/Preferences/com.apple.airplay, other keys kept (a key already false is not written): SM8750 Qualcomm Iris VPU supports 4:2:0 only and rejects 4-tile 4:4:4 HEVC ('444f') with -12910 (kVTVideoDecoderUnsupportedDataFormatErr); sets receiverSupports444, AVConfBasedMirroringReceiverAllowAllDevices and AVConfBasedMirroringSenderAllowAllDevices to false so AirPlay IN/OUT negotiate 4:2:0 without binary patches"
 default_on = true
 
 [[unit.file]]
-source = "tooling/userland/com.apple.airplay.plist"
+source = "tooling/userland/piano-airplay-420.sh"
 build = "copy"
-dest = "/Library/Preferences/com.apple.airplay.plist"
+dest = "/usr/local/libexec/piano-airplay-420"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/userland/com.unixnu.piano-airplay-420.plist"
+build = "copy"
+dest = "/Library/LaunchDaemons/com.unixnu.piano-airplay-420.plist"
 mode = "0644"
-trust = false
