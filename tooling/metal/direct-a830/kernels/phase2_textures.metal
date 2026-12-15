@@ -82,3 +82,8 @@ kernel void phase2_volume(texture3d<float> volume [[texture(0)]],
     float4 v = volume.sample(s, float3(0.5f), level(1.0f));
     layers.write(v + sky.sample(s, float3(1, 0, 0)), uint2(0), 1);
 }
+
+kernel void phase2_mip_count(texture2d<float, access::write> target [[texture(2)]])
+{
+    target.write(float4(target.get_num_mip_levels()), uint2(0));
+}
