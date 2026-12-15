@@ -927,6 +927,8 @@ bool build_chunk(Device& device, Commands& commands, const RenderPass& pass, til
 {
     Chunk chunk;
     chunk.accesses = attachment_accesses(commands, pass, mode == Mode::Gmem, !draws.empty());
+    for (auto access : commands.transfer_accesses)
+        merge_access(chunk.accesses, access);
     bool writes = false;
     for (const auto& scan : scans) {
         writes |= scan.shader_writes;
@@ -1092,6 +1094,58 @@ std::array<std::optional<Surface>, 10> spill_surfaces(
                             .tiled = fdl_tile_mode(&layout, 0) != TILE6_LINEAR};
     }
     return result;
+}
+
+// The event window rounds outward to 16x4. Keep its padding out of adjacent
+// mips and planes, even in mandatory GMEM passes. Copy at execution, not encode.
+void stage_edges(DirectRenderEngine& engine, Commands& commands, RenderPass& pass, Mode mode)
+{
+    using namespace tiler::pass_detail;
+    const auto region = pass.render_area.value_or(tiler::Rect{0, 0, pass.width, pass.height});
+    auto stage = [&](Surface& surface, uint32_t cpp, bool load, bool store, bool event) {
+        if (!surface.storage.buffer || surface.tiled || (!load && !store)) return;
+        const auto size = range(surface.storage).bytes;
+        const auto stride = surface.layer_stride;
+        const auto pitch = surface.row_pitch;
+        const uint64_t row = pass.width * cpp;
+        const uint64_t logical = uint64_t(pass.height - 1) * pitch + row;
+        const auto fits = [&](uint64_t bytes) {
+            return bytes <= size && (!surface.layer_bytes || bytes <= surface.layer_bytes) &&
+                   (pass.layers == 1 || (stride >= bytes && stride <= (size - bytes) / (pass.layers - 1)));
+        };
+        if (pitch < row || !fits(logical))
+            throw std::invalid_argument("render surface lacks the final logical texel");
+        const auto alignment = event ? std::max(64u, 16 * cpp) : 64u;
+        const auto height = event ? (pass.height + 3) & ~3u : pass.height;
+        if (!(pitch % alignment) && fits(uint64_t(pitch) * height)) return;
+        const auto padded = uint32_t((row + alignment - 1) & ~(uint64_t(alignment) - 1));
+        const auto step = uint64_t(padded) * height;
+        auto temporary = engine.allocate(step * pass.layers);
+        const auto original = surface.storage;
+        merge_access(commands.transfer_accesses, commands.access(original, (load ? read : 0) | (store ? write : 0)));
+        const auto layers = pass.layers;
+        const auto copy = [=](bool upload) {
+            for (uint32_t layer = 0; layer < layers; ++layer) {
+                auto* a = original.buffer.contents().data() + original.offset + stride * layer;
+                auto* b = temporary.contents().data() + step * layer;
+                for (uint32_t y = region.y; y < region.y + region.height; ++y) {
+                    auto* src = a + uint64_t(y) * pitch + region.x * cpp;
+                    auto* dst = b + uint64_t(y) * padded + region.x * cpp;
+                    if (upload) std::memcpy(dst, src, region.width * cpp);
+                    else std::memcpy(src, dst, region.width * cpp);
+                }
+            }
+        };
+        if (load) commands.before.emplace_back([copy] { copy(true); });
+        if (store) commands.after.emplace_back([copy] { copy(false); });
+        surface = Surface{{temporary}, padded, step};
+    };
+    for_each_attachment(pass, [&](Attachment& att, unsigned) {
+        const auto cpp = format_info(native_format(att.format)).cpp;
+        stage(att.backing, cpp * pass.samples, att.load == tiler::LoadAction::Load, stores(att.store),
+              mode == Mode::Gmem || att.load == tiler::LoadAction::Clear);
+        if (resolves(att.store)) stage(att.resolve, cpp, false, true, true);
+    });
 }
 
 void split_pass(DirectRenderEngine& engine, Device& device, Commands& commands,
@@ -1416,7 +1470,7 @@ RenderCommands DirectRenderEngine::encode_pass(const RenderEncoder& encoder, boo
     result.commands_ = std::make_shared<Commands>();
     auto& commands = *result.commands_;
     commands.device = device_;
-    const auto& pass = encoder.pass();
+    auto pass = encoder.pass();
     commands.width = pass.width;
     commands.height = pass.height;
     auto native = native_pass(pass);
@@ -1432,6 +1486,11 @@ RenderCommands DirectRenderEngine::encode_pass(const RenderEncoder& encoder, boo
         scans.push_back(inspect_draw(*device_, commands, pass, draw));
 
     const auto mode = select_mode(pass, native, scans);
+    stage_edges(*this, commands, pass, mode);
+    const auto staged = native_pass(pass);
+    native.colors = staged.colors;
+    native.depth = staged.depth;
+    native.stencil = staged.stencil;
     if (!allow_binning)
         native.binning = tiler::Binning::Disabled;
     if (!try_chunk(*device_, commands, pass, native, mode, encoder.draws(), scans)) {
@@ -1440,7 +1499,7 @@ RenderCommands DirectRenderEngine::encode_pass(const RenderEncoder& encoder, boo
         split_pass(*this, *device_, commands, pass, native, mode, encoder.draws(), scans);
     }
     using namespace tiler::pass_detail;
-    for (const auto& color : pass.colors) {
+    for (const auto& color : encoder.pass().colors) {
         if (!color)
             continue;
         const auto output = [&](const Surface& surface) {

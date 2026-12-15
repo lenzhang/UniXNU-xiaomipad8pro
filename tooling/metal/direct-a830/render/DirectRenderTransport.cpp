@@ -309,6 +309,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
         throw std::invalid_argument("render commands belong to a different engine");
     auto& io = *memory->transport;
     uint64_t fence = 0;
+    for (const auto& copy : commands->before) copy();
     for (size_t index = 0; index < commands->chunks.size(); ++index) {
         const auto& chunk = commands->chunks[index];
         auto wire = chunk.wire;
@@ -364,6 +365,11 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
                 throw VisibilityOverflow{};
         }
     }
+    // Never publish the temporary on a failed fence or visibility replay.
+    for (const auto& copy : commands->after) copy();
+    for (const auto& access : commands->transfer_accesses)
+        if (access.allocation->imported && (access.flags & NativeAdrenoAccessFlagWrite))
+            access.allocation->host->sync(false);
     return fence;
 }
 

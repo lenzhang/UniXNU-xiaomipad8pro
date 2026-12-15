@@ -6,6 +6,7 @@
 #include "../transport.hpp"
 #include "../HostImport.hpp"
 
+#include <functional>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -64,6 +65,8 @@ struct Commands {
     std::vector<Chunk> chunks;
     std::vector<CommandInfo> info;
     std::vector<ColorOutput> colors;
+    std::vector<Access> transfer_accesses;
+    std::vector<std::function<void()>> before, after;
     std::optional<RenderEncoder> replay;
     uint32_t width = 0, height = 0;
     Access access(const BufferView& view, uint32_t flags) const;

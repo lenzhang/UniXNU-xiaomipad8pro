@@ -75,6 +75,7 @@ struct Surface {
     uint64_t layer_stride = 0;
     bool tiled = false;
     std::optional<SurfaceFlags> flags; // UBWC metadata for a SYSMEM color or depth view.
+    uint64_t layer_bytes = 0; // Zero means the view and stride are the only bounds.
 };
 
 struct Attachment {
