@@ -19,8 +19,8 @@ double mach_seconds(uint64_t ticks);
 
 // Always-on Metal endpoints are independent of the opt-in profiler below.
 // The profiler's packets and sample layout stay unchanged; endpoint
-// instrumentation adds only its own begin/end samples and final store wait.
-constexpr size_t endpoint_words = 9;
+// instrumentation adds its own begin/end samples and completion ordering.
+constexpr size_t endpoint_words = 12;
 bool instrument_endpoints(GpuRange samples, std::span<const uint32_t> primary,
                           std::span<const uint32_t> preamble, size_t max_words,
                           std::vector<uint32_t>& output);

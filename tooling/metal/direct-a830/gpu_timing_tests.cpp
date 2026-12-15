@@ -95,6 +95,10 @@ static void endpoints()
     CHECK(decoded.size() >= 6 && decoded.front().id == CP_THREAD_CONTROL);
     CHECK(decoded[1].id == CP_REG_TO_MEM && decoded[decoded.size() - 2].id == CP_REG_TO_MEM);
     CHECK(decoded.back().id == CP_WAIT_MEM_WRITES);
+    CHECK(decoded.at(decoded.size() - 4).id == CP_WAIT_FOR_IDLE);
+    const auto& barrier = decoded.at(decoded.size() - 3);
+    CHECK(barrier.id == CP_BARRIER && barrier.payload.size() == 1 && barrier.payload[0] == 1);
+    CHECK(decoded.at(decoded.size() - 5).id == CP_EVENT_WRITE7);
     for (unsigned i = 0; i < 2; ++i) {
         const auto& sample = decoded[i ? decoded.size() - 2 : 1];
         CHECK(sample.payload.size() == 3 && sample.payload[0] == 0x400808e7u);
@@ -107,7 +111,7 @@ static void endpoints()
     CHECK(!timing::instrument_endpoints({memory.address + 4, 16}, primary, preamble, 4096, encoded));
 
     // Endpoint wrapping preserves every profiler packet and sample, adding
-    // only its two independent destinations and the final visibility wait.
+    // its two independent destinations and their ordering packets.
     timing::Batch profile;
     profile.shaders.resize(1);
     std::vector<uint32_t> profiled;

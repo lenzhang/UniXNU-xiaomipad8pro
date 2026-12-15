@@ -56,6 +56,10 @@ double mach_seconds(uint64_t ticks)
 namespace {
 constexpr uint32_t counter_control = CP_REG_TO_MEM_0_REG(__CP_ALWAYS_ON_COUNTER<A8XX>({}).reg) |
                                      CP_REG_TO_MEM_0_CNT(2) | CP_REG_TO_MEM_0_64B;
+void append_completion_barrier(std::vector<uint32_t>& output)
+{
+    output.insert(output.end(), {pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0), pm4_pkt7_hdr(CP_BARRIER, 1), 1u});
+}
 void append_counter(std::vector<uint32_t>& output, uint64_t destination)
 {
     output.insert(output.end(), {pm4_pkt7_hdr(CP_REG_TO_MEM, 3), counter_control,
@@ -86,6 +90,8 @@ bool instrument_endpoints(GpuRange samples, std::span<const uint32_t> primary,
     // already inlined its preamble; an ordinary primary keeps its nested call.
     append_counter(output, samples.address);
     output.insert(output.end(), rest.begin(), rest.end());
+    // REG_TO_MEM orders the microengine. Drain SP and cache work first.
+    append_completion_barrier(output);
     append_counter(output, samples.address + sizeof(uint64_t));
     output.push_back(pm4_pkt7_hdr(CP_WAIT_MEM_WRITES, 0));
     if (output.size() > max_words) {
@@ -120,7 +126,7 @@ bool instrument(unsigned mode, GpuRange samples, std::span<const uint32_t> prima
     };
     auto idle = [&](Point point = Point::idle) {
         boundary();
-        output.insert(output.end(), {pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0), pm4_pkt7_hdr(CP_BARRIER, 1), 1u});
+        append_completion_barrier(output);
         stamp(point);
     };
 
