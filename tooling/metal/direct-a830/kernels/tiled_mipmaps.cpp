@@ -28,7 +28,6 @@ Engine::Batch tiled_mipmaps(Engine& engine, const Pipeline& pipeline,
     default: break;
     }
     const auto destination = encoding == 1 ? tex::TextureLayout::create(spec) : layout;
-    const auto params = engine.copy_inline(std::as_bytes(std::span(&encoding, 1)));
     const tex::GpuAllocation allocation{backing.gpu_address(), backing.size()};
     auto image = [&](uint32_t level, uint32_t slice, bool write) {
         const auto& mip = layout.mips()[level];
@@ -51,13 +50,16 @@ Engine::Batch tiled_mipmaps(Engine& engine, const Pipeline& pipeline,
     Engine::Batch batch;
     batch.dispatches.reserve(size_t(spec.mip_levels - 1) * spec.layers);
     for (uint32_t level = 1; level < spec.mip_levels; ++level) {
+        const auto& src = layout.mips()[level - 1];
         const auto& dst = layout.mips()[level];
+        const std::array params{src.width, src.height, encoding};
+        const auto uniform = engine.copy_inline(std::as_bytes(std::span(params)));
         for (uint32_t slice = 0; slice < spec.layers; ++slice) {
             auto& dispatch = batch.dispatches.emplace_back();
             dispatch.pipeline = pipeline;
             dispatch.groups = {(dst.width + 7) / 8, (dst.height + 7) / 8, 1};
             dispatch.barrier_before = level > 1 && !slice;
-            dispatch.bindings = {{0, {}, 0, sizeof(encoding), {}, params}};
+            dispatch.bindings = {{0, {}, 0, sizeof(params), {}, uniform}};
             dispatch.textures = {{0, image(level - 1, slice, false)}, {1, image(level, slice, true)}};
         }
     }
