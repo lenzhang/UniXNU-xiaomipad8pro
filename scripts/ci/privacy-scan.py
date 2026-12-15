@@ -59,11 +59,12 @@ CLASSES = [
 
 # The maintainer's private literal list is never in this repository. On the maintainer's machines a local file holds it
 # (one regular expression per line; PIANO_PRIVACY_INVENTORY, default ~/.config/piano/privacy-inventory.regex: the same
-# list the local pre-push and pre-commit hooks use). When present, each line is a case-insensitive class checked on added
-# lines and commit messages ('*': --diff and --staged), and its hits print as the entry number only, never the text, not
+# list the local pre-push and pre-commit hooks use). When present, each line is a class checked on added lines and commit
+# messages (a hex serial in any case, any other entry as written) ('*': --diff and --staged), and its hits print as the entry number only, never the text, not
 # even with --show. CI runners have no such file and skip it.
 PRIVATE_PREFIX = 'private inventory #'
 _ALLOWED_ENDPOINT = re.compile(r'192\.168\.88\.(?:2|10)(?![0-9])')
+_HEX_SERIAL = re.compile(r'(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]+')
 
 
 def private_classes():
@@ -77,7 +78,7 @@ def private_classes():
         if not raw.strip() or raw.lstrip().startswith('#'):
             continue
         try:
-            rx = re.compile(raw, re.I)
+            rx = re.compile(raw, re.I if _HEX_SERIAL.fullmatch(raw) else 0)   # a hex serial: any case
         except re.error:
             continue
         out.append((f'{PRIVATE_PREFIX}{n}*', rx, lambda m, line, path: not _ALLOWED_ENDPOINT.fullmatch(m.group(0))))

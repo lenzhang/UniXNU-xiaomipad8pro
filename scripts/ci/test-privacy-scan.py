@@ -32,16 +32,16 @@ class PrivateInventory(unittest.TestCase):
     """A local private literal list: added lines and messages only, case-insensitive, never printed."""
 
     def test_inventory_classes(self):
-        literal = J(['zq', '7x', 'w9'])
+        literal = J(['5e', '1f', '0a', '77'])
         with tempfile.TemporaryDirectory() as tmp:
             inv = Path(tmp) / 'inventory.regex'
-            inv.write_text('# comment\n\n' + literal + '\n' + J(['192', r'\.168', r'\.[0-9]+', r'\.[0-9]+']) + '\n')
+            inv.write_text('# comment\n\n' + literal + '\n' + J(['192', r'\.168', r'\.[0-9]+', r'\.[0-9]+']) + '\n' + 'q' * 6 + '\n')
             os.environ['PIANO_PRIVACY_INVENTORY'] = str(inv)
             try:
                 extra = ps.private_classes()
             finally:
                 os.environ['PIANO_PRIVACY_INVENTORY'] = '/nonexistent'
-        self.assertEqual([c[0] for c in extra], ['private inventory #3*', 'private inventory #4*'])
+        self.assertEqual([c[0] for c in extra], ['private inventory #3*', 'private inventory #4*', 'private inventory #5*'])
         saved = list(ps.CLASSES)
         ps.CLASSES[:] = saved + extra
         try:
@@ -49,6 +49,8 @@ class PrivateInventory(unittest.TestCase):
             self.assertEqual(classes('serial = ' + literal, diff=False), [])
             self.assertNotIn('private inventory #4*', classes('maint ' + J(['192.', '168.88.2'])))
             self.assertIn('private inventory #4*', classes('ssh ' + J(['192.', '168.4.3'])))
+            self.assertIn('private inventory #5*', classes('x ' + 'q' * 6))
+            self.assertEqual(classes("fmt = '<" + 'Q' * 8 + "'"), [])   # a non-serial entry matches as written
         finally:
             ps.CLASSES[:] = saved
 
