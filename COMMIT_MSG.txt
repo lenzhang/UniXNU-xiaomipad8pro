@@ -1,0 +1,9 @@
+k27 0170: the runtime dev trust cache: root-only append of a cdhash, consulted after the trust-cache query misses
+
+Add patch 0170 (new bsd/kern/piano_dev_trustcache.c, its plain-C policy header, the two
+machdep OIDs, and the hook in xnu_query_trust_cache) plus its host test: the hex parse, the
+duplicate and full-table refusals, the lookup, the add racing the lookup under the lock across
+threads, the console lines pinned, under -Werror and with ASan and UBSan, and the check that
+the patch gives the policy header byte for byte.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

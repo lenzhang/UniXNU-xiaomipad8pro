@@ -1,0 +1,521 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Tue, 15 Dec 2026 14:36:26 +0800
+Subject: [PATCH] k27 0170: piano-dev-trustcache: runtime, root-only,
+ append-only cdhash list consulted by the trust-cache query
+
+A re-signed dev build of our own NativeAdrenoMetal bundle or tools could only become a platform
+binary by writing the ESP trust cache and rebooting: the boot caches are SECURITY_READ_ONLY_LATE
+and come from the device tree only at boot (kern_trustcache.c load_static_trust_cache), the
+runtime-load path needs an Apple-signed img4 manifest plus the
+com.apple.private.pmap.load-trust-cache entitlement and refuses once REM is on, and the only
+unsigned-module path (legacy) is BridgeOS-only and panics here (XNU_HAS_LEGACY_TRUST_CACHE_LOADING
+is 0 for this platform). This patch adds the runtime path the dev loop needs: xnu_query_trust_cache
+(the query this kernel compiles; the monitor variants' queries are compiled out) consults, after
+its own query returns kTCReturnNotFound, a root-only append-only table of at most 64 cdhashes
+(bsd/kern/piano_dev_trustcache.c) and answers a hit with a fabricated static-cache query token.
+The token names a version-2 module in the exact shape of the ESP's Piano release module (SHA-256
+hash type, flags 0, constraint category 0, its own fixed uuid5 identity) with type kTCTypeStatic,
+so every AMFI accessor (queryGetTCType, hash type, flags, constraint category, capabilities, UUID)
+answers as it does for a boot-cache entry; a fresh copy of a re-signed file is a fresh vnode, so
+its first F_ADDFILESIGS / ubc_cs_blob_add runs a fresh mac_vnode_check_signature and AMFI returns
+CS_PLATFORM_BINARY: new inode, fresh verdict, no trust cache rebuild and no reboot. On the owner's
+own device this is the equivalent of a development certificate on a development machine; it is not
+a general code-signing bypass, and the in-kernel signature validation and AMFI's own hash-of-the-
+code-directory check still run in front of it.
+
+Ships ON (owner rule 2026-12-15): no boot argument, no enable switch, no feature gate. The bounds
+are the safeguards: writes only from uid 0 (the kauth check answers EPERM otherwise), at most 64
+entries, one console line per add (slot N/64, the 40-hex cdhash, hash type sha256, pid, uid) and
+one per refusal, and no removal path at all (append-only until reboot, which is also the
+cache-invalidation bound: blobs mapped before an add keep their verdicts and can never regress).
+Validation protects memory and bounds only (owner rule 2026-12-10, no over-strict gates): exactly
+40 hex chars -> 20 bytes, hex chars only, a duplicate refused without consuming a slot, a full
+table refused; no OS-build-ID checks, no allowlists of names or paths.
+
+machdep.piano_dev_trustcache_add (root writes the 40-hex cdhash) and machdep.piano_dev_trustcache
+(read-only count and list) are registered in bsd/dev/arm64/sysctl.c with the series' OIDs. The
+table logic is bsd/kern/piano_dev_trustcache_policy.h, plain C, host-tested by
+tooling/k27/test-piano-dev-trustcache.sh under -Werror, ASan and UBSan: hex parse (length, bad
+chars, upper and lower case), duplicate, full table at 64, lookup hit and miss, add vs lookup
+under the lock across threads, and the console lines and the read-only rendering pinned.
+---
+ bsd/dev/arm64/sysctl.c                 |  53 +++++++
+ bsd/kern/kern_trustcache.c             |   8 +-
+ bsd/kern/piano_dev_trustcache.c        | 183 ++++++++++++++++++++++++
+ bsd/kern/piano_dev_trustcache_policy.h | 190 +++++++++++++++++++++++++
+ 4 files changed, 433 insertions(+), 1 deletion(-)
+ create mode 100644 bsd/kern/piano_dev_trustcache.c
+ create mode 100644 bsd/kern/piano_dev_trustcache_policy.h
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -715,6 +715,59 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_psci_halt,
+     "piano-psci-halt: 1 a restart is PSCI SYSTEM_RESET, a power-off PSCI SYSTEM_OFF (PE_halt_restart); 0 off");
+ #endif /* defined(XNU_VM_GUEST) */
+ 
++/* piano (k27 0170): the runtime dev trust cache: root appends the cdhash of a re-signed dev
++ * build of the project's own NativeAdrenoMetal bundle or tools, and the trust-cache query
++ * answers it as a static-cache entry (bsd/kern/piano_dev_trustcache.c) */
++extern int piano_dev_trustcache_add(const char *hex);
++extern size_t piano_dev_trustcache_format(char *buf, size_t len);
++
++static int
++sysctl_piano_dev_trustcache_add SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	if (req->newptr == USER_ADDR_NULL) {
++		return SYSCTL_OUT(req, "", 1);
++	}
++	char hex[42];                       /* the 40 hex chars k27 0170's policy header expects, plus a NUL */
++	const size_t n = (req->newlen < sizeof(hex)) ? req->newlen : sizeof(hex);
++	int error = SYSCTL_IN(req, hex, n);
++	if (error != 0) {
++		return error;
++	}
++	hex[sizeof(hex) - 1] = '\0';         /* never read past the buffer, whatever the writer sent */
++	return piano_dev_trustcache_add(hex);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_dev_trustcache_add,
++    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_dev_trustcache_add, "A",
++    "piano-dev-trustcache: root writes the 40-hex cdhash of a re-signed dev build (append-only until reboot, at most 64)");
++
++static int
++sysctl_piano_dev_trustcache SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	const size_t len = 4096;
++	char *buf = kalloc_data(len, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	const size_t n = piano_dev_trustcache_format(buf, len);
++	int error = 0;
++	if (n == (size_t)-1) {
++		error = ENOMEM;
++	} else {
++		error = SYSCTL_OUT(req, buf, n + 1);
++	}
++	kfree_data(buf, len);
++	return error;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_dev_trustcache,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_dev_trustcache, "A",
++    "piano-dev-trustcache: the count and the 40-hex list of the cdhashes root added since boot (read only)");
++
+ #if defined(HAS_IPI)
+ static int
+ cpu_signal_deferred_timer(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+diff --git a/bsd/kern/kern_trustcache.c b/bsd/kern/kern_trustcache.c
+--- a/bsd/kern/kern_trustcache.c
++++ b/bsd/kern/kern_trustcache.c
+@@ -48,6 +48,11 @@
+ #include <img4/firmware.h>
+ #include <TrustCache/API.h>
+ 
++/* piano (k27 0170): the root-only, append-only runtime dev trust cache (bsd/kern/
++ * piano_dev_trustcache.c), consulted after the trust-cache runtime's own query misses */
++extern kern_return_t piano_dev_trustcache_query(const uint8_t cdhash[kTCEntryHashSize],
++    TrustCacheQueryToken_t *query_token);
++
+ static bool boot_os_tc_loaded = false;
+ static bool boot_app_tc_loaded = false;
+ 
+@@ -757,7 +762,8 @@ xnu_query_trust_cache(
+ 	if (tc_ret.error == kTCReturnSuccess) {
+ 		ret = KERN_SUCCESS;
+ 	} else if (tc_ret.error == kTCReturnNotFound) {
+-		ret = KERN_NOT_FOUND;
++		/* piano (k27 0170): the dev table may answer the miss as a static-cache entry */
++		ret = piano_dev_trustcache_query(cdhash, query_token);
+ 	} else {
+ 		ret = KERN_FAILURE;
+ 		printf("trust cache query failed (TCReturn: 0x%02X | 0x%02X | %u)\n",
+diff --git a/bsd/kern/piano_dev_trustcache.c b/bsd/kern/piano_dev_trustcache.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/kern/piano_dev_trustcache.c
+@@ -0,0 +1,183 @@
++/*
++ * Copyright (c) 2026 UniXNU-piano.
++ *
++ * piano (k27 0170): the runtime dev trust cache: a root-only, append-only, at-most-64 cdhash
++ * list that the trust-cache query consults after its own lookups miss (xnu_query_trust_cache,
++ * bsd/kern/kern_trustcache.c). On a miss a hit is answered with a fabricated static-cache
++ * query token, so a re-signed dev build of the project's own NativeAdrenoMetal bundle and
++ * tools gets the platform-binary verdict at run time: a fresh copy is a fresh vnode, so its
++ * first F_ADDFILESIGS / ubc_cs_blob_add runs a fresh mac_vnode_check_signature ->
++ * query_trust_cache, and with the entry listed AMFI returns CS_PLATFORM_BINARY (new inode,
++ * fresh AMFI verdict; no ESP trust cache rebuild and no reboot). On the owner's own device
++ * this is the equivalent of a development certificate on a development machine; it is not a
++ * general code-signing bypass. Ships ON: no boot argument, no enable switch.
++ *
++ * The bounds are the safeguards (owner rule 2026-12-15): writes only from uid 0 (the kauth
++ * check answers EPERM otherwise), at most 64 entries, one console line per add with its slot
++ * and one per refusal, and no removal path at all (append-only until reboot, which is also
++ * the cache-invalidation bound: blobs mapped before an add keep their old verdict and can
++ * never regress). The table logic is piano_dev_trustcache_policy.h, host-tested in
++ * UniXNU-piano tooling/k27/test-piano-dev-trustcache.sh.
++ */
++
++#include <libkern/libkern.h>          /* snprintf for the policy header's rendering */
++
++#include "piano_dev_trustcache_policy.h"
++
++#include <sys/errno.h>
++#include <sys/kauth.h>                /* kauth_cred_getuid */
++#include <sys/systm.h>
++#include <sys/vnode.h>                /* vfs_context_current, vfs_context_ucred, vfs_context_pid */
++#include <kern/debug.h>               /* printf */
++#include <kern/locks.h>               /* LCK_GRP_DECLARE, LCK_MTX_DECLARE */
++#include <mach/kern_return.h>
++#include <TrustCache/RawTypes.h>      /* TrustCacheEntry2_t, kTCVersion2, kTCHashTypeSHA256, kUUIDSize, kTCEntryHashSize */
++#include <TrustCache/Types.h>         /* TrustCache_t, TrustCacheQueryToken_t, kTCTypeStatic */
++
++/* the three entry points, declared here so this file's own definitions are prototyped; the
++ * callers declare them the same way: bsd/kern/kern_trustcache.c (the hook) and bsd/dev/arm64/sysctl.c */
++int piano_dev_trustcache_add(const char *hex);
++kern_return_t piano_dev_trustcache_query(const uint8_t cdhash[kTCEntryHashSize],
++    TrustCacheQueryToken_t *query_token);
++size_t piano_dev_trustcache_format(char *buf, size_t len);
++
++/*
++ * The module AMFI sees for a dev entry: a version-2 trust cache module in the exact shape of
++ * the ESP's Piano release module (entries {cdhash, hash type SHA-256, flags 0, constraint
++ * category 0} — the category the release module's own entries carry, so parent and
++ * responsible requirements evaluate exactly as they do for boot-cache entries). The module
++ * is never added to the trust cache runtime, so its UUID cannot collide with a loaded cache;
++ * its identity is fixed: uuid5(DNS, "unixnu-piano-dev-trustcache").
++ */
++struct piano_dev_tc_module {
++        uint32_t version;                                     /* kTCVersion2 */
++        uint8_t uuid[kUUIDSize];
++        uint32_t numEntries;
++        TrustCacheEntry2_t entries[PIANO_DEV_TC_MAX];
++} __attribute__((packed));
++
++static struct piano_dev_tc_module piano_dev_tc_module = {
++        .version = kTCVersion2,
++        .uuid = {
++                0xbc, 0x0b, 0x08, 0x3c, 0x6e, 0x42, 0x5a, 0xce,
++                0xa2, 0x0b, 0x5a, 0xd0, 0x33, 0xde, 0x76, 0x1b
++        },
++        .numEntries = 0,
++};
++
++/*
++ * The cache a dev token names: type kTCTypeStatic, so queryGetTCType answers like the static
++ * boot cache (the type is also in the accepted set of the shared-cache check in vm_unix.c,
++ * which the AMFI accessors read from the module above: hash type, flags, constraint category
++ * and UUID all come from those bytes, and trustCacheGetCapabilities reports the version-2
++ * capabilities exactly as a static v2 cache does).
++ */
++static TrustCache_t piano_dev_tc = {
++        .next = NULL,
++        .type = kTCTypeStatic,
++        .tombstoned = false,
++        .moduleSize = offsetof(struct piano_dev_tc_module, entries),
++        .module = (const TrustCacheModuleBase_t *)&piano_dev_tc_module,
++};
++
++static struct piano_dev_tc_table piano_dev_tc_table;
++
++static LCK_GRP_DECLARE(piano_dev_tc_lck_grp, "piano-dev-trustcache");
++static LCK_MTX_DECLARE(piano_dev_tc_lock, &piano_dev_tc_lck_grp);
++
++/*
++ * machdep.piano_dev_trustcache_add's worker: parse and bounds through the policy header,
++ * writes only from uid 0, one console line per event naming pid and uid. Returns 0 or an
++ * errno: EPERM not root, EINVAL not exactly 40 hex chars or a non-hex character, EEXIST a
++ * duplicate (no slot consumed), ENOSPC the table full at 64.
++ */
++int
++piano_dev_trustcache_add(const char *hex)
++{
++        vfs_context_t ctx = vfs_context_current();
++        const uid_t uid = kauth_cred_getuid(vfs_context_ucred(ctx));
++        const int pid = vfs_context_pid(ctx);
++
++        if (uid != 0) {
++                printf(PIANO_DEV_TC_NOT_ROOT_FMT, pid, (unsigned int)uid);
++                return EPERM;
++        }
++
++        const size_t len = strnlen(hex, PIANO_DEV_TC_HEX_LEN + 2);
++        uint8_t hash[PIANO_DEV_TC_HASH_LEN];
++        size_t bad_at = 0;
++        const int verdict = piano_dev_tc_parse_hash(hex, len, hash, &bad_at);
++        if (verdict == PIANO_DEV_TC_BAD_LEN) {
++                printf(PIANO_DEV_TC_BAD_LEN_FMT, (int)len, pid, (unsigned int)uid);
++                return EINVAL;
++        }
++        if (verdict == PIANO_DEV_TC_BAD_HEX) {
++                printf(PIANO_DEV_TC_BAD_HEX_FMT, (int)bad_at, pid, (unsigned int)uid);
++                return EINVAL;
++        }
++
++        char hexbuf[PIANO_DEV_TC_HEX_LEN + 1];
++        piano_dev_tc_hex(hash, hexbuf);
++
++        lck_mtx_lock(&piano_dev_tc_lock);
++        const int appended = piano_dev_tc_append(&piano_dev_tc_table, hash);
++        if (appended == PIANO_DEV_TC_OK) {
++                const unsigned index = piano_dev_tc_table.count - 1u;
++                TrustCacheEntry2_t *e = &piano_dev_tc_module.entries[index];
++                memcpy(e->CDHash, hash, PIANO_DEV_TC_HASH_LEN);
++                e->hashType = (uint8_t)kTCHashTypeSHA256;
++                e->flags = 0;
++                e->constraintCategory = 0;    /* as the release module's entries carry it */
++                e->reserved0 = 0;
++                piano_dev_tc_module.numEntries = piano_dev_tc_table.count;
++                piano_dev_tc.moduleSize = offsetof(struct piano_dev_tc_module, entries) +
++                    (index + 1u) * sizeof(TrustCacheEntry2_t);
++                printf(PIANO_DEV_TC_ADD_FMT, piano_dev_tc_table.count, hexbuf, pid, (unsigned int)uid);
++        } else if (appended == PIANO_DEV_TC_DUP) {
++                const int entry = piano_dev_tc_find(&piano_dev_tc_table, hash);
++                printf(PIANO_DEV_TC_DUP_FMT, hexbuf, entry, pid, (unsigned int)uid);
++        } else {
++                printf(PIANO_DEV_TC_FULL_FMT, pid, (unsigned int)uid);
++        }
++        lck_mtx_unlock(&piano_dev_tc_lock);
++
++        if (appended == PIANO_DEV_TC_OK) {
++                return 0;
++        }
++        return (appended == PIANO_DEV_TC_DUP) ? EEXIST : ENOSPC;
++}
++
++/*
++ * The hook's lookup, consulted by xnu_query_trust_cache only after the runtime's own query
++ * returned kTCReturnNotFound: the static and runtime caches keep priority, nothing is
++ * shadowed. On a hit the query token gets the fabricated (cache, entry) pair and AMFI's
++ * accessors answer through it exactly as for a static boot-cache entry. No console line: the
++ * query runs on every signature check, so only the adds and the refusals are logged.
++ */
++kern_return_t
++piano_dev_trustcache_query(const uint8_t cdhash[kTCEntryHashSize],
++    TrustCacheQueryToken_t *query_token)
++{
++        lck_mtx_lock(&piano_dev_tc_lock);
++        const int index = piano_dev_tc_find(&piano_dev_tc_table, cdhash);
++        lck_mtx_unlock(&piano_dev_tc_lock);
++        if (index < 0) {
++                return KERN_NOT_FOUND;
++        }
++        query_token->trustCache = &piano_dev_tc;
++        query_token->trustCacheEntry = &piano_dev_tc_module.entries[index];
++        return KERN_SUCCESS;
++}
++
++/*
++ * machdep.piano_dev_trustcache (read-only, the count and the list): returns the bytes written
++ * before the NUL, or (size_t)-1 when buf is too small for the whole rendering.
++ */
++size_t
++piano_dev_trustcache_format(char *buf, size_t len)
++{
++        lck_mtx_lock(&piano_dev_tc_lock);
++        const size_t n = piano_dev_tc_format(&piano_dev_tc_table, buf, len);
++        lck_mtx_unlock(&piano_dev_tc_lock);
++        return n;
++}
+diff --git a/bsd/kern/piano_dev_trustcache_policy.h b/bsd/kern/piano_dev_trustcache_policy.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/kern/piano_dev_trustcache_policy.h
+@@ -0,0 +1,190 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ * piano_dev_trustcache_policy.h: the table logic of k27 patch 0170's runtime dev trust cache.
++ * Plain inline C with no kernel headers so it is host-tested (UniXNU-piano tooling/k27/
++ * piano-dev-trustcache: this file byte for byte in the kernel copy bsd/kern/
++ * piano_dev_trustcache_policy.h, and test_piano_dev_trustcache_policy.c). The kernel's
++ * bsd/kern/piano_dev_trustcache.c wraps this table in its lock, the AMFI-visible module mirror
++ * and the console lines.
++ *
++ * What it is (k27 0170): a root-only, append-only, at-most-64 cdhash list that the trust-cache
++ * query consults after its own lookups miss (xnu_query_trust_cache, bsd/kern/kern_trustcache.c),
++ * so a re-signed dev build of the project's own NativeAdrenoMetal bundle and tools is treated
++ * as a platform binary at run time (a new inode gets a fresh AMFI verdict) without an ESP trust
++ * cache rebuild and a reboot. On the owner's own device this is the equivalent of a development
++ * certificate on a development machine; it is not a general code-signing bypass.
++ *
++ * Ships ON (owner rule 2026-12-15): no boot argument, no enable switch, no feature gate. The
++ * bounds are the safeguards: (1) writes only from uid 0 (the kauth check in the kernel copy
++ * answers EPERM otherwise), (2) at most 64 entries, (3) every add logged with its slot and every
++ * refusal its own line, (4) no removal path at all (append-only until reboot, which is also the
++ * cache-invalidation bound: old blobs keep old verdicts and can never regress).
++ *
++ * Validation protects memory and bounds only (owner rule 2026-12-10, no over-strict gates):
++ * exactly 40 hex characters (the 20-byte kTCEntryHashSize), hex characters only, a duplicate
++ * refused without consuming a slot, a full table refused. No OS-build-ID checks, no allowlists
++ * of names or paths. The add validates the format of the hash, not its provenance: the file's
++ * own code directory must carry that hash for AMFI to match it, and the in-kernel signature
++ * validation (ubc_cs_blob_add) still runs before AMFI's flag decision.
++ */
++
++#ifndef PIANO_DEV_TRUSTCACHE_POLICY_H
++#define PIANO_DEV_TRUSTCACHE_POLICY_H
++
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++
++#define PIANO_DEV_TC_MAX         64u
++#define PIANO_DEV_TC_HASH_LEN    20u      /* kTCEntryHashSize, CS_CDHASH_LEN: the 20-byte cdhash */
++#define PIANO_DEV_TC_HEX_LEN     40u      /* 2 * PIANO_DEV_TC_HASH_LEN */
++
++/*
++ * One console line per add, one per refusal (series convention, cf. 0070/0145). The kernel
++ * copy prints these; the host test pins them (the add line names the slot as N/64, the 40-hex
++ * cdhash, the hash type, pid and uid, exactly as the re-signed dev loop reads it back).
++ */
++#define PIANO_DEV_TC_ADD_FMT \
++        "piano-dev-trustcache: add %u/64 cdhash %s hash_type sha256 (via pid %d uid %u)\n"
++#define PIANO_DEV_TC_NOT_ROOT_FMT \
++        "piano-dev-trustcache: refuse: not root (pid %d uid %u)\n"
++#define PIANO_DEV_TC_BAD_LEN_FMT \
++        "piano-dev-trustcache: refuse: want 40 hex chars, got %d (pid %d uid %u)\n"
++#define PIANO_DEV_TC_BAD_HEX_FMT \
++        "piano-dev-trustcache: refuse: not hex at offset %d (pid %d uid %u)\n"
++#define PIANO_DEV_TC_DUP_FMT \
++        "piano-dev-trustcache: refuse: duplicate cdhash %s (entry %d) (pid %d uid %u)\n"
++#define PIANO_DEV_TC_FULL_FMT \
++        "piano-dev-trustcache: refuse: table full 64/64 (pid %d uid %u)\n"
++
++/* append verdicts (the root check is the kernel copy's, at its own call site) */
++enum {
++        PIANO_DEV_TC_OK     = 0,
++        PIANO_DEV_TC_BAD_LEN = 1,   /* not exactly 40 characters */
++        PIANO_DEV_TC_BAD_HEX = 2,   /* a character that is not a hex digit */
++        PIANO_DEV_TC_DUP     = 3,   /* already in the table; no slot consumed */
++        PIANO_DEV_TC_FULL    = 4    /* 64 entries already; append-only until reboot */
++};
++
++/* one hex nibble's value; -1 for a character that is not a hex digit (upper and lower case both ok) */
++static inline int
++piano_dev_tc_nibble(char c)
++{
++        if ((c >= '0') && (c <= '9')) {
++                return c - '0';
++        }
++        if ((c >= 'a') && (c <= 'f')) {
++                return c - 'a' + 10;
++        }
++        if ((c >= 'A') && (c <= 'F')) {
++                return c - 'A' + 10;
++        }
++        return -1;
++}
++
++/*
++ * Parse exactly 40 hex characters into the 20-byte cdhash; upper and lower case both give the
++ * same bytes. len is what the caller's string holds (strnlen-bounded); on PIANO_DEV_TC_BAD_HEX
++ * bad_at (when not NULL) gets the offset of the first character that is not a hex digit.
++ */
++static inline int
++piano_dev_tc_parse_hash(const char *hex, size_t len, uint8_t out[PIANO_DEV_TC_HASH_LEN],
++    size_t *bad_at)
++{
++        if (len != PIANO_DEV_TC_HEX_LEN) {
++                return PIANO_DEV_TC_BAD_LEN;
++        }
++        for (size_t i = 0; i < PIANO_DEV_TC_HASH_LEN; i++) {
++                const int hi = piano_dev_tc_nibble(hex[2 * i]);
++                const int lo = piano_dev_tc_nibble(hex[2 * i + 1]);
++                if ((hi < 0) || (lo < 0)) {
++                        if (bad_at != NULL) {
++                                *bad_at = (hi < 0) ? (2 * i) : (2 * i + 1);
++                        }
++                        return PIANO_DEV_TC_BAD_HEX;
++                }
++                out[i] = (uint8_t)((hi << 4) | lo);
++        }
++        return PIANO_DEV_TC_OK;
++}
++
++/* the table: append-only, the lookup's truth, indexed the same as the AMFI-visible module mirror */
++struct piano_dev_tc_table {
++        uint8_t hashes[PIANO_DEV_TC_MAX][PIANO_DEV_TC_HASH_LEN];
++        unsigned count;
++};
++
++/* the index whose cdhash matches, -1 when absent */
++static inline int
++piano_dev_tc_find(const struct piano_dev_tc_table *t, const uint8_t hash[PIANO_DEV_TC_HASH_LEN])
++{
++        for (unsigned i = 0; i < t->count; i++) {
++                if (memcmp(t->hashes[i], hash, PIANO_DEV_TC_HASH_LEN) == 0) {
++                        return (int)i;
++                }
++        }
++        return -1;
++}
++
++/*
++ * Append the hash after the bounds checks: a full table and a duplicate are refused, and a
++ * duplicate never consumes a slot. The caller holds the lock. On PIANO_DEV_TC_OK the hash is
++ * the table's last entry (count-1) and, in the kernel copy, the module mirror's entry at the
++ * same index.
++ */
++static inline int
++piano_dev_tc_append(struct piano_dev_tc_table *t, const uint8_t hash[PIANO_DEV_TC_HASH_LEN])
++{
++        if (t->count >= PIANO_DEV_TC_MAX) {
++                return PIANO_DEV_TC_FULL;
++        }
++        if (piano_dev_tc_find(t, hash) >= 0) {
++                return PIANO_DEV_TC_DUP;
++        }
++        memcpy(t->hashes[t->count], hash, PIANO_DEV_TC_HASH_LEN);
++        t->count++;
++        return PIANO_DEV_TC_OK;
++}
++
++/* a cdhash as 40 lowercase hex characters plus a NUL, for the console lines and the read-only list */
++static inline void
++piano_dev_tc_hex(const uint8_t hash[PIANO_DEV_TC_HASH_LEN], char out[PIANO_DEV_TC_HEX_LEN + 1])
++{
++        static const char digits[] = "0123456789abcdef";
++        for (size_t i = 0; i < PIANO_DEV_TC_HASH_LEN; i++) {
++                out[2 * i] = digits[hash[i] >> 4];
++                out[2 * i + 1] = digits[hash[i] & 0xf];
++        }
++        out[PIANO_DEV_TC_HEX_LEN] = '\0';
++}
++
++/*
++ * The read-only rendering (count and list, machdep.piano_dev_trustcache): a header line with
++ * the count, then one 40-character line per entry. Returns the bytes written before the NUL,
++ * or (size_t)-1 when buf is too small for the whole rendering (it fits when len >=
++ * 64 * 42 + 96).
++ */
++static inline size_t
++piano_dev_tc_format(const struct piano_dev_tc_table *t, char *buf, size_t len)
++{
++        int n = snprintf(buf, len, "piano-dev-trustcache: %u/%u entries (append-only until reboot)\n",
++            t->count, PIANO_DEV_TC_MAX);
++        if ((n < 0) || ((size_t)n >= len)) {
++                return (size_t)-1;
++        }
++        size_t used = (size_t)n;
++        for (unsigned i = 0; i < t->count; i++) {
++                char hex[PIANO_DEV_TC_HEX_LEN + 1];
++                piano_dev_tc_hex(t->hashes[i], hex);
++                n = snprintf(buf + used, len - used, "  %s\n", hex);
++                if ((n < 0) || ((size_t)n >= (len - used))) {
++                        return (size_t)-1;
++                }
++                used += (size_t)n;
++        }
++        buf[used] = '\0';
++        return used;
++}
++
++#endif /* PIANO_DEV_TRUSTCACHE_POLICY_H */
