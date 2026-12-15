@@ -735,6 +735,8 @@ vibrancy blur and CoreImage compute move only after that. Run
 | `PIANO_DIRECT_DUMP_ISA=DIR` | Dump each compiled ir3 compute variant to `DIR/<key>.isa` (ir3 disassembly), `DIR/<key>.stats` (ir3 stats, options and optional passes) and append one row to `DIR/index.tsv`. Unset = zero cost. |
 | `PIANO_DIRECT_RD_DUMP=DIR` | Dump each Direct compute submit to `DIR/<pid>-<n>.rd` in Mesa's gzip freedreno `.rd` format (`cffdump` / `rddecompiler` compatible). Bounded by `PIANO_DIRECT_RD_DUMP_MAX_MB` (default `512`). Unset = zero cost. |
 
+Missing Direct selectors are logged once per process for each `(class, selector)` pair, with the process, class and selector names, both to `stderr` and to default-level `os_log` under subsystem `com.unixnu.piano.direct`, category `missing`. Object forwarding still returns zero. An `MTLDevice` or `MTLDeviceSPI` protocol method without a donor implementation but with a superclass implementation gets an ARM64 logging trampoline that tail-calls the original superclass IMP with its return value and ABI unchanged. The first-hit set is thread-safe and does not allocate on later hits; `PIANO_METAL_DIRECT_STATS=1` reports its size as `missing_selectors` in the existing Direct exit line.
+
 Waits remain mandatory before CPU-visible completion and other host work.
 Every retired tag must match. An indeterminate submission or failed drain
 keeps its owners alive and stops the connection. Imported slices are published
