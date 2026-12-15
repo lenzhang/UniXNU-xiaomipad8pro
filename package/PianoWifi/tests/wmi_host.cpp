@@ -2578,8 +2578,7 @@ static void testAwdlWmiPrimitives()
   CHECK(cmd && sz == kWmiStartScanWords * 4);
   CHECK(wmiGet(cmd, 0) == (kAwdlScanIdBase | 7u) && wmiGet(cmd, 2) == 1 && wmiGet(cmd, 6) == 48 && wmiGet(cmd, 16) == 1);
   CHECK((wmiGet(cmd, 4) & kWmiScanEvForeignChannelExit) != 0 && (wmiGet(cmd, 4) & kWmiScanEvPreempted) != 0);
-  CHECK((wmiGet(cmd, 14) & (kWmiScanFlagPassive | kWmiScanFlagPromisc | kWmiScanFlagOffchanMgmtTx)) ==
-        (kWmiScanFlagPassive | kWmiScanFlagPromisc | kWmiScanFlagOffchanMgmtTx));
+  CHECK(wmiGet(cmd, 14) == 0x2111u);
 
   const uint32_t nStop = wmiBuildStopScanForVdev(w, buf, sizeof buf, kWmiScanRequestorId, req.scanId, 1);
   CHECK(nStop > kWmiCmdHeaderBytes);

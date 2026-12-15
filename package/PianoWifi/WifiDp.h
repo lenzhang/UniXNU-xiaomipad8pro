@@ -585,24 +585,15 @@ inline uint32_t httBuildRxSelectionForMode(uint8_t *at, uint32_t capacity, uint3
                                            bool rxmonDisable)
 {
   using namespace dpdetail;
-  const uint32_t bytes = kHttRxSelectionWords * 4;
-  if (!at || capacity < bytes) return 0;
-  for (uint32_t i = 0; i < bytes; ++i) at[i] = 0;
-  put32(at + 0, kHttMsgRxRingSelectionCfg | ((radio + 1) & 0xffu) << 8 | kHttRingRxdmaHostBuf << 16 | kHttRxSelOffsetValid |
-                    (rxmonDisable ? 0u : kHttRxSelRxMon));
-  put32(at + 4, kRxBufferBytes & 0xffffu);
+  const uint32_t bytes = httBuildRxSelection(at, capacity, radio);
+  if (!bytes) return 0;
+  if (rxmonDisable) put32(at, get32(at) & ~kHttRxSelRxMon);
   if (mode == kHttRxModeAwdlAction) put32(at + 4 * 3, kHttRxSelMgmtActionAll);
-  put32(at + 4 * 4, kHttRxSelCtrlBar);
-  put32(at + 4 * 5, kHttRxSelDataMcast | kHttRxSelDataUcast | kHttRxSelDataNull);
-  put32(at + 4 * 6, kHttRxSelTlvs);
-  put32(at + 4 * 7, (kRxDescBytes & 0xffffu) | (kRxDescPktHdr & 0xffffu) << 16);
-  put32(at + 4 * 8, (kRxDescMpduStartTag & 0xffffu) << 16);
-  put32(at + 4 * 9, kRxDescMsduEndTag & 0xffffu);
   return bytes;
 }
 
 // HTT_RX_RING_SELECTION_CFG for HAL_RXDMA_MONITOR_STATUS (ring 1): enabled during AWDL ROC to capture PPDU RSSI hints,
-// cleared with rxmon_disable (bit 28 = 0, SS = 0, filters = 0) on every ROC exit so en0 has zero RXMON overhead.
+// cleared with rxmon_disable (bit 28 = 0, filters = 0) on every ROC exit so en0 has zero RXMON overhead.
 inline uint32_t httBuildMonStatusSelection(uint8_t *at, uint32_t capacity, uint32_t radio, bool enable)
 {
   using namespace dpdetail;
@@ -610,7 +601,7 @@ inline uint32_t httBuildMonStatusSelection(uint8_t *at, uint32_t capacity, uint3
   if (!at || capacity < bytes) return 0;
   for (uint32_t i = 0; i < bytes; ++i) at[i] = 0;
   put32(at + 0, kHttMsgRxRingSelectionCfg | ((radio + 1) & 0xffu) << 8 | kHttRingRxdmaMonitorStatus << 16 |
-                    (enable ? (kHttRxSelStatusTlv | kHttRxSelRxMon) : 0u));
+                    (enable ? kHttRxSelRxMon : 0u));
   put32(at + 4, kRxBufferBytes & 0xffffu);
   if (enable) {
     put32(at + 4 * 3, kHttRxSelMgmtActionAll);
@@ -1102,7 +1093,7 @@ struct DpAwdlMoStats {
 };
 
 namespace dpdetail {
-// Best-effort bounded scan of one 2 KiB monitor-status buffer for HAL_PHYRX_RSSI_LEGACY (comb_rssi at word 2 byte 0,
+// Best-effort bounded scan of one 2 KiB monitor-status buffer for HAL_PHYRX_RSSI_LEGACY (combined PPDU RSSI in word 41,
 // signed dBm + noise floor; kept conservative and clamped to [-110, -10]). Returns true if a PPDU status TLV was found.
 inline bool scanMonStatusRssi(const uint8_t *va, int8_t &rssiOut)
 {
@@ -1113,10 +1104,10 @@ inline bool scanMonStatusRssi(const uint8_t *va, int8_t &rssiOut)
     const uint32_t hdrLo = get32(va + off);
     const uint32_t tag = (hdrLo >> kHalTlvTagShift) & kHalTlvTagMask;
     const uint32_t len = (hdrLo >> kHalTlvLenShift) & kHalTlvLenMask;
-    if (tag == 0 || len == 0 || off + 8 + len > kRxBufferBytes) break;
-    if (tag == kHalTlvPhyrxRssiLegacy && len >= 12) {
-      // comb_rssi (SNR byte) at payload byte 8 in QCC2072 HAL_PHYRX_RSSI_LEGACY -> signal = snr + noise floor (-95 dBm).
-      const int32_t snr = int8_t(va[off + 8 + 8]);
+    if (!tag || off + 8 + len > kRxBufferBytes) break;
+    if (tag == kHalTlvPhyrxRssiLegacy && len > kHalRssiCombPpdu) {
+      // Combined PPDU SNR in QCC2072 HAL_PHYRX_RSSI_LEGACY -> signal = snr + noise floor (-95 dBm).
+      const int32_t snr = int8_t(va[off + 8 + kHalRssiCombPpdu]);
       const int32_t dbm = snr + kNoiseFloorDbm;
       if (dbm >= -110 && dbm <= -10) rssiOut = int8_t(dbm);
       seenPpdu = true;
@@ -1141,6 +1132,14 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
   if (!rx || !dp.programmed) return 0;
   uint32_t seen = 0;
 
+  // The device writes these WC buffers before its pointer. Order CPU reads on both sides of ownership changes.
+  auto acquireDma = [] {
+#if defined(__aarch64__)
+    __asm__ volatile("dmb oshld" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+  };
   // 1. Drain & recycle monitor status rings (kHttStatus0..1).
   for (uint32_t radio = 0; radio < kRxRadios; ++radio) {
     HttRing &status = rx->ring[kHttStatus0 + radio];
@@ -1151,11 +1150,7 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
       const uint32_t takenSlot = (status.ours + 1) % status.entries;
       const uint32_t buffer = rx->statusSlotBuffer[radio][takenSlot] % (kRxMonStatusEntries - 1);
       if (deliverActive && rx->statusVa[radio][buffer]) {
-#if defined(__aarch64__)
-        __asm__ volatile("dmb ishld" ::: "memory");
-#else
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-#endif
+        acquireDma();
         if (scanMonStatusRssi(rx->statusVa[radio][buffer], st.lastRssiDbm)) ++st.statusPpdus;
       }
       httdetail::putBuffer(status.va + status.ours * status.entryWords * 4, rx->statusBus[radio][buffer], rx->rbm,
@@ -1167,8 +1162,7 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
       if (moved == status.entries) break;
     }
     if (moved) {
-      publishBarrier();
-      httdetail::store(status.head, status.ours * status.entryWords);
+      httdetail::publishRefillHead(status);
       rx->statusRecycled += moved;
       st.statusRecycled += moved;
     }
@@ -1187,7 +1181,7 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
   }
   const uint32_t releaseHead = release.ours;
 
-  auto inspectAndRecycle = [&](const uint8_t *info) {
+  auto inspectAndRecycle = [&](const uint8_t *info, bool complete) {
     const uint64_t bus = addrOf(info);
     if (!bus) return;
     const uint32_t cookie = cookieOf(info);
@@ -1196,7 +1190,7 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
       return;
     }
     ++st.errMsdus;
-    if (deliverActive && rx->refillVa[cookie]) {
+    if (deliverActive && complete && rx->refillVa[cookie]) {
       RxBufferView buffer{rx->refillVa[cookie], rx->refillCache};
       buffer.syncThrough(kRxDescBytes);
       const uint8_t *va = buffer.va;
@@ -1224,14 +1218,15 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
     else ++st.errRecycleFull;
   };
 
+  if (errors.ours != head) acquireDma();
   while (errors.ours != head) {
     const uint8_t *e = errors.va + errors.ours * errors.entryWords * 4;
-    const uint32_t info0 = get32(e + 28);
-    const bool isLink = (info0 & kDpReoBufTypeLinkDesc) != 0;
+    // RXDMA_DST is an REO *entrance* descriptor. Word 7 contains the PPDU id, not the
+    // destination ring buffer-type bit. Match the WBM idle manager and our exact allocation.
+    const bool isLink = ((get32(e + 4) >> kRxBufRbmShift) & 0xfu) == kDpRbmIdleDescDev0;
     const uint32_t index = cookieOf(e);
     const bool owned = isLink && dp.linkVa && index < dp.linkDescs &&
-                       addrOf(e) == dp.linkBus + uint64_t(index) * kDpLinkDescBytes &&
-                       ((get32(e + 4) >> 8) & 0xfu) == kDpRbmIdleDescDev0;
+                       addrOf(e) == dp.linkBus + uint64_t(index) * kDpLinkDescBytes;
     const uint32_t nextRelease = (release.ours + 1) % release.entries;
     if (owned && nextRelease == release.taken) {
       ++st.errLinkFull;
@@ -1242,7 +1237,7 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
     ++rx->errorsSeen;
     ++st.errEntries;
     if (!isLink) {
-      inspectAndRecycle(e);
+      inspectAndRecycle(e, true);
       continue;
     }
     if (!owned) {
@@ -1251,10 +1246,17 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
     }
     ++st.errLinks;
     const uint8_t *link = dp.linkVa + uint64_t(index) * kDpLinkDescBytes;
-    for (uint32_t m = 0; m < kDpMsdusPerLink; ++m) {
+    uint32_t remaining = get32(e + 8) & 0xffu;
+    bool chained = false;
+    for (uint32_t m = 0; remaining && m < kDpMsdusPerLink; ++m) {
       const uint8_t *info = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
       if (!addrOf(info)) break;
-      inspectAndRecycle(info);
+      const uint32_t flags = get32(info + 8);
+      const bool more = flags & kDpMsduContinuation;
+      inspectAndRecycle(info, !chained && !more);
+      chained = more;
+      if (!more) --remaining;
+      if (flags & kDpMsduLast) break;
     }
     uint8_t *command = release.va + release.ours * release.words * 4;
     put32(command, get32(e));

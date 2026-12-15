@@ -991,10 +991,10 @@ int main()
     CHECK(get32(m) == (kHttMsgRxRingSelectionCfg | 2u << 8 | kHttRingRxdmaHostBuf << 16 | kHttRxSelOffsetValid));
     CHECK((get32(m) & kHttRxSelRxMon) == 0 && get32(m + 12) == 0);
     CHECK(get32(m + 16) == kHttRxSelCtrlBar && get32(m + 20) == (kHttRxSelDataMcast | kHttRxSelDataUcast | kHttRxSelDataNull));
-    // Monitor status ring: enable sets SS + rxmon + ACTION_ALL + status TLVs; disable clears SS + rxmon + all filters.
+    // Monitor status ring: keep status byte swap off, enable PPDU TLVs only during ROC.
     CHECK(httBuildMonStatusSelection(m, sizeof m, 0, true) == 72);
-    CHECK(get32(m) == (kHttMsgRxRingSelectionCfg | 1u << 8 | kHttRingRxdmaMonitorStatus << 16 | kHttRxSelStatusTlv | kHttRxSelRxMon));
-    CHECK(get32(m + 12) == kHttRxSelMgmtActionAll && get32(m + 24) == kHttRxSelMonStatusTlvs);
+    CHECK(get32(m) == (kHttMsgRxRingSelectionCfg | 1u << 8 | kHttRingRxdmaMonitorStatus << 16 | kHttRxSelRxMon));
+    CHECK(get32(m + 12) == kHttRxSelMgmtActionAll && get32(m + 24) == 0x1f01u);
     CHECK(httBuildMonStatusSelection(m, sizeof m, 0, false) == 72);
     CHECK(get32(m) == (kHttMsgRxRingSelectionCfg | 1u << 8 | kHttRingRxdmaMonitorStatus << 16));
     for (unsigned i = 2; i < 18; ++i) CHECK(get32(m + 4 * i) == 0);
@@ -1020,9 +1020,9 @@ int main()
     HttRing &st0 = mrx.ring[kHttStatus0];
     uint8_t *sva = mrx.statusVa[0][0];
     std::memset(sva, 0, kRxBufferBytes);
-    put32(sva + 0, (kHalTlvPhyrxRssiLegacy << kHalTlvTagShift) | (16u << kHalTlvLenShift));
-    sva[8 + 8] = uint8_t(55);   // -95 + 55 = -40 dBm
-    put32(sva + 24, (kHalTlvRxPpduEndStatusDone << kHalTlvTagShift) | (8u << kHalTlvLenShift));
+    put32(sva + 0, (100u << 1) | (168u << 10));
+    sva[8 + 164] = uint8_t(55);   // -95 + 55 = -40 dBm
+    put32(sva + 176, 293u << 1);
     *st0.tail = 1 * st0.entryWords;
     // Verify httTurn does NOT steal kHttStatus0 or kHttErrDst while moOwned == true.
     httTurn(mrx);
@@ -1044,7 +1044,9 @@ int main()
     uint8_t *e1 = err.va + 1 * err.entryWords * 4;
     std::memset(e1, 0, err.entryWords * 4);
     httdetail::putBuffer(e1, mdp.linkBus, kDpRbmIdleDescDev0, 0);
-    put32(e1 + 28, kDpReoBufTypeLinkDesc);
+    put32(e0 + 28, 1); // odd PPDU id does not make this a link
+    put32(e1 + 8, 1);  // one valid MSDU, even PPDU id. Never repost the stale second slot.
+    httdetail::putBuffer(link0 + kDpLinkMsduAt + kDpLinkMsduBytes, mrx.refillBus[2], kRxBufRbmSw1, 2);
     *err.head = 2 * err.entryWords;
 
     DpAwdlMoStats moStats;
