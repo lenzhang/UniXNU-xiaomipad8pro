@@ -460,6 +460,33 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
 - (NSUInteger)maxThreadExecutionWidth { return 32; }
 - (NSUInteger)maxTotalThreadExecutionWidth { return 32; }
 - (BOOL)supportsTextureSampleCount:(NSUInteger)count { return count == 1 || count == 2 || count == 4; }
+// Limits and features Core Animation's Metal context (and other frameworks) read to pick a render path; the
+// CADesktopHost census lists them. Inherited from _MTLDevice, whose feature tables this device never fills, they read
+// 0: no colour attachments, no fragment textures, zero alignments. Each answer is what the Direct path executes.
+- (NSUInteger)maxColorAttachments { return 8; }
+- (NSUInteger)maxFragmentTextures { return 16; }          // DirectRenderEngine.hpp: 16 texture slots per stage
+- (NSUInteger)maxFragmentSamplers { return 16; }          // and 16 sampler slots
+- (NSUInteger)maxVertexTextures { return 16; }
+- (NSUInteger)maxVertexSamplers { return 16; }
+- (NSUInteger)minConstantBufferAlignmentBytes { return 64; }   // Gen8 uniform buffer offsets, as Turnip reports them
+// One alignment for a linear texture of any format, from a buffer or an IOSurface: the largest
+// minimumLinearTextureAlignmentForPixelFormat: answer (16 texels of RGBA32Float), a multiple of every other.
+- (NSUInteger)deviceLinearTextureAlignmentBytes { return 256; }
+- (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes { return 256; }
+- (NSUInteger)iosurfaceTextureAlignmentBytes { return 256; }
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes { return 256; }
+// Apple-GPU tile memory, framebuffer fetch and raster order groups are not part of the Direct render path.
+- (BOOL)isFramebufferReadSupported { return NO; }
+- (BOOL)supportsTileShaders { return NO; }
+- (BOOL)supportsRasterOrderGroups { return NO; }
+- (BOOL)areRasterOrderGroupsSupported { return NO; }
+// Memoryless textures get no storage and no pass keeps an attachment in GMEM only; no 12-bit YCbCr formats; no
+// client-storage texture without a buffer; no lossy framebuffer compression.
+- (BOOL)supportsMemorylessRenderTargets { return NO; }
+- (BOOL)supportsYCBCRFormats12 { return NO; }
+- (BOOL)supportsYCBCRPackedFormats12 { return NO; }
+- (BOOL)supportsBufferlessClientStorageTexture { return NO; }
+- (BOOL)supportsLossyCompression { return NO; }
 - (BOOL)supportsFamily:(MTLGPUFamily)family
 {
     return family == MTLGPUFamilyCommon1 || family == MTLGPUFamilyApple6 ||
@@ -487,7 +514,19 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
     }();
     return bytes;
 }
-- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format { (void)format; return 64; }
+// A linear (buffer-backed or IOSurface) texture's offset is 64-byte aligned and its rows 64 bytes or 16 texels,
+// whichever is more (the 16x4 GMEM store granule; DirectTextureDescriptors.cpp), except sampled XR planes. Before,
+// every format answered 64, and a caller following it got no 8- or 16-byte-texel texture.
+- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format
+{
+    if (format == MTLPixelFormatBGR10_XR || format == MTLPixelFormatBGRA10_XR)
+        return 64;
+    try {
+        return std::max<NSUInteger>(64, 16 * NSUInteger(directFormat(format).bytes));
+    } catch (const std::exception&) {
+        return 64;   // a format Direct cannot create; the texture call itself reports it
+    }
+}
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format { (void)format; return 64; }
 - (id<MTLSharedEvent>)newSharedEvent
 {
