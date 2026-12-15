@@ -231,3 +231,227 @@ diff --git a/src/compiler/spirv/vtn_opencl.c b/src/compiler/spirv/vtn_opencl.c
 +
 +   *outstring = strdup(name->buf);
 +   _mesa_string_buffer_destroy(name);
+diff --git a/src/compiler/nir/nir_opt_loop_unroll.c b/src/compiler/nir/nir_opt_loop_unroll.c
+--- a/src/compiler/nir/nir_opt_loop_unroll.c
++++ b/src/compiler/nir/nir_opt_loop_unroll.c
+@@ -818,7 +818,200 @@
+    _mesa_hash_table_destroy(remap_table, NULL);
+ }
+ 
++/* Main-loop unroll for a source-hinted strided scan loop.
++ *
++ * The source asked for this via an explicit unroll hint (SPIR-V LoopControl
++ * Unroll, e.g. clang unroll_count(4) / [[unroll]]) on a loop whose trip count
++ * is not statically known.  Clone the loop body `factor` times inside the
++ * original loop so every pass through the back-edge does `factor` loads worth
++ * of independent work, strengthen the entry condition to
++ *
++ *     induction + (factor - 1) * stride < bound
++ *
++ * so the whole group is entered only when every cloned iteration is in
++ * bounds, and keep the untouched single-iteration loop after it as the
++ * remainder for trip counts that are not a multiple of `factor`.
++ *
++ * Only loops that carry the hint and match the strided-scan shape below are
++ * transformed; everything else is left alone.  The caller (the unroll pass
++ * dispatch) has already checked: explicit unroll control, a single trivial
++ * terminator, no nested loops, and check_unrolling_restrictions().
++ *
++ * The strengthened condition assumes the induction stays below
++ * 2^bit_size - (factor - 1) * stride while the group runs, which holds for
++ * any bound the loop can actually iterate up to (a bound within
++ * (factor - 1) * stride of 2^bit_size would make the source loop wrap too).
++ */
+ static bool
++main_unroll_hint(nir_function_impl *impl, nir_loop *loop, unsigned factor)
++{
++   assert(factor >= 2);
++   assert(list_is_singular(&loop->info->loop_terminator_list));
++
++   nir_loop_terminator *term =
++      list_first_entry(&loop->info->loop_terminator_list,
++                       nir_loop_terminator, loop_terminator_link);
++
++   /* Required shape:  header;  if (!cond) break;  body;  tail  with
++    *    cond = inot(ult(induction, bound)),
++    * the induction a loop-carried phi in the header, and the tail advancing
++    * the induction by a constant stride.
++    */
++   if (!nir_is_trivial_loop_if(term->nif, term->break_block))
++      return false;
++
++   nir_block *header = nir_loop_first_block(loop);
++   nir_block *tail = nir_loop_last_block(loop);
++
++   if (nir_cf_node_next(&header->cf_node) != &term->nif->cf_node)
++      return false;
++
++   if (!nir_src_is_alu(term->nif->condition))
++      return false;
++   nir_alu_instr *inot = nir_src_as_alu(term->nif->condition);
++   if (inot->op != nir_op_inot || !nir_src_is_alu(inot->src[0].src))
++      return false;
++
++   nir_alu_instr *ult = nir_src_as_alu(inot->src[0].src);
++   if (ult->op != nir_op_ult || !nir_src_is_phi(ult->src[0].src))
++      return false;
++
++   nir_phi_instr *ind = nir_src_as_phi(ult->src[0].src);
++   if (ind->instr.block != header)
++      return false;
++
++   bool carried = false;
++   nir_foreach_phi_src(src, ind) {
++      if (src->pred == tail)
++         carried = true;
++   }
++   if (!carried)
++      return false;
++
++   /* Stride: the tail must advance the induction by a constant. */
++   bool found = false;
++   uint64_t stride = 0;
++   nir_foreach_instr_safe(instr, tail) {
++      if (instr->type != nir_instr_type_alu)
++         continue;
++      nir_alu_instr *alu = nir_instr_as_alu(instr);
++      if (alu->op != nir_op_iadd || alu->src[0].src.ssa != &ind->def)
++         continue;
++      if (!nir_src_is_const(alu->src[1].src))
++         continue;
++      stride = nir_src_as_uint(alu->src[1].src);
++      found = true;
++      break;
++   }
++   if (!found || stride == 0)
++      return false;
++
++   uint64_t extra = (uint64_t)(factor - 1) * stride;
++   if (stride > UINT64_MAX / (factor - 1))
++      return false;
++   unsigned bit_size = ind->def.bit_size;
++   if (bit_size < 64 && extra >= (1ULL << bit_size))
++      return false;
++
++   /* The block after the loop must be a basic block (the remainder loop is
++    * inserted between them).
++    */
++   if (nir_cf_node_next(&loop->cf_node)->type != nir_cf_node_block)
++      return false;
++
++   loop_prepare_for_unroll(loop);
++
++   /* After preparation the induction phi is a load_reg in the header. */
++   inot = nir_src_as_alu(term->nif->condition);
++   assert(inot && inot->op == nir_op_inot);
++   ult = nir_src_as_alu(inot->src[0].src);
++   assert(ult && ult->op == nir_op_ult);
++   nir_intrinsic_instr *o_load = nir_src_as_intrinsic(ult->src[0].src);
++   assert(o_load && o_load->intrinsic == nir_intrinsic_load_reg);
++
++   /* Detach the original break so cloning does not walk off the tree. */
++   nir_instr *last = nir_block_last_instr(term->break_block);
++   assert(last && last->type == nir_instr_type_jump);
++   nir_instr_remove(last);
++
++   nir_cf_list lp_all;
++   nir_cf_extract(&lp_all, nir_before_block(header), nir_after_block(tail));
++   /* The loop is now a single gap block whose self-loop becomes the
++    * back-edge that propagates to the last clone's tail.
++    */
++
++   /* Remainder: the original single-iteration loop, inserted after the
++    * main loop (a gap block separates them so the main loop's breaks
++    * target the remainder's entry).
++    */
++   nir_loop *rem = nir_loop_create(impl);
++   rem->partially_unrolled = true;
++   nir_cf_node_insert(nir_after_cf_node(&loop->cf_node), &rem->cf_node);
++
++   struct hash_table *t_rem =
++      _mesa_hash_table_create(NULL, _mesa_hash_pointer,
++                              _mesa_key_pointer_equal);
++   nir_cf_list_clone_and_reinsert(&lp_all, loop->cf_node.parent,
++                                  nir_after_cf_list(&rem->body), t_rem);
++   nir_jump_instr *brk =
++      nir_jump_instr_create(impl->function->shader, nir_jump_break);
++   nir_instr_insert_after_block(
++      _mesa_hash_table_search(t_rem, term->break_block)->data,
++      &brk->instr);
++
++   /* Main loop: clone the body `factor` times into the original loop. */
++   struct hash_table *t_main =
++      _mesa_hash_table_create(NULL, _mesa_hash_pointer,
++                              _mesa_key_pointer_equal);
++   nir_cf_list_clone_and_reinsert(&lp_all, loop->cf_node.parent,
++                                  nir_after_cf_list(&loop->body), t_main);
++   brk = nir_jump_instr_create(impl->function->shader, nir_jump_break);
++   nir_instr_insert_after_block(
++      _mesa_hash_table_search(t_main, term->break_block)->data,
++      &brk->instr);
++
++   for (unsigned k = 2; k <= factor; k++) {
++      struct hash_table *t_k =
++         _mesa_hash_table_create(NULL, _mesa_hash_pointer,
++                                 _mesa_key_pointer_equal);
++      nir_cf_list s_k;
++      nir_cf_list_clone(&s_k, &lp_all, loop->cf_node.parent, t_k);
++      nir_cf_reinsert(&s_k, nir_after_cf_list(&loop->body));
++      nir_jump_instr *brk_k =
++         nir_jump_instr_create(impl->function->shader, nir_jump_break);
++      nir_instr_insert_after_block(
++         _mesa_hash_table_search(t_k, term->break_block)->data,
++         &brk_k->instr);
++      _mesa_hash_table_destroy(t_k, NULL);
++   }
++
++   /* Strengthen the main loop's entry condition: the group is entered
++    * only when induction + (factor - 1) * stride < bound, so all
++    * `factor` cloned iterations are in bounds.
++    */
++   nir_block *main_header = nir_loop_first_block(loop);
++   nir_if *nif1 = nir_cf_node_as_if(nir_cf_node_next(&main_header->cf_node));
++   nir_alu_instr *entry_inot = nir_src_as_alu(nif1->condition);
++   nir_alu_instr *entry_ult = nir_src_as_alu(entry_inot->src[0].src);
++   nir_intrinsic_instr *entry_o =
++      nir_src_as_intrinsic(entry_ult->src[0].src);
++   assert(entry_o && entry_o->intrinsic == nir_intrinsic_load_reg);
++
++   nir_builder b = nir_builder_create(impl);
++   b.cursor = nir_before_instr(&entry_ult->instr);
++   nir_def *o_plus = nir_iadd_imm(&b, &entry_o->def, extra);
++   nir_src_rewrite(&entry_ult->src[0].src, o_plus);
++
++   loop->partially_unrolled = true;
++
++   nir_cf_delete(&lp_all);
++   _mesa_hash_table_destroy(t_rem, NULL);
++   _mesa_hash_table_destroy(t_main, NULL);
++
++   return true;
++}
++
++static bool
+ is_indirect_load(nir_instr *instr)
+ {
+    if (instr->type == nir_instr_type_intrinsic) {
+@@ -1080,7 +1273,19 @@
+           * then do a partial unroll.
+           */
+          bool one_lt = list_is_singular(&loop->info->loop_terminator_list);
++
++         /* An explicit source unroll hint (SPIR-V LoopControl Unroll, e.g.
++          * clang unroll_count(4) / [[unroll]]) on a loop whose trip count is
++          * not statically known: unroll the main loop body four times and
++          * keep the original loop as the remainder.
++          */
+          if (!has_nested_loop && one_lt && !loop->partially_unrolled &&
++             loop->control == nir_loop_control_unroll &&
++             check_unrolling_restrictions(impl->function->shader, loop)) {
++            if (main_unroll_hint(impl, loop, 4))
++               progress = true;
++         }
++         if (!has_nested_loop && one_lt && !loop->partially_unrolled &&
+              loop->info->guessed_trip_count &&
+              check_unrolling_restrictions(impl->function->shader, loop)) {
+             partial_unroll(impl, loop, loop->info->guessed_trip_count);
