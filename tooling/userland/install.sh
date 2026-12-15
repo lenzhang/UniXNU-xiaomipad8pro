@@ -47,6 +47,8 @@
 #
 # Host tests (tooling/userland/test-stage.py): PIANO_USERLAND_ROOT is a directory standing for /, PIANO_USERLAND_NOCHOWN=1 leaves
 # owners alone (a user cannot chown to root), launchctl and logger come from PATH.
+# Match POSIX globbing and word splitting when invoked directly with zsh.
+if [ -n "${ZSH_VERSION:-}" ]; then emulate sh; fi
 set -u
 trap '' HUP
 MODE=${1:---boot}
@@ -192,11 +194,11 @@ has() {
 }
 
 loginwindow_domain() {
-  local status=0
-  LC_ALL=C launchctl print gui/0 >/dev/null 2>&1 || status=$?
+  local print_rc=0
+  LC_ALL=C launchctl print gui/0 >/dev/null 2>&1 || print_rc=$?
   # Some launchd versions refuse to print the LoginWindow domain even when
   # bootstrap can reach it. Try it when the console is still owned by root.
-  case "$status" in
+  case "$print_rc" in
     0) echo gui/0 ;;
     125) if [ "$(stat -f %u "$R/dev/console" 2>/dev/null)" = 0 ]; then echo gui/0; fi ;;
   esac
@@ -263,6 +265,7 @@ bootout_if_loaded() {
 
 # launchd can keep the old instance registered after bootout returns.
 wait_for_bootout() {
+  local print_rc
   elapsed=0
   while :; do
     if detail=$(LC_ALL=C launchctl print "$1" 2>&1 >/dev/null); then
@@ -271,9 +274,9 @@ wait_for_bootout() {
         return 1
       fi
     else
-      status=$?
-      launchctl_print_absent "$status" "$detail" && return 0
-      printf 'could not confirm the previous instance exited (launchctl print exit %s%s)\n' "$status" "${detail:+: $detail}"
+      print_rc=$?
+      launchctl_print_absent "$print_rc" "$detail" && return 0
+      printf 'could not confirm the previous instance exited (launchctl print exit %s%s)\n' "$print_rc" "${detail:+: $detail}"
       return 1
     fi
     sleep 1
@@ -297,11 +300,12 @@ bootout_receipt_agent() {
 
 # launchd may still be completing the removal when the label first disappears.
 bootstrap_after_bootout() {
+  local bootstrap_rc
   retries=0
   while :; do
     detail=$(LC_ALL=C launchctl bootstrap "$@" 2>&1 >/dev/null) && return 0
-    status=$?
-    case "$status:$detail" in
+    bootstrap_rc=$?
+    case "$bootstrap_rc:$detail" in
       5:*|36:*|*"In progress"*|*"in progress"*|*"Input/output error"*|*EIO*)
         if [ "$retries" -lt 3 ]; then
           sleep 1
@@ -309,8 +313,8 @@ bootstrap_after_bootout() {
           continue
         fi ;;
     esac
-    printf 'launchctl bootstrap exit %s after %s retries%s\n' "$status" "$retries" "${detail:+: $detail}"
-    return "$status"
+    printf 'launchctl bootstrap exit %s after %s retries%s\n' "$bootstrap_rc" "$retries" "${detail:+: $detail}"
+    return "$bootstrap_rc"
   done
 }
 
@@ -1102,7 +1106,7 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
         if ! detail=$(wait_for_bootout "$d/$label"); then
           say "$label: bootout in $d incomplete: $detail"; FAILED=1
         elif detail=$(bootstrap_after_bootout "$d" "$R$dest"); then say "$label: reloaded in $d (its job file changed)"
-        elif status=$?; [ "$d" = gui/0 ] && launchctl_print_absent "$status" "$detail"; then
+        elif bootstrap_rc=$?; [ "$d" = gui/0 ] && launchctl_print_absent "$bootstrap_rc" "$detail"; then
           say "$label: login window unavailable; the next login window loads it"
         elif [ "$on" = 0 ] || disabled "$d" "$label"; then say "$label: off now: booted out of $d"
         else say "$label: bootstrap in $d failed after the bootout: $detail"; FAILED=1; fi ;;
@@ -1114,7 +1118,7 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   [ "$on" = 1 ] || continue
   if disabled "$d" "$label"; then say "$label: turned off by the owner (launchctl disable): left off"; continue; fi
   if detail=$(LC_ALL=C launchctl bootstrap "$d" "$R$dest" 2>&1 >/dev/null); then say "$label: loaded in $d"
-  elif status=$?; [ "$d" = gui/0 ] && launchctl_print_absent "$status" "$detail"; then
+  elif bootstrap_rc=$?; [ "$d" = gui/0 ] && launchctl_print_absent "$bootstrap_rc" "$detail"; then
     say "$label: login window unavailable; the next login window loads it"
   else say "$label: launchctl bootstrap $d failed${detail:+: $detail}"; FAILED=1; fi
 done < "$S/manifest.tsv"
