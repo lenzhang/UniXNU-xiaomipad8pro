@@ -78,6 +78,36 @@ The userland manifest builds **14 arm64 Mach-Os** across its non-planned units. 
 count. The staging tool installs into a copy of the Data seed, records the files, and adds trusted Mach-Os' CDHashes to the
 trust cache. [Userland manifest](../configs/userland.toml) · [Staging tool](../tooling/userland/stage.py) · [Userland reference](userland.md)
 
+## The dev trust cache without an ESP rebuild
+
+The trust cache is an ESP image and the kernel loads it read-only at boot, so a rebuilt
+`NativeAdrenoMetal` bundle or a re-signed tool previously needed an ESP write and a reboot
+before AMFI called it a platform binary again. For the owner's own device k27 patch 0170 adds
+the dev-loop path (see the [k27 series](../patches/k27/README.md#the-runtime-dev-trust-cache-0170)):
+on a RAM boot, with no boot argument (it ships ON), root adds the 40-hex cdhash of the
+re-signed copy and the next fresh copy of that file — a fresh vnode, a fresh AMFI check — gets
+the platform verdict at run time, up to 64 entries, append-only until reboot.
+
+```sh
+codesign -f -s - /newpath/tool            # re-sign at a new path: a new inode
+codesign -d /newpath/tool                 # its cdhash
+sudo sysctl -w machdep.piano_dev_trustcache_add=<that 40-hex cdhash>
+sysctl -n machdep.piano_dev_trustcache    # 1/64 with the hash listed
+```
+
+The console line of the add is `piano-dev-trustcache: add 1/64 cdhash ... hash_type sha256
+(via pid ... uid 0)`; read it with [xnu-log.py](../tooling/native/xnu-log.py) (patch 0055's
+mailbox). The copy at its new path must exec. A same-path overwrite is not the loop: the old
+vnode's blob keeps its old verdict (nothing is removed until reboot, which is the
+cache-invalidation bound). Negative checks: the same write from a non-root uid answers EPERM
+with its own refusal line; re-adding the same cdhash is refused as a duplicate without
+consuming a slot; the 65th add is refused as full. The bundle loop is the iteration this buys:
+add the copied bundle's cdhash, `killall WindowServer`, and the bundle loads within ~30 s
+without a reboot (AMFI's constraint-category and userspace-cache behavior on this path is a
+tablet-only check; the table itself is host-tested by
+[test-piano-dev-trustcache.sh](../tooling/k27/test-piano-dev-trustcache.sh) under `-Werror`
+with ASan and UBSan).
+
 ## Camera and DisplayPort tables
 
 Both sets of checked-in data come from the same pinned Ubuntu piano kernel revision. Their provenance files identify the

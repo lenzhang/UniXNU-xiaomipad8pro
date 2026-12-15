@@ -347,3 +347,42 @@ all memory sizes. Patch 0123's scaling and the default mode stay unchanged.
 Run `python3 tooling/k27/test-piano-mthp64k.py "$XNU"` on the staged
 tree through 0169. The [host fixture](../../tooling/k27/piano-contpte/README.md#k-0169-production-path)
 checks both waiter states, unsigned boundaries and queue accounting.
+
+### The runtime dev trust cache (0170)
+
+[0170](0170-k27-piano-dev-trustcache-runtime-cdhash-list.patch) makes the project's own
+re-signed dev build of the `NativeAdrenoMetal` bundle or tools a platform binary at run time,
+without an ESP trust cache rebuild and a reboot. The boot caches are
+`SECURITY_READ_ONLY_LATE` and come from the device tree only at boot, and the runtime-load
+path needs an Apple-signed img4 manifest plus `com.apple.private.pmap.load-trust-cache` (the
+only unsigned-module path is BridgeOS-only and panics here), so a rebuilt bundle's cdhash
+could previously enter the cache only through the ESP. After the trust-cache runtime's own
+query misses, `xnu_query_trust_cache` consults a root-only, append-only, at-most-64 cdhash
+table (`bsd/kern/piano_dev_trustcache.c`, the policy header
+`bsd/kern/piano_dev_trustcache_policy.h` = `tooling/k27/piano-dev-trustcache/piano_dev_trustcache_policy.h`)
+and answers a hit with a fabricated static-cache token: a version-2 module in the shape of
+the ESP's Piano release module (SHA-256, flags 0, constraint category 0, type `kTCTypeStatic`),
+so every AMFI accessor answers as it does for a boot-cache entry and a fresh copy of the file
+— a fresh vnode — gets the platform-binary verdict at its first `F_ADDFILESIGS`. Ships ON:
+no boot argument, no enable switch. The bounds are the safeguards: writes only from uid 0
+(EPERM otherwise), at most 64 entries, one console line per add and one per refusal, and no
+removal path at all (append-only until reboot, so blobs mapped before an add keep their
+verdicts and can never regress). Validation protects memory and bounds only: exactly 40 hex
+chars, hex chars only, a duplicate refused without consuming a slot, a full table refused;
+no OS-build-ID checks, no allowlists. It is a development-certificate equivalent on the
+owner's own device, not a general code-signing bypass: the in-kernel signature validation and
+AMFI's own code-directory hash comparison still run in front of the table.
+
+```sh
+sudo sysctl -w machdep.piano_dev_trustcache_add=<40-hex cdhash of the re-signed copy>
+sysctl -n machdep.piano_dev_trustcache        # read-only: the count and the list
+```
+
+The add prints `piano-dev-trustcache: add N/64 cdhash <40hex> hash_type sha256 (via pid P
+uid 0)`; every refusal gets its own line (not root, length, the non-hex character's offset,
+duplicate, full table). `bash tooling/k27/test-piano-dev-trustcache.sh` runs the table under
+`-Werror`, ASan and UBSan: the hex parse (length, bad chars, upper/lower case), the duplicate
+and full-table refusals, lookup hit and miss, the add racing the lookup across threads under
+the lock, the pinned console lines and the read-only rendering, and the patch's byte-for-byte
+policy header. The tablet loop (RAM boot, no boot-arg) is
+[docs/building.md](../../docs/building.md#the-dev-trust-cache-without-an-esp-rebuild).

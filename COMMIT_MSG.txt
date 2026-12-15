@@ -1,9 +1,8 @@
-k27 0170: the runtime dev trust cache: root-only append of a cdhash, consulted after the trust-cache query misses
+k27 0170: document the dev trust cache: README series section and the dev-loop tablet check
 
-Add patch 0170 (new bsd/kern/piano_dev_trustcache.c, its plain-C policy header, the two
-machdep OIDs, and the hook in xnu_query_trust_cache) plus its host test: the hex parse, the
-duplicate and full-table refusals, the lookup, the add racing the lookup under the lock across
-threads, the console lines pinned, under -Werror and with ASan and UBSan, and the check that
-the patch gives the policy header byte for byte.
+Document the runtime dev trust cache in the k27 README (what it replaces, the bounds, the
+sysctl pair, the console lines, the host test) and in docs/building.md the tablet dev loop
+that this buys: add a re-signed copy's cdhash on a RAM boot, exec it at a new path without
+an ESP rebuild or a reboot, and the negative checks (EPERM, duplicate, 65th).
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
