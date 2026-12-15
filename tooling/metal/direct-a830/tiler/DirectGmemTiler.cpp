@@ -178,8 +178,8 @@ bool transfer_needs_fallback(const Pass& pass, Rect r)
         const auto& att = attachment(pass, id);
         if (!att || att->store == StoreAction::DontCare)
             continue;
-        if (unaligned_store || (resolves(att->store) &&
-            (att->format == Format::RGBA16Float || att->format == Format::RGBA32Float)))
+        if (unaligned_store || (resolves(att->store) && resolve_2d(att->format) &&
+            att->resolve.row_pitch < pass.width * format_info(att->format).cpp))
             return true;
     }
     return false;

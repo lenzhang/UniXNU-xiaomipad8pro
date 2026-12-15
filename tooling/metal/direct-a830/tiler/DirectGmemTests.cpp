@@ -14,6 +14,7 @@
 #include <random>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 
 using namespace piano::a830::tiler;
 using piano::a830::detail::Packet;
@@ -510,6 +511,40 @@ void packets()
         const auto& store = events.tiles.at(0).after_draw.at(0);
         check(store.gmem_samples == 4 && store.sys_samples == 1 &&
               store.sample_zero == (format != 10), "only integer R8 selects sample zero");
+    }
+
+    for (auto [metal, bytes, integer] : {std::tuple{12u, 1u, false}, {25u, 2u, false}, {65u, 4u, false},
+                                        {110u, 8u, false}, {30u, 2u, false}, {34u, 2u, true},
+                                        {53u, 4u, true}, {115u, 8u, false}, {125u, 16u, false}}) {
+        Pass p{.width = 64, .height = 32, .samples = 4};
+        p.colors[0] = Attachment{.format = color_format(metal), .load = LoadAction::Clear,
+            .store = StoreAction::StoreAndMultisampleResolve,
+            .backing = surface(1, 256 * bytes, 32, base + 0x100000),
+            .resolve = surface(1, 64 * bytes, 32, base)};
+        const auto stream = build(p, {});
+        check(!stream.words.empty(), "mandatory resolve has a GMEM path");
+        std::span<const uint32_t> words(stream.words);
+        std::map<uint32_t, uint32_t> regs;
+        unsigned blits = 0, stores = 0;
+        Packet packet;
+        while (!words.empty()) {
+            check(read_packet(words, packet), "decode color resolve");
+            if (packet.register_write) {
+                for (unsigned i = 0; i < packet.payload.size(); ++i) regs[packet.id + i] = packet.payload[i];
+            } else if (packet.id == CP_BLIT) {
+                ++blits;
+                const auto src = regs.at(0xb2c0);
+                check(bool(src & (1u << 18)) == !integer && regs.at(0xb2c2) == stream.layout.planes[0].offset,
+                      "format-aware sample selection from raw GMEM");
+                check(regs.at(REG_A6XX_RB_A2D_DEST_BUFFER_BASE) == uint32_t(base), "resolve destination");
+            } else if (packet.id == CP_EVENT_WRITE7 && packet.payload[0] == CCU_RESOLVE &&
+                       (regs.at(0x88e3) & 3) == 0) {
+                check(regs.at(0x88d8) == uint32_t(base + 0x100000) &&
+                      (regs.at(0x88d7) & 24) == 16, "backing keeps all four samples");
+                ++stores;
+            }
+        }
+        check(blits == 1 && stores == 1, "2D resolve and original multisample store");
     }
 
     // A masked generic clear into GMEM must restore the untouched aspect first.

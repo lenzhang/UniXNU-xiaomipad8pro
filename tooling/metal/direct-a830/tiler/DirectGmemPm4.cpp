@@ -437,6 +437,54 @@ void transfer(Writer& out, const Attachment& att, uint32_t id, const Plane& plan
     out.event(CCU_END_RESOLVE_GROUP);
 }
 
+// A830 store_cp_blit (tu_clear_blit.cc). Read the on-chip samples directly
+// so memoryless and store-and-resolve attachments need no second pass.
+void resolve_color(Writer& out, const tex::FormatInfo& f, const Surface& dst,
+                   const Pass& pass, const Plan& plan, const Plane& plane, uint32_t layer)
+{
+    const auto fmt = a6xx_format(f.rb());
+    const bool srgb = f.numeric == tex::Numeric::Srgb;
+    const bool half = f.numeric == tex::Numeric::Float &&
+                      (f.bytes == 2 * f.channels || f.format == tex::Format::rg11b10_float);
+    const bool narrow = f.bytes == f.channels;
+    const auto ifmt = f.integer() ? (narrow ? R2D_INT8 : f.bytes == 2 * f.channels ? R2D_INT16 : R2D_INT32) :
+        srgb ? R2D_UNORM8_SRGB : narrow ? R2D_UNORM8 :
+        half || f.format == tex::Format::rgb9e5_float ? R2D_FLOAT16 : R2D_FLOAT32;
+    const auto type = f.numeric == tex::Numeric::Sint ? OUTPUT_IFMT_2D_SINT :
+                      f.numeric == tex::Numeric::Uint ? OUTPUT_IFMT_2D_UINT : OUTPUT_IFMT_2D_FLOAT;
+    const auto r = area(pass);
+    out.reg(GRAS_A2D_DEST_TL(A8XX, .x = r.x, .y = r.y));
+    out.reg(GRAS_A2D_DEST_BR(A8XX, .x = r.x + r.width - 1, .y = r.y + r.height - 1));
+    out.reg(GRAS_A2D_SRC_XMIN(A8XX, int32_t(r.x)));
+    out.reg(GRAS_A2D_SRC_XMAX(A8XX, int32_t(r.x + r.width - 1)));
+    out.reg(GRAS_A2D_SRC_YMIN(A8XX, int32_t(r.y)));
+    out.reg(GRAS_A2D_SRC_YMAX(A8XX, int32_t(r.y + r.height - 1)));
+    out.reg(A6XX_RB_A2D_PIXEL_CNTL(.pixel_op = PIXEL_OP_DISABLED,
+        .color_src_factor = FACTOR_ZERO, .color_dst_factor = FACTOR_ZERO,
+        .alpha_src_factor = FACTOR_ZERO, .alpha_dst_factor = FACTOR_ZERO));
+    out.reg(A6XX_RB_A2D_BLT_CNTL(.color_format = fmt, .scissor = true, .mask = 15, .ifmt = ifmt));
+    out.reg(GRAS_A2D_BLT_CNTL(A8XX, .color_format = fmt, .scissor = true, .mask = 15, .ifmt = ifmt));
+    out.reg(TPL1_A2D_BLT_CNTL(A8XX, .type = A6XX_TEX_2D));
+    out.reg(SP_A2D_OUTPUT_INFO(A8XX, .half_precision = half, .ifmt_type = type,
+                               .color_format = fmt, .srgb = srgb, .mask = 15));
+    out.reg(A6XX_RB_A2D_DEST_BUFFER_INFO(.color_format = fmt, .tile_mode = dst.tiled ? TILE6_3 : TILE6_LINEAR,
+                                        .color_swap = dst.tiled ? WZYX : a3xx_color_swap(f.rb_swap()), .srgb = srgb));
+    const auto address = dst.range.iova + layer * dst.layer_stride;
+    out.registers(REG_A6XX_RB_A2D_DEST_BUFFER_BASE, {lo(address), hi(address), dst.row_pitch / 64});
+    out.registers(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, {0, 0, 0});
+    out.reg(TPL1_A2D_SRC_TEXTURE_INFO(A8XX, .color_format = a6xx_format(f.hw_format),
+        .tile_mode = TILE6_2, .color_swap = WZYX, .srgb = srgb, .samples = msaa(pass.samples),
+        .samples_average = !f.integer(), .unk20 = true, .unk22 = true));
+    out.reg(TPL1_A2D_SRC_TEXTURE_SIZE(A8XX, .width = pass.width, .height = pass.height));
+    out.registers(__TPL1_A2D_SRC_TEXTURE_BASE<A8XX>({}).reg, {plane.offset + layer * plane.layer_stride, 0});
+    out.reg(TPL1_A2D_SRC_TEXTURE_PITCH(A8XX, .pitch = plan.tile_width * plane.bytes_per_pixel));
+    out.event(CACHE_INVALIDATE7);
+    out.event(CCU_RESOLVE_CLEAN);
+    out.packet(CP_WAIT_FOR_IDLE);
+    out.packet(CP_BLIT, {CP_BLIT_0_OP(BLIT_OP_SCALE)});
+    out.event(CCU_CLEAN_COLOR);
+}
+
 enum class TilePhase { Load, Store };
 
 void transfer_tile(Writer& out, const Pass& pass, const Plan& plan, Rect region, TilePhase phase,
@@ -471,8 +519,12 @@ void transfer_tile(Writer& out, const Pass& pass, const Plan& plan, Rect region,
                          clear ? BLIT_EVENT_CLEAR : BLIT_EVENT_LOAD,
                          clear ? clear_surface : att->backing, pass.samples);
             } else {
-                if (resolves(att->store))
-                    transfer(out, *att, id, plane, layer, pass.samples, BLIT_EVENT_STORE, att->resolve, 1);
+                if (resolves(att->store)) {
+                    if (const auto* format = resolve_2d(att->format))
+                        resolve_color(out, *format, att->resolve, pass, plan, plane, layer);
+                    else
+                        transfer(out, *att, id, plane, layer, pass.samples, BLIT_EVENT_STORE, att->resolve, 1);
+                }
                 if (stores(att->store))
                     transfer(out, *att, id, plane, layer, pass.samples, BLIT_EVENT_STORE, att->backing, pass.samples);
             }

@@ -33,6 +33,18 @@ constexpr FormatInfo format_info(Format format)
     return {0, 0xff, 0};
 }
 
+// CCU averages unsigned codes. Wide channels, floating point, SNORM and
+// the special RG8 tile layout need the format conversion in the 2D unit.
+constexpr const tex::FormatInfo* resolve_2d(Format format)
+{
+    if (format == Format::RGBA16Float) return &tex::format_info(tex::Format::rgba16_float);
+    if (format == Format::RGBA32Float) return &tex::format_info(tex::Format::rgba32_float);
+    if (uint32_t(format) < 0x400) return nullptr;
+    const auto& info = tex::format_info(tex::Format(metal_color(format)));
+    return info.numeric == tex::Numeric::Snorm || info.numeric == tex::Numeric::Float || info.rg8() ||
+           info.bytes >= 2 * info.channels ? &info : nullptr;
+}
+
 inline const std::optional<Attachment>& attachment(const Pass& pass, uint32_t id)
 {
     if (id < depth_id)
