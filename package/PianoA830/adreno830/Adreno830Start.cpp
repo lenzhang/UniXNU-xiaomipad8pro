@@ -1153,6 +1153,14 @@ void noteFaultDetail(const A830SmmuFault &fault,uint32_t index)
         power->accessEnd(true);
         d.ibs=true;
     }
+    /* Decider (b): the fault-time readback of this capture, on the console whatever the
+     * trace and status settings are. The engine's fbf-desc line (the packed FBF
+     * descriptor pair per draw) is the encode-side half to compare it against. */
+    char line[160];
+    snprintf(line,sizeof line,"fbf-readback far=0x%llx mid=%u uche_pf=0x%x rptr=%u ib1=%llu ib2=%llu",
+             (unsigned long long)fault.far,unsigned(d.mid),unsigned(d.uche_pf),unsigned(d.rptr),
+             (unsigned long long)d.ib1[0],(unsigned long long)d.ib1[1]);
+    boot_progress_gpu_event(line);
     native_adreno_note_fault_detail(&d);
 }
 #endif
@@ -2513,6 +2521,11 @@ IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
     info.ubwc_version=b->ubwc_mode;
     info.flags=NativeAdrenoDeviceClientIova|(d->selftest.coherence.level>=A830CoherenceFull?NativeAdrenoDeviceCachedCoherent:0u)|
         (d->sw_fuse&A8XX_CX_MISC_SW_FUSE_RAYTRACING?NativeAdrenoDeviceRaytracing:0u);
+#ifndef ADRENO830_HOST_TEST
+    /* Decider (c): the unit's coherence level, on the console line the S42 captures show. */
+    IOLog("PianoA830: coherence level=%u (0=off 1=readonly 2=full) cached_coherent=%d\n",
+          unsigned(d->selftest.coherence.level),(d->selftest.coherence.level>=A830CoherenceFull)?1:0);
+#endif
     info.reserved=0;
     adreno830_status_step(A830S9StepSubmit);
     NativeAdrenoVm *vm=d->gpu_context.vm();

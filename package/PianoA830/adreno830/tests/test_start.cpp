@@ -1768,6 +1768,10 @@ int main()
 #ifdef ADRENO830_MACOS
         CHECK(detailsNoted.size()==3 && gxBegins==1 && detailsNoted[2].ibs && detailsNoted[2].uche && detailsNoted[2].uche_pf==0x81 &&
               detailsNoted[2].mid==3);
+        /* Decider (b): the fault-time readback line of this capture (the engine's fbf-desc line is the encode-side half). */
+        unsigned fbf=0;
+        for(const std::string &line:eventLines)fbf+=line.rfind("fbf-readback far=0x20001000 mid=3 uche_pf=0x81",0)==0;
+        CHECK(fbf==1);
         char ucheText[NativeAdrenoUcheClientBytes];
         NativeAdrenoUcheClientText(ucheText,detailsNoted[2]);
         CHECK(!strcmp(ucheText,"uche_client_pf 0x81 (BR_SP)"));
