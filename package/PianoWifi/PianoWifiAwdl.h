@@ -109,7 +109,7 @@ class PianoWifiAwdl : public IOEthernetController {
   uint16_t fRingSeq = 0;
   OSAsyncReference64 fAsyncRef = {};
   bool fAsyncSet = false, fPipeActive = false, fLinkActive = false, fWakeDue = false;
-  bool fLastSyncEnabled = false, fLastMaster = false;
+  sheng_awdl_sync_notice fLastSync = {};
   bool fQuiesce = false;
   uint64_t fIoctls = 0, fEventsPosted = 0, fEventsDropped = 0, fNodeEvents = 0;
   uint64_t fTxDataFrames = 0, fTxDataDrops = 0, fRxDataFrames = 0, fRxDataDrops = 0;
@@ -369,12 +369,8 @@ void PianoWifiAwdl::stateChanged(void *ctx, const pw_awdl_status *status)
   IOLockLock(self->fLock);
   if (!self->fStopping && status) {
     sheng_awdl_nodes_update(self->fNodes, status);
-    const bool en = status->enabled != 0;
-    const bool master = status->is_master != 0;
-    if (self->fSt->sync_enabled && (en != self->fLastSyncEnabled || master != self->fLastMaster)) {
-      self->fLastSyncEnabled = en;
-      self->fLastMaster = master;
-      const uint32_t state = en ? (master ? 2u : 1u) : 0u;
+    if (self->fSt->sync_enabled && sheng_awdl_sync_changed(&self->fLastSync, status)) {
+      const uint32_t state = status->enabled ? (status->is_master ? 2u : 1u) : 0u;
       self->postEvent(SHENG_A80211_EV_AWDL_SYNC_STATE, &state, sizeof state);
       self->wakeReader();
     }
@@ -545,8 +541,7 @@ int PianoWifiAwdl::request(bool set, int32_t type, int32_t *val, uint32_t *lengt
   const int rc = sheng_awdl_handle_ioctl(fSt, &ops, &err, set, type, val, length, buf, cap);
   if (!fSt->sync_enabled || fQuiesce) {
     sheng_awdl_nodes_clear(fNodes);
-    fLastSyncEnabled = false;
-    fLastMaster = false;
+    fLastSync = {};
   }
   wakeReader();
   const bool quiesce = fQuiesce, linkNow = fLinkActive;

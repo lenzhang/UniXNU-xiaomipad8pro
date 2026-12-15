@@ -514,6 +514,21 @@ struct sheng_awdl_ops {
   int (*set_election_params)(void *ctx, const struct pw_awdl_election_params *params);
 };
 
+/* EV 46 reports changes to the sync role or the identity returned by IOC 155.
+ * Peer churn alone also triggers the radio callback. */
+struct sheng_awdl_sync_notice {
+  uint8_t enabled, is_master, master_mac[6];
+};
+
+static inline int sheng_awdl_sync_changed(struct sheng_awdl_sync_notice *last, const struct pw_awdl_status *s) {
+  if (last->enabled == s->enabled && last->is_master == s->is_master &&
+      !memcmp(last->master_mac, s->master_mac, 6)) return 0;
+  last->enabled = s->enabled;
+  last->is_master = s->is_master;
+  memcpy(last->master_mac, s->master_mac, 6);
+  return 1;
+}
+
 /* ---- IPv6 neighbours on awdl0 ----
  * awdl0 carries IFEF_IPV6_ND6ALT, so XNU sends no neighbour solicitation and drops advertisements there
  * (bsd/netinet6/nd6_nbr.c): a peer's fe80:: address only becomes reachable once the driver calls

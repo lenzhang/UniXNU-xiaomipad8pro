@@ -203,6 +203,18 @@ void testPresenceAndTraffic() {
   s.enabled = 0; sheng_awdl_nodes_update(n, &s);
   k = sheng_awdl_nodes_take_events(n, ev, 8);
   CHECK(k == 2 && ev[0].kind == SHENG_AWDL_NODE_ABSENT && ev[1].kind == SHENG_AWDL_NODE_ABSENT);
+  sheng_awdl_sync_notice last{};
+  pw_awdl_status follower{};
+  follower.enabled = 1;
+  memcpy(follower.master_mac, mac, 6);
+  CHECK(sheng_awdl_sync_changed(&last, &follower));
+  follower.peer_count = 1;
+  CHECK(!sheng_awdl_sync_changed(&last, &follower));
+  memcpy(follower.master_mac, mac2, 6);
+  CHECK(sheng_awdl_sync_changed(&last, &follower) && !sheng_awdl_sync_changed(&last, &follower));
+  follower.is_master = 1;
+  CHECK(sheng_awdl_sync_changed(&last, &follower));
+
   // Discovery before the ioctl. No further publication until the peer expires.
   mk.nodes = n;
   mk.hw = s;
