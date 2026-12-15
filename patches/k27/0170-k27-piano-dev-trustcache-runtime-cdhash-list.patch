@@ -40,14 +40,26 @@ tooling/k27/test-piano-dev-trustcache.sh under -Werror, ASan and UBSan: hex pars
 chars, upper and lower case), duplicate, full table at 64, lookup hit and miss, add vs lookup
 under the lock across threads, and the console lines and the read-only rendering pinned.
 ---
+ bsd/conf/files                         |   1 +
  bsd/dev/arm64/sysctl.c                 |  53 +++++++
  bsd/kern/kern_trustcache.c             |   8 +-
  bsd/kern/piano_dev_trustcache.c        | 183 ++++++++++++++++++++++++
  bsd/kern/piano_dev_trustcache_policy.h | 190 +++++++++++++++++++++++++
- 4 files changed, 433 insertions(+), 1 deletion(-)
+ 5 files changed, 434 insertions(+), 1 deletion(-)
  create mode 100644 bsd/kern/piano_dev_trustcache.c
  create mode 100644 bsd/kern/piano_dev_trustcache_policy.h
 
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -433,6 +433,7 @@
+ bsd/kern/kern_sfi.c			standard
+ bsd/kern/kern_time.c			standard
+ bsd/kern/kern_trustcache.c  standard
++bsd/kern/piano_dev_trustcache.c  standard
+ bsd/kern/k27_compat.c			standard
+ bsd/kern/kern_codesigning.c standard
+ bsd/kern/code_signing/txm.c standard
 diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
 --- a/bsd/dev/arm64/sysctl.c
 +++ b/bsd/dev/arm64/sysctl.c
