@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
-#include "DirectTextureDescriptors.hpp"
+#include "DirectTextureIO.hpp"
 
 #include <array>
 #include <cstddef>
@@ -30,6 +30,8 @@ struct FormatCaps {
     bool srgb, integer, swapRB, swizzleRB;
     uint16_t sp, rb, r2d;
     Path sample, filter, store, render, blend, blit;
+    Numeric numeric;
+    uint8_t spSwap, rbSwap;
 };
 
 // Aspect projection over the depth/stencil family. CX2's rows carry no aspect
@@ -80,7 +82,7 @@ constexpr bool srgb_transfer_of(Format format)
 // never advertised for a missing fast path.
 constexpr FormatCaps project_caps(Format key, uint8_t bytes, uint16_t sp, uint16_t rb, uint16_t r2d,
                                   uint8_t channels, uint8_t bw, uint8_t bh, Numeric numeric,
-                                  uint8_t swap) noexcept
+                                  uint8_t swap, uint8_t rbSwap = UINT8_MAX) noexcept
 {
     const bool integer = numeric == Numeric::Uint || numeric == Numeric::Sint || numeric == Numeric::Stencil;
     // The CX2 buffer-only rule (FormatInfo::buffer_only): three-byte texel
@@ -98,11 +100,14 @@ constexpr FormatCaps project_caps(Format key, uint8_t bytes, uint16_t sp, uint16
     caps.swapRB = swap == 1;
     caps.swizzleRB = swap == 3;
     caps.sp = sp;
+    caps.numeric = numeric;
+    caps.spSwap = swap;
     // The Mesa color table (fd6_format_table.c at dbfb907dbf0) gives every
     // blocked row - all compressed formats and both 4:2:2 formats - a NONE
     // rb field. The RB encoding is therefore absent (0xffff); the SP
     // encoding stays because the texture table does carry it.
     caps.rb = blocked ? uint16_t(0xffff) : rb;
+    caps.rbSwap = rbSwap == UINT8_MAX ? swap : rbSwap;
     caps.r2d = r2d;
     // Raw copies move encoded bytes, so sRGB and XR pairs share the copy
     // class. A view additionally depends on the channel count; the R/B swap
@@ -135,6 +140,12 @@ constexpr FormatCaps project_caps(Format key, uint8_t bytes, uint16_t sp, uint16
 
 namespace caps_detail {
 
+enum class Row : std::size_t {
+#define DIRECT_FORMAT(name, ...) name,
+#include "DirectFormats.inc"
+#undef DIRECT_FORMAT
+};
+
 template<std::size_t... Index>
 constexpr std::array<FormatCaps, sizeof...(Index)> build(std::index_sequence<Index...>)
 {
@@ -147,7 +158,8 @@ constexpr std::array<FormatCaps, sizeof...(Index)> build(std::index_sequence<Ind
                          static_cast<uint8_t>(format_table[Index].block_width),
                          static_cast<uint8_t>(format_table[Index].block_height),
                          format_table[Index].numeric,
-                         static_cast<uint8_t>(format_table[Index].swap))...};
+                         static_cast<uint8_t>(format_table[Index].swap),
+                         static_cast<uint8_t>(format_table[Index].rb_swap()))...};
 }
 
 } // namespace caps_detail
@@ -160,10 +172,88 @@ inline constexpr auto caps_table =
 
 constexpr const FormatCaps* caps(Format format) noexcept
 {
-    for (const auto& row : caps_table)
-        if (row.key == format)
-            return &row;
+    switch (format) {
+#define DIRECT_FORMAT(name, ...) case Format::name: return &caps_table[std::size_t(caps_detail::Row::name)];
+#include "DirectFormats.inc"
+#undef DIRECT_FORMAT
+    }
     return nullptr;
+}
+
+constexpr const FormatCaps& requireCaps(Format format)
+{
+    if (const auto* row = caps(format))
+        return *row;
+    throw std::invalid_argument("unknown texture format");
+}
+
+constexpr std::optional<Format> metalKey(uint32_t code) noexcept
+{
+    switch (code) {
+#define DIRECT_FORMAT(name, metal, id, ...) case id: return Format::name;
+#include "DirectFormats.inc"
+#undef DIRECT_FORMAT
+    default: return std::nullopt;
+    }
+}
+
+template<uint32_t MetalCode>
+inline constexpr const FormatCaps& metalCaps = requireCaps(metalKey(MetalCode).value());
+
+template<class NativeFormat>
+constexpr bool nativeFormatsMatchCatalog() noexcept
+{
+#define DIRECT_FORMAT(name, ...) \
+    if (std::size_t(NativeFormat::name) != std::size_t(caps_detail::Row::name)) return false;
+#include "DirectFormats.inc"
+#undef DIRECT_FORMAT
+    return true;
+}
+
+template<class NativeFormat>
+constexpr NativeFormat nativeFormat(Format format)
+{
+    static_assert(nativeFormatsMatchCatalog<NativeFormat>());
+    const auto index = &requireCaps(format) - caps_table.data();
+    return static_cast<NativeFormat>(index);
+}
+
+template<class NativeFormat>
+constexpr Format nativeKey(NativeFormat format)
+{
+    static_assert(nativeFormatsMatchCatalog<NativeFormat>());
+    const auto index = std::size_t(format);
+    if (index >= caps_table.size())
+        throw std::invalid_argument("unsupported compute texture format");
+    return caps_table[index].key;
+}
+
+template<class PipeFormat>
+constexpr PipeFormat pipeFormat(Format format)
+{
+    switch (format) {
+#define DIRECT_FORMAT(name, metal, id, pipe, ...) case Format::name: return PipeFormat::PIPE_FORMAT_##pipe;
+#include "DirectFormats.inc"
+#undef DIRECT_FORMAT
+    }
+    throw std::invalid_argument("unknown texture format");
+}
+
+template<class RopFormat>
+constexpr std::optional<RopFormat> ropFormat(Format format) noexcept
+{
+    switch (format) {
+#define DIRECT_FORMAT(...)
+#define DIRECT_COLOR(name, metal, ...) case Format::name: return RopFormat::metal;
+#include "DirectFormats.inc"
+#undef DIRECT_FORMAT
+    case Format::depth16_unorm: return RopFormat::Depth16Unorm;
+    case Format::depth24_stencil8: return RopFormat::Depth24Unorm_Stencil8;
+    case Format::depth32_float: return RopFormat::Depth32Float;
+    case Format::depth32_stencil8: return RopFormat::Depth32Float_Stencil8;
+    case Format::stencil8: return RopFormat::Stencil8;
+    default: return std::nullopt;
+    }
 }
 
 // Bytes one row covers at a width, in 64-bit ceil division over blocks.
@@ -185,18 +275,15 @@ struct PlaneKey {
 struct Projection {
     Format physical;
     uint8_t bits, lsb, xShift, yShift, channels, numeric, map[4];
+    PlaneKey selection{};
 };
 
 // Number of physical planes a surface code carries. The chroma codes keep one
 // luma and one chroma plane; every other code is single-plane.
 constexpr uint8_t plane_count(uint32_t surface_code)
 {
-    switch (surface_code) {
-    case '420v': case '420f': case 'NV12': case 'x420': case 'xf20': case 'P010': case 'P012':
-        return 2;
-    default:
-        return 1;
-    }
+    return plane_encoding(surface_code, 0).valid_bits ||
+           surface_code == format_info(Format::depth32_stencil8).metal ? 2 : 1;
 }
 
 // Validate caller-supplied physical facts against the row's block geometry
@@ -216,12 +303,127 @@ constexpr std::optional<Projection> project(PlaneKey key, const FormatCaps& row,
         return std::nullopt;
     if (uint32_t(facts.bits) + facts.lsb > uint32_t(row.bytes) * 8)
         return std::nullopt;
-    if (facts.numeric > 8)
+    if (facts.numeric > uint8_t(Numeric::Stencil))
         return std::nullopt;
     for (std::size_t index = 0; index < 4; ++index)
-        if (facts.map[index] > 5)
+        if (facts.map[index] > uint8_t(Swizzle::one))
             return std::nullopt;
+    facts.selection = key;
     return facts;
+}
+
+// Map the descriptor's logical component selectors onto the hardware lanes.
+// The linear/tiled color swap remains a separate register field.
+constexpr ComponentMapping formatComponents(const FormatInfo& row)
+{
+    using enum Swizzle;
+    if (row.format == Format::a8_unorm)
+        return {zero, zero, zero, alpha};
+    if (row.numeric == Numeric::XR && row.bytes == 8)
+        return {blue, green, red, alpha};
+    if (row.block_width == 2)
+        return {blue, red, green, alpha};
+    if (row.format == Format::x24_stencil8)
+        return {green, zero, blue, alpha};
+    if (row.channels == 3 && !row.blocked() && row.numeric != Numeric::XR)
+        return {red, green, blue, one};
+    return identity_swizzle;
+}
+
+// Aspect::all selects the ordinary color, depth or stencil interpretation.
+// For a combined format it keeps the primary depth representation, and a
+// stencil operation names the stencil aspect explicitly.
+constexpr std::optional<Projection> formatProjection(Format format, Aspect aspect,
+                                                      PlaneEncoding encoding = {}) noexcept
+{
+    const auto* logical = caps(format);
+    if (!logical)
+        return std::nullopt;
+    if (!encoding.code) {
+        encoding.code = format_info(format).metal;
+        if (format == Format::depth32_stencil8 && aspect == Aspect::stencil)
+            encoding.plane = 1;
+    }
+    uint8_t mask;
+    switch (aspect) {
+    case Aspect::all:
+        mask = logical->aspects & (uint8_t(AspectMask::depth) | uint8_t(AspectMask::color));
+        if (!mask)
+            mask = uint8_t(AspectMask::stencil);
+        break;
+    case Aspect::depth: mask = uint8_t(AspectMask::depth); break;
+    case Aspect::stencil: mask = uint8_t(AspectMask::stencil); break;
+    default: return std::nullopt;
+    }
+    if (!(mask & logical->aspects))
+        return std::nullopt;
+
+    auto physical = format;
+    if (format == Format::depth32_stencil8)
+        physical = mask == uint8_t(AspectMask::stencil) ? Format::stencil8 : Format::depth32_float;
+    if (format == Format::x32_stencil8)
+        physical = Format::stencil8;
+    if (format == Format::depth24_stencil8 && aspect == Aspect::stencil)
+        physical = Format::x24_stencil8;
+
+    const auto& row = format_info(physical);
+    auto map = formatComponents(row);
+    if (encoding.valid_bits) {
+        if (row.blocked() || encoding.valid_bits + encoding.lsb > row.bytes * 8 / row.channels)
+            return std::nullopt;
+        if (row.channels == 1)
+            map[1] = Swizzle::zero;
+        map[2] = Swizzle::zero;
+        map[3] = Swizzle::one;
+    }
+    auto bits = encoding.valid_bits;
+    auto lsb = encoding.lsb;
+    if (physical == Format::stencil8)
+        bits = 8;
+    else if (physical == Format::x24_stencil8) {
+        bits = 8;
+        lsb = 24;
+    } else if (row.numeric == Numeric::Depth)
+        bits = physical == Format::depth24_stencil8 ? 24 : uint8_t(row.bytes * 8);
+    else if (!bits && row.channels == 1)
+        bits = uint8_t(row.bytes * 8);
+
+    return project({encoding.code, uint8_t(encoding.plane), mask}, requireCaps(physical),
+                   {physical, bits, lsb, encoding.x_shift, encoding.y_shift, uint8_t(row.channels),
+                    uint8_t(row.numeric), {uint8_t(map[0]), uint8_t(map[1]), uint8_t(map[2]), uint8_t(map[3])}});
+}
+
+constexpr std::optional<Projection> planeProjection(uint32_t surfaceCode, uint32_t plane,
+                                                    Aspect aspect) noexcept
+{
+    if (plane >= plane_count(surfaceCode))
+        return std::nullopt;
+    const auto encoding = plane_encoding(surfaceCode, plane);
+    if (encoding.valid_bits) {
+        const bool wide = encoding.valid_bits > 8;
+        const auto format = plane ? (wide ? Format::rg16_unorm : Format::rg8_unorm)
+                                  : (wide ? Format::r16_unorm : Format::r8_unorm);
+        return formatProjection(format, aspect, encoding);
+    }
+    if (const auto format = metalKey(surfaceCode)) {
+        if (*format == Format::depth32_stencil8) {
+            const auto selected = plane ? Aspect::stencil : Aspect::depth;
+            if (aspect != Aspect::all && aspect != selected)
+                return std::nullopt;
+            aspect = selected;
+        }
+        return formatProjection(*format, aspect, encoding);
+    }
+    return std::nullopt;
+}
+
+// R2D uses the color encoding of the physical destination. The scaled
+// path may read MSAA, but its destination has exactly one sample.
+constexpr bool r2dDestination(const Projection& plane, uint32_t samples)
+{
+    const auto& row = requireCaps(plane.physical);
+    return samples == 1 && plane.selection.aspect == uint8_t(AspectMask::color) &&
+           row.render == Path::native && format_info(row.key).color();
 }
 
 } // namespace piano::a830::tex

@@ -6,7 +6,7 @@
  * package/PianoA830/kits/AdrenoPM4 decodes.
  */
 #include "DirectRopStatePm4.hpp"
-#include "../tex/DirectTextureDescriptors.hpp"
+#include "../tex/FormatCaps.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -193,27 +193,51 @@ struct FormatRow {
     const char* name;
 };
 
-constexpr FormatRow kFormats[] = {
-#define DIRECT_FORMAT(...)
-#define DIRECT_COLOR(name, metal, id, pipe, bytes, hw, swap, kind, ...) \
-    {PixelFormat::metal, tex::format_info(tex::Format::name).rb(), tex::format_info(tex::Format::name).rb_swap(), \
-     bytes, FormatClass::kind, 0, false, #metal},
+constexpr FormatClass color_class(tex::Numeric numeric)
+{
+    switch (numeric) {
+    case tex::Numeric::Unorm: return FormatClass::Unorm;
+    case tex::Numeric::Srgb: return FormatClass::Srgb;
+    case tex::Numeric::Float: return FormatClass::Float;
+    case tex::Numeric::Uint: return FormatClass::Uint;
+    case tex::Numeric::Sint: return FormatClass::Sint;
+    case tex::Numeric::Snorm: return FormatClass::Snorm;
+    default: return FormatClass::None;
+    }
+}
+
+constexpr FormatRow project_rop(uint32_t metal, const char* name)
+{
+    const auto key = tex::metalKey(metal).value();
+    const auto format = tex::ropFormat<PixelFormat>(key);
+    if (!format)
+        return {};
+    const auto& row = tex::requireCaps(key);
+    if (row.aspects & uint8_t(tex::AspectMask::color))
+        return {*format, row.rb, row.rbSwap, row.bytes, color_class(row.numeric), 0, false, name};
+
+    const auto depth = tex::formatProjection(key, tex::Aspect::depth);
+    const auto stencil = tex::formatProjection(key, tex::Aspect::stencil);
+    const uint8_t depth_bits = depth ? depth->bits : 0;
+    // RB's depth-buffer register uses DEPTH6_* rather than the color code.
+    const uint32_t depth_encoding = depth_bits == 16 ? 1 : depth_bits == 24 ? 2 : 4;
+    return {*format, depth_encoding, 0, 0, FormatClass::None, depth_bits, bool(stencil), name};
+}
+
+constexpr std::array<FormatRow, tex::caps_table.size()> kFormats = {
+#define DIRECT_FORMAT(name, metal, id, ...) project_rop(id, #metal),
 #include "../tex/DirectFormats.inc"
 #undef DIRECT_FORMAT
-    {PixelFormat::Depth24Unorm_Stencil8, 2, 0, 0, FormatClass::None, 24, true, "Depth24Unorm_Stencil8"},
-    {PixelFormat::Depth16Unorm, 1, 0, 0, FormatClass::None, 16, false, "Depth16Unorm"},
-    {PixelFormat::Depth32Float, 4, 0, 0, FormatClass::None, 32, false, "Depth32Float"},
-    {PixelFormat::Stencil8, 4, 0, 0, FormatClass::None, 0, true, "Stencil8"},
-    {PixelFormat::Depth32Float_Stencil8, 4, 0, 0, FormatClass::None, 32, true,
-     "Depth32Float_Stencil8"},
 };
 
 const FormatRow* find_format(PixelFormat format)
 {
-    for (const FormatRow& row : kFormats)
-        if (row.format == format)
-            return &row;
-    return nullptr;
+    const auto key = tex::metalKey(to_metal(format));
+    if (!key)
+        return nullptr;
+    const auto index = tex::caps(*key) - tex::caps_table.data();
+    const auto& row = kFormats[index];
+    return row.format == format ? &row : nullptr;
 }
 
 // ---- Validation and the resolved plan ------------------------------------
