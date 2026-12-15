@@ -55,13 +55,14 @@ PREDECESSOR_STAGE_SUMS = {
     '37': '646851086eefca24690ef6955a179a0000030abee415ad3a905d7d4508149968',   # S36p37 (pad1 installed, producer 5bf1e1d04)
     '38': '93ae5567694d0420f0e44d592b2a142d80627653f52f76521e44a2eba04b08f5',   # S36p38 (pad1 installed)
     '39': 'a80407254ccaed0adf65ccbad11083b03b533f2e5cdd30160aade0d778109dbd',   # S36p39 (pad1 installed, producer 5cf181e12)
+    '40': '19b1a5b3942bb5c9cbda8b92fbe046da22ec5fccd014ece11fd3d0e2984ad63f',   # S36p40 (pad1, producer eed0a4859)
 }
 # {release step: installed predecessor step}. A release admits the live stage and the ESP records of the step this
 # names beside the Step 3.6.15 rollback pairs, through --step<N>. Step 3.6.24 was held at NO-GO and never installed, so
 # Step 3.6.25 follows the installed Step 3.6.23 through the same --step23 as Step 3.6.24, not the step before it.
 # Step 3.6.26 follows the installed Step 3.6.25 through --step25: both units run its Path B ESPs. Step 3.6.27 follows the
 # installed Step 3.6.26 through --step26, Step 3.6.28 the installed Step 3.6.27 through --step27.
-INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27, 29: 28, 30: 29, 31: 30, 32: 31, 33: 32, 34: 33, 35: 34, 36: 35, 37: 36, 38: 37, 39: 38, 40: 39}
+INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27, 29: 28, 30: 29, 31: 30, 32: 31, 33: 32, 34: 33, 35: 34, 36: 35, 37: 36, 38: 37, 39: 38, 40: 39, 41: 40}
 PREDECESSOR_TABLE = dict(INSTALLED_PREDECESSOR)   # as released, never overridden
 # From Step 3.6.29 on a release can be built for a unit whose installed line is an earlier step than the table names
 # (--predecessor-step N, with --stepN: pad2 runs Step 3.6.26 while pad1 runs Step 3.6.28b). The same content, the unit's own
@@ -427,8 +428,8 @@ def main():
     sprite_flags(parser)
     for name in ('predecessor', 'out', 'ledger_root', 'avbtool', 'android_boot'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40), default=16)
-    parser.add_argument('--audited-kc-dir', type=Path, help='audited Step 3.6.17 or 3.6.20 through 3.6.40 KC inputs (3.6.34 carries the 3.6.33 collections, 3.6.37 to 3.6.40 the 3.6.36 ones)')
+    parser.add_argument('--step', type=int, choices=(16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41), default=16)
+    parser.add_argument('--audited-kc-dir', type=Path, help='audited Step 3.6.17 or 3.6.20 through 3.6.41 KC inputs (3.6.34 carries the 3.6.33 collections, 3.6.37 to 3.6.41 the 3.6.36 ones)')
     parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
     parser.add_argument('--step19', type=Path, help='verified Step 3.6.19 predecessor kit for Step 3.6.20')
     parser.add_argument('--step20', type=Path, help='verified Step 3.6.20 predecessor kit for Step 3.6.21')
@@ -461,6 +462,8 @@ def main():
                                                     'for Step 3.6.39')
     parser.add_argument('--step39', type=Path, help='verified Step 3.6.39 kit a unit runs (pad1\'s installed S36p39), '
                                                     'for Step 3.6.40')
+    parser.add_argument('--step40', type=Path, help='verified Step 3.6.40 kit a unit runs (pad1\'s installed S36p40), '
+                                                    'for Step 3.6.41')
     parser.add_argument('--predecessor-step', type=int, metavar='N',
                         help='Step 3.6.29 on: the installed step of the unit(s) this kit is for, when not the table\'s')
     parser.add_argument('--pads', default=','.join(PADS), help='the units this release is for (comma-separated; default all)')
@@ -565,7 +568,7 @@ def main():
     del sys.modules['release']
     if args.audited_kc_dir:
         copy_audited_kernels(args.audited_kc_dir, out, release,
-                             {20: 20, 21: 21, 22: 22, 23: 23, 24: 24, 25: 25, 26: 26, 27: 27, 28: 28, 29: 29, 30: 30, 31: 31, 32: 32, 33: 33, 34: 33, 35: 35, 36: 36, 37: 36, 38: 36, 39: 36, 40: 36}.get(args.step, 17))
+                             {20: 20, 21: 21, 22: 22, 23: 23, 24: 24, 25: 25, 26: 26, 27: 27, 28: 28, 29: 29, 30: 30, 31: 31, 32: 32, 33: 33, 34: 33, 35: 35, 36: 36, 37: 36, 38: 36, 39: 36, 40: 36, 41: 36}.get(args.step, 17))
     new_kernels = rebuilt_kernel_pins(out, release) if args.step >= 17 else {}
     old_tag = pins['tag']
     tag = f"k{new_kernels['kc_sha256'][:8]}" if new_kernels else old_tag
