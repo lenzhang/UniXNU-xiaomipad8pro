@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+// DM_DEFAULT_MODES: +real +stub +hold +timeout +busy +reject +loss
 
 namespace dm05Fixture {
 
@@ -13,9 +14,13 @@ IOReturn wire(uint32_t method, const Request& request, void* reply = nullptr, si
     return IOConnectCallStructMethod(hostConnection, 17, &message, sizeof(message), reply, reply ? &bytes : nullptr);
 }
 
-constexpr uint64_t address = UINT64_C(0x170000000), bytes = 65536, page = 4096;
-constexpr uint32_t rootOffset = 0, childOffset = 256, vertexCode = 1024, fragmentCode = 1152,
-                   vertexTable = 2048, fragmentTable = 4096, textureOffset = 8192;
+constexpr uint64_t address = UINT64_C(0x170000000), bytes = 2 * 1024 * 1024, page = 4096;
+constexpr uint32_t rootOffset = 0, childOffset = 256, cycleOffset = 512, depthChainBase = 576,
+                   vertexCode = 1024, fragmentCode = 1152, vertexTable = 2048,
+                   counterOffset = 3072, writebackOffset = 3096, computePreambleOffset = 3200,
+                   fragmentTable = 4096, typedBufOffset = 6144, textureOffset = 8192,
+                   storageTexOffset = 24576, computeRootOffset = 49152, npotTexOffset = 65536;
+constexpr uint32_t computeTag = 0x453b17;
 constexpr uint64_t cpuTag = UINT64_C(0xfedcba9801234567);
 
 struct Mapping {
@@ -73,7 +78,7 @@ std::vector<Record> readTrace()
         std::memcpy(&record.payload, data.data(), sizeof(record.payload));
         require(record.payload.version == 1 && record.payload.headerBytes == sizeof(record.payload) &&
                 required == sizeof(record.payload) + record.payload.capturedBytes &&
-                !(record.payload.flags & (DMTraceCaptureLimit | DMTraceShortBuffer)), "invalid Direct host trace payload");
+                !(record.payload.flags & DMTraceShortBuffer), "invalid Direct host trace payload");
         record.data.assign(data.begin() + sizeof(record.payload), data.end());
         records.push_back(std::move(record));
     }
@@ -105,17 +110,14 @@ void appendAddress(std::vector<uint32_t>& stream, uint32_t reg, uint64_t value)
     appendRegister(stream, reg, {uint32_t(value), uint32_t(value >> 32)});
 }
 
-constexpr uint32_t counterOffset = 3072, writebackOffset = 3096, computePreambleOffset = 3200,
-                   computeRootOffset = 49152, computeTag = 0x453b17;
-
-std::vector<uint32_t> computeProgram(Mapping& buffer)
+std::vector<uint32_t> computeProgram(Mapping& buffer, uint32_t tag = computeTag)
 {
     constexpr uint32_t thread = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) | CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
     std::vector<uint32_t> preamble{pm4_pkt7_hdr(CP_THREAD_CONTROL, 1), thread,
         pm4_pkt7_hdr(CP_EVENT_WRITE7, 1), CACHE_INVALIDATE7, pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0)};
     for (const auto& reg : {SP_UNKNOWN_AB01(A8XX), SP_HLSQ_MODE_CNTL(A8XX), SP_UNKNOWN_AB23(A8XX),
                             SP_UPDATE_CNTL(A8XX, .cs_state = true)})
-        appendRegister(preamble, reg.reg, {reg.value});
+        appendRegister(preamble, reg.reg, {static_cast<uint32_t>(reg.value)});
     preamble.insert(preamble.end(), {pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0),
         pm4_pkt7_hdr(CP_SET_DRAW_STATE, 3), CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0, 0,
         pm4_pkt7_hdr(CP_SET_AMBLE, 3), 0, 0, CP_SET_AMBLE_2_TYPE(PREAMBLE_AMBLE_TYPE),
@@ -141,7 +143,7 @@ std::vector<uint32_t> computeProgram(Mapping& buffer)
     program.insert(program.end(), {pm4_pkt7_hdr(CP_EXEC_CS, 4), 0, 1, 1, 1,
         pm4_pkt7_hdr(CP_EVENT_WRITE7, 1), CACHE_FLUSH7,
         pm4_pkt7_hdr(CP_EVENT_WRITE7, 4), CACHE_CLEAN | CP_EVENT_WRITE7_0_WRITE_ENABLED,
-        uint32_t(address + writebackOffset), hi, computeTag,
+        uint32_t(address + writebackOffset), hi, tag,
         pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0), pm4_pkt7_hdr(CP_BARRIER, 1), 1,
         pm4_pkt7_hdr(CP_REG_TO_MEM, 3), 0x400808e7u, uint32_t(address + counterOffset + 8), hi,
         pm4_pkt7_hdr(CP_WAIT_MEM_WRITES, 0)});
@@ -150,6 +152,10 @@ std::vector<uint32_t> computeProgram(Mapping& buffer)
 
 void sparseLayoutAndTrace()
 {
+    auto dmSetup = symbol<decltype(&::dmHostSetup)>("dmHostSetup");
+    require(!dmSetup(DirectHostMode::native, 0, false),
+            "Direct host mock setup must refuse reconfiguration on a live connection");
+
     constexpr uint32_t vertexIdentity = 10, fragmentIdentity = 20;
     constexpr uint64_t firstLogicalID = UINT64_C(0x100000100);
     std::vector<uint32_t> child;
@@ -167,7 +173,14 @@ void sparseLayoutAndTrace()
     const auto layout = tex::TextureLayout::create({
         .format = tex::Format::rgba8_unorm, .mode = tex::LayoutMode::ubwc, .width = 64, .height = 32});
     require(layout.mips().front().mode == tex::LayoutMode::ubwc, "synthetic texture selected UBWC");
+    const auto npotLayout = tex::TextureLayout::create({
+        .format = tex::Format::rgba8_unorm, .mode = tex::LayoutMode::ubwc, .width = 1088, .height = 260});
+    require(npotLayout.mips().front().mode == tex::LayoutMode::ubwc, "non-power-of-two texture selected UBWC");
     const auto descriptor = tex::pack_texture(layout, {}, {address + textureOffset, layout.size_bytes()}).sampled;
+    const auto storageDesc = tex::pack_texture(layout, {}, {address + storageTexOffset, layout.size_bytes()}).storage;
+    const auto npotDesc = tex::pack_texture(npotLayout, {}, {address + npotTexOffset, npotLayout.size_bytes()}).sampled;
+    const auto typedDesc = tex::pack_typed_buffer({
+        .format = tex::Format::rgba32_float, .offset = 0, .element_count = 8}, {address + typedBufOffset, 256});
     const auto sampler = tex::sampler_slot(tex::pack_sampler({
         .min_filter = tex::Filter::linear, .mag_filter = tex::Filter::linear, .mip_filter = tex::MipFilter::linear}));
     uint64_t handle = 0;
@@ -179,18 +192,21 @@ void sparseLayoutAndTrace()
         std::ranges::copy(child, buffer.at<uint32_t>(childOffset));
         std::ranges::copy(sampler, buffer.at<uint32_t>(vertexTable));
         auto* slots = buffer.at<tex::TextureDescriptor>(fragmentTable);
+        slots[1] = typedDesc;
+        slots[2] = storageDesc;
         slots[3] = sampler;
         slots[6] = descriptor;
 
+        const uint32_t rwAccess = uint32_t(bytes / page) | NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite;
         NativeAdrenoAbiSubmitManifest wireSubmit{};
         wireSubmit.base.buffer_count = 1;
         wireSubmit.base.buffers[0] = {handle, address, sizeof(root)};
         wireSubmit.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete |
                                     NativeAdrenoManifestFlagHasCpuTags;
         wireSubmit.access_count = 1;
-        wireSubmit.accesses[0] = {handle, 0, uint32_t(bytes / page) | NativeAdrenoAccessFlagRead, cpuTag};
+        wireSubmit.accesses[0] = {handle, 0, rwAccess, cpuTag};
         auto submit = [&](uint64_t seq, bool valid) {
-            std::array<uint8_t, 7> kinds{0, 0, 0, 3, 0, 0, 1};
+            std::array<uint8_t, 7> kinds{0, 4, 2, 3, 0, 0, 1};
             const uint8_t samplerKind = 3;
             const DMLayoutKey vertex{seq, 17, vertexIdentity, 0, 2, 0, true};
             const DMLayoutKey fragment{seq, 19, fragmentIdentity, 0, 3, 1, true};
@@ -216,18 +232,27 @@ void sparseLayoutAndTrace()
         const auto pastEnd = address + bytes;
         slots[6][4] = (slots[6][4] & 63u) | uint32_t(pastEnd);
         slots[6][5] = (slots[6][5] & ~0x1ffffu) | uint32_t(pastEnd >> 32);
-        submit(3, false);
+        submit(3, false); // Corrupted UBWC flag address past BO end.
         slots[6] = descriptor;
         buffer.at<uint32_t>(rootOffset)[1] = uint32_t(pastEnd);
-        submit(4, false);
+        submit(4, false); // Corrupted child IB reference past BO end.
+        std::ranges::copy(root, buffer.at<uint32_t>(rootOffset));
+        slots[0][0] = 1;
+        submit(5, false); // Corrupted hole at slot zero must be detected.
+        slots[0] = {};
+        slots[3][0] |= A8XX_TEX_SAMP_0_MIPMAPING_DIS;
+        submit(6, false); // Illegal mip filter combination on sampler slot 3.
+        slots[3] = sampler;
+        slots[6] = npotDesc;
+        submit(7, true); // Non-power-of-two UBWC flag buffer dimensions must validate.
+        slots[6] = descriptor;
 
         const auto program = computeProgram(buffer);
         wireSubmit.base.buffers[0] = {handle, address + computeRootOffset, program.size() * sizeof(uint32_t)};
         std::ranges::copy(program, buffer.at<uint32_t>(computeRootOffset));
-        wireSubmit.accesses[0].pages_and_flags |= NativeAdrenoAccessFlagWrite;
-        constexpr std::array<uint8_t, 7> computeKinds{0, 0, 0, 3, 0, 0, 1};
+        constexpr std::array<uint8_t, 7> computeKinds{0, 4, 2, 3, 0, 0, 1};
         dmSetSingleLayout(0, computeKinds.size(), computeKinds.data());
-        wireSubmit.manifest_seq = firstLogicalID + 4;
+        wireSubmit.manifest_seq = firstLogicalID + 7;
         NativeAdrenoAbiSubmitReply compute{};
         const auto computed = wire(NativeAdrenoMethodSubmitManifest, wireSubmit, &compute, sizeof(compute));
         if (computed != kIOReturnSuccess)
@@ -236,10 +261,34 @@ void sparseLayoutAndTrace()
                 kIOReturnSuccess && *buffer.at<uint32_t>(writebackOffset) == computeTag,
                 "retire Method 19 through the compute mock and verify its writeback tag");
         dmSetSingleLayout(0, computeKinds.size(), computeKinds.data());
-        wireSubmit.manifest_seq++;
+        wireSubmit.manifest_seq = firstLogicalID + 8;
         slots[7][15] = 1;
         require(wire(NativeAdrenoMethodSubmitManifest, wireSubmit, &compute, sizeof(compute)) == kIOReturnBadArgument,
                 "compute descriptor root requires a separate zero sentinel");
+        slots[7] = {};
+
+        // Self-referencing child IB must stop with DMTraceCycle instead of looping.
+        const std::array<uint32_t, 4> selfCycle{
+            pm4_pkt7_hdr(CP_INDIRECT_BUFFER, 3), uint32_t(address + cycleOffset), uint32_t(address >> 32), 4u
+        };
+        std::ranges::copy(selfCycle, buffer.at<uint32_t>(cycleOffset));
+        wireSubmit.base.buffers[0] = {handle, address + cycleOffset, sizeof(selfCycle)};
+        wireSubmit.manifest_seq = firstLogicalID + 9;
+        require(wire(NativeAdrenoMethodSubmitManifest, wireSubmit, &compute, sizeof(compute)) == kIOReturnBadArgument,
+                "self-referencing child IB must fail before acceptance");
+
+        // Nine-deep child IB chain hits the depth-8 capture limit explicitly.
+        for (uint32_t level = 0; level < 9; ++level) {
+            const uint32_t next = depthChainBase + (level + 1) * 16;
+            const std::array<uint32_t, 4> link = level < 8 ? std::array<uint32_t, 4>{
+                pm4_pkt7_hdr(CP_INDIRECT_BUFFER, 3), uint32_t(address + next), uint32_t(address >> 32), 4u
+            } : std::array<uint32_t, 4>{pm4_pkt7_hdr(CP_NOP, 3), 0u, 0u, 0u};
+            std::ranges::copy(link, buffer.at<uint32_t>(depthChainBase + level * 16));
+        }
+        wireSubmit.base.buffers[0] = {handle, address + depthChainBase, 16};
+        wireSubmit.manifest_seq = firstLogicalID + 10;
+        require(wire(NativeAdrenoMethodSubmitManifest, wireSubmit, &compute, sizeof(compute)) == kIOReturnBadArgument,
+                "over-deep child IB chain must fail before acceptance");
     }
 
     const auto records = readTrace(); // The original mapping and BO are already gone.
@@ -247,11 +296,13 @@ void sparseLayoutAndTrace()
     const auto& accepted = findRecord(records, 1, DMTraceKind::acceptance);
     const auto& finished = findRecord(records, 1, DMTraceKind::completion);
     require(attempt.meta.engine == unsigned(DirectHostOp::render) && attempt.payload.logicalID == firstLogicalID &&
+            !(attempt.payload.flags & DMTraceCaptureLimit) &&
+            accepted.payload.parent == attempt.index + 1 &&
             finished.payload.parent == accepted.index + 1 && accepted.payload.fence == finished.payload.fence,
-            "graphics trace engine, logical ID or completion link");
+            "graphics trace engine, logical ID or parent/completion link");
     const auto& manifest = findRecord(records, 1, DMTraceKind::manifest);
     require(manifest.meta.handle == handle && manifest.meta.length == bytes && manifest.payload.cpuTag == cpuTag &&
-            manifest.payload.pagesAndFlags == (uint32_t(bytes / page) | NativeAdrenoAccessFlagRead),
+            manifest.payload.pagesAndFlags == (uint32_t(bytes / page) | NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite),
             "manifest trace lost flags or the high CPU tag bits");
     const auto& primary = findRecord(records, 1, DMTraceKind::ib);
     const auto& nested = findRecord(records, 1, DMTraceKind::ib, childOffset);
@@ -268,24 +319,40 @@ void sparseLayoutAndTrace()
                 sizeof(shortBuffer) + nested.meta.length && (shortBuffer.flags & DMTraceShortBuffer),
             "short Direct host trace read did not report truncation");
 
-    const auto& hole = findRecord(records, 1, DMTraceKind::slot);
+    const auto& vertexSlot = findRecord(records, 1, DMTraceKind::slot);
+    const auto& typedSlot = findRecord(records, 1, DMTraceKind::slot, 1 * sizeof(tex::TextureDescriptor));
+    const auto& storageSlot = findRecord(records, 1, DMTraceKind::slot, 2 * sizeof(tex::TextureDescriptor));
     const auto& mip = findRecord(records, 1, DMTraceKind::slot, 3 * sizeof(tex::TextureDescriptor));
     const auto& texture = findRecord(records, 1, DMTraceKind::slot, 6 * sizeof(tex::TextureDescriptor));
     const auto& badTail = findRecord(records, 2, DMTraceKind::attempt);
     const auto& badFlag = findRecord(records, 3, DMTraceKind::attempt);
     const auto& badChild = findRecord(records, 4, DMTraceKind::attempt);
-    const auto& compute = findRecord(records, 5, DMTraceKind::attempt);
-    const auto& computeTexture = findRecord(records, 5, DMTraceKind::slot, 6 * sizeof(tex::TextureDescriptor));
-    const auto& badSentinel = findRecord(records, 6, DMTraceKind::attempt);
+    const auto& badHole = findRecord(records, 5, DMTraceKind::attempt);
+    const auto& badSampler = findRecord(records, 6, DMTraceKind::attempt);
+    const auto& npotAttempt = findRecord(records, 7, DMTraceKind::attempt);
+    const auto& compute = findRecord(records, 8, DMTraceKind::attempt);
+    const auto& computeTexture = findRecord(records, 8, DMTraceKind::slot, 6 * sizeof(tex::TextureDescriptor));
+    const auto& badSentinel = findRecord(records, 9, DMTraceKind::attempt);
+    const auto& cycleAttempt = findRecord(records, 10, DMTraceKind::attempt);
+    const auto& depthAttempt = findRecord(records, 11, DMTraceKind::attempt);
+    const auto& truncatedChild = findRecord(records, 11, DMTraceKind::ib, depthChainBase + 8 * 16);
     // Both stage roots begin at logical slot zero.
     const auto fragmentHole = std::ranges::find_if(records, [](const Record& record) {
-        return record.meta.kind == uint32_t(DMTraceKind::slot) && record.payload.root == fragmentIdentity &&
-               record.payload.slot == 0;
+        return record.meta.seq == 1 && record.meta.kind == uint32_t(DMTraceKind::slot) &&
+               record.payload.root == fragmentIdentity && record.payload.slot == 0;
     });
     const auto mipLayout = layout.mips().front();
     require(fragmentHole != records.end() && fragmentHole->payload.slotKind == 0 &&
-            matches(*fragmentHole, tex::TextureDescriptor{}) && hole.payload.root == vertexIdentity &&
-            hole.payload.generation == 17 && matches(hole, sampler) && matches(mip, sampler) &&
+            matches(*fragmentHole, tex::TextureDescriptor{}) && vertexSlot.payload.root == vertexIdentity &&
+            vertexSlot.payload.generation == 17 && matches(vertexSlot, sampler) && matches(mip, sampler) &&
+            typedSlot.payload.slotKind == 4 && typedSlot.payload.dataHandle == handle &&
+            typedSlot.payload.dataOffset == typedBufOffset && typedSlot.payload.dataBytes == 8 * 16 &&
+            matches(typedSlot, typedDesc) &&
+            storageSlot.payload.slotKind == 2 && storageSlot.payload.dataHandle == handle &&
+            storageSlot.payload.dataOffset == storageTexOffset + mipLayout.offset &&
+            storageSlot.payload.flagHandle == handle &&
+            storageSlot.payload.flagOffset == storageTexOffset + mipLayout.flag_offset &&
+            matches(storageSlot, storageDesc) &&
             texture.payload.root == fragmentIdentity && texture.payload.generation == 19 &&
             texture.payload.set == 1 && texture.payload.stage == 3 && texture.payload.bind == 0 &&
             texture.payload.slotKind == 1 && texture.payload.slot == 6 && matches(texture, descriptor) &&
@@ -293,16 +360,23 @@ void sparseLayoutAndTrace()
             texture.payload.flagHandle == handle && texture.payload.flagOffset == textureOffset + mipLayout.flag_offset &&
             texture.payload.dataAddress == address + texture.payload.dataOffset &&
             texture.payload.flagAddress == address + texture.payload.flagOffset,
-            "indexed layout trace lost a root, hole, trilinear sampler or separate UBWC data/flag address");
+            "indexed layout trace lost a root, hole, typed buffer, storage texture, trilinear sampler or UBWC offset");
     require(badTail.payload.status == kIOReturnBadArgument && badFlag.payload.status == kIOReturnBadArgument &&
             badChild.payload.status == kIOReturnBadArgument && (badChild.payload.flags & DMTraceUnmapped) &&
-            badSentinel.payload.status == kIOReturnBadArgument && readStats().retired == 2,
-            "corrupt tail, flag, child and sentinel must fail before acceptance");
+            badHole.payload.status == kIOReturnBadArgument && badSampler.payload.status == kIOReturnBadArgument &&
+            npotAttempt.payload.status == kIOReturnSuccess &&
+            badSentinel.payload.status == kIOReturnBadArgument &&
+            cycleAttempt.payload.status == kIOReturnBadArgument && (cycleAttempt.payload.flags & DMTraceCycle) &&
+            depthAttempt.payload.status == kIOReturnBadArgument && (depthAttempt.payload.flags & DMTraceCaptureLimit) &&
+            (truncatedChild.payload.flags & DMTraceCaptureLimit) && truncatedChild.payload.capturedBytes == 0 &&
+            readStats().retired == 3,
+            "corrupt tail, flag, child, hole, sampler, sentinel, cycle or depth-truncated child failed check");
     require(compute.meta.method == NativeAdrenoMethodSubmitManifest && compute.meta.engine == unsigned(DirectHostOp::compute) &&
-            compute.meta.tag == computeTag && compute.payload.logicalID == firstLogicalID + 4 &&
+            compute.meta.tag == computeTag && compute.payload.logicalID == firstLogicalID + 7 &&
+            computeTexture.payload.root == 0 && computeTexture.payload.bind == 0 &&
             computeTexture.payload.stage == 1 && computeTexture.payload.flagOffset == texture.payload.flagOffset &&
             matches(computeTexture, descriptor), "Method 19 compute routing or indexed layout disagrees with the graphics mock");
-    puts("Sparse roots, trilinear sampler, UBWC offsets, copied IBs and negative controls passed");
+    puts("Sparse roots, trilinear sampler, UBWC offsets, copied IBs, cycle/depth limits and negative controls passed");
 }
 
 id<MTLCommandBuffer> blitCommand(id<MTLDevice> device)
@@ -331,6 +405,83 @@ void reject(id<MTLDevice> device)
             attempt.payload.status == kIOReturnBadArgument && attempt.meta.engine == unsigned(DirectHostOp::blit) &&
             !readStats().retired, "pre-acceptance rejection must leave exactly one attempt and no retirement");
     puts("One rejected blit attempt and zero retirements");
+}
+
+void hold(id<MTLDevice> device)
+{
+    auto command = blitCommand(device);
+    [command commit];
+    const auto waiting = symbol<decltype(&piano_phase3_host_wait_for_fence)>("piano_phase3_host_wait_for_fence");
+    const auto release = symbol<decltype(&piano_phase3_host_release_fence)>("piano_phase3_host_release_fence");
+    require(waiting() && command.status != MTLCommandBufferStatusCompleted && !readStats().retired,
+            "hold mode did not park fence wait before release");
+    release();
+    [command waitUntilCompleted];
+    const auto records = readTrace();
+    const auto& attempt = findRecord(records, 1, DMTraceKind::attempt);
+    const auto& accepted = findRecord(records, 1, DMTraceKind::acceptance);
+    const auto& finished = findRecord(records, 1, DMTraceKind::completion);
+    require(command.status == MTLCommandBufferStatusCompleted && !command.error && readStats().retired == 1 &&
+            accepted.payload.parent == attempt.index + 1 && finished.payload.parent == accepted.index + 1 &&
+            finished.payload.status == kIOReturnSuccess, "hold mode did not complete cleanly after release");
+    puts("Hold mode parked fence wait and completed after release");
+}
+
+void timeout(id<MTLDevice> device)
+{
+    auto command = blitCommand(device);
+    [command commit];
+    [command waitUntilCompleted];
+    const auto records = readTrace();
+    const auto& accepted = findRecord(records, 1, DMTraceKind::acceptance);
+    const auto& finished = findRecord(records, 1, DMTraceKind::completion);
+    require(command.status == MTLCommandBufferStatusError && command.error && !readStats().retired &&
+            finished.payload.parent == accepted.index + 1 && finished.payload.status == kIOReturnTimeout,
+            "timeout mode did not record a timed-out completion without retirement");
+    puts("Timeout mode failed wait cleanly without retiring");
+}
+
+void busy()
+{
+    const auto layout = tex::TextureLayout::create({
+        .format = tex::Format::rgba8_unorm, .mode = tex::LayoutMode::ubwc, .width = 64, .height = 32});
+    const auto descriptor = tex::pack_texture(layout, {}, {address + textureOffset, layout.size_bytes()}).sampled;
+    const auto sampler = tex::sampler_slot(tex::pack_sampler({
+        .min_filter = tex::Filter::linear, .mag_filter = tex::Filter::linear, .mip_filter = tex::MipFilter::linear}));
+    Mapping buffer;
+    buffer.open();
+    auto* slots = buffer.at<tex::TextureDescriptor>(fragmentTable);
+    slots[3] = sampler;
+    slots[6] = descriptor;
+    const auto program = computeProgram(buffer);
+    std::ranges::copy(program, buffer.at<uint32_t>(computeRootOffset));
+    NativeAdrenoAbiSubmit submit{};
+    submit.buffer_count = 1;
+    submit.buffers[0] = {buffer.bo.handle, address + computeRootOffset, program.size() * sizeof(uint32_t)};
+    constexpr std::array<uint8_t, 7> kinds{0, 0, 0, 3, 0, 0, 1};
+    dmSetSingleLayout(0, kinds.size(), kinds.data());
+    NativeAdrenoAbiSubmitReply first{}, second{};
+    require(wire(NativeAdrenoMethodSubmit, submit, &first, sizeof(first)) == kIOReturnSuccess && first.fence,
+            "busy mode first compute submission");
+    require(wire(NativeAdrenoMethodSubmit, submit, &second, sizeof(second)) == kIOReturnBusy && !second.fence,
+            "busy mode second concurrent submission must return busy");
+    require(wire(NativeAdrenoMethodWaitFence, NativeAdrenoAbiWaitFence{first.fence, 1'000'000}) == kIOReturnSuccess,
+            "busy mode retire first submission");
+    dmSetSingleLayout(0, kinds.size(), kinds.data());
+    require(wire(NativeAdrenoMethodSubmit, submit, &second, sizeof(second)) == kIOReturnSuccess && second.fence &&
+            wire(NativeAdrenoMethodWaitFence, NativeAdrenoAbiWaitFence{second.fence, 1'000'000}) == kIOReturnSuccess,
+            "busy mode retry after draining slot");
+    const auto records = readTrace();
+    const auto& busyAttempt = findRecord(records, 2, DMTraceKind::attempt);
+    const auto busyAcceptances = std::ranges::count_if(records, [](const Record& record) {
+        return record.meta.seq == 2 && record.meta.kind == uint32_t(DMTraceKind::acceptance);
+    });
+    require(busyAttempt.meta.method == NativeAdrenoMethodSubmit &&
+            busyAttempt.meta.engine == unsigned(DirectHostOp::compute) &&
+            busyAttempt.payload.status == kIOReturnBusy && !busyAcceptances &&
+            readStats().busy == 1 && readStats().retired == 2,
+            "busy mode trace or stats mismatch");
+    puts("Busy mode rejected the second slot, traced busy attempt and retired after drain");
 }
 
 void lose(id<MTLDevice> device)
@@ -374,6 +525,12 @@ static void dm05(id<MTLDevice> device, char** argv)
         dm05Fixture::reject(device);
     else if (name.ends_with("+loss"))
         withinTwoSeconds(^{ dm05Fixture::lose(device); });
+    else if (name.ends_with("+hold"))
+        withinTwoSeconds(^{ dm05Fixture::hold(device); });
+    else if (name.ends_with("+timeout"))
+        withinTwoSeconds(^{ dm05Fixture::timeout(device); });
+    else if (name.ends_with("+busy"))
+        dm05Fixture::busy();
     else if (name.find('+') == std::string_view::npos || name.ends_with("+real") || name.ends_with("+stub"))
         dm05Fixture::sparseLayoutAndTrace();
 }
