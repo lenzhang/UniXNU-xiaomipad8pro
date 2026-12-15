@@ -136,7 +136,9 @@ class M2SleepArgs(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn([name, 'E', value], rows)
                 self.assertNotIn(name, self.names, 'the daily profile must use this compiled default')
-        self.assertIn(['piano-cpufreq-hot', 'A', '95'], rows)
+        # the compiled default is CpuKnobs.h's hot row (105 C on AC / High Power, a62ad26c2 + c62f49724); the M2 base keeps
+        # the pinned c17 value 95 and CPU_OVERRIDES sets 105 on the line
+        self.assertIn(['piano-cpufreq-hot', 'E', '105'], rows)
         self.assertIn(['piano-cpufreq-walt', 'E', '0'], rows)
         self.assertIn('piano-cpufreq-hot=95', self.base)
         self.assertIn('piano-cpufreq-walt=0', self.base)
