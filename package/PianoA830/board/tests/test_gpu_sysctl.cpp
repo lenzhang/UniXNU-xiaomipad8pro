@@ -97,8 +97,18 @@ int main()
   CHECK(count("value<0 || value>2") == 0);
   // The board boots the depth from piano-gpu-ext-inflight through the bounded reader, once.
   CHECK(count("pianogpu::extInflightBoot(bootArg(\"piano-gpu-ext-inflight\", pianogpu::kExtInflightDefault), Adreno830ExtInflightMax)") == 1);
+  // fix-waitfence-export-1216: machdep.piano_gpu_busy's third line carries the WaitFence round trip split (fix-waitfence-timer-1215's
+  // native_adreno_wait_split[6]) in the slot order NativeAdrenoMeter.h documents. The pad A/B reads the tokens, so a reordering,
+  // a dropped slot or a lock on this read path fails here rather than on the unit.
+  CHECK(count("waitsplit: calls %llu fast_hits %llu sleep_sum_us %llu sleep_max_us %llu notice_sum_us %llu notice_max_us %llu\\n") == 1);
+  for (int slot = 0; slot < 6; ++slot) {   // every slot read once, in order: a swapped or doubled read fails here
+    const std::string needle = std::string("native_adreno_wait_split[") + std::to_string(slot) + "]";
+    CHECK(count(needle.c_str()) == 1);
+  }
+  CHECK(count("__atomic_load_n(&native_adreno_fence_notice_us") == 0); // the notice is the shell's, not this line's
   std::ifstream status("../../adreno830/Adreno830Status.h");
   const std::string statusText{std::istreambuf_iterator<char>(status), std::istreambuf_iterator<char>()};
   CHECK(status.good() && statusText.find("enum : uint32_t {Adreno830ExtInflightMax=6};") != std::string::npos);
+  CHECK(statusText.find("extern volatile uint64_t native_adreno_wait_split[6],native_adreno_fence_notice_us;") != std::string::npos);
   std::puts("PASS: structured GPU sysctl bounds, recovery counters, deterministic no-EAGAIN verdicts, ext-inflight 0..6 and its boot default 5");
 }
