@@ -6,6 +6,7 @@
 #include <cinttypes>
 #include <cstdlib>
 #include <cstring>
+#include <mach/mach_time.h>
 #include <stdexcept>
 
 namespace piano::a830::detail::timing {
@@ -19,6 +20,81 @@ unsigned mode()
     return value;
 }
 
+uint64_t counter_delta(uint64_t begin, uint64_t end)
+{
+    return (end - begin) & (counter_period - 1);
+}
+
+static long double mach_to_counter()
+{
+    static const long double ratio = [] {
+        mach_timebase_info_data_t timebase{};
+        if (mach_timebase_info(&timebase) != KERN_SUCCESS || !timebase.numer || !timebase.denom)
+            throw std::runtime_error("mach timebase is unavailable");
+        return static_cast<long double>(counter_frequency) * timebase.numer /
+               (static_cast<long double>(1'000'000'000) * timebase.denom);
+    }();
+    return ratio;
+}
+
+uint64_t mock_counter_now()
+{
+    return uint64_t(static_cast<long double>(mach_absolute_time()) * mach_to_counter()) & (counter_period - 1);
+}
+
+double mach_seconds(uint64_t ticks)
+{
+    static const long double scale = [] {
+        mach_timebase_info_data_t timebase{};
+        if (mach_timebase_info(&timebase) != KERN_SUCCESS || !timebase.denom)
+            throw std::runtime_error("mach timebase is unavailable");
+        return static_cast<long double>(timebase.numer) / timebase.denom / 1'000'000'000;
+    }();
+    return double(ticks * scale);
+}
+
+namespace {
+constexpr uint32_t counter_control = CP_REG_TO_MEM_0_REG(__CP_ALWAYS_ON_COUNTER<A8XX>({}).reg) |
+                                     CP_REG_TO_MEM_0_CNT(2) | CP_REG_TO_MEM_0_64B;
+void append_counter(std::vector<uint32_t>& output, uint64_t destination)
+{
+    output.insert(output.end(), {pm4_pkt7_hdr(CP_REG_TO_MEM, 3), counter_control,
+                                uint32_t(destination), uint32_t(destination >> 32)});
+}
+}
+
+bool instrument_endpoints(GpuRange samples, std::span<const uint32_t> primary,
+                          std::span<const uint32_t> preamble, size_t max_words,
+                          std::vector<uint32_t>& output)
+{
+    if (!samples.contains(samples.address, 2 * sizeof(uint64_t), 8) || primary.empty())
+        return false;
+    output.clear();
+    auto rest = primary;
+    Packet packet{};
+    const bool inlined = read_packet(rest, packet) && !packet.register_write && packet.id == CP_THREAD_CONTROL;
+    if (inlined) {
+        output.insert(output.end(), primary.begin(), rest.begin());
+    } else {
+        auto thread = preamble;
+        if (!read_packet(thread, packet) || packet.register_write || packet.id != CP_THREAD_CONTROL)
+            throw std::logic_error("missing compute thread selection");
+        output.insert(output.end(), preamble.begin(), thread.begin());
+        rest = primary;
+    }
+    // Select BR before either destination is written. A profiled primary has
+    // already inlined its preamble; an ordinary primary keeps its nested call.
+    append_counter(output, samples.address);
+    output.insert(output.end(), rest.begin(), rest.end());
+    append_counter(output, samples.address + sizeof(uint64_t));
+    output.push_back(pm4_pkt7_hdr(CP_WAIT_MEM_WRITES, 0));
+    if (output.size() > max_words) {
+        output.clear();
+        return false;
+    }
+    return true;
+}
+
 bool instrument(unsigned mode, GpuRange samples, std::span<const uint32_t> primary,
                 std::span<const uint32_t> preamble, size_t max_words,
                 std::vector<uint32_t>& output, Batch& batch)
@@ -28,15 +104,13 @@ bool instrument(unsigned mode, GpuRange samples, std::span<const uint32_t> prima
     // Mesa cecc0e96d, tu_query_pool.cc (CmdWriteTimestamp2 and
     // emit_counter_barrier). REG_TO_MEM waits for ME, not for the SPs.
     // The A830 register is a dword index, 0x8e7 rather than A6/7's 0x980.
-    const uint32_t control = CP_REG_TO_MEM_0_REG(__CP_ALWAYS_ON_COUNTER<A8XX>({}).reg) |
-                             CP_REG_TO_MEM_0_CNT(2) | CP_REG_TO_MEM_0_64B;
     output.clear();
     batch.points.clear();
     size_t last_stamp = 0;
     auto stamp = [&](Point point) {
         const auto dst = samples.address + batch.points.size() * sizeof(uint64_t);
         batch.points.push_back(point);
-        output.insert(output.end(), {pm4_pkt7_hdr(CP_REG_TO_MEM, 3), control, uint32_t(dst), uint32_t(dst >> 32)});
+        append_counter(output, dst);
         last_stamp = output.size();
     };
     auto boundary = [&] {

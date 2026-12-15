@@ -2,12 +2,45 @@
 #pragma once
 
 #include "pm4.hpp"
+#include <atomic>
 #include <cstdio>
 #include <map>
+#include <optional>
 
 namespace piano::a830::detail::timing {
 
 unsigned mode();
+constexpr uint64_t counter_frequency = 19'200'000;
+constexpr uint64_t counter_period = UINT64_C(1) << 48;
+uint64_t counter_delta(uint64_t begin, uint64_t end);
+// The host mock models the same always-on clock without changing its IB decoder.
+uint64_t mock_counter_now();
+double mach_seconds(uint64_t ticks);
+
+// Always-on Metal endpoints are independent of the opt-in profiler below.
+// The profiler's packets and sample layout stay unchanged; endpoint
+// instrumentation adds only its own begin/end samples and final store wait.
+bool instrument_endpoints(GpuRange samples, std::span<const uint32_t> primary,
+                          std::span<const uint32_t> preamble, size_t max_words,
+                          std::vector<uint32_t>& output);
+
+struct SubmitTiming {
+    std::atomic<uint64_t> begin{0}, end{0}, host_end{0};
+    std::atomic<bool> completed{false};
+};
+struct TimedSubmission {
+    Fence fence;
+    std::shared_ptr<SubmitTiming> timing;
+};
+struct SubmissionTimes {
+    uint64_t begin, end, host_end;
+};
+
+// A timed fence keeps its endpoint record alive after the engine ring slot is
+// recycled. The engine publishes values only after verified fence retirement.
+TimedSubmission submit(Engine&, std::span<const Engine::Batch::Dispatch>,
+                       std::span<const Engine::Batch::Blit>, size_t first_dispatch);
+std::optional<SubmissionTimes> timestamps(const TimedSubmission&);
 
 struct Shader {
     uint64_t hash;

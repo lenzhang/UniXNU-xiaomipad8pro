@@ -77,6 +77,66 @@ static void packets()
     }
 }
 
+static void endpoints()
+{
+    const auto preamble = build_preamble();
+    const std::vector<uint32_t> primary{
+        pm4_pkt7_hdr(CP_INDIRECT_BUFFER, 3), 0, 1, uint32_t(preamble.size()),
+        pm4_pkt7_hdr(CP_EXEC_CS, 4), 0, 1, 1, 1,
+        pm4_pkt7_hdr(CP_EVENT_WRITE7, 1), CACHE_FLUSH7,
+        pm4_pkt7_hdr(CP_EVENT_WRITE7, 4), CACHE_CLEAN | CP_EVENT_WRITE7_0_WRITE_ENABLED, 0, 3, 1};
+    constexpr GpuRange memory{0x120000000, 4096};
+    std::vector<uint32_t> encoded;
+    CHECK(timing::instrument_endpoints(memory, primary, preamble, 4096, encoded));
+    std::span<const uint32_t> stream(encoded);
+    std::vector<Packet> decoded;
+    while (!stream.empty())
+        CHECK(read_packet(stream, decoded.emplace_back()));
+    CHECK(decoded.size() >= 6 && decoded.front().id == CP_THREAD_CONTROL);
+    CHECK(decoded[1].id == CP_REG_TO_MEM && decoded[decoded.size() - 2].id == CP_REG_TO_MEM);
+    CHECK(decoded.back().id == CP_WAIT_MEM_WRITES);
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto& sample = decoded[i ? decoded.size() - 2 : 1];
+        CHECK(sample.payload.size() == 3 && sample.payload[0] == 0x400808e7u);
+        CHECK((sample.payload[1] | (uint64_t(sample.payload[2]) << 32)) == memory.address + 8 * i);
+    }
+    const auto total = encoded.size();
+    CHECK(!timing::instrument_endpoints(memory, primary, preamble, total - 1, encoded));
+    CHECK(encoded.empty());
+    CHECK(!timing::instrument_endpoints({memory.address, 15}, primary, preamble, 4096, encoded));
+    CHECK(!timing::instrument_endpoints({memory.address + 4, 16}, primary, preamble, 4096, encoded));
+}
+
+static void timed_submissions(std::span<const uint32_t> spirv)
+{
+    Engine engine(make_mock(), {UINT64_C(0x101000000), 128 << 20});
+    auto pipeline = engine.compile(spirv);
+    Engine::Batch batch;
+    batch.dispatches.push_back({.pipeline = pipeline, .groups = {1, 1, 1}});
+    for (unsigned i = 0; i < 3; ++i)
+        batch.dispatches.front().bindings.push_back({i, engine.allocate(16), 0, 16});
+    std::array<timing::TimedSubmission, 3> submissions;
+    for (auto& submission : submissions) {
+        submission = timing::submit(engine, batch.dispatches, batch.blits, 0);
+        CHECK(submission.fence && submission.timing && !timing::timestamps(submission));
+    }
+    CHECK(engine.wait(submissions.back().fence));
+    uint64_t previous = 0;
+    for (const auto& submission : submissions) {
+        const auto times = timing::timestamps(submission);
+        CHECK(times && times->begin && times->end && times->host_end);
+        CHECK(times->begin <= times->end && times->begin >= previous);
+        CHECK(timing::counter_delta(times->begin, times->end) < timing::counter_period / 2);
+        previous = times->end;
+    }
+    const auto first = timing::timestamps(submissions.front());
+    const auto last = timing::timestamps(submissions.back());
+    CHECK(first && last && first->begin <= last->end && last->host_end >= first->host_end);
+    CHECK(timing::counter_frequency == 19'200'000);
+    const auto tick = timing::mock_counter_now();
+    CHECK(tick && timing::mock_counter_now() >= tick && timing::mach_seconds(last->host_end) > 0);
+}
+
 static void aggregation()
 {
     using P = timing::Point;
@@ -168,7 +228,9 @@ int main(int argc, char** argv)
         CHECK(timing::mode() == mode);
         CHECK(piano_direct_fold_tile_exports_enabled() == (std::atoi(argv[3]) == 1));
         packets();
+        endpoints();
         aggregation();
+        timed_submissions(read_spirv(argv[1]));
         queue(read_spirv(argv[1]), mode);
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
