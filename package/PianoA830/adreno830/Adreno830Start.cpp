@@ -187,6 +187,8 @@ struct Adreno830Device {
     A830CpSmmu cp_smmu;
     A830Cp cp;
     void *mmio_mutex;
+    void *llcc_mutex;
+    Sm8750LlccCpuss llcc_cpuss;
     Sm8750LlccIo llcc_io;
     Sm8750Llcc llcc;
     uint32_t llcc_scid;
@@ -935,21 +937,48 @@ unsigned llccWindow(unsigned block)
 {
     return block==Sm8750LlccChannel0?A830WinLlcc0:block==Sm8750LlccBroadcastOr?A830WinLlccOr:A830WinLlccAnd;
 }
+template <bool trace=true>
 int llccRead(void *,unsigned block,uint32_t offset,uint32_t *value)
 {
     const unsigned id=llccWindow(block);
-    if((block!=Sm8750LlccChannel0 && block!=Sm8750LlccBroadcastOr) || !mapped(id) || uint64_t(offset)+4>g830.win[id].bytes)return 1;
-    *value=rd(id,offset,A830S6StepLlcc);
+    if((block!=Sm8750LlccBroadcastOr && (!trace || block!=Sm8750LlccChannel0)) ||
+       !mapped(id) || uint64_t(offset)+4>g830.win[id].bytes)return 1;
+    *value=trace?rd(id,offset,A830S6StepLlcc):adreno830_read32(&g830.win[id],offset);
     return 0;
 }
+template <bool trace=true>
 int llccWrite(void *,unsigned block,uint32_t offset,uint32_t value)
 {
     const unsigned id=llccWindow(block);
     if(block!=Sm8750LlccBroadcastOr || !mapped(id) || uint64_t(offset)+4>g830.win[id].bytes)return 1;
-    wr(id,offset,value,A830S6StepLlcc);
+    if(trace)wr(id,offset,value,A830S6StepLlcc);
+    else adreno830_write32(&g830.win[id],offset,value);
     return 0;
 }
 int llccDelay(void *,unsigned us) {os().delay_us(us);return 0;}
+
+/* Serialize CPUSS WRS read-modify-write with GPU enable/rollback/release on the shared WRS word. */
+struct LlccLock {
+    void *const mutex=__atomic_load_n(&g830.llcc_mutex,__ATOMIC_ACQUIRE);
+    LlccLock() {if(mutex)os().mutex_lock(mutex);}
+    ~LlccLock() {if(mutex)os().mutex_unlock(mutex);}
+    LlccLock(const LlccLock &)=delete;
+    LlccLock &operator=(const LlccLock &)=delete;
+};
+
+/* Synchronous boot evidence goes straight to the console, ahead of the SCID 1 access and stores. */
+const Sm8750LlccIo cpussIo={nullptr,llccRead<false>,llccWrite<false>,llccDelay,nullptr};
+void startCpussLlcc()
+{
+    if(!mapped(A830WinLlccOr))return;
+    void *mutex=os().mutex_alloc?os().mutex_alloc():nullptr;
+#ifdef ADRENO830_HOST_TEST
+    Sm8750LlccEnableCpuss(&cpussIo,&g830.llcc_cpuss,nullptr);
+#else
+    Sm8750LlccEnableCpuss(&cpussIo,&g830.llcc_cpuss,IOLog);
+#endif
+    __atomic_store_n(&g830.llcc_mutex,mutex,__ATOMIC_RELEASE);
+}
 
 void llccLogSnapshot(const char *phase,const Sm8750Llcc &llcc,const Sm8750LlccSnapshot &snapshot)
 {
@@ -992,6 +1021,7 @@ void llccLogResult(const char *phase,Sm8750LlccStatus status,const Sm8750Llcc &l
 IOReturn llccRelease(void *)
 {
     if(!g830.board->knobs.llcc || !g830.llcc.owned)return kIOReturnSuccess;
+    LlccLock lock;
     g830.llcc_scid=0;
     const auto status=Sm8750LlccDisableGpu(&g830.llcc_io,&g830.llcc);
     llccLogResult("release",status,g830.llcc);
@@ -1508,9 +1538,13 @@ IOReturn mapPowerWindows(Adreno830Device *d,Adreno830Failure *f)
     /* Optional windows of later stages: absent or unmappable ones leave their feature off (TSENS cap, LLCC). */
     Adreno830Failure ignored={};
     if(b->tsens_tm.phys)mapWindow(A830WinTsensTm,b->tsens_tm,&ignored,0);
-    if(b->knobs.llcc)
+    if(b->knobs.llcc) {
         for(unsigned i=0;i<Adreno830LlccWindows;++i)
             if(A830WinLlcc0+i!=A830WinLlccAnd && b->llcc[i].phys)mapWindow(A830WinLlcc0+i,b->llcc[i],&ignored,0);
+    } else {
+        const auto &window=b->llcc[A830WinLlccOr-A830WinLlcc0];
+        if(window.phys)mapWindow(A830WinLlccOr,window,&ignored,0);
+    }
     return kIOReturnSuccess;
 }
 #ifdef ADRENO830_MACOS
@@ -1570,6 +1604,7 @@ IOReturn stagePower(Adreno830Device *d,Adreno830Failure *f)
     if(!mutex)return refuse(f,A830S1StepRails,A830ReasonNoMemory,0,0,0,kIOReturnNoMemory);
     __atomic_store_n(&d->host_mutex,mutex,__ATOMIC_RELEASE);
 #endif
+    startCpussLlcc();
     {
 #ifdef ADRENO830_MACOS
         HostVotes votes(d);
@@ -2124,11 +2159,12 @@ IOReturn cpStartOnce(Adreno830Device *d,Adreno830Failure *f,bool cold)
     const Adreno830Board *b=d->board;
     d->llcc_scid=0;
     if(b->knobs.llcc) {
+        LlccLock lock;
         /* OR-view-only slice 9 + 11 activation (fn-rea-llcc-or-activation-1215): gate on channel 0 and broadcast OR only;
          * the broadcast-AND window (0x26c00000) is never mapped, read or written. */
         if(cold)adreno830_status_step(A830S6StepLlcc);
         const bool available=mapped(A830WinLlcc0) && mapped(A830WinLlccOr);
-        d->llcc_io={nullptr,llccRead,llccWrite,llccDelay,llccLogSurvey};
+        d->llcc_io={nullptr,llccRead<>,llccWrite<>,llccDelay,llccLogSurvey};
         const auto status=available?Sm8750LlccEnableGpu(&d->llcc_io,&d->llcc):Sm8750LlccUnsupported;
         llccLogResult("enable",status,d->llcc);
         if(status==Sm8750LlccOk) {
@@ -2155,6 +2191,7 @@ IOReturn cpStartOnce(Adreno830Device *d,Adreno830Failure *f,bool cold)
     if(r==kIOReturnSuccess)r=d->cp.startRing(ring.iova,ring.bytes,memptrs.iova);
     if(r!=kIOReturnSuccess) {
         if(config.llcc_scid) {
+            LlccLock lock;
             Sm8750LlccAbortGpu(&d->llcc_io,&d->llcc);
             d->llcc_scid=0;
             llccLogResult("CP init rollback",d->llcc.rollback.status,d->llcc);
@@ -3884,6 +3921,24 @@ uint32_t adreno830_ddr_kbps(unsigned level)
 }
 const Adreno830Failure *adreno830_last_failure(void) {return &g830.failure;}
 bool adreno830_running(void) {return __atomic_load_n(&g830.running,__ATOMIC_ACQUIRE);}
+
+Sm8750LlccCpuss adreno830_llcc_cpuss_state()
+{
+    LlccLock lock;
+    if(!lock.mutex)return {};
+    auto state=g830.llcc_cpuss;
+    if(state.result==Sm8750LlccCpussOk || state.result==Sm8750LlccCpussFirmwareActive) {
+        llccRead<false>(nullptr,Sm8750LlccBroadcastOr,SM8750_LLCC_TRP_STATUS(SM8750_LLCC_SCID_CPUSS),&state.trp_status);
+        llccRead<false>(nullptr,Sm8750LlccBroadcastOr,Sm8750LlccWrsEn,&state.wrs);
+    }
+    return state;
+}
+
+Sm8750LlccStatus adreno830_llcc_cpuss_set_wrs(int enable)
+{
+    LlccLock lock;
+    return lock.mutex?Sm8750LlccSetCpussWrs(&cpussIo,&g830.llcc_cpuss,enable):Sm8750LlccPolicy;
+}
 
 #ifdef ADRENO830_MACOS
 /* ===== UniXNU-piano: the system suspend (A830Suspend.h, piano-gpu-suspend=1) ================================================= */

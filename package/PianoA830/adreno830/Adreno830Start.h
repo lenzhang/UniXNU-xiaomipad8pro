@@ -3,6 +3,7 @@
 #define ADRENO830_START_H
 #include "Adreno830Board.h"
 #include "Adreno830Device.h"
+#include "platform/sm8750/Sm8750Llcc.h"
 
 /* The orchestrator: adreno830_start() (declared in Adreno830Board.h) runs the stages S0..S10 of ARCHITECTURE 3.4 in
  * order, records each one in adreno830_status and stops at the first failure: no retry (except the GMU cold boot of S5,
@@ -146,6 +147,9 @@ inline constexpr Adreno830Window Adreno830Board::*Adreno830BoardOptionalWindows[
 enum : unsigned {Adreno830BoardIrqCount=10};
 inline constexpr Adreno830Firmware Adreno830Board::*Adreno830BoardFirmware[]={
     &Adreno830Board::gmu_fw,&Adreno830Board::sqe_fw,&Adreno830Board::aqe_fw,&Adreno830Board::zap_fw};
+
+Sm8750LlccCpuss adreno830_llcc_cpuss_state();
+Sm8750LlccStatus adreno830_llcc_cpuss_set_wrs(int enable);
 
 #ifdef ADRENO830_HOST_TEST
 extern "C" void adreno830_start_reset(void);   /* host tests only: forget that adreno830_start() already ran */

@@ -218,6 +218,7 @@ kernel side must provide (2026-11-11).
 | `piano-gpu-suspend-wake-ms=<ms>` | 100 | the first-frame bound the wake is reported against (1..10000) |
 | `piano-gpu-suspend-display-ms=<ms>` | 300 | how long PreSleep waits for PianoDpu's panel sleep to finish (0..2000) |
 | `piano-llcc-island=0/1` | 0 | §8, "The LLCC island": 1 reserves ISLAND1's ways (SCID 12) at the start of a `piano-gpu=2` boot, verified by read-back; the read-only line comes at every GPU boot |
+| `machdep.piano_llcc_cpuss` | 1 | PianoA830 activates CPUSS (SCID 1) through broadcast OR at startup. Read for register state and result. Write 0 or 1 to toggle write allocation while keeping the slice active. |
 | `piano-metal-report=0/1/2` | 1 | the plugin's abort reporter: off / the desktop's system processes / every process that loads the plugin (userspace, read through kern.bootargs) |
 | `native-gop-display-gpu-fence=0/1` | 1 | NativeGopDisplay waits for the GPU's fence before a swap's copy (§8) |
 

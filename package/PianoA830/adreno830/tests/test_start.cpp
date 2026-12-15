@@ -445,6 +445,27 @@ int Sm8750AossQmpSendAcdState(Sm8750AossQmp *qmp,int val)
     return hit("Sm8750AossQmpSendAcdState")?Sm8750AossQmpTimeout:Sm8750AossQmpOk;
 }
 unsigned Sm8750AossQmpStatusCode(int rc) {return rc==0?1:rc==Sm8750AossQmpTimeout?2:3;}
+void Sm8750LlccEnableCpuss(const Sm8750LlccIo *io,Sm8750LlccCpuss *state,Sm8750LlccLog)
+{
+    uint32_t value;
+    CHECK(!io->read32(io->cookie,Sm8750LlccBroadcastOr,0x1004,&value));
+    CHECK(io->read32(io->cookie,Sm8750LlccBroadcastAnd,0x1004,&value)!=0);
+    CHECK(io->read32(io->cookie,Sm8750LlccChannel0,0x1004,&value)!=0);
+    CHECK(io->write32(io->cookie,Sm8750LlccBroadcastAnd,0x42080,2)!=0);
+    *state={};
+    if(hit("Sm8750LlccEnableCpuss")) {
+        state->result=Sm8750LlccCpussTimeout;
+        return;
+    }
+    CHECK(!io->write32(io->cookie,Sm8750LlccBroadcastOr,0x42080,0x1002));
+    state->result=Sm8750LlccCpussOk;
+}
+Sm8750LlccStatus Sm8750LlccSetCpussWrs(const Sm8750LlccIo *io,Sm8750LlccCpuss *state,int enable)
+{
+    if(state->result!=Sm8750LlccCpussOk)return Sm8750LlccPolicy;
+    CHECK(!io->write32(io->cookie,Sm8750LlccBroadcastOr,0x42080,0x1000|(enable?2u:0u)));
+    return Sm8750LlccOk;
+}
 Sm8750LlccStatus Sm8750LlccEnableGpu(const Sm8750LlccIo *io,Sm8750Llcc *llcc)
 {
     uint32_t value;
@@ -2102,23 +2123,31 @@ int main()
     b=board13t();b.knobs.acd=1;faults["Sm8750AossQmpSendAcdState"]={kIOReturnTimeout,0,0,0};
     CHECK(run(&b)==kIOReturnSuccess && !called("start-acd") && !lastDcvs.acd && adreno830_status.qmp==A830QmpTimeout);
     faults.clear();
-    /* piano-gpu-llcc=0 (the off-switch; the knob table's own default) leaves all six windows unmapped, with no helper or release callback. */
+    /* CPUSS runs once from S1 even when piano-gpu-llcc=0; only the OR window is needed. */
     b=board13t();
-    CHECK(run(&b)==kIOReturnSuccess && lastHwInit.llcc_scid==0 && !called("Sm8750LlccEnableGpu") && !powerOps.releaseLlcc);
-    for(const auto &window:b.llcc)CHECK(!windows.count(window.phys));
+    CHECK(run(&b)==kIOReturnSuccess && lastHwInit.llcc_scid==0 && !called("Sm8750LlccEnableGpu") && !powerOps.releaseLlcc &&
+          called("Sm8750LlccEnableCpuss")==1 && position("Sm8750LlccEnableCpuss")<position("Sm8750GpuPowerOn"));
+    for(const auto &window:b.llcc)CHECK(windows.count(window.phys)==(window.phys==Sm8750LlccBroadcastOrPhys));
+    CHECK(adreno830_llcc_cpuss_state().result==Sm8750LlccCpussOk && adreno830_llcc_cpuss_state().wrs==0x1002);
+    CHECK(adreno830_llcc_cpuss_set_wrs(0)==Sm8750LlccOk && adreno830_llcc_cpuss_state().wrs==0x1000);
+    CHECK(adreno830_llcc_cpuss_set_wrs(1)==Sm8750LlccOk && adreno830_llcc_cpuss_state().wrs==0x1002);
+    faults["Sm8750LlccEnableCpuss"]={kIOReturnTimeout,0,0,0};
+    CHECK(run(&b)==kIOReturnSuccess && called("Sm8750LlccEnableCpuss")==1 &&
+          adreno830_llcc_cpuss_state().result==Sm8750LlccCpussTimeout && adreno830_llcc_cpuss_set_wrs(0)==Sm8750LlccPolicy);
+    faults.clear();
     /* GPU LLCC OR-view-only activation (fn-rea-llcc-or-activation-1215, 2026-12-15): cpStartOnce gates on Channel 0 and
      * Broadcast OR only (the broadcast-AND window 0x26c00000 is never mapped, read or written), runs EnableGpu before 9a and
      * CommitGpu after ring start, releases owned votes on quiesced slumber, and re-runs EnableGpu on restart. A clean cold
      * rollback falls back to SCID 0; a dirty rollback or restart failure refuses the start. */
     b=board13t();b.knobs.llcc=1;
     CHECK(run(&b)==kIOReturnSuccess && lastHwInit.llcc_scid==9 && called("Sm8750LlccEnableGpu")==1 &&
-          called("Sm8750LlccCommitGpu")==1);
+          called("Sm8750LlccCommitGpu")==1 && position("Sm8750LlccEnableCpuss")<position("Sm8750LlccEnableGpu"));
     CHECK(windows.count(b.llcc[0].phys) && windows.count(b.llcc[4].phys) && !windows.count(b.llcc[5].phys));
     CHECK(powerOps.releaseLlcc && powerOps.releaseLlcc(powerOps.context)==kIOReturnSuccess &&
           called("Sm8750LlccDisableGpu")==1);
     uint16_t llccStep=0;
     CHECK(powerOps.cpStart(powerOps.context,41,&llccStep)==kIOReturnSuccess && lastHwInit.llcc_scid==9 &&
-          called("Sm8750LlccEnableGpu")==2 && called("Sm8750LlccCommitGpu")==2);
+          called("Sm8750LlccEnableGpu")==2 && called("Sm8750LlccCommitGpu")==2 && called("Sm8750LlccEnableCpuss")==1);
     faults["Sm8750LlccEnableGpu"]={kIOReturnTimeout,0,0,0};
     CHECK(powerOps.cpStart(powerOps.context,41,&llccStep)==kIOReturnIOError && llccStep==A830S6StepLlcc &&
           called("A830Cp::hwInit")==2);
@@ -2143,9 +2172,10 @@ int main()
     CHECK(run(&b)==kIOReturnSuccess && lastHwInit.llcc_scid==9 && called("Sm8750LlccEnableGpu")==1 &&
           called("Sm8750LlccCommitGpu")==1);
     b=board13t();b.knobs.llcc=1;b.llcc[4]={0,0};
-    CHECK(run(&b)==kIOReturnSuccess && lastHwInit.llcc_scid==0 && !called("Sm8750LlccEnableGpu"));
+    CHECK(run(&b)==kIOReturnSuccess && lastHwInit.llcc_scid==0 && !called("Sm8750LlccEnableGpu") &&
+          !called("Sm8750LlccEnableCpuss") && adreno830_llcc_cpuss_state().result==Sm8750LlccCpussUnavailable);
     b=board13t();b.knobs.llcc=1;b.llcc[0]={0,0};
-    CHECK(run(&b)==kIOReturnSuccess && lastHwInit.llcc_scid==0 && !called("Sm8750LlccEnableGpu"));
+    CHECK(run(&b)==kIOReturnSuccess && lastHwInit.llcc_scid==0 && !called("Sm8750LlccEnableGpu") && called("Sm8750LlccEnableCpuss")==1);
     /* The host votes of the experiments (M11): LOW_SVS rails, DDR boot level 2, floor 0 after the first M9 answer. */
     b=board13t();b.knobs.rails=0;b.knobs.ddr_boot=2;b.knobs.ddr_floor=0;
     CHECK(run(&b)==kIOReturnSuccess && called("rails-lowsvs")==1 && ddrVotes.size()==2 && ddrVotes[0]==2136718 && ddrVotes[1]==0);

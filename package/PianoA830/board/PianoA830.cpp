@@ -53,6 +53,7 @@
 #include "A830Dcvs.h"
 #include "Adreno830Status.h"
 #include "Adreno830Device.h"
+#include "Adreno830Start.h"
 #include "NativeAdrenoPublish.h"
 #include "NativeAdrenoMemory.h"
 #include <IOKit/IODeviceTreeSupport.h>
@@ -1099,6 +1100,41 @@ const char *gLlccIsland3Result;
 
 IOLock *gGpuLlccReadbackLock;
 pianollcc::GpuReadback gGpuLlccReadback;
+
+int sysctlLlccCpuss(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  const auto state = adreno830_llcc_cpuss_state();
+  char text[160];
+  const int len = snprintf(text, sizeof text,
+                           "trp_status=0x%08x attr0=0x%08x attr1=0x%08x attr2=0x%08x attr3=0x%08x "
+                           "wrs=0x%08x algo=0x%08x result=%s",
+                           state.trp_status, state.attr[0], state.attr[1], state.attr[2], state.attr[3],
+                           state.wrs, state.algo, Sm8750LlccCpussResultName(state.result));
+  if (len < 0 || size_t(len) >= sizeof text) return EIO;
+  const int error = SYSCTL_OUT(req, text, size_t(len) + 1);
+  if (error || !req->newptr) return error;
+  char command[2] = {};
+  if (req->newlen < 1 || req->newlen > sizeof command) return EINVAL;
+  if (const int err = SYSCTL_IN(req, command, req->newlen)) return err;
+  if ((command[0] != '0' && command[0] != '1') || command[1]) return EINVAL;
+  const auto status = adreno830_llcc_cpuss_set_wrs(command[0] - '0');
+  if (status == Sm8750LlccPolicy) return ENXIO;
+  return status == Sm8750LlccOk ? 0 : EIO;
+}
+
+void registerLlccCpuss()
+{
+  static struct sysctl_oid oid;
+  oid.oid_parent = &sysctl__machdep_children;
+  oid.oid_number = OID_AUTO;
+  oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oid.oid_name = "piano_llcc_cpuss";
+  oid.oid_handler = sysctlLlccCpuss;
+  oid.oid_fmt = "A";
+  oid.oid_descr = "CPUSS LLCC slice status and write allocation (0 or 1)";
+  oid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&oid);
+}
 
 int gpuLlccRead(void *cookie, unsigned block, uint32_t offset, uint32_t *value)
 {
@@ -3272,6 +3308,7 @@ bool PianoA830::start(IOService *provider)
   nanoseconds_to_absolutetime(10ull * 1000000000ull, &gRowEvery);
   setProperty("piano-gpu", gLevel, 32);
   gService = this;
+  registerLlccCpuss();
   registerGpuRefusals();
   registerGpuInputFloor();
   registerGpuDisplayBound();
