@@ -96,6 +96,38 @@ class ObjcMethodsTest(unittest.TestCase):
             ("Visible", "enabled", "class", 24),
         )
 
+    def test_alternative_methods_share_the_rest_of_a_body(self):
+        self.assert_fixture(
+            "shared_body.inc",
+            ("Encoder", "finish", "instance", 11),
+            ("Encoder", "narrow", "instance", 7),
+            ("Encoder", "wide", "instance", 5),
+        )
+
+    def test_parenthesized_literal_conditions(self):
+        self.assert_fixture(
+            "parenthesized_conditionals.inc",
+            ("Encoder", "enabled", "instance", 9),
+        )
+
+    def test_splicing_happens_before_tokenization(self):
+        self.assert_fixture(
+            "spliced_directive.inc",
+            ("Encoder", "enabled", "instance", 6),
+        )
+
+    def test_object_like_attribute_macro_before_parameter_name(self):
+        self.assert_fixture(
+            "parameter_annotation.inc",
+            ("Resource", "take:other:", "instance", 3),
+        )
+
+    def test_pragma_operator_between_members(self):
+        self.assert_fixture(
+            "pragma_operator.inc",
+            ("Encoder", "encode", "instance", 3),
+        )
+
     def test_interface_and_protocol_declarations(self):
         self.assert_fixture("declarations.mm", ("RunnerImpl", "run", "instance", 12))
 
