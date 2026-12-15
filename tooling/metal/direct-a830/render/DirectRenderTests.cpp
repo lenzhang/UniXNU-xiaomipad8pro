@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "DirectRenderC.h"
+#include "../rop/DirectClear.hpp"
 #include "DirectRenderEngine.hpp"
 #include "DirectRenderMock.hpp"
 #include "DirectScanoutPresenter.hpp"
@@ -334,6 +335,70 @@ void textured(std::span<const uint8_t> library, bool coherent)
         }};
     f.submit(commands, &present);
     require(swapped && f.transport->stats().imported_writes == 1, "render-target import in manifest");
+}
+
+void format_targets(std::span<const uint8_t> library)
+{
+    Fixture f;
+    using F = tex::Format;
+    using P = rop::PixelFormat;
+    const auto target = f.engine.allocate(64 * 32 * 16);
+    for (const auto& info : tex::format_table) {
+        if (!info.color()) continue;
+        try {
+            auto fmt = rop::from_metal(uint32_t(info.format));
+            const auto fragment = info.numeric == tex::Numeric::Sint ? "sint_fs" :
+                                  info.numeric == tex::Numeric::Uint ? "uint_fs" : "flat_fs";
+            auto descriptor = pipeline(library, "mesh_vs", fragment, fmt);
+            descriptor.formats.color_formats[0] = uint32_t(info.format);
+            descriptor.blend.attachments[0].blending_enabled = info.blend();
+            auto program = f.engine.create_render_pipeline(descriptor);
+            for (Mode mode : {Mode::Sysmem, Mode::Gmem}) {
+                RenderPass pass{.width = 64, .height = 32, .mode = mode};
+                auto& att = pass.colors[0].emplace(color(target, 64 * info.bytes, fmt));
+                att.clear = rop::pack_clear(info.format, {.25, .5, .75, 1});
+                RenderEncoder encoder(pass);
+                f.bind(encoder, program);
+                encoder.draw({.vertex_count = 3, .instance_count = 1});
+                const auto commands = f.engine.encode(encoder);
+                require(commands.streams().front().mode == mode, "requested target memory mode");
+                f.submit(commands);
+            }
+        } catch (const std::exception& e) {
+            throw std::runtime_error("Metal color format " + std::to_string(uint32_t(info.format)) + ": " + e.what());
+        }
+    }
+    for (const auto fmt : {F::depth16_unorm, F::depth24_stencil8, F::depth32_float,
+                           F::depth32_stencil8, F::stencil8}) {
+        const auto layout = tex::TextureLayout::create({.format = fmt, .mode = tex::LayoutMode::tiled,
+                                                        .width = 64, .height = 32});
+        const auto bo = f.engine.allocate(layout.size_bytes());
+        auto attachment = [&](const tex::TextureLayout& l) {
+            const auto& mip = l.mips()[0];
+            return Attachment{.format = rop::from_metal(uint32_t(l.spec().format)),
+                .load = tiler::LoadAction::Clear, .store = tiler::StoreAction::Store,
+                .backing = {.storage = {bo, mip.offset}, .row_pitch = mip.row_pitch, .tiled = true}};
+        };
+        for (Mode mode : {Mode::Sysmem, Mode::Gmem}) {
+            RenderPass pass{.width = 64, .height = 32, .mode = mode};
+            pass.colors[0] = color(target, 256);
+            auto descriptor = pipeline(library, "mesh_vs", "flat_fs", P::BGRA8Unorm);
+            if (fmt != F::stencil8) {
+                pass.depth = attachment(layout);
+                pass.depth->clear[0] = rop::depth_clear(fmt, .5, 77);
+                if (fmt == F::depth24_stencil8) pass.depth->clear_mask = 1;
+                descriptor.formats.depth_format = uint32_t(fmt);
+            }
+            if (fmt == F::stencil8 || fmt == F::depth32_stencil8) {
+                pass.stencil = attachment(fmt == F::stencil8 ? layout : layout.stencil_plane());
+                pass.stencil->clear[0] = 77;
+            }
+            RenderEncoder encoder(pass);
+            f.bind(encoder, f.engine.create_render_pipeline(descriptor));
+            encoder.draw({.vertex_count = 3, .instance_count = 1});
+            f.submit(f.engine.encode(encoder));
+        }
+    }
 }
 
 void xr_srgb(std::span<const uint8_t> library)
@@ -1075,6 +1140,7 @@ int main(int argc, char* argv[])
                 for (bool coherent : {false, true})
                     textured(library, coherent);
             }
+            else if (scenario == "format-targets") format_targets(library);
             else if (scenario == "xr10-srgb") xr_srgb(library);
             else if (scenario == "xr10") {
                 xr_reference(argv[2]);
