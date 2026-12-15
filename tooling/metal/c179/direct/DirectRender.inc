@@ -10,8 +10,10 @@
 - (BOOL)supportIndirectCommandBuffers { return NO; }
 @end
 
-@interface NAMDirectDepthStencil : NAMDirectObject <MTLDepthStencilState>
-@property(nonatomic,strong) MTLDepthStencilDescriptor* descriptor;
+@interface NAMDirectDepthStencil : NAMDirectObject <MTLDepthStencilState> {
+@public
+    piano_render_depth_stencil nativeState;
+}
 @end
 @implementation NAMDirectDepthStencil
 @end
@@ -46,9 +48,7 @@ static id<MTLRenderPipelineState> makeRenderPipeline(id<MTLDevice> device, MTLRe
     p.fragment.constants = fragmentConstants.data();
     p.fragment.constant_count = fragmentConstants.size();
     p.samples = u32(desc.rasterSampleCount);
-    p.depth_format = u32(desc.depthAttachmentPixelFormat);
-    if (desc.stencilAttachmentPixelFormat != MTLPixelFormatInvalid)
-        throw std::invalid_argument("Direct Metal stencil textures are unavailable");
+    p.depth_format = directPipelineDepthFormat(desc);
     p.alpha_to_coverage = desc.alphaToCoverageEnabled;
     p.alpha_to_one = desc.alphaToOneEnabled;
     for (NSUInteger i = 0; i < std::size(p.blend); ++i) {
@@ -72,7 +72,8 @@ static id<MTLRenderPipelineState> makeRenderPipeline(id<MTLDevice> device, MTLRe
     state.device = device;
     state.label = desc.label;
     piano_render_pipeline* pipeline = nullptr;
-    checkedRender(piano_render_pipeline_create(gDirectDeviceState->backend->render, &p, &pipeline));
+    checkedRender(piano_render_pipeline_create_with_stencil(
+        gDirectDeviceState->backend->render, &p, u32(desc.stencilAttachmentPixelFormat), &pipeline));
     state->pipeline.reset(pipeline, piano_render_pipeline_destroy);
     return state;
 }
@@ -137,8 +138,7 @@ static PassHandle makeRenderPass(NAMDirectCommandBuffer* commands, MTLRenderPass
 {
     auto device = commands.device;
     if (!descriptor || descriptor.visibilityResultBuffer || descriptor.rasterizationRateMap ||
-        descriptor.imageblockSampleLength || descriptor.threadgroupMemoryLength ||
-        descriptor.stencilAttachment.texture)
+        descriptor.imageblockSampleLength || descriptor.threadgroupMemoryLength)
         throw std::invalid_argument("unsupported Direct render pass features");
 
     piano_render_pass_desc pass;
@@ -193,10 +193,21 @@ static PassHandle makeRenderPass(NAMDirectCommandBuffer* commands, MTLRenderPass
             colorClear(pass.colors[i], color.clearColor);
     }
     setAttachment(pass.depth, descriptor.depthAttachment);
-    if (pass.depth.format) {
-        const auto depth = float(descriptor.depthAttachment.clearDepth);
-        pass.depth.clear[0] = std::bit_cast<uint32_t>(depth);
+    setAttachment(pass.stencil, descriptor.stencilAttachment);
+    const auto stencilFormat = pass.stencil.format;
+    switch (stencilFormat) {
+    case MTLPixelFormatInvalid:
+    case MTLPixelFormatStencil8:
+    case MTLPixelFormatDepth32Float_Stencil8:
+    case MTLPixelFormatX32_Stencil8:
+    case MTLPixelFormatDepth24Unorm_Stencil8:
+        break;
+    default:
+        throw std::invalid_argument("Direct stencil attachment requires a stencil plane");
     }
+    directDepthStencilAttachments(pass, descriptor);
+    // Preserve the Metal attachment format after selecting its storage plane.
+    pass.stencil.format = stencilFormat;
     piano_render_encoder* encoder = nullptr;
     checkedRender(piano_render_begin(&pass, &encoder));
     return PassHandle(encoder, piano_render_encoder_destroy);
@@ -461,10 +472,8 @@ static PassHandle makeRenderPass(NAMDirectCommandBuffer* commands, MTLRenderPass
         [self fail:@"foreign Direct depth state"];
         return;
     }
-    auto* desc = ((NAMDirectDepthStencil*)state).descriptor;
+    const auto depth = state ? ((NAMDirectDepthStencil*)state)->nativeState : directDepthStencilState(nil);
     [self record:^(piano_render_encoder* e) {
-        const piano_render_depth_stencil depth{uint8_t(desc.depthWriteEnabled),
-            desc ? u8(desc.depthCompareFunction) : uint8_t(MTLCompareFunctionAlways), 0, 0};
         checkedRender(piano_render_set_depth_stencil(e, &depth));
     }];
 }
