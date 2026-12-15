@@ -970,3 +970,22 @@ and the world-to-object transform. It runs a four-bounce path-tracing kernel
 and reports rays per second, MRays/s and host-observed p50/p95/p99 dispatch
 latency after verifying that fault, suspend and recovery counters stayed
 unchanged.
+
+## System-metallib batch inventory
+
+`tools/direct-batch-compile.c` batch-compiles every function of an Apple
+system metallib through the same entries the Metal object layer calls:
+`piano_direct_translate_linked_air` plus `piano_direct_compile_air_spirv` for
+kernels and visible functions (default threadgroup 32x1x1, chip
+`PIANO_GPU_CHIP_ID`, uche trap 0, the device ray-tracing flag the A830 host
+device carries), and `piano_render_cached_translate_air`
+plus `piano_render_compile_native` for vertex/fragment functions paired with
+the in-house position-only and constant-colour stubs in
+`tools/stub-shaders.metal` under a neutral pipeline (one BGRA8Unorm colour
+attachment, no depth, one sample). Every function runs in a forked child with
+a 10 s timeout; one TSV line per function carries the metallib, function,
+stage, result, failing layer, exact error and, on success, the ir3 size and
+registers. `tools/run-direct-batch-compile.sh` rebuilds the host tools and
+the stub pair when missing, runs SkyLight, QuartzCore, CoreImage and MPS in
+that order and writes `results/<name>.tsv` plus `results/all.tsv`; archives
+the AIR front end refuses (GPU binaries only) are recorded per file as SKIP.
