@@ -228,7 +228,7 @@ __attribute__((noinline)) void awdlPollMo(AwdlPass &pass, bool active, const pw_
   auto &a = pass.engine;
   const uint64_t us = nowUs();
   const uint64_t ms = us / 1000;
-  const bool reinject = active && a.en0ReinjectActive() && gL8.live;
+  const bool reinject = a.en0ReinjectActive(ms, gL8.live);
   DpRxDedup *const dedup = pass.dedupActive(ms) ? &pass.en0Dedup : nullptr;
   uint32_t reinjectedNow = 0;
   dpPollAwdlMo(gDp, gChipIo, a.mo, active && a.ready(), reinject, a.roc.target_freq_mhz, us, dedup,

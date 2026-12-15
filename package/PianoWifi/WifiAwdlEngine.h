@@ -232,12 +232,14 @@ struct AwdlEngine {
   bool idle() const { return roc.state == NW_ROC_IDLE && !selection.pending(); }
   bool quiet() const { return idle() && !present(); }
   bool ready() const { return roc.state == NW_ROC_ON_CHANNEL && selection.active() && !selection.pending(); }
-  bool en0ReinjectActive() const { return selection.active() || selection.pending(); }
+  // The last restore can complete before the ladder drains already diverted RXDMA entries.
   bool en0DedupActive(uint64_t nowMs) const
   {
-    return en0ReinjectActive() ||
+    return selection.active() || selection.pending() ||
            (monitorLastActiveMs && nowMs >= monitorLastActiveMs && nowMs - monitorLastActiveMs <= DpRxDedup::kWindowMs);
   }
+
+  bool en0ReinjectActive(uint64_t nowMs, bool en0Live) const { return en0Live && en0DedupActive(nowMs); }
 
   bool begin(AwdlTransport transport, const uint8_t *primary, uint32_t streams, Arena &arena, uint8_t offchanSvc = 0)
   {

@@ -620,7 +620,7 @@ static void btCh6CoexAndMonitorWindow()
   f->ready();
   // US default schedule includes ch 6 -> btCoex transitions to true on first active turn.
   CHECK(f->e.ch6CoexActive && f->btCoexEvents.size() == 1 && f->btCoexEvents.back());
-  CHECK(f->e.en0ReinjectActive() && f->e.en0DedupActive(1002));
+  CHECK(f->e.en0ReinjectActive(1002, true) && f->e.en0DedupActive(1002));
   // Switch to a 5 GHz-only custom schedule (no ch 6) -> btCoex clears to false.
   const uint16_t fiveOnly[16] = {5220, 0, 5745, 0, 0, 0, 0, 0, 5220, 0, 5745, 0, 0, 0, 0, 0};
   CHECK(!f->settings.setSequence(fiveOnly, 16));
@@ -638,7 +638,11 @@ static void btCh6CoexAndMonitorWindow()
   CHECK(!f->e.ch6CoexActive && f->btCoexEvents.size() == 4 && !f->btCoexEvents.back());
   f->scan(kWmiScanEvCompleted, 1021);
   f->restored();
-  CHECK(!f->e.en0ReinjectActive());
+  CHECK(!f->e.selection.active() && !f->e.selection.pending());
+  CHECK(f->e.en0ReinjectActive(1021, true));
+  CHECK(!f->e.en0ReinjectActive(1021, false));
+  CHECK(f->e.en0ReinjectActive(1021 + 250, true));
+  CHECK(!f->e.en0ReinjectActive(1021 + 251, true));
   CHECK(f->e.en0DedupActive(1021 + 250));
   CHECK(!f->e.en0DedupActive(1021 + 251));
 }
