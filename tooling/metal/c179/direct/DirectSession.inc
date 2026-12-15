@@ -54,7 +54,10 @@ struct DirectSessionState {
     bool attempted = false;
     NativeAdrenoDirectSession session{};
     DirectEngineFactory factory = createDefaultDirectEngine;
-    char session_error[192]{};
+    // Writers already hold mutex. Failure reporting must never wait on it.
+    static_assert(std::atomic<char>::is_always_lock_free);
+    std::atomic<uint64_t> error_generation{0};
+    std::atomic<char> session_error[192]{};
 };
 
 // The frontend and its Rust device are process singletons: avoid running C++
@@ -69,7 +72,12 @@ void setDirectSessionErrorLocked(const char *message)
         gDirectState.session_error[0] = '\0';
         return;
     }
-    std::snprintf(gDirectState.session_error, sizeof(gDirectState.session_error), "%s", message);
+    ++gDirectState.error_generation;
+    size_t i = 0;
+    for (; i + 1 < std::size(gDirectState.session_error) && message[i]; ++i)
+        gDirectState.session_error[i] = message[i];
+    gDirectState.session_error[i] = '\0';
+    ++gDirectState.error_generation;
 }
 
 void registerDirectFailureStatsIfEnabled()
@@ -118,8 +126,18 @@ static void copyDirectSessionError(char *out, size_t cap)
 {
     if (!out || cap == 0)
         return;
-    std::lock_guard lock(gDirectState.mutex);
-    std::snprintf(out, cap, "%s", gDirectState.session_error);
+    // Use the generic cause during a concurrent update instead of spinning
+    // or publishing a mixture of two diagnostics.
+    const auto generation = gDirectState.error_generation.load();
+    size_t i = 0;
+    for (; i + 1 < cap && i < std::size(gDirectState.session_error); ++i) {
+        out[i] = gDirectState.session_error[i].load();
+        if (!out[i])
+            break;
+    }
+    out[i] = '\0';
+    if ((generation & 1) || generation != gDirectState.error_generation.load())
+        out[0] = '\0';
 }
 
 static direct::NBDirectComputeEngine *directEngine()

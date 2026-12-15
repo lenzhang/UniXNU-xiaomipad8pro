@@ -996,6 +996,21 @@ void testHybridFallbacksBecomeHardErrors(NSData *vectorAddAir, NSData *texturesA
             require(gLogCapture.faultCount(FailureReason::dispatch_engine_missing) == 1,
                     "dispatch_engine_missing FAULT logged more than once");
         }
+        // A failed session remains queryable even while another caller holds
+        // the lifecycle mutex. Release it before joining on a regression.
+        char diagnostic[192]{};
+        auto copied = dispatch_semaphore_create(0);
+        std::unique_lock held(gDirectState.mutex);
+        std::thread reader([&] {
+            copyDirectSessionError(diagnostic, sizeof(diagnostic));
+            dispatch_semaphore_signal(copied);
+        });
+        const auto blocked = dispatch_semaphore_wait(copied, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        held.unlock();
+        reader.join();
+        require(!blocked, "failure accounting waited on the Direct session lock");
+        requireContains(diagnostic, "simulated lazy engine open failure", "lock-free session diagnostic");
+
         // Pipeline created after session failed also carries dispatch_engine_missing to hard error!
         NBComputePipeline *pipeAfterFail = makeHybridPipeline(vectorAddAir, @"vector_add");
         require(pipeAfterFail.directSource == nullptr && pipeAfterFail.hasDirectFailure,
