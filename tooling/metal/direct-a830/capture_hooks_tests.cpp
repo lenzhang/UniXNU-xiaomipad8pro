@@ -377,8 +377,10 @@ void child_unset(const fs::path& metallib_path, const fs::path& dir)
     const std::array<Binding, 3> bindings{{{0, a, 0, a.size()}, {1, b, 0, b.size()}, {2, out, 0, out.size()}}};
     auto fence = engine.dispatch_threads(pipe, bindings, {80, 1, 1});
     CHECK(engine.wait(fence));
-    // Baseline for the two-region vector_add fixture without instrumentation.
-    CHECK(engine.cache_stats().allocations == 23);
+    // Baseline for the two-region vector_add fixture without instrumentation: 23 engine/fixture buffers plus
+    // the GPU-timing endpoint buffer each queue slot allocates once at engine construction (4 slots). The
+    // dispatch itself adds no allocation and no dwords (the counting mock uses the synthetic clock).
+    CHECK(engine.cache_stats().allocations == 27);
     CHECK(stats.dwords == 156 && stats.ibs == 1);
     std::cout << engine.cache_stats().allocations << ' ' << stats.dwords << ' ' << stats.ibs << '\n';
 }
