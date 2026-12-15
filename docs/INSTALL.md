@@ -159,6 +159,10 @@ K273_ROOT_PART=linux_data PIANO_GPU=2 PIANO_RESET_AFTER=900 bash tooling/repro/f
 
 `fastboot boot` 只把镜像载入内存，**不写任何分区**（SKILL §4）：
 
+0. `python3 tooling/repro/detect-unit.py --getprop getprop.txt --meminfo meminfo.txt`（只读：序列号和 getvar 取自
+   `fastboot devices` 列出的那一台，getprop/meminfo 从 Android 中保存；写出 `out/profiles/SERIAL.json`，即后续各步读取的本机布局
+   档案），再运行 `python3 tooling/identity/gen-unit-identity.py ~/.config/piano/SERIAL/mac-identity.toml`（为本机生成新的 Mac
+   身份；不打印、不覆盖）。新设备不需要任何维护者变量：`tooling/persist/test-new-unit-no-env.py` 在全部未设置的情况下走通这一路径；
 1. `python3 tooling/persist/maint-session.py --serial SERIAL abl-check`（只读；SERIAL 取自 `fastboot devices`，也可写入
    `~/.config/piano/env` 的 `PIANO_SERIAL`；没有序列号时真实运行会直接停止）；
 2. `python3 tooling/native/usb-console.py --capture 960`（通过 USB 获取内核日志）；

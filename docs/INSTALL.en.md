@@ -175,6 +175,11 @@ Then the three image checks (`check-piano-bootargs-kc.py`, `check-ram-window.py`
 
 `fastboot boot` loads the image into memory and writes **no partition** (SKILL §4):
 
+0. `python3 tooling/repro/detect-unit.py --getprop getprop.txt --meminfo meminfo.txt` (read only: the serial and getvar come
+   from the one unit `fastboot devices` lists, getprop/meminfo are saved from Android; it writes `out/profiles/SERIAL.json`, the
+   unit layout profile every later step reads), then `python3 tooling/identity/gen-unit-identity.py
+   ~/.config/piano/SERIAL/mac-identity.toml` (this unit's own new Mac identity; never printed, never overwritten). No
+   maintainer variable is needed for a new unit: `tooling/persist/test-new-unit-no-env.py` runs this path with none set;
 1. `python3 tooling/persist/maint-session.py --serial SERIAL abl-check` (read only; SERIAL is what `fastboot devices` lists, or
    `PIANO_SERIAL` in `~/.config/piano/env`; without a serial a real run stops at once);
 2. `python3 tooling/native/usb-console.py --capture 960` (the kernel log over USB);

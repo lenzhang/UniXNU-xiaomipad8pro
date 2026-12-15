@@ -57,7 +57,8 @@ with Night Shift routing and native panel sleep off. Display, EFI memory, batter
   [E1 720p/1080p scaling and Apple 27.3 E2 contract analysis](video-encode-e2-analysis.md)
   (E1 30 fps RAM observe ready; E2 implementation image HOLD), and [4K VideoToolbox qualification](video-4k-qualification.md).
 - **Networking and USB.** [Wi-Fi menu](wifi-menu.md), [Wi-Fi toggle and rejoin](wifi-toggle-rejoin.md),
-  [WCN7860 Wi-Fi / Bluetooth coexistence](wifi-bt-coex.md), [B9 A2DP / HFP / SCO analysis](bluetooth-audio-analysis.md),
+  [WCN7860 Wi-Fi / Bluetooth coexistence](wifi-bt-coex.md), [AWDL on PianoWifi](wifi-awdl.md),
+  [B9 A2DP / HFP / SCO analysis](bluetooth-audio-analysis.md),
   [USB debug network TX flow control](usb-net-reset.md)
   and [USB host2 integration and Phase U qualification](usb-host2-qualification.md).
 - **Background services.** [BTM1 27.3 background-item notification analysis](btm-background-items-analysis.md)
