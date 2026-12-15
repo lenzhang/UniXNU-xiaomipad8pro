@@ -7,6 +7,13 @@ nor a Vulkan runtime. The mock validates packets, referenced GPU ranges and
 fence writeback. The Apple Metal reference tests separately run the same MSL
 fixtures on the Mac GPU and compare their results with CPU calculations.
 
+The Direct blit encoder generates mipmaps for single-sample 2D and 2D-array
+color textures. The copy engine has no scaled path, so the encoder uses
+ordered compute dispatches with a dependency between levels. Linear surfaces
+use a word-packed kernel. Tiled surfaces use single-level texture views and
+a clamped linear sampler, including the linear tail. Both paths filter sRGB
+in linear light and keep alpha linear. A single level needs no work.
+
 ## Build and run on the Mac host
 
 Use Apple Silicon with Xcode and its Metal toolchain, Ninja, Python, Bison 3,
