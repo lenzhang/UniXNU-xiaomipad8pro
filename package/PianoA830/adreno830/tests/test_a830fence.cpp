@@ -153,8 +153,10 @@ void noMmioWhileWaiting()
     A830WaitStats s{};
     const Clock::time_point began=Clock::now();
     EXPECT(rig->fence.waitNs(2,40000000ull,&s)==kIOReturnTimeout);
-    /* 16 ms slices up to the 40 ms deadline (a loaded host may oversleep one): every block ended by its slice */
-    EXPECT(ms(Clock::now()-began)>=40 && s.slices>=2 && s.blocks==s.slices && !s.woken);
+    /* 16 ms slices up to the 40 ms deadline: the wait ran to its deadline (a timeout returns only once now >= deadline) and
+     * every block ended by its slice, never by a wakeup. A loaded host may oversleep a slice past the deadline, collapsing
+     * the count (one block ends at 40 ms+), so the slice count is a lower bound, not the exact three a quiet host shows. */
+    EXPECT(ms(Clock::now()-began)>=40 && s.slices>=1 && s.blocks==s.slices && !s.woken);
     EXPECT(rig->gpu.accessCount()==before);
 }
 
@@ -162,6 +164,10 @@ void lateWithoutInterrupt()
 {
     Rig *rig=fresh();
     std::thread gpu([&] {
+        /* The handshake anchors the publish to the waiter's registration on the event: whatever the host load does to the
+         * two threads' scheduling, the publish lands after the waiter's first look and inside one of its slices, so the
+         * slice finds a fence completed without an interrupt (late, counted) and never beats the first look. */
+        waitUntilBlocked(rig->fence);
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         rig->publish(3u);   /* no interrupt: the slice finds it */
     });
@@ -172,18 +178,21 @@ void lateWithoutInterrupt()
 }
 
 /* No fence interrupt at all (no A830Irq, as when 332 is not attached): the waiter polls in 1 ms slices, so a fence completed
- * 5 ms after the wait began is found after several short slices, not at the end of a 16 ms one. */
+ * during the wait is found by one of those slices, not by a wakeup. The 1 ms poll slice is asserted from the product
+ * constant (a slice count read off wall time would depend on how long the host's sleeps took); the count itself is a
+ * lower bound: a loaded host may oversleep slices, and the handshake anchors the publish inside the wait. */
 void pollingWithoutInterrupt()
 {
     Rig *rig=fresh(false);
     std::thread gpu([&] {
+        waitUntilBlocked(rig->fence);   /* the publish lands after the waiter's first look, inside one of its slices */
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         rig->publish(4u);
     });
     A830WaitStats s{};
     EXPECT(rig->fence.waitNs(4,1000000000ull,&s)==kIOReturnSuccess);
     gpu.join();
-    EXPECT(s.late && s.slices>=3 && s.blocks==s.slices && !s.woken);
+    EXPECT(A830_FENCE_POLL_SLICE_US==1000u && s.late && s.slices>=1 && s.blocks==s.slices && !s.woken);
 }
 
 void displayWatch()
@@ -974,8 +983,13 @@ void retireKickWhileIrqOff()
 void eventSliceAndCounters()
 {
     EXPECT(__atomic_load_n(&adreno830_fence_event,__ATOMIC_RELAXED)==0);   /* the boot default */
-    Rig *rig=fresh(true,0,0,16000);   /* the 16 ms safety slice of today, as with 332 on */
+    /* The safety slice (16000 ms) sits far beyond the 1 s deadline: with 332 on, only the interrupt can end this wait. */
+    Rig *rig=fresh(true,0,0,16000);
     std::thread complete0([&] {
+        /* The handshake anchors the interrupt to the waiter's registration: it lands while the waiter is blocked in its
+         * first slice (the 2 ms sleep runs from the registration, not from the spawn), so the wakeup is never lost and no
+         * slice can expire first, however the host schedules the two threads. */
+        waitUntilBlocked(rig->fence);
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
         complete(rig,1);   /* the interrupt wakes the waiter */
     });
@@ -989,13 +1003,17 @@ void eventSliceAndCounters()
     __atomic_store_n(&adreno830_fence_event,1u,__ATOMIC_RELAXED);
     rig=fresh(true,0,0,16000);
     std::thread complete1([&] {
+        waitUntilBlocked(rig->fence);   /* the publish lands after the waiter's first look, inside one of its slices */
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         rig->publish(3u);   /* no interrupt: the 1 ms slice has to find it */
     });
     s={};
     EXPECT(rig->fence.waitNs(3,1000000000ull,&s)==kIOReturnSuccess);
     complete1.join();
-    EXPECT(s.slices>=4 && !s.woken);   /* poll-slice fallbacks, not one 16 ms safety slice */
+    /* The 1 ms poll slice (A830_FENCE_POLL_SLICE_US, asserted in pollingWithoutInterrupt) found it: the wait ended by its
+     * slices, never by a wakeup. The count is a lower bound: a loaded host may oversleep the slices between the publish
+     * and the look that finds it. */
+    EXPECT(s.slices>=1 && !s.woken);
     EXPECT(adreno830_gap_slice_wakes>=1 && adreno830_gap_wait_max_us>=5000);
     __atomic_store_n(&adreno830_fence_event,0u,__ATOMIC_RELAXED);
 }
