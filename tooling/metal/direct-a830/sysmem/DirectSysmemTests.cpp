@@ -327,7 +327,8 @@ private:
     {
         for (uint32_t id = 0; id <= stencil_id; ++id) {
             const auto& att = attachment(pass, id);
-            const auto surface = att ? att->backing : Surface{};
+            const auto& view = id == depth_id && !att ? pass.stencil : att;
+            const auto surface = view ? view->backing : Surface{};
             const auto pitch = id < depth_id ? REG_A6XX_RB_MRT_PITCH(id) :
                                id == depth_id ? REG_A6XX_RB_DEPTH_BUFFER_PITCH : REG_A6XX_RB_STENCIL_BUFFER_PITCH;
             require(reg(pitch) * 64 == surface.row_pitch && uint64_t(reg(pitch + 1)) * 64 == surface.layer_stride &&
@@ -343,8 +344,8 @@ private:
                     require(reg64(REG_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(id)) == 0 &&
                             reg(REG_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(id) + 2) == 0, "inactive MRT flags");
             } else if (id == depth_id) {
-                const auto info = att ? 0x64u | (compressed(id) ? 0x80 : 0) : 0;
-                require(reg(pitch - 1) == info && reg(REG_A8XX_GRAS_SU_DEPTH_BUFFER_INFO) == (att ? 4u : 0u),
+                const auto info = view ? 0x64u | (compressed(id) ? 0x80 : 0) : 0;
+                require(reg(pitch - 1) == info && reg(REG_A8XX_GRAS_SU_DEPTH_BUFFER_INFO) == (view ? 4u : 0u),
                         "D32 attachment format");
                 if (att)
                     verify_flags(REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, id);
@@ -954,6 +955,10 @@ int main()
         simulate(scanout());
         scanout_draw();
         simulate(layered());
+        auto stencil_only = layered();
+        stencil_only.pass.depth.reset();
+        stencil_only.resources.depth_flags.reset();
+        simulate(stencil_only);
         simulate(layered(2, false));
         simulate(layered(4));
         all_mrts();

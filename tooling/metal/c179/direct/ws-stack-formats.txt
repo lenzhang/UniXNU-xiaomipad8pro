@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT
+# Metal pixel formats required by the WindowServer and RenderBox stack.
+253 # Stencil8
+260 # Depth32Float_Stencil8

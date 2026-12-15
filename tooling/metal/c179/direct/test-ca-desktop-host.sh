@@ -67,6 +67,13 @@ for variant; do
     rc=$?
     reason=
     unsupported=$(grep -c 'native-metal direct: unsupported\|census-first unanswered' "$log")
+    formats=$(sed -En 's/.*unsupported pixel format ([0-9]+) .*/\1/p' "$log" |
+        sort -n | uniq -c | awk '{printf " %s=%s", $2, $1}')
+    echo "formats-unsupported:$formats"
+    shipping_formats=$(awk '
+        NR == FNR { if ($1 ~ /^[0-9]+$/) shipping[$1] = 1; next }
+        { for (i = 1; i <= NF; i++) { split($i, format, "="); if (format[1] in shipping) printf " %s", $i } }
+        ' "$here/ws-stack-formats.txt" <<< "$formats")
     cberr=$(sed -n 's/.*command_buffer_errors=\([0-9]*\).*/\1/p' "$log" | tail -1)
     plerr=$(sed -n 's/.*pipeline_errors=\([0-9]*\).*/\1/p' "$log" | tail -1)
     draws=$(sed -n 's/^host_stats .* draws=\([0-9]*\).*/\1/p' "$log" | tail -1)
@@ -75,11 +82,13 @@ for variant; do
     if [ "$variant" = selectors ]; then
         missing=$(sed -n 's/^selectors rows=.* missing=\([0-9]*\).*/\1/p' "$log")
         [ "$rc" = 0 ] && [ "${missing:-x}" = 0 ] || reason="${missing:-?} WindowServer-stack selectors missing: $(grep -m1 -E '^selector-missing|FAIL|Terminating' "$log" | cut -c1-200)"
+        if [ -n "$shipping_formats" ]; then reason="unsupported WindowServer-stack formats:$shipping_formats"; fi
         echo "$variant: rc=$rc $(grep -m1 '^selectors rows=' "$log")"
         [ -z "$reason" ] || [ -n "$first_fail" ] || first_fail="$variant: $reason"
         continue
     fi
-    if [ "$rc" != 0 ]; then reason="exit $rc: $(grep -m1 -E 'Terminating|abort|reason|invalid descriptor|FAIL' "$log" | cut -c1-200)"
+    if [ -n "$shipping_formats" ]; then reason="unsupported WindowServer-stack formats:$shipping_formats"
+    elif [ "$rc" != 0 ]; then reason="exit $rc: $(grep -m1 -E 'Terminating|abort|reason|invalid descriptor|FAIL' "$log" | cut -c1-200)"
     elif [ "$unsupported" != 0 ]; then reason="$unsupported unsupported: $(grep -m1 'native-metal direct: unsupported' "$log")"
     elif [ "${cberr:-x}" != 0 ] || [ "${plerr:-x}" != 0 ] || [ "$caerr" != 0 ]; then reason="errors: command_buffer=${cberr:-?} pipeline=${plerr:-?} ca=$caerr"
     elif [ "$status" != OK ]; then reason="frame status ${status:-missing}"
