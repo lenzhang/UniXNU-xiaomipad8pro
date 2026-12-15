@@ -5,6 +5,16 @@
 namespace piano::a830::tex {
 enum class Aspect { all, depth, stencil };
 
+constexpr bool xr_srgb(Format f)
+{
+    return f == Format::bgr10_xr_srgb || f == Format::bgra10_xr_srgb;
+}
+
+// Materialize every mip before the sampler applies spatial or mip filtering.
+TextureLayout xr_linear_layout(const TextureLayout& source);
+void linearize_xr(const TextureLayout& source, const std::byte* raw,
+                  const TextureLayout& destination, std::byte* linear);
+
 // x, y and row counts below are in blocks. Offsets and strides are in bytes.
 struct Transfer {
     struct Plane {

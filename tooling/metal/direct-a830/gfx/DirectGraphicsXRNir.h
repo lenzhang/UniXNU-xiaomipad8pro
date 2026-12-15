@@ -34,8 +34,9 @@ gfx_decode_xr(nir_builder *b, nir_def *value, enum gfx_xr_class format, bool gat
     return nir_f2fN(b, color, value->bit_size);
 }
 
-// UNORM interpolation commutes with the XR affine map. Decode at the
-// texture instruction so user math, including conversion to half, sees XR.
+// The affine XR transform commutes with interpolation. Direct binds
+// predecoded RGBA16Float for filterable extended-sRGB images. Raw loads
+// (including texel buffers) still require the transfer function here.
 static inline void
 gfx_decode_xr_texture(nir_builder *b, nir_tex_instr *tex, enum gfx_xr_class format)
 {
