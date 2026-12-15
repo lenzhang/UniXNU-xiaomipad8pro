@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -445,6 +446,66 @@ void child_warm_cache(const fs::path& metallib_path)
     CHECK(engine.wait(fence));
 }
 
+void child_paths(const fs::path& root, const fs::path& spv_path, const std::string& key)
+{
+    const auto spv = read_spirv(spv_path);
+    const auto dir = root / "captures";
+    const auto outside = root / "outside";
+    fs::create_directories(dir);
+    fs::create_directories(outside);
+    fs::current_path(root);
+    const auto sentinel = outside / "sentinel";
+    std::ofstream(sentinel) << "unchanged";
+    const auto pid = std::to_string(getpid());
+    const auto isa_tmp = dir / ("." + key + ".isa.tmp." + pid + ".1");
+    const auto rd_tmp = dir / ("." + pid + "-00000.rd.tmp");
+    const auto index = dir / "index.tsv";
+    fs::create_symlink(sentinel, isa_tmp);
+    fs::create_symlink(sentinel, rd_tmp);
+
+    Engine engine(Backend::mock);
+    auto a = engine.allocate(256), b = engine.allocate(256), out = engine.allocate(256);
+    const std::array<Binding, 3> bindings{{{0, a, 0, 256}, {1, b, 0, 256}, {2, out, 0, 256}}};
+    auto run = [&] {
+        auto pipe = engine.compile(spv);
+        CHECK(engine.wait(engine.dispatch(pipe, bindings, {1, 1, 1})));
+        CHECK(read_text(sentinel) == "unchanged");
+    };
+    run();
+    CHECK(!fs::exists(index) && fs::is_symlink(isa_tmp) && fs::is_symlink(rd_tmp));
+    fs::remove(isa_tmp);
+    fs::remove(rd_tmp);
+
+    // Both hooks must retain the original directory and retry failed writes.
+    fs::current_path(outside);
+    CHECK(setenv("PIANO_DIRECT_DUMP_ISA", outside.c_str(), 1) == 0);
+    CHECK(setenv("PIANO_DIRECT_RD_DUMP", outside.c_str(), 1) == 0);
+    fs::create_symlink(sentinel, index);
+    run();
+    fs::remove(index);
+    fs::create_hard_link(sentinel, index);
+    run();
+    fs::remove(index);
+    run();
+    CHECK(read_text(index).find(key + "\t") != std::string::npos);
+    CHECK(fs::is_regular_file(dir / (key + ".isa")));
+    CHECK(fs::is_regular_file(dir / (key + ".stats")));
+    CHECK(decode_rd_cmdstream(parse_rd_file(dir / (pid + "-00002.rd")), 0).exec_cs == 1);
+    fs::rename(dir, root / "saved");
+    fs::create_directory_symlink(outside, dir);
+    run();
+    CHECK(list_files(outside).size() == 1);
+}
+
+void child_concurrent(const fs::path& metallib_path)
+{
+    std::vector<std::future<void>> workers;
+    for (unsigned i = 0; i < 6; ++i)
+        workers.push_back(std::async(std::launch::async, child_warm_cache, metallib_path));
+    for (auto& worker : workers)
+        worker.get();
+}
+
 void verify_index_and_isa(const fs::path& isa_dir, std::set<std::string>& out_keys,
                           std::map<std::string, std::string>& key_to_local)
 {
@@ -639,6 +700,30 @@ void orchestrate(const char* exe, const fs::path& metallib_path, const fs::path&
     maybe_run_cffdump(rd0_path);
     maybe_run_cffdump(rd1_path);
 
+    const auto key_pos = rd1.test_marker.find("keys=");
+    CHECK(key_pos != std::string::npos);
+    const auto spv_key = rd1.test_marker.substr(key_pos + 5);
+    CHECK(isa_keys.contains(spv_key));
+    CHECK(spawn_self(exe, {"child-paths", (root / "paths").string(), spv_path.string(), spv_key},
+                     {{"PIANO_DIRECT_SHADER_CACHE", "0"}, {"PIANO_DIRECT_DUMP_ISA", "captures"},
+                      {"PIANO_DIRECT_RD_DUMP", "captures"}}, clean_env) == 0);
+
+    const auto concurrent = root / "concurrent";
+    CHECK(spawn_self(exe, {"child-concurrent", metallib_path.string()},
+                     {{"PIANO_DIRECT_SHADER_CACHE", "0"},
+                      {"PIANO_DIRECT_DUMP_ISA", (concurrent / "isa").string()},
+                      {"PIANO_DIRECT_RD_DUMP", (concurrent / "rd").string()}}, clean_env) == 0);
+    std::set<std::string> concurrent_keys;
+    std::map<std::string, std::string> concurrent_locals;
+    verify_index_and_isa(concurrent / "isa", concurrent_keys, concurrent_locals);
+    const auto concurrent_files = list_files(concurrent / "rd");
+    CHECK(concurrent_files.size() == 6);
+    for (const auto& path : concurrent_files) {
+        auto rd = parse_rd_file(path);
+        CHECK(rd.cmdstreams.size() == 1 && decode_rd_cmdstream(rd, 0).exec_cs == 1);
+        CHECK(concurrent_keys.contains(rd.test_marker.substr(rd.test_marker.find("keys=") + 5)));
+    }
+
     // 3. RD size cap stops cleanly (1 MiB cap with 640 KiB incompressible submits -> 1 file, <= 1 MiB, valid IB2 preamble).
     const fs::path rd_cap_dir = root / "rd_cap";
     const fs::path cap_meta = root / "cap.meta";
@@ -726,6 +811,12 @@ int main(int argc, char** argv)
         } else if (mode == "child-rd-cap") {
             CHECK(argc == 4);
             child_rd_cap(argv[2], argv[3]);
+        } else if (mode == "child-paths") {
+            CHECK(argc == 5);
+            child_paths(argv[2], argv[3], argv[4]);
+        } else if (mode == "child-concurrent") {
+            CHECK(argc == 3);
+            child_concurrent(argv[2]);
         } else if (mode == "child-warm") {
             CHECK(argc == 3);
             child_warm_cache(argv[2]);

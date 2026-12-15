@@ -10,6 +10,7 @@
 #include "DirectRdDump.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
@@ -22,14 +23,13 @@
 
 enum { PIANO_DIRECT_RD_DEFAULT_MAX_MB = 512 };
 
-static const char *rd_dir_path;
+static char rd_dir_path[PATH_MAX];
 static uint64_t rd_max_bytes = (uint64_t)PIANO_DIRECT_RD_DEFAULT_MAX_MB << 20;
 static pthread_once_t rd_env_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t rd_mutex = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t rd_total_bytes;
 static uint32_t rd_submit_seq;
 static bool rd_capped;
-static bool rd_dir_ready;
 
 static uint64_t
 parse_max_mb(const char *value)
@@ -50,8 +50,7 @@ static void
 rd_env_init_once(void)
 {
    const char *dir = getenv("PIANO_DIRECT_RD_DUMP");
-   if (dir && *dir) {
-      rd_dir_path = dir;
+   if (piano_capture_path(rd_dir_path, dir)) {
       rd_max_bytes = parse_max_mb(getenv("PIANO_DIRECT_RD_DUMP_MAX_MB"));
    }
 }
@@ -60,28 +59,59 @@ bool
 piano_direct_rd_enabled(void)
 {
    pthread_once(&rd_env_once, rd_env_init_once);
-   return rd_dir_path != NULL;
+   return rd_dir_path[0] != 0;
 }
 
-static bool
-ensure_directory(const char *path)
+bool
+piano_capture_path(char path[PATH_MAX], const char *dir)
 {
-   if (!path || !*path)
+   if (!dir || !*dir)
       return false;
-   char buf[PATH_MAX];
-   const size_t len = strlen(path);
-   if (len >= sizeof(buf))
+   /* Freeze relative paths before a later chdir or environment replacement.
+    * Reject parent components before creating any part of the tree. */
+   for (const char *p = dir; *p; ++p)
+      if ((p == dir || p[-1] == '/') && p[0] == '.' && p[1] == '.' &&
+          (!p[2] || p[2] == '/'))
+         return false;
+   char cwd[PATH_MAX];
+   if (*dir != '/' && !getcwd(cwd, sizeof(cwd)))
       return false;
-   memcpy(buf, path, len + 1);
-   for (char *p = buf + 1; *p; ++p) {
-      if (*p == '/') {
-         *p = '\0';
-         if (mkdir(buf, 0755) != 0 && errno != EEXIST)
-            return false;
-         *p = '/';
-      }
+   /* Darwin's system aliases. Do not follow user-controlled symlinks. */
+   const bool alias = !strncmp(dir, "/tmp/", 5) || !strncmp(dir, "/var/", 5) ||
+                      !strcmp(dir, "/tmp") || !strcmp(dir, "/var");
+   int n = *dir == '/' ? snprintf(path, PATH_MAX, "%s%s", alias ? "/private" : "", dir)
+                       : snprintf(path, PATH_MAX, "%s/%s", cwd, dir);
+   if (n <= 0 || n >= PATH_MAX) {
+      path[0] = 0;
+      return false;
    }
-   return mkdir(buf, 0755) == 0 || errno == EEXIST;
+   return true;
+}
+
+int
+piano_capture_open_dir(const char *path)
+{
+   const int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+   int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY);
+   if (fd >= 0 || errno != ENOENT)
+      return fd;
+
+   char buf[PATH_MAX];
+   if (strlcpy(buf, path, sizeof(buf)) >= sizeof(buf))
+      return -1;
+   fd = open("/", flags);
+   char *cursor = buf, *part;
+   while (fd >= 0 && (part = strsep(&cursor, "/"))) {
+      if (!*part || !strcmp(part, "."))
+         continue;
+      int child = openat(fd, part, flags);
+      if (child < 0 && errno == ENOENT &&
+          (mkdirat(fd, part, 0700) == 0 || errno == EEXIST))
+         child = openat(fd, part, flags);
+      close(fd);
+      fd = child;
+   }
+   return fd;
 }
 
 struct piano_rd_stream {
@@ -159,28 +189,26 @@ piano_direct_rd_dump_submit(uint64_t chip_id,
       pthread_mutex_unlock(&rd_mutex);
       return false;
    }
-   if (!rd_dir_ready) {
-      if (!ensure_directory(rd_dir_path)) {
-         pthread_mutex_unlock(&rd_mutex);
-         return false;
-      }
-      rd_dir_ready = true;
-   }
-
-   const long pid = (long)getpid();
-   const uint32_t seq = rd_submit_seq;
-   char final_path[PATH_MAX], tmp_path[PATH_MAX];
-   if (snprintf(final_path, sizeof(final_path), "%s/%ld-%05u.rd", rd_dir_path, pid, seq) >= (int)sizeof(final_path) ||
-       snprintf(tmp_path, sizeof(tmp_path), "%s/.%ld-%05u.rd.tmp", rd_dir_path, pid, seq) >= (int)sizeof(tmp_path)) {
+   const int dir = piano_capture_open_dir(rd_dir_path);
+   if (dir < 0) {
       pthread_mutex_unlock(&rd_mutex);
       return false;
    }
 
+   char final_path[64], tmp_path[80];
+   snprintf(final_path, sizeof(final_path), "%ld-%05u.rd", (long)getpid(), rd_submit_seq);
+   snprintf(tmp_path, sizeof(tmp_path), ".%s.tmp", final_path);
+   const int fd = openat(dir, tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
    struct piano_rd_stream out = {
-      .file = gzopen(tmp_path, "wb"),
+      .file = fd < 0 ? NULL : gzdopen(fd, "wb"),
       .budget = rd_max_bytes - rd_total_bytes,
    };
    if (!out.file) {
+      if (fd >= 0) {
+         close(fd);
+         unlinkat(dir, tmp_path, 0);
+      }
+      close(dir);
       pthread_mutex_unlock(&rd_mutex);
       return false;
    }
@@ -225,10 +253,10 @@ piano_direct_rd_dump_submit(uint64_t chip_id,
    bool committed = false;
    if (!out.capped && !out.failed) {
       struct stat st;
-      if (stat(tmp_path, &st) == 0 && st.st_size >= 0) {
+      if (fstatat(dir, tmp_path, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
          const uint64_t file_bytes = (uint64_t)st.st_size;
          if (file_bytes <= out.budget) {
-            if (rename(tmp_path, final_path) == 0) {
+            if (renameat(dir, tmp_path, dir, final_path) == 0) {
                rd_total_bytes += file_bytes;
                ++rd_submit_seq;
                committed = true;
@@ -245,7 +273,7 @@ piano_direct_rd_dump_submit(uint64_t chip_id,
    }
 
    if (!committed) {
-      unlink(tmp_path);
+      unlinkat(dir, tmp_path, 0);
       if (out.capped) {
          rd_capped = true;
          fprintf(stderr, "direct-rd-dump: reached %" PRIu64 " MiB cap after %u submit(s)\n",
@@ -253,6 +281,7 @@ piano_direct_rd_dump_submit(uint64_t chip_id,
       }
    }
 
+   close(dir);
    pthread_mutex_unlock(&rd_mutex);
    return committed;
 }

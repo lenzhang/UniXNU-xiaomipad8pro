@@ -9,6 +9,7 @@
  */
 #pragma once
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -64,6 +65,10 @@ struct piano_rd_cmdstream {
    uint64_t iova;
    uint32_t dwords;
 };
+
+/* Copy the configured path once. The caller closes each returned directory. */
+bool piano_capture_path(char path[PATH_MAX], const char *dir);
+int piano_capture_open_dir(const char *path);
 
 /* Returns true when PIANO_DIRECT_RD_DUMP is set to a non-empty directory. */
 bool piano_direct_rd_enabled(void);
