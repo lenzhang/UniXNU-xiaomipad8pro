@@ -3208,12 +3208,16 @@ static int32_t socFall(uint64_t ms) { return ms < 500 ? 35 : ms < 1500 ? 29 : ms
   CHECK(chargerCapabilityMw(false, 9000, 3000, 9000, 1000) == 9000);                   // a stale contract: the ICL figure only
   CHECK(chargerCapabilityMw(true, 9000, 3000, 3900, 3000) == 27000 && chargerCapabilityMw(false, 0, 0, 3900, 3000) == 0);   // no VBUS
   CHECK(chargerCapabilityMw(true, 21000, 5000, 21000, 10000) == 210000);
-  // the floor: ac-strong with High Power (Automatic only with autoToo), battery-high; never ac-weak, battery-auto, low-power
+  // the floor: ac-strong with High Power (Automatic only with autoToo), ac-weak with High Power (the GPU's rule), battery-high;
+  // never Automatic + ac-weak (no High Power leg), battery-auto, low-power, battery-low, or a floor switch of 0
   CHECK(perfFloorKhz(1, 1958, 1555, PowerState::acStrong, true) == 1958000 && perfFloorKhz(0, 1958, 1555, PowerState::acStrong, true) == 1555000);
   CHECK(perfFloorKhz(1, 1958, 1555, PowerState::batteryHigh, true) == 1958000);
   CHECK(!perfFloorKhz(1, 1958, 1555, PowerState::acStrong, false) && perfFloorKhz(1, 1958, 1555, PowerState::acStrong, false, true) == 1958000);
-  CHECK(!perfFloorKhz(1, 1958, 1555, PowerState::acWeak, true) && !perfFloorKhz(1, 1958, 1555, PowerState::batteryAuto, false) &&
-        !perfFloorKhz(1, 1958, 1555, PowerState::lowPower, true) && !perfFloorKhz(1, 0, 1555, PowerState::batteryHigh, true));
+  CHECK(perfFloorKhz(1, 1958, 1555, PowerState::acWeak, true) == 1958000 && perfFloorKhz(0, 1958, 1555, PowerState::acWeak, true) == 1555000);
+  CHECK(!perfFloorKhz(1, 1958, 1555, PowerState::acWeak, false) && !perfFloorKhz(1, 1958, 1555, PowerState::acWeak, false, true) &&
+        !perfFloorKhz(1, 1958, 1555, PowerState::batteryAuto, false) &&
+        !perfFloorKhz(1, 1958, 1555, PowerState::lowPower, true) && !perfFloorKhz(1, 0, 1555, PowerState::batteryHigh, true) &&
+        !perfFloorKhz(1, 1958, 1555, PowerState::batteryLow, true, true));
   CHECK(kAcFloorMaxMhz == 3072);
   // the Low Power cap: low-power only
   CHECK(lowPowerCapMhz(1, 1958, 1555, PowerState::lowPower) == 1958 && lowPowerCapMhz(0, 1958, 1555, PowerState::lowPower) == 1555);
@@ -3247,11 +3251,15 @@ static int32_t socFall(uint64_t ms) { return ms < 500 ? 35 : ms < 1500 ? 29 : ms
     auto &e = *eStorage;
     e.cluster = 0;
     CHECK(runAt(e, kT0) == 1555200);
-    // ac-weak (the battery-balance latch dropped): no floor; dropped at 500 ms: the floor goes; released at 500 ms: it comes
+    // ac-weak with High Power (the battery-balance latch dropped): the floor too (the GPU's rule, cpu0-5 1555.2)
     auto wStorage = std::make_unique<Opt>(hp);
     auto &w = *wStorage;
     w.released = false;
-    CHECK(runStateAtT0(w) == PowerState::acWeak && runAt(w, kT0) == 1017600);
+    CHECK(runStateAtT0(w) == PowerState::acWeak && runAt(w, kT0) == 1958400);
+    w.cluster = 0;
+    CHECK(runAt(w, kT0) == 1555200);
+    w.cluster = 1;
+    // dropped at 500 ms: the floor goes; released at 500 ms: it comes
     w.released = true;
     w.released2 = false;
     w.releasedSwitchMs = 500;
@@ -3378,8 +3386,8 @@ static int32_t socFall(uint64_t ms) { return ms < 500 ? 35 : ms < 1500 ? 29 : ms
         CHECK(launchsim::sameTrace(run(a), run(b)));                     // switches 0
         a.acFloorMhz = 1958;
         a.lpmCapMhz = 1958;
-        const bool changes = v == 0 || v == 1 || v == 4 || v == 5;       // ac-strong (both modes), battery-high, low-power
-        if (!changes) CHECK(launchsim::sameTrace(run(a), run(b)));     // ac-weak, battery-auto: today's
+        const bool changes = v == 0 || v == 1 || v == 4 || v == 5;       // ac-strong (both modes), ac-weak + High Power, battery-high, low-power
+        if (!changes) CHECK(launchsim::sameTrace(run(a), run(b)));     // battery-auto (Automatic + ac-weak), Automatic + ac-strong: today's
       }
   testBatteryStrict();
   testBalanceGate();

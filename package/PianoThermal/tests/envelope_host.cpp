@@ -460,9 +460,13 @@ static CycleResult runCoolRecoveryCycle(const ClusterTrips &trips)
   CHECK(batteryDemoted(PowerState::batteryHigh, BatteryHeat::warm) == PowerState::batteryAuto);
   CHECK(batteryDemoted(PowerState::lowPower, BatteryHeat::hot) == PowerState::lowPower);
   CHECK(batteryDemoted(PowerState::batteryLow, BatteryHeat::critical) == PowerState::batteryLow);
-  CHECK(perfFloorKhz(1, 1958, 1555, batteryDemoted(PowerState::acStrong, BatteryHeat::warm), true, true) == 0);
-  CHECK(perfFloorKhz(1, 1958, 1555, batteryDemoted(PowerState::batteryHigh, BatteryHeat::warm), true, true) == 0);
+  // warm and above: the call sites pass the High Power leg off, so no floor
+  CHECK(perfFloorKhz(1, 1958, 1555, batteryDemoted(PowerState::acStrong, BatteryHeat::warm), false, true) == 0);
+  CHECK(perfFloorKhz(1, 1958, 1555, batteryDemoted(PowerState::batteryHigh, BatteryHeat::warm), false, true) == 0);
   CHECK(perfFloorKhz(1, 1958, 1555, batteryDemoted(PowerState::acStrong, BatteryHeat::normal), true, true) == 1958000);
+  // the guard off: ac-weak + High Power floors (the GPU's rule); a demoted ac-weak (warm) does not
+  CHECK(perfFloorKhz(1, 1958, 1555, PowerState::acWeak, true, true) == 1958000);
+  CHECK(perfFloorKhz(1, 1958, 1555, batteryDemoted(PowerState::acStrong, BatteryHeat::warm), false, true) == 0);
   CHECK(!batteryHoldsBoosts(BatteryHeat::warm) && batteryHoldsBoosts(BatteryHeat::hot) && batteryHoldsBoosts(BatteryHeat::critical));
   CHECK(batteryCapMhz(1, BatteryHeat::warm, 1958, 1555, 1958, 1785) == 0);
   CHECK(batteryCapMhz(1, BatteryHeat::hot, 1958, 1555, 1958, 1785) == 1958 && batteryCapMhz(0, BatteryHeat::hot, 1958, 1555, 1958, 1785) == 1555);
@@ -528,7 +532,7 @@ inline Result run(unsigned c, const Scenario &p)
     const uint32_t stepKhz = sl.stepKhz;
     uint32_t perfKhz = stepKhz ? stepKhz : capKhz(c ? 4320 : 3532);
     if (capKhz(fb.capMhz) > perfKhz) perfKhz = capKhz(fb.capMhz);
-    const uint32_t floorKhz = perfFloorKhz(c, 1958, 1555, ps, p.highPower, true);
+    const uint32_t floorKhz = perfFloorKhz(c, 1958, 1555, ps, p.highPower && heat == BatteryHeat::normal, true);
     g.setBoostFloor(fb.floorKhz > floorKhz ? fb.floorKhz : floorKhz);
     g.setDownTicks(downTicksFor(100, 20));
     g.setRuntimeCaps(false, 0, perfKhz, true);
@@ -638,13 +642,15 @@ inline ThermalInput hotEvery(uint64_t ms)   // the junction at its 95 C trip for
     // the lower power states keep their own: Low Power / battery-low stay at the ceiling, the governor stays the governor
     if (gpuPowerState(s) != GpuPowerState::floor) CHECK(warm == gpuPowerState(s));
     for (const BatteryHeat h : {BatteryHeat::normal, BatteryHeat::warm, BatteryHeat::hot, BatteryHeat::critical}) {
-      // the CPU floor (perfFloorKhz on the demoted state) and the GPU floor are on together or off together
+      // the CPU floor (perfFloorKhz on the demoted state) and the GPU floor are on together or off together, in both Energy Modes:
+      // the CPU call sites pass the High Power leg off when the guard holds the battery warm or hotter
       const PowerState d = batteryDemoted(s, h);
-      const bool cpuFloor = perfFloorKhz(1, 1958, 1555, d, false, true) != 0;
-      const bool gpuFloor = gpuPowerStateGuarded(s, h) == GpuPowerState::floor;
+      const bool hp = h == BatteryHeat::normal;
+      const bool cpuFloor = perfFloorKhz(1, 1958, 1555, d, hp, true) != 0;
+      const bool gpuFloor = gpuPowerStateGuarded(s, h, hp) == GpuPowerState::floor;
       CHECK(cpuFloor == gpuFloor);
       // never a floor and never more than the governor from warm up
-      if (h != BatteryHeat::normal) CHECK(!gpuFloor);
+      if (h != BatteryHeat::normal) CHECK(!gpuFloor && !cpuFloor);
     }
   }
   CHECK(gpuPowerStateGuarded(PowerState::acStrong, BatteryHeat::normal) == GpuPowerState::floor);
@@ -686,6 +692,7 @@ inline ThermalInput hotEvery(uint64_t ms)   // the junction at its 95 C trip for
     CHECK(darkGpuPowerState(gpuPowerStateGuarded(s, BatteryHeat::hot), true) == gpuPowerState(batteryDemoted(s, BatteryHeat::hot)));   // a ceiling stays
   }
   CHECK(perfFloorKhz(1, 1958, 1555, PowerState::acStrong, true, true, false) == 1958000);   // lit: back
+  CHECK(perfFloorKhz(1, 1958, 1555, PowerState::acWeak, true, true, false) == 1958000);     // ac-weak + High Power, lit: back
   CHECK(pianodark::cpuTickMs(20, true, true) == pianodark::kCpuTickMs && pianodark::cpuTickMs(20, false, true) == 20);
   CHECK(pianodark::cpuTickMs(100, true, true) == 250 && pianodark::cpuTickMs(1000, true, true) == 1000);
   // the poll tiers keep theirs under a 250 ms base (Cluster.h pollPeriodMs takes the shorter): fast 10, clock 100, warm 250
