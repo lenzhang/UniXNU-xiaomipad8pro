@@ -32,7 +32,7 @@ struct pw_awdl_channel {          // apple80211_channel, 12 bytes
   uint32_t flags;
 };
 
-// One received AWDL action frame (the engine's RX meta; the loopback stub builds these for tests).
+// One received AWDL action frame from the ladder's bounded RX ring.
 struct pw_awdl_action_meta {
   uint8_t  src_mac[6];
   uint8_t  bssid[6];

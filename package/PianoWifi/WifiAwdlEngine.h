@@ -248,7 +248,10 @@ struct AwdlEngine {
       if (roc.state == NW_ROC_ON_CHANNEL || (e.type & kWmiScanEvForeignChannelExit))
         preempt(NW_ROC_END_EXPIRED, now);
     } else if ((e.type & kWmiScanEvForeignChannel) && e.freq == roc.target_freq_mhz) {
-      if (roc.state == NW_ROC_STARTING) nw_roc_on_foreign_chan(&roc, e.freq, now);
+      if (roc.state == NW_ROC_STARTING) {
+        nw_roc_on_foreign_chan(&roc, e.freq, now);
+        mo.lastRssiDbm = DpAwdlMoStats{}.lastRssiDbm;
+      }
       selection.request(roc.state == NW_ROC_ON_CHANNEL);
       selection.send(io);
     }

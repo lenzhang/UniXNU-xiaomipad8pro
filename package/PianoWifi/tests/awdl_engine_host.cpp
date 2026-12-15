@@ -233,6 +233,81 @@ static void exits()
   CHECK(f.e.roc.stats.start_timeouts == 1);
 }
 
+static void cadence()
+{
+  Fixture f;
+  const uint16_t sequence[] = {2437, 5220, 5745};
+  CHECK(!f.settings.setSequence(sequence, 3));
+  f.enable();
+  f.httCredits = 1;
+  f.ready();
+  const auto old = f.e.scan.scanId;
+  f.turn(1002);
+  CHECK(!f.e.ready() && f.wmi.size() == 2 && f.htt.size() == 1);
+  f.scan(kWmiScanEvCompleted, 1003); // interrupt a partial enable with a restore
+  f.turn(1066);
+  CHECK(f.e.selection.pending() && f.wmi.size() == 2);
+  f.httCredits = -1;
+  f.sta.connected = f.sta.sta_active = true;
+  f.sta.home_freq_mhz = 2437;
+  f.turn(1067);
+  f.restored();
+  CHECK(f.e.scan.scanId != old && f.e.roc.target_freq_mhz == 5220 && f.e.roc.dwell_ms == 16);
+  f.scan(kWmiScanEvForeignChannel, 1068);
+  CHECK(f.e.ready() && f.htt.size() == 9);
+  f.e.scanEvent({kWmiScanEvCompleted,0,0,0,old,1},1069);
+  CHECK(f.e.ready());
+  f.sta.sleeping = true;
+  f.turn(1070);
+  f.restored();
+  f.scan(kWmiScanEvCompleted, 1071);
+  f.turn(1072);
+  CHECK(f.e.deleting && f.e.quiet());
+  f.sta.sleeping = false;
+  f.e.apply(f.settings, "US", 1073);
+  f.turn(1074);
+  CHECK(!f.e.present());
+  uint32_t ack[] = {(kWmiTagVdevDeleteRespEvent << 16) | 4, 0};
+  CHECK(!f.e.event(kWmiEvtVdevDeleteResp, reinterpret_cast<uint8_t *>(ack), sizeof ack, 1075000));
+  CHECK(f.e.deleting);
+  ack[1] = 1;
+  CHECK(f.e.event(kWmiEvtVdevDeleteResp, reinterpret_cast<uint8_t *>(ack), sizeof ack, 1076000));
+  f.turn(1077);
+  CHECK(f.e.present() && f.e.roc.target_freq_mhz == 2437 && !f.e.deleting);
+}
+
+static void backpressure()
+{
+  Fixture f;
+  f.enable();
+  f.wmiBusy = true;
+  f.turn(1000);
+  CHECK(!f.e.present() && f.wmi.empty());
+  f.wmiBusy = false;
+  f.ready();
+  f.wmiBusy = true;
+  f.turn(1002);
+  CHECK(f.wmi.size() == 2 && !f.e.tx[0].desc && !f.e.proto.stats.tx_psf && !f.e.proto.stats.tx_mif);
+  f.wmiBusy = false;
+  f.turn(1003);
+  f.turn(1019);
+  f.turn(1035);
+  CHECK(f.wmi.size() == 6 && f.e.proto.stats.tx_psf == 1 && f.e.proto.stats.tx_mif == 3);
+  Bytes pending(f.window, f.window + sizeof f.window);
+  f.turn(1051);
+  CHECK(f.wmi.size() == 6 && !memcmp(f.window, pending.data(), pending.size()));
+  uint32_t done[4] = {(kWmiTagMgmtTxComplEvent << 16) | 12, 1, 0, 0};
+  CHECK(!f.e.event(kWmiEvtMgmtTxCompletion, reinterpret_cast<uint8_t *>(done), sizeof done, 1052000));
+  for (auto &slot : f.e.tx) CHECK(slot.desc);
+  f.scan(kWmiScanEvCompleted,1053);
+  f.restored();
+  for (auto &slot : f.e.tx) {
+    done[1] = slot.desc;
+    CHECK(f.e.event(kWmiEvtMgmtTxCompletion, reinterpret_cast<uint8_t *>(done), sizeof done, 1054000));
+    CHECK(!slot.desc);
+  }
+}
+
 static void reception()
 {
   Fixture f;
@@ -299,6 +374,8 @@ int main()
 {
   frames();
   exits();
+  cadence();
+  backpressure();
   reception();
-  std::puts("awdl_engine_host: 3/3 (IOC + PSF/MIF TX, ROC + HTT restore, Action RX + sync/election + EV 48)");
+  std::puts("awdl_engine_host: 5/5 (IOC + PSF/MIF TX, ROC + HTT restore, slots + sleep/wake, DMA pressure, Action RX + sync/election + EV 48)");
 }

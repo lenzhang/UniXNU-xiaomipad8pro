@@ -208,8 +208,6 @@ __attribute__((noinline)) void awdlTurn(bool safe, bool connected, bool stopping
   auto &a = pass.engine;
   auto &c = *gAwdlControl;
   nw_sta_coex_state sta = {};
-  sta.radio_enabled = !stopping && scanPowerAvailable();
-  sta.sleeping = !sta.radio_enabled;
   sta.scanning = gBgScan == kBgScanSent;
   sta.authenticating = !safe || gConnMonitor.probing() || !gL8.selectionSent;
   sta.connected = connected;
@@ -219,6 +217,9 @@ __attribute__((noinline)) void awdlTurn(bool safe, bool connected, bool stopping
   IOLockLock(c.calls);
   IOLockLock(c.lock);
   if (gLink.reg.seen) memcpy(c.cc, gLink.reg.alpha2, 3);
+  // Sample the PM generation while holding the same lock as the quiesce waiter, before marking live.
+  sta.radio_enabled = !stopping && scanPowerAvailable();
+  sta.sleeping = !sta.radio_enabled;
   const bool run = c.settings.enabled && !c.quiescing && sta.radio_enabled;
   if (run) {
     c.live = true;
@@ -280,6 +281,10 @@ __attribute__((noinline)) void awdlEnd()
     awdlPollMo(a, false);
     IOSleep(1);
   }
+  // Distinguish status-only reception from payload delivery at the RAM boot without logging any peer data.
+  note("AWDL: ROC starts %u completed %u, PSF/MIF submitted %u/%u received %u/%u, MO status %u candidates %u accepted %u",
+       a.roc.stats.starts, a.roc.stats.completions, a.proto.stats.tx_psf, a.proto.stats.tx_mif,
+       a.proto.stats.rx_psf, a.proto.stats.rx_mif, a.mo.statusPpdus, a.mo.errActionCandidates, a.mo.errActionDelivered);
   nw_awdl_rx_hook_unbind(&a.rx);
   gTransport->htt.moOwned = false;
   awdlControl([](AwdlControl &c) {

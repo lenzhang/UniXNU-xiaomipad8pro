@@ -310,7 +310,6 @@ void PianoWifiAwdl::stop(IOService *provider)
     fAsyncSet = false;
     IOLockUnlock(fLock);
     piano_wifi_awdl_detach(this); // callback barrier, with fLock released
-
   }
   if (fInterface) {
     detachInterface(fInterface);
