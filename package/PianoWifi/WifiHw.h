@@ -668,8 +668,11 @@ constexpr uint32_t kWmiCfgFlag1 = (1u << 5) | (1u << 18);
 constexpr uint32_t kWmiCfgFlags2 = (1u << 9) | (1u << 18);
 constexpr uint32_t kWmiMaxMemRequests = 32;       // how many the firmware may ask for in its service-ready event
 constexpr uint32_t kWmiPdevIdSoc = 0;
-// A station virtual device, and the scan this level runs on it.
-constexpr uint32_t kWmiVdevTypeStation = 2, kWmiVdevSubtypeNone = 0;
+// A station virtual device (and secondary P2P_DEVICE for AWDL M1), and the scan this level runs on it.
+// kWmiVdevTypeMonitor (4) is kept as a wire constant only; whether WCN7860 needs a monitor vdev during ROC for MO MPDU
+// payload DMA is NOT assumed and must be verified on hardware in the RAM boot.
+constexpr uint32_t kWmiVdevTypeStation = 2, kWmiVdevTypeMonitor = 4;
+constexpr uint32_t kWmiVdevSubtypeNone = 0, kWmiVdevSubtypeP2pDevice = 1;
 constexpr uint32_t kWmiBandCount = 2;             // the stream entries a virtual device carries: 2.4 GHz and 5 GHz
 constexpr uint32_t kWmiVdevStatsIdInvalid = 0xff;
 constexpr uint32_t kWmiStartScanWords = 39;       // the start-scan structure's words after its TLV header
@@ -678,7 +681,15 @@ constexpr uint32_t kWmiScanId = 0xa000, kWmiScanRequestorId = 1;
 // The priority field: this firmware's own host sets it in its own structure and never writes it into the command, so the
 // firmware reads a zero there, and so does this driver (the same wire bytes).
 constexpr uint32_t kWmiScanPriorityZero = 0;
-constexpr uint32_t kWmiScanFlagPassive = 0x1, kWmiScanFlagChanStatEvent = 0x10, kWmiScanFlagFilterProbeReq = 0x20;
+constexpr uint32_t kWmiScanFlagPassive = 0x1, kWmiScanFlagChanStatEvent = 0x10, kWmiScanFlagFilterProbeReq = 0x20,
+                   kWmiScanFlagPromisc = 0x100u, kWmiScanFlagOffchanMgmtTx = 0x20000u,
+                   kWmiScanFlagOffchanDataTx = 0x40000u;
+// AWDL ROC scan IDs (0xb000..0xbfff, disjoint from STA's 0xa000..0xafff) and WMI_MGMT_TX descriptor IDs
+// (0x1c0..0x1ff = 448..511, disjoint from STA 1..255, BA 256..319, ConnProbe 320..383, SAQ 384..447, and < 512).
+constexpr uint32_t kAwdlScanIdBase = 0xb000u, kAwdlScanIdMask = 0xfffff000u;
+constexpr uint32_t kAwdlDescBase = 0x1c0u, kAwdlDescMask = 0xffffffc0u;
+static_assert(kAwdlDescBase + ~kAwdlDescMask < 512u && kAwdlDescBase % 64u == 0,
+              "AWDL management TX descriptor ids stay below 512");
 constexpr uint32_t kWmiScanDwellActiveMs = 50, kWmiScanDwellPassiveMs = 150, kWmiScanMinRestMs = 50,
                    kWmiScanMaxRestMs = 500, kWmiScanProbeDelayMs = 5, kWmiScanMaxTimeMs = 20000;
 // The per-band dwell times of the same structure's last words: none for the 2.4 GHz band (it takes the general one) and
@@ -1246,10 +1257,24 @@ constexpr uint32_t kRxDecapRaw = 0, kRxDecapNativeWifi = 1, kRxDecapEthernet = 2
 // end 3); word 7 the packet's offset (15:0) and the 802.11 header's (31:16); word 8 the MPDU start's (31:16); word 9 the MSDU
 // end's (15:0); the rest 0.
 constexpr uint32_t kHttRxSelectionWords = 18;
-constexpr uint32_t kHttRxSelOffsetValid = 1u << 26, kHttRxSelRxMon = 1u << 28;
+constexpr uint32_t kHttRxSelStatusTlv = 1u << 24, kHttRxSelOffsetValid = 1u << 26, kHttRxSelRxMon = 1u << 28;
+// pkt_type_en_flags1 (word 3): management subtypes 10..15, 3 bits per subtype (FP=+0, MO=+1, MD=+2).
+// Subtype 13 (Action): bits 9..11; subtype 14 (Action No-Ack): bits 12..14.
+constexpr uint32_t kHttRxSelMgmtActionFp = 1u << 9, kHttRxSelMgmtActionMo = 1u << 10, kHttRxSelMgmtActionMd = 1u << 11;
+constexpr uint32_t kHttRxSelMgmtActionNoAckFp = 1u << 12, kHttRxSelMgmtActionNoAckMo = 1u << 13,
+                   kHttRxSelMgmtActionNoAckMd = 1u << 14;
+constexpr uint32_t kHttRxSelMgmtActionAll =
+    kHttRxSelMgmtActionFp | kHttRxSelMgmtActionMo | kHttRxSelMgmtActionMd |
+    kHttRxSelMgmtActionNoAckFp | kHttRxSelMgmtActionNoAckMo | kHttRxSelMgmtActionNoAckMd;
 constexpr uint32_t kHttRxSelCtrlBar = 1u << 24;
 constexpr uint32_t kHttRxSelDataMcast = 1u << 18, kHttRxSelDataUcast = 1u << 21, kHttRxSelDataNull = 1u << 24;
 constexpr uint32_t kHttRxSelTlvs = (1u << 0) | (1u << 2) | (1u << 3);
+// Monitor status ring TLVs (word 6): MPDU_START(0), ATTENTION(8), PPDU_START(9), PPDU_END(10),
+// PPDU_END_USER_STATS(11), PPDU_END_STATUS_DONE(13).
+constexpr uint32_t kHttRxSelMonStatusTlvs = (1u << 0) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 13);
+// HAL RX monitor-status 64-bit TLV tags (QCC2072/WCN7850 HAL, wire facts only).
+constexpr uint32_t kHalTlvTagShift = 1, kHalTlvTagMask = 0x1ffu, kHalTlvLenShift = 10, kHalTlvLenMask = 0xffffu;
+constexpr uint32_t kHalTlvPhyrxRssiLegacy = 0x12u, kHalTlvRxPpduEndStatusDone = 0x16u;
 // The 802.1X frames (EAPOL) of the four-way handshake: Ethernet type 0x888e.
 constexpr uint16_t kEtherTypeEapol = 0x888e;
 // The radio's identifier the data path names (the transmit metadata's radio field): a chip of this family that runs as one

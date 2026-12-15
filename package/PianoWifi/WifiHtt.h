@@ -62,7 +62,9 @@ struct HttRx {
   DmaCache refillCache;
   uint16_t refillSlot[kRxRefillEntries] = {}; // buffer cookie -> the slot of its last post
   uint64_t statusBus[kRxRadios][kRxMonStatusEntries] = {};
+  uint8_t *statusVa[kRxRadios][kRxMonStatusEntries] = {};
   uint32_t statusSlotBuffer[kRxRadios][kRxMonStatusEntries] = {};   // status ring slot -> which of its buffers sits there
+  bool moOwned = false;   // when true (piano-wifi-awdl=1 + level 8), dpPollAwdlMo drains kHttErrDst & kHttStatus0..1
   uint32_t rbm = kRxBufRbmFw;
   // what the firmware said, and the counters for the log
   bool versionSeen = false;
@@ -173,8 +175,10 @@ inline bool httPlan(HttRx &rx, Arena &arena, bool rbmSw1)
     if (rx.refillCache.line) rx.refillCache.invalidate(rx.refillVa[i], kRxBufferBytes, rx.refillCache.line);
   }
   for (uint32_t radio = 0; radio < kRxRadios; ++radio)
-    for (uint32_t i = 0; i + 1 < kRxMonStatusEntries; ++i)
-      if (!arenaAlloc(arena, kRxBufferBytes, &rx.statusBus[radio][i])) return false;
+    for (uint32_t i = 0; i + 1 < kRxMonStatusEntries; ++i) {
+      rx.statusVa[radio][i] = arenaAlloc(arena, kRxBufferBytes, &rx.statusBus[radio][i]);
+      if (!rx.statusVa[radio][i]) return false;
+    }
   return true;
 }
 
@@ -342,36 +346,38 @@ inline void httTurn(HttRx &rx)
     const uint32_t tail = slotOf(refill, load(refill.tail));
     rx.refillTaken = tail;   // how far the firmware has read (it wraps only after the whole ring)
   }
-  for (uint32_t radio = 0; radio < kRxRadios; ++radio) {
-    HttRing &status = rx.ring[kHttStatus0 + radio];
-    if (!status.announced) continue;
-    const uint32_t tail = slotOf(status, load(status.tail));
-    // The free slots run from our head up to one before the hardware's tail; every buffer the hardware took between its old
-    // and its new tail goes back in, in the order it was taken.
-    uint32_t moved = 0;
-    while ((status.ours + 1) % status.entries != tail) {
-      // the oldest slot the hardware has taken is the one right after our head
-      const uint32_t takenSlot = (status.ours + 1) % status.entries;
-      const uint32_t buffer = rx.statusSlotBuffer[radio][takenSlot];
-      putBuffer(status.va + status.ours * status.entryWords * 4, rx.statusBus[radio][buffer % (kRxMonStatusEntries - 1)],
-                rx.rbm, 0x80000u | radio << 12 | buffer);
-      rx.statusSlotBuffer[radio][status.ours] = buffer;
-      status.ours = (status.ours + 1) % status.entries;
-      ++moved;
-      if (moved == status.entries) break;
+  if (!rx.moOwned) {
+    for (uint32_t radio = 0; radio < kRxRadios; ++radio) {
+      HttRing &status = rx.ring[kHttStatus0 + radio];
+      if (!status.announced) continue;
+      const uint32_t tail = slotOf(status, load(status.tail));
+      // The free slots run from our head up to one before the hardware's tail; every buffer the hardware took between its old
+      // and its new tail goes back in, in the order it was taken.
+      uint32_t moved = 0;
+      while ((status.ours + 1) % status.entries != tail) {
+        // the oldest slot the hardware has taken is the one right after our head
+        const uint32_t takenSlot = (status.ours + 1) % status.entries;
+        const uint32_t buffer = rx.statusSlotBuffer[radio][takenSlot];
+        putBuffer(status.va + status.ours * status.entryWords * 4, rx.statusBus[radio][buffer % (kRxMonStatusEntries - 1)],
+                  rx.rbm, 0x80000u | radio << 12 | buffer);
+        rx.statusSlotBuffer[radio][status.ours] = buffer;
+        status.ours = (status.ours + 1) % status.entries;
+        ++moved;
+        if (moved == status.entries) break;
+      }
+      if (moved) {
+        store(status.head, status.ours * status.entryWords);
+        rx.statusRecycled += moved;
+      }
     }
-    if (moved) {
-      store(status.head, status.ours * status.entryWords);
-      rx.statusRecycled += moved;
-    }
-  }
-  HttRing &errors = rx.ring[kHttErrDst];
-  if (errors.announced) {
-    const uint32_t head = slotOf(errors, load(errors.head));
-    if (head != errors.ours) {
-      rx.errorsSeen += (head + errors.entries - errors.ours) % errors.entries;
-      errors.ours = head;
-      store(errors.tail, errors.ours * errors.entryWords);
+    HttRing &errors = rx.ring[kHttErrDst];
+    if (errors.announced) {
+      const uint32_t head = slotOf(errors, load(errors.head));
+      if (head != errors.ours) {
+        rx.errorsSeen += (head + errors.entries - errors.ours) % errors.entries;
+        errors.ours = head;
+        store(errors.tail, errors.ours * errors.entryWords);
+      }
     }
   }
   for (uint32_t radio = 0; radio < kRxRadios; ++radio) {

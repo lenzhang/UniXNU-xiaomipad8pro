@@ -69,6 +69,7 @@ static uint32_t exercise(DmaConfig c, uint64_t base, bool dpFirst, bool calTail,
       if (c.level >= 8) {
         alloc(kConnProbeTries * kConnApProbeBytes);
         alloc(kSaQuerySlotBytes);
+        if (c.awdl) alloc(kAwdlMgmtTxSlotBytes, kAwdlMgmtTxSlots);
       }
     }
     if (c.rx && c.dp && c.level >= 8 && !dpFirst) assert(dpPlan(dp, arena, &rx));
@@ -132,6 +133,14 @@ int main()
         }
     printf("probe %u MiB: uses at most %u bytes, %u spare\n", mib, mostUsed, capacity - mostUsed);
     assert(capacity - mostUsed >= (2u << 20));
+  }
+  // AWDL M1 enabled (piano-wifi-awdl=1) fits comfortably in the same 50 MiB production window.
+  {
+    DmaConfig prodAwdl = production;
+    prodAwdl.awdl = true;
+    uint32_t usedAwdl = 0;
+    exercise(prodAwdl, kIovaWindowBase, true, true, 50u << 20, &usedAwdl);
+    assert(usedAwdl < (50u << 20) - (2u << 20));
   }
 
   printf("wifi DMA layout: levels 4-8 use %u/%u/%u/%u/%u MiB with the fixture firmware and enabled rings\n",

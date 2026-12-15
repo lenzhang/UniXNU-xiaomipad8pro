@@ -2535,6 +2535,59 @@ static void testWakeScan()
   CHECK(scanFinishRefresh(list, false, nullptr, keep, false, kBssRetentionNs + 3) == 0 && list.count == 2);
 }
 
+static void testAwdlWmiPrimitives()
+{
+  // P2P_DEVICE vdev create (vdev 1, type STA, subtype P2P_DEVICE) vs default STA create (type STA, subtype NONE).
+  uint8_t buf[512] = {};
+  const uint8_t laa[6] = {0x06, 0x50, 0x49, 0x41, 0x4e, 0x04};
+  WmiWriter w;
+  const uint32_t nDef = wmiBuildVdevCreate(w, buf, sizeof buf, 0, laa, kWmiPdevIdSoc, 2);
+  CHECK(nDef > kWmiCmdHeaderBytes);
+  uint32_t sz = 0;
+  const uint8_t *cmd = wmiFind(buf + kWmiCmdHeaderBytes, nDef - kWmiCmdHeaderBytes, kWmiTagVdevCreateCmd, &sz);
+  CHECK(cmd && sz == 11 * 4 && wmiGet(cmd, 0) == 0 && wmiGet(cmd, 1) == kWmiVdevTypeStation && wmiGet(cmd, 2) == kWmiVdevSubtypeNone);
+
+  const uint32_t nP2p = wmiBuildVdevCreate(w, buf, sizeof buf, 1, laa, kWmiPdevIdSoc, 2, kWmiVdevTypeStation, kWmiVdevSubtypeP2pDevice);
+  CHECK(nP2p == nDef);
+  cmd = wmiFind(buf + kWmiCmdHeaderBytes, nP2p - kWmiCmdHeaderBytes, kWmiTagVdevCreateCmd, &sz);
+  CHECK(cmd && sz == 11 * 4 && wmiGet(cmd, 0) == 1 && wmiGet(cmd, 1) == kWmiVdevTypeStation &&
+        wmiGet(cmd, 2) == kWmiVdevSubtypeP2pDevice && std::memcmp(cmd + 12, laa, 6) == 0);
+
+  // VDEV delete response parser.
+  uint8_t evBuf[64] = {};
+  wmiBegin(w, evBuf, sizeof evBuf, kWmiEvtVdevDeleteResp);
+  uint8_t *ev = wmiStruct(w, kWmiTagVdevDeleteRespEvent, 1);
+  if (ev) wmiPut(ev, 0, 1);
+  const uint32_t evLen = wmiEnd(w);
+  uint32_t delVdev = 99;
+  CHECK(wmiParseVdevDeleteResp(delVdev, evBuf + kWmiCmdHeaderBytes, evLen - kWmiCmdHeaderBytes) && delVdev == 1);
+
+  // ROC start-scan with extraFlags & extraEventMask, and vdev-scoped stop-scan.
+  WmiScanRequest req;
+  req.scanId = kAwdlScanIdBase | 7u;
+  req.requestorId = kWmiScanRequestorId;
+  req.vdevId = 1;
+  req.passive = true;
+  req.dwellPassiveMs = 48;
+  req.maxScanTimeMs = 548;
+  req.extraFlags = kWmiScanFlagPromisc | kWmiScanFlagOffchanMgmtTx;
+  req.extraEventMask = kWmiScanEvPreempted | kWmiScanEvStartFailed | kWmiScanEvForeignChannelExit;
+  const uint32_t nScan = wmiBuildStartScan(w, buf, sizeof buf, req, 5745);
+  CHECK(nScan > kWmiCmdHeaderBytes);
+  cmd = wmiFind(buf + kWmiCmdHeaderBytes, nScan - kWmiCmdHeaderBytes, kWmiTagStartScanCmd, &sz);
+  CHECK(cmd && sz == kWmiStartScanWords * 4);
+  CHECK(wmiGet(cmd, 0) == (kAwdlScanIdBase | 7u) && wmiGet(cmd, 2) == 1 && wmiGet(cmd, 6) == 48 && wmiGet(cmd, 16) == 1);
+  CHECK((wmiGet(cmd, 4) & kWmiScanEvForeignChannelExit) != 0 && (wmiGet(cmd, 4) & kWmiScanEvPreempted) != 0);
+  CHECK((wmiGet(cmd, 14) & (kWmiScanFlagPassive | kWmiScanFlagPromisc | kWmiScanFlagOffchanMgmtTx)) ==
+        (kWmiScanFlagPassive | kWmiScanFlagPromisc | kWmiScanFlagOffchanMgmtTx));
+
+  const uint32_t nStop = wmiBuildStopScanForVdev(w, buf, sizeof buf, kWmiScanRequestorId, req.scanId, 1);
+  CHECK(nStop > kWmiCmdHeaderBytes);
+  cmd = wmiFind(buf + kWmiCmdHeaderBytes, nStop - kWmiCmdHeaderBytes, kWmiTagStopScanCmd, &sz);
+  CHECK(cmd && sz == 5 * 4 && wmiGet(cmd, 0) == kWmiScanRequestorId && wmiGet(cmd, 1) == req.scanId &&
+        wmiGet(cmd, 2) == kWmiStopScanOne && wmiGet(cmd, 3) == 1);
+}
+
 int main()
 {
   testCodec();
@@ -2556,6 +2609,7 @@ int main()
   testOffice();
   testHeNestedCapsAndResend();
   testWakeScan();
+  testAwdlWmiPrimitives();
   std::printf(failures ? "wmi_host: %d check(s) failed\n" : "wmi_host: all passed\n", failures);
   return failures ? 1 : 0;
 }

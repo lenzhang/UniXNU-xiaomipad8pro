@@ -575,6 +575,50 @@ inline uint32_t httBuildRxSelection(uint8_t *at, uint32_t capacity, uint32_t rad
   return bytes;
 }
 
+// AWDL M1 dynamic HTT_RX_RING_SELECTION_CFG modes for HAL_RXDMA_BUF:
+//   kHttRxModeNormal     - FP data + FP BAR only, with rxmon_disable (kHttRxSelRxMon cleared) so en0 stays on native REO
+//   kHttRxModeAwdlAction - adds FP/MO/MD ACTION + ACTION_NOACK (0x7e00 in flags1) with kHttRxSelRxMon set during ROC
+// Note: NO MO/MD Data frames in M1 (those belong to M2).
+enum HttRxSelMode : uint32_t { kHttRxModeNormal = 0, kHttRxModeAwdlAction = 1 };
+
+inline uint32_t httBuildRxSelectionForMode(uint8_t *at, uint32_t capacity, uint32_t radio, HttRxSelMode mode,
+                                           bool rxmonDisable)
+{
+  using namespace dpdetail;
+  const uint32_t bytes = kHttRxSelectionWords * 4;
+  if (!at || capacity < bytes) return 0;
+  for (uint32_t i = 0; i < bytes; ++i) at[i] = 0;
+  put32(at + 0, kHttMsgRxRingSelectionCfg | ((radio + 1) & 0xffu) << 8 | kHttRingRxdmaHostBuf << 16 | kHttRxSelOffsetValid |
+                    (rxmonDisable ? 0u : kHttRxSelRxMon));
+  put32(at + 4, kRxBufferBytes & 0xffffu);
+  if (mode == kHttRxModeAwdlAction) put32(at + 4 * 3, kHttRxSelMgmtActionAll);
+  put32(at + 4 * 4, kHttRxSelCtrlBar);
+  put32(at + 4 * 5, kHttRxSelDataMcast | kHttRxSelDataUcast | kHttRxSelDataNull);
+  put32(at + 4 * 6, kHttRxSelTlvs);
+  put32(at + 4 * 7, (kRxDescBytes & 0xffffu) | (kRxDescPktHdr & 0xffffu) << 16);
+  put32(at + 4 * 8, (kRxDescMpduStartTag & 0xffffu) << 16);
+  put32(at + 4 * 9, kRxDescMsduEndTag & 0xffffu);
+  return bytes;
+}
+
+// HTT_RX_RING_SELECTION_CFG for HAL_RXDMA_MONITOR_STATUS (ring 1): enabled during AWDL ROC to capture PPDU RSSI hints,
+// cleared with rxmon_disable (bit 28 = 0, SS = 0, filters = 0) on every ROC exit so en0 has zero RXMON overhead.
+inline uint32_t httBuildMonStatusSelection(uint8_t *at, uint32_t capacity, uint32_t radio, bool enable)
+{
+  using namespace dpdetail;
+  const uint32_t bytes = kHttRxSelectionWords * 4;
+  if (!at || capacity < bytes) return 0;
+  for (uint32_t i = 0; i < bytes; ++i) at[i] = 0;
+  put32(at + 0, kHttMsgRxRingSelectionCfg | ((radio + 1) & 0xffu) << 8 | kHttRingRxdmaMonitorStatus << 16 |
+                    (enable ? (kHttRxSelStatusTlv | kHttRxSelRxMon) : 0u));
+  put32(at + 4, kRxBufferBytes & 0xffffu);
+  if (enable) {
+    put32(at + 4 * 3, kHttRxSelMgmtActionAll);
+    put32(at + 4 * 6, kHttRxSelMonStatusTlvs);
+  }
+  return bytes;
+}
+
 namespace dpdetail {
 inline void copyTxPayload(const DmaCache &cache, uint8_t *va, const uint8_t *frame, uint32_t length)
 {
@@ -1042,6 +1086,198 @@ inline bool dpDrain(Poll poll, Stopping stopping)
   for (unsigned pass = 0; pass < kDpPollPasses; ++pass)
     if (!poll() || stopping()) return false;
   return true;
+}
+
+// ---- AWDL M1 DP RXDMA Monitor-Other (MO) Action-frame RX tap (kHttStatus0..1 + kHttErrDst) ----
+// Only active when HttRx::moOwned is set (piano-wifi-awdl=1 + level 8). Recycles every status buffer, refill buffer, and
+// WBM link descriptor even when deliverActive is false so en0's shared buffer/link pools can never leak.
+// Note: whether WCN7860 requires a WMI_VDEV_TYPE_MONITOR vdev during ROC for MO MPDU payload DMA into kHttErrDst is NOT
+// assumed here and must be verified on hardware in the RAM boot (REA §2.3).
+struct DpAwdlMoStats {
+  uint32_t statusRecycled = 0, statusPpdus = 0;
+  uint32_t errEntries = 0, errLinks = 0, errLinksReturned = 0, errLinkFull = 0, errLinkForeign = 0;
+  uint32_t errMsdus = 0, errRecycled = 0, errRecycleFull = 0, errBadCookie = 0;
+  uint32_t errDropped = 0, errActionCandidates = 0, errActionDelivered = 0;
+  int8_t lastRssiDbm = -50;
+};
+
+namespace dpdetail {
+// Best-effort bounded scan of one 2 KiB monitor-status buffer for HAL_PHYRX_RSSI_LEGACY (comb_rssi at word 2 byte 0,
+// signed dBm + noise floor; kept conservative and clamped to [-110, -10]). Returns true if a PPDU status TLV was found.
+inline bool scanMonStatusRssi(const uint8_t *va, int8_t &rssiOut)
+{
+  if (!va) return false;
+  uint32_t off = 0;
+  bool seenPpdu = false;
+  while (off + 8 <= kRxBufferBytes) {
+    const uint32_t hdrLo = get32(va + off);
+    const uint32_t tag = (hdrLo >> kHalTlvTagShift) & kHalTlvTagMask;
+    const uint32_t len = (hdrLo >> kHalTlvLenShift) & kHalTlvLenMask;
+    if (tag == 0 || len == 0 || off + 8 + len > kRxBufferBytes) break;
+    if (tag == kHalTlvPhyrxRssiLegacy && len >= 12) {
+      // comb_rssi (SNR byte) at payload byte 8 in QCC2072 HAL_PHYRX_RSSI_LEGACY -> signal = snr + noise floor (-95 dBm).
+      const int32_t snr = int8_t(va[off + 8 + 8]);
+      const int32_t dbm = snr + kNoiseFloorDbm;
+      if (dbm >= -110 && dbm <= -10) rssiOut = int8_t(dbm);
+      seenPpdu = true;
+    } else if (tag == kHalTlvRxPpduEndStatusDone) {
+      seenPpdu = true;
+      break;
+    }
+    const uint32_t step = (8u + len + 7u) & ~7u;
+    if (step == 0 || off + step <= off) break;
+    off += step;
+  }
+  return seenPpdu;
+}
+}  // namespace dpdetail
+
+template <class DeliverAction>
+inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool deliverActive, uint32_t rocFreqMhz,
+                             uint64_t nowUs, DeliverAction deliverAction)
+{
+  using namespace dpdetail;
+  HttRx *rx = dp.rx;
+  if (!rx || !dp.programmed) return 0;
+  uint32_t seen = 0;
+
+  // 1. Drain & recycle monitor status rings (kHttStatus0..1).
+  for (uint32_t radio = 0; radio < kRxRadios; ++radio) {
+    HttRing &status = rx->ring[kHttStatus0 + radio];
+    if (!status.announced) continue;
+    const uint32_t tail = httdetail::slotOf(status, httdetail::load(status.tail));
+    uint32_t moved = 0;
+    while ((status.ours + 1) % status.entries != tail) {
+      const uint32_t takenSlot = (status.ours + 1) % status.entries;
+      const uint32_t buffer = rx->statusSlotBuffer[radio][takenSlot] % (kRxMonStatusEntries - 1);
+      if (deliverActive && rx->statusVa[radio][buffer]) {
+#if defined(__aarch64__)
+        __asm__ volatile("dmb ishld" ::: "memory");
+#else
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+        if (scanMonStatusRssi(rx->statusVa[radio][buffer], st.lastRssiDbm)) ++st.statusPpdus;
+      }
+      httdetail::putBuffer(status.va + status.ours * status.entryWords * 4, rx->statusBus[radio][buffer], rx->rbm,
+                           0x80000u | radio << 12 | buffer);
+      rx->statusSlotBuffer[radio][status.ours] = buffer;
+      status.ours = (status.ours + 1) % status.entries;
+      ++moved;
+      ++seen;
+      if (moved == status.entries) break;
+    }
+    if (moved) {
+      publishBarrier();
+      httdetail::store(status.head, status.ours * status.entryWords);
+      rx->statusRecycled += moved;
+      st.statusRecycled += moved;
+    }
+  }
+
+  // 2. Drain kHttErrDst (HAL_RXDMA_DST): inspect RAW/Native-WiFi Action MPDUs & recycle all buffers + WBM links.
+  HttRing &errors = rx->ring[kHttErrDst];
+  if (!errors.announced) return seen;
+  const uint32_t head = httdetail::slotOf(errors, httdetail::load(errors.head));
+  const uint32_t startOurs = errors.ours;
+  CeRing &release = dp.linkReturn;
+  if (head != startOurs || release.ours != release.taken) {
+    const uint32_t releaseTail = slotOf(release, load(release.theirs));
+    dp.exceptionLinksConsumed = dp.exceptionLinksConsumed + dpRingAdvance(release.taken, releaseTail, release.entries);
+    release.taken = releaseTail;
+  }
+  const uint32_t releaseHead = release.ours;
+
+  auto inspectAndRecycle = [&](const uint8_t *info) {
+    const uint64_t bus = addrOf(info);
+    if (!bus) return;
+    const uint32_t cookie = cookieOf(info);
+    if (cookie + 1 >= kRxRefillEntries || bus != rx->refillBus[cookie]) {
+      ++st.errBadCookie;
+      return;
+    }
+    ++st.errMsdus;
+    if (deliverActive && rx->refillVa[cookie]) {
+      RxBufferView buffer{rx->refillVa[cookie], rx->refillCache};
+      buffer.syncThrough(kRxDescBytes);
+      const uint8_t *va = buffer.va;
+      const uint32_t info14 = get32(va + kRxDescInfo14);
+      const uint32_t info13 = get32(va + kRxDescInfo13);
+      const uint32_t info5 = get16(va + kRxDescInfo5);
+      const uint32_t info11 = get32(va + kRxDescInfo11);
+      const uint32_t pad = (info5 >> kRxDescL3PadShift) & kRxDescL3PadMask;
+      const uint32_t length = get32(va + kRxDescInfo10) & kRxDescMsduLenMask;
+      const uint32_t decap = (info11 >> kRxDescDecapShift) & kRxDescDecapMask;
+      const bool okMeta = (info14 & kRxDescMsduDone) && !(info13 & kRxDescErrors) &&
+                          (decap == kRxDecapRaw || decap == kRxDecapNativeWifi) &&
+                          length >= 40 && kRxDescBytes + pad + length <= kRxBufferBytes;
+      if (okMeta) {
+        buffer.syncThrough(kRxDescBytes + pad + length);
+        const uint8_t *frame = va + kRxDescBytes + pad;
+        ++st.errActionCandidates;
+        if (deliverAction(frame, length, decap == kRxDecapRaw, st.lastRssiDbm, rocFreqMhz, nowUs))
+          ++st.errActionDelivered;
+      } else {
+        ++st.errDropped;
+      }
+    }
+    if (httRefillPost(*rx, cookie)) ++st.errRecycled;
+    else ++st.errRecycleFull;
+  };
+
+  while (errors.ours != head) {
+    const uint8_t *e = errors.va + errors.ours * errors.entryWords * 4;
+    const uint32_t info0 = get32(e + 28);
+    const bool isLink = (info0 & kDpReoBufTypeLinkDesc) != 0;
+    const uint32_t index = cookieOf(e);
+    const bool owned = isLink && dp.linkVa && index < dp.linkDescs &&
+                       addrOf(e) == dp.linkBus + uint64_t(index) * kDpLinkDescBytes &&
+                       ((get32(e + 4) >> 8) & 0xfu) == kDpRbmIdleDescDev0;
+    const uint32_t nextRelease = (release.ours + 1) % release.entries;
+    if (owned && nextRelease == release.taken) {
+      ++st.errLinkFull;
+      break;
+    }
+    errors.ours = (errors.ours + 1) % errors.entries;
+    ++seen;
+    ++rx->errorsSeen;
+    ++st.errEntries;
+    if (!isLink) {
+      inspectAndRecycle(e);
+      continue;
+    }
+    if (!owned) {
+      ++st.errLinkForeign;
+      continue;
+    }
+    ++st.errLinks;
+    const uint8_t *link = dp.linkVa + uint64_t(index) * kDpLinkDescBytes;
+    for (uint32_t m = 0; m < kDpMsdusPerLink; ++m) {
+      const uint8_t *info = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
+      if (!addrOf(info)) break;
+      inspectAndRecycle(info);
+    }
+    uint8_t *command = release.va + release.ours * release.words * 4;
+    put32(command, get32(e));
+    put32(command + 4, get32(e + 4));
+    put32(command + 8, kDpRelSrcSw | kDpWbmPutInIdle | kDpWbmMsduLink);
+    for (uint32_t word = 3; word < release.words; ++word) put32(command + word * 4, 0);
+    release.ours = nextRelease;
+    ++st.errLinksReturned;
+    dp.exceptionLinksReturned = dp.exceptionLinksReturned + 1;
+  }
+  if (release.ours != releaseHead) {
+#if defined(__aarch64__)
+    __asm__ volatile("dmb osh" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+    write(dp, io, release.r2, release.ours * release.words);
+  }
+  if (errors.ours != startOurs) {
+    publishBarrier();
+    httdetail::store(errors.tail, errors.ours * errors.entryWords);
+  }
+  return seen;
 }
 
 }  // namespace pianowifi

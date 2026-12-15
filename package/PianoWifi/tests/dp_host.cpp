@@ -977,6 +977,92 @@ int main()
     CHECK(!dpKeyLost(107, 17));         // unicast still delivered: stray undecryptable frames, the key works
     CHECK(!dpKeyLost(0, 0));            // an idle window
   }
+
+  // ---- AWDL M1 dynamic HTT_RX_RING_SELECTION_CFG (Mode 1 MO Action vs Mode 0 rxmon_disable) & dpPollAwdlMo
+  {
+    uint8_t m[128] = {};
+    // Mode 1: FP/MO/MD ACTION + ACTION_NOACK (0x7e00) in flags1 (word 3), rxmon enabled (bit 28 = 1), FP data + BAR preserved.
+    CHECK(httBuildRxSelectionForMode(m, sizeof m, 0, kHttRxModeAwdlAction, false) == 72);
+    CHECK(get32(m) == (kHttMsgRxRingSelectionCfg | 1u << 8 | kHttRingRxdmaHostBuf << 16 | kHttRxSelOffsetValid | kHttRxSelRxMon));
+    CHECK(get32(m + 8) == 0 && get32(m + 12) == kHttRxSelMgmtActionAll && get32(m + 12) == 0x7e00u);
+    CHECK(get32(m + 16) == kHttRxSelCtrlBar && get32(m + 20) == (kHttRxSelDataMcast | kHttRxSelDataUcast | kHttRxSelDataNull));
+    // Mode 0 restore: rxmon_disable (bit 28 = 0), MGMT filters cleared (0), FP data + BAR intact for en0.
+    CHECK(httBuildRxSelectionForMode(m, sizeof m, 1, kHttRxModeNormal, true) == 72);
+    CHECK(get32(m) == (kHttMsgRxRingSelectionCfg | 2u << 8 | kHttRingRxdmaHostBuf << 16 | kHttRxSelOffsetValid));
+    CHECK((get32(m) & kHttRxSelRxMon) == 0 && get32(m + 12) == 0);
+    CHECK(get32(m + 16) == kHttRxSelCtrlBar && get32(m + 20) == (kHttRxSelDataMcast | kHttRxSelDataUcast | kHttRxSelDataNull));
+    // Monitor status ring: enable sets SS + rxmon + ACTION_ALL + status TLVs; disable clears SS + rxmon + all filters.
+    CHECK(httBuildMonStatusSelection(m, sizeof m, 0, true) == 72);
+    CHECK(get32(m) == (kHttMsgRxRingSelectionCfg | 1u << 8 | kHttRingRxdmaMonitorStatus << 16 | kHttRxSelStatusTlv | kHttRxSelRxMon));
+    CHECK(get32(m + 12) == kHttRxSelMgmtActionAll && get32(m + 24) == kHttRxSelMonStatusTlvs);
+    CHECK(httBuildMonStatusSelection(m, sizeof m, 0, false) == 72);
+    CHECK(get32(m) == (kHttMsgRxRingSelectionCfg | 1u << 8 | kHttRingRxdmaMonitorStatus << 16));
+    for (unsigned i = 2; i < 18; ++i) CHECK(get32(m + 4 * i) == 0);
+
+    // dpPollAwdlMo: moOwned keeps httTurn from discarding kHttErrDst/kHttStatus0..1; direct MSDU & link-desc MSDUs both deliver & recycle.
+    Arena ma;
+    auto *mw = static_cast<uint8_t *>(std::aligned_alloc(1u << 20, 12u << 20));
+    arenaInit(ma, mw, 0x3000'0000ull, 12u << 20);
+    HttRx mrx;
+    CHECK(httPlan(mrx, ma, true));
+    httFill(mrx);
+    for (unsigned i = 0; i < kHttRings; ++i) mrx.ring[i].announced = true;
+    mrx.moOwned = true;
+    // Simulate firmware consuming 10 refill buffers so httRefillPost has room to recycle them.
+    *mrx.ring[kHttRefill].tail = 10 * mrx.ring[kHttRefill].entryWords;
+    Dp mdp;
+    CHECK(dpPlan(mdp, ma, &mrx));
+    Chip mc;
+    ChipIo mio{&mc, chipRead, chipWrite};
+    dpProgram(mdp, mio);
+
+    // Put a monitor status buffer with HAL_PHYRX_RSSI_LEGACY (snr = 55 -> -40 dBm) on status ring 0.
+    HttRing &st0 = mrx.ring[kHttStatus0];
+    uint8_t *sva = mrx.statusVa[0][0];
+    std::memset(sva, 0, kRxBufferBytes);
+    put32(sva + 0, (kHalTlvPhyrxRssiLegacy << kHalTlvTagShift) | (16u << kHalTlvLenShift));
+    sva[8 + 8] = uint8_t(55);   // -95 + 55 = -40 dBm
+    put32(sva + 24, (kHalTlvRxPpduEndStatusDone << kHalTlvTagShift) | (8u << kHalTlvLenShift));
+    *st0.tail = 1 * st0.entryWords;
+    // Verify httTurn does NOT steal kHttStatus0 or kHttErrDst while moOwned == true.
+    httTurn(mrx);
+    CHECK(st0.ours == st0.entries - 1);
+
+    // Build two fake 48-byte Action frames: cookie 0 (direct MSDU, kRxDecapRaw) and cookie 1 (inside link descriptor 0, kRxDecapNativeWifi).
+    std::vector<uint8_t> act0(48, 0x11), act1(48, 0x22);
+    fillRx(mrx, 0, act0, 0, 0, true, kRxDecapRaw);
+    fillRx(mrx, 1, act1, 2, 0, true, kRxDecapNativeWifi);
+    HttRing &err = mrx.ring[kHttErrDst];
+    // Slot 0: direct MSDU cookie 0.
+    uint8_t *e0 = err.va + 0 * err.entryWords * 4;
+    std::memset(e0, 0, err.entryWords * 4);
+    httdetail::putBuffer(e0, mrx.refillBus[0], kRxBufRbmSw1, 0);
+    // Slot 1: link descriptor 0 pointing to cookie 1.
+    uint8_t *link0 = mdp.linkVa;
+    std::memset(link0, 0, kDpLinkDescBytes);
+    httdetail::putBuffer(link0 + kDpLinkMsduAt, mrx.refillBus[1], kRxBufRbmSw1, 1);
+    uint8_t *e1 = err.va + 1 * err.entryWords * 4;
+    std::memset(e1, 0, err.entryWords * 4);
+    httdetail::putBuffer(e1, mdp.linkBus, kDpRbmIdleDescDev0, 0);
+    put32(e1 + 28, kDpReoBufTypeLinkDesc);
+    *err.head = 2 * err.entryWords;
+
+    DpAwdlMoStats moStats;
+    struct SeenAct { uint32_t len; bool raw; int8_t rssi; uint32_t freq; uint8_t first; };
+    std::vector<SeenAct> got;
+    const uint32_t polled = dpPollAwdlMo(mdp, mio, moStats, true, 5745, 999999,
+                                         [&](const uint8_t *f, uint32_t len, bool raw, int8_t rssi, uint32_t freq, uint64_t) {
+      got.push_back({len, raw, rssi, freq, f[0]});
+      return true;
+    });
+    CHECK(polled == 3 && moStats.statusRecycled == 1 && moStats.statusPpdus == 1 && moStats.lastRssiDbm == -40);
+    CHECK(moStats.errEntries == 2 && moStats.errLinks == 1 && moStats.errLinksReturned == 1 && moStats.errMsdus == 2);
+    CHECK(moStats.errRecycled == 2 && moStats.errActionDelivered == 2 && got.size() == 2);
+    CHECK(got[0].len == 48 && got[0].raw && got[0].rssi == -40 && got[0].freq == 5745 && got[0].first == 0x11);
+    CHECK(got[1].len == 48 && !got[1].raw && got[1].rssi == -40 && got[1].freq == 5745 && got[1].first == 0x22);
+    CHECK(mdp.linkReturn.ours == 1 && *err.tail == 2 * err.entryWords);
+    std::free(mw);
+  }
   std::free(window);
   if (failures) {
     std::printf("dp_host: %d failure(s)\n", failures);

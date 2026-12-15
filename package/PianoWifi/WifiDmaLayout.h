@@ -12,8 +12,11 @@ namespace pianowifi {
 struct DmaConfig {
   uint32_t level = 0;
   uint32_t imageSegments = 0, phyBytes = 0, auxBytes = 0;
-  bool crashDump = false, msiSink = false, mode = false, rx = false, dp = false, reoPool = false;
+  bool crashDump = false, msiSink = false, mode = false, rx = false, dp = false, reoPool = false, awdl = false;
 };
+
+// AWDL M1 management TX DMA slot pool (only allocated when piano-wifi-awdl=1; 4 * 2 KiB = 8 KiB).
+constexpr uint32_t kAwdlMgmtTxSlots = 4u, kAwdlMgmtTxSlotBytes = 2048u;
 
 // Captured WLFW requests for WCN7860 (docs/drivers/wifi.md, seventh round).
 // Firmware chooses its regions after MHI starts. If they don't fit, WLFW can ask for smaller pieces or refuse startup.
@@ -91,6 +94,7 @@ inline uint32_t dmaWindowBytes(const DmaConfig &c)
     if (c.level >= 8) {
       charge(kConnProbeTries * kConnApProbeBytes);
       charge(kSaQuerySlotBytes);   // wifi-sa-query: the SA Query response's frame
+      if (c.awdl) charge(kAwdlMgmtTxSlotBytes, kAwdlMgmtTxSlots);   // piano-wifi-awdl=1: PSF/MIF/Action WMI_MGMT_TX pool
       if (c.rx && c.dp) {
         charge(9 * 4);
         charge(kDpTclEntries * kDpTclEntryWords * 4);

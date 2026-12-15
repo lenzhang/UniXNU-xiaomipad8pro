@@ -439,14 +439,15 @@ inline bool wmiParseReady(WmiReady &out, const uint8_t *payload, uint32_t length
 // The fixed structure is eleven words (identifier, type, subtype, the MAC address and its padding, how many stream entries
 // follow, the radio, and four the host leaves zero), then one stream entry per band.
 inline uint32_t wmiBuildVdevCreate(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId, const uint8_t *mac,
-                                   uint32_t pdevId, uint32_t chains)
+                                   uint32_t pdevId, uint32_t chains, uint32_t vdevType = kWmiVdevTypeStation,
+                                   uint32_t vdevSubtype = kWmiVdevSubtypeNone)
 {
   wmiBegin(w, buffer, capacity, kWmiCmdVdevCreate);
   uint8_t *cmd = wmiStruct(w, kWmiTagVdevCreateCmd, 11);
   if (cmd) {
     wmiPut(cmd, 0, vdevId);
-    wmiPut(cmd, 1, kWmiVdevTypeStation);
-    wmiPut(cmd, 2, kWmiVdevSubtypeNone);
+    wmiPut(cmd, 1, vdevType);
+    wmiPut(cmd, 2, vdevSubtype);
     for (unsigned i = 0; i < 6; ++i) cmd[3 * 4 + i] = mac ? mac[i] : 0;
     wmiPut(cmd, 5, kWmiBandCount);
     wmiPut(cmd, 6, pdevId);
@@ -476,6 +477,15 @@ inline uint32_t wmiBuildVdevDelete(WmiWriter &w, uint8_t *buffer, uint32_t capac
   return wmiEnd(w);
 }
 
+inline bool wmiParseVdevDeleteResp(uint32_t &vdevId, const uint8_t *payload, uint32_t length)
+{
+  uint32_t size = 0;
+  const uint8_t *ev = wmiFind(payload, length, kWmiTagVdevDeleteRespEvent, &size);
+  if (!ev || size < 4) return false;
+  vdevId = wmiGet(ev, 0);
+  return true;
+}
+
 // ------------------------------------------------------------------------------------------------ 605: a passive scan
 // A name an active scan's probes carry, as the start-scan command lays it out: its length, then 32 bytes.
 struct WmiScanName {
@@ -502,6 +512,9 @@ struct WmiScanRequest {
   uint32_t ssidCount = 0;
   const uint8_t *extraIe = nullptr;
   uint32_t extraIeLength = 0;
+  // Optional scan control / event mask extensions (0 for all STA scans; set for AWDL ROC).
+  uint32_t extraFlags = 0;
+  uint32_t extraEventMask = 0;
 };
 
 // The channel list this level scans: the 2.4 GHz band, then the 5 GHz band's channels that need no radar detection.
@@ -578,14 +591,14 @@ inline uint32_t wmiBuildStartScan(WmiWriter &w, uint8_t *buffer, uint32_t capaci
     wmiPut(cmd, 2, request.vdevId);
     wmiPut(cmd, 3, kWmiScanPriorityZero);
     wmiPut(cmd, 4, kWmiScanEvStarted | kWmiScanEvCompleted | kWmiScanEvBssChannel | kWmiScanEvForeignChannel |
-                       kWmiScanEvDequeued);
+                       kWmiScanEvDequeued | request.extraEventMask);
     wmiPut(cmd, 5, request.dwellActiveMs);
     wmiPut(cmd, 6, request.dwellPassiveMs);
     wmiPut(cmd, 7, request.minRestMs);
     wmiPut(cmd, 8, kWmiScanMaxRestMs);
     wmiPut(cmd, 12, singleChannel && request.maxScanTimeMs > 1000 ? 1000 : request.maxScanTimeMs);
     wmiPut(cmd, 13, kWmiScanProbeDelayMs);
-    wmiPut(cmd, 14, (request.passive ? kWmiScanFlagPassive : 0u) | kWmiScanFlagChanStatEvent);
+    wmiPut(cmd, 14, (request.passive ? kWmiScanFlagPassive : 0u) | kWmiScanFlagChanStatEvent | request.extraFlags);
     wmiPut(cmd, 16, channelCount);
     wmiPut(cmd, 17, 1);                        // one address to look for, the broadcast one below (this firmware's own host
                                                // always sends it, so that a later active scan's probes carry it)
@@ -631,6 +644,22 @@ inline uint32_t wmiBuildStopScan(WmiWriter &w, uint8_t *buffer, uint32_t capacit
     wmiPut(cmd, 1, request.scanId);
     wmiPut(cmd, 2, kWmiStopScanOne);
     wmiPut(cmd, 3, 0);
+    wmiPut(cmd, 4, kWmiPdevIdSoc);
+  }
+  return wmiEnd(w);
+}
+
+// Stop one scan targeting a specific vdev (used by secondary P2P_DEVICE AWDL ROC).
+inline uint32_t wmiBuildStopScanForVdev(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t requestorId,
+                                        uint32_t scanId, uint32_t vdevId)
+{
+  wmiBegin(w, buffer, capacity, kWmiCmdStopScan);
+  uint8_t *cmd = wmiStruct(w, kWmiTagStopScanCmd, 5);
+  if (cmd) {
+    wmiPut(cmd, 0, requestorId);
+    wmiPut(cmd, 1, scanId);
+    wmiPut(cmd, 2, kWmiStopScanOne);
+    wmiPut(cmd, 3, vdevId);
     wmiPut(cmd, 4, kWmiPdevIdSoc);
   }
   return wmiEnd(w);
