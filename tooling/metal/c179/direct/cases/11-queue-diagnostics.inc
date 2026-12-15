@@ -132,8 +132,9 @@ void descriptorCreditsAndLabels(id<MTLDevice> device)
     auto* nextEncoder = [next renderCommandEncoderWithDescriptor:renderPass(texture)];
     require(nextEncoder, "create the second labeled render encoder");
     nextEncoder.label = @"dm11 second";
+    // The report carries the groups still open on the encoder: Z stays open here,
+    // exactly as A stays open on the first buffer (the popped B is not reported).
     [nextEncoder pushDebugGroup:@"Z"];
-    [nextEncoder popDebugGroup];
     [nextEncoder drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:indirect indirectBufferOffset:0];
     [nextEncoder endEncoding];
     [next commit];
