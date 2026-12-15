@@ -138,6 +138,13 @@ static native::Buffer directHeapView(id<MTLHeap> heap, const BufferHandle& view)
     return h->computeRoot.borrowed_view(range.gpu_address() - h->computeRoot.gpu_address(), range.size(), view);
 }
 
+static native::Buffer directResidentHeap(id<MTLHeap> heap)
+{
+    if (![heap isKindOfClass:NAMDirectHeap.class])
+        throw std::invalid_argument("foreign Direct argument heap");
+    return directHeapView(heap, ((NAMDirectHeap*)heap)->backing);
+}
+
 @implementation NAMDirectHeap
 - (NSUInteger)size { return _descriptor.size; }
 - (MTLHeapType)type { return _descriptor.type; }
@@ -437,7 +444,17 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
     }
     return [self newAccelerationStructureWithSize:size];
 }
-- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; }
+- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor*>*)arguments
+{
+    return directDescriptorEncoder(self, arguments);
+}
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:(id<MTLBufferBinding>)binding
+{
+    if (![binding isKindOfClass:NAMDirectArgument.class] || binding.type != MTLBindingTypeBuffer)
+        return nil;
+    return [((NAMDirectArgument*)binding)->sourceFunction newArgumentEncoderWithBufferIndex:binding.index];
+}
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTierNone; }
 - (NSUInteger)maximumConcurrentCompilationTaskCount { return 1; } // Source compiler requests are serialized.
 - (NSUInteger)maxThreadExecutionWidth { return 32; }

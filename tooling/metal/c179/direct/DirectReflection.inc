@@ -5,6 +5,7 @@
 @public
     piano_direct_reflected_binding binding;
     NSString* argumentName;
+    NAMDirectFunction* sourceFunction;
 }
 @end
 
@@ -59,6 +60,8 @@ static MTLComputePipelineReflection* directComputeReflection(NAMDirectFunction* 
             [entries addObject:argument];
         }))
         return nil;
+    for (NAMDirectArgument* entry in entries)
+        entry->sourceFunction = function;
     auto* reflection = [NAMDirectComputeReflection new];
     reflection.entries = entries;
     return reflection;

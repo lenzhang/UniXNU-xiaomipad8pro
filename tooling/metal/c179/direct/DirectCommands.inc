@@ -1091,6 +1091,8 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
     return sampler;
 }
 
+static void directArgumentResources(native::Engine::Batch::Dispatch&, NSSet*, native::Engine&);
+
 @interface NAMDirectComputeEncoder : NAMDirectEncoder <MTLComputeCommandEncoder>
 @property(nonatomic) MTLDispatchType dispatchType;
 @end
@@ -1110,7 +1112,7 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
     std::array<size_t, native::buffer_slots> _threadgroup;
     native::Engine::Batch _batch;
     bool _barrier;
-    bool _indirectResources;
+    NSMutableSet* _indirectResources;
 }
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline
 {
@@ -1217,11 +1219,16 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage
 {
     (void)usage;
-    _indirectResources = true;
     if (resource.device != self.device)
         [self fail:@"foreign Direct compute resource"];
-    else
+    else {
+        // Allocation/import already pinned the pages. Keep the declared
+        // resource alive and include it in the shader's indirect lookup.
+        if (!_indirectResources)
+            _indirectResources = [NSMutableSet set];
+        [_indirectResources addObject:resource];
         [self.commandBuffer retainResource:resource];
+    }
 }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained[])resources count:(NSUInteger)count usage:(MTLResourceUsage)usage
 {
@@ -1230,11 +1237,16 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
 }
 - (void)useHeap:(id<MTLHeap>)heap
 {
-    _indirectResources = true;
     if (heap.device != self.device)
         [self fail:@"foreign Direct compute heap"];
-    else
+    else {
+        // Allocation/import already pinned the pages. Keep the declared
+        // resource alive and include it in the shader's indirect lookup.
+        if (!_indirectResources)
+            _indirectResources = [NSMutableSet set];
+        [_indirectResources addObject:heap];
         [self.commandBuffer retainResource:heap];
+    }
 }
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained[])heaps count:(NSUInteger)count
 {
@@ -1317,6 +1329,7 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
             if (dispatch.pipeline.uses_sampler(i) && _samplers[i])
                 dispatch.samplers.push_back({i, *_samplers[i]});
         }
+        directArgumentResources(dispatch, _indirectResources, engine);
         // useResource/useHeap may describe shader pointers outside the
         // direct binding table. Keep these launches ordered on both sides.
         const bool isolate = _indirectResources || directIsolatedKernel(_pipeline);

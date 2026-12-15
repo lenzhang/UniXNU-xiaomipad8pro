@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <bit>
 #include <cassert>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 
@@ -402,6 +403,35 @@ RootTable pack_roots(const Dispatch& d)
     table.entries[1] = {d.root_table.address + offsetof(RootTable, sink),
                         RootTable::first_resident, end - RootTable::first_resident, 0};
     return table;
+}
+
+// Keep the fixed UBO prefix (including the sink) at its original offsets.
+// A dynamically sized directory follows it only for indirect residency.
+void append_resident_ranges(RootTable& table, std::vector<GpuRange>& ranges, std::byte* tail)
+{
+    auto& sink = table.entries[1];
+    for (size_t i = 0; i < sink[2]; ++i) {
+        auto& entry = table.entries[RootTable::first_resident + i];
+        ranges.push_back({entry[0], entry[2]});
+        entry = {};
+    }
+    std::ranges::sort(ranges, {}, &GpuRange::address);
+    size_t count = 0;
+    for (const auto range : ranges) {
+        if (count && range.address < ranges[count-1].address + ranges[count-1].bytes) {
+            auto& prev = ranges[count-1];
+            prev.bytes = std::max(prev.bytes, range.address + range.bytes - prev.address);
+        } else {
+            ranges[count++] = range;
+        }
+    }
+    sink[1] = sizeof(RootTable) / sizeof(RootTable::Entry);
+    sink[2] = count;
+    for (size_t i = 0; i < count; ++i) {
+        const auto range = ranges[i];
+        const RootTable::Entry entry{range.address, range.address, range.bytes, 0};
+        std::memcpy(tail + i * sizeof(entry), &entry, sizeof(entry));
+    }
 }
 
 bool GpuRange::contains(uint64_t start, uint64_t length, uint64_t alignment) const

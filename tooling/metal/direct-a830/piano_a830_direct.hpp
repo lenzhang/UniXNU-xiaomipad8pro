@@ -228,10 +228,21 @@ struct SamplerBinding {
     Sampler sampler;
 };
 
+// The application can write handles from either CPU or GPU. Resolve from
+// declared residency, never by scanning the current argument-buffer bytes.
+struct ArgumentResources {
+    struct Image { uint64_t id; Texture2D texture; uint32_t flags; };
+    struct State { uint64_t id; Sampler sampler; };
+    std::vector<Buffer> buffers;
+    std::vector<Image> images;
+    std::vector<State> samplers;
+};
+
 struct DispatchResources {
     std::span<const ThreadgroupMemory> threadgroup{};
     std::span<const TextureBinding> textures{};
     std::span<const SamplerBinding> samplers{};
+    const ArgumentResources* arguments = nullptr;
 };
 
 struct ComputePipelineInfo {
@@ -251,6 +262,7 @@ public:
     uint32_t buffer_mask() const;
     bool uses_texture(unsigned index) const;
     bool uses_sampler(unsigned index) const;
+    bool uses_argument_table(unsigned table) const;
     bool uses_physical_addresses() const;
     bool uses_ray_intersection() const;
 
@@ -287,6 +299,7 @@ public:
             std::vector<TextureBinding> textures;
             std::vector<SamplerBinding> samplers;
             bool barrier_before = false;
+            std::shared_ptr<const ArgumentResources> arguments;
         };
         struct Blit {
             size_t before_dispatch;
