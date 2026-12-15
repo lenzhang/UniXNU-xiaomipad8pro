@@ -80,7 +80,7 @@ void validate_spec(const TextureSpec& spec)
 
     if ((!volume && spec.depth != 1) ||
         ((volume || spec.type == TextureType::d1 || spec.type == TextureType::d2) && spec.layers != 1) ||
-        (is_1d(spec.type) && (spec.height != 1 || spec.format == Format::depth32_float)) ||
+        (is_1d(spec.type) && (spec.height != 1 || format_info(spec.format).depth_stencil())) ||
         (is_cube(spec.type) && (spec.width != spec.height || spec.layers % 6)) ||
         (spec.type == TextureType::cube && spec.layers != 6))
         throw std::invalid_argument("texture extents do not match the texture type");
@@ -99,6 +99,8 @@ uint32_t format_word(const FormatInfo& format, bool swap_rb, const ComponentMapp
         // Compose that mapping with the caller's view, including gathers.
         if (format.numeric == Numeric::XR && format.bytes == 8 && (component == 0 || component == 2))
             component = 2 - component;
+        if (format.format == Format::x24_stencil8 && component < 2)
+            component = component ? unsigned(Swizzle::zero) : unsigned(Swizzle::green);
         if (component >= encodings.size())
             throw std::invalid_argument("unknown texture swizzle");
         word |= encodings[component] << (10 + i * 3);
@@ -149,7 +151,7 @@ TextureLayout TextureLayout::create(const TextureSpec& spec)
     const auto format_bytes = format_info(spec.format).bytes;
     const auto cpp = format_bytes * spec.samples;
     const bool volume = spec.type == TextureType::d3;
-    const bool depth = spec.format == Format::depth32_float;
+    const bool depth = format_info(spec.format).depth_stencil();
     const bool rg8 = format_info(spec.format).rg8() && spec.samples == 1 && !spec.mutable_format;
     const bool tiled = depth || (spec.mode != LayoutMode::linear && !is_1d(spec.type) &&
                                  spec.width >= linear_mip_threshold);
@@ -248,7 +250,27 @@ TextureLayout TextureLayout::create(const TextureSpec& spec)
 
     const uint64_t total_color = fixed_color + color_stride * slice_count;
     layout.size_ = import_offset + flags_bytes + total_color;
+    if (spec.format == Format::depth32_stencil8) {
+        layout.stencil_offset_ = layout.size_;
+        layout.size_ = layout.stencil_plane().size_bytes();
+    }
     return layout;
+}
+
+TextureLayout TextureLayout::stencil_plane() const
+{
+    if (spec_.format != Format::depth32_stencil8)
+        throw std::invalid_argument("no separate stencil plane");
+    auto plane = spec_;
+    plane.format = Format::stencil8;
+    plane.mode = LayoutMode::tiled;
+    auto result = create(plane);
+    if (result.size_ > address_limit - stencil_offset_)
+        throw std::invalid_argument("stencil plane exceeds the texture address space");
+    for (uint32_t i = 0; i < plane.mip_levels; ++i)
+        result.mips_[i].offset += stencil_offset_;
+    result.size_ += stencil_offset_;
+    return result;
 }
 
 uint64_t TextureLayout::layer_stride(uint32_t level) const
@@ -326,6 +348,8 @@ TextureDescriptors pack_texture(const TextureLayout& layout, const TextureView& 
     }
 
     result.storage = d;
+    if (spec.format == Format::depth24_stencil8 || spec.format == Format::x24_stencil8)
+        result.storage[3] = (d[3] & ~255u) | (mip.mode == LayoutMode::ubwc ? 0x91 : 0x30);
     if (cube)
         result.storage[1] = uint32_t(base >> 32) | (1u << 17) | (layers << 20);
     return result;

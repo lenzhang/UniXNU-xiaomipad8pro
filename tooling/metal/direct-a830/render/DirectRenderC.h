@@ -96,6 +96,7 @@ struct piano_render_attachment {
     uint32_t format, load, store; /* MTLPixelFormat, MTLLoadAction, MTLStoreAction (0..3). */
     struct piano_render_surface backing, resolve;
     uint32_t clear[4]; /* Native RB_RESOLVE_CLEAR_COLOR RGBA words. */
+    uint8_t clear_mask; /* Zero means all channels. D24 and S8 use 7 and 8. */
 };
 
 struct piano_render_pass_desc {

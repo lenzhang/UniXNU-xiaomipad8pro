@@ -79,6 +79,8 @@ tiler::Format native_format(rop::PixelFormat format)
     case P::BGR10A2Unorm: return F::BGR10A2;
     case P::RGBA16Float: return F::RGBA16Float;
     case P::RGBA32Float: return F::RGBA32Float;
+    case P::Depth16Unorm: return F::Depth16;
+    case P::Depth24Unorm_Stencil8: return F::Depth24Stencil8;
     case P::Depth32Float: case P::Depth32Float_Stencil8: return F::Depth32Float;
     case P::Stencil8: return F::Stencil8;
     default:
@@ -118,7 +120,7 @@ tiler::Attachment native_attachment(const Attachment& attachment, unsigned index
     const auto format = index == 9 && attachment.format == rop::PixelFormat::Depth32Float_Stencil8 ?
         tiler::Format::Stencil8 : native_format(attachment.format);
     return {format, attachment.load, attachment.store,
-            native_surface(attachment.backing), native_surface(attachment.resolve), attachment.clear};
+            native_surface(attachment.backing), native_surface(attachment.resolve), attachment.clear, false, attachment.clear_mask};
 }
 
 tiler::Pass native_pass(const RenderPass& pass)
@@ -354,11 +356,11 @@ rop::RopState rop_state(const Draw& draw, const RenderPass& pass, const Pipeline
     else if (pass.stencil)
         state.depth_stencil_format = rop::PixelFormat::Stencil8;
     else if (pass.depth)
-        state.depth_stencil_format = rop::PixelFormat::Depth32Float;
+        state.depth_stencil_format = depth;
     const uint32_t shader_depth_format = uint32_t(pass.depth && pass.stencil ?
         rop::PixelFormat::Depth32Float_Stencil8 : depth);
     const bool split_depth = pass.depth && pass.stencil &&
-        pipeline.formats.depth_format == uint32_t(rop::PixelFormat::Depth32Float);
+        pipeline.formats.depth_format == uint32_t(depth);
     if (pipeline.formats.samples != pass.samples ||
         (!split_depth && pipeline.formats.depth_format != shader_depth_format))
         throw std::invalid_argument("render pipeline sample count or depth format differs from the pass");
@@ -964,6 +966,8 @@ pipe_format spill_format(tiler::Format format)
     case F::BGR10A2: return PIPE_FORMAT_B10G10R10A2_UNORM;
     case F::RGBA16Float: return PIPE_FORMAT_R16G16B16A16_FLOAT;
     case F::RGBA32Float: return PIPE_FORMAT_R32G32B32A32_FLOAT;
+    case F::Depth16: return PIPE_FORMAT_Z16_UNORM;
+    case F::Depth24Stencil8: return PIPE_FORMAT_Z24_UNORM_S8_UINT;
     case F::Depth32Float: return PIPE_FORMAT_Z32_FLOAT;
     case F::Stencil8: return PIPE_FORMAT_S8_UINT;
     }

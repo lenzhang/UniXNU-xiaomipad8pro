@@ -261,6 +261,47 @@ static DirectDeviceState* gDirectDeviceState;
                rowPitch:(NSUInteger)pitch upload:(bool)upload;
 @end
 
+// Called after the render encoder has filled both generic attachment records.
+[[maybe_unused]] static void directDepthStencilAttachments(piano_render_pass_desc& pass,
+                                                           MTLRenderPassDescriptor* descriptor)
+{
+    auto& depth = pass.depth;
+    auto& stencil = pass.stencil;
+    const auto d = descriptor.depthAttachment;
+    const auto s = descriptor.stencilAttachment;
+    const auto z = d.clearDepth;
+    const auto ref = s.clearStencil & 255;
+    if (depth.format)
+        depth.clear[0] = native::rop::depth_clear(tex::Format(depth.format), z, ref);
+    if (!stencil.format) {
+        if (depth.format == 255) depth.clear_mask = 7;
+        return;
+    }
+    auto* t = (NAMDirectTexture*)s.texture;
+    if (stencil.format == 255) {
+        if (!depth.format) depth = stencil;
+        else if (d.texture != s.texture || d.level != s.level || d.slice != s.slice || d.depthPlane != s.depthPlane)
+            throw std::invalid_argument("packed depth and stencil must address the same subresource");
+        depth.clear[0] = native::rop::depth_clear(tex::Format::depth24_stencil8, z, ref);
+        depth.clear_mask = (d.texture && d.loadAction == MTLLoadActionClear ? 7 : 0) |
+                           (s.loadAction == MTLLoadActionClear ? 8 : 0);
+        if (depth.clear_mask) depth.load = MTLLoadActionClear;
+        else if (s.loadAction == MTLLoadActionLoad) depth.load = MTLLoadActionLoad;
+        if (s.storeAction == MTLStoreActionStore) depth.store = MTLStoreActionStore;
+        stencil = {};
+        return;
+    }
+    if (stencil.format == 260) {
+        const auto plane = t->layout->stencil_plane();
+        const auto& mip = plane.mips()[s.level];
+        const auto stride = plane.layer_stride(u32(s.level));
+        stencil.backing = {{t->backing.get(), t->backing ? mip.offset + stride * (s.slice + s.depthPlane) : 0, 0},
+                           stride, mip.row_pitch, true, {}, 0, 0};
+    }
+    stencil.format = MTLPixelFormatStencil8;
+    stencil.clear[0] = ref;
+}
+
 static BufferHandle allocateMetal(NSUInteger size)
 {
     piano_render_buffer* buffer = nullptr;
@@ -300,7 +341,7 @@ static tex::TextureLayout directTextureLayout(MTLTextureDescriptor* desc, uint64
     const auto type = desc.textureType == MTLTextureType2DArray || desc.textureType == MTLTextureType2DMultisampleArray ?
                       tex::TextureType::d2_array : tex::TextureType::d2;
     const auto samples = u32(desc.sampleCount);
-    const auto mode = !pitch && (samples > 1 || desc.pixelFormat == MTLPixelFormatDepth32Float) ?
+    const auto mode = !pitch && (samples > 1 || tex::format_info(format.texture).depth_stencil()) ?
                       tex::LayoutMode::tiled : tex::LayoutMode::linear;
     tex::TextureSpec spec{.format = format.texture, .type = type, .mode = mode, .width = u32(desc.width),
         .height = u32(desc.height), .depth = u32(desc.depth), .layers = u32(desc.arrayLength),

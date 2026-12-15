@@ -38,7 +38,7 @@ constexpr Carve carve(bool sysmem = false)
             pos, attr, bv_pos, sizes};
 }
 
-enum class Format : uint16_t { RGBA8, BGRA8, BGR10A2, RGBA16Float, RGBA32Float, Depth32Float, Stencil8 };
+enum class Format : uint16_t { RGBA8, BGRA8, BGR10A2, RGBA16Float, RGBA32Float, Depth32Float, Stencil8, Depth16, Depth24Stencil8 };
 
 // Keep the original plan IDs. Additional colors use a disjoint Metal range.
 constexpr Format color_format(uint32_t metal) { return Format(0x400 + metal); }
@@ -72,6 +72,7 @@ struct Attachment {
     // Caller certifies no draw or clear can affect a bin with zero visibility.
     // Only a load and its unchanged backing store may use this predicate.
     bool allow_visibility_skip = false;
+    uint8_t clear_mask = 15;
 };
 
 struct Rect {

@@ -1793,6 +1793,10 @@ void test_formats()
         REQUIRE(pack_clear(row.format, {}) == ClearWords{});
         REQUIRE(pack_clear(row.format, {1, 1, 1, 1})[0] != 0);
     }
+    REQUIRE(depth_clear(F::depth16_unorm, .5, 0) == 0x8000);
+    REQUIRE(depth_clear(F::depth24_stencil8, .5, 0x6a) == 0x6a800000);
+    REQUIRE(depth_clear(F::depth32_stencil8, .5, 0) == 0x3f000000);
+    REQUIRE(format_info(PixelFormat::Depth24Unorm_Stencil8).depth_bits == 24);
     REQUIRE(pack_clear(F::a8_unorm, {0, 0, 0, .5})[0] == 128);
     REQUIRE(pack_clear(F::rg8_srgb, {.5, 1})[0] == 0xffbc);
     REQUIRE(pack_clear(F::rg16_unorm, {1, .5})[0] == 0x8000ffff);

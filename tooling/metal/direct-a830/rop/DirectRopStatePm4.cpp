@@ -200,6 +200,7 @@ constexpr FormatRow kFormats[] = {
      bytes, FormatClass::kind, 0, false, #metal},
 #include "../tex/DirectFormats.inc"
 #undef DIRECT_FORMAT
+    {PixelFormat::Depth24Unorm_Stencil8, 2, 0, 0, FormatClass::None, 24, true, "Depth24Unorm_Stencil8"},
     {PixelFormat::Depth16Unorm, 1, 0, 0, FormatClass::None, 16, false, "Depth16Unorm"},
     {PixelFormat::Depth32Float, 4, 0, 0, FormatClass::None, 32, false, "Depth32Float"},
     {PixelFormat::Stencil8, 4, 0, 0, FormatClass::None, 0, true, "Stencil8"},

@@ -228,6 +228,28 @@ void format_vectors()
 
 void layouts()
 {
+    // FDL TILE6_3, 65x17: D16 and D24 align to 256-byte multiples
+    // and 16 rows. Separate S8 aligns to 128 bytes and 32 rows.
+    struct DepthCase { Format format; pipe_format pipe; uint32_t code, pitch, size; };
+    for (const auto v : {
+            DepthCase{Format::depth16_unorm, PIPE_FORMAT_Z16_UNORM, 0x15, 256, 8192},
+            DepthCase{Format::depth24_stencil8, PIPE_FORMAT_Z24_UNORM_S8_UINT, 0xa0, 512, 16384},
+            DepthCase{Format::stencil8, PIPE_FORMAT_S8_UINT, 5, 128, 4096},
+            DepthCase{Format::x32_stencil8, PIPE_FORMAT_S8_UINT, 5, 128, 4096},
+            DepthCase{Format::x24_stencil8, PIPE_FORMAT_X24S8_UINT, 0xea, 512, 16384}}) {
+        TextureSpec spec{.format = v.format, .mode = LayoutMode::tiled, .width = 65, .height = 17};
+        against_fdl(spec, v.pipe);
+        const auto layout = TextureLayout::create(spec);
+        const auto desc = pack_texture(layout, {}, {iova, v.size});
+        check((desc.sampled[3] & 255) == v.code && layout.mips()[0].row_pitch == v.pitch &&
+              layout.size_bytes() == v.size && layout.tile_all(), "depth or stencil pitch and extent");
+        check(!format_info(v.format).blend() && !format_info(v.format).storage(), "depth capabilities");
+    }
+    const auto ds = TextureLayout::create({.format = Format::depth32_stencil8, .type = TextureType::d2_array,
+        .width = 65, .height = 17, .layers = 2});
+    check(ds.size_bytes() == 40960 && ds.stencil_plane().mips()[0].offset == 32768 &&
+          ds.stencil_plane().layer_stride(0) == 4096, "D32 and S8 disjoint complete arrays");
+    check((pack_texture(ds, {}, {iova, 40960}).sampled[3] & 255) == 0x4a, "D32S8 depth sample");
     against_fdl({.format = Format::bgr10_xr, .width = 32, .height = 32}, PIPE_FORMAT_B10G10R10A2_UNORM);
     against_fdl({.format = Format::bgra10_xr, .width = 32, .height = 32}, PIPE_FORMAT_R16G16B16A16_UNORM);
     for (const auto format : {Format::bgr10_xr, Format::bgra10_xr}) {

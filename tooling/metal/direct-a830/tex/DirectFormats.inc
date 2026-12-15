@@ -65,4 +65,12 @@ DIRECT_COLOR(rg32_uint, RG32Uint, 103, R32G32_UINT, 8, 0x68, 0, Uint, 2, 1, 1)
 DIRECT_COLOR(rg32_sint, RG32Sint, 104, R32G32_SINT, 8, 0x69, 0, Sint, 2, 1, 1)
 DIRECT_COLOR(rgba32_uint, RGBA32Uint, 123, R32G32B32A32_UINT, 16, 0x83, 0, Uint, 4, 1, 1)
 DIRECT_COLOR(rgba32_sint, RGBA32Sint, 124, R32G32B32A32_SINT, 16, 0x84, 0, Sint, 4, 1, 1)
+
+DIRECT_FORMAT(depth16_unorm, Depth16Unorm, 250, Z16_UNORM, 2, 0x15, 0, Depth, 1, 1, 1)
+DIRECT_FORMAT(stencil8, Stencil8, 253, S8_UINT, 1, 0x05, 0, Stencil, 1, 1, 1)
+DIRECT_FORMAT(depth24_stencil8, Depth24Unorm_Stencil8, 255, Z24_UNORM_S8_UINT, 4, 0xa0, 0, Depth, 2, 1, 1)
+// D32S8 uses separate Z32 and S8 images, with one allocation and lifetime.
+DIRECT_FORMAT(depth32_stencil8, Depth32Float_Stencil8, 260, Z32_FLOAT, 4, 0x4a, 0, Depth, 1, 1, 1)
+DIRECT_FORMAT(x32_stencil8, X32_Stencil8, 261, S8_UINT, 1, 0x05, 0, Stencil, 1, 1, 1)
+DIRECT_FORMAT(x24_stencil8, X24_Stencil8, 262, X24S8_UINT, 4, 0xea, 0, Stencil, 1, 1, 1)
 #undef DIRECT_COLOR

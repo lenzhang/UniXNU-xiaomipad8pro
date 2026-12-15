@@ -384,7 +384,9 @@ void set_attachments(Writer& out, const Pass& pass, const Resources& resources, 
         out.reg(A6XX_SP_PS_MRT_REG(i, .color_format = a6xx_format(info.rb)));
     }
 
-    const auto format = pass.depth ? DEPTH6_32 : DEPTH6_NONE;
+    const auto format = !pass.depth ? DEPTH6_NONE :
+        pass.depth->format == Format::Depth16 ? DEPTH6_16 :
+        pass.depth->format == Format::Depth24Stencil8 ? DEPTH6_24_8 : DEPTH6_32;
     out.reg(RB_DEPTH_BUFFER_INFO(A8XX, .depth_format = format,
                                  .tilemode = pass.depth ? TILE6_3 : TILE6_LINEAR,
                                  .losslesscompen = flags[depth_id].has_value()));
@@ -425,7 +427,7 @@ void clear_attachments(Writer& out, const Pass& pass, Rect rect, const Resources
 
         out.registers(REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0, att->clear);
         out.reg(A6XX_RB_RESOLVE_OPERATION(.type = BLIT_EVENT_CLEAR, .sample_0 = depth_stencil,
-                                         .depth = depth_stencil, .clear_mask = 0xf, .buffer_id = id));
+                                         .depth = depth_stencil, .clear_mask = att->clear_mask, .buffer_id = id));
         for (uint32_t layer = 0; layer < pass.layers && !out.full(); ++layer) {
             const uint64_t base = surface.range.iova + surface.layer_stride * layer;
             out.registers(sys_info.reg, {lo(sys_info.value), lo(base), hi(base), surface.row_pitch / 64});

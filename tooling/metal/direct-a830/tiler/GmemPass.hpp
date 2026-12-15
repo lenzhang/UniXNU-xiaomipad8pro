@@ -21,6 +21,8 @@ constexpr FormatInfo format_info(Format format)
     case Format::BGR10A2:     return {4, 0x37, 1};
     case Format::RGBA16Float: return {8, 0x62, 0};
     case Format::RGBA32Float: return {16, 0x82, 0};
+    case Format::Depth16: return {2, 0x15, 0};
+    case Format::Depth24Stencil8: return {4, 0xa0, 0};
     case Format::Depth32Float: return {4, 0x4a, 0};
     case Format::Stencil8:    return {1, 0x05, 0};
     }

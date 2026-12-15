@@ -36,7 +36,8 @@ bool valid_pass(const Pass& pass)
         const auto& att = attachment(pass, id);
         if (!att)
             continue;
-        const uint32_t format_id = att->format == Format::Depth32Float ? depth_id :
+        const uint32_t format_id = (att->format == Format::Depth32Float || att->format == Format::Depth16 ||
+                                    att->format == Format::Depth24Stencil8) ? depth_id :
                                    att->format == Format::Stencil8 ? stencil_id : 0;
         if ((id < depth_id ? format_id != 0 : format_id != id) ||
             !format_info(att->format).cpp || att->load > LoadAction::Clear ||

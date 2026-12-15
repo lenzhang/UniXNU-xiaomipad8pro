@@ -103,7 +103,7 @@ enum class PixelFormat : uint16_t {
 #include "../tex/DirectFormats.inc"
 #undef DIRECT_FORMAT
     Depth16Unorm = 250, Depth32Float = 252, Stencil8 = 253,
-    Depth32Float_Stencil8 = 260
+    Depth24Unorm_Stencil8 = 255, Depth32Float_Stencil8 = 260
 };
 
 constexpr PixelFormat from_metal(uint32_t metal)

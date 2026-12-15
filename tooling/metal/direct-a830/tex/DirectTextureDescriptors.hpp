@@ -106,6 +106,8 @@ public:
     uint32_t row_alignment() const { return row_alignment_; }
     bool tile_all() const { return tile_all_; }
     uint64_t layer_stride(uint32_t level) const;
+    TextureLayout stencil_plane() const;
+    uint64_t stencil_offset() const { return stencil_offset_; }
     uint64_t flag_layer_stride() const { return flag_layer_stride_; }
 
 private:
@@ -113,7 +115,7 @@ private:
     TextureLayout() = default;
     TextureSpec spec_;
     std::array<MipLayout, max_mips> mips_{};
-    uint64_t size_ = 0;
+    uint64_t size_ = 0, stencil_offset_ = 0;
     uint64_t layer_stride_ = 0;
     uint64_t flag_layer_stride_ = 0;
     uint32_t base_alignment_ = 0;

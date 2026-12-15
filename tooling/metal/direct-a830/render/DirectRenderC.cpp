@@ -84,7 +84,8 @@ std::optional<Attachment> attachment(const piano_render_attachment& input)
         throw std::invalid_argument("unrepresentable Metal attachment state");
     return Attachment{rop::from_metal(input.format), tiler::LoadAction(input.load),
                       tiler::StoreAction(input.store), surface(input.backing), surface(input.resolve),
-                      {input.clear[0], input.clear[1], input.clear[2], input.clear[3]}};
+                      {input.clear[0], input.clear[1], input.clear[2], input.clear[3]},
+                      uint8_t(input.clear_mask ? input.clear_mask : 15)};
 }
 
 gfx::ShaderSource source(const piano_render_shader& input)

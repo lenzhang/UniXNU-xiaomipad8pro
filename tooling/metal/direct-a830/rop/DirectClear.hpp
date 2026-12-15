@@ -17,6 +17,13 @@ inline uint32_t pack_unorm(double value, unsigned bits)
     return uint32_t(std::round(std::clamp(value, 0., 1.) * ((1u << bits) - 1)));
 }
 
+inline uint32_t depth_clear(tex::Format format, double z, uint32_t stencil)
+{
+    if (format == tex::Format::depth16_unorm) return pack_unorm(z, 16);
+    if (format == tex::Format::depth24_stencil8) return pack_unorm(z, 24) | (stencil << 24);
+    return std::bit_cast<uint32_t>(float(z));
+}
+
 // E5M6/E5M5 have the binary16 exponent and no sign. Round once at the
 // destination precision, allowing mantissa carry into the exponent.
 inline uint32_t pack_ufloat(double value, int fraction)

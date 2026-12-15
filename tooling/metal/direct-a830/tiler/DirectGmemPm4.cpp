@@ -250,7 +250,9 @@ void set_attachments(Writer& out, const Pass& pass, const Plan& plan)
         out.reg(A6XX_SP_PS_MRT_REG(i, .color_format = a6xx_format(info.rb)));
         out.reg(RB_MRT_GMEM_DIMENSION_REG(A8XX, i, .width = w, .height = h));
     }
-    const auto depth_format = pass.depth ? DEPTH6_32 : DEPTH6_NONE;
+    const auto depth_format = !pass.depth ? DEPTH6_NONE :
+        pass.depth->format == Format::Depth16 ? DEPTH6_16 :
+        pass.depth->format == Format::Depth24Stencil8 ? DEPTH6_24_8 : DEPTH6_32;
     out.reg(RB_DEPTH_BUFFER_INFO(A8XX, .depth_format = depth_format, .tilemode = TILE6_3));
     out.reg(GRAS_SU_DEPTH_BUFFER_INFO(A8XX, .depth_format = depth_format));
     out.registers(REG_A6XX_RB_DEPTH_BUFFER_PITCH, {0, 0, 0, 0, plan.planes[depth_id].offset});
@@ -416,7 +418,7 @@ void transfer(Writer& out, const Attachment& att, uint32_t id, const Plane& plan
     out.reg(A6XX_RB_RESOLVE_GMEM_BUFFER_INFO(msaa(samples)));
     out.reg(A6XX_RB_RESOLVE_CNTL_0(0));
     out.reg(A6XX_RB_RESOLVE_OPERATION(.type = type, .sample_0 = depth_stencil, .depth = depth_stencil,
-                                    .clear_mask = type == BLIT_EVENT_CLEAR ? 0xfu : 0u, .buffer_id = id));
+                                    .clear_mask = type == BLIT_EVENT_CLEAR ? att.clear_mask : 0u, .buffer_id = id));
     // The event uses sysmem format metadata even for a GMEM-only clear.
     const auto sys_info = A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO(
         .tile_mode = surface.tiled ? TILE6_3 : TILE6_LINEAR, .samples = msaa(surface_samples),

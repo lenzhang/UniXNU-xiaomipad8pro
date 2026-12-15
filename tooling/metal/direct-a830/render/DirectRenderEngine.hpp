@@ -82,6 +82,7 @@ struct Attachment {
     Surface backing;
     Surface resolve;
     std::array<uint32_t, 4> clear{}; // Native RB_RESOLVE_CLEAR_COLOR, in RGBA order.
+    uint8_t clear_mask = 15;
 };
 
 struct RenderPass {
