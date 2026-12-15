@@ -45,7 +45,10 @@
       "class": "PianoWifiAwdlInterface",
       "base": "IOEthernetInterface",
       "base_kext": "com.apple.iokit.IONetworkingFamily",
-      "slots": 346
+      "slots": 346,
+      "ignore_slots": [
+        16
+      ]
     },
     {
       "class": "PianoWifiAwdl",
