@@ -1550,11 +1550,9 @@ static void testPureDirectPaths(NSData *vectorAddAir)
 
     // 6. selector_fallthrough (NAMDirectDevice forwardInvocation + NAMDirectCommandBuffer unsupported:)
     {
-        // newBinaryArchiveWithDescriptor:error: is declared on MTLDevice protocol but not implemented by NAMDirectDevice.
-        NSError *err = nil;
-        auto *archDesc = [MTLBinaryArchiveDescriptor new];
-        id<MTLBinaryArchive> archive = [device newBinaryArchiveWithDescriptor:archDesc error:&err];
-        (void)archive;
+        // This factory has a protocol signature and no Direct implementation.
+        auto *descriptor = [MTLRasterizationRateMapDescriptor rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake(8, 8, 1)];
+        require(![device newRasterizationRateMapWithDescriptor:descriptor], "missing device factory did not return nil");
         require(failure_count(FailureReason::selector_fallthrough) == 1, "device forwardInvocation not counted once");
         NAMDirectObject *object = [NAMDirectObject new];
         NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:
@@ -1575,7 +1573,8 @@ static void testPureDirectPaths(NSData *vectorAddAir)
         [cb unsupported:@selector(encodeSignalEvent:value:)];
         [cb commit];
         [cb waitUntilCompleted];
-        require(cb.status == MTLCommandBufferStatusError, "unsupported CB did not fail");
+        require(cb.status == MTLCommandBufferStatusCompleted && !cb.error,
+                "unsupported non-writing selector failed the command buffer");
         require(failure_count(FailureReason::selector_fallthrough) == 3, "CB unsupported not counted as selector_fallthrough");
         require(failure_count(FailureReason::command_buffer_failed) == 0, "CB unsupported double-counted as command_buffer_failed");
     }

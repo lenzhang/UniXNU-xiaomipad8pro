@@ -45,55 +45,66 @@ public:
     }
 };
 
-void expectOnce(std::string_view log, std::string_view selector)
+void expectOnce(std::string_view log, id target, SEL selector)
 {
-    const auto pattern = " selector=" + std::string(selector) + "\n";
+    const auto pattern = " class=" + std::string(object_getClassName(target)) +
+        " selector=" + sel_getName(selector) + "\n";
     const auto first = log.find(pattern);
     require(first != std::string_view::npos && log.find(pattern, first + pattern.size()) == std::string_view::npos,
-            ("expected one missing-selector diagnostic for " + std::string(selector)).c_str());
+            ("expected one missing-selector diagnostic for" + pattern).c_str());
 }
 
 using FailureCount = uint64_t (*)() noexcept;
 
-void checkFailure(id<MTLCommandQueue> queue, id<MTLBuffer> buffer, id<MTLDrawable> drawable,
-                  FailureCount failures, SEL selector, bool onEncoder, void (^send)(id))
+void checkFallthrough(id object, FailureCount failures)
+{
+    id<NAMHostMissingSelector> target = object;
+    require(class_addProtocol(object_getClass(target), @protocol(NAMHostMissingSelector)),
+            "declare the host's missing selectors");
+    for (unsigned repeat = 0; repeat < 2; ++repeat) {
+        const auto count = failures();
+        [target pianoMissingDebugMarker:@"missing marker"];
+        require(failures() == count + 1, "void selector fallthrough was not counted once");
+        require([target pianoMissingOperation:17] == 0 && failures() == count + 2,
+                "non-void selector did not return zero and count once");
+        require([target pianoMissingCommandValue] == 0 && failures() == count + 3,
+                "optional informational query did not return zero and count once");
+    }
+}
+
+id<MTLRenderCommandEncoder> checkFailure(id<MTLCommandQueue> queue, id<MTLBuffer> buffer, id<MTLTexture> texture,
+                                        id<MTLDrawable> drawable, FailureCount failures)
 {
     const auto before = readStats();
     auto gate = [queue commandBuffer];
     [gate enqueue];
     auto command = [queue commandBuffer];
-    auto encoder = [command blitCommandEncoder];
-    require(gate && command && encoder, "create queue reservation and failure fixtures");
-    const auto beforeMarkers = failures();
-    command.label = @"dm10 command buffer";
-    encoder.label = @"dm10 encoder";
-    [command pushDebugGroup:@"command group"];
-    [encoder pushDebugGroup:@"encoder group"];
-    [encoder insertDebugSignpost:@"before unsupported call"];
-    [encoder popDebugGroup];
-    [command popDebugGroup];
-    require(failures() == beforeMarkers && !command.error && [encoder.label isEqualToString:@"dm10 encoder"] &&
-            [command.label isEqualToString:@"dm10 command buffer"], "debug markers or labels charged a refusal");
-    [encoder fillBuffer:buffer range:NSMakeRange(0, buffer.length) value:0x23];
+    auto blit = [command blitCommandEncoder];
+    require(gate && command && blit, "create queue reservation and failure fixtures");
+    [blit fillBuffer:buffer range:NSMakeRange(0, buffer.length) value:0x23];
+    [blit endEncoding];
+
+    auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    auto encoder = [command renderCommandEncoderWithDescriptor:pass];
+    MTLDrawPrimitivesIndirectArguments args{3, 1, 0, 0};
+    auto indirect = [queue.device newBufferWithBytes:&args length:sizeof(args) options:shared];
+    require(encoder && indirect && !command.error, "create the missing indirect draw fixture");
+    encoder.label = @"dm10 indirect draw";
     [command presentDrawable:drawable];
-    id<NAMHostMissingCommandEffect> target = onEncoder ? (id)encoder : (id)command;
-    class_addProtocol(object_getClass(target), @protocol(NAMHostMissingCommandEffect));
-    require([(id)target conformsToProtocol:@protocol(NAMHostMissingCommandEffect)],
-            "declare the host's missing command protocol");
-    require([target pianoMissingCommandValue] == 0 && [target pianoMissingCommandValue] == 0 && !command.error,
-            "optional informational query failed the command buffer");
-    if (!onEncoder)
-        [encoder endEncoding];
+    const SEL selector = @selector(drawPrimitives:indirectBuffer:indirectBufferOffset:);
+    require(![encoder respondsToSelector:selector], "the indirect draw must enter selector forwarding");
     const auto count = failures();
-    send(target);
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:indirect indirectBufferOffset:0];
     NSError* first = command.error;
     require(first && [first.domain isEqualToString:MTLCommandBufferErrorDomain] &&
             [first.localizedDescription containsString:NSStringFromSelector(selector)] &&
-            [first.localizedDescription containsString:onEncoder ? encoder.label : command.label],
+            [first.localizedDescription containsString:encoder.label],
             "first command error needs its domain, selector and label");
-    send(target);
-    if (onEncoder)
-        [encoder endEncoding];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:indirect indirectBufferOffset:0];
+    [encoder endEncoding];
     [encoder endEncoding];
 
     __block bool completionSawError = false;
@@ -116,6 +127,7 @@ void checkFailure(id<MTLCommandQueue> queue, id<MTLBuffer> buffer, id<MTLDrawabl
             after.retired == before.retired && after.swaps == before.swaps &&
             static_cast<const uint8_t*>(buffer.contents)[0] == 0x5a,
             "failed recording submitted, presented or wrote its destination");
+    return encoder;
 }
 
 void checkUnusedShape(id<MTLCommandQueue> queue, id<MTLComputePipelineState> pipeline, id<MTLBuffer> buffer)
@@ -196,6 +208,45 @@ static void dm10(id<MTLDevice> device, char** argv)
     require(failures() == beforeShape, "unused imageblock shape charged a refusal");
     memset(buffer.contents, 0x5a, buffer.length);
 
+    auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        width:8 height:8 mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageRenderTarget;
+    auto texture = [device newTextureWithDescriptor:desc];
+    require(texture != nil, "create the Direct texture fixture");
+    auto completed = [queue commandBuffer];
+    auto encoder = [completed blitCommandEncoder];
+    require(completed && encoder, "create the optional selector recording");
+    const auto beforeMarkers = failures();
+    completed.label = @"dm10 command buffer";
+    encoder.label = @"dm10 encoder";
+    [completed pushDebugGroup:@"command group"];
+    [encoder pushDebugGroup:@"encoder group"];
+    [encoder insertDebugSignpost:@"before unsupported call"];
+    [encoder popDebugGroup];
+    [completed popDebugGroup];
+    require(failures() == beforeMarkers && !completed.error && [encoder.label isEqualToString:@"dm10 encoder"] &&
+            [completed.label isEqualToString:@"dm10 command buffer"], "debug markers or labels charged a refusal");
+    for (id target : {id(device), id(texture), id(encoder), id(completed)})
+        checkFallthrough(target, failures);
+
+    const SEL synthetic = sel_registerName("pianoDM10UnknownCommand");
+    require(![(NSObject*)encoder methodSignatureForSelector:synthetic], "unknown SPI got a fabricated runtime signature");
+    auto call = [NSInvocation invocationWithMethodSignature:[NSMethodSignature signatureWithObjCTypes:"v@:"]];
+    call.target = encoder;
+    call.selector = synthetic;
+    const auto beforeUnknown = failures();
+    [(NSObject*)encoder forwardInvocation:call];
+    require(failures() == beforeUnknown + 1 && !completed.error, "unclassified selector failed the recording");
+    [encoder endEncoding];
+    require(![completed resourceStateCommandEncoder] && failures() == beforeUnknown + 2 && !completed.error,
+            "missing command factory must return nil and keep the recording");
+    finish(completed);
+    require(!completed.error, "a missing marker, unknown operation or optional encoder failed the command buffer");
+
+    require(![texture newSharedTextureHandle] && ![texture newSharedTextureHandle],
+            "unsupported texture factory did not return nil");
+
     auto presents = std::make_shared<std::atomic<unsigned>>(0);
     auto presentationDrained = dispatch_semaphore_create(0);
     __block __weak id sentinel = nil;
@@ -212,21 +263,7 @@ static void dm10(id<MTLDevice> device, char** argv)
     objc_registerClassPair(drawableClass);
     id<MTLDrawable> drawable = [[drawableClass alloc] init];
 
-    const SEL synthetic = sel_registerName("pianoDM10UnknownCommand");
-    checkFailure(queue, buffer, drawable, failures, synthetic, true, ^(id target) {
-        require(![target methodSignatureForSelector:synthetic], "unknown SPI got a fabricated runtime signature");
-        auto call = [NSInvocation invocationWithMethodSignature:[NSMethodSignature signatureWithObjCTypes:"v@:"]];
-        call.target = target;
-        call.selector = synthetic;
-        [target forwardInvocation:call];
-    });
-    checkFailure(queue, buffer, drawable, failures, @selector(pianoMissingCommandEffect), true, ^(id target) {
-        [(id<NAMHostMissingCommandEffect>)target pianoMissingCommandEffect];
-    });
-    checkFailure(queue, buffer, drawable, failures, @selector(resourceStateCommandEncoder), false, ^(id target) {
-        require(![(id<MTLCommandBuffer>)target resourceStateCommandEncoder],
-                "rejected command factory did not return an ABI-safe nil");
-    });
+    auto failedEncoder = checkFailure(queue, buffer, texture, drawable, failures);
     id<MTLDrawable> drain = [[drawableClass alloc] init];
     sentinel = drain;
     auto drainCommand = [queue commandBuffer];
@@ -235,44 +272,32 @@ static void dm10(id<MTLDevice> device, char** argv)
     require(dispatch_semaphore_wait(presentationDrained, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0 &&
             presents->load() == 0, "failed recording invoked its drawable before the presentation drain");
 
-    auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-        width:8 height:8 mipmapped:NO];
-    desc.storageMode = MTLStorageModeShared;
-    auto texture = [device newTextureWithDescriptor:desc];
-    require(texture && ![texture newSharedTextureHandle] && ![texture newSharedTextureHandle],
-            "unsupported texture factory did not return nil");
-
     NSObject* detached = [NSClassFromString(@"NAMDirectObject") new];
     const SEL setter = sel_registerName("setPianoDM10UnknownState:");
     require(detached && ![detached methodSignatureForSelector:setter], "detached object's unknown setter signature");
-    for (bool supplied : {false, true}) {
-        bool raised = false;
-        @try {
-            if (supplied) {
-                auto call = [NSInvocation invocationWithMethodSignature:
-                    [NSMethodSignature signatureWithObjCTypes:"v@:Q"]];
-                NSUInteger value = 1;
-                call.target = detached;
-                call.selector = setter;
-                [call setArgument:&value atIndex:2];
-                [detached forwardInvocation:call];
-            } else {
-                ((void (*)(id, SEL, NSUInteger))objc_msgSend)(detached, setter, 1);
-            }
-        } @catch (NSException* exception) {
-            raised = [exception.name isEqualToString:NSInvalidArgumentException] &&
-                [exception.reason containsString:NSStringFromSelector(setter)];
-        }
-        require(raised, "unknown detached setter did not raise NSInvalidArgumentException");
-    }
+    auto setterCall = [NSInvocation invocationWithMethodSignature:[NSMethodSignature signatureWithObjCTypes:"v@:Q"]];
+    NSUInteger value = 1;
+    setterCall.target = detached;
+    setterCall.selector = setter;
+    [setterCall setArgument:&value atIndex:2];
+    const auto beforeSetter = failures();
+    [detached forwardInvocation:setterCall];
+    require(failures() == beforeSetter + 1, "unknown detached setter did not fall through once");
 
     const auto log = diagnostics.missingSelectors();
-    for (auto selector : {synthetic, @selector(pianoMissingCommandEffect), @selector(resourceStateCommandEncoder),
-                          @selector(newSharedTextureHandle), setter})
-        expectOnce(log, sel_getName(selector));
+    for (id target : {id(device), id(texture), id(encoder), id(completed)}) {
+        for (SEL selector : {@selector(pianoMissingDebugMarker:), @selector(pianoMissingOperation:),
+                             @selector(pianoMissingCommandValue)})
+            expectOnce(log, target, selector);
+    }
+    expectOnce(log, encoder, synthetic);
+    expectOnce(log, completed, @selector(resourceStateCommandEncoder));
+    expectOnce(log, texture, @selector(newSharedTextureHandle));
+    expectOnce(log, detached, setter);
+    expectOnce(log, failedEncoder, @selector(drawPrimitives:indirectBuffer:indirectBufferOffset:));
     require(log.find(" selector=protectionOptions\n") == std::string::npos &&
             log.find(" selector=setProtectionOptions:\n") == std::string::npos &&
             log.find(" selector=setImageblockWidth:height:\n") == std::string::npos,
             "typed protection or imageblock access entered missing-selector forwarding");
-    puts("Direct error routing preserved first errors, refused one time per command and kept the same decoded launch");
+    puts("Direct forwarding counted missing selectors, preserved the first write error and kept the same decoded launch");
 }
