@@ -313,10 +313,15 @@ static void dm11(id<MTLDevice> device, char** argv)
     auto* command = [queue commandBuffer];
     require(queue && command, "create Direct host queue and command buffer");
     finish(command);
+    const std::string_view name = argv[5];
+    if (name.ends_with("+loss")) {
+        // The hold_fence gate parks every retirement behind the host; this scenario tests
+        // the loss wake-up, not the hold, so release the gate once for the whole run.
+        symbol<decltype(&piano_phase3_host_release_fence)>("piano_phase3_host_release_fence")();
+    }
     descriptorCreditsAndLabels(device);
     heldAdmissionResumes(device, YES);
     heldAdmissionResumes(device, NO);
-    const std::string_view name = argv[5];
     if (name.ends_with("+loss"))
         withinTwoSeconds(^{ dm11Fixture::lossRefundsOnce(device); });
     else
