@@ -1063,6 +1063,54 @@ int main()
     CHECK(got[0].len == 48 && got[0].raw && got[0].rssi == -40 && got[0].freq == 5745 && got[0].first == 0x11);
     CHECK(got[1].len == 48 && !got[1].raw && got[1].rssi == -40 && got[1].freq == 5745 && got[1].first == 0x22);
     CHECK(mdp.linkReturn.ours == 1 && *err.tail == 2 * err.entryWords);
+
+    auto drain = [&](unsigned head, bool active) {
+      *err.head = head * err.entryWords;
+      return dpPollAwdlMo(mdp, mio, moStats, active, 5745, 1000000,
+                          [](const uint8_t *, uint32_t, bool, int8_t, uint32_t, uint64_t) {
+                            CHECK(false); // inactive, invalid or incomplete
+                            return false;
+                          });
+    };
+    auto slot = [&](unsigned i) { return err.va + i * err.entryWords * 4; };
+    // Bad cookie/bus pairs cannot address a refill slot. A valid buffer with a corrupt
+    // length is recycled without exposing a byte past the DMA allocation.
+    httdetail::putBuffer(slot(2), mrx.refillBus[2], kRxBufRbmSw1, kRxBufCookieMask);
+    httdetail::putBuffer(slot(3), mrx.refillBus[2], kRxBufRbmSw1, 3);
+    httdetail::putBuffer(slot(4), mrx.refillBus[2], kRxBufRbmSw1, 2);
+    fillRx(mrx, 2, act0, 2, 0, true, kRxDecapRaw);
+    put32(mrx.refillVa[2] + kRxDescInfo10, kRxBufferBytes);
+    CHECK(drain(5, true) == 3 && moStats.errBadCookie == 2 && moStats.errDropped == 1 && moStats.errRecycled == 3);
+    // Seven buffers in two links. One WBM slot free cannot accept the chain.
+    auto &wbm = mdp.linkReturn;
+    wbm.ours = wbm.entries - 2;
+    auto *link1 = link0 + kDpLinkDescBytes;
+    auto *link2 = link1 + kDpLinkDescBytes;
+    std::memset(link1, 0, 2 * kDpLinkDescBytes);
+    httdetail::putBuffer(slot(5), mdp.linkBus + kDpLinkDescBytes, kDpRbmIdleDescDev0, 1);
+    put32(slot(5) + 8, 7);
+    httdetail::putBuffer(link1 + 4, mdp.linkBus + 2 * kDpLinkDescBytes, kDpRbmIdleDescDev0, 2);
+    for (unsigned i = 0; i < 7; ++i) {
+      uint8_t *link = i < 6 ? link1 : link2;
+      httdetail::putBuffer(link + kDpLinkMsduAt + (i % 6) * kDpLinkMsduBytes, mrx.refillBus[i + 3], kRxBufRbmSw1, i + 3);
+      fillRx(mrx, i + 3, act0, 0, 0, true, kRxDecapRaw);
+    }
+    CHECK(!drain(6, false) && moStats.errLinkFull == 1 && moStats.errRecycled == 3 && err.ours == 5);
+    *wbm.theirs = wbm.words;
+    CHECK(drain(6, false) == 1 && wbm.ours == 0 && moStats.errLinksReturned == 3 && moStats.errRecycled == 10);
+    CHECK(dpdetail::cookieOf(wbm.va + (wbm.entries - 1) * wbm.words * 4) == 2);
+    // A split MSDU is never an Action frame, including its final fragment.
+    *mrx.ring[kHttRefill].tail = 12 * mrx.ring[kHttRefill].entryWords;
+    *wbm.theirs = 2 * wbm.words;
+    httdetail::putBuffer(slot(6), mdp.linkBus, kDpRbmIdleDescDev0, 0);
+    put32(slot(6) + 8, 1);
+    for (unsigned i = 0; i < 2; ++i) {
+      auto *info = link0 + kDpLinkMsduAt + i * kDpLinkMsduBytes;
+      httdetail::putBuffer(info, mrx.refillBus[i + 10], kRxBufRbmSw1, i + 10);
+      put32(info + 8, i ? kDpMsduLast : kDpMsduContinuation);
+      fillRx(mrx, i + 10, act1, 0, 0, true, kRxDecapNativeWifi);
+    }
+    CHECK(drain(7, true) == 1 && moStats.errRecycled == 12 && moStats.errActionCandidates == 2);
     std::free(mw);
   }
   std::free(window);

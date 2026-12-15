@@ -1081,7 +1081,7 @@ inline bool dpDrain(Poll poll, Stopping stopping)
 
 // ---- AWDL M1 DP RXDMA Monitor-Other (MO) Action-frame RX tap (kHttStatus0..1 + kHttErrDst) ----
 // Only active when HttRx::moOwned is set (piano-wifi-awdl=1 + level 8). Recycles every status buffer, refill buffer, and
-// WBM link descriptor even when deliverActive is false so en0's shared buffer/link pools can never leak.
+// WBM link descriptor even when deliverActive is false. The return ring is shared with en0.
 // Note: whether WCN7860 requires a WMI_VDEV_TYPE_MONITOR vdev during ROC for MO MPDU payload DMA into kHttErrDst is NOT
 // assumed here and must be verified on hardware in the RAM boot (REA §2.3).
 struct DpAwdlMoStats {
@@ -1224,11 +1224,35 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
     // RXDMA_DST is an REO *entrance* descriptor. Word 7 contains the PPDU id, not the
     // destination ring buffer-type bit. Match the WBM idle manager and our exact allocation.
     const bool isLink = ((get32(e + 4) >> kRxBufRbmShift) & 0xfu) == kDpRbmIdleDescDev0;
-    const uint32_t index = cookieOf(e);
-    const bool owned = isLink && dp.linkVa && index < dp.linkDescs &&
-                       addrOf(e) == dp.linkBus + uint64_t(index) * kDpLinkDescBytes;
-    const uint32_t nextRelease = (release.ours + 1) % release.entries;
-    if (owned && nextRelease == release.taken) {
+    // Reserve the entire chain before reposting any buffer. Otherwise a full WBM ring midway
+    // through a chain would leave RXDMA pointing at a descriptor already returned to hardware.
+    uint32_t indices[kDpLinkReturnEntries - 1];
+    uint32_t links = 0, buffers = 0, remaining = get32(e + 8) & 0xffu;
+    const uint8_t *ref = e;
+    while (isLink) {
+      const uint32_t index = cookieOf(ref);
+      bool owned = dp.linkVa && index < dp.linkDescs &&
+                   addrOf(ref) == dp.linkBus + uint64_t(index) * kDpLinkDescBytes &&
+                   ((get32(ref + 4) >> kRxBufRbmShift) & 0xfu) == kDpRbmIdleDescDev0;
+      for (uint32_t i = 0; i < links; ++i) if (indices[i] == index) owned = false;
+      if (!owned || links == kDpLinkReturnEntries - 1) {
+        ++st.errLinkForeign;
+        break;
+      }
+      indices[links++] = index;
+      const uint8_t *link = dp.linkVa + uint64_t(index) * kDpLinkDescBytes;
+      for (uint32_t m = 0; remaining && m < kDpMsdusPerLink; ++m) {
+        const uint8_t *info = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
+        if (!addrOf(info)) { remaining = 0; break; }
+        ++buffers;
+        const uint32_t flags = get32(info + 8);
+        if (!(flags & kDpMsduContinuation)) --remaining;
+        if (flags & kDpMsduLast) remaining = 0;
+      }
+      ref = link + 4;
+      if (!remaining || !addrOf(ref)) break;
+    }
+    if (links > (release.taken + release.entries - 1 - release.ours) % release.entries) {
       ++st.errLinkFull;
       break;
     }
@@ -1240,32 +1264,27 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
       inspectAndRecycle(e, true);
       continue;
     }
-    if (!owned) {
-      ++st.errLinkForeign;
-      continue;
-    }
-    ++st.errLinks;
-    const uint8_t *link = dp.linkVa + uint64_t(index) * kDpLinkDescBytes;
-    uint32_t remaining = get32(e + 8) & 0xffu;
     bool chained = false;
-    for (uint32_t m = 0; remaining && m < kDpMsdusPerLink; ++m) {
-      const uint8_t *info = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
-      if (!addrOf(info)) break;
-      const uint32_t flags = get32(info + 8);
-      const bool more = flags & kDpMsduContinuation;
-      inspectAndRecycle(info, !chained && !more);
-      chained = more;
-      if (!more) --remaining;
-      if (flags & kDpMsduLast) break;
+    ref = e;
+    for (uint32_t i = 0; i < links; ++i) {
+      ++st.errLinks;
+      const uint8_t *link = dp.linkVa + uint64_t(indices[i]) * kDpLinkDescBytes;
+      for (uint32_t m = 0; buffers && m < kDpMsdusPerLink; ++m, --buffers) {
+        const uint8_t *info = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
+        const bool more = get32(info + 8) & kDpMsduContinuation;
+        inspectAndRecycle(info, !chained && !more);
+        chained = more;
+      }
+      uint8_t *command = release.va + release.ours * release.words * 4;
+      put32(command, get32(ref));
+      put32(command + 4, get32(ref + 4));
+      put32(command + 8, kDpRelSrcSw | kDpWbmPutInIdle | kDpWbmMsduLink);
+      for (uint32_t word = 3; word < release.words; ++word) put32(command + word * 4, 0);
+      release.ours = (release.ours + 1) % release.entries;
+      ++st.errLinksReturned;
+      dp.exceptionLinksReturned = dp.exceptionLinksReturned + 1;
+      ref = link + 4;
     }
-    uint8_t *command = release.va + release.ours * release.words * 4;
-    put32(command, get32(e));
-    put32(command + 4, get32(e + 4));
-    put32(command + 8, kDpRelSrcSw | kDpWbmPutInIdle | kDpWbmMsduLink);
-    for (uint32_t word = 3; word < release.words; ++word) put32(command + word * 4, 0);
-    release.ours = nextRelease;
-    ++st.errLinksReturned;
-    dp.exceptionLinksReturned = dp.exceptionLinksReturned + 1;
   }
   if (release.ours != releaseHead) {
 #if defined(__aarch64__)
