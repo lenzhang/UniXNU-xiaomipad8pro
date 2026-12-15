@@ -51,6 +51,8 @@ typedef struct {
     unsigned ignore_bank;                     /* ... on this bank only (Banks = every bank) */
     uint32_t fail_read_block, fail_read_offset;   /* read that fails, offset 0 = none */
     unsigned fail_read_skip, fail_read_count;     /* skip N matching reads before failing; count 0 = fail every time */
+    uint32_t rewrite_offset, rewrite_value;       /* OR reads of this ALGO offset report rewrite_value ... */
+    unsigned rewrite_skip;                        /* ... once this many reads were served the stored value */
     unsigned delays, surveyed;
     Access log[MaxLog];
     unsigned count;
@@ -190,6 +192,12 @@ static int model_read(void *cookie, unsigned block, uint32_t offset, uint32_t *v
     uint32_t v = 0;
     for (unsigned b = 0; b < g.banks; b++)
         v |= bank_value(b, kind, slice);
+    if (kind == 10 && offset == g.rewrite_offset) {   /* firmware changes the word after the pre snapshot */
+        if (g.rewrite_skip)
+            g.rewrite_skip--;
+        else
+            v = g.rewrite_value;
+    }
     *value = v;
     return 0;
 }
@@ -220,7 +228,7 @@ static int model_write(void *cookie, unsigned block, uint32_t offset, uint32_t v
     log_access(block, offset, value, 1);
     uint32_t slice;
     const int kind = decode(offset, &slice);
-    CHECK(g.surveyed && kind >= 0 && kind != 7 && (kind < 9 || (cpuss_test && kind == 10)), "write of %#x", offset);
+    CHECK(g.surveyed && kind >= 0 && kind != 7 && (kind < 9 || kind == 10), "write of %#x", offset);
     if (offset == g.fail_write_once) {
         g.fail_write_once = 0;
         return -1;
@@ -567,12 +575,21 @@ int main(void)
         CHECK(kind == 4 || kind == 5 || kind == 10 || ((kind < 4 || kind == 7) && (slice == 9 || slice == 11)),
               "no SCID12, ACT_CTRL or ACT_CLEAR access");
     }
+    /* (a) Any pre value of the non-WRS shared words is accepted before configure: the GPU ALGO bits are replacement-
+     * policy bits, not a memory hazard (owner rule 12-10). InspectGpu must still write nothing. 0xffffeffd (bits 9 and
+     * 11 set, firmware skew) and 0xffffefff (bit 12 only) both pass. */
     reset_model();
     for (unsigned b = 0; b < Banks; b++)
         g.algo[b][7] = 0xffffefffu;  /* Mode 4 clears only SCID12. GPU bits remain unqualified. */
-    CHECK(Sm8750LlccInspectGpu(&read_only, &llcc) == Sm8750LlccPolicy && llcc.trace.offset == Sm8750LlccAlloc3 &&
-          llcc.pre.shared[Sm8750LlccSharedAlloc3].any == 0xffffefffu &&
-          llcc.pre.shared[Sm8750LlccSharedAlloc3].valid == 1 && !llcc.ready, "mode-4 ALLOC3 witness");
+    CHECK(Sm8750LlccInspectGpu(&read_only, &llcc) == Sm8750LlccOk && llcc.pre.shared[Sm8750LlccSharedAlloc3].any ==
+          0xffffefffu && llcc.pre.shared[Sm8750LlccSharedAlloc3].valid == 1 && !llcc.ready, "mode-4 ALLOC3 witness");
+    check_no_writes();
+    check_no_and_window();
+    reset_model();
+    for (unsigned b = 0; b < Banks; b++)
+        g.algo[b][7] = 0xffffeffdu;  /* Firmware leaves GPU bits 9 and 11 set (board 20261215 evidence). */
+    CHECK(Sm8750LlccInspectGpu(&read_only, &llcc) == Sm8750LlccOk && llcc.pre.shared[Sm8750LlccSharedAlloc3].any ==
+          0xffffeffdu && llcc.pre.shared[Sm8750LlccSharedAlloc3].valid == 1 && !llcc.ready, "firmware GPU ALGO bits");
     check_no_writes();
     check_no_and_window();
     reset_model();
@@ -605,7 +622,8 @@ int main(void)
         g.wrs[b][0] = gpu_bit;
     g.wrs[0][0] |= island_bit;
     g.algo[0][7] = 1u << 30;
-    CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccOk && !writes_to(Sm8750LlccWrsEn) && !writes_to(Sm8750LlccAlloc3),
+    CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccOk && !writes_to(Sm8750LlccWrsEn) &&
+          writes_to(Sm8750LlccAlloc3) == 0,
           "unrelated skew is safe when the shared registers do not need writes");
     check_no_and_window();
     for (unsigned banks = 0; banks <= 15; banks++) {
@@ -638,14 +656,28 @@ int main(void)
     check_no_writes();
     check_no_and_window();
 
+    /* (b) A firmware-skewed non-WRS ALGO word is programmed like Linux (update_bits to the sm8750_data target, all 0):
+     * bits 9/11 are cleared, every other SCID bit is preserved, the slice activates, and the word's changed bit is set.
+     * The pre value is kept so DisableGpu/rollback restores exactly the pre word. */
     for (unsigned i = 0; i < 8; i++) {
+        const uint32_t offset = Sm8750LlccStaleEn + 8 * i;
+        /* Hardware ALGO index -> shared[] index: STALE_EN..ALLOC2 are 3..9, ALLOC3 (i == 7) is 2. */
+        const unsigned sh = i == 7 ? Sm8750LlccSharedAlloc3 : Sm8750LlccSharedStaleEn + i;
         reset_model();
+        for (unsigned b = 0; b < Banks; b++) {
+            g.algo[b][i] = 0xffffeffdu;                    /* firmware leaves GPU bits 9 and 11 set, SCID 12 clear */
+            g.wrs[b][0] = gpu_bit;
+            g.wrs_cacheable[b][0] = gpu_bit;
+        }
+        CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccOk && llcc.active == (1u << Sm8750LlccSliceGpu | 1u << Sm8750LlccSliceGpuHtw),
+              "program GPU ALGO bits case %u", i);
+        CHECK(writes_to(offset) == 1 && llcc.changed & (1u << (8 + sh)) &&
+              llcc.pre.shared[sh].any == 0xffffeffdu, "ALGO case %u programmed and recorded", i);
         for (unsigned b = 0; b < Banks; b++)
-            g.algo[b][i] = i == 7 ? 0xffffffffu : 1u << 11;
-        CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccPolicy &&
-              llcc.trace.offset == Sm8750LlccStaleEn + 8 * i, "reject non-Linux GPU ALGO policy");
-        check_no_writes();
+            CHECK(g.algo[b][i] == 0xffffe5fdu, "ALGO case %u: only bits 9/11 replaced", i);
         check_no_and_window();
+        Sm8750LlccCommitGpu(&llcc);
+        Sm8750LlccDisableGpu(&io, &llcc);
     }
     reset_model();
     for (unsigned b = 0; b < Banks; b++) {
@@ -700,13 +732,14 @@ int main(void)
         g.attr[b][11][2] = 0x1100;  /* a mixture of clean-slate and exact words on an inactive slice */
     }
     CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccOk && Sm8750LlccGpuScid(&llcc) == 9 &&
-          llcc.active == Sm8750LlccGpuMask && llcc.owned == Sm8750LlccGpuMask && !llcc.unknown, "joint activation");
+          llcc.active == (1u << Sm8750LlccSliceGpu | 1u << Sm8750LlccSliceGpuHtw) && llcc.owned == (1u << Sm8750LlccSliceGpu | 1u << Sm8750LlccSliceGpuHtw) && !llcc.unknown, "joint activation");
     check_no_and_window();
     check_or_only(&llcc.pre);
     check_or_only(&llcc.post);
     CHECK(llcc.pre.shared[Sm8750LlccSharedWrs].any == island_bit && llcc.pre.shared[Sm8750LlccSharedAlloc3].any == 1u << 30 &&
           llcc.post.shared[Sm8750LlccSharedWrs].any == (island_bit | gpu_bit) &&
-          llcc.post.shared[Sm8750LlccSharedWrsCacheable].any == (island_bit | gpu_bit), "survey and exact shared readback");
+          llcc.post.shared[Sm8750LlccSharedWrsCacheable].any == (island_bit | gpu_bit) &&
+          llcc.post.shared[Sm8750LlccSharedAlloc3].any == 1u << 30, "survey and exact shared readback");
     CHECK(llcc.post.attr[0][3].any == 0x5800 && llcc.post.attr[1][3].any == 0x800 &&
           llcc.post.trp[0].any == Sm8750LlccStatusActive && llcc.post.trp[1].any == Sm8750LlccStatusActive, "post evidence");
     check_slice_attrs(9, 0, 0xffffffffu, 0x1100, 0x5800);
@@ -728,6 +761,88 @@ int main(void)
           writes_to(ctrl9) == 6 && writes_to(ctrl11) == 6, "revalidate and reacquire on restart");
     check_no_and_window();
     Sm8750LlccCommitGpu(&llcc);
+
+    /* (c) A firmware-skewed non-WRS ALGO word is restored exactly on rollback: AbortGpu writes the pre word back
+     * verbatim (its GPU bits 9/11 and the unrelated SCID 12 bits included). After commit + DisableGpu the programmed
+     * word stays, matching the WRS commit semantics. */
+    reset_model();
+    for (unsigned b = 0; b < Banks; b++) {
+        g.algo[b][7] = 0xffffeffdu;
+        g.algo[b][6] = 0xffffeffdu;
+        g.wrs[b][0] = gpu_bit;
+        g.wrs_cacheable[b][0] = gpu_bit;
+    }
+    CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccOk && llcc.active == (1u << Sm8750LlccSliceGpu | 1u << Sm8750LlccSliceGpuHtw) &&
+          (llcc.changed & (1u << (8 + 2) | 1u << (8 + 7))) == (1u << (8 + 2) | 1u << (8 + 7)),
+          "skew programmed for ALLOC2 and ALLOC3");
+    for (unsigned b = 0; b < Banks; b++)
+        CHECK(g.algo[b][7] == 0xffffe5fdu && g.algo[b][6] == 0xffffe5fdu, "skew cleared in bits 9/11 only");
+    Sm8750LlccAbortGpu(&io, &llcc);
+    for (unsigned b = 0; b < Banks; b++)
+        CHECK(g.algo[b][7] == 0xffffeffdu && g.algo[b][6] == 0xffffeffdu, "AbortGpu restored the exact pre words");
+    CHECK(!llcc.changed && !llcc.owned, "changed cleared after restore");
+    check_no_and_window();
+    reset_model();
+    for (unsigned b = 0; b < Banks; b++) {
+        g.algo[b][7] = 0xffffeffdu;
+        g.wrs[b][0] = gpu_bit;
+        g.wrs_cacheable[b][0] = gpu_bit;
+    }
+    CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccOk && llcc.active == (1u << Sm8750LlccSliceGpu | 1u << Sm8750LlccSliceGpuHtw), "enable with skew");
+    Sm8750LlccCommitGpu(&llcc);
+    CHECK(Sm8750LlccDisableGpu(&io, &llcc) == Sm8750LlccOk, "quiesced release after commit");
+    for (unsigned b = 0; b < Banks; b++)
+        CHECK(g.algo[b][7] == 0xffffe5fdu, "commit then Disable keeps the programmed word");
+    check_no_and_window();
+
+    /* (d) The re-read guard is kept: a value that changes between the pre snapshot and the guarded write fails
+     * Policy, with no ACT_CTRL issued and a full rollback. */
+    reset_model();
+    for (unsigned b = 0; b < Banks; b++) {
+        g.algo[b][7] = 0xffffeffdu;
+        g.wrs[b][0] = gpu_bit;
+        g.wrs_cacheable[b][0] = gpu_bit;
+    }
+    g.rewrite_offset = Sm8750LlccAlloc3;
+    g.rewrite_value = 0xfffffffd;   /* firmware sets SCID 12 after the survey saw the pre word */
+    g.rewrite_skip = 1;             /* the survey is served the stored value; the guarded re-read sees the change */
+    CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccPolicy && llcc.trace.step == Sm8750LlccStepShared &&
+          llcc.trace.offset == Sm8750LlccAlloc3 && llcc.trace.value == 0xfffffffd &&
+          llcc.trace.expect == 0xffffeffdu && !llcc.ready && !writes_to(ctrl9) && !writes_to(ctrl11),
+          "concurrent change fails Policy before any trigger");
+    CHECK(!llcc.owned && !llcc.changed, "no vote or configuration retained");
+    check_no_and_window();
+
+    /* (d2) The guard also fails closed when the guarded re-read itself fails: IoError, before any trigger. */
+    reset_model();
+    for (unsigned b = 0; b < Banks; b++) {
+        g.algo[b][7] = 0xffffeffdu;
+        g.wrs[b][0] = gpu_bit;
+        g.wrs_cacheable[b][0] = gpu_bit;
+    }
+    g.fail_read_skip = 1;   /* survey passes; refuse the guarded re-read of ALLOC3 */
+    CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccIoError && llcc.trace.step == Sm8750LlccStepShared &&
+          llcc.trace.offset == Sm8750LlccAlloc3 && !llcc.ready && !writes_to(ctrl9) && !writes_to(ctrl11),
+          "guarded re-read IO failure fails closed before any trigger");
+    CHECK(!llcc.owned && !llcc.changed, "no vote or configuration retained after guard IO failure");
+    check_no_and_window();
+
+    /* (e) A readback mismatch after a shared write still fails Readback, with rollback restoring the pre word. */
+    reset_model();
+    for (unsigned b = 0; b < Banks; b++) {
+        g.algo[b][7] = 0xffffeffdu;
+        g.wrs[b][0] = gpu_bit;
+        g.wrs_cacheable[b][0] = gpu_bit;
+    }
+    g.ignore_offset = Sm8750LlccAlloc3;
+    g.ignore_bank = Banks;   /* every bank drops the ALLOC3 write; the readback sees the pre value */
+    CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccReadback && llcc.trace.step == Sm8750LlccStepShared &&
+          llcc.trace.offset == Sm8750LlccAlloc3 && llcc.trace.value == 0xffffeffdu &&
+          llcc.trace.expect == 0xffffe5fdu && !llcc.ready && !writes_to(ctrl9) && !writes_to(ctrl11),
+          "readback mismatch fails Readback before any trigger");
+    for (unsigned b = 0; b < Banks; b++)
+        CHECK(g.algo[b][7] == 0xffffeffdu, "rollback restored the pre ALLOC3");
+    check_no_and_window();
 
     reset_model();
     g.ignore_offset = offsets[3] + 64 * 11;
@@ -754,7 +869,7 @@ int main(void)
         if (fault == 1)
             CHECK(llcc.trace.step == Sm8750LlccStepState && llcc.trace.block == Sm8750LlccBroadcastOr &&
                   llcc.trace.expect == Sm8750LlccStatusActive, "positive OR ACTIVE test");
-        CHECK(llcc.rollback_count == 1 && llcc.rollback_slices == Sm8750LlccGpuMask &&
+        CHECK(llcc.rollback_count == 1 && llcc.rollback_slices == (1u << Sm8750LlccSliceGpu | 1u << Sm8750LlccSliceGpuHtw) &&
               llcc.rollback_status[0] == Sm8750LlccOk && llcc.rollback_status[1] == Sm8750LlccOk &&
               writes_to(ctrl9) == 4 && writes_to(ctrl11) == 4 && !llcc.changed, "both attempted votes rolled back");
         check_inactive();
@@ -783,7 +898,7 @@ int main(void)
     CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccIoError && llcc.trace.step == Sm8750LlccStepComplete &&
           llcc.trace.slice == 11 && llcc.trace.block == Sm8750LlccBroadcastOr &&
           llcc.trace.offset == ctrl11 + Sm8750LlccStatusOffset && !llcc.ready &&
-          llcc.rollback_count == 1 && llcc.rollback_slices == Sm8750LlccGpuMask &&
+          llcc.rollback_count == 1 && llcc.rollback_slices == (1u << Sm8750LlccSliceGpu | 1u << Sm8750LlccSliceGpuHtw) &&
           llcc.rollback_status[0] == Sm8750LlccOk && llcc.rollback_status[1] == Sm8750LlccOk &&
           writes_to(ctrl9) == 4 && writes_to(ctrl11) == 4 && !llcc.changed,
           "refused OR poll fails closed with full rollback");
@@ -800,7 +915,7 @@ int main(void)
     g.fail_read_offset = ctrl11 + Sm8750LlccStatusOffset;
     g.fail_read_skip = 1;
     CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccIoError && !llcc.ready && Sm8750LlccGpuScid(&llcc) == -1 &&
-          llcc.rollback_count == 1 && llcc.rollback_slices == Sm8750LlccGpuMask &&
+          llcc.rollback_count == 1 && llcc.rollback_slices == (1u << Sm8750LlccSliceGpu | 1u << Sm8750LlccSliceGpuHtw) &&
           llcc.rollback_status[0] == Sm8750LlccOk && llcc.rollback_status[1] == Sm8750LlccIoError &&
           llcc.owned == (1u << 11) && llcc.unknown == (1u << 11),
           "persistent refused OR poll fails closed and keeps unresolved vote");

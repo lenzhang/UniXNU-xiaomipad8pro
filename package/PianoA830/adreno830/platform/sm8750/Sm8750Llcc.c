@@ -2,8 +2,17 @@
 #include "Sm8750Llcc.h"
 #include "../../A830Regs.h"
 
-enum {GpuBit = 1u << Sm8750LlccSliceGpu, StateMask = Sm8750LlccStatusActive | Sm8750LlccStatusDeactive};
+enum {GpuBit = 1u << Sm8750LlccSliceGpu, IslandBit = 1u << Sm8750LlccSliceGpuHtw,
+      GpuBits = GpuBit | IslandBit, StateMask = Sm8750LlccStatusActive | Sm8750LlccStatusDeactive};
 static const uint32_t slices[] = {Sm8750LlccSliceGpu, Sm8750LlccSliceGpuHtw};
+/* sm8750_data (Linux llcc-qcom.c:3756): SCID 11 LLCC_GPUHTW (llcc-qcom.c:3807-3812) and SCID 9 LLCC_GPU
+ * (llcc-qcom.c:3814-3821) leave stale_en, stale_cap_en, mru_uncap_en, mru_rollover, alloc_oneway_en, ovcap_en,
+ * ovcap_prio and vict_prio unset; the struct defaults them to false (llcc-qcom.c:141-148). The v6 programming
+ * (_qcom_llcc_cfg_program_v6, llcc-qcom.c:5439-5493) does update_bits(BIT(slice), field) on each ALGO word, so the
+ * GPU target bits 9 and 11 of every non-WRS shared word are 0 (ALGO order: STALE_EN :5439, STALE_CAP_EN :5446,
+ * MRU0 :5453, MRU1 :5460, ALLOC0 :5467, ALLOC1 :5474, ALLOC2 :5481, ALLOC3/vict_prio :5488). The WRS targets are
+ * write_scid_en/write_scid_cacheable_en (llcc-qcom.c:5427-5437): bit 9 for SCID 9 (set at :3820-3821), 0 for SCID 11. */
+static const uint32_t shared_targets[Sm8750LlccSharedCount] = {GpuBit, GpuBit, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
 static const uint32_t attr_bases[] = {Sm8750LlccAttr0Base, Sm8750LlccAttr1Base, Sm8750LlccAttr2Base, Sm8750LlccAttr3Base};
 /* Linux sm8750_data: fixed size, priority 1, 5632/512 KiB across four banks with 64-byte cache lines. */
 static const uint32_t attrs[2][4] = {{0, 0xffffffffu, 0x1100, 0x5800}, {0, 0xffffffffu, 0x1100, 0x0800}};
@@ -118,12 +127,17 @@ static Sm8750LlccStatus validate(Sm8750Llcc *llcc, const Sm8750LlccSnapshot *sna
     }
     for (unsigned i = 0; i < Sm8750LlccSharedCount; i++) {
         const Sm8750LlccWord *word = &snapshot->shared[i];
-        /* WRS allows clean-slate bit 9 on an inactive GPU slice. Every other GPU policy bit must match Linux. */
+        const uint32_t target = shared_targets[i];
         const int wrs = i <= Sm8750LlccSharedWrsCacheable;
-        const uint32_t allowed = wrs ? GpuBit : 0;
-        const uint32_t required = wrs && (llcc->active & GpuBit) ? GpuBit : 0;
-        if (word->valid != 1 || (word->any & (Sm8750LlccGpuMask & ~allowed)) ||
-            (word->any & required) != required)
+        /* After configure, the GPU bits 9/11 of every shared word must equal its target: bit 9 for both WRS words
+         * (write_scid_en/write_scid_cacheable_en, llcc-qcom.c:3820-3821, 5427-5437) and 0 for the ALGO words
+         * (sm8750_data leaves the ALGO fields unset, llcc-qcom.c:141-148, 3807-3821, programmed at 5439-5493).
+         * Before configure, any pre value of a non-WRS shared word is accepted: the ALGO bits are replacement-policy
+         * bits, not a memory/DMA hazard (owner rule 12-10), and configure() programs them. WRS keeps its pre-configure
+         * rules: an unexpected SCID 11 bit is refused, and an active GPU slice must already carry bit 9. */
+        const uint32_t refuse = final ? GpuBits & ~target : (wrs ? IslandBit : 0);
+        const uint32_t required = final ? GpuBit & target : (wrs && (llcc->active & GpuBit) ? GpuBit : 0);
+        if (word->valid != 1 || (word->any & refuse) != 0 || (word->any & required) != required)
             return fail(&llcc->trace, status, Sm8750LlccStepShared, 0, Sm8750LlccBroadcastOr, shared_offsets[i],
                         word->any, required);
     }
@@ -157,6 +171,27 @@ static Sm8750LlccStatus configure(const Sm8750LlccIo *io, Sm8750Llcc *llcc)
         llcc->changed |= 1u << (8 + i);
         status = write_checked(io, &llcc->trace, Sm8750LlccStepShared, 0, shared_offsets[i], before | GpuBit,
                                &llcc->post.shared[i]);
+        if (status != Sm8750LlccOk)
+            return status;
+    }
+    /* Non-WRS shared words: Linux programs the GPU bits 9/11 of each ALGO word to its sm8750_data target
+     * (update_bits on STALE_EN..ALLOC3, llcc-qcom.c:5439-5493); all GPU targets are 0. When the pre value differs
+     * in bits 9/11, write the pre word with only those bits replaced by the target; every other SCID bit stays. */
+    for (unsigned i = Sm8750LlccSharedWrsCacheable + 1; i < Sm8750LlccSharedCount; i++) {
+        const uint32_t before = llcc->pre.shared[i].any;
+        const uint32_t target = shared_targets[i];
+        if (((before & GpuBits) ^ target) == 0)
+            continue;
+        Sm8750LlccWord current;
+        Sm8750LlccStatus status = read_word(io, &llcc->trace, Sm8750LlccStepShared, 0, shared_offsets[i], &current);
+        if (status != Sm8750LlccOk)
+            return status;
+        if (current.any != before)
+            return fail(&llcc->trace, Sm8750LlccPolicy, Sm8750LlccStepShared, 0, Sm8750LlccBroadcastOr,
+                        shared_offsets[i], current.any, before);
+        llcc->changed |= 1u << (8 + i);
+        status = write_checked(io, &llcc->trace, Sm8750LlccStepShared, 0, shared_offsets[i],
+                               (before & ~GpuBits) | target, &llcc->post.shared[i]);
         if (status != Sm8750LlccOk)
             return status;
     }
@@ -261,15 +296,17 @@ static void restore_words(const Sm8750LlccIo *io, Sm8750Llcc *llcc)
     }
     if ((llcc->active | llcc->unknown) & GpuBit)
         return;
-    for (unsigned i = 0; i <= Sm8750LlccSharedWrsCacheable; i++) {
+    for (unsigned i = 0; i < Sm8750LlccSharedCount; i++) {
         const uint32_t mask = 1u << (8 + i);
         if (!(llcc->changed & mask))
             continue;
         Sm8750LlccWord current;
         if (read_word(io, &llcc->rollback, Sm8750LlccStepShared, 0, shared_offsets[i], &current))
             continue;
-        /* Only bit 9 was changed. Restore that bit while preserving the current unrelated bits. */
-        if (write_checked(io, &llcc->rollback, Sm8750LlccStepShared, 0, shared_offsets[i], current.any & ~((uint32_t)GpuBit),
+        /* Only bits 9/11 were changed by configure(). Restore the pre GPU bits while preserving the current
+         * unrelated bits; for a non-WRS word this is exactly the pre word in bits 9/11. */
+        if (write_checked(io, &llcc->rollback, Sm8750LlccStepShared, 0, shared_offsets[i],
+                          (current.any & ~GpuBits) | (llcc->pre.shared[i].any & GpuBits),
                           &llcc->post.shared[i]) == Sm8750LlccOk)
             llcc->changed &= ~mask;
     }

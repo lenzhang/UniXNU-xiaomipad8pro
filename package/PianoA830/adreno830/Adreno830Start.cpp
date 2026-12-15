@@ -986,8 +986,13 @@ void llccLogSnapshot(const char *phase,const Sm8750Llcc &llcc,const Sm8750LlccSn
     const auto &wrs=snapshot.shared[Sm8750LlccSharedWrs];
     const auto &cache=snapshot.shared[Sm8750LlccSharedWrsCacheable];
     const auto &alloc=snapshot.shared[Sm8750LlccSharedAlloc3];
-    IOLog("A830 LLCC %s HW_INFO=%08x banks=%u ALLOC3=%08x/%08x[%u] WRS_EN=%08x/%08x[%u] WRS_CACHEABLE_EN=%08x/%08x[%u] (OR/AND[valid])\n",
-          phase,llcc.version,llcc.banks,alloc.any,alloc.all,alloc.valid,wrs.any,wrs.all,wrs.valid,cache.any,cache.all,cache.valid);
+    IOLog("A830 LLCC %s HW_INFO=%08x banks=%u ALLOC3=%08x/%08x[%u] WRS_EN=%08x/%08x[%u] WRS_CACHEABLE_EN=%08x/%08x[%u] changed=%08x (OR/AND[valid])\n",
+          phase,llcc.version,llcc.banks,alloc.any,alloc.all,alloc.valid,wrs.any,wrs.all,wrs.valid,cache.any,cache.all,cache.valid,llcc.changed);
+    IOLog("A830 LLCC %s ALGO STALE_EN=%08x STALE_CAP_EN=%08x MRU0=%08x MRU1=%08x ALLOC0=%08x ALLOC1=%08x ALLOC2=%08x (OR)\n",
+          phase,snapshot.shared[Sm8750LlccSharedStaleEn].any,snapshot.shared[Sm8750LlccSharedStaleCapEn].any,
+          snapshot.shared[Sm8750LlccSharedMru0].any,snapshot.shared[Sm8750LlccSharedMru1].any,
+          snapshot.shared[Sm8750LlccSharedAlloc0].any,snapshot.shared[Sm8750LlccSharedAlloc1].any,
+          snapshot.shared[Sm8750LlccSharedAlloc2].any);
     for(unsigned i=0;i<2;i++) {
         const auto &a=snapshot.attr[i];
         const auto &trp=snapshot.trp[i];

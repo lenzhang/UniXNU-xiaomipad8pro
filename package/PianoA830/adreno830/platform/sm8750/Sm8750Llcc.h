@@ -52,7 +52,6 @@ enum {
 
     Sm8750LlccSliceGpu = 9,
     Sm8750LlccSliceGpuHtw = 11,
-    Sm8750LlccGpuMask = (1u << Sm8750LlccSliceGpu) | (1u << Sm8750LlccSliceGpuHtw),
 };
 
 typedef enum {
@@ -92,6 +91,13 @@ enum {
     Sm8750LlccSharedWrs,
     Sm8750LlccSharedWrsCacheable,
     Sm8750LlccSharedAlloc3,
+    Sm8750LlccSharedStaleEn,
+    Sm8750LlccSharedStaleCapEn,
+    Sm8750LlccSharedMru0,
+    Sm8750LlccSharedMru1,
+    Sm8750LlccSharedAlloc0,
+    Sm8750LlccSharedAlloc1,
+    Sm8750LlccSharedAlloc2,
     Sm8750LlccSharedCount = 10,
 };
 

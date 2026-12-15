@@ -480,7 +480,7 @@ Sm8750LlccStatus Sm8750LlccEnableGpu(const Sm8750LlccIo *io,Sm8750Llcc *llcc)
             llcc->active=llcc->unknown=llcc->owned=1u<<9;
         return Sm8750LlccTimeout;
     }
-    llcc->active=llcc->owned=Sm8750LlccGpuMask;
+    llcc->active=llcc->owned=(1u << Sm8750LlccSliceGpu | 1u << Sm8750LlccSliceGpuHtw);
     llcc->ready=1;
     return Sm8750LlccOk;
 }
