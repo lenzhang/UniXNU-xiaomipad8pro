@@ -123,7 +123,7 @@ static bvh::GpuBvhBuilder& directBvhBuilder()
                 fence = builder.gpu_refit_blas(build.geometry, input, indices, temporary, out);
             else
                 fence = builder.gpu_build_blas(build.geometry, input, indices, temporary, out);
-            return requireDirectEngine().wait(fence) && structure->compacted_size() != 0;
+            return gDirectState.buildFence.wait(requireDirectEngine(), fence) && structure->compacted_size() != 0;
         });
         if (queued == 1)
             destination.nativeView = std::move(view);
@@ -177,7 +177,7 @@ static bvh::GpuBvhBuilder& directBvhBuilder()
             if (!view.structure->compacted_size() || view.structure->compacted_size() > to.bytes)
                 return false;
             auto fence = directBvhBuilder().gpu_copy_as(from, to);
-            return requireDirectEngine().wait(fence) && finished->compacted_size() != 0;
+            return gDirectState.copyFence.wait(requireDirectEngine(), fence) && finished->compacted_size() != 0;
         });
         if (queued == 1)
             dst.nativeView = std::move(out);

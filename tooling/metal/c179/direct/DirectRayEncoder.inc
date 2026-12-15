@@ -73,7 +73,7 @@
                 const auto fence = scene->top
                     ? builder.gpu_build_tlas(instances, input, heap, indices, temporary, out)
                     : builder.gpu_build_blas(geometry, input, indices, temporary, out);
-                if (!gpu.wait(fence))
+                if (!gDirectDeviceState->bvh.wait(gpu, fence))
                     throw std::runtime_error("Direct BVH fence timed out");
                 if (!scene->structure->compacted_size())
                     throw std::runtime_error("Direct GPU rejected BVH input");
