@@ -14,7 +14,7 @@ struct A830R3bThermal {
     uint8_t top=7;
     uint8_t step=3,entryRounds=0,releaseRounds=0,minValid=255;
     /* gpu-soft-floor (2026-12-15, the kernel lane's GB 7.1 second-half clock ladder): the android path's soft-ladder down-step stops
-     * here (13 = 1050 MHz, Android's held level); 3 restores the old floor. machdep.piano_gpu_soft_floor_level clamps it to [1, top]:
+     * here (13 = 1050 MHz, Android's held level); 3 restores the old floor. machdep.piano_gpu_soft_floor_level sets it (1..14):
      * a step <= top < stop means no soft down-steps at all, the caps still come from skinCap/boardCap/hard (the exits are raw). */
     uint8_t stopLevel=13;
     bool boardCap=false,ready=false,healthy=false,halt=false;

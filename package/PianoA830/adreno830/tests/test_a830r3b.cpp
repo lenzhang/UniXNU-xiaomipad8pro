@@ -148,11 +148,12 @@ static void androidProfile() {
      * walk continues one level per 500 ms from 13 */
     qual.setSoftFloorLevel(3);CHECK(qual.softFloorLevel()==3);
     driveF(5,950,&cool);CHECK(qual.thermal().step==12 && qual.thermal().downs==2 && dcvs.level()==12 && qual.thermal().cause==A830R3bThermal::CauseLadder);
-    driveF(1,950,&cool);CHECK(qual.thermal().step==12 && qual.thermal().downs==2);
-    driveF(10,950,&cool);CHECK(qual.thermal().step==10 && qual.thermal().downs==4 && dcvs.level()==10);
+    driveF(5,950,&cool);CHECK(qual.thermal().step==11 && qual.thermal().downs==3);   /* one level per 500 ms */
+    driveF(5,950,&cool);CHECK(qual.thermal().step==10 && qual.thermal().downs==4 && dcvs.level()==10);
     qual.setSoftFloorLevel(10);CHECK(qual.softFloorLevel()==10);
-    driveF(6,950,&cool);CHECK(qual.thermal().step==10 && qual.thermal().downs==4);   /* the stop now holds 10 */
-    driveF(80,850,&cool);
+    driveF(10,950,&cool);CHECK(qual.thermal().step==10 && qual.thermal().downs==4);   /* two more windows: the stop now holds 10 */
+    qual.setSoftFloorLevel(13);CHECK(qual.softFloorLevel()==13);   /* back to the default */
+    driveF(100,850,&cool);   /* four levels from 10: the filter under 90 C, then 2 s per level */
     CHECK(qual.thermal().step==14 && dcvs.level()==14);   /* the filter falls under 90 C, then 2 s per level */
     /* exits: GPU raw 100 C */
     tickF(1000,&cool);CHECK(qual.reason()==A830QualGpuHot && power.qualificationCap()==1);
@@ -199,7 +200,7 @@ static void dockedProfile() {
      * the step on that tick); the stop level holds it there (gpu-soft-floor) */
     k=skinOf(40000);driveF(3,740,&k);CHECK(dcvs.level()==13);
     driveF(26,950,&k);CHECK(qual.thermal().step==13 && qual.thermal().filter16==950*16 && dcvs.level()==13);
-    driveF(5,950,&k);CHECK(qual.thermal().step==13 && dcvs.level()==13 && !qual.thermal().downs);
+    driveF(5,950,&k);CHECK(qual.thermal().step==13 && dcvs.level()==13 && qual.thermal().downs==1);   /* the one step to 13, then the stop holds */
     driveF(80,850,&k);CHECK(dcvs.level()==13);
     /* the exits are unchanged: GPU raw 100 C, XO 90 C */
     tickF(1000,&k);CHECK(qual.reason()==A830QualGpuHot && power.qualificationCap()==1);

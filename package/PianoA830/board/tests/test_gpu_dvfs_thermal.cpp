@@ -628,7 +628,8 @@ void testSoftLadderFiltered()
   sensors.tick();
   CHECK(guard.thermal().filter16 >= 950 * 16 && guard.thermal().step == 13 && guard.thermal().downs == 1 && guard.high());
   expectThermalVote(13);
-  // separately, from a settled 94.9 C: a sustained 95.0 C reaches 950*16 exactly at tick 8, the step on that tick, then every 500 ms
+  // separately, from a settled 94.9 C: a sustained 95.0 C reaches 950*16 exactly at tick 8, the step on that tick; the stop level
+  // (gpu-soft-floor, default 13 = 1050 MHz) then holds it there (the walk below 13 is testSoftFloorStopLevel's control arm)
   boot();
   sensors = {};
   sensors.warmup(22000);
@@ -645,9 +646,9 @@ void testSoftLadderFiltered()
   settle(sensors, 950, 4);
   CHECK(guard.thermal().step == 13 && guard.thermal().downs == 1);
   expectThermalVote(13);
-  sensors.tick();  // tick 13: 500 ms after the step
-  CHECK(guard.thermal().step == 12 && guard.thermal().downs == 2 && guard.high());
-  expectThermalVote(12);
+  sensors.tick();  // tick 13: 500 ms after the step, the attempt runs and the stop holds
+  CHECK(guard.thermal().step == 13 && guard.thermal().downs == 1 && guard.high());
+  expectThermalVote(13);
   // 3. an exact 90.0 C converges to 900*16 exactly: the release line is reached (14403 never was), then the 2 s dwell
   boot();
   sensors = {};
@@ -780,16 +781,29 @@ void testSoftFloorStopLevel()
   boot(1100, 1);
   guard.setTop(9);   // the qualified ceiling 734: below the default stop of 13
   sensors = {};
-  sensors.warmup(22000);
-  CHECK(guard.thermal().top == 9 && guard.thermal().step == 9 && guard.thermal().stopLevel == 9);   // setTop clamps the stop
+  {   // warmup's rounds (its own final check wants 14): the cool climb ends at this top
+    const uint64_t start = gEnv.now;
+    for (unsigned i = 0; i <= 280; ++i) {
+      gEnv.now = start + i * 100 * ms;
+      if (i % 50 == 0) sensors.refreshAdc(22000);
+      sensors.heartbeat();
+      sensors.service(100);
+    }
+  }
+  // the stop is not clamped to the top (no sticky lower stop after a later higher top): step <= top < stop
+  CHECK(guard.high() && guard.thermal().top == 9 && guard.thermal().step == 9 && guard.thermal().stopLevel == 13 && !guard.reason());
   settle(sensors, 950, 12);
   CHECK(guard.thermal().step == 9 && guard.thermal().downs == 0 && guard.high() && !guard.reason());   // no down-step: step <= top < stop
   expectThermalVote(9);
+  const unsigned upsAtTop = guard.thermal().ups;   // the cool climb's own steps
   settle(sensors, 900, 40);
-  CHECK(guard.thermal().step == 9 && guard.thermal().ups == 0 && guard.high() && !guard.reason());   // already at the top
-  sensors.setSkin(46000);   // the docked table's 46 C rung (1050) is above the top of 9: the guard's cap stays the top
+  CHECK(guard.thermal().step == 9 && guard.thermal().ups == upsAtTop && guard.high() && !guard.reason());   // already at the top
+  sensors.setSkin(46000);   // the docked table's 46 C rung (level 12) is above the top of 9: the guard's cap stays the top
   expectThermalVote(9);
-  CHECK(guard.thermal().skinCap == 13 && guard.thermal().skinTable == 1);
+  CHECK(guard.thermal().skinCap == 12 && guard.thermal().skinTable == 1);
+  sensors.setSkin(54000);   // a rung under the top (level 7) still caps: the stop level removes no protection
+  expectThermalVote(7);
+  CHECK(guard.thermal().skinCap == 7 && guard.thermal().step == 9 && guard.thermal().downs == 0);
 }
 
 pianopolicy::Config energyConfig()
@@ -1128,6 +1142,9 @@ void testSustain()
   sensors.tick();  // tick 23: 950*16 exactly
   CHECK(guard.thermal().filter16 == 950 * 16 && guard.thermal().step == 13 && guard.thermal().downs == 1);
   expectThermalVote(12);
+  // gpu-soft-floor: the default stop (13 = 1050 MHz) would hold the ladder here (testSoftFloorStopLevel); this test pins the
+  // walk to the old floor and the recovery from it, so it runs the control arm (machdep.piano_gpu_soft_floor_level=3)
+  guard.setSoftFloorLevel(3);
   for (uint8_t step = 13; step >= 3; --step) {
     for (unsigned tick = 1; tick <= 5; ++tick) {
       sensors.tick();
