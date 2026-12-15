@@ -93,7 +93,7 @@ static_assert(unchanged<piano_direct_shader, 49 + PIANO_DIRECT_BINDINGS, 1232>, 
 static_assert(unchanged<piano_interval_term, 5, 8>);
 static_assert(unchanged<piano_direct_intervals, 160, 1056>);
 static_assert(unchanged<piano_direct_spec, 5, 20>, "piano_direct_spec changed");
-static_assert(unchanged<piano_direct_descriptor, 9, 36>, "piano_direct_descriptor changed");
+static_assert(unchanged<piano_direct_descriptor, 10, 40>, "piano_direct_descriptor changed");
 static_assert(unchanged<piano_direct_push_word, 4, 16>, "piano_direct_push_word changed");
 static_assert(unchanged<piano_direct_rt_slot, 4, 16>, "piano_direct_rt_slot changed");
 static_assert(unchanged<piano_direct_air_abi, 17 + PIANO_DIRECT_BINDINGS, 240>, "piano_direct_air_abi changed");

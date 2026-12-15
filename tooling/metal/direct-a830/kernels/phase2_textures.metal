@@ -94,3 +94,14 @@ kernel void phase2_lod_clamp(texture2d<float> source [[texture(0)]],
     constexpr sampler s(filter::linear, mip_filter::linear, lod_clamp(2.0f, 2.5f));
     target.write(source.sample(s, float2(0.5f), level(0.0f)), uint2(0));
 }
+
+kernel void phase2_write_level(texture2d<float, access::write> target [[texture(2)]])
+{
+    target.write(float4(0.1f), uint2(0), 1);
+}
+
+kernel void phase2_write_dynamic(texture2d<float, access::write> target [[texture(2)]],
+                                 uint x [[thread_position_in_grid]])
+{
+    target.write(float4(0.2f), uint2(0), x);
+}

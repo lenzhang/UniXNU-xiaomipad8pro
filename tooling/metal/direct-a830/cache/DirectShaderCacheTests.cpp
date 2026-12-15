@@ -199,7 +199,7 @@ DirectShaderKeyInput air_input(std::span<const std::byte> source, std::string_vi
         {7, 1, PIANO_DIRECT_SPEC_FIXED, 0, 0},
     };
     const static piano_direct_descriptor descriptors[] = {
-        {5, 2, PIANO_DIRECT_TEX_SAMPLED, 0, PIANO_DIRECT_TEX_FLOAT, 31, 0, 0, 0},
+        {5, 2, PIANO_DIRECT_TEX_SAMPLED, 0, PIANO_DIRECT_TEX_FLOAT, 31, 0, 0, 0, 0},
     };
     const static piano_direct_push_word words[] = {{96, PIANO_DIRECT_PUSH_TEXTURE_LEVELS, 0, 0xffffffffu}};
     const static piano_direct_rt_slot slots[] = {{0, 9, 12, 2}};
@@ -277,7 +277,7 @@ void test_key_identity(const std::filesystem::path&)
     const piano_direct_spec specs[] = {{3, 64, PIANO_DIRECT_SPEC_FIXED, 0, 0},
                                        {7, 1, PIANO_DIRECT_SPEC_FIXED, 0, 0}};
     const piano_direct_descriptor descriptors[] = {
-        {5, 2, PIANO_DIRECT_TEX_SAMPLED, 0, PIANO_DIRECT_TEX_FLOAT, 31, 0, 0, 0},
+        {5, 2, PIANO_DIRECT_TEX_SAMPLED, 0, PIANO_DIRECT_TEX_FLOAT, 31, 0, 0, 0, 0},
     };
     const piano_direct_push_word words[] = {{96, PIANO_DIRECT_PUSH_TEXTURE_LEVELS, 0, 0xffffffffu}};
     const piano_direct_rt_slot slots[] = {{0, 9, 12, 2}};
@@ -549,7 +549,7 @@ void test_key_sensitivity(const std::filesystem::path&)
         (flip(member), ...);
     };
     every_member(
-        piano_direct_descriptor{5, 2, PIANO_DIRECT_TEX_SAMPLED, 0, PIANO_DIRECT_TEX_FLOAT, 31, 0, 0, 0},
+        piano_direct_descriptor{5, 2, PIANO_DIRECT_TEX_SAMPLED, 0, PIANO_DIRECT_TEX_FLOAT, 31, 0, 0, 0, 0},
         [](DirectShaderKeyInput& varied, const piano_direct_descriptor* item) {
             varied.descriptors = std::span(item, 1);
         },
@@ -557,7 +557,7 @@ void test_key_sensitivity(const std::filesystem::path&)
         &piano_direct_descriptor::flags, &piano_direct_descriptor::texture_slot,
         &piano_direct_descriptor::sample_type, &piano_direct_descriptor::sampler_slot,
         &piano_direct_descriptor::sampler_state, &piano_direct_descriptor::min_lod_bits,
-        &piano_direct_descriptor::max_lod_bits);
+        &piano_direct_descriptor::max_lod_bits, &piano_direct_descriptor::storage_levels);
     every_member(piano_direct_push_word{96, PIANO_DIRECT_PUSH_TEXTURE_LEVELS, 0, 0xffffffffu},
                  [](DirectShaderKeyInput& varied, const piano_direct_push_word* item) {
                      varied.push_words = std::span(item, 1);
