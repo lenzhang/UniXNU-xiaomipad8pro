@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 // Host test for Direct shared events, pure Direct mode (real DirectMetal.mm +
-// *.inc over a mock transport, no real GPU / IOKit device; PIANO_TEST_NO_REAL_DEVICE=1).
+// *.inc over a mock transport; PIANO_TEST_NO_REAL_DEVICE=1).
 //
 // Replays the WindowServer pattern that failed on pad1 (capture 2026-12-15 23:45):
 // per frame encodeWaitForEvent(prev value), encodeSignalEvent(value) on the event
@@ -522,25 +522,27 @@ static void testForeignEventEncoding(id<MTLDevice> device)
     puts("PASS foreign MTLSharedEvent: signal and wait encode without failing the buffer");
 }
 
-static void testForeignSharedEventWait(id<MTLDevice> device)
+static id<MTLCommandBuffer> encodeEventCopy(id<MTLCommandQueue> queue, id<MTLEvent> event, uint64_t value,
+                                          id<MTLBuffer> source, id<MTLBuffer> destination)
+{
+    auto buffer = [queue commandBuffer];
+    [buffer encodeWaitForEvent:event value:value];
+    auto blit = [buffer blitCommandEncoder];
+    [blit copyFromBuffer:source sourceOffset:0 toBuffer:destination destinationOffset:0 size:64];
+    [blit endEncoding];
+    return buffer;
+}
+
+static void testCrossQueueEventOrder(id<MTLDevice> device, id<MTLEvent> event)
 {
     id<MTLCommandQueue> consumer = [device newCommandQueue];
     id<MTLCommandQueue> producer = [device newCommandQueue];
-    auto* event = [NAMHostForeignSharedEvent new];
     auto source = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
     auto destination = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
     require(source && destination, "allocate foreign event blit buffers");
     std::memset(source.contents, 0, 64);
     std::memset(destination.contents, 0, 64);
-    auto encodeConsumer = [&](uint64_t value) {
-        auto buffer = [consumer commandBuffer];
-        [buffer encodeWaitForEvent:event value:value];
-        auto blit = [buffer blitCommandEncoder];
-        [blit copyFromBuffer:source sourceOffset:0 toBuffer:destination destinationOffset:0 size:64];
-        [blit endEncoding];
-        return buffer;
-    };
-    auto read = encodeConsumer(1);
+    auto read = encodeEventCopy(consumer, event, 1, source, destination);
     [read commit];
     [read waitUntilScheduled];
 
@@ -552,14 +554,27 @@ static void testForeignSharedEventWait(id<MTLDevice> device)
     [write commit];
     [write waitUntilCompleted];
     [read waitUntilCompleted];
-    require(write.status == MTLCommandBufferStatusCompleted && read.status == MTLCommandBufferStatusCompleted,
-            "cross-queue foreign shared event did not complete");
+    require(write.status == MTLCommandBufferStatusCompleted, "foreign event producer failed: %s",
+            write.error.localizedDescription.UTF8String ?: "no error");
+    require(read.status == MTLCommandBufferStatusCompleted, "foreign event consumer failed: %s",
+            read.error.localizedDescription.UTF8String ?: "no error");
     for (size_t i = 0; i < 64; ++i)
         require(static_cast<const uint8_t*>(destination.contents)[i] == 0x5a,
-                "foreign shared event consumer copied before its producer signaled");
+                "foreign event consumer copied before its producer signaled");
+}
 
+static void testForeignSharedEventWait(id<MTLDevice> device)
+{
+    auto* event = [NAMHostForeignSharedEvent new];
+    testCrossQueueEventOrder(device, event);
+
+    auto queue = [device newCommandQueue];
+    auto source = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    auto destination = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    require(source && destination, "allocate timed-out foreign event blit buffers");
+    std::memset(source.contents, 0x5a, 64);
     std::memset(destination.contents, 0, 64);
-    auto timedOut = encodeConsumer(2);
+    auto timedOut = encodeEventCopy(queue, event, 2, source, destination);
     [timedOut commit];
     [timedOut waitUntilCompleted];
     require(timedOut.status == MTLCommandBufferStatusError &&
@@ -571,6 +586,70 @@ static void testForeignSharedEventWait(id<MTLDevice> device)
         require(static_cast<const uint8_t*>(destination.contents)[i] == 0,
                 "expired foreign event wait executed its dependent blit");
     puts("PASS foreign shared event: later queue produces before the copy, timeout skips the copy");
+}
+
+// A foreign ordinary event has only a device and a label. In the mock, only
+// commands on that device can access the underlying timeline.
+@interface NAMHostOrdinaryEvent : NSObject <MTLEvent>
+@property(nonatomic,strong) id<MTLDevice> device;
+@property(atomic,copy) NSString* label;
+@property(nonatomic,strong) id<MTLEvent> timeline;
+@end
+@implementation NAMHostOrdinaryEvent
+@end
+
+@interface NAMHostEventBuffer : NAMDirectCommandBuffer
+@end
+@implementation NAMHostEventBuffer
+- (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value
+{
+    [super encodeSignalEvent:((NAMHostOrdinaryEvent*)event).timeline value:value];
+}
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value
+{
+    [super encodeWaitForEvent:((NAMHostOrdinaryEvent*)event).timeline value:value];
+}
+@end
+
+@interface NAMHostEventQueue : NAMDirectQueue
+@end
+@implementation NAMHostEventQueue
+- (id<MTLCommandBuffer>)commandBuffer
+{
+    auto* buffer = [NAMHostEventBuffer new];
+    buffer.device = self.device;
+    buffer.queue = self;
+    return buffer;
+}
+@end
+
+@interface NAMHostEventDevice : NSObject
+- (id<MTLCommandQueue>)newCommandQueue;
+@end
+@implementation NAMHostEventDevice
+- (id<MTLCommandQueue>)newCommandQueue
+{
+    auto* queue = [NAMHostEventQueue new];
+    queue.device = (id<MTLDevice>)self;
+    return queue;
+}
+@end
+
+static void testOrdinaryForeignEvent(id<MTLDevice> device)
+{
+    id<MTLEvent> event = [MTLCreateSystemDefaultDevice() newEvent];
+    if (!event) {
+        auto* mock = [NAMHostOrdinaryEvent new];
+        mock.device = (id<MTLDevice>)[NAMHostEventDevice new];
+        mock.timeline = [device newEvent];
+        event = mock;
+        puts("Native GPU unavailable, exercised a host fixture for the foreign event device");
+    }
+    require(![event respondsToSelector:@selector(setSignaledValue:)] &&
+            ![event respondsToSelector:@selector(waitUntilSignaledValue:timeoutMS:)],
+            "ordinary event fixture exposes shared-event selectors");
+    testCrossQueueEventOrder(device, event);
+    puts("PASS foreign MTLEvent: signal and wait complete on the owning device in order");
 }
 
 // ============================================================================
@@ -670,6 +749,7 @@ int main()
         testWindowServerReplay(device);
         testForeignEventEncoding(device);
         testForeignSharedEventWait(device);
+        testOrdinaryForeignEvent(device);
         testMisuseStillFails(device);
         puts("RESULT PASS");
         return 0;
