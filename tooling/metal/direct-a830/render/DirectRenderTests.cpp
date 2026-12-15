@@ -671,6 +671,27 @@ void constant_budget(std::span<const uint8_t> library)
     require(!pair.program(gfx::Program::BinningVertex).binary.empty(), "budgeted VS has binning variant");
 }
 
+void function_tables(std::span<const uint8_t> library)
+{
+    Fixture f;
+    auto descriptor = pipeline(library, "quad_vs", "table_fs", rop::PixelFormat::BGRA8Unorm);
+    const auto bytes = std::as_bytes(library);
+    const auto visibility = LinkedAirVisibility::public_function;
+    std::array links{LinkedAirFunction{bytes, "toneDouble", {}, {}, visibility},
+                     LinkedAirFunction{bytes, "toneSquare", {}, {}, visibility}};
+    descriptor.fragment_links = links;
+    const auto first = f.engine.create_render_pipeline(descriptor);
+    require(!first.program(gfx::Program::Fragment).binary.empty(), "fragment function table ir3");
+    const auto before = f.engine.cache_stats();
+    const auto again = f.engine.create_render_pipeline(descriptor);
+    require(f.engine.cache_stats().hits > before.hits, "linked stage cache hit");
+    std::swap(links[0], links[1]);
+    const auto reordered = f.engine.create_render_pipeline(descriptor);
+    require(!std::ranges::equal(again.program(gfx::Program::Fragment).binary,
+                                reordered.program(gfx::Program::Fragment).binary),
+            "reordered function words specialize the fragment pipeline");
+}
+
 void warm(std::span<const uint8_t> air)
 {
     char directory[] = "direct-render-cache.XXXXXXXX";
@@ -1068,6 +1089,7 @@ int main(int argc, char* argv[])
             else if (scenario == "msaa") msaa(library);
             else if (scenario == "mrt") mrt(library);
             else if (scenario == "constant-budget") constant_budget(library);
+            else if (scenario == "function-tables") function_tables(library);
             else if (scenario == "warm") warm(library);
             else if (scenario == "chunking") chunking(library);
             else if (scenario == "chunk-retirement") {

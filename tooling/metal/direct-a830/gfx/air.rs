@@ -404,7 +404,8 @@ impl<'a> Translation<'a> {
             }
             if let SlotInterface::Buffer(buffer) = info {
                 if slot.index >= 31
-                    || buffer.kind != BufferKind::Buffer
+                    || !matches!(buffer.kind, BufferKind::Buffer | BufferKind::VisibleFunctionTable
+                        | BufferKind::IntersectionFunctionTable)
                     || !matches!(buffer.form, BufferForm::Descriptor(_))
                 {
                     return Err(format!(

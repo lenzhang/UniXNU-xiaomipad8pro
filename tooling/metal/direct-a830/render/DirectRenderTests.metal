@@ -114,3 +114,10 @@ kernel void xr_compute(texture2d<float> src [[texture(0)]], device float4* out [
     constexpr sampler linear(filter::linear, address::clamp_to_edge);
     out[0] = src.sample(linear, float2(0.5f), level(0.0f));
 }
+
+using Tone = float(float);
+[[visible]] float toneDouble(float value) { return value * 2.0f; }
+[[visible]] float toneSquare(float value) { return value * value; }
+fragment float4 table_fs(Varying in [[stage_in]], visible_function_table<Tone> table [[buffer(4)]]) {
+    return float4(table[0](in.uv.x), in.uv.y, 0.0f, 1.0f);
+}

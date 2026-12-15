@@ -19,6 +19,10 @@ struct MetalBackend {
     piano_render_engine* render = nullptr;
 };
 
+int create_linked_pipeline(piano_render_engine* engine, const piano_render_pipeline_desc* desc,
+                           piano_render_pipeline** out, std::span<const LinkedAirFunction> vertex,
+                           std::span<const LinkedAirFunction> fragment);
+
 RenderBuffer unwrap(const piano_render_buffer* buffer);
 piano_render_buffer* wrap(RenderBuffer buffer);
 DirectRenderEngine& unwrap(piano_render_engine* engine);

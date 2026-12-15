@@ -114,6 +114,7 @@ struct PipelineDescriptor {
     std::array<VertexAttribute, vfd::kMaxAttributes> attributes;
     std::array<VertexLayout, vfd::kMaxBindings> layouts;
     rop::BlendState blend;
+    std::span<const LinkedAirFunction> vertex_links, fragment_links;
 };
 
 class RenderPipeline {

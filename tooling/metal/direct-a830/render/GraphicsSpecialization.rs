@@ -15,8 +15,14 @@ struct RenderFunctionConstant {
     name_length: usize,
 }
 
+struct StageInputs {
+    constants: FunctionConstantValues,
+    links: metal2vulkan::pipeline::LinkedFunctions,
+    preloaded: Vec<metal2vulkan::library::DynamicLibrary>,
+}
+
 thread_local! {
-    static SPECIALIZATION: RefCell<Option<[FunctionConstantValues; 2]>> =
+    static SPECIALIZATION: RefCell<Option<[StageInputs; 2]>> =
         const { RefCell::new(None) };
 }
 
@@ -27,6 +33,10 @@ unsafe extern "C" fn piano_render_gfx_specialize(
     vertex_count: usize,
     fragment: *const RenderFunctionConstant,
     fragment_count: usize,
+    vertex_links: *const crate::compute::AirLink,
+    vertex_link_count: usize,
+    fragment_links: *const crate::compute::AirLink,
+    fragment_link_count: usize,
 ) -> bool {
     let _ = SPECIALIZATION.take();
     // These records have the same wire layout as the compute AIR constants.
@@ -52,8 +62,12 @@ unsafe extern "C" fn piano_render_gfx_specialize(
     }
 
     catch_unwind(|| {
-        let vertex = values(vertex, vertex_count)?;
-        let fragment = values(fragment, fragment_count)?;
+        let stage = |constants, count, links, len| {
+            let (links, preloaded) = unsafe { crate::compute::air_links(links, len) }.map_err(|_| ())?;
+            Ok::<_, ()>(StageInputs { constants: values(constants, count)?, links, preloaded })
+        };
+        let vertex = stage(vertex, vertex_count, vertex_links, vertex_link_count)?;
+        let fragment = stage(fragment, fragment_count, fragment_links, fragment_link_count)?;
         SPECIALIZATION.set(Some([vertex, fragment]));
         Ok::<(), ()>(())
     }).is_ok_and(|result| result.is_ok())
@@ -70,7 +84,7 @@ fn translate_with_constants(
     vertex: &str,
     fragment: &str,
     options: &Options,
-    specialization: [FunctionConstantValues; 2],
+    specialization: [StageInputs; 2],
     consume: impl FnOnce(&AirStage, &AirStage) -> i32,
 ) -> Result<i32, String> {
     let budget = Budget::standard();
@@ -80,11 +94,15 @@ fn translate_with_constants(
         return Err("expected a vertex entry and a fragment entry".into());
     }
     let attributes = vertex_descriptor(&vs, &budget)?;
-    let [vertex_constants, fragment_constants] = specialization;
-    let mut vertex = FunctionDescriptor::new(vs);
-    let mut fragment = FunctionDescriptor::new(fs);
-    vertex.constants = vertex_constants;
-    fragment.constants = fragment_constants;
+    let [vertex_inputs, fragment_inputs] = specialization;
+    let stage = |function, input: StageInputs| {
+        let mut descriptor = FunctionDescriptor::new(function).with_linked(input.links);
+        descriptor.constants = input.constants;
+        crate::compute::set_libraries(&mut descriptor, input.preloaded);
+        descriptor
+    };
+    let vertex = stage(vs, vertex_inputs);
+    let fragment = stage(fs, fragment_inputs);
     let mut descriptor = RenderPipelineDescriptor::new(StageSource::Function(vertex));
     descriptor.fragment = Some(StageSource::Function(fragment));
     if !attributes.attributes.is_empty() {

@@ -9,6 +9,7 @@
 #include "../sysmem/DirectSysmemPass.hpp"
 #include "../tiler/GmemPass.hpp"
 
+#include "../AirInput.hpp"
 #include "../RegisterPack.hpp"
 #include "fdl/freedreno_layout.h"
 #include "freedreno_dev_info.h"
@@ -22,7 +23,8 @@
 #include <stdexcept>
 
 extern "C" bool piano_render_gfx_specialize(
-    const piano_direct_function_constant*, size_t, const piano_direct_function_constant*, size_t);
+    const piano_direct_function_constant*, size_t, const piano_direct_function_constant*, size_t,
+    const piano_direct_linked_function*, size_t, const piano_direct_linked_function*, size_t);
 extern "C" void piano_render_gfx_clear_specialization();
 
 namespace piano::a830::render {
@@ -1047,22 +1049,13 @@ void split_pass(DirectRenderEngine& engine, Device& device, Commands& commands,
 
 class Specialization {
 public:
-    Specialization(std::span<const FunctionConstant> vs, std::span<const FunctionConstant> fs)
+    explicit Specialization(const PipelineDescriptor& desc)
     {
-        const auto records = [](auto values) {
-            std::vector<piano_direct_function_constant> result;
-            for (const auto& value : values) {
-                if (value.bytes.empty())
-                    throw std::invalid_argument("missing Metal function constant data");
-                result.push_back({value.index, value.metal_data_type,
-                                  reinterpret_cast<const uint8_t*>(value.bytes.data()), value.bytes.size(),
-                                  value.name.data(), value.name.size()});
-            }
-            return result;
-        };
-        const auto vertex = records(vs), fragment = records(fs);
-        if (!piano_render_gfx_specialize(vertex.data(), vertex.size(), fragment.data(), fragment.size()))
-            throw std::invalid_argument("invalid Metal graphics function constant");
+        const AirInput vs(std::as_bytes(desc.vertex.bytes), desc.vertex.entry, desc.vertex_constants, desc.vertex_links);
+        const AirInput fs(std::as_bytes(desc.fragment.bytes), desc.fragment.entry, desc.fragment_constants, desc.fragment_links);
+        if (!piano_render_gfx_specialize(vs.values.data(), vs.values.size(), fs.values.data(), fs.values.size(),
+                                         vs.links.data(), vs.links.size(), fs.links.data(), fs.links.size()))
+            throw std::invalid_argument("invalid Metal graphics function constants or linked libraries");
     }
     ~Specialization() { piano_render_gfx_clear_specialization(); }
 };
@@ -1084,16 +1077,30 @@ public:
 
     void name(std::string_view value) { bytes(std::as_bytes(std::span(value))); }
 
-    void stage(gfx::ShaderSource shader, std::span<const FunctionConstant> constants)
+    void values(std::span<const FunctionConstant> constants)
     {
-        name(shader.entry);
-        bytes(std::as_bytes(shader.bytes));
         word(uint32_t(constants.size()));
         for (const auto& constant : constants) {
             word(constant.index);
             word(constant.metal_data_type);
             name(constant.name);
             bytes(constant.bytes);
+        }
+    }
+
+    void stage(gfx::ShaderSource shader, std::span<const FunctionConstant> constants,
+               std::span<const LinkedAirFunction> links)
+    {
+        name(shader.entry);
+        bytes(std::as_bytes(shader.bytes));
+        values(constants);
+        word(uint32_t(links.size()));
+        for (const auto& link : links) {
+            word(uint32_t(link.visibility));
+            name(link.entry);
+            name(link.specialized_name);
+            bytes(link.air);
+            values(link.constants);
         }
     }
 
@@ -1285,8 +1292,8 @@ RenderBuffer DirectRenderEngine::import_linear_image(std::span<std::byte> bytes,
 RenderPipeline DirectRenderEngine::create_render_pipeline(const PipelineDescriptor& descriptor)
 {
     CacheKey key;
-    key.stage(descriptor.vertex, descriptor.vertex_constants);
-    key.stage(descriptor.fragment, descriptor.fragment_constants);
+    key.stage(descriptor.vertex, descriptor.vertex_constants, descriptor.vertex_links);
+    key.stage(descriptor.fragment, descriptor.fragment_constants, descriptor.fragment_links);
     for (const auto format : descriptor.formats.color_formats)
         key.word(format);
     key.word(descriptor.formats.depth_format);
@@ -1294,7 +1301,7 @@ RenderPipeline DirectRenderEngine::create_render_pipeline(const PipelineDescript
     const auto digest = key.get(device_->memory->gpu);
 
     auto shaders = cached_pipeline(*device_, digest, false, [&] {
-        const Specialization specialization(descriptor.vertex_constants, descriptor.fragment_constants);
+        const Specialization specialization(descriptor);
         return gfx::DirectGraphicsPipeline::compile(descriptor.vertex, descriptor.fragment, descriptor.formats);
     });
     return RenderPipeline(std::make_shared<Pipeline>(Pipeline{

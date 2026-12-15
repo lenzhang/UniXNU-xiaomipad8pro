@@ -12,6 +12,30 @@
 - (MTLResourceID)gpuResourceID { return {[self globalTraceObjectID]}; }
 @end
 
+// Called in place of piano_render_pipeline_create by the render lane. All
+// borrowed data lives until both the cache lookup and AIR compilation finish.
+static int directCreateLinkedRenderPipeline(piano_render_engine* engine, const piano_render_pipeline_desc* desc,
+                                           piano_render_pipeline** out, MTLRenderPipelineDescriptor* source)
+{
+    auto stage = [&](id<MTLFunction> entry, MTLLinkedFunctions* list, NSArray* preloaded, auto consume) {
+        for (NSArray* group in @[list.functions ?: @[], list.privateFunctions ?: @[], list.binaryFunctions ?: @[]])
+            for (id function in group)
+                verifyObject((NAMDirectObject*)function, NAMDirectFunction.class, entry.device);
+        for (id library in preloaded)
+            verifyObject((NAMDirectObject*)library, NAMDirectDynamicLibrary.class, entry.device);
+        return withDirectLinks(list.functions, list.privateFunctions, list.binaryFunctions, [&](auto& links) {
+            directAppendLibraries(links, preloaded);
+            directAppendLibraries(links, ((NAMDirectFunction*)entry).dependencies);
+            return consume(links);
+        });
+    };
+    return stage(source.vertexFunction, source.vertexLinkedFunctions, source.vertexPreloadedLibraries,
+        [&](const auto& vertex) {
+            return stage(source.fragmentFunction, source.fragmentLinkedFunctions, source.fragmentPreloadedLibraries,
+                [&](const auto& fragment) { return render::create_linked_pipeline(engine, desc, out, vertex, fragment); });
+        });
+}
+
 static char directVertexLinks, directFragmentLinks;
 static void directRenderLinks(id<MTLRenderPipelineState> pipeline, MTLRenderPipelineDescriptor* desc)
 {

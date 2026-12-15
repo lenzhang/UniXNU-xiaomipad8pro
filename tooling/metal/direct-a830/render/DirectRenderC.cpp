@@ -275,9 +275,18 @@ void piano_render_buffer_destroy(piano_render_buffer* buffer) { delete buffer; }
 int piano_render_pipeline_create(piano_render_engine* engine, const piano_render_pipeline_desc* raw,
                                  piano_render_pipeline** out)
 {
+    return create_linked_pipeline(engine, raw, out, {}, {});
+}
+
+int piano::a830::render::create_linked_pipeline(piano_render_engine* engine,
+    const piano_render_pipeline_desc* raw, piano_render_pipeline** out,
+    std::span<const LinkedAirFunction> vertex, std::span<const LinkedAirFunction> fragment)
+{
     return create(out, [&] {
         const auto& desc = ref(raw);
         PipelineDescriptor descriptor;
+        descriptor.vertex_links = vertex;
+        descriptor.fragment_links = fragment;
         descriptor.vertex = source(desc.vertex);
         descriptor.fragment = source(desc.fragment);
         auto vs = constants(desc.vertex), fs = constants(desc.fragment);
