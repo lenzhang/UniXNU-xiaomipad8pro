@@ -3259,14 +3259,14 @@ static int32_t socFall(uint64_t ms) { return ms < 500 ? 35 : ms < 1500 ? 29 : ms
     w.cluster = 0;
     CHECK(runAt(w, kT0) == 1555200);
     w.cluster = 1;
-    // dropped at 500 ms: the floor goes; released at 500 ms: it comes
+    // dropped at 500 ms: ac-weak keeps the floor under High Power; released at 500 ms: ac-strong keeps it too (Automatic would drop it)
     w.released = true;
     w.released2 = false;
     w.releasedSwitchMs = 500;
-    CHECK(runStateAtT0(w) == PowerState::acWeak && runAt(w, 400) == 1958400 && runAt(w, kT0 + 200) == 1017600);
+    CHECK(runStateAtT0(w) == PowerState::acWeak && runAt(w, 400) == 1958400 && runAt(w, kT0 + 200) == 1958400);
     w.released = false;
     w.released2 = true;
-    CHECK(runStateAtT0(w) == PowerState::acStrong && runAt(w, 400) == 1017600 && runAt(w, kT0) == 1958400);
+    CHECK(runStateAtT0(w) == PowerState::acStrong && runAt(w, 400) == 1958400 && runAt(w, kT0) == 1958400);
     // battery: High Power -> the floor; Automatic -> today's (the slowest when idle)
     auto bStorage = std::make_unique<Opt>(hp);
     auto &b = *bStorage;
@@ -3386,8 +3386,8 @@ static int32_t socFall(uint64_t ms) { return ms < 500 ? 35 : ms < 1500 ? 29 : ms
         CHECK(launchsim::sameTrace(run(a), run(b)));                     // switches 0
         a.acFloorMhz = 1958;
         a.lpmCapMhz = 1958;
-        const bool changes = v == 0 || v == 1 || v == 4 || v == 5;       // ac-strong (both modes), ac-weak + High Power, battery-high, low-power
-        if (!changes) CHECK(launchsim::sameTrace(run(a), run(b)));     // battery-auto (Automatic + ac-weak), Automatic + ac-strong: today's
+        const bool changes = v != 3;   // ac-strong (both modes), ac-weak + High Power, battery-high, low-power
+        if (!changes) CHECK(launchsim::sameTrace(run(a), run(b)));   // battery-auto: today's
       }
   testBatteryStrict();
   testBalanceGate();
