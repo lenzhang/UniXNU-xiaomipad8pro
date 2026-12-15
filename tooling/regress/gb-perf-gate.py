@@ -53,6 +53,8 @@ MEMORY row: after each attempt that ran the Metal part, `run` waits --mem-delay 
 WindowServer's Direct residency (machdep.piano_gpu_refusals) into ATTEMPT.mem.json; a kit FAILs when wired or the WindowServer
 resident set exceeds the pad's memory ceiling (the previous kit's, `mem-set`) by more than its band. A PASSing kit lowers the
 ceiling when it is lower beyond the band; it rises only with the owner's word. A failed read is a FAIL (harness), never skipped.
+A PROVISIONAL ceiling (`mem-set --provisional WHY`, seeded from a doubtful read) only reports: no FAIL, no auto-lowering;
+a later `mem-set` replaces it without the owner's word.
 No known rows from S36p42 on: `known-add` refuses a kit >= S36p42 and existing rows never apply to it (a culprit is reverted,
 not excused). `ab-verdict` writes the landing line for a single-change A/B (LAND / REJECT / REVERT-CULPRIT) into AB-VERDICTS.md;
 those lines decide what goes into an installed kit (a REJECT or culprit is reverted before the kit is composed).
@@ -515,8 +517,10 @@ def grade_mem(d, ceiling):
             rec = json.load(f)
     except (OSError, ValueError):
         return [], [f"mem: not recorded for {os.path.basename(d)} (a run without the memory read)"]
+    prov = bool(ceiling.get("provisional"))
     if "error" in rec:
-        return [f"MEM not measured (harness: {rec['error']})"], []
+        t = f"MEM not measured (harness: {rec['error']})"
+        return ([], [t + " [provisional ceiling: report only]"]) if prov else ([t], [])
     b = float(ceiling.get("band", MEM_BAND))
     fails, lines = [], []
     for key, name in (("wired", "wired"), ("ws_resident", "WindowServer resident")):
@@ -525,7 +529,9 @@ def grade_mem(d, ceiling):
             continue
         lines.append(f"mem {name} {v / 1e9:.2f} GB vs ceiling {cv / 1e9:.2f} GB ({ceiling.get('label')}, +{b:g} %)"
                      + (f", imports {rec.get('ws_imports')}" if key == "ws_resident" else ""))
-        if v > cv * (1 + b / 100.0):
+        if v > cv * (1 + b / 100.0) and prov:
+            lines.append(f"  MEM {name} above the PROVISIONAL ceiling (report only, no FAIL: {ceiling.get('provisional')})")
+        elif v > cv * (1 + b / 100.0):
             fails.append(f"MEM {name} {v / 1e9:.2f} GB is {pct(v, cv):+.1f} % above the ceiling {cv / 1e9:.2f} GB "
                          f"({ceiling.get('label')}, band {b:g} %)")
     return fails, lines
@@ -553,7 +559,7 @@ def raise_floor(ref_all, pad, cpu, gpu, kit, gpu_dir, out):
                                                                      for k, o in sorted(moved.items())))
             changed = True
     ceiling = padref.get("mem")
-    if ceiling and gpu_dir:
+    if ceiling and gpu_dir and not ceiling.get("provisional"):
         try:
             with open(mem_path(gpu_dir)) as f:
                 rec = json.load(f)
@@ -995,12 +1001,14 @@ def cmd_mem_set(args):
     ref_all = load_ref(args.ref)
     padref = ref_all.setdefault(args.pad, {})
     old = padref.get("mem") or {}
-    up = [k for k, v in (("wired", args.wired), ("ws_resident", args.ws_resident)) if old.get(k) and v > old[k]]
+    up = [k for k, v in (("wired", args.wired), ("ws_resident", args.ws_resident))
+          if old.get(k) and v > old[k] and not old.get("provisional")]   # a provisional ceiling is not a bar yet
     if up and not args.owner_word:
         print(f"mem-set: refused: {', '.join(up)} would rise; the ceiling rises only on the owner's word (--owner-word)")
         return 3
     entry = {"wired": args.wired, "ws_resident": args.ws_resident, "label": args.label, "source": args.source,
              "band": args.band, "set": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+             **({"provisional": args.provisional} if args.provisional else {}),
              "history": old.get("history", []) + ([{k: old.get(k) for k in ("wired", "ws_resident", "label", "set")}
                                                    | ({"owner_word": args.owner_word} if up else {})] if old else [])}
     padref["mem"] = entry
@@ -1087,7 +1095,7 @@ def cmd_ref_show(args):
                       f"bands (default {FLOOR_BAND:g} %), set {r.get('set')}")
                 continue
             if k == "mem":
-                print(f"{pad} mem ceiling: {r.get('label')} wired {r['wired'] / 1e9:.2f} GB, WindowServer resident "
+                print(f"{pad} mem ceiling{' (PROVISIONAL)' if r.get('provisional') else ''}: {r.get('label')} wired {r['wired'] / 1e9:.2f} GB, WindowServer resident "
                       f"{r['ws_resident'] / 1e9:.2f} GB (+{r.get('band', MEM_BAND):g} %), {r.get('source')}")
                 continue
             if k == "known":
@@ -1180,6 +1188,8 @@ def main(argv=None):
     p.add_argument("--label", required=True)
     p.add_argument("--source", required=True)
     p.add_argument("--band", type=float, default=MEM_BAND)
+    p.add_argument("--provisional", default=None, metavar="WHY",
+                   help="report only, never FAIL (seed from a doubtful read; replace with a valid read later)")
     p.add_argument("--owner-word", default=None)
     p.add_argument("--ref", default=None)
     p.set_defaults(func=cmd_mem_set)

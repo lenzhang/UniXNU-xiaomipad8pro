@@ -661,6 +661,20 @@ class FloorTests(Base):
                              "--label", "x", "--source", "y")
         self.assertEqual(rc, 3, text)                                 # rising needs the owner's word
 
+    def test_provisional_memory_row_reports_only(self):
+        rc, text = self.main("mem-set", "pad1", "--wired", str(1_980_000_000), "--ws-resident", str(240_000_000),
+                             "--label", "S36p41", "--source", "x", "--provisional", "display not compositing GB")
+        self.assertEqual(rc, 0, text)
+        v, why, out, _ = self.g([self.mem_folder("p", 6_000_000_000, 4_300_000_000)], do_raise=True)
+        self.assertEqual(v, "PASS", why)
+        self.assertTrue(any("PROVISIONAL" in ln for ln in out), out)
+        v, why, out, _ = self.g([self.mem_folder("q", 0, 0, error="ssh timeout")])
+        self.assertEqual(v, "PASS", why)
+        rc, text = self.main("mem-set", "pad1", "--wired", str(5_800_000_000), "--ws-resident", str(4_200_000_000),
+                             "--label", "S36p41", "--source", "valid desktop read")
+        self.assertEqual(rc, 0, text)                                 # replacing a provisional ceiling: no owner word
+        self.assertNotIn("provisional", self.refj()["pad1"]["mem"])
+
     def test_run_reads_memory_after_the_metal_attempt(self):
         r = self.refj()
         del r["pad1"]["floor"]           # the fake runner's CPU upload has no per-workload rows
