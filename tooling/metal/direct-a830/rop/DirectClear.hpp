@@ -17,6 +17,20 @@ inline uint32_t pack_unorm(double value, unsigned bits)
     return uint32_t(std::round(std::clamp(value, 0., 1.) * ((1u << bits) - 1)));
 }
 
+// The XR sampler decodes color = (code - 384) / 510, so an extended-range
+// clear stores the biased 10-bit code rather than ordinary UNORM bits.
+inline uint32_t pack_xr(double value)
+{
+    if (std::isnan(value)) return 0;
+    return uint32_t(std::clamp(std::round(value * 510 + 384), 0., 1023.));
+}
+
+// The standard sRGB EOTF, applied to the RGB components of an _sRGB clear.
+inline double pack_eotf(double value)
+{
+    return value <= .0031308 ? 12.92 * value : 1.055 * std::pow(value, 1. / 2.4) - .055;
+}
+
 inline uint32_t depth_clear(tex::Format format, double z, uint32_t stencil)
 {
     if (format == tex::Format::depth16_unorm) return pack_unorm(z, 16);
@@ -41,11 +55,14 @@ inline ClearWords pack_clear(tex::Format format, std::array<double, 4> c)
     using F = tex::Format;
     using N = tex::Numeric;
     const auto& info = tex::format_info(format);
-    if (!info.color())
+    // The extended-range rows are not FormatInfo::color(), but RB clears them
+    // as plain UNORM carriers with the bias applied in the value.
+    const bool xr = info.numeric == N::XR;
+    if (!info.color() && !xr)
         throw std::invalid_argument("format has no color clear");
     if (info.numeric == N::Srgb)
         for (unsigned i = 0; i < 3; ++i)
-            c[i] = c[i] <= .0031308 ? 12.92 * c[i] : 1.055 * std::pow(c[i], 1. / 2.4) - .055;
+            c[i] = pack_eotf(c[i]);
     const auto un = [&](unsigned channel, unsigned bits) { return pack_unorm(c[channel], bits); };
     switch (format) {
     case F::a8_unorm: return {un(3, 8)};
@@ -66,6 +83,21 @@ inline ClearWords pack_clear(tex::Format format, std::array<double, 4> c)
         if (channel(peak) == 512) ++exponent;
         return {channel(c[0]) | channel(c[1]) << 9 | channel(c[2]) << 18 | uint32_t(exponent + 15) << 27};
     }
+    case F::bgr10_xr: case F::bgr10_xr_srgb:
+        // The swap=1 surface takes logical RGBA; RB places B, G and R in
+        // memory and the alpha expand bits stay zero.
+        if (format == F::bgr10_xr_srgb)
+            for (unsigned i = 0; i < 3; ++i)
+                c[i] = pack_eotf(c[i]);
+        return {pack_xr(c[0]) | (pack_xr(c[1]) << 10) | (pack_xr(c[2]) << 20)};
+    case F::bgra10_xr: case F::bgra10_xr_srgb:
+        // 16-bit lanes hold B, G, R and A left-aligned at bit 6; swap 0 keeps
+        // the logical order in memory.
+        if (format == F::bgra10_xr_srgb)
+            for (unsigned i = 0; i < 3; ++i)
+                c[i] = pack_eotf(c[i]);
+        return {(pack_xr(c[2]) << 6) | (pack_xr(c[1]) << 22),
+                (pack_xr(c[0]) << 6) | (pack_xr(c[3]) << 22)};
     default: break;
     }
 

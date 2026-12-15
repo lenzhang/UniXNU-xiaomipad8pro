@@ -252,6 +252,16 @@ constexpr std::optional<RopFormat> ropFormat(Format format) noexcept
     case Format::depth32_float: return RopFormat::Depth32Float;
     case Format::depth32_stencil8: return RopFormat::Depth32Float_Stencil8;
     case Format::stencil8: return RopFormat::Stencil8;
+    // Turnip renders the extended-range rows as plain UNORM color with the
+    // bias applied in the value, not as a special ROP format: the 8-byte
+    // pair maps to R16G16B16A16_UNORM (PixelFormat::RGBA16Unorm, hw 0x60)
+    // and the packed pair to the B10G10R10A2_UNORM carrier
+    // (PixelFormat::BGR10A2Unorm, hw 0x36, rb 0x37, swap 1) - the very
+    // encodings the XR rows use, so the RB and blend tables resolve.
+    case Format::bgra10_xr: case Format::bgra10_xr_srgb:
+        return RopFormat::RGBA16Unorm;
+    case Format::bgr10_xr: case Format::bgr10_xr_srgb:
+        return RopFormat::BGR10A2Unorm;
     default: return std::nullopt;
     }
 }
