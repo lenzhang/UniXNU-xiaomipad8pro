@@ -79,21 +79,24 @@ extern "C" fn piano_render_gfx_clear_specialization() {
     let _ = SPECIALIZATION.take();
 }
 
-/// Sets every constant `function` declares and its caller left unset to zero (false for a bool).
-fn zero_unset_constants(function: &mut FunctionDescriptor) -> Result<(), String> {
-    let declared: Vec<_> = function.function.info().constants.to_vec();
-    for constant in declared {
-        let (Some(index), Some(ty)) = (constant.index, constant.ty) else { continue };
-        if function.constants.by_name.contains_key(&constant.name) || function.constants.by_index.contains_key(&index) {
-            continue;
-        }
-        let bytes = constant_bytes(ty.as_raw());
-        if bytes == 0 {
-            return Err(format!("function constant {} of type {} takes no value", constant.name, ty.as_raw()));
-        }
-        function.constants.by_index.insert(index, FunctionConstantValue::new(ty, vec![0u8; bytes]));
+/// Sets the constant at `index`, when `stage` declares it and its caller left it unset, to zero
+/// (false for a bool). False when the stage has no such constant.
+fn zero_unset_constant(stage: &mut StageSource, index: u32) -> Result<bool, String> {
+    let StageSource::Function(function) = stage else { return Ok(false) };
+    let Some(constant) = function.function.info().constants.iter()
+        .find(|c| c.index == Some(index)).cloned() else { return Ok(false) };
+    if function.constants.by_name.contains_key(&constant.name) || function.constants.by_index.contains_key(&index) {
+        return Ok(false);
     }
-    Ok(())
+    let Some(ty) = constant.ty else {
+        return Err(format!("function constant {} has no known type", constant.name));
+    };
+    let bytes = constant_bytes(ty.as_raw());
+    if bytes == 0 {
+        return Err(format!("function constant {} of type {} takes no value", constant.name, ty.as_raw()));
+    }
+    function.constants.by_index.insert(index, FunctionConstantValue::new(ty, vec![0u8; bytes]));
+    Ok(true)
 }
 
 /// Packed bytes of a function constant's `MTLDataType`: each scalar family numbers its 1- to 4-lane types consecutively.
@@ -168,21 +171,30 @@ fn translate_with_constants(
         );
     }
     descriptor.raster_sample_count = options.samples;
-    let pipeline = match device()?.compile_render_pipeline(&descriptor, &budget) {
-        // Metal accepts a function whose code reads a constant the caller left unset (Core Animation's
-        // generic fixed_frag_lph_cpf, spec Xgc, reads constants only its other specializations set);
-        // the translator needs a value, and zero is what such a read yields. As the translator
-        // bridge does (nmb_function_new_specialized_zero_rest), retry once with every declared
-        // constant the caller did not set at zero; set constants keep their values.
-        Err(Error::NeedsInput(RuntimeInput::FunctionConstant { .. })) => {
-            for stage in [&mut descriptor.vertex, descriptor.fragment.as_mut().ok_or("no fragment")?] {
-                if let StageSource::Function(function) = stage {
-                    zero_unset_constants(function)?;
+    // Metal accepts a function whose code reads a constant the caller left unset (Core Animation's
+    // generic fixed_frag_lph_cpf, spec Xgc, reads constants only its other specializations set);
+    // the translator needs a value for that read (NeedsInput FunctionConstant). Each refusal names
+    // one constant: it is set to zero (the value such a read yields) in the fragment stage, or in
+    // the vertex stage once the fragment has it, and the pipeline compiled again. Every other
+    // unset constant stays undefined, so is_function_constant_defined and the defaults it selects
+    // keep their meaning.
+    let declared = |stage: &StageSource| match stage {
+        StageSource::Function(function) => function.function.info().constants.len(),
+        _ => 0,
+    };
+    let limit = declared(&descriptor.vertex) + descriptor.fragment.as_ref().map_or(0, declared);
+    let mut zeroed = 0;
+    let pipeline = loop {
+        match device()?.compile_render_pipeline(&descriptor, &budget) {
+            Err(Error::NeedsInput(RuntimeInput::FunctionConstant { index })) if zeroed < limit => {
+                let fragment = descriptor.fragment.as_mut().ok_or("no fragment stage")?;
+                if !zero_unset_constant(fragment, index)? && !zero_unset_constant(&mut descriptor.vertex, index)? {
+                    return Err(format!("needs function constant {index}, which neither stage leaves unset"));
                 }
+                zeroed += 1;
             }
-            device()?.compile_render_pipeline(&descriptor, &budget).map_err(|e| e.to_string())?
+            other => break other.map_err(|e| e.to_string())?,
         }
-        other => other.map_err(|e| e.to_string())?,
     };
     let [vs, fs] = pipeline.stages.as_slice() else {
         return Err("direct render requires linked VS and FS stages".into());
