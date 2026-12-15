@@ -374,12 +374,12 @@ static PassHandle makeRenderPass(id<MTLDevice> device, MTLRenderPassDescriptor* 
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages
 {
     (void)stages;
-    [self verifyFence:fence];
+    [self recordUpdateFence:fence];
 }
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages
 {
     (void)stages;
-    [self verifyFence:fence];
+    [self recordWaitForFence:fence];
 }
 - (NSUInteger)tileWidth
 {
