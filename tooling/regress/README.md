@@ -155,21 +155,24 @@ owner-free row of a run the installer itself starts.
 
 ## The WindowServer-on-Direct gate (2026-12-15, HARD)
 
-`python3 tooling/regress/ws-direct-gate.py PAD --out DIR` (exit 0 PASS, 1 FAIL, 2 VOID; the caller holds the pad lock and
-counts VOID as FAIL). Run it on every pad whose WindowServer renders through Direct: in the post check of every install of a
-whole-system Direct kit, and after every live apply of a Direct, Core Animation or WindowServer change, before a kit that
-carries the change is built. A FAIL is an install FAIL, never a GUI-only waiver.
+`python3 tooling/regress/ws-direct-gate.py PAD [--since dock|now|EPOCH] --out DIR` (exit 0 PASS, 1 FAIL, 2 VOID; the caller
+holds the pad lock and counts VOID as FAIL). Run it on every pad whose WindowServer renders through Direct: in the post
+check of every install of a whole-system Direct kit (`--since dock`), and right after every live apply of a Direct, Core
+Animation or WindowServer change (`--since now`), before a kit that carries the change is built. A FAIL is an install FAIL,
+never a GUI-only waiver.
 
-Over at least 300 s of desktop (it waits; the window reaches back over the desktop's life, at most 900 s), one root
-`log show` must hold none of: Core Animation Metal "Failed to allocate" (MTLTexture, surface texture, Metal buffer),
-"nil linear texture", "SYSMEM pass build failed", "render aperture exhausted", "missing render BO range", "used_mask names
-components", "MTLTexture creation failed", "Direct timeout site=", RenderBox "unable to create texture" (all in any
-process), and SkyLight's "Detected command buffer completion failure" (WindowServer). WindowServer must not crash
-(no WindowServer*.ips newer than the window start) or restart (launchd runs unchanged, its process older than the
-window). Known-positives, both required: PianoA830's kernel "R3b DISPLAY" line and a `logger` marker written in the
-window. The verdict file lists the sha256 of the Direct binaries the window ran on. `--count LOGFILE MARKER` grades a
-saved compact log. Why: on 12-15 pad1 S36p38 logged tens of thousands of these (no wallpaper, no menu bar, a capture
-abort) while runs=1, the timeout counters and the CA host all passed.
+It reads twice as root, --min-desktop-s (300) apart, and in between one `log show --style ndjson` over the window, every
+event transferred and checked against log's own count. FAIL: any Core Animation Metal "Failed to allocate", "nil linear
+texture", "SYSMEM pass build failed", "render aperture exhausted", "missing render BO range", "used_mask names components",
+"MTLTexture creation failed", "Direct timeout site=", RenderBox "unable to create texture" (any process), SkyLight's
+"Detected command buffer completion failure" (WindowServer), a WindowServer crash report or restart, a Dock restart, a
+RenderBox spinner (ControlCenter, NotificationCenter, com.apple.dock.extra) at 10 % of a CPU or more. VOID unless all
+known-positives hold: WindowServer has the Direct executable and libpiano_a830_direct.dylib mapped and no Turnip ICD at
+both reads (lsof), PianoA830's kernel "R3b DISPLAY" line and this run's `logger` marker, both of this boot and inside the
+window. Recorded: the Direct files' sha256, WindowServer's GPU import residency (imports, import-bytes, window) at both
+reads, the spinners' CPU share. `--count FILE.ndjson --boot --start --end --marker` grades a saved read. Why: on 12-15
+pad1 S36p38 logged tens of thousands of these (no wallpaper, no menu bar, a capture abort) while runs=1, the timeout
+counters and the CA host all passed.
 
 ## Tests
 

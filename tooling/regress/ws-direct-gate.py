@@ -2,41 +2,52 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """HARD gate for a system whose WindowServer renders through Direct (whole-system Direct kits, S36p37 and later).
 
-Over a window of at least --min-desktop-s seconds of desktop (the console user's Dock up the whole window; the last
---max-window-s seconds of it at most), the unified log, read as root with `log show`, must hold none of the Direct
-render failures in PATTERNS, WindowServer must not have crashed (no WindowServer*.ips newer than the window start)
-or restarted (launchd `runs` unchanged, its process up the whole window). Any of these FAILs the install: this is
+    python3 tooling/regress/ws-direct-gate.py PAD [--since dock|now|EPOCH] [--min-desktop-s 300] [--out DIR]
+    python3 tooling/regress/ws-direct-gate.py --count FILE.ndjson --boot UUID --start EPOCH --end EPOCH --marker TEXT
+
+The window: from --since (the tablet's own clock: `dock` = the console user's Dock start, for an install's post check;
+`now` = this run's first read, for a live apply made just before; or an epoch) to at least --min-desktop-s later (it
+waits), at most --max-window-s long. The same console user and the same Dock must hold the desktop over the window.
+
+Over the window, one root `log show --style ndjson` (every event of this boot, transferred whole and checked against
+log's own count) must hold none of the Direct render failures in PATTERNS; WindowServer must not crash (no
+WindowServer*.ips newer than the window start, read by a find that succeeded), restart (launchd runs, pid and age),
+and the RenderBox spinner clients must stay under --spinner-max-pct of one CPU. Any of these FAILs the install: this is
 not a GUI-only waiver class. Strings agreed with the render lane 12-15 (its padread/ws-metal-gate.sh).
 
-    python3 tooling/regress/ws-direct-gate.py PAD [--min-desktop-s 300] [--out DIR]
-    python3 tooling/regress/ws-direct-gate.py --count LOGFILE MARKER [--window-s N] [--min-desktop-s 300]
-
-The second form grades a saved `log show --style compact` file (host tests, re-reads).
+Known-positives, all required, else VOID (not measured, never PASS, also when failures were counted):
+  - WindowServer ran on Direct over the window: at its first and last read it has the Pure NativeAdrenoMetal executable
+    and libpiano_a830_direct.dylib mapped and no libvulkan_freedreno.dylib (lsof, the render lane's 12-15 check);
+  - PianoA830's kernel "R3b DISPLAY" line of this boot inside the window;
+  - this run's `logger` marker (exact message, this boot, inside the window).
+Recorded with the verdict: the sha256 of the mapped Direct files, WindowServer's GPU import residency
+(machdep.piano_gpu_refusals: imports, import-bytes, window) at both reads, the spinners' CPU share.
 
 Why (12-15, render lane, pad1 S36p38): since login WindowServer logged 11,286 "Failed to allocate MTLTexture from
 IOSurface", 8,040 "nil linear texture", 8,046 "SYSMEM pass build failed" and 9,128 SkyLight command-buffer completion
-failures, and the RenderBox clients (ControlCenter, the Dock's extras) "unable to create texture" without end: no
-wallpaper, no menu bar, a screen-capture abort. Every older gate passed (WindowServer runs=1, timeout counters 0,
-CA host 0 errors).
-
-Known-positives, both required, else VOID (not measured), never PASS: PianoA830's kernel "R3b DISPLAY" line (about
-one a minute) in the window, and a `logger` marker line with a fresh nonce written inside the window.
+failures, and the RenderBox clients "unable to create texture" without end, while every older gate passed.
 
 Prints one line `WS-DIRECT-GATE PASS|FAIL|VOID: why`. Exit 0 PASS, 1 FAIL, 2 VOID. A caller treats VOID as FAIL.
 """
 import argparse
+import base64
+import gzip
+import hashlib
 import importlib.util
+import json
 import os
 import re
 import secrets
+import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
+from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
-# (name, process the line must come from or None for any, (subsystem, category) or None, substring of the message).
+# (name, process the event must come from or None for any, (subsystem, category) or None, substring of the message).
 # Apps render Core Animation through Direct too: all but the SkyLight completion line count in every process.
 PATTERNS = (
     ("ca-metal-alloc", None, ("com.apple.coreanimation", "Metal"), "Failed to allocate"),   # MTLTexture, surface texture, buffer
@@ -52,19 +63,20 @@ PATTERNS = (
 )
 KNOWN_POSITIVE = "R3b DISPLAY"   # PianoA830 (Adreno830Start.cpp), kernel, about once a minute
 # The reading tools log their own command line ("log run noninteractively ... args: ... --predicate '...'", sudo's
-# COMMAND=): it holds every pattern text and the marker. Their lines never count; the marker counts only from logger.
+# COMMAND=): it holds every pattern text and the marker. Their events never count; the marker counts only from logger.
 TOOLS = ("log", "sudo", "logger")
+SPINNERS = ("ControlCenter", "NotificationCenter", "com.apple.dock.extra")
 TAG = "piano-ws-direct-gate"
 MIN_DESKTOP_S = 300
 MAX_WINDOW_S = 900
-HEAD_LINES = 40000     # lines fetched from the tablet (the head, never a tail); the total is counted there
-# `log show --style compact`: "2026-12-15 12:39:36.117 E  WindowServer[169:55e4] [subsystem:category] message"
-LINE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+\s+\S+\s+(?P<proc>.+?)\[(?P<pid>\d+):[0-9a-fA-F]+\]\s(?P<msg>.*)$")
+SPINNER_MAX_PCT = 10.0
 ETIME = re.compile(r"^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)$")
+MAPPED = re.compile(r"/NativeAdrenoMetal\.bundle/Contents/MacOS/(NativeAdrenoMetal|libpiano_a830_direct\.dylib|libvulkan_freedreno\.dylib)$")
+RESIDENCY = re.compile(r"\b(imports|import-bytes|window)=(\d+)")
 
 
 def predicate(marker):
-    """The `log show` predicate: every failure kind, the kernel known-positive and the marker line."""
+    """The `log show` predicate: every failure kind and the kernel known-positive (reading tools left out), the marker."""
     parts = []
     for _, process, scope, text in PATTERNS:
         terms = [f'process == "{process}"'] if process else []
@@ -74,81 +86,121 @@ def predicate(marker):
     parts.append(f'(processID == 0 AND eventMessage CONTAINS "{KNOWN_POSITIVE}")')
     tools = ", ".join(f'"{tool}"' for tool in TOOLS)
     return (f"(NOT (process IN {{{tools}}}) AND ({' OR '.join(parts)})) OR "
-            f'(process == "logger" AND eventMessage CONTAINS "{marker}")')
+            f'(process == "logger" AND eventMessage == "{marker}")')
 
 
 def etime_seconds(text):
     """ps etime ([[dd-]hh:]mm:ss) in seconds, None when it does not parse."""
-    match = ETIME.match(text.strip())
+    match = ETIME.match((text or "").strip())
     if not match:
         return None
     days, hours, minutes, seconds = (int(group or 0) for group in match.groups())
     return ((days * 24 + hours) * 60 + minutes) * 60 + seconds
 
 
-def count(lines, marker):
-    """Grade compact log lines: {counts, by_process, markers, display, samples, other}."""
+def cpu_seconds(text):
+    """ps time ([[hh:]mm:]ss.ss) in seconds, None when it does not parse."""
+    try:
+        value = 0.0
+        for part in (text or "").strip().split(":"):
+            value = value * 60 + float(part)
+        return value
+    except ValueError:
+        return None
+
+
+def event_epoch(stamp):
+    """log's ndjson timestamp ("2026-12-15 13:51:29.858311+0800") as epoch seconds, None when it does not parse."""
+    try:
+        return datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S.%f%z").timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_ndjson(text):
+    """(events, trailer) of `log show --style ndjson`; trailer = the closing {"count": N, "finished": 1} or None."""
+    events, trailer = [], None
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        if "eventMessage" in record or "eventType" in record:
+            events.append(record)
+        elif "finished" in record:
+            trailer = record
+    return events, trailer
+
+
+def count(events, marker, boot, start, end):
+    """Grade ndjson events of [start, end] of boot: {counts, by_process, markers, display, samples, other, stale}."""
     counts, by_process, samples, other = Counter(), defaultdict(Counter), defaultdict(list), Counter()
-    markers = display = 0
-    for line in lines:
-        match = LINE.match(line.rstrip("\n"))
-        if not match:
+    markers = display = stale = 0
+    for event in events:
+        process = Path(event.get("processImagePath") or "").name
+        message = event.get("eventMessage") or ""
+        stamp = event_epoch(event.get("timestamp"))
+        if event.get("bootUUID") != boot or stamp is None or not (start - 1 <= stamp <= end + 1):
+            stale += 1   # another boot's or outside the window: never a positive, never a failure
             continue
-        process, message = match["proc"], match["msg"]
         if process in TOOLS:
-            markers += process == "logger" and marker in message
+            markers += process == "logger" and message == marker
             continue
-        if match["pid"] == "0" and KNOWN_POSITIVE in message:
+        if event.get("processID") == 0 and KNOWN_POSITIVE in message:
             display += 1
             continue
         for name, want, scope, text in PATTERNS:
             if text not in message:
                 continue
-            if (want and process != want) or (scope and not message.startswith(f"[{scope[0]}:{scope[1]}]")):
+            if (want and process != want) or (scope and (event.get("subsystem"), event.get("category")) != scope):
                 other[f"{name}@{process}"] += 1   # the same text outside the pattern's scope: shown, not graded
                 continue
             counts[name] += 1
             by_process[name][process] += 1
             if len(samples[name]) < 2:
-                samples[name].append(line.rstrip("\n")[:300])
+                samples[name].append(f"{event.get('timestamp')} {process}[{event.get('processID')}] {message[:220]}")
     return {"counts": counts, "by_process": by_process, "markers": markers, "display": display, "samples": samples,
-            "other": other}
+            "other": other, "stale": stale}
 
 
-def verdict(graded, window_s, min_desktop_s, total=None, fetched=None, ws=None):
-    """(status, why) from count()'s result, the window that was read and the WindowServer facts
-    (ws: {"ips": crash reports newer than the window start, "runs": (before, after), "up_s": process age} or None)."""
-    counts = graded["counts"]
-    partial = total is not None and fetched is not None and total > fetched
-    bad = []
-    if any(counts.values()):
-        def shown(name):
-            procs = ", ".join(f"{p} {n}" for p, n in graded["by_process"][name].most_common(3))
-            return f"{name}={'>=' if partial else ''}{counts[name]} ({procs})"
-        bad += [shown(name) for name, _, _, _ in PATTERNS if counts[name]]
+def verdict(graded, window_s, min_desktop_s, ws=None, spinner_max_pct=SPINNER_MAX_PCT):
+    """(status, why) from count()'s result, the window and the facts of the two reads (ws, see facts())."""
+    void = []
     if ws is not None:
-        if ws.get("ips"):
-            bad.append(f"WindowServer crash reports in the window={ws['ips']}")
-        before, after = ws.get("runs", (None, None))
-        if before is not None and after is not None and before != after:
-            bad.append(f"WindowServer runs {before} -> {after} in the window")
-        if ws.get("up_s") is not None and window_s is not None and ws["up_s"] < window_s:
-            bad.append(f"WindowServer up only {ws['up_s']} s of the {window_s} s window (restarted)")
+        void += ws.get("void", [])
+    if not graded["display"]:
+        void.append(f"the kernel known-positive ({KNOWN_POSITIVE}) of this boot is missing from the window")
+    if not graded["markers"]:
+        void.append("this run's logger marker is missing from the window (log show window or access is wrong)")
+    if window_s is None or window_s < min_desktop_s:
+        void.append(f"only {window_s} s of desktop in the window (need {min_desktop_s} s)")
+    if void:
+        return "VOID", "; ".join(void)
+    counts, bad = graded["counts"], []
+    for name, _, _, _ in PATTERNS:
+        if counts[name]:
+            procs = ", ".join(f"{p} {n}" for p, n in graded["by_process"][name].most_common(3))
+            bad.append(f"{name}={counts[name]} ({procs})")
+    if ws is not None:
+        bad += ws.get("fail", [])
+        for name, pct in sorted(ws.get("spinners", {}).items()):
+            if pct is not None and pct >= spinner_max_pct:
+                bad.append(f"spinner {name} {pct:.1f} % of a CPU (limit {spinner_max_pct:g} %)")
     if bad:
         return "FAIL", "; ".join(bad) + f" in {window_s} s of desktop"
-    if not graded["display"]:
-        return "VOID", f"the kernel known-positive ({KNOWN_POSITIVE}) is missing from the read (log show window or access is wrong)"
-    if not graded["markers"]:
-        return "VOID", "the known-positive marker line is missing from the read (log show window or access is wrong)"
-    if ws is not None and (None in ws.get("runs", (None, None)) or ws.get("ips") is None):
-        return "VOID", f"WindowServer runs/crash reports not read ({ws})"
-    if window_s is None or window_s < min_desktop_s:
-        return "VOID", f"only {window_s} s of desktop in the window (need {min_desktop_s} s)"
-    if partial:
-        return "VOID", f"the read was cut at {fetched} of {total} lines"
     note = "; other processes: " + ", ".join(f"{k} {v}" for k, v in graded["other"].most_common(4)) if graded["other"] else ""
-    return "PASS", (f"0 of {len(PATTERNS)} failure kinds, no WindowServer crash or restart in {window_s} s of desktop "
-                    f"({KNOWN_POSITIVE} {graded['display']}, marker {graded['markers']}){note}")
+    return "PASS", (f"0 of {len(PATTERNS)} failure kinds, WindowServer on Direct, no crash or restart, spinners under "
+                    f"{spinner_max_pct:g} % in {window_s} s of desktop ({KNOWN_POSITIVE} {graded['display']}, marker "
+                    f"{graded['markers']}){note}")
+
+
+def main_checkout():
+    """The main checkout of this repository (a worktree has no private/ of its own), or None."""
+    try:
+        common = subprocess.run(["git", "-C", str(HERE), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                capture_output=True, text=True, timeout=30).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return Path(common).parent if common else None
 
 
 def load_regress():
@@ -158,114 +210,227 @@ def load_regress():
     return module
 
 
-# Read as root: the console user's Dock and WindowServer (pid, age) and launchd's run count of WindowServer.
-DESKTOP = ('cu=$(stat -f %Su /dev/console); echo "console=$cu"; echo "now=$(date +%s)"; '
-           'd=$(pgrep -x -u "$cu" Dock 2>/dev/null | head -n 1); echo "dock=$d"; '
-           '[ -n "$d" ] && echo "dock_etime=$(ps -o etime= -p "$d" | tr -d " ")"; '
-           'w=$(pgrep -x WindowServer | head -n 1); echo "ws=$w"; '
-           '[ -n "$w" ] && echo "ws_etime=$(ps -o etime= -p "$w" | tr -d " ")"; '
-           'echo "ws_runs=$(launchctl print system/com.apple.WindowServer 2>/dev/null | sed -n "s/^[[:space:]]*runs = //p" | head -n 1)"; true')
+# Read as root at both ends of the window: desktop, WindowServer, its mapped Metal driver files, GPU import residency,
+# the spinners' CPU time. "map:" and "ps:" lines repeat; the rest are key=value.
+PROBE = ('cu=$(stat -f %Su /dev/console); echo "console=$cu"; echo "now=$(date +%s)"; '
+         'echo "boot=$(sysctl -n kern.bootsessionuuid)"; '
+         'd=$(pgrep -x -u "$cu" Dock 2>/dev/null | head -n 1); echo "dock=$d"; '
+         '[ -n "$d" ] && echo "dock_etime=$(ps -o etime= -p "$d" | tr -d " ")"; '
+         'w=$(pgrep -x WindowServer | head -n 1); echo "ws=$w"; '
+         '[ -n "$w" ] && echo "ws_etime=$(ps -o etime= -p "$w" | tr -d " ")"; '
+         'echo "ws_runs=$(launchctl print system/com.apple.WindowServer 2>/dev/null | sed -n "s/^[[:space:]]*runs = //p" | head -n 1)"; '
+         '[ -n "$w" ] && { echo "lsof_rc=$(lsof -p "$w" -Fn > /private/var/tmp/' + TAG + '.lsof 2>/dev/null; echo $?)"; '
+         'sed -n "s/^n//p" /private/var/tmp/' + TAG + '.lsof | grep -E "NativeAdrenoMetal.bundle/Contents/MacOS/" | sort -u | '
+         'while IFS= read -r f; do echo "map: $(shasum -a 256 "$f" 2>/dev/null | cut -c1-16) $f"; done; '
+         'rm -f /private/var/tmp/' + TAG + '.lsof; }; '
+         'echo "ws_res=$(sysctl -n machdep.piano_gpu_refusals 2>/dev/null | grep -m 1 "name=WindowServer")"; '
+         'ps -axo pid=,time=,comm= | grep -E "/(' + "|".join(re.escape(s) for s in SPINNERS) + ')$" | sed "s/^/ps: /"; true')
 
 
-# The Direct bytes the window ran on, so a PASS names what it qualified (a kit built from other bytes needs its own PASS).
-DIRECT_BYTES = ("for f in /Library/Application\\ Support/MetalDrivers/NativeAdrenoMetal.bundle/Contents/MacOS/* "
-                "/private/var/ngpu/addons/NativeAdrenoMetal.bundle/Contents/MacOS/* "
-                "/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/*; do "
-                '[ -f "$f" ] && [ ! -L "$f" ] && echo "direct-bytes: $(shasum -a 256 "$f" | cut -c1-16) $f"; done')
+def facts(output):
+    """The PROBE output: key=value facts, the mapped Metal driver files [(sha16, path)], spinners {name: [(pid, cpu_s)]}."""
+    values, mapped, spinners = {}, [], defaultdict(list)
+    for line in output.splitlines():
+        if line.startswith("map: "):
+            sha, _, path = line[5:].partition(" ")
+            mapped.append((sha, path))
+        elif line.startswith("ps: "):
+            fields = line[4:].split(None, 2)
+            if len(fields) == 3:
+                spinners[Path(fields[2]).name].append((fields[0], cpu_seconds(fields[1])))
+        elif "=" in line and not line.startswith((" ", "\t")):
+            key, _, value = line.partition("=")
+            values.setdefault(key, value)
+    return values, mapped, spinners
 
 
-def facts_of(output):
-    return dict(line.split("=", 1) for line in output.splitlines() if "=" in line and not line.startswith(" "))
+def on_direct(mapped):
+    """(ok, why) of WindowServer's mapped Metal driver files: the Direct executable + dylib, no Turnip ICD."""
+    names = {MAPPED.search(path)[1] for _, path in mapped if MAPPED.search(path)}
+    if "libvulkan_freedreno.dylib" in names:
+        return False, "WindowServer has the Turnip ICD (libvulkan_freedreno.dylib) mapped: not on Direct"
+    missing = {"NativeAdrenoMetal", "libpiano_a830_direct.dylib"} - names
+    if missing:
+        return False, f"WindowServer has no {', '.join(sorted(missing))} mapped: not shown to run on Direct"
+    return True, ""
 
 
-def gate(transport, min_desktop_s, out, sleep=time.sleep, nonce=None, max_window_s=MAX_WINDOW_S):
+def residency(values):
+    """WindowServer's import residency {imports, import-bytes, window} from the probe, {} when unread."""
+    return {key: int(value) for key, value in RESIDENCY.findall(values.get("ws_res", ""))}
+
+
+def compare(first, last, spinners_first, spinners_last, mapped_first, mapped_last):
+    """The facts of the two reads -> {"void": [...], "fail": [...], "spinners": {name: pct}}."""
+    void, fail = [], []
+    if first.get("boot") != last.get("boot") or not first.get("boot"):
+        void.append("the two reads are not one boot")
+    if first.get("console") != last.get("console"):
+        void.append(f"the console user changed in the window ({first.get('console')} -> {last.get('console')})")
+    if last.get("dock") != first.get("dock"):
+        fail.append(f"the Dock restarted in the window (pid {first.get('dock')} -> {last.get('dock') or '-'})")
+    for name, mapped in (("first", mapped_first), ("last", mapped_last)):
+        ok, why = on_direct(mapped)
+        if not ok:
+            void.append(f"{why} ({name} read)")
+    if sorted(mapped_first) != sorted(mapped_last):
+        void.append("WindowServer's mapped Direct files changed in the window")
+    for key in ("lsof_rc",):
+        if first.get(key) != "0" or last.get(key) != "0":
+            void.append("lsof on WindowServer failed")
+    ages = [etime_seconds(first.get("ws_etime")), etime_seconds(last.get("ws_etime"))]
+    if None in ages or not first.get("ws_runs", "").isdigit() or not last.get("ws_runs", "").isdigit():
+        void.append("WindowServer's age or launchd run count was not read")
+    else:
+        if first.get("ws") != last.get("ws") or ages[1] < ages[0]:
+            fail.append(f"WindowServer restarted in the window (pid {first.get('ws')} -> {last.get('ws')})")
+        if first["ws_runs"] != last["ws_runs"]:
+            fail.append(f"WindowServer runs {first['ws_runs']} -> {last['ws_runs']} in the window")
+    span = int(last["now"]) - int(first["now"]) if first.get("now", "").isdigit() and last.get("now", "").isdigit() else 0
+    pct = {}
+    for name in SPINNERS:
+        a, b = dict(spinners_first.get(name, [])), dict(spinners_last.get(name, []))
+        common = set(a) & set(b)
+        if span > 0 and common:
+            pct[name] = max((b[pid] - a[pid]) * 100.0 / span for pid in common if a[pid] is not None and b[pid] is not None)
+        elif b and not common and a:
+            fail.append(f"spinner {name} restarted in the window")
+    return {"void": void, "fail": fail, "spinners": pct}
+
+
+def gate(transport, min_desktop_s, out, since="dock", sleep=time.sleep, nonce=None, max_window_s=MAX_WINDOW_S,
+         spinner_max_pct=SPINNER_MAX_PCT):
     """Run the gate through transport.settled(what, command, timeout, sudo) -> (code, output, tries, host_now)."""
     nonce = nonce or secrets.token_hex(6)
     marker = f"{TAG} mark {nonce}"
 
-    def read(what, command, timeout, sudo=False):
+    def read(what, command, timeout, sudo=True):
         code, output, tries, _ = transport.settled(what, command, timeout, sudo=sudo)
         if out:   # every answer is kept, also the ones that leave the gate VOID
             with (out / "ws-direct-gate.log").open("a") as handle:
-                handle.write(f"### {what} (exit {code}, {tries} tries, {time.strftime('%H:%M:%S')})\n{output}\n")
-        return code, output, tries, None
-    code, output, _, _ = read("desktop", DESKTOP, 30, sudo=True)
-    first = facts_of(output)
-    age = etime_seconds(first.get("dock_etime", ""))
-    if code != 0 or not first.get("now", "").isdigit():
-        return "VOID", f"the desktop read did not answer (exit {code}): {output.strip()[-160:]!r}", None
-    if first.get("console", "") in ("", "root") or not first.get("dock") or age is None:
-        return "VOID", f"no desktop session (console {first.get('console') or '-'}, Dock {first.get('dock') or '-'}): not measured", None
-    if age < min_desktop_s:
-        sleep(min_desktop_s - age + 2)
-    # The window: the desktop's whole life, at most max_window_s back from the first read; never less than min_desktop_s.
-    start = int(first["now"]) - min(age, max(max_window_s, min_desktop_s))
-    code, output, _, _ = read("marker", f'/usr/bin/logger -t {TAG} "{marker}"; sleep 2; echo "now=$(date +%s)"', 30)
-    if code != 0 or not facts_of(output).get("now", "").isdigit():
-        return "VOID", f"the marker write did not answer (exit {code})", None
-    pred = predicate(marker).replace("'", "")
-    tmp = f"/private/var/tmp/{TAG}-{nonce}.log"
-    stamp = f'"$(date -r {start} "+%Y-%m-%d %H:%M:%S")"'
-    command = (DESKTOP + "; "
-            f"echo \"ws_ips=$(find /Library/Logs/DiagnosticReports -name 'WindowServer*.ips' -newermt {stamp} 2>/dev/null | wc -l | tr -d ' ')\"; "
-            f"/usr/bin/log show --info --style compact --start {stamp} --predicate '{pred}' > {tmp} 2>&1; "
-            f"echo \"logshow_rc=$?\"; echo \"total=$(wc -l < {tmp} | tr -d ' ')\"; {DIRECT_BYTES}; echo '== log'; "
-            f"head -n {HEAD_LINES} {tmp} | cut -c1-400; rm -f {tmp}")
-    code, output, _, _ = read("log show", command, 300, sudo=True)
-    head, _, body = output.partition("\n== log\n")
-    last = facts_of(head)
-    if code != 0 or last.get("logshow_rc") != "0" or not last.get("now", "").isdigit():
-        return "VOID", f"log show failed (exit {code}, rc {last.get('logshow_rc')}): {output.strip()[:200]!r}", None
-    window_s = int(last["now"]) - start
-    total = int(last["total"]) if last.get("total", "").isdigit() else None
-    lines = body.splitlines()
-    graded = count(lines, marker)
+                shown = output if len(output) < 200000 else output[:2000] + f"\n... ({len(output)} bytes)\n"
+                handle.write(f"### {what} (exit {code}, {tries} tries, {time.strftime('%H:%M:%S')})\n{shown}\n")
+        return code, output
 
-    def number(value):
-        return int(value) if (value or "").isdigit() else None
-    ws = {"ips": number(last.get("ws_ips")), "runs": (number(first.get("ws_runs")), number(last.get("ws_runs"))),
-          "up_s": etime_seconds(last.get("ws_etime", ""))}
-    if first.get("ws") != last.get("ws"):
-        ws["up_s"] = min(ws["up_s"] or 0, int(last["now"]) - int(first["now"]))   # a new WindowServer pid: restarted
-    status, why = verdict(graded, window_s, min_desktop_s, total, min(len(lines), HEAD_LINES), ws)
-    graded["direct_bytes"] = [line[len("direct-bytes: "):] for line in head.splitlines() if line.startswith("direct-bytes: ")]
+    code, output = read("first read", PROBE, 60)
+    first, mapped_first, spin_first = facts(output)
+    if code != 0 or not first.get("now", "").isdigit():
+        return "VOID", f"the first read did not answer (exit {code}): {output.strip()[-160:]!r}", None
+    dock_age = etime_seconds(first.get("dock_etime"))
+    if first.get("console", "") in ("", "root") or not first.get("dock") or dock_age is None:
+        return "VOID", f"no desktop session (console {first.get('console') or '-'}, Dock {first.get('dock') or '-'}): not measured", None
+    now = int(first["now"])
+    desktop = now - dock_age
+    if since == "dock":
+        start = max(desktop, now - max(max_window_s, min_desktop_s))
+    elif since == "now":
+        start = now
+    else:
+        start = max(int(since), desktop)
+    # Always a full --min-desktop-s between the two reads: the spinners' CPU share, the residency and the WindowServer/Dock
+    # identity are measured over it; the log window may reach further back (--since dock), never shorter.
+    sleep(min_desktop_s + 2)
+    code, output = read("marker", f'/usr/bin/logger -t {TAG} "{marker}"; sleep 2', 30, sudo=False)
+    if code != 0:
+        return "VOID", f"the marker write did not answer (exit {code})", None
+    code, output = read("last read", PROBE, 60)
+    last, mapped_last, spin_last = facts(output)
+    if code != 0 or not last.get("now", "").isdigit():
+        return "VOID", f"the last read did not answer (exit {code})", None
+    end = int(last["now"])
+    ws = compare(first, last, spin_first, spin_last, mapped_first, mapped_last)
+    tmp = f"/private/var/tmp/{TAG}-{nonce}"
+    stamp = lambda epoch: f'"$(date -r {epoch} "+%Y-%m-%d %H:%M:%S")"'
+    pred = predicate(marker).replace("'", "")
+    command = (f"d=/Library/Logs/DiagnosticReports; [ -d $d ] && find $d -name 'WindowServer*.ips' -newermt {stamp(start)} "
+               f"> {tmp}.ips 2>/dev/null; echo \"ips_rc=$?\"; echo \"ws_ips=$(grep -c . {tmp}.ips 2>/dev/null)\"; "
+               f"/usr/bin/log show --info --style ndjson --start {stamp(start)} --end {stamp(end + 1)} "
+               f"--predicate '{pred}' > {tmp}.ndjson 2>{tmp}.err; echo \"logshow_rc=$?\"; "
+               f"echo \"sha=$(shasum -a 256 < {tmp}.ndjson | cut -c1-64)\"; echo \"lines=$(wc -l < {tmp}.ndjson | tr -d ' ')\"; "
+               f"head -c 300 {tmp}.err | tr '\\n' ' ' | sed 's/^/err=/'; echo; echo '== data'; gzip -c {tmp}.ndjson | base64; "
+               f"echo '== end'; rm -f {tmp}.ndjson {tmp}.err {tmp}.ips")
+    code, output = read("log show", command, 600)
+    head, _, rest = output.partition("\n== data\n")
+    data, _, _ = rest.partition("\n== end")
+    meta = facts(head)[0]
+    if code != 0 or meta.get("logshow_rc") != "0" or "== end" not in rest:
+        return "VOID", f"log show failed (exit {code}, rc {meta.get('logshow_rc')}, {meta.get('err', '')[:160]})", None
+    try:
+        text = gzip.decompress(base64.b64decode(data)).decode()
+    except (ValueError, OSError, EOFError) as error:
+        return "VOID", f"the log transfer did not decode: {error}", None
+    if hashlib.sha256(text.encode()).hexdigest() != meta.get("sha") or str(len(text.splitlines())) != meta.get("lines"):
+        return "VOID", "the log transfer is incomplete (sha256/line count differ from the tablet's)", None
+    events, trailer = parse_ndjson(text)
+    if not trailer or not trailer.get("finished") or trailer.get("count") != len(events):
+        return "VOID", f"log show did not finish its read ({trailer}, {len(events)} events)", None
+    if meta.get("ips_rc") != "0" or not meta.get("ws_ips", "").isdigit():
+        ws["void"].append("the crash report scan failed")
+    elif int(meta["ws_ips"]):
+        ws["fail"].append(f"WindowServer crash reports in the window={meta['ws_ips']}")
+    graded = count(events, marker, first["boot"], start, end + 1)
+    graded["direct_bytes"] = [f"{sha} {path}" for sha, path in mapped_last]
+    graded["residency"] = (residency(first), residency(last))
+    graded["spinners"] = ws["spinners"]
+    status, why = verdict(graded, end - start, min_desktop_s, ws, spinner_max_pct)
+    r0, r1 = graded["residency"]
     why += (f" (console {first['console']}, Dock {first['dock']}, WindowServer {last.get('ws')} up {last.get('ws_etime')}, "
-            f"runs {ws['runs'][1]})")
+            f"runs {last.get('ws_runs')}; WS imports {r0.get('imports')}->{r1.get('imports')}, import-bytes "
+            f"{r0.get('import-bytes')}->{r1.get('import-bytes')} of window {r1.get('window')}; spinners "
+            + ", ".join(f"{k} {v:.1f}%" for k, v in sorted(ws["spinners"].items())) + ")")
     return status, why, graded
 
 
 def report(status, why, graded, out):
     print(f"WS-DIRECT-GATE {status}: {why}")
+    lines = []
     if graded:
         for name, _, _, _ in PATTERNS:
-            print(f"  {name}={graded['counts'][name]}" + "".join(f"\n    {s}" for s in graded["samples"][name]))
-        print(f"  known-positive {KNOWN_POSITIVE}={graded['display']} marker={graded['markers']}")
-        for entry in graded.get("direct_bytes", []):
-            print(f"  direct bytes {entry}")
+            lines.append(f"  {name}={graded['counts'][name]}" + "".join(f"\n    {s}" for s in graded["samples"][name]))
+        lines.append(f"  known-positive {KNOWN_POSITIVE}={graded['display']} marker={graded['markers']} stale={graded['stale']}")
+        lines += [f"  direct bytes {entry}" for entry in graded.get("direct_bytes", [])]
+        if graded.get("residency"):
+            lines.append(f"  WindowServer residency first {graded['residency'][0]} last {graded['residency'][1]}")
+        if graded.get("spinners") is not None:
+            lines.append("  spinners " + (", ".join(f"{k} {v:.1f} %" for k, v in sorted(graded["spinners"].items())) or "none read"))
+    print("\n".join(lines))
     if out:
-        (out / "ws-direct-gate.txt").write_text(f"WS-DIRECT-GATE {status}: {why}\n" + "".join(
-            f"direct bytes {entry}\n" for entry in (graded or {}).get("direct_bytes", [])))
+        (out / "ws-direct-gate.txt").write_text(f"WS-DIRECT-GATE {status}: {why}\n" + "\n".join(lines) + "\n")
     return {"PASS": 0, "FAIL": 1}.get(status, 2)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("pad", nargs="?", help="a unit label of the installer (pad1, pad2)")
+    parser.add_argument("--since", default="dock", help="dock (default), now, or a tablet epoch: where the window starts")
     parser.add_argument("--min-desktop-s", type=int, default=MIN_DESKTOP_S)
     parser.add_argument("--max-window-s", type=int, default=MAX_WINDOW_S)
+    parser.add_argument("--spinner-max-pct", type=float, default=SPINNER_MAX_PCT)
     parser.add_argument("--out", type=Path)
-    parser.add_argument("--count", nargs=2, metavar=("LOGFILE", "MARKER"), help="grade a saved compact log instead")
-    parser.add_argument("--window-s", type=int, help="with --count: the desktop seconds the saved log covers")
+    parser.add_argument("--count", type=Path, metavar="FILE", help="grade a saved `log show --style ndjson` file instead")
+    parser.add_argument("--boot", help="with --count: the boot UUID the events must carry")
+    parser.add_argument("--start", type=float, help="with --count: the window start (epoch)")
+    parser.add_argument("--end", type=float, help="with --count: the window end (epoch)")
+    parser.add_argument("--marker", help="with --count: the exact marker message")
     args = parser.parse_args(argv)
+    if args.since not in ("dock", "now") and not args.since.isdigit():
+        parser.error("--since takes dock, now or an epoch")
     if args.out:
         args.out.mkdir(parents=True, exist_ok=True)
     if args.count:
-        logfile, marker = args.count
-        graded = count(Path(logfile).read_text(errors="replace").splitlines(), marker)
-        status, why = verdict(graded, args.window_s, args.min_desktop_s)
+        if not (args.boot and args.marker and args.start is not None and args.end is not None):
+            parser.error("--count needs --boot, --start, --end and a non-empty --marker")
+        events, _ = parse_ndjson(args.count.read_text(errors="replace"))
+        graded = count(events, args.marker, args.boot, args.start, args.end)
+        status, why = verdict(graded, int(args.end - args.start), args.min_desktop_s, None, args.spinner_max_pct)
         return report(status, why, graded, args.out)
     if not args.pad:
         parser.error("PAD or --count is required")
+    if not os.environ.get("PAD_INSTALL_SUDO_SECRET"):
+        for root in (HERE.parents[1], main_checkout()):
+            if root and (root / "private" / "login.secret").is_file():
+                os.environ["PAD_INSTALL_SUDO_SECRET"] = str(root / "private" / "login.secret")
+                break
     regress = load_regress()
     out = args.out or Path(regress.tempfile.mkdtemp(prefix=f"ws-direct-gate-{args.pad}-"))
     try:
@@ -273,7 +438,9 @@ def main(argv=None):
     except (regress.ConfigError, OSError) as error:
         return report("VOID", f"no transport: {error}", None, out)
     try:
-        status, why, graded = gate(transport, args.min_desktop_s, out, max_window_s=args.max_window_s)
+        transport.run.configure_ssh(needs_sudo=True)   # as run-regress.py does before its first read (ssh_override et al.)
+        status, why, graded = gate(transport, args.min_desktop_s, out, since=args.since, max_window_s=args.max_window_s,
+                                   spinner_max_pct=args.spinner_max_pct)
     except transport.errors + (OSError, ValueError) as error:
         status, why, graded = "VOID", f"stopped: {error}", None
     finally:

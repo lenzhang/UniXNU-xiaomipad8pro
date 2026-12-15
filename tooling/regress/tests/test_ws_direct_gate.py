@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""ws-direct-gate.py: the HARD WindowServer-on-Direct gate, on log lines shaped like pad1 S36p38 12-15 (render lane's
-wsd-slot-125151 read: the known-positive failure snippet) and on a fake transport for the read sequence."""
-import os
+"""ws-direct-gate.py: the HARD WindowServer-on-Direct gate. Events shaped like pad1 S36p38 12-15 (the render lane's
+wsd-slot-125151 read: the known-positive failure snippet, as `log show --style ndjson` records) and a fake transport
+that answers the gate's reads; each of the review's false-PASS paths (rv-ws-direct-gate, 12-15) has a case."""
+import base64
+import gzip
+import hashlib
+import json
 import runpy
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -13,189 +16,249 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 TOOL = HERE.parent / "ws-direct-gate.py"
 G = runpy.run_path(str(TOOL))
+BOOT = "C3EA3175-391C-4A9B-9952-07159ED6758F"
+OTHER_BOOT = "0D0D0D0D-391C-4A9B-9952-07159ED6758F"
 MARK = "piano-ws-direct-gate mark 0123456789ab"
-
-# Real lines of pad1 S36p38 12:39-12:56 (WindowServer pid 169; RenderBox clients ControlCenter, dock.extra).
-FAILING = """Timestamp               Ty Process[PID:TID]
-2026-12-15 12:39:36.117 E  WindowServer[169:28f] [com.apple.coreanimation:Metal] Failed to allocate MTLTexture
-2026-12-15 12:39:40.435 E  WindowServer[169:28f] [com.apple.coreanimation:Metal] Failed to allocate MTLTexture from IOSurface 0x23.
-2026-12-15 12:56:25.046 E  WindowServer[169:28f] [com.apple.coreanimation:Metal] nil linear texture from buffer: [b:1223c0000 o:0000 l:120000], w:384 h:384 bpr:3072 bpi:1179648
-2026-12-15 12:39:50.331 E  WindowServer[169:28f] [com.apple.coreanimation:Metal] MTLCommandBuffer 0x9a1, protection 0x0, label com.apple.coreanimation.command-buffer, error = SYSMEM pass build failed (2)
-2026-12-15 12:56:25.033 E  WindowServer[169:8f06] [com.apple.SkyLight:default] Detected command buffer completion failure.  Error code = 0x1
-2026-12-15 12:40:02.000 E  ControlCenter[10308:55e4] [com.apple.renderbox:error] unable to create texture: [96, 64, 1], 253, 3
-2026-12-15 12:40:02.100 E  com.apple.dock.extra[10338:56dd] [com.apple.renderbox:error] unable to create texture: [224, 224, 1], 253, 3
-2026-12-15 12:53:16.771 E  WindowServer[169:28f] [com.apple.coreanimation:Metal] Failed to allocate 262144-byte Metal buffer
-2026-12-15 12:53:16.792 E  WindowServer[169:28f] [com.apple.coreanimation:Metal] MTLCommandBuffer 0x9b0, protection 0x0, label (null), error = PianoA830 render aperture exhausted
-2026-12-15 12:55:33.385 E  WindowServer[169:28f] [com.apple.coreanimation:Metal] MTLCommandBuffer 0x9c0, protection 0x0, label (null), error = missing render BO range
-2026-12-15 12:36:58.485 E  WindowServer[169:28f] [com.apple.coreanimation:Metal] MTLCommandBuffer 0x9d0, protection 0x0, label (null), error = attribute 0 used_mask names components the format has not
-2026-12-15 12:56:46.100 F  WindowServer[169:28f] [com.apple.SkyLight:default] MTLTexture creation failed
-2026-12-15 12:57:01.000 F  Finder[512:9a] [com.unixnu.piano.direct:failure] Direct timeout site=present count=1
-"""
-DISPLAY = "2026-12-15 12:40:10.000 Df kernel[0:2f3] (PianoA830) PianoA830: R3b DISPLAY at-us=132218990 period-us=10000362 submitted=1107 shown=1083 dropped=0\n"
-MARKER = f"2026-12-15 12:45:00.000 Df logger[4242:51] {MARK}\n"
-# The reading tools' own lines carry every pattern text (log logs its arguments; sudo its COMMAND=): never counted.
-TOOLS = ("2026-12-15 12:45:03.000 Df log[4300:60] [com.apple.log:] log run noninteractively, args: '/usr/bin/log' 'show' "
-         "'--predicate' 'eventMessage CONTAINS \"nil linear texture\" OR eventMessage CONTAINS \"unable to create texture\" OR "
-         f"eventMessage CONTAINS \"{MARK}\"'\n"
-         "2026-12-15 12:45:03.100 Df sudo[4299:61] leo : COMMAND=/bin/sh -c 'Failed to allocate MTLTexture; SYSMEM pass build failed'\n")
-CLEAN = ("2026-12-15 12:45:01.000 Df WindowServer[169:28f] [com.apple.SkyLight:default] move_cursor: reset cursor display\n"
-         "2026-12-15 12:45:02.000 E  Safari[900:12] [com.apple.Metal:default] Failed to allocate something unrelated\n")
-GOOD_WS = {"ips": 0, "runs": (1, 1), "up_s": 4000}
+T0 = 1797300000   # window start (epoch)
+CRYPTEX = "/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS"
 
 
-def lines(*texts):
-    return "".join(texts).splitlines()
+def stamp(epoch):
+    from datetime import datetime, timezone, timedelta
+    return datetime.fromtimestamp(epoch, timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S.%f%z")
+
+
+def ev(offset, process, pid, message, subsystem="", category="", boot=BOOT):
+    return {"eventType": "logEvent", "bootUUID": boot, "timestamp": stamp(T0 + offset), "processID": pid,
+            "processImagePath": f"/somewhere/{process}", "subsystem": subsystem, "category": category, "eventMessage": message}
+
+
+# Real lines of pad1 S36p38 12:39-12:57 (WindowServer pid 169; RenderBox clients ControlCenter, dock.extra).
+CA = ("com.apple.coreanimation", "Metal")
+FAILING = [
+    ev(10, "WindowServer", 169, "Failed to allocate MTLTexture", *CA),
+    ev(11, "WindowServer", 169, "Failed to allocate MTLTexture from IOSurface 0x23.", *CA),
+    ev(12, "WindowServer", 169, "nil linear texture from buffer: [b:1223c0000 o:0000 l:120000], w:384 h:384 bpr:3072 bpi:1179648", *CA),
+    ev(13, "WindowServer", 169, "MTLCommandBuffer 0x9a1, protection 0x0, label com.apple.coreanimation.command-buffer, error = SYSMEM pass build failed (2)", *CA),
+    ev(14, "WindowServer", 169, "Detected command buffer completion failure.  Error code = 0x1", "com.apple.SkyLight", "default"),
+    ev(15, "ControlCenter", 10308, "unable to create texture: [96, 64, 1], 253, 3", "com.apple.renderbox", "error"),
+    ev(16, "com.apple.dock.extra", 10338, "unable to create texture: [224, 224, 1], 253, 3", "com.apple.renderbox", "error"),
+    ev(17, "WindowServer", 169, "Failed to allocate 262144-byte Metal buffer", *CA),
+    ev(18, "WindowServer", 169, "MTLCommandBuffer 0x9b0, protection 0x0, label (null), error = PianoA830 render aperture exhausted", *CA),
+    ev(19, "WindowServer", 169, "MTLCommandBuffer 0x9c0, protection 0x0, label (null), error = missing render BO range", *CA),
+    ev(20, "WindowServer", 169, "MTLCommandBuffer 0x9d0, protection 0x0, label (null), error = attribute 0 used_mask names components the format has not", *CA),
+    ev(21, "WindowServer", 169, "MTLTexture creation failed", "com.apple.SkyLight", "default"),
+    ev(22, "Finder", 512, "Direct timeout site=present count=1", "com.unixnu.piano.direct", "failure"),
+]
+DISPLAY = ev(30, "kernel", 0, "PianoA830: R3b DISPLAY at-us=132218990 period-us=10000362 submitted=1107 shown=1083 dropped=0")
+MARKER = ev(300, "logger", 4242, MARK)
+# The reading tools' own records carry every pattern text (log logs its arguments; sudo its COMMAND=): never counted.
+TOOLS = [ev(301, "log", 4300, f"log run noninteractively, args: '--predicate' 'eventMessage CONTAINS \"nil linear texture\" OR \"{MARK}\"'"),
+         ev(301, "sudo", 4299, "leo : COMMAND=/bin/sh -c 'Failed to allocate MTLTexture; SYSMEM pass build failed'")]
+CLEAN = [ev(40, "WindowServer", 169, "move_cursor: reset cursor display", "com.apple.SkyLight", "default"),
+         ev(41, "Safari", 900, "Failed to allocate something unrelated", "com.apple.Metal", "default")]
+GOOD_WS = {"void": [], "fail": [], "spinners": {"ControlCenter": 0.4}}
+
+
+def graded(events, start=T0, end=T0 + 310):
+    return G["count"](events, MARK, BOOT, start, end)
 
 
 class Patterns(unittest.TestCase):
     def test_known_positive_snippet_fails_every_kind(self):
-        graded = G["count"](lines(FAILING, DISPLAY, MARKER, TOOLS), MARK)
+        result = graded(FAILING + [DISPLAY, MARKER] + TOOLS)
         for name, _, _, _ in G["PATTERNS"]:
-            self.assertGreaterEqual(graded["counts"][name], 1, name)
-        self.assertEqual(graded["counts"]["ca-metal-alloc"], 3)   # MTLTexture, from IOSurface, Metal buffer
-        self.assertEqual(graded["counts"]["renderbox-texture"], 2)
-        self.assertEqual((graded["display"], graded["markers"]), (1, 1))
-        status, why = G["verdict"](graded, 600, 300, ws=GOOD_WS)
+            self.assertGreaterEqual(result["counts"][name], 1, name)
+        self.assertEqual(result["counts"]["ca-metal-alloc"], 3)   # MTLTexture, from IOSurface, Metal buffer
+        self.assertEqual((result["display"], result["markers"]), (1, 1))
+        status, why = G["verdict"](result, 310, 300, GOOD_WS)
         self.assertEqual(status, "FAIL")
         self.assertIn("skylight-cb-completion=1 (WindowServer 1)", why)
-        self.assertIn("direct-timeout=1 (Finder 1)", why)
 
     def test_clean_desktop_passes(self):
-        graded = G["count"](lines(DISPLAY, MARKER, TOOLS, CLEAN), MARK)
-        self.assertFalse(any(graded["counts"].values()), graded["counts"])
-        self.assertEqual(G["verdict"](graded, 310, 300, ws=GOOD_WS)[0], "PASS")
+        result = graded([DISPLAY, MARKER] + TOOLS + CLEAN)
+        self.assertFalse(any(result["counts"].values()), result["counts"])
+        self.assertEqual(G["verdict"](result, 310, 300, GOOD_WS)[0], "PASS")
 
-    def test_tools_own_lines_never_count(self):
-        graded = G["count"](lines(TOOLS), MARK)
-        self.assertFalse(any(graded["counts"].values()))
-        self.assertEqual(graded["markers"], 0)   # the marker text inside log's own argument line is not the marker
+    def test_tools_records_never_count(self):
+        result = graded(TOOLS)
+        self.assertFalse(any(result["counts"].values()))
+        self.assertEqual(result["markers"], 0)
 
     def test_scopes(self):
-        other = ("2026-12-15 12:50:00.000 E  Finder[512:9a] [com.apple.SkyLight:default] Detected command buffer completion failure.  Error code = 0x1\n"
-                 "2026-12-15 12:50:01.000 E  Finder[512:9a] [com.apple.coreanimation:Metal] Failed to allocate MTLTexture from IOSurface 0x2.\n")
-        graded = G["count"](lines(other), MARK)
-        self.assertEqual(graded["counts"]["skylight-cb-completion"], 0)       # SkyLight's line counts from WindowServer only
-        self.assertEqual(graded["counts"]["ca-metal-alloc"], 1)               # CA Metal allocation failures count anywhere
-        self.assertEqual(graded["other"]["skylight-cb-completion@Finder"], 1)
-        self.assertEqual(G["count"](lines(CLEAN), MARK)["counts"]["ca-metal-alloc"], 0)   # another subsystem's "Failed to allocate"
+        other = [ev(50, "Finder", 512, "Detected command buffer completion failure.  Error code = 0x1", "com.apple.SkyLight", "default"),
+                 ev(51, "Finder", 512, "Failed to allocate MTLTexture from IOSurface 0x2.", *CA)]
+        result = graded(other)
+        self.assertEqual(result["counts"]["skylight-cb-completion"], 0)
+        self.assertEqual(result["counts"]["ca-metal-alloc"], 1)
+        self.assertEqual(graded(CLEAN)["counts"]["ca-metal-alloc"], 0)
 
-    def test_void_without_known_positives_or_window(self):
-        clean = G["count"](lines(MARKER, CLEAN), MARK)
-        self.assertEqual(G["verdict"](clean, 400, 300, ws=GOOD_WS)[0], "VOID")          # no R3b DISPLAY
-        self.assertEqual(G["verdict"](G["count"](lines(DISPLAY), MARK), 400, 300, ws=GOOD_WS)[0], "VOID")   # no marker
-        both = G["count"](lines(DISPLAY, MARKER), MARK)
-        self.assertEqual(G["verdict"](both, 120, 300, ws=GOOD_WS)[0], "VOID")           # window too short
-        self.assertEqual(G["verdict"](both, 400, 300, 50001, 40000, ws=GOOD_WS)[0], "VOID")   # read cut
-        self.assertEqual(G["verdict"](both, 400, 300, ws={"ips": None, "runs": (1, 1), "up_s": 900})[0], "VOID")
+    def test_marker_zero_is_void_even_with_failures(self):
+        # The live 12-15 run printed marker=0 with failures counted: a known-positive missing is VOID, never FAIL.
+        result = graded(FAILING + [DISPLAY])
+        self.assertEqual(G["verdict"](result, 310, 300, GOOD_WS)[0], "VOID")
+        self.assertEqual(G["verdict"](graded(FAILING + [MARKER]), 310, 300, GOOD_WS)[0], "VOID")
 
-    def test_windowserver_crash_or_restart_fails(self):
-        both = G["count"](lines(DISPLAY, MARKER), MARK)
-        self.assertEqual(G["verdict"](both, 400, 300, ws=dict(GOOD_WS, ips=1))[0], "FAIL")
-        self.assertEqual(G["verdict"](both, 400, 300, ws=dict(GOOD_WS, runs=(1, 2)))[0], "FAIL")
-        self.assertEqual(G["verdict"](both, 400, 300, ws=dict(GOOD_WS, up_s=200))[0], "FAIL")
-        # A failure with no known-positive is still a FAIL (a count above zero is never "not measured").
-        self.assertEqual(G["verdict"](G["count"](lines(FAILING), MARK), 400, 300, ws=GOOD_WS)[0], "FAIL")
+    def test_stale_or_replayed_positives_do_not_count(self):
+        # review P1 2: a display row of another boot / outside the window, a logger row that only mentions the marker.
+        stale = [ev(30, "kernel", 0, DISPLAY["eventMessage"], boot=OTHER_BOOT), ev(-86400, "kernel", 0, DISPLAY["eventMessage"]),
+                 ev(300, "logger", 4242, f'replay: log show --predicate "eventMessage CONTAINS {MARK}"')]
+        result = graded(stale + [MARKER])
+        self.assertEqual(result["display"], 0)
+        self.assertEqual(result["markers"], 1)
+        self.assertEqual(result["stale"], 2)
+        self.assertEqual(G["verdict"](result, 310, 300, GOOD_WS)[0], "VOID")
+        self.assertEqual(graded([DISPLAY, ev(300, "logger", 1, "x " + MARK)])["markers"], 0)
+        failure_elsewhere = ev(10, "WindowServer", 169, "nil linear texture", *CA, boot=OTHER_BOOT)
+        self.assertEqual(graded([failure_elsewhere, DISPLAY, MARKER])["counts"]["nil-linear-texture"], 0)
+
+    def test_short_window_and_ws_facts(self):
+        both = graded([DISPLAY, MARKER])
+        self.assertEqual(G["verdict"](both, 120, 300, GOOD_WS)[0], "VOID")
+        self.assertEqual(G["verdict"](both, 310, 300, dict(GOOD_WS, void=["the crash report scan failed"]))[0], "VOID")
+        self.assertEqual(G["verdict"](both, 310, 300, dict(GOOD_WS, fail=["WindowServer runs 3 -> 4"]))[0], "FAIL")
+        self.assertEqual(G["verdict"](both, 310, 300, dict(GOOD_WS, spinners={"ControlCenter": 99.0}))[0], "FAIL")
+        self.assertEqual(G["verdict"](both, 310, 300, dict(GOOD_WS, spinners={"ControlCenter": 9.9}))[0], "PASS")
 
     def test_predicate(self):
         pred = G["predicate"](MARK)
         for _, process, scope, text in G["PATTERNS"]:
             self.assertIn(f'eventMessage CONTAINS "{text}"', pred)
-        self.assertIn('(process == "WindowServer" AND eventMessage CONTAINS "Detected command buffer completion failure")', pred)
-        self.assertIn('subsystem == "com.apple.coreanimation" AND category == "Metal" AND eventMessage CONTAINS "Failed to allocate"', pred)
-        self.assertIn('processID == 0 AND eventMessage CONTAINS "R3b DISPLAY"', pred)
-        self.assertIn(f'(process == "logger" AND eventMessage CONTAINS "{MARK}")', pred)
+        self.assertIn(f'(process == "logger" AND eventMessage == "{MARK}")', pred)
         self.assertNotIn("'", pred)
 
     @unittest.skipUnless(Path("/usr/bin/log").exists(), "no unified log on this host")
     def test_predicate_parses_with_log_show(self):
-        result = subprocess.run(["/usr/bin/log", "show", "--last", "2s", "--style", "compact", "--predicate", G["predicate"](MARK)],
+        result = subprocess.run(["/usr/bin/log", "show", "--last", "2s", "--style", "ndjson", "--predicate", G["predicate"](MARK)],
                                 capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr[-400:])
+        self.assertIn('"finished"', result.stdout)
 
-    def test_etime(self):
-        self.assertEqual(G["etime_seconds"]("05:07"), 307)
-        self.assertEqual(G["etime_seconds"]("01:00:00"), 3600)
+    def test_units(self):
         self.assertEqual(G["etime_seconds"]("2-00:00:01"), 172801)
         self.assertIsNone(G["etime_seconds"](""))
+        self.assertAlmostEqual(G["cpu_seconds"]("10:02.32"), 602.32)
+        self.assertAlmostEqual(G["cpu_seconds"]("1:00:00.50"), 3600.5)
+        self.assertEqual(G["event_epoch"](stamp(T0)), T0)
+
+
+def probe(now, dock="700", dock_etime="20:00", ws="169", ws_etime="02:00:00", runs="3", console="leo", boot=BOOT,
+          maps=("NativeAdrenoMetal", "libpiano_a830_direct.dylib"), spin=(("4100", "ControlCenter", "0:10.00"),), lsof_rc="0"):
+    lines = [f"console={console}", f"now={now}", f"boot={boot}", f"dock={dock}", f"dock_etime={dock_etime}", f"ws={ws}",
+             f"ws_etime={ws_etime}", f"ws_runs={runs}", f"lsof_rc={lsof_rc}"]
+    lines += [f"map: 0123456789abcdef {CRYPTEX}/{name}" for name in maps]
+    lines.append("ws_res=residency 0 pid=169 name=WindowServer state=live imports=40 import-bytes=500000000 window=11270000000")
+    lines += [f"ps: {pid} {cpu} /System/Library/CoreServices/{name}.app/Contents/MacOS/{name}" for pid, name, cpu in spin]
+    return "\n".join(lines) + "\n"
+
+
+def logshow(events, ips="0", ips_rc="0", rc="0", corrupt=False, unfinished=False):
+    text = "".join(json.dumps(e) + "\n" for e in events)
+    if not unfinished:
+        text += json.dumps({"count": len(events), "finished": 1}) + "\n"
+    sha = hashlib.sha256(text.encode()).hexdigest()
+    payload = base64.b64encode(gzip.compress((text[:-5] if corrupt else text).encode())).decode()
+    return (f"ips_rc={ips_rc}\nws_ips={ips}\nlogshow_rc={rc}\nsha={sha}\nlines={len(text.splitlines())}\n\n"
+            f"== data\n{payload}\n== end\n")
 
 
 class FakeTransport:
-    def __init__(self, dock_etime, log_body, ws_runs=("3", "3"), ws_pids=("169", "169"), ips="0", now=100000):
-        self.calls, self.dock_etime, self.body, self.runs, self.pids, self.ips, self.now = [], dock_etime, log_body, ws_runs, ws_pids, ips, now
-
-    def desktop(self, i):
-        return (f"console=leo\nnow={self.now + i * 400}\ndock=700\ndock_etime={self.dock_etime}\nws={self.pids[i]}\n"
-                f"ws_etime=02:00:00\nws_runs={self.runs[i]}\n")
+    def __init__(self, events, first=None, last=None, **logkw):
+        self.calls, self.events, self.logkw = [], events, logkw
+        self.first = first or probe(T0 + 5)
+        self.last = last or probe(T0 + 310, spin=(("4100", "ControlCenter", "0:12.00"),))
 
     def settled(self, what, command, timeout, sudo=False):
         self.calls.append((what, command, sudo))
-        if what == "desktop":
-            return 0, self.desktop(0), 1, 0
-        if what == "marker":
-            return 0, f"now={self.now + 302}\n", 1, 0
-        return 0, (self.desktop(1) + f"ws_ips={self.ips}\nlogshow_rc=0\ntotal={len(self.body.splitlines())}\n"
-                   "direct-bytes: 0123456789abcdef /private/var/ngpu/addons/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal\n"
-                   f"== log\n{self.body}"), 1, 0
+        answer = {"first read": self.first, "marker": "", "last read": self.last}.get(what)
+        return 0, answer if answer is not None else logshow(self.events, **self.logkw), 1, 0
 
 
 class Flow(unittest.TestCase):
-    def run_gate(self, transport):
+    def run_gate(self, transport, since="now"):
         slept = []
         with tempfile.TemporaryDirectory() as tmp:
-            status, why, _ = G["gate"](transport, 300, Path(tmp), sleep=slept.append, nonce="0123456789ab")
+            status, why, result = G["gate"](transport, 300, Path(tmp), since=since, sleep=slept.append, nonce="0123456789ab")
             self.assertTrue((Path(tmp) / "ws-direct-gate.log").is_file())
-        return status, why, slept
+        return status, why, result, slept
 
-    def test_young_desktop_waits_then_reads_as_root(self):
-        transport = FakeTransport("01:40", DISPLAY + MARKER + CLEAN)
-        status, why, slept = self.run_gate(transport)
-        self.assertEqual(slept, [202])
+    def test_clean_direct_desktop_passes(self):
+        transport = FakeTransport([DISPLAY, MARKER] + CLEAN)
+        status, why, result, slept = self.run_gate(transport)
         self.assertEqual(status, "PASS", why)
-        what, command, sudo = transport.calls[-1]
-        self.assertTrue(sudo)
-        self.assertIn('--start "$(date -r 99900 ', command)            # the Dock's start: now - 100 s
-        self.assertIn("-newermt", command)
-        self.assertIn(G["predicate"](MARK), command)
-        self.assertIn(G["DIRECT_BYTES"], command)
-        with tempfile.TemporaryDirectory() as tmp:
-            status, why, graded = G["gate"](FakeTransport("01:40", DISPLAY + MARKER), 300, Path(tmp), sleep=lambda s: None, nonce="0123456789ab")
-            self.assertEqual(graded["direct_bytes"], ["0123456789abcdef /private/var/ngpu/addons/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"])
-            self.assertEqual(G["report"](status, why, graded, Path(tmp)), 0)
-            self.assertIn("direct bytes 0123456789abcdef", (Path(tmp) / "ws-direct-gate.txt").read_text())
+        self.assertEqual(slept, [302])
+        self.assertIn("ControlCenter 0.7%", why)   # 2 s CPU over 305 s
+        self.assertIn("import-bytes 500000000->500000000 of window 11270000000", why)
+        self.assertTrue(all(sudo for what, _, sudo in transport.calls if what != "marker"))
+        self.assertIn(G["predicate"](MARK), transport.calls[-1][1])
 
-    def test_old_desktop_window_is_bounded(self):
-        transport = FakeTransport("3:00:00", DISPLAY + MARKER)
-        status, why, slept = self.run_gate(transport)
-        self.assertEqual((status, slept), ("PASS", []), why)
-        self.assertIn('--start "$(date -r 99100 ', transport.calls[-1][1])   # 900 s back, not the desktop's 3 h
+    def test_failing_desktop_fails(self):
+        self.assertEqual(self.run_gate(FakeTransport([DISPLAY, MARKER] + FAILING))[0], "FAIL")
 
-    def test_failing_desktop_and_restart(self):
-        self.assertEqual(self.run_gate(FakeTransport("10:00", DISPLAY + MARKER + FAILING))[0], "FAIL")
-        status, why, _ = self.run_gate(FakeTransport("10:00", DISPLAY + MARKER, ws_runs=("3", "4")))
-        self.assertEqual(status, "FAIL")
-        self.assertIn("runs 3 -> 4", why)
-        self.assertEqual(self.run_gate(FakeTransport("10:00", DISPLAY + MARKER, ws_pids=("169", "9001")))[0], "FAIL")
-        self.assertEqual(self.run_gate(FakeTransport("10:00", DISPLAY + MARKER, ips="1"))[0], "FAIL")
+    def test_window_starts_at_the_event_not_before(self):
+        # review P1 1: --since now starts at this run's first read, not at an old Dock's start.
+        transport = FakeTransport([DISPLAY, MARKER])
+        self.run_gate(transport, since="now")
+        self.assertIn(f'--start "$(date -r {T0 + 5} ', transport.calls[-1][1])
+        transport = FakeTransport([DISPLAY, MARKER])
+        self.run_gate(transport, since="dock")
+        self.assertIn(f'--start "$(date -r {T0 + 5 - 900} ', transport.calls[-1][1])   # a 20 min desktop: 900 s back
+
+    def test_desktop_changes_in_the_window(self):
+        status, why, _, _ = self.run_gate(FakeTransport([DISPLAY, MARKER], last=probe(T0 + 310, console="root", dock="")))
+        self.assertEqual(status, "VOID", why)
+        status, why, _, _ = self.run_gate(FakeTransport([DISPLAY, MARKER], last=probe(T0 + 310, dock="901")))
+        self.assertEqual(status, "FAIL", why)
+        self.assertIn("the Dock restarted", why)
+
+    def test_turnip_fallback_desktop_is_void(self):
+        # review P1 5: the worst one. No Direct mapped, or the Turnip ICD mapped -> not shown to run on Direct.
+        hybrid = ("NativeAdrenoMetal", "libpiano_a830_direct.dylib", "libvulkan_freedreno.dylib")
+        for maps in (("NativeAdrenoMetal",), hybrid, ()):
+            transport = FakeTransport([DISPLAY, MARKER], first=probe(T0 + 5, maps=maps), last=probe(T0 + 310, maps=maps))
+            status, why, _, _ = self.run_gate(transport)
+            self.assertEqual(status, "VOID", (maps, why))
+        status, why, _, _ = self.run_gate(FakeTransport([DISPLAY, MARKER], last=probe(T0 + 310, lsof_rc="1")))
+        self.assertEqual(status, "VOID", why)
+
+    def test_incomplete_read_is_void(self):
+        # review P1 3: every event is transferred and checked against log's own count, no head cut.
+        for kw in ({"corrupt": True}, {"unfinished": True}, {"rc": "1"}):
+            status, why, _, _ = self.run_gate(FakeTransport([DISPLAY, MARKER] + FAILING, **kw))
+            self.assertEqual(status, "VOID", (kw, why))
+
+    def test_unreadable_crash_scan_or_ws_age_is_void(self):
+        # review P1 4: a failed scan or an unreadable WindowServer age never certifies a clean result.
+        self.assertEqual(self.run_gate(FakeTransport([DISPLAY, MARKER], ips_rc="1"))[0], "VOID")
+        status, why, _, _ = self.run_gate(FakeTransport([DISPLAY, MARKER], last=probe(T0 + 310, ws_etime="")))
+        self.assertEqual(status, "VOID", why)
+        self.assertEqual(self.run_gate(FakeTransport([DISPLAY, MARKER], ips="1"))[0], "FAIL")
+        status, why, _, _ = self.run_gate(FakeTransport([DISPLAY, MARKER], last=probe(T0 + 310, runs="4")))
+        self.assertEqual(status, "FAIL", why)
+        status, why, _, _ = self.run_gate(FakeTransport([DISPLAY, MARKER], last=probe(T0 + 310, ws="9001", ws_etime="01:00")))
+        self.assertEqual(status, "FAIL", why)
+
+    def test_spinner_over_limit_fails(self):
+        transport = FakeTransport([DISPLAY, MARKER], last=probe(T0 + 310, spin=(("4100", "ControlCenter", "5:10.00"),)))
+        status, why, _, _ = self.run_gate(transport)
+        self.assertEqual(status, "FAIL", why)
+        self.assertIn("spinner ControlCenter", why)
 
     def test_login_window_is_void(self):
-        transport = FakeTransport("10:00", "")
-        transport.desktop = lambda i: "console=root\nnow=100000\ndock=\n"
-        self.assertEqual(self.run_gate(transport)[0], "VOID")
+        self.assertEqual(self.run_gate(FakeTransport([], first=probe(T0, console="root", dock="", dock_etime="")))[0], "VOID")
 
 
 class Cli(unittest.TestCase):
-    def test_count_mode_exit_codes(self):
+    def test_count_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
-            bad, good = Path(tmp) / "bad.log", Path(tmp) / "good.log"
-            bad.write_text(FAILING + DISPLAY + MARKER)
-            good.write_text(DISPLAY + MARKER + CLEAN + TOOLS)
-            run = lambda f: subprocess.run(["python3", str(TOOL), "--count", str(f), MARK, "--window-s", "400"],
-                                           capture_output=True, text=True, timeout=60)
-            first, second = run(bad), run(good)
-            self.assertEqual(first.returncode, 1, first.stdout)
-            self.assertIn("WS-DIRECT-GATE FAIL", first.stdout)
-            self.assertEqual(second.returncode, 0, second.stdout)
-            self.assertIn("WS-DIRECT-GATE PASS", second.stdout)
+            bad, good = Path(tmp) / "bad.ndjson", Path(tmp) / "good.ndjson"
+            bad.write_text("".join(json.dumps(e) + "\n" for e in FAILING + [DISPLAY, MARKER]))
+            good.write_text("".join(json.dumps(e) + "\n" for e in [DISPLAY, MARKER] + CLEAN + TOOLS))
+            run = lambda f, *extra: subprocess.run(["python3", str(TOOL), "--count", str(f), "--boot", BOOT, "--start", str(T0),
+                                                    "--end", str(T0 + 310), *extra], capture_output=True, text=True, timeout=60)
+            self.assertEqual(run(bad, "--marker", MARK).returncode, 1)
+            self.assertEqual(run(good, "--marker", MARK).returncode, 0)
+            self.assertEqual(run(good, "--marker", "").returncode, 2)   # an empty marker is refused (argparse error)
 
 
 if __name__ == "__main__":
