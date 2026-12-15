@@ -211,8 +211,19 @@ static void exits()
     f.wmiBusy = false;
     f.turn(scenario == 5 ? 1059 : 1003);
     CHECK(wmiGet(f.wmi.back().data(),0) == kWmiCmdStopScan);
-    f.scan(kWmiScanEvCompleted,1060);
-    f.turn(1061);
+    // Firmware may reset the filters *after* the eager software cancel. Every reported
+    // transition must repair the whole pair of radios, including after a partial send.
+    const auto before = f.htt.size();
+    const uint32_t endAt = scenario == 5 ? 1060 : 1004;
+    f.scan(kWmiScanEvForeignChannelExit, endAt);
+    CHECK(f.htt.size() == before + 4);
+    f.restored();
+    f.httCredits = 1;
+    f.scan(kWmiScanEvCompleted, endAt);
+    CHECK(f.e.selection.pending() && !f.e.idle());
+    f.httCredits = -1;
+    f.turn(endAt + 1);
+    f.restored();
     if (scenario == 2 || scenario == 3) CHECK(f.e.quiet() && f.e.deleting && wmiGet(f.wmi.back().data(),0) == kWmiCmdVdevDelete);
   }
   Fixture f;

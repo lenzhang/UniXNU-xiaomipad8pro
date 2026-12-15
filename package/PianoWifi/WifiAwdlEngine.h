@@ -225,7 +225,9 @@ struct AwdlEngine {
   void complete(bool error)
   {
     if (roc.state == NW_ROC_IDLE) return;
-    if (selection.action || roc.state == NW_ROC_STARTING) selection.request(false);
+    // Firmware can reset both rings as it switches home, after an eager host-side cancel.
+    // The terminal event (or its timeout) therefore starts a fresh restore even while cancelling.
+    selection.request(false);
     nw_roc_on_scan_complete(&roc, error);
     cancelUntil = 0;
     stopPending = false;
@@ -245,8 +247,12 @@ struct AwdlEngine {
     if (e.type & (kWmiScanEvCompleted | kWmiScanEvDequeued | kWmiScanEvStartFailed | kWmiScanEvPreempted)) {
       complete(!wmiScanCompleted(e));
     } else if (e.type & (kWmiScanEvForeignChannelExit | kWmiScanEvBssChannel)) {
-      if (roc.state == NW_ROC_ON_CHANNEL || (e.type & kWmiScanEvForeignChannelExit))
+      if (roc.state == NW_ROC_CANCELLING) {
+        selection.request(false);
+        serviceExit(now);
+      } else if (roc.state == NW_ROC_ON_CHANNEL || (e.type & kWmiScanEvForeignChannelExit)) {
         preempt(NW_ROC_END_EXPIRED, now);
+      }
     } else if ((e.type & kWmiScanEvForeignChannel) && e.freq == roc.target_freq_mhz) {
       if (roc.state == NW_ROC_STARTING) {
         nw_roc_on_foreign_chan(&roc, e.freq, now);
