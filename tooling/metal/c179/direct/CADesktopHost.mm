@@ -321,7 +321,12 @@ static void censusDiscover(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLTe
     id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp]; censusClass(object_getClass(re), "render"); [re endEncoding];
     id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder]; censusClass(object_getClass(be), "blit"); [be endEncoding];
     id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder]; censusClass(object_getClass(ce), "compute"); [ce endEncoding];
-    id<MTLParallelRenderCommandEncoder> pe = [cb parallelRenderCommandEncoderWithDescriptor:rp]; censusClass(object_getClass(pe), "parallel"); [pe endEncoding];
+    // The parallel encoder is not on Core Animation's path; probing it here would count against the device.
+    if (getenv("WSDRAG_DISCOVER_PARALLEL")) {
+        id<MTLParallelRenderCommandEncoder> pe = [cb parallelRenderCommandEncoderWithDescriptor:rp];
+        censusClass(object_getClass(pe), "parallel");
+        [pe endEncoding];
+    }
     [cb commit]; [cb waitUntilCompleted];
     if (getenv("WSDRAG_SIGSHIM")) shimClasses();
     std::lock_guard<std::mutex> l(gCensusLock); gCensus.clear();   // discovery's own calls are not Core Animation's

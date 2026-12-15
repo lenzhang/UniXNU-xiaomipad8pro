@@ -9,7 +9,7 @@
 # pipeline error, draws reach the engine), not the pixels.
 #
 # usage: test-ca-desktop-host.sh BUNDLE DIRECT-A830-BUILD OUTPUT-DIR [VARIANT ...]
-#   VARIANT: base (default set: base surf static noblur), surf (IOSurface-backed windows), static (an unchanged frame), noblur.
+#   VARIANT: base (default set: base surf static noblur), surf (IOSurface-backed windows), static (an unchanged frame: renders, draws nothing), noblur.
 # Prints one line per variant and a final "CA-DESKTOP PASS" or "CA-DESKTOP FAIL <variant>: <first reason>"; exit 0 only on PASS.
 # CA_DESKTOP_FRAMES (default 6) frames after 2 warm-up frames.
 set -uo pipefail
@@ -72,7 +72,8 @@ for variant; do
     elif [ "$unsupported" != 0 ]; then reason="$unsupported unsupported: $(grep -m1 'native-metal direct: unsupported' "$log")"
     elif [ "${cberr:-x}" != 0 ] || [ "${plerr:-x}" != 0 ] || [ "$caerr" != 0 ]; then reason="errors: command_buffer=${cberr:-?} pipeline=${plerr:-?} ca=$caerr"
     elif [ "$status" != OK ]; then reason="frame status ${status:-missing}"
-    elif [ "${draws:-0}" = 0 ]; then reason="no draws reached the engine"
+    # An unchanged frame draws nothing (Core Animation skips it, on Apple's GPU too); every other variant draws.
+    elif [ "$variant" != static ] && [ "${draws:-0}" = 0 ]; then reason="no draws reached the engine"
     fi
     pipelines=$(grep -c '^census [0-9]* pipeline ' "$log")
     echo "$variant: rc=$rc unsupported=$unsupported command_buffer_errors=${cberr:-?} pipeline_errors=${plerr:-?} ca_errors=$caerr engine_draws=${draws:-0} pipelines=$pipelines ${reason:+FAIL $reason}"
