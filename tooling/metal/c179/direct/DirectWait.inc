@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 #include <os/log.h>
+#include <IOKit/IOReturn.h>
+#include <system_error>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -18,6 +20,15 @@ struct DirectWaitSite {
             static os_log_t log = os_log_create("com.unixnu.piano.direct", "failure");
             os_log_fault(log, "Direct timeout site=%{public}s count=%{public}llu",
                          name, (unsigned long long)count);
+        }
+    }
+
+    void observe(const std::exception& error)
+    {
+        if (auto* system = dynamic_cast<const std::system_error*>(&error)) {
+            const auto code = system->code().value();
+            if (code == kIOReturnTimeout || code == kIOReturnBusy)
+                timeout();
         }
     }
 

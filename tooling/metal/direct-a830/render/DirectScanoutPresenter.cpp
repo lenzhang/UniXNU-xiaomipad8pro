@@ -59,7 +59,7 @@ void DirectScanoutPresenter::execute(const Plan& plan, const Surface& surface,
     }
     const auto completion = engine_.dispatch(pipeline, bindings, dispatch.groups);
     if (!engine_.wait(completion, std::chrono::seconds(2)))
-        throw std::runtime_error("direct scanout conversion did not retire");
+        throw std::system_error(kIOReturnTimeout, std::system_category(), "direct scanout conversion did not retire");
 }
 
 } // namespace piano::a830::present
