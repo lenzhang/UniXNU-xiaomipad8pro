@@ -75,6 +75,29 @@ for variant; do
         NR == FNR { if ($1 ~ /^[0-9]+$/) shipping[$1] = 1; next }
         { for (i = 1; i <= NF; i++) { split($i, format, "="); if (format[1] in shipping) printf " %s", $i } }
         ' "$here/ws-stack-formats.txt" - <<< "$formats")
+    iosurface_formats=$(sed -n 's/^iosurface-formats-refused://p' "$log" | tail -1)
+    # If the host aborted before its exit census, use the available first/milestone evidence.
+    shipping_iosurface=$(awk '
+        NR == FNR {
+            if ($1 == "[iosurface]") { iosurface = 1; next }
+            if (iosurface && length($1) == 4 && $1 !~ /^#/) shipping[$1] = 1
+            next
+        }
+        /^iosurface-formats-refused:/ {
+            for (i = 2; i <= NF; i++) {
+                split($i, format, "=")
+                if (format[1] in shipping) exact[format[1]] = format[2]
+            }
+        }
+        /^direct-failure (first|milestone) reason=creation_texture_refused .* op=newTextureIOSurface / {
+            for (i = 1; i <= NF; i++)
+                if ($i ~ /^fourcc=/ && substr($i, 8) in shipping) seen[substr($i, 8)] = 1
+        }
+        END {
+            for (code in exact) printf " %s=%s", code, exact[code]
+            for (code in seen) if (!(code in exact)) printf " %s>=1", code
+        }
+        ' "$here/ws-stack-formats.txt" "$log")
     cberr=$(sed -n 's/.*command_buffer_errors=\([0-9]*\).*/\1/p' "$log" | tail -1)
     plerr=$(sed -n 's/.*pipeline_errors=\([0-9]*\).*/\1/p' "$log" | tail -1)
     draws=$(sed -n 's/^host_stats .* draws=\([0-9]*\).*/\1/p' "$log" | tail -1)
@@ -84,12 +107,15 @@ for variant; do
         missing=$(sed -n 's/^selectors rows=.* missing=\([0-9]*\).*/\1/p' "$log")
         [ "$rc" = 0 ] && [ "${missing:-x}" = 0 ] || reason="${missing:-?} WindowServer-stack selectors missing: $(grep -m1 -E '^selector-missing|FAIL|Terminating' "$log" | cut -c1-200)"
         if [ -n "$shipping_formats" ]; then reason="unsupported WindowServer-stack formats:$shipping_formats"; fi
+        if [ -n "$shipping_iosurface" ]; then reason="refused WindowServer-stack IOSurfaces:$shipping_iosurface"; fi
         echo "$variant: rc=$rc $(grep -m1 '^selectors rows=' "$log")"
         echo "formats-unsupported:$formats"
+        echo "iosurface-formats-refused:$iosurface_formats"
         [ -z "$reason" ] || [ -n "$first_fail" ] || first_fail="$variant: $reason"
         continue
     fi
-    if [ -n "$shipping_formats" ]; then reason="unsupported WindowServer-stack formats:$shipping_formats"
+    if [ -n "$shipping_iosurface" ]; then reason="refused WindowServer-stack IOSurfaces:$shipping_iosurface"
+    elif [ -n "$shipping_formats" ]; then reason="unsupported WindowServer-stack formats:$shipping_formats"
     elif [ "$rc" != 0 ]; then reason="exit $rc: $(grep -m1 -E 'Terminating|abort|reason|invalid descriptor|FAIL' "$log" | cut -c1-200)"
     elif [ "$unsupported" != 0 ]; then reason="$unsupported unsupported: $(grep -m1 'native-metal direct: unsupported ' "$log")"
     elif [ "${cberr:-x}" != 0 ] || [ "${plerr:-x}" != 0 ] || [ "$caerr" != 0 ]; then reason="errors: command_buffer=${cberr:-?} pipeline=${plerr:-?} ca=$caerr"
@@ -100,6 +126,7 @@ for variant; do
     pipelines=$(grep -c '^census [0-9]* pipeline ' "$log")
     echo "$variant: rc=$rc unsupported=$unsupported command_buffer_errors=${cberr:-?} pipeline_errors=${plerr:-?} ca_errors=$caerr engine_draws=${draws:-0} pipelines=$pipelines ${reason:+FAIL $reason}"
     echo "formats-unsupported:$formats"
+    echo "iosurface-formats-refused:$iosurface_formats"
     [ -z "$reason" ] || [ -n "$first_fail" ] || first_fail="$variant: $reason"
 done
 if [ -n "$first_fail" ]; then echo "CA-DESKTOP FAIL $first_fail"; exit 1; fi

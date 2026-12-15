@@ -192,6 +192,15 @@ static void censusForward(id self, SEL _cmd, NSInvocation *inv) {
             }
             inv.selector = alias;
             [inv invokeWithTarget:self];
+            if (alias == aliasOf(@selector(newTextureWithDescriptor:iosurface:plane:))) {
+                IOSurfaceRef surface = nullptr;
+                __unsafe_unretained id texture = nil;
+                [inv getArgument:&surface atIndex:3];
+                [inv getReturnValue:&texture];
+                if (surface)
+                    note(std::string(texture ? "iosurface-textured " : "iosurface-refused ") +
+                         fourcc(IOSurfaceGetPixelFormat(surface)));
+            }
             return;
         }
     }
