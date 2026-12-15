@@ -1,29 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 
-// The mapped record contains values only. ARC owners live in a parallel table,
-// never in bytes addressable by a shader. Command handles retain the ICB and
-// an index, so a reset or copy also updates handles already held by the app.
-struct DirectICBRecord {
-    MTLIndirectCommandType type;
-    uint32_t barrier;
-    uint32_t offsets[2][native::buffer_slots];
-    uint32_t strides[native::buffer_slots];
-    uint32_t threadgroup[native::buffer_slots];
-    MTLSize grid, local;
-    MTLRegion stageIn;
-    NSUInteger imageWidth, imageHeight;
-    MTLPrimitiveType primitive;
-    MTLIndexType indexType;
-    NSUInteger start, count, instances, baseInstance, indexOffset;
-    NSInteger baseVertex;
-    MTLCullMode cull;
-    MTLWinding winding;
-    MTLTriangleFillMode fill;
-    MTLDepthClipMode clip;
-    float bias, scale, clamp;
-};
-static_assert(std::is_trivially_copyable_v<DirectICBRecord>);
+#include "DirectICBRecord.inc"
+static_assert(directICBBufferSlots == native::buffer_slots);
 
+// Command handles retain the ICB and index so they follow resets and copies.
 struct DirectICBResources {
     id pipeline;
     id<MTLDepthStencilState> depth;
@@ -136,8 +116,14 @@ static bool directICBRange(NSRange range, NSUInteger size)
     // deallocators may themselves encode commands.
     DirectICBResources resources;
     @synchronized(self) {
-        resources = _resources.at(index);
         auto record = _records[index];
+        if (record.resetGeneration == record.commandGeneration) {
+            resources = _resources.at(index);
+        } else {
+            const auto generation = record.resetGeneration;
+            record = {};
+            record.resetGeneration = record.commandGeneration = generation;
+        }
         update(record, resources);
         _records[index] = record;
         std::swap(resources, _resources[index]);
@@ -150,8 +136,15 @@ static bool directICBRange(NSRange range, NSUInteger size)
     std::vector<DirectICBEntry> entries;
     entries.reserve(range.length);
     @synchronized(self) {
-        for (NSUInteger i = range.location; i < NSMaxRange(range); ++i)
-            entries.push_back({_records[i], _resources[i]});
+        for (NSUInteger i = range.location; i < NSMaxRange(range); ++i) {
+            const auto& record = _records[i];
+            if (record.version != directICBLayoutVersion)
+                throw std::invalid_argument("invalid Direct indirect slot layout version");
+            if (record.resetGeneration == record.commandGeneration)
+                entries.push_back({record, _resources[i]});
+            else
+                entries.push_back({});
+        }
     }
     return entries;
 }
@@ -161,7 +154,10 @@ static bool directICBRange(NSRange range, NSUInteger size)
         throw std::out_of_range("Direct indirect command copy exceeds destination");
     @synchronized(self) {
         for (auto& entry : entries) {
-            _records[index] = entry.record;
+            auto& record = _records[index];
+            const auto generation = record.resetGeneration + 1;
+            record = entry.record;
+            record.resetGeneration = record.commandGeneration = generation;
             std::swap(_resources[index++], entry.resources);
         }
     }
@@ -178,7 +174,10 @@ static bool directICBRange(NSRange range, NSUInteger size)
     retired.resize(range.length);
     @synchronized(self) {
         for (NSUInteger i = 0; i < range.length; ++i) {
-            _records[range.location + i] = {};
+            auto& record = _records[range.location + i];
+            const auto generation = record.resetGeneration + 1;
+            record = {};
+            record.resetGeneration = record.commandGeneration = generation;
             std::swap(retired[i], _resources[range.location + i]);
         }
     }
@@ -270,7 +269,10 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
 // Preserve stage-in state across edits and copies for the compute stage-input path.
 - (void)setStageInRegion:(MTLRegion)region
 {
-    [self edit:^(DirectICBRecord& r, DirectICBResources&) { r.stageIn = region; }];
+    [self edit:^(DirectICBRecord& r, DirectICBResources&) {
+        r.stageIn = {{region.origin.x, region.origin.y, region.origin.z},
+                     {region.size.width, region.size.height, region.size.depth}};
+    }];
 }
 - (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height
 {
@@ -283,16 +285,16 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
 {
     [self edit:^(DirectICBRecord& r, DirectICBResources&) {
         r.type = MTLIndirectCommandTypeConcurrentDispatch;
-        r.grid = grid;
-        r.local = local;
+        r.grid = {grid.width, grid.height, grid.depth};
+        r.local = {local.width, local.height, local.depth};
     }];
 }
 - (void)concurrentDispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)local
 {
     [self edit:^(DirectICBRecord& r, DirectICBResources&) {
         r.type = MTLIndirectCommandTypeConcurrentDispatchThreads;
-        r.grid = grid;
-        r.local = local;
+        r.grid = {grid.width, grid.height, grid.depth};
+        r.local = {local.width, local.height, local.depth};
     }];
 }
 @end
@@ -467,7 +469,9 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
         for (unsigned i = 0; i < _threadgroup.size(); ++i)
             _threadgroup[i] = r.threadgroup[i];
         [self setImageblockWidth:r.imageWidth height:r.imageHeight];
-        [self record:r.grid local:r.local threads:r.type == MTLIndirectCommandTypeConcurrentDispatchThreads
+        [self record:MTLSizeMake(r.grid.width, r.grid.height, r.grid.depth)
+               local:MTLSizeMake(r.local.width, r.local.height, r.local.depth)
+             threads:r.type == MTLIndirectCommandTypeConcurrentDispatchThreads
              indirect:nil offset:0];
         // record: reports failures to the enclosing command buffer. Stop
         // the worker's task loop as well, including any following events.
@@ -561,10 +565,10 @@ using DirectIndirectDraw = void (^)(id<MTLRenderCommandEncoder>);
             if (@available(macOS 26, *)) {
                 if (!desc.inheritDepthStencilState) [encoder setDepthStencilState:refs.depth];
                 if (!desc.inheritDepthBias) [encoder setDepthBias:r.bias slopeScale:r.scale clamp:r.clamp];
-                if (!desc.inheritDepthClipMode) [encoder setDepthClipMode:r.clip];
-                if (!desc.inheritCullMode) [encoder setCullMode:r.cull];
-                if (!desc.inheritFrontFacingWinding) [encoder setFrontFacingWinding:r.winding];
-                if (!desc.inheritTriangleFillMode) [encoder setTriangleFillMode:r.fill];
+                if (!desc.inheritDepthClipMode) [encoder setDepthClipMode:MTLDepthClipMode(r.clip)];
+                if (!desc.inheritCullMode) [encoder setCullMode:MTLCullMode(r.cull)];
+                if (!desc.inheritFrontFacingWinding) [encoder setFrontFacingWinding:MTLWinding(r.winding)];
+                if (!desc.inheritTriangleFillMode) [encoder setTriangleFillMode:MTLTriangleFillMode(r.fill)];
             }
             if (!desc.inheritBuffers) {
                 for (NSUInteger i = 0; i < native::buffer_slots; ++i) {
@@ -578,11 +582,11 @@ using DirectIndirectDraw = void (^)(id<MTLRenderCommandEncoder>);
                 }
             }
             if (r.type == MTLIndirectCommandTypeDrawIndexed)
-                [encoder drawIndexedPrimitives:r.primitive indexCount:r.count indexType:r.indexType
+                [encoder drawIndexedPrimitives:MTLPrimitiveType(r.primitive) indexCount:r.count indexType:MTLIndexType(r.indexType)
                     indexBuffer:refs.indices indexBufferOffset:r.indexOffset instanceCount:r.instances
                     baseVertex:r.baseVertex baseInstance:r.baseInstance];
             else
-                [encoder drawPrimitives:r.primitive vertexStart:r.start vertexCount:r.count
+                [encoder drawPrimitives:MTLPrimitiveType(r.primitive) vertexStart:r.start vertexCount:r.count
                     instanceCount:r.instances baseInstance:r.baseInstance];
         } copy]];
     }
