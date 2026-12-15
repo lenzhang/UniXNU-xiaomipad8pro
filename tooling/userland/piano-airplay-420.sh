@@ -8,13 +8,14 @@
 # Installed as /usr/local/libexec/piano-airplay-420 and run by the one-shot LaunchDaemon com.unixnu.piano-airplay-420 (RunAtLoad,
 # LaunchOnlyOnce: once per boot).
 #
-# Merge missing keys through cfprefsd (defaults), preserving every existing value. A run with nothing to change writes and logs
-# nothing.
+# Merge the three keys through cfprefsd (defaults), preserving every other key. A key that already reads false is skipped,
+# so a run with nothing to change writes and logs nothing.
 D=/Library/Preferences/com.apple.airplay
 for k in receiverSupports444 AVConfBasedMirroringReceiverAllowAllDevices AVConfBasedMirroringSenderAllowAllDevices; do
-  if /usr/bin/defaults read "$D" "$k" >/dev/null 2>&1; then continue; fi
+  v=$(/usr/bin/defaults read "$D" "$k" 2> /dev/null) || :
+  [ "$v" = 0 ] && continue
   if /usr/bin/defaults write "$D" "$k" -bool false; then
-    /usr/bin/logger -t piano-airplay-420 "$k: unset -> false" || :
+    /usr/bin/logger -t piano-airplay-420 "$k: ${v:-unset} -> false" || :
   else
     /usr/bin/logger -t piano-airplay-420 "$k: write failed" || :
   fi

@@ -103,12 +103,25 @@ class AirPlay420Tests(unittest.TestCase):
         self.assertCountEqual(rows, expected_rows)
 
     @unittest.skipUnless(Path('/usr/bin/defaults').is_file(), 'requires macOS defaults')
-    def test_merge_preserves_existing_values_and_is_idempotent_with_errexit(self):
+    def test_merge_forces_false_preserves_other_keys_and_is_idempotent_with_errexit(self):
+        unrelated = {'customPriorKey': {'keep': True}}
         cases = {
-            'missing keys': {'customPriorKey': {'keep': True}},
-            'owner values': {'receiverSupports444': True, 'AVConfBasedMirroringReceiverAllowAllDevices': ''},
+            'missing keys': (unrelated, [f'{key}: unset -> false' for key in DEFAULTS]),
+            'owner values': (
+                {
+                    **unrelated,
+                    'receiverSupports444': True,
+                    'AVConfBasedMirroringReceiverAllowAllDevices': '',
+                    'AVConfBasedMirroringSenderAllowAllDevices': 1,
+                },
+                [
+                    'receiverSupports444: 1 -> false',
+                    'AVConfBasedMirroringReceiverAllowAllDevices: unset -> false',
+                    'AVConfBasedMirroringSenderAllowAllDevices: 1 -> false',
+                ],
+            ),
         }
-        for name, initial in cases.items():
+        for name, (initial, expected_logs) in cases.items():
             # cfprefsd can write to /tmp even when the per-user temp directory is restricted.
             with self.subTest(case=name), tempfile.TemporaryDirectory(prefix='airplay-prefs-', dir='/tmp') as tmp:
                 domain = Path(tmp).resolve() / 'com.apple.airplay'
@@ -121,18 +134,18 @@ class AirPlay420Tests(unittest.TestCase):
                 command = ['/bin/bash', '-e', '-c', script]
                 first = subprocess.run(command, capture_output=True, text=True, timeout=30)
                 self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-                missing = DEFAULTS.keys() - initial.keys()
-                self.assertCountEqual(first.stdout.splitlines(), [f'{key}: unset -> false' for key in missing])
+                self.assertCountEqual(first.stdout.splitlines(), expected_logs)
                 merged = prefs.read_bytes()
                 values = plistlib.loads(merged)
-                self.assertEqual(values, {**DEFAULTS, **initial})
-                for key in missing:
+                self.assertEqual(values, {**initial, **DEFAULTS})
+                for key in DEFAULTS:
                     self.assertIs(values[key], False)
 
                 mtime = prefs.stat().st_mtime_ns
                 second = subprocess.run(command, capture_output=True, text=True, timeout=30)
                 self.assertEqual(second.returncode, 0, second.stderr)
                 self.assertEqual(second.stdout, '')
+                self.assertEqual(second.stderr, '')
                 self.assertEqual(prefs.read_bytes(), merged)
                 self.assertEqual(prefs.stat().st_mtime_ns, mtime)
 
