@@ -178,6 +178,8 @@ static void timed_submissions(std::span<const uint32_t> spirv)
 static void composed_primary(std::span<const uint32_t> spirv, unsigned mode)
 {
     MockPm4Stats stats;
+    std::vector<uint32_t> primary;
+    stats.capture = &primary;
     const auto transport = make_counting_mock({.execute_endpoints = true,
         .timestamp_error = kIOReturnUnsupported, .timestamp_failures = 1}, stats);
     Engine engine(transport, {UINT64_C(0x101000000), 128 << 20});
@@ -192,9 +194,19 @@ static void composed_primary(std::span<const uint32_t> spirv, unsigned mode)
     for (size_t count : {1, 7, 24}) {
         batch.dispatches.resize(count, batch.dispatches.front());
         const auto before = stats.counter_reads;
+        const auto idle_before = stats.idle;
         const auto submission = timing::submit(engine, batch.dispatches, {}, 0);
         CHECK(engine.wait(submission.fence));
         CHECK((stats.counter_reads - before > 2) == bool(mode));
+        // The actual IB still waits for the end timestamp. The workload
+        // barrier count excludes that one wait and includes profiler waits.
+        size_t idle = 0;
+        for (auto stream = std::span<const uint32_t>(primary); !stream.empty();) {
+            Packet packet{};
+            CHECK(read_packet(stream, packet));
+            idle += !packet.register_write && packet.id == CP_WAIT_FOR_IDLE;
+        }
+        CHECK(idle == stats.idle - idle_before + 1);
         const auto times = timing::timestamps(submission);
         CHECK(times && times->end > times->begin);
     }

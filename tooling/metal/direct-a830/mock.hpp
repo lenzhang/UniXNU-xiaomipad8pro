@@ -5,7 +5,8 @@
 
 namespace piano::a830::detail {
 
-// Counts on accepted primary IBs, excluding nested IBs and retention NOPs.
+// Barrier counts cover the primary stream inside the Metal endpoint wrapper.
+// Capture and dwords cover the submitted primary. Nested IBs and retention NOPs are excluded.
 // The final timestamp clean is distinct from a plain CACHE_CLEAN event.
 struct MockPm4Stats {
     std::vector<uint32_t>* capture = nullptr;
