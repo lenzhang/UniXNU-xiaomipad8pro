@@ -575,12 +575,12 @@ CommandStream copy_color(const Surface& source, Rect src, const Surface& destina
         .tile_mode = source.tiled ? TILE6_3 : TILE6_LINEAR, .color_swap = swap(source),
         .flags = source.flags.has_value(), .unk20 = true, .unk22 = true));
     out.reg(TPL1_A2D_SRC_TEXTURE_SIZE(A8XX, .width = source_width, .height = source_height));
-    out.reg(TPL1_A2D_SRC_TEXTURE_BASE(A8XX, .qword = source.range.iova));
+    out.registers(__TPL1_A2D_SRC_TEXTURE_BASE<A8XX>({}).reg, {lo(source.range.iova), hi(source.range.iova)});
     out.reg(TPL1_A2D_SRC_TEXTURE_PITCH(A8XX, .pitch = source.row_pitch));
     out.reg(A6XX_RB_A2D_DEST_BUFFER_INFO(.color_format = fmt,
         .tile_mode = destination.tiled ? TILE6_3 : TILE6_LINEAR, .color_swap = swap(destination),
         .flags = destination.flags.has_value()));
-    out.reg(A6XX_RB_A2D_DEST_BUFFER_BASE(.qword = destination.range.iova));
+    out.registers(REG_A6XX_RB_A2D_DEST_BUFFER_BASE, {lo(destination.range.iova), hi(destination.range.iova)});
     out.reg(A6XX_RB_A2D_DEST_BUFFER_PITCH(destination.row_pitch));
     const auto flags = [&](uint32_t reg, const Surface& surface) {
         const auto meta = surface.flags.value_or(tiler::FlagSurface{});
