@@ -150,9 +150,9 @@ DIRECT_DYLIBS[36] = DIRECT_DYLIBS[35]
 # frontend's GLCoreIR helper) and the separate /private/var/piano/direct-pure copy leave the manifest, so the pad's userland
 # installer retires their files. The producer stages pure-direct/ only: no Hybrid, no ICD and no ICD input record.
 NO_VULKAN_STEP = 37
-DIRECT_SOURCE_37 = '5bf1e1d0478a6094e931b50528f56a3f3035a65c'
-UNIFIED_EXECUTABLES[37] = {'pure-direct': '0bd78f8135e7a8d1c394e0950cfb723b02b085865a19c2e6e28a83d7bee35d7c'}
-DIRECT_DYLIBS[37] = '60887d0f0ec8fd6df08ae3d1b29686352b2fc5203de34394207951cea51f672e'
+DIRECT_SOURCE_37 = 'd5638705863308e24806d5f4ef3486731fcfbd0c'
+UNIFIED_EXECUTABLES[37] = {'pure-direct': '26a487501779c5a1364ebf81909c972c04b6159d93036c7befb8c250887a7dc2'}
+DIRECT_DYLIBS[37] = 'ae6b1af183884e7926974eb2e9726f8f8b843c42fba1b316c40c105d5637784b'
 # {release step: installed predecessor step}. A release reads the installed trust through --step<N>, where N is this
 # table's entry: the kit's ul-s36p<N>/live and K-s36p<N>.macho.trustcache. Step 3.6.24 was held at NO-GO and never
 # installed, so Step 3.6.25 follows the installed Step 3.6.23 through the same --step23 as Step 3.6.24, not the step
