@@ -3647,7 +3647,9 @@ void qualificationThread(void *)
                             now/1000,unsigned(lv),unsigned(lv<=14?FulloppMhz[lv]:0),unsigned(cap),causes[t.cause<=7?t.cause:0],t.raw,
                             t.filter16/16,t.skinMilli/100,unsigned(t.skinValid),t.xoMilli/100,unsigned(g830.acd_running),bind,why,
                             unsigned(t.skinTable),t.dockedProfile?"docked":"handheld",profile);
-                        {
+                        [&]() __attribute__((noinline)) {
+                            /* gpu-soft-floor: own noinline frame (the 26-argument variadic call's outgoing area put the LV lambda
+                             * over the 384-byte -Wframe-larger-than limit). */
                             const uint32_t next=(__atomic_load_n(&gGpuStateAt,__ATOMIC_ACQUIRE)+1)&1u;
                             /* gpu-soft-floor: the GB A/B's ladder counters on the same line (the existing tokens stay): the hard
                              * exits (the qualification's latch trips), the soft down-steps, the ups and the stop level in force. */
@@ -3662,7 +3664,7 @@ void qualificationThread(void *)
                                 unsigned(bi.latched),unsigned(bi.high),t.dockedProfile?"docked":"handheld",profile,unsigned(t.previousBand),
                                 gQualification.latchTrips(),t.downs,t.ups,gQualification.softFloorLevel());
                             __atomic_store_n(&gGpuStateAt,next,__ATOMIC_RELEASE);
-                        }
+                        }();
                         const A830DcvsStats &ds=g830.dcvs.stats();
                         const A830HfiStats &hs=g830.hfi.stats();
                         history.counters(qualStatus,verbose,now/1000,ds.residencyTotalNs,hs.level_acks,hs.vote_failures);
