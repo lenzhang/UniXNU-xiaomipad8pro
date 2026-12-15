@@ -102,6 +102,8 @@ Format encoding(piano::a830::tiler::Format format)
     case F::BGR10A2: return {4, 0x37, true};
     case F::RGBA16Float: return {8, 0x62};
     case F::RGBA32Float: return {16, 0x82};
+    case F::Depth16: return {2, 0x15};
+    case F::Depth24Stencil8: return {4, 0xa0};
     case F::Depth32Float: return {4, 0x4a};
     case F::Stencil8: return {1, 0x05};
     }

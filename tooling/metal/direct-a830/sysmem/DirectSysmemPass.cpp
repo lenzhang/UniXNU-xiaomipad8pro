@@ -385,8 +385,8 @@ void set_attachments(Writer& out, const Pass& pass, const Resources& resources, 
     }
 
     const auto format = !pass.depth ? DEPTH6_NONE :
-        pass.depth->format == Format::Depth16 ? DEPTH6_16 :
-        pass.depth->format == Format::Depth24Stencil8 ? DEPTH6_24_8 : DEPTH6_32;
+        pass.depth->format == tiler::Format::Depth16 ? DEPTH6_16 :
+        pass.depth->format == tiler::Format::Depth24Stencil8 ? DEPTH6_24_8 : DEPTH6_32;
     out.reg(RB_DEPTH_BUFFER_INFO(A8XX, .depth_format = format,
                                  .tilemode = pass.depth ? TILE6_3 : TILE6_LINEAR,
                                  .losslesscompen = flags[depth_id].has_value()));
