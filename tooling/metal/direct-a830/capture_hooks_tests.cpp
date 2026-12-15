@@ -553,7 +553,11 @@ void child_paths(const fs::path& root, const fs::path& spv_path, const std::stri
         CHECK(read_text(sentinel) == "unchanged");
     };
     run();
-    CHECK(!fs::exists(index) && fs::is_symlink(isa_tmp) && fs::is_symlink(rd_tmp));
+    CHECK(fs::is_symlink(isa_tmp) && fs::is_symlink(rd_tmp));
+    // The independent global-storage fallback succeeds even if the ISAM file fails.
+    CHECK(!fs::exists(dir / (key + ".isa")) && !fs::exists(dir / (key + ".stats")));
+    CHECK(read_text(index).find(key + "\t") == std::string::npos);
+    fs::rename(index, dir / "fallback.tsv");
     fs::remove(isa_tmp);
     fs::remove(rd_tmp);
     auto open_fds = [] {
@@ -574,6 +578,7 @@ void child_paths(const fs::path& root, const fs::path& spv_path, const std::stri
     fs::create_hard_link(sentinel, index);
     run();
     fs::remove(index);
+    fs::rename(dir / "fallback.tsv", index);
     run();
     CHECK(read_text(index).find(key + "\t") != std::string::npos);
     CHECK(fs::is_regular_file(dir / (key + ".isa")));
