@@ -152,10 +152,10 @@ void descriptorCreditsAndLabels(id<MTLDevice> device)
     require(retained.retainedReferences, "default command buffer must retain references");
     auto* unretained = [queue commandBufferWithUnretainedReferences];
     require(!unretained.retainedReferences, "unretained factory must report NO");
-    policy.retainsReferences = NO;
+    policy.retainedReferences = NO;
     auto* viaDescriptor = [queue commandBufferWithDescriptor:policy];
     require(!viaDescriptor.retainedReferences, "descriptor retention mode must round-trip");
-    policy.retainsReferences = YES;
+    policy.retainedReferences = YES;
     auto* retainedAgain = [queue commandBufferWithDescriptor:policy];
     require(retainedAgain.retainedReferences, "descriptor retention YES must round-trip");
 
