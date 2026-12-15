@@ -7,20 +7,18 @@ namespace {
 struct AwdlControl {
   IOLock *lock, *calls;
   IOSimpleLock *txLock; // leaf, also taken from direct network output
-  bool txEnabled;
   pw_awdl_events sink;
   AwdlSettings settings;
   AwdlAction action;
-  AwdlDataQueue txQueue;
+  AwdlTxStage tx;
   pw_awdl_status status;
   char cc[3];
   bool live, quiescing;
 
-  void setTxEnabled(bool enabled)
+  void setTxLive(bool livePass)
   {
     IOSimpleLockLock(txLock);
-    txEnabled = enabled;
-    if (!enabled) txQueue.clear();
+    tx.update(tx.up, livePass);
     IOSimpleLockUnlock(txLock);
   }
 };
@@ -80,7 +78,7 @@ extern "C" void piano_wifi_awdl_sleep_quiesce()
   if (!c) return;
   // No controller/callback lock held here. Only the ladder can stop a scan or change the HTT rings.
   IOLockLock(c->lock);
-  c->setTxEnabled(false);
+  c->setTxLive(false);
   if (c->live) {
     c->quiescing = true;
     gMsixWake.kick();
@@ -105,7 +103,9 @@ extern "C" void piano_wifi_awdl_detach(void *ctx)
     if (s.live) s.quiescing = true;
     renew(s.settings);
     s.action.bytes = 0;
-    s.setTxEnabled(false);
+    IOSimpleLockLock(s.txLock);
+    s.tx.update(false, false);
+    IOSimpleLockUnlock(s.txLock);
     memset(&s.status, 0, sizeof s.status);
     return 0;
   });
@@ -121,7 +121,7 @@ extern "C" int piano_wifi_awdl_configure(int enable, uint32_t mode, const uint8_
       if (c.live) c.quiescing = true;
     }
     const int rc = c.settings.configure(enable, mode, mac);
-    if (!rc) c.setTxEnabled(c.settings.enabled && !c.quiescing);
+    if (!rc && !c.settings.enabled) c.setTxLive(false);
     return rc;
   });
 }
@@ -145,6 +145,17 @@ extern "C" int piano_wifi_awdl_tx_action(const uint8_t *dst, uint32_t freq, cons
     return c.settings.enabled ? c.action.put(dst, freq, body, len) : -1;
   });
 }
+extern "C" void piano_wifi_awdl_interface_up(void *ctx, int up)
+{
+  awdlControl([&](AwdlControl &c) {
+    if (ctx != c.sink.ctx) return -1;
+    IOSimpleLockLock(c.txLock);
+    c.tx.update(up != 0, c.tx.live);
+    IOSimpleLockUnlock(c.txLock);
+    return 0;
+  });
+  gMsixWake.kick();
+}
 extern "C" int piano_wifi_awdl_tx_data(mbuf_t packet, size_t len)
 {
   if (!packet || len < 14 || len > NW_AWDL_MAX_ETH_FRAME) return -EINVAL;
@@ -153,9 +164,9 @@ extern "C" int piano_wifi_awdl_tx_data(mbuf_t packet, size_t len)
   // No allocation, settings mutex or radio work on the direct push path.
   IOSimpleLockLock(c->txLock);
   int rc = -ENETDOWN;
-  if (c->txEnabled) {
+  if (c->tx.enabled()) {
     auto copy = [&](uint8_t *out) { return mbuf_copydata(packet, 0, len, out) == 0; };
-    rc = c->txQueue.full() ? -ENOBUFS : c->txQueue.pushCopy(len, nowMs(), copy) ? 0 : -EINVAL;
+    rc = c->tx.queue.full() ? -ENOBUFS : c->tx.queue.pushCopy(len, nowMs(), copy) ? 0 : -EINVAL;
   }
   IOSimpleLockUnlock(c->txLock);
   if (!rc) gMsixWake.kick();
@@ -296,27 +307,14 @@ __attribute__((noinline)) void awdlTurn(bool safe, bool connected, bool stopping
   sta.radio_enabled = !stopping && scanPowerAvailable();
   sta.sleeping = !sta.radio_enabled;
   const bool run = c.settings.enabled && !c.quiescing && sta.radio_enabled;
+  c.setTxLive(run);
   if (run) {
     c.live = true;
-    c.setTxEnabled(true);
     if (c.settings.dirty || !a.proto.enabled) a.apply(c.settings, c.cc, nowMs());
     else nw_awdl_proto_set_country(&a.proto, c.cc);
     if (c.action.bytes && !a.action.bytes) {
       a.action = c.action;
       c.action.bytes = 0;
-    }
-    while (!a.dataQueue.full()) {
-      IOSimpleLockLock(c.txLock);
-      const bool have = !c.txQueue.empty();
-      if (have) {
-        const auto &item = c.txQueue.at(0);
-        a.dataQueue.push(item.eth, item.len, nowMs());
-        c.txQueue.popFront();
-      }
-      IOSimpleLockUnlock(c.txLock);
-      if (!have) break;
-      const auto &item = a.dataQueue.at(a.dataQueue.count - 1);
-      nw_awdl_proto_note_tx_eth(&a.proto, item.eth, item.len, item.queuedMs);
     }
   }
   const pw_awdl_events sink = c.sink;
@@ -325,7 +323,20 @@ __attribute__((noinline)) void awdlTurn(bool safe, bool connected, bool stopping
   awdlPollMo(pass, run, sink);
   if (run) {
     a.drain(sink);
-    a.turn(sta, gLink.chanList, nowUs(), gLink.options.settleMs);
+    // Serialize the final handoff and WMI submissions with BSD disable. No
+    // callbacks into awdl0 under this mutex. Hold the spin lock for one copy.
+    IOLockLock(c.lock);
+    for (;;) {
+      IOSimpleLockLock(c.txLock);
+      const bool moved = c.tx.moveOne(a.dataQueue, nowMs());
+      IOSimpleLockUnlock(c.txLock);
+      if (!moved) break;
+      const auto &item = a.dataQueue.at(a.dataQueue.count - 1);
+      nw_awdl_proto_note_tx_eth(&a.proto, item.eth, item.len, item.queuedMs);
+    }
+    if (c.settings.enabled && !c.quiescing)
+      a.turn(sta, gLink.chanList, nowUs(), gLink.options.settleMs);
+    IOLockUnlock(c.lock);
   } else a.shutdown(nowMs());
 
   auto &st = pass.snapshot;
@@ -359,6 +370,7 @@ bool awdlYield(nw_roc_end_reason why)
 __attribute__((noinline)) void awdlEnd()
 {
   if (!gAwdlPass) return;
+  awdlControl([](AwdlControl &c) { c.setTxLive(false); return 0; });
   auto &a = gAwdlPass->engine;
   const uint64_t deadline = nowMs() + 45;
   while (!gChipDead && gLink.ce) {

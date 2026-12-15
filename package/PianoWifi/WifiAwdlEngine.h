@@ -151,6 +151,38 @@ struct AwdlDataQueue {
   }
 };
 
+// The producer never touches the ladder's queue. Remember a down edge until
+// the ladder consumes it, even if BSD has already brought the link back up.
+struct AwdlTxStage {
+  AwdlDataQueue queue;
+  bool up = false, live = false, flush = false;
+
+  bool enabled() const { return up && live; }
+  void update(bool interfaceUp, bool passLive)
+  {
+    up = interfaceUp;
+    live = passLive;
+    if (!enabled()) {
+      queue.clear();
+      flush = true;
+    }
+  }
+
+  bool moveOne(AwdlDataQueue &radio, uint64_t now)
+  {
+    if (flush) {
+      radio.clear();
+      flush = false;
+    }
+    queue.expireOlderThan(now);
+    if (queue.empty() || radio.full()) return false;
+    const auto &entry = queue.at(0);
+    if (!radio.push(entry.eth, entry.len, entry.queuedMs)) return false;
+    queue.popFront();
+    return true;
+  }
+};
+
 // Only a Retry can repeat a recent delivery in the same 802.11 sequence space.
 struct AwdlDataRxDedup {
   static constexpr uint32_t kSlots = 16u;

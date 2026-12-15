@@ -428,6 +428,34 @@ static Bytes makeIpv6Udp(const uint8_t dst[6], const uint8_t src[6], uint16_t sp
 
 static void offchanDataTx()
 {
+  // No live pass, no admission. A down/up edge between ladder turns
+  // invalidates both queues without losing a new submission.
+  {
+    auto stage = std::make_unique<AwdlTxStage>();
+    auto radio = std::make_unique<AwdlDataQueue>();
+    stage->update(true, false);
+    CHECK(!stage->enabled());
+    stage->update(true, true);
+    uint8_t frame[14] = {};
+    CHECK(stage->enabled() && stage->queue.push(frame, sizeof frame, 1000));
+    CHECK(stage->moveOne(*radio, 1690) && radio->at(0).queuedMs == 1000);
+    radio->expireOlderThan(1701);
+    CHECK(radio->empty());
+    CHECK(stage->queue.push(frame, sizeof frame, 2000));
+    CHECK(!stage->moveOne(*radio, 2701) && stage->queue.expired == 1);
+    CHECK(stage->queue.push(frame, sizeof frame, 3000) && stage->moveOne(*radio, 3001));
+    CHECK(stage->queue.push(frame, sizeof frame, 3002));
+    stage->update(false, true);
+    CHECK(!stage->enabled() && stage->queue.empty());
+    stage->update(true, true);
+    CHECK(stage->queue.push(frame, sizeof frame, 3003) && stage->moveOne(*radio, 3004));
+    CHECK(radio->count == 1 && radio->at(0).queuedMs == 3003);
+    CHECK(stage->queue.push(frame, sizeof frame, 3005));
+    stage->update(true, false);
+    CHECK(!stage->enabled() && stage->queue.empty());
+    stage->update(true, true);
+    CHECK(!stage->moveOne(*radio, 3006) && radio->empty());
+  }
   // Direct output copies into an unpublished slot. A failed copy consumes
   // nothing, and a full queue never touches another packet.
   {

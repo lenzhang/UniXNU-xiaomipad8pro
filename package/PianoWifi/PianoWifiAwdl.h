@@ -144,8 +144,16 @@ class PianoWifiAwdl : public IOEthernetController {
     *address = fAddress;
     return kIOReturnSuccess;
   }
-  IOReturn enable(IONetworkInterface *) override { return kIOReturnSuccess; }
-  IOReturn disable(IONetworkInterface *) override { return kIOReturnSuccess; }
+  IOReturn enable(IONetworkInterface *) override
+  {
+    piano_wifi_awdl_interface_up(this, 1);
+    return kIOReturnSuccess;
+  }
+  IOReturn disable(IONetworkInterface *) override
+  {
+    piano_wifi_awdl_interface_up(this, 0);
+    return kIOReturnSuccess;
+  }
   UInt32 getFeatures() const override { return kIONetworkFeatureNoBSDWait; }
   UInt32 outputPacket(mbuf_t packet, void *) override;
   IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }
