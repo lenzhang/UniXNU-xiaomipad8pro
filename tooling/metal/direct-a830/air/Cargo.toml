@@ -11,3 +11,12 @@ path = "air.rs"
 
 [dependencies]
 metal2vulkan = { path = "../translator/crates/metal2vulkan", default-features = false }
+
+# Cargo hashes the absolute package URL of path dependencies outside the
+# workspace into the symbol-mangling metadata (-C metadata), which embeds the
+# build-directory identity into the Rust archive and makes the linked Direct
+# dylib differ between build paths (S36p37 provenance 12-15). trim-paths drops
+# that URL from the metadata hash and hands rustc the workspace/package path
+# remaps; the dylib then hashes identically at any build path.
+[profile.release]
+trim-paths = "object"

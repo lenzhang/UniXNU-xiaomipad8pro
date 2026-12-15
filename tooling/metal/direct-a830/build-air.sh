@@ -101,6 +101,31 @@ export CARGO_ENCODED_RUSTFLAGS=${CARGO_ENCODED_RUSTFLAGS%$'\x1f'}
 cargo "+$toolchain" build --locked --release --manifest-path "$out/air/Cargo.toml" \
   ${args[@]+"${args[@]}"} --target "$spec"
 built="$CARGO_TARGET_DIR/$target/release/libpiano_a830_air.a"
+# Cargo's -C extra-filename (unit_id) hash keeps the absolute package URL of
+# path dependencies outside the workspace even under trim-paths. The archive
+# stores those member names and the Direct build tag hashes the archive bytes,
+# so the linked dylib would differ between build paths. Zero the unit-hash
+# token in the inline member-name table: the archive then hashes identically.
+python3 - "$built" <<'PY'
+import re, sys
+path = sys.argv[1]
+data = bytearray(open(path, 'rb').read())
+assert data[:8] == b'!<arch>\n', path
+off = 8
+while off < len(data) - 60:
+    hdr = data[off:off + 60]
+    if hdr[58:60] != b'`\n':
+        break
+    size = int(hdr[48:58])
+    name_field = hdr[:16].decode().strip()
+    if name_field.startswith('#'):
+        num, m = (int(x) for x in name_field[1:].split('/'))
+        region = data[off + 60:off + 60 + m]
+        fixed = re.sub(rb'(?<=-)[0-9a-f]{16}(?=\.)', b'0' * 16, bytes(region))
+        data[off + 60:off + 60 + m] = fixed
+    off += 60 + size + (size & 1)
+open(path, 'wb').write(data)
+PY
 if ! cmp -s "$built" "$archive"; then
   cp "$built" "$archive.new"
   mv "$archive.new" "$archive"
