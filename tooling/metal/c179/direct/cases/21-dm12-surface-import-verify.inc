@@ -5,7 +5,7 @@
 // plane and the allocation, the CX2 projection format check, buffer tail controls and the no-copy
 // staging contract on a padded offset with neighbour bytes left alone.
 
-namespace dm00Fixture {
+namespace dm21Fixture {
 
 // The backing Metal buffer behind a Direct texture, and the bytes it owns.
 uint64_t backingLength(id<MTLTexture> texture)
@@ -434,17 +434,17 @@ void noCopy(id<MTLDevice> device)
     puts("No-copy padded offset, exact last row, staged write and the sentinel survived");
 }
 
-} // namespace dm00Fixture
+} // namespace dm21Fixture
 
-static void dm00(id<MTLDevice> device, char** argv)
+static void dm21(id<MTLDevice> device, char** argv)
 {
     auto graphics = library(device, argv[2]);
     require([library(device, argv[3]) newFunctionWithName:@"gb_fluid"] &&
             [library(device, argv[4]) newFunctionWithName:@"generic_private"], "load the pinned compute fixtures");
-    dm00Fixture::sharedImport(device);
-    dm00Fixture::projections(device);
-    dm00Fixture::planeSentinel(device, graphics);
-    dm00Fixture::bufferTails(device);
-    dm00Fixture::planeShapes(device);
-    dm00Fixture::noCopy(device);
+    dm21Fixture::sharedImport(device);
+    dm21Fixture::projections(device);
+    dm21Fixture::planeSentinel(device, graphics);
+    dm21Fixture::bufferTails(device);
+    dm21Fixture::planeShapes(device);
+    dm21Fixture::noCopy(device);
 }

@@ -314,7 +314,7 @@ void descriptorSink(id<MTLDevice> device, const char* genericPath)
 
 } // namespace dm08Fixture
 
-static void dm08(id<MTLDevice> device, char** argv)
+static void dm11(id<MTLDevice> device, char** argv)
 {
     require(access(argv[2], R_OK) == 0 && access(argv[3], R_OK) == 0 && access(argv[4], R_OK) == 0,
             "dm08 needs the harness render, compute and generic metallib fixtures");

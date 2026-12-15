@@ -12,7 +12,7 @@
 // declaration control command still retires.
 #define DM_REJECT_ON 2
 
-namespace dm00Fixture {
+namespace dm22Fixture {
 
 // Layout mirror of the bundle's DirectRange/DirectAccess (DirectMetal.inc), read
 // out of the command buffer through the ivar offset; the bundle owns the storage.
@@ -92,11 +92,11 @@ bool sameCaptures(const std::vector<Access>& a, const std::vector<Access>& b)
            std::memcmp(a.data(), b.data(), a.size() * sizeof(Access)) == 0;
 }
 
-} // namespace dm00Fixture
+} // namespace dm22Fixture
 
-static void dm00(id<MTLDevice> device, char** argv)
+static void dm22(id<MTLDevice> device, char** argv)
 {
-    using namespace dm00Fixture;
+    using namespace dm22Fixture;
     const std::string_view scenario = argv[5];
     const bool reject = scenario.ends_with("+reject");
     const bool timeout = scenario.ends_with("+timeout");
