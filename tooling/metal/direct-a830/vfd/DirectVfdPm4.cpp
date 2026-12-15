@@ -401,10 +401,7 @@ Plan plan_state(const VertexState& state)
         if (buffer.stride > kMaxStride)
             refuse(name + " stride does not fit VFD_BINDING_STRIDE");
         switch (buffer.step_function) {
-        case StepFunction::Constant:
-            if (buffer.stride)
-                refuse(name + " has a constant step and a non-zero stride");
-            break;
+        case StepFunction::Constant: break;   // fetched once: the stream gets stride 0, whatever Metal's layout says
         case StepFunction::PerVertex: break;
         case StepFunction::PerInstance:
             if (!buffer.step_rate)
@@ -432,15 +429,18 @@ Plan plan_state(const VertexState& state)
         const uint64_t end = attribute_end(attr, info);
         if (end > buffer.byte_size)
             refuse(name + " ends past its " + buffer_name);
-        if (buffer.stride && end > buffer.stride)
+        if (buffer.step_function != StepFunction::Constant && buffer.stride && end > buffer.stride)
             refuse(name + " does not fit the stride of its " + buffer_name);
         // a3xx_regid: register * 8 + component. A VS input starts at .x.
         if (attr.shader_regid % 8 || attr.shader_regid + 4 > kRegisters)
             refuse(name + " shader_regid is not the x component of a register below r32");
+        // The VS may read more components than the format has (a float4 from an RG32F stream): as Turnip does
+        // (tu_shader.cc tu6_emit_vertex_input: VFD_DEST_CNTL writemask = the VS input compmask, whatever the
+        // VFD_DECODE format), the write mask is the shader's and the fetch supplies 0 for missing y/z and 1 for w.
         const uint32_t full = (1u << info.components) - 1;
         const uint32_t mask = attr.used_mask ? attr.used_mask : full;
-        if (!mask || (mask & ~full))
-            refuse(name + " used_mask names components the format has not");
+        if (mask & ~0xfu)
+            refuse(name + " used_mask names more than four components");
         plan.writemask[i] = uint8_t(mask);
         plan.slot_count = std::max(plan.slot_count, i + 1);
         referenced[attr.buffer_index] = true;
@@ -571,7 +571,8 @@ std::vector<uint32_t> build_stream(const VertexState& state, const Plan& plan)
         if (buffer.bound) {
             w.registers(reg, std::array<uint32_t, 3>{low(buffer.iova), high(buffer.iova),
                                                        uint32_t(buffer.byte_size)});
-            w.registers(reg + 3, std::array<uint32_t, 1>{buffer.stride});
+            w.registers(reg + 3, std::array<uint32_t, 1>{
+                buffer.step_function == StepFunction::Constant ? 0u : buffer.stride});
         } else {
             w.registers(reg, std::array<uint32_t, 3>{0, 0, 0});
             w.registers(reg + 3, std::array<uint32_t, 1>{0});
@@ -1204,12 +1205,13 @@ bool simulate_vertex_fetch(const VfdRegisters& regs, const VertexMemory& memory,
                 value[c] = decode_component(info, raw, to_float);
             }
         }
-        // The swap of the fetch, then the write mask of the destination.
-        uint32_t swapped[4] = {};
+        // The swap of the fetch, then the write mask of the destination. Components the format has not read
+        // as 0, 0 and 1 (1.0f for a float conversion), as a Vulkan vertex input does.
+        uint32_t swapped[4] = {0, 0, 0, to_float ? 0x3f800000u : 1u};
         for (uint32_t c = 0; c < info.components; ++c)
             swapped[swap_source(info.swap, c)] = value[c];
         const uint32_t regid = (decode.dest >> 4) & 0xffu;
-        for (uint32_t c = 0; c < info.components; ++c)
+        for (uint32_t c = 0; c < 4; ++c)
             if (mask & (1u << c))
                 record->regs[regid + c] = swapped[c];
     }

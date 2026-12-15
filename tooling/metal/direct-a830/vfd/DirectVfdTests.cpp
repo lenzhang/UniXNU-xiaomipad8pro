@@ -598,9 +598,12 @@ void divisor_test()
             for (uint32_t v = 0; v < 3; ++v)
                 same(fetch(stream.final, memory.memory, v, instance).fetched_offset[0], 0u,
                      "constant offset");
-        // A constant step with a stride is refused.
+        // A constant step with Metal's layout stride still fetches once: the stream's stride is zero.
         state.buffers[0].stride = 16;
-        REQUIRE(refusal([&] { encode_vfd_stream(state); }).find("constant step") != std::string::npos);
+        const VfdStream strided = decoded(checked_encode(state));
+        same(strided.final.binding[0].stride, 0u, "a constant binding streams stride 0");
+        for (uint32_t v = 0; v < 3; ++v)
+            same(fetch(strided.final, memory.memory, v, 2).fetched_offset[0], 0u, "constant offset with a stride");
     }
     // A per-vertex binding with a base vertex reads from base + vertex.
     {
@@ -1065,7 +1068,7 @@ void refusal_test()
              s.buffers[0].step_function = StepFunction::Constant;
              s.buffers[0].byte_size = 12;
          },
-         "constant step"},
+         nullptr},
         {"per-instance step rate zero",
          [](VertexState& s) {
              s.buffers[0].step_function = StepFunction::PerInstance;
@@ -1092,9 +1095,9 @@ void refusal_test()
          "x component"},
         {"register past r31", [](VertexState& s) { s.attributes[0].shader_regid = 256; },
          "x component"},
-        {"mask of a missing component", [](VertexState& s) { s.attributes[0].used_mask = 0x8; },
-         "used_mask"},
-        {"empty mask", [](VertexState& s) { s.attributes[0].used_mask = 0x10; }, "used_mask"},
+        {"mask of a missing component is the shader's",
+         [](VertexState& s) { s.attributes[0].used_mask = 0x8; }, nullptr},
+        {"mask past four components", [](VertexState& s) { s.attributes[0].used_mask = 0x10; }, "used_mask"},
         {"narrow mask is fine",
          [](VertexState& s) { s.attributes[0].used_mask = 0x1; }, nullptr},
         {"two attributes on r0",
@@ -1787,6 +1790,53 @@ void print_table()
                   << format_info(VertexFormat(entry.raw)).hw_format << '\n';
 }
 
+// A VS that reads more components than its vertex format has (a float4 from RG32F or R8Unorm, a uint4 from
+// UInt2) keeps its write mask; the fetch gives 0 for missing y/z and 1 (1.0f for float formats) for w, as Turnip's
+// VFD_DEST_CNTL writemask = VS compmask does on the hardware (WindowServer, S36p39 gate: 1651 refusals).
+void missing_components_test()
+{
+    Memory memory;
+    VertexState state;
+    state.buffers[0] = vertex_buffer(0x100000, 3 * 16, 16);
+    state.attributes[0] = attribute(VertexFormat::Float2, 0, 0, 0);
+    state.attributes[0].used_mask = 0xf;
+    state.attributes[1] = attribute(VertexFormat::UCharNormalized, 8, 0, 4 * 2);
+    state.attributes[1].used_mask = 0xf;
+    state.attributes[2] = attribute(VertexFormat::UInt2, 0, 1, 4 * 4);
+    state.attributes[2].used_mask = 0xf;
+    state.buffers[1] = vertex_buffer(0x200000, 3 * 8, 8);
+    state.draws.push_back(triangle(3, 1));
+    std::vector<uint8_t> floats(48, 0), ints(24, 0);
+    for (uint32_t v = 0; v < 3; ++v) {
+        const float xy[2] = {1.5f + v, -2.0f - v};
+        std::memcpy(floats.data() + 16 * v, xy, 8);
+        floats[16 * v + 8] = uint8_t(51 * (v + 1));
+        const uint32_t uv[2] = {7 + v, 70 + v};
+        std::memcpy(ints.data() + 8 * v, uv, 8);
+    }
+    memory.add(0x100000, floats);
+    memory.add(0x200000, ints);
+    const VfdStream stream = decoded(checked_encode(state));
+    for (uint32_t slot = 0; slot < 3; ++slot)
+        same(stream.final.decode[slot].dest & 0xfu, 0xfu, "the write mask is the shader's");
+    const auto bits = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; };
+    for (uint32_t v = 0; v < 3; ++v) {
+        const FetchRecord r = fetch(stream.final, memory.memory, v);
+        same(r.regs[0], bits(1.5f + v), "RG32F x");
+        same(r.regs[1], bits(-2.0f - v), "RG32F y");
+        same(r.regs[2], 0u, "RG32F missing z reads 0");
+        same(r.regs[3], bits(1.0f), "RG32F missing w reads 1.0");
+        same(r.regs[8], bits(float(51 * (v + 1)) / 255.0f), "R8Unorm x");
+        same(r.regs[9], 0u, "R8Unorm missing y reads 0");
+        same(r.regs[10], 0u, "R8Unorm missing z reads 0");
+        same(r.regs[11], bits(1.0f), "R8Unorm missing w reads 1.0");
+        same(r.regs[16], 7 + v, "UInt2 x");
+        same(r.regs[17], 70 + v, "UInt2 y");
+        same(r.regs[18], 0u, "UInt2 missing z reads 0");
+        same(r.regs[19], 1u, "UInt2 missing w reads integer 1");
+    }
+}
+
 const struct {
     const char* name;
     void (*run)();
@@ -1797,6 +1847,7 @@ const struct {
     {"sweep", sweep_test},
     {"bgra", bgra_test},
     {"divisor", divisor_test},
+    {"missing-components", missing_components_test},
     {"sysvals", sysvals_test},
     {"stream-shape", stream_shape_test},
     {"indexed", indexed_test},
