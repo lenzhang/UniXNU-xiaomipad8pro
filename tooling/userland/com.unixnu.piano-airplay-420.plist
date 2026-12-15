@@ -7,6 +7,7 @@
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.unixnu.piano-airplay-420</string>
+  <key>Program</key><string>/bin/sh</string>
   <key>ProgramArguments</key>
   <array>
     <string>/bin/sh</string>
