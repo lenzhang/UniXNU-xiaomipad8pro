@@ -43,12 +43,26 @@ def airplay_plan():
     return dict(plan, units=[u for u in plan['units'] if u['name'] == UNIT])
 
 
+def staged_form(dest, source):
+    """What stage installs: the script byte for byte; the daemon with its /bin/sh wrapper named directly (stage.name_script:
+    the script's own #!/bin/sh shebang runs it), the form the BTM manifest audit requires of every shell-wrapper job."""
+    if dest != DAEMON_DEST:
+        return source.read_bytes()
+    job = plistlib.loads(source.read_bytes())
+    return dict(job, ProgramArguments=job['ProgramArguments'][1:])
+
+
 class AirPlay420Tests(unittest.TestCase):
+    def assertStaged(self, dest, source, data):
+        expected = staged_form(dest, source)
+        self.assertEqual(plistlib.loads(data) if isinstance(expected, dict) else data, expected, dest)
+
     def test_source_daemon_parses_and_runs_once(self):
         self.assertTrue(DAEMON.is_file() and not DAEMON.is_symlink())
         job = plistlib.loads(DAEMON.read_bytes())
         self.assertEqual(job['Label'], LABEL)
         self.assertEqual(job['ProgramArguments'], ['/bin/sh', SCRIPT_DEST])
+        self.assertNotIn('Program', job, 'a Program key keeps stage from naming the script (BTM manifest audit)')
         self.assertIs(job['RunAtLoad'], True)
         self.assertIs(job['LaunchOnlyOnce'], True)
         if Path('/usr/bin/plutil').exists():
@@ -90,7 +104,7 @@ class AirPlay420Tests(unittest.TestCase):
         expected_rows = []
         for dest, (source, mode, kind, label) in FILES.items():
             f, data = next((f, data) for f, data in built if f['dest'] == dest)
-            self.assertEqual(data, source.read_bytes())
+            self.assertStaged(dest, source, data)
             self.assertIsNone(f['cdhash'])
             self.assertFalse(f.get('slice_cdhashes'))
             staged = f'files/{UNIT}/{Path(dest).name}'
@@ -171,7 +185,7 @@ class AirPlay420Tests(unittest.TestCase):
                 for dest, (source, mode, _, _) in FILES.items():
                     installed = rig.root(dest)
                     self.assertFalse(installed.is_symlink())
-                    self.assertEqual(installed.read_bytes(), source.read_bytes())
+                    self.assertStaged(dest, source, installed.read_bytes())
                     self.assertEqual(stat.S_IMODE(installed.stat().st_mode), int(mode, 8))
                 manifest = tree['manifest.tsv'][0].decode().splitlines()[1:]
                 self.assertCountEqual((state / 'receipt.tsv').read_text().splitlines(), manifest)
