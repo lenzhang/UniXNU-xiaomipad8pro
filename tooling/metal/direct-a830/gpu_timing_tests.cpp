@@ -166,6 +166,13 @@ static void timed_submissions(std::span<const uint32_t> spirv)
     CHECK(timing::counter_frequency == 19'200'000);
     const auto tick = timing::mock_counter_now();
     CHECK(tick && timing::mock_counter_now() >= tick && timing::mach_seconds(last->host_end) > 0);
+    timing::EndpointRecords ordinary;
+    {
+        timing::Scope capture(ordinary);
+        const auto fence = engine.submit(batch);
+        CHECK(ordinary.first && !timing::timestamps(ordinary.first));
+        CHECK(engine.wait(fence) && timing::timestamps(ordinary.first));
+    }
 }
 
 static void composed_primary(std::span<const uint32_t> spirv, unsigned mode)

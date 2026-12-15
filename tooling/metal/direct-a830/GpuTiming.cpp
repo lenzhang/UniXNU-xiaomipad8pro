@@ -9,6 +9,7 @@
 #include <cstring>
 #include <mach/mach_time.h>
 #include <stdexcept>
+#include <utility>
 
 namespace piano::a830::detail::timing {
 
@@ -89,6 +90,22 @@ double correlated_seconds(ClockSample pair, uint64_t gpu_tick)
     const auto offset = forward < counter_period / 2 ? int64_t(forward)
                                                      : int64_t(forward) - int64_t(counter_period);
     return mach_seconds(pair.mach) + double(offset) / counter_frequency;
+}
+
+static thread_local EndpointRecords* active_endpoints;
+
+Scope::Scope(EndpointRecords& endpoints) noexcept
+    : previous(std::exchange(active_endpoints, &endpoints)) {}
+
+Scope::~Scope()
+{
+    active_endpoints = previous;
+}
+
+void record(const TimedSubmission& submission) noexcept
+{
+    if (active_endpoints)
+        active_endpoints->append(submission);
 }
 
 namespace {

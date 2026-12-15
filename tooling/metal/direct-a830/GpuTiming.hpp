@@ -38,13 +38,16 @@ struct SubmitTiming {
     uint64_t host_end = 0;
     std::atomic<bool> completed{false};
 };
+struct SubmissionTimes {
+    uint64_t begin, end, host_end;
+};
 struct TimedSubmission {
     Fence fence;
     std::shared_ptr<SubmitTiming> timing;
     unsigned logical = 0;
-};
-struct SubmissionTimes {
-    uint64_t begin, end, host_end;
+    std::optional<SubmissionTimes> retired;
+
+    explicit operator bool() const noexcept { return bool(timing) || retired.has_value(); }
 };
 
 // A timed fence keeps its endpoint record alive after the engine ring slot is
@@ -59,13 +62,27 @@ struct EndpointRecords {
 
     void append(const TimedSubmission& submission) noexcept
     {
-        if (!submission.timing || !(submission.timing->active & (1u << submission.logical)))
+        if (!submission || (submission.timing && !(submission.timing->active & (1u << submission.logical))))
             return;
-        if (!first.timing)
+        if (!first)
             first = submission;
         last = submission;
     }
 };
+
+// A worker binds the active Metal buffer while executing synchronous tasks.
+class Scope {
+public:
+    explicit Scope(EndpointRecords&) noexcept;
+    ~Scope();
+    Scope(const Scope&) = delete;
+    Scope& operator=(const Scope&) = delete;
+
+private:
+    EndpointRecords* previous;
+};
+void record(const TimedSubmission&) noexcept;
+
 
 struct Shader {
     uint64_t hash;

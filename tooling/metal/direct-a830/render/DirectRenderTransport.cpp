@@ -3,6 +3,7 @@
 
 #include "AdrenoPM4.h"
 #include "../pm4.hpp"
+#include "../GpuTiming.hpp"
 
 #include <libkern/OSCacheControl.h>
 #include <algorithm>
@@ -263,13 +264,26 @@ void verify_pm4(std::span<const uint32_t> words)
         throw std::logic_error("invalid direct render PM4 packet or header parity");
 }
 
-void finish_chunk(Chunk& chunk, const Memory& memory, const Access& primary, uint32_t words)
+void Device::finish_chunk(Chunk& chunk, std::span<const uint32_t> words)
 {
+    namespace timing = a830::detail::timing;
+    constexpr size_t sample_bytes = 2 * sizeof(uint64_t);
+    const size_t sample_offset = (words.size_bytes() + timing::endpoint_words * sizeof(uint32_t) + 63) & ~size_t(63);
+    // Keep samples outside the executed IB in the same BO, under the same
+    // lifetime and manifest entry. This also fits a full manifest.
+    auto primary = allocate(sample_offset + sample_bytes, {}, {}, false, 0, true);
+    std::vector<uint32_t> instrumented;
+    if (!timing::instrument_endpoints({primary->address + sample_offset, sample_bytes},
+                                      words, {}, 0xfffff, instrumented))
+        throw std::logic_error("render GPU endpoint stream exceeds the indirect buffer capacity");
+    std::memcpy(primary->cpu, instrumented.data(), instrumented.size() * sizeof(uint32_t));
+    chunk.timestamps = primary->cpu + sample_offset;
+    chunk.accesses.push_back({primary, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite});
     auto& wire = chunk.wire;
-    const auto& first = *primary.allocation;
-    wire.base.buffers[wire.base.buffer_count++] = {first.handle, first.address, uint64_t(words) * 4};
-    const bool has_manifest = memory.params.flags & NativeAdrenoParamsSubmitManifest;
-    const bool tagged = has_manifest && (memory.params.flags & NativeAdrenoParamsSubmitManifestSeed);
+    const auto& first = *primary;
+    wire.base.buffers[wire.base.buffer_count++] = {first.handle, first.address, instrumented.size() * sizeof(uint32_t)};
+    const bool has_manifest = memory->params.flags & NativeAdrenoParamsSubmitManifest;
+    const bool tagged = has_manifest && (memory->params.flags & NativeAdrenoParamsSubmitManifestSeed);
     if (has_manifest)
         wire.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete |
                               (tagged ? NativeAdrenoManifestFlagHasCpuTags : 0u);
@@ -321,6 +335,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
         }
         if (chunk.overflow)
             std::memset(chunk.overflow->cpu, 0, tiler::vsc_overflow_bytes);
+        std::memset(chunk.timestamps, 0xff, 2 * sizeof(uint64_t));
         flush_imports(chunk, false);
         __asm__ volatile("dmb oshst" ::: "memory");
         NativeAdrenoAbiSubmitReply result{};
@@ -358,6 +373,9 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
             throw;
         }
         retire_pending();
+        std::array<uint64_t, 2> ticks;
+        std::memcpy(ticks.data(), chunk.timestamps, sizeof(ticks));
+        a830::detail::timing::record({.retired = {{ticks[0], ticks[1], 0}}});
         if (chunk.overflow) {
             std::array<uint32_t, 2> overflow;
             std::memcpy(overflow.data(), chunk.overflow->cpu, sizeof(overflow));
