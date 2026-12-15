@@ -152,14 +152,17 @@ def probe(now, dock="700", dock_etime="20:00", ws="169", ws_etime="02:00:00", ru
     return "\n".join(lines) + "\n"
 
 
-def logshow(events, ips="0", ips_rc="0", rc="0", corrupt=False, unfinished=False):
-    text = "".join(json.dumps(e) + "\n" for e in events)
-    if not unfinished:
-        text += json.dumps({"count": len(events), "finished": 1}) + "\n"
-    sha = hashlib.sha256(text.encode()).hexdigest()
-    payload = base64.b64encode(gzip.compress((text[:-5] if corrupt else text).encode())).decode()
-    return (f"ips_rc={ips_rc}\nws_ips={ips}\nlogshow_rc={rc}\nsha={sha}\nlines={len(text.splitlines())}\n\n"
-            f"== data\n{payload}\n== end\n")
+def logshow(events, ips="0", ips_rc="0", rc="0", corrupt=False, unfinished=False, cap=G["TRANSFER_CAP"]):
+    """The tablet's answer to the log show read: counts over the whole read, the known-positive lines and the head."""
+    lines = [json.dumps(e) for e in events] + ([] if unfinished else [json.dumps({"count": len(events), "finished": 1})])
+    kp = [l for l in lines if MARK in l][:10] + [l for l in lines if G["KNOWN_POSITIVE"] in l][:cap]
+    parts = {"kp": "".join(l + "\n" for l in kp), "head": "".join(l + "\n" for l in lines[:cap])}
+    meta = [f"ips_rc={ips_rc}", f"ws_ips={ips}", f"logshow_rc={rc}", f"lines={len(lines)}", f"trailer={lines[-1] if lines else ''}"]
+    meta += [f"hits_{name}={sum(text in l for l in lines)}" for name, _, _, text in G["PATTERNS"]]
+    meta += [f"sha_{k}={hashlib.sha256(v.encode()).hexdigest()} {len(v.splitlines())}" for k, v in parts.items()]
+    body = "".join(f"== {k}\n" + base64.b64encode(gzip.compress((v[:-5] if corrupt and v else v).encode())).decode() + "\n"
+                   for k, v in parts.items())
+    return "\n".join(meta) + "\nerr=\n" + body + "== end\n"
 
 
 class FakeTransport:
@@ -175,10 +178,11 @@ class FakeTransport:
 
 
 class Flow(unittest.TestCase):
-    def run_gate(self, transport, since="now"):
+    def run_gate(self, transport, since="now", cap=G["TRANSFER_CAP"]):
         slept = []
         with tempfile.TemporaryDirectory() as tmp:
-            status, why, result = G["gate"](transport, 300, Path(tmp), since=since, sleep=slept.append, nonce="0123456789ab")
+            status, why, result = G["gate"](transport, 300, Path(tmp), since=since, sleep=slept.append, nonce="0123456789ab",
+                                            transfer_cap=cap)
             self.assertTrue((Path(tmp) / "ws-direct-gate.log").is_file())
         return status, why, result, slept
 
@@ -194,6 +198,23 @@ class Flow(unittest.TestCase):
 
     def test_failing_desktop_fails(self):
         self.assertEqual(self.run_gate(FakeTransport([DISPLAY, MARKER] + FAILING))[0], "FAIL")
+
+    def test_large_read_counts_on_the_tablet(self):
+        # pad1 S36p38 12-15: 1.8 M matching events. Only the head and the known-positives are sent; the counts are the
+        # tablet's over every line, the known-positives still come from their own whole section (they sit at the end here).
+        flood = [ev(10 + i * 0.01, "ControlCenter", 10308, "unable to create texture: [96, 64, 1], 253, 3",
+                    "com.apple.renderbox", "error") for i in range(50)]
+        transport = FakeTransport(flood + [DISPLAY, MARKER], cap=8)
+        status, why, result, _ = self.run_gate(transport, cap=8)
+        self.assertEqual(status, "FAIL", why)
+        self.assertEqual(result["counts"]["renderbox-texture"], 50)
+        self.assertEqual((result["display"], result["markers"]), (1, 1))
+        self.assertEqual(result["events"], (52, False))
+        # Only events the predicate matched reach the file: a clean desktop's are the known-positives.
+        clean = FakeTransport([DISPLAY] * 20 + [MARKER], cap=8)
+        self.assertEqual(self.run_gate(clean, cap=8)[0], "PASS")
+        no_marker = FakeTransport(flood + [DISPLAY], cap=8)
+        self.assertEqual(self.run_gate(no_marker, cap=8)[0], "VOID")
 
     def test_window_starts_at_the_event_not_before(self):
         # review P1 1: --since now starts at this run's first read, not at an old Dock's start.

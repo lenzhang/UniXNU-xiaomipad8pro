@@ -70,6 +70,7 @@ TAG = "piano-ws-direct-gate"
 MIN_DESKTOP_S = 300
 MAX_WINDOW_S = 900
 SPINNER_MAX_PCT = 10.0
+TRANSFER_CAP = 20000   # ndjson lines sent whole; beyond it the tablet counts and the head gives the samples
 ETIME = re.compile(r"^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)$")
 MAPPED = re.compile(r"/NativeAdrenoMetal\.bundle/Contents/MacOS/(NativeAdrenoMetal|libpiano_a830_direct\.dylib|libvulkan_freedreno\.dylib)$")
 RESIDENCY = re.compile(r"\b(imports|import-bytes|window)=(\d+)")
@@ -299,7 +300,7 @@ def compare(first, last, spinners_first, spinners_last, mapped_first, mapped_las
 
 
 def gate(transport, min_desktop_s, out, since="dock", sleep=time.sleep, nonce=None, max_window_s=MAX_WINDOW_S,
-         spinner_max_pct=SPINNER_MAX_PCT):
+         spinner_max_pct=SPINNER_MAX_PCT, transfer_cap=TRANSFER_CAP):
     """Run the gate through transport.settled(what, command, timeout, sudo) -> (code, output, tries, host_now)."""
     nonce = nonce or secrets.token_hex(6)
     marker = f"{TAG} mark {nonce}"
@@ -342,33 +343,58 @@ def gate(transport, min_desktop_s, out, since="dock", sleep=time.sleep, nonce=No
     tmp = f"/private/var/tmp/{TAG}-{nonce}"
     stamp = lambda epoch: f'"$(date -r {epoch} "+%Y-%m-%d %H:%M:%S")"'
     pred = predicate(marker).replace("'", "")
+    # A broken desktop logs millions of matching events (pad1 S36p38 12-15: 1.8 M in 10 min, 42 MB compressed, 13 GB
+    # in the host's json parse). Sent whole: the known-positive lines and the first --transfer-cap lines. Counted on the
+    # tablet over the whole read: every line per failure text (the predicate already applied each pattern's scope).
+    hits = "; ".join(f'echo "hits_{name}=$(grep -c -F \'{text}\' {tmp}.ndjson)"' for name, _, _, text in PATTERNS)
     command = (f"d=/Library/Logs/DiagnosticReports; [ -d $d ] && find $d -name 'WindowServer*.ips' -newermt {stamp(start)} "
                f"> {tmp}.ips 2>/dev/null; echo \"ips_rc=$?\"; echo \"ws_ips=$(grep -c . {tmp}.ips 2>/dev/null)\"; "
                f"/usr/bin/log show --info --style ndjson --start {stamp(start)} --end {stamp(end + 1)} "
                f"--predicate '{pred}' > {tmp}.ndjson 2>{tmp}.err; echo \"logshow_rc=$?\"; "
-               f"echo \"sha=$(shasum -a 256 < {tmp}.ndjson | cut -c1-64)\"; echo \"lines=$(wc -l < {tmp}.ndjson | tr -d ' ')\"; "
-               f"head -c 300 {tmp}.err | tr '\\n' ' ' | sed 's/^/err=/'; echo; echo '== data'; gzip -c {tmp}.ndjson | base64; "
-               f"echo '== end'; rm -f {tmp}.ndjson {tmp}.err {tmp}.ips")
-    code, output = read("log show", command, 600)
-    head, _, rest = output.partition("\n== data\n")
-    data, _, _ = rest.partition("\n== end")
+               f"echo \"lines=$(wc -l < {tmp}.ndjson | tr -d ' ')\"; tail -n 1 {tmp}.ndjson | sed 's/^/trailer=/'; {hits}; "
+               f"{{ grep -F -e '{marker}' {tmp}.ndjson | head -n 10; grep -F -e '{KNOWN_POSITIVE}' {tmp}.ndjson | head -n {transfer_cap}; }} > {tmp}.kp; "
+               f"head -n {transfer_cap} {tmp}.ndjson > {tmp}.head; "
+               f"for f in kp head; do echo \"sha_$f=$(shasum -a 256 < {tmp}.$f | cut -c1-64) $(wc -l < {tmp}.$f | tr -d ' ')\"; done; "
+               f"head -c 300 {tmp}.err | tr '\\n' ' ' | sed 's/^/err=/'; echo; "
+               f"for f in kp head; do echo \"== $f\"; gzip -c {tmp}.$f | base64; done; "
+               f"echo '== end'; rm -f {tmp}.ndjson {tmp}.err {tmp}.ips {tmp}.kp {tmp}.head")
+    code, output = read("log show", command, 900)
+    head, _, rest = output.partition("\n== kp\n")
+    kp_data, _, rest = rest.partition("\n== head\n")
+    head_data, _, _ = rest.partition("\n== end")
     meta = facts(head)[0]
     if code != 0 or meta.get("logshow_rc") != "0" or "== end" not in rest:
         return "VOID", f"log show failed (exit {code}, rc {meta.get('logshow_rc')}, {meta.get('err', '')[:160]})", None
+    parts = {}
+    for name, data in (("kp", kp_data), ("head", head_data)):
+        try:
+            text = gzip.decompress(base64.b64decode(data)).decode()
+        except (ValueError, OSError, EOFError) as error:
+            return "VOID", f"the log transfer ({name}) did not decode: {error}", None
+        if f"{hashlib.sha256(text.encode()).hexdigest()} {len(text.splitlines())}" != meta.get(f"sha_{name}"):
+            return "VOID", f"the log transfer ({name}) is incomplete (sha256/line count differ from the tablet's)", None
+        parts[name] = text
     try:
-        text = gzip.decompress(base64.b64decode(data)).decode()
-    except (ValueError, OSError, EOFError) as error:
-        return "VOID", f"the log transfer did not decode: {error}", None
-    if hashlib.sha256(text.encode()).hexdigest() != meta.get("sha") or str(len(text.splitlines())) != meta.get("lines"):
-        return "VOID", "the log transfer is incomplete (sha256/line count differ from the tablet's)", None
-    events, trailer = parse_ndjson(text)
-    if not trailer or not trailer.get("finished") or trailer.get("count") != len(events):
-        return "VOID", f"log show did not finish its read ({trailer}, {len(events)} events)", None
+        trailer = json.loads(meta.get("trailer", ""))
+        lines = int(meta.get("lines", ""))
+    except ValueError:
+        trailer, lines = None, -1
+    if not isinstance(trailer, dict) or not trailer.get("finished") or trailer.get("count") != lines - 1:
+        return "VOID", f"log show did not finish its read (trailer {meta.get('trailer', '')[:80]!r}, {lines} lines)", None
+    whole = lines <= transfer_cap
+    events, _ = parse_ndjson(parts["head"])
+    graded = count(events, marker, first["boot"], start, end + 1)
+    positives = count(parse_ndjson(parts["kp"])[0], marker, first["boot"], start, end + 1)
+    graded["display"], graded["markers"] = positives["display"], positives["markers"]
+    if not whole:   # the head holds the samples; the counts are the tablet's over every line
+        graded["counts"] = Counter({name: int(meta.get(f"hits_{name}", "0") or 0) for name, _, _, _ in PATTERNS})
+        if any(not meta.get(f"hits_{name}", "").isdigit() for name, _, _, _ in PATTERNS):
+            return "VOID", "the tablet's failure counts were not read", None
+    graded["events"] = (trailer["count"], whole)
     if meta.get("ips_rc") != "0" or not meta.get("ws_ips", "").isdigit():
         ws["void"].append("the crash report scan failed")
     elif int(meta["ws_ips"]):
         ws["fail"].append(f"WindowServer crash reports in the window={meta['ws_ips']}")
-    graded = count(events, marker, first["boot"], start, end + 1)
     graded["direct_bytes"] = [f"{sha} {path}" for sha, path in mapped_last]
     graded["residency"] = (residency(first), residency(last))
     graded["spinners"] = ws["spinners"]
@@ -388,6 +414,9 @@ def report(status, why, graded, out):
         for name, _, _, _ in PATTERNS:
             lines.append(f"  {name}={graded['counts'][name]}" + "".join(f"\n    {s}" for s in graded["samples"][name]))
         lines.append(f"  known-positive {KNOWN_POSITIVE}={graded['display']} marker={graded['markers']} stale={graded['stale']}")
+        if graded.get("events"):
+            total, whole = graded["events"]
+            lines.append(f"  events read {total}" + ("" if whole else f" (counts by the tablet; samples from the first {TRANSFER_CAP})"))
         lines += [f"  direct bytes {entry}" for entry in graded.get("direct_bytes", [])]
         if graded.get("residency"):
             lines.append(f"  WindowServer residency first {graded['residency'][0]} last {graded['residency'][1]}")
