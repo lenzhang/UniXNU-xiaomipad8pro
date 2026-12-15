@@ -105,6 +105,27 @@ static void endpoints()
     CHECK(encoded.empty());
     CHECK(!timing::instrument_endpoints({memory.address, 15}, primary, preamble, 4096, encoded));
     CHECK(!timing::instrument_endpoints({memory.address + 4, 16}, primary, preamble, 4096, encoded));
+
+    // Endpoint wrapping preserves every profiler packet and sample, adding
+    // only its two independent destinations and the final visibility wait.
+    timing::Batch profile;
+    profile.shaders.resize(1);
+    std::vector<uint32_t> profiled;
+    constexpr GpuRange profileMemory{memory.address + 4096, 4096};
+    CHECK(timing::instrument(1, profileMemory, primary, preamble, 4096, profiled, profile));
+    CHECK(timing::instrument_endpoints(memory, profiled, preamble, 4096, encoded));
+    stream = encoded;
+    decoded.clear();
+    while (!stream.empty())
+        CHECK(read_packet(stream, decoded.emplace_back()));
+    size_t reads = 0, storeWaits = 0;
+    for (const auto& packet : decoded) {
+        reads += !packet.register_write && packet.id == CP_REG_TO_MEM;
+        storeWaits += !packet.register_write && packet.id == CP_WAIT_MEM_WRITES;
+    }
+    CHECK(reads == profile.points.size() + 2 && storeWaits == 2);
+    CHECK(decoded.front().id == CP_THREAD_CONTROL && decoded[1].id == CP_REG_TO_MEM);
+    CHECK(decoded[decoded.size() - 2].id == CP_REG_TO_MEM && decoded.back().id == CP_WAIT_MEM_WRITES);
 }
 
 static void timed_submissions(std::span<const uint32_t> spirv)
