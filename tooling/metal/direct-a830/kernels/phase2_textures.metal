@@ -73,3 +73,12 @@ kernel void phase2_texture_int(
     if (xy.x < data.get_width() && xy.y < data.get_height())
         data.write(data.read(xy) - int4(9), xy);
 }
+
+kernel void phase2_volume(texture3d<float> volume [[texture(0)]],
+                          texturecube<float> sky [[texture(1)]],
+                          texture2d_array<float, access::write> layers [[texture(2)]],
+                          sampler s [[sampler(0)]])
+{
+    float4 v = volume.sample(s, float3(0.5f), level(1.0f));
+    layers.write(v + sky.sample(s, float3(1, 0, 0)), uint2(0), 1);
+}
