@@ -86,6 +86,8 @@ struct Attachment {
     Surface resolve;
     std::array<uint32_t, 4> clear{}; // Native RB_RESOLVE_CLEAR_COLOR, in RGBA order.
     uint8_t clear_mask = 15;
+    uint8_t store_mask = 3, resolve_mask = 3; // Z24S8 depth and stencil bits.
+    Surface stencil_resolve;
 };
 
 struct RenderPass {
