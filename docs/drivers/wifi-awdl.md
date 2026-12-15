@@ -1,24 +1,25 @@
-# AWDL on PianoWifi: milestone M0, the `awdl0` control plane
+# AWDL on PianoWifi, milestone M1 discovery
 
-Status: M0 is host-built and host-tested; no tablet run yet (the RAM boot with `piano-wifi-awdl=1` is the next gate).
-Design authority: the AWDL port design analysis of 2026-12-15 (kept with the maintainer's host-check notes; sections 1, 2.1, 2.3, 3, 4 and the M0 definition in 4c).
-M1 (on-air discovery: P2P_DEVICE vdev, ROC, PSF/MIF, MO RX) and M2 (unicast data, 5 GHz escalation, BT channel-6 clamp) are not here.
+M0 supplied the `awdl0` control plane. M1 connects it to discovery on the level 8 radio.
+The evidence so far is from host tests, native builds and a local 27.3 kernel collection link.
+RF behavior, real discovery and en0 throughput still require a RAM boot.
+Off-channel data, channel escalation and the Bluetooth coexistence clamp belong to M2.
 
 ## Why
 
 Stock `wifip2pd`/`sharingd`/`mDNSResponder` on macOS 27.3 need a BSD interface `awdl0` that is an Apple80211 *virtual interface*
 (`IO80211VirtualInterfaceRole = "AirLink"`, not `"AWDL"`: `IO80211SkywalkInterface::setInterfaceRole`, role 6) with the IOUC event pipe.
 Without it `sharingd` logs `Failed to initialize nw_interface, defaulting to loopback` (the pad1 AirDrop capture of 2026-12-13).
-M0 brings that control plane up with a loopback RF stub: it answers the daemons, posts the sync-state and channel-sequence events, and sends nothing on the air.
+The control plane answers the daemons and posts sync-state and channel-sequence events. M1 also posts received Action frames through the same pipe.
 
 ## Switch
 
 | boot-arg | default | meaning |
 | --- | --- | --- |
-| `piano-wifi-awdl=1` | `0` | `PianoWifi80211::start` spawns the `awdl0` controller (a child of en0's controller); en0 advertises `CARD_CAPABILITIES` bit 32 and answers IOC 94/95/450. With `0` nothing below exists and en0 is byte for byte as before. |
+| `piano-wifi-awdl=1` | `0` | `PianoWifi80211::start` spawns the `awdl0` controller (a child of en0's controller). With discovery enabled, en0 advertises `CARD_CAPABILITIES` bit 32 and answers IOC 94/95/450. The default preserves en0’s existing command bytes. |
 | `piano-wifi-awdl-name=0` | `1` | diagnostic: leave `awdl0`'s BSD name to InterfaceNamer instead of preassigning `awdl0` (unit 0, prefix `awdl`) before registration. |
 
-Both are `B` rows (kept on the line) in `tooling/k27/args-governed-defaults.txt`. No new kext: the code is compiled into `PianoWifiEthernet` (`configs/k27-native-kexts.txt`).
+Both are `B` rows (kept on the line) in `tooling/k27/args-governed-defaults.txt`. `PianoWifiEthernet` owns the interface and the user client. `PianoWifi` owns the radio, including the two C engines. The default path skips the AWDL controller, DMA pool, worker scheduling and extra firmware commands.
 
 ## Files
 
@@ -28,10 +29,13 @@ Both are `B` rows (kept on the line) in `tooling/k27/args-governed-defaults.txt`
 | `package/PianoWifi/WifiAwdlCore.h` | the ~55 AWDL/P2P IOCTL dispatcher, EV 46/48/195 formatters, D2D-v1 -> AWDL TLV re-compressor, node-presence tracker (adapted copy, UniXNU-sheng `25d8b33`) |
 | `package/PianoWifi/WifiAwdlIoucRing.h` | the 48-byte IO80211 event-pipe record writer, 64 KiB ring + 16 KiB state (verbatim copy, UniXNU-sheng `25d8b33`) |
 | `package/PianoWifi/PianoWifiAwdlAbi.h` | our own small ABI the core needs (channel helpers, status structs); replaces `nw_abi.h`, which has no licence header and is not used |
-| `package/PianoWifi/awdl/nw_awdl_proto.{h,c}`, `nw_p2p_awdl.{h,c}` | the protocol and P2P/ROC engines (verbatim copies, Ath12kWifi `9f32a5e`); compiled and linked into the kext (`-fapple-kext`, `signed-integer-overflow` sanitizer off for `nw_*` so no new ubsan import) and host-compiled with `-Wall -Wextra -Werror` + ASan/UBSan, but no entry point is called in M0 (they are M1's); `tooling/k27/kext-shim/errno.h` maps the verbatim `<errno.h>` onto xnu's `<sys/errno.h>` |
+| `package/PianoWifi/awdl/nw_awdl_proto.{h,c}`, `nw_p2p_awdl.{h,c}` | Protocol and P2P/ROC engines from M0, unchanged copies of Ath12kWifi `9f32a5e` |
+| `package/PianoWifi/WifiAwdlEngine.h` | Channel selection, vdev and ROC lifecycle, PSF/MIF scheduling, Action frame TX/RX, peer state and HTT filter updates |
+| `package/PianoWifi/PianoWifiAwdlRadio.h`, `PianoWifi.cpp` | Settings, callback lifetime, radio worker, power changes and en0 arbitration |
+| `package/PianoWifi/WifiWmi.h`, `WifiHw.h`, `WifiDmaLayout.h`, `WifiHtt.h`, `WifiDp.h` | Command fields, DMA pool, RXDMA and monitor status |
 | `tooling/k27/sync-ionetworkinterface-188.py` | derives the IONetworkingFamily-188 form of `IONetworkInterface.h` into `out/native-kexts/PianoWifiEthernet/inc-net-188` (ahead of the SDK in `-I`) |
 | `tooling/k27/check-kext-vtable-slots.py` | host-side vtable slot count of the new classes (346 / 400) |
-| `package/PianoWifi/tests/awdl_core_host.cpp`, `awdl_ring_host.cpp`, `apple80211_host.cpp` (`testAwdlParentHooks`) | host tests (ASan/UBSan) |
+| `package/PianoWifi/tests/awdl_core_host.cpp`, `awdl_ring_host.cpp`, `awdl_engine_host.cpp`, `dp_host.cpp`, `dma_layout_host.cpp`, `wmi_host.cpp`, `apple80211_host.cpp` (`testAwdlParentHooks`) | host tests (ASan/UBSan) |
 
 NOTICE entries (repo + commit) are in `package/PianoWifi/NOTICE` and the root `NOTICE.md`.
 
@@ -56,17 +60,48 @@ NOTICE entries (repo + commit) are in `package/PianoWifi/NOTICE` and the root `N
 
 `clientMemoryForType(1)` is the 64 KiB ring (mapped read-only), `(2)` the 16 KiB state page (read-write) whose first words are `{read_offset, write_offset}` (`sheng_awdl_iouc_ring_state`; the writer refuses a corrupted reader offset). Records are the 48-byte `IOUCMetadata` + payload (`WifiAwdlIoucRing.h`). A record is written only while a client is open.
 
-## The loopback RF stub
+## Discovery on the Wi-Fi worker
 
-`PianoWifiAwdl::request` runs `sheng_awdl_handle_ioctl` under one lock with the stub's ops (`stubConfigure`, `stubSetChanseq`, `stubStatus`, ...). `AWDL_SYNC_ENABLED` (IOC 117, 12 B, enabled at +8) sets the flag, brings the link up, posts **EV 46** (sync state 2/0) and then **EV 195** (channel sequence). IOC 129 stores the 16-slot sequence and posts EV 195. IOC 120/119/151 (service TLVs) are stored and re-compressed; `tx_action` is a no-op. `IOC 415 POST_PRESENCE_DONE` feeds the node tracker whose events become `ifnet_notice_node_presence/absence` (AF_LINK `sockaddr_dl`); with no peers (M0) nothing is announced. No WMI, HTT, DP or vdev call, no P2P_DEVICE vdev, no ROC. The country is `XX` (all three social channels) until M1 wires the regulatory snapshot.
+IOC 117 enables sync. IOC 129 supplies the 16-slot channel sequence, 155 the election counter and metric, and 119/120 the discovery TLVs.
+The controller submits bounded copies and wakes the worker. Only the worker touches WMI, HTT, the protocol state and the DMA rings.
+It snapshots status under the settings lock and releases that lock before calling the controller.
+Stop disables the pipe, releases the async reference under the writer lock, then waits for outstanding callbacks with the writer lock released.
+
+The worker creates vdev 1 as STA / P2P_DEVICE. A 64 TU slot can request one passive visit of 16–56 ms on social channel 6, 44 or 149 when allowed by the current channel list.
+A connection with recent traffic gets shorter visits. Bulk traffic, connection probes, authentication, joins, background scans and power transitions take priority.
+Active scheduling uses monotonic microseconds with waits capped at 4 ms. A power transition wakes the worker and waits up to 45 ms for quiescence.
+If the transport stalls, the worker keeps the shutdown request pending and logs a timeout.
+
+Every FOREIGN_CHAN notification reinstalls the Action and Action No-Ack filters on both radios and both monitor status rings.
+A cancel, exit, terminal event or timeout restores the en0 data and BAR filters with RXMON disabled and clears the status filters.
+A busy transport resumes at the unsent command. A new visit waits for the restore to finish.
+
+The protocol builders write PSF and MIF frames into four dedicated 2 KiB DMA buffers. Each WMI management command supplies the ROC frequency and up to 64 inline bytes.
+Only the matching completion frees a slot while the radio is live. WMI management RX and RXDMA Monitor Other (MO) feed the same Action classifier and duplicate filter.
+The worker checks the RXDMA address, cookie, descriptor, padding and length before reading a payload. It returns buffers and WBM links even outside a visit.
+Accepted frames update election, sync and peer state. The IOUC receives EV 48 with the Action body and peer metadata. EV 46 and 195 report sync and sequence changes.
 
 ## Header sync (IONetworkingFamily-188)
 
-27.3's `IONetworkInterface` uses reserved slots 5..10 for `configureOutputPullModel`, `configureInputPacketPolling`, `reportDataTransferRates`, `dequeueOutputPackets`, `dequeueOutputPacketsWithServiceClass`, `enqueueInputPacket` (vtable slots 319..324 of `IOEthernetInterface`; read from `kc273-mac17j.bin`: its exports are `_RESERVEDIONetworkInterface11..15` only). The SDK's public header leaves them reserved-unused, so a subclass's vtable named five-to-ten stubs the collection does not define. `sync-ionetworkinterface-188.py` rewrites exactly those six declarations into an out-of-tree copy; the SDK is untouched. After the build, the object must name only `_RESERVEDIONetworkInterface11..15` and its vtables must have 346 / 400 slots (`build-native-piano-wifi-ethernet.sh` checks both). `tooling/k27/kext/PianoWifiEthernet.json` carries the two `extra_vtables` for the KC link's slot-by-slot check (`ignore_slots` `[16]` on the controller as for `PianoWifiEthernet`; the interface's slot 16 is the same `OSMetaClassBase::Dispatch` and may need the same entry if the link reports it).
+The 27.3 version of `IONetworkInterface` uses reserved slots 5–10 for `configureOutputPullModel`, `configureInputPacketPolling`, `reportDataTransferRates`, `dequeueOutputPackets`, `dequeueOutputPacketsWithServiceClass` and `enqueueInputPacket`.
+These occupy slots 319–324 in `IOEthernetInterface`. The collection exports reserved methods 11–15 only.
+`sync-ionetworkinterface-188.py` updates those six declarations in a generated header, leaving the SDK untouched.
+The Ethernet build checks that the object refers only to reserved methods 11–15 and has the expected 346 and 400 slots.
+`tooling/k27/kext/PianoWifiEthernet.json` requests both extra vtable comparisons.
+The 27.3 link identified slot 16 as `OSMetaClassBase::_RESERVEDOSMetaClassBase3` in the source kernel and `OSMetaClassBase::Dispatch(IORPC)` in the stock base.
+The interface uses the controllers’ existing slot 16 exception. All other slots remain in the comparison.
 
-## Host gates (all in `tooling/k27/build-native-piano-wifi-ethernet.sh`)
+## Host gates
 
-`apple80211_host`, `awdl_core_host`, `awdl_ring_host` (ASan/UBSan, `-Wall -Wextra -Werror`); the kext with `-fapple-kext` (`build-native-kext.py`); `check-kext-stack.py` <= 4096 B for the new entries (largest 1744 B); vtable slots; the reserved-slot check; and `check-kext-imports.py` against the 27.3 collection (`K27_KERNEL=kc273-mac17j.bin`): the new imports (`_ifnet_set_eflags`, `_ifnet_eflags`, `_ifnet_notice_node_presence`, `_ifnet_notice_node_absence`, `IOUserClient::sendAsyncResult64`/`releaseAsyncReference64`, `IOBufferMemoryDescriptor`, `_clock_get_calendar_microtime`) all resolve; the four unresolved names (`_IOMalloc_internal`, `_KHEAP_*`, `___ubsan_handle_add_overflow_minimal`) are the same as before M0.
+Run `tooling/k27/build-native-piano-wifi.sh` and `tooling/k27/build-native-piano-wifi-ethernet.sh` with the matching kernel and SDK.
+These run the host fixtures, compile the native objects, check stack and imports, and check the interface and controller vtable lengths.
+The discovery fixtures use ASan, UBSan and `-Wall -Wextra -Werror`.
+For each prospective RAM boot, check the actual image’s `build-kc.log` for both lines. A successful link alone does not enforce them.
+
+```text
+vtable check PianoWifiAwdlInterface vs IOEthernetInterface: 0 problem slots
+vtable check PianoWifiAwdl vs IOEthernetController: 0 problem slots
+```
 
 ## M0 pass criteria on a tablet (REA section 4c), single RAM boot with `piano-wifi-awdl=1`
 
@@ -76,4 +111,11 @@ NOTICE entries (repo + commit) are in `package/PianoWifi/NOTICE` and the root `N
 4. `wifip2pd` maps the pipe (selectors 2, 3, 5=1), sends IOC 117, 129, 120 without error (the kernel log line `awdl0 user client: selector ...` shows each first selector and every failure).
 5. `sharingd` creates its `nw_interface` on `awdl0` (no `NetworkError Code=1` / loopback fallback).
 
-Not verified on hardware yet (to read from that boot): the exact `ifnet_set_eflags` verdict (logged), whether InterfaceNamer keeps the preassigned `awdl0`, the payload shape of EV 46/195 beyond the core's (a state word / empty), the AF_LINK form of `ifnet_notice_node_presence`, and the KC link's vtable check for the interface.
+The RAM boot still needs to establish the exact `ifnet_set_eflags` verdict (logged), whether InterfaceNamer keeps the preassigned `awdl0`, the payload shape of EV 46/195 beyond the core's (a state word / empty), and the AF_LINK form of `ifnet_notice_node_presence`.
+
+## M1 checks for the RAM boot
+
+1. Verify RF visits and actual PSF/MIF transmission and reception, including the EV 48 payload seen by the daemon.
+2. Verify on hardware in the RAM boot whether the WCN7860 requires a monitor vdev. No monitor vdev is assumed. Compare the pass-end MO status count with the candidate and accepted payload counts.
+3. Check that a nearby device appears in the AirDrop sheet. M1 covers discovery only.
+4. Compare en0 throughput and association with the switch off and on. Exercise scan, rejoin, radio toggle, sleep and wake during a visit and verify the filter restore and quiesce timing.
