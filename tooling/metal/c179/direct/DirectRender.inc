@@ -344,6 +344,84 @@ static PassHandle makeRenderPass(id<MTLDevice> device, MTLRenderPassDescriptor* 
 }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { [self setSampler:s index:i stage:0]; }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { [self setSampler:s index:i stage:1]; }
+- (void)setFragmentTexture:(id<MTLTexture>)texture atTextureIndex:(NSUInteger)textureIndex
+              samplerState:(id<MTLSamplerState>)sampler atSamplerIndex:(NSUInteger)samplerIndex
+{
+    [self setFragmentTexture:texture atIndex:textureIndex];
+    [self setFragmentSamplerState:sampler atIndex:samplerIndex];
+}
+- (void)setLineWidth:(float)width
+{
+    if (width == 1.0f)
+        return;
+    [self unsupported:_cmd];
+}
+- (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset
+{
+    (void)offset;
+    if (mode == MTLVisibilityResultModeDisabled)
+        return;
+    [self unsupported:_cmd];
+}
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage
+{
+    (void)usage;
+    if (resource && resource.device != self.device)
+        [self fail:@"foreign Direct render resource"];
+    else if (resource)
+        [self.commandBuffer retainResource:resource];
+}
+- (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages
+{
+    (void)stages;
+    [self verifyFence:fence];
+}
+- (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages
+{
+    (void)stages;
+    [self verifyFence:fence];
+}
+- (NSUInteger)tileWidth
+{
+    directUnsupportedOnce(_cmd);
+    return 0;
+}
+- (NSUInteger)tileHeight
+{
+    directUnsupportedOnce(_cmd);
+    return 0;
+}
+- (void)setTileBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+    (void)buffer;
+    (void)offset;
+    (void)index;
+    [self unsupported:_cmd];
+}
+- (void)setTileBytes:(const void*)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
+{
+    (void)bytes;
+    (void)length;
+    (void)index;
+    [self unsupported:_cmd];
+}
+- (void)setTileTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
+{
+    (void)texture;
+    (void)index;
+    [self unsupported:_cmd];
+}
+- (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile
+{
+    (void)threadsPerTile;
+    [self unsupported:_cmd];
+}
+- (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile inRegion:(MTLRegion)region
+{
+    (void)threadsPerTile;
+    (void)region;
+    [self unsupported:_cmd];
+}
 - (void)setViewport:(MTLViewport)view
 {
     [self record:^(piano_render_encoder* e) {
