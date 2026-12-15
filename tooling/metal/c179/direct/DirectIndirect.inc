@@ -37,6 +37,14 @@ struct DirectICBEntry {
     DirectICBResources resources;
 };
 
+template<class T>
+static void directICBReleaseAsync(std::unique_ptr<T> retired)
+{
+    // Dropping a no-copy buffer can call client code that waits on Direct.
+    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), retired.release(),
+                     [](void* owners) { delete static_cast<T*>(owners); });
+}
+
 static bool directICBRange(NSRange range, NSUInteger size)
 {
     return range.location <= size && range.length <= size - range.location;
@@ -62,6 +70,7 @@ static bool directICBRange(NSRange range, NSUInteger size)
 - (void)editAt:(NSUInteger)index update:(void (^)(DirectICBRecord&, DirectICBResources&))update;
 - (std::vector<DirectICBEntry>)snapshot:(NSRange)range;
 - (void)replaceAt:(NSUInteger)index entries:(std::vector<DirectICBEntry>&)entries;
+- (void)resetRange:(NSRange)range retired:(std::vector<DirectICBResources>&)retired;
 @end
 
 @implementation NAMDirectIndirectCommandBuffer {
@@ -159,9 +168,14 @@ static bool directICBRange(NSRange range, NSUInteger size)
 }
 - (void)resetWithRange:(NSRange)range
 {
+    std::vector<DirectICBResources> retired;
+    [self resetRange:range retired:retired];
+}
+- (void)resetRange:(NSRange)range retired:(std::vector<DirectICBResources>&)retired
+{
     if (!directICBRange(range, self.size))
         return;
-    std::vector<DirectICBResources> retired(range.length);
+    retired.resize(range.length);
     @synchronized(self) {
         for (NSUInteger i = 0; i < range.length; ++i) {
             _records[range.location + i] = {};
