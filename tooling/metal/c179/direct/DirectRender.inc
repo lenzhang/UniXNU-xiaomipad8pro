@@ -154,7 +154,7 @@ static PassHandle makeRenderPass(id<MTLDevice> device, MTLRenderPassDescriptor* 
         if (input.depthPlane || input.resolveDepthPlane || input.level >= texture.mipmapLevelCount ||
             input.slice >= texture.arrayLength || pass.layers > texture.arrayLength - input.slice)
             throw std::invalid_argument("Direct render attachment subresource is out of bounds");
-        const auto& mip = texture->layout->mips()[input.level];
+        const auto& mip = texture->layout->mips()[texture.rootBaseLevel + input.level];
         if (descriptor.renderTargetWidth > mip.width || descriptor.renderTargetHeight > mip.height)
             throw std::invalid_argument("Direct render area exceeds the attachment");
         if (haveAttachment && pass.samples != texture.sampleCount)
@@ -174,7 +174,7 @@ static PassHandle makeRenderPass(id<MTLDevice> device, MTLRenderPassDescriptor* 
                 input.resolveSlice >= resolve.arrayLength || pass.layers > resolve.arrayLength - input.resolveSlice ||
                 input.resolveLevel >= resolve.mipmapLevelCount)
                 throw std::invalid_argument("invalid Direct resolve attachment");
-            const auto& resolvedMip = resolve->layout->mips()[input.resolveLevel];
+            const auto& resolvedMip = resolve->layout->mips()[resolve.rootBaseLevel + input.resolveLevel];
             if (resolvedMip.width < pass.width || resolvedMip.height < pass.height)
                 throw std::invalid_argument("Direct resolve attachment is smaller than the render area");
             output.resolve = [resolve renderSurface:input.resolveLevel slice:input.resolveSlice];
@@ -297,6 +297,10 @@ static PassHandle makeRenderPass(id<MTLDevice> device, MTLRenderPassDescriptor* 
             const auto& spec = owned->layout->spec();
             desc = {{owned->backing.get(), 0, 0}, u32(owned.pixelFormat), spec.width, spec.height, spec.mip_levels,
                     spec.layers, spec.samples, uint32_t(spec.mode)};
+            desc.base_mip = u32(owned.rootBaseLevel);
+            desc.base_layer = u32(owned.rootBaseSlice);
+            desc.mip_count = u32(owned.mipmapLevelCount);
+            desc.layer_count = u32(owned.arrayLength);
             if (spec.linear_import) {
                 desc.row_pitch = spec.linear_import->row_pitch;
                 desc.plane_offset = spec.linear_import->offset;
