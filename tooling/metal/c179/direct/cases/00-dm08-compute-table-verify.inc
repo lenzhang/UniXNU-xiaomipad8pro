@@ -29,8 +29,9 @@ const std::vector<Access>* accesses(id command)
 {
     Ivar ivar = class_getInstanceVariable([command class], "_accesses");
     require(ivar, "Direct command buffer records byte accesses");
+    auto* object = (__bridge void*)command;
     return reinterpret_cast<const std::vector<Access>*>(
-        reinterpret_cast<char*>(command) + ivar_getOffset(ivar));
+        static_cast<char*>(object) + ivar_getOffset(ivar));
 }
 
 NSMutableSet* residency(id command)
@@ -145,6 +146,10 @@ static void dm00(id<MTLDevice> device, char** argv)
     require(!control.error, "the control command reported an error");
     if (timeout)
         require(!completed(control) && control.error, "timeout mode failed the control wait");
+    else if (hold || loss)
+        // The held fence must park the declared command, not the control. Its
+        // retirement is deferred until after that fence (loss never retires it).
+        require(!control.error, "the empty declaration recorded without a fault");
     else
         require(completed(control) && !control.error, "the control command did not retire");
 
@@ -234,6 +239,11 @@ static void dm00(id<MTLDevice> device, char** argv)
             [command waitUntilCompleted];
             require(command.status == MTLCommandBufferStatusCompleted && !command.error,
                     "the held fence retired the declared command");
+            require(completed(control) && !control.error,
+                    "the deferred control command retired after the fence release");
+            const auto stats = readStats();
+            require(stats.dispatches == start.dispatches + 4 && stats.retired >= start.retired + 2,
+                    "the control and the three declared dispatches retired after the held fence");
         }
     } else if (reject || timeout) {
         [command waitUntilCompleted];
