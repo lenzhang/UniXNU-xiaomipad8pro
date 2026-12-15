@@ -245,7 +245,8 @@ public:
     bool attached() const {return attached_;}
     bool poisoned() const {return __atomic_load_n(&poisoned_,__ATOMIC_ACQUIRE);}
     uint32_t outstanding() const;
-    uint32_t lastSubmitted() const {return uint32_t(__atomic_load_n(&issued_,__ATOMIC_ACQUIRE));}
+    uint64_t issuedSequence() const {return __atomic_load_n(&issued_,__ATOMIC_ACQUIRE);}
+    uint32_t lastSubmitted() const {return uint32_t(issuedSequence());}
     bool issuedFence(uint32_t fence) const;
     uint32_t completedFence() const {return __atomic_load_n(&completed_,__ATOMIC_ACQUIRE);}
 #ifdef ADRENO830_HOST_TEST

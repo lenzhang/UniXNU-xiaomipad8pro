@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoSubmit.h"
+#include "NativeAdrenoABI.h"
 #include "NativeAdrenoFenceSeq.h"
 #include "A830Regs.h"
 #include "AdrenoPM4.h"
@@ -128,6 +129,53 @@ IOReturn NativeAdrenoSubmit::releaseLocked(Job &job)
     job.active=false;job.count=0;job.fence=0;job.queue=0;job.word_count=0;job.context=0;job.source=0;job.kept=job.cancelled=false;
     return kIOReturnSuccess;
 }
+NativeAdrenoSubmit::~NativeAdrenoSubmit()
+{
+    clearDiscardedLocked(UINT64_MAX);
+}
+void NativeAdrenoSubmit::clearDiscardedLocked(uint64_t oldest_valid)
+{
+    for(auto **link=&discarded_;*link;) {
+        auto *entry=*link;
+        if(entry->newest>=oldest_valid)link=&entry->older;
+        else {
+            *link=entry->older;
+            IOFree(entry,sizeof(*entry));
+        }
+    }
+}
+IOReturn NativeAdrenoSubmit::discardLocked(Job &job,DiscardedFences *&episode)
+{
+    if(job.fence) {
+        const uint64_t issued=ring_->issuedSequence();
+        const uint64_t sequence=issued-uint32_t(issued-job.fence);
+        if(!episode) {
+            /* A reset can leave interleaved discarded and replayed fences. Keep exact holes below
+             * the recovery watermark, even if the caller re-waits after another recovery. */
+            if(issued>INT32_MAX)clearDiscardedLocked(issued-INT32_MAX);
+            episode=static_cast<DiscardedFences *>(IOMallocZero(sizeof(*episode)));
+            if(!episode)return poison();   /* never reopen with a discarded fence that can look complete */
+            episode->older=discarded_;
+            episode->oldest=episode->newest=sequence;
+            discarded_=episode;
+        }
+        if(sequence<episode->oldest)episode->oldest=sequence;
+        if(sequence>episode->newest)episode->newest=sequence;
+        episode->fences[episode->count++]=job.fence;
+    }
+    return releaseLocked(job);
+}
+bool NativeAdrenoSubmit::discardedLocked(uint32_t fence) const
+{
+    if(!discarded_)return false;
+    const uint64_t issued=ring_->issuedSequence();
+    const uint64_t sequence=issued-uint32_t(issued-fence);
+    for(auto *entry=discarded_;entry;entry=entry->older) {
+        if(sequence<entry->oldest || sequence>entry->newest)continue;
+        for(uint32_t i=0;i<entry->count;++i)if(entry->fences[i]==fence)return true;
+    }
+    return false;
+}
 IOReturn NativeAdrenoSubmit::retireCompletedLocked()
 {
     if(halted_)return kIOReturnSuccess;   /* plan/replay owns retirement while S6 resets the timestamps */
@@ -147,6 +195,7 @@ IOReturn NativeAdrenoSubmit::attach(NativeAdrenoVm *vm,NativeAdrenoRing *ring)
     if(attached_ || poisoned_ || vm_ || ring_)return kIOReturnBusy;
     if(!vm || !ring || vm->poisoned() || ring->poisoned())return kIOReturnBadArgument;
     vm_=vm;ring_=ring;attached_=true;stats_={};
+    clearDiscardedLocked(UINT64_MAX);
     for(auto &job:jobs_) {job.active=false;job.count=0;job.fence=0;job.queue=0;job.word_count=0;job.context=0;job.source=0;job.kept=job.cancelled=false;}
     for(auto &entry:history_)entry=0;
     hold_ranges_=0;held_fence_=0;plan_=NativeAdrenoSubmitPlan{};
@@ -220,7 +269,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
     NativeAdrenoSubmitGuard ring_lock(this,NativeAdrenoSubmitLockRing);
     if(owner && owner->contextLost())return SUBMIT_REFUSE(NotOpen,NativeAdrenoReturnNotResponding);
     if(!attached_ || poisoned_)return SUBMIT_REFUSE(NotOpen,kIOReturnNotReady);
-    if(halted_) {
+    if(halted_ || (owner && owner->recoveryPending())) {
         /* A recovery holds the ring: a caller with work in flight waits for its fence (the recovery completes it), any other sleeps. */
         if(rangeOutstandingLocked(range*NativeAdrenoSubmitRangeQueues,NativeAdrenoSubmitRangeQueues)) {
             ++stats_.busy;return SUBMIT_REFUSE(QueueFull,kIOReturnBusy);
@@ -361,6 +410,7 @@ IOReturn NativeAdrenoSubmit::wait(uint32_t fence,const NativeAdrenoRingClock *cl
             if(!attached_ || poisoned_)return kIOReturnNotReady;
             const NativeAdrenoRingFence result=state(fence,nullptr);
             if(result==NativeAdrenoRingFenceArgument)return kIOReturnBadArgument;
+            if(discardedLocked(fence))return NativeAdrenoAbiFenceDiscarded;
             if(result==NativeAdrenoRingFenceComplete) {
                 if(Job *job=findLocked(fence)) {
                     const IOReturn status=releaseLocked(*job);
@@ -440,7 +490,8 @@ bool NativeAdrenoSubmit::issued(uint64_t fence) const
 }
 bool NativeAdrenoSubmit::completed(uint32_t fence) const
 {
-    return attached_ && state(fence,nullptr)==NativeAdrenoRingFenceComplete;
+    NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
+    return attached_ && !halted_ && !poisoned_ && state(fence,nullptr)==NativeAdrenoRingFenceComplete && !discardedLocked(fence);
 }
 uint32_t NativeAdrenoSubmit::lastSubmitted() const
 {
@@ -497,15 +548,16 @@ void NativeAdrenoSubmit::resume()
     NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
     __atomic_store_n(&halted_,false,__ATOMIC_RELEASE);
 }
-void NativeAdrenoSubmit::dropAllLocked(NativeAdrenoRangeMask *ranges,IOReturn *result)
+IOReturn NativeAdrenoSubmit::dropAllLocked(NativeAdrenoRangeMask *ranges,DiscardedFences *&episode)
 {
     for(auto &job:jobs_) {
         if(!job.active)continue;
         *ranges|=NativeAdrenoRangeBit(job.queue/NativeAdrenoSubmitRangeQueues);
-        const IOReturn status=releaseLocked(job);
-        if(status && !*result)*result=status;
-        if(!status)++stats_.abandoned;
+        const IOReturn status=discardLocked(job,episode);
+        if(status)return status;
+        ++stats_.abandoned;
     }
+    return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRangeMask *abandoned_ranges)
 {
@@ -514,8 +566,8 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRangeMask *abandoned_ranges)
     if(!attached_)return kIOReturnNotReady;
     advanceSurfaceEpochLocked();
     NativeAdrenoRangeMask ranges=0;
-    IOReturn result=kIOReturnSuccess;
-    dropAllLocked(&ranges,&result);
+    DiscardedFences *episode=nullptr;
+    const IOReturn result=dropAllLocked(&ranges,episode);
     plan_=NativeAdrenoSubmitPlan{};
     if(abandoned_ranges)*abandoned_ranges=ranges;
     if(result)return poison();
@@ -542,11 +594,12 @@ bool NativeAdrenoSubmit::cancelFaultedContext(uint32_t context,uint32_t complete
 {
     if(!context || !issued || !atOrAfter(issued,NativeAdrenoNextFence(completed)))return false;
     NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
-    if(!attached_ || halted_ || poisoned_ || status.contextLost() || completedValue()!=completed)return false;
+    if(!attached_ || halted_ || poisoned_ || status.contextLost() || status.recoveryPending() ||
+       completedValue()!=completed)return false;
     for(const auto &job:jobs_) {
         if(!job.active || job.cancelled || job.context!=context || !job.fence ||
            atOrAfter(completed,job.fence) || !atOrAfter(issued,job.fence))continue;
-        status.loseContext();
+        status.pauseForRecovery();
         return cancelContextLocked(context);
     }
     return false;
@@ -661,11 +714,11 @@ IOReturn NativeAdrenoSubmit::replay(uint32_t *replayed)
     advanceSurfaceEpochLocked();
     const NativeAdrenoSubmitPlan p=plan_;
     plan_=NativeAdrenoSubmitPlan{};
+    DiscardedFences *episode=nullptr;
     if(p.mode!=NativeAdrenoSubmitPlanReplay) {
         /* FailAll, or no plan: recover()'s drop (the CP restarted at the newest fence). */
         NativeAdrenoRangeMask ranges=0;
-        IOReturn result=kIOReturnSuccess;
-        dropAllLocked(&ranges,&result);
+        const IOReturn result=dropAllLocked(&ranges,episode);
         if(result)return poison();
         poisoned_=false;
         return kIOReturnSuccess;
@@ -673,7 +726,7 @@ IOReturn NativeAdrenoSubmit::replay(uint32_t *replayed)
     /* The CP restarted at p.restart: the culprit's job (at it) is done for, its references go; no other job ran yet. */
     for(auto &job:jobs_) {
         if(!job.active || !job.fence || !atOrAfter(p.restart,job.fence))continue;
-        const IOReturn status=releaseLocked(job);
+        const IOReturn status=discardLocked(job,episode);
         if(status)return status;   /* poisoned */
         ++stats_.skipped;
     }
@@ -689,7 +742,7 @@ IOReturn NativeAdrenoSubmit::replay(uint32_t *replayed)
             uint32_t nop[SubmitCancelledWords]={};
             (void)AdrenoPM4Type7(A8XX_PM4_CP_NOP,1,&nop[0]);
             const uint32_t fence=job.fence;
-            IOReturn status=releaseLocked(job);
+            IOReturn status=discardLocked(job,episode);
             if(!status)status=ring_->replayFramed(nop,SubmitCancelledWords,fence,after,NativeAdrenoRingSourceKernel);
             if(status)return poison();
             after=fence;

@@ -15,6 +15,7 @@
  * (final at S6.0x18), and the A/B switch (adreno830_recovery_set_replay(0): the old fail-all, WindowServer faulted). */
 #include "A830PowerFakes.h"
 #include "A830Qualification.h"
+#include "NativeAdrenoABI.h"
 #include "NativeAdrenoSubmit.h"
 #include "NativeAdrenoPublish.h"
 #include <cstring>
@@ -163,7 +164,7 @@ struct Shell {
     }
     void fault(NativeAdrenoRangeMask ranges)
     {
-        for(uint32_t s=0;s<NativeAdrenoSubmitRanges;++s)if(ranges&NativeAdrenoRangeBit(s))status[s].loseContext();
+        for(uint32_t s=0;s<NativeAdrenoSubmitRanges;++s)if(ranges&NativeAdrenoRangeBit(s))status[s].pauseForRecovery();
     }
     /* native_adreno_new_user_client's policy for a name (no cap, no loss here unless lost). */
     IOReturn open(const char *name)
@@ -190,7 +191,8 @@ static void opGateW(void *,uint8_t gate,uint8_t cause)
         }
     } else if(gate==A830GateOpen) {
         if(!gShell.replaying) {NativeAdrenoRangeMask abandoned=0;CHECK(W->submit.recover(&abandoned)==kIOReturnSuccess);}
-        for(auto &s:gShell.status)s.noteSuspend();
+        for(auto &s:gShell.status) {s.noteSuspend();s.revive();}
+        gShell.kernel.revive();
         W->submit.resume();
         gShell.lost=false;
         gShell.replaying=false;
@@ -216,10 +218,10 @@ static uint32_t opPlanW(void *,uint8_t cause,uint32_t *restart)
     gShell.charge(blame,p.culprit_fence?p.culprit_range:UINT32_MAX);
     if(p.mode==NativeAdrenoSubmitPlanFailAll && !gShell.lost)return A830RecoveryPlanUnavailable;
     if(!gShell.lost && p.culprit_fence) {
-        if(p.culprit_context==KernelContext)gShell.kernel.loseContext();
+        if(p.culprit_context==KernelContext)gShell.kernel.pauseForRecovery();
         else {
             CHECK(p.culprit_context==contextOf(p.culprit_range));
-            gShell.status[p.culprit_range].loseContext();
+            gShell.status[p.culprit_range].pauseForRecovery();
         }
     }
     return p.failed;
@@ -291,7 +293,11 @@ static uint32_t submitJob(uint32_t range,uint32_t n=1,IOReturn want=kIOReturnSuc
     for(uint32_t i=0;i<n;++i)buffers[i]={W->handle,BufferIova+256u*(i%32),256};
     uint32_t fence=0;
     CHECK(W->submit.submit(buffers,n,queueOf(range),&fence,nullptr,contextOf(range),
-                           range==WS?NativeAdrenoRingSourceRender:NativeAdrenoRingSourceExternal)==want);
+                           range==WS?NativeAdrenoRingSourceRender:NativeAdrenoRingSourceExternal,
+#ifdef ADRENO830_MACOS
+                           nullptr,
+#endif
+                           &gShell.status[range])==want);
     return fence;
 }
 static uint32_t wptr() {return cp.regs[Wptr];}
@@ -359,7 +365,9 @@ static void testReplay()
     at=checkFramed(at,true,1,f5,f4);
     CHECK(wptr()==at);
     /* Fences: the culprit's passed at the restart (its waiter wakes to its fault, its references went); the others wait for the CP. */
-    CHECK(W->submit.completed(f2) && !W->submit.completed(f3) && W->object.deviceReferences()==4);
+    CHECK(!W->submit.completed(f2) && !W->submit.completed(f3) && W->object.deviceReferences()==4);
+    CHECK(W->submit.wait(f1,&ringclock,0,&gShell.status[WS])==kIOReturnSuccess);
+    CHECK(W->submit.wait(f2,&ringclock,0,&gShell.status[HOG])==NativeAdrenoAbiFenceDiscarded);
     CHECK(W->submit.wait(f3,&ringclock,0)==kIOReturnTimeout && W->submit.outstanding()==3);
     const NativeAdrenoSubmitStats s=W->submit.stats();
     CHECK(s.replayed==3 && s.skipped==1 && s.abandoned==0 && s.fallbacks==0);
@@ -420,9 +428,9 @@ static void testPageFaultIbOwner()
     gRecovery.report(A830FaultWatchdog,0);
     CHECK(pageFault(outside,0,peer));
     CHECK(gRecovery.stats().lastCause==A830FaultPageFault && !gRecovery.pending() && !gRecovery.lost());
-    CHECK(render<owner && owner<peer && gShell.status[FaultSlot].contextLost() && gShell.faults(FaultSlot)==1);
+    CHECK(render<owner && owner<peer && !gShell.status[FaultSlot].recoveryPending() && gShell.faults(FaultSlot)==1);
     CHECK(!gShell.faults(WS) && !gShell.faults(BENCH) && gShell.plan.failed==1 && gShell.plan.replay_jobs==2);
-    CHECK(W->submit.wait(owner,&ringclock,0,&gShell.status[FaultSlot])==NativeAdrenoReturnNotResponding);
+    CHECK(W->submit.wait(owner,&ringclock,0,&gShell.status[FaultSlot])==NativeAdrenoAbiFenceDiscarded);
     CHECK(W->submit.wait(render,&ringclock,0,&gShell.status[WS])==kIOReturnTimeout);
     writeBrIbs(windows[WS].start,0);
     CHECK(!pageFault(outside,0,peer)); // A queued record predating the reset cannot charge the replayed owner.
@@ -476,18 +484,20 @@ static void testSharedRangeContextLoss()
     CHECK(!gRecovery.recover(A830FaultWatchdog,0));
     CHECK(gShell.plan.culprit_context==contextOf(WS) && gShell.plan.culprit_fence==first &&
           gShell.plan.failed==2 && gShell.plan.replay_jobs==1 && W->submit.stats().abandoned==1);
-    CHECK(renderer.contextLost() && !kernel.contextLost());
-    CHECK(W->submit.wait(tail,&ringclock,0,&renderer)==NativeAdrenoReturnNotResponding);
+    CHECK(!renderer.contextLost() && !renderer.recoveryPending() && !kernel.contextLost() && renderer.faults()==1);
+    CHECK(W->submit.wait(first,&ringclock,0,&renderer)==NativeAdrenoAbiFenceDiscarded);
+    CHECK(W->submit.wait(tail,&ringclock,0,&renderer)==NativeAdrenoAbiFenceDiscarded);
     CHECK(W->submit.wait(innocent,&ringclock,0,&kernel)==kIOReturnTimeout);
     uint32_t next=0;
-    CHECK(put(contextOf(WS),renderer,&next)==NativeAdrenoReturnNotResponding && !next);
-    complete(tail,wptr());
-    CHECK(!W->submit.wait(innocent,&ringclock,0,&kernel) && !put(KernelContext,kernel,&next) && next==tail+1);
+    CHECK(!put(contextOf(WS),renderer,&next) && next==tail+1);
+    complete(next,wptr());
+    CHECK(!W->submit.wait(innocent,&ringclock,0,&kernel) && !W->submit.wait(next,&ringclock,0,&renderer));
     // A kernel job in the same queue range must never charge WindowServer.
     boot();
     CHECK(!put(KernelContext,kernel,&innocent) && !put(contextOf(WS),renderer,&tail));
     CHECK(!gRecovery.recover(A830FaultWatchdog,0));
-    CHECK(kernel.contextLost() && !renderer.contextLost() && gShell.plan.replay_jobs==1);
+    CHECK(!kernel.contextLost() && !kernel.recoveryPending() && kernel.faults()==1 &&
+          !renderer.contextLost() && gShell.plan.replay_jobs==1);
     complete(tail,wptr());
     CHECK(!W->submit.wait(tail,&ringclock,0,&renderer));
 }
@@ -608,6 +618,10 @@ static void testHangDuringReplay()
     CHECK(W->ring.lastSubmitted()==f4 && W->submit.outstanding()==1);
     complete(f4,0);
     CHECK(W->submit.waitAll(&ringclock,1000)==kIOReturnSuccess && W->object.deviceReferences()==1);
+    CHECK(W->submit.wait(f1,&ringclock,0)==NativeAdrenoAbiFenceDiscarded);
+    CHECK(W->submit.wait(f2,&ringclock,0)==kIOReturnSuccess);
+    CHECK(W->submit.wait(f3,&ringclock,0)==NativeAdrenoAbiFenceDiscarded);
+    CHECK(W->submit.wait(f4,&ringclock,0)==kIOReturnSuccess);
     CHECK(gRecovery.stats().replayRecoveries==2 && gRecovery.stats().jobsReplayed==4 && gRecovery.stats().jobsFailed==2);
 }
 
@@ -713,8 +727,8 @@ static void testReplayFailure()
 }
 
 /* The A/B switch: adreno830_recovery_set_replay(0) (piano-gpu-recovery-replay=0) or config.replay false is the old behaviour on the same
- * hang: the gate faults every connection with a job in flight (WindowServer: Turnip loses its device, the session ends), failInflight,
- * no plan, no replay, S6 at the newest fence, every job dropped. Read at each recovery's start: it switches back on the same boot. */
+ * hang: the gate pauses every connection with a job in flight, failInflight, no plan, no replay, S6 at the newest fence,
+ * every job discarded. Read at each recovery's start: it switches back on the same boot. */
 static void testAbSwitch()
 {
     for(int how=0;how<2;++how) {
@@ -725,8 +739,10 @@ static void testAbSwitch()
         CHECK(gRecovery.recover(A830FaultWatchdog,1)==kIOReturnSuccess);
         CHECK(!gRecovery.replaying() && gOps.count("failInflight")==1 && gOps.count("plan")==0 && gOps.count("replay")==0 &&
               gOps.fence==f2 && gShell.begins==1);
-        CHECK(gShell.faults(WS)==1 && gShell.faults(HOG)==1 && W->submit.outstanding()==0 && W->submit.completed(f1) &&
-              W->submit.completed(f2) && W->ring.replays()==0);
+        CHECK(gShell.faults(WS)==1 && gShell.faults(HOG)==1 && W->submit.outstanding()==0 && W->ring.replays()==0);
+        CHECK(W->submit.wait(f1,&ringclock,0,&gShell.status[HOG])==NativeAdrenoAbiFenceDiscarded);
+        CHECK(W->submit.wait(f2,&ringclock,0,&gShell.status[WS])==NativeAdrenoAbiFenceDiscarded);
+        CHECK(!gShell.status[WS].recoveryPending() && !gShell.status[HOG].recoveryPending());
         CHECK(gShell.records[0].hangs==1);   /* the culprit's name is charged in both modes */
         adreno830_recovery_set_replay(1);
         if(how==0) {
@@ -771,7 +787,8 @@ static void testCappedWindowCapture()
     CHECK(W->submit.wait(capture,&ringclock,0)==kIOReturnSuccess);
     CHECK(W->submit.waitRange(queueOf(BENCH),NativeAdrenoSubmitRangeQueues,&ringclock,0,contextOf(BENCH))==kIOReturnSuccess);
     gPower.release();
-    CHECK(W->submit.completed(existing) && W->submit.completed(client) && W->object.deviceReferences()==1);
+    CHECK(W->submit.completed(existing) && W->submit.wait(client,&ringclock,0)==NativeAdrenoAbiFenceDiscarded &&
+          W->object.deviceReferences()==1);
     CHECK(!gShell.faults(WS) && !gShell.lost && !gRecovery.lost() && !gRecovery.stats().recoveries);
     CHECK(!W->submit.hasCancelledJobs() && guard.reason()==A830QualSensor);
     gPower.qualificationGuard(nullptr,nullptr);
@@ -932,7 +949,7 @@ static void testWatchdogRollover()
         gOps.during=[&](const std::string &op) {
             if(op=="cpStart" || op=="replay") {
                 CHECK(W->submit.wait(renderer,&ringclock,0,&gShell.status[WS])==kIOReturnTimeout);
-                CHECK(W->submit.wait(culprit,&ringclock,0,&gShell.status[HOG])==NativeAdrenoReturnNotResponding);
+                CHECK(W->submit.wait(culprit,&ringclock,0,&gShell.status[HOG])==kIOReturnTimeout);
                 CHECK(!gPower.accessBegin(false));
 #ifdef ADRENO830_MACOS
                 if(op=="cpStart") {
@@ -956,6 +973,7 @@ static void testWatchdogRollover()
         CHECK(W->vm.unmap(W->handle)==kIOReturnBusy);
         complete(browser,W->ring.writeIndex());
         CHECK(!W->submit.wait(renderer,&ringclock,0,&gShell.status[WS]));
+        CHECK(W->submit.wait(culprit,&ringclock,0,&gShell.status[HOG])==NativeAdrenoAbiFenceDiscarded);
         CHECK(W->submit.waitAll(&ringclock,0)==kIOReturnSuccess && W->object.deviceReferences()==1);
 #ifdef ADRENO830_MACOS
         gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=0; // The CP peer is idle after completing both frames.

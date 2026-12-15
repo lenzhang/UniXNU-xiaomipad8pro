@@ -173,6 +173,9 @@ struct NativeAdrenoAbiMetadata {
 struct NativeAdrenoAbiSubmitReply {
     uint64_t fence;               /* nonzero CP timestamp value */
 };
+/* WaitFence only: recovery removed the job and it can no longer access its BOs.
+ * This is a vendor-specific IOReturn, distinct from timeout and device loss. */
+#define NativeAdrenoAbiFenceDiscarded ((int32_t)0xe3ff8001u)
 struct NativeAdrenoAbiWaitFence {
     uint64_t fence;
     uint64_t timeout_ns;          /* 0 polls once */

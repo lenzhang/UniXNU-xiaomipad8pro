@@ -13,6 +13,7 @@
 #include "A830Irq.h"
 #include "Adreno830Status.h"
 #include "NativeAdrenoRing.h"
+#include "NativeAdrenoStatus.h"
 #include "../../../include/PianoDisplayProducer.h"
 #include <atomic>
 #include <chrono>
@@ -325,6 +326,23 @@ void recoveryCompletesWaiters()
     for(auto &t:waiters)t.join();
     EXPECT(result[0]==kIOReturnSuccess && result[1]==kIOReturnSuccess && result[2]==kIOReturnSuccess);
     EXPECT(rig->memptrs[0]==0 && rig->fence.completed()==14 && !rig->fence.inFlight());
+
+    // The hardware watermark only wakes the outer WaitFence. The connection
+    // reopens after recovery publishes its per-job outcomes (tested in test_replay).
+    NativeAdrenoStatus client,terminal;
+    client.pauseForRecovery();
+    terminal.loseContext();
+    EXPECT(client.recoveryPending() && client.faults()==1);
+    NativeAdrenoRecoveryGate gate;
+    gate.recovering=1;
+    EXPECT(rig->fence.waitNs(15,0,nullptr,nullptr,&gate.recovering)==kIOReturnTimeout);
+    client.revive();
+    terminal.revive();
+    gate.reopen([] {},[] {return 0u;});
+    rig->fence.submitted(15);
+    rig->publish(15);
+    EXPECT(!client.recoveryPending() && !client.contextLost() && client.faults()==1 && terminal.contextLost());
+    EXPECT(rig->fence.waitNs(15,0,nullptr,nullptr,&gate.recovering)==kIOReturnSuccess);
 }
 
 /* ---- watchdog (manual thread calls) ---- */

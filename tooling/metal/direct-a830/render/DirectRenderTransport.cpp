@@ -380,8 +380,7 @@ void Device::finish_chunk(Chunk& chunk, std::span<const uint32_t> words)
 uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
 {
     std::lock_guard guard(queue);
-    if (lost)
-        throw std::runtime_error("PianoA830 render queue is lost");
+    resync_pending();
     if (!commands || commands->device.lock().get() != this)
         throw std::invalid_argument("render commands belong to a different engine");
     auto& io = *memory->transport;
@@ -416,26 +415,27 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
             // A non-busy error or short reply may still follow an accepted submit.
             if (status != kIOReturnBusy) {
                 pending = commands;
+                pending_residency = RenderResidencyScope::current_;
                 pending_chunk = index;
             }
             check(status, "PianoA830 render Submit");
             if (!result.fence || result.fence > UINT32_MAX)
                 throw std::runtime_error("PianoA830 returned an invalid render fence");
             pending_fence = fence = result.fence;
-            check(io.send(NativeAdrenoMethodWaitFence, NativeAdrenoAbiWaitFence{fence, wait_ns}),
-                  "PianoA830 render WaitFence");
         } catch (...) {
             // A throwing transport may have already written a reply.
             if (!pending && result.fence) {
                 pending = commands;
+                pending_residency = RenderResidencyScope::current_;
                 pending_chunk = index;
             }
-            lost = bool(pending);
-            if (lost)
-                memory->transport->abandon();
+            if (pending)
+                lose();
             throw;
         }
-        retire_pending();
+        const auto waited = wait_pending();
+        check(waited, waited == NativeAdrenoAbiFenceDiscarded ?
+              "PianoA830 render fence discarded by GPU recovery" : "PianoA830 render WaitFence");
         std::array<uint64_t, 2> ticks;
         std::memcpy(ticks.data(), chunk.timestamps, sizeof(ticks));
         a830::detail::timing::record({.retired = {{ticks[0], ticks[1], 0}}});
@@ -454,10 +454,50 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
     return fence;
 }
 
-void Device::retire_pending()
+void Device::lose()
 {
-    __asm__ volatile("dmb osh" ::: "memory");
-    flush_imports(pending->chunks[pending_chunk], true);
+    if (!lost) {
+        lost = true;
+        memory->transport->abandon();
+    }
+}
+
+IOReturn Device::wait_pending()
+{
+    IOReturn status;
+    try {
+        status = memory->transport->send(NativeAdrenoMethodWaitFence,
+                                         NativeAdrenoAbiWaitFence{pending_fence, wait_ns});
+    } catch (...) {
+        lose();
+        throw;
+    }
+    if (status == kIOReturnSuccess) {
+        __asm__ volatile("dmb osh" ::: "memory");
+        flush_imports(pending->chunks[pending_chunk], true);
+        clear_pending();
+    } else if (status == NativeAdrenoAbiFenceDiscarded) {
+        clear_pending();
+    } else if (status != kIOReturnTimeout) {
+        lose();
+    }
+    return status;
+}
+
+void Device::resync_pending()
+{
+    if (lost)
+        throw std::runtime_error("PianoA830 render queue is lost");
+    if (pending) {
+        const auto status = wait_pending();
+        if (status != NativeAdrenoAbiFenceDiscarded)
+            check(status, "PianoA830 render WaitFence");
+    }
+}
+
+void Device::clear_pending()
+{
+    pending_residency.reset();
     pending.reset();
     pending_chunk = 0;
     pending_fence = 0;
@@ -480,20 +520,16 @@ Device::~Device()
     if (!pending)
         return;
     try {
-        if (pending_fence &&
-            memory->transport->send(NativeAdrenoMethodWaitFence,
-                                    NativeAdrenoAbiWaitFence{pending_fence, wait_ns}) == kIOReturnSuccess) {
-            retire_pending();
+        if (pending_fence && (wait_pending() == kIOReturnSuccess || !pending))
             return;
-        }
     } catch (...) {
     }
     // The owner must close/reset the failed client before reclamation. Keep
     // imported owners and mapped storage alive when DMA retirement is unknown.
     static auto* quarantine_mutex = new std::mutex;
-    static auto* quarantine = new std::vector<std::shared_ptr<Commands>>;
+    static auto* quarantine = new std::vector<std::pair<std::shared_ptr<const void>, std::shared_ptr<Commands>>>;
     std::lock_guard lock(*quarantine_mutex);
-    quarantine->push_back(std::move(pending));
+    quarantine->emplace_back(std::move(pending_residency), std::move(pending));
 }
 
 } // namespace piano::a830::render::detail

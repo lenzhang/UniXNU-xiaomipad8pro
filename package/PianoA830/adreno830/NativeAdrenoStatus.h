@@ -30,20 +30,29 @@ typedef uint32_t NativeAdrenoRangeMask;
 
 /* Monotonic fault and suspend counters of ONE connection, for Turnip's device_check_status and device_get_suspend_count (GetStatus).
  * Turnip compares the fault count with the value it saw last: a change means its context is lost (vk_device_set_lost). Counts are
- * per connection. A page fault charges its address window. Hang replay invalidates the connection owning the stalled job.
+ * per connection. A page fault charges its address window. Hang replay pauses the connection owning the stalled job.
  * Final loss invalidates all connections. A new connection starts with zero counts and an open status. */
 struct NativeAdrenoStatusCounts {
     uint64_t faults;
     uint64_t suspends;
 };
 class NativeAdrenoStatus final {
+    enum State : uint8_t {Open, RecoveryPending, Lost};
     uint64_t faults_=0,suspends_=0;
-    bool lost_=false;
+    State state_=Open;
 public:
     void noteFault() {__atomic_fetch_add(&faults_,1,__ATOMIC_RELAXED);}
-    /* A reset discarded this connection's work. Keep teardown and GetStatus available. */
-    void loseContext() {__atomic_store_n(&lost_,true,__ATOMIC_RELEASE);noteFault();}
-    bool contextLost() const {return __atomic_load_n(&lost_,__ATOMIC_ACQUIRE);}
+    void pauseForRecovery() {
+        State expected=Open;
+        if(__atomic_compare_exchange_n(&state_,&expected,RecoveryPending,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))noteFault();
+    }
+    void revive() {
+        State expected=RecoveryPending;
+        __atomic_compare_exchange_n(&state_,&expected,Open,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
+    }
+    void loseContext() {__atomic_store_n(&state_,Lost,__ATOMIC_RELEASE);noteFault();}
+    bool contextLost() const {return __atomic_load_n(&state_,__ATOMIC_ACQUIRE)==Lost;}
+    bool recoveryPending() const {return __atomic_load_n(&state_,__ATOMIC_ACQUIRE)==RecoveryPending;}
     void noteSuspend() {__atomic_fetch_add(&suspends_,1,__ATOMIC_RELAXED);}
     uint64_t faults() const {return __atomic_load_n(&faults_,__ATOMIC_RELAXED);}
     uint64_t suspends() const {return __atomic_load_n(&suspends_,__ATOMIC_RELAXED);}

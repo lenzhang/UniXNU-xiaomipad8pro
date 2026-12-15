@@ -15,6 +15,7 @@ using IOOptionBits=unsigned;
 using IOByteCount=size_t;
 using addr64_t=uint64_t;
 inline void *IOMallocZero(size_t bytes) {return std::calloc(1,bytes);}
+inline void IOFree(void *ptr,size_t) {std::free(ptr);}
 constexpr IOReturn kIOReturnSuccess=0,kIOReturnBadArgument=1,kIOReturnBusy=2,
  kIOReturnNoResources=3,kIOReturnNoMemory=4,kIOReturnUnsupported=5,
  kIOReturnNotReady=6,kIOReturnIOError=7,kIOReturnTimeout=8,kIOReturnAborted=static_cast<IOReturn>(0xe00002ebu);

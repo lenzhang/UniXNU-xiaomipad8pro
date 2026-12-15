@@ -1752,7 +1752,7 @@ IOReturn AGXDeviceUserClient::locked(uint32_t method,const void *input,size_t in
  * passed; otherwise the thread sleeps in the ring's completion wait (A830Fence::wait through the ring's waiter, or the clock's idle
  * polling without one) holding no lock and doing no MMIO, and reaps with another zero-timeout call when it wakes. Not yet complete,
  * the caller's deadline, and a sleep interrupted by a signal all answer kIOReturnTimeout, which Turnip retries; a lost device answers
- * kIOReturnNotResponding, a closing connection kIOReturnAborted; every other error is the core's. */
+ * kIOReturnNotResponding, a closing connection kIOReturnAborted, and a job removed by reset NativeAdrenoAbiFenceDiscarded. */
 IOReturn AGXDeviceUserClient::waitFence(const void *input,size_t input_size,void *output,size_t output_size)
 {
     if(!input || input_size!=sizeof(NativeAdrenoAbiWaitFence) || output_size)
@@ -1775,10 +1775,22 @@ IOReturn AGXDeviceUserClient::waitFence(const void *input,size_t input_size,void
     while(status==kIOReturnTimeout) {
         if(lost()) {native_adreno_wait_outer[5]=native_adreno_wait_outer[5]+1;status=NativeAdrenoReturnNotResponding;break;}
         if(closing()) {status=NativeAdrenoReturnAborted;break;}
-        if(recovering())break;
         const uint64_t waited=nowUs()-began;
         if(waited>=limit_us)break;
         const uint64_t left=limit_us-waited;
+        if(recovering()) {
+            /* The reset can reseed completion before it has recorded which jobs were discarded. */
+            uint64_t deadline=0;
+            clock_interval_to_deadline(uint32_t(left<10000?left:10000),kMicrosecondScale,&deadline);
+            IOLockLock(g.lock);
+            int wake=THREAD_AWAKENED;
+            if(recovering() && !lost() && !closing())
+                wake=IOLockSleepDeadline(g.lock,&g.gate.recovering,deadline,THREAD_ABORTSAFE);
+            IOLockUnlock(g.lock);
+            if(wake==THREAD_INTERRUPTED)break;
+            status=pollClient();
+            continue;
+        }
         const uint32_t slice=left>UINT32_MAX?UINT32_MAX:uint32_t(left);
         native_adreno_wait_outer[2]=native_adreno_wait_outer[2]+1;
         A830Fence *fence=A830Fence::instance();
@@ -1793,8 +1805,8 @@ IOReturn AGXDeviceUserClient::waitFence(const void *input,size_t input_size,void
         split.slept(sleep_began,nowUs());
         status=pollClient();
         if(closing()) {status=NativeAdrenoReturnAborted;break;}
-        if(lost() || slept==NativeAdrenoReturnNotResponding) {status=NativeAdrenoReturnNotResponding;break;}
         if(status!=kIOReturnTimeout)break;
+        if(recovering())continue;
         /* Not yet complete after a sleep that ended: the deadline passed or a signal interrupted it (THREAD_ABORTSAFE): Timeout. */
         if(slept!=kIOReturnSuccess)break;
     }
@@ -2476,11 +2488,11 @@ extern "C" void native_adreno_recovery_begin(bool charge_culprit)
     chargeCulpritLocked(charge_culprit,oldest,oldest<NativeAdrenoMaxClients?slotBox(oldest):nullptr);
     bool any=false;
     for(unsigned s=0;s<NativeAdrenoMaxClients;++s)
-        if(ranges&NativeAdrenoRangeBit(s))if(CoreBox *box=slotBox(s)) {box->status.loseContext();any=true;}
+        if(ranges&NativeAdrenoRangeBit(s))if(CoreBox *box=slotBox(s)) {box->status.pauseForRecovery();any=true;}
     if((ranges&1u) && !slotBox(0)) {
         /* range 0 without a user connection is the kernel client's */
-        if(g.kernel_client && g.kernel_client->box()) {g.kernel_client->box()->status.loseContext();any=true;}
-        else if(g.kernel_orphan) {g.kernel_orphan->status.loseContext();any=true;}
+        if(g.kernel_client && g.kernel_client->box()) {g.kernel_client->box()->status.pauseForRecovery();any=true;}
+        else if(g.kernel_orphan) {g.kernel_orphan->status.pauseForRecovery();any=true;}
     }
     IOLockUnlock(g.lock);
     if(any)adreno830_status_add32(&adreno830_status.faults,1);
@@ -2513,7 +2525,7 @@ extern "C" uint32_t native_adreno_recovery_plan(bool charge_culprit,uint32_t *re
     // A revive can discard all old jobs because final loss already invalidated their owners.
     const bool unavailable=plan.mode==NativeAdrenoSubmitPlanFailAll && !lost();
     const bool attributed=culprit && !unavailable;
-    if(attributed)culprit->status.loseContext();
+    if(attributed)culprit->status.pauseForRecovery();
     IOLockUnlock(g.lock);
     if(unavailable)return A830RecoveryPlanUnavailable;
     if(attributed)adreno830_status_add32(&adreno830_status.faults,1);
@@ -2617,7 +2629,10 @@ extern "C" void native_adreno_recovery_end(bool recovered,uint8_t cause,const A8
     }
     native_adreno_fault_stats[4]=native_adreno_fault_stats[4]+1;
     IOLockLock(g.lock);
-    forEachBox([](unsigned,CoreBox *box) {box->status.noteSuspend();});
+    forEachBox([](unsigned,CoreBox *box) {
+        box->status.noteSuspend();
+        box->status.revive();
+    });
 #ifdef ADRENO830_MACOS
     const uint32_t displayFloor=g.ring->lastSubmitted();
 #endif

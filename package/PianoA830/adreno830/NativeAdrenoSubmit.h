@@ -169,7 +169,16 @@ class NativeAdrenoSubmit final {
     uint32_t *keptWords(const Job &job) const {return store_+size_t(&job-jobs_)*NativeAdrenoSubmitJobWords;}
     /* The active jobs in fence order after `from` (sequence numbers), into order[]; returns how many. */
     uint32_t orderLocked(uint32_t from,uint8_t *order) const;
-    void dropAllLocked(NativeAdrenoRangeMask *ranges,IOReturn *result);
+    struct DiscardedFences {
+        DiscardedFences *older;
+        uint64_t oldest,newest;
+        uint32_t count,fences[NativeAdrenoSubmitJobs];
+    };
+    DiscardedFences *discarded_=nullptr;
+    void clearDiscardedLocked(uint64_t oldest_valid);
+    IOReturn discardLocked(Job &,DiscardedFences *&);
+    bool discardedLocked(uint32_t fence) const;
+    IOReturn dropAllLocked(NativeAdrenoRangeMask *ranges,DiscardedFences *&);
     /* The client range of the latest NativeAdrenoSubmitHistory fences this object issued, at fence % NativeAdrenoSubmitHistory:
      * fence | range << 32 | 1 << 63 (0: none). Written and read under the Ring lock; kept across completion and recovery. */
     uint64_t history_[NativeAdrenoSubmitHistory]{};
@@ -192,7 +201,7 @@ class NativeAdrenoSubmit final {
     NativeAdrenoRingFence state(uint32_t fence,uint32_t *observed) const;
 public:
     NativeAdrenoSubmit()=default;
-    ~NativeAdrenoSubmit()=default;
+    ~NativeAdrenoSubmit();
     NativeAdrenoSubmit(const NativeAdrenoSubmit &)=delete;
     NativeAdrenoSubmit &operator=(const NativeAdrenoSubmit &)=delete;
     IOReturn attach(NativeAdrenoVm *,NativeAdrenoRing *);
