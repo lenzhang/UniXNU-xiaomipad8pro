@@ -102,9 +102,48 @@ class ClassifyTests(unittest.TestCase):
 
     def test_a_clean_verify_is_pass_and_a_cut_off_regress1_is_review(self):
         self.put("regress1.out", "\n".join([row("PASS", "cpus-8-online", "8 | 8"), result()]))
+        self.put("regress2.out", PAD1_R2)
         self.assertEqual(CLASSIFY(self.logd)[0], "pass")
         self.put("regress1.out", row("PASS", "cpus-8-online", "8 | 8"))   # killed by its timeout: no RESULT, no STOP
         self.assertEqual(CLASSIFY(self.logd)[:2], ("review", "regress1 ended without a RESULT or a STOP line"))
+
+    def test_aggregate_failure_catches_a_tsv_only_failure_even_after_a_passing_regress2(self):
+        self.put("regress2.out", PAD1_R2)
+        for row_errors in ([], [row("ERROR", "pon-history-snapshot", BANNER)]):
+            with self.subTest(transport_error=bool(row_errors)):
+                # boot-same is in the TSV and aggregate counts but has no stdout row.
+                summary = result(False).replace("FAIL=0", "FAIL=1").replace("ERROR=0", f"ERROR={len(row_errors)}")
+                self.put("regress1.out", "\n".join([row("PASS", "cpus-8-online", "8 | 8"), *row_errors, summary]))
+                out = subprocess.run([sys.executable, str(TOOL), str(self.logd)], capture_output=True, text=True)
+                self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                self.assertIn("regress1 RESULT FAIL", out.stdout)
+
+    def test_each_required_stage_must_have_a_judgment(self):
+        self.put("regress1.out", result())
+        self.put("regress2.out", PAD1_R2)
+        self.put("regress3.out", PAD1_R2)   # a later rerun cannot replace the second-boot run
+        for name in ("judge-boot1.txt", "judge-boot2.txt", "cold-reboot.txt", "regress2.out"):
+            path = self.logd / name
+            original = path.read_text()
+            path.unlink()
+            with self.subTest(stage=name, missing=True):
+                out = subprocess.run([sys.executable, str(TOOL), str(self.logd)], capture_output=True, text=True)
+                self.assertNotEqual(out.returncode, 0, out.stdout)
+                self.assertTrue(out.stdout.startswith("VERIFY-CLASS incomplete:"), out.stdout)
+                self.assertIn(name, out.stdout)
+            with self.subTest(stage=name, missing=False):
+                path.write_text("\n")
+                self.assertEqual(CLASSIFY(self.logd)[0], "incomplete")
+            path.write_text(original)
+
+    def test_initial_transport_stop_without_verify_stages_is_incomplete(self):
+        for path in self.logd.iterdir():
+            path.unlink()
+        self.put("regress1.out", "STOP: the tablet did not answer the need read (exit 255): 'Connection reset by peer'")
+        out = subprocess.run([sys.executable, str(TOOL), str(self.logd)], capture_output=True, text=True)
+        self.assertNotEqual(out.returncode, 0, out.stdout)
+        self.assertTrue(out.stdout.startswith("VERIFY-CLASS incomplete:"), out.stdout)
+        self.assertNotIn("passed", out.stdout)
 
     def test_the_rerun_list_and_a_missing_folder(self):
         self.put("regress1.out", PAD1_R1)
