@@ -312,3 +312,132 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
     }];
 }
 @end
+
+// An ICB operation is a host step within an open encoder. Flush both earlier
+// encoders and the current prefix before it. Keep the original encoder live
+// for subsequent dispatches/blits, with its bindings and pipeline unchanged.
+@implementation NAMDirectCommandBuffer (IndirectCommands)
+- (void)recordIndirectTask:(dispatch_block_t)task afterCompute:(native::Engine::Batch*)compute
+                     blits:(std::vector<render::Blit>*)blits
+{
+    @synchronized(self) {
+        if (!_active || _status >= MTLCommandBufferStatusCommitted) {
+            [self fail:@"Direct indirect operation outside an active encoder"];
+            return;
+        }
+        if (_error)
+            return;
+        [self flushCompute];
+        [self flushBlits];
+        if (compute && !compute->dispatches.empty()) {
+            std::swap(_compute, *compute);
+            _compute.single_encoder = true;
+            [self flushCompute];
+        }
+        if (blits && !blits->empty()) {
+            _blits.swap(*blits);
+            [self flushBlits];
+        }
+        [_tasks addObject:[task copy]];
+    }
+}
+@end
+
+@implementation NAMDirectComputeEncoder (IndirectCommands)
+- (void)drainIndirectDispatches
+{
+    if (_batch.dispatches.empty())
+        return;
+    _batch.single_encoder = true;
+    DirectComputeWindow window;
+    try {
+        window.issue(_batch);
+        window.drain();
+    } catch (...) {
+        window.checkLoss();
+        throw;
+    }
+    _batch.dispatches.clear();
+}
+- (void)replayIndirectCommands:(NAMDirectIndirectCommandBuffer*)icb range:(NSRange)range
+{
+    const auto entries = [icb snapshot:range];
+    for (const auto& entry : entries) {
+        const auto& r = entry.record;
+        const auto& refs = entry.resources;
+        if (refs.error)
+            throw std::invalid_argument(refs.error.UTF8String);
+        if (!r.type)
+            continue;
+        if (r.type != MTLIndirectCommandTypeConcurrentDispatch && r.type != MTLIndirectCommandTypeConcurrentDispatchThreads)
+            throw std::invalid_argument("invalid Direct indirect dispatch type");
+        if (r.barrier)
+            [self drainIndirectDispatches];
+        if (!icb.descriptor.inheritPipelineState)
+            _pipeline = refs.pipeline;
+        if (!icb.descriptor.inheritBuffers) {
+            _buffers = {};
+            for (NSUInteger i = 0; i < refs.buffers[0].size(); ++i)
+                [self setBuffer:refs.buffers[0][i] offset:r.offsets[0][i] atIndex:i];
+        }
+        for (unsigned i = 0; i < _threadgroup.size(); ++i)
+            _threadgroup[i] = r.threadgroup[i];
+        [self record:r.grid local:r.local threads:r.type == MTLIndirectCommandTypeConcurrentDispatchThreads
+             indirect:nil offset:0];
+        // record: reports failures to the enclosing command buffer. Stop
+        // the worker's task loop as well, including any following events.
+        if (NSError* error = self.commandBuffer.error)
+            throw std::invalid_argument(error.localizedDescription.UTF8String);
+    }
+    [self drainIndirectDispatches];
+}
+- (void)executeIndirect:(id<MTLIndirectCommandBuffer>)buffer range:(NSRange)range
+               indirect:(id<MTLBuffer>)indirect offset:(NSUInteger)offset
+{
+    try {
+        auto* icb = directICB(self.device, buffer);
+        if (self.ended || !icb.compute || (!indirect && !directICBRange(range, icb.size)))
+            throw std::invalid_argument("invalid Direct indirect compute execution");
+
+        // Snapshot only the enclosing encoder state here. The serial worker
+        // reads the range and slots after prior writes and event waits retire.
+        auto* replay = [NAMDirectComputeEncoder new];
+        replay.device = self.device;
+        replay.dispatchType = self.dispatchType;
+        replay->_indirectResources = _indirectResources;
+        replay->_textures = _textures;
+        replay->_samplers = _samplers;
+        if (icb.descriptor.inheritPipelineState)
+            replay->_pipeline = _pipeline;
+        if (icb.descriptor.inheritBuffers)
+            replay->_buffers = _buffers;
+        __weak NAMDirectCommandBuffer* owner = self.commandBuffer;
+        [self.commandBuffer recordIndirectTask:^{
+            auto selected = indirect ? directICBExecutionRange(icb.device, indirect, offset) : range;
+            replay.commandBuffer = owner;
+            @try {
+                for (const auto& slot : replay->_buffers)
+                    if (slot.scene)
+                        slot.scene->checkReady();
+                [replay replayIndirectCommands:icb range:selected];
+            } @finally {
+                replay.commandBuffer = nil;
+            }
+        } afterCompute:&_batch blits:nullptr];
+    } catch (const std::exception& error) {
+        [self fail:@(error.what())];
+    }
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range
+{
+    [self executeIndirect:buffer range:range indirect:nil offset:0];
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer indirectBuffer:(id<MTLBuffer>)indirect
+           indirectBufferOffset:(NSUInteger)offset
+{
+    if (!indirect)
+        [self fail:@"missing Direct indirect execution range buffer"];
+    else
+        [self executeIndirect:buffer range:NSMakeRange(0, 0) indirect:indirect offset:offset];
+}
+@end
