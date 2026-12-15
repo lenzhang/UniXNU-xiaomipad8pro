@@ -4,7 +4,6 @@
 #include <array>
 #include <atomic>
 #include <cstring>
-#include <dispatch/dispatch.h>
 #include <os/log.h>
 #include <time.h>
 
@@ -35,7 +34,6 @@ static_assert(sizeof(kReasonNames) / sizeof(kReasonNames[0]) == kFailureReasonCo
 
 struct AccountingState {
     std::array<std::atomic<uint64_t>, kFailureReasonCount> counts{};
-    std::array<std::atomic<uint8_t>, kFailureReasonCount> first_logged{};
     std::atomic<uint64_t> total_events{0};
     std::atomic<uint64_t> last_summary_total{0};
     std::atomic<uint64_t> last_summary_ns{0};
@@ -47,28 +45,12 @@ struct AccountingState {
 // so exit-time teardown can never race worker threads logging Direct failures.
 [[clang::no_destroy]] AccountingState gAccounting;
 
-void init_os_log(void *context)
-{
-    auto **slot = static_cast<void **>(context);
-    os_log_t created = os_log_create("com.unixnu.piano.direct", "failure");
-#if __has_feature(objc_arc)
-    *slot = (__bridge_retained void *)created;
-#else
-    *slot = static_cast<void *>(created);
-#endif
-}
+static_assert(std::atomic<uint64_t>::is_always_lock_free);
+static_assert(std::atomic<FailureClockFn>::is_always_lock_free);
+static_assert(std::atomic<FailureLogSinkFn>::is_always_lock_free);
 
-os_log_t direct_failure_log() noexcept
-{
-    static dispatch_once_t once;
-    static void *handle = nullptr;
-    dispatch_once_f(&once, &handle, init_os_log);
-#if __has_feature(objc_arc)
-    return (__bridge os_log_t)handle;
-#else
-    return static_cast<os_log_t>(handle);
-#endif
-}
+// Create the process-lifetime handle at load time, outside the counting path.
+[[clang::no_destroy]] os_log_t const gFailureLog = os_log_create("com.unixnu.piano.direct", "failure");
 
 uint64_t monotonic_now_ns() noexcept
 {
@@ -173,7 +155,7 @@ void emit_summary_if_due(uint64_t now_ns) noexcept
         pos = (static_cast<size_t>(n) < sizeof(line) - pos) ? (pos + static_cast<size_t>(n)) : (sizeof(line) - 1);
     }
 
-    os_log_error(direct_failure_log(), "%{public}s", line);
+    os_log_error(gFailureLog, "%{public}s", line);
     if (auto *sink = gAccounting.sink_hook.load(std::memory_order_acquire))
         sink(FailureLogEvent{false, true, FailureReason::count, snap_total, line});
 }
@@ -310,7 +292,9 @@ void record_failure(FailureReason reason, const char *detail) noexcept
     const uint64_t count = gAccounting.counts[idx].fetch_add(1, std::memory_order_relaxed) + 1;
     gAccounting.total_events.fetch_add(1, std::memory_order_acq_rel);
 
-    if (gAccounting.first_logged[idx].exchange(1, std::memory_order_acq_rel) == 0) {
+    // The increment elects the first caller. A separate flag could let a
+    // later caller publish its own detail and count in the first FAULT.
+    if (count == 1) {
         char clean[256];
         copy_sanitized(clean, sizeof(clean), detail);
         char line[384];
@@ -321,11 +305,19 @@ void record_failure(FailureReason reason, const char *detail) noexcept
             std::snprintf(line, sizeof(line), "direct-failure first reason=%s count=%llu",
                           kReasonNames[idx], static_cast<unsigned long long>(count));
         }
-        os_log_fault(direct_failure_log(), "%{public}s", line);
+        os_log_fault(gFailureLog, "%{public}s", line);
         if (auto *sink = gAccounting.sink_hook.load(std::memory_order_acquire))
             sink(FailureLogEvent{true, false, reason, count, line});
     }
 
+    emit_summary_if_due(monotonic_now_ns());
+}
+
+void count_forwarded_selector() noexcept
+{
+    constexpr auto idx = static_cast<size_t>(FailureReason::selector_fallthrough);
+    gAccounting.counts[idx].fetch_add(1, std::memory_order_relaxed);
+    gAccounting.total_events.fetch_add(1, std::memory_order_acq_rel);
     emit_summary_if_due(monotonic_now_ns());
 }
 
@@ -395,7 +387,6 @@ void reset_failure_accounting_for_tests() noexcept
 {
     for (size_t i = 0; i < kFailureReasonCount; ++i) {
         gAccounting.counts[i].store(0, std::memory_order_release);
-        gAccounting.first_logged[i].store(0, std::memory_order_release);
     }
     gAccounting.total_events.store(0, std::memory_order_release);
     gAccounting.last_summary_total.store(0, std::memory_order_release);

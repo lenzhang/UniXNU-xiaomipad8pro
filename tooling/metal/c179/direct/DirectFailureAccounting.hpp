@@ -53,6 +53,8 @@ void classify_variant_failure(const char *what, char *out, size_t cap) noexcept;
 // level to com.unixnu.piano.direct / failure, and emits a rate-limited summary
 // (<= 1 per 10 s, only when counts changed). Performs no heap allocation.
 void record_failure(FailureReason reason, const char *detail) noexcept;
+// The missing-selector logger owns diagnostics for forwarded invocations.
+void count_forwarded_selector() noexcept;
 void maybe_log_failure_summary() noexcept;
 
 uint64_t failure_count(FailureReason reason) noexcept;

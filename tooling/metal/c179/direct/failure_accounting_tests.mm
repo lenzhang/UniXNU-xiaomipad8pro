@@ -780,7 +780,7 @@ void testHybridFallbacksBecomeHardErrors(NSData *vectorAddAir, NSData *texturesA
                     "dispatch_variant_failed FAULT logged more than once");
         }
         // RT kernel with RT disabled (uses_ray_intersection() == true, directRayTracing() == false).
-        if (rtAir && rtAir.length > 0) {
+        {
             NBComputePipeline *rtPipe = makeHybridPipeline(rtAir, @"trace_to_texture");
             auto *cb = [HybridCommandBuffer new];
             auto *enc = [[HybridComputeEncoder alloc] initWithCommandBuffer:cb];
@@ -842,9 +842,9 @@ void testHybridFallbacksBecomeHardErrors(NSData *vectorAddAir, NSData *texturesA
             auto *w = [enc nativeCompute];
             w->pipeline = texPipe;
             w->buffers[0].buffer = bufA;
-            w->textures[0] = slot0;
-            w->textures[1] = goodTex;
-            w->samplers[0] = goodSampler;
+            w->textures[2] = slot0;
+            w->textures[7] = goodTex;
+            w->samplers[3] = goodSampler;
             [enc dispatch:{1, 1, 1} group:{8, 4, 1} threads:false];
             assertHybridHardError(cb, FailureReason::dispatch_texture_unbindable, detailSubstr, "texture unbindable");
             require(failure_count(FailureReason::dispatch_texture_unbindable) == expectedCount,
@@ -864,9 +864,9 @@ void testHybridFallbacksBecomeHardErrors(NSData *vectorAddAir, NSData *texturesA
             auto *w = [enc nativeCompute];
             w->pipeline = texPipe;
             w->buffers[0].buffer = bufA;
-            w->textures[0] = goodTex;
-            w->textures[1] = goodTex;
-            w->samplers[0] = samp;
+            w->textures[2] = goodTex;
+            w->textures[7] = goodTex;
+            w->samplers[3] = samp;
             [enc dispatch:{1, 1, 1} group:{8, 4, 1} threads:false];
             assertHybridHardError(cb, FailureReason::dispatch_sampler_unbindable, detailSubstr, "sampler unbindable");
             require(failure_count(FailureReason::dispatch_sampler_unbindable) == expectedCount,
@@ -1142,7 +1142,10 @@ void testConcurrentCountersTSan()
     }
     require(total_failure_count() == expectedPerReason * kFailureReasonCount,
             "concurrent total counter mismatch");
-    require(gLogCapture.summaryCount() <= 1, "concurrent summary exceeded 1 per 10 s");
+    require(gLogCapture.summaryCount() == 1, "concurrent summary must fire once at 10 s");
+    for (const auto& event : gLogCapture.events)
+        if (event.is_fault)
+            require(event.count == 1, "a later occurrence won the first FAULT");
 
     set_failure_test_hooks(nullptr, nullptr);
     std::cout << "PASS concurrent TSan stress (" << kThreads << " threads x "
@@ -1160,6 +1163,8 @@ int runHybridStatsChild()
     return 0;
 }
 
+} // namespace
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -1176,6 +1181,7 @@ int main(int argc, char **argv)
             require(vectorAddAir && vectorAddAir.length > 0, "missing vector_add.metallib");
             require(texturesAir && texturesAir.length > 0, "missing phase2_textures.metallib");
 
+            require(rtAir && rtAir.length > 0, "missing intersector.metallib");
             testHybridFallbacksBecomeHardErrors(vectorAddAir, texturesAir, rtAir);
             testSummaryRateLimitAndFormat();
             testConcurrentCountersTSan();
@@ -1202,12 +1208,13 @@ int main(int argc, char **argv)
 // Mode 2 (-DPIANO_TEST_PURE_DIRECT): Real DirectMetal.mm + *.inc over mock
 // ============================================================================
 
+#include "NativeAdrenoDirectShared.h"
 #include "mock.hpp"
 #include "render/DirectMetalBackend.hpp"
 #include "render/DirectRenderC.h"
 #include "transport.hpp"
 
-namespace {
+namespace piano::a830::render {
 
 struct PureMockBackend {
     std::shared_ptr<piano::a830::detail::Transport> transport;
@@ -1279,7 +1286,8 @@ struct PureMockBackend {
 
 std::atomic<bool> PureMockBackend::fail_open{false};
 
-} // namespace
+} // namespace piano::a830::render
+using piano::a830::render::PureMockBackend;
 
 // Route DirectMetal.mm's render::MetalBackend directly to PureMockBackend so
 // the full production DirectMetal.mm + *.inc stack runs without a real GPU.
@@ -1453,9 +1461,18 @@ static void testPureDirectPaths(NSData *vectorAddAir)
         id<MTLBinaryArchive> archive = [device newBinaryArchiveWithDescriptor:archDesc error:&err];
         (void)archive;
         require(failure_count(FailureReason::selector_fallthrough) == 1, "device forwardInvocation not counted once");
-        require(gLogCapture.faultCount(FailureReason::selector_fallthrough) == 1, "selector FAULT != 1");
-        requireContains(gLogCapture.firstFaultMessage(FailureReason::selector_fallthrough),
-                        "selector=newBinaryArchiveWithDescriptor:error:", "selector detail");
+        NAMDirectObject *object = [NAMDirectObject new];
+        NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:
+            [NSMethodSignature signatureWithObjCTypes:"Q@:"]];
+        invocation.target = object;
+        invocation.selector = @selector(maxBufferLength);
+        [object forwardInvocation:invocation];
+        NSUInteger result = 1;
+        [invocation getReturnValue:&result];
+        require(result == 0, "selector fall-through did not zero the return value");
+        require(failure_count(FailureReason::selector_fallthrough) == 2, "object forwarding not counted once");
+        require(gLogCapture.faultCount(FailureReason::selector_fallthrough) == 0,
+                "forwardInvocation duplicated the missing-selector FAULT");
 
         // Command buffer unsupported: counts ONCE as selector_fallthrough and NOT as command_buffer_failed!
         id<MTLCommandQueue> q = [device newCommandQueue];
@@ -1464,7 +1481,7 @@ static void testPureDirectPaths(NSData *vectorAddAir)
         [cb commit];
         [cb waitUntilCompleted];
         require(cb.status == MTLCommandBufferStatusError, "unsupported CB did not fail");
-        require(failure_count(FailureReason::selector_fallthrough) == 2, "CB unsupported not counted as selector_fallthrough");
+        require(failure_count(FailureReason::selector_fallthrough) == 3, "CB unsupported not counted as selector_fallthrough");
         require(failure_count(FailureReason::command_buffer_failed) == 0, "CB unsupported double-counted as command_buffer_failed");
     }
 
@@ -1525,7 +1542,6 @@ static void testPureDirectPaths(NSData *vectorAddAir)
              FailureReason::creation_buffer_refused,
              FailureReason::creation_texture_refused,
              FailureReason::creation_accel_struct_refused,
-             FailureReason::selector_fallthrough,
              FailureReason::command_buffer_failed,
              FailureReason::present_failed,
              FailureReason::device_open_failed,
