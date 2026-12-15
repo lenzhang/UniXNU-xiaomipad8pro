@@ -490,6 +490,64 @@ static CALayer *window(CGRect f, NSString *title, id content) {
     return w;
 }
 
+// The WindowServer stack's Metal selectors (SkyLight, QuartzCore, CoreImage, CoreDisplay, CoreVideo, IOSurface) that a real
+// device's objects answer. Each row is "kind selector" or "kind selector n/a reason"; every row without n/a must be a method the
+// device under test's object of that kind implements itself (an explicit implementation or an explicit error), never a forward.
+// With WSDRAG_SELREAL the file is instead any selector list, and the rows the real device answers and this device does not are printed.
+static NSDictionary *selectorObjects(id<MTLDevice> d) {
+    NSMutableDictionary *o = [NSMutableDictionary dictionary];
+    o[@"device"] = d;
+    id<MTLCommandQueue> q = [d newCommandQueue]; if (q) o[@"queue"] = q;
+    id<MTLCommandBuffer> cb = [q commandBuffer]; if (cb) o[@"cmdbuf"] = cb;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; td.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> tex = [d newTextureWithDescriptor:td]; if (tex) o[@"texture"] = tex;
+    id<MTLBuffer> buf = [d newBufferWithLength:4096 options:MTLResourceStorageModeShared]; if (buf) o[@"buffer"] = buf;
+    id<MTLSamplerState> s = [d newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]]; if (s) o[@"sampler"] = s;
+    id<MTLEvent> ev = [d newEvent]; if (ev) o[@"event"] = ev;
+    id<MTLSharedEvent> sev = [d newSharedEvent]; if (sev) o[@"sharedevent"] = sev;
+    if ([d respondsToSelector:@selector(newFence)]) { id<MTLFence> fe = [d newFence]; if (fe) o[@"fence"] = fe; }
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = tex; rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    if (tex) { id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp]; if (re) { o[@"render"] = re; [re endEncoding]; } }
+    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder]; if (be) { o[@"blit"] = be; [be endEncoding]; }
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder]; if (ce) { o[@"compute"] = ce; [ce endEncoding]; }
+    return o;
+}
+static int selectorGate(id<MTLDevice> device, const char *path, bool real) {
+    NSString *text = [NSString stringWithContentsOfFile:@(path) encoding:NSUTF8StringEncoding error:nil];
+    if (!text) { printf("selectors FAIL: cannot read %s\n", path); return 1; }
+    NSDictionary *t = selectorObjects(device);
+    unsigned rows = 0, missing = 0, waived = 0;
+    if (real) {
+        NSDictionary *r = selectorObjects(MTLCreateSystemDefaultDevice());
+        for (NSString *kind in [r.allKeys sortedArrayUsingSelector:@selector(compare:)])
+            for (NSString *s in [text componentsSeparatedByString:@"\n"]) {
+                if (!s.length) continue;
+                SEL sel = NSSelectorFromString(s);
+                if (![r[kind] respondsToSelector:sel] || (t[kind] && [t[kind] respondsToSelector:sel])) continue;
+                ++missing;
+                printf("%s %s%s\n", kind.UTF8String, s.UTF8String, !t[kind] ? " (no object)" :
+                       [t[kind] methodSignatureForSelector:sel] ? " (forwards)" : " (throws)");
+            }
+        printf("selectors real-diff rows=%u\n", missing);
+        return 0;
+    }
+    for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+        NSArray *f = [[line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] componentsSeparatedByString:@" "];
+        if (f.count < 2 || [f[0] hasPrefix:@"#"]) continue;
+        ++rows;
+        if (f.count > 2 && [f[2] isEqual:@"n/a"]) { ++waived; continue; }
+        id object = t[f[0]];
+        if (object && [object respondsToSelector:NSSelectorFromString(f[1])]) continue;
+        ++missing;
+        printf("selector-missing %s %s%s\n", [f[0] UTF8String], [f[1] UTF8String], !object ? " (no object)" :
+               [object methodSignatureForSelector:NSSelectorFromString(f[1])] ? " (forwards to a zero return)" : " (throws)");
+    }
+    printf("selectors rows=%u missing=%u n/a=%u\n", rows, missing, waived);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         const int frames = argc > 1 ? atoi(argv[1]) : 240, warm = argc > 2 ? atoi(argv[2]) : 30;
@@ -505,6 +563,7 @@ int main(int argc, char **argv) {
             if (l && getenv("WSDRAG_LIBPROBE_NAMES")) for (NSString *n in l.functionNames) printf("fn %s\n", n.UTF8String);
             return l ? 0 : 1;
         }
+        if (const char *rows = getenv("WSDRAG_SELREQUIRE")) return selectorGate(device, rows, getenv("WSDRAG_SELREAL") != nullptr);
         id<MTLCommandQueue> q = [device newCommandQueue];
         printf("device %s\n", device.name.UTF8String);
         NSDictionary *props = @{(id)kIOSurfaceWidth: @(W), (id)kIOSurfaceHeight: @(H), (id)kIOSurfaceBytesPerElement: @4,

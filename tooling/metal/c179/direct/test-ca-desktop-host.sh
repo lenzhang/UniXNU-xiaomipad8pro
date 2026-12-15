@@ -9,7 +9,10 @@
 # pipeline error, draws reach the engine), not the pixels.
 #
 # usage: test-ca-desktop-host.sh BUNDLE DIRECT-A830-BUILD OUTPUT-DIR [VARIANT ...]
-#   VARIANT: base (default set: base surf static noblur), surf (IOSurface-backed windows), static (an unchanged frame: renders, draws nothing), noblur.
+#   VARIANT: base (default set: base surf static noblur selectors), surf (IOSurface-backed windows), static (an unchanged frame: renders,
+#   draws nothing), noblur, selectors (every row of ws-stack-selectors.txt, the Metal selectors SkyLight's compositor and the rest of
+#   the WindowServer stack send, is a method of the Direct object itself: WindowServer's CompositorMetal is not CARenderer, and a
+#   selector the host scene never sends still ends WindowServer on the tablet).
 # Prints one line per variant and a final "CA-DESKTOP PASS" or "CA-DESKTOP FAIL <variant>: <first reason>"; exit 0 only on PASS.
 # CA_DESKTOP_FRAMES (default 6) frames after 2 warm-up frames.
 set -uo pipefail
@@ -24,7 +27,7 @@ build=$(cd "$2" && pwd)
 mkdir -p "$3"
 out=$(cd "$3" && pwd)
 shift 3
-[ "$#" -gt 0 ] || set -- base surf static noblur
+[ "$#" -gt 0 ] || set -- base surf static noblur selectors
 direct="$root/tooling/metal/direct-a830"
 source="$(dirname "$build")/mesa"
 library="$bundle/Contents/MacOS/libpiano_a830_direct.dylib"
@@ -51,6 +54,7 @@ for variant; do
         surf) env_variant=(WSDRAG_SURFACES=1) ;;
         static) env_variant=(WSDRAG_STATIC=1) ;;
         noblur) env_variant=(WSDRAG_NOBLUR=1) ;;
+        selectors) env_variant=(WSDRAG_SELREQUIRE="$here/ws-stack-selectors.txt") ;;
         *) echo "unknown variant $variant" >&2; exit 2 ;;
     esac
     log="$out/$variant.log"
@@ -68,6 +72,13 @@ for variant; do
     draws=$(sed -n 's/^host_stats .* draws=\([0-9]*\).*/\1/p' "$log" | tail -1)
     caerr=$(sed -n 's/^census \([0-9]*\) ca-command-buffer-error.*/\1/p' "$log" | awk '{s+=$1} END {print s+0}')
     status=$(sed -n 's/^frames=.* status=\([A-Z]*\).*/\1/p' "$log" | tail -1)
+    if [ "$variant" = selectors ]; then
+        missing=$(sed -n 's/^selectors rows=.* missing=\([0-9]*\).*/\1/p' "$log")
+        [ "$rc" = 0 ] && [ "${missing:-x}" = 0 ] || reason="${missing:-?} WindowServer-stack selectors missing: $(grep -m1 -E '^selector-missing|FAIL|Terminating' "$log" | cut -c1-200)"
+        echo "$variant: rc=$rc $(grep -m1 '^selectors rows=' "$log")"
+        [ -z "$reason" ] || [ -n "$first_fail" ] || first_fail="$variant: $reason"
+        continue
+    fi
     if [ "$rc" != 0 ]; then reason="exit $rc: $(grep -m1 -E 'Terminating|abort|reason|invalid descriptor|FAIL' "$log" | cut -c1-200)"
     elif [ "$unsupported" != 0 ]; then reason="$unsupported unsupported: $(grep -m1 'native-metal direct: unsupported' "$log")"
     elif [ "${cberr:-x}" != 0 ] || [ "${plerr:-x}" != 0 ] || [ "$caerr" != 0 ]; then reason="errors: command_buffer=${cberr:-?} pipeline=${plerr:-?} ca=$caerr"
