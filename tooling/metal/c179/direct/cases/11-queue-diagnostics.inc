@@ -50,6 +50,8 @@ void descriptorCreditsAndLabels(id<MTLDevice> device)
         auto* held = [one commandBuffer];
         [held encodeWaitForEvent:event value:1];
         [held commit];
+        // dm05's idiom: one unrelated completion lets the worker park the held buffer.
+        finish([[[device newCommandQueue] commandBuffer]]);
         require(held.status == MTLCommandBufferStatusScheduled,
                 "held buffer did not park before the second acquisition");
 
@@ -187,7 +189,6 @@ void heldAdmissionResumes(id<MTLDevice> device, BOOL retainedMode)
     require(held && held.retainedReferences == retainedMode, "held buffer retention mode");
     [held encodeWaitForEvent:event value:1];
     [held commit];
-    require(held.status == MTLCommandBufferStatusScheduled, "held buffer did not stay pending");
 
     // Unrelated work proceeds: the parked buffer never blocks the shared device worker.
     auto* other = [[device newCommandQueue] commandBuffer];
@@ -198,6 +199,7 @@ void heldAdmissionResumes(id<MTLDevice> device, BOOL retainedMode)
     [otherBlit endEncoding];
     [other commit];
     finish(other);
+    require(held.status == MTLCommandBufferStatusScheduled, "held buffer did not stay pending");
 
     __block id<MTLCommandBuffer> resumed = nil;
     auto* acquired = dispatch_semaphore_create(0);
@@ -266,6 +268,8 @@ void lossRefundsOnce(id<MTLDevice> device)
     [held addCompletedHandler:^(id<MTLCommandBuffer> completed) { heldCompletions->fetch_add(1); }];
     [successor addCompletedHandler:^(id<MTLCommandBuffer> completed) { successorCompletions->fetch_add(1); }];
     [successor commit];
+    // dm05's idiom: one unrelated completion lets the worker park the held fence.
+    finish([[[device newCommandQueue] commandBuffer]]);
     require(held.status == MTLCommandBufferStatusScheduled && successor.status == MTLCommandBufferStatusCommitted,
             "loss fixture did not suspend the queue behind the successor");
     require(dmLoseConnection && dmLoseConnection() && !dmLoseConnection(),
@@ -290,6 +294,8 @@ void releaseRefundsOnce(id<MTLDevice> device)
     [held addCompletedHandler:^(id<MTLCommandBuffer> completed) { heldCompletions->fetch_add(1); }];
     [successor addCompletedHandler:^(id<MTLCommandBuffer> completed) { successorCompletions->fetch_add(1); }];
     [successor commit];
+    // dm05's idiom: one unrelated completion lets the worker park the held fence.
+    finish([[[device newCommandQueue] commandBuffer]]);
     require(held.status == MTLCommandBufferStatusScheduled && successor.status == MTLCommandBufferStatusCommitted,
             "fixture did not suspend the queue behind the successor");
     event.signaledValue = 1;
