@@ -344,8 +344,8 @@ class Options(unittest.TestCase):
             (('--step', '24'), refused),
             (('--step', '23', '--step22', 'x', '--step23', 'y'), refused),
             (('--step', '25', '--step24', 'x'), 'unrecognized arguments: --step24'),
-            (('--step', '42', '--step24', 'x'), "argument --step: invalid choice: '42' (choose from '16', '18', '19', "
-                                                  "'20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '30', '31', '32', '33', '34', '35', '36', '37', '38', '39', '40', '41')"),
+            (('--step', '43', '--step24', 'x'), "argument --step: invalid choice: '43' (choose from '16', '18', '19', "
+                                                  "'20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '30', '31', '32', '33', '34', '35', '36', '37', '38', '39', '40', '41', '42')"),
             (('--step', '26', '--step25', 'x', '--fastrpc-stage', 'f', '--drop-unit', 'u'), '--drop-unit starts at Step 3.6.27'),
         ):
             with self.subTest(argv=argv):
@@ -452,6 +452,21 @@ class Options(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(message, result.stderr)
 
+    def test_step_42_is_the_reroll_over_step_41(self):
+        # Step 3.6.42: the claude/next producer with the WindowServer shared-event and RenderBox FBF fixes over the installed
+        # Step 3.6.41 (both units), through --step41.
+        self.assertEqual(G['INSTALLED_PREDECESSOR'][42], 41)
+        self.assertGreaterEqual(42, G['NO_VULKAN_STEP'])
+        self.assertNotEqual(G['UNIFIED_EXECUTABLES'][42], G['UNIFIED_EXECUTABLES'][41])
+        self.assertNotEqual(G['DIRECT_DYLIBS'][42], G['DIRECT_DYLIBS'][41])
+        for argv, message in ((('--step', '42'), '--step41 is required only for Step 3.6.42'),
+                              (('--step', '42', '--step40', 'x', '--step41', 'y'), '--step40 is required only for Step 3.6.41'),
+                              (('--step', '41', '--step40', 'x', '--step41', 'y'), '--step41 is required only for Step 3.6.42')):
+            with self.subTest(argv=argv):
+                result = self.run_stager(*argv)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+
     def test_step_26_producers_are_pinned_to_the_merge_207_producer(self):
         # BUILD-s36p26-metal-m207.md: the unified Merge #207 producer built at Merge #208.
         self.assertEqual(G['UNIFIED_EXECUTABLES'][26], {
@@ -465,7 +480,7 @@ class Options(unittest.TestCase):
                       "                            30: DIRECT_SOURCE_30, 31: DIRECT_SOURCE_31,\n"
                       "                            32: DIRECT_SOURCE_32, 33: DIRECT_SOURCE_33, 34: DIRECT_SOURCE_34, 35: DIRECT_SOURCE_35,\n"
                       "                            36: DIRECT_SOURCE_36, 37: DIRECT_SOURCE_37, 38: DIRECT_SOURCE_38,\n"
-                      "                            39: DIRECT_SOURCE_39, 40: DIRECT_SOURCE_40, 41: DIRECT_SOURCE_41}[args.step]",
+                      "                            39: DIRECT_SOURCE_39, 40: DIRECT_SOURCE_40, 41: DIRECT_SOURCE_41, 42: DIRECT_SOURCE_42}[args.step]",
                       STAGER.read_text())
         # Step 3.6.32 (pad2) carries the Step 3.6.31 producer unchanged.
         self.assertEqual((G['UNIFIED_EXECUTABLES'][32], G['DIRECT_DYLIBS'][32], G['DIRECT_SOURCE_32']),
