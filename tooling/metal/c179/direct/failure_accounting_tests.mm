@@ -1649,6 +1649,118 @@ static void testPureDirectPaths(NSData *vectorAddAir)
     std::cout << "PASS pure Direct device accounting checks (all creation/selector/CB/present/open paths)\n";
 }
 
+// Exact deltas of the barrier/isolate/replay/flush counters on the stats line:
+// N plain dispatches, N with useResource set, and one ICB range of M dispatches
+// whose second entry carries a barrier. Counters are process-lifetime, so the
+// workload is judged by its deltas only.
+static void testDispatchStatsCounters(NSData *vectorAddAir)
+{
+    auto& state = *gDirectDeviceState;
+    const uint64_t baseDispatches = state.directDispatches.load();
+    const uint64_t baseBarrier = state.barrierBefore.load();
+    const uint64_t baseIsolateIndirect = state.isolateIndirect.load();
+    const uint64_t baseIsolateListed = state.isolateListed.load();
+    const uint64_t baseReplayDispatches = state.replayDispatches.load();
+    const uint64_t baseReplayRanges = state.replayRanges.load();
+    const uint64_t baseReplayDrains = state.replayDrains.load();
+    const uint64_t baseReplayBarrierDrains = state.replayBarrierDrains.load();
+    const uint64_t baseComputeFlushes = state.computeFlushes.load();
+    const uint64_t baseFlushDispatches = state.flushDispatches.load();
+
+    unsetenv("PIANO_DIRECT_ISOLATE_KERNELS");
+    id<MTLDevice> device = native_bridge_metal_open_direct(0x1000, 42);
+    require(device != nil, "stats counters: device");
+    dispatch_data_t data = dispatch_data_create(vectorAddAir.bytes, vectorAddAir.length, nullptr,
+                                                DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    NSError *error = nil;
+    id<MTLLibrary> library = [device newLibraryWithData:data error:&error];
+    require(library != nil, "stats counters: library");
+    id<MTLFunction> function = [library newFunctionWithName:@"vector_add"];
+    require(function != nil, "stats counters: vector_add");
+    id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:function error:&error];
+    require(pipeline != nil, "stats counters: pipeline");
+    id<MTLBuffer> input = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> addend = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> output = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    require(input && addend && output, "stats counters: buffers");
+
+    constexpr NSUInteger plain = 3, replayed = 4;
+    const MTLSize grid = MTLSizeMake(1, 1, 1), local = MTLSizeMake(32, 1, 1);
+
+    auto *descriptor = [MTLIndirectCommandBufferDescriptor new];
+    descriptor.commandTypes =
+        MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads;
+    descriptor.inheritPipelineState = descriptor.inheritBuffers = YES;
+    descriptor.maxKernelBufferBindCount = 0;
+    descriptor.maxKernelThreadgroupMemoryBindCount = 2;
+    id<MTLIndirectCommandBuffer> icb =
+        [device newIndirectCommandBufferWithDescriptor:descriptor maxCommandCount:replayed
+                                              options:MTLResourceStorageModeShared];
+    require(icb != nil && icb.size == replayed, "stats counters: ICB");
+    for (NSUInteger i = 0; i < replayed; ++i) {
+        id command = [icb indirectComputeCommandAtIndex:i];
+        [command concurrentDispatchThreadgroups:MTLSizeMake(i + 1, 1, 1) threadsPerThreadgroup:local];
+    }
+    id barrierCommand = [icb indirectComputeCommandAtIndex:1];
+    [barrierCommand setBarrier];
+
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:input offset:0 atIndex:0];
+    [encoder setBuffer:addend offset:0 atIndex:1];
+    [encoder setBuffer:output offset:0 atIndex:2];
+    for (NSUInteger i = 0; i < plain; ++i)
+        [encoder dispatchThreadgroups:grid threadsPerThreadgroup:local];
+    for (NSUInteger i = 0; i < plain; ++i) {
+        ((void (*)(id, SEL, id, MTLResourceUsage))objc_msgSend)(
+            encoder, sel_registerName("useResource:usage:"), addend, MTLResourceUsageRead);
+        [encoder dispatchThreadgroups:grid threadsPerThreadgroup:local];
+    }
+    [encoder endEncoding];
+    // A fresh encoder keeps the replayed range free of indirect resources, so
+    // only the useResource dispatches above may isolate.
+    id<MTLComputeCommandEncoder> replayEncoder = [commandBuffer computeCommandEncoder];
+    [replayEncoder setComputePipelineState:pipeline];
+    [replayEncoder setBuffer:input offset:0 atIndex:0];
+    [replayEncoder setBuffer:addend offset:0 atIndex:1];
+    [replayEncoder setBuffer:output offset:0 atIndex:2];
+    [replayEncoder executeCommandsInBuffer:icb withRange:NSMakeRange(0, replayed)];
+    [replayEncoder endEncoding];
+    [commandBuffer commit];
+    [commandBuffer waitUntilCompleted];
+    require(commandBuffer.status == MTLCommandBufferStatusCompleted && !commandBuffer.error,
+            "stats counters: command buffer failed");
+
+    const uint64_t dispatches = state.directDispatches.load() - baseDispatches;
+    const uint64_t barrier = state.barrierBefore.load() - baseBarrier;
+    const uint64_t isolateIndirect = state.isolateIndirect.load() - baseIsolateIndirect;
+    const uint64_t isolateListed = state.isolateListed.load() - baseIsolateListed;
+    const uint64_t replayDispatches = state.replayDispatches.load() - baseReplayDispatches;
+    const uint64_t replayRanges = state.replayRanges.load() - baseReplayRanges;
+    const uint64_t replayDrains = state.replayDrains.load() - baseReplayDrains;
+    const uint64_t replayBarrierDrains = state.replayBarrierDrains.load() - baseReplayBarrierDrains;
+    const uint64_t computeFlushes = state.computeFlushes.load() - baseComputeFlushes;
+    const uint64_t flushDispatches = state.flushDispatches.load() - baseFlushDispatches;
+    require(dispatches == 2 * plain + replayed, "direct_dispatches delta");
+    require(barrier == plain, "barrier_before delta");
+    require(isolateIndirect == plain, "isolate_indirect delta");
+    require(isolateListed == 0, "isolate_listed delta");
+    require(replayDispatches == replayed, "replay_dispatches delta");
+    require(replayRanges == 1, "replay_ranges delta");
+    require(replayDrains == 2, "replay_drains delta");
+    require(replayBarrierDrains == 1, "replay_barrier_drains delta");
+    require(computeFlushes == 1, "compute_flushes delta");
+    require(flushDispatches == 2 * plain, "flush_dispatches delta");
+    std::cout << "PASS pure Direct counter deltas: direct_dispatches=" << dispatches
+              << " barrier_before=" << barrier << " isolate_indirect=" << isolateIndirect
+              << " isolate_listed=" << isolateListed << " replay_dispatches=" << replayDispatches
+              << " replay_ranges=" << replayRanges << " replay_drains=" << replayDrains
+              << " replay_barrier_drains=" << replayBarrierDrains << " compute_flushes=" << computeFlushes
+              << " flush_dispatches=" << flushDispatches << "\n";
+}
+
 int runPureStatsChild()
 {
     setenv("NMB_DEVICE_BASE_NSOBJECT", "1", 1);
@@ -1680,6 +1792,7 @@ int main(int argc, char **argv)
 
             testPureDirectPaths(vectorAddAir);
             testDistinctFailureKeys();
+            testDispatchStatsCounters(vectorAddAir);
 
             const std::string stderrOut = runChildCaptureStderr(
                 {argv[0], "--pure-stats-child"},
@@ -1688,6 +1801,12 @@ int main(int argc, char **argv)
             requireContains(stderrOut, "direct_failures=2", "pure STATS direct_failures");
             requireContains(stderrOut, "creation_heap_refused=1", "pure STATS heap");
             requireContains(stderrOut, "creation_buffer_refused=1", "pure STATS buffer");
+            // The child never dispatches: every new counter field prints zero.
+            requireContains(stderrOut,
+                            "direct_dispatches=0 barrier_before=0 isolate_indirect=0 isolate_listed=0 "
+                            "replay_dispatches=0 replay_ranges=0 replay_drains=0 replay_barrier_drains=0 "
+                            "compute_flushes=0 flush_dispatches=0",
+                            "pure STATS new counter fields");
             std::cout << "PASS pure Direct PIANO_METAL_DIRECT_STATS=1 stderr line verified\n";
             return 0;
         } catch (const std::exception &error) {
