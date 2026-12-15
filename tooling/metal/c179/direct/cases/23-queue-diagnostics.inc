@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 // DM_DEFAULT_MODES: +loss
 
-namespace dm11Fixture {
+namespace dm23Fixture {
 
 id<MTLTexture> renderTexture(id<MTLDevice> device)
 {
@@ -318,11 +318,11 @@ void releaseRefundsOnce(id<MTLDevice> device)
                      MTLCommandBufferStatusCompleted);
 }
 
-} // namespace dm11Fixture
+} // namespace dm23Fixture
 
-static void dm11(id<MTLDevice> device, char** argv)
+static void dm23(id<MTLDevice> device, char** argv)
 {
-    using namespace dm11Fixture;
+    using namespace dm23Fixture;
     auto* queue = [device newCommandQueue];
     auto* command = [queue commandBuffer];
     require(queue && command, "create Direct host queue and command buffer");
@@ -337,7 +337,7 @@ static void dm11(id<MTLDevice> device, char** argv)
     heldAdmissionResumes(device, YES);
     heldAdmissionResumes(device, NO);
     if (name.ends_with("+loss"))
-        withinTwoSeconds(^{ dm11Fixture::lossRefundsOnce(device); });
+        withinTwoSeconds(^{ dm23Fixture::lossRefundsOnce(device); });
     else
         releaseRefundsOnce(device);
     puts("Direct queues admitted by descriptor credit, reported requested encoder status and refunded once");

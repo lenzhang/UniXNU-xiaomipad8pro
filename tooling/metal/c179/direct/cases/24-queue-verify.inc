@@ -11,7 +11,7 @@
 // fault ordinal at zero so +reject selects no injected rejection.
 #define DM_REJECT_ON 0
 
-namespace dm12Verify {
+namespace dm24Verify {
 
 struct Background {
     std::thread worker;
@@ -463,9 +463,9 @@ void lossOnceOnly(id<MTLDevice> device)
     require(lostSubmits, "loss must record the Offline attempt for the failing submission");
     puts("Loss with stale completion: exactly one credit return and one terminal callback per command");
 }
-} // namespace dm12Verify
+} // namespace dm24Verify
 
-static void dm12(id<MTLDevice> device, char** argv)
+static void dm24(id<MTLDevice> device, char** argv)
 {
     finish([[device newCommandQueue] commandBuffer]);
     const std::string_view name = argv[5];
@@ -474,23 +474,23 @@ static void dm12(id<MTLDevice> device, char** argv)
         // Run directly: the fence-gate and event-park groups below use generous polling
         // that the two-second cycle guard would cut short without an actual dependency
         // cycle. Each group still bounds its own waits.
-        dm12Verify::fenceGateHold(device);
-        dm12Verify::eventHold(device, false);
-        dm12Verify::eventHold(device, true);
+        dm24Verify::fenceGateHold(device);
+        dm24Verify::eventHold(device, false);
+        dm24Verify::eventHold(device, true);
     }
     else if (name.ends_with("+loss"))
-        dm12Verify::lossOnceOnly(device);
+        dm24Verify::lossOnceOnly(device);
     else if (name.ends_with("+timeout"))
-        dm12Verify::timeoutCredit(device);
+        dm24Verify::timeoutCredit(device);
     else if (name.ends_with("+busy"))
-        dm12Verify::busyCredit(device);
+        dm24Verify::busyCredit(device);
     else
     {
         // native (+real/+stub/+reject): descriptor credits, annotations and both
         // event-park hold variants.
-        dm12Verify::creditAndDescriptor(device);
-        dm12Verify::errorAnnotations(device);
-        dm12Verify::eventHold(device, false);
-        dm12Verify::eventHold(device, true);
+        dm24Verify::creditAndDescriptor(device);
+        dm24Verify::errorAnnotations(device);
+        dm24Verify::eventHold(device, false);
+        dm24Verify::eventHold(device, true);
     }
 }
