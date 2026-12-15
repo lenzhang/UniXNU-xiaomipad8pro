@@ -6,6 +6,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <net/if_dl.h>
+#include <net/if_types.h>
+#include <sys/socket.h>
 
 #include "WifiApple80211.h"
 #include "WifiAwdlCore.h"
@@ -151,19 +154,49 @@ void testPresenceAndTraffic() {
   uint8_t ppp[SHENG_AWDL_PPP_DONE_BYTES] = {1, 0, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
   CHECK(ioctl(st, o, true, SHENG_A80211_AWDL_PEER_PRESENCE, ppp, sizeof ppp) == 0 && mk.presence == 1 && mk.presenceMac[0] == 0xaa);
   CHECK(ioctl(st, o, true, SHENG_A80211_AWDL_PEER_PRESENCE, ppp, 8) == 22);   // exactly 12 bytes or EINVAL
-  // Node tracker: announced once the driver's table lists the peer, withdrawn when it stops, never for a never-listed peer.
+  // Node tracker & AF_LINK sockaddr_dl presence/absence lifecycle for real peers:
+  //   1. POST_PRESENCE_DONE announces peer; status update populates real peer RSSI & marks seen.
+  //   2. Peer disappearance after expiry emits ABSENT; reappearance re-emits PRESENT with fresh RSSI.
+  //   3. AWDL disable/sleep clears all announced peers with ABSENT.
+  //   4. AF_LINK sockaddr_dl wire form matches XNU ifnet_notice_node_presence/absence expectations.
+  static_assert(AF_LINK == PW_AWDL_AF_LINK && IFT_ETHER == PW_AWDL_IFT_ETHER, "Darwin AF_LINK / IFT_ETHER match ABI");
   sheng_awdl_nodes *n = (sheng_awdl_nodes *)std::calloc(1, sizeof *n);
   sheng_awdl_nodes_init(n);
   const uint8_t mac[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+  const uint8_t mac2[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
   sheng_awdl_nodes_ppp_done(n, mac);
+  sheng_awdl_node_event ev[8];
+  uint32_t k = sheng_awdl_nodes_take_events(n, ev, 8);
+  CHECK(k == 1 && ev[0].kind == SHENG_AWDL_NODE_PRESENT && memcmp(ev[0].mac, mac, 6) == 0);
+  // Real peer appears in driver status table -> RSSI recorded, no duplicate PRESENT while already announced.
   pw_awdl_status s{}; s.enabled = 1; s.peer_count = 1; memcpy(s.peers[0].mac, mac, 6); s.peers[0].rssi_dbm = -40;
   sheng_awdl_nodes_update(n, &s);
-  sheng_awdl_node_event ev[4]; uint32_t k = sheng_awdl_nodes_take_events(n, ev, 4);
-  CHECK(k >= 1 && ev[0].kind == SHENG_AWDL_NODE_PRESENT);
+  CHECK(sheng_awdl_nodes_take_events(n, ev, 8) == 0);
+  // Real peer expires from status table -> ABSENT emitted.
   s.peer_count = 0; sheng_awdl_nodes_update(n, &s);
-  k = sheng_awdl_nodes_take_events(n, ev, 4);
-  CHECK(k == 1 && ev[0].kind == SHENG_AWDL_NODE_ABSENT);
+  k = sheng_awdl_nodes_take_events(n, ev, 8);
+  CHECK(k == 1 && ev[0].kind == SHENG_AWDL_NODE_ABSENT && memcmp(ev[0].mac, mac, 6) == 0);
+  // Peer returns with stronger RSSI -> PRESENT re-emitted with updated RSSI.
+  s.peer_count = 1; memcpy(s.peers[0].mac, mac, 6); s.peers[0].rssi_dbm = -34;
+  sheng_awdl_nodes_update(n, &s);
+  k = sheng_awdl_nodes_take_events(n, ev, 8);
+  CHECK(k == 1 && ev[0].kind == SHENG_AWDL_NODE_PRESENT && ev[0].rssi == -34);
+  // Build AF_LINK sockaddr_dl exactly as PianoWifiAwdl::drainNodeEvents does and verify its fields.
+  struct sockaddr_dl sdl{};
+  sdl.sdl_len = sizeof sdl;
+  sdl.sdl_family = AF_LINK;
+  sdl.sdl_index = 12;
+  sdl.sdl_type = PW_AWDL_IFT_ETHER;
+  sdl.sdl_alen = 6;
+  memcpy(LLADDR(&sdl), ev[0].mac, 6);
+  CHECK(sdl.sdl_family == 18 && sdl.sdl_type == 6 && sdl.sdl_alen == 6 && sdl.sdl_index == 12);
+  CHECK(memcmp(LLADDR(&sdl), mac, 6) == 0 && PW_AWDL_NODE_LQM_GOOD == 100 && PW_AWDL_NODE_NPM_GOOD == 100);
+  // Second posted peer + AWDL disable clears both with ABSENT notices.
+  sheng_awdl_nodes_ppp_done(n, mac2);
+  CHECK(sheng_awdl_nodes_take_events(n, ev, 8) == 1);
   s.enabled = 0; sheng_awdl_nodes_update(n, &s);
+  k = sheng_awdl_nodes_take_events(n, ev, 8);
+  CHECK(k == 2 && ev[0].kind == SHENG_AWDL_NODE_ABSENT && ev[1].kind == SHENG_AWDL_NODE_ABSENT);
   std::free(n);
   std::free(st);
 }

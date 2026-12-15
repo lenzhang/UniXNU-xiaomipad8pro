@@ -3888,8 +3888,10 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   // board questions, logged so the next boot's console carries them. Log only; no behaviour reads them. The service bitmap's
   // bits are ath12k's wmi_service positions (bit 118: the 11d offload, WifiHw.h); the very-high-throughput word's bits 2:3 are
   // 802.11ac's supported-channel-width set (1 = 160 MHz).
-  note("PianoWifiCaps: service bitmap %08x %08x %08x %08x%s", gLink.caps.serviceBitmap[0], gLink.caps.serviceBitmap[1],
-       gLink.caps.serviceBitmap[2], gLink.caps.serviceBitmap[3], gLink.caps.bitmapSeen ? "" : " (none in the event)");
+  note("PianoWifiCaps: service bitmap %08x %08x %08x %08x%s; service-available %u ext %08x %08x %08x %08x",
+       gLink.caps.serviceBitmap[0], gLink.caps.serviceBitmap[1], gLink.caps.serviceBitmap[2], gLink.caps.serviceBitmap[3],
+       gLink.caps.bitmapSeen ? "" : " (none in the event)", gLink.services.seen ? 1u : 0u,
+       gLink.services.extBitmap[0], gLink.services.extBitmap[1], gLink.services.extBitmap[2], gLink.services.extBitmap[3]);
   note("PianoWifiCaps: phy capability %#x, ht %#x, vht %#x (width set %u: 160 MHz %s), system %#x",
        gLink.caps.phyCapability, gLink.caps.htCaps, gLink.caps.vhtCaps, (gLink.caps.vhtCaps >> 2) & 3u,
        ((gLink.caps.vhtCaps >> 2) & 3u) != 0 ? "supported" : "not advertised", gLink.caps.sysCaps);
@@ -7700,9 +7702,10 @@ bool level8Turn(uint64_t now, bool stopping = false)
     connRecovered(result != WifiConnMonitor::kNoRecovery);
     if (result == WifiConnMonitor::kArpReply) __atomic_add_fetch(&gConnCounters.arpReplies, 1, __ATOMIC_RELAXED);
   };
+  DpRxDedup *const en0Dedup = gArgs.awdl ? awdlEn0Dedup(now) : nullptr;
   const bool reapAgain = dpDrain([&] {
     return dpPoll(gDp, gChipIo, deliver, observe, &gMsix,
-                  rxDiagnostics && gL8.live && gSta.authorized ? &gL8.rxExceptions : nullptr);
+                  rxDiagnostics && gL8.live && gSta.authorized ? &gL8.rxExceptions : nullptr, en0Dedup, now);
   }, [&] { return stopping || radioStopping(); });
   if (gNetRxBatchTurn || wasBatching) level8FinishRxBatch(gNetRxBatchTurn);
   if (gDp.st.txUnicastAcked != acked) connRecovered(gConnMonitor.receiveLiveness(now));

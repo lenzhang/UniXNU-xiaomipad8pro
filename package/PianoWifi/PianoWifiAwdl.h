@@ -94,27 +94,32 @@ class PianoWifiAwdl : public IOEthernetController {
   friend class PianoWifiAwdlInterface;
   IOWorkLoop *fWorkLoop = nullptr;
   IOLock *fLock = nullptr;
+  IOLock *fTxLock = nullptr;
   PianoWifiAwdlInterface *fInterface = nullptr;
   IONetworkMedium *fMedium = nullptr;
   IOEthernetAddress fAddress = {};
   uint8_t fParentMac[6] = {};
   sheng_awdl_ioctl_state *fSt = nullptr;   // heap (5 KiB): the dispatcher's state, serialized by fLock
-  sheng_awdl_nodes *fNodes = nullptr;      // M0 presence bookkeeping only. M1 does not activate data neighbours.
+  sheng_awdl_nodes *fNodes = nullptr;      // real-peer IPv6 ND6ALT presence/absence tracker (ifnet_notice_node_*)
   uint8_t *fScratch = nullptr;             // the request/answer buffer of one IOCTL (heap: the kext's frames stay small)
+  uint8_t *fTxBuf = nullptr;               // heap 1514 B TX copy buffer for outputPacket (serialized by fTxLock)
   IOBufferMemoryDescriptor *fRingMem = nullptr, *fStateMem = nullptr;
   uint8_t *fRing = nullptr;
   volatile sheng_awdl_iouc_ring_state *fRingState = nullptr;
   uint16_t fRingSeq = 0;
   OSAsyncReference64 fAsyncRef = {};
   bool fAsyncSet = false, fPipeActive = false, fLinkActive = false, fWakeDue = false;
+  bool fLastSyncEnabled = false, fLastMaster = false;
   bool fQuiesce = false;
   uint64_t fIoctls = 0, fEventsPosted = 0, fEventsDropped = 0, fNodeEvents = 0;
+  uint64_t fTxDataFrames = 0, fTxDataDrops = 0, fRxDataFrames = 0, fRxDataDrops = 0;
   uint32_t fOpens = 0, fClients = 0;
   bool fStopping = false;
 
   static void actionRx(void *ctx, const pw_awdl_action_meta *meta, const uint8_t *body, size_t len);
   static void stateChanged(void *ctx, const pw_awdl_status *status);
   static void sequenceChanged(void *ctx);
+  static void dataRx(void *ctx, const uint8_t *eth, size_t len);
   void wakeReader();
   void postEvent(uint32_t code, const void *payload, size_t len);   // the ring record + the async wake
   void drainNodeEvents();   // ifnet_notice_node_presence/absence outside every lock
@@ -144,12 +149,7 @@ class PianoWifiAwdl : public IOEthernetController {
   IOReturn enable(IONetworkInterface *) override { return kIOReturnSuccess; }
   IOReturn disable(IONetworkInterface *) override { return kIOReturnSuccess; }
   UInt32 getFeatures() const override { return kIONetworkFeatureNoBSDWait; }
-  // M1 carries management frames only.
-  UInt32 outputPacket(mbuf_t packet, void *) override
-  {
-    if (packet) freePacket(packet);
-    return kIOReturnOutputDropped;
-  }
+  UInt32 outputPacket(mbuf_t packet, void *) override;
   IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }
   IOReturn setMulticastMode(bool) override { return kIOReturnSuccess; }
   IOReturn setMulticastList(IOEthernetAddress *, UInt32) override { return kIOReturnSuccess; }
@@ -244,15 +244,17 @@ bool PianoWifiAwdl::start(IOService *provider)
   using namespace pianowifi::awdl;
   if (!IOEthernetController::start(provider)) return false;
   fLock = IOLockAlloc();
+  fTxLock = IOLockAlloc();
   fSt = static_cast<sheng_awdl_ioctl_state *>(IOMallocZeroData(sizeof(sheng_awdl_ioctl_state)));
   fNodes = static_cast<sheng_awdl_nodes *>(IOMallocZeroData(sizeof(sheng_awdl_nodes)));
   fScratch = static_cast<uint8_t *>(IOMallocZeroData(kScratchBytes));
+  fTxBuf = static_cast<uint8_t *>(IOMallocZeroData(PW_AWDL_MAX_ETH_FRAME));
   fRingMem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared),
                                                          SHENG_AWDL_IOUC_RING_BYTES, PAGE_SIZE);
   fStateMem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared),
                                                           SHENG_AWDL_IOUC_STATE_BYTES, PAGE_SIZE);
-  if (!fLock || !fSt || !fNodes || !fScratch || !fRingMem || !fStateMem) {
-    note("awdl0: no memory for the control plane: not started");
+  if (!fLock || !fTxLock || !fSt || !fNodes || !fScratch || !fTxBuf || !fRingMem || !fStateMem) {
+    note("awdl0: no memory for the control/data plane: not started");
     return false;
   }
   fRing = static_cast<uint8_t *>(fRingMem->getBytesNoCopy());
@@ -287,7 +289,7 @@ bool PianoWifiAwdl::start(IOService *provider)
     note("awdl0: cannot attach the interface");
     return false;
   }
-  const pw_awdl_events sink = {this, actionRx, stateChanged, sequenceChanged};
+  const pw_awdl_events sink = {this, actionRx, stateChanged, sequenceChanged, dataRx};
   if (piano_wifi_awdl_attach(&sink)) {
     detachInterface(fInterface);
     OSSafeReleaseNULL(fInterface);
@@ -295,7 +297,7 @@ bool PianoWifiAwdl::start(IOService *provider)
     return false;
   }
   fInterface->registerService(kIOServiceSynchronous);
-  note("awdl0: discovery control attached, ring %u + state %u bytes",
+  note("awdl0: discovery + data plane attached, ring %u + state %u bytes",
        unsigned(SHENG_AWDL_IOUC_RING_BYTES), unsigned(SHENG_AWDL_IOUC_STATE_BYTES));
   return true;
 }
@@ -304,12 +306,14 @@ void PianoWifiAwdl::stop(IOService *provider)
 {
   if (fLock) {
     IOLockLock(fLock);
-    fStopping = true;
+    __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
     fPipeActive = false;
     if (fAsyncSet) PianoWifiAwdlUc::dropAsync(fAsyncRef);
     fAsyncSet = false;
+    sheng_awdl_nodes_clear(fNodes);
     IOLockUnlock(fLock);
     piano_wifi_awdl_detach(this); // callback barrier, with fLock released
+    drainNodeEvents();            // announce absence for any remaining neighbours before detachInterface
   }
   if (fInterface) {
     detachInterface(fInterface);
@@ -326,10 +330,14 @@ void PianoWifiAwdl::free()
   if (fSt) IOFreeData(fSt, sizeof(sheng_awdl_ioctl_state));
   if (fNodes) IOFreeData(fNodes, sizeof(sheng_awdl_nodes));
   if (fScratch) IOFreeData(fScratch, pianowifi::awdl::kScratchBytes);
+  if (fTxBuf) IOFreeData(fTxBuf, PW_AWDL_MAX_ETH_FRAME);
+  if (fTxLock) IOLockFree(fTxLock);
   if (fLock) IOLockFree(fLock);
   fSt = nullptr;
   fNodes = nullptr;
   fScratch = nullptr;
+  fTxBuf = nullptr;
+  fTxLock = nullptr;
   fLock = nullptr;
   OSSafeReleaseNULL(fWorkLoop);
   IOEthernetController::free();
@@ -359,12 +367,20 @@ void PianoWifiAwdl::stateChanged(void *ctx, const pw_awdl_status *status)
 {
   auto *self = static_cast<PianoWifiAwdl *>(ctx);
   IOLockLock(self->fLock);
-  if (!self->fStopping && self->fSt->sync_enabled) {
-    const uint32_t state = status->is_master ? 2u : 1u;
-    self->postEvent(SHENG_A80211_EV_AWDL_SYNC_STATE, &state, sizeof state);
-    self->wakeReader();
+  if (!self->fStopping && status) {
+    sheng_awdl_nodes_update(self->fNodes, status);
+    const bool en = status->enabled != 0;
+    const bool master = status->is_master != 0;
+    if (self->fSt->sync_enabled && (en != self->fLastSyncEnabled || master != self->fLastMaster)) {
+      self->fLastSyncEnabled = en;
+      self->fLastMaster = master;
+      const uint32_t state = en ? (master ? 2u : 1u) : 0u;
+      self->postEvent(SHENG_A80211_EV_AWDL_SYNC_STATE, &state, sizeof state);
+      self->wakeReader();
+    }
   }
   IOLockUnlock(self->fLock);
+  self->drainNodeEvents();
 }
 
 void PianoWifiAwdl::sequenceChanged(void *ctx)
@@ -376,6 +392,61 @@ void PianoWifiAwdl::sequenceChanged(void *ctx)
     self->wakeReader();
   }
   IOLockUnlock(self->fLock);
+}
+
+// Decapped 802.3 Ethernet frame from the AWDL data path -> awdl0 BSD interface (runs on Wi-Fi radio thread).
+__attribute__((noinline)) void PianoWifiAwdl::dataRx(void *ctx, const uint8_t *eth, size_t len)
+{
+  auto *self = static_cast<PianoWifiAwdl *>(ctx);
+  if (!self || !eth || len < 14 || len > PW_AWDL_MAX_ETH_FRAME) return;
+  if (__atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE) || !self->fInterface) return;
+  mbuf_t m = self->allocatePacket(uint32_t(len));
+  if (m && mbuf_copyback(m, 0, len, eth, MBUF_DONTWAIT) != 0) {
+    self->freePacket(m);
+    m = nullptr;
+  }
+  if (!m) {
+    ++self->fRxDataDrops;
+    return;
+  }
+  self->fInterface->inputPacket(m, uint32_t(len));
+  if (ifnet_t ifp = self->fInterface->getIfnet()) {
+    pianowifi::skywalkAccount(ifnet_capabilities_supported(ifp), 1, uint64_t(len), [ifp](uint32_t p, uint64_t b) {
+      ifnet_stat_increment_in(ifp, p, b > UINT32_MAX ? UINT32_MAX : uint32_t(b), 0);
+    });
+  }
+  ++self->fRxDataFrames;
+}
+
+__attribute__((noinline)) UInt32 PianoWifiAwdl::outputPacket(mbuf_t packet, void *)
+{
+  if (!packet) return kIOReturnOutputDropped;
+  const size_t len = mbuf_pkthdr_len(packet);
+  if (len < 14 || len > PW_AWDL_MAX_ETH_FRAME || !fTxBuf || !fTxLock ||
+      __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+    freePacket(packet);
+    ++fTxDataDrops;
+    if (ifnet_t ifp = fInterface ? fInterface->getIfnet() : nullptr) ifnet_stat_increment_out(ifp, 0, 0, 1);
+    return kIOReturnOutputDropped;
+  }
+  IOLockLock(fTxLock);
+  const int copyErr = mbuf_copydata(packet, 0, len, fTxBuf);
+  const int rc = copyErr == 0 ? piano_wifi_awdl_tx_data(fTxBuf, len) : -EINVAL;
+  IOLockUnlock(fTxLock);
+  freePacket(packet);
+  ifnet_t ifp = fInterface ? fInterface->getIfnet() : nullptr;
+  if (rc == 0) {
+    ++fTxDataFrames;
+    if (ifp) {
+      pianowifi::skywalkAccount(ifnet_capabilities_supported(ifp), 1, uint64_t(len), [ifp](uint32_t p, uint64_t b) {
+        ifnet_stat_increment_out(ifp, p, b > UINT32_MAX ? UINT32_MAX : uint32_t(b), 0);
+      });
+    }
+    return kIOReturnOutputSuccess;
+  }
+  ++fTxDataDrops;
+  if (ifp) ifnet_stat_increment_out(ifp, 0, 0, 1);
+  return rc == -ENOBUFS ? UInt32(ENOBUFS) : kIOReturnOutputDropped;
 }
 
 void PianoWifiAwdl::postEvent(uint32_t code, const void *payload, size_t len)
@@ -396,6 +467,7 @@ void PianoWifiAwdl::postEvent(uint32_t code, const void *payload, size_t len)
 // IPv6 neighbours: awdl0 carries IFEF_IPV6_ND6ALT, so a peer's fe80:: address is reachable only once the driver announces it.
 void PianoWifiAwdl::drainNodeEvents()
 {
+  static_assert(AF_LINK == PW_AWDL_AF_LINK, "AF_LINK matches ABI");
   sheng_awdl_node_event ev[8];
   for (;;) {
     IOLockLock(fLock);
@@ -410,12 +482,13 @@ void PianoWifiAwdl::drainNodeEvents()
       sdl.sdl_len = sizeof sdl;
       sdl.sdl_family = AF_LINK;
       sdl.sdl_index = uint16_t(ifnet_index(ifp));
-      sdl.sdl_type = 6;   // IFT_ETHER (net/if_types.h is not in the kext headers)
+      sdl.sdl_type = PW_AWDL_IFT_ETHER;   // IFT_ETHER (net/if_types.h is not in the kext headers)
       sdl.sdl_alen = 6;
       memcpy(LLADDR(&sdl), ev[i].mac, 6);
       if (ev[i].kind == SHENG_AWDL_NODE_PRESENT) {
         uint8_t srvinfo[48] = {};
-        (void)ifnet_notice_node_presence(ifp, reinterpret_cast<struct sockaddr *>(&sdl), ev[i].rssi, 0, 0, srvinfo);
+        (void)ifnet_notice_node_presence(ifp, reinterpret_cast<struct sockaddr *>(&sdl), ev[i].rssi,
+                                         PW_AWDL_NODE_LQM_GOOD, PW_AWDL_NODE_NPM_GOOD, srvinfo);
       } else {
         (void)ifnet_notice_node_absence(ifp, reinterpret_cast<struct sockaddr *>(&sdl));
       }
@@ -459,6 +532,11 @@ int PianoWifiAwdl::request(bool set, int32_t type, int32_t *val, uint32_t *lengt
   ++fIoctls;
   const bool wasActive = fLinkActive;
   const int rc = sheng_awdl_handle_ioctl(fSt, &ops, &err, set, type, val, length, buf, cap);
+  if (!fSt->sync_enabled || fQuiesce) {
+    sheng_awdl_nodes_clear(fNodes);
+    fLastSyncEnabled = false;
+    fLastMaster = false;
+  }
   wakeReader();
   const bool quiesce = fQuiesce, linkNow = fLinkActive;
   fQuiesce = false;

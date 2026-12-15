@@ -16,6 +16,7 @@ extern "C" {
 
 #define PW_AWDL_MAX_PEERS 16u
 #define PW_AWDL_BW_20 20u
+#define PW_AWDL_MAX_ETH_FRAME 1514u
 #define PW_AWDL_NODE_LQM_GOOD 100
 #define PW_AWDL_NODE_NPM_GOOD 100
 #define PW_AWDL_IFT_ETHER 6u

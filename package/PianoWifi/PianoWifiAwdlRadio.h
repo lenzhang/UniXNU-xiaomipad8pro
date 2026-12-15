@@ -9,6 +9,7 @@ struct AwdlControl {
   pw_awdl_events sink;
   AwdlSettings settings;
   AwdlAction action;
+  AwdlDataQueue txQueue;
   pw_awdl_status status;
   char cc[3];
   bool live, quiescing;
@@ -61,10 +62,13 @@ extern "C" void piano_wifi_awdl_wake_worker()
 
 extern "C" void piano_wifi_awdl_sleep_quiesce()
 {
+  // Release BT 2.4 GHz channel-6 coexistence immediately on sleep quiesce (REA §2.3).
+  __atomic_store_n(&piano_wcn_wifi_ch6_coex, 0u, __ATOMIC_RELEASE);
   auto *c = __atomic_load_n(&gAwdlControl, __ATOMIC_ACQUIRE);
   if (!c) return;
   // No controller/callback lock held here. Only the ladder can stop a scan or change the HTT rings.
   IOLockLock(c->lock);
+  c->txQueue.clear();
   if (c->live) {
     c->quiescing = true;
     gMsixWake.kick();
@@ -89,6 +93,7 @@ extern "C" void piano_wifi_awdl_detach(void *ctx)
     if (s.live) s.quiescing = true;
     renew(s.settings);
     s.action.bytes = 0;
+    s.txQueue.clear();
     memset(&s.status, 0, sizeof s.status);
     return 0;
   });
@@ -101,6 +106,7 @@ extern "C" int piano_wifi_awdl_configure(int enable, uint32_t mode, const uint8_
   return awdlControl([&](AwdlControl &c) {
     if (!enable) {
       c.action.bytes = 0;
+      c.txQueue.clear();
       if (c.live) c.quiescing = true;
     }
     return c.settings.configure(enable, mode, mac);
@@ -126,6 +132,16 @@ extern "C" int piano_wifi_awdl_tx_action(const uint8_t *dst, uint32_t freq, cons
     return c.settings.enabled ? c.action.put(dst, freq, body, len) : -1;
   });
 }
+extern "C" int piano_wifi_awdl_tx_data(const uint8_t *eth, size_t len)
+{
+  if (!eth || len < 14 || len > NW_AWDL_MAX_ETH_FRAME) return -EINVAL;
+  const int rc = awdlControl([&](AwdlControl &c) {
+    if (!c.settings.enabled || c.quiescing) return -ENETDOWN;
+    return c.txQueue.push(eth, len, nowMs()) ? 0 : -ENOBUFS;
+  });
+  if (!rc) gMsixWake.kick();
+  return rc;
+}
 extern "C" void piano_wifi_awdl_status_get(pw_awdl_status *out)
 {
   if (awdlControl([&](AwdlControl &c) { *out = c.status; return 0; })) memset(out, 0, sizeof *out);
@@ -138,10 +154,24 @@ extern "C" void piano_wifi_awdl_country_get(char cc[3])
 namespace {
 struct AwdlPass {
   AwdlEngine engine;
+  DpRxDedup en0Dedup;
   pw_awdl_status snapshot;
   uint64_t windowStart, lastFrame;
-  uint32_t frames, previous;
-  bool busy;
+  uint32_t frames, previous, lastPeerEvents;
+  bool busy, en0DedupWasActive;
+
+  bool dedupActive(uint64_t now)
+  {
+    if (engine.en0DedupActive(now)) {
+      en0DedupWasActive = true;
+      return true;
+    }
+    if (en0DedupWasActive) {
+      en0Dedup.reset();
+      en0DedupWasActive = false;
+    }
+    return false;
+  }
 
   void traffic(nw_sta_coex_state &sta, uint64_t now)
   {
@@ -159,20 +189,31 @@ struct AwdlPass {
 };
 AwdlPass *gAwdlPass; // ladder only
 
+inline DpRxDedup *awdlEn0Dedup(uint64_t now)
+{
+  return gAwdlPass && gAwdlPass->dedupActive(now) ? &gAwdlPass->en0Dedup : nullptr;
+}
+
 void awdlBegin()
 {
   if (!gAwdlControl || !gL8.on || gLink.httEndpoint <= 0) return;
   void *storage = IOMallocZero(sizeof(AwdlPass));
   if (!storage) return;
   auto *pass = ::new (storage) AwdlPass();
+  const uint8_t offchanSvc = wmiOffchanDataTxServices(gLink.caps, gLink.services);
   const AwdlTransport io = {nullptr,
     [](void *, const uint8_t *p, uint32_t n) { return linkSendWmi(gLink, p, n); },
-    [](void *, const uint8_t *p, uint32_t n) { return linkSendHtt(gLink, p, n); }};
-  if (!pass->engine.begin(io, gLink.vdevMac, linkdetail::chainCountOf(gLink.caps.rfChains), gArena)) {
+    [](void *, const uint8_t *p, uint32_t n) { return linkSendHtt(gLink, p, n); },
+    [](void *, bool active) { __atomic_store_n(&piano_wcn_wifi_ch6_coex, active ? 1u : 0u, __ATOMIC_RELEASE); }};
+  if (!pass->engine.begin(io, gLink.vdevMac, linkdetail::chainCountOf(gLink.caps.rfChains), gArena, offchanSvc)) {
     IOFree(pass, sizeof *pass);
-    note("AWDL: no discovery engine for this radio pass");
+    note("AWDL: no discovery/data engine for this radio pass");
     return;
   }
+  note("AWDL: service-available=%u offchan-svc=%#x (bit123=%u bit144=%u) ext=%08x %08x %08x %08x",
+       gLink.services.seen ? 1u : 0u, unsigned(offchanSvc),
+       (offchanSvc & kWmiOffchanSvcTxWmi) ? 1u : 0u, (offchanSvc & kWmiOffchanSvcDataTid) ? 1u : 0u,
+       gLink.services.extBitmap[0], gLink.services.extBitmap[1], gLink.services.extBitmap[2], gLink.services.extBitmap[3]);
   gTransport->htt.moOwned = true;
   gAwdlPass = pass;
 }
@@ -182,12 +223,26 @@ bool awdlEvent(uint32_t id, const uint8_t *p, uint32_t n)
   return gAwdlPass && gAwdlPass->engine.event(id, p, n, nowUs());
 }
 
-__attribute__((noinline)) void awdlPollMo(AwdlEngine &a, bool active)
+__attribute__((noinline)) void awdlPollMo(AwdlPass &pass, bool active, const pw_awdl_events &sink)
 {
-  dpPollAwdlMo(gDp, gChipIo, a.mo, active && a.ready(), a.roc.target_freq_mhz, nowUs(),
-               [&](const uint8_t *p, uint32_t n, bool raw, int8_t rssi, uint32_t freq, uint64_t us) {
-                 return a.receive(p, n, raw, rssi, freq, us);
+  auto &a = pass.engine;
+  const uint64_t us = nowUs();
+  const uint64_t ms = us / 1000;
+  const bool reinject = active && a.en0ReinjectActive() && gL8.live;
+  DpRxDedup *const dedup = pass.dedupActive(ms) ? &pass.en0Dedup : nullptr;
+  uint32_t reinjectedNow = 0;
+  dpPollAwdlMo(gDp, gChipIo, a.mo, active && a.ready(), reinject, a.roc.target_freq_mhz, us, dedup,
+               [&](const uint8_t *p, uint32_t n, bool raw, int8_t rssi, uint32_t freq, uint64_t ts) {
+                 return a.receive(p, n, raw, rssi, freq, ts);
+               },
+               [&](const uint8_t *p, uint32_t n, bool raw, int8_t, uint32_t, uint64_t ts) {
+                 return a.receiveData(p, n, raw, ts, sink);
+               },
+               [&](uint32_t kind, const uint8_t *frame, uint32_t length) {
+                 ++reinjectedNow;
+                 level8Deliver(kind, frame, length, ms);
                });
+  if (reinjectedNow && gNetRxBatchTurn) level8FinishRxBatch(true);
 }
 
 void awdlAcknowledge(AwdlControl &c)
@@ -229,11 +284,16 @@ __attribute__((noinline)) void awdlTurn(bool safe, bool connected, bool stopping
       a.action = c.action;
       c.action.bytes = 0;
     }
+    while (!c.txQueue.empty() && !a.dataQueue.full()) {
+      const auto &item = c.txQueue.at(0);
+      a.enqueueData(item.eth, item.len, nowMs());
+      c.txQueue.popFront();
+    }
   }
   const pw_awdl_events sink = c.sink;
   IOLockUnlock(c.lock);
 
-  awdlPollMo(a, run);
+  awdlPollMo(pass, run, sink);
   if (run) {
     a.drain(sink);
     a.turn(sta, gLink.chanList, nowUs(), gLink.options.settleMs);
@@ -241,9 +301,12 @@ __attribute__((noinline)) void awdlTurn(bool safe, bool connected, bool stopping
 
   auto &st = pass.snapshot;
   a.status(st, nowMs());
+  const uint32_t peerEvents = a.proto.stats.peers_added + a.proto.stats.peers_expired;
   IOLockLock(c.lock);
-  const bool sync = st.enabled && c.status.enabled &&
-                    (st.is_master != c.status.is_master || memcmp(st.master_mac, c.status.master_mac, 6));
+  const bool sync = st.enabled != c.status.enabled || st.is_master != c.status.is_master ||
+                    memcmp(st.master_mac, c.status.master_mac, 6) != 0 || st.peer_count != c.status.peer_count ||
+                    peerEvents != pass.lastPeerEvents;
+  pass.lastPeerEvents = peerEvents;
   const bool seq = st.enabled && memcmp(st.chanseq, c.status.chanseq, sizeof st.chanseq);
   c.status = st;
   if (!run && a.quiet()) awdlAcknowledge(c);
@@ -278,13 +341,19 @@ __attribute__((noinline)) void awdlEnd()
       break;
     }
     linkPump(gLink, nowMs());
-    awdlPollMo(a, false);
+    const pw_awdl_events noSink = {};
+    awdlPollMo(*gAwdlPass, false, noSink);
     IOSleep(1);
   }
+  __atomic_store_n(&piano_wcn_wifi_ch6_coex, 0u, __ATOMIC_RELEASE);
   // Distinguish status-only reception from payload delivery at the RAM boot without logging any peer data.
-  note("AWDL: ROC starts %u completed %u, PSF/MIF submitted %u/%u received %u/%u, MO status %u candidates %u accepted %u",
+  note("AWDL: ROC starts %u completed %u, PSF/MIF tx %u/%u rx %u/%u, Data tx %u (offchan %u fallback %u compl %u) rx %u (dedup %u), "
+       "MO status %u act %u/%u data %u/%u en0-reinj %u en0-dedup %u",
        a.roc.stats.starts, a.roc.stats.completions, a.proto.stats.tx_psf, a.proto.stats.tx_mif,
-       a.proto.stats.rx_psf, a.proto.stats.rx_mif, a.mo.statusPpdus, a.mo.errActionCandidates, a.mo.errActionDelivered);
+       a.proto.stats.rx_psf, a.proto.stats.rx_mif, a.proto.stats.tx_data, a.txOffchanData, a.txOffchanFallback,
+       a.txOffchanCompletions, a.proto.stats.rx_data, a.rxDataDedup, a.mo.statusPpdus,
+       a.mo.errActionCandidates, a.mo.errActionDelivered, a.mo.errDataCandidates, a.mo.errDataDelivered,
+       a.mo.errEn0Reinjected, a.mo.errEn0DedupDropped);
   nw_awdl_rx_hook_unbind(&a.rx);
   gTransport->htt.moOwned = false;
   awdlControl([](AwdlControl &c) {

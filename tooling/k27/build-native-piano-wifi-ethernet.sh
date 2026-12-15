@@ -53,7 +53,8 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoWifiEthernet "$D/package/Pian
 # 12.3 KiB free above on the 16 KiB stack.
 for entry in filterIoctl attachTick scanDoneTick associationTick reportTick sysctlAccept netBatchInput netBatchFinish \
     PianoWifiAwdl7request PianoWifiAwdlUc14externalMethod PianoWifiAwdlInterface14performCommand PianoWifiAwdl15drainNodeEvents \
-    PianoWifiAwdl5start PianoWifiAwdl8actionRx PianoWifiAwdl12stateChanged PianoWifiAwdl15sequenceChanged PianoWifiAwdl4stop; do
+    PianoWifiAwdl5start PianoWifiAwdl8actionRx PianoWifiAwdl6dataRx PianoWifiAwdl12outputPacket PianoWifiAwdl12stateChanged \
+    PianoWifiAwdl15sequenceChanged PianoWifiAwdl4stop; do
   python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoWifiEthernet.o" "$entry" --max 4096 --brief --indirect userIn,userOut >&2
 done
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \

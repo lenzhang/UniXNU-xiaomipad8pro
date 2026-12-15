@@ -552,6 +552,7 @@ static inline bool piano_wcn_vrm_enable_pending(Read read, const Layout &layout,
 
 extern "C" volatile uint32_t piano_wcn_rails_state;   // PianoA830's (board/PianoA830.cpp)
 extern "C" volatile uint32_t piano_wcn_pmu_owner;
+extern "C" volatile uint32_t piano_wcn_wifi_ch6_coex;   // 1 while PianoWifi AWDL uses 2.4 GHz ch 6 (PianoBluetooth LE scan clamp)
 
 struct PianoWcnKernelRails {
     PianoWcnRails rails;
