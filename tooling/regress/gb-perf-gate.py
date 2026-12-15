@@ -36,6 +36,10 @@ checkout's git-ignored host-check notes):
 Known-pending code FAILs (coordinator 12-15 17:0x, Path Tracer=0 on S36p40 with its fix in S36p41): `known-add` writes a
 row for named kits only; a matching failure is logged `KNOWN-FIXED-IN <kit> <reason>` and does not count; when only
 known rows fail the verdict is FAIL-KNOWN (the next kit is not blocked if it carries the fix). Never for later kits.
+KNOWN-OPEN rows (coordinator 12-15 18:3x, Photo Editor MC -74 % since the S36p38/39 userland, open, expires at S36p42): `known-add
+--kind cpu --section mc --open` for one CPU workload: the CPU MC limit is then judged on the geomean of the OTHER MC workloads
+against the reference's (the collapsed workload logged `KNOWN-OPEN <reason>`); the rest of the CPU (SC, the other MC
+workloads) still has to be within limits. Kits listed in the reference's `no_raise_kits` never raise a reference.
 Prints one line `GB-PERF-GATE PASS|FAIL|FAIL-KNOWN|VOID: why` (VOID only from `grade` while a rerun is still due).
 Exit 0 PASS, 1 FAIL, 2 VOID, 3 usage or harness error, 4 FAIL-KNOWN.
 
@@ -101,7 +105,31 @@ def load_doc(path):
 
 
 def cpu_scores(doc):
-    return {"sc": int(doc.get("score") or 0), "mc": int(doc.get("multicore_score") or 0)}
+    out = {"sc": int(doc.get("score") or 0), "mc": int(doc.get("multicore_score") or 0)}
+    for sec in doc.get("sections", []):
+        key = {"Single-Core": "sc_workloads", "Multi-Core": "mc_workloads"}.get(sec.get("name"))
+        if key:
+            out[key] = {w["name"]: int(w.get("score") or 0) for w in sec.get("workloads", [])}
+    return out
+
+
+def ref_cpu_workloads(ref, section):
+    """The CPU reference's per-workload scores for `section` (sc|mc): stored in the entry, else read from its source
+    upload; {} when neither is available."""
+    key = f"{section}_workloads"
+    if ref.get(key):
+        return ref[key]
+    try:
+        return cpu_scores(load_doc(ref["source"])).get(key, {})
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
+def geomean_pct(new, old, skip):
+    """Geomean of new/old over the workloads both have, except `skip`, as a percent change; None if none."""
+    import math
+    logs = [math.log(new[n] / old[n]) for n in old if n != skip and n in new and new[n] > 0 and old[n] > 0]
+    return (math.exp(sum(logs) / len(logs)) - 1) * 100 if logs else None
 
 
 def gpu_scores(doc):
@@ -248,7 +276,9 @@ def pct(new, old):
     return (new - old) * 100.0 / old if old else 0.0
 
 
-def grade_cpu(part, ref, tol):
+def grade_cpu(part, ref, tol, known=()):
+    """known: [(section, workload, label)] KNOWN-OPEN CPU rows for this kit. A section that fails only because of its
+    known workload (the geomean of its other workloads is within the limit) is reported as the known label instead."""
     fails, lines = [], []
     if not ref:
         return ["no CPU reference for this pad"], lines
@@ -256,8 +286,26 @@ def grade_cpu(part, ref, tol):
     for k, name in (("sc", "SC"), ("mc", "MC")):
         d = pct(s[k], ref[k])
         lines.append(f"cpu {name} {s[k]} vs {ref[k]} ({d:+.1f} %)")
-        if d < -tol:
-            fails.append(f"CPU {name} {s[k]} is {d:+.1f} % vs {ref[k]} (limit -{tol:g} %)")
+        if d >= -tol:
+            continue
+        text = f"CPU {name} {s[k]} is {d:+.1f} % vs {ref[k]} (limit -{tol:g} %)"
+        for sec, wl, label in known:
+            if sec != k:
+                continue
+            new, old = s.get(f"{k}_workloads", {}), ref_cpu_workloads(ref, k)
+            if wl not in new or wl not in old:
+                lines.append(f"  known-open {name} {wl}: no per-workload score in the run or the reference; not applied")
+                continue
+            wd = pct(new[wl], old[wl])
+            rest = geomean_pct(new, old, wl)
+            lines.append(f"  {name} {wl} {new[wl]} vs {old[wl]} ({wd:+.1f} %); the other {name} workloads "
+                         + (f"{rest:+.1f} % (geomean)" if rest is not None else "n/a"))
+            if wd < -tol and rest is not None and rest >= -tol:
+                text = f"{label} ({text}; {wl} {wd:+.1f} %, the other {name} workloads {rest:+.1f} %)"
+                break
+            if rest is not None:
+                text += f" [without the known-open {wl}: {rest:+.1f} %, still beyond the limit]"
+        fails.append(text)
     return fails, lines
 
 
@@ -294,11 +342,14 @@ def maybe_raise(ref_all, pad, cpu, gpu, kit, gpu_fails, out):
     WORKLOAD_KEEP_PCT higher, so the per-workload bar never sits at one run's lucky maximum."""
     raised = []
     padref = ref_all.setdefault(pad, {})
+    if kit in ref_all.get("no_raise_kits", []):
+        out.append(f"no reference raise: {kit} is listed in no_raise_kits")
+        return raised
     if cpu and cpu["valid"]:
         r, s = padref.get("cpu"), cpu["scores"]
         if r and pct(s["sc"], r["sc"]) >= RAISE_PCT and pct(s["mc"], r["mc"]) >= RAISE_PCT:
             hist = r.pop("history", [])
-            hist.append({k: r[k] for k in ("label", "source", "set", "sc", "mc")})
+            hist.append({k: r[k] for k in ("label", "source", "set", "sc", "mc") if k in r})
             padref["cpu"] = ref_entry("cpu", s, kit, cpu["evidence"]["upload"])
             padref["cpu"]["history"] = hist
             raised.append("cpu")
@@ -336,8 +387,12 @@ def known_rows(padref, kit):
     rows = []
     for k in padref.get("known", []):
         if kit in k.get("kits", []):
-            rows.append((k["kind"], k["workload"], k["cond"], k["fixed_in"], k["reason"]))
+            rows.append((k["kind"], k["workload"], k["cond"], k["fixed_in"], k["reason"], k.get("section", "")))
     return rows
+
+
+def known_label(fixed_in, reason):
+    return f"KNOWN-OPEN {reason}" if fixed_in == "OPEN" else f"KNOWN-FIXED-IN {fixed_in} {reason}"
 
 
 def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=SPIN_PCT, final=True, do_raise=False):
@@ -354,11 +409,13 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
     gpu_fails = []
 
     def is_known(text):
-        for kind, wl, cond, fixed_in, reason in known:
+        if text.startswith("KNOWN-"):       # already labelled by grade_cpu (a KNOWN-OPEN CPU row)
+            return text
+        for kind, wl, cond, fixed_in, reason, _sec in known:
             if kind == "gpu" and cond == "zero" and text.startswith(f"GPU {wl} = 0"):
-                return f"KNOWN-FIXED-IN {fixed_in} {reason} ({text})"
+                return f"{known_label(fixed_in, reason)} ({text})"
             if kind == "gpu" and cond == "below" and text.startswith(f"GPU {wl} ") and " % vs " in text:
-                return f"KNOWN-FIXED-IN {fixed_in} {reason} ({text})"
+                return f"{known_label(fixed_in, reason)} ({text})"
         return None
 
     def add(texts):
@@ -385,7 +442,8 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
                 gpu_fails = gpu_fails + zero
             continue
         if part["kind"] == "cpu":
-            f, lines = grade_cpu(part, padref.get("cpu"), cpu_tol)
+            f, lines = grade_cpu(part, padref.get("cpu"), cpu_tol,
+                                 [(sec, wl, known_label(fi, rs)) for kd, wl, _c, fi, rs, sec in known if kd == "cpu"])
         else:
             f, lines = grade_gpu(part, padref.get("gpu"), gpu_tol)
             gpu_fails = f
@@ -423,12 +481,22 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
 def cmd_known_add(args):
     ref_all = load_ref(args.ref)
     padref = ref_all.setdefault(args.pad, {})
-    row = {"kind": "gpu", "workload": args.workload, "cond": args.cond, "kits": args.kits.split(","),
-           "fixed_in": args.fixed_in, "reason": args.reason,
+    if args.kind == "cpu" and args.section not in ("sc", "mc"):
+        print("known-add: --kind cpu needs --section sc|mc")
+        return 3
+    fixed_in = "OPEN" if args.open else args.fixed_in
+    if not fixed_in:
+        print("known-add: give --fixed-in KIT or --open")
+        return 3
+    row = {"kind": args.kind, "workload": args.workload, "cond": args.cond, "kits": args.kits.split(","),
+           "fixed_in": fixed_in, "reason": args.reason,
            "set": datetime.datetime.now().strftime("%Y-%m-%d %H:%M")}
+    if args.kind == "cpu":
+        row["section"] = args.section
     padref.setdefault("known", []).append(row)
     save_ref(args.ref, ref_all)
-    print(f"{args.pad} known: GPU {args.workload} {args.cond} on {args.kits} -> KNOWN-FIXED-IN {args.fixed_in}")
+    print(f"{args.pad} known: {args.kind.upper()} {args.section + ' ' if args.kind == 'cpu' else ''}{args.workload} "
+          f"{args.cond} on {args.kits} -> {known_label(fixed_in, args.reason)}")
     return 0
 
 
@@ -681,7 +749,10 @@ def main(argv=None):
     p.add_argument("workload", help='GPU workload name, e.g. "Path Tracer"')
     p.add_argument("--cond", choices=["zero", "below"], default="zero")
     p.add_argument("--kits", required=True, help="comma list of kit labels it applies to (never later kits)")
-    p.add_argument("--fixed-in", required=True)
+    p.add_argument("--fixed-in", default=None)
+    p.add_argument("--open", action="store_true", help="KNOWN-OPEN: no fix yet (the kits list is its expiry)")
+    p.add_argument("--kind", choices=["gpu", "cpu"], default="gpu")
+    p.add_argument("--section", choices=["sc", "mc"], default=None, help="CPU rows: the section of the workload")
     p.add_argument("--reason", required=True)
     p.add_argument("--ref", default=None)
     p.set_defaults(func=cmd_known_add)

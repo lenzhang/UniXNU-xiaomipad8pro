@@ -30,8 +30,11 @@ def upload(path, doc):
         f.write(body)
 
 
-def cpu_doc(sc, mc):
-    return {"score": sc, "multicore_score": mc, "sections": [{"name": "Single-Core", "workloads": []}]}
+def cpu_doc(sc, mc, mcw=None):
+    secs = [{"name": "Single-Core", "workloads": []}]
+    if mcw:
+        secs.append({"name": "Multi-Core", "workloads": [{"name": n, "score": v} for n, v in mcw.items()]})
+    return {"score": sc, "multicore_score": mc, "sections": secs}
 
 
 def gpu_doc(score, wl):
@@ -65,7 +68,7 @@ def folder(root, name, cpu=(2280, 7330), gpu=None, **kw):
     os.makedirs(d, exist_ok=True)
     open(os.path.join(d, "00-driver.log"), "w").close()
     if cpu is not None:
-        part(d, "04", "score-cpu1-DL_inst", cpu_doc(*cpu), **kw.get("cpu_kw", {}))
+        part(d, "04", "score-cpu1-DL_inst", cpu_doc(*cpu, kw.get("mcw")), **kw.get("cpu_kw", {}))
     g = dict(WL) if gpu is None else gpu
     if g is not False:
         part(d, "05", "score1-DL_inst", gpu_doc(kw.get("gpu_score", 9330), g), **kw.get("gpu_kw", {}))
@@ -299,6 +302,60 @@ class RunTests(Base):
         self.assertNotIn("LOCK_PREHELD", env1)
         self.assertTrue(buf.getvalue().startswith("GB-PERF-GATE PASS"))
         self.assertTrue(os.path.exists(os.path.join(out, "gb-perf-gate.json")))
+
+
+MCW = {"File Compression": 7230, "Navigation": 6100, "HTML5 Browser": 5200, "PDF Renderer": 6900, "Photo Library": 5400,
+       "Clang": 8800, "Text Processing": 3100, "Photo Editor": 5733}
+
+
+class KnownOpenTests(Base):
+    """Coordinator 12-15 18:3x: Photo Editor MC -74 % since the S36p38/39 userland, KNOWN-OPEN for S36p40/S36p41 only."""
+    def setUp(self):
+        super().setUp()
+        with open(self.ref) as f:
+            ref = json.load(f)
+        ref["pad1"]["cpu"]["mc_workloads"] = dict(MCW)
+        ref["no_raise_kits"] = ["S36p40", "S36p41"]
+        with open(self.ref, "w") as f:
+            json.dump(ref, f)
+        with redirect_stdout(io.StringIO()):
+            rc = gbgate.main(["known-add", "pad1", "Photo Editor", "--kind", "cpu", "--section", "mc", "--cond", "below",
+                              "--kits", "S36p40,S36p41", "--open", "--reason", "Photo Editor MC -74 % since S38/39 userland",
+                              "--ref", self.ref])
+        self.assertEqual(rc, 0)
+
+    def run_folder(self, scale_other, name="a1", gpu_score=9330):
+        mcw = {n: (1472 if n == "Photo Editor" else round(v * scale_other)) for n, v in MCW.items()}
+        return folder(self.root, name, cpu=(2276, 5913), mcw=mcw, gpu_score=gpu_score)
+
+    def g(self, dirs, kit, do_raise=False):
+        return gbgate.grade("pad1", dirs, self.ref, kit, do_raise=do_raise)
+
+    def test_photo_editor_only_is_fail_known_for_named_kits(self):
+        d = self.run_folder(0.99)
+        v, why, out, _ = self.g([d], "S36p41")
+        self.assertEqual(v, "FAIL-KNOWN", why)
+        self.assertIn("KNOWN-OPEN Photo Editor MC -74 % since S38/39 userland", why)
+        v, why, _, _ = self.g([d], "S36p42")          # expired: a hard FAIL on the next kit
+        self.assertEqual(v, "FAIL", why)
+        self.assertNotIn("KNOWN-OPEN", why)
+
+    def test_other_workloads_down_still_fail(self):
+        d = self.run_folder(0.95)                       # the uniform -5 % is not covered by the row
+        v, why, _, _ = self.g([d], "S36p41")
+        self.assertEqual(v, "FAIL", why)
+        self.assertIn("still beyond the limit", why)
+
+    def test_no_raise_kits(self):
+        d = self.run_folder(1.0, gpu_score=9800)        # GPU total +5 %: would raise
+        with open(self.ref) as f:
+            ref = json.load(f)
+        ref["pad1"]["known"] = []
+        with open(self.ref, "w") as f:
+            json.dump(ref, f)
+        _, _, out, summary = self.g([d], "S36p41", do_raise=True)
+        self.assertFalse(summary.get("raised"))
+        self.assertTrue(any("no reference raise: S36p41" in ln for ln in out))
 
 
 # --- fail-closed (coordinator 12-15 17:5x: S36p40's gate was HUP'd mid-Metal and the post logged a clean exit) --------
