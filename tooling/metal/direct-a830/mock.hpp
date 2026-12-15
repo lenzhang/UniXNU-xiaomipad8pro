@@ -14,6 +14,20 @@ struct MockAddress {
     uint64_t handle, offset;
 };
 
+inline MockLayout copy_layout(DMLayout layout, uint64_t submission = 0,
+                              MockStage stage = MockStage::compute, uint32_t set = UINT32_MAX,
+                              uint32_t bind = UINT32_MAX, uint64_t generation = 0)
+{
+    const uint32_t target_set = set == UINT32_MAX ? layout.root : set;
+    MockLayout copy{
+        .key = {submission, generation, bind, stage, target_set, layout.root},
+        .sentinel = stage != MockStage::compute || target_set == 0,
+    };
+    if (layout.count && layout.kinds)
+        copy.kinds.assign(layout.kinds, layout.kinds + layout.count);
+    return copy;
+}
+
 inline const MockLayout* find_mock_layout(std::span<const MockLayout> layouts,
                                          MockStage stage, uint32_t set, uint32_t bind)
 {
@@ -68,8 +82,20 @@ bool check_mock_layout(const MockLayout& layout, uint64_t heap, uint32_t bind,
         } else if (slot.kind == 3) {
             constexpr auto mip = A8XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR | A8XX_TEX_SAMP_0_MIPMAPING_DIS;
             const auto min_lod = (d[1] & A8XX_TEX_SAMP_1_MIN_LOD__MASK) >> A8XX_TEX_SAMP_1_MIN_LOD__SHIFT;
+            const auto aniso = (d[0] & A8XX_TEX_SAMP_0_ANISO__MASK) >> A8XX_TEX_SAMP_0_ANISO__SHIFT;
+            const auto wrap_s = (d[0] & A8XX_TEX_SAMP_0_WRAP_S__MASK) >> A8XX_TEX_SAMP_0_WRAP_S__SHIFT;
+            const auto wrap_t = (d[0] & A8XX_TEX_SAMP_0_WRAP_T__MASK) >> A8XX_TEX_SAMP_0_WRAP_T__SHIFT;
+            const auto wrap_r = (d[0] & A8XX_TEX_SAMP_0_WRAP_R__MASK) >> A8XX_TEX_SAMP_0_WRAP_R__SHIFT;
+            const auto reduction = (d[1] & A8XX_TEX_SAMP_1_REDUCTION_MODE__MASK) >>
+                                   A8XX_TEX_SAMP_1_REDUCTION_MODE__SHIFT;
+            const bool fast_border = (d[2] & A8XX_TEX_SAMP_2_FASTBORDERCOLOREN) != 0;
             if ((d[0] & mip) == mip || min_lod > (d[1] & A8XX_TEX_SAMP_1_MAX_LOD__MASK) ||
-                (d[0] & (1u << 15)) || (d[2] & 0x78u) || !zero(d.subspan(3)))
+                (d[0] & A8XX_TEX_SAMP_0_MSAA_BOX_FILTERING) || aniso > A6XX_TEX_ANISO_16 ||
+                wrap_s > A6XX_TEX_MIRROR_CLAMP || wrap_t > A6XX_TEX_MIRROR_CLAMP || wrap_r > A6XX_TEX_MIRROR_CLAMP ||
+                reduction > A6XX_REDUCTION_MODE_MAX || (d[2] & 0x78u) ||
+                (fast_border ? (d[2] & A8XX_TEX_SAMP_2_BCOLOR__MASK) != 0
+                             : (d[2] & A8XX_TEX_SAMP_2_FASTBORDERCOLOR__MASK) != 0) ||
+                !zero(d.subspan(3)))
                 return false;
         } else if (slot.kind == 1 || slot.kind == 2 || slot.kind == 4) {
             const auto type = (d[1] & A8XX_TEX_MEMOBJ_1_TYPE__MASK) >> A8XX_TEX_MEMOBJ_1_TYPE__SHIFT;
@@ -86,14 +112,26 @@ bool check_mock_layout(const MockLayout& layout, uint64_t heap, uint32_t bind,
             if (slot.kind == 4) {
                 unsigned texel_bytes;
                 switch (format) {
-                case FMT6_A8_UNORM: case FMT6_8_UNORM: texel_bytes = 1; break;
-                case FMT6_8_8_UNORM: case FMT6_16_FLOAT: case FMT6_16_UINT: texel_bytes = 2; break;
-                case FMT6_8_8_8_8_UNORM: case FMT6_8_8_8_8_UINT: case FMT6_10_10_10_2_UNORM:
-                case FMT6_16_16_FLOAT: case FMT6_32_FLOAT: case FMT6_32_UINT: case FMT6_32_SINT:
+                case FMT6_A8_UNORM: case FMT6_8_UNORM: case FMT6_8_SNORM:
+                case FMT6_8_UINT: case FMT6_8_SINT:
+                    texel_bytes = 1; break;
+                case FMT6_8_8_UNORM: case FMT6_8_8_SNORM: case FMT6_8_8_UINT: case FMT6_8_8_SINT:
+                case FMT6_16_UNORM: case FMT6_16_SNORM: case FMT6_16_FLOAT:
+                case FMT6_16_UINT: case FMT6_16_SINT:
+                    texel_bytes = 2; break;
+                case FMT6_8_8_8_8_UNORM: case FMT6_8_8_8_8_SNORM:
+                case FMT6_8_8_8_8_UINT: case FMT6_8_8_8_8_SINT:
+                case FMT6_10_10_10_2_UNORM: case FMT6_10_10_10_2_UINT: case FMT6_11_11_10_FLOAT:
+                case FMT6_16_16_UNORM: case FMT6_16_16_SNORM: case FMT6_16_16_FLOAT:
+                case FMT6_16_16_UINT: case FMT6_16_16_SINT:
+                case FMT6_32_FLOAT: case FMT6_32_UINT: case FMT6_32_SINT:
                     texel_bytes = 4; break;
-                case FMT6_16_16_16_16_UNORM: case FMT6_16_16_16_16_FLOAT: case FMT6_32_32_FLOAT:
+                case FMT6_16_16_16_16_UNORM: case FMT6_16_16_16_16_SNORM:
+                case FMT6_16_16_16_16_FLOAT: case FMT6_16_16_16_16_UINT: case FMT6_16_16_16_16_SINT:
+                case FMT6_32_32_FLOAT: case FMT6_32_32_UINT: case FMT6_32_32_SINT:
                     texel_bytes = 8; break;
-                case FMT6_32_32_32_32_FLOAT: texel_bytes = 16; break;
+                case FMT6_32_32_32_32_FLOAT: case FMT6_32_32_32_32_UINT: case FMT6_32_32_32_32_SINT:
+                    texel_bytes = 16; break;
                 default: return false;
                 }
                 if (!d[2] || d[2] >= (1u << 29) || (d[4] & ~A8XX_TEX_MEMOBJ_4_SRGB) || !zero(d.subspan(5)))
@@ -109,6 +147,7 @@ bool check_mock_layout(const MockLayout& layout, uint64_t heap, uint32_t bind,
                 const uint64_t layers = type == A6XX_TEX_CUBE ? uint64_t(depth) * 6 : depth;
                 const auto rows = uint64_t(height) * (pitch_bits / 8);
                 if (!width || !height || (d[2] >> 30) == 3 || pitch_bits % 8 || pitch_bits / 8 < width ||
+                    (tile != TILE6_LINEAR && tile != TILE6_2 && tile != TILE6_3) ||
                     type > A6XX_TEX_3D || (layers > 1 && layer_stride < rows) ||
                     (d[7] & ~(A8XX_TEX_MEMOBJ_7_ARRAY_SLICE_OFFSET__MASK | A8XX_TEX_MEMOBJ_7_MIN_ARRAY_SLIZE_OFFSET__MASK)) ||
                     (d[9] & ~A8XX_TEX_MEMOBJ_9_MIN_LOD_CLAMP__MASK) || (d[4] & A8XX_TEX_MEMOBJ_4_PRT_EN))
@@ -121,8 +160,9 @@ bool check_mock_layout(const MockLayout& layout, uint64_t heap, uint32_t bind,
                     const uint64_t flag_stride = uint64_t(d[8] & A8XX_TEX_MEMOBJ_8_FLAG_ARRAY_PITCH__MASK) << 12;
                     slot.flag_address = (d[4] & A8XX_TEX_MEMOBJ_4_FLAG_LO__MASK) |
                                         (uint64_t(d[5] & A8XX_TEX_MEMOBJ_5_FLAG_HI__MASK) << 32);
-                    const uint64_t flag_rows = uint64_t(flag_pitch) << (6 + flag_height);
-                    if (!tile || !flag_rows || (layers > 1 && flag_stride < flag_rows) ||
+                    const uint64_t min_flag_height = flag_height ? ((UINT64_C(1) << (flag_height - 1)) + 1) : UINT64_C(1);
+                    const uint64_t flag_rows = (uint64_t(flag_pitch) << 6) * min_flag_height;
+                    if (tile == TILE6_LINEAR || !flag_rows || (layers > 1 && flag_stride < flag_rows) ||
                         (d[5] & ~(A8XX_TEX_MEMOBJ_5_FLAG_HI__MASK | A8XX_TEX_MEMOBJ_5_FLAG_BUFFER_PITCH__MASK |
                                   A8XX_TEX_MEMOBJ_5_MUTABLEEN | A8XX_TEX_MEMOBJ_5_ALL_SAMPLES_CENTER)) ||
                         (d[8] & ~(A8XX_TEX_MEMOBJ_8_FLAG_ARRAY_PITCH__MASK | A8XX_TEX_MEMOBJ_8_FLAG_BUFFER_LOGW__MASK |
@@ -144,7 +184,7 @@ bool check_mock_layout(const MockLayout& layout, uint64_t heap, uint32_t bind,
                 return false;
             slot.data_handle = data->handle;
             slot.data_offset = data->offset;
-            if (slot.flag_handle == slot.data_handle &&
+            if (slot.flag_bytes && slot.flag_handle == slot.data_handle &&
                 (slot.flag_offset <= slot.data_offset ? slot.flag_bytes > slot.data_offset - slot.flag_offset :
                                                        slot.data_bytes > slot.flag_offset - slot.data_offset))
                 return false;
