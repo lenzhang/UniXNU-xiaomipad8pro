@@ -342,6 +342,15 @@ static void testPhyChooseHe()
   CHECK(c.phyMode == kWmiModeHe80 && c.bw80 && !c.bw160 && c.centerFreq == 5000 + 5 * 42);
   CHECK((c.peerFlags & kWmiPeerFlagHe) && (c.peerFlags & kWmiPeerFlag80));
   CHECK(c.nss == 2);
+  CHECK(assocPeerRxStreams(c, n) == 4);
+  CHECK(!assocShortGuardInterval(c));  // The AP's HT SGI does not describe its HE GI.
+  ScanEntry shortGi = n;
+  shortGi.heCap[kDot11HeCapMacBytes + 1] |= 0x40;
+  WmiHeCaps ownShortGi = own;
+  ownShortGi.phy5g[0] |= 0x40u << 8;
+  const PhyChoice heShortGi = phyChoose(shortGi, kPhyVht, 2, true, shortGi.freq, PhyWish160{},
+                                         HeWish{true, false, false, &ownShortGi, nullptr});
+  CHECK(assocShortGuardInterval(heShortGi));
   // the peer's words: the MAC and PHY capabilities as the frame carried them, the operation's low 24 bits (the colour's top
   // byte gone), the rate sets of the 80 MHz pair
   CHECK(c.heCapInfo == rd32(cap) && c.heCapInfoExt == uint32_t(cap[4] | cap[5] << 8));   // the MAC extension: 16 bits only
@@ -386,7 +395,7 @@ static void testPhyChooseHe160()
   cap[6] = uint8_t(kDot11HeWidth40In2G | kDot11HeWidth4080In5G | kDot11HeWidth160In5G);
   wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes, 0xffaa);
   wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 2, 0xfff4);
-  wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 4, 0xffaa);   // rx_mcs_160
+  wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 4, 0xffea);   // rx_mcs_160: three streams
   wr16(cap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 6, 0xfff4);   // tx_mcs_160
   uint8_t op[11] = {};
   wr32(op, 0x2du);
@@ -406,6 +415,7 @@ static void testPhyChooseHe160()
   CHECK(ok.kind == kPhyHe && ok.bw160 && ok.phyMode == kWmiModeHe160 && ok.centerFreq == 5000 + 5 * 50);
   CHECK(ok.heMcsCount == 2);
   CHECK(ok.heMcsRx[1] == 0xfffe && ok.heMcsTx[1] == 0xfffc);   // the 160 pair behind the 80 one
+  CHECK(ok.nss160 == 1 && assocPeerRxStreams(ok, n) == 3);
   // A narrower domain keeps the primary 80 MHz and one MCS pair.
   RegDomain narrow = reg;
   narrow.maxBw5 = 80;
@@ -415,6 +425,7 @@ static void testPhyChooseHe160()
                                       HeWish{true, false, true, &own, &narrow});
   CHECK(refused.kind == kPhyHe && !refused.bw160 && refused.bw80 && refused.phyMode == kWmiModeHe80);
   CHECK(refused.heMcsCount == 1 && refused.why[0]);
+  CHECK(assocPeerRxStreams(refused, n) == 4);
   // The 160 MHz switch off also uses the primary 80 MHz centre.
   const PhyChoice no160 = phyChoose(n, kPhyVht, 2, true, n.freq, PhyWish160{}, HeWish{true, false, false, &own, &reg});
   CHECK(no160.kind == kPhyHe && no160.bw80 && !no160.bw160 && no160.centerFreq == 5210);

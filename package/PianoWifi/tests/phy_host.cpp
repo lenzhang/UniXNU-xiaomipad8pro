@@ -63,11 +63,17 @@ int main()
     CHECK((ht.peerFlags & kWmiPeerFlagHt) && (ht.peerFlags & kWmiPeerFlag40) && (ht.peerFlags & kWmiPeerFlagSpatialMux));
     CHECK((ht.peerFlags & kWmiPeerFlagLdpc) && (ht.peerFlags & kWmiPeerFlagStbc) && !(ht.peerFlags & kWmiPeerFlagVht));
     CHECK((ht.rateCaps & kWmiRcHt) && (ht.rateCaps & kWmiRcSgi) && (ht.rateCaps & kWmiRcCw40) && (ht.rateCaps & kWmiRcDs));
+    CHECK(assocShortGuardInterval(ht) && assocPeerRxStreams(ht, ap) == 3);
+    ScanEntry sgi20Only = ap;
+    sgi20Only.htCap[0] &= ~kDot11HtCapSgi40;
+    const PhyChoice ht40 = phyChoose(sgi20Only, kPhyHt, 2, true, 5180);
+    CHECK(ht40.bw40 && !assocShortGuardInterval(ht40));
     CHECK(ht.maxMpdu == 65535 && ht.mpduDensity == 4);
     const PhyChoice vht = phyChoose(ap, kPhyVht, 2, true, 5180);
     CHECK(vht.kind == kPhyVht && vht.bw80 && vht.phyMode == kWmiModeVht80 && vht.centerFreq == 5210 && vht.nss == 2);
     CHECK((vht.peerFlags & kWmiPeerFlagVht) && (vht.peerFlags & kWmiPeerFlag80) && (vht.peerFlags & kWmiPeerFlagHt));
     CHECK(vht.vhtTxMcs == 0xfffa && vht.vhtRxMcs == 0xfffa);       // MCS 0-9 on two streams both ways
+    CHECK(assocShortGuardInterval(vht) && assocPeerRxStreams(vht, ap) == 3);
     CHECK(vht.maxMpdu == (1u << 20) - 1);                          // the VHT exponent (7) wins over HT's
     // one chain: one stream, MCS 0-7
     const PhyChoice one = phyChoose(ap, kPhyHt, 1, true, 5180);
