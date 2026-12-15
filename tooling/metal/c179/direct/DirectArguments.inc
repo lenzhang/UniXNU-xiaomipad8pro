@@ -173,7 +173,14 @@ static void directArgumentResources(native::Engine::Batch::Dispatch& dispatch, N
     for (id object in residency) {
         if ([object isKindOfClass:NAMDirectBuffer.class])
             args->buffers.push_back([(NAMDirectBuffer*)object computeBinding]);
-        else if ([object conformsToProtocol:@protocol(MTLHeap)])
+        else if ([object isKindOfClass:NAMDirectTable.class] && dispatch.pipeline.uses_argument_table(2)) {
+            auto* table = (NAMDirectTable*)object;
+            // Borrowed render slices expose a GPU address only. Keep the actual
+            // shared CPU mapping alive until the batch captures the table.
+            auto* buffer = (NAMDirectBuffer*)table.storage;
+            args->tables.push_back({[table globalTraceObjectID],
+                {buffer->backing, static_cast<const std::byte*>(buffer.contents)}, buffer.length});
+        } else if ([object conformsToProtocol:@protocol(MTLHeap)])
             args->buffers.push_back(directResidentHeap(object));
     }
     if (images || samplers) {

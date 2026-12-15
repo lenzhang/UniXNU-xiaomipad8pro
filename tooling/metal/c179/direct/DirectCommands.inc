@@ -969,30 +969,39 @@ static native::Size nativeSize(MTLSize value) { return {u32(value.width), u32(va
 - (void)queryInfoWithMaxThreads:(uint32_t)maxThreads;
 - (native::Pipeline)variant:(native::Size)local fullThreadgroups:(bool)fullThreadgroups;
 @end
+static native::LinkedAirFunction directAirFunction(NAMDirectFunction* function,
+    std::span<const native::FunctionConstant> values, native::LinkedAirVisibility visibility)
+{
+    NSData* library = function.libraryBytes;
+    return {{static_cast<const std::byte*>(library.bytes), library.length},
+            (function.entryName ?: function.name).UTF8String,
+            function.entryName ? function.name.UTF8String : "", values, visibility};
+}
+
+static auto withDirectLinks(NSArray* functions, NSArray* privateFunctions, NSArray* binaryFunctions, auto consume)
+{
+    std::vector<std::vector<native::FunctionConstant>> linkConstants;
+    std::vector<native::LinkedAirFunction> links;
+    auto append = [&](NSArray* list, native::LinkedAirVisibility visibility) {
+        for (NAMDirectFunction* function in list) {
+            const auto& values = linkConstants.emplace_back(computeConstants(function));
+            links.push_back(directAirFunction(function, values, visibility));
+        }
+    };
+    append(functions, native::LinkedAirVisibility::public_function);
+    append(privateFunctions, native::LinkedAirVisibility::private_function);
+    append(binaryFunctions, native::LinkedAirVisibility::binary_function);
+    return consume(links);
+}
+
 static auto withComputeAir(NAMDirectComputePipeline* pipeline, auto consume)
 {
     NSData* data = pipeline.function.libraryBytes;
     const auto bytes = std::span(static_cast<const std::byte*>(data.bytes), size_t(data.length));
     const auto constants = computeConstants(pipeline.function);
-    std::vector<std::vector<native::FunctionConstant>> linkConstants;
-    std::vector<native::LinkedAirFunction> links;
-    auto append = [&](NSArray<NAMDirectFunction*>* functions, native::LinkedAirVisibility visibility) {
-        for (NAMDirectFunction* function in functions) {
-            NSData* library = function.libraryBytes;
-            const auto& values = linkConstants.emplace_back(computeConstants(function));
-            links.push_back({
-                {static_cast<const std::byte*>(library.bytes), library.length},
-                (function.entryName ?: function.name).UTF8String,
-                function.entryName ? function.name.UTF8String : "",
-                values, visibility,
-            });
-        }
-    };
-    append(pipeline.linkedFunctions, native::LinkedAirVisibility::public_function);
-    append(pipeline.privateFunctions, native::LinkedAirVisibility::private_function);
-    append(pipeline.binaryFunctions, native::LinkedAirVisibility::binary_function);
     const char* entry = (pipeline.function.entryName ?: pipeline.function.name).UTF8String;
-    return consume(bytes, entry, constants, links);
+    return withDirectLinks(pipeline.linkedFunctions, pipeline.privateFunctions, pipeline.binaryFunctions,
+        [&](const auto& links) { return consume(bytes, entry, constants, links); });
 }
 
 static bool directIsolatedKernel(NAMDirectComputePipeline* pipeline)

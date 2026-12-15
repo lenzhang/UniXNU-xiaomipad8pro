@@ -157,6 +157,8 @@ struct LinkedAirFunction {
     LinkedAirVisibility visibility;
 };
 
+uint32_t function_word(std::span<const LinkedAirFunction> linked, const LinkedAirFunction& candidate);
+
 // Encoder-owned copy. Never expose a writable Buffer, CPU span or GPU
 // address to the caller. Copies of this token share mutation history.
 class InlineBytes {
@@ -236,6 +238,8 @@ struct ArgumentResources {
     std::vector<Buffer> buffers;
     std::vector<Image> images;
     std::vector<State> samplers;
+    struct Table { uint64_t id; std::shared_ptr<const std::byte> storage; size_t length; };
+    std::vector<Table> tables;
 };
 
 struct DispatchResources {

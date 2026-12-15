@@ -444,6 +444,11 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
     }
     return [self newAccelerationStructureWithSize:size];
 }
+- (BOOL)supportsFunctionPointers { return YES; }
+- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function
+{
+    return directHandle(self, nil, 0, function);
+}
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor*>*)arguments
 {
@@ -950,7 +955,9 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
                                                         "op=newRenderPipeline", [&] {
         if (unsupportedPipelineOptions(options, reflection != nullptr))
             throw std::invalid_argument("Direct render pipeline reflection or archive options are unavailable");
-        return makeRenderPipeline(self, descriptor);
+        auto pipeline = makeRenderPipeline(self, descriptor);
+        directRenderLinks(pipeline, descriptor);
+        return pipeline;
     });
     if (!result && gDirectDeviceState->statsEnabled)
         ++gDirectDeviceState->pipelineErrors;
