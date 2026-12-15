@@ -100,15 +100,21 @@ struct AwdlDataQueue {
 
   bool push(const uint8_t *eth, size_t len, uint64_t nowMs)
   {
-    if (!eth || len < 14 || len > NW_AWDL_MAX_ETH_FRAME) return false;
+    return eth && pushCopy(len, nowMs, [&](uint8_t *out) { memcpy(out, eth, len); return true; });
+  }
+
+  template<class Copy>
+  bool pushCopy(size_t len, uint64_t nowMs, Copy copy)
+  {
+    if (len < 14 || len > NW_AWDL_MAX_ETH_FRAME) return false;
     if (count >= kSlots) {
       ++droppedFull;
       return false;
     }
     const uint32_t idx = (head + count) % kSlots;
+    if (!copy(entries[idx].eth)) return false;
     entries[idx].queuedMs = nowMs;
     entries[idx].len = uint16_t(len);
-    memcpy(entries[idx].eth, eth, len);
     ++count;
     return true;
   }

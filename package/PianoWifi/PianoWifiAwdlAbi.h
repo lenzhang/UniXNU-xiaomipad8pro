@@ -9,6 +9,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#ifdef KERNEL
+#include <sys/kpi_mbuf.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -99,7 +102,9 @@ int  piano_wifi_awdl_set_chanseq(const uint16_t *freqs_mhz, size_t count);
 int  piano_wifi_awdl_set_election_params(const struct pw_awdl_election_params *params);
 int  piano_wifi_awdl_set_service_tlvs(const uint8_t *tlvs, size_t len);
 int  piano_wifi_awdl_tx_action(const uint8_t *dst_mac, uint32_t freq_mhz, const uint8_t *action_body, size_t len);
-int  piano_wifi_awdl_tx_data(const uint8_t *eth, size_t len);
+#ifdef KERNEL
+int  piano_wifi_awdl_tx_data(mbuf_t packet, size_t len); // borrows packet for one nonblocking copy
+#endif
 void piano_wifi_awdl_status_get(struct pw_awdl_status *out);
 void piano_wifi_awdl_country_get(char cc[3]);
 void piano_wifi_awdl_sleep_quiesce(void);

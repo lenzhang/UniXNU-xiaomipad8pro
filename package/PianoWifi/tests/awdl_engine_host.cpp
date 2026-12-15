@@ -428,6 +428,20 @@ static Bytes makeIpv6Udp(const uint8_t dst[6], const uint8_t src[6], uint16_t sp
 
 static void offchanDataTx()
 {
+  // Direct output copies into an unpublished slot. A failed copy consumes
+  // nothing, and a full queue never touches another packet.
+  {
+    auto stage = std::make_unique<AwdlDataQueue>();
+    CHECK(!stage->pushCopy(14, 10, [](uint8_t *p) { p[0] = 99; return false; }));
+    CHECK(stage->empty());
+    for (unsigned i = 0; i < stage->kSlots; ++i)
+      CHECK(stage->pushCopy(14, 11 + i, [i](uint8_t *p) { memset(p, int(i), 14); return true; }));
+    CHECK(!stage->pushCopy(14, 99, [](uint8_t *) { CHECK(false); return true; }));
+    for (unsigned i = 0; i < stage->kSlots; ++i) {
+      CHECK(stage->at(0).len == 14 && stage->at(0).eth[13] == i && stage->at(0).queuedMs == 11 + i);
+      stage->popFront();
+    }
+  }
   // 1. Unicast Data uses WMI_OFFCHAN_DATA_TX_SEND_CMDID (tag 0x283), multicast uses WMI_MGMT_TX_SEND_CMDID (tag 0x1a6).
   {
     auto f = std::make_unique<Fixture>(kWmiOffchanSvcTxWmi | kWmiOffchanSvcDataTid);

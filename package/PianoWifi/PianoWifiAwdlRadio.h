@@ -6,6 +6,8 @@
 namespace {
 struct AwdlControl {
   IOLock *lock, *calls;
+  IOSimpleLock *txLock; // leaf, also taken from direct network output
+  bool txEnabled;
   pw_awdl_events sink;
   AwdlSettings settings;
   AwdlAction action;
@@ -13,6 +15,14 @@ struct AwdlControl {
   pw_awdl_status status;
   char cc[3];
   bool live, quiescing;
+
+  void setTxEnabled(bool enabled)
+  {
+    IOSimpleLockLock(txLock);
+    txEnabled = enabled;
+    if (!enabled) txQueue.clear();
+    IOSimpleLockUnlock(txLock);
+  }
 };
 AwdlControl *gAwdlControl;
 
@@ -23,7 +33,9 @@ void awdlInit()
   auto *c = ::new (storage) AwdlControl();
   c->lock = IOLockAlloc();
   c->calls = IOLockAlloc();
-  if (!c->lock || !c->calls) {
+  c->txLock = IOSimpleLockAlloc();
+  if (!c->lock || !c->calls || !c->txLock) {
+    if (c->txLock) IOSimpleLockFree(c->txLock);
     if (c->lock) IOLockFree(c->lock);
     if (c->calls) IOLockFree(c->calls);
     IOFree(c, sizeof *c);
@@ -68,7 +80,7 @@ extern "C" void piano_wifi_awdl_sleep_quiesce()
   if (!c) return;
   // No controller/callback lock held here. Only the ladder can stop a scan or change the HTT rings.
   IOLockLock(c->lock);
-  c->txQueue.clear();
+  c->setTxEnabled(false);
   if (c->live) {
     c->quiescing = true;
     gMsixWake.kick();
@@ -93,7 +105,7 @@ extern "C" void piano_wifi_awdl_detach(void *ctx)
     if (s.live) s.quiescing = true;
     renew(s.settings);
     s.action.bytes = 0;
-    s.txQueue.clear();
+    s.setTxEnabled(false);
     memset(&s.status, 0, sizeof s.status);
     return 0;
   });
@@ -106,10 +118,11 @@ extern "C" int piano_wifi_awdl_configure(int enable, uint32_t mode, const uint8_
   return awdlControl([&](AwdlControl &c) {
     if (!enable) {
       c.action.bytes = 0;
-      c.txQueue.clear();
       if (c.live) c.quiescing = true;
     }
-    return c.settings.configure(enable, mode, mac);
+    const int rc = c.settings.configure(enable, mode, mac);
+    if (!rc) c.setTxEnabled(c.settings.enabled && !c.quiescing);
+    return rc;
   });
 }
 extern "C" int piano_wifi_awdl_set_chanseq(const uint16_t *freqs, size_t count)
@@ -132,13 +145,19 @@ extern "C" int piano_wifi_awdl_tx_action(const uint8_t *dst, uint32_t freq, cons
     return c.settings.enabled ? c.action.put(dst, freq, body, len) : -1;
   });
 }
-extern "C" int piano_wifi_awdl_tx_data(const uint8_t *eth, size_t len)
+extern "C" int piano_wifi_awdl_tx_data(mbuf_t packet, size_t len)
 {
-  if (!eth || len < 14 || len > NW_AWDL_MAX_ETH_FRAME) return -EINVAL;
-  const int rc = awdlControl([&](AwdlControl &c) {
-    if (!c.settings.enabled || c.quiescing) return -ENETDOWN;
-    return c.txQueue.push(eth, len, nowMs()) ? 0 : -ENOBUFS;
-  });
+  if (!packet || len < 14 || len > NW_AWDL_MAX_ETH_FRAME) return -EINVAL;
+  auto *c = __atomic_load_n(&gAwdlControl, __ATOMIC_ACQUIRE);
+  if (!c) return -ENETDOWN;
+  // No allocation, settings mutex or radio work on the direct push path.
+  IOSimpleLockLock(c->txLock);
+  int rc = -ENETDOWN;
+  if (c->txEnabled) {
+    auto copy = [&](uint8_t *out) { return mbuf_copydata(packet, 0, len, out) == 0; };
+    rc = c->txQueue.full() ? -ENOBUFS : c->txQueue.pushCopy(len, nowMs(), copy) ? 0 : -EINVAL;
+  }
+  IOSimpleLockUnlock(c->txLock);
   if (!rc) gMsixWake.kick();
   return rc;
 }
@@ -279,16 +298,25 @@ __attribute__((noinline)) void awdlTurn(bool safe, bool connected, bool stopping
   const bool run = c.settings.enabled && !c.quiescing && sta.radio_enabled;
   if (run) {
     c.live = true;
+    c.setTxEnabled(true);
     if (c.settings.dirty || !a.proto.enabled) a.apply(c.settings, c.cc, nowMs());
     else nw_awdl_proto_set_country(&a.proto, c.cc);
     if (c.action.bytes && !a.action.bytes) {
       a.action = c.action;
       c.action.bytes = 0;
     }
-    while (!c.txQueue.empty() && !a.dataQueue.full()) {
-      const auto &item = c.txQueue.at(0);
-      a.enqueueData(item.eth, item.len, nowMs());
-      c.txQueue.popFront();
+    while (!a.dataQueue.full()) {
+      IOSimpleLockLock(c.txLock);
+      const bool have = !c.txQueue.empty();
+      if (have) {
+        const auto &item = c.txQueue.at(0);
+        a.dataQueue.push(item.eth, item.len, nowMs());
+        c.txQueue.popFront();
+      }
+      IOSimpleLockUnlock(c.txLock);
+      if (!have) break;
+      const auto &item = a.dataQueue.at(a.dataQueue.count - 1);
+      nw_awdl_proto_note_tx_eth(&a.proto, item.eth, item.len, item.queuedMs);
     }
   }
   const pw_awdl_events sink = c.sink;
