@@ -806,20 +806,21 @@ StageUpload DirectGraphicsPipeline::prepare(Program program, const StageBindings
             }
             continue;
         }
+        // Metal reads zeros from an unbound texture and samples an unbound slot with the default
+        // sampler: the same neutral entries a heap's element zero gets.
         if (resource.kind == GFX_TEXTURE || resource.kind == GFX_COMBINED) {
-            const auto* descriptor = bindings.textures.at(resource.texture).descriptor;
-            if (!descriptor)
-                throw std::invalid_argument("missing graphics texture descriptor");
-            table.set(slot++, *descriptor);
+            if (const auto* descriptor = bindings.textures.at(resource.texture).descriptor)
+                table.set(slot, *descriptor);
+            else
+                upload.null_images.push_back(slot);
+            ++slot;
         }
         if (resource.kind == GFX_SAMPLER || resource.kind == GFX_COMBINED) {
             if (resource.sampler == GFX_UNUSED) {
                 table.set(slot, tex::pack_sampler(immutable_sampler(resource)));
             } else {
                 const auto* descriptor = bindings.samplers.at(resource.sampler).descriptor;
-                if (!descriptor)
-                    throw std::invalid_argument("missing graphics sampler descriptor");
-                table.set(slot, *descriptor);
+                table.set(slot, descriptor ? *descriptor : tex::pack_sampler({}));
             }
         }
     }

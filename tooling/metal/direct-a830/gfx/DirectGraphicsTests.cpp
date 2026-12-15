@@ -408,13 +408,27 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
         check(interp & A8XX_GRAS_CL_INTERP_CNTL_IJ_PERSP_PIXEL, "center perspective interpolation");
         check(interp & A8XX_GRAS_CL_INTERP_CNTL_IJ_PERSP_CENTROID, "centroid perspective interpolation");
         mutations(pipeline, vbo, fbo, render_pm4);
+        // Unbound slots read as Metal does: the default sampler, and a zero image the render
+        // engine fills into each null_images slot.
+        auto samplers = [](const StageUpload& upload, const tex::SamplerDescriptor& state) {
+            return std::ranges::count_if(upload.descriptors, [&](const tex::TextureDescriptor& entry) {
+                return std::equal(state.begin(), state.end(), entry.begin());
+            });
+        };
+        auto unbound = bindings;
+        unbound.samplers[15] = {};
+        const auto default_sampler = pipeline.prepare(Program::Fragment, unbound);
+        check(default_sampler.descriptors.size() == fs_data.descriptors.size() && fs_data.null_images.empty() &&
+              samplers(fs_data, sampler) > samplers(default_sampler, sampler) &&
+              samplers(default_sampler, tex::pack_sampler({})) > samplers(fs_data, tex::pack_sampler({})),
+              "unbound runtime sampler gets the default");
+        unbound = bindings;
+        unbound.textures[15] = {};
+        const auto null_texture = pipeline.prepare(Program::Fragment, unbound);
+        check(null_texture.null_images.size() == 1 &&
+              std::ranges::count(fs_data.descriptors, uv) == 1 && !std::ranges::count(null_texture.descriptors, uv) &&
+              null_texture.null_images.front() < null_texture.descriptors.size(), "unbound texture slot 15 is a null image");
         auto invalid = bindings;
-        invalid.samplers[15] = {};
-        rejects("missing runtime sampler", [&] { pipeline.prepare(Program::Fragment, invalid); });
-        invalid = bindings;
-        invalid.textures[15] = {};
-        rejects("missing texture slot 15", [&] { pipeline.prepare(Program::Fragment, invalid); });
-        invalid = bindings;
         invalid.buffers[30].bytes = uint64_t{1} << 32;
         rejects("buffer byte count overflow", [&] { pipeline.prepare(Program::Fragment, invalid); });
         break;
