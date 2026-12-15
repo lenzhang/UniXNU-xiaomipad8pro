@@ -102,6 +102,26 @@ widened register.
 
 ## Storage and tile optimizations
 
+Direct compute enables 8-bit and 16-bit integer arithmetic and buffer
+access. The translator can place byte and halfword arrays at the same
+binding as a slot's word array. Physical buffers only have a word view,
+so Direct tries descriptor placement for partial writes that would use
+word atomics. It keeps the new placement only for slots with narrow views.
+Negative windows and pointers that require physical addressing stay physical.
+
+For these AIR views, NIR uses the exact bound byte length, including the
+tail after the last whole word. A load that straddles the end returns zero
+and a store that straddles it writes nothing. Stores use `stg.u8` or
+`stg.u16`. Eligible read-only halfwords use the R16_UINT ISAM path.
+Short or aliasing views use checked global loads. A binding with byte
+reads uses global loads for all its views so the last odd byte is accessible.
+
+The `air-writable-storage` host test assembles `tests/narrow_storage.ll`,
+checks PM4 view lengths and inspects both generated ISA variants. It
+replays the copy's lowered NIR on the CPU to check adjacent lanes and
+short ranges. With `PIANO_TEST_NO_DISASSEMBLY=1` it runs the packet and
+pipeline checks only.
+
 Before Direct lowers storage, `air_reads.h` recognizes contiguous ordinary
 word reads behind one whole-vector byte bound. It requires the same buffer
 and the same masked index for every component. The normal Direct bounds
@@ -494,8 +514,8 @@ rows `system-metal`.
   and out-of-bounds accesses use a dedicated per-slot sink.
 - Logical set-0 SPIR-V uses one UBO vec4 per referenced binding, with the low
   and high IOVA words, byte length and zero reserved word. NIR lowers accesses
-  to bounds-checked global loads, stores and atomics. AIR also uses global
-  atomics for Metal device-buffer operations.
+  to bounds-checked global loads, stores and atomics. Explicit Metal
+  device-buffer atomics also use global atomics.
 - The IOKit transport reads the per-connection VA aperture and BO limits.
   The allocator reuses 256-byte-aligned slices and dedicated BOs. Buffer bind
   offsets are 4-byte aligned and lengths are in bytes. Each job retains its
