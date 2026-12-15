@@ -175,6 +175,7 @@ class NativeAdrenoSubmit final {
         uint32_t count,fences[NativeAdrenoSubmitJobs];
     };
     DiscardedFences *discarded_=nullptr;
+    uint64_t newest_discarded_=0;
     void clearDiscardedLocked(uint64_t oldest_valid);
     IOReturn discardLocked(Job &,DiscardedFences *&);
     bool discardedLocked(uint32_t fence) const;

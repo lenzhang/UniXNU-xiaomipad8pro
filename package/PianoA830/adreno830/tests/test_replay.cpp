@@ -787,7 +787,7 @@ static void testCappedWindowCapture()
     CHECK(W->submit.wait(capture,&ringclock,0)==kIOReturnSuccess);
     CHECK(W->submit.waitRange(queueOf(BENCH),NativeAdrenoSubmitRangeQueues,&ringclock,0,contextOf(BENCH))==kIOReturnSuccess);
     gPower.release();
-    CHECK(W->submit.completed(existing) && W->submit.wait(client,&ringclock,0)==NativeAdrenoAbiFenceDiscarded &&
+    CHECK(W->submit.completed(existing) && W->submit.wait(client,&ringclock,0)==kIOReturnSuccess &&
           W->object.deviceReferences()==1);
     CHECK(!gShell.faults(WS) && !gShell.lost && !gRecovery.lost() && !gRecovery.stats().recoveries);
     CHECK(!W->submit.hasCancelledJobs() && guard.reason()==A830QualSensor);

@@ -161,6 +161,7 @@ IOReturn NativeAdrenoSubmit::discardLocked(Job &job,DiscardedFences *&episode)
         }
         if(sequence<episode->oldest)episode->oldest=sequence;
         if(sequence>episode->newest)episode->newest=sequence;
+        if(sequence>newest_discarded_)newest_discarded_=sequence;
         episode->fences[episode->count++]=job.fence;
     }
     return releaseLocked(job);
@@ -170,6 +171,9 @@ bool NativeAdrenoSubmit::discardedLocked(uint32_t fence) const
     if(!discarded_)return false;
     const uint64_t issued=ring_->issuedSequence();
     const uint64_t sequence=issued-uint32_t(issued-fence);
+    // Fences are unique across the shared ring, including different
+    // connections. Newer jobs take the usual completion path.
+    if(sequence>newest_discarded_)return false;
     for(auto *entry=discarded_;entry;entry=entry->older) {
         if(sequence<entry->oldest || sequence>entry->newest)continue;
         for(uint32_t i=0;i<entry->count;++i)if(entry->fences[i]==fence)return true;
@@ -196,6 +200,7 @@ IOReturn NativeAdrenoSubmit::attach(NativeAdrenoVm *vm,NativeAdrenoRing *ring)
     if(!vm || !ring || vm->poisoned() || ring->poisoned())return kIOReturnBadArgument;
     vm_=vm;ring_=ring;attached_=true;stats_={};
     clearDiscardedLocked(UINT64_MAX);
+    newest_discarded_=0;
     for(auto &job:jobs_) {job.active=false;job.count=0;job.fence=0;job.queue=0;job.word_count=0;job.context=0;job.source=0;job.kept=job.cancelled=false;}
     for(auto &entry:history_)entry=0;
     hold_ranges_=0;held_fence_=0;plan_=NativeAdrenoSubmitPlan{};
