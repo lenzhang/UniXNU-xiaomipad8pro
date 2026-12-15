@@ -164,6 +164,9 @@ void one_dimension_and_samples()
                                {face.start, face.start + face.bytes}, {face.flags, face.flags + face.flagBytes});
     check(box.flagRuns.size() == 1 && !box.needsStage, "MS crop selects one metadata byte");
     check_bounds(box.flagRuns[0], 8257, 8258, "4x RG8 flag row and column");
+    const auto squareMS = TextureLayout::create({.type = TextureType::d2_array, .width = 32, .height = 32,
+                                                 .layers = 6, .samples = 4});
+    rejects([&] { compose(squareMS, {}, {.type = TextureType::cube}); }, "multisampling requires a 2D view type");
 }
 
 void cube_face()

@@ -113,6 +113,7 @@ inline void check_type(const TextureLayout& root, TextureType type, uint32_t lev
     if (!(planar || is_1d(type) || is_cube(type) || type == TextureType::d3 || is_buffer(type)) ||
         is_buffer(type) != is_buffer(spec.type) || is_1d(type) != is_1d(spec.type) ||
         (type == TextureType::d3 && !volume) || (volume && type != TextureType::d3 && (!planar || levels != 1)) ||
+        (spec.samples > 1 && !planar) ||
         ((type == TextureType::d1 || type == TextureType::d2) && layers != 1) ||
         (is_cube(type) && (spec.width != spec.height || layers % 6)) ||
         (type == TextureType::cube && layers != 6))
