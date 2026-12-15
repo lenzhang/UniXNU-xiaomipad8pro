@@ -346,6 +346,25 @@ static void testEventPortContract(id<MTLDevice> device)
     puts("PASS eventPort contract: stable receive right, make-send rights, dealloc releases");
 }
 
+static void testEventPortDeallocation(id<MTLDevice> device)
+{
+    for (bool releaseSend : {false, true}) {
+        id<MTLSharedEvent> event = [device newSharedEvent];
+        __weak id weakEvent = event;
+        const auto port = directEventPort(event);
+        require(MACH_PORT_VALID(port), "deallocation fixture did not export a port");
+        if (releaseSend)
+            require(mach_port_deallocate(mach_task_self(), port) == KERN_SUCCESS,
+                    "could not release the deallocation fixture's send uref");
+        event = nil;
+        require(!weakEvent, "exported event did not deallocate");
+        mach_port_type_t type = 0;
+        require(mach_port_type(mach_task_self(), port, &type) == KERN_INVALID_NAME,
+                "destroying an exported event leaked a Mach name");
+    }
+    puts("PASS exported event deallocation: cached and already-released send urefs leave no Mach name");
+}
+
 // ============================================================================
 // The WindowServer replay: per frame a new command buffer waits for the
 // previous value, renders through a blit (the composite work) and signals the
@@ -647,6 +666,7 @@ int main()
         require(device != nil, "failed to open mock NAMDirectDevice");
 
         testEventPortContract(device);
+        testEventPortDeallocation(device);
         testWindowServerReplay(device);
         testForeignEventEncoding(device);
         testForeignSharedEventWait(device);
