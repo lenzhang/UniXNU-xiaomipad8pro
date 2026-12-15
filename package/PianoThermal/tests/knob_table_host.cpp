@@ -17,6 +17,7 @@ static void checkRows()
   static Table parsed(kCpuKnobs);
   assert(parsed.replace(text));
   assert(parsed.format(copy, sizeof copy) && !strcmp(text, copy));
+  assert(parsed.format(copy, sizeof copy, true) && strstr(copy, "knob_state=battery-auto"));
 
   const char *bad[] = {"", "hot=100 fullopp=bad", "hot=100,90", "hot=1,2,3,4,5,6,7", "hot=95,",
                        "hot=95+1", "hot=95 unknown=1", "hot=95=95", "hot=95 launch_clamp="};

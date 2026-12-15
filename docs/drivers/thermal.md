@@ -1102,8 +1102,9 @@ the order in `perf::PowerState`. Startup uses `battery-auto` until the first pow
 - Writing an existing `machdep.piano_cpufreq_<row>` sysctl sets an override across all states. `machdep.piano_knob_auto` reads the
   override count. Root writes `1` to clear the overrides. `machdep.piano_cpufreq_state` appends `knob_state` and each selected row as
   `name=value(t)` for a table value or `name=value(o)` for an override.
-- `piano-knob-<row>=<values>` sets a boot row and takes precedence over an explicit legacy `piano-cpufreq-<row-with-hyphens>=N`,
-  which sets all six columns. The legacy `piano-cpufreq-hot` boot argument also accepts `0` for the DT passive trips.
+- `piano-knob-<row>=<values>` sets a boot row. For rows with a legacy boot argument, `piano-cpufreq-<row-with-hyphens>=N`
+  sets all six columns and the row argument takes precedence. The legacy `piano-cpufreq-hot` boot argument also accepts `0` for
+  the DT passive trips.
 - `perf_max` keeps its guard and lease duration. A newly selected nonzero table value requests one lease when the guard admits
   it. `1` requests 1800 seconds and larger values specify seconds up to 1800. A successful sysctl write retains override precedence
   after the lease ends, and the existing sysctl read reports whether the lease is active.

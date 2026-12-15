@@ -192,8 +192,6 @@ void readCpuKnobs()
     gCpuKnobs.fillRow(knobs::schedutil, value != 0);
   if (PE_parse_boot_argn("piano-cpufreq-fullopp", &value, sizeof value))
     gCpuKnobs.fillRow(knobs::fullopp, value != 0);
-  if (PE_parse_boot_argn("piano-cpufreq-perf-max", &value, sizeof value))
-    gCpuKnobs.fillRow(knobs::perfMax, clampU(value, 0, PerfMaxLease::kMaxSeconds));
 
   const char *const args[] = {"piano-knob-hot", "piano-knob-launch_clamp", "piano-knob-perf_tick_ms",
                               "piano-knob-schedutil", "piano-knob-fullopp", "piano-knob-perf_max"};
