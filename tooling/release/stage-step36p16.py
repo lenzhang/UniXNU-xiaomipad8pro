@@ -202,9 +202,9 @@ DIRECT_DYLIBS[42] = '64f96808ab5c543cff3e4e63cfea7b362e29ee9a01d8ce57bdd724c7533
 # Step 3.6.43 (2026-12-16): the first batched KC + userland release after S42: the fence-recovery stack (kext + Direct),
 # hazard-trace, XR clear, iconservices targetDeviceArchitecture, dm-12/dm-08, waitfence split counters, and the CPU batch2
 # kernel bits (LLCC, ac-weak, soft-ladder stop 3), with its own audited collections (KC map 43 -> 43).
-DIRECT_SOURCE_43 = 'PENDING'
-UNIFIED_EXECUTABLES[43] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[43] = 'PENDING'
+DIRECT_SOURCE_43 = '5e43dca3dcc5dba615151183e18326937b1c28cf'
+UNIFIED_EXECUTABLES[43] = {'pure-direct': 'b6ef6c5a6dfe869f7366e51dcd17930308898268125d614b95b942e2ce0b62b8'}
+DIRECT_DYLIBS[43] = 'a29a27602695e505a766a88cdd864d5ce23ab5fa09810466b4e758078c2e1691'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
