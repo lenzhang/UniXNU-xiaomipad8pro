@@ -1658,6 +1658,7 @@ class PianoThermal : public IOService {
   void cpuControl(const Monitor &m, CpuDomainPolicy &config, const AndroidCpuInput &in,
                   const AndroidCpuSelection &selection, const CpuControlInputs &inputs);
   bool cpuSample(const Monitor &m, uint64_t now, bool fullBefore, bool loadTick, bool sensorsDue, int32_t (&busy)[kDomains]);
+  void cpuSampleSoc(IOService *source, bool fullOpp);
   void cpuUpdateSocLimit();
   void cpuUpdateBalance(uint64_t now);
   void cpuUpdateBattery(uint64_t now);
@@ -2608,6 +2609,7 @@ void PianoThermal::cpuStart()
   }
   IOService *source = copyService("IOPMPowerSource");
   power_ = powerSource(source);
+  cpuSampleSoc(source, false);
   OSSafeReleaseNULL(source);
   powerAtNs_ = nowNs();
   if (mode >= CpuMode::fixed) note("cpufreq: power source: %s", powerName(power_));
@@ -2800,12 +2802,9 @@ uint32_t PianoThermal::loadPeriodMs(uint64_t now, uint32_t base, bool responsive
       if (p != power_ && gArgs.cpufreq == 3) note("[%us] cpufreq: power source: %s -> %s", upS(), powerName(power_), powerName(p));
       power_ = p;
     }
-    // the full table's battery limit, the power states (BatteryStrict) and PianoA830's battery-strict rule (gpuPowerStateReport)
-    sampledSoc_ = batterySoc(source);
+    cpuSampleSoc(source, fullBefore);
     if (!gArgs.androidArmed) OSSafeReleaseNULL(source);
     powerAtNs_ = now;
-    socSampled_ = fullBefore && sampledSoc_ >= 0;
-    if (sampledSoc_ >= 0) __atomic_store_n(&gSocPct, sampledSoc_, __ATOMIC_RELEASE);
   }
   // The boost's own thermal back-off (2026-11-15, ufs5r3): one decision per poll on the hottest CPU reading, before the
   // domains and only while the boost is live (a step lowers every domain's boost cap level at once; the heat end shortens the
@@ -2835,6 +2834,14 @@ uint32_t PianoThermal::loadPeriodMs(uint64_t now, uint32_t base, bool responsive
     loadCadence_.observe(now, busy[0], busy[1]);
   }
   return sourceDue;
+}
+
+void PianoThermal::cpuSampleSoc(IOService *source, bool fullOpp)
+{
+  // The full table's battery limit, BatteryStrict and PianoA830's battery-strict rule share this reading.
+  sampledSoc_ = batterySoc(source);
+  socSampled_ = fullOpp && sampledSoc_ >= 0;
+  if (sampledSoc_ >= 0) __atomic_store_n(&gSocPct, sampledSoc_, __ATOMIC_RELEASE);
 }
 
 void PianoThermal::cpuUpdateSocLimit()
@@ -3132,7 +3139,15 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
                                                        battHeat);
   const auto knobsNow = selectCpuKnobs(pstate);
   const bool fullNow = perfMode && knobsNow.fullopp;
-  if (fullNow && (socRead || fullSeen_ != 1)) cpuUpdateSocLimit();
+  if (fullNow && (socRead || fullSeen_ != 1)) {
+    // Column selection can enable full OPP after the regular sample was skipped.
+    if (!socRead) {
+      IOService *source = gArgs.androidArmed ? androidPower_ : copyService("IOPMPowerSource");
+      cpuSampleSoc(source, true);
+      if (!gArgs.androidArmed) OSSafeReleaseNULL(source);
+    }
+    cpuUpdateSocLimit();
+  }
   if (gArgs.androidArmed) {
     const ClusterTrips trips = liveJunctionTrips(fullNow, knobsNow.hot);
     const auto validForAndroid = [&](unsigned domain) {

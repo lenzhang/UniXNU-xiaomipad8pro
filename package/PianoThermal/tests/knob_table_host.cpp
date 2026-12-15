@@ -60,8 +60,63 @@ static void checkStates()
   }
 }
 
+// Model the source/capacity poll and the column selection within a CPU tick.
+struct SocTick {
+  Table<cpuKnobCount> table{kCpuKnobs};
+  pianothermal::perf::SocLimit limit;
+  uint64_t powerAtNs = 0;
+  int32_t capacity = 2, sampledSoc = -1;
+  unsigned reads = 0;
+  bool fullSeen = false;
+
+  void sampleSoc()
+  {
+    sampledSoc = capacity;
+    ++reads;
+  }
+
+  void start(uint64_t now)
+  {
+    sampleSoc();
+    powerAtNs = now;
+  }
+
+  void tick(uint64_t now)
+  {
+    const bool fullBefore = table.effective(fullopp) != 0;
+    const bool socRead = (fullBefore && !fullSeen) || now - powerAtNs >= 10000000000ull;
+    if (socRead) {
+      sampleSoc();
+      powerAtNs = now;
+    }
+    table.select(PowerState::acWeak);
+    const bool fullNow = table.effective(fullopp) != 0;
+    if (fullNow && (socRead || !fullSeen)) {
+      if (!socRead) sampleSoc();
+      limit.update(sampledSoc);
+    }
+    fullSeen = fullNow;
+  }
+};
+
+static void checkFirstFullOppTick()
+{
+  static SocTick poll;
+  assert(poll.table.setRow(fullopp, "1,1,1,0,1,1"));
+  assert(!poll.table.effective(fullopp));
+  poll.start(1000000000ull);
+  assert(poll.sampledSoc == 2 && poll.reads == 1);
+
+  // AC enables full OPP on the first tick, before the next periodic read.
+  poll.tick(1005000000ull);
+  assert(poll.fullSeen && poll.limit.khz(1) == 1401600 && poll.reads == 2);
+  poll.tick(1010000000ull);
+  assert(poll.reads == 2 && poll.limit.khz(1) == 1401600);
+}
+
 int main()
 {
   checkRows();
   checkStates();
+  checkFirstFullOppTick();
 }
