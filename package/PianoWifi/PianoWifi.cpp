@@ -104,6 +104,7 @@
 #include "WifiConnMonitor.h"
 #include "WifiDp.h"
 #include "WifiDmaLayout.h"
+#include "WifiAwdlEngine.h"
 #include "WifiFirmware.h"
 #include "WifiLink.h"
 #include "WifiLinkQuality.h"
@@ -164,7 +165,7 @@ struct Args {
   uint32_t ddrFloorKbps;   // the DDR need voted while the PCIe link is up (Android cnss memnoc_to_ddr peak, kBps); 0: none
   uint32_t l8, l8status, l8blocks, l8tracems;
   uint32_t sleepOff, rejoin, dropTest, clientWaitMs;
-  bool sleepRelease, wcnSleepRelease, txStats;
+  bool sleepRelease, wcnSleepRelease, txStats, awdl;
   uint32_t restart, restartCap, crashTest, fastRestart, haltWatch, en0, ps, psIdleMs, l8stats, bgScanS, phy, apple80211;
   uint32_t rxba, reoPool, kickoutEnds, aspm, pollBackoff, deafRestart, reg11d, txPowerCap, wifi160, wifiHe, wifiSae;
   int32_t sbs;
@@ -380,6 +381,7 @@ void readArgs()
   gArgs.haltWatch = bootArg("piano-wifi-haltwatch", 0);
   // piano-wifi-en0 (default 1 at level 8 since boot 10o-en0, 0 below): the station takes PianoNullEthernet's address and
   // PianoWifiEthernet its en0 (the null stands down); 0 keeps Wi-Fi a second interface of its own address (en2).
+  gArgs.awdl = gArgs.level >= 8 && bootArg("piano-wifi-awdl", 0) == 1;
   gArgs.en0 = bootArg("piano-wifi-en0", gArgs.level >= 8 ? 1 : 0);
   // Power save is on by default (ledger 18, 2026-12-08: the Ubuntu port and stock Android doze at idle too); piano-wifi-ps=0
   // is the explicit rollback. It starts once the station port opens; firmware dozes between beacons. The root-only sysctl
@@ -2630,6 +2632,7 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
   dma.rx = gArgs.l6pre & kPreRxRings;
   dma.dp = gArgs.l8 & kL8Rings;
   dma.reoPool = gArgs.reoPool;
+  dma.awdl = gArgs.awdl;
   if (dma.level >= 5) {
     (void)piano_wifi_firmware_stat(kM3Name, &dma.phyBytes, nullptr);
     (void)piano_wifi_firmware_stat(kAuxUcName, &dma.auxBytes, nullptr);
@@ -5619,8 +5622,11 @@ bool connProbeEvent(uint32_t id, const uint8_t *payload, uint32_t length, uint64
   return false;
 }
 
+bool awdlEvent(uint32_t id, const uint8_t *p, uint32_t n);
+
 bool staHook(void *, uint32_t id, const uint8_t *payload, uint32_t length, uint64_t now)
 {
+  if (gArgs.awdl && awdlEvent(id, payload, length)) return true;
   if (gArgs.reg11d == kReg11dModeOn && id == uint32_t(kWmiEvt11dNewCountry)) {   // PianoWifiReg11dV1 mode 1 only
     reg11dEvent(payload, length);
     return true;
@@ -7652,6 +7658,10 @@ __attribute__((noinline)) void level8RxReport(uint64_t now, bool enabled)
     gL8.rxFirmwarePending = level8AskCounters(now);
 }
 
+}  // namespace
+#include "PianoWifiAwdlRadio.h"
+namespace {
+
 // One turn of level 8 on the ladder's thread.
 bool level8Turn(uint64_t now, bool stopping = false)
 {
@@ -7992,6 +8002,7 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64
     return;
   }
 
+  if (gArgs.awdl && !awdlYield(NW_ROC_END_PREEMPT_SCAN)) return;
   WmiScanRequest &request = gBgScanRequest;
   request = gLink.request;
   gBgScanIdNow = kBgScanId + gBgScanCount % (kAssocScanPassBase - kBgScanId);
@@ -8588,7 +8599,7 @@ __attribute__((noinline)) void ladderSleep(uint32_t pollMs, bool work, uint32_t 
          __atomic_load_n(&gMsix.strays, __ATOMIC_RELAXED));
   }
   if (!gMsix.isLive()) {
-    pollSleep(pollMs);
+    pollSleep(gArgs.awdl ? awdlWait(pollMs) : pollMs);
     return;
   }
   if (!gMsixLiveNoted) {
@@ -8602,7 +8613,7 @@ __attribute__((noinline)) void ladderSleep(uint32_t pollMs, bool work, uint32_t 
     return;
   }
   const uint32_t irqsBefore = gMsix.irqCount();
-  const bool woken = pianoirq::waitFor(&gMsixWake.gen, wakeSeen, gMsix.kMsixSliceMs);
+  const bool woken = pianoirq::waitFor(&gMsixWake.gen, wakeSeen, gArgs.awdl ? awdlWait(gMsix.kMsixSliceMs) : gMsix.kMsixSliceMs);
   now = nowMs();
   if (gMsix.irqCount() != irqsBefore) gMsixWakes.count(pianoirq::Woke::irq);
   else if (woken) gMsixWakes.count(pianoirq::Woke::kick);
@@ -8631,6 +8642,7 @@ __attribute__((noinline)) const char *rejoinWait(uint32_t waitMs, bool &stoppedO
     linkRun(gLink, now);
     if (gLink.step == kLinkStopped) return linkErrorName(gLink.error);
     if (gArgs.level >= 8) level8Turn(now);
+    if (gArgs.awdl) awdlTurn(false, false, true);
     if (mhiHealth(gMhiIo, gBoot.bhi).dead()) {
       invalidateRegulatory();
       gChipDead = true;
@@ -8751,6 +8763,7 @@ int level7(IOService *owner)
   gSta.ctx = nullptr;
   const uint64_t started = nowMs();
   if (gArgs.level >= 8 && !level8Begin(started)) return kErrLink;
+  if (gArgs.awdl) awdlBegin();
   gMsixWakes = pianoirq::wakeStats(pianoirq::wakeLogMs());   // the MSI wake's idle line, as every converted driver's
   // The rejoin (level 8, piano-wifi-rejoin): one join per pass of this loop; after an association ends, the next pass waits
   // its back-off and joins again from the profile. The reorder queues alternate between two blocks of the window, so a new
@@ -8801,13 +8814,13 @@ int level7(IOService *owner)
     const WifiJoinRequest request = joinRequest();
     const bool joining = gUserControl.allowed(user) && request.canStart(now);
     if (joining) {
-      if (gBgScan != kBgScanSent) {
+      if (gBgScan != kBgScanSent && (!gArgs.awdl || awdlYield(NW_ROC_END_PREEMPT_ROAM))) {
         // which start this join is: the ladder's own re-arm keeps the generation it re-opened, a fresh SET20's
         // is another one (review of 43b86a5a, finding 5: the budget reset below keys on this)
         joinFromSet20 = request.generation != rearmGeneration;
         break;
       }
-      cancelBgScan(now);
+      if (gBgScan == kBgScanSent) cancelBgScan(now);
     }
     gUserControl.stopped(user);  // no station exists between joins
     if (request.nativeOwner && !request.terminal && request.result(now) == 9)
@@ -8821,6 +8834,7 @@ int level7(IOService *owner)
     if (gLink.step == kLinkStopped || gChipDead) { why = "the idle firmware stopped"; break; }
     if (gArgs.bgScanS && gBgScan == kBgScanNone) gBgScan = kBgScanArmed;
     bgScanTurn(owner, now, 0, !joining, true);
+    if (gArgs.awdl) awdlTurn(!joining, false);
     if (gBgScan == kBgScanSent && gBgScanFlight.needsRestart(now, scanPowerAvailable())) {
       gPass.scanUnconfirmed = true;
       why = "the idle scan cancellation was not confirmed";
@@ -8831,7 +8845,7 @@ int level7(IOService *owner)
     const bool quiet = gBgScan != kBgScanSent && gLink.pending == kLinkSendNothing;
     uint32_t ms = pianodark::backoffMs(20, wifiDark() && quiet, pianodark::kWifiJoinIdleMs);
     if (ms > 20 && gBgScanNext > now && gBgScanNext - now < ms) ms = uint32_t(gBgScanNext - now);
-    gMsixWake.wait(seen, ms);
+    gMsixWake.wait(seen, gArgs.awdl ? awdlWait(ms) : ms);
   }
   if (stoppedOnRequest || why) break;
   ++joins;
@@ -8989,6 +9003,7 @@ int level7(IOService *owner)
                           (!request.nativeOwner || generation == request.generation) &&
                           gSta.authorized && gSta.step == kStaAssociated && staLinkLive(gSta);
     if (!gConnMonitor.probing()) bgScanTurn(owner, now, firstOpenAt ? firstOpenAt : now, scanSafe);
+    if (gArgs.awdl) awdlTurn(scanSafe, scanSafe, stopping);
     // The root-only profile file, read by the kext itself while the join waits (a RAM probe's Data may have no helper): when
     // there is one, it is the profile's source (§13.2); the sysctl is the way in without one.
     if (!gSta.profileSet && gArgs.l7file && gSta.step == kStaProfileWait && now >= nextFileTry && gProfileLock) {
@@ -9041,7 +9056,7 @@ int level7(IOService *owner)
                          gLink.pending == kLinkSendNothing && gSta.deadline > now + pianodark::kWifiJoinIdleMs &&
                          (!gArgs.l7file || nextFileTry > now + pianodark::kWifiJoinIdleMs);
       const uint32_t ms = pianodark::backoffMs(20, wifiDark() && quiet, pianodark::kWifiJoinIdleMs);
-      if (!dpAgain) gMsixWake.wait(wakeSeen, ms);
+      if (!dpAgain) gMsixWake.wait(wakeSeen, gArgs.awdl ? awdlWait(ms) : ms);
     } else {
       bool work = false;
       const uint32_t ms = pollTurn(stopping, request, generation, &work);
@@ -9049,6 +9064,7 @@ int level7(IOService *owner)
     }
   }
   const uint64_t finishedAt = nowMs();
+  if (gArgs.awdl && !gChipDead) awdlYield(NW_ROC_END_PREEMPT_ROAM);
   cancelBgScan(finishedAt);
   publishStationState();
   recordAppleJoin(generation, 2, finishedAt);
@@ -9139,7 +9155,7 @@ int level7(IOService *owner)
       continue;
     }
   }
-  if (gBgScan != kBgScanSent) gLink.hook = nullptr;
+  if (gBgScan != kBgScanSent && !gAwdlPass) gLink.hook = nullptr;
   if (!why && !stoppedOnRequest && joinRequest().nativeOwner) {
     // An end that was not ours (the access point's deauthentication, a beacon
     // miss) re-opens the retained menu profile's generation for at most three
@@ -9191,6 +9207,7 @@ int level7(IOService *owner)
   }
   break;
   }   // the rejoin's loop
+  if (gArgs.awdl) awdlEnd();
   if (why) note("level 7: the loop ended early: %s (step %d: %s)", why, gSta.step, staStepName(gSta.step));
   const bool done = gSta.step == kStaDone;
   const int at = done ? gSta.step : gSta.failedStep;
@@ -9488,6 +9505,7 @@ bool PianoWifi::startLadder()
       gRegulatoryLock = regulatoryLock;
       gPortLock = portLock;
       gNetCallLock = callLock;
+      if (gArgs.awdl) awdlInit();
       gTxLock = txLock;
       if (storage) {
         fTransport = ::new (storage) TransportStorage();
@@ -9641,12 +9659,14 @@ IOReturn PianoWifi::setPowerState(unsigned long state, IOService *)
       IOLockLock(gScanLock);
       const uint32_t n = __atomic_add_fetch(&gSleeps, 1u, __ATOMIC_ACQ_REL);
       IOLockUnlock(gScanLock);
+      if (gArgs.awdl) piano_wifi_awdl_sleep_quiesce();
       // PianoA830's sleep-set gate (L2 stage 3) reads the park report: the sleeps counted and which one is parked
       setProperty("piano-wifi-sleeps", n, 32);
       interruptCountry();
       IOLog("PianoWifi: power: a system sleep (%u): the radio stays on (piano-wifi-sleepoff=0)\n", gSleeps);
     } else if (state == pianopower::kOn && gSleeps) {
       __atomic_store_n(&gWakes, __atomic_load_n(&gSleeps, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+      if (gArgs.awdl) gMsixWake.kick();
       IOLog("PianoWifi: power: the wake (%u): the ladder looks at the association\n", gWakes);
     }
     return pianopower::kAckNow;
@@ -9666,6 +9686,7 @@ IOReturn PianoWifi::setPowerState(unsigned long state, IOService *)
       __atomic_store_n(&gStopRequested, 1u, __ATOMIC_SEQ_CST);
       IOLockUnlock(gScanLock);
       gMsixWake.kick();
+      if (gArgs.awdl) piano_wifi_awdl_sleep_quiesce();
       // PianoA830's sleep-set gate (L2 stage 3): the sleep counted here is the one the park below reports for
       setProperty("piano-wifi-sleeps", n, 32);
       invalidateRegulatory();

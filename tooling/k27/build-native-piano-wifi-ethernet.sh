@@ -45,7 +45,7 @@ done
 "$O/host-tests/awdl_engine_host"
 python3 -I "$D/tooling/k27/sync-ionetworkinterface-188.py" "$K27_HEADER_ROOT/inc-net-piano" "$O/inc-net-188" >&2
 python3 "$D/tooling/k27/build-native-kext.py" PianoWifiEthernet "$D/package/PianoWifi/PianoWifiEthernet.cpp" \
-  "$D/tooling/k27/NativeKextGlue.cpp" "$P/awdl/nw_awdl_proto.c" "$P/awdl/nw_p2p_awdl.c" --extra-flag-for "nw_*" -fno-sanitize=signed-integer-overflow -I "$D/tooling/k27/kext-shim" -I "$O/inc-net-188" -I "$K27_HEADER_ROOT/inc-net-piano" --obj "${K27_OBJ:-k27-native-obj}"
+  "$D/tooling/k27/NativeKextGlue.cpp" -I "$O/inc-net-188" -I "$K27_HEADER_ROOT/inc-net-piano" --obj "${K27_OBJ:-k27-native-obj}"
 # PianoWifi80211's entries run on a requesting process's kernel stack (the ioctl, airportd's: 16 KiB with the syscall's and the
 # network stack's frames above ours) and on thread calls: at most 4 KiB of our own frames each. 3 KiB until wifi-gap A4
 # (20261130-gap-wifi-bands) widened RegulatorySnapshot::Channel with maxBwMhz (58 channels, +6 B each): the ioctl path's
@@ -53,7 +53,7 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoWifiEthernet "$D/package/Pian
 # 12.3 KiB free above on the 16 KiB stack.
 for entry in filterIoctl attachTick scanDoneTick associationTick reportTick sysctlAccept netBatchInput netBatchFinish \
     PianoWifiAwdl7request PianoWifiAwdlUc14externalMethod PianoWifiAwdlInterface14performCommand PianoWifiAwdl15drainNodeEvents \
-    PianoWifiAwdl5start; do
+    PianoWifiAwdl5start PianoWifiAwdl8actionRx PianoWifiAwdl12stateChanged PianoWifiAwdl15sequenceChanged PianoWifiAwdl4stop; do
   python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoWifiEthernet.o" "$entry" --max 4096 --brief --indirect userIn,userOut >&2
 done
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \
@@ -62,7 +62,7 @@ done
   --library-prefix __ZN19IOEthernetInterface --library-prefix __ZNK18IONetworkInterface \
   --library-prefix __ZNK19IOEthernetInterface --library-prefix __ZTV18IONetworkInterface \
   --library-prefix __ZTV19IOEthernetInterface --library-prefix __ZTV19IONetworkController \
-  --library-prefix __ZTV20IOEthernetController --library-prefix _piano_wifi_net_ --library-prefix _piano_wifi_assoc_ --library-prefix _piano_wifi_user_control | cut -c1-160 >&2
+  --library-prefix __ZTV20IOEthernetController --library-prefix _piano_wifi_net_ --library-prefix _piano_wifi_assoc_ --library-prefix _piano_wifi_user_control --library-prefix _piano_wifi_awdl_ | cut -c1-160 >&2
 # awdl0 (docs/drivers/wifi-awdl.md): the layouts the KC link's vtable check (tooling/k27/kext/PianoWifiEthernet.json) compares with the
 # family's — IOEthernetInterface's 346 slots, IOEthernetController's 400 — and the one thing a slot count cannot show: the subclass
 # may name only the family's still-reserved IONetworkInterface slots 11..15 (27.3 exports no 5..10; sync-ionetworkinterface-188.py).

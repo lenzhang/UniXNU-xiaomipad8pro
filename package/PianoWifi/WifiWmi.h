@@ -798,7 +798,7 @@ inline bool wmiParseMgmtRx(WmiMgmtRx &out, const uint8_t *payload, uint32_t leng
   out.flags = wmiGet(hdr, 10);
   out.rssi = int32_t(wmiGet(hdr, 11));
   out.freq = size >= 4 * 17 ? wmiGet(hdr, 16) : 0;
-  out.signalDbm = int32_t(out.snr) + kNoiseFloorDbm;
+  out.signalDbm = int32_t(out.snr + uint32_t(kNoiseFloorDbm));
   uint32_t frameBytes = 0;
   const uint8_t *frame = wmiFind(payload, length, kWmiTagArrayByte, &frameBytes);
   if (!frame || !out.bytes || out.bytes > frameBytes) return false;

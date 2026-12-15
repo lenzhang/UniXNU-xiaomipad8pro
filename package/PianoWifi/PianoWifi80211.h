@@ -492,7 +492,7 @@ bool PianoWifi80211::start(IOService *provider)
   if (fState->awdl) {
     // awdl0: a second controller under this one, with its own interface and user client; a refusal leaves en0 untouched.
     fAwdl = PianoWifiAwdl::spawn(this, fAddress.bytes);
-    note80211("piano-wifi-awdl=1: awdl0's control plane %s", fAwdl ? "started (loopback RF stub)" : "FAILED to start");
+    note80211("piano-wifi-awdl=1: awdl0's control plane %s", fAwdl ? "started (discovery)" : "FAILED to start");
     // A failed spawn leaves en0 as with piano-wifi-awdl=0: no caps bit 32, IOC 94/95/450 refused, the two-process grant list.
     if (!fAwdl) fState->awdl = false;
   }

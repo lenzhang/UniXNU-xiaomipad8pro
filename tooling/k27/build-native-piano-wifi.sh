@@ -34,7 +34,7 @@ for t in user_control_host wifi_host qmi_host assoc_host profile_host sta_host d
   "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" -I "$O/gen" "$P/tests/$t.cpp" $EXTRA -o "$O/host-tests/$t"
   "$O/host-tests/$t" || { echo "Error: PianoWifi host tests failed ($t)" >&2; exit 1; }
 done
-for t in bringup_host msix_host net_host wmi_host he_host sae_host rejoin_regdb_model_host tx_pull_host wifi_reo_wmi_stress_host addba_churn_host wifi_conn_monitor_host dp_cache_host dma_layout_host; do
+for t in bringup_host msix_host net_host wmi_host he_host sae_host rejoin_regdb_model_host tx_pull_host wifi_reo_wmi_stress_host addba_churn_host wifi_conn_monitor_host dp_host dp_cache_host dma_layout_host; do
   "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
     -I "$P" -I "$D/package/include" -I "$O/gen" "$P/tests/$t.cpp" -o "$O/host-tests/$t"
   "$O/host-tests/$t" || { echo "Error: PianoWifi host tests failed ($t)" >&2; exit 1; }
@@ -46,7 +46,8 @@ for f in FatVolume.c FatVolume.h; do
 done
 python3 "$D/tooling/k27/build-native-kext.py" PianoWifi "$P/PianoWifi.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
   "$P/WifiFirmware.c" "$P/FatVolume.c" "$P/WifiQrtr.c" "$P/WifiProfileFile.c" "$P/WifiProbeRoute.c" "$O/gen/PianoFwSets.c" \
-  -I "$P" -I "$O/gen" --obj "${K27_OBJ:-k27-native-obj}"
+  "$P/awdl/nw_awdl_proto.c" "$P/awdl/nw_p2p_awdl.c" --extra-flag-for "nw_*" -fno-sanitize=signed-integer-overflow \
+  -I "$D/tooling/k27/kext-shim" -I "$P" -I "$O/gen" --obj "${K27_OBJ:-k27-native-obj}"
 # The ladder's own frames stay well inside its 16 KiB kernel stack (boots 10c, 10d and 10d-ctl, 2026-11-14, overflowed it as level
 # 6 began, with about 16 KiB of them: whole-object resets inlined into level 6, now renew() in place): at most 6 KiB from each
 # thread's entry, the function-pointer targets of the I/O tables, the hooks and en0's callbacks included (an over-estimate).

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoWifiAwdl: milestone M0 of the AWDL port (docs/drivers/wifi-awdl.md), included once by PianoWifiEthernet.cpp after
-// PianoWifiEthernet's class: the macOS control plane of `awdl0` and nothing on the air. Off unless `piano-wifi-awdl=1`
+// PianoWifiAwdl: milestone M1 of the AWDL port (docs/drivers/wifi-awdl.md), included once by PianoWifiEthernet.cpp after
+// PianoWifiEthernet's class: the macOS control plane of `awdl0` and the discovery callbacks. Off unless `piano-wifi-awdl=1`
 // (default 0): PianoWifi80211::start then spawns
 //   PianoWifiAwdl           an IOEthernetController, a child of en0's controller (IOClassNameOverride IO80211Controller), whose
 //                           interface is
@@ -10,8 +10,7 @@
 //   PianoWifiAwdlUc         IOUserClient selectors 0..7 of 27.3's IO80211 (selector 5 answers 1: the event pipe), the 64 KiB
 //                           read-only ring (clientMemoryForType 1) and 16 KiB read-write state (type 2), sendAsyncResult64.
 // The IOCTL table, the EV 46/48/195 payloads and the 48-byte ring records are WifiAwdlCore.h / WifiAwdlIoucRing.h (host-tested in
-// tests/awdl_core_host.cpp, awdl_ring_host.cpp). The radio side is a loopback stub: AWDL_SYNC_ENABLED flips a flag, posts EV 46
-// and EV 195 through the pipe, and no WMI/HTT/data-path call exists in this file (milestone M1 replaces the stub's ops).
+// tests/awdl_core_host.cpp, awdl_ring_host.cpp). PianoWifi's ladder owns the radio and calls back here after draining RX.
 #pragma once
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
@@ -100,7 +99,7 @@ class PianoWifiAwdl : public IOEthernetController {
   IOEthernetAddress fAddress = {};
   uint8_t fParentMac[6] = {};
   sheng_awdl_ioctl_state *fSt = nullptr;   // heap (5 KiB): the dispatcher's state, serialized by fLock
-  sheng_awdl_nodes *fNodes = nullptr;      // the IPv6 neighbour tracker (M1 feeds it the peer table)
+  sheng_awdl_nodes *fNodes = nullptr;      // M0 presence bookkeeping only. M1 does not activate data neighbours.
   uint8_t *fScratch = nullptr;             // the request/answer buffer of one IOCTL (heap: the kext's frames stay small)
   IOBufferMemoryDescriptor *fRingMem = nullptr, *fStateMem = nullptr;
   uint8_t *fRing = nullptr;
@@ -108,23 +107,15 @@ class PianoWifiAwdl : public IOEthernetController {
   uint16_t fRingSeq = 0;
   OSAsyncReference64 fAsyncRef = {};
   bool fAsyncSet = false, fPipeActive = false, fLinkActive = false, fWakeDue = false;
-  // the loopback RF stub: what a radio would report (no frames are sent or received in M0)
-  pw_awdl_status fHw = {};
+  bool fQuiesce = false;
   uint64_t fIoctls = 0, fEventsPosted = 0, fEventsDropped = 0, fNodeEvents = 0;
   uint32_t fOpens = 0, fClients = 0;
   bool fStopping = false;
 
-  static int stubConfigure(void *ctx, int enable, uint32_t operMode, const uint8_t *mac);
-  static int stubSetChanseq(void *ctx, const uint16_t *freqs, size_t count);
-  static void stubStatus(void *ctx, pw_awdl_status *out);
-  static void stubCountry(void *ctx, char cc[3]);
-  static void stubSleep(void *ctx);
-  static void stubEvent(void *ctx, uint32_t code, const void *payload, size_t len);
-  static void stubLink(void *ctx, int up);
-  static void stubWake(void *ctx);
-  static int stubTx(void *ctx, const uint8_t *dst, uint32_t freq, const uint8_t *body, size_t len);
-  static int stubService(void *ctx, const uint8_t *tlvs, size_t len);
-  static void stubPresence(void *ctx, const uint8_t mac[6]);
+  static void actionRx(void *ctx, const pw_awdl_action_meta *meta, const uint8_t *body, size_t len);
+  static void stateChanged(void *ctx, const pw_awdl_status *status);
+  static void sequenceChanged(void *ctx);
+  void wakeReader();
   void postEvent(uint32_t code, const void *payload, size_t len);   // the ring record + the async wake
   void drainNodeEvents();   // ifnet_notice_node_presence/absence outside every lock
 
@@ -153,7 +144,7 @@ class PianoWifiAwdl : public IOEthernetController {
   IOReturn enable(IONetworkInterface *) override { return kIOReturnSuccess; }
   IOReturn disable(IONetworkInterface *) override { return kIOReturnSuccess; }
   UInt32 getFeatures() const override { return kIONetworkFeatureNoBSDWait; }
-  // M0 has no air: a frame the stack sends is dropped (the stub's "loopback" is the control plane's only data).
+  // M1 carries management frames only.
   UInt32 outputPacket(mbuf_t packet, void *) override
   {
     if (packet) freePacket(packet);
@@ -165,7 +156,7 @@ class PianoWifiAwdl : public IOEthernetController {
   // One Apple80211 request, any thread: `buf` is a kernel buffer of `cap` bytes (the SET payload in, the GET answer out).
   int request(bool set, int32_t type, int32_t *val, uint32_t *length, uint8_t *buf, uint32_t cap);
   bool ringMemory(uint32_t type, IOOptionBits *options, IOMemoryDescriptor **memory);
-  IOReturn setAsync(const io_user_reference_t *ref);
+  IOReturn setAsync(const io_user_reference_t *ref, uint32_t count);
   void setPipe(bool on);
   void noteUc(const char *what, uint32_t selector, uint32_t a, uint32_t b, IOReturn rc);
 };
@@ -272,7 +263,7 @@ bool PianoWifiAwdl::start(IOService *provider)
   sheng_awdl_state_init(fSt, fParentMac);
   sheng_awdl_nodes_init(fNodes);
   memcpy(fAddress.bytes, fSt->mac, 6);
-  fHw.self_metric = fSt->election_metric;
+  fSt->election_metric = 50;
   // The medium: IEEE 802.11 auto, selected, so SIOCGIFMEDIA answers IFM_IEEE80211 while the link is inactive.
   OSDictionary *media = OSDictionary::withCapacity(1);
   IONetworkMedium *medium = IONetworkMedium::medium(IOMediumType(kIOMediumIEEE80211Auto), 0);
@@ -296,11 +287,16 @@ bool PianoWifiAwdl::start(IOService *provider)
     note("awdl0: cannot attach the interface");
     return false;
   }
+  const pw_awdl_events sink = {this, actionRx, stateChanged, sequenceChanged};
+  if (piano_wifi_awdl_attach(&sink)) {
+    detachInterface(fInterface);
+    OSSafeReleaseNULL(fInterface);
+    OSSafeReleaseNULL(fMedium);
+    return false;
+  }
   fInterface->registerService(kIOServiceSynchronous);
-  note("awdl0: published (MAC ..:%02x:%02x:%02x, parent en0, loopback RF stub: no WMI/HTT/data-path call; "
-       "ring %u + state %u bytes; wifip2pd's IOC 117 posts EV 46 and EV 195)",
-       fAddress.bytes[3], fAddress.bytes[4], fAddress.bytes[5], unsigned(SHENG_AWDL_IOUC_RING_BYTES),
-       unsigned(SHENG_AWDL_IOUC_STATE_BYTES));
+  note("awdl0: discovery control attached, ring %u + state %u bytes",
+       unsigned(SHENG_AWDL_IOUC_RING_BYTES), unsigned(SHENG_AWDL_IOUC_STATE_BYTES));
   return true;
 }
 
@@ -309,15 +305,16 @@ void PianoWifiAwdl::stop(IOService *provider)
   if (fLock) {
     IOLockLock(fLock);
     fStopping = true;
+    fPipeActive = false;
+    if (fAsyncSet) PianoWifiAwdlUc::dropAsync(fAsyncRef);
+    fAsyncSet = false;
     IOLockUnlock(fLock);
+    piano_wifi_awdl_detach(this); // callback barrier, with fLock released
+
   }
   if (fInterface) {
     detachInterface(fInterface);
     OSSafeReleaseNULL(fInterface);
-  }
-  if (fAsyncSet) {
-    PianoWifiAwdlUc::dropAsync(fAsyncRef);
-    fAsyncSet = false;
   }
   OSSafeReleaseNULL(fMedium);
   IOEthernetController::stop(provider);
@@ -339,58 +336,55 @@ void PianoWifiAwdl::free()
   IOEthernetController::free();
 }
 
-// ---- the loopback RF stub and the request path -----------------------------------------------------------------------------
-// Every op runs inside request() with fLock held. The stub keeps what a radio would report in fHw and writes the pipe's
-// records; nothing here transmits, receives or touches PianoWifi (that is milestone M1's engine behind these same ops).
+// The ladder holds the callback lock until we return. fLock serializes all writers and
+// keeps the async send right alive through the nonblocking notification, including during stop.
+void PianoWifiAwdl::wakeReader()
+{
+  if (fWakeDue && fAsyncSet && fPipeActive) (void)PianoWifiAwdlUc::wake(fAsyncRef);
+  fWakeDue = false;
+}
 
-int PianoWifiAwdl::stubConfigure(void *ctx, int enable, uint32_t, const uint8_t *)
+void PianoWifiAwdl::actionRx(void *ctx, const pw_awdl_action_meta *meta, const uint8_t *body, size_t len)
 {
   auto *self = static_cast<PianoWifiAwdl *>(ctx);
-  self->fHw.enabled = enable != 0;
-  self->fHw.is_master = 0;
-  if (enable) {
-    memcpy(self->fHw.chanseq, self->fSt->chanseq, sizeof self->fHw.chanseq);
-    self->fHw.current_freq_mhz = sheng_awdl_chan_to_freq_mhz(uint8_t(self->fSt->master_chan));
-  } else {
-    self->fHw.current_freq_mhz = 0;
+  IOLockLock(self->fLock);
+  size_t bytes = 0;
+  if (!self->fStopping && self->fSt->sync_enabled &&
+      sheng_awdl_build_af_rx_event(meta, body, len, self->fScratch, pianowifi::awdl::kScratchBytes, &bytes))
+    self->postEvent(SHENG_A80211_EV_AWDL_AF_RX, self->fScratch, bytes);
+  self->wakeReader();
+  IOLockUnlock(self->fLock);
+}
+
+void PianoWifiAwdl::stateChanged(void *ctx, const pw_awdl_status *status)
+{
+  auto *self = static_cast<PianoWifiAwdl *>(ctx);
+  IOLockLock(self->fLock);
+  if (!self->fStopping && self->fSt->sync_enabled) {
+    const uint32_t state = status->is_master ? 2u : 1u;
+    self->postEvent(SHENG_A80211_EV_AWDL_SYNC_STATE, &state, sizeof state);
+    self->wakeReader();
   }
-  return 0;
+  IOLockUnlock(self->fLock);
 }
 
-int PianoWifiAwdl::stubSetChanseq(void *ctx, const uint16_t *freqs, size_t count)
+void PianoWifiAwdl::sequenceChanged(void *ctx)
 {
   auto *self = static_cast<PianoWifiAwdl *>(ctx);
-  memset(self->fHw.chanseq, 0, sizeof self->fHw.chanseq);
-  for (size_t i = 0; i < count && i < sizeof self->fHw.chanseq; i++)
-    self->fHw.chanseq[i] = uint8_t(pw_awdl_channel_number(freqs[i]));
-  return 0;
+  IOLockLock(self->fLock);
+  if (!self->fStopping && self->fSt->sync_enabled) {
+    self->postEvent(SHENG_A80211_EV_AWDL_CHAN_SEQ, nullptr, 0);
+    self->wakeReader();
+  }
+  IOLockUnlock(self->fLock);
 }
 
-void PianoWifiAwdl::stubStatus(void *ctx, pw_awdl_status *out) { *out = static_cast<PianoWifiAwdl *>(ctx)->fHw; }
-void PianoWifiAwdl::stubCountry(void *, char cc[3]) { cc[0] = 'X'; cc[1] = 'X'; cc[2] = 0; }
-void PianoWifiAwdl::stubSleep(void *) {}
-void PianoWifiAwdl::stubWake(void *) {}
-void PianoWifiAwdl::stubLink(void *ctx, int up) { static_cast<PianoWifiAwdl *>(ctx)->fLinkActive = up != 0; }
-int PianoWifiAwdl::stubTx(void *, const uint8_t *, uint32_t, const uint8_t *, size_t) { return 0; }   // no air in M0
-int PianoWifiAwdl::stubService(void *, const uint8_t *, size_t) { return 0; }
-void PianoWifiAwdl::stubEvent(void *ctx, uint32_t code, const void *payload, size_t len)
-{
-  static_cast<PianoWifiAwdl *>(ctx)->postEvent(code, payload, len);
-}
-void PianoWifiAwdl::stubPresence(void *ctx, const uint8_t mac[6])
-{
-  auto *self = static_cast<PianoWifiAwdl *>(ctx);
-  sheng_awdl_nodes_ppp_done(self->fNodes, mac);
-  sheng_awdl_nodes_update(self->fNodes, &self->fHw);
-}
-
-// The ring record of one event (fLock held), plus a note that the async wake is due (sent by request() after the unlock).
 void PianoWifiAwdl::postEvent(uint32_t code, const void *payload, size_t len)
 {
   clock_sec_t sec = 0;
   clock_usec_t usec = 0;
   clock_get_calendar_microtime(&sec, &usec);
-  if (!fClients || !fRing || !fRingState ||
+  if (!fClients || !fPipeActive || !fRing || !fRingState ||
       !sheng_awdl_iouc_ring_write(fRing, SHENG_AWDL_IOUC_RING_BYTES, fRingState, &fRingSeq, code, "awdl0", payload, len,
                                   uint64_t(sec), uint64_t(usec))) {
     ++fEventsDropped;
@@ -436,17 +430,27 @@ int PianoWifiAwdl::request(bool set, int32_t type, int32_t *val, uint32_t *lengt
   if (!fSt || !fLock) return EIO;
   sheng_awdl_ops ops = {};
   ops.ctx = this;
-  ops.configure = stubConfigure;
-  ops.set_chanseq = stubSetChanseq;
-  ops.status_get = stubStatus;
-  ops.country_get = stubCountry;
-  ops.sleep_quiesce = stubSleep;
-  ops.post_event = stubEvent;
-  ops.set_link = stubLink;
-  ops.wake_worker = stubWake;
-  ops.tx_action = stubTx;
-  ops.set_service_tlvs = stubService;
-  ops.presence_done = stubPresence;
+  ops.configure = [](void *, int en, uint32_t mode, const uint8_t *mac) { return piano_wifi_awdl_configure(en, mode, mac); };
+  ops.set_chanseq = [](void *, const uint16_t *f, size_t n) { return piano_wifi_awdl_set_chanseq(f, n); };
+  ops.status_get = [](void *, pw_awdl_status *s) { piano_wifi_awdl_status_get(s); };
+  ops.country_get = [](void *, char cc[3]) { piano_wifi_awdl_country_get(cc); };
+  ops.sleep_quiesce = [](void *ctx) {
+    piano_wifi_awdl_configure(0, 0, nullptr);
+    static_cast<PianoWifiAwdl *>(ctx)->fQuiesce = true;
+  };
+  ops.post_event = [](void *ctx, uint32_t code, const void *p, size_t n) {
+    static_cast<PianoWifiAwdl *>(ctx)->postEvent(code, p, n);
+  };
+  ops.set_link = [](void *ctx, int up) { static_cast<PianoWifiAwdl *>(ctx)->fLinkActive = up != 0; };
+  ops.wake_worker = [](void *) { piano_wifi_awdl_wake_worker(); };
+  ops.tx_action = [](void *, const uint8_t *da, uint32_t freq, const uint8_t *p, size_t n) {
+    return piano_wifi_awdl_tx_action(da, freq, p, n);
+  };
+  ops.set_service_tlvs = [](void *, const uint8_t *p, size_t n) { return piano_wifi_awdl_set_service_tlvs(p, n); };
+  ops.set_election_params = [](void *, const pw_awdl_election_params *p) { return piano_wifi_awdl_set_election_params(p); };
+  ops.presence_done = [](void *ctx, const uint8_t mac[6]) {
+    sheng_awdl_nodes_ppp_done(static_cast<PianoWifiAwdl *>(ctx)->fNodes, mac);
+  };
   const sheng_awdl_errnos err = {EINVAL, EOPNOTSUPP};
   IOLockLock(fLock);
   if (fStopping) {
@@ -454,29 +458,34 @@ int PianoWifiAwdl::request(bool set, int32_t type, int32_t *val, uint32_t *lengt
     return ENXIO;
   }
   ++fIoctls;
-  const bool wasActive = fLinkActive, wasSync = fSt->sync_enabled != 0;
+  const bool wasActive = fLinkActive;
   const int rc = sheng_awdl_handle_ioctl(fSt, &ops, &err, set, type, val, length, buf, cap);
-  // EV 46 (sync state) went out inside the core's enable; EV 195 (channel sequence) follows it: the stub's schedule is the
-  // social-channel sequence the engine would announce once it has synchronised.
-  if (set && type == SHENG_A80211_AWDL_SYNC_ENABLED && fSt->sync_enabled && !wasSync)
-    postEvent(SHENG_A80211_EV_AWDL_CHAN_SEQ, nullptr, 0);
-  const bool linkChanged = fLinkActive != wasActive, linkNow = fLinkActive, wake = fWakeDue;
-  fWakeDue = false;
-  const bool asyncSet = fAsyncSet;
+  wakeReader();
+  const bool quiesce = fQuiesce, linkNow = fLinkActive;
+  fQuiesce = false;
+  IONetworkMedium *medium = linkNow != wasActive ? fMedium : nullptr;
+  if (medium) medium->retain();
   IOLockUnlock(fLock);
-  if (linkChanged && fMedium) setLinkStatus(linkNow ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, fMedium, 0);
-  if (wake && asyncSet) {
-    (void)PianoWifiAwdlUc::wake(fAsyncRef);
+  if (quiesce) piano_wifi_awdl_sleep_quiesce();
+  if (medium) {
+    setLinkStatus(linkNow ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, medium, 0);
+    medium->release();
   }
   drainNodeEvents();
   return rc;
 }
 
-IOReturn PianoWifiAwdl::setAsync(const io_user_reference_t *ref)
+IOReturn PianoWifiAwdl::setAsync(const io_user_reference_t *ref, uint32_t count)
 {
+  if (!count || count > sizeof fAsyncRef / sizeof *ref) return kIOReturnBadArgument;
   IOLockLock(fLock);
+  if (fStopping) {
+    IOLockUnlock(fLock);
+    return kIOReturnNotReady;
+  }
   if (fAsyncSet) PianoWifiAwdlUc::dropAsync(fAsyncRef);
-  memcpy(fAsyncRef, ref, sizeof fAsyncRef);
+  memset(fAsyncRef, 0, sizeof fAsyncRef);
+  memcpy(fAsyncRef, ref, count * sizeof *ref);
   fAsyncSet = true;
   IOLockUnlock(fLock);
   return kIOReturnSuccess;
@@ -486,12 +495,12 @@ IOReturn PianoWifiAwdl::setAsync(const io_user_reference_t *ref)
 void PianoWifiAwdl::setPipe(bool on)
 {
   IOLockLock(fLock);
-  if (on && fRingState) {
+  if (on && !fStopping && fRingState) {
     fRingState->read_offset = 0;
     fRingState->write_offset = 0;
     fRingSeq = 0;
   }
-  fPipeActive = on;
+  fPipeActive = on && !fStopping;
   IOLockUnlock(fLock);
 }
 
@@ -529,9 +538,12 @@ IOReturn PianoWifiAwdlUc::clientClose()
     fClosed = true;
     IOLockLock(fOwner->fLock);
     if (fOwner->fClients) --fOwner->fClients;
-    const bool last = fOwner->fClients == 0;
+    if (!fOwner->fClients) {
+      fOwner->fPipeActive = false;
+      if (fOwner->fAsyncSet) dropAsync(fOwner->fAsyncRef);
+      fOwner->fAsyncSet = false;
+    }
     IOLockUnlock(fOwner->fLock);
-    if (last) fOwner->setPipe(false);
     fOwner->noteUc("closed", ~0u, uint32_t(fCalls), 0, kIOReturnSuccess);
   }
   terminate();
@@ -646,7 +658,7 @@ IOReturn PianoWifiAwdlUc::externalMethod(uint32_t selector, IOExternalMethodArgu
     break;
   }
   case kUcSelAsync:
-    result = args->asyncWakePort != MACH_PORT_NULL && args->asyncReference ? fOwner->setAsync(args->asyncReference)
+    result = args->asyncWakePort != MACH_PORT_NULL && args->asyncReference ? fOwner->setAsync(args->asyncReference, args->asyncReferenceCount)
                                                                           : kIOReturnBadArgument;
     break;
   case kUcSelPipeInit:
