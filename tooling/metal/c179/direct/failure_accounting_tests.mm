@@ -1,0 +1,1589 @@
+/* SPDX-License-Identifier: MIT */
+// Comprehensive host test for Direct failure accounting and hybrid compute
+// hard errors (no real GPU / IOKit device required; PIANO_TEST_NO_REAL_DEVICE=1).
+//
+// Compiled in two modes from this single test file:
+//   1. Default (hybrid mode): exercises DirectSession.inc + DirectCompute.inc +
+//      DirectFailureAccounting.cpp + hybrid NBCommandBuffer / NBComputeEncoder /
+//      NBDevice fallback harness, verifying every former Vulkan fallback fails
+//      the command buffer with MTLCommandBufferErrorDomain + reason, 0 Vulkan
+//      dispatches, exact-once counting, first-occurrence FAULT log once,
+//      10 s summary rate limit, PIANO_METAL_DIRECT_STATS stderr line, and
+//      multi-threaded TSan-clean lock-free counter updates.
+//   2. -DPIANO_TEST_PURE_DIRECT: includes DirectMetal.mm directly over a mock
+//      transport/DirectRenderEngine to exercise every pure Direct device path
+//      (open failure, heap/buffer/texture/AS creation refusals, selector
+//      fall-through, variant/library failure, command-buffer failure, present
+//      failure, and the NAMDirectDevice PIANO_METAL_DIRECT_STATS stderr line).
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include "DirectFailureAccounting.hpp"
+
+#include <atomic>
+#include <barrier>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <filesystem>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <spawn.h>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#include <unordered_set>
+#include <vector>
+
+extern char **environ;
+
+namespace {
+
+using piano::direct::FailureLogEvent;
+using piano::direct::FailureReason;
+using piano::direct::failure_count;
+using piano::direct::failure_reason_name;
+using piano::direct::format_failure_stats;
+using piano::direct::kFailureReasonCount;
+using piano::direct::kFailureSummaryIntervalNs;
+using piano::direct::maybe_log_failure_summary;
+using piano::direct::record_failure;
+using piano::direct::reset_failure_accounting_for_tests;
+using piano::direct::set_failure_test_hooks;
+using piano::direct::total_failure_count;
+
+void require(bool condition, const char *message)
+{
+    if (!condition)
+        throw std::runtime_error(message);
+}
+
+void requireContains(std::string_view haystack, std::string_view needle, const char *context)
+{
+    if (haystack.find(needle) == std::string_view::npos) {
+        throw std::runtime_error(std::string(context) + ": expected \"" + std::string(needle) +
+                                 "\" in \"" + std::string(haystack) + "\"");
+    }
+}
+
+struct CapturedLog {
+    bool is_fault = false;
+    bool is_summary = false;
+    FailureReason reason = FailureReason::count;
+    uint64_t count = 0;
+    std::string message;
+};
+
+struct LogCapture {
+    std::mutex mutex;
+    std::atomic<uint64_t> fake_now_ns{100'000'000'000ULL};
+    std::vector<CapturedLog> events;
+
+    void clear(uint64_t start_ns = 100'000'000'000ULL)
+    {
+        std::lock_guard lock(mutex);
+        events.clear();
+        fake_now_ns.store(start_ns, std::memory_order_release);
+    }
+
+    size_t faultCount(FailureReason r)
+    {
+        std::lock_guard lock(mutex);
+        size_t n = 0;
+        for (const auto &e : events)
+            if (e.is_fault && !e.is_summary && e.reason == r)
+                ++n;
+        return n;
+    }
+
+    size_t summaryCount()
+    {
+        std::lock_guard lock(mutex);
+        size_t n = 0;
+        for (const auto &e : events)
+            if (e.is_summary)
+                ++n;
+        return n;
+    }
+
+    std::string firstFaultMessage(FailureReason r)
+    {
+        std::lock_guard lock(mutex);
+        for (const auto &e : events)
+            if (e.is_fault && !e.is_summary && e.reason == r)
+                return e.message;
+        return {};
+    }
+
+    std::string lastSummaryMessage()
+    {
+        std::lock_guard lock(mutex);
+        for (auto it = events.rbegin(); it != events.rend(); ++it)
+            if (it->is_summary)
+                return it->message;
+        return {};
+    }
+};
+
+[[clang::no_destroy]] LogCapture gLogCapture;
+
+uint64_t testClockNowNs() noexcept
+{
+    return gLogCapture.fake_now_ns.load(std::memory_order_acquire);
+}
+
+void testLogSink(const FailureLogEvent &event) noexcept
+{
+    std::lock_guard lock(gLogCapture.mutex);
+    gLogCapture.events.push_back(CapturedLog{
+        event.is_fault,
+        event.is_summary,
+        event.reason,
+        event.count,
+        event.message ? event.message : "",
+    });
+}
+
+std::string runChildCaptureStderr(const std::vector<std::string> &args,
+                                  const std::vector<std::pair<std::string, std::string>> &extraEnv)
+{
+    int pipefd[2];
+    require(pipe(pipefd) == 0, "pipe");
+
+    posix_spawn_file_actions_t actions;
+    require(posix_spawn_file_actions_init(&actions) == 0, "posix_spawn_file_actions_init");
+    require(posix_spawn_file_actions_addclose(&actions, pipefd[0]) == 0, "addclose read");
+    require(posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO) == 0, "adddup2 stderr");
+    require(posix_spawn_file_actions_addclose(&actions, pipefd[1]) == 0, "addclose write");
+
+    std::vector<char *> argv;
+    argv.reserve(args.size() + 1);
+    for (const auto &a : args)
+        argv.push_back(const_cast<char *>(a.c_str()));
+    argv.push_back(nullptr);
+
+    std::vector<std::string> envStrings;
+    for (char **p = environ; p && *p; ++p) {
+        std::string entry(*p);
+        const auto eq = entry.find('=');
+        const std::string key = eq == std::string::npos ? entry : entry.substr(0, eq);
+        bool replaced = false;
+        for (const auto &[k, v] : extraEnv) {
+            if (k == key) {
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced)
+            envStrings.push_back(std::move(entry));
+    }
+    for (const auto &[k, v] : extraEnv)
+        envStrings.push_back(k + "=" + v);
+    std::vector<char *> envp;
+    envp.reserve(envStrings.size() + 1);
+    for (auto &e : envStrings)
+        envp.push_back(e.data());
+    envp.push_back(nullptr);
+
+    pid_t pid = 0;
+    const int rc = posix_spawn(&pid, args[0].c_str(), &actions, nullptr, argv.data(), envp.data());
+    posix_spawn_file_actions_destroy(&actions);
+    close(pipefd[1]);
+    if (rc != 0) {
+        close(pipefd[0]);
+        throw std::runtime_error(std::string("posix_spawn failed: ") + std::strerror(rc));
+    }
+
+    std::string captured;
+    char buf[1024];
+    for (;;) {
+        const ssize_t n = read(pipefd[0], buf, sizeof(buf));
+        if (n > 0)
+            captured.append(buf, static_cast<size_t>(n));
+        else if (n == 0)
+            break;
+        else if (errno != EINTR)
+            break;
+    }
+    close(pipefd[0]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    require(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+            ("stats child failed; stderr: " + captured).c_str());
+    return captured;
+}
+
+} // namespace
+
+#ifndef PIANO_TEST_PURE_DIRECT
+
+// ============================================================================
+// Mode 1: Hybrid compute path + core accounting + rate-limit + TSan stress
+// ============================================================================
+
+#include "NativeAdrenoABI.h"
+#include "NativeAdrenoDirectShared.h"
+#include "mock.hpp"
+#include "transport.hpp"
+
+struct NmbEncoder;
+struct NmbBuffer;
+struct NmbTexture;
+
+#include "DirectSession.inc"
+
+using namespace piano::a830;
+
+struct NmbBuffer {
+    Buffer buffer;
+    bool directBindable = true;
+};
+struct NmbTexture {
+    Buffer buffer;
+    NativeAdrenoDirectImage image{};
+    bool hasDirectImage = true;
+};
+struct NmbTextureDescriptor {
+    uint64_t type = 2; // MTLTextureType2D
+    uint64_t format = MTLPixelFormatRGBA8Unorm;
+    uint64_t width = 16;
+    uint64_t height = 16;
+    uint64_t usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    uint64_t options = MTLResourceStorageModeShared;
+};
+struct NmbSamplerDescriptor {
+    uint64_t s_address = MTLSamplerAddressModeClampToEdge;
+    uint64_t t_address = MTLSamplerAddressModeClampToEdge;
+    uint64_t max_anisotropy = 1;
+    uint64_t min_filter = 0;
+    uint64_t mag_filter = 0;
+    uint64_t normalized = 1;
+    float lod_min = 0.0f;
+    float lod_max = 0.0f;
+};
+struct DirectPipeline;
+struct DirectConstant {
+    uint32_t index, type;
+    std::string name;
+    std::vector<std::byte> bytes;
+};
+
+@interface NBBuffer : NSObject {
+@public
+    NmbBuffer resource;
+}
+@property(nonatomic) MTLResourceOptions options;
+- (NmbBuffer *)handle;
+- (NSUInteger)length;
+- (MTLStorageMode)storageMode;
+@end
+@implementation NBBuffer
+- (NmbBuffer *)handle { return &resource; }
+- (NSUInteger)length { return resource.buffer ? resource.buffer.size() : 256; }
+- (MTLStorageMode)storageMode { return (MTLStorageMode)((_options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift); }
+@end
+
+@interface NBTexture : NSObject {
+@public
+    NmbTexture resource;
+}
+@property(nonatomic) NmbTextureDescriptor descriptor;
+@property(nonatomic) uint32_t pvrtc;
+- (NmbTexture *)handle;
+@end
+@implementation NBTexture
+- (NmbTexture *)handle { return &resource; }
+@end
+
+@interface NBLibrary : NSObject
+@property(nonatomic, strong) NSData *rawAir;
+@end
+@implementation NBLibrary
+@end
+
+@interface NBFunction : NSObject
+@property(nonatomic, strong) NBLibrary *library;
+@property(nonatomic, copy) NSString *name, *bitcodeName;
+@property(nonatomic) MTLFunctionType functionType;
+@property(nonatomic) std::vector<DirectConstant> directConstants;
+@end
+@implementation NBFunction
+@end
+
+@interface NBComputePipeline : NSObject
+@property(nonatomic) std::shared_ptr<DirectPipeline> directSource;
+@property(nonatomic) BOOL hasDirectFailure;
+@property(nonatomic) uint32_t directFailureReason;
+@property(nonatomic, copy) NSString *directFailureDetail;
+@property(nonatomic) NSUInteger directMaxThreads;
+@property(nonatomic) void *handle;
+- (NSUInteger)maxTotalThreadsPerThreadgroup;
+@end
+@implementation NBComputePipeline
+- (NSUInteger)maxTotalThreadsPerThreadgroup { return _directMaxThreads ? _directMaxThreads : 1024; }
+@end
+
+@interface NBSampler : NSObject
+@property(nonatomic) NmbSamplerDescriptor descriptor;
+@end
+@implementation NBSampler
+@end
+
+struct NmbEncoder {
+    struct Lease {
+        uintptr_t context;
+        bool (*run)(uintptr_t);
+        void (*release)(uintptr_t);
+        ~Lease() { release(context); }
+    };
+    std::vector<std::function<bool()>> steps;
+    size_t native_steps = 0;
+    int enqueue_return = 1;
+
+    void finish()
+    {
+        for (const auto &step : steps)
+            require(step(), "ordered direct step failed");
+        steps.clear();
+    }
+};
+
+extern "C" int nmb_compute_direct(NmbEncoder *encoder, uintptr_t context,
+                                  bool (*run)(uintptr_t), void (*release)(uintptr_t))
+{
+    auto lease = std::shared_ptr<NmbEncoder::Lease>(new NmbEncoder::Lease{context, run, release});
+    if (encoder->enqueue_return != 1)
+        return encoder->enqueue_return;
+    encoder->steps.emplace_back([lease] { return lease->run(lease->context); });
+    ++encoder->native_steps;
+    return 1;
+}
+
+extern "C" size_t nmb_function_constant_size(uint64_t) { return 4; }
+extern "C" uint64_t nmb_buffer_direct_address(const NmbBuffer *buffer)
+{
+    return (buffer && buffer->directBindable && buffer->buffer) ? buffer->buffer.gpu_address() : 0;
+}
+extern "C" uint64_t nmb_texture_direct_image(const NmbTexture *texture)
+{
+    return (texture && texture->hasDirectImage) ? reinterpret_cast<uint64_t>(texture) : 0;
+}
+static NSData *functionBitcode(NBFunction *) { return nil; }
+
+#define PIANO_FRONTEND_HAS_DIRECT_FAILURE_FIELDS 1
+#include "DirectCompute.inc"
+
+// Hybrid NBCommandBuffer + NBComputeEncoder harness mirroring frontend-installed.patch!
+@interface HybridCommandBuffer : NSObject
+@property(atomic, copy) NSString *encodeFailure;
+@property(atomic) BOOL committed;
+@property(atomic) BOOL failedLocally;
+@property(nonatomic) size_t vulkanDispatches;
+@property(nonatomic) NmbEncoder *encoderHandle;
+- (void)refuse:(NSString *)what;
+- (void)commit;
+- (MTLCommandBufferStatus)status;
+- (NSError *)error;
+@end
+
+@implementation HybridCommandBuffer
+- (void)refuse:(NSString *)what
+{
+    if (!self.encodeFailure)
+        self.encodeFailure = what;
+}
+- (void)commit
+{
+    self.committed = YES;
+    if (self.encodeFailure) {
+        self.failedLocally = YES;
+    } else if (self.encoderHandle) {
+        self.encoderHandle->finish();
+    }
+}
+- (MTLCommandBufferStatus)status
+{
+    if (self.failedLocally)
+        return MTLCommandBufferStatusError;
+    return self.committed ? MTLCommandBufferStatusCompleted : MTLCommandBufferStatusNotEnqueued;
+}
+- (NSError *)error
+{
+    if (!self.failedLocally)
+        return nil;
+    return [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                               code:MTLCommandBufferErrorInternal
+                           userInfo:@{NSLocalizedDescriptionKey: self.encodeFailure ?: @"refused"}];
+}
+@end
+
+@interface HybridComputeEncoder : NSObject {
+@public
+    std::unique_ptr<DirectEncoder> _directWork;
+    NmbEncoder _nmb;
+}
+@property(nonatomic, strong) HybridCommandBuffer *commandBuffer;
+- (DirectEncoder *)nativeCompute;
+- (int)dispatchNative:(const std::array<uint64_t, 3> &)size
+                group:(const std::array<uint64_t, 3> &)group
+              threads:(bool)threads
+             indirect:(NBBuffer *)buffer
+               offset:(size_t)offset;
+- (void)dispatch:(const std::array<uint64_t, 3> &)size
+           group:(const std::array<uint64_t, 3> &)group
+         threads:(bool)threads;
+- (void)dispatchIndirect:(NBBuffer *)buffer
+                  offset:(size_t)offset
+                   group:(const std::array<uint64_t, 3> &)group;
+@end
+
+@implementation HybridComputeEncoder
+- (instancetype)initWithCommandBuffer:(HybridCommandBuffer *)cb
+{
+    if ((self = [super init])) {
+        self.commandBuffer = cb;
+        cb.encoderHandle = &_nmb;
+    }
+    return self;
+}
+- (DirectEncoder *)nativeCompute
+{
+    if (directComputeOrRtRequested() && !_directWork)
+        _directWork = std::make_unique<DirectEncoder>();
+    return _directWork.get();
+}
+// Mirrors frontend-installed.patch / frontend.patch dispatchNative: verbatim.
+- (int)dispatchNative:(const std::array<uint64_t, 3> &)size
+                group:(const std::array<uint64_t, 3> &)group
+              threads:(bool)threads
+             indirect:(NBBuffer *)buffer
+               offset:(size_t)offset
+{
+    if (!directComputeOrRtRequested())
+        return 0;
+    if (self.commandBuffer.encodeFailure)
+        return -1;
+    auto *work = [self nativeCompute];
+    const int route = work->dispatch(&_nmb, size, group, threads, buffer, offset);
+    if (route == 1)
+        return 1;
+    work->batch.reset();
+    NSString *reason = work->lastFailure[0]
+        ? [NSString stringWithUTF8String:work->lastFailure]
+        : @"Direct compute dispatch failed";
+    [self.commandBuffer refuse:reason];
+    return -1;
+}
+- (void)dispatch:(const std::array<uint64_t, 3> &)size
+           group:(const std::array<uint64_t, 3> &)group
+         threads:(bool)threads
+{
+    const int route = [self dispatchNative:size group:group threads:threads indirect:nil offset:0];
+    if (!route)
+        self.commandBuffer.vulkanDispatches++;
+}
+- (void)dispatchIndirect:(NBBuffer *)buffer
+                  offset:(size_t)offset
+                   group:(const std::array<uint64_t, 3> &)group
+{
+    const int route = [self dispatchNative:{} group:group threads:false indirect:buffer offset:offset];
+    if (!route)
+        self.commandBuffer.vulkanDispatches++;
+}
+@end
+
+// Harness matching frontend-installed.patch logMissing / gDeviceMetalFallbacks.
+static bool testFrontendSelectorFallthrough(const char *clsName, const char *selName, bool superclassFallback)
+{
+    char detail[256];
+    std::snprintf(detail, sizeof(detail), "class=%.96s selector=%.110s superclass_fallback=%u",
+                  clsName, selName, unsigned(superclassFallback));
+    record_failure(FailureReason::selector_fallthrough, detail);
+    return true;
+}
+
+namespace {
+
+struct HybridMockHarness {
+    detail::MockLedger ledger{};
+    std::shared_ptr<detail::Transport> io;
+    std::unique_ptr<Engine> legacy;
+    std::atomic<unsigned> factory_calls{0};
+    std::atomic<unsigned> dispatches_completed{0};
+    bool fail_create = false;
+    bool rt_fuse = true;
+    uint64_t va_start = UINT64_C(0x100000000);
+    uint64_t va_size = UINT64_C(4) << 30;
+
+    static SharedTransport wrapTransport(std::shared_ptr<detail::Transport> transport)
+    {
+        return SharedTransport{
+            transport.get(),
+            +[](void *ctx, unsigned method, const void *in, size_t in_bytes,
+                void *out, size_t *out_bytes) {
+                return static_cast<detail::Transport *>(ctx)->call(method, in, in_bytes, out, out_bytes);
+            },
+            +[](void *ctx, unsigned token, bool coherent, uintptr_t *address, size_t *bytes) {
+                return static_cast<detail::Transport *>(ctx)->map_cpu(token, coherent, *address, *bytes);
+            },
+            +[](void *ctx, unsigned token, uintptr_t address) {
+                return static_cast<detail::Transport *>(ctx)->unmap_cpu(token, address);
+            },
+            std::move(transport),
+        };
+    }
+
+    static bool mockImageLookup(uint64_t raw, NativeAdrenoDirectImage *out)
+    {
+        if (!raw)
+            return false;
+        const auto *tex = reinterpret_cast<const NmbTexture *>(raw);
+        if (!tex->hasDirectImage)
+            return false;
+        *out = tex->image;
+        return true;
+    }
+
+    void reset(bool failCreate = false, bool rtFuse = false)
+    {
+        releaseDirectSession();
+        legacy.reset();
+        io.reset();
+        ledger = {};
+        factory_calls = 0;
+        dispatches_completed = 0;
+        fail_create = failCreate;
+        rt_fuse = rtFuse;
+
+        io = detail::make_mock({
+            .raytracing = rt_fuse,
+            .context = this,
+            .complete = +[](void *ctx, const detail::MockDispatch &) {
+                ++static_cast<HybridMockHarness *>(ctx)->dispatches_completed;
+            },
+            .window_bytes = va_size,
+            .ledger = &ledger,
+        });
+        uint64_t base = 0, bytes = 0;
+        require(native_adreno_direct_partition(va_start, va_size, 16384, &base, &bytes), "partition");
+        setenv("PIANO_DIRECT_SHADER_CACHE", "0", 1);
+        legacy = std::make_unique<Engine>(wrapTransport(io), IovaWindow{va_start, base - va_start});
+    }
+
+    void attachMockSession(bool computeEnabled = true, bool rtRequested = false)
+    {
+        uint64_t base = 0, bytes = 0;
+        require(native_adreno_direct_partition(va_start, va_size, 16384, &base, &bytes), "partition");
+        std::lock_guard lock(gDirectState.mutex);
+        gDirectState.compute.store(computeEnabled, std::memory_order_release);
+        gDirectState.rt_requested.store(rtRequested, std::memory_order_release);
+        gDirectState.session = {0x2000, 0x1000, 0x4147, va_start, va_size, base, bytes,
+                                NativeAdrenoDeviceClientIova | (rt_fuse ? NativeAdrenoDeviceRaytracing : 0u)};
+        gDirectState.image.store(&mockImageLookup, std::memory_order_release);
+        gDirectState.attempted = false;
+        gDirectState.session_error[0] = '\0';
+        gDirectState.engine.store(nullptr, std::memory_order_release);
+        gDirectState.raytracing.store(rtRequested && rt_fuse, std::memory_order_release);
+        gDirectState.available.store(computeEnabled || rtRequested, std::memory_order_release);
+    }
+
+    NBBuffer *makeBuffer(size_t length, MTLResourceOptions options = MTLResourceStorageModeShared,
+                         bool bindable = true)
+    {
+        auto *buf = [NBBuffer new];
+        buf.options = options;
+        buf->resource.buffer = legacy->allocate(length);
+        buf->resource.directBindable = bindable;
+        return buf;
+    }
+
+    NBTexture *makeTexture(MTLPixelFormat format, uint64_t type = MTLTextureType2D,
+                           uint64_t usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite,
+                           MTLResourceOptions options = MTLResourceStorageModeShared,
+                           bool hasImage = true, uint32_t pvrtc = 0)
+    {
+        auto *tex = [NBTexture new];
+        tex.descriptor = {type, static_cast<uint64_t>(format), 16, 16, usage, static_cast<uint64_t>(options)};
+        tex.pvrtc = pvrtc;
+        tex->resource.hasDirectImage = hasImage;
+        if (hasImage) {
+            tex->resource.buffer = legacy->allocate(4096);
+            auto &img = tex->resource.image;
+            img.address = tex->resource.buffer.gpu_address();
+            img.bytes = tex->resource.buffer.size();
+            img.width = 16;
+            img.height = 16;
+            img.row_bytes = 64;
+            img.metal_format = static_cast<uint32_t>(format);
+            img.writable = true;
+        }
+        return tex;
+    }
+};
+
+[[clang::no_destroy]] HybridMockHarness gHybrid;
+
+std::unique_ptr<NBDirectComputeEngine> hybridMockFactory(const NativeAdrenoDirectSession &session)
+{
+    ++gHybrid.factory_calls;
+    if (gHybrid.fail_create)
+        throw std::runtime_error("simulated lazy engine open failure");
+    return NBDirectComputeEngine::create_if_enabled(
+        HybridMockHarness::wrapTransport(gHybrid.io), {session.direct_base, session.direct_bytes});
+}
+
+NBComputePipeline *makeHybridPipeline(NSData *air, NSString *entry)
+{
+    auto *fn = [NBFunction new];
+    fn.library = [NBLibrary new];
+    fn.library.rawAir = air;
+    fn.functionType = MTLFunctionTypeKernel;
+    fn.name = entry;
+
+    DirectPipelineFailure failure{};
+    auto native = directPipeline(fn, &failure);
+    auto *pipe = [NBComputePipeline new];
+    pipe.handle = reinterpret_cast<void *>(0x1); // Stand-in Vulkan handle (was silent fallback!).
+    pipe.directSource = std::move(native);
+    if (!pipe.directSource && failure.failed) {
+        pipe.hasDirectFailure = YES;
+        pipe.directFailureReason = static_cast<uint32_t>(failure.reason);
+        pipe.directFailureDetail = [NSString stringWithUTF8String:failure.detail];
+    }
+    return pipe;
+}
+
+void assertHybridHardError(HybridCommandBuffer *cb, FailureReason expectedReason,
+                           std::string_view expectedDetailSubstr, const char *label)
+{
+    [cb commit];
+    require(cb.vulkanDispatches == 0, (std::string(label) + ": fell back to Vulkan!").c_str());
+    require(cb.status == MTLCommandBufferStatusError,
+            (std::string(label) + ": command buffer did not fail").c_str());
+    NSError *err = cb.error;
+    require(err != nil, (std::string(label) + ": missing NSError").c_str());
+    require([err.domain isEqualToString:MTLCommandBufferErrorDomain],
+            (std::string(label) + ": wrong NSError domain").c_str());
+    const std::string desc = err.localizedDescription ? err.localizedDescription.UTF8String : "";
+    requireContains(desc, failure_reason_name(expectedReason), label);
+    if (!expectedDetailSubstr.empty())
+        requireContains(desc, expectedDetailSubstr, label);
+}
+
+void testHybridFallbacksBecomeHardErrors(NSData *vectorAddAir, NSData *texturesAir, NSData *rtAir)
+{
+    unsetenv("PIANO_METAL_DIRECT");
+    unsetenv("PIANO_METAL_DIRECT_COMPUTE");
+    unsetenv("PIANO_METAL_DIRECT_RT");
+
+    reset_failure_accounting_for_tests();
+    gLogCapture.clear(100'000'000'000ULL);
+    set_failure_test_hooks(&testClockNowNs, &testLogSink);
+
+    gDirectState.factory = hybridMockFactory;
+    gHybrid.reset(false, false);
+    gHybrid.attachMockSession(true, false);
+
+    NBBuffer *bufA = gHybrid.makeBuffer(256, MTLResourceStorageModeShared, true);
+    NBBuffer *bufB = gHybrid.makeBuffer(256, MTLResourceStorageModeShared, true);
+    NBBuffer *bufC = gHybrid.makeBuffer(256, MTLResourceStorageModeShared, true);
+    NBComputePipeline *goodPipe = makeHybridPipeline(vectorAddAir, @"vector_add");
+    require(goodPipe.directSource != nullptr, "goodPipe missing directSource");
+
+    // Sanity check: happy dispatch routes to Direct with 0 failures and 0 Vulkan dispatches.
+    {
+        auto *cb = [HybridCommandBuffer new];
+        auto *enc = [[HybridComputeEncoder alloc] initWithCommandBuffer:cb];
+        auto *w = [enc nativeCompute];
+        w->pipeline = goodPipe;
+        w->buffers[0].buffer = bufA;
+        w->buffers[1].buffer = bufB;
+        w->buffers[2].buffer = bufC;
+        [enc dispatch:{1, 1, 1} group:{64, 1, 1} threads:false];
+        [cb commit];
+        require(cb.status == MTLCommandBufferStatusCompleted && cb.vulkanDispatches == 0,
+                "happy Direct dispatch failed");
+        require(total_failure_count() == 0, "happy dispatch recorded failures");
+    }
+
+    // 1. dispatch_no_air_source (archive-only / nil rawAir + nil entry)
+    {
+        NBComputePipeline *archiveOnly = makeHybridPipeline(nil, @"archive_kernel");
+        require(archiveOnly.directSource == nullptr && archiveOnly.hasDirectFailure,
+                "archive-only directPipeline did not record failure metadata");
+        for (int attempt = 1; attempt <= 2; ++attempt) {
+            auto *cb = [HybridCommandBuffer new];
+            auto *enc = [[HybridComputeEncoder alloc] initWithCommandBuffer:cb];
+            [enc nativeCompute]->pipeline = archiveOnly;
+            [enc dispatch:{1, 1, 1} group:{64, 1, 1} threads:false];
+            assertHybridHardError(cb, FailureReason::dispatch_no_air_source, "archive_only_or_no_air",
+                                  "archive-only dispatch");
+            require(failure_count(FailureReason::dispatch_no_air_source) == uint64_t(attempt),
+                    "dispatch_no_air_source count mismatch");
+            require(gLogCapture.faultCount(FailureReason::dispatch_no_air_source) == 1,
+                    "dispatch_no_air_source FAULT logged more than once");
+        }
+    }
+
+    // 2. dispatch_size_limit (zero group axis, > UINT32_MAX grid, > maxTotalThreads)
+    {
+        auto runSizeCase = [&](std::array<uint64_t, 3> grid, std::array<uint64_t, 3> group,
+                               uint64_t expectedCount, const char *detailSubstr) {
+            auto *cb = [HybridCommandBuffer new];
+            auto *enc = [[HybridComputeEncoder alloc] initWithCommandBuffer:cb];
+            auto *w = [enc nativeCompute];
+            w->pipeline = goodPipe;
+            w->buffers[0].buffer = bufA;
+            w->buffers[1].buffer = bufB;
+            w->buffers[2].buffer = bufC;
+            [enc dispatch:grid group:group threads:false];
+            assertHybridHardError(cb, FailureReason::dispatch_size_limit, detailSubstr, "size limit");
+            require(failure_count(FailureReason::dispatch_size_limit) == expectedCount,
+                    "dispatch_size_limit count mismatch");
+            require(gLogCapture.faultCount(FailureReason::dispatch_size_limit) == 1,
+                    "dispatch_size_limit FAULT logged more than once");
+        };
+        runSizeCase({1, 1, 1}, {0, 1, 1}, 1, "axis_zero_or_overflow");
+        runSizeCase({uint64_t(UINT32_MAX) + 1, 1, 1}, {64, 1, 1}, 2, "axis_zero_or_overflow");
+        runSizeCase({1, 1, 1}, {2048, 1, 1}, 3, "exceeds_max_threads");
+    }
+
+    // 3. dispatch_variant_failed (corrupt/unsupported AIR + cached second dispatch + RT disabled)
+    {
+        NSData *corruptAir = [NSData dataWithBytes:"NOT_VALID_AIR_PAYLOAD" length:21];
+        NBComputePipeline *badPipe = makeHybridPipeline(corruptAir, @"unsupported_kernel");
+        require(badPipe.directSource != nullptr, "badPipe should hold rawAir for variant()");
+        for (int attempt = 1; attempt <= 2; ++attempt) {
+            auto *cb = [HybridCommandBuffer new];
+            auto *enc = [[HybridComputeEncoder alloc] initWithCommandBuffer:cb];
+            auto *w = [enc nativeCompute];
+            w->pipeline = badPipe;
+            w->buffers[0].buffer = bufA;
+            [enc dispatch:{1, 1, 1} group:{64, 1, 1} threads:false];
+            assertHybridHardError(cb, FailureReason::dispatch_variant_failed, "class=",
+                                  "corrupt AIR variant");
+            require(failure_count(FailureReason::dispatch_variant_failed) == uint64_t(attempt),
+                    "dispatch_variant_failed count mismatch");
+            require(gLogCapture.faultCount(FailureReason::dispatch_variant_failed) == 1,
+                    "dispatch_variant_failed FAULT logged more than once");
+        }
+        // RT kernel with RT disabled (uses_ray_intersection() == true, directRayTracing() == false).
+        if (rtAir && rtAir.length > 0) {
+            NBComputePipeline *rtPipe = makeHybridPipeline(rtAir, @"trace_to_texture");
+            auto *cb = [HybridCommandBuffer new];
+            auto *enc = [[HybridComputeEncoder alloc] initWithCommandBuffer:cb];
+            [enc nativeCompute]->pipeline = rtPipe;
+            [enc dispatch:{1, 1, 1} group:{8, 8, 1} threads:false];
+            assertHybridHardError(cb, FailureReason::dispatch_variant_failed, "ray_intersection",
+                                  "RT disabled variant");
+            require(failure_count(FailureReason::dispatch_variant_failed) == 3,
+                    "RT-disabled dispatch_variant_failed count mismatch");
+        }
+    }
+
+    // 4. dispatch_buffer_unbindable (missing buffer, non-Direct-bindable private buffer, offset >= size)
+    {
+        NBBuffer *unbindablePrivate = gHybrid.makeBuffer(256, MTLResourceStorageModePrivate, false);
+        auto runBufCase = [&](NBBuffer *slot0, size_t off0, uint64_t expectedCount, const char *detailSubstr) {
+            auto *cb = [HybridCommandBuffer new];
+            auto *enc = [[HybridComputeEncoder alloc] initWithCommandBuffer:cb];
+            auto *w = [enc nativeCompute];
+            w->pipeline = goodPipe;
+            w->buffers[0].buffer = slot0;
+            w->buffers[0].offset = off0;
+            w->buffers[1].buffer = bufB;
+            w->buffers[2].buffer = bufC;
+            [enc dispatch:{1, 1, 1} group:{64, 1, 1} threads:false];
+            assertHybridHardError(cb, FailureReason::dispatch_buffer_unbindable, detailSubstr, "buffer unbindable");
+            require(failure_count(FailureReason::dispatch_buffer_unbindable) == expectedCount,
+                    "dispatch_buffer_unbindable count mismatch");
+            require(gLogCapture.faultCount(FailureReason::dispatch_buffer_unbindable) == 1,
+                    "dispatch_buffer_unbindable FAULT logged more than once");
+        };
+        runBufCase(nil, 0, 1, "missing_buffer");
+        runBufCase(unbindablePrivate, 0, 2, "storage=private");
+        runBufCase(bufA, 256, 3, "offset_out_of_range");
+    }
+
+    // 5. dispatch_texture_unbindable (missing, PVRTC, unsupported pixel format, no Direct image)
+    {
+        NBComputePipeline *texPipe = makeHybridPipeline(texturesAir, @"phase2_gaussian_sample");
+        require(texPipe.directSource != nullptr, "texPipe missing directSource");
+        NBSampler *goodSampler = [NBSampler new];
+        goodSampler.descriptor = NmbSamplerDescriptor{};
+        NBTexture *goodTex = gHybrid.makeTexture(MTLPixelFormatRGBA8Unorm, MTLTextureType2D,
+                                                 MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite,
+                                                 MTLResourceStorageModeShared, true, 0);
+        NBTexture *pvrtcTex = gHybrid.makeTexture(MTLPixelFormatRGBA8Unorm, MTLTextureType2D,
+                                                  MTLTextureUsageShaderRead, MTLResourceStorageModePrivate,
+                                                  true, 1);
+        NBTexture *depth3dTex = gHybrid.makeTexture(MTLPixelFormatDepth32Float, MTLTextureType3D,
+                                                    MTLTextureUsageShaderRead, MTLResourceStorageModePrivate,
+                                                    true, 0);
+        NBTexture *noImageTex = gHybrid.makeTexture(MTLPixelFormatRGBA8Unorm, MTLTextureType2D,
+                                                    MTLTextureUsageShaderRead, MTLResourceStorageModePrivate,
+                                                    false, 0);
+
+        auto runTexCase = [&](NBTexture *slot0, uint64_t expectedCount, const char *detailSubstr) {
+            auto *cb = [HybridCommandBuffer new];
+            auto *enc = [[HybridComputeEncoder alloc] initWithCommandBuffer:cb];
+            auto *w = [enc nativeCompute];
+            w->pipeline = texPipe;
+            w->buffers[0].buffer = bufA;
+            w->textures[0] = slot0;
+            w->textures[1] = goodTex;
+            w->samplers[0] = goodSampler;
+            [enc dispatch:{1, 1, 1} group:{8, 4, 1} threads:false];
+            assertHybridHardError(cb, FailureReason::dispatch_texture_unbindable, detailSubstr, "texture unbindable");
+            require(failure_count(FailureReason::dispatch_texture_unbindable) == expectedCount,
+                    "dispatch_texture_unbindable count mismatch");
+            require(gLogCapture.faultCount(FailureReason::dispatch_texture_unbindable) == 1,
+                    "dispatch_texture_unbindable FAULT logged more than once");
+        };
+        runTexCase(nil, 1, "missing_texture");
+        runTexCase(pvrtcTex, 2, "cause=pvrtc");
+        runTexCase(depth3dTex, 3, "type=3d");
+        runTexCase(noImageTex, 4, "cause=no_direct_image");
+
+        // 6. dispatch_sampler_unbindable (missing, bad address mode, max_anisotropy, lod_clamp)
+        auto runSamplerCase = [&](NBSampler *samp, uint64_t expectedCount, const char *detailSubstr) {
+            auto *cb = [HybridCommandBuffer new];
+            auto *enc = [[HybridComputeEncoder alloc] initWithCommandBuffer:cb];
+            auto *w = [enc nativeCompute];
+            w->pipeline = texPipe;
+            w->buffers[0].buffer = bufA;
+            w->textures[0] = goodTex;
+            w->textures[1] = goodTex;
+            w->samplers[0] = samp;
+            [enc dispatch:{1, 1, 1} group:{8, 4, 1} threads:false];
+            assertHybridHardError(cb, FailureReason::dispatch_sampler_unbindable, detailSubstr, "sampler unbindable");
+            require(failure_count(FailureReason::dispatch_sampler_unbindable) == expectedCount,
+                    "dispatch_sampler_unbindable count mismatch");
+            require(gLogCapture.faultCount(FailureReason::dispatch_sampler_unbindable) == 1,
+                    "dispatch_sampler_unbindable FAULT logged more than once");
+        };
+        runSamplerCase(nil, 1, "missing_sampler");
+        NBSampler *badAddr = [NBSampler new];
+        {
+            NmbSamplerDescriptor d{};
+            d.s_address = MTLSamplerAddressModeClampToBorderColor;
+            badAddr.descriptor = d;
+        }
+        runSamplerCase(badAddr, 2, "unsupported_address_mode");
+        NBSampler *badAniso = [NBSampler new];
+        {
+            NmbSamplerDescriptor d{};
+            d.max_anisotropy = 4;
+            badAniso.descriptor = d;
+        }
+        runSamplerCase(badAniso, 3, "max_anisotropy");
+        NBSampler *badLod = [NBSampler new];
+        {
+            NmbSamplerDescriptor d{};
+            d.lod_min = 1.0f;
+            badLod.descriptor = d;
+        }
+        runSamplerCase(badLod, 4, "unsupported_lod_clamp");
+    }
+
+    // 7. dispatch_indirect_unbindable (indirect buffer not Direct-bindable, storage=private)
+    {
+        NBBuffer *unbindableIndirect = gHybrid.makeBuffer(64, MTLResourceStorageModePrivate, false);
+        for (int attempt = 1; attempt <= 2; ++attempt) {
+            auto *cb = [HybridCommandBuffer new];
+            auto *enc = [[HybridComputeEncoder alloc] initWithCommandBuffer:cb];
+            auto *w = [enc nativeCompute];
+            w->pipeline = goodPipe;
+            w->buffers[0].buffer = bufA;
+            w->buffers[1].buffer = bufB;
+            w->buffers[2].buffer = bufC;
+            [enc dispatchIndirect:unbindableIndirect offset:16 group:{64, 1, 1}];
+            assertHybridHardError(cb, FailureReason::dispatch_indirect_unbindable, "storage=private",
+                                  "indirect unbindable");
+            require(failure_count(FailureReason::dispatch_indirect_unbindable) == uint64_t(attempt),
+                    "dispatch_indirect_unbindable count mismatch");
+            require(gLogCapture.faultCount(FailureReason::dispatch_indirect_unbindable) == 1,
+                    "dispatch_indirect_unbindable FAULT logged more than once");
+        }
+    }
+
+    // 8. dispatch_validate_failed (engine->validate throws on threadgroup memory > limit / invalid grid)
+    {
+        for (int attempt = 1; attempt <= 2; ++attempt) {
+            auto *cb = [HybridCommandBuffer new];
+            auto *enc = [[HybridComputeEncoder alloc] initWithCommandBuffer:cb];
+            auto *w = [enc nativeCompute];
+            w->pipeline = goodPipe;
+            w->buffers[0].buffer = bufA;
+            w->buffers[1].buffer = bufB;
+            w->buffers[2].buffer = bufC;
+            // Grid {0, 0, 0} on non-indirect dispatch triggers engine->validate throw ("invalid logical grid size")
+            // OR huge threadgroup memory triggers validate throw.
+            w->threadgroup[0] = 64 * 1024 * 1024;
+            [enc dispatch:{1, 1, 1} group:{64, 1, 1} threads:false];
+            assertHybridHardError(cb, FailureReason::dispatch_validate_failed, "op=validate",
+                                  "validate throw");
+            require(failure_count(FailureReason::dispatch_validate_failed) == uint64_t(attempt),
+                    "dispatch_validate_failed count mismatch");
+            require(gLogCapture.faultCount(FailureReason::dispatch_validate_failed) == 1,
+                    "dispatch_validate_failed FAULT logged more than once");
+        }
+    }
+
+    // 9. command_buffer_failed when nmb_compute_direct returns 0 (was silent fallback!)
+    {
+        auto *cb = [HybridCommandBuffer new];
+        auto *enc = [[HybridComputeEncoder alloc] initWithCommandBuffer:cb];
+        enc->_nmb.enqueue_return = 0;
+        auto *w = [enc nativeCompute];
+        w->pipeline = goodPipe;
+        w->buffers[0].buffer = bufA;
+        w->buffers[1].buffer = bufB;
+        w->buffers[2].buffer = bufC;
+        [enc dispatch:{1, 1, 1} group:{64, 1, 1} threads:false];
+        assertHybridHardError(cb, FailureReason::command_buffer_failed, "op=enqueue",
+                              "enqueue rejection");
+        require(failure_count(FailureReason::command_buffer_failed) == 1,
+                "command_buffer_failed count mismatch");
+    }
+
+    // 10. dispatch_engine_missing (lazy create fails -> hard error on 1st & 2nd dispatch + pipeline after failure)
+    {
+        gHybrid.reset(true, false);
+        gHybrid.attachMockSession(true, false);
+        NBComputePipeline *pipeBeforeFail = makeHybridPipeline(vectorAddAir, @"vector_add");
+        require(pipeBeforeFail.directSource != nullptr, "pipeBeforeFail should have source");
+        for (int attempt = 1; attempt <= 2; ++attempt) {
+            auto *cb = [HybridCommandBuffer new];
+            auto *enc = [[HybridComputeEncoder alloc] initWithCommandBuffer:cb];
+            auto *w = [enc nativeCompute];
+            w->pipeline = pipeBeforeFail;
+            w->buffers[0].buffer = bufA;
+            w->buffers[1].buffer = bufB;
+            w->buffers[2].buffer = bufC;
+            [enc dispatch:{1, 1, 1} group:{64, 1, 1} threads:false];
+            assertHybridHardError(cb, FailureReason::dispatch_engine_missing, "simulated lazy engine open failure",
+                                  "engine missing");
+            require(failure_count(FailureReason::dispatch_engine_missing) == uint64_t(attempt),
+                    "dispatch_engine_missing count mismatch");
+            require(gHybrid.factory_calls == 1, "lazy create retried after failure");
+            require(gLogCapture.faultCount(FailureReason::dispatch_engine_missing) == 1,
+                    "dispatch_engine_missing FAULT logged more than once");
+        }
+        // Pipeline created after session failed also carries dispatch_engine_missing to hard error!
+        NBComputePipeline *pipeAfterFail = makeHybridPipeline(vectorAddAir, @"vector_add");
+        require(pipeAfterFail.directSource == nullptr && pipeAfterFail.hasDirectFailure,
+                "pipeAfterFail missing saved engine-missing failure");
+        auto *cb = [HybridCommandBuffer new];
+        auto *enc = [[HybridComputeEncoder alloc] initWithCommandBuffer:cb];
+        [enc nativeCompute]->pipeline = pipeAfterFail;
+        [enc dispatch:{1, 1, 1} group:{64, 1, 1} threads:false];
+        assertHybridHardError(cb, FailureReason::dispatch_engine_missing, "simulated lazy engine open failure",
+                              "pipeline after engine failure");
+        require(failure_count(FailureReason::dispatch_engine_missing) == 3,
+                "dispatch_engine_missing after-fail count mismatch");
+    }
+
+    // 11. selector_fallthrough (frontend guardMetalSuperclass / logMissing)
+    {
+        testFrontendSelectorFallthrough("NBDevice", "newCommandQueueWithDescriptor:", true);
+        testFrontendSelectorFallthrough("NBDevice", "newCommandQueueWithDescriptor:", true);
+        require(failure_count(FailureReason::selector_fallthrough) == 2, "selector_fallthrough count mismatch");
+        require(gLogCapture.faultCount(FailureReason::selector_fallthrough) == 1,
+                "selector_fallthrough FAULT logged more than once");
+        requireContains(gLogCapture.firstFaultMessage(FailureReason::selector_fallthrough),
+                        "selector=newCommandQueueWithDescriptor:", "selector_fallthrough detail");
+    }
+
+    // 12. WindowServer default control (row 1: Direct compute NOT requested -> no hard error, no accounting)
+    {
+        const uint64_t totalBefore = total_failure_count();
+        gHybrid.reset(false, false);
+        gHybrid.attachMockSession(false, false);
+        auto *cb = [HybridCommandBuffer new];
+        auto *enc = [[HybridComputeEncoder alloc] initWithCommandBuffer:cb];
+        [enc dispatch:{1, 1, 1} group:{64, 1, 1} threads:false];
+        [cb commit];
+        require(cb.status == MTLCommandBufferStatusCompleted && cb.vulkanDispatches == 1,
+                "WindowServer default control unexpectedly failed");
+        require(total_failure_count() == totalBefore,
+                "WindowServer default control recorded Direct failures");
+    }
+
+    // Print sample os_log FAULT lines captured for hybrid reason classes.
+    std::cout << "=== Hybrid sample os_log lines ===\n";
+    for (FailureReason r : {
+             FailureReason::dispatch_no_air_source,
+             FailureReason::dispatch_engine_missing,
+             FailureReason::dispatch_size_limit,
+             FailureReason::dispatch_variant_failed,
+             FailureReason::dispatch_buffer_unbindable,
+             FailureReason::dispatch_texture_unbindable,
+             FailureReason::dispatch_sampler_unbindable,
+             FailureReason::dispatch_indirect_unbindable,
+             FailureReason::dispatch_validate_failed,
+             FailureReason::selector_fallthrough,
+             FailureReason::command_buffer_failed,
+         }) {
+        const std::string line = gLogCapture.firstFaultMessage(r);
+        require(!line.empty(), "missing sample FAULT line");
+        std::cout << "  [FAULT] " << line << "\n";
+    }
+
+    releaseDirectSession();
+    gHybrid.legacy.reset();
+    gHybrid.io.reset();
+    std::cout << "PASS hybrid hard-error & accounting checks (all former fallbacks)\n";
+}
+
+void testSummaryRateLimitAndFormat()
+{
+    reset_failure_accounting_for_tests();
+    gLogCapture.clear(50'000'000'000ULL);
+    set_failure_test_hooks(&testClockNowNs, &testLogSink);
+
+    // Event 1 at t=50s: first-occurrence FAULT logged, 10s window armed, 0 summaries yet.
+    record_failure(FailureReason::dispatch_size_limit, "op=test t=50s");
+    require(failure_count(FailureReason::dispatch_size_limit) == 1, "rate-limit count 1");
+    require(gLogCapture.faultCount(FailureReason::dispatch_size_limit) == 1, "rate-limit fault 1");
+    require(gLogCapture.summaryCount() == 0, "summary fired prematurely at t=50s");
+
+    // Events 2..5 inside [50s, 59.9s]: still 0 summaries (<= 1 per 10 s).
+    for (uint64_t dt = 1; dt <= 9; ++dt) {
+        gLogCapture.fake_now_ns.store(50'000'000'000ULL + dt * 1'000'000'000ULL, std::memory_order_release);
+        record_failure(FailureReason::dispatch_size_limit, "op=test repeat");
+    }
+    require(failure_count(FailureReason::dispatch_size_limit) == 10, "rate-limit count 10");
+    require(gLogCapture.faultCount(FailureReason::dispatch_size_limit) == 1, "fault repeated on same reason");
+    require(gLogCapture.summaryCount() == 0, "summary fired before 10 s elapsed");
+
+    // At t=60s (exactly 10 s later): summary emits ONCE with only non-zero counters!
+    gLogCapture.fake_now_ns.store(50'000'000'000ULL + kFailureSummaryIntervalNs, std::memory_order_release);
+    record_failure(FailureReason::creation_heap_refused, "op=newHeap type=sparse");
+    require(gLogCapture.faultCount(FailureReason::creation_heap_refused) == 1, "second reason fault");
+    require(gLogCapture.summaryCount() == 1, "summary did not fire at 10 s");
+    const std::string s1 = gLogCapture.lastSummaryMessage();
+    requireContains(s1, "direct-failure summary total=11", "summary 1 total");
+    requireContains(s1, "dispatch_size_limit=10", "summary 1 size_limit");
+    requireContains(s1, "creation_heap_refused=1", "summary 1 heap_refused");
+    require(s1.find("present_failed=") == std::string::npos, "summary included zero counter");
+    std::cout << "  [ERROR] " << s1 << "\n";
+
+    // At t=65s: more events do NOT trigger another summary (< 10 s since t=60s).
+    gLogCapture.fake_now_ns.store(65'000'000'000ULL, std::memory_order_release);
+    record_failure(FailureReason::creation_heap_refused, "op=newHeap repeat");
+    require(gLogCapture.summaryCount() == 1, "summary exceeded 1 per 10 s rate limit");
+
+    // At t=71s (>= 10 s since t=60s) with counts changed (11 -> 12): summary emits once.
+    gLogCapture.fake_now_ns.store(71'000'000'000ULL, std::memory_order_release);
+    maybe_log_failure_summary();
+    require(gLogCapture.summaryCount() == 2, "summary did not fire after counts changed");
+    requireContains(gLogCapture.lastSummaryMessage(), "total=12", "summary 2 total");
+
+    // At t=90s (>= 10 s since t=71s) with NO new failures: summary MUST NOT fire!
+    gLogCapture.fake_now_ns.store(90'000'000'000ULL, std::memory_order_release);
+    maybe_log_failure_summary();
+    require(gLogCapture.summaryCount() == 2, "summary fired when counts did not change");
+
+    // Format stats check.
+    char statsBuf[1024]{};
+    format_failure_stats(statsBuf, sizeof(statsBuf));
+    requireContains(statsBuf, "direct_failures=12", "stats total");
+    requireContains(statsBuf, "dispatch_size_limit=10", "stats size_limit");
+    requireContains(statsBuf, "creation_heap_refused=2", "stats heap_refused");
+
+    set_failure_test_hooks(nullptr, nullptr);
+    std::cout << "PASS summary rate limit (<= 1/10s, only when changed) & format_failure_stats\n";
+}
+
+void testConcurrentCountersTSan()
+{
+    reset_failure_accounting_for_tests();
+    gLogCapture.clear(200'000'000'000ULL);
+    set_failure_test_hooks(&testClockNowNs, &testLogSink);
+
+    constexpr unsigned kThreads = 8;
+    constexpr unsigned kPerThreadPerReason = 64;
+    std::barrier start(kThreads);
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (unsigned t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            start.arrive_and_wait();
+            for (unsigned i = 0; i < kPerThreadPerReason; ++i) {
+                for (size_t r = 0; r < kFailureReasonCount; ++r) {
+                    if (t == 0 && i == 32 && r == 0)
+                        gLogCapture.fake_now_ns.fetch_add(kFailureSummaryIntervalNs, std::memory_order_acq_rel);
+                    record_failure(static_cast<FailureReason>(r), "op=tsan_stress");
+                }
+            }
+        });
+    }
+    for (auto &th : threads)
+        th.join();
+
+    const uint64_t expectedPerReason = uint64_t(kThreads) * kPerThreadPerReason;
+    for (size_t r = 0; r < kFailureReasonCount; ++r) {
+        const auto reason = static_cast<FailureReason>(r);
+        require(failure_count(reason) == expectedPerReason, "concurrent counter lost increments");
+        require(gLogCapture.faultCount(reason) == 1, "concurrent first-occurrence FAULT fired != 1");
+    }
+    require(total_failure_count() == expectedPerReason * kFailureReasonCount,
+            "concurrent total counter mismatch");
+    require(gLogCapture.summaryCount() <= 1, "concurrent summary exceeded 1 per 10 s");
+
+    set_failure_test_hooks(nullptr, nullptr);
+    std::cout << "PASS concurrent TSan stress (" << kThreads << " threads x "
+              << (kPerThreadPerReason * kFailureReasonCount) << " events = "
+              << total_failure_count() << " exact, 1 FAULT per reason)\n";
+}
+
+int runHybridStatsChild()
+{
+    // Mirrors DirectSession.inc registering PIANO_METAL_DIRECT_STATS=1 atexit.
+    registerDirectFailureStatsIfEnabled();
+    record_failure(FailureReason::dispatch_no_air_source, "op=stats_child archive_only");
+    record_failure(FailureReason::dispatch_variant_failed, "op=stats_child class=air_address_space");
+    record_failure(FailureReason::dispatch_variant_failed, "op=stats_child second");
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    @autoreleasepool {
+        try {
+            const char *noReal = std::getenv("PIANO_TEST_NO_REAL_DEVICE");
+            require(noReal && std::strcmp(noReal, "1") == 0, "run with PIANO_TEST_NO_REAL_DEVICE=1");
+            if (argc == 2 && std::strcmp(argv[1], "--stats-child") == 0)
+                return runHybridStatsChild();
+
+            require(argc == 4, "usage: failure-accounting-tests VECTOR-ADD-METALLIB TEXTURES-METALLIB INTERSECTOR-METALLIB");
+            NSData *vectorAddAir = [NSData dataWithContentsOfFile:@(argv[1])];
+            NSData *texturesAir = [NSData dataWithContentsOfFile:@(argv[2])];
+            NSData *rtAir = [NSData dataWithContentsOfFile:@(argv[3])];
+            require(vectorAddAir && vectorAddAir.length > 0, "missing vector_add.metallib");
+            require(texturesAir && texturesAir.length > 0, "missing phase2_textures.metallib");
+
+            testHybridFallbacksBecomeHardErrors(vectorAddAir, texturesAir, rtAir);
+            testSummaryRateLimitAndFormat();
+            testConcurrentCountersTSan();
+
+            // Verify PIANO_METAL_DIRECT_STATS=1 stderr line via spawned child.
+            const std::string stderrOut = runChildCaptureStderr(
+                {argv[0], "--stats-child"},
+                {{"PIANO_METAL_DIRECT_STATS", "1"}, {"PIANO_TEST_NO_REAL_DEVICE", "1"}});
+            requireContains(stderrOut, "native-metal direct-failures: direct_failures=3", "hybrid STATS total");
+            requireContains(stderrOut, "dispatch_no_air_source=1", "hybrid STATS no_air_source");
+            requireContains(stderrOut, "dispatch_variant_failed=2", "hybrid STATS variant_failed");
+            std::cout << "PASS hybrid PIANO_METAL_DIRECT_STATS=1 stderr line: " << stderrOut;
+            return 0;
+        } catch (const std::exception &error) {
+            std::cerr << "FAIL: " << error.what() << "\n";
+            return 1;
+        }
+    }
+}
+
+#else
+
+// ============================================================================
+// Mode 2 (-DPIANO_TEST_PURE_DIRECT): Real DirectMetal.mm + *.inc over mock
+// ============================================================================
+
+#include "mock.hpp"
+#include "render/DirectMetalBackend.hpp"
+#include "render/DirectRenderC.h"
+#include "transport.hpp"
+
+namespace {
+
+struct PureMockBackend {
+    std::shared_ptr<piano::a830::detail::Transport> transport;
+    std::unique_ptr<piano::a830::Engine> compute;
+    piano_render_engine *render = nullptr;
+    piano::a830::detail::MockLedger ledger{};
+
+    static std::atomic<bool> fail_open;
+
+    explicit PureMockBackend(mach_port_t)
+    {
+        if (fail_open.load(std::memory_order_acquire))
+            throw std::runtime_error("simulated accelerator open failure");
+        constexpr uint64_t vaSize = UINT64_C(4) << 30;
+        transport = piano::a830::detail::make_mock({
+            .raytracing = false,
+            .window_bytes = vaSize,
+            .ledger = &ledger,
+        });
+        NativeAdrenoAbiDeviceInfo info{};
+        piano::a830::IovaWindow upper{};
+        if (transport->query(NativeAdrenoMethodGetDeviceInfo, info) != kIOReturnSuccess ||
+            !native_adreno_direct_partition(info.va_start, info.va_size, 4096, &upper.base, &upper.bytes))
+            throw std::runtime_error("mock direct partition failed");
+        setenv("PIANO_DIRECT_SHADER_CACHE", "0", 1);
+        compute = std::make_unique<piano::a830::Engine>(transport, upper);
+
+        struct Holder {
+            std::shared_ptr<piano::a830::detail::Transport> io;
+            std::atomic<unsigned> refs{1};
+        };
+        auto *holder = new Holder{transport};
+        piano_render_transport callbacks{
+            .context = holder,
+            .call = +[](void *ctx, uint32_t method, const void *in, size_t in_bytes,
+                        void *out, size_t *out_bytes) -> int32_t {
+                return static_cast<Holder *>(ctx)->io->call(method, in, in_bytes, out, out_bytes);
+            },
+            .map_cpu = +[](void *ctx, uint32_t token, uint8_t coherent, uintptr_t *address,
+                           size_t *bytes) -> int32_t {
+                return static_cast<Holder *>(ctx)->io->map_cpu(token, coherent != 0, *address, *bytes);
+            },
+            .unmap_cpu = +[](void *ctx, uint32_t token, uintptr_t address) -> int32_t {
+                return static_cast<Holder *>(ctx)->io->unmap_cpu(token, address);
+            },
+            .retain = +[](void *ctx) { ++static_cast<Holder *>(ctx)->refs; },
+            .release = +[](void *ctx) {
+                auto *h = static_cast<Holder *>(ctx);
+                if (--h->refs == 0)
+                    delete h;
+            },
+        };
+        const int st = piano_render_engine_create_with_transport(
+            &callbacks, info.va_start, upper.base - info.va_start, &render);
+        callbacks.release(holder);
+        if (st != PIANO_RENDER_OK || !render)
+            throw std::runtime_error(piano_render_last_error());
+    }
+
+    ~PureMockBackend()
+    {
+        if (render)
+            piano_render_engine_destroy(render);
+    }
+
+    PureMockBackend(const PureMockBackend &) = delete;
+    PureMockBackend &operator=(const PureMockBackend &) = delete;
+};
+
+std::atomic<bool> PureMockBackend::fail_open{false};
+
+} // namespace
+
+// Route DirectMetal.mm's render::MetalBackend directly to PureMockBackend so
+// the full production DirectMetal.mm + *.inc stack runs without a real GPU.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wprotocol"
+#pragma clang diagnostic ignored "-Wincomplete-implementation"
+#pragma clang diagnostic ignored "-Wobjc-protocol-property-synthesis"
+#pragma clang diagnostic ignored "-Wobjc-protocol-method-implementation"
+#define MetalBackend PureMockBackend
+#include "DirectMetal.mm"
+#undef MetalBackend
+#pragma clang diagnostic pop
+
+@interface ThrowingDrawable : NSObject <MTLDrawable>
+@end
+@implementation ThrowingDrawable
+- (void)present
+{
+    @throw [NSException exceptionWithName:@"MockPresentError"
+                                   reason:@"simulated drawable present failure"
+                                 userInfo:nil];
+}
+- (void)presentAtTime:(CFTimeInterval)presentationTime { (void)presentationTime; [self present]; }
+- (void)presentAfterMinimumDuration:(CFTimeInterval)duration { (void)duration; [self present]; }
+- (void)addPresentedHandler:(MTLDrawablePresentedHandler)block { (void)block; }
+- (CFTimeInterval)presentedTime { return 0; }
+- (NSUInteger)drawableID { return 0; }
+@end
+
+static void testPureDirectPaths(NSData *vectorAddAir)
+{
+    reset_failure_accounting_for_tests();
+    gLogCapture.clear(300'000'000'000ULL);
+    set_failure_test_hooks(&testClockNowNs, &testLogSink);
+
+    // 1. device_open_failed: probe with IO_OBJECT_NULL is silent (0 failures),
+    //    master disabled counts once, backend throw counts once.
+    require(native_bridge_metal_open_direct(IO_OBJECT_NULL, 0) == nil, "null probe returned device");
+    require(failure_count(FailureReason::device_open_failed) == 0, "null probe counted failure");
+
+    setenv("PIANO_METAL_DIRECT", "0", 1);
+    require(native_bridge_metal_open_direct(0x1000, 1) == nil, "master=0 returned device");
+    require(failure_count(FailureReason::device_open_failed) == 1, "master=0 not counted once");
+    require(gLogCapture.faultCount(FailureReason::device_open_failed) == 1, "device_open_failed FAULT != 1");
+    requireContains(gLogCapture.firstFaultMessage(FailureReason::device_open_failed),
+                    "master_disabled", "device_open_failed detail");
+
+    unsetenv("PIANO_METAL_DIRECT");
+    setenv("NMB_DEVICE_BASE_NSOBJECT", "1", 1);
+    PureMockBackend::fail_open.store(true, std::memory_order_release);
+    require(native_bridge_metal_open_direct(0x1000, 1) == nil, "failing open returned device");
+    require(failure_count(FailureReason::device_open_failed) == 2, "backend open throw not counted once");
+    require(gLogCapture.faultCount(FailureReason::device_open_failed) == 1,
+            "device_open_failed FAULT logged more than once");
+
+    // Open real NAMDirectDevice over PureMockBackend.
+    PureMockBackend::fail_open.store(false, std::memory_order_release);
+    id<MTLDevice> device = native_bridge_metal_open_direct(0x1000, 42);
+    require(device != nil, "failed to open mock NAMDirectDevice");
+
+    // 2. creation_heap_refused (sparse heap type + zero size)
+    {
+        auto *desc = [MTLHeapDescriptor new];
+        desc.type = MTLHeapTypeSparse;
+        desc.storageMode = MTLStorageModePrivate;
+        desc.size = 65536;
+        require([device newHeapWithDescriptor:desc] == nil, "sparse heap accepted");
+        require(failure_count(FailureReason::creation_heap_refused) == 1, "sparse heap not counted once");
+        require(gLogCapture.faultCount(FailureReason::creation_heap_refused) == 1, "heap FAULT != 1");
+        requireContains(gLogCapture.firstFaultMessage(FailureReason::creation_heap_refused),
+                        "type=sparse", "heap detail");
+
+        desc.type = MTLHeapTypeAutomatic;
+        desc.size = 0;
+        require([device newHeapWithDescriptor:desc] == nil, "zero-size heap accepted");
+        require(failure_count(FailureReason::creation_heap_refused) == 2, "zero heap not counted once");
+        require(gLogCapture.faultCount(FailureReason::creation_heap_refused) == 1, "heap FAULT repeated");
+    }
+
+    // Create a valid shared heap for heap suballocation refusal tests.
+    id<MTLHeap> sharedHeap = nil;
+    {
+        auto *desc = [MTLHeapDescriptor new];
+        desc.type = MTLHeapTypeAutomatic;
+        desc.storageMode = MTLStorageModeShared;
+        desc.size = 65536;
+        sharedHeap = [device newHeapWithDescriptor:desc];
+        require(sharedHeap != nil, "valid shared heap failed");
+    }
+
+    // 3. creation_buffer_refused (memoryless, null bytes, null no-copy, heap options mismatch)
+    {
+        require([device newBufferWithLength:4096 options:MTLResourceStorageModeMemoryless] == nil,
+                "memoryless buffer accepted");
+        require(failure_count(FailureReason::creation_buffer_refused) == 1, "memoryless buffer not counted once");
+        require(gLogCapture.faultCount(FailureReason::creation_buffer_refused) == 1, "buffer FAULT != 1");
+        requireContains(gLogCapture.firstFaultMessage(FailureReason::creation_buffer_refused),
+                        "storage=memoryless", "buffer detail");
+
+        require([device newBufferWithBytes:nullptr length:16 options:MTLResourceStorageModeShared] == nil,
+                "null bytes buffer accepted");
+        require(failure_count(FailureReason::creation_buffer_refused) == 2, "null bytes not counted once");
+
+        require([device newBufferWithBytesNoCopy:nullptr length:16 options:MTLResourceStorageModeShared deallocator:nil] == nil,
+                "null no-copy buffer accepted");
+        require(failure_count(FailureReason::creation_buffer_refused) == 3, "null no-copy not counted once");
+
+        require([sharedHeap newBufferWithLength:256 options:MTLResourceStorageModePrivate] == nil,
+                "mismatched heap buffer accepted");
+        require(failure_count(FailureReason::creation_buffer_refused) == 4, "heap buffer mismatch not counted once");
+        require(gLogCapture.faultCount(FailureReason::creation_buffer_refused) == 1, "buffer FAULT repeated");
+    }
+
+    // 4. creation_texture_refused (3D texture, unsupported pixel format, buffer linear pitch=0, nil iosurface, heap mismatch)
+    {
+        auto *d3d = [MTLTextureDescriptor new];
+        d3d.textureType = MTLTextureType3D;
+        d3d.pixelFormat = MTLPixelFormatRGBA8Unorm;
+        d3d.width = 8;
+        d3d.height = 8;
+        d3d.depth = 4;
+        d3d.usage = MTLTextureUsageShaderRead;
+        require([device newTextureWithDescriptor:d3d] == nil, "3D texture accepted");
+        require(failure_count(FailureReason::creation_texture_refused) == 1, "3D texture not counted once");
+        require(gLogCapture.faultCount(FailureReason::creation_texture_refused) == 1, "texture FAULT != 1");
+        requireContains(gLogCapture.firstFaultMessage(FailureReason::creation_texture_refused),
+                        "type=3d", "texture detail");
+
+        auto *badFmt = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth24Unorm_Stencil8
+                                                                          width:16 height:16 mipmapped:NO];
+        require([device newTextureWithDescriptor:badFmt] == nil, "unsupported pixel format accepted");
+        require(failure_count(FailureReason::creation_texture_refused) == 2, "bad format not counted once");
+
+        id<MTLBuffer> validBuf = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        require(validBuf != nil, "valid shared buffer failed");
+        auto *d2d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                       width:16 height:16 mipmapped:NO];
+        require([validBuf newTextureWithDescriptor:d2d offset:0 bytesPerRow:0] == nil,
+                "zero-pitch buffer texture accepted");
+        require(failure_count(FailureReason::creation_texture_refused) == 3, "zero-pitch not counted once");
+
+        require([device newTextureWithDescriptor:d2d iosurface:nullptr plane:0] == nil,
+                "nil iosurface accepted");
+        require(failure_count(FailureReason::creation_texture_refused) == 4, "nil iosurface not counted once");
+
+        d2d.storageMode = MTLStorageModePrivate;
+        require([sharedHeap newTextureWithDescriptor:d2d] == nil, "mismatched heap texture accepted");
+        require(failure_count(FailureReason::creation_texture_refused) == 5, "heap texture mismatch not counted once");
+        require(gLogCapture.faultCount(FailureReason::creation_texture_refused) == 1, "texture FAULT repeated");
+    }
+
+    // 5. creation_accel_struct_refused (RT off -> newAccelerationStructureWithSize & WithDescriptor)
+    {
+        require([device newAccelerationStructureWithSize:256] == nil, "AS accepted with RT off");
+        require(failure_count(FailureReason::creation_accel_struct_refused) == 1, "AS size not counted once");
+        require(gLogCapture.faultCount(FailureReason::creation_accel_struct_refused) == 1, "AS FAULT != 1");
+        requireContains(gLogCapture.firstFaultMessage(FailureReason::creation_accel_struct_refused),
+                        "rt_disabled", "AS detail");
+
+        auto *asDesc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+        require([device newAccelerationStructureWithDescriptor:asDesc] == nil, "AS desc accepted with RT off");
+        require(failure_count(FailureReason::creation_accel_struct_refused) == 2, "AS desc not counted once");
+        require(gLogCapture.faultCount(FailureReason::creation_accel_struct_refused) == 1, "AS FAULT repeated");
+    }
+
+    // 6. selector_fallthrough (NAMDirectDevice forwardInvocation + NAMDirectCommandBuffer unsupported:)
+    {
+        // newBinaryArchiveWithDescriptor:error: is declared on MTLDevice protocol but not implemented by NAMDirectDevice.
+        NSError *err = nil;
+        auto *archDesc = [MTLBinaryArchiveDescriptor new];
+        id<MTLBinaryArchive> archive = [device newBinaryArchiveWithDescriptor:archDesc error:&err];
+        (void)archive;
+        require(failure_count(FailureReason::selector_fallthrough) == 1, "device forwardInvocation not counted once");
+        require(gLogCapture.faultCount(FailureReason::selector_fallthrough) == 1, "selector FAULT != 1");
+        requireContains(gLogCapture.firstFaultMessage(FailureReason::selector_fallthrough),
+                        "selector=newBinaryArchiveWithDescriptor:error:", "selector detail");
+
+        // Command buffer unsupported: counts ONCE as selector_fallthrough and NOT as command_buffer_failed!
+        id<MTLCommandQueue> q = [device newCommandQueue];
+        auto *cb = (NAMDirectCommandBuffer *)[q commandBuffer];
+        [cb unsupported:@selector(encodeSignalEvent:value:)];
+        [cb commit];
+        [cb waitUntilCompleted];
+        require(cb.status == MTLCommandBufferStatusError, "unsupported CB did not fail");
+        require(failure_count(FailureReason::selector_fallthrough) == 2, "CB unsupported not counted as selector_fallthrough");
+        require(failure_count(FailureReason::command_buffer_failed) == 0, "CB unsupported double-counted as command_buffer_failed");
+    }
+
+    // 7. dispatch_no_air_source (invalid metallib) & dispatch_variant_failed (unsupported pipeline options)
+    {
+        NSError *err = nil;
+        dispatch_data_t bad = dispatch_data_create("BAD!", 4, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        require([device newLibraryWithData:bad error:&err] == nil && err != nil, "bad metallib accepted");
+        require(failure_count(FailureReason::dispatch_no_air_source) == 1, "bad metallib not counted once");
+
+        dispatch_data_t goodData = dispatch_data_create(vectorAddAir.bytes, vectorAddAir.length, nullptr,
+                                                        DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        id<MTLLibrary> lib = [device newLibraryWithData:goodData error:&err];
+        require(lib != nil, "valid metallib failed");
+        id<MTLFunction> fn = [lib newFunctionWithName:@"vector_add"];
+        require(fn != nil, "vector_add function missing");
+        require([device newComputePipelineStateWithFunction:fn
+                                                    options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                 reflection:nil
+                                                      error:&err] == nil,
+                "unsupported compute pipeline option accepted");
+        require(failure_count(FailureReason::dispatch_variant_failed) == 1, "pipeline refusal not counted once");
+    }
+
+    // 8. command_buffer_failed (unsupported render pass + repeated fail: on same CB counts ONCE)
+    {
+        id<MTLCommandQueue> q = [device newCommandQueue];
+        auto *cb = (NAMDirectCommandBuffer *)[q commandBuffer];
+        auto *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.visibilityResultBuffer = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        require([cb renderCommandEncoderWithDescriptor:rp] == nil, "unsupported render pass accepted");
+        [cb fail:@"second failure on same command buffer must not double count"];
+        [cb commit];
+        [cb waitUntilCompleted];
+        require(cb.status == MTLCommandBufferStatusError, "failed CB did not report error status");
+        require(failure_count(FailureReason::command_buffer_failed) == 1, "command_buffer_failed not counted once");
+        require(gLogCapture.faultCount(FailureReason::command_buffer_failed) == 1, "CB FAULT != 1");
+    }
+
+    // 9. present_failed (ThrowingDrawable triggers present catch on presentation queue)
+    {
+        id<MTLCommandQueue> q = [device newCommandQueue];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        [cb presentDrawable:[ThrowingDrawable new]];
+        [cb commit];
+        [cb waitUntilCompleted];
+        // Drain DirectDeviceState->presentation queue so the async present block finishes.
+        dispatch_sync(gDirectDeviceState->presentation, ^{});
+        require(failure_count(FailureReason::present_failed) == 1, "present_failed not counted once");
+        require(gLogCapture.faultCount(FailureReason::present_failed) == 1, "present FAULT != 1");
+        requireContains(gLogCapture.firstFaultMessage(FailureReason::present_failed),
+                        "simulated drawable present failure", "present_failed detail");
+    }
+
+    std::cout << "=== Pure Direct sample os_log lines ===\n";
+    for (FailureReason r : {
+             FailureReason::creation_heap_refused,
+             FailureReason::creation_buffer_refused,
+             FailureReason::creation_texture_refused,
+             FailureReason::creation_accel_struct_refused,
+             FailureReason::selector_fallthrough,
+             FailureReason::command_buffer_failed,
+             FailureReason::present_failed,
+             FailureReason::device_open_failed,
+         }) {
+        const std::string line = gLogCapture.firstFaultMessage(r);
+        require(!line.empty(), "missing pure Direct sample FAULT line");
+        std::cout << "  [FAULT] " << line << "\n";
+    }
+
+    set_failure_test_hooks(nullptr, nullptr);
+    std::cout << "PASS pure Direct device accounting checks (all creation/selector/CB/present/open paths)\n";
+}
+
+int runPureStatsChild()
+{
+    setenv("NMB_DEVICE_BASE_NSOBJECT", "1", 1);
+    setenv("PIANO_METAL_DIRECT_STATS", "1", 1);
+    PureMockBackend::fail_open.store(false, std::memory_order_release);
+    id<MTLDevice> device = native_bridge_metal_open_direct(0x1000, 42);
+    require(device != nil, "stats child open_direct");
+    auto *desc = [MTLHeapDescriptor new];
+    desc.type = MTLHeapTypeSparse;
+    desc.size = 4096;
+    require([device newHeapWithDescriptor:desc] == nil, "stats child sparse heap");
+    require([device newBufferWithLength:64 options:MTLResourceStorageModeMemoryless] == nil,
+            "stats child memoryless buffer");
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    @autoreleasepool {
+        try {
+            const char *noReal = std::getenv("PIANO_TEST_NO_REAL_DEVICE");
+            require(noReal && std::strcmp(noReal, "1") == 0, "run with PIANO_TEST_NO_REAL_DEVICE=1");
+            if (argc == 2 && std::strcmp(argv[1], "--pure-stats-child") == 0)
+                return runPureStatsChild();
+
+            require(argc == 2, "usage: pure-failure-accounting-tests VECTOR-ADD-METALLIB");
+            NSData *vectorAddAir = [NSData dataWithContentsOfFile:@(argv[1])];
+            require(vectorAddAir && vectorAddAir.length > 0, "missing vector_add.metallib");
+
+            testPureDirectPaths(vectorAddAir);
+
+            const std::string stderrOut = runChildCaptureStderr(
+                {argv[0], "--pure-stats-child"},
+                {{"PIANO_METAL_DIRECT_STATS", "1"}, {"PIANO_TEST_NO_REAL_DEVICE", "1"}});
+            requireContains(stderrOut, "native-metal direct: device=\"Piano A830 Direct\"", "pure STATS line");
+            requireContains(stderrOut, "direct_failures=2", "pure STATS direct_failures");
+            requireContains(stderrOut, "creation_heap_refused=1", "pure STATS heap");
+            requireContains(stderrOut, "creation_buffer_refused=1", "pure STATS buffer");
+            std::cout << "PASS pure Direct PIANO_METAL_DIRECT_STATS=1 stderr line verified\n";
+            return 0;
+        } catch (const std::exception &error) {
+            std::cerr << "FAIL: " << error.what() << "\n";
+            return 1;
+        }
+    }
+}
+
+#endif

@@ -12,8 +12,10 @@ modes=${PIANO_LAZY_TEST_MODES:-"none address thread"}
 
 library="$direct_build/src/piano-direct-a830/libpiano_a830_direct.dylib"
 metallib="$direct_build/src/piano-direct-a830/vector_add.metallib"
+textures_metallib="$direct_build/src/piano-direct-a830/phase2_textures.metallib"
+rt_metallib="$direct_build/src/piano-direct-a830/intersector.metallib"
 gpu_bvh_metallib="$direct_build/src/piano-direct-a830/gpu_bvh.metallib"
-if [ ! -f "$library" ] || [ ! -f "$metallib" ] || [ ! -f "$gpu_bvh_metallib" ]; then
+if [ ! -f "$library" ] || [ ! -f "$metallib" ] || [ ! -f "$textures_metallib" ] || [ ! -f "$rt_metallib" ] || [ ! -f "$gpu_bvh_metallib" ]; then
     echo "missing arm64 direct-a830 build under $direct_build (run DIRECT_A830_ARCH=arm64 tooling/metal/direct-a830/build.sh --test first)" >&2
     exit 1
 fi
@@ -26,6 +28,7 @@ includes=(
     -I"$root/tooling/metal/direct-a830"
     -I"$root/tooling/metal/turnip-a830/frontend"
     -I"$root/package/PianoA830/adreno830"
+    -I"$root/package/NativeGopDisplay"
 )
 
 for mode in $modes; do
@@ -48,12 +51,16 @@ for mode in $modes; do
     fi
 
     echo "=== lazy-session-tests ($arch sanitize=$mode lib=$(basename "$(dirname "$(dirname "$(dirname "$lib_for_mode")")")")) ==="
+    xcrun clang++ "${flags[@]}" "${includes[@]}" -Wexit-time-destructors -Werror=exit-time-destructors \
+        -c -x objective-c++ -fobjc-arc "$here/DirectFailureAccounting.cpp" \
+        -o "$mode_dir/direct-failure-accounting.o"
     xcrun clang++ "${flags[@]}" "${includes[@]}" -DPIANO_LAZY_FAKE_ICD -dynamiclib \
         -x c++ "$here/lazy_session_tests.mm" \
         -framework IOKit -framework CoreFoundation \
         -o "$mode_dir/lazy-fake-icd.dylib"
     xcrun clang++ "${flags[@]}" "${includes[@]}" -x objective-c++ -fobjc-arc \
         "$here/lazy_session_tests.mm" -x none \
+        "$mode_dir/direct-failure-accounting.o" \
         "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
         -framework Foundation -framework Metal -framework IOKit -framework CoreFoundation \
         -o "$mode_dir/lazy-session-tests"
@@ -67,9 +74,33 @@ for mode in $modes; do
     "${run_env[@]}" "$mode_dir/lazy-session-tests" \
         "$mode_dir/lazy-fake-icd.dylib" "$metallib" "$mode_dir/scratch"
 
+    echo "=== failure-accounting-tests ($arch sanitize=$mode lib=$(basename "$(dirname "$(dirname "$(dirname "$lib_for_mode")")")")) ==="
+    xcrun clang++ "${flags[@]}" "${includes[@]}" -Wexit-time-destructors -Werror=exit-time-destructors \
+        -x objective-c++ -fobjc-arc "$here/failure_accounting_tests.mm" -x none \
+        "$mode_dir/direct-failure-accounting.o" \
+        "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
+        -framework Foundation -framework Metal -framework IOKit -framework CoreFoundation \
+        -o "$mode_dir/failure-accounting-tests"
+    "${run_env[@]}" "$mode_dir/failure-accounting-tests" \
+        "$metallib" "$textures_metallib" "$rt_metallib"
+
+    echo "=== pure-failure-accounting-tests ($arch sanitize=$mode lib=$(basename "$(dirname "$(dirname "$(dirname "$lib_for_mode")")")")) ==="
+    python3 "$here/extract-source-compiler.py" \
+        "$root/tooling/metal/c179/adapter/NativeBridgeMetalFrontend.mm" \
+        "$mode_dir/DirectSourceCompiler.inc"
+    xcrun clang++ "${flags[@]}" -I"$mode_dir" "${includes[@]}" -DPIANO_TEST_PURE_DIRECT \
+        -Wexit-time-destructors -Werror=exit-time-destructors \
+        -x objective-c++ -fobjc-arc "$here/failure_accounting_tests.mm" -x none \
+        "$mode_dir/direct-failure-accounting.o" \
+        "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
+        -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation \
+        -o "$mode_dir/pure-failure-accounting-tests"
+    "${run_env[@]}" "$mode_dir/pure-failure-accounting-tests" "$metallib"
+
     echo "=== exit-safety-tests ($arch sanitize=$mode lib=$(basename "$(dirname "$(dirname "$(dirname "$lib_for_mode")")")")) ==="
     xcrun clang++ "${flags[@]}" "${includes[@]}" -Wexit-time-destructors -Werror=exit-time-destructors \
         -x objective-c++ -fobjc-arc "$here/exit_safety_tests.mm" -x none \
+        "$mode_dir/direct-failure-accounting.o" \
         "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
         -framework Foundation -framework Metal -framework IOKit -framework CoreFoundation \
         -o "$mode_dir/exit-safety-tests"
@@ -78,9 +109,6 @@ for mode in $modes; do
         "${PIANO_EXIT_SAFETY_ITERS:-100}"
 
     echo "=== exit-safety-part2-tests ($arch sanitize=$mode lib=$(basename "$(dirname "$(dirname "$(dirname "$lib_for_mode")")")")) ==="
-    python3 "$here/extract-source-compiler.py" \
-        "$root/tooling/metal/c179/adapter/NativeBridgeMetalFrontend.mm" \
-        "$mode_dir/DirectSourceCompiler.inc"
     part2_bundle="$mode_dir/part2-bundle/Contents"
     mkdir -p "$part2_bundle/MacOS" "$part2_bundle/Resources"
     cp "$gpu_bvh_metallib" "$part2_bundle/Resources/gpu_bvh.metallib"
@@ -96,4 +124,4 @@ for mode in $modes; do
     "${run_env[@]}" "$part2_bundle/MacOS/exit-safety-part2-tests" \
         "$mode_dir/scratch" "${PIANO_EXIT_SAFETY_ITERS:-100}"
 done
-echo "PASS lazy-session-tests + exit-safety-tests + exit-safety-part2-tests ($modes)"
+echo "PASS lazy-session-tests + failure-accounting-tests + pure-failure-accounting-tests + exit-safety-tests + exit-safety-part2-tests ($modes)"
