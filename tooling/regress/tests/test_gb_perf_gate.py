@@ -749,5 +749,64 @@ class AbVerdictTests(Base):
         self.assertFalse(os.path.exists(md))
 
 
+class TargetTests(Base):
+    """Owner 12-15 21:3x: TARGET rows = best-known per workload; a workload > 10 % below needs a recovery plan."""
+
+    def main(self, *a):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = gbgate.main(list(a) + ["--ref", self.ref])
+        return rc, buf.getvalue()
+
+    def test_gap_to_target_in_every_verdict(self):
+        v, why, out, _ = self.grade([folder(self.root, "a", gpu_score=4729)])
+        self.assertIn("gap to target: GPU 4729/9329 (-49.3 %)", why)
+        self.assertTrue(any(ln.startswith("target gpu:Video Filter 17964 vs 17964") for ln in out), out)
+
+    def test_workload_far_below_target_needs_a_plan(self):
+        wl = dict(WL, **{"Video Filter": 5680})
+        v, why, _, _ = gbgate.grade("pad1", [folder(self.root, "a", gpu=wl)], self.ref, "S36p42", gpu_tol=100)
+        self.assertEqual(v, "FAIL", why)
+        self.assertIn("NO-RECOVERY-PLAN gpu:Video Filter", why)
+        rc, text = self.main("plan-add", "pad1", "Video Filter", "--owner", "GB lane", "--kind", "revert",
+                             "--plan", "REV386 arm decides 386255dad vs argbuf", "--until", "S36p42")
+        self.assertEqual(rc, 0, text)
+        v, why, out, _ = gbgate.grade("pad1", [folder(self.root, "b", gpu=wl)], self.ref, "S36p42", gpu_tol=100)
+        self.assertEqual(v, "PASS", why)
+        self.assertTrue(any("recovery gpu:Video Filter: revert by GB lane" in ln for ln in out), out)
+        v, why, _, _ = gbgate.grade("pad1", [folder(self.root, "c", gpu=wl)], self.ref, "S36p43", gpu_tol=100)
+        self.assertIn("NO-RECOVERY-PLAN gpu:Video Filter", why)          # the plan expired after S36p42
+
+    def test_totals_need_no_plan_and_9pct_needs_none(self):
+        wl = dict(WL, **{"RAW": int(17344 * 0.91)})
+        v, why, _, _ = gbgate.grade("pad1", [folder(self.root, "a", gpu=wl, gpu_score=5000)], self.ref, "S36p42",
+                                   gpu_tol=100)
+        self.assertNotIn("NO-RECOVERY-PLAN", why)
+
+    def test_env_plan_needs_evidence(self):
+        rc, text = self.main("plan-add", "pad1", "gpu:RAW", "--owner", "x", "--kind", "env", "--plan", "memory",
+                             "--until", "S36p42")
+        self.assertEqual(rc, 3, text)
+        rc, text = self.main("plan-add", "pad1", "gpu:RAW", "--owner", "x", "--kind", "fix-arm", "--plan", "y",
+                             "--until", "soon")
+        self.assertEqual(rc, 3, text)
+
+    def test_check_prints_target_rows(self):
+        out = os.path.join(self.root, "g")
+        os.makedirs(out)
+        d = folder(self.root, "a")
+        v, why, lines, summ = self.grade([d])
+        gbgate.write_verdict(out, f"GB-PERF-GATE {v}: {why}", lines, {"verdict": v})
+        rc, text = self.main("check", out)
+        self.assertIn("target gpu:score 9330 vs 9329", text)
+        self.assertIn("gap to target", text)
+
+    def test_ab_line_shows_floor_and_target(self):
+        c = folder(self.root, "ctrl", cpu=None, gpu_score=3812)
+        a = folder(self.root, "arm", cpu=None, gpu_score=4729)
+        rc, text = self.main("ab-verdict", "pad1", "--control", c, "--arm", a, "--name", "NARROW41")
+        self.assertIn("total 4729 vs 3812, target 9329 (-49.3 %)", text)
+
+
 if __name__ == "__main__":
     unittest.main()

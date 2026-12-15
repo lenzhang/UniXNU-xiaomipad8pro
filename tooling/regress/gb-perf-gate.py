@@ -55,6 +55,11 @@ resident set exceeds the pad's memory ceiling (the previous kit's, `mem-set`) by
 ceiling when it is lower beyond the band; it rises only with the owner's word. A failed read is a FAIL (harness), never skipped.
 A PROVISIONAL ceiling (`mem-set --provisional WHY`, seeded from a doubtful read) only reports: no FAIL, no auto-lowering;
 a later `mem-set` replaces it without the owner's word.
+TARGET rows (owner 12-15 21:3x "gpu我们之前不是跑到过8000多"): the best-known reference (pad1 V4B 9329, pad2 S36p35 9249, the
+best-known CPU) per row; every grade prints each row's gap to its target and the composite gap goes into the verdict line.
+RECOVERY rule: a WORKLOAD row more than RECOVERY_PCT (10 %) below its target needs a recovery plan for the kit (`plan-add`:
+named owner, kind fix-arm / revert / env (env needs evidence), valid up to --until KIT); a kit leaving such a row without a
+plan FAILs (NO-RECOVERY-PLAN). Below S36p42 a known row naming the workload counts as its plan.
 No known rows from S36p42 on: `known-add` refuses a kit >= S36p42 and existing rows never apply to it (a culprit is reverted,
 not excused). `ab-verdict` writes the landing line for a single-change A/B (LAND / REJECT / REVERT-CULPRIT) into AB-VERDICTS.md;
 those lines decide what goes into an installed kit (a REJECT or culprit is reverted before the kit is composed).
@@ -92,6 +97,7 @@ FLOOR_BAND = 3.0       # per-row noise band where no repeat data exists (coordin
 BAND_K, BAND_MIN, BAND_MAX = 1.5, 2.0, 10.0   # floor-band: K x the repeat range of the same code, clamped
 MEM_BAND = 10.0        # memory ceiling band (no repeat data yet)
 NO_KNOWN_FROM = 42     # owner 12-15 20:58: no known rows (KNOWN-OPEN / KNOWN-FIXED-IN) apply from S36p42 on
+RECOVERY_PCT = 10.0    # a workload this far below its target needs a recovery plan
 MEM_DELAY_S = 120      # the memory row is read this long after the Metal attempt's runner ends
 RUNNER_STOP_S = 180     # a stopped runner's EXIT trap restores the pad (sysctls, charge hold, mds); give it time
 EXIT = {"PASS": 0, "FAIL": 1, "VOID": 2, "FAIL-KNOWN": 4}
@@ -578,6 +584,72 @@ def raise_floor(ref_all, pad, cpu, gpu, kit, gpu_dir, out):
     return changed
 
 
+def target_rows(padref):
+    """TARGET rows = the best-known references: CPU SC/MC + per-workload (stored or from the source upload), GPU total +
+    per-workload."""
+    rows = {}
+    c, g = padref.get("cpu"), padref.get("gpu")
+    if c:
+        rows.update({"cpu:sc": c["sc"], "cpu:mc": c["mc"]})
+        for sec in ("sc", "mc"):
+            rows.update({f"cpu:{sec}:{n}": v for n, v in ref_cpu_workloads(c, sec).items()})
+    if g:
+        rows.update(flat_rows("gpu", g))
+    return rows
+
+
+def is_total(key):
+    return key in ("cpu:sc", "cpu:mc", "gpu:score")
+
+
+def recovery_plan(padref, key, kit, known):
+    """The plan that covers `key` for `kit`: a plan-add row valid up to its --until kit, else (below S36p42) a known row
+    naming the workload; None if there is none."""
+    seq = kit_seq(kit)
+    for r in padref.get("recovery", []):
+        until = kit_seq(r.get("until"))
+        if r.get("row") == key and (seq is None or until is None or seq <= until):
+            return f"{r['kind']} by {r['owner']} until {r.get('until')}: {r['plan']}"
+    wl = key.split(":")[-1]
+    for kind, w, cond, fixed_in, reason, sec, _b in known:
+        if kind == key.split(":")[0] and w == wl and (kind == "gpu" or sec in (key.split(":")[1], "all")):
+            return f"known row ({known_label(fixed_in, reason)[:80]})"
+    return None
+
+
+def grade_targets(part, padref, kit, known):
+    """Every row's gap to its target (lines); a workload row > RECOVERY_PCT below without a plan FAILs."""
+    fails, lines = [], []
+    tgt = {k: v for k, v in target_rows(padref).items() if k.startswith(part["kind"] + ":")}
+    new = flat_rows(part["kind"], part["scores"])
+    for key, tv in sorted(tgt.items()):
+        v = new.get(key)
+        if v is None or not tv:
+            continue
+        d = pct(v, tv)
+        lines.append(f"target {key} {v} vs {tv} ({d:+.1f} %)")
+        if d < -RECOVERY_PCT and not is_total(key):
+            plan = recovery_plan(padref, key, kit, known)
+            if plan:
+                lines.append(f"  recovery {key}: {plan}")
+            else:
+                fails.append(f"NO-RECOVERY-PLAN {key} {v} is {d:+.1f} % vs target {tv} (needs a fix arm, a culprit "
+                             f"revert or an env cause with evidence: plan-add)")
+    return fails, lines
+
+
+def target_gap(padref, cpu, gpu):
+    t = target_rows(padref)
+    parts = []
+    if gpu and gpu.get("scores") and t.get("gpu:score"):
+        parts.append(f"GPU {gpu['scores']['score']}/{t['gpu:score']} ({pct(gpu['scores']['score'], t['gpu:score']):+.1f} %)")
+    if cpu and cpu.get("scores") and t.get("cpu:sc"):
+        s = cpu["scores"]
+        parts.append(f"CPU SC {s['sc']}/{t['cpu:sc']} ({pct(s['sc'], t['cpu:sc']):+.1f} %) MC {s['mc']}/{t['cpu:mc']} "
+                     f"({pct(s['mc'], t['cpu:mc']):+.1f} %)")
+    return "gap to target: " + ("; ".join(parts) if parts else "n/a")
+
+
 def pick(parts):
     """The first valid part, else the last attempt's (VOID) part."""
     for p in parts:
@@ -615,7 +687,7 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
     cpu = pick([run_part(d, "cpu", spin_pct) for d in dirs])
     gpu = pick([run_part(d, "gpu", spin_pct) for d in dirs])
     fails, voids, known_hit = [], [], []
-    gpu_fails, floor_fails = [], []
+    gpu_fails, floor_fails, target_lines = [], [], []
 
     def is_known(text):
         if text.startswith("KNOWN-"):       # already labelled by grade_cpu (a KNOWN-OPEN CPU row)
@@ -651,7 +723,9 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
                 gpu_fails = gpu_fails + zero
             continue
         ff, flines = grade_floor(part, padref.get("floor"))
-        floor_fails.extend(ff)
+        tf, tlines = grade_targets(part, padref, kit, known)
+        floor_fails.extend(ff + tf)
+        target_lines.extend(tlines)
         if part["kind"] == "cpu":
             f, lines = grade_cpu(part, padref.get("cpu"), cpu_tol,
                                  [{"section": sec, "workload": wl, "cond": c, "bound": b, "label": known_label(fi, rs)}
@@ -660,7 +734,7 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
             f, lines = grade_gpu(part, padref.get("gpu"), gpu_tol)
             gpu_fails = f
         out.extend("  " + ln for ln in lines + flines)
-        out.extend("  " + t for t in ff)
+        out.extend("  " + t for t in ff + tf)
         add(f)
     if gpu["valid"]:
         mf, mlines = grade_mem(gpu["dir"], padref.get("mem"))
@@ -670,6 +744,9 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
     if seq is not None and seq >= NO_KNOWN_FROM and any(kit in k.get("kits", []) for k in padref.get("known", [])):
         out.append(f"known rows naming {kit} ignored: none apply from S36p{NO_KNOWN_FROM} on (revert the culprit)")
     fails.extend(floor_fails)
+    out.extend(target_lines)
+    gap = target_gap(padref, cpu if cpu["valid"] else None, gpu if gpu["valid"] else None)
+    out.append(gap)
     for k in ("cpu", "gpu"):
         r = padref.get(k)
         out.append(f"ref {k}: " + (f"{r.get('label')} " + (f"{r['sc']}/{r['mc']}" if k == "cpu" else f"{r['score']}")
@@ -691,6 +768,8 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
         verdict = "PASS"
         why = (f"CPU {cpu['scores']['sc']}/{cpu['scores']['mc']}, GPU {gpu['scores']['score']} on {kit}"
                f" (refs: CPU {padref['cpu']['sc']}/{padref['cpu']['mc']}, GPU {padref['gpu']['score']})")
+    why = f"{why} | {gap}"
+    summary["target_gap"] = gap
     if do_raise and verdict != "VOID":
         raised = maybe_raise(ref_all, pad, cpu, gpu, kit, gpu_fails, out)
         if verdict == "PASS" and kit not in ref_all.get("no_raise_kits", []) and \
@@ -900,6 +979,13 @@ def cmd_check(args):
         print(f"GB-PERF-GATE VOID: harness: no final verdict in {args.dir} ({first[:200] or 'empty verdict line'})")
         return 2
     print(first)
+    try:
+        with open(tx) as f:
+            for ln in f.read().splitlines()[1:]:
+                if ln.startswith(("target ", "  recovery ", "gap to target")) or "NO-RECOVERY-PLAN" in ln[:22]:
+                    print(ln)
+    except OSError:
+        pass
     return EXIT[v]
 
 
@@ -1045,6 +1131,17 @@ def ab_verdict(ctrl, arm, floor, targets, mode):
     return verdict, {"worse": worse, "better": better, "targets": tkeys, "improved": improved}
 
 
+def _vs_floor_target(padref, key, v):
+    out = ""
+    fv = (padref.get("floor") or {}).get("values", {}).get(key)
+    tv = target_rows(padref).get(key)
+    if v is not None and fv:
+        out += f", floor {fv} ({pct(v, fv):+.1f} %)"
+    if v is not None and tv:
+        out += f", target {tv} ({pct(v, tv):+.1f} %)"
+    return out
+
+
 def _fmt_rows(rows):
     return ", ".join(f"{k.split(':', 1)[1]} {a} vs {c} ({pct(a or 0, c):+.1f} %)" for k, a, c in rows) or "none"
 
@@ -1066,7 +1163,8 @@ def cmd_ab_verdict(args):
                 f"{', '.join(t.split(':', 1)[1] for t in d['improved']) or 'none'} | worse beyond band: "
                 f"{_fmt_rows(d['worse'])} | better beyond band: {_fmt_rows(d['better'])} | total "
                 f"{flat_rows(arm['kind'], arm['scores']).get(tot)} vs {flat_rows(ctrl['kind'], ctrl['scores']).get(tot)}"
-                f" | arm {arm['evidence'].get('upload')} control {ctrl['evidence'].get('upload')}"
+                + _vs_floor_target(ref_all.get(args.pad, {}), tot, flat_rows(arm['kind'], arm['scores']).get(tot))
+                + f" | arm {arm['evidence'].get('upload')} control {ctrl['evidence'].get('upload')}"
                 + (f" | {args.note}" if args.note else ""))
     print(line)
     if args.md and verdict != "VOID":
@@ -1083,6 +1181,30 @@ def cmd_ab_verdict(args):
     return {"LAND": 0, "REVERT-CULPRIT": 0, "REJECT": 1, "VOID": 2}[verdict]
 
 
+def cmd_plan_add(args):
+    """A recovery plan for one row more than RECOVERY_PCT below its target: named owner, kind, plan, valid up to --until."""
+    if args.kind == "env" and not args.evidence:
+        print("plan-add: an env cause needs --evidence (a log/measurement path)")
+        return 3
+    if kit_seq(args.until) is None:
+        print(f"plan-add: --until must be a kit label like S36p42 (got {args.until})")
+        return 3
+    key = args.row if ":" in args.row else f"gpu:{args.row}"
+    ref_all = load_ref(args.ref)
+    padref = ref_all.setdefault(args.pad, {})
+    row = {"row": key, "owner": args.owner, "kind": args.kind, "plan": args.plan, "evidence": args.evidence or "",
+           "until": args.until, "set": datetime.datetime.now().strftime("%Y-%m-%d %H:%M")}
+    padref["recovery"] = [r for r in padref.get("recovery", []) if r.get("row") != key] + [row]
+    save_ref(args.ref, ref_all)
+    line = (f"- {row['set']} PLAN {args.pad} {key} | owner {args.owner} | {args.kind} until {args.until}: {args.plan}"
+            + (f" | evidence {args.evidence}" if args.evidence else ""))
+    if args.md:
+        with open(args.md, "a") as f:
+            f.write(line + "\n")
+    print(line)
+    return 0
+
+
 def cmd_ref_show(args):
     ref_all = load_ref(args.ref)
     for pad, kinds in sorted(ref_all.items()):
@@ -1097,6 +1219,10 @@ def cmd_ref_show(args):
             if k == "mem":
                 print(f"{pad} mem ceiling{' (PROVISIONAL)' if r.get('provisional') else ''}: {r.get('label')} wired {r['wired'] / 1e9:.2f} GB, WindowServer resident "
                       f"{r['ws_resident'] / 1e9:.2f} GB (+{r.get('band', MEM_BAND):g} %), {r.get('source')}")
+                continue
+            if k == "recovery":
+                for row in r:
+                    print(f"{pad} recovery: {row['row']} {row['kind']} by {row['owner']} until {row['until']}: {row['plan']}")
                 continue
             if k == "known":
                 for row in r:
@@ -1211,6 +1337,18 @@ def main(argv=None):
     p.add_argument("--spin-pct", type=float, default=SPIN_PCT)
     p.add_argument("--ref", default=None)
     p.set_defaults(func=cmd_ab_verdict)
+
+    p = sub.add_parser("plan-add", help="recovery plan for a row > 10 %% below its target (owner, kind, until)")
+    p.add_argument("pad", choices=["pad1", "pad2"])
+    p.add_argument("row", help='floor/target key, e.g. "gpu:Video Filter" or "cpu:mc:Photo Editor" (bare = gpu:)')
+    p.add_argument("--owner", required=True)
+    p.add_argument("--kind", choices=["fix-arm", "revert", "env"], required=True)
+    p.add_argument("--plan", required=True)
+    p.add_argument("--until", required=True, help="last kit the plan covers, e.g. S36p42")
+    p.add_argument("--evidence", default=None)
+    p.add_argument("--md", default=None, help="also append the PLAN line to this AB-VERDICTS.md")
+    p.add_argument("--ref", default=None)
+    p.set_defaults(func=cmd_plan_add)
 
     p = sub.add_parser("check", help="the verdict a finished run left in DIR (missing/provisional = VOID)")
     p.add_argument("dir")
