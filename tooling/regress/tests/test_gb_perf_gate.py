@@ -703,9 +703,9 @@ class FloorTests(Base):
 
 
 class AbVerdictTests(Base):
-    def ab(self, ctrl_wl, arm_wl, *extra):
+    def ab(self, ctrl_wl, arm_wl, *extra, arm_score=9330):
         c = folder(self.root, "ctrl", cpu=None, gpu=ctrl_wl)
-        a = folder(self.root, "arm", cpu=None, gpu=arm_wl)
+        a = folder(self.root, "arm", cpu=None, gpu=arm_wl, gpu_score=arm_score)
         md = os.path.join(self.root, "AB-VERDICTS.md")
         buf = io.StringIO()
         with redirect_stdout(buf):
@@ -724,6 +724,32 @@ class AbVerdictTests(Base):
                               "Fluid Simulation")
         self.assertIn("**REJECT**", line)
         self.assertIn("RAW 15000 vs 17344", line)
+        self.assertEqual(rc, 1)
+
+    def test_worse_row_with_plan_and_total_up_lands_with_plan(self):
+        arm = dict(WL, **{"Fluid Simulation": 9407 * 3, "Particle Physics": 6000})
+        rc, line, _ = self.ab(WL, arm, "--target", "Fluid Simulation", arm_score=10500)
+        self.assertIn("**REJECT**", line)
+        self.assertIn("without a recovery plan", line)
+        self.assertIn("Particle Physics", line)
+        self.assertEqual(rc, 1)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            gbgate.main(["plan-add", "pad1", "Particle Physics", "--owner", "GB lane", "--kind", "fix-arm",
+                         "--plan", "attribute on pad2", "--until", "S36p42", "--ref", self.ref])
+        rc, line, md = self.ab(WL, arm, "--target", "Fluid Simulation", arm_score=10500)
+        self.assertIn("**LAND-WITH-PLAN**", line)
+        self.assertIn("plan Particle Physics: fix-arm by GB lane", line)
+        self.assertEqual(rc, 0)
+
+    def test_planned_worse_row_still_rejects_when_total_not_up(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            gbgate.main(["plan-add", "pad1", "RAW", "--owner", "GB lane", "--kind", "fix-arm",
+                         "--plan", "noise repeat", "--until", "S36p42", "--ref", self.ref])
+        rc, line, _ = self.ab(WL, dict(WL, **{"Fluid Simulation": int(9407 * 1.2), "RAW": 9000}), "--target",
+                              "Fluid Simulation")
+        self.assertIn("**REJECT**", line)
         self.assertEqual(rc, 1)
 
     def test_neutral_change_without_target_lands(self):

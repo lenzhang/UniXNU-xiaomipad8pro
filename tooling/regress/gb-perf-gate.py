@@ -61,7 +61,7 @@ RECOVERY rule: a WORKLOAD row more than RECOVERY_PCT (10 %) below its target nee
 named owner, kind fix-arm / revert / env (env needs evidence), valid up to --until KIT); a kit leaving such a row without a
 plan FAILs (NO-RECOVERY-PLAN). Below S36p42 a known row naming the workload counts as its plan.
 No known rows from S36p42 on: `known-add` refuses a kit >= S36p42 and existing rows never apply to it (a culprit is reverted,
-not excused). `ab-verdict` writes the landing line for a single-change A/B (LAND / REJECT / REVERT-CULPRIT) into AB-VERDICTS.md;
+not excused). `ab-verdict` writes the landing line for a single-change A/B (LAND / LAND-WITH-PLAN / REJECT / REVERT-CULPRIT) into AB-VERDICTS.md;
 those lines decide what goes into an installed kit (a REJECT or culprit is reverted before the kit is composed).
 Prints one line `GB-PERF-GATE PASS|FAIL|FAIL-KNOWN|VOID: why` (VOID only from `grade` while a rerun is still due).
 Exit 0 PASS, 1 FAIL, 2 VOID, 3 usage or harness error, 4 FAIL-KNOWN.
@@ -1104,10 +1104,12 @@ def cmd_mem_set(args):
     return 0
 
 
-def ab_verdict(ctrl, arm, floor, targets, mode):
+def ab_verdict(ctrl, arm, floor, targets, mode, padref=None):
     """(VERDICT, detail dict) for one single-change A/B: arm vs control, same kind, both VALID.
     land:   LAND when no row is worse than the control beyond its band and every target row improved beyond its band
-            (no targets: neutral is enough); else REJECT.
+            (no targets: neutral is enough); LAND-WITH-PLAN when, beyond that, the only worse rows are workloads that
+            each carry a registered recovery plan (plan-add) while the total improves beyond its band (a large net
+            recovery is not reverted for one row; the row stays on its plan); else REJECT.
     revert: the arm is the control minus a suspect commit: REVERT-CULPRIT when every target row recovers beyond its band
             (the revert ships unless a proven fix is ready); else REJECT (not the culprit)."""
     if not ctrl["valid"] or not arm["valid"]:
@@ -1128,7 +1130,19 @@ def ab_verdict(ctrl, arm, floor, targets, mode):
         verdict = "REVERT-CULPRIT" if tkeys and len(improved) == len(tkeys) else "REJECT"
     else:
         verdict = "LAND" if not worse and len(improved) == len(tkeys) else "REJECT"
-    return verdict, {"worse": worse, "better": better, "targets": tkeys, "improved": improved}
+    plans, unplanned = {}, []
+    if mode == "land" and verdict == "REJECT" and worse and len(improved) == len(tkeys):
+        tot = f"{ctrl['kind']}:score" if ctrl["kind"] == "gpu" else "cpu:mc"
+        for key, _av, _cv in worse:
+            pl = recovery_plan(padref or {}, key, None, []) if key != tot else None
+            if pl:
+                plans[key] = pl
+            else:
+                unplanned.append(key)
+        if not unplanned and tot in {b[0] for b in better}:
+            verdict = "LAND-WITH-PLAN"
+    return verdict, {"worse": worse, "better": better, "targets": tkeys, "improved": improved, "plans": plans,
+                     "unplanned": unplanned}
 
 
 def _vs_floor_target(padref, key, v):
@@ -1152,7 +1166,7 @@ def cmd_ab_verdict(args):
     ctrl = run_part(args.control, args.kind, args.spin_pct, args.control_tag)
     arm = run_part(args.arm, args.kind, args.spin_pct, args.arm_tag)
     targets = [t.strip() for t in (args.target or "").split(",") if t.strip()]
-    verdict, d = ab_verdict(ctrl, arm, floor, targets, args.mode)
+    verdict, d = ab_verdict(ctrl, arm, floor, targets, args.mode, ref_all.get(args.pad, {}))
     stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     if verdict == "VOID":
         line = f"- {stamp} {args.pad} {args.name} vs {args.control_name}: VOID ({'; '.join(w for w in d['why'] if w)})"
@@ -1164,6 +1178,10 @@ def cmd_ab_verdict(args):
                 f"{_fmt_rows(d['worse'])} | better beyond band: {_fmt_rows(d['better'])} | total "
                 f"{flat_rows(arm['kind'], arm['scores']).get(tot)} vs {flat_rows(ctrl['kind'], ctrl['scores']).get(tot)}"
                 + _vs_floor_target(ref_all.get(args.pad, {}), tot, flat_rows(arm['kind'], arm['scores']).get(tot))
+                + ("".join(f" | plan {k.split(':', 1)[1]}: {v}" for k, v in d.get("plans", {}).items())
+                   if verdict == "LAND-WITH-PLAN" else "")
+                + (f" | worse rows without a recovery plan (plan-add one to land with a plan): "
+                   f"{', '.join(k.split(':', 1)[1] for k in d['unplanned'])}" if d.get("unplanned") else "")
                 + f" | arm {arm['evidence'].get('upload')} control {ctrl['evidence'].get('upload')}"
                 + (f" | {args.note}" if args.note else ""))
     print(line)
@@ -1173,12 +1191,14 @@ def cmd_ab_verdict(args):
             if new:
                 f.write("# Single-change A/B landing verdicts (gb-perf-gate.py ab-verdict; owner 12-15 20:58)\n\n"
                         "LAND = no row worse than the control beyond its band and every target improved; "
+                        "LAND-WITH-PLAN = the same except worse workload rows that each carry a recovery plan while "
+                        "the total improves; "
                         "REVERT-CULPRIT = the revert recovers the targets (S36p42 ships the revert unless a proven fix "
                         "is ready); REJECT otherwise. Confirmed branches merge to claude/next at once (owner 12-15); these "
                         "lines decide what goes into an installed kit: a REJECT or a culprit becomes a revert commit "
                         "before the kit is composed.\n\n")
             f.write(line + "\n")
-    return {"LAND": 0, "REVERT-CULPRIT": 0, "REJECT": 1, "VOID": 2}[verdict]
+    return {"LAND": 0, "LAND-WITH-PLAN": 0, "REVERT-CULPRIT": 0, "REJECT": 1, "VOID": 2}[verdict]
 
 
 def cmd_plan_add(args):
@@ -1320,7 +1340,7 @@ def main(argv=None):
     p.add_argument("--ref", default=None)
     p.set_defaults(func=cmd_mem_set)
 
-    p = sub.add_parser("ab-verdict", help="landing verdict of a single-change A/B (LAND / REJECT / REVERT-CULPRIT)")
+    p = sub.add_parser("ab-verdict", help="landing verdict of a single-change A/B (LAND / LAND-WITH-PLAN / REJECT / REVERT-CULPRIT)")
     p.add_argument("pad", choices=["pad1", "pad2"])
     p.add_argument("--control", required=True, help="runner folder of the control arm")
     p.add_argument("--arm", required=True, help="runner folder of the change arm")
