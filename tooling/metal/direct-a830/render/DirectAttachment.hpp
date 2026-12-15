@@ -10,15 +10,16 @@ inline piano_render_surface plane_surface(const tex::TextureLayout& layout, pian
                                                 uint32_t level, uint32_t slice)
 {
     const auto& mip = layout.mips()[level];
-    const auto stride = layout.layer_stride(level);
+    const auto sub = layout.subresource(level, slice);
+    const auto stride = sub.stride;
     const auto layers = layout.spec().type == tex::TextureType::d3 ? mip.depth : layout.spec().layers;
     const auto length = (layers - slice - 1) * stride + mip.slice_bytes;
-    piano_render_surface surface{{buffer, buffer ? mip.offset + stride * slice : 0, buffer ? length : 0},
+    piano_render_surface surface{{buffer, buffer ? sub.offset : 0, buffer ? length : 0},
         stride, mip.row_pitch, mip.mode != tex::LayoutMode::linear, {}, 0, 0, mip.slice_bytes};
     if (buffer && mip.flag_slice_bytes) {
         surface.flag_layer_stride = layout.flag_layer_stride();
         surface.flag_row_pitch = mip.flag_pitch;
-        surface.flags = {buffer, mip.flag_offset + slice * surface.flag_layer_stride,
+        surface.flags = {buffer, sub.flag_offset,
                          (layers - slice - 1) * surface.flag_layer_stride + mip.flag_slice_bytes};
     }
     return surface;

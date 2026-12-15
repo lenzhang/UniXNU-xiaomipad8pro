@@ -3,7 +3,6 @@
 #include "DirectTextureDescriptors.hpp"
 
 namespace piano::a830::tex {
-enum class Aspect { all, depth, stencil };
 
 constexpr bool xr_srgb(Format f)
 {
@@ -28,6 +27,7 @@ struct Transfer {
     uint32_t x, y, columns, rows, images, row_bytes;
     uint64_t pitch, image_pitch, size;
     uint32_t samples = 1;
+    PlaneEncoding encoding;
 
     static Transfer region(const TextureLayout&, uint32_t level, uint32_t slice,
                            uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d,
