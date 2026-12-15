@@ -62,6 +62,7 @@ static void swizzleDraws(Class ec) {
 #include <set>
 #include <execinfo.h>
 #include <dlfcn.h>
+#include "DirectBundleHost.hpp"
 static std::mutex gCensusLock;
 static std::map<std::string, uint64_t> gCensus;
 // Each key's first sighting is printed at once (a run that aborts still shows how far it got); the counts come at exit.
@@ -383,12 +384,13 @@ struct HostStats { unsigned v[64]; };
 static void printHostStats() {
     auto stats = (void (*)(void *))dlsym(RTLD_DEFAULT, "piano_phase3_host_stats");
     if (!stats) return;
-    // DirectBundleHost.hpp's DirectHostStats: the leading unsigned counters.
-    struct { unsigned openAttempts, opens, closes, icdLoads, legacy, compute, dispatches, renders, blits, waits, busy, boImports, boMaps; uint64_t boAllocatedBytes;
-             unsigned retired, draws, binDraws, tiles, resolves, importedWrites; unsigned rest[64]; } s{};
+    // The harness's own struct, so a new counter cannot shift the printed fields (liveBOs/liveImports did, 12-15).
+    struct { DirectHostStats stats; unsigned spare[64]; } s{};
     stats(&s);
-    printf("host_stats opens=%u compute=%u dispatches=%u renders=%u blits=%u draws=%u binDraws=%u tiles=%u resolves=%u imports=%u importedWrites=%u retired=%u\n",
-           s.opens, s.compute, s.dispatches, s.renders, s.blits, s.draws, s.binDraws, s.tiles, s.resolves, s.boImports, s.importedWrites, s.retired);
+    const auto& h = s.stats;
+    printf("host_stats opens=%u compute=%u dispatches=%u renders=%u blits=%u draws=%u binDraws=%u tiles=%u resolves=%u imports=%u importedWrites=%u retired=%u liveImports=%llu\n",
+           h.opens, h.compute, h.dispatches, h.renders, h.blits, h.draws, h.binDraws, h.tiles, h.resolves, h.boImports, h.importedWrites, h.retired,
+           (unsigned long long)h.liveImports);
 }
 
 static double nowMs() {
