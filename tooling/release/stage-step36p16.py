@@ -196,9 +196,9 @@ DIRECT_DYLIBS[41] = 'da38c635f66d7dfab384f416e0e411bc299ca17fe7b7e594fc1196e07c7
 # the restage): S41's c9f8d9a24 plus the ICB pipeline flag, narrow storage, dm-06/07/79, J4, the WindowServer shared-event
 # fix (eventPort round trip, foreign waits/signals) and the RenderBox FBF fix. The Direct frontend + dylib pair cannot be
 # live-applied (bindfs keeps replaced vnodes; the boot re-stages the frontend), so it ships as this userland release.
-DIRECT_SOURCE_42 = 'PENDING'
-UNIFIED_EXECUTABLES[42] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[42] = 'PENDING'
+DIRECT_SOURCE_42 = '7377fd57fe266bcd24a0e10b673f4698aba979d9'
+UNIFIED_EXECUTABLES[42] = {'pure-direct': 'aaefdfdc0af79a90e72be4e5c33030cd9fcfa0fbe2936a58b098ad3044e2cd56'}
+DIRECT_DYLIBS[42] = '64f96808ab5c543cff3e4e63cfea7b362e29ee9a01d8ce57bdd724c7533f2b36'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
