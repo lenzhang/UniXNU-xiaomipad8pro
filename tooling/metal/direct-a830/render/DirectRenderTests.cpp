@@ -337,6 +337,34 @@ void textured(std::span<const uint8_t> library, bool coherent)
     require(swapped && f.transport->stats().imported_writes == 1, "render-target import in manifest");
 }
 
+void volume_draw(std::span<const uint8_t> library)
+{
+    Fixture f;
+    RenderPass pass{.width = 64, .height = 32};
+    pass.colors[0] = color(f.engine.allocate(8192), 256);
+    RenderEncoder encoder(pass);
+    auto desc = pipeline(library, "mesh_vs", "volume_fs", rop::PixelFormat::BGRA8Unorm);
+    f.bind(encoder, f.engine.create_render_pipeline(desc));
+    using T = tex::TextureType;
+    using F = tex::Format;
+    const std::array views{
+        tex::TextureSpec{.format = F::rgba16_float, .type = T::d3, .width = 16, .height = 16, .depth = 8, .mip_levels = 5},
+        tex::TextureSpec{.format = F::astc_4x4_srgb, .type = T::cube, .width = 32, .height = 32, .layers = 6, .mip_levels = 6},
+        tex::TextureSpec{.format = F::bc1_rgba, .type = T::cube_array, .width = 16, .height = 16, .layers = 12, .mip_levels = 5},
+        tex::TextureSpec{.format = F::r16_unorm, .type = T::d1_array, .width = 16, .layers = 2, .mip_levels = 5},
+        tex::TextureSpec{.format = F::r16_float, .type = T::buffer, .width = 64, .linear_import = tex::LinearImport{0, 64}}};
+    for (unsigned i = 0; i < views.size(); ++i) {
+        const auto layout = tex::TextureLayout::create(views[i]);
+        encoder.fragment().textures[i] = SampledTexture{{f.engine.allocate(layout.size_bytes())}, layout, {}};
+    }
+    encoder.fragment().buffers[4] = {buffer(f.engine, std::array{1.f, .5f, .25f, 1.f})};
+    encoder.fragment().samplers[0] = tex::SamplerSpec{.mip_filter = tex::MipFilter::linear};
+    encoder.draw({.vertex_count = 3, .instance_count = 1});
+    const auto commands = f.engine.encode(encoder);
+    require(has_op(commands.streams().front().rendering, CP_LOAD_STATE6_FRAG), "volume draw resource state");
+    f.submit(commands);
+}
+
 void format_targets(std::span<const uint8_t> library)
 {
     Fixture f;
@@ -1163,7 +1191,10 @@ int main(int argc, char* argv[])
                 for (bool coherent : {false, true})
                     textured(library, coherent);
             }
-            else if (scenario == "format-targets") format_targets(library);
+            else if (scenario == "format-targets") {
+                format_targets(library);
+                volume_draw(library);
+            }
             else if (scenario == "xr10-srgb") xr_srgb(library);
             else if (scenario == "xr10") {
                 xr_reference(argv[2]);
