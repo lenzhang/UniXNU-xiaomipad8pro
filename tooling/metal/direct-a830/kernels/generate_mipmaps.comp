@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: MIT
+// Linear 2x2 mipmap downsampler for Adreno 830 Direct compute.
+// Samples the previous mip level at scaled texel centres (Metal / Vulkan
+// VK_FILTER_LINEAR semantics: exact 2x2 box for even sizes, bilinear clamp
+// across the trailing row/column for odd sizes) and performs sRGB decode/encode
+// in linear space. All memory I/O uses 32-bit storage words (no 8/16-bit
+// storage extensions required).
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Src { uint src_words[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer Dst { uint dst_words[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Params {
+    uint src_w;
+    uint src_h;
+    uint dst_w;
+    uint dst_h;
+    uint src_pitch_words; // source row_pitch / 4
+    uint dst_pitch_words; // destination row_pitch / 4
+    uint format;          // 1..13 below
+    uint reserved;
+};
+
+const uint FMT_R8_UNORM      = 1u;
+const uint FMT_RG8_UNORM     = 2u;
+const uint FMT_RGBA8_UNORM   = 3u; // also BGRA8_UNORM
+const uint FMT_RGBA8_SRGB    = 4u; // also BGRA8_SRGB
+const uint FMT_BGR10A2_UNORM = 5u;
+const uint FMT_BGR10_XR      = 6u;
+const uint FMT_BGRA10_XR     = 7u;
+const uint FMT_R16_FLOAT     = 8u;
+const uint FMT_RG16_FLOAT    = 9u;
+const uint FMT_RGBA16_FLOAT  = 10u;
+const uint FMT_R32_FLOAT     = 11u;
+const uint FMT_RG32_FLOAT    = 12u;
+const uint FMT_RGBA32_FLOAT  = 13u;
+
+float srgb_to_linear(float c)
+{
+    float hi = pow(max((c + 0.055) / 1.055, 0.0001), 2.4);
+    return c <= 0.04045 ? (c / 12.92) : hi;
+}
+
+float linear_to_srgb(float c)
+{
+    float x = clamp(c, 0.0, 1.0);
+    float hi = 1.055 * pow(max(x, 0.0001), 1.0 / 2.4) - 0.055;
+    return x <= 0.0031308 ? (12.92 * x) : hi;
+}
+
+uint pack_unorm(float v, float scale)
+{
+    return uint(clamp(floor(clamp(v, 0.0, 1.0) * scale + 0.5), 0.0, scale));
+}
+
+void axis_tap(uint i, uint big, uint small, out uint x0, out uint x1, out float t)
+{
+    uint num = (2u * i + 1u) * big - small;
+    uint den = 2u * small;
+    x0 = num / den;
+    uint rem = num - x0 * den;
+    t = float(rem) / float(den);
+    x1 = min(x0 + 1u, big - 1u);
+}
+
+float load_r8(uint x, uint y)
+{
+    uint w = src_words[y * src_pitch_words + (x >> 2u)];
+    return float((w >> ((x & 3u) * 8u)) & 0xffu) / 255.0;
+}
+
+vec2 load_rg8(uint x, uint y)
+{
+    uint w = src_words[y * src_pitch_words + (x >> 1u)];
+    uint h = (w >> ((x & 1u) * 16u)) & 0xffffu;
+    return vec2(float(h & 0xffu), float((h >> 8u) & 0xffu)) / 255.0;
+}
+
+float load_r16f(uint x, uint y)
+{
+    vec2 h = unpackHalf2x16(src_words[y * src_pitch_words + (x >> 1u)]);
+    return (x & 1u) == 0u ? h.x : h.y;
+}
+
+vec4 unpack_rgba8(uint w)
+{
+    return vec4(
+        float(w & 0xffu),
+        float((w >> 8u) & 0xffu),
+        float((w >> 16u) & 0xffu),
+        float((w >> 24u) & 0xffu)
+    ) / 255.0;
+}
+
+vec4 unpack_rgba8_srgb(uint w)
+{
+    vec4 c = unpack_rgba8(w);
+    return vec4(srgb_to_linear(c.r), srgb_to_linear(c.g), srgb_to_linear(c.b), c.a);
+}
+
+vec4 unpack_bgr10a2(uint w)
+{
+    return vec4(
+        float(w & 0x3ffu) / 1023.0,
+        float((w >> 10u) & 0x3ffu) / 1023.0,
+        float((w >> 20u) & 0x3ffu) / 1023.0,
+        float((w >> 30u) & 0x3u) / 3.0
+    );
+}
+
+vec4 load_bgra10_xr(uint base)
+{
+    uint w0 = src_words[base];
+    uint w1 = src_words[base + 1u];
+    return vec4(
+        float((w0 >> 6u) & 0x3ffu),
+        float((w0 >> 22u) & 0x3ffu),
+        float((w1 >> 6u) & 0x3ffu),
+        float((w1 >> 22u) & 0x3ffu)
+    ) / 1023.0;
+}
+
+vec4 load_rgba16f(uint base)
+{
+    return vec4(unpackHalf2x16(src_words[base]), unpackHalf2x16(src_words[base + 1u]));
+}
+
+vec2 load_rg32f(uint base)
+{
+    return vec2(uintBitsToFloat(src_words[base]), uintBitsToFloat(src_words[base + 1u]));
+}
+
+vec4 load_rgba32f(uint base)
+{
+    return vec4(
+        uintBitsToFloat(src_words[base]),
+        uintBitsToFloat(src_words[base + 1u]),
+        uintBitsToFloat(src_words[base + 2u]),
+        uintBitsToFloat(src_words[base + 3u])
+    );
+}
+
+void main()
+{
+    uint gx = gl_GlobalInvocationID.x;
+    uint dy = gl_GlobalInvocationID.y;
+    if (dy >= dst_h)
+        return;
+
+    uint y0, y1;
+    float ty;
+    axis_tap(dy, src_h, dst_h, y0, y1, ty);
+    uint dst_row = dy * dst_pitch_words;
+
+    if (format == FMT_R8_UNORM) {
+        uint x_base = gx * 4u;
+        if (x_base >= dst_w)
+            return;
+        uint packed = 0u;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint px = x_base + k;
+            if (px < dst_w) {
+                uint x0, x1;
+                float tx;
+                axis_tap(px, src_w, dst_w, x0, x1, tx);
+                float top = mix(load_r8(x0, y0), load_r8(x1, y0), tx);
+                float bot = mix(load_r8(x0, y1), load_r8(x1, y1), tx);
+                packed |= pack_unorm(mix(top, bot, ty), 255.0) << (k * 8u);
+            }
+        }
+        dst_words[dst_row + gx] = packed;
+        return;
+    }
+
+    if (format == FMT_RG8_UNORM) {
+        uint x_base = gx * 2u;
+        if (x_base >= dst_w)
+            return;
+        uint packed = 0u;
+        for (uint k = 0u; k < 2u; ++k) {
+            uint px = x_base + k;
+            if (px < dst_w) {
+                uint x0, x1;
+                float tx;
+                axis_tap(px, src_w, dst_w, x0, x1, tx);
+                vec2 top = mix(load_rg8(x0, y0), load_rg8(x1, y0), tx);
+                vec2 bot = mix(load_rg8(x0, y1), load_rg8(x1, y1), tx);
+                vec2 c = mix(top, bot, ty);
+                uint rg = pack_unorm(c.r, 255.0) | (pack_unorm(c.g, 255.0) << 8u);
+                packed |= rg << (k * 16u);
+            }
+        }
+        dst_words[dst_row + gx] = packed;
+        return;
+    }
+
+    if (format == FMT_R16_FLOAT) {
+        uint x_base = gx * 2u;
+        if (x_base >= dst_w)
+            return;
+        uint x0, x1;
+        float tx;
+        axis_tap(x_base, src_w, dst_w, x0, x1, tx);
+        float v0 = mix(mix(load_r16f(x0, y0), load_r16f(x1, y0), tx),
+                       mix(load_r16f(x0, y1), load_r16f(x1, y1), tx), ty);
+        float v1 = 0.0;
+        if (x_base + 1u < dst_w) {
+            axis_tap(x_base + 1u, src_w, dst_w, x0, x1, tx);
+            v1 = mix(mix(load_r16f(x0, y0), load_r16f(x1, y0), tx),
+                     mix(load_r16f(x0, y1), load_r16f(x1, y1), tx), ty);
+        }
+        dst_words[dst_row + gx] = packHalf2x16(vec2(v0, v1));
+        return;
+    }
+
+    if (gx >= dst_w)
+        return;
+
+    uint x0, x1;
+    float tx;
+    axis_tap(gx, src_w, dst_w, x0, x1, tx);
+    uint r0 = y0 * src_pitch_words;
+    uint r1 = y1 * src_pitch_words;
+
+    if (format == FMT_RGBA8_UNORM) {
+        vec4 top = mix(unpack_rgba8(src_words[r0 + x0]), unpack_rgba8(src_words[r0 + x1]), tx);
+        vec4 bot = mix(unpack_rgba8(src_words[r1 + x0]), unpack_rgba8(src_words[r1 + x1]), tx);
+        vec4 c = mix(top, bot, ty);
+        dst_words[dst_row + gx] =
+            pack_unorm(c.r, 255.0) | (pack_unorm(c.g, 255.0) << 8u) |
+            (pack_unorm(c.b, 255.0) << 16u) | (pack_unorm(c.a, 255.0) << 24u);
+    } else if (format == FMT_RGBA8_SRGB) {
+        vec4 top = mix(unpack_rgba8_srgb(src_words[r0 + x0]), unpack_rgba8_srgb(src_words[r0 + x1]), tx);
+        vec4 bot = mix(unpack_rgba8_srgb(src_words[r1 + x0]), unpack_rgba8_srgb(src_words[r1 + x1]), tx);
+        vec4 c = mix(top, bot, ty);
+        dst_words[dst_row + gx] =
+            pack_unorm(linear_to_srgb(c.r), 255.0) |
+            (pack_unorm(linear_to_srgb(c.g), 255.0) << 8u) |
+            (pack_unorm(linear_to_srgb(c.b), 255.0) << 16u) |
+            (pack_unorm(c.a, 255.0) << 24u);
+    } else if (format == FMT_BGR10A2_UNORM || format == FMT_BGR10_XR) {
+        vec4 top = mix(unpack_bgr10a2(src_words[r0 + x0]), unpack_bgr10a2(src_words[r0 + x1]), tx);
+        vec4 bot = mix(unpack_bgr10a2(src_words[r1 + x0]), unpack_bgr10a2(src_words[r1 + x1]), tx);
+        vec4 c = mix(top, bot, ty);
+        uint alpha = format == FMT_BGR10A2_UNORM ? (pack_unorm(c.a, 3.0) << 30u) : 0u;
+        dst_words[dst_row + gx] =
+            pack_unorm(c.r, 1023.0) | (pack_unorm(c.g, 1023.0) << 10u) |
+            (pack_unorm(c.b, 1023.0) << 20u) | alpha;
+    } else if (format == FMT_BGRA10_XR) {
+        vec4 top = mix(load_bgra10_xr(r0 + x0 * 2u), load_bgra10_xr(r0 + x1 * 2u), tx);
+        vec4 bot = mix(load_bgra10_xr(r1 + x0 * 2u), load_bgra10_xr(r1 + x1 * 2u), tx);
+        vec4 c = mix(top, bot, ty);
+        uint base = dst_row + gx * 2u;
+        dst_words[base] = (pack_unorm(c.r, 1023.0) << 6u) | (pack_unorm(c.g, 1023.0) << 22u);
+        dst_words[base + 1u] = (pack_unorm(c.b, 1023.0) << 6u) | (pack_unorm(c.a, 1023.0) << 22u);
+    } else if (format == FMT_RG16_FLOAT) {
+        vec2 top = mix(unpackHalf2x16(src_words[r0 + x0]), unpackHalf2x16(src_words[r0 + x1]), tx);
+        vec2 bot = mix(unpackHalf2x16(src_words[r1 + x0]), unpackHalf2x16(src_words[r1 + x1]), tx);
+        dst_words[dst_row + gx] = packHalf2x16(mix(top, bot, ty));
+    } else if (format == FMT_RGBA16_FLOAT) {
+        vec4 top = mix(load_rgba16f(r0 + x0 * 2u), load_rgba16f(r0 + x1 * 2u), tx);
+        vec4 bot = mix(load_rgba16f(r1 + x0 * 2u), load_rgba16f(r1 + x1 * 2u), tx);
+        vec4 c = mix(top, bot, ty);
+        uint base = dst_row + gx * 2u;
+        dst_words[base] = packHalf2x16(c.xy);
+        dst_words[base + 1u] = packHalf2x16(c.zw);
+    } else if (format == FMT_R32_FLOAT) {
+        float top = mix(uintBitsToFloat(src_words[r0 + x0]), uintBitsToFloat(src_words[r0 + x1]), tx);
+        float bot = mix(uintBitsToFloat(src_words[r1 + x0]), uintBitsToFloat(src_words[r1 + x1]), tx);
+        dst_words[dst_row + gx] = floatBitsToUint(mix(top, bot, ty));
+    } else if (format == FMT_RG32_FLOAT) {
+        vec2 top = mix(load_rg32f(r0 + x0 * 2u), load_rg32f(r0 + x1 * 2u), tx);
+        vec2 bot = mix(load_rg32f(r1 + x0 * 2u), load_rg32f(r1 + x1 * 2u), tx);
+        vec2 c = mix(top, bot, ty);
+        uint base = dst_row + gx * 2u;
+        dst_words[base] = floatBitsToUint(c.x);
+        dst_words[base + 1u] = floatBitsToUint(c.y);
+    } else if (format == FMT_RGBA32_FLOAT) {
+        vec4 top = mix(load_rgba32f(r0 + x0 * 4u), load_rgba32f(r0 + x1 * 4u), tx);
+        vec4 bot = mix(load_rgba32f(r1 + x0 * 4u), load_rgba32f(r1 + x1 * 4u), tx);
+        vec4 c = mix(top, bot, ty);
+        uint base = dst_row + gx * 4u;
+        dst_words[base] = floatBitsToUint(c.r);
+        dst_words[base + 1u] = floatBitsToUint(c.g);
+        dst_words[base + 2u] = floatBitsToUint(c.b);
+        dst_words[base + 3u] = floatBitsToUint(c.a);
+    }
+}
