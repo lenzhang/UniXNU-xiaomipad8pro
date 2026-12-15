@@ -86,7 +86,7 @@ for variant; do
         /^iosurface-formats-refused:/ {
             for (i = 2; i <= NF; i++) {
                 split($i, format, "=")
-                if (format[1] in shipping) exact[format[1]] = format[2]
+                if (format[1] in shipping || format[1] == "overflow") exact[format[1]] = format[2]
             }
         }
         /^direct-failure (first|milestone) reason=creation_texture_refused .* op=newTextureIOSurface / {

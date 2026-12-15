@@ -174,6 +174,7 @@ static const char *callerImage() {
 static void censusForward(id self, SEL _cmd, NSInvocation *inv) {
     Class c = object_getClass(self);
     gCaller = callerImage();
+    const bool iosurfaceTexture = inv.selector == @selector(newTextureWithDescriptor:iosurface:plane:);
     SEL alias = aliasOf(inv.selector);
     for (Class k = c; k; k = class_getSuperclass(k)) {
         auto it = gKinds.find(k);
@@ -192,7 +193,7 @@ static void censusForward(id self, SEL _cmd, NSInvocation *inv) {
             }
             inv.selector = alias;
             [inv invokeWithTarget:self];
-            if (alias == aliasOf(@selector(newTextureWithDescriptor:iosurface:plane:))) {
+            if (iosurfaceTexture) {
                 IOSurfaceRef surface = nullptr;
                 __unsafe_unretained id texture = nil;
                 [inv getArgument:&surface atIndex:3];

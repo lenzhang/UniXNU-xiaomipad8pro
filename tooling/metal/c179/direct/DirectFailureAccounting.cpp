@@ -158,7 +158,13 @@ uint64_t count_key(FailureReason reason, const char* detail, bool& first_reason)
         normalize_cause(key.cause, sizeof(key.cause), token);
     } else {
         const char* message = field(detail, "detail");
-        normalize_cause(key.cause, sizeof(key.cause), message ? message : site ? "" : detail);
+        if (message) {
+            normalize_cause(key.cause, sizeof(key.cause), message);
+        } else if (const char* category = field(detail, "class")) {
+            copy_token(key.cause, sizeof(key.cause), category);
+        } else if (!site) {
+            normalize_cause(key.cause, sizeof(key.cause), detail);
+        }
     }
 
     os_unfair_lock_lock(&gAccounting.key_lock);
@@ -166,7 +172,7 @@ uint64_t count_key(FailureReason reason, const char* detail, bool& first_reason)
     if (reason == FailureReason::creation_texture_refused && !std::strcmp(key.site, "newTextureIOSurface")) {
         char fourcc[5];
         copy_token(fourcc, sizeof(fourcc), field(detail, "fourcc"));
-        if (std::strlen(fourcc) == 4) {
+        if (std::strlen(fourcc) == 4 && std::strcmp(fourcc, "____")) {
             auto* end = gAccounting.surfaces.end();
             auto* row = gAccounting.surfaces.begin();
             while (row != end && row->count && std::strcmp(row->fourcc, fourcc))
