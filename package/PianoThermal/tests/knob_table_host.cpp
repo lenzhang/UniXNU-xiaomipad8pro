@@ -52,11 +52,11 @@ static void checkStates()
 
   static Table defaults(kCpuKnobs);
   const PowerState states[] = {PowerState::acStrong, PowerState::batteryAuto, PowerState::lowPower, PowerState::acStrong};
-  const unsigned expected[] = {0, 1, 1, 0};
+  const unsigned expected[] = {0, 1, 1, 0}, expectedHot[] = {105, 95, 95, 105};
   for (unsigned i = 0; i < 4; ++i) {
     defaults.select(states[i]);
     assert(defaults.effective(launchClamp) == expected[i]);
-    assert(defaults.effective(hot) == 105);
+    assert(defaults.effective(hot) == expectedHot[i]);
   }
 }
 
