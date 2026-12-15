@@ -996,7 +996,10 @@ metallib. Kernels use `piano_direct_translate_linked_air` and
 `PIANO_GPU_CHIP_ID`, uche trap 0 and the A830 ray-tracing flag. Each vertex
 and fragment function uses `gfx_translate_stage_air` and
 `gfx_compile_native_stage` under the neutral single-sample profile. The
-driver supplies zeros of the declared type to each indexed function constant. Visible
+driver supplies zeros of the declared type to each indexed function constant, except
+constant 125 (`MPSMaxBatchSize`), which receives 1: the MPS texture-slot indices derive
+from it, and a zero batch size collapses every slot onto index 0, where the live write
+arg and a live sample then collide. Apps always pass a batch size >= 1. Visible
 function-table entries are recorded as SKIP. Each compile runs in a forked
 child with a 10 s timeout. The TSV records the function's stage, result,
 failing layer and error or, on success, the ir3 size and registers.

@@ -11,7 +11,9 @@
  * gfx_compile_native_stage under the neutral single-sample profile. The
  * graphics front end synthesises the vertex descriptor from the function's
  * stage_in attributes. Both paths specialize declared constants to typed
- * zeros. Each stage runs in a forked child with a 10 second
+ * zeros, except constant 125 (MPSMaxBatchSize), which receives 1: the MPS
+ * texture-slot indices derive from it, and a zero batch size collapses every
+ * slot onto index 0. Each stage runs in a forked child with a 10 second
  * timeout so one bad shader cannot stop the batch.
  * One TSV line is written per function:
  *   metallib  function  stage  result  failing-layer  error  metrics
@@ -112,14 +114,25 @@ struct compile_ctx {
    char metrics[256];
 };
 
+/* Typed zeros for the declared function constants, with one exception:
+ * constant 125 is MPSMaxBatchSize (MTL_FC_INIT_125). The MPS libraries
+ * derive their texture-slot indices from it, so a zero batch size resolves
+ * every slot to index 0: the live write arg plans slot 0 first and each
+ * live sample on the same slot is then refused. Apps always pass a batch
+ * size >= 1, so this declared constant receives the little-endian value 1
+ * (an integer at every declared width) and everything else stays zero. */
+#define k_mps_max_batch_size_index 125
+
 static void collect_zero_constant(void *context, uint32_t index, uint32_t type, size_t size)
 {
    static const uint8_t zero[32] = {0};
+   static uint8_t one[32];
    struct compile_ctx *ctx = context;
    if (ctx->constant_error || size > sizeof(zero)) {
       ctx->constant_error = true;
       return;
    }
+   one[0] = 1; /* static storage: the remaining bytes stay zero */
    if (ctx->constant_count == ctx->constant_capacity) {
       size_t capacity = ctx->constant_capacity ? ctx->constant_capacity * 2 : 8;
       void *values = realloc(ctx->constants, capacity * sizeof(*ctx->constants));
@@ -131,7 +144,8 @@ static void collect_zero_constant(void *context, uint32_t index, uint32_t type, 
       ctx->constant_capacity = capacity;
    }
    ctx->constants[ctx->constant_count++] = (struct piano_direct_function_constant){
-      .index = index, .metal_data_type = type, .bytes = zero, .length = size,
+      .index = index, .metal_data_type = type,
+      .bytes = index == k_mps_max_batch_size_index ? one : zero, .length = size,
    };
 }
 
