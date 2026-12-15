@@ -76,27 +76,122 @@ struct AwdlAction {
 };
 
 struct AwdlTransport {
-  void *ctx;
-  int (*wmi)(void *, const uint8_t *, uint32_t);
-  int (*htt)(void *, const uint8_t *, uint32_t);
+  void *ctx = nullptr;
+  int (*wmi)(void *, const uint8_t *, uint32_t) = nullptr;
+  int (*htt)(void *, const uint8_t *, uint32_t) = nullptr;
+  void (*btCoex)(void *, bool) = nullptr;
 };
 
-// Four independent HTT messages. A busy CE must not lose a partial restore. A new FOREIGN_CHAN
-// restarts the whole sequence, including when firmware reports the same channel again.
+// Bounded Ethernet TX queue for awdl0 data frames (lives on heap inside AwdlControl / AwdlPass, never on stack).
+struct AwdlDataQueue {
+  static constexpr uint32_t kSlots = 16u;
+  static constexpr uint64_t kMaxAgeMs = 700u;
+  struct Entry {
+    uint64_t queuedMs = 0;
+    uint16_t len = 0;
+    uint8_t eth[NW_AWDL_MAX_ETH_FRAME] = {};
+  } entries[kSlots] = {};
+  uint32_t head = 0, count = 0;
+  uint32_t droppedFull = 0, expired = 0;
+
+  bool empty() const { return count == 0; }
+  bool full() const { return count >= kSlots; }
+  void clear() { head = count = 0; }
+
+  bool push(const uint8_t *eth, size_t len, uint64_t nowMs)
+  {
+    if (!eth || len < 14 || len > NW_AWDL_MAX_ETH_FRAME) return false;
+    if (count >= kSlots) {
+      ++droppedFull;
+      return false;
+    }
+    const uint32_t idx = (head + count) % kSlots;
+    entries[idx].queuedMs = nowMs;
+    entries[idx].len = uint16_t(len);
+    memcpy(entries[idx].eth, eth, len);
+    ++count;
+    return true;
+  }
+
+  const Entry &at(uint32_t offset) const { return entries[(head + offset) % kSlots]; }
+
+  void popFront()
+  {
+    if (!count) return;
+    head = (head + 1) % kSlots;
+    --count;
+  }
+
+  void eraseOffset(uint32_t offset)
+  {
+    if (offset >= count) return;
+    for (uint32_t i = offset; i + 1 < count; ++i) {
+      entries[(head + i) % kSlots] = entries[(head + i + 1) % kSlots];
+    }
+    --count;
+  }
+
+  void expireOlderThan(uint64_t nowMs)
+  {
+    while (count) {
+      const Entry &e = entries[head];
+      if (nowMs >= e.queuedMs && nowMs - e.queuedMs > kMaxAgeMs) {
+        popFront();
+        ++expired;
+      } else {
+        break;
+      }
+    }
+  }
+};
+
+// Lightweight 16-slot (sa, seq_ctrl) retry dedup for 802.11 AWDL Data RX frames to awdl0.
+struct AwdlDataRxDedup {
+  static constexpr uint32_t kSlots = 16u;
+  struct Entry {
+    uint8_t sa[6] = {};
+    uint16_t seqCtrl = 0;
+    bool valid = false;
+  } slot[kSlots] = {};
+  uint32_t cursor = 0;
+
+  void reset()
+  {
+    for (auto &e : slot) e = {};
+    cursor = 0;
+  }
+
+  bool isDuplicate(const uint8_t sa[6], uint16_t seqCtrl)
+  {
+    for (uint32_t i = 0; i < kSlots; ++i) {
+      if (slot[i].valid && slot[i].seqCtrl == seqCtrl && memcmp(slot[i].sa, sa, 6) == 0) return true;
+    }
+    memcpy(slot[cursor].sa, sa, 6);
+    slot[cursor].seqCtrl = seqCtrl;
+    slot[cursor].valid = true;
+    cursor = (cursor + 1) % kSlots;
+    return false;
+  }
+};
+
+// Four independent HTT messages (2 radio buffer rings + 2 monitor status rings). A busy CE must not lose a partial
+// restore. A new FOREIGN_CHAN restarts the whole sequence, including when firmware reports the same channel again.
 struct AwdlSelection {
   static constexpr unsigned total = 2 * kRxRadios;
   unsigned next = total;
-  bool action = false;
+  HttRxSelMode mode = kHttRxModeNormal;
   bool pending() const { return next != total; }
-  void request(bool on) { action = on; next = 0; }
+  bool active() const { return mode != kHttRxModeNormal; }
+  void request(HttRxSelMode m) { mode = m; next = 0; }
+  void request(bool on) { request(on ? kHttRxModeAwdlAction : kHttRxModeNormal); }
 
   void send(const AwdlTransport &io)
   {
     while (pending()) {
       uint8_t cmd[kHttRxSelectionWords * 4];
       const uint32_t n = next < kRxRadios
-        ? httBuildRxSelectionForMode(cmd, sizeof cmd, next, action ? kHttRxModeAwdlAction : kHttRxModeNormal, !action)
-        : httBuildMonStatusSelection(cmd, sizeof cmd, next - kRxRadios, action);
+        ? httBuildRxSelectionForMode(cmd, sizeof cmd, next, mode, mode == kHttRxModeNormal)
+        : httBuildMonStatusSelectionForMode(cmd, sizeof cmd, next - kRxRadios, mode);
       if (io.htt(io.ctx, cmd, n) != 1) break;
       ++next;
     }
@@ -105,12 +200,14 @@ struct AwdlSelection {
 
 struct AwdlEngine {
   static constexpr uint8_t device = 1;
-  static_assert(kWmiCfgNumVdevs > device && NW_AWDL_MAX_FRAME_LEN <= kAwdlMgmtTxSlotBytes);
+  static_assert(kWmiCfgNumVdevs > device && NW_AWDL_MAX_FRAME_LEN <= kAwdlMgmtTxSlotBytes &&
+                NW_AWDL_MAX_DOT11_DATA_FRAME <= kAwdlDataTxSlotBytes);
   struct Slot {
     uint8_t *va;
     uint64_t bus;
     uint32_t desc;   // nonzero until the matching completion, even across ROC and vdev deletion
   } tx[kAwdlMgmtTxSlots] = {};
+  Slot dataTx[kAwdlDataTxSlots] = {};
   AwdlTransport io = {};
   AwdlSelection selection;
   nw_roc_engine roc = {};
@@ -118,24 +215,42 @@ struct AwdlEngine {
   nw_awdl_proto proto = {};
   nw_awdl_rx_ring rx = {};
   AwdlAction action;
+  AwdlDataQueue dataQueue;
+  AwdlDataRxDedup dataRxDedup;
+  uint8_t decapBuf[NW_AWDL_MAX_ETH_FRAME] = {};
   DpAwdlMoStats mo;
   WmiScanRequest scan;
   uint8_t command[256] = {};
-  uint32_t chains = 0, serial = 0, electionId = 0;
-  uint64_t settleUntil = 0, nextSlot = 0, cancelUntil = 0;
-  bool deleting = false, stopPending = false;
+  uint32_t chains = 0, serial = 0, dataSerial = 0, electionId = 0;
+  uint8_t offchanServices = 0;
+  uint64_t settleUntil = 0, nextSlot = 0, cancelUntil = 0, monitorLastActiveMs = 0;
+  uint32_t txOffchanData = 0, txOffchanFallback = 0, txOffchanCompletions = 0, txOffchanOk = 0, txOffchanErrors = 0;
+  uint32_t rxDataOther = 0, rxDataDedup = 0;
+  bool deleting = false, stopPending = false, ch6CoexActive = false, staConnected = false;
+  uint32_t staHomeFreq = 0;
   bool present() const { return nw_vdev_get(&vdevs, device) != nullptr; }
   bool idle() const { return roc.state == NW_ROC_IDLE && !selection.pending(); }
   bool quiet() const { return idle() && !present(); }
-  bool ready() const { return roc.state == NW_ROC_ON_CHANNEL && selection.action && !selection.pending(); }
+  bool ready() const { return roc.state == NW_ROC_ON_CHANNEL && selection.active() && !selection.pending(); }
+  bool en0ReinjectActive() const { return selection.active() || selection.pending(); }
+  bool en0DedupActive(uint64_t nowMs) const
+  {
+    return en0ReinjectActive() ||
+           (monitorLastActiveMs && nowMs >= monitorLastActiveMs && nowMs - monitorLastActiveMs <= DpRxDedup::kWindowMs);
+  }
 
-  bool begin(AwdlTransport transport, const uint8_t *primary, uint32_t streams, Arena &arena)
+  bool begin(AwdlTransport transport, const uint8_t *primary, uint32_t streams, Arena &arena, uint8_t offchanSvc = 0)
   {
     if (nw_vdev_table_init(&vdevs, primary, kWmiPdevIdSoc)) return false;
     io = transport;
     chains = streams;
+    offchanServices = offchanSvc;
     for (auto &s : tx) {
       s.va = arenaAlloc(arena, kAwdlMgmtTxSlotBytes, &s.bus);
+      if (!s.va) return false;
+    }
+    for (auto &s : dataTx) {
+      s.va = arenaAlloc(arena, kAwdlDataTxSlotBytes, &s.bus);
       if (!s.va) return false;
     }
     const nw_roc_ops ops = {startScan, stopScan, nullptr, nullptr};
@@ -143,6 +258,29 @@ struct AwdlEngine {
     nw_awdl_rx_ring_init(&rx, nullptr, nullptr);
     nw_awdl_rx_hook_bind(&rx);
     return true;
+  }
+
+  void updateBtCoex(bool active)
+  {
+    if (active == ch6CoexActive) return;
+    ch6CoexActive = active;
+    if (io.btCoex) io.btCoex(io.ctx, ch6CoexActive);
+  }
+
+  HttRxSelMode desiredSelectionMode(uint64_t nowMs) const
+  {
+    if (roc.state != NW_ROC_ON_CHANNEL) return kHttRxModeNormal;
+    if (proto.peer_count > 0 || nw_awdl_proto_is_escalated(&proto, nowMs) || !dataQueue.empty())
+      return kHttRxModeAwdlData;
+    return kHttRxModeAwdlAction;
+  }
+
+  // Enqueue one outbound 802.3 frame from awdl0; immediately triggers 5 GHz escalation when matched.
+  bool enqueueData(const uint8_t *eth, size_t len, uint64_t nowMs)
+  {
+    if (!proto.enabled || !eth || len < 14 || len > NW_AWDL_MAX_ETH_FRAME) return false;
+    nw_awdl_proto_note_tx_eth(&proto, eth, len, nowMs);
+    return dataQueue.push(eth, len, nowMs);
   }
 
   // Called under the settings lock. This never touches the transport or the IOUC sink.
@@ -154,11 +292,15 @@ struct AwdlEngine {
       memcpy(proto.hostname, "piano", 6);
       nw_awdl_proto_set_enabled(&proto, true, s.mode, now);
       nw_awdl_rx_ring_flush(&rx);
+      dataQueue.clear();
+      dataRxDedup.reset();
       nextSlot = 0;
     }
     if (!s.enabled && proto.enabled) {
       nw_awdl_proto_set_enabled(&proto, false, 0, now);
       nw_awdl_rx_ring_flush(&rx);
+      dataQueue.clear();
+      dataRxDedup.reset();
       action.bytes = 0;
     }
     nw_awdl_rx_ring_set_enabled(&rx, proto.enabled);
@@ -194,7 +336,7 @@ struct AwdlEngine {
     r.dwellPassiveMs = r.dwellActiveMs = d->dwell_ms;
     r.minRestMs = 0;
     r.maxScanTimeMs = d->dwell_ms + 32;
-    r.extraFlags = kWmiScanFlagPromisc | kWmiScanFlagOffchanMgmtTx;
+    r.extraFlags = kWmiScanFlagPromisc | kWmiScanFlagOffchanMgmtTx | kWmiScanFlagOffchanDataTx;
     r.extraEventMask = kWmiScanEvForeignChannelExit | kWmiScanEvStartFailed | kWmiScanEvPreempted;
     WmiWriter w;
     return a.sendWmi(wmiBuildStartScan(w, a.command, sizeof a.command, r, d->freq_mhz)) ? 0 : -1;
@@ -203,12 +345,13 @@ struct AwdlEngine {
   {
     auto &a = *static_cast<AwdlEngine *>(ctx);
     a.stopPending = true;
-    a.selection.request(false);
+    a.selection.request(kHttRxModeNormal);
     return 0;
   }
 
   void serviceExit(uint64_t now)
   {
+    if (selection.active() || selection.pending()) monitorLastActiveMs = now;
     selection.send(io);
     if (roc.state != NW_ROC_CANCELLING) return;
     if (stopPending) {
@@ -227,7 +370,7 @@ struct AwdlEngine {
     if (roc.state == NW_ROC_IDLE) return;
     // Firmware can reset both rings as it switches home, after an eager host-side cancel.
     // The terminal event (or its timeout) therefore starts a fresh restore even while cancelling.
-    selection.request(false);
+    selection.request(kHttRxModeNormal);
     nw_roc_on_scan_complete(&roc, error);
     cancelUntil = 0;
     stopPending = false;
@@ -245,10 +388,12 @@ struct AwdlEngine {
   {
     if (roc.state == NW_ROC_IDLE || e.scanId != scan.scanId) return;
     if (e.type & (kWmiScanEvCompleted | kWmiScanEvDequeued | kWmiScanEvStartFailed | kWmiScanEvPreempted)) {
+      monitorLastActiveMs = now;
       complete(!wmiScanCompleted(e));
     } else if (e.type & (kWmiScanEvForeignChannelExit | kWmiScanEvBssChannel)) {
+      monitorLastActiveMs = now;
       if (roc.state == NW_ROC_CANCELLING) {
-        selection.request(false);
+        selection.request(kHttRxModeNormal);
         serviceExit(now);
       } else if (roc.state == NW_ROC_ON_CHANNEL || (e.type & kWmiScanEvForeignChannelExit)) {
         preempt(NW_ROC_END_EXPIRED, now);
@@ -258,7 +403,8 @@ struct AwdlEngine {
         nw_roc_on_foreign_chan(&roc, e.freq, now);
         mo.lastRssiDbm = DpAwdlMoStats{}.lastRssiDbm;
       }
-      selection.request(roc.state == NW_ROC_ON_CHANNEL);
+      selection.request(desiredSelectionMode(now));
+      monitorLastActiveMs = now;
       selection.send(io);
     }
   }
@@ -268,6 +414,34 @@ struct AwdlEngine {
     // RAW RXDMA includes FCS. Native-WiFi and WMI supply the unpadded management frame.
     if (raw && length >= 4) length -= 4;
     return proto.enabled && nw_awdl_mgmt_rx_hook(frame, length, freq, rssi, us);
+  }
+
+  // RAW or Native-WiFi 802.11 AWDL Data frame -> 802.3 Ethernet decap -> escalation check -> awdl0 RX callback.
+  bool receiveData(const uint8_t *frame, uint32_t length, bool raw, uint64_t us, const pw_awdl_events &events)
+  {
+    if (!proto.enabled || !frame) return false;
+    if (raw && length >= 4) length -= 4;
+    size_t ethLen = 0;
+    if (nw_awdl_data_decap(frame, length, decapBuf, sizeof decapBuf, &ethLen) != 0) {
+      ++proto.stats.rx_data_dropped;
+      return false;
+    }
+    // Drop our own transmitted frames echoed back by the monitor path.
+    if (memcmp(decapBuf + 6, proto.self_mac, 6) == 0) return false;
+    // Drop unicast frames addressed to other AWDL stations.
+    if ((decapBuf[0] & 1u) == 0 && memcmp(decapBuf, proto.self_mac, 6) != 0) {
+      ++rxDataOther;
+      return false;
+    }
+    const uint16_t seqCtrl = uint16_t(frame[22] | (uint16_t(frame[23]) << 8));
+    if (dataRxDedup.isDuplicate(decapBuf + 6, seqCtrl)) {
+      ++rxDataDedup;
+      return false;
+    }
+    nw_awdl_proto_note_rx_eth(&proto, decapBuf, ethLen, us / 1000);
+    ++proto.stats.rx_data;
+    if (events.data_rx) events.data_rx(events.ctx, decapBuf, ethLen);
+    return true;
   }
 
   bool event(uint32_t id, const uint8_t *p, uint32_t n, uint64_t us)
@@ -289,6 +463,16 @@ struct AwdlEngine {
       MgmtTxComplete c;
       if (!assocParseMgmtTxComplete(c, p, n) || (c.descId & kAwdlDescMask) != kAwdlDescBase) return false;
       for (auto &s : tx) if (s.desc == c.descId) s.desc = 0;
+      for (auto &s : dataTx) if (s.desc == c.descId) s.desc = 0;
+      return true;
+    }
+    if (id == kWmiEvtOffchanDataTxCompletion) {
+      MgmtTxComplete c;
+      if (!assocParseOffchanDataTxComplete(c, p, n) || (c.descId & kAwdlDescMask) != kAwdlDescBase) return false;
+      ++txOffchanCompletions;
+      if (c.status == kWmiMgmtTxStatusOk) ++txOffchanOk;
+      else ++txOffchanErrors;
+      for (auto &s : dataTx) if (s.desc == c.descId) s.desc = 0;
       return true;
     }
     if (id != kWmiEvtMgmtRx || !proto.enabled) return false;
@@ -335,10 +519,13 @@ struct AwdlEngine {
 
   void shutdown(uint64_t now)
   {
+    updateBtCoex(false);
     if (proto.enabled) {
       nw_awdl_proto_set_enabled(&proto, false, 0, now);
       nw_awdl_rx_ring_set_enabled(&rx, false);
       nw_awdl_rx_ring_flush(&rx);
+      dataQueue.clear();
+      dataRxDedup.reset();
       action.bytes = 0;
     }
     if (!preempt(NW_ROC_END_PREEMPT_SLEEP, now) || !present()) return;
@@ -369,7 +556,7 @@ struct AwdlEngine {
     MgmtTx m;
     m.vdevId = device;
     // Include the slot in the ID so a lost completion cannot collide with another slot after serial wrap.
-    m.descId = kAwdlDescBase | ((serial++ * kAwdlMgmtTxSlots + i) & ~kAwdlDescMask);
+    m.descId = kAwdlDescBase + ((serial++ * kAwdlMgmtTxSlots + i) % kAwdlMgmtDescCount);
     m.freq = roc.target_freq_mhz;
     m.frame = s.va;
     m.bus = s.bus;
@@ -386,9 +573,66 @@ struct AwdlEngine {
     return true;
   }
 
+  // Drain up to 4 ready Ethernet frames per turn into the 16-slot AWDL Data TX DMA pool.
+  // Unicast Data uses WMI_OFFCHAN_DATA_TX_SEND_CMDID when firmware advertises offchan WMI support;
+  // multicast/broadcast Data (and fallback when firmware lacks offchan bits) uses WMI_MGMT_TX_SEND_CMDID.
+  uint32_t transmitData(uint64_t us)
+  {
+    const uint64_t now = us / 1000;
+    dataQueue.expireOlderThan(now);
+    uint32_t sent = 0;
+    while (sent < 4 && !dataQueue.empty()) {
+      unsigned slotIdx = 0;
+      while (slotIdx < kAwdlDataTxSlots && dataTx[slotIdx].desc) ++slotIdx;
+      if (slotIdx == kAwdlDataTxSlots) break;
+      // Pick the first queued frame whose destination is ready on the active ROC channel.
+      uint32_t qOff = dataQueue.count;
+      for (uint32_t k = 0; k < dataQueue.count; ++k) {
+        const auto &cand = dataQueue.at(k);
+        if (nw_awdl_proto_peer_ready_on_chan(&proto, cand.eth, roc.target_freq_mhz, us)) {
+          qOff = k;
+          break;
+        }
+      }
+      if (qOff == dataQueue.count) break;
+      const auto &entry = dataQueue.at(qOff);
+      Slot &s = dataTx[slotIdx];
+      const uint16_t prevSeq = proto.data_seq;
+      const uint32_t prevTxData = proto.stats.tx_data;
+      size_t n = 0;
+      if (nw_awdl_data_encap(&proto, entry.eth, entry.len, s.va, kAwdlDataTxSlotBytes, &n) != 0) {
+        dataQueue.eraseOffset(qOff);
+        continue;
+      }
+      MgmtTx m;
+      m.vdevId = device;
+      m.descId = kAwdlDataDescBase + ((dataSerial++ * kAwdlDataTxSlots + slotIdx) % kAwdlDataDescCount);
+      m.freq = roc.target_freq_mhz;
+      m.frame = s.va;
+      m.bus = s.bus;
+      m.bytes = uint32_t(n);
+      const bool unicast = (entry.eth[0] & 1u) == 0;
+      const bool useOffchan = unicast && offchanServices != 0;
+      WmiWriter w;
+      const uint32_t cmdBytes = useOffchan ? assocBuildOffchanDataTx(w, command, sizeof command, m)
+                                           : assocBuildMgmtTx(w, command, sizeof command, m);
+      if (!sendWmi(cmdBytes)) {
+        proto.data_seq = prevSeq;
+        proto.stats.tx_data = prevTxData;
+        break;
+      }
+      s.desc = m.descId;
+      if (useOffchan) ++txOffchanData;
+      else if (unicast) ++txOffchanFallback;
+      dataQueue.eraseOffset(qOff);
+      ++sent;
+    }
+    return sent;
+  }
+
   static bool permitted(uint32_t freq, const ChanList &channels)
   {
-    if (!nw_awdl_is_social_channel(freq)) return false;
+    if (!nw_awdl_is_supported_channel(freq)) return false;
     for (uint32_t i = 0; i < channels.count; ++i)
       if (channels.entry[i].freq == freq)
         return !(channels.entry[i].info & (kWmiChanInfoPassive | kWmiChanInfoDfs));
@@ -398,13 +642,21 @@ struct AwdlEngine {
   void turn(const nw_sta_coex_state &sta, const ChanList &channels, uint64_t us, uint32_t settleMs)
   {
     const uint64_t now = us / 1000;
+    staConnected = sta.connected;
+    staHomeFreq = sta.home_freq_mhz;
     if (!proto.enabled || !sta.radio_enabled || sta.sleeping) {
       shutdown(now);
       return;
     }
     nw_awdl_proto_expire_peers(&proto, now);
+    dataQueue.expireOlderThan(now);
     nw_vdev_set_primary_state(&vdevs, sta.connected, sta.home_freq_mhz);
-    if (!nw_p2p_sta_coex_allows_roc(&sta) || sta.high_throughput || sta.bulk_throughput) {
+    const bool escalated = nw_awdl_proto_is_escalated(&proto, now);
+    const uint32_t freq = nw_awdl_proto_slot_freq_mhz(&proto, nw_awdl_proto_slot_at(&proto, us), now);
+    proto.current_slot_freq_mhz = freq;
+    updateBtCoex(nw_awdl_proto_ch6_active(&proto, now));
+    if (!nw_p2p_sta_coex_allows_roc(&sta) || sta.high_throughput ||
+        (sta.bulk_throughput && !escalated && dataQueue.empty())) {
       preempt(sta.scanning ? NW_ROC_END_PREEMPT_SCAN : NW_ROC_END_PREEMPT_ROAM, now);
       return;
     }
@@ -412,15 +664,23 @@ struct AwdlEngine {
     serviceExit(now);
     if (deleting) return;
     if (!present() && !create(sta, now, settleMs)) return;
-    const uint32_t freq = nw_awdl_proto_slot_freq_mhz(&proto, nw_awdl_proto_slot_at(&proto, us), now);
     const uint32_t left = nw_awdl_proto_slot_remaining_ms(&proto, us);
     if (!permitted(freq, channels) || (roc.state != NW_ROC_IDLE && freq != roc.target_freq_mhz)) {
       preempt(NW_ROC_END_EXPIRED, now);
       return;
     }
+    // If peer/escalation/data state upgraded mid-ROC while on channel, arm Mode 2 (MO Action+Data) immediately.
+    if (roc.state == NW_ROC_ON_CHANNEL && !selection.pending()) {
+      const HttRxSelMode want = desiredSelectionMode(now);
+      if (want != selection.mode) {
+        selection.request(want);
+        monitorLastActiveMs = now;
+        selection.send(io);
+      }
+    }
     if (idle() && now >= settleUntil && now >= nextSlot && left >= NW_ROC_MIN_DWELL_MS) {
-      // One passive visit per 64 TU slot. Shorter visits when the station has recent interactive traffic.
-      const uint32_t limit = sta.sta_active ? 16 : 56;
+      // One passive visit per 64 TU slot. Shorter visits when the station has recent interactive traffic and AWDL is idle.
+      const uint32_t limit = (sta.sta_active && !escalated && dataQueue.empty()) ? 16 : 56;
       uint64_t cookie;
       if (!nw_roc_request(&roc, &vdevs, &sta, device, freq, left < limit ? left : limit, now, &cookie)) {
         nextSlot = now + left;
@@ -432,6 +692,7 @@ struct AwdlEngine {
     if (!proto.last_psf_ms || now >= proto.last_psf_ms + NW_AWDL_PSF_PERIOD_MS) transmit(psf, us);
     if (!proto.last_mif_ms || now >= proto.last_mif_ms + NW_AWDL_MIF_PERIOD_MS) transmit(mif, us);
     if (action.bytes && (!action.freq || action.freq == freq)) transmit(peer, us);
+    if (!dataQueue.empty()) transmitData(us);
   }
 
   uint32_t waitMs(uint32_t normal, uint64_t us) const
@@ -449,11 +710,15 @@ struct AwdlEngine {
   {
     memset(&out, 0, sizeof out);
     if (!proto.enabled) return;
+    const bool escalated = nw_awdl_proto_is_escalated(&proto, now);
     out.enabled = 1;
+    out.escalated = escalated ? 1u : 0u;
+    out.ch6_active = ch6CoexActive ? 1u : 0u;
+    out.offchan_services = offchanServices;
     out.current_freq_mhz = ready() ? roc.target_freq_mhz : 0;
     out.is_master = nw_awdl_proto_is_master(&proto);
     memcpy(out.master_mac, proto.election.master_addr, 6);
-    memcpy(out.chanseq, proto.idle_chanseq, sizeof out.chanseq);
+    memcpy(out.chanseq, escalated ? proto.active_chanseq : proto.idle_chanseq, sizeof out.chanseq);
     out.self_metric = proto.election.self_metric;
     out.master_metric = proto.election.master_metric;
     out.master_counter = proto.election.master_counter;
@@ -462,7 +727,13 @@ struct AwdlEngine {
     out.tx_mif = proto.stats.tx_mif;
     out.rx_psf = proto.stats.rx_psf;
     out.rx_mif = proto.stats.rx_mif;
-    out.rx_dropped = rx.stats.rx_malformed + rx.stats.rx_dropped_full;
+    out.tx_data = proto.stats.tx_data;
+    out.rx_data = proto.stats.rx_data;
+    out.rx_dropped = rx.stats.rx_malformed + rx.stats.rx_dropped_full + proto.stats.rx_data_dropped;
+    out.tx_offchan_data = txOffchanData;
+    out.tx_offchan_fallback = txOffchanFallback;
+    out.tx_offchan_completions = txOffchanCompletions;
+    out.rx_data_dedup = rxDataDedup;
     static_assert(PW_AWDL_MAX_PEERS == NW_AWDL_MAX_PEERS);
     for (auto &p : proto.peers) if (p.in_use) {
       auto &peer = out.peers[out.peer_count++];

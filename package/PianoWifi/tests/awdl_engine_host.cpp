@@ -4,6 +4,7 @@
 #include "WifiAwdlCore.h"
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <vector>
 
 using namespace pianowifi;
@@ -14,7 +15,7 @@ constexpr uint8_t other[] = {2, 6, 7, 8, 9, 10};
 constexpr uint64_t start = 1000000;
 
 struct Fixture {
-  alignas(2048) uint8_t window[16384] = {};
+  alignas(2048) uint8_t window[65536] = {};
   AwdlEngine e;
   AwdlSettings settings;
   ChanList channels;
@@ -22,16 +23,17 @@ struct Fixture {
   sheng_awdl_ioctl_state state;
   sheng_awdl_ops ops = {};
   std::vector<Bytes> wmi, htt;
+  std::vector<bool> btCoexEvents;
   bool wmiBusy = false;
   int httCredits = -1;
 
-  Fixture()
+  explicit Fixture(uint8_t offchanSvc = kWmiOffchanSvcTxWmi | kWmiOffchanSvcDataTid)
   {
     Arena arena;
     arenaInit(arena, window, 0x4000000u, sizeof window);
-    CHECK(e.begin({this, sendWmi, sendHtt}, primary, 2, arena));
+    CHECK(e.begin({this, sendWmi, sendHtt, onBtCoex}, primary, 2, arena, offchanSvc));
     sta.radio_enabled = true;
-    for (auto f : {2437, 5220, 5745}) channels.entry[channels.count++].freq = f;
+    for (auto f : {2437, 5180, 5220, 5745}) channels.entry[channels.count++].freq = f;
     sheng_awdl_state_init(&state, primary);
     ops.ctx = &settings;
     ops.configure = [](void *p, int on, uint32_t mode, const uint8_t *mac) {
@@ -56,6 +58,10 @@ struct Fixture {
     if (f.httCredits > 0) --f.httCredits;
     f.htt.emplace_back(msg, msg + n);
     return 1;
+  }
+  static void onBtCoex(void *p, bool active)
+  {
+    static_cast<Fixture *>(p)->btCoexEvents.push_back(active);
   }
   void set(int type, void *data, uint32_t n)
   {
@@ -89,12 +95,12 @@ struct Fixture {
     CHECK(e.roc.state == NW_ROC_STARTING && e.roc.dwell_ms == 56);
     CHECK(wmiGet(wmi[0].data(), 0) == kWmiCmdVdevCreate && wmiGet(wmi[0].data(), 2) == 1);
     CHECK(wmiGet(wmi[0].data(), 3) == 2 && wmiGet(wmi[0].data(), 4) == 1);
-    CHECK(wmiGet(wmi[1].data(), 0) == kWmiCmdStartScan && wmiGet(wmi[1].data(), 16) == 0x2111);
+    CHECK(wmiGet(wmi[1].data(), 0) == kWmiCmdStartScan && wmiGet(wmi[1].data(), 16) == 0x6111);
     scan(kWmiScanEvForeignChannel);
   }
   void restored()
   {
-    CHECK(!e.selection.pending() && !e.selection.action && htt.size() >= 4);
+    CHECK(!e.selection.pending() && !e.selection.active() && htt.size() >= 4);
     for (unsigned i = 0; i < 4; ++i) {
       const Bytes &m = htt[htt.size() - 4 + i];
       CHECK(m.size() == 72 && !(wmiGet(m.data(), 0) & (1u << 28)) && !wmiGet(m.data(), 3));
@@ -233,10 +239,10 @@ static void exits()
   f.turn(1000);
   CHECK(f.wmi.empty());
   f.sta.scanning = false;
-  f.channels.entry[1].info = kWmiChanInfoPassive;
+  f.channels.entry[2].info = kWmiChanInfoPassive;
   f.turn(1000);
   CHECK(f.e.idle());
-  f.channels.entry[1].info = 0;
+  f.channels.entry[2].info = 0;
   f.turn(1001);
   CHECK(f.e.roc.state == NW_ROC_STARTING && f.e.waitMs(20,start) <= 4);
   f.turn(1090);
@@ -381,6 +387,262 @@ static void reception()
   CHECK(f.e.action.put(other,0,frame,1504) < 0);
   CHECK(f.settings.setServices(frame,2049) < 0);
 }
+
+static Bytes makeIpv6Tcp(const uint8_t dst[6], const uint8_t src[6], uint16_t sport, uint16_t dport,
+                         uint8_t flags, size_t payloadLen = 0)
+{
+  Bytes eth(14 + 40 + 20 + payloadLen, 0);
+  memcpy(eth.data(), dst, 6);
+  memcpy(eth.data() + 6, src, 6);
+  eth[12] = 0x86; eth[13] = 0xdd;
+  eth[14] = 0x60;
+  const uint16_t ipLen = uint16_t(20 + payloadLen);
+  eth[18] = uint8_t(ipLen >> 8); eth[19] = uint8_t(ipLen);
+  eth[20] = 6; eth[21] = 64;
+  uint8_t *tcp = eth.data() + 54;
+  tcp[0] = uint8_t(sport >> 8); tcp[1] = uint8_t(sport);
+  tcp[2] = uint8_t(dport >> 8); tcp[3] = uint8_t(dport);
+  tcp[12] = 0x50; tcp[13] = flags;
+  for (size_t i = 0; i < payloadLen; ++i) tcp[20 + i] = uint8_t(i ^ 0x5a);
+  return eth;
+}
+
+static Bytes makeIpv6Udp(const uint8_t dst[6], const uint8_t src[6], uint16_t sport, uint16_t dport,
+                         size_t payloadLen, uint8_t firstByte = 0x11)
+{
+  Bytes eth(14 + 40 + 8 + payloadLen, 0);
+  memcpy(eth.data(), dst, 6);
+  memcpy(eth.data() + 6, src, 6);
+  eth[12] = 0x86; eth[13] = 0xdd;
+  eth[14] = 0x60;
+  const uint16_t ipLen = uint16_t(8 + payloadLen);
+  eth[18] = uint8_t(ipLen >> 8); eth[19] = uint8_t(ipLen);
+  eth[20] = 17; eth[21] = 64;
+  uint8_t *udp = eth.data() + 54;
+  udp[0] = uint8_t(sport >> 8); udp[1] = uint8_t(sport);
+  udp[2] = uint8_t(dport >> 8); udp[3] = uint8_t(dport);
+  udp[4] = uint8_t(ipLen >> 8); udp[5] = uint8_t(ipLen);
+  if (payloadLen) udp[8] = firstByte;
+  return eth;
+}
+
+static void offchanDataTx()
+{
+  // 1. Unicast Data uses WMI_OFFCHAN_DATA_TX_SEND_CMDID (tag 0x283), multicast uses WMI_MGMT_TX_SEND_CMDID (tag 0x1a6).
+  {
+    auto f = std::make_unique<Fixture>(kWmiOffchanSvcTxWmi | kWmiOffchanSvcDataTid);
+    f->enable();
+    f->ready();
+    const Bytes uc = makeIpv6Tcp(other, f->state.mac, 49152, 8770, 0x02 /* SYN */, 16);
+    const uint8_t mcast[6] = {0x33, 0x33, 0x00, 0x00, 0x00, 0xfb};
+    const Bytes mc = makeIpv6Udp(mcast, f->state.mac, 5353, 5353, 24);
+    CHECK(f->e.enqueueData(uc.data(), uc.size(), 1002));
+    CHECK(f->e.enqueueData(mc.data(), mc.size(), 1002));
+    CHECK(nw_awdl_proto_is_escalated(&f->e.proto, 1002));
+    const size_t wmiBefore = f->wmi.size();
+    const size_t httBefore = f->htt.size();
+    f->turn(1002);
+    // Mid-ROC upgrade to Mode 2 (MO Action + MO/MD Data) happens immediately on escalation/data.
+    CHECK(f->e.selection.mode == kHttRxModeAwdlData && f->htt.size() == httBefore + 4);
+    CHECK((wmiGet(f->htt[httBefore].data(), 5) & kHttRxSelDataAwdlMoMd) == kHttRxSelDataAwdlMoMd);
+    // PSF + MIF + unicast offchan data + multicast mgmt data.
+    uint32_t sawOffchan = 0, sawMcastData = 0;
+    uint32_t offDesc = 0, mcDesc = 0;
+    for (size_t i = wmiBefore; i < f->wmi.size(); ++i) {
+      const auto &cmd = f->wmi[i];
+      const uint32_t id = wmiGet(cmd.data(), 0);
+      const uint32_t tag = wmiGet(cmd.data(), 1) >> kWmiTlvTagShift;
+      const uint8_t *m = cmd.data() + 8;
+      if (id == kWmiCmdOffchanDataTxSend) {
+        CHECK(tag == kWmiTagOffchanDataTxSendCmd && wmiGet(m, 0) == 1 && wmiGet(m, 2) == f->e.roc.target_freq_mhz);
+        offDesc = wmiGet(m, 1);
+        CHECK(offDesc >= kAwdlDataDescBase && offDesc < kAwdlDataDescBase + kAwdlDataDescCount);
+        const uint32_t flen = wmiGet(m, 5);
+        CHECK(flen == NW_IEEE80211_HDR_LEN + NW_AWDL_LLC_LEN + NW_AWDL_DATA_SUBHDR_LEN + uc.size() - 14);
+        CHECK(wmiGet(m, 6) == kWmiMgmtTxInlineMax);
+        const uint8_t *dot11 = cmd.data() + 44;
+        const uint8_t appleLlc[8] = {0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00};
+        CHECK(dot11[0] == 0x08 && !memcmp(dot11 + 4, other, 6) && !memcmp(dot11 + 16, kShengAwdlBssid, 6));
+        CHECK(!memcmp(dot11 + 24, appleLlc, 8) && dot11[32] == 0x03 && dot11[33] == 0x04);
+        CHECK(dot11[38] == 0x86 && dot11[39] == 0xdd);
+        ++sawOffchan;
+      } else if (id == kWmiCmdMgmtTxSend && wmiGet(m, 1) >= kAwdlDataDescBase) {
+        mcDesc = wmiGet(m, 1);
+        CHECK(tag == kWmiTagMgmtTxSendCmd);
+        ++sawMcastData;
+      }
+    }
+    CHECK(sawOffchan == 1 && sawMcastData == 1 && f->e.txOffchanData == 1 && f->e.txOffchanFallback == 0);
+    // Complete offchan unicast on kWmiEvtOffchanDataTxCompletion and multicast on kWmiEvtMgmtTxCompletion.
+    uint32_t offDone[4] = {(kWmiTagOffchanDataTxComplEvent << 16) | 12, offDesc, 0, 0};
+    CHECK(f->e.event(kWmiEvtOffchanDataTxCompletion, reinterpret_cast<uint8_t *>(offDone), sizeof offDone, 1003000));
+    CHECK(f->e.txOffchanCompletions == 1 && f->e.txOffchanOk == 1);
+    uint32_t mcDone[4] = {(kWmiTagMgmtTxComplEvent << 16) | 12, mcDesc, 0, 0};
+    CHECK(f->e.event(kWmiEvtMgmtTxCompletion, reinterpret_cast<uint8_t *>(mcDone), sizeof mcDone, 1003000));
+    for (auto &s : f->e.dataTx) CHECK(!s.desc);
+  }
+
+  // 2. Fallback when firmware lacks offchan service bits (0): unicast Data falls back to WMI_MGMT_TX and is counted.
+  {
+    auto f = std::make_unique<Fixture>(0);
+    f->enable();
+    f->ready();
+    const Bytes uc = makeIpv6Tcp(other, f->state.mac, 49152, 8770, 0x02, 8);
+    CHECK(f->e.enqueueData(uc.data(), uc.size(), 1002));
+    f->turn(1002);
+    CHECK(f->e.txOffchanData == 0 && f->e.txOffchanFallback == 1 && f->e.proto.stats.tx_data == 1);
+  }
+
+  // 3. Peer channel readiness + stale expiry + WMI backpressure rollback.
+  {
+    auto f = std::make_unique<Fixture>(kWmiOffchanSvcTxWmi);
+    f->enable();
+    // Register peer whose chanseq puts ch 149 (not 44) in every slot, while our slot 0 is ch 44 (5220).
+    f->e.proto.peers[0].in_use = true;
+    memcpy(f->e.proto.peers[0].mac, other, 6);
+    f->e.proto.peers[0].has_chanseq = true;
+    f->e.proto.peers[0].last_seen_ms = 1000;
+    memset(f->e.proto.peers[0].chanseq, 149, NW_AWDL_CHANSEQ_LEN);
+    f->e.proto.peer_count = 1;
+    f->ready();
+    CHECK(f->e.roc.target_freq_mhz == 5220 && f->e.selection.mode == kHttRxModeAwdlData);
+    const Bytes uc = makeIpv6Tcp(other, f->state.mac, 49152, 8770, 0x02, 8);
+    const uint8_t mcast[6] = {0x33, 0x33, 0x00, 0x00, 0x00, 0xfb};
+    const Bytes mc = makeIpv6Udp(mcast, f->state.mac, 5353, 5353, 12);
+    CHECK(f->e.enqueueData(uc.data(), uc.size(), 1002));
+    CHECK(f->e.enqueueData(mc.data(), mc.size(), 1002));
+    f->turn(1002);
+    // Unicast waits (peer is on ch 149, not 44), while multicast is NOT head-of-line blocked and sends immediately.
+    CHECK(f->e.txOffchanData == 0 && f->e.proto.stats.tx_data == 1 && f->e.dataQueue.count == 1);
+    // WMI backpressure when peer moves to ch 44: sequence number & stats roll back, frame stays queued.
+    memset(f->e.proto.peers[0].chanseq, 44, NW_AWDL_CHANSEQ_LEN);
+    f->wmiBusy = true;
+    const uint16_t seqBefore = f->e.proto.data_seq;
+    f->turn(1003);
+    CHECK(f->e.proto.data_seq == seqBefore && f->e.dataQueue.count == 1 && f->e.txOffchanData == 0);
+    // Stale expiry after > 700 ms drops the queued frame cleanly.
+    f->wmiBusy = false;
+    f->e.dataQueue.expireOlderThan(1703);
+    CHECK(f->e.dataQueue.empty() && f->e.dataQueue.expired == 1);
+  }
+}
+
+static void dataDecapAndEscalation()
+{
+  auto f = std::make_unique<Fixture>(kWmiOffchanSvcTxWmi);
+  f->enable();
+  f->ready();
+  nw_awdl_proto peer;
+  CHECK(!nw_awdl_proto_init(&peer, other, 1000));
+  nw_awdl_proto_set_enabled(&peer, true, 1, 1000);
+
+  std::vector<Bytes> delivered;
+  pw_awdl_events ev = {};
+  ev.ctx = &delivered;
+  ev.data_rx = [](void *ctx, const uint8_t *eth, size_t len) {
+    static_cast<std::vector<Bytes> *>(ctx)->emplace_back(eth, eth + len);
+  };
+
+  // 1. Apple AWDL LLC/SNAP Data frame (RAW with 4-byte FCS) -> decapped & triggers 5 GHz escalation.
+  const Bytes tcpSyn = makeIpv6Tcp(f->state.mac, other, 8770, 50000, 0x02, 20);
+  uint8_t dot11[NW_AWDL_MAX_DOT11_DATA_FRAME + 4] = {};
+  size_t dlen = 0;
+  CHECK(!nw_awdl_data_encap(&peer, tcpSyn.data(), tcpSyn.size(), dot11, sizeof dot11 - 4, &dlen));
+  CHECK(f->e.receiveData(dot11, uint32_t(dlen + 4), true, 1002000, ev));
+  CHECK(delivered.size() == 1 && delivered[0] == tcpSyn);
+  CHECK(f->e.proto.stats.rx_data == 1 && nw_awdl_proto_is_escalated(&f->e.proto, 1002));
+  // Retry with identical (sa, seq_ctrl) is dropped by AWDL data RX dedup.
+  CHECK(!f->e.receiveData(dot11, uint32_t(dlen + 4), true, 1002100, ev));
+  CHECK(delivered.size() == 1 && f->e.rxDataDedup == 1);
+
+  // 2. QoS Data frame (Native-WiFi, no FCS) with Apple AWDL LLC/SNAP -> decapped cleanly.
+  Bytes qos(26 + 8 + 8 + 20, 0);
+  qos[0] = 0x88;   // QoS Data
+  memcpy(qos.data() + 4, f->state.mac, 6);
+  memcpy(qos.data() + 10, other, 6);
+  memcpy(qos.data() + 16, kShengAwdlBssid, 6);
+  qos[22] = 0x20;  // seq 2
+  const uint8_t appleLlc[8] = {0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00};
+  memcpy(qos.data() + 26, appleLlc, 8);
+  qos[34] = 0x03; qos[35] = 0x04; qos[40] = 0x86; qos[41] = 0xdd;
+  qos[42] = 0x60;
+  CHECK(f->e.receiveData(qos.data(), uint32_t(qos.size()), false, 1003000, ev));
+  CHECK(delivered.size() == 2 && delivered[1].size() == 14 + 20 && delivered[1][12] == 0x86 && delivered[1][13] == 0xdd);
+
+  // 3. RFC 1042 fallback (00:00:00 OUI) -> decapped cleanly.
+  Bytes rfc(24 + 8 + 16, 0);
+  rfc[0] = 0x08;
+  memcpy(rfc.data() + 4, f->state.mac, 6);
+  memcpy(rfc.data() + 10, other, 6);
+  memcpy(rfc.data() + 16, kShengAwdlBssid, 6);
+  rfc[22] = 0x30;  // seq 3
+  rfc[24] = 0xaa; rfc[25] = 0xaa; rfc[26] = 0x03;
+  rfc[30] = 0x86; rfc[31] = 0xdd;
+  rfc[32] = 0x60;
+  CHECK(f->e.receiveData(rfc.data(), uint32_t(rfc.size()), false, 1004000, ev));
+  CHECK(delivered.size() == 3 && delivered[2].size() == 14 + 16);
+
+  // 4. Rejections: own-SA echo, foreign unicast DA, protected bit, wrong BSSID.
+  uint8_t echo[NW_AWDL_MAX_DOT11_DATA_FRAME] = {};
+  size_t elen = 0;
+  CHECK(!nw_awdl_data_encap(&f->e.proto, tcpSyn.data(), tcpSyn.size(), echo, sizeof echo, &elen));
+  CHECK(!f->e.receiveData(echo, uint32_t(elen), false, 1005000, ev));
+  const uint8_t third[6] = {2, 0xaa, 0xbb, 0xcc, 0xdd, 0xee};
+  Bytes foreign = rfc;
+  memcpy(foreign.data() + 4, third, 6);
+  foreign[22] = 0x40;
+  CHECK(!f->e.receiveData(foreign.data(), uint32_t(foreign.size()), false, 1005000, ev));
+  CHECK(f->e.rxDataOther == 1);
+  Bytes prot = rfc;
+  prot[1] = 0x40;   // Protected bit
+  CHECK(!f->e.receiveData(prot.data(), uint32_t(prot.size()), false, 1005000, ev));
+  CHECK(f->e.proto.stats.rx_data_dropped == 1);
+  CHECK(delivered.size() == 3);
+
+  // 5. 5 GHz escalation switches active chanseq & allows non-social 5 GHz channel (ch 36 = 5180 MHz) when permitted.
+  pw_awdl_status st;
+  f->e.status(st, 1002);
+  CHECK(st.escalated == 1 && st.chanseq[1] == 44 && st.chanseq[3] == 44 && st.chanseq[9] == 149);
+  // Expiry after NW_AWDL_ESCALATION_HOLD_MS (1200 ms) reverts back to idle chanseq (slots 1, 9 == 0).
+  f->e.status(st, 2300);
+  CHECK(st.escalated == 0 && st.chanseq[1] == 0 && st.chanseq[9] == 0);
+  // Non-social 5 GHz channel 36 (5180 MHz) permitted when active in ChanList, blocked when DFS/passive.
+  CHECK(AwdlEngine::permitted(5180, f->channels));
+  f->channels.entry[1].info = kWmiChanInfoDfs;
+  CHECK(!AwdlEngine::permitted(5180, f->channels));
+  f->channels.entry[1].info = 0;
+}
+
+static void btCh6CoexAndMonitorWindow()
+{
+  auto f = std::make_unique<Fixture>(kWmiOffchanSvcTxWmi);
+  f->enable();
+  f->ready();
+  // US default schedule includes ch 6 -> btCoex transitions to true on first active turn.
+  CHECK(f->e.ch6CoexActive && f->btCoexEvents.size() == 1 && f->btCoexEvents.back());
+  CHECK(f->e.en0ReinjectActive() && f->e.en0DedupActive(1002));
+  // Switch to a 5 GHz-only custom schedule (no ch 6) -> btCoex clears to false.
+  const uint16_t fiveOnly[16] = {5220, 0, 5745, 0, 0, 0, 0, 0, 5220, 0, 5745, 0, 0, 0, 0, 0};
+  CHECK(!f->settings.setSequence(fiveOnly, 16));
+  f->e.apply(f->settings, "US", 1010);
+  f->turn(1010);
+  CHECK(!f->e.ch6CoexActive && f->btCoexEvents.size() == 2 && !f->btCoexEvents.back());
+  // Re-introduce ch 6 -> btCoex asserts true; then sleep/shutdown -> btCoex clears false and monitor restores Mode 0.
+  const uint16_t withCh6[16] = {5220, 0, 5745, 0, 0, 0, 0, 0, 2437, 0, 5745, 0, 0, 0, 0, 0};
+  CHECK(!f->settings.setSequence(withCh6, 16));
+  f->e.apply(f->settings, "US", 1015);
+  f->turn(1015);
+  CHECK(f->e.ch6CoexActive && f->btCoexEvents.size() == 3 && f->btCoexEvents.back());
+  f->sta.sleeping = true;
+  f->turn(1020);
+  CHECK(!f->e.ch6CoexActive && f->btCoexEvents.size() == 4 && !f->btCoexEvents.back());
+  f->scan(kWmiScanEvCompleted, 1021);
+  f->restored();
+  CHECK(!f->e.en0ReinjectActive());
+  CHECK(f->e.en0DedupActive(1021 + 250));
+  CHECK(!f->e.en0DedupActive(1021 + 251));
+}
+
 int main()
 {
   frames();
@@ -388,5 +650,8 @@ int main()
   cadence();
   backpressure();
   reception();
-  std::puts("awdl_engine_host: 5/5 (IOC + PSF/MIF TX, ROC + HTT restore, slots + sleep/wake, DMA pressure, Action RX + sync/election + EV 48)");
+  offchanDataTx();
+  dataDecapAndEscalation();
+  btCh6CoexAndMonitorWindow();
+  std::puts("awdl_engine_host: 8/8 (M1 discovery + M2 offchan Data TX, Data RX decap, 5 GHz escalation, BT ch6 coex & monitor window)");
 }

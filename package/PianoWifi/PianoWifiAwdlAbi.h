@@ -16,6 +16,10 @@ extern "C" {
 
 #define PW_AWDL_MAX_PEERS 16u
 #define PW_AWDL_BW_20 20u
+#define PW_AWDL_NODE_LQM_GOOD 100
+#define PW_AWDL_NODE_NPM_GOOD 100
+#define PW_AWDL_IFT_ETHER 6u
+#define PW_AWDL_AF_LINK 18u
 
 // apple80211_channel flags (the values en0 answers with, WifiApple80211.h kChan*).
 #define PW_AWDL_CH_FLAG_20MHZ  0x2u
@@ -52,11 +56,15 @@ struct pw_awdl_peer_info {
 struct pw_awdl_status {
   uint8_t  enabled;
   uint8_t  is_master;
+  uint8_t  escalated;
+  uint8_t  ch6_active;
+  uint8_t  offchan_services;
   uint8_t  master_mac[6];
   uint8_t  chanseq[16];
   uint32_t current_freq_mhz;
   uint32_t self_metric, master_metric, dist_to_master, master_counter;
   uint32_t tx_psf, tx_mif, rx_psf, rx_mif, tx_data, rx_data, rx_dropped;
+  uint32_t tx_offchan_data, tx_offchan_fallback, tx_offchan_completions, rx_data_dedup;
   uint32_t peer_count;
   struct pw_awdl_peer_info peers[PW_AWDL_MAX_PEERS];
 };
@@ -78,6 +86,7 @@ struct pw_awdl_events {
   void (*action_rx)(void *ctx, const struct pw_awdl_action_meta *meta, const uint8_t *action_body, size_t len);
   void (*state_changed)(void *ctx, const struct pw_awdl_status *status);
   void (*chanseq_changed)(void *ctx);
+  void (*data_rx)(void *ctx, const uint8_t *eth, size_t len);
 };
 
 // Inter-kext boundary exported by PianoWifi and called by PianoWifiEthernet (PianoWifiAwdl.h).
@@ -89,6 +98,7 @@ int  piano_wifi_awdl_set_chanseq(const uint16_t *freqs_mhz, size_t count);
 int  piano_wifi_awdl_set_election_params(const struct pw_awdl_election_params *params);
 int  piano_wifi_awdl_set_service_tlvs(const uint8_t *tlvs, size_t len);
 int  piano_wifi_awdl_tx_action(const uint8_t *dst_mac, uint32_t freq_mhz, const uint8_t *action_body, size_t len);
+int  piano_wifi_awdl_tx_data(const uint8_t *eth, size_t len);
 void piano_wifi_awdl_status_get(struct pw_awdl_status *out);
 void piano_wifi_awdl_country_get(char cc[3]);
 void piano_wifi_awdl_sleep_quiesce(void);
