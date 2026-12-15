@@ -513,6 +513,9 @@ EOF
 [ -f "$S/manifest.tsv" ] || { say "no manifest at $S/manifest.tsv"; exit 1; }
 valid_rows "$S/manifest.tsv" || { say 'manifest has malformed or duplicate rows'; exit 1; }
 SIGNED_BUNDLES=$(staged_signed_bundles) || exit 1
+# Every bundle the manifest still stages rows in (its outermost .bundle, lower case). The kit's layout is authoritative there.
+STAGED_BUNDLES=$(awk -F '\t' '!/^#/ { d=tolower($9); i=index(d, ".bundle/"); if (i) { r=substr(d, 1, i+6); if (!seen[r]++) print r } }' \
+  "$S/manifest.tsv") || exit 1
 # A persistent policy and its rollback require both files from one coherent unit.
 policy_unit_on() {
   awk -F '\t' -v unit="$1" -v helper="$2" -v job="$3" -v kind="$4" '
@@ -602,6 +605,19 @@ restore_original() {
     done <<EOF
 $SIGNED_BUNDLES
 EOF
+  esac
+  # A bundle the kit still ships keeps only the kit's layout: an entry dropped from it is retired, never put back from prev
+  # (pad2 S36p37 12-15: the S36p36 kit had adopted the seed's 12-02 libvulkan_freedreno.dylib link in the addons bundle, and
+  # dropping the row put that link back after "remove Vulkan outright"). A bundle dropped as a whole still gets its earlier
+  # copy back (the base seed's plugin). The snapshot stays in $STATE/prev either way.
+  case "$dest" in *.[bB][uU][nN][dD][lL][eE]/*)
+    bundle_root=$(printf '%s' "$dest" | tr '[:upper:]' '[:lower:]')
+    bundle_root=${bundle_root%%.bundle/*}.bundle
+    case "$NL$STAGED_BUNDLES$NL" in *"$NL$bundle_root$NL"*)
+      rm -f "$dst" || return 1
+      say "$dest: retired from the staged bundle (no longer in its layout)"
+      return 0 ;;
+    esac ;;
   esac
   case "$dest" in /Library/LaunchAgents/com.unixnu.piano-*.plist)
     if { [ "${dest##*/}" = com.unixnu.piano-monitor.plist ] && [ -f "$R$FIRST_LOGIN" ]; } ||

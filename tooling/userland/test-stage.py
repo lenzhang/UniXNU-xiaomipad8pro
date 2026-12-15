@@ -1319,6 +1319,30 @@ def link_tests(tmp):
               not rig2.root(f'{base}/Contents/MacOS/libvulkan_freedreno.dylib').exists() and
               not rig2.root(f'{base}/Contents/MacOS/libvulkan_freedreno.dylib').is_symlink(),
               f'{tag}: the unit taken out: the kept file is back, the other link removed\n{out}')
+        # a row dropped from a bundle the kit still ships: retired, never put back from prev (pad2 S36p37 12-15: the seed's 12-02
+        # Vulkan ICD link, adopted by S36p36, came back after "remove Vulkan outright"); the bundle dropped whole still restores
+        rig3 = Rig(tmp / (tag + '-seed'), shell)
+        seed_vk = rig3.root(f'{base}/Contents/MacOS/libvulkan_freedreno.dylib')
+        seed_vk.parent.mkdir(parents=True)
+        os.symlink(f'{view}/Contents/MacOS/libvulkan_freedreno.dylib', seed_vk)
+        stage.sync_tree(rig3.tmp / 'stage', stage.staging_tree({'staging': '/private/var/piano/userland'}, app2))
+        code, out = rig3.run()
+        prev_vk = rig3.root(f'/private/var/db/piano-userland/prev{base}/Contents/MacOS/libvulkan_freedreno.dylib')
+        check(code == 0 and seed_vk.is_symlink() and prev_vk.is_symlink(),
+              f'{tag}: seed link: the seed\'s Vulkan link is taken over, its snapshot kept in prev/\n{out}')
+        no_vk = [(f, d) for f, d in app2 if not f['dest'].endswith('/libvulkan_freedreno.dylib')]
+        check(len(no_vk) == len(app2) - 2, 'seed link: both Vulkan rows (app-library file, addons link) dropped')
+        stage.sync_tree(rig3.tmp / 'stage', stage.staging_tree({'staging': '/private/var/piano/userland'}, no_vk))
+        code, out = rig3.run('--live')
+        check(code == 0 and not seed_vk.exists() and not seed_vk.is_symlink() and
+              not rig3.root(f'{app}/Contents/MacOS/libvulkan_freedreno.dylib').exists() and
+              out.count('retired from the staged bundle') == 2 and 'the file it had replaced is back' not in out,
+              f'{tag}: seed link: a Vulkan row dropped from the still-shipped bundles is retired, not put back\n{out}')
+        check(rig3.root(f'{base}/Contents/MacOS/NativeAdrenoMetal').is_symlink() and prev_vk.is_symlink() and
+              os.readlink(prev_vk) == f'{view}/Contents/MacOS/libvulkan_freedreno.dylib',
+              f'{tag}: seed link: the plugin link stays, the seed link\'s snapshot stays in prev/ for rollback')
+        code, out = rig3.run('--check')
+        check(code == 0, f'{tag}: seed link: --check passes after the retirement\n{out}')
 
 
 def pmset_tests(tmp):
