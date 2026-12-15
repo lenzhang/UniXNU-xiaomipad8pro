@@ -98,8 +98,11 @@ static DirectSpan directSpan(NAMDirectTexture* texture, NSUInteger level, NSUInt
             allocationOffset = memory.gpu_address() - [heap directRange].gpu;
     }
     const auto surface = owner.iosurface ?: [buffer _aneIOSurface];
+    // NAMDirectHeap is an NAMDirectObject, not an NAMDirectResource, and has no
+    // allocationID. The heap only supplies allocationOffset, so a view's identity
+    // stays the heap-placed resource's own: its buffer or its owner texture.
     const uint64_t identity = surface ? (uint64_t{1} << 63) | IOSurfaceGetID(surface)
-                                     : [heap ?: (NAMDirectResource*)buffer ?: owner allocationID];
+                                     : [(NAMDirectResource*)buffer ?: owner allocationID];
 
     // A D1 alias already stores absolute mip and face ranges. The restricted
     // layout is useful for the effective format only. Locate against the root
