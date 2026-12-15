@@ -16,6 +16,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "DirectWait.inc"
 #include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
 #include <atomic>
@@ -75,7 +76,7 @@ void require(bool condition, const char *reason)
 
 // --- 1. Real generated DirectSourceCompiler.inc (extract-source-compiler.py) ---
 // Stub only the external MTLCompiler.framework dynamic lookup and run the
-// compiler callback inline via DirectSourceCompiler.inc's own pthread_attr_init
+// compiler callback via DirectSourceCompiler.inc's own pthread_attr_init
 // fallback so worker loops hammer codeGenRequest()::lock directly without
 // launching external MTLCompiler XPC services or spinning 16 MiB pthreads under
 // TSan during exit().
@@ -150,6 +151,11 @@ namespace native = piano::a830;
 @end
 @implementation NAMDirectResource
 @end
+
+// The fixture only needs the placement fields returned by DirectRayTracing.inc.
+struct DirectRange {
+    uint64_t gpu, host, offset, length;
+};
 
 struct DirectBufferView {
     size_t offset = 0;

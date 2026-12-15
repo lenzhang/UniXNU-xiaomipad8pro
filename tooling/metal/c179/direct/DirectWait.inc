@@ -36,3 +36,6 @@ struct DirectWaitSite {
                 (unsigned long long)timeouts.load(std::memory_order_relaxed));
     }
 };
+
+// Also used by the standalone compiler exit-safety fixture.
+inline DirectWaitSite directCompilerWait{"sourceCompiler"};

@@ -26,6 +26,22 @@ def main():
         if compiler.count(lock_decl) != 1:
             raise RuntimeError(f"expected 1 codeGenRequest mutex declaration, found {compiler.count(lock_decl)}")
         compiler = compiler.replace(lock_decl, " [[clang::no_destroy]] static std::mutex lock;\n", 1)
+    # A detached request may outlive its caller. Copy its input and let the
+    # large-stack job hold the serialization lock until the compiler returns.
+    start = compiler.index("// The compiler was written")
+    end = compiler.index("// A request's reply", start)
+    compiler = compiler[:start] + '#include "DirectCompilerStack.inc"\n' + compiler[end:]
+    for old, new in (
+        ("static std::mutex lock;", "static std::timed_mutex lock;"),
+        ("std::lock_guard<std::mutex> guard(lock);",
+         "NSData *input=[NSData dataWithBytes:request.data() length:request.size()];"),
+        ("onLargeStack(^{build(service,nullptr,type,request.data(),request.size(),",
+         "if(!onLargeStack(lock,^{build(service,nullptr,type,input.bytes,input.length,"),
+        ("});});\n }\n if(!called)", '});})){*failure=@"Metal compiler timed out";return nil;}\n }\n if(!called)'),
+    ):
+        if compiler.count(old) != 1:
+            raise RuntimeError(f"unexpected Direct compiler fragment: {old}")
+        compiler = compiler.replace(old, new)
     begin = text.index("static NSData *metallibFunctionBitcode(")
     end = text.index("static NSData *functionBitcode(", begin)
     output.write_text(compiler + "\n" + text[begin:end])
