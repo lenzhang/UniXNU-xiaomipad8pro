@@ -17,7 +17,7 @@ static void logMissingDirectSelector(id object, SEL selector)
     [[clang::no_destroy]] static std::mutex mutex;
     [[clang::no_destroy]] static std::set<std::pair<Class, SEL>> seen;
     std::lock_guard lock(mutex);
-    if (!seen.emplace(cls, selector).second)
+    if (!seen.insert(std::pair<Class, SEL>{cls, selector}).second)
         return;
     directMissingSelectorCount.fetch_add(1, std::memory_order_relaxed);
     const char* process = getprogname();
