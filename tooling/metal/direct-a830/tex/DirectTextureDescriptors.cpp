@@ -99,6 +99,10 @@ uint32_t format_word(const FormatInfo& format, bool swap_rb, const ComponentMapp
         // Compose that mapping with the caller's view, including gathers.
         if (format.numeric == Numeric::XR && format.bytes == 8 && (component == 0 || component == 2))
             component = 2 - component;
+        if (format.channels == 3 && !format.blocked() && format.numeric != Numeric::XR && component == 3)
+            component = unsigned(Swizzle::one);
+        if (format.block_width == 2 && component < 3)
+            component = (component + 2) % 3; // packed 4:2:2 Cr, Y, Cb
         if (format.format == Format::x24_stencil8 && component < 2)
             component = component ? unsigned(Swizzle::zero) : unsigned(Swizzle::green);
         if (component >= encodings.size())
@@ -148,16 +152,20 @@ uint32_t texture_type(TextureType type)
 TextureLayout TextureLayout::create(const TextureSpec& spec)
 {
     validate_spec(spec);
-    const auto format_bytes = format_info(spec.format).bytes;
+    const auto& info = format_info(spec.format);
+    if (info.blocked() && spec.samples != 1)
+        throw std::invalid_argument("block formats cannot be multisampled");
+    const auto format_bytes = info.bytes;
+    const auto threshold = linear_mip_threshold * info.block_width;
     const auto cpp = format_bytes * spec.samples;
     const bool volume = spec.type == TextureType::d3;
     const bool depth = format_info(spec.format).depth_stencil();
     const bool rg8 = format_info(spec.format).rg8() && spec.samples == 1 && !spec.mutable_format;
     const bool tiled = depth || (spec.mode != LayoutMode::linear && !is_1d(spec.type) &&
-                                 spec.width >= linear_mip_threshold);
+                                 spec.width >= threshold);
     // A830 lacks 8-bpp UBWC. FDL also disables UBWC for mipmapped volumes with Z > 1.
     const bool ubwc = tiled && spec.mode == LayoutMode::ubwc && format_info(spec.format).ubwc() && cpp <= 32 &&
-                      spec.width >= linear_mip_threshold && (spec.depth == 1 || spec.mip_levels == 1);
+                      spec.width >= threshold && (spec.depth == 1 || spec.mip_levels == 1);
 
     TextureLayout layout;
     layout.spec_ = spec;
@@ -169,15 +177,15 @@ TextureLayout TextureLayout::create(const TextureSpec& spec)
 
     // IOSurface luma/chroma planes can end immediately after their last row.
     // GMEM validates its own store padding before using such an import.
-    const auto& info = format_info(spec.format);
     const bool exact_rows = spec.linear_import && (info.numeric == Numeric::XR || info.channels <= 2);
     uint64_t import_offset = 0;
-    uint32_t pitch0 = uint32_t(align_up(spec.width * cpp, layout.row_alignment_));
+    const uint32_t row_bytes = round_up_blocks(spec.width, info.block_width) * cpp;
+    uint32_t pitch0 = uint32_t(align_up(row_bytes, layout.row_alignment_));
     if (spec.linear_import) {
         const auto& imported = *spec.linear_import;
         layout.row_alignment_ = exact_rows ? 64 : std::max(64u, 16 * cpp);
         if (tiled || spec.mode != LayoutMode::linear || spec.type != TextureType::d2 || spec.mip_levels != 1 ||
-            imported.row_pitch < spec.width * cpp || imported.row_pitch % layout.row_alignment_ ||
+            imported.row_pitch < row_bytes || imported.row_pitch % layout.row_alignment_ ||
             imported.row_pitch >= (1u << 21) || imported.offset % layout.base_alignment_ ||
             imported.offset >= address_limit)
             throw std::invalid_argument("invalid linear texture import pitch, offset or geometry");
@@ -201,13 +209,13 @@ TextureLayout TextureLayout::create(const TextureSpec& spec)
         mip.height = minify(spec.height, level);
         mip.depth = minify(spec.depth, level);
         mip.row_pitch = uint32_t(align_up(minify(pitch0, level), layout.row_alignment_));
-        const bool tiled_level = tiled && (depth || mip.width >= linear_mip_threshold);
+        const bool tiled_level = tiled && (depth || mip.width >= threshold);
         mip.mode = tiled_level ? LayoutMode::tiled : LayoutMode::linear;
 
         // GMEM stores can overfetch the last level in 16x4 tiles.
         const uint32_t height_alignment = tiled_level ? tile_height :
             (!exact_rows && level + 1 == spec.mip_levels ? 4 : 1);
-        const uint64_t rows_bytes = align_up(mip.height, height_alignment) * mip.row_pitch;
+        const uint64_t rows_bytes = align_up(round_up_blocks(mip.height, info.block_height), height_alignment) * mip.row_pitch;
         mip.offset = import_offset + color_bytes;
         if (!volume) {
             mip.slice_bytes = rows_bytes;
@@ -358,7 +366,7 @@ TextureDescriptors pack_texture(const TextureLayout& layout, const TextureView& 
 TextureDescriptor pack_typed_buffer(const TypedBufferView& view, GpuAllocation allocation)
 {
     const auto& format = format_info(view.format);
-    if (!view.element_count || view.element_count > max_typed_buffer_elements ||
+    if (format.blocked() || !view.element_count || view.element_count > max_typed_buffer_elements ||
         !view.structure_texels || view.structure_texels >= (1u << 12))
         throw std::invalid_argument("typed buffer element count or structure size is out of range");
     validate_span(allocation, view.offset, uint64_t(view.element_count) * format.bytes, std::min(format.bytes, 4u));

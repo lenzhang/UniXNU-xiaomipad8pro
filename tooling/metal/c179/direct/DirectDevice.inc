@@ -378,6 +378,7 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
 - (BOOL)supportsExtendedXR10Formats { return NO; }
 - (BOOL)supports32BitFloatFiltering { return YES; }
 - (BOOL)supports32BitMSAA { return NO; }
+- (BOOL)supportsBCTextureCompression { return YES; }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return YES; }
 - (BOOL)supportsRaytracing { return directRayTracing(); }
 - (BOOL)supportsRaytracingFromRender { return NO; }

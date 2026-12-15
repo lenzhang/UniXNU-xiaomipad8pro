@@ -226,6 +226,95 @@ void format_vectors()
     for (auto v : additional) test(v);
 }
 
+void block_vectors()
+{
+    // fd6_layout.c: 47x29 texels. Round up to blocks before aligning
+    // the pitch to 64 blocks, last height to four rows and size to 4 KiB.
+    struct BlockCase { Format format; pipe_format pipe; uint32_t code, pitch, size, flags; };
+    constexpr BlockCase cases[] = {
+        {Format::astc_4x4_srgb, PIPE_FORMAT_ASTC_4x4_SRGB, 0xc1, 1024, 8192, 32},
+        {Format::astc_4x4_ldr, PIPE_FORMAT_ASTC_4x4, 0xc1, 1024, 8192, 0},
+        {Format::astc_4x4_hdr, PIPE_FORMAT_ASTC_4x4_FLOAT, 0xc1, 1024, 8192, 0},
+        {Format::astc_5x4_srgb, PIPE_FORMAT_ASTC_5x4_SRGB, 0xc2, 1024, 8192, 32},
+        {Format::astc_5x4_ldr, PIPE_FORMAT_ASTC_5x4, 0xc2, 1024, 8192, 0},
+        {Format::astc_5x4_hdr, PIPE_FORMAT_ASTC_5x4_FLOAT, 0xc2, 1024, 8192, 0},
+        {Format::astc_5x5_srgb, PIPE_FORMAT_ASTC_5x5_SRGB, 0xc3, 1024, 8192, 32},
+        {Format::astc_5x5_ldr, PIPE_FORMAT_ASTC_5x5, 0xc3, 1024, 8192, 0},
+        {Format::astc_5x5_hdr, PIPE_FORMAT_ASTC_5x5_FLOAT, 0xc3, 1024, 8192, 0},
+        {Format::astc_6x5_srgb, PIPE_FORMAT_ASTC_6x5_SRGB, 0xc4, 1024, 8192, 32},
+        {Format::astc_6x5_ldr, PIPE_FORMAT_ASTC_6x5, 0xc4, 1024, 8192, 0},
+        {Format::astc_6x5_hdr, PIPE_FORMAT_ASTC_6x5_FLOAT, 0xc4, 1024, 8192, 0},
+        {Format::astc_6x6_srgb, PIPE_FORMAT_ASTC_6x6_SRGB, 0xc5, 1024, 8192, 32},
+        {Format::astc_6x6_ldr, PIPE_FORMAT_ASTC_6x6, 0xc5, 1024, 8192, 0},
+        {Format::astc_6x6_hdr, PIPE_FORMAT_ASTC_6x6_FLOAT, 0xc5, 1024, 8192, 0},
+        {Format::astc_8x5_srgb, PIPE_FORMAT_ASTC_8x5_SRGB, 0xc6, 1024, 8192, 32},
+        {Format::astc_8x5_ldr, PIPE_FORMAT_ASTC_8x5, 0xc6, 1024, 8192, 0},
+        {Format::astc_8x5_hdr, PIPE_FORMAT_ASTC_8x5_FLOAT, 0xc6, 1024, 8192, 0},
+        {Format::astc_8x6_srgb, PIPE_FORMAT_ASTC_8x6_SRGB, 0xc7, 1024, 8192, 32},
+        {Format::astc_8x6_ldr, PIPE_FORMAT_ASTC_8x6, 0xc7, 1024, 8192, 0},
+        {Format::astc_8x6_hdr, PIPE_FORMAT_ASTC_8x6_FLOAT, 0xc7, 1024, 8192, 0},
+        {Format::astc_8x8_srgb, PIPE_FORMAT_ASTC_8x8_SRGB, 0xc8, 1024, 4096, 32},
+        {Format::astc_8x8_ldr, PIPE_FORMAT_ASTC_8x8, 0xc8, 1024, 4096, 0},
+        {Format::astc_8x8_hdr, PIPE_FORMAT_ASTC_8x8_FLOAT, 0xc8, 1024, 4096, 0},
+        {Format::astc_10x5_srgb, PIPE_FORMAT_ASTC_10x5_SRGB, 0xc9, 1024, 8192, 32},
+        {Format::astc_10x5_ldr, PIPE_FORMAT_ASTC_10x5, 0xc9, 1024, 8192, 0},
+        {Format::astc_10x5_hdr, PIPE_FORMAT_ASTC_10x5_FLOAT, 0xc9, 1024, 8192, 0},
+        {Format::astc_10x6_srgb, PIPE_FORMAT_ASTC_10x6_SRGB, 0xca, 1024, 8192, 32},
+        {Format::astc_10x6_ldr, PIPE_FORMAT_ASTC_10x6, 0xca, 1024, 8192, 0},
+        {Format::astc_10x6_hdr, PIPE_FORMAT_ASTC_10x6_FLOAT, 0xca, 1024, 8192, 0},
+        {Format::astc_10x8_srgb, PIPE_FORMAT_ASTC_10x8_SRGB, 0xcb, 1024, 4096, 32},
+        {Format::astc_10x8_ldr, PIPE_FORMAT_ASTC_10x8, 0xcb, 1024, 4096, 0},
+        {Format::astc_10x8_hdr, PIPE_FORMAT_ASTC_10x8_FLOAT, 0xcb, 1024, 4096, 0},
+        {Format::astc_10x10_srgb, PIPE_FORMAT_ASTC_10x10_SRGB, 0xcc, 1024, 4096, 32},
+        {Format::astc_10x10_ldr, PIPE_FORMAT_ASTC_10x10, 0xcc, 1024, 4096, 0},
+        {Format::astc_10x10_hdr, PIPE_FORMAT_ASTC_10x10_FLOAT, 0xcc, 1024, 4096, 0},
+        {Format::astc_12x10_srgb, PIPE_FORMAT_ASTC_12x10_SRGB, 0xcd, 1024, 4096, 32},
+        {Format::astc_12x10_ldr, PIPE_FORMAT_ASTC_12x10, 0xcd, 1024, 4096, 0},
+        {Format::astc_12x10_hdr, PIPE_FORMAT_ASTC_12x10_FLOAT, 0xcd, 1024, 4096, 0},
+        {Format::astc_12x12_srgb, PIPE_FORMAT_ASTC_12x12_SRGB, 0xce, 1024, 4096, 32},
+        {Format::astc_12x12_ldr, PIPE_FORMAT_ASTC_12x12, 0xce, 1024, 4096, 0},
+        {Format::astc_12x12_hdr, PIPE_FORMAT_ASTC_12x12_FLOAT, 0xce, 1024, 4096, 0},
+        {Format::eac_r11unorm, PIPE_FORMAT_ETC2_R11_UNORM, 0xad, 512, 4096, 0},
+        {Format::eac_r11snorm, PIPE_FORMAT_ETC2_R11_SNORM, 0xae, 512, 4096, 0},
+        {Format::eac_rg11unorm, PIPE_FORMAT_ETC2_RG11_UNORM, 0xab, 1024, 8192, 0},
+        {Format::eac_rg11snorm, PIPE_FORMAT_ETC2_RG11_SNORM, 0xac, 1024, 8192, 0},
+        {Format::eac_rgba8, PIPE_FORMAT_ETC2_RGBA8, 0xb1, 1024, 8192, 0},
+        {Format::eac_rgba8_srgb, PIPE_FORMAT_ETC2_SRGBA8, 0xb1, 1024, 8192, 32},
+        {Format::etc2_rgb8, PIPE_FORMAT_ETC2_RGB8, 0xb0, 512, 4096, 0},
+        {Format::etc2_rgb8_srgb, PIPE_FORMAT_ETC2_SRGB8, 0xb0, 512, 4096, 32},
+        {Format::etc2_rgb8a1, PIPE_FORMAT_ETC2_RGB8A1, 0xb2, 512, 4096, 0},
+        {Format::etc2_rgb8a1_srgb, PIPE_FORMAT_ETC2_SRGB8A1, 0xb2, 512, 4096, 32},
+        {Format::bc1_rgba, PIPE_FORMAT_DXT1_RGBA, 0xb3, 512, 4096, 0},
+        {Format::bc1_rgba_srgb, PIPE_FORMAT_DXT1_SRGBA, 0xb3, 512, 4096, 32},
+        {Format::bc2_rgba, PIPE_FORMAT_DXT3_RGBA, 0xb4, 1024, 8192, 0},
+        {Format::bc2_rgba_srgb, PIPE_FORMAT_DXT3_SRGBA, 0xb4, 1024, 8192, 32},
+        {Format::bc3_rgba, PIPE_FORMAT_DXT5_RGBA, 0xb5, 1024, 8192, 0},
+        {Format::bc3_rgba_srgb, PIPE_FORMAT_DXT5_SRGBA, 0xb5, 1024, 8192, 32},
+        {Format::bc7_rgbaunorm, PIPE_FORMAT_BPTC_RGBA_UNORM, 0xc0, 1024, 8192, 0},
+        {Format::bc7_rgbaunorm_srgb, PIPE_FORMAT_BPTC_SRGBA, 0xc0, 1024, 8192, 32},
+        {Format::bc4_runorm, PIPE_FORMAT_RGTC1_UNORM, 0xb7, 512, 4096, 0},
+        {Format::bc4_rsnorm, PIPE_FORMAT_RGTC1_SNORM, 0xb9, 512, 4096, 0},
+        {Format::bc5_rgunorm, PIPE_FORMAT_RGTC2_UNORM, 0xbb, 1024, 8192, 0},
+        {Format::bc5_rgsnorm, PIPE_FORMAT_RGTC2_SNORM, 0xbd, 1024, 8192, 0},
+        {Format::bc6h_rgbfloat, PIPE_FORMAT_BPTC_RGB_FLOAT, 0xbf, 1024, 8192, 0},
+        {Format::bc6h_rgbufloat, PIPE_FORMAT_BPTC_RGB_UFLOAT, 0xbe, 1024, 8192, 0},
+        {Format::gbgr422, PIPE_FORMAT_G8B8_G8R8_UNORM, 0x8d, 256, 8192, 0},
+        {Format::bgrg422, PIPE_FORMAT_B8G8_R8G8_UNORM, 0x8c, 256, 8192, 0},
+    };
+    for (auto v : cases) {
+        const TextureSpec spec{.format = v.format, .width = 47, .height = 29};
+        against_fdl(spec, v.pipe);
+        const auto layout = TextureLayout::create(spec);
+        const auto words = pack_texture(layout, {}, {iova, v.size}).sampled;
+        check((words[3] & 0x3ff) == v.code && words[4] == v.flags, "block encoding");
+        check(layout.size_bytes() == v.size && layout.mips()[0].row_pitch == v.pitch, "block pitch/size");
+        const auto& caps = format_info(v.format);
+        check(!caps.storage() && !caps.blend() && !caps.color() && !caps.ubwc(), "sample-only block");
+        against_fdl({.format = v.format, .mode = LayoutMode::tiled, .width = 257, .height = 129,
+                     .mip_levels = 8}, v.pipe);
+    }
+}
+
 void layouts()
 {
     // FDL TILE6_3, 65x17: D16 and D24 align to 256-byte multiples
@@ -446,6 +535,7 @@ int main(int argc, char** argv)
         const std::string_view name = argv[1];
         if (name == "layouts") layouts();
         else if (name == "formats") format_vectors();
+        else if (name == "blocks") block_vectors();
         else if (name == "views") views();
         else if (name == "typed-buffer") typed_buffer();
         else if (name == "samplers") samplers();
