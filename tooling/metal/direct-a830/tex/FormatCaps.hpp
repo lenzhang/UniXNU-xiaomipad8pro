@@ -54,6 +54,22 @@ constexpr uint8_t aspect_of(Format format)
     }
 }
 
+// Transfer-function projection over the XR family. CX2's rows carry the XR
+// numeric class on both the linear and the sRGB variant, so the sRGB rows
+// are the only rows whose transfer function differs from what the numeric
+// ordinal says. This classifies existing rows; it is not a second format
+// list and keeps the numeric class and the transfer function separate.
+constexpr bool srgb_transfer_of(Format format)
+{
+    switch (format) {
+    case Format::bgr10_xr_srgb:
+    case Format::bgra10_xr_srgb:
+        return true;
+    default:
+        return false;
+    }
+}
+
 // The single derivation of operation facts from row facts. Genuine limits:
 // bytes fits uint8_t, block dimensions fit the 4-bit class fields (at most
 // 15; the largest blocked format is 12x12) and the view class carries at
@@ -77,7 +93,7 @@ constexpr FormatCaps project_caps(Format key, uint8_t bytes, uint16_t sp, uint16
     caps.bh = bh;
     caps.bytes = bytes;
     caps.aspects = aspect_of(key);
-    caps.srgb = numeric == Numeric::Srgb;
+    caps.srgb = numeric == Numeric::Srgb || srgb_transfer_of(key);
     caps.integer = integer;
     caps.swapRB = swap == 1;
     caps.swizzleRB = swap == 3;
