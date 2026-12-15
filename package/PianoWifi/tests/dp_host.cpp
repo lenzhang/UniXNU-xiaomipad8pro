@@ -991,10 +991,18 @@ int main()
     CHECK(get32(m) == (kHttMsgRxRingSelectionCfg | 2u << 8 | kHttRingRxdmaHostBuf << 16 | kHttRxSelOffsetValid));
     CHECK((get32(m) & kHttRxSelRxMon) == 0 && get32(m + 12) == 0);
     CHECK(get32(m + 16) == kHttRxSelCtrlBar && get32(m + 20) == (kHttRxSelDataMcast | kHttRxSelDataUcast | kHttRxSelDataNull));
-    // Monitor status ring: keep status byte swap off, enable PPDU TLVs only during ROC.
+    // M2 Mode 2: adds MD/MO MCAST/UCAST DATA (bits 19,20,22,23) to flags3 alongside Mode 1 Action filters.
+    CHECK(httBuildRxSelectionForMode(m, sizeof m, 0, kHttRxModeAwdlData, false) == 72);
+    CHECK(get32(m) == (kHttMsgRxRingSelectionCfg | 1u << 8 | kHttRingRxdmaHostBuf << 16 | kHttRxSelOffsetValid | kHttRxSelRxMon));
+    CHECK(get32(m + 12) == kHttRxSelMgmtActionAll);
+    CHECK(get32(m + 20) == (kHttRxSelDataMcast | kHttRxSelDataUcast | kHttRxSelDataNull | kHttRxSelDataAwdlMoMd));
+    // Monitor status ring: keep status byte swap off, enable PPDU TLVs only during ROC (mode 1 Action, mode 2 Action+Data).
     CHECK(httBuildMonStatusSelection(m, sizeof m, 0, true) == 72);
     CHECK(get32(m) == (kHttMsgRxRingSelectionCfg | 1u << 8 | kHttRingRxdmaMonitorStatus << 16 | kHttRxSelRxMon));
-    CHECK(get32(m + 12) == kHttRxSelMgmtActionAll && get32(m + 24) == 0x1f01u);
+    CHECK(get32(m + 12) == kHttRxSelMgmtActionAll && get32(m + 20) == 0 && get32(m + 24) == 0x1f01u);
+    CHECK(httBuildMonStatusSelectionForMode(m, sizeof m, 1, kHttRxModeAwdlData) == 72);
+    CHECK(get32(m) == (kHttMsgRxRingSelectionCfg | 2u << 8 | kHttRingRxdmaMonitorStatus << 16 | kHttRxSelRxMon));
+    CHECK(get32(m + 12) == kHttRxSelMgmtActionAll && get32(m + 20) == kHttRxSelDataAwdlMoMd && get32(m + 24) == 0x1f01u);
     CHECK(httBuildMonStatusSelection(m, sizeof m, 0, false) == 72);
     CHECK(get32(m) == (kHttMsgRxRingSelectionCfg | 1u << 8 | kHttRingRxdmaMonitorStatus << 16));
     for (unsigned i = 2; i < 18; ++i) CHECK(get32(m + 4 * i) == 0);
@@ -1111,6 +1119,136 @@ int main()
       fillRx(mrx, i + 10, act1, 0, 0, true, kRxDecapNativeWifi);
     }
     CHECK(drain(7, true) == 1 && moStats.errRecycled == 12 && moStats.errActionCandidates == 2);
+
+    // ---- M2: 64-slot (peer_id, tid, seq_ctrl) 250 ms dedup window, A-MSDU subframes, MO Data RX & en0 reinjection ----
+    {
+      DpRxDedup dedup;
+      // Same tuple within 250 ms is dropped; at 251 ms it is accepted again.
+      CHECK(!dedup.checkAndRecord(7, 2, 0x0100, 1000));
+      CHECK(dedup.checkAndRecord(7, 2, 0x0100, 1250));
+      CHECK(!dedup.checkAndRecord(7, 3, 0x0100, 1100));   // distinct TID
+      CHECK(!dedup.checkAndRecord(8, 2, 0x0100, 1100));   // distinct peer_id
+      CHECK(!dedup.checkAndRecord(7, 2, 0x0110, 1100));   // distinct seq_ctrl
+      CHECK(!dedup.checkAndRecord(7, 2, 0x0100, 1251));   // expired past 250 ms window
+      CHECK(dedup.dropped == 1);
+      // 64-slot FIFO eviction: 64 distinct tuples stay remembered; inserting a 65th evicts slot 0.
+      dedup.reset();
+      for (uint16_t s = 0; s < DpRxDedup::kSlots; ++s) CHECK(!dedup.checkAndRecord(1, 0, uint16_t(s << 4), 2000));
+      CHECK(dedup.checkAndRecord(1, 0, 0, 2050));          // slot 0 still present
+      CHECK(!dedup.checkAndRecord(1, 0, uint16_t(64 << 4), 2050));   // evicts slot 0
+      CHECK(!dedup.checkAndRecord(1, 0, 0, 2060));         // evicted tuple accepted again
+      // 3-subframe A-MSDU shares one (peer_id, tid, seq_ctrl): all 3 accepted first time, all 3 dropped on dup.
+      dedup.reset();
+      bool act = false, drp = false;
+      CHECK(!dedup.checkMsdu(9, 4, 0x0400, kRxDescFirstMsdu, 3000, act, drp));
+      CHECK(!dedup.checkMsdu(9, 4, 0x0400, 0, 3000, act, drp));
+      CHECK(!dedup.checkMsdu(9, 4, 0x0400, kRxDescLastMsdu, 3000, act, drp));
+      CHECK(!act && !drp);
+      CHECK(dedup.checkMsdu(9, 4, 0x0400, kRxDescFirstMsdu, 3100, act, drp));
+      CHECK(dedup.checkMsdu(9, 4, 0x0400, 0, 3100, act, drp));
+      CHECK(dedup.checkMsdu(9, 4, 0x0400, kRxDescLastMsdu, 3100, act, drp));
+      CHECK(!act && !drp);
+
+      // End-to-end MO Data RX routing + en0 reinjection + cross-ring REO2SW1 <-> kHttErrDst dedup.
+      auto stampKey = [&](uint32_t cookie, uint16_t peerId, uint8_t tid, uint16_t seqCtrl, bool validFlag) {
+        uint8_t *va = mrx.refillVa[cookie];
+        va[kRxDescPeerId] = uint8_t(peerId);
+        va[kRxDescPeerId + 1] = uint8_t(peerId >> 8);
+        put32(va + kRxDescMpduInfo2, uint32_t(tid & kRxDescTidMask) << kRxDescTidShift);
+        if (validFlag) {
+          put32(va + kRxDescMpduInfo4, kRxDescSeqCtrlValid);
+          va[kRxDescSeqCtrl] = uint8_t(seqCtrl);
+          va[kRxDescSeqCtrl + 1] = uint8_t(seqCtrl >> 8);
+        } else {
+          put32(va + kRxDescMpduInfo4,
+                (uint32_t(seqCtrl >> 4) << kRxDescInfo4SeqNumShift) | (uint32_t(seqCtrl & 0xfu) << kRxDescInfo4FragShift));
+        }
+      };
+
+      // Reserve enough room in the refill ring tail for 6 more buffers (cookies 12..17).
+      *mrx.ring[kHttRefill].tail = 20 * mrx.ring[kHttRefill].entryWords;
+      std::vector<uint8_t> dot11Data(64, 0x55);
+      dot11Data[0] = 0x08;   // 802.11 Data
+      std::vector<uint8_t> dot11Qos(66, 0x66);
+      dot11Qos[0] = 0x88;    // 802.11 QoS Data
+      const auto en0Ip = ethFrame(0x0800, 40, 0x77);
+      const auto en0Eapol = ethFrame(0x888e, 40, 0x88);
+
+      fillRx(mrx, 12, dot11Data, 0, 0, true, kRxDecapRaw);
+      fillRx(mrx, 13, dot11Qos, 2, 0, true, kRxDecapNativeWifi);
+      fillRx(mrx, 14, en0Ip, 0, 0, true, kRxDecapEthernet);
+      stampKey(14, 11, 0, 0x0220, true);
+      fillRx(mrx, 15, en0Eapol, 0, 0, true, kRxDecapEthernet);
+      stampKey(15, 11, 6, 0x0230, false);   // exercises info4 seq/frag fallback
+
+      for (unsigned k = 0; k < 4; ++k) {
+        std::memset(slot(7 + k), 0, err.entryWords * 4);
+        httdetail::putBuffer(slot(7 + k), mrx.refillBus[12 + k], kRxBufRbmSw1, 12 + k);
+      }
+      *err.head = 11 * err.entryWords;
+
+      dedup.reset();
+      uint32_t dataSeen = 0, en0EthSeen = 0, en0EapolSeen = 0;
+      const uint32_t m2Polled = dpPollAwdlMo(
+          mdp, mio, moStats, true, true, 5745, 5000000ULL, &dedup,
+          [](const uint8_t *, uint32_t, bool, int8_t, uint32_t, uint64_t) {
+            CHECK(false);   // none of these 4 are Action frames
+            return false;
+          },
+          [&](const uint8_t *f, uint32_t len, bool raw, int8_t, uint32_t freq, uint64_t) {
+            CHECK(freq == 5745);
+            if (dataSeen == 0) CHECK(raw && len == 64 && f[0] == 0x08);
+            else CHECK(!raw && len == 66 && f[0] == 0x88);
+            ++dataSeen;
+            return true;
+          },
+          [&](uint32_t kind, const uint8_t *, uint32_t len) {
+            CHECK(len == 54);
+            if (kind == kDpRxEapol) ++en0EapolSeen;
+            else ++en0EthSeen;
+          });
+      CHECK(m2Polled == 4 && dataSeen == 2 && moStats.errDataCandidates == 2 && moStats.errDataDelivered == 2);
+      CHECK(en0EthSeen == 1 && en0EapolSeen == 1 && moStats.errEn0Reinjected == 2 && moStats.errEn0DedupDropped == 0);
+
+      // Cross-ring dedup: en0Ip (peer 11, tid 0, seq 0x0220) now also arrives on REO2SW1 within 250 ms -> dropped!
+      fillRx(mrx, 16, en0Ip, 0, 0, true, kRxDecapEthernet);
+      stampKey(16, 11, 0, 0x0220, true);
+      fillRx(mrx, 17, en0Ip, 0, 0, true, kRxDecapEthernet);
+      stampKey(17, 11, 0, 0x0240, true);   // fresh seq on REO2SW1 -> delivered!
+      reoEntry(mdp, 0, mrx.refillBus[16], 16, uint32_t(en0Ip.size()));
+      reoEntry(mdp, 1, mrx.refillBus[17], 17, uint32_t(en0Ip.size()));
+      *mdp.reo.theirs = 2 * mdp.reo.words;
+      const uint32_t dropsBefore = dedup.dropped;
+      uint32_t reoDelivered = 0;
+      dpPoll(mdp, mio, [&](uint32_t kind, const uint8_t *, uint32_t) {
+        CHECK(kind == kDpRxEthernet);
+        ++reoDelivered;
+      }, DpIgnoreRx{}, nullptr, nullptr, &dedup, 5100);
+      CHECK(reoDelivered == 1 && dedup.dropped == dropsBefore + 1);
+
+      // Reverse direction: cookie 17's (11, 0, 0x0240) now appears on kHttErrDst at t=5200 (100 ms later) -> dropped,
+      // and when en0ReinjectActive=false, even a fresh Ethernet frame on kHttErrDst is NOT reinjected.
+      std::memset(slot(11), 0, err.entryWords * 4);
+      httdetail::putBuffer(slot(11), mrx.refillBus[17], kRxBufRbmSw1, 17);
+      *err.head = 12 * err.entryWords;
+      dpPollAwdlMo(mdp, mio, moStats, false, true, 5745, 5200000ULL, &dedup,
+                   [](const uint8_t *, uint32_t, bool, int8_t, uint32_t, uint64_t) { return false; },
+                   [](const uint8_t *, uint32_t, bool, int8_t, uint32_t, uint64_t) { return false; },
+                   [&](uint32_t, const uint8_t *, uint32_t) { CHECK(false); });
+      CHECK(moStats.errEn0DedupDropped == 1 && moStats.errEn0Reinjected == 2);
+
+      // With en0ReinjectActive=false (monitor path off), Ethernet frames on kHttErrDst are ignored & recycled.
+      fillRx(mrx, 18, en0Ip, 0, 0, true, kRxDecapEthernet);
+      stampKey(18, 11, 0, 0x0250, true);
+      std::memset(slot(12), 0, err.entryWords * 4);
+      httdetail::putBuffer(slot(12), mrx.refillBus[18], kRxBufRbmSw1, 18);
+      *err.head = 13 * err.entryWords;
+      dpPollAwdlMo(mdp, mio, moStats, false, false, 5745, 5300000ULL, &dedup,
+                   [](const uint8_t *, uint32_t, bool, int8_t, uint32_t, uint64_t) { return false; },
+                   [](const uint8_t *, uint32_t, bool, int8_t, uint32_t, uint64_t) { return false; },
+                   [&](uint32_t, const uint8_t *, uint32_t) { CHECK(false); });
+      CHECK(moStats.errEn0Reinjected == 2 && moStats.errEn0DedupDropped == 1);
+    }
     std::free(mw);
   }
   std::free(window);

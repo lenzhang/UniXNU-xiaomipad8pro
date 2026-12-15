@@ -575,11 +575,11 @@ inline uint32_t httBuildRxSelection(uint8_t *at, uint32_t capacity, uint32_t rad
   return bytes;
 }
 
-// AWDL M1 dynamic HTT_RX_RING_SELECTION_CFG modes for HAL_RXDMA_BUF:
+// AWDL dynamic HTT_RX_RING_SELECTION_CFG modes for HAL_RXDMA_BUF:
 //   kHttRxModeNormal     - FP data + FP BAR only, with rxmon_disable (kHttRxSelRxMon cleared) so en0 stays on native REO
 //   kHttRxModeAwdlAction - adds FP/MO/MD ACTION + ACTION_NOACK (0x7e00 in flags1) with kHttRxSelRxMon set during ROC
-// Note: NO MO/MD Data frames in M1 (those belong to M2).
-enum HttRxSelMode : uint32_t { kHttRxModeNormal = 0, kHttRxModeAwdlAction = 1 };
+//   kHttRxModeAwdlData   - mode 1 + MD/MO MCAST/UCAST DATA (bits 19,20,22,23 in flags3) during off-channel AWDL data ROC
+enum HttRxSelMode : uint32_t { kHttRxModeNormal = 0, kHttRxModeAwdlAction = 1, kHttRxModeAwdlData = 2 };
 
 inline uint32_t httBuildRxSelectionForMode(uint8_t *at, uint32_t capacity, uint32_t radio, HttRxSelMode mode,
                                            bool rxmonDisable)
@@ -588,26 +588,34 @@ inline uint32_t httBuildRxSelectionForMode(uint8_t *at, uint32_t capacity, uint3
   const uint32_t bytes = httBuildRxSelection(at, capacity, radio);
   if (!bytes) return 0;
   if (rxmonDisable) put32(at, get32(at) & ~kHttRxSelRxMon);
-  if (mode == kHttRxModeAwdlAction) put32(at + 4 * 3, kHttRxSelMgmtActionAll);
+  if (mode == kHttRxModeAwdlAction || mode == kHttRxModeAwdlData) put32(at + 4 * 3, kHttRxSelMgmtActionAll);
+  if (mode == kHttRxModeAwdlData) put32(at + 4 * 5, get32(at + 4 * 5) | kHttRxSelDataAwdlMoMd);
   return bytes;
 }
 
 // HTT_RX_RING_SELECTION_CFG for HAL_RXDMA_MONITOR_STATUS (ring 1): enabled during AWDL ROC to capture PPDU RSSI hints,
 // cleared with rxmon_disable (bit 28 = 0, filters = 0) on every ROC exit so en0 has zero RXMON overhead.
-inline uint32_t httBuildMonStatusSelection(uint8_t *at, uint32_t capacity, uint32_t radio, bool enable)
+inline uint32_t httBuildMonStatusSelectionForMode(uint8_t *at, uint32_t capacity, uint32_t radio, HttRxSelMode mode)
 {
   using namespace dpdetail;
   const uint32_t bytes = kHttRxSelectionWords * 4;
   if (!at || capacity < bytes) return 0;
   for (uint32_t i = 0; i < bytes; ++i) at[i] = 0;
+  const bool enable = mode != kHttRxModeNormal;
   put32(at + 0, kHttMsgRxRingSelectionCfg | ((radio + 1) & 0xffu) << 8 | kHttRingRxdmaMonitorStatus << 16 |
                     (enable ? kHttRxSelRxMon : 0u));
   put32(at + 4, kRxBufferBytes & 0xffffu);
   if (enable) {
     put32(at + 4 * 3, kHttRxSelMgmtActionAll);
+    if (mode == kHttRxModeAwdlData) put32(at + 4 * 5, kHttRxSelDataAwdlMoMd);
     put32(at + 4 * 6, kHttRxSelMonStatusTlvs);
   }
   return bytes;
+}
+
+inline uint32_t httBuildMonStatusSelection(uint8_t *at, uint32_t capacity, uint32_t radio, bool enable)
+{
+  return httBuildMonStatusSelectionForMode(at, capacity, radio, enable ? kHttRxModeAwdlAction : kHttRxModeNormal);
 }
 
 namespace dpdetail {
@@ -709,7 +717,91 @@ struct DpRxReport {
   void firmwareAttempt(uint64_t now) { nextFirmware = now + 120000; }
 };
 
+// 64-slot (peer_id, tid, seq_ctrl) 250 ms software dedup for en0 frames that may divert across REO2SW1 and
+// kHttErrDst while the AWDL RXDMA monitor path is up (REA §2.3). Unused (nullptr) when piano-wifi-awdl=0 or idle.
+struct DpRxDedup {
+  static constexpr uint32_t kSlots = 64u;
+  static constexpr uint64_t kWindowMs = 250u;
+  struct Entry {
+    uint64_t seenMs = 0;
+    uint16_t peerId = 0;
+    uint16_t seqCtrl = 0;
+    uint8_t tid = 0;
+    bool valid = false;
+  } slot[kSlots] = {};
+  uint32_t cursor = 0;
+  uint32_t dropped = 0;
+  bool amsduActiveReo = false, amsduDropReo = false;
+  bool amsduActiveRel = false, amsduDropRel = false;
+  bool amsduActiveMo = false, amsduDropMo = false;
+
+  void reset()
+  {
+    for (auto &e : slot) e = {};
+    cursor = 0;
+    amsduActiveReo = amsduDropReo = false;
+    amsduActiveRel = amsduDropRel = false;
+    amsduActiveMo = amsduDropMo = false;
+  }
+
+  bool checkAndRecord(uint16_t peerId, uint8_t tid, uint16_t seqCtrl, uint64_t nowMs)
+  {
+    for (uint32_t i = 0; i < kSlots; ++i) {
+      const Entry &e = slot[i];
+      if (!e.valid) continue;
+      if (nowMs >= e.seenMs && nowMs - e.seenMs <= kWindowMs &&
+          e.peerId == peerId && e.tid == tid && e.seqCtrl == seqCtrl) {
+        ++dropped;
+        return true;
+      }
+    }
+    slot[cursor] = {nowMs, peerId, seqCtrl, tid, true};
+    cursor = (cursor + 1) % kSlots;
+    return false;
+  }
+
+  // A-MSDU aware dedup: subframes of one MPDU share (peer_id, tid, seq_ctrl). Check on the first MSDU (or a lone
+  // MSDU without first/last place bits when not inside an A-MSDU), and propagate that verdict across remaining subframes.
+  bool checkMsdu(uint16_t peerId, uint8_t tid, uint16_t seqCtrl, uint32_t info5, uint64_t nowMs,
+                 bool &amsduActive, bool &amsduDrop)
+  {
+    const bool first = (info5 & kRxDescFirstMsdu) != 0;
+    const bool last = (info5 & kRxDescLastMsdu) != 0;
+    if (first || (!last && !amsduActive)) {
+      const bool dup = checkAndRecord(peerId, tid, seqCtrl, nowMs);
+      amsduActive = first && !last;
+      amsduDrop = amsduActive && dup;
+      return dup;
+    }
+    if (amsduActive) {
+      const bool dup = amsduDrop;
+      if (dup) ++dropped;
+      if (last) {
+        amsduActive = false;
+        amsduDrop = false;
+      }
+      return dup;
+    }
+    // Single MSDU with only last bit set (no active A-MSDU).
+    return checkAndRecord(peerId, tid, seqCtrl, nowMs);
+  }
+};
+
 namespace dpdetail {
+inline void rxSeqKey(const uint8_t *va, uint16_t &peerId, uint8_t &tid, uint16_t &seqCtrl)
+{
+  peerId = uint16_t(get16(va + kRxDescPeerId));
+  tid = uint8_t((get32(va + kRxDescMpduInfo2) >> kRxDescTidShift) & kRxDescTidMask);
+  const uint32_t info4 = get32(va + kRxDescMpduInfo4);
+  if (info4 & kRxDescSeqCtrlValid) {
+    seqCtrl = uint16_t(get16(va + kRxDescSeqCtrl));
+  } else {
+    const uint32_t seq = (info4 >> kRxDescInfo4SeqNumShift) & kRxDescInfo4SeqNumMask;
+    const uint32_t frag = (info4 >> kRxDescInfo4FragShift) & kRxDescInfo4FragMask;
+    seqCtrl = uint16_t((seq << 4) | frag);
+  }
+}
+
 // RX buffers are read-only on the CPU, so no dirty lines can survive a repost. After completion, make only the bytes the CPU
 // will read visible, including the descriptor and payload sharing the line at byte 392. Never invalidate that line twice.
 struct RxBufferView {
@@ -733,7 +825,8 @@ struct RxBufferView {
 // more than one buffer is not put together at this level: every buffer of it is dropped, its last one included (it carries the
 // rest of a frame, not a frame's beginning). Returns true when the frame was delivered.
 template <class Deliver, class Observe>
-inline bool deliverBuffer(Dp &dp, RxBufferView &buffer, bool continuation, bool &chained, Deliver &deliver, Observe &observe)
+inline bool deliverBuffer(Dp &dp, RxBufferView &buffer, bool continuation, bool &chained, Deliver &deliver, Observe &observe,
+                          DpRxDedup *dedup = nullptr, uint64_t nowMs = 0, bool *amsduActive = nullptr, bool *amsduDrop = nullptr)
 {
   buffer.syncThrough(kRxDescBytes);
   const uint8_t *va = buffer.va;
@@ -776,6 +869,12 @@ inline bool deliverBuffer(Dp &dp, RxBufferView &buffer, bool continuation, bool 
   } else if (!validLength) {
     ++dp.st.rxTooLong;
   } else {
+    if (dedup && amsduActive && amsduDrop) {
+      uint16_t keyPeer = 0, keySeq = 0;
+      uint8_t keyTid = 0;
+      rxSeqKey(va, keyPeer, keyTid, keySeq);
+      if (dedup->checkMsdu(keyPeer, keyTid, keySeq, info5, nowMs, *amsduActive, *amsduDrop)) return false;
+    }
     const bool eapol = frame[12] == 0x88 && frame[13] == 0x8e;
     ++dp.st.rxFrames;
     dp.st.rxBytes += length;
@@ -799,7 +898,7 @@ struct DpIgnoreRx {
 
 template <class Deliver, class Observe = DpIgnoreRx>
 inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observe = {}, const Msix *msix = nullptr,
-                       DpRxExceptions *rxExceptions = nullptr)
+                       DpRxExceptions *rxExceptions = nullptr, DpRxDedup *en0Dedup = nullptr, uint64_t nowMs = 0)
 {
   using namespace dpdetail;
   uint32_t seen = 0;
@@ -904,7 +1003,9 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
         continue;
       }
       RxBufferView buffer{rx->refillVa[cookie], rx->refillCache};
-      if (buffer.va) deliverBuffer(dp, buffer, continuation, dp.rxContinuationReo, deliver, observe);
+      if (buffer.va)
+        deliverBuffer(dp, buffer, continuation, dp.rxContinuationReo, deliver, observe, en0Dedup, nowMs,
+                      en0Dedup ? &en0Dedup->amsduActiveReo : nullptr, en0Dedup ? &en0Dedup->amsduDropReo : nullptr);
       else dp.rxContinuationReo = continuation;
       // the buffer goes back into the refill ring whatever its frame was
       if (httRefillPost(*rx, cookie)) ++dp.st.rxRecycled;
@@ -1047,7 +1148,8 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
         else ++dp.st.relUnicast;
         // The reorder unit may release group frames for which it has no queue. Apply the usual RX checks and deliver them.
         if (rec.source == kDpRelSrcReo && rec.reoPush == 0 && rec.reoError == kDpReoErrQueueAddrZero &&
-            deliverBuffer(dp, buffer, false, dp.rxContinuationRel, deliver, observe))
+            deliverBuffer(dp, buffer, false, dp.rxContinuationRel, deliver, observe, en0Dedup, nowMs,
+                          en0Dedup ? &en0Dedup->amsduActiveRel : nullptr, en0Dedup ? &en0Dedup->amsduDropRel : nullptr))
           ++dp.st.relDelivered;
       }
       if (dp.st.relRecorded < kDpRelRecords) dp.st.rel[dp.st.relRecorded++] = rec;
@@ -1079,9 +1181,9 @@ inline bool dpDrain(Poll poll, Stopping stopping)
   return true;
 }
 
-// ---- AWDL M1 DP RXDMA Monitor-Other (MO) Action-frame RX tap (kHttStatus0..1 + kHttErrDst) ----
+// ---- AWDL DP RXDMA Monitor-Other (MO) Action + Data RX tap & diverted-en0 reinjection (kHttStatus0..1 + kHttErrDst) ----
 // Only active when HttRx::moOwned is set (piano-wifi-awdl=1 + level 8). Recycles every status buffer, refill buffer, and
-// WBM link descriptor even when deliverActive is false. The return ring is shared with en0.
+// WBM link descriptor even when deliverActive and en0ReinjectActive are false. The return ring is shared with en0.
 // Note: whether WCN7860 requires a WMI_VDEV_TYPE_MONITOR vdev during ROC for MO MPDU payload DMA into kHttErrDst is NOT
 // assumed here and must be verified on hardware in the RAM boot (REA §2.3).
 struct DpAwdlMoStats {
@@ -1089,6 +1191,8 @@ struct DpAwdlMoStats {
   uint32_t errEntries = 0, errLinks = 0, errLinksReturned = 0, errLinkFull = 0, errLinkForeign = 0;
   uint32_t errMsdus = 0, errRecycled = 0, errRecycleFull = 0, errBadCookie = 0;
   uint32_t errDropped = 0, errActionCandidates = 0, errActionDelivered = 0;
+  uint32_t errDataCandidates = 0, errDataDelivered = 0;
+  uint32_t errEn0Reinjected = 0, errEn0DedupDropped = 0;
   int8_t lastRssiDbm = -50;
 };
 
@@ -1123,9 +1227,10 @@ inline bool scanMonStatusRssi(const uint8_t *va, int8_t &rssiOut)
 }
 }  // namespace dpdetail
 
-template <class DeliverAction>
-inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool deliverActive, uint32_t rocFreqMhz,
-                             uint64_t nowUs, DeliverAction deliverAction)
+template <class DeliverAction, class DeliverData, class DeliverEn0>
+inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool deliverActive, bool en0ReinjectActive,
+                             uint32_t rocFreqMhz, uint64_t nowUs, DpRxDedup *en0Dedup,
+                             DeliverAction deliverAction, DeliverData deliverData, DeliverEn0 deliverEn0)
 {
   using namespace dpdetail;
   HttRx *rx = dp.rx;
@@ -1190,7 +1295,7 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
       return;
     }
     ++st.errMsdus;
-    if (deliverActive && complete && rx->refillVa[cookie]) {
+    if ((deliverActive || en0ReinjectActive) && complete && rx->refillVa[cookie]) {
       RxBufferView buffer{rx->refillVa[cookie], rx->refillCache};
       buffer.syncThrough(kRxDescBytes);
       const uint8_t *va = buffer.va;
@@ -1201,16 +1306,43 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
       const uint32_t pad = (info5 >> kRxDescL3PadShift) & kRxDescL3PadMask;
       const uint32_t length = get32(va + kRxDescInfo10) & kRxDescMsduLenMask;
       const uint32_t decap = (info11 >> kRxDescDecapShift) & kRxDescDecapMask;
-      const bool okMeta = (info14 & kRxDescMsduDone) && !(info13 & kRxDescErrors) &&
-                          (decap == kRxDecapRaw || decap == kRxDecapNativeWifi) &&
-                          length >= 40 && kRxDescBytes + pad + length <= kRxBufferBytes;
-      if (okMeta) {
+      const bool doneOk = (info14 & kRxDescMsduDone) && !(info13 & kRxDescErrors) &&
+                          kRxDescBytes + pad + length <= kRxBufferBytes;
+      if (doneOk && deliverActive && (decap == kRxDecapRaw || decap == kRxDecapNativeWifi) && length >= 32) {
         buffer.syncThrough(kRxDescBytes + pad + length);
         const uint8_t *frame = va + kRxDescBytes + pad;
-        ++st.errActionCandidates;
-        if (deliverAction(frame, length, decap == kRxDecapRaw, st.lastRssiDbm, rocFreqMhz, nowUs))
-          ++st.errActionDelivered;
-      } else {
+        const uint8_t ftype = frame[0] & 0x0cu;
+        if (ftype == 0x00u && length >= 40) {
+          ++st.errActionCandidates;
+          if (deliverAction(frame, length, decap == kRxDecapRaw, st.lastRssiDbm, rocFreqMhz, nowUs))
+            ++st.errActionDelivered;
+        } else if (ftype == 0x08u) {
+          ++st.errDataCandidates;
+          if (deliverData(frame, length, decap == kRxDecapRaw, st.lastRssiDbm, rocFreqMhz, nowUs))
+            ++st.errDataDelivered;
+        } else {
+          ++st.errDropped;
+        }
+      } else if (doneOk && en0ReinjectActive && decap == kRxDecapEthernet &&
+                 !(info13 & kRxDescNullData) && length >= 14) {
+        buffer.syncThrough(kRxDescBytes + pad + length);
+        const uint8_t *frame = va + kRxDescBytes + pad;
+        bool duplicate = false;
+        if (en0Dedup) {
+          uint16_t keyPeer = 0, keySeq = 0;
+          uint8_t keyTid = 0;
+          rxSeqKey(va, keyPeer, keyTid, keySeq);
+          duplicate = en0Dedup->checkMsdu(keyPeer, keyTid, keySeq, info5, nowUs / 1000,
+                                          en0Dedup->amsduActiveMo, en0Dedup->amsduDropMo);
+        }
+        if (duplicate) {
+          ++st.errEn0DedupDropped;
+        } else {
+          const bool eapol = frame[12] == 0x88 && frame[13] == 0x8e;
+          deliverEn0(eapol ? kDpRxEapol : kDpRxEthernet, frame, length);
+          ++st.errEn0Reinjected;
+        }
+      } else if (deliverActive) {
         ++st.errDropped;
       }
     }
@@ -1299,6 +1431,15 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
     httdetail::store(errors.tail, errors.ours * errors.entryWords);
   }
   return seen;
+}
+
+template <class DeliverAction>
+inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool deliverActive, uint32_t rocFreqMhz,
+                             uint64_t nowUs, DeliverAction deliverAction)
+{
+  return dpPollAwdlMo(dp, io, st, deliverActive, false, rocFreqMhz, nowUs, nullptr, deliverAction,
+                      [](const uint8_t *, uint32_t, bool, int8_t, uint32_t, uint64_t) { return false; },
+                      [](uint32_t, const uint8_t *, uint32_t) {});
 }
 
 }  // namespace pianowifi
