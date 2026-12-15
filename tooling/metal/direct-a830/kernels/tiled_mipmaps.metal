@@ -18,8 +18,9 @@ kernel void tiled_mipmaps(texture2d<float, access::sample> src [[texture(0)]],
     if (any(xy >= extent))
         return;
     constexpr sampler linearEdge(coord::normalized, address::clamp_to_edge, filter::linear);
-    // Sample the midpoint of each fixed 2x2 footprint in the parent level.
-    float2 uv = (2.0f * float2(xy) + 1.0f) / float2(params.src_width, params.src_height);
+    // Apple's generateMipmapsForTexture: samples the parent at the child centre.
+    // Odd parents shift the 2x2 footprint by the size ratio (see generate_mipmaps.metal).
+    float2 uv = (float2(xy) + 0.5f) / float2(extent);
     float4 c = src.sample(linearEdge, uv, level(0.0f));
     if (params.encoding == 1) {
         // Storage uses the matching UNORM view. Alpha is already linear.

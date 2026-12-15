@@ -26,6 +26,7 @@ static float2 makePair(float x, float y) { return {x, y}; }
 static float2 makePair(half2 xy) { return __builtin_convertvector(xy, float2); }
 static float4 makeQuad(float2 xy, float2 zw) { return {xy.x, xy.y, zw.x, zw.y}; }
 static float4 makeQuad(float x, float y, float z, float w) { return {x, y, z, w}; }
+static uint clz(uint x) { return uint(__builtin_clz(x)); }
 
 #define device
 #define thread
