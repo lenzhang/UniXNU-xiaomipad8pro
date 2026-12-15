@@ -48,6 +48,11 @@ COLUMNS = ("id", "ledger", "command", "expected", "known_positive", "needs", "ow
 ANCHOR = "REGRESS-RC="
 # The installer's own codes for "no destination" and "timed out"; 255 is ssh's own connection failure.
 NO_TARGET, TIMED_OUT, SSH_LOST = 69, 124, 255
+# A transport failure, not an answer: the read is tried again after a settle (12-15: both pads timed out in the banner
+# exchange right after the first disk boot, then answered the same rows minutes later). Rows are read-only, so a second
+# try changes nothing. REGRESS_SSH_TRIES (3) and REGRESS_SSH_SETTLE_S (15) bound it.
+TRANSPORT = re.compile(r"banner exchange|No SSH destination|kex_exchange_identification|ssh_exchange_identification|"
+                       r"Connection (?:timed out|refused|reset|closed)|Operation timed out|No route to host|Host is down")
 RULE_KINDS = ("re", "nore", "count", "num", "skip unless")
 NEED = re.compile(r"(display-on|content|slept|aerial|vp09|(?:uptime|idle)(?:<=|>=)\d+)")
 # A read-back changes nothing: no redirect but the three harmless ones, none of these words.
@@ -231,6 +236,10 @@ class Regress:
         self.out = out
         self.log = out / "ssh.log"
         self.sleep_note = ""
+        self.tries = max(1, int(os.environ.get("REGRESS_SSH_TRIES", 3)))
+        self.settle = float(os.environ.get("REGRESS_SSH_SETTLE_S", 15))
+        self.retried = []     # (what, tries, recovered) per read that met a transport failure
+        self.gone = False     # a whole series failed and nothing answered since: one try each until something does
 
     def close(self):
         shutil.rmtree(self.scratch, ignore_errors=True)
@@ -239,9 +248,25 @@ class Regress:
         result = self.run.remote("sh -c " + shlex.quote(command), self.log, timeout, sudo=sudo)
         return result.returncode, result.stdout
 
+    def settled(self, what, command, timeout, sudo=False):
+        """ssh, tried again after a settle while it fails in transport (exit 69 or 255 with a connection message)."""
+        tries = 1 if self.gone else self.tries
+        for attempt in range(1, tries + 1):
+            code, output = self.ssh(command, timeout, sudo=sudo)
+            if code not in (NO_TARGET, SSH_LOST) or not TRANSPORT.search(output):
+                self.gone = False
+                if attempt > 1:
+                    self.retried.append((what, attempt, True))
+                return code, output, attempt
+            if attempt < tries:
+                time.sleep(self.settle)
+        self.gone = True
+        self.retried.append((what, tries, False))
+        return code, output, tries
+
     def facts(self):
         """Every need of this boot, as the PROBE command's key=value lines."""
-        code, output = self.ssh(PROBE, 30)
+        code, output, _ = self.settled("need read", PROBE, 30)
         if code != 0 or "uuid=" not in output:
             raise ConfigError(f"the tablet did not answer the need read (exit {code}): {output.strip()[-200:]!r}")
         return dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
@@ -250,12 +275,13 @@ class Regress:
         """Run one row: its command, then the exit line the remote shell appends."""
         command = check.command[5:] if check.root else check.command
         host_now, started = int(time.time()), time.monotonic()
-        code, output = self.ssh(command + f'; echo "{ANCHOR}$?"', check.timeout, sudo=check.root)
+        code, output, tries = self.settled(check.id, command + f'; echo "{ANCHOR}$?"', check.timeout, sudo=check.root)
         seconds = round(time.monotonic() - started, 1)
         if code == TIMED_OUT:
             return "TIMEOUT", f"no answer in {check.timeout:.0f} s", seconds
         if code in (NO_TARGET, SSH_LOST):
-            return "ERROR", f"ssh exit {code}: {output.strip()[-200:]}", seconds
+            after = f" ({tries} tries)" if tries > 1 else ""
+            return "ERROR", f"ssh exit {code}{after}: {output.strip()[-200:]}", seconds
         lines = output.rstrip("\n").split("\n")
         if not lines or not re.fullmatch(ANCHOR + r"\d+", lines[-1].strip()):
             return "ERROR", f"the remote shell did not report (exit {code}): {output.strip()[-200:]!r}", seconds
@@ -345,6 +371,8 @@ def main(argv=None):
         return stop(error)
     finally:
         regress.close()
+        for what, tries, recovered in regress.retried:
+            print(f"ssh-retry {what}: {'answered on try' if recovered else 'no answer after'} {tries}", flush=True)
     return report(out, args, facts, results, checks)
 
 

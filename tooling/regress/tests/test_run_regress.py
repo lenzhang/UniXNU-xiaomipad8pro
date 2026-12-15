@@ -268,7 +268,7 @@ class Rig:
         (self.root / "ssh").chmod(0o700)
         env = {key: value for key, value in os.environ.items() if not key.startswith("PIANO_")}
         env.update(REGRESS_FAKE_SSH=str(self.write("script.json", json.dumps(script))), REGRESS_FAKE_CALLS=str(self.calls),
-                   REGRESS_FAKE_LEFT=str(self.root / f"left-{self.count}.json"), REGRESS_SLEEP_WAIT_S="2",
+                   REGRESS_FAKE_LEFT=str(self.root / f"left-{self.count}.json"), REGRESS_SLEEP_WAIT_S="2", REGRESS_SSH_SETTLE_S="0",
                    PAD_INSTALL_SSH=str(self.root / "ssh"), PAD_INSTALL_SSH_KEY=str(self.write("key", "fake identity")),
                    PAD_INSTALL_REPO=str(self.root), PAD_INSTALL_LOCK_DIR=str(self.root),
                    PAD_INSTALL_PAD1_SSH_TARGET="leo@fake-tablet", PAD_INSTALL_PAD2_SSH_TARGET="leo@fake-tablet")
@@ -430,10 +430,45 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("unknown oid 'machdep.piano_video_direct_state'", detail)
         self.assertEqual(self.rig.rows["pmset-defaults-no-override"][0], "FAIL")
         self.assertIn("the command exited 2", self.rig.rows["pmset-defaults-no-override"][1])
-        self.assertEqual(self.rig.rows["wifi-ps-sae-defaults"], ("ERROR", "ssh exit 255: ssh: connect to host: No route to host"))
+        self.assertEqual(self.rig.rows["wifi-ps-sae-defaults"],
+                         ("ERROR", "ssh exit 255 (3 tries): ssh: connect to host: No route to host"))
         self.assertIn("the remote shell did not report (exit 1): 'sudo: 1 incorrect password attempt'",
                       self.rig.rows["flips-over-copies-while-lit"][1])
         self.assertEqual(self.rig.run(swap(HEALTHY, "uuid=$(", "ssh_exchange_identification: Connection closed", rc=255)).returncode, 2)
+
+    def test_a_banner_timeout_is_tried_again_and_the_row_is_judged_on_its_answer(self):
+        # 12-15, both pads after the first disk boot: "Connection timed out during banner exchange" (255) and "No SSH
+        # destination ready" (69) on one read, the same row answering on the next
+        banner = "Connection to fe80::1%en8 port 22: Connection timed out during banner exchange"
+        entries = before(HEALTHY, "machdep.piano_wifi_ps", ["machdep.piano_wifi_ps", banner, 255, 0, 1])
+        entries = before(entries, "flip mode:", ["flip mode:", "No SSH destination ready for pad1", 69, 0, 1])
+        entries = before(entries, "uuid=$(", ["uuid=$(", banner, 255, 0, 1])
+        result = self.rig.run(entries)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.rig.rows["wifi-ps-sae-defaults"][0], "PASS")
+        self.assertNotIn("ERROR", {status for status, _ in self.rig.rows.values()})
+        for what in ("need read", "wifi-ps-sae-defaults", "flips-over-copies-while-lit"):
+            self.assertIn(f"ssh-retry {what}: answered on try 2", result.stdout)
+        self.assertEqual(sum("machdep.piano_wifi_ps" in call["command"] for call in self.rig.calls), 2)
+
+    def test_an_answer_is_never_tried_again_and_a_gone_pad_gets_one_try_per_read(self):
+        # a failing command (its shell answered) and a sudo refusal are answers, not transport: one call each
+        entries = swap(HEALTHY, "flip mode:", "sudo: 1 incorrect password attempt", rc=1)
+        result = self.rig.run(entries)
+        self.assertEqual(sum("flip mode:" in call["command"] for call in self.rig.calls), 1)
+        self.assertNotIn("ssh-retry", result.stdout)
+        # the pad gone after the need read: the first row's series fails (3 tries), later rows one try until one answers
+        gone = "ssh: connect to host fe80::1%en8 port 22: Operation timed out"
+        checks = self.rig.write("checks.tsv", "\n".join(
+            f"{name}\t1\t/bin/echo {name}\tre {name}\tknown\t\tyes\tUNVERIFIED\t" for name in ("ra", "rb", "rc")))
+        result = self.rig.run([["uuid=$(", probe(), 0, 0, None], ["/bin/echo ra", gone, 255, 0, None],
+                               ["/bin/echo rb", gone, 255, 0, None], ["/bin/echo rc", "rc", 0, 0, None]], checks=checks)
+        self.assertEqual([sum(f"/bin/echo {name}" in call["command"] for call in self.rig.calls) for name in ("ra", "rb", "rc")],
+                         [3, 1, 1], "three tries for the first row, then one try each while nothing answers")
+        self.assertEqual((self.rig.rows["ra"][0], self.rig.rows["rb"][0], self.rig.rows["rc"][0]), ("ERROR", "ERROR", "PASS"))
+        self.assertIn("ssh exit 255 (3 tries)", self.rig.rows["ra"][1])
+        self.assertIn("ssh-retry ra: no answer after 3", result.stdout)
+        self.assertIn("ssh-retry rb: no answer after 1", result.stdout)
 
     def test_a_command_that_does_not_answer_in_time_is_a_timeout(self):
         checks = self.rig.write("checks.tsv", "\n".join([
