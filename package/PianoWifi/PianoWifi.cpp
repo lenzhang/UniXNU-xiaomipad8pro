@@ -4509,7 +4509,7 @@ int sysctlLinkDrop(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   if (gArgs.level < 8 || !gArgs.rejoin) return ENOTSUP;
   if (incoming) {
     struct piano_wifi_assoc_snapshot snapshot = {};
-    if (piano_wifi_assoc_snapshot_v6(&snapshot) || !snapshot.authorized) return ENOTCONN;
+    if (piano_wifi_assoc_snapshot_v7(&snapshot) || !snapshot.authorized) return ENOTCONN;
     uint32_t empty = 0;
     if (!__atomic_compare_exchange_n(&gLinkDropRequested, &empty, uint32_t(incoming), false,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return EBUSY;
@@ -6006,6 +6006,8 @@ void publishStationState(bool clear = false)
     sample.phy_mode = uint16_t(gSta.phy.phyMode);
     sample.center_frequency_mhz = uint16_t(gSta.phy.centerFreq);
     sample.spatial_streams = uint8_t(gSta.phy.nss160 ? gSta.phy.nss160 : gSta.phy.nss);
+    sample.short_guard_interval = assocShortGuardInterval(gSta.phy);
+    sample.peer_rx_streams = uint8_t(assocPeerRxStreams(gSta.phy, net));
     // The firmware history is in units of 100 kbit/s. Zero is unknown until this association has a sample.
     if (gL8.live && gVdevCounters.seen && gVdevCounters.beaconGeneration == gNetLink.generation)
       sample.rate_mbps = gVdevCounters.txRate / 10u;
@@ -6170,7 +6172,7 @@ extern "C" void piano_wifi_assoc_availability_end(void)
   IOLockUnlock(gProfileLock);
 }
 
-extern "C" int piano_wifi_assoc_snapshot_v6(struct piano_wifi_assoc_snapshot *out)
+extern "C" int piano_wifi_assoc_snapshot_v7(struct piano_wifi_assoc_snapshot *out)
 {
   if (!out) return EINVAL;
   WifiJoinRequest request;

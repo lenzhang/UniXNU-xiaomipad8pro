@@ -431,4 +431,43 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
 
 inline const char *phyKindName(uint32_t kind) { return kind == kPhyHe ? "HE" : kind == kPhyVht ? "VHT" : kind == kPhyHt ? "HT" : "legacy"; }
 
+// The association's short-GI capability. Firmware still selects the GI for each transmission.
+inline bool assocShortGuardInterval(const PhyChoice &phy)
+{
+  if (phy.he) {
+    // The optional 0.8 us GI modes for 1x HE-LTF (PHY byte 1) and 4x HE-LTF (PHY byte 7).
+    const uint8_t peer1 = uint8_t(phy.heCapPhy[0] >> 8);
+    const uint8_t peer7 = uint8_t(phy.heCapPhy[1] >> 24);
+    return (peer1 & phy.heAdvPhy[1] & 0x40) || (peer7 & phy.heAdvPhy[7] & 0x04);
+  }
+  if (phy.bw160) return false; // The station's VHT IE advertises short GI at 80 MHz only.
+  if (phy.bw80) return (phy.vhtCaps & kOwnVhtCap & kDot11VhtCapSgi80) != 0;
+  return (phy.htCaps & (phy.bw40 ? kDot11HtCapSgi40 : kDot11HtCapSgi20)) != 0;
+}
+
+// Read the selected AP's RX map at the operating width, before the station's NSS limit.
+inline unsigned assocPeerRxStreams(const PhyChoice &phy, const ScanEntry &net)
+{
+  using namespace phydetail;
+  switch (phy.kind) {
+  case kPhyHe: {
+    const uint8_t *rx = net.heCap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes;
+    return mapStreams(get16(rx + (phy.bw160 ? kDot11HeMcsNssBytes : 0)));
+  }
+  case kPhyVht:
+    return mapStreams(get16(net.vhtCap + 4));
+  case kPhyHt: {
+    const uint8_t *rx = net.htCap + 3;
+    // Equal-modulation MCS 0-31 use eight bits per stream. Unequal modulation
+    // uses MCS 33-38 for two, 39-52 for three and 53-76 for four streams.
+    if (rx[3] || (rx[6] & 0xe0) || rx[7] || rx[8] || (rx[9] & 0x1f)) return 4;
+    if (rx[2] || (rx[4] & 0x80) || rx[5] || (rx[6] & 0x1f)) return 3;
+    if (rx[1] || (rx[4] & 0x7e)) return 2;
+    return 1;
+  }
+  default:
+    return 1;
+  }
+}
+
 }  // namespace pianowifi

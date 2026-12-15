@@ -954,6 +954,8 @@ struct Association {
   uint16_t phyMode = 0;
   uint16_t centerFrequencyMhz = 0;
   uint8_t spatialStreams = 0;
+  uint8_t shortGuardInterval = 0;
+  uint8_t peerRxStreams = 0;
   int32_t rssi = -95;
   int32_t noise = -95;
   uint32_t rate = 0;
@@ -982,6 +984,8 @@ inline Association associationFromSnapshot(const struct piano_wifi_assoc_snapsho
   next.phyMode = raw.phy_mode;
   next.centerFrequencyMhz = raw.center_frequency_mhz;
   next.spatialStreams = raw.spatial_streams;
+  next.shortGuardInterval = raw.short_guard_interval;
+  next.peerRxStreams = raw.peer_rx_streams;
   next.rssi = raw.rssi_dbm;
   next.noise = raw.noise_dbm;
   next.rate = raw.rate_mbps;
@@ -1678,19 +1682,30 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
     a.error = scalar(rq, io, s.association.associated ? s.association.spatialStreams : 0, a);
     return a;
   case kGuardInterval:
+    a.error = scalar(rq, io, s.association.associated ? s.association.shortGuardInterval : 0, a);
+    return a;
   case kMcs:
-    // The station snapshot does not carry a per-transmission MCS or guard interval.
+    // Firmware's rate history does not supply a measured MCS index.
     a.error = scalar(rq, io, 0, a);
     return a;
   case kMcsVht: {
-    const VhtMcs reply = {1, 0, s.association.associated ? uint32_t(s.association.spatialStreams) : 0, 0, 0};
+    VhtMcs reply = {1, 0, 0, 0, 0};
+    if (s.association.associated) {
+      reply.spatialStreams = s.association.spatialStreams;
+      reply.bandwidth = operatingWidth(s.association);
+      reply.guardInterval = s.association.shortGuardInterval;
+    }
     a.error = rq.length >= sizeof reply && rq.data ? copyOut(rq, io, &reply, sizeof reply, a) : scalar(rq, io, 0, a);
     return a;
   }
-  case kTxNss:
+  case kTxNss: {
+    const uint32_t nss = s.association.associated ? s.association.spatialStreams : 0;
+    // CoreWiFi's direct GET asks for a four-byte scalar. Also support the versioned reply.
+    a.error = s.association.associated && rq.length == sizeof nss ? scalar(rq, io, nss, a) : value(rq, io, nss, a);
+    return a;
+  }
   case kMaxNssForAp:
-    // Per-transmission NSS and the AP's maximum NSS are distinct from the negotiated stream count in GET 353.
-    a.error = value(rq, io, 0, a);
+    a.error = value(rq, io, s.association.associated ? s.association.peerRxStreams : 0, a);
     return a;
   case kLqmConfig:
     a.error = value(rq, io, 0, a);

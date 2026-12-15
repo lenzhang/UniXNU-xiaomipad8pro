@@ -573,22 +573,27 @@ static void testPhyTelemetryAndLqmShapes()
 {
   Rig r;
   piano_wifi_assoc_snapshot raw = {};
+  raw.version = PIANO_WIFI_ASSOC_SNAPSHOT_VERSION;
   raw.associated = 1;
-  raw.reserved = 3;
-  raw.phy_mode = 18;
+  raw.reserved = pianowifi::kPhyHe;
+  raw.phy_mode = kWmiModeHe80;
+  raw.channel_width_mhz = 80;
   raw.rate_mbps = 54;
   raw.spatial_streams = 2;
+  raw.short_guard_interval = 1;
+  raw.peer_rx_streams = 4;
   r.st.association = associationFromSnapshot(raw);
   CHECK(r.ask(false, 8, 4).wrote == 4 && r.u32(0) == 54);
   CHECK(r.ask(false, 8, 0, false).error == 0 && r.rq.value == 54);
   for (int32_t type : {kTxNss, kMaxNssForAp, kLqmConfig}) {
+    const uint32_t expected = type == kTxNss ? 2 : type == kMaxNssForAp ? 4 : 0;
     Answer a = r.ask(false, type, 0, false);
-    CHECK(a.error == 0 && !a.accepted && r.rq.value == 0 && r.st.acceptedUnknown == 0);
+    CHECK(a.error == 0 && !a.accepted && uint32_t(r.rq.value) == expected && r.st.acceptedUnknown == 0);
     a = r.ask(false, type, 8);
-    CHECK(a.error == 0 && a.wrote == 8 && !a.accepted && r.u32(0) == 1 && r.u32(4) == 0 && r.st.acceptedUnknown == 0);
+    CHECK(a.error == 0 && a.wrote == 8 && !a.accepted && r.u32(0) == 1 && r.u32(4) == expected && r.st.acceptedUnknown == 0);
   }
-  for (int32_t type : {55, 57, 353}) {
-    const uint32_t expected = type == 353 ? 2 : 0;
+  for (int32_t type : {55, 57, 196, 353}) {
+    const uint32_t expected = type == 55 ? 1 : type == 57 ? 0 : 2;
     Answer a = r.ask(false, type, 0, false);
     CHECK(a.error == 0 && !a.accepted && uint32_t(r.rq.value) == expected);
     a = r.ask(false, type, 4);
@@ -596,14 +601,19 @@ static void testPhyTelemetryAndLqmShapes()
   }
   Answer vht = r.ask(false, 195, 20);
   CHECK(vht.error == 0 && vht.wrote == 20 && !vht.accepted && r.u32(0) == 1 && r.u32(4) == 0 &&
-        r.u32(8) == 2 && r.u32(16) == 0 && r.at(20)[0] == 0xa5);
+        r.u32(8) == 2 && r.u32(12) == 80 && r.u32(16) == 1 && r.at(20)[0] == 0xa5);
+  CHECK(r.ask(false, 195, 0, false).error == 0 && r.rq.value == 0);
   raw.spatial_streams = 1;
   r.st.association = associationFromSnapshot(raw);
   CHECK(r.ask(false, 353, 4).error == 0 && r.u32(0) == 1);
   r.st.association.associated = false;
   CHECK(r.ask(false, 8, 4).error == kErrNotAssociated);
   CHECK(r.ask(false, 353, 4).error == 0 && r.u32(0) == 0);
-  CHECK(r.ask(false, 195, 20).error == 0 && r.u32(8) == 0);
+  for (int32_t type : {55, 57, 195, 196, 259})
+    CHECK(r.ask(false, type, 0, false).error == 0 && r.rq.value == 0);
+  CHECK(r.ask(false, 195, 20).error == 0 && r.u32(0) == 1 && r.u32(4) == 0 &&
+        r.u32(8) == 0 && r.u32(12) == 0 && r.u32(16) == 0);
+  CHECK(r.ask(false, 196, 4).wrote == 4 && r.u32(0) == 1);
   CHECK(kLqmSummaryBytes == 5536);
   Answer a = r.ask(false, kLqmSummary, kLqmSummaryBytes);
   CHECK(a.error == 0 && a.wrote == kLqmSummaryBytes && !a.accepted && r.st.acceptedUnknown == 0);
