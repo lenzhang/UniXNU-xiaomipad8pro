@@ -27,7 +27,7 @@ void awaitCompletions(const std::shared_ptr<std::atomic<unsigned>>& held,
                       const std::shared_ptr<std::atomic<unsigned>>& successor)
 {
     for (unsigned spin = 0; (held->load() != 1 || successor->load() != 1) && spin < 2000; ++spin)
-        dispatch_usleep(1000);
+        usleep(1000);
 }
 
 // Group 1: two descriptor-limited queues keep independent admission credits; a count-1 queue
