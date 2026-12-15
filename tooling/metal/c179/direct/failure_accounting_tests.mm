@@ -36,6 +36,8 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <os/log.h>
+#include <objc/runtime.h>
 #include <spawn.h>
 #include <stdexcept>
 #include <string>
@@ -351,6 +353,7 @@ struct NmbEncoder {
     std::vector<std::function<bool()>> steps;
     size_t native_steps = 0;
     int enqueue_return = 1;
+    unsigned vulkanDispatches = 0;
 
     void finish()
     {
@@ -385,13 +388,41 @@ static NSData *functionBitcode(NBFunction *) { return nil; }
 #define PIANO_FRONTEND_HAS_DIRECT_FAILURE_FIELDS 1
 #include "DirectCompute.inc"
 
-// Hybrid NBCommandBuffer + NBComputeEncoder harness mirroring frontend-installed.patch!
-@interface HybridCommandBuffer : NSObject
+// Compile production methods over synchronous bridge stubs. A regression to
+// the old route calls one of these functions, even with a valid legacy handle.
+static bool nmb_compute_dispatch(NmbEncoder *enc, const uint64_t *, const uint64_t *, bool)
+{
+    ++enc->vulkanDispatches;
+    return true;
+}
+static bool nmb_compute_dispatch_indirect(NmbEncoder *enc, NmbBuffer *, size_t, const uint64_t *)
+{
+    ++enc->vulkanDispatches;
+    return true;
+}
+
+static int nmb_command_buffer_status(void *) { return MTLCommandBufferStatusCompleted; }
+static void nmb_command_buffer_error(void *, char *, size_t) { std::abort(); }
+static uint64_t nmb_command_buffer_metal_error_code(void *) { std::abort(); }
+static bool nativeBridgeHasMetalFallback(Class, SEL) { return true; }
+static void (*gMissing)(const char *, const char *);
+static bool logToStderr() { return false; }
+static void noteProblem(NSString *) {}
+#include "TestMissing.inc"
+
+@interface NBEncoderInfo : NSObject
+@property(nonatomic) MTLCommandEncoderErrorState errorState;
+@end
+@interface HybridCommandBuffer : NSObject {
+@public
+    NmbEncoder _nmb;
+    void *_handle;
+    NSArray *_encoderInfo;
+    struct { unsigned dispatches; } encodedWork;
+}
 @property(atomic, copy) NSString *encodeFailure;
-@property(atomic) BOOL committed;
-@property(atomic) BOOL failedLocally;
-@property(nonatomic) size_t vulkanDispatches;
-@property(nonatomic) NmbEncoder *encoderHandle;
+@property(atomic) BOOL committed, submitted, failedLocally, queueSlot, schedulingDelivered;
+@property(nonatomic, strong) NSMutableSet *resourceOwners;
 - (void)refuse:(NSString *)what;
 - (void)commit;
 - (MTLCommandBufferStatus)status;
@@ -399,54 +430,29 @@ static NSData *functionBitcode(NBFunction *) { return nil; }
 @end
 
 @implementation HybridCommandBuffer
-- (void)refuse:(NSString *)what
-{
-    if (!self.encodeFailure)
-        self.encodeFailure = what;
-}
 - (void)commit
 {
     self.committed = YES;
-    if (self.encodeFailure) {
+    if (self.encodeFailure)
         self.failedLocally = YES;
-    } else if (self.encoderHandle) {
-        self.encoderHandle->finish();
-    }
+    else
+        _nmb.finish();
+    self.submitted = YES;
 }
-- (MTLCommandBufferStatus)status
-{
-    if (self.failedLocally)
-        return MTLCommandBufferStatusError;
-    return self.committed ? MTLCommandBufferStatusCompleted : MTLCommandBufferStatusNotEnqueued;
-}
-- (NSError *)error
-{
-    if (!self.failedLocally)
-        return nil;
-    return [NSError errorWithDomain:MTLCommandBufferErrorDomain
-                               code:MTLCommandBufferErrorInternal
-                           userInfo:@{NSLocalizedDescriptionKey: self.encodeFailure ?: @"refused"}];
-}
+#define NBLOG(...) ((void)0)
+#include "TestCommandBuffer.inc"
+#undef NBLOG
 @end
 
+static unsigned gDispatches;
+static bool dumpMaybe(HybridCommandBuffer *) { return false; }
+
 @interface HybridComputeEncoder : NSObject {
-@public
     std::unique_ptr<DirectEncoder> _directWork;
-    NmbEncoder _nmb;
 }
 @property(nonatomic, strong) HybridCommandBuffer *commandBuffer;
 - (DirectEncoder *)nativeCompute;
-- (int)dispatchNative:(const std::array<uint64_t, 3> &)size
-                group:(const std::array<uint64_t, 3> &)group
-              threads:(bool)threads
-             indirect:(NBBuffer *)buffer
-               offset:(size_t)offset;
-- (void)dispatch:(const std::array<uint64_t, 3> &)size
-           group:(const std::array<uint64_t, 3> &)group
-         threads:(bool)threads;
-- (void)dispatchIndirect:(NBBuffer *)buffer
-                  offset:(size_t)offset
-                   group:(const std::array<uint64_t, 3> &)group;
+- (NmbEncoder *)handle;
 @end
 
 @implementation HybridComputeEncoder
@@ -454,65 +460,17 @@ static NSData *functionBitcode(NBFunction *) { return nil; }
 {
     if ((self = [super init])) {
         self.commandBuffer = cb;
-        cb.encoderHandle = &_nmb;
+        cb.resourceOwners = [NSMutableSet set];
     }
     return self;
 }
-- (DirectEncoder *)nativeCompute
-{
-    if (directComputeOrRtRequested() && !_directWork)
-        _directWork = std::make_unique<DirectEncoder>();
-    return _directWork.get();
-}
-// Mirrors frontend-installed.patch / frontend.patch dispatchNative: verbatim.
-- (int)dispatchNative:(const std::array<uint64_t, 3> &)size
-                group:(const std::array<uint64_t, 3> &)group
-              threads:(bool)threads
-             indirect:(NBBuffer *)buffer
-               offset:(size_t)offset
-{
-    if (!directComputeOrRtRequested())
-        return 0;
-    if (self.commandBuffer.encodeFailure)
-        return -1;
-    auto *work = [self nativeCompute];
-    const int route = work->dispatch(&_nmb, size, group, threads, buffer, offset);
-    if (route == 1)
-        return 1;
-    work->batch.reset();
-    NSString *reason = work->lastFailure[0]
-        ? [NSString stringWithUTF8String:work->lastFailure]
-        : @"Direct compute dispatch failed";
-    [self.commandBuffer refuse:reason];
-    return -1;
-}
-- (void)dispatch:(const std::array<uint64_t, 3> &)size
-           group:(const std::array<uint64_t, 3> &)group
-         threads:(bool)threads
-{
-    const int route = [self dispatchNative:size group:group threads:threads indirect:nil offset:0];
-    if (!route)
-        self.commandBuffer.vulkanDispatches++;
-}
-- (void)dispatchIndirect:(NBBuffer *)buffer
-                  offset:(size_t)offset
-                   group:(const std::array<uint64_t, 3> &)group
-{
-    const int route = [self dispatchNative:{} group:group threads:false indirect:buffer offset:offset];
-    if (!route)
-        self.commandBuffer.vulkanDispatches++;
-}
+- (NmbEncoder *)handle { return &_commandBuffer->_nmb; }
+- (void)dumpDraw:(NSString *)line { (void)line; }
+- (void)check:(bool)ok what:(const char *)what { require(ok, what); }
+#define ENCODE(...) do { __VA_ARGS__; } while (0)
+#include "TestComputeEncoder.inc"
+#undef ENCODE
 @end
-
-// Harness matching frontend-installed.patch logMissing / gDeviceMetalFallbacks.
-static bool testFrontendSelectorFallthrough(const char *clsName, const char *selName, bool superclassFallback)
-{
-    char detail[256];
-    std::snprintf(detail, sizeof(detail), "class=%.96s selector=%.110s superclass_fallback=%u",
-                  clsName, selName, unsigned(superclassFallback));
-    record_failure(FailureReason::selector_fallthrough, detail);
-    return true;
-}
 
 namespace {
 
@@ -669,7 +627,7 @@ void assertHybridHardError(HybridCommandBuffer *cb, FailureReason expectedReason
                            std::string_view expectedDetailSubstr, const char *label)
 {
     [cb commit];
-    require(cb.vulkanDispatches == 0, (std::string(label) + ": fell back to Vulkan!").c_str());
+    require(cb->_nmb.vulkanDispatches == 0, (std::string(label) + ": fell back to Vulkan!").c_str());
     require(cb.status == MTLCommandBufferStatusError,
             (std::string(label) + ": command buffer did not fail").c_str());
     NSError *err = cb.error;
@@ -713,8 +671,9 @@ void testHybridFallbacksBecomeHardErrors(NSData *vectorAddAir, NSData *texturesA
         w->buffers[2].buffer = bufC;
         [enc dispatch:{1, 1, 1} group:{64, 1, 1} threads:false];
         [cb commit];
-        require(cb.status == MTLCommandBufferStatusCompleted && cb.vulkanDispatches == 0,
+        require(cb.status == MTLCommandBufferStatusCompleted && cb->_nmb.vulkanDispatches == 0,
                 "happy Direct dispatch failed");
+        require(gHybrid.dispatches_completed == 1, "happy dispatch did not execute");
         require(total_failure_count() == 0, "happy dispatch recorded failures");
     }
 
@@ -739,7 +698,7 @@ void testHybridFallbacksBecomeHardErrors(NSData *vectorAddAir, NSData *texturesA
 
     // 2. dispatch_size_limit (zero group axis, > UINT32_MAX grid, > maxTotalThreads)
     {
-        auto runSizeCase = [&](std::array<uint64_t, 3> grid, std::array<uint64_t, 3> group,
+        auto runSizeCase = [&](MTLSize grid, MTLSize group,
                                uint64_t expectedCount, const char *detailSubstr) {
             auto *cb = [HybridCommandBuffer new];
             auto *enc = [[HybridComputeEncoder alloc] initWithCommandBuffer:cb];
@@ -758,6 +717,18 @@ void testHybridFallbacksBecomeHardErrors(NSData *vectorAddAir, NSData *texturesA
         runSizeCase({1, 1, 1}, {0, 1, 1}, 1, "axis_zero_or_overflow");
         runSizeCase({uint64_t(UINT32_MAX) + 1, 1, 1}, {64, 1, 1}, 2, "axis_zero_or_overflow");
         runSizeCase({1, 1, 1}, {2048, 1, 1}, 3, "exceeds_max_threads");
+    }
+
+    // A 64-byte entry preview can truncate a multi-byte character. A nil
+    // NSString passed to refuse: would leave the command buffer successful.
+    {
+        auto *cb = [HybridCommandBuffer new];
+        auto *enc = [[HybridComputeEncoder alloc] initWithCommandBuffer:cb];
+        NSString *prefix = [@"" stringByPaddingToLength:63 withString:@"a" startingAtIndex:0];
+        [enc nativeCompute]->pipeline = makeHybridPipeline(vectorAddAir, [prefix stringByAppendingString:@"é"]);
+        [enc dispatch:{1, 1, 1} group:{0, 1, 1} threads:false];
+        assertHybridHardError(cb, FailureReason::dispatch_size_limit, "", "truncated UTF-8");
+        require(failure_count(FailureReason::dispatch_size_limit) == 4, "truncated diagnostic counted twice");
     }
 
     // 3. dispatch_variant_failed (corrupt/unsupported AIR + cached second dispatch + RT disabled)
@@ -909,7 +880,8 @@ void testHybridFallbacksBecomeHardErrors(NSData *vectorAddAir, NSData *texturesA
             w->buffers[0].buffer = bufA;
             w->buffers[1].buffer = bufB;
             w->buffers[2].buffer = bufC;
-            [enc dispatchIndirect:unbindableIndirect offset:16 group:{64, 1, 1}];
+            [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)unbindableIndirect
+                                  indirectBufferOffset:16 threadsPerThreadgroup:{64, 1, 1}];
             assertHybridHardError(cb, FailureReason::dispatch_indirect_unbindable, "storage=private",
                                   "indirect unbindable");
             require(failure_count(FailureReason::dispatch_indirect_unbindable) == uint64_t(attempt),
@@ -919,7 +891,7 @@ void testHybridFallbacksBecomeHardErrors(NSData *vectorAddAir, NSData *texturesA
         }
     }
 
-    // 8. dispatch_validate_failed (engine->validate throws on threadgroup memory > limit / invalid grid)
+    // 8. dispatch_validate_failed (engine->validate rejects a misaligned indirect offset)
     {
         for (int attempt = 1; attempt <= 2; ++attempt) {
             auto *cb = [HybridCommandBuffer new];
@@ -929,11 +901,9 @@ void testHybridFallbacksBecomeHardErrors(NSData *vectorAddAir, NSData *texturesA
             w->buffers[0].buffer = bufA;
             w->buffers[1].buffer = bufB;
             w->buffers[2].buffer = bufC;
-            // Grid {0, 0, 0} on non-indirect dispatch triggers engine->validate throw ("invalid logical grid size")
-            // OR huge threadgroup memory triggers validate throw.
-            w->threadgroup[0] = 64 * 1024 * 1024;
-            [enc dispatch:{1, 1, 1} group:{64, 1, 1} threads:false];
-            assertHybridHardError(cb, FailureReason::dispatch_validate_failed, "op=validate",
+            [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)bufA
+                                  indirectBufferOffset:1 threadsPerThreadgroup:{64, 1, 1}];
+            assertHybridHardError(cb, FailureReason::dispatch_validate_failed, "invalid GPU indirect-dispatch buffer",
                                   "validate throw");
             require(failure_count(FailureReason::dispatch_validate_failed) == uint64_t(attempt),
                     "dispatch_validate_failed count mismatch");
@@ -942,11 +912,11 @@ void testHybridFallbacksBecomeHardErrors(NSData *vectorAddAir, NSData *texturesA
         }
     }
 
-    // 9. command_buffer_failed when nmb_compute_direct returns 0 (was silent fallback!)
-    {
+    // 9. The bridge can decline (0) or reject (-1) the enqueue.
+    for (int status : {0, -1}) {
         auto *cb = [HybridCommandBuffer new];
         auto *enc = [[HybridComputeEncoder alloc] initWithCommandBuffer:cb];
-        enc->_nmb.enqueue_return = 0;
+        cb->_nmb.enqueue_return = status;
         auto *w = [enc nativeCompute];
         w->pipeline = goodPipe;
         w->buffers[0].buffer = bufA;
@@ -955,7 +925,7 @@ void testHybridFallbacksBecomeHardErrors(NSData *vectorAddAir, NSData *texturesA
         [enc dispatch:{1, 1, 1} group:{64, 1, 1} threads:false];
         assertHybridHardError(cb, FailureReason::command_buffer_failed, "op=enqueue",
                               "enqueue rejection");
-        require(failure_count(FailureReason::command_buffer_failed) == 1,
+        require(failure_count(FailureReason::command_buffer_failed) == uint64_t(1 - status),
                 "command_buffer_failed count mismatch");
     }
 
@@ -998,8 +968,8 @@ void testHybridFallbacksBecomeHardErrors(NSData *vectorAddAir, NSData *texturesA
 
     // 11. selector_fallthrough (frontend guardMetalSuperclass / logMissing)
     {
-        testFrontendSelectorFallthrough("NBDevice", "newCommandQueueWithDescriptor:", true);
-        testFrontendSelectorFallthrough("NBDevice", "newCommandQueueWithDescriptor:", true);
+        logMissing([NSObject new], @selector(newCommandQueueWithDescriptor:));
+        logMissing([NSObject new], @selector(newCommandQueueWithDescriptor:));
         require(failure_count(FailureReason::selector_fallthrough) == 2, "selector_fallthrough count mismatch");
         require(gLogCapture.faultCount(FailureReason::selector_fallthrough) == 1,
                 "selector_fallthrough FAULT logged more than once");
@@ -1007,19 +977,28 @@ void testHybridFallbacksBecomeHardErrors(NSData *vectorAddAir, NSData *texturesA
                         "selector=newCommandQueueWithDescriptor:", "selector_fallthrough detail");
     }
 
-    // 12. WindowServer default control (row 1: Direct compute NOT requested -> no hard error, no accounting)
+    // No compute or RT session, including the compositor default. Both
+    // entry points must refuse even if the legacy pipeline has a handle.
     {
         const uint64_t totalBefore = total_failure_count();
         gHybrid.reset(false, false);
         gHybrid.attachMockSession(false, false);
-        auto *cb = [HybridCommandBuffer new];
-        auto *enc = [[HybridComputeEncoder alloc] initWithCommandBuffer:cb];
-        [enc dispatch:{1, 1, 1} group:{64, 1, 1} threads:false];
-        [cb commit];
-        require(cb.status == MTLCommandBufferStatusCompleted && cb.vulkanDispatches == 1,
-                "WindowServer default control unexpectedly failed");
-        require(total_failure_count() == totalBefore,
-                "WindowServer default control recorded Direct failures");
+        auto *pipe = makeHybridPipeline(vectorAddAir, @"vector_add");
+        for (bool indirect : {false, true}) {
+            auto *cb = [HybridCommandBuffer new];
+            auto *enc = [[HybridComputeEncoder alloc] initWithCommandBuffer:cb];
+            if (auto *work = [enc nativeCompute])
+                work->pipeline = pipe;
+            if (indirect)
+                [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)bufA
+                                      indirectBufferOffset:0 threadsPerThreadgroup:{64, 1, 1}];
+            else
+                [enc dispatchThreads:{64, 1, 1} threadsPerThreadgroup:{64, 1, 1}];
+            [enc dispatchThreadgroups:{1, 1, 1} threadsPerThreadgroup:{64, 1, 1}];
+            assertHybridHardError(cb, FailureReason::dispatch_engine_missing, "engine_unavailable",
+                                  "no Direct session");
+        }
+        require(total_failure_count() == totalBefore + 2, "failed buffers counted more than once");
     }
 
     // Print sample os_log FAULT lines captured for hybrid reason classes.
@@ -1155,8 +1134,8 @@ void testConcurrentCountersTSan()
 
 int runHybridStatsChild()
 {
-    // Mirrors DirectSession.inc registering PIANO_METAL_DIRECT_STATS=1 atexit.
-    registerDirectFailureStatsIfEnabled();
+    std::optional<DirectOpen> open;
+    prepareDirectOpen(open, nullptr);
     record_failure(FailureReason::dispatch_no_air_source, "op=stats_child archive_only");
     record_failure(FailureReason::dispatch_variant_failed, "op=stats_child class=air_address_space");
     record_failure(FailureReason::dispatch_variant_failed, "op=stats_child second");
@@ -1189,7 +1168,8 @@ int main(int argc, char **argv)
             // Verify PIANO_METAL_DIRECT_STATS=1 stderr line via spawned child.
             const std::string stderrOut = runChildCaptureStderr(
                 {argv[0], "--stats-child"},
-                {{"PIANO_METAL_DIRECT_STATS", "1"}, {"PIANO_TEST_NO_REAL_DEVICE", "1"}});
+                {{"PIANO_METAL_DIRECT_STATS", "1"}, {"PIANO_TEST_NO_REAL_DEVICE", "1"},
+                 {"PIANO_METAL_DIRECT_COMPUTE", "0"}, {"PIANO_METAL_DIRECT_RT", "0"}});
             requireContains(stderrOut, "native-metal direct-failures: direct_failures=3", "hybrid STATS total");
             requireContains(stderrOut, "dispatch_no_air_source=1", "hybrid STATS no_air_source");
             requireContains(stderrOut, "dispatch_variant_failed=2", "hybrid STATS variant_failed");

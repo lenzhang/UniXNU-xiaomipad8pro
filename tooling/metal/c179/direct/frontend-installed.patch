@@ -307,7 +307,7 @@
  }
  - (void)dealloc {if(_handle)nmb_encoder_discard(_handle);}
 +- (DirectEncoder *)nativeCompute {
-+ if(directComputeOrRtRequested() && !_directWork)_directWork=std::make_unique<DirectEncoder>();
++ if(!_directWork)_directWork=std::make_unique<DirectEncoder>();
 + return _directWork.get();
 +}
  // A setter of `kind` at `key` (UINT32_MAX: one not compared) binding `object` with `value`, for the draw-stats tally.
@@ -401,23 +401,19 @@
  @interface NBComputeEncoder : NBEncoder
  @property(nonatomic) MTLDispatchType dispatchType;
  @property(nonatomic) NSUInteger bufferIndexBias;
-@@ -5305,11 +5360,26 @@
+@@ -5305,11 +5360,22 @@
                  withBufferRange:(NSRange)range {
   [self bindVisibleTables:tables range:range stage:0];
  }
-+- (int)dispatchNative:(const std::array<uint64_t,3> &)size group:(const std::array<uint64_t,3> &)group
-+                threads:(bool)threads indirect:(NBBuffer *)buffer offset:(size_t)offset {
-+ if(!directComputeOrRtRequested())return 0;
-+ if(self.commandBuffer.encodeFailure)return -1;
++- (void)dispatchNative:(const std::array<uint64_t,3> &)size group:(const std::array<uint64_t,3> &)group
++                 threads:(bool)threads indirect:(NBBuffer *)buffer offset:(size_t)offset {
++ if(self.commandBuffer.encodeFailure)return;
 + auto *work=[self nativeCompute];
-+ const int route=work->dispatch(self.handle,size,group,threads,buffer,offset);
-+ if(route==1)return 1;
++ if(work->dispatch(self.handle,size,group,threads,buffer,offset)==1)return;
 + work->batch.reset();
-+ NSString *reason=work->lastFailure[0]
-+     ?[NSString stringWithUTF8String:work->lastFailure]
-+     :@"Direct compute dispatch failed";
-+ [self.commandBuffer refuse:reason];
-+ return -1;
++ // A bounded diagnostic can end inside a UTF-8 sequence. Never refuse with nil.
++ NSString *reason=[NSString stringWithUTF8String:work->lastFailure];
++ [self.commandBuffer refuse:reason?:@(piano::direct::failure_reason_name(work->lastFailureReason))];
 +}
  - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
   if(![(id)state isKindOfClass:[NBComputePipeline class]]){[self.commandBuffer refuse:@"foreign compute pipeline"];return;}
@@ -429,7 +425,7 @@
  }
  - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
   if(i>=_bufferIndexBias)[self buffer:b offset:o index:i-_bufferIndexBias stage:0];
-@@ -5317,6 +5387,16 @@
+@@ -5317,6 +5383,16 @@
  - (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {
   if(i>=_bufferIndexBias)[self offset:o index:i-_bufferIndexBias stage:0];
  }
@@ -446,7 +442,7 @@
  - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {
   for(NSUInteger k=0;k<r.length;k++)[self setBuffer:b[k] offset:o[k] atIndex:r.location+k];
  }
-@@ -5342,7 +5422,8 @@
+@@ -5342,7 +5418,8 @@
   for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] lodMin:a[k] max:b[k] index:r.location+k stage:0];
  }
  - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {
@@ -456,27 +452,25 @@
  }
  - (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
   ENCODE(NSString *what=[NSString stringWithFormat:@"setImageblockWidth:height: %lux%lu",(unsigned long)width,(unsigned long)height];
-@@ -5354,7 +5435,8 @@
+@@ -5354,7 +5431,7 @@
    [self dumpDraw:[NSString stringWithFormat:@"dispatch %lux%lux%lu %s %lux%lux%lu",(unsigned long)size.width,(unsigned long)size.height,
                    (unsigned long)size.depth,threads?"threads":"groups",(unsigned long)group.width,(unsigned long)group.height,(unsigned long)group.depth]];
   const std::array<uint64_t,3> s={size.width,size.height,size.depth},g={group.width,group.height,group.depth};
 - ENCODE([self check:nmb_compute_dispatch(self.handle,s.data(),g.data(),threads) what:"dispatch"]);
-+ ENCODE(const int route=[self dispatchNative:s group:g threads:threads indirect:nil offset:0];
-+        if(!route)[self check:nmb_compute_dispatch(self.handle,s.data(),g.data(),threads) what:"dispatch"]);
++ ENCODE([self dispatchNative:s group:g threads:threads indirect:nil offset:0]);
  }
  - (void)dispatchThreads:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:true];}
  - (void)dispatchThreadgroups:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:false];}
-@@ -5363,7 +5445,8 @@
+@@ -5363,7 +5440,7 @@
   [self.commandBuffer.resourceOwners addObject:buffer];
   gDispatches++;self.commandBuffer->encodedWork.dispatches++;
   const std::array<uint64_t,3> g={group.width,group.height,group.depth};
 - ENCODE([self check:nmb_compute_dispatch_indirect(self.handle,[(NBBuffer *)buffer handle],offset,g.data()) what:"indirect dispatch"]);
-+ ENCODE(const int route=[self dispatchNative:{} group:g threads:false indirect:(NBBuffer *)buffer offset:offset];
-+        if(!route)[self check:nmb_compute_dispatch_indirect(self.handle,[(NBBuffer *)buffer handle],offset,g.data()) what:"indirect dispatch"]);
++ ENCODE([self dispatchNative:{} group:g threads:false indirect:(NBBuffer *)buffer offset:offset]);
  }
  - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {[self useResourceObject:r usage:u stages:0];}
  - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u {
-@@ -6524,6 +6607,16 @@
+@@ -6524,6 +6601,16 @@
   }
   return encoder;
  }
@@ -493,7 +487,7 @@
  - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
   NmbCommandBuffer *handle=_handle;
   return [self encoder:[NBComputeEncoder new] make:^{return nmb_compute_encoder_new(handle);} what:@"computeCommandEncoder"];
-@@ -8752,6 +8845,63 @@
+@@ -8752,6 +8839,63 @@
   return process && strcmp(process,"Blender")==0 ? @"Apple M4 (Adreno (TM) 830)" : gName;
  }
  - (BOOL)hasUnifiedMemory {return YES;}
@@ -557,7 +551,7 @@
  // MPSCore reads the GPU core count of every Apple GPU family (no count: no MPS device, and its image cache is nil); the Adreno's
  // shader processors count as eight cores, which only sizes MPS's kernel choices.
  - (NSUInteger)gpuCoreCount {return 8;}
-@@ -8827,8 +8977,6 @@
+@@ -8827,8 +8971,6 @@
  // Metal's zero answer on both spellings of the legacy query.
  - (uint64_t)maxTransferRate {return 0;}
  - (uint64_t)maximumTransferRate {return [self maxTransferRate];}
@@ -566,13 +560,13 @@
  - (BOOL)supportsPrimitiveMotionBlur {return NO;}
  - (BOOL)supportsPullModelInterpolation {return NO;}
  // The sparse region helpers work on caller-supplied extents without querying the device.
-@@ -9695,6 +9843,21 @@
+@@ -9695,6 +9837,21 @@
    if(error)*error=nbError(@"foreign function");return nil;
   }
   const NmbPipelineOptions creation={(uint64_t)options,nullptr,0};
 + DirectPipelineFailure nativeFailure{};
 + std::shared_ptr<DirectPipeline> native;
-+ if(directComputeOrRtRequested()) {
++ {
 +  if(((NBFunction *)function).openCLDirect) {
 +   nativeFailure.failed=true;nativeFailure.reason=piano::direct::FailureReason::dispatch_no_air_source;
 +   snprintf(nativeFailure.detail,sizeof nativeFailure.detail,"op=pipeline entry=%.64s cause=opencl_direct",
@@ -588,7 +582,7 @@
   const uint64_t pipelineBegan=nowUs();
   NmbComputePipeline *handle=nmb_compute_pipeline_new_with_options(gDevice,[(NBFunction *)function handle],&creation);
   NBFunction *built=(NBFunction *)function;
-@@ -9703,6 +9866,18 @@
+@@ -9703,6 +9860,18 @@
   }
   gTimePipeline.add(pipelineBegan);
   if(!handle) {
@@ -607,7 +601,7 @@
    nbNotePipeline(false,true,nowUs()-pipelineBegan,0,0,0,((NBFunction *)function).name.UTF8String,"-",lastError().UTF8String);
    computeRefused(function,lastError());
    return computeFailure(error);
-@@ -9712,7 +9887,11 @@
+@@ -9712,7 +9881,11 @@
    *reflection=(MTLComputePipelineReflection *)computeReflection(&p,function);
   }
   nbNotePipeline(true,true,nowUs()-pipelineBegan,0,0,0,((NBFunction *)function).name.UTF8String,"-","");
@@ -620,13 +614,13 @@
   gPipelines++;if(error)*error=nil;return (id<MTLComputePipelineState>)state;
  }
  - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)options
-@@ -9723,6 +9902,25 @@
+@@ -9723,6 +9896,25 @@
   std::vector<NmbBinaryArchive *> archives;
   if(!pipelineArchives(d.binaryArchives,archives,error))return nil;
   const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
 + DirectPipelineFailure nativeFailure{};
 + std::shared_ptr<DirectPipeline> native;
-+ if(directComputeOrRtRequested()) {
++ {
 +  const char *unsupportedCause=nullptr;
 +  if(((NBFunction *)d.computeFunction).openCLDirect)unsupportedCause="opencl_direct";
 +  else if(!archives.empty())unsupportedCause="binary_archive";
@@ -646,7 +640,7 @@
   const uint64_t pipelineBegan=nowUs();
   const auto binaries=p.binaryLinks();
   NmbComputePipeline *handle=nmb_compute_pipeline_new_with_binaries(gDevice,&p,&creation,&binaries);
-@@ -9733,12 +9931,30 @@
+@@ -9733,12 +9925,30 @@
   }
   gTimePipeline.add(pipelineBegan);
   if(!handle) {
@@ -679,7 +673,7 @@
   if(error)*error=nil;return (id<MTLComputePipelineState>)state;
  }
  // iPadOS 27's QuartzCore builds its backdrop compute pipelines (Liquid Glass luma, backdrop capture) with this short form: unanswered, the
-@@ -10166,14 +10382,14 @@
+@@ -10166,14 +10376,14 @@
  // and installed only where the device has an answer of its own; one with an argument asks the runtime once per argument and keeps the answer
  // (every answer is a fixed property of the device; QuartzCore asks thousands a second while the screen moves), and a refusal answers 0/NO
  // with the reason logged once.
@@ -697,7 +691,7 @@
   if(!gNoAnswerCache) {std::lock_guard<std::mutex> hold(lock);
    auto answers=kept.find(cmd);
    if(answers!=kept.end()){auto answer=answers->second.find(arg);if(answer!=answers->second.end())return answer->second;}}
-@@ -10403,11 +10619,22 @@
+@@ -10403,11 +10613,22 @@
  id nativeBridgeOpenWithLegacyCache(const char *loader,const char *cache,const char *legacy,
                                    uint64_t registryID,void (*missing)(const char *,const char *)) {
   if(gDeviceObject)return gDeviceObject;
@@ -720,7 +714,7 @@
   watchImportPressure();watchIdleMemory();
   if(cache && logGpuOn()){gJournalPath=std::string(cache)+"/pipelines.log";gJournalBegan=nowUs();}
   char name[128]={};nmb_device_name(gDevice,name,sizeof name);gName=[NSString stringWithUTF8String:name];gRegistryID=registryID;
-@@ -10462,6 +10689,8 @@
+@@ -10462,6 +10683,8 @@
   if(Protocol *spi=objc_getProtocol("MTLDeviceSPI"))class_addProtocol(cls,spi);
  {// Clients check the object protocols (MPSCommandBufferImageCache's init returns nil for a command buffer that is not an MTLCommandBuffer).
    static const char *const conformances[][2]={
@@ -729,7 +723,7 @@
     {"NBBuffer","MTLBuffer"},{"NBTexture","MTLTexture"},{"NBLibrary","MTLLibrary"},{"NBFunction","MTLFunction"},
     {"NBComputePipeline","MTLComputePipelineState"},{"NBRenderPipeline","MTLRenderPipelineState"},{"NBSampler","MTLSamplerState"},
     {"NBDepthStencil","MTLDepthStencilState"},{"NBEvent","MTLEvent"},{"NBSharedEvent","MTLSharedEvent"},{"NBFence","MTLFence"},
-@@ -10487,7 +10716,9 @@
+@@ -10487,7 +10710,9 @@
  // Bare AIR bitcode (no metallib wrapper), which Metal itself refuses: for the bridge's own fixtures only.
  extern "C" id native_bridge_metal_library_with_air(const void *bytes,size_t length) {
   NmbLibrary *handle=gDevice?nmb_library_new(gDevice,bytes,length,true):nullptr;if(!handle)return nil;
@@ -740,7 +734,7 @@
  }
  extern "C" bool native_bridge_metal_shader_cache_stats(NmbShaderCacheStats *out) {
   return gDevice && nmb_device_shader_cache_stats(gDevice,out);
-@@ -10509,7 +10740,7 @@
+@@ -10509,7 +10734,7 @@
   return n>0?(size_t)n:0;
  }
  // The benchmark's rows (native_bridge_metal_benchmark), kept for the telemetry table.

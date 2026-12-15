@@ -23,7 +23,46 @@ arch=$(xcrun lipo -archs "$library")
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 
+# Exercise the installed frontend's actual routing and local NSError methods.
+# Keep the bridge and scheduler mocked, including a trap for Vulkan dispatch.
+inputs="$root/tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs"
+frontend="$inputs/piano/tooling/metal/turnip-a830/frontend"
+python3 "$frontend/piano-frontend-patch.py" "$inputs/AdrenoMetal/NativeBridgeMetalFrontend.mm" \
+    "$out/frontend.mm" 2>"$out/frontend-patch.log"
+for patch in "$frontend"/*.patch "$here/frontend-installed.patch"; do
+    LC_ALL=C /usr/bin/patch -s -f -F 0 -V never -r /dev/null "$out/frontend.mm" <"$patch"
+done
+python3 - "$out" "$here" <<'PYTEST'
+import pathlib, sys
+out, here = map(pathlib.Path, sys.argv[1:])
+source = (out / 'frontend.mm').read_text()
+
+def section(start, end, after=''):
+    i = source.index(start, source.index(after))
+    return source[i:source.index(end, i)]
+
+native = section('- (DirectEncoder *)nativeCompute {', '\n}', '@implementation NBEncoder {') + '\n}\n'
+start = source.rindex('\n', 0, source.index('dispatchNative:')) + 1
+dispatch = source[start:source.index('\n}', start)+2] + '\n'
+encoder = native + dispatch
+encoder += section('- (void)dispatch:(MTLSize)size ', '- (void)useResource:', '@implementation NBComputeEncoder\n')
+(out / 'TestComputeEncoder.inc').write_text(encoder)
+(out / 'TestCommandBuffer.inc').write_text(section('- (void)refuse:(NSString *)what {',
+    '- (void)debugMarker:', '@implementation NBCommandBuffer\n'))
+(out / 'TestMissing.inc').write_text(section('static void logMissing(id self,SEL selector) {',
+    'static void answerMissing(id self,NSInvocation *invocation)'))
+# Both overlays must route the two dispatch entry points identically.
+for name in ('frontend.patch', 'frontend-installed.patch'):
+    additions = [line[1:] for line in (here / name).read_text().splitlines() if line.startswith('+')]
+    if any(method.strip() not in '\n'.join(additions) for method in (native, dispatch)):
+        raise SystemExit(name + ' native dispatch differs from the tested frontend')
+    calls = [line for line in additions if '[self dispatchNative:' in line or 'nmb_compute_dispatch' in line]
+    if calls != [line for line in encoder.splitlines() if '[self dispatchNative:' in line or 'nmb_compute_dispatch' in line]:
+        raise SystemExit(name + ' dispatch routing differs from the tested frontend')
+PYTEST
+
 includes=(
+    -I"$out"
     -I"$here"
     -I"$root/tooling/metal/direct-a830"
     -I"$root/tooling/metal/turnip-a830/frontend"

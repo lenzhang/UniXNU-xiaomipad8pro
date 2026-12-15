@@ -268,8 +268,7 @@ static void prepareDirectOpen(std::optional<DirectOpen>& open, const char *loade
         gDirectState.rt_requested.store(rt, std::memory_order_release);
         gDirectState.session_error[0] = '\0';
     }
-    if (compute || rt)
-        registerDirectFailureStatsIfEnabled();
+    registerDirectFailureStatsIfEnabled();
     if (loader && (compute || rt))
         open.emplace(loader);
 }
