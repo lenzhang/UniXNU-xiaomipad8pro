@@ -26,6 +26,18 @@ out=$(cd "$out" && pwd)
 # Exercise the installed frontend's actual routing and local NSError methods.
 # Keep the bridge and scheduler mocked, including a trap for Vulkan dispatch.
 inputs="$root/tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs"
+# A pure bundle must resolve accounting without frontend.o or bridge symbols.
+(
+    stage=$(mktemp -d "$out/pure-link.XXXXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    mkdir "$stage/work"
+    ln -s "$inputs/AdrenoMetal" "$stage/work/frontend"
+    ln -s "$inputs/piano" "$stage/work/piano"
+    echo installed-direct >"$stage/release"
+    PIANO_BUNDLE_ARCH="$arch" bash "$here/../relink-plugin.sh" --no-vulkan-icd "$stage" "$library"
+    echo "PASS pure Direct plugin link without frontend or Vulkan"
+)
+
 frontend="$inputs/piano/tooling/metal/turnip-a830/frontend"
 python3 "$frontend/piano-frontend-patch.py" "$inputs/AdrenoMetal/NativeBridgeMetalFrontend.mm" \
     "$out/frontend.mm" 2>"$out/frontend-patch.log"
