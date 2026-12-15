@@ -275,6 +275,20 @@ void lossRefundsOnce(id<MTLDevice> device)
             "loss fixture did not suspend the queue behind the successor");
     require(dmLoseConnection && dmLoseConnection() && !dmLoseConnection(),
             "notify terminal host loss exactly once");
+    // The mock learns of the loss only from a failed wire call, and this scenario released
+    // the hold gate for its earlier groups. Submit one more blit that the interposer now
+    // answers Offline: the transport latches the device and wakes every parked command.
+    auto* scratch = [device newBufferWithLength:16 options:shared];
+    auto* triggerQueue = [device newCommandQueue];
+    auto* trigger = [triggerQueue commandBuffer];
+    auto* triggerBlit = [trigger blitCommandEncoder];
+    require(scratch && trigger && triggerBlit, "create the loss trigger fixture");
+    [triggerBlit fillBuffer:scratch range:NSMakeRange(0, 16) value:0x22];
+    [triggerBlit endEncoding];
+    [trigger commit];
+    [trigger waitUntilCompleted];
+    require(trigger.status == MTLCommandBufferStatusError && trigger.error,
+            "the loss trigger must fail on the offline submission");
     refundAccounting(queue, held, successor, heldCompletions, successorCompletions,
                      MTLCommandBufferStatusError);
     event.signaledValue = 1; // a stale completion after the loss
