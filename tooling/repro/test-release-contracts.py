@@ -153,6 +153,7 @@ class ManifestContracts(unittest.TestCase):
                     data_file = (dest == USB_HELPER or dest.startswith('/usr/local/share/piano/wallpaper/')
                                  or dest == LIBEXEC + 'piano-spotlight-plist.pl'
                                  or stage.BUNDLED_AGENT.fullmatch(dest)
+                                 or stage.PREFS_FILE.fullmatch(dest)
                                  or (dest.startswith(('/Applications/', '/Library/PreferencePanes/'))
                                      and '/Contents/' in dest and '/Contents/MacOS/' not in dest))
                     job = entry['kind'] in ('agent', 'daemon')
