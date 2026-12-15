@@ -773,7 +773,8 @@ int main(void)
         g.wrs_cacheable[b][0] = gpu_bit;
     }
     CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccOk && llcc.active == (1u << Sm8750LlccSliceGpu | 1u << Sm8750LlccSliceGpuHtw) &&
-          (llcc.changed & (1u << (8 + 2) | 1u << (8 + 7))) == (1u << (8 + 2) | 1u << (8 + 7)),
+          (llcc.changed & (1u << (8 + Sm8750LlccSharedAlloc3) | 1u << (8 + Sm8750LlccSharedAlloc2))) ==
+          (1u << (8 + Sm8750LlccSharedAlloc3) | 1u << (8 + Sm8750LlccSharedAlloc2)),
           "skew programmed for ALLOC2 and ALLOC3");
     for (unsigned b = 0; b < Banks; b++)
         CHECK(g.algo[b][7] == 0xffffe5fdu && g.algo[b][6] == 0xffffe5fdu, "skew cleared in bits 9/11 only");
@@ -820,6 +821,8 @@ int main(void)
         g.wrs[b][0] = gpu_bit;
         g.wrs_cacheable[b][0] = gpu_bit;
     }
+    g.fail_read_block = Sm8750LlccBroadcastOr;
+    g.fail_read_offset = Sm8750LlccAlloc3;
     g.fail_read_skip = 1;   /* survey passes; refuse the guarded re-read of ALLOC3 */
     CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccIoError && llcc.trace.step == Sm8750LlccStepShared &&
           llcc.trace.offset == Sm8750LlccAlloc3 && !llcc.ready && !writes_to(ctrl9) && !writes_to(ctrl11),
