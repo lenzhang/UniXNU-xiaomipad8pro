@@ -447,10 +447,34 @@ static void noteProblem(NSString *) {}
 static unsigned gDispatches;
 static bool dumpMaybe(HybridCommandBuffer *) { return false; }
 
-@interface HybridComputeEncoder : NSObject {
+@interface NBIndirectCommandBuffer : NSObject
+@end
+@implementation NBIndirectCommandBuffer
+@end
+
+// The installed NBEncoder implements ICB execution using the bridge. Trap
+// inherited calls if either compute override disappears.
+@interface HybridBridgeEncoder : NSObject
+@property(nonatomic, strong) HybridCommandBuffer *commandBuffer;
+@end
+@implementation HybridBridgeEncoder
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)range
+{
+    (void)icb;
+    if (range.length)
+        ++self.commandBuffer->_nmb.vulkanDispatches;
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb
+               indirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset
+{
+    (void)icb; (void)buffer; (void)offset;
+    ++self.commandBuffer->_nmb.vulkanDispatches;
+}
+@end
+
+@interface HybridComputeEncoder : HybridBridgeEncoder {
     std::unique_ptr<DirectEncoder> _directWork;
 }
-@property(nonatomic, strong) HybridCommandBuffer *commandBuffer;
 - (DirectEncoder *)nativeCompute;
 - (NmbEncoder *)handle;
 @end
@@ -464,7 +488,7 @@ static bool dumpMaybe(HybridCommandBuffer *) { return false; }
     }
     return self;
 }
-- (NmbEncoder *)handle { return &_commandBuffer->_nmb; }
+- (NmbEncoder *)handle { return &self.commandBuffer->_nmb; }
 - (void)dumpDraw:(NSString *)line { (void)line; }
 - (void)check:(bool)ok what:(const char *)what { require(ok, what); }
 #define ENCODE(...) do { __VA_ARGS__; } while (0)
@@ -694,6 +718,26 @@ void testHybridFallbacksBecomeHardErrors(NSData *vectorAddAir, NSData *texturesA
             require(gLogCapture.faultCount(FailureReason::dispatch_no_air_source) == 1,
                     "dispatch_no_air_source FAULT logged more than once");
         }
+    }
+
+    // An ICB bypasses dispatchNative: entirely. Its two execution methods
+    // must reject bridge-only kernels on the compute command buffer.
+    {
+        auto icb = (id<MTLIndirectCommandBuffer>)[NBIndirectCommandBuffer new];
+        for (bool indirectRange : {false, true}) {
+            auto *cb = [HybridCommandBuffer new];
+            auto *enc = [[HybridComputeEncoder alloc] initWithCommandBuffer:cb];
+            [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 0)];
+            require(!cb.encodeFailure, "empty ICB range failed");
+            if (indirectRange)
+                [enc executeCommandsInBuffer:icb indirectBuffer:(id<MTLBuffer>)bufA indirectBufferOffset:0];
+            else
+                [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
+            assertHybridHardError(cb, FailureReason::dispatch_no_air_source, "indirect_command_buffers",
+                                  "compute ICB");
+        }
+        require(failure_count(FailureReason::dispatch_no_air_source) == 4, "ICB refusal count");
+        require(gLogCapture.faultCount(FailureReason::dispatch_no_air_source) == 1, "ICB repeated FAULT");
     }
 
     // 2. dispatch_size_limit (zero group axis, > UINT32_MAX grid, > maxTotalThreads)
