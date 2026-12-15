@@ -25,7 +25,8 @@ patches=(
   "$lineage/air-buffer-table-vector-offsets-installed.patch"
 )
 standalone_patch="$here/render/standalone-stage.patch"
-patch_ids=$(shasum -a 256 "${patches[@]}" "$standalone_patch" | cut -d ' ' -f1 | paste -sd ' ' -)
+ordered_attachment_patch="$lineage/translator-framebuffer-raster-order-groups.patch"
+patch_ids=$(shasum -a 256 "${patches[@]}" "$standalone_patch" "$ordered_attachment_patch" | cut -d ' ' -f1 | paste -sd ' ' -)
 source_id="$revision $(shasum -a 256 "$0" | cut -d ' ' -f1) $patch_ids"
 mkdir -p "$out"
 if [ ! -f "$out/translator/Cargo.toml" ] ||
@@ -53,7 +54,8 @@ if [ ! -f "$out/translator/Cargo.toml" ] ||
   done
   git -C "$stage" apply --exclude='crates/metal2vulkan/src/cache/mod.rs' "${patches[i]}"
   git -C "$stage" apply "$standalone_patch"
-  sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1936;/' \
+  git -C "$stage" apply --include='crates/metal2vulkan/src/lower/fragment/**' "$ordered_attachment_patch"
+  sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1937;/' \
     "$stage/crates/metal2vulkan/src/cache/mod.rs" > "$stage/cache-version"
   mv "$stage/cache-version" "$stage/crates/metal2vulkan/src/cache/mod.rs"
   rm -rf "$stage/.git"

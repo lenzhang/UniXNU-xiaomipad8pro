@@ -52,6 +52,12 @@ standalone_patch="$here/../render/standalone-stage.patch"
 if ! patch -s -f -F 0 -R -C -d "$out/translator" -p1 < "$standalone_patch" >/dev/null 2>&1; then
     patch -s -f -F 0 -d "$out/translator" -p1 < "$standalone_patch"
 fi
+ordered_attachment_patch="$root/tooling/metal/nam-ssbo-range/source/bridge-inputs/patches/translator-framebuffer-raster-order-groups.patch"
+apply_ordered_attachments=(git -C "$out/translator" apply --no-index
+    --include='crates/metal2vulkan/src/lower/fragment/**')
+if ! GIT_CEILING_DIRECTORIES="$out" "${apply_ordered_attachments[@]}" --reverse --check "$ordered_attachment_patch" 2>/dev/null; then
+    GIT_CEILING_DIRECTORIES="$out" "${apply_ordered_attachments[@]}" "$ordered_attachment_patch"
+fi
 
 source="$out/mesa/src/piano-direct-a830"
 mkdir -p "$source/tex" "$source/tiler" "$source/gfx" "$out/air"
