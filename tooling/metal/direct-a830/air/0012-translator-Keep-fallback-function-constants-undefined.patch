@@ -5,6 +5,12 @@ Let a stage caller provide values for omitted constants while retaining false
 presence. Bind these values before evaluating static initializers and include
 them separately in the compile key.
 
+Upstream check (docs/upstream-tracking.md), 2026-12-15: no upstream fix as of
+steelbrain/metal2vulkan master 13d88d6e6 and UniXNU/metal2vulkan development
+edfe6cad9: crates/metal2vulkan-air/src/canon/interface.rs Values::int still keys
+only on `supplied` (no separate fallback value), and the omitted-constant retry
+lives in our tooling/metal/direct-a830/air/air.rs, not upstream.
+
 diff --git a/crates/metal2vulkan-air/src/canon/devirt_tests.rs b/crates/metal2vulkan-air/src/canon/devirt_tests.rs
 index 85aa2a9..75682f3 100644
 --- a/crates/metal2vulkan-air/src/canon/devirt_tests.rs
