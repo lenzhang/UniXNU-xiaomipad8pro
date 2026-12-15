@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import signal
 import stat
 import subprocess
@@ -675,6 +676,67 @@ class FloorTests(Base):
         self.assertEqual(rc, 0, text)                                 # replacing a provisional ceiling: no owner word
         self.assertNotIn("provisional", self.refj()["pad1"]["mem"])
 
+    def direct_folder(self, name, clients=None, error=None, mem=True):
+        d = self.mem_folder(name, 1_700_000_000, 380_000_000) if mem else folder(self.root, name, mcw=MCW)
+        rec = {"error": error} if error else {"boot": "B", "display": 3, "events": 9, "clients": clients or {}, "exempt": {}}
+        json.dump(rec, open(d + ".direct.json", "w"))
+        return d
+
+    def test_direct_client_row(self):
+        # known-positive (owner 12-15 23:5x): pad1 installed S41 cap-2345 counts FAIL the kit
+        s41 = {"WindowServer": {"command_buffer_failed": 5622, "selector_fallthrough": 17883, "creation_texture_refused": 3},
+               "ControlCenter": {"dispatch_variant_failed": 29}, "loginwindow": {"dispatch_variant_failed": 100}}
+        v, why, _, _ = self.g([self.direct_folder("s41", s41)])
+        self.assertEqual(v, "PASS", why)                               # no direct row for the pad: information only
+        rc, text = self.main("direct-set", "pad1", "--label", "owner 12-15 hard row")
+        self.assertEqual(rc, 0, text)
+        v, why, _, _ = self.g([self.direct_folder("s41b", s41)])
+        self.assertEqual(v, "FAIL", why)
+        for t in ("DIRECT direct command_buffer_failed@WindowServer=5622", "DIRECT direct selector_fallthrough@WindowServer=17883",
+                  "DIRECT direct dispatch_variant_failed@ControlCenter=29", "DIRECT direct dispatch_variant_failed@loginwindow=100"):
+            self.assertIn(t, why)
+        self.assertNotIn("creation_texture_refused", why)
+        v, why, _, _ = self.g([self.direct_folder("clean", {"WindowServer": {"creation_texture_refused": 3}})])
+        self.assertEqual(v, "PASS", why)
+        v, why, _, _ = self.g([self.direct_folder("err", error="ssh timeout")])
+        self.assertEqual(v, "FAIL", why)
+        self.assertIn("DIRECT client row not measured", why)
+        rc, text = self.main("direct-set", "pad1", "--label", "baseline", "--allow", "loginwindow:dispatch_variant_failed=100")
+        self.assertEqual(rc, 0, text)
+        v, why, _, _ = self.g([self.direct_folder("allow", {"loginwindow": {"dispatch_variant_failed": 100}})])
+        self.assertEqual(v, "PASS", why)
+        rc, text = self.main("direct-set", "pad1", "--label", "x", "--allow", "WindowServer:creation_texture_refused=3")
+        self.assertEqual(rc, 3, text)                                  # only graded reasons take an allowance
+
+    def test_parse_direct_needs_finished_read_and_known_positive(self):
+        def ndj(proc, pid, msg, sub="com.unixnu.piano.direct", cat="failure", boot="B1"):
+            return json.dumps({"bootUUID": boot, "processID": pid, "processImagePath": f"/x/{proc}", "subsystem": sub,
+                               "category": cat, "eventMessage": msg})
+        r3b = ndj("kernel", 0, "PianoA830: R3b DISPLAY at-us=1", sub="", cat="")
+        ws = ndj("WindowServer", 170, "direct-failure summary total=23509 selector_fallthrough=17883 command_buffer_failed=5622")
+        old = ndj("WindowServer", 169, "direct-failure summary total=9 command_buffer_failed=9", boot="B0")
+        gb = ndj("Geekbench 7", 900, "direct-failure summary total=40 command_buffer_failed=40")
+        fin = json.dumps({"count": 4, "finished": 1})
+        rec = gbgate.parse_direct("\n".join(["boot=B1", r3b, ws, old, gb, fin]))
+        self.assertEqual(rec["clients"], {"WindowServer": {"selector_fallthrough": 17883, "command_buffer_failed": 5622}})
+        self.assertEqual(rec["exempt"]["Geekbench 7"]["command_buffer_failed"], 40)
+        with self.assertRaises(ValueError):
+            gbgate.parse_direct("\n".join(["boot=B1", ws, fin]))          # no known-positive: not measured
+        with self.assertRaises(ValueError):
+            gbgate.parse_direct("\n".join(["boot=B1", r3b, ws]))          # unfinished read
+
+    def test_direct_read_command_parses_with_log_show(self):
+        if not os.path.exists("/usr/bin/log"):
+            self.skipTest("no unified log")
+        pred = re.search(r"--predicate '(.*)'$", gbgate.DIRECT_READ).group(1)
+        r = subprocess.run(["/usr/bin/log", "show", "--last", "2s", "--style", "ndjson", "--predicate", pred],
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr[-300:])
+        self.assertIn('"finished"', r.stdout)
+        r = subprocess.run(["bash", "-c", "sysctl -n kern.boottime | sed -E 's/^\\{ sec = ([0-9]+),.*/\\1/'"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertRegex(r.stdout.strip(), r"^\d{9,}$")
+
     def test_run_reads_memory_after_the_metal_attempt(self):
         r = self.refj()
         del r["pad1"]["floor"]           # the fake runner's CPU upload has no per-workload rows
@@ -700,6 +762,33 @@ class FloorTests(Base):
         self.assertEqual(rec["wired"], 16384 * 300000)
         self.assertEqual(rec["ws_resident"], 400000000)
         self.assertIn("mem WindowServer resident 0.40 GB", text)
+
+    def test_run_reads_the_direct_client_row(self):
+        r = self.refj()
+        del r["pad1"]["floor"]
+        json.dump(r, open(self.ref, "w"))
+        self.main("direct-set", "pad1", "--label", "owner 12-15 hard row")
+        ssh = os.path.join(self.root, "fake-ssh.sh")
+        line = lambda proc, pid, msg, sub, cat: json.dumps({"bootUUID": "B1", "processID": pid, "processImagePath": f"/x/{proc}",
+                                                            "subsystem": sub, "category": cat, "eventMessage": msg})
+        body = "\n".join(["boot=B1", line("kernel", 0, "PianoA830: R3b DISPLAY at-us=1", "", ""),
+                          line("WindowServer", 170, "direct-failure summary total=7 command_buffer_failed=7",
+                               "com.unixnu.piano.direct", "failure"), json.dumps({"count": 2, "finished": 1})])
+        with open(ssh, "w") as f:
+            f.write("#!/bin/bash\ncat <<'X'\n" + body + "\nX\n")
+        os.chmod(ssh, 0o755)
+        runner = os.path.join(self.root, "runner.sh")
+        with open(runner, "w") as f:
+            f.write(FAKE_RUNNER)
+        os.chmod(runner, 0o755)
+        os.environ["GBTEST"] = os.path.abspath(__file__)
+        out = os.path.join(self.root, "gate")
+        rc, text = self.main("run", "pad1", "--out", out, "--runner", runner, "--kit", "S36p42", "--no-raise",
+                             "--mem-ssh", ssh)
+        self.assertTrue(os.path.exists(os.path.join(out, "attempt1.direct.json")), text)
+        rec = json.load(open(os.path.join(out, "attempt2.direct.json")))   # attempt 1's GPU part is VOID (fake latch)
+        self.assertEqual(rec["clients"], {"WindowServer": {"command_buffer_failed": 7}})
+        self.assertIn("DIRECT direct command_buffer_failed@WindowServer=7", text)
 
 
 class AbVerdictTests(Base):

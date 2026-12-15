@@ -10,7 +10,9 @@ The window: from --since (the tablet's own clock: `dock` = the console user's Do
 waits), at most --max-window-s long. The same console user and the same Dock must hold the desktop over the window.
 
 Over the window, one root `log show --style ndjson` (every event of this boot, transferred whole and checked against
-log's own count) must hold none of the Direct render failures in PATTERNS; WindowServer must not crash (no
+log's own count) must hold none of the Direct render failures in PATTERNS, and per client our own Direct failure
+accounting (DIRECT_REASONS: command_buffer_failed, selector_fallthrough, dispatch_variant_failed) must be 0 or within
+--direct-allow; WindowServer must not crash (no
 WindowServer*.ips newer than the window start, read by a find that succeeded), restart (launchd runs, pid and age),
 and the RenderBox spinner clients must stay under --spinner-max-pct of one CPU. Any of these FAILs the install: this is
 not a GUI-only waiver class. Strings agreed with the render lane 12-15 (its padread/ws-metal-gate.sh).
@@ -61,6 +63,18 @@ PATTERNS = (
     ("skylight-texture-abort", None, None, "MTLTexture creation failed"),
     ("direct-timeout", None, None, "Direct timeout site="),   # com.unixnu.piano.direct:failure (DirectWait.inc)
 )
+# Our own Direct failure accounting (DirectFailureAccounting: a first and milestone line per reason, a 10 s summary with
+# the process's cumulative counts). Owner 12-15 23:5x: installed S41 passed every PATTERN with 0 while pad1's WindowServer
+# had 5,622 failed command buffers ("Invalid Direct shared event signal") and 17,883 NAMDirectSharedEvent eventPort
+# fall-throughs, and the RenderBox clients failed their FramebufferFetch pipelines (20261215-pad1-render-errors cap-2345;
+# the owner saw a black Finder sidebar and toolbar without glyphs). Per client these reasons are 0 or within an explicit
+# --direct-allow; benchmark and probe tools are graded by their own gates.
+DIRECT_SCOPE = ("com.unixnu.piano.direct", "failure")
+DIRECT_REASONS = ("command_buffer_failed", "selector_fallthrough", "dispatch_variant_failed")
+DIRECT_EXEMPT = re.compile(r"(?i)geekbench|mpsprobe|bytestore")
+DF_SUMMARY = re.compile(r"direct-failure summary total=\d+((?: \w+=\d+)*)")
+DF_ONE = re.compile(r"direct-failure (?:first|milestone) reason=(\w+) count=(\d+)")
+COMPACT = re.compile(r"^\d{4}-\d\d-\d\d [\d:.]+\S*\s+\w+\s+(.+?)\[(\d+)(?::[0-9a-fx]+)?\] \[([\w.]+):(\w+)\] (.*)$")
 KNOWN_POSITIVE = "R3b DISPLAY"   # PianoA830 (Adreno830Start.cpp), kernel, about once a minute
 # The reading tools log their own command line ("log run noninteractively ... args: ... --predicate '...'", sudo's
 # COMMAND=): it holds every pattern text and the marker. Their events never count; the marker counts only from logger.
@@ -84,10 +98,64 @@ def predicate(marker):
         terms += [f'subsystem == "{scope[0]}"', f'category == "{scope[1]}"'] if scope else []
         terms.append(f'eventMessage CONTAINS "{text}"')
         parts.append("(" + " AND ".join(terms) + ")")
+    parts.append(f'(subsystem == "{DIRECT_SCOPE[0]}" AND category == "{DIRECT_SCOPE[1]}" AND eventMessage CONTAINS "direct-failure")')
     parts.append(f'(processID == 0 AND eventMessage CONTAINS "{KNOWN_POSITIVE}")')
     tools = ", ".join(f'"{tool}"' for tool in TOOLS)
     return (f"(NOT (process IN {{{tools}}}) AND ({' OR '.join(parts)})) OR "
             f'(process == "logger" AND eventMessage == "{marker}")')
+
+
+def direct_counts(records):
+    """({client: Counter(reason: n)}, {exempt tool: Counter}) from (process, pid, subsystem, category, message) records of
+    our Direct failure lines: per process instance the highest cumulative count it logged (summary, first or milestone),
+    summed over the instances of one client name."""
+    best = defaultdict(Counter)
+    for process, pid, subsystem, category, message in records:
+        if (subsystem, category) != DIRECT_SCOPE or "direct-failure" not in message:
+            continue
+        summary = DF_SUMMARY.search(message)
+        if summary:
+            found = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", summary.group(1))}
+        else:
+            one = DF_ONE.search(message)
+            found = {one.group(1): int(one.group(2))} if one else {}
+        for reason, n in found.items():
+            best[(process, str(pid))][reason] = max(best[(process, str(pid))][reason], n)
+    clients, exempt = defaultdict(Counter), defaultdict(Counter)
+    for (process, _), counter in best.items():
+        (exempt if DIRECT_EXEMPT.search(process) else clients)[process].update(counter)
+    return clients, exempt
+
+
+def compact_records(text):
+    """(process, pid, subsystem, category, message) of `log show --style compact` lines (a saved capture)."""
+    for line in text.splitlines():
+        match = COMPACT.match(line)
+        if match:
+            yield match.groups()
+
+
+def parse_allow(items):
+    """--direct-allow CLIENT:REASON=N (CLIENT may be *) -> {(client, reason): n}."""
+    allow = {}
+    for item in items or []:
+        match = re.fullmatch(r"(.+):(\w+)=(\d+)", item.strip())
+        if not match or match.group(2) not in DIRECT_REASONS:
+            raise ValueError(f"--direct-allow takes CLIENT:REASON=N with REASON one of {', '.join(DIRECT_REASONS)}: {item!r}")
+        allow[(match.group(1), match.group(2))] = int(match.group(3))
+    return allow
+
+
+def direct_failures(clients, allow=None):
+    """The FAIL texts of the Direct client row: every graded reason above its allowance (default 0)."""
+    allow, bad = allow or {}, []
+    for process in sorted(clients):
+        for reason in DIRECT_REASONS:
+            n = clients[process][reason]
+            limit = allow.get((process, reason), allow.get(("*", reason), 0))
+            if n > limit:
+                bad.append(f"direct {reason}@{process}={n}" + (f" (allowance {limit})" if limit else ""))
+    return bad
 
 
 def etime_seconds(text):
@@ -136,6 +204,7 @@ def count(events, marker, boot, start, end):
     """Grade ndjson events of [start, end] of boot: {counts, by_process, markers, display, samples, other, stale}."""
     counts, by_process, samples, other = Counter(), defaultdict(Counter), defaultdict(list), Counter()
     markers = display = stale = 0
+    records = []
     for event in events:
         process = Path(event.get("processImagePath") or "").name
         message = event.get("eventMessage") or ""
@@ -149,6 +218,8 @@ def count(events, marker, boot, start, end):
         if event.get("processID") == 0 and KNOWN_POSITIVE in message:
             display += 1
             continue
+        if "direct-failure" in message:
+            records.append((process, event.get("processID"), event.get("subsystem"), event.get("category"), message))
         for name, want, scope, text in PATTERNS:
             if text not in message:
                 continue
@@ -159,11 +230,12 @@ def count(events, marker, boot, start, end):
             by_process[name][process] += 1
             if len(samples[name]) < 2:
                 samples[name].append(f"{event.get('timestamp')} {process}[{event.get('processID')}] {message[:220]}")
+    direct, exempt = direct_counts(records)
     return {"counts": counts, "by_process": by_process, "markers": markers, "display": display, "samples": samples,
-            "other": other, "stale": stale}
+            "other": other, "stale": stale, "direct": direct, "direct_exempt": exempt}
 
 
-def verdict(graded, window_s, min_desktop_s, ws=None, spinner_max_pct=SPINNER_MAX_PCT):
+def verdict(graded, window_s, min_desktop_s, ws=None, spinner_max_pct=SPINNER_MAX_PCT, allow=None):
     """(status, why) from count()'s result, the window and the facts of the two reads (ws, see facts())."""
     void = []
     if ws is not None:
@@ -181,6 +253,7 @@ def verdict(graded, window_s, min_desktop_s, ws=None, spinner_max_pct=SPINNER_MA
         if counts[name]:
             procs = ", ".join(f"{p} {n}" for p, n in graded["by_process"][name].most_common(3))
             bad.append(f"{name}={counts[name]} ({procs})")
+    bad += direct_failures(graded.get("direct", {}), allow)
     if ws is not None:
         bad += ws.get("fail", [])
         for name, pct in sorted(ws.get("spinners", {}).items()):
@@ -189,7 +262,8 @@ def verdict(graded, window_s, min_desktop_s, ws=None, spinner_max_pct=SPINNER_MA
     if bad:
         return "FAIL", "; ".join(bad) + f" in {window_s} s of desktop"
     note = "; other processes: " + ", ".join(f"{k} {v}" for k, v in graded["other"].most_common(4)) if graded["other"] else ""
-    return "PASS", (f"0 of {len(PATTERNS)} failure kinds, WindowServer on Direct, no crash or restart, spinners under "
+    return "PASS", (f"0 of {len(PATTERNS)} failure kinds, 0 Direct client {'/'.join(DIRECT_REASONS)} (beyond allowances), "
+                    f"WindowServer on Direct, no crash or restart, spinners under "
                     f"{spinner_max_pct:g} % in {window_s} s of desktop ({KNOWN_POSITIVE} {graded['display']}, marker "
                     f"{graded['markers']}){note}")
 
@@ -300,7 +374,7 @@ def compare(first, last, spinners_first, spinners_last, mapped_first, mapped_las
 
 
 def gate(transport, min_desktop_s, out, since="dock", sleep=time.sleep, nonce=None, max_window_s=MAX_WINDOW_S,
-         spinner_max_pct=SPINNER_MAX_PCT, transfer_cap=TRANSFER_CAP):
+         spinner_max_pct=SPINNER_MAX_PCT, transfer_cap=TRANSFER_CAP, allow=None):
     """Run the gate through transport.settled(what, command, timeout, sudo) -> (code, output, tries, host_now)."""
     nonce = nonce or secrets.token_hex(6)
     marker = f"{TAG} mark {nonce}"
@@ -352,7 +426,8 @@ def gate(transport, min_desktop_s, out, since="dock", sleep=time.sleep, nonce=No
                f"/usr/bin/log show --info --style ndjson --start {stamp(start)} --end {stamp(end + 1)} "
                f"--predicate '{pred}' > {tmp}.ndjson 2>{tmp}.err; echo \"logshow_rc=$?\"; "
                f"echo \"lines=$(wc -l < {tmp}.ndjson | tr -d ' ')\"; tail -n 1 {tmp}.ndjson | sed 's/^/trailer=/'; {hits}; "
-               f"{{ grep -F -e '{marker}' {tmp}.ndjson | head -n 10; grep -F -e '{KNOWN_POSITIVE}' {tmp}.ndjson | head -n {transfer_cap}; }} > {tmp}.kp; "
+               f"{{ grep -F -e '{marker}' {tmp}.ndjson | head -n 10; grep -F -e '{KNOWN_POSITIVE}' {tmp}.ndjson | head -n {transfer_cap}; "
+               f"grep -F -e 'direct-failure' {tmp}.ndjson | head -n {transfer_cap}; }} > {tmp}.kp; "
                f"head -n {transfer_cap} {tmp}.ndjson > {tmp}.head; "
                f"for f in kp head; do echo \"sha_$f=$(shasum -a 256 < {tmp}.$f | cut -c1-64) $(wc -l < {tmp}.$f | tr -d ' ')\"; done; "
                f"head -c 300 {tmp}.err | tr '\\n' ' ' | sed 's/^/err=/'; echo; "
@@ -386,6 +461,8 @@ def gate(transport, min_desktop_s, out, since="dock", sleep=time.sleep, nonce=No
     graded = count(events, marker, first["boot"], start, end + 1)
     positives = count(parse_ndjson(parts["kp"])[0], marker, first["boot"], start, end + 1)
     graded["display"], graded["markers"] = positives["display"], positives["markers"]
+    # the Direct failure lines travel whole with the known-positives (a few per process per 10 s), also past the head cap
+    graded["direct"], graded["direct_exempt"] = positives["direct"], positives["direct_exempt"]
     if not whole:   # the head holds the samples; the counts are the tablet's over every line
         graded["counts"] = Counter({name: int(meta.get(f"hits_{name}", "0") or 0) for name, _, _, _ in PATTERNS})
         if any(not meta.get(f"hits_{name}", "").isdigit() for name, _, _, _ in PATTERNS):
@@ -398,7 +475,7 @@ def gate(transport, min_desktop_s, out, since="dock", sleep=time.sleep, nonce=No
     graded["direct_bytes"] = [f"{sha} {path}" for sha, path in mapped_last]
     graded["residency"] = (residency(first), residency(last))
     graded["spinners"] = ws["spinners"]
-    status, why = verdict(graded, end - start, min_desktop_s, ws, spinner_max_pct)
+    status, why = verdict(graded, end - start, min_desktop_s, ws, spinner_max_pct, allow)
     r0, r1 = graded["residency"]
     why += (f" (console {first['console']}, Dock {first['dock']}, WindowServer {last.get('ws')} up {last.get('ws_etime')}, "
             f"runs {last.get('ws_runs')}; WS imports {r0.get('imports')}->{r1.get('imports')}, import-bytes "
@@ -414,6 +491,9 @@ def report(status, why, graded, out):
         for name, _, _, _ in PATTERNS:
             lines.append(f"  {name}={graded['counts'][name]}" + "".join(f"\n    {s}" for s in graded["samples"][name]))
         lines.append(f"  known-positive {KNOWN_POSITIVE}={graded['display']} marker={graded['markers']} stale={graded['stale']}")
+        for key, label in (("direct", "direct client"), ("direct_exempt", "direct exempt tool")):
+            for process, counter in sorted((graded.get(key) or {}).items()):
+                lines.append(f"  {label} {process}: " + " ".join(f"{r}={n}" for r, n in sorted(counter.items())))
         if graded.get("events"):
             total, whole = graded["events"]
             lines.append(f"  events read {total}" + ("" if whole else f" (counts by the tablet; samples from the first {TRANSFER_CAP})"))
@@ -441,7 +521,24 @@ def main(argv=None):
     parser.add_argument("--start", type=float, help="with --count: the window start (epoch)")
     parser.add_argument("--end", type=float, help="with --count: the window end (epoch)")
     parser.add_argument("--marker", help="with --count: the exact marker message")
+    parser.add_argument("--direct-allow", action="append", default=[], metavar="CLIENT:REASON=N",
+                        help="a whitelisted baseline of one Direct client reason (CLIENT may be *); default 0 for all")
+    parser.add_argument("--count-direct", type=Path, metavar="FILE",
+                        help="grade only the Direct client row of a saved `log show --style compact` capture")
     args = parser.parse_args(argv)
+    try:
+        allow = parse_allow(args.direct_allow)
+    except ValueError as error:
+        parser.error(str(error))
+    if args.count_direct:
+        if args.out:
+            args.out.mkdir(parents=True, exist_ok=True)
+        clients, exempt = direct_counts(compact_records(args.count_direct.read_text(errors="replace")))
+        bad = direct_failures(clients, allow)
+        status = "FAIL" if bad else "PASS"
+        why = "; ".join(bad) if bad else f"0 Direct client {'/'.join(DIRECT_REASONS)} beyond allowances"
+        return report(status, f"(Direct client row only) {why}", {"counts": Counter(), "samples": defaultdict(list),
+                      "display": "-", "markers": "-", "stale": "-", "direct": clients, "direct_exempt": exempt}, args.out)
     if args.since not in ("dock", "now") and not args.since.isdigit():
         parser.error("--since takes dock, now or an epoch")
     if args.out:
@@ -451,7 +548,7 @@ def main(argv=None):
             parser.error("--count needs --boot, --start, --end and a non-empty --marker")
         events, _ = parse_ndjson(args.count.read_text(errors="replace"))
         graded = count(events, args.marker, args.boot, args.start, args.end)
-        status, why = verdict(graded, int(args.end - args.start), args.min_desktop_s, None, args.spinner_max_pct)
+        status, why = verdict(graded, int(args.end - args.start), args.min_desktop_s, None, args.spinner_max_pct, allow)
         return report(status, why, graded, args.out)
     if not args.pad:
         parser.error("PAD or --count is required")
@@ -469,7 +566,7 @@ def main(argv=None):
     try:
         transport.run.configure_ssh(needs_sudo=True)   # as run-regress.py does before its first read (ssh_override et al.)
         status, why, graded = gate(transport, args.min_desktop_s, out, since=args.since, max_window_s=args.max_window_s,
-                                   spinner_max_pct=args.spinner_max_pct)
+                                   spinner_max_pct=args.spinner_max_pct, allow=allow)
     except transport.errors + (OSError, ValueError) as error:
         status, why, graded = "VOID", f"stopped: {error}", None
     finally:

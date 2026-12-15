@@ -59,6 +59,22 @@ CLEAN = [ev(40, "WindowServer", 169, "move_cursor: reset cursor display", "com.a
          ev(41, "Safari", 900, "Failed to allocate something unrelated", "com.apple.Metal", "default")]
 GOOD_WS = {"void": [], "fail": [], "spinners": {"ControlCenter": 0.4}}
 
+# Real lines of pad1 installed S41 12-15 23:08-23:44 (20261215-pad1-render-errors cap-2345, WindowServer pid 170): every
+# PATTERN read 0 while our own Direct accounting counted 5,622 failed WindowServer command buffers and the RenderBox
+# clients failed their FramebufferFetch pipelines (owner: black Finder sidebar, toolbar without glyphs).
+DF = ("com.unixnu.piano.direct", "failure")
+FFETCH = ("op=newRenderPipeline class=compiler_error feature=unknown detail=unsupported: FramebufferFetch; needs "
+          "AnyOf([[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]])")
+S41_DIRECT = [
+    ev(60, "WindowServer", 170, "direct-failure first reason=command_buffer_failed count=1 op=command_buffer detail=Invalid Direct shared event signal", *DF),
+    ev(61, "WindowServer", 170, "direct-failure first reason=selector_fallthrough count=1 class=NAMDirectSharedEvent selector=eventPort source=direct_unsupported", *DF),
+    ev(62, "WindowServer", 170, "direct-failure summary total=23409 selector_fallthrough=17808 creation_buffer_refused=1 creation_texture_refused=3 command_buffer_failed=5597", *DF),
+    ev(72, "WindowServer", 170, "direct-failure summary total=23509 selector_fallthrough=17883 creation_buffer_refused=1 creation_texture_refused=3 command_buffer_failed=5622", *DF),
+    ev(63, "ControlCenter", 8574, "direct-failure summary total=29 dispatch_variant_failed=29", *DF),
+    ev(64, "loginwindow", 173, "direct-failure milestone reason=dispatch_variant_failed count=100 " + FFETCH, *DF),
+    ev(65, "com.apple.dock.extra", 8605, "direct-failure first reason=command_buffer_failed count=1 op=command_buffer detail=unsupported Direct color clear format", *DF),
+]
+
 
 def graded(events, start=T0, end=T0 + 310):
     return G["count"](events, MARK, BOOT, start, end)
@@ -74,6 +90,42 @@ class Patterns(unittest.TestCase):
         status, why = G["verdict"](result, 310, 300, GOOD_WS)
         self.assertEqual(status, "FAIL")
         self.assertIn("skylight-cb-completion=1 (WindowServer 1)", why)
+
+    def test_s41_direct_client_failures_fail(self):
+        # known-positive (owner 12-15 23:5x): the cap-2345 counts FAIL although every PATTERN reads 0
+        result = graded(S41_DIRECT + [DISPLAY, MARKER] + TOOLS + CLEAN)
+        self.assertFalse(any(result["counts"].values()), result["counts"])
+        self.assertEqual(result["direct"]["WindowServer"]["command_buffer_failed"], 5622)   # highest cumulative, not a sum
+        self.assertEqual(result["direct"]["WindowServer"]["selector_fallthrough"], 17883)
+        status, why = G["verdict"](result, 310, 300, GOOD_WS)
+        self.assertEqual(status, "FAIL")
+        for text in ("direct command_buffer_failed@WindowServer=5622", "direct selector_fallthrough@WindowServer=17883",
+                     "direct dispatch_variant_failed@ControlCenter=29", "direct dispatch_variant_failed@loginwindow=100",
+                     "direct command_buffer_failed@com.apple.dock.extra=1"):
+            self.assertIn(text, why)
+        self.assertNotIn("creation_texture_refused", why)   # not a graded reason
+
+    def test_direct_allowance_and_exempt_tools(self):
+        allow = G["parse_allow"](["WindowServer:command_buffer_failed=5622", "WindowServer:selector_fallthrough=20000",
+                                  "*:dispatch_variant_failed=100", "com.apple.dock.extra:command_buffer_failed=1"])
+        self.assertEqual(G["verdict"](graded(S41_DIRECT + [DISPLAY, MARKER]), 310, 300, GOOD_WS, allow=allow)[0], "PASS")
+        allow[("WindowServer", "command_buffer_failed")] = 5621
+        status, why = G["verdict"](graded(S41_DIRECT + [DISPLAY, MARKER]), 310, 300, GOOD_WS, allow=allow)
+        self.assertEqual(status, "FAIL")
+        self.assertIn("direct command_buffer_failed@WindowServer=5622 (allowance 5621)", why)
+        gb = ev(66, "Geekbench 7", 9000, "direct-failure summary total=40 command_buffer_failed=40", *DF)
+        result = graded([gb, DISPLAY, MARKER])
+        self.assertEqual(result["direct_exempt"]["Geekbench 7"]["command_buffer_failed"], 40)
+        self.assertEqual(G["verdict"](result, 310, 300, GOOD_WS)[0], "PASS")
+        with self.assertRaises(ValueError):
+            G["parse_allow"](["WindowServer:creation_texture_refused=3"])
+
+    def test_direct_instances_add_up_and_other_scopes_do_not_count(self):
+        second = ev(80, "WindowServer", 171, "direct-failure first reason=command_buffer_failed count=1 op=command_buffer", *DF)
+        result = graded(S41_DIRECT + [second])
+        self.assertEqual(result["direct"]["WindowServer"]["command_buffer_failed"], 5623)
+        elsewhere = ev(81, "Finder", 512, "direct-failure summary total=9 command_buffer_failed=9", "com.apple.Metal", "default")
+        self.assertEqual(graded([elsewhere])["direct"], {})
 
     def test_clean_desktop_passes(self):
         result = graded([DISPLAY, MARKER] + TOOLS + CLEAN)
@@ -125,6 +177,7 @@ class Patterns(unittest.TestCase):
         for _, process, scope, text in G["PATTERNS"]:
             self.assertIn(f'eventMessage CONTAINS "{text}"', pred)
         self.assertIn(f'(process == "logger" AND eventMessage == "{MARK}")', pred)
+        self.assertIn('subsystem == "com.unixnu.piano.direct" AND category == "failure" AND eventMessage CONTAINS "direct-failure"', pred)
         self.assertNotIn("'", pred)
 
     @unittest.skipUnless(Path("/usr/bin/log").exists(), "no unified log on this host")
@@ -155,7 +208,8 @@ def probe(now, dock="700", dock_etime="20:00", ws="169", ws_etime="02:00:00", ru
 def logshow(events, ips="0", ips_rc="0", rc="0", corrupt=False, unfinished=False, cap=G["TRANSFER_CAP"]):
     """The tablet's answer to the log show read: counts over the whole read, the known-positive lines and the head."""
     lines = [json.dumps(e) for e in events] + ([] if unfinished else [json.dumps({"count": len(events), "finished": 1})])
-    kp = [l for l in lines if MARK in l][:10] + [l for l in lines if G["KNOWN_POSITIVE"] in l][:cap]
+    kp = ([l for l in lines if MARK in l][:10] + [l for l in lines if G["KNOWN_POSITIVE"] in l][:cap]
+          + [l for l in lines if "direct-failure" in l][:cap])
     parts = {"kp": "".join(l + "\n" for l in kp), "head": "".join(l + "\n" for l in lines[:cap])}
     meta = [f"ips_rc={ips_rc}", f"ws_ips={ips}", f"logshow_rc={rc}", f"lines={len(lines)}", f"trailer={lines[-1] if lines else ''}"]
     meta += [f"hits_{name}={sum(text in l for l in lines)}" for name, _, _, text in G["PATTERNS"]]
@@ -198,6 +252,13 @@ class Flow(unittest.TestCase):
 
     def test_failing_desktop_fails(self):
         self.assertEqual(self.run_gate(FakeTransport([DISPLAY, MARKER] + FAILING))[0], "FAIL")
+
+    def test_direct_client_failures_fail_past_the_head_cap(self):
+        noise = [ev(40 + i % 200, "WindowServer", 170, "move_cursor: reset cursor display", "com.apple.SkyLight", "default")
+                 for i in range(30)]
+        status, why, result, _ = self.run_gate(FakeTransport(noise + S41_DIRECT + [DISPLAY, MARKER]), cap=10)
+        self.assertEqual(status, "FAIL", why)
+        self.assertIn("direct command_buffer_failed@WindowServer=5622", why)
 
     def test_large_read_counts_on_the_tablet(self):
         # pad1 S36p38 12-15: 1.8 M matching events. Only the head and the known-positives are sent; the counts are the
@@ -280,6 +341,28 @@ class Cli(unittest.TestCase):
             self.assertEqual(run(bad, "--marker", MARK).returncode, 1)
             self.assertEqual(run(good, "--marker", MARK).returncode, 0)
             self.assertEqual(run(good, "--marker", "").returncode, 2)   # an empty marker is refused (argparse error)
+
+    def test_count_direct_on_a_compact_capture(self):
+        # the shape of cap-2345/10-log.txt (`log show --style compact`)
+        lines = ["2026-12-15 23:44:44.529 E  WindowServer[170:298] [com.unixnu.piano.direct:failure] direct-failure summary "
+                 "total=23509 selector_fallthrough=17883 creation_buffer_refused=1 creation_texture_refused=3 command_buffer_failed=5622",
+                 "2026-12-15 23:41:37.042 E  ControlCenter[8574:4715] [com.unixnu.piano.direct:failure] direct-failure summary "
+                 "total=29 dispatch_variant_failed=29",
+                 "2026-12-15 23:14:00.513 F  com.apple.dock.extra[8605:47e0] [com.unixnu.piano.direct:failure] direct-failure "
+                 "first reason=command_buffer_failed count=1 op=command_buffer detail=unsupported Direct color clear format",
+                 "2026-12-15 23:44:00.000 E  WindowServer[170:298] [com.apple.SkyLight:default] move_cursor: reset cursor display"]
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "cap.txt"
+            f.write_text("\n".join(lines) + "\n")
+            run = lambda *extra: subprocess.run(["python3", str(TOOL), "--count-direct", str(f), *extra], capture_output=True,
+                                                text=True, timeout=60)
+            r = run()
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("direct command_buffer_failed@WindowServer=5622", r.stdout)
+            self.assertIn("direct dispatch_variant_failed@ControlCenter=29", r.stdout)
+            r = run("--direct-allow", "WindowServer:command_buffer_failed=6000", "--direct-allow", "WindowServer:selector_fallthrough=20000",
+                    "--direct-allow", "*:dispatch_variant_failed=30", "--direct-allow", "com.apple.dock.extra:command_buffer_failed=1")
+            self.assertEqual(r.returncode, 0, r.stdout)
 
 
 if __name__ == "__main__":

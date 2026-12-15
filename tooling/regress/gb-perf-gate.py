@@ -63,6 +63,12 @@ plan FAILs (NO-RECOVERY-PLAN). Below S36p42 a known row naming the workload coun
 No known rows from S36p42 on: `known-add` refuses a kit >= S36p42 and existing rows never apply to it (a culprit is reverted,
 not excused). `ab-verdict` writes the landing line for a single-change A/B (LAND / LAND-WITH-PLAN / REJECT / REVERT-CULPRIT) into AB-VERDICTS.md;
 those lines decide what goes into an installed kit (a REJECT or culprit is reverted before the kit is composed).
+DIRECT client row (owner 12-15 23:5x, after installed S41 passed every gate with 5,622 failed WindowServer command buffers
+and FramebufferFetch pipeline failures in the RenderBox clients; pad1 20261215-pad1-render-errors cap-2345): with a
+`direct` row in the pad's reference (`direct-set`), `run` reads our own Direct failure accounting of this boot after the
+Metal attempt (the clients' first / milestone / summary lines, ws-direct-gate.py's parser); per client (benchmark and
+probe tools exempt) command_buffer_failed, selector_fallthrough and dispatch_variant_failed must be 0 or within the row's
+allowance, else the kit FAILs (DIRECT ...). Never a known row; a failed read FAILs (harness), like the memory row.
 Prints one line `GB-PERF-GATE PASS|FAIL|FAIL-KNOWN|VOID: why` (VOID only from `grade` while a rerun is still due).
 Exit 0 PASS, 1 FAIL, 2 VOID, 3 usage or harness error, 4 FAIL-KNOWN.
 
@@ -514,6 +520,98 @@ def read_mem(args, d, log):
     return rec
 
 
+def _wsd():
+    """ws-direct-gate.py as a module (its Direct client parser and grading)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ws_direct_gate", os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                                                  "ws-direct-gate.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def direct_path(d):
+    return d.rstrip("/") + ".direct.json"
+
+
+DIRECT_READ = (r"""s=$(sysctl -n kern.boottime | sed -E 's/^\{ sec = ([0-9]+),.*/\1/'); echo "boot=$(sysctl -n kern.bootsessionuuid)"; """
+               r"""/usr/bin/log show --style ndjson --start "$(date -r "$s" '+%Y-%m-%d %H:%M:%S')" --predicate """
+               r"""'(subsystem == "com.unixnu.piano.direct" AND category == "failure" AND eventMessage CONTAINS "direct-failure") """
+               r"""OR (processID == 0 AND eventMessage CONTAINS "R3b DISPLAY")'""")
+
+
+def parse_direct(text):
+    """Our Direct failure lines of this boot from DIRECT_READ's output -> record (clients, exempt tools, known-positive)."""
+    wsd = _wsd()
+    boot = (re.search(r"^boot=(\S+)", text, re.M) or [None, None])[1]
+    if not boot:
+        raise ValueError("no boot uuid")
+    events, trailer = [], None
+    for line in text.splitlines():
+        if line.startswith("{"):
+            rec = json.loads(line)
+            if "finished" in rec:
+                trailer = rec
+            elif rec.get("bootUUID") == boot:
+                events.append(rec)
+    if not trailer or not trailer.get("finished"):
+        raise ValueError("log show did not finish its read")
+    display = sum(1 for e in events if e.get("processID") == 0 and wsd.KNOWN_POSITIVE in (e.get("eventMessage") or ""))
+    if not display:
+        raise ValueError(f"the kernel known-positive ({wsd.KNOWN_POSITIVE}) of this boot is missing")
+    clients, exempt = wsd.direct_counts((os.path.basename(e.get("processImagePath") or ""), e.get("processID"),
+                                          e.get("subsystem"), e.get("category"), e.get("eventMessage") or "")
+                                         for e in events)
+    return {"boot": boot, "display": display, "events": len(events),
+            "clients": {k: dict(v) for k, v in clients.items()}, "exempt": {k: dict(v) for k, v in exempt.items()}}
+
+
+def read_direct(args, d, log):
+    """The Direct client row: this boot's Direct failure lines, read after the Metal attempt (3 tries)."""
+    import time
+    rec, err = None, "not read"
+    for _ in range(3):
+        try:
+            r = subprocess.run([args.mem_ssh, args.pad, DIRECT_READ], capture_output=True, text=True, timeout=300,
+                               stdin=subprocess.DEVNULL)
+            rec = parse_direct(r.stdout)
+            break
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            err = f"{e.__class__.__name__}: {e}"[:200]
+            time.sleep(5)
+    if rec is None:
+        rec = {"error": err}
+    rec["t"] = f"{datetime.datetime.now():%F %T}"
+    with open(direct_path(d), "w") as f:
+        json.dump(rec, f, indent=1)
+    log.write(f"== {rec['t']} direct client row: " + (rec["error"] if "error" in rec else
+              ", ".join(f"{c} {sum(v.values())}" for c, v in sorted(rec["clients"].items())) or "no failure lines") + "\n")
+    log.flush()
+    return rec
+
+
+def grade_direct(d, row):
+    """FAIL per client reason above its allowance; a failed read FAILs (harness); no row = information only."""
+    if not row:
+        return [], ["direct: no client row for this pad (direct-set)"]
+    try:
+        with open(direct_path(d)) as f:
+            rec = json.load(f)
+    except (OSError, ValueError):
+        return [], [f"direct: not recorded for {os.path.basename(d)} (a run without the Direct client read)"]
+    if "error" in rec:
+        return [f"DIRECT client row not measured (harness: {rec['error']})"], []
+    wsd = _wsd()
+    allow = wsd.parse_allow(f"{k}={v}" for k, v in (row.get("allow") or {}).items())
+    bad = wsd.direct_failures({k: wsd.Counter(v) for k, v in rec.get("clients", {}).items()}, allow)
+    lines = [f"direct clients ({row.get('label', '-')}): " + ("; ".join(
+        f"{c} " + " ".join(f"{r}={n}" for r, n in sorted(v.items())) for c, v in sorted(rec.get("clients", {}).items()))
+        or "no Direct failure lines") + f" (R3b {rec.get('display')}, boot {str(rec.get('boot'))[:8]})"]
+    if rec.get("exempt"):
+        lines.append("  direct exempt tools: " + "; ".join(f"{c} {sum(v.values())}" for c, v in sorted(rec["exempt"].items())))
+    return ["DIRECT " + b for b in bad], lines
+
+
 def grade_mem(d, ceiling):
     """FAIL when wired or WindowServer's resident set exceeds the ceiling x (1 + band); a failed read FAILs (harness)."""
     if not ceiling:
@@ -740,6 +838,9 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
         mf, mlines = grade_mem(gpu["dir"], padref.get("mem"))
         out.extend(mlines)
         floor_fails.extend(mf)
+        df, dlines = grade_direct(gpu["dir"], padref.get("direct"))
+        out.extend(dlines + ["  " + t for t in df])
+        floor_fails.extend(df)
     seq = kit_seq(kit)
     if seq is not None and seq >= NO_KNOWN_FROM and any(kit in k.get("kits", []) for k in padref.get("known", [])):
         out.append(f"known rows naming {kit} ignored: none apply from S36p{NO_KNOWN_FROM} on (revert the culprit)")
@@ -915,6 +1016,7 @@ def cmd_run(args):
         return 3
     os.makedirs(args.out, exist_ok=True)
     want_mem = bool(ref_all.get(args.pad, {}).get("mem"))
+    want_direct = bool(ref_all.get(args.pad, {}).get("direct"))
     started = f"{datetime.datetime.now():%F %T}"
     # Provisional verdict first: a gate killed from here on leaves VOID, never an empty or missing file.
     write_verdict(args.out, f"GB-PERF-GATE VOID: harness: gate started {started}, no final verdict (killed or running)",
@@ -928,6 +1030,8 @@ def cmd_run(args):
             run_attempt(args, d1, 1, 1, log)
             if want_mem:
                 read_mem(args, d1, log)
+            if want_direct:
+                read_direct(args, d1, log)
             verdict, why, out, summary = grade(args.pad, dirs, args.ref, args.kit, args.cpu_tol, args.gpu_tol,
                                                args.spin_pct, final=False)
             if verdict == "VOID" and not args.no_rerun:
@@ -938,6 +1042,8 @@ def cmd_run(args):
                 run_attempt(args, d2, 1 if cpu_void else 0, 1 if gpu_void else 0, log)
                 if want_mem and gpu_void:
                     read_mem(args, d2, log)
+                if want_direct and gpu_void:
+                    read_direct(args, d2, log)
     except GateKilled as e:
         line = (f"GB-PERF-GATE VOID: harness: gate killed by {e} during {os.path.basename(dirs[-1]) if dirs else 'start'}"
                 f" (runner stopped, its restore ran); rerun the gate")
@@ -1079,6 +1185,23 @@ def cmd_floor_band(args):
     if noisy:
         print("NOISY (repeat range x K above the band cap, capped at "
               f"{BAND_MAX:g} %: a measurement problem, not noise): " + "; ".join(noisy))
+    return 0
+
+
+def cmd_direct_set(args):
+    """The pad's Direct client row: allowances CLIENT:REASON=N (default none = every graded reason 0)."""
+    try:
+        allow = _wsd().parse_allow(args.allow)
+    except ValueError as e:
+        print(f"direct-set: {e}")
+        return 3
+    ref_all = load_ref(args.ref)
+    ref_all.setdefault(args.pad, {})["direct"] = {
+        "allow": {f"{c}:{r}": n for (c, r), n in sorted(allow.items())}, "label": args.label,
+        "set": f"{datetime.datetime.now():%F %T}"}
+    save_ref(args.ref, ref_all)
+    print(f"{args.pad} direct client row = {args.label}: allowances "
+          + (", ".join(f"{c}:{r}={n}" for (c, r), n in sorted(allow.items())) or "none (all graded reasons 0)"))
     return 0
 
 
@@ -1339,6 +1462,13 @@ def main(argv=None):
     p.add_argument("--owner-word", default=None)
     p.add_argument("--ref", default=None)
     p.set_defaults(func=cmd_mem_set)
+
+    p = sub.add_parser("direct-set", help="the pad's Direct client row (per-client failure allowances, default 0)")
+    p.add_argument("pad", choices=["pad1", "pad2"])
+    p.add_argument("--allow", action="append", default=[], metavar="CLIENT:REASON=N")
+    p.add_argument("--label", required=True)
+    p.add_argument("--ref", default=None)
+    p.set_defaults(func=cmd_direct_set)
 
     p = sub.add_parser("ab-verdict", help="landing verdict of a single-change A/B (LAND / LAND-WITH-PLAN / REJECT / REVERT-CULPRIT)")
     p.add_argument("pad", choices=["pad1", "pad2"])
