@@ -1,40 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
-#if __has_include("DirectFailureAccounting.hpp")
 #include "DirectFailureAccounting.hpp"
-#else
-namespace piano::direct {
-enum class FailureReason : uint32_t {
-    dispatch_no_air_source = 0,
-    dispatch_engine_missing,
-    dispatch_size_limit,
-    dispatch_variant_failed,
-    dispatch_buffer_unbindable,
-    dispatch_texture_unbindable,
-    dispatch_sampler_unbindable,
-    dispatch_indirect_unbindable,
-    dispatch_validate_failed,
-    selector_fallthrough,
-    creation_heap_refused,
-    creation_buffer_refused,
-    creation_texture_refused,
-    creation_accel_struct_refused,
-    command_buffer_failed,
-    present_failed,
-    device_open_failed,
-    count,
-};
-inline const char *failure_reason_name(FailureReason) noexcept { return "direct_failure"; }
-inline const char *storage_mode_name(uint64_t) noexcept { return "unknown"; }
-inline const char *texture_type_name(uint64_t) noexcept { return "unknown"; }
-inline void classify_variant_failure(const char *what, char *out, size_t cap) noexcept
-{
-    if (out && cap)
-        snprintf(out, cap, "class=compiler_error feature=unknown detail=%.180s", what ? what : "unknown");
-}
-inline void record_failure(FailureReason, const char *) noexcept {}
-} // namespace piano::direct
-#endif
 
 struct DirectPipelineFailure {
     bool failed = false;
