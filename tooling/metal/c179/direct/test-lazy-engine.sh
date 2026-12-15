@@ -80,13 +80,20 @@ includes=(
     -I"$root/tooling/metal/turnip-a830/frontend"
     -I"$root/package/PianoA830/adreno830"
     -I"$root/package/NativeGopDisplay"
+    # mock.hpp pulls in the generated register headers (fd6_hw.h, a8xx_descriptors.xml.h)
+    -I"$root/out/direct-a830/mesa/include"
+    -I"$root/out/direct-a830/mesa/src"
+    -I"$root/out/direct-a830/mesa/src/freedreno/common"
+    -I"$root/out/direct-a830/$arch/src/freedreno/registers/adreno"
 )
 
 for mode in $modes; do
     mode_dir="$out/$mode"
     mkdir -p "$mode_dir/scratch"
     flags=(-target "$arch-apple-macos14.0" -std=c++20 -O2 -Wall -Wextra
-           -Wno-unused-function -Wno-missing-field-initializers)
+           -Wno-unused-function -Wno-missing-field-initializers
+           # mock.hpp reaches Mesa's c11 thread/time headers through fd6_hw.h
+           -DHAVE_PTHREAD -DHAVE_STRUCT_TIMESPEC)
     lib_for_mode="$library"
     if [ "$mode" != none ]; then
         flags+=(-fsanitize="$mode" -fno-omit-frame-pointer)
@@ -149,12 +156,27 @@ for mode in $modes; do
     "${run_env[@]}" "$mode_dir/pure-failure-accounting-tests" "$metallib"
 
     echo "=== sharedevent-tests ($arch sanitize=$mode lib=$(basename "$(dirname "$(dirname "$(dirname "$lib_for_mode")")")")) ==="
-    xcrun clang++ "${flags[@]}" "${includes[@]}" \
-        -I"$root/out/direct-a830/$arch/src/freedreno/registers/adreno" \
+    # The render engine's blit/render work submits as a tagged manifest, which the
+    # stock compute-only mock refuses. GraphicsMock extends that mock at the test
+    # boundary (BO/IOVA/CPU-map still run through it); it lives in the render test
+    # target, so build it here. It needs the generated piano register headers.
+    xcrun clang++ "${flags[@]}" -DHAVE_PTHREAD -DHAVE_STRUCT_TIMESPEC \
+        -I"$root/tooling/metal/direct-a830/render" -I"$root/tooling/metal/direct-a830" \
+        -I"$root/out/direct-a830/mesa/include" -I"$root/out/direct-a830/mesa/src" \
         -I"$root/out/direct-a830/mesa/src/freedreno/common" \
+        -I"$root/out/direct-a830/mesa/src/piano-direct-a830/piano" \
+        -I"$root/out/direct-a830/$arch/src/freedreno/registers/adreno" \
+        -c -x c++ "$root/tooling/metal/direct-a830/render/DirectRenderMock.cpp" \
+        -o "$mode_dir/DirectRenderMock.o"
+    xcrun clang++ "${flags[@]}" -DHAVE_PTHREAD -DHAVE_STRUCT_TIMESPEC "${includes[@]}" \
+        -I"$mode_dir" -I"$root/tooling/metal/direct-a830/render" \
+        -I"$root/out/direct-a830/mesa/include" -I"$root/out/direct-a830/mesa/src" \
+        -I"$root/out/direct-a830/mesa/src/freedreno/common" \
+        -I"$root/out/direct-a830/mesa/src/piano-direct-a830/piano" \
+        -I"$root/out/direct-a830/$arch/src/freedreno/registers/adreno" \
         -Wexit-time-destructors -Werror=exit-time-destructors \
         -x objective-c++ -fobjc-arc "$here/sharedevent_tests.mm" -x none \
-        "$mode_dir/direct-failure-accounting.o" \
+        "$mode_dir/direct-failure-accounting.o" "$mode_dir/DirectRenderMock.o" \
         "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
         -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation \
         -o "$mode_dir/sharedevent-tests"

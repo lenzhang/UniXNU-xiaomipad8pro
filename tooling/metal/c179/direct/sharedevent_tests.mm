@@ -113,6 +113,7 @@ void captureSink(const FailureLogEvent& event) noexcept
 #include "mock.hpp"
 #include "render/DirectMetalBackend.hpp"
 #include "render/DirectRenderC.h"
+#include "render/DirectRenderMock.hpp"
 #include "transport.hpp"
 
 namespace piano::a830::render {
@@ -130,7 +131,12 @@ struct PureMockBackend {
         if (fail_open.load(std::memory_order_acquire))
             throw std::runtime_error("simulated accelerator open failure");
         constexpr uint64_t vaSize = UINT64_C(4) << 30;
-        transport = piano::a830::detail::make_mock({
+        // GraphicsMock extends the stock compute mock at the test boundary: the
+        // render engine's blit/render submissions arrive as tagged manifest
+        // submits (its Query advertises the manifest flag), which the stock
+        // compute-only transport refuses. BO, IOVA and CPU-map calls still run
+        // through the stock implementation.
+        transport = std::make_shared<test::GraphicsMock>(true, piano::a830::detail::MockOptions{
             .raytracing = false,
             .window_bytes = vaSize,
             .ledger = &ledger,
@@ -331,7 +337,7 @@ static void testEventPortContract(id<MTLDevice> device)
     for (int index = 0; index < 3; ++index)
         require(sharedEventFromPort(device, foreign) == nil, "a foreign port returned an event");
     require(sharedEventFromPort(device, MACH_PORT_NULL) == nil, "MACH_PORT_NULL returned an event");
-    require(mach_port_deallocate(mach_task_self(), foreign) == KERN_SUCCESS,
+    require(mach_port_mod_refs(mach_task_self(), foreign, MACH_PORT_RIGHT_RECEIVE, -1) == KERN_SUCCESS,
             "could not release the foreign-port fixture");
 
     // The original send right releases cleanly.
@@ -447,8 +453,12 @@ static void testWindowServerReplay(id<MTLDevice> device)
             [buffer encodeSignalEvent:second value:frame];
         if (frame % 5 == 0)
             [buffer encodeSignalEvent:foreign value:frame * 2];
+        // Wait on the second event for a value it has already reached: it is
+        // signaled with value == frame on every third frame, so the largest
+        // multiple of three below this frame is its current timeline value.
+        // Waiting on a future value would deadlock the serial worker.
         if (frame % 7 == 0)
-            [buffer encodeWaitForEvent:second value:frame - 1];
+            [buffer encodeWaitForEvent:second value:((frame - 1) / 3) * 3];
         [buffer commit];
         [buffer waitUntilCompleted];
         require(buffer.status == MTLCommandBufferStatusCompleted, "frame %llu command buffer did not complete",
