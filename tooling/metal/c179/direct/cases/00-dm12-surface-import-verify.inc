@@ -48,7 +48,13 @@ void sharedImport(id<MTLDevice> device)
         };
         auto textureA = [device newTextureWithDescriptor:desc(96, 64) iosurface:surface plane:0];
         auto textureB = [device newTextureWithDescriptor:desc(96, 64) iosurface:surface plane:0];
-        id<MTLBuffer> buffer = [device newBufferWithIOSurface:surface];
+        // The extension factory follows the "new" convention and returns +1;
+        // objc_msgSend hides that from ARC, so balance it explicitly.
+        __unsafe_unretained id<MTLBuffer> spiOwned = ((id<MTLBuffer> (*)(id, SEL, IOSurfaceRef))objc_msgSend)(
+            device, @selector(newBufferWithIOSurface:), surface);
+        id<MTLBuffer> buffer = spiOwned;
+        if (spiOwned)
+            CFRelease((CFTypeRef)spiOwned);
         require(textureA && textureB && buffer, "verify shared import must accept the padded crop");
         const auto live = readStats();
         require(live.boImports == before.boImports + 1 && live.liveImports == before.liveImports + 1 &&
@@ -57,9 +63,12 @@ void sharedImport(id<MTLDevice> device)
         require(textureA.bufferOffset == 0 && textureA.bufferBytesPerRow == 576 &&
                 textureA.width == 96 && textureA.height == 64, "padded crop keeps the surface pitch");
         auto attachment = [(id)textureA renderSurface:0 slice:0];
-        require(attachment.memory.offset == 0 && attachment.memory.length == (63 * 576 + 96 * 4) &&
-                attachment.layer_bytes == 63 * 576 + 96 * 4 && !attachment.flags.buffer,
-                "the padded crop bounds the attachment at its exact last row");
+        // The crop keeps the surface's own pitch, so no stride is invented: the
+        // attachment may grant the whole plane the import owns.
+        require(attachment.memory.offset == 0 && attachment.memory.length == 36864 &&
+                attachment.layer_bytes == 36864 && attachment.row_pitch == 576 &&
+                !attachment.tiled && !attachment.flags.buffer,
+                "the padded crop bounds the attachment at its plane");
         require(backingLength(textureA) == 36864 && buffer.length == 36864,
                 "the shared import owns the whole allocation");
         require(textureA.iosurface == surface && textureB.iosurface == surface &&
@@ -132,9 +141,11 @@ void projections(id<MTLDevice> device)
         CFRelease(surface);
     }
 
+    // RG16 chroma texels are 16-bit Cb/Cr pairs, four bytes each; the plane
+    // must carry pitch 256 for a 64-texel row.
     auto p010 = @{(__bridge NSString*)kIOSurfaceWidth: @128, (__bridge NSString*)kIOSurfaceHeight: @64,
-                  (__bridge NSString*)kIOSurfacePixelFormat: @((OSType)'P010'), (__bridge NSString*)kIOSurfaceAllocSize: @20480,
-                  (__bridge NSString*)kIOSurfacePlaneInfo: @[plane(128, 64, 2, 256, 0, 16384), plane(64, 32, 2, 128, 16384, 4096)]};
+                  (__bridge NSString*)kIOSurfacePixelFormat: @((OSType)'P010'), (__bridge NSString*)kIOSurfaceAllocSize: @24576,
+                  (__bridge NSString*)kIOSurfacePlaneInfo: @[plane(128, 64, 2, 256, 0, 16384), plane(64, 32, 4, 256, 16384, 8192)]};
     surface = IOSurfaceCreate((__bridge CFDictionaryRef)p010);
     require(surface, "verify P010 IOSurfaceCreate");
     @autoreleasepool {
@@ -145,7 +156,7 @@ void projections(id<MTLDevice> device)
         auto y = [(id)wide renderSurface:0 slice:0];
         require(y.memory.offset == 0 && y.memory.length == 16384 && backingLength(wide) == 16384,
                 "P010 luma owns pitch 256 rows to its exact last row");
-        require(chroma.bufferOffset == 16384 && chroma.bufferBytesPerRow == 128 && backingLength(chroma) == 20480,
+        require(chroma.bufferOffset == 16384 && chroma.bufferBytesPerRow == 256 && backingLength(chroma) == 24576,
                 "P010 chroma ownership reaches the allocation end");
         require([device newTextureWithDescriptor:desc(MTLPixelFormatRG16Unorm, 64, 32) iosurface:surface plane:0] == nil,
                 "the P010 luma plane is single-channel, not two-channel");
@@ -334,68 +345,91 @@ void noCopy(id<MTLDevice> device)
     desc.usage = MTLTextureUsageShaderRead;
     desc.storageMode = MTLStorageModeShared;
     const auto before = readStats();
-    auto texture = [device newTextureWithBytesNoCopy:pointer length:256 descriptor:desc deallocator:nil];
+    auto noCopy = (id (*)(id, SEL, void*, size_t, id, id))objc_msgSend;
+    // BGRA rows take Direct's native pitch: the hardware aligns them to 64
+    // texels, so a 16-texel row is 256 bytes and the exact last row is 3*256+64.
+    constexpr size_t nativeLength = 3 * 256 + 64;
+    __unsafe_unretained id<MTLTexture> texOwned = noCopy(device,
+        @selector(newTextureWithBytesNoCopy:length:descriptor:deallocator:), pointer, nativeLength, desc, nil);
+    id<MTLTexture> texture = texOwned;
+    if (texOwned)
+        CFRelease((CFTypeRef)texOwned);
     require(texture != nil, "no-copy import of a padded offset");
     const auto live = readStats();
     require(live.boImports == before.boImports + 1 && live.liveImports == before.liveImports + 1,
             "the no-copy texture issued exactly one BoImport");
-    require(texture.bufferOffset == 0 && texture.bufferBytesPerRow == 64, "the no-copy texture uses the native pitch");
+    require(texture.bufferOffset == 0 && texture.bufferBytesPerRow == 256, "the no-copy texture uses the native pitch");
     auto attachment = [(id)texture renderSurface:0 slice:0];
-    require(attachment.memory.length == 256 && attachment.layer_bytes == 256 && backingLength(texture) == 256,
+    require(attachment.memory.length == nativeLength && attachment.layer_bytes == nativeLength &&
+            backingLength(texture) == nativeLength,
             "the no-copy texture owns through its exact last row");
 
-    uint8_t sample[256]{};
-    [texture getBytes:sample bytesPerRow:64 fromRegion:MTLRegionMake2D(0, 0, 16, 4) mipmapLevel:0];
-    require(std::all_of(sample, sample + 256, [](uint8_t b) { return b == 0xa5; }),
+    // getBytes moves one texel row per destination row; the pitch gap in the
+    // destination is the caller's, so only the four 64-byte rows must be clean.
+    uint8_t sample[1024]{};
+    [texture getBytes:sample bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 16, 4) mipmapLevel:0];
+    require(std::all_of(sample, sample + 64, [](uint8_t b) { return b == 0xa5; }) &&
+            std::all_of(sample + 256, sample + 320, [](uint8_t b) { return b == 0xa5; }) &&
+            std::all_of(sample + 512, sample + 576, [](uint8_t b) { return b == 0xa5; }) &&
+            std::all_of(sample + 768, sample + nativeLength, [](uint8_t b) { return b == 0xa5; }),
             "sampling the padded offset lost the caller bytes");
 
     uint8_t row[64];
     std::memset(row, 0x77, sizeof(row));
-    [texture replaceRegion:MTLRegionMake2D(0, 2, 16, 1) mipmapLevel:0 withBytes:row bytesPerRow:64];
+    [texture replaceRegion:MTLRegionMake2D(0, 2, 16, 1) mipmapLevel:0 withBytes:row bytesPerRow:256];
     auto view = [texture newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
     require(view, "bind a second view after the staged write");
-    uint8_t visible[256]{};
-    [view getBytes:visible bytesPerRow:64 fromRegion:MTLRegionMake2D(0, 0, 16, 4) mipmapLevel:0];
-    require(std::all_of(visible, visible + 128, [](uint8_t b) { return b == 0xa5; }) &&
-            std::all_of(visible + 128, visible + 192, [](uint8_t b) { return b == 0x77; }) &&
-            std::all_of(visible + 192, visible + 256, [](uint8_t b) { return b == 0xa5; }),
+    uint8_t visible[1024]{};
+    [view getBytes:visible bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 16, 4) mipmapLevel:0];
+    require(std::all_of(visible, visible + 64, [](uint8_t b) { return b == 0xa5; }) &&
+            std::all_of(visible + 256, visible + 320, [](uint8_t b) { return b == 0xa5; }) &&
+            std::all_of(visible + 512, visible + 576, [](uint8_t b) { return b == 0x77; }) &&
+            std::all_of(visible + 768, visible + nativeLength, [](uint8_t b) { return b == 0xa5; }),
             "the second view does not show the staged write");
 
     std::memset(row, 0x33, sizeof(row));
-    [texture replaceRegion:MTLRegionMake2D(0, 1, 16, 1) mipmapLevel:0 withBytes:row bytesPerRow:64];
+    [texture replaceRegion:MTLRegionMake2D(0, 1, 16, 1) mipmapLevel:0 withBytes:row bytesPerRow:256];
     pointer[60] = 0x5a; // a host edit between the dirty rows, before the submission
     id<MTLCommandQueue> queue = [device newCommandQueue];
-    id<MTLBuffer> out = [device newBufferWithLength:256 options:shared];
+    id<MTLBuffer> out = [device newBufferWithLength:nativeLength options:shared];
     id<MTLCommandBuffer> commands = [queue commandBuffer];
     id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
     [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
                sourceSize:MTLSizeMake(16, 4, 1) toBuffer:out destinationOffset:0
-      destinationBytesPerRow:64 destinationBytesPerImage:256];
+      destinationBytesPerRow:256 destinationBytesPerImage:nativeLength];
     [blit endEncoding];
     finish(commands);
     require(pointer[60] == 0x5a, "the submission copy-back clobbered the host edit between dirty rows");
     require(std::all_of(pointer, pointer + 60, [](uint8_t b) { return b == 0xa5; }) &&
             pointer[61] == 0xa5 &&
-            std::all_of(pointer + 64, pointer + 128, [](uint8_t b) { return b == 0x33; }) &&
-            std::all_of(pointer + 128, pointer + 192, [](uint8_t b) { return b == 0x77; }),
+            std::all_of(pointer + 256, pointer + 320, [](uint8_t b) { return b == 0x33; }) &&
+            std::all_of(pointer + 512, pointer + 576, [](uint8_t b) { return b == 0x77; }),
             "the logical bytes lost the staged rows");
 
-    require([device newTextureWithBytesNoCopy:pointer length:255 descriptor:desc deallocator:nil] == nil,
-            "the exact last row overrun by one must be refused");
+    require(noCopy(device, @selector(newTextureWithBytesNoCopy:length:descriptor:deallocator:),
+        pointer, nativeLength - 1, desc, nil) == nil,
+        "the exact last row overrun by one must be refused");
 
-    // A misaligned no-copy buffer subrange: the byte just past its logical end
-    // belongs to the caller's padding and the copy-back must leave it alone.
-    auto buffer = [device newBufferWithBytesNoCopy:pointer length:130 options:shared deallocator:nil];
+    // A line-misaligned, word-aligned no-copy buffer subrange: the fill
+    // address must stay 4-byte aligned for PM4 while staging isolates the
+    // cache-line neighborhood, and the byte just past the logical end belongs
+    // to the caller's padding and the copy-back must leave it alone.
+    auto* tail = region + 132; // 4 mod 64, so staging isolates the import
+    auto buffer = [device newBufferWithBytesNoCopy:tail length:130 options:shared deallocator:nil];
     require(buffer && buffer.length == 130, "no-copy buffer subrange");
-    pointer[130] = 0x6d; // sentinel padding immediately after the logical range
-    std::memset(pointer, 0x2f, 130);
+    tail[130] = 0x6d; // sentinel padding immediately after the logical range
+    std::memset(tail, 0x2f, 130);
     commands = [queue commandBuffer];
     blit = [commands blitCommandEncoder];
-    [blit fillBuffer:buffer range:NSMakeRange(0, 130) value:0x11];
+    // Metal fills only 4-byte aligned ranges; the two trailing logical bytes
+    // are outside the fill and must return from the staging round trip intact.
+    [blit fillBuffer:buffer range:NSMakeRange(0, 128) value:0x11];
     [blit endEncoding];
     finish(commands);
-    require(pointer[130] == 0x6d, "the staging copy-back claimed the byte past the subrange");
-    require(pointer[0] == 0x2f, "the pushed host content did not come back intact");
+    require(tail[130] == 0x6d, "the staging copy-back claimed the byte past the subrange");
+    require(std::all_of(tail, tail + 128, [](uint8_t b) { return b == 0x11; }) &&
+            std::all_of(tail + 128, tail + 130, [](uint8_t b) { return b == 0x2f; }),
+            "the staged fill did not come back inside its range and the untouched tail");
     std::free(region);
     puts("No-copy padded offset, exact last row, staged write and the sentinel survived");
 }
