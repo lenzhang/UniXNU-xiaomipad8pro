@@ -13,8 +13,10 @@ constexpr auto directWaitLimit = std::chrono::milliseconds(2000);
 // Waits for the GPU to retire work already submitted: long kernels are legitimate, so these keep the engine's
 // previous 5 s bound (a hung GPU still ends, as before).
 constexpr auto directGpuWaitLimit = std::chrono::milliseconds(5000);
-// Runtime source compilation (newLibraryWithSource and friends): large shaders take seconds; bounded, not short.
-constexpr auto directCompileWaitLimit = std::chrono::milliseconds(60000);
+// Waits for whole operations that are legitimately long: a command buffer's completion or scheduling behind earlier
+// queued work (each internal step is itself bounded above), and runtime source compilation of large shaders.
+constexpr auto directLongWaitLimit = std::chrono::milliseconds(60000);
+constexpr auto directCompileWaitLimit = directLongWaitLimit;
 
 struct DirectWaitSite {
     const char* name;
