@@ -1701,7 +1701,9 @@ void PianoBluetooth::pump()
     return;
   }
   flushRx();
-  const uint32_t n = qbt_transport_tx_take(gTransportTx, sizeof gTransportTx);
+  // A synthetic command owns the wire until its answer. Keep arriving host
+  // bytes in the tty FIFO so even a same-opcode write cannot race that answer.
+  const uint32_t n = fLeScanClamp.hostTxReady() ? qbt_transport_tx_take(gTransportTx, sizeof gTransportTx) : 0;
   if (n) {
     const bool lemask = qbt_bt_lemask == 1;
     fLeMask.patch(gTransportTx, n, lemask, [&](const H4LeMaskPatcher::Seen &seen) {
@@ -1753,7 +1755,7 @@ void PianoBluetooth::pump()
   }
   {
     const bool ch6 = __atomic_load_n(&piano_wcn_wifi_ch6_coex, __ATOMIC_ACQUIRE) != 0;
-    if (fLeScanClamp.txIdle()) {
+    if (fEscoHci.txIdle() && fObserved == p.rawHave && !qbt_transport_tx_pending()) {
       uint8_t replay[H4LeScanClamp::kMaxSaved];
       const size_t rlen = fLeScanClamp.nextReplay(ch6, replay, sizeof replay);
       if (rlen) {

@@ -1924,6 +1924,8 @@ static void testLeScanClamp()
   for (size_t cut = 0; cut <= evNocp.size() + evCcOther.size() + 2 * evCcLeg.size() + evAdv.size(); ++cut) {
     H4LeScanClamp c;
     CHECK(runHost(c, legAct, false, {}, nullptr) == legAct);
+    CHECK(!c.needsReplay(true));
+    CHECK(runCtrl(c, evCcLeg, {cut % evCcLeg.size()}, 1) == evCcLeg);
     CHECK(!c.needsReplay(false) && c.needsReplay(true));
     uint8_t rep[H4LeScanClamp::kMaxSaved];
     const size_t r1 = c.nextReplay(true, rep, sizeof rep);
@@ -1932,7 +1934,7 @@ static void testLeScanClamp()
     CHECK(c.nextReplay(true, rep, sizeof rep) == 0);   // at most one in-flight replay
     std::vector<uint8_t> rxIn, rxWant;
     for (const auto *p : {&evNocp, &evCcOther, &evCcLeg, &evCcLeg, &evAdv}) rxIn.insert(rxIn.end(), p->begin(), p->end());
-    // Only the FIRST evCcLeg (answering the synthetic replay) is suppressed; the second (host's own) passes intact.
+    // Only one response belongs to the replay. Preserve any further event byte for byte.
     for (const auto *p : {&evNocp, &evCcOther, &evCcLeg, &evAdv}) rxWant.insert(rxWant.end(), p->begin(), p->end());
     const size_t cap = (cut % 3 == 0) ? 3u : 64u;
     CHECK(runCtrl(c, rxIn, {cut}, cap) == rxWant && c.suppressPending() == 0 && c.stats().suppressed == 1 && c.rxIdle());
@@ -1947,10 +1949,44 @@ static void testLeScanClamp()
           c.stats().suppressed == 2 && c.rxIdle());
   }
 
+  // A free credit does not imply ownership. Unrelated replies, a partial
+  // host reply and a zero-credit CC cannot open the replay window.
+  {
+    H4LeScanClamp c;
+    uint8_t rep[H4LeScanClamp::kMaxSaved];
+    const std::vector<uint8_t> grant = {4, 0x0e, 3, 2, 0, 0};
+    CHECK(runCtrl(c, grant, {2}) == grant);
+    CHECK(runHost(c, legAct, false, {1, 3}, nullptr) == legAct);
+    CHECK(runCtrl(c, evCcOther, {1}) == evCcOther);
+    CHECK(!c.nextReplay(true, rep, sizeof rep) && c.hostTxReady());
+    auto zero = evCcLeg;
+    zero[3] = 0;
+    CHECK(runCtrl(c, zero, {1, 4, 6}, 1) == zero && !c.nextReplay(true, rep, sizeof rep));
+    CHECK(runCtrl(c, grant, {}) == grant);
+    CHECK(c.needsReplay(true));
+    // There is a saved template and two credits. A new host command with
+    // the very same opcode still owns its status, even with a spare credit.
+    CHECK(runHost(c, legAct, false, {2, 7}, nullptr) == legAct);
+    CHECK(!c.nextReplay(true, rep, sizeof rep) && c.hostTxReady());
+    auto hostError = evCcLeg;
+    hostError[6] = 0x12;
+    CHECK(runCtrl(c, hostError, {1, 4, 6}, 1) == hostError && c.stats().suppressed == 0);
+    CHECK(c.nextReplay(true, rep, sizeof rep) == legActWant.size() && !c.hostTxReady());
+    zero[6] = 0x0c;
+    CHECK(runCtrl(c, zero, {3, 6}, 1).empty() && !c.hostTxReady());
+    CHECK(runCtrl(c, grant, {}) == grant && c.hostTxReady());
+    CHECK(runHost(c, legAct, false, {}, nullptr) == legAct);
+    auto rejected = evCcLeg;
+    rejected[6] = 0x12;
+    CHECK(!c.nextReplay(true, rep, sizeof rep));
+    CHECK(runCtrl(c, rejected, {2, 5}, 1) == rejected && c.stats().suppressed == 1);
+  }
+
   // 4. Extended 0x2041 0 -> 1 -> 0 replay cycle + one-byte RX feed + Command Status suppression.
   {
     H4LeScanClamp c;
     CHECK(runHost(c, extDual, false, {}, nullptr) == extDual);
+    CHECK(runCtrl(c, evCcExt, {3}) == evCcExt);
     uint8_t rep[H4LeScanClamp::kMaxSaved];
     const size_t r1 = c.nextReplay(true, rep, sizeof rep);
     CHECK(r1 == extDualWant.size() && std::equal(extDualWant.begin(), extDualWant.end(), rep) && c.suppressPending() == 1);
@@ -1980,9 +2016,11 @@ static void testLeScanClamp()
     const std::vector<uint8_t> hciReset = {0x01, 0x03, 0x0c, 0};
     CHECK(runHost(c, hciReset, true, {}, nullptr) == hciReset && !c.hasSaved() && !c.controllerClamped());
     // Pending replay cleared (not dropped) by controller HCI Reset Command Complete.
-    CHECK(runHost(c, legAct, false, {}, nullptr) == legAct);
-    CHECK(c.nextReplay(true, rep, sizeof rep) == legActWant.size() && c.suppressPending() == 1);
     const std::vector<uint8_t> ccReset = {0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00};
+    CHECK(runCtrl(c, ccReset, {4}) == ccReset);
+    CHECK(runHost(c, legAct, false, {}, nullptr) == legAct);
+    CHECK(runCtrl(c, evCcLeg, {}) == evCcLeg);
+    CHECK(c.nextReplay(true, rep, sizeof rep) == legActWant.size() && c.suppressPending() == 1);
     CHECK(runCtrl(c, ccReset, {4}, 8) == ccReset && c.suppressPending() == 0 && c.stats().suppressed == 0);
   }
 }

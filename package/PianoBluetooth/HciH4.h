@@ -1071,6 +1071,7 @@ class H4SyncEnhancer {
     const size_t opHi = code == kEvCommandComplete ? 5 : 6;
     return rPos_ <= opHi ? rPos_ : 0;
   }
+  bool txIdle() const { return tType_ == 0; }
   unsigned waiting() const { return pendSetup_ + pendAccept_; }
   const Stats &stats() const { return stats_; }
   void reset()
@@ -1459,6 +1460,12 @@ class H4LeScanClamp {
         if (tType_ == kH4Command) {
           const uint16_t op = le16(tHdr_);
           const uint8_t plen = tHdr_[2];
+          // Host Number Of Completed Packets uses neither a command credit nor
+          // a completion. All other host commands own their replies until CC/CS.
+          if (op != 0x0c35) {
+            if (hostCount_ < 255) hostOps_[hostCount_++] = op;
+            if (credits_) --credits_;
+          }
           if (op == kOpReset && plen == 0) {
             savedLen_ = 0;
             savedOpcode_ = 0;
@@ -1515,10 +1522,13 @@ class H4LeScanClamp {
     return w;
   }
 
+  // The tty keeps new writes until the replay returns the borrowed credit.
+  bool hostTxReady() const { return !suppressPending_ && !awaitCredit_; }
+
   // True when a ch6Active transition needs a synthetic replay (clamped on 0 -> 1, original on 1 -> 0).
   bool needsReplay(bool ch6Active) const
   {
-    if (!savedLen_ || suppressPending_ != 0) return false;
+    if (!savedLen_ || !txIdle() || !rxIdle() || hostCount_ || !credits_ || suppressPending_) return false;
     if (ch6Active) {
       if (controllerClamped_) return false;
       uint8_t tmp[kMaxSaved];
@@ -1532,23 +1542,14 @@ class H4LeScanClamp {
   // Returns the byte length to send on the UART, or 0 when nothing needs to be sent.
   size_t nextReplay(bool ch6Active, uint8_t *out, size_t cap)
   {
-    if (!txIdle() || !savedLen_ || suppressPending_ != 0 || cap < savedLen_) return 0;
-    if (ch6Active) {
-      if (controllerClamped_) return 0;
-      uint8_t tmp[kMaxSaved];
-      for (size_t k = 0; k < savedLen_; ++k) tmp[k] = saved_[k];
-      if (!clampFrame(tmp, savedLen_)) return 0;
-      for (size_t k = 0; k < savedLen_; ++k) out[k] = tmp[k];
-      controllerClamped_ = true;
-      suppressPending_ = 1;
-      suppressOpcode_ = savedOpcode_;
-      ++stats_.replays;
-      ++stats_.clamped;
-      return savedLen_;
-    }
-    if (!controllerClamped_) return 0;
+    if (cap < savedLen_ || !needsReplay(ch6Active)) return 0;
     for (size_t k = 0; k < savedLen_; ++k) out[k] = saved_[k];
-    controllerClamped_ = false;
+    if (ch6Active) {
+      clampFrame(out, savedLen_);
+      ++stats_.clamped;
+    }
+    controllerClamped_ = ch6Active;
+    --credits_;
     suppressPending_ = 1;
     suppressOpcode_ = savedOpcode_;
     ++stats_.replays;
@@ -1617,7 +1618,7 @@ class H4LeScanClamp {
             rFlushPos_ = 0;
             if (!rRemain_) rEndAfterFlush_ = true;
           } else {
-            rNeedOpPos_ = code == kEvCommandComplete ? 3u : 4u;
+            rNeedOpPos_ = plen == 3 ? 3u : 4u;
             rPayPos_ = 0;
           }
           continue;
@@ -1646,11 +1647,7 @@ class H4LeScanClamp {
         --rRemain_;
         ++i;
         if (rPayPos_ == rNeedOpPos_) {
-          const uint16_t op = rHdr_[0] == kEvCommandComplete ? le16(rBuf_ + 4) : le16(rBuf_ + 5);
-          if (rHdr_[0] == kEvCommandComplete && op == kOpReset) suppressPending_ = 0;
-          if (suppressPending_ > 0 && op == suppressOpcode_) {
-            --suppressPending_;
-            ++stats_.suppressed;
+          if (commandReply(rHdr_[0], rHdr_[1], rBuf_ + 3)) {
             rHold_ = false;
             rBufLen_ = 0;
             if (rRemain_ > 0) rDrop_ = true;
@@ -1665,6 +1662,15 @@ class H4LeScanClamp {
         continue;
       }
       if (w >= cap) break;
+      // Observe the same prefix without holding back ordinary host traffic.
+      if (rType_ == kH4Event) {
+        const uint8_t code = rHdr_[0], plen = rHdr_[1];
+        const size_t pos = plen - rRemain_;
+        if (pos < 4 && ((code == kEvCommandComplete && plen >= 3) || (code == kEvCommandStatus && plen == 4))) {
+          rBuf_[3 + pos] = b;
+          if (pos == 3 || (pos == 2 && plen == 3)) commandReply(code, plen, rBuf_ + 3);
+        }
+      }
       out[w++] = b;
       ++i;
       if (--rRemain_ == 0) rType_ = 0;
@@ -1691,9 +1697,42 @@ class H4LeScanClamp {
     rHold_ = rFlushing_ = rDrop_ = rEndAfterFlush_ = false;
     suppressPending_ = 0;
     suppressOpcode_ = 0;
+    hostCount_ = credits_ = 0;
+    awaitCredit_ = false;
   }
 
  private:
+  // CC carries [credits, opcode, status...], CS [status, credits, opcode].
+  // Opcode zero is a credit update only. A host completion is never hidden.
+  bool commandReply(uint8_t code, uint8_t plen, const uint8_t *p)
+  {
+    const bool cc = code == kEvCommandComplete;
+    const uint16_t op = le16(p + (cc ? 1 : 2));
+    credits_ = p[cc ? 0 : 1];
+    if (credits_) awaitCredit_ = false;
+    if (!op) return false;
+    if (cc && op == kOpReset && plen == 4 && !p[3]) {
+      hostCount_ = suppressPending_ = 0;
+      return false;
+    }
+    if (suppressPending_ && op == suppressOpcode_ && plen == 4) {
+      suppressPending_ = 0;
+      awaitCredit_ = !credits_;
+      ++stats_.suppressed;
+      return true;
+    }
+    for (unsigned i = 0; i < hostCount_; ++i) {
+      // The synchronous enhancer remaps converted replies before this filter.
+      const uint16_t sent = hostOps_[i];
+      if (sent != op && !(sent == H4SyncEnhancer::kEnhancedSetup && op == H4SyncEnhancer::kSetup) &&
+          !(sent == H4SyncEnhancer::kEnhancedAccept && op == H4SyncEnhancer::kAccept)) continue;
+      for (++i; i < hostCount_; ++i) hostOps_[i - 1] = hostOps_[i];
+      --hostCount_;
+      break;
+    }
+    return false;
+  }
+
   static unsigned popcount8(uint8_t x)
   {
     unsigned n = 0;
@@ -1767,6 +1806,10 @@ class H4LeScanClamp {
   uint8_t tType_ = 0;
   size_t tHeader_ = 0, tHave_ = 0, tRemain_ = 0, tCapLen_ = 0, savedLen_ = 0;
   uint16_t savedOpcode_ = 0;
+  uint16_t hostOps_[255] = {}; // Num_HCI_Command_Packets is one byte
+  unsigned hostCount_ = 0;
+  uint8_t credits_ = 0;
+  bool awaitCredit_ = false;
   bool tCap_ = false, tClamp_ = false, controllerClamped_ = false;
   // Controller -> host suppression state
   uint8_t rHdr_[4] = {}, rBuf_[8] = {};
