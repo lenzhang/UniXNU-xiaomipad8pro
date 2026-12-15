@@ -25,6 +25,7 @@ struct DirectHostStats {
     uint32_t pixel = 0;
     uint64_t order = 0; // Four-bit operation IDs, appended at fence retirement.
     unsigned peakInFlight = 0;
+    uint32_t fragmentDescriptor[7]{};
 };
 
 struct DirectHostFenceEvent {

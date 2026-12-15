@@ -213,10 +213,15 @@ private:
         if (opcode == CP_DRAW_INDX_INDIRECT &&
             !find(views_, address(data.subspan(1)) & ~UINT64_C(3), uint64_t(data[3]) * index_stride, read))
             return false;
-        if (binning_)
+        if (binning_) {
             ++stats.bin_draws;
-        else
+        } else {
             ++stats.draws;
+            const auto heap = reg_address(REG_A7XX_SP_GFX_BINDLESS_BASE(1)) & ~UINT64_C(3);
+            const auto count = uint32_t(stats.fragment_descriptor.size());
+            if (const auto* view = find(views_, heap, count * sizeof(uint32_t), read))
+                std::ranges::copy(mapped_words(*view, heap, count), stats.fragment_descriptor.begin());
+        }
         return true;
     }
 
@@ -337,6 +342,8 @@ struct GraphicsMock::State {
         }
         ++stats.submitted;
         stats.draws += interpreter.stats.draws;
+        if (interpreter.stats.draws)
+            stats.fragment_descriptor = interpreter.stats.fragment_descriptor;
         stats.bin_draws += interpreter.stats.bin_draws;
         stats.ib_calls += interpreter.stats.ib_calls;
         stats.tiles += interpreter.stats.tiles;
