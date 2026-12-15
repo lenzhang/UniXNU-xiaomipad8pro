@@ -2447,6 +2447,8 @@ extern "C" void adreno830_set_skin_profile(uint32_t mode);
 extern "C" void adreno830_set_skin_table(uint32_t table);
 extern "C" uint32_t adreno830_skin_table(void);
 extern "C" uint32_t adreno830_skin_table_in_force(void);
+extern "C" uint32_t adreno830_soft_floor_level(void);
+extern "C" void adreno830_set_soft_floor_level(uint32_t level);
 extern "C" size_t adreno830_gpu_state(char *out, size_t size);
 extern "C" size_t adreno830_gpu_limits(char *out, size_t size);
 namespace {
@@ -2540,6 +2542,22 @@ int sysctlGpuSkinProfile(struct sysctl_oid *oid, void *, int, struct sysctl_req 
   adreno830_set_skin_profile(uint32_t(mode));
   return 0;
 }
+// gpu-soft-floor (2026-12-15): machdep.piano_gpu_soft_floor_level (root): the android soft-ladder's down-step stop level
+// (13 = 1050 MHz by default, Android's held level; 3 restores the old floor). Clamped to the valid GMU level range [1, top];
+// a tuning value, not a feature gate. Reads back the level in force.
+int sysctlGpuSoftFloor(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+  if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  const int before = int(adreno830_soft_floor_level());
+  int value = before;
+  const int err = sysctl_handle_int(oid, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value < 1 || value > 14) return EINVAL;   // the valid GMU level range (1..14); the guard clamps to its own top
+  adreno830_set_soft_floor_level(uint32_t(value));
+  gpuLine("soft floor %u (machdep.piano_gpu_soft_floor_level; was %d): the android soft-ladder's down-step stops at GMU level "
+          "%u (%u MHz); 3 restores the old floor", value, before, value, Adreno830FulloppMhz[value]);
+  return 0;
+}
 int sysctlGpuState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;
@@ -2578,12 +2596,18 @@ void registerGpuLegacyBoard()
 }
 void registerGpuThrottle()
 {
-  static struct sysctl_oid table, profile, state, limits;
+  static struct sysctl_oid table, profile, state, limits, softFloor;
   table.oid_parent = &sysctl__machdep_children; table.oid_number = OID_AUTO;
   table.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
   table.oid_name = "piano_gpu_skin_table"; table.oid_handler = sysctlGpuSkinTable; table.oid_fmt = "I";
   table.oid_descr = "GPU skin table of the fullopp guard: 1 docked (2 C bands), 0 Android's normal scene";
   table.oid_version = SYSCTL_OID_VERSION; sysctl_register_oid(&table);
+  softFloor.oid_parent = &sysctl__machdep_children; softFloor.oid_number = OID_AUTO;
+  softFloor.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  softFloor.oid_name = "piano_gpu_soft_floor_level"; softFloor.oid_handler = sysctlGpuSoftFloor; softFloor.oid_fmt = "I";
+  softFloor.oid_descr = "GPU soft-ladder stop level of the fullopp guard (root): GMU level the android down-step stops at (13 = "
+                        "1050 MHz default; 3 the old floor); clamped to [1, top]";
+  softFloor.oid_version = SYSCTL_OID_VERSION; sysctl_register_oid(&softFloor);
   profile.oid_parent = &sysctl__machdep_children; profile.oid_number = OID_AUTO;
   profile.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
   profile.oid_name = "piano_gpu_skin_profile"; profile.oid_handler = sysctlGpuSkinProfile; profile.oid_fmt = "I";

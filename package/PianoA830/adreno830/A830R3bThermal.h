@@ -13,6 +13,10 @@ struct A830R3bThermal {
      * gpu/fullopp1: up to 14 = 1100 MHz). */
     uint8_t top=7;
     uint8_t step=3,entryRounds=0,releaseRounds=0,minValid=255;
+    /* gpu-soft-floor (2026-12-15, the kernel lane's GB 7.1 second-half clock ladder): the android path's soft-ladder down-step stops
+     * here (13 = 1050 MHz, Android's held level); 3 restores the old floor. machdep.piano_gpu_soft_floor_level clamps it to [1, top]:
+     * a step <= top < stop means no soft down-steps at all, the caps still come from skinCap/boardCap/hard (the exits are raw). */
+    uint8_t stopLevel=13;
     bool boardCap=false,ready=false,healthy=false,halt=false;
     bool gpuUsable=false,boardUsable=false,leaseOk=false;   /* gpu-thermal-latch: healthy's three inputs of the last round */
     int32_t raw=0,filter16=0,trendRef=0,peaks[8]={};
@@ -209,7 +213,11 @@ struct A830R3bThermal {
          * the 105 C halt) read raw and are not this ladder. */
         const bool softHot=android?filter16>=softDeci*16:(raw>=softDeci || filter16>=softDeci*16);
         if(running && healthy && softHot && (!downAt || now-downAt>=500000000)) {
-            if(step>3) {--step;++downs;events|=2;}
+            /* gpu-soft-floor: on the android path the down-step stops at stopLevel (13 = 1050 MHz by default, machdep.
+             * piano_gpu_soft_floor_level); the R3b-607 line keeps its floor of 3. A step already at or below the stop does not
+             * move: the caps still come from skinCap, boardCap and the hard exits (raw), so no protection is removed. */
+            const uint8_t floor=android?stopLevel:3;
+            if(step>floor) {--step;++downs;events|=2;}
             downAt=now; // a late window never catches up by dropping several levels
         }
         const bool hard=!healthy || raw>=hardDeci || (android?xoHard:boardLive && (b.milli_c[0]>=65000 || b.milli_c[1]>=40000));

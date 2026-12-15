@@ -45,11 +45,18 @@ public:
     }
     bool setTop(uint8_t level) {
         if(level<TopMin || level>(fullopp_?TopMaxFull:TopMax))return false;
-        top_=level;thermal_.top=level;return true;
+        top_=level;thermal_.top=level;
+        if(thermal_.stopLevel>level)thermal_.stopLevel=level;   // gpu-soft-floor: the stop level follows a lower top
+        return true;
     }
     uint8_t top() const {return top_;}
     /* gpu/fullopp1: Android's thermal table in the guard (A830R3bThermal::useAndroid) and tops up to 14. Before setTop(). */
     void fullopp() {fullopp_=true;thermal_.useAndroid();}
+    /* gpu-soft-floor (2026-12-15): the android soft-ladder's stop level (A830R3bThermal::stopLevel, default 13 = 1050 MHz;
+     * 3 restores the old floor). Clamped to [1, top] at write time and again at every setTop() (the top may move later); the
+     * non-android path keeps its floor of 3 whatever this says. */
+    void setSoftFloorLevel(uint8_t level) {thermal_.stopLevel=level<1?1:(level>top_?top_:level);}
+    uint8_t softFloorLevel() const {return thermal_.stopLevel;}
     bool isFullopp() const {return fullopp_;}
     uint64_t skinSnapshot() const {return thermal_.publishedSkin();}
     /* Daily mode (pagani-gpu-daily=1, gpu/daily1): the same guard as the daily frequency policy. The permit arms itself once the

@@ -136,14 +136,22 @@ static void androidProfile() {
     driveF(20,740,&cool);CHECK(dcvs.level()==14 && !qual.reason());
     /* silicon: below tj 95 C nothing; at 95 C one level down per 500 ms; up again once below 90 C. The ladder enters on the filtered
      * value (gpu-soft-ladder): from 74.0 C a sustained 94.9 C settles the filter at 949*16 (tick 26); 95.0 C then reaches 950*16
-     * exactly at tick 8 (never the 15197 truncation stall) and the step lands on that tick, then one level per 500 ms (ticks 13, 18) */
+     * exactly at tick 8 (never the 15197 truncation stall) and the step lands on that tick. The default stop level (gpu-soft-floor,
+     * 13 = 1050 MHz) then holds it there; the 500 ms windows keep running without stepping */
     driveF(40,949,&cool);CHECK(qual.thermal().step==14 && qual.thermal().filter16==949*16 && !qual.reason());
     driveF(7,950,&cool);CHECK(qual.thermal().step==14 && qual.thermal().filter16<950*16 && !qual.reason());
     driveF(1,950,&cool);CHECK(qual.thermal().step==13 && qual.thermal().filter16==950*16 && !qual.reason());
     driveF(4,950,&cool);CHECK(qual.thermal().step==13);
-    driveF(1,950,&cool);CHECK(qual.thermal().step==12);
-    driveF(4,950,&cool);CHECK(qual.thermal().step==12);
-    driveF(1,950,&cool);CHECK(qual.thermal().step==11 && dcvs.level()==11 && qual.thermal().cause==A830R3bThermal::CauseLadder);
+    driveF(1,950,&cool);CHECK(qual.thermal().step==13 && qual.thermal().downs==1 && dcvs.level()==13);
+    driveF(4,950,&cool);CHECK(qual.thermal().step==13 && qual.thermal().downs==1);
+    /* gpu-soft-floor: machdep.piano_gpu_soft_floor_level's write is the same-boot control arm: 3 restores the old floor and the
+     * walk continues one level per 500 ms from 13 */
+    qual.setSoftFloorLevel(3);CHECK(qual.softFloorLevel()==3);
+    driveF(5,950,&cool);CHECK(qual.thermal().step==12 && qual.thermal().downs==2 && dcvs.level()==12 && qual.thermal().cause==A830R3bThermal::CauseLadder);
+    driveF(1,950,&cool);CHECK(qual.thermal().step==12 && qual.thermal().downs==2);
+    driveF(10,950,&cool);CHECK(qual.thermal().step==10 && qual.thermal().downs==4 && dcvs.level()==10);
+    qual.setSoftFloorLevel(10);CHECK(qual.softFloorLevel()==10);
+    driveF(6,950,&cool);CHECK(qual.thermal().step==10 && qual.thermal().downs==4);   /* the stop now holds 10 */
     driveF(80,850,&cool);
     CHECK(qual.thermal().step==14 && dcvs.level()==14);   /* the filter falls under 90 C, then 2 s per level */
     /* exits: GPU raw 100 C */
@@ -188,10 +196,10 @@ static void dockedProfile() {
     k=skinOf(20000,69999);driveF(3,740,&k);CHECK(qual.thermal().skinCap==14);
     driveF(30,740,&k);CHECK(dcvs.level()==14);
     /* the die ladder stays on top of a band: 95 C steps down below 1050 once the filter reaches it (26 ticks of 95.0 C from 74.0 C,
-     * the step on that tick), then one level per 500 ms */
+     * the step on that tick); the stop level holds it there (gpu-soft-floor) */
     k=skinOf(40000);driveF(3,740,&k);CHECK(dcvs.level()==13);
     driveF(26,950,&k);CHECK(qual.thermal().step==13 && qual.thermal().filter16==950*16 && dcvs.level()==13);
-    driveF(5,950,&k);CHECK(qual.thermal().step<13 && dcvs.level()==qual.thermal().step && qual.thermal().cause==A830R3bThermal::CauseLadder);
+    driveF(5,950,&k);CHECK(qual.thermal().step==13 && dcvs.level()==13 && !qual.thermal().downs);
     driveF(80,850,&k);CHECK(dcvs.level()==13);
     /* the exits are unchanged: GPU raw 100 C, XO 90 C */
     tickF(1000,&k);CHECK(qual.reason()==A830QualGpuHot && power.qualificationCap()==1);
@@ -279,17 +287,17 @@ static void envelopeProfile() {
     k=skinOf(52500,78000);driveF(3,740,&k);CHECK(qual.thermal().skinCap==7 && qual.thermal().cause==A830R3bThermal::CauseSkinBand);
     k=skinOf(20000,69999);driveF(3,740,&k);CHECK(qual.thermal().skinCap==14);
     driveF(30,740,&k);CHECK(dcvs.level()==14);
-    /* the die ladder stays on top: 95 C steps down under the whole table once the filter reaches it (tick 26 from 74.0 C), then one
-     * level per 500 ms: three levels down by tick 36 */
+    /* the die ladder stays on top: 95 C steps down under the whole table once the filter reaches it (tick 26 from 74.0 C); the stop
+     * level holds it at 13 (gpu-soft-floor) */
     k=skinOf(40000);driveF(3,740,&k);CHECK(dcvs.level()==14);
     driveF(26,950,&k);CHECK(qual.thermal().step==13 && qual.thermal().filter16==950*16 && dcvs.level()==13);
-    driveF(10,950,&k);CHECK(qual.thermal().step==11 && dcvs.level()==qual.thermal().step && qual.thermal().cause==A830R3bThermal::CauseLadder);
+    driveF(10,950,&k);CHECK(qual.thermal().step==13 && dcvs.level()==13);
     driveF(80,850,&k);CHECK(dcvs.level()==14);
-    /* and on top of a rung: at 48 C (734, the ceiling rung) 95 C still steps the ladder under it (the filter crosses at tick 25 from
-     * the cooler filter the 740 ticks left, six levels down by tick 50) */
+    /* and on top of a rung: at 48 C (734, the ceiling rung) the skin caps 734; the stop level keeps the ladder at 13 under it
+     * (the filter crosses at tick 25 from the cooler filter the 740 ticks left) */
     k=skinOf(48000);driveF(3,740,&k);CHECK(dcvs.level()==9);
     driveF(25,950,&k);CHECK(qual.thermal().step==13 && qual.thermal().filter16==950*16 && dcvs.level()==9);
-    driveF(25,950,&k);CHECK(qual.thermal().step==8 && dcvs.level()==qual.thermal().step && qual.thermal().cause==A830R3bThermal::CauseLadder);
+    driveF(25,950,&k);CHECK(qual.thermal().step==13 && dcvs.level()==9);
     driveF(140,850,&k);CHECK(qual.thermal().step==14 && dcvs.level()==9);
     /* the exits are unchanged: GPU raw 100 C, XO 90 C */
     tickF(1000,&k);CHECK(qual.reason()==A830QualGpuHot && power.qualificationCap()==1);
@@ -404,13 +412,14 @@ static void softLadderIgnoresTransientRawSpikeAndConverges() {
     /* (2) a sustained hotspot crosses the filter on its third tick and the step lands on it */
     driveF(2,972,&cool);CHECK(qual.thermal().filter16==15084 && qual.thermal().step==14 && !qual.thermal().downs && !qual.reason());
     driveF(1,972,&cool);CHECK(qual.thermal().filter16>=950*16 && qual.thermal().step==13 && qual.thermal().downs==1 && dcvs.level()==13 && !qual.reason());
-    /* separately, from a settled 94.9 C: a sustained 95.0 C reaches 950*16 exactly at tick 8, the step on that tick, then every 500 ms */
+    /* separately, from a settled 94.9 C: a sustained 95.0 C reaches 950*16 exactly at tick 8, the step on that tick; the stop
+     * level (default 13 = 1050 MHz, gpu-soft-floor) then holds the ladder there */
     bootFull();openB();driveF(240,740,&cool);driveF(40,949,&cool);
     CHECK(qual.thermal().filter16==949*16 && coolAt14());
     driveF(7,950,&cool);CHECK(qual.thermal().filter16==15199 && coolAt14());
     driveF(1,950,&cool);CHECK(qual.thermal().filter16==950*16 && qual.thermal().step==13 && qual.thermal().downs==1 && !qual.reason());
     driveF(4,950,&cool);CHECK(qual.thermal().filter16==950*16 && qual.thermal().step==13 && qual.thermal().downs==1);
-    driveF(1,950,&cool);CHECK(qual.thermal().step==12 && qual.thermal().downs==2 && dcvs.level()==12);
+    driveF(1,950,&cool);CHECK(qual.thermal().step==13 && qual.thermal().downs==1 && dcvs.level()==13);
     /* (3) an exact 90.0 C converges to 900*16 exactly: the release line is reached (14403 never was), then the 2 s dwell */
     bootFull();openB();driveF(240,740,&cool);driveF(40,949,&cool);driveF(8,950,&cool);
     const uint32_t ups0=qual.thermal().ups;   /* the climb's own steps: the recovery below is exactly one more */

@@ -3446,7 +3446,7 @@ void qualificationVoteFault(void *,uint8_t requested,uint8_t bus,IOReturn error)
  * combined8: gSkinTableInForce, the table the guard used last (2/3 = handheld/docked envelopes while PianoThermal's
  * machdep.piano_cpufreq_skin_policy reads 1, A830R3bThermal::selectTable), for the board's sysctl lines. */
 uint32_t gSkinTable,gSkinProfile,gCeilingHolder=4,gSkinTableInForce;
-char gGpuState[2][288];uint32_t gGpuStateAt;
+char gGpuState[2][384];uint32_t gGpuStateAt;   /* gpu-soft-floor: +44 bytes for hard_exits/downs/ups/floor */
 /* gpu-thermal-latch (2026-12-06): the guard thread's per-zone gpuss filter (Sm8750TsensZonesFilter; the thread is its only
  * writer) and the read-only words machdep.piano_gpu_state appends: why the guard holds the GPU at its 160 MHz hard cap now,
  * the faulted zones and the fault-episode counters. */
@@ -3649,14 +3649,18 @@ void qualificationThread(void *)
                             unsigned(t.skinTable),t.dockedProfile?"docked":"handheld",profile);
                         {
                             const uint32_t next=(__atomic_load_n(&gGpuStateAt,__ATOMIC_ACQUIRE)+1)&1u;
+                            /* gpu-soft-floor: the GB A/B's ladder counters on the same line (the existing tokens stay): the hard
+                             * exits (the qualification's latch trips), the soft down-steps, the ups and the stop level in force. */
                             snprintf(gGpuState[next],sizeof gGpuState[next],
                                 "at_us=%llu lvl=%u mhz=%u cap=%u cap_mhz=%u why=%s bind=%s want=%u table=%s band=%u step=%u ext=%u "
-                                "skin_dC=%d skin_ok=%u raw_dC=%d filt_dC=%d xo_dC=%d latched=%u high=%u profile=%s mode=%u prior_band=%u",
+                                "skin_dC=%d skin_ok=%u raw_dC=%d filt_dC=%d xo_dC=%d latched=%u high=%u profile=%s mode=%u prior_band=%u "
+                                "hard_exits=%u downs=%u ups=%u floor=%u",
                                 now/1000,unsigned(lv),unsigned(lv<=14?FulloppMhz[lv]:0),unsigned(cap),unsigned(cap<=14?FulloppMhz[cap]:0),
                                 why,bind,unsigned(g830.dcvs.policyLevel()),t.tableName(),
                                 unsigned(t.activeBand()),unsigned(t.step),
                                 unsigned(bi.external),t.skinMilli/100,unsigned(t.skinValid),t.raw,t.filter16/16,t.xoMilli/100,
-                                unsigned(bi.latched),unsigned(bi.high),t.dockedProfile?"docked":"handheld",profile,unsigned(t.previousBand));
+                                unsigned(bi.latched),unsigned(bi.high),t.dockedProfile?"docked":"handheld",profile,unsigned(t.previousBand),
+                                gQualification.latchTrips(),t.downs,t.ups,gQualification.softFloorLevel());
                             __atomic_store_n(&gGpuStateAt,next,__ATOMIC_RELEASE);
                         }
                         const A830DcvsStats &ds=g830.dcvs.stats();
@@ -4349,6 +4353,13 @@ extern "C" void adreno830_idle_p1_state(A830IdleP1State *state)
 #endif
 extern "C" uint32_t adreno830_skin_profile() {return __atomic_load_n(&gSkinProfile,__ATOMIC_ACQUIRE);}
 extern "C" void adreno830_set_skin_profile(uint32_t mode) {__atomic_store_n(&gSkinProfile,mode,__ATOMIC_RELEASE);}
+/* gpu-soft-floor (2026-12-15): the android soft-ladder's stop level (machdep.piano_gpu_soft_floor_level; the board clamps to
+ * [1, top]) and the ladder counters the GB A/B judges on (hard exits = the qualification's latch trips, the down/up steps). */
+extern "C" uint32_t adreno830_soft_floor_level() {return gQualification.softFloorLevel();}
+extern "C" void adreno830_set_soft_floor_level(uint32_t level) {gQualification.setSoftFloorLevel(uint8_t(level));}
+extern "C" uint32_t adreno830_ladder_hard_exits() {return gQualification.latchTrips();}
+extern "C" uint32_t adreno830_ladder_downs() {return gQualification.thermal().downs;}
+extern "C" uint32_t adreno830_ladder_ups() {return gQualification.thermal().ups;}
 extern "C" void adreno830_set_skin_table(uint32_t table) {__atomic_store_n(&gSkinTable,table==1?1u:0u,__ATOMIC_RELEASE);}
 extern "C" uint32_t adreno830_skin_table(void) {return __atomic_load_n(&gSkinTable,__ATOMIC_ACQUIRE);}
 /* combined8: the table the guard used last (0 android, 1 manual docked, 2 handheld, 3 docked envelope; 0x100 set once a round ran), for the board's lines */

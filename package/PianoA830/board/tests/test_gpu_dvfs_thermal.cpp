@@ -535,7 +535,8 @@ void testHardFaults()
 
 // The soft die ladder enters on the filtered value (gpu-soft-ladder, 2026-12-15): from a settled 706 the filter crosses 950*16 on
 // the 7th tick of 999 and the first step lands on that tick, never on the first raw sample; the 500 ms cadence puts the next steps
-// 5 ticks apart, on ticks whose raw is already 949 (the filter alone holds the ladder). 14 -> 13 -> 12 -> 11 as before.
+// 5 ticks apart, on ticks whose raw is already 949 (the filter alone holds the ladder). 14 -> 13, and the stop level (gpu-soft-floor)
+// holds it there (machdep.piano_gpu_soft_floor_level's own walk is covered by testSoftFloorStopLevel).
 void testFilteredDieStep()
 {
   boot();
@@ -558,16 +559,16 @@ void testFilteredDieStep()
   sensors.die = 949;
   sensors.tick();  // tick 11: raw under the line, the filter still over it, 400 ms since the step
   CHECK(guard.thermal().raw < 950 && guard.thermal().filter16 >= 950 * 16 && guard.thermal().downs == 1);
-  sensors.tick();  // tick 12: 500 ms since the step, the filtered value alone steps down
+  sensors.tick();  // tick 12: 500 ms since the step, the filtered value alone would step down; the stop holds 13
   CHECK(guard.thermal().raw < 950 && guard.thermal().filter16 >= 950 * 16);
-  CHECK(guard.thermal().downs == 2 && guard.thermal().step == 12 && guard.high());
-  expectThermalVote(12);
+  CHECK(guard.thermal().downs == 1 && guard.thermal().step == 13 && guard.high());
+  expectThermalVote(13);
   for (unsigned tick = 13; tick <= 17; ++tick) {
     sensors.tick();
-    CHECK(guard.thermal().step == (tick == 17 ? 11 : 12) && guard.thermal().filter16 >= 950 * 16 && guard.high());
+    CHECK(guard.thermal().step == 13 && guard.thermal().filter16 >= 950 * 16 && guard.high());
   }
-  CHECK(guard.thermal().downs == 3 && guard.thermal().raw < 950);
-  expectThermalVote(11);
+  CHECK(guard.thermal().downs == 1 && guard.thermal().raw < 950);
+  expectThermalVote(13);
 }
 
 // gpu-soft-ladder (2026-12-15, the GB 7.1 Metal clock-residency analysis, item #4): the fullopp soft die ladder enters on the
@@ -685,6 +686,110 @@ void testSoftLadderFiltered()
   CHECK(guard.thermal().halt && unsafeExits == 1 && !guard.high() && power.qualificationLatched());
   CHECK(guard.reason() == A830QualGpuHot && lowVotes == 0 && !recovery.pending());
   expectThermalVote(1);
+}
+
+// gpu-soft-floor (2026-12-15, the kernel lane's GB 7.1 second-half clock ladder): on the android (fullopp) path the soft
+// die ladder's down-step stops at the stop level (default 13 = 1050 MHz, Android's held level) instead of walking to 342.
+//   - sustained filter >= 95 C: the ladder stops at 13 (one step down from 14, then no more);
+//   - the stop level is the same-boot control arm: set to 3 (machdep.piano_gpu_soft_floor_level) and the ladder still
+//     walks to 342, one level per 500 ms;
+//   - the hard exits still cap to 1 while the floor is 13 (one raw sample of 100.0 C is the guard exit);
+//   - the release still climbs from 13 to the top after the filter is at or below 90.0 C for 2 s;
+//   - a top below the stop (boot top 9 = 734): no soft down-step at all (the ladder is not inert protection: skinCap,
+//     boardCap and the hard exits still cap), and the release still climbs to that top;
+//   - the non-android R3b-607 line keeps its floor of 3 whatever the stop level says.
+void testSoftFloorStopLevel()
+{
+  const auto settle = [](Sensors &s, int16_t die, unsigned ticks) {
+    s.die = die;
+    for (unsigned i = 0; i < ticks; ++i) {
+      if (i % 50 == 0) s.refreshAdc(22000);  // the ADC round every 5 s as in warmup: the board inputs stay fresh
+      s.tick();
+    }
+  };
+  // (a) under sustained filter >= 95 C the ladder stops at 13 (1050 MHz): the filter converges the way the
+  // gpu-soft-ladder test pins it (settled 94.9 C, 950*16 exactly at tick 8), and the step lands on that tick.
+  boot();
+  Sensors sensors;
+  sensors.warmup(22000);
+  settle(sensors, 949, 40);
+  settle(sensors, 950, 8);   // tick 8: 950*16 exactly, the step lands on it, then the stop holds
+  CHECK(guard.thermal().filter16 == 950 * 16 && guard.thermal().step == 13 && guard.thermal().downs == 1 && guard.high());
+  expectThermalVote(13);
+  settle(sensors, 950, 20);   // 2 s more of the sustained line: the 500 ms attempts run, step (13) is not above the stop
+  CHECK(guard.thermal().step == 13 && guard.thermal().downs == 1 && guard.high() && !guard.reason());
+  expectThermalVote(13);
+  // (b) the control arm: the stop level set to 3 (machdep.piano_gpu_soft_floor_level) walks the ladder to 342 again
+  guard.setSoftFloorLevel(3);
+  settle(sensors, 950, 5);   // 500 ms after the last attempt: the walk starts
+  CHECK(guard.thermal().step == 12 && guard.thermal().downs == 2 && guard.high());
+  expectThermalVote(12);
+  settle(sensors, 950, 5);
+  CHECK(guard.thermal().step == 11 && guard.thermal().downs == 3 && guard.high());
+  expectThermalVote(11);
+  settle(sensors, 950, 40);   // the walk continues to the old floor: eight more levels, one per 500 ms
+  CHECK(guard.thermal().step == 3 && guard.thermal().downs == 11 && guard.high() && !guard.reason());
+  expectThermalVote(3);
+  // (c) the hard exits still cap to 1 while the floor is 13 (one raw sample of 100.0 C)
+  boot();
+  sensors = {};
+  sensors.warmup(22000);
+  settle(sensors, 949, 40);
+  settle(sensors, 950, 8);
+  CHECK(guard.thermal().step == 13 && guard.thermal().downs == 1 && guard.high());
+  sensors.die = 1000;
+  expectHardFallback(sensors, A830QualGpuHot);   // the single raw sample: the guard exit, cap 1, no halt
+  // (d) the release still climbs from 13 to the top after the filter is at or below 90.0 C for 2 s (the exact
+  // 900*16 convergence the gpu-soft-ladder test pins: the dwell starts there, 2 s later the step up)
+  boot();
+  sensors = {};
+  sensors.warmup(22000);
+  settle(sensors, 949, 40);
+  settle(sensors, 950, 8);
+  CHECK(guard.thermal().step == 13 && guard.thermal().downs == 1 && guard.high());
+  const unsigned ups = guard.thermal().ups;
+  settle(sensors, 900, 20);
+  CHECK(guard.thermal().filter16 == 14401 && guard.thermal().step == 13 && !guard.thermal().coolSince && guard.thermal().ups == ups);
+  expectThermalVote(13);
+  sensors.tick();   // 900*16 exactly: the cooling dwell starts
+  CHECK(guard.thermal().filter16 == 900 * 16 && guard.thermal().step == 13 && guard.thermal().coolSince == gEnv.now);
+  settle(sensors, 900, 19);
+  CHECK(guard.thermal().step == 13 && guard.thermal().ups == ups);
+  sensors.tick();   // the 2 s dwell completes
+  CHECK(guard.thermal().step == 14 && guard.thermal().ups == ups + 1 && guard.thermal().downs == 1 && guard.high() && !guard.reason());
+  expectThermalVote(14);
+  // (e) the non-android R3b-607 line keeps its floor of 3 whatever the stop level says (a standalone guard object)
+  {
+    A830R3bThermal t;   // android=false: the R3b-607 rules
+    t.top = 14;t.step = 5;
+    Sm8750TsensSample raw{};
+    raw.valid = 0xff;raw.deci[0] = 801;   // raw >= softDeci 800: the R3b entry takes it
+    piano_gpu_temps b{};
+    b.version = PIANO_GPU_TEMPS_VERSION;b.state = PIANO_BOARD_TEMPS_RUNNING;b.valid = 3;b.period_ms = 5000;b.rounds = 1;
+    b.milli_c[0] = 45000;b.milli_c[1] = 30000;b.sample_us[0] = b.sample_us[1] = 5000000;
+    for (unsigned i = 0; i < 13; ++i) {   // 13 ticks of 100 ms: the filter update opens at tick 1, the step at ticks 5 and 10
+      gEnv.now += 100 * ms;
+      raw.deci[0] = 801;
+      b.rounds = i + 1;b.sample_us[0] = b.sample_us[1] = uint64_t(i + 1) * 5000000;
+      t.tick(gEnv.now, raw, b, true, true);
+    }
+    CHECK(t.step == 3 && t.downs == 2);   // 5 -> 4 -> 3, the old floor (the stop level says nothing here)
+  }
+  // (f) a top below the stop: no soft down-step at all (the caps still come from skinCap/boardCap/hard), and a skin rung
+  // under the top still caps (protection not removed by the stop)
+  boot(1100, 1);
+  guard.setTop(9);   // the qualified ceiling 734: below the default stop of 13
+  sensors = {};
+  sensors.warmup(22000);
+  CHECK(guard.thermal().top == 9 && guard.thermal().step == 9 && guard.thermal().stopLevel == 9);   // setTop clamps the stop
+  settle(sensors, 950, 12);
+  CHECK(guard.thermal().step == 9 && guard.thermal().downs == 0 && guard.high() && !guard.reason());   // no down-step: step <= top < stop
+  expectThermalVote(9);
+  settle(sensors, 900, 40);
+  CHECK(guard.thermal().step == 9 && guard.thermal().ups == 0 && guard.high() && !guard.reason());   // already at the top
+  sensors.setSkin(46000);   // the docked table's 46 C rung (1050) is above the top of 9: the guard's cap stays the top
+  expectThermalVote(9);
+  CHECK(guard.thermal().skinCap == 13 && guard.thermal().skinTable == 1);
 }
 
 pianopolicy::Config energyConfig()
@@ -1671,6 +1776,7 @@ int main()
   testHardFaults();
   testFilteredDieStep();
   testSoftLadderFiltered();
+  testSoftFloorStopLevel();
   testEnergyModes();
   testEnergyModeSkinTransitions();
   testSimultaneousTripAndModeChange();
