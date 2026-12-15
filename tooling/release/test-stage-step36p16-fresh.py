@@ -407,9 +407,9 @@ class Options(unittest.TestCase):
                 self.assertIn(message, result.stderr)
 
     def test_step_39_is_pad1s_reroll_over_its_installed_step_38(self):
-        # Step 3.6.39: the claude/next 05f8bb249 producer (Stencil8, formats, J4, staged-bundle retirement) over pad1's
+        # Step 3.6.39: the claude/next 5cf181e12 producer (Stencil8, formats, J4, staged-bundle retirement, IOSurface use count, coop-fill) over pad1's
         # installed Step 3.6.38, through --step38.
-        self.assertEqual(G['DIRECT_SOURCE_39'], '05f8bb249733357391ecea4b7af57e77fbd666b1')
+        self.assertEqual(G['DIRECT_SOURCE_39'], '5cf181e121bcac5bb5bb0938c76a5996ad85bb5f')
         self.assertEqual(G['INSTALLED_PREDECESSOR'][39], 38)
         self.assertGreaterEqual(39, G['NO_VULKAN_STEP'])
         self.assertNotEqual(G['UNIFIED_EXECUTABLES'][39], G['UNIFIED_EXECUTABLES'][38])

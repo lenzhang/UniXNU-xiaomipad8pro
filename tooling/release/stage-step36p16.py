@@ -171,12 +171,13 @@ UNIT_PREDECESSOR_STEP = 29
 DIRECT_SOURCE_38 = DIRECT_SOURCE_37
 UNIFIED_EXECUTABLES[38] = dict(UNIFIED_EXECUTABLES[37])
 DIRECT_DYLIBS[38] = DIRECT_DYLIBS[37]
-# Step 3.6.39 (2026-12-15): pad1's re-roll over its installed Step 3.6.38. The producer claude/next 05f8bb249: the Direct
+# Step 3.6.39 (2026-12-15): pad1's re-roll over its installed Step 3.6.38. The producer claude/next 5cf181e12: the Direct
 # Stencil8/D32S8 path and the format/texture-type work (3cfbb38d6, the RenderBox Stencil8 spin), the J4 compute constant retry
-# (45d036780), and install.sh's staged-bundle retirement (ab1e4cdda: no seed-adopted Vulkan link put back).
-DIRECT_SOURCE_39 = '05f8bb249733357391ecea4b7af57e77fbd666b1'
-UNIFIED_EXECUTABLES[39] = {'pure-direct': 'ff6df8a8f1fb9cf0b80b9fe6503c4ef74e968a851020c5ab9db6e2b8b4c7dae4'}
-DIRECT_DYLIBS[39] = '927521f0a4af2b880b4ce6b1cd7659ad9947e6841b3cd6fedf5d8c527d5b096d'
+# (45d036780), install.sh's staged-bundle retirement (ab1e4cdda: no seed-adopted Vulkan link put back), the IOSurface use
+# count held only in flight (504bec3ae) and the coop-fill widening (7e98b6b80).
+DIRECT_SOURCE_39 = '5cf181e121bcac5bb5bb0938c76a5996ad85bb5f'
+UNIFIED_EXECUTABLES[39] = {'pure-direct': 'a6812be683a7aa381ece159a888d23742144cbf88904330cc19f1cb62b3ab0ce'}
+DIRECT_DYLIBS[39] = 'b90a89d4d027715dbf6928b6e4f1da539dadcf2b9e4f48ebd7a47f0325b900a0'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
