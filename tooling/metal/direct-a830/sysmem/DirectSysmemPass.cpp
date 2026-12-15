@@ -386,14 +386,17 @@ void set_attachments(Writer& out, const Pass& pass, const Resources& resources, 
                                     .color_uint = info.numeric == tex::Numeric::Uint));
     }
 
-    const auto format = !pass.depth ? DEPTH6_NONE :
-        pass.depth->format == tiler::Format::Depth16 ? DEPTH6_16 :
-        pass.depth->format == tiler::Format::Depth24Stencil8 ? DEPTH6_24_8 : DEPTH6_32;
+    // S8 still uses the D32 depth-buffer setup, with the S8 plane bound to
+    // both bases. The draw's depth test and depth writes stay disabled.
+    const auto& depth_view = pass.depth ? pass.depth : pass.stencil;
+    const auto format = !depth_view ? DEPTH6_NONE :
+        depth_view->format == tiler::Format::Depth16 ? DEPTH6_16 :
+        depth_view->format == tiler::Format::Depth24Stencil8 ? DEPTH6_24_8 : DEPTH6_32;
     out.reg(RB_DEPTH_BUFFER_INFO(A8XX, .depth_format = format,
-                                 .tilemode = pass.depth ? TILE6_3 : TILE6_LINEAR,
+                                 .tilemode = depth_view ? TILE6_3 : TILE6_LINEAR,
                                  .losslesscompen = flags[depth_id].has_value()));
     out.reg(GRAS_SU_DEPTH_BUFFER_INFO(A8XX, .depth_format = format));
-    set_surface(out, REG_A6XX_RB_DEPTH_BUFFER_PITCH, pass.depth ? pass.depth->backing : Surface{});
+    set_surface(out, REG_A6XX_RB_DEPTH_BUFFER_PITCH, depth_view ? depth_view->backing : Surface{});
     set_flags(out, REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, resources.depth_flags, flags[depth_id]);
 
     out.reg(RB_STENCIL_BUFFER_INFO(A8XX, .separate_stencil = pass.stencil.has_value(),

@@ -168,6 +168,13 @@ BuildError validate_resources(const Pass& pass, const Plan& plan, const Resource
             const auto range = surface_access(att->backing, pass, cpp, pass.samples);
             if (!range || (id >= depth_id && !att->backing.tiled))
                 return BuildError::InvalidSurface;
+            if (pass.stencil && id >= depth_id) {
+                const unsigned pitch_bits = id == stencil_id ? 12 : 14;
+                const unsigned stride_bits = id == stencil_id ? 24 : 28;
+                if (att->backing.row_pitch / 64 >= (1u << pitch_bits) ||
+                    att->backing.layer_stride / 64 >= (1u << stride_bits))
+                    return BuildError::InvalidSurface;
+            }
             accesses.push_back({*range, stores(att->store)});
         }
         if (resolves(att->store)) {
@@ -252,16 +259,26 @@ void set_attachments(Writer& out, const Pass& pass, const Plan& plan)
                                     .color_uint = info.numeric == tex::Numeric::Uint));
         out.reg(RB_MRT_GMEM_DIMENSION_REG(A8XX, i, .width = w, .height = h));
     }
-    const auto depth_format = !pass.depth ? DEPTH6_NONE :
+    const auto depth_format = !pass.depth ? (pass.stencil ? DEPTH6_32 : DEPTH6_NONE) :
         pass.depth->format == Format::Depth16 ? DEPTH6_16 :
         pass.depth->format == Format::Depth24Stencil8 ? DEPTH6_24_8 : DEPTH6_32;
-    out.reg(RB_DEPTH_BUFFER_INFO(A8XX, .depth_format = depth_format, .tilemode = TILE6_3));
+    out.reg(RB_DEPTH_BUFFER_INFO(A8XX, .depth_format = depth_format,
+                                 .tilemode = depth_format != DEPTH6_NONE ? TILE6_3 : TILE6_LINEAR));
     out.reg(GRAS_SU_DEPTH_BUFFER_INFO(A8XX, .depth_format = depth_format));
-    out.registers(REG_A6XX_RB_DEPTH_BUFFER_PITCH, {0, 0, 0, 0, plan.planes[depth_id].offset});
+    const auto surface = [](const std::optional<Attachment>& att) {
+        return att && uses_backing(*att) ? att->backing : Surface{};
+    };
+    const auto stencil = surface(pass.stencil);
+    const auto depth = pass.stencil ? (pass.depth ? surface(pass.depth) : stencil) : Surface{};
+    const auto depth_plane = pass.stencil && !pass.depth ? stencil_id : depth_id;
+    out.registers(REG_A6XX_RB_DEPTH_BUFFER_PITCH, {depth.row_pitch / 64, uint32_t(depth.layer_stride / 64),
+                  lo(depth.range.iova), hi(depth.range.iova), plan.planes[depth_plane].offset});
     out.registers(REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, {0, 0, 0});
     out.reg(RB_DEPTH_GMEM_DIMENSION(A8XX, .width = w, .height = h));
-    out.reg(RB_STENCIL_BUFFER_INFO(A8XX, .separate_stencil = pass.stencil.has_value(), .tilemode = TILE6_3));
-    out.registers(REG_A6XX_RB_STENCIL_BUFFER_PITCH, {0, 0, 0, 0, plan.planes[stencil_id].offset});
+    out.reg(RB_STENCIL_BUFFER_INFO(A8XX, .separate_stencil = pass.stencil.has_value(),
+                                   .tilemode = pass.stencil ? TILE6_3 : TILE6_LINEAR));
+    out.registers(REG_A6XX_RB_STENCIL_BUFFER_PITCH, {stencil.row_pitch / 64, uint32_t(stencil.layer_stride / 64),
+                  lo(stencil.range.iova), hi(stencil.range.iova), plan.planes[stencil_id].offset});
     out.reg(RB_STENCIL_GMEM_DIMENSION(A8XX, .width = w, .height = h));
     out.reg(RB_RESOLVE_GMEM_DIMENSION(A8XX, .width = w, .height = h));
 }
