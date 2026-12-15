@@ -1376,6 +1376,408 @@ class H4ScoSplitter {
   Stats stats_;
 };
 
+// Wi-Fi 2.4 GHz channel-6 coexistence LE scan duty clamp (AWDL M2 Gap 6; Bluetooth Core Spec Vol 4 Part E §7.8.10 & §7.8.64).
+// While PianoWifi operates AWDL on 2.4 GHz channel 6 (ch6Active = true), outgoing HCI LE_Set_Scan_Parameters (0x200B) and
+// LE_Set_Extended_Scan_Parameters (0x2041) commands are clamped to scan window in [4, 16] (2.5..10 ms in 0.625 ms units),
+// passive scan duty <= 10 % (interval >= 10 * window), and active scan duty <= 20 % (interval >= 5 * window). The host's
+// unclamped command is saved so transitions of ch6Active can replay the clamped parameters on 0 -> 1 and restore the exact
+// original command on 1 -> 0; the controller's single Command Complete / Status event for each synthetic replay is suppressed
+// so bluetoothd never sees an unsolicited completion. When ch6Active stays false (including default piano-wifi-awdl=0), both
+// directions are a zero-delay byte-for-byte identity. Portable, no allocation; host tests in tests/bt_host.cpp.
+class H4LeScanClamp {
+ public:
+  static constexpr uint16_t kOpSetScanParams = 0x200b;
+  static constexpr uint16_t kOpSetExtScanParams = 0x2041;
+  static constexpr uint16_t kOpReset = 0x0c03;
+  static constexpr uint16_t kMinWindow = 4;              // 2.5 ms (4 * 0.625 ms)
+  static constexpr uint16_t kMaxWindow = 16;             // 10.0 ms (16 * 0.625 ms)
+  static constexpr uint16_t kLegacyMaxInterval = 0x4000; // Core Spec §7.8.10 upper bound
+  static constexpr uint16_t kExtMaxInterval = 0xffff;    // Core Spec §7.8.64 upper bound
+  static constexpr size_t kMaxSaved = 64;                // 4 B H4 hdr + 3 B ext hdr + up to 8 * 5 B PHY blocks = 47 B
+  static constexpr size_t outCap(size_t in) { return in + kMaxSaved; }
+  struct Seen {
+    uint16_t opcode = 0;
+    bool clamped = false;
+  };
+  struct Stats {
+    uint64_t commands = 0, clamped = 0, replays = 0, suppressed = 0, resyncs = 0;
+  };
+  struct Fed {
+    size_t in = 0, out = 0;
+  };
+
+  static bool clampPair(uint8_t scanType, uint16_t interval, uint16_t window, uint16_t maxInterval,
+                        uint16_t &outInterval, uint16_t &outWindow)
+  {
+    uint16_t w = window;
+    if (w < kMinWindow) w = kMinWindow;
+    if (w > kMaxWindow) w = kMaxWindow;
+    const uint32_t factor = scanType == 0 ? 10u : 5u;   // passive <= 10 %, active <= 20 %
+    uint32_t iv = interval;
+    const uint32_t minIv = uint32_t(w) * factor;
+    if (iv < minIv) iv = minIv;
+    if (iv > maxInterval) iv = maxInterval;
+    if (w > iv) w = uint16_t(iv);
+    outInterval = uint16_t(iv);
+    outWindow = w;
+    return outInterval != interval || outWindow != window;
+  }
+
+  // Host -> controller: copies in[0..n) to out (cap >= outCap(n)), clamping 0x200B/0x2041 when ch6Active is true and
+  // always saving the host's original unclamped command. Returns bytes written to out.
+  template <class Sink> size_t host(const uint8_t *in, size_t n, uint8_t *out, size_t cap, bool ch6Active, Sink &&sink)
+  {
+    size_t w = 0;
+    auto put = [&](uint8_t b) {
+      if (w < cap) out[w++] = b;
+    };
+    for (size_t i = 0; i < n; ++i) {
+      const uint8_t b = in[i];
+      if (!tType_) {
+        if (isIbs(b)) {
+          put(b);
+          continue;
+        }
+        tHeader_ = headerLength(b, false);
+        if (!tHeader_) {
+          ++stats_.resyncs;
+          put(b);
+          continue;
+        }
+        tType_ = b;
+        tHave_ = 0;
+        tCap_ = tClamp_ = false;
+        tCapLen_ = 0;
+        put(b);
+        continue;
+      }
+      if (tHave_ < tHeader_) {
+        tHdr_[tHave_++] = b;
+        put(b);
+        if (tHave_ < tHeader_) continue;
+        tRemain_ = payloadLength(tType_, tHdr_);
+        if (tType_ == kH4Command) {
+          const uint16_t op = le16(tHdr_);
+          const uint8_t plen = tHdr_[2];
+          if (op == kOpReset && plen == 0) {
+            savedLen_ = 0;
+            savedOpcode_ = 0;
+            controllerClamped_ = false;
+          } else if ((op == kOpSetScanParams && plen == 7) ||
+                     (op == kOpSetExtScanParams && plen >= 8 && size_t(4) + plen <= kMaxSaved)) {
+            tCap_ = true;
+            tClamp_ = ch6Active;
+            tCapBuf_[0] = kH4Command;
+            tCapBuf_[1] = tHdr_[0];
+            tCapBuf_[2] = tHdr_[1];
+            tCapBuf_[3] = plen;
+            tCapLen_ = 4;
+          }
+        }
+        if (!tRemain_) tType_ = 0;
+        continue;
+      }
+      if (tCap_) {
+        tCapBuf_[tCapLen_++] = b;
+        if (!tClamp_) put(b);
+      } else {
+        put(b);
+      }
+      if (--tRemain_ == 0) {
+        if (tCap_) {
+          const uint16_t op = le16(tCapBuf_ + 1);
+          const uint8_t plen = tCapBuf_[3];
+          if (validCommand(op, tCapBuf_ + 4, plen)) {
+            for (size_t k = 0; k < tCapLen_; ++k) saved_[k] = tCapBuf_[k];
+            savedLen_ = tCapLen_;
+            savedOpcode_ = op;
+            Seen seen;
+            seen.opcode = op;
+            ++stats_.commands;
+            if (tClamp_) {
+              seen.clamped = clampFrame(tCapBuf_, tCapLen_);
+              controllerClamped_ = seen.clamped;
+              if (seen.clamped) ++stats_.clamped;
+            } else {
+              controllerClamped_ = false;
+            }
+            sink(seen);
+          }
+          if (tClamp_) {
+            for (size_t k = 4; k < tCapLen_; ++k) put(tCapBuf_[k]);
+          }
+          tCap_ = tClamp_ = false;
+          tCapLen_ = 0;
+        }
+        tType_ = 0;
+      }
+    }
+    return w;
+  }
+
+  // True when a ch6Active transition needs a synthetic replay (clamped on 0 -> 1, original on 1 -> 0).
+  bool needsReplay(bool ch6Active) const
+  {
+    if (!savedLen_ || suppressPending_ != 0) return false;
+    if (ch6Active) {
+      if (controllerClamped_) return false;
+      uint8_t tmp[kMaxSaved];
+      for (size_t k = 0; k < savedLen_; ++k) tmp[k] = saved_[k];
+      return clampFrame(tmp, savedLen_);
+    }
+    return controllerClamped_;
+  }
+
+  // Emits a synthetic H4 replay command into out (cap >= kMaxSaved) at a TX packet boundary when ch6Active transitioned.
+  // Returns the byte length to send on the UART, or 0 when nothing needs to be sent.
+  size_t nextReplay(bool ch6Active, uint8_t *out, size_t cap)
+  {
+    if (!txIdle() || !savedLen_ || suppressPending_ != 0 || cap < savedLen_) return 0;
+    if (ch6Active) {
+      if (controllerClamped_) return 0;
+      uint8_t tmp[kMaxSaved];
+      for (size_t k = 0; k < savedLen_; ++k) tmp[k] = saved_[k];
+      if (!clampFrame(tmp, savedLen_)) return 0;
+      for (size_t k = 0; k < savedLen_; ++k) out[k] = tmp[k];
+      controllerClamped_ = true;
+      suppressPending_ = 1;
+      suppressOpcode_ = savedOpcode_;
+      ++stats_.replays;
+      ++stats_.clamped;
+      return savedLen_;
+    }
+    if (!controllerClamped_) return 0;
+    for (size_t k = 0; k < savedLen_; ++k) out[k] = saved_[k];
+    controllerClamped_ = false;
+    suppressPending_ = 1;
+    suppressOpcode_ = savedOpcode_;
+    ++stats_.replays;
+    return savedLen_;
+  }
+
+  // Controller -> host: drops ONLY the single matching Command Complete (0x0E) / Command Status (0x0F) event for an
+  // in-flight synthetic replay. When suppressPending_ == 0 and no held bytes remain, every byte passes with zero delay.
+  Fed filterController(const uint8_t *in, size_t n, uint8_t *out, size_t cap)
+  {
+    size_t i = 0, w = 0;
+    auto flushHeld = [&]() -> bool {
+      if (!rFlushing_) return true;
+      while (rFlushPos_ < rBufLen_ && w < cap) out[w++] = rBuf_[rFlushPos_++];
+      if (rFlushPos_ < rBufLen_) return false;
+      rFlushing_ = false;
+      rBufLen_ = rFlushPos_ = 0;
+      if (rEndAfterFlush_) {
+        rEndAfterFlush_ = false;
+        rType_ = 0;
+      }
+      return true;
+    };
+    if (!flushHeld()) return {0, w};
+    for (; i < n;) {
+      if (rFlushing_ && !flushHeld()) break;
+      const uint8_t b = in[i];
+      if (!rType_) {
+        if (isIbs(b) || !(rHeader_ = headerLength(b, true))) {
+          if (w >= cap) break;
+          out[w++] = b;
+          ++i;
+          continue;
+        }
+        rType_ = b;
+        rHave_ = 0;
+        rRemain_ = 0;
+        rDrop_ = false;
+        rHold_ = (b == kH4Event && suppressPending_ > 0);
+        if (rHold_) {
+          rBuf_[0] = b;
+          rBufLen_ = 1;
+          ++i;
+          continue;
+        }
+        if (w >= cap) {
+          rType_ = 0;
+          break;
+        }
+        out[w++] = b;
+        ++i;
+        continue;
+      }
+      if (rHave_ < rHeader_) {
+        if (rHold_) {
+          rHdr_[rHave_++] = b;
+          rBuf_[rBufLen_++] = b;
+          ++i;
+          if (rHave_ < rHeader_) continue;
+          rRemain_ = payloadLength(rType_, rHdr_);
+          const uint8_t code = rHdr_[0], plen = rHdr_[1];
+          const bool matchable = (code == kEvCommandComplete && plen >= 3) || (code == kEvCommandStatus && plen == 4);
+          if (!matchable) {
+            rHold_ = false;
+            rFlushing_ = true;
+            rFlushPos_ = 0;
+            if (!rRemain_) rEndAfterFlush_ = true;
+          } else {
+            rNeedOpPos_ = code == kEvCommandComplete ? 3u : 4u;
+            rPayPos_ = 0;
+          }
+          continue;
+        }
+        if (w >= cap) break;
+        rHdr_[rHave_++] = b;
+        out[w++] = b;
+        ++i;
+        if (rHave_ == rHeader_) {
+          rRemain_ = payloadLength(rType_, rHdr_);
+          if (!rRemain_) rType_ = 0;
+        }
+        continue;
+      }
+      if (rDrop_) {
+        ++i;
+        if (--rRemain_ == 0) {
+          rDrop_ = false;
+          rType_ = 0;
+        }
+        continue;
+      }
+      if (rHold_) {
+        rBuf_[rBufLen_++] = b;
+        ++rPayPos_;
+        --rRemain_;
+        ++i;
+        if (rPayPos_ == rNeedOpPos_) {
+          const uint16_t op = rHdr_[0] == kEvCommandComplete ? le16(rBuf_ + 4) : le16(rBuf_ + 5);
+          if (rHdr_[0] == kEvCommandComplete && op == kOpReset) suppressPending_ = 0;
+          if (suppressPending_ > 0 && op == suppressOpcode_) {
+            --suppressPending_;
+            ++stats_.suppressed;
+            rHold_ = false;
+            rBufLen_ = 0;
+            if (rRemain_ > 0) rDrop_ = true;
+            else rType_ = 0;
+          } else {
+            rHold_ = false;
+            rFlushing_ = true;
+            rFlushPos_ = 0;
+            if (!rRemain_) rEndAfterFlush_ = true;
+          }
+        }
+        continue;
+      }
+      if (w >= cap) break;
+      out[w++] = b;
+      ++i;
+      if (--rRemain_ == 0) rType_ = 0;
+    }
+    if (rFlushing_) (void)flushHeld();
+    return {i, w};
+  }
+
+  bool txIdle() const { return tType_ == 0; }
+  bool rxIdle() const { return rType_ == 0 && !rHold_ && !rFlushing_ && !rEndAfterFlush_; }
+  bool hasSaved() const { return savedLen_ != 0; }
+  bool controllerClamped() const { return controllerClamped_; }
+  unsigned suppressPending() const { return suppressPending_; }
+  const Stats &stats() const { return stats_; }
+  void reset()
+  {
+    tType_ = rType_ = 0;
+    tHave_ = tRemain_ = tCapLen_ = 0;
+    tCap_ = tClamp_ = false;
+    savedLen_ = 0;
+    savedOpcode_ = 0;
+    controllerClamped_ = false;
+    rHave_ = rRemain_ = rBufLen_ = rFlushPos_ = rPayPos_ = rNeedOpPos_ = 0;
+    rHold_ = rFlushing_ = rDrop_ = rEndAfterFlush_ = false;
+    suppressPending_ = 0;
+    suppressOpcode_ = 0;
+  }
+
+ private:
+  static unsigned popcount8(uint8_t x)
+  {
+    unsigned n = 0;
+    for (; x; x = uint8_t(x & (x - 1u))) ++n;
+    return n;
+  }
+  static bool validCommand(uint16_t opcode, const uint8_t *params, uint8_t plen)
+  {
+    if (opcode == kOpSetScanParams) return plen == 7;
+    if (opcode == kOpSetExtScanParams) {
+      if (plen < 3 || size_t(4) + plen > kMaxSaved) return false;
+      const unsigned nphys = popcount8(params[2]);
+      return nphys > 0 && size_t(plen) == 3u + 5u * nphys;
+    }
+    return false;
+  }
+  static void put16(uint8_t *p, uint16_t v)
+  {
+    p[0] = uint8_t(v);
+    p[1] = uint8_t(v >> 8);
+  }
+  static bool clampFrame(uint8_t *frame, size_t len)
+  {
+    if (len < 4 || frame[0] != kH4Command) return false;
+    const uint16_t op = le16(frame + 1);
+    const uint8_t plen = frame[3];
+    if (size_t(4) + plen != len || !validCommand(op, frame + 4, plen)) return false;
+    uint8_t *p = frame + 4;
+    if (op == kOpSetScanParams) {
+      uint16_t iv = 0, win = 0;
+      const bool ch = clampPair(p[0], le16(p + 1), le16(p + 3), kLegacyMaxInterval, iv, win);
+      put16(p + 1, iv);
+      put16(p + 3, win);
+      return ch;
+    }
+    const unsigned nphys = popcount8(p[2]);
+    bool any = false;
+    for (unsigned k = 0; k < nphys; ++k) {
+      uint8_t *q = p + 3 + 5u * k;
+      uint16_t iv = 0, win = 0;
+      if (clampPair(q[0], le16(q + 1), le16(q + 3), kExtMaxInterval, iv, win)) any = true;
+      put16(q + 1, iv);
+      put16(q + 3, win);
+    }
+    return any;
+  }
+  static size_t headerLength(uint8_t type, bool events)
+  {
+    switch (type) {
+    case kH4Command: return 3;
+    case kH4Acl: return 4;
+    case kH4Sco: return 3;
+    case kH4Iso: return 4;
+    case kH4Event: return events ? 2 : 0;
+    default: return 0;
+    }
+  }
+  static size_t payloadLength(uint8_t type, const uint8_t *h)
+  {
+    switch (type) {
+    case kH4Command: return h[2];
+    case kH4Acl: return le16(h + 2);
+    case kH4Sco: return h[2];
+    case kH4Event: return h[1];
+    case kH4Iso: return le16(h + 2) & 0x3fffu;
+    default: return 0;
+    }
+  }
+  // Host -> controller state
+  uint8_t tHdr_[4] = {}, tCapBuf_[kMaxSaved] = {}, saved_[kMaxSaved] = {};
+  uint8_t tType_ = 0;
+  size_t tHeader_ = 0, tHave_ = 0, tRemain_ = 0, tCapLen_ = 0, savedLen_ = 0;
+  uint16_t savedOpcode_ = 0;
+  bool tCap_ = false, tClamp_ = false, controllerClamped_ = false;
+  // Controller -> host suppression state
+  uint8_t rHdr_[4] = {}, rBuf_[8] = {};
+  uint8_t rType_ = 0;
+  size_t rHeader_ = 0, rHave_ = 0, rRemain_ = 0, rBufLen_ = 0, rFlushPos_ = 0, rPayPos_ = 0, rNeedOpPos_ = 0;
+  bool rHold_ = false, rFlushing_ = false, rDrop_ = false, rEndAfterFlush_ = false;
+  uint8_t suppressPending_ = 0;
+  uint16_t suppressOpcode_ = 0;
+  Stats stats_;
+};
+
 // Events: [code][parameter length][parameters].
 struct CommandComplete {
   uint8_t ncmd = 0;

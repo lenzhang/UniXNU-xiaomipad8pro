@@ -107,6 +107,11 @@ volatile uint32_t qbt_bt_nvm_bid = kNvmBoardDefault;
 // interval (ms) an idle worker may back off to (PianoPollBackoff.h). Read at every turn.
 volatile uint32_t qbt_bt_poll_backoff = 0;
 
+void piano_bt_set_wifi_ch6_coex(bool active)
+{
+  __atomic_store_n(&piano_wcn_wifi_ch6_coex, active ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
 uint64_t qbt_bt_uptime_ms(void)
 {
   uint64_t ns = 0;
@@ -1147,6 +1152,8 @@ class PianoBluetooth : public IOService {
   H4LeMaskPatcher fLeMask;
   H4ScoTypesPatcher fScoTypes;   // bt-scotypes1: the synchronous packet-type override
   H4SyncEnhancer fEscoHci;       // bt-escohci1: legacy synchronous set-up -> enhanced with HCI data paths
+  H4LeScanClamp fLeScanClamp;    // AWDL M2 Gap 6: 2.4 GHz channel-6 LE scan window/duty clamp
+  uint64_t fLeScanClampLogged = 0;
   H4ScoSplitter fScoSplit;       // bt-sco-split: a coalesced SCO rx packet of 2 x rx-len delivered as two rx-len packets
   bool fScoSplitLogged = false;  // the first split's one line
   LeReadyAssist fLeReady;
@@ -1369,11 +1376,15 @@ namespace {
 // The owner retains bytes the tty cannot take. portPoll refuses to pop a FIFO
 // snapshot unless it fits here, including when portSend polls RX while waiting.
 uint8_t gStream[16384], gTransportTx[512];
+// The RX bytes after the ch6 coex Command Complete suppressor (zero delay when idle).
+uint8_t gRxClamp[sizeof gStream + 8];
+size_t gRxClampHave = 0;
 // The RX bytes after the SCO split filter (a split packet carries a second header) and how many of them the host not taken yet.
 uint8_t gSplit[H4ScoSplitter::worstOut(sizeof gStream)];
 size_t gSplitHave = 0;
-// The TX bytes after the synchronous set-up filter (a converted command is longer than the host's).
+// The TX bytes after the synchronous set-up filter (a converted command is longer than the host's) and ch6 LE scan clamp.
 uint8_t gTransportTxOut[H4SyncEnhancer::outCap(sizeof gTransportTx)];
+uint8_t gTransportTxClamp[H4LeScanClamp::outCap(sizeof gTransportTxOut)];
 }
 
 void PianoBluetooth::resetTransportStream()
@@ -1382,12 +1393,14 @@ void PianoBluetooth::resetTransportStream()
   gB.port.rawCap = gB.port.rawHave = 0;
   fObserved = 0;
   fEscoSeen = 0;
+  gRxClampHave = 0;
   gSplitHave = fSplitSeen = 0;
   fTxDecoder.reset();
   fRxDecoder.reset();
   fLeMask.reset();
   fScoTypes.reset();
   fEscoHci.reset();
+  fLeScanClamp.reset();
   fScoSplit.reset();
   fLeReady.reset();
   fAudio.reset();
@@ -1566,8 +1579,12 @@ void PianoBluetooth::flushRx()
     // its opcode has arrived. The feed runs with no new bytes too: a packet the last turn could not write goes out now.
     const size_t held = fEscoHci.holdBack();
     const size_t in = p.rawHave > fObserved && held <= p.rawHave - fObserved ? p.rawHave - fObserved - held : 0;
+    const H4LeScanClamp::Fed cl =
+        fLeScanClamp.filterController(gStream + fObserved, in, gRxClamp + gRxClampHave, sizeof gRxClamp - gRxClampHave);
+    fObserved += cl.in;
+    gRxClampHave += cl.out;
     const H4ScoSplitter::Fed fed =
-        fScoSplit.feed(gStream + fObserved, in, gSplit + gSplitHave, sizeof gSplit - gSplitHave, qbt_bt_esco_hci == 1,
+        fScoSplit.feed(gRxClamp, gRxClampHave, gSplit + gSplitHave, sizeof gSplit - gSplitHave, qbt_bt_esco_hci == 1,
                        [&](const H4ScoSplitter::Seen &s) {
           if (!fScoSplitLogged) {
             fScoSplitLogged = true;
@@ -1575,9 +1592,12 @@ void PianoBluetooth::flushRx()
                  unsigned(s.rxLen));
           }
         });
-    fObserved += fed.in;
+    if (fed.in) {
+      memmove(gRxClamp, gRxClamp + fed.in, gRxClampHave - fed.in);
+      gRxClampHave -= fed.in;
+    }
     gSplitHave += fed.out;
-    if (in) {
+    if (gSplitHave > fSplitSeen) {
       fRxDecoder.feed(gSplit + fSplitSeen, gSplitHave - fSplitSeen, [&](uint8_t type, const uint8_t *packet, size_t bytes) {
         if (!packet) return;
         ++fRxPackets;
@@ -1608,8 +1628,8 @@ void PianoBluetooth::flushRx()
   // what they have seen), after every byte received so far, so the stream stays well formed; a full buffer waits for the next
   // pass. The bytes join the raw stream and reach the host through the splitter on the next turn.
   LeReadyAssist::Inject inj;
-  if (fRxDecoder.idle() && fScoSplit.idle() && fObserved == p.rawHave && p.rawCap - p.rawHave >= sizeof inj.bytes &&
-      fLeReady.due(nowUs() / 1000, qbt_bt_lerdy == 1, inj)) {
+  if (fRxDecoder.idle() && fScoSplit.idle() && fLeScanClamp.rxIdle() && gRxClampHave == 0 && fObserved == p.rawHave &&
+      p.rawCap - p.rawHave >= sizeof inj.bytes && fLeReady.due(nowUs() / 1000, qbt_bt_lerdy == 1, inj)) {
     memcpy(gStream + p.rawHave, inj.bytes, inj.len);
     p.rawHave += inj.len;
     if (++fLeReadyLogged <= 32)
@@ -1696,13 +1716,19 @@ void PianoBluetooth::pump()
              seen.opcode == H4ScoTypesPatcher::kSetup ? "setup" : "accept", unsigned(seen.from), unsigned(seen.to), unsigned(scotypes));
     });
     const bool escoHci = qbt_bt_esco_hci == 1;
-    const size_t m = fEscoHci.host(gTransportTx, n, gTransportTxOut, sizeof gTransportTxOut, escoHci, qbt_bt_wbs == 1,
-                                   [&](const H4SyncEnhancer::Seen &seen) {
+    const size_t m0 = fEscoHci.host(gTransportTx, n, gTransportTxOut, sizeof gTransportTxOut, escoHci, qbt_bt_wbs == 1,
+                                    [&](const H4SyncEnhancer::Seen &seen) {
       if (fEscoHci.stats().commands <= 16)
         note("bt-escohci1: %s %04x -> %04x voice=%04x air=%02x (piano-bt-esco-hci=%u)", seen.opcode == H4SyncEnhancer::kSetup ? "setup" : "accept",
              unsigned(seen.opcode), unsigned(seen.sent), unsigned(seen.voice), unsigned(seen.air), escoHci ? 1u : 0u);
     });
-    fTxDecoder.feed(gTransportTxOut, m, [&](uint8_t type, const uint8_t *packet, size_t bytes) {
+    const bool ch6 = __atomic_load_n(&piano_wcn_wifi_ch6_coex, __ATOMIC_ACQUIRE) != 0;
+    const size_t m = fLeScanClamp.host(gTransportTxOut, m0, gTransportTxClamp, sizeof gTransportTxClamp, ch6,
+                                       [&](const H4LeScanClamp::Seen &seen) {
+      if (seen.clamped && ++fLeScanClampLogged <= 16)
+        note("bt-ch6-coex: clamped LE scan params opcode=%04x", unsigned(seen.opcode));
+    });
+    fTxDecoder.feed(gTransportTxClamp, m, [&](uint8_t type, const uint8_t *packet, size_t bytes) {
       if (!packet) return;
       ++fTxPackets;
       fAudio.onHost(type, packet, bytes);
@@ -1712,7 +1738,7 @@ void PianoBluetooth::pump()
         note("bt-reset-phase: HCI TX queued opcode=%04x bytes=%zu", le16(packet), bytes);
     });
     if (fAudio.changes() != fAudioChanges) audioStats(true);
-    const int rc = m ? portSend(p, gTransportTxOut, uint32_t(m), 1000, [](void *context) {
+    const int rc = m ? portSend(p, gTransportTxClamp, uint32_t(m), 1000, [](void *context) {
       static_cast<PianoBluetooth *>(context)->flushRx();
     }, this) : 0;
     if (qbt_bt_trace_enabled && !fFirstTx && !rc) {
@@ -1724,6 +1750,23 @@ void PianoBluetooth::pump()
       return;
     }
     if (!rc) flushRx();
+  }
+  {
+    const bool ch6 = __atomic_load_n(&piano_wcn_wifi_ch6_coex, __ATOMIC_ACQUIRE) != 0;
+    if (fLeScanClamp.txIdle()) {
+      uint8_t replay[H4LeScanClamp::kMaxSaved];
+      const size_t rlen = fLeScanClamp.nextReplay(ch6, replay, sizeof replay);
+      if (rlen) {
+        const int rc = portSend(p, replay, uint32_t(rlen), 1000, [](void *context) {
+          static_cast<PianoBluetooth *>(context)->flushRx();
+        }, this);
+        if (rc && rc != kBtCancelled) {
+          transportFault(rc);
+          return;
+        }
+        if (!rc) flushRx();
+      }
+    }
   }
   if (nowUs() >= fNextStats) {
     fNextStats = nowUs() + 5000000;
@@ -1754,6 +1797,12 @@ void PianoBluetooth::pump()
                fWbsH2, fEscoHci.stats().msbc);
       setProperty("piano-bt-wbs", (unsigned long long)qbt_bt_wbs, 32);
       setProperty("piano-bt-h4-wbs", wbs);
+      const H4LeScanClamp::Stats &cl = fLeScanClamp.stats();
+      char coex[144];
+      snprintf(coex, sizeof coex, "active=%u clamped=%u cmds=%llu clamped-ops=%llu replays=%llu suppressed=%llu",
+               __atomic_load_n(&piano_wcn_wifi_ch6_coex, __ATOMIC_ACQUIRE) ? 1u : 0u, fLeScanClamp.controllerClamped() ? 1u : 0u,
+               cl.commands, cl.clamped, cl.replays, cl.suppressed);
+      setProperty("piano-bt-wifi-ch6-coex", coex);
     }
     setProperty("piano-bt-h4-lerdy-features", fLeReady.stats().features, 64);
     setProperty("piano-bt-h4-lerdy-host-started", fLeReady.stats().hostStarted, 64);
@@ -2094,7 +2143,9 @@ void PianoBluetooth::run()
     if (attached && !fBootError && gB.up && !hwCancelled(nullptr)) pump();
     // Work: bytes moved on the wire this turn (a packet either way) or still queued above. Hold: a link exists (a keyboard, a
     // mouse, a headset, an A2DP stream) or the turn did a bring-up: the worker never backs off then.
-    const bool work = gB.port.rxBytes + gB.port.txBytes != io0 || qbt_transport_tx_pending() != 0;
+    const bool ch6 = __atomic_load_n(&piano_wcn_wifi_ch6_coex, __ATOMIC_ACQUIRE) != 0;
+    const bool work = gB.port.rxBytes + gB.port.txBytes != io0 || qbt_transport_tx_pending() != 0 ||
+                      fLeScanClamp.needsReplay(ch6) || fLeScanClamp.suppressPending() != 0;
     const uint64_t nowMs = nowUs() / 1000;
     const uint32_t wasMs = fPoll.cur;
     const bool dark = __atomic_load_n(&fDark, __ATOMIC_ACQUIRE) != 0;

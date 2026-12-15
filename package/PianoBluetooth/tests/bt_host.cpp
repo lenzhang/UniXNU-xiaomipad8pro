@@ -1804,6 +1804,189 @@ static void testWbs()
   }
 }
 
+// AWDL M2 Gap 6: Wi-Fi 2.4 GHz channel-6 coexistence LE scan duty clamp (0x200B / 0x2041), transition replay, and
+// single Command Complete suppression across arbitrary stream cuts and backpressure.
+static void testLeScanClamp()
+{
+  // 1. Direct math checks (window in [4, 16] = 2.5..10 ms; passive <= 10 %, active <= 20 %).
+  {
+    uint16_t iv = 0, win = 0;
+    CHECK(H4LeScanClamp::clampPair(0, 32, 32, H4LeScanClamp::kLegacyMaxInterval, iv, win) && iv == 160 && win == 16);
+    CHECK(H4LeScanClamp::clampPair(0, 32, 8, H4LeScanClamp::kLegacyMaxInterval, iv, win) && iv == 80 && win == 8);
+    CHECK(!H4LeScanClamp::clampPair(0, 200, 16, H4LeScanClamp::kLegacyMaxInterval, iv, win) && iv == 200 && win == 16);
+    CHECK(H4LeScanClamp::clampPair(0, 10, 2, H4LeScanClamp::kLegacyMaxInterval, iv, win) && iv == 40 && win == 4);
+    CHECK(H4LeScanClamp::clampPair(1, 48, 48, H4LeScanClamp::kLegacyMaxInterval, iv, win) && iv == 80 && win == 16);
+    CHECK(H4LeScanClamp::clampPair(1, 32, 8, H4LeScanClamp::kLegacyMaxInterval, iv, win) && iv == 40 && win == 8);
+    CHECK(!H4LeScanClamp::clampPair(1, 80, 16, H4LeScanClamp::kLegacyMaxInterval, iv, win) && iv == 80 && win == 16);
+    CHECK(H4LeScanClamp::clampPair(1, 0x5000, 16, H4LeScanClamp::kLegacyMaxInterval, iv, win) && iv == 0x4000 && win == 16);
+    CHECK(!H4LeScanClamp::clampPair(1, 0x5000, 16, H4LeScanClamp::kExtMaxInterval, iv, win) && iv == 0x5000 && win == 16);
+  }
+
+  // Legacy 0x200B active scan (int=48, win=48 -> clamped int=80, win=16) and passive (int=32, win=32 -> int=160, win=16).
+  const std::vector<uint8_t> legAct = {0x01, 0x0b, 0x20, 7, 0x01, 0x30, 0x00, 0x30, 0x00, 0x01, 0x00};
+  const std::vector<uint8_t> legActWant = {0x01, 0x0b, 0x20, 7, 0x01, 0x50, 0x00, 0x10, 0x00, 0x01, 0x00};
+  const std::vector<uint8_t> legPas = {0x01, 0x0b, 0x20, 7, 0x00, 0x20, 0x00, 0x20, 0x00, 0x00, 0x01};
+  const std::vector<uint8_t> legPasWant = {0x01, 0x0b, 0x20, 7, 0x00, 0xa0, 0x00, 0x10, 0x00, 0x00, 0x01};
+  // Extended 0x2041 dual-PHY (1M active int=32 win=24 -> int=80 win=16; Coded passive int=20 win=8 -> int=80 win=8).
+  const std::vector<uint8_t> extDual = {0x01, 0x41, 0x20, 13, 0x01, 0x00, 0x05,
+                                        0x01, 0x20, 0x00, 0x18, 0x00,
+                                        0x00, 0x14, 0x00, 0x08, 0x00};
+  const std::vector<uint8_t> extDualWant = {0x01, 0x41, 0x20, 13, 0x01, 0x00, 0x05,
+                                            0x01, 0x50, 0x00, 0x10, 0x00,
+                                            0x00, 0x50, 0x00, 0x08, 0x00};
+  // Malformed commands (must pass unchanged and never overwrite saved state).
+  const std::vector<uint8_t> badLeg = {0x01, 0x0b, 0x20, 6, 0x01, 0x30, 0x00, 0x30, 0x00, 0x01};
+  const std::vector<uint8_t> badExtMismatch = {0x01, 0x41, 0x20, 8, 0x01, 0x00, 0x05, 0x01, 0x20, 0x00, 0x18, 0x00};
+  const std::vector<uint8_t> badExtZeroPhy = {0x01, 0x41, 0x20, 3, 0x01, 0x00, 0x00};
+  // ACL decoy containing legAct as payload, SCO packet, IBS byte.
+  std::vector<uint8_t> aclDecoy = {0x02, 0x0b, 0x20, uint8_t(legAct.size()), 0};
+  aclDecoy.insert(aclDecoy.end(), legAct.begin(), legAct.end());
+  const std::vector<uint8_t> sco = {0x03, 0x73, 0x00, 4, 0x0b, 0x20, 0x30, 0x00};
+
+  auto runHost = [](H4LeScanClamp &c, const std::vector<uint8_t> &in, bool ch6, const std::vector<size_t> &cuts,
+                    std::vector<H4LeScanClamp::Seen> *seen) {
+    std::vector<uint8_t> out;
+    size_t at = 0;
+    std::vector<size_t> ends = cuts;
+    ends.push_back(in.size());
+    for (size_t end : ends) {
+      const size_t len = end - at;
+      std::vector<uint8_t> tmp(H4LeScanClamp::outCap(len));
+      const size_t w = c.host(in.data() + at, len, tmp.data(), tmp.size(), ch6,
+                              [&](const H4LeScanClamp::Seen &s) { if (seen) seen->push_back(s); });
+      out.insert(out.end(), tmp.begin(), tmp.begin() + long(w));
+      at = end;
+    }
+    return out;
+  };
+
+  auto runCtrl = [](H4LeScanClamp &c, const std::vector<uint8_t> &in, const std::vector<size_t> &cuts, size_t chunkCap = 256) {
+    std::vector<uint8_t> out;
+    size_t at = 0;
+    std::vector<size_t> ends = cuts;
+    ends.push_back(in.size());
+    for (size_t end : ends) {
+      while (at < end) {
+        std::vector<uint8_t> tmp(chunkCap);
+        const H4LeScanClamp::Fed f = c.filterController(in.data() + at, end - at, tmp.data(), tmp.size());
+        CHECK(f.in > 0 || f.out > 0);
+        out.insert(out.end(), tmp.begin(), tmp.begin() + long(f.out));
+        at += f.in;
+        if (!f.in && !f.out) break;
+      }
+    }
+    for (;;) {
+      std::vector<uint8_t> tmp(chunkCap);
+      const H4LeScanClamp::Fed f = c.filterController(in.data() + at, 0, tmp.data(), tmp.size());
+      if (!f.out) break;
+      out.insert(out.end(), tmp.begin(), tmp.begin() + long(f.out));
+    }
+    return out;
+  };
+
+  // 2. Mixed TX stream at every split cut: ch6=false is byte-for-byte identity; ch6=true clamps only valid 0x200B/0x2041.
+  std::vector<uint8_t> stream, wantClamped;
+  for (const auto *p : {static_cast<const std::vector<uint8_t> *>(&aclDecoy), &sco, &badLeg, &badExtMismatch, &badExtZeroPhy}) {
+    stream.insert(stream.end(), p->begin(), p->end());
+    wantClamped.insert(wantClamped.end(), p->begin(), p->end());
+  }
+  stream.push_back(kIbsWakeInd);
+  wantClamped.push_back(kIbsWakeInd);
+  stream.insert(stream.end(), legAct.begin(), legAct.end());
+  wantClamped.insert(wantClamped.end(), legActWant.begin(), legActWant.end());
+  stream.insert(stream.end(), legPas.begin(), legPas.end());
+  wantClamped.insert(wantClamped.end(), legPasWant.begin(), legPasWant.end());
+  stream.insert(stream.end(), extDual.begin(), extDual.end());
+  wantClamped.insert(wantClamped.end(), extDualWant.begin(), extDualWant.end());
+
+  for (size_t cut = 0; cut <= stream.size(); ++cut) {
+    H4LeScanClamp off, on;
+    std::vector<H4LeScanClamp::Seen> sOff, sOn;
+    CHECK(runHost(off, stream, false, {cut}, &sOff) == stream);
+    CHECK(sOff.size() == 3 && off.stats().commands == 3 && off.stats().clamped == 0 && off.hasSaved() && !off.controllerClamped());
+    CHECK(runHost(on, stream, true, {cut}, &sOn) == wantClamped);
+    CHECK(sOn.size() == 3 && on.stats().commands == 3 && on.stats().clamped == 3 && on.hasSaved() && on.controllerClamped() &&
+          on.txIdle());
+  }
+  {   // 1 byte per write
+    H4LeScanClamp on;
+    std::vector<size_t> ones;
+    for (size_t i = 1; i < stream.size(); ++i) ones.push_back(i);
+    CHECK(runHost(on, stream, true, ones, nullptr) == wantClamped && on.stats().clamped == 3 && on.txIdle());
+  }
+
+  // 3. Transition replay 0 -> 1 -> 0 and single Command Complete suppression (including 1-byte reads and cap=3 backpressure).
+  const std::vector<uint8_t> evNocp = {0x04, 0x13, 0x05, 0x01, 0x0b, 0x00, 0x01, 0x00};
+  const std::vector<uint8_t> evCcOther = {0x04, 0x0e, 0x04, 0x01, 0x01, 0x20, 0x00};
+  const std::vector<uint8_t> evCcLeg = {0x04, 0x0e, 0x04, 0x01, 0x0b, 0x20, 0x00};
+  const std::vector<uint8_t> evCcExt = {0x04, 0x0e, 0x04, 0x01, 0x41, 0x20, 0x00};
+  const std::vector<uint8_t> evAdv = {0x04, 0x3e, 0x04, 0x02, 0x01, 0x00, 0xc0};
+  for (size_t cut = 0; cut <= evNocp.size() + evCcOther.size() + 2 * evCcLeg.size() + evAdv.size(); ++cut) {
+    H4LeScanClamp c;
+    CHECK(runHost(c, legAct, false, {}, nullptr) == legAct);
+    CHECK(!c.needsReplay(false) && c.needsReplay(true));
+    uint8_t rep[H4LeScanClamp::kMaxSaved];
+    const size_t r1 = c.nextReplay(true, rep, sizeof rep);
+    CHECK(r1 == legActWant.size() && std::equal(legActWant.begin(), legActWant.end(), rep));
+    CHECK(c.controllerClamped() && c.suppressPending() == 1 && c.stats().replays == 1);
+    CHECK(c.nextReplay(true, rep, sizeof rep) == 0);   // at most one in-flight replay
+    std::vector<uint8_t> rxIn, rxWant;
+    for (const auto *p : {&evNocp, &evCcOther, &evCcLeg, &evCcLeg, &evAdv}) rxIn.insert(rxIn.end(), p->begin(), p->end());
+    // Only the FIRST evCcLeg (answering the synthetic replay) is suppressed; the second (host's own) passes intact.
+    for (const auto *p : {&evNocp, &evCcOther, &evCcLeg, &evAdv}) rxWant.insert(rxWant.end(), p->begin(), p->end());
+    const size_t cap = (cut % 3 == 0) ? 3u : 64u;
+    CHECK(runCtrl(c, rxIn, {cut}, cap) == rxWant && c.suppressPending() == 0 && c.stats().suppressed == 1 && c.rxIdle());
+    // Clear ch6 (1 -> 0): exact original unclamped command replayed and its single CC suppressed.
+    CHECK(c.needsReplay(false));
+    const size_t r2 = c.nextReplay(false, rep, sizeof rep);
+    CHECK(r2 == legAct.size() && std::equal(legAct.begin(), legAct.end(), rep));
+    CHECK(!c.controllerClamped() && c.suppressPending() == 1 && c.stats().replays == 2);
+    std::vector<uint8_t> rxIn2 = evCcLeg;
+    rxIn2.insert(rxIn2.end(), evAdv.begin(), evAdv.end());
+    CHECK(runCtrl(c, rxIn2, {cut < rxIn2.size() ? cut : 2u}, cap) == evAdv && c.suppressPending() == 0 &&
+          c.stats().suppressed == 2 && c.rxIdle());
+  }
+
+  // 4. Extended 0x2041 0 -> 1 -> 0 replay cycle + one-byte RX feed + Command Status suppression.
+  {
+    H4LeScanClamp c;
+    CHECK(runHost(c, extDual, false, {}, nullptr) == extDual);
+    uint8_t rep[H4LeScanClamp::kMaxSaved];
+    const size_t r1 = c.nextReplay(true, rep, sizeof rep);
+    CHECK(r1 == extDualWant.size() && std::equal(extDualWant.begin(), extDualWant.end(), rep) && c.suppressPending() == 1);
+    std::vector<uint8_t> rxIn = evCcOther;
+    rxIn.insert(rxIn.end(), evCcExt.begin(), evCcExt.end());
+    rxIn.insert(rxIn.end(), evAdv.begin(), evAdv.end());
+    std::vector<uint8_t> rxWant = evCcOther;
+    rxWant.insert(rxWant.end(), evAdv.begin(), evAdv.end());
+    std::vector<size_t> ones;
+    for (size_t i = 1; i < rxIn.size(); ++i) ones.push_back(i);
+    CHECK(runCtrl(c, rxIn, ones, 2) == rxWant && c.suppressPending() == 0 && c.stats().suppressed == 1);
+    const size_t r2 = c.nextReplay(false, rep, sizeof rep);
+    CHECK(r2 == extDual.size() && std::equal(extDual.begin(), extDual.end(), rep) && c.suppressPending() == 1);
+    const std::vector<uint8_t> evCsExt = {0x04, 0x0f, 0x04, 0x0c, 0x01, 0x41, 0x20};
+    CHECK(runCtrl(c, evCsExt, {3}, 4).empty() && c.suppressPending() == 0 && c.stats().suppressed == 2);
+  }
+
+  // 5. Already-compliant command needs no replay on 0 -> 1, and HCI Reset clears saved & pending state.
+  {
+    H4LeScanClamp c;
+    const std::vector<uint8_t> compliant = {0x01, 0x0b, 0x20, 7, 0x00, 0xc8, 0x00, 0x10, 0x00, 0x00, 0x00};
+    CHECK(runHost(c, compliant, false, {}, nullptr) == compliant);
+    uint8_t rep[H4LeScanClamp::kMaxSaved];
+    CHECK(!c.needsReplay(true) && c.nextReplay(true, rep, sizeof rep) == 0 && c.stats().replays == 0);
+    // Non-compliant followed by host HCI Reset clears saved state.
+    CHECK(runHost(c, legAct, true, {}, nullptr) == legActWant && c.hasSaved() && c.controllerClamped());
+    const std::vector<uint8_t> hciReset = {0x01, 0x03, 0x0c, 0};
+    CHECK(runHost(c, hciReset, true, {}, nullptr) == hciReset && !c.hasSaved() && !c.controllerClamped());
+    // Pending replay cleared (not dropped) by controller HCI Reset Command Complete.
+    CHECK(runHost(c, legAct, false, {}, nullptr) == legAct);
+    CHECK(c.nextReplay(true, rep, sizeof rep) == legActWant.size() && c.suppressPending() == 1);
+    const std::vector<uint8_t> ccReset = {0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00};
+    CHECK(runCtrl(c, ccReset, {4}, 8) == ccReset && c.suppressPending() == 0 && c.stats().suppressed == 0);
+  }
+}
+
 int main()
 {
   testSurveyGates();
@@ -1822,6 +2005,7 @@ int main()
   testEscoHci();
   testWbs();
   testScoSplit();
+  testLeScanClamp();
   testCodec();
   testSetup();
   testSetupReplyDeadline();
