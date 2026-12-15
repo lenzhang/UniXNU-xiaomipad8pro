@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Identical Metal Shading Language version of generate_mipmaps.comp for
 // host-side Apple Metal reference execution against the Direct mock buffers.
+#ifdef __METAL_VERSION__
 #include <metal_stdlib>
 using namespace metal;
+#endif
 
 struct MipmapParams {
     uint src_w;
@@ -144,11 +146,15 @@ static inline float4 load_rgba32f(device const uint* src_words, uint base)
     );
 }
 
+#ifdef __METAL_VERSION__
 kernel void generate_mipmaps(
     device const uint* src_words [[buffer(0)]],
     device uint* dst_words [[buffer(1)]],
     constant MipmapParams& p [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]])
+#else
+static void generate_mipmaps(const uint* src_words, uint* dst_words, const MipmapParams& p, uint2 gid)
+#endif
 {
     uint gx = gid.x;
     uint dy = gid.y;
