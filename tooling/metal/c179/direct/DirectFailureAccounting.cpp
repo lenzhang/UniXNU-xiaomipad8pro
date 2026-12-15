@@ -31,6 +31,7 @@ constexpr const char *kReasonNames[kFailureReasonCount] = {
     "command_buffer_failed",
     "present_failed",
     "device_open_failed",
+    "counter_range_invalid",
 };
 
 static_assert(sizeof(kReasonNames) / sizeof(kReasonNames[0]) == kFailureReasonCount);

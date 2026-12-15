@@ -25,6 +25,7 @@ enum class FailureReason : uint32_t {
     command_buffer_failed,
     present_failed,
     device_open_failed,
+    counter_range_invalid,
     count,
 };
 

@@ -9,11 +9,16 @@ void expectTimestamps(NSData* data, std::initializer_list<uint64_t> expected, co
         require(std::memcmp(data.bytes, expected.begin(), data.length) == 0, reason);
 }
 
+id beginWrite(id samples, NSUInteger index)
+{
+    const auto sendBegin = reinterpret_cast<id (*)(id, SEL, NSUInteger)>(objc_msgSend);
+    return sendBegin(samples, sel_registerName("beginCounterWriteAtIndex:"), index);
+}
+
 id begin(id samples, NSUInteger index, uint64_t fence)
 {
-    const auto beginWrite = reinterpret_cast<id (*)(id, SEL, NSUInteger)>(objc_msgSend);
     const auto bindFence = reinterpret_cast<BOOL (*)(id, SEL, uint64_t)>(objc_msgSend);
-    id write = beginWrite(samples, sel_registerName("beginCounterWriteAtIndex:"), index);
+    id write = beginWrite(samples, index);
     require(write && bindFence(write, sel_registerName("bindCounterFence:"), fence),
             "bind a fresh Direct counter write to its fence");
     return write;
@@ -72,11 +77,25 @@ static void dm46(id<MTLDevice> device, char** argv)
     const auto middle = NSMakeRange(1, 2);
     const auto whole = NSMakeRange(0, 4);
     const auto wrapped = NSMakeRange(NSUIntegerMax - 1, 4);
-    constexpr uint64_t missing = UINT64_MAX;
+    constexpr uint64_t missing = MTLCounterErrorValue;
     expectTimestamps([samples resolveCounterRange:middle], {missing, missing}, "two unsampled legacy slots occupy 16 bytes");
     expectTimestamps([samples resolveCounterRange:NSMakeRange(4, 0)], {}, "empty range at the end of a sample buffer");
     require(![samples resolveCounterRange:wrapped] && ![samples resolveCounterRange:NSMakeRange(3, 2)] &&
             ![samples resolveCounterRange:NSMakeRange(0, NSUIntegerMax / 8 + 1)], "invalid legacy resolve ranges return nil");
+
+    require(!beginWrite(samples, samples.sampleCount), "an out-of-range sample has no write target");
+    auto queue = [device newCommandQueue];
+    auto command = [queue commandBuffer];
+    auto encoder = [command computeCommandEncoder];
+    require(encoder, "create a Direct encoder for the out-of-range sample");
+    [encoder sampleCountersInBuffer:samples atSampleIndex:samples.sampleCount withBarrier:YES];
+    [encoder endEncoding];
+    [command commit];
+    [command waitUntilCompleted];
+    require(command.status == MTLCommandBufferStatusCompleted && !command.error,
+            "an out-of-range sample leaves the command buffer healthy");
+    expectTimestamps([samples resolveCounterRange:whole], {missing, missing, missing, missing},
+                     "a skipped sample leaves the legacy allocation unsampled");
 
     auto first = begin(samples, 1, 1);
     *target(first) = 9;
@@ -150,31 +169,34 @@ static void dm46(id<MTLDevice> device, char** argv)
             [device sizeOfCounterHeapEntry:heap.type] == 8, "heap factory and packed timestamp entry size");
     require(![heap resolveCounterRange:wrapped], "wrapped heap resolve range returns nil");
     expectTimestamps([heap resolveCounterRange:middle], {0, 0}, "two unused heap entries occupy 16 bytes");
+    require(!beginWrite(heap, NSUIntegerMax), "an out-of-range heap sample has no write target");
+    expectTimestamps([heap resolveCounterRange:whole], {0, 0, 0, 0}, "a skipped sample leaves the heap empty");
     complete(begin(heap, 1, 7), 7, 9);
     auto oldHeap = begin(heap, 2, 8);
     auto latestHeap = begin(heap, 2, 9);
     complete(latestHeap, 9, 20);
     *target(oldHeap) = 99;
     require(!retire(oldHeap, 8), "older heap generation retired after its replacement");
-    bool rejectedInvalidation = false;
-    @try {
-        [heap invalidateCounterRange:wrapped];
-    } @catch (NSException* exception) {
-        rejectedInvalidation = [exception.name isEqualToString:NSRangeException];
-    }
-    require(rejectedInvalidation, "wrapped heap invalidation is rejected before affecting any entries");
-    expectTimestamps([heap resolveCounterRange:whole], {0, 9, 20, 0}, "raw heap ticks resolve at their packed offsets");
+    [heap invalidateCounterRange:wrapped];
+    expectTimestamps([heap resolveCounterRange:whole], {0, 9, 20, 0},
+                     "a wholly out-of-range invalidation leaves all heap entries intact");
 
     auto invalidated = begin(heap, 1, 10);
     [heap invalidateCounterRange:NSMakeRange(1, 1)];
     *target(invalidated) = 11;
     require(!retire(invalidated, 10), "invalidation defeats stale retirement");
     expectTimestamps([heap resolveCounterRange:middle], {0, 20}, "invalidating a heap entry leaves its neighbor intact");
-    [heap invalidateCounterRange:NSMakeRange(2, 1)];
-    expectTimestamps([heap resolveCounterRange:middle], {0, 0}, "invalidated heap entries pack to zero");
+
+    complete(begin(heap, 1, 11), 11, 12);
+    auto tail = begin(heap, 3, 12);
+    [heap invalidateCounterRange:NSMakeRange(2, NSUIntegerMax)];
+    *target(tail) = 13;
+    require(!retire(tail, 12), "clamped invalidation defeats stale retirement in the heap tail");
+    expectTimestamps([heap resolveCounterRange:whole], {0, 12, 0, 0},
+                     "an overflowing invalidate range clears only its in-bounds entries");
 
     const auto after = readStats();
     require(after.compute == before.compute && after.renders == before.renders &&
             after.blits == before.blits && after.retired == before.retired && after.legacy == before.legacy,
-            "counter object retirement simulation issued no GPU commands");
+            "counter object retirement simulation and skipped samples issued no GPU commands");
 }
