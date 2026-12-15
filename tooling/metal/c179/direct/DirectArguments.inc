@@ -202,3 +202,89 @@ static void directArgumentResources(native::Engine::Batch::Dispatch& dispatch, N
     }
     dispatch.arguments = std::move(args);
 }
+
+// Residency is additive within one render encoder. Keep the declarations
+// alongside the recorded commands. The render pass takes its own references
+// before submitting the draw list, including any heap-backed image views.
+static char directStageResources;
+static void directRenderArgumentResources(NAMDirectRenderEncoder* encoder)
+{
+    NSArray<NSMutableSet*>* declared = @[[NSMutableSet set], [NSMutableSet set]];
+    objc_setAssociatedObject(encoder, &directStageResources, declared, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [encoder record:^(piano_render_encoder* pass) {
+        NSHashTable* objects = directArgumentObjects();
+        NSArray* snapshot;
+        @synchronized(objects) { snapshot = objects.allObjects; }
+        if (!snapshot.count)
+            return;
+        for (unsigned stage = 0; stage < 2; ++stage) {
+            auto args = std::make_shared<render::ArgumentTextures>();
+            NSSet* residency = declared[stage];
+            for (NAMDirectObject* object in snapshot) {
+                if ([object isKindOfClass:NAMDirectTexture.class]) {
+                    auto* texture = (NAMDirectTexture*)object;
+                    if (![residency containsObject:texture] &&
+                        !(texture.heap && [residency containsObject:texture.heap]))
+                        continue;
+                    if (!texture->layout || !texture->backing)
+                        throw std::invalid_argument("missing indirect render texture storage");
+                    args->images.push_back({[object globalTraceObjectID],
+                        {{render::unwrap(texture->backing.get())}, *texture->layout, {}},
+                        piano_argument_texture_flags(u32(texture.pixelFormat))});
+                } else if ([object isKindOfClass:NAMDirectSampler.class]) {
+                    auto* desc = ((NAMDirectSampler*)object).descriptor;
+                    const auto state = samplerState(desc, desc.lodMinClamp, desc.lodMaxClamp);
+                    tex::SamplerSpec spec{.min_filter = tex::Filter(state.min_filter),
+                        .mag_filter = tex::Filter(state.mag_filter), .mip_filter = tex::MipFilter(state.mip_filter),
+                        .s = tex::AddressMode(state.s), .t = tex::AddressMode(state.t), .r = tex::AddressMode(state.r),
+                        .max_anisotropy = state.max_anisotropy, .depth_compare = tex::Compare(state.depth_compare),
+                        .min_lod = state.min_lod, .max_lod = state.max_lod,
+                        .normalized_coordinates = bool(state.normalized_coordinates)};
+                    const uint32_t word = !desc.normalizedCoordinates | (u32(desc.minFilter) << 1) |
+                        (u32(desc.magFilter) << 2) | (u32(desc.mipFilter) << 3) |
+                        (u32(desc.sAddressMode) << 5) | (u32(desc.tAddressMode) << 8);
+                    args->samplers.push_back({[object globalTraceObjectID], tex::sampler_slot(tex::pack_sampler(spec)), word});
+                }
+            }
+            if (!args->images.empty() || !args->samplers.empty())
+                render::set_argument_textures(pass, stage, std::move(args));
+        }
+    }];
+}
+
+@implementation NAMDirectRenderEncoder (ArgumentBuffers)
+- (void)declareIndirect:(id)resource stages:(MTLRenderStages)stages
+{
+    if ([resource device] != self.device) {
+        [self fail:@"foreign Direct indirect render resource"];
+        return;
+    }
+    NSArray<NSMutableSet*>* declared = objc_getAssociatedObject(self, &directStageResources);
+    if (stages & MTLRenderStageVertex) [declared[0] addObject:resource];
+    if (stages & MTLRenderStageFragment) [declared[1] addObject:resource];
+    [self.commandBuffer retainResource:resource];
+}
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages
+{ [self declareIndirect:resource stages:stages]; }
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage
+{ [self declareIndirect:resource stages:MTLRenderStageVertex | MTLRenderStageFragment]; }
+- (void)useResources:(const id<MTLResource> __unsafe_unretained[])resources count:(NSUInteger)count
+               usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages
+{
+    for (NSUInteger i = 0; i < count; ++i)
+        [self declareIndirect:resources[i] stages:stages];
+}
+- (void)useResources:(const id<MTLResource> __unsafe_unretained[])resources count:(NSUInteger)count usage:(MTLResourceUsage)usage
+{ [self useResources:resources count:count usage:usage stages:MTLRenderStageVertex | MTLRenderStageFragment]; }
+- (void)useHeap:(id<MTLHeap>)heap stages:(MTLRenderStages)stages
+{ [self declareIndirect:heap stages:stages]; }
+- (void)useHeap:(id<MTLHeap>)heap
+{ [self declareIndirect:heap stages:MTLRenderStageVertex | MTLRenderStageFragment]; }
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained[])heaps count:(NSUInteger)count stages:(MTLRenderStages)stages
+{
+    for (NSUInteger i = 0; i < count; ++i)
+        [self declareIndirect:heaps[i] stages:stages];
+}
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained[])heaps count:(NSUInteger)count
+{ [self useHeaps:heaps count:count stages:MTLRenderStageVertex | MTLRenderStageFragment]; }
+@end

@@ -86,6 +86,12 @@ struct SamplerBinding {
     uint32_t runtime_word = 0; // Translator SamplerWord value when requested.
 };
 
+struct ArgumentDescriptor {
+    uint64_t id;
+    tex::TextureDescriptor descriptor;
+    uint32_t flags;
+};
+
 struct StageBindings {
     std::array<GpuRange, 31> buffers;
     std::array<TextureBinding, 16> textures;
@@ -93,11 +99,20 @@ struct StageBindings {
     GpuRange constant_blob;
     uint32_t base_vertex = 0;
     uint32_t base_instance = 0;
+    std::array<std::vector<ArgumentDescriptor>, 2> indirect;
+
 };
 
 struct StageUpload {
     std::vector<uint32_t> data;
     std::vector<tex::TextureDescriptor> descriptors;
+    struct Directory {
+        struct Row { uint64_t id; uint32_t element, flags; };
+        size_t dword;
+        std::vector<Row> rows;
+    };
+    std::vector<Directory> directories;
+    std::vector<uint32_t> null_images;
     uint32_t buffer_mask = 0;
     uint32_t written_buffers = 0;
 };

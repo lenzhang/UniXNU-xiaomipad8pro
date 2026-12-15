@@ -755,12 +755,46 @@ StageUpload DirectGraphicsPipeline::prepare(Program program, const StageBindings
     pack_words(stage.push, GFX_PUSH_START);
     pack_words(stage.arguments, GFX_ARGUMENT_START);
 
+    size_t count = 0;
+    uint32_t stride = 0;
+    for (const auto& resource : stage.resources) {
+        stride += resource.kind == GFX_IMAGE_HEAP || resource.kind == GFX_SAMPLER_HEAP;
+        if (resource.kind != GFX_IMAGE_IDS && resource.kind != GFX_SAMPLER_IDS)
+            continue;
+        const auto kind = unsigned(resource.kind == GFX_SAMPLER_IDS);
+        const size_t dword = (GFX_ID_SLOT + kind) * 4;
+        if (dword + 4 > upload.data.size())
+            continue; // This shader variant eliminated the lookup.
+        const auto& records = bindings.indirect[kind];
+        if (records.size() >= 65536)
+            throw std::length_error("graphics resource directory exceeds the AIR search range");
+        auto& directory = upload.directories.emplace_back();
+        directory.dword = dword;
+        directory.rows.resize(1);
+        for (const auto& record : records)
+            directory.rows.push_back({record.id, uint32_t(directory.rows.size()), record.flags});
+        std::ranges::sort(directory.rows, {}, &StageUpload::Directory::Row::id);
+        count = std::max(count, records.size());
+    }
     if (!native.bindless_tex && !native.bindless_samp)
         return upload;
-    upload.descriptors.resize(stage.descriptors);
+    upload.descriptors.resize(stage.descriptors + count * stride);
     tex::DescriptorTable table(upload.descriptors);
     for (const auto& resource : stage.resources) {
         unsigned slot = resource.heap_index;
+        if (resource.kind == GFX_IMAGE_HEAP || resource.kind == GFX_SAMPLER_HEAP) {
+            const bool sampler = resource.kind == GFX_SAMPLER_HEAP;
+            const auto& records = bindings.indirect[sampler];
+            for (size_t i = 0; i <= count; ++i, slot += stride) {
+                if (i && i <= records.size())
+                    table.set(slot, records[i-1].descriptor);
+                else if (sampler)
+                    table.set(slot, tex::pack_sampler({}));
+                else
+                    upload.null_images.push_back(slot);
+            }
+            continue;
+        }
         if (resource.kind == GFX_TEXTURE || resource.kind == GFX_COMBINED) {
             const auto* descriptor = bindings.textures.at(resource.texture).descriptor;
             if (!descriptor)

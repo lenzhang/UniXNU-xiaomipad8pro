@@ -281,7 +281,30 @@ PreparedStage prepare_stage(const Commands& commands, const RenderPass& pass,
         }
     }
 
+    if (resources.indirect) {
+        for (const auto& image : resources.indirect->images) {
+            tex::TextureDescriptor descriptor;
+            bind_sampled(descriptor, image.texture);
+            binds.indirect[0].push_back({image.id, descriptor, image.flags});
+        }
+        binds.indirect[1] = resources.indirect->samplers;
+    }
     result.upload = pipeline.prepare(program, binds);
+    if (resources.indirect && !result.upload.directories.empty()) {
+        for (const auto& image : resources.indirect->images) {
+            merge_access(result.accesses, commands.access(image.texture.storage, read));
+            for (unsigned j = 0; j < attachments.size(); ++j) {
+                if (!attachments[j])
+                    continue;
+                const auto& target = attachments[j]->backing;
+                if (overlaps_texture(image.texture, range(target.storage)) ||
+                    (target.flags && overlaps_texture(image.texture, range(target.flags->storage)))) {
+                    result.feedback = true;
+                    result.depth_feedback |= j >= 8;
+                }
+            }
+        }
+    }
     for (size_t i = 0; i < resources.textures.size(); ++i) {
         const auto& texture = resources.textures[i];
         if (!texture || std::ranges::find(result.upload.descriptors, textures[i]) == result.upload.descriptors.end())
@@ -648,11 +671,25 @@ public:
         auto& blob = entry.blobs[fragment];
         if (!blob.bytes)
             blob = uploads_.copy(std::as_bytes(pipeline.shaders->constant_blob(stage)), 16);
-        const auto prepared = prepare_stage(commands, pass, *pipeline.shaders, stage,
+        auto prepared = prepare_stage(commands, pass, *pipeline.shaders, stage,
                                             fragment ? draw.fragment : draw.vertex, draw.command, blob, true);
         feedback |= prepared.feedback;
         depth_feedback |= prepared.depth_feedback;
         auto bound = resident;
+        for (const auto& directory : prepared.upload.directories) {
+            const auto buffer = uploads_.copy(std::as_bytes(std::span(directory.rows)), 16);
+            auto* record = prepared.upload.data.data() + directory.dword;
+            record[0] = uint32_t(buffer.iova);
+            record[1] = uint32_t(buffer.iova >> 32);
+            record[2] = uint32_t(buffer.bytes);
+        }
+        if (!prepared.upload.null_images.empty()) {
+            const auto layout = tex::TextureLayout::create({});
+            const auto zeros = uploads_.copy(std::vector<std::byte>(layout.size_bytes()), 4096);
+            const auto neutral = tex::pack_texture(layout, {}, {zeros.iova, zeros.bytes}).sampled;
+            for (const auto slot : prepared.upload.null_images)
+                prepared.upload.descriptors.at(slot) = neutral;
+        }
         const bool copy_parameters = !prepared.indirect_parameters.empty();
         bound.data = uploads_.copy(std::as_bytes(std::span(prepared.upload.data)), 16,
                                    read | (copy_parameters ? write : 0));

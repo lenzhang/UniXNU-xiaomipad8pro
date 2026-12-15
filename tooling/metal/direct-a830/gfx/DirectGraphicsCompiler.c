@@ -56,12 +56,15 @@ lower_resource(nir_builder *b, nir_intrinsic_instr *intr, void *state)
         nir_scalar index = nir_scalar_resolved(intr->src[0].ssa, 0);
         if (!resource || !nir_scalar_is_const(index) || nir_scalar_as_uint(index) ||
             (resource->kind != GFX_BUFFER && resource->kind != GFX_BLOB &&
-             resource->kind != GFX_ARGUMENTS)) {
+             resource->kind != GFX_ARGUMENTS && resource->kind != GFX_IMAGE_IDS &&
+             resource->kind != GFX_SAMPLER_IDS)) {
             lower->unsupported = true;
             return false;
         }
         unsigned slot = resource->kind == GFX_BUFFER ? resource->buffer :
-                        GFX_BLOB_SLOT + (resource->kind == GFX_ARGUMENTS);
+                        resource->kind == GFX_BLOB ? GFX_BLOB_SLOT :
+                        resource->kind == GFX_ARGUMENTS ? GFX_ARGUMENT_SLOT :
+                        GFX_ID_SLOT + (resource->kind == GFX_SAMPLER_IDS);
         b->cursor = nir_before_instr(&intr->instr);
         nir_def_replace(&intr->def, nir_imm_ivec3(b, slot, 0, 0));
         return true;
@@ -103,7 +106,7 @@ lower_data(nir_builder *b, nir_intrinsic_instr *intr, void *state)
         return false;
 
     b->cursor = nir_before_instr(&intr->instr);
-    unsigned slot = GFX_BLOB_SLOT + 1;
+    unsigned slot = GFX_ARGUMENT_SLOT;
     if (!push) {
         nir_scalar index = nir_scalar_resolved(intr->src[store ? 1 : 0].ssa, 0);
         if (!nir_scalar_is_const(index) || nir_scalar_as_uint(index) > slot) {
@@ -113,7 +116,7 @@ lower_data(nir_builder *b, nir_intrinsic_instr *intr, void *state)
         slot = nir_scalar_as_uint(index);
     }
 
-    if (slot == GFX_BLOB_SLOT + 1) {
+    if (slot == GFX_ARGUMENT_SLOT) {
         if (store || query || intr->def.bit_size != 32) {
             lower->unsupported = true;
             return false;
@@ -134,7 +137,7 @@ lower_data(nir_builder *b, nir_intrinsic_instr *intr, void *state)
         return true;
     }
 
-    if (store && (slot == GFX_BLOB_SLOT || !(lower->air->writes & (1u << slot)))) {
+    if (store && (slot >= GFX_BLOB_SLOT || !(lower->air->writes & (1u << slot)))) {
         lower->unsupported = true;
         return false;
     }
@@ -204,10 +207,13 @@ lower_texture(nir_builder *b, nir_instr *instr, void *state)
         const bool sampler = type == nir_tex_src_sampler_deref;
         nir_deref_instr *deref = nir_src_as_deref(tex->src[i].src);
         const struct gfx_air_resource *resource = NULL;
-        if (deref && deref->deref_type == nir_deref_type_var)
-            resource = find_resource(lower->air, deref->var->data.descriptor_set, deref->var->data.binding);
-        if (!resource || (resource->kind != GFX_COMBINED &&
-                          resource->kind != (sampler ? GFX_SAMPLER : GFX_TEXTURE))) {
+        const bool indexed = deref && deref->deref_type == nir_deref_type_array;
+        nir_deref_instr *root = indexed ? nir_deref_instr_parent(deref) : deref;
+        if (root && root->deref_type == nir_deref_type_var)
+            resource = find_resource(lower->air, root->var->data.descriptor_set, root->var->data.binding);
+        const unsigned expected = indexed ? (sampler ? GFX_SAMPLER_HEAP : GFX_IMAGE_HEAP) :
+                                            (sampler ? GFX_SAMPLER : GFX_TEXTURE);
+        if (!resource || (resource->kind != expected && (indexed || resource->kind != GFX_COMBINED))) {
             lower->unsupported = true;
             continue;
         }
@@ -215,7 +221,16 @@ lower_texture(nir_builder *b, nir_instr *instr, void *state)
             xr = (enum gfx_xr_class)(((lower->xr >> (2 * resource->texture)) & 3) |
                                      (((lower->xr >> (32 + resource->texture)) & 1) << 2));
         unsigned slot = resource->heap_index + (sampler && resource->kind == GFX_COMBINED);
-        nir_def *handle = nir_bindless_resource_ir3(b, 32, nir_imm_int(b, slot),
+        nir_def *element = nir_imm_int(b, slot);
+        if (indexed) {
+            unsigned stride = 0;
+            for (size_t j = 0; j < lower->air->resource_count; ++j) {
+                const unsigned kind = lower->air->resources[j].kind;
+                stride += kind == GFX_IMAGE_HEAP || kind == GFX_SAMPLER_HEAP;
+            }
+            element = nir_iadd(b, element, nir_imul_imm(b, nir_u2u32(b, deref->arr.index.ssa), stride));
+        }
+        nir_def *handle = nir_bindless_resource_ir3(b, 32, element,
                                                     .desc_set = lower->heap_set);
         nir_src_rewrite(&tex->src[i].src, handle);
         tex->src[i].src_type = sampler ? nir_tex_src_sampler_handle : nir_tex_src_texture_handle;
@@ -229,7 +244,7 @@ lower_texture(nir_builder *b, nir_instr *instr, void *state)
 }
 
 static bool
-valid_variables(const nir_shader *nir)
+valid_variables(const nir_shader *nir, const struct gfx_air_stage *air)
 {
     nir_foreach_variable_in_shader(var, nir) {
         switch (var->data.mode) {
@@ -240,7 +255,14 @@ valid_variables(const nir_shader *nir)
         case nir_var_mem_constant:
         case nir_var_mem_push_const:
             break;
-        case nir_var_uniform:
+        case nir_var_uniform: {
+            const struct gfx_air_resource *resource =
+                find_resource(air, var->data.descriptor_set, var->data.binding);
+            if (!resource || glsl_type_is_array(var->type) !=
+                (resource->kind == GFX_IMAGE_HEAP || resource->kind == GFX_SAMPLER_HEAP))
+                return false;
+            break;
+        }
         case nir_var_mem_ubo:
         case nir_var_mem_ssbo:
             if (glsl_type_is_array(var->type))
@@ -314,7 +336,7 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
     }
     NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_all,
              &(nir_remove_dead_variables_options){0});
-    if (!valid_variables(nir)) {
+    if (!valid_variables(nir, air)) {
         *error = "graphics SPIR-V uses an unsupported memory or resource mode";
         ralloc_free(nir);
         return NULL;

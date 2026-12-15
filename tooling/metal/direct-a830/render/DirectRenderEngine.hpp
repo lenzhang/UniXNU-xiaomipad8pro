@@ -146,11 +146,18 @@ struct SampledTexelBuffer {
 
 using SampledResource = std::variant<SampledTexture, SampledTexelBuffer>;
 
+struct ArgumentTextures {
+    struct Image { uint64_t id; SampledTexture texture; uint32_t flags; };
+    std::vector<Image> images;
+    std::vector<gfx::ArgumentDescriptor> samplers;
+};
+
 struct StageResources {
     std::array<BufferView, buffer_slots> buffers;
     std::array<std::optional<SampledResource>, 16> textures;
     std::array<std::optional<tex::SamplerSpec>, 16> samplers;
     std::array<uint32_t, 16> sampler_words{};
+    std::shared_ptr<const ArgumentTextures> indirect;
 };
 
 struct DynamicState {

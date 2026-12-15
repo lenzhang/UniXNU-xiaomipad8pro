@@ -11,6 +11,7 @@ use metal2vulkan::{
     metal::{DataType, PixelFormat, VertexFormat, vertex::vk_vertex_format},
     pipeline::{
         BindingSource, BufferForm, BufferKind, ColorAttachmentDescriptor, FunctionDescriptor,
+        HandleClass, ImageAccess, ImageDim,
         PushField, PushLoc, RenderPipeline, RenderPipelineDescriptor, SamplerRef, SlotInterface,
         SpecKey, Stage, StageModule, StageSource, SyntheticBinding, VertexAttributeDescriptor,
         VertexBufferLayoutDescriptor, VertexDescriptor,
@@ -25,6 +26,10 @@ const TEXTURE: u32 = 2;
 const SAMPLER: u32 = 3;
 const COMBINED: u32 = 4;
 const ARGUMENTS: u32 = 5;
+const IMAGE_IDS: u32 = 6;
+const SAMPLER_IDS: u32 = 7;
+const IMAGE_HEAP: u32 = 8;
+const SAMPLER_HEAP: u32 = 9;
 
 #[repr(C)]
 struct Options {
@@ -87,6 +92,10 @@ fn device() -> Result<Device, String> {
     let mut desc = DeviceDescription::new(ApiVersion::V1_2);
     desc.features.extend([
         VkFeature::IndependentBlend,
+        VkFeature::RuntimeDescriptorArray,
+        VkFeature::DescriptorBindingPartiallyBound,
+        VkFeature::DescriptorBindingSampledImageUpdateAfterBind,
+        VkFeature::ShaderSampledImageArrayNonUniformIndexing,
         // Vertex buffer state and bounds are supplied by the direct VFD caller.
         VkFeature::RobustBufferAccess,
         VkFeature::SampleRateShading,
@@ -96,7 +105,15 @@ fn device() -> Result<Device, String> {
         VkFeature::FragmentStoresAndAtomics,
     ]);
     let limits = &mut desc.limits;
-    limits.max_bound_descriptor_sets = 1;
+    limits.max_bound_descriptor_sets = 2;
+    let heap = metal2vulkan::bind::HANDLE_TABLE_CAPACITY;
+    limits.max_descriptor_set_update_after_bind_samplers = heap;
+    limits.max_descriptor_set_update_after_bind_sampled_images = heap;
+    limits.max_per_stage_descriptor_update_after_bind_samplers = heap;
+    limits.max_per_stage_descriptor_update_after_bind_sampled_images = heap;
+    limits.max_descriptor_set_update_after_bind_storage_buffers = 68;
+    limits.max_per_stage_descriptor_update_after_bind_storage_buffers = 34;
+    limits.max_per_stage_update_after_bind_resources = heap;
     limits.max_per_stage_descriptor_storage_buffers = 32;
     limits.max_descriptor_set_storage_buffers = 64;
     limits.max_per_stage_descriptor_uniform_buffers = 32;
@@ -435,7 +452,7 @@ impl<'a> Translation<'a> {
                 if !binding.stages.contains(stage.stage.into()) {
                     continue;
                 }
-                if binding.count != 1 {
+                if binding.count != 1 && !matches!(binding.source, BindingSource::Heap(_)) {
                     return Err(
                         "descriptor arrays require a different graphics binding layout".into(),
                     );
@@ -456,6 +473,16 @@ impl<'a> Translation<'a> {
                 };
                 let mut sampler = None;
                 match binding.source {
+                    BindingSource::Synthetic { binding: SyntheticBinding::HandleTable, .. } =>
+                        resource.kind = IMAGE_IDS,
+                    BindingSource::Synthetic { binding: SyntheticBinding::SamplerTable, .. } =>
+                        resource.kind = SAMPLER_IDS,
+                    BindingSource::Heap(HandleClass::Image(image))
+                        if image.dim == ImageDim::D2 && image.access == ImageAccess::Sampled
+                            && !image.depth_compare && !image.arrayed && !image.multisampled =>
+                        resource.kind = IMAGE_HEAP,
+                    BindingSource::Heap(HandleClass::Sampler { compare: false, .. }) =>
+                        resource.kind = SAMPLER_HEAP,
                     BindingSource::Buffer(slot) => {
                         resource.kind = BUFFER;
                         resource.buffer = slot.index;
@@ -483,7 +510,8 @@ impl<'a> Translation<'a> {
                         resource.texture = texture.index;
                         sampler = Some(sampler_use.sampler);
                     }
-                    BindingSource::SeparateSampler {
+                    BindingSource::HeapSampler { sampler: sampler_use, .. }
+                    | BindingSource::SeparateSampler {
                         sampler: sampler_use,
                         ..
                     } => {
@@ -522,7 +550,7 @@ impl<'a> Translation<'a> {
                 }
                 let count = match resource.kind {
                     COMBINED => 2,
-                    TEXTURE | SAMPLER => 1,
+                    TEXTURE | SAMPLER | IMAGE_HEAP | SAMPLER_HEAP => 1,
                     _ => 0,
                 };
                 if count != 0 {
