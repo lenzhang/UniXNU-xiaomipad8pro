@@ -83,7 +83,8 @@ def main():
     for (protocol, selector), total in ranking:
         status = "unmapped" if protocol == "?" else matrix.get((protocol, selector), "unmapped")
         if args.all or status != "ok":
-            print(protocol, selector, total.calls, status, ",".join(sorted(total.callers)), sep="\t")
+            callers = sorted(total.callers, key=lambda caller: caller[1:-1])
+            print(protocol, selector, total.calls, status, ",".join(callers), sep="\t")
 
 
 if __name__ == "__main__":

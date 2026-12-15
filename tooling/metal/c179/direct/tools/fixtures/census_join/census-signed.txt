@@ -1,0 +1,3 @@
+census -3 call render drawSample: <Preview>
+census +11 call render drawSample: <Toolbar>
+census 4 call render drawSample: <Canvas>
