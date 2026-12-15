@@ -547,6 +547,7 @@ struct sheng_awdl_nodes {
   uint32_t event_count;
   uint32_t event_drops;
   uint32_t serial;
+  uint8_t draining; /* protected by the same lock as event_count */
 };
 
 static inline void sheng_awdl_nodes_init(struct sheng_awdl_nodes *n) {
@@ -638,6 +639,14 @@ static inline void sheng_awdl_nodes_update(struct sheng_awdl_nodes *n, const str
       sheng_awdl_nodes_push(n, SHENG_AWDL_NODE_ABSENT, e->mac, e->rssi);
     }
   }
+}
+
+/* One owner keeps the FIFO across unlocked KPI calls. Other producers leave
+ * their work to that owner, which checks for more events before releasing. */
+static inline int sheng_awdl_nodes_begin_drain(struct sheng_awdl_nodes *n) {
+  if (n->draining || !n->event_count) return 0;
+  n->draining = 1;
+  return 1;
 }
 
 static inline uint32_t sheng_awdl_nodes_take_events(struct sheng_awdl_nodes *n, struct sheng_awdl_node_event *out,

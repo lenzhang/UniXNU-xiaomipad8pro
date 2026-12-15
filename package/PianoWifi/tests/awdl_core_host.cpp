@@ -219,6 +219,16 @@ void testPresenceAndTraffic() {
   sheng_awdl_nodes_update(n, &mk.hw);
   CHECK(sheng_awdl_nodes_take_events(n, ev, 8) == 2 && ev[0].kind == SHENG_AWDL_NODE_PRESENT &&
         ev[1].kind == SHENG_AWDL_NODE_ABSENT);
+  // Pause the ioctl drainer after it dequeues PRESENT. A second thread
+  // must leave ABSENT queued until the owner has finished the first KPI.
+  sheng_awdl_nodes_ppp_done(n, mac, nullptr);
+  CHECK(sheng_awdl_nodes_begin_drain(n));
+  CHECK(sheng_awdl_nodes_take_events(n, ev, 8) == 1 && ev[0].kind == SHENG_AWDL_NODE_PRESENT);
+  sheng_awdl_nodes_clear(n);
+  CHECK(!sheng_awdl_nodes_begin_drain(n) && n->draining);
+  CHECK(sheng_awdl_nodes_take_events(n, ev, 8) == 1 && ev[0].kind == SHENG_AWDL_NODE_ABSENT);
+  n->draining = 0;
+  CHECK(!sheng_awdl_nodes_begin_drain(n));
   std::free(n);
   std::free(st);
 }

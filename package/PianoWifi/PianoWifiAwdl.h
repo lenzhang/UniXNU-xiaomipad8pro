@@ -122,7 +122,7 @@ class PianoWifiAwdl : public IOEthernetController {
   static void dataRx(void *ctx, const uint8_t *eth, size_t len);
   void wakeReader();
   void postEvent(uint32_t code, const void *payload, size_t len);   // the ring record + the async wake
-  void drainNodeEvents();   // ifnet_notice_node_presence/absence outside every lock
+  void drainNodeEvents(bool stopping = false);   // ifnet_notice_node_presence/absence outside every lock
 
  protected:
   bool createWorkLoop() override
@@ -313,7 +313,7 @@ void PianoWifiAwdl::stop(IOService *provider)
     sheng_awdl_nodes_clear(fNodes);
     IOLockUnlock(fLock);
     piano_wifi_awdl_detach(this); // callback barrier, with fLock released
-    drainNodeEvents();            // announce absence for any remaining neighbours before detachInterface
+    drainNodeEvents(true);        // wait for ioctl delivery and finish withdrawals before detachInterface
   }
   if (fInterface) {
     detachInterface(fInterface);
@@ -465,18 +465,28 @@ void PianoWifiAwdl::postEvent(uint32_t code, const void *payload, size_t len)
 }
 
 // IPv6 neighbours: awdl0 carries IFEF_IPV6_ND6ALT, so a peer's fe80:: address is reachable only once the driver announces it.
-void PianoWifiAwdl::drainNodeEvents()
+void PianoWifiAwdl::drainNodeEvents(bool stopping)
 {
   static_assert(AF_LINK == PW_AWDL_AF_LINK, "AF_LINK matches ABI");
   sheng_awdl_node_event ev[8];
-  for (;;) {
-    IOLockLock(fLock);
-    const uint32_t n = sheng_awdl_nodes_take_events(fNodes, ev, 8);
+  IOLockLock(fLock);
+  while (stopping && fNodes->draining)
+    IOLockSleep(fLock, &fNodes->draining, THREAD_UNINT);
+  if ((!stopping && fStopping) || !sheng_awdl_nodes_begin_drain(fNodes)) {
     IOLockUnlock(fLock);
-    if (!n) return;
+    return;
+  }
+  for (;;) {
+    const uint32_t n = sheng_awdl_nodes_take_events(fNodes, ev, 8);
+    if (!n) {
+      fNodes->draining = 0;
+      if (fStopping) IOLockWakeup(fLock, &fNodes->draining, false);
+      IOLockUnlock(fLock);
+      return;
+    }
+    IOLockUnlock(fLock);
     ifnet_t ifp = fInterface ? fInterface->getIfnet() : nullptr;
-    if (!ifp) continue;
-    for (uint32_t i = 0; i < n; i++) {
+    for (uint32_t i = 0; ifp && i < n; i++) {
       struct sockaddr_dl sdl;
       bzero(&sdl, sizeof sdl);
       sdl.sdl_len = sizeof sdl;
@@ -494,6 +504,7 @@ void PianoWifiAwdl::drainNodeEvents()
       }
       ++fNodeEvents;
     }
+    IOLockLock(fLock);
   }
 }
 
