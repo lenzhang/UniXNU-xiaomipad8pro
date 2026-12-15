@@ -18,6 +18,9 @@ struct DirectSpan {
     uint8_t aspectMask; // Packed D24S8 only: depth is bit 0, stencil is bit 1.
     tex::Bounds plane, flags;
     tex::LocatedSubresource located;
+    // Data range end as clamped to the backing. Multi-layer ranges clamp to it
+    // so every addressable layer stays inside the DMA bound.
+    uint64_t backingEnd;
 };
 
 static tex::TextureView directRootView(NAMDirectTexture* texture, const tex::TextureLayout& root)
@@ -129,7 +132,7 @@ static DirectSpan directSpan(NAMDirectTexture* texture, NSUInteger level, NSUInt
         located.flags, located.flagBytes, flagStride, located.pitch, located.flagPitch};
     const uint8_t mask = packed ? (aspect == tex::Aspect::depth ? 1 : aspect == tex::Aspect::stencil ? 2 : 3) : 0;
     return {std::move(backing), sub, identity, allocationOffset, owner, &root, view, format, aspect,
-            mask, owned, flags, located};
+            mask, owned, flags, located, end};
 }
 
 [[maybe_unused]] static tex::Footprint directFootprint(NAMDirectTexture* texture, const DirectSpan& span,
