@@ -482,6 +482,33 @@ void verify_transfers(const Pass& pass, const Plan& plan, const Execution& execu
 
 void packets()
 {
+    // A masked generic clear into GMEM must restore the untouched aspect first.
+    for (uint8_t mask : {1, 2, 3}) {
+        Pass packed{.width = 64, .height = 32};
+        packed.depth = Attachment{.format = Format::Depth24Stencil8, .load = LoadAction::Clear,
+            .store = StoreAction::Store, .backing = {{base, 8192}, 256, 8192, true},
+            .clear = {0x6a800000}, .clear_mask = mask};
+        const auto encoded = build(packed, {});
+        check(encoded.error == BuildError::None, "build combined depth/stencil clear");
+        std::span<const uint32_t> words(encoded.words);
+        Packet packet;
+        unsigned loads = 0, clears = 0, stores = 0;
+        while (!words.empty()) {
+            check(read_packet(words, packet), "decode packed depth clear");
+            if (!packet.register_write || packet.id != REG_A6XX_RB_RESOLVE_OPERATION) continue;
+            const uint32_t word = packet.payload[0];
+            const auto op = word & A6XX_RB_RESOLVE_OPERATION_TYPE__MASK;
+            if (op == A6XX_RB_RESOLVE_OPERATION_TYPE(BLIT_EVENT_LOAD)) ++loads;
+            if (op == A6XX_RB_RESOLVE_OPERATION_TYPE(BLIT_EVENT_STORE)) ++stores;
+            if (op == A6XX_RB_RESOLVE_OPERATION_TYPE(BLIT_EVENT_CLEAR)) {
+                check(loads == unsigned(mask != 3) && !stores, "load before partial clear only");
+                check((word & A6XX_RB_RESOLVE_OPERATION_CLEAR_MASK__MASK) ==
+                       A6XX_RB_RESOLVE_OPERATION_CLEAR_MASK(mask), "packed depth/stencil mask");
+                ++clears;
+            }
+        }
+        check(clears == 1 && stores == 1, "clear then store packed depth/stencil");
+    }
     const auto pass = fixture();
     const auto bindings = resources();
     const auto stream = build(pass, bindings);

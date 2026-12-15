@@ -199,7 +199,7 @@ bool bandwidth_prefers_sysmem(const Pass& pass, Rect r)
         if (!att->backing.range.iova && !uses_backing(*att) && !resolves(att->store))
             return false;
         const uint32_t cpp = format_info(att->format).cpp;
-        if (att->load == LoadAction::Load)
+        if (att->load == LoadAction::Load || preserve_aspect(*att))
             gmem += cpp * pass.samples;
         if (stores(att->store))
             gmem += cpp * pass.samples;

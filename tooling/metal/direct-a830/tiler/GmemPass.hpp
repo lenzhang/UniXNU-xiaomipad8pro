@@ -49,9 +49,17 @@ constexpr bool stores(StoreAction action)
     return action == StoreAction::Store || action == StoreAction::StoreAndMultisampleResolve;
 }
 
+// tu_clear_blit.cc aspect_write_mask_generic_clear selects the two
+// components of Z24S8, even though the payload occupies four bytes.
+constexpr bool preserve_aspect(const Attachment& att)
+{
+    return att.format == Format::Depth24Stencil8 && att.load == LoadAction::Clear &&
+           att.backing.range.iova && (att.clear_mask & 3) != 3;
+}
+
 constexpr bool uses_backing(const Attachment& att)
 {
-    return att.load == LoadAction::Load || stores(att.store);
+    return att.load == LoadAction::Load || preserve_aspect(att) || stores(att.store);
 }
 
 inline Rect area(const Pass& pass)

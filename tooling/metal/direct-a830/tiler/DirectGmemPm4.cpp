@@ -457,6 +457,11 @@ void transfer_tile(Writer& out, const Pass& pass, const Plan& plan, Rect region,
             const auto& plane = plan.planes[id];
             if (load) {
                 const bool clear = att->load == LoadAction::Clear;
+                if (preserve_aspect(*att)) {
+                    blit_window(out, region, true);
+                    transfer(out, *att, id, plane, layer, pass.samples, BLIT_EVENT_LOAD, att->backing, pass.samples);
+                    blit_window(out, region, false);
+                }
                 Surface clear_surface{};
                 clear_surface.tiled = id >= depth_id;
                 transfer(out, *att, id, plane, layer, pass.samples,

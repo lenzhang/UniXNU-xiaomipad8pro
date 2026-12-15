@@ -158,7 +158,9 @@ std::vector<Access> attachment_accesses(const Commands& commands, const RenderPa
         using L = tiler::LoadAction;
         using namespace tiler::pass_detail;
         if (attachment->backing.storage.buffer) {
-            const bool reads = attachment->load == L::Load || (!gmem && has_draws);
+            const bool partial = attachment->format == rop::PixelFormat::Depth24Unorm_Stencil8 &&
+                                 attachment->load == L::Clear && (attachment->clear_mask & 3) != 3;
+            const bool reads = partial || attachment->load == L::Load || (!gmem && has_draws);
             const bool writes = stores(attachment->store) ||
                 (!gmem && (has_draws || attachment->load == L::Clear));
             if (reads || writes) {
