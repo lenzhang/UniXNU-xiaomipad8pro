@@ -53,9 +53,18 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoWifi "$P/PianoWifi.cpp" "$D/t
 # thread's entry, the function-pointer targets of the I/O tables, the hooks and en0's callbacks included (an over-estimate).
 IND=spmiRd,spmiWr,spmiDelay,hwRead,hwWrite,hwUdelay,hwMsleep,hwNow,hwVoteLock,hwVrm,hwPmic,hwStep,barRd,barWr,chipIoRead,chipIoWrite
 IND=$IND,linkNote,publishRegulatory,staNote,staReport,staHook,wlfwClaim,wlfwSendMessage,wlfwFileSize,wlfwFileRead,wlfwMemory,wlfwRegion,wlfwStepNote,wlfwEventNote
-IND=$IND,lockCountryTransport,piano_wifi_assoc_regulatory_end,macModeNote
+IND=$IND,lockCountryTransport,piano_wifi_assoc_regulatory_end,macModeNote,awdlBegin
 for entry in __ZN9PianoWifi6threadEPvi __ZN9PianoWifi10stopThreadEPvi __ZN9PianoWifi10parkThreadEPvi deferPrinter portSend haltWatch; do
   python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoWifi.o" "$entry" --max 6144 --brief --indirect "$IND" >&2
+done
+# Keep the direct ladder chain and all discovery entries under 4 KiB. The older all-to-all indirect check
+# above includes unrelated paths (e.g. SPMI reads calling staHook) and keeps its original 6 KiB ceiling.
+python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoWifi.o" __ZN9PianoWifi6threadEPvi --max 4096 --brief >&2
+for entry in awdlTurn awdlPollMo awdlEnd staHook AwdlEngine piano_wifi_awdl_; do
+  python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoWifi.o" "$entry" --max 4096 --brief --indirect "$IND" >&2
+done
+for obj in nw_awdl_proto nw_p2p_awdl; do
+  python3 "$D/tooling/k27/check-kext-stack.py" "$O/$obj.o" _nw_ --max 4096 --brief >&2
 done
 # PianoA830's locks, NativeUfs's partition reader and PianoPower's ADSP timestamp are resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_rpmh_drv2_owner \

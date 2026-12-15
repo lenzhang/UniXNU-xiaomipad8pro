@@ -3391,6 +3391,7 @@ struct TransportStorage {
   HttRx htt;
   ScanList bgScanList;
   NetQueue txQueue;
+  StaEnv joinEnv;  // ladder-only, off the stack across all nested level 7 and discovery callbacks
 };
 TransportStorage *gTransport;
 bool gHttPlanned;
@@ -8729,7 +8730,8 @@ int level7(IOService *owner)
   o.holdMs = gArgs.l7hold;
   o.rescans = gArgs.l7scans;
   o.scanWaitMs = gArgs.scanWaitMs;
-  StaEnv env;
+  auto &env = gTransport->joinEnv;
+  renew(env);
   env.ownMac = gLink.vdevMac;
   env.scan = &gLink.scan;
   if (gArgs.sleepScans) env.scanTimeNs = scanTimeNs;
