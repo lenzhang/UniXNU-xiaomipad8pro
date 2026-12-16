@@ -40,6 +40,8 @@ struct MemoryFixture {
     bool sparse_pageable=false;  // Capacity tests walk PAs without touching stored contents.
     bool allocation_fail=false,prepare_fail=false,complete_fail=false,metadata_fail=false,purgeable_fail=false;
     bool write_protected_imports=false;   /* user ranges that can only be pinned for reading: prepare() of a writable one reports KERN_PROTECTION_FAILURE */
+    IODirection persistent_import_fail_direction=0;
+    struct TaskRange {task_t task=nullptr;uint64_t address=0,physical=0;} task_range;
     bool null_mapping=false,unaligned_mapping=false,wrong_length=false;
     unsigned cache_fail_call=0;
     uint64_t next_physical=0x30000000;
@@ -216,16 +218,39 @@ public:
 };
 /* A user range pinned with withAddressRange/prepare: pages at a fixed physical stride (every other page), so imports are scattered. */
 class IOMemoryDescriptor {
+    task_t task_=nullptr;
+    bool wired_=false;
+    bool tracksTaskRange() const {return task_==fixture.task_range.task && address==fixture.task_range.address;}
 public:
     uint64_t address=0,bytes=0,physical_base=0;unsigned options=0;
     static IOMemoryDescriptor *withAddressRange(uint64_t address,uint64_t bytes,unsigned options,task_t task) {
         if(!task || task==kernel_task || !(options&kIOMemoryMapperNone))std::abort();
         if(fixture.allocation_fail)return nullptr;
-        auto *d=new IOMemoryDescriptor;d->options=options;d->address=address;d->bytes=bytes;d->physical_base=fixture.next_physical;
+        if((options&kIOMemoryPersistent) && fixture.persistent_import_fail_direction &&
+            (options&kIODirectionInOut)==fixture.persistent_import_fail_direction)
+            return nullptr;
+        auto *d=new IOMemoryDescriptor;d->task_=task;d->options=options;d->address=address;d->bytes=bytes;
+        d->physical_base=d->tracksTaskRange()?fixture.task_range.physical:fixture.next_physical;
         fixture.next_physical+=2*bytes+0x10000;++fixture.imported;++fixture.imports_live;return d;
     }
-    IOReturn prepare() {++fixture.prepared;if(fixture.write_protected_imports && (options&1))return 2;return fixture.prepare_fail?kIOReturnIOError:kIOReturnSuccess;}
-    IOReturn complete() {++fixture.completed;return fixture.complete_fail?kIOReturnIOError:kIOReturnSuccess;}
+    IOReturn prepare() {
+        ++fixture.prepared;
+        if(fixture.write_protected_imports && (options&1))return 2;
+        if(fixture.prepare_fail)return kIOReturnIOError;
+        // A new wire resolves the current task mapping unless a named entry already holds the backing.
+        if(!wired_ && !(options&kIOMemoryPersistent) && tracksTaskRange()) {
+            if(!fixture.task_range.physical)return kIOReturnIOError;
+            physical_base=fixture.task_range.physical;
+        }
+        wired_=true;
+        return kIOReturnSuccess;
+    }
+    IOReturn complete() {
+        ++fixture.completed;
+        if(fixture.complete_fail)return kIOReturnIOError;
+        wired_=false;
+        return kIOReturnSuccess;
+    }
     void release() {--fixture.imports_live;delete this;}
     uint64_t getLength() {return bytes;}
     uint64_t getPhysicalSegment(size_t offset,size_t *length,unsigned options) {

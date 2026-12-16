@@ -506,11 +506,12 @@ failed:
  * the import), and the object then lives on until the import completes instead of being torn down under a wired UPL (int-233..235: the render
  * thread stuck in vm_deallocate). A range no memory entry can be made of is imported as before; [0] counts the persistent imports, [1] those. */
 extern "C" {volatile uint32_t native_adreno_import_persistent[2];}
-static IOMemoryDescriptor *importRange(uint64_t address,size_t bytes,IODirection direction,void *task)
+static IOMemoryDescriptor *importRange(uint64_t address,size_t bytes,IODirection direction,void *task,bool &persistent)
 {
     const IOOptionBits options=static_cast<IOOptionBits>(direction)|static_cast<IOOptionBits>(kIOMemoryMapperNone);
     IOMemoryDescriptor *range=IOMemoryDescriptor::withAddressRange(address,bytes,options|kIOMemoryPersistent,static_cast<task_t>(task));
-    if(range) {native_adreno_import_persistent[0]=native_adreno_import_persistent[0]+1;return range;}
+    persistent=range!=nullptr;
+    if(persistent) {native_adreno_import_persistent[0]=native_adreno_import_persistent[0]+1;return range;}
     range=IOMemoryDescriptor::withAddressRange(address,bytes,options,static_cast<task_t>(task));
     if(range)native_adreno_import_persistent[1]=native_adreno_import_persistent[1]+1;
     return range;
@@ -531,7 +532,8 @@ IOReturn NativeAdrenoMemory::importTask(void *task,uint64_t address,size_t bytes
     IOReturn status=NativeAdrenoQueryCpu4K(&cpu);
     if(status!=kIOReturnSuccess) {failure_={"import-cpu-abi",status};return status;}
     const uint64_t limit=UINT64_C(1)<<bits;
-    imported_=importRange(address,bytes,kIODirectionInOut,task);
+    bool persistent=false;
+    imported_=importRange(address,bytes,kIODirectionInOut,task,persistent);
     native_adreno_import_stage=14;
     failure_={"import-descriptor-create",kIOReturnNoMemory};
     if(!imported_)return kIOReturnNoMemory;
@@ -542,14 +544,14 @@ IOReturn NativeAdrenoMemory::importTask(void *task,uint64_t address,size_t bytes
         /* Read-only memory of the owner (a mapped file, constant data): cannot be pinned for writing. Pin it for reading only; the GPU then maps it
          * read-only. Metal's no-copy buffers over such memory are only ever read by shaders. */
         imported_->release();imported_=nullptr;
-        imported_=importRange(address,bytes,kIODirectionOut,task);
+        imported_=importRange(address,bytes,kIODirectionOut,task,persistent);
         if(!imported_) {failure_={"import-readonly-descriptor",kIOReturnNoMemory};return kIOReturnNoMemory;}
         failure_.stage="import-readonly-prepare";
         status=imported_->prepare();
         if(status==kIOReturnSuccess)read_only_=true;
     }
     if(status!=kIOReturnSuccess) {failure_.status=status;imported_->release();imported_=nullptr;return status;}
-    prepared_=true;bytes_=bytes;
+    prepared_=true;bytes_=bytes;persistent_import_=persistent;
     status=kIOReturnUnsupported;
     native_adreno_import_stage=16;
     failure_.stage="import-layout";
@@ -653,8 +655,7 @@ IOReturn NativeAdrenoMemory::completeUser()
 
 IOReturn NativeAdrenoMemory::walkUserSpans(uint64_t limit)
 {
-    if(imported_) {   /* The task import's own walk, as importTask laid the spans out: page by page over the descriptor, contiguous
-                      * segments coalesced. A resume re-walks the same physical segments, so the remapped leaves are identical. */
+    if(imported_) {   /* Revalidate the retained VM object's pages before remapping, coalescing contiguous segments as in importTask. */
         if(imported_->getLength()!=bytes_)return kIOReturnUnsupported;
         for(size_t offset=0;offset<bytes_;offset+=4096) {
             IOByteCount length=0;
@@ -808,7 +809,7 @@ IOReturn NativeAdrenoMemory::release()
             if(status!=kIOReturnSuccess) {quarantined_=true;return status;}
             prepared_=false;
         }
-        imported_->release();imported_=nullptr;
+        imported_->release();imported_=nullptr;persistent_import_=false;
     }
     /* The presenter's descriptor of a device import was never retained or wired: only the spans go. */
     if(device_) {device_=false;prepared_=false;}

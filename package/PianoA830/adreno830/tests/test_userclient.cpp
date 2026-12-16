@@ -471,6 +471,48 @@ static void importParkCycles()
     CHECK(afterFree.peak_imports==2 && afterFree.peak_import_bytes==2*page+0x2000);
     CHECK(afterFree.peak_resident_bytes==2*page+0x2000);
 #endif
+    // Reclaim eligibility follows the final descriptor, including when the read-only retry changes persistence.
+    const struct {IODirection failDirection;bool readOnly,persistent;} cases[]={
+        {kIODirectionInOut,false,false},{kIODirectionOut,true,false},{kIODirectionInOut,true,true}};
+    for(const auto &[failDirection,readOnly,persistent]:cases) {
+        constexpr uint64_t original=0x51000000,replacement=0x52000000;
+        fixture.task_range={task,request.address,original};
+        fixture.persistent_import_fail_direction=failDirection;
+        fixture.write_protected_imports=readOnly;
+        CHECK(!client.importBo(&request,task,&imported) && imported.handle);
+        fixture.persistent_import_fail_direction=0;
+        fixture.write_protected_imports=false;
+        auto *memory=client.memoryOf(imported.handle);
+        CHECK(memory && memory->readOnly()==readOnly && memory->spanCount()==2 && memory->spans()[0].physical==original);
+        map.handle=imported.handle;
+        CHECK(!client.mapBo(&map,&mapped));
+        const auto originalLeaf=vm.pagedLeaf(iova),originalSecondLeaf=vm.pagedLeaf(iova+page);
+        CHECK(originalLeaf && originalSecondLeaf);
+        const auto prepared=fixture.prepared,completed=fixture.completed;
+        client.reclaim(false);
+        CHECK(memory->parked()==persistent && fixture.completed==completed+persistent);
+        CHECK(vm.pagedLeaf(iova)==(persistent?0:originalLeaf));
+
+        fixture.task_range.physical=0;  // Owner unmaps while the BO is alive.
+        client.reclaim(false);
+        fixture.task_range.physical=replacement;
+        NativeAdrenoAbiSubmit job{};
+        job.buffer_count=1;
+        job.buffers[0]={imported.handle,iova,16};
+        NativeAdrenoAbiSubmitReply reply{};
+        CHECK(!client.submit(&job,&reply,&clock));
+        CHECK(vm.pagedLeaf(iova)==originalLeaf && vm.pagedLeaf(iova+page)==originalSecondLeaf);
+        CHECK(memory->spanCount()==2 && memory->spans()[0].physical==original);
+        CHECK(!memory->parked() && fixture.prepared==prepared+persistent && fixture.completed==completed+persistent);
+        fences[1]=reply.fence;
+        fences[0]=ring.writeIndex();
+        CHECK(!submit.retireCompleted());
+        freeImported.handle=imported.handle;
+        CHECK(!client.freeBo(&freeImported) && fixture.completed==completed+persistent+1);
+        fixture.task_range={};
+    }
+    CHECK(fixture.imports_live==beforeLive);
+    std::puts("PASS: fallback task imports keep their original GPU backing through reclaim and owner remap, including read-only retry");
     CHECK(!model.violations && !model.aborts && client.liveObjects()==0);
     CHECK(!client.releaseAll(&clock,0));   /* releaseAll frees what is left and closes: the park/free bookkeeping is balanced */
     CHECK(!submit.detach());

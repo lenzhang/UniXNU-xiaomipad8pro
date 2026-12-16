@@ -132,7 +132,7 @@ IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *,size
 class NativeAdrenoMemory final {
     IOBufferMemoryDescriptor *descriptor_=nullptr;
     IOMemoryDescriptor *imported_=nullptr;
-    bool read_only_=false,device_=false,live_import_=false;
+    bool read_only_=false,device_=false,live_import_=false,persistent_import_=false;
     bool unmapped_=false,accounted_=false;
     NativeAdrenoMemoryFailure failure_{};
     IOReturn allocateBacking(size_t,unsigned,bool,size_t,bool,bool,const uint32_t *cancel=nullptr,void *client=nullptr);
@@ -182,9 +182,9 @@ public:
     static NativeAdrenoBackingTotals backingTotals();
     NativeAdrenoMemoryFailure lastFailure() const {return failure_;}
     bool unmapped() const {return unmapped_;}
-    /* A task import (imported_ without device_) parks like an own BO when idle: its pages are wired by prepare() and go back with
-     * complete(). A scanout import (device_) never parks: the GPU writes it non-cacheable and the presenter's device reference holds it. */
-    bool parkable() const {return (unmapped_ || (imported_ && !device_)) && prepared_ && !quarantined_ && !display_lease_.held();}
+    /* A persistent task import retains its VM object across complete()/prepare(). A fallback import stays wired because a new
+     * prepare() would resolve the current task VA. Only own unmapped BOs and persistent task imports park. */
+    bool parkable() const {return (unmapped_ || persistent_import_) && prepared_ && !quarantined_ && !display_lease_.held();}
     bool parked() const {return (unmapped_ || imported_) && !prepared_ && !quarantined_ && !volatileBacking();}
     bool volatileBacking() const {return volatile_;}
     IOReturn park();
@@ -197,7 +197,7 @@ public:
     static void setKopt(uint32_t bits);
     static void setPhysicalSpanMaintenance(NativeAdrenoPhysicalSpanMaintenance);
     static bool physicalSpanMaintenanceEnabled();
-    /* Pins bytes at address in task (a user task's own pages) instead of allocating; prepare() wires them until release().
+    /* Pins bytes at address in task (a user task's own pages) instead of allocating; prepare() wires them until park() or release().
      * There is no kernel mapping: the owner keeps its CPU mapping and does its own cache maintenance around GPU use, so
      * publishForDevice/acquireDeviceWrites have nothing to do for this object. Spans and PA bounds are checked as for allocate. */
     IOReturn importTask(void *task,uint64_t address,size_t bytes,unsigned output_bits,size_t byte_budget);
