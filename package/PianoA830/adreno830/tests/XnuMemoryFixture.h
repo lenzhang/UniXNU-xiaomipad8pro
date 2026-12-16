@@ -34,6 +34,7 @@ constexpr IOReturn kKernInvalidArgument=4;
 /* ScatterUnlessContiguous: what the tablet does, one physical page per span unless the caller asked for contiguous memory. */
 enum SegmentMode {Contiguous,Scattered,ZeroPhysical,UnalignedPhysical,ShortSegment,HighPhysical,Paired,ScatterUnlessContiguous};
 class IOBufferMemoryDescriptor;
+class IOMemoryDescriptor;
 struct MemoryFixture {
     unsigned created=0,prepared=0,completed=0,released=0,cache_calls=0,segment_calls=0;
     unsigned allocation_fail_count=0;
@@ -67,6 +68,7 @@ struct MemoryFixture {
     bool entries_not_purgeable=false;
     unsigned task_references=0,task_deallocates=0;
     std::vector<IOBufferMemoryDescriptor *> live;
+    std::vector<IOMemoryDescriptor *> import_descriptors;
     std::vector<void *> metadata;
     std::vector<unsigned> cache_operations;
 };
@@ -231,7 +233,8 @@ public:
             return nullptr;
         auto *d=new IOMemoryDescriptor;d->task_=task;d->options=options;d->address=address;d->bytes=bytes;
         d->physical_base=d->tracksTaskRange()?fixture.task_range.physical:fixture.next_physical;
-        fixture.next_physical+=2*bytes+0x10000;++fixture.imported;++fixture.imports_live;return d;
+        fixture.next_physical+=2*bytes+0x10000;
+        fixture.import_descriptors.push_back(d);++fixture.imported;++fixture.imports_live;return d;
     }
     IOReturn prepare() {
         ++fixture.prepared;
@@ -251,7 +254,11 @@ public:
         wired_=false;
         return kIOReturnSuccess;
     }
-    void release() {--fixture.imports_live;delete this;}
+    void release() {
+        const auto at=std::find(fixture.import_descriptors.begin(),fixture.import_descriptors.end(),this);
+        if(at==fixture.import_descriptors.end())std::abort();
+        fixture.import_descriptors.erase(at);--fixture.imports_live;delete this;
+    }
     uint64_t getLength() {return bytes;}
     uint64_t getPhysicalSegment(size_t offset,size_t *length,unsigned options) {
         if((offset&4095) || offset>=bytes || options!=kIOMemoryMapperNone)std::abort();

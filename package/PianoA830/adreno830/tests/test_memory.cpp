@@ -22,11 +22,12 @@ IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoC
     return fixture.cache_calls==fixture.cache_fail_call?kIOReturnIOError:kIOReturnSuccess;
 }
 static void reset()
-{CHECK(fixture.live.empty() && fixture.metadata.empty());fixture=MemoryFixture{};}
+{CHECK(fixture.live.empty() && fixture.import_descriptors.empty() && fixture.metadata.empty());fixture=MemoryFixture{};}
 /* Host fixture teardown only. This is not a production reset/release path. */
 static void discardFixtureAfterQuarantine()
 {
     while(!fixture.live.empty())fixture.live.back()->release();
+    while(!fixture.import_descriptors.empty())fixture.import_descriptors.back()->release();
     while(!fixture.metadata.empty())fixtureMetadataFree(fixture.metadata.back());
     reset();
 }
@@ -409,6 +410,38 @@ static void importParkCycle()
         "cycles leave no drift, release after park zeroes the live imports");
 }
 
+static void importResumeWalkFailure()
+{
+    constexpr size_t bytes=2*4096;
+    for(bool failComplete:{false,true}) {
+        reset();
+        const auto before=NativeAdrenoMemory::backingTotals();
+        // The first page fits in 32 bits, the second does not. A 32-bit resume leaves a partial walk to roll back.
+        fixture.next_physical=UINT64_C(0xfffff000);
+        NativeAdrenoMemory memory;
+        CHECK(memory.importTask(reinterpret_cast<void *>(2),0x20000000,bytes,36,bytes)==kIOReturnSuccess);
+        CHECK(memory.park()==kIOReturnSuccess && memory.parked());
+        fixture.complete_fail=failComplete;
+        const auto segments=fixture.segment_calls;
+        CHECK(memory.resume(32)==kIOReturnUnsupported && !memory.spanCount());
+        CHECK(fixture.prepared==2 && fixture.completed==2 && fixture.segment_calls==segments+2);
+        CHECK(fixture.imports_live==1 && NativeAdrenoMemory::backingTotals().imports==before.imports+bytes);
+        if(failComplete) {
+            CHECK(memory.quarantined() && !memory.parked());
+            CHECK(memory.resume(36)==kIOReturnNotReady && memory.holdForDevice()==kIOReturnNotReady);
+            CHECK(memory.release()==kIOReturnBusy && memory.backed());
+            CHECK(fixture.prepared==2 && fixture.completed==2 && fixture.imports_live==1);
+            discardFixtureAfterQuarantine();
+        } else {
+            CHECK(!memory.quarantined() && memory.parked());
+            CHECK(memory.resume(36)==kIOReturnSuccess && memory.spanCount()==2);
+            CHECK(memory.release()==kIOReturnSuccess && !fixture.imports_live);
+            CHECK(fixture.prepared==3 && fixture.completed==3 && NativeAdrenoMemory::backingTotals().imports==before.imports);
+        }
+    }
+    std::puts("PASS: import resume walk failure rolls back or quarantines the descriptor when complete fails");
+}
+
 static void pageableLifecycle()
 {
     reset();
@@ -485,6 +518,7 @@ int main()
     pageableLifecycle();importParkCycle();unmappedBacking();importFailureStages();physicalBatchDispatch();
     auto profiles=successes(),failure_controls=failures(),argument_controls=arguments();reset();
     const unsigned scanout=scanoutImports(),runs=maintenanceRuns();
+    importResumeWalkFailure();  // Run last because quarantine intentionally retains the driver's import accounting.
     std::printf("PASS: %u scanout/device-import controls and %u cache maintenance run controls\n",scanout,runs);
     std::printf("PASS: %u allocation profiles, %u allocation/cache/lifetime failure controls, %u argument/CPU refusal controls\n",profiles,failure_controls,argument_controls);
     std::puts("Host IOKit doubles only; no real kernel allocation, physical provenance, cache/DMA, SMMU, GPU or fence qualification");

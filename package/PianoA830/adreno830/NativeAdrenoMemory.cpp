@@ -710,13 +710,17 @@ IOReturn NativeAdrenoMemory::resume(unsigned bits,const uint32_t *cancel)
     if(quarantined_ || volatileBacking())return kIOReturnNotReady;
     if(!parked())return prepared_?kIOReturnSuccess:kIOReturnNotReady;
     if(!outputWidth(bits))return kIOReturnBadArgument;
-    if(imported_) {   /* Rewire the task's pages and re-walk them; a failed walk gives the wiring back at once. */
+    if(imported_) {
         const IOReturn status=imported_->prepare();
         if(status)return status;
-        const IOReturn walked=walkUserSpans(UINT64_C(1)<<bits);
-        if(walked) {(void)imported_->complete();span_count_=0;return walked;}
         prepared_=true;
-        return kIOReturnSuccess;
+        const IOReturn walked=walkUserSpans(UINT64_C(1)<<bits);
+        if(walked) {
+            if(imported_->complete())quarantine();
+            else prepared_=false;
+            span_count_=0;
+        }
+        return walked;
     }
     IOBufferMemoryDescriptor **list=parts_?parts_:&descriptor_;
     const unsigned count=parts_?part_count_:1;
