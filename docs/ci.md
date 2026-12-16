@@ -83,9 +83,13 @@ The suite covers the tier allocator, paged SMMU, PM4 submission, HFI votes and r
 It runs the SHA-256 test vectors and synthetic firmware tests. Validating stock gen80000 images locally requires
 the stock images and the matching pin file, supplied to the runner with `--firmware` and `--pins`. The suite skips
 `test_a830regs`, whose comparison needs the unpublished Mesa register export under `docs/inputs/regs`, and the
-kernel-object check, which needs a built UniXNU tree. The standalone register-header checks still run. Two timing tests run
-only locally: `test_a830fence` (a sliced wait of at least 40 ms) and `test_p1wire` (a parallel wiring speedup), which a loaded
-3-core hosted runner cannot guarantee. [Adreno830 CI wrapper](../scripts/ci/adreno830-host.py)
+kernel-object check, which needs a built UniXNU tree. The standalone register-header checks still run.
+`test_a830fence` and `test_p1wire` run in CI like every other test. They used to be local-only, because a sliced wait of
+at least 40 ms and a parallel wiring speedup are wall-clock figures a loaded runner trips; neither asserts one now.
+`test_a830fence` keeps its 40 ms floor (a timeout returns only once `now >= deadline`, so load only overshoots it) and
+bounds the slice count from both sides with the product's own constants; its thread handshakes poll to a monotonic
+deadline instead of running a fixed number of sleeps. `test_p1wire` proves parallel wiring with a high-water mark of
+concurrently live `prepare()` calls and prints its split/serial ratio as information only. [Adreno830 CI wrapper](../scripts/ci/adreno830-host.py)
 
 Locally: `python3 scripts/ci/privacy-scan.py [--diff BASE]`, `python3 scripts/ci/self-tests.py [--list] [--only SUBSTR]`,
 `python3 scripts/fetch-pins.py --verify`. To repeat the Adreno830 fetch and suite on a Mac with Xcode:
