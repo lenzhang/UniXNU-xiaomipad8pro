@@ -515,6 +515,111 @@ static unsigned chunkedBacking()
     return controls;
 }
 
+/* Review P1 (smmu-64k, NativeAdrenoMemory.cpp allocateChunks): the shared chunk budget is RESERVED with a
+ * compare/exchange before the first chunk is taken, instead of read and added after every chunk is wired and
+ * published. These four cover the reservation: interleaved admission under threads (the total never passes the
+ * budget and the rest falls to the charged page list), every failure that returns the backing unwinding it
+ * exactly once (the chunk-pointer array included), a quarantined BO keeping it while its chunks stay wired, and
+ * release subtracting it once. */
+static unsigned chunkedBudgetReservation()
+{
+    unsigned controls=0;
+    constexpr size_t chunk=size_t(64)<<10;
+    const uint64_t base=native_adreno_chunk_live;
+    /* (a) interleaved admission: T threads race for a budget with room for exactly K chunks. Every reservation goes
+     * through the compare/exchange, so exactly K get in and the total never passes the budget; the turned-away
+     * requests fall to the charged page list. wc=true keeps the two unlocked fixture counters (cache/physical
+     * maintenance) out of the race. */
+    reset();
+    {
+        const unsigned K=4,T=16;
+        const uint64_t room=NativeAdrenoChunkBudgetBytes-uint64_t(K)*chunk;
+        native_adreno_chunk_live=room;
+        const uint64_t turned=native_adreno_chunk_stats[4];
+        std::vector<NativeAdrenoMemory *> held;
+        std::mutex heldMutex;
+        std::vector<std::thread> threads;
+        threads.reserve(T);
+        for(unsigned t=0;t<T;++t)threads.emplace_back([&]{
+            NativeAdrenoMemory *m=new NativeAdrenoMemory;
+            if(m->allocateChunked(chunk,36,chunk,true)==kIOReturnSuccess) {
+                std::lock_guard<std::mutex> g(heldMutex);held.push_back(m);
+            } else delete m;
+        });
+        for(auto &th:threads)th.join();
+        CHECK(held.size()==K);
+        CHECK(native_adreno_chunk_live==NativeAdrenoChunkBudgetBytes);   /* exactly K reserved; never over */
+        CHECK(native_adreno_chunk_stats[4]==turned+uint64_t(T-K));
+        /* while the budget is full the refused request falls back to the charged page list */
+        NativeAdrenoMemory fallback;
+        CHECK(fallback.allocateChunked(chunk,36,chunk,false)==kIOReturnNoMemory);
+        CHECK(fallback.allocateUser(chunk,36,chunk,false)==kIOReturnSuccess && !fallback.chunked());
+        CHECK(native_adreno_chunk_live==NativeAdrenoChunkBudgetBytes);   /* the page list touches neither total */
+        CHECK(fallback.release()==kIOReturnSuccess);
+        for(auto *m:held) {CHECK(m->release()==kIOReturnSuccess);delete m;}
+        CHECK(native_adreno_chunk_live==room);   /* each held BO left its reservation exactly once */
+        native_adreno_chunk_live=base;
+        controls+=8;
+    }
+    /* (b) every failure that returns the backing unwinds the reservation exactly once: the live total is back where
+     * it was and the BO releases clean. The chunk-pointer array (no chunk taken) is included. */
+    for(unsigned mode=0;mode<5;++mode) {
+        reset();
+        const uint64_t L=native_adreno_chunk_live;
+        uint32_t cancel=1;
+        NativeAdrenoMemory memory;
+        IOReturn status;
+        switch(mode) {
+        case 0: fixture.metadata_fail=true;   /* the chunk-pointer array could not be had */
+            status=memory.allocateChunked(2*chunk,36,2*chunk,false);
+            CHECK(status==kIOReturnNoMemory);break;
+        case 1: status=memory.allocateChunked(2*chunk,36,2*chunk,false,&cancel);   /* cancelled before the first chunk */
+            CHECK(status==kIOReturnAborted);break;
+        case 2: fixture.allocation_fail=true;   /* the first chunk could not be had */
+            status=memory.allocateChunked(2*chunk,36,2*chunk,false);
+            CHECK(status==kIOReturnNoMemory);break;
+        case 3: fixture.prepare_fail=true;   /* a wired chunk refused prepare; complete rolled it back */
+            status=memory.allocateChunked(2*chunk,36,2*chunk,false);
+            CHECK(status==kIOReturnIOError);break;
+        default: fixture.allocation_hook=seeChunkMetadata;   /* the chunks are wired, the span array is what cannot be had */
+            status=memory.allocateChunked(2*chunk,36,2*chunk,false);
+            CHECK(status==kIOReturnNoMemory);break;
+        }
+        CHECK(!memory.backed() && !memory.chunked() && !memory.quarantined());
+        CHECK(native_adreno_chunk_live==L);   /* the reservation left exactly once */
+        CHECK(memory.release()==kIOReturnSuccess && native_adreno_chunk_live==L);   /* and never a second time */
+        controls++;
+    }
+    /* (c) a quarantined BO keeps its reservation: its chunks stay wired and counted, release() refuses, and the
+     * reservation leaves only when the chunks actually go. */
+    reset();
+    const uint64_t L=native_adreno_chunk_live;
+    NativeAdrenoMemory stuck;
+    CHECK(stuck.allocateChunked(2*chunk,36,2*chunk,false)==kIOReturnSuccess &&
+          native_adreno_chunk_live==L+2*chunk);
+    fixture.complete_fail=true;
+    CHECK(stuck.release()==kIOReturnIOError && stuck.quarantined() && native_adreno_chunk_live==L+2*chunk);
+    CHECK(stuck.release()==kIOReturnBusy && native_adreno_chunk_live==L+2*chunk);
+    fixture.complete_fail=false;
+    discardChunksAfterQuarantine();   /* the wired chunks go behind the BO's back; the reservation left with them */
+    native_adreno_chunk_live=L;
+    controls+=3;
+    /* (d) release subtracts the reservation exactly once. */
+    reset();
+    NativeAdrenoMemory released;
+    CHECK(released.allocateChunked(2*chunk,36,2*chunk,false)==kIOReturnSuccess &&
+          native_adreno_chunk_live==L+2*chunk);
+    CHECK(released.release()==kIOReturnSuccess && native_adreno_chunk_live==L);
+    CHECK(released.release()==kIOReturnSuccess && native_adreno_chunk_live==L);   /* never twice */
+    controls+=2;
+    native_adreno_chunk_live=base;
+    std::printf("PASS: chunk-budget reservation: %u controls (interleaved admission under threads reserves exactly the "
+        "room and turns the rest to the charged page list, five failure paths each unwind the reservation exactly once "
+        "with the chunk-pointer array included, a quarantined BO keeps it while its chunks stay wired, release "
+        "subtracts it once)\n",controls);
+    return controls;
+}
+
 static void physicalBatchDispatch()
 {
     reset();
@@ -749,7 +854,7 @@ int main()
 {
     pageableLifecycle();importParkCycle();unmappedBacking();importFailureStages();physicalBatchDispatch();
     auto profiles=successes(),failure_controls=failures(),argument_controls=arguments();reset();
-    chunkedBacking();
+    chunkedBacking();chunkedBudgetReservation();
     const unsigned scanout=scanoutImports(),runs=maintenanceRuns();
     importResumeWalkFailure();  // Run last because quarantine intentionally retains the driver's import accounting.
     std::printf("PASS: %u scanout/device-import controls and %u cache maintenance run controls\n",scanout,runs);
