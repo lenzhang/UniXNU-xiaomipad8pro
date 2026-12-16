@@ -679,6 +679,10 @@ def vt_video_tour(run, drag_s=6.0, scroll_s=3.0):
                 pace.wait(0.008)
                 k += 1
         run.hid.button(False)
+        # 12-16 run 1819: Caps Lock turned on between idle-clock and window-drag (the OSK floats over Finder's toolbar: a title-bar
+        # grab click can hit its caps key). Record where, and switch it off again so later typing is not in caps.
+        m.extra["caps_after_drag"] = run.caps_lock_on()
+        run.caps_off()
         # 4) Notification Center: click the menu-bar clock (top right), then close it again
         with step("notification-center"):
             run.mouse_to(sw - 40, 6)
@@ -711,6 +715,8 @@ def vt_video_tour(run, drag_s=6.0, scroll_s=3.0):
         m.extra["osk_before"] = was
         run.hid.key("cmd+w")
         time.sleep(0.8)
+        m.extra["caps_after_osk"] = run.caps_lock_on()
+        run.caps_off()
         # 7) lock screen, then log back in (HID secret, never printed)
         with step("lock-login"):
             m.event(run.hid.key("ctrl+cmd+q", kind="probe-lock"), "probe-lock")
@@ -728,3 +734,116 @@ def vt_video_tour(run, drag_s=6.0, scroll_s=3.0):
                 m.note("lock screen did not engage (ctrl+cmd+q): no unlock typed")
             m.extra["relogin"] = ok
             time.sleep(2.0)
+
+
+# ------------------------------------------------------------------------------------------- PF: smoothness profile (12-16)
+PF_STEPS = ("finder-scroll", "mission-control", "osk-type", "lock-login")
+PF_COUNTERS = ("/usr/sbin/sysctl machdep.piano_dpu_idle_state machdep.piano_gpu_state machdep.piano_gpu_busy machdep.piano_gpu_cp_timing "
+               "machdep.piano_gpu_recovery machdep.piano_gpu_limits machdep.piano_cpufreq_state machdep.native_gop_flip_trace "
+               "machdep.native_gop_flip_lossless machdep.native_gop_frame_info_send machdep.native_gop_frame_info_phase_us 2>&1; "
+               "echo '== ioreg PianoA830'; /usr/sbin/ioreg -r -c PianoA830 -l -w0 -d1 | /usr/bin/grep -E 'piano-gpu' ; "
+               "echo '== dmesg (NativeGopDisplay / A830 / fence / submit)'; /sbin/dmesg | /usr/bin/grep -E "
+               "'NativeGopDisplay|PianoA830|A830|NativeAdreno|fence|submit' | /usr/bin/tail -n 120")
+PF_WS_LOG = ("process == \"WindowServer\" AND (eventMessage CONTAINS[c] \"drop\" OR eventMessage CONTAINS[c] \"deadline\" OR "
+             "eventMessage CONTAINS[c] \"timeout\" OR eventMessage CONTAINS[c] \"missed\" OR eventMessage CONTAINS[c] \"late\" OR "
+             "eventMessage CONTAINS[c] \"stall\")")
+
+
+def pf_profile(run, reps=3, secs=10.0, sample_rep=2):
+    """Per bad VT step, `reps` windows of ~secs s each (HID only, display=on checked), with the pad-side timeline (uiprof: GPU level/MHz
+    and busy every 10 ms, CPU cluster MHz + per-CPU ticks every 50 ms), top at 1 s, counters and the kernel's NativeGop/A830 lines
+    before/after, and (rep `sample_rep` only: sampling perturbs WindowServer) `sample WindowServer 5` + `sample Dock 3` as root."""
+    import shlex
+    from .pad import PAD_DIR
+    sw, sh = (int(float(v)) for v in run.screen[:2]) if len(run.screen) >= 2 else (1512, 1008)
+    run.caps_off()
+
+    def finder_front(m):
+        run.launch(m, "Finder", ["-a", "Finder", "/System/Library/Frameworks"], "list")
+        time.sleep(1.5)
+        c = center_of(run, "Finder")
+        run.mouse_to(*(c or (sw // 2, sh // 2)))
+        return c
+
+    def act_scroll(m):
+        for k in range(int(secs // 2)):
+            scroll_block(run, m, 1.0, -1)
+            scroll_block(run, m, 1.0, 1)
+
+    def act_mc(m):
+        end = time.time() + secs
+        while time.time() < end:
+            m.event(run.hid.key("ctrl+up", kind="probe-mc"), "probe-mc")
+            time.sleep(1.6)
+
+    def act_osk(m):
+        keys = "abcdefghijklmnopqrstuvwxyz"
+        end, i = time.time() + secs, 0
+        while time.time() < end:
+            m.event(run.hid.key(keys[i % len(keys)], kind="probe-type"), "probe-type")
+            i += 1
+            time.sleep(0.3)
+
+    def act_lock(m):
+        m.event(run.hid.key("ctrl+cmd+q", kind="probe-lock"), "probe-lock")
+        seen = False
+        for _ in range(8):
+            time.sleep(0.75)
+            if run.locked() is True:
+                seen = True
+                break
+        m.extra.setdefault("locked_seen", []).append(seen)
+        if seen and run.secret_path:
+            m.extra.setdefault("unlocked", []).append(run.unlock(run.secret_path))
+        else:
+            m.note("lock screen did not engage: no unlock typed")
+
+    acts = {"finder-scroll": act_scroll, "mission-control": act_mc, "osk-type": act_osk, "lock-login": act_lock}
+    for step in PF_STEPS:
+        t_group0 = run.pad.run("/bin/date '+%Y-%m-%d %H:%M:%S'").stdout.strip()
+        for rep in range(1, reps + 1):
+            sid = f"PF-{step}-{rep}"
+            pd = f"{PAD_DIR}/prof/{sid}"
+            run.pad.root(f"/bin/rm -rf {pd}; /bin/mkdir -p {pd}; /bin/chmod 777 {pd}")
+            with run.measure(sid, procs=["Finder", "WindowServer", "Dock"], title=f"profile {step} rep {rep}") as m:
+                if step in ("finder-scroll", "osk-type"):
+                    finder_front(m)
+                if step == "osk-type":
+                    run.pad.asuser("/usr/bin/defaults write com.apple.universalaccess virtualKeyboardOnOff -int 1; /System/Library/"
+                                   "PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings -u")
+                    time.sleep(1.0)
+                run.caps_off()
+                st = run.pad.run("/usr/sbin/sysctl -n machdep.piano_dpu_idle_state").stdout.strip()
+                m.extra["idle_state_at_start"] = st
+                if "display=on" not in st:
+                    m.note("display not on at the window start: this window is VOID for fps")
+                run.pad.root(f"{PF_COUNTERS} > {pd}/counters-before.txt 2>&1")
+                run.pad.root(f"/usr/bin/nohup {PAD_DIR}/uiprof {pd}/prof.txt 10 50 {pd}/stop </dev/null >/dev/null 2>&1 &")
+                run.pad.root(f"/usr/bin/nohup /usr/bin/top -l {int(secs) + 3} -s 1 -o cpu -n 15 -stats pid,command,cpu,th,state "
+                             f"> {pd}/top.txt 2>&1 </dev/null &")
+                if rep == sample_rep:
+                    run.pad.root(f"/usr/bin/nohup /usr/bin/sample WindowServer 5 -file {pd}/sample-WindowServer.txt >/dev/null 2>&1 </dev/null &"
+                                 f" /usr/bin/nohup /usr/bin/sample Dock 3 -file {pd}/sample-Dock.txt >/dev/null 2>&1 </dev/null &")
+                time.sleep(0.3)
+                with m.phase(step):
+                    acts[step](m)
+                run.pad.root(f"/usr/bin/touch {pd}/stop")
+                run.pad.root(f"{PF_COUNTERS} > {pd}/counters-after.txt 2>&1")
+            for _ in range(20):   # sample writes its report after the sampling window; top ends by itself
+                ls = run.pad.run(f"/bin/ls {pd}").stdout.split()
+                if "END" in run.pad.run(f"/usr/bin/tail -n 1 {pd}/prof.txt").stdout and (rep != sample_rep or
+                                                                                      {"sample-WindowServer.txt", "sample-Dock.txt"} <= set(ls)):
+                    break
+                time.sleep(1)
+            d = run.out / sid / "prof"
+            d.mkdir(parents=True, exist_ok=True)
+            for name in run.pad.run(f"/bin/ls {pd}").stdout.split():
+                if name != "stop":
+                    (d / name).write_text(run.pad.root(f"/bin/cat {pd}/{name}", timeout=300).stdout)
+            if step == "osk-type":
+                run.hid.key("cmd+w")
+        t_group1 = run.pad.run("/bin/date '+%Y-%m-%d %H:%M:%S'").stdout.strip()
+        ws = run.pad.root(f"/usr/bin/log show --style compact --start {shlex.quote(t_group0)} --end {shlex.quote(t_group1)} "
+                          f"--predicate {shlex.quote(PF_WS_LOG)} | /usr/bin/head -n 2000", timeout=600).stdout
+        (run.out / f"PF-{step}-ws-log.txt").write_text(ws)
+    run.caps_off()

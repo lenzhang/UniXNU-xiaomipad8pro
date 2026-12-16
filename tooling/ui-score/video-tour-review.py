@@ -72,11 +72,14 @@ def main(out):
         elif line.startswith("I ") and cur is not None:
             mf = re.search(r"(?:^| )frames=(\d+)", line[2:])
             mh = re.search(r" hz=(\d+)", line)
+            md = re.search(r" display=(\w+)", line)
+            ms = re.search(r"(?:^| )state=(\w+)", line[2:])
             if mf:
-                smp.append((cur, int(mf.group(1)), int(mh.group(1)) if mh else None))
+                smp.append((cur, int(mf.group(1)), int(mh.group(1)) if mh else None,
+                            md.group(1) if md else "?", ms.group(1) if ms else "?"))
 
     def at(t):
-        for (t0, f0, _), (t1, f1, _) in zip(smp, smp[1:]):
+        for (t0, f0, *_), (t1, f1, *_) in zip(smp, smp[1:]):
             if t0 <= t <= t1:
                 return f0 + (f1 - f0) * (t - t0) / (t1 - t0) if t1 > t0 else f0
         return None
@@ -85,9 +88,37 @@ def main(out):
             continue
         a, b = wall[r["step"]]
         fa, fb = at(a), at(b)
-        hzs = sorted({h for t, _, h in smp if a - 1 <= t <= b + 1 and h})
+        hzs = sorted({h for t, _, h, *_ in smp if a - 1 <= t <= b + 1 and h})
+        # 12-16 (coordinator): every FRAMERATE row states the display/DPU state seen in the step, so a low fps cannot be the
+        # dim/idle state: display=on count over the samples in the step, plus the idle_state states seen
+        inside = [(d, st) for t, _, _, d, st in smp if a - 1 <= t <= b + 1]
+        r["display_on"] = f"{sum(1 for d, _ in inside if d == 'on')}/{len(inside)}"
+        r["dpu_state"] = "/".join(sorted({st for _, st in inside})) or None
         r["composed_fps"] = round((fb - fa) / (b - a), 1) if fa is not None and fb is not None and b > a else None
         r["refresh_hz"] = "/".join(str(h) for h in hzs) or None
+    # injected input per step (host HID events in meta.events, host us) and the run's host timer probe: a step whose
+    # continuous injection (scroll/drag) ran with gaps far above its design pace is input-starved -> its row is VOID
+    ev = meta.get("events") or []
+    ht = meta.get("host_timer") or {}
+    DESIGN_GAP_MS = {"finder-scroll": 24.0, "window-drag": 8.0}
+    for r in rows:
+        ph = (meta.get("phases") or {}).get(r["step"])
+        if not ph:
+            continue
+        ts = [t for t, _ in ev if ph[0] <= t <= ph[1]]
+        gaps = sorted((y - x) / 1000.0 for x, y in zip(ts, ts[1:]))
+        r["inj_hz"] = round(len(ts) / ((ph[1] - ph[0]) / 1e6), 1) if ph[1] > ph[0] else None
+        r["inj_gap_p90_ms"] = round(gaps[int(len(gaps) * 0.9)], 1) if gaps else None
+        want = DESIGN_GAP_MS.get(r["step"])
+        if want and r["inj_gap_p90_ms"] and r["inj_gap_p90_ms"] > 2 * want:
+            r["starved"] = True
+    if ht.get("p50_ms") and ht["p50_ms"] > 20:   # sleep(8 ms) returning after > 20 ms: the host could not pace input
+        for r in rows:
+            if r.get("inj_hz"):
+                r["starved"] = True
+    for r in rows:
+        if r.get("starved"):
+            r["valid"] = False
     # video
     mp4 = out / "tour.mp4"
     vid = {"present": mp4.exists() and mp4.stat().st_size > 0}
@@ -141,23 +172,24 @@ def main(out):
     cam_ok = vid["present"] and edge is not None and edge >= 0.5
     res = {"panel_hz": hz, "display_ok": met.get("display_ok"), "rows": rows, "video": vid, "edge_median": edge,
            "camera_row": "PASS" if cam_ok else "FAIL", "hitches": hitches, "notes": met.get("notes"), "error": met.get("error"),
-           "extra": {k: meta.get("extra", {}).get(k) for k in ("grabbed", "osk_before", "locked_seen", "relogin")}}
+           "extra": {k: meta.get("extra", {}).get(k) for k in ("grabbed", "osk_before", "locked_seen", "relogin", "caps_after_drag", "caps_after_osk")}}
     (out / "framerate.json").write_text(json.dumps(res, indent=1))
     L = [f"# Video review: {out.name}", "",
+         f"Host timer at run start: sleep(8 ms) p50 {ht.get('p50_ms')} / p90 {ht.get('p90_ms')} ms (VOID above 20 ms p50). "
          f"Panel rate (flip ring header): {hz} Hz; display lit through the tour: {met.get('display_ok')}. Tour notes: {met.get('notes')}; "
          f"error: {met.get('error')}; extra: {res['extra']}", "",
          f"Video: `{mp4}`: {vid.get('seconds')} s, {vid.get('frames')} camera frames = {vid.get('camera_fps')} fps delivered "
          f"(requested 1920x1080@60); edge density {edge} -> camera row **{res['camera_row']}**. The camera cannot resolve 120 Hz: "
          "stutter numbers come from the flip ring; the video shows what a user sees.", "",
          "## FRAMERATE (presented frames, flip ring)", "",
-         "| step | s | composed fps | refresh Hz | new-surface latches | latch fps | active fps | 1 % low fps | max ms | >8.3 ms | >16.7 ms | >33.3 ms | missed % |",
-         "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+         "| step | s | display=on | DPU state | input Hz | input gap p90 ms | composed fps | refresh Hz | new-surface latches | latch fps | active fps | 1 % low fps | max ms | >8.3 ms | >16.7 ms | >33.3 ms | missed % |",
+         "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
         if not r["valid"]:
-            L.append(f"| {r['step']} | - | {r.get('composed_fps')} | {r.get('refresh_hz')} | VOID | | | | | | | | |")
+            L.append(f"| {r['step']} | - | {r.get('display_on')} | {r.get('dpu_state')} | {r.get('inj_hz')} | {r.get('inj_gap_p90_ms')} | {r.get('composed_fps')} | {r.get('refresh_hz')} | VOID{' (input starved)' if r.get('starved') else ''} | | | | | | | | |")
             continue
         mp = "-" if r["missed_pct"] is None else f"{r['missed_pct']:.1f}"
-        L.append(f"| {r['step']} | {r['seconds']} | {r.get('composed_fps')} | {r.get('refresh_hz')} | {r['latches']} | {r['window_fps']} | {r['active_fps']} | {r['low1_fps']} | "
+        L.append(f"| {r['step']} | {r['seconds']} | {r.get('display_on')} | {r.get('dpu_state')} | {r.get('inj_hz')} | {r.get('inj_gap_p90_ms')} | {r.get('composed_fps')} | {r.get('refresh_hz')} | {r['latches']} | {r['window_fps']} | {r['active_fps']} | {r['low1_fps']} | "
                  f"{r['max_ms']} | {r['over_8_3']} | {r['over_16_7']} | {r['over_33_3']} | {mp} |")
     L += ["", "composed fps = the DPU's composed-frame counter (piano_dpu_idle_state frames=, sampled each second) over the step: "
           "what the panel was given. refresh Hz = the idle_state rate seen in the step. The latch columns come from the flip ring "

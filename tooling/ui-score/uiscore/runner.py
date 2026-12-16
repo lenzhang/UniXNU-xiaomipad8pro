@@ -377,7 +377,7 @@ def compute(meta, before, after, samples_text, rings, log_text, crash0, crash1):
     res["display_ok"] = bool(disp) and all(disp) and P.display_on(sb.get("idle_state", "")) and P.display_on(sa.get("idle_state", ""))
     res["display_samples"] = [len(disp), sum(1 for d in disp if d)]
     res["locked"] = [meta.get("locked_at_start"), meta.get("locked_at_end")]
-    if meta["sid"] != "VT" and (meta.get("locked_at_start") or meta.get("locked_at_end")):   # VT locks on purpose (last step)
+    if meta["sid"] != "VT" and not meta["sid"].startswith("PF-lock") and (meta.get("locked_at_start") or meta.get("locked_at_end")):   # VT locks on purpose (last step)
         res["display_ok"] = False   # the lock screen, not the desktop: frame numbers are not the scenario's
         res["notes"] = res["notes"] + ["lock screen shown: scenario VOID"]
     # GPU per frame
