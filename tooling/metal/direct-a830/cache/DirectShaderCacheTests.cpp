@@ -1523,6 +1523,207 @@ void test_key_stream_allocation(const std::filesystem::path&)
     context.clear();
 }
 
+// Points HOME and TMPDIR at the given directories for the duration of the case,
+// so that the fallback candidates are the ones the case controls.
+class UserDirectories {
+public:
+    UserDirectories(const std::filesystem::path& home, const std::filesystem::path& temporary)
+        : saved_home(saved("HOME")), saved_temporary(saved("TMPDIR"))
+    {
+        CHECK(!setenv("HOME", home.c_str(), 1));
+        CHECK(!setenv("TMPDIR", temporary.c_str(), 1));
+    }
+    ~UserDirectories()
+    {
+        setenv("HOME", saved_home.c_str(), 1);
+        setenv("TMPDIR", saved_temporary.c_str(), 1);
+    }
+    UserDirectories(const UserDirectories&) = delete;
+    UserDirectories& operator=(const UserDirectories&) = delete;
+
+private:
+    static std::string saved(const char* name)
+    {
+        const char* value = getenv(name);
+        return value ? value : "";
+    }
+    std::string saved_home;
+    std::string saved_temporary;
+};
+
+// A process that cannot use its configured cache directory falls back to a
+// private per-user tree, and what it stores there outlives the process.
+void test_cache_fallback(const std::filesystem::path& root)
+{
+    const std::vector<std::byte> blocker_bytes = source_bytes(61, 8);
+    const std::filesystem::path blocker = root / "fallback-blocker";
+    write_bytes(blocker, std::span(blocker_bytes).first(1));
+    const DirectShaderKey key = key_of(61);
+    const Shader shader = make_shader(11, 3000);
+
+    // The user's Library/Caches is preferred over the temporary directory.
+    {
+        const std::filesystem::path caches = root / "fallback-caches";
+        const std::filesystem::path temporary = root / "fallback-temporary";
+        std::filesystem::create_directories(caches);
+        std::filesystem::create_directories(temporary);
+        const UserDirectories directories(caches, temporary);
+        const std::filesystem::path expected =
+            caches / "Library/Caches" / "com.unixnu.piano.direct-a830" / "render";
+        // A regular file where the configured directory belongs.
+        CHECK(detail::usable_cache_directory(blocker, true) == expected);
+        // The fallback tree is private, like the configured one.
+        CHECK(std::filesystem::status(expected).permissions() == std::filesystem::perms::owner_all);
+        // A configured directory that group or other may write is refused too.
+        const std::filesystem::path shared = root / "fallback-shared";
+        std::filesystem::create_directories(shared);
+        CHECK(::chmod(shared.c_str(), 0777) == 0);
+        CHECK(detail::usable_cache_directory(shared, true) == expected);
+        CHECK(::chmod(shared.c_str(), 0755) == 0);
+        // The chosen tree is a real cache: another process finds the entry.
+        DirectShaderCache cache({.directory = expected});
+        CHECK(cache.persistent());
+        CHECK(cache.store(key, shader.meta));
+        CHECK(count_files(expected, "", format::entry_suffix) == 1);
+        int reported[2];
+        if (::pipe(reported) != 0)
+            throw std::runtime_error("pipe failed");
+        const pid_t child = ::fork();
+        if (child < 0) {
+            ::close(reported[0]);
+            ::close(reported[1]);
+            throw std::runtime_error("fork failed");
+        }
+        if (child == 0) {
+            ::close(reported[0]);
+            DirectShaderCache reader({.directory = expected});
+            const std::shared_ptr<const DirectCachedShader> hit = reader.load(key);
+            const char status = hit && exact(*hit, shader) && reader.persistent() ? '0' : '1';
+            if (::write(reported[1], &status, 1) != 1)
+                ::_exit(3);
+            ::_exit(0);
+        }
+        ::close(reported[1]);
+        char status = '?';
+        CHECK(::read(reported[0], &status, 1) == 1);
+        ::close(reported[0]);
+        int waited = 0;
+        CHECK(::waitpid(child, &waited, 0) == child && WIFEXITED(waited) && WEXITSTATUS(waited) == 0);
+        CHECK(status == '0');
+    }
+    // With no directory at all the cache keeps today's behaviour: the shader is
+    // served from memory and nothing reaches a disk.
+    DirectShaderCache memory_only;
+    CHECK(!memory_only.persistent());
+    CHECK(memory_only.store(key, shader.meta));
+    const std::shared_ptr<const DirectCachedShader> served = memory_only.load(key);
+    CHECK(served && exact(*served, shader));
+    CHECK(memory_only.stats().entries == 0);
+    CHECK(!memory_only.load(key_of(63)));
+    // A root that group or other may write is shared, so no tree below it is
+    // used even though this process could write one.
+    {
+        const std::filesystem::path caches = root / "fallback-shared-root";
+        const std::filesystem::path temporary = root / "fallback-shared-temporary";
+        std::filesystem::create_directories(caches);
+        std::filesystem::create_directories(temporary);
+        CHECK(::chmod(caches.c_str(), 0777) == 0);
+        const UserDirectories directories(caches, temporary);
+        CHECK(detail::usable_cache_directory(blocker, true) ==
+              temporary / "com.unixnu.piano.direct-a830" / "render");
+        CHECK(::chmod(caches.c_str(), 0755) == 0);
+    }
+    // A candidate that this process may not write is passed over, whatever its
+    // mode bits say. Root writes regardless of them, so this one needs another.
+    if (::geteuid() != 0) {
+        const std::filesystem::path caches = root / "fallback-readonly-root";
+        const std::filesystem::path temporary = root / "fallback-readonly-temporary";
+        const std::filesystem::path locked =
+            caches / "Library/Caches" / "com.unixnu.piano.direct-a830" / "render";
+        std::filesystem::create_directories(locked);
+        std::filesystem::create_directories(temporary);
+        CHECK(::chmod(locked.c_str(), 0500) == 0);
+        const UserDirectories directories(caches, temporary);
+        CHECK(detail::usable_cache_directory(blocker, true) ==
+              temporary / "com.unixnu.piano.direct-a830" / "render");
+        CHECK(::chmod(locked.c_str(), 0755) == 0);
+    }
+    // Root writes regardless of the mode bits, so these two need another uid.
+    if (::geteuid() == 0)
+        return;
+    // The temporary directory serves when Library/Caches cannot be created.
+    {
+        const std::filesystem::path caches = root / "fallback-locked-caches";
+        const std::filesystem::path temporary = root / "fallback-locked-temporary";
+        std::filesystem::create_directories(caches);
+        std::filesystem::create_directories(temporary);
+        CHECK(::chmod(caches.c_str(), 0555) == 0);
+        const UserDirectories directories(caches, temporary);
+        CHECK(detail::usable_cache_directory(blocker, true) ==
+              temporary / "com.unixnu.piano.direct-a830" / "render");
+        CHECK(::chmod(caches.c_str(), 0755) == 0);
+    }
+    // Neither root can be written: no fallback at all. Both are locked before
+    // anything is created in them, because a tree that already exists keeps its
+    // own write permission.
+    {
+        const std::filesystem::path caches = root / "fallback-none-caches";
+        const std::filesystem::path temporary = root / "fallback-none-temporary";
+        std::filesystem::create_directories(caches);
+        std::filesystem::create_directories(temporary);
+        CHECK(::chmod(caches.c_str(), 0555) == 0);
+        CHECK(::chmod(temporary.c_str(), 0555) == 0);
+        const UserDirectories directories(caches, temporary);
+        CHECK(detail::usable_cache_directory(blocker, true).empty());
+        CHECK(::chmod(caches.c_str(), 0755) == 0);
+        CHECK(::chmod(temporary.c_str(), 0755) == 0);
+    }
+}
+
+// A fallback tree holds entries with the same guarantees: a damaged one is a
+// miss, and the next process rebuilds it.
+void test_cache_fallback_entries(const std::filesystem::path& root)
+{
+    const std::filesystem::path caches = root / "fallback-entries-caches";
+    std::filesystem::create_directories(caches);
+    const UserDirectories directories(caches, root / "fallback-entries-temporary");
+    const std::vector<std::byte> blocker_bytes = source_bytes(62, 8);
+    const std::filesystem::path blocker = root / "fallback-entries-blocker";
+    write_bytes(blocker, std::span(blocker_bytes).first(1));
+    const std::filesystem::path chosen = caches / "Library/Caches" / "com.unixnu.piano.direct-a830" / "compute";
+    CHECK(detail::usable_cache_directory(blocker, false) == chosen);
+
+    const DirectShaderKey key = key_of(62);
+    const Shader shader = make_shader(13, 2048);
+    {
+        DirectShaderCache writer({.directory = chosen});
+        CHECK(writer.store(key, shader.meta));
+        const std::filesystem::path file = entry_file(chosen, key);
+        const std::vector<std::byte> original = read_bytes(file);
+        CHECK(original.size() == sizeof(FileHeader) + 2048);
+        DirectShaderCache victim({.directory = chosen});
+        // A truncated entry, and then one damaged byte, are both refused and
+        // removed: the digests do not agree with what is on disk.
+        write_bytes(file, std::span(original).first(original.size() - 1));
+        CHECK(!victim.load(key));
+        CHECK(!std::filesystem::exists(file));
+        CHECK(victim.stats().corrupt == 1);
+        std::vector<std::byte> damaged = original;
+        damaged.back() ^= std::byte(1);
+        write_bytes(file, damaged);
+        CHECK(!victim.load(key));
+        CHECK(!std::filesystem::exists(file));
+        CHECK(victim.stats().corrupt == 2);
+    }
+    // The entry is rebuilt, and the process after it finds the rebuilt one.
+    DirectShaderCache rebuilt({.directory = chosen});
+    CHECK(rebuilt.store(key, shader.meta));
+    CHECK(count_files(chosen, "", format::entry_suffix) == 1);
+    DirectShaderCache reader({.directory = chosen});
+    const std::shared_ptr<const DirectCachedShader> hit = reader.load(key);
+    CHECK(hit && exact(*hit, shader));
+}
+
 struct TestCase {
     std::string_view name;
     void (*run)(const std::filesystem::path&);
@@ -1530,6 +1731,8 @@ struct TestCase {
 
 constexpr TestCase tests[] = {
     {"user-options", test_user_options},
+    {"cache-fallback", test_cache_fallback},
+    {"cache-fallback-entries", test_cache_fallback_entries},
     {"key-identity", test_key_identity},
     {"key-sensitivity", test_key_sensitivity},
     {"key-stream-golden", test_key_stream_golden},
