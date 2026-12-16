@@ -31,7 +31,7 @@ typedef uint32_t NativeAdrenoRangeMask;
 /* Monotonic fault and suspend counters of ONE connection, for Turnip's device_check_status and device_get_suspend_count (GetStatus).
  * Turnip compares the fault count with the value it saw last: a change means its context is lost (vk_device_set_lost). Counts are
  * per connection. A page fault charges its address window. Hang replay pauses the connection owning the stalled job.
- * Final loss invalidates all connections. A new connection starts with zero counts and an open status. */
+ * Device loss blocks all connections until recovery succeeds. A new connection starts with zero counts and an open status. */
 struct NativeAdrenoStatusCounts {
     uint64_t faults;
     uint64_t suspends;
@@ -46,10 +46,8 @@ public:
         State expected=Open;
         if(__atomic_compare_exchange_n(&state_,&expected,RecoveryPending,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))noteFault();
     }
-    void revive() {
-        State expected=RecoveryPending;
-        __atomic_compare_exchange_n(&state_,&expected,Open,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
-    }
+    /* The recovery owner calls this for a live connection after resolving the old jobs. */
+    void revive() {__atomic_store_n(&state_,Open,__ATOMIC_RELEASE);}
     void loseContext() {__atomic_store_n(&state_,Lost,__ATOMIC_RELEASE);noteFault();}
     bool contextLost() const {return __atomic_load_n(&state_,__ATOMIC_ACQUIRE)==Lost;}
     bool recoveryPending() const {return __atomic_load_n(&state_,__ATOMIC_ACQUIRE)==RecoveryPending;}

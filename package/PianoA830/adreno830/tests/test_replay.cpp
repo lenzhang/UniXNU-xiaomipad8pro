@@ -148,6 +148,7 @@ struct Shell {
     const char *names[NativeAdrenoSubmitRanges]{};
     NativeAdrenoClientRecord records[8]{};
     NativeAdrenoSubmitPlan plan{};
+    NativeAdrenoRangeMask orphans=0;
     bool replaying=false,lost=false;
     unsigned begins=0,beginsReplay=0,plans=0,replays=0;
     NativeAdrenoClientRecord *record(const char *name)
@@ -191,7 +192,11 @@ static void opGateW(void *,uint8_t gate,uint8_t cause)
         }
     } else if(gate==A830GateOpen) {
         if(!gShell.replaying) {NativeAdrenoRangeMask abandoned=0;CHECK(W->submit.recover(&abandoned)==kIOReturnSuccess);}
-        for(auto &s:gShell.status) {s.noteSuspend();s.revive();}
+        for(uint32_t range=0;range<NativeAdrenoSubmitRanges;++range) {
+            auto &s=gShell.status[range];
+            s.noteSuspend();
+            if(!(gShell.orphans&NativeAdrenoRangeBit(range)))s.revive();
+        }
         gShell.kernel.revive();
         W->submit.resume();
         gShell.lost=false;
@@ -839,12 +844,26 @@ static void testClientExitRecovery()
     CHECK(W->submit.wait(live,&ringclock,0)==kIOReturnSuccess && W->object.deviceReferences()==1);
 
     boot();
-    submitJob(WS);
+    const uint32_t lostFrame=submitJob(WS),exiting=submitJob(BENCH);
+    auto &renderer=gShell.status[WS];
     gRecovery.declareLost(A830FaultHang,0,kIOReturnTimeout);
     CHECK(gShell.open(kRenderServer)==NativeAdrenoReturnNotResponding && gRecovery.lost());
-    CHECK(W->submit.cancelContext(contextOf(WS)) && gRecovery.recoverClientExit()==kIOReturnSuccess);
-    CHECK(!gRecovery.lost() && gShell.open(kRenderServer)==kIOReturnSuccess);
+    const uint64_t faults=renderer.faults();
+    CHECK(faults && renderer.contextLost() &&
+          W->submit.wait(lostFrame,&ringclock,0,&renderer)==NativeAdrenoReturnNotResponding);
+    CHECK(submitJob(WS,1,NativeAdrenoReturnNotResponding)==0);
+    gShell.orphans|=NativeAdrenoRangeBit(BENCH);
+    CHECK(W->submit.cancelContext(contextOf(BENCH)) && gRecovery.recoverClientExit()==kIOReturnSuccess);
+    CHECK(!gRecovery.lost() && !renderer.contextLost() && renderer.faults()==faults);
     CHECK(!W->submit.outstanding() && W->object.deviceReferences()==1 && gRecovery.stats().revives==1);
+    CHECK(W->submit.wait(lostFrame,&ringclock,0,&renderer)==NativeAdrenoAbiFenceDiscarded);
+    CHECK(W->submit.wait(exiting,&ringclock,0)==NativeAdrenoAbiFenceDiscarded);
+    CHECK(gShell.status[BENCH].contextLost());
+    const uint32_t nextFrame=submitJob(WS);
+    CHECK(nextFrame==exiting+1 && W->object.deviceReferences()==2);
+    complete(nextFrame,wptr());
+    CHECK(W->submit.wait(nextFrame,&ringclock,0,&renderer)==kIOReturnSuccess);
+    CHECK(!W->submit.outstanding() && W->object.deviceReferences()==1);
 }
 
 static void testClientExitWithFaultedHead()

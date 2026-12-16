@@ -828,7 +828,6 @@ class AGXDeviceUserClient : public IOUserClient {
     bool handoffOnly_=false;
     bool kernel_=false;
     uint32_t closing_=0;
-    bool closing() const {return __atomic_load_n(&closing_,__ATOMIC_ACQUIRE)!=0;}
 #ifdef ADRENO830_MACOS
     bool displayProducer_=false;  /* under g.lock once mounted */
 #endif
@@ -893,6 +892,7 @@ public:
     void setOwnerTask(task_t task) {ownerTask_=task;}
     IOReturn mount(bool kernel,unsigned limit,const char *&why);
     CoreBox *box() const {return box_;}
+    bool closing() const {return __atomic_load_n(&closing_,__ATOMIC_ACQUIRE)!=0;}
     /* This second's calls by class into classes, and their sum; the tick's only, under g.lock. */
     uint32_t takeCalls(uint32_t classes[Adreno830CallClasses])
     {
@@ -2629,9 +2629,10 @@ extern "C" void native_adreno_recovery_end(bool recovered,uint8_t cause,const A8
     }
     native_adreno_fault_stats[4]=native_adreno_fault_stats[4]+1;
     IOLockLock(g.lock);
-    forEachBox([](unsigned,CoreBox *box) {
+    forEachBox([](unsigned slot,CoreBox *box) {
         box->status.noteSuspend();
-        box->status.revive();
+        const auto *client=slot<NativeAdrenoMaxClients?g.slots[slot].connection:g.kernel_client;
+        if(client && !client->closing() && client->box()==box)box->status.revive();
     });
 #ifdef ADRENO830_MACOS
     const uint32_t displayFloor=g.ring->lastSubmitted();

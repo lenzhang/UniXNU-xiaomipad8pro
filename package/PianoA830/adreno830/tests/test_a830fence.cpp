@@ -329,19 +329,20 @@ void recoveryCompletesWaiters()
 
     // The hardware watermark only wakes the outer WaitFence. The connection
     // reopens after recovery publishes its per-job outcomes (tested in test_replay).
-    NativeAdrenoStatus client,terminal;
+    NativeAdrenoStatus client,lost;
     client.pauseForRecovery();
-    terminal.loseContext();
-    EXPECT(client.recoveryPending() && client.faults()==1);
+    lost.loseContext();
+    EXPECT(client.recoveryPending() && client.faults()==1 && lost.contextLost());
     NativeAdrenoRecoveryGate gate;
     gate.recovering=1;
     EXPECT(rig->fence.waitNs(15,0,nullptr,nullptr,&gate.recovering)==kIOReturnTimeout);
     client.revive();
-    terminal.revive();
+    lost.revive();
     gate.reopen([] {},[] {return 0u;});
     rig->fence.submitted(15);
     rig->publish(15);
-    EXPECT(!client.recoveryPending() && !client.contextLost() && client.faults()==1 && terminal.contextLost());
+    EXPECT(!client.recoveryPending() && !client.contextLost() && client.faults()==1 &&
+           !lost.contextLost() && lost.faults()==1);
     EXPECT(rig->fence.waitNs(15,0,nullptr,nullptr,&gate.recovering)==kIOReturnSuccess);
 }
 
