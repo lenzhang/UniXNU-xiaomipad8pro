@@ -231,9 +231,9 @@ DIRECT_DYLIBS[47] = '97c907b0cff7bf09878b2326c19ad071e17edc4cf09148e49f58c01fa12
 # Step 3.6.48 (2026-12-17, "S48"): the KC + userland release over pad2's installed Step 3.6.46 (own audited KC batch,
 # KC map 48 -> 48, kernel batch 1140cdb5): S47 + ulstack2-rest + the CPU-zone trip that no longer caps the GPU (r2) + the
 # GPU-active CPU floor (main 65f8a5b33). S47 itself was never installed.
-DIRECT_SOURCE_48 = 'PENDING'
-UNIFIED_EXECUTABLES[48] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[48] = 'PENDING'
+DIRECT_SOURCE_48 = '65f8a5b335ec2d925875ba89adcbb0608570ab30'
+UNIFIED_EXECUTABLES[48] = {'pure-direct': 'a1e73a455c8e90be810766b65650fba0b82a7978e907a0a39aa9c5e8b515d1b2'}
+DIRECT_DYLIBS[48] = '9025a25f107b47ed7439580ba2c03a7fcb61dd8aa7e0915d9b3b36f1c4614f86'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
