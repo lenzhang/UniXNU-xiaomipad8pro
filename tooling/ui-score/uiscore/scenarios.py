@@ -713,8 +713,17 @@ def vt_video_tour(run, drag_s=6.0, scroll_s=3.0):
         # 7) lock screen, then log back in (HID secret, never printed)
         with step("lock-login"):
             m.event(run.hid.key("ctrl+cmd+q", kind="probe-lock"), "probe-lock")
-            time.sleep(4.0)
-            m.extra["locked_seen"] = run.locked()
-            ok = run.unlock(run.secret_path) if run.secret_path else False
+            seen = False
+            for _ in range(8):   # the lock screen within ~6 s, read by the session probe
+                time.sleep(0.75)
+                if run.locked() is True:
+                    seen = True
+                    break
+            m.extra["locked_seen"] = seen
+            time.sleep(1.5)
+            # the secret is typed ONLY into a lock screen the probe confirmed (never into whatever has focus)
+            ok = run.unlock(run.secret_path) if (seen and run.secret_path) else False
+            if not seen:
+                m.note("lock screen did not engage (ctrl+cmd+q): no unlock typed")
             m.extra["relogin"] = ok
             time.sleep(2.0)

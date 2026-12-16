@@ -111,7 +111,8 @@ def main(out):
                 if name not in wall:
                     continue
                 a, b = wall[name][0] - v0, wall[name][1] - v0
-                for tag, t in (("mid", (a + b) / 2), ("end", b - 0.2)):
+                for tag, t in (("20", a + 0.2 * (b - a)), ("40", a + 0.4 * (b - a)), ("mid", (a + b) / 2),
+                               ("60", a + 0.6 * (b - a)), ("80", a + 0.8 * (b - a)), ("end", b - 0.2)):
                     ff(["-ss", f"{max(0, t):.3f}", "-i", str(mp4), "-frames:v", "1", "-q:v", "3", "-y",
                         str(frames / f"step-{ORDER.index(name)}-{name}-{tag}.jpg")])
                 if name == "idle-clock":
@@ -174,7 +175,7 @@ def main(out):
         if name in wall:
             a, b = wall[name]
             L.append(f"- {name}: {a:.3f} .. {b:.3f}" + (f" (video {a - v0:.2f} .. {b - v0:.2f} s)" if v0 else ""))
-    L += ["", "Frames: `frames/t*.jpg` (1/s), `frames/step-N-<step>-mid|end.jpg`.", "",
+    L += ["", "Frames: `frames/t*.jpg` (1/s), `frames/step-N-<step>-20|40|mid|60|80|end.jpg`.", "",
           "## Vision check (known defect list: rounded corners, sidebar/toolbar, partial redraw, OSK fills, shadows)", "",
           "(filled by the reviewer from the step frames)", ""]
     (out / "VIDEO-REVIEW.md").write_text("\n".join(L))
