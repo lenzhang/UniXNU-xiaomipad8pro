@@ -33,6 +33,19 @@ def screen_size(run):
     return 1512, 1008
 
 
+def close_finder_windows(run):
+    """GUI hygiene (standing rule 12-16): close every Finder window a run opened. Finder is activated (open -b, no AppleScript) and
+    Cmd-Option-W closes all its windows; returns the window count left (None if unreadable)."""
+    if not run.windows("Finder"):
+        return 0
+    run.pad.asuser("/usr/bin/open -b com.apple.finder")
+    time.sleep(1.5)
+    run.hid.key("cmd+alt+w")
+    time.sleep(1.0)
+    left = run.windows("Finder")
+    return len(left) if left is not None else None
+
+
 def center_of(run, owner):
     w = run.windows(owner)
     if not w:
@@ -748,6 +761,7 @@ def vt_video_tour(run, drag_s=6.0, scroll_s=3.0):
                 m.note("lock screen did not engage (ctrl+cmd+q): no unlock typed")
             m.extra["relogin"] = ok
             time.sleep(2.0)
+        m.extra["finder_windows_closed"] = close_finder_windows(run)
 
 
 # ------------------------------------------------------------------------------------------- PF: smoothness profile (12-16)
@@ -861,3 +875,4 @@ def pf_profile(run, reps=3, secs=10.0, sample_rep=2):
                           f"--predicate {shlex.quote(PF_WS_LOG)} | /usr/bin/head -n 2000", timeout=600).stdout
         (run.out / f"PF-{step}-ws-log.txt").write_text(ws)
     run.caps_off()
+    close_finder_windows(run)
