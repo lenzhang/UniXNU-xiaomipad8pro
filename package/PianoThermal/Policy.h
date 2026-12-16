@@ -4,11 +4,12 @@
 // States, worst sensor wins, each entered at its threshold and left only below threshold - hysteresis:
 //   warm      any sensor >= piano-thermal-warm (default 85.0 C; hysteresis 5 C): logged, nothing else;
 //   passive   any sensor >= its stock passive trip (105.0 or 118.0 C; zones without one: 105.0 C, Tsens.h passiveOf), at most 5 C
-//             under the critical threshold below (so 110.0 C for the 118 C zones with the default margin), with the zone's
+//             under the critical threshold below (no cap with margin 0: the 118 C zones pass at 118.0 C), with the zone's
 //             hysteresis (5 or 8 C): a reversible GPU ceiling; the CPU has its own per-cluster ladder.
-//   critical  any sensor >= its stock critical trip (125.0 C) - piano-thermal-margin (default 10 C, so 115.0 C) on every update
-//             for criticalHoldMs (1 s) and at least two updates in a row (a single wild reading is not a shutdown; hysteresis 5 C):
-//             logged loudly; with piano-thermal-shutdown=1 the kext halts the system (PianoThermal.cpp).
+//   critical  any sensor >= its stock critical trip (125.0 C; margin 0 since 2026-12-16 - piano-thermal-margin drives only the
+//             CPU ladder's cut, Cluster.h gTrips) held for criticalHoldMs (1 s) and at least two updates in a row (a single wild
+//             reading is not a shutdown; hysteresis 5 C): logged loudly; with piano-thermal-shutdown=1 the kext halts the system
+//             (PianoThermal.cpp).
 //   unknown   (a flag next to the state) no fresh sensor at all for unknownMs (5 s) and two updates: logged loudly; the state is
 //             kept.
 //   gpuss0..7 use the GPU guard's own passive control. Their shared monitor threshold is the stock 125 C.
@@ -34,7 +35,7 @@ inline const char *stateName(State s)
 
 struct PolicyConfig {
   int32_t warmDeci = 850, warmHystDeci = 50;
-  int32_t criticalMarginDeci = 100, criticalHystDeci = 50;
+  int32_t criticalMarginDeci = 0, criticalHystDeci = 50;   // 0: the halt is the stock critical; the margin drives only the CPU ladder
   uint32_t criticalHoldMs = 1000;
   uint32_t unknownMs = 5000;
   uint32_t criticalMaxGapMs = 1000;
