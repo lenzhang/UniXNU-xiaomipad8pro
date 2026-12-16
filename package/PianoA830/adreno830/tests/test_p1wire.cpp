@@ -7,10 +7,12 @@
  * a fixed time per 4 KiB page in prepare() (the tablet's wiring is 0.5-3 us per page), BOs of 1-64 MiB serial vs split. */
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoMemory.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <thread>
 #include <vector>
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
@@ -25,6 +27,54 @@ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,Native
 static unsigned checks;
 #define OK(x) do {CHECK(x);++checks;} while(0)
 static double nowMs() {return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();}
+static double parallelCapacity=1.0,wireSpeedupRequired=1.8;
+static bool speedupGateActive=false;   /* calibration measured >= 3 parallel cores: only then is the 1.8x gate evaluated */
+
+/* Fixed CPU work, not a wall-clock delay: descheduling must extend the measurement rather than finish the work for us. */
+static uint64_t calibrationWork(unsigned worker)
+{
+    uint64_t value=0x9E3779B97F4A7C15ull+worker;
+    for(unsigned i=0;i<4000000;++i)value=value*6364136223846793005ull+1442695040888963407ull+worker;
+    return value;
+}
+
+/* Three rounds of one caller doing four units versus three workers plus the caller doing the same four units. Process CPU
+ * time over the parallel wall time directly measures the average cores granted, without treating a descheduled serial control
+ * as extra parallelism. The median rejects a single outlier; checking every result prevents elision of the fixed work. */
+static double calibrateParallelism()
+{
+    double factors[3]={};
+    for(unsigned round=0;round<3;++round) {
+        uint64_t expected[4]={},observed[4]={};
+        const double serialBegin=nowMs();
+        for(unsigned worker=0;worker<4;++worker)expected[worker]=calibrationWork(worker);
+        const double serialMs=nowMs()-serialBegin;
+        std::atomic<unsigned> ready{0};
+        std::atomic<bool> go{false};
+        std::vector<std::thread> workers;
+        workers.reserve(3);
+        for(unsigned worker=1;worker<4;++worker)workers.emplace_back([&,worker] {
+            ready.fetch_add(1,std::memory_order_release);
+            while(!go.load(std::memory_order_acquire))std::this_thread::yield();
+            observed[worker]=calibrationWork(worker);
+        });
+        ready.fetch_add(1,std::memory_order_release);
+        while(ready.load(std::memory_order_acquire)!=4)std::this_thread::yield();
+        const double parallelBegin=nowMs();
+        const std::clock_t cpuBegin=std::clock();
+        go.store(true,std::memory_order_release);
+        observed[0]=calibrationWork(0);
+        for(auto &worker:workers)worker.join();
+        const double parallelMs=nowMs()-parallelBegin;
+        const double cpuMs=1000.0*double(std::clock()-cpuBegin)/CLOCKS_PER_SEC;
+        for(unsigned worker=0;worker<4;++worker)CHECK(observed[worker]==expected[worker]);
+        factors[round]=std::min(4.0,cpuMs/parallelMs);
+        std::printf("HOSTLOAD p1wire calibration try=%u/3 serial_ms=%.2f parallel_ms=%.2f cpu_ms=%.2f parallel_cores=%.2fx wall_speedup=%.2fx\n",
+                    round+1,serialMs,parallelMs,cpuMs,factors[round],serialMs/parallelMs);
+    }
+    std::sort(factors,factors+3);
+    return std::min(4.0,factors[1]);
+}
 
 /* The spans of a BO: in order, from offset 0, covering every byte, each page-aligned. */
 static bool spansCover(const NativeAdrenoMemory &m)
@@ -139,6 +189,35 @@ static void waitUntil(const auto &ready)
         std::this_thread::yield();
     }
 }
+/* The deterministic overlap assertion: the expensive split prepare work runs on more than one thread whatever the host's
+ * core count. Every 1 MiB part's prepare hook (after its busy wiring work) counts; the first caller then waits --
+ * yielding, so a single core still progresses -- until a second thread's expensive prepare has finished too. The waiter
+ * is blocked, so the second completion can only come from another thread: a path that serialises the wiring onto one
+ * thread never sees it and fails here. This holds on any core count, where the 1.8x timing gate can only be evaluated
+ * on a host that measured >= 3 parallel cores. */
+static std::atomic<unsigned> overlapSeen;
+static IOReturn overlapPrepare(size_t bytes)
+{
+    if(bytes!=(1u<<20))return kIOReturnSuccess;
+    const unsigned seen=overlapSeen.fetch_add(1,std::memory_order_acq_rel)+1;
+    if(seen==1)waitUntil([] {return overlapSeen.load(std::memory_order_acquire)>=2;});
+    return kIOReturnSuccess;
+}
+static void overlapWhileWiring()
+{
+    fixture.mode=ScatterUnlessContiguous;
+    fixture.prepare_ns_per_page=1000;   /* expensive: a 1 MiB part is 256 pages of wiring work */
+    native_adreno_wire_workers=3;
+    overlapSeen=0;
+    fixture.prepare_hook=overlapPrepare;
+    NativeAdrenoMemory m;
+    OK(!m.allocateUser(4u<<20,40,4u<<20,true) && m.partCount()==4);
+    fixture.prepare_hook=nullptr;
+    OK(overlapSeen.load(std::memory_order_acquire)==4);   /* every part's expensive prepare ran; the first watched a second thread's */
+    OK(!m.release());
+    fixture.prepare_ns_per_page=0;
+    clean();
+}
 static IOReturn pressurePrepare(size_t bytes)
 {
     if(bytes==1u<<20) {
@@ -184,34 +263,60 @@ static void cancellationUnderPressure()
     clean();
 }
 /* The micro-benchmark: BoAlloc's allocation path (descriptor, wiring, physical walk, view) at 1 us of wiring per 4 KiB page.
- * Its split-vs-serial ratio is PRINTED and never asserted: on a host whose cores are oversubscribed the two modes compete
- * for the same run queue, so the ratio measures the host, not the wiring (measured 1.19x for 64 MiB at a load average of
- * 29 on 18 cores, where a quiet host shows ~4x). That parallel wiring happens at all is proved separately, by
- * parallelWiring()'s high-water mark, which holds whatever the load. */
+ * Its split-vs-serial ratio for the timing cases (>= 16 MiB at the tablet's wiring cost) is the original 1.8x gate,
+ * evaluated only when calibration measured >= 3 parallel cores on this host; below that it is reported INCONCLUSIVE and
+ * never passed on a lowered gate -- on a host whose cores are oversubscribed the two modes compete for the same run
+ * queue, so the ratio measures the host, not the wiring (measured 1.19x for 64 MiB at a load average of 29 on 18 cores,
+ * where a quiet host shows ~4x). That parallel wiring happens at all is proved separately, on any core count with no
+ * wall-clock figure in it, by overlapWhileWiring()'s deterministic rendezvous and parallelWiring()'s high-water mark. */
 static void bench(unsigned ns)
 {
     fixture.mode=ScatterUnlessContiguous;fixture.prepare_ns_per_page=ns;
     const size_t sizes[]={size_t(1)<<20,size_t(4)<<20,size_t(16)<<20,size_t(64)<<20};
     for(size_t bytes:sizes) {
-        double ms[2]={0,0};
-        for(unsigned mode=0;mode<2;++mode) {
-            native_adreno_wire_workers=mode?3:0;
-            const unsigned rounds=bytes>=(size_t(64)<<20)?3:8;
-            double best=1e30;
-            for(unsigned r=0;r<rounds;++r) {
-                NativeAdrenoMemory m;
-                const double t0=nowMs();
-                CHECK(!m.allocateUser(bytes,40,bytes,true));
-                const double t1=nowMs();
-                CHECK(!m.release());
-                if(t1-t0<best)best=t1-t0;
+        const bool timingCase=ns && bytes>=(size_t(16)<<20);
+        bool speedupMet=!timingCase;
+        for(unsigned attempt=1;attempt<=(timingCase?3u:1u);++attempt) {
+            double ms[2]={0,0};
+            for(unsigned mode=0;mode<2;++mode) {
+                native_adreno_wire_workers=mode?3:0;
+                const unsigned rounds=bytes>=(size_t(64)<<20)?3:8;
+                double best=1e30;
+                for(unsigned r=0;r<rounds;++r) {
+                    NativeAdrenoMemory m;
+                    const double t0=nowMs();
+                    CHECK(!m.allocateUser(bytes,40,bytes,true));
+                    const double t1=nowMs();
+                    CHECK(!m.release());
+                    if(t1-t0<best)best=t1-t0;
+                }
+                ms[mode]=best;
             }
-            ms[mode]=best;
+            const double pages=double(bytes/4096),speedup=ms[0]/ms[1];
+            std::printf("BENCH wiring %u ns/page, %4zu MiB: serial %.2f ms (%.3f us/page), 3 workers + caller %.2f ms (%.3f us/page), %.2fx\n",ns,
+                bytes>>20,ms[0],1000*ms[0]/pages,ms[1],1000*ms[1]/pages,speedup);
+            if(timingCase) {
+                if(speedupGateActive) {
+                    speedupMet=speedup>=wireSpeedupRequired;
+                    std::printf("HOSTLOAD p1wire speedup try=%u/3 bytes_mib=%zu parallel_capacity=%.2fx required=%.2fx observed=%.2fx\n",
+                                attempt,bytes>>20,parallelCapacity,wireSpeedupRequired,speedup);
+                } else {
+                    /* Calibration did not measure >= 3 parallel cores: the 1.8x gate is not evaluated and is never
+                     * lowered to a gate that serialized wiring could pass. The check is reported explicitly
+                     * INCONCLUSIVE; the overlap case above proves the expensive prepare work's parallel dispatch
+                     * deterministically, on any core count. */
+                    std::printf("p1wire speedup INCONCLUSIVE capacity=%.2fx bytes_mib=%zu observed=%.2fx (the 1.80x gate needs >= 3 parallel cores)\n",
+                                parallelCapacity,bytes>>20,speedup);
+                    speedupMet=true;
+                }
+            }
+            if(speedupMet)break;
         }
-        const double pages=double(bytes/4096);
-        std::printf("BENCH wiring %u ns/page, %4zu MiB: serial %.2f ms (%.3f us/page), 3 workers + caller %.2f ms (%.3f us/page), %.2fx "
-            "(informational only: the ratio is the host's load, not the wiring)\n",ns,
-            bytes>>20,ms[0],1000*ms[0]/pages,ms[1],1000*ms[1]/pages,ms[0]/ms[1]);
+        /* The parts must be wired at the same time: the original 1.8x bound with its bounded timing retries, evaluated
+         * only when calibration measured >= 3 parallel cores on this host; below that the speedup check is reported
+         * INCONCLUSIVE, never passed on a lowered gate. Functional allocation, layout, publication and release checks
+         * above are identical on every attempt and are never retried away. */
+        CHECK(speedupMet);
     }
     fixture.prepare_ns_per_page=0;
     clean();
@@ -251,9 +356,17 @@ static void parallelWiring()
 
 int main(int argc,char **argv)
 {
+    parallelCapacity=calibrateParallelism();
+    /* The 1.8x bound is kept as it was and the calibration stays diagnostic: the gate is evaluated only when the host
+     * measured >= 3 parallel cores; below that the speedup check is reported INCONCLUSIVE, never passed on a lowered
+     * gate, and the deterministic overlap case below carries the parallel-wiring proof on any core count. */
+    speedupGateActive=parallelCapacity>=3.0;
+    std::printf("HOSTLOAD p1wire calibrated parallel_capacity=%.2fx required_speedup=%.2fx (%s)\n",parallelCapacity,wireSpeedupRequired,
+                speedupGateActive?"original 1.8x bound":"INCONCLUSIVE: fewer than 3 parallel cores measured; the 1.8x gate is not evaluated");
     cancellationUnderPressure();
     layouts();
     const unsigned both=together();
+    overlapWhileWiring();
     parallelWiring();
     const bool full=argc>1 && !strcmp(argv[1],"--bench");
     bench(0);      /* our own path alone: descriptors, the physical walk, the view */
@@ -262,7 +375,11 @@ int main(int argc,char **argv)
     std::printf("PASS: split user BOs (GPU-PAGED P1b): %u checks: no workers = one named entry; >= 1 MiB in up to workers+1 parts on 64 KiB "
         "boundaries, spans in order over every byte, one IOMultiMemoryDescriptor view holding every part, released whole; a failed part "
         "fails the BO and leaves nothing; close under memory pressure drains started parts and skips the rest; "
-        "%u BOs from 4 threads at once; two parts' prepare() live at the same instant (a high-water mark, load-independent); "
-        "the bench's split/serial ratio is printed, never asserted\n",checks,both);
+        "%u BOs from 4 threads at once; expensive split prepares observed finishing on two threads whatever the core count; two parts' "
+        "prepare() live at the same instant (a high-water mark, load-independent); %s; "
+        "HOSTLOAD parallel_capacity=%.2fx required_speedup=%.2fx\n",checks,both,
+        speedupGateActive?"at 1 us per page 16 and 64 MiB wire >= 1.80x faster split":
+                          "speedup INCONCLUSIVE (capacity below 3x, the 1.80x gate not evaluated)",
+        parallelCapacity,wireSpeedupRequired);
     return 0;
 }
