@@ -66,12 +66,13 @@ if [ ! -f "$out/translator/Cargo.toml" ] ||
   # takes the first pattern that matches, so the exclude precedes the includes)
   # and the closing sed below sets the Direct line's version. The docs include
   # lets a ported patch's own test read the ledger row it adds (docs are not
-  # compiled; only shader-perf4-api and shader-perf4 carry a docs hunk).
+  # compiled; only shader-perf4-api and shader-perf4 carry a docs hunk). The refusal-surface reach table goes with the
+  # docs ledger (0032 adds InlineAsm to both; refusal_surface.py --check reads them together).
   git -C "$stage" init -q
   for ((i = 2; i < ${#patches[@]} - 1; ++i)); do
     git -C "$stage" apply --exclude='crates/metal2vulkan/src/cache/mod.rs' \
       --include='crates/metal2vulkan/**' --include='crates/metal2vulkan-air/**' \
-      --include='docs/**' "${patches[i]}"
+      --include='docs/**' --include='scripts/refusal-surface/reach.tsv' "${patches[i]}"
   done
   git -C "$stage" apply --exclude='crates/metal2vulkan/src/cache/mod.rs' "${patches[i]}"
   git -C "$stage" apply "$standalone_patch"
