@@ -215,17 +215,19 @@ bool valid_layout(const Dispatch& d)
          d.descriptors.address) &&
         (d.descriptors.bytes % 64 || !d.descriptors.contains(d.descriptors.address, d.descriptors.bytes, 64)))
         return false;
-    if ((v.isam_bindings & (~v.bindings | v.writes)) ||
+    if ((v.isam_bindings & (~v.bindings | v.writes)) || (v.isam_byte_bindings & ~v.isam_bindings) ||
         (v.isam_bindings && !d.ibo_table.contains(d.ibo_table.address,
                            std::popcount(v.isam_bindings) * sizeof(tex::TextureDescriptor), 64)))
         return false;
 
     const unsigned argument_dwords = v.storage_dwords ? 0 : 4 * std::bit_width(v.bindings);
+    // Descriptor-only AIR may use the immutable null record for guarded reads.
+    const bool null_root = v.storage_dwords && v.argument_dwords == 2 && !v.root_dwords;
     if ((!v.uses_root_table && v.argument_dwords != argument_dwords) ||
         (v.uses_root_table &&
          ((v.argument_dwords != 2 && (v.argument_dwords || !v.root_dwords)) ||
           !d.root_table.contains(d.root_table.address, sizeof(RootTable), 32) ||
-          (!v.physical_spirv && !v.uses_ray_intersection))) ||
+          (!v.physical_spirv && !v.uses_ray_intersection && !null_root))) ||
         (v.root_dwords && !upload_span(d.root_table, d.root_table.address, v.root_dwords * 4)) ||
         (v.argument_dwords &&
          !upload_span(d.argument_table, d.argument_table.address, v.argument_dwords * 4)) ||
@@ -242,7 +244,7 @@ bool valid_layout(const Dispatch& d)
 
     for (unsigned i = 0; i < d.arguments.size(); ++i) {
         const auto range = d.arguments[i];
-        if ((v.isam_bindings & (1u << i)) && !isam_range(range, v.isam_prefix_words[i]))
+        if ((v.isam_bindings & (1u << i)) && !isam_range(range, v, i))
             return false;
         if ((v.bindings & (1u << i)) &&
             (range.bytes > UINT32_MAX ||
@@ -349,6 +351,12 @@ bool isam_range(GpuRange range, unsigned prefix_words)
            range.contains(range.address, range.bytes, 4);
 }
 
+bool isam_range(GpuRange range, const piano_direct_shader& shader, unsigned slot)
+{
+    return isam_range(range, shader.isam_prefix_words[slot]) &&
+           (!(shader.isam_byte_bindings & (1u << slot)) || range.bytes % sizeof(uint32_t) == 0);
+}
+
 IboTable pack_ibo_table(const Dispatch& d)
 {
     IboTable table{};
@@ -357,7 +365,7 @@ IboTable pack_ibo_table(const Dispatch& d)
         if (!(d.shader.isam_bindings & (1u << i)))
             continue;
         const auto range = d.arguments[i];
-        if (!isam_range(range, d.shader.isam_prefix_words[i]))
+        if (!isam_range(range, d.shader, i))
             throw std::invalid_argument("buffer range is outside the Gen8 ISAM descriptor limits");
         table[slot++] = tex::pack_typed_buffer(
             {.format = tex::Format::r16_uint, .element_count = uint32_t(range.bytes / isam_element_bytes)},

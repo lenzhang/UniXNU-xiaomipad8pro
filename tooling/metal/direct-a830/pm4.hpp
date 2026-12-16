@@ -95,6 +95,7 @@ struct RootTable {
 ArgumentTable pack_arguments(const Dispatch& dispatch);
 ArgumentTable pack_storage_arguments(const Dispatch& dispatch);
 bool isam_range(GpuRange range, unsigned prefix_words = 0);
+bool isam_range(GpuRange range, const piano_direct_shader& shader, unsigned slot);
 IboTable pack_ibo_table(const Dispatch& dispatch);
 RootTable pack_roots(const Dispatch& dispatch);
 void append_resident_ranges(RootTable&, std::vector<GpuRange>&, std::byte*);
