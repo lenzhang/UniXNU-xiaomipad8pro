@@ -539,6 +539,11 @@ void scmiSleep(void *, uint32_t ms) { IOSleep(ms); }
 // ------------------------------------------------------------------------------------------------------------- CPU topology
 // kDomains counts DT-mapped CPU clusters, independently of PROTOCOL_ATTRIBUTES.
 constexpr unsigned kMaxCpus = 16, kDomains = 2;
+// The GPU-active CPU floor (GpuActiveFloor.h, 2026-12-16): the pad2 knob session's sweep levels - the fastest level at or below
+// 3532 MHz on cpu0-5 (its table top, 3532.8) and at or below 3513 MHz on cpu6-7 (3513.6, the level the session's sweep1 pinned;
+// GB6's GPU score +2.9 % with both clusters there). Only a Governor floor request: Governor::enforce keeps it under the ceiling,
+// so the thermal limit, the skin steps and the hard caps always win.
+constexpr uint32_t kGpuFloorMhz[kDomains] = {3532, 3513};
 struct Cpu {
   unsigned id, domain;
   uint32_t phys;
@@ -2640,7 +2645,7 @@ void PianoThermal::cpuStart()
          gArgs.acFloor, gArgs.acFloor ? gArgs.acFloor0 : 0u, gArgs.acFloor,
          gArgs.acFloorAuto ? " or Automatic" : "", gArgs.lpmCap, gArgs.lpmCap ? gArgs.lpmCap0 : 0u, gArgs.lpmCap);
   if (cpuOk_ && mode == CpuMode::govern)
-    note("gpu-floor: the GPU-active CPU floor (GpuActiveFloor.h) is on by default: while the GPU's busy is at or above 40 % "
+    note("gpu-floor: the GPU-active CPU floor (GpuActiveFloor.h) is on by default: while the GPU's busy is at or above 40 %% "
          "averaged over 100 ms, both clusters get a floor of %u / %u MHz (cpu0-5 / cpu6-7, the pad2 sweep session's levels); "
          "released after 500 ms below the threshold; held while ac-strong; never in Low Power or battery-low; under every "
          "ceiling (thermal limit, skin steps, hard caps); machdep.piano_cpufreq_gpu_floor shows the state and counters",
@@ -3067,12 +3072,6 @@ void PianoThermal::cpuUpdateSocLimit()
     }
   }
 }
-
-// The GPU-active CPU floor (GpuActiveFloor.h, 2026-12-16): the pad2 knob session's sweep levels - the fastest level at or below
-// 3532 MHz on cpu0-5 (its table top, 3532.8) and at or below 3513 MHz on cpu6-7 (3513.6, the level the session's sweep1 pinned;
-// GB6's GPU score +2.9 % with both clusters there). Only a Governor floor request: Governor::enforce keeps it under the ceiling,
-// so the thermal limit, the skin steps and the hard caps always win.
-constexpr uint32_t kGpuFloorMhz[kDomains] = {3532, 3513};
 
 [[clang::noinline]] void PianoThermal::cpuUpdateGpuFloor(uint64_t nowMs, perf::PowerState pstate)
 {
