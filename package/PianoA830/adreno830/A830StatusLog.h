@@ -35,9 +35,9 @@ struct A830StatusLog {
     __attribute__((noinline)) void thermal(Note out,bool verbose,uint64_t us,const A830R3bThermal &t,unsigned effective) {
         const bool thermChange=therm.changed(t.minValid,t.healthy,t.skinValid,t.step,t.boardCap,t.activeBand(),effective,
             dieBand(t.raw,t),dieBand(t.filter16/16,t));
-        out(verbose || thermChange,"R3b THERM at-us=%llu seq=%llu reads=%u min-valid=%x gap-us=%llu peaks=%d,%d,%d,%d,%d,%d,%d,%d raw=%d filtered=%d filtered-peak=%d trend=%d step=%u board-cap=%u effective=%u downs=%u ups=%u healthy=%u",
+        out(verbose || thermChange,"R3b THERM at-us=%llu seq=%llu reads=%u min-valid=%x gap-us=%llu peaks=%d,%d,%d,%d,%d,%d,%d,%d raw=%d filtered=%d filtered-peak=%d trend=%d step=%u skin-band=%u board-cap=%u effective=%u downs=%u ups=%u healthy=%u",
             us,t.sequence,t.reads,t.minValid,t.maxGap/1000,t.peaks[0],t.peaks[1],t.peaks[2],t.peaks[3],t.peaks[4],t.peaks[5],t.peaks[6],t.peaks[7],
-            t.raw,t.filter16/16,t.peakFilter16/16,t.trend,t.step,t.boardCap,effective,t.downs,t.ups,t.healthy);
+            t.raw,t.filter16/16,t.peakFilter16/16,t.trend,t.step,unsigned(t.activeBand()),t.boardCap,effective,t.downs,t.ups,t.healthy);
     }
     bool levelChanged(unsigned lv,unsigned cap,const A830R3bThermal &t,const char *bind,const char *why) {
         const bool changed=level.changed(lv,cap,t.cause,t.skinTable) || strcmp(lastBind,bind) || strcmp(lastWhy,why);

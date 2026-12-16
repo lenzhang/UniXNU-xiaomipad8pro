@@ -41,7 +41,7 @@ int main(void)
     char text[768];
     for (unsigned i=0;i<sizeof(stages)/sizeof(stages[0]);++i) {
         r[piano_event_slot(&next)]=(uint8_t)stages[i];
-        for (unsigned site=PR_NONE;site<=PR_GPU_RESET+5;++site) {
+        for (unsigned site=PR_NONE;site<=PR_GPU_RESET+6;++site) {
             if (!strcmp(piano_site_name(site),"invalid")) continue;
             r[PH_SITE]=(uint8_t)site;
             piano_record_decode(r,text,sizeof(text));
@@ -50,6 +50,9 @@ int main(void)
             assert(!strncmp(text,expected,strlen(expected)));
         }
     }
+    assert(!strcmp(piano_event_name(PH_GPU_VETO+6),"A830-veto-raw125"));
+    assert(!strcmp(piano_site_name(PR_GPU_OFF+6),"A830-off-raw125"));
+    assert(!strcmp(piano_site_name(PR_GPU_RESET+6),"A830-reset-raw125"));
     r[PH_SITE]=PR_PE_RESET;
     piano_record_decode(r,text,sizeof(text));
     assert(!strcmp(text,"last=final-PEHaltRestart resetter=PE-reset watchdog=off trail=reboot>A830-shutdown>"

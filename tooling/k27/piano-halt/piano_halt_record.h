@@ -14,9 +14,9 @@ static inline const char *piano_event_name(unsigned e)
         "NativeRamBlock","NativeUfs","PianoWifi","PianoBluetooth","PianoPower","PianoIR","PianoTorch",
         "console-restart","thermal-halt","halt-timeout","panic","console-panic","quick-reboot","guard-no-ping","console-fastboot"};
     static const char *const veto[] = {"A830-veto-raw105","A830-veto-deadline","A830-veto-strict-off",
-        "A830-veto-restart-reoff","A830-veto-lost-off"};
+        "A830-veto-restart-reoff","A830-veto-lost-off","A830-veto-raw125"};
     if (e < sizeof(names)/sizeof(names[0])) return names[e];
-    if (e > PH_GPU_VETO && e <= PH_GPU_VETO + 5) return veto[e-PH_GPU_VETO-1];
+    if (e > PH_GPU_VETO && e <= PH_GPU_VETO + 6) return veto[e-PH_GPU_VETO-1];
     return "invalid";
 }
 static inline const char *piano_site_name(unsigned s)
@@ -25,12 +25,12 @@ static inline const char *piano_site_name(unsigned s)
         "guard-test-watchdog-armed","PE-reset","PE-off","halt-fallback-reset","halt-fallback-off",
         "panic-PE-reset","panic-PE-off","panic-fallback-reset","panic-fallback-off","USB-PE-reset","USB-fastboot-PE-reset"};
     static const char *const off[] = {"A830-off-raw105","A830-off-deadline","A830-off-strict-off",
-        "A830-off-restart-reoff","A830-off-lost-off"};
+        "A830-off-restart-reoff","A830-off-lost-off","A830-off-raw125"};
     static const char *const reset[] = {"A830-reset-raw105","A830-reset-deadline","A830-reset-strict-off",
-        "A830-reset-restart-reoff","A830-reset-lost-off"};
+        "A830-reset-restart-reoff","A830-reset-lost-off","A830-reset-raw125"};
     if (s < sizeof(names)/sizeof(names[0])) return names[s];
-    if (s > PR_GPU_OFF && s <= PR_GPU_OFF+5) return off[s-PR_GPU_OFF-1];
-    if (s > PR_GPU_RESET && s <= PR_GPU_RESET+5) return reset[s-PR_GPU_RESET-1];
+    if (s > PR_GPU_OFF && s <= PR_GPU_OFF+6) return off[s-PR_GPU_OFF-1];
+    if (s > PR_GPU_RESET && s <= PR_GPU_RESET+6) return reset[s-PR_GPU_RESET-1];
     return "invalid";
 }
 // 0 virgin, 1 previous boot, 2 interrupted clearing, -1 foreign.
