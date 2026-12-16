@@ -134,6 +134,22 @@ class Run:
             return False
         return None
 
+    def caps_lock_on(self):
+        """True/False from the HID system's modifier state (CGEventSourceFlagsState, AlphaShift 0x10000); None if unreadable."""
+        out = self.pad.run("/usr/bin/osascript -l JavaScript -e 'ObjC.import(\"CoreGraphics\"); $.CGEventSourceFlagsState(1)'",
+                           timeout=30).stdout.strip()
+        try:
+            return bool(int(out) & 0x10000)
+        except ValueError:
+            return None
+
+    def caps_off(self):
+        """Caps Lock off before any typing (12-16: a Caps Lock left on made every HID unlock of the secret fail)."""
+        if self.caps_lock_on():
+            self.hid.key("capslock")
+            time.sleep(0.5)
+            self.log(f"  Caps Lock was on: toggled off (now on={self.caps_lock_on()})")
+
     def unlock(self, secret_path):
         """HID: wake, type the login secret into the lock screen's focused field, Return; True once unlocked."""
         from pathlib import Path
@@ -141,6 +157,7 @@ class Run:
             self.ensure_lit()
             self.hid.key("shift")
             time.sleep(1.0)
+            self.caps_off()
             self.hid.type_secret(Path(secret_path).read_text().splitlines()[0])
             self.hid.key("return")
             for _ in range(20):

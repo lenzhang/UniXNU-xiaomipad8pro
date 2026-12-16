@@ -622,6 +622,7 @@ def vt_video_tour(run, drag_s=6.0, scroll_s=3.0):
             m.checkpoint_ring()
 
         sw, sh = (int(float(v)) for v in run.screen[:2]) if len(run.screen) >= 2 else (1512, 1008)
+        run.caps_off()
         run.mouse_to(sw // 2, sh // 2)
         # 1) idle across a minute change: start at :52 on the pad's clock, 12 s
         sec = run.pad.run("/bin/date +%S").stdout.strip()
