@@ -13,7 +13,8 @@
 //   piano-thermal=2  level 1 + the protection policy (Policy.h): warm (85 C) logged; at a sensor's stock passive trip the GPU is
 //                    capped (PianoA830's "piano-gpu-ceiling", reversible) or, while PianoA830 has none, parked at its lowest level
 //                    for the rest of the boot (its exported adreno830_dcvs_park; at critical always); at the stock
-//                    critical trip - piano-thermal-margin (10 C) held for 1 s: logged loudly (every 5 s), and with
+//                    critical trip (125 C; margin 0 since 2026-12-16 - piano-thermal-margin drives only the CPU ladder's cut)
+//                    held for 1 s: logged loudly (every 5 s), and with
 //                    piano-thermal-shutdown=1 the kernel's halt (reboot_kernel(RB_HALT): processes signalled, disks synced and
 //                    unmounted, IOKit's shutdown notifications, PSCI SYSTEM_OFF). Default 1, the halt (c17.2); =0 keeps the log-only rule.
 //   piano-cpufreq=1  the CPU clusters over SCMI (Scmi.h): protocol, domains, levels, the level each cluster is at (LEVEL_GET), then
@@ -2011,19 +2012,24 @@ bool PianoThermal::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
   gStartNs = nowNs();
-  note("start: piano-thermal=%u piano-cpufreq=%u shutdown=%u poll %u ms, log every %u s, warm %u C, critical margin %u C, clock %u, "
+  note("start: piano-thermal=%u piano-cpufreq=%u shutdown=%u poll %u ms, log every %u s, warm %u C, ladder margin %u C, clock %u, "
        "srot %u, delay %u s",
        gArgs.level, gArgs.cpufreq, gArgs.shutdown, gArgs.pollMs, gArgs.logS, gArgs.warmC, gArgs.marginC, gArgs.clock, gArgs.srot,
        gArgs.delay);
   note("level %u: %s%s", gArgs.level,
-       gArgs.level >= 2 ? "readout + protection (GPU park at the stock passive trip, alarm at critical - margin)"
+       gArgs.level >= 2 ? "readout + protection (GPU park at the stock passive trip, halt at the stock critical - margin 0; the CPU "
+                           "ladder keeps piano-thermal-margin)"
                         : "readout only: loads, nothing written",
        gArgs.cpufreq ? "; piano-cpufreq: SCMI messages to the CPUCP (shared memory + doorbell)" : "");
   PolicyConfig pc;
   pc.warmDeci = int32_t(gArgs.warmC) * 10;
-  pc.criticalMarginDeci = int32_t(gArgs.marginC) * 10;
+  pc.criticalMarginDeci = 0;   // the halt is the stock critical (125.0 C); marginC drives only the CPU ladder's cut (gTrips)
   pc.criticalMaxGapMs = gArgs.fastMs > 50 ? 2 * gArgs.fastMs : 100;
   policy_ = Policy(pc);
+  const Deci haltC0(policy_.criticalDeci(0, 0)), haltC1(policy_.criticalDeci(1, 0)), haltGpu(policy_.criticalDeci(2, 0)),
+    haltNsp(policy_.criticalDeci(3, 0));
+  note("halt thresholds: cpu0 %s C cpu1 %s C gpu %s C nsp %s C (stock critical, margin 0); shutdown=%u", haltC0.s, haltC1.s,
+       haltGpu.s, haltNsp.s, gArgs.shutdown);
   setProperty("piano-thermal", gArgs.level, 32);
   setProperty("piano-cpufreq", gArgs.cpufreq, 32);
   if (gArgs.cpufreq >= 2) {
