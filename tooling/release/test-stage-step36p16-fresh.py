@@ -344,8 +344,8 @@ class Options(unittest.TestCase):
             (('--step', '24'), refused),
             (('--step', '23', '--step22', 'x', '--step23', 'y'), refused),
             (('--step', '25', '--step24', 'x'), 'unrecognized arguments: --step24'),
-            (('--step', '49', '--step24', 'x'), "argument --step: invalid choice: '49' (choose from '16', '18', '19', "
-                                                  "'20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '30', '31', '32', '33', '34', '35', '36', '37', '38', '39', '40', '41', '42', '43', '44', '45', '46', '47', '48')"),
+            (('--step', '50', '--step24', 'x'), "argument --step: invalid choice: '50' (choose from '16', '18', '19', "
+                                                  "'20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '30', '31', '32', '33', '34', '35', '36', '37', '38', '39', '40', '41', '42', '43', '44', '45', '46', '47', '48', '49')"),
             (('--step', '26', '--step25', 'x', '--fastrpc-stage', 'f', '--drop-unit', 'u'), '--drop-unit starts at Step 3.6.27'),
         ):
             with self.subTest(argv=argv):
@@ -452,6 +452,18 @@ class Options(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(message, result.stderr)
 
+    def test_step_49_is_the_kc_and_userland_release_over_step_48(self):
+        # Step 3.6.49 ("S49"): its own audited KC batch (KC map 49 -> 49) + userland over pad2's installed Step 3.6.48,
+        # through --step48.
+        self.assertEqual(G['INSTALLED_PREDECESSOR'][49], 48)
+        self.assertEqual(G['DIRECT_SOURCE_49'] != '', True)
+        for argv, message in ((('--step', '49'), '--step48 is required only for Step 3.6.49'),
+                              (('--step', '48', '--step46', 'x', '--step48', 'y'), '--step48 is required only for Step 3.6.49')):
+            with self.subTest(argv=argv):
+                result = self.run_stager(*argv)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+
     def test_step_48_is_the_kc_and_userland_release_over_step_46(self):
         # Step 3.6.48 ("S48"): its own audited KC batch (KC map 48 -> 48) + userland over pad2's installed Step 3.6.46
         # (S47 never installed), through the existing --step46 with --predecessor-step 46.
@@ -542,7 +554,7 @@ class Options(unittest.TestCase):
                       "                            30: DIRECT_SOURCE_30, 31: DIRECT_SOURCE_31,\n"
                       "                            32: DIRECT_SOURCE_32, 33: DIRECT_SOURCE_33, 34: DIRECT_SOURCE_34, 35: DIRECT_SOURCE_35,\n"
                       "                            36: DIRECT_SOURCE_36, 37: DIRECT_SOURCE_37, 38: DIRECT_SOURCE_38,\n"
-                      "                            39: DIRECT_SOURCE_39, 40: DIRECT_SOURCE_40, 41: DIRECT_SOURCE_41, 42: DIRECT_SOURCE_42, 43: DIRECT_SOURCE_43, 44: DIRECT_SOURCE_44, 45: DIRECT_SOURCE_45, 46: DIRECT_SOURCE_46, 47: DIRECT_SOURCE_47, 48: DIRECT_SOURCE_48}[args.step]",
+                      "                            39: DIRECT_SOURCE_39, 40: DIRECT_SOURCE_40, 41: DIRECT_SOURCE_41, 42: DIRECT_SOURCE_42, 43: DIRECT_SOURCE_43, 44: DIRECT_SOURCE_44, 45: DIRECT_SOURCE_45, 46: DIRECT_SOURCE_46, 47: DIRECT_SOURCE_47, 48: DIRECT_SOURCE_48, 49: DIRECT_SOURCE_49}[args.step]",
                       STAGER.read_text())
         # Step 3.6.32 (pad2) carries the Step 3.6.31 producer unchanged.
         self.assertEqual((G['UNIFIED_EXECUTABLES'][32], G['DIRECT_DYLIBS'][32], G['DIRECT_SOURCE_32']),
