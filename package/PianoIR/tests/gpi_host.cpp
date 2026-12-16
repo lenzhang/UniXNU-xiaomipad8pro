@@ -13,9 +13,10 @@
 //           bytes match a locally wired copy, the completion arrives with the DMA TRE's ring address as ptr, and the
 //           send reports mode 2; a second send advances the ring; thread teardown issues STOP + DE_ALLOC (once each) +
 //           EV RESET + DE_ALLOC and clears SE_GSI_EVENT_EN;
-//   case C (group 5, the R3 shape): a simulated engine that never completes ends the send bounded (-ETIMEDOUT, well
-//           under the boot guard's window) with the clean teardown (one STOP + one DE_ALLOC, SE_GSI_EVENT_EN 0, gBusUp
-//           false, the refusal in the state line) and every later send refusing -ENODEV;
+//   case C (group 5, the R3 shape): a simulated engine that never completes ends the send bounded (-ETIMEDOUT, counted in
+//           the polls the kext's own gpiPoll budget allows - a figure the host's sleep granularity cannot move) with the
+//           clean teardown (one STOP + one DE_ALLOC, SE_GSI_EVENT_EN 0, gBusUp false, the refusal in the state line) and
+//           every later send refusing -ENODEV;
 //   case D (C175-EARLY-DEATH-RCA §7 fix 1, the DEFAULT-OFF gate): piano-ir-gpi ABSENT on the IF_DISABLE=1 engine -
 //           gpiUp never runs, the bring-up completes on the c17.4b config-only shape, the state line carries
 //           "disabled by default (set piano-ir-gpi=1 to opt in)", and a refused send writes NOTHING anywhere;
@@ -177,7 +178,11 @@ void IOLog(const char *format, ...) {
 }
 // A real microsecond delay: the kext's bounded polls must leave the simulator's ticks (100 us) room to interleave,
 // so a CHSTATE poll spans several ticks exactly as it would span hardware time on the tablet.
-void IODelay(unsigned microseconds) { usleep(microseconds); }
+// Counted as well: the kext's bounded polls (gpiPoll) advance by a fixed 10 us of COUNTED time per IODelay, so the number
+// of delays a send issues is a figure the host's sleep granularity cannot move - unlike the wall clock those delays take.
+static std::atomic<unsigned> gDelayCalls;
+static unsigned gSynthBytes;   // case B's synthesized segment: case C's send is the same NEC frame
+void IODelay(unsigned microseconds) { gDelayCalls.fetch_add(1, std::memory_order_relaxed); usleep(microseconds); }
 void IOSleep(unsigned) {}
 void *IOMallocData(size_t bytes) { return malloc(bytes); }
 void IOFreeData(void *p, size_t) { free(p); }
@@ -587,6 +592,7 @@ int main()
     CHECK(irSplitSegments(st, segs, kMaxSegments, &nSegs) == 0 && nSegs == 1);
     uint32_t words[kMaxSegmentBytes / 4u];
     const int synth = irSynthSegment(st, segs[0], words, kMaxSegmentBytes / 4u);
+    gSynthBytes = unsigned(synth);   // case C bounds its polled delays by this same segment's wire time
     uint8_t wire[kMaxSegmentBytes];
     irWireBytes(words, unsigned(synth) / 4u, wire);
     // send 1: the burst queues the exact §5 TREs, the completion completes, the mode is 2
@@ -629,12 +635,28 @@ int main()
     CHECK(boot.start(false));
     CHECK(gBusUp && gGpiUp);
     gSim.completeSends = false;
+    const unsigned delays_before = gDelayCalls.load(std::memory_order_relaxed);
     const uint64_t t0 = mach_absolute_time();
     PianoIrTxOut out;
     boot.sendNec(out);
     const uint64_t ms = (mach_absolute_time() - t0) / 1000000;
+    const unsigned delays = gDelayCalls.load(std::memory_order_relaxed) - delays_before;
     CHECK(out.err == kErrTimeout);   // bounded: the poll limit is ~0.25 s of counted polls, never a hang
-    CHECK(ms < 3000);
+    // Bounded by the product's own constants, not by the host's clock. gpiPoll steps by a counted 10 us per IODelay and
+    // stops at its limit, so the send issues exactly irFifoPollLimitUs of THIS segment's wire time in 10 us steps - and
+    // the teardown that follows issues four bounded channel/event commands of kCmdTimeoutUs each, which read back at once
+    // and so delay almost never. One segment times out (the send returns on the first). A poll loop that grew past its
+    // limit, or a wait with no limit at all, blows this figure however fast or slow the host sleeps; the wall clock
+    // cannot tell the two apart, because on an oversubscribed host usleep(10) can take milliseconds and the same bounded
+    // poll then measures seconds (the old < 3000 ms bound was tripped by load alone, with the poll count untouched: at a
+    // load average of 31 this same bounded send measured 2455 ms of host time for its 25659 delays).
+    const unsigned send_budget = irFifoPollLimitUs(gSynthBytes) / 10u + 1u;
+    const unsigned teardown_budget = 4u * (pianogpi::kCmdTimeoutUs / 10u + 1u);
+    CHECK(delays <= send_budget + teardown_budget);
+    CHECK(delays >= send_budget);   // the send polled its whole budget: it never gave up early
+    std::fprintf(stderr, "gpi case C: the send issued %u polled delays (budget %u) in %llu ms of host time "
+                         "(the count is the bound; the wall clock is the host's sleep granularity)\n",
+                 delays, send_budget, (unsigned long long)ms);
     CHECK(!gBusUp && !gGpiUp && gGpii == ~0u);
     simSettle();
     CHECK(gSim.chCmds[pianogpi::chStop] == 1 && gSim.chCmds[pianogpi::chDealloc] == 1);   // one STOP + one DE_ALLOC
