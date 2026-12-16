@@ -49,8 +49,11 @@ struct PolicyEvent {
   // the sensor that decided (the hottest relative to the threshold of the resulting state, or the hottest overall)
   unsigned controller, sensor;
   int32_t deci;
+  bool gpuPassive;           // a gpuss zone is at or above its stock passive trip: the GPU's own limit, not the CPU's
   bool changed() const { return before != after || unknownBefore != unknownAfter; }
-  bool gpuLimited() const { return incomplete || after >= State::passive; }
+  // The reversible GPU ceiling answers to the GPU zone or a blind poll, never to a CPU-zone trip: a CPU passive steps only the CPU
+  // ladder (Governor.h). Critical still parks on every zone (PianoThermal.cpp); the skin-band and battery paths are unchanged.
+  bool gpuLimited() const { return incomplete || gpuPassive; }
 };
 
 class Policy {
@@ -65,7 +68,7 @@ class Policy {
 
   PolicyEvent update(const Monitor &m, uint64_t nowMs)
   {
-    PolicyEvent e{state_, state_, unknown_, unknown_, false, !m.allFresh(), 0, 0, 0};
+    PolicyEvent e{state_, state_, unknown_, unknown_, false, !m.allFresh(), 0, 0, 0, false};
     if (!m.anyFresh()) {
       if (!noReading_) noReadingSinceMs_ = nowMs;
       if (noReading_ < 0xffffffffu) ++noReading_;
@@ -87,6 +90,7 @@ class Policy {
     // Which levels are entered and which are held.
     bool enter[4] = {true, false, false, false}, hold[4] = {true, false, false, false};
     unsigned who[4][2] = {};
+    bool gpuPassive = false;
     for (unsigned c = 0; c < kControllers; ++c)
       for (unsigned s = 0; s < kMap[c].count; ++s) {
         if (!m.fresh(c, s)) continue;
@@ -97,6 +101,8 @@ class Policy {
         const int32_t passive = passiveOf(sn) < critical - 50 ? passiveOf(sn) : critical - 50;
         const int32_t thr[4] = {0, config_.warmDeci, passive, critical};
         const int32_t hyst[4] = {0, config_.warmHystDeci, passiveHystOf(sn), config_.criticalHystDeci};
+        // The GPU ceiling tracks the gpuss zones only; a CPU-zone passive must not reach it.
+        if (isGpuDie(c, s) && t >= passive) gpuPassive = true;
         for (unsigned k = 1; k < 4; ++k) {
           if (k == unsigned(State::passive) && isGpuDie(c, s)) continue;
           if (t >= thr[k] && !enter[k]) {
@@ -107,6 +113,7 @@ class Policy {
           if (t >= thr[k] - hyst[k]) hold[k] = true;
         }
       }
+    e.gpuPassive = gpuPassive;
     // Only an observed hot streak counts. Time spent stalled between hot polls cannot confirm the trip.
     if (enter[3]) {
       if (criticalStreak_ && nowMs - lastCriticalMs_ > config_.criticalMaxGapMs) criticalStreak_ = 0;

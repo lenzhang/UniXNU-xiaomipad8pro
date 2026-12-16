@@ -231,7 +231,8 @@ struct Bench {
                                          : kTopLevel;
     CHECK(r.limits == Pair{limit, limit} && r.caps == Pair{kLevels[0][limit], kLevels[1][limit]});
     CHECK(b.cpu[0].ladderTripped() && b.cpu[1].ladderTripped());
-    CHECK(r.protection.gpuLimited() == (t >= 1000));
+    // The CPU ladder steps down through this band, but the GPU is never limited: every gpuss zone is below its 105 C passive trip.
+    CHECK(!r.protection.gpuLimited());
   }
   // Falling under the release point clears tripped (row 8); equality at 870 above left tripped set.
   CHECK(b.step(869).caps == kTop && !b.cpu[0].ladderTripped() && !b.cpu[1].ladderTripped());
