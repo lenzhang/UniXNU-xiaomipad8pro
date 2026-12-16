@@ -65,8 +65,9 @@ volatile uint64_t native_adreno_ownership[4];
  * counting it done. */
 extern "C" {volatile uint32_t native_adreno_wire_workers;volatile uint64_t native_adreno_wire_stats[6];
 volatile uint32_t native_adreno_wire_priority=NativeAdrenoWirePriorityDefault;}
-/* perf lane B2b (NativeAdrenoMemory.h): the chunked backing's counts, row 4 of machdep.piano_gpu_pt. */
-extern "C" {volatile uint64_t native_adreno_chunk_stats[4];}
+/* perf lane B2b (NativeAdrenoMemory.h): the chunked backing's counts and the live bytes of its wiring, row 4 of
+ * machdep.piano_gpu_pt. The live total is the bound on kernel-wired bytes memory policy A1 cannot charge to any task. */
+extern "C" {volatile uint64_t native_adreno_chunk_stats[5];volatile uint64_t native_adreno_chunk_live;}
 namespace {
 struct WireBatch {
     IOBufferMemoryDescriptor **parts;
@@ -754,7 +755,17 @@ IOReturn NativeAdrenoMemory::setPurgeable(uint32_t state,uint32_t *previous)
     if(!previous || state<NativeAdrenoPurgeableKeepCurrent || state>NativeAdrenoPurgeableEmpty)
         return kIOReturnBadArgument;
     if(!unmapped_ || quarantined_)return kIOReturnUnsupported;
-    if(chunked_)return kIOReturnUnsupported;   /* a contiguous chunk is wired by the kernel: no volatile or empty state (B2b) */
+    if(chunked_) {
+        /* a contiguous chunk is wired by the kernel: it has no volatile or empty state (B2b) and complete() of a contiguous buffer
+         * unmaps it without giving its pages back. Keeping the current state and asking for NonVolatile change nothing and must
+         * succeed (review P1: the selector must not fail on a BO the connection advertises as purgeable); only Volatile and Empty
+         * are unsupported here, and purgeable() is where a chunked BO says it is not purgeable. */
+        if(state==NativeAdrenoPurgeableKeepCurrent || state==NativeAdrenoPurgeableNonVolatile) {
+            *previous=NativeAdrenoPurgeableNonVolatile;
+            return kIOReturnSuccess;
+        }
+        return kIOReturnUnsupported;
+    }
     if(!volatileBacking() &&
         (state==NativeAdrenoPurgeableKeepCurrent || state==NativeAdrenoPurgeableNonVolatile)) {
         *previous=NativeAdrenoPurgeableNonVolatile;
@@ -1064,6 +1075,13 @@ void NativeAdrenoMemory::releaseChunks()
     if(multi_) {multi_->release();multi_=nullptr;}
     for(uint32_t i=0;i<chunk_count_;++i)if(chunks_[i])chunks_[i]->release();
     if(chunks_)IODelete(chunks_,IOBufferMemoryDescriptor *,chunk_count_);
+    /* the budget's bookkeeping (review P1): the bytes leave the live total once the chunks are given back. A BO whose wiring never
+     * succeeded never entered it (chunk_counted_bytes_ is 0 here), and a BO quarantined in release() does not reach this path -
+     * its chunks stay wired and stay counted, so no path can decrement twice. */
+    if(chunk_counted_bytes_) {
+        __atomic_fetch_sub(&native_adreno_chunk_live,chunk_counted_bytes_,__ATOMIC_RELAXED);
+        chunk_counted_bytes_=0;
+    }
     chunks_=nullptr;chunk_count_=0;chunked_=false;
 }
 IOReturn NativeAdrenoMemory::allocateChunked(size_t bytes,unsigned bits,size_t budget,bool wc,const uint32_t *cancel)
@@ -1073,6 +1091,16 @@ IOReturn NativeAdrenoMemory::allocateChunked(size_t bytes,unsigned bits,size_t b
     if(!bytes || (bytes&4095) || !outputWidth(bits) || !budget || budget>NativeAdrenoMemoryMaxBytes)
         return kIOReturnBadArgument;
     if(bytes>budget || bytes<NativeAdrenoChunkBytes)return kIOReturnBadArgument;
+    /* The bound (review P1): the ceiling keeps a BO from asking for one contiguous allocation per 64 KiB (16,384 of them for a
+     * 1 GiB BO), the budget from letting kernel-wired bytes that no ledger, footprint or jetsam can see grow without limit.
+     * Both are the fallback to the page list, never a refusal: the user client retries with allocateUser, which memory policy A1
+     * charges. Concurrent allocations can both pass the read, so the budget is a soft bound, overshot by one BO at most. */
+    const uint64_t live=__atomic_load_n(&native_adreno_chunk_live,__ATOMIC_RELAXED);
+    if(bytes>NativeAdrenoChunkMaxBoBytes || bytes+live>NativeAdrenoChunkBudgetBytes) {
+        __atomic_fetch_add(&native_adreno_chunk_stats[4],1u,__ATOMIC_RELAXED);   /* the bound turned it away */
+        failure_={"chunks",kIOReturnNoMemory};
+        return kIOReturnNoMemory;
+    }
     const unsigned count=unsigned((bytes+NativeAdrenoChunkBytes-1)/NativeAdrenoChunkBytes);
     return allocateChunks(bytes,UINT64_C(1)<<bits,count,wc,cancel);
 }
@@ -1157,6 +1185,10 @@ IOReturn NativeAdrenoMemory::allocateChunks(size_t bytes,uint64_t limit,unsigned
 #endif
     if(status) {failure_.status=status;(void)release();return status;}
     failure_={};
+    /* the budget's bookkeeping (review P1): only a BO whose wiring succeeded puts its bytes into the live total, and only those
+     * bytes come back - a BO that failed or was quarantined before this point never entered it */
+    chunk_counted_bytes_=bytes;
+    __atomic_fetch_add(&native_adreno_chunk_live,bytes,__ATOMIC_RELAXED);
     __atomic_fetch_add(&native_adreno_chunk_stats[0],1u,__ATOMIC_RELAXED);
     __atomic_fetch_add(&native_adreno_chunk_stats[1],count,__ATOMIC_RELAXED);
     return kIOReturnSuccess;

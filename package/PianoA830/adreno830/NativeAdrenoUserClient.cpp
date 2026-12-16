@@ -400,6 +400,9 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
     params->input_bits=input_bits_;params->output_bits=output_bits_;
     params->flags=NativeAdrenoParamsHostImport;
     if(abi_extensions_)params->flags|=NativeAdrenoParamsSubmitManifest|NativeAdrenoParamsSubmitManifestSeed;
+    /* The connection's capability: BoSetPurgeable is accepted on this connection. It is not a per-BO answer - the ABI has no
+     * query for one - and the truth per BO is NativeAdrenoMemory::purgeable(), false for a chunked BO whose pages the kernel
+     * wires and cannot give back (review P1; Volatile and Empty are unsupported for it, KeepCurrent and NonVolatile succeed). */
     if(vm_->paged() && window_bytes_)params->flags|=NativeAdrenoParamsPurgeable;
     params->max_bo_bytes=maxObjectBytes();   /* UniXNU-piano: the window's in macOS builds */
     return kIOReturnSuccess;
@@ -698,6 +701,9 @@ IOReturn NativeAdrenoUserClient::boSetPurgeable(const NativeAdrenoAbiBoSetPurgea
     const bool wasVolatile=entry->memory.volatileBacking();
     if(!wasVolatile && request.state>=NativeAdrenoPurgeableVolatile) {
         if(entry->mapping_leases || entry->memory.displayLease().held())return kIOReturnBusy;
+        /* the per-BO truth (review P1): a chunked BO's pages are wired by the kernel and cannot be given back, so the volatile
+         * and empty states are unsupported for it - answered before the park below, which would say kIOReturnBusy instead */
+        if(!entry->memory.purgeable())return kIOReturnUnsupported;
         if(!entry->memory.parked()) {
             if(const IOReturn status=parkEntries(entry))return status;
         }
