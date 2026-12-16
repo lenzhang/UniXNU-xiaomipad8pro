@@ -225,9 +225,9 @@ DIRECT_DYLIBS[46] = '247e4fddaaeb192d8bb4633eaccc0da23675ee9169d4975059f307275b6
 # Step 3.6.47 (2026-12-17, \"S47\"): the KC + userland release over pad2's installed Step 3.6.46 (own audited KC batch,
 # KC map 47 -> 47, kernel batch 1140cdb5): the kext batch (kext2, FastRPC probe, NPU default-on, A830 SMMU), the particle P1
 # fix, kextstack and vibrancy (claude/next = main 07b2b7d73).
-DIRECT_SOURCE_47 = 'PENDING'
-UNIFIED_EXECUTABLES[47] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[47] = 'PENDING'
+DIRECT_SOURCE_47 = '07b2b7d730b9e5349e423f9111bea4c53fc42f57'
+UNIFIED_EXECUTABLES[47] = {'pure-direct': '80f4b7d9ac688f06104e6ec2bc44dad6fd42c55087f361c3d2bfd687aacb0298'}
+DIRECT_DYLIBS[47] = '97c907b0cff7bf09878b2326c19ad071e17edc4cf09148e49f58c01fa120c8d8'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
