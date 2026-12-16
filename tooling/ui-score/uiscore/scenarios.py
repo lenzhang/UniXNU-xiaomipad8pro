@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """The scripted scenarios (SPEC.md): desktop S1-S10 and common apps A1-A11. Each runs inside Run.measure().
 Input only through HID; apps start through /usr/bin/open as the console user (uiprobe launch); no AppleScript."""
+import contextlib
 import math
 import plistlib
 import shlex
@@ -594,3 +595,126 @@ def a11_third_party(run, limit=5):
         m.extra["third_party"] = run.third_party
         for o in names:   # by bundle id: open -a misses names like "GravityMark_1.89" (status 256 on S36p29b)
             run.cold_warm(m, o, ["-b", run.key(o)] if "." in run.key(o) else ["-a", o])
+
+
+# ------------------------------------------------------------------------------------------------ VT: video tour
+# Owner 2026-12-16 17:3x: the pad1 visual check is a VIDEO of a scripted UI tour (HID only, no AppleScript) recorded by the
+# iPhone camera (tooling/ui-score/video-tour.sh), with the compositor's presented frames (flip ring) per step. Every step is a
+# phase; its wall-clock window goes to extra["wall"] (the video's clock) and the flip ring is read after each step (the ring
+# holds 8192 latches, 68 s at 120 Hz). Steps: idle across a minute change, Finder scroll + select, window drag, Notification
+# Center, Mission Control, OSK + typing, lock screen + login.
+VT_STEPS = ["idle-clock", "finder-scroll", "finder-select", "window-drag", "notification-center", "mission-control",
+            "osk-type", "lock-login"]
+
+
+def vt_video_tour(run, drag_s=6.0, scroll_s=3.0):
+    with run.measure("VT", procs=["Finder", "WindowServer"], title="video tour (HID only)") as m:
+        wall = m.extra.setdefault("wall", {})
+
+        @contextlib.contextmanager
+        def step(name):
+            w0 = time.time()
+            run.log(f"  VT step {name} start {w0:.3f}")
+            with m.phase(name):
+                yield
+            wall[name] = [w0, time.time()]
+            run.log(f"  VT step {name} end {wall[name][1]:.3f}")
+            m.checkpoint_ring()
+
+        sw, sh = (int(float(v)) for v in run.screen[:2]) if len(run.screen) >= 2 else (1512, 1008)
+        run.mouse_to(sw // 2, sh // 2)
+        # 1) idle across a minute change: start at :52 on the pad's clock, 12 s
+        sec = run.pad.run("/bin/date +%S").stdout.strip()
+        wait = (52 - int(sec)) % 60 if sec.isdigit() else 0
+        time.sleep(wait)
+        with step("idle-clock"):
+            time.sleep(12)
+        # 2) Finder: a long list, scroll down/up, then select items
+        run.launch(m, "Finder", ["-a", "Finder", "/System/Library/Frameworks"], "list")
+        time.sleep(1.5)
+        c = center_of(run, "Finder")
+        if c:
+            run.mouse_to(*c)
+        else:
+            m.note("no Finder window for the scroll")
+        with step("finder-scroll"):
+            scroll_block(run, m, scroll_s, -1)
+            scroll_block(run, m, scroll_s / 2, 1)
+        with step("finder-select"):
+            run.hid.click()
+            time.sleep(0.4)
+            for _ in range(5):
+                m.event(run.hid.key("down", kind="probe-select"), "probe-select")
+                time.sleep(0.35)
+        # 3) window drag (Finder title bar, circles)
+        w = run.windows("Finder")
+        grabbed = False
+        if w:
+            _, x, y, ww, hh = w[0]
+            for fx, dy in ((0.5, 12), (0.62, 12), (0.5, 26), (0.3, 8)):
+                run.mouse_to(x + int(ww * fx), y + dy)
+                run.hid.button(True)
+                for _ in range(8):
+                    run.hid.drag_step(5, 0)
+                    pace.wait(0.01)
+                run.hid.button(False)
+                time.sleep(0.4)
+                w2 = run.windows("Finder")
+                if w2 and (w2[0][1], w2[0][2]) != (x, y):
+                    grabbed = True
+                    break
+        m.extra["grabbed"] = grabbed
+        if not grabbed:
+            m.note("could not grab a Finder title bar: the drag step moves the pointer only")
+        run.hid.button(True)
+        with step("window-drag"):
+            t_end = time.time() + drag_s
+            k = 0
+            while time.time() < t_end:
+                a0, a1 = 2 * math.pi * k / 90, 2 * math.pi * (k + 1) / 90
+                dx = int(round(160 * (math.cos(a1) - math.cos(a0))))
+                dy = int(round(160 * (math.sin(a1) - math.sin(a0))))
+                m.event(run.hid.drag_step(dx, dy, kind="drag"), "drag")
+                pace.wait(0.008)
+                k += 1
+        run.hid.button(False)
+        # 4) Notification Center: click the menu-bar clock (top right), then close it again
+        with step("notification-center"):
+            run.mouse_to(sw - 40, 6)
+            m.event(run.hid.click(), "probe-nc")
+            time.sleep(2.5)
+            m.event(run.hid.click(), "probe-nc")
+            time.sleep(1.5)
+        run.mouse_to(sw // 2, sh // 2)
+        # 5) Mission Control open/close
+        with step("mission-control"):
+            for _ in range(2):
+                m.event(run.hid.key("ctrl+up", kind="probe-mc"), "probe-mc")
+                time.sleep(1.6)
+                m.event(run.hid.key("ctrl+up", kind="probe-mc"), "probe-mc")
+                time.sleep(1.6)
+        # 6) OSK (the Accessibility Keyboard, as the piano-osk policy turns it on) + a few keys into Finder's type-select
+        was = run.pad.asuser("/usr/bin/defaults read com.apple.universalaccess virtualKeyboardOnOff 2>/dev/null").stdout.strip()
+        osk_on = ("/usr/bin/defaults write com.apple.universalaccess virtualKeyboardOnOff -int 1; /System/Library/PrivateFrameworks/"
+                  "SystemAdministration.framework/Resources/activateSettings -u")
+        with step("osk-type"):
+            if was != "1":
+                run.pad.asuser(osk_on)
+                time.sleep(2.0)
+            for t in run.hid.type("system", gap_s=0.3, kind="probe-type"):
+                m.event(t, "probe-type")
+            time.sleep(1.0)
+        if was not in ("1", ""):
+            run.pad.asuser(f"/usr/bin/defaults write com.apple.universalaccess virtualKeyboardOnOff -int {int(was)}; "
+                           "/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings -u")
+        m.extra["osk_before"] = was
+        run.hid.key("cmd+w")
+        time.sleep(0.8)
+        # 7) lock screen, then log back in (HID secret, never printed)
+        with step("lock-login"):
+            m.event(run.hid.key("ctrl+cmd+q", kind="probe-lock"), "probe-lock")
+            time.sleep(4.0)
+            m.extra["locked_seen"] = run.locked()
+            ok = run.unlock(run.secret_path) if run.secret_path else False
+            m.extra["relogin"] = ok
+            time.sleep(2.0)
