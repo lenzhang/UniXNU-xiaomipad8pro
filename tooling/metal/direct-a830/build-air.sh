@@ -98,6 +98,10 @@ patches=(
   "$here/air/0044-app-0002-fat-slice-unwrap.patch"
   "$lineage/translator-threadgroup-zero-fill.patch"
   "$lineage/translator-threadgroup-explicit-zero-operands.patch"
+  # The pair moves 114 golden-hash cells (six rows across the committed profiles), so the table is
+  # re-blessed here instead of left stale under the bumped version -- the treatment 0035 gives the
+  # raster-order and loop-unroll output. The bless test's own output on this lane.
+  "$here/air/0048-translator-bless-golden-hashes-after-threadgroup-zero-fill.patch"
   # The GL front-end group (air-gld-prefix, gl-coreir-prefix-policy as air/0045, the abi set,
   # final15) keeps its own order: air-gld-prefix renames the air.* call prefix that 0045's enum
   # layout and final15's gl_prefix_enabled read, and 0045's hunks anchor on the FunctionGroups the
