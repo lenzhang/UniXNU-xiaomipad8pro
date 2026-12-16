@@ -1169,6 +1169,29 @@ stock skin steps of §14/§15 as the limiting skin curve; the silicon rules stay
   The GPU pack cap steps at 50/52/54/56/58 °C and composes with the skin cap in every Energy Mode.
   [Profile selection, GPU rungs and stock comparison](gpu-dvfs-thermal.md#docked-and-mobile-skin-bands)
 
+### 17. The GPU-active CPU floor: `machdep.piano_cpufreq_gpu_floor` (2026-12-16)
+
+The pad2 knob session of 20261216-s47/cpufloor pinned both clusters near the top while a GPU benchmark ran and gained +2.9 % on
+GB6's GPU score (ksw 15381 against k0's 14920 / 14891) because the CPU feeds the GPU; the cost is idle power (idle drain 3792 mW
+unpinned, 4880 mW with the sweep pin, 5463 mW with the higher k3 ladder). `GpuActiveFloor.h` (portable, host tests
+[gpu_floor_host.cpp](../../package/PianoThermal/tests/gpu_floor_host.cpp)) ships that shape permanently, on by default with no new
+switch: while the GPU is busy the CPU minimums rise for the activity window and fall when it ends, under every ceiling.
+
+- **Signal.** The busy of the last closed DCVS window (`adreno830_dcvs_window`, the `A830Dcvs::window` GMU XO power counter
+  `POWER_COUNTER_XOCLK_0` — the same counter kgsl's gpubusy reads), its close timestamp and its busy time, fed to `cpuUpdateGpuFloor`
+  from `cpuTick` once per tick; a window at or before the last fed one is ignored.
+- **Rule.** The window mean over the last `windowMs` (100 ms) at or above `engagePermille` (400 = 40 %) engages a floor immediately;
+  continuously below it for `releaseMs` (500 ms) releases it (hysteresis, no flapping on a 45/35 % square wave). `acStrong` holds the
+  floor while the GPU idles; `lowPower` or `batteryLow` never engages and drops an engaged floor at once.
+- **Levels.** Both clusters get a Governor floor of the pad2 sweep session's levels — `kGpuFloorMhz` = 3532 / 3513 MHz (the fastest
+  level at or below each, cpu0-5's table top 3532.8 and cpu6-7's 3513.6). It is only a floor request: `Governor::enforce` clamps it
+  to the ceiling, so the thermal limit, the skin steps and the hard caps always win, and the existing sweep test knobs keep working.
+- **State.** `machdep.piano_cpufreq_gpu_floor` (read-only) reports `state=on|off`, `reason=` (idle / gpu / ac / gpu+ac), the window
+  mean and the engage and release counters; the start log names the rule. Cost is idle power while the floor holds, paid on AC and
+  in High Power like the other floors, never in Low Power.
+- **Pad2 check** (the lead's tablet lane runs these): idle drain against the 3792 mW baseline within ~150 mW; GB6 GPU x2 against
+  ksw's 15381; `sysctl -n machdep.piano_cpufreq_gpu_floor` engages/releases before and after a GPU load window.
+
 ### CPU junction ladder = step_wise (2026-12-15)
 
 `Governor::thermal`'s ladder path (both CPU clusters; the default when `machdep.piano_cpufreq_prop_junction=0`, with the proportional loop unchanged) now mirrors Linux/Android `step_wise` per sensor poll instead of trend-blind 50 ms step-downs and `riseMs`/bridge-band cool dwells. Per-domain telemetry appends `lad_dn`, `lad_up`, `lad_clr`, and `lad_trip` right after `hot_dC` in `machdep.piano_cpufreq_state`. Host coverage: [stepwise_host.cpp](../../package/PianoThermal/tests/stepwise_host.cpp).
