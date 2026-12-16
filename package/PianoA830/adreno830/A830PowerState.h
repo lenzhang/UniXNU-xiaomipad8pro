@@ -289,9 +289,12 @@ public:
     void setWakeTargets(uint8_t submitLevel,uint8_t submitBus,uint8_t touchLevel,uint8_t touchBus);
     void noteVoted(uint8_t level,uint8_t bus);   /* a GX_BW_PERF_VOTE was acknowledged */
     // Qualification ceiling is atomic so the independent thermal heartbeat never waits on HFI/power.
-    void setQualificationCeiling(uint8_t level,uint8_t bus) {
+    void setQualificationCeiling(uint8_t level,uint8_t bus,uint64_t burstUntil=0) {
         if(guardLimit()==1) {level=1;bus=2;}
         if(qualificationLatched() && level>3) {level=3;bus=3;}
+        // Publish expiry before a level-14 grant. Keep it on lower writes so a
+        // voter that already read the old cap can still see its deadline.
+        if(level==14)__atomic_store_n(&qualificationBurstUntil_,burstUntil,__ATOMIC_RELEASE);
         setQualificationLimit(0,level,bus);
     }
     // Separate ownership: clearing a policy cap must never clear a concurrent recovery latch.
@@ -341,6 +344,10 @@ public:
         if((cap&255u) && level>(cap&255u)) {level=uint8_t(cap);bus=uint8_t(cap>>8);}
         if(uint8_t(cap)==1 && bus>2)bus=2;
         if((ext&255u) && level>(ext&255u)) {level=uint8_t(ext);bus=uint8_t(ext>>8);}
+        if(level==14 && uint8_t(cap)==14) {
+            const uint64_t burstUntil=__atomic_load_n(&qualificationBurstUntil_,__ATOMIC_ACQUIRE);
+            if(burstUntil && env_.nowNs(env_.context)>=burstUntil) {level=13;bus=uint8_t(cap>>8);}
+        }
         if(cap && level>3) {
             const uint64_t until=__atomic_load_n(&qualificationLease_,__ATOMIC_ACQUIRE);
             // gpu-lease-resume/LEASE-FIX2: while the suspend gate is shut or the board's sleep marker set the sleep's time is not
@@ -461,6 +468,7 @@ private:
                                            __ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {}
     }
     uint64_t qualificationLease_=0;
+    uint64_t qualificationBurstUntil_=0;
     uint8_t guardLimit_=0;
     bool qualificationSticky_=false,qualificationParked_=false,qualificationBlocked_=false,qualificationLow_=false;
     bool qualificationLowAtWake_=false;

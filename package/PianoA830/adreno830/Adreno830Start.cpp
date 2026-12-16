@@ -3677,7 +3677,7 @@ void qualificationThread(void *)
 #endif
                         if(external && external<cap)cap=external;
                         cap=g830.power_state.qualificationEffectiveCap(A830ExitContext::Guard,cap?cap:1);
-                        static const char *const causes[]={"none","ladder","skin25","skin45","xo","skin-unknown","hard","skinband"};
+                        static const char *const causes[]={"none","ladder","skin25","skin45","xo","skin-unknown","hard","skinband","burst14"};
                         A830BindIn bi;
                         // Each board lineage supplies its own LV fields below. Route the complete record through its binding class.
                         auto qualLog = [&](const char *format, ...) __attribute__((format(printf,2,3))) {
@@ -3692,7 +3692,8 @@ void qualificationThread(void *)
                         bi.knob=g830.dcvs.knobCeiling();
                         const char *bind=a830BindName(bi),*why=a830BindWhy(bi);
                         qualLog("R3b LV at-us=%llu lvl=%u mhz=%u cap=%u cause=%s raw=%d filt=%d skin=%d skin-ok=%u xo=%d acd=%u bind=%s why=%s tab=%u profile=%s mode=%u",
-                            now/1000,unsigned(lv),unsigned(lv<=14?FulloppMhz[lv]:0),unsigned(cap),causes[t.cause<=7?t.cause:0],t.raw,
+                            now/1000,unsigned(lv),unsigned(lv<=14?FulloppMhz[lv]:0),unsigned(cap),
+                            causes[t.cause<sizeof(causes)/sizeof(causes[0])?t.cause:0],t.raw,
                             t.filter16/16,t.skinMilli/100,unsigned(t.skinValid),t.xoMilli/100,unsigned(g830.acd_running),bind,why,
                             unsigned(t.skinTable),t.dockedProfile?"docked":"handheld",profile);
                         [&]() __attribute__((noinline)) {

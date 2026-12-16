@@ -732,6 +732,13 @@ void testGmu14Burst()
   sensors.tick();
   expectThermalVote(14);
   CHECK(guard.thermal().step == 14 && !guard.thermal().downs);
+  // The DCVS vote drops even if the next guard round is late. The thermal
+  // lease is still live and the qualification has no incident.
+  gEnv.now += PianoGpuGmu14Burst::MaxGapNs;
+  Sensors::service(10);
+  expectVote(13, 1050000);
+  CHECK(power.qualificationCap() == 14 && uint8_t(guard.thermalSnapshot()) == 14);
+  CHECK(guard.high() && !guard.reason());
 
   sensors.setSkin(48000);
   expectThermalVote(11);

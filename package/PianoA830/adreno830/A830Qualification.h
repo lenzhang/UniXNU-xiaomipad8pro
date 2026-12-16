@@ -400,7 +400,8 @@ private:
         if(!high() && cap>3)cap=3;
         if(cap>top_)cap=top_;
         if(thermal_.events&12)a830ExitTrace.board(thermal_.boardCap,now,cap);
-        power_->setQualificationCeiling(cap,defaultBus(cap));
+        const uint64_t burstUntil=cap==14 && thermal_.burstTop?now+PianoGpuGmu14Burst::MaxGapNs:0;
+        power_->setQualificationCeiling(cap,defaultBus(cap),burstUntil);
         if(deadlineMissed(now) && unsafe_)unsafe_(nullptr,A830ExitOrigin::ProtectionDeadline);
     }
     bool r3b_=false,daily_=false,fullopp_=false;
