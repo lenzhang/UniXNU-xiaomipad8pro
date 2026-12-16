@@ -187,11 +187,10 @@ shape (SM8550 EPSS: not piano's registers). PianoThermal is new code (GPL-2.0-or
 
 `PianoThermal : IOService` on `IOPlatformExpertDevice` (personality in `tooling/k27/kext/PianoThermal.json`), one kernel thread.
 Properties: `TemperaturesDeciC` (dict: cpu0/cpu1/gpu/nsp hottest), `SensorsDeciC` (data: int16 [4][16], -32768 = no reading),
-`ThermalState`, `PeakDeciC`, `CpuFreq` (cluster0/1 MHz), `piano-thermal`, `piano-cpufreq`. GPU: at a GPU (gpuss) zone passive
-trip, or an incomplete TSENS poll, `callPlatformFunction("piano-gpu-ceiling", khz)` on PianoA830's registered service (reversible,
-cleared below passive; no link
-dependency; §10.5, in PianoA830 since 2026-11-11); a CPU-zone passive trip steps only the CPU ladder (below), and at critical or
-without a reversible ceiling PianoA830's exported
+`ThermalState`, `PeakDeciC`, `CpuFreq` (cluster0/1 MHz), `piano-thermal`, `piano-cpufreq`. GPU: on an incomplete TSENS poll, or a
+passive trip of a zone that is neither cpu-* nor gpuss-*, `callPlatformFunction("piano-gpu-ceiling", khz)` on PianoA830's registered
+service (reversible, cleared below passive; no link dependency; §10.5, in PianoA830 since 2026-11-11); a CPU-zone trip steps only its
+cluster's ladder (below), a gpuss trip is guarded by PianoA830's own stepped path, and at critical or without a reversible ceiling PianoA830's exported
 `adreno830_dcvs_park()` (lowest level and bus for the rest of the boot); `adreno830_thermal_state()` (read). All are no-ops while
 PianoA830 is inert. The GPU's own caps stay PianoA830's (its default 342 MHz = Power Saver's GPU maximum). Not used, on purpose: IOPMrootDomain's `kIOPMOverTemp` (an emergency *sleep*: no sleep natively),
 `systemPowerEventOccurred(kIOPMThermalLevelWarningKey)` (the root domain's thermal warning, which makes it prefer sleep and treat full
@@ -334,8 +333,8 @@ All RAM boots with the cable, owner present. Every level is off by default, so a
    current of the three sessions; a lower cap (`piano-cpufreq-cap=1000`) is a fourth point.
 4. **Level 2** (protection) once level 1 shows sane readings: `piano-thermal=2`. Nothing visible below 85 C. Lines: `state normal ->
    warm: ...`, `polling every 10 ms: a sensor is within 10 C of its trip`, `[30s] polling: base ... ms, warm ... ms, fast ... ms`,
-   `PASSIVE: ...` (the GPU capped at 160 MHz only on a gpuss-zone trip or an incomplete poll; a CPU-zone trip logs no ceiling
-   line), `critical threshold met ...`,
+   `PASSIVE: ...` (the GPU capped at 160 MHz only on an incomplete poll or a trip of a zone that is neither cpu-* nor gpuss-*;
+   a CPU-zone or gpuss trip logs no ceiling line), `critical threshold met ...`,
    `CRITICAL: ... NOT shutting down (log only)`. `piano-thermal-shutdown=1` only after a session showed no wild readings.
 5. **System sleep and the suspend hooks** (with the suspend driver's first s2idle test, `docs/power.md` §6 S1): each suspend
    `[Ns] sleep: the thread is parked (no SCMI, no TSENS); ...` and after the wake `[Ns] wake N: polling again`, the 30 s lines
@@ -1193,14 +1192,21 @@ stock skin steps of §14/§15 as the limiting skin curve; the silicon rules stay
 
 ### A CPU-zone trip never caps the GPU (2026-12-17)
 
-`PolicyEvent::gpuLimited()` was `incomplete || after >= State::passive`, so any CPU hotspot at its 105 °C trip (cpu-1-1-1, cpu-1-0-1)
-floored the GPU to the 160 MHz passive slot while the GPU itself read 59-80 °C and the skin sat at 34 °C. Android's `cpu-*` zones map
-only to cpufreq/pause/hotplug; only `gpuss-*` reaches kgsl, and the 125 °C backstop still parks on every zone. `gpuLimited()` is now
-`incomplete || gpuPassive`, where `gpuPassive` is set when a fresh gpuss sensor reads at or above its stock 105 °C trip: the CPU
-ladder steps on the CPU-zone trip as before (`Governor.h`), the skin-band and battery paths are unchanged, and a critical trip still
-parks on every zone (`PianoThermal.cpp`). Host coverage: [thermal_shutdown_stress_host.cpp](../../package/PianoThermal/tests/thermal_shutdown_stress_host.cpp)
-`cpuTripGpuCap` — a CPU trip with no GPU cap, a gpuss trip capped, an incomplete poll capped, the power/skin/battery paths unchanged,
-a CPU critical trip kept — and the same fixture fails under a revert of the fix (mutation check).
+`Policy::update` is one global worst-sensor machine: a CPU hotspot at its 105 °C trip (cpu-1-1-1, cpu-1-0-1) put the state at
+PASSIVE, and the consumers of that published state capped the GPU — PianoPolicy's `gpuDone()` put the 160 MHz slot back and
+PianoVideo's `thermalCapNow()` capped the video clock — while the GPU itself read 59-80 °C and the skin sat at 34 °C. Android's
+`cpu-*` zones map only to cpufreq/pause/hotplug; only `gpuss-*` reaches kgsl, and the GPU die is guarded by PianoA830's own stepped
+path (C2c 95/90), so no GPU-passive clamp of its own is wanted. `Policy::update` now skips cpu-* zones at the passive level, beside
+the existing gpuss exclusion (`isCpuZone`: the map's cpuFirst..cpuLast on controllers 0/1), and `PolicyEvent::gpuLimited()` stays
+`incomplete || after >= State::passive`: a CPU trip leaves the state at warm — `piano_thermal_state` / `ThermalState` is never
+PASSIVE on it — and steps the CPU ladder as before (`Governor.h`). Warm and critical keep every zone: a cpu zone at its critical
+trip and the 125 °C backstop still park/halt (`PianoThermal.cpp`); the skin-band and battery paths are unchanged. Host coverage:
+[thermal_shutdown_stress_host.cpp](../../package/PianoThermal/tests/thermal_shutdown_stress_host.cpp) `cpuTripGpuCap` (a CPU trip
+with no GPU cap and the ladder stepped, a ddr trip still capped, a gpuss trip uncapped by the policy, an incomplete poll capped,
+the power/skin/battery paths unchanged, a CPU critical trip kept),
+[policy_host.cpp](../../package/PianoPolicy/tests/policy_host.cpp) (`gpuDone()` on warm puts nothing back) and
+[clock_thermal_host.cpp](../../package/PianoVideo/tests/clock_thermal_host.cpp) (warm gives no die cap); the fixture fails under a
+revert of the skip (mutation check).
 
 ## Fix-image gate
 
