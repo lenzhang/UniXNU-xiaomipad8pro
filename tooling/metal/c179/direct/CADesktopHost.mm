@@ -527,27 +527,27 @@ static void addShapes(CALayer *root, double W, double H) {
     CALayer *circle = [CALayer layer];
     circle.frame = CGRectMake(24, H * 0.55, 120, 120);
     circle.cornerRadius = 60;                       // half its size: a circle
-    circle.cornerCurve = kCALayerCornerCurveContinuous;
+    circle.cornerCurve = kCACornerCurveContinuous;
     circle.backgroundColor = rgb(0.85, 0.35, 0.2, 1);
     [root addSublayer:circle];
     CALayer *pill = [CALayer layer];
     pill.frame = CGRectMake(170, H * 0.55 + 36, 220, 48);
     pill.cornerRadius = 24;                         // half its height: a pill
-    pill.cornerCurve = kCALayerCornerCurveContinuous;
+    pill.cornerCurve = kCACornerCurveContinuous;
     pill.backgroundColor = rgb(0.2, 0.6, 0.9, 1);
     [root addSublayer:pill];
     CALayer *photo = [CALayer layer];
     photo.frame = CGRectMake(24, H * 0.55 + 150, 130, 130);
     photo.contents = image(130, 130, 0.9, 0.75, 0.25);
     photo.cornerRadius = 26;
-    photo.cornerCurve = kCALayerCornerCurveContinuous;
+    photo.cornerCurve = kCACornerCurveContinuous;
     photo.masksToBounds = YES;                      // the clipped-image path
     [root addSublayer:photo];
     for (int i = 0; i < 8; i++) {                   // keyboard keys: a rounded rect, a fill and a 1 px border
         CALayer *key = [CALayer layer];
         key.frame = CGRectMake(24 + i * 34, H - 44, 30, 30);
         key.cornerRadius = 6;
-        key.cornerCurve = kCALayerCornerCurveContinuous;
+        key.cornerCurve = kCACornerCurveContinuous;
         key.borderWidth = 1;
         key.borderColor = rgb(0.35, 0.35, 0.4, 1);
         key.backgroundColor = rgb(1, 1, 1, 0.92);
@@ -600,12 +600,14 @@ static void addBlur(CALayer *root, double W, double H) {
         bd.cornerRadius = 10;
         bd.masksToBounds = YES;
         bd.filters = @[blur];
-        for (const char *key in {"vibrancy", "vibrancyBlendingColor"}) {   // the material keys the backdrop answers, if it does
+        const char *keys[] = {"vibrancy", "vibrancyBlendingColor"};
+        for (const char *key : keys) {   // the material keys the backdrop answers, if it does
             @try {
-                if (!strcmp(key, "vibrancy")) [bd setValue:@"sidebar" forKey:key];
-                else [bd setValue:(__bridge id)rgb(1, 1, 1, 0.5) forKey:key];
+                NSString *k = @(key);
+                if (!strcmp(key, "vibrancy")) [bd setValue:@"sidebar" forKey:k];
+                else [bd setValue:(__bridge id)rgb(1, 1, 1, 0.5) forKey:k];
                 printf("blur-key %s=ok\n", key);
-            } @catch (id e) { printf("blur-key %s=refused (%s)\n", key, e.description.UTF8String ?: "?"); }
+            } @catch (id e) { printf("blur-key %s=refused (%s)\n", key, [e description].UTF8String ?: "?"); }
         }
         [root addSublayer:bd];
         CALayer *side = [CALayer layer];            // the sidebar content over the material
