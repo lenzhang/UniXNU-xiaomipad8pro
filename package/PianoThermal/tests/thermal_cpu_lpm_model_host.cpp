@@ -374,7 +374,7 @@ struct CpuLadder {
       CHECK(cpu.ceilings(power) != kSkinFault);
     }
     gpu.skinTick(&recovered);
-    CHECK(gpu.skinValid && gpu.skinCap == 14);
+    CHECK(gpu.skinValid && gpu.skinCap == 13);   // gpu-gmu13: the no-band top
   }
   // Exercise the signed weighted sum at the valid edges as well as rejecting INT32 extremes above.
   const auto coldStorage = std::unique_ptr<piano_skin_temps>(new piano_skin_temps(boardSkin(boardSnapshot(adc::kMinMilliC))));
