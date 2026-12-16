@@ -7,9 +7,18 @@
  * translator (gfx_translate_stage_air -> link_standalone_stage, the neutral
  * single-sample profile) produces SPIR-V in memory, gfx_compile_native_stage
  * imports it through VTN and compiles the ir3 variant for chip 0x44050001.
- * The disassembly is Mesa's ir3_shader_disasm output - identical to the
- * disasm_info.disasm that the compute PIANO_DIRECT_DUMP_ISA dump writes - and
- * every stats line is the ir3 variant's own numbers.
+ * The engine assembles its variant with write_disasm false and frees the ir
+ * after assembly, so the disasm string is read from a second variant built
+ * with keep_ir on the final variant key (including the safe_constlen trim) -
+ * the same slot compiler.c's compute PIANO_DIRECT_DUMP_ISA dump uses. That
+ * recreate re-assembles the engine's own finalized NIR (the disk cache is
+ * disabled on this path), so the ISA printed here is the one the engine ships
+ * and every stats line is the ir3 variant's own numbers.
+ *
+ * struct gfx_native is opaque in the graphics compiler's header; this
+ * translation unit includes gfx/DirectGraphicsCompiler.c to reach the stage's
+ * ir3_shader - the pattern render/DirectRenderCompiler.c uses in the engine
+ * library itself.
  *
  * Input: an AIR module (.air), an MTLB metallib, or a universal (fat)
  * metallib such as QuartzCore's default.metallib - the AIR slice is extracted
@@ -20,8 +29,7 @@
  * is selected automatically; otherwise the candidates are listed.
  */
 #include "compiler.h"
-#include "gfx/DirectGraphicsCompiler.h"
-#include "ir3/ir3_shader.h"
+#include "gfx/DirectGraphicsCompiler.c"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -162,7 +170,27 @@ static void dump_variant(struct compile_ctx *ctx, const char *role,
 {
    struct ir3_shader_variant *v = (struct ir3_shader_variant *)(uintptr_t)variant;
    printf("\n; ==== variant %s ==== blake3=%s\n", role, v->blake3_str);
-   ir3_shader_disasm(v, v->bin, stdout);
+
+   /* Recreate the variant with keep_ir so the disasm string exists: the
+    * engine's own variant was assembled with write_disasm false and its ir
+    * was freed after assembly. The same final key (trim included) re-assembles
+    * the engine's finalized NIR on this shader, so the ISA and stats match
+    * the engine's variant exactly. ralloc_free before gfx_free_native: a
+    * variant created with a NULL mem_ctx hangs off the root context. */
+   struct ir3_shader_variant *dump =
+      ir3_shader_create_variant(ctx->native->stages[ctx->stage].shader, &v->key, true);
+   const struct ir3_shader_variant *source =
+      strcmp(role, "binning_vertex") == 0 ? (dump ? dump->binning : NULL) : dump;
+   if (source && source->disasm_info.disasm) {
+      fputs(source->disasm_info.disasm, stdout);
+   } else {
+      ctx->failed = true;
+      snprintf(ctx->message, sizeof(ctx->message),
+               "%s: no disasm string on the keep_ir variant", role);
+   }
+   if (dump)
+      ralloc_free(dump);
+
    printf("; stats entry=%s variant=%s instrs=%u nops=%u non_nops=%u mov=%u cov=%u\n",
           ctx->entry, role, v->info.instrs_count, v->info.nops_count,
           v->info.instrs_count >= v->info.nops_count
@@ -209,7 +237,7 @@ static int gfx_consume(void *context, const struct gfx_air_stage *stage)
    }
    gfx_free_native(ctx->native);
    ctx->native = NULL;
-   return 0;
+   return ctx->failed ? -1 : 0;
 }
 
 int main(int argc, char **argv)
