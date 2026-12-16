@@ -93,6 +93,7 @@ patches=(
   "$lineage/gl-frontend-abi-flat-installed.patch"
   "$lineage/gl-frontend-abi-module-installed.patch"
   "$here/air/0041-gl-frontend-abi-tests-installed.patch"
+  "$here/air/0042-gl-frontend-abi-module-merged-lists-installed.patch"
   # S47 01-fix-lineage-test-hunks-1216: 0010's test companion. The fork recipe git-am's 0010 and
   # 0011 together; the Direct line carried only the behaviour patch, leaving the two canon tests
   # expecting the typed FunctionConstantIndex error the `continue` replaced.
