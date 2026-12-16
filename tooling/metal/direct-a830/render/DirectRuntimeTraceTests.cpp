@@ -312,8 +312,8 @@ void runtime_trace(std::span<const uint8_t> library)
         const auto lines = read_lines(out);
         require(count_starting(lines, "draw=1 vs=quad_vs fs=textured_fs") == 2,
                 "the matching draw is announced once per traced frame");
-        require(count_starting(lines, "upload draw=1 stage=vs data") == 2 &&
-                count_starting(lines, "upload draw=1 stage=fs data") == 2,
+        require(count_starting(lines, "upload draw=1 stage=vs data +0x0 ") == 2 &&
+                count_starting(lines, "upload draw=1 stage=fs data +0x0 ") == 2,
                 "both stages of the matching draw dump their uploaded uniform data");
         require(std::ranges::any_of(lines, [&](const auto& line) {
             return line.rfind("upload draw=1 stage=vs data", 0) == 0 &&
