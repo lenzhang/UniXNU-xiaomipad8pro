@@ -95,7 +95,12 @@ int main()
     CHECK(n.enableIrq());
     CHECK(n.poll());
   }
-  // a handler call in flight: unregister waits for it and reports Busy if it never ends; nothing new starts afterwards
+  // a handler call in flight: unregister waits for it and reports Busy if it never ends; nothing new starts afterwards.
+  // The drain is proven by retrying the bounded unregister within a generous deadline: one 50 ms attempt graded the
+  // host's sleep granularity, not the gate (at load ~40 the release thread's 10 ms sleep plus the handler's 1 ms poll
+  // step stretched past the bound). Release is now set BEFORE the draining unregister, so the bound only has to cover
+  // the handler noticing it, and the attempts are counted and printed. A handler that never ends, or an unregister
+  // that never drains or never clears the action, still fails on its own assertion - the retries cannot pass one.
   {
     static std::atomic<bool> inside{false}, release{false};
     static std::atomic<int> calls{0};
@@ -104,20 +109,30 @@ int main()
     CHECK(n.registerIrq(Slow::run));
     CHECK(n.enableIrq());
     std::thread t([&] { n.poll(); });
-    while (!inside) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const uint64_t start_end = Nub::now() + 10000;   // the handler call starts under any load: bounded, never a spin
+    while (!inside && Nub::now() < start_end) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(inside);
     bool busy = false;
     CHECK(!n.unregisterIrq(&busy) && busy);  // times out (50 ms), handler still there
     CHECK(n.action == Slow::run);
     CHECK(!n.gate.quiescing() && !n.gate.enabled());
     CHECK(!n.enableIrq() && !n.poll());
-    std::thread rel([&] { std::this_thread::sleep_for(std::chrono::milliseconds(10)); release = true; });
-    CHECK(n.unregisterIrq(&busy) && !busy);  // now it drains
-    rel.join();
+    release = true;   // before the draining unregister: the handler only has to notice it
+    const uint64_t drain_end = Nub::now() + 10000;
+    int attempts = 0;
+    bool drained = false;
+    while (Nub::now() < drain_end) {
+      ++attempts;
+      drained = n.unregisterIrq(&busy);
+      if (drained) break;
+    }
+    CHECK(drained && !busy);  // now it drains
     t.join();
     CHECK(n.action == nullptr);
     const int c = calls;
     CHECK(!n.poll());
     CHECK(calls == c);
+    std::printf("nubirq in-flight: the draining unregister took %d attempt(s) of 50 ms\n", attempts);
   }
   std::printf(failures ? "nubirq_host: %d FAILED\n" : "nubirq_host: PASS\n", failures);
   return failures != 0;
