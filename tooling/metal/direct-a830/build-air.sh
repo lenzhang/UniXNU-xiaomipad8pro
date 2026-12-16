@@ -67,7 +67,7 @@ if [ ! -f "$out/translator/Cargo.toml" ] ||
   git -C "$stage" apply --exclude='crates/metal2vulkan/src/cache/mod.rs' "${patches[i]}"
   git -C "$stage" apply "$standalone_patch"
   git -C "$stage" apply --include='crates/metal2vulkan/src/lower/fragment/**' "$ordered_attachment_patch"
-  sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1937;/' \
+  sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1938;/' \
     "$stage/crates/metal2vulkan/src/cache/mod.rs" > "$stage/cache-version"
   mv "$stage/cache-version" "$stage/crates/metal2vulkan/src/cache/mod.rs"
   rm -rf "$stage/.git"
