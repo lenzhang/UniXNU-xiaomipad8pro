@@ -1,0 +1,149 @@
+From: leozhang <zwj8727@gmail.com>
+Subject: [PATCH] air: rebase app-0001-mtlb-22 for the Direct stage
+
+Rebase of the NAM-lineage patch app-0001-mtlb-22.patch (format 2.2 metallibs
+without an extended header parse as an empty list) onto the Direct stage:
+steelbrain/metal2vulkan 624bab39 plus build-air.sh's patch list through
+air-buffer-table-vector-offsets, and after this line's air/0014 rebase of
+air-legacy-metallib.
+
+Behaviour and tests are unchanged; only the container/mtlb.rs hunk is
+re-anchored. In the lineage file that hunk sits between the entry-table loop
+and the read_list call; in the Direct stage bridge-0010's Core Image kernel
+block and air-legacy's missing-MDSZ packing come first, so the rebased hunk
+keeps the same replacement but anchors it after the CI-kernel block. The
+tests hunks (Builder's no_extended_header flag and the 2.2-library test)
+apply as-is.
+--- a/crates/metal2vulkan-air/src/container/mtlb.rs
++++ b/crates/metal2vulkan-air/src/container/mtlb.rs
+@@ -347,7 +347,18 @@
+     if header.file_type == FILE_TYPE_CI_KERNELS {
+         parsed.retain(|p| p.function.stage != FunctionStage::Other(TYPE_CI_KERNEL));
+     }
+-    let (extended, _) = tags::read_list(file, at, file.len())?;
++    // The extended header is a tag list between the last function-table entry and the public
++    // metadata (`HDYN`/`ILST`, below). Format 2.2 libraries — a pre-2.7 toolchain's output, e.g.
++    // Telegram's shipped `.metallib`s — omit it entirely: the last entry's `ENDT` is immediately
++    // followed by the public-metadata record, so the list ends exactly where that section starts,
++    // and reading tags there would take its u32 size word for a fourcc (and the `EN` of its
++    // `ENDT` for a length). Apple's Metal accepts such files, so an empty list (and no dynamic
++    // linkage) is what is there.
++    let (extended, _) = if at as u64 == header.public_metadata.offset {
++        (Vec::new(), at)
++    } else {
++        tags::read_list(file, at, file.len())?
++    };
+     let mut linkage = linkage(file, &extended)?;
+     if header.file_type == FILE_TYPE_DYNAMIC {
+         let section = header.bitcode;
+--- a/crates/metal2vulkan-air/src/container/tests.rs
++++ b/crates/metal2vulkan-air/src/container/tests.rs
+@@ -85,6 +85,9 @@
+     /// Extended-header tags holding the `(offset, size)` of a region written after the trailer,
+     /// with the region's bytes (`HDYN`, `ILST`).
+     regions: Vec<([u8; 4], Vec<u8>)>,
++    /// No extended header at all: the function table ends exactly at the public metadata, as a
++    /// format 2.2 toolchain writes it (e.g. Telegram's shipped `.metallib`s).
++    no_extended_header: bool,
+ }
+ 
+ impl Builder {
+@@ -98,6 +101,7 @@
+             inclusive_md_size: false,
+             shared_bitcode: false,
+             regions: vec![],
++            no_extended_header: false,
+         }
+     }
+ 
+@@ -155,30 +159,35 @@
+         }
+         let entries_len: usize = entries.iter().map(Vec::len).sum();
+         // Each region tag is 6 + 16 bytes; its offset is known once the layout is.
+-        let ext_len = self
+-            .extended
+-            .iter()
+-            .map(|(_, b)| 6 + b.len())
+-            .sum::<usize>()
+-            + self.regions.len() * 22
+-            + 4;
++        let ext_len = if self.no_extended_header {
++            0
++        } else {
++            self.extended
++                .iter()
++                .map(|(_, b)| 6 + b.len())
++                .sum::<usize>()
++                + self.regions.len() * 22
++                + 4
++        };
+         let list_off = 0x58usize;
+         let pub_off = list_off + 4 + entries_len + ext_len;
+         let priv_off = pub_off + public.len();
+         let bc_off = priv_off + private.len();
+         let mut region_at = bc_off + bitcode.len() + self.trailer.len();
+         let mut ext = Vec::new();
+-        for (fourcc, bytes) in &self.extended {
+-            tag(&mut ext, fourcc, bytes);
+-        }
+-        for (fourcc, bytes) in &self.regions {
+-            let mut at = (region_at as u64).to_le_bytes().to_vec();
+-            at.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+-            tag(&mut ext, fourcc, &at);
+-            region_at += bytes.len();
++        if !self.no_extended_header {
++            for (fourcc, bytes) in &self.extended {
++                tag(&mut ext, fourcc, bytes);
++            }
++            for (fourcc, bytes) in &self.regions {
++                let mut at = (region_at as u64).to_le_bytes().to_vec();
++                at.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
++                tag(&mut ext, fourcc, &at);
++                region_at += bytes.len();
++            }
++            ext.extend_from_slice(b"ENDT");
++            assert_eq!(ext.len(), ext_len);
+         }
+-        ext.extend_from_slice(b"ENDT");
+-        assert_eq!(ext.len(), ext_len);
+         let file_size = region_at;
+ 
+         let mut out = Vec::new();
+@@ -307,6 +316,37 @@
+     assert_eq!(lib.linkage.dependencies, ["libD"]);
+     let plain = sample().build();
+     assert_eq!(metallib(&plain).linkage, DynamicLinkage::default());
++}
++
++/// A format 2.2 library with no extended header — the function table ends exactly at the public
++/// metadata, where a pre-2.7 toolchain puts it (Telegram's shipped `.metallib`s) — parses with an
++/// empty extended header and no dynamic linkage. Reading tags at the section's first word would
++/// take the metadata record's size for a fourcc (`Container(BadTag)`).
++#[test]
++fn a_2_2_library_without_an_extended_header_parses() {
++    let mut b = sample();
++    b.version = (2, 2);
++    b.no_extended_header = true;
++    let bytes = b.build();
++    // The layout the fix keys on: the last entry's `ENDT` is immediately followed by the
++    // public metadata record.
++    let section = |at: usize| {
++        let v = |i: usize| {
++            u64::from_le_bytes(bytes[at + i * 8..at + (i + 1) * 8].try_into().unwrap())
++        };
++        (v(0), v(1))
++    };
++    let (list_off, list_len) = section(24);
++    let (pub_off, _) = section(40);
++    assert_eq!(list_off + 4 + list_len, pub_off);
++    let lib = metallib(&bytes);
++    assert_eq!(lib.functions.len(), 3);
++    assert_eq!(lib.linkage, DynamicLinkage::default());
++    assert!(lib.extended.is_empty());
++    // Without the fix the same bytes are a `BadTag` at the public metadata's offset; with it the
++    // tags of a 2.9 file (whose entries end before it) are still read.
++    let modern = sample().build();
++    assert_eq!(metallib(&modern).extended.len(), 1);
+ }
+ 
+ /// Only a dynamic library's functions may share a bitcode range, and only exactly.
