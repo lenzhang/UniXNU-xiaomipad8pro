@@ -738,6 +738,170 @@ static void gpuhotRelease() {
     CHECK(!power.qualificationLatched() && !qual.reason() && qual.high());   // the full round trip: lost -> revived -> unlatched -> permit back
     driveB(120);CHECK(dcvs.level()==7);
 }
+/* gpu-hot-release (S44, 2026-12-16): the android GpuHot latch's fast release. The S43 100 C exits held the ladder at
+ * GMU 1 for 35.9 / 38.0 s (the deep 60 C / 30 s dwell) and restarted it at the floor (3), losing ~518 / ~541
+ * level-seconds per trip (REA-s43, the two logged bursts). The fitted first-order model (Ta=48.0 C, tau_c=3.0 s at
+ * GMU 1, tau_h=4.7 s, full-load rise 62.0 C at GMU 14: 575 -> 100 C in ~7.8 s under full RAW) puts the die well
+ * under 72 C within ~2.4 s of the exit, so the android GpuHot latch releases on the die under 72 C for 4 s and
+ * restarts the ladder at 13, capping the post-release top there (relTop) until the filter confirms the cool for 3 s.
+ * These cases pin the new timing on the android path; the non-android gpuhotRelease() above keeps the deep dwell,
+ * BoardHot / Sensor / Vote / Expired keep their own dwells, and the hard exits stay raw. The fresh-board-round tick
+ * below (as legacyLatchRelease's) lets the armed permit re-open on the release tick, as the logged runs did. */
+static void tickFf(int deci,const piano_skin_temps *k) {
+    gEnv.now+=100000000;raw=Sm8750TsensValidBit|uint32_t(deci);
+    auto b=board(uint32_t(gEnv.now/100000000ull)+1);   // a fresh round every tick: entryRounds rebuilds within 2 ticks
+    qual.tick(gEnv.now,gpu(),b,true,false,k);
+}
+static void driveFf(unsigned n,int deci,const piano_skin_temps *k) {
+    for(unsigned i=0;i<n;++i) {tickFf(deci,k);gHw.busyTicks+=A830_XO_HZ/10;dcvs.noteSubmit();dcvs.serviceTick(gEnv.now);}
+}
+static void gpuHotReleaseFast() {
+    const piano_skin_temps cool=skinOf(20000);
+    // (1) the android exit at 100 C releases on 4 s under 72 C - 710 C is above the deep 60 C line, so the old dwell
+    // could never release here - and restarts the ladder at 13 with the post-release top capped there
+    bootFull();openB();driveF(240,740,&cool);
+    CHECK(qual.thermal().step==14 && !qual.reason());
+    tickFf(1000,&cool);
+    CHECK(qual.reason()==A830QualGpuHot && power.qualificationLatched() && power.qualificationCap()==1 && qual.latchTrips()==1);
+    CHECK(!recovery.pending() && !recovery.lost());
+    driveFf(40,710,&cool);   // 3.9 s of cool: the dwell is not done, the latch holds
+    CHECK(power.qualificationLatched() && qual.reason()==A830QualGpuHot && dcvs.ceiling()<=1);
+    driveFf(1,710,&cool);    // 4.0 s: the release and the permit's re-open land on that tick
+    CHECK(!power.qualificationLatched() && !qual.reason() && qual.high());
+    CHECK(qual.thermal().step==13 && qual.thermal().relTop==13 && !qual.thermal().relTopCoolSince);
+    CHECK(qual.thermal().coolSince==0 && qual.latchTrips()==1);
+    driveFf(3,710,&cool);
+    CHECK(dcvs.ceiling()==13 && qual.thermal().step==13);   // the published cap follows the restart step
+    // (2) the post-release top holds at 13 until the filter has stayed at or below 90 C for 3 s, then the ladder climbs
+    driveFf(27,740,&cool);   // T+4..T+30 after the release: the relTop dwell (started at T+1) is at 2.9 s, held
+    CHECK(qual.thermal().step==13 && qual.thermal().relTop==13 && qual.thermal().relTopCoolSince);
+    driveFf(1,740,&cool);    // T+31: the filter confirmed for 3.0 s: relTop lifts and the 2 s cool dwell is past: step 14
+    CHECK(qual.thermal().step==14 && !qual.thermal().relTop && dcvs.level()==14 && !qual.reason());
+    driveFf(4,740,&cool);
+    CHECK(qual.thermal().step==14 && dcvs.level()==14);
+    // (3) a hot dip inside the dwell restarts it and cannot shorten the 4 s: 710 for 3 s, one round at 800 (above the
+    // release line, below the exit - no new fault: the incident is the same one), then the full 4 s again
+    bootFull();openB();driveF(240,740,&cool);
+    tickFf(1000,&cool);
+    CHECK(qual.reason()==A830QualGpuHot && power.qualificationLatched() && qual.latchTrips()==1);
+    driveFf(30,710,&cool);   // 2.9 s of the dwell
+    tickFf(800,&cool);       // the dip: the dwell restarts
+    CHECK(power.qualificationLatched() && qual.reason()==A830QualGpuHot && qual.latchTrips()==1);
+    driveFf(39,710,&cool);   // 3.8 s after the restart: held
+    CHECK(power.qualificationLatched() && qual.reason()==A830QualGpuHot);
+    driveFf(2,710,&cool);    // 3.9 s held, 4.0 s: released at the restart step
+    CHECK(!power.qualificationLatched() && !qual.reason() && qual.latchTrips()==1);
+    CHECK(qual.thermal().step==13 && qual.thermal().relTop==13);
+    // (4) a die that stays hot never releases: 10 s above the 72 C line (below the 100 C exit) keeps the latch, and no
+    // second fault is counted (the incident is the same one)
+    bootFull();openB();driveF(240,740,&cool);
+    tickFf(1000,&cool);
+    CHECK(qual.reason()==A830QualGpuHot && power.qualificationLatched() && qual.latchTrips()==1);
+    driveFf(100,900,&cool);   // 10 s at 90 C: the dwell never starts (900 >= 720)
+    CHECK(power.qualificationLatched() && qual.reason()==A830QualGpuHot && qual.latchTrips()==1);
+    CHECK(!qual.high() && dcvs.ceiling()<=1);
+    driveFf(40,715,&cool);   // under the line: the dwell runs from here, not from the exit - 3.9 s: held
+    CHECK(power.qualificationLatched());
+    driveFf(1,715,&cool);
+    CHECK(!power.qualificationLatched() && !qual.reason() && qual.latchTrips()==1);   // 4.0 s of cool: released
+}
+/* gpu-hot-release (S44): the two S43 bursts closed-loop - the fitted first-order die model drives the real android
+ * guard, and the guard's effective GMU level drives the model back. The logged runs (REA-s43): GB1 exits at raw 1004
+ * from a 575 C cold start under full RAW, GB2 at raw 1027 from ~598; each holds the ladder at GMU 1 for 35.9 / 38.0 s
+ * (the deep dwell), restarts at the floor, and climbs back over ~22 s - ~518 / ~541 level-seconds lost. The logged
+ * post-exit regime is a light workload (die 494-660 C at GMU 1-3) with hot episodes whose raw peaks reach 957-977
+ * without a second exit; the stress arm resumes the full RAW workload at the guard's ladder. Requirements per burst:
+ * one exit, no second exit for the rest of the run, and fewer level-seconds than today. The model feeds the die mean
+ * as raw (the logged raw is a max-of-peaks envelope that runs hotter); the logged runs' own margin (raw peak 977)
+ * is the real-world bound, and the release assertions carry the fit's slack (the logged post-exit cooling, 1004 ->
+ * ~580 in ~10 s, is slower than the single-pole tau_c=3.0 s). */
+static void closedLoopS43() {
+    static const double mhz[15]={0,160,222,342,403,464,535,607,665,734,812,900,967,1050,1100};
+    const double ta=480.0,tauH=4.7,tauC=3.0,rise14=620.0;   // the fitted constants, stated in the brief
+    auto evolve=[&](double &T,int lvl,double w) {
+        const double r=mhz[lvl]/mhz[14],teq=ta+w*rise14*r*r;
+        T+=(teq-T)*0.1/(teq>T?tauH:tauC);
+    };
+    struct Run {
+        double T=0;int exitTick=-1,exitRaw=0,releaseAt=-1,exits=0;bool wasLatched=false,reTrip=false;
+        double levelSec=0,stressSec=0,peak=0;
+    };
+    const piano_skin_temps cool=skinOf(20000);
+    auto run=[&](double start,double limit,const char *name) {
+        Run r;r.T=start;
+        bootFull();qual.setSoftFloorLevel(3);   // the S43 build ran the default floor (its logged down-steps reach 11)
+        openB();driveF(240,740,&cool);          // the ladder climbs to 14 before the burst, as the logged run had
+        CHECK(qual.thermal().step==14 && !qual.reason());
+        // phase 1: the full-RAW burst at GMU 14 from the logged cold start until the guard exits on the raw reading
+        for(int i=0;i<200;++i) {
+            evolve(r.T,14,1.0);
+            const int deci=int(r.T+0.5);
+            driveFf(1,deci,&cool);
+            if(qual.reason()==A830QualGpuHot && power.qualificationLatched()) {
+                r.exits=1;r.exitTick=i;r.exitRaw=deci;r.wasLatched=true;
+                CHECK(deci>=1000 && deci<1050);   // the raw exit, not the halt
+                break;
+            }
+            CHECK(!qual.reason());
+        }
+        CHECK(r.exitTick>=0);
+        // phase 2: 120 s post-exit under the logged light workload: GMU 1 (w 0.4) under the latch, then the guard's
+        // ladder level at w 0.55. Level-seconds count from the tick after the exit: top minus the effective level.
+        for(int i=1;i<=1200;++i) {
+            evolve(r.T,r.wasLatched?1:qual.thermal().step,r.wasLatched?0.4:0.55);
+            const int deci=int(r.T+0.5);
+            driveFf(1,deci,&cool);
+            const bool hot=qual.reason()==A830QualGpuHot && power.qualificationLatched();
+            if(hot && !r.wasLatched) {++r.exits;r.reTrip=true;break;}   // a second exit: must not happen
+            r.levelSec+=(14-(hot?1:qual.thermal().step))*0.1;
+            r.peak=r.peak>deci?r.peak:deci;
+            if(!hot && r.releaseAt<0)r.releaseAt=i;
+            r.wasLatched=hot;
+        }
+        CHECK(r.exits==1 && !r.reTrip);
+        CHECK(r.releaseAt>0 && r.releaseAt*0.1<12.0);   // releaseAt counts phase-2 ticks: the fast release (the deep dwell held 30 s+)
+        CHECK(r.levelSec<limit);
+        // phase 3: the stress arm - the full RAW workload resumes at the guard's ladder for 60 s: the soft ladder
+        // collapses toward the floor (filter >= 95 C steps down one level per 500 ms) and the die must not re-exit
+        for(int i=0;i<600;++i) {
+            evolve(r.T,qual.thermal().step,1.0);
+            const int deci=int(r.T+0.5);
+            driveFf(1,deci,&cool);
+            const bool hot=qual.reason()==A830QualGpuHot && power.qualificationLatched();
+            if(hot && !r.wasLatched) {r.reTrip=true;break;}
+            r.wasLatched=hot;
+            r.stressSec+=(14-(hot?1:qual.thermal().step))*0.1;
+            r.peak=r.peak>deci?r.peak:deci;
+        }
+        CHECK(!r.reTrip && r.exits==1);
+        std::printf("  S43 %s: exit@%.1fs raw=%d, release@%.1fs after exit, level-sec %.0f (today: %.0f), peak %.0f, stress level-sec %.0f\n",
+                    name,(r.exitTick+1)*0.1,r.exitRaw,r.releaseAt*0.1,r.levelSec,limit,r.peak,r.stressSec);
+    };
+    run(575.0,518.0,"GB1");
+    run(598.0,541.0,"GB2");
+}
+/* gpu-hot-release: the sensor exit keeps its own deep dwell on the android path too - no shortening for a sensor fault:
+ * 30 s of healthy cool readings (under every hard exit), one invalid round restarts it, and the release restarts the
+ * ladder at the floor (3) with no relTop cap (the fast release is the GpuHot reason's alone). */
+static void gpuHotSensorRelease() {
+    const piano_skin_temps cool=skinOf(20000);
+    bootFull();openB();driveF(50,740,&cool);
+    CHECK(qual.thermal().step>=4 && !qual.reason());   // the ladder is climbing when the sensor incident lands
+    qual.fault(A830QualSensor,gEnv.now);
+    CHECK(qual.reason()==A830QualSensor && power.qualificationLatched() && qual.latchTrips()==1);
+    CHECK(!recovery.pending() && !recovery.lost());
+    driveFf(299,710,&cool);   // 29.8 s of valid cool readings under 72 C: the GPU's 4 s line does not apply
+    CHECK(power.qualificationLatched() && qual.reason()==A830QualSensor && dcvs.ceiling()<=1);
+    raw=Sm8750TsensValidBit|710;auto bad=gpu();bad.valid=254;   // one invalid round: the dwell restarts
+    gEnv.now+=100000000;
+    qual.tick(gEnv.now,bad,board(uint32_t(gEnv.now/100000000ull)+1),true,false,&cool);
+    CHECK(power.qualificationLatched() && qual.reason()==A830QualSensor && qual.latchTrips()==1);
+    driveFf(299,710,&cool);
+    CHECK(power.qualificationLatched() && qual.reason()==A830QualSensor);   // 29.8 s after the invalid round: held
+    driveFf(2,710,&cool);    // 29.9 s held, 30.0 s: released
+    CHECK(!power.qualificationLatched() && !qual.reason() && qual.latchTrips()==1 && qual.high());
+    CHECK(qual.thermal().step==3 && !qual.thermal().relTop);   // the sensor release restarts at the floor, no cap
+}
 /* gpu-lease-resume (2026-11-30 c14-sleep-latch): a system sleep must not trip the qualification's one-way latch. The 250 ms
  * guard lease measures guard-thread liveness while the system RUNS: the GPU resume refreshes the heartbeat and the guard lease
  * before the gate opens (so no DCVS/wake/HFI path judges them stale), the permit window extends by the suspended duration, the
@@ -906,11 +1070,11 @@ int A830_R3B_ENTRY() {
     auto slow=board(10);slow.period_ms=10000;
     tickB(450,100000000,slow);
     CHECK(qual.reason()==A830QualSensor && !power.qualificationBlocked());
-    pureBoundaries();topLevels();androidProfile();dockedProfile();envelopeProfile();softLadderIgnoresTransientRawSpikeAndConverges();bindNames();stepsAndBoard();failuresB();gpuhotRelease();residencyBudget();
+    pureBoundaries();topLevels();androidProfile();dockedProfile();envelopeProfile();softLadderIgnoresTransientRawSpikeAndConverges();bindNames();stepsAndBoard();failuresB();gpuhotRelease();gpuHotReleaseFast();gpuHotSensorRelease();closedLoopS43();residencyBudget();
 #ifdef ADRENO830_MACOS
     leaseAcrossSuspend();
     leaseAcrossSystemSleep();
 #endif
-    std::printf("PASS: R3b real policy/DCVS/power/recovery boundaries, thermal/board dwell, stale250/251, strict off/low M9/late ACK, independent105 halt, external/boost/wake/park, lease across suspend and across the board's sleep marker, the post-wake board grace and its 15 s bound, gpu-nolatch: every latch reason's 30 s cool-down release (re-latch, dwell restarts, the limits line), the lost GPU's revive and the fullopp soft ladder entering on the filtered value (a transient raw spike ignored, exact convergence at 95.0 / 90.0 C, the raw hard exits) (%u checks)\n",gChecks);
+    std::printf("PASS: R3b real policy/DCVS/power/recovery boundaries, thermal/board dwell, stale250/251, strict off/low M9/late ACK, independent105 halt, external/boost/wake/park, lease across suspend and across the board's sleep marker, the post-wake board grace and its 15 s bound, gpu-nolatch: every latch reason's cool-down release (the legacy 30 s deep dwell: re-latch, dwell restarts, the limits line), the lost GPU's revive and the fullopp soft ladder entering on the filtered value (a transient raw spike ignored, exact convergence at 95.0 / 90.0 C, the raw hard exits), gpu-hot-release: the android GpuHot latch's fast release (under 72 C for 4 s, restart 13, the relTop hold until the filter confirms the cool for 3 s, a hot dip restarting the dwell, a stays-hot die never releasing, the sensor exit keeping its 30 s deep dwell and the floor restart) and both S43 bursts closed-loop through the fitted die model (one exit each, no re-trip even with the full RAW workload resuming, level-seconds below today's) (%u checks)\n",gChecks);
     return 0;
 }
