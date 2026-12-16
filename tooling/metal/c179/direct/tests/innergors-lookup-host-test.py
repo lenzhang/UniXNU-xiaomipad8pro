@@ -5,7 +5,8 @@
 Provenance: the reproduction shipped with the S47 review (REVIEW-innergors-codex.md, 2026-12-16,
 P1 "unrelated executable shader entries can satisfy a library-local miss"), extended with the
 cases the scope fix must keep: an absent optional entry stays nil, own-library hits still work,
-Core Image TYPE 4/5 entries still resolve across libraries, and explicit dependencies keep their
+Core Image TYPE 4/5 entries still resolve across libraries, a same-name TYPE 4 stitchable
+entry wins over an earlier TYPE 5 precompiled kernel, and explicit dependencies keep their
 precedence.
 
 Run with a revision argument (default HEAD). The Objective-C classes and lookup body are
@@ -156,6 +157,13 @@ int main()
             if (beta && beta.functionType == MTLFunctionTypeVisible && beta.libraryBytes == carrier.bytes)
                 puts("PASS (c): TYPE 4 visible entry resolves across libraries with the carrying bytes");
             else { fprintf(stderr, "FAIL (c): TYPE 4 entry did not resolve across libraries\n"); ++failures; }
+            auto* precompiled = fixtureWithBytes(device, @{}, metallibRawTable({{"ci_dual_kind", 5}}));
+            (void)precompiled;
+            auto* stitchable = fixtureWithBytes(device, @{}, metallibRawTable({{"ci_dual_kind", 4}}));
+            auto* dual = (NAMDirectFunction*)[requested newFunctionWithName:@"ci_dual_kind"];
+            if (dual && dual.functionType == MTLFunctionTypeVisible && dual.libraryBytes == stitchable.bytes)
+                puts("PASS (c): TYPE 4 stitchable entry wins over an earlier same-name TYPE 5 kernel");
+            else { fprintf(stderr, "FAIL (c): registry selected precompiled AIR for a stitchable name\n"); ++failures; }
         } else {
             puts("SKIP (c): revision has no cross-library registry; Core Image names stay library-local");
         }
