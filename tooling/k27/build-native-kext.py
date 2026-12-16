@@ -11,6 +11,7 @@ import fnmatch
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -37,6 +38,23 @@ parser.add_argument('--recipe-dir', type=Path,
 parser.add_argument('--c-recipe', default=RECIPES['.c'],
                     help="the kernel C file whose flags the C sources take (osfmk/DEVELOPMENT/startup.o.json for osfmk's private headers)")
 args = parser.parse_args()
+# The KC lane's kext loop (tooling/k27/build-native-image.sh) recompiles every kext source on every run; ccache turns the
+# unchanged ones into hits. PIANO_CCACHE=0 disables the wrapper; a ccache not on PATH also leaves the plain compiler in
+# place (the build then simply is not cached, and says so on stderr). The cache is on the internal disk and bounded:
+# CCACHE_DIR (default ~/Library/Caches/piano-ccache) and CCACHE_MAXSIZE (default 20G) apply only when the caller has not
+# set them. No sloppiness is set: the recipes' -fapple-kext, -Xclang and --driver-mode=g++ flags are hashed as ordinary
+# arguments (the 2026-12-16 identity gate, docs/ci.md). CCACHE_BASEDIR is forced empty when the caller has not set it:
+# a base_dir rewrites absolute paths under it into relative ones on the command line ccache hands the compiler, which
+# changes __FILE__ and the debug info, i.e. the object (ccache's own "brittle hack" warning, man ccache base_dir).
+ccache = None if os.environ.get('PIANO_CCACHE') == '0' else shutil.which('ccache')
+if ccache:
+    os.environ.setdefault('CCACHE_DIR', str(Path.home() / 'Library' / 'Caches' / 'piano-ccache'))
+    os.environ.setdefault('CCACHE_MAXSIZE', '20G')
+    os.environ.setdefault('CCACHE_BASEDIR', '')
+elif os.environ.get('PIANO_CCACHE') == '0':
+    print('ccache: disabled (PIANO_CCACHE=0)', file=sys.stderr)
+else:
+    print('ccache: not on PATH; the kext objects compile without a cache', file=sys.stderr)
 # The firmware known-set tables (piano-fwset) a kext embeds must be exactly what firmware/known-sets generates, never a
 # host-test fixture set: selected by name on a real unit, a fixture's charger (MCA) property ids go on the wire, writes included.
 # tooling/firmware/check-kext-fwsets.py compares every PianoFwSets.c it is given with a fresh generation and fails here, before
@@ -75,7 +93,11 @@ for suffix, name in {**RECIPES, '.c': args.c_recipe}.items():
     recipes[suffix] = record
 out = args.out.resolve() if args.out else PIANO / 'out/native-kexts' / args.name
 out.mkdir(parents=True, exist_ok=True)
-objects = []
+if ccache:
+    # The verdict printed below counts this kext only: the lane's kext loop is sequential, so zeroing the counters
+    # at the start of every run keeps each kext's report its own (concurrent runs would mix their counters).
+    subprocess.run([ccache, '--zero-stats'], capture_output=True, check=False)
+objects, noisy = [], []
 for source in args.sources:
     source = Path(source).resolve()
     destination = out / (source.stem + '.o')
@@ -119,9 +141,26 @@ for source in args.sources:
         deps = Path(dep_root).resolve() / args.name
         deps.mkdir(parents=True, exist_ok=True)
         command += ['-MD', '-MF', str(deps / (source.name + '.d'))]
+    if ccache:
+        command = [ccache, *command]
     result = subprocess.run(command, cwd=record['directory'], capture_output=True, text=True, env=env)
     if result.returncode:
         sys.exit(result.stdout + result.stderr)
+    if ccache and result.stderr.strip():
+        # A success with compiler (or ccache) output is worth showing: -Werror turns warnings into errors, so anything
+        # here is a diagnostic from a flag ccache could not simply hash, e.g. an option it does not know.
+        noisy.append(f'{source.name}: {result.stderr.strip()}')
     objects.append(str(destination))
 (out / 'objects.json').write_text(json.dumps(objects, indent=1) + '\n')
+if ccache:
+    # ccache's own verdict for this kext (the counters were zeroed before the loop): hits, misses and anything
+    # uncacheable. A wrapper that silently caches nothing shows here as misses only.
+    lines = subprocess.run([ccache, '--show-stats'], capture_output=True, text=True).stdout.splitlines()
+    start = next((i for i, ln in enumerate(lines) if ln.startswith('Cacheable calls')), len(lines))
+    stop = next((i for i, ln in enumerate(lines[start:], start) if ln.startswith('Local storage')), len(lines))
+    print(f'ccache: {args.name} dir {os.environ["CCACHE_DIR"]}')
+    for ln in lines[start:stop] or lines:
+        print(f'ccache: {ln.strip()}')
+    for line in noisy:
+        print(f'ccache: compiler stderr: {line}', file=sys.stderr)
 print(f'{args.name}: {len(objects)} object(s) in {out}')
