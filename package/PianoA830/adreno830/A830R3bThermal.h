@@ -49,17 +49,18 @@ struct A830R3bThermal {
     static constexpr unsigned DockedBands=7;
     static constexpr SkinBand Docked[DockedBands]={{35000,33000,13},{45000,43000,12},{47000,45000,11},{49000,47000,10},
                                                   {51000,49000,9},{53000,51000,7},{55000,53000,6}};
-    /* The handheld envelope (skin table 2; the owner's 12-05 skin rule, 12-08): the docked envelope's battery-driven rows 2 C lower, so a
-     * held pad keeps a 2 C margin. No cap under 44 C, then the docked rows' levels (13 / 11 / 9 / 7 / 3); each band clears 2 C under its
+    /* The handheld envelope (skin table 2; the owner's 12-05 skin rule, 12-08): its own lower thresholds for a held pad. No cap under 44 C, then the docked rows' levels (13 / 11 / 9 / 7 / 3); each band clears 2 C under its
      * trigger. The 734 MHz ceiling (EnvelopeCeilingMilli) sits at 48 C; the skin fault, XO, the die ladder and the exits are the same in
      * every table. The battery lane (the pack ladder, BatteryGuard, the charge steps) is independent of this table and unchanged.
      * Under PianoThermal's envelope policy the guard does not use this table unless root asks for it (selectTable). */
     static constexpr unsigned EnvelopeBands=5;
     static constexpr SkinBand Envelope[EnvelopeBands]={{44000,42000,13},{46000,44000,11},{48000,46000,9},{51000,49000,7},{54000,52000,3}};
-    // The default enclosure rungs get 1 C more headroom on battery or unknown power,
-    // and 3 C more on confirmed external power. Each row retains its 2 C hysteresis.
-    static constexpr int32_t DockedBatteryOffset=1000,DockedAcOffset=3000;
-    static constexpr SkinBand DockedEnvelope[]={{46000,44000,13},{48000,46000,11},{50000,48000,9},{53000,51000,7},{56000,54000,3}};
+    // On battery the first two enclosure rungs move up 1 C and the hot
+    // rungs keep their limits. With confirmed external power all rows move up 3 C.
+    using EnvelopeRows=SkinBand[EnvelopeBands];
+    static constexpr EnvelopeRows DockedEnvelope={{47000,45000,13},{49000,47000,11},{50000,48000,9},{53000,51000,7},{56000,54000,3}};
+    static constexpr EnvelopeRows DockedAcEnvelope={{49000,47000,13},{51000,49000,11},{53000,51000,9},{56000,54000,7},{59000,57000,3}};
+    const EnvelopeRows &dockedRows() const {return externalPower?DockedAcEnvelope:DockedEnvelope;}
     static constexpr uint8_t EnvelopeCeilingLevel=9,EnvelopeFaultLevel=9;
     static constexpr int32_t EnvelopeCeilingMilli=48000;   /* the trigger of the row whose level is the ceiling */
     uint8_t skinTable=0,band=0,envBand=0,dockedBand=0;
@@ -82,17 +83,17 @@ struct A830R3bThermal {
         return skinTable==3?"docked-envelope":skinTable==2?"envelope":skinTable==1?"docked":"android";
     }
     uint8_t activeBand() const {return skinTable==3?dockedBand:skinTable==2?envBand:band;}
-    const SkinBand *previousRows() const {return skinTable==3?Envelope:DockedEnvelope;}
+    const SkinBand *previousRows() const {return skinTable==3?Envelope:dockedRows();}
     uint8_t bandLevel() const {
-        const SkinBand *rows=skinTable==3?DockedEnvelope:skinTable==2?Envelope:Docked;
+        const SkinBand *rows=skinTable==3?dockedRows():skinTable==2?Envelope:Docked;
         const uint8_t index=activeBand();
         const uint8_t cap=index?rows[index-1].level:noBandTop;
         return previousBand && previousRows()[previousBand-1].level<cap?previousRows()[previousBand-1].level:cap;
     }
     template<unsigned N>
-    void walk(const SkinBand (&rows)[N],uint8_t &index,bool canRelease=true,int32_t offset=0) const {
-        while(index<N && skinMilli>=rows[index].on+offset)++index;
-        while(canRelease && index && skinMilli<rows[index-1].off+offset)--index;
+    void walk(const SkinBand (&rows)[N],uint8_t &index,bool canRelease=true) const {
+        while(index<N && skinMilli>=rows[index].on)++index;
+        while(canRelease && index && skinMilli<rows[index-1].off)--index;
     }
     bool skinValid=false,skin25=false,skin45=false,xoHot=false,xoHard=false;
     int32_t skinMilli=0,xoMilli=0;
@@ -122,11 +123,9 @@ struct A830R3bThermal {
             if(skinMilli>=Skin45On)skin45=true;else if(skinMilli<Skin45Off)skin45=false;
             walk(Docked,band);
             walk(Envelope,envBand,xoValid);
-            const int32_t dockedOffset=externalPower?DockedAcOffset:DockedBatteryOffset;
-            walk(DockedEnvelope,dockedBand,xoValid,dockedOffset);
+            walk(dockedRows(),dockedBand,xoValid);
             // A departing envelope can only release with valid skin and XO.
-            const int32_t previousOffset=skinTable==2?dockedOffset:0;
-            if(xoValid)while(previousBand && skinMilli<previousRows()[previousBand-1].off+previousOffset)--previousBand;
+            if(xoValid)while(previousBand && skinMilli<previousRows()[previousBand-1].off)--previousBand;
         }
         if(xoValid) {
             xoMilli=skin->milli_c[PIANO_SKIN_XO];
