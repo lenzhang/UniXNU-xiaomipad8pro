@@ -1276,6 +1276,7 @@ IOReturn A830Recovery::init(const A830RecoveryConfig &config,const A830PowerIo &
 }
 void A830Recovery::closeQualification(uint8_t) {}
 void A830Recovery::requestQualificationLow(uint32_t,uint64_t,bool) {}
+uint32_t A830HangSnapshot::clientExitFaultFence() const {return 0;}
 int Sm8750TsensReadGpu(const Sm8750TsensIo *,Sm8750TsensSample *out) {*out={};return Sm8750TsensNoData;}
 void Sm8750TsensZonesFilter(Sm8750TsensZones *,uint64_t,const Sm8750TsensSample *in,Sm8750TsensSample *out) {*out=*in;out->excluded=0;}   // gpu-thermal-latch: pass-through double
 static bool reportPends;   /* UniXNU-piano: a report leaves the recovery pending (A830Recovery::pending), as the real one does */
