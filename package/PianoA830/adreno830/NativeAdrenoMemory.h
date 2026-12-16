@@ -25,6 +25,12 @@ extern "C" volatile uint32_t native_adreno_wire_priority;
 /* [0] BOs split, [1] their parts, [2] BOs over the split size wired whole (no workers), [3] split BOs a part's prepare failed,
  * [4] worker threads started, [5] parts a worker (not the caller) wired. */
 extern "C" volatile uint64_t native_adreno_wire_stats[6];
+/* UniXNU-piano (perf lane B2b, TLB reach for Direct buffers): the chunked backing of a large user BO - each chunk a kernel-wired,
+ * physically contiguous 64 KiB block, so a run of 16 pages is adjacent in PA and the page table can hint it (ArmSmmu4KContiguous).
+ * [0] BOs backed by chunks, [1] their chunks, [2] chunks whose physical start is not 64 KiB aligned (the leaf run stays unhinted:
+ * a fallback, never a refusal), [3] chunked BOs that fell back to the page list. Row 4 of machdep.piano_gpu_pt prints them. */
+enum : size_t {NativeAdrenoChunkBytes=size_t(64)<<10};
+extern "C" volatile uint64_t native_adreno_chunk_stats[4];
 /* UniXNU-piano (2026-12-08, memory policy A1): every CLIENT BO's named entries are charged to the client's task at BoAlloc with
  * IOMemoryDescriptor::setOwnership(task, kIOMemoryLedgerTagGraphics, VM_LEDGER_FLAG_FROM_KERNEL), so their pages count in that task's
  * graphics ledger, its footprint and jetsam (until then 0.9-3 GiB per GPU app was invisible to all three). The kernel's own objects
@@ -158,6 +164,12 @@ class NativeAdrenoMemory final {
     IOReturn completeUser();
     IOReturn allocateParts(size_t bytes,uint64_t limit,unsigned parts,bool wc,const uint32_t *cancel,void *client);
     void releaseParts();
+    /* UniXNU-piano (perf lane B2b): the contiguous 64 KiB chunks of a Direct BO (null: no chunked backing) and their CPU view. */
+    IOBufferMemoryDescriptor **chunks_=nullptr;
+    uint32_t chunk_count_=0;
+    bool chunked_=false;
+    IOReturn allocateChunks(size_t bytes,uint64_t limit,unsigned count,bool wc,const uint32_t *cancel);
+    void releaseChunks();
 public:
     NativeAdrenoMemory()=default;
     ~NativeAdrenoMemory()=default;
@@ -177,14 +189,27 @@ public:
     IOReturn allocateUser(size_t bytes,unsigned bits,size_t budget,bool write_combined,const uint32_t *cancel=nullptr,
         void *client=nullptr)
     {return allocateBacking(bytes,bits,false,budget,true,write_combined,cancel,client);}
+    /* A Direct BO of at least one 64 KiB chunk, backed by physically contiguous 64 KiB blocks instead of a page list: every 4 KiB
+     * page of a chunk is adjacent in PA, so the paged VM can write a 16-leaf run with the contiguous hint and the TLB holds the
+     * block as one entry. Kernel-wired (no named entry, so memory policy A1 charges nothing, as the mapped path), no kernel KVA of
+     * its own: the client gets the cacheable CPU view of the chunks and cache maintenance goes by physical spans. Not parkable,
+     * not purgeable: complete() of a contiguous buffer unmaps it without giving its pages back. Refuses with kIOReturnBadArgument
+     * for a BO below 64 KiB or over the budget; a chunk the system cannot give is kIOReturnNoMemory and every chunk already taken
+     * goes back - the caller falls back to allocateUser (no new refusal branch). */
+    IOReturn allocateChunked(size_t bytes,unsigned bits,size_t budget,bool write_combined,const uint32_t *cancel=nullptr);
+    bool chunked() const {return chunked_;}
+    uint32_t chunkCount() const {return chunk_count_;}
+    static void setChunkedUser(bool enabled);
+    static bool chunkedUser();
     static void setUnmappedUser(bool enabled);
     static bool unmappedUser();
     static NativeAdrenoBackingTotals backingTotals();
     NativeAdrenoMemoryFailure lastFailure() const {return failure_;}
     bool unmapped() const {return unmapped_;}
     /* A persistent task import retains its VM object across complete()/prepare(). A fallback import stays wired because a new
-     * prepare() would resolve the current task VA. Only own unmapped BOs and persistent task imports park. */
-    bool parkable() const {return (unmapped_ || persistent_import_) && prepared_ && !quarantined_ && !display_lease_.held();}
+     * prepare() would resolve the current task VA. Only own unmapped BOs and persistent task imports park; a chunked BO never
+     * parks (its backing is the wired contiguous 64 KiB chunks, not a pageable VM object - smmu-64k B2b). */
+    bool parkable() const {return (unmapped_ || persistent_import_) && prepared_ && !chunked_ && !quarantined_ && !display_lease_.held();}
     bool parked() const {return (unmapped_ || imported_) && !prepared_ && !quarantined_ && !volatileBacking();}
     bool volatileBacking() const {return volatile_;}
     IOReturn park();
@@ -220,7 +245,7 @@ public:
     IOReturn reassertWriteCombined(uint32_t *reset) const
     {return write_combined_ && span_count_ && !display_lease_.held()?
         NativeAdrenoReassertWriteCombined(spans_,span_count_,reset):kIOReturnSuccess;}
-    bool backed() const {return descriptor_ || parts_ || imported_ || device_;}
+    bool backed() const {return descriptor_ || parts_ || chunks_ || imported_ || device_;}
     /* UniXNU-piano (GPU-PAGED P1b): named entries the BO is made of (1 for one descriptor, 0 for other backings). */
     size_t partCount() const {return parts_?part_count_:descriptor_?1:0;}
     const IOMultiMemoryDescriptor *partsView() const {return multi_;}

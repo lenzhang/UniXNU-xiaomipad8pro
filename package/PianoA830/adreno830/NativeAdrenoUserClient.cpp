@@ -455,6 +455,17 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
         status=entry->memory.allocate(size_t(request->bytes),output_bits_,true,size_t(request->bytes));
         if(status)contiguousFailed(request->bytes,clock);
     }
+    /* UniXNU-piano (perf lane B2b, TLB reach for Direct buffers): a pageable BO of at least 64 KiB whose request asks for 64 KiB
+     * IOVA alignment is backed by contiguous 64 KiB chunks, so each of its spans is a 64 KiB run in PA and the paged page table
+     * writes the 16 leaves of a block with the contiguous hint (one TLB entry for the block instead of 16). The request's
+     * align_log2 is the client's signal that its IOVA is 64 KiB aligned (the Direct engine asks for it for its slabs). A chunk the
+     * system cannot give is no refusal: the BO goes on the page list below, exactly as it does today (no new refusal branch). */
+    if(pageable && !contiguous && NativeAdrenoMemory::chunkedUser() && request->bytes>=NativeAdrenoChunkBytes &&
+        request->align_log2>=16) {
+        p0b_path=NativeAdrenoPathUser;
+        status=entry->memory.allocateChunked(size_t(request->bytes),output_bits_,size_t(request->bytes),wc,allocation_cancel_);
+        if(status) __atomic_fetch_add(&native_adreno_chunk_stats[3],1u,__ATOMIC_RELAXED);   /* fell back to the page list */
+    }
     __atomic_fetch_add(&native_adreno_meter_contig[2],1u,__ATOMIC_RELAXED);
     if(status && !entry->memory.quarantined()) {
         if(pageable && !contiguous) {

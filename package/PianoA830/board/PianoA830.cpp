@@ -2351,7 +2351,7 @@ int sysctlGpuPt(struct sysctl_oid *,void *,int,struct sysctl_req *req)
   if(!sStorage)return ENOMEM;
   auto &s=sStorage.get();
   if(NativeAdrenoVm *vm=NativeAdrenoGpuContextVm())vm->pagedStats(&s);
-  for(unsigned row=0;row<4;++row) {
+  for(unsigned row=0;row<5;++row) {   // perf lane B2b adds row 4 (the TLB hint runs and the chunked backing)
     PianoTemporary<char[200]> lineStorage;
     if(!lineStorage)return ENOMEM;
     auto &line=lineStorage.get();

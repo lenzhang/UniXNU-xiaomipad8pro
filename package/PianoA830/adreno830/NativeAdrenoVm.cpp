@@ -1799,6 +1799,12 @@ void NativeAdrenoVm::pagedStats(NativeAdrenoVmPagedStats *out) const
     out->leaves=pg_->space.counters.leaves;out->trim_pending=pg_->sweep?UINT64_MAX:pg_->trim_count;
     out->mapped=bytes_;out->records=spanCount();
     out->grow_failures=__atomic_load_n(&pg_->stats.grow_failures,__ATOMIC_RELAXED);
+    /* perf lane B2b: the hinted leaf runs of this space and the system-wide chunked-backing counts. */
+    out->hint_runs=pg_->space.counters.hint_runs;out->hint_fallbacks=pg_->space.counters.hint_fallbacks;
+    out->chunk_bos=__atomic_load_n(&native_adreno_chunk_stats[0],__ATOMIC_RELAXED);
+    out->chunk_chunks=__atomic_load_n(&native_adreno_chunk_stats[1],__ATOMIC_RELAXED);
+    out->chunk_unaligned=__atomic_load_n(&native_adreno_chunk_stats[2],__ATOMIC_RELAXED);
+    out->chunk_fallbacks=__atomic_load_n(&native_adreno_chunk_stats[3],__ATOMIC_RELAXED);
 }
 uint64_t NativeAdrenoVm::pagedLeaf(uint64_t iova) const
 {

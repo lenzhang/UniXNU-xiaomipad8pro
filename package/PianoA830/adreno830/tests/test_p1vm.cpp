@@ -377,7 +377,11 @@ static void transactions()
     char line[200];
     OK(NativeAdrenoPagedLine(0,s,line,sizeof line)>0 && !strcmp(line,"pt mode=paged"));
     OK(NativeAdrenoPagedLine(1,s,line,150)>0 && strstr(line,"pt: tables ") && strlen(line)<150);
-    OK(NativeAdrenoPagedLine(2,s,line,150)>0 && strstr(line,"pt2: maps ") && NativeAdrenoPagedLine(4,s,line,sizeof line)==0);
+    OK(NativeAdrenoPagedLine(2,s,line,150)>0 && strstr(line,"pt2: maps "));
+    /* row 4 (perf lane B2b): the hint runs and the chunked backing, only for machdep.piano_gpu_pt (the tick stops at row 3) */
+    OK(NativeAdrenoPagedLine(3,s,line,150)>0 && strstr(line,"pt3: records "));
+    OK(NativeAdrenoPagedLine(4,s,line,sizeof line)>0 && strstr(line,"pt4: hint runs ") && strlen(line)<150);
+    OK(NativeAdrenoPagedLine(5,s,line,sizeof line)==0);
     CHECK(!p.vm.unmap(h) && !p.vm.unmap(hi) && !p.vm.unmap(kh));
     CHECK(!p.vm.trimTables(&retired));
     CHECK(!bo.release() && !two.release() && !big.release() && !imp.release() && !memptrs.release());

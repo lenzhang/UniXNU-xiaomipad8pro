@@ -28,6 +28,9 @@ static inline int NativeAdrenoPagedLine(unsigned row,const NativeAdrenoVmPagedSt
     case 3:return snprintf(out,size,"pt3: records %llu val-pages %llu full-trims %llu audits %llu failed %llu why %llu at %#llx tables %llu "
         "leaves %llu %lluus",u64(s.records),u64(s.unmap_val_pages),u64(s.trim_full),u64(s.audits),u64(s.audit_failures),u64(s.audit_why),
         u64(s.audit_iova),u64(s.audit_tables),u64(s.audit_leaves),u64(s.audit_us));
+    /* perf lane B2b: the TLB hint runs and the chunked backing that feeds them (machdep.piano_gpu_pt only, not the tick). */
+    case 4:return snprintf(out,size,"pt4: hint runs %llu fallbacks %llu; chunks %llu/%llu unaligned %llu BO fallbacks %llu",
+        u64(s.hint_runs),u64(s.hint_fallbacks),u64(s.chunk_bos),u64(s.chunk_chunks),u64(s.chunk_unaligned),u64(s.chunk_fallbacks));
     default:return 0;
     }
 }
