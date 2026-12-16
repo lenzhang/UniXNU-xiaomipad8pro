@@ -32,6 +32,8 @@ patches=(
   "$here/air/0014-air-legacy-metallib.patch"
   "$here/air/0015-app-0001-mtlb-22.patch"
   "$here/air/0016-app-0002-fat-slice-unwrap.patch"
+  "$lineage/translator-threadgroup-zero-fill.patch"
+  "$lineage/translator-threadgroup-explicit-zero-operands.patch"
   "$here/air/0012-translator-Keep-fallback-function-constants-undefined.patch"
   "$here/air/0013-translator-loop-unroll-request-to-OpLoopMerge.patch"
   "$lineage/air-buffer-table-vector-offsets-installed.patch"
@@ -152,7 +154,10 @@ if [ ! -f "$out/translator/Cargo.toml" ] ||
     --include='crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv' \
     --include='docs/API.md' \
     "$ordered_attachment_patch"
-  sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1938;/' \
+  # 1938: the threadgroup pair changes translated output (a zeroinitializer
+  # threadgroup global gains its zero-fill barrier), so the staged semantics
+  # version moves with the port (1939: on top of clean7's 1938).
+  sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1939;/' \
     "$stage/crates/metal2vulkan/src/cache/mod.rs" > "$stage/cache-version"
   mv "$stage/cache-version" "$stage/crates/metal2vulkan/src/cache/mod.rs"
   rm -rf "$stage/.git"
