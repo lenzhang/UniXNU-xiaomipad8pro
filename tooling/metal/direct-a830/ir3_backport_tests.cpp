@@ -13,9 +13,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <random>
 #include <regex>
 #include <stdexcept>
 #include <string>
@@ -643,6 +645,268 @@ void unroll_count(const char* air_path, bool print)
               << " load groups with saturating guards; mock dispatch retired\n";
 }
 
+// ---- closed-form model of nir_lower_idiv's 32-bit division sequences ----
+//
+// Upstream fa252c1c966 adds emit_udiv_fp32() and 6259aefccde turns it on for
+// ir3. The mock engine encodes PM4 and retires fences but does not execute a
+// program, so the arithmetic itself is checked here against exact integer
+// division: both sequences are transcribed operation for operation, with the
+// hardware reciprocal's error carried as an ulp offset on its bit pattern (the
+// same trick the NIR code uses to nudge the reciprocal down by 8 ulp).
+
+float f32(double value) { return static_cast<float>(value); }
+
+uint32_t f32_bits(float value)
+{
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+float f32_from_bits(uint32_t bits)
+{
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+// The sign of a 32-bit pattern, without a conversion the standard
+// leaves implementation-defined.
+bool is_negative(uint32_t value) { return std::bit_cast<int32_t>(value) < 0; }
+
+// u2f32 rounds to nearest even; fcvt.u32.f32 truncates toward zero and
+// clamps, which is what makes the -512.0 bias of the first estimate harmless
+// when the true quotient is zero.
+float u2f32(uint32_t value) { return f32(static_cast<double>(value)); }
+
+uint32_t f2u32(float value)
+{
+    if (!(value > 0.0f))
+        return 0u;
+    if (value >= 4294967296.0f)
+        return 0xffffffffu;
+    return static_cast<uint32_t>(value);
+}
+
+uint32_t umul_high(uint32_t lhs, uint32_t rhs)
+{
+    return static_cast<uint32_t>((static_cast<uint64_t>(lhs) * rhs) >> 32);
+}
+
+uint32_t saturating_add(uint32_t lhs, uint32_t rhs)
+{
+    const uint64_t sum = static_cast<uint64_t>(lhs) + rhs;
+    return sum > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(sum);
+}
+
+// Hardware reciprocal of a positive binary32, off by `ulp` ulps.
+float model_rcp(uint32_t denom, int ulp)
+{
+    const float exact = f32(1.0 / static_cast<double>(u2f32(denom)));
+    return f32_from_bits(static_cast<int32_t>(f32_bits(exact)) + ulp);
+}
+
+// emit_udiv(): a 32.32 reciprocal applied with two umul_high. This pin lowers
+// nir_op_umul_high through nir_lower_alu, which is arithmetically the same
+// product, so the NIR sequence is the model.
+uint32_t model_emit_udiv(uint32_t numer, uint32_t denom, bool modulo, int ulp)
+{
+    const float rcp = model_rcp(denom, ulp);
+    uint32_t estimate = f2u32(f32(rcp * f32(4294966784.0)));
+    const uint32_t refined = estimate + umul_high(estimate, estimate * (0u - denom));
+    uint32_t quotient = umul_high(numer, refined);
+    uint32_t remainder = numer - quotient * denom;
+    const bool over = remainder >= denom;
+    if (!modulo && over)
+        quotient += 1u;
+    remainder = over ? remainder - denom : remainder;
+    const bool again = remainder >= denom;
+    if (modulo)
+        return again ? remainder - denom : remainder;
+    return quotient + (again ? 1u : 0u);
+}
+
+// emit_udiv_fp32(): the reciprocal is nudged down 8 ulp with an integer
+// subtract on its bit pattern, both corrections are fused multiply-adds and
+// the integer multiplies left are low-32 ones.
+uint32_t model_emit_udiv_fp32(uint32_t numer, uint32_t denom, bool modulo, int ulp)
+{
+    float rcp = model_rcp(denom, ulp);
+    rcp = f32_from_bits(static_cast<int32_t>(f32_bits(rcp)) - 8);
+    uint32_t quotient = f2u32(std::fma(rcp, u2f32(numer), -512.0f));
+    uint32_t remainder = numer - quotient * denom;
+    const uint32_t step = f2u32(std::fma(rcp, u2f32(remainder), -6.103515625e-05f));
+    quotient = saturating_add(quotient, step);
+    remainder = numer - quotient * denom;
+    const bool over = remainder >= denom;
+    if (modulo)
+        return over ? remainder - denom : remainder;
+    return saturating_add(quotient, over ? 1u : 0u);
+}
+
+// emit_idiv() on top of either sequence: idiv truncates toward zero (the sign
+// is the XOR of the two signs), imod keeps the sign of the dividend and adds
+// the signed denominator back when the two signs differ.
+uint32_t model_idiv(uint32_t numer, uint32_t denom, bool modulo, int ulp, bool fp32)
+{
+    const auto divide = [&](uint32_t n, uint32_t d, bool take_modulo) {
+        return fp32 ? model_emit_udiv_fp32(n, d, take_modulo, ulp)
+                    : model_emit_udiv(n, d, take_modulo, ulp);
+    };
+    const uint32_t lhs = numer == 0x80000000u ? numer : (is_negative(numer) ? -numer : numer);
+    const uint32_t rhs = denom == 0x80000000u ? denom : (is_negative(denom) ? -denom : denom);
+    if (!modulo) {
+        const uint32_t quotient = divide(lhs, rhs, false);
+        const bool negative = is_negative(numer ^ denom);
+        return negative ? 0u - quotient : quotient;
+    }
+    uint32_t remainder = divide(lhs, rhs, true);
+    const bool lhs_negative = is_negative(numer);
+    const bool rhs_negative = is_negative(denom);
+    if (lhs_negative)
+        remainder = 0u - remainder;
+    const bool same_sign = lhs_negative == rhs_negative;
+    if (remainder != 0u && !same_sign)
+        remainder += denom;
+    return remainder;
+}
+
+// The counterexample upstream 6259aefccde reports, in closed form. Adreno's
+// rcp rounds 1.0f / 47721859.0f up by one ulp (850657281 where 850657280 is
+// correct); the uncorrected sequence's 32.32 estimate then lands on 90
+// instead of 89, d * 90 wraps past 2^32, and a correction step that can only
+// add one never recovers: 31 instead of 14. Both sequences are checked over
+// the whole ulp window the 8 ulp nudge is claimed to cover.
+void udiv_model()
+{
+    constexpr uint32_t numer = 703787787u, denom = 47721859u;
+    const uint32_t quotient = numer / denom, remainder = numer % denom;
+    REQUIRE(model_emit_udiv(numer, denom, false, 0) == quotient);
+    REQUIRE(model_emit_udiv(numer, denom, false, +1) == 31u);
+    REQUIRE(model_emit_udiv(numer, denom, true, +1) == 3519377454u);
+    REQUIRE(model_emit_udiv_fp32(numer, denom, false, +1) == quotient);
+    REQUIRE(model_emit_udiv_fp32(numer, denom, true, +1) == remainder);
+
+    // Edge values, powers of two, the signed extremes and random pairs. The
+    // INT32_MIN / -1 quotient does not fit a signed int, so it is compared
+    // against the two's-complement wrap the sequence produces.
+    std::vector<uint32_t> edges = {0u, 1u, 2u, 3u, 4u, 5u, 7u, 8u, 15u, 16u, 31u, 32u, 63u,
+                                   255u, 256u, 65535u, 65536u, 0x3fffffffu, 0x40000000u,
+                                   0x7fffffffu, 0x80000000u, 0x80000001u, 0xfffffffeu,
+                                   0xffffffffu, denom, numer};
+    for (unsigned bit = 0; bit < 32; ++bit)
+        edges.push_back(uint32_t(1) << bit);
+    const auto signed_value = [](uint32_t value) { return static_cast<int64_t>(std::bit_cast<int32_t>(value)); };
+    const auto exact_quotient = [&](uint32_t n, uint32_t d) {
+        const int64_t a = signed_value(n), b = signed_value(d);
+        const int64_t magnitude = (a < 0 ? -a : a) / (b < 0 ? -b : b);
+        return (a < 0) != (b < 0) ? -magnitude : magnitude;
+    };
+    const auto exact_remainder = [&](uint32_t n, uint32_t d) {
+        const int64_t a = signed_value(n), b = signed_value(d);
+        int64_t value = (a < 0 ? -a : a) % (b < 0 ? -b : b);
+        if (a < 0)
+            value = -value;
+        if (value != 0 && (a < 0) != (b < 0))
+            value += b;
+        return static_cast<uint32_t>(value);
+    };
+
+    std::vector<std::pair<uint32_t, uint32_t>> pairs;
+    for (const uint32_t n : edges)
+        for (const uint32_t d : edges)
+            if (d != 0u)
+                pairs.emplace_back(n, d);
+    pairs.emplace_back(numer, denom);
+    pairs.emplace_back(denom, numer);
+    std::mt19937 random(1216);
+    for (unsigned index = 0; index < 4000; ++index) {
+        const uint32_t n = random();
+        uint32_t d = random();
+        if (d == 0u)
+            d = 1u;
+        pairs.emplace_back(n, d);
+    }
+
+    unsigned checked = 0, uncorrected = 0;
+    for (const auto& [n, d] : pairs) {
+        for (const int ulp : {-128, -64, -1, 0, 1, 2, 8}) {
+            REQUIRE(model_emit_udiv_fp32(n, d, false, ulp) == n / d);
+            REQUIRE(model_emit_udiv_fp32(n, d, true, ulp) == n % d);
+            REQUIRE(model_idiv(n, d, false, ulp, true) ==
+                    static_cast<uint32_t>(exact_quotient(n, d)));
+            REQUIRE(model_idiv(n, d, true, ulp, true) == exact_remainder(n, d));
+            checked += 4;
+            // The same pairs through the uncorrected sequence, for the record:
+            // exact at a correctly rounded reciprocal, wrong once Adreno's rcp
+            // rounds up. The rate is far below one in a million over the whole
+            // 32-bit domain, so this sample only has to show it is not zero.
+            uncorrected += model_emit_udiv(n, d, false, ulp) != n / d;
+        }
+    }
+    REQUIRE(uncorrected != 0u);
+    std::cout << "udiv-model: " << checked << " divisions exact over the ulp window; the "
+                 "uncorrected sequence missed "
+              << uncorrected << " of them\n";
+}
+
+// The same four operations compiled through the production compiler. The
+// fixture loads both operands, so nothing folds and every division reaches
+// nir_lower_idiv, where CSE leaves one sequence per sign pair.
+//
+// emit_udiv_fp32() is recognisable in the decoded program and the 32.32
+// sequence it replaces is not:
+//
+//   rcp                             the reciprocal stays in fp32
+//   add.u <r>, <r>, -8              stepped down 8 ulp on its bit pattern
+//   mad.f32 <r>, <rcp>, <r>, -512.0 first correction
+//   mad.f32 <r>, <rcp>, <r>, -2^-14 second correction
+//
+// The 32.32 path instead spends a float multiply by 2^32 - 512 and two
+// umul_high expansions, which this pin lowers through nir_lower_alu into a
+// mull.u/madsh.m16/shr.b cluster. The fixture does no floating point
+// arithmetic of its own, so a float multiply anywhere in the program means
+// the corrected path did not run.
+//
+// Measured on this fixture: 192 instructions with the backport, 240 without.
+void udiv_correction(const char* path, bool print)
+{
+    udiv_model();
+
+    Shader shader;
+    compile(path, shader);
+    const auto program = disassemble(shader.code, print);
+
+    unsigned reciprocals = 0, nudges = 0, corrections = 0, float_multiplies = 0;
+    for (size_t index = 0; index < program.size(); ++index) {
+        const auto& instr = program[index];
+        if (starts(instr, "mad.f32"))
+            ++corrections;
+        if (starts(instr, "mul.f"))
+            ++float_multiplies;
+        if (!starts(instr, "rcp"))
+            continue;
+        ++reciprocals;
+        // The nudge consumes the reciprocal, so it is within a few instructions
+        // of it once the delay slots are filled.
+        for (size_t next = index + 1; next < program.size() && next <= index + 3; ++next) {
+            const auto& after = program[next];
+            if (starts(after, "add.u") && after.text.find(", -8") != std::string::npos) {
+                ++nudges;
+                break;
+            }
+        }
+    }
+    REQUIRE(reciprocals != 0u);
+    REQUIRE(nudges == reciprocals);
+    REQUIRE(corrections >= 2u * reciprocals);
+    REQUIRE(float_multiplies == 0u);
+    REQUIRE(program.size() <= 208u);
+    std::cout << "udiv-correction: " << program.size() << " instructions carry " << reciprocals
+              << " reciprocal(s), " << nudges << " ulp nudge(s) and " << corrections
+              << " fused correction(s)\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -650,7 +914,8 @@ try {
     if (argc != 3 && !(argc == 4 && std::string_view(argv[1]) == "unroll"))
         throw std::invalid_argument("usage: piano-direct-ir3-tests "
                                     "barrier-sync|mixed-width|signed-fold|narrow-select|native-half|"
-                                    "gather-offset|unroll-count|dump INPUT or unroll HINTED NOHINT");
+                                    "gather-offset|unroll-count|udiv-correction|dump INPUT or "
+                                    "unroll HINTED NOHINT");
     const std::string_view mode = argv[1];
     // Every check reads the decoded program. Report a Meson skip without it.
     if (std::getenv("PIANO_TEST_NO_DISASSEMBLY") && mode != "dump")
@@ -672,6 +937,8 @@ try {
         unroll(argv[2], argv[3], print);
     else if (mode == "unroll-count")
         unroll_count(argv[2], print);
+    else if (mode == "udiv-correction")
+        udiv_correction(argv[2], print);
     else if (mode == "dump") {
         Shader shader;
         compile(argv[2], shader);
