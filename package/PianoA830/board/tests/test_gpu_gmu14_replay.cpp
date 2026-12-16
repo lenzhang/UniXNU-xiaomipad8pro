@@ -7,8 +7,6 @@
 #include <array>
 #include <cmath>
 #include <fstream>
-#include <limits>
-#include <string_view>
 
 namespace {
 struct Frame {
@@ -38,7 +36,7 @@ std::vector<Frame> load(const std::string &path) {
     return result;
 }
 
-enum class Policy { Literal, Cap13, Slope, Budget };
+enum class Policy { Literal, Battery, Ac };
 enum class Shape { Linear, EarlyPeak, LatePeak };
 struct Model {
     double ambient = 375;
@@ -82,33 +80,16 @@ std::vector<Point> expand(const std::vector<Frame> &frames, Shape shape, bool ea
 struct Result {
     double at14 = 0;
     double at13plus = 0;
-    int peak = -400;
+    std::array<double, 6> bandSeconds{};
+    int peak = -400, filteredPeak = -400, xoPeak = -400;
+    unsigned passive = 0, halReport = 0, dieCritical = 0, xoCritical = 0;
     unsigned hot = 0, other = 0, halt = 0, soft = 0;
-    uint64_t firstHot = 0;
-};
-
-struct Predictor {
-    // 4 samples, about 300 ms. Project 700 ms including +3 C/s of
-    // 13->14 power headroom (about 9% of the ~30 C/s S43 final interval).
-    std::array<int, 4> raw{};
-    std::array<uint64_t, 4> us{};
-    unsigned samples = 0;
-    bool admit(uint64_t now, int die) {
-        const unsigned slot = samples++ % raw.size();
-        const bool warm = samples >= raw.size();
-        raw[slot] = die;
-        us[slot] = now;
-        const unsigned first = samples % raw.size();
-        if (!warm) return false;
-        const double rise = std::max(0, die - raw[first]) * 1e6 / (now - us[first]);
-        return die + .7 * (rise + 30.) < 950.;
-    }
 };
 
 uint64_t lastHalt;
 unsigned halts;
 void halt(void *, A830ExitOrigin origin) {
-    CHECK(origin == A830ExitOrigin::Raw105);
+    CHECK(origin == A830ExitOrigin::Raw125);
     if (lastHalt != gEnv.now) ++halts;
     lastHalt = gEnv.now;
 }
@@ -127,8 +108,6 @@ Result replay(const std::vector<Point> &points, const Frame &initial, Policy pol
     guard.fullopp();
     guard.daily();
     CHECK(guard.setTop(14));
-    if (policy == Policy::Literal) guard.setNoBandTop(14);
-    if (policy == Policy::Budget) guard.thermal().enableGmu14Burst();
     // The captures begin mid-boot with the ladder already at 14. The actual
     // guard reacquires the daily permit from advancing recorded board rounds.
     guard.thermal().step = 14;
@@ -136,18 +115,20 @@ Result replay(const std::vector<Point> &points, const Frame &initial, Policy pol
     guard.thermal().filter16 = initial.filtered * 16;
 
     Result result;
-    Predictor predictor;
     lastHalt = 0;
     halts = 0;
     double offset = 0;
     int vote = 1;
     uint32_t trips = 0;
+    int priorRaw = -400, priorXo = -400;
+    unsigned band = 0;
     for (size_t i = 0; i < points.size(); ++i) {
         const auto &p = points[i];
         const auto &b = *p.board;
         if (i) {
             const auto &prev = points[i - 1];
             const double dt = (p.us - prev.us) / 1e6;
+            result.bandSeconds[band] += dt;
             if (vote == 14) result.at14 += dt;
             if (vote >= 13) result.at13plus += dt;
             if (policy != Policy::Literal) {
@@ -162,6 +143,13 @@ Result replay(const std::vector<Point> &points, const Frame &initial, Policy pol
         }
         const int raw = int(std::lround(p.raw + offset));
         result.peak = std::max(result.peak, raw);
+        result.xoPeak = std::max(result.xoPeak, b.xo);
+        result.passive += priorRaw < 950 && raw >= 950;
+        result.halReport += priorRaw < 1050 && raw >= 1050;
+        result.dieCritical += priorRaw < 1250 && raw >= 1250;
+        result.xoCritical += priorXo < 900 && b.xo >= 900;
+        priorRaw = raw;
+        priorXo = b.xo;
         Sm8750TsensSample gpu{};
         gpu.valid = 0xff;
         gpu.max_deci = raw;
@@ -190,19 +178,16 @@ Result replay(const std::vector<Point> &points, const Frame &initial, Policy pol
         skin.virtual_milli_c = b.skin * 100;
         skin.milli_c[PIANO_SKIN_XO] = b.xo * 100;
 
-        if (policy == Policy::Slope) guard.setNoBandTop(predictor.admit(p.us, raw) ? 14 : 13);
         gEnv.now = p.us * 1000;
         guard.sample(gEnv.now, gpu, A830ExitContext::Guard);
-        guard.thermal().selectTable(&skin, 1);
+        guard.thermal().selectTable(&skin, 1, 0, policy == Policy::Ac);
         guard.tick(gEnv.now, gpu, board, true, false, &skin);
+        band = guard.thermal().activeBand();
+        result.filteredPeak = std::max(result.filteredPeak, guard.thermal().filter16 / 16);
         if (guard.latchTrips() > trips) {
             trips = guard.latchTrips();
-            if (guard.reason() == A830QualGpuHot) {
-                ++result.hot;
-                if (!result.firstHot) result.firstHot = p.us;
-            } else {
-                ++result.other;
-            }
+            if (guard.reason() == A830QualGpuHot) ++result.hot;
+            else ++result.other;
         }
         const int request = p.level->level >= 13 ? 14 : p.level->level;
         const int cap = power.qualificationEffectiveCap(A830ExitContext::Dcvs, 14);
@@ -214,11 +199,40 @@ Result replay(const std::vector<Point> &points, const Frame &initial, Policy pol
     return result;
 }
 
-void print(const char *name, const Result &r, const Result &base) {
-    std::printf("  %-7s hot=%u other=%u halt=%u first=%llu peak=%d l14=%.2f l13+=%.2f delta13+=%+.2f downs=%u\n",
-                name, r.hot, r.other, r.halt, (unsigned long long)r.firstHot, r.peak, r.at14,
-                r.at13plus, r.at13plus - base.at13plus, r.soft);
+bool hardEvent(const Result &r) {
+    return r.dieCritical || r.xoCritical || r.hot || r.other || r.halt;
 }
+
+void print(const char *name, const Result &r) {
+    std::printf("  %-8s raw=%d filtered=%d xo=%d passive95=%u report105=%u critical125=%u xo90=%u "
+                "hot=%u other=%u halt=%u l14=%.2f l13+=%.2f downs=%u skin-s=%.2f/%.2f/%.2f/%.2f/%.2f/%.2f\n",
+                name, r.peak, r.filteredPeak, r.xoPeak, r.passive, r.halReport, r.dieCritical, r.xoCritical,
+                r.hot, r.other, r.halt, r.at14, r.at13plus, r.soft, r.bandSeconds[0], r.bandSeconds[1],
+                r.bandSeconds[2], r.bandSeconds[3], r.bandSeconds[4], r.bandSeconds[5]);
+}
+
+struct Grid {
+    double min14 = 1e9, min13plus = 1e9;
+    int maxRaw = -400, maxFiltered = -400;
+    unsigned dieCritical = 0, xoCritical = 0, halReport = 0, failures = 0;
+
+    void add(const Result &r) {
+        min14 = std::min(min14, r.at14);
+        min13plus = std::min(min13plus, r.at13plus);
+        maxRaw = std::max(maxRaw, r.peak);
+        maxFiltered = std::max(maxFiltered, r.filteredPeak);
+        dieCritical += r.dieCritical;
+        xoCritical += r.xoCritical;
+        halReport += r.halReport;
+        failures += hardEvent(r);
+    }
+
+    void print(const char *name, unsigned count) const {
+        std::printf("  grid %-8s fails=%u/%u critical125=%u xo90=%u report105=%u worst-raw=%d worst-filtered=%d "
+                    "min-l14=%.2f min-l13+=%.2f\n", name, failures, count, dieCritical, xoCritical,
+                    halReport, maxRaw, maxFiltered, min14, min13plus);
+    }
+};
 }
 
 int main(int argc, char **argv) {
@@ -229,31 +243,18 @@ int main(int argc, char **argv) {
     for (const char *name : names) {
         const auto frames = load(directory + "/" + name + ".txt");
         const auto &initial = frames.front();
-        const bool tripped = std::string_view(name).starts_with("S43");
-        Model model;
         const auto nominal = expand(frames, Shape::LatePeak, false);
-        const auto literal = replay(nominal, initial, Policy::Literal, model);
-        const auto base = replay(nominal, initial, Policy::Cap13, model);
-        const auto slope = replay(nominal, initial, Policy::Slope, model);
-        const auto budget = replay(nominal, initial, Policy::Budget, model);
-        CHECK(literal.hot == unsigned(tripped));
-        CHECK(!literal.halt && !literal.other);
-        CHECK(!base.hot && !base.other && !base.halt && base.at14 == 0);
-        CHECK(!budget.hot && !budget.other && !budget.halt && budget.at14 > 0);
-        if (tripped) {
-            const auto exit = std::find_if(frames.begin(), frames.end(), [](const Frame &f) { return f.raw >= 1000; });
-            CHECK(exit != frames.end() && literal.firstHot == exit->us);
-            CHECK(slope.hot);
-        }
+        const auto literal = replay(nominal, initial, Policy::Literal, {});
+        const auto battery = replay(nominal, initial, Policy::Battery, {});
+        const auto ac = replay(nominal, initial, Policy::Ac, {});
         std::printf("%s frames=%zu ticks=%zu seconds=%.2f\n", name, frames.size(), nominal.size(),
                     (frames.back().us - initial.us) / 1e6);
-        print("literal", literal, base);
-        print("cap13", base, base);
-        print("slope", slope, base);
-        print("budget", budget, base);
-        std::array<unsigned, 3> trips{}, failing{}, other{}, haltCounts{};
-        std::array<double, 3> minGain{0, 1e9, 1e9}, minDelta{0, 1e9, 1e9};
-        std::array<int, 3> peak{};
+        print("literal", literal);
+        print("battery", battery);
+        print("AC", ac);
+        CHECK(!hardEvent(literal) && !hardEvent(battery) && !hardEvent(ac));
+        CHECK(battery.at14 > 0 && ac.at14 > 0);
+        Grid gridBattery, gridAc;
         unsigned count = 0;
         for (const Shape shape : {Shape::Linear, Shape::EarlyPeak, Shape::LatePeak})
             for (const bool earlyDemand : {false, true}) {
@@ -261,29 +262,16 @@ int main(int argc, char **argv) {
                 for (double ambient : {300., 375., 450.})
                     for (double tau : {4., 10., 20.})
                         for (double ratio : {.908, .916, .924, .930}) {
-                            model = {ambient, tau, ratio};
-                            const auto ref = replay(series, initial, Policy::Cap13, model);
-                            const std::array results{ref, replay(series, initial, Policy::Slope, model),
-                                                     replay(series, initial, Policy::Budget, model)};
-                            for (unsigned k = 0; k < results.size(); ++k) {
-                                const Result &r = results[k];
-                                trips[k] += r.hot;
-                                other[k] += r.other;
-                                haltCounts[k] += r.halt;
-                                failing[k] += r.hot || r.other || r.halt;
-                                peak[k] = std::max(peak[k], r.peak);
-                                minGain[k] = std::min(minGain[k], r.at14);
-                                minDelta[k] = std::min(minDelta[k], r.at13plus - ref.at13plus);
-                            }
+                            const Model model{ambient, tau, ratio};
+                            gridBattery.add(replay(series, initial, Policy::Battery, model));
+                            gridAc.add(replay(series, initial, Policy::Ac, model));
                             ++count;
                         }
             }
         cells += count;
-        CHECK(!failing[0] && !failing[2] && minGain[2] > 0);
-        const std::array labels{"cap13", "slope", "budget"};
-        for (unsigned k = 0; k < labels.size(); ++k)
-            std::printf("  grid %-6s fails=%u/%u hot=%u other=%u halt=%u worst-peak=%d min-l14=%.2f min-delta13+=%+.2f\n",
-                        labels[k], failing[k], count, trips[k], other[k], haltCounts[k], peak[k], minGain[k], minDelta[k]);
+        gridBattery.print("battery", count);
+        gridAc.print("AC", count);
+        CHECK(!gridBattery.failures && !gridAc.failures);
     }
-    std::printf("PASS: literal controls, cap-13 baseline and budget replay (%u checks, %u model cells)\n", gChecks, cells);
+    std::printf("PASS: stock-trip replay (%u checks, %u model cells per power source)\n", gChecks, cells);
 }

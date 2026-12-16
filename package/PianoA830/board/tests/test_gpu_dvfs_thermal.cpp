@@ -61,15 +61,13 @@ void boot(uint32_t maxMhz = 1100, uint8_t skinTable = 1)
   CHECK(recovery.init(A830RecoveryConfig{}, gIo, gPowerEnv, gPowerOps, recoveryOps, &power) == kIOReturnSuccess);
   power.start(1, 2);
   guard.init(&power, &recovery, true, [](void *, A830ExitOrigin origin) {
-    CHECK(origin == A830ExitOrigin::Raw105);
+    CHECK(origin == A830ExitOrigin::Raw125);
     ++unsafeExits;
   });
   guard.fullopp();
   guard.daily();
   CHECK(guard.setTop(14));
-  // gpu-gmu13 (2026-12-16): the default no-band top is 13; these cases were written for the 1100 MHz top.
-  CHECK(guard.noBandTop() == 13);
-  guard.setNoBandTop(14);
+  CHECK(guard.noBandTop() == 14);
   guard.thermal().skinTable = skinTable;
 
   A830DcvsConfig config;
@@ -99,6 +97,7 @@ struct Sensors {
   // each guard round; -1 = the table set by boot(). No keyboard property anywhere in this chain (owner 2026-12-08: the automatic
   // profile is the docked envelope; 1 = root's handheld override, 2 = docked).
   int policy = -1;
+  bool onAc = false;
   uint32_t boardTable = 1, overrideMode = 0;
 
   void refreshAdc(int32_t skinMilli, int32_t xoMilli = 40000)
@@ -139,7 +138,7 @@ struct Sensors {
     board.version = PIANO_GPU_TEMPS_VERSION;
     const bool ok = pianothermal::adc::fillGpuTemps(adc, gEnv.now / 1000, &board);
     refreshSkin();
-    if (policy >= 0) guard.thermal().selectTable(&skin, boardTable, overrideMode);
+    if (policy >= 0) guard.thermal().selectTable(&skin, boardTable, overrideMode, onAc);
     guard.tick(gEnv.now, gpu, board, ok, false, &skin);
   }
 
@@ -267,7 +266,7 @@ void testSkinBands()
   const Band handheld[] = {{25000, 23000, 13}, {45000, 42000, 9}};
   // the handheld envelope (skin table 2, 2026-12-08): the docked envelope's battery-driven rows 2 C lower; no longer the CPU curve's points
   const Band envelope[] = {{44000, 42000, 13}, {46000, 44000, 11}, {48000, 46000, 9}, {51000, 49000, 7}, {54000, 52000, 3}};
-  const Band cover[] = {{46000, 44000, 13}, {48000, 46000, 11}, {50000, 48000, 9}, {53000, 51000, 7}, {56000, 54000, 3}};
+  const Band cover[] = {{47000, 45000, 13}, {49000, 47000, 11}, {50000, 48000, 9}, {53000, 51000, 7}, {56000, 54000, 3}};
   for (uint8_t selector : {0, 1, 2, 3}) {
     boot(1100, selector);
     Sensors sensors;
@@ -372,7 +371,7 @@ void testInconsistentSkinSnapshot()
   A830R3bThermal thermal;
   thermal.useAndroid();
   thermal.skinTick(&sensors.skin);
-  CHECK(thermal.skinValid && thermal.skinCap == 13);   // gpu-gmu13: the default no-band top
+  CHECK(thermal.skinValid && thermal.skinCap == 14);
   // A producer can only omit the charger from the validity mask if its
   // virtual sensor also omitted it from the calculation.
   auto inconsistent = sensors.skin;
@@ -384,7 +383,7 @@ void testInconsistentSkinSnapshot()
   thermal.skinTick(&inconsistent);
   CHECK(!thermal.skinValid && thermal.skinCap == 9);
   thermal.skinTick(&sensors.skin);
-  CHECK(thermal.skinValid && thermal.skinCap == 13);   // gpu-gmu13: the default no-band top
+  CHECK(thermal.skinValid && thermal.skinCap == 14);
 }
 
 void testHotSkinWithInvalidXo()
@@ -514,16 +513,23 @@ void testHardFaults()
   gEnv.now += 151 * ms;
   expectHardFallback(sensors, A830QualSensor);
 
-  for (int16_t die : {1000, 1049, 1050}) {
+  for (int16_t die : {1000, 1050, 1249}) {
     boot();
     sensors = {};
     sensors.warmup(22000);
     sensors.die = die;
-    if (die == 1050) {
-      sensors.gpuValid = 0x80;  // a single VALID hotspot still invokes the independent unsafe exit
-      sensors.adc.validMask = 0;
-    }
-    expectHardFallback(sensors, A830QualGpuHot, die == 1050 ? 1 : 0);
+    sensors.tick();
+    CHECK(guard.high() && !guard.reason() && !guard.thermal().halt && unsafeExits == 0);
+    expectThermalVote(13);
+  }
+  for (int16_t die : {1250, 1251}) {
+    boot();
+    sensors = {};
+    sensors.warmup(22000);
+    sensors.die = die;
+    sensors.gpuValid = 0x80;
+    sensors.adc.validMask = 0;
+    expectHardFallback(sensors, A830QualGpuHot, 1);
   }
 
   boot();
@@ -536,242 +542,40 @@ void testHardFaults()
   expectHardFallback(sensors, A830QualBoardHot);
 }
 
-// The soft die ladder enters on the filtered value (gpu-soft-ladder, 2026-12-15): from a settled 706 the filter crosses 950*16 on
-// the 7th tick of 999 and the first step lands on that tick, never on the first raw sample; the 500 ms cadence puts the next steps
-// 5 ticks apart, on ticks whose raw is already 949 (the filter alone holds the ladder). 14 -> 13, and the stop level (gpu-soft-floor)
-// holds it there (machdep.piano_gpu_soft_floor_level's own walk is covered by testSoftFloorStopLevel).
-void testFilteredDieStep()
+void testStockDieAndSustainedTop()
 {
   boot();
-  guard.setSoftFloorLevel(13);   // the 1050 MHz stop under test (the default is 3 since 2026-12-16)
   Sensors sensors;
+  sensors.die = 920;
   sensors.warmup(22000);
-  expectThermalVote(14);
-  sensors.die = 999;
-  for (unsigned tick = 1; tick <= 6; ++tick) {
+  for (unsigned i = 0; i < 48; ++i) {
+    if (i == 25) sensors.refreshAdc(22000);
     sensors.tick();
-    CHECK(guard.thermal().filter16 < 950 * 16 && guard.thermal().step == 14 && !guard.thermal().downs && guard.high());
-  }
-  sensors.tick();  // tick 7: the filter reaches 15360 and steps
-  CHECK(guard.thermal().raw == 999 && guard.thermal().filter16 >= 950 * 16 && guard.thermal().downs == 1);
-  CHECK(guard.thermal().step == 13 && guard.high());
-  expectThermalVote(13);
-  for (unsigned tick = 8; tick <= 10; ++tick) {
-    sensors.tick();
-    CHECK(guard.thermal().step == 13 && guard.thermal().downs == 1);
+    expectThermalVote(14);
   }
   sensors.die = 949;
-  sensors.tick();  // tick 11: raw under the line, the filter still over it, 400 ms since the step
-  CHECK(guard.thermal().raw < 950 && guard.thermal().filter16 >= 950 * 16 && guard.thermal().downs == 1);
-  sensors.tick();  // tick 12: 500 ms since the step, the filtered value alone would step down; the stop holds 13
-  CHECK(guard.thermal().raw < 950 && guard.thermal().filter16 >= 950 * 16);
-  CHECK(guard.thermal().downs == 1 && guard.thermal().step == 13 && guard.high());
-  expectThermalVote(13);
-  for (unsigned tick = 13; tick <= 17; ++tick) {
-    sensors.tick();
-    CHECK(guard.thermal().step == 13 && guard.thermal().filter16 >= 950 * 16 && guard.high());
-  }
-  CHECK(guard.thermal().downs == 1 && guard.thermal().raw < 950);
-  expectThermalVote(13);
-}
-
-// gpu-soft-ladder (2026-12-15, the GB 7.1 Metal clock-residency analysis, item #4): the fullopp soft die ladder enters on the
-// filtered value alone and the filter rounds toward its target. Across the four runs' 904 GS samples the filter never reached
-// 95.0 C (max 94.8 C), yet a 100-200 ms raw spike at 95-98 C dropped a level, and the 2 s filtered release then held it there.
-//   - a 1-tick and a 2-tick spike of 97.2 C from a settled 92.0 C peak at 93.3 / 94.3 C in the filter: no step, no exit;
-//   - 3 consecutive ticks (300 ms) cross 95.0 C in the filter, and the step lands on that tick;
-//   - a sustained 95.0 C converges to 950*16 exactly (the truncating update froze at 15197) 8 ticks after a settled 94.9 C, the
-//     step lands on that tick, then one level per 500 ms;
-//   - a sustained 90.0 C converges to 900*16 exactly (the old update froze at 14403, above the release line) and the ladder
-//     recovers after the 2 s dwell;
-//   - the hard exits stay raw: one sample of 100.0 C is the guard exit, one of 105.0 C the halt.
-void testSoftLadderFiltered()
-{
-  const auto settle = [](Sensors &s, int16_t die, unsigned ticks) {
-    s.die = die;
-    for (unsigned i = 0; i < ticks; ++i) {
-      if (i % 50 == 0) s.refreshAdc(22000);  // the ADC round every 5 s as in warmup: the board inputs stay fresh
-      s.tick();
-    }
-  };
-  const auto coolAt14 = [&] {
-    CHECK(guard.thermal().step == 14 && !guard.thermal().downs && !guard.reason() && guard.high());
-    expectThermalVote(14);
-  };
-  // 1. a transient spike never steps the ladder
-  boot();
-  guard.setSoftFloorLevel(13);   // the 1050 MHz stop under test (the default is 3 since 2026-12-16)
-  Sensors sensors;
-  sensors.warmup(22000);
-  coolAt14();
-  settle(sensors, 920, 40);
-  CHECK(guard.thermal().filter16 == 920 * 16);  // settled: the filter converges to 920*16
-  coolAt14();
-  settle(sensors, 972, 1);
-  CHECK(guard.thermal().filter16 == 14928);  // 93.3 C in the filter
-  coolAt14();
-  settle(sensors, 920, 40);
-  CHECK(guard.thermal().filter16 == 920 * 16);
-  coolAt14();
-  settle(sensors, 972, 2);
-  CHECK(guard.thermal().filter16 == 15084);  // 94.3 C in the filter
-  coolAt14();
-  settle(sensors, 920, 40);
-  CHECK(guard.thermal().filter16 == 920 * 16);
-  coolAt14();
-  settle(sensors, 972, 1);
-  settle(sensors, 920, 1);
-  settle(sensors, 972, 1);
-  CHECK(guard.thermal().filter16 == 15045);  // 94.0 C: a spike, a cool tick, a spike
-  coolAt14();
-  settle(sensors, 920, 40);
-  CHECK(guard.thermal().filter16 == 920 * 16);
-  coolAt14();
-  // 2. a sustained hotspot crosses the filter on its third tick and the step lands on it
-  settle(sensors, 972, 2);
-  CHECK(guard.thermal().filter16 == 15084 && guard.thermal().step == 14 && !guard.thermal().downs && !guard.reason());
-  sensors.tick();
-  CHECK(guard.thermal().filter16 >= 950 * 16 && guard.thermal().step == 13 && guard.thermal().downs == 1 && guard.high());
-  expectThermalVote(13);
-  // separately, from a settled 94.9 C: a sustained 95.0 C reaches 950*16 exactly at tick 8, the step on that tick; the stop level
-  // (gpu-soft-floor, set to 13 = 1050 MHz) then holds it there (the walk below 13 is testSoftFloorStopLevel's control arm)
-  boot();
-  guard.setSoftFloorLevel(13);   // the 1050 MHz stop under test (the default is 3 since 2026-12-16)
-  sensors = {};
-  sensors.warmup(22000);
-  coolAt14();
-  settle(sensors, 949, 40);
-  CHECK(guard.thermal().filter16 == 949 * 16 && guard.thermal().downs == 0);
-  coolAt14();
-  settle(sensors, 950, 7);
-  CHECK(guard.thermal().filter16 == 15199 && guard.thermal().downs == 0);
-  coolAt14();
-  sensors.tick();  // tick 8: 950*16 exactly, the step on it
-  CHECK(guard.thermal().filter16 == 950 * 16 && guard.thermal().step == 13 && guard.thermal().downs == 1 && guard.high());
-  expectThermalVote(13);
-  settle(sensors, 950, 4);
-  CHECK(guard.thermal().step == 13 && guard.thermal().downs == 1);
-  expectThermalVote(13);
-  sensors.tick();  // tick 13: 500 ms after the step, the attempt runs and the stop holds
-  CHECK(guard.thermal().step == 13 && guard.thermal().downs == 1 && guard.high());
-  expectThermalVote(13);
-  // 3. an exact 90.0 C converges to 900*16 exactly: the release line is reached (14403 never was), then the 2 s dwell
-  boot();
-  guard.setSoftFloorLevel(13);   // the 1050 MHz stop under test (the default is 3 since 2026-12-16)
-  sensors = {};
-  sensors.warmup(22000);
-  settle(sensors, 949, 40);
-  settle(sensors, 950, 8);
-  const unsigned ups = guard.thermal().ups;  // the climb's own steps: the recovery below is exactly one more
-  CHECK(guard.thermal().filter16 == 950 * 16 && guard.thermal().step == 13 && guard.thermal().downs == 1 && guard.thermal().ups == ups);
-  settle(sensors, 900, 20);
-  CHECK(guard.thermal().filter16 == 14401 && guard.thermal().step == 13 && !guard.thermal().coolSince && guard.thermal().ups == ups);
-  expectThermalVote(13);
-  sensors.tick();  // tick 21: 900*16 exactly, the cooling dwell starts
-  CHECK(guard.thermal().filter16 == 900 * 16 && guard.thermal().step == 13 && guard.thermal().coolSince == gEnv.now);
-  settle(sensors, 900, 19);
-  CHECK(guard.thermal().filter16 == 900 * 16 && guard.thermal().step == 13 && guard.thermal().ups == ups);
-  sensors.tick();  // tick 41: 2.0 s cool
-  CHECK(guard.thermal().step == 14 && guard.thermal().ups == ups + 1 && guard.thermal().downs == 1 && guard.high() && !guard.reason());
-  expectThermalVote(14);
-  settle(sensors, 900, 4);  // 45 ticks of 90.0 C in all
-  CHECK(guard.thermal().filter16 == 900 * 16 && guard.thermal().step == 14 && guard.thermal().ups == ups + 1);
-  // 4. the hard exits stay raw: one sample of 100.0 C is the guard exit, one of 105.0 C the halt
-  boot();
-  guard.setSoftFloorLevel(13);   // the 1050 MHz stop under test (the default is 3 since 2026-12-16)
-  sensors = {};
-  sensors.warmup(22000);
-  settle(sensors, 920, 40);
-  coolAt14();
-  sensors.die = 1000;
-  expectHardFallback(sensors, A830QualGpuHot);  // the single raw sample: the guard exit, no halt
-  boot();
-  guard.setSoftFloorLevel(13);   // the 1050 MHz stop under test (the default is 3 since 2026-12-16)
-  sensors = {};
-  sensors.warmup(22000);
-  settle(sensors, 920, 40);
-  coolAt14();
-  sensors.die = 1050;
-  sensors.tick();
-  CHECK(guard.thermal().halt && unsafeExits == 1 && !guard.high() && power.qualificationLatched());
-  CHECK(guard.reason() == A830QualGpuHot && lowVotes == 0 && !recovery.pending());
-  expectThermalVote(1);
-}
-
-void testGmu14Burst()
-{
-  PianoGpuGmu14Burst budget;
-  constexpr uint64_t gap = 100 * ms;
-  CHECK(!budget.admit(gap, 0, 720, 720 * 16, true));
-  CHECK(!budget.admit(gap, 126 * ms, 720, 720 * 16, true));
-  CHECK(!budget.admit(gap, gap, 721, 720 * 16, true));
-  CHECK(!budget.admit(gap, gap, 720, 720 * 16 + 1, true));
-  CHECK(!budget.admit(gap, gap, 720, 720 * 16, false));
-  CHECK(budget.admit(gap, gap, 720, 720 * 16, true));
-  CHECK(!budget.admit(gap + 4000 * ms - 1, gap, 720, 720 * 16, true));
-  CHECK(budget.admit(gap + 4000 * ms, gap, 720, 720 * 16, true));
-
-  boot(1100, 3);
-  guard.thermal().enableGmu14Burst();
-  Sensors sensors;
-  sensors.die = 750;
-  sensors.warmup(34000);
-  expectThermalVote(13);
-  CHECK(guard.thermal().cause == A830R3bThermal::CauseBurst14);
-  sensors.refreshAdc(34000);
-  sensors.die = 720;
-  for (unsigned i = 0; i < 28 && guard.thermal().filter16 > 720 * 16; ++i) {
-    sensors.tick();
-    if (guard.thermal().filter16 > 720 * 16) expectThermalVote(13);
-  }
-  expectThermalVote(14);
-  for (unsigned i = 1; i < 40; ++i) {
-    sensors.tick();
-    expectThermalVote(13);
-  }
   sensors.tick();
   expectThermalVote(14);
-  CHECK(guard.thermal().step == 14 && !guard.thermal().downs);
-  // The DCVS vote drops even if the next guard round is late. The thermal
-  // lease is still live and the qualification has no incident.
-  gEnv.now += PianoGpuGmu14Burst::MaxGapNs;
-  Sensors::service(10);
-  expectVote(13, 1050000);
-  CHECK(power.qualificationCap() == 14 && uint8_t(guard.thermalSnapshot()) == 14);
-  CHECK(guard.high() && !guard.reason());
-
-  sensors.setSkin(48000);
-  expectThermalVote(11);
-  CHECK(guard.thermal().cause == A830R3bThermal::CauseSkinBand);
-  sensors.die = 920;
-  sensors.setSkin(34000);
-  for (unsigned i = 0; i < 30; ++i) sensors.tick();
-  sensors.die = 972;
+  sensors.die = 950;
   sensors.tick();
-  sensors.tick();
-  CHECK(guard.thermal().filter16 == 15084 && guard.thermal().step == 14 && !guard.thermal().downs);
+  CHECK(guard.thermal().filter16 < 950 * 16 && guard.thermal().diePassive);
   expectThermalVote(13);
-  sensors.die = 1000;
-  expectHardFallback(sensors, A830QualGpuHot);
-
-  boot(1100, 3);
-  guard.thermal().enableGmu14Burst();
-  sensors = {};
-  sensors.warmup(34000);
-  sensors.die = 1050;
-  expectHardFallback(sensors, A830QualGpuHot, 1);
+  sensors.die = 960;
+  sensors.tick();
+  expectThermalVote(12);
+  sensors.tick();
+  expectThermalVote(12);
+  sensors.die = 900;
+  sensors.tick();
+  CHECK(guard.thermal().diePassive);
+  expectThermalVote(13);
+  sensors.die = 899;
+  sensors.tick();
+  CHECK(!guard.thermal().diePassive && guard.thermal().filter16 > 900 * 16);
+  expectThermalVote(14);
+  CHECK(guard.high() && !guard.reason() && unsafeExits == 0);
 }
 
-// gpu-soft-floor (2026-12-15, the kernel lane's GB 7.1 second-half clock ladder): on the android (fullopp) path the soft
-// die ladder's down-step stops at the stop level (13 = 1050 MHz, Android's held level; default 3) instead of walking to 342.
-//   - sustained filter >= 95 C: the ladder stops at 13 (one step down from 14, then no more);
-//   - the stop level is the same-boot control arm: set to 3 (machdep.piano_gpu_soft_floor_level) and the ladder still
-//     walks to 342, one level per 500 ms;
-//   - the hard exits still cap to 1 while the floor is 13 (one raw sample of 100.0 C is the guard exit);
-//   - the release still climbs from 13 to the top after the filter is at or below 90.0 C for 2 s;
-//   - a top below the stop (boot top 9 = 734): no soft down-step at all (the ladder is not inert protection: skinCap,
-//     boardCap and the hard exits still cap), and the release still climbs to that top;
-//   - the non-android R3b-607 line keeps its floor of 3 whatever the stop level says.
 void testSoftFloorStopLevel()
 {
   const auto settle = [](Sensors &s, int16_t die, unsigned ticks) {
@@ -781,60 +585,22 @@ void testSoftFloorStopLevel()
       s.tick();
     }
   };
-  // (a) under sustained filter >= 95 C the ladder stops at 13 (1050 MHz): the filter converges the way the
-  // gpu-soft-ladder test pins it (settled 94.9 C, 950*16 exactly at tick 8), and the step lands on that tick.
   boot();
-  CHECK(guard.softFloorLevel() == 3);   // the default (2026-12-16: stop 13 cost GB RAW -30 % on pad2)
-  guard.setSoftFloorLevel(13);   // the 1050 MHz stop under test (the default is 3 since 2026-12-16)
+  CHECK(guard.softFloorLevel() == 3);
+  guard.setSoftFloorLevel(13);
   Sensors sensors;
   sensors.warmup(22000);
-  settle(sensors, 949, 40);
-  settle(sensors, 950, 8);   // tick 8: 950*16 exactly, the step lands on it, then the stop holds
-  CHECK(guard.thermal().filter16 == 950 * 16 && guard.thermal().step == 13 && guard.thermal().downs == 1 && guard.high());
+  settle(sensors, 950, 1);
   expectThermalVote(13);
-  settle(sensors, 950, 20);   // 2 s more of the sustained line: the 500 ms attempts run, step (13) is not above the stop
-  CHECK(guard.thermal().step == 13 && guard.thermal().downs == 1 && guard.high() && !guard.reason());
+  settle(sensors, 951, 1);
   expectThermalVote(13);
-  // (b) the control arm: the stop level set to 3 (machdep.piano_gpu_soft_floor_level) walks the ladder to 342 again
   guard.setSoftFloorLevel(3);
-  settle(sensors, 950, 5);   // 500 ms after the last attempt: the walk starts
-  CHECK(guard.thermal().step == 12 && guard.thermal().downs == 2 && guard.high());
-  expectThermalVote(12);
-  settle(sensors, 950, 5);
-  CHECK(guard.thermal().step == 11 && guard.thermal().downs == 3 && guard.high());
-  expectThermalVote(11);
-  settle(sensors, 950, 40);   // the walk continues to the old floor: eight more levels, one per 500 ms
-  CHECK(guard.thermal().step == 3 && guard.thermal().downs == 11 && guard.high() && !guard.reason());
-  expectThermalVote(3);
-  // (c) the hard exits still cap to 1 while the floor is 13 (one raw sample of 100.0 C)
-  boot();
-  guard.setSoftFloorLevel(13);   // the 1050 MHz stop under test (the default is 3 since 2026-12-16)
-  sensors = {};
-  sensors.warmup(22000);
-  settle(sensors, 949, 40);
-  settle(sensors, 950, 8);
-  CHECK(guard.thermal().step == 13 && guard.thermal().downs == 1 && guard.high());
-  sensors.die = 1000;
-  expectHardFallback(sensors, A830QualGpuHot);   // the single raw sample: the guard exit, cap 1, no halt
-  // (d) the release still climbs from 13 to the top after the filter is at or below 90.0 C for 2 s (the exact
-  // 900*16 convergence the gpu-soft-ladder test pins: the dwell starts there, 2 s later the step up)
-  boot();
-  guard.setSoftFloorLevel(13);   // the 1050 MHz stop under test (the default is 3 since 2026-12-16)
-  sensors = {};
-  sensors.warmup(22000);
-  settle(sensors, 949, 40);
-  settle(sensors, 950, 8);
-  CHECK(guard.thermal().step == 13 && guard.thermal().downs == 1 && guard.high());
-  const unsigned ups = guard.thermal().ups;
-  settle(sensors, 900, 20);
-  CHECK(guard.thermal().filter16 == 14401 && guard.thermal().step == 13 && !guard.thermal().coolSince && guard.thermal().ups == ups);
-  expectThermalVote(13);
-  sensors.tick();   // 900*16 exactly: the cooling dwell starts
-  CHECK(guard.thermal().filter16 == 900 * 16 && guard.thermal().step == 13 && guard.thermal().coolSince == gEnv.now);
-  settle(sensors, 900, 19);
-  CHECK(guard.thermal().step == 13 && guard.thermal().ups == ups);
-  sensors.tick();   // the 2 s dwell completes
-  CHECK(guard.thermal().step == 14 && guard.thermal().ups == ups + 1 && guard.thermal().downs == 1 && guard.high() && !guard.reason());
+  for (int16_t die = 952; die <= 961; ++die) {
+    settle(sensors, die, 1);
+    expectThermalVote(uint8_t(964 - die));
+  }
+  CHECK(guard.thermal().step == 3 && guard.thermal().downs == 11 && guard.high());
+  settle(sensors, 899, 1);
   expectThermalVote(14);
   // (e) the non-android R3b-607 line keeps its floor of 3 whatever the stop level says (a standalone guard object)
   {
@@ -1055,7 +821,7 @@ void testSimultaneousTripAndModeChange()
     bool passive;
   };
   constexpr Band bands[] = {{22000, 706, 14, 14, false}, {40000, 950, 13, 13, false},
-                            {55000, 999, 6, 9, false}, {55000, 1000, 1, 1, true}};
+                            {55000, 999, 6, 9, false}, {55000, 1250, 1, 1, true}};
   constexpr uint32_t profiles[] = {kThermalBalanced, kThermalSaver, kThermalPerformance};
   constexpr unsigned low = 1, high = 2;
   for (const Power source : {Power::external, Power::battery}) {
@@ -1210,59 +976,28 @@ void testSustain()
   sensors.die = 949;
   sensors.tick();
   CHECK(guard.thermal().step == 14 && !guard.thermal().downs);
-  // Sustained 95.0 C (gpu-soft-ladder): the filter (84.1 C a moment ago, 13885 after the 949 tick) reaches 950*16 exactly on the
-  // 23rd tick and the first step lands on that tick; the old update stalled at 15197 and never stepped at all.
   sensors.die = 950;
-  for (unsigned tick = 1; tick <= 22; ++tick) {
-    sensors.tick();
-    CHECK(guard.thermal().filter16 < 950 * 16 && guard.thermal().step == 14 && !guard.thermal().downs && guard.high());
-  }
-  sensors.tick();  // tick 23: 950*16 exactly
-  CHECK(guard.thermal().filter16 == 950 * 16 && guard.thermal().step == 13 && guard.thermal().downs == 1);
+  sensors.tick();
+  CHECK(guard.thermal().filter16 < 950 * 16 && guard.thermal().step == 13 && guard.thermal().downs == 1);
   expectThermalVote(12);
-  // gpu-soft-floor: the default stop (13 = 1050 MHz) would hold the ladder here (testSoftFloorStopLevel); this test pins the
-  // walk to the old floor and the recovery from it, so it runs the control arm (machdep.piano_gpu_soft_floor_level=3)
-  guard.setSoftFloorLevel(3);
-  for (uint8_t step = 13; step >= 3; --step) {
-    for (unsigned tick = 1; tick <= 5; ++tick) {
-      sensors.tick();
-      const uint8_t expected = tick == 5 && step > 3 ? step - 1 : step;
-      CHECK(guard.high() && guard.thermal().step == expected);
-      const uint8_t cap = std::min<uint8_t>(12, expected);
-      expectThermalVote(cap);
-    }
+  for (int16_t rise = 1; rise <= 10; ++rise) {
+    sensors.die = 950 + rise;
+    sensors.tick();
+    expectThermalVote(std::min<uint8_t>(12, uint8_t(13 - rise)));
   }
   CHECK(guard.thermal().downs == 11 && guard.thermal().cause == A830R3bThermal::CauseLadder);
-
-  // The filtered entry took 22 ticks (2.2 s) more than the raw one: a fresh ADC round keeps the board inputs inside their window.
-  sensors.refreshAdc(44999);
-  sensors.refreshSkin();
-  // Recovery needs filtered die at or below 90 C and two continuously cool seconds with valid skin.
   sensors.die = 901;
-  for (unsigned i = 0; i < 30; ++i) {
-    sensors.tick();
-    expectThermalVote(3);
-    CHECK(!guard.thermal().coolSince);
-  }
+  sensors.tick();
+  CHECK(guard.thermal().diePassive);
+  expectThermalVote(4);
   sensors.die = 899;
   sensors.refreshAdc(44999);
   sensors.adc.validMask &= ~(1u << channelIndex("wifi"));
-  sensors.refreshSkin();
-  for (unsigned i = 0; i < 30; ++i) {
-    sensors.tick();
-    expectThermalVote(3);
-    CHECK(!guard.thermal().coolSince);
-  }
-  CHECK(guard.thermal().filter16 <= 900 * 16);
+  sensors.tick();
+  expectThermalVote(4);
   sensors.setSkin(44999);
-  CHECK(guard.thermal().coolSince == gEnv.now);
-  expectThermalVote(3);
-  const unsigned ups = guard.thermal().ups;
-  for (unsigned i = 1; i <= 20; ++i) {
-    sensors.tick();
-    expectThermalVote(i == 20 ? 4 : 3);
-  }
-  CHECK(guard.high() && guard.thermal().ups == ups + 1 && !guard.reason());
+  expectThermalVote(12);
+  CHECK(guard.high() && !guard.thermal().diePassive && !guard.reason());
 }
 
 // The handheld envelope (2026-12-08; the owner's 12-05 skin rule): the GPU's table 2 is no longer the CPU curve's rungs. It is the docked
@@ -1304,7 +1039,7 @@ static_assert(A830R3bThermal::EnvelopeBands == 5 && A830R3bThermal::Envelope[0].
               A830R3bThermal::Envelope[1].level == 11 && A830R3bThermal::Envelope[2].level == 9 && A830R3bThermal::Envelope[3].level == 7 &&
               A830R3bThermal::Envelope[4].level == 3 && A830R3bThermal::EnvelopeCeilingMilli == 48000 &&
               A830R3bThermal::EnvelopeCeilingLevel == 9 && A830R3bThermal::EnvelopeFaultLevel == 9 &&
-              A830R3bThermal::DockedEnvelope[0].on == 46000 && A830R3bThermal::DockedEnvelope[1].on == 48000 &&
+              A830R3bThermal::DockedEnvelope[0].on == 47000 && A830R3bThermal::DockedEnvelope[1].on == 49000 &&
               A830R3bThermal::DockedEnvelope[2].on == 50000 && A830R3bThermal::DockedEnvelope[3].on == 53000 &&
               A830R3bThermal::DockedEnvelope[4].on == 56000 && A830R3bThermal::DockedEnvelope[0].level == 13 &&
               A830R3bThermal::DockedEnvelope[1].level == 11 && A830R3bThermal::DockedEnvelope[2].level == 9 &&
@@ -1680,15 +1415,8 @@ void testHotProfileSwitch()
   expectThermalVote(14);
 }
 
-// The docked envelope (table 3) is the one the GPU uses by itself: the owner decided on 2026-12-08 that the GPU skin policy does not
-// consider handheld use, so under skin policy 1 the automatic profile is table 3 whatever a keyboard cover would say (none is published
-// in this chain: every row below is the keyboard-absent case). The rows: 1100 MHz under 46 C, then 1050 / 900 / 734 / 607 / 342 MHz at
-// 46 / 48 / 50 / 53 / 56 C, each band clearing 2 C under its trigger; a skin fault 734; the ceiling rungs at 50 / 53 / 56 C.
-//   - the regression row of the decision: 47 C with no keyboard property is the docked 46 C rung (1050 MHz), not the handheld 900;
-//   - over the 0.1 C and 0.7 C sweeps (30..60 C up and down) the cap is the docked envelope's own rung, hysteresis state by state,
-//     and never tighter than the handheld envelope's rung on the same readings (it is that table 2 C higher);
-//   - root's profile 1 still gives the handheld table, 2 and 0 the docked one; a hot handheld rung survives the return to docked;
-//   - policy 0 is today (the manual tables), and the switch works both ways at run time.
+// The automatic enclosure profile uses table 3. Exercise both power sources,
+// including live power changes, retained profile caps, and missing skin data.
 void testDockedEnvelope()
 {
   boot(1100, 1);
@@ -1699,22 +1427,37 @@ void testDockedEnvelope()
   CHECK(t.skinTable == 3 && t.envelopePolicy && t.dockedProfile && t.dockedBand == 0 && t.activeBand() == 0);
   // the regression row and the table's rows up
   struct Row {int32_t milli; uint8_t cap, band;};
-  static const Row up[] = {{45999, 14, 0}, {46000, 13, 1}, {47000, 13, 1}, {47999, 13, 1}, {48000, 11, 2}, {49999, 11, 2},
-                           {50000, 9, 3}, {52999, 9, 3}, {53000, 7, 4}, {55999, 7, 4}, {56000, 3, 5}, {60000, 3, 5}};
-  for (const Row &r : up) {
-    s.setSkin(r.milli);
-    CHECK(t.skinTable == 3 && t.skinCap == r.cap && t.dockedBand == r.band && t.activeBand() == r.band && t.previousBand == 0);
-    CHECK(t.cause == (r.cap < 14 ? A830R3bThermal::CauseSkinBand : A830R3bThermal::CauseNone));
-    expectThermalVote(r.cap);
+  const Row batteryUp[] = {{46999,14,0},{47000,13,1},{48999,13,1},{49000,11,2},{49999,11,2},
+                           {50000,9,3},{52999,9,3},{53000,7,4},{55999,7,4},{56000,3,5}};
+  const Row batteryDown[] = {{54000,3,5},{53999,7,4},{51000,7,4},{50999,9,3},{48000,9,3},
+                             {47999,11,2},{47000,11,2},{46999,13,1},{45000,13,1},{44999,14,0}};
+  const Row acUp[] = {{48999,14,0},{49000,13,1},{50999,13,1},{51000,11,2},{52999,11,2},
+                      {53000,9,3},{55999,9,3},{56000,7,4},{58999,7,4},{59000,3,5}};
+  const Row acDown[] = {{57000,3,5},{56999,7,4},{54000,7,4},{53999,9,3},{51000,9,3},
+                        {50999,11,2},{49000,11,2},{48999,13,1},{47000,13,1},{46999,14,0}};
+  for (const bool onAc : {false, true}) {
+    s.onAc = onAc;
+    for (const auto *rows : {onAc ? &acUp : &batteryUp, onAc ? &acDown : &batteryDown}) {
+      for (const Row &r : *rows) {
+        s.setSkin(r.milli);
+        CHECK(t.skinTable == 3 && t.skinCap == r.cap && t.dockedBand == r.band && t.activeBand() == r.band);
+        expectThermalVote(r.cap);
+      }
+    }
   }
-  // down: each band leaves only under its own clear point (2 C under its trigger)
-  static const Row down[] = {{54000, 3, 5}, {53999, 7, 4}, {51000, 7, 4}, {50999, 9, 3}, {48000, 9, 3}, {47999, 11, 2},
-                             {46000, 11, 2}, {45999, 13, 1}, {44000, 13, 1}, {43999, 14, 0}};
-  for (const Row &r : down) {
-    s.setSkin(r.milli);
-    CHECK(t.skinCap == r.cap && t.dockedBand == r.band);
-    expectThermalVote(r.cap);
-  }
+  // At a fixed skin temperature, unplugging tightens on the next guard read.
+  s.setSkin(48000);
+  expectThermalVote(14);
+  s.onAc = false;
+  s.tick();
+  expectThermalVote(13);
+  s.onAc = true;
+  s.setSkin(47000);
+  expectThermalVote(13);
+  s.setSkin(46999);
+  expectThermalVote(14);
+  s.onAc = false;
+
   // a skin fault on the docked envelope: 734; a fresh reading releases
   s.setSkin(30000);
   expectThermalVote(14);
@@ -1752,7 +1495,7 @@ void testDockedEnvelope()
     if (m >= 50000) { CHECK(t.skinCap <= 9); ++ceilingRounds; }
     if (m >= 53000) { CHECK(t.skinCap <= 7); ++rungRounds; }
     if (m >= 56000) { CHECK(t.skinCap == 3); ++floorRounds; }
-    if (rising && m < 46000) CHECK(t.skinCap == 14);
+    if (rising && m < 47000) CHECK(t.skinCap == 14);
     handheld.skinTick(&s.skin);
     if (t.skinCap < handheld.skinCap) tighter.push_back(m);
   }
@@ -1869,9 +1612,7 @@ int main()
   testHotSkinWithInvalidXo();
   testAdvancingAdcRounds();
   testHardFaults();
-  testFilteredDieStep();
-  testSoftLadderFiltered();
-  testGmu14Burst();
+  testStockDieAndSustainedTop();
   testSoftFloorStopLevel();
   testEnergyModes();
   testEnergyModeSkinTransitions();

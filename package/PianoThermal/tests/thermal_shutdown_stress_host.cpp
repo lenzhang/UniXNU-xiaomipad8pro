@@ -275,33 +275,33 @@ struct Bench {
     b.die.sensor[2][8].status = kStatusValid | encodeThreshold(deci);
     return b.tick();
   };
-  CHECK(gpu(1149).protection.after == State::passive && !b.halts);
+  CHECK(gpu(1249).protection.after == State::warm && !b.halts);
   const auto holdShortOfTrip = [&] {
     for (unsigned i = 0; i < 1000 / kTickMs; ++i) {
-      const auto r = gpu(1150);
-      CHECK(r.protection.criticalPending && r.protection.after == State::passive && r.caps == kTop && !b.halts);
+      const auto r = gpu(1250);
+      CHECK(r.protection.criticalPending && r.protection.after == State::warm && r.caps == kTop && !b.halts);
     }
   };
   holdShortOfTrip();
-  CHECK(!gpu(1149).protection.criticalPending && !b.halts);
+  CHECK(!gpu(1249).protection.criticalPending && !b.halts);
   holdShortOfTrip();
   b.die.publish(400, b.nowMs);
   b.die.sensor[2][8].status = 0;
   const auto missing = b.tick();
-  CHECK(missing.protection.incomplete && !missing.protection.criticalPending && missing.protection.after == State::passive);
+  CHECK(missing.protection.incomplete && !missing.protection.criticalPending && missing.protection.after == State::warm);
   CHECK(!b.halts);
   holdShortOfTrip();
-  const auto trip = gpu(1150);
+  const auto trip = gpu(1250);
   CHECK(trip.protection.after == State::critical && !trip.protection.criticalPending && trip.caps == kFloor && b.halts == 1);
-  CHECK(trip.protection.controller == 2 && trip.protection.sensor == 8 && trip.protection.deci == 1150);
-  for (int32_t t = 1149; t >= 1100; --t) {
+  CHECK(trip.protection.controller == 2 && trip.protection.sensor == 8 && trip.protection.deci == 1250);
+  for (int32_t t = 1249; t >= 1200; --t) {
     const auto r = gpu(t);
     CHECK(r.protection.after == State::critical && r.protection.gpuLimited() && r.caps == kFloor && b.halts == 1);
   }
   const auto blind = b.tick();  // Every TSENS capture is now stale.
   CHECK(blind.protection.incomplete && blind.protection.after == State::critical && blind.caps == kFloor);
-  CHECK(gpu(1099).protection.after == State::passive && b.halts == 1);
-  CHECK(gpu(1000).protection.gpuLimited());
+  CHECK(gpu(1199).protection.after == State::warm && b.halts == 1);
+  CHECK(!gpu(1000).protection.gpuLimited());
   const auto cool = gpu(999);
   CHECK(!cool.protection.gpuLimited() && cool.caps == kFloor && b.halts == 1);
 }
@@ -597,8 +597,8 @@ static Modes packet(unsigned id)
       for (auto &at : b.board.atUs) at -= uint64_t(adc::kFreshPeriods * kAdcPeriodMs - 1000 + 1) * 1000;
       const auto step = [&](unsigned mode, bool timeout) {
         b.die.publish(400, b.nowMs);
-        b.die.sensor[2][1].status = timeout ? 0 : kStatusValid | encodeThreshold(1150);
-        b.die.sensor[2][2].status = stillHot ? kStatusValid | encodeThreshold(1150) : kStatusValid | encodeThreshold(400);
+        b.die.sensor[2][1].status = timeout ? 0 : kStatusValid | encodeThreshold(1250);
+        b.die.sensor[2][2].status = stillHot ? kStatusValid | encodeThreshold(1250) : kStatusValid | encodeThreshold(400);
         return b.tick({mode, false, ac});
       };
       for (unsigned i = 0; i < 1000 / kTickMs; ++i) {

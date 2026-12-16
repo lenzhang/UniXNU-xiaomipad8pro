@@ -72,7 +72,8 @@ struct piano_gpu_temps {
 // gpu/fullopp1 (private evidence notes 3.3): the inputs of Android's virtual skin sensor (mi_thermald's
 // normal scene: battery, quiet, charger, wifi, cpu_therm) and the XO thermistor, for PianoA830's guard. Separate versioned API: the two
 // structures above stay as they are. callPlatformFunction("piano-thermal-skin-temps", false, &t, ...) on PianoThermal; lock-free, the
-// last round's readings, never touches the SPMI bus.
+// last round's readings, never touches the SPMI bus. The optional second parameter points to a bool for
+// confirmed external power. It is false when the source is unknown.
 // Version 2 (2026-11-29, the hardware safety envelope): skin_policy appended, PianoThermal's machdep.piano_cpufreq_skin_policy (1 the
 // envelope, 0 the stock comfort scenes) so one switch drives the CPU and the GPU skin curves. PianoThermal still fills a version-1
 // structure (without the field) for an older caller.

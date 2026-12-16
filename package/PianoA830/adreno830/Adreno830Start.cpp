@@ -3567,7 +3567,7 @@ void qualificationThread(void *)
         gQualification.observePowerLatch(now);
         static Sm8750TsensSample gpu;gpu={};Sm8750TsensReadGpu(&g830.tsens_io,&gpu);
         /* gpu-thermal-latch: the guard's decisions take the per-zone view (a faulted zone is "no data" after its bound); the
-         * log lines below keep the raw sample. A VALID reading at 105 C or more passes through unchanged. */
+         * log lines below keep the raw sample. A VALID high reading passes through unchanged to the raw trip checks. */
         static Sm8750TsensSample zgpu;Sm8750TsensZonesFilter(&gGuardZones,now,&gpu,&zgpu);
         if(gQualification.r3b())gQualification.sample(now,zgpu,A830ExitContext::Guard); // raw exit before board lookup, filtering, logging or HFI
         static piano_gpu_temps board;board={};board.version=PIANO_GPU_TEMPS_VERSION;

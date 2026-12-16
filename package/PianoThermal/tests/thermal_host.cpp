@@ -199,18 +199,19 @@ struct Scene {
   CHECK(x.step(3, 8, 1049).after == State::warm);         // ddr has no passive trip: the SoC's lowest (105) counts
   CHECK(x.step(3, 8, 1050).after == State::passive);
   CHECK(x.step(3, 8, 999).after == State::warm);
-  // critical: 125 - 10 = 115, for 1 s and two updates in a row
-  e = x.step(2, 3, 1150);
-  CHECK(e.after == State::passive && e.criticalPending);
-  e = x.step(2, 3, 1149);                                  // the streak breaks
-  CHECK(e.after == State::passive && !e.criticalPending);
-  e = x.step(2, 3, 1150);
-  CHECK(e.after == State::passive && e.criticalPending);
-  e = x.step(2, 3, 1160);
-  CHECK(e.after == State::critical && e.controller == 2 && e.sensor == 3 && e.deci == 1160 && !e.criticalPending);
-  CHECK(x.step(2, 3, 1100).after == State::critical);     // held to 110.0
-  CHECK(x.step(2, 3, 1099).after == State::passive);      // gpuss2 passes at 105: still passive
-  CHECK(x.step(2, 3, 999).after == State::warm);
+  // GPU die only: the GPU guard does passive mitigation. The monitor backstop is 125 C.
+  CHECK(x.step(2, 3, 1050).after == State::warm);
+  CHECK(!x.step(2, 3, 1150).criticalPending);
+  e = x.step(2, 3, 1250);
+  CHECK(e.after == State::warm && e.criticalPending);
+  e = x.step(2, 3, 1249);
+  CHECK(e.after == State::warm && !e.criticalPending);
+  e = x.step(2, 3, 1250);
+  CHECK(e.after == State::warm && e.criticalPending);
+  e = x.step(2, 3, 1251);
+  CHECK(e.after == State::critical && e.controller == 2 && e.sensor == 3 && e.deci == 1251 && !e.criticalPending);
+  CHECK(x.step(2, 3, 1200).after == State::critical);
+  CHECK(x.step(2, 3, 1199).after == State::warm);
   CHECK(x.step(2, 3, 600).after == State::normal);
   CHECK(x.p.peak() == State::critical);
   // straight to critical from normal after two updates 1 s apart (no stop in between)
@@ -1961,15 +1962,15 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
 
   auto hotStorage = std::make_unique<Scene>();
   auto &hot = *hotStorage;
-  CHECK(hot.step(2, 3, 1150).criticalPending);
-  hot.model.status[2][3] = statusWord(1150, false);
+  CHECK(hot.step(2, 3, 1250).criticalPending);
+  hot.model.status[2][3] = statusWord(1250, false);
   for (unsigned i = 0; i <= kStalePolls; ++i) {
     hot.m.poll(hot.model.io());
     const PolicyEvent e = hot.p.update(hot.m, hot.now += 1000);
-    CHECK(e.after == State::passive && !e.criticalPending);
+    CHECK(e.after == State::warm && !e.criticalPending);
   }
-  CHECK(hot.step(2, 3, 1150).criticalPending);
-  CHECK(hot.step(2, 3, 1150).after == State::critical);
+  CHECK(hot.step(2, 3, 1250).criticalPending);
+  CHECK(hot.step(2, 3, 1250).after == State::critical);
 }
 
 static void printMap()
