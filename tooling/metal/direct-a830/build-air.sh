@@ -38,6 +38,10 @@ patches=(
   "$here/air/0032-translator-air-inline-asm.patch"
   "$here/air/0033-wave3-independent-function-handles.patch"
   "$here/air/0034-macos-0003-gmark-deferred.patch"
+  # S47 01-fix-lineage-test-hunks-1216: 0010's test companion. The fork recipe git-am's 0010 and
+  # 0011 together; the Direct line carried only the behaviour patch, leaving the two canon tests
+  # expecting the typed FunctionConstantIndex error the `continue` replaced.
+  "$here/../translator-rebase/fork/0011-translator-Test-ignoring-undeclared-function-constant-values.patch"
 )
 standalone_patch="$here/render/standalone-stage.patch"
 ordered_attachment_patch="$lineage/translator-framebuffer-raster-order-groups.patch"
@@ -76,7 +80,15 @@ if [ ! -f "$out/translator/Cargo.toml" ] ||
   done
   git -C "$stage" apply --exclude='crates/metal2vulkan/src/cache/mod.rs' "${patches[i]}"
   git -C "$stage" apply "$standalone_patch"
-  git -C "$stage" apply --include='crates/metal2vulkan/src/lower/fragment/**' "$ordered_attachment_patch"
+  # The raster-order patch's own test hunk sits outside lower/fragment/: name the other paths the
+  # patch really touches (its unit test, the fixture-expectation ledger, the API docs) so they
+  # apply too. The cache hunk stays out by design (the sed below sets this line's version).
+  git -C "$stage" apply \
+    --include='crates/metal2vulkan/src/lower/fragment/**' \
+    --include='crates/metal2vulkan/src/tests/engine_fragment.rs' \
+    --include='crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv' \
+    --include='docs/API.md' \
+    "$ordered_attachment_patch"
   sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1938;/' \
     "$stage/crates/metal2vulkan/src/cache/mod.rs" > "$stage/cache-version"
   mv "$stage/cache-version" "$stage/crates/metal2vulkan/src/cache/mod.rs"
