@@ -22,6 +22,7 @@
 #include "../PianoFastrpcFiles.h"
 #include "../PianoFastrpcVfs.h"
 #include "vfs_shim.h"
+#include "fastrpc_sysctl_text.h"
 #include "SmmuStream.h"
 #include <algorithm>
 #include <chrono>
@@ -2333,9 +2334,48 @@ static void shell_sources(void)
     CHECK(!pf_park_retry_pending(park, generation, second));
 }
 
+// ---- the sysctl texts: the world-readable ready line carries state only ----
+static void sysctl_texts(void)
+{
+    char ready[128], state[512];
+    // The full state's header (root only) keeps its addresses, sizes and counters, byte-exact.
+    const PfStatusFacts f = {1, 8, 0, 1, 2, 0x800000000ull, 0x1000000ull, 0x20000ull, 0x30000ull, 4, 3, 0};
+    CHECK(pf_state_header_text(state, sizeof state, &f) > 0);
+    CHECK(!strcmp(state,
+        "piano-fastrpc version=1 enabled=1 stage=8 (serving) error=0 up=1 retries=2\n"
+        "pool base=0x800000000 bytes=0x1000000 used=0x20000 high=0x30000 allocs=4 frees=3 failed=0\n"));
+    // The ready line for the same facts: one line, state only, none of the state's fields.
+    CHECK(pf_ready_text(ready, sizeof ready, f.stage, f.error, f.up) > 0);
+    CHECK(!strcmp(ready, "stage=8 (serving) up=1 error=0"));
+    CHECK(!strstr(ready, "0x"));       // no address, anywhere
+    CHECK(!strchr(ready, '\n'));       // one line
+    static const char *const forbidden[] = {
+        "pool", "base=", "bytes=", "used=", "high=", "allocs=", "frees=", "failed=", "version=",
+        "enabled=", "retries=", "note=", "text=", "calls=", "opens=", "irq", "glink", "handle=", "file_",
+    };
+    for (size_t i = 0; i < sizeof forbidden / sizeof forbidden[0]; ++i)
+        CHECK(!strstr(ready, forbidden[i]));
+    // Other states: the off stage, a failed bring-up (the negative stage prints as-is), an unknown stage.
+    pf_ready_text(ready, sizeof ready, 0, 0, 0);
+    CHECK(!strcmp(ready, "stage=0 (off) up=0 error=0"));
+    pf_ready_text(ready, sizeof ready, -4, 2, 0);
+    CHECK(!strcmp(ready, "stage=-4 (unsigned PD shell) up=0 error=2"));
+    pf_ready_text(ready, sizeof ready, 99, 5, 1);
+    CHECK(!strcmp(ready, "stage=99 (?) up=1 error=5"));
+    pf_ready_text(ready, sizeof ready, 8, 0, 2);   // gUp only ever holds 0 or 1; the line normalizes
+    CHECK(!strcmp(ready, "stage=8 (serving) up=1 error=0"));
+    // A line that does not fit is detectable by the count and never overflows the buffer.
+    char tiny[16];
+    CHECK(pf_state_header_text(tiny, sizeof tiny, &f) > (int)sizeof tiny);
+    CHECK(strlen(tiny) < sizeof tiny);
+    CHECK(pf_ready_text(tiny, sizeof tiny, -4, 65535, 1) > (int)sizeof tiny);
+    CHECK(strlen(tiny) < sizeof tiny);
+}
+
 int main(int argc, char **argv)
 {
     gate();
+    sysctl_texts();
     bank();
     smmu();
     init_create();
