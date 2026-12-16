@@ -372,6 +372,46 @@ std::vector<LoopRegion> back_edge_regions(const std::vector<Instruction>& progra
     return regions;
 }
 
+// Census of a region's branches by target: one to a label before the region
+// is a back edge, one past the region's end exits it, the rest stay inside.
+// A control transfer is either a conditional branch ("br", which also covers
+// "brao") or an unconditional "jump"; the unrolled main loop's back edge is
+// the clones' unconditional jump to the head, so both forms count.  Only the
+// branch AT end can be the back edge, so the census scans [start, end]
+// inclusive.  The unrolled main loop exits exactly once -- through its head
+// guard -- when the cloned bound tests are proven redundant by the guard and
+// removed; every test that is not proven keeps its clone's exit branch.
+struct BranchCensus {
+    size_t backward = 0, exit = 0, internal = 0;
+};
+
+BranchCensus branch_census(const std::vector<Instruction>& program,
+                           const LoopRegion& region,
+                           const std::unordered_map<std::string, size_t>& labels)
+{
+    static const std::regex target(R"(#(l\d+))");
+    BranchCensus census;
+    for (size_t j = region.start; j <= region.end && j < program.size(); ++j) {
+        if (!starts(program[j], "br") && !starts(program[j], "jump"))
+            continue;
+        std::smatch m;
+        if (!std::regex_search(program[j].text, m, target))
+            continue;
+        const auto label = labels.find(m[1]);
+        if (label == labels.end())
+            continue;
+        /* The back edge jumps to the region's head label (== start); an exit
+         * jumps to a label at or past the region's end. */
+        if (label->second <= region.start)
+            ++census.backward;
+        else if (label->second >= region.end)
+            ++census.exit;
+        else
+            ++census.internal;  // privacy-scan: ok -- struct member, not a host name
+    }
+    return census;
+}
+
 // True when the decoded line names the value among its numeric tokens
 // (decimal or 0x-hex, with or without parentheses).
 bool mentions(const Instruction& instr, uint64_t value)
@@ -470,89 +510,137 @@ void unroll(const char* hinted_path, const char* plain_path, bool print)
 // at or above 2^32 - factor * stride implies a source induction at or
 // above 2^32 - stride, because the two sequences differ by a multiple of
 // the stride).
+//
+// The removal proof is checked over the same pairs for both source factors
+// (4 and 3): when the entry guard admits a pass, every clone's own bound
+// test is implied by it.  With start < usub_sat(bound, extra) and
+// extra = (factor - 1) * stride, each clone k (0 <= k < factor) tests
+//
+//     start + k * stride < bound,
+//
+// and start + k * stride <= start + extra < bound < 2^32, so the test is
+// true and the induction cannot wrap: the clone visits the element the
+// source would visit, and dropping the test changes no visit and no
+// induction value.  Sub-factor bounds (bound <= extra) reject entry
+// outright -- no clone test ever runs -- and bounds within one stride of
+// 2^32 keep start + k * stride below the wrap region.
 void wrap_enumeration()
 {
-    constexpr uint64_t stride = 32, factor = 4, extra = (factor - 1) * stride;
+    constexpr uint64_t stride = 32;
     constexpr uint64_t limit = UINT64_C(1) << 32;
-    const auto source_count = [](uint64_t start, uint64_t bound) {
-        return start < bound ? (bound - 1 - start) / stride + 1 : uint64_t(0);
-    };
-    const auto source_wraps = [&](uint64_t start, uint64_t bound) {
-        const uint64_t count = source_count(start, bound);
-        return count != 0 && start + (count - 1) * stride >= limit - stride;
-    };
-    const auto unrolled_count = [&](uint64_t start, uint64_t bound) {
-        const uint64_t guard = bound >= extra ? bound - extra : 0;
-        const uint64_t passes = start < guard ? (guard - 1 - start) / (factor * stride) + 1 : 0;
-        const uint64_t ind = start + passes * factor * stride;
-        const uint64_t rest = ind < bound ? (bound - 1 - ind) / stride + 1 : 0;
-        return passes * factor + rest;
-    };
-    const auto unrolled_wraps = [&](uint64_t start, uint64_t bound) {
-        const uint64_t guard = bound >= extra ? bound - extra : 0;
-        const uint64_t passes = start < guard ? (guard - 1 - start) / (factor * stride) + 1 : 0;
-        const uint64_t last_main = start + (passes != 0 ? passes - 1 : 0) * factor * stride;
-        const uint64_t ind = start + passes * factor * stride;
-        const uint64_t rest = ind < bound ? (bound - 1 - ind) / stride + 1 : 0;
-        const uint64_t last_rest = ind + (rest != 0 ? rest - 1 : 0) * stride;
-        return (passes != 0 && last_main >= limit - factor * stride) ||
-               (rest != 0 && last_rest >= limit - stride);
-    };
 
-    // The saturating guard is equivalent to the wrapped addition exactly
-    // when the addition does not wrap: ind < usub_sat(bound, extra) iff
-    // ind + extra < bound, for every unsigned ind and bound.
-    const std::vector<uint64_t> bounds = {0, 1, 31, 32, 33, 63, 64, 95, 96, 97, 127, 128, 129,
-                                          190, 191, 192, limit - 129, limit - 128, limit - 97,
-                                          limit - 96, limit - 33, limit - 32, limit - 31, limit - 1};
-    const std::vector<uint64_t> ind_values = {0, 1, 31, 32, 63, 64, 95, 96, 97, limit - 1};
-    for (const uint64_t bound : bounds) {
-        std::vector<uint64_t> inds = ind_values;
-        inds.push_back(bound > extra ? bound - extra : 0);
-        inds.push_back(bound > extra ? bound - extra + 1 : limit - 1);
-        for (const uint64_t ind : inds) {
-            const uint64_t room = bound >= extra ? bound - extra : 0;
-            REQUIRE((ind < room) == (ind + extra < bound));
-        }
-    }
-
-    // A trip count that is not a multiple of the factor: the remainder loop
-    // covers the tail (start 0, bound 190 visits six elements, 6 % 4 == 2).
-    REQUIRE(source_count(0, 190) == 6);
-    REQUIRE(unrolled_count(0, 190) == 6);
-    REQUIRE(6 % factor != 0);
-
-    unsigned checked = 0, skipped = 0;
+    const std::vector<uint64_t> bounds = {0, 1, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, 128, 129,
+                                          190, 191, 192, limit - 191, limit - 129, limit - 128,
+                                          limit - 97, limit - 96, limit - 65, limit - 64,
+                                          limit - 63, limit - 33, limit - 32, limit - 31,
+                                          limit - 1};
     const std::vector<uint64_t> starts = {0, 1, 5, 31, 32, 33, 63, 95, 96, 127, 128, 129,
                                           limit - 129, limit - 128, limit - 97, limit - 96,
-                                          limit - 33, limit - 32, limit - 31, limit - 1};
-    for (const uint64_t start : starts) {
+                                          limit - 65, limit - 64, limit - 33, limit - 32,
+                                          limit - 31, limit - 1};
+
+    unsigned total_checked = 0, total_skipped = 0;
+    for (const uint64_t factor : {UINT64_C(4), UINT64_C(3)}) {
+        const uint64_t extra = (factor - 1) * stride;
+        const auto source_count = [&](uint64_t start, uint64_t bound) {
+            return start < bound ? (bound - 1 - start) / stride + 1 : uint64_t(0);
+        };
+        const auto source_wraps = [&](uint64_t start, uint64_t bound) {
+            const uint64_t count = source_count(start, bound);
+            return count != 0 && start + (count - 1) * stride >= limit - stride;
+        };
+        const auto unrolled_count = [&](uint64_t start, uint64_t bound) {
+            const uint64_t guard = bound >= extra ? bound - extra : 0;
+            const uint64_t passes = start < guard ? (guard - 1 - start) / (factor * stride) + 1 : 0;
+            const uint64_t ind = start + passes * factor * stride;
+            const uint64_t rest = ind < bound ? (bound - 1 - ind) / stride + 1 : 0;
+            return passes * factor + rest;
+        };
+        const auto unrolled_wraps = [&](uint64_t start, uint64_t bound) {
+            const uint64_t guard = bound >= extra ? bound - extra : 0;
+            const uint64_t passes = start < guard ? (guard - 1 - start) / (factor * stride) + 1 : 0;
+            const uint64_t last_main = start + (passes != 0 ? passes - 1 : 0) * factor * stride;
+            const uint64_t ind = start + passes * factor * stride;
+            const uint64_t rest = ind < bound ? (bound - 1 - ind) / stride + 1 : 0;
+            const uint64_t last_rest = ind + (rest != 0 ? rest - 1 : 0) * stride;
+            return (passes != 0 && last_main >= limit - factor * stride) ||
+                   (rest != 0 && last_rest >= limit - stride);
+        };
+
+        // The saturating guard is equivalent to the wrapped addition exactly
+        // when the addition does not wrap: ind < usub_sat(bound, extra) iff
+        // ind + extra < bound, for every unsigned ind and bound.
+        const std::vector<uint64_t> ind_values = {0, 1, 31, 32, 63, 64, 95, 96, 97, limit - 1};
         for (const uint64_t bound : bounds) {
-            if (source_wraps(start, bound)) {
-                ++skipped;
-                continue;
+            std::vector<uint64_t> inds = ind_values;
+            inds.push_back(bound > extra ? bound - extra : 0);
+            inds.push_back(bound > extra ? bound - extra + 1 : limit - 1);
+            for (const uint64_t ind : inds) {
+                const uint64_t room = bound >= extra ? bound - extra : 0;
+                REQUIRE((ind < room) == (ind + extra < bound));
             }
-            REQUIRE(unrolled_count(start, bound) == source_count(start, bound));
-            REQUIRE(!unrolled_wraps(start, bound));
-            ++checked;
         }
+
+        // A trip count that is not a multiple of the factor: the remainder
+        // loop covers the tail (bound 190 visits six elements -- 6 % 4 == 2;
+        // bound 200 visits seven -- 7 % 3 == 1 and 7 % 4 == 3).
+        REQUIRE(source_count(0, 190) == 6);
+        REQUIRE(unrolled_count(0, 190) == 6);
+        REQUIRE(source_count(0, 200) == 7);
+        REQUIRE(unrolled_count(0, 200) == 7);
+
+        unsigned checked = 0, skipped = 0;
+        for (const uint64_t start : starts) {
+            for (const uint64_t bound : bounds) {
+                if (source_wraps(start, bound)) {
+                    ++skipped;
+                    continue;
+                }
+                REQUIRE(unrolled_count(start, bound) == source_count(start, bound));
+                REQUIRE(!unrolled_wraps(start, bound));
+                // The removal proof: whenever the guard admits the pass,
+                // every clone's test holds and its induction never wraps.
+                const uint64_t room = bound >= extra ? bound - extra : 0;
+                if (start < room) {
+                    for (uint64_t k = 0; k < factor; ++k) {
+                        REQUIRE(start + k * stride < bound);
+                        REQUIRE(start + k * stride < limit);
+                    }
+                }
+                ++checked;
+            }
+        }
+        REQUIRE(checked != 0);
+        total_checked += checked;
+        total_skipped += skipped;
     }
-    REQUIRE(checked != 0);
-    std::cout << "wrap-enumeration: " << checked << " pairs match, " << skipped
-              << " source-wrap pairs skipped\n";
+    std::cout << "wrap-enumeration: " << total_checked << " pairs match, " << total_skipped
+              << " source-wrap pairs skipped; clone-test removal implied by the guard\n";
 }
 
 // The same particle scan shape compiled from MSL with source unroll counts:
-// unroll_count(4), unroll_count(3) and no pragma. The count reaches the
-// translator as SPIR-V LoopControl PartialCount and the NIR unroller takes
-// its factor from it: the x4 fixture's main loop carries four load groups,
-// the x3 fixture's three, and each keeps the single-iteration remainder
-// loop after it. The plain fixture stays single-iteration. The strengthened
-// entry condition is unsigned-saturating (ir3 lowers usub_sat to a
-// (sat)sub.u uniform-folded into the prologue's CONST store), so the guard
-// never wraps; wrap_enumeration() checks the guard's
-// equivalence and the visited-element count in closed form, and the mock
-// engine verifies PM4 encoding and fence retirement, not ISA execution.
+// unroll_count(4), unroll_count(3), no pragma, and a loop-carried-bound
+// variant. The count reaches the translator as SPIR-V LoopControl
+// PartialCount and the NIR unroller takes its factor from it: the x4
+// fixture's main loop carries four load groups, the x3 fixture's three, and
+// each keeps the single-iteration remainder loop after it. The plain
+// fixture stays single-iteration.
+//
+// The cloned bound tests are only redundant where the strengthened head
+// guard proves them: same induction (the guard's), same loop-invariant
+// bound, same constant stride, and a break arm that only breaks. For the
+// particle shape that proof holds, so clones 2..factor carry no test: the
+// main loop exits exactly once, through the guard (branch_census below),
+// and the tail keeps loading one pair per visit. The mutable-bound fixture
+// changes its bound inside the loop -- the guard cannot prove the clones'
+// tests -- so all four tests survive and the census sees four exits.
+//
+// The strengthened entry condition is unsigned-saturating (ir3 lowers
+// usub_sat to a (sat)sub.u uniform-folded into the prologue's CONST
+// store), so the guard never wraps; wrap_enumeration() checks the guard's
+// equivalence, the visited-element count and the removal proof in closed
+// form, and the mock engine verifies PM4 encoding and fence retirement,
+// not ISA execution.
 void unroll_count(const char* air_path, bool print)
 {
     std::ifstream input(air_path, std::ios::binary | std::ios::ate);
@@ -579,7 +667,8 @@ void unroll_count(const char* air_path, bool print)
         std::vector<LoopRegion> regions;
     };
     std::vector<Variant> variants;
-    for (const char* entry : {"unroll_count4_scan", "unroll_count3_scan", "unroll_plain_scan"}) {
+    for (const char* entry : {"unroll_count4_scan", "unroll_count3_scan", "unroll_plain_scan",
+                              "unroll_mutable_bound_scan"}) {
         Result result;
         char error[2048]{};
         if (piano_direct_translate_air(air.data(), air.size(), entry, local, false,
@@ -590,7 +679,7 @@ void unroll_count(const char* air_path, bool print)
         variant.regions = back_edge_regions(variant.program, variant.labels);
         variants.push_back(std::move(variant));
     }
-    REQUIRE(variants.size() == 3);
+    REQUIRE(variants.size() == 4);
 
     // x4: four load groups in the main loop, one in the remainder after it.
     const Variant& four = variants[0];
@@ -623,6 +712,39 @@ void unroll_count(const char* air_path, bool print)
     REQUIRE(three_remainder->start > three_main->end);
     REQUIRE(saturating_guard(three.program, 64));
 
+    // (a) The particle shape: the cloned bound tests are proven redundant by
+    // the strengthened guard and removed. The main region keeps exactly one
+    // back edge and exactly one exit -- the head guard's branch to the
+    // remainder; no mid-pass comparison against the original bound survives
+    // (the guard compares against bound - extra, saturating).
+    const auto four_census = branch_census(four.program, *four_main, four.labels);
+    REQUIRE(four_census.backward == 1);
+    REQUIRE(four_census.exit == 1);
+    const auto three_census = branch_census(three.program, *three_main, three.labels);
+    REQUIRE(three_census.backward == 1);
+    REQUIRE(three_census.exit == 1);
+
+    // (b) The loop-carried bound: the guard proves the clones below the
+    // bound it was computed from, but this loop's bound changes inside the
+    // loop, so every clone's test is kept: guard + three clones = four
+    // exits, one back edge.
+    const Variant& mutable_bound = variants[3];
+    REQUIRE(mutable_bound.regions.size() == 2);
+    const LoopRegion* mut_main = nullptr;
+    const LoopRegion* mut_remainder = nullptr;
+    for (const auto& region : mutable_bound.regions) {
+        if (region.isams == 4)
+            mut_main = &region;
+        else if (region.isams == 1)
+            mut_remainder = &region;
+    }
+    REQUIRE(mut_main && mut_remainder);
+    REQUIRE(mut_remainder->start > mut_main->end);
+    REQUIRE(saturating_guard(mutable_bound.program, 96));
+    const auto mut_census = branch_census(mutable_bound.program, *mut_main, mutable_bound.labels);
+    REQUIRE(mut_census.backward == 1);
+    REQUIRE(mut_census.exit == 4);
+
     // No count: the loop stays single-iteration.
     const Variant& plain = variants[2];
     REQUIRE(plain.regions.size() == 1);
@@ -634,7 +756,8 @@ void unroll_count(const char* air_path, bool print)
     Engine engine(Backend::mock);
     const auto bytes = std::span<const std::byte>(reinterpret_cast<const std::byte*>(air.data()),
                                                   air.size());
-    for (const char* entry : {"unroll_count4_scan", "unroll_count3_scan", "unroll_plain_scan"}) {
+    for (const char* entry : {"unroll_count4_scan", "unroll_count3_scan", "unroll_plain_scan",
+                              "unroll_mutable_bound_scan"}) {
         const auto pipeline = engine.compile_air(bytes, entry, {32, 1, 1});
         std::vector<Binding> args;
         for (unsigned index = 0; index < 3; ++index)
@@ -642,7 +765,8 @@ void unroll_count(const char* air_path, bool print)
         REQUIRE(engine.wait(engine.dispatch(pipeline, args, {1, 1, 1})));
     }
     std::cout << "unroll-count: main loops " << four_main->isams << "/" << three_main->isams
-              << " load groups with saturating guards; mock dispatch retired\n";
+              << " load groups with saturating guards; cloned tests removed where proven"
+              << " (x4/x3 exits=1), kept for the mutable bound (exits=4); mock dispatch retired\n";
 }
 
 // ---- closed-form model of nir_lower_idiv's 32-bit division sequences ----
