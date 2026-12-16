@@ -20,16 +20,20 @@ typedef struct {
     size_t leaf_budget;            /* Explicit upper bound on mapping work. */
 } ArmSmmu4KConfig;
 enum {ArmSmmu4KRead=1,ArmSmmu4KWrite=2,ArmSmmu4KExecute=4,ArmSmmu4KPrivileged=8};
-/* The Contiguous hint of the ARMv8 long-descriptor format: ARM DDI 0487 D8.4.5 ("Contiguous, [52]") and Linux's
- * drivers/iommu/io-pgtable-arm.c ARM_LPAE_PTE_CONT (1UL << 52). It says the translation is one of an aligned, physically
- * contiguous set of translations with the same attributes, which a TLB may hold as ONE entry. Bits [15:12] are RES0 in this
- * format: the REA's "bits [15:12]" is the legacy ARMv8.0 implementation-defined hint, which MMU-500 merges when ACTLR.CH1EN
- * (bit 0) is set - the GPU context banks' vendor ACTLR is 0x303, so it is set today and no ACTLR change is needed. */
+/* The Contiguous hint of the ARMv8 long-descriptor format: ARM DDI 0487 D8.6.1 ("Contiguous, [52]"). It says the translation is one
+ * of an aligned, physically contiguous set of translations with the same attributes, which a TLB may hold as ONE entry. Bits [15:12]
+ * are RES0 in this format: the REA's "bits [15:12]" is the legacy ARMv8.0 implementation-defined hint, which MMU-500 merges only when
+ * ACTLR.CH1EN is set - and the MMU-500 TRM (3.6.1) identifies ACTLR bit 0 as CMTLB and bit 1 as CPRE, so the GPU context banks' vendor
+ * ACTLR of 0x303 does not show CH1EN and this lane changes no ACTLR.
+ * No Linux precedent backs this: upstream drivers/iommu/io-pgtable-arm.c defines ARM_LPAE_PTE_CONT but never installs contiguous
+ * groups, and arm-smmu-qcom.c does not add them. What is architecturally valid is the bit itself - MMU-500 erratum 841119 discusses
+ * exactly these 4 KiB pages carrying the hint. Whether the hint shortens the walk on SM8750, and by how much, is to be measured on
+ * the pad; nothing here claims a TLB-reach gain that has not been measured. */
 #define ArmSmmu4KContiguous UINT64_C(0x0010000000000000)
 #define ArmSmmu4KHintBytes UINT64_C(65536)    /* 16 4 KiB leaves, one TLB entry */
 /* Whether the 4 KiB leaf of va takes the hint in the physically contiguous mapping [iova, iova + bytes) starting at
  * physical: its whole 64 KiB block lies inside the mapping and the block's physical start is 64 KiB aligned. The bit goes on
- * all 16 leaves of the block, as Linux's io-pgtable sets it. */
+ * all 16 leaves of the aligned block: it describes the whole set, so a leaf that leaves it off does not join the set. */
 static inline int ArmSmmu4KHintLeaf(uint64_t iova,uint64_t physical,uint64_t bytes,uint64_t va)
 {
     if(bytes<ArmSmmu4KHintBytes)return 0;

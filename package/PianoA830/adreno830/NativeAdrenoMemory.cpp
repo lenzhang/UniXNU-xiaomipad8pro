@@ -1056,7 +1056,9 @@ IOReturn NativeAdrenoMemory::allocateParts(size_t bytes,uint64_t limit,unsigned 
  * IOMultiMemoryDescriptor and cache maintenance goes by physical spans, so a cacheable client alias works as for a named entry.
  * Memory policy A1 charges nothing (it charges only a named entry; this is kernel memory, like the mapped path) and complete() of a
  * contiguous buffer unmaps it without giving its pages back, so such a BO is neither parkable nor purgeable. Any failure gives
- * every chunk back: the caller falls back to allocateUser (the page list) with no new refusal branch. */
+ * every chunk back: the caller falls back to allocateUser (the page list) with no new refusal branch. The budget and the per-BO
+ * ceiling in NativeAdrenoMemory.h are what bound these bytes: XNU cannot charge a kernel-wired buffer to a task at all, so no
+ * ledger, footprint or jetsam can see them (see the same header for the two calls that refuse). */
 static IOMultiMemoryDescriptor *makeChunksView(IOBufferMemoryDescriptor **chunks,unsigned count)
 {
 #ifdef ADRENO830_HOST_TEST
