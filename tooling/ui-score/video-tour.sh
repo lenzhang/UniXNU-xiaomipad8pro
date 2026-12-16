@@ -9,7 +9,7 @@
 set -uo pipefail
 PAD=${1:?pad}; OUT=${2:?out}; mkdir -p "$OUT"
 HERE=$(cd "$(dirname "$0")" && pwd)
-CAM=${VT_CAMERA:?VT_CAMERA (the recording camera's avfoundation device name, from the local env)}
+CAM=${VT_CAMERA:?VT_CAMERA (the avfoundation device name of the recording camera, from the local env)}
 SECRET=${PIANO_LOGIN_SECRET_FILE:?PIANO_LOGIN_SECRET_FILE (absolute path of the login secret)}
 log() { echo "[$(date +%T)] $*" | tee -a "$OUT/video-tour.log"; }
 camidx() { ffmpeg -hide_banner -f avfoundation -list_devices true -i "" 2>&1 | awk -v c="$1" '/video devices/{v=1;next} /audio devices/{v=0} v && match($0,/\] \[[0-9]+\] /){ n=substr($0,RSTART+RLENGTH); i=substr($0,RSTART+3,RLENGTH-5); if(n==c){print i; exit}}'; }
