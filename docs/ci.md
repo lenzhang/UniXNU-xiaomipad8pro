@@ -388,6 +388,28 @@ into `out/`. The `SHA256SUMS` and `BUILD-INFO.txt` in the release identify the C
 the assets by re-running the workflow on the tag rather than reusing local artifacts. The kernel Mach-Os, recipes tar, install
 skill and `FD-SHA256.txt` in a release are the complete whitelist — anything else in `out/` stays local.
 
+## The kext compile cache (ccache)
+
+`tooling/k27/build-native-kext.py` — the one place a kext object is compiled — routes the compiler through ccache when
+`ccache` is on PATH (the KC lane's kext loop recompiles every kext source on every run; ccache turns the unchanged ones
+into hits). `PIANO_CCACHE=0` disables the wrapper; a missing ccache leaves the plain compiler in place and says so. The
+cache is bounded on the internal disk: `CCACHE_DIR` (default `~/Library/Caches/piano-ccache`) and `CCACHE_MAXSIZE`
+(default 20G), both caller-overridable. No sloppiness is set: the recipes' `-fapple-kext`, `-Xclang` and
+`--driver-mode=g++` flags hash as ordinary arguments. Each run zeroes ccache's counters before its sources and prints
+the verdict after (hits, misses, anything uncacheable), so a wrapper that silently caches nothing fails visibly.
+
+The 2026-12-16 identity gate (six kexts, 23 objects: PianoNullEthernet, PianoCdsp, PianoBacklight, PianoTorch,
+PianoInput, PianoThermal) built the same tree three ways — without ccache, cold, and warm — and every object is byte
+for byte the same in all three, with 23/23 cacheable calls and zero uncacheable. `CCACHE_BASEDIR` is forced empty when
+the caller has not set it: a base_dir rewrites absolute paths under it into cwd-relative ones on the command line
+ccache hands the compiler, which changes `__FILE__` and the debug-info paths, i.e. the object (verified against
+ccache 4.14.3). The cache therefore hits only for builds at the same source path — the KC precheck lane always builds
+at one fixed path, so that is the case that matters; a build from another worktree misses (correctly) and recompiles.
+Identity across worktrees would need base_dir or an equivalent path normalization, which the byte-identity rule rules
+out. Touch semantics verified: an mtime-only touch or a comment-only edit still hits (the preprocessed output is
+unchanged); a semantic edit recompiles exactly the affected translation unit and no other kext; a shared
+`package/include` header edit recompiles exactly its includers.
+
 ## Open items
 
 1. **Hosted input provisioning.** The hosted kernel job needs the authorized KDK, native header and linker settings above.
