@@ -1,0 +1,95 @@
+diff --git a/crates/metal2vulkan-air/src/abi/tests.rs b/crates/metal2vulkan-air/src/abi/tests.rs
+index 63a730b449bf780fc5b9e82f8178a8e795610e14..d79725eb96db6cb12af2405235e64e7790121562 100644
+--- a/crates/metal2vulkan-air/src/abi/tests.rs
++++ b/crates/metal2vulkan-air/src/abi/tests.rs
+@@ -1426,6 +1426,9 @@
+         &["air.sample"],
+         &["air.perspective"],
+         &["air.no_perspective"],
++        // A flat input with a perspective key still contradicts itself.
++        &["air.flat", "air.perspective"],
++        &["air.flat", "air.center", "air.no_perspective"],
+     ] {
+         expect_abi(fragment_input(keys), AbiError::BadValue);
+     }
+@@ -1453,6 +1456,9 @@
+             },
+         ),
+         (&["air.flat"], Interpolation::Flat),
++        // Apple's OpenGL front end writes a sampling key after `air.flat`; a flat input is not sampled.
++        (&["air.flat", "air.center"], Interpolation::Flat),
++        (&["air.flat", "air.centroid"], Interpolation::Flat),
+     ] {
+         let abi = fragment_input(keys).unwrap_or_else(|e| panic!("{keys:?}: {e:?}"));
+         let ParamRole::FragmentInput(v) = &abi.entries[0].params[0].role else {
+@@ -2440,11 +2446,11 @@
+         }),
+         AbiError::UnknownKey,
+     );
+-    // Contradictory compile options.
++    // Contradictory compile options other than fast math (which resolves to precise math, below).
+     expect_abi(
+         module_with(|b| {
+-            let a = node(b, &[S("air.compile.fast_math_enable")]);
+-            let c = node(b, &[S("air.compile.fast_math_disable")]);
++            let a = node(b, &[S("air.compile.framebuffer_fetch_enable")]);
++            let c = node(b, &[S("air.compile.framebuffer_fetch_disable")]);
+             b.named_md("air.compile_options", &[a, c]);
+         }),
+         AbiError::BadValue,
+@@ -2464,7 +2470,55 @@
+             b.named_md("air.language_version", &[n]);
+         }),
+         AbiError::BadValue,
++    );
++}
++
++/// Module shapes Apple's OpenGL front end (macOS 27.3, captured from Firefox's WebRender programs and an
++/// offscreen CGL client on the tablet) writes: a linked program's language `OpenGL Program`, and its merged
++/// option list that repeats options and states fast math disabled and then enabled. A repeat states nothing
++/// new; precise math is a valid lowering of either fast-math statement, so a contradiction resolves to it.
++#[test]
++fn opengl_front_end_module_shapes() {
++    let options = |names: &[&str]| {
++        module_with(|b| {
++            let ops: Vec<MdId> = names.iter().map(|n| node(b, &[S(n)])).collect();
++            b.named_md("air.compile_options", &ops);
++        })
++    };
++    let glsl_program = options(&[
++        "air.compile.fast_math_disable",
++        "air.compile.fast_math_enable",
++        "air.compile.denorms_disable",
++        "air.compile.native_double_disable",
++        "air.compile.framebuffer_fetch_disable",
++    ])
++    .expect("the GL front end's merged option list");
++    assert_eq!(glsl_program.compile.fast_math, Some(false));
++    assert!(glsl_program.compile.denorms_disable);
++    assert_eq!(glsl_program.compile.framebuffer_fetch, Some(false));
++    for (names, want) in [
++        (&["air.compile.fast_math_enable", "air.compile.fast_math_enable"][..], Some(true)),
++        (&["air.compile.fast_math_enable", "air.compile.fast_math_disable", "air.compile.fast_math_enable"], Some(false)),
++        (&["air.compile.denorms_disable", "air.compile.denorms_disable"], None),
++    ] {
++        assert_eq!(options(names).expect("accepted").compile.fast_math, want, "{names:?}");
++    }
++    assert_eq!(
++        options(&["air.compile.framebuffer_fetch_disable", "air.compile.framebuffer_fetch_disable"])
++            .expect("an equal repeat")
++            .compile
++            .framebuffer_fetch,
++        Some(false)
+     );
++    for language in ["OpenGL Program", "OpenGL GLSL", "Metal"] {
++        let abi = module_with(|b| {
++            let n = node(b, &[S(language), I(1), I(0), I(0)]);
++            b.named_md("air.language_version", &[n]);
++        })
++        .unwrap_or_else(|e| panic!("{language}: {e:?}"));
++        // The field states a Metal source language only; a GL module decodes without one.
++        assert_eq!(abi.language.is_some(), language == "Metal", "{language}");
++    }
+ }
+ 
+ fn fc_global(b: &mut ModuleBuilder, name: &str, section: Option<Section>) -> GlobalId {
