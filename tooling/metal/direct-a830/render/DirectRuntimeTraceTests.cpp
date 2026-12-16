@@ -235,7 +235,7 @@ struct TraceFixture {
 
 void runtime_trace(std::span<const uint8_t> library)
 {
-    const auto dir = std::filesystem::temp_directory_path() / "piano-runtime-trace-test";
+    const auto dir = std::filesystem::temp_directory_path() / ("piano-runtime-trace-test-" + std::to_string(getpid()));
     std::filesystem::create_directories(dir);
     const auto trigger = dir / "trigger";
     const auto out = dir / "out.txt";
