@@ -188,12 +188,12 @@ struct Scene {
   CHECK(x.step(1, 2, 801).after == State::warm);          // held down to 80.0 (5 C hysteresis)
   CHECK(x.step(1, 2, 800).after == State::warm);
   CHECK(x.step(1, 2, 799).after == State::normal);
-  CHECK(x.step(0, 2, 1179).after == State::warm);         // cpu-0-0-1 passes at 118 (margin 0: the critical 125 does not cap it)
-  CHECK(x.step(0, 1, 1050).after == State::passive);      // cpu-0-0-0 passes at 105
-  CHECK(x.step(0, 1, 1000).after == State::passive);      // held to 100.0
+  CHECK(x.step(0, 2, 1179).after == State::warm);         // cpu-0-0-1 below its 118 trip
+  CHECK(x.step(0, 1, 1050).after == State::warm);         // cpu-0-0-0 at its 105 trip: cpu-* is skipped at the passive level
+  CHECK(x.step(0, 1, 1000).after == State::warm);         // warm held
   CHECK(x.step(0, 1, 999).after == State::warm);
-  CHECK(x.step(0, 2, 1180).after == State::passive);
-  CHECK(x.step(0, 2, 1100).after == State::passive);      // 118 - 8 = 110: held
+  CHECK(x.step(0, 2, 1180).after == State::warm);         // cpu-0-0-1 at its 118 trip: skipped as well
+  CHECK(x.step(0, 2, 1100).after == State::warm);
   CHECK(x.step(0, 2, 1099).after == State::warm);
   CHECK(x.step(3, 8, 1049).after == State::warm);         // ddr has no passive trip: the SoC's lowest (105) counts
   CHECK(x.step(3, 8, 1050).after == State::passive);
@@ -216,7 +216,7 @@ struct Scene {
   // straight to critical from normal after two updates 1 s apart (no stop in between)
   auto yStorage = std::make_unique<Scene>();
   auto &y = *yStorage;
-  CHECK(y.step(1, 1, 1300).after == State::passive);
+  CHECK(y.step(1, 1, 1300).after == State::warm);
   CHECK(y.step(1, 1, 1300).after == State::critical);
   // fast updates (20 ms): the critical threshold must hold for 1 s, not for two updates
   auto fStorage = std::make_unique<Scene>();
@@ -224,7 +224,7 @@ struct Scene {
   f.stepMs = 20;
   for (unsigned i = 0; i < 50; ++i) {
     e = f.step(1, 1, 1250);
-    CHECK(e.after == State::passive && e.criticalPending);
+    CHECK(e.after == State::warm && e.criticalPending);   // cpu-* skipped at passive; critical still pends on it
   }
   CHECK(f.step(1, 1, 1250).after == State::critical);      // 50 x 20 ms after the first
   auto stalledStorage = std::make_unique<Scene>();
@@ -1929,7 +1929,7 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
 {
   auto sceneStorage = std::make_unique<Scene>();
   auto &scene = *sceneStorage;
-  CHECK(scene.step(0, 1, 1120).after == State::passive);
+  CHECK(scene.step(0, 1, 1120).after == State::warm);
   GovernorConfig config;
   auto gStorage = std::make_unique<Governor>();
   auto &g = *gStorage;
