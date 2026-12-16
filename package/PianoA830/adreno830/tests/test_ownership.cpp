@@ -308,6 +308,24 @@ int main()
     CHECK(p.client.freeBo(&b)==kIOReturnSuccess && fixture.task_deallocates==gives0+1);   /* never charged: no reference to give back */
     CHECK(other.freeBo(&c)==kIOReturnSuccess && fixture.task_deallocates==gives0+2);
     CHECK(p.client.freeBo(&d)==kIOReturnSuccess && !own(0) && fixture.task_deallocates==gives0+3 && fixture.task_references==refs0+3);
+    /* review P1: the bound is never a refusal to the client. A BO it turns away (here, the live-byte budget being full) goes on the
+     * page list, which memory policy A1 does charge, and the page list is not counted against the budget. */
+    const uint64_t live0=native_adreno_chunk_live;
+    const uint64_t turned=native_adreno_chunk_stats[4],fellback=native_adreno_chunk_stats[3];
+    native_adreno_chunk_live=NativeAdrenoChunkBudgetBytes;
+    p.client.setOwnerTask(B);
+    const NativeAdrenoAbiBoAlloc aligned{uint64_t(1)<<20,16,0};   /* the alignment a Direct BO asks for, so chunks are tried */
+    NativeAdrenoAbiBoAllocReply bounded{};
+    CHECK(p.client.allocBo(&aligned,&bounded)==kIOReturnSuccess && bounded.handle);
+    NativeAdrenoMemory *pageList=p.client.memoryOf(bounded.handle);
+    CHECK(pageList && !pageList->chunked() && native_adreno_chunk_stats[4]==turned+1 &&
+          native_adreno_chunk_stats[3]==fellback+1 && native_adreno_chunk_live==NativeAdrenoChunkBudgetBytes);
+    CHECK(calls()==calls0+4 && callIs(calls0+3,pageList->descriptor(),B,kIOReturnSuccess) && own(0)==uint64_t(1)<<20 &&
+          fixture.task_references==refs0+4);
+    native_adreno_chunk_live=live0;
+    NativeAdrenoAbiBoFree boundedFree{bounded.handle};
+    CHECK(p.client.freeBo(&boundedFree)==kIOReturnSuccess && !own(0) && native_adreno_chunk_live==live0 &&
+          fixture.task_deallocates==gives0+4 && fixture.task_references==refs0+4);
     /* mapped control (no user VM): a client BO outside the named entries takes the physical-mask path of allocate(), a kernel-wired
      * buffer no task is charged for: no call, no refusal counted, nothing to give back */
     NativeAdrenoMemory::setUnmappedUser(false);
@@ -322,7 +340,7 @@ int main()
         "task, the graphics tag and the kernel flag, CHARGING on purgeable entries and never for a kernel object; park, volatile, purge "
         "and resume keep the owner and the charge; a refused call (entry not purgeable) counted with its status, the BO unchanged, no "
         "reference kept; the reference goes back with the BO; the connection's own task through the user client, two connections, the "
-        "physical-mask path, the paged row\n",checks);
+        "physical-mask path, the paged row, the chunk bound falling back to the page list the client still charges\n",checks);
     return 0;
 }
 /* Host doubles (test_userclient's): the page attribute change, the reassert and physical maintenance touch no host page. */

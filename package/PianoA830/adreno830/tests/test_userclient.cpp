@@ -2172,6 +2172,23 @@ int main(int argc,char **argv)
         NativeAdrenoAbiBoSetPurgeableReply state{};
         CHECK(p.client.dispatch(NativeAdrenoMethodBoSetPurgeable,&purge,sizeof purge,&state,sizeof state,&ringclock)==
               kIOReturnUnsupported && !state.previous_state);
+        /* review P1: the two states that change nothing succeed on a chunked BO and report NonVolatile - the connection advertises
+         * purgeability, so the selector must not fail there. Only Volatile and Empty are unsupported, and the BO says for itself
+         * that it is not purgeable (the park attempt that used to answer kIOReturnBusy is what this check comes before). */
+        NativeAdrenoAbiBoSetPurgeable keep{reply.handle,NativeAdrenoPurgeableKeepCurrent,0};
+        NativeAdrenoAbiBoSetPurgeableReply kept{};
+        CHECK(p.client.dispatch(NativeAdrenoMethodBoSetPurgeable,&keep,sizeof keep,&kept,sizeof kept,&ringclock)==
+              kIOReturnSuccess && kept.previous_state==NativeAdrenoPurgeableNonVolatile);
+        NativeAdrenoAbiBoSetPurgeable solid{reply.handle,NativeAdrenoPurgeableNonVolatile,0};
+        NativeAdrenoAbiBoSetPurgeableReply solidReply{};
+        CHECK(p.client.dispatch(NativeAdrenoMethodBoSetPurgeable,&solid,sizeof solid,&solidReply,sizeof solidReply,&ringclock)==
+              kIOReturnSuccess && solidReply.previous_state==NativeAdrenoPurgeableNonVolatile &&
+              !bo->volatileBacking() && bo->chunked() && !bo->quarantined());
+        NativeAdrenoAbiBoSetPurgeable empty{reply.handle,NativeAdrenoPurgeableEmpty,0};
+        NativeAdrenoAbiBoSetPurgeableReply emptyReply{};
+        CHECK(p.client.dispatch(NativeAdrenoMethodBoSetPurgeable,&empty,sizeof empty,&emptyReply,sizeof emptyReply,&ringclock)==
+              kIOReturnUnsupported && !emptyReply.previous_state);
+        CHECK(!bo->purgeable() && !bo->parkable());
         CHECK(bo->partsView() && bo->partsView()->getLength()==128u<<10);   /* the CPU view the shell hands the client (WP: the chunks') */
         NativeAdrenoAbiBoCpuMap cpu{reply.handle};NativeAdrenoAbiBoCpuMapReply view{};
         CHECK(p.client.cpuMap(&cpu,&view)==kIOReturnSuccess && view.token && view.bytes==128u<<10);
@@ -2194,6 +2211,16 @@ int main(int argc,char **argv)
         CHECK(!p.client.memoryOf(hardReply.handle)->chunked() && p.client.memoryOf(hardReply.handle)->spanCount()==32 &&
               native_adreno_chunk_stats[3]==fell+1 && native_adreno_chunk_stats[0]==bos+1);
         fixture.contiguous_limit=0;fixture.mode=Contiguous;
+        /* The bound is no refusal to this client either: with the live-byte budget full the same request takes the page list,
+         * counted once as the bound turning it away and once as the fallback it caused. */
+        const uint64_t live0=native_adreno_chunk_live,turned=native_adreno_chunk_stats[4];
+        const unsigned created=fixture.created;
+        native_adreno_chunk_live=NativeAdrenoChunkBudgetBytes;
+        NativeAdrenoAbiBoAlloc bounded{128u<<10,16,0};NativeAdrenoAbiBoAllocReply boundedReply{};
+        CHECK(p.client.allocBo(&bounded,&boundedReply,&ringclock)==kIOReturnSuccess && boundedReply.handle);
+        CHECK(!p.client.memoryOf(boundedReply.handle)->chunked() && fixture.created==created+1 &&
+              native_adreno_chunk_stats[3]==fell+1 && native_adreno_chunk_stats[4]==turned+1);
+        native_adreno_chunk_live=live0;
         NativeAdrenoMemory::setUnmappedUser(false);
         CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess);
         ++blocks;

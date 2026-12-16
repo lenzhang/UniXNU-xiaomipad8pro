@@ -425,9 +425,91 @@ static unsigned chunkedBacking()
     fixture.complete_fail=false;
     discardChunksAfterQuarantine();
     controls+=2;
+    /* The bound (review P1): the live counter is what bounds kernel-wired bytes no ledger, footprint or jetsam can see, and a BO it
+     * turns away goes to the page list (which memory policy A1 does charge) instead of being refused. */
+    reset();
+    const uint64_t live=native_adreno_chunk_live;   /* the quarantined BO above left its chunks wired and counted */
+    const uint64_t turned=native_adreno_chunk_stats[4];
+    CHECK(NativeAdrenoChunkBudgetBytes==size_t(256)<<20 && NativeAdrenoChunkMaxBoBytes==size_t(32)<<20 &&
+          NativeAdrenoChunkMaxBoBytes<NativeAdrenoChunkBudgetBytes);
+    NativeAdrenoMemory held;
+    CHECK(held.allocateChunked(2*chunk,36,2*chunk,false)==kIOReturnSuccess);
+    CHECK(native_adreno_chunk_live==live+2*chunk);
+    CHECK(held.release()==kIOReturnSuccess && native_adreno_chunk_live==live);   /* the bytes leave the total with the chunks */
+    NativeAdrenoMemory again;
+    CHECK(again.allocateChunked(2*chunk,36,2*chunk,false)==kIOReturnSuccess && native_adreno_chunk_live==live+2*chunk);
+    CHECK(again.release()==kIOReturnSuccess && native_adreno_chunk_live==live);
+    controls+=2;
+    /* The per-BO ceiling: a BO above 32 MiB would ask for one contiguous allocation per 64 KiB (16,384 of them for a 1 GiB BO), so
+     * the bound turns it away before any chunk is taken and the page list takes it. */
+    reset();
+    NativeAdrenoMemory large;
+    CHECK(large.allocateChunked(NativeAdrenoChunkMaxBoBytes+chunk,36,NativeAdrenoChunkMaxBoBytes+chunk,false)==kIOReturnNoMemory);
+    CHECK(native_adreno_chunk_stats[4]==turned+1 && !std::strcmp(large.lastFailure().stage,"chunks") &&
+          large.lastFailure().status==kIOReturnNoMemory);
+    CHECK(!large.backed() && !large.chunked() && !large.quarantined() && !fixture.created && fixture.live.empty());
+    CHECK(large.allocateUser(NativeAdrenoChunkMaxBoBytes+chunk,36,NativeAdrenoChunkMaxBoBytes+chunk,false)==kIOReturnSuccess &&
+          !large.chunked() && native_adreno_chunk_live==live);   /* the fallback is not counted against the budget */
+    CHECK(large.release()==kIOReturnSuccess && fixture.completed==1 && fixture.released==1);
+    /* Exactly at the ceiling still chunks. */
+    NativeAdrenoMemory edge;
+    CHECK(edge.allocateChunked(NativeAdrenoChunkMaxBoBytes,36,NativeAdrenoChunkMaxBoBytes,false)==kIOReturnSuccess &&
+          edge.chunkCount()==512 && native_adreno_chunk_live==live+NativeAdrenoChunkMaxBoBytes);
+    CHECK(edge.release()==kIOReturnSuccess && native_adreno_chunk_live==live);
+    controls+=3;
+    /* The system-wide budget: once the live total reaches it the next BO goes to the page list, counted as the bound turning it
+     * away; the counter itself is untouched by the page list. */
+    reset();
+    native_adreno_chunk_live=NativeAdrenoChunkBudgetBytes;
+    NativeAdrenoMemory late;
+    CHECK(late.allocateChunked(chunk,36,chunk,false)==kIOReturnNoMemory && native_adreno_chunk_stats[4]==turned+2);
+    CHECK(!late.backed() && !fixture.created && !std::strcmp(late.lastFailure().stage,"chunks"));
+    CHECK(late.allocateUser(chunk,36,chunk,false)==kIOReturnSuccess && !late.chunked() &&
+          native_adreno_chunk_live==NativeAdrenoChunkBudgetBytes);
+    CHECK(late.release()==kIOReturnSuccess);
+    native_adreno_chunk_live=live;
+    /* The bound counts live bytes, not BOs: a second BO fits while the budget has room, and the last 64 KiB is taken at equality. */
+    NativeAdrenoMemory fill;
+    CHECK(fill.allocateChunked(NativeAdrenoChunkMaxBoBytes,36,NativeAdrenoChunkMaxBoBytes,false)==kIOReturnSuccess &&
+          native_adreno_chunk_live==live+NativeAdrenoChunkMaxBoBytes);
+    CHECK(fill.allocateChunked(chunk,36,chunk,false)==kIOReturnBusy);   /* the same object cannot take a second backing */
+    NativeAdrenoMemory second;
+    CHECK(second.allocateChunked(chunk,36,chunk,false)==kIOReturnSuccess &&
+          native_adreno_chunk_live==live+NativeAdrenoChunkMaxBoBytes+chunk);   /* still inside the budget */
+    CHECK(second.release()==kIOReturnSuccess && native_adreno_chunk_live==live+NativeAdrenoChunkMaxBoBytes);
+    CHECK(fill.release()==kIOReturnSuccess && native_adreno_chunk_live==live);
+    /* The edge of the budget: the last 64 KiB is taken at equality, the next chunk is the bound turning it away. */
+    native_adreno_chunk_live=NativeAdrenoChunkBudgetBytes-chunk;
+    NativeAdrenoMemory full;
+    CHECK(full.allocateChunked(chunk,36,chunk,false)==kIOReturnSuccess &&
+          native_adreno_chunk_live==NativeAdrenoChunkBudgetBytes);   /* the budget is exactly full */
+    NativeAdrenoMemory noRoom;
+    CHECK(noRoom.allocateChunked(chunk,36,chunk,false)==kIOReturnNoMemory && native_adreno_chunk_stats[4]==turned+3);
+    CHECK(!noRoom.backed() && !fixture.created && !std::strcmp(noRoom.lastFailure().stage,"chunks"));
+    CHECK(full.release()==kIOReturnSuccess && native_adreno_chunk_live==NativeAdrenoChunkBudgetBytes-2*chunk);
+    native_adreno_chunk_live=live;
+    controls+=4;
+    /* A chunked BO the connection advertises as purgeable: the two states that change nothing succeed and report NonVolatile, only
+     * Volatile and Empty are unsupported, and the BO says it is not purgeable. */
+    reset();
+    NativeAdrenoMemory pinned;
+    CHECK(pinned.allocateChunked(2*chunk,36,2*chunk,false)==kIOReturnSuccess);
+    CHECK(!pinned.purgeable() && !pinned.parkable() && !pinned.volatileBacking());
+    uint32_t previous=NativeAdrenoPurgeableVolatile;
+    CHECK(pinned.setPurgeable(NativeAdrenoPurgeableKeepCurrent,&previous)==kIOReturnSuccess &&
+          previous==NativeAdrenoPurgeableNonVolatile);
+    previous=NativeAdrenoPurgeableVolatile;
+    CHECK(pinned.setPurgeable(NativeAdrenoPurgeableNonVolatile,&previous)==kIOReturnSuccess &&
+          previous==NativeAdrenoPurgeableNonVolatile && !pinned.quarantined() && pinned.chunked());
+    CHECK(pinned.setPurgeable(NativeAdrenoPurgeableVolatile,&previous)==kIOReturnUnsupported);
+    CHECK(pinned.setPurgeable(NativeAdrenoPurgeableEmpty,&previous)==kIOReturnUnsupported);
+    CHECK(!pinned.volatileBacking() && !fixture.completed && native_adreno_chunk_live==live+2*chunk);
+    CHECK(pinned.release()==kIOReturnSuccess && native_adreno_chunk_live==live);
+    controls+=3;
     std::printf("PASS: chunked 64 KiB backing: %u controls (one span per chunk and the adjacent merge, the chunks' CPU view and "
         "zero fill, physical-span maintenance, no charge, no park or purge, the counts row, unaligned chunks counted, the silent "
-        "fallback to the page list, argument refusals below 64 KiB, four failure stages, the quarantine)\n",controls);
+        "fallback to the page list, argument refusals below 64 KiB, four failure stages, the quarantine, the live-byte bound and "
+        "its two limits falling back to the charged page list, the two no-op purgeable states on a chunked BO)\n",controls);
     return controls;
 }
 
