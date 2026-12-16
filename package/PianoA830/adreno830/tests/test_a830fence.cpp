@@ -168,16 +168,52 @@ void noMmioWhileWaiting()
     rig->publish(1);
     const uint64_t before=rig->gpu.accessCount();
     A830WaitStats s{};
-    const Clock::time_point began=Clock::now();
-    EXPECT(rig->fence.waitNs(2,40000000ull,&s)==kIOReturnTimeout);
     /* 16 ms slices up to the 40 ms deadline: the wait ran to its deadline (a timeout returns only once now >= deadline) and
      * every block ended by its slice, never by a wakeup. The elapsed figure is a LOWER bound only - a loaded host may
      * oversleep a slice past the deadline, so the wait can outlast 40 ms by any amount - and the slice count is bounded from
      * BOTH sides by the product's own constants, which no host load moves: at least one slice ran (the wait was not a single
      * look), and at most ceil(40/16)+1 = 3 slices of 16 ms can expire before the 40 ms deadline is reached. Oversleeping
-     * only ever collapses the count downwards, so the upper bound holds on a loaded host too. */
-    EXPECT(ms(Clock::now()-began)>=40 && s.slices>=1 && s.slices<=3 && s.blocks==s.slices && !s.woken);
+     * only ever collapses the count downwards, so the upper bound holds on a loaded host too.
+     * The requested deadline is asserted independently of host scheduling: the absolute deadline is passed to wait()
+     * directly, and the host double records every a830AssertWait deadline -- each one, the final partial slice included,
+     * must be at or before that deadline. A timeout armed past it (a lost final-slice clamp) fails here however the OS
+     * schedules the slices; an elapsed-time upper bound alone could not tell that apart from scheduling delay. */
+    const uint64_t deadline_abs=a830DeadlineAfterNs(40000000ull);
+    a830HostRecordWaits(true);
+    const Clock::time_point began=Clock::now();
+    EXPECT(rig->fence.wait(2,deadline_abs,&s)==kIOReturnTimeout);
+    const std::vector<uint64_t> armed=a830HostWaitDeadlines();
+    a830HostRecordWaits(false);
+    const Clock::duration elapsed=Clock::now()-began;
+    bool deadlineKept=!armed.empty();
+    for(const uint64_t until:armed)deadlineKept=deadlineKept && until<=deadline_abs;
+    std::printf("HOSTLOAD fence noMmioWhileWaiting elapsed_ms=%.2f slices=%u blocks=%u woken=%u armed=%zu deadline_kept=%d\n",
+                std::chrono::duration<double,std::milli>(elapsed).count(),s.slices,s.blocks,s.woken,armed.size(),int(deadlineKept));
+    EXPECT(ms(elapsed)>=40 && s.slices>=1 && s.slices<=3 && s.blocks==s.slices && !s.woken);
+    EXPECT(deadlineKept);
     EXPECT(rig->gpu.accessCount()==before);
+    /* The deterministic companion: a deadline shorter than one 16 ms slice makes the wait's only arm its final
+     * partial slice, which the product arms at the deadline itself -- at any host speed, because the arm is pure
+     * arithmetic, not a slept interval. The 40 ms wait above cannot guarantee an arm lands in the clamp window
+     * when the host oversleeps its slices past the deadline, so this one cannot miss a lost clamp. An attempt the
+     * host descheduled past the deadline before the first look arms nothing: retried, never passed on. */
+    bool clampSeen=false,clampKept=false;
+    for(unsigned attempt=1;attempt<=3;++attempt) {
+        A830WaitStats cs{};
+        const uint64_t clamp_deadline=a830DeadlineAfterNs(12000000);   /* below one 16 ms slice */
+        const uint64_t mmio_before=rig->gpu.accessCount();
+        a830HostRecordWaits(true);
+        const IOReturn clamp_result=rig->fence.wait(2,clamp_deadline,&cs);
+        const std::vector<uint64_t> clamp_armed=a830HostWaitDeadlines();
+        a830HostRecordWaits(false);
+        std::printf("HOSTLOAD fence clamp try=%u/3 result=%d armed=%zu\n",attempt,int(clamp_result),clamp_armed.size());
+        if(clamp_armed.empty())continue;   /* not observed: another attempt, never a pass */
+        clampSeen=true;
+        clampKept=clamp_result==kIOReturnTimeout && rig->gpu.accessCount()==mmio_before;
+        for(const uint64_t until:clamp_armed)clampKept=clampKept && until<=clamp_deadline;
+        break;   /* observed: a functional verdict, never retried away */
+    }
+    EXPECT(clampSeen && clampKept);
 }
 
 void lateWithoutInterrupt()
