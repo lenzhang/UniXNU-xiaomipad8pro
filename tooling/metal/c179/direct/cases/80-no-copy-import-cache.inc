@@ -7,9 +7,24 @@ struct Pages {
     mach_vm_address_t address = 0;
     size_t length;
 
-    explicit Pages(size_t bytes, int flags = VM_FLAGS_ANYWHERE) : length(bytes)
+    explicit Pages(size_t bytes, bool purgeable = false) : length(bytes)
     {
-        require(mach_vm_allocate(mach_task_self(), &address, length, flags) == KERN_SUCCESS, "allocate host VM range");
+        const auto task = mach_task_self();
+        if (purgeable) {
+            require(mach_vm_allocate(task, &address, length, VM_FLAGS_ANYWHERE | VM_FLAGS_PURGABLE) == KERN_SUCCESS,
+                    "allocate a purgeable VM object");
+        } else {
+            // Anonymous adjacent allocations can merge into one VM object at different offsets.
+            // Model independent image backings by giving each fixture its own named object.
+            mach_port_t entry = MACH_PORT_NULL;
+            memory_object_size_t extent = length;
+            require(mach_make_memory_entry_64(task, &extent, 0, MAP_MEM_NAMED_CREATE | VM_PROT_DEFAULT,
+                                             &entry, MACH_PORT_NULL) == KERN_SUCCESS, "create a named image backing");
+            const auto mapped = mach_vm_map(task, &address, extent, 0, VM_FLAGS_ANYWHERE, entry, 0, false,
+                                            VM_PROT_DEFAULT, VM_PROT_DEFAULT, VM_INHERIT_NONE);
+            mach_port_deallocate(task, entry);
+            require(mapped == KERN_SUCCESS && extent == length, "map the named image backing");
+        }
         *static_cast<volatile char*>(data()) = 1;
     }
     ~Pages() { if (address) mach_vm_deallocate(mach_task_self(), address, length); }
@@ -114,8 +129,11 @@ void boundsAndPurge(id<MTLDevice> device)
             touch(device, *pages[i]);
         touch(device, *pages[0]); // Promote the first entry over the second.
         touch(device, *pages[16]);
-        require(readStats().liveImports == before.liveImports + 16 &&
-                readStats().boImports == before.boImports + 17, "entry bound must unpin the LRU import");
+        const auto full = readStats();
+        printf("LRU after 17 ranges: %llu live, %u new kernel imports\n",
+               (unsigned long long)(full.liveImports - before.liveImports), full.boImports - before.boImports);
+        require(full.liveImports == before.liveImports + 16 &&
+                full.boImports == before.boImports + 17, "entry bound must unpin the LRU import");
         touch(device, *pages[0]);
         require(readStats().boImports == before.boImports + 17, "the recently used import was evicted");
         touch(device, *pages[1]);
@@ -133,7 +151,7 @@ void boundsAndPurge(id<MTLDevice> device)
         awaitUnpin(before.liveImports);
     }
     {
-        Pages purgeable(vm_page_size, VM_FLAGS_ANYWHERE | VM_FLAGS_PURGABLE);
+        Pages purgeable(vm_page_size, true);
         const auto imports = readStats().boImports;
         @autoreleasepool { import(device, purgeable); }
         require(readStats().liveImports == before.liveImports, "purgeable import stayed wired while idle");

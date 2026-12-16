@@ -68,14 +68,19 @@ public:
         if (mach_vm_purgable_control(mach_task_self(), base, VM_PURGABLE_GET_STATE, &state) != KERN_INVALID_ARGUMENT)
             return {};
 
+        // Some mappings can be named but XNU cannot reuse the exact entry (for example, a
+        // nonzero object offset). Detect those before paying for an import.
+        if (!matches(candidate, base, bytes))
+            return {};
+
         while (entries_.size() >= entryLimit || bytes > byteLimit - wiredBytes_)
             erase(std::prev(entries_.end()));
         auto memory = std::make_shared<MemoryEntry>();
         memory->port = std::exchange(candidate.port, MACH_PORT_NULL);
+        // Cache ownership covers the VM entry only. Metal deallocators run outside this lock.
         auto buffer = import(memory);
-        MemoryEntry check;
-        if (!name(check, base, bytes, memory->port) || check.port != memory->port)
-            return buffer;
+        if (!matches(*memory, base, bytes))
+            return {};
         entries_.push_front({address, length, bytes, std::move(memory), buffer, Clock::now() + idleLimit});
         wiredBytes_ += bytes;
         if (!cleanupScheduled_)
@@ -108,6 +113,12 @@ private:
         constexpr auto flags = VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_NAMED_REUSE;
         return mach_make_memory_entry_64(mach_task_self(), &extent, base, flags, &entry.port, parent) == KERN_SUCCESS &&
                entry.port && extent == bytes;
+    }
+
+    static bool matches(const MemoryEntry& entry, uintptr_t base, size_t bytes)
+    {
+        MemoryEntry current;
+        return name(current, base, bytes, entry.port) && current.port == entry.port;
     }
 
     void erase(std::list<Entry>::iterator entry)
