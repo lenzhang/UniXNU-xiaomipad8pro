@@ -27,6 +27,7 @@ patches=(
   "$lineage/bridge-0004-fold-constant-global-field-loads.patch"
   "$lineage/macos-0002-lowering-access.patch"
   "$lineage/translator-device-buffer-descriptor-range.patch"
+  "$lineage/translator-device-buffer-use-range.patch"
   "$here/air/0012-translator-Keep-fallback-function-constants-undefined.patch"
   "$here/air/0013-translator-loop-unroll-request-to-OpLoopMerge.patch"
   "$lineage/air-buffer-table-vector-offsets-installed.patch"
