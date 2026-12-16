@@ -1,0 +1,383 @@
+/* SPDX-License-Identifier: MIT */
+// Host tests for the runtime trace trigger: absent file is silent; frames=N
+// bounds the capture to N submits; match= dumps only the named draw; re-arm
+// happens only on an mtime change; an unwritable output takes the os_log
+// fallback. The trigger and output paths and the clock are injected through
+// the engine's RuntimeTrace.
+#include "DirectRenderEngine.hpp"
+#include "DirectRenderMock.hpp"
+#include "../tex/DirectTextureIO.hpp"
+
+#include <IOSurface/IOSurface.h>
+#import <Foundation/Foundation.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <sys/time.h>
+#include <unistd.h>
+
+using namespace piano::a830;
+using namespace piano::a830::render;
+
+namespace {
+
+void require(bool condition, std::string_view message)
+{
+    if (!condition)
+        throw std::runtime_error(std::string(message));
+}
+
+struct Vertex {
+    float position[4], uv[2];
+};
+const std::array quad{
+    Vertex{{-.8f, -.8f, .25f, 1}, {0, 1}},
+    Vertex{{ .8f, -.8f, .25f, 1}, {1, 1}},
+    Vertex{{-.8f,  .8f, .25f, 1}, {0, 0}},
+    Vertex{{ .8f,  .8f, .25f, 1}, {1, 0}},
+};
+const std::array<uint16_t, 6> indices{0, 1, 2, 2, 1, 3};
+
+template<class T>
+RenderBuffer buffer(DirectRenderEngine& engine, const T& value)
+{
+    auto result = engine.allocate(sizeof(value));
+    std::memcpy(result.contents().data(), &value, sizeof(value));
+    return result;
+}
+
+PipelineDescriptor pipeline(std::span<const uint8_t> bytes, std::string_view vs,
+                            std::string_view fs, rop::PixelFormat format)
+{
+    PipelineDescriptor descriptor{.vertex = {bytes, vs}, .fragment = {bytes, fs}};
+    descriptor.formats.color_formats[0] = uint32_t(format);
+    descriptor.attributes[0] = {vfd::VertexFormat::Float4, 0, 0};
+    descriptor.attributes[3] = {vfd::VertexFormat::Float2, 16, 0};
+    descriptor.layouts[0].stride = sizeof(Vertex);
+    return descriptor;
+}
+
+Attachment color(RenderBuffer bo, uint32_t pitch)
+{
+    return {.format = rop::PixelFormat::BGRA8Unorm, .load = tiler::LoadAction::Clear,
+            .store = tiler::StoreAction::Store, .backing = {.storage = {bo}, .row_pitch = pitch},
+            .clear = {0xff000000u, 0u}};
+}
+
+struct Imported {
+    RenderBuffer buffer;
+    uint32_t pitch;
+    uint64_t id;
+};
+
+Imported iosurface(DirectRenderEngine& engine, uint32_t w, uint32_t h, uint32_t format,
+                   uint32_t pixel_bytes)
+{
+    const uint32_t stride = (w * pixel_bytes + 63) & ~63u;
+    NSDictionary* properties = @{
+        (__bridge NSString*)kIOSurfaceWidth: @(w), (__bridge NSString*)kIOSurfaceHeight: @(h),
+        (__bridge NSString*)kIOSurfacePixelFormat: @(format),
+        (__bridge NSString*)kIOSurfaceBytesPerElement: @(pixel_bytes),
+        (__bridge NSString*)kIOSurfaceBytesPerRow: @(stride),
+    };
+    auto surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+    require(surface != nullptr, "create host IOSurface");
+    const bool locked = IOSurfaceLock(surface, 0, nullptr) == kIOReturnSuccess;
+    auto owner = std::shared_ptr<const void>(surface, [locked](const void* value) {
+        auto surface = (IOSurfaceRef)value;
+        if (locked)
+            IOSurfaceUnlock(surface, 0, nullptr);
+        CFRelease(surface);
+    });
+    require(locked, "lock host IOSurface");
+    auto bytes = std::span(static_cast<std::byte*>(IOSurfaceGetBaseAddress(surface)),
+                           IOSurfaceGetAllocSize(surface));
+    return {engine.import(bytes, std::move(owner), false, IOSurfaceGetID(surface)),
+            uint32_t(IOSurfaceGetBytesPerRow(surface)), IOSurfaceGetID(surface)};
+}
+
+constexpr IovaWindow render_aperture{0x100000000, 0x40000000};
+
+SharedTransport shared(std::shared_ptr<test::GraphicsMock> io)
+{
+    return {.context = io.get(),
+        .call = [](void* context, unsigned method, const void* in, size_t in_size, void* out,
+                   size_t* out_used) {
+            return static_cast<test::GraphicsMock*>(context)->call(method, in, in_size, out, out_used);
+        },
+        .map_cpu = [](void* context, unsigned token, bool coherent, uintptr_t* address,
+                      size_t* bytes) {
+            return static_cast<test::GraphicsMock*>(context)->map_cpu(token, coherent, *address, *bytes);
+        },
+        .unmap_cpu = [](void* context, unsigned token, uintptr_t address) {
+            return static_cast<test::GraphicsMock*>(context)->unmap_cpu(token, address);
+        },
+        .lifetime = std::move(io)};
+}
+
+// Advances 2 s per read so every submit-path check() clears the 1 Hz rate
+// limit; the rate limit itself is exercised by the real clock elsewhere.
+struct FakeClock {
+    uint64_t now = 0;
+    uint64_t operator()() { return now += 2'000'000'000ull; }
+};
+
+std::vector<std::string> read_lines(const std::filesystem::path& path)
+{
+    std::ifstream file(path, std::ios::binary);
+    require(bool(file), "open trace output");
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(file, line))
+        lines.push_back(line);
+    return lines;
+}
+
+size_t count_starting(const std::vector<std::string>& lines, std::string_view prefix)
+{
+    return std::ranges::count_if(lines, [&](const auto& line) {
+        return line.rfind(prefix, 0) == 0;
+    });
+}
+
+bool any_starting(const std::vector<std::string>& lines, std::string_view prefix)
+{
+    return std::ranges::any_of(lines, [&](const auto& line) {
+        return line.rfind(prefix, 0) == 0;
+    });
+}
+
+void touch_trigger(const std::filesystem::path& path, std::string_view contents)
+{
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    file << contents;
+}
+
+struct TraceFixture {
+    TraceFixture(std::span<const uint8_t> library)
+        : transport(std::make_shared<test::GraphicsMock>()), engine(transport, render_aperture),
+          output(iosurface(engine, 64, 32, present::kFourccBgra8, 4)), library(library) {}
+
+    std::shared_ptr<test::GraphicsMock> transport;
+    DirectRenderEngine engine;
+    RenderBuffer vertices = buffer(engine, quad);
+    RenderBuffer index = buffer(engine, indices);
+    Imported output;
+    std::span<const uint8_t> library;
+
+    RenderPipeline program(std::string_view vs, std::string_view fs)
+    {
+        return engine.create_render_pipeline(pipeline(library, vs, fs, rop::PixelFormat::BGRA8Unorm));
+    }
+
+    // The engine's own submit bookkeeping, mirrored from the render tests.
+    void submit(const RenderCommands& commands)
+    {
+        const auto old = transport->stats();
+        const auto fence = engine.submit(commands);
+        const auto now = transport->stats();
+        require(fence != 0 && now.submitted - old.submitted == commands.streams().size() &&
+                now.retired == now.submitted, "ABI v3 manifest submitted and retired");
+    }
+
+    // One frame's pass: clear-store BGRA output, one draw with an offset
+    // viewport and scissor and a render_area smaller than the draw's union.
+    RenderCommands offset_pass()
+    {
+        RenderPass pass{.width = 64, .height = 32, .latency_sensitive = true,
+                        .render_area = tiler::Rect{2, 2, 16, 16}};
+        pass.colors[0] = color(output.buffer, output.pitch);
+        RenderEncoder encoder(pass);
+        encoder.set_pipeline(program("quad_vs", "flat_fs"));
+        encoder.vertex().buffers[0] = {vertices};
+        encoder.state().viewport = rop::Viewport{10, 8, 32, 16};
+        encoder.state().scissor = rop::ScissorRect{10, 8, 32, 16};
+        encoder.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4,
+                      .instance_count = 1});
+        return engine.encode(encoder);
+    }
+
+    // Two draws: quad_vs+flat_fs then quad_vs+textured_fs; the textured one
+    // binds a sampled texture and its sampler.
+    RenderCommands pair_pass()
+    {
+        RenderPass pass{.width = 64, .height = 32, .latency_sensitive = true};
+        pass.colors[0] = color(output.buffer, output.pitch);
+        RenderEncoder encoder(pass);
+        encoder.set_pipeline(program("quad_vs", "flat_fs"));
+        encoder.vertex().buffers[0] = {vertices};
+        encoder.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4,
+                      .instance_count = 1});
+
+        encoder.set_pipeline(program("quad_vs", "textured_fs"));
+        encoder.vertex().buffers[0] = {vertices};
+        const auto layout = tex::TextureLayout::create({.width = 16, .height = 4});
+        const auto pixels = engine.allocate(layout.size_bytes());
+        const std::array<uint8_t, 4> texel{128, 64, 192, 255};
+        for (size_t i = 0; i < pixels.size(); i += sizeof(texel))
+            std::memcpy(pixels.contents().data() + i, texel.data(), sizeof(texel));
+        encoder.fragment().textures[0] = SampledTexture{{pixels}, layout, {}};
+        encoder.fragment().samplers[0] = tex::SamplerSpec{};
+        encoder.fragment().buffers[4] = {buffer(engine, std::array{1.f, 1.f, 1.f, .5f})};
+        encoder.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4,
+                      .instance_count = 1});
+        return engine.encode(encoder);
+    }
+};
+
+} // namespace
+
+void runtime_trace(std::span<const uint8_t> library)
+{
+    const auto dir = std::filesystem::temp_directory_path() / "piano-runtime-trace-test";
+    std::filesystem::create_directories(dir);
+    const auto trigger = dir / "trigger";
+    const auto out = dir / "out.txt";
+    std::filesystem::remove(out);
+
+    TraceFixture f(library);
+    auto clock = std::make_shared<FakeClock>();
+    f.engine.trace().set_trigger_path(trigger);
+    f.engine.trace().set_output_path(out);
+    f.engine.trace().set_clock([clock] { return (*clock)(); });
+
+    // (a) Absent trigger file: the submit path does the rate-limited stat and
+    // nothing else - no capture, no file lines, no os_log.
+    {
+        std::filesystem::remove(trigger);
+        f.submit(f.offset_pass());
+        require(f.engine.trace().captures() == 0 && f.engine.trace().file_lines() == 0 &&
+                f.engine.trace().os_log_lines() == 0 && !f.engine.trace().capturing(),
+                "absent trigger does zero work beyond the stat");
+    }
+
+    // (b) frames=2: the detecting submit is not counted, the next two frames
+    // carry a full pass dump with the caller's original load/store/mode/area
+    // and the draw viewport union, then the capture closes on capture-end.
+    {
+        touch_trigger(trigger, "frames=2\n");
+        f.submit(f.offset_pass()); // detects and arms; not itself traced
+        require(f.engine.trace().captures() == 1 && f.engine.trace().capturing(),
+                "trigger file arms a capture");
+        f.submit(f.offset_pass()); // frame 1
+        f.submit(f.offset_pass()); // frame 2, closes the capture
+        f.submit(f.offset_pass()); // one more: no re-arm on unchanged mtime
+        require(!f.engine.trace().capturing() && f.engine.trace().captures() == 1,
+                "frames=2 traces exactly two frames");
+
+        const auto lines = read_lines(out);
+        require(lines.front().rfind("capture pid=", 0) == 0 &&
+                lines.front().find("build=render:") != std::string::npos &&
+                lines.front().find("frames=2") != std::string::npos,
+                "capture header carries pid, build tag and the quota");
+        require(count_starting(lines, "pass=1 size=64x32 mode=sysmem draws=1 samples=1 layers=1") == 1,
+                "first frame pass line with sysmem mode");
+        require(count_starting(lines, "pass=2 size=64x32 mode=sysmem draws=1 samples=1 layers=1") == 1,
+                "second frame pass line");
+        require(!any_starting(lines, "pass=3 "), "quota stops after two frames");
+        const std::string backing = "backing=iosurface=" + std::to_string(f.output.id);
+        require(count_starting(lines, "pass=1 att=0 format=") == 1 &&
+                std::ranges::any_of(lines, [&](const auto& line) {
+                    return line.find("load=clear store=store") != std::string::npos &&
+                           line.find(backing) != std::string::npos;
+                }),
+                "attachment load/store and the IOSurface backing identity");
+        require(count_starting(lines, "pass=1 render_area=2,2 16x16") == 1,
+                "render_area reported verbatim");
+        require(count_starting(lines, "pass=1 vp-union=10,8 32x16") == 1,
+                "draw viewport union differs from the render_area");
+        require(count_starting(lines, "pass=1 draw=0 vp=10.00,8.00 32.00x16.00 sc=10,8 32x16") == 1,
+                "per-draw viewport and scissor origins listed");
+        require(lines.back() == "capture-end captures=1", "capture closes with its count");
+        require(f.engine.trace().file_lines() == lines.size(), "every line went to the file");
+    }
+
+    // (c) match=: only the draw whose fragment name contains the pattern gets
+    // its upload dump; the other draw is silent.
+    {
+        const auto base = f.engine.trace().captures();
+        touch_trigger(trigger, "frames=2\nmatch=textured_fs\n");
+        f.submit(f.pair_pass()); // detects and arms
+        f.submit(f.pair_pass()); // frame 1 dumps
+        f.submit(f.pair_pass()); // frame 2 dumps, closes
+        f.submit(f.pair_pass()); // no re-arm
+        require(f.engine.trace().captures() == base + 1, "match capture is one capture");
+
+        const auto lines = read_lines(out);
+        require(count_starting(lines, "draw=1 vs=quad_vs fs=textured_fs") == 2,
+                "the matching draw is announced once per traced frame");
+        require(count_starting(lines, "upload draw=1 stage=vs data") == 2 &&
+                count_starting(lines, "upload draw=1 stage=fs data") == 2,
+                "both stages of the matching draw dump their uploaded uniform data");
+        require(std::ranges::any_of(lines, [&](const auto& line) {
+            return line.rfind("upload draw=1 stage=vs data", 0) == 0 &&
+                   line.find(" 00") != std::string::npos;
+        }), "the upload dump is hex byte pairs");
+        require(count_starting(lines, "draw=1 blend att=0") == 2,
+                "blend state dumped for the matching draw");
+        require(!any_starting(lines, "draw=0") &&
+                !std::ranges::any_of(lines, [&](const auto& line) {
+                    return line.find("upload draw=0") != std::string::npos;
+                }),
+                "the non-matching draw gets no dump");
+    }
+
+    // (d) Re-arm only on an mtime change; a trigger deleted mid-capture keeps
+    // its quota.
+    {
+        const auto base = f.engine.trace().captures();
+        require(!f.engine.trace().check(), "done capture does not re-arm on the same mtime");
+        require(f.engine.trace().captures() == base, "no capture without an mtime change");
+        const timeval times[2] = {{2000, 0}, {2000, 0}};
+        require(utimes(trigger.c_str(), times) == 0, "bump trigger mtime");
+        require(f.engine.trace().check(), "mtime change re-arms a capture");
+        require(f.engine.trace().captures() == base + 1, "one touch is one capture");
+        for (int i = 0; i < 3; ++i)
+            f.engine.trace().frame(); // consume the default frames=3 quota
+        require(!f.engine.trace().capturing() && !f.engine.trace().check(),
+                "capture-end does not re-arm the same mtime");
+
+        touch_trigger(trigger, "frames=1\n"); // fresh mtime re-arms again
+        require(f.engine.trace().check() && f.engine.trace().captures() == base + 2,
+                "fresh mtime re-arms");
+        std::filesystem::remove(trigger); // deleted while the capture is active
+        f.submit(f.offset_pass());         // frame consumes the quota anyway
+        require(f.engine.trace().captures() == base + 2, "a deleted trigger never cancels a quota");
+        const auto lines = read_lines(out);
+        require(std::ranges::any_of(lines, [&](const auto& line) {
+            return line.find("frames=1") != std::string::npos;
+        }), "the re-armed capture is logged");
+    }
+
+    // (e) Unwritable output path: every line goes to os_log and the first
+    // os_log line says so.
+    {
+        const auto file_before = f.engine.trace().file_lines();
+        const auto log_before = f.engine.trace().os_log_lines();
+        f.engine.trace().set_output_path("/dev/zero/x"); // ENOTDIR
+        touch_trigger(trigger, "frames=1\n");
+        f.submit(f.offset_pass()); // detects, arms, header through os_log
+        require(f.engine.trace().output_open_failed(), "unwritable output takes the fallback");
+        require(f.engine.trace().last_log_line().find("os-log-fallback") != std::string::npos &&
+                f.engine.trace().last_log_line().find("open-failed=errno=") != std::string::npos,
+                "the first fallback line announces the open failure");
+        f.submit(f.offset_pass()); // frame 1: pass dump through os_log, capture ends
+        require(f.engine.trace().file_lines() == file_before, "fallback writes no file lines");
+        require(f.engine.trace().os_log_lines() == log_before + 7,
+                "header plus one full pass dump plus capture-end through os_log");
+        require(f.engine.trace().last_log_line() ==
+                    "capture-end captures=" + std::to_string(f.engine.trace().captures()),
+                "the fallback stream ends the capture like the file stream");
+        f.engine.trace().set_output_path(out);
+        f.engine.trace().set_clock(nullptr);
+    }
+
+    std::filesystem::remove(trigger);
+    std::filesystem::remove(out);
+}
