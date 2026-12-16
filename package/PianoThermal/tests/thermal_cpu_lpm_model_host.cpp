@@ -227,15 +227,17 @@ struct CpuLadder {
     CHECK(gpu.skinValid);
     return gpu.skinCap;
   };
+  // gpu-gmu13 (2026-12-16): with no skin band the GPU tops at 13 (1050 MHz, Android's devfreq max), so the no-band rows
+  // read 13 (the docked 35 C band is also 13 now; the 45 C / 9 / 6 boundaries still discriminate).
   gpu.skinTable = 1;
-  CHECK(capAt(34999) == 14 && capAt(35000) == 13 && capAt(44999) == 13 && capAt(45000) == 12);
+  CHECK(capAt(34999) == 13 && capAt(35000) == 13 && capAt(44999) == 13 && capAt(45000) == 12);
   CHECK(capAt(43000) == 12 && capAt(44999) == 12 && capAt(42999) == 13 && capAt(44999) == 13);
-  CHECK(capAt(33000) == 13 && capAt(32999) == 14);
+  CHECK(capAt(33000) == 13 && capAt(32999) == 13);
   gpu.skinTable = 0;
-  CHECK(capAt(24999) == 13 && capAt(22999) == 14);  // the mobile latch tracks samples while docked
-  CHECK(capAt(24999) == 14 && capAt(25000) == 13 && capAt(45000) == 9);
+  CHECK(capAt(24999) == 13 && capAt(22999) == 13);  // the mobile latch tracks samples while docked
+  CHECK(capAt(24999) == 13 && capAt(25000) == 13 && capAt(45000) == 9);
   CHECK(capAt(42000) == 9 && capAt(44999) == 9 && capAt(41999) == 13);
-  CHECK(capAt(23000) == 13 && capAt(22999) == 14);
+  CHECK(capAt(23000) == 13 && capAt(22999) == 13);
   gpu.skinTable = 1;
   CHECK(capAt(55000) == 6);
   gpu.skinTick(nullptr);
