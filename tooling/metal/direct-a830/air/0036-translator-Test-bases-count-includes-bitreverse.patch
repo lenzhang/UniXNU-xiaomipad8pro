@@ -1,0 +1,13 @@
+diff --git a/crates/metal2vulkan-air/src/intrinsics/tests.rs b/crates/metal2vulkan-air/src/intrinsics/tests.rs
+index 7416897..e1571b9 100644
+--- a/crates/metal2vulkan-air/src/intrinsics/tests.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/tests.rs
+@@ -926,7 +926,7 @@ fn markers_are_dropped() {
+         );
+     }
+     let bases: Vec<&str> = BASES.iter().map(|(n, _)| *n).collect();
+-    assert_eq!(bases.len(), 31);
++    assert_eq!(bases.len(), 32);
+ }
+ 
+ #[test]

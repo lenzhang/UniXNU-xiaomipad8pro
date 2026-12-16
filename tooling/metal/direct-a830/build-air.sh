@@ -38,6 +38,17 @@ patches=(
   "$here/air/0032-translator-air-inline-asm.patch"
   "$here/air/0033-wave3-independent-function-handles.patch"
   "$here/air/0034-macos-0003-gmark-deferred.patch"
+  # S47 01-fix-translator-cargo-red-1216: three test/data companions for applied behaviour patches.
+  # 0035 is the bless the line never ran: the raster-order patch compiled fetch_ordered on
+  # swiftshader where the table held a refusal, and 0013's DontUnroll LoopControl moved every
+  # atomics cell -- output changed under an unchanged key, the bump covered by the SEMANTICS_VERSION
+  # 1938 sed below; the patch is the ignored bless test's own output on this lane. 0036 carries
+  # bridge-0008's BASES count 31->32 (bitreverse); the fork line keeps that hunk in
+  # recover-c178.patch, which this line does not stage. 0037 adds fork-0015's unattached_reads to
+  # the encoding test's strip list. Test code and test data only: the library bytes are unchanged.
+  "$here/air/0035-translator-bless-golden-hashes-after-raster-order-and-loop-unroll.patch"
+  "$here/air/0036-translator-Test-bases-count-includes-bitreverse.patch"
+  "$here/air/0037-translator-Test-inputs-encoding-strips-unattached-reads.patch"
   # S47 01-fix-lineage-test-hunks-1216: 0010's test companion. The fork recipe git-am's 0010 and
   # 0011 together; the Direct line carried only the behaviour patch, leaving the two canon tests
   # expecting the typed FunctionConstantIndex error the `continue` replaced.
