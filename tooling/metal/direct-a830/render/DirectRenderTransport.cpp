@@ -184,6 +184,42 @@ void Memory::release(uint64_t address, uint64_t length)
         free_ranges.erase(next);
 }
 
+bool Memory::free_bo(const BoRelease& bo)
+{
+    try {
+        if (transport->send(NativeAdrenoMethodBoFree, NativeAdrenoAbiBoFree{bo.handle}) != kIOReturnSuccess)
+            return false;
+    } catch (...) {
+        return false;
+    }
+    if (bo.imported)
+        release_import(bo.bytes);
+    try {
+        release(bo.address, bo.bytes);
+    } catch (...) {
+        // The handle is gone even if we cannot return its range to the allocator.
+    }
+    return true;
+}
+
+void Memory::defer_frees(std::list<BoRelease>& frees)
+{
+    std::lock_guard lock(mutex);
+    deferred_frees.splice(deferred_frees.end(), frees);
+}
+
+void Memory::retry_frees()
+{
+    std::list<BoRelease> frees;
+    {
+        std::lock_guard lock(mutex);
+        frees.splice(frees.end(), deferred_frees);
+    }
+    frees.remove_if([this](const BoRelease& bo) { return free_bo(bo); });
+    if (!frees.empty())
+        defer_frees(frees);
+}
+
 Allocation::~Allocation()
 {
     try {
@@ -193,14 +229,16 @@ Allocation::~Allocation()
                 io.unmap_cpu(token, reinterpret_cast<uintptr_t>(cpu));
             io.send(NativeAdrenoMethodBoCpuUnmap, NativeAdrenoAbiBoCpuUnmap{handle, token, 0});
         }
-        if (handle && io.send(NativeAdrenoMethodBoFree, NativeAdrenoAbiBoFree{handle}) != kIOReturnSuccess)
-            return; // An unsuccessful free must never make the IOVA reusable.
-        if (handle && imported)
-            release_import(mapped);
-        if (address)
+        if (!handle && address)
             memory->release(address - (host ? host->head : 0), mapped);
     } catch (...) {
         // A failed cleanup must not make a possibly live mapping reusable.
+    }
+    if (handle) {
+        auto& bo = deferred_free.front();
+        bo = {handle, address - (host ? host->head : 0), mapped, imported};
+        if (!memory->free_bo(bo))
+            memory->defer_frees(deferred_free);
     }
 }
 
@@ -228,6 +266,7 @@ std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte
 
     auto bo = std::make_shared<Allocation>();
     bo->memory = memory;
+    bo->deferred_free.emplace_back();
     bo->owner = std::move(owner);
     bo->mapped = mapped;
     bo->length = count;
@@ -493,15 +532,13 @@ IOReturn Device::wait_pending(PendingSubmission& retired, uint64_t timeout_ns)
         lose();
         throw;
     }
-    // kIOReturnNotResponding is the kext's device-lost answer: its reset dropped
-    // this job, so the fence is resolved with an error instead of staying
-    // unretired. The connection outlives the loss and the kext revives it, so
-    // latching the queue here would leave the caller unable to draw again.
-    const bool dropped = status == NativeAdrenoAbiFenceDiscarded || status == kIOReturnNotResponding;
+    // The loss gate can answer before the reset records this fence's outcome.
+    // Keep the submission until a wait reports its completion or exact discard.
+    const bool dropped = status == NativeAdrenoAbiFenceDiscarded;
     if (status == kIOReturnSuccess) {
         __asm__ volatile("dmb osh" ::: "memory");
         flush_imports(pending.commands->chunks[pending.chunk], true);
-    } else if (!dropped && status != kIOReturnTimeout) {
+    } else if (!dropped && status != kIOReturnTimeout && status != kIOReturnNotResponding) {
         lose();
     }
     if (status == kIOReturnSuccess || dropped)
@@ -519,6 +556,7 @@ void Device::resync_pending(PendingSubmission& retired)
         if (status != NativeAdrenoAbiFenceDiscarded)
             check(status, "PianoA830 render WaitFence");
     }
+    memory->retry_frees();
 }
 
 uint64_t Device::surface_generation(const Allocation& allocation)
