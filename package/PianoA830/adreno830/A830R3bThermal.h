@@ -25,6 +25,12 @@ struct A830R3bThermal {
      * Android's held level, is the opt-in. machdep.piano_gpu_soft_floor_level sets it (1..14):
      * a step <= top < stop means no soft down-steps at all, the caps still come from skinCap/boardCap/hard (the exits are raw). */
     uint8_t stopLevel=3;
+    /* gpu-gmu13 (2026-12-16, REA-gmu14-android-ramp): the android path's top with no skin band active is GMU 13 = 1050 MHz,
+     * Android's devfreq max_freq on this unit (1100 MHz is in the OPP table but never an operating level there: 0 samples over
+     * 5 GB 7.1 Android runs). The S43 cool-die bursts at 1100 MHz rose 15-30 C/s into the 100 C exit (raw 100.4 / 102.7 C); at
+     * 1050 the closed-loop model keeps both under 100 C. Skin bands, XO, the soft ladder, the OPP table (fullopp) and the hard
+     * exits are unchanged; A830Qualification::setNoBandTop (1..14) sets it. */
+    uint8_t noBandTop=13;
     bool boardCap=false,ready=false,healthy=false,halt=false;
     bool gpuUsable=false,boardUsable=false,leaseOk=false;   /* gpu-thermal-latch: healthy's three inputs of the last round */
     int32_t raw=0,filter16=0,trendRef=0,peaks[8]={};
@@ -92,7 +98,7 @@ struct A830R3bThermal {
     uint8_t bandLevel() const {
         const SkinBand *rows=skinTable==3?DockedEnvelope:skinTable==2?Envelope:Docked;
         const uint8_t index=activeBand();
-        const uint8_t cap=index?rows[index-1].level:14;
+        const uint8_t cap=index?rows[index-1].level:noBandTop;
         return previousBand && previousRows()[previousBand-1].level<cap?previousRows()[previousBand-1].level:cap;
     }
     template<unsigned N>
@@ -141,7 +147,7 @@ struct A830R3bThermal {
         if(skinTable>=1) {   /* the docked table or the envelope: the band's level, XO on top */
             skinCap=bandLevel();
             if(xoHot && skinCap>Skin45Level)skinCap=Skin45Level;
-        } else skinCap=skin45 || xoHot?Skin45Level:skin25?Skin25Level:14;
+        } else skinCap=skin45 || xoHot?Skin45Level:skin25?(Skin25Level<noBandTop?Skin25Level:noBandTop):noBandTop;
         // Each valid input can tighten the cap. Release requires both inputs.
         if(!skinValid) {
             const uint8_t fault=skinTable==2?EnvelopeFaultLevel:Skin45Level;

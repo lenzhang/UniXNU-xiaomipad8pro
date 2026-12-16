@@ -56,6 +56,9 @@ public:
      * whatever this says. */
     void setSoftFloorLevel(uint8_t level) {thermal_.stopLevel=level<1?1:(level>TopMaxFull?TopMaxFull:level);}
     uint8_t softFloorLevel() const {return thermal_.stopLevel;}
+    /* gpu-gmu13 (2026-12-16): the android path's no-skin-band top (A830R3bThermal::noBandTop, default 13 = 1050 MHz). */
+    void setNoBandTop(uint8_t level) {thermal_.noBandTop=level<1?1:(level>TopMaxFull?TopMaxFull:level);}
+    uint8_t noBandTop() const {return thermal_.noBandTop;}
     bool isFullopp() const {return fullopp_;}
     uint64_t skinSnapshot() const {return thermal_.publishedSkin();}
     /* Daily mode (pagani-gpu-daily=1, gpu/daily1): the same guard as the daily frequency policy. The permit arms itself once the

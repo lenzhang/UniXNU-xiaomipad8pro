@@ -90,6 +90,9 @@ static void bootFull(uint8_t top=14,uint32_t mhz=1100) {
     /* The default stop is 3 (2026-12-16: stop 13 cost GB RAW -30 % on pad2); these cases were written for the 1050 MHz stop,
      * so they set it the way machdep.piano_gpu_soft_floor_level=13 would. */
     CHECK(qual.softFloorLevel()==3);qual.setSoftFloorLevel(13);
+    /* gpu-gmu13 (2026-12-16): the default no-band top is 13 (1050 MHz, Android's max); these cases were written for the
+     * 1100 MHz top, so they set it the way setNoBandTop(14) would. gmu13DefaultTop() pins the default. */
+    CHECK(qual.noBandTop()==13);qual.setNoBandTop(14);
     A830DcvsConfig c;c.qualification607=true;c.qualificationR3b=true;c.maxLevel=top;c.maxMhz=mhz;c.maxGiven=true;c.acd=true;
     c.sustainKhz=0;c.initialLevel=1;c.initialBus=2;A830DcvsOps o=gDcvsOps;
     o.qualificationFault=voteFault;o.qualificationService=lease;o.qualificationSample=sample;o.qualificationThermal=snapshot;
@@ -880,6 +883,49 @@ static void closedLoopS43() {
     run(575.0,518.0,"GB1");
     run(598.0,541.0,"GB2");
 }
+/* gpu-gmu13 (2026-12-16, REA-gmu14-android-ramp): the default no-band top is GMU 13 = 1050 MHz, Android's devfreq max on
+ * this unit. (1) A cool climb still steps through every intermediate level (the daily gate's stepped curve) and settles at
+ * 13, never 14, on every skin table. (2) Skin bands below 13 and the fault cap are unchanged. (3) Both S43 cool-die bursts
+ * (575 / 598 deci start, full RAW) through the hot-exit model at the 13 top: no 100 C exit. */
+static void gmu13DefaultTop() {
+    const piano_skin_temps cool=skinOf(20000);
+    bootFull();qual.setNoBandTop(13);   // the production default (bootFull pins it before the legacy cases raise it)
+    openB();
+    bool seen[15]={};
+    for(int i=0;i<300;++i) {driveF(1,740,&cool);seen[dcvs.level()<15?dcvs.level():0]=true;}
+    for(int l=4;l<=13;++l)CHECK(seen[l]);   // the stepped curve: every level from 389 to 1050 MHz
+    // the ladder's own step still tops at the qualified top (14); the skin side caps the effective level at 13
+    CHECK(!seen[14] && dcvs.level()==13 && dcvs.ceiling()==13 && qual.thermal().skinCap==13 && !qual.reason());
+    CHECK(power.qualificationCap()==13);
+    for(uint8_t t=1;t<=3;++t) {
+        qual.thermal().skinTable=t;driveF(30,740,&cool);
+        CHECK(qual.thermal().skinCap==13 && dcvs.level()==13);
+    }
+    qual.thermal().skinTable=0;
+    piano_skin_temps k=skinOf(45000);driveF(3,740,&k);CHECK(qual.thermal().skinCap==9 && dcvs.level()==9);
+    k=skinOf(20000);driveF(60,740,&k);CHECK(qual.thermal().skinCap==13 && dcvs.level()==13);
+    driveF(3,740,nullptr);CHECK(qual.thermal().skinCap==9 && qual.thermal().cause==A830R3bThermal::CauseSkinUnknown);
+    qual.setNoBandTop(15);CHECK(qual.noBandTop()==14);qual.setNoBandTop(0);CHECK(qual.noBandTop()==1);
+    // (3) the S43 bursts closed-loop at the 13 top (the hot-exit model: Ta 48.0 C, tau_h 4.7 s, tau_c 3.0 s, rise 62.0 C at
+    // 1100 MHz scaled by (MHz/1100)^2) - full RAW for 90 s from each logged cold start: no exit, the soft ladder holds it
+    static const double mhz[15]={0,160,222,342,403,464,535,607,665,734,812,900,967,1050,1100};
+    const double ta=480.0,tauH=4.7,tauC=3.0,rise14=620.0;
+    for(const double start:{575.0,598.0}) {
+        bootFull();qual.setNoBandTop(13);qual.setSoftFloorLevel(3);openB();driveF(240,740,&cool);
+        CHECK(dcvs.level()==13 && !qual.reason());
+        double T=start,peak=0;int exits=0;
+        for(int i=0;i<900;++i) {
+            const int lvl=dcvs.level();
+            const double r=mhz[lvl]/mhz[14],teq=ta+1.0*rise14*r*r;
+            T+=(teq-T)*0.1/(teq>T?tauH:tauC);
+            const int deci=int(T+0.5);peak=peak>deci?peak:deci;
+            driveFf(1,deci,&cool);
+            if(qual.reason()==A830QualGpuHot) {++exits;break;}
+        }
+        std::printf("  gmu13 S43 burst from %.0f: peak %.0f deci, exits %d\n",start,peak,exits);
+        CHECK(exits==0 && peak<1000);
+    }
+}
 /* gpu-hot-release: the sensor exit keeps its own deep dwell on the android path too - no shortening for a sensor fault:
  * 30 s of healthy cool readings (under every hard exit), one invalid round restarts it, and the release restarts the
  * ladder at the floor (3) with no relTop cap (the fast release is the GpuHot reason's alone). */
@@ -1070,7 +1116,7 @@ int A830_R3B_ENTRY() {
     auto slow=board(10);slow.period_ms=10000;
     tickB(450,100000000,slow);
     CHECK(qual.reason()==A830QualSensor && !power.qualificationBlocked());
-    pureBoundaries();topLevels();androidProfile();dockedProfile();envelopeProfile();softLadderIgnoresTransientRawSpikeAndConverges();bindNames();stepsAndBoard();failuresB();gpuhotRelease();gpuHotReleaseFast();gpuHotSensorRelease();closedLoopS43();residencyBudget();
+    pureBoundaries();topLevels();androidProfile();dockedProfile();envelopeProfile();softLadderIgnoresTransientRawSpikeAndConverges();bindNames();stepsAndBoard();failuresB();gpuhotRelease();gpuHotReleaseFast();gpuHotSensorRelease();closedLoopS43();gmu13DefaultTop();residencyBudget();
 #ifdef ADRENO830_MACOS
     leaseAcrossSuspend();
     leaseAcrossSystemSleep();
