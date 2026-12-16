@@ -183,7 +183,11 @@ static void cancellationUnderPressure()
     OK(fixture.created==12 && fixture.released==12);
     clean();
 }
-/* The micro-benchmark: BoAlloc's allocation path (descriptor, wiring, physical walk, view) at 1 us of wiring per 4 KiB page. */
+/* The micro-benchmark: BoAlloc's allocation path (descriptor, wiring, physical walk, view) at 1 us of wiring per 4 KiB page.
+ * Its split-vs-serial ratio is PRINTED and never asserted: on a host whose cores are oversubscribed the two modes compete
+ * for the same run queue, so the ratio measures the host, not the wiring (measured 1.19x for 64 MiB at a load average of
+ * 29 on 18 cores, where a quiet host shows ~4x). That parallel wiring happens at all is proved separately, by
+ * parallelWiring()'s high-water mark, which holds whatever the load. */
 static void bench(unsigned ns)
 {
     fixture.mode=ScatterUnlessContiguous;fixture.prepare_ns_per_page=ns;
@@ -205,11 +209,43 @@ static void bench(unsigned ns)
             ms[mode]=best;
         }
         const double pages=double(bytes/4096);
-        std::printf("BENCH wiring %u ns/page, %4zu MiB: serial %.2f ms (%.3f us/page), 3 workers + caller %.2f ms (%.3f us/page), %.2fx\n",ns,
+        std::printf("BENCH wiring %u ns/page, %4zu MiB: serial %.2f ms (%.3f us/page), 3 workers + caller %.2f ms (%.3f us/page), %.2fx "
+            "(informational only: the ratio is the host's load, not the wiring)\n",ns,
             bytes>>20,ms[0],1000*ms[0]/pages,ms[1],1000*ms[1]/pages,ms[0]/ms[1]);
-        if(ns && bytes>=(size_t(16)<<20))CHECK(ms[0]/ms[1]>=1.8);   /* the parts are wired at the same time */
     }
     fixture.prepare_ns_per_page=0;
+    clean();
+}
+
+/* Parallel wiring observed directly, with no wall-clock figure in it: the high-water mark of prepare() calls live at the
+ * same instant. The fixture's hook runs INSIDE prepare() (NativeAdrenoMemory's wireOne drops the batch lock around it), so
+ * a thread inside the hook is still wiring its part; it yields until a second thread arrives, or until its generous
+ * rendezvous window closes. A BO whose parts were wired one after another never sees a second thread and the mark stays 1.
+ * The window bounds the wait only, never the assertion: the mark is. */
+static std::atomic<unsigned> preparing,prepareHigh;
+static IOReturn parallelProbe(size_t)
+{
+    const unsigned now=++preparing;
+    unsigned peak=prepareHigh.load();
+    while(now>peak && !prepareHigh.compare_exchange_weak(peak,now)) {}
+    const double deadline=nowMs()+5000;
+    while(preparing<2 && prepareHigh.load()<2 && nowMs()<deadline)std::this_thread::yield();
+    --preparing;
+    return kIOReturnSuccess;
+}
+static void parallelWiring()
+{
+    fixture.mode=ScatterUnlessContiguous;
+    fixture.prepare_ns_per_page=1000;   /* the tablet's wiring cost: the parts overlap only while they are actually wiring */
+    fixture.prepare_hook=parallelProbe;
+    native_adreno_wire_workers=3;
+    preparing=0;prepareHigh=0;
+    {
+        NativeAdrenoMemory m;
+        OK(!m.allocateUser(4u<<20,40,4u<<20,true) && m.partCount()==4 && spansCover(m));
+        OK(!m.release());
+    }
+    OK(preparing==0 && prepareHigh>=2);   /* two of the four parts were wiring at the same instant */
     clean();
 }
 
@@ -218,6 +254,7 @@ int main(int argc,char **argv)
     cancellationUnderPressure();
     layouts();
     const unsigned both=together();
+    parallelWiring();
     const bool full=argc>1 && !strcmp(argv[1],"--bench");
     bench(0);      /* our own path alone: descriptors, the physical walk, the view */
     bench(1000);   /* with the tablet's wiring cost */
@@ -225,6 +262,7 @@ int main(int argc,char **argv)
     std::printf("PASS: split user BOs (GPU-PAGED P1b): %u checks: no workers = one named entry; >= 1 MiB in up to workers+1 parts on 64 KiB "
         "boundaries, spans in order over every byte, one IOMultiMemoryDescriptor view holding every part, released whole; a failed part "
         "fails the BO and leaves nothing; close under memory pressure drains started parts and skips the rest; "
-        "%u BOs from 4 threads at once; at 1 us per page 16 and 64 MiB wire >= 1.8x faster split\n",checks,both);
+        "%u BOs from 4 threads at once; two parts' prepare() live at the same instant (a high-water mark, load-independent); "
+        "the bench's split/serial ratio is printed, never asserted\n",checks,both);
     return 0;
 }
