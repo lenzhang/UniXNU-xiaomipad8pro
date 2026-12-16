@@ -667,6 +667,17 @@ void unroll_count(const char* air_path, bool print)
         std::vector<LoopRegion> regions;
     };
     std::vector<Variant> variants;
+    const auto extra_variant = [&](const std::vector<uint8_t>& bytes, const char* entry, bool dump) {
+        Result result;
+        char error[2048]{};
+        if (piano_direct_translate_air(bytes.data(), bytes.size(), entry, local, false, nullptr, 0,
+                                      consume, &result, error, sizeof(error)))
+            throw std::runtime_error(result.error ? result.error : error);
+        Variant variant;
+        variant.program = disassemble(result.shader.code, dump, &variant.labels);
+        variant.regions = back_edge_regions(variant.program, variant.labels);
+        return variant;
+    };
     for (const char* entry : {"unroll_count4_scan", "unroll_count3_scan", "unroll_plain_scan",
                               "unroll_mutable_bound_scan"}) {
         Result result;
@@ -750,6 +761,36 @@ void unroll_count(const char* air_path, bool print)
     REQUIRE(plain.regions.size() == 1);
     REQUIRE(plain.regions[0].isams == 1);
 
+    // (d) A clone compare with a live user besides the exit branch is not
+    // deleted: the test survives (guard + three clones = four exits).
+    const Variant& live = extra_variant(air, "unroll_live_pred_scan", print);
+    REQUIRE(live.regions.size() == 2);
+    const LoopRegion* live_main = nullptr;
+    for (const auto& region : live.regions)
+        if (region.isams == 4)
+            live_main = &region;
+    REQUIRE(live_main);
+    REQUIRE(saturating_guard(live.program, 96));
+    const auto live_census = branch_census(live.program, *live_main, live.labels);
+    REQUIRE(live_census.backward == 1);
+    REQUIRE(live_census.exit == 4);
+
+    // (c) An unrelated constant add on the induction ahead of the real one in
+    // the tail must not supply the stride: the phi's loop-carried source is
+    // `i + 64`, so the guard subtracts 3 * 64 = 192 and the clones -- which
+    // step by 64 -- are proven in bounds and carry no test.
+    const Variant& tail = extra_variant(air, "unroll_tail_stride_scan", print);
+    REQUIRE(tail.regions.size() == 2);
+    const LoopRegion* tail_main = nullptr;
+    for (const auto& region : tail.regions)
+        if (region.isams == 4)
+            tail_main = &region;
+    REQUIRE(tail_main);
+    REQUIRE(saturating_guard(tail.program, 192));
+    const auto tail_census = branch_census(tail.program, *tail_main, tail.labels);
+    REQUIRE(tail_census.backward == 1);
+    REQUIRE(tail_census.exit == 1);
+
     wrap_enumeration();
 
     using namespace piano::a830;
@@ -757,16 +798,18 @@ void unroll_count(const char* air_path, bool print)
     const auto bytes = std::span<const std::byte>(reinterpret_cast<const std::byte*>(air.data()),
                                                   air.size());
     for (const char* entry : {"unroll_count4_scan", "unroll_count3_scan", "unroll_plain_scan",
-                              "unroll_mutable_bound_scan"}) {
+                              "unroll_mutable_bound_scan", "unroll_tail_stride_scan",
+                              "unroll_live_pred_scan"}) {
         const auto pipeline = engine.compile_air(bytes, entry, {32, 1, 1});
         std::vector<Binding> args;
-        for (unsigned index = 0; index < 3; ++index)
+        for (unsigned index = 0; index < 4; ++index)
             args.push_back({index, engine.allocate(4096), 0, 4096});
         REQUIRE(engine.wait(engine.dispatch(pipeline, args, {1, 1, 1})));
     }
     std::cout << "unroll-count: main loops " << four_main->isams << "/" << three_main->isams
               << " load groups with saturating guards; cloned tests removed where proven"
-              << " (x4/x3 exits=1), kept for the mutable bound (exits=4); mock dispatch retired\n";
+              << " (x4/x3 exits=1), kept for the mutable bound (exits=4) and for a compare"
+              << " with a live user (exits=" << live_census.exit << "); mock dispatch retired\n";
 }
 
 // ---- closed-form model of nir_lower_idiv's 32-bit division sequences ----
