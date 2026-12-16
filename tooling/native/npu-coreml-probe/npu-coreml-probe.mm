@@ -33,6 +33,25 @@
 // (VNRecognizeTextRequest), classify (VNClassifyImageRequest), person-balanced and person-accurate
 // (VNGeneratePersonSegmentationRequest).
 //
+// `--mps-device` implements steps 1+2 of the REA's read-only tablet read set (REA-coreml-gpu-fail.md,
+// 2026-12-16): what the default MTLDevice answers to the MPS device gates. On the pad the device is
+// NAMDirectDevice; the host's Apple GPU answers as the control. One line per fact, in this order:
+//   mps failure reporting = ...                the ambient MTL_DEBUG_LAYER state (the probe does not
+//                                             force the validation layer on: it would wrap the device)
+//   mps MTLReportFailureTypeEnabled symbol = present|absent   the private symbol's visibility
+//   mps class = ...                            NSStringFromClass([MTLCreateSystemDefaultDevice() class])
+//   mps MPSSupportsMTLDevice = 0|1             the gate itself (== MPSDevice::GetMPSDevice != nil)
+//   mps supportsFamily[<f>] = 0|1              f = 1001..1011, 3001..3003, 5001
+//   mps gpuCoreCount responds = 0|1, then mps gpuCoreCount = <n> or unavailable (no selector)
+//   mps maxComputeThreadgroupMemory / maxTextureLayers / maxThreadgroupMemoryLength = <n>|unavailable
+//   mps name = ...   /   mps isLowPower = 0|1
+//   mps <supportsX> = responds=0|1, value=<0|1|unavailable>   the 17 private supports* SPIs, in the
+//                                             capture's query order (05-log-stream.txt:101-117)
+//   mps MPSMatrixMultiplication = nil|non-nil  the 4x4 init of read-set step 2 (alpha 1, beta 0)
+//   mps MPSCNNConvolution = nil|non-nil        a tiny 1x1 descriptor via initWithDevice:weights:
+// A missing selector never crashes: every private query is guarded by respondsToSelector: and called
+// through objc_msgSend only when the device answers it.
+//
 // Usage: npu-coreml-probe [--model PATH.mlmodelc] [--predictions N] [--htp-roundtrips N]
 //   --model           a compiled Core ML model directory; omit it to print only the device and sysctl lines
 //   --predictions     predictions per compute-unit run (default 500)
@@ -42,10 +61,13 @@
 //                     time (three lines of large dark text on a light background + one high-contrast
 //                     solid disc on a plain background; nothing is downloaded and no photo is committed)
 //   --vision-runs     timed runs per request per device choice after the warm-up (default 5)
+//        npu-coreml-probe --mps-device
 // Built by build.sh (arm64e, host SDK); the FastRPC port's C sources compile in beside this file, so the
 // probe carries no dylib dependency. The binary, the model and the compiled model are never committed.
 #import <Foundation/Foundation.h>
 #import <CoreML/CoreML.h>
+#import <Metal/Metal.h>
+#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #import <Vision/Vision.h>
 #import <CoreText/CoreText.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -56,8 +78,10 @@
 #include <cdsprpc_darwin.h>
 #include <hello_module.h>
 #include <IOKit/IOKitLib.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <mach/mach_time.h>
+#include <objc/message.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
@@ -598,17 +622,173 @@ static void runVisionMode(NSString *imagePath, NSInteger runs) {
     CGImageRelease(image);
 }
 
+// ---- --mps-device mode (REA 2026-12-16 read set steps 1+2: the MPS device gates on the installed
+// device; the host's Apple GPU answers as the control, the pad's NAMDirectDevice is the subject) ----
+
+// Guarded queries for selectors that may not exist on the device (private SPI on some devices):
+// never crash, answer "unavailable" instead.
+static BOOL queryBoolAnswer(id obj, SEL sel, BOOL *out) {
+    if (![obj respondsToSelector:sel]) return NO;
+    *out = ((BOOL (*)(id, SEL))objc_msgSend)(obj, sel);
+    return YES;
+}
+
+static BOOL queryUnsignedAnswer(id obj, SEL sel, NSUInteger *out) {
+    if (![obj respondsToSelector:sel]) return NO;
+    *out = ((NSUInteger (*)(id, SEL))objc_msgSend)(obj, sel);
+    return YES;
+}
+
+// MTLReportFailureTypeEnabled (REA section 4) gates MPS's nil-return diagnostics. There is no public
+// setter for it - the symbol is private (the dlsym below only checks that it is visible in this
+// process). The one public lever is MTL_DEBUG_LAYER, the Metal API validation layer, but it wraps the
+// device (class becomes MTLDebugDevice) and hides private selectors like gpuCoreCount, which would
+// distort the very device-gate readings this mode exists to take. So the probe does NOT force it on:
+// it reports the ambient state and leaves the opt-in (MTL_DEBUG_LAYER=1) to the caller, who wants the
+// failure reason printed at the cost of a wrapped device.
+static void reportFailureReporting(void) {
+    const char *layer = getenv("MTL_DEBUG_LAYER");
+    if (layer)
+        printf("mps failure reporting = MTL_DEBUG_LAYER=%s (set in the environment; 1 wraps the device)\n", layer);
+    else
+        printf("mps failure reporting = MTL_DEBUG_LAYER not set (validation off; no public setter for MTLReportFailureTypeEnabled)\n");
+    printf("mps MTLReportFailureTypeEnabled symbol = %s\n",
+           dlsym(RTLD_DEFAULT, "MTLReportFailureTypeEnabled") ? "present" : "absent");
+}
+
+// The tiny 1x1 convolution data source: the modern initWithDevice:weights: path is the one Espresso
+// itself takes (REA section 2, island 0x1a0002280). One input channel, one output channel, floats.
+@interface ProbeConvDataSource : NSObject <MPSCNNConvolutionDataSource>
+@end
+
+@implementation ProbeConvDataSource {
+    MPSCNNConvolutionDescriptor *_descriptor;
+    float _weights[1];
+    float _bias[1];
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _descriptor = [[MPSCNNConvolutionDescriptor alloc] init];
+        _descriptor.kernelWidth = 1;
+        _descriptor.kernelHeight = 1;
+        _descriptor.inputFeatureChannels = 1;
+        _descriptor.outputFeatureChannels = 1;
+        _descriptor.strideInPixelsX = 1;
+        _descriptor.strideInPixelsY = 1;
+        _weights[0] = 0.5f;
+        _bias[0] = 0.0f;
+    }
+    return self;
+}
+
+- (MPSDataType)dataType { return MPSDataTypeFloat32; }
+- (MPSCNNConvolutionDescriptor *)descriptor { return _descriptor; }
+- (void *)weights { return _weights; }
+- (float *)biasTerms { return _bias; }
+- (BOOL)load { return YES; }
+- (void)purge {}
+- (NSString *)label { return @"mps-device-probe"; }
+- (id)copyWithZone:(NSZone *)zone { return self; }
+
+@end
+
+// The 17 private supports* SPIs, in the capture's query order (05-log-stream.txt:101-117).
+static const char *kPrivateSupportSelectors[] = {
+    "supportsArrayOfTextures",
+    "supportsQuadShufflesAndBroadcast",
+    "supportsSIMDShufflesAndBroadcast",
+    "supportsReadWriteTextureArgumentsTier2",
+    "supportsNorm16BCubicFiltering",
+    "supportsFloat16BCubicFiltering",
+    "supportsCommandBufferJump",
+    "supportsWritableArrayOfTextures",
+    "supportsAtomicWaitNotify",
+    "supportsSIMDGroupParallelForwardProgress",
+    "supportsPackUnpackSmallInteger",
+    "supportsFP8",
+    "supportsAtomicFloat",
+    "supportsConditionalLoadStore",
+    "supportsMXU",
+    "supportsComputeCompressedTextureWrite",
+    "supportsTextureMultifetch",
+};
+
+static void runMpsDeviceMode(void) {
+    reportFailureReporting();
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) {
+        printf("mps device = none (MTLCreateSystemDefaultDevice returned nil)\n");
+        return;
+    }
+    printf("mps class = %s\n", NSStringFromClass([dev class]).UTF8String);
+    printf("mps MPSSupportsMTLDevice = %s\n", MPSSupportsMTLDevice(dev) ? "1" : "0");
+    const long long families[] = {1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011,
+                                  3001, 3002, 3003, 5001};
+    for (size_t i = 0; i < sizeof families / sizeof families[0]; i++)
+        printf("mps supportsFamily[%lld] = %s\n", families[i],
+               [dev supportsFamily:(MTLGPUFamily)families[i]] ? "1" : "0");
+    NSUInteger value = 0;
+    if (queryUnsignedAnswer(dev, NSSelectorFromString(@"gpuCoreCount"), &value)) {
+        printf("mps gpuCoreCount responds = 1\n");
+        printf("mps gpuCoreCount = %lu\n", (unsigned long)value);
+    } else {
+        printf("mps gpuCoreCount responds = 0\n");
+        printf("mps gpuCoreCount = unavailable (no selector)\n");
+    }
+    const char *limits[] = {"maxComputeThreadgroupMemory", "maxTextureLayers", "maxThreadgroupMemoryLength"};
+    for (size_t i = 0; i < sizeof limits / sizeof limits[0]; i++) {
+        value = 0;
+        if (queryUnsignedAnswer(dev, NSSelectorFromString([NSString stringWithUTF8String:limits[i]]), &value))
+            printf("mps %s = %lu\n", limits[i], (unsigned long)value);
+        else
+            printf("mps %s = unavailable (no selector)\n", limits[i]);
+    }
+    printf("mps name = %s\n", dev.name.UTF8String ?: "<nil>");
+    BOOL lowPower = NO;
+    if (queryBoolAnswer(dev, NSSelectorFromString(@"isLowPower"), &lowPower))
+        printf("mps isLowPower = %s\n", lowPower ? "1" : "0");
+    else
+        printf("mps isLowPower = unavailable (no selector)\n");
+    for (size_t i = 0; i < sizeof kPrivateSupportSelectors / sizeof kPrivateSupportSelectors[0]; i++) {
+        const char *name = kPrivateSupportSelectors[i];
+        BOOL answer = NO;
+        if (queryBoolAnswer(dev, NSSelectorFromString([NSString stringWithUTF8String:name]), &answer))
+            printf("mps %s = responds=1, value=%s\n", name, answer ? "1" : "0");
+        else
+            printf("mps %s = responds=0, value=unavailable\n", name);
+    }
+    MPSMatrixMultiplication *multiplication = nil;
+    @try {
+        multiplication = [[MPSMatrixMultiplication alloc]
+            initWithDevice:dev transposeLeft:NO transposeRight:NO resultRows:4 resultColumns:4
+            interiorColumns:4 alpha:1.0 beta:0.0];
+        printf("mps MPSMatrixMultiplication = %s\n", multiplication ? "non-nil" : "nil");
+    } @catch (NSException *exception) {
+        printf("mps MPSMatrixMultiplication = exception (%s)\n", exception.name.UTF8String);
+    }
+    MPSCNNConvolution *convolution = nil;
+    @try {
+        convolution = [[MPSCNNConvolution alloc] initWithDevice:dev weights:[[ProbeConvDataSource alloc] init]];
+        printf("mps MPSCNNConvolution = %s\n", convolution ? "non-nil" : "nil");
+    } @catch (NSException *exception) {
+        printf("mps MPSCNNConvolution = exception (%s)\n", exception.name.UTF8String);
+    }
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         NSString *modelPath = nil;
         NSInteger predictions = 500;
         NSInteger roundTrips = 1000;
         BOOL visionMode = NO;
+        BOOL mpsDeviceMode = NO;
         NSString *imagePath = nil;
         NSInteger visionRuns = 5;
         for (int i = 1; i < argc; i++) {
             NSString *arg = [NSString stringWithUTF8String:argv[i]];
             if ([arg isEqualToString:@"vision"]) visionMode = YES;
+            else if ([arg isEqualToString:@"--mps-device"]) mpsDeviceMode = YES;
             else if ([arg isEqualToString:@"--image"] && i + 1 < argc) imagePath = [NSString stringWithUTF8String:argv[++i]];
             else if ([arg isEqualToString:@"--vision-runs"] && i + 1 < argc)
                 visionRuns = [[NSString stringWithUTF8String:argv[++i]] integerValue];
@@ -620,14 +800,19 @@ int main(int argc, char **argv) {
             else {
                 fprintf(stderr,
                         "usage: npu-coreml-probe [--model PATH.mlmodelc] [--predictions N] [--htp-roundtrips N]\n"
-                        "       npu-coreml-probe vision [--image PATH] [--vision-runs N]\n");
+                        "       npu-coreml-probe vision [--image PATH] [--vision-runs N]\n"
+                        "       npu-coreml-probe --mps-device\n");
                 return 64;
             }
         }
         if (predictions < 1) predictions = 1;
         if (roundTrips < 1) roundTrips = 1;
         if (visionRuns < 1) visionRuns = 1;
-        if (visionMode) {
+        if (mpsDeviceMode) {
+            if (modelPath || imagePath)
+                fprintf(stderr, "npu-coreml-probe: --model/--image do not apply to --mps-device mode\n");
+            runMpsDeviceMode();
+        } else if (visionMode) {
             runVisionMode(imagePath, visionRuns);
         } else {
             if (imagePath) fprintf(stderr, "npu-coreml-probe: --image applies to vision mode only\n");
