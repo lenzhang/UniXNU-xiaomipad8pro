@@ -158,7 +158,7 @@ DIRECT_DYLIBS[37] = 'b8cd08a2e65a7c413d2b8502a21b8a7736b583df37dacc940e9a78fbac5
 # installed, so Step 3.6.25 follows the installed Step 3.6.23 through the same --step23 as Step 3.6.24, not the step
 # before it. Step 3.6.26 follows the installed Step 3.6.25 (its Path B ESPs) through --step25, and Step 3.6.27 the installed
 # Step 3.6.26 through --step26; Step 3.6.28 the installed Step 3.6.27 through --step27.
-INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27, 29: 28, 30: 29, 31: 30, 32: 31, 33: 32, 34: 33, 35: 34, 36: 35, 37: 36, 38: 37, 39: 38, 40: 39, 41: 40, 42: 41, 43: 42, 44: 43, 45: 44, 46: 45}
+INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27, 29: 28, 30: 29, 31: 30, 32: 31, 33: 32, 34: 33, 35: 34, 36: 35, 37: 36, 38: 37, 39: 38, 40: 39, 41: 40, 42: 41, 43: 42, 44: 43, 45: 44, 46: 45, 47: 46}
 # From Step 3.6.29 on a release can be built for a unit whose installed line is an earlier step than the table names
 # (--predecessor-step N, with --stepN: pad2 runs Step 3.6.26 while pad1 runs Step 3.6.28b). The same content, the unit's own
 # installed predecessor as the live stage the installer admits and as the recovery pair. --predecessor-step may name the step
@@ -222,6 +222,12 @@ DIRECT_DYLIBS[45] = 'd84ad4c3f2b2fbb458092fccf2c47cf4d88acc1c3468707587c88ae9148
 DIRECT_SOURCE_46 = '07f359d7bbd4949363009c5043e3bfb39cf8a5d1'
 UNIFIED_EXECUTABLES[46] = {'pure-direct': 'b36005c820dab9402db4fa20d11a17713805acdb2d1d3e7a4e747ee853a1c055'}
 DIRECT_DYLIBS[46] = '247e4fddaaeb192d8bb4633eaccc0da23675ee9169d4975059f307275b633556'
+# Step 3.6.47 (2026-12-17, \"S47\"): the KC + userland release over pad2's installed Step 3.6.46 (own audited KC batch,
+# KC map 47 -> 47, kernel batch 1140cdb5): the kext batch (kext2, FastRPC probe, NPU default-on, A830 SMMU), the particle P1
+# fix, kextstack and vibrancy (claude/next = main 07b2b7d73).
+DIRECT_SOURCE_47 = 'PENDING'
+UNIFIED_EXECUTABLES[47] = {'pure-direct': 'PENDING'}
+DIRECT_DYLIBS[47] = 'PENDING'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
@@ -513,7 +519,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('predecessor', 'bundle_stage', 'bench_stage', 'out'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46), default=16)
+    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47), default=16)
     parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
     parser.add_argument('--step19', type=Path, help='verified Step 3.6.19 predecessor kit for Step 3.6.20')
     parser.add_argument('--step20', type=Path, help='verified Step 3.6.20 predecessor kit for Step 3.6.21')
@@ -558,6 +564,8 @@ def main():
                                                     'for Step 3.6.45')
     parser.add_argument('--step45', type=Path, help='verified Step 3.6.45 kit a unit runs (pad2\'s installed S36p45), '
                                                     'for Step 3.6.46')
+    parser.add_argument('--step46', type=Path, help='verified Step 3.6.46 kit a unit runs (pad2\'s installed S36p46), '
+                                                    'for Step 3.6.47')
     parser.add_argument('--predecessor-step', type=int, metavar='N',
                         help='Step 3.6.29 on: the installed step of the unit(s) this kit is for, when not the table\'s')
     parser.add_argument('--fastrpc-stage', type=Path, metavar='DIR',
@@ -866,7 +874,7 @@ def main():
                             30: DIRECT_SOURCE_30, 31: DIRECT_SOURCE_31,
                             32: DIRECT_SOURCE_32, 33: DIRECT_SOURCE_33, 34: DIRECT_SOURCE_34, 35: DIRECT_SOURCE_35,
                             36: DIRECT_SOURCE_36, 37: DIRECT_SOURCE_37, 38: DIRECT_SOURCE_38,
-                            39: DIRECT_SOURCE_39, 40: DIRECT_SOURCE_40, 41: DIRECT_SOURCE_41, 42: DIRECT_SOURCE_42, 43: DIRECT_SOURCE_43, 44: DIRECT_SOURCE_44, 45: DIRECT_SOURCE_45, 46: DIRECT_SOURCE_46}[args.step],
+                            39: DIRECT_SOURCE_39, 40: DIRECT_SOURCE_40, 41: DIRECT_SOURCE_41, 42: DIRECT_SOURCE_42, 43: DIRECT_SOURCE_43, 44: DIRECT_SOURCE_44, 45: DIRECT_SOURCE_45, 46: DIRECT_SOURCE_46, 47: DIRECT_SOURCE_47}[args.step],
                   'bundle_files': {name: digest(path) for name, path in bundle_files.items()},
                   'mach_o': macho, 'turnip': {'patches': {path.name: digest(path) for path in patches}}}
     if args.step >= 19:
