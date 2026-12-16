@@ -3,9 +3,9 @@
 // tablet's own firmware partition, the GLINK edge, the RPMh votes, and a stop before system sleep.
 // PianoCdsp builds the shared protocol sources from PianoPower and imports the firmware reader.
 //
-// Inert unless the boot argument piano-cdsp=1: the personality refuses to match, and piano_cdsp_start refuses again, so
-// no MMIO window is mapped, no vote sent and no secure call made without it. Never in the same boot as charging work
-// (the ADSP rule), never anything but a RAM image for the first boots.
+// On by default (S47+): piano-cdsp=0 turns it off, and then the personality refuses to match and piano_cdsp_start
+// refuses again, so no MMIO window is mapped, no vote sent and no secure call made. Never in the same boot as charging
+// work (the ADSP rule), never anything but a RAM image for the first boots.
 //
 // Devicetree facts (linux-sm8750-piano's sm8750.dtsi, the upstream CDSP node the board leaves disabled; all of it is
 // data in PianoCdspPlan.h and pinned by its host tests): remoteproc@32300000, PAS 18 (cdsp.mdt) and 0x25
@@ -1219,7 +1219,7 @@ extern "C" void piano_cdsp_start(void) {
     PE_parse_boot_argn("piano-cdsp-map", &gKnobs.map, sizeof gKnobs.map);
     PE_parse_boot_argn("piano-cdsp-load-first", &gKnobs.loadFirst, sizeof gKnobs.loadFirst);
     PE_parse_boot_argn("piano-cdsp-irq", &gKnobs.irq, sizeof gKnobs.irq);
-    uint32_t fastrpc = 0, fastrpcIrq = 1;
+    uint32_t fastrpc = 1, fastrpcIrq = 1;  // piano-fastrpc defaults on (S47+)
     PE_parse_boot_argn("piano-fastrpc", &fastrpc, sizeof fastrpc);
     PE_parse_boot_argn("piano-fastrpc-irq", &fastrpcIrq, sizeof fastrpcIrq);
     gKnobs.irq = cdspirq::requested(gKnobs.irq, fastrpc == 1, fastrpcIrq);

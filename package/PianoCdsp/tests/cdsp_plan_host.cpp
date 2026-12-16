@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
-// PianoCdsp's plan host tests (the NPU lane's S2): the boot-argument gate (nothing without piano-cdsp=1), the step
+// PianoCdsp's plan host tests (the NPU lane's S2): the boot-argument gate (on by default, piano-cdsp=0 off), the step
 // table under the knobs, the two PAS images' order and their exact SCM words, MXC vote sharing and the NSP
 // and nsp_noc BCM "CO0" votes, the GLINK edge "cdsp"'s descriptor wiring and its
 // version handshake against a model DSP, and the SMP2P item ownership, ready and stop handshakes.
@@ -24,23 +24,24 @@ static unsigned checks, failures;
 
 static void gate(void)
 {
-    // Inert without the boot argument: the default knobs are off, and any piano-cdsp value but 1 stays off.
+    // On by default (S47+): the default knobs are enabled; piano-cdsp=0 (any value but 1) turns it off.
     PianoCdspKnobs k = piano_cdsp_knobs_default();
-    CHECK_EQ(k.enabled, 0);
+    CHECK_EQ(k.enabled, 1);
     CHECK_EQ(k.delay, 15);
     CHECK_EQ(k.qmp, 1);
     CHECK_EQ(k.rpmh, 1);
     CHECK_EQ(k.trace, 1);
     CHECK_EQ(k.irq, 1);
-    CHECK(!piano_cdsp_requested(&k));
+    CHECK(piano_cdsp_requested(&k));                    // the default is on
     CHECK(!piano_cdsp_requested(nullptr));
     k.enabled = 2; CHECK(!piano_cdsp_requested(&k));   // 2 is not the gate; nothing may map
-    k.enabled = 1; CHECK(piano_cdsp_requested(&k));
+    k.enabled = 0; CHECK(!piano_cdsp_requested(&k));   // piano-cdsp=0 turns it off
     // The gated-off path: with enabled 0 no step runs at all (no window mapped, no doorbell, no vote, no PAS call).
-    const PianoCdspKnobs off = piano_cdsp_knobs_default();
+    PianoCdspKnobs off = piano_cdsp_knobs_default();
+    off.enabled = 0;
     for (int step = 0; step <= 40; ++step) CHECK(!piano_cdsp_step_allowed(&off, step));
-    // The skip rules: load_state needs piano-cdsp-qmp, the rails need piano-cdsp-rpmh.
-    PianoCdspKnobs on = piano_cdsp_knobs_default(); on.enabled = 1;
+    // The skip rules: load_state needs piano-cdsp-qmp, the rails need piano-cdsp-rpmh. The default knobs are on.
+    PianoCdspKnobs on = piano_cdsp_knobs_default();
     CHECK(piano_cdsp_step_allowed(&on, PIANO_CDSP_MAPPED));
     CHECK(piano_cdsp_step_allowed(&on, PIANO_CDSP_SURVEYED));
     CHECK(piano_cdsp_step_allowed(&on, PIANO_CDSP_FIRMWARE));

@@ -35,7 +35,7 @@ const char *piano_cdsp_stage_name(int stage)
 
 PianoCdspKnobs piano_cdsp_knobs_default(void)
 {
-    const uint32_t enabled = 0; /* piano-cdsp defaults off */
+    const uint32_t enabled = 1; /* piano-cdsp defaults on (S47+); piano-cdsp=0 turns it off */
     return (PianoCdspKnobs){enabled, 15, 0, 1, 1, 1, 0, 0, 1};
 }
 

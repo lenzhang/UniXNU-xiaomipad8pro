@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
-// PianoFastrpc's host tests (the NPU lane's S3): the boot-argument gate (nothing without piano-cdsp=1 AND
-// piano-fastrpc=1), the stage table, the compute context bank's facts (the streams and the bank<<32|physical
+// PianoFastrpc's host tests (the NPU lane's S3): the boot-argument gate (on by default; piano-cdsp=0 or
+// piano-fastrpc=0 turns it off), the stage table, the compute context bank's facts (the streams and the bank<<32|physical
 // arithmetic), the INIT_CREATE message of the unsigned PD (the inbuf, the pages entry, the sc with and without
 // attrs, the init memory's size formula), the wire marshalling byte-exact (the metadata layout: remote args,
 // invoke bufs, phy pages, the fd and crc lists, the poll word; inline args 128-aligned and copied back for
@@ -47,21 +47,24 @@ static unsigned checks, failures;
 // ---- the gate and the stage table ----
 static void gate(void)
 {
+    // On by default (S47+): the default knobs are enabled; piano-fastrpc=0 (any value but 1) turns it off.
     PfKnobs k = pf_knobs_default();
-    CHECK_EQ(k.enabled, 0);
+    CHECK_EQ(k.enabled, 1);
     CHECK_EQ(k.delay, 3);
     CHECK_EQ(k.smmu, 1);
     CHECK_EQ(k.trace, 1);
     CHECK_EQ(k.selfpd, 1);
-    CHECK(!pf_requested(&k));
+    CHECK(pf_requested(&k));                           // the default is on: pf_requested sees only fastrpc's own knob
     CHECK(!pf_requested(nullptr));
-    k.enabled = 2; CHECK(!pf_requested(&k));
-    // piano-cdsp=0 with piano-fastrpc=1: the shell checks both; pf_requested sees only its own knob, the
-    // combination is the personality's and start's job (PianoFastrpc.cpp reads both boot arguments).
-    k.enabled = 1; CHECK(pf_requested(&k));
-    const PfKnobs off = pf_knobs_default();
+    k.enabled = 2; CHECK(!pf_requested(&k));           // 2 is not the gate
+    k.enabled = 0; CHECK(!pf_requested(&k));           // piano-fastrpc=0 turns it off
+    // The piano-cdsp=1 half of the gate is the personality's and start's job (PianoFastrpc.cpp reads both
+    // boot arguments). The gated-off path: with enabled 0 no stage runs at all.
+    PfKnobs off = pf_knobs_default();
+    off.enabled = 0;
     for (int stage = 0; stage <= 12; ++stage) CHECK(!pf_stage_allowed(&off, stage));
-    PfKnobs on = pf_knobs_default(); on.enabled = 1;
+    // The default knobs are on: every stage runs.
+    PfKnobs on = pf_knobs_default();
     for (int stage = PF_WAIT_DSP; stage <= PF_SERVE; ++stage) CHECK(pf_stage_allowed(&on, stage));
     on.smmu = 0;                                   // the streams must bypass already: the stage still runs
     CHECK(pf_stage_allowed(&on, PF_SMMU));
