@@ -1172,7 +1172,7 @@ stock skin steps of §14/§15 as the limiting skin curve; the silicon rules stay
 ### 17. The GPU-active CPU floor: `machdep.piano_cpufreq_gpu_floor` (2026-12-16)
 
 The pad2 knob session of 20261216-s47/cpufloor pinned both clusters near the top while a GPU benchmark ran and gained +2.9 % on
-GB6's GPU score (ksw 15381 against k0's 14920 / 14891) because the CPU feeds the GPU; the cost is idle power (idle drain 3792 mW
+the Geekbench 7.1 Metal GPU score (ksw 15381 against k0's 14920 / 14891) because the CPU feeds the GPU; the cost is idle power (idle drain 3792 mW
 unpinned, 4880 mW with the sweep pin, 5463 mW with the higher k3 ladder). `GpuActiveFloor.h` (portable, host tests
 [gpu_floor_host.cpp](../../package/PianoThermal/tests/gpu_floor_host.cpp)) ships that shape permanently, on by default with no new
 switch: while the GPU is busy the CPU minimums rise for the activity window and fall when it ends, under every ceiling.
@@ -1189,8 +1189,8 @@ switch: while the GPU is busy the CPU minimums rise for the activity window and 
 - **State.** `machdep.piano_cpufreq_gpu_floor` (read-only) reports `state=on|off`, `reason=` (idle / gpu / ac / gpu+ac), the window
   mean and the engage and release counters; the start log names the rule. Cost is idle power while the floor holds, paid on AC and
   in High Power like the other floors, never in Low Power.
-- **Pad2 check** (the lead's tablet lane runs these): idle drain against the 3792 mW baseline within ~150 mW; GB6 GPU x2 against
-  ksw's 15381; `sysctl -n machdep.piano_cpufreq_gpu_floor` engages/releases before and after a GPU load window.
+- **Pad2 check** (the lead's tablet lane runs these): idle drain against the 3792 mW baseline within ~150 mW; Geekbench 7.1 Metal GPU x2 against
+  ksw's 15381; `sysctl -n machdep.piano_cpufreq_gpu_floor` engages/releases before and after a GPU load window; per-run GPU cap residency (the tablet lane's cap-residency.py), because a CPU-zone 105 C trip capping the GPU would undo the gain until the cpu-trip GPU-cap fix is in.
 
 ### CPU junction ladder = step_wise (2026-12-15)
 
