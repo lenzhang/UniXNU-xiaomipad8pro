@@ -1,0 +1,18 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Build npu-coreml-probe for the NPU lane (D1): arm64e against the host's macOS SDK, CoreML + Foundation,
+# and the libcdsprpc port's C sources (tooling/native/fastrpc/src) compiled in beside the probe, so the
+# calculator round trip needs no dylib at run time. The binary is never committed.
+# Usage: build.sh [OUTPUT]      (default: npu-coreml-probe beside this script)
+set -euo pipefail
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+repo=$(cd -- "$here/../../.." && pwd -P)
+fastrpc=$repo/tooling/native/fastrpc
+exec xcrun --sdk macosx clang -arch arm64e -mmacosx-version-min=15.0 -O2 -Wall -Wextra -Werror -fobjc-arc \
+    -I "$fastrpc/include" -I "$repo/tooling/native/piano-fastrpc-hello" \
+    "$here/npu-coreml-probe.mm" \
+    "$fastrpc/src/remote_darwin.c" "$fastrpc/src/rpcmem_darwin.c" \
+    "$fastrpc/src/transport_ioconnect.c" "$fastrpc/src/dspqueue_stub.c" \
+    -o "${1:-$here/npu-coreml-probe}" \
+    -lc++ \
+    -framework CoreML -framework Foundation -framework IOKit
