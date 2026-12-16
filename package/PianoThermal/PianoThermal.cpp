@@ -1321,7 +1321,7 @@ void registerPerf()
   fill(gGpuBatteryStateOid, "piano_gpu_battery_state", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2,
        sysctlGpuBatteryState, 0, "A", "Pack temperature and warmest source, GPU battery guard enable, active rung and level");
   fill(gGpuFloorOid, "piano_cpufreq_gpu_floor", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2, sysctlGpuFloorState, 0,
-       "A", "GPU-active CPU floor: state on/off, reason (gpu, ac, gpu+ac), window mean, engage and release counters");
+       "A", "GPU-active CPU floor: state on/off, reason (idle, gpu - no AC hold), window mean, engage and release counters");
   fill(gBatteryGuardOid, "piano_cpufreq_battery_guard", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2, sysctlEnvelopeInt, 1,
        "I", "CPU battery guard: battery 45 C no performance release (under 43), 48 C the Low Power cap (under 45), 55 C the "
        "slowest levels (under 50); root writes 0/1");
