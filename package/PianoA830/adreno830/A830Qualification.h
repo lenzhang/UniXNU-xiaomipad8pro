@@ -56,7 +56,7 @@ public:
      * whatever this says. */
     void setSoftFloorLevel(uint8_t level) {thermal_.stopLevel=level<1?1:(level>TopMaxFull?TopMaxFull:level);}
     uint8_t softFloorLevel() const {return thermal_.stopLevel;}
-    /* gpu-gmu13 (2026-12-16): the android path's no-skin-band top (A830R3bThermal::noBandTop, default 13 = 1050 MHz). */
+    /* gpu-gmu13 (2026-12-16): the android path's no-skin-band top (A830R3bThermal::noBandTop, default 14 = 1100 MHz). */
     void setNoBandTop(uint8_t level) {thermal_.noBandTop=level<1?1:(level>TopMaxFull?TopMaxFull:level);}
     uint8_t noBandTop() const {return thermal_.noBandTop;}
     bool isFullopp() const {return fullopp_;}
@@ -251,14 +251,15 @@ public:
     }
     void sample(uint64_t now,const Sm8750TsensSample &gpu,A830ExitContext source=A830ExitContext::Dcvs) {
         if(r3b_) {
-            bool valid=Sm8750TsensZonesUsable(&gpu)!=0,hot=false;
+            bool valid=Sm8750TsensZonesUsable(&gpu)!=0,hot=false,halt=false;
             for(unsigned i=0;i<8;++i) {
                 if(gpu.deci[i]<-400 || gpu.deci[i]>1250)valid=false;
                 if(gpu.valid&(1u<<i)) {
-                    if(gpu.deci[i]>=1050 && unsafe_) {unsafe_(nullptr,A830ExitOrigin::Raw105);break;}
-                    if(gpu.deci[i]>=thermal_.hardDeci)hot=true;
+                    hot|=gpu.deci[i]>=thermal_.hardDeci;
+                    halt|=gpu.deci[i]>=thermal_.haltDeci;
                 }
             }
+            if(halt && unsafe_)unsafe_(nullptr,haltOrigin());
             if(!reason() && hot)fault(A830QualGpuHot,now,source);
             else if(high() && !valid)fault(A830QualSensor,now,source);
             return; // no filter/cap update here: the sole 100 ms owner does that in tickR3b
@@ -293,7 +294,7 @@ private:
      * race and, with the permit high, judged the stale record exactly like a dead poller: fault(A830QualSensor) -> the one-way
      * latch (qual607 7 -> 1035, 342 MHz for the rest of the boot). True while a stamped wake's first fresh board round
      * (thermal_.freshAt, shifted by the same resume) has not arrived yet and less than 15 s (3 board periods + margin) passed
-     * since the wake: tickR3b suppresses ONLY its !healthy Sensor fault for it - raw105/GpuHot/BoardHot/Expired and the
+     * since the wake: tickR3b suppresses ONLY its !healthy Sensor fault for it - raw die halt/GpuHot/BoardHot/Expired and the
      * checkLease staleness stay armed, the ceiling meanwhile is the thermal published cap (1, reversible, not the latch's
      * one-way drop), and a genuinely dead board poller still latches at the bound. */
     bool boardGrace(uint64_t now) const {
@@ -342,14 +343,19 @@ private:
         }
         if(latchNote_)latchNote_(latchNoteContext_,now,fired,peak,__atomic_load_n(&latchTrips_,__ATOMIC_ACQUIRE),r);
     }
+    A830ExitOrigin haltOrigin() const {
+        return fullopp_?A830ExitOrigin::Raw125:A830ExitOrigin::Raw105;
+    }
     void tickR3b(uint64_t now,const Sm8750TsensSample &gpu,const piano_gpu_temps &board,bool boardOk,bool injectBoardHard,
                  const piano_skin_temps *skin) {
         // Last protection runs before any board call/log/fault path can stall.
-        for(unsigned i=0;i<8;++i)if((gpu.valid&(1u<<i)) && gpu.deci[i]>=1050 && unsafe_) {unsafe_(nullptr,A830ExitOrigin::Raw105);break;}
+        for(unsigned i=0;i<8;++i)if((gpu.valid&(1u<<i)) && gpu.deci[i]>=thermal_.haltDeci && unsafe_) {
+            unsafe_(nullptr,haltOrigin());break;
+        }
         // gpu-lease-resume: the raw exit stays armed through a sleep; everything time-derived waits for the wake.
         if(systemSuspended()) {__atomic_store_n(&heartbeatAt_,now,__ATOMIC_RELEASE);return;}
         checkLease(now); // never renew a missing guard's expired lease
-        thermal_.tick(now,gpu,board,boardOk,high(),skin,power_->votedLevel());
+        thermal_.tick(now,gpu,board,boardOk,high(),skin);
         __atomic_store_n(&heartbeatAt_,now,__ATOMIC_RELEASE);
         bool gpuOk=Sm8750TsensZonesUsable(&gpu)!=0;
         for(unsigned i=0;i<8;++i)if(gpu.deci[i]<-400 || gpu.deci[i]>1250)gpuOk=false;
@@ -400,8 +406,7 @@ private:
         if(!high() && cap>3)cap=3;
         if(cap>top_)cap=top_;
         if(thermal_.events&12)a830ExitTrace.board(thermal_.boardCap,now,cap);
-        const uint64_t burstUntil=cap==14 && thermal_.burstTop?now+PianoGpuGmu14Burst::MaxGapNs:0;
-        power_->setQualificationCeiling(cap,defaultBus(cap),burstUntil);
+        power_->setQualificationCeiling(cap,defaultBus(cap));
         if(deadlineMissed(now) && unsafe_)unsafe_(nullptr,A830ExitOrigin::ProtectionDeadline);
     }
     bool r3b_=false,daily_=false,fullopp_=false;

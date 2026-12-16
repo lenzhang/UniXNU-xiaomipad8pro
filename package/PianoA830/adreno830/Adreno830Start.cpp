@@ -60,7 +60,7 @@ A830ExitTrace a830ExitTrace;
 extern "C" __attribute__((weak)) void adreno830_qualification_note(const char *) {}
 extern "C" __attribute__((weak)) void adreno830_qualification_resume_seen(void) {}
 extern "C" bool adreno830_qualification_log_ready();
-extern "C" __attribute__((weak)) bool adreno830_qualification_temps(piano_gpu_temps *,piano_skin_temps *) {return false;}
+extern "C" __attribute__((weak)) bool adreno830_qualification_temps(piano_gpu_temps *,piano_skin_temps *,bool *) {return false;}
 extern "C" __attribute__((weak)) void adreno830_qualification_unsafe(A830ExitOrigin,uint64_t,bool,bool) {}
 uint32_t adreno830_legacy_board_mode;
 
@@ -3575,7 +3575,8 @@ void qualificationThread(void *)
         piano_skin_temps *fulloppSkin=gQualification.isFullopp()?&skin:nullptr;
         // Read skin on each guard round so its validity mask has this round's
         // ADC age, including when a concurrent power mode change clears a slot.
-        const bool ok=adreno830_qualification_temps(&board,fulloppSkin);
+        bool onAc=false;
+        const bool ok=adreno830_qualification_temps(&board,fulloppSkin,&onAc);
         const auto test=__atomic_load_n(&gQualificationExitTest,__ATOMIC_ACQUIRE);
         bool injectTrip=false;
         if(test==3 || test==4) {
@@ -3591,16 +3592,17 @@ void qualificationThread(void *)
         }
         /* machdep.piano_gpu_skin_profile (gSkinProfile): 0 automatic and 2 the docked envelope, 1 (root's test override) the handheld one */
         const uint32_t profile=__atomic_load_n(&gSkinProfile,__ATOMIC_ACQUIRE);
-        if(gQualification.isFullopp())gQualification.thermal().selectTable(fulloppSkin,__atomic_load_n(&gSkinTable,__ATOMIC_ACQUIRE),profile);
+        if(gQualification.isFullopp())gQualification.thermal().selectTable(fulloppSkin,__atomic_load_n(&gSkinTable,__ATOMIC_ACQUIRE),profile,onAc);
         else gQualification.thermal().skinTable=0;
         {
             const auto &t=gQualification.thermal();
             const uint32_t table=t.skinTable;
-            if(__atomic_exchange_n(&gSkinTableInForce,table|0x100u,__ATOMIC_ACQ_REL)!=(table|0x100u) && gQualification.isFullopp())
-                qualLog("R3b TABLE skin table %s (%u): PianoThermal skin policy %s, machdep.piano_gpu_skin_table %u at-us=%llu",
+            const uint32_t state=table|uint32_t(t.externalPower)<<9|0x100u;
+            if(__atomic_exchange_n(&gSkinTableInForce,state,__ATOMIC_ACQ_REL)!=state && gQualification.isFullopp())
+                qualLog("R3b TABLE skin table %s (%u): PianoThermal skin policy %s, machdep.piano_gpu_skin_table %u external-power=%u at-us=%llu",
                     t.tableName(),table,
                     skin.version==PIANO_SKIN_TEMPS_VERSION?(skin.skin_policy==1?"1":"0"):"unread",
-                    __atomic_load_n(&gSkinTable,__ATOMIC_ACQUIRE),now/1000);
+                    __atomic_load_n(&gSkinTable,__ATOMIC_ACQUIRE),unsigned(t.externalPower),now/1000);
         }
         gQualification.thermal().legacyBoardFreshness=__atomic_load_n(&adreno830_legacy_board_mode,__ATOMIC_ACQUIRE)!=0;
         gQualification.tick(now,zgpu,board,ok,injectTrip,fulloppSkin);
@@ -3677,7 +3679,7 @@ void qualificationThread(void *)
 #endif
                         if(external && external<cap)cap=external;
                         cap=g830.power_state.qualificationEffectiveCap(A830ExitContext::Guard,cap?cap:1);
-                        static const char *const causes[]={"none","ladder","skin25","skin45","xo","skin-unknown","hard","skinband","burst14"};
+                        static const char *const causes[]={"none","ladder","skin25","skin45","xo","skin-unknown","hard","skinband"};
                         A830BindIn bi;
                         // Each board lineage supplies its own LV fields below. Route the complete record through its binding class.
                         auto qualLog = [&](const char *format, ...) __attribute__((format(printf,2,3))) {
@@ -3839,8 +3841,6 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
         gQualification.latchNote(qualificationLatchNote,nullptr);   /* gpu-nolatch: the release's one log line */
         if(fullopp)gQualification.fullopp();   /* Android's thermal table, tops to 14 (before setTop) */
         if(!gQualification.setTop(qualificationTop(b)))return refuse(f,A830S10StepDcvs,A830ReasonArgument,0,b->knobs.maxlevel,9,kIOReturnBadArgument);
-        if(fullopp && config.kgsl && config.governor && gQualification.top()==A830Qualification::TopMaxFull)
-            gQualification.thermal().enableGmu14Burst();
         qualLog("R3b TOP v1 level=%u mhz=%u bus=%u",unsigned(gQualification.top()),unsigned(b->knobs.dcvs_max_mhz),
                 unsigned(A830Qualification::defaultBus(gQualification.top())));
         if(config.qualificationR3b)a830ExitTrace.start(d->power_env.nowNs,d->power_env.context);
@@ -3854,9 +3854,9 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
         if(fullopp) {
             const auto &t=gQualification.thermal();
             [&]() __attribute__((noinline)) {
-                qualLog("R3b FULL v1 top=%u mhz=%u acd=%s soft=%d cool=%d hard=%d halt=1050 skin25=%u,%d,%d skin45=%u,%d,%d xo=%u,%d,%d "
+                qualLog("R3b FULL v2 top=%u mhz=%u acd=%s soft=%d cool=%d hard=%d halt=%d skin25=%u,%d,%d skin45=%u,%d,%d xo=%u,%d,%d "
                         "xo-hard=%d governor=%s floor-mhz=%u",unsigned(gQualification.top()),unsigned(b->knobs.dcvs_max_mhz),
-                        d->acd_running?"on":b->knobs.acd?"refused":"off",int(t.softDeci),int(t.coolDeci),int(t.hardDeci),
+                        d->acd_running?"on":b->knobs.acd?"refused":"off",int(t.softDeci),int(t.coolDeci),int(t.hardDeci),int(t.haltDeci),
                         unsigned(t.Skin25Level),int(t.Skin25On),int(t.Skin25Off),unsigned(t.Skin45Level),int(t.Skin45On),int(t.Skin45Off),
                         unsigned(t.Skin45Level),int(t.XoOn),int(t.XoOff),int(t.XoHard),
                         config.kgsl?"kgsl":"r3b",unsigned(config.minMhz));

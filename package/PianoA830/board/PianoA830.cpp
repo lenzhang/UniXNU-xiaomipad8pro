@@ -122,7 +122,7 @@ extern "C" void adreno830_qualification_unsafe(A830ExitOrigin origin,uint64_t pr
   panic("PianoA830: emergency PSCI power-off and reset returned");
 }
 // The qualification thread's one reader of PianoThermal's GPU and skin readings (the skin structure's version 2 carries the skin policy).
-extern "C" bool adreno830_qualification_temps(piano_gpu_temps *out, piano_skin_temps *skin) {
+extern "C" bool adreno830_qualification_temps(piano_gpu_temps *out, piano_skin_temps *skin, bool *onAc) {
   OSDictionary *match=IOService::serviceMatching("PianoThermal");
   if(!match)return false;
   IOService *thermal=IOService::copyMatchingService(match);
@@ -135,8 +135,10 @@ extern "C" bool adreno830_qualification_temps(piano_gpu_temps *out, piano_skin_t
   }
   if (skin) {
     skin->version = PIANO_SKIN_TEMPS_VERSION;
-    if (thermal->callPlatformFunction("piano-thermal-skin-temps",false,skin,nullptr,nullptr,nullptr)!=kIOReturnSuccess)
+    if (thermal->callPlatformFunction("piano-thermal-skin-temps",false,skin,onAc,nullptr,nullptr)!=kIOReturnSuccess) {
       *skin = {};
+      *onAc = false;
+    }
   }
   thermal->release();return r==kIOReturnSuccess;
 }

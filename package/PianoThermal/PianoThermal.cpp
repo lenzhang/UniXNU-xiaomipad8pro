@@ -1875,8 +1875,15 @@ IOReturn PianoThermal::callPlatformFunction(const OSSymbol *functionName, bool w
     *static_cast<uint32_t *>(param1) = mhz;
     return kIOReturnSuccess;
   }
-  if (functionName && functionName->isEqualTo("piano-thermal-skin-temps"))   // gpu/fullopp1: param1 = struct piano_skin_temps *
-    return adc::hookSkinTemps(param1, skinPolicyNow()) ? kIOReturnSuccess : kIOReturnBadArgument;
+  if (functionName && functionName->isEqualTo("piano-thermal-skin-temps")) {
+    if (!adc::hookSkinTemps(param1, skinPolicyNow())) return kIOReturnBadArgument;
+    if (param2) {
+      IOService *source = copyService("IOPMPowerSource");
+      *static_cast<bool *>(param2) = powerSource(source) == PowerSource::external;
+      OSSafeReleaseNULL(source);
+    }
+    return kIOReturnSuccess;
+  }
   // docs/policy.md 5.2: param1 = the mode (0 by the power source, 1 Power Saver, 2 Balanced). Taken by the governor (mode 3) at its
   // next tick and by the fixed level (mode 2, which has no power caps: ignored there); without CPU frequency control unsupported.
   if (functionName && functionName->isEqualTo("piano-thermal-profile")) {
@@ -2285,8 +2292,8 @@ void PianoThermal::protect(const PolicyEvent &e)
   const uint64_t now = nowNs();
   if (e.after == State::critical && (e.before != State::critical || now - criticalLogNs_ >= 5000000000ull)) {
     criticalLogNs_ = now;   // at entry, then every 5 s while it lasts
-    note("[%us] CRITICAL: %s %s C >= %s C (stock critical %s C - %u C margin)%s; %s", upS(), sn.name, Deci(e.deci).s,
-         Deci(sn.criticalDeci - int32_t(gArgs.marginC) * 10).s, Deci(sn.criticalDeci).s, gArgs.marginC,
+    note("[%us] CRITICAL: %s %s C >= %s C (stock critical %s C)%s; %s", upS(), sn.name, Deci(e.deci).s,
+         Deci(policy_.criticalDeci(e.controller, e.sensor)).s, Deci(sn.criticalDeci).s,
          gArgs.cpufreq >= 2 ? "; requesting the slowest CPU levels" : "",
          gArgs.shutdown ? "HALTING the system (piano-thermal-shutdown=1)" : "piano-thermal-shutdown=0: NOT shutting down (log only)");
   } else if (e.criticalPending && !criticalPendingLogged_) {

@@ -11,6 +11,7 @@
 //             logged loudly; with piano-thermal-shutdown=1 the kext halts the system (PianoThermal.cpp).
 //   unknown   (a flag next to the state) no fresh sensor at all for unknownMs (5 s) and two updates: logged loudly; the state is
 //             kept.
+//   gpuss0..7 use the GPU guard's own passive control. Their shared monitor threshold is the stock 125 C.
 // Time-based, so the update rate may change (PianoThermal.cpp updates every 1 s, every 20 ms while a sensor is near its trip).
 #ifndef PIANO_THERMAL_POLICY_H
 #define PIANO_THERMAL_POLICY_H
@@ -55,6 +56,12 @@ class Policy {
  public:
   explicit Policy(const PolicyConfig &config = PolicyConfig()) : config_(config) {}
 
+  int32_t criticalDeci(unsigned controller, unsigned sensor) const
+  {
+    const int32_t stock = kMap[controller].sensors[sensor].criticalDeci;
+    return isGpuDie(controller, sensor) ? stock : stock - config_.criticalMarginDeci;
+  }
+
   PolicyEvent update(const Monitor &m, uint64_t nowMs)
   {
     PolicyEvent e{state_, state_, unknown_, unknown_, false, !m.allFresh(), 0, 0, 0};
@@ -84,12 +91,13 @@ class Policy {
         if (!m.fresh(c, s)) continue;
         const int32_t t = m.deci(c, s);
         const Sensor &sn = kMap[c].sensors[s];
-        const int32_t critical = sn.criticalDeci - config_.criticalMarginDeci;
+        const int32_t critical = criticalDeci(c, s);
         // passive at most 5 C under the critical threshold: the 118 C zones' passive would otherwise come after it
         const int32_t passive = passiveOf(sn) < critical - 50 ? passiveOf(sn) : critical - 50;
         const int32_t thr[4] = {0, config_.warmDeci, passive, critical};
         const int32_t hyst[4] = {0, config_.warmHystDeci, passiveHystOf(sn), config_.criticalHystDeci};
         for (unsigned k = 1; k < 4; ++k) {
+          if (k == unsigned(State::passive) && isGpuDie(c, s)) continue;
           if (t >= thr[k] && !enter[k]) {
             enter[k] = true;
             who[k][0] = c;
@@ -142,6 +150,11 @@ class Policy {
   void resetCriticalStreak() { criticalStreak_ = 0; }
 
  private:
+  static bool isGpuDie(unsigned controller, unsigned sensor)
+  {
+    return controller == 2 && sensor >= 1 && sensor <= 8;
+  }
+
   PolicyConfig config_;
   State state_ = State::normal, peak_ = State::normal;
   bool unknown_ = false;
