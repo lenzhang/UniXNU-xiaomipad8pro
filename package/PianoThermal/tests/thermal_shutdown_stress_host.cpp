@@ -260,7 +260,8 @@ struct Bench {
   const auto passive = b->step(1050);
   CHECK(passive.limits == Pair{kTopLevel - 1, kTopLevel - 1} && b->lease.active(b->nowMs));
   const auto cut = b->step(1150);
-  CHECK(cut.caps == kFloor && cut.protection.criticalPending && !b->lease.active(b->nowMs));
+  // The ladder cut (Cluster.h: 125 - marginC) floors both clusters; the halt needs the stock 125.0 C (margin 0).
+  CHECK(cut.caps == kFloor && !cut.protection.criticalPending && cut.protection.after == State::passive && !b->lease.active(b->nowMs));
   CHECK(!b->lease.set(1, b->nowMs));
   CHECK(b->board.rounds == 1);
 }
@@ -304,6 +305,47 @@ struct Bench {
   CHECK(!gpu(1000).protection.gpuLimited());
   const auto cool = gpu(999);
   CHECK(!cool.protection.gpuLimited() && cool.caps == kFloor && b.halts == 1);
+}
+
+// The production halt config (start(): margin 0): every controller halts at its stock critical (125.0 C) while the CPU ladder's
+// cut stays 125 - marginC (Cluster.h; marginC 10 -> 115.0 C). The halt request fires exactly once, at the stock critical.
+[[gnu::noinline]] static void productionCriticalMargin()
+{
+  auto bStorage = std::make_unique<Bench>();
+  auto &b = *bStorage;
+  PolicyConfig pc;
+  pc.criticalMarginDeci = 0;
+  b.policy = Policy(pc);
+  // One CPU sensor of each controller halts at the stock critical; the GPU die keeps its stock value (the C2c exemption unchanged).
+  CHECK(b.policy.criticalDeci(0, 1) == 1250 && b.policy.criticalDeci(1, 1) == 1250 && b.policy.criticalDeci(3, 0) == 1250);
+  for (unsigned s = 1; s <= 8; ++s) CHECK(b.policy.criticalDeci(2, s) == 1250);
+  // One CPU sensor per cluster at 124.9 C for the full streak window (1 s at the 5 ms tick): no critical, no pending, no halt.
+  for (unsigned i = 0; i < 1000 / kTickMs; ++i) {
+    b.die.publish(400, b.nowMs);
+    b.die.sensor[0][1].status = kStatusValid | encodeThreshold(1249);
+    b.die.sensor[1][1].status = kStatusValid | encodeThreshold(1249);
+    const auto r = b.tick();
+    CHECK(!r.protection.criticalPending && r.protection.after != State::critical && !b.halts);
+  }
+  // The ladder cut is still critical - marginC: 115.0 C floors both clusters, the halt does not follow.
+  b.die.publish(400, b.nowMs);
+  b.die.sensor[0][1].status = kStatusValid | encodeThreshold(1150);
+  b.die.sensor[1][1].status = kStatusValid | encodeThreshold(1150);
+  const auto cut = b.tick();
+  CHECK(cut.caps == kFloor && !cut.protection.criticalPending && cut.protection.after == State::passive && !b.halts);
+  // 125.0 C: critical after the streak/pending rule; the halt request fires exactly once.
+  for (unsigned i = 0; i < 1000 / kTickMs; ++i) {
+    const auto r = b.step(1250);
+    CHECK(r.protection.criticalPending && r.protection.after != State::critical && !b.halts);
+  }
+  const auto trip = b.step(1250);
+  CHECK(trip.protection.after == State::critical && trip.protection.controller == 0 && trip.protection.sensor == 0 &&
+        trip.protection.deci == 1250 && b.halts == 1);
+  // Hysteresis holds critical below the stock critical; no second halt request.
+  for (int32_t t = 1249; t >= 1200; --t) {
+    const auto r = b.step(t);
+    CHECK(r.protection.after == State::critical && b.halts == 1);
+  }
 }
 
 [[gnu::noinline]] static void dieFaults()
@@ -543,7 +585,7 @@ static Modes packet(unsigned id)
   for (const bool ac : {false, true})
     for (unsigned from = 0; from < 3; ++from)
       for (unsigned to = 0; to < 3; ++to)
-        for (const int32_t dieDeci : {400, 850, 950, 1050, 1150})
+        for (const int32_t dieDeci : {400, 850, 950, 1050, 1250})
           for (const int32_t skinMilli : {32000, 37000, 51000})
             for (const auto dieFault : {DieFault::none, DieFault::cpuTimeout, DieFault::gpuTimeout,
                                        DieFault::allTimeout, DieFault::implausible})
@@ -572,7 +614,7 @@ static Modes packet(unsigned id)
                 const auto r = b.tick({to, false, ac});
                 CHECK(r.profile == profiles[to] && r.profileWrites == unsigned(from != to));
                 CHECK(r.protection.gpuLimited() == (dieDeci >= 1050 || dieFault != DieFault::none));
-                CHECK(r.protection.criticalPending == (dieDeci == 1150 && dieFault != DieFault::allTimeout));
+                CHECK(r.protection.criticalPending == (dieDeci == 1250 && dieFault != DieFault::allTimeout));
                 CHECK(!b.halts);
                 CHECK(bool(r.skin.valid) == (boardFault == BoardFault::none));
                 const Pair skinCap = boardFault != BoardFault::none || skinMilli == 51000 ? kSkinFault
@@ -580,7 +622,7 @@ static Modes packet(unsigned id)
                 for (unsigned d = 0; d < 2; ++d) {
                   const bool clusterFault = dieFault == DieFault::allTimeout || (d == 0 && dieFault == DieFault::cpuTimeout) ||
                                             (d == 1 && dieFault == DieFault::implausible);
-                  const unsigned limit = clusterFault || dieDeci == 1150 ? 0 : dieDeci >= 950 ? kTopLevel - 1 : kTopLevel;
+                  const unsigned limit = clusterFault || dieDeci == 1250 ? 0 : dieDeci >= 950 ? kTopLevel - 1 : kTopLevel;
                   CHECK(r.limits[d] == limit);
                   CHECK(r.caps[d] == std::min({skinCap[d], kLevels[d][limit], to == 1 ? kSaver[d] : kTop[d]}));
                 }
@@ -645,6 +687,7 @@ int main()
   rampAndCooldown();
   hot105LeaseCut();
   shutdownAndHysteresis();
+  productionCriticalMargin();
   dieFaults();
   adcFaults();
   energyAndPowerTransitions();
@@ -652,5 +695,5 @@ int main()
   modeFaultMatrix();
   simultaneousTripAndModeChange();
   scalingBoundaries();
-  std::puts("thermal_shutdown_stress_host: ramp, shutdown, sensor faults, Energy Mode and scaling passed");
+  std::puts("thermal_shutdown_stress_host: ramp, shutdown, stock-critical halt, sensor faults, Energy Mode and scaling passed");
 }

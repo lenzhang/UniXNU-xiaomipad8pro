@@ -188,14 +188,13 @@ struct Scene {
   CHECK(x.step(1, 2, 801).after == State::warm);          // held down to 80.0 (5 C hysteresis)
   CHECK(x.step(1, 2, 800).after == State::warm);
   CHECK(x.step(1, 2, 799).after == State::normal);
-  CHECK(x.step(0, 2, 1060).after == State::warm);         // cpu-0-0-1 passes at 118 (capped to 110 by the critical 115)
+  CHECK(x.step(0, 2, 1179).after == State::warm);         // cpu-0-0-1 passes at 118 (margin 0: the critical 125 does not cap it)
   CHECK(x.step(0, 1, 1050).after == State::passive);      // cpu-0-0-0 passes at 105
   CHECK(x.step(0, 1, 1000).after == State::passive);      // held to 100.0
   CHECK(x.step(0, 1, 999).after == State::warm);
+  CHECK(x.step(0, 2, 1180).after == State::passive);
+  CHECK(x.step(0, 2, 1100).after == State::passive);      // 118 - 8 = 110: held
   CHECK(x.step(0, 2, 1099).after == State::warm);
-  CHECK(x.step(0, 2, 1100).after == State::passive);
-  CHECK(x.step(0, 2, 1020).after == State::passive);      // 110 - 8 = 102: held
-  CHECK(x.step(0, 2, 1019).after == State::warm);
   CHECK(x.step(3, 8, 1049).after == State::warm);         // ddr has no passive trip: the SoC's lowest (105) counts
   CHECK(x.step(3, 8, 1050).after == State::passive);
   CHECK(x.step(3, 8, 999).after == State::warm);
@@ -224,20 +223,20 @@ struct Scene {
   auto &f = *fStorage;
   f.stepMs = 20;
   for (unsigned i = 0; i < 50; ++i) {
-    e = f.step(1, 1, 1200);
+    e = f.step(1, 1, 1250);
     CHECK(e.after == State::passive && e.criticalPending);
   }
-  CHECK(f.step(1, 1, 1200).after == State::critical);      // 50 x 20 ms after the first
+  CHECK(f.step(1, 1, 1250).after == State::critical);      // 50 x 20 ms after the first
   auto stalledStorage = std::make_unique<Scene>();
   auto &stalled = *stalledStorage;
   PolicyConfig stallConfig;
   stallConfig.criticalMaxGapMs = 100;
   stalled.p = Policy(stallConfig);
-  CHECK(stalled.step(1, 1, 1150).criticalPending);
-  CHECK(stalled.step(1, 1, 1150).criticalPending);  // An unobserved 1 s gap cannot prove continuous heat.
+  CHECK(stalled.step(1, 1, 1250).criticalPending);
+  CHECK(stalled.step(1, 1, 1250).criticalPending);  // An unobserved 1 s gap cannot prove continuous heat.
   stalled.stepMs = 100;
-  for (unsigned i = 0; i < 9; ++i) CHECK(stalled.step(1, 1, 1150).criticalPending);
-  CHECK(stalled.step(1, 1, 1150).after == State::critical);
+  for (unsigned i = 0; i < 9; ++i) CHECK(stalled.step(1, 1, 1250).criticalPending);
+  CHECK(stalled.step(1, 1, 1250).after == State::critical);
   // unknown: no usable sensor for 5 s (and two updates); the state is kept meanwhile
   auto zStorage = std::make_unique<Scene>();
   auto &z = *zStorage;
