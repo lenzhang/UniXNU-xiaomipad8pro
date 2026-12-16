@@ -14,14 +14,40 @@
 //                                         client (the B3 gate's skel; a round trip, not an inference)
 //   htp = not available (<reason>)        when the driver or the module open fails; no rate is invented
 //
+// `vision` mode answers the owner question "do Apple's built-in Vision features still work without the
+// neural engine, and how fast" (2026-12-16). One line per fact, in this order:
+//   image = ...                           the input: a path from --image, or the runtime-synthesised image
+//   vision <name> devices[<stage>] = ...  the compute devices Vision supports per compute stage (main,
+//                                         postProcessing); "unavailable (...)" when the request does not
+//                                         expose them - this is the line that shows whether Vision lists
+//                                         a neural engine on this identity
+//   vision <name> = works|fails, ...      the result count, then first/median/max latency of N runs after
+//                                         one warm-up (first = the warm-up, which pays the model load)
+//   vision <name> [cpu|gpu] = ...         the same request forced onto that device (MLComputeDevice class)
+//   vision text-* strings/match = ...     what Live Text read and whether it matches what was drawn
+//   vision person-* note = ...            the synthetic input has no person: mask content not judged
+// names: foreground-mask (VNGenerateForegroundInstanceMaskRequest), text-accurate and text-fast
+// (VNRecognizeTextRequest), classify (VNClassifyImageRequest), person-balanced and person-accurate
+// (VNGeneratePersonSegmentationRequest).
+//
 // Usage: npu-coreml-probe [--model PATH.mlmodelc] [--predictions N] [--htp-roundtrips N]
 //   --model           a compiled Core ML model directory; omit it to print only the device and sysctl lines
 //   --predictions     predictions per compute-unit run (default 500)
 //   --htp-roundtrips  calculator round trips (default 1000)
+//        npu-coreml-probe vision [--image PATH] [--vision-runs N]
+//   --image           an owner-supplied photo for the vision requests; omit it to synthesise one at run
+//                     time (three lines of large dark text on a light background + one high-contrast
+//                     solid disc on a plain background; nothing is downloaded and no photo is committed)
+//   --vision-runs     timed runs per request per device choice after the warm-up (default 5)
 // Built by build.sh (arm64e, host SDK); the FastRPC port's C sources compile in beside this file, so the
 // probe carries no dylib dependency. The binary, the model and the compiled model are never committed.
 #import <Foundation/Foundation.h>
 #import <CoreML/CoreML.h>
+#import <Vision/Vision.h>
+#import <CoreText/CoreText.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreVideo/CoreVideo.h>
+#import <ImageIO/ImageIO.h>
 #include <remote.h>
 #include <AEEStdErr.h>
 #include <cdsprpc_darwin.h>
@@ -233,35 +259,368 @@ static void runHtpRoundTrips(NSInteger count) {
     if (ioClosed != KERN_SUCCESS) fprintf(stderr, "npu-coreml-probe: IOServiceClose failed: 0x%x\n", (unsigned)ioClosed);
 }
 
+// ---- vision mode (owner question 2026-12-16: do Apple's built-in Vision features still work, and how
+// fast, on an identity with no Apple Neural Engine) ----
+
+// The text the synthesised image draws; Live Text must read these back (nothing here is a real photo or
+// a real person; the strings are fixed probe markers).
+static NSArray<NSString *> *visionDrawnLines(void) {
+    return @[@"PIANO VISION PROBE", @"LIVE TEXT SECOND LINE", @"LIVE TEXT THIRD LINE"];
+}
+
+// One high-contrast foreground object (a solid dark disc) on a plain light background plus three lines of
+// large dark text, drawn with Core Graphics / Core Text at run time. Nothing is downloaded; the image
+// exists only inside this process.
+static CGImageRef synthesizeVisionImage(size_t *outWidth, size_t *outHeight) {
+    const size_t width = 1600, height = 1200;
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+    CGContextRef context =
+        CGBitmapContextCreate(NULL, width, height, 8, 0, colorSpace, kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(colorSpace);
+    if (!context) return NULL;
+    CGContextSetRGBFillColor(context, 1.0, 1.0, 1.0, 1.0);
+    CGContextFillRect(context, CGRectMake(0.0, 0.0, width, height));
+    // the foreground object: a solid disc, away from the text, on the plain background
+    CGContextSetRGBFillColor(context, 0.0, 0.0, 0.0, 1.0);
+    CGContextFillEllipseInRect(context, CGRectMake(1150.0, 120.0, 360.0, 360.0));
+    // three lines of large dark text (Core Text) in the upper area
+    CTFontRef font = CTFontCreateWithName(CFSTR("Helvetica-Bold"), 72.0, NULL);
+    CGColorRef dark = CGColorCreateGenericRGB(0.05, 0.05, 0.05, 1.0);
+    NSDictionary<NSAttributedStringKey, id> *attributes = @{
+        (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
+        (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)dark,
+    };
+    CGColorRelease(dark);
+    if (font) {
+        const CGFloat lineY[] = {1020.0, 920.0, 820.0};
+        NSArray<NSString *> *lines = visionDrawnLines();
+        for (NSUInteger i = 0; i < lines.count && i < sizeof lineY / sizeof lineY[0]; i++) {
+            NSAttributedString *string =
+                [[NSAttributedString alloc] initWithString:lines[i] attributes:attributes];
+            CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)string);
+            CGContextSetTextPosition(context, 80.0, lineY[i]);
+            CTLineDraw(line, context);
+            CFRelease(line);
+        }
+    }
+    CGImageRef image = CGBitmapContextCreateImage(context);
+    CGContextRelease(context);
+    if (font) CFRelease(font);
+    if (outWidth) *outWidth = width;
+    if (outHeight) *outHeight = height;
+    return image;
+}
+
+static CGImageRef loadVisionImage(NSString *path, size_t *outWidth, size_t *outHeight) {
+    CGImageSourceRef source =
+        CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
+    if (!source) return NULL;
+    CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, NULL);
+    CFRelease(source);
+    if (image) {
+        if (outWidth) *outWidth = CGImageGetWidth(image);
+        if (outHeight) *outHeight = CGImageGetHeight(image);
+    }
+    return image;
+}
+
+static double medianOf(NSArray<NSNumber *> *values) {
+    NSArray<NSNumber *> *sorted = [values sortedArrayUsingSelector:@selector(compare:)];
+    NSUInteger count = sorted.count;
+    if (count == 0) return 0.0;
+    if (count % 2 == 1) return sorted[count / 2].doubleValue;
+    return (sorted[count / 2 - 1].doubleValue + sorted[count / 2].doubleValue) / 2.0;
+}
+
+// Result-count segments, one per request family.
+static NSString *foregroundMaskSummary(VNRequest *request) {
+    VNInstanceMaskObservation *observation =
+        ((VNGenerateForegroundInstanceMaskRequest *)request).results.firstObject;
+    if (!observation) return @"instances = 0";
+    CVPixelBufferRef mask = observation.instanceMask;
+    return [NSString stringWithFormat:@"instances = %lu, mask = %zux%zu",
+            (unsigned long)observation.allInstances.count,
+            mask ? (size_t)CVPixelBufferGetWidth(mask) : (size_t)0,
+            mask ? (size_t)CVPixelBufferGetHeight(mask) : (size_t)0];
+}
+
+static NSString *textSummary(VNRequest *request) {
+    return [NSString stringWithFormat:@"observations = %lu",
+            (unsigned long)((VNRecognizeTextRequest *)request).results.count];
+}
+
+static NSString *classifySummary(VNRequest *request) {
+    return [NSString stringWithFormat:@"classifications = %lu",
+            (unsigned long)((VNClassifyImageRequest *)request).results.count];
+}
+
+static NSString *personSummary(VNRequest *request) {
+    VNPixelBufferObservation *observation =
+        ((VNGeneratePersonSegmentationRequest *)request).results.firstObject;
+    CVPixelBufferRef mask = observation.pixelBuffer;
+    if (!mask) return @"mask = none";
+    return [NSString stringWithFormat:@"mask = %zux%zu", (size_t)CVPixelBufferGetWidth(mask),
+            (size_t)CVPixelBufferGetHeight(mask)];
+}
+
+// What Live Text read back, and whether it matches what the synthesised image drew.
+static NSString *normalizeText(NSString *string) {
+    NSString *trimmed = [string stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *collapsed = [[trimmed componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+                           componentsJoinedByString:@" "];
+    return [collapsed uppercaseString];
+}
+
+static void printTextStrings(NSString *name, VNRequest *request, NSArray<NSString *> *drawn);
+
+static void textAccurateStrings(VNRequest *request) {
+    printTextStrings(@"text-accurate", request, visionDrawnLines());
+}
+
+static void textFastStrings(VNRequest *request) {
+    printTextStrings(@"text-fast", request, visionDrawnLines());
+}
+
+static void printTextStrings(NSString *name, VNRequest *request, NSArray<NSString *> *drawn) {
+    NSArray<VNRecognizedTextObservation *> *observations = ((VNRecognizeTextRequest *)request).results;
+    NSMutableArray<NSString *> *observed = [NSMutableArray array];
+    for (VNRecognizedTextObservation *observation in observations) {
+        VNRecognizedText *candidate = [observation topCandidates:1].firstObject;
+        if (candidate) [observed addObject:candidate.string];
+    }
+    if (observed.count == 0) {
+        printf("vision %s strings = <none>\n", name.UTF8String);
+    } else {
+        NSMutableArray<NSString *> *quoted = [NSMutableArray array];
+        for (NSString *string in observed) [quoted addObject:[NSString stringWithFormat:@"\"%@\"", string]];
+        printf("vision %s strings = %s\n", name.UTF8String, [[quoted componentsJoinedByString:@" | "] UTF8String]);
+    }
+    NSMutableSet<NSString *> *observedNormalized = [NSMutableSet set];
+    for (NSString *string in observed) [observedNormalized addObject:normalizeText(string)];
+    NSUInteger matched = 0;
+    for (NSString *line in drawn)
+        if ([observedNormalized containsObject:normalizeText(line)]) matched++;
+    const char *verdict = matched == drawn.count ? "yes" : (matched > 0 ? "partial" : "no");
+    printf("vision %s match = %s\n", name.UTF8String, verdict);
+}
+
+// One request entry: the supported devices per compute stage, then the request three ways - default,
+// forced CPU, forced GPU - each as one warm-up (its latency is the "first" number; model load is part of
+// what the owner experiences) plus N timed runs, reported as median and max. Every run gets a fresh
+// VNImageRequestHandler: a handler reused across performs answers later requests from its cached
+// observations (sub-millisecond "latencies" that measure nothing), so the timer would not see the work.
+static void runVisionRequest(NSString *name, VNRequest *(^factory)(void), CGImageRef image,
+                             NSArray<id<MLComputeDeviceProtocol>> *devices, NSInteger runs,
+                             NSString *(*summary)(VNRequest *request), void (*afterDefault)(VNRequest *request)) {
+    NSError *deviceError = nil;
+    NSDictionary<VNComputeStage, NSArray<id<MLComputeDeviceProtocol>> *> *supported =
+        [factory() supportedComputeStageDevicesAndReturnError:&deviceError];
+    if (!supported) {
+        printf("vision %s devices = unavailable (%s %ld: %s)\n", name.UTF8String,
+               deviceError.domain.UTF8String ?: "unknown", (long)deviceError.code,
+               deviceError.localizedDescription.UTF8String ?: "unknown");
+    } else if (supported.count == 0) {
+        printf("vision %s devices = none reported\n", name.UTF8String);
+    } else {
+        NSArray<VNComputeStage> *stages = [supported.allKeys sortedArrayUsingSelector:@selector(compare:)];
+        for (VNComputeStage stage in stages) {
+            NSMutableArray<NSString *> *stageNames = [NSMutableArray array];
+            for (id<MLComputeDeviceProtocol> device in supported[stage])
+                [stageNames addObject:deviceName(device)];
+            printf("vision %s devices[%s] = %s\n", name.UTF8String, stage.UTF8String,
+                   stageNames.count ? [[stageNames componentsJoinedByString:@", "] UTF8String] : "<none>");
+        }
+    }
+    id<MLComputeDeviceProtocol> cpuDevice = nil, gpuDevice = nil;
+    for (id<MLComputeDeviceProtocol> device in devices) {
+        if (!cpuDevice && [device isKindOfClass:[MLCPUComputeDevice class]]) cpuDevice = device;
+        if (!gpuDevice && [device isKindOfClass:[MLGPUComputeDevice class]]) gpuDevice = device;
+    }
+    for (NSInteger mode = 0; mode < 3; mode++) {
+        NSString *entryName = name;
+        if (mode == 1) entryName = [NSString stringWithFormat:@"%@ [cpu]", name];
+        if (mode == 2) entryName = [NSString stringWithFormat:@"%@ [gpu]", name];
+        VNRequest *request = factory();
+        if (mode > 0) {
+            if (!supported) {
+                printf("vision %s = skipped (devices not exposed)\n", entryName.UTF8String);
+                continue;
+            }
+            id<MLComputeDeviceProtocol> forced = mode == 1 ? cpuDevice : gpuDevice;
+            if (!forced) {
+                printf("vision %s = unavailable (no %s device)\n", entryName.UTF8String, mode == 1 ? "cpu" : "gpu");
+                continue;
+            }
+            // The API only allows a forced device where every compute stage lists it; say so instead of
+            // performing a request Vision would reject at run time.
+            Class forcedClass = mode == 1 ? [MLCPUComputeDevice class] : [MLGPUComputeDevice class];
+            VNComputeStage unsupportedStage = nil;
+            for (VNComputeStage stage in supported) {
+                BOOL listed = NO;
+                for (id<MLComputeDeviceProtocol> device in supported[stage])
+                    if ([device isKindOfClass:forcedClass]) { listed = YES; break; }
+                if (!listed) { unsupportedStage = stage; break; }
+            }
+            if (unsupportedStage) {
+                printf("vision %s = unavailable (%s not supported on stage %s)\n", entryName.UTF8String,
+                       mode == 1 ? "cpu" : "gpu", unsupportedStage.UTF8String);
+                continue;
+            }
+            for (VNComputeStage stage in supported) [request setComputeDevice:forced forComputeStage:stage];
+        }
+        NSError *error = nil;
+        VNImageRequestHandler *warmHandler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+        const uint64_t warmStart = mach_absolute_time();
+        BOOL warmOK = [warmHandler performRequests:@[request] error:&error];
+        double first = seconds_between(warmStart, mach_absolute_time());
+        if (!warmOK) {
+            printf("vision %s = fails, error = %s %ld: %s\n", entryName.UTF8String,
+                   error.domain.UTF8String ?: "unknown", (long)error.code,
+                   error.localizedDescription.UTF8String ?: "unknown");
+            continue;
+        }
+        NSMutableArray<NSNumber *> *latencies = [NSMutableArray array];
+        VNRequest *lastRequest = request;
+        BOOL allOK = YES;
+        for (NSInteger i = 0; i < runs; i++) {
+            VNRequest *runRequest = factory();
+            if (mode > 0) {
+                for (VNComputeStage stage in supported)
+                    [runRequest setComputeDevice:mode == 1 ? cpuDevice : gpuDevice forComputeStage:stage];
+            }
+            NSError *runError = nil;
+            VNImageRequestHandler *runHandler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+            const uint64_t start = mach_absolute_time();
+            if (![runHandler performRequests:@[runRequest] error:&runError]) {
+                printf("vision %s = fails, error = %s %ld: %s\n", entryName.UTF8String,
+                       runError.domain.UTF8String ?: "unknown", (long)runError.code,
+                       runError.localizedDescription.UTF8String ?: "unknown");
+                allOK = NO;
+                break;
+            }
+            lastRequest = runRequest;
+            [latencies addObject:@(seconds_between(start, mach_absolute_time()))];
+        }
+        if (!allOK) continue;
+        double maxLatency = 0.0;
+        for (NSNumber *latency in latencies)
+            if (latency.doubleValue > maxLatency) maxLatency = latency.doubleValue;
+        NSString *countPart =
+            mode == 0 ? [NSString stringWithFormat:@", %@", summary(lastRequest)] : @"";
+        printf("vision %s = works%s, first = %.1f ms, median = %.1f ms, max = %.1f ms, runs = %ld\n",
+               entryName.UTF8String, countPart.UTF8String, first * 1000.0,
+               medianOf(latencies) * 1000.0, maxLatency * 1000.0, (long)runs);
+        if (mode == 0 && afterDefault) afterDefault(lastRequest);
+    }
+}
+
+static void runVisionMode(NSString *imagePath, NSInteger runs) {
+    NSArray<id<MLComputeDeviceProtocol>> *devices = MLAllComputeDevices();
+    printComputeDevices(devices);
+    CGImageRef image = NULL;
+    size_t width = 0, height = 0;
+    if (imagePath) {
+        image = loadVisionImage(imagePath, &width, &height);
+        if (!image) {
+            fprintf(stderr, "npu-coreml-probe: cannot read image %s\n", imagePath.UTF8String);
+            printf("image = %s (load failed)\n", imagePath.UTF8String);
+            return;
+        }
+        printf("image = %s %zux%zu\n", imagePath.UTF8String, width, height);
+    } else {
+        image = synthesizeVisionImage(&width, &height);
+        if (!image) {
+            fprintf(stderr, "npu-coreml-probe: image synthesis failed\n");
+            printf("image = synthetic (creation failed)\n");
+            return;
+        }
+        printf("image = synthetic %zux%zu (3 text lines + 1 solid disc)\n", width, height);
+    }
+    runVisionRequest(@"foreground-mask", ^{ return [[VNGenerateForegroundInstanceMaskRequest alloc] init]; },
+                     image, devices, runs, foregroundMaskSummary, NULL);
+    runVisionRequest(@"text-accurate",
+                     ^{
+                         VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
+                         request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+                         return request;
+                     },
+                     image, devices, runs, textSummary, textAccurateStrings);
+    runVisionRequest(@"text-fast",
+                     ^{
+                         VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
+                         request.recognitionLevel = VNRequestTextRecognitionLevelFast;
+                         return request;
+                     },
+                     image, devices, runs, textSummary, textFastStrings);
+    runVisionRequest(@"classify", ^{ return [[VNClassifyImageRequest alloc] init]; },
+                     image, devices, runs, classifySummary, NULL);
+    runVisionRequest(@"person-balanced",
+                     ^{
+                         VNGeneratePersonSegmentationRequest *request =
+                             [[VNGeneratePersonSegmentationRequest alloc] init];
+                         request.qualityLevel = VNGeneratePersonSegmentationRequestQualityLevelBalanced;
+                         return request;
+                     },
+                     image, devices, runs, personSummary, NULL);
+    if (!imagePath)
+        printf("vision person-balanced note = no person in input: mask content not judged\n");
+    runVisionRequest(@"person-accurate",
+                     ^{
+                         VNGeneratePersonSegmentationRequest *request =
+                             [[VNGeneratePersonSegmentationRequest alloc] init];
+                         request.qualityLevel = VNGeneratePersonSegmentationRequestQualityLevelAccurate;
+                         return request;
+                     },
+                     image, devices, runs, personSummary, NULL);
+    if (!imagePath)
+        printf("vision person-accurate note = no person in input: mask content not judged\n");
+    CGImageRelease(image);
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         NSString *modelPath = nil;
         NSInteger predictions = 500;
         NSInteger roundTrips = 1000;
+        BOOL visionMode = NO;
+        NSString *imagePath = nil;
+        NSInteger visionRuns = 5;
         for (int i = 1; i < argc; i++) {
             NSString *arg = [NSString stringWithUTF8String:argv[i]];
-            if ([arg isEqualToString:@"--model"] && i + 1 < argc) modelPath = [NSString stringWithUTF8String:argv[++i]];
+            if ([arg isEqualToString:@"vision"]) visionMode = YES;
+            else if ([arg isEqualToString:@"--image"] && i + 1 < argc) imagePath = [NSString stringWithUTF8String:argv[++i]];
+            else if ([arg isEqualToString:@"--vision-runs"] && i + 1 < argc)
+                visionRuns = [[NSString stringWithUTF8String:argv[++i]] integerValue];
+            else if ([arg isEqualToString:@"--model"] && i + 1 < argc) modelPath = [NSString stringWithUTF8String:argv[++i]];
             else if ([arg isEqualToString:@"--predictions"] && i + 1 < argc)
                 predictions = [[NSString stringWithUTF8String:argv[++i]] integerValue];
             else if ([arg isEqualToString:@"--htp-roundtrips"] && i + 1 < argc)
                 roundTrips = [[NSString stringWithUTF8String:argv[++i]] integerValue];
             else {
-                fprintf(stderr, "usage: npu-coreml-probe [--model PATH.mlmodelc] [--predictions N] [--htp-roundtrips N]\n");
+                fprintf(stderr,
+                        "usage: npu-coreml-probe [--model PATH.mlmodelc] [--predictions N] [--htp-roundtrips N]\n"
+                        "       npu-coreml-probe vision [--image PATH] [--vision-runs N]\n");
                 return 64;
             }
         }
         if (predictions < 1) predictions = 1;
         if (roundTrips < 1) roundTrips = 1;
-        NSArray<id<MLComputeDeviceProtocol>> *devices = MLAllComputeDevices();
-        printComputeDevices(devices);
-        if (modelPath) {
-            NSURL *modelURL = [NSURL fileURLWithPath:modelPath isDirectory:YES];
-            printPlanSupport(modelURL, devices);
-            timePredictions(modelURL, MLComputeUnitsCPUOnly, predictions);
-            timePredictions(modelURL, MLComputeUnitsCPUAndGPU, predictions);
+        if (visionRuns < 1) visionRuns = 1;
+        if (visionMode) {
+            runVisionMode(imagePath, visionRuns);
+        } else {
+            if (imagePath) fprintf(stderr, "npu-coreml-probe: --image applies to vision mode only\n");
+            NSArray<id<MLComputeDeviceProtocol>> *devices = MLAllComputeDevices();
+            printComputeDevices(devices);
+            if (modelPath) {
+                NSURL *modelURL = [NSURL fileURLWithPath:modelPath isDirectory:YES];
+                printPlanSupport(modelURL, devices);
+                timePredictions(modelURL, MLComputeUnitsCPUOnly, predictions);
+                timePredictions(modelURL, MLComputeUnitsCPUAndGPU, predictions);
+            }
+            printFastrpcState();
+            runHtpRoundTrips(roundTrips);
         }
-        printFastrpcState();
-        runHtpRoundTrips(roundTrips);
     }
     return 0;
 }
