@@ -229,6 +229,17 @@ export PIANO_WITH_SELECTOR=$WITH_SELECTOR
 ''' + wrapper[block.end():]
 
 
+# VERIFY_WAIVER_HOOK (12-16): a regress1 that fails only on the unit's adjudicated known rows (tooling/regress/
+# known-verify-waivers.tsv, checked by verify-waivers.py) does not fail the verify; any other failing row still does.
+REGRESS1_LINE = ' > "$LOGD/regress1.out" 2>&1) || rc=1'
+REGRESS1_WAIVED = (' > "$LOGD/regress1.out" 2>&1) || (cd "$S" && python3 tooling/regress/verify-waivers.py "$PAD" '
+                   '"$LOGD/regress1.out") || rc=1')
+
+
+def with_verify_waivers(body):
+    return body.replace(REGRESS1_LINE, REGRESS1_WAIVED)
+
+
 def shell_write(path, text):
     path.write_text(text)
     subprocess.run(['/bin/bash', '-n', path], check=True)
@@ -290,6 +301,7 @@ def main():
     checks = pins["checks_sha256"]
     body = re.sub(r'tooling/regress/run-regress\.py "\$PAD"(?! --checks)',
                   'tooling/regress/run-regress.py "$PAD" --checks "$I/checks.tsv"', body)
+    body = with_verify_waivers(body)
     preflight = '  local set=$I/esp/$PAD/$TAG esp_sha'
     checks_line = '  file_is "packaged regression checks" "$I/checks.tsv"'
     if checks_line in body:

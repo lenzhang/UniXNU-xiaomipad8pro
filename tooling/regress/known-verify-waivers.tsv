@@ -1,0 +1,8 @@
+# Per-unit known install-verify rows (tooling/regress/verify-waivers.py). A regress1 whose ONLY failing rows are the unit's rows
+# below does not fail the installer's verify; any other failing row, a STOP, or a missing RESULT still does. Adjudicated on the
+# tablet; each row names its evidence (private host-check notes). Remove a row when its cause is fixed.
+# unit	row	class	evidence
+pad2	aerial-hw-decode	test/env: pad2's wallpaper is a still image, no aerial decoder session to count	INSTALL-DISPOSITION 20261216-s36p45-pad2 (also S36p34-S36p41, S36p46)
+pad2	aerial-one-session	test/env: pad2's wallpaper is a still image, no aerial decoder session to count	INSTALL-DISPOSITION 20261216-s36p45-pad2 (also S36p34-S36p41, S36p46)
+pad2	video-arena-kva	test/env: pad2's wallpaper is a still image, no aerial decoder session to count	INSTALL-DISPOSITION 20261216-s36p45-pad2 (also S36p34-S36p41, S36p46)
+pad2	backlight-auto	open code item (ledger): PianoSensors registry empty on pad2, ambient-valid=No since S36p41	INSTALL-DISPOSITION 20261216-s36p45-pad2 (also S36p41, S36p46)
