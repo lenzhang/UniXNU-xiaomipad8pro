@@ -19,6 +19,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <new>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -26,6 +27,27 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+
+// Test-only allocation counter for the key build. The streaming key must not
+// allocate a buffer the size of its source: the largest allocation made while
+// key_build_counting is set lands in key_build_peak. Replacing the global
+// allocation functions is the only way to see what make_direct_shader_key
+// allocates from this binary.
+bool key_build_counting = false;
+size_t key_build_peak = 0;
+
+void* operator new(std::size_t size)
+{
+    if (key_build_counting && size > key_build_peak)
+        key_build_peak = size;
+    void* pointer = std::malloc(size);
+    if (!pointer)
+        throw std::bad_alloc();
+    return pointer;
+}
+
+void operator delete(void* pointer) noexcept { std::free(pointer); }
+void operator delete(void* pointer, std::size_t) noexcept { std::free(pointer); }
 
 namespace {
 
@@ -228,6 +250,159 @@ DirectShaderKeyInput air_input(std::span<const std::byte> source, std::string_vi
 }
 
 DirectShaderKey key_of(uint32_t seed) { return *make_direct_shader_key(air_input(source_bytes(seed, 48))); }
+
+// The buffered key build this suite replaced, kept here as the golden
+// reference: every field appended to one std::vector<std::byte>, hashed in a
+// single digest. The streaming build must produce byte-identical keys.
+namespace legacy_key_build {
+
+void put_u32(std::vector<std::byte>& out, uint32_t value)
+{
+    for (unsigned shift = 0; shift < 32; shift += 8)
+        out.push_back(std::byte(value >> shift));
+}
+
+// Every variable-length field is length-prefixed, so no two inputs share bytes.
+void put_bytes(std::vector<std::byte>& out, std::span<const std::byte> data)
+{
+    put_u32(out, uint32_t(data.size()));
+    put_u32(out, uint32_t(uint64_t(data.size()) >> 32));
+    out.insert(out.end(), data.begin(), data.end());
+}
+
+void put_text(std::vector<std::byte>& out, std::string_view text)
+{
+    put_bytes(out, std::as_bytes(std::span{text}));
+}
+
+void put_u64(std::vector<std::byte>& out, uint64_t value)
+{
+    put_u32(out, uint32_t(value));
+    put_u32(out, uint32_t(value >> 32));
+}
+
+// The members of the compiler's ABI structs, one word each.
+void put_spec(std::vector<std::byte>& out, const piano_direct_spec& spec)
+{
+    put_u32(out, spec.id);
+    put_u32(out, spec.value);
+    put_u32(out, spec.kind);
+    put_u32(out, spec.index);
+    put_u32(out, spec.mask);
+}
+
+void put_descriptor(std::vector<std::byte>& out, const piano_direct_descriptor& descriptor)
+{
+    put_u32(out, descriptor.binding);
+    put_u32(out, descriptor.heap_index);
+    put_u32(out, descriptor.flags);
+    put_u32(out, descriptor.texture_slot);
+    put_u32(out, descriptor.sample_type);
+    put_u32(out, descriptor.sampler_slot);
+    put_u32(out, descriptor.sampler_state);
+    put_u32(out, descriptor.min_lod_bits);
+    put_u32(out, descriptor.max_lod_bits);
+    put_u32(out, descriptor.storage_levels);
+}
+
+void put_push_word(std::vector<std::byte>& out, const piano_direct_push_word& word)
+{
+    put_u32(out, word.offset);
+    put_u32(out, word.kind);
+    put_u32(out, word.index);
+    put_u32(out, word.mask);
+}
+
+void put_rt_slot(std::vector<std::byte>& out, const piano_direct_rt_slot& slot)
+{
+    put_u32(out, slot.set);
+    put_u32(out, slot.binding);
+    put_u32(out, slot.slot);
+    put_u32(out, slot.kind);
+}
+
+std::optional<DirectShaderKey> make(const DirectShaderKeyInput& input)
+{
+    if (input.build_tag.empty())
+        return std::nullopt;
+    std::vector<piano_direct_spec> specs(input.specs.begin(), input.specs.end());
+    std::sort(specs.begin(), specs.end(), [](const piano_direct_spec& a, const piano_direct_spec& b) {
+        return std::tie(a.id, a.value, a.kind, a.index, a.mask) <
+               std::tie(b.id, b.value, b.kind, b.index, b.mask);
+    });
+    for (size_t i = 1; i < specs.size(); ++i)
+        if (specs[i - 1].id == specs[i].id)
+            return std::nullopt;
+
+    std::vector<std::byte> material;
+    put_text(material, "piano-a830-ir3-cache-key");
+    put_u32(material, format::format_version);
+    put_u32(material, uint32_t(input.kind));
+    put_u32(material, input.chip_id);
+    put_u32(material, uint32_t(input.uche_trap));
+    put_u32(material, uint32_t(input.uche_trap >> 32));
+    put_text(material, input.build_tag);
+    put_bytes(material, input.source);
+    put_text(material, input.entry);
+    for (const uint32_t extent : input.local_size)
+        put_u32(material, extent);
+    put_u32(material, input.raytracing ? 1 : 0);
+    put_u32(material, input.caps.shared_bytes);
+    put_u32(material, input.caps.native_subgroup_size);
+    put_u32(material, input.caps.max_subgroups);
+    put_u32(material, input.max_threads);
+    const auto constants = [&](std::span<const piano_direct_function_constant> values) {
+        put_u64(material, values.size());
+        for (const auto& value : values) {
+            put_u32(material, value.index);
+            put_u32(material, value.metal_data_type);
+            put_bytes(material, std::as_bytes(std::span(value.bytes, value.length)));
+            put_text(material, value.name ? std::string_view(value.name, value.name_length) : std::string_view{});
+        }
+    };
+    constants(input.constants);
+    put_u64(material, input.links.size());
+    for (const auto& link : input.links) {
+        put_bytes(material, std::as_bytes(std::span(link.input, link.bytes)));
+        put_text(material, link.entry ? link.entry : "");
+        put_text(material, link.specialized_name ? link.specialized_name : "");
+        put_u32(material, link.visibility);
+        constants({link.constants, link.constant_count});
+    }
+    put_u32(material, input.allowed_isam);
+    put_u32(material, input.pack_tile_payload ? 1 : 0);
+    put_u32(material, input.fold_tile_exports ? 1 : 0);
+    put_u32(material, input.bindings);
+    put_u32(material, input.writes);
+    put_u32(material, input.root_offset);
+    put_u32(material, input.region_offset);
+    put_u32(material, input.threadgroup_mask);
+    put_u32(material, input.static_threadgroup_bytes);
+    put_u32(material, input.blob_binding);
+    put_u64(material, input.blob_bytes);
+    put_bytes(material, input.blob);
+    put_u64(material, specs.size());
+    for (const piano_direct_spec& spec : specs)
+        put_spec(material, spec);
+    put_u64(material, input.descriptors.size());
+    for (const piano_direct_descriptor& descriptor : input.descriptors)
+        put_descriptor(material, descriptor);
+    put_u64(material, input.push_words.size());
+    for (const piano_direct_push_word& word : input.push_words)
+        put_push_word(material, word);
+    put_u64(material, input.rt_slots.size());
+    for (const piano_direct_rt_slot& slot : input.rt_slots)
+        put_rt_slot(material, slot);
+    for (const uint32_t binding : input.storage_bindings)
+        put_u32(material, binding);
+
+    DirectShaderKey key;
+    const format::Digest digest = format::sha256(material.data(), material.size());
+    std::copy(digest.begin(), digest.end(), key.bytes.begin());
+    return key;
+}
+
+} // namespace legacy_key_build
 
 std::filesystem::path entry_file(const std::filesystem::path& root, const DirectShaderKey& key)
 {
@@ -1270,6 +1445,81 @@ void test_user_options(const std::filesystem::path& root)
     CHECK(DirectShaderCache::user_options(false).directory.empty());
 }
 
+// The streaming key build must produce the same keys as the buffered build it
+// replaced, on empty, small, constants-bearing, link-bearing, blob-bearing and
+// >16 MB inputs alike.
+void test_key_stream_golden(const std::filesystem::path&)
+{
+    context = "key-stream golden: ";
+    const std::string tag = "tests/mesa-cecc0e96/translator-c179";
+
+    DirectShaderKeyInput empty;
+    empty.build_tag = tag;
+    CHECK(legacy_key_build::make(empty) == make_direct_shader_key(empty));
+
+    const std::vector<std::byte> air = source_bytes(5, 48);
+    DirectShaderKeyInput small = air_input(air);
+    CHECK(legacy_key_build::make(small) == make_direct_shader_key(small));
+
+    const uint8_t const_bytes[] = {1, 2, 3, 4};
+    const piano_direct_function_constant constants[] = {
+        {7, 2, const_bytes, sizeof(const_bytes), "value", 5},
+        {3, 1, nullptr, 0, nullptr, 0},
+    };
+    DirectShaderKeyInput with_constants = air_input(air);
+    with_constants.constants = constants;
+    CHECK(legacy_key_build::make(with_constants) == make_direct_shader_key(with_constants));
+
+    const std::vector<std::byte> container = source_bytes(9, 64);
+    const piano_direct_function_constant link_constants[] = {{1, 1, const_bytes, sizeof(const_bytes), "k", 1}};
+    const piano_direct_linked_function links[] = {
+        {reinterpret_cast<const uint8_t*>(container.data()), container.size(), "aux", "aux_spec",
+         link_constants, std::size(link_constants), 3},
+    };
+    DirectShaderKeyInput with_links = air_input(air);
+    with_links.links = links;
+    CHECK(legacy_key_build::make(with_links) == make_direct_shader_key(with_links));
+
+    const std::vector<std::byte> blob = source_bytes(7, 64);
+    DirectShaderKeyInput with_blob = air_input(air);
+    with_blob.blob = blob;
+    with_blob.blob_bytes = blob.size();
+    CHECK(legacy_key_build::make(with_blob) == make_direct_shader_key(with_blob));
+
+    // A source larger than any library container the cache has ever seen.
+    const std::vector<std::byte> big = source_bytes(11, size_t{17} << 20);
+    DirectShaderKeyInput huge = air_input(big);
+    CHECK(legacy_key_build::make(huge) == make_direct_shader_key(huge));
+    context.clear();
+}
+
+// The streaming key build never allocates a buffer the size of its source.
+void test_key_stream_allocation(const std::filesystem::path&)
+{
+    context = "key-stream allocation: ";
+    const std::vector<std::byte> big = source_bytes(11, size_t{17} << 20);
+    DirectShaderKeyInput huge = air_input(big);
+
+    // The harness sees the allocations it must see: the buffered build really
+    // does allocate a material vector the size of the source.
+    key_build_counting = true;
+    key_build_peak = 0;
+    legacy_key_build::make(huge);
+    const size_t buffered_peak = key_build_peak;
+    key_build_counting = false;
+    CHECK(buffered_peak >= big.size());
+
+    key_build_counting = true;
+    key_build_peak = 0;
+    const std::optional<DirectShaderKey> streamed = make_direct_shader_key(huge);
+    key_build_counting = false;
+    CHECK(streamed);
+    // No single allocation reaches 1 MiB: the material vector is gone, only
+    // the digest state and small framing words remain.
+    CHECK(key_build_peak < (size_t{1} << 20));
+    context.clear();
+}
+
 struct TestCase {
     std::string_view name;
     void (*run)(const std::filesystem::path&);
@@ -1279,6 +1529,8 @@ constexpr TestCase tests[] = {
     {"user-options", test_user_options},
     {"key-identity", test_key_identity},
     {"key-sensitivity", test_key_sensitivity},
+    {"key-stream-golden", test_key_stream_golden},
+    {"key-stream-allocation", test_key_stream_allocation},
     {"round-trip", test_round_trip},
     {"rejects-malformed", test_rejects_malformed},
     {"corruption", test_corruption},
