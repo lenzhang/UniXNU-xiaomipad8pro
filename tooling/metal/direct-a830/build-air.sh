@@ -29,11 +29,6 @@ patches=(
   "$lineage/translator-device-buffer-descriptor-range.patch"
   "$lineage/translator-device-buffer-use-range.patch"
   "$lineage/bridge-0008-llvm-bitreverse.patch"
-  "$here/air/0014-air-legacy-metallib.patch"
-  "$here/air/0015-app-0001-mtlb-22.patch"
-  "$here/air/0016-app-0002-fat-slice-unwrap.patch"
-  "$lineage/translator-threadgroup-zero-fill.patch"
-  "$lineage/translator-threadgroup-explicit-zero-operands.patch"
   "$here/air/0012-translator-Keep-fallback-function-constants-undefined.patch"
   "$here/air/0013-translator-loop-unroll-request-to-OpLoopMerge.patch"
   "$lineage/air-buffer-table-vector-offsets-installed.patch"
@@ -93,12 +88,26 @@ patches=(
   "$here/air/0063-tests-fork-0021.patch"
   "$lineage/reflection-rate-map-tests-installed.patch"
   # S47 02-fix-port-dropped-rebase3-1216
+  # S47 02-fix-port-dropped-rebase3-1216: the metallib trio and the threadgroup zero-fill pair,
+  # rebased for the Direct stage. Nothing here has to apply earlier than next's entries: the trio
+  # touches only metal2vulkan-air/src/{bitcode,container} and the pair only metal2vulkan/src/{lower,
+  # memory,spirv/interp,tests}, files no entry above them reaches (0013's tests/mod.rs hunk sits at
+  # line 75, the pair's at 155). The numbers follow next's highest (0041).
+  "$here/air/0042-air-legacy-metallib.patch"
+  "$here/air/0043-app-0001-mtlb-22.patch"
+  "$here/air/0044-app-0002-fat-slice-unwrap.patch"
+  "$lineage/translator-threadgroup-zero-fill.patch"
+  "$lineage/translator-threadgroup-explicit-zero-operands.patch"
+  # The GL front-end group (air-gld-prefix, gl-coreir-prefix-policy as air/0045, the abi set,
+  # final15) keeps its own order: air-gld-prefix renames the air.* call prefix that 0045's enum
+  # layout and final15's gl_prefix_enabled read, and 0045's hunks anchor on the FunctionGroups the
+  # Direct stage replaced with VisibleFunctionReferences.
   "$lineage/air-gld-prefix.patch"
-  "$here/air/0040-gl-coreir-prefix-policy.patch"
+  "$here/air/0045-gl-coreir-prefix-policy.patch"
   "$lineage/gl-frontend-abi-flat-installed.patch"
   "$lineage/gl-frontend-abi-module-installed.patch"
-  "$here/air/0041-gl-frontend-abi-tests-installed.patch"
-  "$here/air/0042-gl-frontend-abi-module-merged-lists-installed.patch"
+  "$here/air/0046-gl-frontend-abi-tests-installed.patch"
+  "$here/air/0047-gl-frontend-abi-module-merged-lists-installed.patch"
   "$lineage/final15-system-options-translator.patch"
   # S47 01-fix-lineage-test-hunks-1216: 0010's test companion. The fork recipe git-am's 0010 and
   # 0011 together; the Direct line carried only the behaviour patch, leaving the two canon tests
@@ -154,9 +163,11 @@ if [ ! -f "$out/translator/Cargo.toml" ] ||
     --include='crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv' \
     --include='docs/API.md' \
     "$ordered_attachment_patch"
-  # 1938: the threadgroup pair changes translated output (a zeroinitializer
-  # threadgroup global gains its zero-fill barrier), so the staged semantics
-  # version moves with the port (1939: on top of clean7's 1938).
+  # The threadgroup zero-fill pair changes translated output (a zeroinitializer threadgroup global
+  # gains its zero-fill barrier), so the staged semantics version moves with the port: one above
+  # whatever this line already closes at (1938 here, the cargo-red lane's bump), i.e. 1939. The
+  # pair's own cache hunks (1926->1928->1929 on the NAM line) are excluded at apply like every
+  # other cache hunk, so this sed is the only place the Direct line's version is set.
   sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1939;/' \
     "$stage/crates/metal2vulkan/src/cache/mod.rs" > "$stage/cache-version"
   mv "$stage/cache-version" "$stage/crates/metal2vulkan/src/cache/mod.rs"
