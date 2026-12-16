@@ -1273,6 +1273,17 @@ extern "C" int adreno830_dcvs_busy(uint64_t out[6])
     return 0;
 }
 
+/* gpu-active CPU floor (PianoThermal): the last closed window's busy permille, its close timestamp (ns) and its busy time (ns).
+ * -1 while the GPU driver is inert (no DCVS), as adreno830_dcvs_busy. */
+extern "C" int adreno830_dcvs_window(uint64_t out[3])
+{
+    for(unsigned i=0;i<3;++i)out[i]=0;
+    A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
+    if(!dcvs)return -1;
+    dcvs->lastWindow(out);
+    return 0;
+}
+
 extern "C" int adreno830_dcvs_set_ac_floor(uint32_t mhz)
 {
     if(mhz && (mhz<222 || mhz>1100))return -2;

@@ -269,6 +269,9 @@ public:
     uint8_t knobCeiling() const {return knobCeiling_;}   /* gpu/throttle1: the knob / ACD-off ceiling, for A830Bind */
     uint8_t policyLevel() const {return policy_;}        /* gpu/throttle1: the governor's own level before boosts and ceilings */
     const A830DcvsStats &stats() const {return stats_;}
+    /* gpu-active CPU floor (PianoThermal's adreno830_dcvs_window): the last closed window's busy permille, the timestamp it
+     * closed at and that window's busy time; zero until the first window closes. */
+    void lastWindow(uint64_t out[3]) const {out[0]=lastBusyPermille_;out[1]=lastWindow_;out[2]=windowBusyNs_;}
     const Sm8750Thermal &thermal() const {return thermal_;}
     /* adreno830_thermal_state(): lock-free, any thread. */
     int32_t thermalState(uint32_t *flags) const;
