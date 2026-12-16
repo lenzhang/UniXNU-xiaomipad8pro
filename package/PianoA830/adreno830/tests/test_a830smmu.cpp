@@ -284,7 +284,10 @@ static void takeOverCases(uint32_t aperture_gib)
     uint64_t codeHandle=0,hfiHandle=0;
     CHECK(gmuVm->map(&code,0,0x4000,ArmSmmu4KRead|ArmSmmu4KWrite|ArmSmmu4KExecute|ArmSmmu4KPrivileged,0,2,&codeHandle)==0);
     CHECK(gmuVm->map(&hfi,0,0x60008000,ArmSmmu4KRead|ArmSmmu4KWrite|ArmSmmu4KPrivileged,0,2,&hfiHandle)==0);
-    CHECK((leafOf(gmu.smmu().arena(),0x4000)&0xFFF)==0xE03 && !(leafOf(gmu.smmu().arena(),0x4000)>>53));
+    /* The code buffer (0x16000 bytes, not a contiguous request) at IOVA 0x4000: no 64 KiB block of it aligns with the run - the
+     * first straddles the mapping's start, the tail is 40 KiB - so no leaf carries the hint whatever its physical (ArmSmmu4K.h). */
+    CHECK((leafOf(gmu.smmu().arena(),0x4000)&0xFFF)==0xE03 && !(leafOf(gmu.smmu().arena(),0x4000)>>53) &&
+          !(leafOf(gmu.smmu().arena(),0x4000)&ArmSmmu4KContiguous));
     /* CB0: slot 0, SID 0, ASID 1, LPAC slot 3. */
     NativeAdrenoGpuContext gpu;
     NativeAdrenoGmuContextReport gpuReport;
@@ -325,7 +328,15 @@ static void takeOverCases(uint32_t aperture_gib)
     CHECK(buffers[GpuBufferAqe].bytes==0x7000 && buffers[GpuBufferRing].iova==0x200000 && buffers[GpuBufferMemptrs].iova==0x300000);
     CHECK(buffers[GpuBufferPwrup].iova==0x301000 && buffers[GpuBufferScratch].iova==0x302000 && buffers[GpuBufferRing].cpu);
     const ArmSmmu4KLiveArena *arena=gpu.smmu().arena();
-    CHECK((leafOf(arena,0x100000)&~0x0000fffffffff000ull)==0x0000000000000EC3ull);
+    /* The kernel buffers' PTEs (ARCHITECTURE 4.6.3) and the contiguous hint of the 64 KiB runs (ArmSmmu4K.h, bit [52]). SQE's IOVA
+     * 0x100000 is 64 KiB aligned and its first block lies wholly inside the 0x1C000 buffer, so every leaf of that block carries the
+     * hint exactly when the physically contiguous buffer's physical base is 64 KiB aligned - the fixture's synthetic bases are not
+     * always (one build's annibale take-over lands on an aligned one, another's does not). The tail block at 0x110000 is 48 KiB,
+     * short of one block, and AQE at 0x7000 bytes never reaches one: both stay unhinted whatever their physical. */
+    const uint64_t sqeHint=(buffers[GpuBufferSqe].physical&(ArmSmmu4KHintBytes-1))?0:ArmSmmu4KContiguous;
+    CHECK((leafOf(arena,0x100000)&~0x0000fffffffff000ull)==(0x0000000000000EC3ull|sqeHint));
+    CHECK((leafOf(arena,0x104000)&~0x0000fffffffff000ull)==(0x0000000000000EC3ull|sqeHint));   /* every leaf of the block */
+    CHECK((leafOf(arena,0x110000)&~0x0000fffffffff000ull)==0x0000000000000EC3ull);             /* the short tail block */
     CHECK((leafOf(arena,0x180000)&~0x0000fffffffff000ull)==0x0000000000000EC3ull);
     CHECK((leafOf(arena,0x200000)&~0x0000fffffffff000ull)==0x0060000000000E83ull);
     CHECK((leafOf(arena,0x300000)&~0x0000fffffffff000ull)==0x0060000000000E03ull);
