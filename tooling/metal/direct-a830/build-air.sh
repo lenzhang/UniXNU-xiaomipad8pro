@@ -87,6 +87,8 @@ patches=(
   "$lineage/fork-0021-turnip-dont-care-stores.patch"
   "$here/air/0063-tests-fork-0021.patch"
   "$lineage/reflection-rate-map-tests-installed.patch"
+  # S47 02-fix-port-dropped-rebase3-1216
+  "$lineage/air-gld-prefix.patch"
   # S47 01-fix-lineage-test-hunks-1216: 0010's test companion. The fork recipe git-am's 0010 and
   # 0011 together; the Direct line carried only the behaviour patch, leaving the two canon tests
   # expecting the typed FunctionConstantIndex error the `continue` replaced.
