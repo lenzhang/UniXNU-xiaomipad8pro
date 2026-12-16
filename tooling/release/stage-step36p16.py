@@ -208,9 +208,9 @@ DIRECT_DYLIBS[43] = '8c8335677a1761e2a51014446490ebb2427221cb21dad3dac6701142d5a
 # Step 3.6.44 (2026-12-16): pad1's KC + userland release over the installed Step 3.6.43: the debounced raw entry of the
 # fullopp soft down-step (the S43 GPU hard exits), FBF sync/readback, compute/blit WaitFence recovery, the GEMM recognizer
 # fix and dm-11, with its own audited collections (KC map 44 -> 44).
-DIRECT_SOURCE_44 = 'PENDING'
-UNIFIED_EXECUTABLES[44] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[44] = 'PENDING'
+DIRECT_SOURCE_44 = 'c302790e603d45c790f14d371ce0cad4af8f6a57'
+UNIFIED_EXECUTABLES[44] = {'pure-direct': '770b6d02c5cab80946f2fc7e0bcf3c82b083cb5beddc4333bd0d6a612b3cc5a5'}
+DIRECT_DYLIBS[44] = 'ebee20c70e5e0751dd868f3dd11c8d5f449848dfaeb4cc6bbe948cc8a7cf3a4d'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
