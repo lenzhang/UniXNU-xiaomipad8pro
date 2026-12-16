@@ -1,10 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 // Store the original AIR container. It carries the install name, exports and
 // dependencies, and can be specialized again for each pipeline that imports it.
-@interface NAMDirectDynamicLibrary : NAMDirectObject <MTLDynamicLibrary>
-@property(nonatomic,strong) NSString* installName;
-@property(nonatomic,copy) NSData* bytes;
-@end
 @implementation NAMDirectDynamicLibrary
 - (BOOL)serializeToURL:(NSURL*)url error:(NSError**)error
 {
