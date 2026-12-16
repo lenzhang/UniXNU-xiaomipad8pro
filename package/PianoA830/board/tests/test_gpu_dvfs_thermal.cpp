@@ -698,6 +698,63 @@ void testSoftLadderFiltered()
   expectThermalVote(1);
 }
 
+void testGmu14Burst()
+{
+  PianoGpuGmu14Burst budget;
+  constexpr uint64_t gap = 100 * ms;
+  CHECK(!budget.admit(gap, 0, 720, 720 * 16, true));
+  CHECK(!budget.admit(gap, 126 * ms, 720, 720 * 16, true));
+  CHECK(!budget.admit(gap, gap, 721, 720 * 16, true));
+  CHECK(!budget.admit(gap, gap, 720, 720 * 16 + 1, true));
+  CHECK(!budget.admit(gap, gap, 720, 720 * 16, false));
+  CHECK(budget.admit(gap, gap, 720, 720 * 16, true));
+  CHECK(!budget.admit(gap + 4000 * ms - 1, gap, 720, 720 * 16, true));
+  CHECK(budget.admit(gap + 4000 * ms, gap, 720, 720 * 16, true));
+
+  boot(1100, 3);
+  guard.thermal().enableGmu14Burst();
+  Sensors sensors;
+  sensors.die = 750;
+  sensors.warmup(34000);
+  expectThermalVote(13);
+  CHECK(guard.thermal().cause == A830R3bThermal::CauseBurst14);
+  sensors.refreshAdc(34000);
+  sensors.die = 720;
+  for (unsigned i = 0; i < 28 && guard.thermal().filter16 > 720 * 16; ++i) {
+    sensors.tick();
+    if (guard.thermal().filter16 > 720 * 16) expectThermalVote(13);
+  }
+  expectThermalVote(14);
+  for (unsigned i = 1; i < 40; ++i) {
+    sensors.tick();
+    expectThermalVote(13);
+  }
+  sensors.tick();
+  expectThermalVote(14);
+  CHECK(guard.thermal().step == 14 && !guard.thermal().downs);
+
+  sensors.setSkin(48000);
+  expectThermalVote(11);
+  CHECK(guard.thermal().cause == A830R3bThermal::CauseSkinBand);
+  sensors.die = 920;
+  sensors.setSkin(34000);
+  for (unsigned i = 0; i < 30; ++i) sensors.tick();
+  sensors.die = 972;
+  sensors.tick();
+  sensors.tick();
+  CHECK(guard.thermal().filter16 == 15084 && guard.thermal().step == 14 && !guard.thermal().downs);
+  expectThermalVote(13);
+  sensors.die = 1000;
+  expectHardFallback(sensors, A830QualGpuHot);
+
+  boot(1100, 3);
+  guard.thermal().enableGmu14Burst();
+  sensors = {};
+  sensors.warmup(34000);
+  sensors.die = 1050;
+  expectHardFallback(sensors, A830QualGpuHot, 1);
+}
+
 // gpu-soft-floor (2026-12-15, the kernel lane's GB 7.1 second-half clock ladder): on the android (fullopp) path the soft
 // die ladder's down-step stops at the stop level (13 = 1050 MHz, Android's held level; default 3) instead of walking to 342.
 //   - sustained filter >= 95 C: the ladder stops at 13 (one step down from 14, then no more);
@@ -1807,6 +1864,7 @@ int main()
   testHardFaults();
   testFilteredDieStep();
   testSoftLadderFiltered();
+  testGmu14Burst();
   testSoftFloorStopLevel();
   testEnergyModes();
   testEnergyModeSkinTransitions();

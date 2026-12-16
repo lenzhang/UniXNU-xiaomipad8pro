@@ -6,6 +6,7 @@
 #ifndef A830_R3B_THERMAL_H
 #define A830_R3B_THERMAL_H
 #include "Sm8750Tsens.h"
+#include "../board/PianoGpuGmu14Burst.h"
 #include "../../include/PianoBoardTemps.h"
 struct A830R3bThermal {
     static constexpr uint64_t Lease=250000000,Period=100000000;
@@ -31,6 +32,9 @@ struct A830R3bThermal {
      * 1050 the closed-loop model keeps both under 100 C. Skin bands, XO, the soft ladder, the OPP table (fullopp) and the hard
      * exits are unchanged; A830Qualification::setNoBandTop (1..14) sets it. */
     uint8_t noBandTop=13;
+    bool burstTop=false;
+    PianoGpuGmu14Burst burst{};
+    void enableGmu14Burst() {burstTop=true;noBandTop=14;}
     bool boardCap=false,ready=false,healthy=false,halt=false;
     bool gpuUsable=false,boardUsable=false,leaseOk=false;   /* gpu-thermal-latch: healthy's three inputs of the last round */
     int32_t raw=0,filter16=0,trendRef=0,peaks[8]={};
@@ -52,7 +56,7 @@ struct A830R3bThermal {
     static constexpr uint8_t Skin25Level=13,Skin45Level=9;
     static constexpr int32_t Skin25On=25000,Skin25Off=23000,Skin45On=45000,Skin45Off=42000,XoOn=78000,XoOff=70000;
     static constexpr int32_t XoHard=90000;
-    enum Cause : uint8_t {CauseNone,CauseLadder,CauseSkin25,CauseSkin45,CauseXo,CauseSkinUnknown,CauseHard,CauseSkinBand};
+    enum Cause : uint8_t {CauseNone,CauseLadder,CauseSkin25,CauseSkin45,CauseXo,CauseSkinUnknown,CauseHard,CauseSkinBand,CauseBurst14};
     /* gpu/throttle1 (private evidence notes): the docked skin table (skinTable 1) replaces the normal
      * scene's two rows (25 C -> 1050, 45 C -> 734 in one jump) by one GMU level per 2 C band; each band leaves only under its own
      * clear point. XO (78 C -> 734, 90 C exit), no reading (734), the silicon ladder (95/90 C), the guard exit (raw 100 C) and the
@@ -175,7 +179,7 @@ struct A830R3bThermal {
         return board && freshAt && now>=freshAt && now-freshAt<=window;
     }
     void tick(uint64_t now,const Sm8750TsensSample &g,const piano_gpu_temps &b,bool ok,bool running,
-              const piano_skin_temps *skin=nullptr) {
+              const piano_skin_temps *skin=nullptr,uint8_t voted=0) {
         events=0;halt=false;
         const uint64_t gap=last && now>=last?now-last:0;
         if(gap>maxGap)maxGap=gap;
@@ -252,6 +256,11 @@ struct A830R3bThermal {
                   bandLevel()>=Skin45Level?CauseXo:CauseSkinBand):
                   skin45?CauseSkin45:xoHot?CauseXo:CauseSkin25):
               step<top?CauseLadder:CauseNone;
+        if(burstTop && android && cap==14 &&
+           !burst.admit(now,gap,raw,filter16,running && voted==13 && g.valid==0xff && !g.held)) {
+            cap=13;
+            cause=CauseBurst14;
+        }
         __atomic_store_n(&snapshot,uint64_t(cap)|uint64_t(uint16_t(raw))<<8|
             uint64_t(uint16_t(filter16/16))<<24|uint64_t(healthy)<<40|uint64_t(boardCap)<<41,__ATOMIC_RELEASE);
         __atomic_store_n(&skinSnapshot,uint64_t(uint16_t(int16_t(skinMilli/100)))|uint64_t(cause)<<16|uint64_t(skinValid)<<24|

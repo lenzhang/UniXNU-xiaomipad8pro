@@ -31,7 +31,7 @@ struct A830BindIn {
  * not yet open, an external slot, the guard's thermal table, the knob, a boost's cap; "top" when the cap is the qualified top. */
 inline const char *a830BindName(const A830BindIn &in)
 {
-    static const char *const causes[]={"top","ladder","skin25","skin45","xo","skin-unknown","hard","skinband"};
+    static const char *const causes[]={"top","ladder","skin25","skin45","xo","skin-unknown","hard","skinband","burst14"};
     const uint8_t cap=in.cap;
     if(!cap)return "none";
     if(in.guardCap==cap || in.latched) {
@@ -39,7 +39,7 @@ inline const char *a830BindName(const A830BindIn &in)
         if(!in.high && in.guardStep>cap)return in.opened?"hard":"permit";
     }
     if(in.external && in.external==cap)return in.externalName?in.externalName:"ceiling";
-    if(in.guardCap==cap && in.guardStep==cap && cap<in.top)return causes[in.guardCause<=7?in.guardCause:0];
+    if(in.guardCap==cap && in.guardStep==cap && cap<in.top)return causes[in.guardCause<sizeof(causes)/sizeof(causes[0])?in.guardCause:0];
     if(in.knob==cap && cap<in.top)return "knob";
     if(in.boost && in.boost==cap)return "boostcap";
     return cap>=in.top?"top":"other";

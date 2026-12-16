@@ -349,7 +349,7 @@ private:
         // gpu-lease-resume: the raw exit stays armed through a sleep; everything time-derived waits for the wake.
         if(systemSuspended()) {__atomic_store_n(&heartbeatAt_,now,__ATOMIC_RELEASE);return;}
         checkLease(now); // never renew a missing guard's expired lease
-        thermal_.tick(now,gpu,board,boardOk,high(),skin);
+        thermal_.tick(now,gpu,board,boardOk,high(),skin,power_->votedLevel());
         __atomic_store_n(&heartbeatAt_,now,__ATOMIC_RELEASE);
         bool gpuOk=Sm8750TsensZonesUsable(&gpu)!=0;
         for(unsigned i=0;i<8;++i)if(gpu.deci[i]<-400 || gpu.deci[i]>1250)gpuOk=false;

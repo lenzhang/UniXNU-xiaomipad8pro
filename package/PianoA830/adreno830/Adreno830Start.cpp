@@ -3838,6 +3838,8 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
         gQualification.latchNote(qualificationLatchNote,nullptr);   /* gpu-nolatch: the release's one log line */
         if(fullopp)gQualification.fullopp();   /* Android's thermal table, tops to 14 (before setTop) */
         if(!gQualification.setTop(qualificationTop(b)))return refuse(f,A830S10StepDcvs,A830ReasonArgument,0,b->knobs.maxlevel,9,kIOReturnBadArgument);
+        if(fullopp && config.kgsl && config.governor && gQualification.top()==A830Qualification::TopMaxFull)
+            gQualification.thermal().enableGmu14Burst();
         qualLog("R3b TOP v1 level=%u mhz=%u bus=%u",unsigned(gQualification.top()),unsigned(b->knobs.dcvs_max_mhz),
                 unsigned(A830Qualification::defaultBus(gQualification.top())));
         if(config.qualificationR3b)a830ExitTrace.start(d->power_env.nowNs,d->power_env.context);
