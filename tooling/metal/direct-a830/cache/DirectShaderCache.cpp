@@ -2,6 +2,8 @@
 #include "DirectShaderCache.hpp"
 #include "DirectShaderCacheFormat.hpp"
 
+#include <CommonCrypto/CommonDigest.h>
+
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -122,71 +124,97 @@ std::optional<DirectShaderKey> key_from_hex(std::string_view hex)
     return key;
 }
 
-void put_u32(std::vector<std::byte>& out, uint32_t value)
-{
-    for (unsigned shift = 0; shift < 32; shift += 8)
-        out.push_back(std::byte(value >> shift));
-}
+// Streams the key material straight into a SHA-256 context. The buffered build
+// appended every field to one std::vector<std::byte> and hashed it in a single
+// digest; with a whole library container as input.source that forced an
+// allocation the size of the container plus a full copy of it, which crashed
+// iconservicesagent on the pad. Feeding each piece into CC_SHA256_Update in
+// bounded chunks hashes the same byte sequence - same field order, same length
+// prefixes - without ever materialising it.
+struct key_stream {
+    CC_SHA256_CTX context;
 
-// Every variable-length field is length-prefixed, so no two inputs share bytes.
-void put_bytes(std::vector<std::byte>& out, std::span<const std::byte> data)
-{
-    put_u32(out, uint32_t(data.size()));
-    put_u32(out, uint32_t(uint64_t(data.size()) >> 32));
-    out.insert(out.end(), data.begin(), data.end());
-}
+    void update(std::span<const std::byte> data)
+    {
+        // CommonCrypto counts bytes in 32-bit units.
+        const auto* next = reinterpret_cast<const uint8_t*>(data.data());
+        size_t bytes = data.size();
+        while (bytes) {
+            const size_t chunk = std::min(bytes, size_t{1} << 20);
+            CC_SHA256_Update(&context, next, static_cast<CC_LONG>(chunk));
+            next += chunk;
+            bytes -= chunk;
+        }
+    }
 
-void put_text(std::vector<std::byte>& out, std::string_view text)
-{
-    put_bytes(out, std::as_bytes(std::span{text}));
-}
+    void put_u32(uint32_t value)
+    {
+        std::byte word[4];
+        for (unsigned shift = 0; shift < 32; shift += 8)
+            word[shift / 8] = std::byte(value >> shift);
+        update(std::as_bytes(std::span{word}));
+    }
 
-void put_u64(std::vector<std::byte>& out, uint64_t value)
-{
-    put_u32(out, uint32_t(value));
-    put_u32(out, uint32_t(value >> 32));
-}
+    void put_u64(uint64_t value)
+    {
+        put_u32(uint32_t(value));
+        put_u32(uint32_t(value >> 32));
+    }
 
-// The members of the compiler's ABI structs, one word each. The layout checks
-// in DirectShaderCacheFormat.hpp keep these lists complete.
-void put_spec(std::vector<std::byte>& out, const piano_direct_spec& spec)
-{
-    put_u32(out, spec.id);
-    put_u32(out, spec.value);
-    put_u32(out, spec.kind);
-    put_u32(out, spec.index);
-    put_u32(out, spec.mask);
-}
+    // Every variable-length field is length-prefixed, so no two inputs share bytes.
+    void put_bytes(std::span<const std::byte> data)
+    {
+        put_u32(uint32_t(data.size()));
+        put_u32(uint32_t(uint64_t(data.size()) >> 32));
+        update(data);
+    }
 
-void put_descriptor(std::vector<std::byte>& out, const piano_direct_descriptor& descriptor)
-{
-    put_u32(out, descriptor.binding);
-    put_u32(out, descriptor.heap_index);
-    put_u32(out, descriptor.flags);
-    put_u32(out, descriptor.texture_slot);
-    put_u32(out, descriptor.sample_type);
-    put_u32(out, descriptor.sampler_slot);
-    put_u32(out, descriptor.sampler_state);
-    put_u32(out, descriptor.min_lod_bits);
-    put_u32(out, descriptor.max_lod_bits);
-    put_u32(out, descriptor.storage_levels);
-}
+    void put_text(std::string_view text)
+    {
+        put_bytes(std::as_bytes(std::span{text}));
+    }
 
-void put_push_word(std::vector<std::byte>& out, const piano_direct_push_word& word)
-{
-    put_u32(out, word.offset);
-    put_u32(out, word.kind);
-    put_u32(out, word.index);
-    put_u32(out, word.mask);
-}
+    // The members of the compiler's ABI structs, one word each. The layout checks
+    // in DirectShaderCacheFormat.hpp keep these lists complete.
+    void put_spec(const piano_direct_spec& spec)
+    {
+        put_u32(spec.id);
+        put_u32(spec.value);
+        put_u32(spec.kind);
+        put_u32(spec.index);
+        put_u32(spec.mask);
+    }
 
-void put_rt_slot(std::vector<std::byte>& out, const piano_direct_rt_slot& slot)
-{
-    put_u32(out, slot.set);
-    put_u32(out, slot.binding);
-    put_u32(out, slot.slot);
-    put_u32(out, slot.kind);
-}
+    void put_descriptor(const piano_direct_descriptor& descriptor)
+    {
+        put_u32(descriptor.binding);
+        put_u32(descriptor.heap_index);
+        put_u32(descriptor.flags);
+        put_u32(descriptor.texture_slot);
+        put_u32(descriptor.sample_type);
+        put_u32(descriptor.sampler_slot);
+        put_u32(descriptor.sampler_state);
+        put_u32(descriptor.min_lod_bits);
+        put_u32(descriptor.max_lod_bits);
+        put_u32(descriptor.storage_levels);
+    }
+
+    void put_push_word(const piano_direct_push_word& word)
+    {
+        put_u32(word.offset);
+        put_u32(word.kind);
+        put_u32(word.index);
+        put_u32(word.mask);
+    }
+
+    void put_rt_slot(const piano_direct_rt_slot& slot)
+    {
+        put_u32(slot.set);
+        put_u32(slot.binding);
+        put_u32(slot.slot);
+        put_u32(slot.kind);
+    }
+};
 
 std::filesystem::path entry_path(const std::filesystem::path& root, const DirectShaderKey& key)
 {
@@ -529,70 +557,72 @@ std::optional<DirectShaderKey> make_direct_shader_key(const DirectShaderKeyInput
         if (specs[i - 1].id == specs[i].id)
             return std::nullopt;
 
-    std::vector<std::byte> material;
-    put_text(material, "piano-a830-ir3-cache-key");
-    put_u32(material, format::format_version);
-    put_u32(material, uint32_t(input.kind));
-    put_u32(material, input.chip_id);
-    put_u32(material, uint32_t(input.uche_trap));
-    put_u32(material, uint32_t(input.uche_trap >> 32));
-    put_text(material, input.build_tag);
-    put_bytes(material, input.source);
-    put_text(material, input.entry);
+    key_stream out;
+    CC_SHA256_Init(&out.context);
+    out.put_text("piano-a830-ir3-cache-key");
+    out.put_u32(format::format_version);
+    out.put_u32(uint32_t(input.kind));
+    out.put_u32(input.chip_id);
+    out.put_u32(uint32_t(input.uche_trap));
+    out.put_u32(uint32_t(input.uche_trap >> 32));
+    out.put_text(input.build_tag);
+    out.put_bytes(input.source);
+    out.put_text(input.entry);
     for (const uint32_t extent : input.local_size)
-        put_u32(material, extent);
-    put_u32(material, input.raytracing ? 1 : 0);
-    put_u32(material, input.caps.shared_bytes);
-    put_u32(material, input.caps.native_subgroup_size);
-    put_u32(material, input.caps.max_subgroups);
-    put_u32(material, input.max_threads);
+        out.put_u32(extent);
+    out.put_u32(input.raytracing ? 1 : 0);
+    out.put_u32(input.caps.shared_bytes);
+    out.put_u32(input.caps.native_subgroup_size);
+    out.put_u32(input.caps.max_subgroups);
+    out.put_u32(input.max_threads);
     const auto constants = [&](std::span<const piano_direct_function_constant> values) {
-        put_u64(material, values.size());
+        out.put_u64(values.size());
         for (const auto& value : values) {
-            put_u32(material, value.index);
-            put_u32(material, value.metal_data_type);
-            put_bytes(material, std::as_bytes(std::span(value.bytes, value.length)));
-            put_text(material, value.name ? std::string_view(value.name, value.name_length) : std::string_view{});
+            out.put_u32(value.index);
+            out.put_u32(value.metal_data_type);
+            out.put_bytes(std::as_bytes(std::span(value.bytes, value.length)));
+            out.put_text(value.name ? std::string_view(value.name, value.name_length) : std::string_view{});
         }
     };
     constants(input.constants);
-    put_u64(material, input.links.size());
+    out.put_u64(input.links.size());
     for (const auto& link : input.links) {
-        put_bytes(material, std::as_bytes(std::span(link.input, link.bytes)));
-        put_text(material, link.entry ? link.entry : "");
-        put_text(material, link.specialized_name ? link.specialized_name : "");
-        put_u32(material, link.visibility);
+        out.put_bytes(std::as_bytes(std::span(link.input, link.bytes)));
+        out.put_text(link.entry ? link.entry : "");
+        out.put_text(link.specialized_name ? link.specialized_name : "");
+        out.put_u32(link.visibility);
         constants({link.constants, link.constant_count});
     }
-    put_u32(material, input.allowed_isam);
-    put_u32(material, input.pack_tile_payload ? 1 : 0);
-    put_u32(material, input.fold_tile_exports ? 1 : 0);
-    put_u32(material, input.bindings);
-    put_u32(material, input.writes);
-    put_u32(material, input.root_offset);
-    put_u32(material, input.region_offset);
-    put_u32(material, input.threadgroup_mask);
-    put_u32(material, input.static_threadgroup_bytes);
-    put_u32(material, input.blob_binding);
-    put_u64(material, input.blob_bytes);
-    put_bytes(material, input.blob);
-    put_u64(material, specs.size());
+    out.put_u32(input.allowed_isam);
+    out.put_u32(input.pack_tile_payload ? 1 : 0);
+    out.put_u32(input.fold_tile_exports ? 1 : 0);
+    out.put_u32(input.bindings);
+    out.put_u32(input.writes);
+    out.put_u32(input.root_offset);
+    out.put_u32(input.region_offset);
+    out.put_u32(input.threadgroup_mask);
+    out.put_u32(input.static_threadgroup_bytes);
+    out.put_u32(input.blob_binding);
+    out.put_u64(input.blob_bytes);
+    out.put_bytes(input.blob);
+    out.put_u64(specs.size());
     for (const piano_direct_spec& spec : specs)
-        put_spec(material, spec);
-    put_u64(material, input.descriptors.size());
+        out.put_spec(spec);
+    out.put_u64(input.descriptors.size());
     for (const piano_direct_descriptor& descriptor : input.descriptors)
-        put_descriptor(material, descriptor);
-    put_u64(material, input.push_words.size());
+        out.put_descriptor(descriptor);
+    out.put_u64(input.push_words.size());
     for (const piano_direct_push_word& word : input.push_words)
-        put_push_word(material, word);
-    put_u64(material, input.rt_slots.size());
+        out.put_push_word(word);
+    out.put_u64(input.rt_slots.size());
     for (const piano_direct_rt_slot& slot : input.rt_slots)
-        put_rt_slot(material, slot);
+        out.put_rt_slot(slot);
     for (const uint32_t binding : input.storage_bindings)
-        put_u32(material, binding);
+        out.put_u32(binding);
 
     DirectShaderKey key;
-    const format::Digest digest = format::sha256(material.data(), material.size());
+    format::Digest digest{};
+    CC_SHA256_Final(digest.data(), &out.context);
     std::copy(digest.begin(), digest.end(), key.bytes.begin());
     return key;
 }
