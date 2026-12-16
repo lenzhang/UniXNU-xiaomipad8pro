@@ -81,7 +81,7 @@ struct DarkReplay {
 
     DarkReplay() {
         boot();raw=Sm8750TsensValidBit|420;
-        qual=A830Qualification{};qual.init(&power,&recovery,true);qual.daily();qual.fullopp();
+        qual=A830Qualification{};qual.init(&power,&recovery,true);qual.daily();qual.fullopp();qual.setNoBandTop(14);   /* gpu-gmu13: written for the 1100 MHz top */
         CHECK(qual.setTop(14));
         adc.state=PIANO_BOARD_TEMPS_RUNNING;
         adc.darkPeriodMs=10000; // a cool ADC round is eligible for dark backoff
@@ -244,7 +244,7 @@ static void liveLegacyBoardSysctl()
 
 static void releaseInSlumber(bool darkBackoff)
 {
-    boot();qual=A830Qualification{};qual.init(&power,&recovery,true);qual.daily();qual.fullopp();
+    boot();qual=A830Qualification{};qual.init(&power,&recovery,true);qual.daily();qual.fullopp();qual.setNoBandTop(14);   /* gpu-gmu13: written for the 1100 MHz top */
     CHECK(qual.setTop(14));
     auto s=gpu();auto b=board();
     piano_skin_temps skin{};

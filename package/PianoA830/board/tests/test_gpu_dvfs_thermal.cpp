@@ -67,6 +67,9 @@ void boot(uint32_t maxMhz = 1100, uint8_t skinTable = 1)
   guard.fullopp();
   guard.daily();
   CHECK(guard.setTop(14));
+  // gpu-gmu13 (2026-12-16): the default no-band top is 13; these cases were written for the 1100 MHz top.
+  CHECK(guard.noBandTop() == 13);
+  guard.setNoBandTop(14);
   guard.thermal().skinTable = skinTable;
 
   A830DcvsConfig config;
@@ -369,7 +372,7 @@ void testInconsistentSkinSnapshot()
   A830R3bThermal thermal;
   thermal.useAndroid();
   thermal.skinTick(&sensors.skin);
-  CHECK(thermal.skinValid && thermal.skinCap == 14);
+  CHECK(thermal.skinValid && thermal.skinCap == 13);   // gpu-gmu13: the default no-band top
   // A producer can only omit the charger from the validity mask if its
   // virtual sensor also omitted it from the calculation.
   auto inconsistent = sensors.skin;
@@ -381,7 +384,7 @@ void testInconsistentSkinSnapshot()
   thermal.skinTick(&inconsistent);
   CHECK(!thermal.skinValid && thermal.skinCap == 9);
   thermal.skinTick(&sensors.skin);
-  CHECK(thermal.skinValid && thermal.skinCap == 14);
+  CHECK(thermal.skinValid && thermal.skinCap == 13);   // gpu-gmu13: the default no-band top
 }
 
 void testHotSkinWithInvalidXo()
