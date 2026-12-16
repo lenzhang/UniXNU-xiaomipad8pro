@@ -122,6 +122,9 @@ standalone_patch="$here/render/standalone-stage.patch"
 ordered_attachment_patch="$lineage/translator-framebuffer-raster-order-groups.patch"
 patch_ids=$(shasum -a 256 "${patches[@]}" "$standalone_patch" "$ordered_attachment_patch" | cut -d ' ' -f1 | paste -sd ' ' -)
 source_id="$revision $(shasum -a 256 "$0" | cut -d ' ' -f1) $patch_ids"
+# BEGIN NAM metadata
+source_id="$revision $(sed '/^# BEGIN NAM metadata$/,/^# END NAM metadata$/d' "$0" | shasum -a 256 | cut -d ' ' -f1) $patch_ids"
+# END NAM metadata
 mkdir -p "$out"
 if [ ! -f "$out/translator/Cargo.toml" ] ||
    [ "$(cat "$out/translator-revision" 2>/dev/null || true)" != "$source_id" ]; then
@@ -195,6 +198,16 @@ fi
 rsync --checksum "$here/air/"Cargo.{toml,lock} "$out/air/"
 rsync --checksum "$here/air/air.rs" "$out/air/compute.rs"
 rsync --checksum "$here/render/"{air.rs,GraphicsSpecialization.rs} "$out/air/"
+# BEGIN NAM metadata
+if [ -n "${DIRECT_A830_NAM_AIR:-}" ]; then
+  # Build the NAM entry points from a separate crate root so the original
+  # AIR archive remains available for the existing shader cache identity.
+  mkdir -p "$out/nam-air"
+  rsync --checksum "$out/air/"{air.rs,compute.rs,GraphicsSpecialization.rs,Cargo.toml,Cargo.lock} "$out/nam-air/"
+  rsync --checksum "$DIRECT_A830_NAM_AIR" "$out/nam-air/NAMLibraryAir.rs"
+  printf '\ninclude!("NAMLibraryAir.rs");\n' >> "$out/nam-air/air.rs"
+fi
+# END NAM metadata
 export PATH="$PATH:$HOME/.cargo/bin"
 SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
 export SDKROOT
@@ -218,8 +231,17 @@ else
 fi
 CARGO_ENCODED_RUSTFLAGS=$(printf '%s\x1f' "${rustflags[@]}")
 export CARGO_ENCODED_RUSTFLAGS=${CARGO_ENCODED_RUSTFLAGS%$'\x1f'}
+# BEGIN NAM metadata
+if [ -n "${DIRECT_A830_NAM_AIR:-}" ]; then
+  cargo "+$toolchain" build --locked --release --manifest-path "$out/nam-air/Cargo.toml" \
+    ${args[@]+"${args[@]}"} --target "$spec"
+else
+# END NAM metadata
 cargo "+$toolchain" build --locked --release --manifest-path "$out/air/Cargo.toml" \
   ${args[@]+"${args[@]}"} --target "$spec"
+# BEGIN NAM metadata
+fi
+# END NAM metadata
 built="$CARGO_TARGET_DIR/$target/release/libpiano_a830_air.a"
 # Cargo's -C extra-filename (unit_id) hash keeps the absolute package URL of
 # path dependencies outside the workspace even under trim-paths. The archive

@@ -12,10 +12,11 @@
 }
 @end
 
-static NAMDirectDynamicLibrary* directDynamicLibrary(id<MTLDevice> device, NSData* bytes, NSError** error)
+static NAMDirectDynamicLibrary* directDynamicLibrary(id<MTLDevice> device, NSData* bytes,
+                                                      DirectAirLibrary parsed, NSError** error)
 {
     auto* result = [NAMDirectDynamicLibrary new];
-    if (!piano_direct_dynamic_library(bytes.bytes, bytes.length, true, (__bridge void*)result,
+    if (!parsed || !piano_nam_air_dynamic_library(parsed.get(), true, (__bridge void*)result,
             [](void* context, const void* name, size_t length) {
                 auto* library = (__bridge NAMDirectDynamicLibrary*)context;
                 library.installName = [[NSString alloc] initWithBytes:name length:length encoding:NSUTF8StringEncoding];
@@ -25,7 +26,8 @@ static NAMDirectDynamicLibrary* directDynamicLibrary(id<MTLDevice> device, NSDat
         return nil;
     }
     result.device = device;
-    result.bytes = bytes;
+    result.bytes = directAirBytes(parsed, bytes.length);
+    result.parsedAIR = std::move(parsed);
     if (error) *error = nil;
     return result;
 }
