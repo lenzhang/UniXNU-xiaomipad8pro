@@ -219,9 +219,9 @@ DIRECT_DYLIBS[45] = 'd84ad4c3f2b2fbb458092fccf2c47cf4d88acc1c3468707587c88ae9148
 # Step 3.6.46 (2026-12-16, "S45.1"): the userland-only respin of Step 3.6.45 (same kernel and KC batch 1140cdb5, KC map
 # 46 -> 44): the bridge-0010 Core Image kernel-library fix (CoreImage's dynamic metallibs admitted, the iconservicesagent
 # CIBlur abort that wedged WindowServer on pad2 S45); pad2 over its installed S36p45, pad1 over its installed S36p44.
-DIRECT_SOURCE_46 = 'PENDING'
-UNIFIED_EXECUTABLES[46] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[46] = 'PENDING'
+DIRECT_SOURCE_46 = '07f359d7bbd4949363009c5043e3bfb39cf8a5d1'
+UNIFIED_EXECUTABLES[46] = {'pure-direct': 'b36005c820dab9402db4fa20d11a17713805acdb2d1d3e7a4e747ee853a1c055'}
+DIRECT_DYLIBS[46] = '247e4fddaaeb192d8bb4633eaccc0da23675ee9169d4975059f307275b633556'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
