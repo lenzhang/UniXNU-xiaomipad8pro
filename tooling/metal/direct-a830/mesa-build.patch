@@ -279,14 +279,13 @@ diff --git a/src/compiler/nir/nir_clone.c b/src/compiler/nir/nir_clone.c
     nloop->do_while = loop->do_while;
  
 diff --git a/src/compiler/nir/nir_opt_loop_unroll.c b/src/compiler/nir/nir_opt_loop_unroll.c
+index 9b259b5..3168ca4 100644
 --- a/src/compiler/nir/nir_opt_loop_unroll.c
 +++ b/src/compiler/nir/nir_opt_loop_unroll.c
-@@ -816,6 +816,446 @@
-    nir_cf_node_remove(&loop->cf_node);
- 
+@@ -818,6 +818,655 @@ partial_unroll(nir_function_impl *impl, nir_loop *loop, unsigned trip_count)
     _mesa_hash_table_destroy(remap_table, NULL);
-+}
-+
+ }
+ 
 +/* Rotate a bottom-tested (do-while) strided scan loop into the top-tested
 + * shape the main-loop unroll below consumes.  metal2vulkan lowers
 + *
@@ -522,6 +521,66 @@ diff --git a/src/compiler/nir/nir_opt_loop_unroll.c b/src/compiler/nir/nir_opt_l
 +   nir_progress(true, impl, nir_metadata_none);
 +}
 +
++/* True when `arm` is a single block whose last instruction is a break. */
++static bool
++arm_ends_in_break(nir_block *arm)
++{
++   nir_instr *last = nir_block_last_instr(arm);
++   return last && last->type == nir_instr_type_jump &&
++          nir_instr_as_jump(last)->type == nir_jump_break;
++}
++
++/* True when any block reachable from `list` stores to `reg` with
++ * store_reg, descending into if arms. */
++static bool
++cf_list_stores_reg(struct exec_list *list, nir_def *reg)
++{
++   foreach_list_typed(nir_cf_node, node, node, list) {
++      if (node->type == nir_cf_node_if) {
++         nir_if *nif = nir_cf_node_as_if(node);
++         if (cf_list_stores_reg(&nif->then_list, reg) ||
++             cf_list_stores_reg(&nif->else_list, reg))
++            return true;
++         continue;
++      }
++      if (node->type != nir_cf_node_block)
++         continue;
++      nir_foreach_instr_safe(cur, nir_cf_node_as_block(node)) {
++         if (cur->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *store = nir_instr_as_intrinsic(cur);
++         if (store->intrinsic == nir_intrinsic_store_reg &&
++             store->src[1].ssa == reg)
++            return true;
++      }
++   }
++   return false;
++}
++
++/* Condition (b) of the clone-bounds proof below: the bound a clone compares
++ * against must be the same loop-invariant value the entry guard strengthened.
++ * A value defined outside the loop is invariant.  A value defined inside the
++ * loop is invariant only when it reads a register the loop never stores -- a
++ * loop-carried bound (such as a counter decremented in the body) fails this
++ * and keeps its tests.
++ */
++static bool
++clone_bound_is_invariant(nir_def *bound, nir_loop *loop)
++{
++   if (!block_in_loop(nir_def_instr(bound)->block, loop))
++      return true;
++
++   nir_instr *def_instr = nir_def_instr(bound);
++   if (def_instr->type != nir_instr_type_intrinsic)
++      return false;
++   nir_intrinsic_instr *load = nir_instr_as_intrinsic(def_instr);
++   if (load->intrinsic != nir_intrinsic_load_reg ||
++       nir_src_is_const(load->src[0]))
++      return false;
++
++   return !cf_list_stores_reg(&loop->body, load->src[0].ssa);
++}
++
 +/* Main-loop unroll for a source-counted strided scan loop.
 + *
 + * The source asked for this via an explicit unroll count (SPIR-V LoopControl
@@ -718,6 +777,155 @@ diff --git a/src/compiler/nir/nir_opt_loop_unroll.c b/src/compiler/nir/nir_opt_l
 +                                  nir_imm_intN_t(&b, extra, bound->bit_size));
 +   nir_src_rewrite(&entry_ult->src[1].src, room);
 +
++   /* REA 20261216 -- strip the bounds tests the unroller leaves on the
++    * cloned copies.  The entry guard strengthened above proves
++    *     induction < bound - (factor - 1) * stride,
++    * so for every clone k in [1, factor) the clone's own test reads an
++    * induction value (induction + k * stride) that is already below the
++    * bound; the unsigned saturating subtract keeps the bound side from
++    * wrapping near 2^bit_size.  With the same induction register and the
++    * same loop-invariant bound, each clone's per-copy bounds compare and
++    * clone-to-tail branch are dead.  Drop them so the `factor` copies fall
++    * through as one straight-line region behind the single group-bounds
++    * branch at the loop head.  A clone is stripped only when the pass
++    * PROVES every condition below; any mismatch keeps the test untouched.
++    *   (a) its bounds load reads the same induction register as the entry
++    *       guard (the shared decl_reg def is identical);
++    *   (b) its bound is this entry bound and clone_bound_is_invariant();
++    *   (c) its exit mirrors the entry guard's shape -- the test ends the
++    *       block before the terminator, the terminator is an inot(ult) if
++    *       with one single-block break arm ending in break and one empty
++    *       continue arm, and an empty trampoline follows the terminator;
++    *   (d) the stride is the cloned stride: the copies are made from one
++    *       extracted body, so every clone advances by the entry stride.
++    * Stripping the tests unconditionally would miscompile a loop whose
++    * bound changes inside the loop; the ir3-unroll-count host fixture covers
++    * both the proven and the unproven side.
++    */
++   nir_def *entry_ind_reg = o_load->src[0].ssa;
++   /* Manual iteration: stripping a clone unlinks its bounds IF from the
++    * body list, which invalidates the saved "next" of a safe-for-each, so
++    * re-read the successor after each removal instead. */
++   nir_cf_node *node = (nir_cf_node *)loop->body.head_sentinel.next;
++   while (node && node != &loop->body.tail_sentinel) {
++      nir_cf_node *next = nir_cf_node_next(node);
++      if (node->type != nir_cf_node_block) {
++         node = next;
++         continue;
++      }
++      nir_block *test_block = nir_cf_node_as_block(node);
++      if (test_block == main_header) {
++         node = next;
++         continue;
++      }
++
++      nir_instr *last_instr = nir_block_last_instr(test_block);
++      if (!last_instr || last_instr->type != nir_instr_type_alu) {
++         node = next;
++         continue;
++      }
++      nir_alu_instr *clone_inot = nir_instr_as_alu(last_instr);
++      if (clone_inot->op != nir_op_inot ||
++          !nir_src_is_alu(clone_inot->src[0].src)) {
++         node = next;
++         continue;
++      }
++      nir_alu_instr *clone_ult = nir_src_as_alu(clone_inot->src[0].src);
++      if (clone_ult->op != nir_op_ult ||
++          nir_src_is_const(clone_ult->src[0].src) ||
++          nir_src_is_const(clone_ult->src[1].src)) {
++         node = next;
++         continue;
++      }
++
++      /* (a) same induction register as the entry guard */
++      nir_instr *clone_load_instr = nir_def_instr(clone_ult->src[0].src.ssa);
++      if (clone_load_instr->type != nir_instr_type_intrinsic) {
++         node = next;
++         continue;
++      }
++      nir_intrinsic_instr *clone_load =
++         nir_instr_as_intrinsic(clone_load_instr);
++      if (clone_load->intrinsic != nir_intrinsic_load_reg ||
++          nir_src_is_const(clone_load->src[0]) ||
++          clone_load->src[0].ssa != entry_ind_reg) {
++         node = next;
++         continue;
++      }
++
++      /* (b) same loop-invariant bound */
++      if (clone_ult->src[1].src.ssa != bound ||
++          !clone_bound_is_invariant(bound, loop)) {
++         node = next;
++         continue;
++      }
++
++      /* (c) the exit mirrors the entry guard's shape */
++      nir_cf_node *nif_node = nir_cf_node_next(&test_block->cf_node);
++      if (!nif_node || nif_node->type != nir_cf_node_if) {
++         node = next;
++         continue;
++      }
++      nir_if *clone_nif = nir_cf_node_as_if(nif_node);
++      if (clone_nif == nif1 || !nir_src_is_alu(clone_nif->condition) ||
++          nir_src_as_alu(clone_nif->condition) != clone_inot) {
++         node = next;
++         continue;
++      }
++
++      nir_cf_node *tramp_node = nir_cf_node_next(nif_node);
++      if (!tramp_node || tramp_node->type != nir_cf_node_block) {
++         node = next;
++         continue;
++      }
++      nir_block *tramp = nir_cf_node_as_block(tramp_node);
++      if (!exec_list_is_empty(&tramp->instr_list)) {
++         node = next;
++         continue;
++      }
++
++      bool then_break = arm_ends_in_break(nir_if_first_then_block(clone_nif));
++      bool else_break = arm_ends_in_break(nir_if_first_else_block(clone_nif));
++      if (then_break == else_break) {
++         node = next;
++         continue;
++      }
++      nir_block *break_arm = then_break ? nir_if_first_then_block(clone_nif)
++                                        : nir_if_first_else_block(clone_nif);
++      nir_block *cont_arm = then_break ? nir_if_first_else_block(clone_nif)
++                                       : nir_if_first_then_block(clone_nif);
++      if (!exec_list_is_empty(&cont_arm->instr_list)) {
++         node = next;
++         continue;
++      }
++
++      /* The test block now falls through the terminator into the
++       * trampoline, exactly where the empty continue arm used to lead. */
++      nir_block_remove_pred(break_arm, test_block);
++      nir_block_remove_pred(cont_arm, test_block);
++      test_block->successors[0] = tramp;
++      test_block->successors[1] = NULL;
++      nir_block_add_pred(tramp, test_block);
++
++      /* Drop the break arm's exit edge and the continue arm's fall-through. */
++      nir_block *exit_block = break_arm->successors[0];
++      if (exit_block)
++         nir_block_remove_pred(exit_block, break_arm);
++      break_arm->successors[0] = NULL;
++      break_arm->successors[1] = NULL;
++      nir_block_remove_pred(tramp, cont_arm);
++
++      nir_instr_remove(&clone_inot->instr);
++      nir_instr_remove(&clone_ult->instr);
++
++      exec_node_remove(&break_arm->cf_node.node);
++      exec_node_remove(&cont_arm->cf_node.node);
++      exec_node_remove(&clone_nif->cf_node.node);
++
++      /* Advance past the removed IF to the node that followed it. */
++      node = nir_cf_node_next(&test_block->cf_node);
++   }
++
 +   loop->partially_unrolled = true;
 +
 +   nir_cf_delete(&lp_all);
@@ -725,10 +933,12 @@ diff --git a/src/compiler/nir/nir_opt_loop_unroll.c b/src/compiler/nir/nir_opt_l
 +   _mesa_hash_table_destroy(t_main, NULL);
 +
 +   return true;
- }
- 
++}
++
  static bool
-@@ -898,7 +1338,10 @@
+ is_indirect_load(nir_instr *instr)
+ {
+@@ -898,7 +1547,10 @@ can_pipeline_loads(nir_loop *loop)
  static bool
  check_unrolling_restrictions(nir_shader *shader, nir_loop *loop)
  {
@@ -740,7 +950,7 @@ diff --git a/src/compiler/nir/nir_opt_loop_unroll.c b/src/compiler/nir/nir_opt_l
        return true;
  
     if (loop->control == nir_loop_control_dont_unroll)
-@@ -1080,7 +1523,20 @@
+@@ -1080,6 +1732,19 @@ process_loops(nir_function_impl *impl, nir_cf_node *cf_node, bool *has_nested_lo
            * then do a partial unroll.
            */
           bool one_lt = list_is_singular(&loop->info->loop_terminator_list);
@@ -751,16 +961,16 @@ diff --git a/src/compiler/nir/nir_opt_loop_unroll.c b/src/compiler/nir/nir_opt_l
 +          * requested factor and keep the original loop as the remainder.
 +          * The Unroll mask alone carries no factor and does not unroll.
 +          */
-          if (!has_nested_loop && one_lt && !loop->partially_unrolled &&
++         if (!has_nested_loop && one_lt && !loop->partially_unrolled &&
 +             loop->unroll_count >= 2 &&
 +             check_unrolling_restrictions(impl->function->shader, loop)) {
 +            if (main_unroll_hint(impl, loop, loop->unroll_count))
 +               progress = true;
 +         }
-+         if (!has_nested_loop && one_lt && !loop->partially_unrolled &&
+          if (!has_nested_loop && one_lt && !loop->partially_unrolled &&
               loop->info->guessed_trip_count &&
               check_unrolling_restrictions(impl->function->shader, loop)) {
-             partial_unroll(impl, loop, loop->info->guessed_trip_count);
+
 # Backport of upstream Mesa MR !44365 (fp32 udiv correction), in order:
 #   fa252c1c96636f48aee1ade0865383abb43bdeb1  Nicholas Iquan Gaspard
 #     upstream author, 2026-09-09 20:55:25 -0700
