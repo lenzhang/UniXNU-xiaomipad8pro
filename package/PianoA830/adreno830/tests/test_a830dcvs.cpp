@@ -277,7 +277,7 @@ static void testBoosts()
 {
     boot();
     settle();
-    /* Wake boost: first submission after idle -> 525 MHz (g6) for 50 ms, applied at once. */
+    /* Wake boost: first submission after idle -> the allowed ceiling (g9 here, 734 MHz) for 50 ms, applied at once. */
     steps(6,0,false);
     CHECK(gDcvs.level()==1);
     gEnv.now+=1000000;
@@ -285,9 +285,9 @@ static void testBoosts()
     ++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
     CHECK(gEnv.wakes>=1);   /* the thread is woken for it */
     gDcvs.serviceTick(gEnv.now);
-    CHECK(gDcvs.level()==6 && gDcvs.stats().wakeBoosts>=1);
+    CHECK(gDcvs.level()==9 && gDcvs.level()==gDcvs.ceiling() && gDcvs.stats().wakeBoosts>=1);
     steps(2,100);
-    CHECK(gDcvs.level()==6);
+    CHECK(gDcvs.level()==9);
     steps(2,100);
     CHECK(gDcvs.level()==1);
     /* Without the adreno830_dcvs_submit() hook a new ring seqno counts as the submission (one tick later). */
@@ -297,13 +297,14 @@ static void testBoosts()
     ++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
     gEnv.now+=1000000;
     gDcvs.serviceTick(gEnv.now);
-    CHECK(gDcvs.level()==6 && gDcvs.stats().wakeBoosts==boosts+1);
+    CHECK(gDcvs.level()==9 && gDcvs.stats().wakeBoosts==boosts+1);
     steps(4,100,false);
     CHECK(gDcvs.level()==1);
-    /* Touch boost: >= 525 MHz (g6) until 300 ms after the last touch. */
+    /* Touch boost: >= 525 MHz (g6) until 300 ms after the last touch. The submit also wakes the GPU (idle after the
+     * four quiet windows), so the ceiling (g9) rides above the touch floor for the wake window; the floor holds after. */
     pagani_input_touch_events=pagani_input_touch_events+1;
     step(100);
-    CHECK(gDcvs.level()==6 && gDcvs.stats().touchBoosts==1);
+    CHECK(gDcvs.level()==9 && gDcvs.stats().touchBoosts==1);
     steps(10,100);
     pagani_input_touch_events=pagani_input_touch_events+1;   /* extends the hold */
     steps(18,100);
@@ -328,6 +329,73 @@ static void testBoosts()
     pagani_input_touch_events=pagani_input_touch_events+1;
     step(100);
     CHECK(gDcvs.level()==4 && gDcvs.ceiling()==4);
+}
+
+/* The GB subtest wake (REA-gpu-dcvs-subtest-ramp-1216): the first submission after idle goes straight to the allowed
+ * ceiling — the clamp the governor may reach now — not the 525 MHz wake step: the ~44 ms/level walk up from the 160 MHz
+ * idle floor cost Background Blur and Video Filter 86-88 % of their wall time below the top. Every cap still clamps. */
+static void testWakeToCeiling()
+{
+    /* (a) idle -> first submit -> the ceiling within one tick (wakeBoostKhz>0, the default 525000). */
+    boot();
+    settle();                       /* ceiling 9 (734 MHz, ACD off), idle at the floor */
+    CHECK(gDcvs.ceiling()==9);
+    steps(6,0,false);
+    CHECK(gDcvs.level()==1);
+    gEnv.now+=1000000;
+    gDcvs.noteSubmit();
+    ++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==gDcvs.ceiling() && gDcvs.level()==9);
+    CHECK(gDcvs.stats().wakeBoosts>=1);
+    /* The wake window (50 ms) ends: the governor's level takes over (busy 100 permille does not raise it). */
+    steps(2,100);
+    CHECK(gDcvs.level()==9);
+    steps(2,100);
+    CHECK(gDcvs.level()==1);
+    /* (b) wakeBoostKhz=0 (piano-gpu-idle=1, the daily line): no wake boost — the first submit stays at the floor. */
+    A830DcvsConfig c;c.wakeBoostKhz=0;
+    boot(c);
+    settle();
+    steps(6,0,false);
+    CHECK(gDcvs.level()==1);
+    gEnv.now+=1000000;
+    gDcvs.noteSubmit();
+    ++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==1 && gDcvs.stats().wakeBoosts>=1);   /* the wake is counted, the level does not rise */
+    steps(4,100);
+    CHECK(gDcvs.level()==1);
+    /* (c) A cap below the ceiling still clamps the wake vote. Thermal: the 105 C emergency (389 MHz, g4). */
+    boot();
+    settle();
+    steps(6,0,false);
+    temperature(1060);
+    steps(2,0,false);
+    CHECK(gDcvs.ceiling()==4);
+    gEnv.now+=1000000;
+    gDcvs.noteSubmit();
+    ++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==4 && gDcvs.level()==gDcvs.ceiling());
+    /* Guard: the qualification cap (3) is below the 9; a latched guard holds the wake at level 1. */
+    boot();
+    settle();
+    steps(6,0,false);
+    gPower.setQualificationCeiling(3,gDcvs.busOf(3));
+    gEnv.now+=1000000;
+    gDcvs.noteSubmit();
+    ++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==3 && gDcvs.ceiling()==3);
+    gPower.setQualificationCeiling(0,0);
+    steps(6,0,false);               /* idle again, so the guard's wake is a fresh one */
+    gPower.latchGuardLimit(1);
+    gEnv.now+=1000000;
+    gDcvs.noteSubmit();
+    ++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==1 && gDcvs.ceiling()==1);
 }
 
 /* ---- The design profile's thermal loop (ARCHITECTURE 4.16, 2026-10-30) --------------------------------------------------- */
@@ -720,11 +788,12 @@ static void testCompositing()
     boot(capped);steps(100,0,false);
     work(100,1000);
     CHECK(gDcvs.ceiling()==8 && gDcvs.level()==8);
-    /* The defaults before 2026-10-31, what this rule replaced: one saturated window at 525 MHz asked for the top. */
+    /* The defaults before 2026-10-31, what this rule replaced: one saturated window asked for the top — and the wake now
+     * goes straight to the ceiling, so the first window lands there at once (it used to wake at 525 MHz, g6). */
     A830DcvsConfig before=c;before.targetBusyPermille=700;before.downMarginPermille=800;before.sustainKhz=0;
     boot(before);steps(100,0,false);
     work(1,300);
-    CHECK(gDcvs.level()==6);
+    CHECK(gDcvs.level()==11);
     step(1000);
     CHECK(gDcvs.level()==11);
     compositingCases+=11;
@@ -962,8 +1031,9 @@ static void testServiceAndStatus()
     steps(700,0,false);
     unsigned sum=0;
     for(uint16_t permille:gStatus.residency)sum+=permille;
-    /* The first 10 s window also holds the start (g2) and the wake boost (g6) of settle(). */
-    CHECK(sum>=990 && sum<=1000 && gStatus.residency[0]>=980 && gStatus.residency[5]>0);
+    /* The first 10 s window also holds the start (g2) and the wake boost of settle() — now straight to the ceiling
+     * (g9 here), where it used to wake at g6. */
+    CHECK(sum>=990 && sum<=1000 && gStatus.residency[0]>=980 && gStatus.residency[8]>0);
     /* Watchdog cadence: work in flight without progress -> a recovery about 2 s later, run by the service thread. */
     gOps.lastSubmitted=12;gOps.retired=11;
     steps(160,800,false);
@@ -1811,6 +1881,7 @@ int main()
     testCapReleaseKeepsDemandBound();
     testUpDown();
     testBoosts();
+    testWakeToCeiling();
     testFenceDeadline();
     testThermalSettle();
     testThermalRules();
