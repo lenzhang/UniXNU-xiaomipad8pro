@@ -755,6 +755,22 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *,unsigned,uint64_t,unsigned,uns
 IOReturn NativeAdrenoVm::unmap(uint64_t) {return kIOReturnSuccess;}
 void NativeAdrenoVm::setCoherence(unsigned level) {counts[level==2?"coherence-2":level==1?"coherence-1":"coherence-0"]++;}
 IOReturn NativeAdrenoVm::setTableWalkCoherent(bool coherent) {coherent_walk_=coherent;return kIOReturnSuccess;}
+/* The VM's CPU view as a test maps it (noteFaultDetail's FBF descriptor readback): the dwords
+ * of one mapped range per iova, clipped to the range as the real peekWords clips to the BO,
+ * and the kIOReturnBadArgument the real one answers for an address no mapping covers. */
+static std::vector<std::pair<uint64_t,std::vector<uint32_t>>> peekWordsMaps;
+IOReturn NativeAdrenoVm::peekWords(uint64_t iova,uint32_t *out,size_t count) const
+{
+    if(!out || !count)return kIOReturnBadArgument;
+    for(size_t k=0;k<count;++k)out[k]=0;
+    for(const auto &m:peekWordsMaps) {
+        if(iova<m.first || iova-m.first>=m.second.size()*4)continue;
+        const size_t at=size_t(iova-m.first)/4;
+        for(size_t k=0;k<count && at+k<m.second.size();++k)out[k]=m.second[at+k];
+        return kIOReturnSuccess;
+    }
+    return kIOReturnBadArgument;
+}
 
 /* GMU, CX timer, HFI. */
 IOReturn A830GmuBindMmio(A830GmuMmio *mmio,A830GmuIo *io)
@@ -1757,6 +1773,15 @@ int main()
         CHECK(adreno830_window(A830WinGpu)->base);
         volatile uint32_t *const ucheReg=reinterpret_cast<volatile uint32_t *>(
             const_cast<uint8_t *>(const_cast<const Adreno830Mmio *>(adreno830_window(A830WinGpu))->base)+4u*A8XX_UCHE_CLIENT_PF);
+        /* Decider (b) part 2: the fault-time descriptor readback. The fake GPU window holds the
+         * SP_PS_TEXMEMOBJ_BASE qword the faulting draw had bound (a6xx.xml reg64 offset 0xa9e4,
+         * two dwords at +4*0xa9e4 and +4*0xa9e5 as the kext splits reg64s), and the test maps
+         * that heap's first slot through the peekWords double with the pair the engine logged
+         * at encode (REA2: d0=0x3e80e000 with the high word 0x7d in d1). */
+        volatile uint32_t *const texmemReg=reinterpret_cast<volatile uint32_t *>(
+            const_cast<uint8_t *>(const_cast<const Adreno830Mmio *>(adreno830_window(A830WinGpu))->base)+4u*0xa9e4u);
+        peekWordsMaps={{0x40010000ull,{0x3e80e000u,0x0012007du,0x1c04e000u,0x41300086u,0u,0u,0x2000u,0x40u}}};
+        *texmemReg=0x40010000u;texmemReg[1]=0;
         fakeGx=true;gxRefused=false;gxBegins=0;*ucheReg=0x81;
         faultsToDrain={ucheFault};
 #else
@@ -1775,6 +1800,28 @@ int main()
         char ucheText[NativeAdrenoUcheClientBytes];
         NativeAdrenoUcheClientText(ucheText,detailsNoted[2]);
         CHECK(!strcmp(ucheText,"uche_client_pf 0x81 (BR_SP)"));
+        /* The label fix (d.ib1 is per pipe: the printed words are BR's and BV's IB1 bases, the
+         * earlier line labelled the second one "ib2") and the heap readback: the mapped heap
+         * prints its 8 dwords exactly, as the peekWords double holds them. */
+        unsigned labels=0,heapLines=0;
+        for(const std::string &line:eventLines) {
+            labels+=line=="fbf-readback far=0x20001000 mid=3 uche_pf=0x81 rptr=0 ib1_br=0 ib1_bv=0";
+            heapLines+=line=="fbf-readback heap=0x40010000 dw=3e80e000 0012007d 1c04e000 41300086 00000000 00000000 00002000 00000040";
+        }
+        CHECK(labels==1 && heapLines==1);
+        /* A heap the VM has no mapping for logs "unmapped" and the capture continues: the far
+         * line and the shell note run as they did with the mapped heap. */
+        *texmemReg=0x40020000u;texmemReg[1]=0;
+        faultsToDrain={ucheFault};
+        smmuConfigSeen.platform.fault_notify(smmuConfigSeen.platform.cookie);
+        hostEntered->function(hostEntered->argument);
+        unsigned unmapped=0,fbfBoth=0;
+        for(const std::string &line:eventLines) {
+            unmapped+=line=="fbf-readback heap=0x40020000 dw=unmapped";
+            fbfBoth+=line.rfind("fbf-readback far=0x20001000 mid=3 uche_pf=0x81",0)==0;
+        }
+        CHECK(unmapped==1 && fbfBoth==2 && gxBegins==2 && detailsNoted.size()==4 &&
+              detailsNoted[3].ibs && detailsNoted[3].uche && detailsNoted[3].uche_pf==0x81 && detailsNoted[3].mid==3);
         /* (b) GX refused: no read at all (the register holds a value that would show), the line prints "?". */
         gxRefused=true;gxBegins=0;*ucheReg=0x85;
         faultsToDrain={ucheFault,cb2,ucheFaultPolled};
@@ -1785,12 +1832,17 @@ int main()
         smmuConfigSeen.platform.fault_notify(smmuConfigSeen.platform.cookie);
         hostEntered->function(hostEntered->argument);
 #ifdef ADRENO830_MACOS
-        CHECK(gxBegins==2 && detailsNoted.size()==5);
-        for(unsigned i=3;i<5;++i)
+        CHECK(gxBegins==2 && detailsNoted.size()==6);
+        for(unsigned i=4;i<6;++i)
             CHECK(!detailsNoted[i].ibs && !detailsNoted[i].uche && detailsNoted[i].uche_pf==0 && detailsNoted[i].mid==3);
-        NativeAdrenoUcheClientText(ucheText,detailsNoted[3]);
+        NativeAdrenoUcheClientText(ucheText,detailsNoted[4]);
         CHECK(!strcmp(ucheText,"uche_client_pf ?"));
-        fakeGx=false;gxRefused=false;*ucheReg=0;
+        /* GX refused left no heap readback behind: the only heap lines are the mapped one and
+         * the "unmapped" one from the granted drains above. */
+        unsigned heapAll=0;
+        for(const std::string &line:eventLines)heapAll+=line.rfind("fbf-readback heap=",0)==0;
+        CHECK(heapAll==2);
+        fakeGx=false;gxRefused=false;*ucheReg=0;texmemReg[0]=0;texmemReg[1]=0;peekWordsMaps.clear();
         /* (c) The text of every value stays inside its buffer: both mid tables, the holes, an index past a table, a full register. */
         for(unsigned mid=0;mid<256;++mid)
             for(unsigned pf=0;pf<0x200;++pf) {
@@ -1819,7 +1871,9 @@ int main()
         names.mid=1;names.uche_pf=0;
         NativeAdrenoUcheClientText(ucheText,names);
         CHECK(!strcmp(ucheText,"uche_client_pf 0x0 (idx 0)"));
-        CHECK(faultLines()==1 && faultEvents()==5);
+        /* drain B (the granted unmapped-heap fault) put one more cb0 event line through the
+         * event path, so the event count is one higher than before the readback test existed. */
+        CHECK(faultLines()==1 && faultEvents()==6);
 #else
         CHECK(faultLines()==3);
 #endif
@@ -1827,8 +1881,10 @@ int main()
         smmuConfigSeen.platform.fault_notify(smmuConfigSeen.platform.cookie);
         hostEntered->function(hostEntered->argument);
 #ifdef ADRENO830_MACOS
+        /* drain B's event path also ran native_adreno_note_page_fault once, so the granted
+         * faults are 1+3 rather than 1+2 before the A830SmmuFaultLines polled batch. */
         CHECK(faultLines()==1 && faultEvents()==A830SmmuFaultLines && detailsNoted.size()==A830SmmuFaultLines &&
-              detailsNoted.back().index==A830SmmuFaultLines && faultsNoted.size()==1+2+A830SmmuFaultLines);
+              detailsNoted.back().index==A830SmmuFaultLines && faultsNoted.size()==1+3+A830SmmuFaultLines);
 #else
         CHECK(faultLines()==A830SmmuFaultLines+1);
 #endif
