@@ -11,8 +11,8 @@ index eb5b0a48c48657aabe53d6ef6744567b39ea87f6..788e8144bc78b011409b703945d0b5da
  use super::sampler::decode_global;
  use super::structs::Structs;
  use super::{
-@@ -31,6 +31,7 @@
-     VisibleFunctionReferences,
+@@ -32,6 +32,7 @@
+     FunctionGroups,
      Visible,
      CoreImage,
 +    GlPluginInfo,
