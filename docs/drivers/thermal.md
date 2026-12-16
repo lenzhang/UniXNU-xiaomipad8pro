@@ -717,8 +717,7 @@ specification only); PI = `docs/power-irq.md` §2.1.
   a bit recorded but not yet processed stays masked.
 - **Rest** = every armed sensor low, no unarmed sensor at 70 C or more, no fast hold, no test, nothing suspect. Safety: under 85 C
   nothing in the policy acts (warm is 85, passive 105/118, critical 125 C - the stock critical, margin 0); 85 C is 20 C under the
-  lowest passive trip, and at
-  200 C/s the fast hold reaches the near-trip tier (95 C) within ~50 ms of the interrupt.
+  lowest passive trip, and at 200 C/s the fast hold reaches the near-trip tier (95 C) within ~50 ms of the interrupt.
 - **Misses**: an armed sensor 2 C past its threshold with no interrupt is suspect: the fast tier at once (when it is a rise), 50 ms
   of grace, then a miss, and the poll changes its state itself. Three misses in a row (an interrupt in between resets the run).
 - **The fallback** triggers on three misses in a row, more than 40 late or spurious threshold interrupts in 10 s ("stormy"), a
