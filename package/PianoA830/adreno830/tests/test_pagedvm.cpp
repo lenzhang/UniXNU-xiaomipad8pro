@@ -566,6 +566,83 @@ static unsigned testPlans()
     return cases+2;
 }
 
+/* B2b: the contiguous hint. Every leaf of an aligned, physically contiguous 64 KiB block inside the mapping carries it; a block
+ * that does not qualify stays unhinted and is counted as a fallback, never a refusal. An unmap clears all 16 leaves together and
+ * plans a TLBIVAL for every page of the block, which is what drops the merged entry; a rolled back map counts nothing. */
+static unsigned testHints()
+{
+    unsigned checks=0;
+    physCounter=0x50000;
+    HostPages h(4096);
+    ArmSmmu4KPagedSpace s=newSpace(h,36);
+    ArmSmmu4KPagedReservation r{};
+    ArmSmmu4KPagedPlan plan;
+    const uint64_t base=4*GiB;
+    const auto hinted=[&](const Bo &b) {
+        for(uint64_t i=0;i<b.pages();++i)if(lookup(s,b.iova+i*PG)!=b.leaf(i))return false;
+        return true;
+    };
+    /* 64 KiB in one run, 64 KiB aligned in IOVA and PA: one hint run, 16 hinted leaves. */
+    Bo whole=makeBo(base,16*PG,{R|W,0,2},0);
+    CHECK(!(whole.iova&(ArmSmmu4KHintBytes-1)) && !(whole.physical(0)&(ArmSmmu4KHintBytes-1)));
+    CHECK(mapBo(&s,&r,whole,&plan)==ArmSmmu4KSuccess && plan.leaves==16 && s.counters.hint_runs==1 && !s.counters.hint_fallbacks);
+    CHECK(hinted(whole) && (lookup(s,whole.iova)&ArmSmmu4KContiguous) && (lookup(s,whole.iova+15*PG)&ArmSmmu4KContiguous));
+    CHECK(auditOk(s,{&whole}));
+    checks+=3;
+    /* 128 KiB in one run: two hint runs; the same block through a run list of 16 pages is hinted too. */
+    Bo two=makeBo(base+2*MiB,32*PG,{R|W,0,2},0);
+    CHECK(mapBo(&s,&r,two,&plan)==ArmSmmu4KSuccess && s.counters.hint_runs==3 && !s.counters.hint_fallbacks && hinted(two));
+    Bo parts=makeBo(base+4*MiB,32*PG,{R|W,0,2},16);
+    CHECK(mapBo(&s,&r,parts,&plan)==ArmSmmu4KSuccess && s.counters.hint_runs==5 && !s.counters.hint_fallbacks && hinted(parts));
+    checks+=2;
+    /* A block that does not qualify stays unhinted and is counted as a fallback, never a refusal: its 16 pages come from two runs
+     * (run_pages 8), or its PA starts 4 KiB into a 64 KiB block. A block the mapping does not cover whole is not even counted. */
+    physCounter+=4;   /* the next BO's PA starts 4 KiB into a 64 KiB block */
+    Bo unaligned=makeBo(base+8*MiB,16*PG,{R|W,0,2},0);
+    CHECK(mapBo(&s,&r,unaligned,&plan)==ArmSmmu4KSuccess && s.counters.hint_runs==5 && s.counters.hint_fallbacks==1 &&
+        hinted(unaligned) && !(lookup(s,unaligned.iova)&ArmSmmu4KContiguous));
+    physCounter-=4;
+    Bo straddle=makeBo(base+10*MiB,16*PG,{R|W,0,2},8);
+    CHECK(mapBo(&s,&r,straddle,&plan)==ArmSmmu4KSuccess && s.counters.hint_runs==5 && s.counters.hint_fallbacks==2 &&
+        hinted(straddle) && !(lookup(s,straddle.iova)&ArmSmmu4KContiguous));
+    physCounter=(physCounter&~UINT64_C(15))+1;   /* this BO's page 15 is the first 64 KiB aligned page of its PA run */
+    Bo offset=makeBo(base+12*MiB+PG,31*PG,{R|W,0,2},0);   /* the mapping starts 4 KiB into a block: its first leaves are not hinted */
+    CHECK(mapBo(&s,&r,offset,&plan)==ArmSmmu4KSuccess && s.counters.hint_runs==6 && s.counters.hint_fallbacks==2 &&
+        hinted(offset) && !(lookup(s,offset.iova)&ArmSmmu4KContiguous) && !(lookup(s,offset.iova+14*PG)&ArmSmmu4KContiguous) &&
+        (lookup(s,offset.iova+15*PG)&ArmSmmu4KContiguous) && (lookup(s,offset.iova+30*PG)&ArmSmmu4KContiguous));
+    Bo cut=makeBo(base+14*MiB,17*PG,{R|W,0,2},0);   /* the 17th page: the block holding it is not whole */
+    CHECK(mapBo(&s,&r,cut,&plan)==ArmSmmu4KSuccess && s.counters.hint_runs==7 && s.counters.hint_fallbacks==2 && hinted(cut) &&
+        (lookup(s,cut.iova)&ArmSmmu4KContiguous) && !(lookup(s,cut.iova+16*PG)&ArmSmmu4KContiguous));
+    Bo small=makeBo(base+16*MiB,15*PG,{R|W,0,2},0);   /* below 64 KiB: nothing to hint, nothing counted */
+    CHECK(mapBo(&s,&r,small,&plan)==ArmSmmu4KSuccess && s.counters.hint_runs==7 && s.counters.hint_fallbacks==2 && hinted(small));
+    CHECK(auditOk(s,{&whole,&two,&parts,&unaligned,&straddle,&offset,&cut,&small}));
+    checks+=6;
+    /* A run refused after the leaves were written rolls them back and counts no hint (the new tables stay linked and empty). */
+    {
+        Bo bad=makeBo(base+18*MiB,32*PG,{R|W,0,2},16);   /* the second run is malformed: the first block was hinted and written */
+        bad.bad_run=16;bad.bad_physical=0;
+        const uint64_t runsBefore=s.counters.hint_runs;
+        CHECK(mapBo(&s,&r,bad,&plan)==ArmSmmu4KBadRange && plan.rolled_back && plan.kind==ArmSmmu4KPagedTlbAsid &&
+            s.counters.hint_runs==runsBefore && unmapped(s,bad));
+        checks+=1;
+    }
+    /* An unmap of a hinted block: the attribute compare ignores the hint bit, all 16 leaves go together and the plan invalidates
+     * every page of the block. */
+    CHECK(unmapBo(&s,whole,0,&plan)==ArmSmmu4KSuccess && plan.kind==ArmSmmu4KPagedTlbPages && plan.pages==16 && plan.leaves==16 &&
+          !plan.walk && unmapped(s,whole));
+    CHECK(unmapBo(&s,two,0,&plan)==ArmSmmu4KSuccess && plan.pages==32 && unmapped(s,two));
+    CHECK(unmapBo(&s,parts,0,&plan)==ArmSmmu4KSuccess && plan.pages==32 && unmapped(s,parts));
+    CHECK(unmapBo(&s,unaligned,0,&plan)==ArmSmmu4KSuccess && plan.pages==16 && unmapped(s,unaligned));
+    CHECK(unmapBo(&s,straddle,0,&plan)==ArmSmmu4KSuccess && plan.pages==16 && unmapped(s,straddle));
+    CHECK(unmapBo(&s,offset,0,&plan)==ArmSmmu4KSuccess && plan.pages==31 && unmapped(s,offset));
+    CHECK(unmapBo(&s,cut,0,&plan)==ArmSmmu4KSuccess && plan.pages==17 && unmapped(s,cut));
+    CHECK(unmapBo(&s,small,0,&plan)==ArmSmmu4KSuccess && plan.pages==15 && unmapped(s,small));
+    CHECK(s.counters.leaves==0 && s.counters.hint_runs==7 && s.counters.hint_fallbacks==2);
+    ArmSmmu4KPagedCancel(&s,&r);
+    CHECK(ArmSmmu4KPagedTeardown(&s)==ArmSmmu4KSuccess && !h.outstanding && !h.violations);
+    return checks;
+}
+
 /* 5: the audit against planted faults (each a known-positive), then clean again. */
 static unsigned testAudit()
 {
@@ -982,6 +1059,7 @@ int main(int argc,char **argv)
     const unsigned failures=testFailures();
     const unsigned shared=testSharedRoots();
     const unsigned plans=testPlans();
+    const unsigned hints=testHints();
     const unsigned audits=testAudit();
     const unsigned churns=testChurn(&ops);
     const Measure global=replayGlobal(1,true,true),pool=replayGlobal(0,false,true),per=replayPerProcess(true),worst=replayWorst();
@@ -989,10 +1067,11 @@ int main(int argc,char **argv)
     const Churn churn=replayChurn(0,4);
     CHECK(churn.end_tables<=churn.peak_tables);
     std::printf("PASS: paged native4K kit: %u PTE profiles byte-equal to ArmSmmu4KBuild at 32/36/39 bits and accepted by the live audit "
-                "(%zu leaves, 7 classes); %u reserve/commit failure cases; %u shared-root checks; %u TLB plan checks; %u audit findings; "
+                "(%zu leaves, 7 classes); %u reserve/commit failure cases; %u shared-root checks; %u TLB plan checks; %u hint checks; "
+                "%u audit findings; "
                 "%u churn runs (%llu operations, every table page back); gpu-daily3 peak replay %llu objects %llu MiB: %llu table pages "
                 "global, %llu per process (%llu spaces), worst case %llu\n",
-        profiles,leaves,failures,shared,plans,audits,churns,(unsigned long long)ops,(unsigned long long)global.objects,
+        profiles,leaves,failures,shared,plans,hints,audits,churns,(unsigned long long)ops,(unsigned long long)global.objects,
         (unsigned long long)(global.pages*PG/MiB),(unsigned long long)global.tables,(unsigned long long)per.tables,
         (unsigned long long)per.spaces,(unsigned long long)worst.tables);
     return 0;
