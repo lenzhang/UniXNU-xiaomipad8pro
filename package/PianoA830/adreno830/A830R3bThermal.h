@@ -220,12 +220,23 @@ struct A830R3bThermal {
         if(android) {
             // Every gpuss zone has the same trip and hysteresis. The hottest usable
             // raw zone sets the shared GPU cap; the EMA is kept for telemetry.
+            if(!running || !healthy || !skinValid || raw>coolDeci)coolSince=0;
             if(running && healthy) {
-                if(raw<coolDeci && skinValid)diePassive=false;
+                const bool cooled=diePassive && raw<coolDeci && skinValid;
+                if(cooled)diePassive=false;
                 const bool entered=!diePassive && raw>=softDeci;
                 diePassive|=entered;
-                if(!diePassive) {
-                    if(skinValid && step<effTop) {step=effTop;++ups;events|=1;}
+                if(cooled && step<effTop) {
+                    step=effTop;++ups;events|=1;
+                } else if(!diePassive) {
+                    // Initial admission and recovery from a sensor/board fault
+                    // keep the existing staged ramp.
+                    if(skinValid && raw<=coolDeci) {
+                        if(!coolSince)coolSince=now;
+                        else if(now-coolSince>=2000000000ull && step<effTop) {
+                            ++step;++ups;events|=1;coolSince=now;
+                        }
+                    }
                 } else if(entered || raw>previousRaw) {
                     if(step>stopLevel) {--step;++downs;events|=2;}
                 } else if(skinValid && raw<previousRaw && step+1<effTop) {

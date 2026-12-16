@@ -546,8 +546,8 @@ void testStockDieAndSustainedTop()
 {
   boot();
   Sensors sensors;
-  sensors.die = 920;
   sensors.warmup(22000);
+  sensors.die = 920;
   for (unsigned i = 0; i < 48; ++i) {
     if (i == 25) sensors.refreshAdc(22000);
     sensors.tick();
