@@ -60,7 +60,10 @@ sampler)
   i=0
   while [ ! -e "$dir/stop" ]; do
     echo "S $($PROBE clock)" >> "$out"
-    echo "I $(/usr/sbin/sysctl -n machdep.piano_dpu_idle_state 2>/dev/null | /usr/bin/cut -c1-120)" >> "$out"
+    st=$(/usr/sbin/sysctl -n machdep.piano_dpu_idle_state 2>/dev/null)
+    # the composed-frame counter (frames=) rides along: the video tour's per-step presented fps (the flip ring keeps only latches of
+    # a NEW surface and undercounts the desktop)
+    echo "I $(echo "$st" | /usr/bin/cut -c1-120) $(echo "$st" | /usr/bin/grep -oE '(^| )frames=[0-9]+' | /usr/bin/tr -d ' ')" >> "$out"
     /bin/ps -axo pid=,time=,comm= > "$dir/ps.tmp"
     for n in WindowServer "$@"; do
       /usr/bin/awk -v n="$n" '{c=$0; sub(/^ *[0-9]+ +[^ ]+ +/, "", c); m=c; sub(/.*\//, "", m); if (m == n) {o = n; gsub(/ /, "_", o); print "P " o " " $1 " " $2}}' "$dir/ps.tmp" >> "$out"

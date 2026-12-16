@@ -63,6 +63,31 @@ def main(out):
              "over_8_3": sum(1 for d in iv if d > LIMITS[0] + TOL_MS), "over_16_7": sum(1 for d in iv if d > LIMITS[1] + TOL_MS),
              "over_33_3": sum(1 for d in iv if d > LIMITS[2] + TOL_MS), "missed_pct": fs.get("missed_pct"), "segments": fs.get("segments")}
         rows.append(r)
+    # composed frames per step: the idle_state frames= counter sampled each second by ui-collect's sampler (S wall-us lines)
+    smp, cur = [], None
+    for line in (vt / "samples.txt").read_text().splitlines() if (vt / "samples.txt").exists() else []:
+        f = line.split()
+        if line.startswith("S ") and len(f) >= 3:
+            cur = int(f[2]) / 1e6
+        elif line.startswith("I ") and cur is not None:
+            mf = re.search(r"(?:^| )frames=(\d+)", line[2:])
+            mh = re.search(r" hz=(\d+)", line)
+            if mf:
+                smp.append((cur, int(mf.group(1)), int(mh.group(1)) if mh else None))
+
+    def at(t):
+        for (t0, f0, _), (t1, f1, _) in zip(smp, smp[1:]):
+            if t0 <= t <= t1:
+                return f0 + (f1 - f0) * (t - t0) / (t1 - t0) if t1 > t0 else f0
+        return None
+    for r in rows:
+        if not r.get("valid") and r["step"] not in wall:
+            continue
+        a, b = wall[r["step"]]
+        fa, fb = at(a), at(b)
+        hzs = sorted({h for t, _, h in smp if a - 1 <= t <= b + 1 and h})
+        r["composed_fps"] = round((fb - fa) / (b - a), 1) if fa is not None and fb is not None and b > a else None
+        r["refresh_hz"] = "/".join(str(h) for h in hzs) or None
     # video
     mp4 = out / "tour.mp4"
     vid = {"present": mp4.exists() and mp4.stat().st_size > 0}
@@ -124,16 +149,18 @@ def main(out):
          f"(requested 1920x1080@60); edge density {edge} -> camera row **{res['camera_row']}**. The camera cannot resolve 120 Hz: "
          "stutter numbers come from the flip ring; the video shows what a user sees.", "",
          "## FRAMERATE (presented frames, flip ring)", "",
-         "| step | s | frames | window fps | active fps | 1 % low fps | max ms | >8.3 ms | >16.7 ms | >33.3 ms | missed % |",
-         "|---|---|---|---|---|---|---|---|---|---|---|"]
+         "| step | s | composed fps | refresh Hz | new-surface latches | latch fps | active fps | 1 % low fps | max ms | >8.3 ms | >16.7 ms | >33.3 ms | missed % |",
+         "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
         if not r["valid"]:
-            L.append(f"| {r['step']} | - | VOID | | | | | | | | |")
+            L.append(f"| {r['step']} | - | {r.get('composed_fps')} | {r.get('refresh_hz')} | VOID | | | | | | | | |")
             continue
         mp = "-" if r["missed_pct"] is None else f"{r['missed_pct']:.1f}"
-        L.append(f"| {r['step']} | {r['seconds']} | {r['latches']} | {r['window_fps']} | {r['active_fps']} | {r['low1_fps']} | "
+        L.append(f"| {r['step']} | {r['seconds']} | {r.get('composed_fps')} | {r.get('refresh_hz')} | {r['latches']} | {r['window_fps']} | {r['active_fps']} | {r['low1_fps']} | "
                  f"{r['max_ms']} | {r['over_8_3']} | {r['over_16_7']} | {r['over_33_3']} | {mp} |")
-    L += ["", "window fps = new frames / step length (idle steps present only on change); active fps and the percentiles use the "
+    L += ["", "composed fps = the DPU's composed-frame counter (piano_dpu_idle_state frames=, sampled each second) over the step: "
+          "what the panel was given. refresh Hz = the idle_state rate seen in the step. The latch columns come from the flip ring "
+          "(latches of a NEW surface only; it undercounts when frames reuse a surface).", "", "latch fps = new-surface latches / step length (idle steps present only on change); active fps and the percentiles use the "
           "intervals <= 250 ms (content animating). missed % = refreshes that showed the previous frame inside active segments "
           "(at the 60 Hz target period). >X ms = interval longer than X + 2 ms.", "", "## Visible hitches (video)", "",
           f"Idle noise floor (YDIF median): {vid.get('noise_floor_ydif')}. A still camera frame inside an animating step = no visible "
