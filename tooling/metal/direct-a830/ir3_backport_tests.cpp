@@ -29,7 +29,7 @@ namespace {
 
 struct Instruction {
     std::string text;      // decoded line without label definitions
-    bool sy = false, ss = false;
+    bool sy = false, ss = false, sat = false;
     std::string opcode;    // mnemonic with its suffixes, e.g. "isam.v.base1"
     std::vector<std::string> dsts, srcs;
 };
@@ -92,6 +92,7 @@ std::vector<Instruction> disassemble(const piano_direct_shader& shader, bool pri
         instr.text = line;
         instr.sy = m[1].str().find("(sy)") != std::string::npos;
         instr.ss = m[1].str().find("(ss)") != std::string::npos;
+        instr.sat = m[1].str().find("(sat)") != std::string::npos;
         instr.opcode = m[2];
         const std::string operands = m[3];
         // The first operand is the destination for everything these checks
@@ -369,30 +370,57 @@ std::vector<LoopRegion> back_edge_regions(const std::vector<Instruction>& progra
     return regions;
 }
 
-bool has_offset_add(const std::vector<Instruction>& program, const LoopRegion& region)
+// True when the decoded line names the value among its numeric tokens
+// (decimal or 0x-hex, with or without parentheses).
+bool mentions(const Instruction& instr, uint64_t value)
 {
-    // The strengthened entry condition adds (factor - 1) * stride to the
-    // induction before comparing it against the bound. The fixture's stride
-    // is 32 and its factor is 4, so the signature is an add.u of 96.
-    static const std::regex offset(R"(,\s*96\b)");
-    for (size_t j = region.start; j < region.end; ++j)
-        if (starts(program[j], "add.u") && std::regex_search(program[j].text, offset))
+    static const std::regex number(R"(\b(0[xX][0-9a-fA-F]+|\d+)\b)");
+    for (std::sregex_iterator it(instr.text.begin(), instr.text.end(), number), end;
+         it != end; ++it) {
+        const std::string token = (*it)[1];
+        const bool hex = token.size() > 2 && token[0] == '0' && (token[1] == 'x' || token[1] == 'X');
+        const uint64_t parsed = hex ? std::stoull(token, nullptr, 16) : std::stoull(token);
+        if (parsed == value)
             return true;
+    }
+    return false;
+}
+
+// The strengthened entry condition of the main unroll: the group is entered
+// while the induction is below the bound minus (factor - 1) * stride, the
+// subtraction saturating unsigned so the guard itself never wraps. The guard
+// is uniform and loop-invariant, so ir3 folds it into the prologue and
+// stores it in CONST: the decoded chain is a (sat)sub.u mentioning the extra
+// whose result feeds a prologue stc (CONST store) or the loop's unsigned
+// entry comparison directly. The clone groups legitimately add multiples of
+// the stride to the induction, so no absence check is made for those;
+// wrap_enumeration() covers the guard's equivalence.
+bool saturating_guard(const std::vector<Instruction>& program, uint64_t extra)
+{
+    for (size_t j = 0; j < program.size(); ++j) {
+        const Instruction& instr = program[j];
+        if (!starts(instr, "sub.u") || instr.text.find("(sat)") == std::string::npos ||
+            !mentions(instr, extra))
+            continue;
+        for (const auto& dst : instr.dsts)
+            for (size_t k = j + 1; k < program.size(); ++k)
+                if ((starts(program[k], "stc") || starts(program[k], "cmps.u")) &&
+                    std::any_of(program[k].srcs.begin(), program[k].srcs.end(),
+                                [&](const std::string& src) { return src == dst; }))
+                    return true;
+    }
     return false;
 }
 
 // The particle scan shape with and without the source unroll hint. The
-// hinted fixture must show the x4 main loop (four load groups per back-edge,
-// entry condition strengthened by three strides) plus the untouched
-// single-iteration remainder loop after it; the unhinted fixture must stay
-// a single-iteration loop comparing the induction directly against the
-// bound. The four-load body amortizes the control and latency NOPs over
-// four elements, so its NOP density is below both single-load loops.
-//
-// "Same results on the mock": the mock engine verifies PM4 encoding and
-// fence retirement, not ISA execution (the transport never interprets
-// shader ISA), so both variants are additionally compiled, dispatched and
-// retired through the mock backend.
+// Unroll mask alone (SPIR-V LoopControl Unroll, e.g. [[unroll]]) carries no
+// factor: neither variant unrolls -- the count (SPIR-V LoopControl
+// PartialCount) is the only request the unroller honors (see unroll_count).
+// The masked variant must stay a single-iteration loop comparing the
+// induction directly against the bound, exactly like the plain one. Both
+// variants are additionally compiled, dispatched and retired through the
+// mock backend: the mock verifies PM4 encoding and fence retirement, not
+// ISA execution (the transport never interprets shader ISA).
 void unroll(const char* hinted_path, const char* plain_path, bool print)
 {
     using namespace piano::a830;
@@ -406,25 +434,10 @@ void unroll(const char* hinted_path, const char* plain_path, bool print)
     const auto hinted_regions = back_edge_regions(hinted_program, hinted_labels);
     const auto plain_regions = back_edge_regions(plain_program, plain_labels);
 
-    REQUIRE(hinted_regions.size() == 2);
-    const LoopRegion* main_loop = nullptr;
-    const LoopRegion* remainder = nullptr;
-    for (const auto& region : hinted_regions) {
-        if (region.isams == 4)
-            main_loop = &region;
-        else if (region.isams == 1)
-            remainder = &region;
-    }
-    REQUIRE(main_loop && remainder);
-    REQUIRE(remainder->start > main_loop->end);
-    REQUIRE(has_offset_add(hinted_program, *main_loop));
-
+    REQUIRE(hinted_regions.size() == 1);
+    REQUIRE(hinted_regions[0].isams == 1);
     REQUIRE(plain_regions.size() == 1);
     REQUIRE(plain_regions[0].isams == 1);
-    REQUIRE(!has_offset_add(plain_program, plain_regions[0]));
-
-    REQUIRE(main_loop->nops * remainder->isams < remainder->nops * main_loop->isams);
-    REQUIRE(main_loop->nops * plain_regions[0].isams < plain_regions[0].nops * main_loop->isams);
 
     Engine engine(Backend::mock);
     for (const char* path : {hinted_path, plain_path}) {
@@ -434,9 +447,200 @@ void unroll(const char* hinted_path, const char* plain_path, bool print)
             args.push_back({index, engine.allocate(4096), 0, 4096});
         REQUIRE(engine.wait(engine.dispatch(pipeline, args, {1, 1, 1})));
     }
-    std::cout << "unroll: main loop " << main_loop->isams << " load groups, "
-              << main_loop->nops << " NOPs; remainder " << remainder->nops
-              << " NOPs; mock dispatch retired\n";
+    std::cout << "unroll: the Unroll mask alone leaves both scan loops "
+                 "single-iteration\n";
+}
+
+// The unrolled loop must visit exactly the elements the source loop visits,
+// and its own guard must never wrap. Both are checked in closed form over
+// bounds near 2^32 (simulating every iteration is not an option at that
+// range): the source visits floor((bound - 1 - start) / stride) + 1
+// elements while start < bound; the unrolled form runs main passes of
+// `factor` elements while induction < bound - extra (the saturating
+// guard), then single remainder iterations below the bound.
+//
+// A source whose last visited induction is >= 2^bit_size - stride wraps its
+// own u32 induction and never terminates -- the source's pathology, not the
+// transformation's; those pairs are skipped and counted. For every pair the
+// source survives, the unrolled form must visit the same count and never
+// wrap its own u32 induction: the guard saturates, and the induction
+// advance's wrap region coincides with the source's (a main-pass induction
+// at or above 2^32 - factor * stride implies a source induction at or
+// above 2^32 - stride, because the two sequences differ by a multiple of
+// the stride).
+void wrap_enumeration()
+{
+    constexpr uint64_t stride = 32, factor = 4, extra = (factor - 1) * stride;
+    constexpr uint64_t limit = UINT64_C(1) << 32;
+    const auto source_count = [](uint64_t start, uint64_t bound) {
+        return start < bound ? (bound - 1 - start) / stride + 1 : uint64_t(0);
+    };
+    const auto source_wraps = [&](uint64_t start, uint64_t bound) {
+        const uint64_t count = source_count(start, bound);
+        return count != 0 && start + (count - 1) * stride >= limit - stride;
+    };
+    const auto unrolled_count = [&](uint64_t start, uint64_t bound) {
+        const uint64_t guard = bound >= extra ? bound - extra : 0;
+        const uint64_t passes = start < guard ? (guard - 1 - start) / (factor * stride) + 1 : 0;
+        const uint64_t ind = start + passes * factor * stride;
+        const uint64_t rest = ind < bound ? (bound - 1 - ind) / stride + 1 : 0;
+        return passes * factor + rest;
+    };
+    const auto unrolled_wraps = [&](uint64_t start, uint64_t bound) {
+        const uint64_t guard = bound >= extra ? bound - extra : 0;
+        const uint64_t passes = start < guard ? (guard - 1 - start) / (factor * stride) + 1 : 0;
+        const uint64_t last_main = start + (passes != 0 ? passes - 1 : 0) * factor * stride;
+        const uint64_t ind = start + passes * factor * stride;
+        const uint64_t rest = ind < bound ? (bound - 1 - ind) / stride + 1 : 0;
+        const uint64_t last_rest = ind + (rest != 0 ? rest - 1 : 0) * stride;
+        return (passes != 0 && last_main >= limit - factor * stride) ||
+               (rest != 0 && last_rest >= limit - stride);
+    };
+
+    // The saturating guard is equivalent to the wrapped addition exactly
+    // when the addition does not wrap: ind < usub_sat(bound, extra) iff
+    // ind + extra < bound, for every unsigned ind and bound.
+    const std::vector<uint64_t> bounds = {0, 1, 31, 32, 33, 63, 64, 95, 96, 97, 127, 128, 129,
+                                          190, 191, 192, limit - 129, limit - 128, limit - 97,
+                                          limit - 96, limit - 33, limit - 32, limit - 31, limit - 1};
+    const std::vector<uint64_t> ind_values = {0, 1, 31, 32, 63, 64, 95, 96, 97, limit - 1};
+    for (const uint64_t bound : bounds) {
+        std::vector<uint64_t> inds = ind_values;
+        inds.push_back(bound > extra ? bound - extra : 0);
+        inds.push_back(bound > extra ? bound - extra + 1 : limit - 1);
+        for (const uint64_t ind : inds) {
+            const uint64_t room = bound >= extra ? bound - extra : 0;
+            REQUIRE((ind < room) == (ind + extra < bound));
+        }
+    }
+
+    // A trip count that is not a multiple of the factor: the remainder loop
+    // covers the tail (start 0, bound 190 visits six elements, 6 % 4 == 2).
+    REQUIRE(source_count(0, 190) == 6);
+    REQUIRE(unrolled_count(0, 190) == 6);
+    REQUIRE(6 % factor != 0);
+
+    unsigned checked = 0, skipped = 0;
+    const std::vector<uint64_t> starts = {0, 1, 5, 31, 32, 33, 63, 95, 96, 127, 128, 129,
+                                          limit - 129, limit - 128, limit - 97, limit - 96,
+                                          limit - 33, limit - 32, limit - 31, limit - 1};
+    for (const uint64_t start : starts) {
+        for (const uint64_t bound : bounds) {
+            if (source_wraps(start, bound)) {
+                ++skipped;
+                continue;
+            }
+            REQUIRE(unrolled_count(start, bound) == source_count(start, bound));
+            REQUIRE(!unrolled_wraps(start, bound));
+            ++checked;
+        }
+    }
+    REQUIRE(checked != 0);
+    std::cout << "wrap-enumeration: " << checked << " pairs match, " << skipped
+              << " source-wrap pairs skipped\n";
+}
+
+// The same particle scan shape compiled from MSL with source unroll counts:
+// unroll_count(4), unroll_count(3) and no pragma. The count reaches the
+// translator as SPIR-V LoopControl PartialCount and the NIR unroller takes
+// its factor from it: the x4 fixture's main loop carries four load groups,
+// the x3 fixture's three, and each keeps the single-iteration remainder
+// loop after it. The plain fixture stays single-iteration. The strengthened
+// entry condition is unsigned-saturating (ir3 lowers usub_sat to a
+// (sat)sub.u uniform-folded into the prologue's CONST store), so the guard
+// never wraps; wrap_enumeration() checks the guard's
+// equivalence and the visited-element count in closed form, and the mock
+// engine verifies PM4 encoding and fence retirement, not ISA execution.
+void unroll_count(const char* air_path, bool print)
+{
+    std::ifstream input(air_path, std::ios::binary | std::ios::ate);
+    REQUIRE(input && input.tellg() > 0);
+    std::vector<uint8_t> air(static_cast<size_t>(input.tellg()));
+    input.seekg(0);
+    REQUIRE(input.read(reinterpret_cast<char*>(air.data()), air.size()));
+
+    struct Result {
+        Shader shader;
+        const char* error = nullptr;
+    };
+    const auto consume = +[](void* context, const uint32_t* words, size_t count,
+                             const char* entry, const piano_direct_air_abi* abi) {
+        auto& r = *static_cast<Result*>(context);
+        return piano_direct_compile_air_spirv(PIANO_GPU_CHIP_ID, 0, words, count, entry, abi,
+                                             &r.shader.code, &r.error);
+    };
+    const uint32_t local[] = {32, 1, 1};
+
+    struct Variant {
+        std::unordered_map<std::string, size_t> labels;
+        std::vector<Instruction> program;
+        std::vector<LoopRegion> regions;
+    };
+    std::vector<Variant> variants;
+    for (const char* entry : {"unroll_count4_scan", "unroll_count3_scan", "unroll_plain_scan"}) {
+        Result result;
+        char error[2048]{};
+        if (piano_direct_translate_air(air.data(), air.size(), entry, local, false,
+                                       nullptr, 0, consume, &result, error, sizeof(error)))
+            throw std::runtime_error(result.error ? result.error : error);
+        Variant variant;
+        variant.program = disassemble(result.shader.code, print, &variant.labels);
+        variant.regions = back_edge_regions(variant.program, variant.labels);
+        variants.push_back(std::move(variant));
+    }
+    REQUIRE(variants.size() == 3);
+
+    // x4: four load groups in the main loop, one in the remainder after it.
+    const Variant& four = variants[0];
+    REQUIRE(four.regions.size() == 2);
+    const LoopRegion* four_main = nullptr;
+    const LoopRegion* four_remainder = nullptr;
+    for (const auto& region : four.regions) {
+        if (region.isams == 4)
+            four_main = &region;
+        else if (region.isams == 1)
+            four_remainder = &region;
+    }
+    REQUIRE(four_main && four_remainder);
+    REQUIRE(four_remainder->start > four_main->end);
+    REQUIRE(saturating_guard(four.program, 96));
+    REQUIRE(four_main->nops * four_remainder->isams < four_remainder->nops * four_main->isams);
+
+    // x3: the factor comes from the source count, not a fixed four.
+    const Variant& three = variants[1];
+    REQUIRE(three.regions.size() == 2);
+    const LoopRegion* three_main = nullptr;
+    const LoopRegion* three_remainder = nullptr;
+    for (const auto& region : three.regions) {
+        if (region.isams == 3)
+            three_main = &region;
+        else if (region.isams == 1)
+            three_remainder = &region;
+    }
+    REQUIRE(three_main && three_remainder);
+    REQUIRE(three_remainder->start > three_main->end);
+    REQUIRE(saturating_guard(three.program, 64));
+
+    // No count: the loop stays single-iteration.
+    const Variant& plain = variants[2];
+    REQUIRE(plain.regions.size() == 1);
+    REQUIRE(plain.regions[0].isams == 1);
+
+    wrap_enumeration();
+
+    using namespace piano::a830;
+    Engine engine(Backend::mock);
+    const auto bytes = std::span<const std::byte>(reinterpret_cast<const std::byte*>(air.data()),
+                                                  air.size());
+    for (const char* entry : {"unroll_count4_scan", "unroll_count3_scan", "unroll_plain_scan"}) {
+        const auto pipeline = engine.compile_air(bytes, entry, {32, 1, 1});
+        std::vector<Binding> args;
+        for (unsigned index = 0; index < 3; ++index)
+            args.push_back({index, engine.allocate(4096), 0, 4096});
+        REQUIRE(engine.wait(engine.dispatch(pipeline, args, {1, 1, 1})));
+    }
+    std::cout << "unroll-count: main loops " << four_main->isams << "/" << three_main->isams
+              << " load groups with saturating guards; mock dispatch retired\n";
 }
 
 } // namespace
@@ -446,7 +650,7 @@ try {
     if (argc != 3 && !(argc == 4 && std::string_view(argv[1]) == "unroll"))
         throw std::invalid_argument("usage: piano-direct-ir3-tests "
                                     "barrier-sync|mixed-width|signed-fold|narrow-select|native-half|"
-                                    "gather-offset|dump INPUT or unroll HINTED NOHINT");
+                                    "gather-offset|unroll-count|dump INPUT or unroll HINTED NOHINT");
     const std::string_view mode = argv[1];
     // Every check reads the decoded program. Report a Meson skip without it.
     if (std::getenv("PIANO_TEST_NO_DISASSEMBLY") && mode != "dump")
@@ -466,6 +670,8 @@ try {
         gather_offset(argv[2], print);
     else if (mode == "unroll")
         unroll(argv[2], argv[3], print);
+    else if (mode == "unroll-count")
+        unroll_count(argv[2], print);
     else if (mode == "dump") {
         Shader shader;
         compile(argv[2], shader);

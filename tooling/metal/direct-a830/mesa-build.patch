@@ -231,41 +231,324 @@ diff --git a/src/compiler/spirv/vtn_opencl.c b/src/compiler/spirv/vtn_opencl.c
 +
 +   *outstring = strdup(name->buf);
 +   _mesa_string_buffer_destroy(name);
+diff --git a/src/compiler/spirv/vtn_structured_cfg.c b/src/compiler/spirv/vtn_structured_cfg.c
+--- a/src/compiler/spirv/vtn_structured_cfg.c
++++ b/src/compiler/spirv/vtn_structured_cfg.c
+@@ -1682,6 +1682,17 @@
+ 
+             next->nloop->control = vtn_loop_control(b, block->merge[3]);
+ 
++            /* The Direct translator records a source unroll request as
++             * SPIR-V LoopControl PartialCount with the factor in the
++             * instruction's fifth word (merge[0] >> 16 is the word count,
++             * so > 4 guarantees merge[4] is present).  vtn_loop_control()
++             * above ignores PartialCount; the count itself is what the
++             * Direct unroller honors.
++             */
++            if ((block->merge[3] & SpvLoopControlPartialCountMask) &&
++                (block->merge[0] >> 16) > 4)
++               next->nloop->unroll_count = block->merge[4];
++
+             break;
+          }
+ 
+diff --git a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
+--- a/src/compiler/nir/nir.h
++++ b/src/compiler/nir/nir.h
+@@ -3847,6 +3847,11 @@
+ 
+    nir_loop_info *info;
+    nir_loop_control control;
++   /** Source-requested unroll factor from SPIR-V LoopControl PartialCount
++    * (0 = no count).  Only the Direct main-loop unroller honors this; a
++    * value >= 2 requests that factor, the Unroll mask alone does not.
++    */
++   unsigned unroll_count;
+    bool partially_unrolled;
+    bool do_while;
+ 
+diff --git a/src/compiler/nir/nir_clone.c b/src/compiler/nir/nir_clone.c
+--- a/src/compiler/nir/nir_clone.c
++++ b/src/compiler/nir/nir_clone.c
+@@ -615,6 +615,7 @@
+ {
+    nir_loop *nloop = nir_loop_create(state->impl);
+    nloop->control = loop->control;
++   nloop->unroll_count = loop->unroll_count;
+    nloop->partially_unrolled = loop->partially_unrolled;
+    nloop->do_while = loop->do_while;
+ 
 diff --git a/src/compiler/nir/nir_opt_loop_unroll.c b/src/compiler/nir/nir_opt_loop_unroll.c
 --- a/src/compiler/nir/nir_opt_loop_unroll.c
 +++ b/src/compiler/nir/nir_opt_loop_unroll.c
-@@ -818,7 +818,200 @@
-    _mesa_hash_table_destroy(remap_table, NULL);
- }
+@@ -816,6 +816,446 @@
+    nir_cf_node_remove(&loop->cf_node);
  
-+/* Main-loop unroll for a source-hinted strided scan loop.
+    _mesa_hash_table_destroy(remap_table, NULL);
++}
++
++/* Rotate a bottom-tested (do-while) strided scan loop into the top-tested
++ * shape the main-loop unroll below consumes.  metal2vulkan lowers
 + *
-+ * The source asked for this via an explicit unroll hint (SPIR-V LoopControl
-+ * Unroll, e.g. clang unroll_count(4) / [[unroll]]) on a loop whose trip count
-+ * is not statically known.  Clone the loop body `factor` times inside the
-+ * original loop so every pass through the back-edge does `factor` loads worth
-+ * of independent work, strengthen the entry condition to
++ *    for (uint i = init; i < bound; i += stride) { body }
 + *
-+ *     induction + (factor - 1) * stride < bound
++ * with the entry guard hoisted outside the loop as
 + *
-+ * so the whole group is entered only when every cloned iteration is in
-+ * bounds, and keep the untouched single-iteration loop after it as the
-+ * remainder for trip counts that are not a multiple of `factor`.
++ *    if (guard) {
++ *       do {
++ *          body;  i += stride;
++ *       } while (i < bound);
++ *    }
 + *
-+ * Only loops that carry the hint and match the strided-scan shape below are
-+ * transformed; everything else is left alone.  The caller (the unroll pass
-+ * dispatch) has already checked: explicit unroll control, a single trivial
-+ * terminator, no nested loops, and check_unrolling_restrictions().
++ * i.e. a loop whose terminator condition tests the post-increment value and
++ * whose back-edge runs through an empty block.  The rotation is only
++ * semantics-preserving when the body never runs with an out-of-bounds
++ * induction, which is exactly what the hoisted entry guard guarantees; the
++ * translator only produces this bottom-tested shape for such loops, so the
++ * guard is assumed here.  Every requirement is checked before any surgery;
++ * on any mismatch the loop is left untouched and the caller's shape checks
++ * reject it.
 + *
-+ * The strengthened condition assumes the induction stays below
-+ * 2^bit_size - (factor - 1) * stride while the group runs, which holds for
-+ * any bound the loop can actually iterate up to (a bound within
-+ * (factor - 1) * stride of 2^bit_size would make the source loop wrap too).
++ * The rotated body list is [header, terminator, trampoline, body-if, tail]:
++ * the cf-tree walkers require the node after the terminator to be a block,
++ * so the (empty) continue arm falls into a trampoline that branches into the
++ * body-if's arms exactly like the old header-adjacent entry did.
 + */
- static bool
++static bool
++block_in_loop(nir_block *block, nir_loop *loop)
++{
++   for (nir_cf_node *node = block->cf_node.parent; node != NULL;
++        node = node->parent) {
++      if (node == &loop->cf_node)
++         return true;
++   }
++   return false;
++}
++
++static void
++rotate_bottom_tested_scan_loop(nir_function_impl *impl, nir_loop *loop,
++                               nir_loop_terminator *term)
++{
++   nir_if *nif = term->nif;
++   nir_block *header = nir_loop_first_block(loop);
++   nir_block *last = nir_loop_last_block(loop);
++
++   /* Already top-tested: the terminator follows the header directly. */
++   if (nir_cf_node_next(&header->cf_node) == &nif->cf_node)
++      return;
++
++   /* The terminator must sit immediately before the loop's last block,
++    * which must be empty with the header as its only successor (the
++    * back-edge).
++    */
++   nir_cf_node *after_nif = nir_cf_node_next(&nif->cf_node);
++   if (after_nif == NULL || after_nif->type != nir_cf_node_block)
++      return;
++   nir_block *backedge = nir_cf_node_as_block(after_nif);
++   if (backedge != last)
++      return;
++   if (!exec_list_is_empty(&backedge->instr_list))
++      return;
++   if (backedge->successors[0] != header || backedge->successors[1] != NULL)
++      return;
++
++   /* The terminator's else-arm (continue) must be a single empty block
++    * linking to the back-edge block.
++    */
++   if (!exec_list_is_singular(&nif->else_list))
++      return;
++   nir_block *cont = nir_if_first_else_block(nif);
++   if (!exec_list_is_empty(&cont->instr_list))
++      return;
++   if (cont->successors[0] != backedge || cont->successors[1] != NULL)
++      return;
++
++   /* The block before the terminator computes
++    *    cond = inot(ult(iadd(ind, stride), bound))
++    * with ind a header phi carried from the back-edge block, bound not
++    * constant and stride a nonzero constant.
++    */
++   nir_cf_node *before_nif = nir_cf_node_prev(&nif->cf_node);
++   if (before_nif == NULL || before_nif->type != nir_cf_node_block)
++      return;
++   nir_block *cond_block = nir_cf_node_as_block(before_nif);
++   if (cond_block == header)
++      return;
++
++   if (!nir_src_is_alu(nif->condition))
++      return;
++   nir_alu_instr *inot = nir_src_as_alu(nif->condition);
++   if (inot->op != nir_op_inot || inot->instr.block != cond_block)
++      return;
++   if (!nir_src_is_alu(inot->src[0].src))
++      return;
++   nir_alu_instr *ult = nir_src_as_alu(inot->src[0].src);
++   if (ult->op != nir_op_ult || ult->instr.block != cond_block)
++      return;
++   if (nir_src_is_const(ult->src[1].src))
++      return;
++   if (!nir_src_is_alu(ult->src[0].src))
++      return;
++   nir_alu_instr *iadd = nir_src_as_alu(ult->src[0].src);
++   if (iadd->op != nir_op_iadd || iadd->instr.block != cond_block)
++      return;
++   if (!nir_src_is_const(iadd->src[1].src))
++      return;
++   uint64_t stride = nir_src_as_uint(iadd->src[1].src);
++   if (stride == 0)
++      return;
++   if (!nir_src_is_phi(iadd->src[0].src))
++      return;
++   nir_phi_instr *ind = nir_src_as_phi(iadd->src[0].src);
++   if (ind->instr.block != header)
++      return;
++
++   bool carried = false;
++   nir_foreach_phi_src(src, ind) {
++      if (src->pred == last)
++         carried = true;
++   }
++   if (!carried)
++      return;
++
++   /* Values defined inside the loop (other than the header) that escape
++    * through the break edge:  after rotation the break is reachable from the
++    * header without the loop tail having run, so such values no longer
++    * dominate the blocks reading them.  Repoint those phi sources at the
++    * header phi that carries the value around the loop; at the break the
++    * header phi holds exactly that value (or the initial value when the body
++    * never ran, which the hoisted entry guard rules out).  Abandon the
++    * rotation when no header phi carries an escaping value.
++    */
++   nir_block *break_block = term->break_block;
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++         if (instr->type != nir_instr_type_phi)
++            continue;
++         nir_foreach_phi_src(src, nir_instr_as_phi(instr)) {
++            if (nir_src_is_const(src->src))
++               continue;
++            nir_block *v_block = nir_def_instr(src->src.ssa)->block;
++            if (v_block == header || !block_in_loop(v_block, loop))
++               continue;
++            if (block_in_loop(src->pred, loop) && src->pred != break_block)
++               continue;
++
++            nir_phi_instr *carrier = NULL;
++            nir_foreach_phi(hphi, header) {
++               nir_foreach_phi_src(hsrc, hphi) {
++                  if (hsrc->pred == last && hsrc->src.ssa == src->src.ssa) {
++                     carrier = hphi;
++                     break;
++                  }
++               }
++               if (carrier)
++                  break;
++            }
++            if (carrier == NULL)
++               return;
++            nir_src_rewrite(&src->src, &carrier->def);
++         }
++      }
++   }
++
++   /* 1. Compare against the pre-increment induction and move the
++    *    comparison, with the negate, into the header.
++    */
++   nir_src_rewrite(&ult->src[0].src, &ind->def);
++   nir_instr_move(nir_after_block(header), &ult->instr);
++   nir_instr_move(nir_after_block(header), &inot->instr);
++
++   /* 2. Relocate the terminator directly after the header ... */
++   exec_node_remove(&nif->cf_node.node);
++   exec_node_insert_after(&header->cf_node.node, &nif->cf_node.node);
++
++   /* 3. ... and drop the empty back-edge block; the condition block becomes
++    *    the new last block whose back-edge targets the header.
++    */
++   exec_node_remove(&backedge->cf_node.node);
++
++   /* 4. Rewire successors and predecessors. */
++   nir_block *first_then = nir_if_first_then_block(nif);
++   nir_block *first_else = nir_if_first_else_block(nif);
++   nir_block *body_then = header->successors[0];
++   nir_block *body_else = header->successors[1];
++
++   /* The header now branches into the terminator's arms ... */
++   nir_block_remove_pred(body_then, header);
++   nir_block_remove_pred(body_else, header);
++   nir_block_add_pred(first_then, header);
++   nir_block_add_pred(first_else, header);
++   header->successors[0] = first_then;
++   header->successors[1] = first_else;
++
++   /* ... the terminator's continue arm falls into an empty trampoline
++    * between the terminator and the old body entry, which branches into the
++    * body-if's arms the same way the header used to ...
++    */
++   nir_block *tramp = nir_block_create(impl);
++   exec_node_insert_after(&nif->cf_node.node, &tramp->cf_node.node);
++   tramp->cf_node.parent = nif->cf_node.parent;
++
++   nir_block_remove_pred(backedge, cont);
++   cont->successors[0] = tramp;
++   cont->successors[1] = NULL;
++   nir_block_add_pred(tramp, cont);
++
++   nir_block_add_pred(body_then, tramp);
++   nir_block_add_pred(body_else, tramp);
++   tramp->successors[0] = body_then;
++   tramp->successors[1] = body_else;
++
++   /* ... and the condition block is the new back-edge source. */
++   nir_block_remove_pred(first_then, cond_block);
++   nir_block_remove_pred(first_else, cond_block);
++   nir_block_remove_pred(header, backedge);
++   nir_block_add_pred(header, cond_block);
++   cond_block->successors[0] = header;
++   cond_block->successors[1] = NULL;
++
++   /* 5. The header phis' back-edge sources now come from the condition
++    *    block (the new last block); the values still dominate it.
++    */
++   nir_foreach_phi(phi, header) {
++      nir_foreach_phi_src(src, phi) {
++         if (src->pred == backedge)
++            src->pred = cond_block;
++      }
++   }
++
++   loop->do_while = false;
++   nir_progress(true, impl, nir_metadata_none);
++}
++
++/* Main-loop unroll for a source-counted strided scan loop.
++ *
++ * The source asked for this via an explicit unroll count (SPIR-V LoopControl
++ * PartialCount, e.g. clang unroll_count(4) / [[unroll]]) on a loop whose trip
++ * count is not statically known.  Clone the loop body `factor` times inside
++ * the original loop so every pass through the back-edge does `factor` loads
++ * worth of independent work, strengthen the entry condition to
++ *
++ *     induction < bound - (factor - 1) * stride
++ *
++ * computed with a saturating unsigned subtract so the group is entered only
++ * when every cloned iteration is in bounds and the condition cannot wrap
++ * near 2^bit_size, and keep the untouched single-iteration loop after it as
++ * the remainder for trip counts that are not a multiple of `factor`.
++ *
++ * Only loops that carry a count >= 2 and match the strided-scan shape below
++ * are transformed; everything else is left alone.  The caller (the unroll
++ * pass dispatch) has already checked: a source unroll count, a single
++ * trivial terminator, no nested loops, and check_unrolling_restrictions().
++ */
++static bool
 +main_unroll_hint(nir_function_impl *impl, nir_loop *loop, unsigned factor)
 +{
 +   assert(factor >= 2);
++   /* The factor is a source request; keep the clone count bounded. */
++   if (factor > 64)
++      return false;
 +   assert(list_is_singular(&loop->info->loop_terminator_list));
 +
 +   nir_loop_terminator *term =
@@ -279,6 +562,12 @@ diff --git a/src/compiler/nir/nir_opt_loop_unroll.c b/src/compiler/nir/nir_opt_l
 +    */
 +   if (!nir_is_trivial_loop_if(term->nif, term->break_block))
 +      return false;
++
++   /* metal2vulkan lowers `for (i = init; i < bound; i += stride)` as a
++    * bottom-tested loop with the entry guard hoisted outside; rotate that
++    * shape into the top-tested one this unroller consumes.
++    */
++   rotate_bottom_tested_scan_loop(impl, loop, term);
 +
 +   nir_block *header = nir_loop_first_block(loop);
 +   nir_block *tail = nir_loop_last_block(loop);
@@ -294,6 +583,12 @@ diff --git a/src/compiler/nir/nir_opt_loop_unroll.c b/src/compiler/nir/nir_opt_l
 +
 +   nir_alu_instr *ult = nir_src_as_alu(inot->src[0].src);
 +   if (ult->op != nir_op_ult || !nir_src_is_phi(ult->src[0].src))
++      return false;
++
++   /* A constant bound is handled by the trip-count policies above; this
++    * path is for dynamic bounds only.
++    */
++   if (nir_src_is_const(ult->src[1].src))
 +      return false;
 +
 +   nir_phi_instr *ind = nir_src_as_phi(ult->src[0].src);
@@ -406,21 +701,22 @@ diff --git a/src/compiler/nir/nir_opt_loop_unroll.c b/src/compiler/nir/nir_opt_l
 +   }
 +
 +   /* Strengthen the main loop's entry condition: the group is entered
-+    * only when induction + (factor - 1) * stride < bound, so all
-+    * `factor` cloned iterations are in bounds.
++    * only when induction < bound - (factor - 1) * stride, so all `factor`
++    * cloned iterations are in bounds.  The saturating subtract keeps the
++    * bound side from wrapping near 2^bit_size; the induction itself never
++    * exceeds the bound.
 +    */
 +   nir_block *main_header = nir_loop_first_block(loop);
 +   nir_if *nif1 = nir_cf_node_as_if(nir_cf_node_next(&main_header->cf_node));
 +   nir_alu_instr *entry_inot = nir_src_as_alu(nif1->condition);
 +   nir_alu_instr *entry_ult = nir_src_as_alu(entry_inot->src[0].src);
-+   nir_intrinsic_instr *entry_o =
-+      nir_src_as_intrinsic(entry_ult->src[0].src);
-+   assert(entry_o && entry_o->intrinsic == nir_intrinsic_load_reg);
 +
 +   nir_builder b = nir_builder_create(impl);
 +   b.cursor = nir_before_instr(&entry_ult->instr);
-+   nir_def *o_plus = nir_iadd_imm(&b, &entry_o->def, extra);
-+   nir_src_rewrite(&entry_ult->src[0].src, o_plus);
++   nir_def *bound = entry_ult->src[1].src.ssa;
++   nir_def *room = nir_build_alu2(&b, nir_op_usub_sat, bound,
++                                  nir_imm_intN_t(&b, extra, bound->bit_size));
++   nir_src_rewrite(&entry_ult->src[1].src, room);
 +
 +   loop->partially_unrolled = true;
 +
@@ -429,26 +725,36 @@ diff --git a/src/compiler/nir/nir_opt_loop_unroll.c b/src/compiler/nir/nir_opt_l
 +   _mesa_hash_table_destroy(t_main, NULL);
 +
 +   return true;
-+}
-+
-+static bool
- is_indirect_load(nir_instr *instr)
+ }
+ 
+ static bool
+@@ -898,7 +1338,10 @@
+ static bool
+ check_unrolling_restrictions(nir_shader *shader, nir_loop *loop)
  {
-    if (instr->type == nir_instr_type_intrinsic) {
-@@ -1080,7 +1273,19 @@
+-   if (loop->control == nir_loop_control_unroll)
++   /* An explicit source request (Unroll mask or a PartialCount factor) is
++    * honored regardless of the iteration-cost policy.
++    */
++   if (loop->control == nir_loop_control_unroll || loop->unroll_count >= 2)
+       return true;
+ 
+    if (loop->control == nir_loop_control_dont_unroll)
+@@ -1080,7 +1523,20 @@
            * then do a partial unroll.
            */
           bool one_lt = list_is_singular(&loop->info->loop_terminator_list);
 +
-+         /* An explicit source unroll hint (SPIR-V LoopControl Unroll, e.g.
-+          * clang unroll_count(4) / [[unroll]]) on a loop whose trip count is
-+          * not statically known: unroll the main loop body four times and
-+          * keep the original loop as the remainder.
++         /* A source unroll request with an explicit count (SPIR-V LoopControl
++          * PartialCount, e.g. clang unroll_count(4)) on a loop whose trip
++          * count is not statically known: unroll the main loop body by the
++          * requested factor and keep the original loop as the remainder.
++          * The Unroll mask alone carries no factor and does not unroll.
 +          */
           if (!has_nested_loop && one_lt && !loop->partially_unrolled &&
-+             loop->control == nir_loop_control_unroll &&
++             loop->unroll_count >= 2 &&
 +             check_unrolling_restrictions(impl->function->shader, loop)) {
-+            if (main_unroll_hint(impl, loop, 4))
++            if (main_unroll_hint(impl, loop, loop->unroll_count))
 +               progress = true;
 +         }
 +         if (!has_nested_loop && one_lt && !loop->partially_unrolled &&
