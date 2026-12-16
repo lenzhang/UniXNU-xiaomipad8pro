@@ -192,9 +192,22 @@ typedef struct {
     Reservation *r;
     const ArmSmmu4KPagedRuns *runs;
     uint64_t leaf_bits,offset,run_physical,run_left,remaining,output_limit;
+    uint64_t iova,end;      /* the mapping: [iova, end) */
     uint64_t fail;   /* the first leaf not written when the commit stopped */
-    size_t leaves;
+    unsigned hint_left;     /* leaves left in the 64 KiB block being hinted */
+    size_t leaves,hints,fallbacks;
 } Commit;
+/* The contiguous hint (ArmSmmu4K.h: ARM DDI 0487 D8.4.5 bit [52], Linux io-pgtable-arm ARM_LPAE_PTE_CONT): every leaf of one
+ * 64 KiB block carries it when the block lies wholly inside the mapping and its 16 pages come from one run whose start is
+ * 64 KiB aligned, so the walker may hold the block as one TLB entry. A block that does not qualify stays unhinted (a
+ * fallback: counted, never a refusal). next_physical has already taken this leaf, so run_left is what the run holds after it. */
+static uint64_t commit_hint(Commit *x,uint64_t physical,uint64_t va)
+{
+    if(x->hint_left) {--x->hint_left;return ArmSmmu4KContiguous;}
+    if((va&(ArmSmmu4KHintBytes-1)) || x->end-va<ArmSmmu4KHintBytes)return 0;   /* not a whole 64 KiB block of this mapping */
+    if((physical&(ArmSmmu4KHintBytes-1)) || x->run_left<ArmSmmu4KHintBytes-PAGE) {++x->fallbacks;return 0;}
+    ++x->hints;x->hint_left=15;return ArmSmmu4KContiguous;
+}
 static int next_physical(Commit *x,uint64_t *physical)
 {
     if(!x->run_left) {
@@ -231,7 +244,9 @@ static ArmSmmu4KStatus commit_walk(Commit *x,volatile uint64_t *table,unsigned l
         for(unsigned i=first;i<=last;++i) {
             uint64_t physical;
             if(next_physical(x,&physical)) {x->fail=lo+(uint64_t)(i-first)*PAGE;status=ArmSmmu4KBadRange;break;}
-            table[i]=physical|x->leaf_bits;++s->counters.descriptor_writes;++x->leaves;wrote=1;
+            const uint64_t va=lo+(uint64_t)(i-first)*PAGE;
+            table[i]=physical|x->leaf_bits|commit_hint(x,physical,va);
+            ++s->counters.descriptor_writes;++x->leaves;wrote=1;
         }
     } else {
         const uint64_t span=UINT64_C(1)<<shift_of(level);
@@ -298,7 +313,8 @@ ArmSmmu4KStatus ArmSmmu4KPagedMap(Space *s,Reservation *r,uint64_t iova,uint64_t
     if(status) {++s->counters.refusals;return status;}
     if(need>r->pages) {++s->counters.refusals;return ArmSmmu4KCapacity;}
     const uint64_t tables_before=s->counters.table_pages;
-    Commit x={s,r,runs,ArmSmmu4KPagedLeaf(attrs,0),0,0,0,bytes,UINT64_C(1)<<s->config.output_bits,iova,0};
+    Commit x={s,r,runs,ArmSmmu4KPagedLeaf(attrs,0),0,0,0,bytes,UINT64_C(1)<<s->config.output_bits,
+        iova,iova+bytes,iova,0,0,0,0};
     status=commit_walk(&x,s->root,s->start_level,iova,iova+bytes);
     ++s->generation;
     plan->tables_new=(size_t)(s->counters.table_pages-tables_before);
@@ -314,6 +330,8 @@ ArmSmmu4KStatus ArmSmmu4KPagedMap(Space *s,Reservation *r,uint64_t iova,uint64_t
     }
     ArmSmmu4KPagedCounters *c=&s->counters;
     c->leaves+=x.leaves;if(c->leaves>c->leaves_peak)c->leaves_peak=c->leaves;
+    /* Only a map that completed counts: a rolled back one wrote and cleared its leaves again. */
+    c->hint_runs+=x.hints;c->hint_fallbacks+=x.fallbacks;
     ++c->maps;
     plan->kind=ArmSmmu4KPagedTlbNone;plan->leaves=x.leaves;plan->iova=iova;plan->pages=bytes/PAGE;
     return ArmSmmu4KSuccess;
@@ -324,7 +342,8 @@ static ArmSmmu4KStatus check_walk(Space *s,const volatile uint64_t *table,unsign
     if(level==3) {
         for(unsigned i=index_of(s,3,lo),last=index_of(s,3,hi-1);i<=last;++i) {
             const uint64_t entry=table[i];++s->counters.descriptor_reads;
-            if((entry&3)!=3 || (expect && (entry&~PA_MASK)!=bits))return ArmSmmu4KStateMismatch;
+            /* The attributes, the hint aside: an exactly mapped range clears all 16 leaves of a hinted block. */
+            if((entry&3)!=3 || (expect && (entry&~(PA_MASK|ArmSmmu4KContiguous))!=bits))return ArmSmmu4KStateMismatch;
         }
         return ArmSmmu4KSuccess;
     }
@@ -544,13 +563,23 @@ typedef struct {
     const ArmSmmu4KPagedRecord *records;
     size_t count,at;
     uint64_t done,run_physical,run_left;   /* pages of records[at] seen; its current run */
+    unsigned hint_left;                    /* leaves left in the 64 KiB block the expected leaves carry the hint on */
     size_t tables;
     ArmSmmu4KPagedAuditResult *r;
 } Audit;
 static int audit_bad(Audit *a,ArmSmmu4KPagedAuditWhy why,uint64_t iova) {a->r->why=why;a->r->iova=iova;return 1;}
+/* The hint the leaf of va must carry, with the same rule commit_hint used: the whole 64 KiB block inside this record, its
+ * 16 pages in one run that starts 64 KiB aligned (run_left still holds this page here). */
+static uint64_t audit_hint(Audit *a,const ArmSmmu4KPagedRecord *record,uint64_t va)
+{
+    if(a->hint_left) {--a->hint_left;return ArmSmmu4KContiguous;}
+    if((va&(ArmSmmu4KHintBytes-1)) || record->bytes-(va-record->iova)<ArmSmmu4KHintBytes ||
+        (a->run_physical&(ArmSmmu4KHintBytes-1)) || a->run_left<ArmSmmu4KHintBytes)return 0;
+    a->hint_left=15;return ArmSmmu4KContiguous;
+}
 static int audit_leaf(Audit *a,uint64_t va,uint64_t entry)
 {
-    while(a->at<a->count && a->done*PAGE==a->records[a->at].bytes) {++a->at;a->done=0;a->run_left=0;}
+    while(a->at<a->count && a->done*PAGE==a->records[a->at].bytes) {++a->at;a->done=0;a->run_left=0;a->hint_left=0;}
     if(a->at>=a->count || va<a->records[a->at].iova)return audit_bad(a,ArmSmmu4KPagedAuditStrayLeaf,va);
     const ArmSmmu4KPagedRecord *record=&a->records[a->at];
     const uint64_t want_va=record->iova+a->done*PAGE;
@@ -561,7 +590,7 @@ static int audit_leaf(Audit *a,uint64_t va,uint64_t entry)
             return audit_bad(a,ArmSmmu4KPagedAuditRuns,va);
         a->run_physical=p;a->run_left=b;
     }
-    const uint64_t want=ArmSmmu4KPagedLeaf(&record->attrs,a->run_physical);
+    const uint64_t want=ArmSmmu4KPagedLeaf(&record->attrs,a->run_physical)|audit_hint(a,record,va);
     a->run_physical+=PAGE;a->run_left-=PAGE;++a->done;
     return entry!=want?audit_bad(a,ArmSmmu4KPagedAuditWrongLeaf,va):0;
 }
@@ -599,7 +628,7 @@ ArmSmmu4KStatus ArmSmmu4KPagedAudit(const Space *s,const ArmSmmu4KPagedRecord *r
         if(!record->runs || !record->runs->run || !valid_attrs(&record->attrs) || check_range(s,record->iova,record->bytes) ||
             (i && record->iova<records[i-1].iova+records[i-1].bytes))return ArmSmmu4KArgument;
     }
-    Audit a={s,records,count,0,0,0,0,1,r};
+    Audit a={s,records,count,0,0,0,0,0,1,r};
     if(audit_walk(&a,s->root,s->start_level,0))return ArmSmmu4KStateMismatch;
     for(;a.at<count;++a.at,a.done=0)
         if(a.done*PAGE!=records[a.at].bytes) {audit_bad(&a,ArmSmmu4KPagedAuditMissingLeaf,records[a.at].iova+a.done*PAGE);return ArmSmmu4KStateMismatch;}

@@ -144,7 +144,16 @@ struct Bo {
     uint64_t pages() const {return bytes/PG;}
     uint64_t physical(uint64_t page) const
     {return run_pages==1?scatter(first+page):0x500000000ull+(((first+page)&((UINT64_C(1)<<22)-1))*PG);}
-    uint64_t leaf(uint64_t page) const {return ArmSmmu4KPagedLeaf(&attrs,physical(page));}
+    /* The hint the kit writes on every leaf of a 64 KiB block: the block inside this BO, its 16 pages in one run that starts
+     * 64 KiB aligned (run_pages 0 makes the whole BO one run; a run of run_pages pages starts every run_pages pages). */
+    uint64_t hint(uint64_t page) const
+    {
+        const uint64_t va=iova+page*PG,block=va&~(ArmSmmu4KHintBytes-1),start=(block-iova)/PG;
+        if(block<iova || bytes-(block-iova)<ArmSmmu4KHintBytes || (physical(start)&(ArmSmmu4KHintBytes-1)))return 0;
+        if(run_pages==1 || (run_pages && (start%run_pages)+16>(uint64_t)run_pages))return 0;
+        return ArmSmmu4KContiguous;
+    }
+    uint64_t leaf(uint64_t page) const {return ArmSmmu4KPagedLeaf(&attrs,physical(page))|hint(page);}
 };
 static int boRun(void *cookie,uint64_t offset,uint64_t *physical,uint64_t *bytes)
 {
@@ -342,7 +351,8 @@ static unsigned testEquality(size_t *leaves_checked)
         for(const auto &range:inside) {
             const ArmSmmu4KPagedAttrs a{range.permissions,range.writeback,range.shareability};
             for(uint64_t off=0;off<range.bytes;off+=PG,++leaves)
-                *liveSlot(mapping,arena.config.table_physical,bits,range.iova+off)=ArmSmmu4KPagedLeaf(&a,range.physical+off);
+                *liveSlot(mapping,arena.config.table_physical,bits,range.iova+off)=ArmSmmu4KPagedLeaf(&a,range.physical+off)|
+                    (ArmSmmu4KHintLeaf(range.iova,range.physical,range.bytes,range.iova+off)?ArmSmmu4KContiguous:0);
         }
         state.tables.leaf_pages=leaves;
         ArmSmmu4KLiveResult audit{};

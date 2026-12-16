@@ -89,6 +89,7 @@ static ArmSmmu4KStatus walk(Walk *w,uint64_t table,unsigned level,uint64_t base)
             if(!(r->permissions&ArmSmmu4KPrivileged))expected|=1u<<6;
             if(!(r->permissions&ArmSmmu4KWrite))expected|=1u<<7;
             if(r->writeback)expected|=1u<<2;
+            if(ArmSmmu4KHintLeaf(r->iova,r->physical,r->bytes,w->r->iova))expected|=ArmSmmu4KContiguous;
             w->r->expected_descriptor=expected;
             if(w->r->iova!=r->iova+w->offset || d!=expected)return ArmSmmu4KStateMismatch;
             ++w->r->leaf_pages;w->offset+=PAGE;

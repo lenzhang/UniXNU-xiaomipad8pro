@@ -17,10 +17,15 @@ extern "C" {
  * up: a new table is filled and published before the descriptor that links it is written. The physical runs are read once, in
  * order, straight into the leaves; a run that is malformed (unaligned, empty, past the output size, on a table page) is a caller
  * bug: the leaves already written are cleared again (new tables stay linked and empty) and the plan asks for an ASID
- * invalidation. A map of invalid leaves needs no TLB invalidation (the plan says None; a profile may still sync).
+ * invalidation. A map of invalid leaves needs no TLB invalidation (the plan says None; a profile may still sync). Leaves of a
+ * 64 KiB block that lies wholly inside the mapping and whose 16 pages come from one run starting 64 KiB aligned carry the
+ * contiguous hint (ArmSmmu4K.h, bit [52]) exactly as ArmSmmu4KBuild writes it; a block that does not qualify stays unhinted
+ * and is counted as a fallback, never a refusal.
  *
- * Unmap clears an exactly mapped range (every leaf valid, optionally with the expected attribute bits) and returns the TLB plan:
- * TLBIVAL of each page up to ArmSmmu4KPagedTlbPageLimit pages, else the ASID. A table left empty is unlinked into the caller's
+ * Unmap clears an exactly mapped range (every leaf valid, optionally with the expected attribute bits; the hint bit is not part
+ * of the attributes compared) and returns the TLB plan: TLBIVAL of each page up to ArmSmmu4KPagedTlbPageLimit pages, else the
+ * ASID. All 16 leaves of a hinted block are cleared together and the plan invalidates every page of the range, which is what
+ * drops the merged TLB entry. A table left empty is unlinked into the caller's
  * array (none or full: it stays linked and empty for a later Trim); TLBIVAL does not reach the walk caches, so any unlinked
  * table makes the plan the ASID with walk set. Unlinked pages are not written again and go back to the allocator only through
  * ArmSmmu4KPagedRelease, after the caller's TLBSYNC completed. The order of an unmap is: leaves cleared and published, empty
@@ -67,6 +72,7 @@ typedef struct {uint64_t head,tail;size_t pages;} ArmSmmu4KPagedReservation;
 typedef struct {
     uint64_t table_pages,table_pages_peak,level_pages[4];   /* owned tables linked (root included, shared slots not) */
     uint64_t leaves,leaves_peak;                            /* valid leaves this space wrote */
+    uint64_t hint_runs,hint_fallbacks;                      /* 64 KiB blocks hinted / aligned blocks that could not be */
     uint64_t retired_pending;                               /* unlinked, waiting for Release */
     uint64_t maps,unmaps,trims,refusals,rollbacks;
     uint64_t reserved,allocations,allocation_failures,cancelled,released;

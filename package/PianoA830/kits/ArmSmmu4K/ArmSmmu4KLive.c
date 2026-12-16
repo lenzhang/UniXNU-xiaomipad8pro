@@ -40,6 +40,9 @@ static uint64_t descriptor(const ArmSmmu4KRange *r,uint64_t iova)
     if(!(r->permissions&ArmSmmu4KPrivileged))attrs|=1u<<6;
     if(!(r->permissions&ArmSmmu4KWrite))attrs|=1u<<7;
     if(r->writeback)attrs|=1u<<2;
+    /* The same hint ArmSmmu4KBuild writes: every leaf of an aligned, physically contiguous 64 KiB block inside the range
+     * carries it, so the walk's verify and the expected descriptor agree (both call this). */
+    if(ArmSmmu4KHintLeaf(r->iova,r->physical,r->bytes,iova))attrs|=ArmSmmu4KContiguous;
     return (r->physical+(iova-r->iova))|attrs;
 }
 static const ArmSmmu4KRange *find(const ArmSmmu4KRange *ranges,size_t count,uint64_t iova)

@@ -20,6 +20,23 @@ typedef struct {
     size_t leaf_budget;            /* Explicit upper bound on mapping work. */
 } ArmSmmu4KConfig;
 enum {ArmSmmu4KRead=1,ArmSmmu4KWrite=2,ArmSmmu4KExecute=4,ArmSmmu4KPrivileged=8};
+/* The Contiguous hint of the ARMv8 long-descriptor format: ARM DDI 0487 D8.4.5 ("Contiguous, [52]") and Linux's
+ * drivers/iommu/io-pgtable-arm.c ARM_LPAE_PTE_CONT (1UL << 52). It says the translation is one of an aligned, physically
+ * contiguous set of translations with the same attributes, which a TLB may hold as ONE entry. Bits [15:12] are RES0 in this
+ * format: the REA's "bits [15:12]" is the legacy ARMv8.0 implementation-defined hint, which MMU-500 merges when ACTLR.CH1EN
+ * (bit 0) is set - the GPU context banks' vendor ACTLR is 0x303, so it is set today and no ACTLR change is needed. */
+#define ArmSmmu4KContiguous UINT64_C(0x0010000000000000)
+#define ArmSmmu4KHintBytes UINT64_C(65536)    /* 16 4 KiB leaves, one TLB entry */
+/* Whether the 4 KiB leaf of va takes the hint in the physically contiguous mapping [iova, iova + bytes) starting at
+ * physical: its whole 64 KiB block lies inside the mapping and the block's physical start is 64 KiB aligned. The bit goes on
+ * all 16 leaves of the block, as Linux's io-pgtable sets it. */
+static inline int ArmSmmu4KHintLeaf(uint64_t iova,uint64_t physical,uint64_t bytes,uint64_t va)
+{
+    if(bytes<ArmSmmu4KHintBytes)return 0;
+    const uint64_t block=va&~(ArmSmmu4KHintBytes-1);
+    return block>=iova && bytes-(block-iova)>=ArmSmmu4KHintBytes &&
+        !((physical+(block-iova))&(ArmSmmu4KHintBytes-1));
+}
 typedef struct {
     uint64_t iova, physical, bytes;
     unsigned permissions;          /* Read required; optional Write/Execute/Privileged. */

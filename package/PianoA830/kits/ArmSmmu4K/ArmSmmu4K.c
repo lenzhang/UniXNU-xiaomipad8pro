@@ -84,7 +84,10 @@ static ArmSmmu4KStatus build_region(const ArmSmmu4KConfig *config,
                 if (!tables[slot]) tables[slot] = (pool + PAGE_BYTES * next++) | 3;
                 table = (size_t)(((tables[slot] & ADDRESS_MASK) - pool) / PAGE_BYTES);
             }
-            tables[table * 512 + ((va >> 12) & 511)] = (r->physical + offset) | attributes;
+            /* One TLB entry for the 64 KiB block: every leaf of a hinted block carries it, the others never do (attributes
+             * stays what the range's attributes are, so a hinted leaf cannot leak the bit into the leaves after it). */
+            const uint64_t hint = ArmSmmu4KHintLeaf(r->iova, r->physical, r->bytes, va) ? ArmSmmu4KContiguous : 0;
+            tables[table * 512 + ((va >> 12) & 511)] = (r->physical + offset) | attributes | hint;
         }
     }
     result->root_physical = pool;
