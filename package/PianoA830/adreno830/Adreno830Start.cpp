@@ -2873,7 +2873,7 @@ void ropGate(void *,uint8_t gate,uint8_t cause)
 uint32_t ropPlan(void *,uint8_t cause,uint32_t *restart)
 {
     *restart=g830.ring.lastSubmitted();
-    return native_adreno_recovery_plan(A830FaultBlamesClient(cause),restart);
+    return native_adreno_recovery_plan(A830FaultBlamesClient(cause),restart,g830.recovery.snapshot().clientExitFaultFence());
 }
 IOReturn ropReplay(void *,uint32_t *replayed) {return native_adreno_recovery_replay(replayed);}
 void ropFenceSignal(void *) {g830.fence.wakeAll();}

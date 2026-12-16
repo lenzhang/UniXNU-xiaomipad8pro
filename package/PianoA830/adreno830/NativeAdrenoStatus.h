@@ -171,7 +171,7 @@ void native_adreno_recovery_end(bool recovered,uint8_t cause,const struct A830Ha
  *        A830RecoveryPlanUnavailable. A previously lost device may discard all old work on revive.
  * replay: after S7 and IRQ restore, submit the kept jobs in fence order. *replayed counts innocent submits. */
 void native_adreno_recovery_begin_replay(void);
-uint32_t native_adreno_recovery_plan(bool charge_culprit,uint32_t *restart);
+uint32_t native_adreno_recovery_plan(bool charge_culprit,uint32_t *restart,uint32_t faulted_fence);
 IOReturn native_adreno_recovery_replay(uint32_t *replayed);
 #ifdef ADRENO830_MACOS
 /* Last recovery event for machdep.piano_gpu_recovery. */

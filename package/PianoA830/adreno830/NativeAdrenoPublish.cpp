@@ -2508,12 +2508,12 @@ extern "C" void native_adreno_recovery_begin_replay(void)
     g.submit->halt(&ranges,&oldest);
     __atomic_store_n(&g.replaying,1u,__ATOMIC_RELEASE);
 }
-extern "C" uint32_t native_adreno_recovery_plan(bool charge_culprit,uint32_t *restart)
+extern "C" uint32_t native_adreno_recovery_plan(bool charge_culprit,uint32_t *restart,uint32_t faulted_fence)
 {
     if(!g.published || !__atomic_load_n(&g.replaying,__ATOMIC_ACQUIRE))return 0;
     charge_culprit=charge_culprit && !lost(); // A revive has no new fault to charge.
     NativeAdrenoSubmitPlan plan{};
-    if(g.submit->plan(charge_culprit,&plan)!=kIOReturnSuccess)return A830RecoveryPlanUnavailable;
+    if(g.submit->plan(charge_culprit,&plan,faulted_fence)!=kIOReturnSuccess)return A830RecoveryPlanUnavailable;
     if(restart)*restart=plan.restart;
     IOLockLock(g.lock);
     CoreBox *culprit=nullptr;

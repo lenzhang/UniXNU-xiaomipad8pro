@@ -1189,7 +1189,7 @@ extern "C" IOReturn native_adreno_recovery_discard(void) {return kIOReturnSucces
 extern "C" void native_adreno_recovery_end(bool recovered,uint8_t,const A830HangSnapshot *) {hit(recovered?"native_adreno_recovery_end(ok)":"native_adreno_recovery_end(lost)");}
 /* UniXNU-piano (2026-11-22): the replaying recovery's shell calls (A830RecoveryOps::plan/replay); this recovery double never replays. */
 extern "C" void native_adreno_recovery_begin_replay(void) {hit("native_adreno_recovery_begin_replay");}
-extern "C" uint32_t native_adreno_recovery_plan(bool,uint32_t *) {hit("native_adreno_recovery_plan");return 0;}
+extern "C" uint32_t native_adreno_recovery_plan(bool,uint32_t *,uint32_t) {hit("native_adreno_recovery_plan");return 0;}
 extern "C" IOReturn native_adreno_recovery_replay(uint32_t *replayed) {*replayed=0;return hit("native_adreno_recovery_replay");}
 extern "C" void native_adreno_retire_completed(void) {hit("native_adreno_retire_completed");}
 /* The CB0 faults the publish shell got: far, completed, issued and sampled as passed. */

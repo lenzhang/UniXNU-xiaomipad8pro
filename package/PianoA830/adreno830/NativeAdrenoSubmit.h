@@ -300,7 +300,8 @@ public:
      * other job into the ring again in fence order with its own fence and context (NativeAdrenoRing::replayFramed); FailAll drops
      * every job as recover() does. *replayed gets the jobs resubmitted. An error leaves the object poisoned (the device is lost then).
      * Both refused (NotReady) while not attached; replay() without a plan is recover(). */
-    IOReturn plan(bool charge,NativeAdrenoSubmitPlan *out);
+    /* A ClientExit snapshot can also identify a single suspect fence. Skip its IBs only if the fence is still next after stop. */
+    IOReturn plan(bool charge,NativeAdrenoSubmitPlan *out,uint32_t faulted_fence=0);
     IOReturn replay(uint32_t *replayed);
     /* UniXNU-piano (2026-11-22, test only: piano-gpu-fault-test=1, machdep.piano_gpu_fault_hold): the next submission of any range in
      * ranges starts with the hold packet (NativeAdrenoSubmitHoldWords): the CP stops in that job for good, a real hang whose culprit

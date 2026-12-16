@@ -37,6 +37,9 @@ struct A830HangSnapshot {
     uint32_t smmuFsr[2];
     uint64_t smmuFar[2];
     uint64_t detail;
+
+    /* Fence at the head when a ClientExit snapshot finds a GPU translation fault. */
+    uint32_t clientExitFaultFence() const;
 };
 
 /* One pipe's IB1 and IB2 (CP_IB1/IB2_BASE and _REM_SIZE through CP_APERTURE_CNTL_HOST): base and the dwords left. A830Recovery::readIbs

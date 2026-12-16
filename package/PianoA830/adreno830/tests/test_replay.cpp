@@ -212,7 +212,7 @@ static uint32_t opPlanW(void *,uint8_t cause,uint32_t *restart)
     *restart=W->ring.lastSubmitted();
     NativeAdrenoSubmitPlan p{};
     const bool blame=A830FaultBlamesClient(cause) && !gShell.lost;
-    CHECK(W->submit.plan(blame,&p)==kIOReturnSuccess);
+    CHECK(W->submit.plan(blame,&p,gRecovery.snapshot().clientExitFaultFence())==kIOReturnSuccess);
     *restart=p.restart;
     gShell.plan=p;++gShell.plans;
     gShell.charge(blame,p.culprit_fence?p.culprit_range:UINT32_MAX);
@@ -250,6 +250,13 @@ static A830PowerOps powerOps()
     return ops;
 }
 static A830IbState bvIbs;
+static uint32_t gpuFaultStatus;
+static void snapshotW(void *context,A830HangSnapshot *snapshot)
+{
+    gRecoveryOps.snapshot(context,snapshot);
+    snapshot->smmuFsr[0]=gpuFaultStatus;
+}
+
 static IOReturn readPipeW(void *context,uint8_t pipe,uint32_t reg,uint32_t *value)
 {
     if(pipe!=A8XX_PIPE_BV)return gRecoveryOps.readPipe(context,pipe,reg,value);
@@ -265,7 +272,7 @@ static IOReturn readPipeW(void *context,uint8_t pipe,uint32_t reg,uint32_t *valu
     return kIOReturnSuccess;
 }
 static const A830RecoveryOps kReplayOps={nullptr,opFailInflightW,opGateW,gRecoveryOps.fenceSignal,gRecoveryOps.irqRestore,
-    readPipeW,gRecoveryOps.snapshot,opPlanW,opReplayW,nullptr,nullptr,nullptr,nullptr,
+    readPipeW,snapshotW,opPlanW,opReplayW,nullptr,nullptr,nullptr,nullptr,
     [](void *) {return W->submit.hasCancelledJobs();}};
 
 /* A fresh world: WindowServer (range 0, context 5), the hog (range 3, context 8), the innocent bench (range 7, context 9). */
@@ -273,6 +280,7 @@ static void boot(bool replay=true,uint32_t watchdogMs=2000,bool canCollapseCx=fa
 {
     resetAll();
     bvIbs={};
+    gpuFaultStatus=0;
     delete W;W=new World;
     CHECK(expose(*W)==kIOReturnSuccess);
     gShell=Shell{};
@@ -839,6 +847,39 @@ static void testClientExitRecovery()
     CHECK(!W->submit.outstanding() && W->object.deviceReferences()==1 && gRecovery.stats().revives==1);
 }
 
+static void testClientExitWithFaultedHead()
+{
+    for(bool headRetires:{false,true}) {
+        boot();
+        const uint32_t rendered=submitJob(WS);
+        const uint32_t faulted=submitJob(WS,2),exiting=submitJob(HOG);
+        const uint32_t peer=submitJob(BENCH),nextFrame=submitJob(WS);
+        complete(rendered,0);
+        gPipeRegs[A8XX_CP_IB1_BASE]=uint32_t(BufferIova);
+        gPipeRegs[A8XX_CP_IB1_REM_SIZE]=0; // The shader fault can outlast the BR command fetch.
+        gpuFaultStatus=0x400u|A830_SMMU_FSR_TF;
+        CHECK(W->submit.cancelContext(contextOf(HOG)));
+        CHECK(W->object.deviceReferences()==5);
+        gOps.during=[&](const std::string &name) {
+            if(name=="gmuForceOff" && headRetires)complete(faulted,0);
+        };
+        CHECK(gRecovery.recoverClientExit()==kIOReturnSuccess && !gRecovery.lost());
+        gOps.during=nullptr;
+        CHECK(gRecovery.stats().lastCause==A830FaultClientExit);
+        CHECK(gShell.plan.replay_jobs==2 && gShell.plan.first_replay==peer && gShell.plan.last_replay==nextFrame);
+        CHECK(gShell.plan.failed==(headRetires?1u:2u) && !gShell.plan.fault_ranges);
+        CHECK(!gShell.faults(WS) && !gShell.faults(BENCH) && W->object.deviceReferences()==3);
+        CHECK(W->submit.wait(exiting,&ringclock,0)==NativeAdrenoAbiFenceDiscarded);
+        CHECK(W->submit.wait(faulted,&ringclock,0,&gShell.status[WS])==
+              (headRetires?kIOReturnSuccess:NativeAdrenoAbiFenceDiscarded));
+        CHECK(W->submit.wait(peer,&ringclock,0,&gShell.status[BENCH])==kIOReturnTimeout);
+        complete(nextFrame,wptr());
+        CHECK(W->submit.wait(peer,&ringclock,0,&gShell.status[BENCH])==kIOReturnSuccess);
+        CHECK(W->submit.wait(nextFrame,&ringclock,0,&gShell.status[WS])==kIOReturnSuccess);
+        CHECK(W->object.deviceReferences()==1);
+    }
+}
+
 /* Replay at the ring level: a fence outside (after, lastSubmitted] is refused, the numbering never moves, and ring.recover's restart
  * past the last issued fence is ignored (every waiter wakes). */
 static void testRingReplay()
@@ -1003,6 +1044,7 @@ int main()
     testReplayFailure();
     testAbSwitch();
     testClientExitRecovery();
+    testClientExitWithFaultedHead();
     testRingReplay();
     testDailyLine();
     testDailyColdRecovery();

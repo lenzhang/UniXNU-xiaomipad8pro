@@ -631,7 +631,7 @@ uint32_t NativeAdrenoSubmit::orderLocked(uint32_t from,uint8_t *order) const
     }
     return n;
 }
-IOReturn NativeAdrenoSubmit::plan(bool charge,NativeAdrenoSubmitPlan *out)
+IOReturn NativeAdrenoSubmit::plan(bool charge,NativeAdrenoSubmitPlan *out,uint32_t faulted_fence)
 {
     if(!out)return kIOReturnBadArgument;
     NativeAdrenoSubmitPlan p{};
@@ -649,6 +649,10 @@ IOReturn NativeAdrenoSubmit::plan(bool charge,NativeAdrenoSubmitPlan *out)
     static_assert(NativeAdrenoSubmitJobs<=256,"job slot fits in a byte");
     uint8_t order[NativeAdrenoSubmitJobs];
     const uint32_t n=poisoned_?0:orderLocked(p.done,order);
+    // If the fence moved between the snapshot and DMA stop, the fault observation cannot name the new head.
+    // Keep this an exact discarded fence, so later work from the same live connection can still complete.
+    if(n && faulted_fence==NativeAdrenoNextFence(p.done) && jobs_[order[0]].fence==faulted_fence)
+        jobs_[order[0]].cancelled=true;
     /* The culprit, for a client's cause only: the job the CP stood in, the one right after the completed fence (the one ring runs in
      * order); never a job the CP passed, never a kernel fence (then the plan falls back). */
     // A close can cancel the job after a watchdog report. The stopped CP still identifies its owner.

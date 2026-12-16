@@ -2,6 +2,7 @@
 #include "A830Recovery.h"
 #include "A830Regs.h"
 #include "Adreno830Status.h"
+#include "NativeAdrenoFenceSeq.h"
 
 namespace {
 constexpr uint64_t NsPerMs=1000000;
@@ -22,6 +23,14 @@ void showProgress(void *context,uint16_t step)
     const uint64_t now=progress->env->nowNs(progress->env->context);
     adreno830_status_recovering(A830PowerStepStage(step),uint32_t((now-progress->begin)/NsPerMs));
 }
+}
+
+uint32_t A830HangSnapshot::clientExitFaultFence() const
+{
+    if(cause!=A830FaultClientExit || !gxOn || !(smmuFsr[0]&A830_SMMU_FSR_TF) || fence==lastSubmitted)
+        return 0;
+    // A shader can still be faulting after the CP has fetched the last IB word.
+    return NativeAdrenoNextFence(fence);
 }
 
 /* 8.3 reason of a fault cause. */
