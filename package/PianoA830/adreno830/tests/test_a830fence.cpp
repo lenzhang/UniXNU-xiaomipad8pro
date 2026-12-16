@@ -80,10 +80,26 @@ void complete(Rig *rig,uint32_t seq)
     gGic.deliver(A830_IRQ_GPU);
 }
 
+/* How long a loaded host takes to schedule the thread it is waiting for is not the property any case below tests, so every
+ * handshake polls to a monotonic deadline instead of running a fixed number of sleeps: a fixed count of 200 us sleeps is a
+ * wall-clock budget the host's scheduler decides, and under load it runs out before the thread it waits for is even
+ * dispatched. The deadline is generous (30 s against handshakes that take single-digit milliseconds on a quiet host) and
+ * only ever bounds the WAIT, never what is asserted once it is over. */
+constexpr uint64_t handshake_ms=30000;
+template <class F>
+bool waitFor(uint64_t budget_ms,F &&ready)
+{
+    const Clock::time_point deadline=Clock::now()+std::chrono::milliseconds(budget_ms);
+    while(!ready()) {
+        if(Clock::now()>=deadline)return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
 void waitUntilBlocked(A830Fence &fence)
 {
-    for(int i=0;i<5000 && !a830HostWaiting(fence.event());++i)std::this_thread::sleep_for(std::chrono::microseconds(200));
-    CHECK(a830HostWaiting(fence.event())==1);
+    CHECK(waitFor(handshake_ms,[&] {return a830HostWaiting(fence.event())==1;}));
 }
 
 void basics()
@@ -155,9 +171,12 @@ void noMmioWhileWaiting()
     const Clock::time_point began=Clock::now();
     EXPECT(rig->fence.waitNs(2,40000000ull,&s)==kIOReturnTimeout);
     /* 16 ms slices up to the 40 ms deadline: the wait ran to its deadline (a timeout returns only once now >= deadline) and
-     * every block ended by its slice, never by a wakeup. A loaded host may oversleep a slice past the deadline, collapsing
-     * the count (one block ends at 40 ms+), so the slice count is a lower bound, not the exact three a quiet host shows. */
-    EXPECT(ms(Clock::now()-began)>=40 && s.slices>=1 && s.blocks==s.slices && !s.woken);
+     * every block ended by its slice, never by a wakeup. The elapsed figure is a LOWER bound only - a loaded host may
+     * oversleep a slice past the deadline, so the wait can outlast 40 ms by any amount - and the slice count is bounded from
+     * BOTH sides by the product's own constants, which no host load moves: at least one slice ran (the wait was not a single
+     * look), and at most ceil(40/16)+1 = 3 slices of 16 ms can expire before the 40 ms deadline is reached. Oversleeping
+     * only ever collapses the count downwards, so the upper bound holds on a loaded host too. */
+    EXPECT(ms(Clock::now()-began)>=40 && s.slices>=1 && s.slices<=3 && s.blocks==s.slices && !s.woken);
     EXPECT(rig->gpu.accessCount()==before);
 }
 
@@ -203,9 +222,7 @@ void displayWatch()
     Rig *rig=fresh(true,0,0,0,UINT32_MAX-3);
     auto &fence=rig->fence;
     auto waitArmed=[&] {
-        for(unsigned i=0;i<5000 && !a830HostWaiting(fence.displayWatchEvent());++i)
-            std::this_thread::sleep_for(std::chrono::microseconds(200));
-        EXPECT(a830HostWaiting(fence.displayWatchEvent())==1);
+        EXPECT(waitFor(handshake_ms,[&] {return a830HostWaiting(fence.displayWatchEvent())==1;}));
     };
     FenceWake wake=FenceWake::Slice;
     EXPECT(fence.watchDisplay(UINT32_MAX-3,guard,&wake)==kIOReturnSuccess && wake==FenceWake::Ready);
@@ -320,8 +337,7 @@ void recoveryCompletesWaiters()
     std::atomic<IOReturn> result[3]={kIOReturnIOError,kIOReturnIOError,kIOReturnIOError};
     std::thread waiters[3];
     for(int i=0;i<3;++i)waiters[i]=std::thread([&,i] {result[i]=rig->fence.waitNs(12+i,UINT64_MAX);});
-    for(int i=0;i<5000 && a830HostWaiting(rig->fence.event())<3;++i)std::this_thread::sleep_for(std::chrono::microseconds(200));
-    EXPECT(a830HostWaiting(rig->fence.event())==3);
+    EXPECT(waitFor(handshake_ms,[&] {return a830HostWaiting(rig->fence.event())>=3;}));
     rig->fence.forceComplete(14);
     for(auto &t:waiters)t.join();
     EXPECT(result[0]==kIOReturnSuccess && result[1]==kIOReturnSuccess && result[2]==kIOReturnSuccess);
@@ -482,12 +498,15 @@ void watchdogWithoutIrq()
     a830HostManualCalls(false);
 }
 
-/* Threaded thread calls and real time: a 20 ms / 80 ms watchdog fires once on a stalled ring. */
+/* Threaded thread calls and real time: a 20 ms / 80 ms watchdog fires once on a stalled ring. The report is waited for on a
+ * monotonic deadline (200 watchdog periods), not on a fixed count of 5 ms sleeps: how long a loaded host takes to run the
+ * watchdog thread is not the property. What is asserted is unchanged - the stall is reported exactly once, and a later
+ * period does not report it again. */
 void watchdogThreaded()
 {
     Rig *rig=fresh(true,20,80);
     rig->fence.submitted(2);
-    for(int i=0;i<200 && !sink.lost;++i)std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    EXPECT(waitFor(20000,[&] {return sink.lost!=0;}));   /* 20 s against an 80 ms hang and a 20 ms period */
     EXPECT(sink.lost==1 && sink.report.kind==A830IrqFaultWatchdog);
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
     EXPECT(sink.lost==1);
