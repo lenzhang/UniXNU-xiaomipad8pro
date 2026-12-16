@@ -2647,8 +2647,8 @@ void PianoThermal::cpuStart()
   if (cpuOk_ && mode == CpuMode::govern)
     note("gpu-floor: the GPU-active CPU floor (GpuActiveFloor.h) is on by default: while the GPU's busy is at or above 40 %% "
          "averaged over 100 ms, both clusters get a floor of %u / %u MHz (cpu0-5 / cpu6-7, the pad2 sweep session's levels); "
-         "released after 500 ms below the threshold; held while ac-strong; never in Low Power or battery-low; under every "
-         "ceiling (thermal limit, skin steps, hard caps); machdep.piano_cpufreq_gpu_floor shows the state and counters",
+         "released after 500 ms below the threshold; follows GPU activity only (no AC hold); never in Low Power or battery-low; "
+         "under every ceiling (thermal limit, skin steps, hard caps); machdep.piano_cpufreq_gpu_floor shows the state and counters",
          kGpuFloorMhz[0], kGpuFloorMhz[1]);
   if (gArgs.androidArmed) {
     androidDomains_ = true;

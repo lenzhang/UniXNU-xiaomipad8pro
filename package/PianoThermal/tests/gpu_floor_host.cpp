@@ -2,8 +2,9 @@
 // c++ -std=c++20 -O2 -Wall -Wextra -Werror gpu_floor_host.cpp -o /tmp/gpu_floor_host && /tmp/gpu_floor_host
 // The GPU-active CPU floor policy (GpuActiveFloor.h) and its interaction with the Governor's ceiling (Governor.h):
 // engage after the 100 ms window mean reaches the 40 % threshold, not on a 50 ms burst; release after 500 ms below; no
-// flapping on a 45/35 % square wave; ac-strong holds with the GPU idle; Low Power never engages; a thermal cap below the
-// floor wins. Each tick is 10 ms and carries its own busy time (45 % duty = 4.5 ms busy per tick), so the window mean is
+// flapping on a 45/35 % square wave; no AC hold - on strong AC with an idle GPU the floor stays released (S48 measured the
+// idle ac-strong hold at +1559 mW drain); strong AC + GPU busy still engages; Low Power never engages; a thermal cap below
+// the floor wins. Each tick is 10 ms and carries its own busy time (45 % duty = 4.5 ms busy per tick), so the window mean is
 // the duty: a sample's busyNs is the busy time inside the tick, and mean() divides by the fixed 100 ms window.
 #include "../GpuActiveFloor.h"
 #include "../Governor.h"
@@ -63,17 +64,31 @@ int main()
     }
     CHECK(flaps == 1);  // engages once at the threshold, never releases
   }
-  {  // ac-strong holds the floor while the GPU idles
+  {  // no AC hold: strong AC with the GPU idle keeps the floor released (the S48 ac-strong hold cost +1559 mW idle);
+    // strong AC with the GPU busy >= 40 % still engages, and a subsequent idle releases after 500 ms
     auto f = std::make_unique<GpuActiveFloor>();
     f->update(1000, true, false);
-    CHECK(f->on());
-    CHECK(!f->gpuEngaged());
-    CHECK(f->reason() == GpuFloorReason::ac);
-    for (uint64_t t = 1010; t <= 3000; t += 10) f->update(t, true, false);
-    CHECK(f->on());
-    f->update(3010, false, false);  // AC drops, GPU idle: floor gone
     CHECK(!f->on());
+    CHECK(!f->gpuEngaged());
     CHECK(f->reason() == GpuFloorReason::idle);
+    for (uint64_t t = 1000; t <= 3000; t += 10) f->update(t, true, false);
+    CHECK(!f->on());  // stays released: strong AC alone never engages the floor
+    CHECK(f->engages() == 0);
+    for (uint64_t t = 3010; t <= 3100; t += 10) {
+      f->sample(t, 4500000ull);  // 45 % duty on strong AC
+      f->update(t, true, false);
+    }
+    CHECK(f->on() && f->gpuEngaged());
+    CHECK(f->reason() == GpuFloorReason::gpu);
+    uint64_t releasedAt = 0;
+    for (uint64_t t = 3110; t <= 3700 && !releasedAt; t += 10) {
+      f->sample(t, 0);
+      f->update(t, true, false);
+      if (!f->on()) releasedAt = t;
+    }
+    CHECK(releasedAt && releasedAt - 3110 >= 500);  // idle releases after 500 ms below the threshold
+    CHECK(f->reason() == GpuFloorReason::idle);
+    CHECK(f->engages() == 1 && f->releases() == 1);
   }
   {  // Low Power (blocked) never engages and drops an engaged floor at once
     auto f = std::make_unique<GpuActiveFloor>();
