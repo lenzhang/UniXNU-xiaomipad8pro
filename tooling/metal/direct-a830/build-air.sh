@@ -29,6 +29,7 @@ patches=(
   "$lineage/translator-device-buffer-descriptor-range.patch"
   "$lineage/translator-device-buffer-use-range.patch"
   "$lineage/bridge-0008-llvm-bitreverse.patch"
+  "$here/air/0014-air-legacy-metallib.patch"
   "$here/air/0012-translator-Keep-fallback-function-constants-undefined.patch"
   "$here/air/0013-translator-loop-unroll-request-to-OpLoopMerge.patch"
   "$lineage/air-buffer-table-vector-offsets-installed.patch"
