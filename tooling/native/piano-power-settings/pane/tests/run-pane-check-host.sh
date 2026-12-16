@@ -87,7 +87,7 @@ rc=0; logshow "$P_FIX" > "$fx/s-fix" || rc=$?
 grep -q -E '(^|[[:space:]])log\[[0-9]+:[0-9a-f]+\][[:space:]]' "$fx/s-fix" && fail 'the fixed predicate still returned a log(1) line'
 verdict "$fx/s-fix" > "$fx/s-verdict"
 [ "$(cat "$fx/s-verdict")" = PASS ] || fail "the fixed verdict on this host's own store must PASS (got $(cat "$fx/s-verdict"))"
-bt=$(sysctl -n kern.boottime | sed -n 's/.*sec = \([0-9][0-9]*\).*/\1/p')
+bt=$(sysctl -n kern.boottime | sed -n 's/^{ sec = \([0-9][0-9]*\),.*/\1/p')
 [ -n "$bt" ] || fail 'no kern.boottime'
 d=$(awk 'NR>1 && $1 ~ /^[0-9][0-9][0-9][0-9]-/ {print $1; exit}' "$fx/s-fix")
 if [ -n "$d" ]; then
