@@ -5,9 +5,15 @@
 #include "A830Sched.h"
 #include <cstdint>
 #include <thread>
+#include <vector>
 
 /* thread_abort_safely() on a thread: a wait it is blocked in (or its next assert_wait) ends with THREAD_INTERRUPTED. */
 void a830HostAbort(std::thread::id thread);
+/* Test-only observation of the wait deadlines (test_a830fence's deadline assertion): while recording is on, every
+ * a830AssertWait deadline is kept; turning recording on clears the record, a830HostWaitDeadlines returns it. Off by
+ * default: no other test observes it. */
+void a830HostRecordWaits(bool record);
+std::vector<uint64_t> a830HostWaitDeadlines(void);
 /* Threads currently waiting (asserted, not yet woken) on event. */
 unsigned a830HostWaiting(void *event);
 /* Thread calls: manual mode runs nothing by itself; a830HostRunCalls runs every pending call whose deadline passed (or all

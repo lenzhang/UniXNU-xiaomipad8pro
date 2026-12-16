@@ -56,6 +56,10 @@ Clock::time_point at(uint64_t abs)
     if(abs>uint64_t(INT64_MAX)/2)return Clock::time_point::max();
     return Clock::time_point(std::chrono::nanoseconds(abs));
 }
+
+/* The test-only wait-deadline record (A830HostSched.h): kept under the wait lock, off by default. */
+bool &recordWaits() {static bool b=false;return b;}
+std::vector<uint64_t> &waitDeadlines() {static std::vector<uint64_t> v;return v;}
 }
 
 uint64_t a830Now(void) {return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());}
@@ -67,6 +71,7 @@ int a830AssertWait(void *event,uint64_t deadline)
     Waiter &w=self();
     std::lock_guard<std::mutex> g(lock());
     if(w.abort) {w.abort=false;w.waiting=false;w.result=A830WaitInterrupted;return A830WaitInterrupted;}
+    if(recordWaits())waitDeadlines().push_back(deadline);
     w.event=event;w.deadline=deadline;w.waiting=true;w.result=A830WaitWaiting;
     return A830WaitWaiting;
 }
@@ -118,6 +123,19 @@ unsigned a830HostWaiting(void *event)
     unsigned n=0;
     for(Waiter *w:waiters())if(w->waiting && w->event==event)++n;
     return n;
+}
+
+void a830HostRecordWaits(bool record)
+{
+    std::lock_guard<std::mutex> g(lock());
+    recordWaits()=record;
+    if(record)waitDeadlines().clear();
+}
+
+std::vector<uint64_t> a830HostWaitDeadlines(void)
+{
+    std::lock_guard<std::mutex> g(lock());
+    return waitDeadlines();
 }
 
 /* ---- thread calls ---- */
