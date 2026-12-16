@@ -83,6 +83,12 @@ CPU = ("cpu{i} state wfi entries 145{i}967 residency 23.1%, state ret entries 38
 CPUIDLE = "level {level} of {level}, platform-coordinated mode, latency limit 44 us; psci version 0x10001, CPU_SUSPEND features 3"
 SLEEP = ("on; state 1, poll 100 ms, wake mask 0x13, max 0 s; suspends {suspends} (aborted 0), last {last} ms by {who}, "
          "total {last} ms; wakes: power-key 0 lid 0 usb 0 volume-down 0 timer 0 irq 0 keyboard 0 cancelled 0 rtc 1")
+# The NPU state sysctls as D1's pad1 boot printed them (2026-12-16, the libdir set staged): the row's passing form.
+FASTRPC_UP = "piano-fastrpc version=1 enabled=1 stage=8 (serving) error=0 up=1 retries=0"
+CDSP_UP = ("piano-cdsp version=1 enabled=1 stage=20 (handover (proxy votes off)) error=0 up=1 "
+           "bringing_up=0 handed_over=1 stops=0")
+# The parked form the NPU row guards: a shell still missing at stage 4 keeps the worker down (up=0) until a client's open.
+FASTRPC_PARKED = "piano-fastrpc version=1 enabled=1 stage=-4 (unsigned PD shell) error=2 up=0 retries=0"
 
 # ---- the menu-join row (ledger 18): the code's format, since no boot has printed the accepted line yet (review P1-1,
 # ---- 2026-12-09). `log show --style compact` lines as the installed systems print kernel lines; then what the row's command
@@ -217,6 +223,8 @@ HEALTHY = [
     ["piano-memory-plan", "window-end 51537510400\npram 51537510400\nmain-end 51539607552\n", 0, 0, None],
     ["machdep.piano_sdam_survey", "sdam 0x7100 0x40..0xbf: 80 bytes read (hex count)\n40: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n50: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n60: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n70: 00 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n90: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\na0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\nb0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\nflag 0x49 = 00 (baseline)\n", 0, 0, None],
     ["pon-history-v1:", LOG + "2026-12-10 05:00:01.000 Df kernel.development[0:5] (PianoPower) PianoPower: pon-history-v1: begin banks=2 sid=0 read-only=1\n2026-12-10 05:00:01.010 Df kernel.development[0:5] (PianoPower) PianoPower: pon-history-v1: entry=00 offset=000 raw=07010000 state=WARM(01) event=07 data=0001 reset-type=WARM\n", 0, 0, None],
+    # the NPU row (2026-12-16): D1's pad1 state lines, the libdir set staged, both kexts serving
+    ["machdep.piano_fastrpc_state", FASTRPC_UP + "\n" + CDSP_UP, 0, 0, None],
 ]
 
 
@@ -358,6 +366,7 @@ BROKEN = [  # (key, the installed systems' broken form): every fix read back in 
     ["piano-memory-plan", "window-end 51535413248\npram 51537510400\nmain-end 51539607552\n"],   # the 4 MiB headroom: 2 MiB unmanaged below /pram
     ["machdep.piano_sdam_survey", "sdam 0x7100 0x40..0xbf: 80 bytes read (hex count)\n40: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n50: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n60: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n70: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n90: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\na0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\nb0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\nflag 0x49 = 00 (baseline)\n"],   # an FD without the stage byte: the cell stays 0x00
     ["pon-history-v1:", LOG + "2026-12-10 05:00:01.000 Df kernel.development[0:5] (PianoPower) PianoPower: pon-history-v1: begin banks=2 sid=0 read-only=1\n2026-12-10 05:00:01.001 Df kernel.development[0:5] (PianoPower) PianoPower: pon-history-v1: end valid=0 reason=not-v7\n"],   # the snapshot ran but read nothing
+    ["machdep.piano_fastrpc_state", FASTRPC_PARKED + "\n" + CDSP_UP],   # the NPU row's down form: the worker parked at stage 4, up=0
 ]
 
 
@@ -369,7 +378,7 @@ class RunnerTests(unittest.TestCase):
     def test_a_healthy_boot_passes_and_skips_only_what_this_boot_cannot_show(self):
         result = self.rig.run()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("RESULT PASS (PASS=30 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 4 attended rows not run", result.stdout)
+        self.assertIn("RESULT PASS (PASS=31 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 4 attended rows not run", result.stdout)
         self.assertEqual({name for name, (status, _) in self.rig.rows.items() if status == "SKIP"},
                          {"clock-early-boot", "vp9-first-psc-no-quarantine", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake"})
         self.assertEqual(self.rig.rows["boot-same"], ("PASS", "the same boot session answered at the end"))
@@ -396,10 +405,10 @@ class RunnerTests(unittest.TestCase):
                                             "lock-screen-setting-untouched", "spotlight-flags-not-rewritten",
                                             "lw-quiet-active-resumed-at-login", "wifi-menu-join-600-ping",
                                             "memplan-pil-gate-adopted", "memplan-top-headroom-2mib", "prexnu-stage-byte-handoff",
-                                            "pon-history-snapshot"})
+                                            "pon-history-snapshot", "npu-cdsp-fastrpc-serving"})
         self.assertEqual(self.rig.rows["clock-rtc-cell-at-boot"][0], "PASS")   # row 19 holds while row 24's line is there
         self.assertEqual(self.rig.rows["aerial-hw-decode"][0], "PASS")
-        self.assertIn("RESULT FAIL (PASS=3 FAIL=27 SKIP=4", result.stdout)
+        self.assertIn("RESULT FAIL (PASS=3 FAIL=28 SKIP=4", result.stdout)
         self.assertIn("menu-join none this boot", self.rig.rows["wifi-menu-join-600-ping"][1])
         self.assertIn("is not count", self.rig.rows["clock-boot-calendar"][1])
         self.assertIn("no line matches 'PianoDpu: smmu: translation on in place", self.rig.rows["smmu-translation-on"][1])
@@ -422,7 +431,7 @@ class RunnerTests(unittest.TestCase):
                                             "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake"})
         self.assertEqual({name for name, (status, _) in self.rig.rows.items() if status == "SKIP"},
                          {"video-core-not-quarantined", "video-bring-up-no-quarantine", "backlight-auto",
-                          "clock-wall-after-sync"})   # bound to a later uptime
+                          "clock-wall-after-sync", "npu-cdsp-fastrpc-serving"})   # bound to a later uptime
         self.assertIn("value=-19", self.rig.rows["vp9-first-psc-no-quarantine"][1])
         self.assertIn("who='keyboard'", self.rig.rows["sleep-no-spurious-keyboard-wake"][1])
         # the same uptime, every fix in place: the rows it held back pass
@@ -571,14 +580,15 @@ class RunnerTests(unittest.TestCase):
     def test_the_sudo_credential_travels_on_standard_input_only(self):
         self.assertEqual(self.rig.run().returncode, 0)
         root = [call for call in self.rig.calls if call["command"].startswith("/usr/bin/sudo -S -p '' sh -c ")]
-        self.assertEqual(len(root), 4)   # root rows: flips-over-copies-while-lit, pmset-defaults-no-override,
-        # lw-quiet-active-resumed-at-login and prexnu-stage-byte-handoff
+        self.assertEqual(len(root), 5)   # root rows: flips-over-copies-while-lit, pmset-defaults-no-override,
+        # lw-quiet-active-resumed-at-login, prexnu-stage-byte-handoff and npu-cdsp-fastrpc-serving
         self.assertTrue(all(call["stdin"] == CREDENTIAL + "\n" for call in root))
         self.assertTrue(any("log show --start" in call["command"] and "kern.boottime" in call["command"]
                             and "flip mode:" in call["command"] for call in root))
         self.assertTrue(any("/private/var/db/piano-userland/pmset-defaults" in call["command"] for call in root))
         self.assertTrue(any("launchctl print system/com.unixnu.piano-lw-quiet" in call["command"] for call in root))
         self.assertTrue(any("machdep.piano_sdam_survey" in call["command"] for call in root))
+        self.assertTrue(any("machdep.piano_fastrpc_state" in call["command"] for call in root))
         self.assertTrue(all(call["command"].endswith("echo \"REGRESS-RC=$?\"'") for call in root))
         self.assertTrue(all(call["stdin"] == "" for call in self.rig.calls if call not in root))
         self.assertTrue(all(CREDENTIAL not in call["command"] for call in self.rig.calls))   # never in argv
@@ -703,6 +713,8 @@ class ChecksFileTests(unittest.TestCase):
         "machdep.piano_wifi_ps": ("package/PianoWifi/PianoWifi.cpp", '"piano_wifi_ps"'),
         "machdep.piano_wifi_sae": ("package/PianoWifi/PianoWifi.cpp", '"piano_wifi_sae"'),
         "machdep.piano_wifi_sae_state": ("package/PianoWifi/PianoWifi.cpp", '"piano_wifi_sae_state"'),
+        "machdep.piano_fastrpc_state": ("package/PianoFastrpc/PianoFastrpc.cpp", '"piano_fastrpc_state"'),
+        "machdep.piano_cdsp_state": ("package/PianoCdsp/PianoCdsp.cpp", '"piano_cdsp_state"'),
     }
     # Stock XNU sysctls in the k27 tree.
     STOCK = {"hw.ncpu", "hw.activecpu", "kern.bootargs", "kern.uuid", "kern.boottime", "kern.bootsessionuuid"}
@@ -719,7 +731,8 @@ class ChecksFileTests(unittest.TestCase):
                        "aerial-hw-decode", "aerial-one-session", "boot-quiet-r1-not-disabled", "video-arena-kva",
                        "video-bring-up-no-quarantine",
                        "lock-screen-setting-untouched", "spotlight-flags-not-rewritten", "lw-quiet-active-resumed-at-login", "passd-owner-state-recorded",
-                       "installer-hold-ended", "wifi-menu-join-600-ping", "wifi-phy-report-he-80"):
+                       "installer-hold-ended", "wifi-menu-join-600-ping", "wifi-phy-report-he-80",
+                       "npu-cdsp-fastrpc-serving"):
             self.assertIn(wanted, ids)
 
     def test_the_attended_rows_are_never_owner_free(self):
@@ -744,6 +757,21 @@ class ChecksFileTests(unittest.TestCase):
                                "      PHY Mode: 802.11ax\n      Channel: 36 (5GHz, 20MHz)\n",
                                "      PHY Mode: 802.11n\n      Channel: 36 (5GHz, 80MHz)\n"):
             self.assertEqual(regress.grade(row, old_or_partial, 0)[0], "FAIL")
+
+    def test_npu_serving_row_passes_the_d1_form_and_fails_the_down_forms(self):
+        """The NPU read-back: the D1 2026-12-16 pad1 state lines pass; enabled=0, up=0 and a missing OID fail."""
+        row = next(check for check in self.checks if check.id == "npu-cdsp-fastrpc-serving")
+        self.assertTrue(row.root)   # the state OIDs are root-only; the runner strips the sudo and reads as root
+        self.assertEqual(regress.grade(row, FASTRPC_UP + "\n" + CDSP_UP + "\n", 0)[0], "PASS")
+        down_fastrpc = FASTRPC_UP.replace("enabled=1", "enabled=0").replace("up=1", "up=0")
+        self.assertEqual(regress.grade(row, down_fastrpc + "\n" + CDSP_UP + "\n", 0)[0], "FAIL")
+        self.assertEqual(regress.grade(row, FASTRPC_UP + "\n" + CDSP_UP.replace("up=1", "up=0") + "\n", 0)[0], "FAIL")
+        # a boot without the OIDs (the kexts off, or an older image): no state line at all
+        self.assertEqual(regress.grade(row, "", 0)[0], "FAIL")
+        self.assertEqual(regress.grade(row, "sysctl: unknown oid 'machdep.piano_fastrpc_state'\n"
+                                           "sysctl: unknown oid 'machdep.piano_cdsp_state'\n", 0)[0], "FAIL")
+        # the parked form (a shell still missing at stage 4) is the down state the row guards
+        self.assertEqual(regress.grade(row, FASTRPC_PARKED + "\n" + CDSP_UP + "\n", 0)[0], "FAIL")
 
     def test_the_audit_rows_name_the_removed_line_in_their_known_positive(self):
         """Each defaults-audit row's known-positive names the failure form it guards against."""
