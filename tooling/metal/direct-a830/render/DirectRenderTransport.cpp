@@ -418,7 +418,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
         flush_imports(chunk, false);
         __asm__ volatile("dmb oshst" ::: "memory");
         NativeAdrenoAbiSubmitReply result{};
-        IOReturn status;
+        IOReturn status = kIOReturnSuccess;
         try {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(wait_ns);
             do {
@@ -440,6 +440,10 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
             // A throwing transport may have already written a reply.
             if (!pending.commands && result.fence)
                 pending = {commands, RenderResidencyScope::current_, index};
+            // A refused submit never reached the GPU, so no job is in flight: keep
+            // the queue open and let only this frame fail.
+            if (pending.commands && !pending.fence && status != kIOReturnSuccess)
+                pending = {};
             if (pending.commands)
                 lose();
             throw;
@@ -485,13 +489,18 @@ IOReturn Device::wait_pending(PendingSubmission& retired, uint64_t timeout_ns)
         lose();
         throw;
     }
+    // kIOReturnNotResponding is the kext's device-lost answer: its reset dropped
+    // this job, so the fence is resolved with an error instead of staying
+    // unretired. The connection outlives the loss and the kext revives it, so
+    // latching the queue here would leave the caller unable to draw again.
+    const bool dropped = status == NativeAdrenoAbiFenceDiscarded || status == kIOReturnNotResponding;
     if (status == kIOReturnSuccess) {
         __asm__ volatile("dmb osh" ::: "memory");
         flush_imports(pending.commands->chunks[pending.chunk], true);
-    } else if (status != NativeAdrenoAbiFenceDiscarded && status != kIOReturnTimeout) {
+    } else if (!dropped && status != kIOReturnTimeout) {
         lose();
     }
-    if (status == kIOReturnSuccess || status == NativeAdrenoAbiFenceDiscarded)
+    if (status == kIOReturnSuccess || dropped)
         retired = std::exchange(pending, {});
     return status;
 }
