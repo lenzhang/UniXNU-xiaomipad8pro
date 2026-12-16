@@ -9,8 +9,13 @@
 # pipeline error, draws reach the engine), not the pixels.
 #
 # usage: test-ca-desktop-host.sh BUNDLE DIRECT-A830-BUILD OUTPUT-DIR [VARIANT ...]
-#   VARIANT: base (default set: base surf static noblur selectors), surf (IOSurface-backed windows), static (an unchanged frame: renders,
-#   draws nothing), noblur, selectors (every row of ws-stack-selectors.txt, the Metal selectors SkyLight's compositor and the rest of
+#   VARIANT: base (default set: base surf static noblur shapes shadow blur partial selectors), surf (IOSurface-backed windows), static (an unchanged frame: renders,
+#   draws nothing), noblur, shapes (the rounded primitives pad1 renders as polygons: a circle, a pill, a cornerCurve-continuous
+#   clipped image and bordered keyboard keys), shadow (shadow panels with and without a shadowPath, the two shadow paths CA takes),
+#   blur (the vibrancy material path: a CABackdropLayer with gaussianBlur and vibrancy keys under a sidebar, plus a
+#   backgroundFilters panel), partial (frame 1 renders whole, then a changed text sublayer re-renders its region alone through
+#   CARenderer's update rect — the partial-redraw path), selectors (every row of ws-stack-selectors.txt, the Metal selectors
+#   SkyLight's compositor and the rest of
 #   the WindowServer stack send, is a method of the Direct object itself: WindowServer's CompositorMetal is not CARenderer, and a
 #   selector the host scene never sends still ends WindowServer on the tablet).
 # Prints one line per variant and a final "CA-DESKTOP PASS" or "CA-DESKTOP FAIL <variant>: <first reason>"; exit 0 only on PASS.
@@ -27,7 +32,7 @@ build=$(cd "$2" && pwd)
 mkdir -p "$3"
 out=$(cd "$3" && pwd)
 shift 3
-[ "$#" -gt 0 ] || set -- base surf static noblur selectors
+[ "$#" -gt 0 ] || set -- base surf static noblur shapes shadow blur partial selectors
 direct="$root/tooling/metal/direct-a830"
 source="$(dirname "$build")/mesa"
 library="$bundle/Contents/MacOS/libpiano_a830_direct.dylib"
@@ -54,6 +59,10 @@ for variant; do
         surf) env_variant=(WSDRAG_SURFACES=1) ;;
         static) env_variant=(WSDRAG_STATIC=1) ;;
         noblur) env_variant=(WSDRAG_NOBLUR=1) ;;
+        shapes) env_variant=(WSDRAG_SHAPES=1) ;;
+        shadow) env_variant=(WSDRAG_SHADOW=1) ;;
+        blur) env_variant=(WSDRAG_BLUR=1) ;;
+        partial) env_variant=(WSDRAG_PARTIAL=1) ;;
         wallpaper) env_variant=(WSDRAG_WALLPAPER="${CA_DESKTOP_WALLPAPER:-/System/Library/Wallpapers/.default/DefaultAerial.jpg}") ;;
         selectors) env_variant=(WSDRAG_SELREQUIRE="$here/ws-stack-selectors.txt") ;;
         iosprobe) env_variant=(WSDRAG_IOSPROBE=1) ;;
@@ -124,7 +133,12 @@ for variant; do
     elif [ "$variant" != static ] && [ "${draws:-0}" = 0 ]; then reason="no draws reached the engine"
     fi
     pipelines=$(grep -c '^census [0-9]* pipeline ' "$log")
-    echo "$variant: rc=$rc unsupported=$unsupported command_buffer_errors=${cberr:-?} pipeline_errors=${plerr:-?} ca_errors=$caerr engine_draws=${draws:-0} pipelines=$pipelines ${reason:+FAIL $reason}"
+    # The distinct Metal function names Core Animation used: vertex/fragment names from its pipeline descriptors,
+    # functions it loaded by name, and compute functions — so the REAs can see which shaders each primitive hits.
+    fns=$( { sed -n 's/^census [0-9]* pipeline vs=\([^ ]*\) fs=\([^ ]*\).*/\1\n\2/p' "$log";
+             sed -n 's/^census [0-9]* function [^ ]* \(.*\)/\1/p' "$log";
+             sed -n 's/^census [0-9]* compute-pipeline \(.*\)/\1/p' "$log"; } | sort -u | grep -c . )
+    echo "$variant: rc=$rc unsupported=$unsupported command_buffer_errors=${cberr:-?} pipeline_errors=${plerr:-?} ca_errors=$caerr engine_draws=${draws:-0} pipelines=$pipelines metal_functions=$fns ${reason:+FAIL $reason}"
     echo "formats-unsupported:$formats"
     echo "iosurface-formats-refused:$iosurface_formats"
     [ -z "$reason" ] || [ -n "$first_fail" ] || first_fail="$variant: $reason"
