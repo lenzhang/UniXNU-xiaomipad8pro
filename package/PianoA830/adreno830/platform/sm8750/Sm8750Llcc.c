@@ -492,9 +492,13 @@ static Sm8750LlccCpussResult cpuss_enable(const Sm8750LlccIo *io, Sm8750LlccCpus
         return Sm8750LlccCpussMismatch;
 
     const uint32_t trp = state->trp_status & StateMask;
+    /* llcc-cpuss-wrs-off (S44, 2026-12-16): the slice is activated (Linux sm8750_data) but its write-allocate bit stays OFF.
+     * pad1's S43 A/B on one boot (s43-llcc-ab-pad1-20261216-0827): WRS_EN 0x202 (CPUSS bit on, the Linux word) gave Geekbench
+     * MC 6613 / Photo Editor MC 1774; 0x200 (CPUSS bit off) gave MC 7121 / Photo Editor MC 3098, the pre-LLCC level. The
+     * runtime setter (Sm8750LlccSetCpussWrs) still switches it on. */
     if (trp & Sm8750LlccStatusActive) {
         const uint32_t before = state->wrs;
-        if (cpuss_update_bit(io, Sm8750LlccWrsEn, CpussBit, &state->wrs))
+        if (cpuss_update_bit(io, Sm8750LlccWrsEn, 0, &state->wrs))
             return Sm8750LlccCpussMismatch;
         if (log)
             log("llcc-cpuss firmware-active wrs=0x%08x->0x%08x\n", before, state->wrs);
@@ -508,7 +512,7 @@ static Sm8750LlccCpussResult cpuss_enable(const Sm8750LlccIo *io, Sm8750LlccCpus
     for (unsigned i = 0; i < sizeof(attr) / sizeof(attr[0]); i++)
         if (cpuss_write_checked(io, attr_bases[i] + Sm8750LlccAttrStride * Cpuss, attr[i], &state->attr[i]))
             return Sm8750LlccCpussMismatch;
-    if (cpuss_update_bit(io, Sm8750LlccWrsEn, CpussBit, &state->wrs) ||
+    if (cpuss_update_bit(io, Sm8750LlccWrsEn, 0, &state->wrs) ||   /* llcc-cpuss-wrs-off: write-allocate off */
         cpuss_update_bit(io, Sm8750LlccWrsCacheableEn, 0, &cacheable))
         return Sm8750LlccCpussMismatch;
     for (unsigned i = 0; i < sizeof(algo) / sizeof(algo[0]); i++) {

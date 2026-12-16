@@ -433,14 +433,14 @@ static void test_cpuss(void)
             g.algo[b][i] = other | cpuss_bit;
     }
     Sm8750LlccEnableCpuss(&io, &state, record_cpuss_log);
-    CHECK(state.result == Sm8750LlccCpussOk && state.trp_status == 1 && state.wrs == (other | cpuss_bit) && state.algo == 0,
-          "activated state");
+    CHECK(state.result == Sm8750LlccCpussOk && state.trp_status == 1 && state.wrs == other && state.algo == 0,
+          "activated state, CPUSS write-allocate off");
     CHECK(cpuss_lines == 3 && !strcmp(cpuss_log[1], "llcc-cpuss PRE trp_status=0x00000002 attr0=0x000000aa "
           "attr1=0x00000000 attr2=0x00000000 attr3=0x00000000 wrs=0x00001200 algo=0x000000ff\n") &&
-          !strcmp(cpuss_log[2], "llcc-cpuss POST trp_status=0x00000001 wrs=0x00001202 result=ok\n"), "exact boot evidence");
+          !strcmp(cpuss_log[2], "llcc-cpuss POST trp_status=0x00000001 wrs=0x00001200 result=ok\n"), "exact boot evidence");
     static const uint32_t writes[][2] = {
         {0x41040, 0}, {0x41048, 0xffffffffu}, {0x41050, 0x1000}, {0x41054, 0x5000},
-        {0x42080, 0x1202}, {0x42088, 0x1200},
+        {0x42088, 0x1200},   /* WRS_EN already has the CPUSS bit clear: no write */
         {0x42008, 0x1200}, {0x42010, 0x1200}, {0x42018, 0x1200}, {0x42020, 0x1200},
         {0x42028, 0x1200}, {0x42030, 0x1200}, {0x42038, 0x1200}, {0x42040, 0x0200},
         {0x1000, 3}, {0x1000, 2}, {0x1008, 1},
@@ -461,7 +461,7 @@ static void test_cpuss(void)
     /* Use the same WRS setter as the sysctl. A GPU change since boot must survive the RMW. */
     for (unsigned b = 0; b < Banks; b++)
         g.wrs[b][0] |= 1u << 11;
-    for (int enable = 0; enable <= 1; enable++) {
+    for (int enable = 1; enable >= 0; enable--) {
         g.count = 0;
         const uint32_t before = g.wrs[0][0];
         CHECK(Sm8750LlccSetCpussWrs(&io, &state, enable) == Sm8750LlccOk && g.count == 3 &&
@@ -472,7 +472,7 @@ static void test_cpuss(void)
               "only CPUSS WRS bit changed");
     }
     g.count = 0;
-    CHECK(Sm8750LlccSetCpussWrs(&io, &state, 1) == Sm8750LlccOk && g.count == 1, "idempotent runtime write");
+    CHECK(Sm8750LlccSetCpussWrs(&io, &state, 0) == Sm8750LlccOk && g.count == 1, "idempotent runtime write");
     CHECK(Sm8750LlccSetCpussWrs(&io, &state, 2) == Sm8750LlccArgument && g.count == 1, "invalid runtime value");
 
     for (unsigned enabled = 0; enabled <= 1; enabled++) {
@@ -487,13 +487,13 @@ static void test_cpuss(void)
         Sm8750LlccEnableCpuss(&io, &state, record_cpuss_log);
         CHECK(state.result == Sm8750LlccCpussFirmwareActive && state.attr[0] == 19 && state.algo == 0x80 && cpuss_lines == 4,
               "firmware state preserved");
-        CHECK(!strcmp(cpuss_log[2], enabled ? "llcc-cpuss firmware-active wrs=0x00001202->0x00001202\n" :
-              "llcc-cpuss firmware-active wrs=0x00001200->0x00001202\n") &&
-              !strcmp(cpuss_log[3], "llcc-cpuss POST trp_status=0x00000001 wrs=0x00001202 result=firmware-active\n"),
+        CHECK(!strcmp(cpuss_log[2], enabled ? "llcc-cpuss firmware-active wrs=0x00001202->0x00001200\n" :
+              "llcc-cpuss firmware-active wrs=0x00001200->0x00001200\n") &&
+              !strcmp(cpuss_log[3], "llcc-cpuss POST trp_status=0x00000001 wrs=0x00001200 result=firmware-active\n"),
               "firmware evidence");
         for (unsigned i = 0; i < g.count; i++)
-            CHECK(!g.log[i].write || (g.log[i].offset == 0x42080 && g.log[i].value == (other | cpuss_bit)), "firmware WRS only");
-        CHECK(writes_to(0x42080) == 1 - enabled && g.delays == 0, "firmware activation untouched");
+            CHECK(!g.log[i].write || (g.log[i].offset == 0x42080 && g.log[i].value == other), "firmware WRS only");
+        CHECK(writes_to(0x42080) == enabled && g.delays == 0, "firmware activation untouched");
     }
 
     reset_model();
@@ -501,7 +501,7 @@ static void test_cpuss(void)
     g.timeout_slice = 1;
     Sm8750LlccEnableCpuss(&io, &state, record_cpuss_log);
     CHECK(state.result == Sm8750LlccCpussTimeout && g.delays == Sm8750LlccPollUs && writes_to(0x1000) == 2 && !writes_to(0x1008) &&
-          cpuss_lines == 3 && !strcmp(cpuss_log[2], "llcc-cpuss POST trp_status=0x00000001 wrs=0x00000002 result=timeout\n"),
+          cpuss_lines == 3 && !strcmp(cpuss_log[2], "llcc-cpuss POST trp_status=0x00000001 wrs=0x00000000 result=timeout\n"),
           "timeout logged once without a retry");
     g.count = 0;
     CHECK(Sm8750LlccSetCpussWrs(&io, &state, 0) == Sm8750LlccPolicy && g.count == 0, "runtime waits for proven activation");
