@@ -93,6 +93,57 @@ the host control prints `ane, gpu, cpu`), the plan's support and preferred lines
 and `gpu inferences/s`, `fastrpc state` with `up=1`, and `htp roundtrip/s`. B1 (audio and sensor),
 B2 (PAS and GLINK) and B3 (calculator) pass on the same boot.
 
+### D1 vision: do Apple's Vision features still work, and how fast
+
+The owner question of 2026-12-16: with no Apple Neural Engine, do subject lift, Live Text, image
+classification and person segmentation still work, and at what speed. The same probe answers it in a
+`vision` mode; the pad command is the same binary pushed over ssh:
+
+    npu-coreml-probe vision [--image PATH] [--vision-runs 5]
+
+With no `--image` the probe synthesises the test image at run time (Core Graphics / Core Text): a
+1600x1200 light background, three lines of large dark text ("PIANO VISION PROBE", "LIVE TEXT SECOND
+LINE", "LIVE TEXT THIRD LINE") and one solid dark disc. Nothing is downloaded and no photo of a real
+person is involved. The owner can pass a real photo with `--image PATH` instead; then the content
+checks (the Live Text strings and the person note) judge that photo instead of the synthetic one.
+
+What each line means:
+
+- `compute devices = ...` - the Core ML device list, the D1 root-cause line (`cpu, gpu` on the pad
+  means the neural-engine registry is empty for this identity).
+- `image = ...` - the input the requests ran on: the path given, or `synthetic 1600x1200 (...)`.
+- `vision <name> devices[<stage>] = ...` - the compute devices Vision supports for that request at
+  that compute stage (the stage names are Vision's own, e.g. `VNComputeStageMain`). This is the line
+  that shows whether Vision lists a neural engine on this identity: the host control lists `ane` for
+  every request except text-fast, which lists only `cpu`; on the pad expect no `ane` anywhere.
+  `unavailable (...)` means the request does not expose its devices at all.
+- `vision <name> = works|fails, ...` - the request on the default device choice: the result count
+  (`instances` + `mask` for foreground-mask, `observations` for text, `classifications` for classify,
+  `mask` for person segmentation), then `first` (the warm-up run, which pays the model load - part of
+  what the owner experiences), `median` and `max` of `runs` timed runs. On `fails`, the error domain,
+  code and description follow.
+- `vision <name> [cpu]` / `[gpu]` - the same request forced onto that device.
+  `unavailable (<device> not supported on stage <stage>)` means the API does not offer that device
+  for the request - on the host control, foreground-mask offers no CPU and text-fast offers no GPU.
+- `vision text-* strings = ...` and `match = ...` - what Live Text read back and whether it matches
+  the drawn lines (`yes` / `partial` / `no`).
+- `vision person-* note = ...` - printed only with the synthetic image, which has no person: the mask
+  content is not judged, but the latency is real. With `--image`, the owner judges the mask content.
+
+Names: `foreground-mask` (VNGenerateForegroundInstanceMaskRequest), `text-accurate` and `text-fast`
+(VNRecognizeTextRequest at the two recognition levels), `classify` (VNClassifyImageRequest),
+`person-balanced` and `person-accurate` (VNGeneratePersonSegmentationRequest at the two quality
+levels). Every run gets a fresh request handler: a reused handler answers later performs from cached
+observations, whose sub-millisecond "latencies" would measure nothing.
+
+Host control (an M5 Pro Mac, a working ANE identity, 2026-12-16, synthetic image, 5 runs): every
+request `works`; Live Text read all three drawn lines at both levels (`match = yes`);
+foreground-mask found 1 instance (512x512 mask); classify returned 1303 classifications; the person
+masks were produced but not judged. Medians in ms (default / forced cpu / forced gpu):
+foreground-mask 12.5 / - / 19.9; text-accurate 137.3 / 99.3 / 131.4; text-fast 20.3 / 18.5 / -;
+classify 24.7 / 76.3 / 23.6; person-balanced 17.0 / 100.2 / 48.0; person-accurate 41.3 / 719.6 /
+41.7. The pad run is the measurement: the same lines, with no `ane` in any devices list.
+
 ### PAS completes and ready times out
 
 The piano boot DT and the SM8750 Linux DTSI list CDSP SMP2P items `<94 432>`
