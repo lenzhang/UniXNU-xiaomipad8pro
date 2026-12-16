@@ -42,8 +42,10 @@ extern "C" volatile uint64_t native_adreno_wire_stats[6];
 enum : size_t {NativeAdrenoChunkBytes=size_t(64)<<10,NativeAdrenoChunkBudgetBytes=size_t(256)<<20,
                NativeAdrenoChunkMaxBoBytes=size_t(32)<<20};
 extern "C" volatile uint64_t native_adreno_chunk_stats[5];
-/* Live bytes of chunked backing counted against the budget: added on a successful allocateChunks, taken back when the BO's chunks
- * are given back (NativeAdrenoMemory.cpp releaseChunks); a quarantined BO's chunks stay retained and stay counted. */
+/* Live bytes of chunked backing counted against the budget: RESERVED with a compare/exchange at admission, before the first chunk
+ * is taken (allocateChunks), so concurrent BoAlloc calls cannot all pass one read of the total and overshoot the budget; taken back
+ * exactly once when the BO's chunks are given back or a failure unwinds them (NativeAdrenoMemory.cpp releaseChunks); a quarantined
+ * BO's chunks stay retained and stay counted (still wired). */
 extern "C" volatile uint64_t native_adreno_chunk_live;
 /* UniXNU-piano (2026-12-08, memory policy A1): every CLIENT BO's named entries are charged to the client's task at BoAlloc with
  * IOMemoryDescriptor::setOwnership(task, kIOMemoryLedgerTagGraphics, VM_LEDGER_FLAG_FROM_KERNEL), so their pages count in that task's
@@ -182,8 +184,10 @@ class NativeAdrenoMemory final {
     IOBufferMemoryDescriptor **chunks_=nullptr;
     uint32_t chunk_count_=0;
     bool chunked_=false;
-    /* The bytes this BO's chunks put into native_adreno_chunk_live (0 until the wiring succeeded, and again once they are given
-     * back), so the budget's bookkeeping cannot double-count or double-release a BO that failed or was quarantined. */
+    /* The bytes this BO reserved against native_adreno_chunk_live at admission (a compare/exchange before the first chunk is
+     * taken), 0 when nothing is held; releaseChunks() takes them back exactly once on a failure that returns the backing or on
+     * the final release, and a quarantined BO keeps them (its chunks stay wired). The reservation is what a successful BO keeps
+     * instead of adding again, so the budget cannot double-count or double-release a BO. */
     size_t chunk_counted_bytes_=0;
     IOReturn allocateChunks(size_t bytes,uint64_t limit,unsigned count,bool wc,const uint32_t *cancel);
     void releaseChunks();

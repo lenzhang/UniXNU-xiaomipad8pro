@@ -1077,9 +1077,10 @@ void NativeAdrenoMemory::releaseChunks()
     if(multi_) {multi_->release();multi_=nullptr;}
     for(uint32_t i=0;i<chunk_count_;++i)if(chunks_[i])chunks_[i]->release();
     if(chunks_)IODelete(chunks_,IOBufferMemoryDescriptor *,chunk_count_);
-    /* the budget's bookkeeping (review P1): the bytes leave the live total once the chunks are given back. A BO whose wiring never
-     * succeeded never entered it (chunk_counted_bytes_ is 0 here), and a BO quarantined in release() does not reach this path -
-     * its chunks stay wired and stay counted, so no path can decrement twice. */
+    /* the budget's bookkeeping (review P1): the reservation made at admission leaves the live total exactly once here - whether
+     * the BO failed before its wiring succeeded (every failure path calls this) or wired and is now being released. A BO
+     * quarantined in release() does not reach this path: its chunks stay wired and stay counted, so no path decrements twice
+     * (chunk_counted_bytes_ is 0 once taken back). */
     if(chunk_counted_bytes_) {
         __atomic_fetch_sub(&native_adreno_chunk_live,chunk_counted_bytes_,__ATOMIC_RELAXED);
         chunk_counted_bytes_=0;
@@ -1096,10 +1097,11 @@ IOReturn NativeAdrenoMemory::allocateChunked(size_t bytes,unsigned bits,size_t b
     /* The bound (review P1): the ceiling keeps a BO from asking for one contiguous allocation per 64 KiB (16,384 of them for a
      * 1 GiB BO), the budget from letting kernel-wired bytes that no ledger, footprint or jetsam can see grow without limit.
      * Both are the fallback to the page list, never a refusal: the user client retries with allocateUser, which memory policy A1
-     * charges. Concurrent allocations can both pass the read, so the budget is a soft bound, overshot by one BO at most. */
-    const uint64_t live=__atomic_load_n(&native_adreno_chunk_live,__ATOMIC_RELAXED);
-    if(bytes>NativeAdrenoChunkMaxBoBytes || bytes+live>NativeAdrenoChunkBudgetBytes) {
-        __atomic_fetch_add(&native_adreno_chunk_stats[4],1u,__ATOMIC_RELAXED);   /* the bound turned it away */
+     * charges. The per-BO ceiling is a plain check; the shared budget is RESERVED with a compare/exchange inside allocateChunks
+     * before the first chunk is taken, so concurrent BoAlloc calls (NativeAdrenoPublish.cpp serializes per connection only, with
+     * no global allocation lock) cannot all pass one read of the live total and leave far more wired backing than the budget. */
+    if(bytes>NativeAdrenoChunkMaxBoBytes) {
+        __atomic_fetch_add(&native_adreno_chunk_stats[4],1u,__ATOMIC_RELAXED);   /* the per-BO ceiling turned it away */
         failure_={"chunks",kIOReturnNoMemory};
         return kIOReturnNoMemory;
     }
@@ -1111,8 +1113,27 @@ IOReturn NativeAdrenoMemory::allocateChunks(size_t bytes,uint64_t limit,unsigned
     const uint64_t p0bClock=NativeAdrenoP0bNow();
     failure_={"chunks",kIOReturnNoMemory};
     if(!bytes || (bytes&4095) || !count || bytes>count*NativeAdrenoChunkBytes)return kIOReturnBadArgument;
+    /* Reserve the bytes against the shared budget before the first chunk (and before the chunk-pointer array): a
+     * compare/exchange loop, so concurrent admissions cannot all pass one read of the live total and overshoot the budget.
+     * The reservation is recorded in the BO (chunk_counted_bytes_); every failure or cancellation below that returns the backing
+     * unwinds it exactly once (releaseChunks), a quarantined BO keeps it (its chunks stay wired), and a successful BO keeps it
+     * instead of adding again - release() subtracts it once. A request that cannot reserve is the bound turning it away: the
+     * page-list fallback, never a refusal. */
+    uint64_t live=__atomic_load_n(&native_adreno_chunk_live,__ATOMIC_RELAXED);
+    bool reserved=false;
+    while(!reserved) {
+        if(bytes+live>NativeAdrenoChunkBudgetBytes)break;   /* no room: the budget turned it away */
+        reserved=__atomic_compare_exchange_n(&native_adreno_chunk_live,&live,live+bytes,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
+    }
+    if(!reserved) {
+        __atomic_fetch_add(&native_adreno_chunk_stats[4],1u,__ATOMIC_RELAXED);
+        failure_={"chunks",kIOReturnNoMemory};
+        return kIOReturnNoMemory;
+    }
+    chunk_counted_bytes_=bytes;   /* reserved against the budget; unwound exactly once below, or kept to release() */
     chunks_=IONew(IOBufferMemoryDescriptor *,count);
-    if(!chunks_)return kIOReturnNoMemory;
+    /* the chunk-pointer array could not be had: no chunk was taken, so give the reservation straight back */
+    if(!chunks_) {releaseChunks();return kIOReturnNoMemory;}
     for(unsigned i=0;i<count;++i)chunks_[i]=nullptr;
     chunk_count_=count;chunked_=true;
     IOOptionBits options=static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryMapperNone)|
@@ -1187,10 +1208,9 @@ IOReturn NativeAdrenoMemory::allocateChunks(size_t bytes,uint64_t limit,unsigned
 #endif
     if(status) {failure_.status=status;(void)release();return status;}
     failure_={};
-    /* the budget's bookkeeping (review P1): only a BO whose wiring succeeded puts its bytes into the live total, and only those
-     * bytes come back - a BO that failed or was quarantined before this point never entered it */
-    chunk_counted_bytes_=bytes;
-    __atomic_fetch_add(&native_adreno_chunk_live,bytes,__ATOMIC_RELAXED);
+    /* the budget's bookkeeping (review P1): the bytes were reserved against the live total before the first chunk was taken
+     * (above), so a BO that wired successfully keeps that reservation and adds nothing here - only releaseChunks() ever takes
+     * them back, exactly once, and a BO that failed or was quarantined before this point has already unwound or keeps them. */
     __atomic_fetch_add(&native_adreno_chunk_stats[0],1u,__ATOMIC_RELAXED);
     __atomic_fetch_add(&native_adreno_chunk_stats[1],count,__ATOMIC_RELAXED);
     return kIOReturnSuccess;
