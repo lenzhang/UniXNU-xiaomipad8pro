@@ -1,0 +1,190 @@
+--- a/crates/metal2vulkan-air/src/error.rs
++++ b/crates/metal2vulkan-air/src/error.rs
+@@ -667,6 +667,8 @@
+     /// The symbol the refused construct names, for diagnostics only: an unknown intrinsic, or the
+     /// callee of a call that needs linking. Opaque like every [`DiagName`].
+     pub symbol: Option<DiagName>,
++    /// A stable diagnostic reason retained when a more precise call site replaces the location.
++    pub reason: Option<&'static str>,
+ }
+ 
+ impl Unsupported {
+@@ -676,13 +678,32 @@
+             feature,
+             location: None,
+             symbol: None,
++            reason: None,
+         }
+     }
+ 
+     /// Attach the input location.
+     pub fn at(mut self, location: Location) -> Unsupported {
+         self.location = Some(location);
+         self
++    }
++
++    /// Attach a stable diagnostic reason.
++    pub fn with_reason(mut self, reason: &'static str) -> Unsupported {
++        self.reason = Some(reason);
++        self
++    }
++
++    /// Relocate the refusal, retaining its original metadata key as the diagnostic reason.
++    pub fn at_preserving_reason(mut self, location: Location) -> Unsupported {
++        if self.reason.is_none() {
++            self.reason = self
++                .location
++                .as_ref()
++                .and_then(Location::in_metadata)
++                .and_then(|(_, _, key)| key);
++        }
++        self.at(location)
+     }
+ 
+     /// Name the symbol the refused construct names (diagnostics only).
+@@ -701,6 +722,9 @@
+         if let Some(at) = &self.location {
+             write!(f, " at {at}")?;
+         }
++        if let Some(reason) = self.reason {
++            write!(f, "; reason: {reason}")?;
++        }
+         Ok(())
+     }
+ }
+--- a/crates/metal2vulkan-air/src/canon/mod.rs
++++ b/crates/metal2vulkan-air/src/canon/mod.rs
+@@ -1293,6 +1293,7 @@
+                         None => match stubs.import_refusal(Item::Func(f), symbol(f)) {
+                             Some(e) => Err(e),
+                             None => Ok(Unsupported::not_implemented(Feature::Linking)
++                                .with_reason("link.not_found")
+                                 .naming(diag(symbol(f)))),
+                         },
+                     }
+@@ -1370,7 +1371,7 @@
+                     }
+                 }
+             };
+-            return Err(refusal.at(at).into());
++            return Err(refusal.at_preserving_reason(at).into());
+         }
+     }
+     Ok(())
+--- a/crates/metal2vulkan/src/error/mod.rs
++++ b/crates/metal2vulkan/src/error/mod.rs
+@@ -220,12 +220,14 @@
+             feature,
+             location,
+             symbol,
++            reason,
+         } = u;
+         Unsupported {
+             feature: feature.into(),
+             needs: Needs::NotImplemented,
+             location,
+             symbol,
++            reason,
+         }
+     }
+ }
+@@ -335,6 +337,8 @@
+     /// callee of a call that needs linking, or the pixel format a refused texture, view or copy
+     /// holds ([`naming_format`](Self::naming_format)). Opaque like every [`DiagName`].
+     pub symbol: Option<DiagName>,
++    /// A stable diagnostic reason retained when a more precise call site replaces the location.
++    pub reason: Option<&'static str>,
+ }
+ 
+ impl Unsupported {
+@@ -345,6 +349,7 @@
+             needs: Needs::NotImplemented,
+             location: None,
+             symbol: None,
++            reason: None,
+         }
+     }
+ 
+@@ -355,6 +360,7 @@
+             needs: Needs::NotRepresentable,
+             location: None,
+             symbol: None,
++            reason: None,
+         }
+     }
+ 
+@@ -365,6 +371,7 @@
+             needs: Needs::DriverDefect(defect),
+             location: None,
+             symbol: None,
++            reason: None,
+         }
+     }
+ 
+@@ -376,6 +383,7 @@
+             needs: Needs::RuntimeDriverDefect(defect),
+             location: None,
+             symbol: None,
++            reason: None,
+         }
+     }
+ 
+@@ -387,6 +395,7 @@
+             needs: Needs::MetalGpuFamily(family),
+             location: None,
+             symbol: None,
++            reason: None,
+         }
+     }
+ 
+@@ -398,6 +407,7 @@
+             needs: Needs::DeviceCapability(capability),
+             location: None,
+             symbol: None,
++            reason: None,
+         }
+     }
+ 
+@@ -408,6 +418,7 @@
+             needs: Needs::AnyOf(alternatives),
+             location: None,
+             symbol: None,
++            reason: None,
+         }
+     }
+ 
+@@ -477,6 +488,9 @@
+         if let Some(at) = &self.location {
+             write!(f, " at {at}")?;
+         }
++        if let Some(reason) = self.reason {
++            write!(f, "; reason: {reason}")?;
++        }
+         Ok(())
+     }
+ }
+--- a/crates/metal2vulkan/src/error/tests.rs
++++ b/crates/metal2vulkan/src/error/tests.rs
+@@ -336,4 +336,22 @@
+         assert_eq!(mapped, product);
+         assert_eq!(mapped.retry() == Retry::Later, transient, "{mapped:?}");
+     }
+ }
++
++/// The diagnostic reason survives the AIR-to-translator conversion used by pipeline logs.
++#[test]
++fn air_unsupported_reason_is_preserved() {
++    let at = Location::function(DiagName::new("custom_effect_fragment"), Some(4), Some(5));
++    let air = crate::air::error::Unsupported::not_implemented(crate::air::error::Feature::Linking)
++        .with_reason("air.signature")
++        .naming(DiagName::new("custom_fn"))
++        .at(at.clone());
++    let u = Unsupported::from(air);
++    assert_eq!(u.location, Some(at));
++    assert_eq!(u.reason, Some("air.signature"));
++    assert!(
++        format!("{u:?}").contains("reason: Some(\"air.signature\")"),
++        "{u:?}"
++    );
++    assert!(format!("{u}").contains("; reason: air.signature"), "{u}");
++}

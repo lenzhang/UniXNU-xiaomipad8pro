@@ -49,6 +49,13 @@ patches=(
   "$here/air/0035-translator-bless-golden-hashes-after-raster-order-and-loop-unroll.patch"
   "$here/air/0036-translator-Test-bases-count-includes-bitreverse.patch"
   "$here/air/0037-translator-Test-inputs-encoding-strips-unattached-reads.patch"
+  # S47 01-fix-m2v-air-e0609-next-1216: port of the lineage's
+  # stitching-link-diagnostics-c179.patch (the RETIRED pending row): stitching-link-tests-installed's
+  # assert_call_refusal reads the `reason` field, so the field must exist before the air test target
+  # builds (else stitching_tests.rs:174 fails with E0609). Contextual hunks, identical +/- content;
+  # verified applying on the 0030-0034 stack. The unlanded port-later branch carries the same rebase
+  # as its air/0040 -- a land run keeps exactly one.
+  "$here/air/0041-stitching-link-diagnostics-c179.patch"
   # S47 01-fix-lineage-test-hunks-1216: 0010's test companion. The fork recipe git-am's 0010 and
   # 0011 together; the Direct line carried only the behaviour patch, leaving the two canon tests
   # expecting the typed FunctionConstantIndex error the `continue` replaced.
