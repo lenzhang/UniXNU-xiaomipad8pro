@@ -590,11 +590,13 @@ DirectShaderCache::Options DirectShaderCache::user_options(bool render)
         // A process that cannot use the configured directory - a daemon whose
         // cache folder belongs to another user - takes the first private
         // per-user tree it can write, instead of losing the cache to memory.
-        path = detail::usable_cache_directory(
-            std::filesystem::path(base.data()) / cache_directory_name, render);
+        const std::filesystem::path configured = std::filesystem::path(base.data()) / cache_directory_name;
+        path = detail::usable_cache_directory(configured, render);
         if (path.empty())
             return options;
-        path /= render ? "render" : "compute";
+        // A fallback already names the render/compute tree; only the configured root needs it.
+        if (path == configured)
+            path /= render ? "render" : "compute";
 #endif
     }
     path = private_directory(std::move(path));
