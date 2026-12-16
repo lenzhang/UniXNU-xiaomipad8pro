@@ -49,8 +49,8 @@ void parse_trigger(const std::string& path, int& frames, std::string& match)
     if (!file)
         return;
     std::array<char, kTriggerReadLimit> bytes{};
-    const auto count = file.readsome(bytes.data(), bytes.size());
-    std::string_view text(bytes.data(), size_t(count));
+    file.read(bytes.data(), bytes.size());
+    std::string_view text(bytes.data(), size_t(file.gcount()));
     size_t at = 0;
     while (at < text.size())
     {
