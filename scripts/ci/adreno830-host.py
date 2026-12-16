@@ -31,8 +31,9 @@ def main():
             sys.exit(f'{name}: expected {pins[name]["commit"]}, got {head}')
 
     # The paged builder is part of PianoA830 and extends the pinned SMMU kit. The live builder is the pinned source with
-    # Piano's per-leaf walk (package/PianoA830/UPSTREAM), staged so the suite tests the file the kext builds.
-    for name in ('ArmSmmu4KPaged.c', 'ArmSmmu4KPaged.h', 'ArmSmmu4KLive.c'):
+    # Piano's per-leaf walk (package/PianoA830/UPSTREAM), staged so the suite tests the file the kext builds. The static builder
+    # and the audit stage too: the contiguous hint lives in ArmSmmu4K.h, and test_pagedvm compares the two builders leaf for leaf.
+    for name in ('ArmSmmu4K.h', 'ArmSmmu4K.c', 'ArmSmmu4KAudit.c', 'ArmSmmu4KPaged.c', 'ArmSmmu4KPaged.h', 'ArmSmmu4KLive.c'):
         shutil.copyfile(PACKAGE / 'kits/ArmSmmu4K' / name, kits / 'ArmSmmu4K' / name)
 
     # Use synthetic firmware in the individual tests as well as in the suite runner.
