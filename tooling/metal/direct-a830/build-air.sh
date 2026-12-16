@@ -25,6 +25,7 @@ patches=(
   "$lineage/bridge-0012-srgb-extended-range-blend-rounded-model.patch"
   "$lineage/fork-0015-unattached-color-reads.patch"
   "$lineage/bridge-0004-fold-constant-global-field-loads.patch"
+  "$lineage/macos-0002-lowering-access.patch"
   "$here/air/0012-translator-Keep-fallback-function-constants-undefined.patch"
   "$here/air/0013-translator-loop-unroll-request-to-OpLoopMerge.patch"
   "$lineage/air-buffer-table-vector-offsets-installed.patch"
@@ -51,11 +52,14 @@ if [ ! -f "$out/translator/Cargo.toml" ] ||
   sed -e "s|^ /// Above this many possible slots, use the existing whole-cell analysis\\.$| /// The store size of a pointer (the AIR datalayout's \`p:64\`).|" \
       -e 's/^ const MAX_BOUNDED_SLOTS: u64 = 32;$/ const POINTER_BYTES: i64 = 8;/' "${patches[1]}" |
     /usr/bin/patch -s -f -F 0 -V never -r /dev/null -d "$stage" -p1
-  # Direct links the AIR compiler without the Vulkan runtime. The last patch's
-  # cache hunk is anchored to the installed compiler's later semantics version.
+  # Direct links the AIR compiler without the Vulkan runtime. A lineage patch's
+  # cache hunk is anchored to the installed compiler's semantics version (git
+  # takes the first pattern that matches, so the exclude precedes the includes)
+  # and the closing sed below sets the Direct line's version.
   git -C "$stage" init -q
   for ((i = 2; i < ${#patches[@]} - 1; ++i)); do
-    git -C "$stage" apply --include='crates/metal2vulkan/**' --include='crates/metal2vulkan-air/**' "${patches[i]}"
+    git -C "$stage" apply --exclude='crates/metal2vulkan/src/cache/mod.rs' \
+      --include='crates/metal2vulkan/**' --include='crates/metal2vulkan-air/**' "${patches[i]}"
   done
   git -C "$stage" apply --exclude='crates/metal2vulkan/src/cache/mod.rs' "${patches[i]}"
   git -C "$stage" apply "$standalone_patch"
