@@ -627,6 +627,54 @@ static void parkSyncFailure()
     scrap();
 }
 
+/* UniXNU-piano (perf lane B2b): a Direct BO backed by contiguous 64 KiB chunks maps as hinted runs - every leaf of a 64 KiB block
+ * carries the contiguous hint (one TLB entry for 16 leaves), the unmap takes the whole block and invalidates all 32 pages, and a BO
+ * below 64 KiB keeps plain leaves with nothing counted. */
+static void chunkedHintRuns()
+{
+    Paged p;
+    fixture.mode=Contiguous;   /* the table chunks contiguous, as the programmer's own backing */
+    CHECK(up(p,config())==kIOReturnSuccess);
+    NativeAdrenoMemory bo;
+    /* The double hands out the physicals it is told, ignoring the mask; rounding the counter up to a 64 KiB block is what the
+     * driver's align mask asks of the tablet's allocator. */
+    fixture.next_physical=(fixture.next_physical+ArmSmmu4KHintBytes-1)&~(ArmSmmu4KHintBytes-1);
+    CHECK(!bo.allocateChunked(128*1024,40,128*1024,true));
+    OK(bo.chunked() && bo.chunkCount()==2 && bo.spanCount()==2 && bo.spans()[0].bytes==65536 &&
+       !(bo.spans()[0].physical&(ArmSmmu4KHintBytes-1)) && !(bo.spans()[1].physical&(ArmSmmu4KHintBytes-1)));
+    const uint64_t iova=UINT64_C(0x100000000);
+    const NativeAdrenoVmPagedStats before=stats(p.vm);
+    uint64_t h=0;
+    CHECK(clientMap(p.vm,&bo,iova,3,&h,true)==kIOReturnSuccess && h);
+    const NativeAdrenoVmPagedStats after=stats(p.vm);
+    OK(after.hint_runs==before.hint_runs+2 && after.hint_fallbacks==before.hint_fallbacks && after.leaves==before.leaves+32);
+    const ArmSmmu4KPagedAttrs attrs={3,0,2};
+    bool hinted=true;
+    for(size_t i=0;i<32;++i) {
+        const uint64_t physical=bo.spans()[i/16].physical+(i%16)*4096;
+        hinted=hinted && p.vm.pagedLeaf(iova+i*4096)==(ArmSmmu4KPagedLeaf(&attrs,physical)|ArmSmmu4KContiguous);
+    }
+    OK(hinted && p.vm.pagedLeaf(iova+32*4096)==0 && !p.vm.pagedLeaf(iova-4096));
+    model.tlbival.clear();
+    OK(!p.vm.unmap(h) && !p.vm.pagedLeaf(iova) && !p.vm.pagedLeaf(iova+31*4096) &&
+       model.tlbival.size()==32);   /* every page of both hinted blocks goes with the block */
+    const NativeAdrenoVmPagedStats gone=stats(p.vm);
+    OK(gone.hint_runs==after.hint_runs && gone.hint_fallbacks==after.hint_fallbacks && gone.leaves==after.leaves-32);
+    const unsigned completed=fixture.completed,released=fixture.released;
+    OK(!bo.release() && !bo.chunked() && fixture.completed==completed+2 && fixture.released==released+2);
+    /* Below 64 KiB: nothing is chunked, nothing is hinted, nothing is counted. */
+    NativeAdrenoMemory small;
+    CHECK(!small.allocateUser(4096,40,4096,true));
+    uint64_t hs=0;
+    const NativeAdrenoVmPagedStats quiet=stats(p.vm);
+    CHECK(clientMap(p.vm,&small,iova,3,&hs,true)==kIOReturnSuccess);
+    OK(stats(p.vm).hint_runs==quiet.hint_runs && stats(p.vm).hint_fallbacks==quiet.hint_fallbacks &&
+       p.vm.pagedLeaf(iova)==ArmSmmu4KPagedLeaf(&attrs,small.spans()[0].physical) &&
+       !(p.vm.pagedLeaf(iova)&ArmSmmu4KContiguous));
+    OK(!p.vm.unmap(hs) && !small.release());
+    down(p);
+}
+
 /* The tick's trim releases only after its TLBSYNC: a sync that fails poisons the VM and keeps every unlinked page; the streams fault. */
 static void trimOrder()
 {
@@ -1125,6 +1173,7 @@ int main(int argc,char **argv)
     capFreeAdmission();
     connectionResidency();
     parkSyncFailure();
+    chunkedHintRuns();
     trimBudget();
     trimOrder();
     publishFailure();

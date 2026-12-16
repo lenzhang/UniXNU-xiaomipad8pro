@@ -232,9 +232,9 @@ void NativeAdrenoMemory::setUnmappedUser(bool enabled) {userUnmapped=enabled;}
 bool NativeAdrenoMemory::unmappedUser() {return userUnmapped;}
 /* perf lane B2b: the chunked backing is asked for by the user client's policy (NativeAdrenoUserClient::allocBoInner); 0 keeps
  * every large user BO on the page list. */
-static bool chunkedUser=true;
-void NativeAdrenoMemory::setChunkedUser(bool enabled) {chunkedUser=enabled;}
-bool NativeAdrenoMemory::chunkedUser() {return chunkedUser;}
+static bool chunkedBacking=true;
+void NativeAdrenoMemory::setChunkedUser(bool enabled) {chunkedBacking=enabled;}
+bool NativeAdrenoMemory::chunkedUser() {return chunkedBacking;}
 #ifndef ADRENO830_HOST_TEST
 IOMemoryDescriptor *NativeAdrenoMemory::retainCpuView()
 {
@@ -1080,7 +1080,7 @@ IOReturn NativeAdrenoMemory::allocateChunks(size_t bytes,uint64_t limit,unsigned
 {
     const uint64_t p0bClock=NativeAdrenoP0bNow();
     failure_={"chunks",kIOReturnNoMemory};
-    if(!bytes || (bytes&4095) || !count || bytes>(count-1)*NativeAdrenoChunkBytes)return kIOReturnBadArgument;
+    if(!bytes || (bytes&4095) || !count || bytes>count*NativeAdrenoChunkBytes)return kIOReturnBadArgument;
     chunks_=IONew(IOBufferMemoryDescriptor *,count);
     if(!chunks_)return kIOReturnNoMemory;
     for(unsigned i=0;i<count;++i)chunks_[i]=nullptr;

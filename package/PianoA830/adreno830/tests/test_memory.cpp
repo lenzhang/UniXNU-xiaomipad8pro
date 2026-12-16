@@ -283,6 +283,154 @@ static void importFailureStages()
     std::puts("PASS: per-object import failure stages survive cleanup and a later successful import");
 }
 
+/* UniXNU-piano (perf lane B2b): a Direct BO backed by contiguous 64 KiB chunks. Each chunk is one 64 KiB span (two chunks the
+ * system gave adjacently merge into a longer run, which is what the SMMU's leaf hint needs); the CPU view is the chunks'
+ * IOMultiMemoryDescriptor, cache maintenance goes by physical spans, memory policy A1 charges nothing (kernel-wired, no named
+ * entry), the BO is neither parkable nor purgeable (complete() of a contiguous buffer gives no pages back), and a chunk the system
+ * cannot give falls back to the page list - never a refusal. */
+static uint64_t chunksAdjacent=0;
+static void seeChunkRequest(unsigned,size_t) {if(fixture.created && chunksAdjacent)fixture.next_physical=chunksAdjacent;}
+static void seeChunkMetadata(unsigned,size_t) {if(fixture.created==1)fixture.metadata_fail=true;}
+/* A quarantined chunked BO still holds its CPU view's reference on every chunk: one goes only after both releases. */
+static void discardChunksAfterQuarantine()
+{
+    while(!fixture.live.empty()) {auto *d=fixture.live.back();d->release();d->release();}
+    while(!fixture.metadata.empty())fixtureMetadataFree(fixture.metadata.back());
+    reset();
+}
+static unsigned chunkedBacking()
+{
+    unsigned controls=0;
+    constexpr size_t chunk=size_t(64)<<10;
+    reset();
+    const uint64_t first=fixture.next_physical;   /* the double's next physical: 64 KiB aligned, and it advances by 64 KiB units */
+    CHECK(!(first&(chunk-1)) && NativeAdrenoChunkBytes==chunk);
+    const uint64_t bos=native_adreno_chunk_stats[0],counted=native_adreno_chunk_stats[1],
+        unaligned=native_adreno_chunk_stats[2],fellback=native_adreno_chunk_stats[3];
+    CHECK(NativeAdrenoMemory::chunkedUser());
+    NativeAdrenoMemory memory;
+    const auto before=NativeAdrenoMemory::backingTotals();
+    CHECK(memory.allocateChunked(chunk,36,chunk,false)==kIOReturnSuccess);
+    CHECK(memory.chunked() && memory.chunkCount()==1 && memory.bytes()==chunk && memory.backed() && !memory.quarantined());
+    CHECK(memory.unmapped() && !memory.mapping() && !memory.descriptor() && !memory.retainVmCpuDescriptor());
+    CHECK(memory.spanCount()==1 && memory.spans()[0].offset==0 && memory.spans()[0].bytes==chunk &&
+          memory.spans()[0].physical==first);
+    CHECK(fixture.created==1 && fixture.prepared==1 && !fixture.completed && fixture.ownership.empty());
+    CHECK(fixture.physical_calls==1 && fixture.physical_bytes==chunk && fixture.cache_calls==0);   /* one 64 KiB span, cleaned once */
+    CHECK(native_adreno_chunk_stats[0]==bos+1 && native_adreno_chunk_stats[1]==counted+1 &&
+          native_adreno_chunk_stats[2]==unaligned && native_adreno_chunk_stats[3]==fellback);
+    const auto *view=memory.partsView();
+    CHECK(view && view->getLength()==chunk && view->references==1 && view->parts.size()==1);
+    for(size_t i=0;i<chunk;++i)CHECK(static_cast<unsigned char *>(view->parts[0]->raw)[i]==0);
+    CHECK(memory.holdForDevice()==kIOReturnSuccess && memory.deviceReferences()==1);
+    CHECK(!memory.parkable() && memory.park()==kIOReturnBusy && !fixture.completed);
+    uint32_t previous=0;
+    CHECK(memory.setPurgeable(NativeAdrenoPurgeableVolatile,&previous)==kIOReturnUnsupported);
+    CHECK(memory.publishForDevice(0,chunk,true)==kIOReturnSuccess && fixture.physical_bytes==2*chunk);
+    CHECK(memory.acquireDeviceWrites(0,chunk)==kIOReturnSuccess && fixture.physical_bytes==3*chunk);
+    CHECK(memory.retireAfterQuiescence()==kIOReturnSuccess && memory.deviceReferences()==0);
+    CHECK(memory.release()==kIOReturnSuccess && !memory.bytes() && !memory.backed() && !memory.chunked() && !memory.partsView());
+    CHECK(fixture.completed==1 && fixture.released==1 && fixture.live.empty() && fixture.metadata.empty());
+    const auto after=NativeAdrenoMemory::backingTotals();
+    CHECK(after.unmapped==before.unmapped && after.mapped==before.mapped && after.allocs==before.allocs+1 && after.frees==before.frees+1);
+    ++controls;
+    /* Two chunks the fixture puts 128 KiB apart: one span each, the whole BO one run per chunk, 2 physical calls for 32 pages. */
+    reset();
+    NativeAdrenoMemory two;
+    CHECK(two.allocateChunked(2*chunk,36,2*chunk,false)==kIOReturnSuccess);
+    CHECK(two.chunkCount()==2 && two.spanCount()==2 && two.bytes()==2*chunk);
+    for(size_t i=0;i<2;++i) {
+        CHECK(two.spans()[i].offset==i*chunk && two.spans()[i].bytes==chunk && two.spans()[i].physical==first+i*(2*chunk+0x10000));
+    }
+    CHECK(two.partsView() && two.partsView()->getLength()==2*chunk && two.partsView()->parts.size()==2);
+    CHECK(fixture.prepared==2 && fixture.physical_calls==2 && fixture.physical_bytes==2*chunk);   /* one call per 64 KiB span */
+    CHECK(native_adreno_chunk_stats[0]==bos+2 && native_adreno_chunk_stats[1]==counted+3 && native_adreno_chunk_stats[2]==unaligned);
+    CHECK(two.publishForDevice(0,2*chunk,true)==kIOReturnSuccess && fixture.physical_calls==4 && fixture.physical_bytes==4*chunk);
+    CHECK(two.release()==kIOReturnSuccess && fixture.completed==2 && fixture.released==2 && fixture.live.empty());
+    ++controls;
+    /* The buddy allocator handing out the two chunks adjacently: the spans merge into one 128 KiB run. */
+    reset();
+    NativeAdrenoMemory merged;
+    chunksAdjacent=first+chunk;fixture.allocation_hook=seeChunkRequest;
+    CHECK(merged.allocateChunked(2*chunk,36,2*chunk,true)==kIOReturnSuccess);
+    fixture.allocation_hook=nullptr;chunksAdjacent=0;
+    CHECK(merged.spanCount()==1 && merged.spans()[0].bytes==2*chunk && merged.spans()[0].physical==first);
+    CHECK(merged.writeCombined() && fixture.physical_calls==0 && fixture.cache_calls==0);   /* write-combined: no maintenance */
+    CHECK(merged.makeWriteCombined()==kIOReturnSuccess);   /* the attribute was chosen before prepare(), as for a named entry */
+    CHECK(merged.release()==kIOReturnSuccess && fixture.completed==2 && fixture.released==2 && fixture.metadata.empty());
+    ++controls;
+    /* A chunk whose physical start is not 64 KiB aligned is still contiguous: the leaf run stays unhinted (a fallback, counted),
+     * and the tail below 64 KiB is never counted. */
+    reset();
+    fixture.next_physical=first+4096;
+    NativeAdrenoMemory off;
+    CHECK(off.allocateChunked(chunk+chunk+chunk/2,36,chunk+chunk+chunk/2,false)==kIOReturnSuccess);
+    CHECK(off.chunkCount()==3 && off.spanCount()==3 && off.spans()[2].bytes==chunk/2 &&
+          native_adreno_chunk_stats[2]==unaligned+2);
+    CHECK(off.spans()[0].physical==first+4096 && off.spans()[0].bytes==chunk);
+    CHECK(off.release()==kIOReturnSuccess && fixture.completed==3 && fixture.released==3);
+    ++controls;
+    /* A fragmented system that cannot give a 64 KiB contiguous block: every chunk is refused, the BO is given back, and the caller
+     * falls back to the page list (the client's allocateUser path) with no new refusal branch. */
+    reset();
+    fixture.contiguous_limit=chunk/2;fixture.mode=Scattered;
+    NativeAdrenoMemory fallen;
+    CHECK(fallen.allocateChunked(2*chunk,36,2*chunk,false)==kIOReturnNoMemory);
+    CHECK(!std::strcmp(fallen.lastFailure().stage,"chunks") && !fallen.backed() && !fallen.chunked() && !fallen.quarantined());
+    CHECK(!fixture.created && fixture.live.empty() && fixture.metadata.empty() && fixture.released==fixture.created);
+    CHECK(fallen.allocateUser(2*chunk,36,2*chunk,false)==kIOReturnSuccess && !fallen.chunked() && fallen.spanCount()==32);
+    CHECK(fallen.release()==kIOReturnSuccess && fixture.completed==1 && fixture.released==1);
+    ++controls;
+    /* Below 64 KiB nothing is chunked; the request's own arguments are refused before any allocation. */
+    reset();
+    NativeAdrenoMemory refused;
+    for(auto bad:std::vector<std::pair<size_t,unsigned>>{{0,36},{4095,36},{4096,36},{chunk,33},{chunk,0}})
+        CHECK(refused.allocateChunked(bad.first,bad.second,chunk,false)==kIOReturnBadArgument);
+    CHECK(refused.allocateChunked(chunk,36,4096,false)==kIOReturnBadArgument);   /* over the budget */
+    CHECK(refused.allocateChunked(chunk,36,size_t(NativeAdrenoMemoryMaxBytes)+1,false)==kIOReturnBadArgument);
+    CHECK(!fixture.created && fixture.metadata.empty() && !refused.backed());
+    CHECK(refused.allocateChunked(chunk,36,chunk,false)==kIOReturnSuccess);
+    CHECK(refused.allocateChunked(chunk,36,chunk,false)==kIOReturnBusy && refused.allocate(chunk,36,true,chunk)==kIOReturnBusy);
+    CHECK(refused.release()==kIOReturnSuccess);
+    NativeAdrenoMemory::setChunkedUser(false);
+    CHECK(!NativeAdrenoMemory::chunkedUser());
+    NativeAdrenoMemory::setChunkedUser(true);
+    CHECK(NativeAdrenoMemory::chunkedUser());
+    controls+=8;
+    /* Every stage that can fail gives the whole BO back: prepared chunks are completed before they go, and a failing complete
+     * leaves them quarantined and retained. */
+    for(unsigned fail=0;fail<4;++fail) {
+        reset();NativeAdrenoMemory memory;
+        if(fail==0)fixture.allocation_fail=true;
+        if(fail==1)fixture.prepare_fail=true;
+        if(fail==2)fixture.allocation_hook=seeChunkMetadata;   /* the chunks are wired, the span array is what cannot be had */
+        if(fail==3)fixture.mode=Scattered;
+        const IOReturn status=memory.allocateChunked(2*chunk,36,2*chunk,false);
+        CHECK(status!=kIOReturnSuccess);
+        const auto failure=memory.lastFailure();
+        const char *stages[]={"chunks","prepare","span-metadata","physical-spans"};
+        CHECK(!std::strcmp(failure.stage,stages[fail]) && failure.status==status);
+        CHECK(!memory.quarantined() && !memory.backed() && fixture.released==fixture.created);
+        CHECK(fixture.completed==(fail==0?0:fail==1?1:2) && fixture.metadata.empty());
+        fixture.allocation_hook=nullptr;
+        ++controls;
+    }
+    reset();
+    NativeAdrenoMemory stuck;
+    CHECK(stuck.allocateChunked(2*chunk,36,2*chunk,false)==kIOReturnSuccess);
+    fixture.complete_fail=true;
+    CHECK(stuck.release()==kIOReturnIOError && stuck.quarantined() && stuck.backed() && stuck.bytes()==2*chunk);
+    CHECK(fixture.completed==1 && !fixture.released && stuck.release()==kIOReturnBusy);
+    CHECK(stuck.holdForDevice()==kIOReturnNotReady && stuck.publishForDevice(0,chunk,false)==kIOReturnNotReady);
+    fixture.complete_fail=false;
+    discardChunksAfterQuarantine();
+    controls+=2;
+    std::printf("PASS: chunked 64 KiB backing: %u controls (one span per chunk and the adjacent merge, the chunks' CPU view and "
+        "zero fill, physical-span maintenance, no charge, no park or purge, the counts row, unaligned chunks counted, the silent "
+        "fallback to the page list, argument refusals below 64 KiB, four failure stages, the quarantine)\n",controls);
+    return controls;
+}
+
 static void physicalBatchDispatch()
 {
     reset();
@@ -517,6 +665,7 @@ int main()
 {
     pageableLifecycle();importParkCycle();unmappedBacking();importFailureStages();physicalBatchDispatch();
     auto profiles=successes(),failure_controls=failures(),argument_controls=arguments();reset();
+    chunkedBacking();
     const unsigned scanout=scanoutImports(),runs=maintenanceRuns();
     importResumeWalkFailure();  // Run last because quarantine intentionally retains the driver's import accounting.
     std::printf("PASS: %u scanout/device-import controls and %u cache maintenance run controls\n",scanout,runs);

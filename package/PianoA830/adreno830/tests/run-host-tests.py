@@ -49,7 +49,7 @@ KNOWN = {
         'work in flight; ring-full retry within 200 ms; teardown waits; halt/recover/resume; the hang\'s culprit range by fence '
         '(never a passed or poisoned job); poisoned-commit retention; lock hooks', 'M7/M10'),
     'test_userclient': (SUBMIT + ['NativeAdrenoUserClient.cpp', 'NativeAdrenoTimer.cpp'], ['smmu', 'pm4', 'proc'],
-        'PASS: 23 user-client blocks over software SMMU/CP peers: transaction with wait_fence validated against the ring (no '
+        'PASS: 24 user-client blocks over software SMMU/CP peers: transaction with wait_fence validated against the ring (no '
         'CPU wait), per-connection faults with FAR attribution, 32 slots with 4 GiB (1+3 large+8 small)/16 GiB (1+3 large+28 '
         'small)/2 GiB windows, slot classes (apps leave 3/4 small slots to the listed processes, which may borrow a large one; an '
         'app never takes a large one), terms per process (the render server\'s in any slot), per-name rows (an idle row without '
@@ -60,8 +60,9 @@ KNOWN = {
         'range\'s second in-flight job (machdep.piano_gpu_ext_inflight=2) with the third waiting and an in-order retire', 'M7/M9/M10'),
     'test_pagedvm': ([], ['smmu'],
         'PASS: paged native4K kit: 5 PTE profiles byte-equal to ArmSmmu4KBuild at 32/36/39 bits and accepted by the live audit '
-        '(34908 leaves, 7 classes); 16 reserve/commit failure cases; 9 shared-root checks; 11 TLB plan checks; 8 audit findings; '
-        '2 churn runs (8000 operations, every table page back); gpu-daily3 peak replay 5328 objects 3068 MiB: 1565 table pages '
+        '(34908 leaves, 7 classes); 16 reserve/commit failure cases; 9 shared-root checks; 11 TLB plan checks; 12 hint checks; '
+        '8 audit findings; 2 churn runs (8000 operations, every table page back); gpu-daily3 peak replay 5328 objects 3068 MiB: '
+        '1565 table pages '
         'global, 1582 per process (18 spaces), worst case 32834', 'GPU-PAGED P0a'),
     # UniXNU-piano (2026-11-23, GPU-PAGED P1): the GPU VM's paged mode (piano-gpu-mem=paged) and the gpu-paged0c peak replay at 1/16
     'test_p1vm': (SUBMIT + ['NativeAdrenoSmmuContext.cpp', 'NativeAdrenoUserClient.cpp', 'NativeAdrenoTimer.cpp'], ['smmu', 'pm4', 'proc'], None, 'GPU-PAGED P1'),

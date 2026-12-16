@@ -2149,6 +2149,55 @@ int main(int argc,char **argv)
         CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess);
         ++koptBlocks;
     }
+    /* UniXNU-piano (perf lane B2b): a BO of at least 64 KiB whose request asks for 64 KiB alignment is backed by contiguous 64 KiB
+     * chunks (the leaf runs the SMMU can merge into one TLB entry). A system that cannot give them silently takes the page list; a BO
+     * below 64 KiB, or below that alignment, is untouched. Such a BO is kernel-wired: no purge, no park, no host CPU map. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        const uint64_t bos=native_adreno_chunk_stats[0],chunks=native_adreno_chunk_stats[1],
+            offruns=native_adreno_chunk_stats[2],fell=native_adreno_chunk_stats[3];
+        NativeAdrenoMemory::setUnmappedUser(true);   /* the pads' pageable path: this is where the chunks are asked for */
+        fixture.mode=Contiguous;
+        /* The double hands out the physicals it is told, ignoring the mask; rounding the counter up to a 64 KiB block is what the
+         * driver's align mask asks of the tablet's allocator. */
+        fixture.next_physical=(fixture.next_physical+NativeAdrenoChunkBytes-1)&~(NativeAdrenoChunkBytes-1);
+        NativeAdrenoAbiBoAlloc ask{128u<<10,16,0};NativeAdrenoAbiBoAllocReply reply{};
+        CHECK(p.client.allocBo(&ask,&reply,&ringclock)==kIOReturnSuccess && reply.handle);
+        NativeAdrenoMemory *bo=p.client.memoryOf(reply.handle);
+        CHECK(bo && bo->chunked() && bo->chunkCount()==2 && bo->spanCount()==2 && bo->bytes()==128u<<10 &&
+              bo->spans()[0].bytes==64u<<10 && !(bo->spans()[0].physical&(NativeAdrenoChunkBytes-1)) &&
+              !(bo->spans()[1].physical&(NativeAdrenoChunkBytes-1)) && !bo->parkable() && bo->unmapped());
+        CHECK(native_adreno_chunk_stats[0]==bos+1 && native_adreno_chunk_stats[1]==chunks+2 && native_adreno_chunk_stats[3]==fell);
+        NativeAdrenoAbiBoSetPurgeable purge{reply.handle,NativeAdrenoPurgeableVolatile,0};
+        NativeAdrenoAbiBoSetPurgeableReply state{};
+        CHECK(p.client.dispatch(NativeAdrenoMethodBoSetPurgeable,&purge,sizeof purge,&state,sizeof state,&ringclock)==
+              kIOReturnUnsupported && !state.previous_state);
+        CHECK(bo->partsView() && bo->partsView()->getLength()==128u<<10);   /* the CPU view the shell hands the client (WP: the chunks') */
+        NativeAdrenoAbiBoCpuMap cpu{reply.handle};NativeAdrenoAbiBoCpuMapReply view{};
+        CHECK(p.client.cpuMap(&cpu,&view)==kIOReturnSuccess && view.token && view.bytes==128u<<10);
+        NativeAdrenoAbiBoCpuUnmap unmap{reply.handle,view.token,0};
+        CHECK(p.client.cpuUnmap(&unmap)==kIOReturnSuccess);
+        NativeAdrenoAbiBoFree fr{reply.handle};
+        CHECK(p.client.freeBo(&fr)==kIOReturnSuccess && p.client.freeBo(&fr)==kIOReturnBadArgument);
+        CHECK(native_adreno_chunk_stats[0]==bos+1 && native_adreno_chunk_stats[2]==offruns);
+        /* Below 64 KiB, or below 64 KiB alignment: the page list, exactly as before the change. */
+        NativeAdrenoAbiBoAlloc small{60u<<10,16,0};NativeAdrenoAbiBoAllocReply smallReply{};
+        CHECK(p.client.allocBo(&small,&smallReply,&ringclock)==kIOReturnSuccess && !p.client.memoryOf(smallReply.handle)->chunked());
+        NativeAdrenoAbiBoAlloc unaligned{128u<<10,12,0};NativeAdrenoAbiBoAllocReply unalignedReply{};
+        CHECK(p.client.allocBo(&unaligned,&unalignedReply,&ringclock)==kIOReturnSuccess &&
+              !p.client.memoryOf(unalignedReply.handle)->chunked());
+        CHECK(native_adreno_chunk_stats[0]==bos+1 && native_adreno_chunk_stats[3]==fell);
+        /* A fragmented system gives no 64 KiB block: the BO silently goes to the page list, counted as a fallback. */
+        fixture.mode=Scattered;fixture.contiguous_limit=32u<<10;
+        NativeAdrenoAbiBoAlloc hard{128u<<10,16,0};NativeAdrenoAbiBoAllocReply hardReply{};
+        CHECK(p.client.allocBo(&hard,&hardReply,&ringclock)==kIOReturnSuccess && hardReply.handle);
+        CHECK(!p.client.memoryOf(hardReply.handle)->chunked() && p.client.memoryOf(hardReply.handle)->spanCount()==32 &&
+              native_adreno_chunk_stats[3]==fell+1 && native_adreno_chunk_stats[0]==bos+1);
+        fixture.contiguous_limit=0;fixture.mode=Contiguous;
+        NativeAdrenoMemory::setUnmappedUser(false);
+        CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess);
+        ++blocks;
+    }
     /* Version and mount refusals, then a commit that poisons everything. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
