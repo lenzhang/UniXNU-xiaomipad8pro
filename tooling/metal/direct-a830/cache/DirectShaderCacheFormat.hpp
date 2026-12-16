@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
-// On-disk layout of one DirectShaderCache entry: a fixed 1336-byte header followed
+// On-disk layout of one DirectShaderCache entry: a fixed 1340-byte header followed
 // by the ir3 binary. Integers are little-endian and every field is encoded
 // separately, so the layout never depends on the padding of struct
 // piano_direct_shader. Two SHA-256 digests cover the payload and the header.
@@ -11,10 +11,10 @@
 //        8      4   header_bytes, always sizeof(FileHeader)
 //       12      4   format_version
 //       16     32   SHA-256 cache key
-//       48    1224   piano_direct_shader metadata, binary_bytes first
-//      1272     32   payload_digest, SHA-256 of the ir3 binary
-//      1304     32   header_digest, SHA-256 of the 1304 bytes before it
-//      1336   ...   ir3 binary, binary_bytes long
+//       48    1228   piano_direct_shader metadata, binary_bytes first
+//      1276     32   payload_digest, SHA-256 of the ir3 binary
+//      1308     32   header_digest, SHA-256 of the 1308 bytes before it
+//      1340   ...   ir3 binary, binary_bytes long
 
 #include "../pm4.hpp"
 
@@ -36,7 +36,7 @@
 namespace piano::a830::direct_cache_format {
 
 inline constexpr std::string_view magic = "PIR3CACH";
-inline constexpr uint32_t format_version = 10;
+inline constexpr uint32_t format_version = 11;
 inline constexpr uint32_t max_binary_bytes = 16u << 20;
 inline constexpr std::string_view entry_suffix = ".ir3cache";
 inline constexpr std::string_view temp_prefix = "tmp.";
@@ -89,7 +89,7 @@ struct takes<T, count, std::index_sequence<index...>>
 template<class T, size_t scalars, size_t bytes>
 concept unchanged = takes<T, scalars>::value && !takes<T, scalars + 1>::value && sizeof(T) == bytes;
 
-static_assert(unchanged<piano_direct_shader, 49 + PIANO_DIRECT_BINDINGS, 1232>, "piano_direct_shader changed");
+static_assert(unchanged<piano_direct_shader, 50 + PIANO_DIRECT_BINDINGS, 1240>, "piano_direct_shader changed");
 static_assert(unchanged<piano_interval_term, 5, 8>);
 static_assert(unchanged<piano_direct_intervals, 160, 1056>);
 static_assert(unchanged<piano_direct_spec, 5, 20>, "piano_direct_spec changed");
@@ -112,6 +112,7 @@ struct FileHeader {
     uint32_t bindings;
     uint32_t writes;
     uint32_t isam_bindings;
+    uint32_t isam_byte_bindings;
     uint32_t storage_dwords;
     uint32_t root_dwords;
     uint32_t constlen;
@@ -161,9 +162,9 @@ struct FileHeader {
 };
 #pragma pack(pop)
 
-static_assert(sizeof(FileHeader) == 1336);
-static_assert(offsetof(FileHeader, payload_digest) == 1272);
-static_assert(offsetof(FileHeader, header_digest) == 1304);
+static_assert(sizeof(FileHeader) == 1340);
+static_assert(offsetof(FileHeader, payload_digest) == 1276);
+static_assert(offsetof(FileHeader, header_digest) == 1308);
 
 // Everything the dispatch path reads from the shader must stay representable and
 // inside the binary. These are the guarantees of the compiler in compiler.c.
@@ -195,6 +196,7 @@ inline bool metadata_is_valid(const FileHeader& header)
     if (header.bindings >> PIANO_DIRECT_BINDINGS)
         return false;
     if ((header.isam_bindings & (~header.bindings | header.writes)) ||
+        (header.isam_byte_bindings & ~header.isam_bindings) ||
         header.storage_dwords > std::tuple_size_v<detail::ArgumentTable> ||
         header.root_dwords > sizeof(detail::RootTable) / sizeof(uint32_t))
         return false;
@@ -237,6 +239,7 @@ inline FileHeader encode(const piano_direct_shader& shader, std::span<const uint
     header.bindings = shader.bindings;
     header.writes = shader.writes;
     header.isam_bindings = shader.isam_bindings;
+    header.isam_byte_bindings = shader.isam_byte_bindings;
     std::memcpy(header.isam_prefix_words, shader.isam_prefix_words, sizeof(header.isam_prefix_words));
     header.storage_dwords = shader.storage_dwords;
     header.root_dwords = shader.root_dwords;
@@ -297,6 +300,7 @@ inline piano_direct_shader decode(const FileHeader& header)
     shader.bindings = header.bindings;
     shader.writes = header.writes;
     shader.isam_bindings = header.isam_bindings;
+    shader.isam_byte_bindings = header.isam_byte_bindings;
     std::memcpy(shader.isam_prefix_words, header.isam_prefix_words, sizeof(shader.isam_prefix_words));
     shader.storage_dwords = header.storage_dwords;
     shader.root_dwords = header.root_dwords;

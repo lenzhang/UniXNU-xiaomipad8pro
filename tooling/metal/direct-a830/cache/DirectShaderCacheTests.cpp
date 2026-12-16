@@ -117,6 +117,7 @@ Shader make_shader(uint32_t seed, size_t bytes)
     meta.bindings = 0x40000081u; // the sparse fixture: slots 0, 7 and 30
     meta.writes = 0x81;
     meta.isam_bindings = 1u << 30;
+    meta.isam_byte_bindings = 1u << 30;
     meta.isam_prefix_words[30] = 255;
     meta.storage_dwords = 124;
     meta.root_dwords = 160;
@@ -174,7 +175,8 @@ bool same_meta(const piano_direct_shader& a, const piano_direct_shader& b)
            a.instruction_cache_units == b.instruction_cache_units &&
            a.subgroup_size == b.subgroup_size && std::equal(a.local, a.local + 3, b.local) &&
            a.bindings == b.bindings && a.writes == b.writes && a.constlen == b.constlen &&
-           a.isam_bindings == b.isam_bindings && a.storage_dwords == b.storage_dwords &&
+           a.isam_bindings == b.isam_bindings && a.isam_byte_bindings == b.isam_byte_bindings &&
+           a.storage_dwords == b.storage_dwords &&
            a.root_dwords == b.root_dwords &&
            a.constant_data_offset == b.constant_data_offset &&
            a.constant_data_bytes == b.constant_data_bytes &&
@@ -979,6 +981,7 @@ void test_forged_entries(const std::filesystem::path& root)
         {"unconditional single-group folding", [](FileHeader& h) { h.format_version = 8; }},
         {"pre-native half", [](FileHeader& h) { h.format_version = 7; }},
         {"vector prefix on streaming binding", [](FileHeader& h) { h.isam_prefix_words[0] = 2; }},
+        {"byte ISAM requirement on streaming binding", [](FileHeader& h) { h.isam_byte_bindings |= 1u; }},
         {"previous native lowering", [](FileHeader& h) { h.format_version = 5; }},
         {"interval count", [](FileHeader& h) { h.term_count = 255; }},
         {"interval root", [](FileHeader& h) { h.roots[0] = 254; }},

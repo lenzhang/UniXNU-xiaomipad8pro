@@ -149,7 +149,7 @@ run, updates `isam_prefix_words[slot]` for the zero-offset fallback and
 preserves masked results. Runs with holes, intervening branches,
 non-monotone guards, differing per-site predicates, mismatched bases or
 windows that straddle the proven limit stay scalar. `DirectShaderCache`
-uses `format_version` 10 to invalidate older entries.
+uses `format_version` 11 to invalidate older entries.
 
 For a nested branch with a constant vector table, a packed reduction
 or matching taps in both arms, `air_packed.h` can issue a guarded word
