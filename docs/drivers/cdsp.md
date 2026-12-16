@@ -8,15 +8,31 @@ ADSP layout and keeps PianoCdsp off to prevent overlapping ownership.
 
 | RAM boot arguments | Mode |
 |---|---|
-| `piano-cdsp=0` or omitted | ADSP buffers use the new layout. CDSP stays off. |
+| `piano-cdsp=0` | ADSP buffers use the new layout. CDSP stays off. |
+| omitted (S47+: on) | CDSP PAS and GLINK, and with `piano-fastrpc=1` the FastRPC unsigned PD and user client. Read `machdep.piano_cdsp_state` and `machdep.piano_fastrpc_state`. |
 | `piano-cdsp=1` | CDSP PAS and GLINK. Read `machdep.piano_cdsp_state`. |
 | `piano-cdsp=1 piano-fastrpc=1 piano-fastrpc-selfpd=0` | CDSP and the FastRPC SMMU and DMA pool stages. |
-| `piano-cdsp=1 piano-fastrpc=1` | FastRPC unsigned PD and user client. Read `machdep.piano_fastrpc_state`. |
+| `piano-cdsp=1 piano-fastrpc=1` | FastRPC unsigned PD and user client (the default set). Read `machdep.piano_fastrpc_state`. |
 
 Set `PIANO_CDSP_AB=1` when building a RAM image to get CDSP off and CDSP
 on menu entries sharing the same kernel collection and Data seed. Use the
 two 8-CPU entries for the comparison. The on entry selects the
 `/chosen/piano-boot-args-cdsp` ADT tail. Both leave FastRPC disabled.
+
+## S47+: the NPU stack defaults on for the daily line
+
+Both kexts now enable themselves when their boot argument is absent: PianoCdsp
+(`package/PianoCdsp/PianoCdspPlan.c`, the enable knob) and PianoFastrpc
+(`package/PianoFastrpc/PianoFastrpcPlan.c`). `piano-cdsp=0` / `piano-fastrpc=0` still
+turn the stack off; there is no new switch. The daily ESP profile carries the
+four arguments D1 staged on pad1 (2026-12-16, section D1) explicitly -
+`piano-cdsp=1 piano-fastrpc=1 piano-fastrpc-libdir=/private/var/piano/npu-dsp
+piano-fastrpc-trace=1` - through `NPU_ARGS` in `tooling/k273/m2-sleep-args.py`, so
+every daily boot reads the same audited run and the kext defaults are proven by
+the boot itself, not only by the argument. The regress row `npu-cdsp-fastrpc-serving`
+(`tooling/regress/checks.tsv`) fails the run when the stage is down, the worker is
+parked at stage 4 (above) or the OIDs are absent; the state lines pass in the D1
+form (`up=1` on both kexts, FastRPC at `stage=8 (serving)`).
 
 PianoA830 retains ownership of the host CX vote. PianoCdsp combines its MXC
 request with the camera and video requests through the shared regulator helper.
