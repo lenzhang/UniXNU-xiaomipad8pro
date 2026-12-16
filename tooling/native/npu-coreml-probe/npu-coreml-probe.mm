@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// npu-coreml-probe: the D1 probe of the NPU lane (REA 2026-12-16, private/host-checks/20261216-npu-coreml).
+// npu-coreml-probe: the D1 probe of the NPU lane (REA 2026-12-16).
 // One binary, one stable line per fact, in this order:
 //   compute devices = cpu, gpu            the MLAllComputeDevices() list (the REA's root-cause branch:
 //                                         "cpu, gpu" = the ANE registry is empty for our identity;
