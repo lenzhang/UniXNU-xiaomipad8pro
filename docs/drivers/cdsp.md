@@ -79,11 +79,10 @@ The D1 kit is one RAM image and one pad check. What it needs:
   committed) pushed to the pad over ssh, and the sample model from
   `tooling/native/npu-coreml-probe/build-sample-model.py` (a venv with coremltools; the compiled
   `sample.mlmodelc` is a fixture, never committed).
-- KC space: `kc-space.py --simulate --add PianoCdsp:DATA=17488 --add PianoFastrpc:DATA=24816`
-  against the newest KC (out/k27/kc-k27-native.bin, 2026-12-01, 115,654,656 bytes, 29 natives) FITS:
-  zero no-room failures under all three strategies; after the adds `__DATA` holds 649.4 KiB free,
-  largest gap 167.9 KiB (first-fit and largest-first first-fit) / 269.9 KiB (best-fit). The relief
-  in docs/kc-space.md is not needed.
+- KC space: nothing to add. Both kexts are already linked in the current collection: the KC precheck's KC at
+  claude/next 973383f8c (2026-12-16, 31 natives) lists PianoCdsp (DATA 17.1 KiB) and PianoFastrpc (DATA 24.2 KiB),
+  with `__DATA` 397.5 KiB free and a largest gap of 228.5 KiB (`kc-space.py --brief`). The exclusion recorded in
+  docs/STATUS.md for the c17 release is history; D1 needs only the boot arguments and the userland above.
 
 Pad gate after `fastboot -s "$SERIAL" boot "$image"`:
 
