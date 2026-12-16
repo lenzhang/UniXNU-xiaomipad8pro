@@ -333,7 +333,9 @@ struct Bench {
   b.die.sensor[0][1].status = kStatusValid | encodeThreshold(1150);
   b.die.sensor[1][1].status = kStatusValid | encodeThreshold(1150);
   const auto cut = b.tick();
-  CHECK(cut.caps == kFloor && !cut.protection.criticalPending && cut.protection.after == State::passive && !b.halts);
+  // cpu-* zones are skipped at the passive level (the GPU ceiling never answers a CPU trip): the state stays warm while the
+  // CPU ladder's own cut floors both clusters.
+  CHECK(cut.caps == kFloor && !cut.protection.criticalPending && cut.protection.after == State::warm && !b.halts);
   // 125.0 C: critical after the streak/pending rule; the halt request fires exactly once.
   for (unsigned i = 0; i < 1000 / kTickMs; ++i) {
     const auto r = b.step(1250);
@@ -762,7 +764,7 @@ static Modes packet(unsigned id)
     Reading last{};
     for (unsigned i = 0; i < 1000 / kTickMs + 5; ++i) {   // hold past criticalHoldMs (re-publish keeps the capture fresh)
       b.die.publish(450, b.nowMs);
-      b.die.sensor[1][kMap[1].cpuFirst].status = kStatusValid | encodeThreshold(1150);   // cpu-1 critical (125 - margin)
+      b.die.sensor[1][kMap[1].cpuFirst].status = kStatusValid | encodeThreshold(1250);   // cpu-1 at its stock critical (125.0 C; the halt margin is 0 since 12-16)
       last = b.tick();
     }
     CHECK(last.protection.after == State::critical && !last.protection.criticalPending);
