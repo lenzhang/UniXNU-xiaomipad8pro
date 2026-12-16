@@ -32,6 +32,12 @@ patches=(
   "$here/air/0012-translator-Keep-fallback-function-constants-undefined.patch"
   "$here/air/0013-translator-loop-unroll-request-to-OpLoopMerge.patch"
   "$lineage/air-buffer-table-vector-offsets-installed.patch"
+  # S47 02-fix-port-dropped-rebase2-1216
+  "$here/air/0030-translator-array-buffer-element-layout.patch"
+  "$here/air/0031-translator-array-buffer-surface.patch"
+  "$here/air/0032-translator-air-inline-asm.patch"
+  "$here/air/0033-wave3-independent-function-handles.patch"
+  "$here/air/0034-macos-0003-gmark-deferred.patch"
 )
 standalone_patch="$here/render/standalone-stage.patch"
 ordered_attachment_patch="$lineage/translator-framebuffer-raster-order-groups.patch"
