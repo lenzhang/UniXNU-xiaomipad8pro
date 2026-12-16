@@ -742,6 +742,12 @@ static void thermalSharedSlot()
   CHECK(str(r.step(ri, 0)).find("gpu:") == std::string::npos);
   ri.thermal = Thermal::normal;
   CHECK(str(r.step(ri, 0)).find("gpu:342000") != std::string::npos);
+  // The state a CPU-zone trip publishes today (warm, never PASSIVE: Policy.h skips cpu-* at the passive level): nothing put back.
+  Engine w(c);
+  Inputs wi = base();
+  CHECK(str(w.step(wi, 0)).find("gpu:342000") != std::string::npos);
+  const Actions warmBack = w.gpuDone(342000, Result::taken, Thermal::warm);
+  CHECK(warmBack.n == 0 && !w.gpuHeld());
   // PianoA830 not there yet: asked again at the next step.
   Engine m(c);
   Inputs mi = base();

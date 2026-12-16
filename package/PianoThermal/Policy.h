@@ -5,7 +5,8 @@
 //   warm      any sensor >= piano-thermal-warm (default 85.0 C; hysteresis 5 C): logged, nothing else;
 //   passive   any sensor >= its stock passive trip (105.0 or 118.0 C; zones without one: 105.0 C, Tsens.h passiveOf), at most 5 C
 //             under the critical threshold below (no cap with margin 0: the 118 C zones pass at 118.0 C), with the zone's
-//             hysteresis (5 or 8 C): a reversible GPU ceiling; the CPU has its own per-cluster ladder.
+//             hysteresis (5 or 8 C): a reversible GPU ceiling. cpu-* and gpuss* zones are skipped at this level: the CPU steps
+//             its own per-cluster ladder (Governor.h) and gpuss uses the GPU guard's control (PianoA830), as on stock Android.
 //   critical  any sensor >= its stock critical trip (125.0 C; margin 0 since 2026-12-16 - piano-thermal-margin drives only the
 //             CPU ladder's cut, Cluster.h gTrips) held for criticalHoldMs (1 s) and at least two updates in a row (a single wild
 //             reading is not a shutdown; hysteresis 5 C): logged loudly; with piano-thermal-shutdown=1 the kext halts the system
@@ -49,11 +50,11 @@ struct PolicyEvent {
   // the sensor that decided (the hottest relative to the threshold of the resulting state, or the hottest overall)
   unsigned controller, sensor;
   int32_t deci;
-  bool gpuPassive;           // a gpuss zone is at or above its stock passive trip: the GPU's own limit, not the CPU's
   bool changed() const { return before != after || unknownBefore != unknownAfter; }
-  // The reversible GPU ceiling answers to the GPU zone or a blind poll, never to a CPU-zone trip: a CPU passive steps only the CPU
-  // ladder (Governor.h). Critical still parks on every zone (PianoThermal.cpp); the skin-band and battery paths are unchanged.
-  bool gpuLimited() const { return incomplete || gpuPassive; }
+  // A CPU-zone trip never reaches the reversible GPU ceiling: cpu-* zones are skipped at the passive level below, so a CPU trip
+  // leaves the state at warm and steps only the CPU ladder (Governor.h). Critical still parks on every zone (PianoThermal.cpp);
+  // the skin-band and battery paths are unchanged.
+  bool gpuLimited() const { return incomplete || after >= State::passive; }
 };
 
 class Policy {
@@ -68,7 +69,7 @@ class Policy {
 
   PolicyEvent update(const Monitor &m, uint64_t nowMs)
   {
-    PolicyEvent e{state_, state_, unknown_, unknown_, false, !m.allFresh(), 0, 0, 0, false};
+    PolicyEvent e{state_, state_, unknown_, unknown_, false, !m.allFresh(), 0, 0, 0};
     if (!m.anyFresh()) {
       if (!noReading_) noReadingSinceMs_ = nowMs;
       if (noReading_ < 0xffffffffu) ++noReading_;
@@ -90,7 +91,6 @@ class Policy {
     // Which levels are entered and which are held.
     bool enter[4] = {true, false, false, false}, hold[4] = {true, false, false, false};
     unsigned who[4][2] = {};
-    bool gpuPassive = false;
     for (unsigned c = 0; c < kControllers; ++c)
       for (unsigned s = 0; s < kMap[c].count; ++s) {
         if (!m.fresh(c, s)) continue;
@@ -101,10 +101,10 @@ class Policy {
         const int32_t passive = passiveOf(sn) < critical - 50 ? passiveOf(sn) : critical - 50;
         const int32_t thr[4] = {0, config_.warmDeci, passive, critical};
         const int32_t hyst[4] = {0, config_.warmHystDeci, passiveHystOf(sn), config_.criticalHystDeci};
-        // The GPU ceiling tracks the gpuss zones only; a CPU-zone passive must not reach it.
-        if (isGpuDie(c, s) && t >= passive) gpuPassive = true;
         for (unsigned k = 1; k < 4; ++k) {
-          if (k == unsigned(State::passive) && isGpuDie(c, s)) continue;
+          // The GPU ceiling tracks the other zones only: gpuss uses the GPU guard's own control (PianoA830), and a cpu-* zone
+          // steps its cluster's ladder (Governor.h); neither may put the state at passive (stock: cpu-* maps to cpufreq alone).
+          if (k == unsigned(State::passive) && (isGpuDie(c, s) || isCpuZone(c, s))) continue;
           if (t >= thr[k] && !enter[k]) {
             enter[k] = true;
             who[k][0] = c;
@@ -113,7 +113,6 @@ class Policy {
           if (t >= thr[k] - hyst[k]) hold[k] = true;
         }
       }
-    e.gpuPassive = gpuPassive;
     // Only an observed hot streak counts. Time spent stalled between hot polls cannot confirm the trip.
     if (enter[3]) {
       if (criticalStreak_ && nowMs - lastCriticalMs_ > config_.criticalMaxGapMs) criticalStreak_ = 0;
@@ -161,6 +160,13 @@ class Policy {
   static bool isGpuDie(unsigned controller, unsigned sensor)
   {
     return controller == 2 && sensor >= 1 && sensor <= 8;
+  }
+
+  // The zones with a CPU cooling map (the map's cpuFirst..cpuLast on controllers 0 and 1): cpu-0-*, cpu-1-*.
+  static bool isCpuZone(unsigned controller, unsigned sensor)
+  {
+    const Controller &ctl = kMap[controller];
+    return ctl.cpuFirst != 0 && sensor >= ctl.cpuFirst && sensor <= ctl.cpuLast;
   }
 
   PolicyConfig config_;

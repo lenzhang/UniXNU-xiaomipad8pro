@@ -55,6 +55,9 @@ static void capTests()
   CHECK(oppForLoad(eight) == 4 && finalOpp(none, false) == 4 && finalOpp(normal, false) == 4 && finalOpp(warm, false) == 4);
   CHECK(finalOpp(passive, false) == 0 && finalOpp(critical, false) == 0 && finalOpp(incomplete, false) == 0);
   CHECK(finalOpp(none, true) == 0 && finalOpp(normal, true) == 0 && finalOpp(warm, true) == 0 && finalOpp(none, false) == 4);
+  // A CPU-zone trip at 105 C publishes warm today (Policy.h skips cpu-* at the passive level), never PASSIVE: no passive die
+  // cap and the load's own point stands for 8x AVC 4K30. Only an incomplete poll or a non-CPU zone trip caps the die here.
+  CHECK(thermalOppCap(warm, false) == kThermalNoCap && finalOpp(warm, false) == oppForLoad(eight));
   // The words of the note: PianoThermal's own for its two tripped states; the skin's three.
   ThermalCap t;
   CHECK(!strcmp(thermalDieName(ThermalDie::none), "none") && !strcmp(thermalDieName(normal), "normal") &&

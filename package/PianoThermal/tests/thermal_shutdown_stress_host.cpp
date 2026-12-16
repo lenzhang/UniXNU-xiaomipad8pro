@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <iterator>
 #include <limits>
@@ -231,8 +232,7 @@ struct Bench {
                                          : kTopLevel;
     CHECK(r.limits == Pair{limit, limit} && r.caps == Pair{kLevels[0][limit], kLevels[1][limit]});
     CHECK(b.cpu[0].ladderTripped() && b.cpu[1].ladderTripped());
-    // The CPU ladder steps down through this band, but the GPU is never limited: every gpuss zone is below its 105 C passive trip.
-    CHECK(!r.protection.gpuLimited());
+    CHECK(r.protection.gpuLimited() == (t >= 1000));
   }
   // Falling under the release point clears tripped (row 8); equality at 870 above left tripped set.
   CHECK(b.step(869).caps == kTop && !b.cpu[0].ladderTripped() && !b.cpu[1].ladderTripped());
@@ -683,35 +683,51 @@ static Modes packet(unsigned id)
   }
 }
 
-// The CPU/GPU split (docs/drivers/thermal.md): a CPU-zone PASSIVE trip steps only the CPU ladder; the reversible GPU ceiling
-// answers only to a gpuss zone at its passive trip or a blind poll. Critical still parks on every zone; skin and battery unchanged.
+// The CPU/GPU split (docs/drivers/thermal.md): cpu-* zones are skipped at the passive level, so a CPU-zone trip steps only its
+// cluster's ladder and the state stays below passive; gpuss-* is skipped there too (the GPU guard's own path owns the die).
+// Critical still parks on every zone; skin and battery unchanged.
 [[gnu::noinline]] static void cpuTripGpuCap()
 {
-  // 1. A CPU zone at its 105 C passive trip with every gpuss zone cool: the CPU ladder steps down, the GPU is not capped.
+  // 1. cpu-1-1-1 at its 105 C trip with gpuss at 59-80 C and skin at 34 C: the state stays below passive (never PASSIVE),
+  //    the GPU is not limited and cluster 1's ladder steps down.
   {
     auto bStorage = std::make_unique<Bench>();
     auto &b = *bStorage;
-    b.die.publish(450, b.nowMs);
+    b.publishBoard(34000);
+    b.die.publish(700, b.nowMs);                                                      // every zone at 70.0 C, inside gpuss's 59-80
     const auto base = b.tick();
     CHECK(base.protection.after == State::normal && !base.protection.gpuLimited());
     CHECK(base.limits == Pair{kTopLevel, kTopLevel});
-    b.die.publish(450, b.nowMs);                                                     // resync the capture timestamp to now
-    b.die.sensor[1][kMap[1].cpuFirst].status = kStatusValid | encodeThreshold(1050);   // cpu-1-* at its stock passive trip
+    b.die.publish(700, b.nowMs);                                                     // resync the capture timestamp to now
+    b.die.sensor[1][kMap[1].cpuFirst].status = kStatusValid | encodeThreshold(1050);   // cpu-1-1-1 at its stock passive trip
     const auto r = b.tick();
-    CHECK(r.protection.after == State::passive && r.protection.deci == 1050);
-    CHECK(!r.protection.gpuPassive && !r.protection.gpuLimited());   // the CPU trip does not reach the GPU
+    CHECK(r.protection.after == State::warm && r.protection.after < State::passive);   // published as warm, never PASSIVE
+    CHECK(r.protection.deci == 1050 && !r.protection.gpuLimited());
+    CHECK(strcmp(stateName(r.protection.after), "PASSIVE") != 0);
     CHECK(b.cpu[1].limit() < kTopLevel);                           // cluster 1 stepped down
     CHECK(!b.halts);
   }
-  // 2. A gpuss zone passive: the GPU is capped (gpuLimited); the global state stays warm (gpuss is excluded from passive).
+  // 2. gpuss0 at its passive trip: no ceiling from the policy (gpuss is skipped at the passive level; PianoA830's stepped path
+  //    guards the die), and the global state stays warm.
   {
     auto bStorage = std::make_unique<Bench>();
     auto &b = *bStorage;
     b.die.publish(450, b.nowMs);
     b.die.sensor[2][1].status = kStatusValid | encodeThreshold(1050);   // gpuss0 at its stock passive trip
     const auto r = b.tick();
-    CHECK(r.protection.gpuPassive && r.protection.gpuLimited());
+    CHECK(!r.protection.gpuLimited());
     CHECK(r.protection.after == State::warm && !r.protection.criticalPending);
+    CHECK(!b.halts);
+  }
+  // 2b. A non-CPU, non-GPU zone (ddr) at its passive trip: the state is passive and the GPU is limited, as before the split.
+  {
+    auto bStorage = std::make_unique<Bench>();
+    auto &b = *bStorage;
+    b.die.publish(450, b.nowMs);
+    b.die.sensor[3][8].status = kStatusValid | encodeThreshold(1050);   // ddr at its default 105.0 C trip
+    const auto r = b.tick();
+    CHECK(r.protection.after == State::passive && r.protection.deci == 1050);
+    CHECK(r.protection.gpuLimited());
     CHECK(!b.halts);
   }
   // 3. An incomplete poll (a CPU sensor stops reporting): the fail-safe caps the GPU.
