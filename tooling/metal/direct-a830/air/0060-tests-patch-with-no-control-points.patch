@@ -1,0 +1,25 @@
+diff --git a/crates/metal2vulkan/src/reflection/tests.rs b/crates/metal2vulkan/src/reflection/tests.rs
+index d2e37b3..62c78b2 100644
+--- a/crates/metal2vulkan/src/reflection/tests.rs
++++ b/crates/metal2vulkan/src/reflection/tests.rs
+@@ -104,6 +104,20 @@ fn the_type_grammar_names_textures() {
+     );
+ }
+ 
++/// `[[patch(quad, 0)]]` is a quad patch with no control points, not malformed TESS metadata.
++#[test]
++fn a_patch_with_no_control_points_is_reflected() {
++    let p = super::metallib_properties(
++        crate::library::FunctionStage::Vertex,
++        &[],
++        &[],
++        Some(&[2]),
++    )
++    .expect("quad patch with zero control points");
++    assert_eq!(p.patch_type(), crate::metal::PatchType::Quad);
++    assert_eq!(p.patch_control_point_count(), Some(0));
++}
++
+ /// Metal's library answer for each function of a fixture, by fixture and function: the
+ /// `library ...` line and its binding lines.
+ fn library_answers() -> BTreeMap<(String, String), Vec<String>> {

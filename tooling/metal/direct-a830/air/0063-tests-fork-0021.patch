@@ -1,0 +1,31 @@
+--- a/crates/metal2vulkan/src/device/tests/driver_facts.rs
++++ b/crates/metal2vulkan/src/device/tests/driver_facts.rs
+@@ -37,6 +37,28 @@ fn a_fact_holds_on_its_driver_vendor_and_gpu_at_every_release() {
+     assert!(!at(every, Some(DriverId::MESA_LLVMPIPE), (0x1002, 0x15bf)));
+     assert!(!at(every, None, (0x1002, 0x15bf)));
+ }
++
++/// Turnip on any Qualcomm Adreno keeps one of Metal's two dont-care answers. This fact selects
++/// the runtime's Discarded store, emitted as DONT_CARE instead of STORE for Metal's DontCare or
++/// MultisampleResolve; the row must not leak to another vendor or driver.
++#[test]
++fn turnip_qualcomm_dont_care_store_fact_is_scoped() {
++    let mut turnip = DeviceDescription::new(crate::device::requirements::ApiVersion::V1_3);
++    turnip.driver_id = Some(DriverId::MESA_TURNIP);
++    turnip.vendor_id = 0x5143;
++    turnip.device_id = 0xffff_ffff;
++    assert!(turnip.driver_facts().contains(&ONE_OF_METALS));
++    assert!(!turnip.driver_facts().contains(&DONT_CARE));
++    turnip.driver_version = u32::MAX;
++    assert!(turnip.driver_facts().contains(&ONE_OF_METALS));
++
++    let mut other_vendor = turnip.clone();
++    other_vendor.vendor_id = 0x1002;
++    assert!(!other_vendor.driver_facts().contains(&ONE_OF_METALS));
++    let mut other_driver = turnip;
++    other_driver.driver_id = Some(DriverId::MESA_LLVMPIPE);
++    assert!(!other_driver.driver_facts().contains(&ONE_OF_METALS));
++}
+
+ /// The deviations a profile takes, read from the routes it derives, each as
+ /// `DeviceProfile::takes_driver_deviation` answers it too.

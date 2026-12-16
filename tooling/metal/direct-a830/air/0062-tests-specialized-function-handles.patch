@@ -1,0 +1,41 @@
+--- a/crates/metal2vulkan/src/pipeline/table.rs
++++ b/crates/metal2vulkan/src/pipeline/table.rs
+@@ -243,4 +243,38 @@ mod tests {
+         assert!(FunctionHandle::nth(0).is_some_and(|h| !h.is_shared()));
+         assert!(FunctionHandle::nth(FunctionHandle::SHARED_BIT as usize - 2).is_none());
+     }
++
++    /// A specialization of an already linked function has its own name and table word.
++    #[test]
++    fn a_specialized_function_has_its_own_handle() {
++        use crate::library::Library;
++        use crate::pipeline::testing::{engine_dir, llvm_assemble, AssembleError};
++        let path = engine_dir().join("linked_visible_functions.ll");
++        let bitcode = match llvm_assemble(&path) {
++            Ok(b) => b,
++            Err(AssembleError::Missing(why)) => {
++                eprintln!("SKIPPED: {why}");
++                return;
++            }
++            Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {path:?}: {why}"),
++        };
++        let library = Library::from_air(&bitcode).expect("library");
++        let function = library.function("linked_scale").expect("linked_scale");
++        let plain = LinkedFunction::new(function.clone());
++        let specialized = LinkedFunction::new(function)
++            .with_specialized_name(Some("renamed_scale".to_owned()));
++        let linked = LinkedFunctions::new()
++            .with_function(plain.clone())
++            .with_function(specialized.clone());
++        assert_eq!(
++            linked.function_handle(&plain).map(FunctionHandle::word),
++            Some(2)
++        );
++        assert_eq!(
++            linked
++                .function_handle(&specialized)
++                .map(FunctionHandle::word),
++            Some(3)
++        );
++    }
+ }

@@ -56,6 +56,37 @@ patches=(
   # verified applying on the 0030-0034 stack. The unlanded port-later branch carries the same rebase
   # as its air/0040 -- a land run keeps exactly one.
   "$here/air/0041-stitching-link-diagnostics-c179.patch"
+  # S47 01-fix-land-port-later-ab-1216 batch A (formerly air/0065-0068 on
+  # claude/02-fix-port-dropped-later-a-1216). 0062 is re-anchored after 0033's
+  # table.rs test: the old hunk's anchor (the set/words test's closing brace)
+  # is occupied by 0033's added test on this line; the test body is unchanged.
+  # S47 01-fix-laterab-ca-varying-1216: bridge-0001-optional-constant-output-members is retired
+  # (RETIRED.txt) and its test companion 0038 leaves with it. The patch suppresses the
+  # NeedsInput FunctionConstant refusal this line answers by zeroing the constant
+  # (render/GraphicsSpecialization.rs:198-221), so a vertex output member fed by an unset
+  # constant compiles as undef, its varying dies, ir3 emits no output for the slot the
+  # fragment reads, and link_pass refuses with fragment varying has no vertex producer.
+  "$lineage/bridge-0009-patch-with-no-control-points.patch"
+  "$here/air/0060-tests-patch-with-no-control-points.patch"
+  "$lineage/air-maps-function-groups.patch"
+  # translator-opencl-image-reflection stays applied: an OpenCL barrier backport
+  # job may touch nearby lines, so it is never retired (01-fix-land-port-later-ab).
+  "$lineage/translator-opencl-image-reflection.patch"
+  "$here/air/0061-tests-opencl-image-reflection.patch"
+  "$lineage/wave2-specialized-function-handles.patch"
+  "$here/air/0062-tests-specialized-function-handles.patch"
+  # S47 01-fix-land-port-later-ab-1216 batch B (formerly air/0074-0075 on
+  # claude/02-fix-port-dropped-later-b-r2-1216, renumbered after this line's
+  # highest). stitching-link-diagnostics-c179 itself is air/0041 (landed earlier by 01-fix-m2v-air-e0609-next-1216)
+  # (contextual hunks, identical +/- content); its reason field must be staged
+  # before the air test target builds (stitching-link-tests-installed's
+  # assert_call_refusal reads it). The loop's validation-fixtures include keeps
+  # rate-map-tests' two fixtures applied wherever the array order ends up.
+  "$lineage/reflection-rate-map-installed.patch"
+  "$lineage/reflection-sizeless-rate-map-installed.patch"
+  "$lineage/fork-0021-turnip-dont-care-stores.patch"
+  "$here/air/0063-tests-fork-0021.patch"
+  "$lineage/reflection-rate-map-tests-installed.patch"
   # S47 01-fix-lineage-test-hunks-1216: 0010's test companion. The fork recipe git-am's 0010 and
   # 0011 together; the Direct line carried only the behaviour patch, leaving the two canon tests
   # expecting the typed FunctionConstantIndex error the `continue` replaced.
@@ -89,12 +120,15 @@ if [ ! -f "$out/translator/Cargo.toml" ] ||
   # and the closing sed below sets the Direct line's version. The docs include
   # lets a ported patch's own test read the ledger row it adds (docs are not
   # compiled; only shader-perf4-api and shader-perf4 carry a docs hunk). The refusal-surface reach table goes with the
-  # docs ledger (0032 adds InlineAsm to both; refusal_surface.py --check reads them together).
+  # docs ledger (0032 adds InlineAsm to both; refusal_surface.py --check reads them together). The
+  # reflection-fixtures include keeps reflection-rate-map-tests-installed's two rate_map fixtures
+  # applied wherever the array order ends up (01-fix-land-port-later-ab batch B).
   git -C "$stage" init -q
   for ((i = 2; i < ${#patches[@]} - 1; ++i)); do
     git -C "$stage" apply --exclude='crates/metal2vulkan/src/cache/mod.rs' \
       --include='crates/metal2vulkan/**' --include='crates/metal2vulkan-air/**' \
-      --include='docs/**' --include='scripts/refusal-surface/reach.tsv' "${patches[i]}"
+      --include='docs/**' --include='scripts/refusal-surface/reach.tsv' \
+      --include='crates/metal2vulkan-validation/fixtures/public/reflection/**' "${patches[i]}"
   done
   git -C "$stage" apply --exclude='crates/metal2vulkan/src/cache/mod.rs' "${patches[i]}"
   git -C "$stage" apply "$standalone_patch"
