@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Host checks for the M2 deep-sleep ESP boot-args profile (tooling/k273/m2-sleep-args.py).
-The daily line includes the stage-2 deep-sleep set from the L2 sleep REA and the cool-skin CPU overrides.
+The daily line includes the stage-2 deep-sleep set from the L2 sleep REA, the cool-skin CPU overrides
+and the NPU daily set (D1 2026-12-16: piano-cdsp=1 piano-fastrpc=1 piano-fastrpc-libdir=... piano-fastrpc-trace=1).
 
 - the budgets: the merged boot-args (the loader line + one space + the k27 0066 ADT tail, the kernel's
   own arithmetic) is < 4095 bytes (the kernel's PIANO_BOOT_ARGS_SIZE - 1) and meets this profile's
@@ -112,6 +113,16 @@ class M2SleepArgs(unittest.TestCase):
                      'piano-wcn-sleep-release', 'piano-sleep-usb', 'piano-dark-idle', 'piano-sleep-sched'):
             self.assertIn(name, self.names, f'{name} missing from the M2 line')
 
+    def test_npu_daily_set(self):
+        # D1 2026-12-16 (docs/drivers/cdsp.md): the CDSP + FastRPC kexts default on (S47+) and the daily
+        # line carries the same four arguments D1 staged explicitly - the two enable knobs, the staged
+        # libdir (tooling/userland/stage.py's NPU_ROOT) and the trace knob.
+        for token in m2.NPU_ARGS:
+            k, _, v = token.partition('=')
+            self.assertEqual(self.names.get(k), [v], f'{k} must be exactly {token}')
+        self.assertEqual(self.record['npu'], list(m2.NPU_ARGS))
+        self.assertEqual(self.record['builder']['--arg'][-len(m2.NPU_ARGS):], list(m2.NPU_ARGS))
+
     def test_ledger19_clock_fix(self):
         # REA-ledger19 ONE change: the frozen piano-rtc-offset=1794397906 (measured against the
         # counter's 2026-11-11 zero point, stale after the 2026-11-23 full-drain re-zero) is off the
@@ -153,7 +164,7 @@ class M2SleepArgs(unittest.TestCase):
         self.assertEqual(self.names.get('piano-cpufreq-walt'), ['1'])
         self.assertEqual(self.names.get('piano-cpufreq-sweep'), ['1'])
         self.assertEqual(self.record['builder']['--arg'],
-                         [*m2.STAGE2, 'piano-cpufreq-walt=1', 'piano-cpufreq-sweep=1'])
+                         [*m2.STAGE2, 'piano-cpufreq-walt=1', 'piano-cpufreq-sweep=1', *m2.NPU_ARGS])
 
     def test_preset_coupled_gpu_tokens_retained(self):
         base = {boot_args.name_of(x): x.partition('=')[2] for x in self.base}

@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """The M2 deep-sleep daily ESP boot-args profile (goal M2, REA
 docs/drivers/sleep-wake-audit.md "ONE change"): the installed c17
-daily line plus the stage-2 deep-sleep set and the cool-skin CPU overrides, fitted under the merged
-boot-args budget by pruning the governed defaults.
+daily line plus the stage-2 deep-sleep set, the cool-skin CPU overrides and the NPU daily set (D1
+2026-12-16: piano-cdsp=1 piano-fastrpc=1 piano-fastrpc-libdir=/private/var/piano/npu-dsp
+piano-fastrpc-trace=1), fitted under the merged boot-args budget by pruning the governed defaults.
 
   m2-sleep-args.py [--out DIR]     print the profile and its checks (with --out: also write files)
 
@@ -34,7 +35,7 @@ too: piano-dpu-flip's second readers default it to 1 (the installed 4 keeps Nati
 frame copies), piano-backlight-android's PianoSensors reader defaults it to 0 (PianoBacklight reads 1;
 0 breaks the curve/revision sync), piano-power-policy's PianoUsbHost readers default it to 0
 (PianoPower reads 1; 0 unhooks the UCSI port manager). The builder recipe in the generated record
-passes the stage-2 tokens and both CPU overrides as explicit --arg edits.
+passes the stage-2 tokens, both CPU overrides and the four NPU arguments as explicit --arg edits.
 
 Retired (IMPL-WP8, the on-demand memory line): vm_compression_limit, the compressor pool's 6 GiB pin, leaves the profile by
 name, not by the prune. It is a change of value: k27 0137 sizes the pool from the memory the kernel manages when the argument
@@ -136,6 +137,12 @@ STAGE2 = ('piano-sleep-state=3', 'piano-sleep-rpmh=1', 'piano-llcc-island-live=1
           'piano-sleep-sched=1')
 
 CPU_OVERRIDES = ('piano-cpufreq-walt=1', 'piano-cpufreq-sweep=1')
+
+# The NPU daily set (D1 2026-12-16, docs/drivers/cdsp.md): the CDSP + FastRPC kexts now default on (S47+), and
+# the line carries the same four arguments D1 staged explicitly - the two enable knobs, the staged libdir
+# (tooling/userland/stage.py's NPU_ROOT) and the trace knob - so the daily line reads as the audited run.
+NPU_ARGS = ('piano-cdsp=1', 'piano-fastrpc=1', 'piano-fastrpc-libdir=/private/var/piano/npu-dsp',
+            'piano-fastrpc-trace=1')
 
 # Base tokens this profile leaves out on purpose although the leaving changes a value (so neither the value-neutral prune
 # nor RETIRED's row-less rule covers them); the builder gets them as --drop-arg. piano-cpufreq-hot: the pinned c17 value 95
@@ -250,7 +257,7 @@ def build():
         raise SystemExit(f'the pinned base line carries a duplicate name: {sorted(n for n in names if names.count(n) > 1)}')
     base_merged = ' '.join(base)
     drop = pruned_names()
-    edits = [*STAGE2, *CPU_OVERRIDES]
+    edits = [*STAGE2, *CPU_OVERRIDES, *NPU_ARGS]
     edit_names = {name_of(x) for x in edits}
     if len(edit_names) != len(edits):
         raise SystemExit('the M2 profile edits carry a duplicate name')
@@ -281,12 +288,12 @@ def build():
 
     record = {
         'status': 'HOST_PROFILE_NOT_DEVICE_TESTED', 'kind': 'm2-sleep-args',
-        'about': 'the installed c17 daily line with stage-2 deep-sleep and cool-skin CPU overrides, '
+        'about': 'the installed c17 daily line with stage-2 deep-sleep, cool-skin CPU overrides and the NPU daily set, '
                  'fitted under the merged budget by the governed-defaults prune',
         'base': {'from': '20261201-combined17/c17/base/esp-k273-v131y12y-v10-final-poolonly.json',
                  'line_bytes': len(BASE_LINE.encode()), 'tail_bytes': len(BASE_TAIL.encode()),
                  'merged_bytes': len(base_merged.encode()), 'tokens': len(base)},
-        'stage2': list(STAGE2),
+        'stage2': list(STAGE2), 'npu': list(NPU_ARGS),
         'drop': drop, 'retired': retired, 'cpu_drops': cpu_drops, 'keep_pins': sorted(KEEP),
         'line_bytes': len(loader.encode()), 'tail_bytes': len(tail_text.encode()), 'merged_bytes': merged_bytes,
         'tokens': len(words),

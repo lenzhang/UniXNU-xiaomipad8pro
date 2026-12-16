@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "about": "the NPU DSP runtime the daily line stages: the device's own CDSP files PianoFastrpc opens for the unsigned PD, recorded exactly as D1 (2026-12-16, pad1) staged them. The bytes are the stock dsp_a set from the owner's local copy (the Ubuntu port's xiaomipad-8pro-mainline/firmware/npu) and are never committed; each row's bytes and sha256 pin that copy, and tooling/userland/stage.py's unit piano-npu-dsp stages the three files byte for byte (every file of the source's source.json is checked against these rows first). The signed shell fastrpc_shell_3 is in the source set but is not staged: the driver opens the unsigned PD's shell. The daily ESP profile carries piano-fastrpc-libdir=/private/var/piano/npu-dsp explicitly (tooling/k273/m2-sleep-args.py NPU_ARGS, the D1 set), so the driver reads this directory first; its default lookup is piano-fastrpc-libdir (default /usr/lib/npu-dsp) and then this directory on ENOENT (PianoFastrpcPlan.h).",
+  "recorded": "2026-12-16",
+  "dest_root": "/private/var/piano/npu-dsp",
+  "unit": "piano-npu-dsp",
+  "source": {
+    "clone": "xiaomipad-8pro-mainline/firmware/npu",
+    "stock_build": "OS3.0.303.0.WPYCNXM",
+    "origin": "Unmodified files from this device model stock DSP partition; ELF32 Hexagon, not Android ARM libraries.",
+    "device_paths": "dsp_a:/cdsp/<name> (stage.py checks every row against the clone's source.json before staging)"
+  },
+  "files": [
+    {
+      "name": "fastrpc_shell_unsigned_3",
+      "bytes": 1334884,
+      "sha256": "21a58491879dcf1c77d0b6b421652513d3989ae91a2f754da1ca4a78d5d16908",
+      "owner": "root:wheel",
+      "mode": "0644"
+    },
+    {
+      "name": "libc++.so.1",
+      "bytes": 4032184,
+      "sha256": "43c7b5220b20e31c462b088c04401fab675982c6120312076d730e70c57c40bc",
+      "owner": "root:wheel",
+      "mode": "0644"
+    },
+    {
+      "name": "libc++abi.so.1",
+      "bytes": 901744,
+      "sha256": "c29fe8ca1e6d57c11183fd33368dc789850784d1afacd60f2af74de956838909",
+      "owner": "root:wheel",
+      "mode": "0644"
+    }
+  ],
+  "redistribution": "No redistribution permission has been obtained; remove upon request from the rights holder."
+}
