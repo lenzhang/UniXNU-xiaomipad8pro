@@ -760,7 +760,8 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
 
 void A830Dcvs::steer(uint64_t now)
 {
-    /* Wake boost: the first submission after idle -> >= 525 MHz for 50 ms. */
+    /* Wake boost: the first submission after idle opens the wake window; wanted() raises the level to the allowed
+     * ceiling inside it (the 525 MHz step left the GB subtests walking ~44 ms/level up from the idle floor). */
     const uint32_t submits=__atomic_load_n(&submits_,__ATOMIC_RELAXED);
     if(submits!=seenSubmits_) {
         seenSubmits_=submits;
@@ -783,7 +784,9 @@ uint8_t A830Dcvs::wanted(uint64_t now,bool idleMin) const
 {
     if(!config_.governor)return fixedLevel();
     uint8_t level=idleMin?1:policy_;
-    if(now<wakeUntil_)level=max8(level,levelAtLeast(config_.wakeBoostKhz));
+    /* Wake to the ceiling the governor may reach now (REA-gpu-dcvs-subtest-ramp-1216): the skin-band/thermal/guard/power
+     * clamps below still bound it, and wakeBoostKhz stays the enable — 0 (piano-gpu-idle=1) means no wake boost. */
+    if(now<wakeUntil_ && config_.wakeBoostKhz)level=max8(level,ceiling());
     if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
     if(now<lateUntil_)level=max8(level,lateLevel_);
     if(deadlineBoostActive(now))level=max8(level,deadlineBoostLevel_);
