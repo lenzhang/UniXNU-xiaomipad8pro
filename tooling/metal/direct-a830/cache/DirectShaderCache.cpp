@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <list>
 #include <mutex>
+#include <pwd.h>
 #include <sys/stat.h>
 #include <tuple>
 #include <unistd.h>
@@ -73,6 +74,11 @@ using Entry = State::Entry;
 // A temporary file that a crashed writer left behind is removed once it is this old.
 constexpr auto abandoned_temp_age = std::chrono::hours(1);
 
+// The directory below a per-user cache root that holds every cache of this
+// product: below the configured cache directory for user_options(), and below
+// the user's own directories for the fallbacks.
+constexpr const char cache_directory_name[] = "com.unixnu.piano.direct-a830";
+
 bool owned_directory(const std::filesystem::path& path, bool create = false)
 {
     if (create && ::mkdir(path.c_str(), 0700) && errno != EEXIST)
@@ -80,6 +86,66 @@ bool owned_directory(const std::filesystem::path& path, bool create = false)
     struct stat st {};
     return ::lstat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode) &&
            st.st_uid == ::geteuid() && !(st.st_mode & 0022);
+}
+
+// True when <root> is a directory that neither group nor other may write, or
+// does not exist yet, in which case its creator makes it private. A root that
+// is group- or other-writable is shared, so no tree below it is used.
+bool private_root(const std::filesystem::path& root)
+{
+    struct stat st {};
+    if (::lstat(root.c_str(), &st) != 0)
+        return true;
+    return S_ISDIR(st.st_mode) && !(st.st_mode & 0022);
+}
+
+// Creates the missing components of <path> with private permissions and returns
+// <path> when this process owns it in the end; empty when a component cannot be
+// made or the result is not private.
+std::filesystem::path private_directory(std::filesystem::path path)
+{
+    // Strip trailing separators and "." so lstat cannot follow a final symlink.
+    path = path.lexically_normal();
+    while (!path.empty() && path != path.root_path() && !path.has_filename())
+        path = path.parent_path();
+    if (path.empty())
+        return {};
+    std::vector<std::filesystem::path> missing;
+    struct stat st {};
+    for (auto dir = path.parent_path(); !dir.empty() && dir != dir.root_path(); dir = dir.parent_path()) {
+        if (::lstat(dir.c_str(), &st) == 0)
+            break;
+        if (errno != ENOENT)
+            return {};
+        missing.push_back(dir);
+    }
+    for (auto it = missing.rbegin(); it != missing.rend(); ++it)
+        if (!owned_directory(*it, true))
+            return {};
+    if (!owned_directory(path, true))
+        return {};
+    return path;
+}
+
+// The per-user directories to fall back to when a process cannot use its
+// configured cache directory, most preferred first. The user's Library/Caches
+// outlives a reboot; the temporary directory is cleaned, so it comes second.
+std::vector<std::filesystem::path> user_cache_fallbacks(bool render)
+{
+    const char* const kind = render ? "render" : "compute";
+    std::filesystem::path home;
+    if (const char* value = std::getenv("HOME"); value && *value)
+        home = value;
+    if (home.empty()) {
+        if (const passwd* user = ::getpwuid(::geteuid()); user && user->pw_dir)
+            home = user->pw_dir;
+    }
+    std::vector<std::filesystem::path> fallbacks;
+    if (!home.empty() && private_root(home))
+        fallbacks.push_back(home / "Library/Caches" / cache_directory_name / kind);
+    if (const char* value = std::getenv("TMPDIR"); value && *value && private_root(value))
+        fallbacks.push_back(std::filesystem::path(value) / cache_directory_name / kind);
+    return fallbacks;
 }
 
 bool write_all(int fd, const void* data, size_t bytes)
@@ -478,6 +544,22 @@ void scan(State& state)
 
 } // namespace
 
+namespace detail {
+
+std::filesystem::path usable_cache_directory(const std::filesystem::path& configured, bool render)
+{
+    if (owned_directory(configured, true))
+        return configured;
+    for (const std::filesystem::path& candidate : user_cache_fallbacks(render)) {
+        const std::filesystem::path made = private_directory(candidate);
+        if (!made.empty() && ::access(made.c_str(), W_OK) == 0)
+            return made;
+    }
+    return {};
+}
+
+} // namespace detail
+
 DirectShaderCache::Options DirectShaderCache::user_options(bool render)
 {
     Options options;
@@ -505,33 +587,19 @@ DirectShaderCache::Options DirectShaderCache::user_options(bool render)
         std::vector<char> base(size);
         if (!size || ::confstr(_CS_DARWIN_USER_CACHE_DIR, base.data(), size) != size)
             return options;
-        path = std::filesystem::path(base.data()) / "com.unixnu.piano.direct-a830";
-        if (!owned_directory(path, true))
+        // A process that cannot use the configured directory - a daemon whose
+        // cache folder belongs to another user - takes the first private
+        // per-user tree it can write, instead of losing the cache to memory.
+        path = detail::usable_cache_directory(
+            std::filesystem::path(base.data()) / cache_directory_name, render);
+        if (path.empty())
             return options;
         path /= render ? "render" : "compute";
 #endif
     }
-    // Strip trailing separators and "." so lstat cannot follow a final symlink.
-    path = path.lexically_normal();
-    while (!path.empty() && path != path.root_path() && !path.has_filename())
-        path = path.parent_path();
-    if (!path.empty()) {
-        // Create missing override components with private permissions too.
-        std::vector<std::filesystem::path> missing;
-        struct stat st {};
-        for (auto dir = path.parent_path(); !dir.empty() && dir != dir.root_path(); dir = dir.parent_path()) {
-            if (::lstat(dir.c_str(), &st) == 0)
-                break;
-            if (errno != ENOENT)
-                return options;
-            missing.push_back(dir);
-        }
-        for (auto it = missing.rbegin(); it != missing.rend(); ++it)
-            if (!owned_directory(*it, true))
-                return options;
-        if (owned_directory(path, true))
-            options.directory = std::move(path);
-    }
+    path = private_directory(std::move(path));
+    if (!path.empty())
+        options.directory = std::move(path);
     return options;
 }
 

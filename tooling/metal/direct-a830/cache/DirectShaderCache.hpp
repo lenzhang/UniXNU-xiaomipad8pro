@@ -29,6 +29,13 @@ namespace piano::a830 {
 
 namespace detail {
 struct DirectShaderCacheState;
+
+// The directory a process uses for its cache: <configured> when this process can
+// use it, otherwise the first per-user fallback directory that it can use, and
+// empty when none is, which leaves the cache in memory only. A fallback tree is
+// private like the configured one: created with mode 0700, owned by the caller,
+// and never below a group- or other-writable directory.
+std::filesystem::path usable_cache_directory(const std::filesystem::path& configured, bool render);
 } // namespace detail
 
 enum class DirectSourceKind : uint32_t { logical_spirv = 0, physical_air = 1 };
