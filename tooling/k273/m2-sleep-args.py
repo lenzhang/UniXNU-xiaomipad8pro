@@ -4,7 +4,7 @@
 docs/drivers/sleep-wake-audit.md "ONE change"): the installed c17
 daily line plus the stage-2 deep-sleep set, the cool-skin CPU overrides and the NPU daily set (D1
 2026-12-16: piano-cdsp=1 piano-fastrpc=1 piano-fastrpc-libdir=/private/var/piano/npu-dsp
-piano-fastrpc-trace=1), fitted under the merged boot-args budget by pruning the governed defaults.
+no per-invoke trace), fitted under the merged boot-args budget by pruning the governed defaults.
 
   m2-sleep-args.py [--out DIR]     print the profile and its checks (with --out: also write files)
 
@@ -139,10 +139,9 @@ STAGE2 = ('piano-sleep-state=3', 'piano-sleep-rpmh=1', 'piano-llcc-island-live=1
 CPU_OVERRIDES = ('piano-cpufreq-walt=1', 'piano-cpufreq-sweep=1')
 
 # The NPU daily set (D1 2026-12-16, docs/drivers/cdsp.md): the CDSP + FastRPC kexts now default on (S47+), and
-# the line carries the same four arguments D1 staged explicitly - the two enable knobs, the staged libdir
-# (tooling/userland/stage.py's NPU_ROOT) and the trace knob - so the daily line reads as the audited run.
-NPU_ARGS = ('piano-cdsp=1', 'piano-fastrpc=1', 'piano-fastrpc-libdir=/private/var/piano/npu-dsp',
-            'piano-fastrpc-trace=1')
+# the line carries D1's arguments explicitly - the two enable knobs and the staged libdir
+# (tooling/userland/stage.py's NPU_ROOT); NOT the per-invoke trace knob (a console line per invoke costs NPU throughput).
+NPU_ARGS = ('piano-cdsp=1', 'piano-fastrpc=1', 'piano-fastrpc-libdir=/private/var/piano/npu-dsp')
 
 # Base tokens this profile leaves out on purpose although the leaving changes a value (so neither the value-neutral prune
 # nor RETIRED's row-less rule covers them); the builder gets them as --drop-arg. piano-cpufreq-hot: the pinned c17 value 95

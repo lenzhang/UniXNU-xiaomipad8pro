@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Host checks for the M2 deep-sleep ESP boot-args profile (tooling/k273/m2-sleep-args.py).
 The daily line includes the stage-2 deep-sleep set from the L2 sleep REA, the cool-skin CPU overrides
-and the NPU daily set (D1 2026-12-16: piano-cdsp=1 piano-fastrpc=1 piano-fastrpc-libdir=... piano-fastrpc-trace=1).
+and the NPU daily set (D1 2026-12-16: piano-cdsp=1 piano-fastrpc=1 piano-fastrpc-libdir=...).
 
 - the budgets: the merged boot-args (the loader line + one space + the k27 0066 ADT tail, the kernel's
   own arithmetic) is < 4095 bytes (the kernel's PIANO_BOOT_ARGS_SIZE - 1) and meets this profile's
@@ -116,7 +116,7 @@ class M2SleepArgs(unittest.TestCase):
     def test_npu_daily_set(self):
         # D1 2026-12-16 (docs/drivers/cdsp.md): the CDSP + FastRPC kexts default on (S47+) and the daily
         # line carries the same four arguments D1 staged explicitly - the two enable knobs, the staged
-        # libdir (tooling/userland/stage.py's NPU_ROOT) and the trace knob.
+        # libdir (tooling/userland/stage.py's NPU_ROOT); the per-invoke trace stays off on the daily line.
         for token in m2.NPU_ARGS:
             k, _, v = token.partition('=')
             self.assertEqual(self.names.get(k), [v], f'{k} must be exactly {token}')

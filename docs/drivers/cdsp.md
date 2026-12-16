@@ -25,9 +25,9 @@ Both kexts now enable themselves when their boot argument is absent: PianoCdsp
 (`package/PianoCdsp/PianoCdspPlan.c`, the enable knob) and PianoFastrpc
 (`package/PianoFastrpc/PianoFastrpcPlan.c`). `piano-cdsp=0` / `piano-fastrpc=0` still
 turn the stack off; there is no new switch. The daily ESP profile carries the
-four arguments D1 staged on pad1 (2026-12-16, section D1) explicitly -
-`piano-cdsp=1 piano-fastrpc=1 piano-fastrpc-libdir=/private/var/piano/npu-dsp
-piano-fastrpc-trace=1` - through `NPU_ARGS` in `tooling/k273/m2-sleep-args.py`, so
+arguments D1 staged on pad1 (2026-12-16, section D1) explicitly -
+`piano-cdsp=1 piano-fastrpc=1 piano-fastrpc-libdir=/private/var/piano/npu-dsp`, without D1's
+`piano-fastrpc-trace=1` (one console line per invoke costs NPU throughput) - through `NPU_ARGS` in `tooling/k273/m2-sleep-args.py`, so
 every daily boot reads the same audited run and the kext defaults are proven by
 the boot itself, not only by the argument. The regress row `npu-cdsp-fastrpc-serving`
 (`tooling/regress/checks.tsv`) fails the run when the stage is down, the worker is
