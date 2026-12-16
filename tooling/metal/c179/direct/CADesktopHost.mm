@@ -8,6 +8,10 @@
 //
 // usage: CADesktopHost [frames=240] [warmup=30] [W=1280] [H=800]
 // env: WSDRAG_STATIC=1 leaves the window in place (an unchanged frame), WSDRAG_NOBLUR=1 drops the dock's backdrop blur,
+//      WSDRAG_SHAPES=1 adds the rounded primitives the pad renders as polygons (a circle, a pill, a clipped image, bordered keys),
+//      WSDRAG_SHADOW=1 adds shadow panels with and without a shadowPath, WSDRAG_BLUR=1 adds the vibrancy backdrop and a
+//      backgroundFilters panel, WSDRAG_PARTIAL=1 renders frame 1 whole, then re-renders a changed text sublayer's region alone
+//      (CARenderer's update rect),
 //      WSDRAG_SURFACES=1 backs each window with an IOSurface (as client windows are), WSDRAG_WINDOWS=N windows (4),
 //      WSDRAG_CENSUS=1 counts every Metal call and state Core Animation asks for, attributed to the calling image
 //      (census lines at exit; WSDRAG_CENSUS_STREAM=1 also prints each first sighting at once),
@@ -514,6 +518,135 @@ static CALayer *window(CGRect f, NSString *title, id content) {
     return w;
 }
 
+// WSDRAG_SHAPES=1: the rounded primitives the pad renders wrong (its photos show them as polygons): a circle (cornerRadius
+// half its size), a pill (cornerRadius half its height), both with cornerCurve continuous, an image clipped by
+// masksToBounds, and keyboard-key style rounded rects — a fill with a 1 px border. Each takes a different shader/mask
+// path in Core Animation's renderer; the census shows which one each layer hits.
+static void addShapes(CALayer *root, double W, double H) {
+    if (!getenv("WSDRAG_SHAPES")) return;
+    CALayer *circle = [CALayer layer];
+    circle.frame = CGRectMake(24, H * 0.55, 120, 120);
+    circle.cornerRadius = 60;                       // half its size: a circle
+    circle.cornerCurve = kCALayerCornerCurveContinuous;
+    circle.backgroundColor = rgb(0.85, 0.35, 0.2, 1);
+    [root addSublayer:circle];
+    CALayer *pill = [CALayer layer];
+    pill.frame = CGRectMake(170, H * 0.55 + 36, 220, 48);
+    pill.cornerRadius = 24;                         // half its height: a pill
+    pill.cornerCurve = kCALayerCornerCurveContinuous;
+    pill.backgroundColor = rgb(0.2, 0.6, 0.9, 1);
+    [root addSublayer:pill];
+    CALayer *photo = [CALayer layer];
+    photo.frame = CGRectMake(24, H * 0.55 + 150, 130, 130);
+    photo.contents = image(130, 130, 0.9, 0.75, 0.25);
+    photo.cornerRadius = 26;
+    photo.cornerCurve = kCALayerCornerCurveContinuous;
+    photo.masksToBounds = YES;                      // the clipped-image path
+    [root addSublayer:photo];
+    for (int i = 0; i < 8; i++) {                   // keyboard keys: a rounded rect, a fill and a 1 px border
+        CALayer *key = [CALayer layer];
+        key.frame = CGRectMake(24 + i * 34, H - 44, 30, 30);
+        key.cornerRadius = 6;
+        key.cornerCurve = kCALayerCornerCurveContinuous;
+        key.borderWidth = 1;
+        key.borderColor = rgb(0.35, 0.35, 0.4, 1);
+        key.backgroundColor = rgb(1, 1, 1, 0.92);
+        [root addSublayer:key];
+    }
+    puts("shapes: circle/pill/clipped-image/keys added");
+}
+
+// WSDRAG_SHADOW=1: the shadow path both ways — a panel with a shadowPath (CA shadows the path itself) and the same panel
+// with the shadowPath cleared, where Core Animation must derive the shadow from the layer's own content (an offscreen
+// mask pass). The pad renders both as hard grey slabs.
+static void addShadow(CALayer *root, double W, double H) {
+    if (!getenv("WSDRAG_SHADOW")) return;
+    const CGSize off = CGSizeMake(0, -8);
+    CALayer *path = [CALayer layer];
+    path.frame = CGRectMake(W * 0.52, H * 0.16, 230, 150);
+    path.backgroundColor = rgb(0.97, 0.97, 0.97, 1);
+    path.cornerRadius = 12;
+    path.shadowOpacity = 0.5;
+    path.shadowRadius = 20;
+    path.shadowOffset = off;
+    path.shadowPath = (__bridge CGPathRef)CFBridgingRelease(CGPathCreateWithRoundedRect(path.bounds, 12, 12, nullptr));
+    [path addSublayer:text(@"shadow with a path", CGRectMake(14, 60, 200, 20), 15, rgb(0.1, 0.1, 0.1, 1))];
+    [root addSublayer:path];
+    CALayer *nopath = [CALayer layer];
+    nopath.frame = CGRectMake(W * 0.52 + 30, H * 0.16 + 40, 230, 150);
+    nopath.backgroundColor = rgb(0.93, 0.95, 0.98, 1);
+    nopath.cornerRadius = 12;
+    nopath.shadowOpacity = 0.5;
+    nopath.shadowRadius = 20;
+    nopath.shadowOffset = off;
+    nopath.shadowPath = nil;                        // CA must derive the shadow from the layer itself
+    [nopath addSublayer:text(@"shadow without a path", CGRectMake(14, 60, 210, 20), 15, rgb(0.1, 0.1, 0.1, 1))];
+    [root addSublayer:nopath];
+    puts("shadow: with-shadowPath and without added");
+}
+
+// WSDRAG_BLUR=1: the vibrancy material path as far as CA's API reaches — a CABackdropLayer with a gaussianBlur filter
+// over the coloured wallpaper, with the vibrancy keys it answers (probed by KVC, each outcome printed), traffic lights
+// and text over it like the Finder sidebar the pad renders empty with offset duplicate lights; plus a panel whose
+// backgroundFilters carry a gaussianBlur (the background-filter compositor path).
+static void addBlur(CALayer *root, double W, double H) {
+    if (!getenv("WSDRAG_BLUR")) return;
+    id blur = ((id (*)(id, SEL, id))objc_msgSend)(objc_getClass("CAFilter"), sel_registerName("filterWithType:"), @"gaussianBlur");
+    if (blur) [blur setValue:@20 forKey:@"inputRadius"];
+    Class backdrop = objc_getClass("CABackdropLayer");
+    if (backdrop && blur) {
+        CALayer *bd = [backdrop layer];
+        bd.frame = CGRectMake(8, 40, 200, H - 130);
+        bd.cornerRadius = 10;
+        bd.masksToBounds = YES;
+        bd.filters = @[blur];
+        for (const char *key in {"vibrancy", "vibrancyBlendingColor"}) {   // the material keys the backdrop answers, if it does
+            @try {
+                if (!strcmp(key, "vibrancy")) [bd setValue:@"sidebar" forKey:key];
+                else [bd setValue:(__bridge id)rgb(1, 1, 1, 0.5) forKey:key];
+                printf("blur-key %s=ok\n", key);
+            } @catch (id e) { printf("blur-key %s=refused (%s)\n", key, e.description.UTF8String ?: "?"); }
+        }
+        [root addSublayer:bd];
+        CALayer *side = [CALayer layer];            // the sidebar content over the material
+        side.frame = bd.frame;
+        side.backgroundColor = rgb(1, 1, 1, 0.18);
+        [root addSublayer:side];
+        const double lights[3][3] = {{1, 0.37, 0.34}, {1, 0.75, 0.2}, {0.15, 0.78, 0.25}};
+        for (int i = 0; i < 3; i++) {
+            CALayer *l = [CALayer layer];
+            l.frame = CGRectMake(16 + i * 20, 48, 12, 12);
+            l.cornerRadius = 6;
+            l.backgroundColor = rgb(lights[i][0], lights[i][1], lights[i][2], 1);
+            [root addSublayer:l];
+        }
+        [root addSublayer:text(@"Vibrancy", CGRectMake(16, 70, 160, 18), 14, rgb(0, 0, 0, 1))];
+        for (int i = 0; i < 5; i++)
+            [root addSublayer:text([NSString stringWithFormat:@"Sidebar item %d", i + 1],
+                                   CGRectMake(24, 100 + i * 26, 150, 18), 12, rgb(0.15, 0.15, 0.15, 1))];
+    }
+    if (blur) {                                     // the backgroundFilters path: a panel that blurs what is behind it
+        CALayer *bf = [CALayer layer];
+        bf.frame = CGRectMake(W * 0.62, H - 190, 170, 120);
+        bf.backgroundColor = rgb(1, 1, 1, 0.3);
+        bf.cornerRadius = 12;
+        bf.backgroundFilters = @[blur];
+        bf.masksToBounds = YES;
+        [root addSublayer:bf];
+    }
+    puts("blur: vibrancy backdrop and backgroundFilters panel added");
+}
+
+// The first text sublayer in a layer's subtree (WSDRAG_PARTIAL changes one of them and re-renders its region alone).
+static CATextLayer *firstTextLayer(CALayer *l) {
+    for (CALayer *s in l.sublayers) {
+        if ([s isKindOfClass:CATextLayer.class]) return (CATextLayer *)s;
+        CATextLayer *t = firstTextLayer(s);
+        if (t) return t;
+    }
+    return nil;
+}
+
 // The WindowServer stack's Metal selectors (SkyLight, QuartzCore, CoreImage, CoreDisplay, CoreVideo, IOSurface) that a real
 // device's objects answer. Each row is "kind selector" or "kind selector n/a reason"; every row without n/a must be a method the
 // device under test's object of that kind implements itself (an explicit implementation or an explicit error), never a forward.
@@ -695,6 +828,9 @@ int main(int argc, char **argv) {
             ic.masksToBounds = YES;
             [dock addSublayer:ic];
         }
+        addShapes(root, W, H);
+        addShadow(root, W, H);
+        addBlur(root, W, H);
         [CATransaction commit];
         [CATransaction flush];
 
@@ -706,7 +842,13 @@ int main(int argc, char **argv) {
         r.bounds = CGRectMake(0, 0, W, H);
         CALayer *front = wins.lastObject;
         const CGPoint p0 = front.position;
-        const bool moving = !getenv("WSDRAG_STATIC");
+        // WSDRAG_PARTIAL=1: the window stays put; frame 1 renders whole, every later frame re-renders only the region a
+        // changed text sublayer covers (CARenderer's update rect) — the partial-redraw path the pad loses content on.
+        const bool partial = getenv("WSDRAG_PARTIAL") != nullptr;
+        bool moving = !getenv("WSDRAG_STATIC");
+        if (partial) moving = false;
+        CATextLayer *edit = partial ? firstTextLayer(front) : nil;
+        if (partial && !edit) { puts("FAIL: partial has no text layer to change"); return 1; }
         std::vector<double> wall_ms;
         std::vector<uint64_t> draws;
         std::map<std::string, double> th0;
@@ -724,8 +866,17 @@ int main(int argc, char **argv) {
                 [CATransaction commit];
                 [CATransaction flush];
             }
+            CGRect damage = CGRectMake(0, 0, W, H);
+            if (partial && edit && f > 0) {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                edit.string = [NSString stringWithFormat:@"Frame %d, the line that changed", f];
+                [CATransaction commit];
+                [CATransaction flush];
+                damage = [edit convertRect:edit.bounds toLayer:root];   // the changed region alone
+            }
             [r beginFrameAtTime:CACurrentMediaTime() timeStamp:nullptr];
-            [r addUpdateRect:CGRectMake(0, 0, W, H)];
+            [r addUpdateRect:damage];
             [r render];
             [r endFrame];
             id<MTLCommandBuffer> cb = [q commandBuffer];
@@ -741,8 +892,8 @@ int main(int argc, char **argv) {
         auto pct = [&](double p) { return s.empty() ? 0 : s[std::min(s.size() - 1, (size_t)(p * s.size()))]; };
         std::vector<uint64_t> ds = draws;
         std::sort(ds.begin(), ds.end());
-        printf("frames=%d warmup=%d moving=%d wall_p50=%.2f wall_p90=%.2f wall_max=%.2f fps_span=%.1f cpu_ms_per_frame=%.2f draws_per_frame_p50=%llu status=%s\n",
-               frames, warm, moving, pct(0.5), pct(0.9), s.empty() ? 0 : s.back(), frames * 1e3 / span, cpu / frames,
+        printf("frames=%d warmup=%d moving=%d partial=%d wall_p50=%.2f wall_p90=%.2f wall_max=%.2f fps_span=%.1f cpu_ms_per_frame=%.2f draws_per_frame_p50=%llu status=%s\n",
+               frames, warm, moving, partial, pct(0.5), pct(0.9), s.empty() ? 0 : s.back(), frames * 1e3 / span, cpu / frames,
                ds.empty() ? 0ull : (unsigned long long)ds[ds.size() / 2], failed ? "FAIL" : "OK");
         std::vector<std::pair<double, std::string>> per;
         for (auto &kv : th1) {
