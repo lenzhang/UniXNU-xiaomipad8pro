@@ -48,7 +48,7 @@ int main() {
     const Lines loud = replay(true);
     assert(loud.size()==28 && loud==archive);
     assert(loud[0]=="R3a TEMP at-us=0 gpu-valid=03 gpu-max=700 gpu-raw=0,14,0,0,0,0,0,0 board-ok=1 state=0 valid=0 disabled=0 rounds=0 period=0 msm=0 quiet=0 age-ms=0,0 sample-us=0,0 ready=0 high=0 sticky=0 reason=0 opened-us=0 failed-us=0 inhibit=0");
-    assert(loud[1]=="R3b THERM at-us=0 seq=0 reads=0 min-valid=3 gap-us=0 peaks=0,0,0,0,0,0,0,0 raw=700 filtered=0 trend=0 step=3 board-cap=0 effective=6 downs=0 ups=0 healthy=0");
+    assert(loud[1]=="R3b THERM at-us=0 seq=0 reads=0 min-valid=3 gap-us=0 peaks=0,0,0,0,0,0,0,0 raw=700 filtered=0 filtered-peak=0 trend=0 step=3 skin-band=0 board-cap=0 effective=6 downs=0 ups=0 healthy=0");
     assert(loud[2]=="R3b RESF at-us=0 ms l7=0 l8=0 l9=0 l10=0 l11=0 l12=0 l13=0 l14=0");
     assert(loud[3]=="R3b ACKS at-us=0 a1=0 a2=0 a3=0 a4=0 a5=0 a6=0 a7=0 a8=0 a9=0 a10=0 a11=0 a12=0 a13=0 a14=0 fail=0");
     const Lines quiet = replay(false);
