@@ -40,6 +40,9 @@ program = r'''
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <cstring>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <utility>
@@ -49,6 +52,7 @@ program = r'''
 @end
 @implementation NAMDirectObject
 @end
+using DirectAirLibrary = std::shared_ptr<struct PianoNamAirLibrary>;
 ''' + objects + r'''
 @implementation NAMDirectDynamicLibrary
 @end
