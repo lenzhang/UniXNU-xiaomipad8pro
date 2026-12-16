@@ -256,7 +256,7 @@ once); the fixed level (mode 2) has no power caps and ignores it. One line per c
 |---|---|---|
 | `piano-thermal=N` | 0 | 0 off (probe declines, nothing mapped); 1 readout: loads only; 2 readout + protection |
 | `piano-thermal-shutdown=1` | 0 | at level 2's critical state: halt (`reboot_kernel(RB_HALT)`); 0 logs only |
-| `piano-thermal-warm=<C>` / `-margin=<C>` | 85 / 10 | warm (a log line); critical = stock critical (125) - margin, held 1 s |
+| `piano-thermal-warm=<C>` / `-margin=<C>` | 85 / 10 | warm (a log line); the margin drives the CPU ladder's cut (125 - margin, `-cut` below); the policy halts at the stock critical (125, margin 0 since 2026-12-16), held 1 s |
 | `piano-thermal-poll-ms` / `-log-s` / `-delay` | 1000 / 30 / 0 | base poll and policy period; report period; start delay (s) |
 | `piano-thermal-warm-poll=<C>` / `-warm-ms` | 70 / 250 | the warm tier: from this hottest reading, poll this often |
 | `piano-thermal-fast-ms` / `-fast-mhz` | 10 / 2500 | the fast tier (near a trip or the ceiling, limited, or a cluster above this clock from `-fast-temp` up); also the thermal limit's step |
@@ -299,8 +299,9 @@ All RAM boots with the cable, owner present. Every level is off by default, so a
    `PIANO_GPU=2 PIANO_VMM_PRESENT=0 PIANO_RESET_AFTER=300 PIANO_EXTRA_ARGS="panic_on_crash_disabled=1 piano-usb=2 piano-thermal=1" tooling/k27/build-native-image.sh`
    then `tooling/native/native-loop.sh out/ram/boot-piano-macos-ram-A-bundled.img`. Expected (numbers are examples):
    ```
-   PianoThermal: start: piano-thermal=1 piano-cpufreq=0 shutdown=0 poll 1000 ms, log every 30 s, warm 85 C, critical margin 10 C, ...
+   PianoThermal: start: piano-thermal=1 piano-cpufreq=0 shutdown=0 poll 1000 ms, log every 30 s, warm 85 C, ladder margin 10 C, ...
    PianoThermal: level 1: readout only: loads, nothing written
+   PianoThermal: halt thresholds: cpu0 125.0 C cpu1 125.0 C gpu 125.0 C nsp 125.0 C (stock critical, margin 0); shutdown=0
    PianoThermal: tsens0 cpu0 @0xc228000: version 2.x.y (0x...), ctrl 0x...: enabled, 15 sensors enabled (DT 15, matches), result temperature
    PianoThermal: tsens0 cpu0: TM int-en 0x..., up/low status 0x0, critical status 0x0, trdy 0x1; hardware thresholds: critical ..., upper ...
    PianoThermal: scmi: tx channel @0x17b4e000 (read only): status 0x1 (free), flags 0x0, length ..., last header 0x...
@@ -715,7 +716,8 @@ specification only); PI = `docs/power-irq.md` §2.1.
   against the register (the handler changes it on its own); a bit about to be unmasked has its clear pulsed first (a stale latch);
   a bit recorded but not yet processed stays masked.
 - **Rest** = every armed sensor low, no unarmed sensor at 70 C or more, no fast hold, no test, nothing suspect. Safety: under 85 C
-  nothing in the policy acts (warm is 85, passive 105/118, critical 115 C); 85 C is 20 C under the lowest passive trip, and at
+  nothing in the policy acts (warm is 85, passive 105/118, critical 125 C - the stock critical, margin 0); 85 C is 20 C under the
+  lowest passive trip, and at
   200 C/s the fast hold reaches the near-trip tier (95 C) within ~50 ms of the interrupt.
 - **Misses**: an armed sensor 2 C past its threshold with no interrupt is suspect: the fast tier at once (when it is a rise), 50 ms
   of grace, then a miss, and the poll changes its state itself. Three misses in a row (an interrupt in between resets the run).
