@@ -9,10 +9,17 @@
 #include "../../include/PianoBoardTemps.h"
 struct A830R3bThermal {
     static constexpr uint64_t Lease=250000000,Period=100000000;
+    /* gpu-hot-release (S44, 2026-12-16): after a GpuHot release on the android ladder the up-steps are capped at relTop
+     * (the trip level minus one) until the filtered die has stayed at or below coolDeci for this long, so a workload that
+     * resumes hot cannot pull the clock back to the trip level before the filter confirms the die is no longer rising. */
+    static constexpr uint64_t RelTopHoldNs=3000000000ull;
     /* gpu/daily4: the ladder's top GMU level, the qualified ceiling (7 = 607 MHz; 8 = 660, 9 = 734 on the 660/734 step;
      * gpu/fullopp1: up to 14 = 1100 MHz). */
     uint8_t top=7;
     uint8_t step=3,entryRounds=0,releaseRounds=0,minValid=255;
+    /* gpu-hot-release: the post-release up-step cap (0 = none) and the start of its cool-filter dwell. */
+    uint8_t relTop=0;
+    uint64_t relTopCoolSince=0;
     /* gpu-soft-floor (2026-12-15, the kernel lane's GB 7.1 second-half clock ladder): the android path's soft-ladder down-step stops
      * here. Default 3, the old floor (2026-12-16, session14 on pad2: stop 13 cost GB RAW -30 % twice, Fluid -6 %); 13 = 1050 MHz,
      * Android's held level, is the opt-in. machdep.piano_gpu_soft_floor_level sets it (1..14):
@@ -205,9 +212,19 @@ struct A830R3bThermal {
                 trend=delta>32?1:delta<-32?-1:0;trendAt=now;trendRef=filter16;
             }
         }
+        /* gpu-hot-release: the post-release up-step cap. While relTop holds, the ladder cannot climb past it even though the
+         * filter is cool, until the filter has stayed at or below coolDeci for RelTopHoldNs; a hot filter resets the dwell. */
+        uint8_t effTop=top;
+        if(relTop && relTop<top) {
+            if(filter16<=coolDeci*16) {
+                if(!relTopCoolSince)relTopCoolSince=now;
+                else if(now-relTopCoolSince>=RelTopHoldNs) {relTop=0;relTopCoolSince=0;effTop=top;}
+                else effTop=relTop;
+            } else {relTopCoolSince=0;effTop=relTop;}
+        }
         if(!running || !healthy || boardCap || (android && !skinValid) || raw>=softDeci || filter16>coolDeci*16)coolSince=0;
         else if(!coolSince)coolSince=now;
-        else if(now-coolSince>=2000000000ull && step<top) {++step;++ups;events|=1;coolSince=now;}
+        else if(now-coolSince>=2000000000ull && step<effTop) {++step;++ups;events|=1;coolSince=now;}
         /* gpu-soft-ladder: on the android (fullopp) path the soft die ladder enters on the filtered value alone. The single-sample raw
          * entry let a 100-200 ms hotspot spike drop a level while the filter never reached 95 C (0 of 904 GB samples), and the 2 s
          * filtered release then held it there. Without android the R3b-607 rules keep the raw entry. The hard exits (raw >= hardDeci,
@@ -244,7 +261,7 @@ struct A830R3bThermal {
     void resumeAfter(uint64_t now,uint64_t asleepNs) {
         if(!asleepNs)return;
         const uint64_t at=now-asleepNs;
-        uint64_t *const stamps[]={&last,&freshAt,&downAt,&coolSince,&trendAt};
+        uint64_t *const stamps[]={&last,&freshAt,&downAt,&coolSince,&relTopCoolSince,&trendAt};
         for(uint64_t *s:stamps)if(*s && *s<=at)*s+=asleepNs;   // at itself: the whole gap since it is the sleep
     }
 };

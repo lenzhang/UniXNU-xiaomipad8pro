@@ -82,6 +82,17 @@ public:
     // thresholds; a sensor incident needs healthy readings below all hard exits.
     static constexpr int32_t GpuCoolDeci=600;
     static constexpr uint64_t CoolDwellNs=30000000000ull;
+    /* gpu-hot-release (S44, 2026-12-16): the android ladder's 100 C GPU exit released on a deep 60 C / 30 s cool and restarted
+     * the ladder at the floor (3), losing ~520-540 level-seconds per trip (REA-s43). The closed-loop fit of the two S43 bursts
+     * (cooling Ta~48 C / tau~3 s at GMU 1, heating to 100 C in ~8 s at GMU 14) shows the die is well under 75 C within ~2 s of
+     * the exit and the post-exit workload never re-reaches 100 C, so the android GpuHot latch now releases on the die under
+     * GpuHotReleaseDeci (72 C) for GpuHotReleaseDwellNs (4 s) of continuous run time and restarts the ladder at the trip level
+     * minus one (13), holding the post-release top at 13 (A830R3bThermal::relTop) until the filter confirms the die is cool.
+     * The hard exits (raw 100 C, 105 C halt), the soft-ladder entry, the spike immunity and every non-android / non-GpuHot
+     * release are unchanged. */
+    static constexpr int32_t GpuHotReleaseDeci=720;
+    static constexpr uint64_t GpuHotReleaseDwellNs=4000000000ull;
+    static constexpr uint8_t GpuHotRestartStep=13;
     static const char *reasonName(uint32_t r) {
         static const char *const names[]={"none","vote","gpuhot","boardhot","sensor","expired"};
         return names[r<=5?r:0];
@@ -94,8 +105,9 @@ public:
     }
     uint32_t latchTrips() const {return __atomic_load_n(&latchTrips_,__ATOMIC_ACQUIRE);}
     uint64_t latchReleasedAt() const {return __atomic_load_n(&latchReleasedAt_,__ATOMIC_ACQUIRE);}
-    /* machdep.piano_gpu_limits' inputs: the release dwell's start in ns (the next re-check is its CoolDwellNs end) and
-     * the incident's peak die reading. Same thread writes and reads in the guard; plain loads for the tests. */
+    /* machdep.piano_gpu_limits' inputs: the release dwell's start in ns (the next re-check is its dwell end - CoolDwellNs,
+     * or GpuHotReleaseDwellNs for the android GpuHot latch) and the incident's peak die reading. Same thread writes and
+     * reads in the guard; plain loads for the tests. */
     uint64_t latchDwellSinceNs() const {return dwellSince_;}
     int32_t latchPeakDeci() const {return latchPeak_;}
     uint64_t openedAt() const {return __atomic_load_n(&openedAt_,__ATOMIC_ACQUIRE);}
@@ -293,13 +305,17 @@ private:
            recovery_->pending() || recovery_->busy() || recovery_->lost() || (!power_->guardLimit() && !recovery_->qualificationLowConfirmed()) || !cool) {
             dwellSince_=0;return;
         }
+        /* gpu-hot-release: the android GpuHot latch releases on the short 72 C / 4 s dwell; every other reason (and the
+         * non-android GpuHot) keeps the deep 60 C / 30 s cool. */
+        const uint64_t dwell=(thermal_.android && reason()==A830QualGpuHot)?GpuHotReleaseDwellNs:CoolDwellNs;
         if(!dwellSince_)dwellSince_=now;
-        else if(now-dwellSince_>=CoolDwellNs)releaseLatch(now);
+        else if(now-dwellSince_>=dwell)releaseLatch(now);
     }
     /* gpu-nolatch: the release. The sticky latch (A830PowerState::releaseQualification, its one false-writer) and the
-     * incident clear, the old permit window drops, the ladder restarts at level 3 (the published cap byte follows), the
-     * dwell and the incident peak reset, and the one diagnostic line fires; the armed permit (or the daily auto-arm, or
-     * the legacy armed_ below) then re-opens through the normal path once the entry rounds are fresh. */
+     * incident clear, the old permit window drops, the ladder restarts (the published cap byte follows) at level 3, or at
+     * the trip level minus one for the android GpuHot latch (gpu-hot-release), the dwell and the incident peak reset, and
+     * the one diagnostic line fires; the armed permit (or the daily auto-arm, or the legacy armed_ below) then re-opens
+     * through the normal path once the entry rounds are fresh. */
     void releaseLatch(uint64_t now) {
         const uint32_t r=reason();
         const uint64_t fired=failedAt();
@@ -311,8 +327,14 @@ private:
         __atomic_store_n(&openedAt_,0,__ATOMIC_RELEASE);
         dwellSince_=0;latchPeak_=0;
         if(r3b_) {
-            thermal_.step=3;thermal_.coolSince=0;   // the ladder restarts at the floor
-            __atomic_store_n(&thermal_.snapshot,(thermal_.published()&~255ull)|3,__ATOMIC_RELEASE);
+            /* gpu-hot-release: the android GpuHot latch restarts the ladder at the trip level minus one (13, clamped to the
+             * top) and caps the post-release up-step there (relTop) until the filter confirms the die is cool; every other
+             * reason restarts at the floor (3) as before. The published cap byte follows the restart step. */
+            const uint8_t restart=(thermal_.android && r==A830QualGpuHot)?
+                (thermal_.top<GpuHotRestartStep?thermal_.top:GpuHotRestartStep):3;
+            thermal_.step=restart;thermal_.coolSince=0;
+            if(thermal_.android && r==A830QualGpuHot) {thermal_.relTop=restart;thermal_.relTopCoolSince=0;}
+            __atomic_store_n(&thermal_.snapshot,(thermal_.published()&~255ull)|restart,__ATOMIC_RELEASE);
             thermal_.events|=1;   // an up event: the R3b EVENT line marks the release tick
         }
         if(latchNote_)latchNote_(latchNoteContext_,now,fired,peak,__atomic_load_n(&latchTrips_,__ATOMIC_ACQUIRE),r);
@@ -343,19 +365,21 @@ private:
             else if(now-openedAt()>=windowNs_)fault(A830QualExpired,now);
         }
         /* gpu-nolatch: the releasable latch's cool-down dwell, and its release. reason() names the incident - any of the
-         * five. Temperature reasons (GpuHot/BoardHot) want their deep cool: the die strictly below 60 C and the exit's
-         * board source gone (the NTCs under the 60/35 hold, XO under its 70 C clear), continuously for 30 s of run time.
-         * The others (Sensor, Expired, Vote) want only readings the fault block above cannot immediately re-fault on -
-         * healthy, valid, nothing at a hard exit; a persistently invalid sensor keeps the guard's conservative
-         * cap and this re-checks it every round. One hot or unknown round restarts the dwell. The release clears the
-         * sticky latch and the incident, drops the old permit window, restarts the ladder at level 3 (the published cap
-         * follows) and logs the one line; the daily auto-arm below or the armed operator permit then re-opens it once
-         * the entry rounds are fresh. */
+         * five. The android GpuHot latch (gpu-hot-release) wants the shallow cool: the die strictly below 72 C and the
+         * exit's board source gone, continuously for 4 s of run time. The other temperature reason (BoardHot) and every
+         * non-android GpuHot keep the deep cool: the die strictly below 60 C and the board source gone (the NTCs under
+         * the 60/35 hold, XO under its 70 C clear), continuously for 30 s. The others (Sensor, Expired, Vote) want only
+         * readings the fault block above cannot immediately re-fault on - healthy, valid, nothing at a hard exit; a
+         * persistently invalid sensor keeps the guard's conservative cap and this re-checks it every round. One hot or
+         * unknown round restarts the dwell. The release clears the sticky latch and the incident, drops the old permit
+         * window, restarts the ladder (the published cap follows) and logs the one line; the daily auto-arm below or the
+         * armed operator permit then re-opens it once the entry rounds are fresh. */
         {
             const uint32_t r=reason();
             bool cool=false;
             if(r==A830QualGpuHot || r==A830QualBoardHot)
-                cool=thermal_.healthy && gpuOk && thermal_.raw<GpuCoolDeci &&
+                cool=thermal_.healthy && gpuOk &&
+                     thermal_.raw<(r==A830QualGpuHot && thermal_.android?GpuHotReleaseDeci:GpuCoolDeci) &&
                      (fullopp_?!thermal_.xoHot:(boardOk && board.valid==3 && board.state==PIANO_BOARD_TEMPS_RUNNING &&
                       board.milli_c[0]<60000 && board.milli_c[1]<35000));
             else cool=thermal_.healthy && gpuOk && thermal_.raw<thermal_.hardDeci && !hardBoard;
