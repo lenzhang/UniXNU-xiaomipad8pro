@@ -22,6 +22,7 @@ patches=(
   "$lineage/stitching-signature-relax-realpair-tests-installed.patch"
   "$lineage/air-mps-linked-pipeline-installed.patch"
   "$lineage/bridge-0010-core-image-kernel-libraries.patch"
+  "$lineage/bridge-0012-srgb-extended-range-blend-rounded-model.patch"
   "$here/air/0012-translator-Keep-fallback-function-constants-undefined.patch"
   "$here/air/0013-translator-loop-unroll-request-to-OpLoopMerge.patch"
   "$lineage/air-buffer-table-vector-offsets-installed.patch"
