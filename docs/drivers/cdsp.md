@@ -60,6 +60,40 @@ time. Vendor firmware and DSP binaries are outside the repository.
 Host tests exercise the protocol and build paths. The B1 audio and sensor
 regression boot, B2 PAS and GLINK, and B3 calculator round trip require a tablet.
 
+## D1: the NPU lane probe (REA 2026-12-16)
+
+The D1 kit is one RAM image and one pad check. What it needs:
+
+- Boot arguments: `piano-cdsp=1 piano-fastrpc=1 piano-fastrpc-libdir=/private/var/piano/npu-dsp
+  piano-fastrpc-trace=1`, appended after the base kernel arguments through `PIANO_EXTRA_ARGS` when
+  `tooling/bootimg/build-ram-images.py` builds the macOS RAM image (the qualify cdsp lane's set).
+  `PIANO_CDSP_AB=1` is not usable for D1: both of its entries leave FastRPC disabled.
+- Userland: the `tooling/userland/stage.py` unit `piano-npu-dsp` stages the unsigned PD's shell
+  (`fastrpc_shell_unsigned_3`) and the libc++ pair from the owner's local `dsp_a`/`dsp_b` copy into
+  `/usr/lib/npu-dsp`, with `/private/var/piano/npu-dsp` as the fallback (above). The unit installs
+  after the driver has started; with the shell present the stage-4 park turns into `up=1`.
+- Calculator: `libcalculator_skel.so` in the same libdir
+  (`tooling/native/fastrpc/build-calculator-skel.sh`) is the B3 round trip and the probe's `htp`
+  line.
+- Probe: `tooling/native/npu-coreml-probe/build.sh` (arm64e, host SDK; the binary is never
+  committed) pushed to the pad over ssh, and the sample model from
+  `tooling/native/npu-coreml-probe/build-sample-model.py` (a venv with coremltools; the compiled
+  `sample.mlmodelc` is a fixture, never committed).
+- KC space: `kc-space.py --simulate --add PianoCdsp:DATA=17488 --add PianoFastrpc:DATA=24816`
+  against the newest KC (out/k27/kc-k27-native.bin, 2026-12-01, 115,654,656 bytes, 29 natives) FITS:
+  zero no-room failures under all three strategies; after the adds `__DATA` holds 649.4 KiB free,
+  largest gap 167.9 KiB (first-fit and largest-first first-fit) / 269.9 KiB (best-fit). The relief
+  in docs/kc-space.md is not needed.
+
+Pad gate after `fastboot -s "$SERIAL" boot "$image"`:
+
+    npu-coreml-probe --model <dir>/sample.mlmodelc --predictions 500 --htp-roundtrips 1000
+
+Expected lines, the REA's root-cause branch: `compute devices = cpu, gpu` (no neural-engine entry;
+the host control prints `ane, gpu, cpu`), the plan's support and preferred lines, `cpu inferences/s`
+and `gpu inferences/s`, `fastrpc state` with `up=1`, and `htp roundtrip/s`. B1 (audio and sensor),
+B2 (PAS and GLINK) and B3 (calculator) pass on the same boot.
+
 ### PAS completes and ready times out
 
 The piano boot DT and the SM8750 Linux DTSI list CDSP SMP2P items `<94 432>`
