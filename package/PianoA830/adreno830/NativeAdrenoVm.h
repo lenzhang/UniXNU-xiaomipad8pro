@@ -108,6 +108,9 @@ struct NativeAdrenoVmPagedStats {
     /* perf lane B2b: the 64 KiB leaf runs the paged tables wrote with the contiguous hint and the aligned blocks that could not be
      * (a fallback, never a refusal), and the chunked backing's counts (native_adreno_chunk_stats, NativeAdrenoMemory.h). */
     uint64_t hint_runs,hint_fallbacks,chunk_bos,chunk_chunks,chunk_unaligned,chunk_fallbacks;
+    /* review P1: the bound on the chunked backing - the BOs it turned away to the page list, and the live kernel-wired bytes it
+     * bounds (native_adreno_chunk_stats[4] and native_adreno_chunk_live, NativeAdrenoMemory.h). */
+    uint64_t chunk_over_budget,chunk_live;
 };
 /* Coherence level (ARCHITECTURE 4.14.1, 3.6 pagani-gpu-coherent): 0 every GPU mapping non-cacheable; 1 GPU-read-only imports
  * write-back inner-shareable (needs V9a); 2 also GPU-written imports and own BOs a client maps write-back (CachedCoherent, needs

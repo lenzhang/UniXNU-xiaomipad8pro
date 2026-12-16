@@ -2361,6 +2361,19 @@ int sysctlGpuPt(struct sysctl_oid *,void *,int,struct sysctl_req *req)
     line[bytes]='\n';
     const int error=SYSCTL_OUT(req,line,bytes+1);
     if(error)return error;
+    if(row==4) {   // review P1: the bound on the chunked backing, which NativeAdrenoPagedLine.h does not carry
+      PianoTemporary<char[200]> boundStorage;
+      if(!boundStorage)return ENOMEM;
+      auto &bound=boundStorage.get();
+      typedef unsigned long long u64;
+      const int bound_count=snprintf(bound,sizeof(bound),"pt4: over budget %llu live %llu",
+        u64(s.chunk_over_budget),u64(s.chunk_live));
+      if(bound_count<=0)break;
+      const size_t bound_bytes=size_t(bound_count)<sizeof(bound)-1?size_t(bound_count):sizeof(bound)-2;
+      bound[bound_bytes]='\n';
+      const int bound_error=SYSCTL_OUT(req,bound,bound_bytes+1);
+      if(bound_error)return bound_error;
+    }
   }
   return SYSCTL_OUT(req,"",1);
 }

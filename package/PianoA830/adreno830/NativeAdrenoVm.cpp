@@ -1805,6 +1805,9 @@ void NativeAdrenoVm::pagedStats(NativeAdrenoVmPagedStats *out) const
     out->chunk_chunks=__atomic_load_n(&native_adreno_chunk_stats[1],__ATOMIC_RELAXED);
     out->chunk_unaligned=__atomic_load_n(&native_adreno_chunk_stats[2],__ATOMIC_RELAXED);
     out->chunk_fallbacks=__atomic_load_n(&native_adreno_chunk_stats[3],__ATOMIC_RELAXED);
+    /* review P1: the bound's own counts, which NativeAdrenoPagedLine.h does not carry (the board adds them to row 4). */
+    out->chunk_over_budget=__atomic_load_n(&native_adreno_chunk_stats[4],__ATOMIC_RELAXED);
+    out->chunk_live=__atomic_load_n(&native_adreno_chunk_live,__ATOMIC_RELAXED);
 }
 uint64_t NativeAdrenoVm::pagedLeaf(uint64_t iova) const
 {
