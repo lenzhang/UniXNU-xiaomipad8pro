@@ -65,6 +65,9 @@ mod nam_library_air {
         library: &Library, entry: *const c_char, context: *mut c_void,
         visit: extern "C" fn(*mut c_void, *const u8, usize, u32),
     ) -> bool {
+        if entry.is_null() {
+            return false;
+        }
         std::panic::catch_unwind(|| {
             let entry = unsafe { CStr::from_ptr(entry) }.to_str().ok()?;
             let index = library.functions().position(|function| function.name == entry)?;

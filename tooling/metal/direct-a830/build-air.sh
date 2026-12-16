@@ -6,6 +6,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 out=$1
 arch=$2
 archive=$3
+# BEGIN NAM metadata
+nam_source=${4:-}
+# END NAM metadata
 revision=624bab3918de5b978e1101517abca2b4fa426565
 toolchain=nightly-2026-11-15
 repo=${DIRECT_A830_TRANSLATOR_GIT:-"$out/translator.git"}
@@ -199,12 +202,12 @@ rsync --checksum "$here/air/"Cargo.{toml,lock} "$out/air/"
 rsync --checksum "$here/air/air.rs" "$out/air/compute.rs"
 rsync --checksum "$here/render/"{air.rs,GraphicsSpecialization.rs} "$out/air/"
 # BEGIN NAM metadata
-if [ -n "${DIRECT_A830_NAM_AIR:-}" ]; then
+if [ -n "$nam_source" ]; then
   # Build the NAM entry points from a separate crate root so the original
   # AIR archive remains available for the existing shader cache identity.
   mkdir -p "$out/nam-air"
   rsync --checksum "$out/air/"{air.rs,compute.rs,GraphicsSpecialization.rs,Cargo.toml,Cargo.lock} "$out/nam-air/"
-  rsync --checksum "$DIRECT_A830_NAM_AIR" "$out/nam-air/NAMLibraryAir.rs"
+  rsync --checksum "$nam_source" "$out/nam-air/NAMLibraryAir.rs"
   printf '\ninclude!("NAMLibraryAir.rs");\n' >> "$out/nam-air/air.rs"
 fi
 # END NAM metadata
@@ -232,7 +235,7 @@ fi
 CARGO_ENCODED_RUSTFLAGS=$(printf '%s\x1f' "${rustflags[@]}")
 export CARGO_ENCODED_RUSTFLAGS=${CARGO_ENCODED_RUSTFLAGS%$'\x1f'}
 # BEGIN NAM metadata
-if [ -n "${DIRECT_A830_NAM_AIR:-}" ]; then
+if [ -n "$nam_source" ]; then
   cargo "+$toolchain" build --locked --release --manifest-path "$out/nam-air/Cargo.toml" \
     ${args[@]+"${args[@]}"} --target "$spec"
 else

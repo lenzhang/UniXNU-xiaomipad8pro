@@ -204,6 +204,7 @@ static NSData* directDAGKey(NSString* dag, NSArray<id<MTLFunction>>* functions)
     if ((self = [super init])) {
         _libraries = [NSCache new];
         _libraries.countLimit = 128;
+        _libraries.totalCostLimit = 64 * 1024 * 1024;
         _pending = [NSMutableDictionary new];
     }
     return self;
@@ -235,7 +236,7 @@ static NSData* directDAGKey(NSString* dag, NSArray<id<MTLFunction>>* functions)
         } @finally {
             @synchronized(_pending) {
                 if (request.library)
-                    [_libraries setObject:request.library forKey:key];
+                    [_libraries setObject:request.library forKey:key cost:request.library.bytes.length];
                 [_pending removeObjectForKey:key];
                 dispatch_group_leave(request.done);
             }
