@@ -683,8 +683,80 @@ static Modes packet(unsigned id)
   }
 }
 
+// The CPU/GPU split (docs/drivers/thermal.md): a CPU-zone PASSIVE trip steps only the CPU ladder; the reversible GPU ceiling
+// answers only to a gpuss zone at its passive trip or a blind poll. Critical still parks on every zone; skin and battery unchanged.
+[[gnu::noinline]] static void cpuTripGpuCap()
+{
+  // 1. A CPU zone at its 105 C passive trip with every gpuss zone cool: the CPU ladder steps down, the GPU is not capped.
+  {
+    auto bStorage = std::make_unique<Bench>();
+    auto &b = *bStorage;
+    b.die.publish(450, b.nowMs);
+    const auto base = b.tick();
+    CHECK(base.protection.after == State::normal && !base.protection.gpuLimited());
+    CHECK(base.limits == Pair{kTopLevel, kTopLevel});
+    b.die.publish(450, b.nowMs);                                                     // resync the capture timestamp to now
+    b.die.sensor[1][kMap[1].cpuFirst].status = kStatusValid | encodeThreshold(1050);   // cpu-1-* at its stock passive trip
+    const auto r = b.tick();
+    CHECK(r.protection.after == State::passive && r.protection.deci == 1050);
+    CHECK(!r.protection.gpuPassive && !r.protection.gpuLimited());   // the CPU trip does not reach the GPU
+    CHECK(b.cpu[1].limit() < kTopLevel);                           // cluster 1 stepped down
+    CHECK(!b.halts);
+  }
+  // 2. A gpuss zone passive: the GPU is capped (gpuLimited); the global state stays warm (gpuss is excluded from passive).
+  {
+    auto bStorage = std::make_unique<Bench>();
+    auto &b = *bStorage;
+    b.die.publish(450, b.nowMs);
+    b.die.sensor[2][1].status = kStatusValid | encodeThreshold(1050);   // gpuss0 at its stock passive trip
+    const auto r = b.tick();
+    CHECK(r.protection.gpuPassive && r.protection.gpuLimited());
+    CHECK(r.protection.after == State::warm && !r.protection.criticalPending);
+    CHECK(!b.halts);
+  }
+  // 3. An incomplete poll (a CPU sensor stops reporting): the fail-safe caps the GPU.
+  {
+    auto bStorage = std::make_unique<Bench>();
+    auto &b = *bStorage;
+    b.die.publish(450, b.nowMs);
+    b.die.sensor[1][kMap[1].cpuFirst].status = 0;   // no VALID word
+    const auto r = b.tick();
+    CHECK(r.protection.incomplete && r.protection.gpuLimited());
+    CHECK(!b.halts);
+  }
+  // 4. Skin band and battery limits: unchanged by the split, and independent of gpuLimited() (which stays false here).
+  {
+    auto bStorage = std::make_unique<Bench>();
+    auto &b = *bStorage;
+    b.publishBoard(30000);
+    const auto ac = b.step(450, {0, false, true});     // Balanced on AC
+    const auto battery = b.step(450, {0, false, false});   // Balanced on battery: the strict Power Saver ceiling
+    CHECK(ac.caps == Pair{2745600, 3072000});
+    CHECK(battery.caps == kSaver);
+    CHECK(!ac.protection.gpuLimited() && !battery.protection.gpuLimited());
+    b.board.state = PIANO_BOARD_TEMPS_STOPPED;
+    const auto fault = b.step(450, {2, false, true});   // a stopped board: the skin-band cap
+    CHECK(fault.caps == kSkinFault);
+    CHECK(!fault.protection.gpuLimited());
+  }
+  // 5. A critical trip on a CPU zone keeps every action: the state is critical, both domains go to their floors and the halt fires.
+  {
+    auto bStorage = std::make_unique<Bench>();
+    auto &b = *bStorage;
+    Reading last{};
+    for (unsigned i = 0; i < 1000 / kTickMs + 5; ++i) {   // hold past criticalHoldMs (re-publish keeps the capture fresh)
+      b.die.publish(450, b.nowMs);
+      b.die.sensor[1][kMap[1].cpuFirst].status = kStatusValid | encodeThreshold(1150);   // cpu-1 critical (125 - margin)
+      last = b.tick();
+    }
+    CHECK(last.protection.after == State::critical && !last.protection.criticalPending);
+    CHECK(last.caps == kFloor && b.halts == 1);
+  }
+}
+
 int main()
 {
+  cpuTripGpuCap();
   rampAndCooldown();
   hot105LeaseCut();
   shutdownAndHysteresis();
