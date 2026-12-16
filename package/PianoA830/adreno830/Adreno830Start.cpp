@@ -1132,6 +1132,13 @@ void smmuFences(void *,uint32_t *completed,uint32_t *issued)
  * half that found it: the fences now and, while GX is up (accessBegin: never wakes the GPU, never blocks), BR's and BV's IB1/IB2
  * through the hang snapshot's reads (A830Recovery::readIbs), the BR ring read pointer and the UCHE client (A8XX_UCHE_CLIENT_PF). The publish shell adds the owners and the
  * command words (native_adreno_note_fault_detail). */
+/* The descriptor heap as the hardware holds it: SP_PS_TEXMEMOBJ_BASE, the reg64 at a6xx.xml's
+ * A8XX offset 0xa9e4 (type "address", align 64) — the qword the engine writes before every draw
+ * that samples its input attachments (tooling/metal/direct-a830/gfx/DirectGraphicsPipeline.cpp
+ * emits the CP_LOAD_STATE6_FRAG qword and this register as the current chunk's descriptor-heap
+ * iova). Split into its two dwords as A830Regs.h names this space's reg64s
+ * (A8XX_SP_HLSQ_GC_GMEM_RANGE_MIN/_HI is the precedent). */
+enum : uint32_t {A830_SP_PS_TEXMEMOBJ_BASE=0xa9e4u,A830_SP_PS_TEXMEMOBJ_BASE_HI=0xa9e5u};
 void noteFaultDetail(const A830SmmuFault &fault,uint32_t index)
 {
     NativeAdrenoFaultDetail d{};
@@ -1139,6 +1146,7 @@ void noteFaultDetail(const A830SmmuFault &fault,uint32_t index)
     d.completed=g830.fence.completed();d.issued=g830.ring.lastSubmitted();
     d.mid=uint8_t(fault.fsynr1&0xff);
     A830PowerState *power=adreno830_power_state();
+    uint64_t heap=0;bool heapKnown=false;
     if(power && power->accessBegin(true)) {
         for(unsigned pipe=0;pipe<2;++pipe) {
             A830IbState ibs{};
@@ -1150,17 +1158,40 @@ void noteFaultDetail(const A830SmmuFault &fault,uint32_t index)
         /* The UCHE client behind a mid 3/8 fault (REA F1): same window, a plain read. */
         uint32_t uche=0;
         if(readDword(A8XX_UCHE_CLIENT_PF,&uche)) {d.uche_pf=uche;d.uche=true;}
+        /* The heap the faulting pipe's FBF draw had bound: the qword split as the IB bases
+         * above, read in the same GX window (an access to a collapsed GX aborts, 4.7.8). */
+        uint32_t baseLo=0,baseHi=0;
+        if(readDword(A830_SP_PS_TEXMEMOBJ_BASE,&baseLo) && readDword(A830_SP_PS_TEXMEMOBJ_BASE_HI,&baseHi)) {
+            heap=uint64_t(baseHi)<<32|baseLo;heapKnown=true;
+        }
         power->accessEnd(true);
         d.ibs=true;
     }
     /* Decider (b): the fault-time readback of this capture, on the console whatever the
      * trace and status settings are. The engine's fbf-desc line (the packed FBF
-     * descriptor pair per draw) is the encode-side half to compare it against. */
+     * descriptor pair per draw) is the encode-side half to compare it against. d.ib1 is
+     * per pipe: [0] is BR's IB1 base and [1] BV's, so each names its pipe (the earlier
+     * line labelled the second word "ib2", which is d.ib2 — a different array). */
     char line[160];
-    snprintf(line,sizeof line,"fbf-readback far=0x%llx mid=%u uche_pf=0x%x rptr=%u ib1=%llu ib2=%llu",
+    snprintf(line,sizeof line,"fbf-readback far=0x%llx mid=%u uche_pf=0x%x rptr=%u ib1_br=%llu ib1_bv=%llu",
              (unsigned long long)fault.far,unsigned(d.mid),unsigned(d.uche_pf),unsigned(d.rptr),
              (unsigned long long)d.ib1[0],(unsigned long long)d.ib1[1]);
     boot_progress_gpu_event(line);
+    /* The first descriptor of that heap, 8 dwords, as the VM's CPU view of the mapped BO holds
+     * them now (peekWords: mapped-only, clipped to the BO, its lock taken as the publish
+     * shell's command-word reads take it). An address the VM has no mapping for logs
+     * "unmapped" and the capture continues; the kext keeps no encoded copy of the descriptor
+     * (the engine's fbf-desc line is that copy), so the operator compares the two logs. */
+    if(heapKnown) {
+        char rb[160];
+        uint32_t words[8]={0,0,0,0,0,0,0,0};
+        NativeAdrenoVm *vm=g830.gpu_context.vm();
+        if(vm && vm->peekWords(heap,words,8)==kIOReturnSuccess)
+            snprintf(rb,sizeof rb,"fbf-readback heap=0x%llx dw=%08x %08x %08x %08x %08x %08x %08x %08x",
+                     (unsigned long long)heap,words[0],words[1],words[2],words[3],words[4],words[5],words[6],words[7]);
+        else snprintf(rb,sizeof rb,"fbf-readback heap=0x%llx dw=unmapped",(unsigned long long)heap);
+        boot_progress_gpu_event(rb);
+    }
     native_adreno_note_fault_detail(&d);
 }
 #endif
