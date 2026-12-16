@@ -213,9 +213,9 @@ UNIFIED_EXECUTABLES[44] = {'pure-direct': '770b6d02c5cab80946f2fc7e0bcf3c82b083c
 DIRECT_DYLIBS[44] = 'ebee20c70e5e0751dd868f3dd11c8d5f449848dfaeb4cc6bbe948cc8a7cf3a4d'
 # Step 3.6.45 (2026-12-16): the userland-only respin of Step 3.6.44 (same kernel and KC batch 1140cdb5, KC map 45 -> 44):
 # the landed loop-unroll (313d49aab) and the runtime Direct trace trigger; pad1 over its installed S36p44, pad2 over S36p41.
-DIRECT_SOURCE_45 = 'PENDING'
-UNIFIED_EXECUTABLES[45] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[45] = 'PENDING'
+DIRECT_SOURCE_45 = '19e38deadb8d7d4cb8d303d1876524f7166bc5a2'
+UNIFIED_EXECUTABLES[45] = {'pure-direct': 'f4304398eb92604e20902dfbb0477ebfa7f8e85ccafe80fc60c0d3fd4fada3bf'}
+DIRECT_DYLIBS[45] = 'd84ad4c3f2b2fbb458092fccf2c47cf4d88acc1c3468707587c88ae91484b3a4'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
