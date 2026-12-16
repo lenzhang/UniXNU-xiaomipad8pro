@@ -2172,23 +2172,14 @@ int main(int argc,char **argv)
         NativeAdrenoAbiBoSetPurgeableReply state{};
         CHECK(p.client.dispatch(NativeAdrenoMethodBoSetPurgeable,&purge,sizeof purge,&state,sizeof state,&ringclock)==
               kIOReturnUnsupported && !state.previous_state);
-        /* review P1: the two states that change nothing succeed on a chunked BO and report NonVolatile - the connection advertises
-         * purgeability, so the selector must not fail there. Only Volatile and Empty are unsupported, and the BO says for itself
-         * that it is not purgeable (the park attempt that used to answer kIOReturnBusy is what this check comes before). */
-        NativeAdrenoAbiBoSetPurgeable keep{reply.handle,NativeAdrenoPurgeableKeepCurrent,0};
-        NativeAdrenoAbiBoSetPurgeableReply kept{};
-        CHECK(p.client.dispatch(NativeAdrenoMethodBoSetPurgeable,&keep,sizeof keep,&kept,sizeof kept,&ringclock)==
-              kIOReturnSuccess && kept.previous_state==NativeAdrenoPurgeableNonVolatile);
-        NativeAdrenoAbiBoSetPurgeable solid{reply.handle,NativeAdrenoPurgeableNonVolatile,0};
-        NativeAdrenoAbiBoSetPurgeableReply solidReply{};
-        CHECK(p.client.dispatch(NativeAdrenoMethodBoSetPurgeable,&solid,sizeof solid,&solidReply,sizeof solidReply,&ringclock)==
-              kIOReturnSuccess && solidReply.previous_state==NativeAdrenoPurgeableNonVolatile &&
-              !bo->volatileBacking() && bo->chunked() && !bo->quarantined());
-        NativeAdrenoAbiBoSetPurgeable empty{reply.handle,NativeAdrenoPurgeableEmpty,0};
-        NativeAdrenoAbiBoSetPurgeableReply emptyReply{};
-        CHECK(p.client.dispatch(NativeAdrenoMethodBoSetPurgeable,&empty,sizeof empty,&emptyReply,sizeof emptyReply,&ringclock)==
-              kIOReturnUnsupported && !emptyReply.previous_state);
+        /* The BO says for itself that it is not purgeable, which is what the user client answers with (test_p1vm's paged
+         * connection is where the selector itself is asked, since this connection has no paged VM or window to accept it on). */
         CHECK(!bo->purgeable() && !bo->parkable());
+        uint32_t prior=NativeAdrenoPurgeableVolatile;
+        CHECK(bo->setPurgeable(NativeAdrenoPurgeableKeepCurrent,&prior)==kIOReturnSuccess &&
+              prior==NativeAdrenoPurgeableNonVolatile &&
+              bo->setPurgeable(NativeAdrenoPurgeableNonVolatile,&prior)==kIOReturnSuccess &&
+              prior==NativeAdrenoPurgeableNonVolatile && !bo->volatileBacking() && !bo->quarantined());
         CHECK(bo->partsView() && bo->partsView()->getLength()==128u<<10);   /* the CPU view the shell hands the client (WP: the chunks') */
         NativeAdrenoAbiBoCpuMap cpu{reply.handle};NativeAdrenoAbiBoCpuMapReply view{};
         CHECK(p.client.cpuMap(&cpu,&view)==kIOReturnSuccess && view.token && view.bytes==128u<<10);
@@ -2219,7 +2210,8 @@ int main(int argc,char **argv)
         NativeAdrenoAbiBoAlloc bounded{128u<<10,16,0};NativeAdrenoAbiBoAllocReply boundedReply{};
         CHECK(p.client.allocBo(&bounded,&boundedReply,&ringclock)==kIOReturnSuccess && boundedReply.handle);
         CHECK(!p.client.memoryOf(boundedReply.handle)->chunked() && fixture.created==created+1 &&
-              native_adreno_chunk_stats[3]==fell+1 && native_adreno_chunk_stats[4]==turned+1);
+              native_adreno_chunk_stats[3]==fell+2 && native_adreno_chunk_stats[4]==turned+1);   /* fell is the block's baseline:
+              * the fragmented system above is the first fallback, this turn is the second */
         native_adreno_chunk_live=live0;
         NativeAdrenoMemory::setUnmappedUser(false);
         CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess);

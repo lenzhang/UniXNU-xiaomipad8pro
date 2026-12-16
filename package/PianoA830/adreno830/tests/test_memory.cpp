@@ -479,14 +479,16 @@ static unsigned chunkedBacking()
     CHECK(second.release()==kIOReturnSuccess && native_adreno_chunk_live==live+NativeAdrenoChunkMaxBoBytes);
     CHECK(fill.release()==kIOReturnSuccess && native_adreno_chunk_live==live);
     /* The edge of the budget: the last 64 KiB is taken at equality, the next chunk is the bound turning it away. */
+    reset();
     native_adreno_chunk_live=NativeAdrenoChunkBudgetBytes-chunk;
     NativeAdrenoMemory full;
     CHECK(full.allocateChunked(chunk,36,chunk,false)==kIOReturnSuccess &&
           native_adreno_chunk_live==NativeAdrenoChunkBudgetBytes);   /* the budget is exactly full */
+    const unsigned created=fixture.created;   /* the chunk full took above is the only object so far */
     NativeAdrenoMemory noRoom;
     CHECK(noRoom.allocateChunked(chunk,36,chunk,false)==kIOReturnNoMemory && native_adreno_chunk_stats[4]==turned+3);
-    CHECK(!noRoom.backed() && !fixture.created && !std::strcmp(noRoom.lastFailure().stage,"chunks"));
-    CHECK(full.release()==kIOReturnSuccess && native_adreno_chunk_live==NativeAdrenoChunkBudgetBytes-2*chunk);
+    CHECK(!noRoom.backed() && fixture.created==created && !std::strcmp(noRoom.lastFailure().stage,"chunks"));
+    CHECK(full.release()==kIOReturnSuccess && native_adreno_chunk_live==NativeAdrenoChunkBudgetBytes-chunk);
     native_adreno_chunk_live=live;
     controls+=4;
     /* A chunked BO the connection advertises as purgeable: the two states that change nothing succeed and report NonVolatile, only
@@ -495,14 +497,14 @@ static unsigned chunkedBacking()
     NativeAdrenoMemory pinned;
     CHECK(pinned.allocateChunked(2*chunk,36,2*chunk,false)==kIOReturnSuccess);
     CHECK(!pinned.purgeable() && !pinned.parkable() && !pinned.volatileBacking());
-    uint32_t previous=NativeAdrenoPurgeableVolatile;
-    CHECK(pinned.setPurgeable(NativeAdrenoPurgeableKeepCurrent,&previous)==kIOReturnSuccess &&
-          previous==NativeAdrenoPurgeableNonVolatile);
-    previous=NativeAdrenoPurgeableVolatile;
-    CHECK(pinned.setPurgeable(NativeAdrenoPurgeableNonVolatile,&previous)==kIOReturnSuccess &&
-          previous==NativeAdrenoPurgeableNonVolatile && !pinned.quarantined() && pinned.chunked());
-    CHECK(pinned.setPurgeable(NativeAdrenoPurgeableVolatile,&previous)==kIOReturnUnsupported);
-    CHECK(pinned.setPurgeable(NativeAdrenoPurgeableEmpty,&previous)==kIOReturnUnsupported);
+    uint32_t reported=NativeAdrenoPurgeableVolatile;
+    CHECK(pinned.setPurgeable(NativeAdrenoPurgeableKeepCurrent,&reported)==kIOReturnSuccess &&
+          reported==NativeAdrenoPurgeableNonVolatile);
+    reported=NativeAdrenoPurgeableVolatile;
+    CHECK(pinned.setPurgeable(NativeAdrenoPurgeableNonVolatile,&reported)==kIOReturnSuccess &&
+          reported==NativeAdrenoPurgeableNonVolatile && !pinned.quarantined() && pinned.chunked());
+    CHECK(pinned.setPurgeable(NativeAdrenoPurgeableVolatile,&reported)==kIOReturnUnsupported);
+    CHECK(pinned.setPurgeable(NativeAdrenoPurgeableEmpty,&reported)==kIOReturnUnsupported);
     CHECK(!pinned.volatileBacking() && !fixture.completed && native_adreno_chunk_live==live+2*chunk);
     CHECK(pinned.release()==kIOReturnSuccess && native_adreno_chunk_live==live);
     controls+=3;

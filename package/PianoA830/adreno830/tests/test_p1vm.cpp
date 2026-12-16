@@ -601,6 +601,22 @@ static void connectionResidency()
     OK(!setPurge(idle,NativeAdrenoPurgeableNonVolatile,state) && state.previous_state==NativeAdrenoPurgeableEmpty);
     overlap.iova=base+4*page;
     OK(!client.mapBo(&overlap,&mapped) && p.vm.pagedLeaf(base+3*page));
+    /* review P1: a chunked BO on this connection. The two states that change nothing succeed and report NonVolatile (the connection
+     * advertises purgeability, so the selector must not fail there); Volatile and Empty are unsupported, and the answer comes before
+     * the park that used to say kIOReturnBusy - a chunk is wired by the kernel, its pages never go back. */
+    const NativeAdrenoAbiBoAlloc chunkedRequest{64*1024,16,0};
+    NativeAdrenoAbiBoAllocReply chunked{};
+    CHECK(!client.allocBo(&chunkedRequest,&chunked,&clock));
+    auto *chunkedBo=client.memoryOf(chunked.handle);
+    CHECK(chunkedBo && chunkedBo->chunked() && chunkedBo->chunkCount()==1 && chunkedBo->unmapped() && !chunkedBo->purgeable());
+    OK(setPurge(chunked.handle,NativeAdrenoPurgeableKeepCurrent,state)==kIOReturnSuccess &&
+       state.previous_state==NativeAdrenoPurgeableNonVolatile);
+    OK(setPurge(chunked.handle,NativeAdrenoPurgeableNonVolatile,state)==kIOReturnSuccess &&
+       state.previous_state==NativeAdrenoPurgeableNonVolatile && !chunkedBo->volatileBacking() && !chunkedBo->quarantined());
+    OK(setPurge(chunked.handle,NativeAdrenoPurgeableVolatile,state)==kIOReturnUnsupported);
+    OK(setPurge(chunked.handle,NativeAdrenoPurgeableEmpty,state)==kIOReturnUnsupported);
+    NativeAdrenoAbiBoFree chunkedFree{chunked.handle};
+    CHECK(!client.freeBo(&chunkedFree));
     NativeAdrenoAbiBoCpuUnmap cpuUnmap{cpu,cpuView.token,0};
     CHECK(!client.cpuUnmap(&cpuUnmap));
     client.memoryOf(display)->displayLease().end();

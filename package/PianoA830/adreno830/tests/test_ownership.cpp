@@ -331,7 +331,7 @@ int main()
     NativeAdrenoMemory::setUnmappedUser(false);
     NativeAdrenoAbiBoAllocReply mapped{};
     CHECK(p.client.allocBo(&alloc,&mapped)==kIOReturnSuccess && !p.client.memoryOf(mapped.handle)->unmapped());
-    CHECK(calls()==calls0+3 && !own(0) && own(2)==1 && fixture.task_references==refs0+3);
+    CHECK(calls()==calls0+4 && !own(0) && own(2)==1 && fixture.task_references==refs0+4);   /* the bound's fallback is the +1 call */
     NativeAdrenoAbiBoFree f{mapped.handle};
     CHECK(p.client.freeBo(&f)==kIOReturnSuccess);
     CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess && other.releaseAll(&ringclock,1000)==kIOReturnSuccess);
