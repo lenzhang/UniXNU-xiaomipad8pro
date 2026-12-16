@@ -101,6 +101,7 @@
 #include "PianoCpuIcc.h"
 #include "../PianoPower/CpuIcc.h"
 #include "Perf.h"
+#include "GpuActiveFloor.h"
 #include "CpuKnobs.h"
 #include <PianoKnobSysctl.h>
 #include "Envelope.h"
@@ -118,6 +119,9 @@ extern "C" {
 // the GPU driver is inert (piano-gpu unset: no DCVS).
 void adreno830_dcvs_park(void);
 int32_t adreno830_thermal_state(uint32_t *flags);
+// The GPU-active CPU floor's signal (GpuActiveFloor.h): the last closed DCVS window's busy permille, its close timestamp (ns)
+// and its busy time (ns); -1 while the GPU driver is inert.
+int adreno830_dcvs_window(uint64_t out[3]);
 // The kernel (resolved from its symbol table by the KC builder).
 int piano_thermal_halt(char *message);
 kern_return_t processor_info(processor_t processor, processor_flavor_t flavor, host_t *host, processor_info_t info,
@@ -788,7 +792,7 @@ uint32_t gSkinPolicy = 1, gBatteryGuardOn = 1, gEnvKhz[kDomains], gBattSrc, gBat
 int32_t gEnvSkinMilli;
 uint32_t gEnvSkinValid;
 int32_t gEnvStep[kDomains] = {-1, -1}, gBattMilli;
-struct sysctl_oid gSkinPolicyOid, gBatteryGuardOid, gGpuBatteryStateOid;
+struct sysctl_oid gSkinPolicyOid, gBatteryGuardOid, gGpuBatteryStateOid, gGpuFloorOid;
 uint64_t gGpuBatterySample;
 int sysctlGpuBatteryState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
@@ -801,6 +805,20 @@ int sysctlGpuBatteryState(struct sysctl_oid *, void *, int, struct sysctl_req *r
   else strlcpy(temp, "unknown", sizeof temp);
   snprintf(line, sizeof line, "pack_mC=%s source=%s enabled=%u rung=%u level=%u", temp, names[source],
            unsigned((sample >> 3) & 1), rung, unsigned(pianogpu::packLevel(rung)));
+  return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+// The GPU-active CPU floor (GpuActiveFloor.h, 2026-12-16): machdep.piano_cpufreq_gpu_floor (read-only) - the state as the CPU
+// thread last decided it, for the pad check (engage/release counters, the reason, the window mean).
+uint32_t gGpuFloorOn, gGpuFloorReason, gGpuFloorEngages, gGpuFloorReleases, gGpuFloorAvg;
+int sysctlGpuFloorState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  if (req->newptr) return EPERM;
+  const uint32_t on = __atomic_load_n(&gGpuFloorOn, __ATOMIC_ACQUIRE), reason = __atomic_load_n(&gGpuFloorReason, __ATOMIC_ACQUIRE),
+                avg = __atomic_load_n(&gGpuFloorAvg, __ATOMIC_ACQUIRE);
+  char line[128];
+  snprintf(line, sizeof line, "state=%s reason=%s avg=%u.%u%% engages=%u releases=%u", on ? "on" : "off",
+           perf::gpuFloorReasonName(reason <= 3 ? perf::GpuFloorReason(reason) : perf::GpuFloorReason::idle), avg / 10, avg % 10,
+           __atomic_load_n(&gGpuFloorEngages, __ATOMIC_ACQUIRE), __atomic_load_n(&gGpuFloorReleases, __ATOMIC_ACQUIRE));
   return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 int sysctlEnvelopeInt(struct sysctl_oid *oid, void *, int which, struct sysctl_req *req)
@@ -1297,6 +1315,8 @@ void registerPerf()
        "emergency; boosts end at 45 C), 0 the stock comfort scenes (normal / nolimits); root writes 0/1");
   fill(gGpuBatteryStateOid, "piano_gpu_battery_state", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2,
        sysctlGpuBatteryState, 0, "A", "Pack temperature and warmest source, GPU battery guard enable, active rung and level");
+  fill(gGpuFloorOid, "piano_cpufreq_gpu_floor", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2, sysctlGpuFloorState, 0,
+       "A", "GPU-active CPU floor: state on/off, reason (gpu, ac, gpu+ac), window mean, engage and release counters");
   fill(gBatteryGuardOid, "piano_cpufreq_battery_guard", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2, sysctlEnvelopeInt, 1,
        "I", "CPU battery guard: battery 45 C no performance release (under 43), 48 C the Low Power cap (under 45), 55 C the "
        "slowest levels (under 50); root writes 0/1");
@@ -1675,6 +1695,7 @@ class PianoThermal : public IOService {
   void cpuJunctionInputs(const Monitor &m, CpuDomainPolicy &config, bool critical);
   void cpuUpdatePerfMax(CpuDomainPolicy &config, uint64_t nowMs, const CpuControlInputs &inputs);
   void cpuPowerReport(const CpuDomainPolicy &config, bool batteryStrict, unsigned packRung);
+  void cpuUpdateGpuFloor(uint64_t nowMs, perf::PowerState pstate);
   void cpuTick(const Monitor &m, bool slow, bool loadTick, bool sensorsDue, uint64_t loadWindowNs);
   void cpuApply(unsigned d, unsigned want, uint64_t now, unsigned ceiling, bool reassert = false);
   bool cpuReadback(unsigned d, uint64_t now, PowerSource power, unsigned target);
@@ -1767,6 +1788,9 @@ class PianoThermal : public IOService {
   // last reported (one line per change)
   perf::BoostLatch boostLatch_;
   perf::PinStats pinStats_[kDomains];
+  // the GPU-active CPU floor (GpuActiveFloor.h): the rule's state and the last DCVS window timestamp fed to it (ns)
+  perf::GpuActiveFloor gpuFloor_;
+  uint64_t gpuFloorSampledAt_ = 0;
   uint32_t clampSeen_ = 9, acFloorSeen_ = 9, lpmCapSeen_ = 9, powerStateSeen_ = 9;
   // the power states (Perf.h PowerState): PianoPower's service, the charger's capability as last read (mW; fresh) and the gate
   IOService *chargeSvc_ = nullptr;
@@ -2615,6 +2639,12 @@ void PianoThermal::cpuStart()
          gArgs.acMinMw, gArgs.acHoldPct, gArgs.acWindowMs, gArgs.acGraceMa, gArgs.acDeadbandMa, gArgs.acDropPct, gArgs.acReturnMs,
          gArgs.acFloor, gArgs.acFloor ? gArgs.acFloor0 : 0u, gArgs.acFloor,
          gArgs.acFloorAuto ? " or Automatic" : "", gArgs.lpmCap, gArgs.lpmCap ? gArgs.lpmCap0 : 0u, gArgs.lpmCap);
+  if (cpuOk_ && mode == CpuMode::govern)
+    note("gpu-floor: the GPU-active CPU floor (GpuActiveFloor.h) is on by default: while the GPU's busy is at or above 40 % "
+         "averaged over 100 ms, both clusters get a floor of %u / %u MHz (cpu0-5 / cpu6-7, the pad2 sweep session's levels); "
+         "released after 500 ms below the threshold; held while ac-strong; never in Low Power or battery-low; under every "
+         "ceiling (thermal limit, skin steps, hard caps); machdep.piano_cpufreq_gpu_floor shows the state and counters",
+         kGpuFloorMhz[0], kGpuFloorMhz[1]);
   if (gArgs.androidArmed) {
     androidDomains_ = true;
     for (unsigned d = 0; d < kDomains; ++d) {
@@ -3038,6 +3068,35 @@ void PianoThermal::cpuUpdateSocLimit()
   }
 }
 
+// The GPU-active CPU floor (GpuActiveFloor.h, 2026-12-16): the pad2 knob session's sweep levels - the fastest level at or below
+// 3532 MHz on cpu0-5 (its table top, 3532.8) and at or below 3513 MHz on cpu6-7 (3513.6, the level the session's sweep1 pinned;
+// GB6's GPU score +2.9 % with both clusters there). Only a Governor floor request: Governor::enforce keeps it under the ceiling,
+// so the thermal limit, the skin steps and the hard caps always win.
+constexpr uint32_t kGpuFloorMhz[kDomains] = {3532, 3513};
+
+[[clang::noinline]] void PianoThermal::cpuUpdateGpuFloor(uint64_t nowMs, perf::PowerState pstate)
+{
+  uint64_t w[3] = {};
+  if (adreno830_dcvs_window(w) == 0 && w[1] && w[1] != gpuFloorSampledAt_) {
+    gpuFloorSampledAt_ = w[1];
+    gpuFloor_.sample(w[1] / 1000000ull, w[2]);
+  }
+  const bool prevOn = gpuFloor_.on();
+  gpuFloor_.update(nowMs, pstate == perf::PowerState::acStrong,
+                   pstate == perf::PowerState::lowPower || pstate == perf::PowerState::batteryLow);
+  __atomic_store_n(&gGpuFloorOn, gpuFloor_.on() ? 1u : 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&gGpuFloorReason, uint32_t(gpuFloor_.reason()), __ATOMIC_RELEASE);
+  __atomic_store_n(&gGpuFloorEngages, gpuFloor_.engages(), __ATOMIC_RELEASE);
+  __atomic_store_n(&gGpuFloorReleases, gpuFloor_.releases(), __ATOMIC_RELEASE);
+  __atomic_store_n(&gGpuFloorAvg, gpuFloor_.avgPermille(nowMs), __ATOMIC_RELEASE);
+  if (gArgs.cpufreq != 3 || !gPerfReady) return;
+  if (gpuFloor_.on() != prevOn)
+    note("[%us] gpu-floor: %s (%s, %u.%u%% busy over the 100 ms window; engages=%u releases=%u)", upS(),
+         gpuFloor_.on() ? "the CPU floor on" : "the CPU floor off", perf::gpuFloorReasonName(gpuFloor_.reason()),
+         __atomic_load_n(&gGpuFloorAvg, __ATOMIC_ACQUIRE) / 10, __atomic_load_n(&gGpuFloorAvg, __ATOMIC_ACQUIRE) % 10,
+         gpuFloor_.engages(), gpuFloor_.releases());
+}
+
 [[clang::noinline]] void PianoThermal::cpuPowerReport(const CpuDomainPolicy &config, bool batteryStrict, unsigned packRung)
 {
   const auto now = config.now;
@@ -3212,6 +3271,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   config.schedutil = knobsNow.schedutil;
   config.profile = profile;
   config.pstate = pstate;
+  cpuUpdateGpuFloor(nowMs, pstate);
   config.battHeat = battHeat;
   config.acFloorMhz = acFloorMhz;
   config.lpmCapMhz = lpmCapMhz;
@@ -3526,6 +3586,10 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   const uint64_t nowMs = now / 1000000ull;
   const uint32_t policyTick = pianodark::cpuTickMs(tickMs, cpuDark(), !responsiveCpuLoad(profile, perfMax));
   Governor &g = governor_[d];
+  // the GPU-active floor (GpuActiveFloor.h, 2026-12-16): the pad2 session's sweep levels as a request under every ceiling
+  // (Governor::enforce clamps a boost floor to the ceiling, so the thermal limit, the skin steps and the hard caps win)
+  const uint32_t gpuFloorKhz =
+      __atomic_load_n(&gGpuFloorOn, __ATOMIC_ACQUIRE) ? g.khz(g.fastestAtMost(capKhz(kGpuFloorMhz[d]))) : 0;
   const perf::Skin &boostSkin = envOn ? envelopeSkin_ : skin_;
   g.setHispeedKhz(effectiveHispeedKhz(d, profile == Profile::performance && fullNow));
   // The silicon gate of bursts and boosts (perf-cpu1: a burst from the skin cap straight to 4089.6 MHz on a zone already at
@@ -3582,7 +3646,9 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     const uint32_t floorKhz =
         perf::perfFloorKhz(d, acFloorMhz, gArgs.acFloor0, pstate, highNow && battHeat == perf::BatteryHeat::normal, gArgs.acFloorAuto,
                            releaseCpuFloor());
-    g.setBoostFloor(boostFloor > floorKhz ? boostFloor : floorKhz);
+    uint32_t wantFloor = boostFloor > floorKhz ? boostFloor : floorKhz;
+    if (gpuFloorKhz > wantFloor) wantFloor = gpuFloorKhz;
+    g.setBoostFloor(wantFloor);
     g.setDownTicks(perf::downTicksFor(gArgs.perfDownMs, policyTick));
     uint32_t perfKhz = burst_[d].open() && burstKhz > capNow ? burstKhz : capNow;
     if (boostCap > perfKhz) perfKhz = boostCap;
@@ -3610,7 +3676,9 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     const uint32_t floorKhz =
         perf::perfFloorKhz(d, acFloorMhz, gArgs.acFloor0, pstate, high && battHeat == perf::BatteryHeat::normal, gArgs.acFloorAuto,
                            releaseCpuFloor());
-    g.setBoostFloor(boostFloor > floorKhz ? boostFloor : floorKhz);
+    uint32_t wantFloor = boostFloor > floorKhz ? boostFloor : floorKhz;
+    if (gpuFloorKhz > wantFloor) wantFloor = gpuFloorKhz;
+    g.setBoostFloor(wantFloor);
     g.setDownTicks(perf::downTicksFor(gArgs.perfDownMs, policyTick));
     const perf::HighPowerCap hp = perf::highPowerCap(capKhz(gArgs.hpmTop[d]), gAboveRefused[d]);
     uint32_t perfKhz = high ? perf::fullCapKhz(hp.khz, skinKhz)
