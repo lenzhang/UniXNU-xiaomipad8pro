@@ -19,6 +19,20 @@ AERIAL_FILES = {AERIAL_A: "4C10.mov", AERIAL_B: "F604.mov"}
 
 
 # ------------------------------------------------------------------------------------------------------ helpers
+def screen_size(run):
+    """Main screen size in points. uiprobe 'screen' prints the frame (x y w h) then scale and Hz; 12-16: the tour read x y (0 0),
+    so its NC click went to the top-left corner instead of the menu-bar clock."""
+    v = run.screen or []
+    try:
+        if len(v) >= 4:
+            return int(float(v[2])), int(float(v[3]))
+        if len(v) >= 2 and float(v[0]) > 0:
+            return int(float(v[0])), int(float(v[1]))
+    except ValueError:
+        pass
+    return 1512, 1008
+
+
 def center_of(run, owner):
     w = run.windows(owner)
     if not w:
@@ -621,7 +635,7 @@ def vt_video_tour(run, drag_s=6.0, scroll_s=3.0):
             run.log(f"  VT step {name} end {wall[name][1]:.3f}")
             m.checkpoint_ring()
 
-        sw, sh = (int(float(v)) for v in run.screen[:2]) if len(run.screen) >= 2 else (1512, 1008)
+        sw, sh = screen_size(run)
         run.caps_off()
         run.mouse_to(sw // 2, sh // 2)
         # 1) idle across a minute change: start at :52 on the pad's clock, 12 s
@@ -755,7 +769,7 @@ def pf_profile(run, reps=3, secs=10.0, sample_rep=2):
     before/after, and (rep `sample_rep` only: sampling perturbs WindowServer) `sample WindowServer 5` + `sample Dock 3` as root."""
     import shlex
     from .pad import PAD_DIR
-    sw, sh = (int(float(v)) for v in run.screen[:2]) if len(run.screen) >= 2 else (1512, 1008)
+    sw, sh = screen_size(run)
     run.caps_off()
 
     def finder_front(m):
