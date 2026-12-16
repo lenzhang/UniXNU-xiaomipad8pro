@@ -9,7 +9,10 @@
 //   dense op preferred = <dev>            the plan's preferred device for it
 //   cpu inferences/s = X                  N timed predictions, computeUnits .cpuOnly
 //   gpu inferences/s = Y                  N timed predictions, computeUnits .cpuAndGPU
-//   fastrpc state = <text>                machdep.piano_fastrpc_state (absent when the sysctl does not exist)
+//   fastrpc ready = <text>                machdep.piano_fastrpc_ready, the world-readable line (stage name,
+//                                         up flag, last error only; absent when the sysctl does not exist)
+//   fastrpc state = <text>                machdep.piano_fastrpc_state (root only: "needs root (sudo
+//                                         npu-coreml-probe ...)" on EPERM, absent when it does not exist)
 //   htp roundtrip/s = Z                   N timed calculator_add round trips over the PianoFastrpc user
 //                                         client (the B3 gate's skel; a round trip, not an inference)
 //   htp = not available (<reason>)        when the driver or the module open fails; no rate is invented
@@ -200,15 +203,33 @@ static double timePredictions(NSURL *modelURL, MLComputeUnits units, NSInteger c
     return completed / elapsed;
 }
 
+// The world-readable ready line (machdep.piano_fastrpc_ready): stage, up flag and last error only - the
+// kext registers it without the root check the full state's text needs (it carries pool addresses).
+static void printFastrpcReady(void) {
+    char text[256];
+    size_t size = sizeof text;
+    if (sysctlbyname("machdep.piano_fastrpc_ready", text, &size, NULL, 0) == 0) {
+        text[size ? size - 1 : 0] = 0;
+        printf("fastrpc ready = %s\n", text);
+    } else {
+        printf("fastrpc ready = %s\n", errno == ENOENT ? "absent" : "unreadable");
+        if (errno != ENOENT) fprintf(stderr, "npu-coreml-probe: sysctl read failed: errno %d\n", errno);
+    }
+}
+
 static void printFastrpcState(void) {
     char text[1024];
     size_t size = sizeof text;
     if (sysctlbyname("machdep.piano_fastrpc_state", text, &size, NULL, 0) == 0) {
         text[size ? size - 1 : 0] = 0;
         printf("fastrpc state = %s\n", text);
+    } else if (errno == ENOENT) {
+        printf("fastrpc state = absent\n");
+    } else if (errno == EPERM) {
+        printf("fastrpc state = needs root (sudo npu-coreml-probe ...)\n");
     } else {
-        printf("fastrpc state = %s\n", errno == ENOENT ? "absent" : "unreadable");
-        if (errno != ENOENT) fprintf(stderr, "npu-coreml-probe: sysctl read failed: errno %d\n", errno);
+        printf("fastrpc state = unreadable\n");
+        fprintf(stderr, "npu-coreml-probe: sysctl read failed: errno %d\n", errno);
     }
 }
 
@@ -618,6 +639,7 @@ int main(int argc, char **argv) {
                 timePredictions(modelURL, MLComputeUnitsCPUOnly, predictions);
                 timePredictions(modelURL, MLComputeUnitsCPUAndGPU, predictions);
             }
+            printFastrpcReady();
             printFastrpcState();
             runHtpRoundTrips(roundTrips);
         }

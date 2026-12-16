@@ -90,8 +90,12 @@ Pad gate after `fastboot -s "$SERIAL" boot "$image"`:
 
 Expected lines, the REA's root-cause branch: `compute devices = cpu, gpu` (no neural-engine entry;
 the host control prints `ane, gpu, cpu`), the plan's support and preferred lines, `cpu inferences/s`
-and `gpu inferences/s`, `fastrpc state` with `up=1`, and `htp roundtrip/s`. B1 (audio and sensor),
-B2 (PAS and GLINK) and B3 (calculator) pass on the same boot.
+and `gpu inferences/s`, `fastrpc ready = stage=8 (serving) up=1 error=0` - the world-readable line
+(`machdep.piano_fastrpc_ready`: stage name, up flag and last error only; the gate reads this one as a
+normal user) - the full `fastrpc state` text under `sudo npu-coreml-probe ...` (root only: it carries
+the pool's physical addresses; a normal user's probe prints `fastrpc state = needs root (sudo
+npu-coreml-probe ...)`), and `htp roundtrip/s`. B1 (audio and sensor), B2 (PAS and GLINK) and
+B3 (calculator) pass on the same boot.
 
 ### D1 vision: do Apple's Vision features still work, and how fast
 
