@@ -112,15 +112,18 @@ Negative windows and pointers that require physical addressing stay physical.
 For these AIR views, NIR uses the exact bound byte length, including the
 tail after the last whole word. A load that straddles the end returns zero
 and a store that straddles it writes nothing. Stores use `stg.u8` or
-`stg.u16`. Eligible read-only halfwords use the R16_UINT ISAM path.
-Short or aliasing views use checked global loads. A binding with byte
-reads uses global loads for all its views so the last odd byte is accessible.
+`stg.u16`. Eligible read-only halfwords use the R16_UINT ISAM path. A
+read-only byte uses a containing word from ISAM and extracts its byte
+when the dispatch proves an aligned view of complete words. Short,
+partial-word, unaligned, or aliasing byte views use exact global loads.
+Read-only AIR byte loads can use a checked address select and a result
+mask so independent streaming loads can issue together.
 
 The `air-writable-storage` host test assembles `tests/narrow_storage.ll`,
-checks PM4 view lengths and inspects both generated ISA variants. It
-replays the copy's lowered NIR on the CPU to check adjacent lanes and
-short ranges. With `PIANO_TEST_NO_DISASSEMBLY=1` it runs the packet and
-pipeline checks only.
+checks PM4 view lengths and inspects the cached, streaming, and mixed
+ISA variants. It replays the copy's lowered NIR on the CPU to check
+adjacent lanes, exact tails and range fallbacks. With
+`PIANO_TEST_NO_DISASSEMBLY=1` it runs the packet and pipeline checks.
 
 Before Direct lowers storage, `air_reads.h` recognizes contiguous ordinary
 word reads behind one whole-vector byte bound. It requires the same buffer
@@ -134,7 +137,7 @@ one immutable descriptor in a single block. It records the complete prefix
 required by every run in the whole-grid variant. The dispatch selector,
 packet validator and R16_UINT descriptor packer all check that prefix.
 Short views use the existing checked fallback. Partial masks and grid
-partitions acquire no new requirements. Three consecutive packed bytes
+partitions acquire no additional prefix requirements. Three consecutive packed bytes
 can reuse the two existing endpoint words, including their zero fallback.
 The compiler compares the assembled candidate with the original and
 keeps the original on a register, occupancy, scratch or size regression.
