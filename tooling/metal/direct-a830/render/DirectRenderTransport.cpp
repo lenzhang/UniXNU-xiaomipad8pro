@@ -440,9 +440,13 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
             // A throwing transport may have already written a reply.
             if (!pending.commands && result.fence)
                 pending = {commands, RenderResidencyScope::current_, index};
-            // A refused submit never reached the GPU, so no job is in flight: keep
-            // the queue open and let only this frame fail.
-            if (pending.commands && !pending.fence && status != kIOReturnSuccess)
+            // A submit the kext refused during a device-lost episode (NotResponding
+            // while lost, NotReady while the episode is still open) never reached the
+            // GPU, so no job is in flight: keep the queue open and let only this frame
+            // fail. Any other failure (Offline, a dead connection) is a terminal loss
+            // and still latches the device below.
+            if (pending.commands && !pending.fence &&
+                (status == kIOReturnNotResponding || status == kIOReturnNotReady))
                 pending = {};
             if (pending.commands)
                 lose();
