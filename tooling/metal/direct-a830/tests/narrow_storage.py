@@ -10,6 +10,19 @@ import sys
 import tempfile
 
 
+SLOTS = (1, 3, 5, 7)
+NULL_RECORD = 1 << 28
+CASES = [
+    ((4, 4, 8, 8), False, False),
+    ((8, 2, 8, 8), False, False),
+    ((3, 5, 4, 8), False, False),
+    ((7, 6, 8, 8), False, False),
+    ((1, 2, 4, 8), False, False),
+    ((8, 6, 8, 8), True, False),
+    ((8, 6, 8, 8), False, True),
+]
+
+
 def check_isa(directory):
     observed = set()
     mixed = False
@@ -21,20 +34,24 @@ def check_isa(directory):
             assert counts["stg.u8"] == 1 and "stg.u32" in isa and "ldg.u8" in isa
             mixed = True
             continue
-        cached = "isam.v.base1 (u16)" in isa
-        print("narrow_copy", "cached" if cached else "streaming", counts)
+        byte_isam = "isam.v.base1 (u32)" in isa
+        half_isam = "isam.v.base1 (u16)" in isa
         assert counts["stg.u8"] == counts["stg.u16"] == 1
-        assert "ldg.u8" in isa and (cached or "ldg.u16" in isa)
-        observed.add(cached)
-    assert mixed and observed == {True, False}
+        assert byte_isam != ("ldg.u8" in isa)
+        if byte_isam:
+            assert "shrm" in isa
+        assert half_isam != ("ldg.u16" in isa)
+        observed.add((byte_isam, half_isam))
+    assert mixed and observed == {(True, True), (True, False), (False, True), (False, False)}
 
 
 BINARY = {"iadd": operator.add, "iand": operator.and_, "ishl": operator.lshift,
           "ushr": operator.rshift, "ult": operator.lt, "uge": operator.ge,
+          "ine": operator.ne,
           "usub_sat": lambda a, b: max(a - b, 0)}
 
 
-def run_lane(body, lane, cached, memory, lengths):
+def run_lane(body, lane, cached, memory, lengths, unaligned):
     # Replay just this straight-line kernel's lowered NIR. The packet mock
     # checks the actual arguments but doesn't execute the shader. Keep only
     # the x component of invocation vectors. Model IOVAs as slot << 32.
@@ -97,18 +114,29 @@ def run_lane(body, lane, cached, memory, lengths):
             value = lane
         elif op == "@load_ubo":
             slot, remainder = divmod(args[1], 16)
-            assert args[0] == 3 and not remainder
-            value = (0, 0 if cached and slot == 3 else slot, lengths[slot], 0)
+            assert not remainder
+            if args[0] == 1:
+                assert slot == 0
+                value = (NULL_RECORD, 0)
+            else:
+                assert args[0] == 3
+                address = 0 if slot in cached else slot
+                value = (int(slot == 1 and unaligned), address, lengths[slot], 0)
         elif op == "pack_64_2x32":
             value = args[0][0] | (args[0][1] << 32)
         elif op == "@bindless_resource_ir3":
-            assert cached and args == [0]
-            value = 3
+            value = cached[args[0]]
         elif op in ("@load_global", "@load_ssbo"):
-            slot, offset = args if op == "@load_ssbo" else divmod(args[0], 1 << 32)
             width = bits[dst] // 8
-            assert slot in (1, 3) and offset + width <= lengths[slot]
-            value = int.from_bytes(memory[slot][offset:offset + width], "little")
+            if op == "@load_global" and args[0] == NULL_RECORD:
+                value = 0xa5  # Confirm the result mask even with a nonzero safe value.
+            else:
+                slot, offset = args if op == "@load_ssbo" else divmod(args[0], 1 << 32)
+                offset -= int(slot == 1 and unaligned)
+                assert slot in (1, 3) and 0 <= offset <= lengths[slot] - width
+                if op == "@load_ssbo":
+                    assert offset % width == 0
+                value = int.from_bytes(memory[slot][offset:offset + width], "little")
         else:
             raise AssertionError(line)
         values[dst] = value if isinstance(value, tuple) else value & ((1 << bits[dst]) - 1)
@@ -118,20 +146,27 @@ def run_lane(body, lane, cached, memory, lengths):
 def check_copy(body, cached):
     # Adjacent bytes/halves, odd tails, a straddling halfword, and views
     # shorter than a word. Sentinels follow the ends of the output views.
-    for sizes in [(4, 4, 4, 4), (3, 5, 4, 8), (4, 6, 4, 8), (4, 8, 3, 5),
-                  (4, 8, 1, 2), (1, 2, 4, 8), (1, 1, 4, 8)]:
-        lengths = dict(zip((1, 3, 5, 7), sizes))
-        if cached and lengths[3] < 4:
+    extra_cases = [((0, 0, 8, 8), False, False), ((4, 8, 3, 5), False, False),
+                   ((4, 8, 1, 2), False, False)]
+    for sizes, unaligned, alias in CASES + extra_cases:
+        lengths = dict(zip(SLOTS, sizes))
+        byte_isam = sizes[0] >= 4 and sizes[0] % 4 == 0 and not unaligned and not alias
+        expected_slots = [slot for slot, isam in ((1, byte_isam), (3, sizes[1] >= 4)) if isam]
+        if cached != expected_slots:
             continue
-        sentinel = b"\xcc" * 12
-        memory = {1: bytes.fromhex("9125f762"), 3: bytes.fromhex("8f4201d3c984baff"),
+        sentinel = b"\xcc" * 18
+        memory = {1: bytes.fromhex("9125f762cb9de841"), 3: bytes.fromhex("8f4201d3c984baff"),
                   5: bytearray(sentinel), 7: bytearray(sentinel)}
-        for lane in (3, 0, 2, 1):
-            run_lane(body, lane, cached, memory, lengths)
+        if alias:
+            memory[5][:lengths[1]] = memory[1][:lengths[1]]
+            memory[1] = memory[5]
+        reference = {slot: bytes(memory[slot]) for slot in SLOTS}
+        for lane in (3, 0, 7, 2, 1, 5, 4, 6, 0xffffffff):
+            run_lane(body, lane, cached, memory, lengths, unaligned)
         for src, dst, width in [(1, 5, 1), (3, 7, 2)]:
             written = lengths[dst] // width * width
             copied = min(written, lengths[src] // width * width)
-            expected = memory[src][:copied] + bytes(written - copied) + sentinel[written:]
+            expected = reference[src][:copied] + bytes(written - copied) + reference[dst][written:]
             assert memory[dst] == expected, (cached, sizes, dst, memory[dst], expected)
 
 
@@ -159,10 +194,11 @@ def main(directory):
         if "flrp_lowered: true" in shader:
             continue
         body = shader.split("impl main {", 1)[1].split("\n}", 1)[0]
-        cached = "@load_ssbo" in body
+        sizes = re.findall(r"^\s*(\d+)\s+%\d+ = @load_ssbo", body, re.M)
+        cached = sorted({{"32": 1, "16": 3}[width] for width in sizes})
         check_copy(body.splitlines(), cached)
-        observed.add(cached)
-    assert observed == {True, False}
+        observed.add(tuple(cached))
+    assert observed == {(1, 3), (1,), (3,), ()}
 
 
 if __name__ == "__main__":
