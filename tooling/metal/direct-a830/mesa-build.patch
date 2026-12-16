@@ -282,7 +282,7 @@ diff --git a/src/compiler/nir/nir_opt_loop_unroll.c b/src/compiler/nir/nir_opt_l
 index 9b259b5..3168ca4 100644
 --- a/src/compiler/nir/nir_opt_loop_unroll.c
 +++ b/src/compiler/nir/nir_opt_loop_unroll.c
-@@ -818,6 +818,655 @@ partial_unroll(nir_function_impl *impl, nir_loop *loop, unsigned trip_count)
+@@ -818,6 +818,681 @@ partial_unroll(nir_function_impl *impl, nir_loop *loop, unsigned trip_count)
     _mesa_hash_table_destroy(remap_table, NULL);
  }
  
@@ -654,30 +654,27 @@ index 9b259b5..3168ca4 100644
 +   if (ind->instr.block != header)
 +      return false;
 +
-+   bool carried = false;
++   /* Stride: the loop-carried source of the induction phi is the loop's
++    * step.  It must be `iadd(induction, const)` with that constant -- an
++    * unrelated constant add on the induction elsewhere in the tail (an
++    * index the body computes, say) is not the step, and taking it would
++    * prove the clones in bounds for the wrong induction sequence.
++    */
++   nir_phi_src *carried_src = NULL;
 +   nir_foreach_phi_src(src, ind) {
 +      if (src->pred == tail)
-+         carried = true;
++         carried_src = src;
 +   }
-+   if (!carried)
++   if (carried_src == NULL)
 +      return false;
-+
-+   /* Stride: the tail must advance the induction by a constant. */
-+   bool found = false;
-+   uint64_t stride = 0;
-+   nir_foreach_instr_safe(instr, tail) {
-+      if (instr->type != nir_instr_type_alu)
-+         continue;
-+      nir_alu_instr *alu = nir_instr_as_alu(instr);
-+      if (alu->op != nir_op_iadd || alu->src[0].src.ssa != &ind->def)
-+         continue;
-+      if (!nir_src_is_const(alu->src[1].src))
-+         continue;
-+      stride = nir_src_as_uint(alu->src[1].src);
-+      found = true;
-+      break;
-+   }
-+   if (!found || stride == 0)
++   if (!nir_src_is_alu(carried_src->src))
++      return false;
++   nir_alu_instr *step = nir_src_as_alu(carried_src->src);
++   if (step->op != nir_op_iadd || step->src[0].src.ssa != &ind->def ||
++       !nir_src_is_const(step->src[1].src))
++      return false;
++   uint64_t stride = nir_src_as_uint(step->src[1].src);
++   if (stride == 0)
 +      return false;
 +
 +   uint64_t extra = (uint64_t)(factor - 1) * stride;
@@ -899,6 +896,35 @@ index 9b259b5..3168ca4 100644
 +         continue;
 +      }
 +
++      /* (c') The test's defs have no users beyond this exit: deleting the
++       * compare and its inot must leave nothing reading a removed def.  A
++       * comparison that also feeds, say, a float conversion in the same
++       * block is live beyond the branch, and the strip would delete a def
++       * still in use.  Fail closed: keep the test.
++       */
++      if (!nir_def_only_used_by_if(&clone_inot->def)) {
++         node = next;
++         continue;
++      }
++      unsigned inot_if_uses = 0;
++      nir_foreach_if_use(inot_use, &clone_inot->def)
++         inot_if_uses++;
++      if (inot_if_uses != 1) {
++         node = next;
++         continue;
++      }
++      bool ult_only_feeds_inot = true;
++      nir_foreach_use(ult_use, &clone_ult->def) {
++         if (nir_src_use_instr(ult_use) != &clone_inot->instr)
++            ult_only_feeds_inot = false;
++      }
++      nir_foreach_if_use(ult_if_use, &clone_ult->def)
++         ult_only_feeds_inot = false;
++      if (!ult_only_feeds_inot) {
++         node = next;
++         continue;
++      }
++
 +      /* The test block now falls through the terminator into the
 +       * trampoline, exactly where the empty continue arm used to lead. */
 +      nir_block_remove_pred(break_arm, test_block);
@@ -938,7 +964,7 @@ index 9b259b5..3168ca4 100644
  static bool
  is_indirect_load(nir_instr *instr)
  {
-@@ -898,7 +1547,10 @@ can_pipeline_loads(nir_loop *loop)
+@@ -898,7 +1573,10 @@ can_pipeline_loads(nir_loop *loop)
  static bool
  check_unrolling_restrictions(nir_shader *shader, nir_loop *loop)
  {
@@ -950,7 +976,7 @@ index 9b259b5..3168ca4 100644
        return true;
  
     if (loop->control == nir_loop_control_dont_unroll)
-@@ -1080,6 +1732,19 @@ process_loops(nir_function_impl *impl, nir_cf_node *cf_node, bool *has_nested_lo
+@@ -1080,6 +1758,19 @@ process_loops(nir_function_impl *impl, nir_cf_node *cf_node, bool *has_nested_lo
            * then do a partial unroll.
            */
           bool one_lt = list_is_singular(&loop->info->loop_terminator_list);
