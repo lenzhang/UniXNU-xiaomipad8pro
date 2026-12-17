@@ -6,11 +6,13 @@ The RC1 source candidate has **not completed an installed-tablet visual gate**. 
 or an isolated probe is not marked as a tablet-verified fix. Evidence and measurements: [December 17 results](results-20261217.md).
 
 - **pad1 S53 desktop compositing breakage:** seen on the same boot as 516,319 unsupported-clear errors; the 55-format change in RC1 is an inferred fix, not verified until the RC1 visual gate passes.
-- **Login wallpaper heap refusal:** pad1 refused a 3200x2136 BGRA8 automatic-heap placement; RC1 keeps the S54 heap series (a revert failed its host test), a lifetime follow-up is pending, and the black login wallpaper remains open.
+- **Login wallpaper heap refusal:** pad1 refused a 3200x2136 BGRA8 automatic-heap placement; RC1b keeps the S54 heap series and adds the heap lifetime fix (host-proven, pad-unverified); the black login wallpaper remains open.
 - **NPU:** the Hexagon CDSP and FastRPC stack serves by default, but the HVX matrix demo failed on pad2 (QuRT refused the HVX lock for the unsigned process domain), and the experimental ANE device (RC1A kernel only) sends every program to the GPU or CPU.
 - **A8Unorm as a destination:** pad2 probes still refuse it as a Core Image render destination and an MPS writable destination; the other final icon-probe cases pass.
 - **Rounded-corner mask artefacts:** straight 45-degree window-corner cuts remain; constant/linkage/descriptor tracing landed and host shader checks passed, but the pad cause and a rendering fix are open.
 - **WindowServer `Render timed out fence` in Mission Control:** six messages were captured on pad1 KC53 without a GPU fault or recovery; cause open.
+- **WindowServer GPU page faults at desktop idle (contained):** pad2 on installed RC1 logged 4 WindowServer faults in 10 minutes (`uche_client_pf` BR_SP); each terminated the faulting context with no recovery and no lost command buffer. The same fault shape is in pad2 logs from before RC1 (S47, S49, S50); cause open.
+- **Boot logo fallback:** the installer generates `EFI/UniXNU/boot-logo.bin` on the tablet over SSH; if that step reports it is unavailable, the loader shows its ring fallback instead of the logo.
 - **Cursor-plane flash candidate:** the first cursor-plane presents precede a white/banded flash class; the covered-only flip fix is host-proven but pad-unverified, and cursor active-bit/INTF-underflow checks remain open.
 
 ## Older release and installed-line notes
