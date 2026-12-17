@@ -1,0 +1,154 @@
+/* SPDX-License-Identifier: MIT */
+// DM_DEFAULT_MODES: +busy
+// dm-39: RCA-window-drag-fps regression — consecutive render passes in a
+// command buffer must pipeline into PianoA830's multi-slot ring (depth 4)
+// instead of blocking on synchronous WaitFence after every single pass.
+
+static void dm39(id<MTLDevice> device, char** argv)
+{
+    const bool singleSlot = argv[1] && std::string_view(argv[1]).ends_with("+busy");
+    auto shaders = library(device, argv[2]);
+    auto pipeline = renderPipeline(device, shaders, MTLPixelFormatBGRA8Unorm, false, false, false);
+    auto queue = [device newCommandQueue];
+    require(pipeline && queue, "dm39 pipeline/queue creation");
+
+    auto* texDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                       width:64 height:64 mipmapped:NO];
+    texDesc.storageMode = MTLStorageModePrivate;
+    texDesc.usage = MTLTextureUsageRenderTarget;
+    auto target = [device newTextureWithDescriptor:texDesc];
+    require(target != nil, "dm39 target texture");
+
+    auto vertex = [device newBufferWithBytes:vertices.data() length:sizeof(vertices) options:shared];
+    std::array<uint16_t, 48> raw16{};
+    for (size_t i = 0; i < raw16.size(); ++i)
+        raw16[i] = uint16_t(i % 3);
+    auto idx16 = [device newBufferWithBytes:raw16.data() length:sizeof(raw16) options:shared];
+    require(vertex && idx16, "dm39 buffer setup");
+
+    auto makePass = [&](unsigned step) {
+        auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0.1, 0.2, double(step % 10u) / 10.0, 1.0);
+        return pass;
+    };
+
+    auto encodeIndexedPass = [&](id<MTLCommandBuffer> cb, unsigned step, id<MTLBuffer> indices, NSUInteger offset) {
+        auto enc = [cb renderCommandEncoderWithDescriptor:makePass(step)];
+        require(enc != nil, "dm39 render encoder creation");
+        [enc setRenderPipelineState:pipeline];
+        [enc setVertexBuffer:vertex offset:0 atIndex:0];
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3
+                         indexType:MTLIndexTypeUInt16 indexBuffer:indices indexBufferOffset:offset];
+        [enc endEncoding];
+    };
+
+    // 1. Warm up pipeline and initialize index-snapshot slab + transient pool.
+    @autoreleasepool {
+        auto cb = [queue commandBuffer];
+        encodeIndexedPass(cb, 0, idx16, 0);
+        require(submitToFIFO(cb) && cb.status == MTLCommandBufferStatusCompleted, "dm39 warmup failed");
+    }
+
+    // 2. Drag-flush-shaped multi-pass command buffer: 24 consecutive render
+    //    passes committed with commitAndWaitUntilSubmitted (WindowServer's
+    //    CA::OGL::MetalContext::flush / SkyLight::MetalContext::Flush path).
+    constexpr unsigned kPasses = 24;
+    const auto before1 = readStats();
+    @autoreleasepool {
+        auto cb = [queue commandBuffer];
+        for (unsigned i = 0; i < kPasses; ++i)
+            encodeIndexedPass(cb, i, idx16, (i % 8u) * 3u * sizeof(uint16_t));
+        require(submitToFIFO(cb), "dm39 multi-pass commitAndWaitUntilSubmitted rejected");
+        require(cb.status == MTLCommandBufferStatusCompleted, "dm39 multi-pass command buffer failed");
+    }
+    const auto after1 = readStats();
+    const unsigned deltaRenders1 = after1.renders - before1.renders;
+    const unsigned deltaRetired1 = after1.retired - before1.retired;
+    const unsigned deltaWaits1 = after1.waits - before1.waits;
+    require(deltaRenders1 == kPasses && deltaRetired1 == kPasses,
+            "dm39 commitAndWaitUntilSubmitted must retire all 24 render passes before return");
+
+    if (!singleSlot) {
+        require(after1.peakInFlight >= 4,
+                "dm39 consecutive render passes serialized at depth 1 instead of pipelining to depth >= 4");
+        require(after1.busy == before1.busy,
+                "dm39 depth-4 render pipeline caused unexpected Busy retries");
+        require(deltaWaits1 < kPasses,
+                "dm39 tail drain did not coalesce final in-flight render chunks into one WaitFence");
+    }
+
+    // 3. Steady-state second 24-pass drag flush must reuse both the transient
+    //    chunk BO pool (depth 4 = 12 BOs <= 16) and the index-snapshot slab
+    //    with zero additional BO mappings.
+    const auto before2 = readStats();
+    @autoreleasepool {
+        auto cb = [queue commandBuffer];
+        for (unsigned i = 0; i < kPasses; ++i)
+            encodeIndexedPass(cb, i + kPasses, idx16, (i % 8u) * 3u * sizeof(uint16_t));
+        require(submitToFIFO(cb) && cb.status == MTLCommandBufferStatusCompleted,
+                "dm39 steady-state multi-pass command buffer failed");
+    }
+    const auto after2 = readStats();
+    require(after2.renders - before2.renders == kPasses && after2.retired - before2.retired == kPasses,
+            "dm39 steady-state passes did not all retire");
+    require(after2.boMaps == before2.boMaps,
+            "dm39 steady-state pipelined render passes allocated new BOs instead of reusing pools");
+
+    // 4. Interleaved barriers inside one command buffer:
+    //    3 pipelined render passes -> blit updating an index buffer -> 4 pipelined
+    //    render passes reading that index buffer -> shared event signal.
+    std::array<uint16_t, 6> bad16{9999, 9999, 9999, 9999, 9999, 9999};
+    auto stagedIdx16 = [device newBufferWithBytes:bad16.data() length:sizeof(bad16) options:shared];
+    auto event = [device newSharedEvent];
+    require(stagedIdx16 && event, "dm39 barrier fixture");
+    @autoreleasepool {
+        auto cb = [queue commandBuffer];
+        for (unsigned i = 0; i < 3; ++i)
+            encodeIndexedPass(cb, i, idx16, (i % 4u) * 3u * sizeof(uint16_t));
+        auto blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:idx16 sourceOffset:0 toBuffer:stagedIdx16 destinationOffset:0 size:sizeof(bad16)];
+        [blit endEncoding];
+        for (unsigned i = 0; i < 4; ++i)
+            encodeIndexedPass(cb, i + 3, stagedIdx16, 0);
+        [cb encodeSignalEvent:event value:1];
+        require(submitToFIFO(cb) && cb.status == MTLCommandBufferStatusCompleted,
+                "dm39 interleaved render/blit/event command buffer failed");
+        require(event.signaledValue == 1, "dm39 shared event did not signal after pipelined renders");
+    }
+
+    // 5. Mid-pipeline error discards the index-snapshot slab safely and drains
+    //    earlier in-flight passes cleanly so the next multi-pass CB recovers.
+    @autoreleasepool {
+        auto cb = [queue commandBuffer];
+        for (unsigned i = 0; i < 3; ++i)
+            encodeIndexedPass(cb, i, idx16, 0);
+        auto bad = [cb renderCommandEncoderWithDescriptor:makePass(9)];
+        [bad setRenderPipelineState:pipeline];
+        [bad setVertexBuffer:vertex offset:0 atIndex:0];
+        [bad drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3
+                         indexType:MTLIndexTypeUInt16 indexBuffer:idx16 indexBufferOffset:idx16.length];
+        [bad endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        require(cb.status == MTLCommandBufferStatusError, "dm39 mid-pipeline invalid draw did not fail");
+    }
+    const auto beforeRecover = readStats();
+    @autoreleasepool {
+        auto cb = [queue commandBuffer];
+        for (unsigned i = 0; i < 8; ++i)
+            encodeIndexedPass(cb, i, idx16, (i % 4u) * 3u * sizeof(uint16_t));
+        require(submitToFIFO(cb) && cb.status == MTLCommandBufferStatusCompleted,
+                "dm39 post-error recovery command buffer failed");
+    }
+    const auto afterRecover = readStats();
+    require(afterRecover.renders - beforeRecover.renders == 8 &&
+            afterRecover.retired - beforeRecover.retired == 8,
+            "dm39 post-error recovery did not retire all 8 passes");
+
+    printf("dm-39: render pipeline OK (mode=%s passes=%u waits=%u peak_in_flight=%u steady_maps=%u busy=%u)\n",
+           singleSlot ? "single_slot" : "native", deltaRenders1, deltaWaits1,
+           after1.peakInFlight, after2.boMaps - before2.boMaps, after1.busy - before1.busy);
+}
