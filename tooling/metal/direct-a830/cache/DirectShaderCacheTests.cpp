@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -1724,6 +1725,212 @@ void test_cache_fallback_entries(const std::filesystem::path& root)
     CHECK(hit && exact(*hit, shader));
 }
 
+// A seed blob computed and parsed back the way an AIR-bytes owner does it.
+std::optional<DirectShaderKeySeed> seed_for(const DirectShaderKeyInput& input)
+{
+    unsigned char buffer[512];
+    size_t written = 0;
+    if (!compute_direct_shader_key_seed(input.build_tag, input.kind, input.chip_id, input.uche_trap,
+                                        input.source, buffer, sizeof(buffer), &written))
+        return std::nullopt;
+    return parse_direct_shader_key_seed(std::span(buffer, written));
+}
+
+// air_input with a thread limit, the shape the pipeline-limits query uses.
+DirectShaderKeyInput rich_input(std::span<const std::byte> source)
+{
+    DirectShaderKeyInput input = air_input(source);
+    input.max_threads = 1024;
+    return input;
+}
+
+void test_key_seed_equality(const std::filesystem::path&)
+{
+    // Sizes around the 64-byte SHA-256 block boundary and across a chunk edge.
+    for (const size_t size : {size_t(0), size_t(1), size_t(63), size_t(64), size_t(65), size_t(128),
+                             (size_t(1) << 20) + 7}) {
+        context = "key-seed-equality size=" + std::to_string(size) + ": ";
+        const std::vector<std::byte> air = source_bytes(uint32_t(size) + 1, size);
+        const std::vector<std::byte> link_air = source_bytes(77, 40);
+        const std::uint8_t constant_payload[] = {9, 8, 7, 6, 5};
+        const piano_direct_function_constant constants[] = {
+            {7, 33, constant_payload, sizeof(constant_payload), "scale", 5},
+            {0, 41, nullptr, 0, nullptr, 0},
+        };
+        const piano_direct_linked_function links[] = {
+            {reinterpret_cast<const std::uint8_t*>(link_air.data()), link_air.size(), "helper",
+             "specialized", constants, std::size(constants), 1},
+            {nullptr, 0, nullptr, nullptr, nullptr, 0, 3},
+        };
+        for (const bool logical : {false, true}) {
+            for (const std::string_view entry :
+                 {std::string_view("main"), std::string_view("kernel_42"), std::string_view("ma\0in", 5)}) {
+                for (const uint32_t max_threads : {uint32_t(0), 1024u, 4096u}) {
+                    DirectShaderKeyInput input = rich_input(air);
+                    input.kind = logical ? DirectSourceKind::logical_spirv : DirectSourceKind::physical_air;
+                    input.entry = entry;
+                    input.max_threads = max_threads;
+                    input.build_tag = logical ? "tests/translator-c17a" : input.build_tag;
+                    input.constants = constants;
+                    input.links = links;
+                    const std::optional<DirectShaderKeySeed> seed = seed_for(input);
+                    CHECK(seed.has_value());
+                    const std::optional<DirectShaderKey> full = make_direct_shader_key(input);
+                    const std::optional<DirectShaderKey> seeded = make_direct_shader_key(input, &*seed);
+                    CHECK(seeded && full && *seeded == *full);
+                    // The same stored state serves a repeated key of the input.
+                    CHECK(make_direct_shader_key(input, &*seed) == seeded);
+                }
+            }
+        }
+    }
+
+    // An identity mismatch falls back to the full hash and keeps the key.
+    context = "key-seed-equality mismatch: ";
+    const std::vector<std::byte> air = source_bytes(9, 64);
+    const std::vector<std::byte> other = source_bytes(10, 64);
+    const DirectShaderKeyInput input = rich_input(air);
+    std::optional<DirectShaderKeySeed> seed = seed_for(input);
+    CHECK(seed.has_value());
+    const std::optional<DirectShaderKey> full = make_direct_shader_key(input);
+    CHECK(full.has_value());
+    DirectShaderKeyInput changed = input;
+    changed.source = other;
+    const std::optional<DirectShaderKey> changed_full = make_direct_shader_key(changed);
+    CHECK(changed_full && *changed_full != *full);
+    for (int damage = 0; damage < 5; ++damage) {
+        DirectShaderKeySeed copy = *seed;
+        switch (damage) {
+        case 0: copy.chip_id ^= 1; break;
+        case 1: copy.uche_trap ^= 1; break;
+        case 2: copy.build_tag = "tests/other-tag"; break;
+        case 3: copy.kind = DirectSourceKind::logical_spirv; break;
+        case 4: copy.source_length = input.source.size() - 1; break;
+        }
+        // An identity mismatch falls back to the full hash and keeps the key.
+        CHECK(make_direct_shader_key(input, &copy) == full);
+        CHECK(make_direct_shader_key(changed, &copy) == changed_full);
+    }
+    // The stored state belongs to one owner's library bytes; a different
+    // source pointer never reuses it.
+    CHECK(make_direct_shader_key(changed, &*seed) == changed_full);
+    context.clear();
+}
+
+void test_key_seed_counter(const std::filesystem::path&)
+{
+    context = "key-seed-counter: ";
+    constexpr size_t library_bytes = 16u * 1024 * 1024;
+    constexpr unsigned pipelines = 60;
+    const std::vector<std::byte> air = source_bytes(3, library_bytes);
+    DirectShaderKeyInput base = rich_input(air);
+
+    // Known positive: the full path hashes the whole library on every call.
+    const auto cold = direct_shader_key_stats();
+    for (unsigned i = 0; i < 3; ++i) {
+        DirectShaderKeyInput input = base;
+        input.entry = "main";
+        CHECK(make_direct_shader_key(input));
+    }
+    const auto warmed = direct_shader_key_stats();
+    CHECK(warmed.calls - cold.calls == 3);
+    CHECK(warmed.bytes_hashed - cold.bytes_hashed >= 3 * library_bytes);
+
+    // Full-path keys for every entry, collected before opening the counter window.
+    const std::uint8_t payload = 7;
+    const piano_direct_function_constant constants[] = {{5, 33, &payload, 1, "value", 5}};
+    base.constants = constants;
+    char name[16];
+    std::vector<std::optional<DirectShaderKey>> full;
+    for (unsigned i = 0; i < pipelines; ++i) {
+        DirectShaderKeyInput input = base;
+        std::snprintf(name, sizeof(name), "kernel_%u", i);
+        input.entry = name;
+        const std::optional<DirectShaderKey> key = make_direct_shader_key(input);
+        CHECK(key.has_value());
+        full.push_back(key);
+    }
+    // With a stored seed the library is hashed once; the calls add only tails.
+    const auto before_seed = direct_shader_key_stats();
+    const std::optional<DirectShaderKeySeed> seed = seed_for(base);
+    CHECK(seed.has_value());
+    const auto after_seed = direct_shader_key_stats();
+    CHECK(after_seed.bytes_hashed - before_seed.bytes_hashed >= library_bytes);
+    for (unsigned i = 0; i < pipelines; ++i) {
+        DirectShaderKeyInput input = base;
+        std::snprintf(name, sizeof(name), "kernel_%u", i);
+        input.entry = name;
+        const std::optional<DirectShaderKey> key = make_direct_shader_key(input, &*seed);
+        CHECK(key && full[i] && *key == *full[i]);
+    }
+    const auto done = direct_shader_key_stats();
+    CHECK(done.calls - after_seed.calls == pipelines);
+    const uint64_t hashed = done.bytes_hashed - after_seed.bytes_hashed;
+    CHECK(hashed > 0);                       // every call still hashed a tail
+    CHECK(hashed < pipelines * 4096);         // but never the library again
+    context.clear();
+}
+
+void test_key_seed_content_change(const std::filesystem::path&)
+{
+    context = "key-seed-content-change: ";
+    std::vector<std::byte> first = source_bytes(11, 1000);
+    std::vector<std::byte> second = first;
+    second[500] ^= std::byte(1); // one changed byte: a different library
+    const DirectShaderKeyInput input = rich_input(first);
+    const std::optional<DirectShaderKeySeed> seed = seed_for(input);
+    CHECK(seed.has_value());
+    const std::optional<DirectShaderKey> key = make_direct_shader_key(input, &*seed);
+    CHECK(key && *key == make_direct_shader_key(input));
+
+    // The changed content keys differently and its fresh state matches.
+    DirectShaderKeyInput changed = input;
+    changed.source = second;
+    const std::optional<DirectShaderKeySeed> fresh = seed_for(changed);
+    CHECK(fresh.has_value());
+    const std::optional<DirectShaderKey> changed_key = make_direct_shader_key(changed, &*fresh);
+    CHECK(changed_key && changed_key != key);
+    CHECK(changed_key == make_direct_shader_key(changed));
+
+    // Neither stored state applies to the other source: both fall back.
+    CHECK(make_direct_shader_key(changed, &*seed) == make_direct_shader_key(changed));
+    CHECK(make_direct_shader_key(input, &*fresh) == make_direct_shader_key(input));
+    context.clear();
+}
+
+void test_key_seed_concurrent(const std::filesystem::path&)
+{
+    context = "key-seed-concurrent: ";
+    const std::vector<std::byte> air = source_bytes(13, 4096);
+    DirectShaderKeyInput input = rich_input(air);
+    const std::optional<DirectShaderKeySeed> seed = seed_for(input);
+    CHECK(seed.has_value());
+    const std::optional<DirectShaderKey> full = make_direct_shader_key(input);
+    CHECK(full.has_value());
+
+    constexpr unsigned threads = 4;
+    constexpr unsigned iterations = 2000;
+    std::atomic<bool> sound{true};
+    std::vector<std::thread> workers;
+    for (unsigned worker = 0; worker < threads; ++worker)
+        workers.emplace_back([&, worker] {
+            uint32_t random = (worker + 1) * 2246822519u;
+            for (unsigned i = 0; i < iterations; ++i) {
+                random = random * 2654435761u + 13u;
+                DirectShaderKeyInput copy = input;
+                if (random & 1)
+                    copy.entry = "kernel_7";
+                const std::optional<DirectShaderKey> key = make_direct_shader_key(copy, &*seed);
+                sound = key && *key == make_direct_shader_key(copy) && sound;
+            }
+        });
+    for (std::thread& worker : workers)
+        worker.join();
+    CHECK(sound);
+    CHECK(make_direct_shader_key(input, &*seed) == full);
+    context.clear();
+}
+
 struct TestCase {
     std::string_view name;
     void (*run)(const std::filesystem::path&);
@@ -1748,6 +1955,10 @@ constexpr TestCase tests[] = {
     {"read-only", test_read_only},
     {"instances-share-disk", test_instances_share_disk},
     {"concurrent", test_concurrent},
+    {"key-seed-equality", test_key_seed_equality},
+    {"key-seed-counter", test_key_seed_counter},
+    {"key-seed-content-change", test_key_seed_content_change},
+    {"key-seed-concurrent", test_key_seed_concurrent},
 };
 
 } // namespace
