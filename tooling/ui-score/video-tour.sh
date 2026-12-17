@@ -20,14 +20,16 @@ cp=$(pgrep -x ContinuityCaptureAgent | head -1); u=none
 u=${u:-none}; log "camera $CAM index $I, $u"
 CAMFAIL=""
 [ "$u" = usable:0 ] && { log "CAMERA row FAIL: usable:0 (the owner must wake the phone); the tour runs for the frame rows"; CAMFAIL="rc=3 camera=usable:0"; }
-[ -z "$CAMFAIL" ] && timeout 30 ffmpeg -hide_banner -loglevel error -f avfoundation -framerate 60 -video_size 1920x1080 -i "$I:none" -t 2 -y "$OUT/precheck.mp4" </dev/null
+[ -z "$CAMFAIL" ] && timeout 30 ffmpeg -hide_banner -loglevel error -f avfoundation -framerate 60 -video_size 1920x1080 -i "$CAM:none" -t 2 -y "$OUT/precheck.mp4" </dev/null
 E=$(ffmpeg -hide_banner -nostdin -sseof -0.5 -i "$OUT/precheck.mp4" -frames:v 1 -vf "format=gray,edgedetect=low=0.02:high=0.08,signalstats,metadata=print" -f null - 2>&1 | grep -oE 'YAVG=[0-9.]+' | tail -1 | cut -d= -f2)
 log "precheck edge density ${E:-none} (sharp >= 0.5)"
 [ -z "$CAMFAIL" ] && { awk -v e="${E:-0}" 'BEGIN{exit !(e>=0.5)}' || { log "CAMERA row FAIL: paused or blurred stream (edge ${E:-none}); the tour runs for the frame rows"; CAMFAIL="rc=4 camera=paused edge=${E:-none}"; }; }
 FP=""
 if [ -z "$CAMFAIL" ]; then
+# the device by NAME, not index: 12-17 21:14 the index moved between the precheck and the recording (another camera
+# enumerated), so the recording opened a stale index and failed with an I/O error
 # record: wall-clock timestamps (the "start:" line = the wall time of the first frame); SIGINT finalizes the mp4
-ffmpeg -hide_banner -use_wallclock_as_timestamps 1 -f avfoundation -framerate 60 -video_size 1920x1080 -i "$I:none" \
+ffmpeg -hide_banner -use_wallclock_as_timestamps 1 -f avfoundation -framerate 60 -video_size 1920x1080 -i "$CAM:none" \
   -c:v h264_videotoolbox -b:v 16M -y "$OUT/tour.mp4" </dev/null > "$OUT/ffmpeg.log" 2>&1 &
 FP=$!
 sleep 3

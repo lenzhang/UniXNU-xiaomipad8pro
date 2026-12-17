@@ -636,10 +636,10 @@ VT_STEPS = ["idle-clock", "finder-scroll", "finder-select", "window-drag", "noti
             "osk-type", "osk-drag", "safari-launch", "lock-login"]
 # 12-17 21:0x (owner on pad1, step 59: the OSK and a browser window drag "very stuttery"; a browser launch flashes the desktop: the
 # desktop, the clock widget behind it and other desktop elements turn transparent while it loads): two more rows on every step.
-# (h) osk-drag: the on-screen keyboard (Assistive Control's panel) dragged by its title bar in circles for 6 s, like window-drag.
+# (h) osk-drag: the on-screen keyboard (Assistive Control's panel, frame from its PanelFrame pref) dragged by its title bar in
+#     circles for 6 s, like window-drag.
 # (i) safari-launch: Safari quit, then launched by a click on its Dock icon, 10 s of loading recorded.
 OSK_BUNDLE = "com.apple.inputmethod.AssistiveControl"
-OSK_DOT_OWNER = "piano-osk-watch"   # the floating 64x64 pt dot (tooling/native/piano-osk): one tap reopens a closed/minimized panel
 
 
 def mc_open(run):
@@ -677,55 +677,34 @@ def vt_mission_control(run, m, reps=2, hold_s=1.6):
     m.extra["mc_opened"] = sum(1 for x in log if x["opened"])
 
 
-def _wins_any_layer(run, owner, min_w=0, min_h=0):
-    """(pid, x, y, w, h) of OWNER's on-screen windows at any layer (the OSK panel and the dot float above layer 0), largest first."""
-    out = []
-    for line in run.probe(f"wins {shlex.quote(owner)}").splitlines():
-        f = line.split()
-        if len(f) != 6:
-            continue
-        try:
-            v = [int(float(x)) for x in f]
-        except ValueError:
-            continue
-        if v[3] >= min_w and v[4] >= min_h:
-            out.append(tuple(v[:5]))
-    out.sort(key=lambda w: -w[3] * w[4])
-    return out
+def osk_panel(run, sh):
+    """The OSK panel's frame (pid 0, x, y, w, h; top-left origin points). Assistive Control's panel is NOT in CGWindowList (12-17 pad1:
+    visible on the camera, absent from the on-screen window list), so the frame comes from its own pref PanelFrame (Cocoa, bottom-left
+    origin), which follows every move."""
+    out = run.pad.asuser("/usr/bin/defaults read com.apple.AssistiveControl.virtualKeyboard PanelFrame 2>/dev/null").stdout
+    v = re.findall(r"-?[0-9]+(?:[.][0-9]+)?", out)
+    if len(v) != 4:
+        return None
+    x, y, w, h = (float(t) for t in v)
+    return (0, int(x), int(sh - y - h), int(w), int(h))
 
 
-def osk_panel(run):
-    w = _wins_any_layer(run, OSK_BUNDLE, 200, 80)
-    return w[0] if w else None
+def osk_show(run, m, sh):
+    """The OSK on (virtualKeyboardOnOff=1 and Assistive Control running; the pref path of osk-type when off) and its frame."""
+    on = run.pad.asuser("/usr/bin/defaults read com.apple.universalaccess virtualKeyboardOnOff 2>/dev/null").stdout.strip() == "1"
+    up = run.pad.run("/usr/bin/pgrep -x 'Assistive Control'").returncode == 0
+    if not (on and up):
+        run.pad.asuser("/usr/bin/defaults write com.apple.universalaccess virtualKeyboardOnOff -int 1; /System/Library/PrivateFrameworks/"
+                       "SystemAdministration.framework/Resources/activateSettings -u")
+        time.sleep(2.5)
+    m.extra["osk_shown_by"] = "already" if (on and up) else "pref"
+    return osk_panel(run, sh)
 
 
-def osk_show(run, m):
-    """The OSK panel on screen: as found; else one tap on piano-osk-watch's dot (the owner's path); else the pref path of osk-type."""
-    p = osk_panel(run)
-    if p:
-        m.extra["osk_shown_by"] = "already"
-        return p
-    dot = _wins_any_layer(run, OSK_DOT_OWNER, 32, 32)
-    if dot:
-        _, x, y, ww, hh = dot[0]
-        run.mouse_to(x + ww // 2, y + hh // 2)
-        run.hid.click()
-        time.sleep(2.0)
-        p = osk_panel(run)
-        if p:
-            m.extra["osk_shown_by"] = "dot"
-            return p
-    run.pad.asuser("/usr/bin/defaults write com.apple.universalaccess virtualKeyboardOnOff -int 1; /System/Library/PrivateFrameworks/"
-                   "SystemAdministration.framework/Resources/activateSettings -u")
-    time.sleep(2.5)
-    p = osk_panel(run)
-    m.extra["osk_shown_by"] = "pref" if p else "none"
-    return p
-
-
-def grab_title_bar(run, owner_read, fracs=((0.5, 10), (0.62, 10), (0.5, 16), (0.35, 8))):
-    """Press on the window's title bar and nudge it until the window moves; returns True with the button still DOWN."""
-    w = owner_read()
+def grab_osk_title_bar(run, sh, fracs=((0.5, 9), (0.3, 9), (0.7, 9), (0.5, 14))):
+    """Press on the OSK panel's title bar, nudge 40 pt, release, and check the panel's frame moved; on a move press again at the
+    pointer (now over the moved title bar) and return True with the button DOWN."""
+    w = osk_panel(run, sh)
     if not w:
         return False
     _, x, y, ww, hh = w
@@ -735,11 +714,13 @@ def grab_title_bar(run, owner_read, fracs=((0.5, 10), (0.62, 10), (0.5, 16), (0.
         for _ in range(8):
             run.hid.drag_step(5, 0)
             pace.wait(0.01)
-        w2 = owner_read()
-        if w2 and (w2[1], w2[2]) != (x, y):
-            return True
         run.hid.button(False)
-        time.sleep(0.4)
+        time.sleep(0.6)
+        w2 = osk_panel(run, sh)
+        if w2 and (w2[1], w2[2]) != (x, y):
+            run.hid.button(True)
+            return True
+        time.sleep(0.3)
     return False
 
 
@@ -755,10 +736,12 @@ def drag_circles(run, m, secs, radius=160):
         k += 1
 
 
-def dock_icon_guesses(sw, sh, index, pitch=69):
-    """Dock icon centre guesses (points) for the INDEX-th Dock item (Finder = 0), nearest first. pad1's Dock fills the width
-    (19 items, 2 separators; pitch ~69 pt measured from the 12-17 tour video); the click is verified by the launched process."""
-    x0 = 101 + index * pitch
+def dock_icon_guesses(sw, sh, index, n_items, n_seps, pitch=69, sep=9):
+    """Dock icon centre guesses (points) for the INDEX-th Dock item (Finder = 0), nearest first: a bottom Dock centred on the screen,
+    N_ITEMS tiles of PITCH and N_SEPS separators of SEP (pad1 12-17: pitch 69 pt, Safari verified at x 308 = Finder 170 + 2 x 69 with
+    19 items and 2 separators). The click is verified by the launched process, so a wrong guess costs one retry."""
+    left = sw / 2 - (n_items * pitch + n_seps * sep) / 2
+    x0 = int(left + pitch / 2 + index * pitch)
     y = sh - 34
     return [(x0, y), (x0 - pitch, y), (x0 + pitch, y)]
 
@@ -780,14 +763,18 @@ def vt_safari_launch(run, m, step, sw, sh, load_s=10.0):
     pid = lambda: run.pad.run("/usr/bin/pgrep -x Safari").stdout.split()
     was = bool(pid())
     m.extra["safari_was_running"] = was
-    dock = run.pad.asuser("/usr/bin/defaults read com.apple.dock persistent-apps 2>/dev/null").stdout
-    ids = re.findall(r'"bundle-identifier" = "([^"]+)"', dock)
+    rd = lambda key: run.pad.asuser(f"/usr/bin/defaults read com.apple.dock {key} 2>/dev/null").stdout
+    ids = re.findall(r'"bundle-identifier" = "([^"]+)"', rd("persistent-apps"))
     index = 1 + ids.index("com.apple.Safari") if "com.apple.Safari" in ids else None
+    recents = 0 if rd("show-recents").strip() == "0" else len(re.findall(r'"bundle-identifier" =', rd("recent-apps")))
+    others = len(re.findall(r'"file-label" =', rd("persistent-others")))
+    n_items, n_seps = 1 + len(ids) + recents + others + 1, 1 + (1 if recents else 0)
     m.extra["safari_dock_index"] = index
+    m.extra["dock_items"] = [n_items, n_seps]
     spot = None
     before = app_pids(run)
     if index is not None:
-        for gx, gy in dock_icon_guesses(sw, sh, index):
+        for gx, gy in dock_icon_guesses(sw, sh, index, n_items, n_seps):
             run.quit_app("Safari")
             time.sleep(1.0)
             run.mouse_to(gx, gy)
@@ -959,16 +946,20 @@ def vt_video_tour(run, drag_s=6.0, scroll_s=3.0):
             run.caps_off()
         # (h) the on-screen keyboard dragged by its title bar (the owner's 12-17 21:0x "very stuttery" OSK drag)
         if want("osk-drag"):
-            p = osk_show(run, m)
+            p = osk_show(run, m, sh)
             m.extra["osk_panel"] = list(p) if p else None
-            grabbed = grab_title_bar(run, lambda: osk_panel(run)) if p else False
+            grabbed = grab_osk_title_bar(run, sh) if p else False
             m.extra["osk_grabbed"] = grabbed
             if not grabbed:
-                m.note("osk-drag: could not grab the OSK title bar: the step moves the pointer only")
-                run.hid.button(True)
+                m.note("osk-drag: could not grab the OSK title bar: no drag (12-17 s59hi: a blind press dragged piano-osk-watch's dot)")
             with step("osk-drag"):
-                drag_circles(run, m, drag_s)
+                if grabbed:
+                    drag_circles(run, m, drag_s)
+                else:
+                    time.sleep(drag_s)
             run.hid.button(False)
+            p2 = osk_panel(run, sh)
+            m.extra["osk_panel_after"] = list(p2) if p2 else None
             m.extra["caps_after_osk_drag"] = run.caps_lock_on()
             run.caps_off()
         # (i) Safari launched from the Dock, 10 s of loading (the owner's 12-17 21:0x "desktop turns transparent while it loads")
