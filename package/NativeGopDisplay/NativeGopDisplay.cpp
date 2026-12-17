@@ -2095,10 +2095,8 @@ bool NativeGopDisplay::startOnce(IOService *provider)
         fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
         GOPLOG("framebuffer mapped write-combined at %p (%lu bytes)\n", fScanout, fVideo.v_rowBytes * fVideo.v_height);
     }
-    // The panel until WindowServer's first frame (GopCompose.h startPlan): a verbose boot's text console keeps the framebuffer as it
-    // drew it (it repaints only what changes, so a colour under it stays around the text, crossed by lines: the bluish background of
-    // 2026-11-12), a graphics boot's is cleared to black; native-gop-display-fill=0xRRGGBB paints a colour, -bars=1 the colour bars.
-    // The boot console stops drawing at WindowServer's first frame.
+    // Keep the boot picture or text console until WindowServer's first frame.
+    // The existing fill and bars arguments can override the picture for diagnostics.
     [&]() __attribute__((noinline)) {
         unsigned bars = 0;
         PE_parse_boot_argn("native-gop-display-bars", &bars, sizeof(bars));
@@ -2110,7 +2108,7 @@ bool NativeGopDisplay::startOnce(IOService *provider)
         PE_parse_boot_argn("vc-text", &vcText, sizeof(vcText));
         const bool textConsole = !fExternal && gopcompose::textConsole(fVideo.v_display, verbose != 0, vcText);
         const gopcompose::StartPlan plan = fPhysical ? gopcompose::StartPlan{} :
-            gopcompose::startPlan(bars != 0, fillGiven, fillRgb, textConsole);
+            gopcompose::startPlan(bars != 0, fillGiven, fillRgb, !fExternal);
         if (fScanout && plan.kind == gopcompose::StartFill::Bars) {
             drawBars();
         } else if (fScanout && plan.kind != gopcompose::StartFill::Keep) {
@@ -2129,8 +2127,8 @@ bool NativeGopDisplay::startOnce(IOService *provider)
                    textConsole ? "; the verbose console's text is drawn over it, around which the colour stays" : "");
             break;
         case gopcompose::StartFill::Keep:
-            GOPLOG("framebuffer left to the boot console's text (%s) until WindowServer's first frame\n",
-                   verbose ? "-v" : vcText ? "vc-text" : "no graphics mode");
+            GOPLOG("framebuffer keeps the %s until WindowServer's first frame\n",
+                   textConsole ? "boot console text" : "boot picture");
             break;
         case gopcompose::StartFill::Black:
             GOPLOG("framebuffer cleared to black\n");

@@ -1964,14 +1964,14 @@ struct ConsoleModel {
 
 static void testStartFill()
 {
-  // the rule: bars, then an asked-for colour, then a text console kept, else black
+  // Diagnostics override both heads. By default the boot framebuffer is kept and the secondary head starts black.
   for (int bars = 0; bars < 2; bars++)
     for (int given = 0; given < 2; given++)
-      for (int text = 0; text < 2; text++) {
-        const StartPlan p = startPlan(bars, given, 0x123456, text);
+      for (int bootFramebuffer = 0; bootFramebuffer < 2; bootFramebuffer++) {
+        const StartPlan p = startPlan(bars, given, 0x123456, bootFramebuffer);
         if (bars) CHECK(p.kind == StartFill::Bars);
         else if (given) CHECK(p.kind == StartFill::Colour && p.pixel == 0xff123456);
-        else if (text) CHECK(p.kind == StartFill::Keep);
+        else if (bootFramebuffer) CHECK(p.kind == StartFill::Keep);
         else CHECK(p.kind == StartFill::Black && p.pixel == kBlack);
       }
   CHECK(startPlan(false, true, 0xff203050, false).pixel == 0xff203050);   // the alpha byte is the driver's, whatever was given
@@ -1981,6 +1981,14 @@ static void testStartFill()
   CHECK(!textConsole(2, false, 0));
   CHECK(textConsole(1, true, 0) && textConsole(1, false, 1) && textConsole(0, false, 0) && textConsole(0, true, 7));
 
+  // A graphics boot on the primary head keeps every existing pixel, including the meter.
+  ConsoleModel graphics(1);
+  graphics.panel[100] = 0xffffffff;
+  graphics.panel[200] = 0xff262626;
+  const auto picture = graphics.panel;
+  graphics.start(startPlan(false, false, 0, true));
+  CHECK(graphics.panel == picture);
+
   // A verbose boot: the console ran a while (the screen full of text), then the driver started, then the log went on.
   for (uint32_t seed = 1; seed <= 3; seed++) {
     struct Case { bool given; uint32_t rgb; } cases[] = {{false, 0}, {true, 0x203050}, {true, 0}};
@@ -1989,7 +1997,7 @@ static void testStartFill()
       std::mt19937 rng(seed * 7919);
       for (int i = 0; i < 40; i++) console.line(rng);
       CHECK(console.differences() == 0);   // before the driver, the console's picture is its cells
-      const StartPlan plan = startPlan(false, k.given, k.rgb, textConsole(1, true, 0));
+      const StartPlan plan = startPlan(false, k.given, k.rgb, true);
       console.start(plan);
       for (int i = 0; i < 3; i++) console.line(rng);
       const uint64_t early = console.differences();
