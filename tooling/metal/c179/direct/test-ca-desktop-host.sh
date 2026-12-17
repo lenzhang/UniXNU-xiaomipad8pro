@@ -21,17 +21,82 @@
 # Prints one line per variant and a final "CA-DESKTOP PASS" or "CA-DESKTOP FAIL <variant>: <first reason>"; exit 0 only on PASS.
 # CA_DESKTOP_FRAMES (default 6) frames after 2 warm-up frames.
 set -uo pipefail
-if [ "$#" -lt 3 ]; then
-    echo "usage: $0 BUNDLE DIRECT-A830-BUILD OUTPUT-DIR [VARIANT ...]" >&2
-    exit 2
-fi
+export PATH="$PATH:/opt/homebrew/bin"
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../../.." && pwd)
-bundle=$(cd "$1" && pwd)
-build=$(cd "$2" && pwd)
-mkdir -p "$3"
-out=$(cd "$3" && pwd)
-shift 3
+if [ "$#" -eq 0 ]; then
+    user_home=$(python3 -B -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')
+    has_ca_build() {
+        local cand=$1
+        [ -f "$cand/src/piano-direct-a830/libpiano_a830_direct.dylib" ] &&
+        [ -f "$cand/src/piano-direct-a830/gpu_bvh.metallib" ] &&
+        [ -d "$(dirname "$cand")/mesa/include" ] &&
+        [ -d "$cand/src/freedreno/registers/adreno" ]
+    }
+    build=${DIRECT_A830_BUILD:-}
+    if [ -n "$build" ]; then
+        if ! has_ca_build "$build"; then
+            echo "CA-DESKTOP FAIL input: DIRECT_A830_BUILD lacks direct library/headers: $build" >&2
+            exit 1
+        fi
+    else
+        common_dir=$(git -C "$root" rev-parse --git-common-dir 2>/dev/null || true)
+        common_root=
+        if [ -n "$common_dir" ]; then
+            case "$common_dir" in
+                /*) common_root=$(cd "$common_dir/.." 2>/dev/null && pwd || true) ;;
+                *) common_root=$(cd "$root/$common_dir/.." 2>/dev/null && pwd || true) ;;
+            esac
+        fi
+        for cand in "$root/out/direct-a830/arm64e" "$root/out/direct-a830/arm64" \
+                    ${common_root:+"$common_root/out/direct-a830/arm64e" "$common_root/out/direct-a830/arm64"} \
+                    "$user_home/scratch/wt-land-check/out/direct-a830/arm64e" \
+                    "$user_home/scratch/wt-land-check/out/direct-a830/arm64" \
+                    "$user_home/scratch/wt-nam-s37/out/direct-a830/arm64e" \
+                    "$user_home/scratch/wt-nam-s37/out/direct-a830/arm64"; do
+            if has_ca_build "$cand"; then
+                build=$cand
+                break
+            fi
+        done
+        if [ -z "$build" ]; then
+            echo "SKIP: direct-a830 build not found (pass BUNDLE DIRECT-A830-BUILD OUTPUT-DIR or set DIRECT_A830_BUILD)"
+            exit 0
+        fi
+    fi
+    build=$(cd "$build" && pwd) || exit 1
+    out=$(mktemp -d "${TMPDIR:-/tmp}/ca-desktop-host.XXXXXX") || exit 1
+    trap 'rm -rf "$out"' EXIT
+    build_lib="$build/src/piano-direct-a830/libpiano_a830_direct.dylib"
+    build_arch=$(xcrun lipo -archs "$build_lib") || exit 1
+    if [ -n "${DIRECT_BUNDLE:-}" ]; then
+        bundle=$(cd "$DIRECT_BUNDLE" && pwd) || exit 1
+    elif [ -f "$root/out/metal-unified/pure-direct/NativeAdrenoMetal.bundle/Contents/MacOS/libpiano_a830_direct.dylib" ] &&
+         [ "$(xcrun lipo -archs "$root/out/metal-unified/pure-direct/NativeAdrenoMetal.bundle/Contents/MacOS/libpiano_a830_direct.dylib")" = "$build_arch" ]; then
+        bundle=$(cd "$root/out/metal-unified/pure-direct/NativeAdrenoMetal.bundle" && pwd) || exit 1
+    else
+        inputs="$root/tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs"
+        stage="$out/pure-direct"
+        mkdir -p "$stage/work" || exit 1
+        ln -s "$inputs/AdrenoMetal" "$stage/work/frontend" || exit 1
+        ln -s "$inputs/piano" "$stage/work/piano" || exit 1
+        echo installed-direct >"$stage/release"
+        PIANO_BUNDLE_ARCH="$build_arch" bash "$here/../relink-plugin.sh" --no-vulkan-icd "$stage" "$build_lib" || {
+            echo "CA-DESKTOP FAIL build: pure-direct bundle relink"
+            exit 1
+        }
+        bundle="$stage/NativeAdrenoMetal.bundle"
+    fi
+elif [ "$#" -lt 3 ]; then
+    echo "usage: $0 BUNDLE DIRECT-A830-BUILD OUTPUT-DIR [VARIANT ...]" >&2
+    exit 2
+else
+    bundle=$(cd "$1" && pwd) || exit 1
+    build=$(cd "$2" && pwd) || exit 1
+    mkdir -p "$3" || exit 1
+    out=$(cd "$3" && pwd) || exit 1
+    shift 3
+fi
 [ "$#" -gt 0 ] || set -- base surf static noblur shapes shadow blur partial selectors
 direct="$root/tooling/metal/direct-a830"
 source="$(dirname "$build")/mesa"
