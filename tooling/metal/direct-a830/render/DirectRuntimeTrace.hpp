@@ -49,7 +49,7 @@ struct PipelineTrace {
 // more often than 1 Hz). An absent file is zero work beyond that stat: no
 // allocation, no formatting, no open.
 //
-// File contents (all optional, key=value lines):
+// File contents (all optional, whitespace- or newline-separated key=value tokens):
 //   frames=N     frames to trace, default 3
 //   match=S      function-name substring for the per-draw dump; empty = no
 //                per-draw dump

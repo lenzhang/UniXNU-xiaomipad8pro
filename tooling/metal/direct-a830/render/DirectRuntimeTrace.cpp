@@ -202,17 +202,8 @@ void append_varyings(std::string& line, std::string_view direction,
         line += " varyings=none";
 }
 
-std::string trim(std::string_view text)
-{
-    size_t begin = 0, end = text.size();
-    while (begin < end && (static_cast<unsigned char>(text[begin]) <= ' '))
-        ++begin;
-    while (end > begin && (static_cast<unsigned char>(text[end - 1]) <= ' '))
-        --end;
-    return std::string(text.substr(begin, end - begin));
-}
-
-// key=value lines; unknown keys and unparsable values fall back to defaults.
+// Whitespace- or newline-separated key=value tokens; unknown keys and
+// unparsable values fall back to defaults.
 void parse_trigger(const std::string& path, int& frames, std::string& match, bool& descriptors)
 {
     frames = 3;
@@ -224,25 +215,29 @@ void parse_trigger(const std::string& path, int& frames, std::string& match, boo
     std::array<char, kTriggerReadLimit> bytes{};
     file.read(bytes.data(), bytes.size());
     std::string_view text(bytes.data(), size_t(file.gcount()));
+    const auto is_space = [](char c) { return static_cast<unsigned char>(c) <= ' '; };
     size_t at = 0;
     while (at < text.size())
     {
-        const auto newline = text.find('\n', at);
-        const auto line = trim(text.substr(at, newline == std::string_view::npos
-                                                         ? text.size() - at
-                                                         : newline - at));
-        at = newline == std::string_view::npos ? text.size() : newline + 1;
-        const auto equals = line.find('=');
-        if (equals == std::string::npos)
+        while (at < text.size() && is_space(text[at]))
+            ++at;
+        const size_t start = at;
+        while (at < text.size() && !is_space(text[at]))
+            ++at;
+        const auto token = text.substr(start, at - start);
+        const auto equals = token.find('=');
+        if (equals == std::string_view::npos)
             continue;
-        const auto key = line.substr(0, equals);
-        const auto value = line.substr(equals + 1);
+        const auto key = token.substr(0, equals);
+        const auto value = token.substr(equals + 1);
         if (key == "frames")
         {
             try
             {
-                const auto parsed = std::stoi(value);
-                frames = std::clamp(parsed, 0, 1000);
+                size_t consumed = 0;
+                const std::string number(value);
+                const auto parsed = std::stoi(number, &consumed);
+                frames = consumed == number.size() ? std::clamp(parsed, 0, 1000) : 3;
             }
             catch (const std::exception&)
             {
@@ -251,7 +246,7 @@ void parse_trigger(const std::string& path, int& frames, std::string& match, boo
         }
         else if (key == "match")
         {
-            match = value;
+            match = std::string(value);
         }
         else if (key == "descriptors")
         {

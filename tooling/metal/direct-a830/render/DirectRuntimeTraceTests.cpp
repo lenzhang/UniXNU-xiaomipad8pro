@@ -430,7 +430,54 @@ void runtime_trace(std::span<const uint8_t> library)
         }), "no metadata line for the unmatched shader pair");
     }
 
-    // (f) Unwritable output path: every line goes to os_log and the first
+    // (f) Single-line whitespace-separated trigger tokens (as in the header
+    // line) must parse frames=, match=, and descriptors=1 instead of letting
+    // std::stoi silently consume frames= and drop the rest of the line.
+    // Trailing junk on frames= must fall back to the default quota (3).
+    {
+        const auto start = read_lines(out).size();
+        const auto base = f.engine.trace().captures();
+        touch_trigger(trigger, "frames=2 match=textured_fs descriptors=1\n");
+        const timeval t1[2] = {{3000, 0}, {3000, 0}};
+        require(utimes(trigger.c_str(), t1) == 0, "set single-line trigger mtime");
+        f.submit(f.pair_pass()); // detects and arms
+        f.submit(f.pair_pass()); // frame 1
+        f.submit(f.pair_pass()); // frame 2, closes
+        require(!f.engine.trace().capturing() && f.engine.trace().captures() == base + 1,
+                "single-line trigger bounds capture to 2 frames");
+
+        const auto all = read_lines(out);
+        const std::vector<std::string> added(all.begin() + std::ptrdiff_t(start), all.end());
+        require(!added.empty() &&
+                added.front().find("frames=2 match=textured_fs descriptors=1") != std::string::npos,
+                "single-line trigger arms frames, match, and descriptors=1");
+        require(count_starting(added, "draw=1 vs=quad_vs fs=textured_fs") == 2,
+                "single-line trigger dumps matched draws");
+        require(any_starting(added, "descriptor-encode pass=1 draw=1 stage=fs ") &&
+                any_starting(added, "descriptor-submit pass=1 chunk=0 ") &&
+                any_starting(added, "descriptor-read pass=1 chunk=0 draw=1 stage=fs heap slot=0"),
+                "single-line trigger emits descriptor encode/submit/read rows");
+        require(!any_starting(added, "draw=0"), "single-line trigger keeps unmatched draws silent");
+
+        const auto start2 = all.size();
+        touch_trigger(trigger, "  frames=2bogus\tmatch=textured_fs   descriptors=1  ");
+        const timeval t2[2] = {{4000, 0}, {4000, 0}};
+        require(utimes(trigger.c_str(), t2) == 0, "set malformed-frames trigger mtime");
+        f.submit(f.pair_pass()); // detects and arms
+        f.submit(f.pair_pass()); // frame 1
+        f.submit(f.pair_pass()); // frame 2
+        f.submit(f.pair_pass()); // frame 3, closes
+        require(!f.engine.trace().capturing() && f.engine.trace().captures() == base + 2,
+                "malformed frames= falls back to default 3-frame quota");
+
+        const auto all2 = read_lines(out);
+        const std::vector<std::string> added2(all2.begin() + std::ptrdiff_t(start2), all2.end());
+        require(!added2.empty() &&
+                added2.front().find("frames=3 match=textured_fs descriptors=1") != std::string::npos,
+                "malformed frames= rejects trailing junk while keeping match and descriptors");
+    }
+
+    // (g) Unwritable output path: every line goes to os_log and the first
     // os_log line says so.
     {
         const auto file_before = f.engine.trace().file_lines();
