@@ -143,6 +143,9 @@ constexpr uint64_t wait_ns = 5'000'000'000;
 // The first wait can expire before a 10 s watchdog even starts the reset.
 constexpr uint64_t resync_wait_ns = 10'000'000'000;
 constexpr uint64_t anchor_bytes = 8;
+constexpr size_t max_transient_pool_bos = 16;
+constexpr uint64_t max_transient_pool_bytes = 4u << 20;
+constexpr uint64_t max_transient_pool_bo_bytes = 2u << 20;
 
 void check(IOReturn status, const char* action)
 {
@@ -533,11 +536,22 @@ std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte
     bo->read_only = read_only;
     bo->tag = tag;
     uint64_t base = 0;
+    bool reserved = false;
     try {
         base = memory->reserve(mapped, single_ib);
+        reserved = true;
     } catch (...) {
-        report_aperture_refusal([&] { return residency_snapshot(*this, imported); });
-        throw;
+        if (purge_transient_pool() > 0) {
+            try {
+                base = memory->reserve(mapped, single_ib);
+                reserved = true;
+            } catch (...) {
+            }
+        }
+        if (!reserved) {
+            report_aperture_refusal([&] { return residency_snapshot(*this, imported); });
+            throw;
+        }
     }
     bo->host = host;
     bo->address = base + (host ? host->head : 0);
@@ -584,6 +598,106 @@ std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte
         }
     }
     return bo;
+}
+
+std::shared_ptr<Allocation> Device::allocate_transient(Chunk& chunk, uint64_t count, bool single_ib)
+{
+    const uint64_t maximum = memory->max_bo_bytes;
+    if (!count || count > maximum)
+        throw std::invalid_argument("invalid render buffer size");
+    const uint64_t rounded = (count + page - 1) & ~(page - 1);
+    if (rounded > maximum)
+        throw std::invalid_argument("render allocation exceeds the page-aligned BO limit");
+    const auto anchored_size = (count + anchor_bytes + page - 1) & ~(page - 1);
+    const bool anchored = anchored_size <= maximum;
+    const uint64_t needed_mapped = anchored ? anchored_size : rounded;
+    const uint64_t max_mapped = std::max<uint64_t>(needed_mapped * 2, needed_mapped + (64u << 10));
+
+    std::shared_ptr<Allocation> bo;
+    {
+        std::lock_guard lock(transient_pool_mutex);
+        size_t best = transient_pool.size();
+        for (size_t i = 0; i < transient_pool.size(); ++i) {
+            const auto& candidate = transient_pool[i];
+            if (!candidate || candidate->imported || candidate->read_only || candidate->tag || !candidate->cpu)
+                continue;
+            if (candidate->mapped < needed_mapped || candidate->mapped > max_mapped)
+                continue;
+            if (single_ib && (candidate->address >> 32) != ((candidate->address + candidate->mapped - 1) >> 32))
+                continue;
+            if (best == transient_pool.size() || candidate->mapped < transient_pool[best]->mapped)
+                best = i;
+        }
+        if (best < transient_pool.size()) {
+            bo = std::move(transient_pool[best]);
+            transient_pool_bytes -= bo->mapped;
+            transient_pool[best] = std::move(transient_pool.back());
+            transient_pool.pop_back();
+        }
+    }
+    if (bo) {
+        bo->length = count;
+        if (anchored) {
+            const std::array anchor{a830::detail::anchor_header(), 0u};
+            std::memcpy(bo->cpu + bo->mapped - anchor_bytes, anchor.data(), sizeof(anchor));
+        }
+    } else {
+        bo = allocate(count, {}, {}, false, 0, single_ib);
+    }
+    if (bo->mapped <= max_transient_pool_bo_bytes)
+        chunk.pooled_bos.push_back(bo);
+    return bo;
+}
+
+void Device::recycle_transient(std::shared_ptr<Allocation> bo)
+{
+    if (!bo || bo->imported || bo->read_only || bo->tag || !bo->handle || !bo->cpu ||
+        bo->mapped > max_transient_pool_bo_bytes)
+        return;
+    std::shared_ptr<Allocation> dropped;
+    {
+        std::lock_guard lock(transient_pool_mutex);
+        if (!transient_pool_closed && transient_pool.size() < max_transient_pool_bos &&
+            transient_pool_bytes + bo->mapped <= max_transient_pool_bytes) {
+            transient_pool_bytes += bo->mapped;
+            transient_pool.push_back(std::move(bo));
+            return;
+        }
+        dropped = std::move(bo);
+    }
+}
+
+size_t Device::purge_transient_pool(bool close)
+{
+    std::vector<std::shared_ptr<Allocation>> victims;
+    {
+        std::lock_guard lock(transient_pool_mutex);
+        if (close)
+            transient_pool_closed = true;
+        victims.swap(transient_pool);
+        transient_pool_bytes = 0;
+    }
+    return victims.size();
+}
+
+Commands::~Commands()
+{
+    const auto dev = device.lock();
+    if (!dev)
+        return;
+    for (auto& chunk : chunks) {
+        if (chunk.pooled_bos.empty())
+            continue;
+        if (chunk.submitted && !chunk.retired_ok)
+            continue;
+        auto pooled = std::move(chunk.pooled_bos);
+        chunk.overflow.reset();
+        chunk.accesses.clear();
+        for (auto& bo : pooled) {
+            if (bo.use_count() == 1)
+                dev->recycle_transient(std::move(bo));
+        }
+    }
 }
 
 uint32_t Device::manifest_capacity() const
@@ -649,14 +763,16 @@ void verify_pm4(std::span<const uint32_t> words)
         throw std::logic_error("invalid direct render PM4 packet or header parity");
 }
 
-void Device::finish_chunk(Chunk& chunk, std::span<const uint32_t> words)
+void Device::finish_chunk(Chunk& chunk, std::span<const uint32_t> words, bool pool_primary)
 {
     namespace timing = a830::detail::timing;
     constexpr size_t sample_bytes = 2 * sizeof(uint64_t);
     const size_t sample_offset = (words.size_bytes() + timing::endpoint_words * sizeof(uint32_t) + 63) & ~size_t(63);
     // Keep samples outside the executed IB in the same BO, under the same
     // lifetime and manifest entry. This also fits a full manifest.
-    auto primary = allocate(sample_offset + sample_bytes, {}, {}, false, 0, true);
+    auto primary = pool_primary ?
+        allocate_transient(chunk, sample_offset + sample_bytes, true) :
+        allocate(sample_offset + sample_bytes, {}, {}, false, 0, true);
     std::vector<uint32_t> instrumented;
     if (!timing::instrument_endpoints({primary->address + sample_offset, sample_bytes},
                                       words, {}, 0xfffff, instrumented))
@@ -708,7 +824,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
     uint64_t fence = 0;
     for (const auto& copy : commands->before) copy();
     for (size_t index = 0; index < commands->chunks.size(); ++index) {
-        const auto& chunk = commands->chunks[index];
+        auto& chunk = commands->chunks[index];
         auto wire = chunk.wire;
         const bool manifest = wire.manifest_flags != 0;
         if (manifest) {
@@ -725,6 +841,8 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
             trace_descriptors(*trace, chunk, index, wire.manifest_seq);
         }
         __asm__ volatile("dmb oshst" ::: "memory");
+        chunk.submitted = true;
+        chunk.retired_ok = false;
         NativeAdrenoAbiSubmitReply result{};
         IOReturn status = kIOReturnSuccess;
         try {
@@ -761,6 +879,8 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
         const auto waited = wait_pending(retired_chunk, wait_ns);
         check(waited, waited == NativeAdrenoAbiFenceDiscarded ?
               "PianoA830 render fence discarded by GPU recovery" : "PianoA830 render WaitFence");
+        if (!lost)
+            chunk.retired_ok = true;
         std::array<uint64_t, 2> ticks;
         std::memcpy(ticks.data(), chunk.timestamps, sizeof(ticks));
         a830::detail::timing::record({.retired = {{ticks[0], ticks[1], 0}}});
@@ -783,6 +903,7 @@ void Device::lose()
 {
     if (!lost) {
         lost = true;
+        purge_transient_pool(true);
         memory->transport->abandon();
     }
 }
@@ -838,6 +959,7 @@ uint64_t Device::surface_generation(const Allocation& allocation)
 
 Device::~Device()
 {
+    purge_transient_pool(true);
     if (!pending.commands)
         return;
     try {
