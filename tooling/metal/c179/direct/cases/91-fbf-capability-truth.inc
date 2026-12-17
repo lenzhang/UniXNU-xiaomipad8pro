@@ -4,11 +4,12 @@
 // rows a/b/c/d/g/e-avatar). Executes a [[color(0)]] read-modify-write fragment
 // shader after both a pass clear and an earlier draw in the same pass across
 // BGRA8 IOSurface and private targets in both SYSMEM and GMEM modes, audits the
-// emitted Direct PM4 (clear drain, Turnip 0007 wait set, GRAS_SC_CNTL overlap
-// ordering and reset, SP_PS_TSIZE, CP_LOAD_STATE6_FRAG, SP_PS_TEXMEMOBJ_BASE,
-// and the uploaded 16-dword input-attachment descriptor) plus real pixel
-// readback, and fails if the device capability answer and engine FBF truth
-// disagree in either direction.
+// emitted Direct PM4 (clear drain, narrowed mode/overlap-aware FBF sync with
+// zero full Turnip 0007 wait sets, GRAS_SC_CNTL overlap ordering and reset,
+// SP_PS_TSIZE, CP_LOAD_STATE6_FRAG, SP_PS_TEXMEMOBJ_BASE, and the uploaded
+// 16-dword input-attachment descriptor) plus real pixel readback, and fails if
+// the device capability answer and engine FBF truth disagree in either
+// direction.
 
 } // namespace
 #include <map>
@@ -155,6 +156,34 @@ bool isFullWaitSetAt(const std::vector<DecodedPacket>& list, size_t i)
            isOpcode(list[i + 5], CP_WAIT_MEM_WRITES) &&
            isOpcode(list[i + 6], CP_WAIT_FOR_IDLE) &&
            isOpcode(list[i + 7], CP_WAIT_FOR_ME);
+}
+
+bool isSysmemColorFetchAt(const std::vector<DecodedPacket>& list, size_t i)
+{
+    return i + 3 <= list.size() &&
+           isEvent(list[i + 0], CCU_CLEAN_COLOR) &&
+           isEvent(list[i + 1], CACHE_INVALIDATE7) &&
+           isOpcode(list[i + 2], CP_WAIT_FOR_IDLE);
+}
+
+bool isUcheInvalidateAt(const std::vector<DecodedPacket>& list, size_t i)
+{
+    return i + 2 <= list.size() &&
+           isEvent(list[i + 0], CACHE_INVALIDATE7) &&
+           isOpcode(list[i + 1], CP_WAIT_FOR_IDLE);
+}
+
+bool isForbiddenFbfSyncPacket(const DecodedPacket& p)
+{
+    if (p.reg)
+        return false;
+    if (p.id == CP_WAIT_MEM_WRITES || p.id == CP_WAIT_FOR_ME)
+        return true;
+    if (p.id == CP_EVENT_WRITE7 && !p.payload.empty()) {
+        const uint32_t ev = p.payload[0] & 0xffu;
+        return ev == CCU_CLEAN_DEPTH || ev == CACHE_CLEAN || ev == CCU_RESOLVE_CLEAN;
+    }
+    return false;
 }
 
 bool isFsInputLoad(const DecodedPacket& p, uint32_t& unitCount, uint64_t& address)
@@ -700,7 +729,7 @@ DirectModeOutcome runDirectFbfMode(id<MTLDevice> device, id<MTLCommandQueue> que
     struct DrawRecord {
         std::map<uint32_t, uint32_t> regs;
         size_t packetIndex = 0;
-        unsigned fullWaitRuns = 0;
+        std::vector<size_t> syncPacketIndices;
         unsigned inputLoads = 0;
         uint32_t inputUnits = 0;
         uint64_t inputLoadAddr = 0;
@@ -709,7 +738,7 @@ DirectModeOutcome runDirectFbfMode(id<MTLDevice> device, id<MTLCommandQueue> que
 
     std::map<uint32_t, uint32_t> regs = regsAtRenderIB;
     std::vector<DrawRecord> draws;
-    unsigned pendingWaitRuns = 0;
+    std::vector<size_t> pendingSyncPackets;
     unsigned pendingInputLoads = 0;
     uint32_t pendingInputUnits = 0;
     uint64_t pendingInputAddr = 0;
@@ -734,8 +763,19 @@ DirectModeOutcome runDirectFbfMode(id<MTLDevice> device, id<MTLCommandQueue> que
             continue;
         }
         if (isFullWaitSetAt(renderPackets, i)) {
-            ++pendingWaitRuns;
-            i += 7;
+            result.reason = "rendering IB unexpectedly emitted the full Turnip 0007 wait set";
+            return result;
+        }
+        if (isForbiddenFbfSyncPacket(p)) {
+            result.reason = "rendering IB unexpectedly emitted a forbidden Turnip 0007 wait-set packet";
+            return result;
+        }
+        if (gmem && isEvent(p, CCU_CLEAN_COLOR)) {
+            result.reason = "GMEM rendering IB unexpectedly emitted CCU_CLEAN_COLOR";
+            return result;
+        }
+        if (p.id == CP_EVENT_WRITE7 || p.id == CP_WAIT_FOR_IDLE) {
+            pendingSyncPackets.push_back(i);
             continue;
         }
         uint32_t units = 0;
@@ -748,10 +788,10 @@ DirectModeOutcome runDirectFbfMode(id<MTLDevice> device, id<MTLCommandQueue> que
             continue;
         }
         if (isDrawPacket(p)) {
-            draws.push_back({regs, i, pendingWaitRuns, pendingInputLoads,
+            draws.push_back({regs, i, std::move(pendingSyncPackets), pendingInputLoads,
                              pendingInputUnits, pendingInputAddr, pendingInputOffset});
             lastDrawPacket = int(i);
-            pendingWaitRuns = 0;
+            pendingSyncPackets.clear();
             pendingInputLoads = 0;
             pendingInputUnits = 0;
             pendingInputAddr = 0;
@@ -764,10 +804,10 @@ DirectModeOutcome runDirectFbfMode(id<MTLDevice> device, id<MTLCommandQueue> que
         return result;
     }
 
-    // Draw 0: non-FBF seed draw. Must have no FBF wait run, no FS input load, no TSIZE, no overlap flush.
+    // Draw 0: non-FBF seed draw. Must have no FBF sync, no FS input load, no TSIZE, no overlap flush.
     const auto& draw0 = draws[0];
-    if (draw0.fullWaitRuns != 0 || draw0.inputLoads != 0) {
-        result.reason = "non-FBF Draw 0 unexpectedly emitted FBF wait set or FS input load";
+    if (!draw0.syncPacketIndices.empty() || draw0.inputLoads != 0) {
+        result.reason = "non-FBF Draw 0 unexpectedly emitted FBF sync or FS input load";
         return result;
     }
     if (draw0.regs.contains(REG_A6XX_SP_PS_TSIZE) && draw0.regs.at(REG_A6XX_SP_PS_TSIZE) != 0) {
@@ -796,10 +836,29 @@ DirectModeOutcome runDirectFbfMode(id<MTLDevice> device, id<MTLCommandQueue> que
     }
 
     // Draw 1: REAL FBF [[color(0)]] draw.
+    // Geometry: Draw 0 (non-FBF, NO_FLUSH, writeMask=All) covers the full 64x32
+    // viewport/scissor and writes the 64x16-aligned region Draw 1 fetches.
+    // Narrowed FBF sync rule for this overlapping non-FBF -> FBF transition:
+    //   - SYSMEM: exact 3-packet SysmemColorFetch (CCU_CLEAN_COLOR +
+    //     CACHE_INVALIDATE7 + CP_WAIT_FOR_IDLE), 0 full Turnip 0007 wait sets.
+    //   - GMEM: exact 2-packet UcheInvalidate (CACHE_INVALIDATE7 +
+    //     CP_WAIT_FOR_IDLE; covers tile entry and overlapping non-FBF write),
+    //     0 CCU cleans, 0 full Turnip 0007 wait sets.
     const auto& draw1 = draws[1];
-    if (draw1.fullWaitRuns != 1) {
-        result.reason = "FBF Draw 1 missing the full Turnip 0007 wait set before CP_DRAW";
-        return result;
+    if (gmem) {
+        if (draw1.syncPacketIndices.size() != 2 ||
+            !isUcheInvalidateAt(renderPackets, draw1.syncPacketIndices[0])) {
+            result.reason =
+                "GMEM FBF Draw 1 missing exact 2-packet UcheInvalidate (CACHE_INVALIDATE7 + WFI) before CP_DRAW";
+            return result;
+        }
+    } else {
+        if (draw1.syncPacketIndices.size() != 3 ||
+            !isSysmemColorFetchAt(renderPackets, draw1.syncPacketIndices[0])) {
+            result.reason =
+                "SYSMEM FBF Draw 1 missing exact 3-packet SysmemColorFetch (CCU_CLEAN_COLOR + CACHE_INVALIDATE7 + WFI) before CP_DRAW";
+            return result;
+        }
     }
     const a6xx_single_prim_mode expectedPrimMode = gmem ? FLUSH_PER_OVERLAP : FLUSH_PER_OVERLAP_AND_OVERWRITE;
     if (!draw1.regs.contains(scReg) ||
