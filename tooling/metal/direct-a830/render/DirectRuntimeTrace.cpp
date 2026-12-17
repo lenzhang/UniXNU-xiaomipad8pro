@@ -39,6 +39,26 @@ uint64_t monotonic_ns_default()
     return uint64_t(time.tv_sec) * 1000000000ull + uint64_t(time.tv_nsec);
 }
 
+int64_t wall_us_default()
+{
+    timespec time{};
+    clock_gettime(CLOCK_REALTIME, &time);
+    return int64_t(time.tv_sec) * 1000000ll + int64_t(time.tv_nsec / 1000);
+}
+
+std::string local_tz_offset(int64_t epoch_us)
+{
+    time_t sec = time_t(epoch_us / 1000000ll);
+    if (epoch_us % 1000000ll < 0)
+        --sec;
+    struct tm local{};
+    localtime_r(&sec, &local);
+    char tz[16] = {};
+    if (std::strftime(tz, sizeof(tz), "%z", &local) == 0)
+        return "+0000";
+    return tz;
+}
+
 std::atomic<uint32_t> active_captures{};
 std::atomic<uint32_t> active_heap_captures{};
 struct ActiveEntry {
@@ -214,6 +234,8 @@ struct ParsedTrigger {
     std::string match;
     bool descriptors = false;
     bool heap = false;
+    bool submits = false;
+    bool split = false;
     uint32_t ablate = PIANO_BRSP_ABLATE_NONE;
 };
 
@@ -277,6 +299,16 @@ ParsedTrigger parse_trigger(const std::string& path)
             has_trace_key = true;
             out.heap = value == "1";
         }
+        else if (key == "submits")
+        {
+            has_trace_key = true;
+            out.submits = value == "1";
+        }
+        else if (key == "split")
+        {
+            has_control_key = true;
+            out.split = value == "1";
+        }
         else if (key == "ablate")
         {
             has_control_key = true;
@@ -294,6 +326,7 @@ ParsedTrigger parse_trigger(const std::string& path)
 
 RuntimeTrace::RuntimeTrace()
     : clock_(monotonic_ns_default),
+      wall_clock_(wall_us_default),
       trigger_path_(default_trace_path("PIANO_DIRECT_TRACE_TRIGGER", kDefaultTrigger)),
       output_path_(default_trace_path("PIANO_DIRECT_TRACE_OUTPUT", kDefaultOutput)),
       log_(os_log_create("com.unixnu.piano.direct", "trace"))
@@ -368,8 +401,14 @@ void RuntimeTrace::set_output_path(std::string path)
 void RuntimeTrace::set_clock(std::function<uint64_t()> clock)
 {
     std::lock_guard lock(mutex_);
-    clock_ = std::move(clock);
+    clock_ = clock ? std::move(clock) : monotonic_ns_default;
     next_check_ns_ = 0;
+}
+
+void RuntimeTrace::set_wall_clock(std::function<int64_t()> clock)
+{
+    std::lock_guard lock(mutex_);
+    wall_clock_ = clock ? std::move(clock) : wall_us_default;
 }
 
 void RuntimeTrace::set_heap_byte_limit(size_t bytes)
@@ -378,10 +417,11 @@ void RuntimeTrace::set_heap_byte_limit(size_t bytes)
     heap_byte_limit_ = bytes;
 }
 
-void RuntimeTrace::apply_controls_locked(uint32_t ablate, long sec, long nsec, uint64_t ino, int64_t size)
+void RuntimeTrace::apply_controls_locked(uint32_t ablate, bool split, long sec, long nsec, uint64_t ino, int64_t size)
 {
     ablate_mask_.store(ablate, std::memory_order_release);
-    live_controls_.store(ablate != PIANO_BRSP_ABLATE_NONE, std::memory_order_release);
+    split_.store(split, std::memory_order_release);
+    live_controls_.store(ablate != PIANO_BRSP_ABLATE_NONE || split, std::memory_order_release);
     control_stat_valid_ = true;
     control_mtime_sec_ = sec;
     control_mtime_nsec_ = nsec;
@@ -392,6 +432,7 @@ void RuntimeTrace::apply_controls_locked(uint32_t ablate, long sec, long nsec, u
 void RuntimeTrace::clear_controls_locked()
 {
     ablate_mask_.store(PIANO_BRSP_ABLATE_NONE, std::memory_order_release);
+    split_.store(false, std::memory_order_release);
     live_controls_.store(false, std::memory_order_release);
     control_stat_valid_ = false;
     control_mtime_sec_ = 0;
@@ -426,7 +467,7 @@ void RuntimeTrace::refresh_controls()
                                     uint64_t(info.st_ino), int64_t(info.st_size)))
         return;
     const auto parsed = parse_trigger(trigger_path_);
-    apply_controls_locked(parsed.ablate, info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec,
+    apply_controls_locked(parsed.ablate, parsed.split, info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec,
                           uint64_t(info.st_ino), int64_t(info.st_size));
 }
 
@@ -457,7 +498,7 @@ bool RuntimeTrace::check()
                                          uint64_t(info.st_ino), int64_t(info.st_size)))
         {
             const auto parsed = parse_trigger(trigger_path_);
-            apply_controls_locked(parsed.ablate, info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec,
+            apply_controls_locked(parsed.ablate, parsed.split, info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec,
                                   uint64_t(info.st_ino), int64_t(info.st_size));
         }
         // Remember the newest mtime so a touch during the capture re-arms
@@ -472,7 +513,7 @@ bool RuntimeTrace::check()
                                          uint64_t(info.st_ino), int64_t(info.st_size)))
         {
             const auto parsed = parse_trigger(trigger_path_);
-            apply_controls_locked(parsed.ablate, info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec,
+            apply_controls_locked(parsed.ablate, parsed.split, info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec,
                                   uint64_t(info.st_ino), int64_t(info.st_size));
         }
         return false; // one touch = one capture, re-arm only on mtime change
@@ -508,25 +549,30 @@ bool RuntimeTrace::check_heap()
         next_check_ns_ = 0;
         return false;
     }
-    return arm_parsed_locked(parsed.frames, std::move(parsed.match), parsed.descriptors, parsed.heap, parsed.ablate);
+    return arm_parsed_locked(parsed.frames, std::move(parsed.match), parsed.descriptors,
+                             parsed.heap, parsed.submits, parsed.split, parsed.ablate);
 }
 
 bool RuntimeTrace::arm_locked()
 {
     auto parsed = parse_trigger(trigger_path_);
-    return arm_parsed_locked(parsed.frames, std::move(parsed.match), parsed.descriptors, parsed.heap, parsed.ablate);
+    return arm_parsed_locked(parsed.frames, std::move(parsed.match), parsed.descriptors,
+                             parsed.heap, parsed.submits, parsed.split, parsed.ablate);
 }
 
-bool RuntimeTrace::arm_parsed_locked(int frames, std::string pattern, bool descriptors, bool heap, uint32_t ablate)
+bool RuntimeTrace::arm_parsed_locked(int frames, std::string pattern, bool descriptors, bool heap,
+                                     bool submits, bool split, uint32_t ablate)
 {
     state_ = State::active;
     frames_left_ = frames;
     match_ = std::move(pattern);
     descriptors_ = descriptors;
+    submits_ = submits;
     heap_ = heap;
     heap_bytes_ = 0;
     heap_truncated_ = false;
     pass_seq_ = 0;
+    submit_seq_ = 0;
     traced_pipelines_.clear();
     ++captures_;
     mtime_sec_ = 0;
@@ -536,7 +582,7 @@ bool RuntimeTrace::arm_parsed_locked(int frames, std::string pattern, bool descr
     {
         mtime_sec_ = info.st_mtimespec.tv_sec;
         mtime_nsec_ = info.st_mtimespec.tv_nsec;
-        apply_controls_locked(ablate, info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec,
+        apply_controls_locked(ablate, split, info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec,
                               uint64_t(info.st_ino), int64_t(info.st_size));
     }
     else
@@ -554,6 +600,8 @@ bool RuntimeTrace::arm_parsed_locked(int frames, std::string pattern, bool descr
                          " out=" + output_path_ + " frames=" + std::to_string(frames_left_) +
                          " match=" + match_ + (descriptors_ ? " descriptors=1" : "") +
                          (heap_ ? " heap=1" : "") +
+                         (submits_ ? (" submits=1 wall_tz=" + local_tz_offset(wall_clock_())) : "") +
+                         (split ? " split=1" : "") +
                          (ablate ? (" ablate=" + format_ablate_mask(ablate)) : "");
     if (open_failed_)
         header += " open-failed=errno=" + std::to_string(errno) + " os-log-fallback";
@@ -746,6 +794,19 @@ bool RuntimeTrace::descriptors() const
     return state_ == State::active && descriptors_;
 }
 
+bool RuntimeTrace::submits() const
+{
+    std::lock_guard lock(mutex_);
+    return state_ == State::active && frames_left_ > 0 && submits_;
+}
+
+bool RuntimeTrace::pass_detail_enabled() const
+{
+    std::lock_guard lock(mutex_);
+    return state_ == State::active && frames_left_ > 0 &&
+           (!submits_ || !match_.empty() || descriptors_);
+}
+
 bool RuntimeTrace::heap() const
 {
     std::lock_guard lock(mutex_);
@@ -779,6 +840,36 @@ uint64_t RuntimeTrace::next_pass_id()
 {
     std::lock_guard lock(mutex_);
     return ++pass_seq_;
+}
+
+uint64_t RuntimeTrace::next_submit_id()
+{
+    std::lock_guard lock(mutex_);
+    return ++submit_seq_;
+}
+
+int64_t RuntimeTrace::wall_us() const
+{
+    std::lock_guard lock(mutex_);
+    return wall_clock_();
+}
+
+std::string RuntimeTrace::format_wall_time_us(int64_t epoch_us)
+{
+    time_t sec = time_t(epoch_us / 1000000ll);
+    int64_t usec = epoch_us % 1000000ll;
+    if (usec < 0)
+    {
+        usec += 1000000ll;
+        --sec;
+    }
+    struct tm local{};
+    localtime_r(&sec, &local);
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%06lld",
+                  local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
+                  local.tm_hour, local.tm_min, local.tm_sec, (long long)usec);
+    return buf;
 }
 
 void RuntimeTrace::emit_locked(std::string_view line)

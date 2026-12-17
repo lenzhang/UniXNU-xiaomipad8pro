@@ -829,7 +829,7 @@ void Device::finish_chunk(Chunk& chunk, std::span<const uint32_t> words, bool po
     }
 }
 
-uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelined)
+uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelined, bool trace_submit)
 {
     // Destroy retired submissions after releasing queue so Commands::~Commands()
     // recycles transient BOs and runs import owner callbacks unlocked.
@@ -839,7 +839,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
         throw std::runtime_error("PianoA830 render queue is lost");
     if (!commands || commands->device.lock().get() != this)
         throw std::invalid_argument("render commands belong to a different engine");
-    const bool can_pipeline = pipelined && !recovery_pending &&
+    const bool can_pipeline = pipelined && !trace_submit && !recovery_pending &&
         commands->before.empty() && commands->after.empty() &&
         commands->transfer_accesses.empty() && commands->texture_uploads.empty() &&
         std::ranges::none_of(commands->chunks, [](const Chunk& chunk) { return bool(chunk.overflow); });
@@ -892,6 +892,59 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
             validate_descriptors(chunk);
             trace_descriptors(*trace, chunk, index, wire.manifest_seq);
         }
+        const bool emit_submit = trace_submit && trace && trace->submits();
+        struct SubmitLineGuard {
+            RuntimeTrace* trace = nullptr;
+            const Chunk* chunk = nullptr;
+            size_t chunk_index = 0;
+            uint64_t submit_id = 0;
+            uint64_t seq = 0;
+            uint64_t fence = 0;
+            int64_t start_us = 0;
+            bool ok = false;
+
+            ~SubmitLineGuard()
+            {
+                if (!trace || !chunk)
+                    return;
+                const int64_t end_us = trace->wall_us();
+                const int64_t dur_us = end_us >= start_us ? end_us - start_us : 0;
+                const char* mode = chunk->submit_meta ? chunk->submit_meta->mode : "blit";
+                const uint32_t w = chunk->submit_meta ? chunk->submit_meta->width : 0;
+                const uint32_t h = chunk->submit_meta ? chunk->submit_meta->height : 0;
+                const uint32_t draws = chunk->submit_meta ? chunk->submit_meta->draw_count : 0;
+                const uint32_t ablate = chunk->submit_meta ? chunk->submit_meta->ablate_mask : 0;
+                const std::string_view pipes =
+                    (chunk->submit_meta && !chunk->submit_meta->pipelines.empty())
+                        ? std::string_view(chunk->submit_meta->pipelines)
+                        : std::string_view("none");
+                std::string line = "submit id=" + std::to_string(submit_id) +
+                                   " seq=" + std::to_string(seq) +
+                                   " fence=" + std::to_string(fence) +
+                                   " start=" + RuntimeTrace::format_wall_time_us(start_us) +
+                                   " end=" + RuntimeTrace::format_wall_time_us(end_us) +
+                                   " dur_us=" + std::to_string(dur_us) +
+                                   " pass=" + std::to_string(chunk->trace_pass) +
+                                   " chunk=" + std::to_string(chunk_index) +
+                                   " mode=" + mode +
+                                   " size=" + std::to_string(w) + "x" + std::to_string(h) +
+                                   " draws=" + std::to_string(draws) +
+                                   " pipelines=" + std::string(pipes);
+                if (ablate)
+                    line += " ablate=" + RuntimeTrace::format_ablate_mask(ablate);
+                if (!ok)
+                    line += " status=err";
+                trace->emit(line);
+            }
+        } submit_guard;
+        if (emit_submit) {
+            submit_guard.trace = trace;
+            submit_guard.chunk = &chunk;
+            submit_guard.chunk_index = index;
+            submit_guard.submit_id = trace->next_submit_id();
+            submit_guard.seq = wire.manifest_seq;
+            submit_guard.start_us = trace->wall_us();
+        }
         __asm__ volatile("dmb oshst" ::: "memory");
         chunk.submitted = true;
         chunk.retired_ok = false;
@@ -932,6 +985,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
             if (!result.fence || result.fence > UINT32_MAX)
                 throw std::runtime_error("PianoA830 returned an invalid render fence");
             pending.back().fence = fence = result.fence;
+            submit_guard.fence = fence;
         } catch (...) {
             // A throwing transport may have already written a reply.
             if (!pushed_pending && result.fence) {
@@ -955,6 +1009,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
             check(waited, "PianoA830 render WaitFence");
             if (any_discarded)
                 check(NativeAdrenoAbiFenceDiscarded, "PianoA830 render fence discarded by GPU recovery");
+            submit_guard.ok = true;
             if (chunk.overflow) {
                 std::array<uint32_t, 2> overflow;
                 std::memcpy(overflow.data(), chunk.overflow->cpu, sizeof(overflow));

@@ -62,6 +62,10 @@ struct PipelineTrace {
 //   ablate=<L>     live BR_SP ablation switches (subset of A-G, or "none");
 //                  remains active while the trigger file is present and
 //                  restores normal behaviour at the next submit when removed
+//   submits=1      emit one compact wall-clock line per synchronous submit
+//                  with submit id, start/end timestamps, pass and draw pipelines
+//   split=1        live control: one render pass (and encoder) per submit;
+//                  remains active while the trigger file is present
 //
 // Host tests may override the default /var/tmp paths with
 // PIANO_DIRECT_TRACE_TRIGGER and PIANO_DIRECT_TRACE_OUTPUT.
@@ -91,6 +95,7 @@ public:
     void set_trigger_path(std::string path);
     void set_output_path(std::string path);
     void set_clock(std::function<uint64_t()> clock);
+    void set_wall_clock(std::function<int64_t()> clock);
     void set_heap_byte_limit(size_t bytes);
 
     // Submit-path rate-limited trigger check. Returns true when the capture
@@ -106,6 +111,8 @@ public:
 
     // Active runtime BR_SP ablation bitmask (PIANO_BRSP_ABLATE_*). Lock-free.
     uint32_t ablate_mask() const noexcept { return ablate_mask_.load(std::memory_order_acquire); }
+    // Active runtime one-pass-per-submit split control. Lock-free.
+    bool split() const noexcept { return split_.load(std::memory_order_acquire); }
     static uint32_t parse_ablate_mask(std::string_view value);
     static std::string format_ablate_mask(uint32_t mask);
 
@@ -126,6 +133,8 @@ public:
     // vertex or the fragment function name. Empty match never hits.
     bool matches(std::string_view vertex_name, std::string_view fragment_name);
     bool descriptors() const;
+    bool submits() const;
+    bool pass_detail_enabled() const;
     bool heap() const;
 
     // Graphics compiler hooks. Both return immediately when no capture is
@@ -147,9 +156,14 @@ public:
     // could not be opened).
     void emit(std::string_view line);
 
-    // Capture-local pass id for the pass/draw trace lines; resets when a
-    // capture is armed.
+    // Capture-local pass and submit ids; both reset when a capture is armed.
     uint64_t next_pass_id();
+    uint64_t next_submit_id();
+
+    // Wall-clock timestamp (CLOCK_REALTIME, microseconds since Unix epoch) and
+    // local-time formatter matching macOS `log show` wall clock.
+    int64_t wall_us() const;
+    static std::string format_wall_time_us(int64_t epoch_us);
 
     // Hex of the first `limit` bytes, space-separated byte pairs.
     static void append_hex(std::string& line, std::span<const std::byte> bytes, size_t limit);
@@ -168,8 +182,9 @@ private:
     enum class State { idle, active, done };
 
     bool arm_locked();
-    bool arm_parsed_locked(int frames, std::string pattern, bool descriptors, bool heap, uint32_t ablate);
-    void apply_controls_locked(uint32_t ablate, long sec, long nsec, uint64_t ino, int64_t size);
+    bool arm_parsed_locked(int frames, std::string pattern, bool descriptors, bool heap,
+                           bool submits, bool split, uint32_t ablate);
+    void apply_controls_locked(uint32_t ablate, bool split, long sec, long nsec, uint64_t ino, int64_t size);
     void clear_controls_locked();
     bool control_stat_matches_locked(long sec, long nsec, uint64_t ino, int64_t size) const;
     void close_locked();
@@ -183,6 +198,7 @@ private:
 
     mutable std::mutex mutex_;
     std::function<uint64_t()> clock_;
+    std::function<int64_t()> wall_clock_;
     std::string trigger_path_;
     std::string output_path_;
     void* output_ = nullptr; // FILE*, owned while the capture is active.
@@ -195,15 +211,17 @@ private:
     uint64_t control_ino_ = 0;
     int64_t control_size_ = 0;
     std::atomic<uint32_t> ablate_mask_{PIANO_BRSP_ABLATE_NONE};
+    std::atomic<bool> split_{false};
     std::atomic<bool> live_controls_{false};
     int frames_left_ = 0;
     bool descriptors_ = false;
+    bool submits_ = false;
     bool heap_ = false;
     bool heap_registered_ = false;
     bool heap_truncated_ = false;
     size_t heap_bytes_ = 0;
     size_t heap_byte_limit_ = 4 * 1024 * 1024;
-    uint64_t captures_ = 0, file_lines_ = 0, os_log_lines_ = 0, pass_seq_ = 0;
+    uint64_t captures_ = 0, file_lines_ = 0, os_log_lines_ = 0, pass_seq_ = 0, submit_seq_ = 0;
     std::string match_;
     std::string last_log_line_;
     std::vector<const PipelineTrace*> traced_pipelines_;
