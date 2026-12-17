@@ -79,16 +79,18 @@ static BOOL printDevice(const char *label, id<MTLDevice> device)
 
     Class cls = object_getClass(device);
     Dl_info image = {0};
+    const char *imageSource = "class";
     if (!dladdr((__bridge const void *)cls, &image)) {
         // The installed Direct device class is allocated with objc_allocateClassPair.
+        imageSource = "name-implementation";
         Method method = class_getInstanceMethod(cls, @selector(name));
-        if (method) {
-            dladdr((const void *)method_getImplementation(method), &image);
+        if (!method || !dladdr((const void *)method_getImplementation(method), &image)) {
+            imageSource = "unknown";
         }
     }
-    printf("%s class=%s image=%s name=%s registryID=0x%" PRIx64 "\n",
-           label, class_getName(cls), image.dli_fname ?: "unknown", device.name.UTF8String ?: "none",
-           device.registryID);
+    printf("%s class=%s image=%s image_source=%s name=%s registryID=0x%" PRIx64 "\n",
+           label, class_getName(cls), image.dli_fname ?: "unknown", imageSource,
+           device.name.UTF8String ?: "none", device.registryID);
 
     BOOL mps = MPSSupportsMTLDevice(device);
     MTLSize threads = device.maxThreadsPerThreadgroup;
@@ -163,6 +165,7 @@ static int runCI(id<MTLDevice> device, NSUInteger size)
         }
     }
 
+    puts("ci create Metal context");
     CIContext *context = [CIContext contextWithMTLDevice:device options:nil];
     CIImage *image = [CIImage imageWithBitmapData:pixels bytesPerRow:size * 4 size:bounds.size
                                           format:kCIFormatRGBA8 colorSpace:nil];
@@ -178,6 +181,7 @@ static int runCI(id<MTLDevice> device, NSUInteger size)
     if (!destination) {
         return failure("CI bitmap destination is nil");
     }
+    puts("ci render bitmap");
     NSError *startError = nil;
     CIRenderTask *task = [context startTaskToRender:blurred fromRect:bounds toDestination:destination
                                           atPoint:CGPointZero error:&startError];
@@ -220,10 +224,11 @@ static int runMPS(id<MTLDevice> device, BOOL floatTexture)
         return failure("MPS texture allocation returned nil");
     }
 
-    NSUInteger rowBytes = size * (floatTexture ? 8 : 4);
+    NSUInteger bytesPerPixel = floatTexture ? 8 : 4;
+    NSUInteger rowBytes = size * bytesPerPixel;
     NSMutableData *pixels = [NSMutableData dataWithLength:rowBytes * size];
     // A single white texel in a black image, with 0x3c00 encoding half-float 1.0.
-    uint8_t *center = (uint8_t *)pixels.mutableBytes + size / 2 * (rowBytes + rowBytes / size);
+    uint8_t *center = (uint8_t *)pixels.mutableBytes + (size / 2) * (rowBytes + bytesPerPixel);
     if (floatTexture) {
         const uint16_t white[] = {0x3c00, 0x3c00, 0x3c00, 0x3c00};
         memcpy(center, white, sizeof white);
@@ -235,6 +240,7 @@ static int runMPS(id<MTLDevice> device, BOOL floatTexture)
 
     id<MTLCommandQueue> queue = [device newCommandQueue];
     id<MTLCommandBuffer> command = [queue commandBuffer];
+    puts("mps initialize Gaussian");
     MPSImageGaussianBlur *blur = [[MPSImageGaussianBlur alloc] initWithDevice:device sigma:2.0];
     if (!command || !blur) {
         return failure("MPS command buffer or blur is nil");
