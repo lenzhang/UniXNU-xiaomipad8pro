@@ -1,3 +1,4 @@
+#import <CoreImage/CoreImage.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
@@ -5,12 +6,14 @@
 
 #include <bsm/libbsm.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <objc/runtime.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static void printSession(void)
@@ -121,24 +124,294 @@ static id<MTLDevice> reportDevices(BOOL *mps, BOOL *direct)
     NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
     printf("MTLCreateSystemDefaultDevice count=%d MTLCopyAllDevices count=%lu\n", device != nil,
            (unsigned long)devices.count);
+    *direct = printImages();
     *mps = printDevice("default", device);
     for (NSUInteger i = 0; i < devices.count; ++i) {
         char label[48];
         snprintf(label, sizeof label, "devices[%lu]", (unsigned long)i);
         printDevice(label, devices[i]);
     }
-    *direct = printImages();
     return device;
+}
+
+static int failure(const char *message)
+{
+    fprintf(stderr, "probe error: %s\n", message);
+    return 1;
+}
+
+static void printError(const char *stage, NSError *error)
+{
+    if (error) {
+        fprintf(stderr, "probe error: %s domain=%s code=%ld %s\n", stage, error.domain.UTF8String,
+                (long)error.code, error.description.UTF8String);
+    }
+}
+
+static int runCI(id<MTLDevice> device, NSUInteger size)
+{
+    CGRect bounds = CGRectMake(0, 0, size, size);
+    NSMutableData *pixels = [NSMutableData dataWithLength:size * size * 4];
+    uint8_t *input = pixels.mutableBytes;
+    for (NSUInteger y = 0; y < size; ++y) {
+        for (NSUInteger x = 0; x < size; ++x) {
+            NSUInteger i = (y * size + x) * 4;
+            input[i] = x < size / 2 ? 240 : 16;
+            input[i + 1] = y < size / 2 ? 48 : 200;
+            input[i + 2] = 96;
+            input[i + 3] = 255;
+        }
+    }
+
+    CIContext *context = [CIContext contextWithMTLDevice:device options:nil];
+    CIImage *image = [CIImage imageWithBitmapData:pixels bytesPerRow:size * 4 size:bounds.size
+                                          format:kCIFormatRGBA8 colorSpace:nil];
+    CIImage *blurred = [[image imageByApplyingFilter:@"CIGaussianBlur"
+                               withInputParameters:@{kCIInputRadiusKey: @4.0}] imageByCroppingToRect:bounds];
+    if (!context || !blurred) {
+        return failure("CIContext or CIGaussianBlur output is nil");
+    }
+
+    NSMutableData *bitmap = [NSMutableData dataWithLength:pixels.length];
+    CIRenderDestination *destination = [[CIRenderDestination alloc] initWithBitmapData:bitmap.mutableBytes
+        width:size height:size bytesPerRow:size * 4 format:kCIFormatRGBA8];
+    if (!destination) {
+        return failure("CI bitmap destination is nil");
+    }
+    NSError *startError = nil;
+    CIRenderTask *task = [context startTaskToRender:blurred fromRect:bounds toDestination:destination
+                                          atPoint:CGPointZero error:&startError];
+    printError("CI startTaskToRender", startError);
+    if (!task) {
+        return startError ? 1 : failure("CI render task is nil");
+    }
+
+    NSError *waitError = nil;
+    CIRenderInfo *info = [task waitUntilCompletedAndReturnError:&waitError];
+    printError("CI waitUntilCompletedAndReturnError", waitError);
+    if (!info) {
+        return waitError ? 1 : failure("CI render info is nil");
+    }
+
+    const uint8_t *output = bitmap.bytes;
+    uint64_t checksum = UINT64_C(14695981039346656037);
+    for (NSUInteger i = 0; i < bitmap.length; ++i) {
+        checksum ^= output[i];
+        checksum *= UINT64_C(1099511628211);
+    }
+    printf("ci %lux%lu radius=4 checksum=0x%016" PRIx64 "\n", size, size, checksum);
+    if (output[((size / 2) * size + size / 2) * 4 + 3] == 0) {
+        return failure("CI bitmap center is transparent");
+    }
+    return startError || waitError ? 1 : 0;
+}
+
+static int runMPS(id<MTLDevice> device, BOOL floatTexture)
+{
+    const NSUInteger size = 64;
+    MTLPixelFormat format = floatTexture ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                width:size height:size mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> source = [device newTextureWithDescriptor:desc];
+    id<MTLTexture> destination = [device newTextureWithDescriptor:desc];
+    if (!source || !destination) {
+        return failure("MPS texture allocation returned nil");
+    }
+
+    NSUInteger rowBytes = size * (floatTexture ? 8 : 4);
+    NSMutableData *pixels = [NSMutableData dataWithLength:rowBytes * size];
+    // A single white texel in a black image, with 0x3c00 encoding half-float 1.0.
+    uint8_t *center = (uint8_t *)pixels.mutableBytes + size / 2 * (rowBytes + rowBytes / size);
+    if (floatTexture) {
+        const uint16_t white[] = {0x3c00, 0x3c00, 0x3c00, 0x3c00};
+        memcpy(center, white, sizeof white);
+    } else {
+        memset(center, 255, 4);
+    }
+    [source replaceRegion:MTLRegionMake2D(0, 0, size, size) mipmapLevel:0
+                withBytes:pixels.bytes bytesPerRow:rowBytes];
+
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    MPSImageGaussianBlur *blur = [[MPSImageGaussianBlur alloc] initWithDevice:device sigma:2.0];
+    if (!command || !blur) {
+        return failure("MPS command buffer or blur is nil");
+    }
+    printf("mps encode %lux%lu sigma=2\n", size, size);
+    [blur encodeToCommandBuffer:command sourceTexture:source destinationTexture:destination];
+    [command commit];
+    [command waitUntilCompleted];
+    NSError *error = command.error;
+    printf("mps command_buffer status=%ld (%s) error=%s\n", (long)command.status,
+           command.status == MTLCommandBufferStatusCompleted ? "completed" : "incomplete",
+           error.description.UTF8String ?: "none");
+    printError("MPS command buffer", error);
+    if (command.status != MTLCommandBufferStatusCompleted && !error) {
+        return failure("MPS command buffer did not complete");
+    }
+    return error || command.status != MTLCommandBufferStatusCompleted ? 1 : 0;
+}
+
+static const char *const ciCases[] = {"ci-64", "ci-1024", NULL};
+static const char *const mpsCases[] = {"mps-RGBA16Float", "mps-BGRA8Unorm", NULL};
+
+static int childMain(const char *name)
+{
+    @try {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (!device) {
+            return failure("MTLCreateSystemDefaultDevice returned nil");
+        }
+        printf("case %s device=%s\n", name, object_getClassName(device));
+        if (!strcmp(name, ciCases[0]) || !strcmp(name, ciCases[1])) {
+            return runCI(device, !strcmp(name, ciCases[0]) ? 64 : 1024);
+        }
+        if (!strcmp(name, mpsCases[0]) || !strcmp(name, mpsCases[1])) {
+            return runMPS(device, !strcmp(name, mpsCases[0]));
+        }
+        return failure("unknown child case");
+    } @catch (NSException *exception) {
+        fprintf(stderr, "probe error: exception %s: %s\n", exception.name.UTF8String,
+                exception.reason.UTF8String ?: "unknown");
+        return 1;
+    }
+}
+
+static NSString *failureLine(NSData *data)
+{
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    NSString *diagnostic = nil;
+    NSString *last = nil;
+    for (NSString *line in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        if ([line containsString:@"failed assertion"] || [line containsString:@"MPSImageUnaryKernel.mm"] ||
+            [line containsString:@"Assertion failed"]) {
+            return line;
+        }
+        if ([line hasPrefix:@"probe error:"]) {
+            diagnostic = line;
+        }
+        if (line.length) {
+            last = line;
+        }
+    }
+    return diagnostic ?: last ?: @"no stderr text";
+}
+
+static NSString *runCase(const char *name)
+{
+    char executable[PATH_MAX];
+    uint32_t length = sizeof executable;
+    if (_NSGetExecutablePath(executable, &length) != 0) {
+        return @"error finding executable path";
+    }
+    int stream[2];
+    if (pipe(stream) < 0) {
+        return [NSString stringWithFormat:@"error pipe: %s", strerror(errno)];
+    }
+    printf("begin %s\n", name);
+    pid_t pid = fork();
+    if (pid == 0) {
+        // Metal and Objective-C may have started threads in the parent. Only
+        // call async-signal-safe functions until the child has exec'd.
+        close(stream[0]);
+        if (dup2(stream[1], STDERR_FILENO) < 0) {
+            _exit(126);
+        }
+        if (stream[1] != STDERR_FILENO) {
+            close(stream[1]);
+        }
+        execl(executable, executable, "--child", name, (char *)NULL);
+        static const char message[] = "probe error: exec failed\n";
+        (void)write(STDERR_FILENO, message, sizeof message - 1);
+        _exit(127);
+    }
+    int forkError = errno;
+    close(stream[1]);
+    if (pid < 0) {
+        close(stream[0]);
+        return [NSString stringWithFormat:@"error fork: %s", strerror(forkError)];
+    }
+
+    // Drain before waiting so a verbose framework cannot fill the pipe.
+    NSMutableData *diagnostics = [NSMutableData data];
+    char buffer[4096];
+    int readError = 0;
+    for (;;) {
+        ssize_t bytes = read(stream[0], buffer, sizeof buffer);
+        if (bytes > 0) {
+            fwrite(buffer, 1, (size_t)bytes, stderr);
+            [diagnostics appendBytes:buffer length:(NSUInteger)bytes];
+        } else if (bytes == 0 || errno != EINTR) {
+            readError = bytes < 0 ? errno : 0;
+            break;
+        }
+    }
+    close(stream[0]);
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited < 0) {
+        return [NSString stringWithFormat:@"error waitpid: %s", strerror(errno)];
+    }
+    if (WIFSIGNALED(status)) {
+        int signal = WTERMSIG(status);
+        printf("end %s pid=%d signal=%d (%s)\n", name, pid, signal, strsignal(signal));
+        return [NSString stringWithFormat:@"abort %s signal=%d %@", name, signal, failureLine(diagnostics)];
+    }
+    printf("end %s pid=%d exit=%d\n", name, pid, WEXITSTATUS(status));
+    if (readError) {
+        return [NSString stringWithFormat:@"error reading %s stderr: %s", name, strerror(readError)];
+    }
+    return WEXITSTATUS(status) == 0 ? nil :
+        [NSString stringWithFormat:@"error %s exit=%d %@", name, WEXITSTATUS(status), failureLine(diagnostics)];
+}
+
+static NSString *runCases(const char *const cases[])
+{
+    NSMutableArray<NSString *> *failures = [NSMutableArray array];
+    for (; *cases; ++cases) {
+        NSString *result = runCase(*cases);
+        if (result) {
+            [failures addObject:result];
+        }
+    }
+    return failures.count ? [failures componentsJoinedByString:@" | "] : nil;
 }
 
 int main(int argc, char *argv[])
 {
     @autoreleasepool {
-        if (argc == 2 && strcmp(argv[1], "--device") == 0) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        setvbuf(stderr, NULL, _IONBF, 0);
+        if (argc == 3 && !strcmp(argv[1], "--child")) {
+            return childMain(argv[2]);
+        }
+        const char *mode = argc == 2 ? argv[1] : "";
+        if (!strcmp(mode, "--device")) {
             BOOL mps, direct;
             return reportDevices(&mps, &direct) ? 0 : 1;
         }
-        fprintf(stderr, "usage: %s --device\n", argv[0]);
+        if (!strcmp(mode, "--ci")) {
+            return runCases(ciCases) ? 1 : 0;
+        }
+        if (!strcmp(mode, "--mps")) {
+            return runCases(mpsCases) ? 1 : 0;
+        }
+        if (!strcmp(mode, "--all")) {
+            BOOL supported, direct;
+            id<MTLDevice> device = reportDevices(&supported, &direct);
+            NSString *ci = runCases(ciCases);
+            NSString *mps = runCases(mpsCases);
+            printf("PROBE device=%s mps_supported=%d ci=%s mps=%s direct_loaded=%d\n",
+                   device ? object_getClassName(device) : "none", supported, (ci ?: @"ok").UTF8String,
+                   (mps ?: @"ok").UTF8String, direct);
+            return !device || ci || mps ? 1 : 0;
+        }
+        fprintf(stderr, "usage: %s --device|--ci|--mps|--all\n", argv[0]);
         return 2;
     }
 }

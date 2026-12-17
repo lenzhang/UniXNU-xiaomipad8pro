@@ -1,0 +1,80 @@
+# On-pad Core Image and MPS probe
+
+Build with the Mac's SDK and run the Apple GPU baseline.
+
+```sh
+tooling/metal/probes/ci-mps-probe/build.sh /tmp/ci-mps-probe
+/tmp/ci-mps-probe --all
+```
+
+The executable is arm64 macOS, ad-hoc signed, with no entitlements. Run
+`--device`, `--ci`, or `--mps` to repeat one stage. Keep stdout and stderr
+together. Each CI or MPS case forks and re-execs, so an assert still leaves a
+signal number, the original stderr, and a result for the next case. The final
+`PROBE` line reports the default device and the two workload results. Exit
+status 1 means a missing device or a failed case.
+
+Core Image uses default Metal CIContext options and renders a generated RGBA8
+image to a bitmap at 64 and 1024 pixels square with radius 4. The S46 REAs leave
+iconservicesagent's working format and intermediate caching options unspecified.
+The checksum is FNV-1a of the bitmap. Direct MPS encodes sigma 2 into separate
+source and destination textures of each format and checks command completion.
+
+## Login-window (`--login-window` runbook)
+
+On the host, set `PAD_SSH` to the tablet account's SSH destination, then copy the
+binary. The first SSH run below installs a root-owned copy for use before login.
+
+```sh
+PAD_SSH=leo@PAD2_ADDRESS
+scp /tmp/ci-mps-probe "$PAD_SSH:ci-mps-probe"
+ssh -t "$PAD_SSH" 'sudo /usr/bin/install -o root -g wheel -m 0755 "$HOME/ci-mps-probe" /private/var/tmp/cx-ci-mps-probe-1217'
+# Before GUI login, at the login window
+ssh -t "$PAD_SSH" 'sudo /private/var/tmp/cx-ci-mps-probe-1217 --all'
+```
+
+After GUI login, run the installed path as the logged-in user from Terminal,
+then repeat as root. A normal SSH shell is another audit session.
+
+```sh
+/private/var/tmp/cx-ci-mps-probe-1217 --all
+sudo /private/var/tmp/cx-ci-mps-probe-1217 --all
+```
+
+For the pre-login bootstrap, run these from the tablet SSH shell while the login
+window is showing. If there is more than one `loginwindow`, use the PID for the
+console instance as identified by `ps` and `launchctl procinfo`.
+
+```sh
+pgrep -x loginwindow
+loginwindow_pid=PID_FROM_PGREP
+sudo launchctl procinfo "$loginwindow_pid"
+sudo launchctl bsexec "$loginwindow_pid" /private/var/tmp/cx-ci-mps-probe-1217 --all
+```
+
+For a logged-in GUI session, `asuser` enters the user's bootstrap and audit
+session. The inner `sudo` sets the effective user.
+
+```sh
+gui_uid=$(stat -f %u /dev/console)
+sudo launchctl asuser "$gui_uid" sudo -u "#$gui_uid" /private/var/tmp/cx-ci-mps-probe-1217 --all
+```
+
+Compare the probe's `euid` and `asid` to the target context. The probe has its
+own executable identity, entitlements, environment, and sandbox policy.
+If NAM is absent, expect `nam_loaded=0`, `direct_loaded=0`, and either
+`device=none` or another device class. A loaded bundle can still decline device
+creation. Check the default device class and its image even when the loaded
+image flag is 1.
+
+## Device discovery
+
+IOGPU discovers the accelerator's `MetalPluginName` and initializes the NAM
+bundle's principal class. See [NativeAdrenoMetalPlugin.mm:2](../../c179/adapter/NativeAdrenoMetalPlugin.mm#L2)
+and [stage.py:1323](../../../userland/stage.py#L1323). The installed Pure bundle
+calls `native_bridge_metal_open_direct` from
+[plugin-installed.patch:250](../../c179/direct/plugin-installed.patch#L250).
+Discovery is available to normal and root clients that can see/open the
+accelerator and load the bundle. The source has no login-window session gate.
+S52's actual selection in the failing login-window agent is unknown. The
+host harness's `DYLD_INSERT_LIBRARIES` interposer is specific to the harness.
