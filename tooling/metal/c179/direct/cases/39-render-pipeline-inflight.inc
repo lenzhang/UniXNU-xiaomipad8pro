@@ -81,8 +81,8 @@ static void dm39(id<MTLDevice> device, char** argv)
                 "dm39 consecutive render passes serialized at depth 1 instead of pipelining to depth >= 4");
         require(after1.busy == before1.busy,
                 "dm39 depth-4 render pipeline caused unexpected Busy retries");
-        require(deltaWaits1 <= kPasses - 3u,
-                "dm39 depth-4 tail drain did not coalesce final 4 in-flight render chunks into one WaitFence");
+        require(deltaWaits1 == kPasses,
+                "dm39 every pass must have an exact fence-outcome observation after the tail wait");
     }
 
     // 3. Steady-state second 24-pass drag flush must reuse both the transient

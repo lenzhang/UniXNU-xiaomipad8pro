@@ -855,9 +855,10 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
     for (const auto& copy : commands->before) copy();
     for (size_t index = 0; index < commands->chunks.size(); ++index) {
         if (can_pipeline && pending.size() >= max_inflight_chunks) {
-            // Reap any contiguous completed prefix in one fast-path WaitFence
-            // when the GPU is ahead of CPU encoding; otherwise wait only on
-            // the oldest in-flight chunk so newer chunks stay queued on GPU.
+            // Reap any contiguous completed prefix with one blocking tail
+            // WaitFence plus exact prefix-outcome polls when the GPU is ahead
+            // of CPU encoding; otherwise wait only on the oldest in-flight
+            // chunk so newer chunks stay queued on GPU.
             __asm__ volatile("dmb osh" ::: "memory");
             size_t ready = 0;
             while (ready < pending.size()) {
@@ -1019,13 +1020,16 @@ IOReturn Device::retire_prefix(size_t count, std::vector<PendingSubmission>& ret
         std::array<uint64_t, 2> ticks{};
         std::memcpy(ticks.data(), chunk.timestamps, sizeof(ticks));
         IOReturn status = tail_status;
-        // A tail wait covers a normal FIFO prefix. Recovery can leave
-        // individual holes even when the tail was replayed successfully.
-        if (i + 1 < count && (check_prefix || ticks[0] == UINT64_MAX || ticks[1] == UINT64_MAX)) {
+        // A tail wait covers normal FIFO completion, not exact recovery
+        // outcomes: an earlier job can be discarded after writing both
+        // endpoint timestamps while the tail replays successfully. Poll every
+        // prefix fence even when its timestamps look complete.
+        if (i + 1 < count) {
             const auto elapsed = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - began).count());
             const uint64_t remaining = elapsed < timeout_ns ? timeout_ns - elapsed : 0;
-            status = wait_one(entry.fence, remaining);
+            const bool blocking = check_prefix || ticks[0] == UINT64_MAX || ticks[1] == UINT64_MAX;
+            status = wait_one(entry.fence, blocking ? remaining : 0);
             if (status == kIOReturnTimeout || status == kIOReturnNotResponding)
                 return status;
             if (status != kIOReturnSuccess && status != NativeAdrenoAbiFenceDiscarded)
