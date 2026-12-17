@@ -1646,3 +1646,589 @@ void brsp_live_ablation(std::span<const uint8_t> library)
     std::cout << "BR_SP live ablation: A-G verified, runtime switching safe, submits=1/split=1, "
                  "programs=1 lossless round-trip, and hard output caps all verified\n";
 }
+
+void live_image_capture(std::span<const uint8_t> library)
+{
+    require(RuntimeTrace::kDefaultMaxImageBytes == 512ull * 1024ull * 1024ull,
+            "hard image byte cap defaults to 512 MiB");
+    require(RuntimeTrace::kHardMaxImagePasses == 64u,
+            "hard image pass cap defaults to 64 passes");
+
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("piano-live-image-capture-" + std::to_string(getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto trigger = dir / "trigger";
+    const auto out = dir / "trace.out";
+    const auto images_dir = dir / "images";
+
+    auto set_trigger = [&](std::string_view contents, long bump_sec) {
+        touch_trigger(trigger, contents);
+        const timeval tv[2] = {{bump_sec, 0}, {bump_sec, 0}};
+        require(utimes(trigger.c_str(), tv) == 0, "set image trigger mtime");
+    };
+
+    auto read_pimg = [&](const std::filesystem::path& path, ImageFileHeader& hdr,
+                         std::vector<std::byte>& pixels) {
+        std::ifstream in(path, std::ios::binary);
+        require(bool(in), "open pimg file: " + path.string());
+        std::vector<std::byte> raw;
+        in.seekg(0, std::ios::end);
+        const auto sz = in.tellg();
+        in.seekg(0, std::ios::beg);
+        require(sz >= std::streamoff(sizeof(ImageFileHeader)), "pimg file has full 64-byte header");
+        raw.resize(size_t(sz));
+        in.read(reinterpret_cast<char*>(raw.data()), sz);
+        std::memcpy(&hdr, raw.data(), sizeof(hdr));
+        require(std::memcmp(hdr.magic, "PIMG0001", 8) == 0 && hdr.header_bytes == sizeof(ImageFileHeader),
+                "valid PIMG0001 header magic and size");
+        require(raw.size() == sizeof(ImageFileHeader) + size_t(hdr.height) * hdr.row_bytes,
+                "pimg payload size matches height * row_bytes");
+        pixels.assign(raw.begin() + sizeof(ImageFileHeader), raw.end());
+    };
+
+    auto find_manifest = [&](const std::filesystem::path& idir) -> std::filesystem::path {
+        for (const auto& entry : std::filesystem::directory_iterator(idir)) {
+            const auto name = entry.path().filename().string();
+            if (name.starts_with("passes-") && name.ends_with(".txt"))
+                return entry.path();
+        }
+        throw std::runtime_error("missing passes-<proc>-pid<pid>.txt manifest in " + idir.string());
+    };
+
+    TraceFixture f(library, false);
+    auto clock = std::make_shared<FakeClock>();
+    f.engine.trace().set_trigger_path(trigger);
+    f.engine.trace().set_output_path(out);
+    f.engine.trace().set_images_dir(images_dir);
+    f.engine.trace().set_clock([clock] { return (*clock)(); });
+
+    const auto pipe_tex_bgra = f.program("quad_vs", "textured_fs");
+    const auto pipe_fbf_bgra = f.program("quad_vs", "fbf_textured_fs");
+    const auto pipe_flat_bgra = f.program("quad_vs", "flat_fs");
+    const auto pipe_tex_rgba = f.engine.create_render_pipeline(
+        pipeline(library, "quad_vs", "textured_fs", rop::PixelFormat::RGBA8Unorm));
+    const auto pipe_flat_f16 = f.engine.create_render_pipeline(
+        pipeline(library, "quad_vs", "hdr_fs", rop::PixelFormat::RGBA16Float));
+    const auto vs_offset = buffer(f.engine, std::array{0.f, 0.f, 0.f, 0.f});
+    const auto fs_tint = buffer(f.engine, std::array{1.f, 1.f, 1.f, 1.f});
+
+    // 1. Absent trigger file: zero image work and images_dir is not created.
+    {
+        std::filesystem::remove(trigger);
+        f.submit(f.offset_pass());
+        require(!f.engine.trace().images_active() && f.engine.trace().image_passes_written() == 0 &&
+                f.engine.trace().image_textures_written() == 0 && !std::filesystem::exists(images_dir),
+                "absent trigger does zero image capture work");
+    }
+
+    // 2. Known multi-pass scene capture:
+    //    - Pass 1: Linear BGRA8Unorm IOSurface color0 (128x64, partial scissor 16,8,80,40),
+    //              sampling cross-process IOSurface BGRA8 (67x31) + A8Unorm (64x32).
+    //    - Pass 2: UBWC RGBA8Unorm color0 (128x128), sampling the SAME 67x31 IOSurface
+    //              (must be deduplicated!) + UBWC RGBA8Unorm sampled texture (128x128).
+    //    - Pass 3: Tiled uncompressed RGBA16Float color0 (64x32, load=Load, render_area=4,4,40,20).
+    //    - Pass 4: Unaligned-pitch linear BGRA8Unorm color0 (77x43, pitch=308 -> stage_edges!).
+    long mtime = 1700010000;
+    {
+        // Pass 1 color0: 128x64 BGRA8 IOSurface with twilight gradient + shadow box + clock bars.
+        const auto c0_p1 = iosurface(f.engine, 128, 64, present::kFourccBgra8, 4);
+        std::vector<uint8_t> ref_p1(128 * 64 * 4);
+        for (uint32_t y = 0; y < 64; ++y) {
+            for (uint32_t x = 0; x < 128; ++x) {
+                uint8_t b = uint8_t(40 + y * 2);
+                uint8_t g = uint8_t(60 + x);
+                uint8_t r = uint8_t(120 + (x + y) / 2);
+                uint8_t a = 255;
+                if (x >= 20 && x < 92 && y >= 14 && y < 46) { // soft shadow box region
+                    b /= 2; g /= 2; r /= 2;
+                }
+                if (((x >= 28 && x < 36) || (x >= 44 && x < 58) || (x >= 68 && x < 82)) &&
+                    y >= 12 && y < 40) { // crisp bright clock digits
+                    b = 240; g = 245; r = 250;
+                }
+                const size_t dst_off = (y * 128 + x) * 4;
+                ref_p1[dst_off + 0] = b; ref_p1[dst_off + 1] = g;
+                ref_p1[dst_off + 2] = r; ref_p1[dst_off + 3] = a;
+                auto* surf_px = reinterpret_cast<uint8_t*>(c0_p1.buffer.contents().data()) + y * c0_p1.pitch + x * 4;
+                std::memcpy(surf_px, &ref_p1[dst_off], 4);
+            }
+        }
+
+        // Cross-process sampled IOSurface texture (67x31 BGRA8Unorm).
+        const auto ext_surf = iosurface(f.engine, 67, 31, present::kFourccBgra8, 4);
+        const auto ext_layout = tex::TextureLayout::create({
+            .format = tex::Format::bgra8_unorm, .mode = tex::LayoutMode::linear,
+            .width = 67, .height = 31,
+            .linear_import = tex::LinearImport{.row_pitch = ext_surf.pitch, .sampled_only = true},
+        });
+        std::vector<uint8_t> ref_ext(67 * 31 * 4);
+        for (uint32_t y = 0; y < 31; ++y) {
+            for (uint32_t x = 0; x < 67; ++x) {
+                const size_t o = (y * 67 + x) * 4;
+                ref_ext[o + 0] = uint8_t((x * 3 + y * 5) & 255);
+                ref_ext[o + 1] = uint8_t((x * 7 + 31) & 255);
+                ref_ext[o + 2] = uint8_t((y * 9 + 17) & 255);
+                ref_ext[o + 3] = uint8_t((x > 8 && x < 59 && y > 4 && y < 26) ? 220 : 40);
+                std::memcpy(reinterpret_cast<uint8_t*>(ext_surf.buffer.contents().data()) + y * ext_surf.pitch + x * 4,
+                            &ref_ext[o], 4);
+            }
+        }
+
+        // A8Unorm shadow-mask sampled texture (64x32).
+        const auto a8_layout = tex::TextureLayout::create({
+            .format = tex::Format::a8_unorm, .mode = tex::LayoutMode::linear,
+            .width = 64, .height = 32,
+        });
+        const auto a8_bo = f.engine.allocate(a8_layout.size_bytes());
+        std::vector<uint8_t> ref_a8(64 * 32);
+        for (uint32_t y = 0; y < 32; ++y) {
+            for (uint32_t x = 0; x < 64; ++x) {
+                const uint8_t v = uint8_t(((x * 4) ^ (y * 7)) & 255);
+                ref_a8[y * 64 + x] = v;
+                reinterpret_cast<uint8_t*>(a8_bo.contents().data())[y * a8_layout.mips()[0].row_pitch + x] = v;
+            }
+        }
+
+        // Pass 2 color0 (UBWC RGBA8Unorm 128x128) and UBWC sampled texture (128x128).
+        const auto ubwc_layout = tex::TextureLayout::create({
+            .format = tex::Format::rgba8_unorm, .mode = tex::LayoutMode::ubwc,
+            .width = 128, .height = 128,
+        });
+        require(ubwc_layout.mips()[0].mode == tex::LayoutMode::ubwc && ubwc_layout.subresource(0, 0).flag_bytes > 0,
+                "UBWC test surface is flagged");
+        const auto ubwc_c0_bo = f.engine.allocate(ubwc_layout.size_bytes());
+        const auto ubwc_tex_bo = f.engine.allocate(ubwc_layout.size_bytes());
+        const auto ubwc_region = tex::Transfer::region(ubwc_layout, 0, 0, 0, 0, 0, 128, 128, 1);
+        std::vector<uint8_t> src_ubwc_c0(size_t(ubwc_region.size));
+        std::vector<uint8_t> src_ubwc_tex(size_t(ubwc_region.size));
+        for (uint32_t y = 0; y < 128; ++y) {
+            for (uint32_t x = 0; x < 128; ++x) {
+                const size_t o = (y * 128 + x) * 4;
+                src_ubwc_c0[o + 0] = uint8_t((x * 2) & 255);
+                src_ubwc_c0[o + 1] = uint8_t((y * 2) & 255);
+                src_ubwc_c0[o + 2] = uint8_t(((x + y) & 16) ? 220 : 40);
+                src_ubwc_c0[o + 3] = 255;
+                src_ubwc_tex[o + 0] = uint8_t(255 - (x * 2));
+                src_ubwc_tex[o + 1] = uint8_t((x ^ y) & 255);
+                src_ubwc_tex[o + 2] = uint8_t((y * 2) & 255);
+                src_ubwc_tex[o + 3] = 240;
+            }
+        }
+        f.engine.transfer_texture(ubwc_region, ubwc_c0_bo, src_ubwc_c0.data(), true);
+        f.engine.transfer_texture(ubwc_region, ubwc_tex_bo, src_ubwc_tex.data(), true);
+        // Direct readback reference via transfer_texture(..., false).
+        std::vector<uint8_t> ref_ubwc_c0(size_t(ubwc_region.size), 0);
+        std::vector<uint8_t> ref_ubwc_tex(size_t(ubwc_region.size), 0);
+        f.engine.transfer_texture(ubwc_region, ubwc_c0_bo, ref_ubwc_c0.data(), false);
+        f.engine.transfer_texture(ubwc_region, ubwc_tex_bo, ref_ubwc_tex.data(), false);
+        require(ref_ubwc_c0 == src_ubwc_c0 && ref_ubwc_tex == src_ubwc_tex,
+                "direct UBWC transfer_texture readback matches uploaded reference");
+
+        // Pass 3 color0: tiled uncompressed RGBA16Float (64x32).
+        const auto f16_layout = tex::TextureLayout::create({
+            .format = tex::Format::rgba16_float, .mode = tex::LayoutMode::tiled,
+            .width = 64, .height = 32,
+        });
+        require(f16_layout.mips()[0].mode == tex::LayoutMode::tiled && f16_layout.subresource(0, 0).flag_bytes == 0,
+                "tiled uncompressed RGBA16Float layout");
+        const auto f16_bo = f.engine.allocate(f16_layout.size_bytes());
+        const auto f16_region = tex::Transfer::region(f16_layout, 0, 0, 0, 0, 0, 64, 32, 1);
+        std::vector<uint8_t> src_f16(size_t(f16_region.size));
+        for (uint32_t y = 0; y < 32; ++y) {
+            for (uint32_t x = 0; x < 64; ++x) {
+                const _Float16 px[4]{
+                    _Float16(float(x) / 63.0f), _Float16(float(y) / 31.0f),
+                    _Float16(0.5f), _Float16(1.0f),
+                };
+                std::memcpy(src_f16.data() + (y * 64 + x) * 8, px, 8);
+            }
+        }
+        f.engine.transfer_texture(f16_region, f16_bo, src_f16.data(), true);
+        std::vector<uint8_t> ref_f16(size_t(f16_region.size), 0);
+        f.engine.transfer_texture(f16_region, f16_bo, ref_f16.data(), false);
+        require(ref_f16 == src_f16, "direct tiled RGBA16Float readback matches uploaded reference");
+
+        // Pass 4 color0: unaligned-pitch linear BGRA8Unorm (77x43, pitch=308 -> exercises stage_edges).
+        const uint32_t w4 = 77, h4 = 43, pitch4 = w4 * 4; // 308 B (308 % 64 == 52)
+        const auto c0_p4_bo = f.engine.allocate(size_t(pitch4) * h4);
+        std::vector<uint8_t> ref_p4(size_t(pitch4) * h4);
+        for (uint32_t y = 0; y < h4; ++y) {
+            for (uint32_t x = 0; x < w4; ++x) {
+                const size_t o = (y * w4 + x) * 4;
+                const bool stripe = ((x + y) % 8) < 3;
+                ref_p4[o + 0] = stripe ? 220 : 30;
+                ref_p4[o + 1] = uint8_t((y * 5) & 255);
+                ref_p4[o + 2] = uint8_t((x * 3) & 255);
+                ref_p4[o + 3] = 255;
+            }
+        }
+        std::memcpy(c0_p4_bo.contents().data(), ref_p4.data(), ref_p4.size());
+
+        // Arm capture for 4 passes.
+        set_trigger("frames=4\nimages=1\nimages_max=64\n", ++mtime);
+        f.submit(f.offset_pass()); // detecting submit arms; not itself traced
+        require(f.engine.trace().images_active() && f.engine.trace().image_passes_written() == 0,
+                "images=1 armed by detecting submit");
+
+        // Submit Pass 1 (linear BGRA8 IOSurface, partial scissor, IOSurface + A8 sampled textures).
+        {
+            RenderPass pass{.width = 128, .height = 64, .latency_sensitive = true};
+            pass.colors[0] = color(c0_p1.buffer, c0_p1.pitch);
+            RenderEncoder enc(pass);
+            enc.state().scissor = rop::ScissorRect{16, 8, 80, 40};
+            enc.set_pipeline(pipe_tex_bgra);
+            enc.vertex().buffers[0] = {f.vertices};
+            enc.vertex().buffers[1] = {vs_offset};
+            enc.fragment().textures[0] = SampledTexture{{ext_surf.buffer}, ext_layout, {}};
+            enc.fragment().samplers[0] = tex::SamplerSpec{};
+            enc.fragment().buffers[4] = {fs_tint};
+            enc.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+
+            enc.set_pipeline(pipe_fbf_bgra);
+            enc.fragment().textures[0] = SampledTexture{{a8_bo}, a8_layout, {}};
+            enc.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+            f.submit(f.engine.encode(enc));
+        }
+
+        // Submit Pass 2 (UBWC RGBA8 color0, sampling ext_surf again + UBWC RGBA8 texture).
+        {
+            const auto sub = ubwc_layout.subresource(0, 0);
+            RenderPass pass{.width = 128, .height = 128, .latency_sensitive = true};
+            pass.colors[0] = Attachment{
+                .format = rop::PixelFormat::RGBA8Unorm,
+                .load = tiler::LoadAction::Load,
+                .store = tiler::StoreAction::Store,
+                .backing = {
+                    .storage = {ubwc_c0_bo, sub.offset, sub.bytes},
+                    .row_pitch = sub.row_pitch,
+                    .tiled = true,
+                    .flags = SurfaceFlags{{ubwc_c0_bo, sub.flag_offset, sub.flag_bytes}, sub.flag_pitch, 0},
+                },
+            };
+            RenderEncoder enc(pass);
+            enc.set_pipeline(pipe_tex_rgba);
+            enc.vertex().buffers[0] = {f.vertices};
+            enc.vertex().buffers[1] = {vs_offset};
+            enc.fragment().textures[0] = SampledTexture{{ext_surf.buffer}, ext_layout, {}};
+            enc.fragment().samplers[0] = tex::SamplerSpec{};
+            enc.fragment().buffers[4] = {fs_tint};
+            enc.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+
+            enc.fragment().textures[0] = SampledTexture{{ubwc_tex_bo}, ubwc_layout, {}};
+            enc.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+            const auto old_stats = f.transport->stats();
+            const auto ubwc_cmds = f.engine.encode(enc);
+            const auto fence = f.engine.submit(ubwc_cmds);
+            const auto new_stats = f.transport->stats();
+            // 1 render chunk + 2 GPU UBWC->linear copy_color submits (color0 + sampled UBWC texture).
+            require(fence != 0 &&
+                    new_stats.submitted - old_stats.submitted == ubwc_cmds.streams().size() + 2 &&
+                    new_stats.retired == new_stats.submitted,
+                    "UBWC pass + 2 GPU decompress readbacks submitted and retired");
+        }
+
+        // Submit Pass 3 (tiled uncompressed RGBA16Float color0, load=Load, render_area=4,4,40,20).
+        {
+            const auto sub = f16_layout.subresource(0, 0);
+            RenderPass pass{.width = 64, .height = 32, .render_area = tiler::Rect{4, 4, 40, 20},
+                            .latency_sensitive = true};
+            pass.colors[0] = Attachment{
+                .format = rop::PixelFormat::RGBA16Float,
+                .load = tiler::LoadAction::Load,
+                .store = tiler::StoreAction::Store,
+                .backing = {
+                    .storage = {f16_bo, sub.offset, sub.bytes},
+                    .row_pitch = sub.row_pitch,
+                    .tiled = true,
+                },
+            };
+            RenderEncoder enc(pass);
+            enc.set_pipeline(pipe_flat_f16);
+            enc.vertex().buffers[0] = {f.vertices};
+            enc.vertex().buffers[1] = {vs_offset};
+            enc.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+            f.submit(f.engine.encode(enc));
+        }
+
+        // Submit Pass 4 (unaligned pitch 77x43 BGRA8Unorm -> stage_edges).
+        {
+            RenderPass pass{.width = w4, .height = h4, .latency_sensitive = true};
+            pass.colors[0] = Attachment{
+                .format = rop::PixelFormat::BGRA8Unorm,
+                .load = tiler::LoadAction::Load,
+                .store = tiler::StoreAction::Store,
+                .backing = {.storage = {c0_p4_bo}, .row_pitch = pitch4},
+            };
+            RenderEncoder enc(pass);
+            enc.set_pipeline(pipe_flat_bgra);
+            enc.vertex().buffers[0] = {f.vertices};
+            enc.vertex().buffers[1] = {vs_offset};
+            enc.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+            f.submit(f.engine.encode(enc));
+        }
+
+        require(!f.engine.trace().images_active() && f.engine.trace().image_passes_written() == 4 &&
+                f.engine.trace().image_textures_written() == 3 && !f.engine.trace().images_truncated(),
+                "4 passes captured and 3 unique sampled textures written once each (ext_surf deduplicated)");
+
+        const auto manifest = find_manifest(images_dir);
+        const auto mlines = read_lines(manifest);
+        auto find_pass_line = [&](uint64_t pid) -> std::string {
+            const std::string pfx = "pass=" + std::to_string(pid) + " ";
+            for (const auto& l : mlines)
+                if (l.starts_with(pfx))
+                    return l;
+            throw std::runtime_error("missing manifest line for " + pfx);
+        };
+        auto extract_kv = [](const std::string& line, const std::string& key) -> std::string {
+            const std::string needle = key + "=";
+            auto pos = line.find(needle);
+            if (pos == std::string::npos)
+                throw std::runtime_error("missing key " + key + " in: " + line);
+            pos += needle.size();
+            auto end = line.find(' ', pos);
+            return line.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+        };
+
+        const auto l1 = find_pass_line(1);
+        const auto l2 = find_pass_line(2);
+        const auto l3 = find_pass_line(3);
+        const auto l4 = find_pass_line(4);
+        require(l1.find("size=128x64 format=BGRA8Unorm(80) load=clear store=store damage=16,8,80,40") != std::string::npos &&
+                l1.find("pipelines=quad_vs/textured_fs,quad_vs/fbf_textured_fs") != std::string::npos &&
+                l1.find("color0_id=iosurf" + std::to_string(c0_p1.id)) != std::string::npos &&
+                l1.find("fs0:iosurf" + std::to_string(ext_surf.id) + ":67x31:BGRA8Unorm(80):linear:") != std::string::npos &&
+                l1.find("64x32:A8Unorm(1):linear:") != std::string::npos,
+                "Pass 1 manifest line has size, format, load, damage/scissor, pipelines, and bound textures");
+        require(l2.find("size=128x128 format=RGBA8Unorm(70) load=load store=store") != std::string::npos &&
+                l2.find("color0_layout=ubwc") != std::string::npos &&
+                l2.find("128x128:RGBA8Unorm(70):ubwc:") != std::string::npos,
+                "Pass 2 manifest line reports UBWC color0 and UBWC sampled texture");
+        require(l3.find("size=64x32 format=RGBA16Float(115) load=load store=store damage=4,4,40,20 render_area=4,4,40,20") != std::string::npos &&
+                l3.find("color0_layout=tiled") != std::string::npos,
+                "Pass 3 manifest line reports tiled RGBA16Float and render_area");
+        require(l4.find("size=77x43 format=BGRA8Unorm(80) load=load store=store") != std::string::npos &&
+                l4.find("color0_pitch=308") != std::string::npos,
+                "Pass 4 manifest line reports unaligned-pitch 77x43 color0");
+
+        // Compare every captured .pimg file byte-for-byte against direct readback.
+        auto verify_pimg = [&](const std::string& fname, uint32_t exp_w, uint32_t exp_h,
+                               uint32_t exp_fmt, uint32_t exp_bpp, uint32_t exp_flags,
+                               uint64_t exp_iosurf, const std::vector<uint8_t>& ref_bytes) {
+            ImageFileHeader hdr{};
+            std::vector<std::byte> px;
+            read_pimg(images_dir / fname, hdr, px);
+            require(hdr.width == exp_w && hdr.height == exp_h && hdr.metal_format == exp_fmt &&
+                    hdr.bytes_per_pixel == exp_bpp && hdr.flags == exp_flags &&
+                    hdr.iosurface_id == exp_iosurf,
+                    "pimg header matches expected geometry/format/flags for " + fname);
+            require(px.size() == ref_bytes.size() &&
+                    std::memcmp(px.data(), ref_bytes.data(), ref_bytes.size()) == 0,
+                    "pimg linear payload is byte-identical to direct readback for " + fname);
+        };
+
+        const auto f_c0_1 = extract_kv(l1, "color0_file");
+        const auto f_c0_2 = extract_kv(l2, "color0_file");
+        const auto f_c0_3 = extract_kv(l3, "color0_file");
+        const auto f_c0_4 = extract_kv(l4, "color0_file");
+        verify_pimg(f_c0_1, 128, 64, 80, 4, 0, c0_p1.id, ref_p1);
+        verify_pimg(f_c0_2, 128, 128, 70, 4, kImageFlagTiled | kImageFlagUbwc, 0, ref_ubwc_c0);
+        verify_pimg(f_c0_3, 64, 32, 115, 8, kImageFlagTiled, 0, ref_f16);
+        verify_pimg(f_c0_4, w4, h4, 80, 4, 0, 0, ref_p4);
+
+        // Extract sampled texture filenames from Pass 1 and Pass 2 manifests.
+        auto find_tex_file = [&](const std::string& line, std::string_view marker) -> std::string {
+            const auto pos = line.find(marker);
+            require(pos != std::string::npos, "find texture marker " + std::string(marker));
+            const auto fpos = line.find(":file=", pos);
+            require(fpos != std::string::npos, "find :file= for " + std::string(marker));
+            const auto start = fpos + 6;
+            const auto end = line.find_first_of(", ", start);
+            return line.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        };
+        const auto f_ext_1 = find_tex_file(l1, "iosurf" + std::to_string(ext_surf.id));
+        const auto f_ext_2 = find_tex_file(l2, "iosurf" + std::to_string(ext_surf.id));
+        require(f_ext_1 == f_ext_2, "deduplicated IOSurface texture shares one file across Pass 1 and Pass 2");
+        const auto f_a8 = find_tex_file(l1, ":64x32:A8Unorm(1):");
+        const auto f_ubwc_tex = find_tex_file(l2, ":128x128:RGBA8Unorm(70):ubwc:");
+
+        verify_pimg(f_ext_1, 67, 31, 80, 4, kImageFlagSampledTexture, ext_surf.id, ref_ext);
+        verify_pimg(f_a8, 64, 32, 1, 1, kImageFlagSampledTexture, 0, ref_a8);
+        verify_pimg(f_ubwc_tex, 128, 128, 70, 4, kImageFlagSampledTexture | kImageFlagTiled | kImageFlagUbwc,
+                    0, ref_ubwc_tex);
+
+        // Optional export for end-to-end Python decoder + PNG comparison test.
+        if (const char* exp_env = std::getenv("PIANO_LIVE_IMAGE_CAPTURE_EXPORT_DIR"); exp_env && *exp_env) {
+            const std::filesystem::path exp_dir(exp_env);
+            std::filesystem::remove_all(exp_dir);
+            std::filesystem::create_directories(exp_dir / "images");
+            std::filesystem::create_directories(exp_dir / "refs");
+            for (const auto& entry : std::filesystem::directory_iterator(images_dir))
+                std::filesystem::copy_file(entry.path(), exp_dir / "images" / entry.path().filename());
+            auto save_raw = [&](const std::string& name, const std::vector<uint8_t>& bytes) {
+                std::ofstream r(exp_dir / "refs" / name, std::ios::binary | std::ios::trunc);
+                r.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+            };
+            save_raw("p1_c0.raw", ref_p1);
+            save_raw("p2_c0.raw", ref_ubwc_c0);
+            save_raw("p3_c0.raw", ref_f16);
+            save_raw("p4_c0.raw", ref_p4);
+            save_raw("tex_ext.raw", ref_ext);
+            save_raw("tex_a8.raw", ref_a8);
+            save_raw("tex_ubwc.raw", ref_ubwc_tex);
+            std::ofstream meta(exp_dir / "references.json", std::ios::binary | std::ios::trunc);
+            meta << "[\n"
+                 << "  {\"pimg\": \"" << f_c0_1 << "\", \"ref\": \"p1_c0.raw\", \"width\": 128, \"height\": 64, \"format\": 80},\n"
+                 << "  {\"pimg\": \"" << f_c0_2 << "\", \"ref\": \"p2_c0.raw\", \"width\": 128, \"height\": 128, \"format\": 70},\n"
+                 << "  {\"pimg\": \"" << f_c0_3 << "\", \"ref\": \"p3_c0.raw\", \"width\": 64, \"height\": 32, \"format\": 115},\n"
+                 << "  {\"pimg\": \"" << f_c0_4 << "\", \"ref\": \"p4_c0.raw\", \"width\": 77, \"height\": 43, \"format\": 80},\n"
+                 << "  {\"pimg\": \"" << f_ext_1 << "\", \"ref\": \"tex_ext.raw\", \"width\": 67, \"height\": 31, \"format\": 80},\n"
+                 << "  {\"pimg\": \"" << f_a8 << "\", \"ref\": \"tex_a8.raw\", \"width\": 64, \"height\": 32, \"format\": 1},\n"
+                 << "  {\"pimg\": \"" << f_ubwc_tex << "\", \"ref\": \"tex_ubwc.raw\", \"width\": 128, \"height\": 128, \"format\": 70}\n"
+                 << "]\n";
+        }
+    }
+
+    // 3. match=<pipeline substring> filtering: only matched passes + their textures are written.
+    {
+        const auto match_dir = dir / "images-match";
+        f.engine.trace().set_images_dir(match_dir);
+        set_trigger("frames=3\nmatch=textured_fs\nimages=1\n", ++mtime);
+        f.submit(f.offset_pass()); // arms
+        f.submit(f.offset_pass()); // frame 1: flat_fs (no match)
+        f.submit(f.pair_pass());   // frame 2: flat_fs + textured_fs (matches!)
+        f.submit(f.offset_pass()); // frame 3: flat_fs (no match)
+        require(f.engine.trace().image_passes_written() == 1 &&
+                f.engine.trace().image_textures_written() == 1,
+                "match=textured_fs writes only the 1 matching pass and its 1 sampled texture");
+        size_t pimg_count = 0;
+        for (const auto& e : std::filesystem::directory_iterator(match_dir))
+            if (e.path().extension() == ".pimg")
+                ++pimg_count;
+        require(pimg_count == 2, "match= writes exactly 2 .pimg files (1 color0 + 1 sampled texture)");
+    }
+
+    // 4. images_max=N cap and 64-pass hard clamp.
+    {
+        const auto max_dir = dir / "images-max";
+        f.engine.trace().set_images_dir(max_dir);
+        set_trigger("frames=5\nimages=1\nimages_max=2\n", ++mtime);
+        f.submit(f.offset_pass()); // arms
+        for (int i = 0; i < 5; ++i)
+            f.submit(f.offset_pass());
+        require(f.engine.trace().image_passes_written() == 2 && f.engine.trace().images_truncated(),
+                "images_max=2 caps capture at 2 passes and marks truncated");
+        const auto mlines = read_lines(find_manifest(max_dir));
+        require(std::ranges::any_of(mlines, [](const std::string& l) {
+            return l.find("# image-cap-reached reason=passes passes=2 limit=2") != std::string::npos;
+        }), "pass cap emits manifest cap-reached sentinel");
+
+        // Hard 64-pass clamp on oversized images_max=999.
+        const auto clamp_dir = dir / "images-clamp";
+        f.engine.trace().set_images_dir(clamp_dir);
+        set_trigger("frames=1\nimages=1\nimages_max=999\n", ++mtime);
+        f.submit(f.offset_pass()); // arms
+        require(f.engine.trace().image_pass_limit() == 64u, "images_max=999 clamps to hard 64-pass cap");
+        f.submit(f.offset_pass()); // finish frame 1
+    }
+
+    // 5. Hard byte cap (no partial .pimg files, cumulative directory enforcement).
+    {
+        const auto cap_dir = dir / "images-bytecap";
+        f.engine.trace().set_images_dir(cap_dir);
+        // 64x32 BGRA8 = 8192 + 64 = 8256 bytes per pass; allow 10000 B -> fits 1 pass, stops on pass 2.
+        f.engine.trace().set_image_byte_limit(10000);
+        set_trigger("frames=3\nimages=1\n", ++mtime);
+        f.submit(f.offset_pass()); // arms
+        f.submit(f.offset_pass()); // pass 1: 8256 B
+        f.submit(f.offset_pass()); // pass 2: exceeds 10000 B cap
+        f.submit(f.offset_pass()); // pass 3: already disarmed
+        require(f.engine.trace().images_truncated() && !f.engine.trace().images_active(),
+                "byte cap truncates and disarms image capture");
+        size_t pimg_count = 0;
+        uint64_t pimg_bytes = 0;
+        for (const auto& e : std::filesystem::directory_iterator(cap_dir)) {
+            if (e.path().extension() == ".pimg") {
+                ++pimg_count;
+                pimg_bytes += std::filesystem::file_size(e.path());
+                ImageFileHeader hdr{};
+                std::vector<std::byte> px;
+                read_pimg(e.path(), hdr, px); // proves zero partial/corrupt files
+            }
+        }
+        require(pimg_count == 1 && pimg_bytes <= 10000, "byte cap leaves exactly 1 complete .pimg <= cap");
+
+        // Re-arm on already-full directory: existing bytes prevent further growth.
+        f.engine.trace().set_image_byte_limit(pimg_bytes);
+        set_trigger("frames=2\nimages=1\n", ++mtime);
+        f.submit(f.offset_pass()); // arms
+        f.submit(f.offset_pass());
+        f.submit(f.offset_pass());
+        size_t pimg_after = 0;
+        for (const auto& e : std::filesystem::directory_iterator(cap_dir))
+            if (e.path().extension() == ".pimg")
+                ++pimg_after;
+        require(pimg_after == 1 && f.engine.trace().images_truncated(),
+                "cumulative directory cap prevents unbounded growth across repeated captures");
+        f.engine.trace().set_image_byte_limit(RuntimeTrace::kDefaultMaxImageBytes);
+    }
+
+    // 6. Pre-pass snapshot when sampled texture aliases color0 (texture feedback).
+    {
+        const auto fb_dir = dir / "images-feedback";
+        f.engine.trace().set_images_dir(fb_dir);
+        const auto fb_layout = tex::TextureLayout::create({
+            .format = tex::Format::bgra8_unorm, .mode = tex::LayoutMode::linear,
+            .width = 32, .height = 16,
+        });
+        const auto fb_bo = f.engine.allocate(fb_layout.size_bytes());
+        std::memset(fb_bo.contents().data(), 0x5a, fb_bo.size());
+        set_trigger("frames=1\nimages=1\n", ++mtime);
+        f.submit(f.offset_pass()); // arms
+        RenderPass pass{.width = 32, .height = 16, .latency_sensitive = true};
+        pass.colors[0] = color(fb_bo, fb_layout.mips()[0].row_pitch);
+        RenderEncoder enc(pass);
+        enc.set_pipeline(pipe_tex_bgra);
+        enc.vertex().buffers[0] = {f.vertices};
+        enc.vertex().buffers[1] = {vs_offset};
+        enc.fragment().textures[0] = SampledTexture{{fb_bo}, fb_layout, {}};
+        enc.fragment().samplers[0] = tex::SamplerSpec{};
+        enc.fragment().buffers[4] = {fs_tint};
+        enc.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+        f.submit(f.engine.encode(enc));
+
+        bool saw_pre_pass = false;
+        for (const auto& e : std::filesystem::directory_iterator(fb_dir)) {
+            if (e.path().extension() == ".pimg" && e.path().filename().string().find("_tex_") != std::string::npos) {
+                ImageFileHeader hdr{};
+                std::vector<std::byte> px;
+                read_pimg(e.path(), hdr, px);
+                if (hdr.flags & kImageFlagPrePassSnapshot)
+                    saw_pre_pass = true;
+            }
+        }
+        require(saw_pre_pass, "aliasing sampled texture sets kImageFlagPrePassSnapshot");
+    }
+
+    // 7. Unwritable directory fails gracefully without throwing or aborting frames.
+    {
+        const auto blocker = dir / "not-a-dir";
+        touch_trigger(blocker, "file");
+        f.engine.trace().set_images_dir(blocker / "images");
+        set_trigger("frames=2\nimages=1\n", ++mtime);
+        f.submit(f.offset_pass()); // arms
+        f.submit(f.offset_pass()); // fails mkdir cleanly, submit still succeeds
+        f.submit(f.offset_pass());
+        require(!f.engine.trace().images_active(), "unwritable images dir disarms cleanly");
+        const auto tlines = read_lines(out);
+        require(std::ranges::any_of(tlines, [](const std::string& l) {
+            return l.starts_with("image-dir-failed ");
+        }), "unwritable images dir logs fallback error to trace");
+    }
+
+    std::filesystem::remove_all(dir);
+    std::cout << "Live image capture: linear/IOSurface, UBWC, tiled RGBA16F, unaligned-pitch, "
+                 "deduplication, match=, images_max=/64-pass cap, byte cap, feedback snapshot, "
+                 "and unwritable-dir safety all verified\n";
+}
