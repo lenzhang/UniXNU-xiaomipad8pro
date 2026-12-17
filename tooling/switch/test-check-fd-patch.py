@@ -67,6 +67,15 @@ class FdMarkers(unittest.TestCase):
         self.assertIn('PASS ' + EFI_MAP, out)
         self.assertNotIn(HANDOFF, out)
 
+    def test_every_0006_plan_marker_counts(self):
+        # D1 moved the plan line from Print (UTF-16) to DEBUG (ASCII); the key literal survives a stripped DEBUG level.
+        for marker in check_fd_patch.MEMORY_PLAN_MARKERS:
+            with self.subTest(marker=marker):
+                rc, out = self.run_tool(PLAIN + marker + AUDIT, '--require-efi-map')
+                self.assertEqual((rc, out.count('FAIL ')), (0, 0), out)
+                self.assertIn('PASS ' + PLAN, out)
+                self.assertNotIn(HANDOFF, out)
+
     def test_no_handoff_of_either_class_fails(self):
         rc, out = self.run_tool(PLAIN + AUDIT, '--require-efi-map')
         self.assertEqual(rc, 1)

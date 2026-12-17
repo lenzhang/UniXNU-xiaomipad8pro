@@ -102,7 +102,10 @@ sys.exit(0 if 'taken (largest run)'.encode('utf-16-le') in open(sys.argv[1], 'rb
 EOF
 python3 - "$B/AARCH64/DarwinBoot.efi" <<'EOF' || { echo "DarwinBoot.efi lacks firmware/patches/darwinboot/0006" >&2; exit 1; }
 import sys
-sys.exit(0 if 'memory-plan L%u'.encode('utf-16-le') in open(sys.argv[1], 'rb').read() else 1)
+# 0006 logs its plan line through DEBUG (ASCII) since D1; older 0006 used Print (UTF-16). The AsciiStrCmp key literal is
+# code, so it survives a DEBUG print level that drops DEBUG_INFO strings.
+data = open(sys.argv[1], 'rb').read()
+sys.exit(0 if any(m in data for m in (b'memory-plan L%u', 'memory-plan L%u'.encode('utf-16-le'), b'piano-memory-plan\0')) else 1)
 EOF
 LC_ALL=C grep -aFq 'piano-nvram-path-b' "$B/AARCH64/DarwinBoot.efi" ||
   { echo "DarwinBoot.efi lacks the Path B NVRAM restore" >&2; exit 1; }

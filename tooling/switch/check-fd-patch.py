@@ -13,7 +13,10 @@ LZMA_GUID = uuid.UUID('ee4e5898-3914-4259-9d6e-dc7bd79403cf').bytes_le
 # DarwinBoot with firmware/patches/darwinboot/0006 prints the plan it probed (tooling/firmware/build-fd.sh's marker). Before it,
 # DarwinBoot read /chosen/piano-extra-ram and the piano-extra-ram-stage argument; 0006 deletes both ("legacy pool is ignored,
 # never published"), so an FD with it has no `piano-extra-ram` string and one before it has no plan marker.
-MEMORY_PLAN_MARKER = 'memory-plan L%u'.encode('utf-16le')
+MEMORY_PLAN_MARKER = b'memory-plan L%u'
+# The same plan line as Print (UTF-16) before D1 moved it to DEBUG, and 0006's AsciiStrCmp key literal (code, kept at any
+# DEBUG print level). Any of them marks an FD with 0006.
+MEMORY_PLAN_MARKERS = (MEMORY_PLAN_MARKER, 'memory-plan L%u'.encode('utf-16le'), b'piano-memory-plan\0')
 # PIL_Reserved (0x89E00000, 406 MiB) holds the remote-processor carve-outs — ADSP runs charging during UEFI, modem/cdsp
 # images are loaded there by XBL/PIL — and TZ XPU-protects that range from the AP. The design row (rtype 5, attr 0x400,
 # UNCACHED_UNBUFFERED_XN, not system memory) must stay: a cacheable carve-out handed to the DXE allocator faults the bus
@@ -224,7 +227,7 @@ def main():
             checks.append((b'fastboot: USB suspend %r\n\0' in volume and b'fastboot: USB resume %r\n\0' in volume,
                            'built FD contains PianoFastboot USB yield protocol'))
         if args.require_efi_map:
-            probed = MEMORY_PLAN_MARKER in volume
+            probed = any(marker in volume for marker in MEMORY_PLAN_MARKERS)
             checks.append((probed or b'piano-extra-ram\0' in volume,
                            'built FD contains the probed memory plan (darwinboot 0006)' if probed
                            else 'built FD contains the extra-RAM handoff'))
