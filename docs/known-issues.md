@@ -1,10 +1,23 @@
-# Known issues (2026-12-01 line)
+# Known issues
+
+## RC1 candidate — December 17, 2026
+
+The RC1 source candidate has **not completed an installed-tablet visual gate**. These are today's open items; a host test
+or an isolated probe is not marked as a tablet-verified fix. Evidence and measurements: [December 17 results](results-20261217.md).
+
+- **pad1 S53 desktop compositing breakage:** seen on the same boot as 516,319 unsupported-clear errors; the 55-format change in RC1 is an inferred fix, not verified until the RC1 visual gate passes.
+- **Login wallpaper heap refusal:** pad1 refused a 3200x2136 BGRA8 automatic-heap placement; the unsafe heap-range release is reverted in RC1, a correct lifetime rework is pending, and the black login wallpaper remains open.
+- **A8Unorm as a destination:** pad2 probes still refuse it as a Core Image render destination and an MPS writable destination; the other final icon-probe cases pass.
+- **Rounded-corner mask artefacts:** straight 45-degree window-corner cuts remain; constant/linkage/descriptor tracing landed and host shader checks passed, but the pad cause and a rendering fix are open.
+- **WindowServer `Render timed out fence` in Mission Control:** six messages were captured on pad1 KC53 without a GPU fault or recovery; cause open.
+- **Cursor-plane flash candidate:** the first cursor-plane presents precede a white/banded flash class; the covered-only flip fix is host-proven but pad-unverified, and cursor active-bit/INTF-underflow checks remain open.
+
+## Older release and installed-line notes
 
 > **For v0.2.0-dp2 (reference build `w49-r5u6`, 2026-12-06), read the known-issue tables of the
-> [release notes](release-notes/v0.2.0-dp2.en.md) first** ([中文](release-notes/v0.2.0-dp2.md)): they are newer than this page
+> [release notes](release-notes/v0.2.0-dp2.en.md) first** ([中文](release-notes/v0.2.0-dp2.md)): they are newer than the c17.2 section below
 > (Bluetooth, volume keys, `pmset` sleep, IR transmit, auto-brightness, Firefox, windowed OpenGL and OpenCL were re-checked on
-> 2026-12-06). The entries below
-> describe the c17.2 line of 2026-12-01 and keep their own dates.
+> 2026-12-06). The entries below describe the c17.2 line of 2026-12-01 and keep their own dates.
 
 One entry per open problem a user can hit on the installed c17.2 line (installed 2026-12-01). Each entry names the
 newest date we verified it is still true. Fixes that are already built but not yet proven on the tablet say so
