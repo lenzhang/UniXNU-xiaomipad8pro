@@ -160,9 +160,10 @@ void touch_trigger(const std::filesystem::path& path, std::string_view contents)
 }
 
 struct TraceFixture {
-    TraceFixture(std::span<const uint8_t> library)
+    TraceFixture(std::span<const uint8_t> library, bool import_target = true)
         : transport(std::make_shared<test::GraphicsMock>()), engine(transport, render_aperture),
-          output(iosurface(engine, 64, 32, present::kFourccBgra8, 4)), library(library) {}
+          output(import_target ? iosurface(engine, 64, 32, present::kFourccBgra8, 4) :
+                                Imported{engine.allocate(64 * 32 * 4), 64 * 4, 0}), library(library) {}
 
     std::shared_ptr<test::GraphicsMock> transport;
     DirectRenderEngine engine;
@@ -302,7 +303,7 @@ void runtime_trace(std::span<const uint8_t> library)
     // its upload dump; the other draw is silent.
     {
         const auto base = f.engine.trace().captures();
-        touch_trigger(trigger, "frames=2\nmatch=textured_fs\ndescriptors=1\n");
+        touch_trigger(trigger, "frames=2\nmatch=textured_fs\n");
         f.submit(f.pair_pass()); // detects and arms
         f.submit(f.pair_pass()); // frame 1 dumps
         f.submit(f.pair_pass()); // frame 2 dumps, closes
@@ -321,22 +322,9 @@ void runtime_trace(std::span<const uint8_t> library)
         }), "the upload dump is hex byte pairs");
         require(count_starting(lines, "draw=1 blend att=0") == 2,
                 "blend state dumped for the matching draw");
-        require(count_starting(lines, "descriptor-submit pass=") == 2 &&
-                count_starting(lines, "descriptor-submit pass=2 chunk=0 ") == 1 &&
-                any_starting(lines, "descriptor-map pass=2 chunk=0 "),
-                "submit mappings include the last captured frame");
-        const auto packed = "descriptor-encode pass=2 draw=1 stage=fs slot=0";
-        const auto submitted = "descriptor-read pass=2 chunk=0 draw=1 stage=fs heap slot=0";
-        const auto row = [&](std::string_view prefix) {
-            auto it = std::ranges::find_if(lines, [&](const auto& line) { return line.starts_with(prefix); });
-            require(it != lines.end() && it->size() == prefix.size() + 64 * 3, "complete 64-byte descriptor");
-            return it->substr(prefix.size());
-        };
-        require(row(packed) == row(submitted), "submit reads the same descriptor bytes from the live mapping");
         require(!any_starting(lines, "draw=0") &&
                 !std::ranges::any_of(lines, [&](const auto& line) {
-                    return line.find("upload draw=0") != std::string::npos ||
-                           (line.starts_with("descriptor-") && line.find(" draw=0 ") != std::string::npos);
+                    return line.find("upload draw=0") != std::string::npos || line.starts_with("descriptor-");
                 }),
                 "the non-matching draw gets no dump");
     }
@@ -393,4 +381,42 @@ void runtime_trace(std::span<const uint8_t> library)
 
     std::filesystem::remove(trigger);
     std::filesystem::remove(out);
+}
+
+void descriptor_trace(std::span<const uint8_t> library)
+{
+    const auto dir = std::filesystem::temp_directory_path() / ("piano-descriptor-trace-" + std::to_string(getpid()));
+    std::filesystem::create_directories(dir);
+    const auto trigger = dir / "trigger";
+    const auto out = dir / "out.txt";
+    std::filesystem::remove(out);
+
+    TraceFixture fixture(library, false);
+    auto clock = std::make_shared<FakeClock>();
+    fixture.engine.trace().set_trigger_path(trigger);
+    fixture.engine.trace().set_output_path(out);
+    fixture.engine.trace().set_clock([clock] { return (*clock)(); });
+    touch_trigger(trigger, "frames=1\nmatch=textured_fs\ndescriptors=1\n");
+    fixture.submit(fixture.pair_pass());
+    fixture.submit(fixture.pair_pass());
+    const auto lines = read_lines(out);
+    require(count_starting(lines, "descriptor-submit pass=1 chunk=0 ") == 1 &&
+            any_starting(lines, "descriptor-map pass=1 chunk=0 "),
+            "submit mappings include the last captured frame");
+    require(any_starting(lines, "descriptor-pm4 pass=1 draw=1 "), "trace contains the emitted bindless base");
+    const auto row = [&](std::string_view prefix) {
+        auto it = std::ranges::find_if(lines, [&](const auto& line) { return line.starts_with(prefix); });
+        require(it != lines.end() && it->size() == prefix.size() + 64 * 3, "complete 64-byte descriptor");
+        return it->substr(prefix.size());
+    };
+    require(row("descriptor-encode pass=1 draw=1 stage=fs slot=0") ==
+            row("descriptor-read pass=1 chunk=0 draw=1 stage=fs heap slot=0"),
+            "submit reads the same descriptor bytes from the live mapping");
+    require(std::ranges::none_of(lines, [](const auto& line) {
+        return line.starts_with("descriptor-") && line.find(" draw=0 ") != std::string::npos;
+    }), "descriptor trace follows the shader filter");
+
+    std::filesystem::remove(trigger);
+    std::filesystem::remove(out);
+    std::filesystem::remove(dir);
 }

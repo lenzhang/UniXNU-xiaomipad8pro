@@ -146,7 +146,7 @@ void trace_descriptors(RuntimeTrace& trace, const Chunk& chunk, size_t index, ui
             const auto bytes = std::span<const std::byte>(bo->cpu + (view.iova - bo->address), view.bytes);
             for (size_t at = 0; at < bytes.size(); at += 64) {
                 std::string row = prefix + " " + kind + " slot=" + std::to_string(at / 64);
-                RuntimeTrace::append_hex(row, bytes.subspan(at), 64);
+                RuntimeTrace::append_hex(row, bytes.subspan(at, std::min<size_t>(64, bytes.size() - at)), 64);
                 trace.emit(row);
             }
         };
