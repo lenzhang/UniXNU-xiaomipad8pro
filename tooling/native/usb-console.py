@@ -106,6 +106,16 @@ def ports_of(gadget):
 
 
 def find_gadgets():
+    """The attached gadgets. One registry read can come back empty while the bus is busy (12-18: an install stopped on it), so an
+    empty answer is read again for up to 5 s."""
+    for attempt in range(6):
+        found = list(read_gadgets())
+        if found or attempt == 5:
+            return found
+        time.sleep(1)
+
+
+def read_gadgets():
     """Every attached IOUSBHostDevice with the piano product string (the gadget may sit behind hubs)."""
     try:
         out = subprocess.run(['ioreg', '-a', '-l', '-r', '-c', 'IOUSBHostDevice'], capture_output=True, check=True).stdout
