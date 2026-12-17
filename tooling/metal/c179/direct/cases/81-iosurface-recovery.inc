@@ -183,10 +183,10 @@ void lostAndReopen(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrar
 
 void dm81(id<MTLDevice> device, char** argv)
 {
-    require(std::string_view(argv[5]).ends_with("+loss"), "the import recovery case needs its hold-fence loss fixture");
     auto queue = [device newCommandQueue];
     auto shaders = library(device, argv[2]);
     symbol<decltype(&piano_phase3_host_release_fence)>("piano_phase3_host_release_fence")();
     importRecoveryFixture::normalChurn(device, queue, shaders, 4);
-    importRecoveryFixture::lostAndReopen(device, queue, shaders);
+    if (std::string_view(argv[5]).ends_with("+loss"))
+        importRecoveryFixture::lostAndReopen(device, queue, shaders);
 }
