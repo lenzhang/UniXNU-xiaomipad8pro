@@ -74,15 +74,15 @@ draws, and absent/identical fill/highlight output. Success means the reference
 fixture ran, **not that this RCA is closed**.
 
 Append a current bundle and matching Direct build directory for mock
-calls/state/compilation comparison. An exact bring-up command using artifacts
-found on this host is:
+calls/state/compilation comparison. Optional invocation template (replace the
+two uppercase arguments with paths to the lead's current artifacts):
 
 ```sh
 bash tooling/metal/c179/direct/test-ca-glass-text-host.sh /private/tmp/clock-glass-host-1218-mock CURRENT_BUNDLE MATCHING_DIRECT_BUILD
 ```
 
-Those prebuilt artifacts predate the baseline; they cannot prove baseline
-pixels. DirectRenderMock does not execute shaders; pixel export from it is
+Prebuilt artifacts found on this host predate the baseline; they cannot prove
+baseline pixels. DirectRenderMock does not execute shaders; pixel export from it is
 explicitly refused. No such runtime run was attempted here. Given real A830
 output in the same directory layout, comparison is:
 
@@ -149,8 +149,8 @@ evidence obtained. Our paths below start at `tooling/metal/`.
 | Scissor / tile load | **unknown** | `c179/direct/DirectRender.inc:537`, `:543`; `direct-a830/render/DirectRenderEngine.cpp:2432` records pass/area; `sysmem/DirectSysmemPass.cpp:409`, `tiler/DirectGmemTiler.cpp:202` handle clear/load. No clock rect or before/after pixels |
 | Depth / stencil | **unknown** | `c179/direct/DirectRender.inc:243`, `:557` convey attachments/references. No live clock state; another glass scene cannot exclude them here |
 
-Staged translator inspected at
-| Background displacement | **unknown** | The external background shader listing identifies its field input at texture slot 4; the existing real-QC replay compiles this family but does not check its pixels |
+Staged translator inspected in an external Direct build tree, at
+`air-input/translator/crates/metal2vulkan/src/lower/sync/barrier.rs:517`.
 Revision file starts `624bab3918de5b978e1101517abca2b4fa426565`, matching
 `direct-a830/build-air.sh:12`. Its patch provenance is not assumed to be a
 fresh build of this branch.
