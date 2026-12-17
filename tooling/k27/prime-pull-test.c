@@ -102,7 +102,7 @@ static struct node pnode;
 static struct pset base, prime;
 static struct processor cpus[8];
 static struct thread idles[8], parent, workers[3];
-static struct task job;
+static struct task job, kernel_task_storage, *const kernel_task = &kernel_task_storage;
 static processor_set_t held, pset_array[] = {&base, &prime}, pcore_set, ecore_set;
 static processor_t processor_array[8], current;
 static uint64_t piano_prime_idle_picks;
@@ -117,7 +117,7 @@ static int sched_amp_spill_deferred_ipi = 1, sched_amp_pcores_preempt_immediate_
 #define atomic_bit_set(p,b,o) bit_set(*(p),b)
 #define atomic_bit_clear(p,b,o) bit_clear(*(p),b)
 #define atomic_load(p) ((stale && (p) == &pnode.pset_idle_map) ? UINT64_C(1) : *(p))
-#define os_atomic_load(p,o) ((stale && (p) == &prime.cpu_state_map[PROCESSOR_IDLE] && held != &prime) ? 0 : *(p))
+#define os_atomic_load(p,o) ((stale && (const void *)(p) == (const void *)&prime.cpu_state_map[PROCESSOR_IDLE] && held != &prime) ? 0 : *(p))
 #define os_atomic_inc(p,o) (++*(p))
 static int lsb_first(uint64_t m) { return m ? __builtin_ctzll(m) : -1; }
 static int lsb_next(uint64_t m, int b) { return b == 63 ? -1 : lsb_first(m & (UINT64_MAX << (b+1))); }

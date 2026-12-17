@@ -9,7 +9,19 @@ import shutil
 import subprocess
 import tempfile
 
+from k27_xnu_input import resolve_xnu
+
 HERE = Path(__file__).resolve().parent
+NEEDED_XNU_FILES = (
+    "osfmk/kern/sched_amp.c",
+    "osfmk/kern/sched_amp_common.c",
+    "osfmk/kern/sched_prim.c",
+    "osfmk/kern/processor.h",
+    "osfmk/kern/processor.c",
+    "osfmk/kern/piano_prime_idle.h",
+    "osfmk/kern/priority.c",
+    "bsd/dev/arm64/sysctl.c",
+)
 PATCH = HERE.parents[1] / "patches/k27/0151-k27-piano-oryon-prime-pull.patch"
 STATS = PATCH.with_name("0153-k27-piano-oryon-prime-stats.patch")
 CENSUS = PATCH.with_name("0157-k27-piano-vmfault-census.patch")
@@ -160,19 +172,23 @@ def run(kern, patched, mutants):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("xnu", type=Path)
+    parser.add_argument("xnu", nargs="?", type=Path)
     parser.add_argument("--no-mutants", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)
+        xnu = resolve_xnu(args.xnu, NEEDED_XNU_FILES, root / "staged-xnu")
+        if xnu is None:
+            print("SKIP: staged k27 XNU tree not found (pass XNU or provide K27_SOURCE_REPO and K27_BASELINE_DIR)")
+            return
         kern = root / "osfmk/kern"
         kern.mkdir(parents=True)
         for name in ["sched_amp.c", "sched_amp_common.c", "sched_prim.c", "processor.h", "processor.c",
                      "piano_prime_idle.h", "priority.c"]:
-            shutil.copyfile(args.xnu / "osfmk/kern" / name, kern / name)
+            shutil.copyfile(xnu / "osfmk/kern" / name, kern / name)
         bsd = root / "bsd/dev/arm64"
         bsd.mkdir(parents=True)
-        shutil.copyfile(args.xnu / "bsd/dev/arm64/sysctl.c", bsd / "sysctl.c")
+        shutil.copyfile(xnu / "bsd/dev/arm64/sysctl.c", bsd / "sysctl.c")
         apply = ["git", "-C", root, "--git-dir=/dev/null", "apply"]
         # The mTHP sysctls are nested in the census hunk. Undo them first,
         # only in the temporary BSD fixture used to reconstruct 0153.
