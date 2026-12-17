@@ -233,6 +233,7 @@ struct ParsedTrigger {
     int frames = 3;
     std::string match;
     bool descriptors = false;
+    bool programs = false;
     bool heap = false;
     bool submits = false;
     bool split = false;
@@ -293,6 +294,11 @@ ParsedTrigger parse_trigger(const std::string& path)
         {
             has_trace_key = true;
             out.descriptors = value == "1";
+        }
+        else if (key == "programs")
+        {
+            has_trace_key = true;
+            out.programs = value == "1";
         }
         else if (key == "heap")
         {
@@ -415,6 +421,18 @@ void RuntimeTrace::set_heap_byte_limit(size_t bytes)
 {
     std::lock_guard lock(mutex_);
     heap_byte_limit_ = bytes;
+}
+
+void RuntimeTrace::set_output_byte_limit(size_t bytes)
+{
+    std::lock_guard lock(mutex_);
+    output_byte_limit_ = bytes;
+}
+
+void RuntimeTrace::set_max_file_bytes(size_t bytes)
+{
+    std::lock_guard lock(mutex_);
+    max_file_bytes_ = bytes;
 }
 
 void RuntimeTrace::apply_controls_locked(uint32_t ablate, bool split, long sec, long nsec, uint64_t ino, int64_t size)
@@ -549,28 +567,33 @@ bool RuntimeTrace::check_heap()
         next_check_ns_ = 0;
         return false;
     }
-    return arm_parsed_locked(parsed.frames, std::move(parsed.match), parsed.descriptors,
+    return arm_parsed_locked(parsed.frames, std::move(parsed.match), parsed.descriptors, parsed.programs,
                              parsed.heap, parsed.submits, parsed.split, parsed.ablate);
 }
 
 bool RuntimeTrace::arm_locked()
 {
     auto parsed = parse_trigger(trigger_path_);
-    return arm_parsed_locked(parsed.frames, std::move(parsed.match), parsed.descriptors,
+    return arm_parsed_locked(parsed.frames, std::move(parsed.match), parsed.descriptors, parsed.programs,
                              parsed.heap, parsed.submits, parsed.split, parsed.ablate);
 }
 
-bool RuntimeTrace::arm_parsed_locked(int frames, std::string pattern, bool descriptors, bool heap,
-                                     bool submits, bool split, uint32_t ablate)
+bool RuntimeTrace::arm_parsed_locked(int frames, std::string pattern, bool descriptors, bool programs,
+                                     bool heap, bool submits, bool split, uint32_t ablate)
 {
     state_ = State::active;
     frames_left_ = frames;
     match_ = std::move(pattern);
     descriptors_ = descriptors;
+    programs_ = programs;
     submits_ = submits;
     heap_ = heap;
     heap_bytes_ = 0;
     heap_truncated_ = false;
+    output_bytes_ = 0;
+    output_truncated_ = false;
+    file_cap_exhausted_ = false;
+    effective_output_limit_ = output_byte_limit_;
     pass_seq_ = 0;
     submit_seq_ = 0;
     traced_pipelines_.clear();
@@ -592,20 +615,43 @@ bool RuntimeTrace::arm_parsed_locked(int frames, std::string pattern, bool descr
     open_failed_ = false;
     output_ = std::fopen(output_path_.c_str(), "a"); // O_APPEND semantics
     if (output_)
+    {
         std::setvbuf(static_cast<FILE*>(output_), nullptr, _IOLBF, 4096);
+        if (max_file_bytes_ > 0)
+        {
+            struct stat out_stat{};
+            const size_t existing = (fstat(fileno(static_cast<FILE*>(output_)), &out_stat) == 0 && out_stat.st_size > 0)
+                                        ? size_t(out_stat.st_size)
+                                        : 0;
+            const size_t remaining = existing < max_file_bytes_ ? (max_file_bytes_ - existing) : 0;
+            effective_output_limit_ = output_byte_limit_ > 0 ? std::min(output_byte_limit_, remaining) : remaining;
+            if (remaining == 0)
+            {
+                file_cap_exhausted_ = true;
+                output_truncated_ = true;
+                std::fclose(static_cast<FILE*>(output_));
+                output_ = nullptr;
+            }
+        }
+    }
     else
+    {
         open_failed_ = true;
+    }
     std::string header = "capture pid=" + std::to_string(getpid()) + " name=" +
                          (getprogname() ? getprogname() : "?") + " build=render:" PIANO_DIRECT_BUILD_TAG +
                          " out=" + output_path_ + " frames=" + std::to_string(frames_left_) +
                          " match=" + match_ + (descriptors_ ? " descriptors=1" : "") +
                          (heap_ ? " heap=1" : "") +
+                         (programs_ ? " programs=1" : "") +
                          (submits_ ? (" submits=1 wall_tz=" + local_tz_offset(wall_clock_())) : "") +
                          (split ? " split=1" : "") +
                          (ablate ? (" ablate=" + format_ablate_mask(ablate)) : "");
+    if (file_cap_exhausted_)
+        header += " file-cap-exhausted=" + std::to_string(max_file_bytes_);
     if (open_failed_)
         header += " open-failed=errno=" + std::to_string(errno) + " os-log-fallback";
-    emit_locked(header);
+    emit_locked(header, true);
     if (frames_left_ == 0)
     {
         close_locked(); // frames=0 traces nothing
@@ -634,7 +680,13 @@ void RuntimeTrace::frame()
 bool RuntimeTrace::capturing() const
 {
     std::lock_guard lock(mutex_);
-    return state_ == State::active && frames_left_ > 0;
+    return state_ == State::active && frames_left_ > 0 && !output_truncated_;
+}
+
+bool RuntimeTrace::has_match() const
+{
+    std::lock_guard lock(mutex_);
+    return !match_.empty();
 }
 
 bool RuntimeTrace::matches_locked(std::string_view vertex_name, std::string_view fragment_name) const
@@ -706,7 +758,7 @@ bool RuntimeTrace::emit_heap_locked(std::string_view line)
     {
         heap_truncated_ = true;
         emit_locked("heap-truncated bytes=" + std::to_string(heap_bytes_) +
-                    " limit=" + std::to_string(heap_byte_limit_));
+                    " limit=" + std::to_string(heap_byte_limit_), true);
         if (heap_registered_)
         {
             active_heap_captures.fetch_sub(1, std::memory_order_release);
@@ -715,8 +767,7 @@ bool RuntimeTrace::emit_heap_locked(std::string_view line)
         return false;
     }
     heap_bytes_ += needed;
-    emit_locked(line);
-    return true;
+    return emit_locked(line);
 }
 
 void RuntimeTrace::pipeline_created(std::shared_ptr<const PipelineTrace> pipeline)
@@ -791,20 +842,26 @@ void RuntimeTrace::trace_pipeline_locked(const PipelineTrace& pipeline, std::str
 bool RuntimeTrace::descriptors() const
 {
     std::lock_guard lock(mutex_);
-    return state_ == State::active && descriptors_;
+    return state_ == State::active && frames_left_ > 0 && descriptors_ && !output_truncated_;
+}
+
+bool RuntimeTrace::programs() const
+{
+    std::lock_guard lock(mutex_);
+    return state_ == State::active && frames_left_ > 0 && programs_ && !output_truncated_;
 }
 
 bool RuntimeTrace::submits() const
 {
     std::lock_guard lock(mutex_);
-    return state_ == State::active && frames_left_ > 0 && submits_;
+    return state_ == State::active && frames_left_ > 0 && submits_ && !output_truncated_;
 }
 
 bool RuntimeTrace::pass_detail_enabled() const
 {
     std::lock_guard lock(mutex_);
-    return state_ == State::active && frames_left_ > 0 &&
-           (!submits_ || !match_.empty() || descriptors_);
+    return state_ == State::active && frames_left_ > 0 && !output_truncated_ &&
+           (!submits_ || !match_.empty() || descriptors_ || programs_);
 }
 
 bool RuntimeTrace::heap() const
@@ -815,7 +872,7 @@ bool RuntimeTrace::heap() const
 
 void RuntimeTrace::close_locked()
 {
-    emit_locked("capture-end captures=" + std::to_string(captures_));
+    emit_locked("capture-end captures=" + std::to_string(captures_), true);
     if (output_)
     {
         std::fclose(static_cast<FILE*>(output_));
@@ -830,10 +887,10 @@ void RuntimeTrace::close_locked()
     unregister_trace(this, false);
 }
 
-void RuntimeTrace::emit(std::string_view line)
+bool RuntimeTrace::emit(std::string_view line)
 {
     std::lock_guard lock(mutex_);
-    emit_locked(line);
+    return emit_locked(line);
 }
 
 uint64_t RuntimeTrace::next_pass_id()
@@ -872,7 +929,7 @@ std::string RuntimeTrace::format_wall_time_us(int64_t epoch_us)
     return buf;
 }
 
-void RuntimeTrace::emit_locked(std::string_view line)
+void RuntimeTrace::write_raw_locked(std::string_view line)
 {
     if (output_)
     {
@@ -889,6 +946,29 @@ void RuntimeTrace::emit_locked(std::string_view line)
         ++os_log_lines_;
         last_log_line_ = terminated;
     }
+}
+
+bool RuntimeTrace::emit_locked(std::string_view line, bool control_line)
+{
+    if (control_line)
+    {
+        write_raw_locked(line);
+        return true;
+    }
+    if (output_truncated_)
+        return false;
+    const size_t needed = line.size() + 1;
+    if (effective_output_limit_ > 0 &&
+        (needed > effective_output_limit_ || output_bytes_ > effective_output_limit_ - needed))
+    {
+        output_truncated_ = true;
+        write_raw_locked("trace-truncated bytes=" + std::to_string(output_bytes_) +
+                         " limit=" + std::to_string(effective_output_limit_));
+        return false;
+    }
+    output_bytes_ += needed;
+    write_raw_locked(line);
+    return true;
 }
 
 void RuntimeTrace::append_hex(std::string& line, std::span<const std::byte> bytes, size_t limit)
@@ -931,6 +1011,18 @@ bool RuntimeTrace::heap_truncated() const
 {
     std::lock_guard lock(mutex_);
     return heap_truncated_;
+}
+
+uint64_t RuntimeTrace::output_bytes() const
+{
+    std::lock_guard lock(mutex_);
+    return output_bytes_;
+}
+
+bool RuntimeTrace::output_truncated() const
+{
+    std::lock_guard lock(mutex_);
+    return output_truncated_;
 }
 
 bool RuntimeTrace::output_open_failed() const

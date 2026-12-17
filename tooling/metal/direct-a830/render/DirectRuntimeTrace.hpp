@@ -56,6 +56,9 @@ struct PipelineTrace {
 //   match=S        function-name substring for the per-draw dump; empty = no
 //                  per-draw dump
 //   descriptors=1  dump matching draws' descriptor heaps and submit mappings
+//   programs=1     dump complete shader objects and actual child-IB PM4 bytes
+//                  (bounded by the hard output byte cap: 16 MiB/capture,
+//                  64 MiB cumulative file cap)
 //   heap=1         log Direct heap creation, >= 1 MiB placement/aliasable/
 //                  dealloc/lease-release events, and full refusal dumps
 //                  (bounded by frames= and a 4 MiB per-capture byte cap)
@@ -97,6 +100,8 @@ public:
     void set_clock(std::function<uint64_t()> clock);
     void set_wall_clock(std::function<int64_t()> clock);
     void set_heap_byte_limit(size_t bytes);
+    void set_output_byte_limit(size_t bytes);
+    void set_max_file_bytes(size_t bytes);
 
     // Submit-path rate-limited trigger check. Returns true when the capture
     // was armed by this call; the caller must not count that submit as a
@@ -132,7 +137,9 @@ public:
     // Per-draw match for the armed capture: the substring must occur in the
     // vertex or the fragment function name. Empty match never hits.
     bool matches(std::string_view vertex_name, std::string_view fragment_name);
+    bool has_match() const;
     bool descriptors() const;
+    bool programs() const;
     bool submits() const;
     bool pass_detail_enabled() const;
     bool heap() const;
@@ -153,8 +160,8 @@ public:
     bool emit_heap_line(std::string_view line);
 
     // Append one line to the capture output (os_log fallback when the output
-    // could not be opened).
-    void emit(std::string_view line);
+    // could not be opened). Returns false once the hard output byte cap is hit.
+    bool emit(std::string_view line);
 
     // Capture-local pass and submit ids; both reset when a capture is armed.
     uint64_t next_pass_id();
@@ -174,6 +181,10 @@ public:
     uint64_t os_log_lines() const;
     uint64_t heap_bytes() const;
     bool heap_truncated() const;
+    uint64_t output_bytes() const;
+    bool output_truncated() const;
+    static constexpr size_t kDefaultOutputByteLimit = 16u * 1024u * 1024u;
+    static constexpr size_t kDefaultMaxFileBytes = 64u * 1024u * 1024u;
     bool output_open_failed() const;
     // Last line routed through os_log (tests assert the fallback notice).
     std::string last_log_line() const;
@@ -182,13 +193,14 @@ private:
     enum class State { idle, active, done };
 
     bool arm_locked();
-    bool arm_parsed_locked(int frames, std::string pattern, bool descriptors, bool heap,
-                           bool submits, bool split, uint32_t ablate);
+    bool arm_parsed_locked(int frames, std::string pattern, bool descriptors, bool programs,
+                           bool heap, bool submits, bool split, uint32_t ablate);
     void apply_controls_locked(uint32_t ablate, bool split, long sec, long nsec, uint64_t ino, int64_t size);
     void clear_controls_locked();
     bool control_stat_matches_locked(long sec, long nsec, uint64_t ino, int64_t size) const;
     void close_locked();
-    void emit_locked(std::string_view line);
+    bool emit_locked(std::string_view line, bool control_line = false);
+    void write_raw_locked(std::string_view line);
     bool emit_heap_locked(std::string_view line);
     bool matches_locked(std::string_view vertex_name, std::string_view fragment_name) const;
     void trace_pipeline(const PipelineTrace& pipeline, std::string_view origin,
@@ -215,12 +227,19 @@ private:
     std::atomic<bool> live_controls_{false};
     int frames_left_ = 0;
     bool descriptors_ = false;
+    bool programs_ = false;
     bool submits_ = false;
     bool heap_ = false;
     bool heap_registered_ = false;
     bool heap_truncated_ = false;
+    bool output_truncated_ = false;
     size_t heap_bytes_ = 0;
     size_t heap_byte_limit_ = 4 * 1024 * 1024;
+    size_t output_bytes_ = 0;
+    size_t output_byte_limit_ = kDefaultOutputByteLimit;
+    size_t max_file_bytes_ = kDefaultMaxFileBytes;
+    size_t effective_output_limit_ = kDefaultOutputByteLimit;
+    bool file_cap_exhausted_ = false;
     uint64_t captures_ = 0, file_lines_ = 0, os_log_lines_ = 0, pass_seq_ = 0, submit_seq_ = 0;
     std::string match_;
     std::string last_log_line_;
