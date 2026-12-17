@@ -7,7 +7,7 @@ or an isolated probe is not marked as a tablet-verified fix. Evidence and measur
 
 - **pad1 S53 desktop compositing breakage:** seen on the same boot as 516,319 unsupported-clear errors; the 55-format change in RC1 is an inferred fix, not verified until the RC1 visual gate passes.
 - **Login wallpaper heap refusal:** pad1 refused a 3200x2136 BGRA8 automatic-heap placement; RC1b keeps the S54 heap series and adds the heap lifetime fix (host-proven, pad-unverified); the black login wallpaper remains open.
-- **NPU:** the Hexagon CDSP and FastRPC stack serves by default, but the HVX matrix demo failed on pad2 (QuRT refused the HVX lock for the unsigned process domain), and the experimental ANE device (RC1A kernel only) sends every program to the GPU or CPU.
+- **NPU:** the Hexagon CDSP and FastRPC stack serves by default and the unsigned process domain loads our DSP code, but nothing accelerates Apple's ML yet: Core ML lists no Neural Engine, and the HVX demo stops at the shared DSP buffer allocation (`rpcmem_alloc2`) before any HVX call.
 - **A8Unorm as a destination:** pad2 probes still refuse it as a Core Image render destination and an MPS writable destination; the other final icon-probe cases pass.
 - **Rounded-corner mask artefacts:** straight 45-degree window-corner cuts remain; constant/linkage/descriptor tracing landed and host shader checks passed, but the pad cause and a rendering fix are open.
 - **WindowServer `Render timed out fence` in Mission Control:** six messages were captured on pad1 KC53 without a GPU fault or recovery; cause open.
