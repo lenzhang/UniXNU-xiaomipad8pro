@@ -194,18 +194,20 @@ bool twoFrameDamageRedraw(id<MTLDevice> device, bool heldFence)
                heldFence ? "hold" : "event", int(aliased), (unsigned long)usedAfterT1Drop,
                damagedBad, undamagedBad, poisonHits, scratchHits, (unsigned long)heap.usedSize);
 
+        bool poisonAfterRetireOk = true;
         if (const char* setting = std::getenv("PIANO_DIRECT_HEAP_POISON_ON_FREE");
             setting && std::strcmp(setting, "1") == 0 && heap.usedSize == 0) {
             @autoreleasepool {
                 id<MTLBuffer> probe = [heap newBufferWithLength:4096 options:MTLResourceStorageModeShared];
                 require(probe != nil && probe.contents != nullptr, "dm29 probe retired heap bytes");
                 const uint32_t firstWord = *static_cast<const uint32_t*>(probe.contents);
+                poisonAfterRetireOk = (firstWord == kHeapPoison);
                 printf("heap-alias-poison-probe mode=%s after_retire=0x%08x matches=%d\n",
-                       heldFence ? "hold" : "event", firstWord, int(firstWord == kHeapPoison));
+                       heldFence ? "hold" : "event", firstWord, int(poisonAfterRetireOk));
             }
         }
         return !aliased && damagedBad == 0 && undamagedBad == 0 &&
-               poisonHits == 0 && scratchHits == 0 && heap.usedSize == 0;
+               poisonHits == 0 && scratchHits == 0 && poisonAfterRetireOk && heap.usedSize == 0;
     }
 }
 
@@ -381,6 +383,149 @@ bool retainedUseHeapArgumentTexture(id<MTLDevice> device)
     }
 }
 
+// Retained command buffer referencing a heap buffer solely via gpuAddress in an
+// argument buffer plus useHeap: (no useResource:, no direct setBuffer:).
+bool retainedUseHeapArgumentBuffer(id<MTLDevice> device)
+{
+    NSError* error = nil;
+    auto library = [device newLibraryWithSource:@R"msl(
+        #include <metal_stdlib>
+        using namespace metal;
+        struct BufArgs {
+            device const uint* src [[id(0)]];
+        };
+        kernel void readArgBuf(constant BufArgs& a [[buffer(0)]], device uint* out [[buffer(1)]]) {
+            out[0] = a.src[0];
+        }
+    )msl" options:nil error:&error];
+    require(library != nil, error.localizedDescription.UTF8String ?: "dm29 compile argument buffer kernel");
+    auto fn = [library newFunctionWithName:@"readArgBuf"];
+    auto pipeline = [device newComputePipelineStateWithFunction:fn error:&error];
+    require(pipeline != nil, error.localizedDescription.UTF8String ?: "dm29 create argument buffer pipeline");
+
+    const auto sa = [device heapBufferSizeAndAlignWithLength:4096 options:MTLResourceStorageModeShared];
+    require(sa.size >= 4096, "dm29 4096-byte heap buffer size");
+
+    @autoreleasepool {
+        id<MTLHeap> heap = makeHeap(device, sa.size * 2, MTLStorageModeShared);
+        id<MTLBuffer> argBuf = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> outBuf = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        require(heap && argBuf && outBuf, "dm29 allocate useHeap buffer fixtures");
+        std::memset(outBuf.contents, 0, 16);
+
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        id<MTLSharedEvent> ev = [device newSharedEvent];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [cb encodeWaitForEvent:ev value:1];
+
+        uint64_t b1Addr = 0;
+        const uint32_t* b1Ptr = nullptr;
+        @autoreleasepool {
+            id<MTLBuffer> b1 = [heap newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+            require(b1 != nil && b1.contents != nullptr, "dm29 allocate B1 in useHeap heap");
+            b1Addr = b1.gpuAddress;
+            b1Ptr = static_cast<const uint32_t*>(b1.contents);
+            *static_cast<uint32_t*>(b1.contents) = 0x55667788u;
+            std::memcpy(argBuf.contents, &b1Addr, sizeof(b1Addr));
+
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pipeline];
+            [enc setBuffer:argBuf offset:0 atIndex:0];
+            [enc setBuffer:outBuf offset:0 atIndex:1];
+            [enc useHeap:heap];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            b1 = nil;
+        }
+
+        const NSUInteger usedInFlight = heap.usedSize;
+        uint64_t b2Addr = 0;
+        @autoreleasepool {
+            id<MTLBuffer> b2 = [heap newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+            require(b2 != nil && b2.contents != nullptr, "dm29 allocate B2 in 2-slot useHeap heap");
+            b2Addr = b2.gpuAddress;
+            *static_cast<uint32_t*>(b2.contents) = kFrame2Scratch;
+            b2 = nil;
+        }
+
+        const uint32_t liveWord = *b1Ptr;
+        ev.signaledValue = 1;
+        [cb waitUntilCompleted];
+        require(cb.status == MTLCommandBufferStatusCompleted && !cb.error,
+                "dm29 useHeap argument buffer command failed");
+
+        const bool aliased = (b1Addr == b2Addr);
+        printf("heap-alias-useheap-buf aliased=%d used_in_flight=%lu live_word=0x%08x expected=0x55667788 used_final=%lu\n",
+               int(aliased), (unsigned long)usedInFlight, liveWord, (unsigned long)heap.usedSize);
+        return !aliased && usedInFlight == sa.size && liveWord == 0x55667788u && heap.usedSize == 0;
+    }
+}
+
+// WindowServer 3200x2136 BGRA8Unorm Private (usage=0x5) in a 28,311,552-byte
+// automatic heap: immediate reuse without an inner autorelease pool, immediate
+// makeAliasable reuse while a retained command is in flight, and texture-view
+// makeAliasable staying a no-op (matching Apple Metal).
+bool fullscreenWallpaperFitCases(id<MTLDevice> device)
+{
+    auto* login = textureDesc(MTLPixelFormatBGRA8Unorm, 3200, 2136, MTLStorageModePrivate,
+                              MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+    id<MTLHeap> heap = makeHeap(device, 28311552, MTLStorageModePrivate);
+    require(heap != nil, "dm29 allocate 28,311,552-byte wallpaper fit heap");
+
+    // 1. Direct release WITHOUT an inner @autoreleasepool must free the 27.3 MB
+    // range immediately (no objc_autoreleaseReturnValue retention).
+    id<MTLTexture> t1 = [heap newTextureWithDescriptor:login];
+    require(t1 != nil && heap.usedSize == 27340800, "dm29 place wallpaper T1 without autoreleasepool");
+    t1 = nil;
+    const NSUInteger usedNoPool = heap.usedSize;
+    id<MTLTexture> t2 = [heap newTextureWithDescriptor:login];
+    const bool noPoolFit = (t2 != nil);
+    t2 = nil;
+
+    // 2. Texture view makeAliasable is a no-op; root makeAliasable releases
+    // immediately even while a retained render CB is still parked in flight.
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLSharedEvent> ev = [device newSharedEvent];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    [cb encodeWaitForEvent:ev value:1];
+    id<MTLTexture> root = [heap newTextureWithDescriptor:login];
+    require(root != nil, "dm29 place wallpaper root texture");
+    id<MTLTexture> view = [root newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
+    require(view != nil, "dm29 create wallpaper texture view");
+    [view makeAliasable];
+    id<MTLTexture> afterViewAlias = [heap newTextureWithDescriptor:login];
+    const bool viewAliasNoOp = (afterViewAlias == nil && !view.isAliasable && !root.isAliasable);
+    view = nil;
+
+    @autoreleasepool {
+        auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = root;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+        [enc endEncoding];
+        [cb commit];
+        pass.colorAttachments[0].texture = nil;
+        enc = nil;
+    }
+    [root makeAliasable];
+    id<MTLTexture> inFlightAlias = [heap newTextureWithDescriptor:login];
+    const bool aliasInFlightFit = (inFlightAlias != nil && root.isAliasable && heap.usedSize == 27340800);
+    inFlightAlias = nil;
+    root = nil;
+
+    ev.signaledValue = 1;
+    [cb waitUntilCompleted];
+    require(cb.status == MTLCommandBufferStatusCompleted && !cb.error,
+            "dm29 wallpaper makeAliasable command failed");
+
+    printf("heap-wallpaper-fit no_pool_used=%lu no_pool_fit=%d view_alias_noop=%d alias_in_flight_fit=%d used_final=%lu\n",
+           (unsigned long)usedNoPool, int(noPoolFit), int(viewAliasNoOp), int(aliasInFlightFit),
+           (unsigned long)heap.usedSize);
+    return usedNoPool == 0 && noPoolFit && viewAliasNoOp && aliasInFlightFit && heap.usedSize == 0;
+}
+
 } // namespace dm29Fixture
 
 static void dm29(id<MTLDevice> device, char** argv)
@@ -392,7 +537,9 @@ static void dm29(id<MTLDevice> device, char** argv)
     if (!held) {
         failures += !fullscreenUnretainedAttachment(device);
         failures += !retainedUseHeapArgumentTexture(device);
+        failures += !retainedUseHeapArgumentBuffer(device);
+        failures += !fullscreenWallpaperFitCases(device);
     }
     require(failures == 0, "heap range aliased or poisoned while referenced by an in-flight command buffer");
-    puts("Heap two-frame damage redraw, unretained attachment, and useHeap argument lifetimes passed");
+    puts("Heap two-frame damage redraw, unretained attachment, useHeap argument, and wallpaper fit cases passed");
 }
