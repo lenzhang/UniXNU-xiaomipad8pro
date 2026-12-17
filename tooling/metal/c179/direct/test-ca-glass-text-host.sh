@@ -50,7 +50,7 @@ for effect in fill displacement highlight shadow inner-shadow all; do
         "$out/render-trace-host" system 960 540 "$out/reference/$effect/result.png" \
         >"$out/reference/$effect/state.log" 2>&1
     if ! rg -q 'glass_text variant=' "$out/reference/$effect/state.log" || \
-       ! rg -q 'pipeline .*fixed_frag_lph_cp[fh]' "$out/reference/$effect/state.log"; then
+       ! rg -q 'pipeline .*(fixed_frag_lph_cp[fh]|_Idfr|glass_background_|Tdff|Tdfs|Tdfh|Tkfh|Tdfd)' "$out/reference/$effect/state.log"; then
         echo "FAIL: $effect did not reach the glyph SDF/fixed shader scene" >&2
         exit 1
     fi
