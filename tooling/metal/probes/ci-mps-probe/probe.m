@@ -10,11 +10,13 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -945,7 +947,13 @@ int main(int argc, char *argv[])
             NSString* executable = bundle.executablePath;
             printf("redirect bundle=%s executable=%s\n", bundle.bundlePath.fileSystemRepresentation,
                    executable.fileSystemRepresentation);
-            return [executable isEqual:@(expected)] || [executable hasPrefix:@(expected)] ? 0 : 1;
+            char expectedPath[PATH_MAX], executablePath[PATH_MAX];
+            if (!realpath(expected, expectedPath) || !realpath(executable.fileSystemRepresentation, executablePath)) {
+                fprintf(stderr, "redirect realpath failed: %s\n", strerror(errno));
+                return 1;
+            }
+            const size_t rootLength = strlen(expectedPath);
+            return !strncmp(executablePath, expectedPath, rootLength) && executablePath[rootLength] == '/' ? 0 : 1;
         }
         if (!strcmp(mode, "--ci")) {
             return runCases(ciCases) ? 1 : 0;
