@@ -26,8 +26,9 @@ AUDIT = b'piano-efi-map-audit\0'
 # what the plain --fd checks ask of every FD: the five menu actions, the RAM payload precedence and the extended window
 PLAIN = b''.join([*(f'action: {action}\0'.encode() for action in check_fd_patch.ACTIONS), b'config: volume %s',
                   'taken (largest run)'.encode('utf-16le'),
-                  # the pre-XNU guard's arm lines (pianoPkg 0009), asked of every FD
-                  'piano-guard: Gunyah watchdog'.encode('utf-16le'), b'piano-guard: %a\n'])
+                  # the pre-XNU guard's arm line (pianoPkg 0009), asked of every FD as ASCII DEBUG text
+                  check_fd_patch.GUARD_ARM_FD_MARKER])
+GUARD_ARM_FD_CHECK = 'built FD contains the guard arm line (DEBUG, no ConOut)'
 HANDOFF = 'built FD contains the extra-RAM handoff'
 PLAN = 'built FD contains the probed memory plan (darwinboot 0006)'
 EFI_MAP = 'built FD contains the EFI-map audit handoff'
@@ -97,6 +98,31 @@ class FdMarkers(unittest.TestCase):
                 self.assertEqual((rc, out.count('FAIL ')), (0, 0), out)
                 for line in (HANDOFF, PLAN, EFI_MAP):
                     self.assertNotIn(line, out)
+    def test_guard_debug_form_passes(self):
+        rc, out = self.run_tool(PLAIN)
+        self.assertEqual((rc, out.count('FAIL ')), (0, 0), out)
+        self.assertIn('PASS ' + GUARD_ARM_FD_CHECK, out)
+
+    def test_legacy_guard_conout_marker_fails(self):
+        legacy = PLAIN.replace(check_fd_patch.GUARD_ARM_FD_MARKER,
+                               'piano-guard: Gunyah watchdog'.encode('utf-16le') + b'piano-guard: %a\n')
+        rc, out = self.run_tool(legacy)
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.count('FAIL '), 1, out)
+        self.assertIn('FAIL ' + GUARD_ARM_FD_CHECK, out)
+
+
+class GuardPatchLog(unittest.TestCase):
+    def test_real_patch_uses_debug_only(self):
+        patch = (check_fd_patch.R / 'firmware/patches/0009-pianoPkg-pre-xnu-gunyah-guard.patch').read_text()
+        self.assertTrue(check_fd_patch.guard_uses_debug_only(patch))
+
+    def test_leftover_guard_print_fails(self):
+        patch = (check_fd_patch.R / 'firmware/patches/0009-pianoPkg-pre-xnu-gunyah-guard.patch').read_text()
+        self.assertFalse(check_fd_patch.guard_uses_debug_only(patch + '+  Print (L"piano-guard: leftover\\n");\n'))
+
+    def test_missing_guard_debug_form_fails(self):
+        self.assertFalse(check_fd_patch.guard_uses_debug_only('DEBUG ((DEBUG_ERROR, "piano-guard: old\\n"));'))
 
 
 class CarveoutRow(unittest.TestCase):

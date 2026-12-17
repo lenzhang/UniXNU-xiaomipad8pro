@@ -58,7 +58,7 @@
  STATIC
  VOID
  DummyNotify (
-@@ -124,13 +133,47 @@
+@@ -124,13 +133,44 @@
  EFI_DEVICE_PATH_PROTOCOL**
  EFIAPI
  DeviceBootManagerAfterConsole ()
@@ -72,8 +72,6 @@
 +  // first stage stamp. A foreign stage byte is logged but never cleared or
 +  // overwritten; 0xff marks an unreadable value.
 +  (VOID)PianoGhWdtReadPrevious (&PrevStage, &PrevSite, &PrevReason, &PrevGuard);
-+  Print (L"piano-guard: previous boot: stage 0x%02x site 0x%02x reason 0x%02x guard 0x%02x\n",
-+         PrevStage, PrevSite, PrevReason, PrevGuard);
 +  DEBUG ((DEBUG_ERROR, "piano-guard: previous boot: stage 0x%02x site 0x%02x reason 0x%02x guard 0x%02x\n",
 +          PrevStage, PrevSite, PrevReason, PrevGuard));
 +  (VOID)PianoGhWdtClearStage (PrevStage);
@@ -86,18 +84,17 @@
 +  // points (fastboot poll, picker tick, DarwinBoot stages), never from a
 +  // periodic timer event, and every non-XNU handoff disarms.
 +  Guarded = PianoGhWdtArm ();
-+  Print (L"piano-guard: Gunyah watchdog %s, restart reason bootloader\n",
-+         Guarded ? L"armed (bite 32000 ms)" : L"not available");
-+  DEBUG ((DEBUG_ERROR, "piano-guard: %a\n", Guarded ? "armed" : "not available"));
++  DEBUG ((DEBUG_ERROR, "piano-guard: Gunyah watchdog %a, restart reason bootloader\n",
++          Guarded ? "armed (bite 32000 ms)" : "not available"));
 +#ifdef PIANO_FD_GUARD_TEST_HANG
 +  // Test-only build define (never in the shipped patch set): with the guard
 +  // armed, stop here without a ping so the bite must return to ABL fastboot;
 +  // if the hypervisor refused the arm, boot on (a dead loop would park).
 +  if (Guarded) {
-+    Print (L"piano-guard: TEST HANG: dead loop, the bite returns to ABL fastboot\n");
++    DEBUG ((DEBUG_ERROR, "piano-guard: TEST HANG: dead loop, the bite returns to ABL fastboot\n"));
 +    CpuDeadLoop ();
 +  }
-+  Print (L"piano-guard: TEST HANG skipped: not armed, booting on\n");
++  DEBUG ((DEBUG_ERROR, "piano-guard: TEST HANG skipped: not armed, booting on\n"));
 +#endif
 +
    // Create SD Card Init Event

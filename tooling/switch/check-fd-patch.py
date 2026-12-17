@@ -23,6 +23,13 @@ MEMORY_PLAN_MARKERS = (MEMORY_PLAN_MARKER, 'memory-plan L%u'.encode('utf-16le'),
 # before the picker draws (WP2's rewrite parked both ram FDs in the ABL gray). No patch may turn it into SYS_MEM or a
 # cacheable attribute; reclaim of PIL holes happens post-EBS per hole, never as an FD row type.
 CARVEOUT_ROW = 'PIL_Reserved'
+GUARD_ARM_DEBUG = 'DEBUG ((DEBUG_ERROR, "piano-guard: Gunyah watchdog %a, restart reason bootloader\\n",'
+GUARD_ARM_FD_MARKER = b'piano-guard: Gunyah watchdog %a, restart reason bootloader\n'
+
+
+def guard_uses_debug_only(patch):
+    """The guard emits its events once, through DEBUG; no UTF-16 ConOut twin may remain."""
+    return GUARD_ARM_DEBUG in patch and 'Print (L"piano-guard' not in patch
 
 
 def carveout_guard(patches_dir):
@@ -138,7 +145,6 @@ def main():
     boot_disarm = guard_unixnu_patch.find('+  PianoGhWdtDisarm ();')
     boot_image = guard_unixnu_patch.find('Status       = gBS->StartImage')
     previous_read = guard_piano_patch.find('PianoGhWdtReadPrevious')
-    previous_print = guard_piano_patch.find('Print (L"piano-guard: previous boot: stage 0x%02x site 0x%02x reason 0x%02x guard 0x%02x')
     previous_debug = guard_piano_patch.find('DEBUG ((DEBUG_ERROR, "piano-guard: previous boot: stage 0x%02x site 0x%02x reason 0x%02x guard 0x%02x')
     previous_clear = guard_piano_patch.find('PianoGhWdtClearStage')
     first_stage = guard_piano_patch.find('PianoGhWdtStage (0x01);')
@@ -151,9 +157,9 @@ def main():
          'the watchdog ids and the 30 s bark / 32 s bite are copied from k27 0056, no new numbers'),
         (arm_line > after_console and arm_line < guard_piano_patch.find('Create SD Card Init Event'),
          'the guard arms at DeviceBootManager entry, before the boot sequence runs'),
-        ('piano-guard: Gunyah watchdog' in guard_piano_patch and
+        (guard_uses_debug_only(guard_piano_patch) and
          'PIANO_FD_GUARD_TEST_HANG' in guard_piano_patch and 'CpuDeadLoop ();' in guard_piano_patch,
-         'one ConOut/serial log line; the test-only CpuDeadLoop stays behind a build define'),
+         'one DEBUG-only log line per guard event; the test-only CpuDeadLoop stays behind a build define'),
         (poll_guard >= 0 and poll_ping > poll_guard,
          'the fastboot poll loop pings only when the poll actually runs'),
         (guard_piano_patch.count('PianoGhWdtDisarm ();') == 3 and
@@ -187,7 +193,7 @@ def main():
          guard_unixnu_patch.find('PianoGhWdtStage (0x13);') < guard_unixnu_patch.find('Loader->Boot') and
          guard_darwinboot_patch.find('PianoGhWdtStage (0x30);') > guard_darwinboot_patch.find('ExitBootServices (mImage, Key)'),
          'every one-shot progress point of the list stamps the stage byte (12 stamps)'),
-        (after_console < previous_read < previous_print < previous_debug < previous_clear < first_stage < arm_line,
+        (after_console < previous_read < previous_debug < previous_clear < first_stage < arm_line,
          'the previous-boot line is read and logged before the arm and before the first stamp'),
     ])
     offenders = carveout_guard(R / 'firmware/patches')
@@ -202,9 +208,7 @@ def main():
                       for action in ACTIONS)
         checks.extend([(b'config: volume %s' in volume, 'built FD contains RAM payload precedence'),
                        ('taken (largest run)'.encode('utf-16le') in volume, 'built FD contains the extended DarwinBoot window'),
-                       ('piano-guard: Gunyah watchdog'.encode('utf-16le') in volume,
-                        'built FD contains the guard arm line (ConOut)'),
-                       (b'piano-guard: %a\n' in volume, 'built FD contains the guard serial log line')])
+                       (GUARD_ARM_FD_MARKER in volume, 'built FD contains the guard arm line (DEBUG, no ConOut)')])
         if args.require_picker or args.private_picker:
             flavor, other = ('private', 'neutral') if args.private_picker else ('neutral', 'private')
             checks.append((f'picker: {flavor} sprites\0'.encode() in volume and
