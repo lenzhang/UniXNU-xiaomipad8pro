@@ -197,7 +197,7 @@ HEALTHY = [
      '"piano-backlight-auto-fault" = No\n', 0, 0, None],
     ["flip mode:", "\n".join(FLIPS["fixed"]), 0, 0, None],
     ["smmu: translation on in place", LOG + SMMU, 0, 0, None],
-    ["machdep.piano_gpu_state", "smmu_faults=0 recover_events=0 pf_recovers=0 pf_charged_single=0\nws_runs=1", 0, 0, None],
+    ["machdep.piano_gpu_state", "smmu_faults=0 recover_events=0 pf_recovers=0 pf_charged_single=0 faults_terminated=0 recoveries=0 lost_events=0\nws_runs=1", 0, 0, None],
     ["has not completed the NTB IN", LOG + "2026-12-09 06:42:41.000 Df kernel.development[0:5] (PianoDwc3) PianoDwc3: net: "
      "the Mac selected the NCM data interface\n", 0, 0, None],
     ["last-error|^mode ", VT.format(errors="errors 0 last-error stage 0 value 0") + "\n" + DIRECT.format(wide=1), 0, 0, None],
@@ -343,7 +343,7 @@ BROKEN = [  # (key, the installed systems' broken form): every fix read back in 
      '"piano-backlight-auto-fault" = No\n'],
     ["flip mode:", "\n".join(FLIPS["all-copy"])],
     ["smmu: translation on in place", LOG + SMMU_OFF],
-    ["machdep.piano_gpu_state", "smmu_faults=3 recover_events=3 pf_recovers=0 pf_charged_single=0\nws_runs=2"],
+    ["machdep.piano_gpu_state", "smmu_faults=3 recover_events=3 pf_recovers=0 pf_charged_single=0 faults_terminated=0 recoveries=2 lost_events=1\nws_runs=2"],
     ["has not completed the NTB IN", LOG + "PianoDwc3: net: the Mac selected the NCM data interface\nPianoDwc3: net: the host "
      "has not completed the NTB IN armed 2 s ago on a live link: ended so that TX goes on (1 so far)\n"],
     ["machdep.piano_video_direct_state", DIRECT.format(wide=0)],
@@ -748,18 +748,21 @@ class ChecksFileTests(unittest.TestCase):
         row = next(check for check in self.checks if check.id == "gpu-smmu-faults-recover-events-this-boot")
         self.assertTrue(row.owner_free)
         self.assertTrue(row.root)
-        for faults, events, pf, single, runs, want in (
-            (0, 0, 0, 0, 1, "PASS"),
-            (2, 0, 0, 0, 2, "PASS"),
-            (2, 1, 1, 1, 1, "PASS"),
-            (0, 1, 0, 0, "unknown", "PASS"),
-            (2, 1, 1, 1, 2, "FAIL"),
+        for faults, events, terminated, recoveries, lost, runs, want in (
+            (0, 0, 0, 0, 0, 1, "PASS"),
+            (2, 0, 2, 0, 0, 2, "PASS"),
+            (2, 1, 2, 1, 0, 1, "PASS"),
+            (0, 1, 0, 1, 0, "unknown", "PASS"),
+            (2, 1, 2, 1, 0, 2, "FAIL"),
+            (3, 3, 3, 2, 1, 1, "FAIL"),
+            (1, 0, 2, 0, 0, 1, "FAIL"),
         ):
-            output = (f"smmu_faults={faults} recover_events={events} pf_recovers={pf} "
-                      f"pf_charged_single={single}\nws_runs={runs}\n")
+            output = (f"smmu_faults={faults} recover_events={events} pf_recovers=0 pf_charged_single=0 "
+                      f"faults_terminated={terminated} recoveries={recoveries} lost_events={lost}\nws_runs={runs}\n")
             status, detail = regress.grade(row, output, 0)
             self.assertEqual(status, want, detail)
-            self.assertIn(f"recover_events={events}", detail)
+            for field, count in (("faults_terminated", terminated), ("recoveries", recoveries), ("lost_events", lost)):
+                self.assertIn(f"{field}={count}", detail)
         self.assertEqual(regress.grade(row, "ws_runs=1\n", 0)[0], "SKIP")
 
     def test_wifi_phy_report_requires_the_he_80_join_on_an_attended_run(self):

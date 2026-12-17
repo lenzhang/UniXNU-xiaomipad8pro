@@ -60,10 +60,11 @@ IOReturn A830Recovery::init(const A830RecoveryConfig &config,const A830PowerIo &
     config_=config;io_=io;env_=env;ops_=ops;rops_=recoveryOps;power_=power;
     snapshot_={};stats_={};
     __atomic_store_n(&recoverEvents_,0u,__ATOMIC_RELAXED);
+    __atomic_store_n(&lostEvents_,0u,__ATOMIC_RELAXED);
     __atomic_store_n(&pageFaultRecovers_,0u,__ATOMIC_RELAXED);
     __atomic_store_n(&pageFaultChargedSingle_,0u,__ATOMIC_RELAXED);
     pendingCause_=A830FaultNone;pendingDetail_=0;lost_=running_=replaying_=false;
-    lostAtNs_=0;clientReviveTried_=false;
+    retryAtNs_=0;clientReviveTried_=false;
     qualification_=qualificationClosed_=qualificationR3b_=daily_=false;protectionAt_=0;lowRequest_=0;unsafe_=nullptr;unsafeContext_=nullptr;
     safeOff_=false;
     qualificationSafeLow_=false;
@@ -185,10 +186,13 @@ IOReturn A830Recovery::runPending()
 
 bool A830Recovery::reviveTick(uint64_t now)
 {
-    if(!initialized_ || !config_.enabled || !lost())return false;
+    if(shutdownRequested() || !initialized_ || !config_.enabled || strictMode() || !config_.maxInWindow || !lost())return false;
     power_->lock();
-    const bool retry=lost() && now>=lostAtNs_ && now-lostAtNs_>=ReviveDelayNs;
-    if(retry)recoverNowLocked(stats_.lostCause,0,true);
+    const bool retry=!shutdownRequested() && lost() && now>=retryAtNs_ && budgetOpensAt(now)==now;
+    if(retry) {
+        const IOReturn result=recoverNowLocked(stats_.lostCause,0,true);
+        if(rops_.retryResult)rops_.retryResult(rops_.context,result);
+    }
     power_->unlock();
     return retry;
 }
@@ -297,18 +301,24 @@ void A830Recovery::declareLost(uint8_t cause,uint64_t detail,IOReturn result)
     power_->unlock();
 }
 
+uint64_t A830Recovery::budgetOpensAt(uint64_t now) const
+{
+    unsigned recent=0;
+    uint64_t earliest=UINT64_MAX;
+    for(const uint64_t expiry:history_) {
+        if(expiry<=now)continue;
+        ++recent;
+        if(expiry<earliest)earliest=expiry;
+    }
+    return recent>=config_.maxInWindow?earliest:now;
+}
 bool A830Recovery::allowed(uint64_t now)
 {
-    /* history_ keeps the start times of the recent recoveries; the 3rd report within windowMs is final. */
-    const uint64_t window=uint64_t(config_.windowMs)*NsPerMs;
-    unsigned recent=0;
-    for(const uint64_t start:history_)
-        if(start && now-start<window)++recent;
-    if(recent>=config_.maxInWindow)return false;
+    if(budgetOpensAt(now)!=now)return false;
     unsigned oldest=0;
     for(unsigned i=1;i<sizeof history_/sizeof history_[0];++i)
         if(history_[i]<history_[oldest])oldest=i;
-    history_[oldest]=now?now:1;
+    history_[oldest]=now+uint64_t(config_.windowMs)*NsPerMs;
     return true;
 }
 
@@ -406,10 +416,11 @@ bool A830Recovery::readIbs(uint8_t pipe,A830IbState *out) const
     return ib1 && rem1 && ib2 && rem2;
 }
 
-void A830Recovery::loseLocked(uint8_t cause,uint8_t stage,uint16_t step,IOReturn result)
+void A830Recovery::loseLocked(uint8_t cause,uint8_t stage,uint16_t step,IOReturn result,uint64_t budgetOpens)
 {
+    if(!lost())__atomic_fetch_add(&lostEvents_,1u,__ATOMIC_RELAXED);
     __atomic_store_n(&lost_,true,__ATOMIC_RELEASE);
-    lostAtNs_=env_.nowNs(env_.context);
+    retryAtNs_=budgetOpens?budgetOpens:env_.nowNs(env_.context)+uint64_t(config_.windowMs)*NsPerMs;
     stats_.lostCause=cause;stats_.lostStep=step;stats_.lostResult=result;
     power_->markLost();
     rops_.gate(rops_.context,A830GateLost,cause);
@@ -505,7 +516,7 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail,bool revive)
     if(!qualification_ && !restartAllowed) {
         /* Final: the Lost gate faults every connection, so every job in flight is lost with it. */
         if(replay)stats_.jobsFailed+=rops_.failInflight(rops_.context);
-        loseLocked(cause,A830SRunning,cause,A830ReturnNotResponding);
+        loseLocked(cause,A830SRunning,cause,A830ReturnNotResponding,budgetOpensAt(begin));
         return A830ReturnNotResponding;
     }
     Progress progress={this,begin,&env_};
@@ -602,7 +613,7 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail,bool revive)
         }
     }
     power_->endRecovery(true,level,bus);
-    ++stats_.recoveries;
+    __atomic_fetch_add(&stats_.recoveries,1u,__ATOMIC_RELAXED);
     adreno830_status_add32(&adreno830_status.recoveries,1);
     const uint64_t end=env_.nowNs(env_.context);
     stats_.lastMs=uint32_t((end-begin)/NsPerMs);

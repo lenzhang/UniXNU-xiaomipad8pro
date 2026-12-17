@@ -681,6 +681,7 @@ IOReturn A830Smmu::grantAperture(unsigned cb)
 IOReturn A830Smmu::releaseAll() {return hit("A830Smmu::releaseAll");}
 IOReturn A830Smmu::restore() {return hit("A830Smmu::restore");}
 void A830Smmu::poll() {hit("A830Smmu::poll");}
+void A830Smmu::kickGpuPoll() {hit("A830Smmu::kickGpuPoll");}
 /* The fault ring as a test fills it: drained in order into the bottom half's sink. */
 static std::vector<A830SmmuFault> faultsToDrain;
 unsigned A830Smmu::drainFaults(void (*sink)(void *,const A830SmmuFault &),void *context)

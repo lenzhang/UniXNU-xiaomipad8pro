@@ -154,6 +154,7 @@ struct Adreno830Device {
     ArmSmmu4KIo smmu_raw;               /* pagani-gpu-trace: the io A830SmmuBindMmio bound, which smmu_io forwards to */
     A830Smmu smmu;
     void *smmu_fault_call;
+    void *smmu_poll_call;
     uint32_t fault_lines[2];            /* the bottom half's: A830SmmuFaultLine this boot, [1] the GPU's bank, [0] the others */
     bool smmu_claimed;
     NativeAdrenoGmuMemory gmu_memory;
@@ -1048,6 +1049,11 @@ void scmWait(void *,const void *event,uint32_t timeout_us) {os().wait(event,time
 void scmWake(void *,const void *event) {os().wake(event);}
 /* GPU registers by dword (NativeAdrenoRingIo, A830CpIo, NativeAdrenoTimeIo). */
 int dwordWrite(void *,uint32_t reg,uint32_t value) {return writeDword(reg,value)?0:1;}
+int ringWrite(void *cookie,uint32_t reg,uint32_t value)
+{
+    if(reg==A8XX_CP_RB_WPTR && g830.powerBound())g830.smmu.kickGpuPoll();
+    return dwordWrite(cookie,reg,value);
+}
 int dwordRead(void *,uint32_t reg,uint32_t *value) {return readDword(reg,value)?0:1;}
 int dwordBarrier(void *) {__asm__ volatile("dsb sy" ::: "memory");return 0;}
 int ahbFenceStatus(void *,int clear,uint32_t *status)
@@ -1112,6 +1118,20 @@ void hookGmuFault(void *,uint16_t reason,uint32_t info,uint32_t ao);
 uint64_t smmuNow(void *) {return nowUs();}
 void smmuDelay(void *,uint32_t us) {os().delay_us(us);}
 void smmuFaultNotify(void *) {if(g830.smmu_fault_call && os().call_enter)os().call_enter(g830.smmu_fault_call);}
+#ifndef ADRENO830_HOST_TEST
+void smmuSchedulePoll(void *,uint32_t delayUs)
+{
+    uint64_t deadline;
+    clock_interval_to_deadline(delayUs,NSEC_PER_USEC,&deadline);
+    thread_call_enter_delayed(static_cast<thread_call_t>(g830.smmu_poll_call),deadline);
+}
+void smmuPollWork(void *)
+{
+    const bool accessible=!g830.recovery.shutdownRequested() && g830.power_state.accessBegin(false);
+    g830.smmu.runGpuPoll(accessible);
+    if(accessible)g830.power_state.accessEnd(false);
+}
+#endif
 int smmuAperture(void *,uint32_t bank,int64_t *x0)
 {
     Sm8750SmcResult result={};
@@ -1202,6 +1222,17 @@ __attribute__((noinline)) void noteFaultDetail(const A830SmmuFault &fault,uint32
 void smmuFaultSink(void *,const A830SmmuFault &fault)
 {
     const bool gpu=fault.cb==g830.board->cb_gpu;
+    if(gpu && fault.terminated) {
+        A830SmmuFault reported=fault;
+#ifdef ADRENO830_MACOS
+        if(g830.powerBound() && g830.power_state.accessBegin(true)) {
+            reported.ucheKnown=readDword(A8XX_UCHE_CLIENT_PF,&reported.uche);
+            g830.power_state.accessEnd(true);
+        }
+#endif
+        native_adreno_note_page_fault(reported);
+        return;
+    }
 #ifdef ADRENO830_MACOS
     /* UniXNU-piano (2026-11-21): the GPU bank's first A830SmmuFaultLines faults of a boot on the console whatever the diagnostic mode
      * (FSYNR0/1 say read or write and which GPU client, the SID which stream), each followed by its detail lines. */
@@ -1785,6 +1816,10 @@ IOReturn stageSmmu(Adreno830Device *d,Adreno830Failure *f)
     A830SmmuConfig config={};
     config.io=&d->smmu_io;config.phys=b->smmu.phys;
     config.platform={nullptr,smmuNow,smmuDelay,spiAttach,spiDisable,spiEnable,smmuFaultNotify,smmuAperture,smmuFences};
+#ifndef ADRENO830_HOST_TEST
+    if(!d->smmu_poll_call && os().call_allocate)d->smmu_poll_call=os().call_allocate(smmuPollWork,nullptr);
+    if(d->smmu_poll_call)config.platform.schedule_gpu_poll=smmuSchedulePoll;
+#endif
     config.actlr=b->knobs.actlr;config.cb_gpu=b->cb_gpu;config.cb_gmu=b->cb_gmu;
     config.slot_gpu=b->slot_gpu;config.slot_lpac=b->slot_lpac;config.slot_gmu=b->slot_gmu;
     config.sid_gpu=b->sid_gpu;config.sid_lpac=b->sid_lpac;config.sid_gmu=b->sid_gmu;
@@ -1915,7 +1950,7 @@ IOReturn stageFirmware(Adreno830Device *d,Adreno830Failure *f)
     s.aux[3]=sqe|uint64_t(aqe)<<32;
     /* The ring and memptrs (cleared by the ring object), and a zero power-up list page (filled after the ZAP, 4.11 step 10). */
     adreno830_status_step(A830S4StepBuffers);
-    d->ring_io={nullptr,dwordWrite,dwordRead,dwordBarrier,nullptr,ahbFenceStatus,ringDelay};
+    d->ring_io={nullptr,ringWrite,dwordRead,dwordBarrier,nullptr,ahbFenceStatus,ringDelay};
     d->ring_cache={nullptr,nullptr,nullptr};
     d->clock={nullptr,clockNow,clockIdle};
     const NativeAdrenoGpuBuffer &ring=d->buffers[GpuBufferRing],&memptrs=d->buffers[GpuBufferMemptrs],&pwrup=d->buffers[GpuBufferPwrup];
@@ -2862,7 +2897,11 @@ void ropGate(void *,uint8_t gate,uint8_t cause)
         if(g830.recovery.replaying())native_adreno_recovery_begin_replay();
         else native_adreno_recovery_begin(A830FaultBlamesClient(cause));
     }
-    else if(gate==A830GateOpen) {native_adreno_recovery_end(true,cause,&g830.recovery.snapshot());traceRecoveryGate(gate);}
+    else if(gate==A830GateOpen) {
+        native_adreno_recovery_end(true,cause,&g830.recovery.snapshot());
+        if(g830.power_state.inFlight())g830.smmu.kickGpuPoll();
+        traceRecoveryGate(gate);
+    }
     else {native_adreno_recovery_end(false,cause,&g830.recovery.snapshot());traceRecoveryGate(gate);}
     if(gQualificationEnabled)qualLog("R3a gate=%u cause=%u ACK-level=%u bus=%u at-us=%llu elapsed-us=%llu sticky=%u",gate,cause,
         g830.power_state.votedLevel(),g830.power_state.votedBus(),nowUs(),nowUs()-gQualification.failedAt()/1000,
@@ -2876,6 +2915,12 @@ uint32_t ropPlan(void *,uint8_t cause,uint32_t *restart)
     return native_adreno_recovery_plan(A830FaultBlamesClient(cause),restart,g830.recovery.snapshot().clientExitFaultFence());
 }
 IOReturn ropReplay(void *,uint32_t *replayed) {return native_adreno_recovery_replay(replayed);}
+void ropRetryResult(void *,IOReturn result)
+{
+    char line[72];
+    snprintf(line,sizeof line,"LOST retry %s result=%#x",result==kIOReturnSuccess?"reopened":"failed",unsigned(result));
+    boot_progress_gpu_event(line);
+}
 void ropFenceSignal(void *) {g830.fence.wakeAll();}
 void ropIrqRestore(void *)
 {
@@ -2961,7 +3006,7 @@ void bindPower(Adreno830Device *d)
     d->recovery_ops={nullptr,ropFailInflight,ropGate,ropFenceSignal,ropIrqRestore,ropReadPipe,ropSnapshot,ropPlan,ropReplay,
                      ropQualificationLow,ropQualificationQuiesce,ropQualificationGxOff,ropQualificationStage,
                      [](void *) {return g830.submit.hasCancelledJobs();},[](void *) {return native_adreno_recovery_discard();},
-                     opRecoveryCxAccessible};
+                     opRecoveryCxAccessible,ropRetryResult};
     /* P0 by default (ARCHITECTURE 4.17): no slumber, no IFPC; the machine still owns the transitions the recovery runs.
      * pagani-gpu-slumber selects P1 (1: full collapse, 2: keeping CX), pagani-gpu-ifpc P2 and pagani-gpu-ahbto the CX_AHB
      * timeout detection of each GMU start (IMPLEMENTATION_PLAN M13 c, e, f). */
@@ -4429,15 +4474,17 @@ extern "C" size_t adreno830_gpu_state(char *out,size_t size)
     const A830DcvsStats &dcvs=g830.dcvs.stats();
     const auto *gpuBank=g830.powerBound()?g830.smmu.bankState(g830.board->cb_gpu):nullptr;
     const uint64_t smmuFaults=gpuBank?__atomic_load_n(&gpuBank->faults,__ATOMIC_RELAXED):0;
+    const uint64_t terminated=gpuBank?__atomic_load_n(&gpuBank->terminated,__ATOMIC_RELAXED):0;
     snprintf(out,size,"%s resumes=%u resume_lvl=%u hfi_dep=%s hfi_fallbacks=%u thermal_hold=%u hold_reason=%s "
              "faulted_zones=%02x missing_zones=%02x zone_episodes=%u zone_exclusions=%u zone_recoveries=%u "
-             "smmu_faults=%llu recover_events=%u pf_recovers=%u pf_charged_single=%u",
+             "smmu_faults=%llu recover_events=%u pf_recovers=%u pf_charged_single=%u faults_terminated=%llu recoveries=%u lost_events=%u",
              gGpuState[at][0]?gGpuState[at]:"none (the fullopp guard has not reported yet)",
              __atomic_load_n(&dcvs.resumes,__ATOMIC_RELAXED),__atomic_load_n(&dcvs.lastResumeLevel,__ATOMIC_RELAXED),
              dep==BootHfiLinux?"linux":dep==BootHfiKgsl?"kgsl":"none",fallbacks,unsigned(hold&1u),
              kThermalHoldNames[why<=6?why:0],unsigned(hold>>16)&255u,unsigned(hold>>24)&255u,unsigned(hold>>32),
              unsigned(uint32_t(zones)),unsigned(zones>>32),static_cast<unsigned long long>(smmuFaults),
-             g830.recovery.recoverEvents(),g830.recovery.pageFaultRecovers(),g830.recovery.pageFaultChargedSingle());
+             g830.recovery.recoverEvents(),g830.recovery.pageFaultRecovers(),g830.recovery.pageFaultChargedSingle(),
+             static_cast<unsigned long long>(terminated),g830.recovery.recoveries(),g830.recovery.lostEvents());
     return strlen(out);
 }
 /* gpu-nolatch: machdep.piano_gpu_limits' reader (the guard thread's last published line; read-only). */

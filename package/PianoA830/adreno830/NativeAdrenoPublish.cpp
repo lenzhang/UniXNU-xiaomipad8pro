@@ -485,6 +485,7 @@ struct NativeAdrenoSubmitRefusal {};
 #include "A830Fence.h"
 #include "A830PowerState.h"
 #include "A830Recovery.h"
+#include "A830Regs.h"
 #include "A830Smmu.h"
 #ifdef ADRENO830_MACOS
 #include "PianoGpuIdle.h"   /* UniXNU-piano: the mailbox server's pace (board/PianoGpuIdle.h) */
@@ -2362,40 +2363,24 @@ extern "C" void native_adreno_note_page_fault(const A830SmmuFault &fault)
 {
     const uint64_t far=fault.far;
     bool attributed=false;
-    char name[20]="nobody";
-    /* The window holding FAR is charged; the jobs in flight when the top half took the fault are only compared with it and counted
-     * (M14 P0, ARCHITECTURE 4.12.3). */
+    char name[20]="unknown";
     const bool published=__atomic_load_n(&g.published,__ATOMIC_ACQUIRE);
-    const unsigned at=NativeAdrenoFaultNote(published?g.windows:nullptr,published?g.submit:nullptr,far,fault.completed,fault.issued,
+    unsigned at=NativeAdrenoFaultNote(published?g.windows:nullptr,published?g.submit:nullptr,far,fault.completed,fault.issued,
         fault.sampled && !fault.polled,native_adreno_fault_attribution);
-    if(at<NativeAdrenoMaxClients) {
+    uint32_t context=0;
+    const bool fromWindow=at<NativeAdrenoMaxClients;
+    if(published) {
         IOLockLock(g.lock);
-        if(CoreBox *box=slotBox(at)) {
-            box->status.noteFault();attributed=true;strlcpy(name,box->name,sizeof name);
+        if(!fromWindow && fault.sampled &&
+           fault.recoveries==__atomic_load_n(&adreno830_status.recoveries,__ATOMIC_RELAXED))
+            context=g.submit->singleInFlightContext(fault.completed,fault.issued,at);
+        if(CoreBox *box=slotBox(at);box && (fromWindow || (context && box->core.context()==context))) {
+            context=box->core.context();
+            box->status.noteFault();
+            attributed=true;
+            strlcpy(name,box->name,sizeof name);
         }
         IOLockUnlock(g.lock);
-    } else if(published && fault.sampled && fault.completed!=fault.issued) {
-        struct FaultOwner {const A830SmmuFault &fault;unsigned farSlot;};
-        FaultOwner owner{fault,at};
-        if(adreno830_recovery_page_fault(far,fault.recoveries,&owner,[](void *context,const uint64_t (&ibs)[4],bool idleIbs) {
-            const auto &owner=*static_cast<FaultOwner *>(context);
-            unsigned slot=NativeAdrenoFaultIbSlot(g.windows,owner.farSlot,ibs);
-            if(!idleIbs && slot==NativeAdrenoMaxClients)return false;
-            char culprit[20]={};
-            IOLockLock(g.lock);
-            const uint32_t single=idleIbs?g.submit->singleInFlightContext(owner.fault.completed,owner.fault.issued,slot):0;
-            CoreBox *box=slotBox(slot);
-            const bool charged=box && (!idleIbs || (single && box->core.context()==single)) &&
-                g.submit->cancelFaultedContext(box->core.context(),owner.fault.completed,owner.fault.issued,box->status);
-            if(charged)strlcpy(culprit,box->name,sizeof culprit);
-            IOLockUnlock(g.lock);
-            if(charged) {
-                native_adreno_fault_stats[0]=native_adreno_fault_stats[0]+1;native_adreno_fault_stats[6]=slot;
-                IOLog("PianoA830: gpu page fault at %#llx: charged %s owner %s (slot %u)\n",
-                    (unsigned long long)owner.fault.far,idleIbs?"sole in-flight":"IB",culprit,slot);
-            }
-            return charged;
-        }))return;
     }
     if(attributed) {
         native_adreno_fault_stats[0]=native_adreno_fault_stats[0]+1;native_adreno_fault_stats[6]=at;
@@ -2404,6 +2389,23 @@ extern "C" void native_adreno_note_page_fault(const A830SmmuFault &fault)
         native_adreno_fault_stats[1]=native_adreno_fault_stats[1]+1;native_adreno_fault_stats[5]=uint32_t(far);
     }
 #ifdef ADRENO830_MACOS
+    if(fault.terminated) {
+        static uint64_t nextLogUs;
+        const uint64_t now=nowUs();
+        if(now>=nextLogUs) {
+            nextLogUs=now+1000000;
+            char line[A830SmmuFaultLineBytes],source[NativeAdrenoUcheClientBytes];
+            A830SmmuFaultLine(line,fault);
+            NativeAdrenoFaultDetail detail{};
+            detail.mid=uint8_t(fault.fsynr1&0xff);
+            detail.uche=fault.ucheKnown;
+            detail.uche_pf=fault.uche;
+            NativeAdrenoUcheClientText(source,detail);
+            IOLog("PianoA830: %s TERMINATE (%s) owner=%s ctx=%u slot=%u %s\n",line,
+                  fault.fsr&A830_SMMU_FSR_SS?"resume":"bank",name,context,at,source);
+        }
+        return;
+    }
     /* UniXNU-piano: the fault's address and whose window it is in, the first fault and then every decade (one key for every fault). */
     if(const uint32_t count=noteEvent("",EventFault,0)) {
         /* The jobs in flight against the window, so far (NativeAdrenoFaultNote's verdicts): alike / apart / undecided / polled. */

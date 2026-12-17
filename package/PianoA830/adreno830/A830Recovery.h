@@ -107,6 +107,7 @@ struct A830RecoveryOps {
     bool (*cancelledJobs)(void *context)=nullptr;
     IOReturn (*discardInflight)(void *context)=nullptr; // legacy mode, after reset and before reopen
     bool (*cxAccessible)(void *context)=nullptr;       // hardware preflight for CX-aperture access
+    void (*retryResult)(void *context,IOReturn result)=nullptr;
 };
 
 struct A830RecoveryConfig {
@@ -154,7 +155,7 @@ public:
     bool qualificationLowConfirmed() const {return qualificationSafeLow();}
     /* Service thread: run the pending recovery, if any. */
     IOReturn runPending();
-    /* Service thread: restart after ReviveDelayNs of loss. Returns true when an attempt ran. */
+    /* Service thread: retry when the budget reopens, or one window after a failed restart. */
     bool reviveTick(uint64_t now);
     static constexpr uint64_t ReviveDelayNs=60000000000ull;
     /* Thread context, without client or publish locks. The caller has stopped admission to the closed context. */
@@ -162,6 +163,8 @@ public:
     /* Thread context. If the callback cancels the identified context, reset and replay the other jobs. */
     bool recoverPageFault(uint64_t far,uint32_t recoveries,void *context,A830PageFaultContain contain);
     uint32_t recoverEvents() const {return __atomic_load_n(&recoverEvents_,__ATOMIC_RELAXED);}
+    uint32_t recoveries() const {return __atomic_load_n(&stats_.recoveries,__ATOMIC_RELAXED);}
+    uint32_t lostEvents() const {return __atomic_load_n(&lostEvents_,__ATOMIC_RELAXED);}
     uint32_t pageFaultRecovers() const {return __atomic_load_n(&pageFaultRecovers_,__ATOMIC_RELAXED);}
     uint32_t pageFaultChargedSingle() const {return __atomic_load_n(&pageFaultChargedSingle_,__ATOMIC_RELAXED);}
     /* Synchronous recovery of `cause` (takes the power mutex). */
@@ -216,7 +219,8 @@ private:
     IOReturn strictOff(bool provenAsleep,bool *forceOffAttempted=nullptr);
     bool cxAccessible() const {return power_->cxOn() && (!rops_.cxAccessible || rops_.cxAccessible(rops_.context));}
     void minimalSnapshot(uint8_t cause,uint64_t detail);
-    void loseLocked(uint8_t cause,uint8_t stage,uint16_t step,IOReturn result);
+    void loseLocked(uint8_t cause,uint8_t stage,uint16_t step,IOReturn result,uint64_t budgetOpens=0);
+    uint64_t budgetOpensAt(uint64_t now) const;
     bool allowed(uint64_t now);
     uint32_t rd(uint8_t window,uint32_t offset) const {return io_.read32(io_.context,window,offset);}
     void wr(uint8_t window,uint32_t offset,uint32_t value) const {io_.write32(io_.context,window,offset,value);}
@@ -233,7 +237,7 @@ private:
     uint8_t pendingCause_=A830FaultNone;
     uint64_t pendingDetail_=0;
     bool lost_=false,running_=false,initialized_=false,replaying_=false;
-    uint64_t lostAtNs_=0;   /* under the power mutex */
+    uint64_t retryAtNs_=0;   /* under the power mutex */
     bool clientReviveTried_=false;
     bool qualification_=false,qualificationClosed_=false,qualificationR3b_=false,daily_=false;
     bool strictMode() const {return qualificationR3b_ && !daily_;}
@@ -245,7 +249,7 @@ private:
     bool qualificationSafeLow_=false;
     void (*unsafe_)(void *,A830ExitOrigin)=nullptr;
     void *unsafeContext_=nullptr;
-    uint64_t history_[4]={};            /* start times of the recent recoveries */
+    uint64_t history_[4]={};            /* expiry times of the recent recovery charges */
     /* watchdog */
     uint64_t wdLastProgress_=0;
     uint32_t wdFence_=0,wdRptr_=0,wdIb1Rem_=0;
@@ -254,7 +258,7 @@ private:
     bool wdBvValid_=false;
     bool shutdown_=false;
     bool wdArmed_=false;
-    uint32_t recoverEvents_=0,pageFaultRecovers_=0,pageFaultChargedSingle_=0;
+    uint32_t recoverEvents_=0,lostEvents_=0,pageFaultRecovers_=0,pageFaultChargedSingle_=0;
 };
 
 extern "C" {

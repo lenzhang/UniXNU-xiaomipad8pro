@@ -183,6 +183,7 @@ class NativeAdrenoSubmit final {
     /* The client range of the latest NativeAdrenoSubmitHistory fences this object issued, at fence % NativeAdrenoSubmitHistory:
      * fence | range << 32 | 1 << 63 (0: none). Written and read under the Ring lock; kept across completion and recovery. */
     uint64_t history_[NativeAdrenoSubmitHistory]{};
+    uint32_t history_context_[NativeAdrenoSubmitHistory]{};
     /* The unlocked bodies; every public method takes the Ring lock around one of them. */
     Job *findLocked(uint32_t fence);
     Job *slotLocked(uint32_t range);

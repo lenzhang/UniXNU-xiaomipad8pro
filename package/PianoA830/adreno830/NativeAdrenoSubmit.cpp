@@ -385,6 +385,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
     if(hold) {hold_ranges_=0;held_fence_=value;++stats_.holds;}
     /* Whose job this fence is, for a page fault's attribution (rangesInFlight): kept after the job retires. */
     history_[value%NativeAdrenoSubmitHistory]=uint64_t(value)|uint64_t(range)<<32|uint64_t(1)<<63;
+    history_context_[value%NativeAdrenoSubmitHistory]=context;
     for(size_t i=0;i<handle_count;++i) {
         job->handles[i]=handles[i];
         /* The fence of the buffer's last use, for the VM's idle check before an unmap (the job's reference covers it until then). */
@@ -527,15 +528,19 @@ uint32_t NativeAdrenoSubmit::singleInFlightContext(uint32_t completed,uint32_t i
     NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
     if(!attached_ || !atOrAfter(issued,completed))return 0;
     const uint32_t count=NativeAdrenoFenceDistance(completed,issued);
-    uint32_t context=0,found=0;
-    for(const auto &job:jobs_) {
-        if(!job.active || !job.fence || atOrAfter(completed,job.fence) || !atOrAfter(issued,job.fence))continue;
-        if(found && job.context!=context)return 0;
-        context=job.context;
-        range=job.queue/NativeAdrenoSubmitRangeQueues;
-        ++found;
+    if(!count || count>NativeAdrenoSubmitHistory)return 0;
+    uint32_t context=0,fence=completed;
+    for(uint32_t i=0;i<count;++i) {
+        fence=NativeAdrenoNextFence(fence);
+        const unsigned index=fence%NativeAdrenoSubmitHistory;
+        const uint64_t entry=history_[index];
+        if(!(entry>>63) || uint32_t(entry)!=fence)return 0;
+        const uint32_t owner=history_context_[index];
+        if(!owner || (i && owner!=context))return 0;
+        context=owner;
+        range=uint32_t(entry>>32)&(NativeAdrenoSubmitRanges-1);
     }
-    return found==count?context:0;
+    return context;
 }
 IOReturn NativeAdrenoSubmit::halt(NativeAdrenoRangeMask *ranges_in_flight,uint32_t *oldest_range)
 {

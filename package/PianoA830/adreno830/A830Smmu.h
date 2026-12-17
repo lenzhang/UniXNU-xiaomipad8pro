@@ -19,7 +19,7 @@
  *
  * Profiles (A830Profile.h, read once by init()):
  *  - annibale (default): what the REDMI K90 port proved on the same SoC (kernel-sequences 7.4-7.6, section 14 rows 9, 11, 12,
- *    13). Both banks get SCTLR 0x27 (no CFIE, HUPCF or ASIDPNE), TCR 0x00803519 (T0SZ 25, EPD1, no TTBR1 walk fields),
+ *    13). GPU SCTLR is 0x127 (HUPCF), GMU SCTLR is 0x27, and neither enables CFIE or ASIDPNE. TCR 0x00803519 (T0SZ 25, EPD1),
  *    TTBR1 0 and MAIR0 0xF404FF44; ACTLR is written on the GPU bank only; every TLB invalidation is a 32-bit TLBIASID of
  *    the bank's ASID followed by TLBSYNC (also for the VM's transactions, see tableIo); sACR is never written and sGFSR
  *    never written back; 710/712 are not attached (poll() reads the FSRs). The ASID stays CB + 1 (row 11).
@@ -80,6 +80,9 @@ struct A830SmmuFault {
     uint8_t cb;
     uint8_t polled;                   /* 1: found by poll(), not by the interrupt */
     uint8_t sampled;                  /* 1: platform.fences supplied the ring's fences at discovery */
+    bool terminated;                 /* GPU fault acknowledged, including RESUME if stalled */
+    bool ucheKnown;
+    uint32_t uche;
     uint32_t completed,issued;        /* completed fence and last one issued at the IRQ or poll */
     uint32_t recoveries;              /* recovery count before sampling the fences */
 };
@@ -146,6 +149,7 @@ struct A830SmmuPlatform {
     /* Optional (M14 P0): the ring's completed fence (memptrs + 4) and the last fence issued, read lock-free at the top of contextIrq,
      * so the bottom half can name the jobs that were in flight at the fault. Interrupt context: loads only. Null: faults carry none. */
     void (*fences)(void *cookie,uint32_t *completed,uint32_t *issued);
+    void (*schedule_gpu_poll)(void *cookie,uint32_t delay_us)=nullptr;
 };
 struct A830SmmuConfig {
     const ArmSmmu4KIo *io;            /* the whole 0x40000-byte window */
@@ -162,16 +166,18 @@ struct A830SmmuConfig {
 class A830Smmu final {
 public:
     enum : unsigned {MaxBanks=8,MaxStreams=8,StormLimit=64,SyncSpin=10,SyncBudgetUs=10000,SyncBackoffMaxUs=1024};
+    static constexpr uint32_t GpuPollUs=5000;
     struct Bank {                     /* one context bank this driver owns; the interrupt context of contextIrq */
         A830Smmu *owner;
         uint32_t intid;
         uint8_t cb;
         bool reset,programmed,enabled,irq_attached,irq_off;
         bool actlr_written;           /* false: the annibale profile left this bank's ACTLR as found (read, recorded) */
+        bool polling;
         uint32_t no_progress,irq_readback;
         uint32_t actlr,actlr_read,fsr_boot;
         ArmSmmu4KContextImage image;  /* what programContext wrote (TTBR1/TCR included) */
-        uint64_t irqs,faults;
+        uint64_t irqs,faults,terminated;
     };
 private:
     A830SmmuConfig config_{};
@@ -187,6 +193,7 @@ private:
     A830SmmuFault faults_[A830SmmuFaultRing]{};
     uint32_t fault_seq_[A830SmmuFaultRing]{};   /* index + 1 once faults_[index % ring] is written (lock-free ring) */
     uint32_t fault_head_=0,fault_tail_=0,fault_lost_=0;
+    uint64_t gpu_poll_=0;             /* bit 32: armed, low word: completed fence before the doorbell */
     mutable uint32_t writes_=0;
     /* The TLB sync budget of the VMs' transactions, per bank (the GMU and GPU VMs may synchronize at the same time). */
     uint64_t sync_started_us_[MaxBanks]{};
@@ -216,6 +223,9 @@ private:
     IOReturn tlbSyncAt(uint32_t cb_offset);
     IOReturn stopBank(unsigned cb);
     void recordFault(Bank &bank,uint32_t fsr,bool polled,bool sampled,uint32_t completed,uint32_t issued,uint32_t recoveries);
+    bool acknowledgeFault(uint32_t offset,uint32_t fsr);
+    void armGpuPoll(uint32_t completed);
+    void pollBank(Bank &bank,const uint32_t *firstCompleted=nullptr);
     bool pushFault(const A830SmmuFault &fault);
     void noteSticky(unsigned cb,uint32_t fsr);
     void stormGuard(Bank &bank,bool progress);
@@ -295,6 +305,10 @@ public:
     /* Once a second from the DCVS thread while 710/712 are not wired or were turned off (always, in the annibale profile):
      * CB0/CB2 FSR read, recorded and written back; sGFSR as globalIrq (never on the submit path). */
     void poll();
+    /* Called before the WPTR doorbell and after reopening with replayed work. Coalesces into one delayed call. */
+    void kickGpuPoll();
+    /* A final pass covers jobs that finished since the doorbell. Only outstanding work rearms the call. */
+    void runGpuPoll(bool accessible);
     /* The S6 start check (ARCHITECTURE 4.9, A830CpSmmu): the gate is the LPAC route reading back translate-to-CB0
      * ((S2CR & 0x030303FF) == 0x300 | cb); *readback receives that S2CR. */
     IOReturn lpacRouted(uint32_t *readback);
