@@ -17,12 +17,15 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <sys/time.h>
+#include <thread>
 #include <unistd.h>
 
 using namespace piano::a830;
@@ -535,4 +538,203 @@ void descriptor_trace(std::span<const uint8_t> library)
     std::filesystem::remove(trigger);
     std::filesystem::remove(out);
     std::filesystem::remove(dir);
+}
+
+void async_retire_verifier(std::span<const uint8_t> library)
+{
+    auto has_violation = [](const std::vector<test::RetireViolation>& list,
+                            std::string_view kind, std::string_view reason) {
+        return std::ranges::any_of(list, [&](const test::RetireViolation& v) {
+            return (kind.empty() || v.kind == kind) && (reason.empty() || v.reason == reason);
+        });
+    };
+
+    piano::a830::detail::MockLayout tex_layout;
+    tex_layout.key = {0, 0, 0, piano::a830::detail::MockStage::fragment, 1, 1};
+    tex_layout.sentinel = false;
+    tex_layout.kinds = {1, 3}; // sampled texture + sampler
+
+    piano::a830::detail::MockOptions opts;
+    opts.poison_on_reuse = true;
+    opts.layouts = {tex_layout};
+    auto transport = std::make_shared<test::GraphicsMock>(true, std::move(opts));
+    transport->set_deferred_retire(4);
+    DirectRenderEngine engine(transport, render_aperture);
+    const auto pipe = engine.create_render_pipeline(pipeline(library, "quad_vs", "textured_fs",
+                                                             rop::PixelFormat::BGRA8Unorm));
+    const auto target = engine.allocate(64 * 32 * 4);
+    const auto verts = buffer(engine, quad);
+    const auto tex_layout_spec = tex::TextureLayout::create({.width = 16, .height = 4});
+
+    auto encode_textured = [&](const RenderBuffer& pixels, const RenderBuffer& tint) {
+        RenderPass pass{.width = 64, .height = 32, .mode = Mode::Sysmem, .latency_sensitive = true};
+        pass.colors[0] = color(target, 64 * 4);
+        RenderEncoder encoder(pass);
+        encoder.set_pipeline(pipe);
+        encoder.vertex().buffers[0] = {verts};
+        encoder.fragment().textures[0] = SampledTexture{{pixels}, tex_layout_spec, {}};
+        encoder.fragment().samplers[0] = tex::SamplerSpec{};
+        encoder.fragment().buffers[4] = {tint};
+        encoder.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+        return engine.encode(encoder);
+    };
+
+    // 1. Clean 4-deep deferred pipeline: 4 submissions in flight simultaneously while CPU encodes.
+    {
+        std::deque<RenderCommands> held;
+        std::vector<RenderBuffer> textures, tints;
+        for (unsigned i = 0; i < 4; ++i) {
+            auto pixels = engine.allocate(tex_layout_spec.size_bytes());
+            std::memset(pixels.contents().data(), int(0x20 + i), pixels.size());
+            auto tint = buffer(engine, std::array{1.f, float(i) * 0.25f, 0.5f, 1.f});
+            auto cmds = encode_textured(pixels, tint);
+            require(engine.submit(cmds) != 0, "deferred submit accepted");
+            held.push_back(std::move(cmds));
+            textures.push_back(std::move(pixels));
+            tints.push_back(std::move(tint));
+        }
+        require(transport->in_flight_count() == 4 && transport->stats().retired == 0,
+                "all four submissions remain in flight before deferred retirement");
+        std::vector<test::RetireViolation> violations;
+        require(transport->retire_all(&violations) == 4 && violations.empty(),
+                "clean four-deep deferred pipeline retires with zero violations");
+        held.clear();
+    }
+
+    // 2. Mutation: post-submit descriptor heap overwrite with pad FAR 0x000101003f3f8000.
+    {
+        auto pixels = engine.allocate(tex_layout_spec.size_bytes());
+        std::memset(pixels.contents().data(), 0x33, pixels.size());
+        auto tint = buffer(engine, std::array{1.f, 0.5f, 0.25f, 1.f});
+        auto cmds = encode_textured(pixels, tint);
+        const uint32_t fence = uint32_t(engine.submit(cmds));
+        const auto heap_iova = transport->in_flight_range_iova(fence, "descriptor-heap");
+        require(heap_iova.has_value(), "in-flight submission captured fragment descriptor heap");
+        std::array<uint32_t, 2> bad_base{0x3f3f8000u, 0x00010100u};
+        require(transport->write_live_iova_for_test(*heap_iova, std::as_bytes(std::span(bad_base))),
+                "mutate live descriptor heap after submit");
+        std::vector<test::RetireViolation> violations;
+        require(transport->retire_fence(fence, &violations), "retire mutated descriptor submission");
+        require(has_violation(violations, "descriptor-heap", "bytes-modified") &&
+                has_violation(violations, "descriptor-slot", "descriptor-words-modified") &&
+                has_violation(violations, "descriptor-slot", "invalid-at-retire"),
+                "retire-time verifier catches post-submit descriptor overwrite");
+    }
+
+    // 3. Mutation: post-submit UBO overwrite.
+    {
+        auto pixels = engine.allocate(tex_layout_spec.size_bytes());
+        auto tint = buffer(engine, std::array{1.f, 1.f, 1.f, 1.f});
+        auto cmds = encode_textured(pixels, tint);
+        const uint32_t fence = uint32_t(engine.submit(cmds));
+        const auto ubo_iova = transport->in_flight_range_iova(fence, "ubo");
+        require(ubo_iova.has_value(), "in-flight submission captured UBO upload");
+        const uint32_t poison = 0xdeadbeefu;
+        require(transport->write_live_iova_for_test(*ubo_iova, std::as_bytes(std::span(&poison, 1))),
+                "mutate live UBO after submit");
+        std::vector<test::RetireViolation> violations;
+        require(transport->retire_fence(fence, &violations), "retire mutated UBO submission");
+        require(has_violation(violations, "ubo", "bytes-modified"),
+                "retire-time verifier catches post-submit UBO overwrite");
+    }
+
+    // 4. Mutation: post-submit read-only argument buffer (ubo-buffer) and sampled texture overwrite.
+    {
+        auto pixels = engine.allocate(tex_layout_spec.size_bytes());
+        std::memset(pixels.contents().data(), 0x44, pixels.size());
+        auto tint = buffer(engine, std::array{1.f, 0.25f, 0.5f, 1.f});
+        auto cmds = encode_textured(pixels, tint);
+        const uint32_t fence = uint32_t(engine.submit(cmds));
+        const std::array<float, 4> next_tint{0.f, 0.f, 0.f, 0.f};
+        std::memcpy(tint.contents().data(), next_tint.data(), sizeof(next_tint));
+        pixels.contents()[0] = std::byte{0x99};
+        std::vector<test::RetireViolation> violations;
+        require(transport->retire_fence(fence, &violations), "retire mutated buffer/texture submission");
+        require(has_violation(violations, "ubo-buffer", "bytes-modified") &&
+                has_violation(violations, "descriptor-texture-data", "bytes-modified"),
+                "retire-time verifier catches post-submit argument buffer and texture overwrites");
+    }
+
+    // 5. Mutation: premature BO free + IOVA reuse while submission is in flight (no UAF).
+    {
+        uint32_t fence = 0;
+        {
+            auto pixels = engine.allocate(tex_layout_spec.size_bytes());
+            auto tint = buffer(engine, std::array{0.5f, 0.5f, 0.5f, 1.f});
+            auto cmds = encode_textured(pixels, tint);
+            fence = uint32_t(engine.submit(cmds));
+        } // Drop commands, pixels and tint while mock submission is still in flight.
+        auto reuse_pixels = engine.allocate(tex_layout_spec.size_bytes());
+        auto reuse_tint = buffer(engine, std::array{0.1f, 0.2f, 0.3f, 1.f});
+        auto reuse_cmds = encode_textured(reuse_pixels, reuse_tint);
+        std::vector<test::RetireViolation> violations;
+        require(transport->retire_fence(fence, &violations), "retire prematurely freed submission");
+        require(has_violation(violations, "bo", "unmapped-or-freed") &&
+                has_violation(violations, "bo", "iova-reused"),
+                "retire-time verifier catches premature BO free and IOVA reuse without crashing");
+    }
+
+    // 6. Mutation: post-submit heap-range release and aliasing reuse.
+    {
+        auto heap_bo = engine.allocate(65536);
+        auto lease = std::make_shared<int>(1);
+        auto sub_a = heap_bo.suballocate(0, tex_layout_spec.size_bytes(), lease);
+        std::memset(sub_a.contents().data(), 0x55, sub_a.size());
+        const uint64_t res_a = transport->track_heap_reservation(sub_a.gpu_address(), sub_a.size(), "tex_a");
+        auto tint = buffer(engine, std::array{1.f, 1.f, 1.f, 1.f});
+        auto cmds = encode_textured(sub_a, tint);
+        const uint32_t fence = uint32_t(engine.submit(cmds));
+        transport->release_heap_reservation(res_a, "test:makeAliasable");
+        const uint64_t res_b = transport->track_heap_reservation(sub_a.gpu_address(), sub_a.size(), "tex_b");
+        std::vector<test::RetireViolation> violations;
+        require(transport->retire_fence(fence, &violations), "retire aliased heap submission");
+        require(has_violation(violations, "descriptor-texture-data", "heap-range-released") &&
+                has_violation(violations, "descriptor-texture-data", "heap-range-reused"),
+                "retire-time verifier catches heap-range release and aliasing reuse while in flight");
+        transport->release_heap_reservation(res_b, "test:cleanup");
+        transport->untrack_heap_reservations();
+    }
+
+    // 7. True concurrent held-fence test: Worker Thread A blocks inside
+    // DirectRenderEngine::submit -> WaitFence (Device::pending live), while
+    // Thread B encodes subsequent frames on the same engine.
+    {
+        transport->set_deferred_retire(0);
+        transport->clear_violations();
+        transport->set_hold_fences(true);
+        auto pixels = engine.allocate(tex_layout_spec.size_bytes());
+        std::memset(pixels.contents().data(), 0x66, pixels.size());
+        auto tint = buffer(engine, std::array{1.f, 1.f, 1.f, 1.f});
+        auto first = encode_textured(pixels, tint);
+        uint64_t submitted_fence = 0;
+        std::string worker_error;
+        std::thread worker([&] {
+            try {
+                submitted_fence = engine.submit(first);
+            } catch (const std::exception& e) {
+                worker_error = e.what();
+            }
+        });
+        require(transport->wait_for_held_fence(5000), "worker reached held WaitFence");
+        // While Thread A is blocked in WaitFence, Thread B encodes three more frames.
+        std::vector<RenderCommands> encoded;
+        for (unsigned i = 0; i < 3; ++i) {
+            auto next_pixels = engine.allocate(tex_layout_spec.size_bytes());
+            std::memset(next_pixels.contents().data(), int(0x70 + i), next_pixels.size());
+            auto next_tint = buffer(engine, std::array{0.5f, float(i), 0.25f, 1.f});
+            encoded.push_back(encode_textured(next_pixels, next_tint));
+        }
+        transport->release_next_fence();
+        worker.join();
+        transport->set_hold_fences(false);
+        require(worker_error.empty() && submitted_fence != 0, "held-fence worker retired cleanly");
+        require(transport->violations().empty(),
+                "concurrent encode during held DirectRenderEngine::submit has zero retire violations");
+        for (const auto& cmd : encoded)
+            require(engine.submit(cmd) != 0, "follow-up encoded passes submit cleanly");
+        require(transport->violations().empty(), "follow-up passes retire with zero violations");
+    }
+
+    std::cout << "Async retire verifier: clean 4-deep pipeline, 5 post-submit mutation classes, "
+                 "and concurrent held-fence encode all verified\n";
 }
