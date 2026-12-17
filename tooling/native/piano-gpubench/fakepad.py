@@ -38,7 +38,7 @@ CACHE_LATE_S = 4.0   # cache-late: the cache step's purge comes this long after 
 BASE = {"variant": "good", "quiet_s": 4.0, "held": 0, "held_max": 0, "alloc_out": "", "wire_out": "", "activity": 0.0,
         "volatile": 0, "purged": 0, "parked": False, "parked_at": 0.0, "last_purge": 0.0, "level": 0, "changes": 0,
         "shortages": 0, "passes": 0, "calls": 0, "refused_memory": 0, "refused_iova": 0, "boalloc_fails": 0, "wire": 0,
-        "shortage_at": 128 * MB, "levels": [], "events": [], "cache_due": 0.0, "hogs": {}, "tex_purges": 0, "callfailed_at": "",
+        "shortage_at": 128 * MB, "levels": [], "events": [], "cache_due": 0.0, "parked_seen": False, "hogs": {}, "tex_purges": 0, "callfailed_at": "",
         "ws": "4242", "ws_reads": 0, "log_ok": True, "peak": 0}
 
 
@@ -156,12 +156,13 @@ def level_due(s):
             s["calls"] += 3
             s["parked"], s["parked_at"] = True, now   # the warning level parks a connection quiet for a second
             if is_(s, "cache-late"):
-                s["cache_due"] = now + CACHE_LATE_S
+                if not s["cache_due"]:
+                    s["cache_due"] = now + CACHE_LATE_S
             else:   # purge-on-release: the desktop's BO now, the texture when the level is 0 again
                 purge(s, texture=not is_(s, "purge-on-release"))
         elif was >= 1 and is_(s, "purge-on-release"):
             purge(s)
-    if s["cache_due"] and now >= s["cache_due"]:
+    if s["cache_due"] and now >= s["cache_due"] and s.get("parked_seen"):
         s["cache_due"] = 0.0
         if not is_(s, "no-reclaimed"):
             purge(s)
@@ -202,6 +203,8 @@ def sysctl_value(s, name):
         if is_(s, "no-ledger"):
             return None
         f = figures(s)
+        if s["level"] >= 1 and f["parked"] > 0:
+            s["parked_seen"] = True
         arena = 0 if (s["level"] >= 1 or s["shortages"]) else 684 * MB   # the video arena: the CACHE step hands it back
         row = ("client=%s reserved-va=0 backed=%d active=%d parked=%d volatile=%d held=0 tables=0 contiguous=0 peak-active=%d "
                "refused-iova=%d refused-memory=%d reclaimed=%d top=%s:%d")
@@ -321,20 +324,21 @@ def do_anonhog(s, argv):
         print("ANONHOG start pid=%d cap_bytes=%d step_bytes=%d hold_seconds=%d max_seconds=%d pagesize=4096"
               % (os.getpid(), cap, step, int(hold_s), max_s), flush=True)
         while held < cap and not flags["usr1"] and not left():
-            t0 = time.time()
+            t0 = time.monotonic()
             want, done = min(step, cap - held), 0
-            for i in range(1, 21):   # a step in twenty slices: the tool stops within a page of a signal
-                if flags["usr1"] or left():
-                    break
-                time.sleep(HOG_STEP_S / 20)
-                done = want * i // 20
+            while done < want and not flags["usr1"] and not left():   # wall-clock paced slices: stops within a slice of a signal
+                rem = HOG_STEP_S - (time.monotonic() - t0)
+                if rem > 0:
+                    time.sleep(min(HOG_STEP_S / 20, rem))
+                frac = min(1.0, (time.monotonic() - t0) / HOG_STEP_S)
+                done = want if frac >= 1.0 else int(want * frac)
                 hold(held + done)
             held += done
             hold(held)
             if flags["usr1"] or left():
                 break
             k += 1
-            print("ANONHOG step=%d bytes=%d ms=%d step_ms=%d" % (k, held, ms(), int((time.time() - t0) * 1000)), flush=True)
+            print("ANONHOG step=%d bytes=%d ms=%d step_ms=%d" % (k, held, ms(), int((time.monotonic() - t0) * 1000)), flush=True)
         orphaned = not blind and os.getppid() != parent
         if not left():   # SIGUSR1 during the climb, or the cap: the hold
             print("ANONHOG %s bytes=%d ms=%d hold_seconds=%d" % ("usr1" if flags["usr1"] else "cap", held, ms(), int(hold_s)),
@@ -439,7 +443,7 @@ def climb(s, argv, o, seen):
         k += 1
         want = min(step, top - held)
         if refused and held >= 2 * GIB:
-            update(both(bump("refused_memory"), bump("boalloc_fails")))
+            update(both(both(bump("refused_memory"), bump("boalloc_fails")), activity()))
             o.put("GPUBENCH_ALLOC_STEP step=%d step_bytes=%d held_bytes=%d chunks=0 alloc=refused why=\"nil\" alloc_ms=0.1 touch=ok ms=1.0"
                   % (k, want, held))
             break

@@ -35,11 +35,13 @@ RUNNER = os.path.normpath(os.path.join(HERE, '..', 'mem-headroom-run.sh'))
 BUILD = os.path.join(HERE, 'build.sh')
 GIB = 1 << 30
 SHIMS = ('sysctl', 'vm_stat', 'pgrep', 'log', 'piano-gpubench', 'piano-anonhog')
-# The fake kernel parks a connection 8 s after its last call at the normal level (the real one 10 s; --quiet-s 11 is longer than
-# the rule): the runner writes the working set every 3 s of the climb, so nothing is parked before the level. The fake hog's step
-# is 128 MiB a second and each stage of the climb has --level-s 20: the first reading of level 1 comes while the first hog holds
-# under the critical threshold (1024 MiB is warning, 2048 MiB critical in the fake).
-FAST = ['--quiet-s', '11', '--level-s', '20', '--purgeable-s', '8', '--ledger-wait', '0.3', '--step-delay', '0.5', '--wire-max-gb', '0.25',
+# The fake kernel parks a connection 10 s after its last call at the normal level (matching the real kernel; --quiet-s 14 is
+# longer than the rule): the runner writes the working set every 3 s of the climb, so nothing is parked before the level. The
+# step delay is 3 s (the runner's own default) so SIGUSR1 for the hold always lands before the next step under host load. The
+# fake hog's step is 128 MiB a second and each stage of the climb has --level-s 45 (enough headroom for the 16-step jump to
+# critical and for the 6 s warn dwell plus the second hog's climb under host load): the first reading of level 1 comes while the
+# first hog holds under the critical threshold (1024 MiB is warning, 2048 MiB critical in the fake).
+FAST = ['--quiet-s', '14', '--level-s', '45', '--purgeable-s', '8', '--ledger-wait', '0.3', '--step-delay', '3', '--wire-max-gb', '0.25',
         '--hog-step-mib', '128']
 GOOD = ['--max-gb', '4', '--target-gb', '2', '--hold-at-gb', '2']
 EVERY_DEFECT = ('no-park,no-background,no-reclaimed,level-stuck,purge-stuck,callfailed,no-shortage,wired-stays,ws-restart')
@@ -51,7 +53,7 @@ SAMPLES = ['idle', 'step-1', 'step-2', 'step-3', 'step-4', 'climb-hold', 'climb-
 
 
 class Pad:
-    def __init__(self, variant, quiet=8.0, alloc_out='', wire_out=''):
+    def __init__(self, variant, quiet=10.0, alloc_out='', wire_out=''):
         self.root = tempfile.mkdtemp(prefix='headroom-pad-')
         self.shim = os.path.join(self.root, 'shim')
         os.mkdir(self.shim)
@@ -324,11 +326,11 @@ def case_deadlock():
           and pad.cleared())
     return ok, 'rc=%d %s' % (r.returncode, line[:150])
 
-def killed_harness(pad, cleared=75):
+def killed_harness(pad, cleared=90):
     """The harness runs until its first hog holds a byte, then it is SIGKILLed (as a jetsam kill would end it): what is left of
     the pad must go by the tools' own rules and the session's timers. (ok, how the hog ended, the hog's ms at its end)"""
     proc = subprocess.Popen(['bash', RUNNER, '--bin', pad.bin, '--out', pad.out, '--anonhog', pad.hog] + fast('4') + GOOD
-                            + ['--budget-s', '40'],
+                            + ['--budget-s', '70'],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=pad.env())
     try:
         hog = False
@@ -411,9 +413,9 @@ def real_cli():
 
 def case_real(bin_):
     out = tempfile.mkdtemp(prefix='headroom-real-')
-    pad = Pad('good', quiet=5.0, alloc_out=os.path.join(out, 'allocator.txt'), wire_out=os.path.join(out, 'wire.txt'))
-    args = (['--step-gb', '0.25', '--max-gb', '1', '--target-gb', '0.5', '--hold-at-gb', '0.5', '--quiet-s', '8',
-             '--level-s', '20', '--purgeable-s', '6', '--wire-max-gb', '0.25', '--ledger-wait', '0.5', '--step-delay', '1',
+    pad = Pad('good', quiet=10.0, alloc_out=os.path.join(out, 'allocator.txt'), wire_out=os.path.join(out, 'wire.txt'))
+    args = (['--step-gb', '0.25', '--max-gb', '1', '--target-gb', '0.5', '--hold-at-gb', '0.5', '--quiet-s', '14',
+             '--level-s', '45', '--purgeable-s', '6', '--wire-max-gb', '0.25', '--ledger-wait', '0.5', '--step-delay', '3',
              '--hog-step-mib', '256'])
     r = subprocess.run(['bash', RUNNER, '--bin', bin_, '--out', out, '--anonhog', pad.hog] + args, capture_output=True, text=True,
                        timeout=600, env=pad.env())   # the real binary writes into `out`: the fake reads its files from there
