@@ -273,14 +273,14 @@ DIRECT_DYLIBS[54] = '83a98cff99686cdc22d148e3e051b094bdea240118a37bd2de40946dd47
 # Step 3.6.55 (2026-12-17, "RC1b"): RC1 + the heap-series GPU-content aliasing fix (Direct dylib only). RC1's audited KC batch
 # is reused (KC map 55 -> 54, kc_source claude/rc1 5ab4240f7) for pad2 over its installed Step 3.6.54 (table 55 -> 54, --step54)
 # and pad1 over its installed Step 3.6.51 (--predecessor-step 51 --step51).
-DIRECT_SOURCE_55 = 'PENDING'
-UNIFIED_EXECUTABLES[55] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[55] = 'PENDING'
+DIRECT_SOURCE_55 = 'ae4d62217289ce7db6922615a633a9ee461f813b'
+UNIFIED_EXECUTABLES[55] = {'pure-direct': 'f3e14177d3f15eee18b91cbfdfb9052d6a10c1b56db04306d3670efc8d4de710'}
+DIRECT_DYLIBS[55] = '83a98cff99686cdc22d148e3e051b094bdea240118a37bd2de40946dd47a7b8e'
 # Step 3.6.56 (2026-12-17, "RC1b + RC1A KCs"): the Step 3.6.55 userland with RC1A's own audited KC batch (RC1 + the PianoAne
 # kext, kc_source 592ae7b71, KC map 56 -> 56), same predecessors as Step 3.6.55.
-DIRECT_SOURCE_56 = 'PENDING'
-UNIFIED_EXECUTABLES[56] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[56] = 'PENDING'
+DIRECT_SOURCE_56 = 'ae4d62217289ce7db6922615a633a9ee461f813b'
+UNIFIED_EXECUTABLES[56] = {'pure-direct': 'f3e14177d3f15eee18b91cbfdfb9052d6a10c1b56db04306d3670efc8d4de710'}
+DIRECT_DYLIBS[56] = '83a98cff99686cdc22d148e3e051b094bdea240118a37bd2de40946dd47a7b8e'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
