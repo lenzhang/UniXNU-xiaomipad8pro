@@ -742,7 +742,7 @@ def drag_to(run, x, y, tol=6):
         if abs(dx) <= tol and abs(dy) <= tol:
             return True
         ux, uy = int(dx / gain), int(dy / gain)
-        n = max(1, int(max(abs(ux), abs(uy)) / 10))
+        n = max(1, -(-max(abs(ux), abs(uy)) // 10))   # steps of at most 10 units
         for sx, sy in zip(_split(ux, n), _split(uy, n)):
             run.hid.drag_step(sx, sy)
             pace.wait(0.01)
