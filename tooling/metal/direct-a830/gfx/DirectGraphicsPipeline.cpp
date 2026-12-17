@@ -3,6 +3,7 @@
 #include "DirectGraphicsCompiler.h"
 #include "AdrenoPM4.h"
 #include "../piano_a830_direct.hpp"
+#include "../render/DirectBrspAblation.h"
 #include "../render/DirectRuntimeTrace.hpp"
 
 #include <algorithm>
@@ -636,16 +637,17 @@ struct DirectGraphicsPipeline::Impl {
                         self.input_attachments |= 1u << r.texture;
                 }
             }
-            if (self.mask != TextureClasses{}) {
-                for (unsigned i = 0; i < source.size(); ++i) {
-                    auto& stage = (*stages)[i];
-                    const auto& air = *source[i];
-                    stage.words.assign(air.words, air.words + air.word_count);
-                    stage.entry = air.entry;
-                    if (air.spec_count)
-                        stage.specs.assign(air.spec, air.spec + air.spec_count);
-                    stage.force_sample_shading = air.force_sample_shading;
-                }
+            // Retain linked SPIR-V for every pipeline so both XR10 texture
+            // specialization and runtime BR_SP compile-variant ablation (A/B/F)
+            // can recompile native variants on demand from any existing pipeline.
+            for (unsigned i = 0; i < source.size(); ++i) {
+                auto& stage = (*stages)[i];
+                const auto& air = *source[i];
+                stage.words.assign(air.words, air.words + air.word_count);
+                stage.entry = air.entry;
+                if (air.spec_count)
+                    stage.specs.assign(air.spec, air.spec + air.spec_count);
+                stage.force_sample_shading = air.force_sample_shading;
             }
             self.stages = std::move(stages);
             return 0;
@@ -723,6 +725,16 @@ DirectGraphicsPipeline DirectGraphicsPipeline::specialize_textures(TextureClasse
 {
     if (impl_->mask == TextureClasses{})
         return *this;
+    return specialize_variant(classes, PIANO_BRSP_ABLATE_NONE);
+}
+
+DirectGraphicsPipeline DirectGraphicsPipeline::specialize_variant(TextureClasses classes,
+                                                                  uint32_t ablate_mask) const
+{
+    const uint32_t compile_ablate = ablate_mask & PIANO_BRSP_ABLATE_COMPILE_MASK;
+    const TextureClasses effective_classes = impl_->mask != TextureClasses{} ? classes : TextureClasses{};
+    if (effective_classes == TextureClasses{} && compile_ablate == PIANO_BRSP_ABLATE_NONE)
+        return *this;
     auto impl = std::make_shared<Impl>();
     impl->samples = impl_->samples;
     impl->stages = impl_->stages;
@@ -731,7 +743,12 @@ DirectGraphicsPipeline DirectGraphicsPipeline::specialize_textures(TextureClasse
     impl->mask = impl_->mask;
     const auto vs = (*impl->stages)[GFX_VERTEX].compiler_input();
     const auto fs = (*impl->stages)[GFX_FRAGMENT].compiler_input();
-    impl->native.reset(gfx_compile_native(&vs, &fs, classes.data(), &impl->compile_error));
+    struct CompileAblateGuard {
+        uint32_t previous;
+        explicit CompileAblateGuard(uint32_t mask) : previous(gfx_set_compile_ablate_mask(mask)) {}
+        ~CompileAblateGuard() { gfx_set_compile_ablate_mask(previous); }
+    } guard(compile_ablate);
+    impl->native.reset(gfx_compile_native(&vs, &fs, effective_classes.data(), &impl->compile_error));
     if (!impl->native)
         throw std::runtime_error(impl->compile_error);
     impl->link();

@@ -32,6 +32,17 @@ const struct ir3_shader_variant *gfx_fragment(const struct gfx_native *);
 int gfx_data_slot(const struct gfx_native *, enum gfx_stage);
 uint32_t gfx_data_words(const struct gfx_native *, enum gfx_stage);
 
+/* Thread-local runtime BR_SP compile ablation mask (PIANO_BRSP_ABLATE_* bits).
+ * Returns the previous mask so callers restore it with RAII. */
+uint32_t gfx_set_compile_ablate_mask(uint32_t mask);
+uint32_t gfx_get_compile_ablate_mask(void);
+
+/* Shared/exclusive rwlock guarding Mesa's process-wide ir3_shader_debug during
+ * runtime ablation B (NOPREAMBLE|NOUBOOPT) compiles. Normal compiles take the
+ * shared reader lock with zero mutation of global state. */
+void gfx_ir3_compile_rdlock(void);
+void gfx_ir3_compile_rdunlock(void);
+
 #ifdef __cplusplus
 }
 #endif

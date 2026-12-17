@@ -157,6 +157,7 @@ public:
     using TextureClasses = std::array<uint64_t, 2>;
     TextureClasses texture_mask() const;
     DirectGraphicsPipeline specialize_textures(TextureClasses classes) const;
+    DirectGraphicsPipeline specialize_variant(TextureClasses classes, uint32_t ablate_mask) const;
 
     ProgramInfo program(Program program) const;
     const Linkage& linkage(Pass pass) const;

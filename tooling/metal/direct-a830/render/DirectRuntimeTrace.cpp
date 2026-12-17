@@ -209,22 +209,29 @@ void append_varyings(std::string& line, std::string_view direction,
         line += " varyings=none";
 }
 
+struct ParsedTrigger {
+    int frames = 3;
+    std::string match;
+    bool descriptors = false;
+    bool heap = false;
+    uint32_t ablate = PIANO_BRSP_ABLATE_NONE;
+};
+
 // Whitespace- or newline-separated key=value tokens; unknown keys and
 // unparsable values fall back to defaults.
-void parse_trigger(const std::string& path, int& frames, std::string& match,
-                   bool& descriptors, bool& heap)
+ParsedTrigger parse_trigger(const std::string& path)
 {
-    frames = 3;
-    match.clear();
-    descriptors = false;
-    heap = false;
+    ParsedTrigger out;
     std::ifstream file(path, std::ios::binary);
     if (!file)
-        return;
+        return out;
     std::array<char, kTriggerReadLimit> bytes{};
     file.read(bytes.data(), bytes.size());
     std::string_view text(bytes.data(), size_t(file.gcount()));
     const auto is_space = [](char c) { return static_cast<unsigned char>(c) <= ' '; };
+    bool frames_specified = false;
+    bool has_trace_key = false;
+    bool has_control_key = false;
     size_t at = 0;
     while (at < text.size())
     {
@@ -241,31 +248,46 @@ void parse_trigger(const std::string& path, int& frames, std::string& match,
         const auto value = token.substr(equals + 1);
         if (key == "frames")
         {
+            frames_specified = true;
+            has_trace_key = true;
             try
             {
                 size_t consumed = 0;
                 const std::string number(value);
                 const auto parsed = std::stoi(number, &consumed);
-                frames = consumed == number.size() ? std::clamp(parsed, 0, 1000) : 3;
+                out.frames = consumed == number.size() ? std::clamp(parsed, 0, 100000) : 3;
             }
             catch (const std::exception&)
             {
-                frames = 3;
+                out.frames = 3;
             }
         }
         else if (key == "match")
         {
-            match = std::string(value);
+            has_trace_key = true;
+            out.match = std::string(value);
         }
         else if (key == "descriptors")
         {
-            descriptors = value == "1";
+            has_trace_key = true;
+            out.descriptors = value == "1";
         }
         else if (key == "heap")
         {
-            heap = value == "1";
+            has_trace_key = true;
+            out.heap = value == "1";
+        }
+        else if (key == "ablate")
+        {
+            has_control_key = true;
+            out.ablate = RuntimeTrace::parse_ablate_mask(value);
         }
     }
+    // Control-only triggers (e.g. `ablate=A` alone) emit one confirmation
+    // capture header without dumping 3 frames of pass details.
+    if (has_control_key && !frames_specified && !has_trace_key)
+        out.frames = 0;
+    return out;
 }
 
 } // namespace
@@ -291,12 +313,50 @@ RuntimeTrace::~RuntimeTrace()
         std::fclose(static_cast<FILE*>(output_));
 }
 
+uint32_t RuntimeTrace::parse_ablate_mask(std::string_view value)
+{
+    if (value.empty() || value == "0" || value == "none" || value == "NONE")
+        return PIANO_BRSP_ABLATE_NONE;
+    uint32_t mask = PIANO_BRSP_ABLATE_NONE;
+    for (char c : value)
+    {
+        if (c >= 'a' && c <= 'g')
+            c = char(c - 'a' + 'A');
+        switch (c)
+        {
+        case 'A': mask |= PIANO_BRSP_ABLATE_A; break;
+        case 'B': mask |= PIANO_BRSP_ABLATE_B; break;
+        case 'C': mask |= PIANO_BRSP_ABLATE_C; break;
+        case 'D': mask |= PIANO_BRSP_ABLATE_D; break;
+        case 'E': mask |= PIANO_BRSP_ABLATE_E; break;
+        case 'F': mask |= PIANO_BRSP_ABLATE_F; break;
+        case 'G': mask |= PIANO_BRSP_ABLATE_G; break;
+        default: break;
+        }
+    }
+    return mask;
+}
+
+std::string RuntimeTrace::format_ablate_mask(uint32_t mask)
+{
+    std::string out;
+    if (mask & PIANO_BRSP_ABLATE_A) out += 'A';
+    if (mask & PIANO_BRSP_ABLATE_B) out += 'B';
+    if (mask & PIANO_BRSP_ABLATE_C) out += 'C';
+    if (mask & PIANO_BRSP_ABLATE_D) out += 'D';
+    if (mask & PIANO_BRSP_ABLATE_E) out += 'E';
+    if (mask & PIANO_BRSP_ABLATE_F) out += 'F';
+    if (mask & PIANO_BRSP_ABLATE_G) out += 'G';
+    return out.empty() ? std::string("none") : out;
+}
+
 void RuntimeTrace::set_trigger_path(std::string path)
 {
     std::lock_guard lock(mutex_);
     trigger_path_ = std::move(path);
     state_ = State::idle;
     next_check_ns_ = 0;
+    clear_controls_locked();
 }
 
 void RuntimeTrace::set_output_path(std::string path)
@@ -318,25 +378,88 @@ void RuntimeTrace::set_heap_byte_limit(size_t bytes)
     heap_byte_limit_ = bytes;
 }
 
-bool RuntimeTrace::check()
+void RuntimeTrace::apply_controls_locked(uint32_t ablate, long sec, long nsec, uint64_t ino, int64_t size)
 {
+    ablate_mask_.store(ablate, std::memory_order_release);
+    live_controls_.store(ablate != PIANO_BRSP_ABLATE_NONE, std::memory_order_release);
+    control_stat_valid_ = true;
+    control_mtime_sec_ = sec;
+    control_mtime_nsec_ = nsec;
+    control_ino_ = ino;
+    control_size_ = size;
+}
+
+void RuntimeTrace::clear_controls_locked()
+{
+    ablate_mask_.store(PIANO_BRSP_ABLATE_NONE, std::memory_order_release);
+    live_controls_.store(false, std::memory_order_release);
+    control_stat_valid_ = false;
+    control_mtime_sec_ = 0;
+    control_mtime_nsec_ = 0;
+    control_ino_ = 0;
+    control_size_ = 0;
+}
+
+bool RuntimeTrace::control_stat_matches_locked(long sec, long nsec, uint64_t ino, int64_t size) const
+{
+    return control_stat_valid_ && control_mtime_sec_ == sec && control_mtime_nsec_ == nsec &&
+           control_ino_ == ino && control_size_ == size;
+}
+
+void RuntimeTrace::refresh_controls()
+{
+    if (!live_controls_.load(std::memory_order_acquire))
+        return;
     std::lock_guard lock(mutex_);
-    const auto now = clock_();
-    if (now < next_check_ns_)
-        return false; // absent file = zero work beyond the rate-limited stat
-    next_check_ns_ = now + kRateNs;
+    if (!live_controls_.load(std::memory_order_relaxed))
+        return;
     struct stat info{};
     const bool present = stat(trigger_path_.c_str(), &info) == 0 && S_ISREG(info.st_mode);
     if (!present)
     {
-        // A running capture keeps its quota: deleting the trigger while the
+        clear_controls_locked();
+        if (state_ == State::done)
+            state_ = State::idle;
+        return;
+    }
+    if (control_stat_matches_locked(info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec,
+                                    uint64_t(info.st_ino), int64_t(info.st_size)))
+        return;
+    const auto parsed = parse_trigger(trigger_path_);
+    apply_controls_locked(parsed.ablate, info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec,
+                          uint64_t(info.st_ino), int64_t(info.st_size));
+}
+
+bool RuntimeTrace::check()
+{
+    std::lock_guard lock(mutex_);
+    const auto now = clock_();
+    const bool has_controls = live_controls_.load(std::memory_order_relaxed);
+    if (!has_controls && now < next_check_ns_)
+        return false; // absent file = zero work beyond the rate-limited stat
+    if (now >= next_check_ns_)
+        next_check_ns_ = now + kRateNs;
+    struct stat info{};
+    const bool present = stat(trigger_path_.c_str(), &info) == 0 && S_ISREG(info.st_mode);
+    if (!present)
+    {
+        // Removing the trigger restores normal behaviour immediately while a
+        // running capture keeps its quota: deleting the trigger while the
         // capture is active never cancels it.
+        clear_controls_locked();
         if (state_ == State::done)
             state_ = State::idle;
         return false;
     }
     if (state_ == State::active)
     {
+        if (!control_stat_matches_locked(info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec,
+                                         uint64_t(info.st_ino), int64_t(info.st_size)))
+        {
+            const auto parsed = parse_trigger(trigger_path_);
+            apply_controls_locked(parsed.ablate, info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec,
+                                  uint64_t(info.st_ino), int64_t(info.st_size));
+        }
         // Remember the newest mtime so a touch during the capture re-arms
         // immediately after the capture ends.
         mtime_sec_ = info.st_mtimespec.tv_sec;
@@ -344,7 +467,16 @@ bool RuntimeTrace::check()
         return false;
     }
     if (state_ == State::done && info.st_mtimespec.tv_sec == mtime_sec_ && info.st_mtimespec.tv_nsec == mtime_nsec_)
+    {
+        if (!control_stat_matches_locked(info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec,
+                                         uint64_t(info.st_ino), int64_t(info.st_size)))
+        {
+            const auto parsed = parse_trigger(trigger_path_);
+            apply_controls_locked(parsed.ablate, info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec,
+                                  uint64_t(info.st_ino), int64_t(info.st_size));
+        }
         return false; // one touch = one capture, re-arm only on mtime change
+    }
     return arm_locked();
 }
 
@@ -361,38 +493,31 @@ bool RuntimeTrace::check_heap()
     const bool present = stat(trigger_path_.c_str(), &info) == 0 && S_ISREG(info.st_mode);
     if (!present)
     {
+        clear_controls_locked();
         if (state_ == State::done)
             state_ = State::idle;
         return false;
     }
     if (state_ == State::done && info.st_mtimespec.tv_sec == mtime_sec_ && info.st_mtimespec.tv_nsec == mtime_nsec_)
         return false;
-    int frames = 3;
-    std::string pattern;
-    bool descriptors = false;
-    bool heap = false;
-    parse_trigger(trigger_path_, frames, pattern, descriptors, heap);
-    if (!heap)
+    auto parsed = parse_trigger(trigger_path_);
+    if (!parsed.heap)
     {
         // Leave non-heap trigger files for submit()'s check() so shader/pass
         // captures keep their exact submit-boundary semantics.
         next_check_ns_ = 0;
         return false;
     }
-    return arm_parsed_locked(frames, std::move(pattern), descriptors, heap);
+    return arm_parsed_locked(parsed.frames, std::move(parsed.match), parsed.descriptors, parsed.heap, parsed.ablate);
 }
 
 bool RuntimeTrace::arm_locked()
 {
-    int frames = 3;
-    std::string pattern;
-    bool descriptors = false;
-    bool heap = false;
-    parse_trigger(trigger_path_, frames, pattern, descriptors, heap);
-    return arm_parsed_locked(frames, std::move(pattern), descriptors, heap);
+    auto parsed = parse_trigger(trigger_path_);
+    return arm_parsed_locked(parsed.frames, std::move(parsed.match), parsed.descriptors, parsed.heap, parsed.ablate);
 }
 
-bool RuntimeTrace::arm_parsed_locked(int frames, std::string pattern, bool descriptors, bool heap)
+bool RuntimeTrace::arm_parsed_locked(int frames, std::string pattern, bool descriptors, bool heap, uint32_t ablate)
 {
     state_ = State::active;
     frames_left_ = frames;
@@ -411,6 +536,12 @@ bool RuntimeTrace::arm_parsed_locked(int frames, std::string pattern, bool descr
     {
         mtime_sec_ = info.st_mtimespec.tv_sec;
         mtime_nsec_ = info.st_mtimespec.tv_nsec;
+        apply_controls_locked(ablate, info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec,
+                              uint64_t(info.st_ino), int64_t(info.st_size));
+    }
+    else
+    {
+        clear_controls_locked();
     }
     open_failed_ = false;
     output_ = std::fopen(output_path_.c_str(), "a"); // O_APPEND semantics
@@ -422,7 +553,8 @@ bool RuntimeTrace::arm_parsed_locked(int frames, std::string pattern, bool descr
                          (getprogname() ? getprogname() : "?") + " build=render:" PIANO_DIRECT_BUILD_TAG +
                          " out=" + output_path_ + " frames=" + std::to_string(frames_left_) +
                          " match=" + match_ + (descriptors_ ? " descriptors=1" : "") +
-                         (heap_ ? " heap=1" : "");
+                         (heap_ ? " heap=1" : "") +
+                         (ablate ? (" ablate=" + format_ablate_mask(ablate)) : "");
     if (open_failed_)
         header += " open-failed=errno=" + std::to_string(errno) + " os-log-fallback";
     emit_locked(header);

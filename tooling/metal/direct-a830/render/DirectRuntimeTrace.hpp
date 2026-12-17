@@ -2,8 +2,10 @@
 #pragma once
 
 #include "../gfx/DirectGraphicsPipeline.hpp"
+#include "DirectBrspAblation.h"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -57,6 +59,9 @@ struct PipelineTrace {
 //   heap=1         log Direct heap creation, >= 1 MiB placement/aliasable/
 //                  dealloc/lease-release events, and full refusal dumps
 //                  (bounded by frames= and a 4 MiB per-capture byte cap)
+//   ablate=<L>     live BR_SP ablation switches (subset of A-G, or "none");
+//                  remains active while the trigger file is present and
+//                  restores normal behaviour at the next submit when removed
 //
 // Host tests may override the default /var/tmp paths with
 // PIANO_DIRECT_TRACE_TRIGGER and PIANO_DIRECT_TRACE_OUTPUT.
@@ -92,6 +97,17 @@ public:
     // was armed by this call; the caller must not count that submit as a
     // traced frame.
     bool check();
+
+    // Encode-path live-control refresh. Zero work (one atomic load) unless a
+    // live control (ablate=) is currently active; when active, re-stats the
+    // trigger so deleting or editing the file takes effect on the next encode
+    // and submit without waiting for the 1 Hz idle poll.
+    void refresh_controls();
+
+    // Active runtime BR_SP ablation bitmask (PIANO_BRSP_ABLATE_*). Lock-free.
+    uint32_t ablate_mask() const noexcept { return ablate_mask_.load(std::memory_order_acquire); }
+    static uint32_t parse_ablate_mask(std::string_view value);
+    static std::string format_ablate_mask(uint32_t mask);
 
     // Rate-limited trigger check for heap entry points (newHeapWithDescriptor
     // and heap refusals). Arms immediately only when the trigger file enables
@@ -152,7 +168,10 @@ private:
     enum class State { idle, active, done };
 
     bool arm_locked();
-    bool arm_parsed_locked(int frames, std::string pattern, bool descriptors, bool heap);
+    bool arm_parsed_locked(int frames, std::string pattern, bool descriptors, bool heap, uint32_t ablate);
+    void apply_controls_locked(uint32_t ablate, long sec, long nsec, uint64_t ino, int64_t size);
+    void clear_controls_locked();
+    bool control_stat_matches_locked(long sec, long nsec, uint64_t ino, int64_t size) const;
     void close_locked();
     void emit_locked(std::string_view line);
     bool emit_heap_locked(std::string_view line);
@@ -171,6 +190,12 @@ private:
     State state_ = State::idle;
     uint64_t next_check_ns_ = 0;
     long mtime_sec_ = 0, mtime_nsec_ = 0;
+    bool control_stat_valid_ = false;
+    long control_mtime_sec_ = 0, control_mtime_nsec_ = 0;
+    uint64_t control_ino_ = 0;
+    int64_t control_size_ = 0;
+    std::atomic<uint32_t> ablate_mask_{PIANO_BRSP_ABLATE_NONE};
+    std::atomic<bool> live_controls_{false};
     int frames_left_ = 0;
     bool descriptors_ = false;
     bool heap_ = false;

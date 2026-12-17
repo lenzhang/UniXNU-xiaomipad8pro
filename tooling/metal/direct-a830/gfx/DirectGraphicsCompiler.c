@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "DirectGraphicsCompiler.h"
 #include "DirectGraphicsXRNir.h"
+#include "../render/DirectBrspAblation.h"
 
 #include "compiler/glsl_types.h"
 #include "compiler/spirv/nir_spirv.h"
@@ -11,7 +12,37 @@
 #include "nir_builder.h"
 #include "util/ralloc.h"
 
+#include <pthread.h>
 #include <stdlib.h>
+
+static _Thread_local uint32_t g_gfx_compile_ablate_mask = PIANO_BRSP_ABLATE_NONE;
+static pthread_rwlock_t g_gfx_ir3_compile_rwlock = PTHREAD_RWLOCK_INITIALIZER;
+
+uint32_t
+gfx_set_compile_ablate_mask(uint32_t mask)
+{
+    const uint32_t previous = g_gfx_compile_ablate_mask;
+    g_gfx_compile_ablate_mask = mask & PIANO_BRSP_ABLATE_COMPILE_MASK;
+    return previous;
+}
+
+uint32_t
+gfx_get_compile_ablate_mask(void)
+{
+    return g_gfx_compile_ablate_mask;
+}
+
+void
+gfx_ir3_compile_rdlock(void)
+{
+    pthread_rwlock_rdlock(&g_gfx_ir3_compile_rwlock);
+}
+
+void
+gfx_ir3_compile_rdunlock(void)
+{
+    pthread_rwlock_unlock(&g_gfx_ir3_compile_rwlock);
+}
 
 struct gfx_native_stage {
     struct ir3_shader *shader;
@@ -424,12 +455,19 @@ compile_native(const struct gfx_air_stage *const air[2], unsigned stages,
         *error = "graphics compiler allocation failed";
         return NULL;
     }
+    const uint32_t ablate = g_gfx_compile_ablate_mask;
+    const bool no_early_preamble = (ablate & PIANO_BRSP_ABLATE_A) != 0;
+    const bool no_preamble = (ablate & PIANO_BRSP_ABLATE_B) != 0;
+    const bool no_mergedregs = (ablate & PIANO_BRSP_ABLATE_F) != 0;
+
     glsl_type_singleton_init_or_ref();
     native->id.chip_id = 0x44050001;
     native->info = fd_dev_info(&native->id);
+    if (no_early_preamble)
+        native->info.props.has_early_preamble = false;
     const struct ir3_compiler_options compiler_options = {
         .disable_cache = true,
-        .push_ubo_with_preamble = native->info.props.load_shader_consts_via_preamble,
+        .push_ubo_with_preamble = no_preamble ? false : native->info.props.load_shader_consts_via_preamble,
         .bindless_fb_read_descriptor = -1,
         .bindless_fb_read_slot = -1,
         .storage_16bit = native->info.props.storage_16bit,
@@ -442,16 +480,28 @@ compile_native(const struct gfx_air_stage *const air[2], unsigned stages,
         free(native);
         return NULL;
     }
+    if (no_preamble)
+        native->compiler->has_preamble = false;
+    if (no_mergedregs)
+        native->compiler->mergedregs = false;
+
+    uint32_t saved_debug = 0;
+    if (no_preamble) {
+        pthread_rwlock_wrlock(&g_gfx_ir3_compile_rwlock);
+        saved_debug = ir3_shader_debug;
+        ir3_shader_debug = saved_debug | IR3_DBG_NOPREAMBLE | IR3_DBG_NOUBOOPT;
+    } else {
+        pthread_rwlock_rdlock(&g_gfx_ir3_compile_rwlock);
+    }
+
     for (unsigned i = 0; i < ARRAY_SIZE(native->stages); ++i) {
         if (!(stages & BITFIELD_BIT(i)))
             continue;
         struct gfx_native_stage *target = &native->stages[i];
         target->data.idx = -1;
         nir_shader *nir = import_stage(native, i, air[i], xr[i], error);
-        if (!nir) {
-            gfx_free_native(native);
-            return NULL;
-        }
+        if (!nir)
+            goto fail;
         const enum ir3_wavesize_option waves = i == GFX_FRAGMENT &&
             native->info.props.supports_double_threadsize ? IR3_SINGLE_OR_DOUBLE : IR3_SINGLE_ONLY;
         const struct ir3_shader_options options = {
@@ -465,8 +515,7 @@ compile_native(const struct gfx_air_stage *const air[2], unsigned stages,
         if (!target->variant || (i == GFX_VERTEX && !target->variant->binning)) {
             *error = i == GFX_VERTEX ? "Gen8 vertex or binning compilation failed" :
                                        "Gen8 fragment compilation failed";
-            gfx_free_native(native);
-            return NULL;
+            goto fail;
         }
     }
     const mesa_shader_stage mesa_stages[] = {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT};
@@ -484,11 +533,20 @@ compile_native(const struct gfx_air_stage *const air[2], unsigned stages,
         stage->variant = ir3_shader_create_variant(stage->shader, &key, false);
         if (!stage->variant || (i == GFX_VERTEX && !stage->variant->binning)) {
             *error = "ir3 could not fit the combined VS/FS constant budget";
-            gfx_free_native(native);
-            return NULL;
+            goto fail;
         }
     }
+    if (no_preamble)
+        ir3_shader_debug = saved_debug;
+    pthread_rwlock_unlock(&g_gfx_ir3_compile_rwlock);
     return native;
+
+fail:
+    if (no_preamble)
+        ir3_shader_debug = saved_debug;
+    pthread_rwlock_unlock(&g_gfx_ir3_compile_rwlock);
+    gfx_free_native(native);
+    return NULL;
 }
 
 struct gfx_native *

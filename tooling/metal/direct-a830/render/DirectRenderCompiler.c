@@ -70,12 +70,19 @@ restore(const void *bytes, size_t length)
     struct gfx_native *native = calloc(1, sizeof(*native));
     if (!native)
         return NULL;
+    const uint32_t ablate = gfx_get_compile_ablate_mask();
+    const bool no_early_preamble = (ablate & PIANO_BRSP_ABLATE_A) != 0;
+    const bool no_preamble = (ablate & PIANO_BRSP_ABLATE_B) != 0;
+    const bool no_mergedregs = (ablate & PIANO_BRSP_ABLATE_F) != 0;
+
     glsl_type_singleton_init_or_ref();
     native->id.chip_id = 0x44050001;
     native->info = fd_dev_info(&native->id);
+    if (no_early_preamble)
+        native->info.props.has_early_preamble = false;
     const struct ir3_compiler_options options = {
         .disable_cache = true,
-        .push_ubo_with_preamble = native->info.props.load_shader_consts_via_preamble,
+        .push_ubo_with_preamble = no_preamble ? false : native->info.props.load_shader_consts_via_preamble,
         .bindless_fb_read_descriptor = -1,
         .bindless_fb_read_slot = -1,
         .storage_16bit = native->info.props.storage_16bit,
@@ -87,6 +94,10 @@ restore(const void *bytes, size_t length)
         free(native);
         return NULL;
     }
+    if (no_preamble)
+        native->compiler->has_preamble = false;
+    if (no_mergedregs)
+        native->compiler->mergedregs = false;
     for (unsigned i = 0; i < ARRAY_SIZE(native->stages); ++i) {
         struct gfx_native_stage *stage = &native->stages[i];
         stage->data.idx = (int32_t)blob_read_uint32(&reader);
