@@ -11,9 +11,13 @@ bin="$tmp/sdfprobe"
 "$here/build.sh" "$bin" >/dev/null
 
 # 1. Verify arm64, min macOS 14.0, ad-hoc signature, no private entitlements.
-file "$bin" | grep -q 'Mach-O 64-bit executable arm64'
-otool -l "$bin" | grep -A3 LC_BUILD_VERSION | grep -q 'minos 14\.0'
-codesign -dvv "$bin" 2>&1 | grep -q 'Signature=adhoc'
+file_out=$(file "$bin")
+grep -q 'Mach-O 64-bit executable arm64' <<<"$file_out"
+otool_out=$(otool -l "$bin")
+lc_bv=$(grep -A3 LC_BUILD_VERSION <<<"$otool_out")
+grep -q 'minos 14\.0' <<<"$lc_bv"
+cs_out=$(codesign -dvv "$bin" 2>&1)
+grep -q 'Signature=adhoc' <<<"$cs_out"
 ent=$(codesign -d --entitlements :- "$bin" 2>/dev/null || true)
 [ -z "$ent" ] || { echo "FAIL: unexpected entitlements: $ent" >&2; exit 1; }
 
