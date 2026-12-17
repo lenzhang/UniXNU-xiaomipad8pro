@@ -575,6 +575,9 @@ static void testSharedRangeContextLoss()
     };
     uint32_t innocent=0,tail=0;
     CHECK(!put(KernelContext,kernel,&innocent) && !put(contextOf(WS),renderer,&tail));
+    unsigned range=NativeAdrenoMaxClients;
+    CHECK(W->submit.singleInFlightContext(0,first,range)==contextOf(WS) && range==WS);
+    CHECK(!W->submit.singleInFlightContext(0,tail,range));
     CHECK(!gRecovery.recover(A830FaultWatchdog,0));
     CHECK(gShell.plan.culprit_context==contextOf(WS) && gShell.plan.culprit_fence==first &&
           gShell.plan.failed==2 && gShell.plan.replay_jobs==1 && W->submit.stats().abandoned==1);

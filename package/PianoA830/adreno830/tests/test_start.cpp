@@ -635,6 +635,7 @@ IOReturn A830Smmu::init(const A830SmmuConfig &config)
 {
     CHECK(config.actlr && config.cb_gmu==2 && config.cb_gpu==0 && config.status==&adreno830_status);
     config_=config;smmuIoSeen=config.io;smmuConfigSeen=config;
+    for(auto &bank:banks_)bank.faults=0;
     return hit("A830Smmu::init");
 }
 IOReturn A830Smmu::survey(A830SmmuSurvey *out)
@@ -685,7 +686,10 @@ static std::vector<A830SmmuFault> faultsToDrain;
 unsigned A830Smmu::drainFaults(void (*sink)(void *,const A830SmmuFault &),void *context)
 {
     const unsigned drained=unsigned(faultsToDrain.size());
-    for(const A830SmmuFault &fault:faultsToDrain)sink(context,fault);
+    for(const A830SmmuFault &fault:faultsToDrain) {
+        ++banks_[fault.cb].faults;
+        sink(context,fault);
+    }
     faultsToDrain.clear();
     return drained;
 }
@@ -1746,6 +1750,9 @@ int main()
         CHECK(faultsToDrain.empty() && faultsNoted.size()==2 && faultsNoted[0].far==0x20001000 && faultsNoted[0].completed==7 &&
               faultsNoted[0].issued==9 && faultsNoted[0].sampled==1 && faultsNoted[1].far==0x20002000 && faultsNoted[1].polled &&
               faultsNoted[1].sampled && faultsNoted[1].completed==7 && faultsNoted[1].issued==9);
+        char state[768];
+        adreno830_gpu_state(state,sizeof state);
+        CHECK(std::strstr(state,"smmu_faults=2 recover_events=0 pf_recovers=0 pf_charged_single=0"));
         faultsNoted.clear();
         /* Their log lines (A830SmmuFaultLine): none without pagani-diag and the log, then the first A830SmmuFaultLines of the boot of the GPU's bank
          * and of the others': another bank's faults leave the GPU's lines alone. */
