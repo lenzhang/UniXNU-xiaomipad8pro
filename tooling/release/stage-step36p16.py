@@ -295,9 +295,9 @@ DIRECT_DYLIBS[58] = 'PENDING'
 # Step 3.6.59 (2026-12-17, "display batch 1"): the RC1b final userland + the first display batch (claude/display-batch1-1217:
 # Core Animation framebuffer reads for the shape-mask pipelines, rows c/e). RC1's audited KC batch is reused (KC map 59 -> 54);
 # pad1 over its installed Step 3.6.57 (--predecessor-step 57 --step57).
-DIRECT_SOURCE_59 = 'PENDING'
-UNIFIED_EXECUTABLES[59] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[59] = 'PENDING'
+DIRECT_SOURCE_59 = '90536ecbcf75cff227b19c998f097e8071c7ba5c'
+UNIFIED_EXECUTABLES[59] = {'pure-direct': 'd164154f1c9036077a6f179bbcf65c9b530430caca9ab3a2be4604b689bc2946'}
+DIRECT_DYLIBS[59] = '1e08f6af8d67e8fa0b9c67e2d0324b821ef53d4f9230f0445e99826488b1c15c'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
