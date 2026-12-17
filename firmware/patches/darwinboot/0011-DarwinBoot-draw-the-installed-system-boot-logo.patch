@@ -2,18 +2,18 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
 index 2240540..9e0e358 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
-@@ -19,7 +19,10 @@
+@@ -19,6 +19,10 @@
  #include "piano_gh_wdt.h"
  #include "PrelinkXml.h"
  #include "BootVideo.h"
 +#include <Guid/Gpt.h>
 +#include <Library/DevicePathLib.h>
- #include <PianoBoot/BootFile.h>
++#include <PianoBoot/BootFile.h>
 +#include <Protocol/PartitionInfo.h>
  #include "PackedRamdisk.h"
  #include "WindowSize.h"
  #include "MemoryPlan.h"
-@@ -79,72 +80,108 @@ ReadBootVideo (UINT64 Video[6])
+@@ -79,75 +80,111 @@ ReadBootVideo (UINT64 Video[6])
    return DarwinBootVideoFromGop (Gop, Video);
  }
 
@@ -186,7 +186,7 @@ index 2240540..9e0e358 100644
  }
 
  STATIC
-@@ -1113,5 +1064,10 @@ Boot (
+@@ -1113,6 +1064,11 @@ Boot (
    UINTN                           Attempt;
    CHAR8                           CommandLine[1024];
    UINT64                          Video[6];
@@ -251,7 +251,7 @@ index 2240540..9e0e358 100644
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.inf b/DarwinBootPkg/Driver/DarwinBoot.inf
 --- a/DarwinBootPkg/Driver/DarwinBoot.inf
 +++ b/DarwinBootPkg/Driver/DarwinBoot.inf
-@@ -42,7 +42,9 @@
+@@ -42,8 +42,10 @@
    gEfiSimpleFileSystemProtocolGuid ## CONSUMES
    gEfiLoadedImageProtocolGuid ## CONSUMES
    gEfiGraphicsOutputProtocolGuid ## CONSUMES
