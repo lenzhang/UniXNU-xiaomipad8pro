@@ -101,7 +101,7 @@ void testFormattingBound()
     e.cursorOp = kOpShow | kOpHide | kOpMove | kOpImage;
     e.result = kPianoDpuFlipIndeterminate;
     e.cursorResult = unsigned(PianoDpuCursorResult::underrun);
-    e.flags = kLatched | kBaseChanged | kSameFrame | kCursorMixer | kLayersChanged | kRetScanned | kOwnScanned;
+    e.flags = kLatched | kBaseChanged | kSameFrame | kCursorMixer | kLayersChanged | kRetScanned | kOwnScanned | kFrameCovered;
     char line[kLineBytes];
     const size_t n = formatEntry(line, sizeof line, ~0ull, e);
     check(n < kLineBytes, "the largest entry fits one line");
@@ -128,7 +128,8 @@ void testFormattingBound()
     check(lines == 1 + kCapacity && at == used, "the header and every record are one line each");
     check(head <= kHeadBytes && longest + 1 <= kLineBytes, "no line is longer than its bound");
     check(std::strstr(text.data(), "#18446744073709551615 t=") != nullptr, "a record names its sequence and time");
-    check(std::strstr(text.data(), "kinds=vvvv op=shmi res=indeterminate cur=underrun flags=LBFCYRO") != nullptr, "the columns print their largest");
+    check(std::strstr(text.data(), "kinds=vvvv op=shmi res=indeterminate cur=underrun covered=1 flags=LBFCYRO") != nullptr,
+          "the columns print their largest, including fence coverage");
     // A buffer too small for everything: full to its last byte, terminated, every line whole up to the cut.
     std::vector<char> small(2000);
     const size_t cutUsed = formatAll(small.data(), small.size(), all.data(), kCapacity, 5, ~0ull, ~0ull, counts);
@@ -263,6 +264,25 @@ void testJobTable()
     std::printf("job table: by serial, a reused entry is none for the old serial\n");
 }
 
+void testFenceCoverage()
+{
+    Ring r;
+    Present covered = frame(3, kBase, 100);
+    covered.frameCovered = true;
+    r.record(covered, swap(1, 1, kindAt(0, 1)), 1);
+    r.record(frame(4, kBase, 101), swap(2, 1, kindAt(0, 1)), 2);
+    Entry out[2];
+    uint64_t first = 0;
+    check(r.snapshot(out, 2, &first) == 2 && (out[0].flags & kFrameCovered) && !(out[1].flags & kFrameCovered),
+          "each present keeps its own producer-fence coverage without growing the record");
+    char line[kLineBytes];
+    formatEntry(line, sizeof line, first, out[0]);
+    check(std::strstr(line, "covered=1") != nullptr, "a covered present is explicit in the sysctl text");
+    formatEntry(line, sizeof line, first + 1, out[1]);
+    check(std::strstr(line, "covered=0") != nullptr, "an uncovered offer or boot return is explicit too");
+    std::puts("fence coverage: per-present covered=1/0 in a 40-byte record");
+}
+
 void testCounters()
 {
     Ring r;
@@ -296,6 +316,7 @@ int main()
     testCursorMixer();
     testLayers();
     testJobTable();
+    testFenceCoverage();
     testCounters();
     if (gFailures) {
         std::printf("NativeGopDisplay flip trace host tests: %d FAILED\n", gFailures);

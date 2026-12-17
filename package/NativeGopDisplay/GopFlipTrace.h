@@ -47,6 +47,7 @@ constexpr uint8_t kCursorMixer = 8;    // a cursor-only present or a hide that f
 constexpr uint8_t kLayersChanged = 16; // the swap's slots other than the cursor's hold other kinds than the previous swap's with layer 0
 constexpr uint8_t kRetScanned = 32;    // at the swap's completion a surface it replaced was the one scanned
 constexpr uint8_t kOwnScanned = 64;    // ... the swap's own layer-0 surface was (a flipped swap completes like that, by design)
+constexpr uint8_t kFrameCovered = 128; // the offered frame's producer fence had retired (printed as covered=0|1, not a flags letter)
 
 struct Entry {
   uint64_t machNs;          // mach_absolute_time in ns, read once the call returned
@@ -111,6 +112,7 @@ struct Present {
   uint8_t result = 0;       // PianoDpuFlipResult
   uint8_t cursorResult = 0xff;  // PianoDpuCursorResult
   bool latched = false;     // PianoDpu answered shown
+  bool frameCovered = false; // the offered frame's producer fence had retired (a leased direct present is covered by admission)
 };
 
 enum class Count : uint8_t { presents, base, cursorOnly, both, boot, hide, refused, completions, retScanned, sameFrame, cursorMixer, layersChanged, count };
@@ -175,6 +177,7 @@ struct Ring {
     e.baseID = withBase ? p.baseID : 0;
     e.prevBaseID = scanned;
     if (p.latched) e.flags |= kLatched;
+    if (p.frameCovered) e.flags |= kFrameCovered;
     if (withBase && p.latched) {
       if (p.baseID != scanned) {
         e.flags |= kBaseChanged;
@@ -296,10 +299,11 @@ static inline size_t formatEntry(char *out, size_t size, uint64_t seq, const Ent
   flagsText(e.flags, flags);
   const unsigned long long ms = e.machNs / 1000000ull, us = e.machNs / 1000ull % 1000000ull;
   const int n = snprintf(out, size, "#%llu t=%llu.%06u swap=%u %s base=%08x prev=%08x flush=%08x frame=%u latch=%u layers=%02x kinds=%s op=%s "
-                                "res=%s cur=%s flags=%s\n",
+                                "res=%s cur=%s covered=%u flags=%s\n",
                           static_cast<unsigned long long>(seq), ms, unsigned(us), e.swapID, kindName(Kind(e.kind)), e.baseID, e.prevBaseID,
                           e.flushMask, e.latchFrame, e.latchUs, unsigned(e.layers), kinds, op, pianoDpuFlipResultName(e.result),
-                          e.cursorResult < unsigned(PianoDpuCursorResult::count) ? kPianoDpuCursorResults[e.cursorResult] : "-", flags);
+                          e.cursorResult < unsigned(PianoDpuCursorResult::count) ? kPianoDpuCursorResults[e.cursorResult] : "-",
+                          (e.flags & kFrameCovered) != 0, flags);
   if (n < 0) return 0;
   if (size_t(n) >= size && size >= 2) out[size - 2] = '\n';   // cut: still one line
   return size_t(n);

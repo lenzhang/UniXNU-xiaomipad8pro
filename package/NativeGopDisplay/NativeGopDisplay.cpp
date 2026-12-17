@@ -848,7 +848,7 @@ private:
     // The flip trace (GopFlipTrace.h): every PianoDpu present of the built-in display, and the swap's completion judged. The state is
     // at file scope (gFlipTrace: the class is at its allocation bound); these only build the records, never inlined (frame limits).
     void __attribute__((noinline)) traceRecord(gopcompose::fliptrace::Present &present) const;
-    void __attribute__((noinline)) traceFlip(const IOSurface *surface, const PianoDpuFlipRequest &request, bool answered) const;
+    void __attribute__((noinline)) traceFlip(const IOSurface *surface, const PianoDpuFlipRequest &request, bool answered, bool covered) const;
     void __attribute__((noinline)) traceCursor(const PianoDpuCursorRequest &cursor, bool shown) const;
     void __attribute__((noinline)) traceDirect(const PianoDpuDirectRequest &request, const PianoDpuCursorRequest *cursor, bool latched) const;
     void __attribute__((noinline)) traceSwap(uint32_t swapID, const gopcompose::SwapLayers &layers, const gopcompose::SlotKind *kinds);
@@ -4458,7 +4458,7 @@ bool __attribute__((noinline)) NativeGopDisplay::dpuFlip(IOSurface *surface, Pia
         if (badLayout++ < 8)
             GOPLOG("flip refused (%s): %llux%llu row %llu IOSurface format %#x planes %u\n", pianoDpuFlipResultName(request->result),
                    request->width, request->height, request->rowBytes, ioSurfacePixelFormat(surface), request->planes);
-        traceFlip(surface, *request, false);
+        traceFlip(surface, *request, false, producerComplete);
         return false;
     }
     void *handoff = producerComplete ? reinterpret_cast<void *>(kPianoDpuFlipProducerComplete) : nullptr;
@@ -4466,7 +4466,7 @@ bool __attribute__((noinline)) NativeGopDisplay::dpuFlip(IOSurface *surface, Pia
     OSSafeReleaseNULL(memory);
     if (result == kIOReturnOffline)
         markScaleTerminal();
-    traceFlip(surface, *request, result == kIOReturnSuccess);
+    traceFlip(surface, *request, result == kIOReturnSuccess, producerComplete);
     if (result != kIOReturnSuccess)
         return false;
     static unsigned refusals;
@@ -4572,7 +4572,8 @@ void __attribute__((noinline)) NativeGopDisplay::traceRecord(gopcompose::fliptra
 
 // A frame offered to the DPU (surface) or the boot framebuffer asked back: dpuFlip's request after PianoDpu answered it, or the
 // refusal before the call (a layout PianoDpu does not take: answered false, the request's own result).
-void __attribute__((noinline)) NativeGopDisplay::traceFlip(const IOSurface *surface, const PianoDpuFlipRequest &request, bool answered) const
+void __attribute__((noinline)) NativeGopDisplay::traceFlip(const IOSurface *surface, const PianoDpuFlipRequest &request, bool answered,
+                                                          bool covered) const
 {
     if (fExternal || fPhysical)
         return;
@@ -4585,6 +4586,7 @@ void __attribute__((noinline)) NativeGopDisplay::traceFlip(const IOSurface *surf
     present.latchUs = request.latchUs;
     present.result = uint8_t(request.result < kPianoDpuFlipResults ? request.result : 0);
     present.latched = answered && request.result == kPianoDpuFlipShown;
+    present.frameCovered = covered;
     traceRecord(present);
 }
 
@@ -4604,6 +4606,7 @@ void __attribute__((noinline)) NativeGopDisplay::traceCursor(const PianoDpuCurso
     present.result = uint8_t(cursor.frame.result < kPianoDpuFlipResults ? cursor.frame.result : 0);
     present.cursorResult = uint8_t(cursor.result);
     present.latched = shown;
+    present.frameCovered = cursor.producerComplete;
     traceRecord(present);
 }
 
@@ -4625,6 +4628,8 @@ void __attribute__((noinline)) NativeGopDisplay::traceDirect(const PianoDpuDirec
         present.cursorResult = uint8_t(cursor->result);
     }
     present.latched = latched;
+    // callDirectFrame is reached only after directProducerReady and a lease certifying completion of this exact surface revision.
+    present.frameCovered = request.flip.surface != nullptr;
     traceRecord(present);
 }
 
