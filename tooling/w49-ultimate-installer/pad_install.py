@@ -5,7 +5,7 @@ import argparse
 import base64
 import contextlib
 import ctypes
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import fcntl
 import hashlib
 import importlib.util
@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 from xml.parsers.expat import ExpatError
+import zlib
 
 import pad_gui_alive
 import pad_resume
@@ -42,6 +43,8 @@ from pad_userland_gate import (
 MIB = 1 << 20
 RAM_WINDOW = 13308 * MIB   # a registry unit's default window pin: the 16 GB line's request (the reference units pin none)
 SHA = r"[0-9a-f]{64}"
+BOOT_LOGO_PATH = "EFI/UniXNU/boot-logo.bin"
+BOOT_LOGO_FILE_LIMIT = 32 + 1024 * 1024
 BOOT_UUID = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
 SSD = Path(os.environ.get("PIANO_SCRATCH_ROOT") or Path(__file__).resolve().parents[2] / "out/scratch")  # maintainer scratch root
 REPO_DEFAULT = Path.home() / "Downloads/XiaomiPad8Pro-Ubuntu/UniXNU-piano"
@@ -356,6 +359,9 @@ def read_esp_image(image, sha, unit, common, record=None):
     require(fat["sector_bytes"] == 4096 and fat["hidden_sectors"] == unit.esp_lba,
             f"FAT32 ESP is not built for LBA {unit.esp_lba} on the selected unit")
     files = fat["files"]
+    if logo := record.get("boot_logo"):
+        bitmap = next((data for path, data in files.items() if path.casefold() == BOOT_LOGO_PATH.casefold()), b"")
+        require(hashlib.sha256(bitmap).hexdigest() == logo["sha256"], "Boot logo differs from its ESP record")
     caches = [data for name, data in files.items() if name.lower().endswith("/kernel.macho.trustcache")]
     require(caches, "Missing kernel trust cache in the ESP")
     counts = [module_count(cache) for cache in caches]
@@ -407,6 +413,39 @@ def read_esp_image(image, sha, unit, common, record=None):
     seed_data = files.get(kernel.rsplit("/", 1)[0] + "/scratch-data.img")
     seed = common.seed_info(seed_data) if seed_data and len(seed_data) == 32 else None
     return Esp(image.parent, image, sha, sum(counts), window, record, hashes, seed)
+
+
+def boot_logo_result(stdout):
+    """Decode the tablet's checksummed transport and validate the PBLG file."""
+    match = re.search(rf"^BOOT_LOGO ({SHA})\n([A-Za-z0-9+/=\n]+)\nBOOT_LOGO_END$", stdout, re.M)
+    if not match:
+        raise ValueError("Missing boot logo response")
+    encoded = match[2].replace("\n", "")
+    if len(encoded) > 4 * ((BOOT_LOGO_FILE_LIMIT + 2) // 3):
+        raise ValueError("Boot logo response exceeds the file limit")
+    data = base64.b64decode(encoded, validate=True)
+    if not 32 <= len(data) <= BOOT_LOGO_FILE_LIMIT or hashlib.sha256(data).hexdigest() != match[1]:
+        raise ValueError("Boot logo response SHA-256 or size mismatch")
+    magic, version, width, height, fmt, stride, length, crc = struct.unpack_from("<4s7I", data)
+    if (magic != b"PBLG" or version != 1 or fmt != 1 or not 0 < width <= 1024 or not 0 < height <= 1024
+            or stride != width or length != width * height or length != len(data) - 32
+            or crc != zlib.crc32(data[32:])):
+        raise ValueError("Invalid PBLG boot logo")
+    return data, match[1]
+
+
+def logo_base_record(record):
+    return record.get("boot_logo", {}).get("base", {})
+
+
+def userland_esp(esp, unit, common):
+    base = logo_base_record(esp.record)
+    if not base:
+        return esp
+    source = read_esp(Path(base["directory"]), unit, common)
+    require(source.sha == base["sha256"] and source.cdhashes == esp.cdhashes,
+            "The source ESP for this boot logo differs from the recorded userland")
+    return source
 
 
 def getvar(result, name):
@@ -747,6 +786,70 @@ class Install:
             return result.stdout
         return None
 
+    def stage_boot_logo(self, esp, common):
+        generator = Path(__file__).resolve().parents[1] / "persist/generate-boot-logo.js"
+        shell = r"""set -eu
+umask 077
+dir=$(/usr/bin/mktemp -d /private/tmp/piano-boot-logo.XXXXXX)
+trap '/bin/rm -f "$dir/boot-logo.bin"; /bin/rmdir "$dir"' EXIT
+logo="$dir/boot-logo.bin"
+/usr/bin/osascript -l JavaScript - "$logo" >&2
+sum=$(/usr/bin/shasum -a 256 "$logo")
+printf 'BOOT_LOGO %s\n' "${sum%% *}"
+/usr/bin/base64 -i "$logo"
+printf '\nBOOT_LOGO_END\n'
+"""
+        with generator.open("rb") as source:
+            result = self.remote(shell, self.run / "boot-logo.log", 30, source, sensitive=True)
+        if result.returncode != 0:
+            self.log("Boot logo generation unavailable over macOS SSH. Using the supplied ESP.")
+            return esp
+        try:
+            data, sha = boot_logo_result(result.stdout)
+        except ValueError as error:
+            self.log(f"Boot logo rejected ({error}). Using the supplied ESP.")
+            return esp
+
+        before = common.fat32_read(esp.image, expected_sha=esp.sha)
+        previous = next((value for path, value in before["files"].items()
+                         if path.casefold() == BOOT_LOGO_PATH.casefold()), None)
+        if previous == data:
+            self.log(f"ESP already contains the generated boot logo (SHA-256 {sha}).")
+            return esp
+
+        directory = self.run / "esp-with-logo"
+        directory.mkdir(mode=0o700)
+        image = directory / "esp.img"
+        shutil.copyfile(esp.image, image)
+        require(digest(image) == esp.sha, "ESP candidate changed before boot logo staging")
+        with tempfile.TemporaryDirectory(dir=self.run) as work:
+            logo = Path(work) / "boot-logo.bin"
+            logo.write_bytes(data)
+            subprocess.run(["mcopy", "-o", "-i", str(image), str(logo), "::/" + BOOT_LOGO_PATH],
+                           env=dict(self.env, MTOOLS_SKIP_CHECK="1"), check=True, timeout=60)
+
+        image_sha = digest(image)
+        after = common.fat32_read(image, expected_sha=image_sha)
+        files = after.pop("files")
+        old_files = before.pop("files")
+        readback = next((value for path, value in files.items()
+                         if path.casefold() == BOOT_LOGO_PATH.casefold()), b"")
+        unchanged = {path: value for path, value in files.items()
+                     if path.casefold() != BOOT_LOGO_PATH.casefold()}
+        require(not after["problems"] and after == before and
+                unchanged == {path: value for path, value in old_files.items()
+                              if path.casefold() != BOOT_LOGO_PATH.casefold()},
+                "Boot logo staging changed other ESP files or FAT geometry")
+        require(hashlib.sha256(readback).hexdigest() == sha, "ESP boot logo SHA-256 read-back mismatch")
+        record = dict(esp.record, image=image.name, bytes=image.stat().st_size, sha256=image_sha,
+                      files={path: hashlib.sha256(value).hexdigest() for path, value in files.items()},
+                      boot_logo={"sha256": sha, "base": logo_base_record(esp.record) or
+                                 {"directory": str(esp.directory), "sha256": esp.sha}})
+        pad_resume.save(image.with_suffix(".json"), record)
+        image.with_suffix(".img.sha256").write_text(f"{image_sha}  {image.name}\n")
+        self.log(f"ESP boot logo SHA-256 read-back verified ({sha}). Candidate ESP {image_sha}.")
+        return replace(esp, directory=directory, image=image, sha=image_sha, record=record)
+
     def read_ssh_esp_sha(self, log):
         def disk_info(command):
             result = self.remote(f"/usr/sbin/diskutil {command}", log)
@@ -954,7 +1057,9 @@ class Install:
             esp = read_esp_image(backup, backup_sha, self.unit, common)
             changes = release_deployment(deployment_path, receipt)
             self.expected_userland = expected_paths(esp, *deployment_input(changes, links), pad=self.args.pad)
-            changes = rollback_changes(plan["sha"], esp, changes)
+            candidate_record = image.with_suffix(".json")
+            base = logo_base_record(json.loads(candidate_record.read_text())) if candidate_record.is_file() else {}
+            changes = rollback_changes(base.get("sha256", plan["sha"]), esp, changes)
         except (Stop, OSError, ValueError, TypeError, KeyError, struct.error, subprocess.SubprocessError) as error:
             changes = None
             if deployment_path is None:
@@ -1168,7 +1273,7 @@ class Install:
             print(f"[probe exit {result.returncode}]\n[stdout]\n{stdout}", file=handle)
             print(f"[stderr]\n{stderr}", file=handle)
 
-    def remote(self, shell, log, timeout=10, source=None, *, sudo=False, gui_probe=False):
+    def remote(self, shell, log, timeout=10, source=None, *, sudo=False, gui_probe=False, sensitive=False):
         deadline = time.monotonic() + timeout
         if self.remote_deadline is not None:
             deadline = min(deadline, self.remote_deadline)
@@ -1195,7 +1300,7 @@ class Install:
                 if gui_probe:
                     self.log_gui_probe(log, result, secrets)
         else:
-            result = self.command([*self.ssh_args, target, shell], log, remaining, source)
+            result = self.command([*self.ssh_args, target, shell], log, remaining, source, sensitive=sensitive)
         # Keep the last validated address across failed commands. Each use checks
         # it before falling back to multicast, which can miss a live peer.
         return result
@@ -1883,7 +1988,8 @@ class Install:
         common = load_module(self.repo / "tooling/persist/common.py", "piano_esp_common")
         esp = read_esp(self.args.esp, self.unit, common)
         require(esp.sha == plan["sha"], "Candidate ESP differs from the verified write")
-        self.expected_userland = expected_userland(esp, pad=self.args.pad)
+        source_esp = userland_esp(esp, self.unit, common)
+        self.expected_userland = expected_userland(source_esp, pad=self.args.pad)
         if esp.window > common.OLD_DARWINBOOT_WINDOW_MAX:   # the installed FD needs darwinboot/0001 for any request above 8 GiB
             self.env["PIANO_BOOT_FD_RAM_WINDOW"] = "1"
         if identity and current == identity:
@@ -1902,7 +2008,7 @@ class Install:
         self.userland_mismatch = mismatch
         rows = None
         if number == 1 and not stage:
-            rows = self.resume_payload(esp, config, mismatch)
+            rows = self.resume_payload(source_esp, config, mismatch)
             # A partial apply can leave matching live files on a stale view.
             # Retry the archive so the apply can report the boot's refresh status.
             if rows and any((root / "deployment.tar").is_file() for root in pad_resume.deployment_stages(original)):
@@ -1951,7 +2057,7 @@ class Install:
             return
         common = load_module(self.repo / "tooling/persist/common.py", "piano_esp_common")
         esp = read_esp(self.args.esp.resolve(), self.unit, common)
-        self.expected_userland = expected_userland(esp, pad=self.args.pad)
+        self.expected_userland = expected_userland(userland_esp(esp, self.unit, common), pad=self.args.pad)
         if esp.window > common.OLD_DARWINBOOT_WINDOW_MAX:   # the installed FD needs darwinboot/0001 for any request above 8 GiB
             self.env["PIANO_BOOT_FD_RAM_WINDOW"] = "1"
         expected = self.args.expect_record
@@ -1994,6 +2100,8 @@ class Install:
                 manifest_matches = self.userland_preflight(text, rows)
                 # The first installed boot judges WindowServer reports by this listing (no early-clock false gui-dead).
                 self.preflight_ws_reports()
+            if not self.maintenance_active:
+                esp = self.stage_boot_logo(esp, common)
             if self.maintenance_active:
                 self.log(f"Continuing from the existing maintenance RAM boot for {self.args.pad} ({self.unit.serial}).")
                 self.extend_maintenance()
@@ -2178,7 +2286,7 @@ def main(*, verify=False, verify_gui=False, release_launcher=None):
             run.log(f"Run folder: {run.run}")
             common = load_module(run.repo / "tooling/persist/common.py", "piano_esp_common")
             esp = read_esp(run.args.esp.resolve(), run.unit, common)
-            expected = expected_userland(esp, pad=run.args.pad)
+            expected = expected_userland(userland_esp(esp, run.unit, common), pad=run.args.pad)
             run.configure_ssh(needs_sudo=live_scan_needs_root(expected.values()))
             with run.locks():
                 log = run.run / "userland-verify.log"
