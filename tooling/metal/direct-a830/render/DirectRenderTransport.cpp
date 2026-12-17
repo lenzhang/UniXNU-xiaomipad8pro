@@ -31,6 +31,7 @@ ImportResidency imports;
 struct ResidencySnapshot {
     uint64_t private_bytes = 0, pending_count = 0, pending_bytes = 0;
     uint64_t deferred_count = 0, deferred_bytes = 0, largest_free = 0;
+    bool pending_read = false;
 };
 using MetalResidencyStats = void (*)(uint64_t* abandoned, uint64_t* cache);
 std::atomic<MetalResidencyStats> metal_residency_stats;
@@ -41,16 +42,17 @@ void emit_residency(unsigned threshold, bool refusal, const ResidencySnapshot& s
     uint64_t abandoned = 0, cache = 0;
     if (const auto provider = metal_residency_stats.load(std::memory_order_acquire))
         provider(&abandoned, &cache);
-    char line[512];
+    char line[768];
     std::snprintf(line, sizeof(line), "native-metal direct: import_threshold=%u aperture_refusal=%u "
         "import_count=%llu import_bytes=%llu va_window_bytes=%llu private_bytes=%llu "
         "pending_submissions=%llu pending_bytes=%llu deferred_frees=%llu deferred_bytes=%llu "
-        "abandoned_objects=%llu surface_cache_entries=%llu largest_free_iova_bytes=%llu",
+        "abandoned_objects=%llu surface_cache_entries=%llu largest_free_iova_bytes=%llu pending_read=%u",
         threshold, unsigned(refusal), (unsigned long long)count, (unsigned long long)total,
         (unsigned long long)window, (unsigned long long)snapshot.private_bytes,
         (unsigned long long)snapshot.pending_count, (unsigned long long)snapshot.pending_bytes,
         (unsigned long long)snapshot.deferred_count, (unsigned long long)snapshot.deferred_bytes,
-        (unsigned long long)abandoned, (unsigned long long)cache, (unsigned long long)snapshot.largest_free);
+        (unsigned long long)abandoned, (unsigned long long)cache, (unsigned long long)snapshot.largest_free,
+        unsigned(snapshot.pending_read));
     static os_log_t log = os_log_create("com.unixnu.piano.direct", "residency");
     os_log(log, "%{public}s", line);
     std::fprintf(stderr, "%s\n", line);
@@ -458,16 +460,14 @@ Allocation::~Allocation()
 ResidencySnapshot residency_snapshot(Device& device, bool imported)
 {
     ResidencySnapshot snapshot;
-    // IOSurface imports are encoded outside execute(), so their rare threshold
-    // or refusal line can take queue and report the exact pending owner. A
-    // private allocation can fail inside execute(); never recurse into queue.
-    std::unique_lock pending_lock(device.queue, std::defer_lock);
-    if (imported)
-        pending_lock.lock();
-    else
-        pending_lock.try_lock();
-    const bool read_pending = pending_lock.owns_lock();
-    if (read_pending && device.pending.commands) {
+    // A diagnostic never blocks on the submit queue and never nests it with the
+    // memory lock: try queue (a private allocation can fail inside execute(),
+    // which holds it), read the pending owners, release, then take memory.
+    // pending_read=0 in the line means the queue was busy at that instant.
+    (void)imported;
+    std::unique_lock pending_lock(device.queue, std::try_to_lock);
+    snapshot.pending_read = pending_lock.owns_lock();
+    if (snapshot.pending_read && device.pending.commands) {
         snapshot.pending_count = 1;
         std::set<const Allocation*> allocations;
         const auto& commands = *device.pending.commands;
@@ -482,6 +482,8 @@ ResidencySnapshot residency_snapshot(Device& device, bool imported)
         for (const auto* allocation : allocations)
             snapshot.pending_bytes += allocation->mapped;
     }
+    if (pending_lock.owns_lock())
+        pending_lock.unlock();
     std::lock_guard memory_lock(device.memory->mutex);
     uint64_t free_bytes = 0;
     for (const auto& [address, bytes] : device.memory->free_ranges) {
