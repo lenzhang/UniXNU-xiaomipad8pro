@@ -1,6 +1,7 @@
 #import <CoreImage/CoreImage.h>
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
+#import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #import <SystemConfiguration/SystemConfiguration.h>
@@ -310,6 +311,198 @@ static int runIOSurfaceTextures(id<MTLDevice> device)
     return nils ? 1 : 0;
 }
 
+// What Core Image hands an image-processor kernel (CIBlurProcessor is one): nil metalTexture here = the pad's abort.
+@interface ProbeProcessorKernel : CIImageProcessorKernel
+@end
+static id<MTLDevice> gProbeDevice;
+static void probeSurface(const char *who, IOSurfaceRef surface, MTLPixelFormat format)
+{
+    if (!surface) {
+        printf("%s surface=NULL\n", who);
+        return;
+    }
+    const OSType fourcc = IOSurfaceGetPixelFormat(surface);
+    printf("%s surface id=%u %zux%zu bpr=%zu bpe=%zu alloc=%zu planes=%zu fourcc=%c%c%c%c (0x%08x)\n", who,
+           IOSurfaceGetID(surface), IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface),
+           IOSurfaceGetBytesPerRow(surface), IOSurfaceGetBytesPerElement(surface), IOSurfaceGetAllocSize(surface),
+           IOSurfaceGetPlaneCount(surface), (char)(fourcc >> 24), (char)(fourcc >> 16), (char)(fourcc >> 8),
+           (char)fourcc, (unsigned)fourcc);
+    const MTLStorageMode modes[] = {MTLStorageModeShared, MTLStorageModeManaged};
+    for (int m = 0; m < 2; ++m) {
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+            width:IOSurfaceGetWidth(surface) height:IOSurfaceGetHeight(surface) mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+        desc.storageMode = modes[m];
+        id<MTLTexture> t = [gProbeDevice newTextureWithDescriptor:desc iosurface:surface plane:0];
+        printf("%s rewrap format=%lu usage=0x7 storage=%s -> %s\n", who, (unsigned long)format,
+               m ? "managed" : "shared", t ? object_getClassName(t) : "NIL");
+    }
+}
+
+@implementation ProbeProcessorKernel
++ (BOOL)processWithInputs:(NSArray<id<CIImageProcessorInput>> *)inputs arguments:(NSDictionary *)arguments
+                   output:(id<CIImageProcessorOutput>)output error:(NSError **)error
+{
+    for (NSUInteger i = 0; i < inputs.count; ++i) {
+        id<CIImageProcessorInput> in = inputs[i];
+        id<MTLTexture> t = in.metalTexture;
+        printf("processor input %lu metalTexture=%s class=%s pixelFormat=%lu usage=0x%lx storage=%lu iosurface=%p "
+               "surface=%p baseAddress=%p format=%d region=%.0fx%.0f\n", (unsigned long)i, t ? "yes" : "NIL",
+               t ? object_getClassName(t) : "-", t ? (unsigned long)t.pixelFormat : 0UL, t ? (unsigned long)t.usage : 0UL,
+               t ? (unsigned long)t.storageMode : 0UL, t ? (void *)t.iosurface : NULL, (void *)in.surface,
+               in.baseAddress, (int)in.format, in.region.size.width, in.region.size.height);
+    }
+    for (NSUInteger i = 0; i < inputs.count; ++i) {
+        if (!inputs[i].metalTexture) {
+            probeSurface("processor input-nil", inputs[i].surface, MTLPixelFormatRGBA16Float);
+            probeSurface("processor input-nil-bgra", inputs[i].surface, MTLPixelFormatBGRA8Unorm);
+        }
+    }
+    if (!output.metalTexture) {
+        probeSurface("processor output-nil", output.surface, MTLPixelFormatRGBA16Float);
+    }
+    id<MTLTexture> o = output.metalTexture;
+    printf("processor output metalTexture=%s class=%s commandBuffer=%s surface=%p baseAddress=%p format=%d\n",
+           o ? "yes" : "NIL", o ? object_getClassName(o) : "-", output.metalCommandBuffer ? "yes" : "NIL",
+           (void *)output.surface, output.baseAddress, (int)output.format);
+    if (inputs.count && inputs[0].metalTexture && o && output.metalCommandBuffer) {
+        id<MTLBlitCommandEncoder> blit = [output.metalCommandBuffer blitCommandEncoder];
+        id<MTLTexture> src = inputs[0].metalTexture;
+        NSUInteger w = MIN(src.width, o.width), h = MIN(src.height, o.height);
+        [blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(w, h, 1) toTexture:o destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+    }
+    return YES;
+}
+@end
+
+static CIImage *probeImage(NSUInteger size)
+{
+    NSMutableData *pixels = [NSMutableData dataWithLength:size * size * 4];
+    uint8_t *input = pixels.mutableBytes;
+    for (NSUInteger i = 0; i < size * size; ++i) {
+        input[i * 4] = (i % size) < size / 2 ? 240 : 16;
+        input[i * 4 + 1] = (i / size) < size / 2 ? 48 : 200;
+        input[i * 4 + 2] = 96;
+        input[i * 4 + 3] = 255;
+    }
+    return [CIImage imageWithBitmapData:pixels bytesPerRow:size * 4 size:CGSizeMake(size, size)
+                                 format:kCIFormatRGBA8 colorSpace:nil];
+}
+
+// A processor kernel with no MPS: prints what CI passes as input/output (separates CI's wrap from CIBlurProcessor).
+static int runCIProcessor(id<MTLDevice> device, NSUInteger size, BOOL toTexture)
+{
+    CGRect bounds = CGRectMake(0, 0, size, size);
+    CIContext *context = [CIContext contextWithMTLDevice:device options:nil];
+    printf("ci context %s\n", context.description.UTF8String);
+    NSError *applyError = nil;
+    CIImage *processed = [ProbeProcessorKernel applyWithExtent:bounds inputs:@[probeImage(size)] arguments:@{}
+                                                         error:&applyError];
+    printError("CIImageProcessorKernel applyWithExtent", applyError);
+    if (!processed) {
+        return failure("applyWithExtent returned nil");
+    }
+    if (!toTexture) {
+        CGImageRef cg = [context createCGImage:processed fromRect:bounds];
+        printf("ci-processor createCGImage=%s\n", cg ? "ok" : "NULL");
+        if (cg) {
+            CGImageRelease(cg);
+        }
+        return cg ? 0 : 1;
+    }
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                     width:size height:size mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+    desc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> target = [device newTextureWithDescriptor:desc];
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    if (!target || !command) {
+        return failure("destination texture or command buffer is nil");
+    }
+    [context render:processed toMTLTexture:target commandBuffer:command bounds:bounds colorSpace:CGColorSpaceCreateDeviceRGB()];
+    [command commit];
+    [command waitUntilCompleted];
+    printf("ci-processor toMTLTexture status=%ld error=%s\n", (long)command.status,
+           command.error.description.UTF8String ?: "none");
+    return command.status == MTLCommandBufferStatusCompleted ? 0 : 1;
+}
+
+// The blur rendered into an explicit destination texture (no CGImage, no bitmap readback).
+static int runCIBlurToTexture(id<MTLDevice> device, NSUInteger size)
+{
+    CGRect bounds = CGRectMake(0, 0, size, size);
+    CIContext *context = [CIContext contextWithMTLDevice:device options:nil];
+    CIImage *blurred = [[probeImage(size) imageByApplyingFilter:@"CIGaussianBlur"
+                                            withInputParameters:@{kCIInputRadiusKey: @8.0}] imageByCroppingToRect:bounds];
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                     width:size height:size mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+    desc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> target = [device newTextureWithDescriptor:desc];
+    id<MTLCommandBuffer> command = [[device newCommandQueue] commandBuffer];
+    if (!target || !command) {
+        return failure("destination texture or command buffer is nil");
+    }
+    fprintf(stderr, "probe stage: CI blur render:toMTLTexture %lux%lu\n", (unsigned long)size, (unsigned long)size);
+    [context render:blurred toMTLTexture:target commandBuffer:command bounds:bounds colorSpace:CGColorSpaceCreateDeviceRGB()];
+    [command commit];
+    [command waitUntilCompleted];
+    printf("ci-blur toMTLTexture status=%ld error=%s\n", (long)command.status,
+           command.error.description.UTF8String ?: "none");
+    return command.status == MTLCommandBufferStatusCompleted ? 0 : 1;
+}
+
+// CoreVideo's Metal texture cache over IOSurface-backed pixel buffers: every CVReturn printed.
+static int runCVMetalTextureCache(id<MTLDevice> device)
+{
+    CVMetalTextureCacheRef cache = NULL;
+    CVReturn rc = CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, device, NULL, &cache);
+    printf("cvmtc CVMetalTextureCacheCreate rc=%d cache=%p\n", rc, (void *)cache);
+    if (rc != kCVReturnSuccess || !cache) {
+        return 1;
+    }
+    struct Case { const char *name; OSType type; MTLPixelFormat format; };
+    const struct Case cases[] = {
+        {"BGRA8", kCVPixelFormatType_32BGRA, MTLPixelFormatBGRA8Unorm},
+        {"RGBAHalf", kCVPixelFormatType_64RGBAHalf, MTLPixelFormatRGBA16Float},
+    };
+    const NSUInteger sizes[] = {64, 1024};
+    int bad = 0;
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; ++c) {
+        for (size_t s = 0; s < 2; ++s) {
+            NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+                                    (id)kCVPixelBufferMetalCompatibilityKey: @YES};
+            CVPixelBufferRef pb = NULL;
+            CVReturn prc = CVPixelBufferCreate(kCFAllocatorDefault, sizes[s], sizes[s], cases[c].type,
+                                               (__bridge CFDictionaryRef)attrs, &pb);
+            CVMetalTextureRef tex = NULL;
+            CVReturn trc = pb ? CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pb, NULL,
+                                                                          cases[c].format, sizes[s], sizes[s], 0, &tex)
+                              : kCVReturnError;
+            id<MTLTexture> mtl = tex ? CVMetalTextureGetTexture(tex) : nil;
+            printf("cvmtc %s %lux%lu CVPixelBufferCreate rc=%d iosurface=%p CreateTextureFromImage rc=%d texture=%s class=%s\n",
+                   cases[c].name, (unsigned long)sizes[s], (unsigned long)sizes[s], prc,
+                   pb ? (void *)CVPixelBufferGetIOSurface(pb) : NULL, trc, mtl ? "yes" : "NIL",
+                   mtl ? object_getClassName(mtl) : "-");
+            bad += prc != kCVReturnSuccess || trc != kCVReturnSuccess || !mtl;
+            if (tex) {
+                CFRelease(tex);
+            }
+            if (pb) {
+                CVPixelBufferRelease(pb);
+            }
+        }
+    }
+    CVMetalTextureCacheFlush(cache, 0);
+    CFRelease(cache);
+    printf("cvmtc failures=%d\n", bad);
+    return bad ? 1 : 0;
+}
+
 static int runMPS(id<MTLDevice> device, BOOL floatTexture)
 {
     const NSUInteger size = 64;
@@ -361,7 +554,7 @@ static int runMPS(id<MTLDevice> device, BOOL floatTexture)
 }
 
 static const char *const ciCases[] = {"ci-64", "ci-1024", "ci-cgimage-64", "ci-cgimage-1024", "ci-cgimage-1024-rgbah", NULL};
-static const char *const surfaceCases[] = {"iosurface-textures", NULL};
+static const char *const surfaceCases[] = {"iosurface-textures", "cvmtc", "ci-processor-cgimage", "ci-processor-texture", "ci-blur-texture", NULL};
 static const char *const mpsCases[] = {"mps-RGBA16Float", "mps-BGRA8Unorm", NULL};
 
 static int childMain(const char *name)
@@ -371,6 +564,7 @@ static int childMain(const char *name)
         if (!device) {
             return failure("MTLCreateSystemDefaultDevice returned nil");
         }
+        gProbeDevice = device;
         printf("case %s device=%s\n", name, object_getClassName(device));
         if (!strcmp(name, ciCases[0]) || !strcmp(name, ciCases[1])) {
             return runCI(device, !strcmp(name, ciCases[0]) ? 64 : 1024);
@@ -386,6 +580,18 @@ static int childMain(const char *name)
         }
         if (!strcmp(name, surfaceCases[0])) {
             return runIOSurfaceTextures(device);
+        }
+        if (!strcmp(name, "cvmtc")) {
+            return runCVMetalTextureCache(device);
+        }
+        if (!strcmp(name, "ci-processor-cgimage")) {
+            return runCIProcessor(device, 256, NO);
+        }
+        if (!strcmp(name, "ci-processor-texture")) {
+            return runCIProcessor(device, 256, YES);
+        }
+        if (!strcmp(name, "ci-blur-texture")) {
+            return runCIBlurToTexture(device, 256);
         }
         if (!strcmp(name, mpsCases[0]) || !strcmp(name, mpsCases[1])) {
             return runMPS(device, !strcmp(name, mpsCases[0]));

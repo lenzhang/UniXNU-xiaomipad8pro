@@ -86,3 +86,13 @@ host harness's `DYLD_INSERT_LIBRARIES` interposer is specific to the harness.
 intermediates -> CIBlurProcessor -> MPS "source may not be nil"). `--iosurface` (also in `--all`) creates IOSurface-backed
 textures (RGBA8Unorm, BGRA8Unorm, RGBA16Float; 64 and 1024 square; usage Read, Read|Write, Read|Write|RenderTarget;
 shared and managed) and prints every nil with its inputs, then `iosurface textures made=N nil=M`.
+
+## CI wrap cases (added 12-17, after the pad2 reproduction)
+
+`--iosurface` (and `--all`) also runs: `cvmtc` (CVMetalTextureCacheCreate + CreateTextureFromImage over IOSurface-backed
+BGRA8 and RGBAHalf pixel buffers, every CVReturn printed); `ci-processor-cgimage` / `ci-processor-texture` (a probe
+CIImageProcessorKernel with no MPS: prints the input/output metalTexture, class, pixel format, usage, storage and IOSurface
+CI hands it; when a metalTexture is NIL it dumps the IOSurface (id, size, bytes per row, alloc size, fourcc) and re-wraps it
+with newTextureWithDescriptor:iosurface:plane: to show whether our device refuses it); `ci-blur-texture` (CIGaussianBlur
+rendered into an explicit private MTLTexture). On the Mac (Apple GPU) CI passes a 256x256 IOSurface-backed RGBA16Float
+texture (format 115, usage 0x7, shared) to the kernel.
