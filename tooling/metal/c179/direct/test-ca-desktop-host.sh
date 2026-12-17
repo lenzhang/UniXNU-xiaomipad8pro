@@ -131,6 +131,7 @@ for variant; do
         blur) env_variant=(WSDRAG_BLUR=1) ;;
         partial) env_variant=(WSDRAG_PARTIAL=1) ;;
         shape-mask) env_variant=(WSDRAG_SHAPE_MASK=1 PIANO_DIRECT_TRACE=1) ;;
+        fbf-waitset) env_variant=(WSDRAG_FBF_WAITSET=1) ;;
         wallpaper) env_variant=(WSDRAG_WALLPAPER="${CA_DESKTOP_WALLPAPER:-/System/Library/Wallpapers/.default/DefaultAerial.jpg}") ;;
         selectors) env_variant=(WSDRAG_SELREQUIRE="$here/ws-stack-selectors.txt") ;;
         iosprobe) env_variant=(WSDRAG_IOSPROBE=1) ;;
@@ -216,6 +217,19 @@ for variant; do
     fi
     if [ "$variant" = swap-sync ] && [ -z "$reason" ] && [ -z "$swap_sync_wait" ]; then
         reason="missing swap_sync_wait timing summary"
+    fi
+    if [ "$variant" = fbf-waitset ] && [ -z "$reason" ]; then
+        ws_fbf_cap=$(sed -n 's/^fbf_waitset_cap fbf_supported=\([0-9]*\).*/\1/p' "$log" | tail -1)
+        ws_fbf_draws=$(sed -n 's/^fbf_waitset .* fbf_draws=\([0-9]*\).*/\1/p' "$log" | tail -1)
+        ws_full_waits=$(sed -n 's/^fbf_waitset .* full_wait_sets=\([0-9]*\).*/\1/p' "$log" | tail -1)
+        ws_elided=$(sed -n 's/^fbf_waitset .* elided=\([0-9]*\).*/\1/p' "$log" | tail -1)
+        ws_render_line=$(grep -m1 '^native-metal render: ' "$log" || true)
+        if [ "${ws_fbf_cap:-0}" != 1 ]; then reason="device answered isFramebufferReadSupported=${ws_fbf_cap:-missing}"
+        elif [ "${ws_fbf_draws:-0}" = 0 ]; then reason="no FBF draws recorded by fbf-waitset variant"
+        elif [ "${ws_full_waits:-x}" != 0 ]; then reason="fbf-waitset emitted ${ws_full_waits:-?} full Turnip-0007 wait sets"
+        elif [ "${ws_elided:-0}" = 0 ]; then reason="fbf-waitset elided 0 non-overlapping FBF draws"
+        elif ! printf '%s\n' "$ws_render_line" | grep -q 'fbf_full_wait_sets=0'; then reason="native-metal render stats line missing fbf_full_wait_sets=0"
+        fi
     fi
     pipelines=$(grep -c '^census [0-9]* pipeline ' "$log")
     # The distinct Metal function names Core Animation used: vertex/fragment names from its pipeline descriptors,

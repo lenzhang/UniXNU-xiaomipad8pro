@@ -402,6 +402,7 @@ static void printCensus() {
 @interface NSObject (WsdragDirectInit)
 - (instancetype)initWithAcceleratorPort:(uint32_t)port;
 @end
+static void *gDirectBundleHandle = nullptr;
 static id<MTLDevice> directHostDevice(const char *bundle) {
     auto setup = (void (*)(unsigned))dlsym(RTLD_DEFAULT, "piano_phase3_host_setup");
     if (!setup) { puts("FAIL: piano_phase3_host_setup missing (DYLD_INSERT_LIBRARIES phase3-iokit.dylib)"); exit(1); }
@@ -409,11 +410,24 @@ static id<MTLDevice> directHostDevice(const char *bundle) {
     NSString *exe = [@(bundle) stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetal"];
     void *h = dlopen(exe.fileSystemRepresentation, RTLD_LOCAL | RTLD_NOW);
     if (!h) { printf("FAIL: dlopen %s\n", dlerror()); exit(1); }
+    gDirectBundleHandle = h;
     Class principal = NSClassFromString(@"NativeAdrenoMetalDevice");
     if (!principal) { puts("FAIL: no NativeAdrenoMetalDevice"); exit(1); }
     return [[principal alloc] initWithAcceleratorPort:0x1000u];   // an init-family call, so ARC hands over the allocation
 }
 struct HostStats { unsigned v[64]; };
+struct FbfSyncStatsSnapshot {
+    uint64_t render_chunks, fbf_chunks, fbf_draws, full_wait_sets;
+    uint64_t sysmem_flushes, clear_invalidates, gmem_invalidates, general_discharges, elided;
+};
+static bool readFbfSyncStats(FbfSyncStatsSnapshot &out) {
+    auto fn = (void (*)(FbfSyncStatsSnapshot *))dlsym(RTLD_DEFAULT, "piano_render_fbf_sync_stats");
+    if (!fn && gDirectBundleHandle)
+        fn = (void (*)(FbfSyncStatsSnapshot *))dlsym(gDirectBundleHandle, "piano_render_fbf_sync_stats");
+    if (!fn) return false;
+    fn(&out);
+    return true;
+}
 static bool readHostStats(DirectHostStats *out) {
     auto stats = (void (*)(void *))dlsym(RTLD_DEFAULT, "piano_phase3_host_stats");
     if (!stats || !out) return false;
@@ -428,6 +442,15 @@ static void printHostStats() {
     printf("host_stats opens=%u compute=%u dispatches=%u renders=%u blits=%u draws=%u binDraws=%u tiles=%u resolves=%u imports=%u importedWrites=%u retired=%u liveImports=%llu\n",
            h.opens, h.compute, h.dispatches, h.renders, h.blits, h.draws, h.binDraws, h.tiles, h.resolves, h.boImports, h.importedWrites, h.retired,
            (unsigned long long)h.liveImports);
+    FbfSyncStatsSnapshot fbf{};
+    if (readFbfSyncStats(fbf)) {
+        printf("fbf_sync_stats render_chunks=%llu fbf_chunks=%llu fbf_draws=%llu full_wait_sets=%llu sysmem_flushes=%llu clear_invalidates=%llu gmem_invalidates=%llu general_discharges=%llu elided=%llu\n",
+               (unsigned long long)fbf.render_chunks, (unsigned long long)fbf.fbf_chunks,
+               (unsigned long long)fbf.fbf_draws, (unsigned long long)fbf.full_wait_sets,
+               (unsigned long long)fbf.sysmem_flushes, (unsigned long long)fbf.clear_invalidates,
+               (unsigned long long)fbf.gmem_invalidates, (unsigned long long)fbf.general_discharges,
+               (unsigned long long)fbf.elided);
+    }
 }
 
 static double nowMs() {
@@ -556,7 +579,7 @@ static CALayer *window(CGRect f, NSString *title, id content) {
 // masksToBounds, and keyboard-key style rounded rects — a fill with a 1 px border. Each takes a different shader/mask
 // path in Core Animation's renderer; the census shows which one each layer hits.
 static void addShapes(CALayer *root, double W, double H) {
-    if (!getenv("WSDRAG_SHAPES")) return;
+    if (!getenv("WSDRAG_SHAPES") && !getenv("WSDRAG_FBF_WAITSET")) return;
     CALayer *circle = [CALayer layer];
     circle.frame = CGRectMake(24, H * 0.55, 120, 120);
     circle.cornerRadius = 60;                       // half its size: a circle
@@ -590,15 +613,17 @@ static void addShapes(CALayer *root, double W, double H) {
 }
 
 static void addShapeMask(CALayer *root, double W, double H) {
-    if (!getenv("WSDRAG_SHAPE_MASK")) return;
+    if (!getenv("WSDRAG_SHAPE_MASK") && !getenv("WSDRAG_FBF_WAITSET")) return;
     // Exact pad1 row c (window corner) + row e (login avatar circle & password pill) primitives:
     // masksToBounds=YES with sublayers forces Core Animation onto the fc_dest_count=1 corner-mask
     // pass (fixed_vert_lph_spc + fixed_frag_lph_cpf, hardware blend OFF) that draws four corner
     // triangles and requires framebuffer fetch (isFramebufferReadSupported == YES).
-    CALayer *bg = [CALayer layer];
-    bg.frame = CGRectMake(0, 0, W, H);
-    bg.backgroundColor = rgb(0.2, 0.5, 0.85, 1);
-    [root addSublayer:bg];
+    if (!getenv("WSDRAG_FBF_WAITSET")) {
+        CALayer *bg = [CALayer layer];
+        bg.frame = CGRectMake(0, 0, W, H);
+        bg.backgroundColor = rgb(0.2, 0.5, 0.85, 1);
+        [root addSublayer:bg];
+    }
 
     CALayer *win = [CALayer layer];
     win.frame = CGRectMake(32, 36, 220, 160);
@@ -810,11 +835,12 @@ int main(int argc, char **argv) {
             if (m) method_setImplementation(m, (IMP)forceNoFbfAnswer);
         }
         const bool shapeMask = getenv("WSDRAG_SHAPE_MASK") != nullptr;
-        if (shapeMask) {
+        const bool fbfWaitset = getenv("WSDRAG_FBF_WAITSET") != nullptr;
+        if (shapeMask || fbfWaitset) {
             SEL sel = sel_registerName("isFramebufferReadSupported");
             const bool fbf = [(id)device respondsToSelector:sel] &&
                              ((BOOL (*)(id, SEL))objc_msgSend)(device, sel);
-            printf("shape_mask fbf_supported=%d\n", int(fbf));
+            printf("%s fbf_supported=%d\n", shapeMask ? "shape_mask" : "fbf_waitset_cap", int(fbf));
         }
         if (getenv("WSDRAG_IOSPROBE")) {   // IOSurface/linear texture creation matrix: which (size, format, usage) the Direct device refuses
             struct Fmt { MTLPixelFormat mtl; OSType fourcc; int bpe; const char *name; };
@@ -1172,7 +1198,29 @@ int main(int argc, char **argv) {
         for (auto &p : per) printf("thread_cpu_ms_per_frame %.3f %s\n", p.first, p.second.c_str());
         if (census) printCensus();
         if (getenv("WSDRAG_DEVICE_BUNDLE")) printHostStats();
-        if (swapSync) fflush(stdout);
+        if (fbfWaitset && getenv("WSDRAG_DEVICE_BUNDLE")) {
+            FbfSyncStatsSnapshot fbf{};
+            const int totalFrames = warm + frames;
+            if (!readFbfSyncStats(fbf)) {
+                puts("FAIL: fbf_waitset could not resolve piano_render_fbf_sync_stats");
+                failed = true;
+            } else {
+                const double denom = totalFrames > 0 ? double(totalFrames) : 1.0;
+                printf("fbf_waitset frames=%d fbf_draws=%llu fbf_draws_per_frame=%.2f "
+                       "full_wait_sets=%llu full_wait_sets_per_frame=%.2f "
+                       "sysmem_flushes=%llu clear_invalidates=%llu gmem_invalidates=%llu elided=%llu\n",
+                       totalFrames, (unsigned long long)fbf.fbf_draws, fbf.fbf_draws / denom,
+                       (unsigned long long)fbf.full_wait_sets, fbf.full_wait_sets / denom,
+                       (unsigned long long)fbf.sysmem_flushes, (unsigned long long)fbf.clear_invalidates,
+                       (unsigned long long)fbf.gmem_invalidates, (unsigned long long)fbf.elided);
+                if (fbf.fbf_draws == 0 || fbf.full_wait_sets != 0) {
+                    printf("FAIL: fbf_waitset fbf_draws=%llu full_wait_sets=%llu\n",
+                           (unsigned long long)fbf.fbf_draws, (unsigned long long)fbf.full_wait_sets);
+                    failed = true;
+                }
+            }
+        }
+        fflush(stdout);
         CFRelease(surface);
         return failed ? 1 : 0;
     }
