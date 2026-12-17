@@ -800,7 +800,7 @@ printf 'BOOT_LOGO %s\n' "${sum%% *}"
 printf '\nBOOT_LOGO_END\n'
 """
         with generator.open("rb") as source:
-            result = self.remote(shell, self.run / "boot-logo.log", 30, source, sensitive=True)
+            result = self.remote(shell, self.run / "esp-logo.log", 30, source, sensitive=True)
         if result.returncode != 0:
             self.log("Boot logo generation unavailable over macOS SSH. Using the supplied ESP.")
             return esp
