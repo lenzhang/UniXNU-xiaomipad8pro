@@ -583,13 +583,13 @@ class RunnerTests(unittest.TestCase):
     def test_the_sudo_credential_travels_on_standard_input_only(self):
         self.assertEqual(self.rig.run().returncode, 0)
         root = [call for call in self.rig.calls if call["command"].startswith("/usr/bin/sudo -S -p '' sh -c ")]
-        self.assertEqual(len(root), 5)   # root rows: flips-over-copies-while-lit, pmset-defaults-no-override,
-        # lw-quiet-active-resumed-at-login, prexnu-stage-byte-handoff and npu-cdsp-fastrpc-serving
+        self.assertEqual(len(root), 6)   # includes the GPU faults row's WindowServer service read
         self.assertTrue(all(call["stdin"] == CREDENTIAL + "\n" for call in root))
         self.assertTrue(any("log show --start" in call["command"] and "kern.boottime" in call["command"]
                             and "flip mode:" in call["command"] for call in root))
         self.assertTrue(any("/private/var/db/piano-userland/pmset-defaults" in call["command"] for call in root))
         self.assertTrue(any("launchctl print system/com.unixnu.piano-lw-quiet" in call["command"] for call in root))
+        self.assertTrue(any("launchctl print system/com.apple.WindowServer" in call["command"] for call in root))
         self.assertTrue(any("machdep.piano_sdam_survey" in call["command"] for call in root))
         self.assertTrue(any("machdep.piano_fastrpc_state" in call["command"] for call in root))
         self.assertTrue(all(call["command"].endswith("echo \"REGRESS-RC=$?\"'") for call in root))
@@ -747,6 +747,7 @@ class ChecksFileTests(unittest.TestCase):
     def test_gpu_fault_row_reports_counts_and_fails_on_recovery_with_restart(self):
         row = next(check for check in self.checks if check.id == "gpu-smmu-faults-recover-events-this-boot")
         self.assertTrue(row.owner_free)
+        self.assertTrue(row.root)
         for faults, events, pf, single, runs, want in (
             (0, 0, 0, 0, 1, "PASS"),
             (2, 0, 0, 0, 2, "PASS"),
