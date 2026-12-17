@@ -1579,7 +1579,7 @@ private:
       const bool damageOk = damageAllowed(cfg.damageMode && !damageOff, job.refresh ? frameCovered : covered, fullDue);
       Plan plan = planJob(panelState, job, on, panelRect(kW, kH), damageOk);
       if (plan.full && fullDue && !job.refresh && cfg.damageMode && !damageOff && !job.frameAll) result.periodic++;
-      if (plan.tryFlip) {
+      if (plan.tryFlip && covered) {
         flipped = !(cfg.flipRefusesSome && random() % 4 == 0);
         if (flipped) {
           flippedSurface = job.base;

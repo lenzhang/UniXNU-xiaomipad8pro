@@ -25,7 +25,7 @@ main = r'''
 using namespace gopcompose;
 // One swap through the role mapping and the pipeline, then the copy thread's cursor step for it.
 static bool present(NativeGopDisplay &d, LayerRoles &roles, Pipeline &pipe, const SwapLayers &in, const SlotKind kinds[kLayers],
-                    Job *presented = nullptr)
+                    Job *presented = nullptr, bool covered = true, bool *uncoveredFlip = nullptr)
 {
   LayerChange change;
   const auto job = pipe.swapJob(roles.resolve(in, kinds, &pipe.layers), true, 1, true, &change);
@@ -41,7 +41,8 @@ static bool present(NativeGopDisplay &d, LayerRoles &roles, Pipeline &pipe, cons
   }
   const Rect onPanel = glyph ? Rect{job.x1, job.y1, int32_t(glyph->width), int32_t(glyph->height)} : Rect{};
   bool flipped = false;
-  return d.runCursorJob(job, static_cast<IOSurface *>(const_cast<void *>(job.base)), glyph, o, onPanel, true, flipped);
+  return d.runCursorJob(job, static_cast<IOSurface *>(const_cast<void *>(job.base)), glyph, o, onPanel, covered, flipped,
+                        false, uncoveredFlip);
 }
 
 static void windowServerLosslessDesktop()
@@ -179,8 +180,24 @@ static void directDesktopWithCursor()
   std::puts("NativeGopDisplay direct cursor: 4 leased desktop hits, cursor=0 for valid glyphs, move/hide and both lease owners retired");
 }
 
+static void uncoveredCombinedFrame()
+{
+  NativeGopDisplay d;
+  LayerRoles roles;
+  Pipeline pipe;
+  IOSurface desktop{.format = 'BGRA', .width = 3200, .height = 2136, .rowBytes = 12800}, arrow;
+  const SlotKind kinds[kLayers] = {SlotKind::base, SlotKind::cursor};
+  Job job;
+  bool withheld = false;
+  assert(!present(d, roles, pipe, {.mask = 3, .surface = {&desktop, &arrow}, .x1 = 10, .y1 = 10, .dirty = {}}, kinds,
+                  &job, false, &withheld));
+  assert(job.kind == Job::kFull && withheld && d.dpu.calls.empty() && !d.fPanel.flipped && !d.fLosslessFlips);
+  std::puts("NativeGopDisplay cursor path: an uncovered combined frame is withheld before any DMA4/DPU call");
+}
+
 int main()
 {
+  uncoveredCombinedFrame();
   directDesktopWithCursor();
   windowServerLosslessDesktop();
   NativeGopDisplay d;

@@ -237,5 +237,5 @@ struct NativeGopDisplay {
   static IOMemoryDescriptor *fillCursorGlyph(PianoDpuCursorRequest &, IOSurface *, const gopcompose::Overlay &);
   void recordCursor(const PianoDpuCursorRequest &, bool);
   bool runCursorJob(const Job &job, IOSurface *base, IOSurface *glyph, const gopcompose::Overlay &o, const Rect &onPanel,
-                    bool covered, bool &flipped, bool leasedBase = false);
+                    bool covered, bool &flipped, bool leasedBase = false, bool *uncoveredFlip = nullptr);
 };

@@ -842,7 +842,8 @@ private:
     void cursorRefusal(PianoDpuCursorResult, uint32_t routeReason = 0);
     static IOMemoryDescriptor *fillCursorGlyph(PianoDpuCursorRequest &, IOSurface *, const gopcompose::Overlay &);
     void recordCursor(const PianoDpuCursorRequest &, bool visible);
-    bool runCursorJob(const Job &, IOSurface *, IOSurface *, const gopcompose::Overlay &, const Rect &, bool, bool &, bool leasedBase = false);
+    bool runCursorJob(const Job &, IOSurface *, IOSurface *, const gopcompose::Overlay &, const Rect &, bool, bool &, bool leasedBase = false,
+                      bool *uncoveredFlip = nullptr);
     bool findFlipService();
     // The flip trace (GopFlipTrace.h): every PianoDpu present of the built-in display, and the swap's completion judged. The state is
     // at file scope (gFlipTrace: the class is at its allocation bound); these only build the records, never inlined (frame limits).
@@ -1139,6 +1140,8 @@ gopcompose::fliptrace::JobInfo gFlipTraceWait;
 uint64_t gFlipTraceDoneEntry = gopcompose::fliptrace::kNoEntry;
 struct sysctl_oid gFlipTraceOid;
 bool gFlipTraceRegistered = false;
+// Full-frame presents kept off the DPU because no retired producer fence covered them. File scope: the class is at its allocation bound.
+uint64_t gFlipWithheldUncovered = 0;
 
 bool cursorPlaneEnabled()
 {
@@ -5335,7 +5338,7 @@ void NativeGopDisplay::recordCursor(const PianoDpuCursorRequest &cursor, bool vi
 }
 
 bool NativeGopDisplay::runCursorJob(const Job &job, IOSurface *base, IOSurface *glyph, const gopcompose::Overlay &o,
-                                    const Rect &onPanel, bool covered, bool &flipped, bool leasedBase)
+                                    const Rect &onPanel, bool covered, bool &flipped, bool leasedBase, bool *uncoveredFlip)
 {
     using Work = gopcompose::CursorWork;
     using Result = PianoDpuCursorResult;
@@ -5348,6 +5351,11 @@ bool NativeGopDisplay::runCursorJob(const Job &job, IOSurface *base, IOSurface *
     }
     if (work == Work::shadow || fScaledPixels) {
         cursorRefusal(fScaledPixels ? Result::scaled : Result::shadow);
+        return false;
+    }
+    if (work == Work::frame && !covered) {
+        // Never let DMA4's combined present bypass drawJob's covered-only flip rule.
+        if (uncoveredFlip) *uncoveredFlip = true;
         return false;
     }
     auto &cursor = fSwapTimeline->planeCursor;
@@ -5485,7 +5493,12 @@ bool NativeGopDisplay::drawJob(const Job &job, bool covered, bool *flipped, bool
         if (fFrameInfoMode && !job.refresh)
             fFrameInfoFlipTime = fFrameInfoMode == gopframeinfo::kAbsolute ? mach_absolute_time() : mach_continuous_time();
     };
-    if (!job.scaledWidth && !job.scaledHeight && runCursorJob(job, base, cursor, o, onPanel, frameCovered, *flipped)) {
+    bool flipWithheld = false;
+    const bool cursorHandled = !job.scaledWidth && !job.scaledHeight &&
+        runCursorJob(job, base, cursor, o, onPanel, frameCovered, *flipped, false, &flipWithheld);
+    if (flipWithheld)
+        __atomic_add_fetch(&gFlipWithheldUncovered, 1, __ATOMIC_RELAXED);
+    if (cursorHandled) {
         if (*flipped) flipAccount();
         if (shown) *shown = *flipped;
         if (!onPanel.empty()) {
@@ -5521,7 +5534,10 @@ bool NativeGopDisplay::drawJob(const Job &job, bool covered, bool *flipped, bool
     }
     auto &request = fSwapTimeline->flip;
     request = {};
-    if (plan.tryFlip && dpuFlip(base, &request, frameCovered)) {
+    if (plan.tryFlip && !frameCovered && !flipWithheld)
+        __atomic_add_fetch(&gFlipWithheldUncovered, 1, __ATOMIC_RELAXED);
+    // An uncovered swap is still being written: compose it into the boot framebuffer instead of scanning its live IOSurface.
+    if (plan.tryFlip && frameCovered && dpuFlip(base, &request, frameCovered)) {
         *flipped = true;
         // PianoDpuFlip returns at the latch: this is the latch as the worker saw it (a new surface only, on the 120 Hz contract).
         flipAccount();
@@ -6710,6 +6726,7 @@ int NativeGopDisplay::directStats(struct sysctl_oid *, void *arg, int, struct sy
     };
     append("", "hits", &display->fDirectHits);
     append("", "fallbacks", &display->fDirectFallbacks);
+    append("", "flip-withheld-uncovered", &gFlipWithheldUncovered);
     const char *const names[] = {
         "none", "disabled", "layers", "roles", "z-order", "detach", "geometry", "color", "format", "bounds",
         "missing-fence", "pending-fence", "visibility", "hardware", "in-flight", "serial", "cursor", "slot-move", "seed", "lease"
