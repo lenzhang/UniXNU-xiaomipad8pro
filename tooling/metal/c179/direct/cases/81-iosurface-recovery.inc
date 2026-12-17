@@ -179,6 +179,69 @@ void lostAndReopen(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrar
     puts("import-recovery: lost offers dropped, exact-discard reopen released the old import");
 }
 
+void mixedComputeFirst(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> shaders)
+{
+    const auto baseline = readStats();
+    const auto cache = [(id)device directIOSurfaceImportCacheCount];
+    @autoreleasepool {
+        auto surface = videoSurface();
+        MTLTextureDescriptor* desc[2];
+        videoDescriptors(desc);
+        id<MTLTexture> views[2];
+        for (unsigned i = 0; i < 2; ++i) {
+            views[i] = [device newTextureWithDescriptor:desc[i] iosurface:surface plane:i];
+            require(views[i], "import the mixed recovery x420 plane");
+        }
+
+        NSError* error = nil;
+        auto source = [device newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+            "kernel void recoverSample(texture2d<float> image [[texture(0)]], device uint* result [[buffer(0)]]) {"
+            " constexpr sampler filter(coord::normalized, address::clamp_to_edge, filter::linear);"
+            " result[0] = uint(image.sample(filter, float2(0.5)).r * 255.0); }" options:nil error:&error];
+        require(source && !error, error.localizedDescription.UTF8String ?: "compile the mixed recovery sampler");
+        auto pipeline = [device newComputePipelineStateWithFunction:[source newFunctionWithName:@"recoverSample"] error:&error];
+        auto result = [device newBufferWithLength:16 options:shared];
+        require(pipeline && result && !error, "create the mixed recovery compute pipeline");
+
+        require(symbol<decltype(&dmHoldNextFence)>("dmHoldNextFence")(), "arm the mixed recovery loss fixture");
+        auto compute = [queue commandBuffer];
+        auto encoder = [compute computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setTexture:views[1] atIndex:0]; // Chroma reaches the compute fence first.
+        [encoder setBuffer:result offset:0 atIndex:0];
+        [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [encoder endEncoding];
+        [compute commit];
+        require(symbol<decltype(&piano_phase3_host_wait_for_fence)>("piano_phase3_host_wait_for_fence")(),
+                "the mixed compute command did not reach its fence");
+
+        auto* targetDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:64 height:64 mipmapped:NO];
+        targetDesc.storageMode = MTLStorageModeShared;
+        targetDesc.usage = MTLTextureUsageRenderTarget;
+        auto target = [device newTextureWithDescriptor:targetDesc];
+        auto render = [[device newCommandQueue] commandBuffer];
+        encodeRender(device, render, shaders, target, false, false, true, views[0]);
+        [render commit];
+        require(symbol<decltype(&dmNotifyVmLoss)>("dmNotifyVmLoss")(), "lose the mixed compute-first connection");
+        [compute waitUntilCompleted];
+        [render waitUntilCompleted];
+        require(compute.status == MTLCommandBufferStatusError && render.status == MTLCommandBufferStatusError,
+                "NotResponding must fail both mixed commands before revival");
+        require(readStats().liveImportBytes > baseline.liveImportBytes,
+                "the mixed unresolved commands must retain their x420 import");
+        CFRelease(surface);
+    }
+    require(readStats().liveImportBytes > baseline.liveImportBytes,
+            "caller release freed the mixed import before its exact fence outcome");
+    require(symbol<decltype(&dmReviveVm)>("dmReviveVm")(), "revive the mixed compute-first connection");
+    finish([[device newCommandQueue] commandBuffer]); // Exact discard must release both owners before this succeeds.
+    requireBaseline(device, baseline, cache, "mixed compute-first revival kept the x420 import pinned");
+    require([(id)device directAbandonedResidencyCount] == 0,
+            "recoverable compute NotResponding populated abandonedResidency");
+    puts("import-recovery: mixed compute-first exact discard released the import and admitted new work");
+}
+
 } // namespace importRecoveryFixture
 
 void dm81(id<MTLDevice> device, char** argv)
@@ -187,6 +250,8 @@ void dm81(id<MTLDevice> device, char** argv)
     auto shaders = library(device, argv[2]);
     symbol<decltype(&piano_phase3_host_release_fence)>("piano_phase3_host_release_fence")();
     importRecoveryFixture::normalChurn(device, queue, shaders, 4);
-    if (std::string_view(argv[5]).ends_with("+loss"))
+    if (std::string_view(argv[5]).ends_with("+loss")) {
         importRecoveryFixture::lostAndReopen(device, queue, shaders);
+        importRecoveryFixture::mixedComputeFirst(device, queue, shaders);
+    }
 }
