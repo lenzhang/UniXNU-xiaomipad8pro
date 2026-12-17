@@ -176,6 +176,7 @@ struct A830DcvsOps {
 
 struct A830DcvsStats {
     uint32_t windows,votes,voteFailures,wakeBoosts,touchBoosts,lateBoosts,deadlineBoosts,lateFrames,thermalCaps,busMaxEntries,floorRaises;
+    uint32_t resumes,lastResumeLevel;   /* idle exits with a saved active vote and their last capped request */
     uint32_t boostRequests;             /* requestBoost calls (piano-gpu-boost: input kexts, the CPU agent) */
     /* gpu-boost342c (machdep.piano_gpu_busy): bursts begun (a submission after the input hold ran out), submissions inside a burst
      * while the lowest level was voted, bursts sent to the top (burstTopMs); GPU busy time in all and at the lowest level (each
@@ -277,9 +278,10 @@ public:
     int32_t thermalState(uint32_t *flags) const;
 
 private:
-    void window(uint64_t now);
+    bool window(uint64_t now);          /* true if this window resumed from idle */
     uint8_t decide(uint64_t now,uint32_t busyPermille,bool active);
-    void steer(uint64_t now);
+    bool resume(uint64_t now);
+    void steer(uint64_t now,bool resumed);
     uint8_t wanted(uint64_t now,bool idleMin=false) const;   /* governor level with the running boosts, under the ceilings */
     void vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille,bool idleMin=false);
     uint32_t voteBandwidth(uint8_t bus,uint32_t busyPermille) const;
@@ -332,6 +334,7 @@ private:
     bool haveSample_=false;
     /* policy state */
     uint8_t policy_=0;                  /* governor level before boosts */
+    uint8_t lastActiveLevel_=0;         /* acknowledged level during the last active window */
     uint8_t sustainLevel_=1;            /* the highest level a burst reaches (A830DcvsConfig::sustainKhz) */
     uint16_t down_=0,saturated_=0;      /* qualifying windows in a row: down rule, sustain rule */
     bool raisedLast_=false,idle_=false;
