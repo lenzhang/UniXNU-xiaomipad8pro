@@ -135,6 +135,15 @@ class Controller {
     // Bit 3: at the content rate a frame wakes the worker only when the decision moved (else it would run per frame).
     return !(s_.bits & kBitContent) || decide(nowMs).hz != hz_;
   }
+  // Cursor-only present: keeps lit static idle awake so pointer motion runs at 120 Hz, and goes back to idleHz after idleMs
+  // once motion stops, without counting as a composed frame in frames() or contentFrames().
+  bool cursor(uint64_t nowMs)
+  {
+    ++cursors_;
+    activity(nowMs, Reason::frame);
+    if (hz_ == kHighHz || (!displayOn_ && (bits() & kBitDark))) return false;
+    return !(s_.bits & kBitContent) || decide(nowMs).hz != hz_;
+  }
   bool input(uint64_t nowMs)
   {
     ++inputs_;
@@ -191,6 +200,7 @@ class Controller {
   void rearm() { broken_ = false; }   // after a failure, on a root write of the bits (capped by the caller: kMaxRearms)
   bool broken() const { return broken_; }
   uint64_t frames() const { return frames_; }
+  uint64_t cursors() const { return cursors_; }
   uint64_t inputs() const { return inputs_; }
   Reason lastActivityReason() const { return lastWhy_; }
 
@@ -239,7 +249,7 @@ class Controller {
   unsigned head_ = 0, count_ = 0;
   uint64_t cring_[kContentRing] = {};   // the last kContentRing frame times (bit 3)
   unsigned chead_ = 0;
-  uint64_t frames_ = 0, inputs_ = 0;
+  uint64_t frames_ = 0, cursors_ = 0, inputs_ = 0;
   unsigned hz_ = kHighHz;
 };
 

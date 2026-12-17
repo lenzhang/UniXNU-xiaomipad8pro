@@ -55,6 +55,9 @@ struct PianoDpuScanoutDiagnostics {
 };
 // Optional pointer-sized value in handoff. Legacy callers pass nullptr. Only pass this at a producer handoff with known completion.
 constexpr uintptr_t kPianoDpuFlipProducerComplete = 1;
+// Optional pointer-sized flag passed in p1 of "PianoDpuSwap": cursor-only swap (keeps idle power awake, counted under cursors=,
+// excluded from frames= / content_frames so composed fps counts only frame presents).
+constexpr uintptr_t kPianoDpuSwapCursorOnly = 1;
 // Selects PianoDpuDirectRequest including for the shadow handoff. An active
 // slot 1 supplies a PianoDpuCursorRequest in p3 for the same transaction.
 // The producer's lease request keeps the same layout.

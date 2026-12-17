@@ -3009,6 +3009,8 @@ static void testDirectCursor()
 
   auto move = cursorReq(&glyph, 1701, 101);
   expectFlush(overlay::kCursorFlush, [&] { CHECK(r.f.requestCursor(move) == R::shown && move.moved); });
+  CHECK(r.dpu.pendingFlush == overlay::kCursorFlush && r.dpu.rd(overlay::kCursorSspp + kOutXy) == move.y * 65536u + move.x);
+  r.hw.advance(r.hw.frameUs);
   CHECK(r.dpu.act(0, kSrc0Addr) == aIova && r.dpu.act(1, kSrc0Addr) == aIova && a.lease.references == 1);
   CHECK(r.dpu.act(overlay::kCursorPipe, kOutXy) == move.y * 65536u + move.x);
   CHECK(r.dpu.act(overlay::kCursorPipe, kSrc0Addr) == glyphIova && r.f.directBusy());
@@ -3098,6 +3100,11 @@ static void testCursorGeometry()
     auto move = cursorReq(&glyph, p.x, p.y);
     r.dpu.writes.clear();
     CHECK(r.f.requestCursor(move) == R::shown && move.flushed && move.moved == (i != 0) && move.newSurface == (i == 0));
+    if (i) {
+      CHECK(r.dpu.pendingFlush == overlay::kCursorFlush);
+      r.hw.advance(r.hw.frameUs);
+      CHECK(r.dpu.pendingFlush == 0);
+    }
     checkCursorStage(r, true);
     CHECK(r.dpu.act(8, kSrcSize) == pack(p.src.h, p.src.w) && r.dpu.act(8, kSrcXy) == pack(p.src.y, p.src.x));
     CHECK(r.dpu.act(8, kOutSize) == pack(p.dst.h, p.dst.w) && r.dpu.act(8, kOutXy) == pack(p.dst.y, p.dst.x));
@@ -3373,7 +3380,11 @@ static void testRecoveryCursor()
     // a cursor swap that latched with an underrun is no re-arm flip either: no try spent, the suspension waits for a frame flip
     r.dpu.underrunNext = true;
     move = cursorReq(&glyph, 1701);
+    CHECK(r.f.requestCursor(move) == R::shown && r.f.suspended() && r.f.rec.probes == 0);
+    r.hw.advance(r.hw.frameUs);   // the async cursor move latches and raises the underrun
+    move = cursorReq(&glyph, 1705);
     CHECK(r.f.requestCursor(move) == R::shown && r.f.suspended() && r.f.rec.probes == 0 && r.f.st.underrunFrames == 1);
+    r.hw.advance(r.hw.frameUs);
     FakeSurface a(0x8d0000000ull, 2136ull * 12800);
     PianoDpuFlipRequest q = req(&a);
     CHECK(r.f.request(q) == kPianoDpuFlipShown && !r.f.suspended() && r.f.st.rearmed == 1 && r.f.rec.streak == 0);
@@ -4126,7 +4137,7 @@ static void testUbwcAdmission()
   CHECK(!off.f.cfg.ubwcScanout);
   on.f.cfg.ubwcScanout = true;
   CHECK(directSessionWrites(off) == directSessionWrites(on));
-  CHECK(bgraSessionHash(false) == 0xd0ef988305f43162ull && bgraSessionHash(false, true) == bgraSessionHash(false));
+  CHECK(bgraSessionHash(false) == 0xa37b3ef99b3795faull && bgraSessionHash(false, true) == bgraSessionHash(false));
 
   FakeSurface surface(0x8d0000000ull, kUbwcBytes);
   const auto valid = ubwcRequest(&surface);

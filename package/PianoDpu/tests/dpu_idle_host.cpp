@@ -971,6 +971,65 @@ static void displayActivityBurst()
   CHECK(!c.frame(626, &burst) && burst);
 }
 
+static void cursorOnlyIdle()
+{
+  // Cursor-only presents keep lit static idle at 120 Hz while the pointer moves, return to idleHz
+  // after idleMs of stillness, do not wake a dark display, and never inflate frames() or contentFrames().
+  Controller c;
+  c.configure(settings(3, 60, 30, 1100, 5000));
+  c.arm(0);
+  CHECK(c.decide(1100).hz == 60);
+  c.applied(60);
+  CHECK(c.cursor(2000));                       // first cursor move while at 60 Hz raises to 120 Hz
+  CHECK(c.frames() == 0 && c.cursors() == 1 && c.contentFrames(2000) == 0);
+  auto d = c.decide(2000);
+  CHECK(d.hz == 120 && d.nextMs == 3100);
+  c.applied(120);
+  uint64_t lastMove = 2000;
+  for (uint64_t t = 2008; t <= 2500; t += 8) {
+    CHECK(!c.cursor(t));                       // sustained 120 Hz cursor motion stays at 120 Hz without extra wakes
+    lastMove = t;
+  }
+  CHECK(c.frames() == 0 && c.cursors() > 60 && c.contentFrames(lastMove) == 0);
+  CHECK(c.decide(lastMove + 1099).hz == 120);
+  CHECK(c.decide(lastMove + 1100).hz == 60 && c.decide(lastMove + 1100).why == Reason::idle);
+  CHECK(c.decide(lastMove + 1100 + 5000).hz == 60);   // idleHz == 60 -> stays at 60
+
+  // Deep idle after cursor motion stops (idleHz = 20, deepMs = 5000).
+  Controller deep;
+  deep.configure(settings(2, 20, 30, 1100, 5000));
+  deep.arm(0);
+  deep.applied(20);
+  CHECK(deep.cursor(10000));
+  CHECK(deep.decide(10000).hz == 120);
+  deep.applied(120);
+  CHECK(deep.decide(11100).hz == 60);
+  CHECK(deep.decide(16100).hz == 20 && deep.decide(16100).why == Reason::deep);
+  CHECK(deep.frames() == 0 && deep.cursors() == 1);
+
+  // Dark display: cursor-only present while display is off does not raise above darkHz.
+  Controller dark;
+  dark.configure(settings(1, 60, 30));
+  dark.arm(0);
+  dark.display(false, 1000);
+  dark.applied(30);
+  CHECK(!dark.cursor(1500) && dark.decide(1500).hz == 30 && dark.frames() == 0 && dark.cursors() == 1);
+
+  // Content-rate (bit 3): 120 Hz cursor moves over 30 fps video never inflate frames() or contentFrames().
+  Sim v(8);
+  v.run(3000, 30);
+  CHECK(v.hz == 60);
+  const uint64_t framesBefore = v.c.frames();
+  for (unsigned i = 0; i < 120; ++i) {
+    v.now += 8;
+    v.c.cursor(v.now);
+    if (i % 4 == 0) v.frame();
+  }
+  CHECK(v.c.cursors() == 120);
+  CHECK(v.c.frames() == framesBefore + 30);
+  CHECK(v.c.contentFrames(v.now) <= 32 && v.hz == 60);
+}
+
 int main()
 {
   pianodpu::testram::bind();   // the probed PA domain, before any page is offered to a window
@@ -980,6 +1039,7 @@ int main()
   idleAfterNativeMode();
   burstRule();
   displayActivityBurst();
+  cursorOnlyIdle();
   deepIdle();
   darkThenOnBeforeBacklight();
   darkIdleMode();

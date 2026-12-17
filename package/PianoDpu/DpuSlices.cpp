@@ -439,7 +439,7 @@ struct Shared {
   pcc::NightShift nightShift;
   bool nightShiftDirty = false, modeSet = false;
   uint32_t nightMatrixCalls = 0, nightCorrectionCalls = 0;
-  uint32_t matrixCalls = 0, matrixRefused = 0, gammaCalls = 0, gammaFits = 0, swapCalls = 0, panelCalls = 0;
+  uint32_t matrixCalls = 0, matrixRefused = 0, gammaCalls = 0, gammaFits = 0, swapCalls = 0, cursorSwapCalls = 0, panelCalls = 0;
   uint64_t lastRaw[9] = {};
   uint32_t lastFunction = 0, lastArg = 0;
   const char *lastMatrixWhy = "";
@@ -1391,9 +1391,10 @@ int idleStateSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     add(" transitions=%u downs=%u ups=%u failures=%u retries=%u last=%s last_us=%u last_up_us=%u max_up_us=%u last_down_us=%u",
         st.transitions, st.downs, st.ups, st.failures, st.retries, idle::reasonName(st.lastReason), st.lastUs, st.lastUpUs, st.maxUpUs,
         st.lastDownUs);
-    add(" display_on_waits=%u display_on_timeouts=%u last_display_on_wait_us=%u frames=%llu inputs=%llu activity=%s",
+    add(" display_on_waits=%u display_on_timeouts=%u last_display_on_wait_us=%u frames=%llu cursors=%llu inputs=%llu activity=%s",
         st.displayOnWaits, st.displayOnTimeouts, st.lastDisplayOnWaitUs, (unsigned long long)gS.idle.frames(),
-        (unsigned long long)gS.idle.inputs(), idle::reasonName(gS.idle.lastActivityReason()));
+        (unsigned long long)gS.idle.cursors(), (unsigned long long)gS.idle.inputs(),
+        idle::reasonName(gS.idle.lastActivityReason()));
     unsigned rates[idle::RateClock::kRates + 1];
     const unsigned k = gS.rateClock.rates(rates, idle::RateClock::kRates + 1);
     for (unsigned i = 0; i < k; ++i) add(" ms_at_%u=%llu", rates[i], (unsigned long long)gS.rateClock.ms(rates[i], now));
@@ -2314,18 +2315,22 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
     return true;
   }
   if (name->isEqualTo("PianoDpuSwap")) {
+    const bool cursorOnly = (uintptr_t(p1) & kPianoDpuSwapCursorOnly) != 0;
     IOLockLock(gLock);
-    ++gS.swapCalls;
+    if (cursorOnly) ++gS.cursorSwapCalls;
+    else ++gS.swapCalls;
     if (!gIdleRefusal) {
       const uint64_t t = nowUs();
       bool litBurst = false;
-      if (gS.idle.frame(t / 1000, adreno830_dcvs_display_bound() ? &litBurst : nullptr)) {
+      const bool raise = cursorOnly ? gS.idle.cursor(t / 1000)
+                                    : gS.idle.frame(t / 1000, adreno830_dcvs_display_bound() ? &litBurst : nullptr);
+      if (raise) {
         gS.wake = true;
         IOLockWakeup(gLock, &gS, false);
       }
       if (litBurst) adreno830_dcvs_display_activity(t * 1000);
     }
-    const bool wake = gS.policy.swap(nowMs());
+    const bool wake = cursorOnly ? false : gS.policy.swap(nowMs());
     if (wake) {
       gS.wake = true;
       IOLockWakeup(gLock, &gS, false);
