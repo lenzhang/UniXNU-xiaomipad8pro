@@ -1167,7 +1167,7 @@ index 963e266..3b04332d 100644
 +            (UINT64)MEMORY_PLAN_PIL_MODEM_BASE, (UINT64)MEMORY_PLAN_PIL_MODEM_END, (UINT64)MEMORY_PLAN_PIL_TAIL_BASE,
 +            (UINT64)MEMORY_PLAN_PIL_TAIL_END,
 +            (Plan.pil_mpss_count && (!Plan.pil_mpss_unproven || MpssVerdict == MEMORY_PLAN_ADSP_STOPPED) &&
-+             (AdspVerdict == MEMORY_PLAN_ADSP_STOPPED) && (ExtraDmaCount >= 0)) ? "candidate" : "refused");
++             (AdspVerdict == MEMORY_PLAN_ADSP_STOPPED) && (ExtraDmaCount >= 0)) ? "candidate" : "refused"));
 +  }
 +  // The rest of the L0 window (minus the firmware-owned holes and the [Address, Address + Used) DarwinEnter* cleans) is cleaned
 +  // to PoC with the MMU on after ExitBootServices; the runs are computed here, from the plan alone, so the line below can name them.
