@@ -6,6 +6,12 @@
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
 #import <os/log.h>
+#if __has_include(<ptrauth.h>)
+#include <ptrauth.h>
+#else
+#define ptrauth_strip(value, key) (value)
+#define ptrauth_sign_unauthenticated(value, key, data) (value)
+#endif
 
 #include <atomic>
 #include <cstdarg>
@@ -336,7 +342,11 @@ static void installDirectSelectorTrace(Class cls)
             }
             records.push_back(record);
             piano_direct_selector_trace_records[index] = record;
-            auto stub = (IMP)((char*)piano_direct_selector_trace_stubs + index * 16);
+            // arm64e: the symbol's address is a signed function pointer; strip it before the offset and sign the entry for
+            // the runtime (method_t::setImp authenticates the IMP with the IA key and a zero discriminator).
+            void* entry = (char*)ptrauth_strip((void*)piano_direct_selector_trace_stubs, ptrauth_key_function_pointer) +
+                          index * 16;
+            auto stub = (IMP)ptrauth_sign_unauthenticated(entry, ptrauth_key_function_pointer, 0);
             const IMP previous = class_replaceMethod(cls, selector, stub, types);
             if (previous && previous != record->original)
                 record->original = previous;
