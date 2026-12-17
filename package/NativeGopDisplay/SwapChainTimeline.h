@@ -63,6 +63,15 @@ struct SwapChainTimeline {
     // "shown" for a held swap the family dropped before it was ever programmed (ANALYSIS-display-hold-fix-1214).
     uint32_t abortedIDs[4]{};
     uint8_t abortedWrite = 0;
+    // Cursor-only swaps head-insert ahead of queued base swaps in IOMobileFramebufferLegacy's kSwapQueueFirst.
+    // Completing a cursor-only swap records its ID here without advancing completedSwapID (the base-swap high-water
+    // mark), so swap_wait() on an older queued base swap still blocks and backpressure holds.
+    uint32_t completedCursorIDs[32]{};
+    uint8_t cursorWrite = 0;
+    uint32_t activeCursorSwapID = 0;
+    uint32_t pendingSwaps[16]{};
+    uint8_t pendingCount = 0;
+    bool pendingOverflow = false;
     bool hasSubmitted = false;
     bool hasCompleted = false;
     // Waits whose target the family had aborted, and how each ended (waitForSwap_gated): latched (a later swap was shown), idle
@@ -87,6 +96,88 @@ struct SwapChainTimeline {
         return false;
     }
 
+    constexpr bool isCursorCompleted(uint32_t swapID) const
+    {
+        if (!swapID)
+            return false;
+        for (uint32_t id : completedCursorIDs) {
+            if (id == swapID)
+                return true;
+        }
+        return false;
+    }
+
+    constexpr void clearCursorCompleted(uint32_t swapID)
+    {
+        if (!swapID)
+            return;
+        for (uint32_t &id : completedCursorIDs) {
+            if (id == swapID)
+                id = 0;
+        }
+    }
+
+    constexpr void addPending(uint32_t swapID)
+    {
+        if (!swapID)
+            return;
+        if ((hasCompleted && seqAtLeast(completedSwapID, swapID)) || isCursorCompleted(swapID))
+            return;
+        for (uint8_t i = 0; i < pendingCount; ++i) {
+            if (pendingSwaps[i] == swapID)
+                return;
+        }
+        if (pendingCount < 16u)
+            pendingSwaps[pendingCount++] = swapID;
+        else
+            pendingOverflow = true;
+    }
+
+    constexpr void removePending(uint32_t swapID)
+    {
+        if (!swapID)
+            return;
+        for (uint8_t i = 0; i < pendingCount; ++i) {
+            if (pendingSwaps[i] == swapID) {
+                pendingSwaps[i] = pendingSwaps[--pendingCount];
+                pendingSwaps[pendingCount] = 0;
+                return;
+            }
+        }
+    }
+
+    constexpr void prunePendingAtOrBefore(uint32_t completedID)
+    {
+        uint8_t write = 0;
+        for (uint8_t i = 0; i < pendingCount; ++i) {
+            if (!seqAtLeast(completedID, pendingSwaps[i]))
+                pendingSwaps[write++] = pendingSwaps[i];
+        }
+        for (uint8_t i = write; i < pendingCount; ++i)
+            pendingSwaps[i] = 0;
+        pendingCount = write;
+        if (pendingCount == 0 && (!hasSubmitted || seqAtLeast(completedID, submittedSwapID)))
+            pendingOverflow = false;
+    }
+
+    constexpr bool hasPendingBase() const
+    {
+        return pendingCount > 0 || pendingOverflow;
+    }
+
+    constexpr bool isMarkedCursorSwap(uint32_t swapID) const
+    {
+        return swapID != 0 && activeCursorSwapID == swapID;
+    }
+
+    constexpr void markCursorSwap(uint32_t swapID)
+    {
+        if (!swapID)
+            return;
+        activeCursorSwapID = swapID;
+        removePending(swapID);
+    }
+
     constexpr void noteSubmit(uint32_t swapID)
     {
         if (!swapID)
@@ -95,6 +186,8 @@ struct SwapChainTimeline {
             if (id == swapID)
                 id = 0;
         }
+        clearCursorCompleted(swapID);
+        addPending(swapID);
         if (!hasSubmitted || seqAfter(swapID, submittedSwapID)) {
             submittedSwapID = swapID;
             hasSubmitted = true;
@@ -103,9 +196,32 @@ struct SwapChainTimeline {
 
     constexpr void rollbackSubmit(uint32_t failedSwapID, uint32_t prevSubmitted, bool prevHadSubmitted)
     {
+        removePending(failedSwapID);
         if (failedSwapID && hasSubmitted && submittedSwapID == failedSwapID) {
             submittedSwapID = prevSubmitted;
             hasSubmitted = prevHadSubmitted;
+        }
+    }
+
+    constexpr void advanceBaseCompleted(uint32_t swapID)
+    {
+        if (!swapID)
+            return;
+        clearCursorCompleted(swapID);
+        if (activeCursorSwapID == swapID)
+            activeCursorSwapID = 0;
+        if (!hasCompleted || seqAfter(swapID, completedSwapID)) {
+            completedSwapID = swapID;
+            hasCompleted = true;
+        }
+        if (!hasSubmitted || seqAfter(completedSwapID, submittedSwapID)) {
+            submittedSwapID = completedSwapID;
+            hasSubmitted = true;
+        }
+        prunePendingAtOrBefore(completedSwapID);
+        for (uint32_t &id : abortedIDs) {
+            if (id && seqAtLeast(completedSwapID, id))
+                id = 0;
         }
     }
 
@@ -113,18 +229,11 @@ struct SwapChainTimeline {
     {
         if (!familyLastCompleted)
             return;
-        if (!hasCompleted || seqAfter(familyLastCompleted, completedSwapID)) {
-            completedSwapID = familyLastCompleted;
-            hasCompleted = true;
-        }
-        if (!hasSubmitted || seqAfter(completedSwapID, submittedSwapID)) {
-            submittedSwapID = completedSwapID;
-            hasSubmitted = true;
-        }
-        for (uint32_t &id : abortedIDs) {
-            if (id && seqAtLeast(completedSwapID, id))
-                id = 0;
-        }
+        // IOMobileFramebufferLegacy writes kLastCompletedSwap on cursor-only swaps too; ignore it so a
+        // head-inserted cursor completion never retires older queued base swaps.
+        if (isCursorCompleted(familyLastCompleted) || familyLastCompleted == activeCursorSwapID)
+            return;
+        advanceBaseCompleted(familyLastCompleted);
     }
 
     // swap_cancel / swap_cancel_all / abort_swap_gated removals from kSwapQueueFirst or kFenceQueueFirst do not invoke
@@ -132,7 +241,11 @@ struct SwapChainTimeline {
     // completion (the latch), so a swap retires as shown only once it, or a later swap, was shown. The abort is only remembered.
     constexpr void onAbortSwap(uint32_t abortedID)
     {
-        if (abortedID && !isAborted(abortedID) && !(hasCompleted && seqAtLeast(completedSwapID, abortedID)))
+        removePending(abortedID);
+        if (activeCursorSwapID == abortedID)
+            activeCursorSwapID = 0;
+        if (abortedID && !isAborted(abortedID) && !isCursorCompleted(abortedID) &&
+            !(hasCompleted && seqAtLeast(completedSwapID, abortedID)))
             abortedIDs[abortedWrite++ & 3u] = abortedID;
     }
 
@@ -140,7 +253,28 @@ struct SwapChainTimeline {
     {
         if (latchTimestampNs > lastVblankTimestampNs)
             lastVblankTimestampNs = latchTimestampNs;
-        syncCompleted(swapID);
+        advanceBaseCompleted(swapID);
+    }
+
+    constexpr void noteCursorComplete(uint32_t swapID, uint64_t latchTimestampNs = 0)
+    {
+        if (latchTimestampNs > lastVblankTimestampNs)
+            lastVblankTimestampNs = latchTimestampNs;
+        if (!swapID)
+            return;
+        if (!isCursorCompleted(swapID))
+            completedCursorIDs[cursorWrite++ & 31u] = swapID;
+        removePending(swapID);
+        for (uint32_t &id : abortedIDs) {
+            if (id == swapID)
+                id = 0;
+        }
+        if (activeCursorSwapID == swapID)
+            activeCursorSwapID = 0;
+        if (!hasSubmitted || seqAfter(swapID, submittedSwapID)) {
+            submittedSwapID = swapID;
+            hasSubmitted = true;
+        }
     }
 
     constexpr void noteVblank(uint64_t hwSeq, uint64_t edgeTimestampNs)
@@ -178,13 +312,20 @@ struct SwapChainTimeline {
         const uint32_t mode = options & kSwapWaitModeMask;
 
         if (targetSwapID != 0) {
-            // A retired swapID (it or a later swap was shown) succeeds at once across all SkyLight option modes and flag bits. An
-            // aborted one is not retired: it stays in flight until a later swap is shown or the queue is idle.
+            // A retired swapID (it or a later base swap was shown, or this exact cursor-only swap completed) succeeds
+            // at once across all SkyLight option modes and flag bits. An aborted swap stays in flight while any base
+            // swap remains pending, and retires once a later base swap latches or no base swap remains in flight.
             if (hasCompleted && seqAtLeast(completedSwapID, targetSwapID)) {
                 out.verdict = WaitVerdict::CompleteNow;
                 return out;
             }
-            const bool inFlight = queueActive && (!hasSubmitted || seqAtLeast(submittedSwapID, targetSwapID));
+            if (isCursorCompleted(targetSwapID)) {
+                out.verdict = WaitVerdict::CompleteNow;
+                return out;
+            }
+            const bool activeForTarget = !hasSubmitted ? queueActive
+                                                       : (isAborted(targetSwapID) ? (queueActive && hasPendingBase()) : queueActive);
+            const bool inFlight = activeForTarget && (!hasSubmitted || seqAtLeast(submittedSwapID, targetSwapID));
             if (inFlight) {
                 if (nonBlocking) {
                     out.verdict = WaitVerdict::NonBlockingBusy;

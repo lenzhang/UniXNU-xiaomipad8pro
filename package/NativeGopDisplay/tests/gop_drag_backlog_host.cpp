@@ -241,11 +241,19 @@ DragPipelineResult runDragPipelineModel(uint32_t baseHz, bool cursorOnly, uint32
     bool hasCurrent = false;
     Pending current{};
     uint32_t nextSwapID = 100;
+    uint32_t lastCursorSwapID = 0;
+    bool hasCursorSwapID = false;
     std::array<uint32_t, 3> surfaceSwapID{0, 0, 0};
     int nextSurface = 0;
 
     auto completeSwap = [&](const Pending &s, uint64_t tsNs) {
-        tl.noteComplete(s.id, tsNs);
+        if (s.cursorOnly)
+            tl.noteCursorComplete(s.id, tsNs);
+        else
+            tl.noteComplete(s.id, tsNs);
+        // Apple's IOMobileFramebufferLegacy::swap_complete_gated writes kLastCompletedSwap = s.id on every
+        // swap (cursor or base). syncCompleted must ignore cursor IDs so older queued base swaps stay in flight.
+        tl.syncCompleted(s.id);
     };
 
     // Initial base + cursor show (synchronous steady-state before drag begins).
@@ -334,6 +342,10 @@ DragPipelineResult runDragPipelineModel(uint32_t baseHz, bool cursorOnly, uint32
             current = queue.front();
             queue.pop_front();
             hasCurrent = true;
+            if (current.cursorOnly)
+                tl.markCursorSwap(current.id);
+            gopcompose::dropStaleCursorMove(current.layers, current.layers, pipe.layers, current.id,
+                                            lastCursorSwapID, hasCursorSwapID);
             gopcompose::LayerChange ch{};
             const auto job = pipe.swapJob(current.layers, false, 0, true, &ch);
             const auto ad = gopcompose::admitSwap(slot, busy, job, ch, gopcompose::kDeferAlways);
@@ -457,6 +469,38 @@ void testAdmitSwapCursorCoalescing()
     CHECK(a4.hadJob && a4.waitSerial == j4.serial);
 }
 
+void testSwapWaitAndCancelWithCursorCompletions()
+{
+    SwapChainTimeline tl{};
+    tl.noteSubmit(100);
+    tl.noteComplete(100, 1000ULL);
+    tl.noteSubmit(101);   // queued base swap
+    tl.noteSubmit(102);   // head-inserted cursor swap
+    tl.markCursorSwap(102);
+    tl.noteCursorComplete(102, 2000ULL);
+    tl.syncCompleted(102);   // kLastCompletedSwap written by IOMobileFramebufferLegacy
+
+    // Cursor swap 102 completed, but queued base swap 101 must still block!
+    CHECK(tl.completedSwapID == 100);
+    CHECK(tl.evaluate(102, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::CompleteNow);
+    CHECK(tl.evaluate(101, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, true).verdict == WaitVerdict::NonBlockingBusy);
+    CHECK(tl.evaluate(101, kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::BlockForRetirement);
+
+    // Base swap 101 latches -> completes now.
+    tl.noteComplete(101, 8333ULL);
+    CHECK(tl.completedSwapID == 101);
+    CHECK(tl.evaluate(101, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, true).verdict == WaitVerdict::CompleteNow);
+
+    // Cancelled base swap 103 must still complete even while cursor swap 104 keeps queueActive == true.
+    tl.noteSubmit(103);
+    tl.onAbortSwap(103);
+    tl.noteSubmit(104);
+    tl.markCursorSwap(104);
+    CHECK(tl.evaluate(103, kSwapWaitCompleted, 0, 0, /*queueActive=*/true).verdict == WaitVerdict::CompleteNow);
+    tl.noteCursorComplete(104, 16666ULL);
+    CHECK(tl.evaluate(104, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, false).verdict == WaitVerdict::CompleteNow);
+}
+
 } // namespace
 
 int main()
@@ -483,6 +527,7 @@ int main()
     //    bounded by the 3-surface ring, there is no post-drag drain burst, and cursor-only motion
     //    still latches every VBlank (newest wins under >120 Hz arrival).
     testAdmitSwapCursorCoalescing();
+    testSwapWaitAndCancelWithCursorCompletions();
 
     const auto drag60 = runDragPipelineModel(60, false);
     CHECK(drag60.baseSubmitted == 360);

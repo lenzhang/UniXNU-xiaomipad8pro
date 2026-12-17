@@ -130,6 +130,65 @@ int main()
         h.gate.onSleep=[](OSObject *o){static_cast<NativeGopDisplay *>(o)->fModeClosing=true;};
         assert(h.swap_wait(nullptr,24,1,0)==kIOReturnOffline && h.gate.sleeps==1);
     }
+    {
+        // Head-inserted cursor-only swaps completing via swap_complete_gated write kLastCompletedSwap = cursorID
+        // in IOMobileFramebufferLegacy, but must never complete an older queued base swap.
+        NativeGopDisplay c;
+        IOMFBSwapIORequest base31{31}, cursor32{32}, cursor33{33};
+        c.lastCompleted = 30;
+        c.timeline.noteSubmit(30);
+        c.timeline.noteComplete(30);
+        c.timeline.noteSubmit(31);
+        c.timeline.noteSubmit(32);
+        c.queue = &base31;
+        c.current = &cursor32;
+        c.timeline.markCursorSwap(32);
+        // Simulate Apple's IOMobileFramebufferLegacy::swap_complete_gated advancing kLastCompletedSwap to 32.
+        c.lastCompleted = 32;
+        assert(!c.swap_complete_gated());
+        c.current = nullptr;
+        assert(c.timeline.completedSwapID == 30);
+        assert(c.swap_wait(nullptr, 32, highBit | 1u, 0) == kIOReturnSuccess);
+        assert(c.swap_wait(nullptr, 31, highBit | 0u, 0) == kIOReturnBusy);
+        assert(c.swap_wait(nullptr, 31, highBit | 1u, 0) == kIOReturnBusy);
+
+        // Blocking wait on base31 stays blocked across cursor33 completion, then completes when base31 latches.
+        c.gate.sleeps = 0;
+        c.gate.onSleep = [](OSObject *o) {
+            auto &g = *static_cast<NativeGopDisplay *>(o);
+            if (g.gate.sleeps == 1) {
+                static IOMFBSwapIORequest c33{33};
+                g.timeline.noteSubmit(33);
+                g.timeline.markCursorSwap(33);
+                g.current = &c33;
+                g.lastCompleted = 33;
+                assert(!g.swap_complete_gated());
+                g.current = nullptr;
+                return;
+            }
+            if (g.gate.sleeps == 2) {
+                static IOMFBSwapIORequest b31{31};
+                g.queue = nullptr;
+                g.current = &b31;
+                g.lastCompleted = 31;
+                assert(!g.swap_complete_gated());
+                g.current = nullptr;
+            }
+        };
+        assert(!c.swap_wait(nullptr, 31, 1, 0) && c.gate.sleeps == 2);
+        assert(c.timeline.completedSwapID == 31);
+
+        // Cancelled base34 completes immediately even while cursor33 stays active as current.
+        IOMFBSwapIORequest base34{34};
+        c.timeline.noteSubmit(34);
+        c.timeline.noteSubmit(35);
+        c.timeline.markCursorSwap(35);
+        c.current = &cursor33;
+        assert(!c.abort_swap_gated(&base34, nullptr, 8));
+        c.gate.sleeps = 0;
+        c.gate.onSleep = nullptr;
+        assert(!c.swap_wait(nullptr, 34, 1, 0) && !c.gate.sleeps);
+    }
     std::puts("NativeGopDisplay swap_wait retirement cases passed");
     return 0;
 }

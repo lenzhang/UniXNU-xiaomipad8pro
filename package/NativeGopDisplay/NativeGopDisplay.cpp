@@ -1033,6 +1033,8 @@ struct NativeGopDisplay::BandWorker {
 struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
     unsigned submitting = 0;
     uint64_t timeouts = 0;
+    uint32_t lastCursorSwapID = 0;
+    bool hasCursorSwapID = false;
     // Display holds (GopDisplayHold.h, 2026-12-14; here, not in the class, which is at its 16 KiB limit): WindowServer's frontend commits
     // a frame without waiting for its scheduling and holds the swap instead; swap_begin_gated leaves a queued swap queued while a hold
     // taken before it is outstanding (holdDefers), and the hold's end fires kick (an event source of the family work loop, registered
@@ -2734,6 +2736,10 @@ bool NativeGopDisplay::removeDpHead()
     fRoles = {};
     fDirectSlots = fDirectReadySlots = 0;
     fPanel = {};
+    if (fSwapTimeline) {
+        fSwapTimeline->lastCursorSwapID = 0;
+        fSwapTimeline->hasCursorSwapID = false;
+    }
     OSSafeReleaseNULL(fRamSurface);
     fScanout = nullptr;
     fDpState.observe({});
@@ -3183,9 +3189,10 @@ IOReturn NativeGopDisplay::swap_begin_gated()
             at<IOMFBSwapIORequest **>(this, kSwapQueueLast) = prev;
         *prev = next;
         if ((at<uint32_t>(swap, kSwapDropReasons) & ~8u) == 0) {
-            if (pacedPeriod)
-                fPresentationPace.didProgram(now, pacedPeriod);
+            const uint64_t prevFrames = fFrames;
             program_hardware_gated();
+            if (pacedPeriod && (fFrames != prevFrames || at<IOMFBSwapIORequest *>(this, kCurrentSwap) != nullptr))
+                fPresentationPace.didProgram(now, pacedPeriod);
         } else {
             dropSwap_gated(swap, false);
             fDropped++;
@@ -3607,9 +3614,17 @@ IOReturn NativeGopDisplay::abort_swap_gated(IOMFBSwapIORequest *swap, IOMFBSwapI
 
 IOReturn NativeGopDisplay::swap_complete_gated()
 {
+    IOMFBSwapIORequest *cur = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
+    const uint32_t curID = cur ? at<uint32_t>(cur, kSwapID) : 0;
+    const bool cursorOnly = curID != 0 && fSwapTimeline->isMarkedCursorSwap(curID);
     const IOReturn status = IOMobileFramebufferLegacy::swap_complete_gated();
-    if (status == kIOReturnSuccess)
+    if (status == kIOReturnSuccess) {
+        if (cursorOnly)
+            fSwapTimeline->noteCursorComplete(curID);
+        else if (curID)
+            fSwapTimeline->noteComplete(curID);
         swapChanged_gated();
+    }
     return status;
 }
 
@@ -4186,15 +4201,11 @@ void NativeGopDisplay::program_hardware_gated()
     }
     noteLayers(layers, swapID);
     traceSwap(swapID, layers, kinds);
-    if (fDpuIdle && !fDpuSwaps && fDpuSwapSymbol) {   // the idle refresh: any submitted swap is activity (refresh=auto: below)
-        IOService *dpu = dpuService(false);
-        if (dpu)
-            dpu->callPlatformFunction(fDpuSwapSymbol, false, nullptr, nullptr, nullptr, nullptr);
-    }
     auto &composed = fSwapTimeline->composed;
     auto &composedJob = fSwapTimeline->composedJob;
     composed = composedJob = layers;
     uint32_t readySlots = at<uint32_t>(swap, kSwapFenceReady);
+    const unsigned prevCursorSlot = roleMapped ? fRoles.cursorSlot() : 1u;
     bool detachedOther = false;   // role-mapped: a slot the compositor cannot show holds a surface
     if (roleMapped) {
         const unsigned baseSlot = fRoles.baseSlot;
@@ -4209,6 +4220,30 @@ void NativeGopDisplay::program_hardware_gated()
         composed.mask &= 3u;
         for (unsigned i = 0; i < kSwapLayerCount; ++i)
             detachedOther |= fRoles.role(i) == gopcompose::SlotKind::other;
+    }
+    bool onlyCursorBits = layers.mask != 0;
+    for (unsigned i = 0; i < kSwapLayerCount; ++i) {
+        if (!(layers.mask >> i & 1u))
+            continue;
+        const bool bitIsCursor = roleMapped
+            ? ((layers.surface[i] != nullptr && kinds[i] == gopcompose::SlotKind::cursor) ||
+               (layers.surface[i] == nullptr && i == prevCursorSlot))
+            : (i == 1u);
+        if (!bitIsCursor) {
+            onlyCursorBits = false;
+            break;
+        }
+    }
+    const bool isCursorOnlySwap = onlyCursorBits && (composedJob.mask & 1u) == 0 && (composedJob.mask & 2u) != 0;
+    gopcompose::dropStaleCursorMove(composedJob, composed, fPipe.layers, swapID,
+                                    fSwapTimeline->lastCursorSwapID, fSwapTimeline->hasCursorSwapID);
+    if (isCursorOnlySwap)
+        fSwapTimeline->markCursorSwap(swapID);
+    if (fDpuIdle && !fDpuSwaps && fDpuSwapSymbol) {   // the idle refresh: frame or cursor activity (refresh=auto: below)
+        IOService *dpu = dpuService(false);
+        if (dpu)
+            dpu->callPlatformFunction(fDpuSwapSymbol, false,
+                isCursorOnlySwap ? reinterpret_cast<void *>(kPianoDpuSwapCursorOnly) : nullptr, nullptr, nullptr, nullptr);
     }
     const gopcompose::SwapLayers &scanoutView = composed;   // == layers on the one-layer contract
     uint8_t rawChanges = 0;
@@ -4230,8 +4265,11 @@ void NativeGopDisplay::prepareProgrammed(IOMFBSwapIORequest *swap, uint8_t rawCh
     const auto &scanoutView = fSwapTimeline->composed;
     uint32_t fence = 0;
     pianodisplay::Fence producer;
-    bool fenced = gpuFence(&fence, fDirectEnabled ? &producer : nullptr);
-    if (fPipeline) {   // the sequence read when this swap was queued, if it has one that is still good; else the one just read
+    const bool pureFlipCursorMove = !fExternal && !fPhysical && !fDirectEnabled && fFlipMode && cursorPlaneEnabled() &&
+                                    swapID != 0 && fSwapTimeline->isMarkedCursorSwap(swapID) && (composedJob.mask & 2u) != 0 &&
+                                    composedJob.surface[1] && composedJob.surface[1] == fPipe.layers.surface[1];
+    bool fenced = pureFlipCursorMove ? false : gpuFence(&fence, fDirectEnabled ? &producer : nullptr);
+    if (fPipeline && !pureFlipCursorMove) {   // the sequence read when this swap was queued, if it has one that is still good; else the one just read
         const gopticket::Selection selection = fTickets.select(swap, swapID, ticketNowUs(),
             fFlipMode && __atomic_load_n(&fPipelineUse, __ATOMIC_ACQUIRE) != 0, fenced, fence);
         fenced = selection.fenced;
@@ -5434,7 +5472,7 @@ bool NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
     *flipped = false;
     if (job.kind == Job::kFull && !job.refresh)
         fFrameCovered = covered;
-    if (!job.refresh) {   // the newest swap job's fence: what the panel's state needs
+    if (!job.refresh && (job.kind == Job::kFull || job.fenced)) {   // the newest swap job's fence: what the panel's state needs
         fNeedFenced = job.fenced;
         fNeedFence = job.fence;
     }

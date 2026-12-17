@@ -471,7 +471,11 @@ struct Job {
 inline Job mergeJobs(const Job &older, const Job &newer)
 {
   Job j = newer;
-  if (older.kind > j.kind) j.kind = older.kind;
+  // An intermediate countdown refresh (not tick 30 / forced / gpuRepair) carries no new base frame;
+  // merging a cursor move over it keeps the job cursor-only so it neither forces a full-panel copy
+  // nor turns a flip-mode cursor move into a base reshow.
+  const bool intermediateRefresh = older.refresh && !older.last && !older.frameAll && !older.gpuRepair;
+  if (older.kind > j.kind && !(intermediateRefresh && newer.kind == Job::kCursor)) j.kind = older.kind;
   j.refresh = older.refresh && newer.refresh;
   j.last = j.refresh && (older.last || newer.last);
   j.gpuRepair = j.refresh && (older.gpuRepair || newer.gpuRepair);
@@ -485,6 +489,9 @@ inline Job mergeJobs(const Job &older, const Job &newer)
   j.scanoutChanged |= older.scanoutChanged;
   if (!(newer.scanoutChanged & 1u)) j.scanoutFullscreen = older.scanoutFullscreen;
   j.frameAll = older.frameAll || newer.frameAll;
+  // A final/repair refresh leaves frameAll=false to mean "recompose panel.sinceFull"; once merged with a
+  // non-refresh cursor job (j.refresh becomes false), promote frameAll so planJob never treats it as empty damage.
+  if (older.refresh && !j.refresh && j.kind == Job::kFull && !older.frameAll) j.frameAll = true;
   j.frameDamage = j.frameAll ? Rect() : unite(older.frameDamage, newer.frameDamage);
   return j;
 }
@@ -534,6 +541,38 @@ struct Admission {
   bool abortBusy = false;   // the job in the way is a refresh copy: it stops at its next row (it re-reads the frame on screen, and
                             // this swap's job draws a newer state), so the swap waits for one row, not a whole copy
 };
+inline bool hasReleased(const LayerChange &change)
+{
+  for (unsigned i = 0; i < kLayers; i++)
+    if (change.released[i]) return true;
+  return false;
+}
+// Guard against LIFO head-insertion cursor inversions in IOMobileFramebufferLegacy's kSwapQueueFirst:
+// if a same-glyph cursor move arrives with an older swapID than the newest cursor update already applied,
+// strip layer 1 so the cursor never snaps backward. Surface show/hide/glyph-switch updates are never dropped.
+inline bool dropStaleCursorMove(SwapLayers &composedJob, SwapLayers &composed, const LayerState &current,
+                                uint32_t swapID, uint32_t &lastCursorSwapID, bool &hasCursorSwapID)
+{
+  if (!(composedJob.mask & 2u) || !swapID) return false;
+  const bool sameGlyph = composedJob.surface[1] && composedJob.surface[1] == current.surface[1];
+  const bool newer = !hasCursorSwapID || static_cast<int32_t>(swapID - lastCursorSwapID) > 0;
+  if (sameGlyph && !newer) {
+    composedJob.mask &= ~2u;
+    composed.mask &= ~2u;
+    return true;
+  }
+  if (newer || !sameGlyph) {
+    lastCursorSwapID = swapID;
+    hasCursorSwapID = true;
+  }
+  return false;
+}
+// A pure same-glyph cursor move releases no surface and introduces no new glyph surface, so it can coalesce
+// into the waiting slot and complete immediately without holding kCurrentSwap across a VBlank.
+inline bool coalesceableCursorMove(const Job &job, const LayerChange &change)
+{
+  return job.kind == Job::kCursor && !change.taken[1] && !hasReleased(change);
+}
 // A swap's job into the slot and its completion rule in one step under the caller's lock, so the copy thread cannot take a waiting
 // job (that may read a surface this swap releases) between the check and the offer: the offer merges it into this swap's job, whose
 // snapshot holds only the surfaces on screen after the swap.
@@ -545,7 +584,7 @@ inline void admitSwapInto(Admission &a, Slot &slot, const Busy &busy, const Job 
     a.offer = offer(slot, job, &a.displaced);
   }
   if (defer == kDeferNever) return;
-  if (defer == kDeferAlways && a.hadJob) a.waitSerial = job.serial;
+  if (defer == kDeferAlways && a.hadJob && !coalesceableCursorMove(job, change)) a.waitSerial = job.serial;
   if (readsReleased(busy, change) && busy.serial > a.waitSerial) a.waitSerial = busy.serial;
   a.abortBusy = busy.refresh && a.waitSerial && a.waitSerial >= busy.serial;
 }

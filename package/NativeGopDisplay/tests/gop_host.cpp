@@ -735,8 +735,20 @@ static void testJobs()
   Job r3;
   r3.kind = Job::kFull;
   r3.refresh = true;
+  r3.frameAll = false;
   r3.serial = 11;
   offer(s3, r3, &displaced);
+  // Merging a cursor move over an intermediate countdown refresh stays cursor-only; over a final refresh promotes frameAll.
+  Job cm;
+  cm.kind = Job::kCursor;
+  cm.frameAll = false;
+  cm.serial = 12;
+  Job cmMerged = mergeJobs(r3, cm);
+  CHECK(cmMerged.kind == Job::kCursor && !cmMerged.refresh);
+  Job rLast = r3;
+  rLast.last = true;
+  Job cmLast = mergeJobs(rLast, cm);
+  CHECK(cmLast.kind == Job::kFull && !cmLast.refresh && cmLast.frameAll);
   Busy b3;
   CHECK(takeJob(s3, b3, &taken) && b3.refresh);
   uint64_t done = 0;
@@ -1457,7 +1469,7 @@ private:
     }
     LayerChange change;
     const Job job = pipe.swapJob(current.layers, cfg.gpuAnswers, submitted, cfg.flipMode, &change);
-    currentJob = job.kind != Job::kNone ? job.serial : 0;
+    currentJob = (job.kind != Job::kNone && !coalesceableCursorMove(job, change)) ? job.serial : 0;
     if (change.base) framesThisCall++;
     const Admission a = admitSwap(slot, busy, job, change, cfg.flipMode ? uint32_t(kDeferAlways) : cfg.defer);
     if (a.abortBusy) abortRefresh();
@@ -1824,6 +1836,7 @@ static void testSimulation()
   for (unsigned seed = 1; seed <= 6; seed++) {
     Config c;
     c.seed = seed;
+    c.buffers = 4;       // with cursor moves coalesced, 4 buffers lets 2 base frames queue behind an active base copy
     c.dirty = 1;
     c.damageMode = true;
     c.dropOneIn = 2;

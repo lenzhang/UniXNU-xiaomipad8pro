@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -I.. gop_swap_timeline_host.cpp -o /tmp/gop_swap_timeline_host && /tmp/gop_swap_timeline_host
 #include "SwapChainTimeline.h"
 
 #include <chrono>
@@ -339,6 +340,143 @@ void testConcurrentInFlightWakeup()
     CHECK(observedTsNs == 816666666ULL);
 }
 
+void testCursorCompletionsPreserveBaseBackpressure()
+{
+    SwapChainTimeline tl;
+    tl.noteSubmit(100u);
+    tl.noteComplete(100u, 10000ULL);
+
+    // Base swaps 101 and 102 queued; head-inserted cursor swaps 103..105 run ahead and complete.
+    tl.noteSubmit(101u);
+    tl.noteSubmit(102u);
+    for (uint32_t cid : {103u, 104u, 105u}) {
+        tl.noteSubmit(cid);
+        tl.markCursorSwap(cid);
+        tl.noteCursorComplete(cid, uint64_t(cid) * 1000ULL);
+        // Simulate IOMobileFramebufferLegacy setting kLastCompletedSwap = cid.
+        tl.syncCompleted(cid);
+        CHECK(tl.completedSwapID == 100u);
+        CHECK(tl.evaluate(cid, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::CompleteNow);
+        for (uint32_t bid : {101u, 102u}) {
+            CHECK(tl.evaluate(bid, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, true).verdict ==
+                  WaitVerdict::NonBlockingBusy);
+            CHECK(tl.evaluate(bid, kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::BlockForRetirement);
+        }
+    }
+
+    // Base swap 101 latches: 101 completes, 102 still blocks even as cursor 106 completes.
+    tl.noteComplete(101u, 110000ULL);
+    tl.syncCompleted(105u);   // stale monotonic kLastCompletedSwap from earlier cursor must still be ignored
+    CHECK(tl.completedSwapID == 101u);
+    CHECK(tl.evaluate(101u, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, true).verdict == WaitVerdict::CompleteNow);
+    tl.noteSubmit(106u);
+    tl.markCursorSwap(106u);
+    tl.noteCursorComplete(106u, 112000ULL);
+    tl.syncCompleted(106u);
+    CHECK(tl.evaluate(102u, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, true).verdict == WaitVerdict::NonBlockingBusy);
+
+    // Cancelled base swap 102 with only cursor 107 active (no remaining base swap pending): completes now.
+    tl.onAbortSwap(102u);
+    tl.noteSubmit(107u);
+    tl.markCursorSwap(107u);
+    CHECK(tl.evaluate(102u, kSwapWaitCompleted, 0, 0, /*queueActive=*/true).verdict == WaitVerdict::CompleteNow);
+    tl.noteCursorComplete(107u, 120000ULL);
+
+    // Superseded/aborted middle base swap 108 while newer base 109 is pending: stays blocked across cursor 110,
+    // then completes when base 109 latches.
+    tl.noteSubmit(108u);
+    tl.noteSubmit(109u);
+    tl.onAbortSwap(108u);
+    tl.noteSubmit(110u);
+    tl.markCursorSwap(110u);
+    tl.noteCursorComplete(110u, 125000ULL);
+    tl.syncCompleted(110u);
+    CHECK(tl.evaluate(108u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::NonBlockingBusy);
+    tl.noteComplete(109u, 130000ULL);
+    CHECK(tl.evaluate(108u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::CompleteNow);
+    CHECK(!tl.isAborted(108u));
+
+    // Wraparound across UINT32_MAX -> 1 with head-inserted cursor swap 1 ahead of base swap 0xffffffff.
+    tl.reset();
+    tl.noteSubmit(0xfffffffeu);
+    tl.noteComplete(0xfffffffeu, 1000ULL);
+    tl.noteSubmit(0xffffffffu);
+    tl.noteSubmit(1u);
+    tl.markCursorSwap(1u);
+    tl.noteCursorComplete(1u, 2000ULL);
+    tl.syncCompleted(1u);
+    CHECK(tl.completedSwapID == 0xfffffffeu);
+    CHECK(tl.evaluate(1u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::CompleteNow);
+    CHECK(tl.evaluate(0xffffffffu, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, true).verdict ==
+          WaitVerdict::NonBlockingBusy);
+    tl.noteComplete(0xffffffffu, 3000ULL);
+    CHECK(tl.evaluate(0xffffffffu, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, false).verdict ==
+          WaitVerdict::CompleteNow);
+}
+
+void testConcurrentCursorDoesNotWakeBaseWaiter()
+{
+    std::mutex lock;
+    std::condition_variable cv;
+    std::condition_variable blockedCv;
+    SwapChainTimeline tl;
+    bool queueActive = true;
+
+    tl.noteVblank(200, 1600000000ULL);
+    tl.noteSubmit(50u);
+    tl.noteComplete(50u, 1600000000ULL);
+    tl.noteSubmit(51u);   // base swap waiter blocks on
+
+    uint64_t observedVblank = 0;
+    unsigned blocks = 0;
+    bool waiterDone = false;
+
+    std::thread waiter([&] {
+        std::unique_lock<std::mutex> g(lock);
+        const uint64_t entryVbl = tl.vblankCount;
+        for (;;) {
+            const auto d = tl.evaluate(51u, kSwapWaitForVblank | kSwapWaitCompleted, 0, entryVbl, queueActive);
+            if (d.verdict == WaitVerdict::CompleteNow) {
+                observedVblank = d.vblankCount;
+                break;
+            }
+            CHECK(d.verdict == WaitVerdict::BlockForRetirement);
+            ++blocks;
+            blockedCv.notify_all();
+            cv.wait(g);
+        }
+        waiterDone = true;
+        blockedCv.notify_all();
+    });
+
+    // Five head-inserted cursor completions must wake the waiter to re-check, and it must stay blocked every time.
+    for (unsigned i = 1; i <= 5; ++i) {
+        std::unique_lock<std::mutex> g(lock);
+        blockedCv.wait_for(g, std::chrono::seconds(5), [&] { return blocks >= i || waiterDone; });
+        CHECK(!waiterDone);
+        const uint32_t cid = 51u + i;
+        tl.noteSubmit(cid);
+        tl.markCursorSwap(cid);
+        tl.noteVblank(200 + i, 1600000000ULL + i * kVblank120HzNs);
+        tl.noteCursorComplete(cid, 1600000000ULL + i * kVblank120HzNs);
+        tl.syncCompleted(cid);
+        cv.notify_all();
+    }
+
+    {
+        std::unique_lock<std::mutex> g(lock);
+        blockedCv.wait_for(g, std::chrono::seconds(5), [&] { return blocks >= 6 || waiterDone; });
+        CHECK(!waiterDone);
+        tl.noteVblank(206, 1600000000ULL + 6 * kVblank120HzNs);
+        tl.noteComplete(51u, 1600000000ULL + 6 * kVblank120HzNs);
+        queueActive = false;
+    }
+    cv.notify_all();
+
+    waiter.join();
+    CHECK(observedVblank == 206ULL && blocks == 6);
+}
+
 }  // namespace
 
 int main()
@@ -348,5 +486,7 @@ int main()
     testAbortSwapAndDrainedQueueReconciliation();
     testOptionsAndBudgetBounds();
     testConcurrentInFlightWakeup();
+    testCursorCompletionsPreserveBaseBackpressure();
+    testConcurrentCursorDoesNotWakeBaseWaiter();
     return 0;
 }
