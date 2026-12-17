@@ -102,3 +102,26 @@ IOSurface-backed textures with three views each (same format, a same-size reinte
 child per format for CIGaussianBlur (CIImage from a texture of that format, rendered through CIRenderDestination without
 color matching) and for a direct MPSImageGaussianBlur. A child that aborts names its format. On the host (Apple GPU) every
 case passes.
+
+## Process-local NAM bundle redirect
+
+`build.sh OUTPUT [REDIRECT_DYLIB]` also builds an ad-hoc-signed
+`OUTPUT.redirect.dylib` by default. IOGPU 27.3's accelerator-plugin path uses
+`+[NSBundle bundleWithPath:]` followed by `principalClass` (the decoded IOGPU
+imports `_objc_msgSend$bundleWithPath:` at `0x1940ea800` and
+`_objc_msgSend$principalClass` at `0x1940ec6e0`). The redirect swizzles only
+that class method and only in a process with both variables below:
+
+```sh
+DYLD_INSERT_LIBRARIES="$PWD/ci-mps-probe.redirect.dylib" \
+PIANO_NAM_REDIRECT_BUNDLE="$PWD/NativeAdrenoMetal.bundle" \
+./ci-mps-probe --redirect-check
+
+DYLD_INSERT_LIBRARIES="$PWD/ci-mps-probe.redirect.dylib" \
+PIANO_NAM_REDIRECT_BUNDLE="$PWD/NativeAdrenoMetal.bundle" \
+PIANO_DIRECT_TRACE_SELECTORS=1 ./ci-mps-probe --all
+```
+
+No installed file is changed. The probe has no hardened runtime or
+entitlements. Its `image` and `device ... image=` lines must name the redirect
+bundle, not `/System/Library/Extensions`, before any pass/fail result counts.

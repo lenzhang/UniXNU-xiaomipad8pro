@@ -42,7 +42,8 @@ static void printSession(void)
     const char *const names[] = {
         "DYLD_INSERT_LIBRARIES", "PIANO_METAL_DIRECT", "PIANO_METAL_DIRECT_COMPUTE",
         "PIANO_METAL_DIRECT_RENDER", "PIANO_METAL_DIRECT_RT", "NMB_DEVICE_BASE_NSOBJECT",
-        "TU_DARWIN_SERVICE", "PIANO_PHASE3_HOST_TMP",
+        "TU_DARWIN_SERVICE", "PIANO_PHASE3_HOST_TMP", "PIANO_NAM_REDIRECT_BUNDLE",
+        "PIANO_DIRECT_TRACE_SELECTORS",
     };
     for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i) {
         printf("env %s=%s\n", names[i], getenv(names[i]) ?: "<unset>");
@@ -891,6 +892,18 @@ int main(int argc, char *argv[])
             BOOL mps, direct;
             return reportDevices(&mps, &direct) ? 0 : 1;
         }
+        if (!strcmp(mode, "--redirect-check")) {
+            const char* expected = getenv("PIANO_NAM_REDIRECT_BUNDLE");
+            if (!expected || !*expected) {
+                fprintf(stderr, "PIANO_NAM_REDIRECT_BUNDLE is required\n");
+                return 2;
+            }
+            NSBundle* bundle = [NSBundle bundleWithPath:@"/System/Library/Extensions/NativeAdrenoMetal.bundle"];
+            NSString* executable = bundle.executablePath;
+            printf("redirect bundle=%s executable=%s\n", bundle.bundlePath.fileSystemRepresentation,
+                   executable.fileSystemRepresentation);
+            return [executable isEqual:@(expected)] || [executable hasPrefix:@(expected)] ? 0 : 1;
+        }
         if (!strcmp(mode, "--ci")) {
             return runCases(ciCases) ? 1 : 0;
         }
@@ -914,7 +927,8 @@ int main(int argc, char *argv[])
                    (mps ?: @"ok").UTF8String, (surfaces ?: @"ok").UTF8String, direct);
             return !device || ci || mps || surfaces ? 1 : 0;
         }
-        fprintf(stderr, "usage: %s --device|--ci|--mps|--iosurface|--formats|--all\n", argv[0]);
+        fprintf(stderr, "usage: %s --device|--ci|--mps|--iosurface|--formats|--all|--redirect-check
+", argv[0]);
         return 2;
     }
 }
