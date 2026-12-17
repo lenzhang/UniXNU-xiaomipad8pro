@@ -260,9 +260,11 @@ void emit_copy(Writer& w, const Plan& plan)
     const bool waited = intersects(w.dirty, op.src, op.src + plan.src_bytes);
     const bool rows = op.kind == BlitKind::CopyLinear2D;
     const uint64_t width = rows ? op.width_bytes : op.bytes;
-    // Keep directional dword copies for aliases. CP_MEMCPY has no per-packet
-    // wait flag, so drain outstanding writes before a dependent bulk read.
-    if (width >= 4096 && !overlaps(op.src, plan.src_bytes, op.dst, plan.dst_bytes)) {
+    // Keep directional dword copies for aliases and single-dword transfers
+    // (where CP_MEM_TO_MEM has the same 6-word size and an inline wait flag).
+    // Any non-overlapping 2+ dword span (1D or 2D row) uses CP_MEMCPY so
+    // narrow strided repacks emit 1 packet per row instead of 1 per dword.
+    if (width >= 8 && !overlaps(op.src, plan.src_bytes, op.dst, plan.dst_bytes)) {
         if (waited) {
             w.packet({pkt7_header(kOpcodeWaitMemWrites, 0)});
             w.dirty.clear();

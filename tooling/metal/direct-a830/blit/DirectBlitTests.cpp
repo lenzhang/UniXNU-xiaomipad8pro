@@ -319,8 +319,8 @@ void stream_shape_test()
     same(ibs.size(), 1u, "IB count");
     const std::vector<BlitPacket> packets = decoded(ibs[0]);
     const size_t n = packets.size();
-    // prologue, 64 + 64 + 64 copies, one fill, WFI, flush, fence
-    same(n, 3u + 192u + 1u + 3u, "packet count");
+    // prologue(3), A->B memcpy(1), fill(1), wait(1), B->C memcpy(1), 8 row memcpys, WFI, flush, fence
+    same(n, 3u + 1u + 1u + 1u + 1u + 8u + 3u, "packet count");
     same(packets[0].kind, BlitPacketKind::ThreadControl, "prologue thread control");
     same(packets[1].event, kEventCacheInvalidate7, "prologue invalidate");
     same(packets[2].kind, BlitPacketKind::WaitForIdle, "prologue wait");
@@ -333,30 +333,32 @@ void stream_shape_test()
     REQUIRE(packets[n - 1].write_enabled);
 
     const PacketCounts counts = count_packets(ibs);
-    same(counts.copies, 192u, "copy packets");
+    same(counts.copies, 10u, "copy packets");
     same(counts.fills.size(), 1u, "fill packets");
     same(counts.fills[0], 256u, "fill dwords");
-    // A -> B writes 0x200000..0x200100; B -> C reads it back.
-    for (size_t i = 3 + 65; i < 3 + 129; ++i)
-        REQUIRE(packets[i].waited);
-    for (size_t i = 3; i < 3 + 64; ++i)
-        REQUIRE(!packets[i].waited);
-    for (size_t i = 3 + 129; i < 3 + 193; ++i)
-        REQUIRE(!packets[i].waited);
-    // First copy: ascending dwords, src and dst step by 4.
-    for (size_t i = 3; i < 3 + 64; ++i) {
-        same(packets[i].src, 0x100000u + 4 * (i - 3), "copy source");
-        same(packets[i].address, 0x200000u + 4 * (i - 3), "copy destination");
-    }
-    // Strided rows: 8 rows of 8 dwords, source pitch 0x40, destination 0x80.
-    const BlitPacket& row1 = packets[3 + 128 + 1 + 8];
-    same(row1.src, 0x100440u, "row 1 source");
-    same(row1.address, 0x202080u, "row 1 destination");
+    // First copy: one 0x100-byte CP_MEMCPY.
+    same(packets[3].kind, BlitPacketKind::Memcpy, "first copy kind");
+    same(packets[3].src, 0x100000u, "copy source");
+    same(packets[3].address, 0x200000u, "copy destination");
+    same(packets[3].copy_bytes, 0x100u, "copy bytes");
     // One fill packet of the repeated dword.
-    const BlitPacket& fill = packets[3 + 64];
+    const BlitPacket& fill = packets[4];
+    same(fill.kind, BlitPacketKind::MemWrite, "fill kind");
     same(fill.address, 0x200800u, "fill address");
     for (uint32_t value : fill.data)
         same(value, 0xdeadbeefu, "fill value");
+    // A -> B writes 0x200000..0x200100; B -> C drains before reading it back.
+    same(packets[5].kind, BlitPacketKind::WaitMemWrites, "dependent copy wait");
+    same(packets[6].kind, BlitPacketKind::Memcpy, "second copy kind");
+    same(packets[6].src, 0x200000u, "second copy source");
+    same(packets[6].address, 0x300004u, "second copy destination");
+    same(packets[6].copy_bytes, 0x100u, "second copy bytes");
+    // Strided rows: 8 rows of 0x20 bytes, source pitch 0x40, destination 0x80.
+    const BlitPacket& row1 = packets[7 + 1];
+    same(row1.kind, BlitPacketKind::Memcpy, "row 1 kind");
+    same(row1.src, 0x100440u, "row 1 source");
+    same(row1.address, 0x202080u, "row 1 destination");
+    same(row1.copy_bytes, 0x20u, "row 1 bytes");
 }
 
 // Byte-exact simulation of a copy, a dword fill and a byte fill.
@@ -595,9 +597,9 @@ void budget_test()
     encoder.copy_buffer(a + 0x100, a + 0x8000, 680);
     encoder.fill_buffer(a + 0x2000, 4120, 0x600df00d);
     const auto ibs = checked_encode(encoder.batch());
-    same(ibs.size(), 3u, "IB count");
+    same(ibs.size(), 2u, "IB count");
     const PacketCounts counts = count_packets(ibs);
-    REQUIRE(counts.fills == std::vector<size_t>({4, 1024, 2}));
+    REQUIRE(counts.fills == std::vector<size_t>({1018, 12}));
     // Every IB reserves the seven fence dwords; a wait-only IB leaves them out.
     same(ibs.front().size(), size_t(kMinIbDwords) - (kEpilogueDwords - 1), "first IB size");
     std::vector<BlitRegion> regions{{a, std::vector<uint8_t>(0x10000)}};
@@ -610,11 +612,19 @@ void budget_test()
     }
     same(data[0x2000 + 4120], 0, "byte after the fill");
 
+    // Overlapping 1000-dword copy stays on directional CP_MEM_TO_MEM and splits cleanly.
     BlitEncoder copies({buffer_at(a, 0x10000)}, fence_at(a + 0xff00), kMinIbDwords);
-    copies.copy_buffer(a, a + 0x8000, 4000);
+    copies.copy_buffer(a, a + 4, 4000);
     const auto split = checked_encode(copies.batch());
     same(split.size(), 6u, "IB count");
     same(count_packets(split).copies, 1000u, "split copies");
+
+    // Strided 2D copy with 200 rows splits its CP_MEMCPY packets cleanly across IBs.
+    BlitEncoder rows({buffer_at(a, 0x10000)}, fence_at(a + 0xff00), kMinIbDwords);
+    rows.copy_linear_2d(a, a + 0x8000, 4, 200, 32, 32, 4);
+    const auto row_split = checked_encode(rows.batch());
+    same(row_split.size(), 2u, "strided 2D IB count");
+    same(count_packets(row_split).copies, 200u, "strided 2D CP_MEMCPY count");
 }
 
 // Every single-bit flip of a multi-op IB (and of a multi-IB batch) is refused.
@@ -654,7 +664,7 @@ void fuzz_test()
     split.buffers = {buffer_at(a, 0x10000)};
     split.fence = fence_at(a + 0xff00);
     split.max_ib_dwords = kMinIbDwords;
-    split.ops = {copy_op(a + 0x100, a + 0x8000, 680), fill_op(a + 0x2000, 4120, 0x600df00d),
+    split.ops = {copy_op(a + 0x100, a + 0x104, 680), fill_op(a + 0x2000, 4120, 0x600df00d),
                  copy_op(a + 0x5000, a + 0xa000, 96)};
     const std::vector<std::vector<uint32_t>> parts = checked_encode(split);
     REQUIRE(parts.size() > 2);
@@ -763,17 +773,17 @@ void refusal_test()
     }
 }
 
-// A -> B then B -> A: the second copy reads what the first wrote. Prologue
-// 0..4, first copy 5..22, second copy 23..40, then CP_WAIT_FOR_IDLE at 41,
-// CACHE_FLUSH7 at 42..43, and the CACHE_CLEAN fence at 44..48 (header, event
-// word, address low and high, tag).
+// A -> B then B -> A: the second single-dword copy reads what the first wrote.
+// Prologue 0..4, first CP_MEM_TO_MEM 5..10, second CP_MEM_TO_MEM 11..16, then
+// CP_WAIT_FOR_IDLE at 17, CACHE_FLUSH7 at 18..19, and the CACHE_CLEAN fence at
+// 20..24 (header, event word, address low and high, tag).
 std::vector<uint32_t> hazarded_ib(BlitBatch& batch)
 {
     const uint64_t a = 0x100000, b = 0x200000;
     batch = BlitBatch{};
     batch.buffers = {buffer_at(a, 0x10000), buffer_at(b, 0x10000)};
     batch.fence = fence_at(a + 0x8000);
-    batch.ops = {copy_op(a, b, 12), copy_op(b, a + 0x100, 12)};
+    batch.ops = {copy_op(a, b, 4), copy_op(b, a + 0x100, 4)};
     return checked_encode(batch)[0];
 }
 
@@ -796,7 +806,7 @@ void grammar_negative_test()
 {
     BlitBatch batch;
     const std::vector<uint32_t> base = hazarded_ib(batch);
-    same(base.size(), 49u, "base IB");
+    same(base.size(), 25u, "base IB");
     REQUIRE(validate_blit_stream(base, batch, 0));
     const auto refused = [&](std::vector<uint32_t> words, const char* needle) {
         std::string error = "unset";
@@ -814,33 +824,33 @@ void grammar_negative_test()
         w = base; w[4] = pkt7_header(kOpcodeWaitMemWrites, 0); refused(w, "prologue");
         w = base; w[0] = pkt7_header(kOpcodeWaitForIdle, 0); w.erase(w.begin() + 1);
         refused(w, "prologue");
-        w = base; w.erase(w.begin() + 41); refused(w, "epilogue");                      // no WFI
-        w = base; w.erase(w.begin() + 42, w.begin() + 44); refused(w, "epilogue");      // no flush
-        w = base; w[43] = kEventCacheInvalidate7; refused(w, "epilogue must end");
+        w = base; w.erase(w.begin() + 17); refused(w, "epilogue");                      // no WFI
+        w = base; w.erase(w.begin() + 18, w.begin() + 20); refused(w, "epilogue");      // no flush
+        w = base; w[19] = kEventCacheInvalidate7; refused(w, "epilogue must end");
         w = base; w.back() ^= 1u; refused(w, "epilogue");                             // tag
-        w = base; w[45] = kEventCacheClean | kEventWriteEnabled | (1u << 31);
+        w = base; w[21] = kEventCacheClean | kEventWriteEnabled | (1u << 31);
         refused(w, "event word is outside");                                           // IRQ
-        w = base; w[46] = 0x00108004; refused(w, "epilogue must end");                 // slot moved
-        w = base; w[46] = 0x00180000; refused(w, "leaves every bound buffer");
-        w = base; w[46] = 0x00108002; refused(w, "event writeback address is invalid");
-        w = base; w[47] = 0x00010000; refused(w, "event writeback address is invalid"); // 2^48
+        w = base; w[22] = 0x00108004; refused(w, "epilogue must end");                 // slot moved
+        w = base; w[22] = 0x00180000; refused(w, "leaves every bound buffer");
+        w = base; w[22] = 0x00108002; refused(w, "event writeback address is invalid");
+        w = base; w[23] = 0x00010000; refused(w, "event writeback address is invalid"); // 2^48
         w = base; w.push_back(pkt7_header(kOpcodeWaitForIdle, 0)); refused(w, "epilogue");   // trailing
         w = base; w.resize(5); refused(w, "shorter");
         w = base; w.erase(w.begin(), w.begin() + 5); refused(w, "prologue");         // no prologue
     }
     {
         // The second copy must wait for the first one's writes.
-        auto w = base; w[24] = 0; refused(w, "without WAIT_FOR_MEM_WRITES");
-        w = base; w[24] = 2; refused(w, "flags are outside");                          // NEG_B
-        w = base; w[24] = 1; refused(w, "flags are outside");                          // NEG_A
-        w = base; w[24] = 1u << 29; refused(w, "flags are outside");                   // DOUBLE
-        w = base; w[24] = 1u << 31; refused(w, "flags are outside");                   // UNK31
-        w = base; w[24] = 0;
-        w.insert(w.begin() + 23, pkt7_header(kOpcodeWaitMemWrites, 0));                 // explicit wait
+        auto w = base; w[12] = 0; refused(w, "without WAIT_FOR_MEM_WRITES");
+        w = base; w[12] = 2; refused(w, "flags are outside");                          // NEG_B
+        w = base; w[12] = 1; refused(w, "flags are outside");                          // NEG_A
+        w = base; w[12] = 1u << 29; refused(w, "flags are outside");                   // DOUBLE
+        w = base; w[12] = 1u << 31; refused(w, "flags are outside");                   // UNK31
+        w = base; w[12] = 0;
+        w.insert(w.begin() + 11, pkt7_header(kOpcodeWaitMemWrites, 0));                 // explicit wait
         {
             std::vector<BlitPacket> packets = decoded(w);
             REQUIRE(check_blit_grammar(packets, BlitIbRole::Final, batch.fence));
-            refused(w, "IB has 50 dwords");                    // valid, but not the plan's
+            refused(w, "IB has 26 dwords");                    // valid, but not the plan's
         }
         // First copy packet at word 5: flags 6, destination 7..8, source 9..10.
         w = base; w[7] = 0x00200001; refused(w, "address is invalid");                 // unaligned
@@ -853,17 +863,22 @@ void grammar_negative_test()
         w = base; w[5] = 0x30000000; refused(w, "not PKT7");
         w = base; w[5] ^= 1u << 15; refused(w, "parity or reserved bits");
         w = base; w.resize(10); refused(w, "truncated");
-        w = base; w.insert(w.begin() + 23, pkt7_header(kOpcodeThreadControl, 1));
-        w.insert(w.begin() + 24, kThreadControlBlit);
+        w = base; w.insert(w.begin() + 11, pkt7_header(kOpcodeThreadControl, 1));
+        w.insert(w.begin() + 12, kThreadControlBlit);
         refused(w, "control packet sits inside the body");
-        w = base; w.insert(w.begin() + 23, pkt7_header(kOpcodeEventWrite7, 1));
-        w.insert(w.begin() + 24, kEventCacheFlush7);
+        w = base; w.insert(w.begin() + 11, pkt7_header(kOpcodeEventWrite7, 1));
+        w.insert(w.begin() + 12, kEventCacheFlush7);
         refused(w, "control packet sits inside the body");
         // Roles: the closing IB is not an intermediate one, nor the reverse.
         const std::vector<BlitPacket> packets = decoded(base);
         REQUIRE(!check_blit_grammar(packets, BlitIbRole::Intermediate, batch.fence));
-        BlitBatch split = mixed_batch(kMinIbDwords);
+        BlitBatch split;
+        split.buffers = {buffer_at(0x100000, 0x10000)};
+        split.fence = fence_at(0x10ff00);
+        split.max_ib_dwords = kMinIbDwords;
+        split.ops = {fill_op(0x102000, 4120, 0x600df00d)};
         const auto parts = checked_encode(split);
+        REQUIRE(parts.size() > 1);
         REQUIRE(!check_blit_grammar(decoded(parts.front()), BlitIbRole::Final, split.fence));
         REQUIRE(validate_blit_stream(parts.front(), split, 0));
         REQUIRE(!validate_blit_stream(parts.back(), split, 0));
@@ -924,11 +939,16 @@ void hazard_test()
     const auto ibs = checked_encode(encoder.batch());
     const std::vector<BlitPacket> packets = decoded(ibs[0]);
     std::vector<uint8_t> waited;
-    for (const BlitPacket& packet : packets)
-        if (packet.kind == BlitPacketKind::MemToMem)
+    size_t memcpy_count = 0;
+    for (const BlitPacket& packet : packets) {
+        if (packet.kind == BlitPacketKind::Memcpy)
+            ++memcpy_count;
+        else if (packet.kind == BlitPacketKind::MemToMem)
             waited.push_back(packet.waited);
-    // 3 + 1 + 1 + 1 + 1 copies, one fill packet, then 1 + 1 copies.
-    REQUIRE(waited == std::vector<uint8_t>({0, 0, 0, 1, 1, 1, 0, 1, 0}));
+    }
+    // 1 CP_MEMCPY (12 B), then 1 + 1 + 1 + 1 4-byte copies, one fill, then 1 + 1 4-byte copies.
+    same(memcpy_count, 1u, "initial 12-byte CP_MEMCPY");
+    REQUIRE(waited == std::vector<uint8_t>({1, 1, 1, 0, 1, 0}));
 
     // The wait flag removed from the first-dword read is a dataflow fault.
     std::vector<uint32_t> words = ibs[0];
@@ -942,6 +962,22 @@ void hazard_test()
     if (validate_blit_stream(words, encoder.batch(), 0, &error))
         throw std::runtime_error("accepted an unwaited read of the first written dword");
     REQUIRE(error.find("without WAIT_FOR_MEM_WRITES") != std::string::npos);
+
+    // Removing CP_WAIT_MEM_WRITES before a dependent CP_MEMCPY is also a dataflow fault.
+    BlitEncoder dep({buffer_at(a, 0x1000), buffer_at(b, 0x1000), buffer_at(c, 0x1000)},
+                    fence_at(a + 0xf00));
+    dep.copy_buffer(a, b, 16);
+    dep.copy_buffer(b, c, 16);
+    std::vector<uint32_t> dep_words = checked_encode(dep.batch())[0];
+    const auto dep_packets = decoded(dep_words);
+    for (const BlitPacket& p : dep_packets) {
+        if (p.kind == BlitPacketKind::WaitMemWrites) {
+            dep_words.erase(dep_words.begin() + p.header_word);
+            break;
+        }
+    }
+    REQUIRE(!validate_blit_stream(dep_words, dep.batch(), 0, &error));
+    REQUIRE(error.find("without CP_WAIT_MEM_WRITES") != std::string::npos);
 }
 
 void simulator_fault_test()
@@ -983,13 +1019,87 @@ void empty_batch_test()
     same(stats.fences, 1u, "fence writes");
     same(stats.copied_dwords + stats.filled_dwords, 0u, "no data moved");
     // Only the closing IB of a split batch carries the fence.
-    const BlitBatch split = mixed_batch(kMinIbDwords);
+    BlitBatch split;
+    split.buffers = {buffer_at(a, 0x10000)};
+    split.fence = fence_at(a + 0xff00);
+    split.max_ib_dwords = kMinIbDwords;
+    split.ops = {fill_op(a + 0x2000, 4120, 0x600df00d)};
     const auto parts = checked_encode(split);
+    REQUIRE(parts.size() > 1);
     for (size_t i = 0; i + 1 < parts.size(); ++i) {
         size_t fences = 0;
         for (const BlitPacket& packet : decoded(parts[i]))
             fences += packet.kind == BlitPacketKind::Event && packet.write_enabled;
         same(fences, 0u, "fences before the last IB");
+    }
+}
+
+// Narrow strided 2D repacks (< 4096 bytes/row, e.g. 500x500 or 192x233 BGRA8)
+// and small non-overlapping copies (>= 8 B) must use CP_MEMCPY instead of
+// per-dword CP_MEM_TO_MEM, keeping 1-MiB linear repacks in a single IB.
+void narrow_linear_2d_uses_memcpy_test()
+{
+    struct Shape {
+        uint32_t width, height, bpp, src_pitch, dst_pitch;
+    };
+    const Shape shapes[] = {
+        {500, 500, 4, 2000, 2048},
+        {250, 250, 4, 1000, 1024},
+        {192, 233, 4, 768, 832},
+        {2, 6, 4, 8, 64},       // minimum 2-dword CP_MEMCPY row (width_bytes == 8)
+        {3, 4, 4, 12, 64},      // odd dword count (3 dwords)
+        {1023, 3, 4, 4092, 4160}, // just below the old 4096-byte cutoff
+    };
+    for (const Shape& s : shapes) {
+        const uint64_t src_bytes = uint64_t(s.src_pitch) * s.height;
+        const uint64_t dst_bytes = uint64_t(s.dst_pitch) * s.height;
+        const uint64_t src = 0x10000000, dst = 0x20000000, slot = 0x30000000;
+        BlitEncoder encoder({buffer_at(src, src_bytes), buffer_at(dst, dst_bytes), buffer_at(slot, 16)},
+                            fence_at(slot), 65536);
+        encoder.copy_linear_2d(src, dst, s.width, s.height, s.src_pitch, s.dst_pitch, s.bpp);
+        const auto ibs = checked_encode(encoder.batch());
+        same(ibs.size(), 1u, "narrow 2D repack IB count");
+        size_t memcpy_pkts = 0, m2m_pkts = 0;
+        for (const BlitPacket& p : decoded(ibs[0])) {
+            memcpy_pkts += (p.kind == BlitPacketKind::Memcpy);
+            m2m_pkts += (p.kind == BlitPacketKind::MemToMem);
+        }
+        same(memcpy_pkts, size_t(s.height), "one CP_MEMCPY per row");
+        same(m2m_pkts, 0u, "zero per-dword CP_MEM_TO_MEM packets");
+        if (s.height <= 233) {
+            std::vector<uint8_t> a = positional_bytes(src_bytes, 0x31);
+            std::vector<uint8_t> b = positional_bytes(dst_bytes, 0x77);
+            std::vector<BlitRegion> regions{{src, a}, {dst, b}, {slot, std::vector<uint8_t>(16)}};
+            BlitSimStats stats;
+            simulate(ibs, regions, &stats);
+            same(stats.copied_dwords, uint64_t(s.width) * s.height * s.bpp / 4, "copied dwords");
+            const uint32_t row_bytes = s.width * s.bpp;
+            for (uint32_t y = 0; y < s.height; ++y) {
+                const uint8_t* out = region_data(regions, dst) + uint64_t(y) * s.dst_pitch;
+                const uint8_t* in = region_data(regions, src) + uint64_t(y) * s.src_pitch;
+                REQUIRE(std::memcmp(out, in, row_bytes) == 0);
+                for (uint32_t x = row_bytes; x < s.dst_pitch; ++x)
+                    same(out[x], byte_at(uint64_t(y) * s.dst_pitch + x, 0x77), "untouched padding");
+            }
+        }
+    }
+    // Single-dword (4 B) copies stay on CP_MEM_TO_MEM; 2-dword (8 B) uses CP_MEMCPY.
+    {
+        const uint64_t a = 0x100000, b = 0x200000, slot = 0x300000;
+        BlitEncoder encoder({buffer_at(a, 0x1000), buffer_at(b, 0x1000), buffer_at(slot, 16)},
+                            fence_at(slot));
+        encoder.copy_linear_2d(a, b, 1, 3, 16, 64, 4);      // 4 B/row -> 3 CP_MEM_TO_MEM
+        encoder.copy_buffer(b, a + 0x100, 8);               // 8 B dependent -> CP_WAIT_MEM_WRITES + CP_MEMCPY
+        const auto ibs = checked_encode(encoder.batch());
+        size_t m2m = 0, memcpy_pkts = 0, waits = 0;
+        for (const BlitPacket& p : decoded(ibs[0])) {
+            m2m += (p.kind == BlitPacketKind::MemToMem);
+            memcpy_pkts += (p.kind == BlitPacketKind::Memcpy);
+            waits += (p.kind == BlitPacketKind::WaitMemWrites);
+        }
+        same(m2m, 3u, "4-byte rows keep CP_MEM_TO_MEM");
+        same(memcpy_pkts, 1u, "8-byte copy uses CP_MEMCPY");
+        same(waits, 1u, "dependent narrow CP_MEMCPY emits CP_WAIT_MEM_WRITES");
     }
 }
 
@@ -1003,6 +1113,7 @@ const struct {
     {"copy-and-fill", copy_and_fill_test},
     {"overlap", overlap_test},
     {"linear-2d", linear_2d_test},
+    {"narrow-linear-2d-memcpy", narrow_linear_2d_uses_memcpy_test},
     {"high-iova", high_iova_test},
     {"bulk-boundaries", bulk_boundaries_test},
     {"large-copy", large_copy_test},
