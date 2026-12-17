@@ -243,9 +243,9 @@ DIRECT_DYLIBS[49] = '35215e34389748896aa39f2f203fee5589800baf73b558c89ed32425596
 # Step 3.6.50 (2026-12-17, "S50"): the userland release over pad2's installed Step 3.6.48 with S49's audited KC batch
 # (KC map 50 -> 49, kernel batch 1140cdb5): S49 + the icon DAG fix (registry fallback prefers the stitchable CoreImage
 # function across libraries, main aed42e4e3).
-DIRECT_SOURCE_50 = 'PENDING'
-UNIFIED_EXECUTABLES[50] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[50] = 'PENDING'
+DIRECT_SOURCE_50 = 'aed42e4e33fd30766d620bd33b780cdbaa3f4502'
+UNIFIED_EXECUTABLES[50] = {'pure-direct': 'a8751a0183c81f8c07ac112ca764004d8713bc3c06a562418e15ec5732b89343'}
+DIRECT_DYLIBS[50] = '35215e34389748896aa39f2f203fee5589800baf73b558c89ed324255960e865'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
