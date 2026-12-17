@@ -47,6 +47,25 @@ dis = objdump('-d')
 check(not re.search(r'\s(ldr|str|ldp|stp)\s+q|\sv[0-9]+\.', dis), 'no FP/SIMD instructions')
 check('smc\t#0' in dis or 'smc #0' in dis, 'PSCI smc present (fastboot path)')
 check('dc\tcivac' in dis or 'dc civac' in dis, 'splash framebuffer clean present')
+# fb_clean zeroes the splash range (FB_BASE 0xfc800000, FB_BYTES 0x02b00000) with one 64-bit store loop before the dc civac
+# loop, so ABL's "Powered by android" footer never reaches the screen. The loop bounds are the range: the rotated loop keeps
+# both ends as movz #0xfff8 (the -8), and the two movk lsl #16 immediates differ by FB_BYTES >> 16 = 0x2b0 (0xfc7f =
+# (FB_BASE >> 16) - 1, 0xff2f = ((FB_BASE + FB_BYTES) >> 16) - 1).
+lines = dis.splitlines()
+addr = lambda i: int(lines[i].split(':')[0], 16)
+stores = [i for i, l in enumerate(lines) if re.search(r'\bstr\s+xzr,\s+\[', l)]
+civac = [i for i, l in enumerate(lines) if re.search(r'dc\s+civac', l)]
+check(len(stores) == 1, 'the splash range is zeroed by one 64-bit store')
+check(civac and stores and addr(stores[0]) < addr(civac[0]), 'the zero store loop is before the dc civac loop')
+if civac and stores:
+    back = [t for l in lines[stores[0]:civac[0]] for t in re.findall(r'\bb\.\w+\s+0x([0-9a-f]+)', l)]
+    check(any(int(t, 16) <= addr(stores[0]) for t in back), 'the zero store sits in a loop (a backward branch before the clean)')
+    zmov = [i for i, l in enumerate(lines) if re.search(r'\bmov(?:z)?\s+w\d+,\s+#0xfff8\b', l)]
+    check(len(zmov) == 2, 'the store loop keeps both range ends as movz #0xfff8 (the -8 of the rotation)')
+    if len(zmov) == 2:
+        movk = re.findall(r'\bmovk\s+w(\d+),\s+#(0x[0-9a-f]+),\s+lsl\s+#16', '\n'.join(lines[zmov[0]:stores[0] + 1]))
+        check(len(movk) == 2 and abs(int(movk[0][1], 16) - int(movk[1][1], 16)) == 0x2b0,
+              'the store loop bounds are the splash range (the two movk immediates differ by FB_BYTES >> 16)')
 # every PC-relative adr/b/bl target stays inside the binary
 bad = 0
 for line in dis.splitlines():

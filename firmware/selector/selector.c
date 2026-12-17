@@ -261,7 +261,9 @@ static void restart_bootloader(struct apid sdam)
 		__asm__ volatile("wfe");
 }
 
-/* ABL's splash framebuffer (cont_splash): clean its dirty lines before UEFI takes the display (piano-uefi's finding). */
+/* ABL's splash framebuffer (cont_splash): clean its dirty lines before UEFI takes the display (piano-uefi's finding).
+ * ABL's "Powered by android" footer sits inside the range, so the range is zeroed first: the zeros reach the memory the DPU
+ * scans, then the clean takes the cache's own lines down with them. */
 #define FB_BASE		0xFC800000UL
 #define FB_BYTES	0x02B00000UL
 static void fb_clean(void)
@@ -269,6 +271,8 @@ static void fb_clean(void)
 	u64 ctr, line, a;
 	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
 	line = 4UL << ((ctr >> 16) & 0xF);
+	for (a = FB_BASE; a < FB_BASE + FB_BYTES; a += 8)
+		*(volatile u64 *)a = 0;
 	for (a = FB_BASE; a < FB_BASE + FB_BYTES; a += line)
 		__asm__ volatile("dc civac, %0" : : "r"(a) : "memory");
 	dsb();
