@@ -94,7 +94,9 @@ BGRA8 and RGBAHalf pixel buffers, every CVReturn printed); `ci-processor-cgimage
 CIImageProcessorKernel with no MPS: prints the input/output metalTexture, class, pixel format, usage, storage and IOSurface
 CI hands it; when a metalTexture is NIL it dumps the IOSurface (id, size, bytes per row, alloc size, fourcc) and re-wraps it
 with newTextureWithDescriptor:iosurface:plane: to show whether our device refuses it); `ci-blur-texture` (CIGaussianBlur
-rendered into an explicit private MTLTexture). On the Mac (Apple GPU) CI passes a 256x256 IOSurface-backed RGBA16Float
+rendered into an explicit private MTLTexture). `ci-pitch-preflight` also creates the 72px/1032px RGBA16Float
+blur-expanded surfaces with 576/8256-byte rows, prints both device IOSurface alignment answers and CI's modulo result,
+and independently checks that Direct can wrap each surface. On the Mac (Apple GPU) CI passes a 256x256 IOSurface-backed RGBA16Float
 texture (format 115, usage 0x7, shared) to the kernel.
 
 `--formats` (v3): one- and two-channel formats (R8Unorm, RG8Unorm, R16Float, RG16Float, A8Unorm): private, shared and

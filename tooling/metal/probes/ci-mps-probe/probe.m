@@ -12,6 +12,7 @@
 #include <inttypes.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdio.h>
 #include <string.h>
@@ -310,6 +311,45 @@ static int runIOSurfaceTextures(id<MTLDevice> device)
     }
     printf("iosurface textures made=%d nil=%d\n", made, nils);
     return nils ? 1 : 0;
+}
+
+// CIMetalTextureCreateFromPaddedIOSurface checks the pitch modulo these device
+// answers before calling newTextureWithDescriptor:iosurface:plane:. Blur's
+// 8-pixel horizontal expansion makes the two widths below expose a bogus 256.
+static int runCIPitchPreflight(id<MTLDevice> device)
+{
+    int bad = 0;
+    const char* names[] = {"iosurfaceReadOnlyTextureAlignmentBytes", "iosurfaceTextureAlignmentBytes"};
+    for (size_t n = 0; n < 2; ++n) {
+        SEL selector = sel_registerName(names[n]);
+        NSUInteger alignment = [device respondsToSelector:selector] ?
+            ((NSUInteger (*)(id, SEL))objc_msgSend)(device, selector) : 0;
+        const NSUInteger widths[] = {72, 1032};
+        for (size_t i = 0; i < 2; ++i) {
+            const NSUInteger width = widths[i], pitch = width * 8;
+            NSDictionary* props = @{
+                (id)kIOSurfaceWidth: @(width), (id)kIOSurfaceHeight: @64,
+                (id)kIOSurfaceBytesPerElement: @8, (id)kIOSurfaceBytesPerRow: @(pitch),
+                (id)kIOSurfacePixelFormat: @(kCVPixelFormatType_64RGBAHalf),
+            };
+            IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+            MTLTextureDescriptor* desc = [MTLTextureDescriptor
+                texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:width height:64 mipmapped:NO];
+            desc.usage = MTLTextureUsageShaderRead;
+            desc.storageMode = MTLStorageModeShared;
+            id<MTLTexture> texture = surface ? [device newTextureWithDescriptor:desc iosurface:surface plane:0] : nil;
+            const BOOL accepted = !alignment || pitch % alignment == 0;
+            printf("ci-pitch %s alignment=%lu width=%lu pitch=%lu modulo=%lu preflight=%s wrap=%s\n",
+                   names[n], (unsigned long)alignment, (unsigned long)width, (unsigned long)pitch,
+                   alignment ? (unsigned long)(pitch % alignment) : 0UL, accepted ? "accept" : "REJECT",
+                   texture ? "ok" : "NIL");
+            bad += !accepted || !texture;
+            if (surface) {
+                CFRelease(surface);
+            }
+        }
+    }
+    return bad ? 1 : 0;
 }
 
 // What Core Image hands an image-processor kernel (CIBlurProcessor is one): nil metalTexture here = the pad's abort.
@@ -714,7 +754,7 @@ static int runFormatMPSBlur(id<MTLDevice> device, const struct ProbeFormat *f)
 }
 
 static const char *const ciCases[] = {"ci-64", "ci-1024", "ci-cgimage-64", "ci-cgimage-1024", "ci-cgimage-1024-rgbah", NULL};
-static const char *const surfaceCases[] = {"iosurface-textures", "cvmtc", "ci-processor-cgimage", "ci-processor-texture", "ci-blur-texture", NULL};
+static const char *const surfaceCases[] = {"iosurface-textures", "ci-pitch-preflight", "cvmtc", "ci-processor-cgimage", "ci-processor-texture", "ci-blur-texture", NULL};
 static const char *const formatCases[] = {"fmt-textures", "ci-blur-R8Unorm", "ci-blur-RG8Unorm", "ci-blur-R16Float",
     "ci-blur-RG16Float", "ci-blur-A8Unorm", "mps-blur-R8Unorm", "mps-blur-RG8Unorm", "mps-blur-R16Float", "mps-blur-RG16Float",
     "mps-blur-A8Unorm", NULL};
@@ -743,6 +783,9 @@ static int childMain(const char *name)
         }
         if (!strcmp(name, surfaceCases[0])) {
             return runIOSurfaceTextures(device);
+        }
+        if (!strcmp(name, "ci-pitch-preflight")) {
+            return runCIPitchPreflight(device);
         }
         if (!strcmp(name, "cvmtc")) {
             return runCVMetalTextureCache(device);
