@@ -78,3 +78,11 @@ Discovery is available to normal and root clients that can see/open the
 accelerator and load the bundle. The source has no login-window session gate.
 S52's actual selection in the failing login-window agent is unknown. The
 host harness's `DYLD_INSERT_LIBRARIES` interposer is specific to the harness.
+
+## createCGImage and IOSurface cases (added 12-17)
+
+`--ci` also runs `ci-cgimage-64`, `ci-cgimage-1024` and `ci-cgimage-1024-rgbah`: the blur rendered through
+`CIContext createCGImage:fromRect:`, the path in the iconservicesagent crash (render_intermediate_node with IOSurface
+intermediates -> CIBlurProcessor -> MPS "source may not be nil"). `--iosurface` (also in `--all`) creates IOSurface-backed
+textures (RGBA8Unorm, BGRA8Unorm, RGBA16Float; 64 and 1024 square; usage Read, Read|Write, Read|Write|RenderTarget;
+shared and managed) and prints every nil with its inputs, then `iosurface textures made=N nil=M`.

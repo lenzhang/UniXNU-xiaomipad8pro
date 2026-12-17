@@ -1,5 +1,6 @@
 #import <CoreImage/CoreImage.h>
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #import <SystemConfiguration/SystemConfiguration.h>
@@ -210,6 +211,105 @@ static int runCI(id<MTLDevice> device, NSUInteger size)
     return startError || waitError ? 1 : 0;
 }
 
+// The crashing agent's path (pad2 S45/S52 .ips): CIContext createCGImage -> MetalContext::render_intermediate_node
+// -> render_processor_node(..., IOSurface, id<MTLTexture>) -> CIBlurProcessor -> MPS "source may not be nil".
+// createCGImage renders through IOSurface-backed intermediates; render:toBitmap may not.
+static int runCICGImage(id<MTLDevice> device, NSUInteger size, BOOL halfFloat)
+{
+    CGRect bounds = CGRectMake(0, 0, size, size);
+    NSMutableData *pixels = [NSMutableData dataWithLength:size * size * 4];
+    uint8_t *input = pixels.mutableBytes;
+    for (NSUInteger i = 0; i < size * size; ++i) {
+        input[i * 4] = (i % size) < size / 2 ? 240 : 16;
+        input[i * 4 + 1] = (i / size) < size / 2 ? 48 : 200;
+        input[i * 4 + 2] = 96;
+        input[i * 4 + 3] = 255;
+    }
+    NSDictionary *options = halfFloat ? @{kCIContextWorkingFormat: @(kCIFormatRGBAh)} : nil;
+    CIContext *context = [CIContext contextWithMTLDevice:device options:options];
+    CIImage *image = [CIImage imageWithBitmapData:pixels bytesPerRow:size * 4 size:bounds.size
+                                          format:kCIFormatRGBA8 colorSpace:nil];
+    CIImage *blurred = [[image imageByApplyingFilter:@"CIGaussianBlur"
+                               withInputParameters:@{kCIInputRadiusKey: @8.0}] imageByCroppingToRect:bounds];
+    if (!context || !blurred) {
+        return failure("CIContext or CIGaussianBlur output is nil");
+    }
+    fprintf(stderr, "probe stage: createCGImage %lux%lu working=%s\n", (unsigned long)size, (unsigned long)size,
+            halfFloat ? "RGBAh" : "default");
+    CGImageRef cg = [context createCGImage:blurred fromRect:bounds];
+    if (!cg) {
+        return failure("createCGImage returned NULL");
+    }
+    CFDataRef data = CGDataProviderCopyData(CGImageGetDataProvider(cg));
+    const uint8_t *bytes = CFDataGetBytePtr(data);
+    uint64_t checksum = UINT64_C(14695981039346656037);
+    for (CFIndex i = 0; i < CFDataGetLength(data); ++i) {
+        checksum ^= bytes[i];
+        checksum *= UINT64_C(1099511628211);
+    }
+    printf("ci-cgimage %lux%lu working=%s bpc=%zu checksum=0x%016" PRIx64 "\n", (unsigned long)size,
+           (unsigned long)size, halfFloat ? "RGBAh" : "default", CGImageGetBitsPerComponent(cg), checksum);
+    CFRelease(data);
+    CGImageRelease(cg);
+    return 0;
+}
+
+// IOSurface-backed textures of the formats CI's intermediates use: every nil is printed with its inputs.
+static int runIOSurfaceTextures(id<MTLDevice> device)
+{
+    struct Format { const char *name; MTLPixelFormat format; OSType fourcc; size_t bpe; };
+    const struct Format formats[] = {
+        {"RGBA8Unorm", MTLPixelFormatRGBA8Unorm, 'RGBA', 4},
+        {"BGRA8Unorm", MTLPixelFormatBGRA8Unorm, 'BGRA', 4},
+        {"RGBA16Float", MTLPixelFormatRGBA16Float, 'RGhA', 8},
+    };
+    const NSUInteger sizes[] = {64, 1024};
+    const MTLTextureUsage usages[] = {
+        MTLTextureUsageShaderRead,
+        MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite,
+        MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget,
+    };
+    int nils = 0, made = 0;
+    for (size_t f = 0; f < sizeof formats / sizeof formats[0]; ++f) {
+        for (size_t s = 0; s < sizeof sizes / sizeof sizes[0]; ++s) {
+            const NSUInteger size = sizes[s];
+            const size_t rowBytes = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, size * formats[f].bpe);
+            NSDictionary *props = @{
+                (id)kIOSurfaceWidth: @(size), (id)kIOSurfaceHeight: @(size),
+                (id)kIOSurfaceBytesPerElement: @(formats[f].bpe), (id)kIOSurfaceBytesPerRow: @(rowBytes),
+                (id)kIOSurfacePixelFormat: @(formats[f].fourcc),
+            };
+            IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+            if (!surface) {
+                printf("iosurface %s %lux%lu IOSurfaceCreate=NULL\n", formats[f].name, (unsigned long)size,
+                       (unsigned long)size);
+                ++nils;
+                continue;
+            }
+            for (size_t u = 0; u < sizeof usages / sizeof usages[0]; ++u) {
+                for (int storage = 0; storage < 2; ++storage) {
+                    MTLTextureDescriptor *desc = [MTLTextureDescriptor
+                        texture2DDescriptorWithPixelFormat:formats[f].format width:size height:size mipmapped:NO];
+                    desc.usage = usages[u];
+                    desc.storageMode = storage ? MTLStorageModeManaged : MTLStorageModeShared;
+                    id<MTLTexture> texture = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
+                    if (!texture) {
+                        ++nils;
+                        printf("iosurface NIL %s %lux%lu rowBytes=%zu usage=0x%lx storage=%s\n", formats[f].name,
+                               (unsigned long)size, (unsigned long)size, rowBytes, (unsigned long)usages[u],
+                               storage ? "managed" : "shared");
+                    } else {
+                        ++made;
+                    }
+                }
+            }
+            CFRelease(surface);
+        }
+    }
+    printf("iosurface textures made=%d nil=%d\n", made, nils);
+    return nils ? 1 : 0;
+}
+
 static int runMPS(id<MTLDevice> device, BOOL floatTexture)
 {
     const NSUInteger size = 64;
@@ -260,7 +360,8 @@ static int runMPS(id<MTLDevice> device, BOOL floatTexture)
     return error || command.status != MTLCommandBufferStatusCompleted ? 1 : 0;
 }
 
-static const char *const ciCases[] = {"ci-64", "ci-1024", NULL};
+static const char *const ciCases[] = {"ci-64", "ci-1024", "ci-cgimage-64", "ci-cgimage-1024", "ci-cgimage-1024-rgbah", NULL};
+static const char *const surfaceCases[] = {"iosurface-textures", NULL};
 static const char *const mpsCases[] = {"mps-RGBA16Float", "mps-BGRA8Unorm", NULL};
 
 static int childMain(const char *name)
@@ -273,6 +374,18 @@ static int childMain(const char *name)
         printf("case %s device=%s\n", name, object_getClassName(device));
         if (!strcmp(name, ciCases[0]) || !strcmp(name, ciCases[1])) {
             return runCI(device, !strcmp(name, ciCases[0]) ? 64 : 1024);
+        }
+        if (!strcmp(name, "ci-cgimage-64")) {
+            return runCICGImage(device, 64, NO);
+        }
+        if (!strcmp(name, "ci-cgimage-1024")) {
+            return runCICGImage(device, 1024, NO);
+        }
+        if (!strcmp(name, "ci-cgimage-1024-rgbah")) {
+            return runCICGImage(device, 1024, YES);
+        }
+        if (!strcmp(name, surfaceCases[0])) {
+            return runIOSurfaceTextures(device);
         }
         if (!strcmp(name, mpsCases[0]) || !strcmp(name, mpsCases[1])) {
             return runMPS(device, !strcmp(name, mpsCases[0]));
@@ -407,17 +520,21 @@ int main(int argc, char *argv[])
         if (!strcmp(mode, "--mps")) {
             return runCases(mpsCases) ? 1 : 0;
         }
+        if (!strcmp(mode, "--iosurface")) {
+            return runCases(surfaceCases) ? 1 : 0;
+        }
         if (!strcmp(mode, "--all")) {
             BOOL supported, direct;
             id<MTLDevice> device = reportDevices(&supported, &direct);
             NSString *ci = runCases(ciCases);
             NSString *mps = runCases(mpsCases);
-            printf("PROBE device=%s mps_supported=%d ci=%s mps=%s direct_loaded=%d\n",
+            NSString *surfaces = runCases(surfaceCases);
+            printf("PROBE device=%s mps_supported=%d ci=%s mps=%s iosurface=%s direct_loaded=%d\n",
                    device ? object_getClassName(device) : "none", supported, (ci ?: @"ok").UTF8String,
-                   (mps ?: @"ok").UTF8String, direct);
-            return !device || ci || mps ? 1 : 0;
+                   (mps ?: @"ok").UTF8String, (surfaces ?: @"ok").UTF8String, direct);
+            return !device || ci || mps || surfaces ? 1 : 0;
         }
-        fprintf(stderr, "usage: %s --device|--ci|--mps|--all\n", argv[0]);
+        fprintf(stderr, "usage: %s --device|--ci|--mps|--iosurface|--all\n", argv[0]);
         return 2;
     }
 }
