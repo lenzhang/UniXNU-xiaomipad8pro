@@ -14,7 +14,10 @@
 
 #include "../compiler.h"
 
+#include <CommonCrypto/CommonDigest.h>
+
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -97,8 +100,56 @@ struct DirectShaderArchiveAccess {
     DirectShaderKey* recorded = nullptr;
 };
 
+// The SHA-256 state after the fixed key prefix (domain text, format version,
+// kind, chip, trap and build tag) and the source bytes of one key stream,
+// plus the identity of what was hashed. An object that owns immutable AIR
+// bytes stores one serialized seed per key site, computed once, and hands it
+// back for every key of that site. make_direct_shader_key continues from a
+// copy of the stored state when the input's identity fields and source
+// (pointer and length) match it, and hashes the full prefix otherwise; the
+// resulting key is byte-identical either way. The state lives and dies with
+// the owning object.
+struct DirectShaderKeySeed {
+    DirectSourceKind kind = DirectSourceKind::physical_air;
+    uint32_t chip_id = 0;
+    uint64_t uche_trap = 0;
+    std::string build_tag;
+    const std::byte* source = nullptr;
+    size_t source_length = 0;
+    CC_SHA256_CTX context{};
+};
+
+// The serialized seed length for a build tag. compute_direct_shader_key_seed
+// writes exactly this many bytes.
+size_t direct_shader_key_seed_size(size_t build_tag_length);
+
+// Hashes the fixed prefix and the source once and serializes the resulting
+// state into out, at most out_capacity bytes; *written receives the length.
+// False when out is null or too small, leaving *written = 0.
+bool compute_direct_shader_key_seed(std::string_view build_tag, DirectSourceKind kind,
+                                    uint32_t chip_id, uint64_t uche_trap,
+                                    std::span<const std::byte> source,
+                                    unsigned char* out, size_t out_capacity, size_t* written);
+
+// Parses what compute_direct_shader_key_seed serialized. A malformed or
+// truncated buffer is nullopt; the identity fields are checked by
+// make_direct_shader_key against the key input.
+std::optional<DirectShaderKeySeed> parse_direct_shader_key_seed(std::span<const unsigned char> bytes);
+
+// Counters for the key path: make_direct_shader_key calls, and the bytes
+// those calls fed to SHA-256 (the full prefix and source on a cold path, the
+// stored prefix once on a warm one, plus the per-call tail).
+struct DirectShaderKeyStats {
+    uint64_t calls = 0;
+    uint64_t bytes_hashed = 0;
+};
+DirectShaderKeyStats direct_shader_key_stats();
+
 // nullopt for input the compiler refuses: duplicate specialization IDs or no build tag.
-std::optional<DirectShaderKey> make_direct_shader_key(const DirectShaderKeyInput& input);
+// With a seed whose identity matches the input, the stored prefix+source state
+// replaces hashing those bytes; the key is unchanged.
+std::optional<DirectShaderKey> make_direct_shader_key(const DirectShaderKeyInput& input,
+                                                      const DirectShaderKeySeed* seed = nullptr);
 // Copies every member of the compiler's AIR ABI into the key input.
 void set_air_abi(DirectShaderKeyInput& input, const piano_direct_air_abi& abi);
 // The 64 lowercase hex digits of a key, also its file name without the suffix.

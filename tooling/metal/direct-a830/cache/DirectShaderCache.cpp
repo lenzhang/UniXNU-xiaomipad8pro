@@ -5,6 +5,7 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -190,6 +191,11 @@ std::optional<DirectShaderKey> key_from_hex(std::string_view hex)
     return key;
 }
 
+// Counters for the key path, read by direct_shader_key_stats(). Every key
+// stream update feeds them, so seed creation and per-call tails both count.
+std::atomic<uint64_t> shader_key_calls{0};
+std::atomic<uint64_t> shader_key_bytes_hashed{0};
+
 // Streams the key material straight into a SHA-256 context. The buffered build
 // appended every field to one std::vector<std::byte> and hashed it in a single
 // digest; with a whole library container as input.source that forced an
@@ -202,6 +208,7 @@ struct key_stream {
 
     void update(std::span<const std::byte> data)
     {
+        shader_key_bytes_hashed.fetch_add(data.size(), std::memory_order_relaxed);
         // CommonCrypto counts bytes in 32-bit units.
         const auto* next = reinterpret_cast<const uint8_t*>(data.data());
         size_t bytes = data.size();
@@ -281,6 +288,21 @@ struct key_stream {
         put_u32(slot.kind);
     }
 };
+
+// The fixed fields before the source bytes: identical for every key of one
+// site, so a stored seed can carry their hashed state. One definition serves
+// both the full key path and seed creation; they must not drift apart.
+void put_key_prefix(key_stream& out, DirectSourceKind kind, uint32_t chip_id, uint64_t uche_trap,
+                    std::string_view build_tag)
+{
+    out.put_text("piano-a830-ir3-cache-key");
+    out.put_u32(format::format_version);
+    out.put_u32(uint32_t(kind));
+    out.put_u32(chip_id);
+    out.put_u32(uint32_t(uche_trap));
+    out.put_u32(uint32_t(uche_trap >> 32));
+    out.put_text(build_tag);
+}
 
 std::filesystem::path entry_path(const std::filesystem::path& root, const DirectShaderKey& key)
 {
@@ -614,8 +636,10 @@ detail::DirectShaderCacheState::DirectShaderCacheState(DirectShaderCache::Option
         scan(*this);
 }
 
-std::optional<DirectShaderKey> make_direct_shader_key(const DirectShaderKeyInput& input)
+std::optional<DirectShaderKey> make_direct_shader_key(const DirectShaderKeyInput& input,
+                                                      const DirectShaderKeySeed* seed)
 {
+    shader_key_calls.fetch_add(1, std::memory_order_relaxed);
     if (input.build_tag.empty())
         return std::nullopt;
     std::vector<piano_direct_spec> specs(input.specs.begin(), input.specs.end());
@@ -628,15 +652,18 @@ std::optional<DirectShaderKey> make_direct_shader_key(const DirectShaderKeyInput
             return std::nullopt;
 
     key_stream out;
-    CC_SHA256_Init(&out.context);
-    out.put_text("piano-a830-ir3-cache-key");
-    out.put_u32(format::format_version);
-    out.put_u32(uint32_t(input.kind));
-    out.put_u32(input.chip_id);
-    out.put_u32(uint32_t(input.uche_trap));
-    out.put_u32(uint32_t(input.uche_trap >> 32));
-    out.put_text(input.build_tag);
-    out.put_bytes(input.source);
+    // A stored seed replaces hashing the fixed prefix and the source only when
+    // every identity field and the source bytes it describes match the input.
+    const bool reuse = seed && seed->kind == input.kind && seed->chip_id == input.chip_id &&
+                       seed->uche_trap == input.uche_trap && seed->build_tag == input.build_tag &&
+                       seed->source == input.source.data() && seed->source_length == input.source.size();
+    if (reuse) {
+        std::memcpy(&out.context, &seed->context, sizeof(out.context));
+    } else {
+        CC_SHA256_Init(&out.context);
+        put_key_prefix(out, input.kind, input.chip_id, input.uche_trap, input.build_tag);
+        out.put_bytes(input.source);
+    }
     out.put_text(input.entry);
     for (const uint32_t extent : input.local_size)
         out.put_u32(extent);
@@ -695,6 +722,97 @@ std::optional<DirectShaderKey> make_direct_shader_key(const DirectShaderKeyInput
     CC_SHA256_Final(digest.data(), &out.context);
     std::copy(digest.begin(), digest.end(), key.bytes.begin());
     return key;
+}
+
+DirectShaderKeyStats direct_shader_key_stats()
+{
+    return {shader_key_calls.load(std::memory_order_relaxed),
+            shader_key_bytes_hashed.load(std::memory_order_relaxed)};
+}
+
+size_t direct_shader_key_seed_size(size_t build_tag_length)
+{
+    // kind, chip_id, uche_trap, tag length, tag, source pointer, source length, context.
+    return 4 + 4 + 8 + 4 + build_tag_length + 8 + 8 + sizeof(CC_SHA256_CTX);
+}
+
+bool compute_direct_shader_key_seed(std::string_view build_tag, DirectSourceKind kind,
+                                    uint32_t chip_id, uint64_t uche_trap,
+                                    std::span<const std::byte> source,
+                                    unsigned char* out, size_t out_capacity, size_t* written)
+{
+    if (!out || !written)
+        return false;
+    const size_t total = direct_shader_key_seed_size(build_tag.length());
+    if (out_capacity < total) {
+        *written = 0;
+        return false;
+    }
+    key_stream stream;
+    CC_SHA256_Init(&stream.context);
+    put_key_prefix(stream, kind, chip_id, uche_trap, build_tag);
+    stream.put_bytes(source);
+
+    unsigned char* next = out;
+    auto put = [&next](const void* data, size_t bytes) { std::memcpy(next, data, bytes); next += bytes; };
+    auto put_le = [&put](uint64_t value, unsigned bytes) {
+        unsigned char word[8]{};
+        for (unsigned i = 0; i < bytes; ++i)
+            word[i] = static_cast<unsigned char>(value >> (8 * i));
+        put(word, bytes);
+    };
+    put_le(uint64_t(uint32_t(kind)), 4);
+    put_le(chip_id, 4);
+    put_le(uche_trap, 8);
+    put_le(build_tag.length(), 4);
+    put(build_tag.data(), build_tag.length());
+    put_le(uint64_t(reinterpret_cast<uintptr_t>(source.data())), 8);
+    put_le(uint64_t(source.size()), 8);
+    put(&stream.context, sizeof(stream.context));
+    *written = total;
+    return true;
+}
+
+std::optional<DirectShaderKeySeed> parse_direct_shader_key_seed(std::span<const unsigned char> bytes)
+{
+    struct reader {
+        std::span<const unsigned char> bytes;
+        size_t pos = 0;
+
+        std::optional<uint64_t> take(unsigned width)
+        {
+            if (pos + width > bytes.size())
+                return std::nullopt;
+            uint64_t value = 0;
+            for (unsigned i = 0; i < width; ++i)
+                value |= uint64_t(bytes[pos + i]) << (8 * i);
+            pos += width;
+            return value;
+        }
+    } in{bytes};
+
+    const auto kind = in.take(4);
+    const auto chip = in.take(4);
+    const auto trap = in.take(8);
+    const auto tag_length = in.take(4);
+    if (!kind || !chip || !trap || !tag_length || in.pos + *tag_length > bytes.size())
+        return std::nullopt;
+    const std::string_view tag(reinterpret_cast<const char*>(bytes.data() + in.pos), *tag_length);
+    in.pos += *tag_length;
+    const auto source_address = in.take(8);
+    const auto source_length = in.take(8);
+    if (!source_address || !source_length || bytes.size() - in.pos != sizeof(CC_SHA256_CTX))
+        return std::nullopt;
+
+    DirectShaderKeySeed seed;
+    seed.kind = DirectSourceKind(uint32_t(*kind));
+    seed.chip_id = uint32_t(*chip);
+    seed.uche_trap = *trap;
+    seed.build_tag.assign(tag.begin(), tag.end());
+    seed.source = reinterpret_cast<const std::byte*>(uintptr_t(*source_address));
+    seed.source_length = *source_length;
+    std::memcpy(&seed.context, bytes.data() + in.pos, sizeof(seed.context));
+    return seed;
 }
 
 void set_air_abi(DirectShaderKeyInput& input, const piano_direct_air_abi& abi)
