@@ -301,9 +301,9 @@ DIRECT_DYLIBS[59] = '1e08f6af8d67e8fa0b9c67e2d0324b821ef53d4f9230f0445e99826488b
 # Step 3.6.60 (2026-12-17, "display batch 1d"): display batch 1 + the Direct heap placement log (claude/display-batch1d-1217,
 # DirectRuntimeTrace key heap=1, inert unless armed) for the login-wallpaper reads. RC1's audited KC batch is reused (KC map
 # 60 -> 54); pad1 over its installed Step 3.6.59 (--predecessor-step 59 --step59).
-DIRECT_SOURCE_60 = 'PENDING'
-UNIFIED_EXECUTABLES[60] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[60] = 'PENDING'
+DIRECT_SOURCE_60 = 'b2b6758af6c5d754bb6a266a845623ee6edd0f2f'
+UNIFIED_EXECUTABLES[60] = {'pure-direct': '99d814f1543234cb41838646f2a384c1bd86e9b677910252532c8d4f7d4dc6d8'}
+DIRECT_DYLIBS[60] = 'ea9da5cf59cd14017f839e8376cb9214de55782a14ea588262ff2d20503121fb'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
