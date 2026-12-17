@@ -44,8 +44,8 @@ class Scratch(unittest.TestCase):
         self.tmp = Path(tmp.name)
 
     def tool(self, *command):
-        # No k27 tree: what a hosted runner has, whatever this shell was given.
-        env = {k: v for k, v in os.environ.items() if k not in ('PIANO_K27_TREE', 'K27_RECIPE_DIR')}
+        # No k27 tree or SDK: what a hosted runner has, whatever this shell was given.
+        env = {k: v for k, v in os.environ.items() if k not in ('PIANO_K27_TREE', 'PIANO_K27_SDK', 'K27_RECIPE_DIR')}
         return subprocess.run([sys.executable, *map(str, command)], capture_output=True, text=True, env=env)
 
     def generate(self, out, *sets):
@@ -166,7 +166,9 @@ class KextCompiler(Scratch):
 
     def compile_tables(self, tables):
         out = self.tmp / 'objects'
-        return self.tool(COMPILER, 'Fixture', Path(tables) / 'PianoFwSets.c', '--out', out), out
+        # Pass a missing --recipe-dir so find_sdk() (fb967b305) does not pick up a shared worktree SDK on dev hosts.
+        return self.tool(COMPILER, 'Fixture', Path(tables) / 'PianoFwSets.c',
+                         '--recipe-dir', self.tmp / 'no-recipes', '--out', out), out
 
     def test_a_fixture_bearing_table_is_refused_before_anything_compiles(self):
         host = self.generate(self.tmp / 'power-host', KNOWN, POWER_FIXTURES)
@@ -174,7 +176,7 @@ class KextCompiler(Scratch):
         self.assertEqual(r.returncode, 1)
         self.assertIn('check-kext-fwsets: FAIL', r.stderr)
         self.assertIn('"shift"', r.stderr)
-        self.assertNotIn('K27_RECIPE_DIR', r.stdout + r.stderr)   # the guard refused first: the recipes were never asked for
+        self.assertNotIn('Cannot read kext recipe', r.stdout + r.stderr)   # the guard refused first: the recipes were never asked for
         self.assertFalse(out.exists() and list(out.rglob('*.o')))
 
     def test_the_real_tables_pass_the_guard(self):
@@ -182,15 +184,17 @@ class KextCompiler(Scratch):
         r, out = self.compile_tables(good)
         self.assertIn(f'check-kext-fwsets: ok {good}:', r.stdout)
         self.assertNotIn('check-kext-fwsets: FAIL', r.stderr)
-        # Past the guard, the compiler goes on to the compile recipes; without a k27 tree it stops there, never at the tables.
+        # Past the guard, the compiler goes on to the compile recipes; with no recipes there it stops at recipe lookup, never at the tables.
         self.assertEqual(r.returncode, 1)
-        self.assertIn('K27_RECIPE_DIR', r.stderr)
+        self.assertIn('Cannot read kext recipe', r.stderr)
         self.assertFalse(out.exists() and list(out.rglob('*.o')))
 
     def test_other_generated_tables_are_not_asked_about(self):
         (self.tmp / 'PianoOther.c').write_text('int other;\n')
-        r = self.tool(COMPILER, 'Fixture', self.tmp / 'PianoOther.c', '--out', self.tmp / 'objects')
+        r = self.tool(COMPILER, 'Fixture', self.tmp / 'PianoOther.c',
+                      '--recipe-dir', self.tmp / 'no-recipes', '--out', self.tmp / 'objects')
         self.assertNotIn('check-kext-fwsets', r.stdout + r.stderr)
+        self.assertIn('Cannot read kext recipe', r.stderr)
 
 
 def command(text, start):
