@@ -15,7 +15,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-MOTION = ["finder-scroll", "finder-select", "window-drag", "notification-center", "mission-control", "osk-type", "lock-login"]
+MOTION = ["finder-scroll", "finder-select", "window-drag", "notification-center", "mission-control", "osk-type", "osk-drag",
+          "safari-launch", "lock-login"]
 ORDER = ["idle-clock"] + MOTION
 LIMITS = (8.333, 16.667, 33.333)
 TOL_MS = 2.0   # an interval counts as "over X ms" when it exceeds X + 2 ms (latch-time jitter of a single refresh)
@@ -100,7 +101,7 @@ def main(out):
     # continuous injection (scroll/drag) ran with gaps far above its design pace is input-starved -> its row is VOID
     ev = meta.get("events") or []
     ht = meta.get("host_timer") or {}
-    DESIGN_GAP_MS = {"finder-scroll": 24.0, "window-drag": 8.0}
+    DESIGN_GAP_MS = {"finder-scroll": 24.0, "window-drag": 8.0, "osk-drag": 8.0}
     for r in rows:
         ph = (meta.get("phases") or {}).get(r["step"])
         if not ph:
