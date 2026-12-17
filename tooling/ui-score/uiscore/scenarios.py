@@ -746,6 +746,48 @@ def dock_icon_guesses(sw, sh, index, n_items, n_seps, pitch=69, sep=9):
     return [(x0, y), (x0 - pitch, y), (x0 + pitch, y)]
 
 
+def ws_cpu_s(run):
+    """WindowServer's cumulative CPU seconds (ps time: [[dd-]hh:]mm:ss.xx), None if unreadable."""
+    t = run.pad.run("/bin/ps -o time= -p $(/usr/bin/pgrep -x WindowServer)").stdout.strip()
+    try:
+        days, _, hms = t.rpartition("-")
+        v = 0.0
+        for x in hms.split(":"):
+            v = v * 60 + float(x)
+        return v + (int(days) * 86400 if days else 0)
+    except ValueError:
+        return None
+
+
+def settle(run, m, name, max_s=60.0, quiet=0.35, need=2):
+    """12-17 s59hi2: a 6 s drag left WindowServer replaying the moves for 8 s (Finder) to 19 s (OSK) after the input ended, and that
+    tail ran into the next steps (Notification Center never visibly opened in the 57/59 tours; the Safari launch was hidden by the OSK
+    tail). Wait until WindowServer's CPU stays under QUIET cores for NEED whole seconds (idle ~0.22), at most MAX_S, and record the
+    lag: input end -> the end of WindowServer's last busy second."""
+    t0 = time.time()
+    prev, prev_t = ws_cpu_s(run), time.time()
+    series, ok, last_busy = [], 0, t0
+    while time.time() - t0 < max_s:
+        time.sleep(1.0)
+        cur, now = ws_cpu_s(run), time.time()
+        if cur is None or prev is None:
+            prev, prev_t = cur, now
+            continue
+        rate = (cur - prev) / max(1e-3, now - prev_t)
+        prev, prev_t = cur, now
+        series.append(round(rate, 2))
+        if rate < quiet:
+            ok += 1
+            if ok >= need:
+                break
+        else:
+            ok, last_busy = 0, now
+    rec = {"lag_s": round(last_busy - t0, 1), "ws_cores": series, "timed_out": ok < need}
+    m.extra.setdefault("settle", {})[name] = rec
+    run.log(f"  VT settle after {name}: lag {rec['lag_s']} s (WindowServer cores per s {series}){' TIMED OUT' if rec['timed_out'] else ''}")
+    return rec
+
+
 def app_pids(run):
     """pids of the console user's app processes (an executable inside an .app bundle), Safari excluded."""
     out = set()
@@ -798,7 +840,7 @@ def vt_safari_launch(run, m, step, sw, sh, load_s=10.0):
     run.quit_app("Safari")
     time.sleep(2.0)
     run.mouse_to(sw // 2, sh // 2)
-    time.sleep(1.0)
+    settle(run, m, "pre-safari-launch")
     with step("safari-launch"):
         t0 = time.time()
         if spot:
@@ -907,6 +949,7 @@ def vt_video_tour(run, drag_s=6.0, scroll_s=3.0):
                     pace.wait(0.008)
                     k += 1
             run.hid.button(False)
+            settle(run, m, "window-drag")
             # 12-16 run 1819: Caps Lock turned on between idle-clock and window-drag (the OSK floats over Finder's toolbar: a title-bar
             # grab click can hit its caps key). Record where, and switch it off again so later typing is not in caps.
             m.extra["caps_after_drag"] = run.caps_lock_on()
@@ -958,6 +1001,7 @@ def vt_video_tour(run, drag_s=6.0, scroll_s=3.0):
                 else:
                     time.sleep(drag_s)
             run.hid.button(False)
+            settle(run, m, "osk-drag")
             p2 = osk_panel(run, sh)
             m.extra["osk_panel_after"] = list(p2) if p2 else None
             m.extra["caps_after_osk_drag"] = run.caps_lock_on()
