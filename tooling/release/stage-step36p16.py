@@ -284,9 +284,9 @@ DIRECT_DYLIBS[56] = '83a98cff99686cdc22d148e3e051b094bdea240118a37bd2de40946dd47
 # Step 3.6.57 (2026-12-17, "RC1b final"): RC1 + the heap-series aliasing fix + the heap-lease P1 fix (Pure executable only).
 # RC1's audited KC batch is reused (KC map 57 -> 54) for pad2 over its installed Step 3.6.54 (table 57 -> 54, --step54) and
 # pad1 over its installed Step 3.6.55 candidate (--predecessor-step 55 --step55).
-DIRECT_SOURCE_57 = 'PENDING'
-UNIFIED_EXECUTABLES[57] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[57] = 'PENDING'
+DIRECT_SOURCE_57 = 'ebd5b2fb234bf980aa067ec8542d068cf3d3976a'
+UNIFIED_EXECUTABLES[57] = {'pure-direct': 'c04c0a417c1f0ec90a166d67f665863d62b53422be59817251366c4e01acd4cf'}
+DIRECT_DYLIBS[57] = '83a98cff99686cdc22d148e3e051b094bdea240118a37bd2de40946dd47a7b8e'
 # Step 3.6.58 (2026-12-17, "RC1b final + RC1A KCs"): the Step 3.6.57 userland with RC1A's audited KC batch (KC map 58 -> 56),
 # same predecessors as Step 3.6.57.
 DIRECT_SOURCE_58 = 'PENDING'
