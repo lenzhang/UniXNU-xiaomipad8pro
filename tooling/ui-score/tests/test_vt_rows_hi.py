@@ -70,6 +70,28 @@ class TestSettle(unittest.TestCase):
         self.assertIsNone(S.ws_cpu_s(fake_run([""])))
 
 
+class TestDragTo(unittest.TestCase):
+    def test_reaches_target_with_button_held(self):
+        pos, sent = [100.0, 100.0], []
+
+        def drag_step(dx, dy, kind="drag"):
+            sent.append((dx, dy))
+            pos[0] += 2 * dx   # pointer acceleration 2x: the loop learns the gain
+            pos[1] += 2 * dy
+        run = SimpleNamespace(mouse=lambda: tuple(pos), hid=SimpleNamespace(drag_step=drag_step))
+        with mock.patch.object(S.pace, "wait", lambda s: None), mock.patch.object(S.time, "sleep", lambda s: None):
+            self.assertTrue(S.drag_to(run, 337, -53))
+        self.assertLessEqual(abs(pos[0] - 337), 6)
+        self.assertLessEqual(abs(pos[1] + 53), 6)
+        self.assertLessEqual(max(max(abs(a), abs(b)) for a, b in sent), 10)
+
+    def test_split_sums(self):
+        for v, n in ((137, 13), (-200, 20), (7, 1), (-3, 5), (0, 4)):
+            parts = S._split(v, n)
+            self.assertEqual(sum(parts), v)
+            self.assertLessEqual(max(parts) - min(parts), 1)
+
+
 class TestOskAndDock(unittest.TestCase):
     def test_panel_frame_to_top_left(self):
         run = fake_run(['"{{679, 405}, {507, 278}}"'])

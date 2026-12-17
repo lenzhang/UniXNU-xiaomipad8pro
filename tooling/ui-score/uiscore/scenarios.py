@@ -724,6 +724,54 @@ def grab_osk_title_bar(run, sh, fracs=((0.5, 9), (0.3, 9), (0.7, 9), (0.5, 14)))
     return False
 
 
+def _split(v, n):
+    """v as n integer steps that sum to v (sizes differ by at most 1, same sign)."""
+    q, r = divmod(abs(v), n)
+    sgn = -1 if v < 0 else 1
+    return [sgn * (q + (1 if i < r else 0)) for i in range(n)]
+
+
+def drag_to(run, x, y, tol=6):
+    """Closed-loop pointer move with the button HELD (drag_step reports): read the pointer, step toward (x, y), read again."""
+    gain = 1.0
+    pos = run.mouse()
+    for _ in range(12):
+        if pos is None:
+            return False
+        dx, dy = x - pos[0], y - pos[1]
+        if abs(dx) <= tol and abs(dy) <= tol:
+            return True
+        ux, uy = int(dx / gain), int(dy / gain)
+        n = max(1, int(max(abs(ux), abs(uy)) / 10))
+        for sx, sy in zip(_split(ux, n), _split(uy, n)):
+            run.hid.drag_step(sx, sy)
+            pace.wait(0.01)
+        time.sleep(0.2)
+        new = run.mouse()
+        if new is None:
+            return False
+        moved, asked = abs(new[0] - pos[0]) + abs(new[1] - pos[1]), abs(ux) + abs(uy)
+        if moved > 4 and asked > 4:
+            gain = max(0.2, min(5.0, moved / asked))
+        pos = new
+    return False
+
+
+def osk_recentre(run, m, sw, sh):
+    """Drag the OSK panel so it starts every osk-drag centred on the screen (12-17: each 6 s circle run left it ~70 pt lower, and the
+    replay lag after the drag varied 1.1-40 s with where it sat). Returns the panel frame after the move (None if not grabbed)."""
+    if not grab_osk_title_bar(run, sh):
+        return None
+    _, x, y, w, h = osk_panel(run, sh) or (0, 0, 0, 0, 0)
+    pos = run.mouse()
+    if pos and w:
+        tx, ty = (sw - w) // 2, (sh - h) // 2
+        drag_to(run, pos[0] + (tx - x), pos[1] + (ty - y))
+    run.hid.button(False)
+    settle(run, m, "osk-recentre")
+    return osk_panel(run, sh)
+
+
 def drag_circles(run, m, secs, radius=160):
     t_end = time.time() + secs
     k = 0
@@ -996,6 +1044,8 @@ def vt_video_tour(run, drag_s=6.0, scroll_s=3.0):
                 time.sleep(1.5)
             m.extra["osk_over_finder"] = bool(run.windows("Finder"))
             p = osk_show(run, m, sh)
+            if p:
+                p = osk_recentre(run, m, sw, sh) or p
             m.extra["osk_panel"] = list(p) if p else None
             grabbed = grab_osk_title_bar(run, sh) if p else False
             m.extra["osk_grabbed"] = grabbed
