@@ -43,19 +43,21 @@ NSUInteger allocationSize(const tex::TextureLayout& layout)
 id<MTLCommandBuffer> clearCommand(id<MTLCommandQueue> queue, id<MTLTexture> texture, bool commit = true)
 {
     auto command = [queue commandBuffer];
-    auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    pass.colorAttachments[0].texture = texture;
-    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    pass.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.5, 0.75, 1.0);
-    auto encoder = [command renderCommandEncoderWithDescriptor:pass];
-    [encoder endEncoding];
-    if (commit)
-        [command commit];
-    // Do not let the Objective-C pass descriptor keep the resource alive after
-    // the caller releases it. The recorded render command owns only its backing.
-    pass.colorAttachments[0].texture = nil;
-    encoder = nil;
+    @autoreleasepool {
+        auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = texture;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.5, 0.75, 1.0);
+        auto encoder = [command renderCommandEncoderWithDescriptor:pass];
+        [encoder endEncoding];
+        if (commit)
+            [command commit];
+        // Do not let the Objective-C pass descriptor keep the resource alive
+        // after the caller releases it. The recorded command owns its backing.
+        pass.colorAttachments[0].texture = nil;
+        encoder = nil;
+    }
     return command;
 }
 
@@ -63,8 +65,12 @@ bool reuseAfterCommand(id<MTLDevice> device, MTLTextureDescriptor* desc, NSUInte
                        bool alias, bool afterWait)
 {
     @autoreleasepool {
-        auto heap = dm13Fixture::heap(device, bytes, MTLStorageModePrivate, MTLHeapTypeAutomatic);
-        id<MTLTexture> first = [heap newTextureWithDescriptor:desc];
+        id<MTLHeap> heap;
+        id<MTLTexture> first;
+        @autoreleasepool {
+            heap = dm13Fixture::heap(device, bytes, MTLStorageModePrivate, MTLHeapTypeAutomatic);
+            first = [heap newTextureWithDescriptor:desc];
+        }
         require(heap != nil && first != nil, "allocate the first full-screen reuse texture");
         auto queue = [device newCommandQueue];
         auto command = clearCommand(queue, first);
@@ -89,22 +95,28 @@ bool reuseAfterCommand(id<MTLDevice> device, MTLTextureDescriptor* desc, NSUInte
 bool reuseWhileHeld(id<MTLDevice> device, MTLTextureDescriptor* desc, NSUInteger bytes)
 {
     @autoreleasepool {
-        auto releasedHeap = dm13Fixture::heap(device, bytes, MTLStorageModePrivate, MTLHeapTypeAutomatic);
-        auto aliasHeap = dm13Fixture::heap(device, bytes, MTLStorageModePrivate, MTLHeapTypeAutomatic);
-        id<MTLTexture> released = [releasedHeap newTextureWithDescriptor:desc];
-        id<MTLTexture> alias = [aliasHeap newTextureWithDescriptor:desc];
+        id<MTLHeap> releasedHeap, aliasHeap;
+        id<MTLTexture> released, alias;
+        @autoreleasepool {
+            releasedHeap = dm13Fixture::heap(device, bytes, MTLStorageModePrivate, MTLHeapTypeAutomatic);
+            aliasHeap = dm13Fixture::heap(device, bytes, MTLStorageModePrivate, MTLHeapTypeAutomatic);
+            released = [releasedHeap newTextureWithDescriptor:desc];
+            alias = [aliasHeap newTextureWithDescriptor:desc];
+        }
         require(releasedHeap && aliasHeap && released && alias, "allocate held-fence reuse textures");
         auto queue = [device newCommandQueue];
         auto first = clearCommand(queue, released, false);
         // One command buffer holds both heaps behind the same host fence.
-        auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.colorAttachments[0].texture = alias;
-        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        auto encoder = [first renderCommandEncoderWithDescriptor:pass];
-        [encoder endEncoding];
-        pass.colorAttachments[0].texture = nil;
-        encoder = nil;
+        @autoreleasepool {
+            auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = alias;
+            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            auto encoder = [first renderCommandEncoderWithDescriptor:pass];
+            [encoder endEncoding];
+            pass.colorAttachments[0].texture = nil;
+            encoder = nil;
+        }
         [first commit];
         auto waiting = symbol<decltype(&piano_phase3_host_wait_for_fence)>("piano_phase3_host_wait_for_fence");
         auto releaseFence = symbol<decltype(&piano_phase3_host_release_fence)>("piano_phase3_host_release_fence");
