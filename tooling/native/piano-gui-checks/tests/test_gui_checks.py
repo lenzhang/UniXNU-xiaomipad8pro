@@ -2,6 +2,7 @@ import json
 import os
 import platform
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -268,9 +269,13 @@ class InstalledSpec(unittest.TestCase):
             binary.chmod(0o700)
             (folder / "ssid").write_text("offline-network\n")
             (folder / "redact.py").touch()
+            def restore_signals():
+                for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+                    signal.signal(sig, signal.SIG_DFL)
+
             result = subprocess.run(
                 ["/bin/bash", "-c", self.harness, "fixture", FIXTURES.parent / "gui-checks.spec", d, scenario],
-                text=True, capture_output=True, timeout=15,
+                text=True, capture_output=True, timeout=15, preexec_fn=restore_signals,
             )
             self.assertEqual(result.returncode, status, result.stdout + result.stderr)
             self.assertEqual((folder / "events").read_text().splitlines(), [*events, "caller-steps", "parent-exit"])
