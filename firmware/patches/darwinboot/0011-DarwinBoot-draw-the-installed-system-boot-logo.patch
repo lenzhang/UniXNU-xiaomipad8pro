@@ -228,7 +228,7 @@ index 2240540..035ae0f 100644
 @@ -79,75 +80,29 @@ ReadBootVideo (UINT64 Video[6])
    return DarwinBootVideoFromGop (Gop, Video);
  }
- 
+
 +STATIC
 +EFI_STATUS
 +ReadFile (EFI_FILE_PROTOCOL *Root, CONST CHAR16 *Path, UINTN Limit, VOID **Data, UINTN *Size)
@@ -245,7 +245,7 @@ index 2240540..035ae0f 100644
 +DrawBootPicture (CONST UINT64 Video[6], CONST BOOT_PICTURE *Picture, CONST BOOT_LOGO *Logo)
  {
    if (Video[0] == 0) { return; }
- 
+
    UINT32 *Framebuffer = (UINT32 *)(UINTN)Video[0];
    UINT64 Pitch = Video[2] / sizeof (*Framebuffer);
 -  BOOT_PICTURE Picture = BootPictureGeometry (Video[3], Video[4], Video[5]);
@@ -313,7 +313,7 @@ index 2240540..035ae0f 100644
 +  BootPictureClearBackground (Framebuffer, Pitch, Video[4], Picture);
 +  WriteBackInvalidateDataCacheRange (Framebuffer, Video[2] * Video[4]);
  }
- 
+
  STATIC
 @@ -1113,6 +1068,9 @@ Boot (
    UINTN                           Attempt;
@@ -322,7 +322,7 @@ index 2240540..035ae0f 100644
 +  BOOT_PICTURE                    Picture = {0};
 +  BOOT_LOGO                       Logo = {0};
 +  VOID                            *LogoFile = NULL;
- 
+
    (VOID)This;
    if ((Request == NULL) || (Request->Volume == NULL) || (Request->KernelPath == NULL)) { return EFI_INVALID_PARAMETER; }
 @@ -1163,6 +1121,16 @@ Boot (
