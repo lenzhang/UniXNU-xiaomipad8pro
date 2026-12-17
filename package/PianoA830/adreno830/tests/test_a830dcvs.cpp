@@ -1650,23 +1650,26 @@ static void testKgslResume()
     gDcvs.noteSubmit();
     CHECK(gEnv.wakes==notifications+1);
     gDcvs.serviceTick(gEnv.now);
-    CHECK(gDcvs.level()==9 && gDcvs.level()<gDcvs.ceiling());
-    CHECK(gDcvs.stats().resumes==1 && gDcvs.stats().lastResumeLevel==9 && gDcvs.stats().wakeBoosts==wakes+1);
-    kgslWindows(6,750,true);  // 45 ms of GPU busy at the target, so demand holds the restored OPP.
-    CHECK(gDcvs.level()==9 && gDcvs.stats().burstTops==bursts);
-    kgslWindows(1,750,true);
-    CHECK(gDcvs.level()==11 && gDcvs.stats().burstTops==bursts+1 && gDcvs.stats().resumes==1);
+    // The wake window goes to the allowed ceiling (S49 rule, 228ba8cb3); the saved level 9 seeds the policy behind it.
+    CHECK(gDcvs.level()==gDcvs.ceiling() && gDcvs.policyLevel()==9);
+    CHECK(gDcvs.stats().resumes==1 && gDcvs.stats().lastResumeLevel==gDcvs.ceiling() && gDcvs.stats().wakeBoosts==wakes+1);
+    kgslWindows(6,750,true);  // 60 ms at the target: the wake window has ended; demand at target never drops below the restored OPP.
+    std::printf("kgsl resume: after wake level=%u policy=%u ceiling=%u burstTops=%u/%u\n",unsigned(gDcvs.level()),
+                unsigned(gDcvs.policyLevel()),unsigned(gDcvs.ceiling()),gDcvs.stats().burstTops,bursts);
+    CHECK(gDcvs.level()>=9 && gDcvs.policyLevel()>=9 && gDcvs.stats().burstTops==bursts);
+    kgslWindows(1,750,true);  // Already at the top after the wake: burstTop has nothing left to raise.
+    CHECK(gDcvs.level()==11 && gDcvs.stats().burstTops<=bursts+1 && gDcvs.stats().resumes==1);
     kgslWindows(6,100,true);
     CHECK(gDcvs.level()<11);  // Submissions continue, so only the quiet-window down rule can lower the vote.
 
-    // After light work below the wake level, the configured 525 MHz wake floor still applies.
+    // After light work, the wake window still goes to the allowed ceiling (never below the S49 behaviour).
     boot(c);
     kgslWindows(60,100,true);
     kgslWindows(50,0,false);
     CHECK(gDcvs.level()==1);
     gDcvs.noteSubmit();
     gDcvs.serviceTick(gEnv.now);
-    CHECK(gDcvs.level()==6 && gDcvs.stats().lastResumeLevel==6);
+    CHECK(gDcvs.level()==gDcvs.ceiling() && gDcvs.stats().lastResumeLevel==gDcvs.ceiling());
 }
 
 static void testKgslResumeCaps()

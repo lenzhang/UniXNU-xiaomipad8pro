@@ -814,10 +814,11 @@ uint8_t A830Dcvs::wanted(uint64_t now,bool idleMin) const
 {
     if(!config_.governor)return fixedLevel();
     uint8_t level=idleMin?1:policy_;
-    if(now<wakeUntil_ && config_.wakeBoostKhz) {
-        const uint8_t wake=config_.kgsl?min8(levelAtLeast(config_.wakeBoostKhz),sustainLevel_):ceiling();
-        level=max8(level,wake);
-    }
+    /* Wake to the ceiling the governor may reach now (228ba8cb3, REA-gpu-dcvs-subtest-ramp-1216), for every resume trigger
+     * (an observed submit, the ring seqno, or a busy-only window): the skin-band/thermal/guard/power clamps below still bound
+     * it, and wakeBoostKhz stays the enable (0 = piano-gpu-idle=1, no wake boost). After the wake window the policy holds the
+     * last active level that resume() seeded, so the onset does not fall back to the idle floor. */
+    if(now<wakeUntil_ && config_.wakeBoostKhz)level=max8(level,ceiling());
     if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
     if(now<lateUntil_)level=max8(level,lateLevel_);
     if(deadlineBoostActive(now))level=max8(level,deadlineBoostLevel_);
