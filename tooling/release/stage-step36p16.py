@@ -314,9 +314,9 @@ DIRECT_DYLIBS[61] = 'ea9da5cf59cd14017f839e8376cb9214de55782a14ea588262ff2d20503
 # draw needs: SYSMEM CCU_CLEAN_COLOR + CACHE_INVALIDATE7 + wait-for-idle, GMEM CACHE_INVALIDATE7 + wait-for-idle) and the dm-91
 # guard updated to it (claude/display-batch1h-1217). RC1's audited KC batch is reused (KC map 62 -> 54); pad1 over its
 # installed Step 3.6.61 (--predecessor-step 61 --step61).
-DIRECT_SOURCE_62 = 'PENDING'
-UNIFIED_EXECUTABLES[62] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[62] = 'PENDING'
+DIRECT_SOURCE_62 = '4f6b8f6dc24f6561a6e0ffb9720974119dc9aa0a'
+UNIFIED_EXECUTABLES[62] = {'pure-direct': 'bf9f67866be35b4502f2b6716e97f2c908dadc9cf45e931dbb2690650b67858d'}
+DIRECT_DYLIBS[62] = 'fe5c9c6584886fad1989483c0e9ec4ede5e9d21f74d2731efac239aed96bcc8e'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
