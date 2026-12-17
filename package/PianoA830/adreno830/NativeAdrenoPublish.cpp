@@ -696,6 +696,13 @@ bool lost() {return g.gate.deviceLost();}
 bool recovering() {return adreno830_recovery_report_pending() || g.gate.closed();}
 bool vmAccessBegin()
 {
+    /* A recovery-budget loss has not stopped DMA yet: its NotResponding is not
+     * permission for userland to unmap the lost jobs. A live client's first
+     * mapping after that loss takes the same one-shot revive as a client exit.
+     * The revive resets the GPU and publishes the discarded fences before
+     * native_adreno_recovery_end opens this gate, so only then may Direct retire
+     * those jobs and reuse their backing. A failed revive leaves the gate lost. */
+    if(lost())(void)adreno830_recovery_client_exit();
     A830PowerState *power=adreno830_power_state();
     return !g.gate.closed() && !lost() && (!power || power->accessBegin(false));
 }
