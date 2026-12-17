@@ -307,9 +307,9 @@ DIRECT_DYLIBS[60] = 'ea9da5cf59cd14017f839e8376cb9214de55782a14ea588262ff2d20503
 # Step 3.6.61 (2026-12-17, "display batch 1g"): batch 1d + the row f login-flash fix (the frame waits for its own GPU completion
 # before the flip) with its P1 fixes, the FBF capability guard dm-91 and the WindowServer flip-wait counter (claude/display-batch1f-1217).
 # RC1's audited KC batch is reused (KC map 61 -> 54); pad1 over its installed Step 3.6.59 (--predecessor-step 59 --step59).
-DIRECT_SOURCE_61 = 'PENDING'
-UNIFIED_EXECUTABLES[61] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[61] = 'PENDING'
+DIRECT_SOURCE_61 = '992a332feae59660e1e5c1b8e85f05194487da8d'
+UNIFIED_EXECUTABLES[61] = {'pure-direct': '9edb096c5c361acc3305cc3bd5def2c10cfe43395bb4f53680e4db18ab50183c'}
+DIRECT_DYLIBS[61] = 'ea9da5cf59cd14017f839e8376cb9214de55782a14ea588262ff2d20503121fb'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
