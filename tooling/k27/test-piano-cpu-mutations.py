@@ -7,8 +7,21 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from k27_xnu_input import resolve_xnu
+
 TIME = importlib.import_module("test-piano-timebase")
 THERMAL = Path(__file__).resolve().parents[2] / "package/PianoThermal"
+NEEDED_XNU_FILES = (
+    "osfmk/mach/arm/traps.h",
+    "osfmk/arm64/proc_reg.h",
+    "osfmk/arm/cpu_capabilities.h",
+    "pexpert/arm/pe_identify_machine.c",
+    "osfmk/arm/commpage/commpage.c",
+    "osfmk/arm64/machine_routines.c",
+    "osfmk/arm/rtclock.c",
+    "osfmk/kern/clock.c",
+    "osfmk/arm64/sleh.c",
+)
 
 CLOCK = [
     ("counter + (counter >> 2)", "counter * 5 / 4"),
@@ -61,14 +74,18 @@ def exercise(source, mutations, compile_args, binary, failure):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("xnu", type=Path)
+    parser.add_argument("xnu", nargs="?", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        xnu = resolve_xnu(args.xnu, NEEDED_XNU_FILES, root / "staged-xnu")
+        if xnu is None:
+            print("SKIP: staged k27 XNU tree not found (pass XNU or provide K27_SOURCE_REPO and K27_BASELINE_DIR)")
+            return
         binary = root / "test"
         clock = root / "time.c"
         # Give assertion failures a distinct exit status without generating crash reports.
-        clock.write_text(TIME.test_source(args.xnu).replace(
+        clock.write_text(TIME.test_source(xnu).replace(
             TIME.STUBS, TIME.STUBS + "\n#undef assert\n#define assert(x) ((x) ? (void)0 : _Exit(42))\n"))
         exercise(clock, CLOCK, ["clang", "-std=c11", clock], binary, 42)
         for header in ("Governor.h", "Cluster.h", "Envelope.h"):
