@@ -73,6 +73,7 @@ for variant; do
     env -u PIANO_METAL_DIRECT -u NMB_DEVICE_BASE_NSOBJECT -u PIANO_METAL_DIRECT_RENDER -u PIANO_METAL_DIRECT_COMPUTE \
         DYLD_INSERT_LIBRARIES="$out/phase3-iokit.dylib" PIANO_PHASE3_HOST_TMP="$out/tmp/" CFFIXED_USER_HOME="$out/home" TMPDIR="$out/tmp/" \
         NATIVE_METAL_NO_SHADER_CACHE=1 PIANO_METAL_DIRECT_STATS=1 PIANO_DIRECT_RENDER_MODE=auto TU_DARWIN_VIRTGPU=0 PIANO_METAL_DIRECT_RT=0 \
+        PIANO_DIRECT_HEAP_POISON_ON_FREE="${PIANO_DIRECT_HEAP_POISON_ON_FREE:-1}" \
         WSDRAG_DEVICE_BUNDLE="$bundle" WSDRAG_CENSUS=1 WSDRAG_CENSUS_STREAM=1 ${env_variant[@]+"${env_variant[@]}"} \
         timeout "${CA_DESKTOP_TIMEOUT_S:-600}" "$out/ca-desktop-host" "$frames" 2 ${CA_DESKTOP_SIZE:-640 400} > "$log" 2>&1
     rc=$?
@@ -111,6 +112,7 @@ for variant; do
     plerr=$(sed -n 's/.*pipeline_errors=\([0-9]*\).*/\1/p' "$log" | tail -1)
     draws=$(sed -n 's/^host_stats .* draws=\([0-9]*\).*/\1/p' "$log" | tail -1)
     caerr=$(sed -n 's/^census \([0-9]*\) ca-command-buffer-error.*/\1/p' "$log" | awk '{s+=$1} END {print s+0}')
+    poison_pixels=$(sed -n 's/^poison_check=1 poison_pixels=\([0-9]*\).*/\1/p' "$log" | tail -1)
     status=$(sed -n 's/^frames=.* status=\([A-Z]*\).*/\1/p' "$log" | tail -1)
     if [ "$variant" = selectors ]; then
         missing=$(sed -n 's/^selectors rows=.* missing=\([0-9]*\).*/\1/p' "$log")
@@ -125,6 +127,7 @@ for variant; do
     fi
     if [ -n "$shipping_iosurface" ]; then reason="refused WindowServer-stack IOSurfaces:$shipping_iosurface"
     elif [ -n "$shipping_formats" ]; then reason="unsupported WindowServer-stack formats:$shipping_formats"
+    elif [ -n "$poison_pixels" ] && [ "$poison_pixels" != 0 ]; then reason="heap poison in presented frame: $poison_pixels pixels"
     elif [ "$rc" != 0 ]; then reason="exit $rc: $(grep -m1 -E 'Terminating|abort|reason|invalid descriptor|FAIL' "$log" | cut -c1-200)"
     elif [ "$unsupported" != 0 ]; then reason="$unsupported unsupported: $(grep -m1 'native-metal direct: unsupported ' "$log")"
     elif [ "${cberr:-x}" != 0 ] || [ "${plerr:-x}" != 0 ] || [ "$caerr" != 0 ]; then reason="errors: command_buffer=${cberr:-?} pipeline=${plerr:-?} ca=$caerr"
@@ -138,7 +141,7 @@ for variant; do
     fns=$( { sed -n 's/^census [0-9]* pipeline vs=\([^ ]*\) fs=\([^ ]*\).*/\1\n\2/p' "$log";
              sed -n 's/^census [0-9]* function [^ ]* \(.*\)/\1/p' "$log";
              sed -n 's/^census [0-9]* compute-pipeline \(.*\)/\1/p' "$log"; } | sort -u | grep -c . )
-    echo "$variant: rc=$rc unsupported=$unsupported command_buffer_errors=${cberr:-?} pipeline_errors=${plerr:-?} ca_errors=$caerr engine_draws=${draws:-0} pipelines=$pipelines metal_functions=$fns ${reason:+FAIL $reason}"
+    echo "$variant: rc=$rc unsupported=$unsupported command_buffer_errors=${cberr:-?} pipeline_errors=${plerr:-?} ca_errors=$caerr engine_draws=${draws:-0} pipelines=$pipelines metal_functions=$fns ${poison_pixels:+poison_pixels=$poison_pixels }${reason:+FAIL $reason}"
     echo "formats-unsupported:$formats"
     echo "iosurface-formats-refused:$iosurface_formats"
     [ -z "$reason" ] || [ -n "$first_fail" ] || first_fail="$variant: $reason"

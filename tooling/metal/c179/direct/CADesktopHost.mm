@@ -856,6 +856,10 @@ int main(int argc, char **argv) {
         std::map<std::string, double> th0;
         double cpuStart = 0, tStart = 0;
         bool failed = false;
+        const bool poisonCheck =
+            (getenv("PIANO_DIRECT_HEAP_POISON_ON_FREE") && !strcmp(getenv("PIANO_DIRECT_HEAP_POISON_ON_FREE"), "1")) ||
+            (getenv("WSDRAG_POISON_CHECK") && !strcmp(getenv("WSDRAG_POISON_CHECK"), "1"));
+        uint64_t poisonPixels = 0;
         printf("startup_ms=%.1f startup_cpu_ms=%.1f\n", nowMs() - t0, processCpuMs() - c0);
         for (int f = 0; f < warm + frames; f++) {
             if (f == warm) { th0 = threadCpu(); cpuStart = processCpuMs(); tStart = nowMs(); }
@@ -885,8 +889,31 @@ int main(int argc, char **argv) {
             [cb commit];
             [cb waitUntilCompleted];
             if (cb.status != MTLCommandBufferStatusCompleted) failed = true;
+            if (poisonCheck) {
+                IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr);
+                const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(surface);
+                const size_t bpr = IOSurfaceGetBytesPerRow(surface);
+                uint64_t framePoison = 0;
+                if (base) {
+                    for (int y = 0; y < H; y++) {
+                        const uint32_t *row = (const uint32_t *)(base + (size_t)y * bpr);
+                        for (int x = 0; x < W; x++)
+                            if (row[x] == 0xd17a11a5u)
+                                ++framePoison;
+                    }
+                }
+                IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+                if (framePoison) {
+                    printf("FAIL: heap poison 0xd17a11a5 in presented frame %d (%llu pixels)\n",
+                           f, (unsigned long long)framePoison);
+                    poisonPixels += framePoison;
+                    failed = true;
+                }
+            }
             if (f >= warm) { wall_ms.push_back(nowMs() - a); draws.push_back(gDraws.load() - d0); }
         }
+        if (poisonCheck)
+            printf("poison_check=1 poison_pixels=%llu\n", (unsigned long long)poisonPixels);
         const double span = nowMs() - tStart, cpu = processCpuMs() - cpuStart;
         std::map<std::string, double> th1 = threadCpu();
         std::vector<double> s = wall_ms;
