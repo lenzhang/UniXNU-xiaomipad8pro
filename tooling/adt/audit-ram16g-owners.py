@@ -74,7 +74,8 @@ SOURCES = {
                    'the running DT\'s IOMMU stream declarations; a declaration is not a live mapping'),
     # The optional DP arena uses L1[0] in the existing MDSS bank. The identity blocks use L1[2:4].
     'dpu-identity': ('package/PianoDpu/DpuSmmu.h',
-                     '515006fd702eb1ec966fa702ba186a01cc8aacd30ce9dcf2fd3f6b71c42c191c',
+                     '4a449d5dcc30be0fab881bee444b91fc393e275d02be74ecf019ee921d2b3071',
+                     'reviewed 2026-12-17: fb7e74769 only adds an avoid bitmask to Slots::victim() for held recovery slots; identity recipe unchanged. '
                      'reviewed 2026-12-09: 2e18d2bfb only preserves the bank\'s TCR2 TBI bits and checks readback; identity recipe unchanged. '
                      'reviewed 2026-12-08 (IMPL-WP8): IMPL-WP3 replaced the fixed window constants with the kernel\'s PA domain '
                      '(mapSlot takes a page the kernel manages, PianoRam.h over k27 0136, not kXnuDramBase..kXnuDramEnd; '
