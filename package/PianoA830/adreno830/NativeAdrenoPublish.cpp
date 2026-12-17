@@ -694,6 +694,10 @@ uint64_t nowUs()
 bool lost() {return g.gate.deviceLost();}
 // A report stays pending until the worker closes the shell gate. Read in handoff order.
 bool recovering() {return adreno830_recovery_report_pending() || g.gate.closed();}
+void reviveLost()
+{
+    if(lost())(void)adreno830_recovery_client_exit();
+}
 bool vmAccessBegin()
 {
     /* A recovery-budget loss has not stopped DMA yet: its NotResponding is not
@@ -702,7 +706,7 @@ bool vmAccessBegin()
      * The revive resets the GPU and publishes the discarded fences before
      * native_adreno_recovery_end opens this gate, so only then may Direct retire
      * those jobs and reuse their backing. A failed revive leaves the gate lost. */
-    if(lost())(void)adreno830_recovery_client_exit();
+    reviveLost();
     A830PowerState *power=adreno830_power_state();
     return !g.gate.closed() && !lost() && (!power || power->accessBegin(false));
 }
@@ -1759,8 +1763,9 @@ IOReturn AGXDeviceUserClient::locked(uint32_t method,const void *input,size_t in
 /* WaitFence (ARCHITECTURE 4.13.3): one zero-timeout core call under the connection lock validates the fence and reaps it when it already
  * passed; otherwise the thread sleeps in the ring's completion wait (A830Fence::wait through the ring's waiter, or the clock's idle
  * polling without one) holding no lock and doing no MMIO, and reaps with another zero-timeout call when it wakes. Not yet complete,
- * the caller's deadline, and a sleep interrupted by a signal all answer kIOReturnTimeout, which Turnip retries; a lost device answers
- * kIOReturnNotResponding, a closing connection kIOReturnAborted, and a job removed by reset NativeAdrenoAbiFenceDiscarded. */
+ * the caller's deadline, and a sleep interrupted by a signal all answer kIOReturnTimeout, which Turnip retries; a lost device whose
+ * synchronous revive cannot reopen answers kIOReturnNotResponding, a closing connection kIOReturnAborted, and a job removed by reset
+ * NativeAdrenoAbiFenceDiscarded. */
 IOReturn AGXDeviceUserClient::waitFence(const void *input,size_t input_size,void *output,size_t output_size)
 {
     if(!input || input_size!=sizeof(NativeAdrenoAbiWaitFence) || output_size)
@@ -1773,7 +1778,11 @@ IOReturn AGXDeviceUserClient::waitFence(const void *input,size_t input_size,void
     adreno830_status_add64(&adreno830_status.waits,1);
     NativeAdrenoWaitSplitCall split;   /* fix-waitfence-timer-1215: this call's figures of the round trip (NativeAdrenoMeter.h) */
     auto pollClient=[&]() -> IOReturn {
-        if(lost())return NativeAdrenoReturnNotResponding;
+        /* Give the reset that proves DMA has stopped precedence over the early
+         * loss answer. Success makes the core return this job's exact discard;
+         * a concurrent revive keeps this waiter asleep until the same outcome. */
+        reviveLost();
+        if(lost())return recovering()?kIOReturnTimeout:NativeAdrenoReturnNotResponding;
         if(recovering())return kIOReturnTimeout;
         return locked(NativeAdrenoMethodWaitFence,&poll,sizeof(poll),nullptr,0);
     };
@@ -1781,7 +1790,7 @@ IOReturn AGXDeviceUserClient::waitFence(const void *input,size_t input_size,void
     if(status==kIOReturnSuccess)split.fast();   /* the fence had already passed: no sleep at all */
     const uint64_t limit_us=request.timeout_ns/1000+(request.timeout_ns%1000!=0);
     while(status==kIOReturnTimeout) {
-        if(lost()) {native_adreno_wait_outer[5]=native_adreno_wait_outer[5]+1;status=NativeAdrenoReturnNotResponding;break;}
+        if(lost() && !recovering()) {native_adreno_wait_outer[5]=native_adreno_wait_outer[5]+1;status=NativeAdrenoReturnNotResponding;break;}
         if(closing()) {status=NativeAdrenoReturnAborted;break;}
         const uint64_t waited=nowUs()-began;
         if(waited>=limit_us)break;
@@ -1792,7 +1801,7 @@ IOReturn AGXDeviceUserClient::waitFence(const void *input,size_t input_size,void
             clock_interval_to_deadline(uint32_t(left<10000?left:10000),kMicrosecondScale,&deadline);
             IOLockLock(g.lock);
             int wake=THREAD_AWAKENED;
-            if(recovering() && !lost() && !closing())
+            if(recovering() && !closing())
                 wake=IOLockSleepDeadline(g.lock,&g.gate.recovering,deadline,THREAD_ABORTSAFE);
             IOLockUnlock(g.lock);
             if(wake==THREAD_INTERRUPTED)break;
