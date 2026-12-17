@@ -186,7 +186,7 @@ IOReturn A830Recovery::runPending()
 
 bool A830Recovery::reviveTick(uint64_t now)
 {
-    if(shutdownRequested() || !initialized_ || !config_.enabled || strictMode() || !config_.maxInWindow || !lost())return false;
+    if(shutdownRequested() || !initialized_ || !config_.enabled || !lost())return false;
     power_->lock();
     const bool retry=!shutdownRequested() && lost() && now>=retryAtNs_ && budgetOpensAt(now)==now;
     if(retry) {
