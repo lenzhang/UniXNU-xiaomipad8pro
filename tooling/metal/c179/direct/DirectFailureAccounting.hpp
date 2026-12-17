@@ -53,9 +53,10 @@ const char *heap_type_name(uint64_t heap_type) noexcept;
 void classify_variant_failure(const char *what, char *out, size_t cap) noexcept;
 
 // Counts all refusals and logs milestones for up to kFailureKeyLimit distinct
-// (reason, site, cause) keys. Texture span failures log only the first event
-// per key. The first of each reason uses FAULT. The rate-limited process
-// summary includes events beyond the key limit.
+// (reason, site, cause) keys. Command-buffer failures log only their first
+// occurrence and the counted process summary. Texture span failures log only
+// the first event per key. The first of each reason uses FAULT. The
+// rate-limited process summary includes events beyond the key limit.
 void record_failure(FailureReason reason, const char *detail) noexcept;
 // The missing-selector logger owns diagnostics for forwarded invocations.
 void count_forwarded_selector() noexcept;
