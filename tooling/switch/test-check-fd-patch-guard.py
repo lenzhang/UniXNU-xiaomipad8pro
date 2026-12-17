@@ -15,7 +15,7 @@ GUARD_MESSAGES = [
     'the Gunyah guard header in the DarwinBoot patch = firmware/bootmenu/piano_gh_wdt.h',
     'the watchdog ids and the 30 s bark / 32 s bite are copied from k27 0056, no new numbers',
     'the guard arms at DeviceBootManager entry, before the boot sequence runs',
-    'one ConOut/serial log line; the test-only CpuDeadLoop stays behind a build define',
+    'one DEBUG-only log line per guard event; the test-only CpuDeadLoop stays behind a build define',
     'the fastboot poll loop pings only when the poll actually runs',
     'pianoPkg disarms at every EFI-app handoff and re-arms when the image returns',
     'the picker disarms before every non-XNU StartImage (Linux/Windows/EFI app/tool)',
