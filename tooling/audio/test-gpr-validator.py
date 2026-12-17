@@ -4,16 +4,42 @@
 from copy import deepcopy
 import importlib.util
 import json
+import os
 from pathlib import Path
+import shlex
 import struct
+import subprocess
 import sys
+import tempfile
 
 spec = importlib.util.spec_from_file_location('gpr_validate', Path(__file__).with_name('gpr-validate.py'))
 GPR = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = GPR
 spec.loader.exec_module(GPR)
 
-fixture = json.loads(Path(sys.argv[1]).read_text())
+
+def load_fixture():
+    if len(sys.argv) > 1:
+        return json.loads(Path(sys.argv[1]).read_text())
+    audio = Path(__file__).resolve().parents[2] / 'package/PianoAudio'
+    sources = [
+        audio / 'tests/gpr_host.c',
+        audio / 'AudioMicNs.c',
+        audio / 'AudioSpkProt.c',
+        audio / 'AudioSequence.c',
+        audio / 'PianoAudioReach.c',
+        audio / 'PianoGpr.c',
+    ]
+    with tempfile.TemporaryDirectory(prefix='gpr-validator-') as tmp:
+        binary = Path(tmp) / 'gpr_host'
+        cc = shlex.split(os.environ.get('CC', 'cc'))
+        subprocess.run([*cc, '-std=c11', '-O1', '-Wall', '-Wextra', '-Werror',
+                        '-I', str(audio), *map(str, sources), '-lm', '-o', str(binary)], check=True)
+        out = subprocess.check_output([str(binary), '--fixture'], text=True)
+        return json.loads(out)
+
+
+fixture = load_fixture()
 checks = 0
 transactions = fixture['transactions']
 
