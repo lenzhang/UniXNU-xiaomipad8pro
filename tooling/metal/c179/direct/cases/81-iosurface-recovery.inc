@@ -1,0 +1,192 @@
+/* SPDX-License-Identifier: MIT */
+// DM_DEFAULT_MODES: +loss
+
+namespace importRecoveryFixture {
+
+constexpr unsigned videoWidth = 3840, videoHeight = 2160;
+constexpr size_t videoAllocation = 25073536; // pad1's x420 allocation, including plane padding.
+constexpr size_t page = 4096;
+
+IOSurfaceRef videoSurface()
+{
+    const auto plane = [](unsigned w, unsigned h, unsigned bpr, unsigned bpe, size_t offset, size_t bytes) {
+        return @{(__bridge NSString*)kIOSurfacePlaneWidth: @(w),
+                 (__bridge NSString*)kIOSurfacePlaneHeight: @(h),
+                 (__bridge NSString*)kIOSurfacePlaneBytesPerRow: @(bpr),
+                 (__bridge NSString*)kIOSurfacePlaneBytesPerElement: @(bpe),
+                 (__bridge NSString*)kIOSurfacePlaneOffset: @(offset),
+                 (__bridge NSString*)kIOSurfacePlaneSize: @(bytes)};
+    };
+    constexpr size_t lumaOffset = 4096, lumaBytes = 7680u * videoHeight;
+    constexpr size_t chromaOffset = lumaOffset + lumaBytes, chromaBytes = 7680u * (videoHeight / 2);
+    auto properties = @{(__bridge NSString*)kIOSurfaceWidth: @(videoWidth),
+                        (__bridge NSString*)kIOSurfaceHeight: @(videoHeight),
+                        (__bridge NSString*)kIOSurfacePixelFormat: @((OSType)'x420'),
+                        (__bridge NSString*)kIOSurfaceAllocSize: @(videoAllocation),
+                        (__bridge NSString*)kIOSurfacePlaneInfo:
+                            @[plane(videoWidth, videoHeight, 7680, 2, lumaOffset, lumaBytes),
+                              plane(videoWidth / 2, videoHeight / 2, 7680, 4, chromaOffset, chromaBytes)]};
+    auto surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+    require(surface && IOSurfaceGetPlaneCount(surface) == 2 && IOSurfaceGetAllocSize(surface) == videoAllocation &&
+            IOSurfaceGetBaseAddressOfPlane(surface, 0) && IOSurfaceGetBaseAddressOfPlane(surface, 1),
+            "create the real two-plane 3840x2160 x420 IOSurface");
+    return surface;
+}
+
+void videoDescriptors(MTLTextureDescriptor* __strong (&desc)[2], MTLTextureUsage usage = MTLTextureUsageShaderRead)
+{
+    for (unsigned i = 0; i < 2; ++i) {
+        desc[i] = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:i ? MTLPixelFormatRG16Unorm : MTLPixelFormatR16Unorm
+            width:videoWidth >> i height:videoHeight >> i mipmapped:NO];
+        desc[i].storageMode = MTLStorageModeShared;
+        desc[i].usage = usage;
+    }
+}
+
+void drawSample(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> shaders, id<MTLTexture> source)
+{
+    auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageRenderTarget;
+    auto target = [device newTextureWithDescriptor:desc];
+    require(target, "allocate the video sampling target");
+    auto commands = [queue commandBuffer];
+    encodeRender(device, commands, shaders, target, false, false, true, source);
+    finish(commands);
+}
+
+uint64_t importAndDrawVideo(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> shaders, IOSurfaceRef surface)
+{
+    const auto before = readStats();
+    MTLTextureDescriptor* desc[2];
+    videoDescriptors(desc);
+    id<MTLTexture> views[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        views[i] = [device newTextureWithDescriptor:desc[i] iosurface:surface plane:i];
+        require(views[i], "import a real x420 plane");
+    }
+    const auto live = readStats();
+    require(live.liveImports == before.liveImports + 1 && live.boImports == before.boImports + 1 &&
+            live.liveImportBytes > before.liveImportBytes + videoAllocation &&
+            live.liveImportBytes <= before.liveImportBytes + videoAllocation + 2 * page,
+            "two x420 planes share one bounded whole-surface import");
+    require(views[0].buffer.gpuAddress == views[1].buffer.gpuAddress, "x420 planes must share their IOVA");
+    drawSample(device, queue, shaders, views[0]);
+    drawSample(device, queue, shaders, views[1]);
+    return views[0].buffer.gpuAddress;
+}
+
+void requireBaseline(id<MTLDevice> device, const DirectHostStats& baseline, NSUInteger cache, const char* site)
+{
+    const auto now = readStats();
+    require(now.liveImports == baseline.liveImports && now.liveImportBytes == baseline.liveImportBytes &&
+            [(id)device directIOSurfaceImportCacheCount] == cache, site);
+}
+
+void normalChurn(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> shaders, unsigned rounds)
+{
+    const auto baseline = readStats();
+    const auto cache = [(id)device directIOSurfaceImportCacheCount];
+    uint64_t videoIOVA = 0, bgraIOVA = 0;
+    auto vertex = [device newBufferWithBytes:vertices.data() length:sizeof(vertices) options:shared];
+    auto pipeline = renderPipeline(device, shaders, MTLPixelFormatBGRA8Unorm, false, false, false);
+    for (unsigned i = 0; i < rounds; ++i) {
+        @autoreleasepool {
+            auto surface = videoSurface();
+            const auto iova = importAndDrawVideo(device, queue, shaders, surface);
+            require(!videoIOVA || videoIOVA == iova, "released x420 imports did not return their IOVA range");
+            videoIOVA = iova;
+            CFRelease(surface);
+        }
+        requireBaseline(device, baseline, cache, "distinct x420 import/draw/release grew import residency");
+        @autoreleasepool {
+            const PixelSurface surface(3200, 2136, false);
+            auto target = makeTarget(device, surface);
+            const auto iova = target.buffer.gpuAddress;
+            require(!bgraIOVA || bgraIOVA == iova, "released BGRA imports did not return their IOVA range");
+            bgraIOVA = iova;
+            drawImport(queue, pipeline, vertex, target);
+        }
+        requireBaseline(device, baseline, cache, "distinct 3200x2136 BGRA import/draw/release grew import residency");
+    }
+    printf("import-recovery: %u distinct x420 and BGRA surfaces stayed at baseline with reusable IOVAs\n", rounds);
+}
+
+void lostAndReopen(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> shaders)
+{
+    const auto baseline = readStats();
+    const auto cache = [(id)device directIOSurfaceImportCacheCount];
+    uint64_t lostBytes = 0;
+    @autoreleasepool {
+        auto surface = videoSurface();
+        MTLTextureDescriptor* desc[2];
+        videoDescriptors(desc);
+        id<MTLTexture> views[2];
+        for (unsigned i = 0; i < 2; ++i) {
+            views[i] = [device newTextureWithDescriptor:desc[i] iosurface:surface plane:i];
+            require(views[i], "import the pre-loss x420 frame");
+        }
+        auto* targetDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
+        targetDesc.storageMode = MTLStorageModeShared;
+        targetDesc.usage = MTLTextureUsageRenderTarget;
+        auto target = [device newTextureWithDescriptor:targetDesc];
+        auto commands = [queue commandBuffer];
+        require(symbol<decltype(&dmHoldNextFence)>("dmHoldNextFence")(), "arm the one-fence loss fixture");
+        encodeRender(device, commands, shaders, target, false, false, true, views[0]);
+        [commands commit];
+        require(symbol<decltype(&piano_phase3_host_wait_for_fence)>("piano_phase3_host_wait_for_fence")(),
+                "the pre-loss frame did not reach its fence");
+        require(symbol<decltype(&dmNotifyVmLoss)>("dmNotifyVmLoss")(), "inject the real VM loss gate");
+        [commands waitUntilCompleted];
+        require(commands.status == MTLCommandBufferStatusError, "NotResponding must fail the lost frame");
+        lostBytes = readStats().liveImportBytes;
+        require(lostBytes > baseline.liveImportBytes, "the unresolved frame must retain its import before revival");
+        CFRelease(surface);
+    }
+    require(readStats().liveImportBytes == lostBytes, "releasing the caller dropped the unresolved frame too early");
+
+    // Every offered frame is refused at BoMap. Its unmapped BoImport is released
+    // immediately; only the one unresolved pre-loss import may remain resident.
+    for (unsigned i = 0; i < 4; ++i) {
+        @autoreleasepool {
+            auto surface = videoSurface();
+            MTLTextureDescriptor* desc[2];
+            videoDescriptors(desc);
+            require(![device newTextureWithDescriptor:desc[0] iosurface:surface plane:0] &&
+                    ![device newTextureWithDescriptor:desc[1] iosurface:surface plane:1],
+                    "a lost device queued or accepted an x420 frame");
+            CFRelease(surface);
+        }
+        require(readStats().liveImportBytes == lostBytes && readStats().liveImports == baseline.liveImports + 1,
+                "a BoMap-refused x420 frame stayed pinned");
+        @autoreleasepool {
+            const PixelSurface surface(3200, 2136, false);
+            auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                width:3200 height:2136 mipmapped:NO];
+            desc.storageMode = MTLStorageModeShared;
+            desc.usage = MTLTextureUsageShaderRead;
+            require(![device newTextureWithDescriptor:desc iosurface:surface.surface plane:0],
+                    "a lost device queued or accepted a BGRA frame");
+        }
+        require(readStats().liveImportBytes == lostBytes && readStats().liveImports == baseline.liveImports + 1,
+                "a BoMap-refused BGRA frame stayed pinned");
+    }
+
+    require(symbol<decltype(&dmReviveVm)>("dmReviveVm")(), "reopen VM access after publishing the lost fence discard");
+    finish([[device newCommandQueue] commandBuffer]); // resync observes the exact discard and releases the old frame.
+    requireBaseline(device, baseline, cache, "the reopened device kept the lost frame's import pinned");
+    normalChurn(device, queue, shaders, 1);
+    puts("import-recovery: lost offers dropped, exact-discard reopen released the old import");
+}
+
+} // namespace importRecoveryFixture
+
+void dm81(id<MTLDevice> device, char** argv)
+{
+    require(std::string_view(argv[5]).ends_with("+loss"), "the import recovery case needs its hold-fence loss fixture");
+    auto queue = [device newCommandQueue];
+    auto shaders = library(device, argv[2]);
+    symbol<decltype(&piano_phase3_host_release_fence)>("piano_phase3_host_release_fence")();
+    importRecoveryFixture::normalChurn(device, queue, shaders, 4);
+    importRecoveryFixture::lostAndReopen(device, queue, shaders);
+}

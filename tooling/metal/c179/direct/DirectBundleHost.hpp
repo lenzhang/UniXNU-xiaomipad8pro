@@ -49,6 +49,9 @@ enum class DirectHostOp : unsigned { compute = 1, blit = 2, render = 3 };
 
 extern "C" bool dmHostSetup(DirectHostMode mode, unsigned rejectOn, bool loss);
 extern "C" bool dmNotifyLoss();
+extern "C" bool dmNotifyVmLoss();
+extern "C" bool dmReviveVm();
+extern "C" bool dmHoldNextFence();
 
 struct DMTrace {
     uint64_t seq, handle, offset, length;
