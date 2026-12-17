@@ -197,6 +197,7 @@ HEALTHY = [
      '"piano-backlight-auto-fault" = No\n', 0, 0, None],
     ["flip mode:", "\n".join(FLIPS["fixed"]), 0, 0, None],
     ["smmu: translation on in place", LOG + SMMU, 0, 0, None],
+    ["machdep.piano_gpu_state", "smmu_faults=0 recover_events=0 pf_recovers=0 pf_charged_single=0\nws_runs=1", 0, 0, None],
     ["has not completed the NTB IN", LOG + "2026-12-09 06:42:41.000 Df kernel.development[0:5] (PianoDwc3) PianoDwc3: net: "
      "the Mac selected the NCM data interface\n", 0, 0, None],
     ["last-error|^mode ", VT.format(errors="errors 0 last-error stage 0 value 0") + "\n" + DIRECT.format(wide=1), 0, 0, None],
@@ -342,6 +343,7 @@ BROKEN = [  # (key, the installed systems' broken form): every fix read back in 
      '"piano-backlight-auto-fault" = No\n'],
     ["flip mode:", "\n".join(FLIPS["all-copy"])],
     ["smmu: translation on in place", LOG + SMMU_OFF],
+    ["machdep.piano_gpu_state", "smmu_faults=3 recover_events=3 pf_recovers=0 pf_charged_single=0\nws_runs=2"],
     ["has not completed the NTB IN", LOG + "PianoDwc3: net: the Mac selected the NCM data interface\nPianoDwc3: net: the host "
      "has not completed the NTB IN armed 2 s ago on a live link: ended so that TX goes on (1 so far)\n"],
     ["machdep.piano_video_direct_state", DIRECT.format(wide=0)],
@@ -378,7 +380,7 @@ class RunnerTests(unittest.TestCase):
     def test_a_healthy_boot_passes_and_skips_only_what_this_boot_cannot_show(self):
         result = self.rig.run()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("RESULT PASS (PASS=31 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 4 attended rows not run", result.stdout)
+        self.assertIn("RESULT PASS (PASS=32 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 4 attended rows not run", result.stdout)
         self.assertEqual({name for name, (status, _) in self.rig.rows.items() if status == "SKIP"},
                          {"clock-early-boot", "vp9-first-psc-no-quarantine", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake"})
         self.assertEqual(self.rig.rows["boot-same"], ("PASS", "the same boot session answered at the end"))
@@ -398,7 +400,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(self.rig.failed(), {"cpus-8-online", "cpuidle-8-cpus-idle", "clock-boot-calendar", "clock-wall-after-sync",
                                             "display-state-consistent", "backlight-auto", "flips-over-copies-while-lit",
-                                            "smmu-translation-on", "ncm-no-ntb-in-timeouts", "video-core-not-quarantined",
+                                            "smmu-translation-on", "gpu-smmu-faults-recover-events-this-boot",
+                                            "ncm-no-ntb-in-timeouts", "video-core-not-quarantined",
                                             "aerial-one-session", "video-arena-kva", "video-bring-up-no-quarantine", "ws-mem-flat-idle",
                                             "hid-login-console-session", "piano-monitor-desktop",
                                             "pmset-defaults-no-override", "wifi-ps-sae-defaults", "boot-quiet-r1-not-disabled",
@@ -408,7 +411,7 @@ class RunnerTests(unittest.TestCase):
                                             "pon-history-snapshot", "npu-cdsp-fastrpc-serving"})
         self.assertEqual(self.rig.rows["clock-rtc-cell-at-boot"][0], "PASS")   # row 19 holds while row 24's line is there
         self.assertEqual(self.rig.rows["aerial-hw-decode"][0], "PASS")
-        self.assertIn("RESULT FAIL (PASS=3 FAIL=28 SKIP=4", result.stdout)
+        self.assertIn("RESULT FAIL (PASS=3 FAIL=29 SKIP=4", result.stdout)
         self.assertIn("menu-join none this boot", self.rig.rows["wifi-menu-join-600-ping"][1])
         self.assertIn("is not count", self.rig.rows["clock-boot-calendar"][1])
         self.assertIn("no line matches 'PianoDpu: smmu: translation on in place", self.rig.rows["smmu-translation-on"][1])
@@ -707,6 +710,7 @@ class ChecksFileTests(unittest.TestCase):
         "machdep.piano_cpuidle": ("patches/k27/0061-*.patch", "OID_AUTO, piano_cpuidle,"),
         "machdep.piano_sleep": ("patches/k27/0062-*.patch", "OID_AUTO, piano_sleep,"),
         "machdep.piano_dpu_idle_state": ("package/PianoDpu/DpuSlices.cpp", '"piano_dpu_idle_state"'),
+        "machdep.piano_gpu_state": ("package/PianoA830/board/PianoA830.cpp", '"piano_gpu_state"'),
         "machdep.piano_sdam_survey": ("package/PianoDwc3/PianoDwc3.cpp", '"piano_sdam_survey"'),
         "machdep.piano_video_direct_state": ("package/PianoVideo/PianoVideoSysctl.cpp", '"piano_video_direct_state"'),
         "machdep.piano_video_vt_state": ("package/PianoVideo/PianoVideoSysctl.cpp", '"piano_video_vt_state"'),
@@ -739,6 +743,23 @@ class ChecksFileTests(unittest.TestCase):
         """The two rows that need the owner's own act or a finished install are listed, never run on an install."""
         attended = {check.id for check in self.checks if not check.owner_free}
         self.assertLessEqual({"sleep-key-press-wake", "passd-owner-state-recorded", "installer-hold-ended"}, attended)
+
+    def test_gpu_fault_row_reports_counts_and_fails_on_recovery_with_restart(self):
+        row = next(check for check in self.checks if check.id == "gpu-smmu-faults-recover-events-this-boot")
+        self.assertTrue(row.owner_free)
+        for faults, events, pf, single, runs, want in (
+            (0, 0, 0, 0, 1, "PASS"),
+            (2, 0, 0, 0, 2, "PASS"),
+            (2, 1, 1, 1, 1, "PASS"),
+            (0, 1, 0, 0, "unknown", "PASS"),
+            (2, 1, 1, 1, 2, "FAIL"),
+        ):
+            output = (f"smmu_faults={faults} recover_events={events} pf_recovers={pf} "
+                      f"pf_charged_single={single}\nws_runs={runs}\n")
+            status, detail = regress.grade(row, output, 0)
+            self.assertEqual(status, want, detail)
+            self.assertIn(f"recover_events={events}", detail)
+        self.assertEqual(regress.grade(row, "ws_runs=1\n", 0)[0], "FAIL")
 
     def test_wifi_phy_report_requires_the_he_80_join_on_an_attended_run(self):
         row = next(check for check in self.checks if check.id == "wifi-phy-report-he-80")
