@@ -556,6 +556,63 @@ static void addShapes(CALayer *root, double W, double H) {
     puts("shapes: circle/pill/clipped-image/keys added");
 }
 
+static void addShapeMask(CALayer *root, double W, double H) {
+    if (!getenv("WSDRAG_SHAPE_MASK")) return;
+    // Exact pad1 row c (window corner) + row e (login avatar circle & password pill) primitives:
+    // masksToBounds=YES with sublayers forces Core Animation onto the fc_dest_count=1 corner-mask
+    // pass (fixed_vert_lph_spc + fixed_frag_lph_cpf, hardware blend OFF) that draws four corner
+    // triangles and requires framebuffer fetch (isFramebufferReadSupported == YES).
+    CALayer *bg = [CALayer layer];
+    bg.frame = CGRectMake(0, 0, W, H);
+    bg.backgroundColor = rgb(0.2, 0.5, 0.85, 1);
+    [root addSublayer:bg];
+
+    CALayer *win = [CALayer layer];
+    win.frame = CGRectMake(32, 36, 220, 160);
+    win.cornerRadius = 24;
+    win.cornerCurve = kCACornerCurveContinuous;
+    win.masksToBounds = YES;
+    win.backgroundColor = rgb(0.97, 0.97, 0.97, 1);
+    CALayer *bar = [CALayer layer];
+    bar.frame = CGRectMake(0, 0, 220, 32);
+    bar.backgroundColor = rgb(0.88, 0.88, 0.90, 1);
+    [win addSublayer:bar];
+    CALayer *body = [CALayer layer];
+    body.frame = CGRectMake(0, 32, 220, 128);
+    body.backgroundColor = rgb(0.99, 0.99, 0.99, 1);
+    [win addSublayer:body];
+    [root addSublayer:win];
+
+    CALayer *avatar = [CALayer layer];
+    avatar.frame = CGRectMake(284, 44, 106, 106);
+    avatar.cornerRadius = 53;
+    avatar.masksToBounds = YES;
+    avatar.backgroundColor = rgb(0.92, 0.92, 0.94, 1);
+    CALayer *head = [CALayer layer];
+    head.frame = CGRectMake(33, 18, 40, 40);
+    head.cornerRadius = 20;
+    head.backgroundColor = rgb(0.35, 0.37, 0.42, 1);
+    [avatar addSublayer:head];
+    CALayer *shoulders = [CALayer layer];
+    shoulders.frame = CGRectMake(15, 62, 76, 56);
+    shoulders.cornerRadius = 28;
+    shoulders.backgroundColor = rgb(0.35, 0.37, 0.42, 1);
+    [avatar addSublayer:shoulders];
+    [root addSublayer:avatar];
+
+    CALayer *pill = [CALayer layer];
+    pill.frame = CGRectMake(284, 184, 220, 56);
+    pill.cornerRadius = 28;
+    pill.masksToBounds = YES;
+    pill.backgroundColor = rgb(0.90, 0.92, 0.95, 1);
+    [pill addSublayer:text(@"Enter Password", CGRectMake(22, 18, 176, 20), 14, rgb(0.25, 0.25, 0.28, 1))];
+    [root addSublayer:pill];
+
+    puts("shape_mask: rounded-window/circle-avatar/password-pill added");
+}
+
+static BOOL forceNoFbfAnswer(id self, SEL _cmd) { (void)self; (void)_cmd; return NO; }
+
 // WSDRAG_SHADOW=1: the shadow path both ways — a panel with a shadowPath (CA shadows the path itself) and the same panel
 // with the shadowPath cleared, where Core Animation must derive the shadow from the layer's own content (an offscreen
 // mask pass). The pad renders both as hard grey slabs.
@@ -714,6 +771,18 @@ int main(int argc, char **argv) {
         const double t0 = nowMs(), c0 = processCpuMs();
         id<MTLDevice> device = getenv("WSDRAG_DEVICE_BUNDLE") ? directHostDevice(getenv("WSDRAG_DEVICE_BUNDLE")) : MTLCreateSystemDefaultDevice();
         if (!device) { puts("FAIL: no device"); return 1; }
+        if (getenv("WSDRAG_FORCE_NO_FBF") && !getenv("WSDRAG_DEVICE_BUNDLE")) {
+            SEL sel = sel_registerName("isFramebufferReadSupported");
+            Method m = class_getInstanceMethod(object_getClass(device), sel);
+            if (m) method_setImplementation(m, (IMP)forceNoFbfAnswer);
+        }
+        const bool shapeMask = getenv("WSDRAG_SHAPE_MASK") != nullptr;
+        if (shapeMask) {
+            SEL sel = sel_registerName("isFramebufferReadSupported");
+            const bool fbf = [(id)device respondsToSelector:sel] &&
+                             ((BOOL (*)(id, SEL))objc_msgSend)(device, sel);
+            printf("shape_mask fbf_supported=%d\n", int(fbf));
+        }
         if (getenv("WSDRAG_IOSPROBE")) {   // IOSurface/linear texture creation matrix: which (size, format, usage) the Direct device refuses
             struct Fmt { MTLPixelFormat mtl; OSType fourcc; int bpe; const char *name; };
             const Fmt fmts[] = {{MTLPixelFormatBGRA8Unorm, 'BGRA', 4, "BGRA8"}, {MTLPixelFormatRGBA16Float, 'RGhA', 8, "RGBA16F"},
@@ -831,8 +900,18 @@ int main(int argc, char **argv) {
             [dock addSublayer:ic];
         }
         addShapes(root, W, H);
+        addShapeMask(root, W, H);
         addShadow(root, W, H);
         addBlur(root, W, H);
+        if (shapeMask) {
+            // Keep a small unobstructed moving layer off to the side so CARenderer renders every frame
+            // without moving or covering the rounded window, circle avatar, or password pill.
+            CALayer *ticker = [CALayer layer];
+            ticker.frame = CGRectMake(W - 24, H - 24, 12, 12);
+            ticker.backgroundColor = rgb(0.2, 0.5, 0.85, 1);
+            [root addSublayer:ticker];
+            [wins addObject:ticker];
+        }
         [CATransaction commit];
         [CATransaction flush];
 
@@ -914,6 +993,36 @@ int main(int argc, char **argv) {
         }
         if (poisonCheck)
             printf("poison_check=1 poison_pixels=%llu\n", (unsigned long long)poisonPixels);
+        if (shapeMask && getenv("WSDRAG_SHAPE_MASK_PIXELS") && !getenv("WSDRAG_DEVICE_BUNDLE")) {
+            IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr);
+            const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(surface);
+            const size_t bpr = IOSurfaceGetBytesPerRow(surface);
+            auto is_zero_px = [&](int x, int y) {
+                const int ty = H - 1 - y; // root.geometryFlipped = YES flips Y in the target IOSurface
+                const uint8_t *p = base + (size_t)ty * bpr + (size_t)x * 4;
+                return p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 0;
+            };
+            // Inside the 45-degree corner triangles of the rounded window (TL r=24), circle avatar (TL r=53),
+            // and password pill (TL r=28), outside the 45-degree chamfer line but inside the true curve:
+            // with FBF=YES these are bright opaque interior pixels; with FBF=NO they collapse to (0,0,0,0).
+            const int probes[][2] = {
+                {32 + 12, 36 + 12},    // window TL inside curve (dist from center (24,24) = 17 < 24), outside chamfer (12+12 == 24)
+                {32 + 10, 36 + 10},    // window TL inside curve (dist = 19.8 < 24), outside chamfer (10+10 < 24)
+                {284 + 20, 44 + 20},   // avatar TL inside circle (dist from (53,53) = 46.7 < 53), outside diamond (20+20 < 53)
+                {284 + 22, 44 + 22},   // avatar TL inside circle (dist = 43.8 < 53), outside diamond (22+22 < 53)
+                {284 + 10, 184 + 10},  // pill TL inside semicircle (dist from (28,28) = 25.5 < 28), outside 45-deg cap (10+10 < 28)
+                {284 + 12, 184 + 12},  // pill TL inside semicircle (dist = 22.6 < 28), outside 45-deg cap (12+12 < 28)
+            };
+            int zeros = 0;
+            for (const auto &pt : probes) zeros += is_zero_px(pt[0], pt[1]);
+            IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+            printf("shape_mask_pixels probes=6 zero_holes=%d\n", zeros);
+            const bool expectChamfer = getenv("WSDRAG_FORCE_NO_FBF") != nullptr;
+            if (expectChamfer ? (zeros == 0) : (zeros != 0)) {
+                printf("FAIL: shape_mask_pixels zero_holes=%d (expectChamfer=%d)\n", zeros, int(expectChamfer));
+                failed = true;
+            }
+        }
         const double span = nowMs() - tStart, cpu = processCpuMs() - cpuStart;
         std::map<std::string, double> th1 = threadCpu();
         std::vector<double> s = wall_ms;

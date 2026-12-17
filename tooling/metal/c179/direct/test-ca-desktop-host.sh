@@ -128,6 +128,7 @@ for variant; do
         shadow) env_variant=(WSDRAG_SHADOW=1) ;;
         blur) env_variant=(WSDRAG_BLUR=1) ;;
         partial) env_variant=(WSDRAG_PARTIAL=1) ;;
+        shape-mask) env_variant=(WSDRAG_SHAPE_MASK=1 PIANO_DIRECT_TRACE=1) ;;
         wallpaper) env_variant=(WSDRAG_WALLPAPER="${CA_DESKTOP_WALLPAPER:-/System/Library/Wallpapers/.default/DefaultAerial.jpg}") ;;
         selectors) env_variant=(WSDRAG_SELREQUIRE="$here/ws-stack-selectors.txt") ;;
         iosprobe) env_variant=(WSDRAG_IOSPROBE=1) ;;
@@ -199,6 +200,13 @@ for variant; do
     elif [ "$status" != OK ]; then reason="frame status ${status:-missing}"
     # An unchanged frame draws nothing (Core Animation skips it, on Apple's GPU too); every other variant draws.
     elif [ "$variant" != static ] && [ "${draws:-0}" = 0 ]; then reason="no draws reached the engine"
+    fi
+    if [ "$variant" = shape-mask ] && [ -z "$reason" ]; then
+        fbf_supported=$(sed -n 's/^shape_mask fbf_supported=\([0-9]*\).*/\1/p' "$log" | tail -1)
+        fbf_draws=$(grep -c '^fbf-desc ' "$log" || true)
+        if [ "${fbf_supported:-0}" != 1 ]; then reason="device answered isFramebufferReadSupported=${fbf_supported:-missing} (CA corner/avatar mask falls back to dead fc_dest_count=1 without FBF)"
+        elif [ "${fbf_draws:-0}" = 0 ]; then reason="no FBF corner/avatar mask draws reached DirectRenderEngine (fbf-desc count=0)"
+        fi
     fi
     pipelines=$(grep -c '^census [0-9]* pipeline ' "$log")
     # The distinct Metal function names Core Animation used: vertex/fragment names from its pipeline descriptors,
