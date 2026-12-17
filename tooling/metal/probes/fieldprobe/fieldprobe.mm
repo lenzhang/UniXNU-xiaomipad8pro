@@ -22,11 +22,15 @@
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <math.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+
+extern char **environ;
 
 #include <algorithm>
 #include <map>
@@ -417,8 +421,11 @@ static void tSetPipe(id self, SEL _cmd, id<MTLRenderPipelineState> pso) {
     }
 }
 
+static thread_local int gDrawDepth = 0;
+
 static void logDrawRec(id enc, bool indexed, MTLPrimitiveType prim, NSUInteger count, NSUInteger inst,
                        MTLIndexType idxType, id<MTLBuffer> idxBuf, NSUInteger idxOff) {
+    if (gDrawDepth > 0) return;
     std::lock_guard<std::mutex> lk(gLock);
     auto it = gEncoders.find((__bridge const void *)enc);
     if (it == gEncoders.end() || !it->second.pass) return;
@@ -435,27 +442,39 @@ static void logDrawRec(id enc, bool indexed, MTLPrimitiveType prim, NSUInteger c
 
 static void tDraw(id self, SEL _cmd, MTLPrimitiveType p, NSUInteger s, NSUInteger c) {
     logDrawRec(self, false, p, c, 1, MTLIndexTypeUInt16, nil, 0);
+    ++gDrawDepth;
     ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger))oDraw)(self, _cmd, p, s, c);
+    --gDrawDepth;
 }
 static void tDrawInst(id self, SEL _cmd, MTLPrimitiveType p, NSUInteger s, NSUInteger c, NSUInteger i) {
     logDrawRec(self, false, p, c, i, MTLIndexTypeUInt16, nil, 0);
+    ++gDrawDepth;
     ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger))oDrawInst)(self, _cmd, p, s, c, i);
+    --gDrawDepth;
 }
 static void tDrawInstBase(id self, SEL _cmd, MTLPrimitiveType p, NSUInteger s, NSUInteger c, NSUInteger i, NSUInteger bi) {
     logDrawRec(self, false, p, c, i, MTLIndexTypeUInt16, nil, 0);
+    ++gDrawDepth;
     ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger))oDrawInstBase)(self, _cmd, p, s, c, i, bi);
+    --gDrawDepth;
 }
 static void tDrawIdx(id self, SEL _cmd, MTLPrimitiveType p, NSUInteger c, MTLIndexType t, id<MTLBuffer> b, NSUInteger o) {
     logDrawRec(self, true, p, c, 1, t, b, o);
+    ++gDrawDepth;
     ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger))oDrawIdx)(self, _cmd, p, c, t, b, o);
+    --gDrawDepth;
 }
 static void tDrawIdxInst(id self, SEL _cmd, MTLPrimitiveType p, NSUInteger c, MTLIndexType t, id<MTLBuffer> b, NSUInteger o, NSUInteger i) {
     logDrawRec(self, true, p, c, i, t, b, o);
+    ++gDrawDepth;
     ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger, NSUInteger))oDrawIdxInst)(self, _cmd, p, c, t, b, o, i);
+    --gDrawDepth;
 }
 static void tDrawIdxFull(id self, SEL _cmd, MTLPrimitiveType p, NSUInteger c, MTLIndexType t, id<MTLBuffer> b, NSUInteger o, NSUInteger i, NSInteger bv, NSUInteger bi) {
     logDrawRec(self, true, p, c, i, t, b, o);
+    ++gDrawDepth;
     ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger, NSUInteger, NSInteger, NSUInteger))oDrawIdxFull)(self, _cmd, p, c, t, b, o, i, bv, bi);
+    --gDrawDepth;
 }
 
 static void tEndEnc(id self, SEL _cmd) {
@@ -649,6 +668,16 @@ static void runRenderBoxField(id<MTLDevice> device, const std::string &outDir) {
 
     id shape = [rbShapeCls new];
     ((void (*)(id, SEL, CGPathRef))objc_msgSend)(shape, sel_registerName("setPath:"), glyphPath);
+    // renderingMode=3 (analytic path distance) + renderingModeArgument=24.0 (distance radius):
+    // matches loginwindow's exact RB::Path::Renderer::resolve path:
+    //   1) expands ROI by radius (24px around every glyph),
+    //   2) sets w27=0 -> path_distance_vertex (TriangleStrip, count=64, 12x 0xffff restarts)
+    //      + path_interior_vertex (Triangle, count=63) + accumulator_color_fragment,
+    //      with NO stencil-only AA edge pass.
+    if ([shape respondsToSelector:sel_registerName("setRenderingMode:")])
+        ((void (*)(id, SEL, int32_t))objc_msgSend)(shape, sel_registerName("setRenderingMode:"), 3);
+    if ([shape respondsToSelector:sel_registerName("setRenderingModeArgument:")])
+        ((void (*)(id, SEL, double))objc_msgSend)(shape, sel_registerName("setRenderingModeArgument:"), 24.0);
     id fill = [rbFillCls new];
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceLinearSRGB);
     const CGFloat white[4] = {1.0, 1.0, 1.0, 1.0};
@@ -928,20 +957,48 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         std::string bundlePath;
         std::string outDir;
+        bool alsoSystemBefore = false;
         for (int i = 1; i < argc; ++i) {
             if (strcmp(argv[i], "--bundle") == 0 && i + 1 < argc) {
                 bundlePath = argv[++i];
             } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
                 outDir = argv[++i];
+            } else if (strcmp(argv[i], "--also-system-before") == 0) {
+                alsoSystemBefore = true;
             } else if (argv[i][0] != '-') {
                 outDir = argv[i];
             }
         }
         if (outDir.empty()) {
-            fprintf(stderr, "Usage: fieldprobe [--bundle <NativeAdrenoMetal.bundle>] [--out <dir> | <dir>]\n");
+            fprintf(stderr, "Usage: fieldprobe [--bundle <NativeAdrenoMetal.bundle>] [--also-system-before] [--out <dir> | <dir>]\n");
             return 2;
         }
         mkdir(outDir.c_str(), 0755);
+
+        // Optional clean child-process baseline run on the installed system driver
+        // BEFORE this process loads --bundle (avoids any ObjC class collision).
+        if (alsoSystemBefore && !bundlePath.empty()) {
+            std::string beforeDir = outDir + "/before";
+            mkdir(beforeDir.c_str(), 0755);
+            char *childArgv[] = {
+                argv[0],
+                const_cast<char *>("--out"),
+                const_cast<char *>(beforeDir.c_str()),
+                nullptr
+            };
+            pid_t pid = 0;
+            int sp = posix_spawn(&pid, argv[0], nullptr, nullptr, childArgv, environ);
+            if (sp == 0 && pid > 0) {
+                int st = 0;
+                waitpid(pid, &st, 0);
+                fprintf(stdout, "SYSTEM_BEFORE_CHILD: exit=%d dir=%s\n",
+                        WIFEXITED(st) ? WEXITSTATUS(st) : -1, beforeDir.c_str());
+                fflush(stdout);
+            } else {
+                fprintf(stderr, "WARN: posix_spawn system-before failed (%d)\n", sp);
+            }
+        }
+
         std::string logPath = outDir + "/summary.txt";
         gLog = fopen(logPath.c_str(), "w");
 
