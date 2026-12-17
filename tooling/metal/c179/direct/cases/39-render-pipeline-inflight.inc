@@ -6,7 +6,7 @@
 
 static void dm39(id<MTLDevice> device, char** argv)
 {
-    const bool singleSlot = argv[1] && std::string_view(argv[1]).ends_with("+busy");
+    const bool singleSlot = argv[5] && std::string_view(argv[5]).ends_with("+busy");
     auto shaders = library(device, argv[2]);
     auto pipeline = renderPipeline(device, shaders, MTLPixelFormatBGRA8Unorm, false, false, false);
     auto queue = [device newCommandQueue];
@@ -71,13 +71,18 @@ static void dm39(id<MTLDevice> device, char** argv)
     require(deltaRenders1 == kPasses && deltaRetired1 == kPasses,
             "dm39 commitAndWaitUntilSubmitted must retire all 24 render passes before return");
 
-    if (!singleSlot) {
+    if (singleSlot) {
+        require(after1.peakInFlight == 1,
+                "dm39 single_slot mode must cap in-flight render passes to 1");
+        require(after1.busy >= before1.busy + kPasses - 1,
+                "dm39 single_slot mode must observe Busy fallback and drain oldest pending pass");
+    } else {
         require(after1.peakInFlight >= 4,
                 "dm39 consecutive render passes serialized at depth 1 instead of pipelining to depth >= 4");
         require(after1.busy == before1.busy,
                 "dm39 depth-4 render pipeline caused unexpected Busy retries");
-        require(deltaWaits1 < kPasses,
-                "dm39 tail drain did not coalesce final in-flight render chunks into one WaitFence");
+        require(deltaWaits1 <= kPasses - 3u,
+                "dm39 depth-4 tail drain did not coalesce final 4 in-flight render chunks into one WaitFence");
     }
 
     // 3. Steady-state second 24-pass drag flush must reuse both the transient

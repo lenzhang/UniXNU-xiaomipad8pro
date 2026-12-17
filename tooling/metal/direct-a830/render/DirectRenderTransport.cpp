@@ -143,7 +143,7 @@ constexpr uint64_t wait_ns = 5'000'000'000;
 // The first wait can expire before a 10 s watchdog even starts the reset.
 constexpr uint64_t resync_wait_ns = 10'000'000'000;
 constexpr uint64_t anchor_bytes = 8;
-constexpr size_t max_transient_pool_bos = 16;
+constexpr size_t max_transient_pool_bos = 24;
 constexpr uint64_t max_transient_pool_bytes = 4u << 20;
 constexpr uint64_t max_transient_pool_bo_bytes = 2u << 20;
 
@@ -332,6 +332,16 @@ void flush_imports(const Chunk& chunk, bool after)
     }
 }
 
+bool allocations_alias(const Allocation* left, const Allocation* right)
+{
+    if (left == right)
+        return true;
+    if (!left || !right || !left->host || !right->host)
+        return false;
+    const auto left_end = left->host->base + left->host->mapped;
+    return left->host->base < right->host->base + right->host->mapped && right->host->base < left_end;
+}
+
 } // namespace
 
 Memory::Memory(std::shared_ptr<a830::detail::Transport> io, IovaWindow aperture)
@@ -470,17 +480,21 @@ ResidencySnapshot residency_snapshot(Device& device, bool imported)
     (void)imported;
     std::unique_lock pending_lock(device.queue, std::try_to_lock);
     snapshot.pending_read = pending_lock.owns_lock();
-    if (snapshot.pending_read && device.pending.commands) {
-        snapshot.pending_count = 1;
+    if (snapshot.pending_read && !device.pending.empty()) {
+        snapshot.pending_count = device.pending.size();
         std::set<const Allocation*> allocations;
-        const auto& commands = *device.pending.commands;
-        for (const auto& access : commands.transfer_accesses)
-            allocations.insert(access.allocation.get());
-        for (const auto& chunk : commands.chunks) {
-            if (chunk.overflow)
-                allocations.insert(chunk.overflow.get());
-            for (const auto& access : chunk.accesses)
+        for (const auto& entry : device.pending) {
+            if (!entry.commands)
+                continue;
+            const auto& commands = *entry.commands;
+            for (const auto& access : commands.transfer_accesses)
                 allocations.insert(access.allocation.get());
+            for (const auto& chunk : commands.chunks) {
+                if (chunk.overflow)
+                    allocations.insert(chunk.overflow.get());
+                for (const auto& access : chunk.accesses)
+                    allocations.insert(access.allocation.get());
+            }
         }
         for (const auto* allocation : allocations)
             snapshot.pending_bytes += allocation->mapped;
@@ -815,15 +829,52 @@ void Device::finish_chunk(Chunk& chunk, std::span<const uint32_t> words, bool po
     }
 }
 
-uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
+uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelined)
 {
+    // Destroy retired submissions after releasing queue so Commands::~Commands()
+    // recycles transient BOs and runs import owner callbacks unlocked.
+    std::vector<PendingSubmission> retired;
     std::lock_guard guard(queue);
+    if (lost)
+        throw std::runtime_error("PianoA830 render queue is lost");
     if (!commands || commands->device.lock().get() != this)
         throw std::invalid_argument("render commands belong to a different engine");
+    const bool can_pipeline = pipelined && !recovery_pending &&
+        commands->before.empty() && commands->after.empty() &&
+        commands->transfer_accesses.empty() && commands->texture_uploads.empty() &&
+        std::ranges::none_of(commands->chunks, [](const Chunk& chunk) { return bool(chunk.overflow); });
+    if (!can_pipeline && !pending.empty()) {
+        bool any_discarded = false;
+        const auto waited = retire_prefix(pending.size(), retired, wait_ns, any_discarded);
+        check(waited, "PianoA830 render WaitFence");
+        if (any_discarded)
+            check(NativeAdrenoAbiFenceDiscarded, "PianoA830 render fence discarded by GPU recovery");
+    }
     auto& io = *memory->transport;
     uint64_t fence = 0;
     for (const auto& copy : commands->before) copy();
     for (size_t index = 0; index < commands->chunks.size(); ++index) {
+        if (can_pipeline && pending.size() >= max_inflight_chunks) {
+            // Reap any contiguous completed prefix in one fast-path WaitFence
+            // when the GPU is ahead of CPU encoding; otherwise wait only on
+            // the oldest in-flight chunk so newer chunks stay queued on GPU.
+            __asm__ volatile("dmb osh" ::: "memory");
+            size_t ready = 0;
+            while (ready < pending.size()) {
+                const auto& entry = pending[ready];
+                const auto& done = entry.commands->chunks[entry.chunk];
+                std::array<uint64_t, 2> ticks{};
+                std::memcpy(ticks.data(), done.timestamps, sizeof(ticks));
+                if (ticks[0] == UINT64_MAX || ticks[1] == UINT64_MAX)
+                    break;
+                ++ready;
+            }
+            bool any_discarded = false;
+            const auto waited = retire_prefix(ready ? ready : 1, retired, wait_ns, any_discarded);
+            check(waited, "PianoA830 render WaitFence");
+            if (any_discarded)
+                check(NativeAdrenoAbiFenceDiscarded, "PianoA830 render fence discarded by GPU recovery");
+        }
         auto& chunk = commands->chunks[index];
         auto wire = chunk.wire;
         const bool manifest = wire.manifest_flags != 0;
@@ -845,50 +896,70 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
         chunk.retired_ok = false;
         NativeAdrenoAbiSubmitReply result{};
         IOReturn status = kIOReturnSuccess;
+        bool pushed_pending = false;
         try {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(wait_ns);
             do {
+                chunk.submitted = true;
                 status = manifest ? io.request(NativeAdrenoMethodSubmitManifest, wire, result) :
                                     io.request(NativeAdrenoMethodSubmit, wire.base, result);
                 if (status != kIOReturnBusy)
                     break;
+                chunk.submitted = false;
                 result = {};
+                if (!pending.empty()) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= deadline)
+                        break;
+                    const uint64_t remaining = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        deadline - now).count());
+                    bool any_discarded = false;
+                    const auto waited = retire_prefix(1, retired, remaining, any_discarded);
+                    check(waited, "PianoA830 render WaitFence");
+                    if (any_discarded)
+                        check(NativeAdrenoAbiFenceDiscarded, "PianoA830 render fence discarded by GPU recovery");
+                    continue;
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             } while (std::chrono::steady_clock::now() < deadline);
             // A non-busy error or short reply may still follow an accepted submit.
-            if (status != kIOReturnBusy)
-                pending = {commands, RenderResidencyScope::current_, index};
+            if (status != kIOReturnBusy) {
+                pending.push_back({commands, RenderResidencyScope::current_, index, 0});
+                pushed_pending = true;
+            }
             check(status, "PianoA830 render Submit");
             if (!result.fence || result.fence > UINT32_MAX)
                 throw std::runtime_error("PianoA830 returned an invalid render fence");
-            pending.fence = fence = result.fence;
+            pending.back().fence = fence = result.fence;
         } catch (...) {
             // A throwing transport may have already written a reply.
-            if (!pending.commands && result.fence)
-                pending = {commands, RenderResidencyScope::current_, index};
+            if (!pushed_pending && result.fence) {
+                pending.push_back({commands, RenderResidencyScope::current_, index, result.fence});
+                pushed_pending = true;
+            }
             // NotResponding without a fence means the loss gate refused the job.
             // Leave the connection available for a successful revive.
-            if (pending.commands && !result.fence && status == kIOReturnNotResponding)
-                pending = {};
-            if (pending.commands)
+            if (pushed_pending && !result.fence && status == kIOReturnNotResponding) {
+                pending.pop_back();
+                pushed_pending = false;
+                chunk.submitted = false;
+            }
+            if (pushed_pending)
                 lose();
             throw;
         }
-        // The caller and its scope also own this chunk.
-        PendingSubmission retired_chunk;
-        const auto waited = wait_pending(retired_chunk, wait_ns);
-        check(waited, waited == NativeAdrenoAbiFenceDiscarded ?
-              "PianoA830 render fence discarded by GPU recovery" : "PianoA830 render WaitFence");
-        if (!lost)
-            chunk.retired_ok = true;
-        std::array<uint64_t, 2> ticks;
-        std::memcpy(ticks.data(), chunk.timestamps, sizeof(ticks));
-        a830::detail::timing::record({.retired = {{ticks[0], ticks[1], 0}}});
-        if (chunk.overflow) {
-            std::array<uint32_t, 2> overflow;
-            std::memcpy(overflow.data(), chunk.overflow->cpu, sizeof(overflow));
-            if (overflow[0] || overflow[1])
-                throw VisibilityOverflow{};
+        if (!can_pipeline) {
+            bool any_discarded = false;
+            const auto waited = retire_prefix(pending.size(), retired, wait_ns, any_discarded);
+            check(waited, "PianoA830 render WaitFence");
+            if (any_discarded)
+                check(NativeAdrenoAbiFenceDiscarded, "PianoA830 render fence discarded by GPU recovery");
+            if (chunk.overflow) {
+                std::array<uint32_t, 2> overflow;
+                std::memcpy(overflow.data(), chunk.overflow->cpu, sizeof(overflow));
+                if (overflow[0] || overflow[1])
+                    throw VisibilityOverflow{};
+            }
         }
     }
     // Never publish the temporary on a failed fence or visibility replay.
@@ -908,41 +979,132 @@ void Device::lose()
     }
 }
 
-IOReturn Device::wait_pending(PendingSubmission& retired, uint64_t timeout_ns)
+IOReturn Device::retire_prefix(size_t count, std::vector<PendingSubmission>& retired,
+                               uint64_t timeout_ns, bool& any_discarded)
 {
-    IOReturn status;
-    try {
-        status = memory->transport->send(NativeAdrenoMethodWaitFence,
-                                         NativeAdrenoAbiWaitFence{pending.fence, timeout_ns});
-    } catch (...) {
-        lose();
-        throw;
+    count = std::min(count, pending.size());
+    if (!count)
+        return kIOReturnSuccess;
+    const auto wait_one = [&](uint64_t fence, uint64_t limit_ns) -> IOReturn {
+        IOReturn status;
+        try {
+            status = memory->transport->send(NativeAdrenoMethodWaitFence,
+                                             NativeAdrenoAbiWaitFence{fence, limit_ns});
+        } catch (...) {
+            lose();
+            throw;
+        }
+        if (status == kIOReturnTimeout || status == kIOReturnNotResponding)
+            recovery_pending = true;
+        else if (status != kIOReturnSuccess && status != NativeAdrenoAbiFenceDiscarded)
+            lose();
+        return status;
+    };
+
+    const auto began = std::chrono::steady_clock::now();
+    const auto tail_status = wait_one(pending[count - 1].fence, timeout_ns);
+    if (tail_status == kIOReturnTimeout || tail_status == kIOReturnNotResponding)
+        return tail_status;
+    if (tail_status != kIOReturnSuccess && tail_status != NativeAdrenoAbiFenceDiscarded)
+        return tail_status;
+
+    __asm__ volatile("dmb osh" ::: "memory");
+    const bool check_prefix = recovery_pending || tail_status == NativeAdrenoAbiFenceDiscarded;
+    if (check_prefix)
+        recovery_pending = true;
+
+    for (size_t i = 0; i < count; ++i) {
+        auto& entry = pending.front();
+        auto& chunk = entry.commands->chunks[entry.chunk];
+        std::array<uint64_t, 2> ticks{};
+        std::memcpy(ticks.data(), chunk.timestamps, sizeof(ticks));
+        IOReturn status = tail_status;
+        // A tail wait covers a normal FIFO prefix. Recovery can leave
+        // individual holes even when the tail was replayed successfully.
+        if (i + 1 < count && (check_prefix || ticks[0] == UINT64_MAX || ticks[1] == UINT64_MAX)) {
+            const auto elapsed = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - began).count());
+            const uint64_t remaining = elapsed < timeout_ns ? timeout_ns - elapsed : 0;
+            status = wait_one(entry.fence, remaining);
+            if (status == kIOReturnTimeout || status == kIOReturnNotResponding)
+                return status;
+            if (status != kIOReturnSuccess && status != NativeAdrenoAbiFenceDiscarded)
+                return status;
+            if (status == kIOReturnSuccess) {
+                __asm__ volatile("dmb osh" ::: "memory");
+                std::memcpy(ticks.data(), chunk.timestamps, sizeof(ticks));
+            }
+        }
+        if (status == NativeAdrenoAbiFenceDiscarded) {
+            any_discarded = true;
+        } else {
+            if (!lost)
+                chunk.retired_ok = true;
+            flush_imports(chunk, true);
+            a830::detail::timing::record({.retired = {{ticks[0], ticks[1], 0}}});
+        }
+        retired.push_back(std::move(entry));
+        pending.pop_front();
     }
-    // The loss gate can answer before the reset records this fence's outcome.
-    // Keep the submission until a wait reports its completion or exact discard.
-    const bool dropped = status == NativeAdrenoAbiFenceDiscarded;
-    if (status == kIOReturnSuccess) {
-        __asm__ volatile("dmb osh" ::: "memory");
-        flush_imports(pending.commands->chunks[pending.chunk], true);
-    } else if (!dropped && status != kIOReturnTimeout && status != kIOReturnNotResponding) {
-        lose();
-    }
-    if (status == kIOReturnSuccess || dropped)
-        retired = std::exchange(pending, {});
-    return status;
+    if (pending.empty())
+        recovery_pending = false;
+    return kIOReturnSuccess;
 }
 
-void Device::resync_pending(PendingSubmission& retired)
+void Device::resync_pending(std::vector<PendingSubmission>& retired)
 {
     std::lock_guard guard(queue);
     if (lost)
         throw std::runtime_error("PianoA830 render queue is lost");
-    if (pending.commands) {
-        const auto status = wait_pending(retired, resync_wait_ns);
-        if (status != NativeAdrenoAbiFenceDiscarded)
-            check(status, "PianoA830 render WaitFence");
+    if (!pending.empty()) {
+        bool any_discarded = false;
+        const auto status = retire_prefix(pending.size(), retired, resync_wait_ns, any_discarded);
+        check(status, "PianoA830 render WaitFence");
     }
     memory->retry_frees();
+}
+
+void Device::drain_pending(std::vector<PendingSubmission>& retired)
+{
+    std::lock_guard guard(queue);
+    if (lost)
+        throw std::runtime_error("PianoA830 render queue is lost");
+    if (!pending.empty()) {
+        bool any_discarded = false;
+        const auto status = retire_prefix(pending.size(), retired, wait_ns, any_discarded);
+        check(status, "PianoA830 render WaitFence");
+        if (any_discarded)
+            check(NativeAdrenoAbiFenceDiscarded, "PianoA830 render fence discarded by GPU recovery");
+    }
+}
+
+void Device::drain_if_written(const Allocation* target, std::vector<PendingSubmission>& retired)
+{
+    if (!target)
+        return;
+    std::lock_guard guard(queue);
+    if (pending.empty())
+        return;
+    if (lost)
+        throw std::runtime_error("PianoA830 render queue is lost");
+    size_t need = 0;
+    for (size_t i = 0; i < pending.size(); ++i) {
+        const auto& chunk = pending[i].commands->chunks[pending[i].chunk];
+        for (const auto& access : chunk.accesses) {
+            if ((access.flags & NativeAdrenoAccessFlagWrite) &&
+                allocations_alias(access.allocation.get(), target)) {
+                need = i + 1;
+                break;
+            }
+        }
+    }
+    if (!need)
+        return;
+    bool any_discarded = false;
+    const auto status = retire_prefix(need, retired, wait_ns, any_discarded);
+    check(status, "PianoA830 render WaitFence");
+    if (any_discarded)
+        check(NativeAdrenoAbiFenceDiscarded, "PianoA830 render fence discarded by GPU recovery");
 }
 
 uint64_t Device::surface_generation(const Allocation& allocation)
@@ -960,23 +1122,28 @@ uint64_t Device::surface_generation(const Allocation& allocation)
 Device::~Device()
 {
     purge_transient_pool(true);
-    if (!pending.commands)
+    if (pending.empty())
         return;
+    std::vector<PendingSubmission> retired;
     try {
-        PendingSubmission retired;
-        if (pending.fence) {
-            const auto status = wait_pending(retired, wait_ns);
-            if (status == kIOReturnSuccess || status == NativeAdrenoAbiFenceDiscarded)
-                return;
+        while (!pending.empty() && pending.front().fence) {
+            bool any_discarded = false;
+            const auto status = retire_prefix(1, retired, wait_ns, any_discarded);
+            if (status != kIOReturnSuccess)
+                break;
         }
     } catch (...) {
     }
+    if (pending.empty())
+        return;
     // The owner must close/reset the failed client before reclamation. Keep
     // imported owners and mapped storage alive when DMA retirement is unknown.
     static auto* quarantine_mutex = new std::mutex;
     static auto* quarantine = new std::vector<PendingSubmission>;
     std::lock_guard lock(*quarantine_mutex);
-    quarantine->push_back(std::move(pending));
+    for (auto& entry : pending)
+        quarantine->push_back(std::move(entry));
+    pending.clear();
 }
 
 } // namespace piano::a830::render::detail

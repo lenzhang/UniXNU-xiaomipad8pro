@@ -29,5 +29,6 @@ void set_indirect_resources(piano_render_encoder* encoder, unsigned stage,
 RenderBuffer unwrap(const piano_render_buffer* buffer);
 piano_render_buffer* wrap(RenderBuffer buffer);
 DirectRenderEngine& unwrap(piano_render_engine* engine);
+const RenderCommands& unwrap(const piano_render_commands* commands);
 
 } // namespace piano::a830::render
