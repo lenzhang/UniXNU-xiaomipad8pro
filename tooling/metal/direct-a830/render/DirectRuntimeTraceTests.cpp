@@ -5,8 +5,11 @@
 // fallback. The trigger and output paths and the clock are injected through
 // the engine's RuntimeTrace.
 #include "DirectRenderEngine.hpp"
+#include "DirectRenderTransport.hpp"
 #include "DirectRenderMock.hpp"
 #include "../tex/DirectTextureIO.hpp"
+#include "fd6_hw.h"
+#include "a8xx_descriptors.xml.h"
 
 #include <IOSurface/IOSurface.h>
 #import <Foundation/Foundation.h>
@@ -24,6 +27,7 @@
 
 using namespace piano::a830;
 using namespace piano::a830::render;
+namespace render_detail = piano::a830::render::detail;
 
 namespace {
 
@@ -383,6 +387,49 @@ void runtime_trace(std::span<const uint8_t> library)
     std::filesystem::remove(out);
 }
 
+void descriptor_checker_mutation()
+{
+    auto transport = std::make_shared<test::GraphicsMock>();
+    render_detail::Device device(transport, render_aperture);
+    const auto layout = tex::TextureLayout::create({.width = 16, .height = 4});
+    auto pixels = device.allocate(layout.size_bytes());
+    auto heap = device.allocate(sizeof(tex::TextureDescriptor));
+    const auto valid = tex::pack_texture(layout, {}, {pixels->address, pixels->length}).sampled;
+    std::memcpy(heap->cpu, valid.data(), sizeof(valid));
+
+    render_detail::Chunk chunk;
+    chunk.accesses = {{heap, NativeAdrenoAccessFlagRead}, {pixels, NativeAdrenoAccessFlagRead}};
+    render_detail::DescriptorTrace row{.draw = 0, .stage = "fs",
+        .heap = {heap->address, heap->length}, .kinds = {1}, .emitted_heap = heap->address};
+    chunk.descriptor_trace.push_back(row);
+    render_detail::validate_descriptors(chunk);
+
+    // The pad FAR 0x000101003f3f8000 is a float in the low dword and flag-like
+    // bits above it. It must never survive as a sampled texture's base.
+    auto fault = valid;
+    fault[0] = (fault[0] & ~A8XX_TEX_MEMOBJ_0_BASE_LO__MASK) | 0x3f3f8000u;
+    fault[1] = (fault[1] & ~A8XX_TEX_MEMOBJ_1_BASE_HI__MASK) | 0x00010100u;
+    std::memcpy(heap->cpu, fault.data(), sizeof(fault));
+    bool refused = false;
+    try {
+        render_detail::validate_descriptors(chunk);
+    } catch (const std::runtime_error& error) {
+        refused = std::string_view(error.what()).find("outside the live mappings") != std::string_view::npos;
+    }
+    require(refused, "checker rejects the pad's float-shaped texture base");
+
+    std::memcpy(heap->cpu, valid.data(), sizeof(valid));
+    render_detail::validate_descriptors(chunk);
+    chunk.descriptor_trace.front().emitted_heap += 64;
+    refused = false;
+    try {
+        render_detail::validate_descriptors(chunk);
+    } catch (const std::runtime_error&) {
+        refused = true;
+    }
+    require(refused, "checker compares the emitted PM4 base with the uploaded heap");
+}
+
 void descriptor_trace(std::span<const uint8_t> library)
 {
     const auto dir = std::filesystem::temp_directory_path() / ("piano-descriptor-trace-" + std::to_string(getpid()));
@@ -415,6 +462,8 @@ void descriptor_trace(std::span<const uint8_t> library)
     require(std::ranges::none_of(lines, [](const auto& line) {
         return line.starts_with("descriptor-") && line.find(" draw=0 ") != std::string::npos;
     }), "descriptor trace follows the shader filter");
+
+    descriptor_checker_mutation();
 
     std::filesystem::remove(trigger);
     std::filesystem::remove(out);

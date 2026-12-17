@@ -3,6 +3,7 @@
 
 #include "AdrenoPM4.h"
 #include "../pm4.hpp"
+#include "../mock.hpp"
 #include "../GpuTiming.hpp"
 
 #include <libkern/OSCacheControl.h>
@@ -105,6 +106,119 @@ bool valid_window(IovaWindow window)
     return window.base && window.bytes && !(window.base % page) && !(window.bytes % page) &&
            window.base < va_limit && window.bytes <= va_limit - window.base;
 }
+
+const Access* live_mapping(const Chunk& chunk, uint64_t address, uint64_t bytes, uint64_t alignment,
+                           uint32_t flags = NativeAdrenoAccessFlagRead)
+{
+    if (!address || !bytes || !alignment || address % alignment)
+        return nullptr;
+    for (const auto& access : chunk.accesses) {
+        const auto& bo = *access.allocation;
+        if ((access.flags & flags) == flags && address >= bo.address && address - bo.address < bo.length &&
+            bytes <= bo.length - (address - bo.address))
+            return &access;
+    }
+    return nullptr;
+}
+
+[[noreturn]] void descriptor_error(const DescriptorTrace& draw, std::string_view reason)
+{
+    throw std::runtime_error("descriptor-submit rejected draw=" + std::to_string(draw.draw) +
+                             " stage=" + draw.stage + ": " + std::string(reason));
+}
+
+} // namespace
+
+void validate_descriptors(const Chunk& chunk)
+{
+    const auto locate = [&](uint64_t address, uint64_t length, unsigned alignment,
+                            bool writable) -> std::optional<a830::detail::MockAddress> {
+        const auto flags = writable ? NativeAdrenoAccessFlagWrite : NativeAdrenoAccessFlagRead;
+        const auto* access = live_mapping(chunk, address, length, alignment, flags);
+        if (!access)
+            return std::nullopt;
+        return a830::detail::MockAddress{access->allocation->handle, address - access->allocation->address};
+    };
+    for (const auto& draw : chunk.descriptor_trace) {
+        if (draw.emitted_heap != draw.heap.iova) {
+            char values[96];
+            std::snprintf(values, sizeof(values), "emitted=0x%llx encoded=0x%llx",
+                          (unsigned long long)draw.emitted_heap, (unsigned long long)draw.heap.iova);
+            descriptor_error(draw, std::string("PM4 bindless base differs from the encoded heap: ") + values);
+        }
+        if (!draw.heap.bytes) {
+            if (!draw.kinds.empty() || draw.emitted_heap)
+                descriptor_error(draw, "bindless resources have no descriptor heap");
+        } else {
+            if (draw.kinds.size() * sizeof(tex::TextureDescriptor) != draw.heap.bytes)
+                descriptor_error(draw, "reflected heap layout has the wrong byte size");
+            const auto* owner = live_mapping(chunk, draw.heap.iova, draw.heap.bytes, 64);
+            if (!owner || !owner->allocation->cpu)
+                descriptor_error(draw, "bindless heap is outside the live mappings");
+            a830::detail::MockLayout layout;
+            layout.key.stage = std::string_view(draw.stage) == "fs" ? a830::detail::MockStage::fragment :
+                                                                      a830::detail::MockStage::vertex;
+            layout.key.set = layout.key.stage == a830::detail::MockStage::fragment ? 1 : 0;
+            layout.sentinel = false;
+            layout.kinds = draw.kinds;
+            const auto offset = draw.heap.iova - owner->allocation->address;
+            const auto words = std::span(reinterpret_cast<const uint32_t*>(owner->allocation->cpu + offset),
+                                         draw.heap.bytes / sizeof(uint32_t));
+            a830::detail::MockLayoutResult result;
+            if (!a830::detail::check_mock_layout(layout, draw.heap.iova, 0, words, locate, result))
+                descriptor_error(draw, "descriptor word or texture base is outside the live mappings");
+        }
+        if (draw.data.bytes && !live_mapping(chunk, draw.data.iova, draw.data.bytes, 16))
+            descriptor_error(draw, "root-data upload is outside the live mappings");
+        if (draw.emitted_input_attachments != draw.input_attachments.iova)
+            descriptor_error(draw, "PM4 input-attachment base differs from the encoded heap");
+        if (draw.input_attachments.bytes) {
+            const auto count = draw.input_attachments.bytes / sizeof(tex::TextureDescriptor);
+            if (!count || count * sizeof(tex::TextureDescriptor) != draw.input_attachments.bytes ||
+                !live_mapping(chunk, draw.input_attachments.iova, draw.input_attachments.bytes, 64))
+                descriptor_error(draw, "input-attachment heap is outside the live mappings");
+            if (!draw.input_attachments_gmem) {
+                std::vector<uint8_t> kinds(count, 1);
+                DescriptorTrace input = draw;
+                input.heap = draw.input_attachments;
+                input.kinds = std::move(kinds);
+                // Validate the input descriptors with the same sampled-image layout.
+                const auto* owner = live_mapping(chunk, input.heap.iova, input.heap.bytes, 64);
+                a830::detail::MockLayout layout;
+                layout.key.stage = a830::detail::MockStage::fragment;
+                layout.key.set = 1;
+                layout.sentinel = false;
+                layout.kinds = input.kinds;
+                const auto offset = input.heap.iova - owner->allocation->address;
+                const auto words = std::span(reinterpret_cast<const uint32_t*>(owner->allocation->cpu + offset),
+                                             input.heap.bytes / sizeof(uint32_t));
+                a830::detail::MockLayoutResult result;
+                if (!a830::detail::check_mock_layout(layout, input.heap.iova, 0, words, locate, result))
+                    descriptor_error(draw, "input-attachment texture base is outside the live mappings");
+            }
+        }
+        if (!draw.root.bytes)
+            continue;
+        const auto* owner = live_mapping(chunk, draw.root.iova, draw.root.bytes, 32,
+                                         NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite);
+        if (!owner || draw.root.bytes < sizeof(a830::detail::RootTable))
+            descriptor_error(draw, "root table is outside the live mappings");
+        const auto* table = reinterpret_cast<const a830::detail::RootTable*>(
+            owner->allocation->cpu + draw.root.iova - owner->allocation->address);
+        for (unsigned slot = 0; slot < buffer_slots; ++slot) {
+            if (!(draw.buffer_mask & (1u << slot)))
+                continue;
+            const auto& entry = table->entries[a830::detail::RootTable::first_resident - buffer_slots + slot];
+            const auto flags = draw.written_buffers & (1u << slot) ? NativeAdrenoAccessFlagWrite :
+                                                                     NativeAdrenoAccessFlagRead;
+            if (!entry[0] || !entry[2] || !live_mapping(chunk, entry[0], entry[2], 1, flags))
+                descriptor_error(draw, "root-table buffer " + std::to_string(slot) +
+                                       " is outside the live mappings");
+        }
+    }
+}
+
+namespace {
 
 void trace_descriptors(RuntimeTrace& trace, const Chunk& chunk, size_t index, uint64_t sequence)
 {
@@ -506,8 +620,10 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
             std::memset(chunk.overflow->cpu, 0, tiler::vsc_overflow_bytes);
         std::memset(chunk.timestamps, 0xff, 2 * sizeof(uint64_t));
         flush_imports(chunk, false);
-        if (!chunk.descriptor_trace.empty() && trace && trace->descriptors())
+        if (!chunk.descriptor_trace.empty() && trace && trace->descriptors()) {
+            validate_descriptors(chunk);
             trace_descriptors(*trace, chunk, index, wire.manifest_seq);
+        }
         __asm__ volatile("dmb oshst" ::: "memory");
         NativeAdrenoAbiSubmitReply result{};
         IOReturn status = kIOReturnSuccess;
