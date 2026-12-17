@@ -302,7 +302,7 @@ void runtime_trace(std::span<const uint8_t> library)
     // its upload dump; the other draw is silent.
     {
         const auto base = f.engine.trace().captures();
-        touch_trigger(trigger, "frames=2\nmatch=textured_fs\n");
+        touch_trigger(trigger, "frames=2\nmatch=textured_fs\ndescriptors=1\n");
         f.submit(f.pair_pass()); // detects and arms
         f.submit(f.pair_pass()); // frame 1 dumps
         f.submit(f.pair_pass()); // frame 2 dumps, closes
@@ -321,9 +321,22 @@ void runtime_trace(std::span<const uint8_t> library)
         }), "the upload dump is hex byte pairs");
         require(count_starting(lines, "draw=1 blend att=0") == 2,
                 "blend state dumped for the matching draw");
+        require(count_starting(lines, "descriptor-submit pass=") == 2 &&
+                count_starting(lines, "descriptor-submit pass=2 chunk=0 ") == 1 &&
+                any_starting(lines, "descriptor-map pass=2 chunk=0 "),
+                "submit mappings include the last captured frame");
+        const auto packed = "descriptor-encode pass=2 draw=1 stage=fs slot=0";
+        const auto submitted = "descriptor-read pass=2 chunk=0 draw=1 stage=fs heap slot=0";
+        const auto row = [&](std::string_view prefix) {
+            auto it = std::ranges::find_if(lines, [&](const auto& line) { return line.starts_with(prefix); });
+            require(it != lines.end() && it->size() == prefix.size() + 64 * 3, "complete 64-byte descriptor");
+            return it->substr(prefix.size());
+        };
+        require(row(packed) == row(submitted), "submit reads the same descriptor bytes from the live mapping");
         require(!any_starting(lines, "draw=0") &&
                 !std::ranges::any_of(lines, [&](const auto& line) {
-                    return line.find("upload draw=0") != std::string::npos;
+                    return line.find("upload draw=0") != std::string::npos ||
+                           (line.starts_with("descriptor-") && line.find(" draw=0 ") != std::string::npos);
                 }),
                 "the non-matching draw gets no dump");
     }

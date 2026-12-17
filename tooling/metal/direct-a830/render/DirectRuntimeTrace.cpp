@@ -41,10 +41,11 @@ std::string trim(std::string_view text)
 }
 
 // key=value lines; unknown keys and unparsable values fall back to defaults.
-void parse_trigger(const std::string& path, int& frames, std::string& match)
+void parse_trigger(const std::string& path, int& frames, std::string& match, bool& descriptors)
 {
     frames = 3;
     match.clear();
+    descriptors = false;
     std::ifstream file(path, std::ios::binary);
     if (!file)
         return;
@@ -79,6 +80,10 @@ void parse_trigger(const std::string& path, int& frames, std::string& match)
         else if (key == "match")
         {
             match = value;
+        }
+        else if (key == "descriptors")
+        {
+            descriptors = value == "1";
         }
     }
 }
@@ -146,7 +151,7 @@ bool RuntimeTrace::arm_locked()
 {
     int frames = 3;
     std::string pattern;
-    parse_trigger(trigger_path_, frames, pattern);
+    parse_trigger(trigger_path_, frames, pattern, descriptors_);
     state_ = State::active;
     frames_left_ = frames;
     match_ = std::move(pattern);
@@ -169,7 +174,7 @@ bool RuntimeTrace::arm_locked()
     std::string header = "capture pid=" + std::to_string(getpid()) + " name=" +
                          (getprogname() ? getprogname() : "?") + " build=render:" PIANO_DIRECT_BUILD_TAG +
                          " out=" + output_path_ + " frames=" + std::to_string(frames_left_) +
-                         " match=" + match_;
+                         " match=" + match_ + (descriptors_ ? " descriptors=1" : "");
     if (open_failed_)
         header += " open-failed=errno=" + std::to_string(errno) + " os-log-fallback";
     emit_locked(header);
@@ -200,6 +205,12 @@ bool RuntimeTrace::matches(std::string_view vertex_name, std::string_view fragme
         return false;
     return vertex_name.find(match_) != std::string_view::npos ||
            fragment_name.find(match_) != std::string_view::npos;
+}
+
+bool RuntimeTrace::descriptors() const
+{
+    std::lock_guard lock(mutex_);
+    return state_ == State::active && descriptors_;
 }
 
 void RuntimeTrace::close_locked()

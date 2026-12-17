@@ -10,6 +10,8 @@
 #include <string_view>
 #include <vector>
 
+struct gfx_air_resource;
+
 namespace piano::a830::gfx {
 
 struct ShaderSource {
@@ -149,6 +151,7 @@ public:
     ProgramInfo program(Program program) const;
     const Linkage& linkage(Pass pass) const;
     std::span<const uint8_t> constant_blob(Program program) const;
+    std::span<const gfx_air_resource> resources(Program program) const;
     StageUpload prepare(Program program, const StageBindings& bindings) const;
     bool can_bin() const;
     uint32_t input_attachment_mask() const;

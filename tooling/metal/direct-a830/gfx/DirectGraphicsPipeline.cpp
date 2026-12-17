@@ -704,6 +704,11 @@ std::span<const uint8_t> DirectGraphicsPipeline::constant_blob(Program program) 
     return (*impl_->stages)[program == Program::Fragment ? GFX_FRAGMENT : GFX_VERTEX].blob;
 }
 
+std::span<const gfx_air_resource> DirectGraphicsPipeline::resources(Program program) const
+{
+    return (*impl_->stages)[program == Program::Fragment ? GFX_FRAGMENT : GFX_VERTEX].resources;
+}
+
 bool DirectGraphicsPipeline::can_bin() const { return !(*impl_->stages)[GFX_VERTEX].writes; }
 
 uint32_t DirectGraphicsPipeline::input_attachment_mask() const { return impl_->input_attachments; }

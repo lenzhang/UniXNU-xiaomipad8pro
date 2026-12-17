@@ -106,6 +106,57 @@ bool valid_window(IovaWindow window)
            window.base < va_limit && window.bytes <= va_limit - window.base;
 }
 
+void trace_descriptors(RuntimeTrace& trace, const Chunk& chunk, size_t index, uint64_t sequence)
+{
+    const std::string pass = " pass=" + std::to_string(chunk.trace_pass) + " chunk=" + std::to_string(index);
+    char line[288];
+    std::snprintf(line, sizeof(line), "descriptor-submit%s seq=%llu primary=0x%llx draw_ib=0x%llx",
+                  pass.c_str(), (unsigned long long)sequence,
+                  (unsigned long long)chunk.wire.base.buffers[0].iova,
+                  (unsigned long long)chunk.trace_draw_ib);
+    trace.emit(line);
+    for (const auto& access : chunk.accesses) {
+        const auto& bo = *access.allocation;
+        const auto base = bo.address - (bo.host ? bo.host->head : 0);
+        std::snprintf(line, sizeof(line),
+                      "descriptor-map%s handle=%llu iova=0x%llx mapped=%llu usable=0x%llx bytes=%llu "
+                      "imported=%u tag=%llu access=0x%x", pass.c_str(), (unsigned long long)bo.handle,
+                      (unsigned long long)base, (unsigned long long)bo.mapped, (unsigned long long)bo.address,
+                      (unsigned long long)bo.length, unsigned(bo.imported), (unsigned long long)bo.tag, access.flags);
+        trace.emit(line);
+    }
+    for (const auto& draw : chunk.descriptor_trace) {
+        const std::string prefix = "descriptor-read" + pass + " draw=" + std::to_string(draw.draw) +
+                                   " stage=" + draw.stage;
+        const auto dump = [&](const char* kind, gfx::GpuRange view, bool words) {
+            if (!view.bytes)
+                return;
+            const auto owner = std::ranges::find_if(chunk.accesses, [&](const Access& access) {
+                const auto& bo = *access.allocation;
+                return view.iova >= bo.address && view.bytes <= bo.length &&
+                       view.iova - bo.address <= bo.length - view.bytes;
+            });
+            const auto* bo = owner == chunk.accesses.end() ? nullptr : owner->allocation.get();
+            const auto mapping = bo ? std::to_string(bo->handle) : "none";
+            std::snprintf(line, sizeof(line), "%s %s iova=0x%llx bytes=%llu owner=%s", prefix.c_str(), kind,
+                          (unsigned long long)view.iova, (unsigned long long)view.bytes, mapping.c_str());
+            trace.emit(line);
+            if (!bo || !words)
+                return;
+            const auto bytes = std::span<const std::byte>(bo->cpu + (view.iova - bo->address), view.bytes);
+            for (size_t at = 0; at < bytes.size(); at += 64) {
+                std::string row = prefix + " " + kind + " slot=" + std::to_string(at / 64);
+                RuntimeTrace::append_hex(row, bytes.subspan(at), 64);
+                trace.emit(row);
+            }
+        };
+        dump("heap", draw.heap, true);
+        dump("input", draw.input_attachments, true);
+        dump("data", draw.data, false);
+        dump("root", draw.root, false);
+    }
+}
+
 void flush_imports(const Chunk& chunk, bool after)
 {
     for (const auto& access : chunk.accesses) {
@@ -455,6 +506,8 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
             std::memset(chunk.overflow->cpu, 0, tiler::vsc_overflow_bytes);
         std::memset(chunk.timestamps, 0xff, 2 * sizeof(uint64_t));
         flush_imports(chunk, false);
+        if (!chunk.descriptor_trace.empty() && trace && trace->descriptors())
+            trace_descriptors(*trace, chunk, index, wire.manifest_seq);
         __asm__ volatile("dmb oshst" ::: "memory");
         NativeAdrenoAbiSubmitReply result{};
         IOReturn status = kIOReturnSuccess;

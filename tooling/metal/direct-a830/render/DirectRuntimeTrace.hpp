@@ -25,6 +25,7 @@ namespace piano::a830::render {
 //   frames=N     frames to trace, default 3
 //   match=S      function-name substring for the per-draw dump; empty = no
 //                per-draw dump
+//   descriptors=1  dump matching draws' descriptor heaps and submit mappings
 //
 // A frame is one DirectRenderEngine::submit() call — the command-buffer
 // commit, with or without a display present, as the engine sees it. The
@@ -67,6 +68,7 @@ public:
     // Per-draw match for the armed capture: the substring must occur in the
     // vertex or the fragment function name. Empty match never hits.
     bool matches(std::string_view vertex_name, std::string_view fragment_name) const;
+    bool descriptors() const;
 
     // Append one line to the capture output (os_log fallback when the output
     // could not be opened).
@@ -104,6 +106,7 @@ private:
     uint64_t next_check_ns_ = 0;
     long mtime_sec_ = 0, mtime_nsec_ = 0;
     int frames_left_ = 0;
+    bool descriptors_ = false;
     uint64_t captures_ = 0, file_lines_ = 0, os_log_lines_ = 0, pass_seq_ = 0;
     std::string match_;
     std::string last_log_line_;
