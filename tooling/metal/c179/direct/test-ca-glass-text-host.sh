@@ -54,10 +54,23 @@ for effect in fill displacement highlight shadow inner-shadow all; do
         echo "FAIL: $effect did not reach the glyph SDF/fixed shader scene" >&2
         exit 1
     fi
+    if rg -q 'PIPELINE FAILED|FAIL:|MISSING ' "$out/reference/$effect/state.log"; then
+        echo "FAIL: $effect has a shader/device error; inspect state.log" >&2
+        exit 1
+    fi
     if [ "$#" = 3 ]; then
         env CA_DESKTOP_SIZE='960 540' CA_DESKTOP_FRAMES=2 CA_GLASS_TEXT_EFFECT="$effect" \
             bash "$here/test-ca-desktop-host.sh" "$2" "$3" "$out/mock/$effect" glass-text
     fi
 done
+python3 - "$out/reference" <<'PY'
+from pathlib import Path
+import sys
+out = Path(sys.argv[1])
+fill = (out / 'fill/result.bgra').read_bytes()
+highlight = (out / 'highlight/result.bgra').read_bytes()
+if len(fill) != 960 * 540 * 4 or len(highlight) != len(fill) or fill == highlight:
+    raise SystemExit('FAIL: fill/highlight pixels are absent or identical; no effect isolation')
+PY
 echo "REFERENCE READY: $out/reference; inspect six PNGs and state.log pass chains."
 echo 'Mock results validate calls/state/compilation only; they do not execute A830 shaders.'

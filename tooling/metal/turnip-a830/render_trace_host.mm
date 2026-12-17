@@ -15,6 +15,8 @@
 // blend mode, RB_DIST=1|2|3 a distance filter, a blur or a shadow); CA_MODE=1 Core Animation instead (CA_SDF=1 SDF fill elements,
 // CA_GLASS=1 SDF glass elements, CA_BACKDROP=1 a blurred backdrop, CA_STROKE=1 a stroked circle, CA_VIDEO=444v a 4096x2160 video
 // frame of that CoreVideo format under them, as the login window's aerial wallpaper); RB_ONLY_FAMILIES=1 prints the device's GPU family
+// CA_GLASS_TEXT=all|fill|displacement|highlight|shadow|inner-shadow replaces the CA scene with large glass digits on a gradient;
+// CA_GLASS_TEXT_OUT=<external directory> saves the glyph, original field bytes and system Metal pixels (requires CoreText at link).
 // answers only. With the plugin, TU_DEBUG reaches its Turnip (e.g. sysmem, sysmem,nofbflush).
 // Build: xcrun clang++ -target arm64e-apple-macos14.0 -fobjc-arc -std=c++17 -O1 -x objective-c++ render_trace_host.mm -o render_trace_host
 //        -framework Foundation -framework Metal -framework IOSurface -framework CoreGraphics -framework ImageIO -framework QuartzCore

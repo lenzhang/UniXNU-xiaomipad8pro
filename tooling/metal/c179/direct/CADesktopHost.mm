@@ -21,6 +21,8 @@
 //      WSDRAG_SIGSHIM=1 (with the census, Direct device) lends Direct objects the signature of a selector they lack from the
 //      host's real Metal class, so a run lists every missing selector instead of ending at the first,
 //      WSDRAG_LIBPROBE=<metallib> only loads that library on the device and prints the outcome.
+//      WSDRAG_GLASS_TEXT=all|fill|displacement|highlight|shadow|inner-shadow replaces the desktop with glyph SDF glass;
+//      WSDRAG_GLASS_TEXT_OUT=<external directory> exports pixels on system Metal only (not DirectRenderMock).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>

@@ -9,7 +9,8 @@
 # pipeline error, draws reach the engine), not the pixels.
 #
 # usage: test-ca-desktop-host.sh BUNDLE DIRECT-A830-BUILD OUTPUT-DIR [VARIANT ...]
-#   VARIANT: base (default set: base surf static noblur shapes shadow blur partial selectors), surf (IOSurface-backed windows), static (an unchanged frame: renders,
+#   VARIANT: glass-text (glyph SDF glass; CA_GLASS_TEXT_EFFECT=all|fill|displacement|highlight|shadow|inner-shadow),
+#   base (default set: base surf static noblur shapes shadow blur partial selectors), surf (IOSurface-backed windows), static (an unchanged frame: renders,
 #   draws nothing), noblur, shapes (the rounded primitives pad1 renders as polygons: a circle, a pill, a cornerCurve-continuous
 #   clipped image and bordered keyboard keys), shadow (shadow panels with and without a shadowPath, the two shadow paths CA takes),
 #   blur (the vibrancy material path: a CABackdropLayer with gaussianBlur and vibrancy keys under a sidebar, plus a
@@ -145,13 +146,15 @@ for variant; do
         *) echo "unknown variant $variant" >&2; exit 2 ;;
     esac
     log="$out/$variant.log"
+    scene_size=${CA_DESKTOP_SIZE:-640 400}
+    if [ "$variant" = glass-text ]; then scene_size=${CA_DESKTOP_SIZE:-960 540}; fi
     rm -rf "$out/tmp" && mkdir -p "$out/tmp"
     env -u PIANO_METAL_DIRECT -u NMB_DEVICE_BASE_NSOBJECT -u PIANO_METAL_DIRECT_RENDER -u PIANO_METAL_DIRECT_COMPUTE \
         DYLD_INSERT_LIBRARIES="$out/phase3-iokit.dylib" PIANO_PHASE3_HOST_TMP="$out/tmp/" CFFIXED_USER_HOME="$out/home" TMPDIR="$out/tmp/" \
         NATIVE_METAL_NO_SHADER_CACHE=1 PIANO_METAL_DIRECT_STATS=1 PIANO_DIRECT_RENDER_MODE=auto TU_DARWIN_VIRTGPU=0 PIANO_METAL_DIRECT_RT=0 \
         PIANO_DIRECT_HEAP_POISON_ON_FREE="${PIANO_DIRECT_HEAP_POISON_ON_FREE:-1}" \
         WSDRAG_DEVICE_BUNDLE="$bundle" WSDRAG_CENSUS=1 WSDRAG_CENSUS_STREAM=1 ${env_variant[@]+"${env_variant[@]}"} \
-        timeout "${CA_DESKTOP_TIMEOUT_S:-600}" "$out/ca-desktop-host" "$frames" 2 ${CA_DESKTOP_SIZE:-640 400} > "$log" 2>&1
+        timeout "${CA_DESKTOP_TIMEOUT_S:-600}" "$out/ca-desktop-host" "$frames" 2 $scene_size > "$log" 2>&1
     rc=$?
     reason=
     unsupported=$(grep -Ec 'native-metal direct: unsupported |census-first unanswered' "$log")
