@@ -989,6 +989,12 @@ def vt_video_tour(run, drag_s=6.0, scroll_s=3.0):
             run.caps_off()
         # (h) the on-screen keyboard dragged by its title bar (the owner's 12-17 21:0x "very stuttery" OSK drag)
         if want("osk-drag"):
+            # the scene matters (12-17 pad1 59): the OSK over a Finder window left WindowServer replaying for 40 s after 6 s of drag
+            # (s59hi3), over the bare desktop 1 s (s59osk). The owner drags it over app windows: always over a Finder window.
+            if not run.windows("Finder"):
+                run.launch(m, "Finder", ["-a", "Finder", "/System/Library/Frameworks"], "under-osk")
+                time.sleep(1.5)
+            m.extra["osk_over_finder"] = bool(run.windows("Finder"))
             p = osk_show(run, m, sh)
             m.extra["osk_panel"] = list(p) if p else None
             grabbed = grab_osk_title_bar(run, sh) if p else False
