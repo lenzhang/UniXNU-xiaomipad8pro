@@ -3,6 +3,8 @@
 // that texture through the real automatic and placement heap APIs.
 // DM_DEFAULT_MODES: +hold
 
+#include <mach/mach_time.h>
+
 namespace dm13Fixture {
 
 const tex::TextureLayout* layoutOf(id<MTLTexture> texture)
@@ -40,9 +42,10 @@ NSUInteger allocationSize(const tex::TextureLayout& layout)
     return (layout.size_bytes() + 4095) & ~NSUInteger(4095);
 }
 
-id<MTLCommandBuffer> clearCommand(id<MTLCommandQueue> queue, id<MTLTexture> texture, bool commit = true)
+id<MTLCommandBuffer> clearCommand(id<MTLCommandQueue> queue, id<MTLTexture> texture, bool commit = true,
+                                  bool retained = true)
 {
-    auto command = [queue commandBuffer];
+    auto command = retained ? [queue commandBuffer] : [queue commandBufferWithUnretainedReferences];
     @autoreleasepool {
         auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = texture;
@@ -92,50 +95,148 @@ bool reuseAfterCommand(id<MTLDevice> device, MTLTextureDescriptor* desc, NSUInte
     }
 }
 
+void recordBoundPass(id<MTLCommandBuffer> command, id<MTLTexture> color,
+                     id<MTLTexture> sampled, id<MTLBuffer> vertices)
+{
+    @autoreleasepool {
+        auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = color;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        auto encoder = [command renderCommandEncoderWithDescriptor:pass];
+        [encoder setFragmentTexture:sampled atIndex:0];
+        [encoder setVertexBuffer:vertices offset:0 atIndex:0];
+        [encoder endEncoding];
+        // The command buffer, not a descriptor or encoder temporary, must own
+        // retained references after the application drops its objects.
+        pass.colorAttachments[0].texture = nil;
+        encoder = nil;
+    }
+}
+
 bool reuseWhileHeld(id<MTLDevice> device, MTLTextureDescriptor* desc, NSUInteger bytes)
 {
     @autoreleasepool {
-        id<MTLHeap> releasedHeap, aliasHeap;
-        id<MTLTexture> released, alias;
+        id<MTLHeap> attachmentHeap, sampledHeap, vertexHeap, aliasHeap;
+        id<MTLTexture> attachment, sampled, alias;
+        id<MTLBuffer> vertices;
         @autoreleasepool {
-            releasedHeap = dm13Fixture::heap(device, bytes, MTLStorageModePrivate, MTLHeapTypeAutomatic);
-            aliasHeap = dm13Fixture::heap(device, bytes, MTLStorageModePrivate, MTLHeapTypeAutomatic);
-            released = [releasedHeap newTextureWithDescriptor:desc];
+            attachmentHeap = heap(device, bytes, MTLStorageModePrivate, MTLHeapTypeAutomatic);
+            sampledHeap = heap(device, bytes, MTLStorageModePrivate, MTLHeapTypeAutomatic);
+            vertexHeap = heap(device, bytes, MTLStorageModePrivate, MTLHeapTypeAutomatic);
+            aliasHeap = heap(device, bytes, MTLStorageModePrivate, MTLHeapTypeAutomatic);
+            attachment = [attachmentHeap newTextureWithDescriptor:desc];
+            sampled = [sampledHeap newTextureWithDescriptor:desc];
             alias = [aliasHeap newTextureWithDescriptor:desc];
+            vertices = [vertexHeap newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
         }
-        require(releasedHeap && aliasHeap && released && alias, "allocate held-fence reuse textures");
+        require(attachmentHeap && sampledHeap && vertexHeap && aliasHeap && attachment && sampled && alias && vertices,
+                "allocate retained-reference heap fixtures");
         auto queue = [device newCommandQueue];
-        auto first = clearCommand(queue, released, false);
-        // One command buffer holds both heaps behind the same host fence.
-        @autoreleasepool {
-            auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-            pass.colorAttachments[0].texture = alias;
-            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-            auto encoder = [first renderCommandEncoderWithDescriptor:pass];
-            [encoder endEncoding];
-            pass.colorAttachments[0].texture = nil;
-            encoder = nil;
-        }
+        auto first = clearCommand(queue, attachment, false);
+        recordBoundPass(first, alias, sampled, vertices);
         [first commit];
         auto waiting = symbol<decltype(&piano_phase3_host_wait_for_fence)>("piano_phase3_host_wait_for_fence");
         auto releaseFence = symbol<decltype(&piano_phase3_host_release_fence)>("piano_phase3_host_release_fence");
         require(waiting() && first.status != MTLCommandBufferStatusCompleted,
-                "heap reuse command did not reach the held fence");
-        released = nil;
+                "retained-reference command did not reach the held fence");
+        attachment = nil;
+        sampled = nil;
+        vertices = nil;
         [alias makeAliasable];
-        id<MTLTexture> nextReleased = [releasedHeap newTextureWithDescriptor:desc];
+        id<MTLTexture> nextAttachment = [attachmentHeap newTextureWithDescriptor:desc];
+        id<MTLTexture> nextSampled = [sampledHeap newTextureWithDescriptor:desc];
+        id<MTLBuffer> nextVertices = [vertexHeap newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
         id<MTLTexture> nextAlias = [aliasHeap newTextureWithDescriptor:desc];
-        printf("heap-reuse heap=%lu release=release+alias timing=in_flight placed=%s/%s used=%lu/%lu command=%d\n",
-               (unsigned long)bytes, nextReleased ? "yes" : "no", nextAlias ? "yes" : "no",
-               (unsigned long)releasedHeap.usedSize, (unsigned long)aliasHeap.usedSize, int(first.status));
+        printf("retained-refs in_flight attachment=%d sampled=%d vertex=%d alias=%d used=%lu/%lu/%lu/%lu\n",
+               nextAttachment != nil, nextSampled != nil, nextVertices != nil, nextAlias != nil,
+               (unsigned long)attachmentHeap.usedSize, (unsigned long)sampledHeap.usedSize,
+               (unsigned long)vertexHeap.usedSize, (unsigned long)aliasHeap.usedSize);
+        // This require is the mutation: nextAttachment is non-nil on next.
+        require(!nextAttachment && !nextSampled && !nextVertices && nextAlias,
+                "retained command allowed heap range aliasing while its fence was held");
+
+        // An unretained command queued behind the held command cannot execute.
+        // Its attachment range is immediately reusable; the two binding rows
+        // record the pre-existing encoder-operation ownership as well.
+        id<MTLHeap> freeHeap = heap(device, bytes, MTLStorageModePrivate, MTLHeapTypeAutomatic);
+        id<MTLHeap> freeSampledHeap = heap(device, bytes, MTLStorageModePrivate, MTLHeapTypeAutomatic);
+        id<MTLHeap> freeVertexHeap = heap(device, bytes, MTLStorageModePrivate, MTLHeapTypeAutomatic);
+        id<MTLTexture> freeAttachment = [freeHeap newTextureWithDescriptor:desc];
+        id<MTLTexture> freeSampled = [freeSampledHeap newTextureWithDescriptor:desc];
+        id<MTLBuffer> freeVertices = [freeVertexHeap newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        auto second = clearCommand(queue, freeAttachment, false, false);
+        recordBoundPass(second, freeAttachment, freeSampled, freeVertices);
+        [second commit];
+        freeAttachment = nil;
+        freeSampled = nil;
+        freeVertices = nil;
+        id<MTLTexture> freeNext = [freeHeap newTextureWithDescriptor:desc];
+        id<MTLTexture> freeNextSampled = [freeSampledHeap newTextureWithDescriptor:desc];
+        id<MTLBuffer> freeNextVertices = [freeVertexHeap newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        printf("unretained-refs pending attachment=%d sampled=%d vertex=%d\n",
+               freeNext != nil, freeNextSampled != nil, freeNextVertices != nil);
+        require(freeNext != nil, "unretained command unexpectedly retained its attachment");
+
         releaseFence();
         [first waitUntilCompleted];
-        require(first.status == MTLCommandBufferStatusCompleted && !first.error,
-                "held heap backing did not survive resource release and reuse");
+        [second waitUntilCompleted];
+        require(first.status == MTLCommandBufferStatusCompleted && !first.error &&
+                second.status == MTLCommandBufferStatusCompleted && !second.error,
+                "retained-reference commands failed after the fence release");
+
+        id<MTLTexture> afterAttachment = [attachmentHeap newTextureWithDescriptor:desc];
+        id<MTLTexture> afterSampled = [sampledHeap newTextureWithDescriptor:desc];
+        id<MTLBuffer> afterVertices = [vertexHeap newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
         const auto need = [device heapTextureSizeAndAlignWithDescriptor:desc].size;
-        return nextReleased != nil && nextAlias != nil &&
-               releasedHeap.usedSize == need && aliasHeap.usedSize == need;
+        printf("retained-refs completed attachment=%d sampled=%d vertex=%d used=%lu/%lu/%lu/%lu\n",
+               afterAttachment != nil, afterSampled != nil, afterVertices != nil,
+               (unsigned long)attachmentHeap.usedSize, (unsigned long)sampledHeap.usedSize,
+               (unsigned long)vertexHeap.usedSize, (unsigned long)aliasHeap.usedSize);
+        return afterAttachment && afterSampled && afterVertices && freeNextSampled && freeNextVertices &&
+               attachmentHeap.usedSize == need && sampledHeap.usedSize == need &&
+               vertexHeap.usedSize == bytes && aliasHeap.usedSize == need;
+    }
+}
+
+void bindCost(id<MTLDevice> device, MTLTextureDescriptor* colorDesc, const char* shaderPath)
+{
+    @autoreleasepool {
+        NSError* error = nil;
+        auto shaders = [device newLibraryWithFile:[NSString stringWithUTF8String:shaderPath] error:&error];
+        require(shaders != nil, "load the draw-heavy timing shaders");
+        auto pipeline = renderPipeline(device, shaders, MTLPixelFormatBGRA8Unorm, false, false, false);
+        auto* sampledDesc = descriptor(MTLPixelFormatBGRA8Unorm, 64, 64, MTLStorageModePrivate, false);
+        id<MTLTexture> color = [device newTextureWithDescriptor:colorDesc];
+        id<MTLTexture> sampled = [device newTextureWithDescriptor:sampledDesc];
+        id<MTLBuffer> vertices = [device newBufferWithLength:256 options:MTLResourceStorageModePrivate];
+        auto queue = [device newCommandQueue];
+        auto command = [queue commandBuffer];
+        auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = color;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        auto encoder = [command renderCommandEncoderWithDescriptor:pass];
+        [encoder setRenderPipelineState:pipeline];
+        constexpr unsigned draws = 4096;
+        const auto begin = mach_absolute_time();
+        for (unsigned i = 0; i < draws; ++i) {
+            [encoder setVertexBuffer:vertices offset:0 atIndex:0];
+            [encoder setFragmentTexture:sampled atIndex:0];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        const auto end = mach_absolute_time();
+        [encoder endEncoding];
+        [command commit];
+        [command waitUntilCompleted];
+        require(command.status == MTLCommandBufferStatusCompleted && !command.error,
+                "draw-heavy retained-reference timing command failed");
+        mach_timebase_info_data_t timebase{};
+        mach_timebase_info(&timebase);
+        const double ns = double(end - begin) * timebase.numer / timebase.denom;
+        printf("bind-cost draws=%u binds=%u ns_per_bind=%.2f\n", draws, draws * 2, ns / (draws * 2));
+        pass.colorAttachments[0].texture = nil;
+        encoder = nil;
     }
 }
 
@@ -178,7 +279,10 @@ static void dm13(id<MTLDevice> device, char** argv)
         }
     }
     unsigned reuseFailures = 0;
-    if (std::string_view(argv[5]).ends_with("+hold")) {
+    const bool held = std::string_view(argv[5]).ends_with("+hold");
+    if (!held)
+        bindCost(device, login, argv[2]);
+    if (held) {
         // The host's held-fence gate is once per process. One command covers
         // ordinary release and makeAliasable on the pad's exact heap size.
         reuseFailures += !reuseWhileHeld(device, login, 28311552);
@@ -188,8 +292,8 @@ static void dm13(id<MTLDevice> device, char** argv)
                 for (bool afterWait : {false, true})
                     reuseFailures += !reuseAfterCommand(device, login, bytes, alias, afterWait);
     }
-    require(reuseFailures == 0, "released heap texture range was not immediately reusable");
-    puts("Heap fullscreen release/alias reuse passed after commit, completion and in flight");
+    require(reuseFailures == 0, "retained heap range lifetime or post-completion reuse failed");
+    puts("Heap retained/unretained references and release/alias reuse passed");
 
     const std::array<MTLPixelFormat, 3> formats{
         MTLPixelFormatBGRA8Unorm, MTLPixelFormatRGBA16Float, MTLPixelFormatR8Unorm,
