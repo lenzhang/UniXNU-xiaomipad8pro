@@ -57,6 +57,35 @@ static void swizzleDraws(Class ec) {
     }
 }
 
+// Swap-sync per-frame GPU timing capture (only installed when WSDRAG_SWAP_SYNC=1).
+static std::mutex gSwapSyncCBMutex;
+static __unsafe_unretained id gSwapSyncQueue = nil;
+static bool gSwapSyncCapture = false;
+static std::vector<id<MTLCommandBuffer>> gSwapSyncFrameCBs;
+static IMP gOrigQueueCB[3];
+static id recordSwapSyncCB(id self, id cb) {
+    if (cb && self == gSwapSyncQueue) {
+        std::lock_guard<std::mutex> lock(gSwapSyncCBMutex);
+        if (gSwapSyncCapture) gSwapSyncFrameCBs.push_back((id<MTLCommandBuffer>)cb);
+    }
+    return cb;
+}
+static id swizCB0(id s, SEL c) { return recordSwapSyncCB(s, ((id (*)(id, SEL))gOrigQueueCB[0])(s, c)); }
+static id swizCB1(id s, SEL c) { return recordSwapSyncCB(s, ((id (*)(id, SEL))gOrigQueueCB[1])(s, c)); }
+static id swizCB2(id s, SEL c, id d) { return recordSwapSyncCB(s, ((id (*)(id, SEL, id))gOrigQueueCB[2])(s, c, d)); }
+static void swizzleQueueCommandBuffers(Class qc, id queue) {
+    gSwapSyncQueue = queue;
+    struct { SEL s; IMP f; } m[3] = {
+        {@selector(commandBuffer), (IMP)swizCB0},
+        {@selector(commandBufferWithUnretainedReferences), (IMP)swizCB1},
+        {@selector(commandBufferWithDescriptor:), (IMP)swizCB2},
+    };
+    for (int i = 0; i < 3; i++) {
+        Method me = class_getInstanceMethod(qc, m[i].s);
+        if (me) gOrigQueueCB[i] = method_setImplementation(me, m[i].f);
+    }
+}
+
 
 // ---- census (WSDRAG_CENSUS=1): every Metal call Core Animation makes through the queue it was given, with the state it asks for.
 // The queue handed to CARenderer is a forwarding proxy; so are the device, command buffers and encoders it hands out (never
@@ -919,6 +948,8 @@ int main(int argc, char **argv) {
         [CATransaction commit];
         [CATransaction flush];
 
+        const bool swapSync = getenv("WSDRAG_SWAP_SYNC") && !strcmp(getenv("WSDRAG_SWAP_SYNC"), "1");
+        if (swapSync) swizzleQueueCommandBuffers(object_getClass(q), q);
         const bool census = getenv("WSDRAG_CENSUS") && atoi(getenv("WSDRAG_CENSUS")) > 0;
         if (census) censusDiscover(device, q, target);
         CARenderer *r = [CARenderer rendererWithMTLTexture:target options:@{kCARendererMetalCommandQueue: q}];
@@ -935,6 +966,8 @@ int main(int argc, char **argv) {
         CATextLayer *edit = partial ? firstTextLayer(front) : nil;
         if (partial && !edit) { puts("FAIL: partial has no text layer to change"); return 1; }
         std::vector<double> wall_ms;
+        std::vector<double> swap_wait_ms;
+        std::vector<double> swap_gpu_ms;
         std::vector<uint64_t> draws;
         std::map<std::string, double> th0;
         double cpuStart = 0, tStart = 0;
@@ -942,9 +975,9 @@ int main(int argc, char **argv) {
         const bool poisonCheck =
             (getenv("PIANO_DIRECT_HEAP_POISON_ON_FREE") && !strcmp(getenv("PIANO_DIRECT_HEAP_POISON_ON_FREE"), "1")) ||
             (getenv("WSDRAG_POISON_CHECK") && !strcmp(getenv("WSDRAG_POISON_CHECK"), "1"));
-        const bool swapSync = getenv("WSDRAG_SWAP_SYNC") && !strcmp(getenv("WSDRAG_SWAP_SYNC"), "1");
         id<MTLSharedEvent> wsEvent = swapSync ? [device newSharedEvent] : nil;
         uint64_t poisonPixels = 0, unsubmittedFrames = 0, unsubmittedRenders = 0, swapSyncTotalRenders = 0;
+        size_t swapSyncTotalCBs = 0;
         printf("startup_ms=%.1f startup_cpu_ms=%.1f\n", nowMs() - t0, processCpuMs() - c0);
         for (int f = 0; f < warm + frames; f++) {
             if (f == warm) { th0 = threadCpu(); cpuStart = processCpuMs(); tStart = nowMs(); }
@@ -968,12 +1001,21 @@ int main(int argc, char **argv) {
                 [CATransaction flush];
                 damage = [edit convertRect:edit.bounds toLayer:root];   // the changed region alone
             }
+            if (swapSync) {
+                std::lock_guard<std::mutex> lock(gSwapSyncCBMutex);
+                gSwapSyncFrameCBs.clear();
+                gSwapSyncCapture = true;
+            }
             [r beginFrameAtTime:CACurrentMediaTime() timeStamp:nullptr];
             [r addUpdateRect:damage];
             [r render];
             [r endFrame];
             id<MTLCommandBuffer> cb = [q commandBuffer];
             if (swapSync) {
+                {
+                    std::lock_guard<std::mutex> lock(gSwapSyncCBMutex);
+                    gSwapSyncCapture = false;
+                }
                 // WindowServer's MetalContext::Flush -> IOMFB::swap_submit contract:
                 // wait on the prior frame's satisfied timeline event, encode the flush pass into the swap target,
                 // signal this frame's event, and call commitAndWaitUntilSubmitted. When it returns, every GPU render
@@ -989,13 +1031,32 @@ int main(int argc, char **argv) {
                 [fe endEncoding];
                 if (wsEvent)
                     [cb encodeSignalEvent:wsEvent value:(uint64_t)(f + 1)];
+                const double waitStartMs = nowMs();
                 const BOOL submitted = ((BOOL (*)(id, SEL))objc_msgSend)(cb, sel_registerName("commitAndWaitUntilSubmitted"));
+                const double submitWaitMs = nowMs() - waitStartMs;
                 DirectHostStats atSwapStats{};
                 const bool haveStats = readHostStats(&atSwapStats);
                 const uint64_t eventAtSwap = wsEvent ? wsEvent.signaledValue : 0;
                 [cb waitUntilCompleted];
                 DirectHostStats afterStats{};
                 if (haveStats) readHostStats(&afterStats);
+                double frameGpuMs = 0.0;
+                size_t frameCBs = 0;
+                {
+                    std::lock_guard<std::mutex> lock(gSwapSyncCBMutex);
+                    for (id<MTLCommandBuffer> b : gSwapSyncFrameCBs) {
+                        if (b.status == MTLCommandBufferStatusCompleted && b.GPUEndTime > b.GPUStartTime) {
+                            frameGpuMs += (b.GPUEndTime - b.GPUStartTime) * 1000.0;
+                            ++frameCBs;
+                        }
+                    }
+                    gSwapSyncFrameCBs.clear();
+                }
+                if (f >= warm) {
+                    swap_wait_ms.push_back(submitWaitMs);
+                    swap_gpu_ms.push_back(frameGpuMs);
+                    swapSyncTotalCBs += frameCBs;
+                }
                 const uint32_t frameRenders = afterStats.renders - beforeStats.renders;
                 const uint32_t submittedAtSwap = atSwapStats.renders - beforeStats.renders;
                 swapSyncTotalRenders += frameRenders;
@@ -1074,10 +1135,24 @@ int main(int argc, char **argv) {
                 failed = true;
             }
         }
-        if (swapSync)
+        if (swapSync) {
+            auto sortedPct = [](std::vector<double> v, double p) {
+                if (v.empty()) return 0.0;
+                std::sort(v.begin(), v.end());
+                return v[std::min(v.size() - 1, (size_t)(p * v.size()))];
+            };
+            auto sortedMax = [](const std::vector<double> &v) {
+                return v.empty() ? 0.0 : *std::max_element(v.begin(), v.end());
+            };
             printf("swap_sync=1 unsubmitted_frames=%llu unsubmitted_renders=%llu total_renders=%llu\n",
                    (unsigned long long)unsubmittedFrames, (unsigned long long)unsubmittedRenders,
                    (unsigned long long)swapSyncTotalRenders);
+            printf("swap_sync_wait submit_wait_ms_p50=%.3f submit_wait_ms_p95=%.3f submit_wait_ms_max=%.3f "
+                   "gpu_ms_p50=%.3f gpu_ms_p95=%.3f gpu_ms_max=%.3f measured_frames=%zu avg_cbs=%.1f\n",
+                   sortedPct(swap_wait_ms, 0.50), sortedPct(swap_wait_ms, 0.95), sortedMax(swap_wait_ms),
+                   sortedPct(swap_gpu_ms, 0.50), sortedPct(swap_gpu_ms, 0.95), sortedMax(swap_gpu_ms),
+                   swap_wait_ms.size(), swap_wait_ms.empty() ? 0.0 : (double)swapSyncTotalCBs / swap_wait_ms.size());
+        }
         const double span = nowMs() - tStart, cpu = processCpuMs() - cpuStart;
         std::map<std::string, double> th1 = threadCpu();
         std::vector<double> s = wall_ms;
@@ -1097,6 +1172,7 @@ int main(int argc, char **argv) {
         for (auto &p : per) printf("thread_cpu_ms_per_frame %.3f %s\n", p.first, p.second.c_str());
         if (census) printCensus();
         if (getenv("WSDRAG_DEVICE_BUNDLE")) printHostStats();
+        if (swapSync) fflush(stdout);
         CFRelease(surface);
         return failed ? 1 : 0;
     }

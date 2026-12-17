@@ -183,6 +183,7 @@ for variant; do
     caerr=$(sed -n 's/^census \([0-9]*\) ca-command-buffer-error.*/\1/p' "$log" | awk '{s+=$1} END {print s+0}')
     poison_pixels=$(sed -n 's/^poison_check=1 poison_pixels=\([0-9]*\).*/\1/p' "$log" | tail -1)
     swap_sync_unsubmitted=$(sed -n 's/^swap_sync=1 unsubmitted_frames=\([0-9]*\).*/\1/p' "$log" | tail -1)
+    swap_sync_wait=$(sed -n 's/^swap_sync_wait //p' "$log" | tail -1)
     status=$(sed -n 's/^frames=.* status=\([A-Z]*\).*/\1/p' "$log" | tail -1)
     if [ "$variant" = selectors ]; then
         missing=$(sed -n 's/^selectors rows=.* missing=\([0-9]*\).*/\1/p' "$log")
@@ -213,13 +214,16 @@ for variant; do
         elif [ "${fbf_draws:-0}" = 0 ]; then reason="no FBF corner/avatar mask draws reached DirectRenderEngine (fbf-desc count=0)"
         fi
     fi
+    if [ "$variant" = swap-sync ] && [ -z "$reason" ] && [ -z "$swap_sync_wait" ]; then
+        reason="missing swap_sync_wait timing summary"
+    fi
     pipelines=$(grep -c '^census [0-9]* pipeline ' "$log")
     # The distinct Metal function names Core Animation used: vertex/fragment names from its pipeline descriptors,
     # functions it loaded by name, and compute functions — so the REAs can see which shaders each primitive hits.
     fns=$( { sed -n 's/^census [0-9]* pipeline vs=\([^ ]*\) fs=\([^ ]*\).*/\1\n\2/p' "$log";
              sed -n 's/^census [0-9]* function [^ ]* \(.*\)/\1/p' "$log";
              sed -n 's/^census [0-9]* compute-pipeline \(.*\)/\1/p' "$log"; } | sort -u | grep -c . )
-    echo "$variant: rc=$rc unsupported=$unsupported command_buffer_errors=${cberr:-?} pipeline_errors=${plerr:-?} ca_errors=$caerr engine_draws=${draws:-0} pipelines=$pipelines metal_functions=$fns ${poison_pixels:+poison_pixels=$poison_pixels }${reason:+FAIL $reason}"
+    echo "$variant: rc=$rc unsupported=$unsupported command_buffer_errors=${cberr:-?} pipeline_errors=${plerr:-?} ca_errors=$caerr engine_draws=${draws:-0} pipelines=$pipelines metal_functions=$fns ${poison_pixels:+poison_pixels=$poison_pixels }${swap_sync_wait:+$swap_sync_wait }${reason:+FAIL $reason}"
     echo "formats-unsupported:$formats"
     echo "iosurface-formats-refused:$iosurface_formats"
     [ -z "$reason" ] || [ -n "$first_fail" ] || first_fail="$variant: $reason"
