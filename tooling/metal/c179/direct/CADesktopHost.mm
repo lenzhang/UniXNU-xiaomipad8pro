@@ -38,6 +38,8 @@
 #include <vector>
 #include <algorithm>
 
+#include "CAGlassTextScene.inc"
+
 static std::atomic<uint64_t> gDraws{0};
 static IMP gOrig[4];
 static void cnt0(id s, SEL c, MTLPrimitiveType t, NSUInteger a, NSUInteger b) { gDraws++; ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger))gOrig[0])(s, c, t, a, b); }
@@ -1039,6 +1041,11 @@ int main(int argc, char **argv) {
         addShapeMask(root, W, H);
         addShadow(root, W, H);
         addBlur(root, W, H);
+        const char *glassText = getenv("WSDRAG_GLASS_TEXT");
+        if (glassText) {
+            clockAddScene(root, @(glassText), getenv("WSDRAG_GLASS_TEXT_OUT") ? @(getenv("WSDRAG_GLASS_TEXT_OUT")) : nil);
+            [wins removeAllObjects];
+        }
         if (shapeMask) {
             // Keep a small unobstructed moving layer off to the side so CARenderer renders every frame
             // without moving or covering the rounded window, circle avatar, or password pill.
@@ -1081,6 +1088,7 @@ int main(int argc, char **argv) {
         // changed text sublayer covers (CARenderer's update rect) — the partial-redraw path the pad loses content on.
         const bool partial = getenv("WSDRAG_PARTIAL") != nullptr;
         bool moving = !getenv("WSDRAG_STATIC");
+        if (glassText) moving = false;
         if (partial) moving = false;
         CATextLayer *edit = partial ? firstTextLayer(front) : nil;
         if (partial && !edit) { puts("FAIL: partial has no text layer to change"); return 1; }
@@ -1325,6 +1333,16 @@ int main(int argc, char **argv) {
                            (unsigned long long)fbf.fbf_draws, (unsigned long long)fbf.full_wait_sets);
                     failed = true;
                 }
+            }
+        }
+        if (glassText && getenv("WSDRAG_GLASS_TEXT_OUT")) {
+            // DirectRenderMock does not execute shaders: never export it as a pixel result.
+            if (getenv("WSDRAG_DEVICE_BUNDLE")) {
+                puts("FAIL: mock glass text output has no pixel oracle");
+                failed = true;
+            } else if (!clockExportSurface(surface, @(getenv("WSDRAG_GLASS_TEXT_OUT")))) {
+                puts("FAIL: glass text export");
+                failed = true;
             }
         }
         fflush(stdout);

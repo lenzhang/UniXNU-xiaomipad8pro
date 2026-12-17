@@ -36,6 +36,7 @@
 #include <string>
 #include <map>
 #include <type_traits>
+#include "../c179/direct/CAGlassTextScene.inc"
 
 using Open = id (*)(const char *, const char *, uint64_t, void (*)(const char *, const char *));
 static void missing(const char *cls, const char *selector) { fprintf(stderr, "MISSING %s %s\n", cls, selector); }
@@ -538,6 +539,9 @@ int main(int argc, char **argv)
                 st.lineWidth = 6;
                 [root addSublayer:st];
             }
+            if (getenv("CA_GLASS_TEXT"))
+                clockAddScene(root, @(getenv("CA_GLASS_TEXT")),
+                              getenv("CA_GLASS_TEXT_OUT") ? @(getenv("CA_GLASS_TEXT_OUT")) : nil);
             [CATransaction commit];
             [CATransaction flush];
             CARenderer *r = [CARenderer rendererWithMTLTexture:target options:@{kCARendererMetalCommandQueue: q}];
@@ -561,6 +565,8 @@ int main(int argc, char **argv)
                 return 1;
             }
             fprintf(stderr, "passes %u draws %u barriers %u\n", gPasses, gDraws, gBarriers);
+            if (system && getenv("CA_GLASS_TEXT_OUT") &&
+                !clockExportSurface(surface.get(), @(getenv("CA_GLASS_TEXT_OUT")))) return 1;
             if (system && !writePNG(surface.get(), argv[4])) { fputs("FAIL: PNG export\n", stderr); return 1; }
             return 0;
         }
