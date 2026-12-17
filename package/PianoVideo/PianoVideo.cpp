@@ -1162,8 +1162,7 @@ struct KernelHw {
   void allocPixelTable(Dma &d)
   {
     const uint64_t bytes = tableBytes(vsmmu::kPixelTablePages);
-    // PIANOMEM-CONTIG: the SMMU walks the pixel-bank page table by physical address (16 KiB-aligned contiguous pages).
-    auto *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+    auto *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,  // PIANOMEM-CONTIG: the SMMU walks the pixel-bank page table by physical address (16 KiB-aligned contiguous pages).
         IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), bytes, 0x0000000fffffc000ull);
     if (memory && memory->prepare() == kIOReturnSuccess) {
       IOByteCount segment = 0;

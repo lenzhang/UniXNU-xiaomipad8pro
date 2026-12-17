@@ -482,8 +482,7 @@ void shareGlobalSync() {
         say("global-sync: reservation unavailable (%s)", why ? why : "unknown");
         return;
     }
-    // PIANOMEM-CONTIG: QTEE SCM PIANO_CDSP_SHARE_FID reads the PianoCdspShare argument block by a single physical address.
-    auto *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+    auto *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(  // PIANOMEM-CONTIG: QTEE SCM PIANO_CDSP_SHARE_FID reads the PianoCdspShare argument block by a single physical address.
         kernel_task, IOOptionBits(kIODirectionInOut) | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone | kIOMapWriteCombineCache,
         sizeof(PianoCdspShare), 0xfffffffffffff000ull);
     if (!memory || memory->prepare() != kIOReturnSuccess) {
@@ -546,8 +545,7 @@ int openImage(Image &image, const char *path) {
 }
 int prepareMetadata(Image &image, uint64_t *phys) {
     const uint64_t bytes = qcom_mdt_metadata_size(&image.mdt);
-    // PIANOMEM-CONTIG: QTEE PAS init_image reads the MDT ELF and hash metadata by a single physical address.
-    image.meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+    image.meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(  // PIANOMEM-CONTIG: QTEE PAS init_image reads the MDT ELF and hash metadata by a single physical address.
         kernel_task, IOOptionBits(kIODirectionInOut) | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone | kIOMapWriteCombineCache,
         bytes, 0xfffffffffffff000ull);
     if (!image.meta || image.meta->prepare() != kIOReturnSuccess) return -12;
