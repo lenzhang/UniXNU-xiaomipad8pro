@@ -7,7 +7,10 @@
 #include "DirectRenderEngine.hpp"
 #include "DirectRenderTransport.hpp"
 #include "DirectRenderMock.hpp"
+#include "../pm4.hpp"
+#include "../RegisterPack.hpp"
 #include "../tex/DirectTextureIO.hpp"
+#include "adreno_pm4.xml.h"
 #include "fd6_hw.h"
 #include "a8xx_descriptors.xml.h"
 
@@ -24,6 +27,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <thread>
 #include <unistd.h>
@@ -907,4 +911,738 @@ void async_retire_verifier(std::span<const uint8_t> library)
 
     std::cout << "Async retire verifier: clean 4-deep pipeline, 5 post-submit mutation classes, "
                  "and concurrent held-fence encode all verified\n";
+}
+
+namespace {
+
+struct DrawIbMetrics {
+    size_t words = 0;
+    size_t draws = 0;
+    size_t wfi = 0;
+    size_t wfi_after_draw = 0;
+    size_t load_state6 = 0;
+    size_t wfi_before_load_state6 = 0;
+    size_t const_config_writes = 0;
+    size_t vs_const_config_writes = 0;
+    size_t ps_const_config_writes = 0;
+    size_t wfi_before_const_config = 0;
+    uint32_t vs_constlen_sum = 0;
+    uint32_t ps_constlen_sum = 0;
+    size_t gras_sc_cntl_writes = 0;
+    size_t vs_early_on = 0, vs_early_off = 0;
+    size_t ps_early_on = 0, ps_early_off = 0;
+    size_t vs_merged_on = 0, vs_merged_off = 0;
+    size_t ps_merged_on = 0, ps_merged_off = 0;
+};
+
+DrawIbMetrics inspect_draw_ib(std::span<const uint32_t> words)
+{
+    DrawIbMetrics m{};
+    m.words = words.size();
+    const uint32_t vs_cc = SP_VS_CONST_CONFIG(A8XX).reg;
+    const uint32_t hs_cc = SP_HS_CONST_CONFIG(A8XX).reg;
+    const uint32_t ds_cc = SP_DS_CONST_CONFIG(A8XX).reg;
+    const uint32_t gs_cc = SP_GS_CONST_CONFIG(A8XX).reg;
+    const uint32_t ps_cc = SP_PS_CONST_CONFIG(A8XX).reg;
+    const uint32_t gras_sc = GRAS_SC_CNTL(A8XX).reg;
+    auto is_const_cfg = [&](uint32_t r) {
+        return r == vs_cc || r == hs_cc || r == ds_cc || r == gs_cc || r == ps_cc;
+    };
+
+    bool prev_was_wfi = false;
+    bool prev_was_draw = false;
+    auto rest = words;
+    piano::a830::detail::Packet pkt{};
+    while (!rest.empty()) {
+        require(piano::a830::detail::read_packet(rest, pkt), "valid PM4 packet in draw IB");
+        const bool is_wfi = !pkt.register_write && pkt.id == CP_WAIT_FOR_IDLE;
+        const bool is_draw = !pkt.register_write &&
+            (pkt.id == CP_DRAW_INDX_OFFSET || pkt.id == CP_DRAW_INDIRECT ||
+             pkt.id == CP_DRAW_INDX_INDIRECT);
+        const bool is_load6 = !pkt.register_write &&
+            (pkt.id == CP_LOAD_STATE6_GEOM || pkt.id == CP_LOAD_STATE6_FRAG);
+
+        if (is_wfi) {
+            ++m.wfi;
+            if (prev_was_draw)
+                ++m.wfi_after_draw;
+        }
+        if (is_draw)
+            ++m.draws;
+        if (is_load6) {
+            ++m.load_state6;
+            if (prev_was_wfi)
+                ++m.wfi_before_load_state6;
+        }
+        if (pkt.register_write) {
+            bool block_has_cc = false;
+            for (size_t i = 0; i < pkt.payload.size(); ++i) {
+                const uint32_t reg = pkt.id + uint32_t(i);
+                const uint32_t val = pkt.payload[i];
+                if (is_const_cfg(reg)) {
+                    ++m.const_config_writes;
+                    block_has_cc = true;
+                }
+                if (reg == vs_cc) {
+                    ++m.vs_const_config_writes;
+                    m.vs_constlen_sum += (val & 0xffu) << 2;
+                }
+                if (reg == ps_cc) {
+                    ++m.ps_const_config_writes;
+                    m.ps_constlen_sum += (val & 0xffu) << 2;
+                }
+                if (reg == gras_sc)
+                    ++m.gras_sc_cntl_writes;
+                if (reg == REG_A6XX_SP_VS_CNTL_0) {
+                    if (val & A6XX_SP_VS_CNTL_0_EARLYPREAMBLE) ++m.vs_early_on;
+                    else ++m.vs_early_off;
+                    if (val & A6XX_SP_VS_CNTL_0_MERGEDREGS) ++m.vs_merged_on;
+                    else ++m.vs_merged_off;
+                }
+                if (reg == REG_A6XX_SP_PS_CNTL_0) {
+                    if (val & A6XX_SP_PS_CNTL_0_EARLYPREAMBLE) ++m.ps_early_on;
+                    else ++m.ps_early_off;
+                    if (val & A6XX_SP_PS_CNTL_0_MERGEDREGS) ++m.ps_merged_on;
+                    else ++m.ps_merged_off;
+                }
+            }
+            if (block_has_cc && prev_was_wfi)
+                ++m.wfi_before_const_config;
+        }
+        prev_was_wfi = is_wfi;
+        prev_was_draw = is_draw;
+    }
+    return m;
+}
+
+std::vector<std::byte> reconstruct_hex_rows(const std::vector<std::string>& lines, std::string_view key_prefix)
+{
+    std::vector<std::byte> out;
+    size_t expected_offset = 0;
+    for (const auto& line : lines) {
+        if (!line.starts_with(key_prefix))
+            continue;
+        const auto off_pos = line.find(" offset=");
+        const auto hex_pos = line.find(" hex=");
+        if (off_pos == std::string::npos || hex_pos == std::string::npos)
+            continue;
+        const size_t offset = std::stoull(line.substr(off_pos + 8, hex_pos - (off_pos + 8)));
+        require(offset == expected_offset, "contiguous trace_bytes offsets");
+        const std::string_view hex = std::string_view(line).substr(hex_pos + 5);
+        require(hex.size() % 2 == 0, "even hex row length");
+        auto nibble = [](char c) -> unsigned {
+            if (c >= '0' && c <= '9') return unsigned(c - '0');
+            if (c >= 'a' && c <= 'f') return unsigned(c - 'a' + 10);
+            if (c >= 'A' && c <= 'F') return unsigned(c - 'A' + 10);
+            throw std::runtime_error("invalid hex character in trace_bytes row");
+        };
+        for (size_t i = 0; i < hex.size(); i += 2)
+            out.push_back(std::byte((nibble(hex[i]) << 4) | nibble(hex[i + 1])));
+        expected_offset = out.size();
+    }
+    return out;
+}
+
+} // namespace
+
+void brsp_live_ablation(std::span<const uint8_t> library)
+{
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("piano-brsp-live-ablation-" + std::to_string(getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto cache_dir = dir / "shader-cache";
+    require(::mkdir(cache_dir.c_str(), 0700) == 0, "create private shader cache dir");
+    struct EnvGuard {
+        std::optional<std::string> prev;
+        explicit EnvGuard(const char* val)
+        {
+            if (const char* cur = std::getenv("PIANO_DIRECT_RENDER_CACHE_DIR"))
+                prev = cur;
+            setenv("PIANO_DIRECT_RENDER_CACHE_DIR", val, 1);
+        }
+        ~EnvGuard()
+        {
+            if (prev) setenv("PIANO_DIRECT_RENDER_CACHE_DIR", prev->c_str(), 1);
+            else unsetenv("PIANO_DIRECT_RENDER_CACHE_DIR");
+        }
+    } cache_env(cache_dir.c_str());
+    const auto trigger = dir / "trigger";
+    const auto out = dir / "out.txt";
+
+    auto set_trigger = [&](std::string_view contents, long bump_sec) {
+        touch_trigger(trigger, contents);
+        const timeval tv[2] = {{bump_sec, 0}, {bump_sec, 0}};
+        require(utimes(trigger.c_str(), tv) == 0, "set trigger mtime");
+    };
+
+    // 1. Pre-create all pipelines BEFORE any trigger exists (WindowServer boot state).
+    TraceFixture f(library, false);
+    auto clock = std::make_shared<FakeClock>();
+    f.engine.trace().set_trigger_path(trigger);
+    f.engine.trace().set_output_path(out);
+    f.engine.trace().set_clock([clock] { return (*clock)(); });
+
+    const auto pipe_tex = f.program("quad_vs", "textured_fs");
+    const auto pipe_fbf = f.program("quad_vs", "fbf_textured_fs");
+    const auto pipe_flat = f.program("quad_vs", "flat_fs");
+    auto depth_desc = pipeline(library, "quad_vs", "flat_fs", rop::PixelFormat::BGRA8Unorm);
+    depth_desc.formats.depth_format = uint32_t(rop::PixelFormat::Depth32Float);
+    const auto pipe_depth = f.engine.create_render_pipeline(depth_desc);
+    const auto vs_offset = buffer(f.engine, std::array{0.f, 0.f, 0.f, 0.f});
+    const auto fs_tint = buffer(f.engine, std::array{1.f, 1.f, 1.f, 0.5f});
+    const auto tex_layout = tex::TextureLayout::create({.width = 16, .height = 4});
+    const auto tex_pixels = f.engine.allocate(tex_layout.size_bytes());
+    std::memset(tex_pixels.contents().data(), 0x7f, tex_pixels.size());
+    const auto depth_color_bo = f.engine.allocate(4096 * 768);
+    const auto depth_layout = tex::TextureLayout::create(
+        {.format = tex::Format::depth32_float, .mode = tex::LayoutMode::tiled, .width = 1024, .height = 768});
+    const auto depth_bo = f.engine.allocate(depth_layout.size_bytes());
+
+    auto encode_multi = [&]() {
+        RenderPass pass{.width = 64, .height = 32, .latency_sensitive = true};
+        pass.colors[0] = color(f.output.buffer, f.output.pitch);
+        RenderEncoder enc(pass);
+        const auto add_draw = [&](const RenderPipeline& p) {
+            enc.set_pipeline(p);
+            enc.vertex().buffers[0] = {f.vertices};
+            enc.vertex().buffers[1] = {vs_offset};
+            enc.fragment().textures[0] = SampledTexture{{tex_pixels}, tex_layout, {}};
+            enc.fragment().samplers[0] = tex::SamplerSpec{};
+            enc.fragment().buffers[4] = {fs_tint};
+            enc.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+        };
+        add_draw(pipe_tex);
+        add_draw(pipe_fbf);
+        add_draw(pipe_tex);
+        return f.engine.encode(enc);
+    };
+
+    auto encode_depth = [&]() {
+        RenderPass pass{.width = 1024, .height = 768, .latency_sensitive = false};
+        pass.colors[0] = color(depth_color_bo, 4096);
+        pass.depth = Attachment{
+            .format = rop::PixelFormat::Depth32Float,
+            .load = tiler::LoadAction::Clear,
+            .store = tiler::StoreAction::Store,
+            .backing = {.storage = {depth_bo}, .row_pitch = depth_layout.mips()[0].row_pitch, .tiled = true},
+        };
+        RenderEncoder enc(pass);
+        enc.set_pipeline(pipe_depth);
+        enc.vertex().buffers[0] = {f.vertices};
+        enc.vertex().buffers[1] = {vs_offset};
+        enc.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+        enc.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+        return f.engine.encode(enc);
+    };
+
+    // Baseline with no trigger file.
+    std::filesystem::remove(trigger);
+    const auto base_multi = encode_multi();
+    f.submit(base_multi);
+    const auto base_depth = encode_depth();
+    f.submit(base_depth);
+    require(f.engine.trace().ablate_mask() == PIANO_BRSP_ABLATE_NONE &&
+            !f.engine.trace().split() && f.engine.trace().captures() == 0,
+            "absent trigger leaves ablation, split, and captures inactive");
+    const auto base_m = inspect_draw_ib(base_multi.streams().front().rendering);
+    require(base_m.draws == 3, "multi-draw baseline has 3 draws");
+    require(base_m.vs_early_on > 0 && base_m.ps_early_on > 0,
+            "baseline VS and PS enable EARLYPREAMBLE");
+    require(base_m.vs_merged_on > 0 && base_m.vs_merged_off == 0 &&
+            base_m.ps_merged_on > 0 && base_m.ps_merged_off == 0,
+            "baseline VS and PS enable MERGEDREGS");
+    require(base_depth.streams().front().mode == Mode::Gmem &&
+            !base_depth.streams().front().binning.empty(),
+            "depth pass runs in GMEM with binning at baseline");
+
+    long mtime = 1700001000;
+    auto activate = [&](std::string_view spec, uint32_t expected_mask) {
+        set_trigger(spec, ++mtime);
+        f.submit(encode_multi()); // detecting submit arms the live switch
+        require(f.engine.trace().ablate_mask() == expected_mask,
+                std::string("live ablate mask armed for ") + std::string(spec));
+    };
+
+    // Letter A: early preamble disabled for all graphics variants, on-demand cache entry.
+    {
+        const auto comps_before = f.engine.cache_stats().compilations;
+        activate("ablate=A\n", PIANO_BRSP_ABLATE_A);
+        const auto cmd_a1 = encode_multi();
+        const auto comps_after_first = f.engine.cache_stats().compilations;
+        require(comps_after_first > comps_before, "ablate=A compiles separate shader variants on demand");
+        const auto cmd_a2 = encode_multi();
+        require(f.engine.cache_stats().compilations == comps_after_first,
+                "ablate=A hits its cached variant on second encode");
+        f.submit(cmd_a1);
+        f.submit(cmd_a2);
+        const auto m = inspect_draw_ib(cmd_a1.streams().front().rendering);
+        require(m.vs_early_on == 0 && m.vs_early_off > 0 && m.ps_early_on == 0 && m.ps_early_off > 0,
+                "ablate=A clears EARLYPREAMBLE on all VS and PS draws");
+        require(m.vs_merged_on > 0 && m.vs_merged_off == 0 && m.ps_merged_on > 0 && m.ps_merged_off == 0,
+                "ablate=A preserves MERGEDREGS");
+        require(m.wfi == base_m.wfi, "ablate=A does not add extra WFIs");
+        require(encode_depth().streams().front().mode == Mode::Gmem, "ablate=A preserves GMEM mode");
+    }
+
+    // Letter B: ir3 preamble opt & UBO promotion off, on-demand cache entry, no global debug leak.
+    {
+        const auto comps_before = f.engine.cache_stats().compilations;
+        activate("ablate=B\n", PIANO_BRSP_ABLATE_B);
+        const auto cmd_b1 = encode_multi();
+        const auto comps_after_first = f.engine.cache_stats().compilations;
+        require(comps_after_first > comps_before, "ablate=B compiles separate shader variants on demand");
+        const auto cmd_b2 = encode_multi();
+        require(f.engine.cache_stats().compilations == comps_after_first,
+                "ablate=B hits its cached variant on second encode");
+        f.submit(cmd_b1);
+        const auto m = inspect_draw_ib(cmd_b1.streams().front().rendering);
+        require(m.vs_constlen_sum < base_m.vs_constlen_sum || m.ps_constlen_sum < base_m.ps_constlen_sum,
+                "ablate=B shrinks promoted constant footprint");
+        require(m.vs_merged_on > 0 && m.vs_merged_off == 0 && m.ps_merged_on > 0 && m.ps_merged_off == 0,
+                "ablate=B preserves MERGEDREGS");
+        require(m.wfi == base_m.wfi, "ablate=B does not add extra WFIs");
+    }
+
+    // Letter C: register shadow/dedup off (no shader recompilation).
+    {
+        const auto comps_before = f.engine.cache_stats().compilations;
+        activate("ablate=C\n", PIANO_BRSP_ABLATE_C);
+        const auto cmd_c = encode_multi();
+        f.submit(cmd_c);
+        require(f.engine.cache_stats().compilations == comps_before,
+                "ablate=C reuses baseline compiled shaders without recompiling");
+        const auto m = inspect_draw_ib(cmd_c.streams().front().rendering);
+        require(m.words > base_m.words, "ablate=C grows draw IB by re-emitting shadowed state");
+        require(m.vs_const_config_writes == 3 && m.ps_const_config_writes == 3,
+                "ablate=C emits SP_VS/PS_CONST_CONFIG on every draw");
+        require(m.gras_sc_cntl_writes >= 3, "ablate=C emits GRAS_SC_CNTL on every draw");
+        require(m.wfi == base_m.wfi, "ablate=C does not add extra WFIs");
+        require(m.vs_early_on == 3 && m.vs_early_off == 0 &&
+                m.ps_early_on >= base_m.ps_early_on &&
+                (base_m.ps_early_off == 0 ? m.ps_early_off == 0 : m.ps_early_off >= base_m.ps_early_off),
+                "ablate=C preserves EARLYPREAMBLE while re-emitting SP_*_CNTL_0 on every draw");
+    }
+
+    // Letter D: SP_*_CONST_CONFIG volatile + WFI before every CONST_CONFIG and LOAD_STATE6.
+    {
+        const auto comps_before = f.engine.cache_stats().compilations;
+        activate("ablate=D\n", PIANO_BRSP_ABLATE_D);
+        const auto cmd_d = encode_multi();
+        f.submit(cmd_d);
+        require(f.engine.cache_stats().compilations == comps_before,
+                "ablate=D reuses baseline compiled shaders without recompiling");
+        const auto m = inspect_draw_ib(cmd_d.streams().front().rendering);
+        require(m.vs_const_config_writes == 3 && m.ps_const_config_writes == 3,
+                "ablate=D re-emits VS/PS CONST_CONFIG on every draw");
+        require(m.const_config_writes > 0 && m.wfi_before_const_config == m.const_config_writes,
+                "ablate=D emits CP_WAIT_FOR_IDLE before every SP_*_CONST_CONFIG write");
+        require(m.load_state6 > 0 && m.wfi_before_load_state6 == m.load_state6,
+                "ablate=D emits CP_WAIT_FOR_IDLE before every CP_LOAD_STATE6 packet");
+        require(m.wfi > base_m.wfi, "ablate=D increases WFI count");
+    }
+
+    // Letter E: CP_WAIT_FOR_IDLE after every draw in lower_draws.
+    {
+        const auto comps_before = f.engine.cache_stats().compilations;
+        activate("ablate=E\n", PIANO_BRSP_ABLATE_E);
+        const auto cmd_e = encode_multi();
+        f.submit(cmd_e);
+        require(f.engine.cache_stats().compilations == comps_before,
+                "ablate=E reuses baseline compiled shaders without recompiling");
+        const auto m = inspect_draw_ib(cmd_e.streams().front().rendering);
+        require(m.wfi_after_draw == 3, "ablate=E emits CP_WAIT_FOR_IDLE immediately after every draw");
+        require(m.wfi == base_m.wfi + 3 && m.words == base_m.words + 3,
+                "ablate=E adds exact +N_draws WFIs and +N_draws dwords");
+    }
+
+    // Letter F: mergedregs off for graphics variants, on-demand cache entry.
+    {
+        const auto comps_before = f.engine.cache_stats().compilations;
+        activate("ablate=F\n", PIANO_BRSP_ABLATE_F);
+        const auto cmd_f1 = encode_multi();
+        const auto comps_after_first = f.engine.cache_stats().compilations;
+        require(comps_after_first > comps_before, "ablate=F compiles separate shader variants on demand");
+        const auto cmd_f2 = encode_multi();
+        require(f.engine.cache_stats().compilations == comps_after_first,
+                "ablate=F hits its cached variant on second encode");
+        f.submit(cmd_f1);
+        const auto m = inspect_draw_ib(cmd_f1.streams().front().rendering);
+        require(m.vs_merged_on == 0 && m.vs_merged_off > 0 && m.ps_merged_on == 0 && m.ps_merged_off > 0,
+                "ablate=F clears MERGEDREGS on all VS and PS draws");
+        require(m.wfi == base_m.wfi, "ablate=F does not add extra WFIs");
+    }
+
+    // Letter G: sysmem forced for non-mandatory GMEM passes; mandatory GMEM still allowed.
+    {
+        const auto comps_before = f.engine.cache_stats().compilations;
+        activate("ablate=G\n", PIANO_BRSP_ABLATE_G);
+        const auto cmd_g = encode_depth();
+        f.submit(cmd_g);
+        require(f.engine.cache_stats().compilations == comps_before,
+                "ablate=G does not recompile shaders");
+        require(cmd_g.streams().front().mode == Mode::Sysmem &&
+                cmd_g.streams().front().binning.empty(),
+                "ablate=G forces non-mandatory depth pass to SYSMEM");
+
+        // Mandatory GMEM (memoryless color attachment) must still use GMEM and succeed.
+        RenderPass memless{.width = 32, .height = 32};
+        memless.colors[0] = Attachment{
+            .format = rop::PixelFormat::BGRA8Unorm,
+            .load = tiler::LoadAction::Clear,
+            .store = tiler::StoreAction::DontCare,
+        };
+        RenderEncoder enc_ml(memless);
+        enc_ml.set_pipeline(pipe_flat);
+        enc_ml.vertex().buffers[0] = {f.vertices};
+        enc_ml.vertex().buffers[1] = {vs_offset};
+        enc_ml.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+        const auto cmd_ml = f.engine.encode(enc_ml);
+        require(cmd_ml.streams().front().mode == Mode::Gmem,
+                "ablate=G preserves mandatory GMEM passes");
+        f.submit(cmd_ml);
+    }
+
+    // Combined switches (AF + CDE).
+    {
+        activate("ablate=AF\n", PIANO_BRSP_ABLATE_A | PIANO_BRSP_ABLATE_F);
+        const auto cmd_af = encode_multi();
+        f.submit(cmd_af);
+        const auto m = inspect_draw_ib(cmd_af.streams().front().rendering);
+        require(m.vs_early_on == 0 && m.ps_early_on == 0 &&
+                m.vs_merged_on == 0 && m.ps_merged_on == 0,
+                "ablate=AF disables both EARLYPREAMBLE and MERGEDREGS");
+    }
+
+    // Removing the trigger restores normal behaviour at the VERY NEXT encode+submit
+    // (even using the real monotonic clock — no FakeClock advance needed!).
+    {
+        f.engine.trace().set_clock(nullptr);
+        std::filesystem::remove(trigger);
+        const auto restored_multi = encode_multi();
+        f.submit(restored_multi);
+        const auto restored_depth = encode_depth();
+        f.submit(restored_depth);
+        require(f.engine.trace().ablate_mask() == PIANO_BRSP_ABLATE_NONE,
+                "removing trigger immediately clears ablate mask on next encode/submit");
+        const auto rm = inspect_draw_ib(restored_multi.streams().front().rendering);
+        require(rm.words == base_m.words && rm.wfi == base_m.wfi &&
+                rm.vs_early_on == base_m.vs_early_on && rm.ps_early_on == base_m.ps_early_on &&
+                rm.vs_merged_on == base_m.vs_merged_on && rm.ps_merged_on == base_m.ps_merged_on &&
+                rm.vs_constlen_sum == base_m.vs_constlen_sum && rm.ps_constlen_sum == base_m.ps_constlen_sum,
+                "removing trigger restores baseline PM4 metrics exactly");
+        require(restored_depth.streams().front().mode == Mode::Gmem &&
+                !restored_depth.streams().front().binning.empty(),
+                "removing trigger restores GMEM mode on depth pass");
+
+        // Also confirm ir3_shader_debug was restored after ablate=B by compiling a fresh shader.
+        const auto fresh_pipe = f.program("quad_vs", "ca_solid_fs");
+        require(fresh_pipe.program(gfx::Program::Fragment).const_vec4s > 0,
+                "fresh baseline compile after ablate=B still runs normal preamble promotion");
+        f.engine.trace().set_clock([clock] { return (*clock)(); });
+    }
+
+    // 2. Runtime switching safety between submits with deferred retirement + poison_on_reuse.
+    {
+        piano::a830::detail::MockOptions opts;
+        opts.poison_on_reuse = true;
+        auto mock = std::make_shared<test::GraphicsMock>(true, std::move(opts));
+        mock->set_deferred_retire(8);
+        DirectRenderEngine eng(mock, render_aperture);
+        const auto s_trig = dir / "switch-trigger";
+        const auto s_out = dir / "switch-out.txt";
+        eng.trace().set_trigger_path(s_trig);
+        eng.trace().set_output_path(s_out);
+        eng.trace().set_clock([clock] { return (*clock)(); });
+
+        const auto p_tex = eng.create_render_pipeline(pipeline(library, "quad_vs", "textured_fs",
+                                                               rop::PixelFormat::BGRA8Unorm));
+        const auto p_fbf = eng.create_render_pipeline(pipeline(library, "quad_vs", "fbf_textured_fs",
+                                                               rop::PixelFormat::BGRA8Unorm));
+        const auto verts = buffer(eng, quad);
+        const auto off = buffer(eng, std::array{0.f, 0.f, 0.f, 0.f});
+        const auto tint = buffer(eng, std::array{1.f, 1.f, 1.f, 1.f});
+        const auto target = eng.allocate(64 * 32 * 4);
+        const auto pix = eng.allocate(tex_layout.size_bytes());
+        std::memset(pix.contents().data(), 0x55, pix.size());
+
+        auto enc_one = [&]() {
+            RenderPass pass{.width = 64, .height = 32, .latency_sensitive = true};
+            pass.colors[0] = color(target, 64 * 4);
+            RenderEncoder enc(pass);
+            for (const auto& p : {p_tex, p_fbf}) {
+                enc.set_pipeline(p);
+                enc.vertex().buffers[0] = {verts};
+                enc.vertex().buffers[1] = {off};
+                enc.fragment().textures[0] = SampledTexture{{pix}, tex_layout, {}};
+                enc.fragment().samplers[0] = tex::SamplerSpec{};
+                enc.fragment().buffers[4] = {tint};
+                enc.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+            }
+            return eng.encode(enc);
+        };
+
+        std::deque<RenderCommands> inflight;
+        const std::array<const char*, 7> seq = {
+            nullptr, "ablate=A\n", "ablate=B\n", "ablate=F\n", "ablate=CDE\n", "ablate=AF\n", nullptr
+        };
+        long sw_mtime = 1700002000;
+        for (const char* spec : seq) {
+            if (spec) {
+                touch_trigger(s_trig, spec);
+                const timeval tv[2] = {{++sw_mtime, 0}, {sw_mtime, 0}};
+                require(utimes(s_trig.c_str(), tv) == 0, "bump switch trigger");
+            } else {
+                std::filesystem::remove(s_trig);
+            }
+            auto cmds = enc_one();
+            require(eng.submit(cmds) != 0, "deferred submit across runtime switch accepted");
+            inflight.push_back(std::move(cmds));
+        }
+        require(mock->in_flight_count() == seq.size(), "all switched submits remain in flight");
+        std::vector<test::RetireViolation> violations;
+        require(mock->retire_all(&violations) == seq.size() && violations.empty(),
+                "retiring all live-switched submits has zero stale-pipeline or freed-buffer violations");
+        inflight.clear();
+        std::filesystem::remove(s_trig);
+        std::filesystem::remove(s_out);
+    }
+
+    // 3. Concurrent compile safety: ablate=B on Thread 1 must never contaminate baseline on Thread 2.
+    {
+        auto m1 = std::make_shared<test::GraphicsMock>();
+        auto m2 = std::make_shared<test::GraphicsMock>();
+        DirectRenderEngine e1(m1, render_aperture);
+        DirectRenderEngine e2(m2, render_aperture);
+        const auto c_trig = dir / "conc-trigger";
+        const auto c_out = dir / "conc-out.txt";
+        e1.trace().set_trigger_path(c_trig);
+        e1.trace().set_output_path(c_out);
+        e1.trace().set_clock([clock] { return (*clock)(); });
+        touch_trigger(c_trig, "ablate=B\n");
+        require(e1.trace().check() && e1.trace().ablate_mask() == PIANO_BRSP_ABLATE_B,
+                "arm concurrent ablate=B engine");
+
+        const auto base_ref = e2.create_render_pipeline(
+            pipeline(library, "quad_vs", "ca_solid_fs", rop::PixelFormat::BGRA8Unorm));
+        const uint32_t expected_fs_consts = base_ref.program(gfx::Program::Fragment).const_vec4s;
+        require(expected_fs_consts > 0, "baseline ca_solid_fs has nonzero constlen");
+
+        std::string t1_err, t2_err;
+        std::thread t1([&] {
+            try {
+                for (int i = 0; i < 6; ++i) {
+                    const float v = float(i + 1) * 0.1f;
+                    FunctionConstant fc{0, 3, std::as_bytes(std::span(&v, 1))};
+                    auto desc = pipeline(library, "special_vs", "ca_solid_fs", rop::PixelFormat::BGRA8Unorm);
+                    desc.vertex_constants = {&fc, 1};
+                    auto p = e1.create_render_pipeline(desc);
+                    RenderPass pass{.width = 16, .height = 16, .latency_sensitive = true};
+                    auto tgt = e1.allocate(16 * 16 * 4);
+                    pass.colors[0] = color(tgt, 16 * 4);
+                    RenderEncoder enc(pass);
+                    enc.set_pipeline(p);
+                    enc.vertex().buffers[0] = {buffer(e1, quad)};
+                    enc.fragment().buffers[4] = {buffer(e1, std::array{1.f, 0.f, 0.f, 1.f})};
+                    enc.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+                    (void)e1.encode(enc);
+                }
+            } catch (const std::exception& e) {
+                t1_err = e.what();
+            }
+        });
+        std::thread t2([&] {
+            try {
+                for (int i = 0; i < 6; ++i) {
+                    const float v = float(i + 10) * 0.1f;
+                    FunctionConstant fc{0, 3, std::as_bytes(std::span(&v, 1))};
+                    auto desc = pipeline(library, "special_vs", "ca_solid_fs", rop::PixelFormat::BGRA8Unorm);
+                    desc.vertex_constants = {&fc, 1};
+                    auto p = e2.create_render_pipeline(desc);
+                    require(p.program(gfx::Program::Fragment).const_vec4s == expected_fs_consts,
+                            "concurrent baseline compile must not inherit ablate=B");
+                }
+            } catch (const std::exception& e) {
+                t2_err = e.what();
+            }
+        });
+        t1.join();
+        t2.join();
+        require(t1_err.empty() && t2_err.empty(),
+                "concurrent ablate=B vs baseline compile succeeded: " + t1_err + " / " + t2_err);
+        std::filesystem::remove(c_trig);
+        std::filesystem::remove(c_out);
+    }
+
+    // 4. submits=1 + split=1 compact wall-clock lines.
+    {
+        const auto sub_out = dir / "submits-out.txt";
+        std::filesystem::remove(sub_out);
+        f.engine.trace().set_output_path(sub_out);
+        // Deterministic wall-clock ticks: 1797528979.615100 s, +350 us per submit.
+        auto wall_tick = std::make_shared<int64_t>(1797528979615100ll);
+        f.engine.trace().set_wall_clock([wall_tick] {
+            const int64_t v = *wall_tick;
+            *wall_tick += 350;
+            return v;
+        });
+        set_trigger("frames=2 submits=1 split=1 ablate=E\n", ++mtime);
+        f.submit(encode_multi()); // detects and arms; not traced
+        require(f.engine.trace().split() && f.engine.trace().submits() &&
+                f.engine.trace().ablate_mask() == PIANO_BRSP_ABLATE_E,
+                "submits=1 split=1 ablate=E armed together");
+        f.submit(encode_multi()); // frame 1
+        f.submit(encode_multi()); // frame 2, closes capture
+        require(!f.engine.trace().submits() && f.engine.trace().split(),
+                "split=1 stays active after frames quota drains until trigger removal");
+        std::filesystem::remove(trigger);
+        f.submit(encode_multi());
+        require(!f.engine.trace().split() && f.engine.trace().ablate_mask() == PIANO_BRSP_ABLATE_NONE,
+                "removing trigger clears both split=1 and ablate=");
+
+        const auto lines = read_lines(sub_out);
+        require(!lines.empty() &&
+                lines.front().find("submits=1 wall_tz=") != std::string::npos &&
+                lines.front().find(" split=1") != std::string::npos &&
+                lines.front().find(" ablate=E") != std::string::npos,
+                "submits=1 capture header announces submits, wall_tz, split, and ablate");
+        require(count_starting(lines, "submit id=") == 2,
+                "exactly one compact submit line per traced submit");
+        require(!any_starting(lines, "pass="),
+                "compact submits=1-only mode suppresses verbose pass= dump lines");
+        require(std::ranges::any_of(lines, [](const std::string& l) {
+            return l.starts_with("submit id=1 ") &&
+                   l.find(" dur_us=350 ") != std::string::npos &&
+                   l.find(" pass=1 chunk=0 mode=sysmem size=64x32 draws=3 ") != std::string::npos &&
+                   l.find(" pipelines=quad_vs/textured_fs,quad_vs/fbf_textured_fs,quad_vs/textured_fs") != std::string::npos &&
+                   l.find(" ablate=E") != std::string::npos;
+        }), "submit line carries id, wall duration, pass/mode/size/draws, pipelines, and ablate");
+        f.engine.trace().set_wall_clock(nullptr);
+        f.engine.trace().set_output_path(out);
+        std::filesystem::remove(sub_out);
+    }
+
+    // 5. programs=1 lossless binary + draw-IB round trip AND hard output byte caps.
+    {
+        const auto prog_out = dir / "programs-out.txt";
+        std::filesystem::remove(prog_out);
+        f.engine.trace().set_output_path(prog_out);
+        set_trigger("frames=1 match=textured_fs programs=1\n", ++mtime);
+        f.submit(encode_multi()); // arms
+        const auto traced_cmd = encode_multi();
+        f.submit(traced_cmd); // frame 1 dumps programs + draw-ib
+
+        const auto lines = read_lines(prog_out);
+        require(lines.front().find(" programs=1") != std::string::npos,
+                "programs=1 announced in capture header");
+        require(any_starting(lines, "draw-range pass=1 draw=0 begin_word=") &&
+                any_starting(lines, "draw-range pass=1 draw=2 begin_word="),
+                "programs=1 emits draw-range lines for matched draws");
+
+        // Find the FS program key for draw 0 and reconstruct its lossless binary.
+        std::string fs_key;
+        for (const auto& l : lines) {
+            if (l.starts_with("program pass=1 draw=0 stage=fs bin=") && l.find(" bytes=") != std::string::npos) {
+                fs_key = l.substr(0, l.find(" bytes="));
+                break;
+            }
+        }
+        require(!fs_key.empty(), "program metadata line emitted for matched FS draw");
+        const auto got_fs = reconstruct_hex_rows(lines, fs_key);
+        const auto exp_fs = std::as_bytes(pipe_tex.program(gfx::Program::Fragment).binary);
+        require(got_fs.size() == exp_fs.size() &&
+                std::memcmp(got_fs.data(), exp_fs.data(), exp_fs.size()) == 0,
+                "programs=1 reconstructs exact lossless FS shader binary");
+
+        // Reconstruct draw-ib and verify byte-for-byte match against rendering PM4 stream.
+        std::string ib_key;
+        for (const auto& l : lines) {
+            if (l.starts_with("draw-ib pass=1 iova=")) {
+                ib_key = l.substr(0, l.find(" offset="));
+                break;
+            }
+        }
+        require(!ib_key.empty(), "draw-ib rows emitted for matched pass");
+        const auto got_ib = reconstruct_hex_rows(lines, ib_key);
+        const auto exp_ib = std::as_bytes(std::span(traced_cmd.streams().front().rendering));
+        require(got_ib.size() == exp_ib.size() &&
+                std::memcmp(got_ib.data(), exp_ib.data(), exp_ib.size()) == 0,
+                "programs=1 reconstructs exact lossless draw-IB PM4 bytes");
+
+        // Hard per-capture byte cap bounds programs=1 output strictly.
+        const auto cap_out = dir / "cap-out.txt";
+        std::filesystem::remove(cap_out);
+        f.engine.trace().set_output_path(cap_out);
+        f.engine.trace().set_output_byte_limit(2048);
+        set_trigger("frames=3 match=textured_fs programs=1\n", ++mtime);
+        f.submit(encode_multi()); // arms
+        f.submit(encode_multi()); // frame 1 hits 2048 B cap
+        f.submit(encode_multi()); // frame 2 suppressed
+        f.submit(encode_multi()); // frame 3 closes
+        require(f.engine.trace().output_truncated() && f.engine.trace().output_bytes() <= 2048,
+                "per-capture hard cap truncates programs=1 output at <= limit");
+        const auto cap_lines = read_lines(cap_out);
+        require(count_starting(cap_lines, "trace-truncated bytes=") == 1,
+                "per-capture cap emits exactly one trace-truncated sentinel");
+        require(std::filesystem::file_size(cap_out) < 3072,
+                "per-capture cap bounds file size on disk");
+
+        // Hard cumulative file cap prevents unbounded growth across repeated captures.
+        f.engine.trace().set_output_byte_limit(RuntimeTrace::kDefaultOutputByteLimit);
+        f.engine.trace().set_max_file_bytes(std::filesystem::file_size(cap_out));
+        const auto size_before = std::filesystem::file_size(cap_out);
+        set_trigger("frames=2 match=textured_fs programs=1\n", ++mtime);
+        f.submit(encode_multi()); // arms at exhausted file cap
+        f.submit(encode_multi());
+        f.submit(encode_multi());
+        require(std::filesystem::file_size(cap_out) == size_before,
+                "cumulative file cap prevents any further disk growth across captures");
+
+        f.engine.trace().set_max_file_bytes(RuntimeTrace::kDefaultMaxFileBytes);
+        f.engine.trace().set_output_path(out);
+        std::filesystem::remove(prog_out);
+        std::filesystem::remove(cap_out);
+    }
+
+    // 7. Warm on-disk shader cache hit still retains SPIR-V and supports live ablation.
+    {
+        std::filesystem::remove(trigger);
+        TraceFixture warm(library, false);
+        warm.engine.trace().set_trigger_path(trigger);
+        warm.engine.trace().set_output_path(out);
+        warm.engine.trace().set_clock([clock] { return (*clock)(); });
+        const auto warm_pipe = warm.program("quad_vs", "textured_fs");
+        const auto st = warm.engine.cache_stats();
+        require(st.hits >= 1 && st.compilations == 0 && st.translations == 0,
+                "warm restart loads baseline pipeline from disk cache without compiling");
+        const auto warm_vs = buffer(warm.engine, std::array{0.f, 0.f, 0.f, 0.f});
+        const auto warm_fs = buffer(warm.engine, std::array{1.f, 1.f, 1.f, 0.5f});
+        const auto warm_tex = warm.engine.allocate(tex_layout.size_bytes());
+        auto encode_warm = [&]() {
+            RenderPass pass{.width = 64, .height = 32, .latency_sensitive = true};
+            pass.colors[0] = color(warm.output.buffer, warm.output.pitch);
+            RenderEncoder enc(pass);
+            enc.set_pipeline(warm_pipe);
+            enc.vertex().buffers[0] = {warm.vertices};
+            enc.vertex().buffers[1] = {warm_vs};
+            enc.fragment().textures[0] = SampledTexture{{warm_tex}, tex_layout, {}};
+            enc.fragment().samplers[0] = tex::SamplerSpec{};
+            enc.fragment().buffers[4] = {warm_fs};
+            enc.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+            return warm.engine.encode(enc);
+        };
+        set_trigger("ablate=A\n", ++mtime);
+        warm.submit(encode_warm()); // detects trigger
+        const auto cmd_a = encode_warm();
+        warm.submit(cmd_a);
+        const auto ma = inspect_draw_ib(cmd_a.streams().front().rendering);
+        require(ma.vs_early_on == 0 && ma.vs_early_off == 1 &&
+                ma.ps_early_on == 0 && ma.ps_early_off == 1,
+                "warm disk-cached pipeline specializes ablate=A on demand");
+        std::filesystem::remove(trigger);
+    }
+
+    std::filesystem::remove_all(dir);
+    std::cout << "BR_SP live ablation: A-G verified, runtime switching safe, submits=1/split=1, "
+                 "programs=1 lossless round-trip, and hard output caps all verified\n";
 }
