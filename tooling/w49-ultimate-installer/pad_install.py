@@ -2100,7 +2100,6 @@ printf '\nBOOT_LOGO_END\n'
                 manifest_matches = self.userland_preflight(text, rows)
                 # The first installed boot judges WindowServer reports by this listing (no early-clock false gui-dead).
                 self.preflight_ws_reports()
-            if not self.maintenance_active:
                 esp = self.stage_boot_logo(esp, common)
             if self.maintenance_active:
                 self.log(f"Continuing from the existing maintenance RAM boot for {self.args.pad} ({self.unit.serial}).")
