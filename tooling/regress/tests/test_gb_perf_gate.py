@@ -625,6 +625,97 @@ class FloorTests(Base):
         self.assertEqual(r["values"]["gpu:RAW"], 6300)
         self.assertEqual(r["history"][-1]["owner_word"], "ok 21:30")
 
+    # --- valid seeds only (coordinator 12-17, PARTICLE-HISTORY.md) -----------------------------------------------------
+
+    def gate_run(self, name, wl, verdict="PASS", fails=()):
+        """A gate run folder: OUT/attempt1/05b-...-upload.bin with OUT/gb-perf-gate.json."""
+        out = os.path.join(self.root, name)
+        os.makedirs(os.path.join(out, "attempt1"), exist_ok=True)
+        up = os.path.join(out, "attempt1", "05b-gb71-score1-DL_inst-upload.bin")
+        upload(up, gpu_doc(9330, wl))
+        with open(os.path.join(out, "gb-perf-gate.json"), "w") as f:
+            json.dump({"verdict": verdict, "why": "; ".join(fails), "fails": list(fails), "voids": []}, f)
+        return up
+
+    def s41_like_floor(self):
+        """The 12-15 state: the floor's gpu source had Path Tracer 0 and a FAIL verdict; Particle seeded high."""
+        bad = self.gate_run("s41", dict(WL, **{"Path Tracer": 0, "Particle Physics": 9542}), "FAIL",
+                            ["GPU Path Tracer = 0"])
+        r = self.refj()
+        fl = r["pad1"]["floor"]
+        fl["values"].update({"gpu:Particle Physics": 9542, "gpu:Path Tracer": 0})
+        fl.update({"label": "S36p41", "source": [self.cpu_up, bad]})
+        fl.pop("rows", None)                       # rows from before per-row origins
+        json.dump(r, open(self.ref, "w"))
+        return bad
+
+    def test_seed_refuses_zero_row(self):
+        up = self.gate_run("z", dict(WL, **{"Path Tracer": 0}))
+        rc, text = self.main("floor-set", "pad1", "--gpu-upload", up, "--label", "Z")
+        self.assertEqual(rc, 3, text)
+        self.assertIn("gpu:Path Tracer", text)
+        rc, text = self.main("floor-set", "pad1", "--gpu-upload", up, "--label", "Z", "--row", "gpu:RAW")
+        self.assertEqual(rc, 3, text)                # a zero anywhere in the run refuses it, also for other rows
+
+    def test_seed_refuses_fail_verdict_but_not_the_corrected_floor_row(self):
+        wl = dict(WL, **{"Particle Physics": 8251})
+        up = self.gate_run("f", wl, "FAIL", ["GPU RAW 100 is -99.0 % vs 17344 (limit -5 %)"])
+        rc, text = self.main("floor-set", "pad1", "--gpu-upload", up, "--label", "F", "--row", "gpu:Particle Physics")
+        self.assertEqual(rc, 3, text)
+        self.assertIn("gate verdict FAIL", text)
+        self.s41_like_floor()
+        ok = self.gate_run("s52", wl, "FAIL", ["FLOOR gpu:Particle Physics 8251 is -13.5 % vs floor 9542 (S36p41, band 2 %)"])
+        rc, text = self.main("floor-set", "pad1", "--gpu-upload", ok, "--label", "S52")
+        self.assertEqual(rc, 3, text)                # all rows: the FLOOR fail is not one of the rows being set
+        rc, text = self.main("floor-set", "pad1", "--gpu-upload", ok, "--label", "S52", "--row", "gpu:Particle Physics",
+                             "--note", "PARTICLE-HISTORY.md")
+        self.assertEqual(rc, 0, text)
+        fl = self.refj()["pad1"]["floor"]
+        self.assertEqual(fl["values"]["gpu:Particle Physics"], 8251)
+        self.assertEqual(fl["values"]["gpu:RAW"], 17344)          # other rows untouched
+        self.assertEqual(fl["label"], "S36p41")                    # the floor's label stays; the row has its own
+        self.assertEqual(fl["rows"]["gpu:Particle Physics"]["label"], "S52")
+        h = fl["history"][-1]
+        self.assertEqual(h["replaced"], {"gpu:Particle Physics": 9542})
+        self.assertIn("rows = 0: gpu:Path Tracer", h["corrected_invalid_origin"]["gpu:Particle Physics"]["why"])
+        self.assertNotIn("owner_word", h)
+        self.assertEqual(h["note"], "PARTICLE-HISTORY.md")
+        wl2 = dict(WL, **{"Particle Physics": 8000})               # -3 % vs the new floor
+        v, why, _, _ = self.g([folder(self.root, "a", gpu=wl2, mcw=MCW)])
+        self.assertIn("FLOOR gpu:Particle Physics 8000", why)
+        self.assertIn("(S52, band", why)
+
+    def test_lowering_a_valid_origin_still_needs_owner_word(self):
+        low = self.gate_run("low", dict(WL, **{"RAW": 6300}))
+        rc, text = self.main("floor-set", "pad1", "--gpu-upload", low, "--label", "L", "--row", "gpu:RAW")
+        self.assertEqual(rc, 3, text)
+        self.assertIn("owner's word", text)
+        self.assertEqual(self.refj()["pad1"]["floor"]["values"]["gpu:RAW"], 17344)
+
+    def test_void_and_reseed(self):
+        self.s41_like_floor()
+        r = self.refj()
+        r["pad1"]["floor"]["rows"] = {"gpu:RAW": {"label": "good", "source": None, "set": "t"}}
+        json.dump(r, open(self.ref, "w"))
+        rc, text = self.main("floor-void", "pad1", "--row", "gpu:RAW", "--why", "x")
+        self.assertEqual(rc, 3, text)                # a valid origin is voided only on the owner's word
+        rc, text = self.main("floor-void", "pad1", "--row", "gpu:Particle Physics", "--why", "S41 seed had Path Tracer 0")
+        self.assertEqual(rc, 0, text)
+        fl = self.refj()["pad1"]["floor"]
+        self.assertNotIn("gpu:Particle Physics", fl["values"])
+        self.assertEqual(fl["void"]["gpu:Particle Physics"]["old"], 9542)
+        wl = dict(WL, **{"Particle Physics": 7700})
+        v, why, out, _ = self.g([folder(self.root, "a", gpu=wl, mcw=MCW)], do_raise=False)
+        self.assertEqual(v, "PASS", why)
+        self.assertTrue(any("VOID rows" in ln and "gpu:Particle Physics = 7700" in ln for ln in out), out)
+        v, why, out, _ = self.g([folder(self.root, "b", gpu=wl, mcw=MCW)], do_raise=True)
+        self.assertEqual(v, "PASS", why)
+        fl = self.refj()["pad1"]["floor"]
+        self.assertEqual(fl["values"]["gpu:Particle Physics"], 7700)
+        self.assertNotIn("gpu:Particle Physics", fl.get("void", {}))
+        self.assertEqual(fl["history"][-1]["seeded_void"], {"gpu:Particle Physics": 9542})
+        self.assertTrue(any(ln.startswith("FLOOR-SEEDED pad1") for ln in out), out)
+
     def test_floor_band_from_repeats(self):
         ups = []
         for i, raw in enumerate((17000, 17344, 16500)):

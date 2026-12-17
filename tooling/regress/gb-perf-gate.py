@@ -49,6 +49,12 @@ workload. A kit FAILs when any row is below floor x (1 - band); the band is per 
 code: BAND_K x the repeat range, clamped to BAND_MIN..BAND_MAX), FLOOR_BAND (3 %) where no repeat data exists. A PASSing kit
 raises every row it beat by more than its band (`run`, `grade --raise`); a floor never falls without the owner's word
 (`floor-set --owner-word`). Floor failures are never excused by a known row.
+VALID SEEDS ONLY (coordinator 12-17, PARTICLE-HISTORY.md: the S41 seed had GPU Path Tracer 0 and its own gate FAILed, which left
+Particle Physics 9542 as a floor no correct build reaches): `floor-set` refuses an upload with any row = 0 or whose gate verdict
+(gb-perf-gate.json in its folder or the one above) is not PASS; FLOOR fails on the rows being set (`--row`) do not count, they
+are the rows being corrected. Every row records its origin (floor.rows). A row whose origin fails the same test may be
+re-seeded lower (`floor-set --row KEY`) or voided until a valid run exists (`floor-void --row KEY`) without the owner's word;
+the history keeps the old value and why. A PASSing kit seeds a voided row back (`run`, `grade --raise`).
 MEMORY row: after each attempt that ran the Metal part, `run` waits --mem-delay (120 s) and reads wired memory and
 WindowServer's Direct residency (machdep.piano_gpu_refusals) into ATTEMPT.mem.json; a kit FAILs when wired or the WindowServer
 resident set exceeds the pad's memory ceiling (the previous kit's, `mem-set`) by more than its band. A PASSing kit lowers the
@@ -469,10 +475,14 @@ def grade_floor(part, floor):
         b = band_of(floor, key)
         v = new.get(key)
         if v is None:
-            fails.append(f"FLOOR {key} missing in the run (floor {fv}, {floor.get('label')})")
+            fails.append(f"FLOOR {key} missing in the run (floor {fv}, {row_label(floor, key)})")
         elif v < fv * (1 - b / 100.0):
-            fails.append(f"FLOOR {key} {v} is {pct(v, fv):+.1f} % vs floor {fv} ({floor.get('label')}, band {b:g} %)")
+            fails.append(f"FLOOR {key} {v} is {pct(v, fv):+.1f} % vs floor {fv} ({row_label(floor, key)}, band {b:g} %)")
     lines.append(f"floor {part['kind']} ({floor.get('label')}): {len(rows)} rows, {len(fails)} below floor - band")
+    void = {k: e for k, e in (floor.get("void") or {}).items() if k.startswith(part["kind"] + ":")}
+    if void:
+        lines.append(f"floor {part['kind']} VOID rows (no valid seed yet; a PASSing kit seeds them): "
+                     + ", ".join(f"{k} = {new.get(k)} (was {e.get('old')} from {e.get('origin')})" for k, e in sorted(void.items())))
     return fails, lines
 
 
@@ -647,20 +657,34 @@ def raise_floor(ref_all, pad, cpu, gpu, kit, gpu_dir, out):
     padref = ref_all.setdefault(pad, {})
     floor, changed = padref.get("floor"), False
     stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-    if floor and floor.get("values"):
-        moved = {}
+    if floor and (floor.get("values") or floor.get("void")):
+        moved, seeded = {}, {}
+        void = floor.get("void") or {}
         for part in (cpu, gpu):
             if not part or not part["valid"]:
                 continue
             for key, v in flat_rows(part["kind"], part["scores"]).items():
-                fv = floor["values"].get(key)
-                if fv is not None and v > fv * (1 + band_of(floor, key) / 100.0):
+                fv = floor.setdefault("values", {}).get(key)
+                if fv is None and key in void and v:
+                    seeded[key] = void.pop(key).get("old")
+                    floor["values"][key] = v
+                elif fv is not None and v > fv * (1 + band_of(floor, key) / 100.0):
                     moved[key] = fv
                     floor["values"][key] = v
-        if moved:
-            floor.setdefault("history", []).append({"set": stamp, "kit": kit, "raised_from": moved})
-            out.append(f"FLOOR-RAISED {pad} by {kit}: " + ", ".join(f"{k} {o}->{floor['values'][k]}"
-                                                                     for k, o in sorted(moved.items())))
+                else:
+                    continue
+                floor.setdefault("rows", {})[key] = {"label": kit, "source": None, "set": stamp}
+        if moved or seeded:
+            entry = {"set": stamp, "kit": kit, "raised_from": moved}
+            if seeded:
+                entry["seeded_void"] = seeded
+            floor.setdefault("history", []).append(entry)
+            if moved:
+                out.append(f"FLOOR-RAISED {pad} by {kit}: " + ", ".join(f"{k} {o}->{floor['values'][k]}"
+                                                                         for k, o in sorted(moved.items())))
+            if seeded:
+                out.append(f"FLOOR-SEEDED {pad} by {kit} (void rows): " + ", ".join(
+                    f"{k} {floor['values'][k]} (was {o})" for k, o in sorted(seeded.items())))
             changed = True
     ceiling = padref.get("mem")
     if ceiling and gpu_dir and not ceiling.get("provisional"):
@@ -1125,31 +1149,162 @@ def _scores_of(upload):
     return ("cpu", cpu_scores(doc)) if doc.get("multicore_score") else ("gpu", gpu_scores(doc))
 
 
+FLOOR_LINE = re.compile(r"^FLOOR (.+?) (?:-?\d+ is |missing in the run)")
+
+
+def verdict_path(upload):
+    """The gate verdict of the run an upload came from: gb-perf-gate.json in its folder or the folder above (the gate
+    writes OUT/gb-perf-gate.json, the uploads sit in OUT/attemptN/); None for uploads outside a gate run."""
+    d = os.path.dirname(os.path.abspath(upload))
+    for cand in (d, os.path.dirname(d)):
+        p = os.path.join(cand, "gb-perf-gate.json")
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def seed_problems(upload, rows=None):
+    """Why an upload may not seed floor rows; [] = valid. Refused: unreadable, any row = 0, a gate verdict that is not
+    PASS. FLOOR fails on `rows` (the rows being set) do not count: they are what the seed corrects."""
+    try:
+        kind, sc = _scores_of(upload)
+    except (OSError, ValueError, KeyError) as e:
+        return [f"unreadable upload {upload} ({e})"]
+    probs = []
+    zero = sorted(k for k, v in flat_rows(kind, sc).items() if not v)
+    if zero:
+        probs.append("rows = 0: " + ", ".join(zero))
+    vp = verdict_path(upload)
+    if vp:
+        try:
+            with open(vp) as f:
+                v = json.load(f)
+        except (OSError, ValueError) as e:
+            return probs + [f"unreadable gate verdict {vp} ({e})"]
+        if v.get("verdict") != "PASS":
+            def corrected(line):
+                m = FLOOR_LINE.match(line)
+                return bool(m and rows and m.group(1) in rows)
+            other = [x for x in list(v.get("fails") or []) + list(v.get("voids") or []) if not corrected(x)]
+            if v.get("verdict") != "FAIL" or other or not v.get("fails"):
+                probs.append(f"gate verdict {v.get('verdict')} ({vp}): "
+                             + "; ".join((other or [v.get("why") or "no reason recorded"])[:3]))
+    return probs
+
+
+def row_origin(floor, key):
+    """(label, upload) that set a floor row's value. upload is None when a PASSing kit raised or seeded it (valid by
+    construction) or nothing is recorded. Rows from before per-row origins fall back to the floor's last sources."""
+    meta = (floor.get("rows") or {}).get(key)
+    if meta:
+        return meta.get("label"), meta.get("source")
+    for h in reversed(floor.get("history") or []):
+        if key in (h.get("raised_from") or {}):
+            return h.get("kit"), None
+    for up in floor.get("source") or []:
+        try:
+            if _scores_of(up)[0] == key.split(":", 1)[0]:
+                return floor.get("label"), up
+        except (OSError, ValueError, KeyError):
+            continue
+    return floor.get("label"), None
+
+
+def origin_problems(floor, key):
+    """Why the run that set this row was not a valid seed; [] when it was (or is not known: then the row stands)."""
+    _, up = row_origin(floor, key)
+    return seed_problems(up, {key}) if up else []
+
+
+def row_label(floor, key):
+    return ((floor.get("rows") or {}).get(key) or {}).get("label") or floor.get("label")
+
+
 def cmd_floor_set(args):
-    """Seed or replace a pad's floor rows from VALID cold uploads of the installed kit. Lowering any existing row needs
-    --owner-word (quoted with the change in the floor's history)."""
+    """Seed or replace a pad's floor rows from VALID cold uploads of the installed kit (all rows of each upload, or only
+    --row KEY). Refused: an upload with a row = 0 or a non-PASS gate verdict (see seed_problems). Lowering an existing row
+    needs --owner-word (quoted in the floor's history), unless the run that set that row was itself not a valid seed:
+    then the row is corrected and the reason recorded."""
     ref_all = load_ref(args.ref)
     padref = ref_all.setdefault(args.pad, {})
     floor = padref.setdefault("floor", {"values": {}, "band": {}})
-    new, sources = {}, []
+    only = set(args.row or []) or None
+    new, sources, src_of = {}, [], {}
     for up in filter(None, (args.cpu_upload, args.gpu_upload)):
+        probs = seed_problems(up, only)
+        if probs:
+            print(f"floor-set: refused: {up}: " + "; ".join(probs) + " (floors come from valid runs only)")
+            return 3
         kind, sc = _scores_of(up)
-        new.update(flat_rows(kind, sc))
+        got = {k: v for k, v in flat_rows(kind, sc).items() if only is None or k in only}
+        new.update(got)
+        src_of.update({k: up for k in got})
         sources.append(up)
+    if only and only - set(new):
+        print("floor-set: refused: rows not in the uploads: " + ", ".join(sorted(only - set(new))))
+        return 3
     lower = {k: (floor["values"][k], v) for k, v in new.items() if k in floor["values"] and v < floor["values"][k]}
-    if lower and not args.owner_word:
-        print(f"floor-set: refused: {len(lower)} rows would fall (e.g. "
-              + ", ".join(f"{k} {o}->{v}" for k, (o, v) in sorted(lower.items())[:4])
+    corrected = {k: "; ".join(p) for k in lower for p in [origin_problems(floor, k)] if p}
+    need_word = sorted(k for k in lower if k not in corrected)
+    if need_word and not args.owner_word:
+        print(f"floor-set: refused: {len(need_word)} rows would fall (e.g. "
+              + ", ".join(f"{k} {lower[k][0]}->{lower[k][1]}" for k in need_word[:4])
               + "); a floor never falls without the owner's word (--owner-word TEXT)")
         return 3
     stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-    floor.setdefault("history", []).append({"set": stamp, "kit": args.label, "replaced": {
-        k: floor["values"][k] for k in new if k in floor["values"]}, **({"owner_word": args.owner_word} if lower else {})})
+    entry = {"set": stamp, "kit": args.label, "replaced": {k: floor["values"][k] for k in new if k in floor["values"]}}
+    if only:
+        entry["rows"] = sorted(new)
+    if corrected:
+        entry["corrected_invalid_origin"] = {k: {"origin": row_label(floor, k), "why": why} for k, why in corrected.items()}
+    if need_word:
+        entry["owner_word"] = args.owner_word
+    if args.note:
+        entry["note"] = args.note
+    floor.setdefault("history", []).append(entry)
     floor["values"].update(new)
-    floor.update({"label": args.label, "source": sources, "set": stamp})
+    meta = floor.setdefault("rows", {})
+    for k in new:
+        meta[k] = {"label": args.label, "source": src_of[k], "set": stamp}
+        (floor.get("void") or {}).pop(k, None)
+    if not only:
+        floor.update({"label": args.label, "source": sources, "set": stamp})
     save_ref(args.ref, ref_all)
     print(f"{args.pad} floor = {args.label}: {len(new)} rows from {len(sources)} uploads"
-          + (f" ({len(lower)} rows lowered on the owner's word)" if lower else ""))
+          + (f" ({len(corrected)} rows corrected from an invalid origin: {', '.join(sorted(corrected))})" if corrected else "")
+          + (f" ({len(need_word)} rows lowered on the owner's word)" if need_word else ""))
+    return 0
+
+
+def cmd_floor_void(args):
+    """Remove floor rows whose origin was not a valid seed until a valid run exists (a PASSing kit or `floor-set --row`
+    seeds them back). A row with a valid origin is voided only on the owner's word."""
+    ref_all = load_ref(args.ref)
+    floor = (ref_all.get(args.pad) or {}).get("floor") or {}
+    vals, probs = floor.get("values") or {}, {}
+    for key in args.row:
+        if key not in vals:
+            print(f"floor-void: refused: {args.pad} has no floor row {key}")
+            return 3
+        probs[key] = origin_problems(floor, key)
+        if not probs[key] and not args.owner_word:
+            print(f"floor-void: refused: {key} came from a valid seed ({row_label(floor, key)}); voiding it needs the "
+                  "owner's word (--owner-word TEXT)")
+            return 3
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    void = floor.setdefault("void", {})
+    old = {}
+    for key in args.row:
+        old[key] = vals.pop(key)
+        void[key] = {"set": stamp, "old": old[key], "origin": row_label(floor, key), "why": args.why,
+                     "origin_problems": probs[key]}
+        (floor.get("rows") or {}).pop(key, None)
+    entry = {"set": stamp, "voided": old, "why": args.why}
+    if args.owner_word and not all(probs.values()):
+        entry["owner_word"] = args.owner_word
+    floor.setdefault("history", []).append(entry)
+    save_ref(args.ref, ref_all)
+    print(f"{args.pad} floor rows voided until a valid run: " + ", ".join(f"{k} (was {v})" for k, v in sorted(old.items())))
     return 0
 
 
@@ -1358,6 +1513,11 @@ def cmd_ref_show(args):
             if k == "floor":
                 print(f"{pad} floor: {r.get('label')} {len(r.get('values', {}))} rows, {len(r.get('band', {}))} measured "
                       f"bands (default {FLOOR_BAND:g} %), set {r.get('set')}")
+                for key, m in sorted((r.get("rows") or {}).items()):
+                    if m.get("label") != r.get("label"):
+                        print(f"{pad} floor row {key} = {r.get('values', {}).get(key)} from {m.get('label')} ({m.get('set')})")
+                for key, e in sorted((r.get("void") or {}).items()):
+                    print(f"{pad} floor row {key} VOID (was {e.get('old')} from {e.get('origin')}): {e.get('why')}")
                 continue
             if k == "mem":
                 print(f"{pad} mem ceiling{' (PROVISIONAL)' if r.get('provisional') else ''}: {r.get('label')} wired {r['wired'] / 1e9:.2f} GB, WindowServer resident "
@@ -1444,9 +1604,22 @@ def main(argv=None):
     p.add_argument("--cpu-upload", default=None)
     p.add_argument("--gpu-upload", default=None)
     p.add_argument("--label", required=True)
-    p.add_argument("--owner-word", default=None, help="required when any row would fall (quote the owner)")
+    p.add_argument("--row", action="append", default=None,
+                   help="set only this row (repeatable), e.g. 'gpu:Particle Physics'; FLOOR fails on it in the run's "
+                        "verdict do not refuse the upload")
+    p.add_argument("--note", default=None, help="recorded in the floor history (e.g. the analysis path)")
+    p.add_argument("--owner-word", default=None,
+                   help="required when a row with a valid origin would fall (quote the owner)")
     p.add_argument("--ref", default=None)
     p.set_defaults(func=cmd_floor_set)
+
+    p = sub.add_parser("floor-void", help="remove floor rows whose origin was not a valid seed until a valid run exists")
+    p.add_argument("pad", choices=["pad1", "pad2"])
+    p.add_argument("--row", action="append", required=True)
+    p.add_argument("--why", required=True)
+    p.add_argument("--owner-word", default=None, help="required to void a row whose origin was valid")
+    p.add_argument("--ref", default=None)
+    p.set_defaults(func=cmd_floor_void)
 
     p = sub.add_parser("floor-band", help="per-row noise bands from repeat uploads of the same code")
     p.add_argument("pad", choices=["pad1", "pad2"])
