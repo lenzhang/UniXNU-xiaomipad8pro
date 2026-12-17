@@ -47,6 +47,7 @@ struct Aux {
   bool active() const { return ownsRoute; }
   bool trained() const { return trainedLink; }
   bool restorePending() const { return false; }
+  const char *restoreFailure() const { return nullptr; }
   bool routeLost(uint32_t &generation) const
   {
     generation = ticket.generation;
@@ -164,6 +165,7 @@ class PianoDp {
     now = at;
     uint64_t restoreDue = 0, statusDue = 0, cancelDue = 0;
     unsigned restoreRetries = 0;
+    const char *restoreLogged = nullptr;
     bool needSample = false;
 #include "DpWorkerTick.inc"
     CHECK(!streamLock.held && !portLock.held);
