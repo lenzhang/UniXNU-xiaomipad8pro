@@ -1311,6 +1311,49 @@ int main(int argc, char **argv)
 
 namespace piano::a830::render {
 
+class PureRecoveryTransport final : public piano::a830::detail::Transport {
+public:
+    explicit PureRecoveryTransport(std::shared_ptr<piano::a830::detail::Transport> inner)
+        : inner_(std::move(inner)) {}
+
+    IOReturn call(unsigned method, const void* in, size_t in_bytes,
+                  void* out, size_t* out_bytes) override
+    {
+        if (method == NativeAdrenoMethodBoMap && lost.load(std::memory_order_acquire)) {
+            if (!revive_on_map.load(std::memory_order_acquire)) {
+                ++refusals;
+                return kIOReturnNotReady; // 0xE00002D8, the pad2 creation refusal.
+            }
+            // The production VM gate revives before admitting this same BoMap.
+            lost.store(false, std::memory_order_release);
+            ++revives;
+        }
+        return inner_->call(method, in, in_bytes, out, out_bytes);
+    }
+
+    IOReturn map_cpu(unsigned token, bool coherent, uintptr_t& address, size_t& bytes) override
+    {
+        return inner_->map_cpu(token, coherent, address, bytes);
+    }
+    IOReturn unmap_cpu(unsigned token, uintptr_t address) override
+    {
+        return inner_->unmap_cpu(token, address);
+    }
+    void abandon() noexcept override { inner_->abandon(); }
+
+    void lose(bool can_revive)
+    {
+        revive_on_map.store(can_revive, std::memory_order_release);
+        lost.store(true, std::memory_order_release);
+    }
+
+    std::atomic<bool> lost{false}, revive_on_map{false};
+    std::atomic<unsigned> refusals{0}, revives{0};
+
+private:
+    std::shared_ptr<piano::a830::detail::Transport> inner_;
+};
+
 struct PureMockBackend {
     std::shared_ptr<piano::a830::detail::Transport> transport;
     std::unique_ptr<piano::a830::Engine> compute;
@@ -1324,11 +1367,11 @@ struct PureMockBackend {
         if (fail_open.load(std::memory_order_acquire))
             throw std::runtime_error("simulated accelerator open failure");
         constexpr uint64_t vaSize = UINT64_C(4) << 30;
-        transport = piano::a830::detail::make_mock({
+        transport = std::make_shared<PureRecoveryTransport>(piano::a830::detail::make_mock({
             .raytracing = false,
             .window_bytes = vaSize,
             .ledger = &ledger,
-        });
+        }));
         NativeAdrenoAbiDeviceInfo info{};
         piano::a830::IovaWindow upper{};
         if (transport->query(NativeAdrenoMethodGetDeviceInfo, info) != kIOReturnSuccess ||
@@ -1412,6 +1455,62 @@ using piano::a830::render::PureMockBackend;
 - (NSUInteger)drawableID { return 0; }
 @end
 
+static void testPostRecoveryCreations(id<MTLDevice> device)
+{
+    auto* io = static_cast<piano::a830::render::PureRecoveryTransport*>(
+        gDirectDeviceState->backend->transport.get());
+    constexpr NSUInteger noCopyBytes = 53248;
+    void* refusedPages = nullptr;
+    require(posix_memalign(&refusedPages, 4096, noCopyBytes) == 0, "aligned refused no-copy pages");
+    io->lose(false); // Mutation: no VM-gate revive, so the real BoMap NotReady persists.
+    id<MTLBuffer> refused = [device newBufferWithBytesNoCopy:refusedPages length:noCopyBytes
+        options:MTLResourceStorageModeShared deallocator:nil];
+    require(refused == nil, "post-loss creation unexpectedly succeeded without a revive");
+    free(refusedPages);
+    require(io->refusals == 1 && io->revives == 0, "one real NotReady refusal and no implicit test revive");
+    require(failure_count(FailureReason::creation_buffer_refused) == 1,
+            "the refused no-copy creation is accounted once");
+    const auto refusal = gLogCapture.firstFaultMessage(FailureReason::creation_buffer_refused);
+    requireContains(refusal, "op=newBufferNoCopy storage=shared size=53248", "real no-copy context");
+    requireContains(refusal, "PianoA830 render BoMap", "BoMap refusal names its holder");
+    requireContains(refusal, "-536870184", "real kIOReturnNotReady value");
+
+    io->lose(true); // The first VM access performs the one-shot reset and reopens the gate.
+    auto texture = [&](NSUInteger width, NSUInteger height, MTLStorageMode storage) {
+        auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:width height:height mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead;
+        desc.storageMode = storage;
+        return [device newTextureWithDescriptor:desc];
+    };
+    NSMutableArray* live = [NSMutableArray array];
+    id<MTLTexture> privateTexture = texture(3200, 2136, MTLStorageModePrivate);
+    id<MTLTexture> compositeTexture = texture(3200, 2136, MTLStorageModeManaged);
+    id<MTLTexture> captureTexture = texture(518, 64, MTLStorageModeManaged);
+    require(privateTexture && compositeTexture && captureTexture,
+            "full-screen private, composite managed and 518x64 capture textures succeed after revive");
+    [live addObject:privateTexture];
+    [live addObject:compositeTexture];
+    [live addObject:captureTexture];
+
+    void* pages = nullptr;
+    require(posix_memalign(&pages, 4096, noCopyBytes) == 0, "aligned post-recovery no-copy pages");
+    id<MTLBuffer> noCopy = [device newBufferWithBytesNoCopy:pages length:noCopyBytes
+        options:MTLResourceStorageModeShared deallocator:^(void* p, NSUInteger) { free(p); }];
+    require(noCopy != nil, "53248-byte shared newBufferNoCopy succeeds after revive");
+    [live addObject:noCopy];
+    require(io->revives == 1 && io->refusals == 1 && live.count == 4,
+            "one VM-gate revive admits every later creation without another refusal");
+    std::cout << "PASS post-recovery Metal creations: 3200x2136 private/managed BGRA8, "
+                 "518x64 managed BGRA8, 53248-byte shared no-copy; mutation refuses\n";
+
+    // The following legacy checks count their own first failures from zero.
+    reset_failure_accounting_for_tests();
+    gLogCapture.clear(300'000'000'000ULL);
+    record_failure(FailureReason::device_open_failed, "op=open_direct cause=master_disabled");
+    record_failure(FailureReason::device_open_failed, "op=open_direct detail=simulated accelerator open failure");
+}
+
 static void testPureDirectPaths(NSData *vectorAddAir)
 {
     reset_failure_accounting_for_tests();
@@ -1442,6 +1541,7 @@ static void testPureDirectPaths(NSData *vectorAddAir)
     PureMockBackend::fail_open.store(false, std::memory_order_release);
     id<MTLDevice> device = native_bridge_metal_open_direct(0x1000, 42);
     require(device != nil, "failed to open mock NAMDirectDevice");
+    testPostRecoveryCreations(device);
 
     // 2. creation_heap_refused (sparse heap type + zero size)
     {
