@@ -136,7 +136,7 @@ bool appendTiming(OSArray *array, OSArray *, unsigned id, unsigned width, unsign
   elements.push_back({width, height, hz, id, mode ? mode->hfp : 0});
   return array->setObject(nullptr);
 }
-enum { vblFired, vblankIrqFired, jobDoneAction, plugFired, gPowerStates };
+enum { vblFired, vblankIrqFired, jobDoneAction, holdKickAction, plugFired, gPowerStates };
 constexpr unsigned kMillisecondScale = 1000000;
 enum { THREAD_UNINT, THREAD_TIMED_OUT };
 void clock_interval_to_deadline(unsigned interval, unsigned scale, uint64_t *deadline) { *deadline = uint64_t(interval) * scale; }
@@ -197,6 +197,13 @@ struct Event {
 using IOTimerEventSource = Event;
 using IOInterruptEventSource = Event;
 using IOCommandGate = Event;
+// The display hold's kick registration (GopDisplayHold.h's table lives in NativeGOPPresenter.cpp, which needs a real
+// work loop): here registrations are counted, so start_hardware's unconditional kick registration stays checked.
+namespace gophold {
+inline unsigned kickRegistrations = 0;
+inline bool registerKick(Event *) { return ++kickRegistrations, true; }
+inline void unregisterKick(Event *) { --kickRegistrations; }
+}
 namespace IOMFB
 {
 struct RefreshTimingAttributes;
@@ -241,6 +248,17 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   OSArray *fModeIDs = nullptr;
   Event *fVBL = nullptr, *fVblankIrq = nullptr, *fModeGate = nullptr, *fModeWorkLoop = nullptr, *fJobDone = nullptr,
         *fPlugTimer = nullptr;
+  // The swap timeline (NativeGopDisplay::SwapState in the driver): only the display hold's kick source matters here.
+  struct SwapState {
+    struct Hold {
+      Event *kick = nullptr;
+      bool kickRegistered = false;
+      uint32_t swapID = 0;
+      uint64_t deferredSwaps = 0, deferrals = 0, expired = 0;
+    } hold;
+  };
+  SwapState timeline;
+  SwapState *fSwapTimeline = &timeline;
   Event *getWorkLoop() { return Event::source(); }
   Event *getPlatform() { return Event::source(); }
   IOService *getProvider() { return nullptr; }
@@ -695,6 +713,8 @@ void testGpliteFollowsLayers()
   panel.status = kIOReturnSuccess;
   panel.reportedHz = 120;
   assert(panel.start(&nub) && panel.registered && panel.connected);
+  // start_hardware creates the hold's kick source and registers it on the work loop (GopDisplayHold.h, 2026-12-14).
+  assert(panel.fSwapTimeline->hold.kick && panel.fSwapTimeline->hold.kickRegistered);
   assert(panel.fMaxLayers == 2 && panel.maxLayers == 2 && panel.gplite && panel.gplitePublications == 1 && panel.gpliteRemovals == 0);
   assert(!panel.sclCursor);
   // Every display that keeps one composed plane registers without the key: external, physical DP, the cursor off, no DMA4 cursor

@@ -13,7 +13,9 @@ methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLi
            'static gopdirect::Surface ioSurfacePackedRgb(', 'IOMemoryDescriptor *NativeGopDisplay::fillFlip(',
            'IOMemoryDescriptor *NativeGopDisplay::fillCursorGlyph(', 'void NativeGopDisplay::recordCursor(',
            'bool NativeGopDisplay::runCursorJob(', 'void NativeGopDisplay::cursorRefusal(', 'bool NativeGopDisplay::openSource(',
-           'uint32_t NativeGopDisplay::callDirectFrame(', 'bool NativeGopDisplay::restoreDirect(',
+           'uint32_t NativeGopDisplay::callDirectFrame(',
+           # caaf54b29 marked the definition noinline; the anchor must carry the attribute
+           'bool __attribute__((noinline)) NativeGopDisplay::restoreDirect(',
            'bool NativeGopDisplay::directProducerReady(', 'bool NativeGopDisplay::directSourcesCurrent(',
            'bool NativeGopDisplay::runDirectJob(', 'bool NativeGopDisplay::runDpCursorShadow(']
 start = [driver.index(method) for method in methods]
