@@ -3,9 +3,9 @@
 
 // Multiple compute consumers of one real, pitch-repacked IOSurface must share
 // the encoder's shadow. The mock models the MSL stores on the decoded images.
-namespace dm26Fixture {
+namespace dm28Fixture {
 
-using dm25Fixture::Surface;
+using dm27Fixture::Surface;
 enum class Mode { tiles, raw };
 struct Simulation {
     const Surface* surface = nullptr;
@@ -21,13 +21,13 @@ static Simulation simulation;
 const detail::MockDispatch::Image& image(const detail::MockDispatch& dispatch, size_t index,
                                          const Surface& surface)
 {
-    require(index < dispatch.images.size(), "dm26 decoded dispatch lost an image binding");
+    require(index < dispatch.images.size(), "dm28 decoded dispatch lost an image binding");
     const auto& result = dispatch.images[index];
     const size_t rowBytes = surface.width * surface.bytesPerPixel;
     require(result.width == surface.width && result.height == surface.height &&
             result.row_bytes != surface.pitch &&
             result.bytes.size() >= (surface.height - 1) * result.row_bytes + rowBytes,
-            "dm26 binding is not the repacked IOSurface shadow");
+            "dm28 binding is not the repacked IOSurface shadow");
     return result;
 }
 
@@ -64,10 +64,10 @@ void simulate(const detail::MockDispatch& dispatch)
     ++s.calls;
     if (s.mode == Mode::tiles) {
         require(dispatch.images.size() == 1 && dispatch.arguments[0].bytes.size() == sizeof(uint32_t),
-                "dm26 tile dispatch bindings differ");
+                "dm28 tile dispatch bindings differ");
         uint32_t right = 0;
         std::memcpy(&right, dispatch.arguments[0].bytes.data(), sizeof(right));
-        require(right < 2, "dm26 tile argument is not a half selector");
+        require(right < 2, "dm28 tile argument is not a half selector");
         const auto& bound = image(dispatch, 0, *s.surface);
         s.addresses[right] = bound.address;
         s.seen |= 1u << right;
@@ -80,7 +80,7 @@ void simulate(const detail::MockDispatch& dispatch)
         s.seen |= 1;
         paint(image(dispatch, 0, *s.surface), *s.surface, s.format, false, false);
     } else {
-        require(dispatch.images.size() == 2, "dm26 reader lost its source or destination");
+        require(dispatch.images.size() == 2, "dm28 reader lost its source or destination");
         s.seen |= 2;
         const auto& source = image(dispatch, 0, *s.surface);
         const auto& destination = image(dispatch, 1, *s.surface);
@@ -97,7 +97,7 @@ void finish(id<MTLCommandBuffer> commands)
     [commands waitUntilCompleted];
     symbol<decltype(&piano_phase3_host_completion)>("piano_phase3_host_completion")(nullptr);
     require(commands.status == MTLCommandBufferStatusCompleted && !commands.error,
-            commands.error.localizedDescription.UTF8String ?: "dm26 shared-shadow command failed");
+            commands.error.localizedDescription.UTF8String ?: "dm28 shared-shadow command failed");
 }
 
 void requireRows(const void* bytes, const std::vector<uint8_t>& wanted, const Surface& surface,
@@ -112,12 +112,12 @@ void requireRows(const void* bytes, const std::vector<uint8_t>& wanted, const Su
 void tiles(id<MTLDevice> device, id<MTLComputePipelineState> pipeline, Surface& surface,
            MTLPixelFormat format)
 {
-    auto wanted = dm25Fixture::expected(surface, format);
+    auto wanted = dm27Fixture::expected(surface, format);
     simulation = Simulation{&surface, format, Mode::tiles};
     symbol<decltype(&piano_phase3_host_completion)>("piano_phase3_host_completion")(simulate);
     auto commands = [[device newCommandQueue] commandBuffer];
     @autoreleasepool {
-        auto target = dm25Fixture::texture(device, surface, format);
+        auto target = dm27Fixture::texture(device, surface, format);
         auto encoder = [commands computeCommandEncoder];
         [encoder setComputePipelineState:pipeline];
         [encoder setTexture:target atIndex:0];
@@ -131,11 +131,11 @@ void tiles(id<MTLDevice> device, id<MTLComputePipelineState> pipeline, Surface& 
     const auto before = readStats();
     finish(commands);
     const auto after = readStats();
-    require(simulation.seen == 3, "dm26 tile halves did not both execute");
+    require(simulation.seen == 3, "dm28 tile halves did not both execute");
     require(simulation.addresses[0] == simulation.addresses[1],
-            "dm26 tile dispatches did not share one shadow");
-    require(after.blits == before.blits + 2, "dm26 tiles did not use one copy-in and one copy-out");
-    require(surface.readAll() == wanted, "dm26 tile rows or IOSurface padding differ");
+            "dm28 tile dispatches did not share one shadow");
+    require(after.blits == before.blits + 2, "dm28 tiles did not use one copy-in and one copy-out");
+    require(surface.readAll() == wanted, "dm28 tile rows or IOSurface padding differ");
 }
 
 std::vector<uint8_t> copiedSurface(const Surface& source, const Surface& destination,
@@ -151,15 +151,15 @@ std::vector<uint8_t> copiedSurface(const Surface& source, const Surface& destina
 void raw(id<MTLDevice> device, id<MTLComputePipelineState> writer, id<MTLComputePipelineState> reader,
          Surface& source, Surface& destination, MTLPixelFormat format, bool secondEncoder, bool blitAfter)
 {
-    auto wanted = dm25Fixture::expected(source, format);
+    auto wanted = dm27Fixture::expected(source, format);
     auto wantedDestination = copiedSurface(source, destination, wanted);
     simulation = Simulation{&source, format, Mode::raw, wanted};
     symbol<decltype(&piano_phase3_host_completion)>("piano_phase3_host_completion")(simulate);
     auto commands = [[device newCommandQueue] commandBuffer];
     auto readback = [device newBufferWithLength:source.pitch * source.height options:shared];
     @autoreleasepool {
-        auto input = dm25Fixture::texture(device, source, format);
-        auto output = dm25Fixture::texture(device, destination, format);
+        auto input = dm27Fixture::texture(device, source, format);
+        auto output = dm27Fixture::texture(device, destination, format);
         auto encoder = [commands computeCommandEncoder];
         [encoder setComputePipelineState:writer];
         [encoder setTexture:input atIndex:0];
@@ -185,12 +185,12 @@ void raw(id<MTLDevice> device, id<MTLComputePipelineState> writer, id<MTLCompute
         }
     }
     finish(commands);
-    require(simulation.seen == 3, "dm26 RAW writer or reader did not execute");
+    require(simulation.seen == 3, "dm28 RAW writer or reader did not execute");
     require(destination.readAll() == wantedDestination,
-            secondEncoder ? "dm26 second compute encoder read stale source rows"
-                          : "dm26 same-encoder reader read stale source rows");
+            secondEncoder ? "dm28 second compute encoder read stale source rows"
+                          : "dm28 same-encoder reader read stale source rows");
     if (blitAfter)
-        requireRows(readback.contents, wanted, source, "dm26 same-buffer blit read stale source rows");
+        requireRows(readback.contents, wanted, source, "dm28 same-buffer blit read stale source rows");
 }
 
 void failed(id<MTLDevice> device, id<MTLComputePipelineState> writer, Surface& surface,
@@ -198,12 +198,12 @@ void failed(id<MTLDevice> device, id<MTLComputePipelineState> writer, Surface& s
 {
     // Commit with another encoder open: none of the encoded compute or its
     // encoder-end publication task may run.
-    dm25Fixture::failedCase(device, writer, surface, format);
+    dm27Fixture::failedCase(device, writer, surface, format);
 }
 
-} // namespace dm26Fixture
+} // namespace dm28Fixture
 
-static void dm26(id<MTLDevice> device, char**)
+static void dm28(id<MTLDevice> device, char**)
 {
     NSString* source = @R"msl(
         #include <metal_stdlib>
@@ -249,31 +249,31 @@ static void dm26(id<MTLDevice> device, char**)
     )msl";
     NSError* error = nil;
     auto library = [device newLibraryWithSource:source options:nil error:&error];
-    require(library, error.localizedDescription.UTF8String ?: "dm26 compile shared-shadow kernels");
+    require(library, error.localizedDescription.UTF8String ?: "dm28 compile shared-shadow kernels");
     auto pipeline = [&](const char* name) {
         auto result = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@(name)]
                                                             error:&error];
-        require(result, error.localizedDescription.UTF8String ?: "dm26 create shared-shadow pipeline");
+        require(result, error.localizedDescription.UTF8String ?: "dm28 create shared-shadow pipeline");
         return result;
     };
     auto tileHalf = pipeline("tile_half"), tileByte = pipeline("tile_byte");
     auto writeHalf = pipeline("write_half"), writeByte = pipeline("write_byte");
     auto copyHalf = pipeline("copy_half"), copyByte = pipeline("copy_byte");
     {
-        auto x = dm25Fixture::makeSurface(MTLPixelFormatRGBA16Float, 72, 64, 576);
-        auto y = dm25Fixture::makeSurface(MTLPixelFormatRGBA16Float, 72, 64, 576);
-        dm26Fixture::tiles(device, tileHalf, x, MTLPixelFormatRGBA16Float);
-        dm26Fixture::raw(device, writeHalf, copyHalf, x, y, MTLPixelFormatRGBA16Float, false, false);
-        dm26Fixture::raw(device, writeHalf, copyHalf, x, y, MTLPixelFormatRGBA16Float, true, true);
-        dm26Fixture::failed(device, writeHalf, x, MTLPixelFormatRGBA16Float);
+        auto x = dm27Fixture::makeSurface(MTLPixelFormatRGBA16Float, 72, 64, 576);
+        auto y = dm27Fixture::makeSurface(MTLPixelFormatRGBA16Float, 72, 64, 576);
+        dm28Fixture::tiles(device, tileHalf, x, MTLPixelFormatRGBA16Float);
+        dm28Fixture::raw(device, writeHalf, copyHalf, x, y, MTLPixelFormatRGBA16Float, false, false);
+        dm28Fixture::raw(device, writeHalf, copyHalf, x, y, MTLPixelFormatRGBA16Float, true, true);
+        dm28Fixture::failed(device, writeHalf, x, MTLPixelFormatRGBA16Float);
     }
     {
-        auto x = dm25Fixture::makeSurface(MTLPixelFormatRGBA8Unorm, 20, 12, 96);
-        auto y = dm25Fixture::makeSurface(MTLPixelFormatRGBA8Unorm, 20, 12, 96);
-        dm26Fixture::tiles(device, tileByte, x, MTLPixelFormatRGBA8Unorm);
-        dm26Fixture::raw(device, writeByte, copyByte, x, y, MTLPixelFormatRGBA8Unorm, false, false);
-        dm26Fixture::raw(device, writeByte, copyByte, x, y, MTLPixelFormatRGBA8Unorm, true, true);
-        dm26Fixture::failed(device, writeByte, x, MTLPixelFormatRGBA8Unorm);
+        auto x = dm27Fixture::makeSurface(MTLPixelFormatRGBA8Unorm, 20, 12, 96);
+        auto y = dm27Fixture::makeSurface(MTLPixelFormatRGBA8Unorm, 20, 12, 96);
+        dm28Fixture::tiles(device, tileByte, x, MTLPixelFormatRGBA8Unorm);
+        dm28Fixture::raw(device, writeByte, copyByte, x, y, MTLPixelFormatRGBA8Unorm, false, false);
+        dm28Fixture::raw(device, writeByte, copyByte, x, y, MTLPixelFormatRGBA8Unorm, true, true);
+        dm28Fixture::failed(device, writeByte, x, MTLPixelFormatRGBA8Unorm);
     }
-    puts("dm-26-linear-storage-shadow-share: tiles, RAW encoders, blit, RGBA16F/RGBA8 padding and failure passed");
+    puts("dm-28-linear-storage-shadow-share: tiles, RAW encoders, blit, RGBA16F/RGBA8 padding and failure passed");
 }

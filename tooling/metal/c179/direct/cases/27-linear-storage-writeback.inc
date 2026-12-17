@@ -5,7 +5,7 @@
 // The host transport decodes but does not execute shader ISA, so its completion
 // hook performs the same alternating-pixel stores on the decoded shadow. The
 // pad probe executes the MSL itself; dropping the completion copy-out fails here.
-namespace dm25Fixture {
+namespace dm27Fixture {
 
 struct Surface {
     IOSurfaceRef ref = nullptr;
@@ -18,11 +18,11 @@ struct Surface {
     std::vector<uint8_t> readAll() const
     {
         require(IOSurfaceLock(ref, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess,
-                "dm25 lock IOSurface for CPU readback");
+                "dm27 lock IOSurface for CPU readback");
         const auto* base = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(ref));
         std::vector<uint8_t> result(base, base + allocation);
         require(IOSurfaceUnlock(ref, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess,
-                "dm25 unlock IOSurface after CPU readback");
+                "dm27 unlock IOSurface after CPU readback");
         return result;
     }
 };
@@ -52,16 +52,16 @@ Surface makeSurface(MTLPixelFormat format, unsigned width, unsigned height, size
     result.allocation = result.ref ? IOSurfaceGetAllocSize(result.ref) : 0;
     require(result.ref && IOSurfaceGetPlaneCount(result.ref) == 1 &&
             IOSurfaceGetBytesPerRowOfPlane(result.ref, 0) == pitch && result.allocation >= pitch * height + 64,
-            "dm25 exact-pitch IOSurfaceCreate");
-    require(pitch % 16 == 0, "dm25 fixture pitch is not 16-byte aligned");
+            "dm27 exact-pitch IOSurfaceCreate");
+    require(pitch % 16 == 0, "dm27 fixture pitch is not 16-byte aligned");
     require(pitch % (format == MTLPixelFormatRGBA16Float ? 128 : 64) != 0,
-            "dm25 fixture pitch does not require repacking");
-    require(rowBytes <= pitch, "dm25 fixture row exceeds its pitch");
-    require(IOSurfaceLock(result.ref, 0, nullptr) == kIOReturnSuccess, "dm25 lock IOSurface initialization");
+            "dm27 fixture pitch does not require repacking");
+    require(rowBytes <= pitch, "dm27 fixture row exceeds its pitch");
+    require(IOSurfaceLock(result.ref, 0, nullptr) == kIOReturnSuccess, "dm27 lock IOSurface initialization");
     auto* base = static_cast<uint8_t*>(IOSurfaceGetBaseAddress(result.ref));
     for (size_t i = 0; i < result.allocation; ++i)
         base[i] = uint8_t((i * 37 + 11) ^ 0x5c);
-    require(IOSurfaceUnlock(result.ref, 0, nullptr) == kIOReturnSuccess, "dm25 unlock IOSurface initialization");
+    require(IOSurfaceUnlock(result.ref, 0, nullptr) == kIOReturnSuccess, "dm27 unlock IOSurface initialization");
     result.before = result.readAll();
     return result;
 }
@@ -108,13 +108,13 @@ void simulateStores(const detail::MockDispatch& dispatch)
         if (image.width != s.width || image.height != s.height || image.row_bytes == s.pitch)
             continue;
         require(image.bytes.size() >= (s.height - 1) * image.row_bytes + rowBytes,
-                "dm25 decoded shadow is shorter than its logical rows");
+                "dm27 decoded shadow is shorter than its logical rows");
         auto* bytes = const_cast<std::byte*>(image.bytes.data());
         for (unsigned y = 0; y < s.height; ++y)
             std::memcpy(bytes + y * image.row_bytes, simulation.pixels.data() + y * s.pitch, rowBytes);
         ++matched;
     }
-    require(matched == 1, "dm25 compute did not bind exactly one repacked shadow");
+    require(matched == 1, "dm27 compute did not bind exactly one repacked shadow");
 }
 
 id<MTLTexture> texture(id<MTLDevice> device, const Surface& surface, MTLPixelFormat format)
@@ -124,7 +124,7 @@ id<MTLTexture> texture(id<MTLDevice> device, const Surface& surface, MTLPixelFor
     desc.storageMode = MTLStorageModeShared;
     desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     auto result = [device newTextureWithDescriptor:desc iosurface:surface.ref plane:0];
-    require(result && result.bufferBytesPerRow == surface.pitch, "dm25 import exact-pitch IOSurface");
+    require(result && result.bufferBytesPerRow == surface.pitch, "dm27 import exact-pitch IOSurface");
     return result;
 }
 
@@ -154,12 +154,12 @@ void writeCase(id<MTLDevice> device, id<MTLComputePipelineState> pipeline, Surfa
     callback(nullptr);
     const auto after = readStats();
     require(commands.status == MTLCommandBufferStatusCompleted && !commands.error,
-            "dm25 writable shadow command failed");
-    require(simulation.calls != 0, "dm25 writable shadow did not reach its decoded dispatch");
-    require(handlerSawRows, "dm25 completion handler ran before the IOSurface rows were published");
-    require(after.blits == before.blits + 2, "dm25 writable import did not issue copy-in plus copy-out");
-    require(surface.readAll() == wanted, "dm25 copy-out rows or preserved padding differ from the pattern");
-    require(IOSurfaceGetUseCount(surface.ref) == 0, "dm25 completion left the IOSurface in use");
+            "dm27 writable shadow command failed");
+    require(simulation.calls != 0, "dm27 writable shadow did not reach its decoded dispatch");
+    require(handlerSawRows, "dm27 completion handler ran before the IOSurface rows were published");
+    require(after.blits == before.blits + 2, "dm27 writable import did not issue copy-in plus copy-out");
+    require(surface.readAll() == wanted, "dm27 copy-out rows or preserved padding differ from the pattern");
+    require(IOSurfaceGetUseCount(surface.ref) == 0, "dm27 completion left the IOSurface in use");
 }
 
 void readOnlyCase(id<MTLDevice> device, id<MTLComputePipelineState> pipeline, Surface& surface,
@@ -180,7 +180,7 @@ void readOnlyCase(id<MTLDevice> device, id<MTLComputePipelineState> pipeline, Su
     [commands waitUntilCompleted];
     const auto after = readStats();
     require(commands.status == MTLCommandBufferStatusCompleted && surface.readAll() == beforePixels &&
-            after.blits == before.blits + 1, "dm25 sampling-only binding gained a write-back");
+            after.blits == before.blits + 1, "dm27 sampling-only binding gained a write-back");
 }
 
 void failedCase(id<MTLDevice> device, id<MTLComputePipelineState> pipeline, Surface& surface, MTLPixelFormat format)
@@ -199,12 +199,12 @@ void failedCase(id<MTLDevice> device, id<MTLComputePipelineState> pipeline, Surf
     [commands commit];
     [commands waitUntilCompleted];
     require(commands.status == MTLCommandBufferStatusError && commands.error &&
-            surface.readAll() == beforePixels, "dm25 failed command published its writable shadow");
+            surface.readAll() == beforePixels, "dm27 failed command published its writable shadow");
 }
 
-} // namespace dm25Fixture
+} // namespace dm27Fixture
 
-static void dm25(id<MTLDevice> device, char**)
+static void dm27(id<MTLDevice> device, char**)
 {
     NSString* source = @R"msl(
         #include <metal_stdlib>
@@ -228,21 +228,21 @@ static void dm25(id<MTLDevice> device, char**)
     )msl";
     NSError* error = nil;
     auto library = [device newLibraryWithSource:source options:nil error:&error];
-    require(library, error.localizedDescription.UTF8String ?: "dm25 compile linear storage kernels");
+    require(library, error.localizedDescription.UTF8String ?: "dm27 compile linear storage kernels");
     auto half = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"write_half"] error:&error];
     auto byte = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"write_byte"] error:&error];
     auto sample = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"sample_half"] error:&error];
-    require(half && byte && sample, error.localizedDescription.UTF8String ?: "dm25 create pipelines");
+    require(half && byte && sample, error.localizedDescription.UTF8String ?: "dm27 create pipelines");
     {
-        auto surface = dm25Fixture::makeSurface(MTLPixelFormatRGBA16Float, 72, 64, 576);
-        dm25Fixture::writeCase(device, half, surface, MTLPixelFormatRGBA16Float);
-        dm25Fixture::readOnlyCase(device, sample, surface, MTLPixelFormatRGBA16Float);
-        dm25Fixture::failedCase(device, half, surface, MTLPixelFormatRGBA16Float);
+        auto surface = dm27Fixture::makeSurface(MTLPixelFormatRGBA16Float, 72, 64, 576);
+        dm27Fixture::writeCase(device, half, surface, MTLPixelFormatRGBA16Float);
+        dm27Fixture::readOnlyCase(device, sample, surface, MTLPixelFormatRGBA16Float);
+        dm27Fixture::failedCase(device, half, surface, MTLPixelFormatRGBA16Float);
     }
     {
-        auto surface = dm25Fixture::makeSurface(MTLPixelFormatRGBA8Unorm, 20, 12, 96);
-        dm25Fixture::writeCase(device, byte, surface, MTLPixelFormatRGBA8Unorm);
-        dm25Fixture::failedCase(device, byte, surface, MTLPixelFormatRGBA8Unorm);
+        auto surface = dm27Fixture::makeSurface(MTLPixelFormatRGBA8Unorm, 20, 12, 96);
+        dm27Fixture::writeCase(device, byte, surface, MTLPixelFormatRGBA8Unorm);
+        dm27Fixture::failedCase(device, byte, surface, MTLPixelFormatRGBA8Unorm);
     }
-    puts("dm-25-linear-storage-writeback: RGBA16F 576 and RGBA8 96 pitches, rows, padding, read-only and failure passed");
+    puts("dm-27-linear-storage-writeback: RGBA16F 576 and RGBA8 96 pitches, rows, padding, read-only and failure passed");
 }
