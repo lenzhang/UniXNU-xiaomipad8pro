@@ -30,6 +30,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CommonCrypto/CommonDigest.h>
+#import <dlfcn.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -61,6 +62,7 @@ struct FormatInfo {
 
 static FormatInfo formatInfo(NSUInteger fmt) {
     switch (fmt) {
+    case 1:   return {"A8Unorm", 1};
     case 10:  return {"R8Unorm", 1};
     case 25:  return {"R16Float", 2};
     case 30:  return {"RG8Unorm", 2};
@@ -107,6 +109,16 @@ static bool pixelNonZero(const uint8_t *px, NSUInteger fmt, size_t bpp) {
         std::memcpy(h, px, 8);
         return ((h[0] & 0x7fffu) | (h[1] & 0x7fffu) | (h[2] & 0x7fffu) | (h[3] & 0x7fffu)) != 0;
     }
+    if (fmt == 65 && bpp == 4) {
+        uint16_t h[2];
+        std::memcpy(h, px, 4);
+        return ((h[0] & 0x7fffu) | (h[1] & 0x7fffu)) != 0;
+    }
+    if (fmt == 25 && bpp == 2) {
+        uint16_t h;
+        std::memcpy(&h, px, 2);
+        return (h & 0x7fffu) != 0;
+    }
     for (size_t i = 0; i < bpp; ++i) {
         if (px[i] != 0) return true;
     }
@@ -127,8 +139,24 @@ static std::string formatPixel(const uint8_t *px, NSUInteger fmt, size_t bpp) {
         std::snprintf(buf, sizeof(buf), "(%d,%d)", rg[0], rg[1]);
         return buf;
     }
+    if (fmt == 65 && bpp == 4) {
+        uint16_t h[2];
+        std::memcpy(h, px, 4);
+        std::snprintf(buf, sizeof(buf), "(%.5g,%.5g)", fp16ToFloat(h[0]), fp16ToFloat(h[1]));
+        return buf;
+    }
+    if (fmt == 25 && bpp == 2) {
+        uint16_t h;
+        std::memcpy(&h, px, 2);
+        std::snprintf(buf, sizeof(buf), "(%.5g)", fp16ToFloat(h));
+        return buf;
+    }
     if ((fmt == 80 || fmt == 81 || fmt == 70 || fmt == 71) && bpp == 4) {
         std::snprintf(buf, sizeof(buf), "(%u,%u,%u,%u)", px[0], px[1], px[2], px[3]);
+        return buf;
+    }
+    if ((fmt == 1 || fmt == 10) && bpp == 1) {
+        std::snprintf(buf, sizeof(buf), "(%u)", px[0]);
         return buf;
     }
     if (fmt == 115 && bpp == 8) {
@@ -358,11 +386,12 @@ static id tNewSurfaceTex(id self, SEL s, MTLTextureDescriptor *desc, IOSurfaceRe
         const uint32_t code = surface ? IOSurfaceGetPixelFormat(surface) : 0;
         const char name[5] = {(char)(code >> 24), (char)(code >> 16), (char)(code >> 8), (char)code, 0};
         std::lock_guard<std::mutex> lk(gLock);
-        logf("SURFACE TEXTURE %lux%lu fmt %lu (%s) usage 0x%lx storage %lu plane %lu over '%s' %zux%zu -> %p\n",
+        logf("SURFACE TEXTURE %lux%lu fmt %lu (%s) usage 0x%lx storage %lu plane %lu over '%s' %zux%zu bpr=%zu -> %p\n",
              (unsigned long)desc.width, (unsigned long)desc.height,
              (unsigned long)desc.pixelFormat, formatInfo(desc.pixelFormat).name,
              (unsigned long)desc.usage, (unsigned long)desc.storageMode, (unsigned long)plane,
              name, surface ? IOSurfaceGetWidth(surface) : 0, surface ? IOSurfaceGetHeight(surface) : 0,
+             surface ? IOSurfaceGetBytesPerRow(surface) : 0,
              (__bridge void *)t);
     }
     return t;
@@ -370,13 +399,13 @@ static id tNewSurfaceTex(id self, SEL s, MTLTextureDescriptor *desc, IOSurfaceRe
 
 static void dumpBufWords(const char *what, const void *p, size_t n, NSUInteger idx) {
     if (!p || !n) return;
-    const size_t count = std::min<size_t>(n / 4, 16);
+    const size_t count = std::min<size_t>(n / 4, 60);
     const float *f = (const float *)p;
     const uint32_t *u = (const uint32_t *)p;
     logf("    %s[%lu] %zuB f:", what, (unsigned long)idx, n);
     for (size_t k = 0; k < count; ++k) logf(" %.4g", f[k]);
     logf(" | u32:");
-    for (size_t k = 0; k < std::min<size_t>(count, 8); ++k) logf(" 0x%08x", u[k]);
+    for (size_t k = 0; k < std::min<size_t>(count, 16); ++k) logf(" 0x%08x", u[k]);
     logf("\n");
 }
 
@@ -499,7 +528,7 @@ static void tFBuf(id self, SEL s, id<MTLBuffer> b, NSUInteger o, NSUInteger i) {
     if (gCapturePasses) {
         std::lock_guard<std::mutex> lk(gLock);
         if (b && b.storageMode != MTLStorageModePrivate && b.contents && o < b.length)
-            dumpBufWords("fbuf", (const uint8_t *)b.contents + o, std::min<size_t>(64, b.length - o), i);
+            dumpBufWords("fbuf", (const uint8_t *)b.contents + o, std::min<size_t>(240, b.length - o), i);
         else
             logf("    fbuf[%lu] %p +%lu\n", (unsigned long)i, (__bridge void *)b, (unsigned long)o);
     }
@@ -894,6 +923,335 @@ static void waitTrackedCBs() {
     }
 }
 
+static void cleanStaleOutputs(NSString *outNS) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:outNS error:nil];
+    for (NSString *name in items) {
+        if ([name hasPrefix:@"pass"] || [name hasPrefix:@"glass_"] || [name hasPrefix:@"rb_"] ||
+            [name hasPrefix:@"field."] || [name hasPrefix:@"final."] ||
+            [name isEqualToString:@"state.log"] || [name isEqualToString:@"passes.txt"] ||
+            [name isEqualToString:@"extras.txt"] || [name isEqualToString:@"glyph.png"] ||
+            [name isEqualToString:@"backdrop.png"]) {
+            [fm removeItemAtPath:[outNS stringByAppendingPathComponent:name] error:nil];
+        }
+    }
+}
+
+static void exportCGImageRaw(CGImageRef img, const std::string &outDir, const std::string &stem,
+                             double zeroDist, double oneDist, std::string &outSha, size_t &outNZ) {
+    outSha = "none";
+    outNZ = 0;
+    if (!img) return;
+    size_t fw = CGImageGetWidth(img), fh = CGImageGetHeight(img), frow = CGImageGetBytesPerRow(img);
+    CFDataRef fdata = CGDataProviderCopyData(CGImageGetDataProvider(img));
+    if (!fdata) return;
+    const uint8_t *src = CFDataGetBytePtr(fdata);
+    size_t len = (size_t)CFDataGetLength(fdata);
+    std::vector<uint8_t> packed(fw * fh * 4, 0);
+    for (size_t y = 0; y < fh; ++y) {
+        size_t off = y * frow;
+        if (off + fw * 4 <= len)
+            std::memcpy(packed.data() + y * fw * 4, src + off, fw * 4);
+    }
+    CFRelease(fdata);
+    for (size_t i = 0; i < fw * fh; ++i)
+        if (pixelNonZero(packed.data() + i * 4, 70, 4)) ++outNZ;
+    outSha = sha256Hex(packed.data(), packed.size());
+    {
+        std::ofstream ofs(outDir + "/" + stem + ".raw", std::ios::binary);
+        ofs.write((const char *)packed.data(), (std::streamsize)packed.size());
+    }
+    {
+        std::ofstream meta(outDir + "/" + stem + ".txt");
+        meta << "width=" << fw << "\nheight=" << fh << "\nformat=70\nfmt_name=RGBA8Unorm\nbpp=4\n"
+             << "zero=" << zeroDist << "\none=" << oneDist
+             << "\nnonzero=" << outNZ << "\nsha256=" << outSha << "\n";
+    }
+    clockWriteImage(img, [NSString stringWithUTF8String:(outDir + "/" + stem + ".png").c_str()]);
+}
+
+static CALayer *buildGlassClockScene(size_t W, size_t H, CGRect clockRect,
+                                     CGImageRef photo, CGImageRef field,
+                                     double zeroDist, double oneDist) {
+    const double minDist = std::min(zeroDist, oneDist);
+    const double maxDist = std::max(zeroDist, oneDist);
+    CALayer *root = [CALayer layer];
+    root.bounds = CGRectMake(0, 0, W, H);
+    root.position = CGPointMake(W / 2.0, H / 2.0);
+
+    CALayer *bg = [CALayer layer];
+    bg.frame = root.bounds;
+    bg.contents = (__bridge id)photo;
+    [root addSublayer:bg];
+
+    auto makeElem = [&](CGRect bounds) -> CALayer * {
+        CALayer *e = [NSClassFromString(@"CASDFElementLayer") layer];
+        e.frame = bounds;
+        [e setValue:@"contents" forKey:@"mode"];
+        [e setValue:@(zeroDist) forKey:@"contentsZeroValueDistance"];
+        [e setValue:@(oneDist) forKey:@"contentsOneValueDistance"];
+        e.contents = (__bridge id)field;
+        e.contentsScale = 1.0;
+        return e;
+    };
+
+    // Layer 1: Dedicated CASDFShadowEffect layer (matches DesignLibrary Glass+Layers SDFLayer.shadow
+    // with knockout=true, exercising UberShader::sdf_shadow_punchout).
+    if (NSClassFromString(@"CASDFShadowEffect") != Nil) {
+        CALayer *shLayer = [NSClassFromString(@"CASDFLayer") layer];
+        shLayer.frame = clockRect;
+        id shEff = [NSClassFromString(@"CASDFShadowEffect") new];
+        CGColorRef dropCol = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 0.50);
+        [shEff setValue:(__bridge id)dropCol forKey:@"color"];
+        [shEff setValue:@18.0 forKey:@"radius"];
+        [shEff setValue:[NSValue valueWithSize:CGSizeMake(-12.0, -16.0)] forKey:@"offset"];
+        [shEff setValue:@YES forKey:@"punchout"];
+        [shEff setValue:@NO forKey:@"invert"];
+        [shLayer setValue:shEff forKey:@"effect"];
+        [shLayer addSublayer:makeElem(shLayer.bounds)];
+        [root addSublayer:shLayer];
+        CGColorRelease(dropCol);
+    }
+
+    // Layer 2: CABackdropLayer with CAFilter("glassBackground") consuming CASDFOutputEffect,
+    // including DesignLibrary TextRegularClearSpec + V2TextDefaults shadow, ringShadow, and darkSpecular.
+    CALayer *bd = [NSClassFromString(@"CABackdropLayer") layer];
+    bd.frame = clockRect;
+    [bd setValue:@YES forKey:@"enabled"];
+    [bd setValue:@1.0 forKey:@"scale"];
+    [bd setValue:@NO forKey:@"sourceSublayerDefinesBounds"];
+    [bd setValue:@YES forKey:@"disableFilterCache"];
+
+    CALayer *sdfOut = [NSClassFromString(@"CASDFLayer") layer];
+    sdfOut.name = @"sdf_source";
+    sdfOut.frame = bd.bounds;
+    id outEff = [NSClassFromString(@"CASDFOutputEffect") new];
+    [outEff setValue:@(minDist) forKey:@"minimum"];
+    [outEff setValue:@(maxDist) forKey:@"maximum"];
+    [sdfOut setValue:outEff forKey:@"effect"];
+    [sdfOut addSublayer:makeElem(sdfOut.bounds)];
+    [bd addSublayer:sdfOut];
+
+    id gf = ((id (*)(id, SEL, id))objc_msgSend)(NSClassFromString(@"CAFilter"),
+                                                sel_registerName("filterWithType:"), @"glassBackground");
+    [gf setValue:@"sdf_source" forKey:@"inputSourceSublayerName"];
+    [gf setValue:@10.0 forKey:@"inputBlurRadius"];
+    [gf setValue:@0.0 forKey:@"inputBlurDistance0"];
+    [gf setValue:@(-4.0) forKey:@"inputBlurDistance1"];
+    [gf setValue:@(-12.0) forKey:@"inputBlurDistance2"];
+    [gf setValue:@(-24.0) forKey:@"inputBlurDistance3"];
+    [gf setValue:@0.25 forKey:@"inputBlurOpacity0"];
+    [gf setValue:@0.60 forKey:@"inputBlurOpacity1"];
+    [gf setValue:@0.85 forKey:@"inputBlurOpacity2"];
+    [gf setValue:@1.00 forKey:@"inputBlurOpacity3"];
+    [gf setValue:@(-22.0) forKey:@"inputInnerRefractionAmount"];
+    [gf setValue:@16.0 forKey:@"inputInnerRefractionHeight"];
+    [gf setValue:@(-6.0) forKey:@"inputOuterRefractionAmount"];
+    [gf setValue:@8.0 forKey:@"inputOuterRefractionHeight"];
+    [gf setValue:@1.0 forKey:@"inputRefractionOpacity"];
+    [gf setValue:@6.0 forKey:@"inputBleedBlurRadius"];
+    [gf setValue:@0.35 forKey:@"inputBleedAmount"];
+    [gf setValue:@10.0 forKey:@"inputBleedHeight"];
+    [gf setValue:@0.25 forKey:@"inputBleedOpacity"];
+    CGColorRef whiteFill = CGColorCreateGenericRGB(1.0, 1.0, 1.0, 0.36);
+    CGColorRef shadowCol = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 0.72);
+    [gf setValue:(__bridge id)whiteFill forKey:@"inputFaceColorMatrixFillColor"];
+    [gf setValue:@1.0 forKey:@"inputFaceOpacity"];
+    [gf setValue:@0.18 forKey:@"inputFaceColorMatrixBlack"];
+    [gf setValue:@1.04 forKey:@"inputFaceColorMatrixWhite"];
+    [gf setValue:@1.18 forKey:@"inputFaceColorMatrixSaturation"];
+    // V2TextDefaults.darkSpecular -> glassBackground key/fill highlight
+    [gf setValue:@0.50 forKey:@"inputKeyFillHighlightAmount"];
+    [gf setValue:@(M_PI_2) forKey:@"inputKeyFillHighlightAngle"];
+    [gf setValue:@1.0 forKey:@"inputKeyFillHighlightHeight"];
+    [gf setValue:@(M_PI_2) forKey:@"inputKeyFillHighlightSpread"];
+    [gf setValue:@(2.0 * M_PI / 3.0) forKey:@"inputKeyFillHighlightSpreadSDR"];
+    [gf setValue:@(-1.0) forKey:@"inputKeyFillHighlightEffectOffset"];
+    [gf setValue:@(-0.2) forKey:@"inputKeyFillHighlightColorBias"];
+    // glassBackground shadow (direction-dependent backdrop sample + soft erfc falloff)
+    [gf setValue:(__bridge id)shadowCol forKey:@"inputShadowColorMatrixFillColor"];
+    [gf setValue:@0.0 forKey:@"inputShadowColorMatrixBlack"];
+    [gf setValue:@0.42 forKey:@"inputShadowColorMatrixWhite"];
+    [gf setValue:@0.85 forKey:@"inputShadowColorMatrixSaturation"];
+    [gf setValue:@0.55 forKey:@"inputShadowOpacity"];
+    [gf setValue:@0.50 forKey:@"inputShadowVibrancyContribution"];
+    [gf setValue:@14.0 forKey:@"inputShadowAmount"];
+    [gf setValue:@18.0 forKey:@"inputShadowHeight"];
+    [gf setValue:@20.0 forKey:@"inputShadowRadius"];
+    [gf setValue:@14.0 forKey:@"inputShadowBlurRadius"];
+    [gf setValue:@0.0 forKey:@"inputShadowDistanceOffset"];
+    [gf setValue:[NSValue valueWithPoint:NSMakePoint(-10.0, -14.0)] forKey:@"inputShadowOffset"];
+    // V2TextDefaults.ringShadow
+    [gf setValue:[NSValue valueWithSize:CGSizeMake(0.0, 8.0)] forKey:@"inputRingShadowOffset"];
+    [gf setValue:@4.0 forKey:@"inputRingShadowStrokeWidth"];
+    [gf setValue:@5.0 forKey:@"inputRingShadowBlurRadius"];
+    [gf setValue:@0.38 forKey:@"inputRingShadowOpacity"];
+    [gf setValue:@0.0 forKey:@"inputRingShadowMask"];
+    [gf setValue:@YES forKey:@"inputClamp"];
+    [gf setValue:@YES forKey:@"inputClampPreserveHue"];
+    bd.filters = @[gf];
+    [root addSublayer:bd];
+
+    // Layer 3: Additive specular rim CASDFKeyFillHighlightEffect
+    CALayer *hlLayer = [NSClassFromString(@"CASDFLayer") layer];
+    hlLayer.frame = clockRect;
+    id hlEff = [NSClassFromString(@"CASDFKeyFillHighlightEffect") new];
+    CGColorRef keyCol = CGColorCreateGenericRGB(1.0, 1.0, 1.0, 0.55);
+    CGColorRef fillCol = CGColorCreateGenericRGB(1.0, 1.0, 1.0, 0.25);
+    [hlEff setValue:(__bridge id)keyCol forKey:@"keyColor"];
+    [hlEff setValue:(__bridge id)fillCol forKey:@"fillColor"];
+    [hlEff setValue:@(0.785) forKey:@"keyAngle"];
+    [hlEff setValue:@(-2.356) forKey:@"fillAngle"];
+    [hlEff setValue:@9.0 forKey:@"keyHeight"];
+    [hlEff setValue:@9.0 forKey:@"fillHeight"];
+    [hlEff setValue:@0.55 forKey:@"keyAmount"];
+    [hlEff setValue:@0.28 forKey:@"fillAmount"];
+    [hlEff setValue:@2.2 forKey:@"keySpread"];
+    [hlEff setValue:@2.2 forKey:@"fillSpread"];
+    [hlLayer setValue:hlEff forKey:@"effect"];
+    hlLayer.compositingFilter = @"plusL";
+    [hlLayer addSublayer:makeElem(hlLayer.bounds)];
+    [root addSublayer:hlLayer];
+
+    // Layer 4: CASDFGlassHighlightEffect (curved directional glass highlight)
+    if (NSClassFromString(@"CASDFGlassHighlightEffect") != Nil) {
+        CALayer *ghLayer = [NSClassFromString(@"CASDFLayer") layer];
+        ghLayer.frame = clockRect;
+        id ghEff = [NSClassFromString(@"CASDFGlassHighlightEffect") new];
+        CGColorRef ghCol = CGColorCreateGenericRGB(1.0, 1.0, 1.0, 0.30);
+        [ghEff setValue:(__bridge id)ghCol forKey:@"color"];
+        [ghEff setValue:@8.0 forKey:@"height"];
+        [ghEff setValue:@(0.785) forKey:@"angle"];
+        [ghEff setValue:@0.75 forKey:@"spread"];
+        [ghEff setValue:@0.55 forKey:@"amount"];
+        [ghEff setValue:@0.50 forKey:@"curvature"];
+        [ghLayer setValue:ghEff forKey:@"effect"];
+        ghLayer.compositingFilter = @"plusL";
+        [ghLayer addSublayer:makeElem(ghLayer.bounds)];
+        [root addSublayer:ghLayer];
+        CGColorRelease(ghCol);
+    }
+
+    CGColorRelease(whiteFill); CGColorRelease(shadowCol);
+    CGColorRelease(keyCol); CGColorRelease(fillCol);
+    return root;
+}
+
+static CGImageRef generateRenderBoxSDF(id<MTLDevice> device, CGImageRef glyph,
+                                       size_t w, size_t h, double zeroDist, double oneDist) {
+    void *rb = dlopen("/System/Library/PrivateFrameworks/RenderBox.framework/RenderBox", RTLD_LAZY);
+    if (!rb) {
+        logf("RB: dlopen RenderBox failed: %s\n", dlerror() ?: "?");
+        return nullptr;
+    }
+    Class rbDeviceCls = NSClassFromString(@"RBDevice");
+    Class rbListCls = NSClassFromString(@"RBDisplayList");
+    Class rbSurfCls = NSClassFromString(@"RBSurface");
+    if (!rbDeviceCls || !rbListCls || !rbSurfCls) {
+        logf("RB: missing RenderBox classes\n");
+        return nullptr;
+    }
+    id rbDev = ((id (*)(id, SEL, id))objc_msgSend)([rbDeviceCls alloc], sel_registerName("initWithDevice:"), device);
+    if (!rbDev) {
+        logf("RB: initWithDevice returned nil\n");
+        return nullptr;
+    }
+    id dl = [rbListCls new];
+    ((void (*)(id, SEL, CGRect))objc_msgSend)(dl, sel_registerName("setContentRect:"), CGRectMake(0, 0, (CGFloat)w, (CGFloat)h));
+    ((void (*)(id, SEL, double))objc_msgSend)(dl, sel_registerName("setDeviceScale:"), 1.0);
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(dl, sel_registerName("setLinearColors:"), YES);
+    // SwiftUI.SDFLayer.update calls RBDrawingStateAddDistanceFilter2(zero=+96, one=-96, scale=1, flags=0x04)
+    // so exterior corners (0,0,0,0) naturally represent +maxDist and glyph interiors approach 1.0 (-maxDist).
+    ((void (*)(id, SEL))objc_msgSend)(dl, sel_registerName("save"));
+    ((void (*)(id, SEL, double, double, double, uint32_t))objc_msgSend)(
+        dl, sel_registerName("addDistanceFilterWithZeroDistance:oneDistance:scale:flags:"),
+        oneDist, zeroDist, 1.0, 0x04u);
+    ((void (*)(id, SEL))objc_msgSend)(dl, sel_registerName("beginLayer"));
+    CGContextRef ctx = ((CGContextRef (*)(id, SEL, float))objc_msgSend)(
+        dl, sel_registerName("beginCGContextWithAlpha:"), 1.0f);
+    if (ctx) {
+        CGContextTranslateCTM(ctx, 0, (CGFloat)h);
+        CGContextScaleCTM(ctx, 1.0, -1.0);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), glyph);
+        ((void (*)(id, SEL))objc_msgSend)(dl, sel_registerName("endCGContext"));
+    }
+    ((void (*)(id, SEL, float, int32_t))objc_msgSend)(
+        dl, sel_registerName("drawLayerWithAlpha:blendMode:"), 1.0f, 0);
+    ((void (*)(id, SEL))objc_msgSend)(dl, sel_registerName("restore"));
+
+    size_t passesBefore = 0;
+    {
+        std::lock_guard<std::mutex> lk(gLock);
+        passesBefore = gPasses.size();
+    }
+    id surf = [rbSurfCls new];
+    // Select a linear 8-bit colorMode (BGRA8Unorm/RGBA8Unorm, non-sRGB) so CASDFElementLayer
+    // reads linear distance/gradient values directly without sRGB gamma skew.
+    int32_t linearMode = 0;
+    SEL pfSel = sel_registerName("pixelFormatForColorMode:displayList:flags:");
+    if ([rbDev respondsToSelector:pfSel]) {
+        for (int32_t m = 0; m < 16; ++m) {
+            NSUInteger pf = ((NSUInteger (*)(id, SEL, int32_t, id, uint32_t))objc_msgSend)(
+                rbDev, pfSel, m, nil, 0u);
+            if (pf == MTLPixelFormatBGRA8Unorm || pf == MTLPixelFormatRGBA8Unorm) {
+                linearMode = m;
+                break;
+            }
+        }
+    }
+    ((void (*)(id, SEL, int32_t))objc_msgSend)(surf, sel_registerName("setColorMode:"), linearMode);
+    ((void (*)(id, SEL, CGSize))objc_msgSend)(surf, sel_registerName("setSize:"), CGSizeMake((CGFloat)w, (CGFloat)h));
+    ((void (*)(id, SEL, double))objc_msgSend)(surf, sel_registerName("setScale:"), 1.0);
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(surf, sel_registerName("setClearsBackground:"), YES);
+    ((void (*)(id, SEL, id))objc_msgSend)(surf, sel_registerName("setDisplayList:"), dl);
+    BOOL updated = ((BOOL (*)(id, SEL, id))objc_msgSend)(
+        surf, sel_registerName("updateUsingDevice:"), rbDev);
+    waitTrackedCBs();
+    logf("RB: colorMode=%d updateUsingDevice=%d\n", linearMode, (int)updated);
+
+    // Find the last pass written by RenderBox matching (w, h) and build a CGImage from our shared readback buffer
+    // (avoiding -[RBSurface copyCGImageUsingDevice:] which calls getBytes: on a Private texture on AGX).
+    std::shared_ptr<PassRecord> finalPass;
+    {
+        std::lock_guard<std::mutex> lk(gLock);
+        for (size_t i = passesBefore; i < gPasses.size(); ++i) {
+            const auto &p = gPasses[i];
+            if (p->width == w && p->height == h && p->blitOk && p->readbackBuf &&
+                (p->format == 80 || p->format == 81 || p->format == 70 || p->format == 71)) {
+                finalPass = p;
+            }
+        }
+    }
+    logf("RB: updateUsingDevice=%d passes=%zu finalPass=%u fmt=%lu\n",
+         (int)updated, gPasses.size() - passesBefore,
+         finalPass ? finalPass->index : 0u,
+         finalPass ? (unsigned long)finalPass->format : 0ul);
+    if (!finalPass || !finalPass->readbackBuf.contents) return nullptr;
+
+    const uint8_t *src = (const uint8_t *)finalPass->readbackBuf.contents;
+    std::vector<uint8_t> rgba(w * h * 4);
+    bool isBGRA = (finalPass->format == 80 || finalPass->format == 81);
+    for (size_t i = 0; i < w * h; ++i) {
+        if (isBGRA) {
+            rgba[i * 4 + 0] = src[i * 4 + 2];
+            rgba[i * 4 + 1] = src[i * 4 + 1];
+            rgba[i * 4 + 2] = src[i * 4 + 0];
+            rgba[i * 4 + 3] = src[i * 4 + 3];
+        } else {
+            std::memcpy(rgba.data() + i * 4, src + i * 4, 4);
+        }
+    }
+    bool isSRGB = (finalPass->format == 81 || finalPass->format == 71);
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(isSRGB ? kCGColorSpaceSRGB : kCGColorSpaceLinearSRGB);
+    CGContextRef outCtx = CGBitmapContextCreate(rgba.data(), w, h, 8, w * 4, cs,
+                                                kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!outCtx) return nullptr;
+    CGImageRef outImg = CGBitmapContextCreateImage(outCtx);
+    CGContextRelease(outCtx);
+    return outImg;
+}
+
 static int runDump(const std::string &outDir, int numFrames) {
     (void)clockGlyphImage;
     (void)clockAddScene;
@@ -909,6 +1267,7 @@ static int runDump(const std::string &outDir, int numFrames) {
                      outDir.c_str(), dirErr.localizedDescription.UTF8String);
         return 1;
     }
+    cleanStaleOutputs(outNS);
 
     std::string stateLogPath = outDir + "/state.log";
     gStateLog = std::fopen(stateLogPath.c_str(), "w");
@@ -958,18 +1317,21 @@ static int runDump(const std::string &outDir, int numFrames) {
 
     installHooks(device, q);
 
-    // Phase 1: Generate glyph SDF (track CBs and wait explicitly so field.raw is complete even on pre-859f16442 pad2).
+    // Phase 1: Generate glyph SDF via CASDFGenerator at non-64-byte-aligned dimensions (683x317)
+    // with generous padding around "12:00" and maxDistance=96 (so JFA covers all corners cleanly with zero
+    // top-left sentinel artifact and soft shadows reach full falloff).
     constexpr size_t W = 960, H = 540;
-    constexpr size_t GW = 720, GH = 280;
+    constexpr size_t GW = 683, GH = 317;
+    constexpr double kMinDist = -96.0, kMaxDist = 96.0;
     CGImageRef glyph = clockRoundedGlyphImage(GW, GH);
     CGImageRef photo = clockBackdropPhotoImage(W, H);
     clockWriteImage(glyph, [outNS stringByAppendingPathComponent:@"glyph.png"]);
     clockWriteImage(photo, [outNS stringByAppendingPathComponent:@"backdrop.png"]);
 
     id req = [NSClassFromString(@"CASDFGeneratorRequest") new];
-    [req setValue:@30.0 forKey:@"maximumDistance"];
-    [req setValue:@(-30.0) forKey:@"zeroValueDistance"];
-    [req setValue:@(30.0) forKey:@"oneValueDistance"];
+    [req setValue:@(kMaxDist) forKey:@"maximumDistance"];
+    [req setValue:@(kMinDist) forKey:@"zeroValueDistance"];
+    [req setValue:@(kMaxDist) forKey:@"oneValueDistance"];
     [req setValue:@YES forKey:@"includeGradient"];
     [req setValue:@3.0 forKey:@"gradientSmoothing"];
     [req setValue:@0.0 forKey:@"padding"];
@@ -986,33 +1348,13 @@ static int runDump(const std::string &outDir, int numFrames) {
         return 1;
     }
 
-    // Export field.raw + field.txt so we verify SDF generator health alongside consumer passes.
-    size_t fw = CGImageGetWidth(field), fh = CGImageGetHeight(field), frow = CGImageGetBytesPerRow(field);
-    CFDataRef fdata = CGDataProviderCopyData(CGImageGetDataProvider(field));
-    std::string fieldSha = "none";
+    std::string fieldSha;
     size_t fieldNZ = 0;
-    if (fdata) {
-        const uint8_t *src = CFDataGetBytePtr(fdata);
-        size_t len = (size_t)CFDataGetLength(fdata);
-        std::vector<uint8_t> packed(fw * fh * 4, 0);
-        for (size_t y = 0; y < fh; ++y) {
-            size_t off = y * frow;
-            if (off + fw * 4 <= len)
-                std::memcpy(packed.data() + y * fw * 4, src + off, fw * 4);
-        }
-        CFRelease(fdata);
-        for (size_t i = 0; i < fw * fh; ++i)
-            if (pixelNonZero(packed.data() + i * 4, 70, 4)) ++fieldNZ;
-        fieldSha = sha256Hex(packed.data(), packed.size());
-        std::ofstream ofs(outDir + "/field.raw", std::ios::binary);
-        ofs.write((const char *)packed.data(), (std::streamsize)packed.size());
-        std::ofstream meta(outDir + "/field.txt");
-        meta << "width=" << fw << "\nheight=" << fh << "\nformat=70\nfmt_name=RGBA8Unorm\nbpp=4\n"
-             << "zero=-30\none=30\nnonzero=" << fieldNZ << "\nsha256=" << fieldSha << "\n";
-    }
-    logf("SDF field: %zux%zu nonzero=%zu sha256=%s\n", fw, fh, fieldNZ, fieldSha.c_str());
+    exportCGImageRaw(field, outDir, "field", kMinDist, kMaxDist, fieldSha, fieldNZ);
+    logf("SDF field (CASDFGenerator): %zux%zu nonzero=%zu sha256=%s\n",
+         CGImageGetWidth(field), CGImageGetHeight(field), fieldNZ, fieldSha.c_str());
 
-    // Phase 2: Build real macOS 27.3 login clock scene on offscreen IOSurface + CARenderer.
+    // Phase 2: Build real macOS 27.3 login clock + soft shadow scene on offscreen IOSurface + CARenderer.
     NSDictionary *sprops = @{
         (id)kIOSurfaceWidth: @(W),
         (id)kIOSurfaceHeight: @(H),
@@ -1030,118 +1372,9 @@ static int runDump(const std::string &outDir, int numFrames) {
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     id<MTLTexture> target = [device newTextureWithDescriptor:td iosurface:surf plane:0];
 
-    CALayer *root = [CALayer layer];
-    root.bounds = CGRectMake(0, 0, W, H);
-    root.position = CGPointMake(W / 2.0, H / 2.0);
-
-    CALayer *bg = [CALayer layer];
-    bg.frame = root.bounds;
-    bg.contents = (__bridge id)photo;
-    [root addSublayer:bg];
-
-    // Sub-rect clock frame (non-zero origin, matching loginwindow LUI2GlassTextView placement)
-    CGRect clockRect = CGRectMake(120, 170, GW, GH);
-
-    CALayer *bd = [NSClassFromString(@"CABackdropLayer") layer];
-    bd.frame = clockRect;
-    [bd setValue:@YES forKey:@"enabled"];
-    [bd setValue:@1.0 forKey:@"scale"];
-    [bd setValue:@YES forKey:@"sourceSublayerDefinesBounds"];
-    [bd setValue:@YES forKey:@"disableFilterCache"];
-
-    CALayer *sdfOut = [NSClassFromString(@"CASDFLayer") layer];
-    sdfOut.name = @"sdf_source";
-    sdfOut.frame = bd.bounds;
-    id outEff = [NSClassFromString(@"CASDFOutputEffect") new];
-    [outEff setValue:@(-30.0) forKey:@"minimum"];
-    [outEff setValue:@(30.0) forKey:@"maximum"];
-    [sdfOut setValue:outEff forKey:@"effect"];
-
-    CALayer *elem = [NSClassFromString(@"CASDFElementLayer") layer];
-    elem.frame = sdfOut.bounds;
-    [elem setValue:@"contents" forKey:@"mode"];
-    [elem setValue:@(-30.0) forKey:@"contentsZeroValueDistance"];
-    [elem setValue:@(30.0) forKey:@"contentsOneValueDistance"];
-    elem.contents = (__bridge id)field;
-    elem.contentsScale = 1.0;
-    [sdfOut addSublayer:elem];
-    [bd addSublayer:sdfOut];
-
-    id gf = ((id (*)(id, SEL, id))objc_msgSend)(NSClassFromString(@"CAFilter"),
-                                                sel_registerName("filterWithType:"), @"glassBackground");
-    [gf setValue:@"sdf_source" forKey:@"inputSourceSublayerName"];
-    [gf setValue:@12.0 forKey:@"inputBlurRadius"];
-    [gf setValue:@0.0 forKey:@"inputBlurDistance0"];
-    [gf setValue:@(-4.0) forKey:@"inputBlurDistance1"];
-    [gf setValue:@(-12.0) forKey:@"inputBlurDistance2"];
-    [gf setValue:@(-24.0) forKey:@"inputBlurDistance3"];
-    [gf setValue:@0.30 forKey:@"inputBlurOpacity0"];
-    [gf setValue:@0.70 forKey:@"inputBlurOpacity1"];
-    [gf setValue:@0.90 forKey:@"inputBlurOpacity2"];
-    [gf setValue:@1.00 forKey:@"inputBlurOpacity3"];
-    [gf setValue:@(-18.0) forKey:@"inputInnerRefractionAmount"];
-    [gf setValue:@16.0 forKey:@"inputInnerRefractionHeight"];
-    [gf setValue:@(-6.0) forKey:@"inputOuterRefractionAmount"];
-    [gf setValue:@8.0 forKey:@"inputOuterRefractionHeight"];
-    [gf setValue:@1.0 forKey:@"inputRefractionOpacity"];
-    [gf setValue:@6.0 forKey:@"inputBleedBlurRadius"];
-    [gf setValue:@0.35 forKey:@"inputBleedAmount"];
-    [gf setValue:@10.0 forKey:@"inputBleedHeight"];
-    [gf setValue:@0.25 forKey:@"inputBleedOpacity"];
-    CGColorRef whiteFill = CGColorCreateGenericRGB(1.0, 1.0, 1.0, 0.36);
-    CGColorRef shadowCol = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 0.25);
-    [gf setValue:(__bridge id)whiteFill forKey:@"inputFaceColorMatrixFillColor"];
-    [gf setValue:@1.0 forKey:@"inputFaceOpacity"];
-    [gf setValue:@0.18 forKey:@"inputFaceColorMatrixBlack"];
-    [gf setValue:@1.04 forKey:@"inputFaceColorMatrixWhite"];
-    [gf setValue:@1.18 forKey:@"inputFaceColorMatrixSaturation"];
-    [gf setValue:@0.65 forKey:@"inputKeyFillHighlightAmount"];
-    [gf setValue:@(0.785) forKey:@"inputKeyFillHighlightAngle"];
-    [gf setValue:@12.0 forKey:@"inputKeyFillHighlightHeight"];
-    [gf setValue:@1.8 forKey:@"inputKeyFillHighlightSpread"];
-    [gf setValue:@1.8 forKey:@"inputKeyFillHighlightSpreadSDR"];
-    [gf setValue:@0.5 forKey:@"inputKeyFillHighlightColorBias"];
-    [gf setValue:(__bridge id)shadowCol forKey:@"inputShadowColorMatrixFillColor"];
-    [gf setValue:@0.22 forKey:@"inputShadowOpacity"];
-    [gf setValue:@0.28 forKey:@"inputShadowAmount"];
-    [gf setValue:@10.0 forKey:@"inputShadowHeight"];
-    [gf setValue:@14.0 forKey:@"inputShadowRadius"];
-    [gf setValue:@10.0 forKey:@"inputShadowBlurRadius"];
-    [gf setValue:[NSValue valueWithPoint:NSMakePoint(0, -6)] forKey:@"inputShadowOffset"];
-    [gf setValue:@YES forKey:@"inputClamp"];
-    [gf setValue:@YES forKey:@"inputClampPreserveHue"];
-    bd.filters = @[gf];
-    [root addSublayer:bd];
-
-    CALayer *hlLayer = [NSClassFromString(@"CASDFLayer") layer];
-    hlLayer.frame = clockRect;
-    id hlEff = [NSClassFromString(@"CASDFKeyFillHighlightEffect") new];
-    CGColorRef keyCol = CGColorCreateGenericRGB(1.0, 1.0, 1.0, 0.55);
-    CGColorRef fillCol = CGColorCreateGenericRGB(1.0, 1.0, 1.0, 0.25);
-    [hlEff setValue:(__bridge id)keyCol forKey:@"keyColor"];
-    [hlEff setValue:(__bridge id)fillCol forKey:@"fillColor"];
-    [hlEff setValue:@(0.785) forKey:@"keyAngle"];
-    [hlEff setValue:@(-2.356) forKey:@"fillAngle"];
-    [hlEff setValue:@9.0 forKey:@"keyHeight"];
-    [hlEff setValue:@9.0 forKey:@"fillHeight"];
-    [hlEff setValue:@0.55 forKey:@"keyAmount"];
-    [hlEff setValue:@0.28 forKey:@"fillAmount"];
-    [hlEff setValue:@2.2 forKey:@"keySpread"];
-    [hlEff setValue:@2.2 forKey:@"fillSpread"];
-    [hlLayer setValue:hlEff forKey:@"effect"];
-    hlLayer.compositingFilter = @"plusL";
-    CALayer *elem2 = [NSClassFromString(@"CASDFElementLayer") layer];
-    elem2.frame = hlLayer.bounds;
-    [elem2 setValue:@"contents" forKey:@"mode"];
-    [elem2 setValue:@(-30.0) forKey:@"contentsZeroValueDistance"];
-    [elem2 setValue:@(30.0) forKey:@"contentsOneValueDistance"];
-    elem2.contents = (__bridge id)field;
-    elem2.contentsScale = 1.0;
-    [hlLayer addSublayer:elem2];
-    [root addSublayer:hlLayer];
-
-    CGColorRelease(whiteFill); CGColorRelease(shadowCol);
-    CGColorRelease(keyCol); CGColorRelease(fillCol);
+    // Sub-rect clock frame (non-zero, non-64-aligned origin and size matching loginwindow LUI2GlassTextView)
+    CGRect clockRect = CGRectMake(139, 131, GW, GH);
+    CALayer *root = buildGlassClockScene(W, H, clockRect, photo, field, kMinDist, kMaxDist);
 
     [CATransaction commit];
     [CATransaction flush];
@@ -1170,6 +1403,79 @@ static int runDump(const std::string &outDir, int numFrames) {
         [fence commit];
         [fence waitUntilCompleted];
     }
+
+    // Export final IOSurface as final.raw (tightly packed Metal row order) and final.png (upright)
+    // BEFORE running the RenderBox sub-probe so final.raw/final.png is purely the CASDFGenerator+shadow scene.
+    if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
+        std::fprintf(stderr, "FAIL: IOSurfaceLock failed\n");
+        CFRelease(surf); CGImageRelease(glyph); CGImageRelease(photo);
+        std::fclose(gStateLog);
+        return 1;
+    }
+    const uint8_t *sbase = (const uint8_t *)IOSurfaceGetBaseAddress(surf);
+    size_t srow = IOSurfaceGetBytesPerRow(surf);
+    std::vector<uint8_t> finalRaw(W * H * 4);
+    size_t finalNZ = 0;
+    for (size_t y = 0; y < H; ++y)
+        std::memcpy(finalRaw.data() + y * W * 4, sbase + y * srow, W * 4);
+    IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, nullptr);
+
+    // Phase 3: Sub-probe RenderBox RBDisplayList + addDistanceFilterWithZeroDistance (real SwiftUI.SDFLayer
+    // text SDF path, using RG16Float / R16Float filter_distance_fragment + distanceGradient_v1) + consumer.
+    gCurrentFrame = numFrames;
+    logf("=== RenderBox distance filter sub-probe (frame %d) ===\n", gCurrentFrame);
+    CGImageRef rbField = generateRenderBoxSDF(device, glyph, GW, GH, kMinDist, kMaxDist);
+    if (rbField) {
+        std::string rbSha;
+        size_t rbNZ = 0;
+        exportCGImageRaw(rbField, outDir, "rb_field", kMinDist, kMaxDist, rbSha, rbNZ);
+        logf("SDF field (RenderBox): %zux%zu nonzero=%zu sha256=%s\n",
+             CGImageGetWidth(rbField), CGImageGetHeight(rbField), rbNZ, rbSha.c_str());
+
+        gCurrentFrame = numFrames + 1;
+        logf("=== CA render with RenderBox SDF (frame %d) ===\n", gCurrentFrame);
+        CALayer *rbRoot = buildGlassClockScene(W, H, clockRect, photo, rbField, kMaxDist, kMinDist);
+        [CATransaction commit];
+        [CATransaction flush];
+        CARenderer *rbRenderer = [CARenderer rendererWithMTLTexture:target options:@{kCARendererMetalCommandQueue: q}];
+        rbRenderer.layer = rbRoot;
+        rbRenderer.bounds = CGRectMake(0, 0, W, H);
+        [CATransaction flush];
+        [rbRenderer beginFrameAtTime:CACurrentMediaTime() + gCurrentFrame timeStamp:nullptr];
+        [rbRenderer addUpdateRect:CGRectMake(0, 0, W, H)];
+        [rbRenderer render];
+        [rbRenderer endFrame];
+        waitTrackedCBs();
+        id<MTLCommandBuffer> fence = [q commandBuffer];
+        [fence commit];
+        [fence waitUntilCompleted];
+
+        if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
+            const uint8_t *rbBase = (const uint8_t *)IOSurfaceGetBaseAddress(surf);
+            size_t rbRow = IOSurfaceGetBytesPerRow(surf);
+            std::vector<uint8_t> rbFinalRaw(W * H * 4);
+            size_t rbFinalNZ = 0;
+            for (size_t y = 0; y < H; ++y)
+                std::memcpy(rbFinalRaw.data() + y * W * 4, rbBase + y * rbRow, W * 4);
+            IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, nullptr);
+            for (size_t i = 0; i < W * H; ++i)
+                if (pixelNonZero(rbFinalRaw.data() + i * 4, 80, 4)) ++rbFinalNZ;
+            std::string rbFinalSha = sha256Hex(rbFinalRaw.data(), rbFinalRaw.size());
+            {
+                std::ofstream fout(outDir + "/rb_final.raw", std::ios::binary);
+                fout.write((const char *)rbFinalRaw.data(), (std::streamsize)rbFinalRaw.size());
+            }
+            writeRawAsPNG(rbFinalRaw.data(), W, H, 80, true, outDir + "/rb_final.png");
+            {
+                std::ofstream fmeta(outDir + "/rb_final.txt");
+                fmeta << "width=" << W << "\nheight=" << H << "\nformat=80\nfmt_name=BGRA8Unorm\nbpp=4\n"
+                      << "nonzero=" << rbFinalNZ << "\nsha256=" << rbFinalSha << "\n";
+            }
+            logf("RB final: nonzero=%zu sha256=%s\n", rbFinalNZ, rbFinalSha.c_str());
+        }
+        CGImageRelease(rbField);
+    }
+
     gCapturePasses = false;
     gTrackCBs = false;
 
@@ -1250,21 +1556,7 @@ static int runDump(const std::string &outDir, int numFrames) {
         }
     }
 
-    // Export final IOSurface as final.raw (tightly packed Metal row order) and final.png (upright).
-    if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
-        std::fprintf(stderr, "FAIL: IOSurfaceLock failed\n");
-        CFRelease(surf); CGImageRelease(glyph); CGImageRelease(photo);
-        std::fclose(gStateLog);
-        return 1;
-    }
-    const uint8_t *sbase = (const uint8_t *)IOSurfaceGetBaseAddress(surf);
-    size_t srow = IOSurfaceGetBytesPerRow(surf);
-    std::vector<uint8_t> finalRaw(W * H * 4);
-    size_t finalNZ = 0;
-    for (size_t y = 0; y < H; ++y)
-        std::memcpy(finalRaw.data() + y * W * 4, sbase + y * srow, W * 4);
-    IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, nullptr);
-
+    // Export final.raw + final.png + final.txt (captured immediately after Phase 2 above).
     for (size_t i = 0; i < W * H; ++i)
         if (pixelNonZero(finalRaw.data() + i * 4, 80, 4)) ++finalNZ;
     std::string finalSha = sha256Hex(finalRaw.data(), finalRaw.size());
@@ -1408,7 +1700,28 @@ static DiffStats compareRaw(const std::vector<uint8_t> &a, const std::vector<uin
                         if (cd > useTol) differs = true;
                     }
                 }
-            } else if ((fmt == 80 || fmt == 81 || fmt == 70 || fmt == 71 || fmt == 10 || fmt == 30) && bpp >= 1) {
+            } else if (fmt == 65 && bpp == 4) {
+                uint16_t ha[2], hb[2];
+                std::memcpy(ha, pa, 4); std::memcpy(hb, pb, 4);
+                for (int c = 0; c < 2; ++c) {
+                    float fa = fp16ToFloat(ha[c]), fb = fp16ToFloat(hb[c]);
+                    if (std::isnan(fa) != std::isnan(fb)) { differs = true; d = 1e9; }
+                    else if (!std::isnan(fa)) {
+                        double cd = std::fabs((double)fa - (double)fb);
+                        if (cd > d) d = cd;
+                        if (cd > useTol) differs = true;
+                    }
+                }
+            } else if (fmt == 25 && bpp == 2) {
+                uint16_t ha, hb;
+                std::memcpy(&ha, pa, 2); std::memcpy(&hb, pb, 2);
+                float fa = fp16ToFloat(ha), fb = fp16ToFloat(hb);
+                if (std::isnan(fa) != std::isnan(fb)) { differs = true; d = 1e9; }
+                else if (!std::isnan(fa)) {
+                    d = std::fabs((double)fa - (double)fb);
+                    if (d > useTol) differs = true;
+                }
+            } else if ((fmt == 80 || fmt == 81 || fmt == 70 || fmt == 71 || fmt == 1 || fmt == 10 || fmt == 30) && bpp >= 1) {
                 for (size_t c = 0; c < bpp; ++c) {
                     double cd = std::fabs((double)pa[c] - (double)pb[c]);
                     if (cd > d) d = cd;
@@ -1489,13 +1802,39 @@ static int runCompare(const std::string &dirA, const std::string &dirB, double t
     std::printf("clockprobe --compare\n  A=%s\n  B=%s\n  tol=%s\n",
                 dirA.c_str(), dirB.c_str(), tol < 0 ? "default(0/0.01)" : std::to_string(tol).c_str());
 
-    // 1. Compare field.raw if present in both.
-    std::vector<uint8_t> fa, fb;
-    if (readFileBytes(dirA + "/field.raw", fa) && readFileBytes(dirB + "/field.raw", fb) &&
-        fa.size() == fb.size() && fa.size() == 720 * 280 * 4) {
-        DiffStats st = compareRaw(fa, fb, 720, 280, 70, 4, tol);
-        printDiffLine("field.raw", st, 720, 280, "RGBA8Unorm");
-        noteDiff("field.raw", st);
+    auto loadMetaWH = [](const std::string &path, size_t &w, size_t &h, NSUInteger &fmt, size_t &bpp) -> bool {
+        std::ifstream in(path);
+        if (!in) return false;
+        std::string line;
+        w = h = bpp = 0; fmt = 0;
+        while (std::getline(in, line)) {
+            auto eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+            if (k == "width") w = (size_t)std::strtoull(v.c_str(), nullptr, 10);
+            else if (k == "height") h = (size_t)std::strtoull(v.c_str(), nullptr, 10);
+            else if (k == "format") fmt = (NSUInteger)std::strtoull(v.c_str(), nullptr, 10);
+            else if (k == "bpp") bpp = (size_t)std::strtoull(v.c_str(), nullptr, 10);
+        }
+        return w > 0 && h > 0 && bpp > 0;
+    };
+
+    // 1. Compare field.raw and rb_field.raw if present in both.
+    for (const char *stem : {"field", "rb_field"}) {
+        size_t wa = 0, ha = 0, bppa = 0, wb = 0, hb = 0, bppb = 0;
+        NSUInteger fmta = 0, fmtb = 0;
+        std::vector<uint8_t> fa, fb;
+        if (loadMetaWH(dirA + "/" + stem + ".txt", wa, ha, fmta, bppa) &&
+            loadMetaWH(dirB + "/" + stem + ".txt", wb, hb, fmtb, bppb) &&
+            wa == wb && ha == hb && bppa == bppb &&
+            readFileBytes(dirA + "/" + stem + ".raw", fa) &&
+            readFileBytes(dirB + "/" + stem + ".raw", fb) &&
+            fa.size() == fb.size()) {
+            DiffStats st = compareRaw(fa, fb, wa, ha, fmta, bppa, tol);
+            std::string label = std::string(stem) + ".raw";
+            printDiffLine(label, st, wa, ha, formatInfo(fmta).name);
+            noteDiff(label, st);
+        }
     }
 
     // 2. Compare per-pass color0 dumps.
@@ -1587,7 +1926,7 @@ static int runCompare(const std::string &dirA, const std::string &dirB, double t
         }
     }
 
-    // 4. Compare final.raw (960x540 BGRA8).
+    // 4. Compare final.raw (and rb_final.raw if present).
     std::vector<uint8_t> fina, finb;
     if (readFileBytes(dirA + "/final.raw", fina) && readFileBytes(dirB + "/final.raw", finb) &&
         fina.size() == finb.size() && fina.size() == 960 * 540 * 4) {
@@ -1598,6 +1937,13 @@ static int runCompare(const std::string &dirA, const std::string &dirB, double t
     } else {
         std::printf("Final image: MISSING_OR_SIZE_MISMATCH\n");
         anyDiff = true;
+    }
+    std::vector<uint8_t> rbfa, rbfb;
+    if (readFileBytes(dirA + "/rb_final.raw", rbfa) && readFileBytes(dirB + "/rb_final.raw", rbfb) &&
+        rbfa.size() == rbfb.size() && rbfa.size() == 960 * 540 * 4) {
+        DiffStats st = compareRaw(rbfa, rbfb, 960, 540, 80, 4, tol);
+        printDiffLine("rb_final.raw", st, 960, 540, "BGRA8Unorm");
+        noteDiff("rb_final.raw", st);
     }
 
     std::printf("RESULT: %s FIRST_DIFF=%s diff_pixels=%zu bbox=%s\n",

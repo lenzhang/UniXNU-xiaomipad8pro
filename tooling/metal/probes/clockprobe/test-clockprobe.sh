@@ -19,13 +19,15 @@ codesign --verify --strict "$bin"
 "$bin" --dump "$tmp/run2" >/dev/null
 
 # Required outputs exist and are non-empty.
-for f in passes.txt extras.txt state.log final.raw final.png final.txt field.raw field.txt glyph.png backdrop.png; do
+for f in passes.txt extras.txt state.log final.raw final.png final.txt field.raw field.txt rb_field.raw rb_field.txt rb_final.raw rb_final.png glyph.png backdrop.png; do
     [ -s "$tmp/run1/$f" ] || { echo "FAIL: missing or empty $f" >&2; exit 1; }
 done
 
-# Confirm real glass_background consumer + SDF decode passes executed.
+# Confirm real glass_background consumer, CASDFShadowEffect (Tdfp), SDF decode (_Idfr), and RenderBox RG16Float passes executed.
 grep -q 'glass_background' "$tmp/run1/passes.txt" || { echo "FAIL: missing glass_background pass" >&2; exit 1; }
+grep -q 'Tdfp' "$tmp/run1/passes.txt" || { echo "FAIL: missing CASDFShadowEffect (Tdfp) pass" >&2; exit 1; }
 grep -q '_Idfr' "$tmp/run1/passes.txt" || { echo "FAIL: missing SDF decode pass" >&2; exit 1; }
+grep -q 'RG16Float' "$tmp/run1/passes.txt" || { echo "FAIL: missing RenderBox RG16Float distance filter pass" >&2; exit 1; }
 
 # Two consecutive host runs must compare EQUAL.
 "$bin" --compare "$tmp/run1" "$tmp/run2" >/dev/null
