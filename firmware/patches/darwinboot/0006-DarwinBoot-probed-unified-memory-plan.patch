@@ -221,7 +221,7 @@ index 0000000..f6268b1
 +
 +#endif
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
-index 963e266..4f7af63 100644
+index 963e266..3b04332d 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
 @@ -3,12 +3,14 @@
@@ -708,33 +708,33 @@ index 963e266..4f7af63 100644
 +  return ALIGN_VALUE (Policy + PolicySize, SIZE_16KB);
 +}
 +
-+// The panel's copy of the plan: the candidates and the holes first, the plan line last, so the line and the runs taken after
-+// it are what the screen keeps when a later step stops without a gadget (the panel is the only channel a refusal has).
++// The log's copy of the plan: the candidates and the holes first, the plan line last, so the line and the runs taken after
++// it are what the log keeps when a later step stops without a gadget (the log is the only channel a refusal has).
 +STATIC
 +VOID
 +MemoryPlanPrint (CONST MEMORY_PLAN *Plan)
 +{
 +  if (Plan->level == MEMORY_PLAN_LEVEL_REFUSE) {
-+    Print (L"DARWINBOOT: memory-plan REFUSE reason %u\n", Plan->reason);
++    DEBUG ((DEBUG_ERROR, "DARWINBOOT: memory-plan REFUSE reason %u\n", Plan->reason));
 +    return;
 +  }
 +  if (Plan->level == MEMORY_PLAN_LEVEL_L0) {
 +    for (UINTN Index = 0; Index < Plan->low_count; Index++) {
-+      Print (L"DARWINBOOT: memory-plan outside candidate 0x%lx..0x%lx\n",
-+             Plan->low[Index].base, Plan->low[Index].base + Plan->low[Index].size);
++      DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan outside candidate 0x%lx..0x%lx\n",
++              Plan->low[Index].base, Plan->low[Index].base + Plan->low[Index].size));
 +    }
 +  }
 +  for (UINTN Index = 0; Index < Plan->excluded_count; Index++) {
-+    Print (L"DARWINBOOT: memory-plan excluded 0x%lx..0x%lx\n",
-+           Plan->excluded[Index].base, Plan->excluded[Index].base + Plan->excluded[Index].size);
++    DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan excluded 0x%lx..0x%lx\n",
++            Plan->excluded[Index].base, Plan->excluded[Index].base + Plan->excluded[Index].size));
 +  }
-+  if (Plan->stranded_bytes) { Print (L"DARWINBOOT: memory-plan stranded %lu MiB\n", Plan->stranded_bytes >> 20); }
-+  Print (L"DARWINBOOT: memory-plan L%u reason %u base 0x%lx window 0x%lx usable 0x%lx excluded %u outside-candidate %lu MiB\n",
-+         Plan->level, Plan->reason, Plan->window_base, Plan->window_size, Plan->usable, Plan->excluded_count, Plan->outside_bytes >> 20);
++  if (Plan->stranded_bytes) { DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan stranded %lu MiB\n", Plan->stranded_bytes >> 20)); }
++  DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan L%u reason %u base 0x%lx window 0x%lx usable 0x%lx excluded %u outside-candidate %lu MiB\n",
++          Plan->level, Plan->reason, Plan->window_base, Plan->window_size, Plan->usable, Plan->excluded_count, Plan->outside_bytes >> 20));
 +}
 +
 +// MemoryPlanTake's three operations on the firmware's pages, in the header's own types (MEMORY_PLAN_U64 is not an EDK II
-+// type). Each prints its line, so the panel shows the events in their order.
++// type). Each logs its line, so the log shows the events in their order.
 +STATIC
 +int
 +MemoryPlanTakePages (VOID *Context, MEMORY_PLAN_U64 Base, MEMORY_PLAN_U64 Size, MEMORY_PLAN_U64 *Status)
@@ -743,10 +743,10 @@ index 963e266..4f7af63 100644
 +  EFI_STATUS Result = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES ((UINTN)Size), &Address);
 +  *Status = Result;
 +  if (EFI_ERROR (Result)) {
-+    Print (L"DARWINBOOT: memory-plan run 0x%lx..0x%lx refused: %r\n", Base, Base + Size, Result);
++    DEBUG ((DEBUG_ERROR, "DARWINBOOT: memory-plan run 0x%lx..0x%lx refused: %r\n", Base, Base + Size, Result));
 +    return 0;
 +  }
-+  Print (L"DARWINBOOT: memory-plan run 0x%lx..0x%lx allocated\n", Base, Base + Size);
++  DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan run 0x%lx..0x%lx allocated\n", Base, Base + Size));
 +  return 1;
 +}
 +
@@ -755,15 +755,15 @@ index 963e266..4f7af63 100644
 +MemoryPlanGivePages (VOID *Context, MEMORY_PLAN_U64 Base, MEMORY_PLAN_U64 Size)
 +{
 +  gBS->FreePages ((EFI_PHYSICAL_ADDRESS)Base, EFI_SIZE_TO_PAGES ((UINTN)Size));
-+  Print (L"DARWINBOOT: memory-plan run 0x%lx..0x%lx released\n", Base, Base + Size);
++  DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan run 0x%lx..0x%lx released\n", Base, Base + Size));
 +}
 +
-+// The L0 run Refused (its status) could not be taken: the panel says so, then shows the L1 plan that replaced it.
++// The L0 run Refused (its status) could not be taken: the log says so, then shows the L1 plan that replaced it.
 +STATIC
 +VOID
 +MemoryPlanFellBack (VOID *Context, unsigned int Refused, MEMORY_PLAN_U64 Status, CONST MEMORY_PLAN *Plan)
 +{
-+  Print (L"DARWINBOOT: memory-plan fallback L1 after run %u: %r\n", Refused, (EFI_STATUS)Status);
++  DEBUG ((DEBUG_ERROR, "DARWINBOOT: memory-plan fallback L1 after run %u: %r\n", Refused, (EFI_STATUS)Status));
 +  MemoryPlanPrint (Plan);
 +}
 +
@@ -772,10 +772,10 @@ index 963e266..4f7af63 100644
 +VOID
 +MemoryPlanRefused (CONST CHAR8 *Step, EFI_STATUS Status)
 +{
-+  Print (L"DARWINBOOT: memory-plan %a refused: %r\n", Step, Status);
++  DEBUG ((DEBUG_ERROR, "DARWINBOOT: memory-plan %a refused: %r\n", Step, Status));
 +}
 +
-+// (a) The plan is on the panel before the first AllocatePages, and one line follows per run taken. (b) A run the firmware will
++// (a) The plan is in the log before the first AllocatePages, and one line follows per run taken. (b) A run the firmware will
 +// not give at its address completes the boot as L1 (today's window, from the same map) instead of refusing it: *Plan becomes
 +// that L1 plan, so the placeholders and boot_args describe the window that was taken. No AllocateAnyPages: a window keeps its
 +// address. The runs held on return are Plan->high[0..*Allocated); an error holds none.
@@ -793,8 +793,8 @@ index 963e266..4f7af63 100644
 +  Outcome = MemoryPlanTake (Plan, Uefi, (unsigned int)UefiCount, KernelOffset, &Alloc, &Take);
 +  if (Outcome == MEMORY_PLAN_TAKEN_NOT) {
 +    if (Plan->level == MEMORY_PLAN_LEVEL_REFUSE) {
-+      Print (L"DARWINBOOT: memory-plan fallback L1 after run %u: %r; no conventional run holds a 3 GiB window\n",
-+             Take.refused, (EFI_STATUS)Take.refused_status);
++      DEBUG ((DEBUG_ERROR, "DARWINBOOT: memory-plan fallback L1 after run %u: %r; no conventional run holds a 3 GiB window\n",
++               Take.refused, (EFI_STATUS)Take.refused_status));
 +    }
 +    return (EFI_STATUS)Take.status;
 +  }
@@ -1128,7 +1128,7 @@ index 963e266..4f7af63 100644
    if (Request->Ramdisk != NULL) {
      if (KeepPacked) { CopyMem ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize); }
      else { CopyRamdisk ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize, RamdiskPacked); }
-@@ -1074,15 +1312,67 @@ Boot (
+@@ -1074,15 +1312,66 @@ Boot (
    FreePool (Tree); Tree = NULL;
    FreePool (TreePath); TreePath = NULL;
    Root->Close (Root); Root = NULL;
@@ -1140,34 +1140,34 @@ index 963e266..4f7af63 100644
 +  if (Memory.Present && (Plan.level == MEMORY_PLAN_LEVEL_L0)) {
 +    ExtraDmaCount = ExtraRamInheritedDmaWhy (ExtraDma, 0, TRUE, FALSE, &DmaWhyBefore);
 +    ExtraDmaBefore = ExtraDmaCount;
-+    Print (L"DARWINBOOT: memory-plan inherited DMA %d ranges before ExitBootServices\n", (INT32)ExtraDmaCount);
++    DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan inherited DMA %d ranges before ExitBootServices\n", (INT32)ExtraDmaCount));
 +    DEBUG ((DEBUG_ERROR, "DARWINBOOT: inherited DMA before ExitBootServices %d why %a %a 0x%x 0x%x\n", (INT32)ExtraDmaCount,
 +            ExtraRamWhyName (DmaWhyBefore.reason), ExtraRamCtrlName (DmaWhyBefore.controller), DmaWhyBefore.a, DmaWhyBefore.b));
 +    // The PIL spans (the modem span and the pil-tail, EfiReserved in the firmware's map) enter the VM only when three gates agree.
-+    // Each outcome is on the panel BEFORE anything is adopted, and every remote-processor read is announced before it is made.
-+    Print (L"DARWINBOOT: memory-plan pil gate (a) mpss node %a route %a (%u row(s), held-skip %a)\n",
-+           Plan.pil_mpss_count ? Plan.pil_mpss_node : "none",
-+           Plan.pil_mpss_count ? (Plan.pil_mpss_unproven ? "stock-name+survey" : "disabled") : "none",
-+           Plan.pil_mpss_count, Plan.pil_mpss_count ? "on" : "off, mpss stays held");
++    // Each outcome is in the log BEFORE anything is adopted, and every remote-processor read is announced before it is made.
++    DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan pil gate (a) mpss node %a route %a (%u row(s), held-skip %a)\n",
++            Plan.pil_mpss_count ? Plan.pil_mpss_node : "none",
++            Plan.pil_mpss_count ? (Plan.pil_mpss_unproven ? "stock-name+survey" : "disabled") : "none",
++            Plan.pil_mpss_count, Plan.pil_mpss_count ? "on" : "off, mpss stays held"));
 +    if (Plan.pil_mpss_unproven) {
-+      Print (L"DARWINBOOT: memory-plan pil gate (a) reading the MPSS state (reads only: SMEM APPS/MPSS partition, AOSS, RSC)\n");
++      DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan pil gate (a) reading the MPSS state (reads only: SMEM APPS/MPSS partition, AOSS, RSC)\n"));
 +      MpssVerdict = ExtraRamMpssState (TRUE, &MpssBefore);
-+      Print (L"DARWINBOOT: memory-plan pil gate (a) MPSS %a why %u reads %u partition %d items 0x%x slave %d aoss 0x%x rsc 0x%x\n",
-+             MpssVerdict == MEMORY_PLAN_ADSP_STOPPED ? "stopped" : MpssVerdict == MEMORY_PLAN_ADSP_RUNNING ? "running" : "unknown",
-+             MpssBefore.why, MpssBefore.reads, MpssBefore.partition, MpssBefore.items, MpssBefore.slave, MpssBefore.aoss,
-+             MpssBefore.rsc_id);
++      DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan pil gate (a) MPSS %a why %u reads %u partition %d items 0x%x slave %d aoss 0x%x rsc 0x%x\n",
++              MpssVerdict == MEMORY_PLAN_ADSP_STOPPED ? "stopped" : MpssVerdict == MEMORY_PLAN_ADSP_RUNNING ? "running" : "unknown",
++              MpssBefore.why, MpssBefore.reads, MpssBefore.partition, MpssBefore.items, MpssBefore.slave, MpssBefore.aoss,
++              MpssBefore.rsc_id));
 +    }
-+    Print (L"DARWINBOOT: memory-plan pil gate (b) reading the ADSP state (reads only: SMEM APPS/ADSP partition, AOSS, RSC)\n");
++    DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan pil gate (b) reading the ADSP state (reads only: SMEM APPS/ADSP partition, AOSS, RSC)\n"));
 +    AdspVerdict = ExtraRamAdspState (TRUE, &AdspBefore);
-+    Print (L"DARWINBOOT: memory-plan pil gate (b) ADSP %a why %u reads %u partition %d items 0x%x slave %d aoss 0x%x rsc 0x%x\n",
-+           AdspVerdict == MEMORY_PLAN_ADSP_STOPPED ? "stopped" : AdspVerdict == MEMORY_PLAN_ADSP_RUNNING ? "running" : "unknown",
-+           AdspBefore.why, AdspBefore.reads, AdspBefore.partition, AdspBefore.items, AdspBefore.slave, AdspBefore.aoss, AdspBefore.rsc_id);
-+    Print (L"DARWINBOOT: memory-plan pil gate (c) inherited DMA known: %a\n", (ExtraDmaCount >= 0) ? "yes" : "no");
-+    Print (L"DARWINBOOT: memory-plan pil spans 0x%lx..0x%lx and 0x%lx..0x%lx: %a before ExitBootServices (the final reads decide)\n",
-+           (UINT64)MEMORY_PLAN_PIL_MODEM_BASE, (UINT64)MEMORY_PLAN_PIL_MODEM_END, (UINT64)MEMORY_PLAN_PIL_TAIL_BASE,
-+           (UINT64)MEMORY_PLAN_PIL_TAIL_END,
-+           (Plan.pil_mpss_count && (!Plan.pil_mpss_unproven || MpssVerdict == MEMORY_PLAN_ADSP_STOPPED) &&
-+            (AdspVerdict == MEMORY_PLAN_ADSP_STOPPED) && (ExtraDmaCount >= 0)) ? "candidate" : "refused");
++    DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan pil gate (b) ADSP %a why %u reads %u partition %d items 0x%x slave %d aoss 0x%x rsc 0x%x\n",
++            AdspVerdict == MEMORY_PLAN_ADSP_STOPPED ? "stopped" : AdspVerdict == MEMORY_PLAN_ADSP_RUNNING ? "running" : "unknown",
++            AdspBefore.why, AdspBefore.reads, AdspBefore.partition, AdspBefore.items, AdspBefore.slave, AdspBefore.aoss, AdspBefore.rsc_id));
++    DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan pil gate (c) inherited DMA known: %a\n", (ExtraDmaCount >= 0) ? "yes" : "no"));
++    DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan pil spans 0x%lx..0x%lx and 0x%lx..0x%lx: %a before ExitBootServices (the final reads decide)\n",
++            (UINT64)MEMORY_PLAN_PIL_MODEM_BASE, (UINT64)MEMORY_PLAN_PIL_MODEM_END, (UINT64)MEMORY_PLAN_PIL_TAIL_BASE,
++            (UINT64)MEMORY_PLAN_PIL_TAIL_END,
++            (Plan.pil_mpss_count && (!Plan.pil_mpss_unproven || MpssVerdict == MEMORY_PLAN_ADSP_STOPPED) &&
++             (AdspVerdict == MEMORY_PLAN_ADSP_STOPPED) && (ExtraDmaCount >= 0)) ? "candidate" : "refused");
 +  }
 +  // The rest of the L0 window (minus the firmware-owned holes and the [Address, Address + Used) DarwinEnter* cleans) is cleaned
 +  // to PoC with the MMU on after ExitBootServices; the runs are computed here, from the plan alone, so the line below can name them.
@@ -1178,20 +1178,19 @@ index 963e266..4f7af63 100644
 +                             CleanRuns, MEMORY_PLAN_MAX_CLEAN, &Runs)) {
 +      CleanCount = Runs; CleanBytes = mp_sum (CleanRuns, Runs);
 +    } else {
-+      Print (L"DARWINBOOT: hand-off clean list refused, only 0x%lx bytes are cleaned\n", Used);
++      DEBUG ((DEBUG_ERROR, "DARWINBOOT: hand-off clean list refused, only 0x%lx bytes are cleaned\n", Used));
 +    }
 +  }
-+  // The last line before the hand-off (held 3 s for a camera frame): what XNU receives and how it is entered.
++  // The last line before the hand-off: what XNU receives and how it is entered.
 +  {
 +    BOOLEAN L0 = Memory.Present && (Plan.level == MEMORY_PLAN_LEVEL_L0);
 +    UINTN   Low = L0 ? Plan.low_count : 0;
-+    Print (L"DARWINBOOT: hand-off L%u va 0x%lx pa 0x%lx window 0x%lx entry 0x%lx outside %u runs %lu MiB first 0x%lx+0x%lx "
-+           L"last 0x%lx+0x%lx enter %a clean %u runs %lu MiB\n",
-+           Memory.Present ? Plan.level : 2, VirtualBase, Address, (UINT64)WindowSize, Address + Kernel.Entry - VirtualBase,
-+           (UINT32)Low, L0 ? (Plan.outside_bytes >> 20) : 0, Low ? Plan.low[0].base : 0, Low ? Plan.low[0].size : 0,
-+           Low ? Plan.low[Low - 1].base : 0, Low ? Plan.low[Low - 1].size : 0, Low ? "extra" : "plain",
-+           CleanCount, CleanBytes >> 20);
-+    gBS->Stall (3000000);
++    DEBUG ((DEBUG_INFO, "DARWINBOOT: hand-off L%u va 0x%lx pa 0x%lx window 0x%lx entry 0x%lx outside %u runs %lu MiB first 0x%lx+0x%lx "
++            "last 0x%lx+0x%lx enter %a clean %u runs %lu MiB\n",
++            Memory.Present ? Plan.level : 2, VirtualBase, Address, (UINT64)WindowSize, Address + Kernel.Entry - VirtualBase,
++            (UINT32)Low, L0 ? (Plan.outside_bytes >> 20) : 0, Low ? Plan.low[0].base : 0, Low ? Plan.low[0].size : 0,
++            Low ? Plan.low[Low - 1].base : 0, Low ? Plan.low[Low - 1].size : 0, Low ? "extra" : "plain",
++            CleanCount, CleanBytes >> 20));
    }
    Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
    if (EFI_ERROR (Status)) { goto Fail; }
@@ -1201,7 +1200,7 @@ index 963e266..4f7af63 100644
    DEBUG ((DEBUG_INFO, "DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
            Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]));
    DEBUG ((DEBUG_INFO, "DARWINBOOT: command line: %a\n", CommandLine));
-@@ -1095,14 +1385,14 @@ Boot (
+@@ -1095,14 +1384,14 @@ Boot (
    //
    DEBUG ((DEBUG_ERROR, "\fDARWINBOOT: hand-off to the kernel\n\n"));
    DEBUG ((DEBUG_ERROR, "kernel   va 0x%lx  pa 0x%lx\n", Kernel.Base, Address));
@@ -1221,7 +1220,7 @@ index 963e266..4f7af63 100644
    DEBUG ((DEBUG_ERROR, "CurrentEL %lu  SCTLR_EL1 0x%lx  TCR_EL1 0x%lx\n", DarwinCurrentEl () >> 2, READ_SYSREG (sctlr_el1), READ_SYSREG (tcr_el1)));
    DEBUG ((DEBUG_ERROR, "ID_AA64MMFR0_EL1 0x%lx  (PARange %lu, 4 KiB granule %a)\n", READ_SYSREG (id_aa64mmfr0_el1),
            READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
-@@ -1117,19 +1407,60 @@ Boot (
+@@ -1117,19 +1406,60 @@ Boot (
      }
      Status = gBS->ExitBootServices (mImage, Key);
      if (!EFI_ERROR (Status)) {
@@ -1293,7 +1292,7 @@ index 963e266..4f7af63 100644
        CpuDeadLoop ();
      }
      if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
-@@ -1145,10 +1476,13 @@ Fail:
+@@ -1145,10 +1475,13 @@ Fail:
    if (Policies != NULL) { FreePool (Policies); }
    if (TreePath != NULL) { FreePool (TreePath); }
    if (Map != NULL) { FreePool (Map); }
@@ -2979,7 +2978,7 @@ index 0000000..eccb7d3
 +}
 +
 +// Phase A, the allocation. The plan's high runs are taken at their addresses through three operations of the caller's
-+// (DarwinBoot: gBS->AllocatePages (AllocateAddress), gBS->FreePages, and the panel's lines); the host test supplies a map
++// (DarwinBoot: gBS->AllocatePages (AllocateAddress), gBS->FreePages, and the log's lines); the host test supplies a map
 +// that refuses a run.
 +//   take:   1 = [base, base + size) is held at exactly base; 0 = refused, the firmware's status in *status.
 +//   give:   returns a run take() returned 1 for.
@@ -4694,7 +4693,7 @@ index 0000000..629c082
 +
 +// MemoryPlanTake: the phase-A allocation through a simulated firmware. The first MEM RAM image (2026-12-08) stopped with no
 +// gadget and never returned to fastboot; the one path that produces exactly that without reaching XNU is an L0 run the
-+// firmware refuses at its address. It now ends as L1 (today's window, from the same map) or names the run on the panel.
++// firmware refuses at its address. It now ends as L1 (today's window, from the same map) or names the run in the log.
 +#define OUT_OF_RESOURCES 0x8000000000000002ULL
 +static const MEMORY_PLAN_EFI_RANGE measured_16g[3] = {
 +  {0x80000000ULL, 2 * GiB, 0, 7, 0}, {0x880000000ULL, 6 * GiB, 0, 7, 0}, {0xa00000000ULL, 8 * GiB, 0, 7, 0},
@@ -5557,15 +5556,15 @@ index 0000000..ff72964
 +print('PASS: universal ADT placeholders validate; old ADT selects L2; partial/nonzero/misplaced/malformed sets refuse')
 diff --git a/Test/test-memory-plan-allocate.py b/Test/test-memory-plan-allocate.py
 new file mode 100644
-index 0000000..39c4664
+index 0000000..03a03555
 --- /dev/null
 +++ b/Test/test-memory-plan-allocate.py
-@@ -0,0 +1,340 @@
+@@ -0,0 +1,333 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: BSD-2-Clause-Patent
 +"""Compile production MemoryPlanAllocate + MemoryPlanPrint + MemoryPlanAdtWrite over a firmware that refuses a run.
 +
-+The panel is the only channel a refused boot has (RE-mem-ram1-hang, 2026-12-08), so this checks the lines and their order,
++The log is the only channel a refused boot has (RE-mem-ram1-hang, 2026-12-08), so this checks the lines and their order,
 +not only the result: the plan line before the first AllocatePages, one line per run taken, the L1 fallback after a refused run
 +with the placeholders holding the L1 plan, and the step named on every refusal."""
 +import ctypes
@@ -5606,7 +5605,7 @@ index 0000000..39c4664
 +#define CopyMem memcpy
 +#include "MemoryPlan.h"
 +
-+// The event log: the panel's lines and the firmware's page calls, in one order.
++// The event log: the log's lines and the firmware's page calls, in one order.
 +#define EVENTS 64
 +#define LINE 192
 +char g_event[EVENTS][LINE];
@@ -5616,19 +5615,22 @@ index 0000000..39c4664
 +  vsnprintf(g_event[g_events++], LINE, fmt, ap);
 +  va_end(ap);
 +}
-+static void Print(const CHAR16 *fmt, ...) {
++#define DEBUG_INFO 0x00000040u
++#define DEBUG_ERROR 0x80000000u
++#define DEBUG(x) host_debug x
++static void host_debug (unsigned int mask, const char *fmt, ...) {
 +  char *out = g_event[g_events++];
 +  size_t n = 0;
-+  va_list ap; va_start(ap, fmt);
-+  for (const CHAR16 *p = fmt; *p && n < LINE - 1; ++p) {
-+    if (*p != L'%') { if (*p != L'\n') { out[n++] = (char)*p; } continue; }
++  va_list ap; (void)mask; va_start(ap, fmt);
++  for (const char *p = fmt; *p && n < LINE - 1; ++p) {
++    if (*p != '%') { if (*p != '\n') { out[n++] = *p; } continue; }
 +    ++p;
-+    if (*p == L'u') { unsigned v = va_arg(ap, unsigned int); n += (size_t)snprintf(out + n, LINE - n, "%u", v); }
-+    else if (*p == L'r') { unsigned long v = va_arg(ap, unsigned long); n += (size_t)snprintf(out + n, LINE - n, "r%lx", v); }
-+    else if (*p == L'a') { const char *s = va_arg(ap, const char *); n += (size_t)snprintf(out + n, LINE - n, "%s", s); }
-+    else if (*p == L'l') { unsigned long v = va_arg(ap, unsigned long); ++p;
-+      n += (size_t)snprintf(out + n, LINE - n, *p == L'x' ? "%lx" : "%lu", v); }
-+    else { n += (size_t)snprintf(out + n, LINE - n, "?%lc", (wint_t)*p); }
++    if (*p == 'u') { unsigned v = va_arg(ap, unsigned int); n += (size_t)snprintf(out + n, LINE - n, "%u", v); }
++    else if (*p == 'r') { unsigned long v = va_arg(ap, unsigned long); n += (size_t)snprintf(out + n, LINE - n, "r%lx", v); }
++    else if (*p == 'a') { const char *s = va_arg(ap, const char *); n += (size_t)snprintf(out + n, LINE - n, "%s", s); }
++    else if (*p == 'l') { unsigned long v = va_arg(ap, unsigned long); ++p;
++      n += (size_t)snprintf(out + n, LINE - n, *p == 'x' ? "%lx" : "%lu", v); }
++    else { n += (size_t)snprintf(out + n, LINE - n, "?%c", *p); }
 +    if (n > LINE - 1) { n = LINE - 1; }
 +  }
 +  va_end(ap);
@@ -5708,7 +5710,7 @@ index 0000000..39c4664
 +// The low bank, the 128 conventional pages and the modem span adopted as touching runs, the pil-tail adopted; the Final map:
 +// those 2 MiB conventional, the firmware's reserved PIL row behind them (type 0), nothing over the rest of the bank.
 +void held_setup(int level, unsigned int outside_count, int bad_map) {
-+  mp_zero(&g_plan, sizeof(g_plan)); mp_zero(g_tree, sizeof(g_tree)); g_debug[0] = 0;
++  mp_zero(&g_plan, sizeof(g_plan)); mp_zero(g_tree, sizeof(g_tree)); g_events = 0;
 +  g_plan.level = (unsigned int)level; g_plan.bank_count = 1;
 +  range(&g_plan.banks[0], 0x80000000ULL, 0x100000000ULL);
 +  g_plan.outside_count = outside_count;
@@ -5721,16 +5723,7 @@ index 0000000..39c4664
 +}
 +void held_write(UINTN offset) { g_m.Held = offset; MemoryPlanAdtHeld(g_tree, &g_m, &g_plan, g_held_map, 2); }
 +'''
-+held_pre = r'''
-+// The held list's writer runs after ExitBootServices: no Print, and DEBUG is the RAM ring (one formatted line here).
-+#define DEBUG_ERROR 0x80000000u
-+char g_debug[256];
-+static void host_debug(unsigned int mask, const char *fmt, ...) {
-+  va_list ap; (void)mask; va_start(ap, fmt); vsnprintf(g_debug, sizeof(g_debug), fmt, ap); va_end(ap);
-+}
-+#define DEBUG(x) host_debug x
-+'''
-+glue = offsets + allocate + write + held_pre + held + post
++glue = offsets + allocate + write + held + post
 +
 +MiB, GiB = 1 << 20, 1 << 30
 +OUT_OF_RESOURCES = 0x8000000000000002
@@ -5766,7 +5759,6 @@ index 0000000..39c4664
 +    lib.refused_step.restype = ctypes.c_size_t
 +    lib.held_setup.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_int]
 +    lib.held_write.argtypes = [ctypes.c_size_t]
-+    ring = (ctypes.c_char * 256).in_dll(lib, 'g_debug')
 +    events = ctypes.c_uint.in_dll(lib, 'g_events')
 +    log = (ctypes.c_char * 192 * 64).in_dll(lib, 'g_event')
 +    plan = ctypes.cast(lib.g_plan, ctypes.POINTER(Plan)).contents
@@ -5846,7 +5838,7 @@ index 0000000..39c4664
 +    assert U32(M['Summary']) == 1 and U32(M['Summary'] + 4) == 1 and U32(M['Summary'] + 8) == 1
 +    assert U64(M['Summary'] + 24) == 0x8c0004000 and U64(M['Summary'] + 32) == 0x33fc00000
 +
-+    # ---- run 0 and the L1 run both refuse: nothing is held, the status is the L1 run's, the panel names both.
++    # ---- run 0 and the L1 run both refuse: nothing is held, the status is the L1 run's, the log names both.
 +    lib.reset(0)
 +    lib.refuse(0x880000000, OUT_OF_RESOURCES)
 +    lib.refuse(0x8c0004000, COMPROMISED)
@@ -5884,7 +5876,7 @@ index 0000000..39c4664
 +    lib.held_setup(0, 2, 0)
 +    tree[H + 10] = 0x57
 +    lib.held_write(2 ** 64 - 1)                                       # an ADT without the placeholder
-+    assert tree[H + 10] == 0x57 and ring.value == b''
++    assert tree[H + 10] == 0x57 and events.value == 0
 +    lib.held_setup(0, 2, 0)
 +    tree[H + 10] = 0x57
 +    lib.held_write(H)
@@ -5892,14 +5884,14 @@ index 0000000..39c4664
 +    assert rows == [(0x80000000, 0x89d80000 - 0x80000000, 0xff), (0x9b000000, 0x9ee00000 - 0x9b000000, 0),
 +                    (0xa3400000, 0x100000000 - 0xa3400000, 0xfe)], rows
 +    assert not any(tree[H + 51:H + LIST]) and tree[H + LIST] == 0    # the unused records are zero; nothing past the property
-+    assert ring.value == b'DARWINBOOT: held list 3 run(s), listed 1\n'
++    assert events.value == 1 and log[0].value.decode() == 'DARWINBOOT: held list 3 run(s), listed 1'
 +    lib.held_setup(1, 0, 0)                                           # an L1 boot has no list to publish
 +    lib.held_write(H)
-+    assert not any(tree[H:H + LIST]) and ring.value == b''
++    assert not any(tree[H:H + LIST]) and events.value == 0
 +    lib.held_setup(0, 2, 1)                                           # a malformed Final map: no list
 +    lib.held_write(H)
-+    assert not any(tree[H:H + LIST]) and ring.value == b''
-+print('PASS: MemoryPlanAllocate prints the plan before the first AllocatePages, one line per run; a refused run ends as L1 with '
++    assert not any(tree[H:H + LIST]) and events.value == 0
++print('PASS: MemoryPlanAllocate logs the plan before the first AllocatePages, one line per run; a refused run ends as L1 with '
 +      'the placeholders holding it; every refusal names its step and status')
 diff --git a/Test/test-packed-ramdisk.py b/Test/test-packed-ramdisk.py
 index 7608f5d..8030cf9 100644
