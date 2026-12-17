@@ -261,9 +261,9 @@ DIRECT_DYLIBS[52] = '7955f0da84ff0a3923bee183f2bd69b700a3be58c43a7fffa61749dbce6
 # Step 3.6.53 (2026-12-17, "S53"): the userland release with S49's audited KC batch (KC map 53 -> 49, kernel batch
 # 1140cdb5) for pad1 over its installed Step 3.6.51 (table 53 -> 51, --step51). S52 + the Direct retain-references fix
 # (d0fba8925..7418703c8) + the descriptor trace (21586be66/4a6775d8c), freeze/s53 7418703c8.
-DIRECT_SOURCE_53 = 'PENDING'
-UNIFIED_EXECUTABLES[53] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[53] = 'PENDING'
+DIRECT_SOURCE_53 = '7418703c85b2acb2cd69720901a8d972b9a24e11'
+UNIFIED_EXECUTABLES[53] = {'pure-direct': '51f4b8e1528d88d6a7bf97b4d53c8502f769466ac6a2c86dc8b20ad6c28d6c8c'}
+DIRECT_DYLIBS[53] = '65a13ad5c26e789c2ee93caaa3197d074bb7e10accfdbe0b59c49bd24f9e9253'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
