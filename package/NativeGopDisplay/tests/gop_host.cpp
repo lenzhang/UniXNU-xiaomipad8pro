@@ -1124,6 +1124,7 @@ struct Config {
   uint32_t defer = kDeferAlways;
   uint32_t policy = kRefreshUncovered;
   bool flipMode = false;
+  bool gpuAnswers = true;                  // false: gpuFence cannot obtain a producer fence for any swap
   int64_t gpuMin = 2000, gpuMax = 15000;   // GPU time of a frame
   int64_t frameMin = 10000, frameMax = 60000;
   unsigned buffers = 3;                    // WindowServer's framebuffers in turn (the least recently used free one is drawn)
@@ -1143,7 +1144,7 @@ struct Config {
 };
 struct Result {
   unsigned torn = 0, garbage = 0, idleChecks = 0, idleMismatches = 0, timeouts = 0, frames = 0, swaps = 0, deferred = 0;
-  unsigned copies = 0, cursorJobs = 0, skippedRefresh = 0, flips = 0, flippedWithCursor = 0;
+  unsigned copies = 0, cursorJobs = 0, skippedRefresh = 0, flips = 0, flippedWithCursor = 0, uncoveredFlips = 0;
   unsigned unfinished = 0, retries = 0, aborted = 0, earlyCompletions = 0;
   unsigned behind = 0, stalled = 0;   // swap_begin_gated left a swap queued behind a waiting one / with none current
   unsigned damageCopies = 0, auditTrips = 0, auditPoints = 0, periodic = 0, familyDrops = 0, gaps = 0;
@@ -1439,7 +1440,7 @@ private:
       result.gaps++;
     }
     LayerChange change;
-    const Job job = pipe.swapJob(current.layers, true, submitted, cfg.flipMode, &change);
+    const Job job = pipe.swapJob(current.layers, cfg.gpuAnswers, submitted, cfg.flipMode, &change);
     currentJob = job.kind != Job::kNone ? job.serial : 0;
     if (change.base) framesThisCall++;
     const Admission a = admitSwap(slot, busy, job, change, cfg.flipMode ? uint32_t(kDeferAlways) : cfg.defer);
@@ -1583,6 +1584,7 @@ private:
         if (flipped) {
           flippedSurface = job.base;
           result.flips++;
+          if (!covered) result.uncoveredFlips++;
           cost = 300;
         }
       }
@@ -1870,8 +1872,27 @@ static void testSimulation()
     CHECK(r.earlyCompletions == 0);
     CHECK(r.idleMismatches == 0 && r.finalMatches);
     CHECK(r.flips > 0 && r.copies > 0);
+    CHECK(r.uncoveredFlips == 0);
+    if (seed == 1) CHECK(r.flips == 71);   // perf guard: the fence-covered steady state is exactly the pre-guard run
     CHECK(r.stalled == 0 && r.behind > 0);   // flip mode always waits for the swap's own job
     if (seed == 1) std::printf("sim flip mode: %u flips, %u copies (cursor on or refused), %u cursor updates\n", r.flips, r.copies, r.cursorJobs);
+  }
+  {   // No producer fence ever arrives: an uncovered swap must compose, never offer its live surface to the DPU.
+    Config c;
+    c.flipMode = true;
+    c.gpuAnswers = false;
+    c.seed = 1;
+    const Result r = World(c).run();
+    CHECK(r.uncoveredFlips == 0);
+    CHECK(r.flips == 0);
+    CHECK(r.garbage > 0 && r.copies > 0);   // the documented as-before copy may read a frame still being drawn
+    CHECK(r.timeouts == 0 && r.unfinished == 0);   // without a fence there is no sequence to wait for
+    CHECK(r.torn == 0);
+    CHECK(r.earlyCompletions == 0);
+    CHECK(r.idleMismatches == 0);
+    CHECK(r.finalMatches);
+    std::printf("sim flip mode, GPU fences unavailable: %u frames, %u flips (%u uncovered), %u full copies, %u in-flight reads\n",
+                r.frames, r.flips, r.uncoveredFlips, r.copies, r.garbage);
   }
 }
 
