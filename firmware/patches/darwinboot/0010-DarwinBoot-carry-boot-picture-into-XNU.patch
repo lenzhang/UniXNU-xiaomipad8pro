@@ -1,160 +1,54 @@
-diff --git a/DarwinBootPkg/Driver/BootPicture.h b/DarwinBootPkg/Driver/BootPicture.h
-new file mode 100644
-index 0000000..652f51d
---- /dev/null
-+++ b/DarwinBootPkg/Driver/BootPicture.h
-@@ -0,0 +1,130 @@
-+// SPDX-License-Identifier: BSD-2-Clause-Patent
-+#ifndef DARWIN_BOOT_PICTURE_H_
-+#define DARWIN_BOOT_PICTURE_H_
-+
-+typedef struct {
-+  unsigned int X, Y, Width, Height;
-+} BOOT_PICTURE_RECT;
-+
-+typedef struct {
-+  BOOT_PICTURE_RECT Logo, Track;
-+  unsigned int Scale, Rotation;
-+} BOOT_PICTURE;
-+
-+enum { BootPictureScaleShift = 16 };
-+
-+static inline unsigned int
-+BootPicturePanelScale (unsigned int Width, unsigned int Height)
-+{
-+  // The 2x console meter aligns with loginwindow's bar on piano's panel.
-+  return ((Width == 3200 && Height == 2136) || (Width == 2136 && Height == 3200)) ? 2 : 1;
-+}
-+
-+static inline BOOT_PICTURE
-+BootPictureGeometry (unsigned int Width, unsigned int Height, unsigned int PackedDepth)
-+{
-+  BOOT_PICTURE Picture = {0};
-+  unsigned int LogoWidth = Width < 360 ? Width : 360;
-+  unsigned int LogoHeight = Height < 360 ? Height : 360;
-+  unsigned int Long, Short;
-+  long long X, Y;
-+
-+  // Preserve the centred firmware ring, including the standard 360px baked splash.
-+  Picture.Logo = (BOOT_PICTURE_RECT){(Width - LogoWidth) / 2, (Height - LogoHeight) / 2, LogoWidth, LogoHeight};
-+
-+  // pexpert/arm/pe_init.c packs scale minus one and sums both rotation bytes.
-+  // initialize_screen accepts 1x and 2x, and vc_draw_progress_meter uses a
-+  // 234x18 canvas at 1x. Use its integer rounding on each physical edge.
-+  Picture.Scale = (((PackedDepth >> BootPictureScaleShift) & 0xff) == 1) ? 2 : 1;
-+  Picture.Rotation = (((PackedDepth >> 8) & 0xff) + (PackedDepth >> 24)) % 4;
-+  Long = 234 * Picture.Scale;
-+  Short = 18 * Picture.Scale;
-+
-+  switch (Picture.Rotation) {
-+  case 1:
-+    X = 6LL * Width / 100 + 34 * Picture.Scale - Short / 2;
-+    Y = ((long long)Height - Long) / 2;
-+    break;
-+  case 2:
-+    X = ((long long)Width - Long) / 2;
-+    Y = 6LL * Height / 100 + 34 * Picture.Scale - Short / 2;
-+    break;
-+  case 3:
-+    X = 94LL * Width / 100 - 34 * Picture.Scale - Short / 2;
-+    Y = ((long long)Height - Long) / 2;
-+    break;
-+  default:
-+    X = ((long long)Width - Long) / 2;
-+    Y = 94LL * Height / 100 - 34 * Picture.Scale - Short / 2;
-+    break;
-+  }
-+  unsigned int W = (Picture.Rotation & 1) ? Short : Long;
-+  unsigned int H = (Picture.Rotation & 1) ? Long : Short;
-+  if (X >= 0 && Y >= 0 && X + W <= Width && Y + H <= Height) {
-+    Picture.Track = (BOOT_PICTURE_RECT){(unsigned int)X, (unsigned int)Y, W, H};
-+  }
-+  return Picture;
-+}
-+
-+static inline unsigned int
-+BootPictureTrackPixel (const BOOT_PICTURE *Picture, unsigned int X, unsigned int Y)
-+{
-+  // The visible stroke is six pixels high at 1x, centred in the canvas.
-+  // Use a capsule with 4x4 subpixel coverage and the off-blend interior
-+  // shade (38 on black). XNU saves this backing and blends over it.
-+  const unsigned int Length = 234 * Picture->Scale;
-+  const int Radius = 3 * (int)Picture->Scale * 8;
-+  const int Middle = 9 * (int)Picture->Scale * 8;
-+  const int First = Radius;
-+  const int Last = (int)Length * 8 - Radius;
-+  const unsigned int Along = (Picture->Rotation & 1) ? Y : X;
-+  const unsigned int Across = (Picture->Rotation & 1) ? X : Y;
-+  unsigned int Coverage = 0;
-+
-+  for (int Sy = 1; Sy < 8; Sy += 2) {
-+    const int Dy = (int)Across * 8 + Sy - Middle;
-+    for (int Sx = 1; Sx < 8; Sx += 2) {
-+      const int Sample = (int)Along * 8 + Sx;
-+      const int Dx = Sample < First ? Sample - First : Sample > Last ? Sample - Last : 0;
-+      Coverage += Dx * Dx + Dy * Dy <= Radius * Radius;
-+    }
-+  }
-+  return 0xff000000 | (((38 * Coverage + 8) / 16) * 0x010101);
-+}
-+
-+static inline void
-+BootPictureClearBackground (volatile unsigned int *Framebuffer, unsigned long long Pitch,
-+                            unsigned int Height, const BOOT_PICTURE *Picture)
-+{
-+  const BOOT_PICTURE_RECT *Keep[2] = {&Picture->Logo, &Picture->Track};
-+
-+  if (Picture->Track.X < Picture->Logo.X) {
-+    Keep[0] = &Picture->Track;
-+    Keep[1] = &Picture->Logo;
-+  }
-+  for (unsigned int Y = 0; Y < Height; Y++) {
-+    volatile unsigned int *Row = Framebuffer + Y * Pitch;
-+    unsigned long long X = 0;
-+    for (unsigned int Index = 0; Index < 2; Index++) {
-+      const BOOT_PICTURE_RECT *Rect = Keep[Index];
-+      if (Y < Rect->Y || Y - Rect->Y >= Rect->Height) { continue; }
-+      for (; X < Rect->X; X++) { Row[X] = 0xff000000; }
-+      if (X < Rect->X + Rect->Width) { X = Rect->X + Rect->Width; }
-+    }
-+    for (; X < Pitch; X++) { Row[X] = 0xff000000; }
-+  }
-+}
-+
-+static inline void
-+BootPictureDrawTrack (volatile unsigned int *Framebuffer, unsigned long long Pitch, const BOOT_PICTURE *Picture)
-+{
-+  const BOOT_PICTURE_RECT *Track = &Picture->Track;
-+  for (unsigned int Y = 0; Y < Track->Height; Y++) {
-+    volatile unsigned int *Row = Framebuffer + (Track->Y + Y) * Pitch + Track->X;
-+    for (unsigned int X = 0; X < Track->Width; X++) {
-+      Row[X] = BootPictureTrackPixel (Picture, X, Y);
-+    }
-+  }
-+}
-+
-+#endif
 diff --git a/DarwinBootPkg/Driver/BootVideo.h b/DarwinBootPkg/Driver/BootVideo.h
-index 2bbb634..10805bc 100644
 --- a/DarwinBootPkg/Driver/BootVideo.h
 +++ b/DarwinBootPkg/Driver/BootVideo.h
-@@ -5,6 +5,7 @@
- #include <Uefi.h>
- #include <Library/BaseMemoryLib.h>
- #include <Protocol/GraphicsOutput.h>
-+#include "BootPicture.h"
+@@ -2,38 +2,13 @@
+ #ifndef DARWIN_BOOT_VIDEO_H_
+ #define DARWIN_BOOT_VIDEO_H_
 
- STATIC
- EFI_STATUS
-@@ -32,7 +33,7 @@ DarwinBootVideoFromGop (CONST EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINT64 Video[6]
-   Video[2] = RowBytes;
-   Video[3] = Info->HorizontalResolution;
-   Video[4] = Info->VerticalResolution;
+-#include <Uefi.h>
+-#include <Library/BaseMemoryLib.h>
+-#include <Protocol/GraphicsOutput.h>
+-
+-STATIC
+-EFI_STATUS
+-DarwinBootVideoFromGop (CONST EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINT64 Video[6])
+-{
+-  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *Info;
+-  UINT64 RowBytes;
+-  UINT64 Bytes;
+-
+-  ZeroMem (Video, 6 * sizeof (*Video));
+-  if ((Gop->Mode == NULL) || (Gop->Mode->Info == NULL) ||
+-      (Gop->Mode->SizeOfInfo < sizeof (*Info))) { return EFI_COMPROMISED_DATA; }
+-  Info = Gop->Mode->Info;
+-  if (Info->PixelFormat != PixelBlueGreenRedReserved8BitPerColor) { return EFI_UNSUPPORTED; }
+-  RowBytes = (UINT64)Info->PixelsPerScanLine * 4;
+-  if ((Info->HorizontalResolution == 0) || (Info->VerticalResolution == 0) ||
+-      (Info->PixelsPerScanLine < Info->HorizontalResolution) ||
+-      (Info->VerticalResolution > MAX_UINT64 / RowBytes)) { return EFI_COMPROMISED_DATA; }
+-  Bytes = RowBytes * Info->VerticalResolution;
+-  if ((Gop->Mode->FrameBufferBase == 0) || (Gop->Mode->FrameBufferBase & 3) ||
+-      (Gop->Mode->FrameBufferSize < Bytes) ||
+-      (Gop->Mode->FrameBufferBase > MAX_UINT64 - Gop->Mode->FrameBufferSize)) { return EFI_COMPROMISED_DATA; }
+-  Video[0] = Gop->Mode->FrameBufferBase;
+-  Video[1] = 1;
+-  Video[2] = RowBytes;
+-  Video[3] = Info->HorizontalResolution;
+-  Video[4] = Info->VerticalResolution;
 -  Video[5] = 32;
-+  Video[5] = 32 | ((UINT64)(BootPicturePanelScale (Video[3], Video[4]) - 1) << BootPictureScaleShift);
-   return EFI_SUCCESS;
- }
+-  return EFI_SUCCESS;
+-}
++#include <PianoBoot/BootVideo.h>
++
++STATIC
++EFI_STATUS
++DarwinBootVideoFromGop (CONST EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINT64 Video[6])
++{
++  return BootVideoFromGop (Gop, Video);
++}
++
 
+ #endif
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
 index 2a8fb11..2240540 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
@@ -261,18 +155,6 @@ index 2a8fb11..2240540 100644
        CpuDeadLoop ();
      }
      if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
-diff --git a/DarwinBootPkg/Driver/DarwinBoot.inf b/DarwinBootPkg/Driver/DarwinBoot.inf
-index 357d23e..b10f5a9 100644
---- a/DarwinBootPkg/Driver/DarwinBoot.inf
-+++ b/DarwinBootPkg/Driver/DarwinBoot.inf
-@@ -12,6 +12,7 @@
-   PackedRamdisk.h
-   BootArgs.h
-   BootVideo.h
-+  BootPicture.h
-   DiagFont.h
-   Entry.S
-   MemoryPlan.h
 diff --git a/DarwinBootPkg/Driver/Entry.S b/DarwinBootPkg/Driver/Entry.S
 index 091755e..51b33b6 100644
 --- a/DarwinBootPkg/Driver/Entry.S
@@ -341,11 +223,11 @@ index 0000000..f7cfaf2
 +++ b/Test/boot-picture.c
 @@ -0,0 +1,93 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
-+// cc -std=c11 -Wall -Wextra -Werror Test/boot-picture.c -o /tmp/boot-picture
++// cc -std=c11 -Wall -Wextra -Werror -I"$SILICIUM_INCLUDE" Test/boot-picture.c -o /tmp/boot-picture
 +#include <assert.h>
 +#include <stdio.h>
 +#include <stdlib.h>
-+#include "../DarwinBootPkg/Driver/BootPicture.h"
++#include <PianoBoot/BootPicture.h>
 +
 +static void
 +check_geometry(void)

@@ -1,0 +1,782 @@
+diff --git a/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFb.c b/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFb.c
+index 7264cf3..a3eabc6 100644
+--- a/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFb.c
++++ b/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFb.c
+@@ -12,6 +12,20 @@
+ // Global Variables
+ //
+ STATIC FRAME_BUFFER_CONFIGURE *FrameBufferConfiguration;
++STATIC BOOLEAN                mBootPicturePending;
++
++STATIC
++VOID
++EFIAPI
++ReleaseBootPicture (
++  IN EFI_EVENT Event,
++  IN VOID      *Context
++  )
++{
++  (VOID)Context;
++  mBootPicturePending = FALSE;
++  gBS->CloseEvent (Event);
++}
+ 
+ EFI_STATUS
+ FrameBufferQueryMode (
+@@ -68,6 +82,12 @@ FrameBufferGopBlt (
+   // Raise TPL Level
+   Tpl = gBS->RaiseTPL (TPL_NOTIFY);
+ 
++  // Keep ABL's picture through the console's initial clear and cursor BLTs.
++  if (mBootPicturePending && (BltOperation != EfiBltVideoToBltBuffer)) {
++    gBS->RestoreTPL (Tpl);
++    return EFI_SUCCESS;
++  }
++
+   // Draw to Frame Buffer
+   Status = FrameBufferBlt (FrameBufferConfiguration, BltBuffer, BltOperation, SourceX, SourceY, DestinationX, DestinationY, Width, Height, Delta);
+ 
+@@ -264,6 +284,7 @@ RegisterFrameBuffer (
+   UINT32               Width;
+   UINT32               Height;
+   UINT32               ColorDepth;
++  EFI_EVENT            BootPictureReady;
+ 
+   // Get Frame Buffer Infos
+   Status = GetFrameBufferInfos (&BaseAddress, &Width, &Height, &ColorDepth);
+@@ -289,9 +310,21 @@ RegisterFrameBuffer (
+     goto cleanup;
+   }
+ 
++  if (FixedPcdGetBool (PcdPianoEarlyBootPicture)) {
++    Status = gBS->CreateEventEx (
++                    EVT_NOTIFY_SIGNAL, TPL_CALLBACK, ReleaseBootPicture, NULL,
++                    &gPianoBootPictureReadyGuid, &BootPictureReady
++                    );
++    mBootPicturePending = !EFI_ERROR (Status);
++  }
++
+   // Register GOP Protocol
+   Status = gBS->InstallMultipleProtocolInterfaces (&ImageHandle, &gEfiDevicePathProtocolGuid, &DisplayDevicePath, &gEfiGraphicsOutputProtocolGuid, &mFrameBuffer, NULL);
+   if (EFI_ERROR (Status)) {
++    if (mBootPicturePending) {
++      gBS->CloseEvent (BootPictureReady);
++      mBootPicturePending = FALSE;
++    }
+     DEBUG ((EFI_D_ERROR, "Failed to Register GOP Protocol!\n"));
+     ASSERT_EFI_ERROR (Status);
+   }
+diff --git a/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf b/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
+index 5f42554..75063fc 100644
+--- a/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
++++ b/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
+@@ -29,6 +29,10 @@
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferWidth
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferColorDepth
++  gSiliciumPkgTokenSpaceGuid.PcdPianoEarlyBootPicture
++
++[Guids]
++  gPianoBootPictureReadyGuid
+ 
+ [Protocols]
+   gEfiGraphicsOutputProtocolGuid
+diff --git a/Silicon/Silicium/SiliciumPkg/Include/PianoBoot/BootFile.h b/Silicon/Silicium/SiliciumPkg/Include/PianoBoot/BootFile.h
+new file mode 100644
+index 0000000..5b1ddbe
+--- /dev/null
++++ b/Silicon/Silicium/SiliciumPkg/Include/PianoBoot/BootFile.h
+@@ -0,0 +1,83 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#ifndef PIANO_BOOT_FILE_H_
++#define PIANO_BOOT_FILE_H_
++
++#include "BootLogo.h"
++
++STATIC
++EFI_STATUS
++ReadFileWithLimit (
++  EFI_FILE_PROTOCOL *Root,
++  CONST CHAR16      *Path,
++  UINTN             Limit,
++  BOOLEAN           Quiet,
++  VOID              **Data,
++  UINTN             *Size
++  )
++{
++  EFI_STATUS         Status;
++  EFI_FILE_PROTOCOL  *File;
++  EFI_FILE_INFO      *Info;
++  UINTN              InfoSize;
++  UINTN              Actual;
++  union {
++    EFI_FILE_INFO Info;
++    CHAR16 Space[(sizeof (EFI_FILE_INFO) + sizeof (CHAR16) - 1) / sizeof (CHAR16) + 256];
++  } InlineInfo;
++
++  *Data = NULL;
++  *Size = 0;
++  Status = Root->Open (Root, &File, (CHAR16 *)Path, EFI_FILE_MODE_READ, 0);
++  if (EFI_ERROR (Status)) { return Status; }
++  // FAT names fit in the inline buffer. Check FileSize before allocating
++  // anything for an optional logo, including a corrupt or oversized file.
++  Info = &InlineInfo.Info;
++  InfoSize = sizeof (InlineInfo);
++  Status = File->GetInfo (File, &gEfiFileInfoGuid, &InfoSize, Info);
++  if ((Status == EFI_BUFFER_TOO_SMALL) && !Quiet) {
++    Info = AllocatePool (InfoSize);
++    if (Info == NULL) { Status = EFI_OUT_OF_RESOURCES; goto Done; }
++    Status = File->GetInfo (File, &gEfiFileInfoGuid, &InfoSize, Info);
++  }
++  if (EFI_ERROR (Status)) { goto Done; }
++  if ((Info->Attribute & EFI_FILE_DIRECTORY) || (Info->FileSize == 0) || (Info->FileSize > Limit)) {
++    if (!Quiet) {
++      Print (L"DARWINBOOT: %s attr %lx size %lu limit %lu\n", Path, (UINT64)Info->Attribute, (UINT64)Info->FileSize, (UINT64)Limit);
++    }
++    Status = EFI_BAD_BUFFER_SIZE;
++    goto Done;
++  }
++  *Size = (UINTN)Info->FileSize;
++  *Data = AllocatePool (*Size);
++  if (*Data == NULL) { Status = EFI_OUT_OF_RESOURCES; goto Done; }
++  Actual = *Size;
++  Status = File->Read (File, &Actual, *Data);
++  if (!EFI_ERROR (Status) && (Actual != *Size)) { Status = EFI_DEVICE_ERROR; }
++Done:
++  if ((Info != NULL) && (Info != &InlineInfo.Info)) { FreePool (Info); }
++  File->Close (File);
++  if (EFI_ERROR (Status) && (*Data != NULL)) { FreePool (*Data); *Data = NULL; }
++  return Status;
++}
++
++STATIC
++EFI_STATUS
++ReadBootLogo (EFI_FILE_PROTOCOL *Root, BOOT_PICTURE *Picture, UINT32 Width, UINT32 Height,
++              VOID **File, BOOT_LOGO *Logo)
++{
++  UINTN Size;
++  *Logo = (BOOT_LOGO){0};
++  EFI_STATUS Status = ReadFileWithLimit (Root, L"\\EFI\\UniXNU\\boot-logo.bin", BootLogoMaxFileSize, TRUE, File, &Size);
++  if (EFI_ERROR (Status)) { return Status; }
++
++  *Logo = BootLogoParse (*File, Size);
++  if (!BootLogoPlace (Picture, Logo, Width, Height)) {
++    FreePool (*File);
++    *File = NULL;
++    *Logo = (BOOT_LOGO){0};
++    return EFI_COMPROMISED_DATA;
++  }
++  return EFI_SUCCESS;
++}
++
++#endif
+diff --git a/Silicon/Silicium/SiliciumPkg/Include/PianoBoot/BootLogo.h b/Silicon/Silicium/SiliciumPkg/Include/PianoBoot/BootLogo.h
+new file mode 100644
+index 0000000..49e844c
+--- /dev/null
++++ b/Silicon/Silicium/SiliciumPkg/Include/PianoBoot/BootLogo.h
+@@ -0,0 +1,165 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#ifndef PIANO_BOOT_LOGO_H_
++#define PIANO_BOOT_LOGO_H_
++
++#include "BootPicture.h"
++
++enum {
++  BootLogoHeaderSize = 32,
++  BootLogoMaxDimension = 1024,
++  BootLogoMaxFileSize = BootLogoHeaderSize + BootLogoMaxDimension * BootLogoMaxDimension
++};
++
++typedef struct {
++  const unsigned char *Pixels;
++  unsigned int Width, Height;
++} BOOT_LOGO;
++
++static inline unsigned int
++BootLogoRead32 (const unsigned char *Bytes)
++{
++  return Bytes[0] | ((unsigned int)Bytes[1] << 8) |
++         ((unsigned int)Bytes[2] << 16) | ((unsigned int)Bytes[3] << 24);
++}
++
++static inline unsigned int
++BootLogoCrc32 (const unsigned char *Bytes, unsigned int Size)
++{
++  unsigned int Crc = 0xffffffff;
++  for (unsigned int I = 0; I < Size; I++) {
++    Crc ^= Bytes[I];
++    for (unsigned int Bit = 0; Bit < 8; Bit++) {
++      Crc = (Crc >> 1) ^ (0xedb88320 & (0u - (Crc & 1)));
++    }
++  }
++  return ~Crc;
++}
++
++// PBLG v1: eight little-endian u32 fields, then packed top-down alpha8.
++static inline BOOT_LOGO
++BootLogoParse (const unsigned char *Bytes, unsigned long long Size)
++{
++  if (Bytes == 0 || Size < BootLogoHeaderSize || Size > BootLogoMaxFileSize ||
++      BootLogoRead32 (Bytes) != 0x474c4250 || BootLogoRead32 (Bytes + 4) != 1 ||
++      BootLogoRead32 (Bytes + 16) != 1) {
++    return (BOOT_LOGO){0};
++  }
++  unsigned int Width = BootLogoRead32 (Bytes + 8);
++  unsigned int Height = BootLogoRead32 (Bytes + 12);
++  unsigned int Length = BootLogoRead32 (Bytes + 24);
++  const unsigned char *Pixels = Bytes + BootLogoHeaderSize;
++
++  if (Width == 0 || Width > BootLogoMaxDimension || Height == 0 || Height > BootLogoMaxDimension ||
++      BootLogoRead32 (Bytes + 20) != Width || Length != Width * Height ||
++      Length != Size - BootLogoHeaderSize || BootLogoRead32 (Bytes + 28) != BootLogoCrc32 (Pixels, Length)) {
++    return (BOOT_LOGO){0};
++  }
++  return (BOOT_LOGO){Pixels, Width, Height};
++}
++
++// On piano, S44's track-registered loginwindow glyph centre is (1597, 1064).
++// Centre first in logical coordinates and rotate the rectangle with its pixels.
++static inline int
++BootLogoPlace (BOOT_PICTURE *Picture, const BOOT_LOGO *Logo, unsigned int Width, unsigned int Height)
++{
++  unsigned int Rotation = Picture->Rotation;
++  unsigned int LogicalWidth = (Rotation & 1) ? Height : Width;
++  unsigned int LogicalHeight = (Rotation & 1) ? Width : Height;
++  unsigned int W = Logo->Width;
++  unsigned int H = Logo->Height;
++  if (Logo->Pixels == 0 || W > LogicalWidth || H > LogicalHeight) { return 0; }
++
++  long long X = (LogicalWidth - W) / 2;
++  long long Y = (LogicalHeight - H) / 2;
++  if (LogicalWidth == 3200 && LogicalHeight == 2136) {
++    X -= 3;
++    Y -= 4;
++  }
++  if (X < 0 || Y < 0 || X + W > LogicalWidth || Y + H > LogicalHeight) { return 0; }
++
++  unsigned int Left = (unsigned int)X;
++  unsigned int Top = (unsigned int)Y;
++  switch (Rotation) {
++  case 1:
++    Picture->Logo = (BOOT_PICTURE_RECT){Width - Top - H, Left, H, W};
++    break;
++  case 2:
++    Picture->Logo = (BOOT_PICTURE_RECT){Width - Left - W, Height - Top - H, W, H};
++    break;
++  case 3:
++    Picture->Logo = (BOOT_PICTURE_RECT){Top, Height - Left - W, H, W};
++    break;
++  default:
++    Picture->Logo = (BOOT_PICTURE_RECT){Left, Top, W, H};
++    break;
++  }
++  return 1;
++}
++
++static inline void
++BootLogoDraw (volatile unsigned int *Framebuffer, unsigned long long Pitch,
++              const BOOT_PICTURE *Picture, const BOOT_LOGO *Logo)
++{
++  const BOOT_PICTURE_RECT *Rect = &Picture->Logo;
++  for (unsigned int Y = 0; Y < Rect->Height; Y++) {
++    volatile unsigned int *Row = Framebuffer + (Rect->Y + Y) * Pitch + Rect->X;
++    for (unsigned int X = 0; X < Rect->Width; X++) {
++      unsigned int SourceX = X;
++      unsigned int SourceY = Y;
++      switch (Picture->Rotation) {
++      case 1: SourceX = Y; SourceY = Logo->Height - 1 - X; break;
++      case 2: SourceX = Logo->Width - 1 - X; SourceY = Logo->Height - 1 - Y; break;
++      case 3: SourceX = Logo->Width - 1 - Y; SourceY = X; break;
++      }
++      // Alpha coverage of white over black is the same value in B, G and R.
++      Row[X] = 0xff000000u | Logo->Pixels[SourceY * Logo->Width + SourceX] * 0x010101u;
++    }
++  }
++}
++
++// Redraw the firmware ring when the selected entry came through a graphical
++// picker or the console painted over the original splash.
++static inline void
++BootRingDraw (volatile unsigned int *Framebuffer, unsigned long long Pitch, BOOT_PICTURE_RECT *Rect)
++{
++  enum { Size = 120, Sub = 4, Center = Size * Sub / 2,
++         InnerSquared = (51 * Sub) * (51 * Sub), OuterSquared = (54 * Sub) * (54 * Sub) };
++  if (Rect->Width < Size || Rect->Height < Size) {
++    Rect->Width = Rect->Height = 0;
++    return;
++  }
++  Rect->X += (Rect->Width - Size) / 2;
++  Rect->Y += (Rect->Height - Size) / 2;
++  Rect->Width = Rect->Height = Size;
++
++  for (int Y = 0; Y < Size; Y++) {
++    volatile unsigned int *Row = Framebuffer + (Rect->Y + Y) * Pitch + Rect->X;
++    for (int X = 0; X < Size; X++) {
++      unsigned int Coverage = 0;
++      for (int Sy = 0; Sy < Sub; Sy++) {
++        int Dy = Y * Sub + Sy - Center;
++        for (int Sx = 0; Sx < Sub; Sx++) {
++          int Dx = X * Sub + Sx - Center;
++          int Squared = Dx * Dx + Dy * Dy;
++          Coverage += Squared >= InnerSquared && Squared <= OuterSquared;
++        }
++      }
++      Row[X] = 0xff000000u | ((Coverage * 255 + 8) / 16) * 0x010101u;
++    }
++  }
++}
++
++static inline void
++BootPicturePaint (volatile unsigned int *Framebuffer, unsigned long long Pitch, unsigned int Height,
++                  BOOT_PICTURE Picture, const BOOT_LOGO *Logo)
++{
++  if (Logo->Pixels != 0) {
++    BootLogoDraw (Framebuffer, Pitch, &Picture, Logo);
++  } else {
++    BootRingDraw (Framebuffer, Pitch, &Picture.Logo);
++  }
++  BootPictureDrawTrack (Framebuffer, Pitch, &Picture);
++  BootPictureClearBackground (Framebuffer, Pitch, Height, &Picture);
++}
++
++#endif
+diff --git a/Silicon/Silicium/SiliciumPkg/Include/PianoBoot/BootPicture.h b/Silicon/Silicium/SiliciumPkg/Include/PianoBoot/BootPicture.h
+new file mode 100644
+index 0000000..e723d9e
+--- /dev/null
++++ b/Silicon/Silicium/SiliciumPkg/Include/PianoBoot/BootPicture.h
+@@ -0,0 +1,130 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#ifndef PIANO_BOOT_PICTURE_H_
++#define PIANO_BOOT_PICTURE_H_
++
++typedef struct {
++  unsigned int X, Y, Width, Height;
++} BOOT_PICTURE_RECT;
++
++typedef struct {
++  BOOT_PICTURE_RECT Logo, Track;
++  unsigned int Scale, Rotation;
++} BOOT_PICTURE;
++
++enum { BootPictureScaleShift = 16 };
++
++static inline unsigned int
++BootPicturePanelScale (unsigned int Width, unsigned int Height)
++{
++  // The 2x console meter aligns with loginwindow's bar on piano's panel.
++  return ((Width == 3200 && Height == 2136) || (Width == 2136 && Height == 3200)) ? 2 : 1;
++}
++
++static inline BOOT_PICTURE
++BootPictureGeometry (unsigned int Width, unsigned int Height, unsigned int PackedDepth)
++{
++  BOOT_PICTURE Picture = {0};
++  unsigned int LogoWidth = Width < 360 ? Width : 360;
++  unsigned int LogoHeight = Height < 360 ? Height : 360;
++  unsigned int Long, Short;
++  long long X, Y;
++
++  // Preserve the centred firmware ring, including the standard 360px baked splash.
++  Picture.Logo = (BOOT_PICTURE_RECT){(Width - LogoWidth) / 2, (Height - LogoHeight) / 2, LogoWidth, LogoHeight};
++
++  // pexpert/arm/pe_init.c packs scale minus one and sums both rotation bytes.
++  // initialize_screen accepts 1x and 2x, and vc_draw_progress_meter uses a
++  // 234x18 canvas at 1x. Use its integer rounding on each physical edge.
++  Picture.Scale = (((PackedDepth >> BootPictureScaleShift) & 0xff) == 1) ? 2 : 1;
++  Picture.Rotation = (((PackedDepth >> 8) & 0xff) + (PackedDepth >> 24)) % 4;
++  Long = 234 * Picture.Scale;
++  Short = 18 * Picture.Scale;
++
++  switch (Picture.Rotation) {
++  case 1:
++    X = 6LL * Width / 100 + 34 * Picture.Scale - Short / 2;
++    Y = ((long long)Height - Long) / 2;
++    break;
++  case 2:
++    X = ((long long)Width - Long) / 2;
++    Y = 6LL * Height / 100 + 34 * Picture.Scale - Short / 2;
++    break;
++  case 3:
++    X = 94LL * Width / 100 - 34 * Picture.Scale - Short / 2;
++    Y = ((long long)Height - Long) / 2;
++    break;
++  default:
++    X = ((long long)Width - Long) / 2;
++    Y = 94LL * Height / 100 - 34 * Picture.Scale - Short / 2;
++    break;
++  }
++  unsigned int W = (Picture.Rotation & 1) ? Short : Long;
++  unsigned int H = (Picture.Rotation & 1) ? Long : Short;
++  if (X >= 0 && Y >= 0 && X + W <= Width && Y + H <= Height) {
++    Picture.Track = (BOOT_PICTURE_RECT){(unsigned int)X, (unsigned int)Y, W, H};
++  }
++  return Picture;
++}
++
++static inline unsigned int
++BootPictureTrackPixel (const BOOT_PICTURE *Picture, unsigned int X, unsigned int Y)
++{
++  // The visible stroke is six pixels high at 1x, centred in the canvas.
++  // Use a capsule with 4x4 subpixel coverage and the off-blend interior
++  // shade (38 on black). XNU saves this backing and blends over it.
++  const unsigned int Length = 234 * Picture->Scale;
++  const int Radius = 3 * (int)Picture->Scale * 8;
++  const int Middle = 9 * (int)Picture->Scale * 8;
++  const int First = Radius;
++  const int Last = (int)Length * 8 - Radius;
++  const unsigned int Along = (Picture->Rotation & 1) ? Y : X;
++  const unsigned int Across = (Picture->Rotation & 1) ? X : Y;
++  unsigned int Coverage = 0;
++
++  for (int Sy = 1; Sy < 8; Sy += 2) {
++    const int Dy = (int)Across * 8 + Sy - Middle;
++    for (int Sx = 1; Sx < 8; Sx += 2) {
++      const int Sample = (int)Along * 8 + Sx;
++      const int Dx = Sample < First ? Sample - First : Sample > Last ? Sample - Last : 0;
++      Coverage += Dx * Dx + Dy * Dy <= Radius * Radius;
++    }
++  }
++  return 0xff000000 | (((38 * Coverage + 8) / 16) * 0x010101);
++}
++
++static inline void
++BootPictureClearBackground (volatile unsigned int *Framebuffer, unsigned long long Pitch,
++                            unsigned int Height, const BOOT_PICTURE *Picture)
++{
++  const BOOT_PICTURE_RECT *Keep[2] = {&Picture->Logo, &Picture->Track};
++
++  if (Picture->Track.X < Picture->Logo.X) {
++    Keep[0] = &Picture->Track;
++    Keep[1] = &Picture->Logo;
++  }
++  for (unsigned int Y = 0; Y < Height; Y++) {
++    volatile unsigned int *Row = Framebuffer + Y * Pitch;
++    unsigned long long X = 0;
++    for (unsigned int Index = 0; Index < 2; Index++) {
++      const BOOT_PICTURE_RECT *Rect = Keep[Index];
++      if (Y < Rect->Y || Y - Rect->Y >= Rect->Height) { continue; }
++      for (; X < Rect->X; X++) { Row[X] = 0xff000000; }
++      if (X < Rect->X + Rect->Width) { X = Rect->X + Rect->Width; }
++    }
++    for (; X < Pitch; X++) { Row[X] = 0xff000000; }
++  }
++}
++
++static inline void
++BootPictureDrawTrack (volatile unsigned int *Framebuffer, unsigned long long Pitch, const BOOT_PICTURE *Picture)
++{
++  const BOOT_PICTURE_RECT *Track = &Picture->Track;
++  for (unsigned int Y = 0; Y < Track->Height; Y++) {
++    volatile unsigned int *Row = Framebuffer + (Track->Y + Y) * Pitch + Track->X;
++    for (unsigned int X = 0; X < Track->Width; X++) {
++      Row[X] = BootPictureTrackPixel (Picture, X, Y);
++    }
++  }
++}
++
++#endif
+diff --git a/Silicon/Silicium/SiliciumPkg/Include/PianoBoot/BootVideo.h b/Silicon/Silicium/SiliciumPkg/Include/PianoBoot/BootVideo.h
+new file mode 100644
+index 0000000..be1f02f
+--- /dev/null
++++ b/Silicon/Silicium/SiliciumPkg/Include/PianoBoot/BootVideo.h
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#ifndef PIANO_BOOT_VIDEO_H_
++#define PIANO_BOOT_VIDEO_H_
++
++#include <Uefi.h>
++#include <Library/BaseMemoryLib.h>
++#include <Protocol/GraphicsOutput.h>
++#include "BootPicture.h"
++
++STATIC
++EFI_STATUS
++BootVideoFromGop (CONST EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINT64 Video[6])
++{
++  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *Info;
++  UINT64 RowBytes;
++  UINT64 Bytes;
++
++  ZeroMem (Video, 6 * sizeof (*Video));
++  if ((Gop == NULL) || (Gop->Mode == NULL) || (Gop->Mode->Info == NULL) ||
++      (Gop->Mode->SizeOfInfo < sizeof (*Info))) { return EFI_COMPROMISED_DATA; }
++  Info = Gop->Mode->Info;
++  if (Info->PixelFormat != PixelBlueGreenRedReserved8BitPerColor) { return EFI_UNSUPPORTED; }
++  RowBytes = (UINT64)Info->PixelsPerScanLine * 4;
++  if ((Info->HorizontalResolution == 0) || (Info->VerticalResolution == 0) ||
++      (Info->PixelsPerScanLine < Info->HorizontalResolution) ||
++      (Info->VerticalResolution > MAX_UINT64 / RowBytes)) { return EFI_COMPROMISED_DATA; }
++  Bytes = RowBytes * Info->VerticalResolution;
++  if ((Gop == NULL) || (Gop->Mode->FrameBufferBase == 0) || (Gop->Mode->FrameBufferBase & 3) ||
++      (Gop->Mode->FrameBufferSize < Bytes) ||
++      (Gop->Mode->FrameBufferBase > MAX_UINT64 - Gop->Mode->FrameBufferSize)) { return EFI_COMPROMISED_DATA; }
++  Video[0] = Gop->Mode->FrameBufferBase;
++  Video[1] = 1;
++  Video[2] = RowBytes;
++  Video[3] = Info->HorizontalResolution;
++  Video[4] = Info->VerticalResolution;
++  Video[5] = 32 | ((UINT64)(BootPicturePanelScale (Video[3], Video[4]) - 1) << BootPictureScaleShift);
++  return EFI_SUCCESS;
++}
++
++#endif
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+index 4cebac4..85450e4 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+@@ -22,6 +22,7 @@
+ #include <Configuration/BootDevices.h>
+ 
+ #include "BootManager.h"
++#include "EarlyBootPicture.h"
+ 
+ //
+ // Global Variables
+@@ -245,7 +246,15 @@ PlatformBootManagerAfterConsole ()
+     gST->ConOut->EnableCursor (gST->ConOut, FALSE);
+   }
+ 
+-  DrawMinimalBootRing (GopProtocol);
++  if (FixedPcdGetBool (PcdPianoEarlyBootPicture)) {
++    BOOLEAN Painted = DrawEarlyBootPicture (GopProtocol);
++    EfiEventGroupSignal (&gPianoBootPictureReadyGuid);
++    if (!Painted) {
++      DrawMinimalBootRing (GopProtocol);
++    }
++  } else {
++    DrawMinimalBootRing (GopProtocol);
++  }
+ 
+   // Register Key Callback (keeps Volume Up/Down/Power handling without on-screen prompt text)
+   Status = RegisterKeyCallback ((EFI_DEVICE_PATH_PROTOCOL *)&KeypadDevicePath);
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
+index 2310dc6..bbd4b95 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
+@@ -14,6 +14,7 @@
+ 
+ [Sources]
+   BootManager.c
++  EarlyBootPicture.h
+   KeyCallback.c
+ 
+ [Packages]
+@@ -37,14 +38,27 @@
+   BootGraphicsLib
+   DevicePathLib
+   PrintLib
++  BaseLib
++  BaseMemoryLib
++  CacheMaintenanceLib
++  UefiLib
+ 
+ [Pcd]
+   gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut
+ 
++[FixedPcd]
++  gSiliciumPkgTokenSpaceGuid.PcdPianoEarlyBootPicture
++
+ [Guids]
+   gEfiEndOfDxeEventGroupGuid
++  gEfiFileInfoGuid
++  gEfiPartTypeSystemPartGuid
++  gPianoBootPictureReadyGuid
+ 
+ [Protocols]
+   gKeypadDeviceProtocolGuid
++  gEfiBlockIoProtocolGuid
++  gEfiPartitionInfoProtocolGuid
++  gEfiSimpleFileSystemProtocolGuid
+   gEfiGraphicsOutputProtocolGuid
+   gEfiSimpleTextInputExProtocolGuid
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/EarlyBootPicture.h b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/EarlyBootPicture.h
+new file mode 100644
+index 0000000..5e6407f
+--- /dev/null
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/EarlyBootPicture.h
+@@ -0,0 +1,162 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#ifndef PIANO_EARLY_BOOT_PICTURE_H_
++#define PIANO_EARLY_BOOT_PICTURE_H_
++
++#include <Uefi.h>
++#include <Guid/FileInfo.h>
++#include <Guid/Gpt.h>
++#include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/CacheMaintenanceLib.h>
++#include <Library/DevicePathLib.h>
++#include <Library/MemoryAllocationLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiLib.h>
++#include <Protocol/BlockIo.h>
++#include <Protocol/PartitionInfo.h>
++#include <Protocol/SimpleFileSystem.h>
++#include <PianoBoot/BootFile.h>
++#include <PianoBoot/BootVideo.h>
++
++STATIC CONST struct {
++  VENDOR_DEVICE_PATH Vendor;
++  EFI_DEVICE_PATH_PROTOCOL End;
++} mPianoUfsLu0 = {
++  {
++    { HARDWARE_DEVICE_PATH, HW_VENDOR_DP, { sizeof (VENDOR_DEVICE_PATH), 0 } },
++    { 0x860845C1, 0xBE09, 0x4355, { 0x8B, 0xC1, 0x30, 0xD6, 0x4F, 0xF8, 0xE6, 0x3A } }
++  },
++  { END_DEVICE_PATH_TYPE, END_ENTIRE_DEVICE_PATH_SUBTYPE, { END_DEVICE_PATH_LENGTH, 0 } }
++};
++
++STATIC
++EFI_HANDLE
++FindEarlyBootEsp (VOID)
++{
++  EFI_HANDLE                  *Handles;
++  EFI_HANDLE                  Esp = NULL;
++  UINTN                       Count;
++  EFI_DEVICE_PATH_PROTOCOL    *Path;
++  EFI_PARTITION_INFO_PROTOCOL *Partition;
++
++  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiPartitionInfoProtocolGuid, NULL, &Count, &Handles))) {
++    return NULL;
++  }
++
++  for (UINTN Index = 0; Index < Count; Index++) {
++    Path = DevicePathFromHandle (Handles[Index]);
++    if ((Path == NULL) || (DevicePathNodeLength (Path) != sizeof (mPianoUfsLu0.Vendor)) ||
++        (CompareMem (Path, &mPianoUfsLu0.Vendor, sizeof (mPianoUfsLu0.Vendor)) != 0)) {
++      continue;
++    }
++
++    Path = NextDevicePathNode (Path);
++    if ((DevicePathType (Path) != MEDIA_DEVICE_PATH) ||
++        (DevicePathSubType (Path) != MEDIA_HARDDRIVE_DP) ||
++        (DevicePathNodeLength (Path) != sizeof (HARDDRIVE_DEVICE_PATH)) ||
++        !IsDevicePathEnd (NextDevicePathNode (Path))) {
++      continue;
++    }
++
++    if (!EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiPartitionInfoProtocolGuid, (VOID **)&Partition)) &&
++        (Partition->Type == PARTITION_TYPE_GPT) &&
++        CompareGuid (&Partition->Info.Gpt.PartitionTypeGUID, &gEfiPartTypeSystemPartGuid) &&
++        (CompareMem (Partition->Info.Gpt.PartitionName, L"esp", sizeof (L"esp")) == 0)) {
++      Esp = Handles[Index];
++      break;
++    }
++  }
++
++  FreePool (Handles);
++  return Esp;
++}
++
++STATIC
++EFI_FILE_PROTOCOL *
++OpenEarlyBootEsp (EFI_EVENT Deadline)
++{
++  EFI_HANDLE                      Esp;
++  EFI_HANDLE                      Lun;
++  EFI_DEVICE_PATH_PROTOCOL        *Remaining;
++  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs;
++  EFI_FILE_PROTOCOL               *Root;
++  EFI_STATUS                      Status;
++
++  Esp = FindEarlyBootEsp ();
++  if (Esp == NULL) {
++    Remaining = (EFI_DEVICE_PATH_PROTOCOL *)&mPianoUfsLu0;
++    Status = gBS->LocateDevicePath (&gEfiBlockIoProtocolGuid, &Remaining, &Lun);
++    if (EFI_ERROR (Status) || !IsDevicePathEnd (Remaining) || (gBS->CheckEvent (Deadline) != EFI_NOT_READY)) {
++      return NULL;
++    }
++
++    // UFSDxe already published LUN 0. Bind DiskIo/Partition on it once.
++    // Non-recursive connection publishes the GPT children without probing their filesystems.
++    gBS->ConnectController (Lun, NULL, NULL, FALSE);
++    Esp = FindEarlyBootEsp ();
++    if (Esp == NULL) {
++      return NULL;
++    }
++  }
++
++  Status = gBS->HandleProtocol (Esp, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
++  if (EFI_ERROR (Status) && (gBS->CheckEvent (Deadline) == EFI_NOT_READY)) {
++    // Only the UniXNU ESP needs DiskIo/FAT. Leave all other volumes to the normal boot path.
++    gBS->ConnectController (Esp, NULL, NULL, FALSE);
++    Status = gBS->HandleProtocol (Esp, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
++  }
++  if (EFI_ERROR (Status) || (gBS->CheckEvent (Deadline) != EFI_NOT_READY) ||
++      EFI_ERROR (Fs->OpenVolume (Fs, &Root))) {
++    return NULL;
++  }
++  return Root;
++}
++
++STATIC
++BOOLEAN
++DrawEarlyBootPicture (CONST EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop)
++{
++  UINT64            Video[6];
++  BOOT_PICTURE      Picture;
++  BOOT_LOGO         Logo = {0};
++  VOID              *LogoFile = NULL;
++  EFI_EVENT         Deadline;
++  EFI_FILE_PROTOCOL *Root;
++
++  if (EFI_ERROR (BootVideoFromGop (Gop, Video))) {
++    return FALSE;
++  }
++
++  Picture = BootPictureGeometry (Video[3], Video[4], Video[5]);
++  if (!EFI_ERROR (gBS->CreateEvent (EVT_TIMER, TPL_APPLICATION, NULL, NULL, &Deadline))) {
++    // Limit new I/O to one second between calls. UEFI synchronous driver and
++    // file operations already in flight must return before the budget can be checked.
++    if (!EFI_ERROR (gBS->SetTimer (Deadline, TimerRelative, EFI_TIMER_PERIOD_SECONDS (1)))) {
++      Root = OpenEarlyBootEsp (Deadline);
++      if (Root != NULL) {
++        if (gBS->CheckEvent (Deadline) == EFI_NOT_READY) {
++          ReadBootLogo (Root, &Picture, Video[3], Video[4], &LogoFile, &Logo);
++        }
++        Root->Close (Root);
++      }
++    }
++    gBS->CloseEvent (Deadline);
++  }
++
++  if (Logo.Pixels == NULL) {
++    // The original BootManager frame shows the centred ring alone.
++    Picture.Track = (BOOT_PICTURE_RECT){0};
++  }
++
++  // Paint the logo/track before clearing the rest of the panel. The same
++  // renderer in DarwinBoot will repaint the identical pixels at handoff.
++  UINT32 *Framebuffer = (UINT32 *)(UINTN)Video[0];
++  BootPicturePaint (Framebuffer, Video[2] / sizeof (*Framebuffer), Video[4], Picture, &Logo);
++  WriteBackInvalidateDataCacheRange (Framebuffer, Video[2] * Video[4]);
++  if (LogoFile != NULL) {
++    FreePool (LogoFile);
++  }
++  return TRUE;
++}
++
++#endif
+diff --git a/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec b/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec
+index b378617..2dcb56f 100644
+--- a/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec
++++ b/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec
+@@ -8,6 +8,7 @@
+   Include                              # Root Include for the Package
+ 
+ [Guids]
++  gPianoBootPictureReadyGuid           = { 0x214F699C, 0xA7DF, 0x480F, { 0x97, 0x1C, 0xB9, 0xC2, 0x1F, 0x14, 0x65, 0x59 } }
+   gSiliciumEntryArgHobGuid            = { 0xDAEE82E6, 0x8090, 0x4E72, { 0xBF, 0xB9, 0x78, 0xC1, 0x3C, 0xD4, 0xE3, 0x59 } }
+   gSiliciumPkgTokenSpaceGuid          = { 0x055720A6, 0xA739, 0x0047, { 0xBE, 0xC1, 0x67, 0xFC, 0x38, 0x34, 0x54, 0x53 } }
+ 
+@@ -22,6 +23,7 @@
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight|0|UINT32|0x0000A001
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferColorDepth|0|UINT8|0x0000A002
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferDelay|0|UINT32|0x0000A003
++  gSiliciumPkgTokenSpaceGuid.PcdPianoEarlyBootPicture|FALSE|BOOLEAN|0x0000A004
+ 
+   #
+   # Timer

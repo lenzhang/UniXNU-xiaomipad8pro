@@ -1,263 +1,3 @@
-diff --git a/DarwinBootPkg/Driver/BootFile.h b/DarwinBootPkg/Driver/BootFile.h
-new file mode 100644
-index 0000000..fb4d3e6
---- /dev/null
-+++ b/DarwinBootPkg/Driver/BootFile.h
-@@ -0,0 +1,83 @@
-+// SPDX-License-Identifier: BSD-2-Clause-Patent
-+#ifndef DARWIN_BOOT_FILE_H_
-+#define DARWIN_BOOT_FILE_H_
-+
-+#include "BootLogo.h"
-+
-+STATIC
-+EFI_STATUS
-+ReadFileWithLimit (
-+  EFI_FILE_PROTOCOL *Root,
-+  CONST CHAR16      *Path,
-+  UINTN             Limit,
-+  BOOLEAN           Quiet,
-+  VOID              **Data,
-+  UINTN             *Size
-+  )
-+{
-+  EFI_STATUS         Status;
-+  EFI_FILE_PROTOCOL  *File;
-+  EFI_FILE_INFO      *Info;
-+  UINTN              InfoSize;
-+  UINTN              Actual;
-+  union {
-+    EFI_FILE_INFO Info;
-+    CHAR16 Space[(sizeof (EFI_FILE_INFO) + sizeof (CHAR16) - 1) / sizeof (CHAR16) + 256];
-+  } InlineInfo;
-+
-+  *Data = NULL;
-+  *Size = 0;
-+  Status = Root->Open (Root, &File, (CHAR16 *)Path, EFI_FILE_MODE_READ, 0);
-+  if (EFI_ERROR (Status)) { return Status; }
-+  // FAT names fit in the inline buffer. Check FileSize before allocating
-+  // anything for an optional logo, including a corrupt or oversized file.
-+  Info = &InlineInfo.Info;
-+  InfoSize = sizeof (InlineInfo);
-+  Status = File->GetInfo (File, &gEfiFileInfoGuid, &InfoSize, Info);
-+  if ((Status == EFI_BUFFER_TOO_SMALL) && !Quiet) {
-+    Info = AllocatePool (InfoSize);
-+    if (Info == NULL) { Status = EFI_OUT_OF_RESOURCES; goto Done; }
-+    Status = File->GetInfo (File, &gEfiFileInfoGuid, &InfoSize, Info);
-+  }
-+  if (EFI_ERROR (Status)) { goto Done; }
-+  if ((Info->Attribute & EFI_FILE_DIRECTORY) || (Info->FileSize == 0) || (Info->FileSize > Limit)) {
-+    if (!Quiet) {
-+      Print (L"DARWINBOOT: %s attr %lx size %lu limit %lu\n", Path, (UINT64)Info->Attribute, (UINT64)Info->FileSize, (UINT64)Limit);
-+    }
-+    Status = EFI_BAD_BUFFER_SIZE;
-+    goto Done;
-+  }
-+  *Size = (UINTN)Info->FileSize;
-+  *Data = AllocatePool (*Size);
-+  if (*Data == NULL) { Status = EFI_OUT_OF_RESOURCES; goto Done; }
-+  Actual = *Size;
-+  Status = File->Read (File, &Actual, *Data);
-+  if (!EFI_ERROR (Status) && (Actual != *Size)) { Status = EFI_DEVICE_ERROR; }
-+Done:
-+  if ((Info != NULL) && (Info != &InlineInfo.Info)) { FreePool (Info); }
-+  File->Close (File);
-+  if (EFI_ERROR (Status) && (*Data != NULL)) { FreePool (*Data); *Data = NULL; }
-+  return Status;
-+}
-+
-+STATIC
-+EFI_STATUS
-+ReadBootLogo (EFI_FILE_PROTOCOL *Root, BOOT_PICTURE *Picture, UINT32 Width, UINT32 Height,
-+              VOID **File, BOOT_LOGO *Logo)
-+{
-+  UINTN Size;
-+  *Logo = (BOOT_LOGO){0};
-+  EFI_STATUS Status = ReadFileWithLimit (Root, L"\\EFI\\UniXNU\\boot-logo.bin", BootLogoMaxFileSize, TRUE, File, &Size);
-+  if (EFI_ERROR (Status)) { return Status; }
-+
-+  *Logo = BootLogoParse (*File, Size);
-+  if (!BootLogoPlace (Picture, Logo, Width, Height)) {
-+    FreePool (*File);
-+    *File = NULL;
-+    *Logo = (BOOT_LOGO){0};
-+    return EFI_COMPROMISED_DATA;
-+  }
-+  return EFI_SUCCESS;
-+}
-+
-+#endif
-diff --git a/DarwinBootPkg/Driver/BootLogo.h b/DarwinBootPkg/Driver/BootLogo.h
-new file mode 100644
-index 0000000..9253036
---- /dev/null
-+++ b/DarwinBootPkg/Driver/BootLogo.h
-@@ -0,0 +1,165 @@
-+// SPDX-License-Identifier: BSD-2-Clause-Patent
-+#ifndef DARWIN_BOOT_LOGO_H_
-+#define DARWIN_BOOT_LOGO_H_
-+
-+#include "BootPicture.h"
-+
-+enum {
-+  BootLogoHeaderSize = 32,
-+  BootLogoMaxDimension = 1024,
-+  BootLogoMaxFileSize = BootLogoHeaderSize + BootLogoMaxDimension * BootLogoMaxDimension
-+};
-+
-+typedef struct {
-+  const unsigned char *Pixels;
-+  unsigned int Width, Height;
-+} BOOT_LOGO;
-+
-+static inline unsigned int
-+BootLogoRead32 (const unsigned char *Bytes)
-+{
-+  return Bytes[0] | ((unsigned int)Bytes[1] << 8) |
-+         ((unsigned int)Bytes[2] << 16) | ((unsigned int)Bytes[3] << 24);
-+}
-+
-+static inline unsigned int
-+BootLogoCrc32 (const unsigned char *Bytes, unsigned int Size)
-+{
-+  unsigned int Crc = 0xffffffff;
-+  for (unsigned int I = 0; I < Size; I++) {
-+    Crc ^= Bytes[I];
-+    for (unsigned int Bit = 0; Bit < 8; Bit++) {
-+      Crc = (Crc >> 1) ^ (0xedb88320 & (0u - (Crc & 1)));
-+    }
-+  }
-+  return ~Crc;
-+}
-+
-+// PBLG v1: eight little-endian u32 fields, then packed top-down alpha8.
-+static inline BOOT_LOGO
-+BootLogoParse (const unsigned char *Bytes, unsigned long long Size)
-+{
-+  if (Bytes == 0 || Size < BootLogoHeaderSize || Size > BootLogoMaxFileSize ||
-+      BootLogoRead32 (Bytes) != 0x474c4250 || BootLogoRead32 (Bytes + 4) != 1 ||
-+      BootLogoRead32 (Bytes + 16) != 1) {
-+    return (BOOT_LOGO){0};
-+  }
-+  unsigned int Width = BootLogoRead32 (Bytes + 8);
-+  unsigned int Height = BootLogoRead32 (Bytes + 12);
-+  unsigned int Length = BootLogoRead32 (Bytes + 24);
-+  const unsigned char *Pixels = Bytes + BootLogoHeaderSize;
-+
-+  if (Width == 0 || Width > BootLogoMaxDimension || Height == 0 || Height > BootLogoMaxDimension ||
-+      BootLogoRead32 (Bytes + 20) != Width || Length != Width * Height ||
-+      Length != Size - BootLogoHeaderSize || BootLogoRead32 (Bytes + 28) != BootLogoCrc32 (Pixels, Length)) {
-+    return (BOOT_LOGO){0};
-+  }
-+  return (BOOT_LOGO){Pixels, Width, Height};
-+}
-+
-+// On piano, S44's track-registered loginwindow glyph centre is (1597, 1064).
-+// Centre first in logical coordinates and rotate the rectangle with its pixels.
-+static inline int
-+BootLogoPlace (BOOT_PICTURE *Picture, const BOOT_LOGO *Logo, unsigned int Width, unsigned int Height)
-+{
-+  unsigned int Rotation = Picture->Rotation;
-+  unsigned int LogicalWidth = (Rotation & 1) ? Height : Width;
-+  unsigned int LogicalHeight = (Rotation & 1) ? Width : Height;
-+  unsigned int W = Logo->Width;
-+  unsigned int H = Logo->Height;
-+  if (Logo->Pixels == 0 || W > LogicalWidth || H > LogicalHeight) { return 0; }
-+
-+  long long X = (LogicalWidth - W) / 2;
-+  long long Y = (LogicalHeight - H) / 2;
-+  if (LogicalWidth == 3200 && LogicalHeight == 2136) {
-+    X -= 3;
-+    Y -= 4;
-+  }
-+  if (X < 0 || Y < 0 || X + W > LogicalWidth || Y + H > LogicalHeight) { return 0; }
-+
-+  unsigned int Left = (unsigned int)X;
-+  unsigned int Top = (unsigned int)Y;
-+  switch (Rotation) {
-+  case 1:
-+    Picture->Logo = (BOOT_PICTURE_RECT){Width - Top - H, Left, H, W};
-+    break;
-+  case 2:
-+    Picture->Logo = (BOOT_PICTURE_RECT){Width - Left - W, Height - Top - H, W, H};
-+    break;
-+  case 3:
-+    Picture->Logo = (BOOT_PICTURE_RECT){Top, Height - Left - W, H, W};
-+    break;
-+  default:
-+    Picture->Logo = (BOOT_PICTURE_RECT){Left, Top, W, H};
-+    break;
-+  }
-+  return 1;
-+}
-+
-+static inline void
-+BootLogoDraw (volatile unsigned int *Framebuffer, unsigned long long Pitch,
-+              const BOOT_PICTURE *Picture, const BOOT_LOGO *Logo)
-+{
-+  const BOOT_PICTURE_RECT *Rect = &Picture->Logo;
-+  for (unsigned int Y = 0; Y < Rect->Height; Y++) {
-+    volatile unsigned int *Row = Framebuffer + (Rect->Y + Y) * Pitch + Rect->X;
-+    for (unsigned int X = 0; X < Rect->Width; X++) {
-+      unsigned int SourceX = X;
-+      unsigned int SourceY = Y;
-+      switch (Picture->Rotation) {
-+      case 1: SourceX = Y; SourceY = Logo->Height - 1 - X; break;
-+      case 2: SourceX = Logo->Width - 1 - X; SourceY = Logo->Height - 1 - Y; break;
-+      case 3: SourceX = Logo->Width - 1 - Y; SourceY = X; break;
-+      }
-+      // Alpha coverage of white over black is the same value in B, G and R.
-+      Row[X] = 0xff000000u | Logo->Pixels[SourceY * Logo->Width + SourceX] * 0x010101u;
-+    }
-+  }
-+}
-+
-+// Redraw the firmware ring when the selected entry came through a graphical
-+// picker or the console painted over the original splash.
-+static inline void
-+BootRingDraw (volatile unsigned int *Framebuffer, unsigned long long Pitch, BOOT_PICTURE_RECT *Rect)
-+{
-+  enum { Size = 120, Sub = 4, Center = Size * Sub / 2,
-+         InnerSquared = (51 * Sub) * (51 * Sub), OuterSquared = (54 * Sub) * (54 * Sub) };
-+  if (Rect->Width < Size || Rect->Height < Size) {
-+    Rect->Width = Rect->Height = 0;
-+    return;
-+  }
-+  Rect->X += (Rect->Width - Size) / 2;
-+  Rect->Y += (Rect->Height - Size) / 2;
-+  Rect->Width = Rect->Height = Size;
-+
-+  for (int Y = 0; Y < Size; Y++) {
-+    volatile unsigned int *Row = Framebuffer + (Rect->Y + Y) * Pitch + Rect->X;
-+    for (int X = 0; X < Size; X++) {
-+      unsigned int Coverage = 0;
-+      for (int Sy = 0; Sy < Sub; Sy++) {
-+        int Dy = Y * Sub + Sy - Center;
-+        for (int Sx = 0; Sx < Sub; Sx++) {
-+          int Dx = X * Sub + Sx - Center;
-+          int Squared = Dx * Dx + Dy * Dy;
-+          Coverage += Squared >= InnerSquared && Squared <= OuterSquared;
-+        }
-+      }
-+      Row[X] = 0xff000000u | ((Coverage * 255 + 8) / 16) * 0x010101u;
-+    }
-+  }
-+}
-+
-+static inline void
-+BootPicturePaint (volatile unsigned int *Framebuffer, unsigned long long Pitch, unsigned int Height,
-+                  BOOT_PICTURE Picture, const BOOT_LOGO *Logo)
-+{
-+  if (Logo->Pixels != 0) {
-+    BootLogoDraw (Framebuffer, Pitch, &Picture, Logo);
-+  } else {
-+    BootRingDraw (Framebuffer, Pitch, &Picture.Logo);
-+  }
-+  BootPictureDrawTrack (Framebuffer, Pitch, &Picture);
-+  BootPictureClearBackground (Framebuffer, Pitch, Height, &Picture);
-+}
-+
-+#endif
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
 index 2240540..9e0e358 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
@@ -266,7 +6,7 @@ index 2240540..9e0e358 100644
  #include "piano_gh_wdt.h"
  #include "PrelinkXml.h"
  #include "BootVideo.h"
-+#include "BootFile.h"
++#include <PianoBoot/BootFile.h>
  #include "PackedRamdisk.h"
  #include "WindowSize.h"
  #include "MemoryPlan.h"
@@ -411,19 +151,6 @@ index 2240540..9e0e358 100644
    if (Root != NULL) { Root->Close (Root); }
    if (Image != NULL) { FreePool (Image); }
    if (Tree != NULL) { FreePool (Tree); }
-diff --git a/DarwinBootPkg/Driver/DarwinBoot.inf b/DarwinBootPkg/Driver/DarwinBoot.inf
-index b10f5a9..c4cc0de 100644
---- a/DarwinBootPkg/Driver/DarwinBoot.inf
-+++ b/DarwinBootPkg/Driver/DarwinBoot.inf
-@@ -13,6 +13,8 @@
-   BootArgs.h
-   BootVideo.h
-   BootPicture.h
-+  BootFile.h
-+  BootLogo.h
-   DiagFont.h
-   Entry.S
-   MemoryPlan.h
 diff --git a/Test/boot-logo.c b/Test/boot-logo.c
 new file mode 100644
 index 0000000..a76cdc4
@@ -431,7 +158,7 @@ index 0000000..a76cdc4
 +++ b/Test/boot-logo.c
 @@ -0,0 +1,266 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
-+// cc -std=c11 -Wall -Wextra -Werror Test/boot-logo.c -o /tmp/boot-logo
++// cc -std=c11 -Wall -Wextra -Werror -I"$SILICIUM_INCLUDE" Test/boot-logo.c -o /tmp/boot-logo
 +#include <assert.h>
 +#include <stdint.h>
 +#include <stdio.h>
@@ -471,7 +198,7 @@ index 0000000..a76cdc4
 +static void FreePool(VOID *p) { free(p); }
 +static void Print(const CHAR16 *format, ...) { (void)format; prints++; }
 +
-+#include "../DarwinBootPkg/Driver/BootFile.h"
++#include <PianoBoot/BootFile.h>
 +
 +static unsigned char fixture[BootLogoHeaderSize + 6];
 +static UINT64 file_size;

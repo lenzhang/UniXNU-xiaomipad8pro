@@ -1,0 +1,10 @@
+diff --git a/uefi/pianoPkg/piano.dsc b/uefi/pianoPkg/piano.dsc
+--- a/uefi/pianoPkg/piano.dsc
++++ b/uefi/pianoPkg/piano.dsc
+@@ -68,6 +68,7 @@
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferWidth|3200
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight|2136
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferColorDepth|32
++  gSiliciumPkgTokenSpaceGuid.PcdPianoEarlyBootPicture|TRUE
+   #
+   # Platform PEI
