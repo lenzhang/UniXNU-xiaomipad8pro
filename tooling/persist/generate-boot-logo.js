@@ -11,7 +11,7 @@ const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789
 function bitmapBytes(context, width, height) {
     const image = $.CGBitmapContextCreateImage(context)
     const data = $.CGDataProviderCopyData($.CGImageGetDataProvider(image))
-    if ($.CFDataGetLength(data) !== width * height) {
+    if (Number($.CFDataGetLength(data)) !== width * height) {
         throw new Error('Unexpected boot logo row stride')
     }
     const encoded = ObjC.unwrap(ObjC.castRefToObject(data).base64EncodedStringWithOptions(0))

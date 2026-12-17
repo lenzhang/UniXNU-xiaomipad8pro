@@ -1,9 +1,9 @@
 diff --git a/DarwinBootPkg/Driver/BootFile.h b/DarwinBootPkg/Driver/BootFile.h
 new file mode 100644
-index 0000000..33fe41c
+index 0000000..fb4d3e6
 --- /dev/null
 +++ b/DarwinBootPkg/Driver/BootFile.h
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,83 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#ifndef DARWIN_BOOT_FILE_H_
 +#define DARWIN_BOOT_FILE_H_
@@ -26,18 +26,25 @@ index 0000000..33fe41c
 +  EFI_FILE_INFO      *Info;
 +  UINTN              InfoSize;
 +  UINTN              Actual;
++  union {
++    EFI_FILE_INFO Info;
++    CHAR16 Space[(sizeof (EFI_FILE_INFO) + sizeof (CHAR16) - 1) / sizeof (CHAR16) + 256];
++  } InlineInfo;
 +
 +  *Data = NULL;
 +  *Size = 0;
 +  Status = Root->Open (Root, &File, (CHAR16 *)Path, EFI_FILE_MODE_READ, 0);
 +  if (EFI_ERROR (Status)) { return Status; }
-+  Info = NULL;
-+  InfoSize = 0;
-+  Status = File->GetInfo (File, &gEfiFileInfoGuid, &InfoSize, NULL);
-+  if (Status != EFI_BUFFER_TOO_SMALL) { goto Done; }
-+  Info = AllocatePool (InfoSize);
-+  if (Info == NULL) { Status = EFI_OUT_OF_RESOURCES; goto Done; }
++  // FAT names fit in the inline buffer. Check FileSize before allocating
++  // anything for an optional logo, including a corrupt or oversized file.
++  Info = &InlineInfo.Info;
++  InfoSize = sizeof (InlineInfo);
 +  Status = File->GetInfo (File, &gEfiFileInfoGuid, &InfoSize, Info);
++  if ((Status == EFI_BUFFER_TOO_SMALL) && !Quiet) {
++    Info = AllocatePool (InfoSize);
++    if (Info == NULL) { Status = EFI_OUT_OF_RESOURCES; goto Done; }
++    Status = File->GetInfo (File, &gEfiFileInfoGuid, &InfoSize, Info);
++  }
 +  if (EFI_ERROR (Status)) { goto Done; }
 +  if ((Info->Attribute & EFI_FILE_DIRECTORY) || (Info->FileSize == 0) || (Info->FileSize > Limit)) {
 +    if (!Quiet) {
@@ -53,7 +60,7 @@ index 0000000..33fe41c
 +  Status = File->Read (File, &Actual, *Data);
 +  if (!EFI_ERROR (Status) && (Actual != *Size)) { Status = EFI_DEVICE_ERROR; }
 +Done:
-+  if (Info != NULL) { FreePool (Info); }
++  if ((Info != NULL) && (Info != &InlineInfo.Info)) { FreePool (Info); }
 +  File->Close (File);
 +  if (EFI_ERROR (Status) && (*Data != NULL)) { FreePool (*Data); *Data = NULL; }
 +  return Status;
@@ -377,7 +384,7 @@ index b10f5a9..c4cc0de 100644
    MemoryPlan.h
 diff --git a/Test/boot-logo.c b/Test/boot-logo.c
 new file mode 100644
-index 0000000..65e06e0
+index 0000000..f6104bf
 --- /dev/null
 +++ b/Test/boot-logo.c
 @@ -0,0 +1,257 @@
@@ -444,7 +451,7 @@ index 0000000..65e06e0
 +{
 +  assert(file == &fake_file && guid == &gEfiFileInfoGuid);
 +  if (!data) { *size = sizeof(EFI_FILE_INFO); return EFI_BUFFER_TOO_SMALL; }
-+  assert(*size == sizeof(EFI_FILE_INFO));
++  assert(*size >= sizeof(EFI_FILE_INFO));
 +  *(EFI_FILE_INFO *)data = (EFI_FILE_INFO){file_size, file_attrs};
 +  return EFI_SUCCESS;
 +}
@@ -521,29 +528,29 @@ index 0000000..65e06e0
 +  for (unsigned i = 0; i < sizeof bad_fields / sizeof bad_fields[0]; i++) {
 +    reset_file();
 +    put32(fixture + bad_fields[i].offset, bad_fields[i].value);
-+    check_fallback(EFI_COMPROMISED_DATA, 2, 1);
++    check_fallback(EFI_COMPROMISED_DATA, 1, 1);
 +  }
 +  reset_file(); missing = 1;
 +  check_fallback(EFI_NOT_FOUND, 0, 0);
 +  reset_file(); file_size = BootLogoMaxFileSize + 1;
-+  check_fallback(EFI_BAD_BUFFER_SIZE, 1, 0); // Only the EFI_FILE_INFO allocation.
++  check_fallback(EFI_BAD_BUFFER_SIZE, 0, 0);
 +  reset_file(); file_size = 0;
-+  check_fallback(EFI_BAD_BUFFER_SIZE, 1, 0);
++  check_fallback(EFI_BAD_BUFFER_SIZE, 0, 0);
 +  reset_file(); file_attrs = EFI_FILE_DIRECTORY;
-+  check_fallback(EFI_BAD_BUFFER_SIZE, 1, 0);
++  check_fallback(EFI_BAD_BUFFER_SIZE, 0, 0);
 +  reset_file(); short_read = 1;
-+  check_fallback(EFI_DEVICE_ERROR, 2, 1);
++  check_fallback(EFI_DEVICE_ERROR, 1, 1);
 +  reset_file(); file_size = BootLogoHeaderSize - 1;
-+  check_fallback(EFI_COMPROMISED_DATA, 2, 1);
++  check_fallback(EFI_COMPROMISED_DATA, 1, 1);
 +  reset_file(); file_size = sizeof fixture - 1;
-+  check_fallback(EFI_COMPROMISED_DATA, 2, 1);
++  check_fallback(EFI_COMPROMISED_DATA, 1, 1);
 +
 +  reset_file();
 +  BOOT_LOGO logo;
 +  void *file;
 +  BOOT_PICTURE picture = BootPictureGeometry(3200, 2136, 0x10020);
 +  assert(ReadBootLogo(&fake_file, &picture, 3200, 2136, &file, &logo) == EFI_SUCCESS);
-+  assert(allocations == 2 && reads == 1 && closes == 1 && prints == 0);
++  assert(allocations == 1 && reads == 1 && closes == 1 && prints == 0);
 +  assert(logo.Width == 3 && logo.Height == 2 && logo.Pixels[2] == 255);
 +  free(file);
 +
