@@ -6,16 +6,13 @@
 // on the same loader, must print the same hashes: the instrument behind a change to what the translator emits for these modules. Over the
 // Adreno Turnip host simulation the CP executes nothing, so there only the times mean anything.
 // argv: loader (or apple), shader cache dir, QuartzCore AIR metallib, recipe file, [pixel dump dir]. A recipe line: fragment name, then name:type:value
-// constants (bool, uchar, uchar2/uchar4 as a,b[,c,d]); fixed_vert_lph_gen takes the ones it declares. NMB_FRONTEND_BUNDLE names a prepared
-// frontend MH_BUNDLE to load before resolving native_bridge_metal_open. UBER_VERTEX selects fixed_vert_lph_spc; UBER_IMAGE_FUNCTION,
-// UBER_COORD_FUNCTION and UBER_TEXTURE_FUNCTION fill the generic fragment's CA::OGL::Metal::FragmentShaderConfig.
+// constants (bool, uchar, uchar4 as a,b,c,d); fixed_vert_lph_gen takes the ones it declares.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <dlfcn.h>
 #include <string>
 #include <vector>
 #include "NativeBridgeMetalFrontend.h"
@@ -36,11 +33,11 @@ static MTLFunctionConstantValues *constants(const std::vector<std::string> &spec
         std::string type = spec.substr(a + 1, b - a - 1), value = spec.substr(b + 1);
         if (type == "bool") {bool x = value == "true" || value == "1"; [v setConstantValue:&x type:MTLDataTypeBool withName:name];}
         else if (type == "uchar") {uint8_t x = uint8_t(std::strtoul(value.c_str(), nullptr, 0)); [v setConstantValue:&x type:MTLDataTypeUChar withName:name];}
-        else if (type == "uchar2" || type == "uchar4") {
+        else if (type == "uchar4") {
             uint8_t x[4] = {};
             const char *p = value.c_str();
             for (int i = 0; i < 4 && *p; ++i) {char *e; x[i] = uint8_t(std::strtoul(p, &e, 0)); p = *e ? e + 1 : e;}
-            [v setConstantValue:x type:type == "uchar2" ? MTLDataTypeUChar2 : MTLDataTypeUChar4 withName:name];
+            [v setConstantValue:x type:MTLDataTypeUChar4 withName:name];
         }
     }
     return v;
@@ -48,13 +45,6 @@ static MTLFunctionConstantValues *constants(const std::vector<std::string> &spec
 
 int main(int argc, char **argv) {
     if (argc < 5) {std::fprintf(stderr, "usage: loader cache metallib recipes [dump dir]\n"); return 2;}
-    // A prepared frontend is an MH_BUNDLE, so the host executable resolves its exports at runtime.
-    if (const char *frontend = std::getenv("NMB_FRONTEND_BUNDLE")) {
-        if (!dlopen(frontend, RTLD_NOW | RTLD_GLOBAL)) {
-            std::fprintf(stderr, "frontend load failed: %s\n", dlerror());
-            return 1;
-        }
-    }
     @autoreleasepool {
         // Loader "apple": the host's own Metal device compiles the same AIR, the reference the translator's results are held to.
         const bool apple = !std::strcmp(argv[1], "apple");
@@ -73,7 +63,7 @@ int main(int argc, char **argv) {
         td.storageMode = MTLStorageModeShared;
         id<MTLTexture> target = [device newTextureWithDescriptor:td];
         // Inputs, the same in every run: a full-screen pair of triangles (SurfaceVertexXC: float4 position, two float2 texcoords, half4
-        // color, padding; 48 bytes), the identity MVP, CA texture matrices, a zero vertex config (layout 0), and finite pseudo-random
+        // color, padding; 48 bytes), the identity MVP and texture matrices, a zero vertex config (layout 0), and finite pseudo-random
         // words for every other buffer and texel.
         uint32_t seed = 0x5eed1234u;
         struct Vertex {float position[4], tc0[2], tc1[2]; uint16_t color[4]; uint8_t pad[8];};
@@ -89,25 +79,7 @@ int main(int argc, char **argv) {
         id<MTLBuffer> vertexBuffer = [device newBufferWithBytes:vertices length:sizeof vertices options:MTLResourceStorageModeShared];
         const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
         id<MTLBuffer> matrix = [device newBufferWithBytes:identity length:sizeof identity options:MTLResourceStorageModeShared];
-        // CA's texture/chroma matrix is [float4(scale.x, scale.y, offset.x, offset.y)] per plane,
-        // not a 4x4 MVP. A 4x4 identity collapses the second coordinate to zero.
-        const float textureRows[8] = {1, 1, 0, 0, 1, 1, 0, 0};
-        id<MTLBuffer> textureMatrix = [device newBufferWithBytes:textureRows length:sizeof textureRows options:MTLResourceStorageModeShared];
         id<MTLBuffer> zeros = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
-        if (const char *shape = std::getenv("UBER_IMAGE_FUNCTION")) {
-            // CA::OGL::Metal::FragmentShaderConfig, used by fc_generic=true. Keeping this
-            // explicit also makes the replay independent of function-constant specialization.
-            auto *config = static_cast<uint8_t *>(zeros.contents);
-            config[0] = uint8_t(std::strtoul(shape, nullptr, 0));
-            config[1] = uint8_t(std::strtoul(std::getenv("UBER_COORD_FUNCTION") ?: "0", nullptr, 0));
-            config[13] = 1; // plane_count
-            config[14] = 1; // texcoord_count
-            config[33] = uint8_t(std::strtoul(std::getenv("UBER_TEXTURE_FUNCTION") ?: "0", nullptr, 0));
-            config[34] = 63; // blend_function: source
-            config[36] = 1; // image_count
-            config[38] = 1; // dest_count
-            config[40] = 1; // has_vertex_color
-        }
         std::vector<id<MTLBuffer>> words;
         for (int i = 0; i < 9; ++i) {
             std::vector<uint16_t> w(131072 / 2 + 512);
@@ -147,7 +119,7 @@ int main(int argc, char **argv) {
             ++n;
             std::vector<std::string> specs(tokens.begin() + 1, tokens.end());
             double f0 = nowMs();
-            id<MTLFunction> vertex = [qc newFunctionWithName:@(std::getenv("UBER_VERTEX") ?: "fixed_vert_lph_gen") constantValues:constants(specs, [MTLFunctionConstantValues new]) error:&error];
+            id<MTLFunction> vertex = [qc newFunctionWithName:@"fixed_vert_lph_gen" constantValues:constants(specs, [MTLFunctionConstantValues new]) error:&error];
             id<MTLFunction> fragment = vertex ? [qc newFunctionWithName:@(tokens[0].c_str()) constantValues:constants(specs, [MTLFunctionConstantValues new]) error:&error] : nil;
             double f1 = nowMs();
             if (!fragment) {std::printf("R%03u function refused: %s\n", n, error.localizedDescription.UTF8String); continue;}
@@ -155,20 +127,6 @@ int main(int argc, char **argv) {
             d.vertexFunction = vertex;
             d.fragmentFunction = fragment;
             d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-            // The real fixed vertex functions fetch stage-input attributes; without a descriptor Metal
-            // supplies zeroes and the analytic shape replay draws no pixels.
-            MTLVertexDescriptor *vd = [MTLVertexDescriptor new];
-            const MTLVertexFormat formats[] = {MTLVertexFormatFloat4, MTLVertexFormatFloat2,
-                MTLVertexFormatFloat2, MTLVertexFormatHalf4, MTLVertexFormatFloat};
-            const NSUInteger offsets[] = {0, 16, 24, 32, 40};
-            for (NSUInteger i = 0; i < 5; ++i) {
-                vd.attributes[i].format = formats[i];
-                vd.attributes[i].offset = offsets[i];
-                vd.attributes[i].bufferIndex = 1;
-            }
-            vd.layouts[1].stride = 48;
-            vd.layouts[1].stepFunction = MTLVertexStepFunctionPerVertex;
-            d.vertexDescriptor = vd;
             double p0 = nowMs();
             id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:d error:&error];
             double p1 = nowMs();
@@ -186,10 +144,9 @@ int main(int argc, char **argv) {
             [encoder setVertexBuffer:zeros offset:0 atIndex:0];
             [encoder setVertexBuffer:vertexBuffer offset:0 atIndex:1];
             [encoder setVertexBuffer:matrix offset:0 atIndex:2];
-            [encoder setVertexBuffer:textureMatrix offset:0 atIndex:3];
-            [encoder setVertexBuffer:textureMatrix offset:0 atIndex:4];
-            [encoder setFragmentBuffer:zeros offset:0 atIndex:0];
-            for (NSUInteger i = 1; i < 9; ++i) [encoder setFragmentBuffer:words[i] offset:0 atIndex:i];
+            [encoder setVertexBuffer:matrix offset:0 atIndex:3];
+            [encoder setVertexBuffer:matrix offset:0 atIndex:4];
+            for (NSUInteger i = 0; i < 9; ++i) [encoder setFragmentBuffer:words[i] offset:0 atIndex:i];
             for (NSUInteger i = 0; i < 12; ++i) [encoder setFragmentTexture:textures[i] atIndex:i];
             [encoder setFragmentSamplerState:sampler atIndex:0];
             [encoder setFragmentSamplerState:sampler atIndex:1];

@@ -1,9 +1,11 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 # Real QuartzCore circle/superellipse image guard: Apple Metal vs our frontend on host Vulkan.
+# Lives outside tooling/metal/c179/adapter: that tree is digest-pinned as a bridge build input (bridge-inputs/c179.json), so a
+# host-only instrument change there breaks every bridge build. uber_diff_host.mm here is the fixed copy (CA texture-matrix rows).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$here/../../../../.." && pwd)
+root=$(cd "$here/../../../.." && pwd)
 qc=${PIANO_REAL_QUARTZCORE_METALLIB:-}
 frontend=${NMB_FRONTEND_BUNDLE:-}
 loader=${PIANO_HOST_VULKAN_LOADER:-/opt/homebrew/lib/libMoltenVK.dylib}
@@ -19,7 +21,7 @@ trap cleanup EXIT
 
 xcrun clang++ -std=c++17 -fobjc-arc -I"$root/tooling/metal/c179/adapter" \
     -framework Foundation -framework Metal \
-    "$root/tooling/metal/c179/adapter/bridge/uber_diff_host.mm" \
+    "$here/uber_diff_host.mm" \
     -Wl,-undefined,dynamic_lookup -o "$out/uber"
 python3 -I -c 'import sys
 bools = """fc_framebuffer_fetch fc_has_asg_77_weights fc_has_attachment_0 fc_has_attachment_1 fc_has_attachment_2 fc_has_color_cube0 fc_has_color_cube1 fc_has_color_params fc_has_color_trc0 fc_has_color_trc1 fc_has_gamma_luts fc_has_image_0A fc_has_image_0B fc_has_image_0C fc_has_image_1A fc_has_image_1B fc_has_image_1C fc_has_lod_bias fc_has_noise_scale fc_has_noise_tex fc_has_ycbcr_matrix fc_clamp_color fc_color_match_skip_premultiply0 fc_color_match_skip_premultiply1 fc_color_opaque0 fc_color_opaque1 fc_debug_xr fc_extended_range fc_has_edr_factor fc_has_hdr_scale fc_has_lut_tex fc_has_premultiply fc_unbounded_range""".split()
