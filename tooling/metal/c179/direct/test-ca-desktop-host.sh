@@ -141,6 +141,7 @@ for variant; do
         shape-mask) env_variant=(WSDRAG_SHAPE_MASK=1 PIANO_DIRECT_TRACE=1) ;;
         fbf-waitset) env_variant=(WSDRAG_FBF_WAITSET=1) ;;
         glass-text) env_variant=(WSDRAG_GLASS_TEXT="${CA_GLASS_TEXT_EFFECT:-all}" PIANO_DIRECT_TRACE=1) ;;
+        swap-partial) env_variant=(WSDRAG_SWAP_PARTIAL=1) ;;
         wallpaper) env_variant=(WSDRAG_WALLPAPER="${CA_DESKTOP_WALLPAPER:-/System/Library/Wallpapers/.default/DefaultAerial.jpg}") ;;
         selectors) env_variant=(WSDRAG_SELREQUIRE="$here/ws-stack-selectors.txt") ;;
         iosprobe) env_variant=(WSDRAG_IOSPROBE=1) ;;
