@@ -553,8 +553,170 @@ static int runMPS(id<MTLDevice> device, BOOL floatTexture)
     return error || command.status != MTLCommandBufferStatusCompleted ? 1 : 0;
 }
 
+
+// One- and two-channel formats (icon shadows: CIGaussianBlur on alpha/luminance intermediates). Each format: plain and
+// IOSurface-backed textures, views (same format, a same-size reinterpretation, an R-broadcast swizzle), then a CIGaussianBlur
+// and a direct MPSImageGaussianBlur per format in their own child, so the failing format is named.
+struct ProbeFormat { const char *name; MTLPixelFormat format; OSType fourcc; size_t bpe; MTLPixelFormat viewAs; };
+static const struct ProbeFormat probeFormats[] = {
+    {"R8Unorm", MTLPixelFormatR8Unorm, 'L008', 1, MTLPixelFormatR8Uint},
+    {"RG8Unorm", MTLPixelFormatRG8Unorm, '2C08', 2, MTLPixelFormatRG8Uint},
+    {"R16Float", MTLPixelFormatR16Float, 'L00h', 2, MTLPixelFormatR16Uint},
+    {"RG16Float", MTLPixelFormatRG16Float, '2C0h', 4, MTLPixelFormatRG16Uint},
+    {"A8Unorm", MTLPixelFormatA8Unorm, 'L008', 1, MTLPixelFormatR8Unorm},
+};
+static const size_t probeFormatCount = sizeof probeFormats / sizeof probeFormats[0];
+
+static const struct ProbeFormat *probeFormatNamed(const char *name)
+{
+    for (size_t i = 0; i < probeFormatCount; ++i) {
+        if (!strcmp(name, probeFormats[i].name)) {
+            return &probeFormats[i];
+        }
+    }
+    return NULL;
+}
+
+static void probeViews(const char *who, const struct ProbeFormat *f, id<MTLTexture> texture)
+{
+    id<MTLTexture> same = [texture newTextureViewWithPixelFormat:f->format];
+    id<MTLTexture> other = [texture newTextureViewWithPixelFormat:f->viewAs];
+    MTLTextureSwizzleChannels broadcast = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleRed,
+                                                                         MTLTextureSwizzleRed, MTLTextureSwizzleRed);
+    id<MTLTexture> swizzled = [texture newTextureViewWithPixelFormat:f->format textureType:MTLTextureType2D
+                                                              levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)
+                                                             swizzle:broadcast];
+    printf("fmt %s %s view-same=%s view-as-%lu=%s view-swizzle=%s\n", f->name, who,
+           same ? object_getClassName(same) : "NIL", (unsigned long)f->viewAs, other ? object_getClassName(other) : "NIL",
+           swizzled ? object_getClassName(swizzled) : "NIL");
+}
+
+static id<MTLTexture> probeFormatTexture(id<MTLDevice> device, const struct ProbeFormat *f, NSUInteger size,
+                                         MTLStorageMode storage, MTLTextureUsage usage)
+{
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f->format width:size height:size
+                                                                                mipmapped:NO];
+    desc.usage = usage;
+    desc.storageMode = storage;
+    return [device newTextureWithDescriptor:desc];
+}
+
+static void probeFill(id<MTLTexture> texture, const struct ProbeFormat *f, NSUInteger size)
+{
+    NSMutableData *bytes = [NSMutableData dataWithLength:size * size * f->bpe];
+    uint8_t *p = bytes.mutableBytes;
+    for (NSUInteger i = 0; i < size * size * f->bpe; ++i) {
+        const NSUInteger x = (i / f->bpe) % size, y = (i / f->bpe) / size;
+        p[i] = (x > size / 4 && x < 3 * size / 4 && y > size / 4 && y < 3 * size / 4) ? 0xC0 : 0x10;
+    }
+    [texture replaceRegion:MTLRegionMake2D(0, 0, size, size) mipmapLevel:0 withBytes:p bytesPerRow:size * f->bpe];
+}
+
+static int runFormatTextures(id<MTLDevice> device)
+{
+    const NSUInteger size = 256;
+    const MTLTextureUsage usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget |
+                                  MTLTextureUsagePixelFormatView;
+    int nils = 0;
+    for (size_t i = 0; i < probeFormatCount; ++i) {
+        const struct ProbeFormat *f = &probeFormats[i];
+        id<MTLTexture> priv = probeFormatTexture(device, f, size, MTLStorageModePrivate, usage);
+        id<MTLTexture> shared = probeFormatTexture(device, f, size, MTLStorageModeShared, usage);
+        const size_t rowBytes = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, size * f->bpe);
+        NSDictionary *props = @{
+            (id)kIOSurfaceWidth: @(size), (id)kIOSurfaceHeight: @(size), (id)kIOSurfaceBytesPerElement: @(f->bpe),
+            (id)kIOSurfaceBytesPerRow: @(rowBytes), (id)kIOSurfacePixelFormat: @(f->fourcc),
+        };
+        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f->format width:size
+                                                                                    height:size mipmapped:NO];
+        desc.usage = usage;
+        desc.storageMode = MTLStorageModeShared;
+        id<MTLTexture> backed = surface ? [device newTextureWithDescriptor:desc iosurface:surface plane:0] : nil;
+        printf("fmt %s private=%s shared=%s iosurface=%s(%s)\n", f->name, priv ? object_getClassName(priv) : "NIL",
+               shared ? object_getClassName(shared) : "NIL", surface ? "made" : "NULL",
+               backed ? object_getClassName(backed) : "NIL");
+        nils += !priv + !shared + !backed;
+        if (priv) {
+            probeViews("private", f, priv);
+        }
+        if (shared) {
+            probeViews("shared", f, shared);
+        }
+        if (backed) {
+            probeViews("iosurface", f, backed);
+        }
+        if (surface) {
+            CFRelease(surface);
+        }
+    }
+    printf("fmt textures nil=%d\n", nils);
+    return nils ? 1 : 0;
+}
+
+static int runFormatCIBlur(id<MTLDevice> device, const struct ProbeFormat *f)
+{
+    const NSUInteger size = 256;
+    CGRect bounds = CGRectMake(0, 0, size, size);
+    id<MTLTexture> source = probeFormatTexture(device, f, size, MTLStorageModeShared, MTLTextureUsageShaderRead);
+    id<MTLTexture> target = probeFormatTexture(device, f, size, MTLStorageModePrivate,
+                                               MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+                                               MTLTextureUsageRenderTarget);
+    if (!source || !target) {
+        return failure("format source or destination texture is nil");
+    }
+    probeFill(source, f, size);
+    CIImage *input = [CIImage imageWithMTLTexture:source options:@{kCIImageColorSpace: [NSNull null]}];
+    printf("fmt %s ci input=%s\n", f->name, input ? "ok" : "NIL");
+    if (!input) {
+        return 1;
+    }
+    CIContext *context = [CIContext contextWithMTLDevice:device options:nil];
+    CIImage *blurred = [[input imageByApplyingFilter:@"CIGaussianBlur" withInputParameters:@{kCIInputRadiusKey: @8.0}]
+        imageByCroppingToRect:bounds];
+    id<MTLCommandBuffer> command = [[device newCommandQueue] commandBuffer];
+    fprintf(stderr, "probe stage: CI blur %s render:toMTLTexture %lux%lu\n", f->name, (unsigned long)size,
+            (unsigned long)size);
+    CIRenderDestination *destination = [[CIRenderDestination alloc] initWithMTLTexture:target commandBuffer:command];
+    destination.colorSpace = nil;  // no color matching for one- and two-channel data
+    NSError *taskError = nil;
+    CIRenderTask *task = [context startTaskToRender:blurred fromRect:bounds toDestination:destination atPoint:CGPointZero
+                                              error:&taskError];
+    printError("CI startTaskToRender", taskError);
+    [command commit];
+    [task waitUntilCompletedAndReturnError:&taskError];
+    [command waitUntilCompleted];
+    printf("fmt %s ci-blur task=%s status=%ld error=%s\n", f->name, task ? "ok" : "NIL", (long)command.status,
+           command.error.description.UTF8String ?: "none");
+    return task && command.status == MTLCommandBufferStatusCompleted ? 0 : 1;
+}
+
+static int runFormatMPSBlur(id<MTLDevice> device, const struct ProbeFormat *f)
+{
+    const NSUInteger size = 256;
+    id<MTLTexture> source = probeFormatTexture(device, f, size, MTLStorageModeShared, MTLTextureUsageShaderRead);
+    id<MTLTexture> target = probeFormatTexture(device, f, size, MTLStorageModePrivate,
+                                               MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    if (!source || !target) {
+        return failure("format source or destination texture is nil");
+    }
+    probeFill(source, f, size);
+    MPSImageGaussianBlur *blur = [[MPSImageGaussianBlur alloc] initWithDevice:device sigma:4.0f];
+    id<MTLCommandBuffer> command = [[device newCommandQueue] commandBuffer];
+    fprintf(stderr, "probe stage: MPS blur %s %lux%lu\n", f->name, (unsigned long)size, (unsigned long)size);
+    [blur encodeToCommandBuffer:command sourceTexture:source destinationTexture:target];
+    [command commit];
+    [command waitUntilCompleted];
+    printf("fmt %s mps-blur status=%ld error=%s\n", f->name, (long)command.status,
+           command.error.description.UTF8String ?: "none");
+    return command.status == MTLCommandBufferStatusCompleted ? 0 : 1;
+}
+
 static const char *const ciCases[] = {"ci-64", "ci-1024", "ci-cgimage-64", "ci-cgimage-1024", "ci-cgimage-1024-rgbah", NULL};
 static const char *const surfaceCases[] = {"iosurface-textures", "cvmtc", "ci-processor-cgimage", "ci-processor-texture", "ci-blur-texture", NULL};
+static const char *const formatCases[] = {"fmt-textures", "ci-blur-R8Unorm", "ci-blur-RG8Unorm", "ci-blur-R16Float",
+    "ci-blur-RG16Float", "ci-blur-A8Unorm", "mps-blur-R8Unorm", "mps-blur-RG8Unorm", "mps-blur-R16Float", "mps-blur-RG16Float",
+    "mps-blur-A8Unorm", NULL};
 static const char *const mpsCases[] = {"mps-RGBA16Float", "mps-BGRA8Unorm", NULL};
 
 static int childMain(const char *name)
@@ -592,6 +754,15 @@ static int childMain(const char *name)
         }
         if (!strcmp(name, "ci-blur-texture")) {
             return runCIBlurToTexture(device, 256);
+        }
+        if (!strcmp(name, "fmt-textures")) {
+            return runFormatTextures(device);
+        }
+        if (!strncmp(name, "ci-blur-", 8) && probeFormatNamed(name + 8)) {
+            return runFormatCIBlur(device, probeFormatNamed(name + 8));
+        }
+        if (!strncmp(name, "mps-blur-", 9) && probeFormatNamed(name + 9)) {
+            return runFormatMPSBlur(device, probeFormatNamed(name + 9));
         }
         if (!strcmp(name, mpsCases[0]) || !strcmp(name, mpsCases[1])) {
             return runMPS(device, !strcmp(name, mpsCases[0]));
@@ -729,6 +900,9 @@ int main(int argc, char *argv[])
         if (!strcmp(mode, "--iosurface")) {
             return runCases(surfaceCases) ? 1 : 0;
         }
+        if (!strcmp(mode, "--formats")) {
+            return runCases(formatCases) ? 1 : 0;
+        }
         if (!strcmp(mode, "--all")) {
             BOOL supported, direct;
             id<MTLDevice> device = reportDevices(&supported, &direct);
@@ -740,7 +914,7 @@ int main(int argc, char *argv[])
                    (mps ?: @"ok").UTF8String, (surfaces ?: @"ok").UTF8String, direct);
             return !device || ci || mps || surfaces ? 1 : 0;
         }
-        fprintf(stderr, "usage: %s --device|--ci|--mps|--iosurface|--all\n", argv[0]);
+        fprintf(stderr, "usage: %s --device|--ci|--mps|--iosurface|--formats|--all\n", argv[0]);
         return 2;
     }
 }

@@ -96,3 +96,9 @@ CI hands it; when a metalTexture is NIL it dumps the IOSurface (id, size, bytes 
 with newTextureWithDescriptor:iosurface:plane: to show whether our device refuses it); `ci-blur-texture` (CIGaussianBlur
 rendered into an explicit private MTLTexture). On the Mac (Apple GPU) CI passes a 256x256 IOSurface-backed RGBA16Float
 texture (format 115, usage 0x7, shared) to the kernel.
+
+`--formats` (v3): one- and two-channel formats (R8Unorm, RG8Unorm, R16Float, RG16Float, A8Unorm): private, shared and
+IOSurface-backed textures with three views each (same format, a same-size reinterpretation, an R-broadcast swizzle), then one
+child per format for CIGaussianBlur (CIImage from a texture of that format, rendered through CIRenderDestination without
+color matching) and for a direct MPSImageGaussianBlur. A child that aborts names its format. On the host (Apple GPU) every
+case passes.
