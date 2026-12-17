@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 // dm-13: a heap sized by heapTextureSizeAndAlignWithDescriptor: must accept
 // that texture through the real automatic and placement heap APIs.
+// DM_DEFAULT_MODES: +hold
 
 namespace dm13Fixture {
 
@@ -39,9 +40,96 @@ NSUInteger allocationSize(const tex::TextureLayout& layout)
     return (layout.size_bytes() + 4095) & ~NSUInteger(4095);
 }
 
+id<MTLCommandBuffer> clearCommand(id<MTLCommandQueue> queue, id<MTLTexture> texture, bool commit = true)
+{
+    auto command = [queue commandBuffer];
+    auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.5, 0.75, 1.0);
+    auto encoder = [command renderCommandEncoderWithDescriptor:pass];
+    [encoder endEncoding];
+    if (commit)
+        [command commit];
+    // Do not let the Objective-C pass descriptor keep the resource alive after
+    // the caller releases it. The recorded render command owns only its backing.
+    pass.colorAttachments[0].texture = nil;
+    encoder = nil;
+    return command;
+}
+
+bool reuseAfterCommand(id<MTLDevice> device, MTLTextureDescriptor* desc, NSUInteger bytes,
+                       bool alias, bool afterWait)
+{
+    @autoreleasepool {
+        auto heap = dm13Fixture::heap(device, bytes, MTLStorageModePrivate, MTLHeapTypeAutomatic);
+        id<MTLTexture> first = [heap newTextureWithDescriptor:desc];
+        require(heap != nil && first != nil, "allocate the first full-screen reuse texture");
+        auto queue = [device newCommandQueue];
+        auto command = clearCommand(queue, first);
+        if (afterWait)
+            [command waitUntilCompleted];
+        if (alias)
+            [first makeAliasable];
+        else
+            first = nil;
+        id<MTLTexture> second = [heap newTextureWithDescriptor:desc];
+        printf("heap-reuse heap=%lu release=%s timing=%s placed=%s used=%lu command=%d\n",
+               (unsigned long)bytes, alias ? "alias" : "release", afterWait ? "after_wait" : "after_commit",
+               second ? "yes" : "no", (unsigned long)heap.usedSize, int(command.status));
+        if (!afterWait)
+            [command waitUntilCompleted];
+        require(command.status == MTLCommandBufferStatusCompleted && !command.error,
+                "full-screen reuse clear command failed");
+        return second != nil && heap.usedSize == [device heapTextureSizeAndAlignWithDescriptor:desc].size;
+    }
+}
+
+bool reuseWhileHeld(id<MTLDevice> device, MTLTextureDescriptor* desc, NSUInteger bytes)
+{
+    @autoreleasepool {
+        auto releasedHeap = dm13Fixture::heap(device, bytes, MTLStorageModePrivate, MTLHeapTypeAutomatic);
+        auto aliasHeap = dm13Fixture::heap(device, bytes, MTLStorageModePrivate, MTLHeapTypeAutomatic);
+        id<MTLTexture> released = [releasedHeap newTextureWithDescriptor:desc];
+        id<MTLTexture> alias = [aliasHeap newTextureWithDescriptor:desc];
+        require(releasedHeap && aliasHeap && released && alias, "allocate held-fence reuse textures");
+        auto queue = [device newCommandQueue];
+        auto first = clearCommand(queue, released, false);
+        // One command buffer holds both heaps behind the same host fence.
+        auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = alias;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        auto encoder = [first renderCommandEncoderWithDescriptor:pass];
+        [encoder endEncoding];
+        pass.colorAttachments[0].texture = nil;
+        encoder = nil;
+        [first commit];
+        auto waiting = symbol<decltype(&piano_phase3_host_wait_for_fence)>("piano_phase3_host_wait_for_fence");
+        auto releaseFence = symbol<decltype(&piano_phase3_host_release_fence)>("piano_phase3_host_release_fence");
+        require(waiting() && first.status != MTLCommandBufferStatusCompleted,
+                "heap reuse command did not reach the held fence");
+        released = nil;
+        [alias makeAliasable];
+        id<MTLTexture> nextReleased = [releasedHeap newTextureWithDescriptor:desc];
+        id<MTLTexture> nextAlias = [aliasHeap newTextureWithDescriptor:desc];
+        printf("heap-reuse heap=%lu release=release+alias timing=in_flight placed=%s/%s used=%lu/%lu command=%d\n",
+               (unsigned long)bytes, nextReleased ? "yes" : "no", nextAlias ? "yes" : "no",
+               (unsigned long)releasedHeap.usedSize, (unsigned long)aliasHeap.usedSize, int(first.status));
+        releaseFence();
+        [first waitUntilCompleted];
+        require(first.status == MTLCommandBufferStatusCompleted && !first.error,
+                "held heap backing did not survive resource release and reuse");
+        const auto need = [device heapTextureSizeAndAlignWithDescriptor:desc].size;
+        return nextReleased != nil && nextAlias != nil &&
+               releasedHeap.usedSize == need && aliasHeap.usedSize == need;
+    }
+}
+
 } // namespace dm13Fixture
 
-static void dm13(id<MTLDevice> device, char**)
+static void dm13(id<MTLDevice> device, char** argv)
 {
     using namespace dm13Fixture;
     auto* login = descriptor(MTLPixelFormatBGRA8Unorm, 3200, 2136, MTLStorageModePrivate, true);
@@ -77,6 +165,20 @@ static void dm13(id<MTLDevice> device, char**)
             }
         }
     }
+    unsigned reuseFailures = 0;
+    if (std::string_view(argv[5]).ends_with("+hold")) {
+        // The host's held-fence gate is once per process. One command covers
+        // ordinary release and makeAliasable on the pad's exact heap size.
+        reuseFailures += !reuseWhileHeld(device, login, 28311552);
+    } else {
+        for (NSUInteger bytes : {query.size, NSUInteger(28311552)})
+            for (bool alias : {false, true})
+                for (bool afterWait : {false, true})
+                    reuseFailures += !reuseAfterCommand(device, login, bytes, alias, afterWait);
+    }
+    require(reuseFailures == 0, "released heap texture range was not immediately reusable");
+    puts("Heap fullscreen release/alias reuse passed after commit, completion and in flight");
+
     const std::array<MTLPixelFormat, 3> formats{
         MTLPixelFormatBGRA8Unorm, MTLPixelFormatRGBA16Float, MTLPixelFormatR8Unorm,
     };
