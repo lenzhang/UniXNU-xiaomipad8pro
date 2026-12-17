@@ -46,7 +46,6 @@ diff --git a/DarwinBootPkg/Driver/BootVideo.h b/DarwinBootPkg/Driver/BootVideo.h
 +{
 +  return BootVideoFromGop (Gop, Video);
 +}
-+
 
  #endif
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
