@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Host red-then-green check for source/bridge-inputs/patches/shader-cache-sweep-deferred-installed.patch.
 #
-# usage: test-cache-sweep-host.sh LINEAGE_TREE WORK_DIR
+# usage: test-cache-sweep-host.sh [LINEAGE_TREE [WORK_DIR]]
+# Defaults: TREE or the build host's documented installed-lineage copy, and a temporary work directory.
 #
 # Applies the installed-lineage translator patch series up to $table_vector to a copy of LINEAGE_TREE
 # (read-only; never written) inside WORK_DIR, runs the deferred-sweep / build-count / daily-stamp
@@ -13,16 +14,33 @@ set -euo pipefail
 
 scope=$(cd "$(dirname "$0")/../.." && pwd)
 user_home=$(python3 -B -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')
-tree_input=${1:?usage: test-cache-sweep-host.sh LINEAGE_TREE WORK_DIR}
-work_input=${2:?usage: test-cache-sweep-host.sh LINEAGE_TREE WORK_DIR}
+tree_input=${1:-${TREE:-}}
+if [ -z "$tree_input" ]; then
+    for candidate in "$user_home/scratch/gm-lane/final8d-src/artifacts/translator" \
+                     /private/tmp/shadercache-final8d-artifacts/translator; do
+        if [ -f "$candidate/crates/metal2vulkan-runtime/src/shader_cache/store.rs" ]; then
+            tree_input=$candidate
+            break
+        fi
+    done
+fi
+if [ -z "$tree_input" ]; then
+    echo 'SKIP: installed-lineage translator tree not found (pass LINEAGE_TREE or set TREE)'
+    exit 0
+fi
 
-tree=$(cd "$tree_input" && pwd)
-[ -f "$tree/crates/metal2vulkan-runtime/src/shader_cache/store.rs" ] || {
+if ! tree=$(cd "$tree_input" 2>/dev/null && pwd) || \
+        [ ! -f "$tree/crates/metal2vulkan-runtime/src/shader_cache/store.rs" ]; then
     echo "FAIL: not an installed-lineage translator tree: $tree_input" >&2
     exit 2
-}
-mkdir -p "$work_input"
-work=$(cd "$work_input" && pwd)
+fi
+if [ -n "${2:-}" ]; then
+    mkdir -p "$2"
+    work=$(cd "$2" && pwd)
+else
+    work=$(mktemp -d "${TMPDIR:-/tmp}/nam-cache-sweep.XXXXXX")
+    trap 'rm -rf "$work"' EXIT
+fi
 
 patches_dir=$scope/source/bridge-inputs/patches
 base_patches=(
@@ -185,7 +203,7 @@ EOF
 before_log=$work/before.log
 set +e
 (cd "$work/translator" && CARGO_TARGET_DIR="$target_dir" \
-    cargo test -p metal2vulkan-runtime --lib tests::shader_cache::host_cache_sweep_guard) \
+    cargo test --offline -p metal2vulkan-runtime --lib tests::shader_cache::host_cache_sweep_guard) \
     > "$before_log" 2>&1
 before_rc=$?
 set -e
@@ -212,7 +230,7 @@ apply_patch "$work/translator" "$sweep_patch"
 
 after_log=$work/after.log
 if ! (cd "$work/translator" && CARGO_TARGET_DIR="$target_dir" \
-    cargo test -p metal2vulkan-runtime --lib shader_cache) > "$after_log" 2>&1; then
+    cargo test --offline -p metal2vulkan-runtime --lib shader_cache) > "$after_log" 2>&1; then
     echo "FAIL: shader_cache suite failed after applying $sweep_patch; see $after_log" >&2
     tail -50 "$after_log" >&2
     exit 1
