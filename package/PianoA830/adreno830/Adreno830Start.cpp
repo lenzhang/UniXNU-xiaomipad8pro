@@ -4427,7 +4427,7 @@ extern "C" size_t adreno830_gpu_state(char *out,size_t size)
     const uint64_t hold=__atomic_load_n(&gThermalHoldWord,__ATOMIC_ACQUIRE),zones=__atomic_load_n(&gThermalZoneWord,__ATOMIC_ACQUIRE);
     const uint32_t why=uint32_t(hold>>8)&255u;
     const A830DcvsStats &dcvs=g830.dcvs.stats();
-    const auto *gpuBank=g830.board?g830.smmu.bankState(g830.board->cb_gpu):nullptr;
+    const auto *gpuBank=g830.powerBound()?g830.smmu.bankState(g830.board->cb_gpu):nullptr;
     const uint64_t smmuFaults=gpuBank?__atomic_load_n(&gpuBank->faults,__ATOMIC_RELAXED):0;
     snprintf(out,size,"%s resumes=%u resume_lvl=%u hfi_dep=%s hfi_fallbacks=%u thermal_hold=%u hold_reason=%s "
              "faulted_zones=%02x missing_zones=%02x zone_episodes=%u zone_exclusions=%u zone_recoveries=%u "

@@ -59,7 +59,9 @@ IOReturn A830Recovery::init(const A830RecoveryConfig &config,const A830PowerIo &
         return kIOReturnBadArgument;
     config_=config;io_=io;env_=env;ops_=ops;rops_=recoveryOps;power_=power;
     snapshot_={};stats_={};
-    recoverEvents_=pageFaultRecovers_=pageFaultChargedSingle_=0;
+    __atomic_store_n(&recoverEvents_,0u,__ATOMIC_RELAXED);
+    __atomic_store_n(&pageFaultRecovers_,0u,__ATOMIC_RELAXED);
+    __atomic_store_n(&pageFaultChargedSingle_,0u,__ATOMIC_RELAXED);
     pendingCause_=A830FaultNone;pendingDetail_=0;lost_=running_=replaying_=false;
     lostAtNs_=0;clientReviveTried_=false;
     qualification_=qualificationClosed_=qualificationR3b_=daily_=false;protectionAt_=0;lowRequest_=0;unsafe_=nullptr;unsafeContext_=nullptr;
@@ -217,7 +219,7 @@ bool A830Recovery::recoverPageFault(uint64_t far,uint32_t recoveries,void *conte
     power_->lock();
     bool charged=false;
     const uint8_t pending=__atomic_load_n(&pendingCause_,__ATOMIC_ACQUIRE);
-    // An identified IB owner takes precedence over a pending hang report's fence-based guess.
+    // A contained page fault takes precedence over a pending hang report's fence-based guess.
     // A reset can restart innocent work at the same fence. An older fault cannot name its owner.
     if(!shutdownRequested() && !lost() && (pending==A830FaultNone || A830FaultBlamesClient(pending)) &&
        recoveries==__atomic_load_n(&adreno830_status.recoveries,__ATOMIC_RELAXED) && power_->accessBegin(true)) {
