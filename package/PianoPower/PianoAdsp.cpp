@@ -1634,6 +1634,7 @@ extern "C" int piano_adsp_assign_audio_heap(void) {
 
     // Retain this one argument page for the boot. Secure world may still
     // use it after an interrupted or unanswered request.
+    // PIANOMEM-CONTIG: QTEE SCM ADSP_AUDIO_ASSIGN_FID reads the AdspAudioAssignment argument block by a single physical address.
     static IOBufferMemoryDescriptor *args;
     args = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task, IOOptionBits(kIODirectionInOut) | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone | kIOMapWriteCombineCache,
