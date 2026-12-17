@@ -119,7 +119,8 @@ def compile_driver(out):
         path.write_text(f'#include "{fixture}"\n')
     obj = out / 'A830Irq.o'
     built = run(['xcrun', 'clang++', '-std=c++20', '-arch', 'arm64', '-DADRENO830_HOST_TEST', '-Wall', '-Wextra', '-Werror',
-                 '-c', DRIVER / 'A830Irq.cpp', '-I', doubles, '-I', TESTS, '-I', DRIVER, '-I', ROOT / 'package/include',
+                 '-c', DRIVER / 'A830Irq.cpp', '-I', doubles, '-I', TESTS, '-I', DRIVER,
+                 '-I', ROOT / 'package/PianoA830/kits/AdrenoPM4', '-I', ROOT / 'package/include',
                  '-o', obj])
     assert built.returncode == 0, f'clang A830Irq.cpp: {built.stderr[-2000:]}'
     return obj
