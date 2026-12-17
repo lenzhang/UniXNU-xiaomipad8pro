@@ -11,12 +11,51 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace piano::a830::render {
+
+enum ImageFlags : uint32_t {
+    kImageFlagTiled = 1u << 0,
+    kImageFlagUbwc = 1u << 1,
+    kImageFlagSampledTexture = 1u << 2,
+    kImageFlagResolve = 1u << 3,
+    kImageFlagPrePassSnapshot = 1u << 4,
+};
+
+// Fixed 64-byte little-endian header written before linear pixel rows in each
+// .pimg file under /var/tmp/piano-direct-images/.
+struct alignas(8) ImageFileHeader {
+    char magic[8];            // "PIMG0001"
+    uint32_t header_bytes;    // sizeof(ImageFileHeader) == 64
+    uint32_t width;           // texel width
+    uint32_t height;          // texel height
+    uint32_t row_bytes;       // linear payload row stride in bytes
+    uint32_t metal_format;    // MTLPixelFormat numeric value
+    uint32_t bytes_per_pixel; // texel/block size in bytes
+    uint32_t src_row_pitch;   // original GPU surface row_pitch in bytes
+    uint32_t flags;           // ImageFlags bitmask
+    uint64_t iosurface_id;    // IOSurfaceGetID (0 if private/non-IOSurface)
+    uint64_t pass_id;         // capture-local pass id
+    uint64_t bo_handle;       // GPU BO handle
+};
+static_assert(sizeof(ImageFileHeader) == 64, "ImageFileHeader must be 64 bytes");
+
+struct ImageTextureKey {
+    uint64_t bo_handle = 0;
+    uint64_t iosurface_id = 0;
+    uint64_t offset = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t metal_format = 0;
+    uint32_t mip = 0;
+    uint32_t layer = 0;
+    auto operator<=>(const ImageTextureKey&) const = default;
+};
 
 enum class TraceScalar : uint8_t { boolean, signed_int, unsigned_int, floating, raw };
 struct TraceConstant {
@@ -69,9 +108,15 @@ struct PipelineTrace {
 //                  with submit id, start/end timestamps, pass and draw pipelines
 //   split=1        live control: one render pass (and encoder) per submit;
 //                  remains active while the trigger file is present
+//   images=1       after pass completion, dump post-pass color0 (linear layout,
+//                  64-byte PIMG0001 header), sampled textures (once each), and
+//                  one manifest line per pass to /var/tmp/piano-direct-images/
+//                  (hard caps: 512 MiB total, 64 passes; filterable with match=)
+//   images_max=N   maximum passes to dump when images=1, clamped to [0, 64]
 //
 // Host tests may override the default /var/tmp paths with
-// PIANO_DIRECT_TRACE_TRIGGER and PIANO_DIRECT_TRACE_OUTPUT.
+// PIANO_DIRECT_TRACE_TRIGGER, PIANO_DIRECT_TRACE_OUTPUT, and
+// PIANO_DIRECT_TRACE_IMAGES_DIR.
 //
 // A frame is one DirectRenderEngine::submit() call — the command-buffer
 // commit, with or without a display present, as the engine sees it. The
@@ -97,11 +142,14 @@ public:
     // CLOCK_MONOTONIC. set_clock lets tests drive the rate limit directly.
     void set_trigger_path(std::string path);
     void set_output_path(std::string path);
+    void set_images_dir(std::string path);
     void set_clock(std::function<uint64_t()> clock);
     void set_wall_clock(std::function<int64_t()> clock);
     void set_heap_byte_limit(size_t bytes);
     void set_output_byte_limit(size_t bytes);
     void set_max_file_bytes(size_t bytes);
+    void set_image_byte_limit(size_t bytes);
+    void set_image_pass_limit(uint32_t passes);
 
     // Submit-path rate-limited trigger check. Returns true when the capture
     // was armed by this call; the caller must not count that submit as a
@@ -137,12 +185,27 @@ public:
     // Per-draw match for the armed capture: the substring must occur in the
     // vertex or the fragment function name. Empty match never hits.
     bool matches(std::string_view vertex_name, std::string_view fragment_name);
+    // Pure pattern check for images=1 pass filtering: empty match matches every
+    // pass; non-empty matches vertex or fragment substring without side effects.
+    bool matches_pattern(std::string_view vertex_name, std::string_view fragment_name) const;
     bool has_match() const;
     bool descriptors() const;
     bool programs() const;
     bool submits() const;
     bool pass_detail_enabled() const;
     bool heap() const;
+    // Lock-free fast check for encode/submit paths when images=1 is inactive.
+    bool images_active() const noexcept { return images_active_.load(std::memory_order_acquire); }
+    bool images_capturing() const;
+
+    // Live image capture helpers (/var/tmp/piano-direct-images/).
+    bool begin_image_pass(uint64_t& capture_id);
+    std::optional<std::string> find_dumped_texture(const ImageTextureKey& key) const;
+    std::string write_image_file(const std::string& filename, const ImageFileHeader& header,
+                                 std::span<const std::byte> pixels,
+                                 const ImageTextureKey* dedup_key = nullptr);
+    void emit_image_manifest_line(std::string_view line);
+    std::string image_process_tag() const;
 
     // Graphics compiler hooks. Both return immediately when no capture is
     // active. Creation is logged immediately for a match; otherwise the first
@@ -183,18 +246,30 @@ public:
     bool heap_truncated() const;
     uint64_t output_bytes() const;
     bool output_truncated() const;
+    uint32_t image_passes_written() const;
+    uint32_t image_textures_written() const;
+    uint64_t image_bytes_written() const;
+    bool images_truncated() const;
+    uint32_t image_pass_limit() const;
     static constexpr size_t kDefaultOutputByteLimit = 16u * 1024u * 1024u;
     static constexpr size_t kDefaultMaxFileBytes = 64u * 1024u * 1024u;
+    static constexpr size_t kDefaultMaxImageBytes = 512ull * 1024ull * 1024ull;
+    static constexpr uint32_t kHardMaxImagePasses = 64u;
     bool output_open_failed() const;
     // Last line routed through os_log (tests assert the fallback notice).
     std::string last_log_line() const;
 
 private:
     enum class State { idle, active, done };
+    struct ImageCaptureState;
 
     bool arm_locked();
     bool arm_parsed_locked(int frames, std::string pattern, bool descriptors, bool programs,
-                           bool heap, bool submits, bool split, uint32_t ablate);
+                           bool heap, bool submits, bool split, uint32_t ablate,
+                           bool images, uint32_t images_max);
+    bool ensure_image_state_locked();
+    void close_image_state_locked();
+    void emit_image_manifest_locked(std::string_view line, bool control_line = false);
     void apply_controls_locked(uint32_t ablate, bool split, long sec, long nsec, uint64_t ino, int64_t size);
     void clear_controls_locked();
     bool control_stat_matches_locked(long sec, long nsec, uint64_t ino, int64_t size) const;
@@ -213,6 +288,7 @@ private:
     std::function<int64_t()> wall_clock_;
     std::string trigger_path_;
     std::string output_path_;
+    std::string images_dir_;
     void* output_ = nullptr; // FILE*, owned while the capture is active.
     bool open_failed_ = false;
     State state_ = State::idle;
@@ -225,25 +301,36 @@ private:
     std::atomic<uint32_t> ablate_mask_{PIANO_BRSP_ABLATE_NONE};
     std::atomic<bool> split_{false};
     std::atomic<bool> live_controls_{false};
+    std::atomic<bool> images_active_{false};
     int frames_left_ = 0;
     bool descriptors_ = false;
     bool programs_ = false;
     bool submits_ = false;
     bool heap_ = false;
+    bool images_ = false;
     bool heap_registered_ = false;
     bool heap_truncated_ = false;
     bool output_truncated_ = false;
+    bool images_truncated_ = false;
     size_t heap_bytes_ = 0;
     size_t heap_byte_limit_ = 4 * 1024 * 1024;
     size_t output_bytes_ = 0;
     size_t output_byte_limit_ = kDefaultOutputByteLimit;
     size_t max_file_bytes_ = kDefaultMaxFileBytes;
     size_t effective_output_limit_ = kDefaultOutputByteLimit;
+    size_t image_byte_limit_ = kDefaultMaxImageBytes;
+    size_t effective_image_byte_limit_ = kDefaultMaxImageBytes;
+    uint64_t image_bytes_written_ = 0;
+    uint32_t image_pass_cap_override_ = kHardMaxImagePasses;
+    uint32_t image_pass_limit_ = kHardMaxImagePasses;
+    uint32_t image_passes_written_ = 0;
+    uint32_t image_textures_written_ = 0;
     bool file_cap_exhausted_ = false;
     uint64_t captures_ = 0, file_lines_ = 0, os_log_lines_ = 0, pass_seq_ = 0, submit_seq_ = 0;
     std::string match_;
     std::string last_log_line_;
     std::vector<const PipelineTrace*> traced_pipelines_;
+    std::unique_ptr<ImageCaptureState> image_state_;
     void* log_ = nullptr; // os_log_t
 };
 
