@@ -689,6 +689,7 @@ unsigned A830Smmu::drainFaults(void (*sink)(void *,const A830SmmuFault &),void *
     faultsToDrain.clear();
     return drained;
 }
+const A830Smmu::Bank *A830Smmu::bankState(unsigned cb) const {return cb<MaxBanks?&banks_[cb]:nullptr;}
 const NativeAdrenoSmmuProgrammer *A830Smmu::programmer() {return &programmer_;}
 void A830Smmu::fillStatus(Adreno830Status *status) const
 {
@@ -1520,6 +1521,7 @@ static void testQualifiedHfi()
     adreno830_gpu_state(state,sizeof state);
     CHECK(std::strstr(state,"hfi_dep=linux hfi_fallbacks=0"));
     CHECK(std::strstr(state,"thermal_hold=0 hold_reason=none faulted_zones=00 missing_zones=00 zone_episodes=0"));   // gpu-thermal-latch
+    CHECK(std::strstr(state,"smmu_faults=0 recover_events=0 pf_recovers=0 pf_charged_single=0"));
 
     faults["A830Hfi::start"]={kIOReturnIOError,A830S5StepM1,A830ReasonHfiStatus,1};
     CHECK(run(&board)==kIOReturnSuccess && adreno830_running() && called("A830Gmu::coldBoot")==2 &&

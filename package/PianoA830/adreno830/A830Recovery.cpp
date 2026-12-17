@@ -59,6 +59,7 @@ IOReturn A830Recovery::init(const A830RecoveryConfig &config,const A830PowerIo &
         return kIOReturnBadArgument;
     config_=config;io_=io;env_=env;ops_=ops;rops_=recoveryOps;power_=power;
     snapshot_={};stats_={};
+    recoverEvents_=pageFaultRecovers_=pageFaultChargedSingle_=0;
     pendingCause_=A830FaultNone;pendingDetail_=0;lost_=running_=replaying_=false;
     lostAtNs_=0;clientReviveTried_=false;
     qualification_=qualificationClosed_=qualificationR3b_=daily_=false;protectionAt_=0;lowRequest_=0;unsafe_=nullptr;unsafeContext_=nullptr;
@@ -228,8 +229,10 @@ bool A830Recovery::recoverPageFault(uint64_t far,uint32_t recoveries,void *conte
         // Base registers can retain an address after its indirect buffer has finished.
         const uint64_t active[4]={ibs[0].ib1Rem?ibs[0].ib1Base:0,ibs[0].ib2Rem?ibs[0].ib2Base:0,
                                   ibs[1].ib1Rem?ibs[1].ib1Base:0,ibs[1].ib2Rem?ibs[1].ib2Base:0};
-        if(readable && contain(context,active)) {
+        const bool idleIbs=!(ibs[0].ib1Rem || ibs[0].ib2Rem || ibs[1].ib1Rem || ibs[1].ib2Rem);
+        if(readable && contain(context,active,idleIbs)) {
             charged=true;
+            if(idleIbs)__atomic_fetch_add(&pageFaultChargedSingle_,1u,__ATOMIC_RELAXED);
             recoverNowLocked(A830FaultPageFault,far);
         }
     }
@@ -491,6 +494,8 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail,bool revive)
     /* Without the replay the jobs in flight fail here (the gate faulted their connections); with it the plan decides below. */
     if(!replay)stats_.jobsFailed+=rops_.failInflight(rops_.context);
     adreno830_status_add32(&adreno830_status.faults,1);
+    __atomic_fetch_add(&recoverEvents_,1u,__ATOMIC_RELAXED);
+    if(cause==A830FaultPageFault)__atomic_fetch_add(&pageFaultRecovers_,1u,__ATOMIC_RELAXED);
     adreno830_status_recovering(A830SRunning,uint32_t((env_.nowNs(env_.context)-begin)/NsPerMs));
     /* Context cancellation is a controlled reset. Counting it against the fault budget could lose every live client on exit. */
     const bool restartAllowed=config_.enabled &&

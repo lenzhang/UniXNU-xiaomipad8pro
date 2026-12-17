@@ -273,6 +273,8 @@ public:
      * did not issue or no longer remembers (a kernel submission, an older numbering): nothing can be said then. Ring lock; thread
      * context only (the fault's bottom half). */
     IOReturn rangesInFlight(uint32_t completed,uint32_t issued,NativeAdrenoRangeMask *ranges) const;
+    /* The context token and queue range of all jobs in the sampled fence interval. Zero for ambiguous or missing jobs. */
+    uint32_t singleInFlightContext(uint32_t completed,uint32_t issued,unsigned &range) const;
     /* M10 recovery (ARCHITECTURE 4.13.4). halt(): from now on submit() queues nothing (NativeAdrenoSubmitRetry without a retry
      * fence, or Busy for a range with a job in flight) until resume(); *ranges_in_flight gets bit r for every client range with a job
      * in flight at that moment, under the same lock, so no submission slips between the snapshot and the halt. recover(), after the

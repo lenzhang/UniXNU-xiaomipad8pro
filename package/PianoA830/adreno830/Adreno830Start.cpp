@@ -3000,8 +3000,7 @@ void bindPower(Adreno830Device *d)
     recovery.enabled=true;   /* M10: a global loss is recovered first */
     recovery.watchdogBv=d->board->watchdog_bv;
 #ifdef ADRENO830_MACOS
-    /* UniXNU-piano: piano-gpu-hang-ms, the no-progress time the software watchdog calls a hang (the board keeps it in 1000..60000). A
-     * full-panel pass at the annibale clocks (160-342 MHz) can run past the 2 s that suit the 13T's iPadOS work. */
+    /* UniXNU-piano: use the board's no-progress interval for both watchdogs. An explicit 0 keeps the watchdog default. */
     if(const uint32_t hang_ms=adreno830_board_hang_ms())recovery.watchdogLimitMs=hang_ms;
 #endif
     d->recovery.init(recovery,d->power_win,d->power_env,d->power_ops,d->recovery_ops,&d->power_state);
@@ -4428,13 +4427,17 @@ extern "C" size_t adreno830_gpu_state(char *out,size_t size)
     const uint64_t hold=__atomic_load_n(&gThermalHoldWord,__ATOMIC_ACQUIRE),zones=__atomic_load_n(&gThermalZoneWord,__ATOMIC_ACQUIRE);
     const uint32_t why=uint32_t(hold>>8)&255u;
     const A830DcvsStats &dcvs=g830.dcvs.stats();
+    const auto *gpuBank=g830.board?g830.smmu.bankState(g830.board->cb_gpu):nullptr;
+    const uint64_t smmuFaults=gpuBank?__atomic_load_n(&gpuBank->faults,__ATOMIC_RELAXED):0;
     snprintf(out,size,"%s resumes=%u resume_lvl=%u hfi_dep=%s hfi_fallbacks=%u thermal_hold=%u hold_reason=%s "
-             "faulted_zones=%02x missing_zones=%02x zone_episodes=%u zone_exclusions=%u zone_recoveries=%u",
+             "faulted_zones=%02x missing_zones=%02x zone_episodes=%u zone_exclusions=%u zone_recoveries=%u "
+             "smmu_faults=%llu recover_events=%u pf_recovers=%u pf_charged_single=%u",
              gGpuState[at][0]?gGpuState[at]:"none (the fullopp guard has not reported yet)",
              __atomic_load_n(&dcvs.resumes,__ATOMIC_RELAXED),__atomic_load_n(&dcvs.lastResumeLevel,__ATOMIC_RELAXED),
              dep==BootHfiLinux?"linux":dep==BootHfiKgsl?"kgsl":"none",fallbacks,unsigned(hold&1u),
              kThermalHoldNames[why<=6?why:0],unsigned(hold>>16)&255u,unsigned(hold>>24)&255u,unsigned(hold>>32),
-             unsigned(uint32_t(zones)),unsigned(zones>>32));
+             unsigned(uint32_t(zones)),unsigned(zones>>32),static_cast<unsigned long long>(smmuFaults),
+             g830.recovery.recoverEvents(),g830.recovery.pageFaultRecovers(),g830.recovery.pageFaultChargedSingle());
     return strlen(out);
 }
 /* gpu-nolatch: machdep.piano_gpu_limits' reader (the guard thread's last published line; read-only). */

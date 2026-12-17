@@ -15,6 +15,7 @@
  * (final at S6.0x18), and the A/B switch (adreno830_recovery_set_replay(0): the old fail-all, WindowServer faulted). */
 #include "A830PowerFakes.h"
 #include "A830Qualification.h"
+#include "A830Smmu.h"
 #include "NativeAdrenoABI.h"
 #include "NativeAdrenoSubmit.h"
 #include "NativeAdrenoPublish.h"
@@ -281,7 +282,7 @@ static const A830RecoveryOps kReplayOps={nullptr,opFailInflightW,opGateW,gRecove
     [](void *) {return W->submit.hasCancelledJobs();}};
 
 /* A fresh world: WindowServer (range 0, context 5), the hog (range 3, context 8), the innocent bench (range 7, context 9). */
-static void boot(bool replay=true,uint32_t watchdogMs=2000,bool canCollapseCx=false)
+static void boot(bool replay=true,uint32_t watchdogMs=A830InstalledWatchdogMs,bool canCollapseCx=false)
 {
     resetAll();
     bvIbs={};
@@ -399,6 +400,27 @@ static void testReplay()
     CHECK(gShell.faults(WS)==wsBefore && gShell.status[WS].suspends()==1);
 }
 
+static bool containPageFault(const NativeAdrenoClientWindow *windows,const A830SmmuFault &sample)
+{
+    uint32_t counts[NativeAdrenoFaultVerdicts]{};
+    const unsigned farSlot=NativeAdrenoFaultNote(windows,&W->submit,sample.far,sample.completed,sample.issued,
+        sample.sampled && !sample.polled,counts);
+    if(farSlot<NativeAdrenoMaxClients) {
+        gShell.status[farSlot].noteFault();
+        return false;
+    }
+    if(!sample.sampled || sample.completed==sample.issued)return false;
+    struct Fault {const NativeAdrenoClientWindow *windows;const A830SmmuFault &sample;unsigned farSlot;};
+    Fault fault{windows,sample,farSlot};
+    return gRecovery.recoverPageFault(sample.far,sample.recoveries,&fault,[](void *context,const uint64_t (&ibs)[4],bool idleIbs) {
+        const auto &fault=*static_cast<Fault *>(context);
+        unsigned owner=NativeAdrenoFaultIbSlot(fault.windows,fault.farSlot,ibs);
+        const uint32_t single=idleIbs?W->submit.singleInFlightContext(fault.sample.completed,fault.sample.issued,owner):0;
+        return owner<NativeAdrenoMaxClients && (!idleIbs || single==contextOf(owner)) &&
+            W->submit.cancelFaultedContext(contextOf(owner),fault.sample.completed,fault.sample.issued,gShell.status[owner]);
+    });
+}
+
 static void testPageFaultIbOwner()
 {
     constexpr unsigned FaultSlot=12;
@@ -416,21 +438,10 @@ static void testPageFaultIbOwner()
         gPipeRegs[A8XX_CP_IB2_REM_SIZE]=ib2?2336:0;
     };
     const auto pageFault=[&](uint64_t far,uint32_t completed,uint32_t issued,uint32_t recoveries=0) {
-        uint32_t counts[NativeAdrenoFaultVerdicts]{};
-        const unsigned farSlot=NativeAdrenoFaultNote(windows,&W->submit,far,completed,issued,false,counts);
-        CHECK(counts[NativeAdrenoFaultPolled]==1);
-        if(farSlot<NativeAdrenoMaxClients) {
-            gShell.status[farSlot].noteFault();
-            return false;
-        }
-        struct Fault {const NativeAdrenoClientWindow *windows;unsigned farSlot;uint32_t completed,issued;};
-        Fault fault{windows,farSlot,completed,issued};
-        return gRecovery.recoverPageFault(far,recoveries,&fault,[](void *context,const uint64_t (&ibs)[4]) {
-            const auto &fault=*static_cast<Fault *>(context);
-            const unsigned owner=NativeAdrenoFaultIbSlot(fault.windows,fault.farSlot,ibs);
-            return owner<NativeAdrenoMaxClients &&
-                W->submit.cancelFaultedContext(contextOf(owner),fault.completed,fault.issued,gShell.status[owner]);
-        });
+        A830SmmuFault sample{};
+        sample.far=far;sample.completed=completed;sample.issued=issued;sample.recoveries=recoveries;
+        sample.sampled=sample.polled=1;
+        return containPageFault(windows,sample);
     };
 
     boot(false);
@@ -441,6 +452,7 @@ static void testPageFaultIbOwner()
     gRecovery.report(A830FaultWatchdog,0);
     CHECK(pageFault(outside,0,peer));
     CHECK(gRecovery.stats().lastCause==A830FaultPageFault && !gRecovery.pending() && !gRecovery.lost());
+    CHECK(gRecovery.pageFaultRecovers()==1 && gRecovery.pageFaultChargedSingle()==0);
     CHECK(render<owner && owner<peer && !gShell.status[FaultSlot].recoveryPending() && gShell.faults(FaultSlot)==1);
     CHECK(!gShell.faults(WS) && !gShell.faults(BENCH) && gShell.plan.failed==1 && gShell.plan.replay_jobs==2);
     CHECK(W->submit.wait(owner,&ringclock,0,&gShell.status[FaultSlot])==NativeAdrenoAbiFenceDiscarded);
@@ -475,6 +487,75 @@ static void testPageFaultIbOwner()
     complete(renderDone,0);
     CHECK(!pageFault(outside,0,faultIssued)); // A completed fence advanced since discovery.
     CHECK(!W->submit.hasCancelledJobs() && !gRecovery.stats().recoveries);
+}
+
+static void testPageFaultIdleIbs()
+{
+    NativeAdrenoClientWindow windows[NativeAdrenoMaxClients]{};
+    constexpr uint64_t wsBase=0x7d08000000;
+    windows[WS]={wsBase,0x10000000};
+    windows[BENCH]={wsBase+0x10000000,0x10000000};
+    for(bool twoClients:{false,true}) {
+        boot();
+        const uint32_t done=submitJob(BENCH);
+        complete(done,wptr());
+        const uint32_t frame=submitJob(WS);
+        const uint32_t issued=twoClients?submitJob(BENCH):frame;
+        A830SmmuFault sample{};
+        sample.far=0x100012340000ull;sample.fsr=0x402;sample.fsynr0=0xa0000;sample.fsynr1=3;
+        sample.sampled=sample.polled=1;sample.completed=done;sample.issued=issued;
+        gpuFaultStatus=sample.fsr;
+        gHw.at(A830PowerWinGpu,G(A8XX_UCHE_CLIENT_PF))=0x81;   // BR_SP
+        // Both pipes retain IB addresses, including one from the already retired client.
+        gPipeRegs[A8XX_CP_IB1_BASE]=uint32_t(wsBase+0x9ff8);
+        gPipeRegs[A8XX_CP_IB1_BASE_HI]=uint32_t(wsBase>>32);
+        gPipeRegs[A8XX_CP_IB1_REM_SIZE]=0;
+        gPipeRegs[A8XX_CP_IB2_BASE]=uint32_t(wsBase+0xeb000);
+        gPipeRegs[A8XX_CP_IB2_BASE_HI]=uint32_t(wsBase>>32);
+        gPipeRegs[A8XX_CP_IB2_REM_SIZE]=0;
+        bvIbs={windows[BENCH].start+0xebff8,0,0,0};
+        const uint64_t begin=gEnv.now;
+        CHECK(!gRecovery.watchdogTick(begin));
+
+        if(twoClients) {
+            CHECK(!containPageFault(windows,sample) && gStatus.recovering.empty() && !gRecovery.pending());
+            CHECK(!gShell.faults(WS) && !gShell.faults(BENCH) && !W->submit.hasCancelledJobs());
+            CHECK(gRecovery.recoverEvents()==0 && gRecovery.pageFaultChargedSingle()==0);
+            for(uint64_t ms=500;ms<2000;ms+=500)
+                CHECK(!gRecovery.watchdogTick(gEnv.now=begin+ms*1000000));
+            CHECK(gRecovery.watchdogTick(gEnv.now=begin+2000000000ull) && gRecovery.pending());
+            CHECK(!gRecovery.runPending() && gRecovery.stats().lastCause==A830FaultWatchdog);
+            CHECK(gRecovery.recoverEvents()==1 && gRecovery.pageFaultRecovers()==0);
+            continue;
+        }
+
+        // A live IB with no usable base still rules out the idle-IB fallback.
+        bvIbs.ib2Rem=1;
+        CHECK(!containPageFault(windows,sample) && !W->submit.hasCancelledJobs());
+        bvIbs.ib2Rem=0;
+        CHECK(containPageFault(windows,sample));
+        CHECK(gEnv.now-begin<100000000ull && !gStatus.recovering.empty() && !gRecovery.pending());
+        CHECK(gRecovery.stats().lastCause==A830FaultPageFault && gRecovery.snapshot().detail==sample.far);
+        CHECK(!gRecovery.lost() && gRecovery.stats().watchdogHangs==0);
+        CHECK(gRecovery.recoverEvents()==1 && gRecovery.pageFaultRecovers()==1 && gRecovery.pageFaultChargedSingle()==1);
+        CHECK(gShell.faults(WS)==1 && !gShell.faults(BENCH) && !gShell.status[WS].contextLost());
+        CHECK(W->submit.wait(frame,&ringclock,0,&gShell.status[WS])==NativeAdrenoAbiFenceDiscarded);
+        const uint32_t next=submitJob(WS);
+        complete(next,wptr());
+        CHECK(W->submit.wait(next,&ringclock,0,&gShell.status[WS])==kIOReturnSuccess);
+    }
+}
+
+static void testWatchdogAllowsLongJob()
+{
+    boot();
+    const uint32_t job=submitJob(WS);
+    const uint64_t begin=gEnv.now;
+    for(uint64_t ms=0;ms<=1500;ms+=500)
+        CHECK(!gRecovery.watchdogTick(gEnv.now=begin+ms*1000000) && !gRecovery.pending());
+    complete(job,wptr());
+    CHECK(!gRecovery.watchdogTick(gEnv.now=begin+2000000000ull));
+    CHECK(W->submit.wait(job,&ringclock,0,&gShell.status[WS])==kIOReturnSuccess && !gRecovery.recoverEvents());
 }
 
 /* A kernel client and a user connection can share queue range zero. */
@@ -1054,6 +1135,8 @@ int main()
     testCappedWindowCapture();
     testReplay();
     testPageFaultIbOwner();
+    testPageFaultIdleIbs();
+    testWatchdogAllowsLongJob();
     testCulpritAfterHalt();
     testSharedRangeContextLoss();
     testDriverCauseAndIdle();
@@ -1074,6 +1157,7 @@ int main()
                 "replay all, repeated culprit refused after %u hangs, third in 60 s final, hang during replay, poisoned/gap/room "
                 "fallbacks, replay failure at S6.0x18, A/B switch, client-exit cancellation and reopen, R3b daily vs strict, "
                 "10 s watchdog on both sides of fence rollover, "
-                "capped restart vote, page-fault IB attribution and fresh submits (%u checks)\n",unsigned(NativeAdrenoClientHangLimit),gChecks);
+                "capped restart vote, page-fault IB and single-client attribution, 2 s watchdog bound and 1.5 s job (%u checks)\n",
+                unsigned(NativeAdrenoClientHangLimit),gChecks);
     return 0;
 }

@@ -522,6 +522,21 @@ IOReturn NativeAdrenoSubmit::rangesInFlight(uint32_t completed,uint32_t issued,N
     *ranges=mask;
     return kIOReturnSuccess;
 }
+uint32_t NativeAdrenoSubmit::singleInFlightContext(uint32_t completed,uint32_t issued,unsigned &range) const
+{
+    NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
+    if(!attached_ || !atOrAfter(issued,completed))return 0;
+    const uint32_t count=NativeAdrenoFenceDistance(completed,issued);
+    uint32_t context=0,found=0;
+    for(const auto &job:jobs_) {
+        if(!job.active || !job.fence || atOrAfter(completed,job.fence) || !atOrAfter(issued,job.fence))continue;
+        if(found && job.context!=context)return 0;
+        context=job.context;
+        range=job.queue/NativeAdrenoSubmitRangeQueues;
+        ++found;
+    }
+    return found==count?context:0;
+}
 IOReturn NativeAdrenoSubmit::halt(NativeAdrenoRangeMask *ranges_in_flight,uint32_t *oldest_range)
 {
     if(ranges_in_flight)*ranges_in_flight=0;

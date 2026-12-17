@@ -10,8 +10,8 @@
  * GMU off, and reads the last completed fence. A client-caused hang invalidates the connection owning the next submit.
  * S4/S5 restart the GMU, S6 resets the ring at the restart fence, and S7 leaves secure mode. After IRQ restore, replay
  * resubmits innocent jobs with their original fences. Subsequent work of the invalidated context supplies fence progress
- * only. Driver-originated faults can restart the ring without charging a client. A CB0 fault attributed by its IBs cancels
- * that context before the reset and uses the same replay as a client exit.
+ * only. Driver-originated faults can restart the ring without charging a client. A CB0 fault attributed by its IBs or
+ * by a sole submission owner with idle IBs cancels that context before the reset and uses the same replay as a client exit.
  * The Open gate retries orphan teardown while holding the slot lock. An unsafe replay, failed restart, or exhausted
  * recovery budget reaches loseLocked, which publishes global loss. A client exit or reviveTick can retry the restart.
  * piano-gpu-recovery-replay=0 selects the legacy policy of failing every in-flight job on a hang.
@@ -45,7 +45,9 @@ struct A830HangSnapshot {
 /* One pipe's IB1 and IB2 (CP_IB1/IB2_BASE and _REM_SIZE through CP_APERTURE_CNTL_HOST): base and the dwords left. A830Recovery::readIbs
  * fills it, for the hang snapshot (BR) and the fault detail (UniXNU-piano, 2026-11-21: BR and BV at the poll that finds a CB0 fault). */
 struct A830IbState {uint64_t ib1Base,ib2Base;uint32_t ib1Rem,ib2Rem;};
-using A830PageFaultContain = bool (*)(void *context,const uint64_t (&ibs)[4]);
+using A830PageFaultContain = bool (*)(void *context,const uint64_t (&ibs)[4],bool idleIbs);
+
+constexpr uint32_t A830InstalledWatchdogMs=2000;
 
 static inline bool A830ContextReset(uint8_t cause)
 {
@@ -159,6 +161,9 @@ public:
     IOReturn recoverClientExit();
     /* Thread context. If the callback cancels the identified context, reset and replay the other jobs. */
     bool recoverPageFault(uint64_t far,uint32_t recoveries,void *context,A830PageFaultContain contain);
+    uint32_t recoverEvents() const {return __atomic_load_n(&recoverEvents_,__ATOMIC_RELAXED);}
+    uint32_t pageFaultRecovers() const {return __atomic_load_n(&pageFaultRecovers_,__ATOMIC_RELAXED);}
+    uint32_t pageFaultChargedSingle() const {return __atomic_load_n(&pageFaultChargedSingle_,__ATOMIC_RELAXED);}
     /* Synchronous recovery of `cause` (takes the power mutex). */
     IOReturn recover(uint8_t cause,uint64_t detail);
     /* Final loss without a recovery attempt (also the M7-M9 path). Takes the power mutex. */
@@ -249,6 +254,7 @@ private:
     bool wdBvValid_=false;
     bool shutdown_=false;
     bool wdArmed_=false;
+    uint32_t recoverEvents_=0,pageFaultRecovers_=0,pageFaultChargedSingle_=0;
 };
 
 extern "C" {

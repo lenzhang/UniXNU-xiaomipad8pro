@@ -17,7 +17,7 @@
 //    synchronously instead, from the thread that makes the access, before it (see "the synchronous trace" below).
 //  piano-gpu-delay=<s> (default 0): the survey or bring-up thread waits that long first (after the root is up, say), so a hang there
 //  does not also stop the boot.
-//  piano-gpu-hang-ms=<ms> (absent: 10000, the installed value; an explicit 0: 2000): the time without progress the fence and recovery
+//  piano-gpu-hang-ms=<ms> (default 2000, explicit 0 also selects 2000): the time without progress the fence and recovery
 //  watchdogs call a hang (1000..60000).
 //  The session's GPU events (NativeAdrenoPublish.cpp: failed calls, refused opens, recoveries and their snapshot, page faults, the
 //  device lost, the clients) are printed as "PianoA830: gpu ..." through the same ring, whatever piano-gpu-trace says.
@@ -30,6 +30,7 @@
 #include "../../include/PianoTemporary.h"
 #include "../../include/PianoDriverDefaults.h"
 #include "PianoDisplayProducer.h"
+#include "A830Recovery.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -723,11 +724,11 @@ extern "C" void boot_progress_gpu_event(const char *text)
 {
   if (text) ringPush("gpu ", text, RingBytes);
 }
-// piano-gpu-hang-ms=<ms>: the time without progress (fence, ring read pointer, BR's IB1) the fence and recovery watchdogs call a hang;
-// absent: 10000 ms (args governance: the installed value is the compiled default). An explicit 0 stays their 2000 ms. Kept in 1000..60000.
+// piano-gpu-hang-ms=<ms>: the time without progress (fence, ring read pointer, BR's IB1) the fence and recovery watchdogs call a hang.
+// The installed default is 2000 ms. An explicit 0 selects the watchdogs' own 2000 ms. Overrides are kept in 1000..60000.
 extern "C" uint32_t adreno830_board_hang_ms(void)
 {
-  const uint32_t ms = bootArg("piano-gpu-hang-ms", 10000);   // absent: the installed 10000 ms
+  const uint32_t ms = bootArg("piano-gpu-hang-ms", A830InstalledWatchdogMs);
   if (!ms) return 0;   // an explicit piano-gpu-hang-ms=0: parse success with 0, the watchdogs' own 2000 ms
   return ms < 1000 ? 1000 : ms > 60000 ? 60000 : ms;
 }
@@ -2592,7 +2593,7 @@ int sysctlGpuSoftFloor(struct sysctl_oid *oid, void *, int, struct sysctl_req *r
 int sysctlGpuState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;
-  PianoTemporary<char[512]> lineStorage;
+  PianoTemporary<char[768]> lineStorage;
   if(!lineStorage)return ENOMEM;
   auto &line=lineStorage.get();
   const size_t n = adreno830_gpu_state(line, sizeof line);

@@ -2377,20 +2377,22 @@ extern "C" void native_adreno_note_page_fault(const A830SmmuFault &fault)
     } else if(published && fault.sampled && fault.completed!=fault.issued) {
         struct FaultOwner {const A830SmmuFault &fault;unsigned farSlot;};
         FaultOwner owner{fault,at};
-        if(adreno830_recovery_page_fault(far,fault.recoveries,&owner,[](void *context,const uint64_t (&ibs)[4]) {
+        if(adreno830_recovery_page_fault(far,fault.recoveries,&owner,[](void *context,const uint64_t (&ibs)[4],bool idleIbs) {
             const auto &owner=*static_cast<FaultOwner *>(context);
-            const unsigned slot=NativeAdrenoFaultIbSlot(g.windows,owner.farSlot,ibs);
-            if(slot==NativeAdrenoMaxClients)return false;
+            unsigned slot=NativeAdrenoFaultIbSlot(g.windows,owner.farSlot,ibs);
+            if(!idleIbs && slot==NativeAdrenoMaxClients)return false;
             char culprit[20]={};
             IOLockLock(g.lock);
+            const uint32_t single=idleIbs?g.submit->singleInFlightContext(owner.fault.completed,owner.fault.issued,slot):0;
             CoreBox *box=slotBox(slot);
-            const bool charged=box && g.submit->cancelFaultedContext(box->core.context(),owner.fault.completed,owner.fault.issued,box->status);
+            const bool charged=box && (!idleIbs || (single && box->core.context()==single)) &&
+                g.submit->cancelFaultedContext(box->core.context(),owner.fault.completed,owner.fault.issued,box->status);
             if(charged)strlcpy(culprit,box->name,sizeof culprit);
             IOLockUnlock(g.lock);
             if(charged) {
                 native_adreno_fault_stats[0]=native_adreno_fault_stats[0]+1;native_adreno_fault_stats[6]=slot;
-                IOLog("PianoA830: gpu page fault at %#llx: charged IB owner %s (slot %u)\n",
-                    (unsigned long long)owner.fault.far,culprit,slot);
+                IOLog("PianoA830: gpu page fault at %#llx: charged %s owner %s (slot %u)\n",
+                    (unsigned long long)owner.fault.far,idleIbs?"sole in-flight":"IB",culprit,slot);
             }
             return charged;
         }))return;
