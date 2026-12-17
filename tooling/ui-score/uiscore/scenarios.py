@@ -3,6 +3,7 @@
 Input only through HID; apps start through /usr/bin/open as the console user (uiprobe launch); no AppleScript."""
 import contextlib
 import math
+import os
 import plistlib
 import shlex
 import time
@@ -634,9 +635,52 @@ VT_STEPS = ["idle-clock", "finder-scroll", "finder-select", "window-drag", "noti
             "osk-type", "lock-login"]
 
 
+def mc_open(run):
+    """Mission Control is up when WindowManager has a full-screen window at layer >= 14 (27.3: layers 19 and 14; smoke3 12-17)."""
+    for line in run.probe("wins WindowManager").splitlines():
+        f = line.split()
+        if len(f) == 6 and f[5].lstrip("-").isdigit() and int(f[5]) >= 14 and float(f[3]) >= 800:
+            return True
+    return False
+
+
+def vt_mission_control(run, m, reps=2, hold_s=1.6):
+    """One verified Mission Control open/close per rep. 12-17: the old step (ctrl+up pairs 1.6 s apart straight after the NC clicks)
+    never opened MC on S48/S49 (4-14 composed frames, no WindowManager layer >= 14 window), while one ctrl+up from a quiet desktop
+    did (smoke3). So: Escape first (closes a left-over NC panel / menu), settle, ONE ctrl+up, read the window list, hold, Escape to close
+    (ctrl+up again only when Escape left it open). Records per rep whether MC opened and closed."""
+    run.hid.key("escape")
+    time.sleep(1.0)
+    log = m.extra.setdefault("mc", [])
+    for _ in range(reps):
+        m.event(run.hid.key("ctrl+up", kind="probe-mc"), "probe-mc")
+        time.sleep(0.9)
+        opened = mc_open(run)
+        time.sleep(max(0.0, hold_s - 0.9))
+        m.event(run.hid.key("escape", kind="probe-mc"), "probe-mc")
+        time.sleep(1.2)
+        closed = not mc_open(run)
+        if not closed:
+            m.event(run.hid.key("ctrl+up", kind="probe-mc"), "probe-mc")
+            time.sleep(1.2)
+            closed = not mc_open(run)
+        log.append({"opened": opened, "closed": closed})
+        if not opened:
+            m.note("mission control did not open on ctrl+up (no WindowManager layer >= 14 window)")
+    m.extra["mc_opened"] = sum(1 for x in log if x["opened"])
+
+
 def vt_video_tour(run, drag_s=6.0, scroll_s=3.0):
+    # VT_ONLY=step,step (env, optional): run only those steps (12-17: the MC + finder-scroll repeats); default = the whole tour
+    only = [x for x in os.environ.get("VT_ONLY", "").split(",") if x]
+    bad = [x for x in only if x not in VT_STEPS]
+    if bad:
+        raise SystemExit(f"VT_ONLY: unknown step(s) {bad}; steps: {VT_STEPS}")
+    want = lambda name: not only or name in only
     with run.measure("VT", procs=["Finder", "WindowServer"], title="video tour (HID only)") as m:
         wall = m.extra.setdefault("wall", {})
+        if only:
+            m.extra["vt_only"] = only
 
         @contextlib.contextmanager
         def step(name):
@@ -652,115 +696,120 @@ def vt_video_tour(run, drag_s=6.0, scroll_s=3.0):
         run.caps_off()
         run.mouse_to(sw // 2, sh // 2)
         # 1) idle across a minute change: start at :52 on the pad's clock, 12 s
-        sec = run.pad.run("/bin/date +%S").stdout.strip()
-        wait = (52 - int(sec)) % 60 if sec.isdigit() else 0
-        time.sleep(wait)
-        with step("idle-clock"):
-            time.sleep(12)
+        if want("idle-clock"):
+            sec = run.pad.run("/bin/date +%S").stdout.strip()
+            wait = (52 - int(sec)) % 60 if sec.isdigit() else 0
+            time.sleep(wait)
+            with step("idle-clock"):
+                time.sleep(12)
         # 2) Finder: a long list, scroll down/up, then select items
-        run.launch(m, "Finder", ["-a", "Finder", "/System/Library/Frameworks"], "list")
-        time.sleep(1.5)
-        c = center_of(run, "Finder")
-        if c:
-            run.mouse_to(*c)
-        else:
-            m.note("no Finder window for the scroll")
-        with step("finder-scroll"):
-            scroll_block(run, m, scroll_s, -1)
-            scroll_block(run, m, scroll_s / 2, 1)
-        with step("finder-select"):
-            run.hid.click()
-            time.sleep(0.4)
-            for _ in range(5):
-                m.event(run.hid.key("down", kind="probe-select"), "probe-select")
-                time.sleep(0.35)
-        # 3) window drag (Finder title bar, circles)
-        w = run.windows("Finder")
-        grabbed = False
-        if w:
-            _, x, y, ww, hh = w[0]
-            for fx, dy in ((0.5, 12), (0.62, 12), (0.5, 26), (0.3, 8)):
-                run.mouse_to(x + int(ww * fx), y + dy)
-                run.hid.button(True)
-                for _ in range(8):
-                    run.hid.drag_step(5, 0)
-                    pace.wait(0.01)
-                run.hid.button(False)
+        if any(want(x) for x in ("finder-scroll", "finder-select", "window-drag", "osk-type")):
+            run.launch(m, "Finder", ["-a", "Finder", "/System/Library/Frameworks"], "list")
+            time.sleep(1.5)
+            c = center_of(run, "Finder")
+            if c:
+                run.mouse_to(*c)
+            else:
+                m.note("no Finder window for the scroll")
+        if want("finder-scroll"):
+            with step("finder-scroll"):
+                scroll_block(run, m, scroll_s, -1)
+                scroll_block(run, m, scroll_s / 2, 1)
+        if want("finder-select"):
+            with step("finder-select"):
+                run.hid.click()
                 time.sleep(0.4)
-                w2 = run.windows("Finder")
-                if w2 and (w2[0][1], w2[0][2]) != (x, y):
-                    grabbed = True
-                    break
-        m.extra["grabbed"] = grabbed
-        if not grabbed:
-            m.note("could not grab a Finder title bar: the drag step moves the pointer only")
-        run.hid.button(True)
-        with step("window-drag"):
-            t_end = time.time() + drag_s
-            k = 0
-            while time.time() < t_end:
-                a0, a1 = 2 * math.pi * k / 90, 2 * math.pi * (k + 1) / 90
-                dx = int(round(160 * (math.cos(a1) - math.cos(a0))))
-                dy = int(round(160 * (math.sin(a1) - math.sin(a0))))
-                m.event(run.hid.drag_step(dx, dy, kind="drag"), "drag")
-                pace.wait(0.008)
-                k += 1
-        run.hid.button(False)
-        # 12-16 run 1819: Caps Lock turned on between idle-clock and window-drag (the OSK floats over Finder's toolbar: a title-bar
-        # grab click can hit its caps key). Record where, and switch it off again so later typing is not in caps.
-        m.extra["caps_after_drag"] = run.caps_lock_on()
-        run.caps_off()
+                for _ in range(5):
+                    m.event(run.hid.key("down", kind="probe-select"), "probe-select")
+                    time.sleep(0.35)
+        # 3) window drag (Finder title bar, circles)
+        if want("window-drag"):
+            w = run.windows("Finder")
+            grabbed = False
+            if w:
+                _, x, y, ww, hh = w[0]
+                for fx, dy in ((0.5, 12), (0.62, 12), (0.5, 26), (0.3, 8)):
+                    run.mouse_to(x + int(ww * fx), y + dy)
+                    run.hid.button(True)
+                    for _ in range(8):
+                        run.hid.drag_step(5, 0)
+                        pace.wait(0.01)
+                    run.hid.button(False)
+                    time.sleep(0.4)
+                    w2 = run.windows("Finder")
+                    if w2 and (w2[0][1], w2[0][2]) != (x, y):
+                        grabbed = True
+                        break
+            m.extra["grabbed"] = grabbed
+            if not grabbed:
+                m.note("could not grab a Finder title bar: the drag step moves the pointer only")
+            run.hid.button(True)
+            with step("window-drag"):
+                t_end = time.time() + drag_s
+                k = 0
+                while time.time() < t_end:
+                    a0, a1 = 2 * math.pi * k / 90, 2 * math.pi * (k + 1) / 90
+                    dx = int(round(160 * (math.cos(a1) - math.cos(a0))))
+                    dy = int(round(160 * (math.sin(a1) - math.sin(a0))))
+                    m.event(run.hid.drag_step(dx, dy, kind="drag"), "drag")
+                    pace.wait(0.008)
+                    k += 1
+            run.hid.button(False)
+            # 12-16 run 1819: Caps Lock turned on between idle-clock and window-drag (the OSK floats over Finder's toolbar: a title-bar
+            # grab click can hit its caps key). Record where, and switch it off again so later typing is not in caps.
+            m.extra["caps_after_drag"] = run.caps_lock_on()
+            run.caps_off()
         # 4) Notification Center: click the menu-bar clock (top right), then close it again
-        with step("notification-center"):
-            run.mouse_to(sw - 40, 6)
-            m.event(run.hid.click(), "probe-nc")
-            time.sleep(2.5)
-            m.event(run.hid.click(), "probe-nc")
-            time.sleep(1.5)
-        run.mouse_to(sw // 2, sh // 2)
-        # 5) Mission Control open/close
-        with step("mission-control"):
-            for _ in range(2):
-                m.event(run.hid.key("ctrl+up", kind="probe-mc"), "probe-mc")
-                time.sleep(1.6)
-                m.event(run.hid.key("ctrl+up", kind="probe-mc"), "probe-mc")
-                time.sleep(1.6)
+        if want("notification-center"):
+            with step("notification-center"):
+                run.mouse_to(sw - 40, 6)
+                m.event(run.hid.click(), "probe-nc")
+                time.sleep(2.5)
+                m.event(run.hid.click(), "probe-nc")
+                time.sleep(1.5)
+            run.mouse_to(sw // 2, sh // 2)
+        # 5) Mission Control: one verified ctrl+up open / Escape close per rep (vt_mission_control; 12-17 fix of the ctrl+up pairs)
+        if want("mission-control"):
+            with step("mission-control"):
+                vt_mission_control(run, m, reps=2)
         # 6) OSK (the Accessibility Keyboard, as the piano-osk policy turns it on) + a few keys into Finder's type-select
-        was = run.pad.asuser("/usr/bin/defaults read com.apple.universalaccess virtualKeyboardOnOff 2>/dev/null").stdout.strip()
-        osk_on = ("/usr/bin/defaults write com.apple.universalaccess virtualKeyboardOnOff -int 1; /System/Library/PrivateFrameworks/"
-                  "SystemAdministration.framework/Resources/activateSettings -u")
-        with step("osk-type"):
-            if was != "1":
-                run.pad.asuser(osk_on)
-                time.sleep(2.0)
-            for t in run.hid.type("system", gap_s=0.3, kind="probe-type"):
-                m.event(t, "probe-type")
-            time.sleep(1.0)
-        if was not in ("1", ""):
-            run.pad.asuser(f"/usr/bin/defaults write com.apple.universalaccess virtualKeyboardOnOff -int {int(was)}; "
-                           "/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings -u")
-        m.extra["osk_before"] = was
-        run.hid.key("cmd+w")
-        time.sleep(0.8)
-        m.extra["caps_after_osk"] = run.caps_lock_on()
-        run.caps_off()
+        if want("osk-type"):
+            was = run.pad.asuser("/usr/bin/defaults read com.apple.universalaccess virtualKeyboardOnOff 2>/dev/null").stdout.strip()
+            osk_on = ("/usr/bin/defaults write com.apple.universalaccess virtualKeyboardOnOff -int 1; /System/Library/PrivateFrameworks/"
+                      "SystemAdministration.framework/Resources/activateSettings -u")
+            with step("osk-type"):
+                if was != "1":
+                    run.pad.asuser(osk_on)
+                    time.sleep(2.0)
+                for t in run.hid.type("system", gap_s=0.3, kind="probe-type"):
+                    m.event(t, "probe-type")
+                time.sleep(1.0)
+            if was not in ("1", ""):
+                run.pad.asuser(f"/usr/bin/defaults write com.apple.universalaccess virtualKeyboardOnOff -int {int(was)}; "
+                               "/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings -u")
+            m.extra["osk_before"] = was
+            run.hid.key("cmd+w")
+            time.sleep(0.8)
+            m.extra["caps_after_osk"] = run.caps_lock_on()
+            run.caps_off()
         # 7) lock screen, then log back in (HID secret, never printed)
-        with step("lock-login"):
-            m.event(run.hid.key("ctrl+cmd+q", kind="probe-lock"), "probe-lock")
-            seen = False
-            for _ in range(8):   # the lock screen within ~6 s, read by the session probe
-                time.sleep(0.75)
-                if run.locked() is True:
-                    seen = True
-                    break
-            m.extra["locked_seen"] = seen
-            time.sleep(1.5)
-            # the secret is typed ONLY into a lock screen the probe confirmed (never into whatever has focus)
-            ok = run.unlock(run.secret_path) if (seen and run.secret_path) else False
-            if not seen:
-                m.note("lock screen did not engage (ctrl+cmd+q): no unlock typed")
-            m.extra["relogin"] = ok
-            time.sleep(2.0)
+        if want("lock-login"):
+            with step("lock-login"):
+                m.event(run.hid.key("ctrl+cmd+q", kind="probe-lock"), "probe-lock")
+                seen = False
+                for _ in range(8):   # the lock screen within ~6 s, read by the session probe
+                    time.sleep(0.75)
+                    if run.locked() is True:
+                        seen = True
+                        break
+                m.extra["locked_seen"] = seen
+                time.sleep(1.5)
+                # the secret is typed ONLY into a lock screen the probe confirmed (never into whatever has focus)
+                ok = run.unlock(run.secret_path) if (seen and run.secret_path) else False
+                if not seen:
+                    m.note("lock screen did not engage (ctrl+cmd+q): no unlock typed")
+                m.extra["relogin"] = ok
+                time.sleep(2.0)
         m.extra["finder_windows_closed"] = close_finder_windows(run)
 
 
