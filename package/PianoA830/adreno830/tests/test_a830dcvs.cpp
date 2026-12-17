@@ -41,7 +41,7 @@ static void temperature(int deci)
 static constexpr uint64_t WindowNs=16000000ull;
 
 static void boot(A830DcvsConfig config=A830DcvsConfig{},bool sensors=true,const A830PowerConfig &power=A830PowerConfig{},
-                 const A830DcvsOps &ops=gDcvsOps,const A830PowerEnv &env=gPowerEnv)
+                 const A830DcvsOps &ops=gDcvsOps,const A830PowerEnv &env=gPowerEnv,const A830DcvsTable &table=kTable)
 {
     resetAll();
     gTsensReads=0;
@@ -50,7 +50,7 @@ static void boot(A830DcvsConfig config=A830DcvsConfig{},bool sensors=true,const 
     CHECK(gPower.init(power,gIo,env,gPowerOps)==kIOReturnSuccess);
     CHECK(gRecovery.init(A830RecoveryConfig{},gIo,env,gPowerOps,gRecoveryOps,&gPower)==kIOReturnSuccess);
     gPower.start(config.initialLevel,config.initialBus);
-    CHECK(gDcvs.init(config,kTable,gIo,env,ops,&gPower,&gRecovery,sensors?&gTsensIo:nullptr)==kIOReturnSuccess);
+    CHECK(gDcvs.init(config,table,gIo,env,ops,&gPower,&gRecovery,sensors?&gTsensIo:nullptr)==kIOReturnSuccess);
     CHECK(gDcvs.start()==kIOReturnSuccess);
 }
 
@@ -1615,6 +1615,186 @@ static void testFullOpp()
     adreno830_profile_value=A830ProfileDesign;
 }
 
+static constexpr uint64_t KgslWindowNs=10000000;
+
+static A830DcvsConfig kgslConfig()
+{
+    A830DcvsConfig c;
+    c.acd=true;c.kgsl=true;c.windowMs=10;c.idleMs=80;c.sustainKhz=0;c.initialLevel=1;
+    return c;
+}
+
+static void kgslWindows(unsigned count,uint32_t busy,bool submit)
+{
+    for(unsigned i=0;i<count;++i)step(busy,submit,KgslWindowNs);
+}
+
+static void testKgslResume()
+{
+    gDcvs={};  // Start a fresh boot after the transient-cap tests.
+    A830DcvsConfig c=kgslConfig();
+#ifdef ADRENO830_MACOS
+    c.idleWindowMs=250;
+#endif
+    boot(c);
+    gPower.setQualificationCeiling(9,8);
+    gPower.setQualificationLease(gEnv.now+200*KgslWindowNs);
+    kgslWindows(20,1000,true);
+    CHECK(gDcvs.level()==9);
+    kgslWindows(58,0,false);  // Close a sample at the end of the quiet phase, including with stretched idle enabled.
+    CHECK(gDcvs.level()==1);
+    gPower.setQualificationCeiling(0,0);
+    const uint32_t wakes=gDcvs.stats().wakeBoosts;
+    const uint32_t bursts=gDcvs.stats().burstTops;
+    const unsigned notifications=gEnv.wakes;
+    gDcvs.noteSubmit();
+    CHECK(gEnv.wakes==notifications+1);
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==9 && gDcvs.level()<gDcvs.ceiling());
+    CHECK(gDcvs.stats().resumes==1 && gDcvs.stats().lastResumeLevel==9 && gDcvs.stats().wakeBoosts==wakes+1);
+    kgslWindows(6,750,true);  // 45 ms of GPU busy at the target, so demand holds the restored OPP.
+    CHECK(gDcvs.level()==9 && gDcvs.stats().burstTops==bursts);
+    kgslWindows(1,750,true);
+    CHECK(gDcvs.level()==11 && gDcvs.stats().burstTops==bursts+1 && gDcvs.stats().resumes==1);
+    kgslWindows(6,100,true);
+    CHECK(gDcvs.level()<11);  // Submissions continue, so only the quiet-window down rule can lower the vote.
+
+    // After light work below the wake level, the configured 525 MHz wake floor still applies.
+    boot(c);
+    kgslWindows(60,100,true);
+    kgslWindows(50,0,false);
+    CHECK(gDcvs.level()==1);
+    gDcvs.noteSubmit();
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==6 && gDcvs.stats().lastResumeLevel==6);
+}
+
+static void testKgslResumeCaps()
+{
+    static uint8_t thermalCap;
+    A830DcvsOps ops=gDcvsOps;
+    ops.qualificationThermal=[](void *) -> uint64_t {return (1ull<<40)|thermalCap;};
+    A830DcvsConfig c=kgslConfig();
+    c.qualificationR3b=true;
+    for(uint8_t hardCap:{0,1}) {
+        thermalCap=11;
+        boot(c,true,{},ops);
+        kgslWindows(20,1000,true);
+        CHECK(gDcvs.level()==11);
+        kgslWindows(200,0,false);
+        CHECK(gDcvs.level()==1 && !gDcvs.stats().resumes);
+        thermalCap=4;
+        if(hardCap)gPower.latchGuardLimit(hardCap);
+        const uint8_t cap=hardCap?hardCap:thermalCap;
+        const size_t votes=gOps.votes.size();
+        kgslWindows(1,1000,true);
+        CHECK(gDcvs.level()==cap && gDcvs.policyLevel()==cap && gDcvs.stats().lastResumeLevel==cap);
+        CHECK(gDcvs.stats().resumes==1);
+        for(size_t i=votes;i<gOps.votes.size();++i)CHECK(gOps.votes[i].first<=cap);
+        kgslWindows(12,1000,true);
+        CHECK(gDcvs.level()==cap);
+    }
+
+    // A transient request can drive a higher vote during the active phase. Sustain still bounds the restore.
+    c=kgslConfig();c.sustainKhz=734000;
+    boot(c);
+    gDcvs.requestBoost(900000,150);
+    kgslWindows(12,800,true);
+    CHECK(gDcvs.level()==11);
+    kgslWindows(100,0,false);
+    CHECK(gDcvs.level()==1);
+    kgslWindows(1,800,true);
+    CHECK(gDcvs.level()==9 && gDcvs.stats().lastResumeLevel==9);
+
+    // On the design thermal loop, a submit between windows must also sample the current ceiling.
+    boot(kgslConfig());
+    kgslWindows(20,1000,true);
+    CHECK(gDcvs.level()==11);
+    kgslWindows(200,0,false);
+    const uint32_t windows=gDcvs.stats().windows;
+    temperature(1060);
+    gDcvs.noteSubmit();
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.stats().windows==windows && gDcvs.level()==4 && gDcvs.stats().lastResumeLevel==4);
+}
+
+static void testKgslIdleDrain()
+{
+    // A top-level phase followed by the same quiet sequence on claude/next, one vote sample per 10 ms.
+    constexpr uint8_t base[]={11,11,11,11,11,10,10,1,1,1};
+    boot(kgslConfig());
+    kgslWindows(20,1000,true);
+    CHECK(gDcvs.level()==11);
+    for(uint8_t level:base) {
+        kgslWindows(1,0,false);
+        CHECK(gDcvs.level()==level);
+    }
+    CHECK(!gDcvs.stats().resumes);
+
+    A830DcvsConfig c=kgslConfig();c.inputFloorKhz=607000;
+    boot(c);
+    kgslWindows(20,1000,true);
+    kgslWindows(40,0,false);
+    CHECK(gDcvs.level()==7); // At 400 ms the input floor still bridges the gap.
+    kgslWindows(1,0,false);
+    CHECK(gDcvs.level()==1);
+}
+
+static void testFpRampResume()
+{
+    Adreno830Level levels[14];
+    for(unsigned i=0;i<kTable.count;++i)levels[i]=kLevels[i];
+    levels[11]={967000,0x140,11,11,11,0,0};
+    levels[12]={1050000,0x1a0,11,11,11,0,0};
+    levels[13]={1100000,0x1c0,11,11,11,0,0};
+    const A830DcvsTable table={levels,14,kDdr,12};
+    // FP-RAMP percentages in poll order, held at the given average on the 10 ms grid. Each row starts
+    // after modelled idle, with a prior active phase at level 13. The polls cannot resolve that prior
+    // active vote or individual submissions, so drive the busy-window onset without a submit notification.
+    const struct {
+        const char *name;
+        unsigned publishedLagMs;
+        std::initializer_list<unsigned> busyPercent;
+    } onsets[]={
+        {"Background Blur",1010,{97,93,97,96,97}},
+        {"Face Tracking",0,{93}},
+        {"Face Tracking tail",2050,{78,81,0,0,0,8,0,0,0,70}},
+        {"Super Resolution",0,{70}},
+        {"Super Resolution tail",1020,{98,100,93,100,96}},
+        {"Horizon Detection",410,{100,96}},
+        {"Photo Filter",0,{71}},
+        {"Video Filter",610,{52,61,94}},
+        {"Video Filter tail",0,{83}},
+        {"RAW",0,{100}},
+        {"RAW tail",0,{81}},
+        {"Feature Matching",0,{83}},
+        {"Path Tracer",810,{93,100,100,96}},
+        {"Path Tracer tail",410,{85,100}},
+        {"Particle Physics",0,{93}},
+        {"Particle Physics tail",0,{100}},
+        {"Fluid Simulation",0,{100}},
+    };
+    A830DcvsConfig c=kgslConfig();c.maxLevel=13;
+    for(const auto &onset:onsets) {
+        boot(c,true,{},gDcvsOps,gPowerEnv,table);
+        kgslWindows(25,1000,true);
+        CHECK(gDcvs.level()==13);
+        kgslWindows(50,0,false);
+        CHECK(gDcvs.level()==1);
+        unsigned windows=0,firstHigh=0;
+        for(unsigned percent:onset.busyPercent) {
+            for(unsigned i=0;i<20;++i) { // Each poll is roughly 0.20 s.
+                kgslWindows(1,percent*10,false);
+                ++windows;
+                if(!firstHigh && gDcvs.level()>=13)firstHigh=windows;
+            }
+        }
+        std::printf("FP-RAMP %s: published lag %u ms, host first level 13 window %u\n",onset.name,onset.publishedLagMs,firstHigh);
+        CHECK(firstHigh==1);
+        CHECK(gDcvs.stats().resumes>=1 && gDcvs.stats().lastResumeLevel==13);
+    }
+}
+
 #ifdef ADRENO830_MACOS
 static void testActiveIdleMin()
 {
@@ -1673,7 +1853,10 @@ static void testActiveIdleMin()
     CHECK(gDcvs.level()==2); // A holder may be about to submit.
     gPower.release();
     ++gOps.lastSubmitted; // Queue work without the submission hook.
-    for(unsigned i=0;i<12;++i)step(0,false,Window);
+    const uint32_t resumes=gDcvs.stats().resumes;
+    step(0,false,Window);
+    CHECK(gDcvs.level()==7 && gDcvs.stats().resumes==resumes+1); // The ring seqno also resumes the previous vote.
+    for(unsigned i=0;i<24;++i)step(0,false,Window);
     CHECK(gDcvs.level()==2 && gPower.inFlight());
     const uint64_t delayedTick=gEnv.now+Window;
     gEnv.now=delayedTick+9*Window;
@@ -1904,6 +2087,10 @@ int main()
     testSustainedFloor();
     testBoost342c();
     testFullOpp();
+    testKgslResume();
+    testKgslResumeCaps();
+    testKgslIdleDrain();
+    testFpRampResume();
 #ifdef ADRENO830_MACOS
     testActiveIdleMin();
     testDisplayBound();

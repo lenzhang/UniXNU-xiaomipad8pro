@@ -4428,12 +4428,13 @@ extern "C" size_t adreno830_gpu_state(char *out,size_t size)
     const uint64_t hold=__atomic_load_n(&gThermalHoldWord,__ATOMIC_ACQUIRE),zones=__atomic_load_n(&gThermalZoneWord,__ATOMIC_ACQUIRE);
     const uint32_t why=uint32_t(hold>>8)&255u;
     const A830DcvsStats &dcvs=g830.dcvs.stats();
-    snprintf(out,size,"%s hfi_dep=%s hfi_fallbacks=%u thermal_hold=%u hold_reason=%s faulted_zones=%02x missing_zones=%02x "
-             "zone_episodes=%u zone_exclusions=%u zone_recoveries=%u resumes=%u resume_lvl=%u",gGpuState[at][0]?gGpuState[at]:"none (the fullopp guard has not reported yet)",
+    snprintf(out,size,"%s resumes=%u resume_lvl=%u hfi_dep=%s hfi_fallbacks=%u thermal_hold=%u hold_reason=%s "
+             "faulted_zones=%02x missing_zones=%02x zone_episodes=%u zone_exclusions=%u zone_recoveries=%u",
+             gGpuState[at][0]?gGpuState[at]:"none (the fullopp guard has not reported yet)",
+             __atomic_load_n(&dcvs.resumes,__ATOMIC_RELAXED),__atomic_load_n(&dcvs.lastResumeLevel,__ATOMIC_RELAXED),
              dep==BootHfiLinux?"linux":dep==BootHfiKgsl?"kgsl":"none",fallbacks,unsigned(hold&1u),
              kThermalHoldNames[why<=6?why:0],unsigned(hold>>16)&255u,unsigned(hold>>24)&255u,unsigned(hold>>32),
-             unsigned(uint32_t(zones)),unsigned(zones>>32),__atomic_load_n(&dcvs.resumes,__ATOMIC_RELAXED),
-             __atomic_load_n(&dcvs.lastResumeLevel,__ATOMIC_RELAXED));
+             unsigned(uint32_t(zones)),unsigned(zones>>32));
     return strlen(out);
 }
 /* gpu-nolatch: machdep.piano_gpu_limits' reader (the guard thread's last published line; read-only). */

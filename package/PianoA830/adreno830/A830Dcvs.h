@@ -280,7 +280,7 @@ public:
 private:
     bool window(uint64_t now);          /* true if this window resumed from idle */
     uint8_t decide(uint64_t now,uint32_t busyPermille,bool active);
-    bool resume(uint64_t now);
+    bool resume(uint64_t now,bool betweenWindows=false);
     void steer(uint64_t now,bool resumed);
     uint8_t wanted(uint64_t now,bool idleMin=false) const;   /* governor level with the running boosts, under the ceilings */
     void vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille,bool idleMin=false);

@@ -768,9 +768,11 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
     }
 }
 
-bool A830Dcvs::resume(uint64_t now)
+bool A830Dcvs::resume(uint64_t now,bool betweenWindows)
 {
     if(!config_.kgsl || !config_.governor || !__atomic_load_n(&idle_,__ATOMIC_ACQUIRE))return false;
+    // The R3b snapshot is refreshed every service tick. The other thermal loops normally sample in window().
+    if(betweenWindows && !config_.qualificationR3b)sampleThermal(now);
     __atomic_store_n(&idle_,false,__ATOMIC_RELEASE);
     wakeUntil_=now+ms(config_.wakeBoostMs);
     ++stats_.wakeBoosts;
@@ -786,7 +788,7 @@ void A830Dcvs::steer(uint64_t now,bool resumed)
     const bool submitted=submits!=seenSubmits_;
     seenSubmits_=submits;
     if(config_.kgsl) {
-        if(!resumed && (submitted || power_->inFlight()))resumed=resume(now);
+        if(!resumed && (submitted || power_->inFlight()))resumed=resume(now,true);
     } else if(submitted && __atomic_load_n(&idle_,__ATOMIC_ACQUIRE)) {
         __atomic_store_n(&idle_,false,__ATOMIC_RELEASE);
         wakeUntil_=now+ms(config_.wakeBoostMs);
