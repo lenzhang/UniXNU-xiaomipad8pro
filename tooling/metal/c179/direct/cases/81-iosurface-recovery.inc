@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-// DM_DEFAULT_MODES: +loss
+// DM_DEFAULT_MODES: +loss +mixed
 
 namespace importRecoveryFixture {
 
@@ -110,6 +110,43 @@ void normalChurn(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary>
         requireBaseline(device, baseline, cache, "distinct 3200x2136 BGRA import/draw/release grew import residency");
     }
     printf("import-recovery: %u distinct x420 and BGRA surfaces stayed at baseline with reusable IOVAs\n", rounds);
+}
+
+void apertureProbe(id<MTLDevice> device)
+{
+    const auto baseline = readStats();
+    const auto cache = [(id)device directIOSurfaceImportCacheCount];
+    @autoreleasepool {
+        // The 40 MiB advertised test window has a 35 MiB render aperture.
+        // Hold one private page so the largest legal BO cannot be reserved.
+        auto page = [device newBufferWithLength:4096 options:shared];
+        require(page, "allocate the aperture diagnostic sentinel page");
+        auto buffer = [device newBufferWithLength:35 * 1024 * 1024 options:shared];
+        require(!buffer, "the aperture diagnostic probe unexpectedly allocated a BO");
+    }
+    requireBaseline(device, baseline, cache, "the refused aperture probe changed residency");
+}
+
+void thresholdProbe(id<MTLDevice> device)
+{
+    const auto baseline = readStats();
+    const auto cache = [(id)device directIOSurfaceImportCacheCount];
+    @autoreleasepool {
+        MTLTextureDescriptor* desc[2];
+        videoDescriptors(desc);
+        id<MTLTexture> views[4];
+        for (unsigned surfaceIndex = 0; surfaceIndex < 2; ++surfaceIndex) {
+            auto surface = videoSurface();
+            for (unsigned plane = 0; plane < 2; ++plane) {
+                views[surfaceIndex * 2 + plane] = [device newTextureWithDescriptor:desc[plane] iosurface:surface plane:plane];
+                require(views[surfaceIndex * 2 + plane], "import the threshold diagnostic x420 plane");
+            }
+            CFRelease(surface);
+        }
+        require(readStats().liveImports == baseline.liveImports + 2,
+                "the threshold probe did not hold exactly two whole-surface imports");
+    }
+    requireBaseline(device, baseline, cache, "the threshold diagnostic probe retained an import");
 }
 
 void lostAndReopen(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> shaders)
@@ -249,9 +286,16 @@ void dm81(id<MTLDevice> device, char** argv)
     auto queue = [device newCommandQueue];
     auto shaders = library(device, argv[2]);
     symbol<decltype(&piano_phase3_host_release_fence)>("piano_phase3_host_release_fence")();
+    const bool loss = std::string_view(argv[5]).ends_with("+loss");
+    const bool mixed = std::string_view(argv[5]).ends_with("+mixed");
+    if (loss || mixed)
+        importRecoveryFixture::thresholdProbe(device);
     importRecoveryFixture::normalChurn(device, queue, shaders, 4);
-    if (std::string_view(argv[5]).ends_with("+loss")) {
+    if (loss) {
         importRecoveryFixture::lostAndReopen(device, queue, shaders);
+    } else if (mixed) {
         importRecoveryFixture::mixedComputeFirst(device, queue, shaders);
+    } else {
+        importRecoveryFixture::apertureProbe(device);
     }
 }

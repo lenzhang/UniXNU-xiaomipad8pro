@@ -10,8 +10,10 @@
 #include <os/lock.h>
 #include <os/log.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <set>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -20,12 +22,42 @@
 namespace {
 struct ImportResidency {
     os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
-    uint64_t count = 0, bytes = 0, window = 0;
+    uint64_t count = 0, bytes = 0, window = 0, aperture = 0;
     unsigned high_water = 0;
+    bool refusal_reported = false;
 };
 ImportResidency imports;
 
-void count_import(uint64_t bytes, uint64_t window)
+struct ResidencySnapshot {
+    uint64_t private_bytes = 0, pending_count = 0, pending_bytes = 0;
+    uint64_t deferred_count = 0, deferred_bytes = 0, largest_free = 0;
+};
+using MetalResidencyStats = void (*)(uint64_t* abandoned, uint64_t* cache);
+std::atomic<MetalResidencyStats> metal_residency_stats;
+
+void emit_residency(unsigned threshold, bool refusal, const ResidencySnapshot& snapshot,
+                    uint64_t count, uint64_t total, uint64_t window)
+{
+    uint64_t abandoned = 0, cache = 0;
+    if (const auto provider = metal_residency_stats.load(std::memory_order_acquire))
+        provider(&abandoned, &cache);
+    char line[512];
+    std::snprintf(line, sizeof(line), "native-metal direct: import_threshold=%u aperture_refusal=%u "
+        "import_count=%llu import_bytes=%llu va_window_bytes=%llu private_bytes=%llu "
+        "pending_submissions=%llu pending_bytes=%llu deferred_frees=%llu deferred_bytes=%llu "
+        "abandoned_objects=%llu surface_cache_entries=%llu largest_free_iova_bytes=%llu",
+        threshold, unsigned(refusal), (unsigned long long)count, (unsigned long long)total,
+        (unsigned long long)window, (unsigned long long)snapshot.private_bytes,
+        (unsigned long long)snapshot.pending_count, (unsigned long long)snapshot.pending_bytes,
+        (unsigned long long)snapshot.deferred_count, (unsigned long long)snapshot.deferred_bytes,
+        (unsigned long long)abandoned, (unsigned long long)cache, (unsigned long long)snapshot.largest_free);
+    static os_log_t log = os_log_create("com.unixnu.piano.direct", "residency");
+    os_log(log, "%{public}s", line);
+    std::fprintf(stderr, "%s\n", line);
+}
+
+template<class MakeSnapshot>
+void count_import(uint64_t bytes, uint64_t window, MakeSnapshot&& make_snapshot)
 {
     os_unfair_lock_lock(&imports.lock);
     ++imports.count;
@@ -39,17 +71,27 @@ void count_import(uint64_t bytes, uint64_t window)
         imports.high_water = 80;
     const unsigned reached = imports.high_water;
     os_unfair_lock_unlock(&imports.lock);
+    if ((previous >= 50 || reached < 50) && (previous >= 80 || reached < 80))
+        return;
+    const auto snapshot = make_snapshot();
     for (const auto threshold : {50u, 80u}) {
-        if (previous >= threshold || reached < threshold)
-            continue;
-        char line[200];
-        std::snprintf(line, sizeof(line), "native-metal direct: import_threshold=%u import_count=%llu "
-            "import_bytes=%llu va_window_bytes=%llu", threshold, (unsigned long long)count,
-            (unsigned long long)total, (unsigned long long)window);
-        static os_log_t log = os_log_create("com.unixnu.piano.direct", "residency");
-        os_log(log, "%{public}s", line);
-        std::fprintf(stderr, "%s\n", line);
+        if (previous < threshold && reached >= threshold)
+            emit_residency(threshold, false, snapshot, count, total, window);
     }
+}
+
+template<class MakeSnapshot>
+void report_aperture_refusal(MakeSnapshot&& make_snapshot)
+{
+    os_unfair_lock_lock(&imports.lock);
+    if (imports.refusal_reported) {
+        os_unfair_lock_unlock(&imports.lock);
+        return;
+    }
+    imports.refusal_reported = true;
+    const auto count = imports.count, total = imports.bytes, window = imports.window;
+    os_unfair_lock_unlock(&imports.lock);
+    emit_residency(0, true, make_snapshot(), count, total, window);
 }
 
 void release_import(uint64_t bytes)
@@ -60,6 +102,11 @@ void release_import(uint64_t bytes)
     os_unfair_lock_unlock(&imports.lock);
 }
 } // namespace
+
+extern "C" void piano_render_set_metal_residency_stats(MetalResidencyStats provider)
+{
+    metal_residency_stats.store(provider, std::memory_order_release);
+}
 
 extern "C" void piano_render_import_stats(uint64_t* count, uint64_t* bytes, uint64_t* window)
 {
@@ -303,6 +350,7 @@ Memory::Memory(std::shared_ptr<a830::detail::Transport> io, IovaWindow aperture)
     free_ranges.emplace(aperture.base, aperture.bytes);
     os_unfair_lock_lock(&imports.lock);
     imports.window = advertised.bytes;
+    imports.aperture = aperture.bytes;
     os_unfair_lock_unlock(&imports.lock);
 }
 
@@ -407,6 +455,50 @@ Allocation::~Allocation()
     }
 }
 
+ResidencySnapshot residency_snapshot(Device& device, bool imported)
+{
+    ResidencySnapshot snapshot;
+    // IOSurface imports are encoded outside execute(), so their rare threshold
+    // or refusal line can take queue and report the exact pending owner. A
+    // private allocation can fail inside execute(); never recurse into queue.
+    std::unique_lock pending_lock(device.queue, std::defer_lock);
+    if (imported)
+        pending_lock.lock();
+    else
+        pending_lock.try_lock();
+    const bool read_pending = pending_lock.owns_lock();
+    if (read_pending && device.pending.commands) {
+        snapshot.pending_count = 1;
+        std::set<const Allocation*> allocations;
+        const auto& commands = *device.pending.commands;
+        for (const auto& access : commands.transfer_accesses)
+            allocations.insert(access.allocation.get());
+        for (const auto& chunk : commands.chunks) {
+            if (chunk.overflow)
+                allocations.insert(chunk.overflow.get());
+            for (const auto& access : chunk.accesses)
+                allocations.insert(access.allocation.get());
+        }
+        for (const auto* allocation : allocations)
+            snapshot.pending_bytes += allocation->mapped;
+    }
+    std::lock_guard memory_lock(device.memory->mutex);
+    uint64_t free_bytes = 0;
+    for (const auto& [address, bytes] : device.memory->free_ranges) {
+        free_bytes += bytes;
+        snapshot.largest_free = std::max(snapshot.largest_free, bytes);
+    }
+    snapshot.deferred_count = device.memory->deferred_frees.size();
+    for (const auto& bo : device.memory->deferred_frees)
+        snapshot.deferred_bytes += bo.bytes;
+    os_unfair_lock_lock(&imports.lock);
+    const uint64_t aperture = imports.aperture;
+    const uint64_t imported_bytes = imports.bytes;
+    os_unfair_lock_unlock(&imports.lock);
+    snapshot.private_bytes = aperture >= free_bytes + imported_bytes ? aperture - free_bytes - imported_bytes : 0;
+    return snapshot;
+}
+
 std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte> pages,
                                              std::shared_ptr<const void> owner,
                                              bool read_only, uint64_t tag, bool single_ib, bool linear_image)
@@ -438,7 +530,13 @@ std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte
     bo->imported = imported;
     bo->read_only = read_only;
     bo->tag = tag;
-    const auto base = memory->reserve(mapped, single_ib);
+    uint64_t base = 0;
+    try {
+        base = memory->reserve(mapped, single_ib);
+    } catch (...) {
+        report_aperture_refusal([&] { return residency_snapshot(*this, imported); });
+        throw;
+    }
     bo->host = host;
     bo->address = base + (host ? host->head : 0);
     auto& io = *memory->transport;
@@ -454,7 +552,7 @@ std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte
         throw std::runtime_error("PianoA830 returned an empty render BO handle");
     bo->handle = result.handle;
     if (imported)
-        count_import(mapped, memory->gpu.va_size);
+        count_import(mapped, memory->gpu.va_size, [&] { return residency_snapshot(*this, true); });
     NativeAdrenoAbiBoMapReply map{};
     check(io.request(NativeAdrenoMethodBoMap,
                      NativeAdrenoAbiBoMap{bo->handle, base, read_only ? 1u : 3u,
