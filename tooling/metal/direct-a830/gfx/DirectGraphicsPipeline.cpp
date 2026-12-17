@@ -2,6 +2,8 @@
 #include "DirectGraphicsPipeline.hpp"
 #include "DirectGraphicsCompiler.h"
 #include "AdrenoPM4.h"
+#include "../piano_a830_direct.hpp"
+#include "../render/DirectRuntimeTrace.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -52,6 +54,65 @@ struct Stage {
     std::array<uint32_t, 16> attributes{};
     uint32_t bindings = 0, writes = 0, descriptors = 0;
 };
+
+std::vector<render::TraceConstant> trace_constants(std::span<const FunctionConstant> input)
+{
+    using render::TraceScalar;
+    std::vector<render::TraceConstant> result;
+    result.reserve(input.size());
+    for (const auto& source : input) {
+        render::TraceConstant constant{.index = source.index,
+            .width = uint8_t(source.bytes.size()), .value = 0, .name = std::string(source.name)};
+        const uint32_t type = source.metal_data_type;
+        auto lanes = [&](uint32_t first, TraceScalar scalar, uint8_t width) {
+            constant.type = scalar;
+            constant.width = width;
+            constant.components = uint8_t(type - first + 1);
+        };
+        if (type >= 3 && type <= 6) lanes(3, TraceScalar::floating, 4);
+        else if (type >= 16 && type <= 19) lanes(16, TraceScalar::floating, 2);
+        else if (type >= 29 && type <= 32) lanes(29, TraceScalar::signed_int, 4);
+        else if (type >= 33 && type <= 36) lanes(33, TraceScalar::unsigned_int, 4);
+        else if (type >= 37 && type <= 40) lanes(37, TraceScalar::signed_int, 2);
+        else if (type >= 41 && type <= 44) lanes(41, TraceScalar::unsigned_int, 2);
+        else if (type >= 45 && type <= 48) lanes(45, TraceScalar::signed_int, 1);
+        else if (type >= 49 && type <= 52) lanes(49, TraceScalar::unsigned_int, 1);
+        else if (type >= 53 && type <= 56) lanes(53, TraceScalar::boolean, 1);
+        else if (type >= 81 && type <= 84) lanes(81, TraceScalar::signed_int, 8);
+        else if (type >= 85 && type <= 88) lanes(85, TraceScalar::unsigned_int, 8);
+        else if (type >= 121 && type <= 124) lanes(121, TraceScalar::floating, 2);
+        if (constant.bytes.size() == size_t(constant.width) * constant.components && constant.width <= 8)
+            constant.bytes.assign(source.bytes.begin(), source.bytes.end());
+        else
+            constant.components = 1;
+        std::memcpy(&constant.value, source.bytes.data(), std::min<size_t>(source.bytes.size(), sizeof(constant.value)));
+        result.push_back(std::move(constant));
+    }
+    return result;
+}
+
+Interpolation varying_interpolation(const ir3_shader_variant& shader, uint8_t slot, bool fragment, bool flat)
+{
+    Interpolation fallback = flat ? Interpolation::flat : Interpolation::perspective;
+    const nir_shader* nir = shader.shader ? shader.shader->nir : nullptr;
+    if (!nir)
+        return fallback;
+    const nir_variable* found = nullptr;
+    if (fragment) {
+        nir_foreach_shader_in_variable(var, nir)
+            if (var->data.location == slot) { found = var; break; }
+    } else {
+        nir_foreach_shader_out_variable(var, nir)
+            if (var->data.location == slot) { found = var; break; }
+    }
+    if (!found)
+        return fallback;
+    if (found->data.interpolation == INTERP_MODE_FLAT)
+        return Interpolation::flat;
+    if (found->data.interpolation == INTERP_MODE_NOPERSPECTIVE)
+        return Interpolation::no_perspective;
+    return Interpolation::perspective;
+}
 
 struct NativeDeleter {
     void operator()(gfx_native* native) const { gfx_free_native(native); }
@@ -175,6 +236,8 @@ LinkedPass link_pass(const ir3_shader_variant& vs, const ir3_shader_variant* fs)
             if (!components || input.inloc + components > 128)
                 throw std::runtime_error("fragment varying has an invalid VPC range");
             const int output = ir3_find_output(&vs, gl_varying_slot(input.slot));
+            out.inputs.push_back({input.slot, input.regid, input.compmask, input.inloc,
+                                  varying_interpolation(*fs, input.slot, true, input.flat)});
             if (output < 0 && input.slot >= VARYING_SLOT_VAR0)
                 throw std::runtime_error("fragment varying has no vertex producer");
             entries += output >= 0;
@@ -233,7 +296,8 @@ LinkedPass link_pass(const ir3_shader_variant& vs, const ir3_shader_variant* fs)
     out.stride = link.max_loc;
     for (unsigned i = 0; i < link.cnt; ++i) {
         const auto& v = link.var[i];
-        out.outputs.push_back({v.slot, v.regid, v.compmask, v.loc});
+        out.outputs.push_back({v.slot, v.regid, v.compmask, v.loc,
+                               varying_interpolation(vs, v.slot, false, false)});
     }
     return result;
 }
@@ -522,6 +586,23 @@ struct DirectGraphicsPipeline::Impl {
     uint32_t input_attachments = 0;
     std::exception_ptr exception;
     const char* compile_error = nullptr;
+    std::array<std::vector<piano::a830::render::TraceConstant>, 2> constants;
+    std::shared_ptr<const piano::a830::render::PipelineTrace> trace;
+
+    std::shared_ptr<const piano::a830::render::PipelineTrace> make_trace(std::string_view vertex_name,
+                                                                          std::string_view fragment_name) const
+    {
+        auto result = std::make_shared<piano::a830::render::PipelineTrace>();
+        result->vertex_name = vertex_name;
+        result->fragment_name = fragment_name;
+        for (size_t i = 0; i < result->stages.size(); ++i) {
+            result->stages[i].constants = constants[i];
+            result->stages[i].shader_buffers = (*stages)[i].bindings;
+        }
+        result->stages[GFX_VERTEX].outputs = render.layout.outputs;
+        result->stages[GFX_FRAGMENT].inputs = render.layout.inputs;
+        return result;
+    }
 
     static int consume(void* ctx, const gfx_air_stage* vs, const gfx_air_stage* fs)
     {
@@ -625,8 +706,11 @@ DirectGraphicsPipeline DirectGraphicsPipeline::compile(ShaderSource vs, ShaderSo
         throw std::runtime_error(impl->compile_error ? impl->compile_error : error.data());
     }
 
+    impl->constants = {trace_constants(vs.constants), trace_constants(fs.constants)};
     impl->samples = options.samples;
     impl->link();
+    impl->trace = impl->make_trace(vertex, fragment);
+    render::RuntimeTrace::pipeline_created(impl->trace);
     return DirectGraphicsPipeline(std::move(impl));
 }
 
@@ -643,6 +727,7 @@ DirectGraphicsPipeline DirectGraphicsPipeline::specialize_textures(TextureClasse
     impl->samples = impl_->samples;
     impl->stages = impl_->stages;
     impl->input_attachments = impl_->input_attachments;
+    impl->constants = impl_->constants;
     impl->mask = impl_->mask;
     const auto vs = (*impl->stages)[GFX_VERTEX].compiler_input();
     const auto fs = (*impl->stages)[GFX_FRAGMENT].compiler_input();
@@ -650,6 +735,8 @@ DirectGraphicsPipeline DirectGraphicsPipeline::specialize_textures(TextureClasse
     if (!impl->native)
         throw std::runtime_error(impl->compile_error);
     impl->link();
+    impl->trace = impl->make_trace(impl_->trace->vertex_name, impl_->trace->fragment_name);
+    render::RuntimeTrace::pipeline_created(impl->trace);
     return DirectGraphicsPipeline(std::move(impl));
 }
 
@@ -715,6 +802,8 @@ uint32_t DirectGraphicsPipeline::input_attachment_mask() const { return impl_->i
 
 StageUpload DirectGraphicsPipeline::prepare(Program program, const StageBindings& bindings) const
 {
+    if (render::RuntimeTrace::any_capturing())
+        render::RuntimeTrace::pipeline_prepared(impl_->trace, program, bindings.buffers);
     const auto index = program == Program::Fragment ? GFX_FRAGMENT : GFX_VERTEX;
     const auto& native = impl_->variant(program);
     const Stage& stage = (*impl_->stages)[index];

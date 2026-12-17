@@ -360,7 +360,74 @@ void runtime_trace(std::span<const uint8_t> library)
         }), "the re-armed capture is logged");
     }
 
-    // (e) Unwritable output path: every line goes to os_log and the first
+    // (e) Pipeline metadata: a matched creation prints both stages' actual
+    // specialized values and user-varying maps. A pipeline made before arming
+    // prints the same metadata once at its first matched draw, with the real
+    // vertex-buffer slots. An unmatched creation remains silent.
+    {
+        const float early_shift = .25f, early_exposure = 1.25f;
+        FunctionConstant early_vc{0, 3, std::as_bytes(std::span(&early_shift, 1))};
+        FunctionConstant early_fc{2, 3, std::as_bytes(std::span(&early_exposure, 1))};
+        auto early_desc = pipeline(library, "special_vs", "special_fs", rop::PixelFormat::BGRA8Unorm);
+        early_desc.vertex_constants = {&early_vc, 1};
+        early_desc.fragment_constants = {&early_fc, 1};
+        auto early = f.engine.create_render_pipeline(early_desc);
+
+        touch_trigger(trigger, "frames=1\nmatch=special_fs\n");
+        require(f.engine.trace().check(), "arm pipeline metadata capture");
+        const float creation_shift = .75f, creation_exposure = 1.5f;
+        FunctionConstant creation_vc{0, 3, std::as_bytes(std::span(&creation_shift, 1))};
+        FunctionConstant creation_fc{2, 3, std::as_bytes(std::span(&creation_exposure, 1))};
+        auto creation_desc = pipeline(library, "special_vs", "special_fs", rop::PixelFormat::BGRA8Unorm);
+        creation_desc.vertex_constants = {&creation_vc, 1};
+        creation_desc.fragment_constants = {&creation_fc, 1};
+        auto creation = f.engine.create_render_pipeline(creation_desc);
+        require(creation && count_starting(read_lines(out), "pipeline origin=creation") == 2,
+                "matched creation logs one line per stage");
+
+        const float unmatched_shift = 1.75f;
+        FunctionConstant unmatched_vc{0, 3, std::as_bytes(std::span(&unmatched_shift, 1))};
+        auto unmatched_desc = pipeline(library, "special_vs", "flat_fs", rop::PixelFormat::BGRA8Unorm);
+        unmatched_desc.vertex_constants = {&unmatched_vc, 1};
+        auto unmatched = f.engine.create_render_pipeline(unmatched_desc);
+        require(unmatched && count_starting(read_lines(out), "pipeline origin=creation") == 2,
+                "unmatched pipeline creation prints nothing");
+
+        RenderPass pass{.width = 64, .height = 32, .latency_sensitive = true};
+        pass.colors[0] = color(f.output.buffer, f.output.pitch);
+        RenderEncoder encoder(pass);
+        encoder.set_pipeline(early);
+        encoder.vertex().buffers[0] = {f.vertices};
+        encoder.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4,
+                      .instance_count = 1});
+        f.submit(f.engine.encode(encoder));
+
+        const auto lines = read_lines(out);
+        require(std::ranges::count_if(lines, [](const auto& line) {
+            return line.starts_with("pipeline origin=first-draw") &&
+                   line.find("vs=special_vs fs=special_fs") != std::string::npos;
+        }) == 2, "pre-armed pipeline logs once at its first matched draw");
+        require(std::ranges::any_of(lines, [](const auto& line) {
+            return line.starts_with("pipeline origin=creation") && line.find(" stage=vs ") != std::string::npos &&
+                   line.find("fc=0:f0.75") != std::string::npos &&
+                   line.find("varyings=out(user0@") != std::string::npos &&
+                   line.find(":perspective)") != std::string::npos;
+        }), "creation logs the VS float constant and perspective output map");
+        require(std::ranges::any_of(lines, [](const auto& line) {
+            return line.starts_with("pipeline origin=creation") && line.find(" stage=fs ") != std::string::npos &&
+                   line.find("fc=2:f1.5") != std::string::npos &&
+                   line.find("varyings=in(user0@") != std::string::npos;
+        }), "creation logs the FS float constant and input map");
+        require(std::ranges::any_of(lines, [](const auto& line) {
+            return line.starts_with("pipeline origin=first-draw") && line.find(" stage=vs ") != std::string::npos &&
+                   line.find("fc=0:f0.25") != std::string::npos && line.find("vertex-buffers=0") != std::string::npos;
+        }), "first-draw fallback includes the early constant and bound vertex buffer");
+        require(std::ranges::none_of(lines, [](const auto& line) {
+            return line.starts_with("pipeline ") && line.find("vs=special_vs fs=flat_fs") != std::string::npos;
+        }), "no metadata line for the unmatched shader pair");
+    }
+
+    // (f) Unwritable output path: every line goes to os_log and the first
     // os_log line says so.
     {
         const auto file_before = f.engine.trace().file_lines();

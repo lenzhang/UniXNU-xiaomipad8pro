@@ -11,12 +11,16 @@
 #include <vector>
 
 struct gfx_air_resource;
+namespace piano::a830 { struct FunctionConstant; }
 
 namespace piano::a830::gfx {
 
 struct ShaderSource {
     std::span<const uint8_t> bytes; // Compiled metallib or raw AIR.
     std::string_view entry;
+    // Caller-owned; only read while compile() runs. These are the original
+    // Metal values, including constants already folded out of the SPIR-V.
+    std::span<const FunctionConstant> constants;
 };
 
 struct Options {
@@ -61,12 +65,18 @@ struct ProgramInfo {
     uint8_t mrt_mask = 0;
 };
 
+enum class Interpolation : uint8_t { perspective, no_perspective, flat };
+
 struct Varying {
     uint8_t slot, regid, components, location;
+    Interpolation interpolation = Interpolation::perspective;
 };
 
 struct Linkage {
     std::vector<Varying> outputs;
+    // Fragment inputs after specialization and dead-input elimination. Location
+    // is the packed VPC component offset; components is the original mask.
+    std::vector<Varying> inputs;
     uint8_t stride = 0;
     uint8_t fragment_components = 0;
     uint8_t position = 0xff;

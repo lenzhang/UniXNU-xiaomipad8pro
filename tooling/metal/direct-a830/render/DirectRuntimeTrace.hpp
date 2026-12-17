@@ -1,15 +1,43 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
+#include "../gfx/DirectGraphicsPipeline.hpp"
+
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace piano::a830::render {
+
+enum class TraceScalar : uint8_t { boolean, signed_int, unsigned_int, floating, raw };
+struct TraceConstant {
+    uint32_t index = 0;
+    TraceScalar type = TraceScalar::raw;
+    uint8_t width = 0, components = 1;
+    uint64_t value = 0;
+    std::vector<std::byte> bytes; // Original packed Metal lanes, when available.
+    std::string name;
+};
+
+// Immutable compiler-owned metadata, built once with the pipeline. Formatting
+// is deferred until a capture matches it; the first-draw path also supplies
+// the vertex buffer slots that are actually bound for that draw.
+struct PipelineTrace {
+    struct Stage {
+        std::vector<TraceConstant> constants;
+        std::vector<gfx::Varying> inputs, outputs;
+        uint32_t shader_buffers = 0;
+    };
+    std::string vertex_name, fragment_name;
+    std::array<Stage, 2> stages;
+};
 
 // Runtime trace trigger for the Direct render engine. This complements, and
 // never replaces, the env-only switches (PIANO_DIRECT_TRACE,
@@ -43,6 +71,7 @@ namespace piano::a830::render {
 class RuntimeTrace {
 public:
     RuntimeTrace();
+    ~RuntimeTrace();
     RuntimeTrace(const RuntimeTrace&) = delete;
     RuntimeTrace& operator=(const RuntimeTrace&) = delete;
 
@@ -67,8 +96,16 @@ public:
 
     // Per-draw match for the armed capture: the substring must occur in the
     // vertex or the fragment function name. Empty match never hits.
-    bool matches(std::string_view vertex_name, std::string_view fragment_name) const;
+    bool matches(std::string_view vertex_name, std::string_view fragment_name);
     bool descriptors() const;
+
+    // Graphics compiler hooks. Both return immediately when no capture is
+    // active. Creation is logged immediately for a match; otherwise the first
+    // matching draw logs the saved metadata and its actual VS buffer slots.
+    static bool any_capturing();
+    static void pipeline_created(std::shared_ptr<const PipelineTrace> pipeline);
+    static void pipeline_prepared(std::shared_ptr<const PipelineTrace> pipeline,
+                                  gfx::Program stage, std::span<const gfx::GpuRange> buffers);
 
     // Append one line to the capture output (os_log fallback when the output
     // could not be opened).
@@ -95,6 +132,11 @@ private:
     bool arm_locked();
     void close_locked();
     void emit_locked(std::string_view line);
+    bool matches_locked(std::string_view vertex_name, std::string_view fragment_name) const;
+    void trace_pipeline(const PipelineTrace& pipeline, std::string_view origin,
+                        std::span<const uint8_t> vertex_buffers);
+    void trace_pipeline_locked(const PipelineTrace& pipeline, std::string_view origin,
+                               std::span<const uint8_t> vertex_buffers);
 
     mutable std::mutex mutex_;
     std::function<uint64_t()> clock_;
@@ -110,6 +152,7 @@ private:
     uint64_t captures_ = 0, file_lines_ = 0, os_log_lines_ = 0, pass_seq_ = 0;
     std::string match_;
     std::string last_log_line_;
+    std::vector<const PipelineTrace*> traced_pipelines_;
     void* log_ = nullptr; // os_log_t
 };
 
