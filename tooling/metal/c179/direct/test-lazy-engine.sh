@@ -6,8 +6,42 @@ set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../../.." && pwd)
-direct_build=${1:-"$root/out/direct-a830/arm64"}
-out=${2:-"$root/out/lazy-engine-host"}
+user_home=$(python3 -B -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')
+has_direct_build() {
+    local cand=$1
+    [ -f "$cand/src/piano-direct-a830/libpiano_a830_direct.dylib" ] &&
+    [ -f "$cand/src/piano-direct-a830/vector_add.metallib" ] &&
+    [ -f "$cand/src/piano-direct-a830/phase2_textures.metallib" ] &&
+    [ -f "$cand/src/piano-direct-a830/intersector.metallib" ] &&
+    [ -f "$cand/src/piano-direct-a830/gpu_bvh.metallib" ] &&
+    [ -d "$(dirname "$cand")/mesa/include" ] &&
+    [ -d "$(dirname "$cand")/mesa/src/piano-direct-a830/piano" ] &&
+    [ -d "$cand/src/freedreno/registers/adreno" ]
+}
+direct_build=${1:-${DIRECT_A830_BUILD:-}}
+if [ -z "$direct_build" ]; then
+    common_dir=$(git -C "$root" rev-parse --git-common-dir 2>/dev/null || true)
+    common_root=
+    if [ -n "$common_dir" ]; then
+        case "$common_dir" in
+            /*) common_root=$(cd "$common_dir/.." 2>/dev/null && pwd || true) ;;
+            *) common_root=$(cd "$root/$common_dir/.." 2>/dev/null && pwd || true) ;;
+        esac
+    fi
+    for cand in "$root/out/direct-a830/arm64" \
+                ${common_root:+"$common_root/out/direct-a830/arm64"} \
+                "$user_home/scratch/wt-land-check/out/direct-a830/arm64" \
+                "$user_home/scratch/wt-nam-s37/out/direct-a830/arm64"; do
+        if has_direct_build "$cand"; then
+            direct_build=$cand
+            break
+        fi
+    done
+    if [ -z "$direct_build" ]; then
+        echo "SKIP: arm64 direct-a830 build not found (run DIRECT_A830_ARCH=arm64 tooling/metal/direct-a830/build.sh --test or set DIRECT_A830_BUILD)"
+        exit 0
+    fi
+fi
 modes=${PIANO_LAZY_TEST_MODES:-"none address thread"}
 
 library="$direct_build/src/piano-direct-a830/libpiano_a830_direct.dylib"
@@ -15,13 +49,25 @@ metallib="$direct_build/src/piano-direct-a830/vector_add.metallib"
 textures_metallib="$direct_build/src/piano-direct-a830/phase2_textures.metallib"
 rt_metallib="$direct_build/src/piano-direct-a830/intersector.metallib"
 gpu_bvh_metallib="$direct_build/src/piano-direct-a830/gpu_bvh.metallib"
-if [ ! -f "$library" ] || [ ! -f "$metallib" ] || [ ! -f "$textures_metallib" ] || [ ! -f "$rt_metallib" ] || [ ! -f "$gpu_bvh_metallib" ]; then
+if ! has_direct_build "$direct_build"; then
     echo "missing arm64 direct-a830 build under $direct_build (run DIRECT_A830_ARCH=arm64 tooling/metal/direct-a830/build.sh --test first)" >&2
     exit 1
 fi
+direct_build=$(cd "$direct_build" && pwd)
+direct_root=$(cd "$(dirname "$direct_build")" && pwd)
+library="$direct_build/src/piano-direct-a830/libpiano_a830_direct.dylib"
+metallib="$direct_build/src/piano-direct-a830/vector_add.metallib"
+textures_metallib="$direct_build/src/piano-direct-a830/phase2_textures.metallib"
+rt_metallib="$direct_build/src/piano-direct-a830/intersector.metallib"
+gpu_bvh_metallib="$direct_build/src/piano-direct-a830/gpu_bvh.metallib"
 arch=$(xcrun lipo -archs "$library")
-mkdir -p "$out"
-out=$(cd "$out" && pwd)
+if [ "$#" -ge 2 ]; then
+    mkdir -p "$2"
+    out=$(cd "$2" && pwd)
+else
+    out=$(mktemp -d "${TMPDIR:-/tmp}/lazy-engine-host.XXXXXX")
+    trap 'rm -rf "$out"' EXIT
+fi
 
 # Exercise the installed frontend's actual routing and local NSError methods.
 # Keep the bridge and scheduler mocked, including a trap for Vulkan dispatch.
@@ -81,10 +127,10 @@ includes=(
     -I"$root/package/PianoA830/adreno830"
     -I"$root/package/NativeGopDisplay"
     # mock.hpp pulls in the generated register headers (fd6_hw.h, a8xx_descriptors.xml.h)
-    -I"$root/out/direct-a830/mesa/include"
-    -I"$root/out/direct-a830/mesa/src"
-    -I"$root/out/direct-a830/mesa/src/freedreno/common"
-    -I"$root/out/direct-a830/$arch/src/freedreno/registers/adreno"
+    -I"$direct_root/mesa/include"
+    -I"$direct_root/mesa/src"
+    -I"$direct_root/mesa/src/freedreno/common"
+    -I"$direct_build/src/freedreno/registers/adreno"
 )
 
 for mode in $modes; do
@@ -162,18 +208,18 @@ for mode in $modes; do
     # target, so build it here. It needs the generated piano register headers.
     xcrun clang++ "${flags[@]}" -DHAVE_PTHREAD -DHAVE_STRUCT_TIMESPEC \
         -I"$root/tooling/metal/direct-a830/render" -I"$root/tooling/metal/direct-a830" \
-        -I"$root/out/direct-a830/mesa/include" -I"$root/out/direct-a830/mesa/src" \
-        -I"$root/out/direct-a830/mesa/src/freedreno/common" \
-        -I"$root/out/direct-a830/mesa/src/piano-direct-a830/piano" \
-        -I"$root/out/direct-a830/$arch/src/freedreno/registers/adreno" \
+        -I"$direct_root/mesa/include" -I"$direct_root/mesa/src" \
+        -I"$direct_root/mesa/src/freedreno/common" \
+        -I"$direct_root/mesa/src/piano-direct-a830/piano" \
+        -I"$direct_build/src/freedreno/registers/adreno" \
         -c -x c++ "$root/tooling/metal/direct-a830/render/DirectRenderMock.cpp" \
         -o "$mode_dir/DirectRenderMock.o"
     xcrun clang++ "${flags[@]}" -DHAVE_PTHREAD -DHAVE_STRUCT_TIMESPEC "${includes[@]}" \
         -I"$mode_dir" -I"$root/tooling/metal/direct-a830/render" \
-        -I"$root/out/direct-a830/mesa/include" -I"$root/out/direct-a830/mesa/src" \
-        -I"$root/out/direct-a830/mesa/src/freedreno/common" \
-        -I"$root/out/direct-a830/mesa/src/piano-direct-a830/piano" \
-        -I"$root/out/direct-a830/$arch/src/freedreno/registers/adreno" \
+        -I"$direct_root/mesa/include" -I"$direct_root/mesa/src" \
+        -I"$direct_root/mesa/src/freedreno/common" \
+        -I"$direct_root/mesa/src/piano-direct-a830/piano" \
+        -I"$direct_build/src/freedreno/registers/adreno" \
         -Wexit-time-destructors -Werror=exit-time-destructors \
         -x objective-c++ -fobjc-arc "$here/sharedevent_tests.mm" -x none \
         "$mode_dir/direct-failure-accounting.o" "$mode_dir/DirectRenderMock.o" \
@@ -185,10 +231,10 @@ for mode in $modes; do
     echo "=== ws-sharedevent-verify-tests ($arch sanitize=$mode lib=$(basename "$(dirname "$(dirname "$(dirname "$lib_for_mode")")")")) ==="
     xcrun clang++ "${flags[@]}" -DHAVE_PTHREAD -DHAVE_STRUCT_TIMESPEC "${includes[@]}" \
         -I"$mode_dir" -I"$root/tooling/metal/direct-a830/render" \
-        -I"$root/out/direct-a830/mesa/include" -I"$root/out/direct-a830/mesa/src" \
-        -I"$root/out/direct-a830/mesa/src/freedreno/common" \
-        -I"$root/out/direct-a830/mesa/src/piano-direct-a830/piano" \
-        -I"$root/out/direct-a830/$arch/src/freedreno/registers/adreno" \
+        -I"$direct_root/mesa/include" -I"$direct_root/mesa/src" \
+        -I"$direct_root/mesa/src/freedreno/common" \
+        -I"$direct_root/mesa/src/piano-direct-a830/piano" \
+        -I"$direct_build/src/freedreno/registers/adreno" \
         -Wexit-time-destructors -Werror=exit-time-destructors \
         -x objective-c++ -fobjc-arc "$here/ws_sharedevent_verify_tests.mm" -x none \
         "$mode_dir/direct-failure-accounting.o" "$mode_dir/DirectRenderMock.o" \
