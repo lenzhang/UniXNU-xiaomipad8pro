@@ -901,6 +901,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
             uint64_t seq = 0;
             uint64_t fence = 0;
             int64_t start_us = 0;
+            uint64_t at_start_us = 0;
             bool ok = false;
 
             ~SubmitLineGuard()
@@ -908,6 +909,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
                 if (!trace || !chunk)
                     return;
                 const int64_t end_us = trace->wall_us();
+                const uint64_t at_end_us = trace->uptime_us();
                 const int64_t dur_us = end_us >= start_us ? end_us - start_us : 0;
                 const char* mode = chunk->submit_meta ? chunk->submit_meta->mode : "blit";
                 const uint32_t w = chunk->submit_meta ? chunk->submit_meta->width : 0;
@@ -932,6 +934,28 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
                                    " pipelines=" + std::string(pipes);
                 if (ablate)
                     line += " ablate=" + RuntimeTrace::format_ablate_mask(ablate);
+                if (chunk->submit_meta && chunk->submit_meta->blit_kind) {
+                    const auto& bm = *chunk->submit_meta;
+                    char hexbuf[64];
+                    line += " path=";
+                    line += bm.blit_origin ? bm.blit_origin : "blit";
+                    line += ':';
+                    line += bm.blit_kind;
+                    line += " ops=" + std::to_string(bm.blit_ops);
+                    line += " bytes=" + std::to_string(bm.blit_bytes);
+                    std::snprintf(hexbuf, sizeof(hexbuf), " src=0x%llx dst=0x%llx",
+                                  (unsigned long long)bm.blit_src,
+                                  (unsigned long long)bm.blit_dst);
+                    line += hexbuf;
+                    if (bm.blit_src_pitch || bm.blit_dst_pitch) {
+                        line += " pitch=" + std::to_string(bm.blit_src_pitch) + "/" +
+                                std::to_string(bm.blit_dst_pitch);
+                    }
+                    line += " chunks=" + std::to_string(bm.blit_chunks);
+                    line += " ib_dwords=" + std::to_string(bm.blit_ib_dwords);
+                }
+                line += " at_start_us=" + std::to_string(at_start_us) +
+                        " at_end_us=" + std::to_string(at_end_us);
                 if (!ok)
                     line += " status=err";
                 trace->emit(line);
@@ -944,6 +968,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
             submit_guard.submit_id = trace->next_submit_id();
             submit_guard.seq = wire.manifest_seq;
             submit_guard.start_us = trace->wall_us();
+            submit_guard.at_start_us = trace->uptime_us();
         }
         __asm__ volatile("dmb oshst" ::: "memory");
         chunk.submitted = true;

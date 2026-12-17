@@ -1490,11 +1490,27 @@ void brsp_live_ablation(std::span<const uint8_t> library)
             *wall_tick += 350;
             return v;
         });
+        auto uptime_tick = std::make_shared<uint64_t>(900000000ull);
+        f.engine.trace().set_uptime_clock([uptime_tick] {
+            const uint64_t v = *uptime_tick;
+            *uptime_tick += 350;
+            return v;
+        });
         set_trigger("frames=2 submits=1 split=1 ablate=E\n", ++mtime);
         f.submit(encode_multi()); // detects and arms; not traced
         require(f.engine.trace().split() && f.engine.trace().submits() &&
                 f.engine.trace().ablate_mask() == PIANO_BRSP_ABLATE_E,
                 "submits=1 split=1 ablate=E armed together");
+        // Emit a traced 2D linear repack blit while submits=1 is active.
+        auto blit_src = f.engine.allocate(2000 * 16);
+        auto blit_dst = f.engine.allocate(2048 * 16);
+        f.engine.blit(Blit{.source = {blit_src, 0, 2000 * 16},
+                           .destination = {blit_dst, 0, 2048 * 16},
+                           .row_bytes = 2000,
+                           .rows = 16,
+                           .source_pitch = 2000,
+                           .destination_pitch = 2048},
+                      "linear-repack");
         f.submit(encode_multi()); // frame 1
         f.submit(encode_multi()); // frame 2, closes capture
         require(!f.engine.trace().submits() && f.engine.trace().split(),
@@ -1510,18 +1526,32 @@ void brsp_live_ablation(std::span<const uint8_t> library)
                 lines.front().find(" split=1") != std::string::npos &&
                 lines.front().find(" ablate=E") != std::string::npos,
                 "submits=1 capture header announces submits, wall_tz, split, and ablate");
-        require(count_starting(lines, "submit id=") == 2,
-                "exactly one compact submit line per traced submit");
+        require(count_starting(lines, "submit id=") == 3,
+                "exactly one compact submit line per traced blit/render submit");
         require(!any_starting(lines, "pass="),
                 "compact submits=1-only mode suppresses verbose pass= dump lines");
-        require(std::ranges::any_of(lines, [](const std::string& l) {
+        char blit_addrs[96];
+        std::snprintf(blit_addrs, sizeof(blit_addrs), " src=0x%llx dst=0x%llx ",
+                      (unsigned long long)blit_src.gpu_address(),
+                      (unsigned long long)blit_dst.gpu_address());
+        require(std::ranges::any_of(lines, [&](const std::string& l) {
             return l.starts_with("submit id=1 ") &&
+                   l.find(" mode=blit size=2000x16 draws=0 pipelines=none ") != std::string::npos &&
+                   l.find(" path=linear-repack:copy2d ops=1 bytes=32000 ") != std::string::npos &&
+                   l.find(blit_addrs) != std::string::npos &&
+                   l.find(" pitch=2000/2048 chunks=1 ib_dwords=109 ") != std::string::npos &&
+                   l.find(" at_start_us=900000000 at_end_us=900000350") != std::string::npos;
+        }), "blit submit line carries size, path, ops, bytes, src/dst, pitch, chunks, ib_dwords, and monotonic at_us");
+        require(std::ranges::any_of(lines, [](const std::string& l) {
+            return l.starts_with("submit id=2 ") &&
                    l.find(" dur_us=350 ") != std::string::npos &&
                    l.find(" pass=1 chunk=0 mode=sysmem size=64x32 draws=3 ") != std::string::npos &&
                    l.find(" pipelines=quad_vs/textured_fs,quad_vs/fbf_textured_fs,quad_vs/textured_fs") != std::string::npos &&
-                   l.find(" ablate=E") != std::string::npos;
-        }), "submit line carries id, wall duration, pass/mode/size/draws, pipelines, and ablate");
+                   l.find(" ablate=E") != std::string::npos &&
+                   l.find(" at_start_us=900000700 at_end_us=900001050") != std::string::npos;
+        }), "render submit line carries id, wall duration, pass/mode/size/draws, pipelines, ablate, and monotonic at_us");
         f.engine.trace().set_wall_clock(nullptr);
+        f.engine.trace().set_uptime_clock(nullptr);
         f.engine.trace().set_output_path(out);
         std::filesystem::remove(sub_out);
     }

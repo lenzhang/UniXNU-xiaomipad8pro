@@ -147,6 +147,44 @@ Timestamp               Ty Process[PID:TID]
             self.assertEqual(payload["summary"]["exact_one_submit"], 2)
             self.assertEqual(payload["summary"]["unmatched"], 1)
 
+    def test_blit_metadata_and_monotonic_at_us_attribution(self) -> None:
+        trace_with_blit = """\
+capture pid=170 name=WindowServer build=render:test out=/var/tmp/piano-direct-trace.out frames=100 match= submits=1 wall_tz=+0800 split=1
+submit id=10 seq=200 fence=50 start=2026-12-18T04:48:54.574578 end=2026-12-18T04:48:54.574680 dur_us=102 pass=0 chunk=0 mode=blit size=2000x500 draws=0 pipelines=none path=linear-repack:copy2d ops=1 bytes=1000000 src=0x10000000 dst=0x20000000 pitch=2000/2048 chunks=1 ib_dwords=3013 at_start_us=900000000 at_end_us=900000102
+submit id=11 seq=201 fence=51 start=2026-12-18T04:48:54.595000 end=2026-12-18T04:48:54.595500 dur_us=500 pass=3218 chunk=0 mode=sysmem size=3200x2136 draws=2 pipelines=variable_blur_vert_lph/glass_background_cr_lph,fixed_vert_lph_spc/fixed_frag_lph_cpf at_start_us=900020422 at_end_us=900020922
+"""
+        submits = mod.parse_submit_trace(trace_with_blit.splitlines())
+        self.assertEqual(len(submits), 2)
+        blit = submits[0]
+        self.assertEqual(blit.mode, "blit")
+        self.assertEqual(blit.size, "2000x500")
+        self.assertEqual(blit.path, "linear-repack:copy2d")
+        self.assertEqual(blit.ops, 1)
+        self.assertEqual(blit.blit_bytes, 1000000)
+        self.assertEqual(blit.src, "0x10000000")
+        self.assertEqual(blit.dst, "0x20000000")
+        self.assertEqual(blit.pitch, "2000/2048")
+        self.assertEqual(blit.chunks, 1)
+        self.assertEqual(blit.ib_dwords, 3013)
+        self.assertEqual(blit.at_start_us, 900000000)
+        self.assertEqual(blit.at_end_us, 900000102)
+
+        # Wall clock skewed by -20.4 ms (would misattribute onto submit 10 blit!),
+        # but monotonic at-us=900020600 lands cleanly inside pass=3218 (submit 11).
+        fault_log = """\
+2026-12-18 04:48:54.574600+0800 0x10ff Default 0x0 0 0 kernel.development: (PianoA830) PianoA830: gpu fault cb0 far 0x101003f3f8000 fsr 0x80000402 syn 0x100000 0x3 sid 0x0 TERMINATE (bank) owner=WindowServer ctx=1 slot=0 uche_client_pf 0x81 (BR_SP) at-us=900020600
+2026-12-18 04:48:54.574620+0800 0x10ff Default 0x0 0 0 kernel.development: (PianoA830) PianoA830: gpu fault cb0 far 0xdeadbeef fsr 0x80000402 syn 0x100000 0x3 sid 0x0 TERMINATE (bank) owner=WindowServer ctx=1 slot=0 uche_client_pf 0x01 (CP) at-us=900000050
+"""
+        faults = mod.parse_fault_lines(fault_log.splitlines(), source="mono")
+        attrs = mod.attribute_faults(submits, faults)
+        self.assertEqual([m.pass_id for m in attrs[0].matches], [3218])
+        self.assertEqual([m.submit_id for m in attrs[1].matches], [10])
+        report = mod.format_report(attrs)
+        self.assertIn("path=linear-repack:copy2d", report)
+        self.assertIn("bytes=1000000", report)
+        self.assertIn("src=0x10000000", report)
+        self.assertIn("dst=0x20000000", report)
+
 
 if __name__ == "__main__":
     unittest.main()

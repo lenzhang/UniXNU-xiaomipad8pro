@@ -82,6 +82,17 @@ int64_t wall_us_default()
     return int64_t(time.tv_sec) * 1000000ll + int64_t(time.tv_nsec / 1000);
 }
 
+uint64_t uptime_us_default()
+{
+    timespec time{};
+#ifdef CLOCK_UPTIME_RAW
+    clock_gettime(CLOCK_UPTIME_RAW, &time);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &time);
+#endif
+    return uint64_t(time.tv_sec) * 1000000ull + uint64_t(time.tv_nsec / 1000);
+}
+
 std::string local_tz_offset(int64_t epoch_us)
 {
     time_t sec = time_t(epoch_us / 1000000ll);
@@ -407,6 +418,7 @@ struct RuntimeTrace::ImageCaptureState {
 RuntimeTrace::RuntimeTrace()
     : clock_(monotonic_ns_default),
       wall_clock_(wall_us_default),
+      uptime_clock_(uptime_us_default),
       trigger_path_(default_trace_path("PIANO_DIRECT_TRACE_TRIGGER", kDefaultTrigger)),
       output_path_(default_trace_path("PIANO_DIRECT_TRACE_OUTPUT", kDefaultOutput)),
       images_dir_(default_trace_path("PIANO_DIRECT_TRACE_IMAGES_DIR", kDefaultImagesDir)),
@@ -498,6 +510,12 @@ void RuntimeTrace::set_wall_clock(std::function<int64_t()> clock)
 {
     std::lock_guard lock(mutex_);
     wall_clock_ = clock ? std::move(clock) : wall_us_default;
+}
+
+void RuntimeTrace::set_uptime_clock(std::function<uint64_t()> clock)
+{
+    std::lock_guard lock(mutex_);
+    uptime_clock_ = clock ? std::move(clock) : uptime_us_default;
 }
 
 void RuntimeTrace::set_heap_byte_limit(size_t bytes)
@@ -1266,6 +1284,12 @@ int64_t RuntimeTrace::wall_us() const
 {
     std::lock_guard lock(mutex_);
     return wall_clock_();
+}
+
+uint64_t RuntimeTrace::uptime_us() const
+{
+    std::lock_guard lock(mutex_);
+    return uptime_clock_();
 }
 
 std::string RuntimeTrace::format_wall_time_us(int64_t epoch_us)

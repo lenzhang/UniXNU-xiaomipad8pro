@@ -145,6 +145,7 @@ public:
     void set_images_dir(std::string path);
     void set_clock(std::function<uint64_t()> clock);
     void set_wall_clock(std::function<int64_t()> clock);
+    void set_uptime_clock(std::function<uint64_t()> clock);
     void set_heap_byte_limit(size_t bytes);
     void set_output_byte_limit(size_t bytes);
     void set_max_file_bytes(size_t bytes);
@@ -233,6 +234,9 @@ public:
     // Wall-clock timestamp (CLOCK_REALTIME, microseconds since Unix epoch) and
     // local-time formatter matching macOS `log show` wall clock.
     int64_t wall_us() const;
+    // Monotonic uptime timestamp (CLOCK_UPTIME_RAW, microseconds since boot),
+    // matching PianoA830 kernel `kNowUs()` (`mach_absolute_time()`).
+    uint64_t uptime_us() const;
     static std::string format_wall_time_us(int64_t epoch_us);
 
     // Hex of the first `limit` bytes, space-separated byte pairs.
@@ -286,6 +290,7 @@ private:
     mutable std::mutex mutex_;
     std::function<uint64_t()> clock_;
     std::function<int64_t()> wall_clock_;
+    std::function<uint64_t()> uptime_clock_;
     std::string trigger_path_;
     std::string output_path_;
     std::string images_dir_;

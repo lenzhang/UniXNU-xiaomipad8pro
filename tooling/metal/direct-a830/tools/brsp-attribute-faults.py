@@ -40,6 +40,7 @@ FAR_RE = re.compile(r"\bfar\s+(0x[0-9a-fA-F]+)")
 FSR_RE = re.compile(r"\bfsr\s+(0x[0-9a-fA-F]+)")
 OWNER_RE = re.compile(r"\bowner=([^\s]+)")
 CLIENT_RE = re.compile(r"\buche_client_pf\s+0x[0-9a-fA-F]+\s+\(([^)]+)\)")
+AT_US_RE = re.compile(r"\bat-us=(\d+)")
 
 
 @dataclass(frozen=True)
@@ -61,6 +62,16 @@ class SubmitRecord:
     ablate: str = "none"
     status: str = "ok"
     capture_index: int = 0
+    path: str = ""
+    ops: int = 0
+    blit_bytes: int = 0
+    src: str = ""
+    dst: str = ""
+    pitch: str = ""
+    chunks: int = 0
+    ib_dwords: int = 0
+    at_start_us: int | None = None
+    at_end_us: int | None = None
 
 
 @dataclass(frozen=True)
@@ -74,6 +85,7 @@ class FaultRecord:
     fsr: str
     owner: str
     client: str
+    at_us: int | None = None
 
 
 @dataclass(frozen=True)
@@ -154,6 +166,16 @@ def parse_submit_trace(lines: Iterable[str]) -> list[SubmitRecord]:
                 ablate=fields.get("ablate", "none"),
                 status=fields.get("status", "ok"),
                 capture_index=capture_index,
+                path=fields.get("path", ""),
+                ops=int(fields.get("ops", "0")),
+                blit_bytes=int(fields.get("bytes", "0")),
+                src=fields.get("src", ""),
+                dst=fields.get("dst", ""),
+                pitch=fields.get("pitch", ""),
+                chunks=int(fields.get("chunks", "0")),
+                ib_dwords=int(fields.get("ib_dwords", "0")),
+                at_start_us=int(fields["at_start_us"]) if "at_start_us" in fields else None,
+                at_end_us=int(fields["at_end_us"]) if "at_end_us" in fields else None,
             )
         )
     records.sort(key=lambda r: (r.start_us, r.end_us, r.submit_id))
@@ -177,6 +199,7 @@ def parse_fault_lines(
         fsr_m = FSR_RE.search(body)
         owner_m = OWNER_RE.search(body)
         client_m = CLIENT_RE.search(body)
+        at_us_m = AT_US_RE.search(body)
         owner = owner_m.group(1) if owner_m else "unknown"
         client = client_m.group(1) if client_m else "unknown"
         if client_filter and client != client_filter:
@@ -195,6 +218,7 @@ def parse_fault_lines(
                 fsr=fsr_m.group(1) if fsr_m else "unknown",
                 owner=owner,
                 client=client,
+                at_us=int(at_us_m.group(1)) if at_us_m else None,
             )
         )
     return faults
@@ -207,28 +231,48 @@ def attribute_faults(
     offset_ms: float = 0.0,
     slack_ms: float = 0.0,
     point_match: bool = False,
+    wall_clock: bool = False,
 ) -> list[Attribution]:
     offset_us = round(offset_ms * 1000.0)
     slack_us = max(0, round(slack_ms * 1000.0))
+    have_mono_submits = bool(submits) and all(
+        s.at_start_us is not None and s.at_end_us is not None for s in submits
+    )
     results: list[Attribution] = []
     for fault in faults:
-        lo = fault.ts_us + offset_us
-        hi = lo + (0 if point_match else fault.precision_us)
-        matched = tuple(
-            s
-            for s in submits
-            if s.start_us <= hi + slack_us and lo - slack_us <= s.end_us
-        )
+        use_mono = not wall_clock and fault.at_us is not None and have_mono_submits
+        if use_mono:
+            assert fault.at_us is not None
+            lo = fault.at_us + offset_us
+            hi = lo
+            matched = tuple(
+                s
+                for s in submits
+                if s.at_start_us is not None
+                and s.at_end_us is not None
+                and s.at_start_us <= hi + slack_us
+                and lo - slack_us <= s.at_end_us
+            )
+        else:
+            lo = fault.ts_us + offset_us
+            hi = lo + (0 if point_match else fault.precision_us)
+            matched = tuple(
+                s
+                for s in submits
+                if s.start_us <= hi + slack_us and lo - slack_us <= s.end_us
+            )
         nearest_id: int | None = None
         nearest_delta: int | None = None
         if not matched and submits:
             best_abs: int | None = None
             for s in submits:
+                s_start = s.at_start_us if (use_mono and s.at_start_us is not None) else s.start_us
+                s_end = s.at_end_us if (use_mono and s.at_end_us is not None) else s.end_us
                 # Signed delta from submit interval to fault: negative means fault precedes submit.
-                if hi < s.start_us:
-                    delta = hi - s.start_us
-                elif lo > s.end_us:
-                    delta = lo - s.end_us
+                if hi < s_start:
+                    delta = hi - s_start
+                elif lo > s_end:
+                    delta = lo - s_end
                 else:
                     delta = 0
                 if best_abs is None or abs(delta) < best_abs:
@@ -253,7 +297,8 @@ def summarize(attributions: Sequence[Attribution]) -> dict[str, object]:
     multi = [a for a in attributions if len(a.matches) > 1]
     unmatched = [a for a in attributions if len(a.matches) == 0]
     by_pipeline = Counter(
-        f"{a.matches[0].mode} {a.matches[0].size} draws={a.matches[0].draws} {a.matches[0].pipelines}"
+        f"{a.matches[0].mode} {a.matches[0].size} draws={a.matches[0].draws} "
+        f"{a.matches[0].path if a.matches[0].mode == 'blit' and a.matches[0].path else a.matches[0].pipelines}"
         for a in exact
     )
     return {
@@ -267,6 +312,12 @@ def summarize(attributions: Sequence[Attribution]) -> dict[str, object]:
 
 def format_pass_entry(s: SubmitRecord) -> str:
     extra = f",ablate={s.ablate}" if s.ablate != "none" else ""
+    if s.mode == "blit" and s.path:
+        extra += f",path={s.path},ops={s.ops},bytes={s.blit_bytes},src={s.src},dst={s.dst}"
+        if s.pitch:
+            extra += f",pitch={s.pitch}"
+        if s.chunks:
+            extra += f",chunks={s.chunks},ib_dwords={s.ib_dwords}"
     return (
         f"pass={s.pass_id}(submit={s.submit_id},chunk={s.chunk},seq={s.seq},"
         f"{s.mode},{s.size},draws={s.draws},pipelines={s.pipelines}{extra})"
@@ -311,6 +362,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--offset-ms", type=float, default=0.0, help="Clock offset (ms) added to fault timestamps")
     parser.add_argument("--slack-ms", type=float, default=0.0, help="Match window slack (ms) on each side")
     parser.add_argument("--point-match", action="store_true", help="Do not expand 3-digit compact timestamps to 1 ms")
+    parser.add_argument("--wall-clock", action="store_true", help="Force wall-clock matching even when monotonic at-us is present")
     parser.add_argument("--client", default=None, help="Optional UCHE client filter (e.g. BR_SP)")
     parser.add_argument("--owner", default=None, help="Optional owner process filter (e.g. WindowServer)")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
@@ -333,6 +385,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         offset_ms=args.offset_ms,
         slack_ms=args.slack_ms,
         point_match=args.point_match,
+        wall_clock=args.wall_clock,
     )
     if args.as_json:
         payload = {
