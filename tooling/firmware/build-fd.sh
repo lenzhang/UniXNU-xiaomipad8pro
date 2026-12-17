@@ -44,6 +44,8 @@ esac
 FD_DIR=out/fd
 FD_FILE=$FD_DIR/piano-uefi-A-bundled.fd
 mkdir -p "$FD_DIR"
+# Fast fail before the long build: a DEBUG/Print statement in a patch that does not close its parentheses (12-17, 7d554b70b).
+python3 tooling/firmware/check-patch-debug-parens.py || exit 1
 tooling/firmware/setup-mu.sh
 # pianoPkg is a separate checkout from DarwinBoot. Keep this WP2 patch under the allowed darwinboot directory and apply it
 # explicitly; setup-mu.sh's DarwinBoot series must not try to apply a pianoPkg patch. Safe to rerun.
